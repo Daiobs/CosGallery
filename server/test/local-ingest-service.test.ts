@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { crc32 } from 'node:zlib';
 
 import sharp from 'sharp';
-import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import { appConfig } from '../src/config/env.js';
 import { schemaSql } from '../src/db/schema.js';
@@ -16,15 +16,43 @@ import { assertSafeArchiveEntry, LocalIngestService } from '../src/services/loca
 import { TrustedSevenZip } from '../src/utils/trusted-seven-zip.js';
 import type { LocalIngestSettingsService } from '../src/services/local-ingest-settings-service.js';
 import type { RecycleBinAdapter } from '../src/services/recycle-bin-adapter.js';
+import { assertWinCoreToolsAvailable, discoverAllTestBinaries } from './helpers/binary-discovery.js';
 
-const sevenZipPath = 'C:\\Program Files\\NVIDIA Corporation\\NVIDIA app\\7z.exe';
+const discoveredBinaries = discoverAllTestBinaries();
+const sevenZipPath = discoveredBinaries.sevenZip.path;
+const ffmpegPath = discoveredBinaries.ffmpeg.path;
+const ffprobePath = discoveredBinaries.ffprobe.path;
+const canRunSevenZipTests = process.platform === 'win32' && sevenZipPath !== null;
+const canRunVideoTests = canRunSevenZipTests && ffmpegPath !== null && ffprobePath !== null;
+const videoTestCaseNames = [
+  'preserves image/video subdirectories while excluding advertisements from a mixed work',
+  'ingests a video-only work'
+] as const;
+
 const fixturePassword = 'fixture-password-not-a-real-secret';
-// The fixture owner chooses the native tool, through the same pinned boundary
+// The fixture owner chooses the native tool lazily, through the same pinned boundary
 // as startup configuration; database settings alone cannot grant execution.
-const fixtureTool = new TrustedSevenZip(sevenZipPath);
-const runFixtureTool = fixtureTool.run.bind(fixtureTool);
-const ffmpegPath = process.env.FFMPEG_PATH ?? 'ffmpeg';
-const ffprobePath = process.env.FFPROBE_PATH ?? 'ffprobe';
+let cachedFixtureTool: TrustedSevenZip | null = null;
+function requireSevenZipPath(): string {
+  if (!sevenZipPath) {
+    throw new Error(`7z executable is unavailable: ${discoveredBinaries.sevenZip.reason ?? 'not found'}`);
+  }
+  return sevenZipPath;
+}
+function requireFfmpegPath(): string {
+  if (!ffmpegPath) {
+    throw new Error(`ffmpeg executable is unavailable: ${discoveredBinaries.ffmpeg.reason ?? 'not found'}`);
+  }
+  return ffmpegPath;
+}
+function getFixtureTool(): TrustedSevenZip {
+  if (!cachedFixtureTool) {
+    cachedFixtureTool = new TrustedSevenZip(requireSevenZipPath());
+  }
+  return cachedFixtureTool;
+}
+const runFixtureTool: TrustedSevenZip['run'] = (requestedPath, args, timeout) =>
+  getFixtureTool().run(requestedPath, args, timeout);
 const originalFfprobePath = appConfig.ffprobePath;
 
 type FixtureOptions = {
@@ -196,7 +224,7 @@ async function makeNestedArchive(
   if (options.includeVideo) {
     const videoDirectory = options.useMediaSubdirectories ? path.join(payload, '视频') : payload;
     await fs.mkdir(videoDirectory, { recursive: true });
-    await run(ffmpegPath, [
+    await run(requireFfmpegPath(), [
       '-y', '-f', 'lavfi', '-i', 'color=c=black:s=16x16:d=0.2',
       '-an', '-c:v', 'mpeg4', '-pix_fmt', 'yuv420p', path.join(videoDirectory, 'clip.mp4')
     ]);
@@ -217,7 +245,7 @@ async function makeNestedArchive(
     const nestedSource = path.join(root, 'nested-source');
     await fs.mkdir(nestedSource, { recursive: true });
     await fs.writeFile(path.join(nestedSource, 'note.txt'), 'nested archive fixture');
-    await run(sevenZipPath, ['a', '-t7z', path.join(payload, 'leftover.7z'), '.'], nestedSource);
+    await run(requireSevenZipPath(), ['a', '-t7z', path.join(payload, 'leftover.7z'), '.'], nestedSource);
   }
   const outerContent = path.join(root, 'outer-content');
   await fs.mkdir(outerContent, { recursive: true });
@@ -225,13 +253,13 @@ async function makeNestedArchive(
   if (!options.noInner) {
     for (let index = 0; index < innerCount; index += 1) {
       const inner7z = path.join(outerContent, `${String(7 + index).padStart(3, '0')}.7z`);
-      await run(sevenZipPath, ['a', '-t7z', `-p${password}`, '-mhe=on', inner7z, '.'], payload);
+      await run(requireSevenZipPath(), ['a', '-t7z', `-p${password}`, '-mhe=on', inner7z, '.'], payload);
       await fs.rename(inner7z, `${inner7z}z`);
     }
   }
   await fs.writeFile(path.join(outerContent, 'outer-note.html'), '<p>fixture</p>');
   await fs.mkdir(path.dirname(sourceArchivePath), { recursive: true });
-  await run(sevenZipPath, ['a', '-t7z', `-p${password}`, '-mhe=on', sourceArchivePath, '.'], outerContent);
+  await run(requireSevenZipPath(), ['a', '-t7z', `-p${password}`, '-mhe=on', sourceArchivePath, '.'], outerContent);
   if (!options.recent) {
     const old = new Date(Date.now() - 10_000);
     await fs.utimes(sourceArchivePath, old, old);
@@ -259,7 +287,7 @@ async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
       inboxRoot,
       processingRoot,
       quarantineRoot,
-      sevenZipPath,
+      sevenZipPath: requireSevenZipPath(),
       fileStableSeconds: 1,
       recycleAfterIngest: options.recycleAfterIngest ?? true,
       maxExtractionDepth: 2 as const,
@@ -465,7 +493,7 @@ async function seedCommittedReconciliationBatch(fixture: Fixture, count: number)
 }
 
 describe.sequential('LocalIngestService', () => {
-  it.runIf(process.platform === 'win32')('previews real encrypted 7z Chinese nested members with exact size and CRC without changing checkpoints', async () => {
+  it.runIf(canRunSevenZipTests)('previews real encrypted 7z Chinese nested members with exact size and CRC without changing checkpoints', async () => {
     fixture = await createFixture({ chineseReviewMembers: true, retainedExtensions: ['.pdf'], recycleAfterIngest: false });
     await discoverStable(fixture);
     const review = await fixture.service.runJob(1);
@@ -494,7 +522,7 @@ describe.sequential('LocalIngestService', () => {
     expect(await fs.readdir(fixture.libraryRoot)).toEqual([]);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('verifies real encrypted 7z inventories and retains only the explicitly approved PDF', async () => {
+  it.runIf(canRunSevenZipTests)('verifies real encrypted 7z inventories and retains only the explicitly approved PDF', async () => {
     fixture = await createFixture({ retainedExtensions: ['.pdf'], recycleAfterIngest: false });
     await discoverStable(fixture);
     expect((await fixture.service.runJob(1)).errorCode).toBe('UNKNOWN_FILE_TYPE');
@@ -510,7 +538,7 @@ describe.sequential('LocalIngestService', () => {
     expect(fixture.recycleCalls).toEqual([]);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('uses the real archive to authorize only an absent nested member without re-extracting it', async () => {
+  it.runIf(canRunSevenZipTests)('uses the real archive to authorize only an absent nested member without re-extracting it', async () => {
     fixture = await createFixture({ includeNestedArchive: true, recycleAfterIngest: false });
     await discoverStable(fixture);
     const before = await fixture.service.runJob(1);
@@ -529,9 +557,18 @@ describe.sequential('LocalIngestService', () => {
 
   let fixture: Fixture | null = null;
 
+  beforeAll(() => {
+    const gate = assertWinCoreToolsAvailable(discoveredBinaries, {
+      skippedVideoTestNames: videoTestCaseNames
+    });
+    for (const warning of gate.warnings) {
+      console.warn(`[local-ingest-service.test] ${warning}`);
+    }
+  });
+
   beforeEach(() => {
     fixture = null;
-    appConfig.ffprobePath = ffprobePath;
+    appConfig.ffprobePath = ffprobePath ?? originalFfprobePath;
   });
 
   afterAll(() => {
@@ -543,7 +580,7 @@ describe.sequential('LocalIngestService', () => {
     if (fixture) await fs.rm(fixture.root, { recursive: true, force: true });
   });
 
-  it.runIf(process.platform === 'win32')('discovers, maps, extracts twice, commits, reconciles, recycles, and reruns idempotently', async () => {
+  it.runIf(canRunSevenZipTests)('discovers, maps, extracts twice, commits, reconciles, recycles, and reruns idempotently', async () => {
     fixture = await createFixture({ includeUrlAdvertisement: true });
     const discovery = await discoverStable(fixture);
     expect(discovery.createdJobs).toBe(1);
@@ -590,7 +627,7 @@ describe.sequential('LocalIngestService', () => {
     expect(rediscovery.jobs[0]).toMatchObject({ id: result.id, status: 'ingested', attemptCount: 1 });
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('blocks a multi-directory creator until an explicit choice, then preserves that Job plan through the full ingest chain', async () => {
+  it.runIf(canRunSevenZipTests)('blocks a multi-directory creator until an explicit choice, then preserves that Job plan through the full ingest chain', async () => {
     fixture = await createFixture();
     const historical = path.join(fixture.libraryRoot, 'historical-alias');
     const preferred = path.join(fixture.libraryRoot, 'preferred-root');
@@ -679,7 +716,7 @@ describe.sequential('LocalIngestService', () => {
     expect(fixture.database.prepare('SELECT COUNT(*) AS count FROM archive_catalog_local_works').get()).toEqual({ count: 1 });
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('confirms a stable exact local handoff in one scan operation and advances only staged tasks', async () => {
+  it.runIf(canRunSevenZipTests)('confirms a stable exact local handoff in one scan operation and advances only staged tasks', async () => {
     fixture = await createFixture();
     const stagedAt = fixture.database.prepare('SELECT updated_at FROM archive_catalog_download_tasks WHERE id=1').get()!.updated_at;
     const discovery = await fixture.service.scanInboxWithStableRecheck();
@@ -705,7 +742,7 @@ describe.sequential('LocalIngestService', () => {
       .toEqual({ value: stagedAt });
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('keeps unstable, unmapped, ambiguous, and cancelled handoffs out of downloaded', async () => {
+  it.runIf(canRunSevenZipTests)('keeps unstable, unmapped, ambiguous, and cancelled handoffs out of downloaded', async () => {
     fixture = await createFixture({ temporarySibling: true });
     const unstable = await fixture.service.scanInboxWithStableRecheck();
     expect(unstable).toMatchObject({ waitingStable: 1, reconciledDownloadedTasks: 0 });
@@ -740,7 +777,7 @@ describe.sequential('LocalIngestService', () => {
       .toEqual({ status: 'cancelled' });
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('rolls back job creation when the staged handoff update fails', async () => {
+  it.runIf(canRunSevenZipTests)('rolls back job creation when the staged handoff update fails', async () => {
     fixture = await createFixture();
     fixture.database.exec(
       `CREATE TRIGGER fail_downloaded_handoff
@@ -766,7 +803,7 @@ describe.sequential('LocalIngestService', () => {
     expect(() => assertSafeArchiveEntry('safe/subfolder/image.jpg')).not.toThrow();
   });
 
-  it.runIf(process.platform === 'win32')('does not claim a file that is still downloading, then resumes after it becomes stable', async () => {
+  it.runIf(canRunSevenZipTests)('does not claim a file that is still downloading, then resumes after it becomes stable', async () => {
     fixture = await createFixture({ recent: true, temporarySibling: true });
     const discovery = await fixture.service.scanInbox([fixture.creatorName]);
     expect(discovery).toMatchObject({ createdJobs: 0, waitingStable: 1 });
@@ -781,7 +818,7 @@ describe.sequential('LocalIngestService', () => {
     expect(await fixture.service.runJob(stableDiscovery.jobs[0].id)).toMatchObject({ status: 'ingested', attemptCount: 1 });
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('reports a corrupt outer archive without changing the source file', async () => {
+  it.runIf(canRunSevenZipTests)('reports a corrupt outer archive without changing the source file', async () => {
     fixture = await createFixture();
     await fs.writeFile(fixture.sourceArchivePath, 'not a real archive');
     const old = new Date(Date.now() - 10_000);
@@ -793,7 +830,7 @@ describe.sequential('LocalIngestService', () => {
     expect(await fs.readFile(fixture.sourceArchivePath)).toEqual(before);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('requests review when the outer layer has no inner archive', async () => {
+  it.runIf(canRunSevenZipTests)('requests review when the outer layer has no inner archive', async () => {
     fixture = await createFixture({ noInner: true });
     const discovery = await discoverStable(fixture);
     const result = await fixture.service.runJob(discovery.jobs[0].id);
@@ -801,7 +838,7 @@ describe.sequential('LocalIngestService', () => {
     expect(await fs.access(fixture.sourceArchivePath).then(() => true, () => false)).toBe(true);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('stops at the fixed extraction depth when another archive remains', async () => {
+  it.runIf(canRunSevenZipTests)('stops at the fixed extraction depth when another archive remains', async () => {
     fixture = await createFixture({ includeNestedArchive: true });
     const discovery = await discoverStable(fixture);
     const result = await fixture.service.runJob(discovery.jobs[0].id);
@@ -809,14 +846,14 @@ describe.sequential('LocalIngestService', () => {
     expect(await fs.readdir(path.join(fixture.libraryRoot, fixture.creatorName)).catch(() => [])).toEqual([]);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('requires at least one valid media file', async () => {
+  it.runIf(canRunSevenZipTests)('requires at least one valid media file', async () => {
     fixture = await createFixture({ includeImage: false });
     const discovery = await discoverStable(fixture);
     const result = await fixture.service.runJob(discovery.jobs[0].id);
     expect(result).toMatchObject({ status: 'awaiting_review', errorCode: 'NO_VALID_MEDIA' });
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('automatically retains unsupported originals with hashes without counting them as displayable images', async () => {
+  it.runIf(canRunSevenZipTests)('automatically retains unsupported originals with hashes without counting them as displayable images', async () => {
     const extensions = ['.HEIC', '.heif', '.tif', '.tiff'];
     fixture = await createFixture({ retainedExtensions: extensions, mediaSummary: '5P-1MB' });
     const discovery = await discoverStable(fixture);
@@ -843,7 +880,7 @@ describe.sequential('LocalIngestService', () => {
     expect(fixture.recycleCalls).toHaveLength(2);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('keeps both cleanup sources if an automatically retained original changes before cleanup', async () => {
+  it.runIf(canRunSevenZipTests)('keeps both cleanup sources if an automatically retained original changes before cleanup', async () => {
     fixture = await createFixture({ retainedExtensions: ['.heic'], recycleAfterIngest: false });
     const discovery = await discoverStable(fixture);
     const result = await fixture.service.runJob(discovery.jobs[0].id);
@@ -858,7 +895,7 @@ describe.sequential('LocalIngestService', () => {
     expect(existsSync(path.join(fixture.processingRoot, String(result.id)))).toBe(true);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32').each([
+  it.runIf(canRunSevenZipTests).each([
     { includeUnknown: true, includeImage: true, errorCode: 'UNKNOWN_FILE_TYPE' },
     { includeUnknown: false, includeImage: false, errorCode: 'NO_VALID_MEDIA' }
   ])('does not bypass review for unsupported originals with $errorCode', async ({ errorCode, ...options }) => {
@@ -872,7 +909,7 @@ describe.sequential('LocalIngestService', () => {
     expect(await fs.readdir(path.join(fixture.libraryRoot, fixture.creatorName)).catch(() => [])).toEqual([]);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('blocks unreadable and zero-byte media', async () => {
+  it.runIf(canRunSevenZipTests)('blocks unreadable and zero-byte media', async () => {
     fixture = await createFixture({ corruptImage: true });
     let discovery = await discoverStable(fixture);
     let result = await fixture.service.runJob(discovery.jobs[0].id);
@@ -886,7 +923,7 @@ describe.sequential('LocalIngestService', () => {
     expect(result).toMatchObject({ status: 'awaiting_review', errorCode: 'UNSAFE_OR_EMPTY_FILE' });
   }, 60_000);
 
-  it.runIf(process.platform === 'win32' && existsSync(ffmpegPath) && existsSync(ffprobePath))('preserves image/video subdirectories while excluding advertisements from a mixed work', async () => {
+  it.runIf(canRunVideoTests)('preserves image/video subdirectories while excluding advertisements from a mixed work', async () => {
     fixture = await createFixture({ includeVideo: true, useMediaSubdirectories: true, mediaSummary: '1P-1V-1MB' });
     const discovery = await discoverStable(fixture);
     const result = await fixture.service.runJob(discovery.jobs[0].id);
@@ -898,7 +935,7 @@ describe.sequential('LocalIngestService', () => {
     expect(await fs.readdir(path.join(target, '视频'))).toEqual(['clip.mp4']);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32' && existsSync(ffmpegPath) && existsSync(ffprobePath))('ingests a video-only work', async () => {
+  it.runIf(canRunVideoTests)('ingests a video-only work', async () => {
     fixture = await createFixture({ includeImage: false, includeVideo: true, mediaSummary: '1V-1MB' });
     const discovery = await discoverStable(fixture);
     const result = await fixture.service.runJob(discovery.jobs[0].id);
@@ -907,7 +944,7 @@ describe.sequential('LocalIngestService', () => {
     expect(await fs.readdir(result.targetPath!)).toEqual(['clip.mp4']);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('records declared-count differences as warnings without blocking ingest', async () => {
+  it.runIf(canRunSevenZipTests)('records declared-count differences as warnings without blocking ingest', async () => {
     fixture = await createFixture({ mediaSummary: '2P-10MB' });
     const discovery = await discoverStable(fixture);
     const result = await fixture.service.runJob(discovery.jobs[0].id);
@@ -916,7 +953,7 @@ describe.sequential('LocalIngestService', () => {
     expect(result.summary).toMatchObject({ declaredImageCount: 2, declaredTotalBytes: 10 * 1024 * 1024 });
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('keeps a target conflict in review even when the run endpoint is called explicitly', async () => {
+  it.runIf(canRunSevenZipTests)('keeps a target conflict in review even when the run endpoint is called explicitly', async () => {
     fixture = await createFixture();
     const target = path.join(fixture.libraryRoot, fixture.creatorName, `${fixture.creatorName} NO.007 Sample [1P-1MB]`);
     await fs.mkdir(target, { recursive: true });
@@ -936,7 +973,7 @@ describe.sequential('LocalIngestService', () => {
     expect(await fs.readFile(path.join(target, 'existing.jpg'), 'utf8')).toBe('do not overwrite');
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('recovers after the atomic move when reconciliation initially fails', async () => {
+  it.runIf(canRunSevenZipTests)('recovers after the atomic move when reconciliation initially fails', async () => {
     fixture = await createFixture({ reconciliationFailures: 1 });
     const discovery = await discoverStable(fixture);
     const first = await fixture.service.runJob(discovery.jobs[0].id);
@@ -952,7 +989,7 @@ describe.sequential('LocalIngestService', () => {
     expect((await fs.readdir(path.join(fixture.libraryRoot, fixture.creatorName))).filter((name) => name.includes('NO.007'))).toHaveLength(1);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('reports an unfinished reconciliation and then settles it without extracting or committing twice', async () => {
+  it.runIf(canRunSevenZipTests)('reports an unfinished reconciliation and then settles it without extracting or committing twice', async () => {
     fixture = await createFixture({ reconciliationFailures: 1, recycleAfterIngest: false });
     const discovery = await discoverStable(fixture);
 
@@ -980,7 +1017,7 @@ describe.sequential('LocalIngestService', () => {
     expect(fixture.rescanCalls).toBe(2);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('accounts for an exact 16-job reconciliation batch and later settles only the unfinished item', async () => {
+  it.runIf(canRunSevenZipTests)('accounts for an exact 16-job reconciliation batch and later settles only the unfinished item', async () => {
     fixture = await createFixture({ recycleAfterIngest: false });
     const targets = await seedCommittedReconciliationBatch(fixture, 16);
     const unresolvedTarget = targets[15];
@@ -1043,7 +1080,7 @@ describe.sequential('LocalIngestService', () => {
     expect(fixture.recycleCalls).toEqual([]);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('rechecks the saved allowlist before committed reconciliation without downgrading media validation', async () => {
+  it.runIf(canRunSevenZipTests)('rechecks the saved allowlist before committed reconciliation without downgrading media validation', async () => {
     fixture = await createFixture({ recycleAfterIngest: false });
     const [target] = await seedCommittedReconciliationBatch(fixture, 1);
     const before = await fs.readFile(path.join(target, 'cover.jpg'), 'utf8');
@@ -1054,7 +1091,7 @@ describe.sequential('LocalIngestService', () => {
         inboxRoot: fixture!.inboxRoot,
         processingRoot: fixture!.processingRoot,
         quarantineRoot: fixture!.quarantineRoot,
-        sevenZipPath,
+        sevenZipPath: requireSevenZipPath(),
         fileStableSeconds: 1,
         recycleAfterIngest: false,
         maxExtractionDepth: 2 as const,
@@ -1084,7 +1121,7 @@ describe.sequential('LocalIngestService', () => {
     expect(await fs.readFile(path.join(target, 'cover.jpg'), 'utf8')).toBe(before);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('never includes awaiting-review evidence in a bulk continuation', async () => {
+  it.runIf(canRunSevenZipTests)('never includes awaiting-review evidence in a bulk continuation', async () => {
     fixture = await createFixture({ includeUnknown: true });
     const discovery = await discoverStable(fixture);
     const review = await fixture.service.runJob(discovery.jobs[0].id);
@@ -1097,7 +1134,7 @@ describe.sequential('LocalIngestService', () => {
     expect(fixture.database.prepare('SELECT * FROM local_ingest_jobs WHERE id = ?').get(review.id)).toEqual(before);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('keeps every unrelated creator ledger row byte-for-byte unchanged during scoped reconciliation', async () => {
+  it.runIf(canRunSevenZipTests)('keeps every unrelated creator ledger row byte-for-byte unchanged during scoped reconciliation', async () => {
     fixture = await createFixture({ recycleAfterIngest: false });
     seedSecondCreator(fixture.database, 'Creator Beta');
     const unrelatedBefore = {
@@ -1130,7 +1167,7 @@ describe.sequential('LocalIngestService', () => {
     expect(discovery.jobs[0].creatorId).toBe(1);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('retries only cleanup after an ingested work fails to enter the recycle bin', async () => {
+  it.runIf(canRunSevenZipTests)('retries only cleanup after an ingested work fails to enter the recycle bin', async () => {
     fixture = await createFixture({ recycleFailures: 1 });
     const discovery = await discoverStable(fixture);
     const first = await fixture.service.runJob(discovery.jobs[0].id);
@@ -1144,7 +1181,7 @@ describe.sequential('LocalIngestService', () => {
     expect((await fs.readdir(path.join(fixture.libraryRoot, fixture.creatorName))).filter((name) => name.includes('NO.007'))).toHaveLength(1);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('does not merge identical archive hashes that map to different source works', async () => {
+  it.runIf(canRunSevenZipTests)('does not merge identical archive hashes that map to different source works', async () => {
     fixture = await createFixture();
     seedAdditionalWork(fixture.database, fixture.creatorName, 8, '008.7z');
     const secondArchive = path.join(fixture.inboxRoot, fixture.creatorName, '008.7z');
@@ -1157,7 +1194,7 @@ describe.sequential('LocalIngestService', () => {
     expect(new Set(discovery.jobs.map((job) => job.sourceArchiveSha256)).size).toBe(1);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('records an unmapped archive for review and leaves it untouched', async () => {
+  it.runIf(canRunSevenZipTests)('records an unmapped archive for review and leaves it untouched', async () => {
     fixture = await createFixture();
     const unmappedArchive = path.join(fixture.inboxRoot, fixture.creatorName, '999.7z');
     await fs.rename(fixture.sourceArchivePath, unmappedArchive);
@@ -1174,14 +1211,14 @@ describe.sequential('LocalIngestService', () => {
     expect(await fs.access(unmappedArchive).then(() => true, () => false)).toBe(true);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('resumes safely after the first extraction layer completed', async () => {
+  it.runIf(canRunSevenZipTests)('resumes safely after the first extraction layer completed', async () => {
     fixture = await createFixture();
     const discovery = await discoverStable(fixture);
     const jobId = discovery.jobs[0].id;
     const processingPath = path.join(fixture.processingRoot, String(jobId));
     const levelOne = path.join(processingPath, 'level-1');
     await fs.mkdir(levelOne, { recursive: true });
-    await run(sevenZipPath, ['x', '-y', `-p${fixturePassword}`, `-o${levelOne}`, fixture.sourceArchivePath]);
+    await run(requireSevenZipPath(), ['x', '-y', `-p${fixturePassword}`, `-o${levelOne}`, fixture.sourceArchivePath]);
     await fs.writeFile(path.join(processingPath, '.level-1-complete'), new Date().toISOString());
     fixture.database.prepare(
       "UPDATE local_ingest_jobs SET status = 'failed', phase = 'extracting_outer', processing_path = ?, attempt_count = 1 WHERE id = ?"
@@ -1193,7 +1230,7 @@ describe.sequential('LocalIngestService', () => {
     expect((await fs.readdir(result.targetPath!))).toEqual(['cover.jpg']);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('resumes safely after both extraction layers completed', async () => {
+  it.runIf(canRunSevenZipTests)('resumes safely after both extraction layers completed', async () => {
     fixture = await createFixture();
     const discovery = await discoverStable(fixture);
     const jobId = discovery.jobs[0].id;
@@ -1201,11 +1238,11 @@ describe.sequential('LocalIngestService', () => {
     const levelOne = path.join(processingPath, 'level-1');
     const levelTwo = path.join(processingPath, 'level-2');
     await Promise.all([levelOne, levelTwo].map((directory) => fs.mkdir(directory, { recursive: true })));
-    await run(sevenZipPath, ['x', '-y', `-p${fixturePassword}`, `-o${levelOne}`, fixture.sourceArchivePath]);
+    await run(requireSevenZipPath(), ['x', '-y', `-p${fixturePassword}`, `-o${levelOne}`, fixture.sourceArchivePath]);
     const innerOriginal = path.join(levelOne, '007.7zz');
     const innerWorking = path.join(levelOne, '007.7z');
     await fs.rename(innerOriginal, innerWorking);
-    await run(sevenZipPath, ['x', '-y', `-p${fixturePassword}`, `-o${levelTwo}`, innerWorking]);
+    await run(requireSevenZipPath(), ['x', '-y', `-p${fixturePassword}`, `-o${levelTwo}`, innerWorking]);
     await fs.writeFile(path.join(processingPath, '.level-1-complete'), new Date().toISOString());
     await fs.writeFile(path.join(processingPath, '.level-2-complete'), new Date().toISOString());
     fixture.database.prepare(
@@ -1221,7 +1258,7 @@ describe.sequential('LocalIngestService', () => {
     expect((await fs.readdir(result.targetPath!))).toEqual(['cover.jpg']);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('isolates identical filenames and hashes by creator and exact source work', async () => {
+  it.runIf(canRunSevenZipTests)('isolates identical filenames and hashes by creator and exact source work', async () => {
     fixture = await createFixture();
     const secondCreator = 'Creator Beta';
     seedSecondCreator(fixture.database, secondCreator);
@@ -1238,7 +1275,7 @@ describe.sequential('LocalIngestService', () => {
     ]);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('stops for review when the first layer contains multiple inner archives', async () => {
+  it.runIf(canRunSevenZipTests)('stops for review when the first layer contains multiple inner archives', async () => {
     fixture = await createFixture({ innerCount: 2 });
     const discovery = await discoverStable(fixture);
     const result = await fixture.service.runJob(discovery.jobs[0].id);
@@ -1246,7 +1283,7 @@ describe.sequential('LocalIngestService', () => {
     expect(await fs.access(fixture.sourceArchivePath).then(() => true, () => false)).toBe(true);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('keeps unknown binaries out of the gallery and requests review', async () => {
+  it.runIf(canRunSevenZipTests)('keeps unknown binaries out of the gallery and requests review', async () => {
     fixture = await createFixture({ includeUnknown: true });
     const discovery = await discoverStable(fixture);
     const result = await fixture.service.runJob(discovery.jobs[0].id);
@@ -1254,14 +1291,14 @@ describe.sequential('LocalIngestService', () => {
     expect(await fs.readdir(path.join(fixture.libraryRoot, fixture.creatorName)).catch(() => [])).toEqual([]);
   }, 60_000);
 
-  it.runIf(process.platform === 'win32')('reports a password error without persisting the configured secret', async () => {
+  it.runIf(canRunSevenZipTests)('reports a password error without persisting the configured secret', async () => {
     fixture = await createFixture({ password: fixturePassword });
     const wrongSettings = {
       get: () => ({
         libraryRoot: fixture!.libraryRoot,
         inboxRoot: fixture!.inboxRoot,
         processingRoot: fixture!.processingRoot,
-        sevenZipPath,
+        sevenZipPath: requireSevenZipPath(),
         fileStableSeconds: 1,
         recycleAfterIngest: true,
         maxExtractionDepth: 2 as const,
