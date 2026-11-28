@@ -2,7 +2,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fetchFeed, fetchFeedSearch } from '../api/gallery';
 import type { FeedItem } from '../types/api';
-import { useExploreStore } from './explore';
+import { parseStoredRecentSearchQueries, useExploreStore } from './explore';
 
 vi.mock('../api/gallery', () => ({ fetchFeed: vi.fn(), fetchFeedSearch: vi.fn() }));
 const item = (id: number) => ({ id } as FeedItem);
@@ -57,5 +57,67 @@ describe('explore request recovery', () => {
     expect(fetchFeed).toHaveBeenLastCalledWith(2, 30, 'random', seed);
     expect(store.items.map(entry => entry.id)).toEqual([1, 2]);
     expect(store.error).toBeNull();
+  });
+});
+
+describe('explore recent search history thresholds', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    vi.resetAllMocks();
+    window.localStorage.clear();
+  });
+
+  it('records 2-character CJK queries and >=3-character queries while rejecting 1-CJK and 2-ASCII queries', () => {
+    const store = useExploreStore();
+
+    store.recordRecentSearch('小');
+    store.recordRecentSearch('小A');
+    store.recordRecentSearch('ab');
+    expect(store.recentSearchQueries).toEqual([]);
+
+    store.recordRecentSearch('小柔');
+    store.recordRecentSearch('  小 柔  ');
+    store.recordRecentSearch('abc');
+    store.recordRecentSearch('a小b');
+    store.recordRecentSearch('あい');
+    store.recordRecentSearch('アイ');
+    store.recordRecentSearch('한글');
+
+    expect(store.recentSearchQueries).toEqual([
+      '한글',
+      'アイ',
+      'あい',
+      'a小b',
+      'abc',
+      '小 柔',
+      '小柔'
+    ]);
+  });
+
+  it('retains stored 2-CJK queries across reload while filtering invalid short entries and preserving dedup/cap', () => {
+    expect(parseStoredRecentSearchQueries('["小柔", "小", "小A", "ab", "abc"]')).toEqual(['小柔', 'abc']);
+    window.localStorage.setItem(
+      'foldergram-recent-search-queries',
+      JSON.stringify(['小柔', '小', '小A', 'ab', 'abc', 'ABC', '  小 柔  ', 'あい'])
+    );
+    const store = useExploreStore();
+    store.initializeRecentSearches();
+
+    expect(store.recentSearchQueries).toEqual(['小柔', 'abc', '小 柔', 'あい']);
+
+    // Prefix-variant dedup and case-insensitive dedup still apply.
+    store.recordRecentSearch('小柔柔');
+    expect(store.recentSearchQueries[0]).toBe('小柔柔');
+    expect(store.recentSearchQueries).not.toContain('小柔');
+
+    store.recordRecentSearch('小柔');
+    expect(store.recentSearchQueries[0]).toBe('小柔');
+    expect(store.recentSearchQueries).not.toContain('小柔柔');
+
+    // Cap stays at 12.
+    for (let i = 1; i <= 15; i += 1) {
+      store.recordRecentSearch(`item-${i}`);
+    }
+    expect(store.recentSearchQueries).toHaveLength(12);
   });
 });

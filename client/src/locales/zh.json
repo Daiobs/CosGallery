@@ -52,6 +52,13 @@
       "description": "正在加载当前密码保护状态。"
     }
   },
+  "appShell": {
+    "scanStatus": {
+      "rebuildingLibrary": "正在重建图库",
+      "regeneratingThumbnails": "正在重新生成缩略图",
+      "scanningLibrary": "正在扫描图库"
+    }
+  },
   "auth": {
     "gate": {
       "eyebrow": "共享密码",
@@ -857,6 +864,18 @@
       "posts": "帖子",
       "reels": "短片",
       "sections": "文件夹分区"
+    },
+    "view": {
+      "libraryUnavailableTitle": "图库存储不可用",
+      "rebuilding": "正在重建图库索引。扫描到达此文件夹后，内容会自动恢复显示。",
+      "loadErrorTitle": "无法加载文件夹",
+      "retryStories": "重试故事",
+      "emptyReelsTitle": "此文件夹暂无短片",
+      "emptyReelsDescription": "将受支持的视频放入此文件夹并重新扫描后，即可在短片标签页中查看。",
+      "emptyPostsTitle": "此文件夹暂无帖子",
+      "emptyPostsDescription": "将受支持的照片或视频放入此文件夹并重新扫描后，即可在这里查看。",
+      "emptyDirectPostsTitle": "此应用文件夹没有直接帖子",
+      "emptyDirectPostsDescription": "此源文件夹不再包含直接照片或视频。请返回图库继续浏览。"
     }
   },
   "share": {
@@ -914,6 +933,10 @@
       "loading": "正在加载短片详情...",
       "folderPath": "文件夹路径",
       "mimeType": "MIME 类型"
+    },
+    "deck": {
+      "feedAria": "短片动态流",
+      "loadingMore": "正在加载更多短片..."
     }
   },
   "post": {

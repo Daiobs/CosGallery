@@ -52,6 +52,13 @@
       "description": "Cargando el estado actual de la protección con contraseña."
     }
   },
+  "appShell": {
+    "scanStatus": {
+      "rebuildingLibrary": "Reconstruyendo la biblioteca",
+      "regeneratingThumbnails": "Regenerando miniaturas",
+      "scanningLibrary": "Escaneando la biblioteca"
+    }
+  },
   "auth": {
     "gate": {
       "eyebrow": "Contraseña compartida",
@@ -857,6 +864,18 @@
       "posts": "Publicaciones",
       "reels": "Reels",
       "sections": "Secciones de carpeta"
+    },
+    "view": {
+      "libraryUnavailableTitle": "Almacenamiento de la biblioteca no disponible",
+      "rebuilding": "Reconstruyendo el índice de la biblioteca. El contenido de la carpeta volverá en cuanto este escaneo llegue a ella.",
+      "loadErrorTitle": "No se pudo cargar la carpeta",
+      "retryStories": "Reintentar stories",
+      "emptyReelsTitle": "No hay reels en esta carpeta",
+      "emptyReelsDescription": "Agrega videos compatibles a esta carpeta y vuelve a escanear para verlos en la pestaña de reels.",
+      "emptyPostsTitle": "No hay publicaciones en esta carpeta",
+      "emptyPostsDescription": "Agrega fotos o videos compatibles a esta carpeta y vuelve a escanear para verlos aquí.",
+      "emptyDirectPostsTitle": "No hay publicaciones directas en esta carpeta de la app",
+      "emptyDirectPostsDescription": "Esta carpeta fuente ya no tiene fotos o videos directos. Explora la biblioteca para continuar."
     }
   },
   "share": {
@@ -914,6 +933,10 @@
       "loading": "Cargando detalles del reel...",
       "folderPath": "Ruta de la carpeta",
       "mimeType": "Tipo MIME"
+    },
+    "deck": {
+      "feedAria": "Feed de reels",
+      "loadingMore": "Cargando más reels..."
     }
   },
   "post": {

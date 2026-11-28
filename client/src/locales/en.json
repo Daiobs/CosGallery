@@ -52,6 +52,13 @@
       "description": "Loading the current password protection status."
     }
   },
+  "appShell": {
+    "scanStatus": {
+      "rebuildingLibrary": "Rebuilding library",
+      "regeneratingThumbnails": "Regenerating thumbnails",
+      "scanningLibrary": "Scanning library"
+    }
+  },
   "auth": {
     "gate": {
       "eyebrow": "Shared Password",
@@ -857,6 +864,18 @@
       "posts": "Posts",
       "reels": "Reels",
       "sections": "Folder sections"
+    },
+    "view": {
+      "libraryUnavailableTitle": "Library storage unavailable",
+      "rebuilding": "Rebuilding the library index. Folder content will return as soon as this scan reaches it.",
+      "loadErrorTitle": "Could not load folder",
+      "retryStories": "Retry Stories",
+      "emptyReelsTitle": "No reels in this folder",
+      "emptyReelsDescription": "Drop supported videos into this folder and rescan to see them in the reels tab.",
+      "emptyPostsTitle": "No posts in this folder",
+      "emptyPostsDescription": "Drop supported photos or videos into this folder and rescan to see them here.",
+      "emptyDirectPostsTitle": "No direct posts in this app folder",
+      "emptyDirectPostsDescription": "This source folder no longer has direct photos or videos. Browse the library to continue."
     }
   },
   "share": {
@@ -914,6 +933,10 @@
       "loading": "Loading reel details...",
       "folderPath": "Folder Path",
       "mimeType": "MIME Type"
+    },
+    "deck": {
+      "feedAria": "Reels feed",
+      "loadingMore": "Loading more reels..."
     }
   },
   "post": {

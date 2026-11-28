@@ -85,7 +85,7 @@
       <div class="mt-4 grid gap-3 lg:grid-cols-[minmax(18rem,1fr)_auto_auto]">
         <label class="grid gap-1.5 text-xs font-semibold text-muted">
           本地待入库根目录（账本）
-          <input v-model="inboxRoot" class="h-11 rounded-xl border border-border bg-bg px-3.5 text-sm text-text outline-none focus:border-accent" autocomplete="off" />
+          <input v-model="inboxRoot" placeholder="输入本地待入库目录路径（读取已保存配置后自动填入）" class="h-11 rounded-xl border border-border bg-bg px-3.5 text-sm text-text outline-none focus:border-accent" autocomplete="off" />
         </label>
         <button type="button" data-test="plan-downloads" class="h-11 self-end rounded-xl bg-accent px-5 text-sm font-semibold text-white disabled:opacity-50" :disabled="planningDownloads" @click="planDownloads()">
           {{ planningDownloads ? '正在生成…' : '生成全部缺失任务' }}
@@ -256,7 +256,7 @@
                     </details>
                   </td>
                   <td class="p-3 text-xs"><template v-if="job.summary">图片 {{ jobSummaryValue(job, 'imageCount') }} · 视频 {{ jobSummaryValue(job, 'videoCount') }} · 广告 {{ jobSummaryValue(job, 'advertisementFileCount') }}<small class="mt-1 block break-all text-muted">{{ jobSummaryValue(job, 'plannedTargetPath') }}</small><small v-if="Number(job.summary.retainedOriginalCount) > 0" data-test="retained-originals-summary" class="mt-1 block break-all text-amber-800">另保留 {{ jobSummaryValue(job, 'retainedOriginalCount') }} 张原件，暂不支持展示<small class="block">{{ jobSummaryValue(job, 'retainedOriginalDirectory') }}</small></small><details class="mt-2 max-w-[30rem]"><summary class="cursor-pointer font-semibold text-accent">完整入库预览</summary><dl class="mt-2 grid grid-cols-[6rem_minmax(12rem,1fr)] gap-x-2 gap-y-1 break-all leading-5 text-muted"><dt>原始标题</dt><dd>{{ jobSummaryValue(job, 'rawTitle') }}</dd><dt>源压缩包</dt><dd>{{ job.sourceArchivePath }}</dd><dt>SHA-256</dt><dd class="font-mono">{{ job.sourceArchiveSha256 }}</dd><dt>外层格式</dt><dd>{{ jobSummaryValue(job, 'outerFormat') }}</dd><dt>第一层输出</dt><dd>{{ jobSummaryList(job, 'levelOneOutput') }}</dd><dt>内层原名</dt><dd>{{ jobSummaryValue(job, 'innerOriginalName') }}</dd><dt>内层工作名</dt><dd>{{ jobSummaryValue(job, 'innerWorkingName') }}</dd><dt>未知文件</dt><dd>{{ jobSummaryList(job, 'unknownFiles') }}</dd><dt>警告</dt><dd>{{ jobSummaryList(job, 'warnings') }}</dd></dl></details><IngestPerformance :performance="job.summary.performance" /></template><span v-else class="text-muted">尚无预览</span></td>
-                  <td class="p-3"><a v-if="job.status === 'awaiting_review'" :href="`/local-review?kind=stage3&jobId=${job.id}&creatorId=${job.creatorId}`" data-test="review-local-ingest-job" class="block rounded-lg border border-border bg-bg px-3 py-2 text-xs font-semibold text-accent">查看并处理</a><button v-else-if="job.status !== 'ingested'" type="button" data-test="run-local-ingest-job" class="rounded-lg border border-border bg-bg px-3 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50" :disabled="stage3WriteLocked" :title="stage3LockReason" @click="runLocalJob(job.id)">继续任务</button><button v-else-if="job.status === 'ingested' && job.cleanupStatus === 'failed'" type="button" data-test="retry-local-ingest-cleanup" class="rounded-lg border border-border bg-bg px-3 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50" :disabled="stage3WriteLocked" :title="stage3LockReason" @click="retryLocalCleanup(job.id)">重试回收</button><span v-else class="text-xs text-muted">—</span></td>
+                  <td class="p-3"><RouterLink v-if="job.status === 'awaiting_review'" :to="{ path: '/creator-admission/review', query: { kind: 'stage3', jobId: String(job.id), creatorId: String(job.creatorId) } }" data-test="review-local-ingest-job" class="block rounded-lg border border-border bg-bg px-3 py-2 text-xs font-semibold text-accent">查看并处理</RouterLink><button v-else-if="job.status !== 'ingested'" type="button" data-test="run-local-ingest-job" class="rounded-lg border border-border bg-bg px-3 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50" :disabled="stage3WriteLocked" :title="stage3LockReason" @click="runLocalJob(job.id)">继续任务</button><button v-else-if="job.status === 'ingested' && job.cleanupStatus === 'failed'" type="button" data-test="retry-local-ingest-cleanup" class="rounded-lg border border-border bg-bg px-3 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50" :disabled="stage3WriteLocked" :title="stage3LockReason" @click="retryLocalCleanup(job.id)">重试回收</button><span v-else class="text-xs text-muted">—</span></td>
                 </tr></tbody>
               </table>
             </div>
@@ -275,7 +275,7 @@
   </section>
 </template>
 <script setup lang="ts">
-import { useRoute, useRouter } from 'vue-router';
+import { RouterLink, useRoute, useRouter } from 'vue-router';
 import IngestPerformance from '../components/IngestPerformance.vue';
 import FirstCollectionSelector from '../components/FirstCollectionSelector.vue';
 import Stage2CreatorQueue from '../components/Stage2CreatorQueue.vue';
@@ -324,7 +324,7 @@ const componentActive = ref(true);
 let lifecycleGeneration = 0;
 const stageActive = (stage: Workspace) => componentActive.value && !viewDisposed && workspace.value === stage;
 const currentRead = (stage: Workspace, generation: number) => stageActive(stage) && generation === lifecycleGeneration;
-const inboxRoot = ref('G:\\cos待入库');
+const inboxRoot = ref('');
 const stage2Queue = ref<InstanceType<typeof Stage2CreatorQueue> | null>(null);
 const planningDownloads = ref(false);
 const stage2Refreshing = ref(false);
@@ -898,7 +898,7 @@ async function smokeTestRecycleBin() {
   try {
     const result = await smokeTestLocalIngestRecycleBin();
     if (!currentRead('ingest', generation)) return;
-    localIngestNotice.value = result.recycled ? 'G: 盘回收站测试通过，哨兵文件已移入 Windows 回收站。' : '回收站测试未通过。';
+    localIngestNotice.value = result.recycled ? '当前入库卷回收站测试通过，哨兵文件已移入 Windows 回收站。' : '回收站测试未通过。';
   } catch (reason) {
     if (!currentRead('ingest', generation)) return;
     if (!adoptOperationConflict(reason)) localIngestNotice.value = reason instanceof Error ? reason.message : '回收站测试失败';

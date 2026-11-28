@@ -359,6 +359,7 @@ import Avatar from '../components/Avatar.vue';
 import ExploreGrid from '../components/ExploreGrid.vue';
 import InfiniteLoader from '../components/InfiniteLoader.vue';
 import { useAppStore } from '../stores/app';
+import { useCreatorReadingStore } from '../stores/creator-reading';
 import { useExploreStore } from '../stores/explore';
 import { useFoldersStore } from '../stores/folders';
 import { useLikesStore } from '../stores/likes';
@@ -372,6 +373,7 @@ type SearchTab = 'media' | 'folders';
 const SEARCH_DEBOUNCE_MS = 180;
 
 const appStore = useAppStore();
+const creatorReadingStore = useCreatorReadingStore();
 const exploreStore = useExploreStore();
 const foldersStore = useFoldersStore();
 const likesStore = useLikesStore();
@@ -393,6 +395,10 @@ const likedCountByFolder = computed(() =>
 );
 const trimmedSearchQuery = computed(() => searchQuery.value.trim());
 const hasActiveQuery = computed(() => trimmedSearchQuery.value.length > 0);
+const completedScanId = computed(() => appStore.stats?.scan.lastCompletedScan?.id ?? null);
+const searchDataGeneration = computed(() =>
+  `${creatorReadingStore.generation}:${completedScanId.value ?? 'none'}`
+);
 const recentSearchQueries = computed(() => exploreStore.recentSearchQueries);
 const showRecentSearches = computed(
   () =>
@@ -488,9 +494,9 @@ watch([trimmedSearchQuery, activeSearchTab], ([query, tab]) => {
 });
 
 watch(
-  trimmedSearchQuery,
-  (query, previousQuery) => {
-    const previousValue = previousQuery ?? '';
+  [trimmedSearchQuery, activeSearchTab],
+  ([query, tab], previous) => {
+    const previousValue = previous?.[0] ?? '';
 
     if (searchDebounceTimer !== null) {
       window.clearTimeout(searchDebounceTimer);
@@ -509,11 +515,42 @@ watch(
     }
 
     isSearchActive.value = true;
+
+    if (tab !== 'media') {
+      return;
+    }
+
+    if (exploreStore.canReuseSearch(query, searchDataGeneration.value)) {
+      return;
+    }
+
     searchDebounceTimer = window.setTimeout(() => {
-      void exploreStore.loadSearch(query, true);
+      void exploreStore.loadSearch(query, true, searchDataGeneration.value);
     }, SEARCH_DEBOUNCE_MS);
   },
   { immediate: true }
+);
+
+watch(
+  [() => creatorReadingStore.generation, completedScanId],
+  ([nextReadingGeneration, nextScanId], [previousReadingGeneration, previousScanId]) => {
+    const readingChanged = nextReadingGeneration !== previousReadingGeneration;
+    const scanChanged = previousScanId !== null && nextScanId !== previousScanId;
+    if (!readingChanged && !scanChanged) {
+      return;
+    }
+
+    if (!hasActiveQuery.value || activeSearchTab.value !== 'media') {
+      return;
+    }
+
+    if (searchDebounceTimer !== null) {
+      window.clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
+
+    void exploreStore.loadSearch(trimmedSearchQuery.value, true, searchDataGeneration.value);
+  }
 );
 
 function activateSearch() {
@@ -624,7 +661,7 @@ async function retrySearch() {
     window.clearTimeout(searchDebounceTimer);
     searchDebounceTimer = null;
   }
-  await exploreStore.retrySearch(trimmedSearchQuery.value);
+  await exploreStore.retrySearch(trimmedSearchQuery.value, searchDataGeneration.value);
 }
 
 function handleWindowKeydown(event: KeyboardEvent) {

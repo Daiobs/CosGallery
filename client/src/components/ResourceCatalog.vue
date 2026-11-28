@@ -37,7 +37,7 @@
         <span v-for="tag in statusTags" :key="tag.value">{{ tag.label }} {{ tag.count }}</span>
         <span v-if="(payload.summary.unlinkedWorks ?? 0) > 0 || filters.source === 'unlinked'">未关联来源 {{ payload.summary.unlinkedWorks ?? '未知' }}</span>
       </div>
-      <a v-if="payload.creator" :href="`/library/${payload.creator.id}`">查看图库</a>
+      <RouterLink v-if="payload.creator" :to="`/library/${payload.creator.id}`">查看图库</RouterLink>
       <div class="menu-anchor export-panel">
         <button :aria-expanded="exportOpen" aria-controls="resource-export" @click="exportOpen = !exportOpen; moreOpen = false">导出</button>
         <div v-show="exportOpen" id="resource-export" class="menu exports">
@@ -167,11 +167,11 @@
                 </td>
                 <td>
                   <div class="row-actions" @click.stop>
-                    <a
+                    <RouterLink
                       class="removal-button removal-neutral hover:bg-surface-hover"
                       v-if="item.primaryPostId && item.localState === 'indexed'"
-                      :href="`/library/${item.creatorId}/works/${item.primaryPostId}`"
-                      title="查看图集">查看图集</a><button
+                      :to="`/library/${item.creatorId}/works/${item.primaryPostId}`"
+                      title="查看图集">查看图集</RouterLink><button
                       class="removal-button removal-neutral"
                       :disabled="stale || loading"
                       title="复制单条目录" @click="copyOne(item)"
@@ -223,10 +223,10 @@
                         {{ bytes(copy.mediaBytes) }} · 其他文件
                         {{ copy.otherFileCount ?? '未知' }} · 保留原件
                         {{ copy.retainedOriginalCount ?? '未知' }}
-                        <a
+                        <RouterLink
                           v-if="copy.postId && copy.indexedAvailable"
-                          :href="`/library/${item.creatorId}/works/${copy.postId}`"
-                          >查看副本</a
+                          :to="`/library/${item.creatorId}/works/${copy.postId}`"
+                          >查看副本</RouterLink
                         >
                       </li>
                     </ul>
@@ -304,6 +304,7 @@ import WorkRemovalDialog from './WorkRemovalDialog.vue';
 import { refreshLibraryAfterRemoval } from '../utils/refresh-library';
 
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { RouterLink } from 'vue-router';
 import { useCreatorReadingStore } from '../stores/creator-reading';
 import { RequestError } from '../api/http';
 import {

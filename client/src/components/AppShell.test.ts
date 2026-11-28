@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
-import { createPinia } from 'pinia';
+import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory, createRouter } from 'vue-router';
+import { i18n } from '../locales';
+import { useAppStore } from '../stores/app';
+import type { AppStatus } from '../types/api';
 import AppShell from './AppShell.vue';
 
 enableAutoUnmount(afterEach);
@@ -62,5 +65,40 @@ describe('sidebar interaction state', () => {
     expect(toggle().attributes('aria-expanded')).toBe('false');
     expect(vi.mocked(Storage.prototype.getItem).mock.calls.some(([key]) => key === storageKey)).toBe(false);
     expect(vi.mocked(Storage.prototype.setItem).mock.calls.some(([key]) => key === storageKey)).toBe(false);
+  });
+
+  it.each([
+    ['rebuild', '正在重建图库', 'Rebuilding library'],
+    ['rebuild-thumbnails', '正在重新生成缩略图', 'Regenerating thumbnails'],
+    ['manual', '正在扫描图库', 'Scanning library']
+  ] as const)('localizes sticky scan status title for %s in zh locale', async (scanReason, expectedZh, oldEn) => {
+    i18n.global.locale.value = 'zh';
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    useAppStore(pinia).$patch({
+      stats: {
+        scan: {
+          isScanning: true,
+          scanReason,
+          phase: 'discovery',
+          discoveredFolders: 1,
+          processedFolders: 0,
+          discoveredImages: 1,
+          processedImages: 0
+        }
+      } as unknown as AppStatus
+    });
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/', component: { template: '<p>Home</p>' } }]
+    });
+    await router.push('/');
+    await router.isReady();
+    const wrapper = mount(AppShell, {
+      global: { plugins: [pinia, router], stubs: { TopNav: true, SidebarNav: true } }
+    });
+    await flushPromises();
+    expect(wrapper.text()).toContain(expectedZh);
+    expect(wrapper.text()).not.toContain(oldEn);
   });
 });
