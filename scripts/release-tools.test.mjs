@@ -151,11 +151,26 @@ test('unhealthy or mismatched runtime returns nonzero and requests only public e
   const port = server.address().port
   assert.notEqual(port, 4141)
   const normal = { ok: true, storage: { available: true, usingInMemoryDatabase: false }, build: info }
+  const normalV1 = {
+    contractVersion: 1,
+    ok: true,
+    timestamp: '2026-11-28T00:00:00.000Z',
+    build: info,
+    readiness: 'ready',
+    authState: 'enabled',
+    storage: { available: true, reason: null, usingInMemoryDatabase: false, persistenceMode: 'persistent', libraryIdentityState: 'unverified' },
+    capabilities: { databaseWritable: true, libraryReadable: true, libraryMutationsAllowed: true, draining: false }
+  }
   const another = { ...info, commit: 'd'.repeat(40) }
   const cases = [
     { health: { ...normal, ok: false }, client: info },
     { health: { ...normal, storage: { ...normal.storage, available: false } }, client: info },
     { health: { ...normal, storage: { ...normal.storage, usingInMemoryDatabase: true } }, client: info },
+    { health: { ...normalV1, readiness: 'degraded' }, client: info },
+    { health: { ...normalV1, readiness: 'draining' }, client: info },
+    { health: { ...normalV1, authState: 'corrupt' }, client: info },
+    { health: { ...normalV1, capabilities: { ...normalV1.capabilities, databaseWritable: false } }, client: info },
+    { health: { ...normalV1, storage: { ...normalV1.storage, persistenceMode: 'blocked' } }, client: info },
     { health: normal, client: another },
     { health: { ...normal, build: another }, client: another },
   ]
@@ -208,6 +223,31 @@ test('runtime makes only bounded GETs to explicitly selected loopback fixture', 
   })
   assert.equal(cli.code, 0)
   assert.equal(JSON.parse(cli.output).paired, true)
+  const v1Server = createServer((req, res) => {
+    if (req.url === '/api/health') {
+      res.end(JSON.stringify({
+        contractVersion: 1,
+        ok: true,
+        timestamp: '2026-11-28T00:00:00.000Z',
+        build: info,
+        readiness: 'ready',
+        authState: 'enabled',
+        storage: { available: true, reason: null, usingInMemoryDatabase: false, persistenceMode: 'persistent', libraryIdentityState: 'unverified' },
+        capabilities: { databaseWritable: true, libraryReadable: true, libraryMutationsAllowed: true, draining: false }
+      }))
+    } else if (req.url === '/build-info.json') {
+      res.end(JSON.stringify(info))
+    } else {
+      res.writeHead(404); res.end()
+    }
+  })
+  await new Promise(resolve => v1Server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => v1Server.close(resolve)))
+  const v1Result = await probeRuntime({ baseUrl: `http://127.0.0.1:${v1Server.address().port}`, manifest: f.manifest })
+  assert.equal(v1Result.ok, true)
+  assert.equal(v1Result.health.readiness, 'ready')
+  assert.equal(v1Result.health.authState, 'enabled')
+  assert.equal(v1Result.health.databaseWritable, true)
   mode = 'redirect'
   await assert.rejects(probeRuntime({ baseUrl }), /unexpected HTTP status 302/)
   mode = 'oversized'

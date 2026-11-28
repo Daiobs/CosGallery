@@ -55,6 +55,7 @@ import { SourceIndexOutdatedError } from '../utils/derivative-version.js';
 import { requireCapability } from '../middleware/auth-protection.js';
 import { createRateLimiter } from '../middleware/rate-limit.js';
 import { LIBRARY_REBUILD_REQUIRED_MESSAGE, scannerService } from '../services/scanner-service.js';
+import { resolvePersistenceMode } from '../db/database-open-guard.js';
 import { storageService } from '../services/storage-service.js';
 import { watcherService } from '../services/watcher-service.js';
 import { serveDerivativeForImage } from './lazy-derivatives.js';
@@ -671,14 +672,45 @@ router.use((request, response, next) => {
 
 router.get('/health', (_request, response) => {
   const storageState = storageService.getState();
+  const persistenceMode = resolvePersistenceMode(storageState);
+  const usingInMemoryDatabase = storageState.usingInMemoryDatabase;
+  const authState = authService.getAuthState();
+  const databaseWritable = persistenceMode === 'persistent' && !usingInMemoryDatabase;
+  const libraryAvailable = storageState.libraryAvailable;
+  const libraryIdentityState = libraryAvailable ? 'unverified' : 'missing_root';
+  const draining = false;
+  const libraryReadable = libraryAvailable && persistenceMode !== 'blocked' && authState !== 'corrupt';
+  const libraryMutationsAllowed = databaseWritable && libraryAvailable && authState !== 'corrupt' && !draining;
+  const readiness = draining
+    ? 'draining'
+    : (databaseWritable && libraryAvailable && authState !== 'corrupt' ? 'ready' : 'degraded');
+  const reason = persistenceMode === 'blocked'
+    ? 'Configured database is unavailable.'
+    : !libraryAvailable
+      ? 'Configured library storage is unavailable.'
+      : usingInMemoryDatabase
+        ? 'Configured database is running in non-persistent memory mode.'
+        : null;
+
   response.json({
-    ok: true,
+    contractVersion: 1,
+    ok: readiness === 'ready',
     timestamp: new Date().toISOString(),
     build: buildInfo,
+    readiness,
+    authState,
     storage: {
-      available: storageState.libraryAvailable,
-      reason: storageState.libraryAvailable ? null : 'Configured library storage is unavailable.',
-      usingInMemoryDatabase: storageState.usingInMemoryDatabase
+      available: libraryAvailable,
+      reason,
+      usingInMemoryDatabase,
+      persistenceMode,
+      libraryIdentityState
+    },
+    capabilities: {
+      databaseWritable,
+      libraryReadable,
+      libraryMutationsAllowed,
+      draining
     }
   });
 });
@@ -1065,7 +1097,7 @@ router.get(
       links: payload.links,
       password: payload.password,
       publicFolderUrl: `/folders/${encodeURIComponent(payload.folder.slug)}`,
-      publicAccess: !authService.isEnabled() || authService.isPublicViewerAccessEnabled()
+      publicAccess: authService.isUnauthenticatedAccessAllowed() || authService.isPublicViewerAccessEnabled()
     });
   }
 );

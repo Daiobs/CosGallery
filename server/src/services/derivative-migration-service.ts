@@ -46,6 +46,8 @@ import {
 import { generateDerivatives } from './derivative-service.js';
 import { log } from './log-service.js';
 import { PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME } from './maintenance-operation-lock.js';
+import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
+import { storageService } from './storage-service.js';
 
 const MIGRATION_BATCH_SIZE = 200;
 // Soft-deleted and unreferenced derivatives wait 30 days before GC.
@@ -550,6 +552,7 @@ class DerivativeMigrationService {
   }
 
   async ensureMigrated(options: EnsureMigratedOptions = {}): Promise<DerivativeMigrationSummary> {
+    assertStoragePersistentWritable(storageService, 'derivative storage migration');
     if (this.isMigrationComplete()) {
       return {
         totalRows: 0,
@@ -733,6 +736,7 @@ class DerivativeMigrationService {
   }
 
   async cleanupStaleDerivatives(): Promise<DerivativeCleanupSummary> {
+    assertStoragePersistentWritable(storageService, 'stale derivative cleanup');
     const cutoffIso = new Date(Date.now() - STALE_DERIVATIVE_RETENTION_MS).toISOString();
     const pendingRecovery = await this.inspectPendingRecoveryState();
     const referenceIndex = this.buildDerivativeReferenceIndex(cutoffIso, pendingRecovery);

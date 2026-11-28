@@ -15,6 +15,11 @@ import { ArchiveCatalogPipelineService } from '../services/archive-catalog-pipel
 import { createCreatorSyncReadRouter } from './creator-sync-read-routes.js';
 import { costuanIdentityEvidenceSchema } from '../services/costuan-identity-evidence.js';
 import { sourceEvidenceRecordSchema, SourceEvidenceError } from '../services/source-evidence-service.js';
+import { AUTH_CONFIG_CORRUPT_CODE, AUTH_CONFIG_CORRUPT_MESSAGE, authService } from '../services/auth-service.js';
+import { isStoragePersistentWritable } from '../db/database-open-guard.js';
+import { storageService } from '../services/storage-service.js';
+
+const BRIDGE_MUTATING_METHODS = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
 
 const router = express.Router();
 const TOKEN_HEADER = 'x-cosgallery-bridge-token';
@@ -90,9 +95,23 @@ router.use((request, response, next) => {
     response.status(403).json({ message: 'Archive bridge is available only on loopback.' });
     return;
   }
+  if (!isStoragePersistentWritable(storageService)) {
+    response.status(503).json({
+      code: 'DATABASE_UNAVAILABLE',
+      message: 'Persistent database is unavailable; archive bridge is blocked.'
+    });
+    return;
+  }
   const service = new ArchiveBridgeService();
   if (!service.verifyToken(request.get(TOKEN_HEADER) ?? '')) {
     response.status(401).json({ message: 'Invalid archive bridge token.' });
+    return;
+  }
+  if (BRIDGE_MUTATING_METHODS.has(request.method.toUpperCase()) && authService.isCorrupt()) {
+    response.status(503).json({
+      code: AUTH_CONFIG_CORRUPT_CODE,
+      message: AUTH_CONFIG_CORRUPT_MESSAGE
+    });
     return;
   }
   next();

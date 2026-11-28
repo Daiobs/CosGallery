@@ -14,7 +14,7 @@ export function blockPublicDemoMutations(
   const isCosGalleryRatingUpdate =
     appConfig.cosGalleryMode &&
     request.method.toUpperCase() === 'PATCH' &&
-    /^\/api\/cos-gallery\/creators\/\d+\/content-rating$/.test(request.originalUrl.split('?')[0] ?? '');
+    /^\/api\/cos-gallery\/creators\/\d+\/content-rating$/.test((request.originalUrl ?? '').split('?')[0] ?? '');
 
   if (isCosGalleryRatingUpdate) {
     next();

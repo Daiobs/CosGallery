@@ -17,6 +17,8 @@ describe.sequential('Host, origin, CLI identity and scoped bridge boundaries', (
     for (const [name, suffix] of Object.entries({ DATA_ROOT: '', DB_DIR: 'db', GALLERY_ROOT: 'gallery', THUMBNAILS_DIR: 'thumbs', PREVIEWS_DIR: 'previews', BACKUP_ROOT: 'backups' })) vi.stubEnv(name, path.join(root, suffix));
     await fs.mkdir(path.join(root, 'gallery'));
     vi.resetModules();
+    const { initializePersistentDatabase } = await import('../src/db/init-database.js');
+    initializePersistentDatabase();
     manager = (await import('../src/db/database.js')).databaseManager;
     const { authService } = await import('../src/services/auth-service.js');
     authService.setAdminPassword('synthetic-h1-boundary-password');

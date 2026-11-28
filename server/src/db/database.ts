@@ -1,5 +1,11 @@
 import { DatabaseSync } from 'node:sqlite';
 
+import { appConfig } from '../config/env.js';
+import {
+  DatabaseOpenGuardError,
+  isIsolatedTestDatabaseAllowed,
+  openGuardedDatabase
+} from './database-open-guard.js';
 import { runStartupMigrations } from './migration.js';
 import { assertNoLegacySchema } from './schema-compat.js';
 import { schemaSql } from './schema.js';
@@ -10,9 +16,36 @@ function initializeTransientDatabase(database: DatabaseSync): DatabaseSync {
   return database;
 }
 
+export function withImmediateTransaction<T>(database: DatabaseSync, fn: () => T): T {
+  database.exec('BEGIN IMMEDIATE');
+  try {
+    const result = fn();
+    database.exec('COMMIT');
+    return result;
+  } catch (error) {
+    try {
+      database.exec('ROLLBACK');
+    } catch {
+      // Ignore secondary rollback failure when SQLite has already rolled back.
+    }
+    throw error;
+  }
+}
+
 const GLOBAL_DB_KEY = Symbol.for('foldergram.database.connection');
+const GLOBAL_DB_GENERATION_KEY = Symbol.for('foldergram.database.generation');
 
 class DatabaseManager {
+  get generation(): number {
+    const globalObj = globalThis as unknown as Record<symbol, number | undefined>;
+    return globalObj[GLOBAL_DB_GENERATION_KEY] ?? 0;
+  }
+
+  private bumpGeneration(): void {
+    const globalObj = globalThis as unknown as Record<symbol, number | undefined>;
+    globalObj[GLOBAL_DB_GENERATION_KEY] = (globalObj[GLOBAL_DB_GENERATION_KEY] ?? 0) + 1;
+  }
+
   get connection(): DatabaseSync {
     const globalObj = globalThis as unknown as Record<symbol, DatabaseSync | null>;
     if (globalObj[GLOBAL_DB_KEY]) {
@@ -23,18 +56,45 @@ class DatabaseManager {
 
     let db: DatabaseSync;
     if (databasePath === ':memory:') {
+      if (!isIsolatedTestDatabaseAllowed(':memory:', { nodeEnv: appConfig.nodeEnv })) {
+        storageService.markDatabaseBlocked?.(
+          'DATABASE_UNAVAILABLE',
+          'In-memory SQLite database is forbidden outside isolated test mode.'
+        );
+        throw new DatabaseOpenGuardError(
+          'DATABASE_UNAVAILABLE',
+          'In-memory SQLite database is forbidden outside isolated test mode.'
+        );
+      }
       db = initializeTransientDatabase(new DatabaseSync(databasePath));
     } else {
-      runStartupMigrations({ databasePath });
-      db = new DatabaseSync(databasePath);
-      assertNoLegacySchema(db);
+      try {
+        runStartupMigrations({ databasePath });
+        db = openGuardedDatabase(databasePath, {
+          mode: 'write',
+          nodeEnv: appConfig.nodeEnv
+        });
+        try {
+          assertNoLegacySchema(db);
+          db.exec('PRAGMA busy_timeout=5000');
+        } catch (error) {
+          db.close();
+          throw error;
+        }
+        storageService.markDatabaseReady?.();
+      } catch (error) {
+        if (error instanceof DatabaseOpenGuardError) {
+          storageService.markDatabaseBlocked?.(error.code, error.message);
+        }
+        throw error;
+      }
     }
 
-    // The catalog worker publishes through an independent SQLite connection.
-    // Wait for short writer transactions instead of failing ordinary app writes
-    // immediately. Keep contention bounded; genuine failures still propagate.
-    db.exec('PRAGMA busy_timeout=5000');
+    if (databasePath === ':memory:') {
+      db.exec('PRAGMA busy_timeout=5000');
+    }
     globalObj[GLOBAL_DB_KEY] = db;
+    this.bumpGeneration();
     return db;
   }
 
@@ -48,6 +108,7 @@ class DatabaseManager {
         // Ignore errors if already closed
       } finally {
         globalObj[GLOBAL_DB_KEY] = null;
+        this.bumpGeneration();
       }
     }
   }

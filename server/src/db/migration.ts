@@ -7,6 +7,12 @@ import { pathToFileURL } from 'node:url';
 import { resolveBinary } from 'dbmate';
 
 import { appConfig, repositoryRoot } from '../config/env.js';
+import {
+  assertPersistentDatabaseOpenAllowed,
+  DatabaseOpenGuardError,
+  isIsolatedTestDatabaseAllowed,
+  openGuardedDatabase
+} from './database-open-guard.js';
 import { completeManagedCreatorMigration } from './managed-creator-migration.js';
 import {
   applyBaselineCompatMigrations,
@@ -62,7 +68,7 @@ export interface StartupMigrationOptions {
   spawnSyncImpl?: typeof spawnSync;
 }
 
-function defaultMigrationsDirectory(): string {
+export function defaultMigrationsDirectory(): string {
   return path.join(repositoryRoot, 'server', 'db', 'migrations');
 }
 
@@ -337,7 +343,7 @@ function baselineExistingDatabase(databasePath: string, options: StartupMigratio
   }
 }
 
-function runDbmateUp(databasePath: string, options: StartupMigrationOptions = {}): void {
+export function runDbmateUp(databasePath: string, options: StartupMigrationOptions = {}): void {
   const spawnSyncImpl = options.spawnSyncImpl ?? spawnSync;
   const result = spawnSyncImpl(
     resolveBinary(),
@@ -773,12 +779,39 @@ export function validatePostsMigrationCompleteness(database: DatabaseSync): void
 export function runStartupMigrations(options: StartupMigrationOptions = {}): StartupMigrationResult {
   const databasePath = options.databasePath ?? storageService.getDatabasePath();
   if (databasePath === ':memory:') {
-    log.info('Skipping Dbmate migrations because the configured database directory is unavailable');
+    if (!isIsolatedTestDatabaseAllowed(':memory:', { nodeEnv: appConfig.nodeEnv })) {
+      storageService.markDatabaseBlocked?.(
+        'DATABASE_UNAVAILABLE',
+        'In-memory SQLite fallback is forbidden outside isolated test mode.'
+      );
+      throw new DatabaseOpenGuardError(
+        'DATABASE_UNAVAILABLE',
+        'In-memory SQLite fallback is forbidden outside isolated test mode.'
+      );
+    }
+    log.info('Skipping Dbmate migrations because the configured database directory is unavailable in isolated test mode');
     return {
       baselineInserted: false,
       databasePath,
       usedInMemoryDatabase: true
     };
+  }
+
+  const allowCreateInIsolatedTest = isIsolatedTestDatabaseAllowed(databasePath, {
+    nodeEnv: appConfig.nodeEnv
+  });
+  let preCheck: ReturnType<typeof assertPersistentDatabaseOpenAllowed>;
+  try {
+    preCheck = assertPersistentDatabaseOpenAllowed(databasePath, {
+      mode: 'write',
+      allowCreateInIsolatedTest,
+      nodeEnv: appConfig.nodeEnv
+    });
+  } catch (error) {
+    if (error instanceof DatabaseOpenGuardError && !options.databasePath) {
+      storageService.markDatabaseBlocked?.(error.code, error.message);
+    }
+    throw error;
   }
 
   let validationRuns = 0;
@@ -787,8 +820,12 @@ export function runStartupMigrations(options: StartupMigrationOptions = {}): Sta
     validatePostsMigrationCompleteness(database);
   };
   const beforeMutation = migrationRecoveryProtection(databasePath);
-  const baselineResult = baselineExistingDatabase(databasePath, options, beforeMutation);
-  const before = repairKnownIncompleteMigrationMarkers(databasePath, options, validate, beforeMutation);
+  const baselineResult = preCheck.exists
+    ? baselineExistingDatabase(databasePath, options, beforeMutation)
+    : { baselineInserted: false, existingSchemaDetected: false };
+  const before = preCheck.exists
+    ? repairKnownIncompleteMigrationMarkers(databasePath, options, validate, beforeMutation)
+    : [];
   const pending = fs.readdirSync(options.migrationsDirectory ?? defaultMigrationsDirectory())
     .some(name => { const version = /^(\d+)_.*\.sql$/.exec(name)?.[1]; return version !== undefined && !before.includes(version); });
   if (pending) beforeMutation();
@@ -799,7 +836,10 @@ export function runStartupMigrations(options: StartupMigrationOptions = {}): Sta
     throw error;
   }
 
-  const database = new DatabaseSync(databasePath);
+  const database = openGuardedDatabase(databasePath, {
+    mode: 'write',
+    nodeEnv: appConfig.nodeEnv
+  });
   try {
     const applied = appliedMigrationVersions(database).filter(version => !before.includes(version));
     log.diagnostic('Startup migration phase', { status: 'ok', migrationsApplied: applied, migrationExecuted: applied.length > 0, durationMs: Number((performance.now() - migrationStarted).toFixed(2)) });
@@ -812,6 +852,10 @@ export function runStartupMigrations(options: StartupMigrationOptions = {}): Sta
   } finally {
     log.diagnostic('Startup database validation summary', { validationRuns });
     database.close();
+  }
+
+  if (!options.databasePath) {
+    storageService.markDatabaseReady?.();
   }
 
   return {

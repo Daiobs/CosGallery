@@ -9,6 +9,8 @@
     "build": "tsc -p tsconfig.json && node ../scripts/write-build-info.mjs server",
     "migrate": "tsx src/scripts/migrate.ts",
     "migrate:prod": "node dist/scripts/migrate.js",
+    "init-db": "tsx src/scripts/init-db.ts",
+    "init-db:prod": "node dist/scripts/init-db.js",
     "start": "node dist/scripts/migrate.js && node dist/index.js",
     "rescan": "tsx src/scripts/rescan.ts",
     "import:costuan-archive": "tsx src/scripts/import-costuan-archive.ts",

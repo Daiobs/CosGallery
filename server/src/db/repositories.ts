@@ -1,4 +1,4 @@
-import { databaseManager } from './database.js';
+import { databaseManager, withImmediateTransaction } from './database.js';
 import { createUnchangedReadCache } from './unchanged-read-cache.js';
 import { effectivePostSortSql } from './work-sort-sql.js';
 import { getReelOriginalVersion } from '../utils/reel-source-version.js';
@@ -4390,6 +4390,32 @@ export const appSettingsRepository = {
 
   remove(key: string): void {
     database.prepare('DELETE FROM app_settings WHERE key = ?').run(key);
+  },
+
+  applyMutationBatch(batch: { set?: Array<{ key: string; value: string }>; remove?: string[] }): void {
+    const setEntries = batch.set ?? [];
+    const removeKeys = batch.remove ?? [];
+    if (setEntries.length === 0 && removeKeys.length === 0) return;
+
+    const conn = databaseManager.connection;
+    withImmediateTransaction(conn, () => {
+      const upsertStmt = conn.prepare(
+        `
+        INSERT INTO app_settings (key, value)
+        VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        `
+      );
+      const deleteStmt = conn.prepare('DELETE FROM app_settings WHERE key = ?');
+
+      for (const entry of setEntries) {
+        upsertStmt.run(entry.key, entry.value);
+      }
+
+      for (const key of removeKeys) {
+        deleteStmt.run(key);
+      }
+    });
   }
 };
 

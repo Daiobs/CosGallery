@@ -43,6 +43,7 @@ import {
 } from './maintenance-operation-lock.js';
 import { log } from './log-service.js';
 import { placeResolutionService } from './place-service.js';
+import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
 import { storageService } from './storage-service.js';
 import {
   CreatorWorkPostTopologyError,
@@ -635,10 +636,22 @@ export interface EnqueueScanOptions extends Partial<FullScanOptions> {
 class ScannerService {
   private queue = Promise.resolve<ScanSummary>(createEmptySummary());
   private activeOrQueuedJobs = 0;
-  private progress = createIdleProgress(scanRunRepository.latestCompleted() ?? null);
+  private progress = createIdleProgress(null);
+  private progressHydrated = false;
   private heartbeatTimer: NodeJS.Timeout | null = null;
 
+  private ensureProgressHydrated(): void {
+    if (this.progressHydrated) {
+      return;
+    }
+    this.progressHydrated = true;
+    if (!this.progress.isScanning && this.progress.lastCompletedScan === null) {
+      this.progress.lastCompletedScan = scanRunRepository.latestCompleted() ?? null;
+    }
+  }
+
   getProgress(): ScanProgressSnapshot {
+    this.ensureProgressHydrated();
     return {
       ...this.progress,
       lastCompletedScan: this.progress.lastCompletedScan ? { ...this.progress.lastCompletedScan } : null
@@ -656,6 +669,7 @@ class ScannerService {
   }
 
   handleStartup(reason = 'startup'): StartupAction {
+    assertStoragePersistentWritable(storageService, 'startup library scan');
     const options = resolveFullScanOptions({
       repairUnchangedDerivatives: false,
       allowDerivativeMigration: false
@@ -1009,6 +1023,7 @@ class ScannerService {
 
   private finishProgress(): void {
     this.stopHeartbeat();
+    this.progressHydrated = true;
     this.progress = createIdleProgress(scanRunRepository.latestCompleted() ?? this.progress.lastCompletedScan);
   }
 
@@ -2269,6 +2284,7 @@ class ScannerService {
   }
 
   private async performLibraryRebuild(reason: string, options: FullScanOptions): Promise<ScanSummary> {
+    assertStoragePersistentWritable(storageService, 'library rebuild');
     const storageState = storageService.refreshAvailability();
     if (!storageState.libraryAvailable) {
       throw new Error(storageState.reason ?? 'Configured library storage is unavailable');
@@ -2297,6 +2313,7 @@ class ScannerService {
   }
 
   private async performThumbnailRebuild(reason: string): Promise<ScanSummary> {
+    assertStoragePersistentWritable(storageService, 'thumbnail rebuild');
     if (this.isLibraryRebuildRequired()) {
       throw new Error(LIBRARY_REBUILD_REQUIRED_MESSAGE);
     }
@@ -2390,6 +2407,7 @@ class ScannerService {
     options: FullScanOptions,
     contextOptions: FullScanContextOptions = {}
   ): Promise<ScanSummary> {
+    assertStoragePersistentWritable(storageService, 'full library scan');
     const runId = scanRunRepository.start();
     const summary = createEmptySummary();
     summary.runId = runId;
@@ -2815,6 +2833,7 @@ class ScannerService {
   }
 
   private async performIncrementalScan(relativePaths: string[], reason: string): Promise<ScanSummary> {
+    assertStoragePersistentWritable(storageService, 'incremental library scan');
     const runId = scanRunRepository.start();
     const summary = createEmptySummary();
     const errors = new ScanErrorCollector(runId, reason);

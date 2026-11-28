@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { openGuardedDatabase } from '../db/database-open-guard.js';
 
 const help=`Local folder admission (Node 24)
   local-folder-admission preview <absolute-scope.json>
@@ -34,7 +34,7 @@ async function main(){
   const {LocalFolderAdmissionService}=await import('../services/local-folder-admission-service.js');
   const {databaseManager}=await import('../db/database.js');
   const readOnly=command==='preview'||command==='preview-recycle-advertisements';
-  const db=readOnly?new DatabaseSync(appConfig.databasePath,{readOnly:true}):databaseManager.connection;
+  const db=readOnly?openGuardedDatabase(appConfig.databasePath,{mode:'read',nodeEnv:appConfig.nodeEnv}):databaseManager.connection;
   try {
     let result:unknown;
     const service=new LocalFolderAdmissionService(db,appConfig.galleryRoot);
