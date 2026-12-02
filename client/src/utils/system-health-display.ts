@@ -22,12 +22,14 @@ export type HealthIssueCode =
   | 'missing_root'
   | 'empty_mismatch'
   | 'identity_mismatch'
+  | 'identity_unverified'
   | 'relocation_required'
   | 'topology_invalid'
   | 'storage_unavailable'
   | 'draining';
 
 const BLOCKING_IDENTITY_STATES = new Set<LibraryIdentityState>([
+  'unverified',
   'missing_root',
   'empty_mismatch',
   'identity_mismatch',
@@ -161,6 +163,10 @@ export function getHealthIssueCodes(
       issues.push('relocation_required');
     } else if (identityState === 'topology_invalid') {
       issues.push('topology_invalid');
+    } else if (identityState === 'unverified') {
+      if (health.storage.persistenceMode !== 'blocked') {
+        issues.push('identity_unverified');
+      }
     } else if (!health.storage.available) {
       issues.push('storage_unavailable');
     }

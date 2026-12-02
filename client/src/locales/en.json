@@ -748,6 +748,11 @@
           "step1": "Verify whether a different drive was attached, a drive letter shifted, or the wrong subdirectory is configured.",
           "step2": "Reconnect the expected library volume and click Re-check health."
         },
+        "identity_unverified": {
+          "title": "Library root identity could not be verified (protected fail-closed mode)",
+          "step1": "Check database accessibility, derivative cache directory permissions, and gallery root mount status.",
+          "step2": "Click Re-check health after resolving the issue; do not rebuild the index while identity is unverified."
+        },
         "relocation_required": {
           "title": "Configured gallery root path has changed",
           "step1": "If a drive letter shifted temporarily, restore the original drive letter and re-check.",

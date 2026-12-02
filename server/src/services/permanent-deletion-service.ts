@@ -4,6 +4,10 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { appConfig } from '../config/env.js';
+import {
+  assertStoragePersistentWritable,
+  isStoragePersistentWritable
+} from '../db/database-open-guard.js';
 import { folderRepository, postRepository } from '../db/repositories.js';
 import { databaseManager } from '../db/database.js';
 import type { ImageRecord } from '../types/models.js';
@@ -452,6 +456,7 @@ export class PermanentDeletionService {
     operationId: string; targetId: number; targets: RemovalFileTarget[]; commit: () => void; validateQuarantined?: () => Promise<void>;
   }): Promise<{ cleanupPending: boolean }> {
     if (storageService.getState().usingInMemoryDatabase) throw new Error('Configured database is offline');
+    assertStoragePersistentWritable(storageService, 'permanent work file removal');
     const preflight = libraryIdentityService.preflight();
     if (preflight.blocking) {
       throw new Error(
@@ -547,6 +552,7 @@ export class PermanentDeletionService {
     if (storageService.getState().usingInMemoryDatabase) {
       throw new Error('Permanent deletion is unavailable while the configured database is offline');
     }
+    assertStoragePersistentWritable(storageService, 'permanent post deletion');
     const preflight = libraryIdentityService.preflight();
     if (preflight.blocking) {
       throw new Error(
@@ -879,7 +885,8 @@ export class PermanentDeletionService {
     if (operationId !== undefined && !/^[0-9a-f-]{36}$/i.test(operationId)) throw new Error('Invalid deletion operation identifier');
     const journalDirectory = path.join(appConfig.galleryRoot, QUARANTINE_DIRECTORY_NAME, 'journals');
     // Preserve offline startup when there is no durable filesystem work to recover.
-    if (storageService.getState().usingInMemoryDatabase) {
+    const storageState = storageService.getState();
+    if (storageState.usingInMemoryDatabase || !isStoragePersistentWritable(storageService)) {
       if (operationId) throw new Error('Cannot recover permanent deletions while the configured database is offline');
       const stats = await lstatIfPresent(journalDirectory);
       if (!stats) return;

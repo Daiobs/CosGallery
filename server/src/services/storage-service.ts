@@ -4,6 +4,7 @@ import path from 'node:path';
 import { appConfig } from '../config/env.js';
 import {
   assertDatabaseDirectoryReachable,
+  classifyFatalSqlitePersistenceError,
   DatabaseOpenGuardError,
   isIsolatedTestDatabaseAllowed,
   resolvePersistenceMode,
@@ -45,6 +46,7 @@ class StorageService {
   private prepared = false;
   private databaseBlockedCode: DatabaseOpenGuardErrorCode | null = null;
   private databaseBlockedMessage: string | null = null;
+  private openedDatabaseIdentity: { path: string; dev: bigint; ino: bigint } | null = null;
   private state: StorageState = {
     libraryAvailable: true,
     reason: null,
@@ -131,6 +133,7 @@ class StorageService {
 
   refreshAvailability(): StorageState {
     const current = this.prepareStartup();
+    this.probeRuntimePersistentDatabase();
     const libraryAvailability = this.checkLibraryAvailability();
 
     this.state = {
@@ -151,6 +154,7 @@ class StorageService {
 
   getDatabasePath(): string {
     const state = this.prepareStartup();
+    this.probeRuntimePersistentDatabase();
     if (this.databaseBlockedCode || resolvePersistenceMode(state) === 'blocked') {
       throw new DatabaseOpenGuardError(
         this.databaseBlockedCode ?? 'DATABASE_UNAVAILABLE',
@@ -159,6 +163,70 @@ class StorageService {
       );
     }
     return state.databasePath;
+  }
+
+  setOpenedDatabaseIdentity(identity: { path: string; dev: bigint; ino: bigint } | null): void {
+    this.openedDatabaseIdentity = identity;
+  }
+
+  reportDatabaseRuntimeError(error: unknown): boolean {
+    const code = classifyFatalSqlitePersistenceError(error);
+    if (!code) {
+      return false;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    this.markDatabaseBlocked(code, message);
+    return true;
+  }
+
+  private probeRuntimePersistentDatabase(): void {
+    if (
+      !this.prepared
+      || this.databaseBlockedCode !== null
+      || this.state.usingInMemoryDatabase
+      || resolvePersistenceMode(this.state) !== 'persistent'
+    ) {
+      return;
+    }
+
+    const identity = this.openedDatabaseIdentity;
+    if (!identity) {
+      return;
+    }
+
+    try {
+      const stat = fs.lstatSync(identity.path, { bigint: true });
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        this.markDatabaseBlocked(
+          stat.isSymbolicLink() ? 'DATABASE_UNSAFE_SYMLINK' : 'DATABASE_UNACCESSIBLE',
+          'Opened SQLite database path is no longer a regular file.'
+        );
+        return;
+      }
+      if (stat.dev !== identity.dev || stat.ino !== identity.ino) {
+        this.markDatabaseBlocked(
+          'DATABASE_UNACCESSIBLE',
+          'Opened SQLite database file identity changed on disk during runtime.'
+        );
+        return;
+      }
+      if (stat.size === 0n) {
+        this.markDatabaseBlocked(
+          'DATABASE_FILE_EMPTY',
+          'Opened SQLite database file became empty during runtime.'
+        );
+        return;
+      }
+      fs.accessSync(identity.path, fs.constants.R_OK | fs.constants.W_OK);
+      fs.accessSync(path.dirname(identity.path), fs.constants.R_OK | fs.constants.W_OK);
+    } catch (error) {
+      const errno = getErrnoCode(error);
+      const code: DatabaseOpenGuardErrorCode = errno === 'ENOENT' ? 'DATABASE_FILE_MISSING' : 'DATABASE_UNACCESSIBLE';
+      this.markDatabaseBlocked(
+        code,
+        `Opened SQLite database became unavailable or unwritable during runtime (${errno ?? 'IO_ERROR'}).`
+      );
+    }
   }
 
   markDatabaseBlocked(code: DatabaseOpenGuardErrorCode, message: string): void {
@@ -193,7 +261,7 @@ class StorageService {
   assertPersistentDatabaseWritable(operation = 'this operation'): void {
     if (!this.isPersistentDatabaseWritable()) {
       throw new DatabaseOpenGuardError(
-        'DATABASE_UNAVAILABLE',
+        this.databaseBlockedCode ?? 'DATABASE_UNAVAILABLE',
         `Persistent database is unavailable; ${operation} is blocked to prevent disk side effects.`
       );
     }

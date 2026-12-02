@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -127,6 +128,46 @@ export function assertStoragePersistentWritable(
   }
 }
 
+export function classifyFatalSqlitePersistenceError(error: unknown): DatabaseOpenGuardErrorCode | null {
+  if (error instanceof DatabaseOpenGuardError) {
+    return error.code;
+  }
+  const err = error as { code?: unknown; errcode?: unknown; errstr?: unknown; message?: unknown } | null | undefined;
+  const parts = [
+    typeof err?.code === 'string' ? err.code : '',
+    typeof err?.errstr === 'string' ? err.errstr : '',
+    typeof err?.message === 'string' ? err.message : error instanceof Error ? error.message : ''
+  ]
+    .join(' ')
+    .toLowerCase();
+
+  if (
+    parts.includes('sqlite_corrupt')
+    || parts.includes('sqlite_notadb')
+    || parts.includes('database disk image is malformed')
+    || parts.includes('file is not a database')
+  ) {
+    return 'DATABASE_CORRUPT';
+  }
+
+  if (
+    parts.includes('sqlite_readonly')
+    || parts.includes('readonly database')
+    || parts.includes('sqlite_ioerr')
+    || parts.includes('disk i/o error')
+    || parts.includes('sqlite_cantopen')
+    || parts.includes('unable to open database file')
+    || parts.includes('sqlite_full')
+    || parts.includes('database or disk is full')
+    || parts.includes('database is not open')
+    || parts.includes('database is closed')
+  ) {
+    return 'DATABASE_UNACCESSIBLE';
+  }
+
+  return null;
+}
+
 export type CosGallerySchemaKind =
   | 'current'
   | 'pre_posts_foldergram'
@@ -151,6 +192,7 @@ export interface DatabaseOpenGuardOptions {
   allowCreateInIsolatedTest?: boolean;
   nodeEnv?: string;
   repoRoot?: string;
+  tempRoot?: string;
   _beforeOpenForTest?: () => void;
 }
 
@@ -187,27 +229,118 @@ export function isSameOrWithinCanonical(parentPath: string, childPath: string): 
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
+export function resolveGitMainRepositoryRoot(repoRoot = defaultRepositoryRoot): string | null {
+  try {
+    const canonicalRepoRoot = resolveNearestRealPath(repoRoot);
+    const dotGitPath = path.join(canonicalRepoRoot, '.git');
+    const stat = fs.lstatSync(dotGitPath);
+    if (!stat.isFile()) {
+      return null;
+    }
+    const content = fs.readFileSync(dotGitPath, 'utf8');
+    const match = content.match(/^gitdir:\s*(.+)$/im);
+    if (!match?.[1]) {
+      return null;
+    }
+    const gitDir = resolveNearestRealPath(path.resolve(canonicalRepoRoot, match[1].trim()));
+    const commonDirFile = path.join(gitDir, 'commondir');
+    let commonGitDir: string | null = null;
+    if (fs.existsSync(commonDirFile)) {
+      const commonRel = fs.readFileSync(commonDirFile, 'utf8').trim();
+      if (commonRel) {
+        commonGitDir = resolveNearestRealPath(path.resolve(gitDir, commonRel));
+      }
+    }
+    if (!commonGitDir) {
+      const parentDir = path.dirname(gitDir);
+      if (path.basename(parentDir).toLowerCase() === 'worktrees') {
+        commonGitDir = path.dirname(parentDir);
+      }
+    }
+    if (!commonGitDir) {
+      return null;
+    }
+    return path.basename(commonGitDir).toLowerCase() === '.git' ? path.dirname(commonGitDir) : commonGitDir;
+  } catch {
+    return null;
+  }
+}
+
+function isStrictlyInsideCanonical(parentPath: string, childPath: string): boolean {
+  const parentNorm = normalizeForCompare(parentPath);
+  const childNorm = normalizeForCompare(childPath);
+  if (parentNorm === childNorm) {
+    return false;
+  }
+  const rel = path.relative(parentNorm, childNorm);
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function hasGitMarkerWithinBoundary(targetDir: string, boundaryRoot: string): boolean {
+  let cursor = resolveNearestRealPath(targetDir);
+  const canonicalBoundary = resolveNearestRealPath(boundaryRoot);
+  const seen = new Set<string>();
+
+  while (isStrictlyInsideCanonical(canonicalBoundary, cursor)) {
+    const key = normalizeForCompare(cursor);
+    if (seen.has(key)) {
+      break;
+    }
+    seen.add(key);
+
+    try {
+      fs.lstatSync(path.join(cursor, '.git'));
+      return true;
+    } catch {
+      // No .git marker at this level.
+    }
+
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      break;
+    }
+    cursor = parent;
+  }
+
+  return false;
+}
+
 export function isPathInsideRepositoryRoot(
   targetPath: string,
   repoRoot = defaultRepositoryRoot
 ): boolean {
   const canonicalRepoRoot = resolveNearestRealPath(repoRoot);
   const canonicalTarget = resolveNearestRealPath(targetPath);
-  return (
+  if (
     isSameOrWithinCanonical(canonicalRepoRoot, canonicalTarget) ||
     isSameOrWithinCanonical(canonicalTarget, canonicalRepoRoot)
-  );
+  ) {
+    return true;
+  }
+
+  const mainRepoRoot = resolveGitMainRepositoryRoot(canonicalRepoRoot);
+  if (
+    mainRepoRoot &&
+    (isSameOrWithinCanonical(mainRepoRoot, canonicalTarget) ||
+      isSameOrWithinCanonical(canonicalTarget, mainRepoRoot))
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 /**
  * Automatic temp DB creation / :memory: fallback is ONLY allowed when:
  * 1) NODE_ENV === 'test', AND
- * 2) the resolved databasePath (via nearest-existing realpathSync.native) is
- *    strictly OUTSIDE repositoryRoot (never <repo>/data or anywhere in <repo>).
+ * 2) the resolved databasePath (via nearest-existing realpathSync.native) is:
+ *    - strictly OUTSIDE repositoryRoot AND its linked main Git repository root (for worktrees),
+ *    - strictly INSIDE an isolated temp boundary (os.tmpdir() or explicit tempRoot / COSGALLERY_TEST_ISOLATED_ROOT),
+ *    - NOT inside any nested Git worktree/checkout directory within that temp boundary.
  */
 export function isIsolatedTestDatabaseAllowed(
   databasePath: string,
-  options: { nodeEnv?: string; repoRoot?: string } = {}
+  options: { nodeEnv?: string; repoRoot?: string; tempRoot?: string } = {}
 ): boolean {
   const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV;
   if (nodeEnv !== 'test') {
@@ -218,7 +351,28 @@ export function isIsolatedTestDatabaseAllowed(
     return true;
   }
 
-  return !isPathInsideRepositoryRoot(databasePath, options.repoRoot ?? defaultRepositoryRoot);
+  const repoRoot = options.repoRoot ?? defaultRepositoryRoot;
+  if (isPathInsideRepositoryRoot(databasePath, repoRoot)) {
+    return false;
+  }
+
+  const canonicalTarget = resolveNearestRealPath(databasePath);
+  const candidateTempRoots: string[] = [resolveNearestRealPath(options.tempRoot ?? os.tmpdir())];
+  const explicitIsolatedRoot = process.env.COSGALLERY_TEST_ISOLATED_ROOT?.trim();
+  if (explicitIsolatedRoot && !isPathInsideRepositoryRoot(explicitIsolatedRoot, repoRoot)) {
+    candidateTempRoots.push(resolveNearestRealPath(explicitIsolatedRoot));
+  }
+
+  for (const tempBoundary of candidateTempRoots) {
+    if (
+      isStrictlyInsideCanonical(tempBoundary, canonicalTarget) &&
+      !hasGitMarkerWithinBoundary(path.dirname(canonicalTarget), tempBoundary)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 export function assertNoSymlinkOrJunction(
@@ -503,17 +657,19 @@ export function assertDatabaseDirectoryReachable(
     databasePath?: string;
     nodeEnv?: string;
     repoRoot?: string;
+    tempRoot?: string;
   }
 ): { exists: boolean; created: boolean } {
   const resolvedDir = path.resolve(dbDir);
   const targetForTestBoundary = options.databasePath ?? path.join(resolvedDir, 'gallery.sqlite');
   const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV;
   const repoRoot = options.repoRoot ?? defaultRepositoryRoot;
+  const tempRoot = options.tempRoot;
 
-  if (nodeEnv === 'test' && isPathInsideRepositoryRoot(targetForTestBoundary, repoRoot)) {
+  if (nodeEnv === 'test' && !isIsolatedTestDatabaseAllowed(targetForTestBoundary, { nodeEnv, repoRoot, tempRoot })) {
     throw new DatabaseOpenGuardError(
       'DATABASE_UNACCESSIBLE',
-      'Refusing to open or create a database inside the repository root while NODE_ENV=test. Configure an isolated temp DB_DIR.'
+      'Refusing to open or create a database outside an isolated temp directory (or inside a repository/worktree root) while NODE_ENV=test. Configure an isolated temp DB_DIR.'
     );
   }
 
@@ -527,7 +683,7 @@ export function assertDatabaseDirectoryReachable(
     if (code === 'ENOENT') {
       if (
         options.allowCreateInIsolatedTest &&
-        isIsolatedTestDatabaseAllowed(targetForTestBoundary, { nodeEnv, repoRoot })
+        isIsolatedTestDatabaseAllowed(targetForTestBoundary, { nodeEnv, repoRoot, tempRoot })
       ) {
         fs.mkdirSync(resolvedDir, { recursive: true });
         return { exists: true, created: true };
@@ -582,9 +738,10 @@ export function assertPersistentDatabaseOpenAllowed(
 ): PersistentDatabaseOpenCheckResult {
   const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV;
   const repoRoot = options.repoRoot ?? defaultRepositoryRoot;
+  const tempRoot = options.tempRoot;
 
   if (databasePath === ':memory:') {
-    if (!isIsolatedTestDatabaseAllowed(':memory:', { nodeEnv, repoRoot })) {
+    if (!isIsolatedTestDatabaseAllowed(':memory:', { nodeEnv, repoRoot, tempRoot })) {
       throw new DatabaseOpenGuardError(
         'DATABASE_UNAVAILABLE',
         'In-memory SQLite database is forbidden outside isolated test mode.'
@@ -594,10 +751,10 @@ export function assertPersistentDatabaseOpenAllowed(
   }
 
   const resolvedPath = path.resolve(databasePath);
-  if (nodeEnv === 'test' && isPathInsideRepositoryRoot(resolvedPath, repoRoot)) {
+  if (nodeEnv === 'test' && !isIsolatedTestDatabaseAllowed(resolvedPath, { nodeEnv, repoRoot, tempRoot })) {
     throw new DatabaseOpenGuardError(
       'DATABASE_UNACCESSIBLE',
-      'Refusing to open or create a database inside the repository root while NODE_ENV=test. Configure an isolated temp DB_DIR.'
+      'Refusing to open or create a database outside an isolated temp directory (or inside a repository/worktree root) while NODE_ENV=test. Configure an isolated temp DB_DIR.'
     );
   }
 
@@ -605,14 +762,15 @@ export function assertPersistentDatabaseOpenAllowed(
   const allowCreate =
     options.mode === 'write' &&
     options.allowCreateInIsolatedTest === true &&
-    isIsolatedTestDatabaseAllowed(resolvedPath, { nodeEnv, repoRoot });
+    isIsolatedTestDatabaseAllowed(resolvedPath, { nodeEnv, repoRoot, tempRoot });
 
   assertDatabaseDirectoryReachable(dbDir, {
     mode: options.mode,
     allowCreateInIsolatedTest: allowCreate,
     databasePath: resolvedPath,
     nodeEnv,
-    repoRoot
+    repoRoot,
+    tempRoot
   });
 
   assertNoSymlinkOrJunction(resolvedPath, 'Database file');

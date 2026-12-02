@@ -1,7 +1,10 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { appConfig } from '../config/env.js';
 import {
+  classifyFatalSqlitePersistenceError,
   DatabaseOpenGuardError,
   isIsolatedTestDatabaseAllowed,
   openGuardedDatabase
@@ -17,12 +20,24 @@ function initializeTransientDatabase(database: DatabaseSync): DatabaseSync {
 }
 
 export function withImmediateTransaction<T>(database: DatabaseSync, fn: () => T): T {
-  database.exec('BEGIN IMMEDIATE');
+  const globalObj = globalThis as unknown as Record<symbol, DatabaseSync | null>;
+  const isManagedConnection = globalObj[GLOBAL_DB_KEY] === database;
+  try {
+    database.exec('BEGIN IMMEDIATE');
+  } catch (error) {
+    if (isManagedConnection) {
+      storageService.reportDatabaseRuntimeError?.(error);
+    }
+    throw error;
+  }
   try {
     const result = fn();
     database.exec('COMMIT');
     return result;
   } catch (error) {
+    if (isManagedConnection) {
+      storageService.reportDatabaseRuntimeError?.(error);
+    }
     try {
       database.exec('ROLLBACK');
     } catch {
@@ -77,21 +92,29 @@ class DatabaseManager {
         try {
           assertNoLegacySchema(db);
           db.exec('PRAGMA busy_timeout=5000');
+          const resolvedPath = path.resolve(databasePath);
+          const stat = fs.lstatSync(resolvedPath, { bigint: true });
+          storageService.setOpenedDatabaseIdentity?.({
+            path: resolvedPath,
+            dev: stat.dev,
+            ino: stat.ino
+          });
         } catch (error) {
           db.close();
           throw error;
         }
         storageService.markDatabaseReady?.();
       } catch (error) {
-        if (error instanceof DatabaseOpenGuardError) {
-          storageService.markDatabaseBlocked?.(error.code, error.message);
-        }
+        const mappedCode = classifyFatalSqlitePersistenceError(error) ?? 'DATABASE_UNAVAILABLE';
+        const message = error instanceof Error ? error.message : String(error);
+        storageService.markDatabaseBlocked?.(mappedCode, message);
         throw error;
       }
     }
 
     if (databasePath === ':memory:') {
       db.exec('PRAGMA busy_timeout=5000');
+      storageService.setOpenedDatabaseIdentity?.(null);
     }
     globalObj[GLOBAL_DB_KEY] = db;
     this.bumpGeneration();
@@ -101,6 +124,7 @@ class DatabaseManager {
   close(): void {
     const globalObj = globalThis as unknown as Record<symbol, DatabaseSync | null>;
     const db = globalObj[GLOBAL_DB_KEY];
+    storageService.setOpenedDatabaseIdentity?.(null);
     if (db) {
       try {
         db.close();

@@ -79,8 +79,8 @@ describe('system-health-display helpers', () => {
 
   it('classifies blocking library identity states accurately', () => {
     expect(isBlockingIdentityState('verified')).toBe(false);
-    expect(isBlockingIdentityState('unverified')).toBe(false);
     expect(isBlockingIdentityState('uninitialized')).toBe(false);
+    expect(isBlockingIdentityState('unverified')).toBe(true);
     expect(isBlockingIdentityState('missing_root')).toBe(true);
     expect(isBlockingIdentityState('empty_mismatch')).toBe(true);
     expect(isBlockingIdentityState('identity_mismatch')).toBe(true);
@@ -110,18 +110,18 @@ describe('system-health-display helpers', () => {
     expect(isHealthDegraded(multiFailure)).toBe(true);
     expect(getHealthIssueCodes(multiFailure)).toEqual(['database_blocked', 'auth_corrupt', 'identity_mismatch']);
 
-    const memoryAndCacheFailure = makeHealth({
+    const memoryAndUnverifiedIdentity = makeHealth({
       ok: false,
       readiness: 'degraded',
       storage: {
         available: false,
-        reason: 'Configured library storage is unavailable.',
+        reason: 'Configured library root identity could not be verified.',
         usingInMemoryDatabase: true,
         persistenceMode: 'explicit_memory',
         libraryIdentityState: 'unverified'
       }
     });
-    expect(getHealthIssueCodes(memoryAndCacheFailure)).toEqual(['memory_database', 'storage_unavailable']);
+    expect(getHealthIssueCodes(memoryAndUnverifiedIdentity)).toEqual(['memory_database', 'identity_unverified']);
   });
 
   it('extracts structured RequestError fields and nested safetyGuard payloads safely', () => {

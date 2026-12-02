@@ -748,6 +748,11 @@
           "step1": "Comprueba si se conectó otro disco, cambió la letra de unidad o la subcarpeta es incorrecta.",
           "step2": "Conecta el volumen esperado y pulsa Volver a comprobar salud."
         },
+        "identity_unverified": {
+          "title": "No se pudo verificar la identidad raíz de la biblioteca (modo protegido)",
+          "step1": "Comprueba el acceso a la base de datos, los permisos de caché y el montaje del directorio raíz.",
+          "step2": "Pulsa Volver a comprobar salud tras resolver el problema; no reconstruyas el índice sin verificar."
+        },
         "relocation_required": {
           "title": "Cambió la ruta raíz configurada de la biblioteca",
           "step1": "Si la letra de unidad cambió temporalmente, restaura la original y vuelve a comprobar.",

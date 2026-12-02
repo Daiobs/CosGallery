@@ -12,9 +12,11 @@ export type ScanSafetyGuardReasonCode =
   | 'LIBRARY_ROOT_TOPOLOGY_INVALID'
   | 'EMPTY_LIBRARY_ROOT'
   | 'LIBRARY_IDENTITY_MISMATCH'
+  | 'LIBRARY_IDENTITY_UNVERIFIED'
   | 'LIBRARY_RELOCATION_REQUIRED'
   | 'MASS_CREATOR_DISAPPEARANCE'
   | 'MASS_WORK_DISAPPEARANCE'
+  | 'MASS_MEDIA_DISAPPEARANCE'
   | 'SINGLE_CREATOR_WIPED'
   | 'DISCOVERY_IO_ERROR'
   | 'CONFIRMATION_INVALID_OR_EXPIRED'
@@ -27,6 +29,8 @@ export interface ScanSafetyGuardMetrics {
   unexplainedMissingCreators: number;
   indexedActiveWorks: number;
   unexplainedMissingWorks: number;
+  indexedActiveImages?: number;
+  unexplainedMissingImages?: number;
   wipedCreators: string[];
   ioErrorCount: number;
 }
@@ -34,7 +38,7 @@ export interface ScanSafetyGuardMetrics {
 export interface ScanSafetyGuardReport {
   blocked: boolean;
   code: ScanSafetyGuardReasonCode;
-  rule: 'IDENTITY' | 'R1' | 'R2' | 'R3' | 'R4' | 'R5' | 'CONFIRMATION' | 'CATALOG_REVERIFY';
+  rule: 'IDENTITY' | 'R1' | 'R2' | 'R3' | 'R4' | 'R5' | 'R6' | 'CONFIRMATION' | 'CATALOG_REVERIFY';
   message: string;
   identityState: LibraryIdentityState;
   canConfirm: boolean;
@@ -108,6 +112,7 @@ export interface ScanCoverageBaseline {
   creators: Map<number, BaselineCreatorRecord>;
   indexedActiveCreators: number;
   indexedActiveWorks: number;
+  indexedActiveImages: number;
 }
 
 export interface ResolvedDeferredAbsences {
@@ -120,6 +125,7 @@ export interface ResolvedDeferredAbsences {
   deferredTopologySignatures: string[];
   unexplainedMissingCreators: string[];
   unexplainedMissingWorks: string[];
+  unexplainedMissingImages: string[];
   wipedCreators: string[];
 }
 
@@ -178,7 +184,8 @@ export function createEmptyCoverageBaseline(): ScanCoverageBaseline {
   return {
     creators: new Map(),
     indexedActiveCreators: 0,
-    indexedActiveWorks: 0
+    indexedActiveWorks: 0,
+    indexedActiveImages: 0
   };
 }
 
@@ -325,10 +332,38 @@ export function captureScanCoverageBaseline(
     indexedActiveWorks += record.activeWorkPaths.size > 0 ? record.activeWorkPaths.size : 1;
   }
 
+  // O(1)-memory active media count for R6 mass-media disappearance guardrail (CG5-07).
+  let indexedActiveImages = 0;
+  if (creators.size > 0) {
+    if (options.scopedCreatorNames && options.scopedCreatorNames.size > 0) {
+      const creatorIds = [...creators.keys()];
+      for (let i = 0; i < creatorIds.length; i += SQL_IN_CHUNK_SIZE) {
+        const chunk = creatorIds.slice(i, i + SQL_IN_CHUNK_SIZE);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const row = database
+          .prepare(
+            `SELECT COUNT(*) AS count
+             FROM images AS i
+             JOIN folders AS f ON f.id = i.folder_id
+             WHERE i.is_deleted = 0 AND i.is_trashed = 0
+               AND (i.folder_id IN (${placeholders}) OR f.carousel_owner_folder_id IN (${placeholders}))`
+          )
+          .get(...chunk, ...chunk) as { count: number } | undefined;
+        indexedActiveImages += Number(row?.count ?? 0);
+      }
+    } else {
+      const row = database
+        .prepare('SELECT COUNT(*) AS count FROM images WHERE is_deleted = 0 AND is_trashed = 0')
+        .get() as { count: number } | undefined;
+      indexedActiveImages = Number(row?.count ?? 0);
+    }
+  }
+
   return {
     creators,
     indexedActiveCreators: creators.size,
-    indexedActiveWorks
+    indexedActiveWorks,
+    indexedActiveImages
   };
 }
 
@@ -563,6 +598,13 @@ export function resolveDeferredAbsences(
     }
   }
 
+  const unexplainedMissingImages: string[] = [];
+  for (const imagePath of missingImagePaths) {
+    if (!isExplainedPath(imagePath, excludedRules, removedPaths)) {
+      unexplainedMissingImages.push(imagePath);
+    }
+  }
+
   const deferredTopologySignatures = plan.deferredTopologyCommits
     .map((entry) => `${normalizePath(entry.creatorPath)}:${[...entry.retiredLegacyPostIds].sort((a, b) => a - b).join(',')}`)
     .sort((a, b) => a.localeCompare(b));
@@ -584,6 +626,7 @@ export function resolveDeferredAbsences(
     deferredTopologySignatures,
     unexplainedMissingCreators: unexplainedMissingCreators.sort((a, b) => a.localeCompare(b)),
     unexplainedMissingWorks: unexplainedMissingWorks.sort((a, b) => a.localeCompare(b)),
+    unexplainedMissingImages: unexplainedMissingImages.sort((a, b) => a.localeCompare(b)),
     wipedCreators: wipedCreators.sort((a, b) => a.localeCompare(b))
   };
 }
@@ -711,19 +754,34 @@ export function evaluateScanSafetyGate(input: EvaluateScanSafetyGateInput): Eval
     unexplainedMissingCreators: input.resolvedAbsences.unexplainedMissingCreators.length,
     indexedActiveWorks: input.baseline.indexedActiveWorks,
     unexplainedMissingWorks: input.resolvedAbsences.unexplainedMissingWorks.length,
+    indexedActiveImages: input.baseline.indexedActiveImages,
+    unexplainedMissingImages: input.resolvedAbsences.unexplainedMissingImages.length,
     wipedCreators: input.resolvedAbsences.wipedCreators,
     ioErrorCount: input.ioErrorCount
   };
 
-  // 1. Mid-scan root disappearance or identity drift (NEVER confirmable).
+  // 1. Mid-scan root disappearance, physical identity drift (dev/ino), or unverified/blocking state (NEVER confirmable).
+  const rootPhysicalDrifted = Boolean(
+    (input.preScanPreflight.rootDeviceId
+      && input.postScanPreflight.rootDeviceId
+      && input.preScanPreflight.rootDeviceId !== input.postScanPreflight.rootDeviceId)
+    || (input.preScanPreflight.rootInode
+      && input.postScanPreflight.rootInode
+      && input.preScanPreflight.rootInode !== input.postScanPreflight.rootInode)
+  );
   if (
     input.postScanPreflight.blocking
+    || rootPhysicalDrifted
     || (input.preScanPreflight.galleryRootRealPath
       && input.postScanPreflight.galleryRootRealPath
       && foldPathKey(input.preScanPreflight.galleryRootRealPath) !== foldPathKey(input.postScanPreflight.galleryRootRealPath))
   ) {
     missingDigestRegistry.invalidate(input.confirmMissingDigest);
-    const code: ScanSafetyGuardReasonCode = input.postScanPreflight.reasonCode ?? 'LIBRARY_IDENTITY_MISMATCH';
+    const code: ScanSafetyGuardReasonCode =
+      input.postScanPreflight.reasonCode ?? 'LIBRARY_IDENTITY_MISMATCH';
+    const message = rootPhysicalDrifted
+      ? 'Library root physical volume or directory identity changed during scan.'
+      : (input.postScanPreflight.detail ?? input.postScanPreflight.sanitizedReason ?? 'Library root changed or became unavailable during scan.');
     return {
       allowAbsenceCommit: false,
       discoveryTrusted: false,
@@ -731,8 +789,8 @@ export function evaluateScanSafetyGate(input: EvaluateScanSafetyGateInput): Eval
         blocked: true,
         code,
         rule: 'IDENTITY',
-        message: input.postScanPreflight.detail ?? input.postScanPreflight.sanitizedReason ?? 'Library root changed or became unavailable during scan.',
-        identityState: input.postScanPreflight.state,
+        message,
+        identityState: rootPhysicalDrifted && !input.postScanPreflight.blocking ? 'identity_mismatch' : input.postScanPreflight.state,
         canConfirm: false,
         missingDigest: null,
         missingDigestExpiresAt: null,
@@ -780,8 +838,8 @@ export function evaluateScanSafetyGate(input: EvaluateScanSafetyGateInput): Eval
     };
   }
 
-  // 4. Evaluate coverage anomaly rules R1–R4 on unexplained disappearances.
-  let triggeredRule: 'R1' | 'R2' | 'R3' | 'R4' | null = null;
+  // 4. Evaluate coverage anomaly rules R1–R4 & R6 on unexplained disappearances.
+  let triggeredRule: 'R1' | 'R2' | 'R3' | 'R4' | 'R6' | null = null;
   let triggeredCode: ScanSafetyGuardReasonCode | null = null;
   let triggeredMessage: string | null = null;
 
@@ -835,6 +893,24 @@ export function evaluateScanSafetyGate(input: EvaluateScanSafetyGateInput): Eval
     triggeredRule = 'R4';
     triggeredCode = 'SINGLE_CREATOR_WIPED';
     triggeredMessage = `Creator(s) with >= ${SINGLE_CREATOR_WIPE_WORK_THRESHOLD} active works dropped to 0 works (${wipedCreators.slice(0, 5).join(', ')}); confirmation is required.`;
+  }
+
+  // Rule R6 (CG5-07): Creator & work directories remain present, yet a large share of active media files disappeared.
+  if (!triggeredRule) {
+    const indexedActiveImages = input.baseline.indexedActiveImages;
+    const unexplainedMissingImages = input.resolvedAbsences.unexplainedMissingImages.length;
+    if (
+      (indexedActiveImages >= 20
+        && unexplainedMissingImages >= 10
+        && unexplainedMissingImages / indexedActiveImages >= 0.3)
+      || (indexedActiveImages >= 10
+        && indexedActiveImages < 20
+        && unexplainedMissingImages / indexedActiveImages >= 0.5)
+    ) {
+      triggeredRule = 'R6';
+      triggeredCode = 'MASS_MEDIA_DISAPPEARANCE';
+      triggeredMessage = `${unexplainedMissingImages} of ${indexedActiveImages} active media file(s) disappeared unexpectedly while creator/work directories remained present; confirmation is required.`;
+    }
   }
 
   if (!triggeredRule || !triggeredCode || !triggeredMessage) {

@@ -541,14 +541,31 @@ function buildPlan(database: DatabaseSync, input: ReconcileCreatorWorkPostTopolo
     const desiredIds = new Set(entry.items.map((item) => item.imageId));
     const extraItems = currentItems.filter((item) => !desiredIds.has(item.imageId));
     if (extraItems.length > 0) {
-      addConflict(conflicts, {
-        code: 'POST_ITEM_ACTIVE_OWNER_CONFLICT',
-        message: `Active destination Post ${post!.id} contains media outside ${entry.sourcePath}`,
-        targetSourcePath: entry.sourcePath,
-        currentOwnerPostId: post!.id,
-        expectedDestinationPostId: post!.id,
-        imageIds: extraItems.map((item) => item.imageId)
+      const extraImageRows = listByIds<ImageRow>(database, 'images', extraItems.map((item) => item.imageId));
+      const extraImageById = new Map(extraImageRows.map((row) => [row.id, row]));
+      const conflictingExtraItems = extraItems.filter((item) => {
+        const extraImage = extraImageById.get(item.imageId);
+        if (!extraImage) return false;
+        const normalizedRel = normalizePath(extraImage.relative_path);
+        const belongsToThisWork =
+          extraImage.folder_id === entry.workFolderId
+          && normalizedRel.startsWith(`${entry.sourcePath}/`);
+        const missingFromDisk = !input.pathExists(normalizedRel);
+        if (belongsToThisWork && (extraImage.is_deleted === 1 || (extraImage.is_trashed === 0 && missingFromDisk))) {
+          return false;
+        }
+        return true;
       });
+      if (conflictingExtraItems.length > 0) {
+        addConflict(conflicts, {
+          code: 'POST_ITEM_ACTIVE_OWNER_CONFLICT',
+          message: `Active destination Post ${post!.id} contains media outside ${entry.sourcePath}`,
+          targetSourcePath: entry.sourcePath,
+          currentOwnerPostId: post!.id,
+          expectedDestinationPostId: post!.id,
+          imageIds: conflictingExtraItems.map((item) => item.imageId)
+        });
+      }
     }
     const needsMetadataUpdate = Boolean(post && (
       post.folder_id !== input.ownerFolderId

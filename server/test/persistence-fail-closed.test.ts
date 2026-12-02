@@ -383,6 +383,74 @@ describe.sequential('W1-S2A persistence fail-closed, init-db, auth state machine
       ).toThrow(DatabaseOpenGuardError);
     });
 
+    it('isolates NODE_ENV=test from linked main Git repo, sibling worktrees, and arbitrary paths outside temp (CG5-03)', async () => {
+      const root = await makeTempDir('cosgallery-cg5-03-');
+      const fakeMainRepo = path.join(root, 'main-repo');
+      const fakeWorktree = path.join(root, 'temp-root', 'wt-candidate');
+      const fakeSiblingWorktree = path.join(root, 'temp-root', 'wt-sibling');
+      const allowedTempRoot = path.join(root, 'temp-root');
+      const outsideHostDir = path.join(root, 'host-prod-data');
+
+      // Build a real Git worktree pointer structure (fakeWorktree/.git -> fakeMainRepo/.git/worktrees/wt-candidate).
+      const worktreeGitDir = path.join(fakeMainRepo, '.git', 'worktrees', 'wt-candidate');
+      await fs.mkdir(worktreeGitDir, { recursive: true });
+      await fs.writeFile(path.join(worktreeGitDir, 'commondir'), '../..\n', 'utf8');
+      await fs.mkdir(fakeWorktree, { recursive: true });
+      await fs.writeFile(path.join(fakeWorktree, '.git'), `gitdir: ${worktreeGitDir}\n`, 'utf8');
+      await fs.mkdir(fakeSiblingWorktree, { recursive: true });
+      await fs.writeFile(path.join(fakeSiblingWorktree, '.git'), `gitdir: ${worktreeGitDir}\n`, 'utf8');
+      await fs.mkdir(outsideHostDir, { recursive: true });
+
+      // 1) Main repo DB must be rejected when running from linked temp worktree.
+      const mainRepoDb = path.join(fakeMainRepo, 'data', 'db', 'gallery.sqlite');
+      expect(
+        isIsolatedTestDatabaseAllowed(mainRepoDb, {
+          nodeEnv: 'test',
+          repoRoot: fakeWorktree,
+          tempRoot: allowedTempRoot
+        })
+      ).toBe(false);
+      expect(() =>
+        assertPersistentDatabaseOpenAllowed(mainRepoDb, {
+          mode: 'write',
+          allowCreateInIsolatedTest: true,
+          nodeEnv: 'test',
+          repoRoot: fakeWorktree,
+          tempRoot: allowedTempRoot
+        })
+      ).toThrow(DatabaseOpenGuardError);
+
+      // 2) Sibling Git worktree inside tempRoot must also be rejected.
+      const siblingWorktreeDb = path.join(fakeSiblingWorktree, 'data', 'db', 'gallery.sqlite');
+      expect(
+        isIsolatedTestDatabaseAllowed(siblingWorktreeDb, {
+          nodeEnv: 'test',
+          repoRoot: fakeWorktree,
+          tempRoot: allowedTempRoot
+        })
+      ).toBe(false);
+
+      // 3) Arbitrary non-temp host path outside tempRoot must be rejected even though outside repoRoot.
+      const outsideHostDb = path.join(outsideHostDir, 'db', 'gallery.sqlite');
+      expect(
+        isIsolatedTestDatabaseAllowed(outsideHostDb, {
+          nodeEnv: 'test',
+          repoRoot: fakeWorktree,
+          tempRoot: allowedTempRoot
+        })
+      ).toBe(false);
+
+      // 4) Clean non-Git subdirectory strictly inside tempRoot is allowed.
+      const isolatedTestDb = path.join(allowedTempRoot, 'vitest-isolated-run', 'db', 'gallery.sqlite');
+      expect(
+        isIsolatedTestDatabaseAllowed(isolatedTestDb, {
+          nodeEnv: 'test',
+          repoRoot: fakeWorktree,
+          tempRoot: allowedTempRoot
+        })
+      ).toBe(true);
+    });
+
     it('guards against stat-to-open disappearance race and removes only the newly created empty stub', async () => {
       const root = await makeTempDir('cosgallery-guard-race-');
       const dbPath = path.join(root, 'db', 'gallery.sqlite');
@@ -1299,7 +1367,7 @@ describe.sequential('W1-S2A persistence fail-closed, init-db, auth state machine
           readiness: 'degraded',
           authState: 'corrupt',
           storage: {
-            available: true,
+            available: false,
             reason: 'Configured database is unavailable.',
             usingInMemoryDatabase: false,
             persistenceMode: 'blocked',
@@ -1314,6 +1382,143 @@ describe.sequential('W1-S2A persistence fail-closed, init-db, auth state machine
         });
       } finally {
         vi.doUnmock('../src/services/reel-video-format.js');
+        databaseManager.close();
+      }
+    });
+
+    it('flips persistent writability to blocked on runtime DB faults and blocks file side effects (CG5-05)', async () => {
+      const root = await makeTempDir('cosgallery-cg5-05-runtime-fault-');
+      const galleryRoot = path.join(root, 'gallery');
+      const dbDir = path.join(root, 'data', 'db');
+      const dbPath = path.join(dbDir, 'gallery.sqlite');
+      await fs.mkdir(path.join(galleryRoot, 'Alice', 'Work01'), { recursive: true });
+      const originalFile = path.join(galleryRoot, 'Alice', 'Work01', '01.jpg');
+      await fs.writeFile(originalFile, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+      await fs.mkdir(path.join(root, 'data', 'thumbnails'), { recursive: true });
+      await fs.mkdir(path.join(root, 'data', 'previews'), { recursive: true });
+      initializePersistentDatabase({ databasePath: dbPath, dataRoot: path.join(root, 'data') });
+
+      vi.stubEnv('NODE_ENV', 'test');
+      vi.stubEnv('COS_GALLERY_MODE', 'true');
+      vi.stubEnv('DATA_ROOT', path.join(root, 'data'));
+      vi.stubEnv('GALLERY_ROOT', galleryRoot);
+      vi.stubEnv('DB_DIR', dbDir);
+      vi.stubEnv('THUMBNAILS_DIR', path.join(root, 'data', 'thumbnails'));
+      vi.stubEnv('PREVIEWS_DIR', path.join(root, 'data', 'previews'));
+      vi.stubEnv('BACKUP_ROOT', path.join(root, 'backups'));
+      vi.resetModules();
+
+      vi.doMock('../src/services/derivative-service.js', () => ({
+        generateDerivatives: vi.fn(async (_src: string, relativePath: string) => ({
+          width: 800,
+          height: 600,
+          takenAt: null,
+          durationMs: null,
+          mediaType: 'image' as const,
+          playbackStrategy: 'preview' as const,
+          isAnimated: false,
+          thumbnailPath: `${relativePath}.thumb.webp`,
+          previewPath: `${relativePath}.preview.webp`,
+          generatedThumbnail: false,
+          generatedPreview: false
+        })),
+        generateThumbnailDerivative: vi.fn(async () => ({
+          width: 800,
+          height: 600,
+          takenAt: null,
+          durationMs: null,
+          mediaType: 'image' as const,
+          playbackStrategy: 'preview' as const,
+          isAnimated: false,
+          thumbnailPath: 'thumb.webp',
+          previewPath: 'preview.webp',
+          generatedThumbnail: false,
+          generatedPreview: false
+        })),
+        readMediaMetadata: vi.fn(async () => ({
+          width: 800,
+          height: 600,
+          takenAt: null,
+          durationMs: null,
+          mediaType: 'image' as const,
+          playbackStrategy: 'preview' as const,
+          isAnimated: false
+        }))
+      }));
+
+      const { databaseManager, withImmediateTransaction } = await import('../src/db/database.js');
+      const { storageService } = await import('../src/services/storage-service.js');
+      const { scannerService } = await import('../src/services/scanner-service.js');
+      const { permanentDeletionService } = await import('../src/services/permanent-deletion-service.js');
+      const { postRepository } = await import('../src/db/repositories.js');
+      const { apiRouter } = await import('../src/routes/api.js');
+
+      try {
+        // Initial healthy state: scan indexes the work and DB is persistent writable.
+        const initialScan = await scannerService.scanAll('initial');
+        expect(initialScan?.status).toBe('completed');
+        const post = postRepository.findBySourcePath('Alice/Work01');
+        expect(post).toBeTruthy();
+        expect(storageService.isPersistentDatabaseWritable()).toBe(true);
+
+        const app = express();
+        app.use(express.json());
+        app.use('/api', apiRouter);
+        const host = { host: 'localhost:4141' };
+
+        const healthy = await requestTestApp(app, 'GET', '/api/health', host);
+        expect(healthy.body.readiness).toBe('ready');
+        expect(healthy.body.capabilities.databaseWritable).toBe(true);
+
+        // Fault 1: Fatal SQLite persistence error during an immediate transaction trips blocked mode immediately.
+        expect(() =>
+          withImmediateTransaction(databaseManager.connection, () => {
+            throw Object.assign(new Error('attempt to write a readonly database'), {
+              errcode: 8,
+              errstr: 'SQLITE_READONLY'
+            });
+          })
+        ).toThrow(/readonly database/i);
+
+        expect(storageService.isPersistentDatabaseWritable()).toBe(false);
+        const blockedHealth = await requestTestApp(app, 'GET', '/api/health', host);
+        expect(blockedHealth.body).toMatchObject({
+          ok: false,
+          readiness: 'degraded',
+          storage: {
+            available: false,
+            persistenceMode: 'blocked',
+            libraryIdentityState: 'unverified'
+          },
+          capabilities: {
+            databaseWritable: false,
+            libraryReadable: false,
+            libraryMutationsAllowed: false
+          }
+        });
+
+        // File side effects (permanent deletion & scan) must fail closed without touching original files or creating quarantine.
+        await expect(permanentDeletionService.deletePost(post!.id)).rejects.toThrow(/Persistent database is unavailable/i);
+        expect(fsSync.existsSync(originalFile)).toBe(true);
+        expect(fsSync.existsSync(path.join(galleryRoot, '.foldergram-delete-quarantine'))).toBe(false);
+        await expect(scannerService.scanAll('manual')).rejects.toThrow(/Persistent database is unavailable/i);
+
+        // Fault 2: Runtime on-disk DB identity drift (unlink/replace) is caught by storageService runtime probe.
+        storageService.markDatabaseReady();
+        expect(storageService.isPersistentDatabaseWritable()).toBe(true);
+        storageService.setOpenedDatabaseIdentity({
+          path: dbPath,
+          dev: 999_999n,
+          ino: 999_999n
+        });
+        expect(storageService.isPersistentDatabaseWritable()).toBe(false);
+        const driftedHealth = await requestTestApp(app, 'GET', '/api/health', host);
+        expect(driftedHealth.body.storage.persistenceMode).toBe('blocked');
+        expect(driftedHealth.body.capabilities.databaseWritable).toBe(false);
+        await expect(permanentDeletionService.deletePost(post!.id)).rejects.toThrow(/Persistent database is unavailable/i);
+        expect(fsSync.existsSync(originalFile)).toBe(true);
+      } finally {
+        vi.doUnmock('../src/services/derivative-service.js');
         databaseManager.close();
       }
     });

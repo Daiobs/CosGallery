@@ -1076,4 +1076,310 @@ describe.sequential('W1-S1A read-only storage probe, root identity preflight & d
       }
     });
   });
+
+  describe('8. External review regressions (CG5-01, CG5-02, CG5-04, CG5-06, CG5-07)', () => {
+    it('blocks unverified library identity across /api/health, scanAll, catalog reconcile, and permanent deletion (CG5-01)', async () => {
+      const env = await setupIsolatedEnv('cg5-01-unverified-fail-closed');
+      try {
+        await createMediaFile(env.galleryRoot, 'Alice/Work01/01.jpg', 'alice-1');
+        expect((await env.scannerService.scanAll('initial'))?.status).toBe('completed');
+        const post = env.repos.postRepository.findBySourcePath('Alice/Work01');
+        expect(post).toBeTruthy();
+
+        // Pure skipDatabaseCheck preflight must fail closed as blocking 'unverified'.
+        const skippedPreflight = env.libraryIdentityService.preflight({ skipDatabaseCheck: true });
+        expect(skippedPreflight.state).toBe('unverified');
+        expect(skippedPreflight.blocking).toBe(true);
+        expect(skippedPreflight.reasonCode).toBe('LIBRARY_IDENTITY_UNVERIFIED');
+
+        const unverifiedSpy = vi
+          .spyOn(env.libraryIdentityService, 'preflight')
+          .mockReturnValue(skippedPreflight);
+        try {
+          const app = env.createApp();
+          const headers = { host: 'localhost:4141', 'x-foldergram-intent': '1' };
+
+          // 1) /api/health degrades cleanly and blocks library reads/mutations.
+          const healthRes = await requestTestApp(app, 'GET', '/api/health', headers);
+          expect(healthRes.status).toBe(200);
+          expect(healthRes.body).toMatchObject({
+            ok: false,
+            readiness: 'degraded',
+            storage: {
+              available: false,
+              libraryIdentityState: 'unverified'
+            },
+            capabilities: {
+              libraryReadable: false,
+              libraryMutationsAllowed: false
+            }
+          });
+
+          // 2) Full scan blocks without soft-deleting and cannot be force-confirmed.
+          const blockedScan = await env.scannerService.scanAll('manual');
+          expect(blockedScan?.safetyGuard?.blocked).toBe(true);
+          expect(blockedScan?.safetyGuard?.code).toBe('LIBRARY_IDENTITY_UNVERIFIED');
+          expect(blockedScan?.safetyGuard?.canConfirm).toBe(false);
+          expect(blockedScan?.discoveryTrusted).toBe(false);
+
+          // 3) Archive catalog reconcile refuses to write under unverified identity.
+          await expect(
+            new env.ArchiveCatalogService(env.databaseManager.connection).reconcileLocalRoot(
+              env.galleryRoot,
+              undefined,
+              { verifyGalleryRootIdentity: true }
+            )
+          ).rejects.toThrow(/LIBRARY_IDENTITY_UNVERIFIED|unverified/i);
+
+          // 4) Permanent deletion refuses and leaves original file untouched.
+          await expect(env.permanentDeletionService.deletePost(post!.id)).rejects.toThrow(
+            /LIBRARY_IDENTITY_UNVERIFIED|unverified/i
+          );
+          expect(fsSync.existsSync(path.join(env.galleryRoot, 'Alice/Work01/01.jpg'))).toBe(true);
+        } finally {
+          unverifiedSpy.mockRestore();
+        }
+      } finally {
+        env.cleanup();
+      }
+    });
+
+    it('blocks work-level newly-missing disappearance in catalog second scan while preserving confirmed deletions (CG5-02)', async () => {
+      const env = await setupIsolatedEnv('cg5-02-catalog-work-guard');
+      try {
+        for (let i = 1; i <= 5; i += 1) {
+          await createMediaFile(env.galleryRoot, `Alice/Work0${i}/01.jpg`, `work-${i}`);
+        }
+        const initOutcome = await env.scannerService.scanAllAndRefreshCatalog('initial');
+        expect(initOutcome.discoveryTrusted).toBe(true);
+        expect(initOutcome.archiveCatalog).not.toBeNull();
+
+        const countActiveLocalWorks = () =>
+          Number(
+            (
+              env.databaseManager.connection
+                .prepare('SELECT COUNT(*) AS count FROM archive_catalog_local_works WHERE is_active = 1')
+                .get() as { count: number }
+            ).count
+          );
+        expect(countActiveLocalWorks()).toBe(5);
+
+        // Subcase A: Top-level creator dir stays intact, but 1 verified work disappears between full scan and catalog second scan.
+        const movedWork5 = path.join(env.root, 'moved-work05');
+        const origReconcile = env.ArchiveCatalogService.prototype.reconcileLocalRoot;
+        const driftSpy = vi.spyOn(env.ArchiveCatalogService.prototype, 'reconcileLocalRoot').mockImplementation(
+          async function (this: InstanceType<typeof env.ArchiveCatalogService>, rootPath, onProgress, safetyOptions) {
+            await fs.rename(path.join(env.galleryRoot, 'Alice/Work05'), movedWork5);
+            return origReconcile.call(this, rootPath, onProgress, safetyOptions);
+          }
+        );
+        try {
+          const drifted = await env.scannerService.scanAllAndRefreshCatalog('manual');
+          expect(drifted.discoveryTrusted).toBe(false);
+          expect(drifted.archiveCatalog).toBeNull();
+          expect(drifted.safetyGuard?.blocked).toBe(true);
+          expect(drifted.safetyGuard?.code).toBe('CATALOG_ROOT_REVERIFY_FAILED');
+          expect(countActiveLocalWorks()).toBe(5);
+        } finally {
+          driftSpy.mockRestore();
+          await fs.rename(movedWork5, path.join(env.galleryRoot, 'Alice/Work05'));
+        }
+
+        // Subcase B: Standalone reconcileLocalRoot blocks mass work disappearance (>= 25% of 5 works) while creator dir remains.
+        const movedWork3 = path.join(env.root, 'moved-work03');
+        const movedWork4 = path.join(env.root, 'moved-work04');
+        await fs.rename(path.join(env.galleryRoot, 'Alice/Work03'), movedWork3);
+        await fs.rename(path.join(env.galleryRoot, 'Alice/Work04'), movedWork4);
+        await fs.rename(path.join(env.galleryRoot, 'Alice/Work05'), movedWork5);
+        try {
+          await expect(
+            new env.ArchiveCatalogService(env.databaseManager.connection).reconcileLocalRoot(env.galleryRoot)
+          ).rejects.toThrow(/作品级异常缺失|LocalWork/);
+          expect(countActiveLocalWorks()).toBe(5);
+
+          // Subcase C: Once confirmed via scanAllAndRefreshCatalog + confirmMissingDigest (3/5 = 60% triggers R2),
+          // those 3 confirmed missing works deactivate cleanly while the remaining 2 stay active.
+          const preview = await env.scannerService.scanAllAndRefreshCatalog('manual');
+          expect(preview.safetyGuard?.blocked).toBe(true);
+          expect(preview.safetyGuard?.canConfirm).toBe(true);
+          expect(preview.safetyGuard?.missingDigest).toBeTruthy();
+
+          const confirmed = await env.scannerService.scanAllAndRefreshCatalog('manual', {
+            confirmMissingDigest: preview.safetyGuard!.missingDigest!
+          });
+          expect(confirmed.discoveryTrusted).toBe(true);
+          expect(confirmed.archiveCatalog).not.toBeNull();
+          expect(countActiveLocalWorks()).toBe(2);
+        } finally {
+          if (fsSync.existsSync(movedWork3)) await fs.rename(movedWork3, path.join(env.galleryRoot, 'Alice/Work03'));
+          if (fsSync.existsSync(movedWork4)) await fs.rename(movedWork4, path.join(env.galleryRoot, 'Alice/Work04'));
+          if (fsSync.existsSync(movedWork5)) await fs.rename(movedWork5, path.join(env.galleryRoot, 'Alice/Work05'));
+        }
+      } finally {
+        env.cleanup();
+      }
+    });
+
+    it('blocks rebuildLibraryIndex and POST /api/admin/rebuild-index on identity_mismatch, unverified, and empty relocated root (CG5-04)', async () => {
+      const env = await setupIsolatedEnv('cg5-04-rebuild-blocks');
+      try {
+        await createMediaFile(env.galleryRoot, 'Alice/Work01/01.jpg', 'alice');
+        await createMediaFile(env.galleryRoot, 'Bob/Work02/01.jpg', 'bob');
+        expect((await env.scannerService.scanAll('initial'))?.status).toBe('completed');
+
+        const app = env.createApp();
+        const headers = { host: 'localhost:4141', 'x-foldergram-intent': '1' };
+
+        // 1) Wrong-disk contents (identity_mismatch) must block rebuild with HTTP 409 and preserve existing DB rows.
+        const backupAlice = path.join(env.root, 'bak-alice');
+        const backupBob = path.join(env.root, 'bak-bob');
+        await fs.rename(path.join(env.galleryRoot, 'Alice'), backupAlice);
+        await fs.rename(path.join(env.galleryRoot, 'Bob'), backupBob);
+        await createMediaFile(env.galleryRoot, 'ForeignDisk/Other01/01.jpg', 'foreign');
+        try {
+          const mismatchRes = await requestTestApp(app, 'POST', '/api/admin/rebuild-index', headers, {});
+          expect(mismatchRes.status).toBe(409);
+          expect(mismatchRes.body).toMatchObject({
+            ok: false,
+            code: 'LIBRARY_IDENTITY_MISMATCH',
+            libraryIdentityState: 'identity_mismatch'
+          });
+          expect(env.repos.postRepository.findBySourcePath('Alice/Work01')?.is_deleted).toBe(0);
+          expect(env.repos.postRepository.findBySourcePath('Bob/Work02')?.is_deleted).toBe(0);
+        } finally {
+          await fs.rm(path.join(env.galleryRoot, 'ForeignDisk'), { recursive: true, force: true });
+          await fs.rename(backupAlice, path.join(env.galleryRoot, 'Alice'));
+          await fs.rename(backupBob, path.join(env.galleryRoot, 'Bob'));
+        }
+
+        // 2) Unverified identity must also block rebuild with HTTP 409.
+        const unverifiedSpy = vi
+          .spyOn(env.libraryIdentityService, 'preflight')
+          .mockReturnValue(env.libraryIdentityService.preflight({ skipDatabaseCheck: true }));
+        try {
+          const unverifiedRes = await requestTestApp(app, 'POST', '/api/admin/rebuild-index', headers, {});
+          expect(unverifiedRes.status).toBe(409);
+          expect(unverifiedRes.body).toMatchObject({
+            ok: false,
+            code: 'LIBRARY_IDENTITY_UNVERIFIED',
+            libraryIdentityState: 'unverified'
+          });
+          expect(env.repos.postRepository.findBySourcePath('Alice/Work01')?.is_deleted).toBe(0);
+        } finally {
+          unverifiedSpy.mockRestore();
+        }
+
+        // 3) Relocation required pointing at an EMPTY root must also refuse rebuild.
+        env.repos.appSettingsRepository.set('library.last_successful_gallery_root', path.join(env.root, 'old-root'));
+        await fs.rename(path.join(env.galleryRoot, 'Alice'), backupAlice);
+        await fs.rename(path.join(env.galleryRoot, 'Bob'), backupBob);
+        try {
+          const emptyRelocRes = await requestTestApp(app, 'POST', '/api/admin/rebuild-index', headers, {});
+          expect(emptyRelocRes.status).toBe(409);
+          expect(emptyRelocRes.body).toMatchObject({
+            ok: false,
+            code: 'EMPTY_LIBRARY_ROOT',
+            libraryIdentityState: 'empty_mismatch'
+          });
+          expect(env.repos.postRepository.findBySourcePath('Alice/Work01')?.is_deleted).toBe(0);
+        } finally {
+          await fs.rename(backupAlice, path.join(env.galleryRoot, 'Alice'));
+          await fs.rename(backupBob, path.join(env.galleryRoot, 'Bob'));
+        }
+      } finally {
+        env.cleanup();
+      }
+    });
+
+    it('detects same-path physical root replacement (dev/ino drift) within a session even when folder names match (CG5-06)', async () => {
+      const env = await setupIsolatedEnv('cg5-06-same-path-physical-swap');
+      try {
+        await createMediaFile(env.galleryRoot, 'Alice/Work01/01.jpg', 'orig');
+        expect((await env.scannerService.scanAll('initial'))?.status).toBe('completed');
+
+        const verifiedBefore = env.libraryIdentityService.preflight();
+        expect(verifiedBefore.state).toBe('verified');
+        expect(verifiedBefore.rootInode).toBeTruthy();
+
+        // Replace galleryRoot at the EXACT SAME path with a brand-new directory containing identically named folders.
+        const originalBackup = path.join(env.root, 'gallery-original-physical');
+        await fs.rename(env.galleryRoot, originalBackup);
+        await createMediaFile(env.galleryRoot, 'Alice/Work01/01.jpg', 'decoy-same-name');
+        try {
+          const swapped = env.libraryIdentityService.preflight();
+          expect(swapped.state).toBe('identity_mismatch');
+          expect(swapped.blocking).toBe(true);
+          expect(swapped.reasonCode).toBe('LIBRARY_IDENTITY_MISMATCH');
+          expect(swapped.detail).toMatch(/physical volume or directory identity changed/i);
+
+          const blockedScan = await env.scannerService.scanAll('manual');
+          expect(blockedScan?.safetyGuard?.blocked).toBe(true);
+          expect(blockedScan?.safetyGuard?.code).toBe('LIBRARY_IDENTITY_MISMATCH');
+          expect(blockedScan?.safetyGuard?.canConfirm).toBe(false);
+        } finally {
+          await fs.rm(env.galleryRoot, { recursive: true, force: true });
+          await fs.rename(originalBackup, env.galleryRoot);
+        }
+
+        // Restoring the original physical directory recovers cleanly to 'verified'.
+        const restored = env.libraryIdentityService.preflight();
+        expect(restored.state).toBe('verified');
+        expect(restored.blocking).toBe(false);
+      } finally {
+        env.cleanup();
+      }
+    });
+
+    it('triggers confirmable R6 MASS_MEDIA_DISAPPEARANCE when creator and work dirs exist but >=30% of >=20 media files vanish (CG5-07)', async () => {
+      const env = await setupIsolatedEnv('cg5-07-media-coverage-r6');
+      try {
+        const works = ['Alice/Work01', 'Alice/Work02', 'Bob/Work01', 'Bob/Work02'];
+        for (const work of works) {
+          for (let img = 1; img <= 6; img += 1) {
+            await createMediaFile(env.galleryRoot, `${work}/0${img}.jpg`, `${work}-${img}`);
+          }
+        }
+        expect((await env.scannerService.scanAll('initial'))?.status).toBe('completed');
+        const countActiveImages = () =>
+          Number(
+            (
+              env.databaseManager.connection
+                .prepare('SELECT COUNT(*) AS count FROM images WHERE is_deleted = 0 AND is_trashed = 0')
+                .get() as { count: number }
+            ).count
+          );
+        expect(countActiveImages()).toBe(24);
+
+        // Delete 4 of 6 images in every work (16/24 = 66.7% vanished), leaving 2 images per work so all 4 works stay alive!
+        for (const work of works) {
+          for (let img = 3; img <= 6; img += 1) {
+            await fs.rm(path.join(env.galleryRoot, `${work}/0${img}.jpg`), { force: true });
+          }
+        }
+
+        const blocked = await env.scannerService.scanAll('manual');
+        expect(blocked?.safetyGuard?.blocked).toBe(true);
+        expect(blocked?.safetyGuard?.rule).toBe('R6');
+        expect(blocked?.safetyGuard?.code).toBe('MASS_MEDIA_DISAPPEARANCE');
+        expect(blocked?.safetyGuard?.canConfirm).toBe(true);
+        expect(blocked?.safetyGuard?.missingDigest).toBeTruthy();
+        expect(blocked?.safetyGuard?.metrics.unexplainedMissingCreators).toBe(0);
+        expect(blocked?.safetyGuard?.metrics.unexplainedMissingWorks).toBe(0);
+        expect(blocked?.safetyGuard?.metrics.indexedActiveImages).toBe(24);
+        expect(blocked?.safetyGuard?.metrics.unexplainedMissingImages).toBe(16);
+        expect(countActiveImages()).toBe(24);
+
+        // Two-step confirmation commits the 16 missing media soft-deletes cleanly.
+        const confirmed = await env.scannerService.scanAll('manual', {
+          confirmMissingDigest: blocked!.safetyGuard!.missingDigest!
+        });
+        expect(confirmed?.status).toBe('completed');
+        expect(confirmed?.discoveryTrusted).toBe(true);
+        expect(confirmed?.safetyGuard).toBeUndefined();
+        expect(countActiveImages()).toBe(8);
+      } finally {
+        env.cleanup();
+      }
+    });
+  });
 });

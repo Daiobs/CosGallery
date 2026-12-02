@@ -1124,9 +1124,11 @@ export type ScanSafetyGuardReasonCode =
   | 'LIBRARY_ROOT_TOPOLOGY_INVALID'
   | 'EMPTY_LIBRARY_ROOT'
   | 'LIBRARY_IDENTITY_MISMATCH'
+  | 'LIBRARY_IDENTITY_UNVERIFIED'
   | 'LIBRARY_RELOCATION_REQUIRED'
   | 'MASS_CREATOR_DISAPPEARANCE'
   | 'MASS_WORK_DISAPPEARANCE'
+  | 'MASS_MEDIA_DISAPPEARANCE'
   | 'SINGLE_CREATOR_WIPED'
   | 'DISCOVERY_IO_ERROR'
   | 'CONFIRMATION_INVALID_OR_EXPIRED'
@@ -1139,6 +1141,8 @@ export interface ScanSafetyGuardMetrics {
   unexplainedMissingCreators: number;
   indexedActiveWorks: number;
   unexplainedMissingWorks: number;
+  indexedActiveImages?: number;
+  unexplainedMissingImages?: number;
   wipedCreators: string[];
   ioErrorCount: number;
 }
@@ -1146,7 +1150,7 @@ export interface ScanSafetyGuardMetrics {
 export interface ScanSafetyGuardReport {
   blocked: boolean;
   code: ScanSafetyGuardReasonCode;
-  rule: 'IDENTITY' | 'R1' | 'R2' | 'R3' | 'R4' | 'R5' | 'CONFIRMATION' | 'CATALOG_REVERIFY';
+  rule: 'IDENTITY' | 'R1' | 'R2' | 'R3' | 'R4' | 'R5' | 'R6' | 'CONFIRMATION' | 'CATALOG_REVERIFY';
   message: string;
   identityState: LibraryIdentityState;
   canConfirm: boolean;

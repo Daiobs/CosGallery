@@ -53,6 +53,7 @@ import { CatalogReconcileSafetyError } from './archive-catalog-service.js';
 import {
   libraryIdentityService,
   type LibraryIdentityPreflightResult,
+  type LibraryIdentityReasonCode,
   type LibraryIdentityState
 } from './library-identity-service.js';
 import {
@@ -156,6 +157,20 @@ export interface ScanAndRefreshCatalogResult {
 
 export type CosCreatorScanResult = ScanRunResult & { admissionIssue?: ScopedAdmissionIssue };
 
+export class LibraryRebuildBlockedError extends Error {
+  readonly status: number;
+
+  constructor(
+    readonly code: LibraryIdentityReasonCode,
+    readonly identityState: LibraryIdentityState,
+    message: string
+  ) {
+    super(message);
+    this.name = 'LibraryRebuildBlockedError';
+    this.status = identityState === 'missing_root' ? 503 : 409;
+  }
+}
+
 interface ScanSummary {
   runId?: number;
   admissionIssue?: ScopedAdmissionIssue;
@@ -164,6 +179,7 @@ interface ScanSummary {
   safetyGuard?: ScanSafetyGuardReport;
   verifiedAnchorFingerprint?: string | null;
   verifiedTopLevelDirNames?: string[];
+  verifiedWorkRelativePaths?: string[];
   status: string;
   scanned_files: number;
   new_files: number;
@@ -236,6 +252,7 @@ interface ReservedCarouselScanResult {
   ownerFolder: FolderRecord | null;
   results: SourceFolderScanResult[];
   postTopologyRepair?: CreatorWorkPostTopologySummary;
+  verifiedWorkRelativePaths?: string[];
 }
 
 interface IndexedFileReference {
@@ -908,6 +925,9 @@ class ScannerService {
           archiveCatalog = await new ArchiveCatalogPipelineService().refreshAfterGalleryScan({
             ...options.catalogOptions,
             expectedTopLevelDirNames: scanSummary.verifiedTopLevelDirNames ?? postPreflight.actualTopLevelDirNames,
+            ...(scanSummary.verifiedWorkRelativePaths !== undefined
+              ? { expectedWorkRelativePaths: scanSummary.verifiedWorkRelativePaths }
+              : {}),
             verifyGalleryRootIdentity: true
           });
         } catch (error) {
@@ -1026,24 +1046,43 @@ class ScannerService {
     }
   }
 
+  private assertRebuildIdentityAllowed(preflight: LibraryIdentityPreflightResult): void {
+    if (
+      preflight.state === 'missing_root'
+      || preflight.state === 'topology_invalid'
+      || preflight.state === 'empty_mismatch'
+      || preflight.state === 'identity_mismatch'
+      || preflight.state === 'unverified'
+    ) {
+      throw new LibraryRebuildBlockedError(
+        preflight.reasonCode ?? 'LIBRARY_IDENTITY_MISMATCH',
+        preflight.state,
+        preflight.detail
+          ?? preflight.sanitizedReason
+          ?? 'Library rebuild blocked because the gallery root failed identity verification.'
+      );
+    }
+
+    if (
+      preflight.state === 'relocation_required'
+      && preflight.indexedTopLevelCount > 0
+      && preflight.actualTopLevelDirNames.length === 0
+    ) {
+      throw new LibraryRebuildBlockedError(
+        'EMPTY_LIBRARY_ROOT',
+        'empty_mismatch',
+        `Library rebuild blocked because the relocated library root has 0 directories while ${preflight.indexedTopLevelCount} indexed top-level directory anchor(s) exist.`
+      );
+    }
+  }
+
   async rebuildLibraryIndex(reason = 'rebuild'): Promise<ScanRunResult | undefined> {
     maintenanceRepository.assertLibraryIndexResetAllowed();
     const storageState = storageService.refreshAvailability();
     if (!storageState.libraryAvailable) {
       throw new Error(storageState.reason ?? 'Configured library storage is unavailable');
     }
-    const preflight = libraryIdentityService.preflight();
-    if (
-      preflight.state === 'missing_root'
-      || preflight.state === 'topology_invalid'
-      || preflight.state === 'empty_mismatch'
-    ) {
-      throw new Error(
-        preflight.detail
-          ?? preflight.sanitizedReason
-          ?? 'Library rebuild blocked because the gallery root is missing, empty, or invalid.'
-      );
-    }
+    this.assertRebuildIdentityAllowed(libraryIdentityService.preflight());
     // Backup runs before queue/maintenance/admission locks, so a failed backup
     // cannot clear the index or deadlock recursively with the scan barrier.
     const { createPreRebuildRecoveryPoint } = await import('./application-recovery-service.js');
@@ -2034,8 +2073,10 @@ class ScannerService {
       .sort((a, b) => compareNaturalFilename(a.name, b.name));
 
     const activeWorkPaths: string[] = [];
+    const verifiedWorkRelativePaths: string[] = [];
     const results: SourceFolderScanResult[] = [];
     const expectedPostTopology: CreatorWorkPostTopologyEntry[] = [];
+    const deferredImageAbsencesStart = context.deferredAbsences?.folderImageAbsences.length ?? 0;
     let creatorHadErrors = false;
 
     for (const workEntry of workEntries) {
@@ -2051,6 +2092,13 @@ class ScannerService {
       if (recursiveFiles.length === 0) continue;
 
       activeWorkPaths.push(workRelativePath);
+      const isSymlinkWork =
+        'isSymbolicLink' in workEntry
+        && typeof workEntry.isSymbolicLink === 'function'
+        && workEntry.isSymbolicLink();
+      if (!isSymlinkWork) {
+        verifiedWorkRelativePaths.push(workRelativePath);
+      }
       this.setProgress({
         currentFolder: workRelativePath,
         discoveredImages: this.progress.discoveredImages + recursiveFiles.length
@@ -2159,8 +2207,11 @@ class ScannerService {
     }
 
     let postTopologyRepair: CreatorWorkPostTopologySummary | undefined;
+    const creatorHasDeferredImageAbsences =
+      Boolean(context.deferredAbsences)
+      && (context.deferredAbsences?.folderImageAbsences.length ?? 0) > deferredImageAbsencesStart;
     if (!creatorHadErrors) {
-      if (dryRun.postsToRetire > 0 && context.deferredAbsences && workFolderName === undefined) {
+      if ((dryRun.postsToRetire > 0 || creatorHasDeferredImageAbsences) && context.deferredAbsences && workFolderName === undefined) {
         context.deferredAbsences.deferredTopologyCommits.push({
           creatorPath: sourceFolder.relativePath,
           retiredLegacyPostIds: dryRun.affectedLegacyPosts.map((post) => post.id),
@@ -2216,7 +2267,7 @@ class ScannerService {
     } else {
       folderRepository.syncAvatarSelection(ownerFolder.id);
     }
-    return { ownerFolder, results, postTopologyRepair };
+    return { ownerFolder, results, postTopologyRepair, verifiedWorkRelativePaths };
   }
 
   private async scanReservedCarousels(
@@ -2807,18 +2858,7 @@ class ScannerService {
     if (!storageState.libraryAvailable) {
       throw new Error(storageState.reason ?? 'Configured library storage is unavailable');
     }
-    const identityPreflight = libraryIdentityService.preflight();
-    if (
-      identityPreflight.state === 'missing_root'
-      || identityPreflight.state === 'topology_invalid'
-      || identityPreflight.state === 'empty_mismatch'
-    ) {
-      throw new Error(
-        identityPreflight.detail
-          ?? identityPreflight.sanitizedReason
-          ?? 'Library rebuild blocked because the gallery root is missing, empty, or invalid.'
-      );
-    }
+    this.assertRebuildIdentityAllowed(libraryIdentityService.preflight());
 
     log.info(
       joinLogParts([
@@ -2831,6 +2871,7 @@ class ScannerService {
     const rebuildDerivativeReuseIndex = this.createRebuildDerivativeReuseIndex(imageRepository.listActive());
     maintenanceRepository.resetLibraryIndex();
     appSettingsRepository.remove(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY);
+    libraryIdentityService.resetSessionBaseline(databaseManager.connection, appConfig.galleryRoot);
 
     const summary = await this.performFullScan(reason, options, {
       rebuildDerivativeReuseIndex,
@@ -3195,6 +3236,7 @@ class ScannerService {
         }
       };
 
+      const verifiedWorkRelativePaths: string[] = [];
       if (appConfig.cosGalleryMode) {
         const creatorEntries = await fs.readdir(appConfig.galleryRoot, { withFileTypes: true });
         const creators = creatorEntries
@@ -3237,6 +3279,9 @@ class ScannerService {
           if (creatorScan.ownerFolder) {
             activeFolderPaths.add(sourceFolder.relativePath);
             discoveredFolderIds.add(creatorScan.ownerFolder.id);
+          }
+          if (creatorScan.verifiedWorkRelativePaths && !creator.isSymbolicLink()) {
+            verifiedWorkRelativePaths.push(...creatorScan.verifiedWorkRelativePaths);
           }
           for (const workResult of creatorScan.results) {
             if (workResult.folder) discoveredFolderIds.add(workResult.folder.id);
@@ -3351,6 +3396,7 @@ class ScannerService {
       summary.identityState = postScanPreflight.state;
       summary.verifiedAnchorFingerprint = postScanPreflight.anchorFingerprint;
       summary.verifiedTopLevelDirNames = postScanPreflight.actualTopLevelDirNames;
+      summary.verifiedWorkRelativePaths = appConfig.cosGalleryMode ? verifiedWorkRelativePaths : undefined;
 
       if (gateResult.allowAbsenceCommit) {
         const committed = this.commitDeferredAbsences(deferredAbsences);

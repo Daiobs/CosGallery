@@ -55,7 +55,11 @@ import { serveReelMedia, serveReelPreview } from './reel-media.js';
 import { SourceIndexOutdatedError } from '../utils/derivative-version.js';
 import { requireCapability } from '../middleware/auth-protection.js';
 import { createRateLimiter } from '../middleware/rate-limit.js';
-import { LIBRARY_REBUILD_REQUIRED_MESSAGE, scannerService } from '../services/scanner-service.js';
+import {
+  LIBRARY_REBUILD_REQUIRED_MESSAGE,
+  LibraryRebuildBlockedError,
+  scannerService
+} from '../services/scanner-service.js';
 import { assertStoragePersistentWritable, resolvePersistenceMode } from '../db/database-open-guard.js';
 import { storageService } from '../services/storage-service.js';
 import {
@@ -707,11 +711,15 @@ router.get('/health', (_request, response) => {
     : (databaseWritable && libraryAvailable && authState !== 'corrupt' ? 'ready' : 'degraded');
   const reason = persistenceMode === 'blocked'
     ? 'Configured database is unavailable.'
-    : !libraryAvailable
-      ? (formatSanitizedLibraryIdentityReason(libraryIdentityState) ?? 'Configured library storage is unavailable.')
-      : usingInMemoryDatabase
-        ? 'Configured database is running in non-persistent memory mode.'
-        : null;
+    : !baseLibraryAvailable
+      ? (storageState.galleryRootStatus === 'topology_invalid'
+          ? formatSanitizedLibraryIdentityReason('topology_invalid')
+          : 'Configured library storage is unavailable.')
+      : !libraryAvailable
+        ? (formatSanitizedLibraryIdentityReason(libraryIdentityState) ?? 'Configured library storage is unavailable.')
+        : usingInMemoryDatabase
+          ? 'Configured database is running in non-persistent memory mode.'
+          : null;
 
   response.json({
     contractVersion: 1,
@@ -2318,6 +2326,17 @@ router.post(
       ok: true,
       lastScan
     });
+  } catch (error) {
+    if (error instanceof LibraryRebuildBlockedError) {
+      response.status(error.status).json({
+        ok: false,
+        code: error.code,
+        message: error.message,
+        libraryIdentityState: error.identityState
+      });
+      return;
+    }
+    throw error;
   } finally {
     await watcherService.start();
   }

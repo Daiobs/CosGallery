@@ -52,6 +52,7 @@ export type ArchiveCatalogPipelineOptions = {
   defaultInboxRoot?: string;
   onProgress?: (message: string) => void;
   expectedTopLevelDirNames?: string[];
+  expectedWorkRelativePaths?: string[];
   verifyGalleryRootIdentity?: boolean;
 };
 
@@ -169,6 +170,9 @@ export class ArchiveCatalogPipelineService {
       verifyGalleryRootIdentity,
       ...(options.expectedTopLevelDirNames !== undefined
         ? { expectedTopLevelDirNames: options.expectedTopLevelDirNames }
+        : {}),
+      ...(options.expectedWorkRelativePaths !== undefined
+        ? { expectedWorkRelativePaths: options.expectedWorkRelativePaths }
         : {})
     };
     const local = await catalogService.reconcileLocalRoot(galleryRoot, options.onProgress, safetyOptions);

@@ -34,6 +34,7 @@ export type LibraryIdentityReasonCode =
   | 'LIBRARY_ROOT_TOPOLOGY_INVALID'
   | 'EMPTY_LIBRARY_ROOT'
   | 'LIBRARY_IDENTITY_MISMATCH'
+  | 'LIBRARY_IDENTITY_UNVERIFIED'
   | 'LIBRARY_RELOCATION_REQUIRED';
 
 export interface LibraryIdentityPreflightResult {
@@ -44,6 +45,8 @@ export interface LibraryIdentityPreflightResult {
   detail: string | null;
   galleryRoot: string;
   galleryRootRealPath: string | null;
+  rootDeviceId: string | null;
+  rootInode: string | null;
   anchorFingerprint: string | null;
   indexedTopLevelCount: number;
   matchedTopLevelCount: number;
@@ -73,7 +76,8 @@ function normalizeRootForComparison(rootPath: string): string {
 
 export function isBlockingLibraryIdentityState(state: LibraryIdentityState): boolean {
   return (
-    state === 'missing_root'
+    state === 'unverified'
+    || state === 'missing_root'
     || state === 'topology_invalid'
     || state === 'empty_mismatch'
     || state === 'identity_mismatch'
@@ -83,6 +87,8 @@ export function isBlockingLibraryIdentityState(state: LibraryIdentityState): boo
 
 export function formatSanitizedLibraryIdentityReason(state: LibraryIdentityState): string | null {
   switch (state) {
+    case 'unverified':
+      return 'Configured library root identity could not be verified.';
     case 'missing_root':
       return 'Configured library storage is unavailable.';
     case 'topology_invalid':
@@ -214,21 +220,52 @@ function sampleSubFolderAnchors(candidatesByTopLevel: Map<string, string[]>, max
 }
 
 class LibraryIdentityService {
+  private readonly sessionPhysicalRoots = new WeakMap<
+    DatabaseSync,
+    Map<string, { dev: bigint; ino: bigint }>
+  >();
+
+  resetSessionBaseline(database?: DatabaseSync, galleryRoot?: string): void {
+    let targetDb = database;
+    if (!targetDb) {
+      try {
+        targetDb = databaseManager.connection;
+      } catch {
+        return;
+      }
+    }
+    const perDb = this.sessionPhysicalRoots.get(targetDb);
+    if (!perDb) {
+      return;
+    }
+    if (!galleryRoot) {
+      perDb.clear();
+      return;
+    }
+    try {
+      perDb.delete(foldPathKey(fs.realpathSync.native(path.resolve(galleryRoot))));
+    } catch {
+      perDb.delete(foldPathKey(path.resolve(galleryRoot)));
+    }
+  }
+
   /**
    * Pure read-only identity preflight for GALLERY_ROOT (Q1=A: writes zero files, zero mkdirSync).
-   * Prevents wrong-disk, empty-mount, symlink-root, and unvalidated-relocation runs from
+   * Prevents wrong-disk, empty-mount, symlink-root, same-path swap, unverified, and unvalidated-relocation runs from
    * reaching destructive scans, catalog deactivation, or 2PC deletion recovery.
    */
   preflight(options: LibraryIdentityPreflightOptions = {}): LibraryIdentityPreflightResult {
     const resolvedRoot = path.resolve(options.galleryRoot ?? appConfig.galleryRoot);
     const baseResult: LibraryIdentityPreflightResult = {
       state: 'unverified',
-      blocking: false,
-      reasonCode: null,
-      sanitizedReason: null,
-      detail: null,
+      blocking: true,
+      reasonCode: 'LIBRARY_IDENTITY_UNVERIFIED',
+      sanitizedReason: formatSanitizedLibraryIdentityReason('unverified'),
+      detail: 'Library root identity could not be verified.',
       galleryRoot: resolvedRoot,
       galleryRootRealPath: null,
+      rootDeviceId: null,
+      rootInode: null,
       anchorFingerprint: null,
       indexedTopLevelCount: 0,
       matchedTopLevelCount: 0,
@@ -240,9 +277,9 @@ class LibraryIdentityService {
     };
 
     // 1. Read-only filesystem verification (zero mkdirSync).
-    let rootStats: fs.Stats;
+    let rootStats: fs.BigIntStats;
     try {
-      rootStats = fs.lstatSync(resolvedRoot);
+      rootStats = fs.lstatSync(resolvedRoot, { bigint: true });
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code;
       return {
@@ -266,6 +303,9 @@ class LibraryIdentityService {
       };
     }
 
+    baseResult.rootDeviceId = rootStats.dev.toString();
+    baseResult.rootInode = rootStats.ino.toString();
+
     let rootRealPath: string;
     let rootEntries: fs.Dirent[];
     try {
@@ -287,7 +327,10 @@ class LibraryIdentityService {
     baseResult.galleryRootRealPath = rootRealPath;
 
     if (options.skipDatabaseCheck) {
-      return baseResult;
+      return {
+        ...baseResult,
+        detail: 'Database identity check was skipped; library root identity remains unverified.'
+      };
     }
 
     // 2. Resolve database handle without opening if persistence is blocked.
@@ -300,21 +343,30 @@ class LibraryIdentityService {
             ? storageService.getState()
             : null;
       if (storageState && resolvePersistenceMode(storageState) === 'blocked') {
-        return baseResult;
+        return {
+          ...baseResult,
+          detail: 'Database persistence is blocked; library root identity could not be verified.'
+        };
       }
       try {
         database = databaseManager.connection;
       } catch {
-        return baseResult;
+        return {
+          ...baseResult,
+          detail: 'Database connection is unavailable; library root identity could not be verified.'
+        };
       }
     }
 
-    // Wrap all SQLite queries so transient SQLITE_BUSY/corrupt errors degrade cleanly to
-    // 'unverified' instead of crashing unauthenticated /api/health with HTTP 500.
+    // Wrap all SQLite queries so transient SQLITE_BUSY/corrupt errors fail closed as
+    // blocking 'unverified' instead of crashing unauthenticated /api/health with HTTP 500.
     try {
-      return this.evaluateWithDatabase(database, resolvedRoot, rootRealPath, rootEntries, baseResult);
+      return this.evaluateWithDatabase(database, resolvedRoot, rootRealPath, rootStats, rootEntries, baseResult);
     } catch {
-      return baseResult;
+      return {
+        ...baseResult,
+        detail: 'Database query failed while verifying library root identity.'
+      };
     }
   }
 
@@ -322,11 +374,15 @@ class LibraryIdentityService {
     database: DatabaseSync,
     resolvedRoot: string,
     rootRealPath: string,
+    rootStats: fs.BigIntStats,
     rootEntries: fs.Dirent[],
     baseResult: LibraryIdentityPreflightResult
   ): LibraryIdentityPreflightResult {
     if (!tableExists(database, 'folders')) {
-      return baseResult;
+      return {
+        ...baseResult,
+        detail: 'Required library schema tables are absent; library root identity could not be verified.'
+      };
     }
 
     const excludedRules = getEffectiveExcludedFolderRules({
@@ -438,8 +494,18 @@ class LibraryIdentityService {
           ...baseResult,
           state: 'uninitialized',
           blocking: false,
+          reasonCode: null,
+          sanitizedReason: null,
+          detail: null,
           anchorFingerprint: createHash('sha256')
-            .update(JSON.stringify({ rootRealPath: foldPathKey(rootRealPath), state: 'uninitialized' }))
+            .update(
+              JSON.stringify({
+                rootRealPath: foldPathKey(rootRealPath),
+                rootDeviceId: rootStats.dev.toString(),
+                rootInode: rootStats.ino.toString(),
+                state: 'uninitialized'
+              })
+            )
             .digest('hex')
         };
       }
@@ -592,10 +658,35 @@ class LibraryIdentityService {
       };
     }
 
+    // 7. In-session physical root identity check (dev, ino) to detect same-path volume/directory swaps
+    //    without writing any marker files to GALLERY_ROOT (Q1=A).
+    const physicalKey = foldPathKey(rootRealPath);
+    let perDb = this.sessionPhysicalRoots.get(database);
+    if (!perDb) {
+      perDb = new Map();
+      this.sessionPhysicalRoots.set(database, perDb);
+    }
+    const existingPhysical = perDb.get(physicalKey);
+    if (existingPhysical && (existingPhysical.dev !== rootStats.dev || existingPhysical.ino !== rootStats.ino)) {
+      return {
+        ...baseResult,
+        state: 'identity_mismatch',
+        blocking: true,
+        reasonCode: 'LIBRARY_IDENTITY_MISMATCH',
+        sanitizedReason: formatSanitizedLibraryIdentityReason('identity_mismatch'),
+        detail: 'Library root physical volume or directory identity changed at the same path during this session.'
+      };
+    }
+    if (!existingPhysical) {
+      perDb.set(physicalKey, { dev: rootStats.dev, ino: rootStats.ino });
+    }
+
     const anchorFingerprint = createHash('sha256')
       .update(
         JSON.stringify({
-          rootRealPath: foldPathKey(rootRealPath),
+          rootRealPath: physicalKey,
+          rootDeviceId: rootStats.dev.toString(),
+          rootInode: rootStats.ino.toString(),
           matchedTopLevel: [...matchedTopLevelKeys].sort((a, b) => a.localeCompare(b))
         })
       )
@@ -605,6 +696,9 @@ class LibraryIdentityService {
       ...baseResult,
       state: 'verified',
       blocking: false,
+      reasonCode: null,
+      sanitizedReason: null,
+      detail: null,
       anchorFingerprint
     };
   }
