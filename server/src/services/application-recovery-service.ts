@@ -6,6 +6,12 @@ import dotenv from 'dotenv';
 import { appConfig, environmentFile, repositoryRoot, supportedEnvironmentKeys, isEnvironmentValueRestorable } from '../config/env.js';
 import { isSameOrWithinPath } from '../utils/path-utils.js';
 import { ApplicationRecoveryService, waitForRecoveryCreates } from './application-recovery-core.js';
+import {
+  assertStoragePersistentWritable,
+  DatabaseOpenGuardError,
+  isStoragePersistentWritable
+} from '../db/database-open-guard.js';
+import { storageService } from './storage-service.js';
 import { buildInfo } from '../build-info.js';
 
 // This adapter deliberately never imports databaseManager or business services:
@@ -137,7 +143,7 @@ export function createApplicationRecoveryService(databasePath = appConfig.databa
   const backedValues = { ...envValues, ...(runEnvironments[0]?.values ?? {}) };
   const injected = uncovered.filter(key => !isEnvironmentValueRestorable(key, process.env[key]!, backedValues));
   const hasEnvFile = fs.existsSync(envPath);
-  return new ApplicationRecoveryService({
+  const service = new ApplicationRecoveryService({
     backupRoot: appConfig.backupRoot, sourceDbPath: databasePath,
     instanceId: `cosgallery-${appConfig.port}-${createHash('sha256').update(path.resolve(databasePath)).digest('hex').slice(0, 12)}`, codeVersion: codeVersion(),
     configFiles: [...(hasEnvFile ? [{ path: envPath, label: '.env' }] : []), ...runEnvironments.map(({ filename }, index) => ({ path: filename, label: `.run/${index}-${path.basename(filename)}` }))],
@@ -150,9 +156,30 @@ export function createApplicationRecoveryService(databasePath = appConfig.databa
     ],
     ...readRecoveryFacts(databasePath)
   });
+  const usesDefaultDatabase = databasePath === ':memory:' || path.resolve(databasePath) === path.resolve(appConfig.databasePath);
+  const assertRecoveryWritable = () => {
+    if (databasePath === ':memory:') {
+      throw new DatabaseOpenGuardError('DATABASE_UNAVAILABLE', 'Recovery point creation is blocked for non-persistent in-memory databases.');
+    }
+    if (usesDefaultDatabase) {
+      assertStoragePersistentWritable(storageService, 'application recovery point creation');
+    }
+  };
+  const originalCreate = service.create.bind(service);
+  service.create = (reason) => {
+    assertRecoveryWritable();
+    return originalCreate(reason);
+  };
+  const originalCreateSync = service.createSync.bind(service);
+  service.createSync = (reason) => {
+    assertRecoveryWritable();
+    return originalCreateSync(reason);
+  };
+  return service;
 }
 
 export async function createPreRebuildRecoveryPoint(): Promise<void> {
+  assertStoragePersistentWritable(storageService, 'pre-rebuild recovery point creation');
   await createApplicationRecoveryService().create('pre-rebuild');
 }
 
@@ -160,6 +187,7 @@ let timer: ReturnType<typeof setInterval> | null = null;
 let automaticRun: Promise<unknown> | null = null;
 export async function checkAutomaticRecoveryPoint(): Promise<void> {
   if (!appConfig.backupAutomatic.enabled || automaticRun) return;
+  if (!isStoragePersistentWritable(storageService)) return;
   const service = createApplicationRecoveryService();
   const status = service.getStatus();
   if (status.active) return;
@@ -172,6 +200,7 @@ export async function checkAutomaticRecoveryPoint(): Promise<void> {
 
 export function startAutomaticRecoveryPoints(): void {
   if (timer || !appConfig.backupAutomatic.enabled) return;
+  if (!isStoragePersistentWritable(storageService)) return;
   const check = () => { void checkAutomaticRecoveryPoint().catch(() => {
     // The core persists a sanitized failure; an optional backup must not crash browsing.
     console.error('[server] Automatic recovery point failed; see backup status.');

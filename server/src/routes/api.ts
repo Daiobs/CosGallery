@@ -10,6 +10,7 @@ import {
   type ArchiveCatalogPipelineResult
 } from '../services/archive-catalog-pipeline-service.js';
 import { ArchiveCatalogQueryService } from '../services/archive-catalog-query-service.js';
+import { CatalogReconcileSafetyError } from '../services/archive-catalog-service.js';
 import { ManagedCreatorError, ManagedCreatorService, managedFolderRatingSchema } from '../services/managed-creator-service.js';
 import { CreatorGalleryLabelService, galleryLabelSchema } from '../services/creator-gallery-label-service.js';
 import { ArchiveBridgeService } from '../services/archive-bridge-service.js';
@@ -54,8 +55,19 @@ import { serveReelMedia, serveReelPreview } from './reel-media.js';
 import { SourceIndexOutdatedError } from '../utils/derivative-version.js';
 import { requireCapability } from '../middleware/auth-protection.js';
 import { createRateLimiter } from '../middleware/rate-limit.js';
-import { LIBRARY_REBUILD_REQUIRED_MESSAGE, scannerService } from '../services/scanner-service.js';
+import {
+  LIBRARY_REBUILD_REQUIRED_MESSAGE,
+  LibraryRebuildBlockedError,
+  scannerService
+} from '../services/scanner-service.js';
+import { assertStoragePersistentWritable, resolvePersistenceMode } from '../db/database-open-guard.js';
 import { storageService } from '../services/storage-service.js';
+import {
+  formatSanitizedLibraryIdentityReason,
+  isBlockingLibraryIdentityState,
+  libraryIdentityService,
+  type LibraryIdentityState
+} from '../services/library-identity-service.js';
 import { watcherService } from '../services/watcher-service.js';
 import { serveDerivativeForImage } from './lazy-derivatives.js';
 import { logRequestFailure, sendUnexpectedError } from '../middleware/http-errors.js';
@@ -671,14 +683,63 @@ router.use((request, response, next) => {
 
 router.get('/health', (_request, response) => {
   const storageState = storageService.getState();
+  const persistenceMode = resolvePersistenceMode(storageState);
+  const usingInMemoryDatabase = storageState.usingInMemoryDatabase;
+  const authState = authService.getAuthState();
+  const databaseWritable = persistenceMode === 'persistent' && !usingInMemoryDatabase;
+  const baseLibraryAvailable = storageState.libraryAvailable;
+
+  let libraryIdentityState: LibraryIdentityState;
+  if (!baseLibraryAvailable) {
+    libraryIdentityState =
+      storageState.galleryRootStatus === 'ok'
+        ? 'unverified'
+        : (storageState.galleryRootStatus ?? 'missing_root');
+  } else if (persistenceMode === 'blocked') {
+    libraryIdentityState = 'unverified';
+  } else {
+    libraryIdentityState = libraryIdentityService.preflight().state;
+  }
+
+  const identityBlocking = isBlockingLibraryIdentityState(libraryIdentityState);
+  const libraryAvailable = baseLibraryAvailable && !identityBlocking;
+  const draining = false;
+  const libraryReadable = libraryAvailable && persistenceMode !== 'blocked' && authState !== 'corrupt';
+  const libraryMutationsAllowed = databaseWritable && libraryAvailable && authState !== 'corrupt' && !draining;
+  const readiness = draining
+    ? 'draining'
+    : (databaseWritable && libraryAvailable && authState !== 'corrupt' ? 'ready' : 'degraded');
+  const reason = persistenceMode === 'blocked'
+    ? 'Configured database is unavailable.'
+    : !baseLibraryAvailable
+      ? (storageState.galleryRootStatus === 'topology_invalid'
+          ? formatSanitizedLibraryIdentityReason('topology_invalid')
+          : 'Configured library storage is unavailable.')
+      : !libraryAvailable
+        ? (formatSanitizedLibraryIdentityReason(libraryIdentityState) ?? 'Configured library storage is unavailable.')
+        : usingInMemoryDatabase
+          ? 'Configured database is running in non-persistent memory mode.'
+          : null;
+
   response.json({
-    ok: true,
+    contractVersion: 1,
+    ok: readiness === 'ready',
     timestamp: new Date().toISOString(),
     build: buildInfo,
+    readiness,
+    authState,
     storage: {
-      available: storageState.libraryAvailable,
-      reason: storageState.libraryAvailable ? null : 'Configured library storage is unavailable.',
-      usingInMemoryDatabase: storageState.usingInMemoryDatabase
+      available: libraryAvailable,
+      reason,
+      usingInMemoryDatabase,
+      persistenceMode,
+      libraryIdentityState
+    },
+    capabilities: {
+      databaseWritable,
+      libraryReadable,
+      libraryMutationsAllowed,
+      draining
     }
   });
 });
@@ -1065,7 +1126,7 @@ router.get(
       links: payload.links,
       password: payload.password,
       publicFolderUrl: `/folders/${encodeURIComponent(payload.folder.slug)}`,
-      publicAccess: !authService.isEnabled() || authService.isPublicViewerAccessEnabled()
+      publicAccess: authService.isUnauthenticatedAccessAllowed() || authService.isPublicViewerAccessEnabled()
     });
   }
 );
@@ -1617,6 +1678,17 @@ router.post(
   '/admin/archive-catalog/download-tasks/plan',
   requireCapability('canManageLibrary', 'Admin access is required.'),
   (request, response) => {
+    assertStoragePersistentWritable(storageService, 'plan missing archive download tasks');
+    const preflight = libraryIdentityService.preflight();
+    if (preflight.blocking) {
+      const status = preflight.state === 'missing_root' ? 503 : 409;
+      response.status(status).json({
+        code: preflight.reasonCode ?? 'LIBRARY_IDENTITY_MISMATCH',
+        message: preflight.sanitizedReason ?? 'Configured library root is unavailable or failed identity verification.',
+        libraryIdentityState: preflight.state
+      });
+      return;
+    }
     const body = archiveDownloadPlanBodySchema.parse(request.body);
     const service = new ArchiveDownloadTaskService();
     const result = service.planMissing(body);
@@ -2156,12 +2228,16 @@ const requireNoScanInProgress = (_request: express.Request, response: express.Re
   next();
 };
 
+const adminRescanBodySchema = z.object({
+  confirmMissingDigest: z.string().trim().min(1).max(256).optional()
+}).optional();
+
 router.post(
   '/admin/rescan',
   requireCapability('canManageLibrary', 'Admin access is required.'),
   adminMutationRateLimiter,
   requireNoScanInProgress,
-  async (_request, response) => {
+  async (request, response) => {
   try {
     if (scannerService.isLibraryRebuildRequired()) {
       response.status(409).json({
@@ -2170,13 +2246,49 @@ router.post(
       return;
     }
 
-    const lastScan = await scannerService.scanAll('manual');
-    await watcherService.start();
-    let archiveCatalog: ArchiveCatalogPipelineResult;
-    try {
-      archiveCatalog = await new ArchiveCatalogPipelineService().refreshAfterGalleryScan();
-    } catch (error) {
-      logRequestFailure(response, error);
+    const body = request.body && typeof request.body === 'object' && Object.keys(request.body as Record<string, unknown>).length > 0
+      ? adminRescanBodySchema.parse(request.body)
+      : undefined;
+
+    const outcome = await scannerService.scanAllAndRefreshCatalog('manual', {
+      confirmMissingDigest: body?.confirmMissingDigest
+    });
+    const lastScan = outcome.lastScan;
+
+    if (lastScan?.safetyGuard?.blocked) {
+      const status = lastScan.safetyGuard.code === 'LIBRARY_ROOT_MISSING' ? 503 : 409;
+      response.status(status).json({
+        ok: false,
+        code: lastScan.safetyGuard.code,
+        message: lastScan.safetyGuard.message,
+        lastScan,
+        safetyGuard: lastScan.safetyGuard
+      });
+      return;
+    }
+    if (!lastScan || lastScan.status !== 'completed') {
+      const status = lastScan?.status === 'skipped_unavailable' ? 503 : 409;
+      response.status(status).json({
+        ok: false,
+        code: lastScan?.status === 'skipped_unavailable' ? 'LIBRARY_STORAGE_UNAVAILABLE' : 'SCAN_NOT_COMPLETED',
+        message: lastScan?.error_text ?? '图库扫描未完整完成，已跳过账本刷新。',
+        lastScan
+      });
+      return;
+    }
+    if (outcome.catalogError) {
+      logRequestFailure(response, outcome.catalogError);
+      if (outcome.catalogError instanceof CatalogReconcileSafetyError) {
+        response.status(409).json({
+          ok: false,
+          code: outcome.catalogError.code,
+          message: outcome.catalogError.message,
+          requestId: response.locals.requestId,
+          lastScan,
+          safetyGuard: outcome.safetyGuard
+        });
+        return;
+      }
       response.status(500).json({
         code: 'CATALOG_REFRESH_FAILED',
         message: '图库媒体扫描已完成，但账本核对或缺失任务刷新失败。',
@@ -2185,10 +2297,12 @@ router.post(
       });
       return;
     }
+
+    await watcherService.start();
     response.json({
       ok: true,
       lastScan,
-      archiveCatalog
+      archiveCatalog: outcome.archiveCatalog
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Unable to run a manual scan and refresh the archive catalog.';
@@ -2212,6 +2326,17 @@ router.post(
       ok: true,
       lastScan
     });
+  } catch (error) {
+    if (error instanceof LibraryRebuildBlockedError) {
+      response.status(error.status).json({
+        ok: false,
+        code: error.code,
+        message: error.message,
+        libraryIdentityState: error.identityState
+      });
+      return;
+    }
+    throw error;
   } finally {
     await watcherService.start();
   }
@@ -2234,6 +2359,17 @@ router.post(
 
   try {
     const lastScan = await scannerService.rebuildThumbnails('rebuild-thumbnails');
+    if (lastScan?.safetyGuard?.blocked) {
+      const status = lastScan.safetyGuard.code === 'LIBRARY_ROOT_MISSING' ? 503 : 409;
+      response.status(status).json({
+        ok: false,
+        code: lastScan.safetyGuard.code,
+        message: lastScan.safetyGuard.message,
+        lastScan,
+        safetyGuard: lastScan.safetyGuard
+      });
+      return;
+    }
     response.json({
       ok: true,
       lastScan

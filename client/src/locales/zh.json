@@ -52,6 +52,13 @@
       "description": "正在加载当前密码保护状态。"
     }
   },
+  "appShell": {
+    "scanStatus": {
+      "rebuildingLibrary": "正在重建图库",
+      "regeneratingThumbnails": "正在重新生成缩略图",
+      "scanningLibrary": "正在扫描图库"
+    }
+  },
   "auth": {
     "gate": {
       "eyebrow": "共享密码",
@@ -631,7 +638,55 @@
         "storage": "存储",
         "folders": "文件夹",
         "indexedPosts": "已索引帖子",
-        "indexedVideos": "已索引视频"
+        "indexedMediaAssets": "已索引媒体文件",
+        "indexedVideos": "已索引视频",
+        "canonicalTitle": "规范图库统计"
+      },
+      "health": {
+        "title": "系统健康与持久化状态",
+        "description": "实时反映数据库持久化、图库根身份校验与认证状态。",
+        "refreshButton": "重新检测",
+        "refreshing": "检测中...",
+        "readiness": "就绪状态",
+        "persistence": "数据库持久化",
+        "libraryIdentity": "图库根身份",
+        "authState": "认证配置",
+        "capabilities": "写入权限",
+        "buildVersion": "运行构建",
+        "unavailable": "暂未获取",
+        "staleNotice": "最近一次健康检查失败，以下显示的为较早快照，请点击“重新检测”核实最新状态。",
+        "readinessValues": {
+          "ready": "就绪",
+          "degraded": "降级（受保护）",
+          "draining": "正在安全停服"
+        },
+        "persistenceValues": {
+          "persistent": "持久化 SQLite",
+          "explicit_memory": "非持久内存库",
+          "blocked": "数据库不可用（已阻断）"
+        },
+        "identityValues": {
+          "verified": "已验证匹配",
+          "unverified": "待核验",
+          "uninitialized": "空库未初始化",
+          "missing_root": "图库根目录缺失",
+          "empty_mismatch": "空盘挂载不匹配",
+          "identity_mismatch": "异盘/图库身份不匹配",
+          "relocation_required": "图库路径已变更（需重建或迁移）",
+          "topology_invalid": "图库根拓扑无效（符号链接或非目录）"
+        },
+        "authValues": {
+          "uninitialized": "未启用密码（默认本机）",
+          "disabled": "已关闭密码保护",
+          "enabled": "已启用密码保护",
+          "corrupt": "认证配置损坏（已阻断写入）"
+        },
+        "capabilityValues": {
+          "writable": "数据库可写",
+          "readOnly": "数据库只读/受阻",
+          "mutationsAllowed": "允许图库变更",
+          "mutationsBlocked": "图库变更已拦截"
+        }
       },
       "lastScan": {
         "title": "上次扫描",
@@ -653,6 +708,119 @@
           "removed": "已移除"
         }
       }
+    },
+    "healthBanner": {
+      "eyebrow": "系统健康提醒",
+      "title": "当前实例处于受保护降级状态",
+      "description": "为避免错盘、空盘或异常配置导致元数据损坏，部分图库写入与破坏性操作已被安全门拦截。",
+      "recheckButton": "重新检测健康状态",
+      "rechecking": "正在检测...",
+      "reasonLabel": "当前诊断原因",
+      "recoveryHeading": "建议排查与恢复步骤",
+      "issues": {
+        "database_blocked": {
+          "title": "数据库不可用或被拒绝打开",
+          "step1": "检查数据库目录挂载、文件权限及 gallery.sqlite 是否存在且非 0 字节。",
+          "step2": "如确认需恢复旧库，请从最近的应用恢复点还原后再重启服务。"
+        },
+        "memory_database": {
+          "title": "当前运行于非持久内存数据库模式",
+          "step1": "内存模式下的所有变更不会写入磁盘，图库写入与危险操作已被禁用。",
+          "step2": "请确认持久化数据库路径配置并正常重启应用。"
+        },
+        "auth_corrupt": {
+          "title": "认证配置不完整或已损坏（Fail-Closed）",
+          "step1": "系统已拒绝自动授予管理员权限，避免以无密码方式错误暴露。",
+          "step2": "请检查应用恢复点或按运维文档核查 app_settings 中的 auth.* 配置后重启。"
+        },
+        "missing_root": {
+          "title": "图库根目录缺失或无法访问",
+          "step1": "检查外置硬盘或存储卷是否已正常连接，且当前账号具备读取权限。",
+          "step2": "恢复挂载后点击“重新检测健康状态”，无需重扫或重建索引。"
+        },
+        "empty_mismatch": {
+          "title": "检测到空挂载目录（数据库已有索引记录）",
+          "step1": "请确认未误挂载空文件夹或未完成初始化的外置盘，切勿直接重建索引。",
+          "step2": "重新接入原图库卷后点击“重新检测健康状态”。"
+        },
+        "identity_mismatch": {
+          "title": "当前图库目录内容与已索引图库身份不匹配",
+          "step1": "请核对是否接错了其他硬盘、盘符漂移或指向了错误子目录。",
+          "step2": "确认指向正确图库卷后点击“重新检测健康状态”。"
+        },
+        "identity_unverified": {
+          "title": "未能完成图库根身份校验（已按受保护模式拦截）",
+          "step1": "检查数据库状态、缩略图/预览图缓存目录权限及图库根目录挂载是否正常。",
+          "step2": "排除异常后点击“重新检测健康状态”，切勿在未核验前重建索引。"
+        },
+        "relocation_required": {
+          "title": "图库根目录路径已变更",
+          "step1": "如果仅是盘符临时变化，请恢复原盘符后再检测。",
+          "step2": "如果确实迁移了目录路径，请先核对当前路径并做好应用恢复点，再决定后续迁移/重建。"
+        },
+        "topology_invalid": {
+          "title": "图库根目录为符号链接、联接点或非普通目录",
+          "step1": "请将 GALLERY_ROOT 直接指向真实的常规目录，不要使用符号链接或 NTFS Junction。",
+          "step2": "修正配置并重启后重新检测。"
+        },
+        "storage_unavailable": {
+          "title": "存储目录（含缓存目录）暂时不可用",
+          "step1": "检查缩略图/预览图缓存目录及其父目录是否可读写且非符号链接。",
+          "step2": "修复目录权限或挂载后点击“重新检测健康状态”。"
+        },
+        "draining": {
+          "title": "服务正在安全排空并准备停止",
+          "step1": "等待当前在途任务完成，暂不发起新的扫描或变更操作。",
+          "step2": "待服务重新启动完成后刷新页面。"
+        }
+      }
+    },
+    "safetyGate": {
+      "eyebrow": "扫描安全门已拦截",
+      "title": "已暂停破坏性软删除与账本停用",
+      "ruleLabel": "触发规则",
+      "identityLabel": "图库根身份",
+      "metricsCreators": "已索引/发现博主：{indexed} / {discovered}（未解释消失：{missing}）",
+      "metricsWorks": "已索引作品：{indexed}（未解释消失：{missing}）",
+      "metricsIoErrors": "发现期 I/O 错误数：{count}",
+      "wipedCreatorsLabel": "整目录清空的大博主：{creators}",
+      "partialWriteNotice": "提示：本次扫描中已发现的新增或更新文件已安全写入，但全部缺失软删除、封面改写与账本停用均已扣留，未执行破坏性清理。",
+      "notConfirmableHint": "当前拦截原因属于身份异常、空盘/错盘或 I/O 读盘故障，不允许强制确认覆盖。请先排查硬盘连接与目录权限后重新扫描。",
+      "confirmButton": "确认本次缺失并重新同步",
+      "confirmingButton": "正在验证并同步...",
+      "expiresLabel": "单次确认摘要有效期至：{time}",
+      "digestExpiredHint": "该确认摘要已过期，请先重新点击“运行图库扫描”获取最新缺失摘要后再确认。",
+      "confirmDialogTitle": "确认提交本次大规模缺失？",
+      "confirmDialogMessage": "仅当您明确知道刚才手动删除或移出了这些目录时才应确认。本次单次确认摘要绑定当前图库身份与缺失清单（有效期至 {time}）；若目录再次变动，确认会自动失效。",
+      "confirmDialogConfirm": "确认并重新扫描",
+      "confirmDialogLoading": "正在确认同步...",
+      "dismissButton": "关闭提示",
+      "reasons": {
+        "LIBRARY_ROOT_MISSING": "图库根目录缺失或无法读取，扫描已安全中止。",
+        "LIBRARY_ROOT_TOPOLOGY_INVALID": "图库根目录拓扑无效（符号链接或非目录），扫描已安全中止。",
+        "EMPTY_LIBRARY_ROOT": "检测到已索引图库下目录全部消失（空盘/空挂载），已阻断全量软删除。",
+        "LIBRARY_IDENTITY_MISMATCH": "图库根目录内容与历史索引锚点不匹配（疑似错盘），已阻断破坏性操作。",
+        "LIBRARY_RELOCATION_REQUIRED": "检测到图库根目录路径变更，需先完成路径复核或迁移。",
+        "MASS_CREATOR_DISAPPEARANCE": "检测到多个活跃博主目录异常同时消失，已暂停软删除等待人工确认。",
+        "MASS_WORK_DISAPPEARANCE": "检测到大量活跃作品异常同时消失，已暂停软删除等待人工确认。",
+        "SINGLE_CREATOR_WIPED": "检测到拥有 5 套及以上作品的博主目录突然全部清空，已暂停软删除等待人工确认。",
+        "DISCOVERY_IO_ERROR": "扫描过程中发生磁盘 I/O 或读取错误，已扣留全部缺席清理以防半读误删。",
+        "CONFIRMATION_INVALID_OR_EXPIRED": "上次确认摘要无效、已使用或已过期，系统已生成新的确认摘要供重新核对。",
+        "CONFIRMATION_MISMATCH": "确认期间图库目录或索引已发生变化，旧摘要自动失效；请重新核对最新差异。",
+        "CATALOG_ROOT_REVERIFY_FAILED": "扫描后、账本刷新前图库根目录复核失败（疑似中途掉盘），已中止 LocalWork 停用与缺失任务规划。"
+      }
+    },
+    "technicalError": {
+      "detailsLabel": "展开技术详情",
+      "codeLabel": "错误代码",
+      "statusLabel": "响应状态",
+      "requestIdLabel": "请求标识",
+      "retryButton": "重试",
+      "adminStatsLoadTitle": "管理员统计加载失败",
+      "adminStatsLoadFallback": "无法获取管理员图库统计信息，部分配置项可能不是最新状态。",
+      "healthLoadTitle": "系统健康检查失败",
+      "healthLoadFallback": "无法获取系统健康状态，请检查服务是否在线。",
+      "statusRefreshFallback": "状态刷新失败，部分页面数值可能未更新。"
     }
   },
   "galleryStatistics": {
@@ -857,6 +1025,18 @@
       "posts": "帖子",
       "reels": "短片",
       "sections": "文件夹分区"
+    },
+    "view": {
+      "libraryUnavailableTitle": "图库存储不可用",
+      "rebuilding": "正在重建图库索引。扫描到达此文件夹后，内容会自动恢复显示。",
+      "loadErrorTitle": "无法加载文件夹",
+      "retryStories": "重试故事",
+      "emptyReelsTitle": "此文件夹暂无短片",
+      "emptyReelsDescription": "将受支持的视频放入此文件夹并重新扫描后，即可在短片标签页中查看。",
+      "emptyPostsTitle": "此文件夹暂无帖子",
+      "emptyPostsDescription": "将受支持的照片或视频放入此文件夹并重新扫描后，即可在这里查看。",
+      "emptyDirectPostsTitle": "此应用文件夹没有直接帖子",
+      "emptyDirectPostsDescription": "此源文件夹不再包含直接照片或视频。请返回图库继续浏览。"
     }
   },
   "share": {
@@ -914,6 +1094,10 @@
       "loading": "正在加载短片详情...",
       "folderPath": "文件夹路径",
       "mimeType": "MIME 类型"
+    },
+    "deck": {
+      "feedAria": "短片动态流",
+      "loadingMore": "正在加载更多短片..."
     }
   },
   "post": {

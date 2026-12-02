@@ -222,11 +222,46 @@ export async function probeRuntime({ baseUrl, manifest }) {
   if (manifest !== undefined) validateManifest(manifest)
   const [health, client] = await Promise.all([getJson(base, '/api/health'), getJson(base, '/build-info.json')])
   if (typeof health?.ok !== 'boolean' || typeof health?.storage?.available !== 'boolean' || typeof health?.storage?.usingInMemoryDatabase !== 'boolean') throw new Error('Invalid health response')
+  if (health.contractVersion !== undefined) {
+    if (
+      health.contractVersion !== 1 ||
+      !['ready', 'degraded', 'draining'].includes(health.readiness) ||
+      !['uninitialized', 'disabled', 'enabled', 'corrupt'].includes(health.authState) ||
+      !['persistent', 'explicit_memory', 'blocked'].includes(health.storage.persistenceMode) ||
+      typeof health.capabilities?.databaseWritable !== 'boolean' ||
+      typeof health.capabilities?.libraryReadable !== 'boolean' ||
+      typeof health.capabilities?.libraryMutationsAllowed !== 'boolean' ||
+      typeof health.capabilities?.draining !== 'boolean'
+    ) {
+      throw new Error('Invalid health response')
+    }
+  }
+  const readinessOk = health.readiness === undefined ? true : health.readiness === 'ready'
+  const authOk = health.authState === undefined ? true : health.authState !== 'corrupt'
+  const databaseWritableOk = health.capabilities?.databaseWritable === undefined ? true : health.capabilities.databaseWritable === true
+  const persistenceOk = health.storage.persistenceMode === undefined ? true : health.storage.persistenceMode === 'persistent'
+  const drainingOk = health.capabilities?.draining === undefined ? true : health.capabilities.draining === false
   const serverBuild = identity(health.build, 'runtime server')
   const clientBuild = identity(client, 'runtime client')
   const paired = sameIdentity(serverBuild, clientBuild)
   const matchesManifest = manifest === undefined ? null : sameIdentity(serverBuild, manifest.build) && sameIdentity(clientBuild, manifest.build)
-  return { ok: health.ok && health.storage.available && !health.storage.usingInMemoryDatabase && paired && matchesManifest !== false, health: { ok: health.ok, storageAvailable: health.storage.available, usingInMemoryDatabase: health.storage.usingInMemoryDatabase }, serverBuild, clientBuild, paired, matchesManifest }
+  return {
+    ok: health.ok && readinessOk && authOk && databaseWritableOk && persistenceOk && drainingOk && health.storage.available && !health.storage.usingInMemoryDatabase && paired && matchesManifest !== false,
+    health: {
+      ok: health.ok,
+      storageAvailable: health.storage.available,
+      usingInMemoryDatabase: health.storage.usingInMemoryDatabase,
+      ...(health.contractVersion !== undefined ? { contractVersion: health.contractVersion } : {}),
+      ...(health.readiness !== undefined ? { readiness: health.readiness } : {}),
+      ...(health.authState !== undefined ? { authState: health.authState } : {}),
+      ...(health.storage.persistenceMode !== undefined ? { persistenceMode: health.storage.persistenceMode } : {}),
+      ...(health.capabilities?.databaseWritable !== undefined ? { databaseWritable: health.capabilities.databaseWritable } : {})
+    },
+    serverBuild,
+    clientBuild,
+    paired,
+    matchesManifest
+  }
 }
 
 async function main(args) {

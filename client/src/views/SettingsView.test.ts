@@ -3,7 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import * as galleryApi from '../api/gallery';
-import type { AppStats, AppStatus, PlacesStatus } from '../types/api';
+import type { AppStats, AppStatus, HealthResponseV1, PlacesStatus, ScanSafetyGuardReport } from '../types/api';
 import { useAppStore } from '../stores/app';
 import { useAuthStore } from '../stores/auth';
 import SettingsView from './SettingsView.vue';
@@ -118,6 +118,36 @@ function createAppStats(): AppStats {
   };
 }
 
+function createHealthResponse(overrides: Partial<HealthResponseV1> = {}): HealthResponseV1 {
+  return {
+    contractVersion: 1,
+    ok: true,
+    timestamp: '2026-12-02T00:00:00.000Z',
+    build: {
+      product: 'CosGallery',
+      version: '1.2.2',
+      commit: '96f7622a7212c334b52b691fecf3f13df1133821',
+      dirty: false
+    },
+    readiness: 'ready',
+    authState: 'uninitialized',
+    storage: {
+      available: true,
+      reason: null,
+      usingInMemoryDatabase: false,
+      persistenceMode: 'persistent',
+      libraryIdentityState: 'verified'
+    },
+    capabilities: {
+      databaseWritable: true,
+      libraryReadable: true,
+      libraryMutationsAllowed: true,
+      draining: false
+    },
+    ...overrides
+  };
+}
+
 function createPlacesStatus(prepared = false): PlacesStatus {
   return {
     prepared,
@@ -172,6 +202,7 @@ describe('SettingsView', () => {
       value: scrollIntoViewSpy
     });
     vi.spyOn(galleryApi, 'fetchAdminStats').mockResolvedValue(createAppStats());
+    vi.spyOn(galleryApi, 'fetchHealth').mockResolvedValue(createHealthResponse());
   });
 
   it('places recovery points in the default library controls rather than access settings', async () => {
@@ -1156,6 +1187,538 @@ describe('SettingsView', () => {
       vi.clearAllTimers();
       vi.useRealTimers();
     }
+  });
+
+  describe('W1-UX1 fault visibility, health contract & safety gate UX', () => {
+    async function openStatusSidebarTab(wrapper: ReturnType<typeof mountSettingsView>) {
+      const statusButton = wrapper
+        .findAll('button')
+        .find((button) => ['Status', '状态', 'Estado'].some((label) => button.text().includes(label)));
+      expect(statusButton).toBeDefined();
+      await statusButton!.trigger('click');
+      await flushPromises();
+    }
+
+    it('binds indexedPosts accurately, renders canonical galleryStatistics, and shows live health state in Status tab', async () => {
+      const status = createAppStatus();
+      status.indexedImages = 999;
+      status.indexedPosts = 42;
+      status.indexedMediaAssets = 310;
+      status.galleryStatistics = { creators: 12, works: 42, photos: 285 };
+      const adminStats = createAppStats();
+      adminStats.galleryStatistics = { creators: 12, works: 42, photos: 285 };
+
+      useAppStore().$patch({ stats: status });
+      vi.spyOn(galleryApi, 'fetchAdminStats').mockResolvedValue(adminStats);
+      vi.spyOn(galleryApi, 'fetchPlacesStatus').mockResolvedValue(createPlacesStatus());
+
+      const wrapper = mountSettingsView();
+      await flushPromises();
+      await openStatusSidebarTab(wrapper);
+
+      expect(wrapper.find('[data-test="settings-health-banner"]').exists()).toBe(false);
+      expect(wrapper.get('[data-test="status-indexed-posts"]').text()).toBe('42');
+      expect(wrapper.get('[data-test="status-indexed-media-assets"]').text()).toBe('310');
+      expect(wrapper.get('[data-test="status-canonical-creators"]').text()).toBe('12');
+      expect(wrapper.get('[data-test="status-canonical-works"]').text()).toBe('42');
+      expect(wrapper.get('[data-test="status-canonical-photos"]').text()).toBe('285');
+      expect(wrapper.get('[data-test="status-health-readiness"]').text()).toContain('Ready');
+      expect(wrapper.get('[data-test="status-health-persistence"]').text()).toContain('Persistent SQLite');
+      expect(wrapper.get('[data-test="status-health-identity"]').text()).toContain('Verified match');
+      expect(wrapper.get('[data-test="status-health-build"]').text()).toContain('96f7622');
+      wrapper.unmount();
+    });
+
+    it('displays prominent health degradation banner with recovery steps for empty_mismatch, memory DB, and corrupt auth', async () => {
+      useAppStore().$patch({ stats: createAppStatus() });
+      vi.spyOn(galleryApi, 'fetchPlacesStatus').mockResolvedValue(createPlacesStatus());
+      const fetchHealthSpy = vi.spyOn(galleryApi, 'fetchHealth').mockResolvedValue(
+        createHealthResponse({
+          ok: false,
+          readiness: 'degraded',
+          authState: 'corrupt',
+          storage: {
+            available: false,
+            reason: 'Empty gallery directory mounted where indexed library is expected.',
+            usingInMemoryDatabase: true,
+            persistenceMode: 'explicit_memory',
+            libraryIdentityState: 'empty_mismatch'
+          },
+          capabilities: {
+            databaseWritable: false,
+            libraryReadable: false,
+            libraryMutationsAllowed: false,
+            draining: false
+          }
+        })
+      );
+
+      const wrapper = mountSettingsView();
+      await flushPromises();
+
+      const banner = wrapper.get('[data-test="settings-health-banner"]');
+      expect(banner.text()).toContain('Empty gallery directory mounted');
+      expect(wrapper.find('[data-test="health-issue-memory_database"]').exists()).toBe(true);
+      expect(wrapper.find('[data-test="health-issue-auth_corrupt"]').exists()).toBe(true);
+      expect(wrapper.find('[data-test="health-issue-empty_mismatch"]').exists()).toBe(true);
+
+      // Re-check health clears the banner once storage recovers.
+      fetchHealthSpy.mockResolvedValueOnce(createHealthResponse());
+      vi.spyOn(useAppStore(), 'fetchStats').mockResolvedValue();
+      await wrapper.get('[data-test="health-banner-recheck"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.find('[data-test="settings-health-banner"]').exists()).toBe(false);
+      wrapper.unmount();
+    });
+
+    it('surfaces admin stats and health load failures via TechnicalErrorNotice with working retry instead of swallowing errors', async () => {
+      useAppStore().$patch({ stats: createAppStatus() });
+      vi.spyOn(galleryApi, 'fetchPlacesStatus').mockResolvedValue(createPlacesStatus());
+      const adminSpy = vi.spyOn(galleryApi, 'fetchAdminStats').mockRejectedValueOnce(
+        new RequestError('Database locked during stats read', 503, {
+          code: 'DATABASE_BUSY',
+          message: 'Database busy',
+          requestId: 'req-admin-503'
+        })
+      );
+      const healthSpy = vi.spyOn(galleryApi, 'fetchHealth').mockRejectedValueOnce(
+        new RequestError('Health endpoint unreachable', 503, {
+          code: 'HEALTH_UNAVAILABLE',
+          requestId: 'req-health-503'
+        })
+      );
+
+      const wrapper = mountSettingsView();
+      await flushPromises();
+
+      const adminNotice = wrapper.get('[data-test="settings-admin-stats-error"]');
+      expect(adminNotice.text()).toContain('Database busy');
+      expect(adminNotice.get('[data-test="technical-error-details"]').text()).toContain('DATABASE_BUSY');
+      expect(adminNotice.get('[data-test="technical-error-details"]').text()).toContain('req-admin-503');
+
+      const healthNotice = wrapper.get('[data-test="settings-health-error"]');
+      expect(healthNotice.text()).toContain('Health endpoint unreachable');
+      expect(healthNotice.get('[data-test="technical-error-details"]').text()).toContain('HEALTH_UNAVAILABLE');
+
+      adminSpy.mockResolvedValueOnce(createAppStats());
+      healthSpy.mockResolvedValueOnce(createHealthResponse());
+      await wrapper.get('[data-test="retry-admin-stats-button"]').trigger('click');
+      await wrapper.get('[data-test="retry-health-button"]').trigger('click');
+      await flushPromises();
+
+      expect(wrapper.find('[data-test="settings-admin-stats-error"]').exists()).toBe(false);
+      expect(wrapper.find('[data-test="settings-health-error"]').exists()).toBe(false);
+      wrapper.unmount();
+    });
+
+    it('shows non-confirmable safety gate notice with partial-write note and hides confirm button on I/O or identity blocks', async () => {
+      const appStore = useAppStore();
+      appStore.$patch({ stats: createAppStatus() });
+      vi.spyOn(appStore, 'fetchStats').mockResolvedValue();
+      vi.spyOn(galleryApi, 'fetchPlacesStatus').mockResolvedValue(createPlacesStatus());
+      const guard: ScanSafetyGuardReport = {
+        blocked: true,
+        code: 'DISCOVERY_IO_ERROR',
+        rule: 'R5',
+        message: 'Scan encountered 2 I/O errors; absences withheld.',
+        identityState: 'verified',
+        canConfirm: false,
+        missingDigest: null,
+        missingDigestExpiresAt: null,
+        partialWriteWithoutAbsenceCommit: true,
+        metrics: {
+          indexedActiveCreators: 5,
+          discoveredActiveCreators: 3,
+          unexplainedMissingCreators: 2,
+          indexedActiveWorks: 15,
+          unexplainedMissingWorks: 6,
+          wipedCreators: [],
+          ioErrorCount: 2
+        }
+      };
+      vi.spyOn(galleryApi, 'triggerManualScan').mockRejectedValueOnce(
+        new RequestError(guard.message, 409, {
+          ok: false,
+          code: guard.code,
+          message: guard.message,
+          safetyGuard: guard
+        })
+      );
+
+      const wrapper = mountSettingsView();
+      await flushPromises();
+
+      const scanButton = wrapper.findAll('button').find((button) => button.text() === 'Run Scan Library');
+      expect(scanButton).toBeDefined();
+      await scanButton!.trigger('click');
+      await flushPromises();
+
+      const gate = wrapper.get('[data-test="scan-safety-gate-notice"]');
+      expect(gate.text()).toContain('R5');
+      expect(gate.get('[data-test="safety-gate-metrics"]').text()).toContain('2');
+      expect(gate.find('[data-test="safety-gate-partial-write"]').exists()).toBe(true);
+      expect(gate.find('[data-test="safety-gate-not-confirmable"]').exists()).toBe(true);
+      expect(gate.find('[data-test="safety-gate-confirm-button"]').exists()).toBe(false);
+      wrapper.unmount();
+    });
+
+    it('supports two-step confirmation with missingDigest when safety gate allows verified mass-deletion confirmation', async () => {
+      const appStore = useAppStore();
+      appStore.$patch({ stats: createAppStatus() });
+      vi.spyOn(appStore, 'fetchStats').mockResolvedValue();
+      vi.spyOn(galleryApi, 'fetchPlacesStatus').mockResolvedValue(createPlacesStatus());
+      vi.spyOn(useFoldersStore(), 'fetchFolders').mockResolvedValue();
+      vi.spyOn(useFeedStore(), 'loadInitial').mockResolvedValue();
+
+      const digest = 'f'.repeat(64);
+      const guard: ScanSafetyGuardReport = {
+        blocked: true,
+        code: 'SINGLE_CREATOR_WIPED',
+        rule: 'R4',
+        message: 'Creator BigCreator dropped to 0 works.',
+        identityState: 'verified',
+        canConfirm: true,
+        missingDigest: digest,
+        missingDigestExpiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+        partialWriteWithoutAbsenceCommit: false,
+        metrics: {
+          indexedActiveCreators: 5,
+          discoveredActiveCreators: 4,
+          unexplainedMissingCreators: 1,
+          indexedActiveWorks: 10,
+          unexplainedMissingWorks: 5,
+          wipedCreators: ['BigCreator'],
+          ioErrorCount: 0
+        }
+      };
+
+      const scanSpy = vi
+        .spyOn(galleryApi, 'triggerManualScan')
+        .mockRejectedValueOnce(
+          new RequestError(guard.message, 409, {
+            ok: false,
+            code: guard.code,
+            message: guard.message,
+            safetyGuard: guard
+          })
+        )
+        .mockResolvedValueOnce({
+          ok: true,
+          lastScan: null,
+          archiveCatalog: {
+            refreshedAt: '2026-12-02T00:05:00.000Z',
+            local: {
+              rootPath: '/gallery',
+              creatorFolders: 4,
+              matchedCreatorFolders: 4,
+              unmatchedCreatorFolders: [],
+              ambiguousCreatorFolders: [],
+              localWorks: 5,
+              matchedWorks: 5,
+              unmatchedWorks: 0,
+              ambiguousWorks: 0
+            },
+            report: {
+              creators: 4,
+              remoteWorks: 5,
+              localWorks: 5,
+              matchedWorks: 5,
+              missingWorks: 0,
+              unresolvedCreatorFolders: 0,
+              unresolvedLocalWorks: 0
+            },
+            reportPath: '/report.json',
+            plan: {
+              created: 0,
+              existing: 0,
+              removedOutOfScope: 0,
+              reconciledLocal: 5,
+              skippedWithoutOrder: 0,
+              skippedWithoutDelivery: 0,
+              targetRoot: '/inbox'
+            },
+            tasks: {
+              total: 0,
+              pending: 0,
+              claimed: 0,
+              downloading: 0,
+              staged: 0,
+              downloaded: 0,
+              ingested: 0,
+              failed: 0,
+              cancelled: 0
+            }
+          }
+        });
+
+      const wrapper = mountSettingsView();
+      await flushPromises();
+
+      const scanButton = wrapper.findAll('button').find((button) => button.text() === 'Run Scan Library');
+      await scanButton!.trigger('click');
+      await flushPromises();
+
+      const confirmButton = wrapper.get('[data-test="safety-gate-confirm-button"]');
+      await confirmButton.trigger('click');
+      await flushPromises();
+
+      const dialog = wrapper.getComponent({ name: 'ConfirmDialog' });
+      dialog.vm.$emit('confirm');
+      await flushPromises();
+
+      expect(scanSpy).toHaveBeenCalledTimes(2);
+      expect(scanSpy).toHaveBeenNthCalledWith(1);
+      expect(scanSpy).toHaveBeenNthCalledWith(2, { confirmMissingDigest: digest });
+      expect(wrapper.find('[data-test="scan-safety-gate-notice"]').exists()).toBe(false);
+      wrapper.unmount();
+    });
+
+    it('renders structured TechnicalErrorNotice when thumbnail rebuild is blocked by safety gate', async () => {
+      const appStore = useAppStore();
+      appStore.$patch({ stats: createAppStatus() });
+      vi.spyOn(appStore, 'fetchStats').mockResolvedValue();
+      vi.spyOn(galleryApi, 'fetchPlacesStatus').mockResolvedValue(createPlacesStatus());
+      vi.spyOn(galleryApi, 'triggerThumbnailRebuild').mockRejectedValueOnce(
+        new RequestError('Library root has 0 directories.', 409, {
+          ok: false,
+          code: 'EMPTY_LIBRARY_ROOT',
+          message: 'Library root has 0 directories.'
+        })
+      );
+
+      const wrapper = mountSettingsView();
+      await flushPromises();
+
+      const thumbBtn = wrapper.findAll('button').find((button) => button.text() === 'Regenerate Thumbnails');
+      await thumbBtn!.trigger('click');
+      wrapper.getComponent({ name: 'ConfirmDialog' }).vm.$emit('confirm');
+      await flushPromises();
+
+      const notice = wrapper.get('[data-test="thumbnail-rebuild-error-notice"]');
+      expect(notice.text()).toContain('Library root has 0 directories.');
+      expect(notice.get('[data-test="technical-error-details"]').text()).toContain('EMPTY_LIBRARY_ROOT');
+      expect(notice.get('[data-test="technical-error-details"]').text()).toContain('HTTP 409');
+      wrapper.unmount();
+    });
+
+    it('disables scan, thumbnail rebuild, and library rebuild on identity_mismatch, while keeping library rebuild enabled for relocation_required', async () => {
+      const appStore = useAppStore();
+      appStore.$patch({ stats: createAppStatus() });
+      vi.spyOn(galleryApi, 'fetchPlacesStatus').mockResolvedValue(createPlacesStatus());
+      const healthSpy = vi.spyOn(galleryApi, 'fetchHealth').mockResolvedValue(
+        createHealthResponse({
+          ok: false,
+          readiness: 'degraded',
+          storage: {
+            available: false,
+            reason: 'Wrong disk mounted.',
+            usingInMemoryDatabase: false,
+            persistenceMode: 'persistent',
+            libraryIdentityState: 'identity_mismatch'
+          },
+          capabilities: {
+            databaseWritable: true,
+            libraryReadable: false,
+            libraryMutationsAllowed: false,
+            draining: false
+          }
+        })
+      );
+
+      const wrapper = mountSettingsView();
+      await flushPromises();
+
+      const scanBtn = wrapper.findAll('button').find((b) => b.text() === 'Run Scan Library')!;
+      const thumbBtn = wrapper.findAll('button').find((b) => b.text() === 'Regenerate Thumbnails')!;
+      const rebuildBtn = wrapper.findAll('button').find((b) => b.text() === 'Rebuild Library Index')!;
+      expect(scanBtn.attributes('disabled')).toBeDefined();
+      expect(thumbBtn.attributes('disabled')).toBeDefined();
+      expect(rebuildBtn.attributes('disabled')).toBeDefined();
+
+      // Switching to relocation_required keeps Scan/Thumbnails disabled but ALLOWS Rebuild Library Index!
+      healthSpy.mockResolvedValueOnce(
+        createHealthResponse({
+          ok: false,
+          readiness: 'degraded',
+          storage: {
+            available: false,
+            reason: 'Gallery root changed.',
+            usingInMemoryDatabase: false,
+            persistenceMode: 'persistent',
+            libraryIdentityState: 'relocation_required'
+          },
+          capabilities: {
+            databaseWritable: true,
+            libraryReadable: false,
+            libraryMutationsAllowed: false,
+            draining: false
+          }
+        })
+      );
+      vi.spyOn(appStore, 'fetchStats').mockResolvedValue();
+      await wrapper.get('[data-test="health-banner-recheck"]').trigger('click');
+      await flushPromises();
+
+      expect(scanBtn.attributes('disabled')).toBeDefined();
+      expect(thumbBtn.attributes('disabled')).toBeDefined();
+      expect(rebuildBtn.attributes('disabled')).toBeUndefined();
+      wrapper.unmount();
+    });
+
+    it('refreshes safetyGuard when server returns CONFIRMATION_MISMATCH and disables expired digests client-side', async () => {
+      const appStore = useAppStore();
+      appStore.$patch({ stats: createAppStatus() });
+      vi.spyOn(appStore, 'fetchStats').mockResolvedValue();
+      vi.spyOn(galleryApi, 'fetchPlacesStatus').mockResolvedValue(createPlacesStatus());
+      vi.spyOn(useFoldersStore(), 'fetchFolders').mockResolvedValue();
+      vi.spyOn(useFeedStore(), 'loadInitial').mockResolvedValue();
+
+      const futureIso = new Date(Date.now() + 10 * 60_000).toISOString();
+      const digest1 = '1'.repeat(64);
+      const digest2 = '2'.repeat(64);
+      const baseMetrics = {
+        indexedActiveCreators: 5,
+        discoveredActiveCreators: 3,
+        unexplainedMissingCreators: 2,
+        indexedActiveWorks: 10,
+        unexplainedMissingWorks: 4,
+        wipedCreators: [],
+        ioErrorCount: 0
+      };
+
+      const scanSpy = vi
+        .spyOn(galleryApi, 'triggerManualScan')
+        .mockRejectedValueOnce(
+          new RequestError('2 creators missing', 409, {
+            ok: false,
+            code: 'MASS_CREATOR_DISAPPEARANCE',
+            safetyGuard: {
+              blocked: true,
+              code: 'MASS_CREATOR_DISAPPEARANCE',
+              rule: 'R3',
+              message: '2 creators missing',
+              identityState: 'verified',
+              canConfirm: true,
+              missingDigest: digest1,
+              missingDigestExpiresAt: futureIso,
+              partialWriteWithoutAbsenceCommit: false,
+              metrics: baseMetrics
+            }
+          })
+        )
+        .mockRejectedValueOnce(
+          new RequestError('Contents changed', 409, {
+            ok: false,
+            code: 'CONFIRMATION_MISMATCH',
+            safetyGuard: {
+              blocked: true,
+              code: 'CONFIRMATION_MISMATCH',
+              rule: 'CONFIRMATION',
+              message: 'Contents changed since preview',
+              identityState: 'verified',
+              canConfirm: true,
+              missingDigest: digest2,
+              missingDigestExpiresAt: futureIso,
+              partialWriteWithoutAbsenceCommit: false,
+              metrics: baseMetrics
+            }
+          })
+        )
+        .mockResolvedValueOnce({ ok: true, lastScan: null, archiveCatalog: null });
+
+      const wrapper = mountSettingsView();
+      await flushPromises();
+
+      const scanButton = wrapper.findAll('button').find((button) => button.text() === 'Run Scan Library')!;
+      await scanButton.trigger('click');
+      await flushPromises();
+
+      // Confirm with digest1 -> server responds with CONFIRMATION_MISMATCH + refreshed digest2.
+      await wrapper.get('[data-test="safety-gate-confirm-button"]').trigger('click');
+      wrapper.getComponent({ name: 'ConfirmDialog' }).vm.$emit('confirm');
+      await flushPromises();
+
+      expect(scanSpy).toHaveBeenNthCalledWith(2, { confirmMissingDigest: digest1 });
+      expect(wrapper.get('[data-test="scan-safety-gate-notice"]').text()).toContain('CONFIRMATION');
+
+      // Confirm again -> submits refreshed digest2 and succeeds!
+      await wrapper.get('[data-test="safety-gate-confirm-button"]').trigger('click');
+      wrapper.getComponent({ name: 'ConfirmDialog' }).vm.$emit('confirm');
+      await flushPromises();
+
+      expect(scanSpy).toHaveBeenNthCalledWith(3, { confirmMissingDigest: digest2 });
+      expect(wrapper.find('[data-test="scan-safety-gate-notice"]').exists()).toBe(false);
+
+      // Expired digest is blocked client-side before re-triggering a full scan.
+      scanSpy.mockRejectedValueOnce(
+        new RequestError('2 creators missing', 409, {
+          ok: false,
+          code: 'MASS_CREATOR_DISAPPEARANCE',
+          safetyGuard: {
+            blocked: true,
+            code: 'MASS_CREATOR_DISAPPEARANCE',
+            rule: 'R3',
+            message: '2 creators missing',
+            identityState: 'verified',
+            canConfirm: true,
+            missingDigest: '3'.repeat(64),
+            missingDigestExpiresAt: new Date(Date.now() - 60_000).toISOString(),
+            partialWriteWithoutAbsenceCommit: false,
+            metrics: baseMetrics
+          }
+        })
+      );
+      await scanButton.trigger('click');
+      await flushPromises();
+      expect(wrapper.find('[data-test="safety-gate-digest-expired"]').exists()).toBe(true);
+      expect(wrapper.get('[data-test="safety-gate-confirm-button"]').attributes('disabled')).toBeDefined();
+      wrapper.unmount();
+    });
+
+    it('prevents stale out-of-order health failure from overwriting a newer healthy result and marks stale card on refresh failure', async () => {
+      const appStore = useAppStore();
+      appStore.$patch({ stats: createAppStatus() });
+      vi.spyOn(appStore, 'fetchStats').mockResolvedValue();
+      vi.spyOn(galleryApi, 'fetchPlacesStatus').mockResolvedValue(createPlacesStatus());
+      vi.spyOn(useFoldersStore(), 'fetchFolders').mockResolvedValue();
+      vi.spyOn(useFeedStore(), 'loadInitial').mockResolvedValue();
+      vi.spyOn(galleryApi, 'triggerManualScan').mockResolvedValueOnce({ ok: true, lastScan: null, archiveCatalog: null });
+
+      let rejectFirst!: (err: Error) => void;
+      let resolveSecond!: (value: HealthResponseV1) => void;
+      const healthSpy = vi
+        .spyOn(galleryApi, 'fetchHealth')
+        .mockReturnValueOnce(new Promise((_res, rej) => { rejectFirst = rej; }))
+        .mockReturnValueOnce(new Promise((res) => { resolveSecond = res; }))
+        .mockRejectedValueOnce(new RequestError('Temporary disconnect', 503));
+
+      const wrapper = mountSettingsView();
+      await flushPromises();
+
+      // Trigger a manual scan while initial mount health check #1 is still in flight -> starts health check #2.
+      const scanButton = wrapper.findAll('button').find((button) => button.text() === 'Run Scan Library')!;
+      await scanButton.trigger('click');
+      await flushPromises();
+
+      resolveSecond(createHealthResponse());
+      await flushPromises();
+
+      // Now reject the older first request -> MUST be ignored by monotonic generation guard!
+      rejectFirst(new RequestError('Stale old failure', 503));
+      await flushPromises();
+
+      await openStatusSidebarTab(wrapper);
+      expect(wrapper.find('[data-test="settings-health-error"]').exists()).toBe(false);
+      expect(wrapper.get('[data-test="status-health-readiness"]').text()).toContain('Ready');
+
+      // Now fail a fresh re-check -> shows stale notice inside Status health card!
+      const refreshBtn = wrapper.get('[data-test="status-health-refresh"]');
+      await refreshBtn.trigger('click');
+      await flushPromises();
+      expect(healthSpy).toHaveBeenCalledTimes(3);
+      expect(wrapper.find('[data-test="status-health-stale"]').exists()).toBe(true);
+      wrapper.unmount();
+    });
   });
 
 });

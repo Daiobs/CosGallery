@@ -244,7 +244,7 @@ function mapShareLink(link: FolderShareLinkRecord, now = new Date()): PublicFold
 }
 
 function getGlobalGrant(request: express.Request, folderId: number): FolderShareGrant | null {
-  if (!authService.isEnabled() || authService.isAuthenticatedRequest(request) || authService.isPublicViewerAccessEnabled()) {
+  if (authService.isUnauthenticatedAccessAllowed() || authService.isAuthenticatedRequest(request) || authService.isPublicViewerAccessEnabled()) {
     return {
       folderId,
       kind: 'global'
@@ -471,7 +471,7 @@ export const folderShareService = {
       };
     }
 
-    const publicAccess = !authService.isEnabled() || authService.isPublicViewerAccessEnabled();
+    const publicAccess = authService.isUnauthenticatedAccessAllowed() || authService.isPublicViewerAccessEnabled();
 
     return {
       exists: true,

@@ -1,4 +1,4 @@
-import { databaseManager } from './database.js';
+import { databaseManager, withImmediateTransaction } from './database.js';
 import { createUnchangedReadCache } from './unchanged-read-cache.js';
 import { effectivePostSortSql } from './work-sort-sql.js';
 import { getReelOriginalVersion } from '../utils/reel-source-version.js';
@@ -987,9 +987,10 @@ export const folderRepository = {
       if (
         manualImage &&
         belongsToFolder &&
-        manualImage.is_deleted === 0 &&
         manualImage.is_trashed === 0
       ) {
+        // Keep manual cover selection intact across scan-driven soft-deletes (is_deleted = 1);
+        // read queries automatically fall back while missing and restore it when the file returns.
         return {
           imageId: manualImage.id,
           source: 'manual'
@@ -2950,19 +2951,38 @@ export const imageRepository = {
     return removedCount;
   },
 
-  markAllDeletedByFolder(folderId: number, postType?: PostType): number {
+  markAllDeletedByFolder(folderId: number, postType?: PostType, excludedSourcePaths: string[] = []): number {
     const deletedAt = nowIso();
     const result = database
       .prepare('UPDATE images SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE folder_id = ? AND is_deleted = 0')
       .run(deletedAt, deletedAt, folderId);
-    if (postType) {
+    const excludedSet = new Set(excludedSourcePaths.map((value) => normalizePath(value)).filter(Boolean));
+    if (excludedSet.size === 0) {
+      if (postType) {
+        database
+          .prepare('UPDATE posts SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE folder_id = ? AND post_type = ? AND is_deleted = 0')
+          .run(deletedAt, deletedAt, folderId, postType);
+      } else {
+        database
+          .prepare('UPDATE posts SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE folder_id = ? AND is_deleted = 0')
+          .run(deletedAt, deletedAt, folderId);
+      }
+      return Number(result.changes ?? 0);
+    }
+
+    const postRows = (postType
+      ? database.prepare('SELECT id, source_path FROM posts WHERE folder_id = ? AND post_type = ? AND is_deleted = 0').all(folderId, postType)
+      : database.prepare('SELECT id, source_path FROM posts WHERE folder_id = ? AND is_deleted = 0').all(folderId)
+    ) as Array<{ id: number; source_path: string }>;
+    const toSoftDeleteIds = postRows
+      .filter((row) => !excludedSet.has(normalizePath(row.source_path)))
+      .map((row) => row.id);
+    for (let i = 0; i < toSoftDeleteIds.length; i += 500) {
+      const chunk = toSoftDeleteIds.slice(i, i + 500);
+      const placeholders = chunk.map(() => '?').join(', ');
       database
-        .prepare('UPDATE posts SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE folder_id = ? AND post_type = ? AND is_deleted = 0')
-        .run(deletedAt, deletedAt, folderId, postType);
-    } else {
-      database
-        .prepare('UPDATE posts SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE folder_id = ? AND is_deleted = 0')
-        .run(deletedAt, deletedAt, folderId);
+        .prepare(`UPDATE posts SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE id IN (${placeholders}) AND is_deleted = 0`)
+        .run(deletedAt, deletedAt, ...chunk);
     }
     return Number(result.changes ?? 0);
   },
@@ -4390,6 +4410,32 @@ export const appSettingsRepository = {
 
   remove(key: string): void {
     database.prepare('DELETE FROM app_settings WHERE key = ?').run(key);
+  },
+
+  applyMutationBatch(batch: { set?: Array<{ key: string; value: string }>; remove?: string[] }): void {
+    const setEntries = batch.set ?? [];
+    const removeKeys = batch.remove ?? [];
+    if (setEntries.length === 0 && removeKeys.length === 0) return;
+
+    const conn = databaseManager.connection;
+    withImmediateTransaction(conn, () => {
+      const upsertStmt = conn.prepare(
+        `
+        INSERT INTO app_settings (key, value)
+        VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        `
+      );
+      const deleteStmt = conn.prepare('DELETE FROM app_settings WHERE key = ?');
+
+      for (const entry of setEntries) {
+        upsertStmt.run(entry.key, entry.value);
+      }
+
+      for (const key of removeKeys) {
+        deleteStmt.run(key);
+      }
+    });
   }
 };
 
@@ -4479,11 +4525,27 @@ export const folderScanStateRepository = {
       return Number(result.changes ?? 0);
     }
 
-    const normalizedFolderPaths = activeFolderPaths.map((folderPath) => normalizePath(folderPath));
-    const placeholders = normalizedFolderPaths.map(() => '?').join(', ');
-    const statement = database.prepare(`DELETE FROM folder_scan_state WHERE folder_path NOT IN (${placeholders})`);
-    const result = statement.run(...normalizedFolderPaths);
-    return Number(result.changes ?? 0);
+    const activeSet = new Set(activeFolderPaths.map((folderPath) => normalizePath(folderPath)));
+    const existingRows = database
+      .prepare('SELECT folder_path FROM folder_scan_state')
+      .all() as Array<{ folder_path: string }>;
+    const toDelete = existingRows
+      .map((row) => row.folder_path)
+      .filter((folderPath) => !activeSet.has(normalizePath(folderPath)));
+    if (toDelete.length === 0) {
+      return 0;
+    }
+
+    let totalDeleted = 0;
+    for (let i = 0; i < toDelete.length; i += 500) {
+      const chunk = toDelete.slice(i, i + 500);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const result = database
+        .prepare(`DELETE FROM folder_scan_state WHERE folder_path IN (${placeholders})`)
+        .run(...chunk);
+      totalDeleted += Number(result.changes ?? 0);
+    }
+    return totalDeleted;
   }
 };
 
@@ -4516,6 +4578,10 @@ export const scanRunRepository = {
       input.warning_text ?? null,
       runId
     );
+  },
+
+  getById(id: number): ScanRunRecord | undefined {
+    return database.prepare('SELECT * FROM scan_runs WHERE id = ?').get(id) as ScanRunRecord | undefined;
   },
 
   latest(): ScanRunRecord | undefined {

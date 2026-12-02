@@ -1,0 +1,577 @@
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { isolatedTestEnvironment } from './test-environment.mjs';
+
+export function resolveNearestRealPath(targetPath) {
+  let cursor = path.resolve(targetPath);
+  const suffix = [];
+  while (!existsSync(cursor)) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      return path.resolve(targetPath);
+    }
+    suffix.unshift(path.basename(cursor));
+    cursor = parent;
+  }
+  let realBase;
+  try {
+    realBase = realpathSync.native(cursor);
+  } catch {
+    realBase = cursor;
+  }
+  return suffix.length > 0 ? path.join(realBase, ...suffix) : realBase;
+}
+
+export function normalizeForCompare(targetPath, platform = process.platform) {
+  const resolved = path.resolve(targetPath);
+  return platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+export function isSameOrWithin(parentPath, childPath, platform = process.platform) {
+  const rel = path.relative(
+    normalizeForCompare(parentPath, platform),
+    normalizeForCompare(childPath, platform),
+  );
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+export function pathsOverlap(firstPath, secondPath, platform = process.platform) {
+  return (
+    isSameOrWithin(firstPath, secondPath, platform) ||
+    isSameOrWithin(secondPath, firstPath, platform)
+  );
+}
+
+export function findSymlinkSegment(rootAnchor, targetPath) {
+  const resolvedAnchor = path.resolve(rootAnchor);
+  const resolvedTarget = path.resolve(targetPath);
+  const rel = path.relative(resolvedAnchor, resolvedTarget);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    return resolvedTarget;
+  }
+  const segments = rel ? rel.split(/[\\/]+/).filter(Boolean) : [];
+  let cursor = resolvedAnchor;
+  for (const segment of ['', ...segments]) {
+    cursor = segment ? path.join(cursor, segment) : resolvedAnchor;
+    if (!existsSync(cursor)) {
+      break;
+    }
+    const stat = lstatSync(cursor);
+    if (stat.isSymbolicLink()) {
+      return cursor;
+    }
+  }
+  return null;
+}
+
+const repoRoot = resolveNearestRealPath(fileURLToPath(new URL('../', import.meta.url)));
+
+const TOOL_ENV_VARS = {
+  '7z': ['COSGALLERY_TEST_SEVEN_ZIP_PATH', 'SEVEN_ZIP_PATH'],
+  ffmpeg: ['COSGALLERY_TEST_FFMPEG_PATH', 'FFMPEG_PATH'],
+  ffprobe: ['COSGALLERY_TEST_FFPROBE_PATH', 'FFPROBE_PATH'],
+};
+
+const STANDARD_WINDOWS_PATHS = {
+  '7z': [
+    'C:\\Program Files\\7-Zip\\7z.exe',
+    'C:\\Program Files (x86)\\7-Zip\\7z.exe',
+  ],
+  ffmpeg: [],
+  ffprobe: [],
+};
+
+const BUSINESS_PATH_ENV_KEYS = [
+  'DATA_ROOT',
+  'DATA_DIR',
+  'DB_DIR',
+  'GALLERY_ROOT',
+  'THUMBNAILS_DIR',
+  'PREVIEWS_DIR',
+  'BACKUP_ROOT',
+  'APP_ENV_FILE',
+  'APP_RUN_CONFIG_FILE',
+  'DOTENV_CONFIG_PATH',
+  'LOCAL_INGEST_INBOX_ROOT',
+  'LOCAL_INGEST_PROCESSING_ROOT',
+  'LOCAL_ADMISSION_WAITING_ROOT',
+];
+
+const STRIPPED_ENV_KEYS = new Set([
+  ...BUSINESS_PATH_ENV_KEYS,
+  'LOCAL_INGEST_ARCHIVE_PASSWORD',
+  'LOCAL_INGEST_SEVEN_ZIP_PATH',
+  'ARCHIVE_BRIDGE_TOKEN',
+  'BACKUP_AUTO_ENABLED',
+  'BACKUP_INTERVAL_HOURS',
+  'BACKUP_RETAIN_DAILY',
+  'BACKUP_RETAIN_WEEKLY',
+  'LOCAL_INGEST_STARTUP_SCAN',
+  'SERVER_HOST',
+  'SERVER_ALLOWED_HOSTS',
+  'SERVER_PORT',
+  'DEV_SERVER_PORT',
+  'DEV_CLIENT_PORT',
+  'PUBLIC_DEMO_MODE',
+  'COS_GALLERY_MODE',
+  'CSRF_TRUSTED_ORIGINS',
+  'GALLERY_EXCLUDED_FOLDERS',
+  'FFMPEG_VIDEO_ENCODER',
+  'SCAN_MEDIA_ERROR_MODE',
+  'SCAN_DISCOVERY_CONCURRENCY',
+  'SCAN_DERIVATIVE_CONCURRENCY',
+  'IMAGE_DETAIL_SOURCE',
+  'DERIVATIVE_MODE',
+  'LOG_VERBOSE',
+]);
+
+const CORE_BASELINE_SUITES = [
+  'test/binary-discovery.test.ts',
+  'test/local-ingest-service.test.ts',
+  'test/trusted-seven-zip.test.ts',
+  'test/permanent-deletion.test.ts',
+  'test/work-removal.test.ts',
+  'test/work-removal-guards.test.ts',
+  'test/local-folder-admission.test.ts',
+  'test/local-admission-web.test.ts',
+  'test/local-admission-parent-cleanup.test.ts',
+  'test/local-ingest-hardening.test.ts',
+  'test/local-ingest-staging-move.test.ts',
+  'test/application-recovery-core.test.ts',
+];
+
+const OPTIONAL_WAVE1_SUITES = [
+  'test/derivative-gc-lifecycle.test.ts',
+  'test/persistence-fail-closed.test.ts',
+  'test/scan-safety-gate.test.ts',
+];
+
+const VIDEO_TEST_CASES = [
+  'preserves image/video subdirectories while excluding advertisements from a mixed work',
+  'ingests a video-only work',
+];
+
+function getEnvValue(env, key, platform = process.platform) {
+  if (Object.prototype.hasOwnProperty.call(env, key)) {
+    return env[key];
+  }
+  if (platform === 'win32') {
+    const lower = key.toLowerCase();
+    const matched = Object.keys(env).find((entry) => entry.toLowerCase() === lower);
+    if (matched !== undefined) {
+      return env[matched];
+    }
+  }
+  return undefined;
+}
+
+function validateFilePath(candidatePath) {
+  if (candidatePath.includes('\0')) {
+    return { valid: false, reason: 'path contains NUL byte' };
+  }
+  const resolved = path.resolve(candidatePath);
+  try {
+    const stat = statSync(resolved);
+    if (!stat.isFile()) {
+      return { valid: false, reason: `path is not a regular file: ${resolved}` };
+    }
+    return { valid: true, resolved };
+  } catch (error) {
+    const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
+    return {
+      valid: false,
+      reason: code ? `file unavailable (${code}): ${resolved}` : `file unavailable: ${resolved}`,
+    };
+  }
+}
+
+export function discoverBinary(tool, env, platform = process.platform) {
+  const envVars = TOOL_ENV_VARS[tool];
+
+  for (const envVar of envVars) {
+    const rawValue = getEnvValue(env, envVar, platform);
+    if (rawValue === undefined) {
+      continue;
+    }
+    const trimmed = rawValue.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    const check = validateFilePath(trimmed);
+    if (check.valid) {
+      return { tool, path: check.resolved, source: 'env', envVar };
+    }
+    return {
+      tool,
+      path: null,
+      source: 'missing',
+      envVar,
+      reason: `explicit env ${envVar} is invalid (${check.reason}); refusing silent fallback`,
+    };
+  }
+
+  const pathValue = getEnvValue(env, 'PATH', platform);
+  if (pathValue) {
+    const candidates = platform === 'win32' ? [`${tool}.exe`, tool] : [tool];
+    const delimiter = platform === 'win32' ? ';' : ':';
+    for (const rawEntry of pathValue.split(delimiter)) {
+      const trimmed = rawEntry.trim().replace(/^"(.*)"$/, '$1').trim();
+      if (!trimmed) {
+        continue;
+      }
+      for (const candidateName of candidates) {
+        const check = validateFilePath(path.join(trimmed, candidateName));
+        if (check.valid) {
+          return { tool, path: check.resolved, source: 'path' };
+        }
+      }
+    }
+  }
+
+  if (platform === 'win32') {
+    for (const standardCandidate of STANDARD_WINDOWS_PATHS[tool]) {
+      const check = validateFilePath(standardCandidate);
+      if (check.valid) {
+        return { tool, path: check.resolved, source: 'standard' };
+      }
+    }
+  }
+
+  const searched = [
+    ...envVars,
+    'PATH',
+    ...(platform === 'win32' && STANDARD_WINDOWS_PATHS[tool].length > 0
+      ? [`standard Windows locations (${STANDARD_WINDOWS_PATHS[tool].join(', ')})`]
+      : []),
+  ];
+
+  return {
+    tool,
+    path: null,
+    source: 'missing',
+    reason: `${tool} executable not found via ${searched.join(', ')}`,
+  };
+}
+
+export function buildIsolatedWinCoreEnv({
+  sourceEnv,
+  fixtureRoot,
+  workspaceRoot = repoRoot,
+  tempAnchor = os.tmpdir(),
+  platform = process.platform,
+  extraForbiddenPaths = [],
+}) {
+  const canonicalTempAnchor = resolveNearestRealPath(tempAnchor);
+  const resolvedWorkspace = resolveNearestRealPath(workspaceRoot);
+  const rawFixtureRoot = path.resolve(fixtureRoot);
+
+  // Reject any symlink/junction on or inside the fixture root path relative to tempAnchor.
+  const fixtureSymlink = findSymlinkSegment(canonicalTempAnchor, rawFixtureRoot);
+  if (fixtureSymlink) {
+    throw new Error(
+      `Isolation gate failed: fixture root contains symlink/junction segment at ${fixtureSymlink}`,
+    );
+  }
+
+  const canonicalFixtureRoot = resolveNearestRealPath(rawFixtureRoot);
+  if (!isSameOrWithin(canonicalTempAnchor, canonicalFixtureRoot, platform)) {
+    throw new Error(
+      `Isolation gate failed: fixture root (${canonicalFixtureRoot}) escapes temp anchor (${canonicalTempAnchor})`,
+    );
+  }
+
+  // Capture all inherited business paths BEFORE stripping so we prove our temp roots never intersect them.
+  const inheritedForbidden = [];
+  for (const key of BUSINESS_PATH_ENV_KEYS) {
+    const value = getEnvValue(sourceEnv, key, platform);
+    if (typeof value === 'string' && value.trim().length > 0) {
+      const resolvedValue = path.isAbsolute(value.trim())
+        ? value.trim()
+        : path.resolve(resolvedWorkspace, value.trim());
+      inheritedForbidden.push({ label: `env:${key}`, path: resolveNearestRealPath(resolvedValue) });
+    }
+  }
+
+  const forbiddenPaths = [
+    { label: 'workspaceRoot', path: resolvedWorkspace },
+    { label: 'workspaceData', path: resolveNearestRealPath(path.join(resolvedWorkspace, 'data')) },
+    { label: 'workspaceBackup', path: resolveNearestRealPath(path.join(resolvedWorkspace, 'data_backup')) },
+    { label: 'workspaceEnv', path: resolveNearestRealPath(path.join(resolvedWorkspace, '.env')) },
+    { label: 'workspaceRun', path: resolveNearestRealPath(path.join(resolvedWorkspace, '.run')) },
+    ...inheritedForbidden,
+    ...extraForbiddenPaths.map((p, idx) => ({ label: `forbidden[${idx}]`, path: resolveNearestRealPath(p) })),
+  ];
+
+  // Build isolated environment overrides via the repository's canonical isolatedTestEnvironment().
+  const isolatedOverrides = {
+    ...isolatedTestEnvironment(canonicalFixtureRoot, { nodeEnv: 'test' }),
+    DOTENV_CONFIG_PATH: path.join(canonicalFixtureRoot, 'test.env'),
+    LOCAL_INGEST_INBOX_ROOT: path.join(canonicalFixtureRoot, 'inbox'),
+    LOCAL_INGEST_PROCESSING_ROOT: path.join(canonicalFixtureRoot, 'processing'),
+    LOCAL_ADMISSION_WAITING_ROOT: path.join(canonicalFixtureRoot, 'waiting'),
+  };
+
+  const effectivePaths = [
+    { label: 'fixtureRoot', path: canonicalFixtureRoot },
+    ...BUSINESS_PATH_ENV_KEYS
+      .filter((key) => typeof isolatedOverrides[key] === 'string' && isolatedOverrides[key].length > 0)
+      .map((key) => ({ label: key, path: isolatedOverrides[key] })),
+  ];
+
+  for (const effective of effectivePaths) {
+    const symlinkSeg = findSymlinkSegment(canonicalFixtureRoot, effective.path);
+    if (symlinkSeg) {
+      throw new Error(
+        `Isolation gate failed: effective ${effective.label} (${effective.path}) traverses symlink/junction at ${symlinkSeg}`,
+      );
+    }
+    const canonicalEffective = resolveNearestRealPath(effective.path);
+    if (!isSameOrWithin(canonicalFixtureRoot, canonicalEffective, platform)) {
+      throw new Error(
+        `Isolation gate failed: effective ${effective.label} (${canonicalEffective}) resolves outside isolated fixture root (${canonicalFixtureRoot})`,
+      );
+    }
+    for (const forbidden of forbiddenPaths) {
+      if (pathsOverlap(canonicalEffective, forbidden.path, platform)) {
+        throw new Error(
+          `Isolation gate failed: effective ${effective.label} (${canonicalEffective}) overlaps protected ${forbidden.label} (${forbidden.path})`,
+        );
+      }
+    }
+  }
+
+  // Strip business/config/credential keys and apply isolated overrides.
+  const sanitized = {};
+  const stripped = [];
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (STRIPPED_ENV_KEYS.has(key.toUpperCase())) {
+      stripped.push(key);
+      continue;
+    }
+    sanitized[key] = value;
+  }
+
+  Object.assign(sanitized, isolatedOverrides);
+  const pathKey = Object.keys(sanitized).find((key) => key.toLowerCase() === 'path') ?? 'PATH';
+  sanitized[pathKey] = `${path.dirname(process.execPath)}${path.delimiter}${sanitized[pathKey] ?? ''}`;
+  sanitized.COSGALLERY_REQUIRE_WIN_CORE_TOOLS = '1';
+
+  return {
+    sanitized,
+    stripped,
+    canonicalFixtureRoot,
+    verifiedEffectiveCount: effectivePaths.length,
+    verifiedForbiddenCount: forbiddenPaths.length,
+  };
+}
+
+function probeVersion(tool, resolvedPath) {
+  if (!resolvedPath) {
+    return { ok: false, version: '-', detail: 'not found' };
+  }
+  const args = tool === '7z' ? ['i'] : ['-version'];
+  const result = spawnSync(resolvedPath, args, {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 10_000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (result.error) {
+    return { ok: false, version: '-', detail: result.error.message };
+  }
+  const combined = `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
+  const firstLine = combined
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (result.status !== 0) {
+    return {
+      ok: false,
+      version: firstLine ?? '-',
+      detail: `exit code ${result.status ?? 'unknown'}`,
+    };
+  }
+  return { ok: true, version: firstLine ?? '(empty version output)', detail: null };
+}
+
+function printDiagnosticTable(rows) {
+  const headers = ['tool', 'source', 'version', 'status'];
+  const widths = headers.map((header, index) =>
+    Math.max(header.length, ...rows.map((row) => row[index].length)),
+  );
+  const formatRow = (cells) =>
+    cells.map((cell, index) => cell.padEnd(widths[index])).join(' | ');
+  console.log(formatRow(headers));
+  console.log(widths.map((width) => '-'.repeat(width)).join('-+-'));
+  for (const row of rows) {
+    console.log(formatRow(row));
+  }
+}
+
+export function runWinCoreCli(argv = process.argv.slice(2), env = process.env) {
+  if (process.platform !== 'win32') {
+    console.error(`[win-core] ERROR: test:server:win-core requires Windows (win32); current platform is ${process.platform}.`);
+    process.exit(1);
+  }
+
+  const customFixtureRoot = getEnvValue(env, 'COSGALLERY_WIN_CORE_FIXTURE_ROOT');
+  const fixtureRoot = customFixtureRoot && customFixtureRoot.trim().length > 0
+    ? customFixtureRoot.trim()
+    : path.join(resolveNearestRealPath(os.tmpdir()), `cosgallery-win-core-${process.pid}`);
+
+  let isolated;
+  try {
+    isolated = buildIsolatedWinCoreEnv({
+      sourceEnv: env,
+      fixtureRoot,
+      workspaceRoot: repoRoot,
+    });
+  } catch (error) {
+    console.error(`[win-core] ERROR: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+  }
+
+  const { sanitized: childEnv, stripped, canonicalFixtureRoot, verifiedEffectiveCount, verifiedForbiddenCount } = isolated;
+  console.log(
+    `[win-core] Isolation gate verified: ${verifiedEffectiveCount} effective test paths inside isolated temp root, disjoint from ${verifiedForbiddenCount} protected paths (0 symlinks/junctions).`,
+  );
+  if (stripped.length > 0) {
+    console.log(`[win-core] Stripped & overridden ${stripped.length} inherited business/config env vars: ${stripped.join(', ')}`);
+  }
+
+  // Discover 7z, ffmpeg, ffprobe and probe version headers (never log personal absolute paths).
+  const sevenZip = discoverBinary('7z', childEnv);
+  const ffmpeg = discoverBinary('ffmpeg', childEnv);
+  const ffprobe = discoverBinary('ffprobe', childEnv);
+
+  const probes = [sevenZip, ffmpeg, ffprobe].map((entry) => {
+    const probe = probeVersion(entry.tool, entry.path);
+    let status;
+    if (!entry.path) {
+      status = entry.tool === '7z' ? 'MISSING (required)' : 'missing (optional)';
+    } else if (!probe.ok) {
+      status = `probe-failed (${probe.detail})`;
+    } else {
+      status = 'ok';
+    }
+    const sourceLabel = entry.envVar ? `${entry.source}:${entry.envVar}` : entry.source;
+    return { entry, probe, status, sourceLabel };
+  });
+
+  console.log('[win-core] Binary discovery & version probe:');
+  printDiagnosticTable(probes.map(({ entry, probe, status, sourceLabel }) => [
+    entry.tool,
+    sourceLabel,
+    probe.version,
+    status,
+  ]));
+
+  // Fail closed if 7z is missing or unusable.
+  const sevenZipProbe = probes[0];
+  if (!sevenZip.path || !sevenZipProbe.probe.ok) {
+    const reason = !sevenZip.path
+      ? sevenZip.reason
+      : `7z probe failed (${sevenZipProbe.probe.detail})`;
+    console.error(
+      `[win-core] ERROR: core Windows test tool 7z is missing or unusable (${reason}); set COSGALLERY_TEST_SEVEN_ZIP_PATH or install 7-Zip at standard PATH / C:\\Program Files\\7-Zip\\7z.exe`,
+    );
+    process.exit(1);
+  }
+
+  const strictMedia = getEnvValue(childEnv, 'COSGALLERY_REQUIRE_WIN_CORE_MEDIA_TOOLS') === '1';
+  const missingMedia = probes.slice(1).filter(({ entry, probe }) => !entry.path || !probe.ok);
+  if (missingMedia.length > 0) {
+    const detail = missingMedia
+      .map(({ entry, probe }) => `${entry.tool}: ${!entry.path ? entry.reason : `probe failed (${probe.detail})`}`)
+      .join('; ');
+    if (strictMedia) {
+      console.error(
+        `[win-core] ERROR: core Windows media test tools are missing or unusable (${detail}); set COSGALLERY_TEST_FFMPEG_PATH and COSGALLERY_TEST_FFPROBE_PATH or add ffmpeg/ffprobe to PATH`,
+      );
+      process.exit(1);
+    }
+    console.warn(
+      `[win-core] WARN: optional media tools unavailable (${detail}). Video cases that will skip: ${VIDEO_TEST_CASES.join(' | ')}.`,
+    );
+  }
+
+  const serverDir = path.join(repoRoot, 'server');
+  const missingCoreSuites = CORE_BASELINE_SUITES.filter((relPath) => !existsSync(path.join(serverDir, relPath)));
+  if (missingCoreSuites.length > 0) {
+    console.error(`[win-core] ERROR: required core baseline test suites are missing under server/: ${missingCoreSuites.join(', ')}`);
+    process.exit(1);
+  }
+
+  const presentOptionalSuites = OPTIONAL_WAVE1_SUITES.filter((relPath) => existsSync(path.join(serverDir, relPath)));
+  const absentOptionalSuites = OPTIONAL_WAVE1_SUITES.filter((relPath) => !existsSync(path.join(serverDir, relPath)));
+  const selectedSuites = [...CORE_BASELINE_SUITES, ...presentOptionalSuites];
+
+  console.log(
+    `[win-core] Selected ${selectedSuites.length} suites (${CORE_BASELINE_SUITES.length} core baseline + ${presentOptionalSuites.length} optional Wave 1+ present).`,
+  );
+  if (presentOptionalSuites.length > 0) {
+    console.log(`[win-core] Included optional Wave 1+ suites: ${presentOptionalSuites.join(', ')}`);
+  }
+  if (absentOptionalSuites.length > 0) {
+    console.log(`[win-core] Optional Wave 1+ suites not yet present (auto-included when added): ${absentOptionalSuites.join(', ')}`);
+  }
+
+  const forwardedArgs = argv[0] === '--' ? argv.slice(1) : argv;
+  if (forwardedArgs.includes('--dry-run-check')) {
+    console.log(`[win-core] Dry-run check passed (fixture root ready: ${path.basename(canonicalFixtureRoot)}).`);
+    process.exit(0);
+  }
+
+  const vitestBin = path.join(serverDir, 'node_modules', 'vitest', 'vitest.mjs');
+  const packageManager = process.env.npm_execpath;
+  let child;
+  if (packageManager && existsSync(packageManager)) {
+    const vitestArgs = ['--dir', 'server', 'exec', 'vitest', 'run', '--config', 'vitest.config.ts', ...selectedSuites, ...forwardedArgs];
+    child = spawn(process.execPath, [packageManager, ...vitestArgs], {
+      cwd: repoRoot,
+      env: childEnv,
+      stdio: 'inherit',
+      windowsHide: true,
+    });
+  } else if (existsSync(vitestBin)) {
+    child = spawn(process.execPath, [vitestBin, 'run', '--config', 'vitest.config.ts', ...selectedSuites, ...forwardedArgs], {
+      cwd: serverDir,
+      env: childEnv,
+      stdio: 'inherit',
+      windowsHide: true,
+    });
+  } else {
+    console.error(`[win-core] ERROR: neither npm_execpath nor local Vitest entry (${vitestBin}) is available.`);
+    process.exit(1);
+  }
+
+  const onInterrupt = () => child.kill('SIGINT');
+  const onTerminate = () => child.kill('SIGTERM');
+  process.on('SIGINT', onInterrupt);
+  process.on('SIGTERM', onTerminate);
+
+  child.on('error', (error) => {
+    console.error(`[win-core] ERROR: failed to launch Vitest via pnpm: ${error.message}`);
+    process.exit(1);
+  });
+
+  child.on('exit', (code, signal) => {
+    process.off('SIGINT', onInterrupt);
+    process.off('SIGTERM', onTerminate);
+    if (signal) {
+      process.kill(process.pid, signal);
+      return;
+    }
+    process.exit(code ?? 1);
+  });
+}
+
+const invokedPath = process.argv[1] ? resolveNearestRealPath(process.argv[1]) : '';
+const currentPath = resolveNearestRealPath(fileURLToPath(import.meta.url));
+if (normalizeForCompare(invokedPath) === normalizeForCompare(currentPath)) {
+  runWinCoreCli();
+}

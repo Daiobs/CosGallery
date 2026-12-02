@@ -52,6 +52,13 @@
       "description": "Loading the current password protection status."
     }
   },
+  "appShell": {
+    "scanStatus": {
+      "rebuildingLibrary": "Rebuilding library",
+      "regeneratingThumbnails": "Regenerating thumbnails",
+      "scanningLibrary": "Scanning library"
+    }
+  },
   "auth": {
     "gate": {
       "eyebrow": "Shared Password",
@@ -631,7 +638,55 @@
         "storage": "Storage",
         "folders": "Folders",
         "indexedPosts": "Indexed posts",
-        "indexedVideos": "Indexed videos"
+        "indexedMediaAssets": "Indexed media files",
+        "indexedVideos": "Indexed videos",
+        "canonicalTitle": "Canonical gallery counts"
+      },
+      "health": {
+        "title": "System Health & Persistence",
+        "description": "Live database persistence, library root identity preflight, and authentication configuration state.",
+        "refreshButton": "Re-check",
+        "refreshing": "Checking...",
+        "readiness": "Readiness",
+        "persistence": "Database persistence",
+        "libraryIdentity": "Library root identity",
+        "authState": "Auth configuration",
+        "capabilities": "Write permissions",
+        "buildVersion": "Running build",
+        "unavailable": "Unavailable",
+        "staleNotice": "The latest health check failed; the values below are from an earlier snapshot. Click Re-check to verify live status.",
+        "readinessValues": {
+          "ready": "Ready",
+          "degraded": "Degraded (protected)",
+          "draining": "Draining for shutdown"
+        },
+        "persistenceValues": {
+          "persistent": "Persistent SQLite",
+          "explicit_memory": "Non-persistent memory DB",
+          "blocked": "Database unavailable (blocked)"
+        },
+        "identityValues": {
+          "verified": "Verified match",
+          "unverified": "Unverified",
+          "uninitialized": "Empty uninitialized library",
+          "missing_root": "Library root missing",
+          "empty_mismatch": "Empty mount mismatch",
+          "identity_mismatch": "Wrong disk / identity mismatch",
+          "relocation_required": "Root path changed (relocation/rebuild required)",
+          "topology_invalid": "Invalid root topology (symlink or non-directory)"
+        },
+        "authValues": {
+          "uninitialized": "No password (local default)",
+          "disabled": "Password disabled",
+          "enabled": "Password enabled",
+          "corrupt": "Auth config corrupt (writes blocked)"
+        },
+        "capabilityValues": {
+          "writable": "DB writable",
+          "readOnly": "DB read-only / blocked",
+          "mutationsAllowed": "Library mutations allowed",
+          "mutationsBlocked": "Library mutations blocked"
+        }
       },
       "lastScan": {
         "title": "Last Scan",
@@ -653,6 +708,119 @@
           "removed": "removed"
         }
       }
+    },
+    "healthBanner": {
+      "eyebrow": "System Health Alert",
+      "title": "This instance is running in protected degraded mode",
+      "description": "To prevent wrong-disk, empty-mount, or configuration failures from damaging metadata, destructive library mutations are blocked by safety guards.",
+      "recheckButton": "Re-check health",
+      "rechecking": "Checking...",
+      "reasonLabel": "Diagnostic reason",
+      "recoveryHeading": "Recommended recovery steps",
+      "issues": {
+        "database_blocked": {
+          "title": "Database is unavailable or blocked from opening",
+          "step1": "Verify database directory access, permissions, and that gallery.sqlite exists and is non-empty.",
+          "step2": "If recovery is needed, restore from the latest application recovery point before restarting."
+        },
+        "memory_database": {
+          "title": "Running in non-persistent in-memory database mode",
+          "step1": "Changes in memory mode are not saved to disk, and library mutations are disabled.",
+          "step2": "Verify persistent database path settings and restart the application."
+        },
+        "auth_corrupt": {
+          "title": "Authentication configuration is incomplete or corrupt (Fail-Closed)",
+          "step1": "Admin access is blocked automatically so the library is never exposed without credentials.",
+          "step2": "Inspect auth.* entries in app_settings or restore from an application recovery point, then restart."
+        },
+        "missing_root": {
+          "title": "Library root directory is missing or inaccessible",
+          "step1": "Confirm the external drive or storage volume is connected and readable by the current account.",
+          "step2": "Click Re-check health after reconnecting; no index rebuild is needed."
+        },
+        "empty_mismatch": {
+          "title": "Empty directory mounted where an indexed library is expected",
+          "step1": "Confirm you did not mount an empty volume or uninitialized folder, and do not rebuild the index yet.",
+          "step2": "Reconnect the original library volume and click Re-check health."
+        },
+        "identity_mismatch": {
+          "title": "Current gallery directory does not match the indexed library identity",
+          "step1": "Verify whether a different drive was attached, a drive letter shifted, or the wrong subdirectory is configured.",
+          "step2": "Reconnect the expected library volume and click Re-check health."
+        },
+        "identity_unverified": {
+          "title": "Library root identity could not be verified (protected fail-closed mode)",
+          "step1": "Check database accessibility, derivative cache directory permissions, and gallery root mount status.",
+          "step2": "Click Re-check health after resolving the issue; do not rebuild the index while identity is unverified."
+        },
+        "relocation_required": {
+          "title": "Configured gallery root path has changed",
+          "step1": "If a drive letter shifted temporarily, restore the original drive letter and re-check.",
+          "step2": "If you intentionally moved the library, verify the path and take a recovery point before relocating or rebuilding."
+        },
+        "topology_invalid": {
+          "title": "Gallery root is a symbolic link, junction, or non-directory",
+          "step1": "Point GALLERY_ROOT directly to a regular local directory rather than a symlink or NTFS junction.",
+          "step2": "Update the configuration, restart, and re-check health."
+        },
+        "storage_unavailable": {
+          "title": "Storage or derivative cache directories are currently unavailable",
+          "step1": "Verify that thumbnail and preview cache directories (or their parent) are readable, writable, and regular directories.",
+          "step2": "Fix permissions or volume availability and click Re-check health."
+        },
+        "draining": {
+          "title": "Service is draining active tasks before shutdown",
+          "step1": "Wait for in-flight operations to finish and avoid triggering new scans or mutations.",
+          "step2": "Reload the page once the service restarts."
+        }
+      }
+    },
+    "safetyGate": {
+      "eyebrow": "Scan Safety Gate Triggered",
+      "title": "Destructive soft-deletes and catalog deactivation were withheld",
+      "ruleLabel": "Rule",
+      "identityLabel": "Root identity",
+      "metricsCreators": "Indexed / discovered creators: {indexed} / {discovered} (unexplained missing: {missing})",
+      "metricsWorks": "Indexed works: {indexed} (unexplained missing: {missing})",
+      "metricsIoErrors": "Discovery I/O errors: {count}",
+      "wipedCreatorsLabel": "Large creators dropped to 0 works: {creators}",
+      "partialWriteNotice": "Note: newly discovered or updated files were saved safely, while all destructive soft-deletes, cover updates, and catalog deactivations were withheld.",
+      "notConfirmableHint": "This block involves root identity mismatch, empty mount, or I/O errors and cannot be force-confirmed. Resolve drive connectivity or permissions first, then re-scan.",
+      "confirmButton": "Confirm missing items & re-sync",
+      "confirmingButton": "Confirming & syncing...",
+      "expiresLabel": "Single-use confirmation digest expires at: {time}",
+      "digestExpiredHint": "This confirmation digest has expired. Run Scan Library again to generate a fresh missing-items summary before confirming.",
+      "confirmDialogTitle": "Confirm this large disappearance?",
+      "confirmDialogMessage": "Confirm only if you intentionally removed or moved these directories. This single-use digest is bound to the current verified library identity and exact missing set (expires at {time}); any directory change invalidates it.",
+      "confirmDialogConfirm": "Confirm & Re-scan",
+      "confirmDialogLoading": "Confirming sync...",
+      "dismissButton": "Dismiss",
+      "reasons": {
+        "LIBRARY_ROOT_MISSING": "The library root directory is missing or unreadable; the scan stopped safely.",
+        "LIBRARY_ROOT_TOPOLOGY_INVALID": "The library root has invalid topology (symlink or non-directory); the scan stopped safely.",
+        "EMPTY_LIBRARY_ROOT": "All indexed top-level directories disappeared (empty mount); mass soft-deletion was blocked.",
+        "LIBRARY_IDENTITY_MISMATCH": "The directory contents do not match the indexed library anchors (possible wrong disk); destructive changes were blocked.",
+        "LIBRARY_RELOCATION_REQUIRED": "The gallery root path changed; verify the path or run relocation/rebuild before scanning.",
+        "MASS_CREATOR_DISAPPEARANCE": "Multiple active creator directories disappeared unexpectedly; soft-deletion was withheld pending confirmation.",
+        "MASS_WORK_DISAPPEARANCE": "A large share of active works disappeared unexpectedly; soft-deletion was withheld pending confirmation.",
+        "SINGLE_CREATOR_WIPED": "A creator with 5 or more active works dropped to 0 works; soft-deletion was withheld pending confirmation.",
+        "DISCOVERY_IO_ERROR": "Disk I/O or read errors occurred during discovery; all absence cleanups were withheld to avoid partial-read data loss.",
+        "CONFIRMATION_INVALID_OR_EXPIRED": "The confirmation digest was invalid, already used, or expired. A fresh digest has been issued for review.",
+        "CONFIRMATION_MISMATCH": "Library contents or index state changed since preview, invalidating the old digest. Review the refreshed summary before confirming.",
+        "CATALOG_ROOT_REVERIFY_FAILED": "Library root re-verification failed before catalog refresh (possible mid-scan disconnect); LocalWork deactivation and missing-task planning were aborted."
+      }
+    },
+    "technicalError": {
+      "detailsLabel": "Technical details",
+      "codeLabel": "Error code",
+      "statusLabel": "Response status",
+      "requestIdLabel": "Request ID",
+      "retryButton": "Retry",
+      "adminStatsLoadTitle": "Failed to load admin statistics",
+      "adminStatsLoadFallback": "Unable to load administrator library statistics. Some settings may be out of date.",
+      "healthLoadTitle": "System health check failed",
+      "healthLoadFallback": "Unable to fetch system health status. Check whether the server is reachable.",
+      "statusRefreshFallback": "Failed to refresh library status. Displayed counts may be stale."
     }
   },
   "galleryStatistics": {
@@ -857,6 +1025,18 @@
       "posts": "Posts",
       "reels": "Reels",
       "sections": "Folder sections"
+    },
+    "view": {
+      "libraryUnavailableTitle": "Library storage unavailable",
+      "rebuilding": "Rebuilding the library index. Folder content will return as soon as this scan reaches it.",
+      "loadErrorTitle": "Could not load folder",
+      "retryStories": "Retry Stories",
+      "emptyReelsTitle": "No reels in this folder",
+      "emptyReelsDescription": "Drop supported videos into this folder and rescan to see them in the reels tab.",
+      "emptyPostsTitle": "No posts in this folder",
+      "emptyPostsDescription": "Drop supported photos or videos into this folder and rescan to see them here.",
+      "emptyDirectPostsTitle": "No direct posts in this app folder",
+      "emptyDirectPostsDescription": "This source folder no longer has direct photos or videos. Browse the library to continue."
     }
   },
   "share": {
@@ -914,6 +1094,10 @@
       "loading": "Loading reel details...",
       "folderPath": "Folder Path",
       "mimeType": "MIME Type"
+    },
+    "deck": {
+      "feedAria": "Reels feed",
+      "loadingMore": "Loading more reels..."
     }
   },
   "post": {

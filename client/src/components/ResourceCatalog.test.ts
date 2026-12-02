@@ -1,10 +1,38 @@
-import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
+import { enableAutoUnmount, flushPromises, mount as vtuMount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
+import { createMemoryHistory, createRouter, RouterLink } from 'vue-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ResourceCatalog from './ResourceCatalog.vue';
 import * as api from '../api/resource-catalog';
 import { RequestError } from '../api/http';
 import { useCreatorReadingStore } from '../stores/creator-reading';
+
+function createCatalogRouter() {
+  return createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/', component: { template: '<div />' } },
+      { path: '/library/:creatorId', name: 'canonical-creator', component: { template: '<div />' } },
+      { path: '/library/:creatorId/works/:postId', name: 'canonical-work-gallery', component: { template: '<div />' } }
+    ]
+  });
+}
+
+let testRouter = createCatalogRouter();
+const mount: typeof vtuMount = ((component: unknown, options: Record<string, unknown> = {}) => {
+  const globalOptions = (options.global ?? {}) as Record<string, unknown>;
+  const plugins = Array.isArray(globalOptions.plugins) ? globalOptions.plugins : [];
+  const hasRouter = plugins.some(
+    plugin => plugin && typeof plugin === 'object' && 'install' in plugin && 'currentRoute' in plugin
+  );
+  return vtuMount(component as never, {
+    ...options,
+    global: {
+      ...globalOptions,
+      plugins: hasRouter ? plugins : [...plugins, testRouter]
+    }
+  } as never);
+}) as typeof vtuMount;
 vi.mock('../api/resource-catalog', () => ({
   fetchResourceCatalog: vi.fn(),
   findResourceCreators: vi.fn(),
@@ -88,8 +116,11 @@ const button = (w: ReturnType<typeof mount>, text: string) =>
     : w.findAll('button').find((b) => b.text() === text)!;
 describe('resource catalog', () => {
   enableAutoUnmount(afterEach);
-  beforeEach(() => {
+  beforeEach(async () => {
     setActivePinia(createPinia());
+    testRouter = createCatalogRouter();
+    await testRouter.push('/');
+    await testRouter.isReady();
     vi.clearAllMocks();
     vi.mocked(api.fetchResourceCatalog).mockResolvedValue(page());
     vi.mocked(api.fetchResourceDetail).mockResolvedValue(detail);
@@ -599,6 +630,41 @@ describe('resource catalog', () => {
     useCreatorReadingStore().invalidate(); await flushPromises();
     expect(dialog.props('unavailable')).toBe(true);
     expect(button(w, '移入回收站').attributes('disabled')).toBeDefined();
+  });
+
+  it('uses RouterLink for internal creator library, work gallery, and copy links', async () => {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', component: { template: '<div />' } },
+        { path: '/library/:creatorId', name: 'canonical-creator', component: { template: '<div />' } },
+        { path: '/library/:creatorId/works/:postId', name: 'canonical-work-gallery', component: { template: '<div />' } }
+      ]
+    });
+    await router.push('/');
+    await router.isReady();
+    const w = mount(ResourceCatalog, { props: { creatorId: 1 }, global: { plugins: [router] } });
+    await flushPromises();
+    await button(w, '展开详情').trigger('click');
+    await flushPromises();
+
+    const links = w.findAllComponents(RouterLink);
+    expect(links.map(link => link.props('to'))).toEqual([
+      '/library/1',
+      '/library/1/works/33',
+      '/library/1/works/33'
+    ]);
+    expect(links.map(link => link.text())).toEqual(['查看图库', '查看图集', '查看副本']);
+    expect(w.find('a[href="/library/1"]').exists()).toBe(true);
+    expect(w.findAll('a[href="/library/1/works/33"]')).toHaveLength(2);
+
+    await links[0]!.trigger('click');
+    await flushPromises();
+    expect(router.currentRoute.value.fullPath).toBe('/library/1');
+
+    await links[1]!.trigger('click');
+    await flushPromises();
+    expect(router.currentRoute.value.fullPath).toBe('/library/1/works/33');
   });
 
 });

@@ -38,6 +38,15 @@
       #feda75 360deg);
   --avatar-fallback: linear-gradient(135deg, #ff9e57, #ff5b7f);
   --desktop-sidebar-width: 4.85rem;
+  --status-danger-text: #b42318;
+  --status-danger-strong: #912018;
+  --status-danger-bg: rgba(214, 48, 49, 0.08);
+  --status-danger-border: rgba(214, 48, 49, 0.3);
+  --status-warning-text: #7c4d00;
+  --status-warning-strong: #694100;
+  --status-warning-bg: rgba(210, 161, 51, 0.11);
+  --status-warning-border: rgba(210, 161, 51, 0.38);
+  --status-success-text: #166534;
 }
 
 :root[data-theme="dark"] {
@@ -63,6 +72,15 @@
       #4f5bd5 320deg,
       #feda75 360deg);
   --avatar-fallback: linear-gradient(135deg, #ff9d5c, #ff5b7f);
+  --status-danger-text: #fca5a5;
+  --status-danger-strong: #fecaca;
+  --status-danger-bg: rgba(248, 113, 113, 0.14);
+  --status-danger-border: rgba(248, 113, 113, 0.36);
+  --status-warning-text: #fcd34d;
+  --status-warning-strong: #fde68a;
+  --status-warning-bg: rgba(251, 191, 36, 0.14);
+  --status-warning-border: rgba(251, 191, 36, 0.36);
+  --status-success-text: #6ee7b7;
 }
 
 /* Purple also applies before status loads; an explicitly saved blue stays blue. */

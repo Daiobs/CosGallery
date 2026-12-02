@@ -5,9 +5,39 @@ import path from 'node:path';
 import { appConfig } from '../config/env.js';
 import { PREVIEW_MAX_WIDTH, THUMBNAIL_SIZE } from './image-utils.js';
 import { withDerivativeOutputWrite } from '../services/derivative-output-lock.js';
-import { THUMBNAIL_QUALITY, PREVIEW_QUALITY, WEBP_EFFORT, VIDEO_PREVIEW_MAX_LONG_EDGE, VIDEO_PREVIEW_MAX_SHORT_EDGE, VIDEO_PREVIEW_QUALITY, VIDEO_AUDIO_BITRATE, DERIVATIVE_RECIPE_VERSION } from './derivative-spec.js';
+import {
+  THUMBNAIL_QUALITY,
+  PREVIEW_QUALITY,
+  WEBP_EFFORT,
+  VIDEO_PREVIEW_MAX_LONG_EDGE,
+  VIDEO_PREVIEW_MAX_SHORT_EDGE,
+  VIDEO_PREVIEW_QUALITY,
+  VIDEO_AUDIO_BITRATE,
+  DERIVATIVE_RECIPE_VERSION,
+  DERIVATIVE_STAMP_SUFFIX,
+  derivativeStampPath,
+  isDerivativeStampFile,
+  stripDerivativeStampSuffix,
+  isDerivativeStampTemporaryFile,
+  stripDerivativeStampTemporarySuffix
+} from './derivative-spec.js';
+
+export {
+  DERIVATIVE_STAMP_SUFFIX,
+  derivativeStampPath,
+  isDerivativeStampFile,
+  stripDerivativeStampSuffix,
+  isDerivativeStampTemporaryFile,
+  stripDerivativeStampTemporarySuffix
+};
 
 export type DerivativeKind = 'thumbnail' | 'preview';
+
+export interface DerivativeStampRecord {
+  version: string;
+  size: number;
+  mtimeMs: number;
+}
 
 export class SourceIndexOutdatedError extends Error {
   readonly code = 'SOURCE_INDEX_OUTDATED';
@@ -41,19 +71,43 @@ export function imageDerivativeVersion(image: { file_size: number; mtime_ms: num
   return derivativeVersion(derivativeSourceVersion(image.file_size, image.mtime_ms), kind, image.media_type);
 }
 
-const stampPath = (output: string) => `${output}.version.json`;
+export async function readDerivativeStampFile(stampFilePath: string): Promise<DerivativeStampRecord | null> {
+  try {
+    const raw = await fs.readFile(stampFilePath, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<DerivativeStampRecord> | null;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      typeof parsed.version !== 'string' ||
+      parsed.version.length === 0 ||
+      typeof parsed.size !== 'number' ||
+      !Number.isFinite(parsed.size) ||
+      typeof parsed.mtimeMs !== 'number' ||
+      !Number.isFinite(parsed.mtimeMs)
+    ) {
+      return null;
+    }
+
+    return {
+      version: parsed.version,
+      size: parsed.size,
+      mtimeMs: parsed.mtimeMs
+    };
+  } catch {
+    return null;
+  }
+}
 
 export async function hasCurrentDerivative(output: string, version: string): Promise<boolean> {
   try {
-    const [stat, raw] = await Promise.all([fs.stat(output), fs.readFile(stampPath(output), 'utf8')]);
-    const stamp = JSON.parse(raw) as { version: string; size: number; mtimeMs: number };
-    return stat.isFile() && stamp.version === version && stamp.size === stat.size && stamp.mtimeMs === stat.mtimeMs;
+    const [stat, stamp] = await Promise.all([fs.stat(output), readDerivativeStampFile(derivativeStampPath(output))]);
+    return stat.isFile() && stamp !== null && stamp.version === version && stamp.size === stat.size && stamp.mtimeMs === stat.mtimeMs;
   } catch { return false; }
 }
 
 export async function stampDerivative(output: string, version: string): Promise<void> {
   const stat = await fs.stat(output);
-  const target = stampPath(output);
+  const target = derivativeStampPath(output);
   const temporary = `${target}.${randomUUID()}.tmp`;
   try {
     await fs.writeFile(temporary, JSON.stringify({ version, size: stat.size, mtimeMs: stat.mtimeMs }));

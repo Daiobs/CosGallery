@@ -24,11 +24,14 @@ interface ExploreState {
   searchError: string | null;
   searchInitialized: boolean;
   searchRequestToken: number;
+  searchDataGeneration: string | null;
 }
 
 const RECENT_SEARCHES_STORAGE_KEY = 'foldergram-recent-search-queries';
 const RECENT_SEARCH_LIMIT = 12;
 const MIN_COMMITTED_SEARCH_LENGTH = 3;
+const MIN_COMMITTED_CJK_CHARACTERS = 2;
+const CJK_CHARACTER_PATTERN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
 
 function createRandomSeed(): number {
   const cryptoObject = globalThis.crypto;
@@ -47,7 +50,16 @@ function normalizeSearchQuery(value: string): string {
   return formatSearchQuery(value).toLocaleLowerCase();
 }
 
-function parseStoredRecentSearchQueries(value: string | null): string[] {
+function hasEnoughCommittedSearchCharacters(formattedQuery: string): boolean {
+  if (Array.from(formattedQuery).length >= MIN_COMMITTED_SEARCH_LENGTH) {
+    return true;
+  }
+
+  const cjkMatches = formattedQuery.match(CJK_CHARACTER_PATTERN);
+  return (cjkMatches?.length ?? 0) >= MIN_COMMITTED_CJK_CHARACTERS;
+}
+
+export function parseStoredRecentSearchQueries(value: string | null): string[] {
   if (!value) {
     return [];
   }
@@ -64,7 +76,7 @@ function parseStoredRecentSearchQueries(value: string | null): string[] {
       .filter((entry): entry is string => typeof entry === 'string')
       .map(formatSearchQuery)
       .filter((entry) => {
-        if (entry.length < MIN_COMMITTED_SEARCH_LENGTH) {
+        if (!hasEnoughCommittedSearchCharacters(entry)) {
           return false;
         }
 
@@ -106,7 +118,8 @@ export const useExploreStore = defineStore('explore', {
     searchLoading: false,
     searchError: null,
     searchInitialized: false,
-    searchRequestToken: 0
+    searchRequestToken: 0,
+    searchDataGeneration: null
   }),
   actions: {
     reset() {
@@ -117,6 +130,7 @@ export const useExploreStore = defineStore('explore', {
       this.error = null;
       this.initialized = false;
       this.randomSeed = null;
+      this.resetSearch();
     },
 
     resetSearch() {
@@ -128,6 +142,7 @@ export const useExploreStore = defineStore('explore', {
       this.searchLoading = false;
       this.searchError = null;
       this.searchInitialized = false;
+      this.searchDataGeneration = null;
     },
 
     initializeRecentSearches() {
@@ -159,7 +174,7 @@ export const useExploreStore = defineStore('explore', {
 
     recordRecentSearch(query: string) {
       const formattedQuery = formatSearchQuery(query);
-      if (formattedQuery.length < MIN_COMMITTED_SEARCH_LENGTH) {
+      if (!hasEnoughCommittedSearchCharacters(formattedQuery)) {
         return;
       }
 
@@ -241,7 +256,21 @@ export const useExploreStore = defineStore('explore', {
       }
     },
 
-    startSearch(query: string) {
+    canReuseSearch(query: string, dataGeneration: string | null = null): boolean {
+      const normalizedQuery = query.trim();
+      if (normalizedQuery.length === 0) {
+        return false;
+      }
+
+      return (
+        this.searchQuery === normalizedQuery &&
+        this.searchInitialized &&
+        this.searchError === null &&
+        this.searchDataGeneration === dataGeneration
+      );
+    },
+
+    startSearch(query: string, dataGeneration: string | null = null) {
       const normalizedQuery = query.trim();
 
       if (normalizedQuery.length === 0) {
@@ -257,9 +286,10 @@ export const useExploreStore = defineStore('explore', {
       this.searchLoading = false;
       this.searchError = null;
       this.searchInitialized = false;
+      this.searchDataGeneration = dataGeneration;
     },
 
-    async loadSearch(query: string, force = false) {
+    async loadSearch(query: string, force = false, dataGeneration: string | null = null) {
       const normalizedQuery = query.trim();
 
       if (normalizedQuery.length === 0) {
@@ -267,15 +297,11 @@ export const useExploreStore = defineStore('explore', {
         return;
       }
 
-      if (
-        !force &&
-        this.searchQuery === normalizedQuery &&
-        this.searchInitialized
-      ) {
+      if (!force && this.canReuseSearch(normalizedQuery, dataGeneration)) {
         return;
       }
 
-      this.startSearch(normalizedQuery);
+      this.startSearch(normalizedQuery, dataGeneration);
       await this.loadMoreSearch();
     },
 
@@ -329,11 +355,12 @@ export const useExploreStore = defineStore('explore', {
       }
     },
 
-    async retrySearch(query?: string) {
+    async retrySearch(query?: string, dataGeneration?: string | null) {
       if (this.searchLoading) return;
       const retryQuery = query ?? this.searchQuery;
-      if (retryQuery.trim() !== this.searchQuery) {
-        await this.loadSearch(retryQuery, true);
+      const nextGeneration = dataGeneration === undefined ? this.searchDataGeneration : dataGeneration;
+      if (retryQuery.trim() !== this.searchQuery || nextGeneration !== this.searchDataGeneration) {
+        await this.loadSearch(retryQuery, true, nextGeneration);
         return;
       }
       if (!this.searchError) return;

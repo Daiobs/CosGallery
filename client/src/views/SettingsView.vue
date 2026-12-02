@@ -9,6 +9,111 @@
     </header>
 
     <section
+      v-if="showHealthDegradedBanner"
+      class="card grid gap-[1rem] p-7 border-[var(--status-danger-border)] bg-[var(--status-danger-bg)]"
+      role="alert"
+      data-test="settings-health-banner"
+    >
+      <div class="flex items-start justify-between gap-4 max-sm:flex-col">
+        <div class="grid gap-[0.35rem] min-w-0">
+          <span class="inline-flex w-fit self-start items-center rounded-full px-3 py-1 text-[0.74rem] font-bold tracking-[0.06em] uppercase border border-[var(--status-danger-border)] bg-surface text-[var(--status-danger-strong)]">{{ t('settings.healthBanner.eyebrow') }}</span>
+          <h2 class="m-0 text-[1.12rem]">{{ t('settings.healthBanner.title') }}</h2>
+          <p class="m-0 text-muted">{{ t('settings.healthBanner.description') }}</p>
+        </div>
+        <button
+          class="btn-primary shrink-0 min-w-[10.5rem]"
+          type="button"
+          :disabled="checkingHealth || refreshingHealthAndStatus"
+          data-test="health-banner-recheck"
+          @click="refreshHealthAndStatus"
+        >
+          {{ checkingHealth || refreshingHealthAndStatus ? t('settings.healthBanner.rechecking') : t('settings.healthBanner.recheckButton') }}
+        </button>
+      </div>
+
+      <div class="flex flex-wrap gap-2 text-[0.78rem] font-semibold">
+        <span class="inline-flex items-center rounded-full px-3 py-1 bg-[var(--status-danger-bg)] border border-[var(--status-danger-border)] text-[var(--status-danger-strong)]">
+          {{ t('settings.status.health.readiness') }}: {{ healthReadinessLabel }}
+        </span>
+        <span class="inline-flex items-center rounded-full px-3 py-1 bg-surface text-text border border-border">
+          {{ t('settings.status.health.persistence') }}: {{ healthPersistenceLabel }}
+        </span>
+        <span class="inline-flex items-center rounded-full px-3 py-1 bg-surface text-text border border-border">
+          {{ t('settings.status.health.libraryIdentity') }}: {{ healthIdentityLabel }}
+        </span>
+        <span class="inline-flex items-center rounded-full px-3 py-1 bg-surface text-text border border-border">
+          {{ t('settings.status.health.authState') }}: {{ healthAuthLabel }}
+        </span>
+      </div>
+
+      <p
+        v-if="health?.storage.reason"
+        class="m-0 rounded-[0.85rem] border border-[var(--status-danger-border)] bg-surface px-3.5 py-2.5 text-[0.84rem] text-[var(--status-danger-text)] break-words"
+        data-test="health-banner-reason"
+      >
+        <strong>{{ t('settings.healthBanner.reasonLabel') }}:</strong> {{ health.storage.reason }}
+      </p>
+
+      <div v-if="activeHealthIssues.length > 0" class="grid gap-3">
+        <p class="m-0 text-[0.78rem] font-bold tracking-[0.06em] uppercase text-[var(--status-danger-strong)]">
+          {{ t('settings.healthBanner.recoveryHeading') }}
+        </p>
+        <div
+          v-for="issue in activeHealthIssues"
+          :key="issue"
+          class="rounded-[0.9rem] border border-border bg-surface px-4 py-3 grid gap-1.5"
+          :data-test="`health-issue-${issue}`"
+        >
+          <p class="m-0 text-[0.9rem] font-semibold text-text">{{ t(`settings.healthBanner.issues.${issue}.title`) }}</p>
+          <ol class="m-0 pl-5 grid gap-1 text-[0.84rem] text-muted">
+            <li>{{ t(`settings.healthBanner.issues.${issue}.step1`) }}</li>
+            <li>{{ t(`settings.healthBanner.issues.${issue}.step2`) }}</li>
+          </ol>
+        </div>
+      </div>
+    </section>
+
+    <TechnicalErrorNotice
+      v-if="healthError"
+      :error="healthError"
+      :title="t('settings.technicalError.healthLoadTitle')"
+      tone="warning"
+      test-id="settings-health-error"
+    >
+      <template #actions>
+        <button
+          class="inline-flex min-h-8 items-center justify-center rounded-full border border-[var(--status-warning-border)] bg-surface px-3 text-[0.8rem] font-semibold text-[var(--status-warning-strong)] cursor-pointer hover:bg-surface-hover disabled:opacity-60"
+          type="button"
+          :disabled="checkingHealth"
+          data-test="retry-health-button"
+          @click="refreshHealth"
+        >
+          {{ t('settings.technicalError.retryButton') }}
+        </button>
+      </template>
+    </TechnicalErrorNotice>
+
+    <TechnicalErrorNotice
+      v-if="adminStatsError"
+      :error="adminStatsError"
+      :title="t('settings.technicalError.adminStatsLoadTitle')"
+      tone="warning"
+      test-id="settings-admin-stats-error"
+    >
+      <template #actions>
+        <button
+          class="inline-flex min-h-8 items-center justify-center rounded-full border border-[var(--status-warning-border)] bg-surface px-3 text-[0.8rem] font-semibold text-[var(--status-warning-strong)] cursor-pointer hover:bg-surface-hover disabled:opacity-60"
+          type="button"
+          :disabled="loadingAdminStats"
+          data-test="retry-admin-stats-button"
+          @click="refreshAdminStats"
+        >
+          {{ t('settings.technicalError.retryButton') }}
+        </button>
+      </template>
+    </TechnicalErrorNotice>
+
+    <section
       v-if="showScanErrorNotice"
       class="card grid gap-[1rem] p-8 border-[color-mix(in_srgb,#d2a133_45%,var(--border)_55%)]"
       style="background: radial-gradient(circle at top right, rgba(210,161,51,0.18), transparent 42%), linear-gradient(180deg, color-mix(in srgb, var(--surface) 92%, #fff4d1 8%) 0%, color-mix(in srgb, var(--surface) 86%, #ffeab1 14%) 100%);"
@@ -37,7 +142,7 @@
 
       <div class="flex items-center gap-4 max-sm:flex-col-reverse max-sm:items-stretch">
         <p class="m-0 text-muted">{{ t('settings.notices.scanError.actionNote') }}</p>
-        <button class="btn-primary min-w-[11.5rem]" type="button" :disabled="scanActionDisabled" @click="runManualScan">
+        <button class="btn-primary min-w-[11.5rem]" type="button" :disabled="scanActionDisabled" @click="runManualScan()">
           {{ scanButtonLabel }}
         </button>
       </div>
@@ -1256,14 +1361,135 @@
                 class="btn-primary min-w-[13rem]"
                 type="button"
                 :disabled="scanActionDisabled"
-                @click="runManualScan"
+                @click="runManualScan()"
               >
                 {{ scanButtonLabel }}
               </button>
             </div>
 
             <p v-if="scanPipelineNotice" class="m-0 px-4 py-[0.85rem] border border-[rgba(30,150,90,0.24)] rounded-[0.9rem] text-[#19734a] bg-[rgba(30,150,90,0.08)]">{{ scanPipelineNotice }}</p>
-            <p v-if="scanError" class="m-0 px-4 py-[0.85rem] border border-[rgba(214,48,49,0.24)] rounded-[0.9rem] text-[#c0392b] bg-[rgba(214,48,49,0.08)]">{{ scanError }}</p>
+
+            <div
+              v-if="scanSafetyGuard"
+              class="rounded-[1rem] border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] p-5 grid gap-3"
+              role="alert"
+              data-test="scan-safety-gate-notice"
+            >
+              <div class="flex items-start justify-between gap-3 max-sm:flex-col">
+                <div class="grid gap-1">
+                  <span class="inline-flex w-fit self-start items-center rounded-full px-3 py-1 text-[0.74rem] font-bold tracking-[0.06em] uppercase border border-[var(--status-danger-border)] bg-surface text-[var(--status-danger-strong)]">{{ t('settings.safetyGate.eyebrow') }}</span>
+                  <h3 class="m-0 text-[1rem] font-semibold text-text">{{ t('settings.safetyGate.title') }}</h3>
+                  <p class="m-0 text-[0.9rem] text-[var(--status-danger-text)]">
+                    {{ scanSafetyGuardReasonSummary }}
+                  </p>
+                </div>
+                <button
+                  class="inline-flex min-h-8 items-center justify-center rounded-full border border-border bg-surface px-3 text-[0.78rem] font-semibold text-muted cursor-pointer hover:text-text"
+                  type="button"
+                  data-test="safety-gate-dismiss-button"
+                  @click="clearScanSafetyGuard"
+                >
+                  {{ t('settings.safetyGate.dismissButton') }}
+                </button>
+              </div>
+
+              <div class="flex flex-wrap gap-2 text-[0.76rem] font-semibold">
+                <span class="inline-flex items-center rounded-full px-2.5 py-1 bg-[var(--status-danger-bg)] border border-[var(--status-danger-border)] text-[var(--status-danger-strong)]">
+                  {{ t('settings.safetyGate.ruleLabel') }}: {{ scanSafetyGuard.rule }}
+                </span>
+                <span class="inline-flex items-center rounded-full px-2.5 py-1 bg-surface text-text border border-border">
+                  {{ t('settings.safetyGate.identityLabel') }}: {{ formatLibraryIdentityLabel(scanSafetyGuard.identityState) }}
+                </span>
+              </div>
+
+              <ul class="m-0 pl-5 grid gap-1 text-[0.84rem] text-text" data-test="safety-gate-metrics">
+                <li>
+                  {{
+                    t('settings.safetyGate.metricsCreators', {
+                      indexed: formatCount(scanSafetyGuard.metrics.indexedActiveCreators),
+                      discovered: formatCount(scanSafetyGuard.metrics.discoveredActiveCreators),
+                      missing: formatCount(scanSafetyGuard.metrics.unexplainedMissingCreators)
+                    })
+                  }}
+                </li>
+                <li>
+                  {{
+                    t('settings.safetyGate.metricsWorks', {
+                      indexed: formatCount(scanSafetyGuard.metrics.indexedActiveWorks),
+                      missing: formatCount(scanSafetyGuard.metrics.unexplainedMissingWorks)
+                    })
+                  }}
+                </li>
+                <li v-if="scanSafetyGuard.metrics.ioErrorCount > 0">
+                  {{ t('settings.safetyGate.metricsIoErrors', { count: formatCount(scanSafetyGuard.metrics.ioErrorCount) }) }}
+                </li>
+                <li v-if="scanSafetyGuard.metrics.wipedCreators.length > 0">
+                  {{ t('settings.safetyGate.wipedCreatorsLabel', { creators: scanSafetyGuard.metrics.wipedCreators.join(', ') }) }}
+                </li>
+              </ul>
+
+              <p
+                v-if="scanSafetyGuard.partialWriteWithoutAbsenceCommit"
+                class="m-0 rounded-[0.85rem] border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-3.5 py-2.5 text-[0.84rem] text-[var(--status-warning-text)]"
+                data-test="safety-gate-partial-write"
+              >
+                {{ t('settings.safetyGate.partialWriteNotice') }}
+              </p>
+
+              <div
+                v-if="scanSafetyGuard.canConfirm && scanSafetyGuard.missingDigest"
+                class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1"
+              >
+                <p
+                  v-if="isSafetyGuardDigestExpired"
+                  class="m-0 text-[0.84rem] font-medium text-[var(--status-warning-text)]"
+                  data-test="safety-gate-digest-expired"
+                >
+                  {{ t('settings.safetyGate.digestExpiredHint') }}
+                </p>
+                <p v-else-if="scanSafetyGuard.missingDigestExpiresAt" class="m-0 text-[0.8rem] text-muted">
+                  {{ t('settings.safetyGate.expiresLabel', { time: formatDateTime(scanSafetyGuard.missingDigestExpiresAt) }) }}
+                </p>
+                <button
+                  class="inline-flex min-h-11 items-center justify-center rounded-full border-0 px-5 font-semibold text-[0.9rem] bg-[#c5281c] hover:bg-[#a92016] text-white cursor-pointer transition-colors duration-180 disabled:opacity-55 disabled:cursor-not-allowed min-w-[13rem]"
+                  type="button"
+                  :disabled="scanActionDisabled || isSafetyGuardDigestExpired"
+                  data-test="safety-gate-confirm-button"
+                  @click="openSafetyGuardConfirmDialog"
+                >
+                  {{ requestingScan ? t('settings.safetyGate.confirmingButton') : t('settings.safetyGate.confirmButton') }}
+                </button>
+              </div>
+              <p
+                v-else
+                class="m-0 text-[0.84rem] text-[var(--status-danger-text)] font-medium"
+                data-test="safety-gate-not-confirmable"
+              >
+                {{ t('settings.safetyGate.notConfirmableHint') }}
+              </p>
+
+              <details class="text-[0.8rem] text-[var(--status-danger-strong)]" data-test="safety-gate-technical-details">
+                <summary class="cursor-pointer select-none font-semibold">
+                  {{ t('settings.technicalError.detailsLabel') }}
+                </summary>
+                <div class="mt-2 grid gap-1 font-mono text-[0.78rem] break-all whitespace-pre-wrap">
+                  <p class="m-0">{{ t('settings.technicalError.codeLabel') }}: {{ scanSafetyGuard.code }}</p>
+                  <p v-if="scanErrorInfo?.status !== null && scanErrorInfo?.status !== undefined" class="m-0">
+                    {{ t('settings.technicalError.statusLabel') }}: HTTP {{ scanErrorInfo.status }}
+                  </p>
+                  <p v-if="scanErrorInfo?.requestId" class="m-0">
+                    {{ t('settings.technicalError.requestIdLabel') }}: {{ scanErrorInfo.requestId }}
+                  </p>
+                  <p class="m-0">{{ scanSafetyGuard.message }}</p>
+                </div>
+              </details>
+            </div>
+
+            <TechnicalErrorNotice
+              v-if="scanErrorInfo && !scanSafetyGuard"
+              :error="scanErrorInfo"
+              test-id="scan-error-notice"
+            />
           </section>
 
           <section class="card grid gap-[1.15rem] p-8">
@@ -1280,8 +1506,12 @@
                 {{ thumbnailRebuildButtonLabel }}
               </button>
             </div>
-            
-            <p v-if="thumbnailRebuildError" class="m-0 px-4 py-[0.85rem] border border-[rgba(214,48,49,0.24)] rounded-[0.9rem] text-[#c0392b] bg-[rgba(214,48,49,0.08)]">{{ thumbnailRebuildError }}</p>
+
+            <TechnicalErrorNotice
+              v-if="thumbnailRebuildErrorInfo"
+              :error="thumbnailRebuildErrorInfo"
+              test-id="thumbnail-rebuild-error-notice"
+            />
           </section>
 
           <ApplicationRecoveryPanel />
@@ -1322,36 +1552,157 @@
                   {{ rebuildButtonLabel }}
                 </button>
               </div>
-              <p v-if="rebuildError" class="m-0 px-4 py-[0.85rem] border border-[rgba(214,48,49,0.24)] rounded-[0.9rem] text-[#c0392b] bg-[rgba(214,48,49,0.08)]">{{ rebuildError }}</p>
+              <TechnicalErrorNotice
+                v-if="rebuildErrorInfo"
+                :error="rebuildErrorInfo"
+                test-id="rebuild-error-notice"
+              />
             </div>
           </div>
         </template>
 
         <!-- CATEGORY: STATUS -->
         <template v-if="currentCategory === 'status'">
-          <section class="card grid gap-[1.15rem] p-8">
+          <section class="card grid gap-[1.15rem] p-8" data-test="status-library-card">
             <div class="flex items-start justify-between gap-4">
               <div>
                 <h2 class="m-0 text-[1.18rem]">{{ t('settings.status.libraryStatus.title') }}</h2>
                 <p class="m-0 mt-[0.35rem] text-muted">{{ t('settings.status.libraryStatus.description') }}</p>
               </div>
             </div>
-            <dl class="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-4 m-0 mt-4">
+
+            <div
+              v-if="canonicalGalleryStatistics"
+              class="rounded-[0.95rem] border border-border bg-surface-alt p-4 grid gap-3"
+              data-test="status-canonical-statistics"
+            >
+              <p class="m-0 text-[0.76rem] font-bold tracking-[0.08em] uppercase text-muted">
+                {{ t('settings.status.libraryStatus.canonicalTitle') }}
+              </p>
+              <dl class="grid grid-cols-3 gap-4 m-0 max-sm:grid-cols-1">
+                <div class="flex flex-col gap-0.5">
+                  <dt class="m-0 text-muted text-[0.76rem] font-semibold">{{ t('galleryStatistics.creators') }}</dt>
+                  <dd class="m-0 text-[1.35rem] font-semibold tracking-tight" data-test="status-canonical-creators">
+                    {{ formatCount(canonicalGalleryStatistics.creators) }}
+                  </dd>
+                </div>
+                <div class="flex flex-col gap-0.5">
+                  <dt class="m-0 text-muted text-[0.76rem] font-semibold">{{ t('galleryStatistics.works') }}</dt>
+                  <dd class="m-0 text-[1.35rem] font-semibold tracking-tight" data-test="status-canonical-works">
+                    {{ formatCount(canonicalGalleryStatistics.works) }}
+                  </dd>
+                </div>
+                <div class="flex flex-col gap-0.5">
+                  <dt class="m-0 text-muted text-[0.76rem] font-semibold">{{ t('galleryStatistics.photos') }}</dt>
+                  <dd class="m-0 text-[1.35rem] font-semibold tracking-tight" data-test="status-canonical-photos">
+                    {{ formatCount(canonicalGalleryStatistics.photos) }}
+                  </dd>
+                </div>
+              </dl>
+            </div>
+
+            <dl class="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-4 m-0 mt-2">
               <div class="flex flex-col gap-1 py-3 border-b border-border">
                 <dt class="m-0 text-muted text-[0.76rem] font-bold tracking-[0.08em] uppercase">{{ t('settings.status.libraryStatus.storage') }}</dt>
-                <dd class="m-0 text-[1.45rem] font-medium tracking-tight" :class="appStore.isLibraryUnavailable ? 'text-[#c0392b]' : 'text-text'">{{ storageLabel }}</dd>
+                <dd class="m-0 text-[1.45rem] font-medium tracking-tight" :class="isStorageStatusUnavailable ? 'text-[var(--status-danger-text)]' : 'text-text'" data-test="status-storage-label">{{ storageLabel }}</dd>
               </div>
               <div class="flex flex-col gap-1 py-3 border-b border-border">
                 <dt class="m-0 text-muted text-[0.76rem] font-bold tracking-[0.08em] uppercase">{{ t('settings.status.libraryStatus.folders') }}</dt>
                 <dd class="m-0 text-[1.45rem] font-medium tracking-tight">{{ formatCount(appStore.stats?.folders ?? 0) }}</dd>
               </div>
-              <div class="flex flex-col gap-1 py-3 border-b border-border md:border-b-0">
+              <div class="flex flex-col gap-1 py-3 border-b border-border">
                 <dt class="m-0 text-muted text-[0.76rem] font-bold tracking-[0.08em] uppercase">{{ t('settings.status.libraryStatus.indexedPosts') }}</dt>
-                <dd class="m-0 text-[1.45rem] font-medium tracking-tight">{{ formatCount(appStore.stats?.indexedImages ?? 0) }}</dd>
+                <dd class="m-0 text-[1.45rem] font-medium tracking-tight" data-test="status-indexed-posts">{{ formatCount(indexedPostsCount) }}</dd>
+              </div>
+              <div class="flex flex-col gap-1 py-3 border-b border-border">
+                <dt class="m-0 text-muted text-[0.76rem] font-bold tracking-[0.08em] uppercase">{{ t('settings.status.libraryStatus.indexedMediaAssets') }}</dt>
+                <dd class="m-0 text-[1.45rem] font-medium tracking-tight" data-test="status-indexed-media-assets">{{ formatCount(indexedMediaAssetsCount) }}</dd>
               </div>
               <div class="flex flex-col gap-1 py-3 border-b-0">
                 <dt class="m-0 text-muted text-[0.76rem] font-bold tracking-[0.08em] uppercase">{{ t('settings.status.libraryStatus.indexedVideos') }}</dt>
                 <dd class="m-0 text-[1.45rem] font-medium tracking-tight">{{ formatCount(appStore.stats?.indexedVideos ?? 0) }}</dd>
+              </div>
+            </dl>
+          </section>
+
+          <section class="card grid gap-[1.15rem] p-8" data-test="status-health-card">
+            <div class="flex items-start justify-between gap-4 max-sm:flex-col">
+              <div>
+                <h2 class="m-0 text-[1.18rem]">{{ t('settings.status.health.title') }}</h2>
+                <p class="m-0 mt-[0.35rem] text-muted">{{ t('settings.status.health.description') }}</p>
+              </div>
+              <button
+                class="inline-flex min-h-9 items-center justify-center rounded-[0.85rem] border border-border bg-surface-alt px-3.5 text-[0.84rem] font-semibold text-text cursor-pointer hover:bg-surface-hover disabled:opacity-60"
+                type="button"
+                :disabled="checkingHealth || refreshingHealthAndStatus"
+                data-test="status-health-refresh"
+                @click="refreshHealthAndStatus"
+              >
+                {{ checkingHealth || refreshingHealthAndStatus ? t('settings.status.health.refreshing') : t('settings.status.health.refreshButton') }}
+              </button>
+            </div>
+
+            <p
+              v-if="healthError && health"
+              class="m-0 rounded-[0.85rem] border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-3.5 py-2.5 text-[0.84rem] text-[var(--status-warning-text)]"
+              role="alert"
+              data-test="status-health-stale"
+            >
+              {{ t('settings.status.health.staleNotice') }}
+            </p>
+
+            <dl class="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-4 m-0 mt-2">
+              <div class="flex flex-col gap-1 py-3 border-b border-border">
+                <dt class="m-0 text-muted text-[0.76rem] font-bold tracking-[0.08em] uppercase">{{ t('settings.status.health.readiness') }}</dt>
+                <dd
+                  class="m-0 text-[1.15rem] font-semibold tracking-tight"
+                  :class="healthReadinessToneClass"
+                  data-test="status-health-readiness"
+                >
+                  {{ healthReadinessLabel }}
+                </dd>
+              </div>
+              <div class="flex flex-col gap-1 py-3 border-b border-border">
+                <dt class="m-0 text-muted text-[0.76rem] font-bold tracking-[0.08em] uppercase">{{ t('settings.status.health.persistence') }}</dt>
+                <dd
+                  class="m-0 text-[1.15rem] font-semibold tracking-tight"
+                  :class="isPersistenceDegraded ? 'text-[var(--status-danger-text)]' : 'text-text'"
+                  data-test="status-health-persistence"
+                >
+                  {{ healthPersistenceLabel }}
+                </dd>
+              </div>
+              <div class="flex flex-col gap-1 py-3 border-b border-border">
+                <dt class="m-0 text-muted text-[0.76rem] font-bold tracking-[0.08em] uppercase">{{ t('settings.status.health.libraryIdentity') }}</dt>
+                <dd
+                  class="m-0 text-[1.15rem] font-semibold tracking-tight"
+                  :class="isLibraryIdentityBlocking ? 'text-[var(--status-danger-text)]' : 'text-text'"
+                  data-test="status-health-identity"
+                >
+                  {{ healthIdentityLabel }}
+                </dd>
+              </div>
+              <div class="flex flex-col gap-1 py-3 border-b border-border">
+                <dt class="m-0 text-muted text-[0.76rem] font-bold tracking-[0.08em] uppercase">{{ t('settings.status.health.authState') }}</dt>
+                <dd
+                  class="m-0 text-[1.15rem] font-semibold tracking-tight"
+                  :class="health?.authState === 'corrupt' ? 'text-[var(--status-danger-text)]' : 'text-text'"
+                  data-test="status-health-auth"
+                >
+                  {{ healthAuthLabel }}
+                </dd>
+              </div>
+              <div class="flex flex-col gap-1 py-3 border-b border-border md:border-b-0">
+                <dt class="m-0 text-muted text-[0.76rem] font-bold tracking-[0.08em] uppercase">{{ t('settings.status.health.capabilities') }}</dt>
+                <dd class="m-0 text-[0.95rem] font-medium text-text" data-test="status-health-capabilities">
+                  {{ healthCapabilitiesSummary }}
+                </dd>
+              </div>
+              <div class="flex flex-col gap-1 py-3 border-b-0">
+                <dt class="m-0 text-muted text-[0.76rem] font-bold tracking-[0.08em] uppercase">{{ t('settings.status.health.buildVersion') }}</dt>
+                <dd class="m-0 text-[0.95rem] font-mono text-text" data-test="status-health-build">
+                  {{ healthBuildLabel }}
+                </dd>
               </div>
             </dl>
           </section>
@@ -1407,6 +1758,16 @@
       @cancel="confirmThumbnailRebuildOpen = false"
       @confirm="runThumbnailRebuild"
     />
+    <ConfirmDialog
+      v-if="confirmSafetyDigestOpen && scanSafetyGuard?.canConfirm && scanSafetyGuard?.missingDigest"
+      :title="t('settings.safetyGate.confirmDialogTitle')"
+      :message="safetyGateConfirmDialogMessage"
+      :confirm-label="t('settings.safetyGate.confirmDialogConfirm')"
+      :loading-label="t('settings.safetyGate.confirmDialogLoading')"
+      :loading="requestingScan"
+      @cancel="confirmSafetyDigestOpen = false"
+      @confirm="confirmSafetyGuardRescan"
+    />
   </section>
 </template>
 <script setup lang="ts">
@@ -1417,8 +1778,10 @@ import { useRoute } from 'vue-router';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
 import ApplicationRecoveryPanel from '../components/ApplicationRecoveryPanel.vue';
 import CompanionGrantPanel from '../components/CompanionGrantPanel.vue';
+import TechnicalErrorNotice from '../components/TechnicalErrorNotice.vue';
 import {
   fetchAdminStats,
+  fetchHealth,
   triggerLibraryRebuild,
   triggerManualScan,
   triggerThumbnailRebuild,
@@ -1441,10 +1804,29 @@ import { useLikesStore } from '../stores/likes';
 import { useMomentsStore } from '../stores/moments';
 import { usePlacesStore } from '../stores/places';
 import { useViewerStore } from '../stores/viewer';
-import { ACCENT_COLORS, type AccentColor, type AppStats, type FeedMode, type FolderImageOrder, type NestedFolderTitleFormat, type ReelsFeedMode, type ViewerAccessMode } from '../types/api';
+import {
+  ACCENT_COLORS,
+  type AccentColor,
+  type AppStats,
+  type FeedMode,
+  type FolderImageOrder,
+  type HealthResponseV1,
+  type LibraryIdentityState,
+  type NestedFolderTitleFormat,
+  type ReelsFeedMode,
+  type ScanSafetyGuardReport,
+  type ViewerAccessMode
+} from '../types/api';
 import { readSidebarInteraction, saveSidebarPreference, SIDEBAR_INTERACTION_KEY, SIDEBAR_PREFERENCE_EVENT } from '../utils/sidebar-preferences';
+import {
+  extractRequestErrorDetail,
+  getHealthIssueCodes,
+  isBlockingIdentityState,
+  isHealthDegraded,
+  type StructuredErrorInfo
+} from '../utils/system-health-display';
 
-const { t, locale } = useI18n();
+const { t, te, locale } = useI18n();
 const appStore = useAppStore();
 const authStore = useAuthStore();
 const feedStore = useFeedStore();
@@ -1456,16 +1838,28 @@ const viewerStore = useViewerStore();
 const route = useRoute();
 const currentCategory = ref<'library' | 'general' | 'places' | 'access' | 'status'>('library');
 const sidebarInteraction = ref(readSidebarInteraction());
-const scanError = ref<string | null>(null);
+const scanErrorInfo = ref<StructuredErrorInfo | null>(null);
+const scanSafetyGuard = ref<ScanSafetyGuardReport | null>(null);
 const scanPipelineNotice = ref<string | null>(null);
-const rebuildError = ref<string | null>(null);
-const thumbnailRebuildError = ref<string | null>(null);
+const rebuildErrorInfo = ref<StructuredErrorInfo | null>(null);
+const thumbnailRebuildErrorInfo = ref<StructuredErrorInfo | null>(null);
 const requestingScan = ref(false);
 const rebuilding = ref(false);
 const rebuildingThumbnails = ref(false);
 const savingGeneralSettings = ref(false);
 const confirmRebuildOpen = ref(false);
 const confirmThumbnailRebuildOpen = ref(false);
+const confirmSafetyDigestOpen = ref(false);
+const health = ref<HealthResponseV1 | null>(null);
+const checkingHealth = ref(false);
+const loadingAdminStats = ref(false);
+const refreshingHealthAndStatus = ref(false);
+const healthError = ref<StructuredErrorInfo | null>(null);
+const adminStatsError = ref<StructuredErrorInfo | null>(null);
+const safetyDigestNowMs = ref(Date.now());
+let healthRequestGeneration = 0;
+let adminStatsRequestGeneration = 0;
+let warmScanAbortToken = 0;
 const authFeedback = ref<{ tone: 'success' | 'error'; message: string } | null>(null);
 const viewerFeedback = ref<{ tone: 'success' | 'error'; message: string } | null>(null);
 const generalSettingsFeedback = ref<{ tone: 'success' | 'error'; message: string } | null>(null);
@@ -1613,10 +2007,15 @@ function formatDateTime(value: string | null | undefined) {
     return t('settings.status.never');
   }
 
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) {
+    return value;
+  }
+
   return new Intl.DateTimeFormat(locale.value, {
     dateStyle: 'medium',
     timeStyle: 'short'
-  }).format(new Date(value));
+  }).format(parsed);
 }
 
 function clearAuthFeedback() {
@@ -1754,6 +2153,139 @@ function syncExcludedFoldersFromSaved() {
 const scan = computed(() => appStore.stats?.scan ?? null);
 const lastCompletedScan = computed(() => adminStats.value?.lastScan ?? scan.value?.lastCompletedScan ?? null);
 const activeScanReason = computed(() => scan.value?.scanReason ?? null);
+const canonicalGalleryStatistics = computed(() => adminStats.value?.galleryStatistics ?? appStore.stats?.galleryStatistics ?? null);
+const indexedPostsCount = computed(() => appStore.stats?.indexedPosts ?? appStore.stats?.indexedImages ?? 0);
+const indexedMediaAssetsCount = computed(
+  () => appStore.stats?.indexedMediaAssets ?? appStore.stats?.indexedImages ?? 0
+);
+const activeHealthIssues = computed(() => getHealthIssueCodes(health.value, adminStats.value));
+const showHealthDegradedBanner = computed(() => isHealthDegraded(health.value, adminStats.value));
+const isPersistenceDegraded = computed(() => {
+  if (health.value) {
+    return health.value.storage.persistenceMode !== 'persistent' || health.value.storage.usingInMemoryDatabase;
+  }
+  return adminStats.value?.storage.usingInMemoryDatabase === true;
+});
+const isLibraryIdentityBlocking = computed(() => isBlockingIdentityState(health.value?.storage.libraryIdentityState));
+const isHealthBlockingMutations = computed(() => Boolean(health.value && !health.value.capabilities.libraryMutationsAllowed));
+const isHealthBlockingRebuild = computed(() => {
+  const current = health.value;
+  if (!current) {
+    return false;
+  }
+  if (
+    !current.capabilities.databaseWritable ||
+    current.capabilities.draining ||
+    current.readiness === 'draining' ||
+    current.authState === 'corrupt'
+  ) {
+    return true;
+  }
+  const identityState = current.storage.libraryIdentityState;
+  if (identityState === 'relocation_required') {
+    return false;
+  }
+  return isBlockingIdentityState(identityState) || !current.storage.available;
+});
+const isLibraryProtectedOrUnavailable = computed(
+  () => appStore.isLibraryUnavailable || isHealthBlockingMutations.value
+);
+const isStorageStatusUnavailable = computed(
+  () => appStore.isLibraryUnavailable || (health.value !== null && !health.value.storage.available)
+);
+const effectiveUnavailableReason = computed(
+  () => health.value?.storage.reason ?? appStore.libraryUnavailableReason
+);
+
+function formatLibraryIdentityLabel(state: LibraryIdentityState | null | undefined): string {
+  if (!state) {
+    return t('settings.status.health.unavailable');
+  }
+  const key = `settings.status.health.identityValues.${state}`;
+  return te(key) ? t(key) : state;
+}
+
+const healthReadinessLabel = computed(() => {
+  if (!health.value) {
+    return adminStats.value?.storage.usingInMemoryDatabase
+      ? t('settings.status.health.readinessValues.degraded')
+      : t('settings.status.health.unavailable');
+  }
+  return t(`settings.status.health.readinessValues.${health.value.readiness}`);
+});
+const healthReadinessToneClass = computed(() => {
+  if (showHealthDegradedBanner.value) {
+    return 'text-[var(--status-danger-text)]';
+  }
+  if (!health.value || healthError.value) {
+    return 'text-muted';
+  }
+  return 'text-[var(--status-success-text)]';
+});
+const healthPersistenceLabel = computed(() => {
+  if (health.value) {
+    return t(`settings.status.health.persistenceValues.${health.value.storage.persistenceMode}`);
+  }
+  if (adminStats.value?.storage.usingInMemoryDatabase) {
+    return t('settings.status.health.persistenceValues.explicit_memory');
+  }
+  return t('settings.status.health.unavailable');
+});
+const healthIdentityLabel = computed(() => formatLibraryIdentityLabel(health.value?.storage.libraryIdentityState));
+const healthAuthLabel = computed(() => {
+  if (!health.value) {
+    return t('settings.status.health.unavailable');
+  }
+  return t(`settings.status.health.authValues.${health.value.authState}`);
+});
+const healthCapabilitiesSummary = computed(() => {
+  if (!health.value) {
+    return t('settings.status.health.unavailable');
+  }
+  const dbPart = health.value.capabilities.databaseWritable
+    ? t('settings.status.health.capabilityValues.writable')
+    : t('settings.status.health.capabilityValues.readOnly');
+  const libraryPart = health.value.capabilities.libraryMutationsAllowed
+    ? t('settings.status.health.capabilityValues.mutationsAllowed')
+    : t('settings.status.health.capabilityValues.mutationsBlocked');
+  return `${dbPart} · ${libraryPart}`;
+});
+const healthBuildLabel = computed(() => {
+  const build = health.value?.build;
+  if (!build) {
+    return t('settings.status.health.unavailable');
+  }
+  const parts: string[] = [];
+  if (build.version) {
+    parts.push(/^\d/.test(build.version) ? `v${build.version}` : build.version);
+  }
+  if (build.commit) parts.push(build.commit.slice(0, 7));
+  if (build.dirty) parts.push('dirty');
+  return parts.length > 0 ? parts.join(' · ') : t('settings.status.health.unavailable');
+});
+const scanSafetyGuardReasonSummary = computed(() => {
+  if (!scanSafetyGuard.value) {
+    return '';
+  }
+  const key = `settings.safetyGate.reasons.${scanSafetyGuard.value.code}`;
+  return te(key) ? t(key) : scanSafetyGuard.value.message;
+});
+const isSafetyGuardDigestExpired = computed(() => {
+  const expiresAt = scanSafetyGuard.value?.missingDigestExpiresAt;
+  if (!expiresAt) {
+    return false;
+  }
+  const expiresMs = Date.parse(expiresAt);
+  if (Number.isNaN(expiresMs)) {
+    return false;
+  }
+  return safetyDigestNowMs.value >= expiresMs;
+});
+const safetyGateConfirmDialogMessage = computed(() =>
+  t('settings.safetyGate.confirmDialogMessage', {
+    time: formatDateTime(scanSafetyGuard.value?.missingDigestExpiresAt ?? null)
+  })
+);
 const supportedLocaleOptions = computed<Array<{ id: SupportedLocale; label: string }>>(() =>
   SUPPORTED_LOCALES.map((locale) => ({
     id: locale,
@@ -2083,7 +2615,7 @@ const showPlacesOnboardingBanner = computed(
 const scanActionDisabled = computed(
   () =>
     waitingForInitialStatus.value ||
-    appStore.isLibraryUnavailable ||
+    isLibraryProtectedOrUnavailable.value ||
     appStore.isLibraryRebuildRequired ||
     appStore.isScanning ||
     requestingScan.value ||
@@ -2094,6 +2626,7 @@ const rebuildActionDisabled = computed(
   () =>
     waitingForInitialStatus.value ||
     appStore.isLibraryUnavailable ||
+    isHealthBlockingRebuild.value ||
     appStore.isScanning ||
     requestingScan.value ||
     rebuilding.value ||
@@ -2102,7 +2635,7 @@ const rebuildActionDisabled = computed(
 const thumbnailRebuildActionDisabled = computed(
   () =>
     waitingForInitialStatus.value ||
-    appStore.isLibraryUnavailable ||
+    isLibraryProtectedOrUnavailable.value ||
     appStore.isLibraryRebuildRequired ||
     appStore.isScanning ||
     requestingScan.value ||
@@ -2115,7 +2648,7 @@ const rebuildCardStyle = computed(() =>
     : 'background: linear-gradient(180deg, color-mix(in srgb, var(--surface) 96%, var(--accent) 4%) 0%, var(--surface) 100%);'
 );
 const statusTone = computed(() => {
-  if (appStore.isLibraryUnavailable) {
+  if (isLibraryProtectedOrUnavailable.value) {
     return 'danger';
   }
 
@@ -2130,7 +2663,7 @@ const statusTone = computed(() => {
   return 'idle';
 });
 const statusLabel = computed(() => {
-  if (appStore.isLibraryUnavailable) {
+  if (isLibraryProtectedOrUnavailable.value) {
     return t('settings.library.statusLabel.storageUnavailable');
   }
 
@@ -2156,8 +2689,8 @@ const scanActionNote = computed(() => {
     return t('settings.library.scanActionNote.loading');
   }
 
-  if (appStore.isLibraryUnavailable) {
-    return appStore.libraryUnavailableReason;
+  if (isLibraryProtectedOrUnavailable.value) {
+    return effectiveUnavailableReason.value;
   }
 
   if (appStore.isLibraryRebuildRequired) {
@@ -2201,8 +2734,8 @@ const rebuildActionNote = computed(() => {
     return t('settings.library.rebuildActionNote.loading');
   }
 
-  if (appStore.isLibraryUnavailable) {
-    return appStore.libraryUnavailableReason;
+  if (appStore.isLibraryUnavailable || isHealthBlockingRebuild.value) {
+    return effectiveUnavailableReason.value;
   }
 
   if (isLibraryRebuildActive.value) {
@@ -2228,8 +2761,8 @@ const thumbnailRebuildActionNote = computed(() => {
     return t('settings.library.thumbnailActionNote.loading');
   }
 
-  if (appStore.isLibraryUnavailable) {
-    return appStore.libraryUnavailableReason;
+  if (isLibraryProtectedOrUnavailable.value) {
+    return effectiveUnavailableReason.value;
   }
 
   if (appStore.isLibraryRebuildRequired) {
@@ -2356,7 +2889,7 @@ const viewerAccessButtonLabel = computed(() => {
     : t('settings.access.viewer.buttons.saveViewerAccess');
 });
 const storageLabel = computed(() =>
-  appStore.isLibraryUnavailable ? t('settings.status.storage.unavailable') : t('settings.status.storage.available')
+  isStorageStatusUnavailable.value ? t('settings.status.storage.unavailable') : t('settings.status.storage.available')
 );
 const lastScanStatus = computed(() => {
   if (!lastCompletedScan.value) {
@@ -2957,7 +3490,9 @@ async function saveGeneralSettings() {
     await appStore.fetchStats({ background: true });
 
     if (shouldSaveStories || shouldSaveCarousels || shouldSaveExcludedFolders) {
-      await loadAdminStats().catch(() => {});
+      scanSafetyGuard.value = null;
+      confirmSafetyDigestOpen.value = false;
+      await refreshAdminStats();
     }
 
     if (savedFolderRuleCount > 0 && appStore.isLibraryRebuildRequired) {
@@ -3005,9 +3540,18 @@ async function saveGeneralSettings() {
       setGeneralSettingsFeedback('success', t('settings.general.feedback.accentColorSaved'));
     }
   } catch (error) {
-    await appStore.fetchStats({ background: true }).catch(() => {});
+    try {
+      await appStore.fetchStats({ background: true });
+      if (appStore.error) {
+        adminStatsError.value = extractRequestErrorDetail(new Error(appStore.error), t('settings.technicalError.statusRefreshFallback'));
+      }
+    } catch (refreshError) {
+      adminStatsError.value = extractRequestErrorDetail(refreshError, t('settings.technicalError.statusRefreshFallback'));
+    }
     if (shouldSaveStories || shouldSaveCarousels || shouldSaveExcludedFolders) {
-      await loadAdminStats().catch(() => {});
+      scanSafetyGuard.value = null;
+      confirmSafetyDigestOpen.value = false;
+      await refreshAdminStats();
     }
 
     const message = error instanceof Error ? error.message : t('settings.general.errors.update');
@@ -3025,56 +3569,160 @@ async function saveGeneralSettings() {
   }
 }
 
-async function warmScanStatus() {
+async function warmScanStatus(token: number) {
   for (let attempt = 0; attempt < 12; attempt += 1) {
     await wait(attempt === 0 ? 150 : 250);
-
-    try {
-      await appStore.fetchStats({ background: true });
-    } catch {
-      // The rescan request may win the race; keep polling until scan state flips or the request finishes.
+    if (token !== warmScanAbortToken) {
+      return;
     }
 
-    if (appStore.stats?.scan.isScanning) {
+    await appStore.fetchStats({ background: true });
+    if (token !== warmScanAbortToken || appStore.stats?.scan.isScanning) {
       return;
     }
   }
 }
 
-async function loadAdminStats() {
-  adminStats.value = await fetchAdminStats();
+function stopWarmScanStatus() {
+  warmScanAbortToken += 1;
+}
+
+async function loadAdminStats(generation?: number) {
+  const stats = await fetchAdminStats();
+  if (generation !== undefined && generation !== adminStatsRequestGeneration) {
+    return;
+  }
+  adminStats.value = stats;
+  adminStatsError.value = null;
 
   if (!excludedFoldersHydrated.value || savingGeneralSettings.value || !excludedFoldersDirty.value) {
     syncExcludedFoldersFromSaved();
   }
 }
 
-async function runManualScan() {
+async function refreshAdminStats() {
+  const generation = ++adminStatsRequestGeneration;
+  loadingAdminStats.value = true;
+  try {
+    await loadAdminStats(generation);
+  } catch (error) {
+    if (generation === adminStatsRequestGeneration) {
+      adminStatsError.value = extractRequestErrorDetail(error, t('settings.technicalError.adminStatsLoadFallback'));
+    }
+  } finally {
+    if (generation === adminStatsRequestGeneration) {
+      loadingAdminStats.value = false;
+    }
+  }
+}
+
+async function refreshHealth() {
+  const generation = ++healthRequestGeneration;
+  checkingHealth.value = true;
+  try {
+    const nextHealth = await fetchHealth();
+    if (generation === healthRequestGeneration) {
+      health.value = nextHealth;
+      healthError.value = null;
+    }
+  } catch (error) {
+    if (generation === healthRequestGeneration) {
+      healthError.value = extractRequestErrorDetail(error, t('settings.technicalError.healthLoadFallback'));
+    }
+  } finally {
+    if (generation === healthRequestGeneration) {
+      checkingHealth.value = false;
+    }
+  }
+}
+
+async function refreshHealthAndStatus() {
+  refreshingHealthAndStatus.value = true;
+  try {
+    await Promise.all([
+      refreshHealth(),
+      appStore.fetchStats({ background: true }),
+      refreshAdminStats()
+    ]);
+  } finally {
+    refreshingHealthAndStatus.value = false;
+  }
+}
+
+function clearScanSafetyGuard() {
+  scanSafetyGuard.value = null;
+  scanErrorInfo.value = null;
+  confirmSafetyDigestOpen.value = false;
+}
+
+function openSafetyGuardConfirmDialog() {
+  safetyDigestNowMs.value = Date.now();
+  if (isSafetyGuardDigestExpired.value || scanActionDisabled.value) {
+    return;
+  }
+  confirmSafetyDigestOpen.value = true;
+}
+
+async function confirmSafetyGuardRescan() {
+  safetyDigestNowMs.value = Date.now();
+  const digest = scanSafetyGuard.value?.canConfirm ? scanSafetyGuard.value.missingDigest : null;
+  confirmSafetyDigestOpen.value = false;
+  if (!digest || isSafetyGuardDigestExpired.value) {
+    return;
+  }
+  if (scanActionDisabled.value) {
+    scanErrorInfo.value = extractRequestErrorDetail(
+      new Error(scanActionNote.value),
+      t('settings.library.errors.startScan')
+    );
+    return;
+  }
+  await runManualScan(digest);
+}
+
+async function runManualScan(confirmMissingDigest?: string) {
   if (scanActionDisabled.value) {
     return;
   }
 
   requestingScan.value = true;
-  scanError.value = null;
+  scanErrorInfo.value = null;
+  if (!confirmMissingDigest) {
+    scanSafetyGuard.value = null;
+  }
   scanPipelineNotice.value = null;
+  const warmToken = ++warmScanAbortToken;
 
   try {
-    const request = triggerManualScan();
-    void warmScanStatus();
+    const request = confirmMissingDigest
+      ? triggerManualScan({ confirmMissingDigest })
+      : triggerManualScan();
+    void warmScanStatus(warmToken);
     const result = await request;
+    stopWarmScanStatus();
+    scanSafetyGuard.value = null;
     const catalog = result.archiveCatalog;
-    scanPipelineNotice.value = `全链路刷新完成：核对 ${catalog.local.creatorFolders} 位本地博主、${catalog.local.localWorks} 套作品；新增 ${catalog.plan.created} 条缺失任务，当前可领取 ${catalog.tasks.pending + catalog.tasks.failed} 条。已向 Costuan 插件发出任务刷新通知。`;
-    window.postMessage({
-      source: 'cosgallery',
-      type: 'cosgallery:archive-tasks-updated',
-      refreshedAt: catalog.refreshedAt
-    }, window.location.origin);
+    if (catalog) {
+      scanPipelineNotice.value = `全链路刷新完成：核对 ${catalog.local.creatorFolders} 位本地博主、${catalog.local.localWorks} 套作品；新增 ${catalog.plan.created} 条缺失任务，当前可领取 ${catalog.tasks.pending + catalog.tasks.failed} 条。已向 Costuan 插件发出任务刷新通知。`;
+      window.postMessage({
+        source: 'cosgallery',
+        type: 'cosgallery:archive-tasks-updated',
+        refreshedAt: catalog.refreshedAt
+      }, window.location.origin);
+    }
     await appStore.fetchStats({ background: true });
-    await loadAdminStats().catch(() => {});
+    await Promise.all([refreshAdminStats(), refreshHealth()]);
     await Promise.all([foldersStore.fetchFolders(true), feedStore.loadInitial(true)]);
   } catch (error) {
-    scanError.value = error instanceof Error ? error.message : t('settings.library.errors.startScan');
+    stopWarmScanStatus();
+    const info = extractRequestErrorDetail(error, t('settings.library.errors.startScan'));
+    scanErrorInfo.value = info;
+    safetyDigestNowMs.value = Date.now();
+    scanSafetyGuard.value = info.safetyGuard?.blocked ? info.safetyGuard : null;
+    await appStore.fetchStats({ background: true });
+    await Promise.all([refreshAdminStats(), refreshHealth()]);
   } finally {
+    stopWarmScanStatus();
     requestingScan.value = false;
   }
 }
@@ -3095,12 +3743,14 @@ async function runLibraryRebuild() {
   }
 
   rebuilding.value = true;
-  rebuildError.value = null;
+  rebuildErrorInfo.value = null;
   confirmRebuildOpen.value = false;
+  const warmToken = ++warmScanAbortToken;
   try {
     const request = triggerLibraryRebuild();
-    void warmScanStatus();
+    void warmScanStatus(warmToken);
     await request;
+    stopWarmScanStatus();
     // Rebuild may be rejected before touching the index. Preserve cached views
     // until the server confirms the rebuild completed.
     feedStore.resetForRebuild();
@@ -3109,7 +3759,7 @@ async function runLibraryRebuild() {
     momentsStore.resetForRebuild();
     viewerStore.reset();
     await appStore.fetchStats({ background: true });
-    await loadAdminStats().catch(() => {});
+    await Promise.all([refreshAdminStats(), refreshHealth()]);
     await Promise.all([
       foldersStore.fetchFolders(true),
       feedStore.loadInitial(true),
@@ -3117,10 +3767,12 @@ async function runLibraryRebuild() {
       momentsStore.fetchMoments(true)
     ]);
   } catch (error) {
-    rebuildError.value = error instanceof Error ? error.message : t('settings.library.errors.rebuild');
+    stopWarmScanStatus();
+    rebuildErrorInfo.value = extractRequestErrorDetail(error, t('settings.library.errors.rebuild'));
     await appStore.fetchStats({ background: true });
-    await loadAdminStats().catch(() => {});
+    await Promise.all([refreshAdminStats(), refreshHealth()]);
   } finally {
+    stopWarmScanStatus();
     rebuilding.value = false;
   }
 }
@@ -3131,15 +3783,17 @@ async function runThumbnailRebuild() {
   }
 
   rebuildingThumbnails.value = true;
-  thumbnailRebuildError.value = null;
+  thumbnailRebuildErrorInfo.value = null;
   confirmThumbnailRebuildOpen.value = false;
+  const warmToken = ++warmScanAbortToken;
 
   try {
     const request = triggerThumbnailRebuild();
-    void warmScanStatus();
+    void warmScanStatus(warmToken);
     await request;
+    stopWarmScanStatus();
     await appStore.fetchStats({ background: true });
-    await loadAdminStats().catch(() => {});
+    await Promise.all([refreshAdminStats(), refreshHealth()]);
     await Promise.all([
       foldersStore.fetchFolders(true),
       feedStore.loadInitial(true),
@@ -3147,10 +3801,12 @@ async function runThumbnailRebuild() {
       momentsStore.fetchMoments(true)
     ]);
   } catch (error) {
-    thumbnailRebuildError.value = error instanceof Error ? error.message : t('settings.library.errors.regenerate');
+    stopWarmScanStatus();
+    thumbnailRebuildErrorInfo.value = extractRequestErrorDetail(error, t('settings.library.errors.regenerate'));
     await appStore.fetchStats({ background: true });
-    await loadAdminStats().catch(() => {});
+    await Promise.all([refreshAdminStats(), refreshHealth()]);
   } finally {
+    stopWarmScanStatus();
     rebuildingThumbnails.value = false;
   }
 }
@@ -3190,10 +3846,13 @@ onMounted(async () => {
     syncCarouselsModeFromSaved();
   }
   await placesStore.fetchStatus();
-  await loadAdminStats().catch(() => {});
+  await Promise.all([refreshAdminStats(), refreshHealth()]);
 });
 
 onBeforeUnmount(() => {
+  stopWarmScanStatus();
+  healthRequestGeneration += 1;
+  adminStatsRequestGeneration += 1;
   window.removeEventListener('message', handleArchiveTaskSyncResult);
   window.removeEventListener(SIDEBAR_PREFERENCE_EVENT, handleSidebarPreferenceChange);
   window.removeEventListener('storage', handleSidebarPreferenceStorage);

@@ -1,3 +1,4 @@
+import type { Stats } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -8,6 +9,7 @@ import {
   STALE_DERIVATIVE_GC_LAST_RUN_AT_SETTING_KEY
 } from '../constants/app-setting-keys.js';
 import { appConfig } from '../config/env.js';
+import { databaseManager } from '../db/database.js';
 import { appSettingsRepository, imageRepository } from '../db/repositories.js';
 import type { ImageRecord } from '../types/models.js';
 import { getMediaTypeFromExtension, getPreviewRelativePath, getThumbnailRelativePath } from '../utils/image-utils.js';
@@ -19,12 +21,41 @@ import {
   getPreviewPathForAssetKey,
   getThumbnailPathForAssetKey
 } from '../utils/derivative-paths.js';
-import { normalizePath, safeJoin } from '../utils/path-utils.js';
+import {
+  derivativeStampPath,
+  isDerivativeStampFile,
+  isDerivativeStampTemporaryFile,
+  isDerivativeTemporaryFile,
+  resolveDerivativeTemporaryOwnerPath,
+  stripDerivativeStampSuffix,
+  stripDerivativeStampTemporarySuffix
+} from '../utils/derivative-spec.js';
+import { readDerivativeStampFile, type DerivativeKind } from '../utils/derivative-version.js';
+import {
+  getReelRemuxLocation,
+  getReelRemuxRootDir,
+  REEL_REMUX_DIRECTORY_NAME,
+  type ReelVersionRecord
+} from '../utils/reel-source-version.js';
+import { ensureWithinRoot, normalizePath, safeJoin } from '../utils/path-utils.js';
+import {
+  normalizeDerivativeOutputLockKey,
+  withDerivativeOutputWrite,
+  withDerivativeOutputWritePair
+} from './derivative-output-lock.js';
 import { generateDerivatives } from './derivative-service.js';
 import { log } from './log-service.js';
+import { PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME } from './maintenance-operation-lock.js';
+import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
+import { storageService } from './storage-service.js';
 
 const MIGRATION_BATCH_SIZE = 200;
-const STALE_DERIVATIVE_RETENTION_MS = 1000 * 60 * 60 * 24 * 30;
+// Soft-deleted and unreferenced derivatives wait 30 days before GC.
+export const STALE_DERIVATIVE_RETENTION_MS = 1000 * 60 * 60 * 24 * 30;
+// Superseded .reel-remux versions for an active/retained video wait 7 days before GC.
+export const SUPERSEDED_REEL_REMUX_RETENTION_MS = 1000 * 60 * 60 * 24 * 7;
+// Generator/stamp temporary files are only GC candidates after 24 hours and re-checked under owner lock.
+export const TEMP_DERIVATIVE_RETENTION_MS = 1000 * 60 * 60 * 24;
 const DERIVATIVE_KEEP_FILE = '.gitkeep';
 const MIGRATION_PHASE_MESSAGE = 'Upgrading legacy thumbnails and previews before indexing starts.';
 
@@ -68,15 +99,76 @@ interface DerivativeMigrationRepairError {
   sourcePath: string | null;
 }
 
-interface DerivativeCleanupSummary {
+export interface DerivativeCleanupSummary {
   deletedFiles: number;
   deletedOrphans: number;
+  deletedReelRemuxFiles: number;
+  deletedTempFiles: number;
+  skippedBusyFiles: number;
+  warningCount: number;
 }
 
-interface DerivativeReferenceState {
-  hasLiveReference: boolean;
-  hasRetainedDeletedReference: boolean;
+interface StreamedImageReferenceRow {
+  id: number;
+  thumbnail_path: string;
+  preview_path: string;
+  is_deleted: number;
+  deleted_at: string | null;
 }
+
+interface FreshDerivativeRow {
+  id: number;
+  is_deleted: number;
+  deleted_at: string | null;
+}
+
+interface PendingRecoveryState {
+  active: boolean;
+  protectedThumbnails: Set<string>;
+  protectedPreviews: Set<string>;
+}
+
+interface DerivativeReferenceIndex {
+  retainedThumbnails: Set<string>;
+  retainedPreviews: Set<string>;
+  thumbnailCaseVariantIds: Map<string, number[]>;
+  previewCaseVariantIds: Map<string, number[]>;
+}
+
+interface PairRetentionEvaluation {
+  retained: boolean;
+  retentionMs: number;
+}
+
+interface DerivativeCleanupContext {
+  cutoffIso: string;
+  referenceIndex: DerivativeReferenceIndex;
+  pendingRecovery: PendingRecoveryState;
+  suppressDirectoryPruning: boolean;
+  summary: DerivativeCleanupSummary;
+  busyKeys: Set<string>;
+}
+
+interface ReelOwnerRow extends ReelVersionRecord {
+  media_type: string;
+  is_deleted: number;
+  deleted_at: string | null;
+}
+
+interface ReelOwnerState {
+  retainCurrentVersion: boolean;
+  currentVersion: string | null;
+  currentOutputPath: string | null;
+}
+
+interface ListedDerivativeFile {
+  absolutePath: string;
+  relativePath: string;
+  name: string;
+  mtimeMs: number;
+}
+
+type UnlinkOutcome = 'deleted' | 'missing' | 'busy';
 
 interface MissingDerivativeRepairSummary {
   repairedFiles: number;
@@ -107,6 +199,75 @@ function joinLogParts(parts: Array<string | null | undefined>): string {
   return parts.filter((part): part is string => Boolean(part)).join(' | ');
 }
 
+function normalizeFsKey(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function normalizeReferenceKey(relativePath: string): string {
+  const normalized = normalizePath(relativePath).replace(/^\/+/, '');
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+function isProtectedDirectoryName(name: string): boolean {
+  return name.toLowerCase() === PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME.toLowerCase();
+}
+
+function isReelRemuxDirectoryName(name: string): boolean {
+  return name.toLowerCase() === REEL_REMUX_DIRECTORY_NAME.toLowerCase();
+}
+
+function isRelativePathOutsideRoot(relative: string): boolean {
+  return relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+}
+
+function containsProtectedDirectorySegment(rootDir: string, targetPath: string): boolean {
+  const relative = path.relative(path.resolve(rootDir), path.resolve(targetPath));
+  if (!relative || isRelativePathOutsideRoot(relative)) {
+    return false;
+  }
+
+  return relative.split(/[\\/]+/).some((segment) => isProtectedDirectoryName(segment));
+}
+
+function buildExactPathCandidates(relativePath: string): string[] {
+  const posixPath = normalizePath(relativePath).replace(/^\/+/, '');
+  const winPath = posixPath.replaceAll('/', '\\');
+  const candidates = [posixPath];
+  if (winPath !== posixPath) {
+    candidates.push(winPath);
+  }
+  if (process.platform === 'win32') {
+    const lowerPosix = posixPath.toLowerCase();
+    if (!candidates.includes(lowerPosix)) {
+      candidates.push(lowerPosix);
+    }
+    const lowerWin = winPath.toLowerCase();
+    if (!candidates.includes(lowerWin)) {
+      candidates.push(lowerWin);
+    }
+  }
+
+  return candidates;
+}
+
+function isTransientBusyError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+  return code === 'EBUSY' || code === 'EPERM';
+}
+
+function resolveTemporaryFileOwnerPath(absolutePath: string, name: string): string | null {
+  if (isDerivativeTemporaryFile(name)) {
+    return resolveDerivativeTemporaryOwnerPath(absolutePath);
+  }
+
+  if (isDerivativeStampTemporaryFile(name)) {
+    return stripDerivativeStampTemporarySuffix(absolutePath);
+  }
+
+  return null;
+}
+
 function logDerivativeRepairFailure(
   currentFile: string,
   sourcePath: string | null,
@@ -124,6 +285,20 @@ function logDerivativeRepairFailure(
   );
 }
 
+function logDerivativeBusyWarning(operation: string, targetPath: string, error: unknown): void {
+  const code = (error as NodeJS.ErrnoException | null | undefined)?.code ?? 'UNKNOWN';
+  log.diagnostic(
+    joinLogParts([
+      'Derivative cleanup warning',
+      formatStep('op', operation),
+      formatStep('code', code),
+      formatStep('path', normalizePath(targetPath)),
+      getErrorMessage(error)
+    ]),
+    appConfig.logVerbose ? error : undefined
+  );
+}
+
 async function fileExists(targetPath: string): Promise<boolean> {
   try {
     await fs.access(targetPath);
@@ -133,25 +308,146 @@ async function fileExists(targetPath: string): Promise<boolean> {
   }
 }
 
-async function removeFileIfPresent(targetPath: string): Promise<boolean> {
+async function lstatEntryIfPresent(targetPath: string): Promise<Stats | null> {
   try {
-    await fs.unlink(targetPath);
-    return true;
+    return await fs.lstat(targetPath);
   } catch (error) {
     const filesystemError = error as NodeJS.ErrnoException;
-    if (filesystemError.code === 'ENOENT') {
-      return false;
+    if (filesystemError.code === 'ENOENT' || filesystemError.code === 'ENOTDIR') {
+      return null;
     }
 
     throw error;
   }
 }
 
-async function pruneEmptyDirectories(rootDir: string, filePath: string): Promise<void> {
-  let currentDir = path.dirname(filePath);
-  const normalizedRoot = path.resolve(rootDir);
+async function lstatRegularFileIfPresent(targetPath: string): Promise<Stats | null> {
+  const stats = await lstatEntryIfPresent(targetPath);
+  return stats !== null && !stats.isSymbolicLink() && stats.isFile() ? stats : null;
+}
 
-  while (currentDir.startsWith(normalizedRoot) && currentDir !== normalizedRoot) {
+function isRegularFileEntry(stats: Stats | null): boolean {
+  return stats === null || (!stats.isSymbolicLink() && stats.isFile());
+}
+
+async function hasSymlinkSegmentWithinRoot(rootDir: string, targetPath: string): Promise<boolean> {
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(targetPath);
+  const relative = path.relative(resolvedRoot, resolvedTarget);
+  if (relative === '') {
+    return false;
+  }
+
+  if (isRelativePathOutsideRoot(relative)) {
+    return true;
+  }
+
+  let current = resolvedRoot;
+  for (const segment of relative.split(path.sep).filter(Boolean)) {
+    current = path.join(current, segment);
+    const stats = await lstatEntryIfPresent(current);
+    if (stats === null) {
+      return false;
+    }
+
+    if (stats.isSymbolicLink()) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+async function removeFileIfPresent(
+  targetPath: string,
+  options: { tolerateBusy?: boolean; onBusy?: (error: unknown) => void } = {}
+): Promise<UnlinkOutcome> {
+  try {
+    await fs.unlink(targetPath);
+    return 'deleted';
+  } catch (error) {
+    const filesystemError = error as NodeJS.ErrnoException;
+    if (filesystemError.code === 'ENOENT') {
+      return 'missing';
+    }
+
+    if (options.tolerateBusy && isTransientBusyError(filesystemError)) {
+      options.onBusy?.(error);
+      return 'busy';
+    }
+
+    throw error;
+  }
+}
+
+async function renameFileSafely(
+  sourcePath: string,
+  targetPath: string,
+  onBusy: (error: unknown) => void
+): Promise<'renamed' | 'missing' | 'busy'> {
+  try {
+    await fs.rename(sourcePath, targetPath);
+    return 'renamed';
+  } catch (error) {
+    const filesystemError = error as NodeJS.ErrnoException;
+    if (filesystemError.code === 'ENOENT') {
+      return 'missing';
+    }
+
+    if (isTransientBusyError(filesystemError)) {
+      onBusy(error);
+      return 'busy';
+    }
+
+    throw error;
+  }
+}
+
+async function pruneEmptyDirectories(
+  rootDir: string,
+  startDir: string,
+  suppressDirectoryPruning = false
+): Promise<void> {
+  if (suppressDirectoryPruning) {
+    return;
+  }
+
+  const normalizedRoot = path.resolve(rootDir);
+  const normalizedRootKey = normalizeFsKey(normalizedRoot);
+  let currentDir = path.resolve(startDir);
+
+  if (await hasSymlinkSegmentWithinRoot(normalizedRoot, currentDir)) {
+    return;
+  }
+
+  while (
+    ensureWithinRoot(normalizedRoot, currentDir) &&
+    !isRelativePathOutsideRoot(path.relative(normalizedRoot, currentDir)) &&
+    normalizeFsKey(currentDir) !== normalizedRootKey
+  ) {
+    if (
+      isProtectedDirectoryName(path.basename(currentDir)) ||
+      containsProtectedDirectorySegment(normalizedRoot, currentDir)
+    ) {
+      return;
+    }
+
+    let stats: Stats;
+    try {
+      stats = await fs.lstat(currentDir);
+    } catch (error) {
+      const filesystemError = error as NodeJS.ErrnoException;
+      if (filesystemError.code === 'ENOENT' || isTransientBusyError(filesystemError)) {
+        return;
+      }
+
+      throw error;
+    }
+
+    if (stats.isSymbolicLink() || !stats.isDirectory()) {
+      return;
+    }
+
     try {
       await fs.rmdir(currentDir);
     } catch (error) {
@@ -159,7 +455,8 @@ async function pruneEmptyDirectories(rootDir: string, filePath: string): Promise
       if (
         filesystemError.code === 'ENOENT' ||
         filesystemError.code === 'ENOTEMPTY' ||
-        filesystemError.code === 'EEXIST'
+        filesystemError.code === 'EEXIST' ||
+        isTransientBusyError(filesystemError)
       ) {
         return;
       }
@@ -171,7 +468,12 @@ async function pruneEmptyDirectories(rootDir: string, filePath: string): Promise
   }
 }
 
-async function listDerivativeFiles(rootDir: string, currentRelativePath = ''): Promise<Array<{ absolutePath: string; relativePath: string; mtimeMs: number }>> {
+async function listDerivativeFiles(
+  rootDir: string,
+  currentRelativePath = '',
+  excludeReelRemux = false,
+  files: ListedDerivativeFile[] = []
+): Promise<ListedDerivativeFile[]> {
   const currentAbsolutePath = currentRelativePath ? safeJoin(rootDir, currentRelativePath) : rootDir;
   const entries = await fs.readdir(currentAbsolutePath, { withFileTypes: true }).catch((error: unknown) => {
     const filesystemError = error as NodeJS.ErrnoException;
@@ -181,25 +483,55 @@ async function listDerivativeFiles(rootDir: string, currentRelativePath = ''): P
 
     throw error;
   });
-  const files: Array<{ absolutePath: string; relativePath: string; mtimeMs: number }> = [];
 
   for (const entry of entries) {
+    // Hard exclusion BEFORE stat/descent: never enter permanent-deletion quarantine.
+    if (isProtectedDirectoryName(entry.name)) {
+      continue;
+    }
+
+    // Dedicated owner GC handles .reel-remux; keep generic orphan sweep out.
+    if (excludeReelRemux && currentRelativePath === '' && isReelRemuxDirectoryName(entry.name)) {
+      continue;
+    }
+
+    // Never follow symlinks or NTFS junctions inside cache roots.
+    if (entry.isSymbolicLink()) {
+      continue;
+    }
+
     const relativePath = normalizePath(currentRelativePath ? `${currentRelativePath}/${entry.name}` : entry.name);
     const absolutePath = safeJoin(rootDir, relativePath);
 
-    if (entry.isDirectory()) {
-      files.push(...await listDerivativeFiles(rootDir, relativePath));
+    let stats: Stats;
+    try {
+      stats = await fs.lstat(absolutePath);
+    } catch (error) {
+      const filesystemError = error as NodeJS.ErrnoException;
+      if (filesystemError.code === 'ENOENT') {
+        continue;
+      }
+
+      throw error;
+    }
+
+    if (stats.isSymbolicLink()) {
       continue;
     }
 
-    if (!entry.isFile() || entry.name === DERIVATIVE_KEEP_FILE) {
+    if (stats.isDirectory()) {
+      await listDerivativeFiles(rootDir, relativePath, excludeReelRemux, files);
       continue;
     }
 
-    const stats = await fs.stat(absolutePath);
+    if (!stats.isFile() || entry.name === DERIVATIVE_KEEP_FILE) {
+      continue;
+    }
+
     files.push({
       absolutePath,
       relativePath,
+      name: entry.name,
       mtimeMs: stats.mtimeMs
     });
   }
@@ -220,6 +552,7 @@ class DerivativeMigrationService {
   }
 
   async ensureMigrated(options: EnsureMigratedOptions = {}): Promise<DerivativeMigrationSummary> {
+    assertStoragePersistentWritable(storageService, 'derivative storage migration');
     if (this.isMigrationComplete()) {
       return {
         totalRows: 0,
@@ -403,50 +736,67 @@ class DerivativeMigrationService {
   }
 
   async cleanupStaleDerivatives(): Promise<DerivativeCleanupSummary> {
+    assertStoragePersistentWritable(storageService, 'stale derivative cleanup');
     const cutoffIso = new Date(Date.now() - STALE_DERIVATIVE_RETENTION_MS).toISOString();
-    const references = imageRepository.listDerivativeReferences();
-    const pathState = new Map<string, DerivativeReferenceState>();
+    const pendingRecovery = await this.inspectPendingRecoveryState();
+    const referenceIndex = this.buildDerivativeReferenceIndex(cutoffIso, pendingRecovery);
+    const context: DerivativeCleanupContext = {
+      cutoffIso,
+      referenceIndex,
+      pendingRecovery,
+      suppressDirectoryPruning: pendingRecovery.active,
+      summary: {
+        deletedFiles: 0,
+        deletedOrphans: 0,
+        deletedReelRemuxFiles: 0,
+        deletedTempFiles: 0,
+        skippedBusyFiles: 0,
+        warningCount: 0
+      },
+      busyKeys: new Set<string>()
+    };
+    const softDeletedHandledKeys = new Set<string>();
 
-    for (const reference of references) {
-      this.rememberReference(pathState, reference.thumbnail_path, reference.is_deleted, reference.deleted_at, cutoffIso);
-      this.rememberReference(pathState, reference.preview_path, reference.is_deleted, reference.deleted_at, cutoffIso);
-    }
-
-    let deletedFiles = 0;
     for (const candidate of imageRepository.listSoftDeletedDerivativeCandidates(cutoffIso)) {
-      deletedFiles += await this.deleteIfCollectable(appConfig.thumbnailsDir, candidate.thumbnail_path, pathState);
-      deletedFiles += await this.deleteIfCollectable(appConfig.previewsDir, candidate.preview_path, pathState);
+      await this.collectExpiredSoftDeletedPair(appConfig.thumbnailsDir, 'thumbnail', candidate.thumbnail_path, context, softDeletedHandledKeys);
+      await this.collectExpiredSoftDeletedPair(appConfig.previewsDir, 'preview', candidate.preview_path, context, softDeletedHandledKeys);
     }
 
-    let deletedOrphans = 0;
-    for (const { absolutePath, relativePath, mtimeMs } of await listDerivativeFiles(appConfig.thumbnailsDir)) {
-      if (pathState.has(relativePath) || mtimeMs > Date.now() - STALE_DERIVATIVE_RETENTION_MS) {
-        continue;
-      }
+    await this.sweepDerivativeRoot(appConfig.thumbnailsDir, 'thumbnail', false, context);
+    await this.sweepDerivativeRoot(appConfig.previewsDir, 'preview', true, context);
+    await this.cleanupStaleReelRemuxes(context);
 
-      deletedOrphans += await this.deleteAbsolutePath(appConfig.thumbnailsDir, absolutePath);
-    }
-
-    for (const { absolutePath, relativePath, mtimeMs } of await listDerivativeFiles(appConfig.previewsDir)) {
-      if (pathState.has(relativePath) || mtimeMs > Date.now() - STALE_DERIVATIVE_RETENTION_MS) {
-        continue;
-      }
-
-      deletedOrphans += await this.deleteAbsolutePath(appConfig.previewsDir, absolutePath);
-    }
+    const { summary } = context;
 
     appSettingsRepository.set(STALE_DERIVATIVE_GC_LAST_RUN_AT_SETTING_KEY, nowIso());
-    if (deletedFiles > 0 || deletedOrphans > 0) {
-      log.table('Stale derivative cleanup complete', [
-        ['Deleted referenced files', deletedFiles],
-        ['Deleted orphan files', deletedOrphans]
-      ], 'success');
+    if (
+      summary.deletedFiles > 0 ||
+      summary.deletedOrphans > 0 ||
+      summary.deletedReelRemuxFiles > 0 ||
+      summary.deletedTempFiles > 0 ||
+      summary.warningCount > 0
+    ) {
+      const rows: Array<[label: string, value: unknown]> = [
+        ['Deleted referenced files', summary.deletedFiles],
+        ['Deleted orphan files', summary.deletedOrphans]
+      ];
+      if (summary.deletedReelRemuxFiles > 0) {
+        rows.push(['Deleted reel remux files', summary.deletedReelRemuxFiles]);
+      }
+      if (summary.deletedTempFiles > 0) {
+        rows.push(['Deleted temporary files', summary.deletedTempFiles]);
+      }
+      if (summary.skippedBusyFiles > 0) {
+        rows.push(['Skipped busy files', summary.skippedBusyFiles]);
+      }
+      log.table(
+        'Stale derivative cleanup complete',
+        rows,
+        summary.warningCount > 0 ? 'warning' : 'success'
+      );
     }
 
-    return {
-      deletedFiles,
-      deletedOrphans
-    };
+    return summary;
   }
 
   private async migrateRow(
@@ -694,29 +1044,182 @@ class DerivativeMigrationService {
   }
 
   private async migrateDerivativeFile(rootDir: string, currentPath: string, nextPath: string): Promise<number> {
-    if (currentPath === nextPath) {
+    if (!currentPath || !nextPath) {
       return 0;
     }
 
     const currentAbsolutePath = safeJoin(rootDir, currentPath);
     const nextAbsolutePath = safeJoin(rootDir, nextPath);
+    if (
+      containsProtectedDirectorySegment(rootDir, currentAbsolutePath) ||
+      containsProtectedDirectorySegment(rootDir, nextAbsolutePath)
+    ) {
+      return 0;
+    }
 
-    if (await fileExists(nextAbsolutePath)) {
-      if (await removeFileIfPresent(currentAbsolutePath)) {
-        await pruneEmptyDirectories(rootDir, currentAbsolutePath);
+    if (normalizeDerivativeOutputLockKey(currentAbsolutePath) === normalizeDerivativeOutputLockKey(nextAbsolutePath)) {
+      return 0;
+    }
+
+    return withDerivativeOutputWritePair(currentAbsolutePath, nextAbsolutePath, async () => {
+      const currentStampPath = derivativeStampPath(currentAbsolutePath);
+      const nextStampPath = derivativeStampPath(nextAbsolutePath);
+
+      if (
+        await hasSymlinkSegmentWithinRoot(rootDir, currentAbsolutePath) ||
+        await hasSymlinkSegmentWithinRoot(rootDir, currentStampPath) ||
+        await hasSymlinkSegmentWithinRoot(rootDir, nextAbsolutePath) ||
+        await hasSymlinkSegmentWithinRoot(rootDir, nextStampPath)
+      ) {
+        return 0;
       }
 
-      return 0;
-    }
+      const [srcAssetEntry, srcStampEntry, dstAssetEntry, dstStampEntry] = await Promise.all([
+        lstatEntryIfPresent(currentAbsolutePath),
+        lstatEntryIfPresent(currentStampPath),
+        lstatEntryIfPresent(nextAbsolutePath),
+        lstatEntryIfPresent(nextStampPath)
+      ]);
+      if (
+        !isRegularFileEntry(srcAssetEntry) ||
+        !isRegularFileEntry(srcStampEntry) ||
+        !isRegularFileEntry(dstAssetEntry) ||
+        !isRegularFileEntry(dstStampEntry)
+      ) {
+        return 0;
+      }
 
-    if (!(await fileExists(currentAbsolutePath))) {
-      return 0;
-    }
+      // Target asset already exists: never clobber an existing target stamp.
+      if (dstAssetEntry !== null) {
+        let removedOrMovedSource = false;
 
-    await fs.mkdir(path.dirname(nextAbsolutePath), { recursive: true });
-    await fs.rename(currentAbsolutePath, nextAbsolutePath);
-    await pruneEmptyDirectories(rootDir, currentAbsolutePath);
-    return 1;
+        if (srcAssetEntry !== null) {
+          // Both source and destination exist: source is obsolete; remove source + source stamp only.
+          const assetOutcome = await removeFileIfPresent(currentAbsolutePath, {
+            tolerateBusy: true,
+            onBusy: (error) => logDerivativeBusyWarning('migrate-cleanup-source', currentAbsolutePath, error)
+          });
+          if (assetOutcome === 'deleted') {
+            removedOrMovedSource = true;
+          }
+          if (srcStampEntry !== null && assetOutcome !== 'busy') {
+            const stampOutcome = await removeFileIfPresent(currentStampPath, {
+              tolerateBusy: true,
+              onBusy: (error) => logDerivativeBusyWarning('migrate-cleanup-source-stamp', currentStampPath, error)
+            });
+            if (stampOutcome === 'deleted') {
+              removedOrMovedSource = true;
+            }
+          }
+        } else if (srcStampEntry !== null) {
+          if (dstStampEntry === null) {
+            // Interrupted retry right after asset rename: promote source stamp ONLY if it matches destination stat.
+            const parsedSrcStamp = await readDerivativeStampFile(currentStampPath);
+            const matchesDestination =
+              parsedSrcStamp !== null &&
+              parsedSrcStamp.size === dstAssetEntry.size &&
+              parsedSrcStamp.mtimeMs === dstAssetEntry.mtimeMs;
+            if (matchesDestination) {
+              const renameOutcome = await renameFileSafely(currentStampPath, nextStampPath, (error) => {
+                logDerivativeBusyWarning('migrate-retry-stamp', currentStampPath, error);
+              });
+              if (renameOutcome === 'renamed') {
+                removedOrMovedSource = true;
+              }
+            } else {
+              const stampOutcome = await removeFileIfPresent(currentStampPath, {
+                tolerateBusy: true,
+                onBusy: (error) => logDerivativeBusyWarning('migrate-cleanup-stale-stamp', currentStampPath, error)
+              });
+              if (stampOutcome === 'deleted') {
+                removedOrMovedSource = true;
+              }
+            }
+          } else {
+            // Destination already has its own stamp: drop obsolete source stamp without clobbering destination.
+            const stampOutcome = await removeFileIfPresent(currentStampPath, {
+              tolerateBusy: true,
+              onBusy: (error) => logDerivativeBusyWarning('migrate-cleanup-obsolete-stamp', currentStampPath, error)
+            });
+            if (stampOutcome === 'deleted') {
+              removedOrMovedSource = true;
+            }
+          }
+        }
+
+        if (removedOrMovedSource) {
+          await pruneEmptyDirectories(rootDir, path.dirname(currentAbsolutePath));
+        }
+
+        return 0;
+      }
+
+      // Neither destination asset nor source asset exists (e.g. sidecar-only): never migrate stray sidecar.
+      if (srcAssetEntry === null) {
+        if (srcStampEntry !== null) {
+          const outcome = await removeFileIfPresent(currentStampPath, {
+            tolerateBusy: true,
+            onBusy: (error) => logDerivativeBusyWarning('migrate-cleanup-sidecar-only', currentStampPath, error)
+          });
+          if (outcome === 'deleted') {
+            await pruneEmptyDirectories(rootDir, path.dirname(currentAbsolutePath));
+          }
+        }
+
+        return 0;
+      }
+
+      // Verify source stamp against source asset BEFORE moving asset.
+      const parsedSourceStamp = srcStampEntry !== null ? await readDerivativeStampFile(currentStampPath) : null;
+      const sourceStampMatches =
+        parsedSourceStamp !== null &&
+        parsedSourceStamp.size === srcAssetEntry.size &&
+        parsedSourceStamp.mtimeMs === srcAssetEntry.mtimeMs;
+
+      await fs.mkdir(path.dirname(nextAbsolutePath), { recursive: true });
+      const moveOutcome = await renameFileSafely(currentAbsolutePath, nextAbsolutePath, (error) => {
+        logDerivativeBusyWarning('migrate-rename-asset', currentAbsolutePath, error);
+      });
+      if (moveOutcome !== 'renamed') {
+        return 0;
+      }
+
+      // Verify destination asset stat AFTER rename before moving the sidecar.
+      const movedDstStat = await lstatRegularFileIfPresent(nextAbsolutePath);
+      const destinationStampMatches =
+        sourceStampMatches &&
+        movedDstStat !== null &&
+        parsedSourceStamp.size === movedDstStat.size &&
+        parsedSourceStamp.mtimeMs === movedDstStat.mtimeMs;
+
+      if (destinationStampMatches) {
+        const stampOutcome = await renameFileSafely(currentStampPath, nextStampPath, (error) => {
+          logDerivativeBusyWarning('migrate-rename-stamp', currentStampPath, error);
+        });
+        if (stampOutcome !== 'renamed' && dstStampEntry !== null) {
+          await removeFileIfPresent(nextStampPath, {
+            tolerateBusy: true,
+            onBusy: (error) => logDerivativeBusyWarning('migrate-discard-stray-target-stamp', nextStampPath, error)
+          });
+        }
+      } else {
+        if (srcStampEntry !== null) {
+          await removeFileIfPresent(currentStampPath, {
+            tolerateBusy: true,
+            onBusy: (error) => logDerivativeBusyWarning('migrate-discard-mismatched-stamp', currentStampPath, error)
+          });
+        }
+        if (dstStampEntry !== null) {
+          await removeFileIfPresent(nextStampPath, {
+            tolerateBusy: true,
+            onBusy: (error) => logDerivativeBusyWarning('migrate-discard-stray-target-stamp', nextStampPath, error)
+          });
+        }
+      }
+
+      await pruneEmptyDirectories(rootDir, path.dirname(currentAbsolutePath));
+      return 1;
+    });
   }
 
   private async promoteDerivativeCandidate(rootDir: string, targetPath: string, candidates: string[]): Promise<number> {
@@ -742,44 +1245,703 @@ class DerivativeMigrationService {
     return [...new Set(paths.filter(Boolean).map((value) => normalizePath(value)))];
   }
 
-  private rememberReference(
-    pathState: Map<string, DerivativeReferenceState>,
-    derivativePath: string,
-    isDeleted: number,
-    deletedAt: string | null,
-    cutoffIso: string
-  ): void {
-    const existing = pathState.get(derivativePath) ?? {
-      hasLiveReference: false,
-      hasRetainedDeletedReference: false
+  private async inspectPendingRecoveryState(): Promise<PendingRecoveryState> {
+    const protectedThumbnails = new Set<string>();
+    const protectedPreviews = new Set<string>();
+    let active = false;
+
+    const rememberProtectedEntry = (root: unknown, relativePath: unknown): void => {
+      if (typeof relativePath !== 'string' || relativePath.length === 0) {
+        return;
+      }
+      const normalizedKey = normalizeReferenceKey(stripDerivativeStampSuffix(relativePath));
+      if (root === 'thumbnails') {
+        protectedThumbnails.add(normalizedKey);
+      } else if (root === 'previews') {
+        protectedPreviews.add(normalizedKey);
+      }
     };
 
-    if (isDeleted === 0) {
-      existing.hasLiveReference = true;
-    } else if (!deletedAt || deletedAt > cutoffIso) {
-      existing.hasRetainedDeletedReference = true;
+    const pendingOps = databaseManager.connection.prepare(
+      `SELECT operation_id, state, payload_json
+       FROM removal_operations
+       WHERE state IN ('executing', 'recovery_pending')`
+    ).all() as Array<{ operation_id: string; state: string; payload_json?: string }>;
+
+    if (pendingOps.length > 0) {
+      active = true;
+      for (const op of pendingOps) {
+        if (typeof op.payload_json !== 'string' || op.payload_json.length === 0) {
+          continue;
+        }
+        try {
+          const payload = JSON.parse(op.payload_json) as {
+            snapshot?: { files?: Array<{ root?: unknown; relativePath?: unknown }> };
+          };
+          if (Array.isArray(payload?.snapshot?.files)) {
+            for (const file of payload.snapshot.files) {
+              rememberProtectedEntry(file?.root, file?.relativePath);
+            }
+          }
+        } catch {
+          // Conservative: active is already true.
+        }
+      }
     }
 
-    pathState.set(derivativePath, existing);
+    const journalsDir = path.join(
+      appConfig.galleryRoot,
+      PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME,
+      'journals'
+    );
+
+    if (await hasSymlinkSegmentWithinRoot(appConfig.galleryRoot, journalsDir)) {
+      return { active: true, protectedThumbnails, protectedPreviews };
+    }
+
+    const journalsDirStat = await lstatEntryIfPresent(journalsDir);
+    if (journalsDirStat === null) {
+      return { active, protectedThumbnails, protectedPreviews };
+    }
+    if (journalsDirStat.isSymbolicLink() || !journalsDirStat.isDirectory()) {
+      return { active: true, protectedThumbnails, protectedPreviews };
+    }
+
+    const entries = await fs.readdir(journalsDir, { withFileTypes: true }).catch((error: unknown) => {
+      const filesystemError = error as NodeJS.ErrnoException;
+      if (filesystemError.code === 'ENOENT') {
+        return [];
+      }
+
+      throw error;
+    });
+
+    for (const entry of entries) {
+      if (!entry.name.toLowerCase().endsWith('.json')) {
+        continue;
+      }
+
+      active = true;
+      if (entry.isSymbolicLink()) {
+        continue;
+      }
+
+      const journalPath = path.join(journalsDir, entry.name);
+      const journalStat = await lstatEntryIfPresent(journalPath);
+      if (journalStat === null || journalStat.isSymbolicLink() || !journalStat.isFile()) {
+        continue;
+      }
+
+      try {
+        const parsed = JSON.parse(await fs.readFile(journalPath, 'utf8')) as {
+          entries?: Array<{ root?: unknown; originalRelativePath?: unknown }>;
+        };
+        if (Array.isArray(parsed?.entries)) {
+          for (const item of parsed.entries) {
+            rememberProtectedEntry(item?.root, item?.originalRelativePath);
+          }
+        }
+      } catch {
+        // Corrupt or unreadable journal: conservatively treat recovery as active.
+        active = true;
+      }
+    }
+
+    return { active, protectedThumbnails, protectedPreviews };
   }
 
-  private async deleteIfCollectable(rootDir: string, relativePath: string, pathState: Map<string, DerivativeReferenceState>): Promise<number> {
-    const state = pathState.get(relativePath);
-    if (state?.hasLiveReference || state?.hasRetainedDeletedReference) {
-      return 0;
+  private loadActiveTrashedImageIds(): Set<number> {
+    const conn = databaseManager.connection;
+    const trashedIds = new Set<number>();
+
+    for (const row of conn
+      .prepare('SELECT image_id FROM media_trash_entries WHERE active = 1')
+      .iterate() as Iterable<{ image_id: number }>) {
+      trashedIds.add(row.image_id);
     }
 
-    return this.deleteAbsolutePath(rootDir, safeJoin(rootDir, relativePath));
+    for (const row of conn
+      .prepare(
+        `SELECT DISTINCT pi.image_id
+         FROM post_items pi
+         JOIN archive_catalog_local_works l ON l.post_id = pi.post_id
+         JOIN work_removals wr ON wr.work_id = l.work_id
+         WHERE wr.state = 'trashed'`
+      )
+      .iterate() as Iterable<{ image_id: number }>) {
+      trashedIds.add(row.image_id);
+    }
+
+    for (const row of conn
+      .prepare(
+        `SELECT DISTINCT pi.image_id
+         FROM post_items pi
+         JOIN posts p ON p.id = pi.post_id
+         JOIN work_removal_paths wrp ON wrp.relative_path = p.source_path
+         JOIN work_removals wr ON wr.work_id = wrp.work_id
+         WHERE wr.state = 'trashed'`
+      )
+      .iterate() as Iterable<{ image_id: number }>) {
+      trashedIds.add(row.image_id);
+    }
+
+    return trashedIds;
   }
 
-  private async deleteAbsolutePath(rootDir: string, absolutePath: string): Promise<number> {
-    const deleted = await removeFileIfPresent(absolutePath);
-    if (!deleted) {
-      return 0;
+  private buildDerivativeReferenceIndex(
+    cutoffIso: string,
+    pendingRecovery: PendingRecoveryState
+  ): DerivativeReferenceIndex {
+    const trashedImageIds = this.loadActiveTrashedImageIds();
+    const retainedThumbnails = new Set<string>(pendingRecovery.protectedThumbnails);
+    const retainedPreviews = new Set<string>(pendingRecovery.protectedPreviews);
+    const thumbnailCaseVariantIds = new Map<string, number[]>();
+    const previewCaseVariantIds = new Map<string, number[]>();
+    const trackCaseVariants = process.platform === 'win32';
+
+    const recordCaseVariant = (
+      map: Map<string, number[]>,
+      rawPath: string,
+      normalizedKey: string,
+      id: number
+    ): void => {
+      if (!trackCaseVariants) {
+        return;
+      }
+      const posixPath = normalizePath(rawPath).replace(/^\/+/, '');
+      if (posixPath !== normalizedKey) {
+        const existing = map.get(normalizedKey);
+        if (existing) {
+          existing.push(id);
+        } else {
+          map.set(normalizedKey, [id]);
+        }
+      }
+    };
+
+    const stmt = databaseManager.connection.prepare(
+      'SELECT id, thumbnail_path, preview_path, is_deleted, deleted_at FROM images'
+    );
+    for (const row of stmt.iterate() as Iterable<StreamedImageReferenceRow>) {
+      const retained =
+        row.is_deleted === 0 ||
+        trashedImageIds.has(row.id) ||
+        !row.deleted_at ||
+        row.deleted_at > cutoffIso;
+
+      if (row.thumbnail_path) {
+        const thumbKey = normalizeReferenceKey(row.thumbnail_path);
+        if (retained) {
+          retainedThumbnails.add(thumbKey);
+        }
+        recordCaseVariant(thumbnailCaseVariantIds, row.thumbnail_path, thumbKey, row.id);
+      }
+
+      if (row.preview_path) {
+        const previewKey = normalizeReferenceKey(row.preview_path);
+        if (retained) {
+          retainedPreviews.add(previewKey);
+        }
+        recordCaseVariant(previewCaseVariantIds, row.preview_path, previewKey, row.id);
+      }
     }
 
-    await pruneEmptyDirectories(rootDir, absolutePath);
-    return 1;
+    return {
+      retainedThumbnails,
+      retainedPreviews,
+      thumbnailCaseVariantIds,
+      previewCaseVariantIds
+    };
+  }
+
+  private isImageRetainedByActiveTrash(imageId: number): boolean {
+    const row = databaseManager.connection.prepare(
+      `
+      SELECT 1 AS retained
+      WHERE EXISTS(
+        SELECT 1 FROM media_trash_entries m
+        WHERE m.image_id = ? AND m.active = 1
+      )
+      OR EXISTS(
+        SELECT 1 FROM post_items pi
+        JOIN archive_catalog_local_works lw ON lw.post_id = pi.post_id
+        JOIN work_removals wr ON wr.work_id = lw.work_id
+        WHERE pi.image_id = ? AND wr.state = 'trashed'
+      )
+      OR EXISTS(
+        SELECT 1 FROM post_items pi
+        JOIN posts p ON p.id = pi.post_id
+        JOIN work_removal_paths wrp ON wrp.relative_path = p.source_path
+        JOIN work_removals wr ON wr.work_id = wrp.work_id
+        WHERE pi.image_id = ? AND wr.state = 'trashed'
+      )
+      `
+    ).get(imageId, imageId, imageId) as { retained: number } | undefined;
+
+    return row !== undefined;
+  }
+
+  private getFreshDerivativeReferenceState(
+    kind: DerivativeKind,
+    assetRelativePath: string,
+    context: DerivativeCleanupContext
+  ): boolean {
+    const normalizedKey = normalizeReferenceKey(assetRelativePath);
+    const protectedPaths =
+      kind === 'thumbnail' ? context.pendingRecovery.protectedThumbnails : context.pendingRecovery.protectedPreviews;
+    if (protectedPaths.has(normalizedKey)) {
+      return true;
+    }
+
+    const column = kind === 'thumbnail' ? 'thumbnail_path' : 'preview_path';
+    const caseVariantIds =
+      kind === 'thumbnail' ? context.referenceIndex.thumbnailCaseVariantIds : context.referenceIndex.previewCaseVariantIds;
+    const candidates = buildExactPathCandidates(assetRelativePath);
+    const pathPlaceholders = candidates.map(() => '?').join(', ');
+    const extraIds = process.platform === 'win32' ? (caseVariantIds.get(normalizedKey) ?? []) : [];
+
+    let rows: FreshDerivativeRow[];
+    if (extraIds.length === 0) {
+      rows = databaseManager.connection.prepare(
+        `SELECT id, is_deleted, deleted_at FROM images WHERE ${column} IN (${pathPlaceholders})`
+      ).all(...candidates) as unknown as FreshDerivativeRow[];
+    } else {
+      const idPlaceholders = extraIds.map(() => '?').join(', ');
+      const rawRows = databaseManager.connection.prepare(
+        `SELECT id, ${column} AS derivative_path, is_deleted, deleted_at FROM images WHERE ${column} IN (${pathPlaceholders}) OR id IN (${idPlaceholders})`
+      ).all(...candidates, ...extraIds) as unknown as Array<FreshDerivativeRow & { derivative_path: string }>;
+      rows = rawRows.filter((row) => normalizeReferenceKey(row.derivative_path) === normalizedKey);
+    }
+
+    for (const row of rows) {
+      if (row.is_deleted === 0 || !row.deleted_at || row.deleted_at > context.cutoffIso) {
+        return true;
+      }
+      if (this.isImageRetainedByActiveTrash(row.id)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private async collectStalePairUnderLock(options: {
+    pruneRootDir: string;
+    assetAbsolutePath: string;
+    evaluateRetention: () => PairRetentionEvaluation;
+    minRetentionMs?: number;
+    counterField: 'deletedFiles' | 'deletedOrphans' | 'deletedReelRemuxFiles';
+    handledKeys: Set<string>;
+    context: DerivativeCleanupContext;
+  }): Promise<void> {
+    const { pruneRootDir, assetAbsolutePath, evaluateRetention, counterField, handledKeys, context } = options;
+    const pairKey = normalizeFsKey(assetAbsolutePath);
+    if (handledKeys.has(pairKey) || context.busyKeys.has(pairKey)) {
+      return;
+    }
+
+    const stampAbsolutePath = derivativeStampPath(assetAbsolutePath);
+    if (
+      containsProtectedDirectorySegment(pruneRootDir, assetAbsolutePath) ||
+      containsProtectedDirectorySegment(pruneRootDir, stampAbsolutePath)
+    ) {
+      return;
+    }
+
+    if (
+      await hasSymlinkSegmentWithinRoot(pruneRootDir, assetAbsolutePath) ||
+      await hasSymlinkSegmentWithinRoot(pruneRootDir, stampAbsolutePath)
+    ) {
+      handledKeys.add(pairKey);
+      return;
+    }
+
+    const [preAssetStat, preStampStat] = await Promise.all([
+      lstatRegularFileIfPresent(assetAbsolutePath),
+      lstatRegularFileIfPresent(stampAbsolutePath)
+    ]);
+    if (preAssetStat === null && preStampStat === null) {
+      handledKeys.add(pairKey);
+      return;
+    }
+
+    const minRetentionMs = options.minRetentionMs ?? STALE_DERIVATIVE_RETENTION_MS;
+    const preCutoffMs = Date.now() - minRetentionMs;
+    if (
+      (preAssetStat !== null && preAssetStat.mtimeMs > preCutoffMs) ||
+      (preStampStat !== null && preStampStat.mtimeMs > preCutoffMs)
+    ) {
+      return;
+    }
+
+    await withDerivativeOutputWrite(assetAbsolutePath, async () => {
+      if (handledKeys.has(pairKey) || context.busyKeys.has(pairKey)) {
+        return;
+      }
+
+      if (
+        await hasSymlinkSegmentWithinRoot(pruneRootDir, assetAbsolutePath) ||
+        await hasSymlinkSegmentWithinRoot(pruneRootDir, stampAbsolutePath)
+      ) {
+        handledKeys.add(pairKey);
+        return;
+      }
+
+      const [freshAssetStat, freshStampStat] = await Promise.all([
+        lstatRegularFileIfPresent(assetAbsolutePath),
+        lstatRegularFileIfPresent(stampAbsolutePath)
+      ]);
+      if (freshAssetStat === null && freshStampStat === null) {
+        handledKeys.add(pairKey);
+        return;
+      }
+
+      const minCutoffMs = Date.now() - minRetentionMs;
+      if (
+        (freshAssetStat !== null && freshAssetStat.mtimeMs > minCutoffMs) ||
+        (freshStampStat !== null && freshStampStat.mtimeMs > minCutoffMs)
+      ) {
+        handledKeys.add(pairKey);
+        return;
+      }
+
+      const evaluation = evaluateRetention();
+      if (evaluation.retained) {
+        handledKeys.add(pairKey);
+        return;
+      }
+
+      const retentionCutoffMs = Date.now() - evaluation.retentionMs;
+      if (
+        (freshAssetStat !== null && freshAssetStat.mtimeMs > retentionCutoffMs) ||
+        (freshStampStat !== null && freshStampStat.mtimeMs > retentionCutoffMs)
+      ) {
+        handledKeys.add(pairKey);
+        return;
+      }
+
+      if (freshAssetStat !== null) {
+        const assetOutcome = await this.deleteAbsolutePathSafely(pruneRootDir, assetAbsolutePath, context);
+        if (assetOutcome === 'busy') {
+          handledKeys.add(pairKey);
+          return;
+        }
+        if (assetOutcome === 'deleted') {
+          context.summary[counterField] += 1;
+        }
+      }
+
+      if (freshStampStat !== null && freshStampStat.mtimeMs <= retentionCutoffMs) {
+        const stampOutcome = await this.deleteAbsolutePathSafely(pruneRootDir, stampAbsolutePath, context);
+        if (stampOutcome === 'deleted') {
+          context.summary[counterField] += 1;
+        }
+      }
+
+      handledKeys.add(pairKey);
+    });
+  }
+
+  private async collectExpiredSoftDeletedPair(
+    rootDir: string,
+    kind: DerivativeKind,
+    relativePath: string,
+    context: DerivativeCleanupContext,
+    handledKeys: Set<string>
+  ): Promise<void> {
+    const retainedPaths =
+      kind === 'thumbnail' ? context.referenceIndex.retainedThumbnails : context.referenceIndex.retainedPreviews;
+    if (!relativePath || retainedPaths.has(normalizeReferenceKey(relativePath))) {
+      return;
+    }
+
+    let assetAbsolutePath: string;
+    try {
+      assetAbsolutePath = safeJoin(rootDir, relativePath);
+    } catch {
+      return;
+    }
+
+    await this.collectStalePairUnderLock({
+      pruneRootDir: rootDir,
+      assetAbsolutePath,
+      evaluateRetention: () => ({
+        retained: this.getFreshDerivativeReferenceState(kind, relativePath, context),
+        retentionMs: STALE_DERIVATIVE_RETENTION_MS
+      }),
+      counterField: 'deletedFiles',
+      handledKeys,
+      context
+    });
+  }
+
+  private async sweepDerivativeRoot(
+    rootDir: string,
+    kind: DerivativeKind,
+    excludeReelRemux: boolean,
+    context: DerivativeCleanupContext
+  ): Promise<void> {
+    const retainedPaths =
+      kind === 'thumbnail' ? context.referenceIndex.retainedThumbnails : context.referenceIndex.retainedPreviews;
+    const files = await listDerivativeFiles(rootDir, '', excludeReelRemux);
+    const handledKeys = new Set<string>();
+
+    for (const { absolutePath, relativePath, name, mtimeMs } of files) {
+      if (context.busyKeys.has(normalizeFsKey(absolutePath))) {
+        continue;
+      }
+
+      const tempOwnerPath = resolveTemporaryFileOwnerPath(absolutePath, name);
+      if (tempOwnerPath !== null) {
+        await this.collectTemporaryFileCandidate(rootDir, absolutePath, tempOwnerPath, mtimeMs, context);
+        continue;
+      }
+
+      const isStamp = isDerivativeStampFile(relativePath);
+      const baseRelativePath = isStamp ? stripDerivativeStampSuffix(relativePath) : relativePath;
+      const baseAbsolutePath = isStamp ? stripDerivativeStampSuffix(absolutePath) : absolutePath;
+      const pairKey = normalizeFsKey(baseAbsolutePath);
+      if (handledKeys.has(pairKey) || context.busyKeys.has(pairKey)) {
+        continue;
+      }
+
+      if (retainedPaths.has(normalizeReferenceKey(baseRelativePath)) || mtimeMs > Date.now() - STALE_DERIVATIVE_RETENTION_MS) {
+        continue;
+      }
+
+      await this.collectStalePairUnderLock({
+        pruneRootDir: rootDir,
+        assetAbsolutePath: baseAbsolutePath,
+        evaluateRetention: () => ({
+          retained: this.getFreshDerivativeReferenceState(kind, baseRelativePath, context),
+          retentionMs: STALE_DERIVATIVE_RETENTION_MS
+        }),
+        counterField: 'deletedOrphans',
+        handledKeys,
+        context
+      });
+    }
+  }
+
+  private async collectTemporaryFileCandidate(
+    pruneRootDir: string,
+    tempAbsolutePath: string,
+    ownerAbsolutePath: string,
+    observedMtimeMs: number,
+    context: DerivativeCleanupContext
+  ): Promise<void> {
+    if (
+      observedMtimeMs > Date.now() - TEMP_DERIVATIVE_RETENTION_MS ||
+      await hasSymlinkSegmentWithinRoot(pruneRootDir, tempAbsolutePath)
+    ) {
+      return;
+    }
+
+    await withDerivativeOutputWrite(ownerAbsolutePath, async () => {
+      if (await hasSymlinkSegmentWithinRoot(pruneRootDir, tempAbsolutePath)) {
+        return;
+      }
+
+      const freshStat = await lstatRegularFileIfPresent(tempAbsolutePath);
+      if (!freshStat || freshStat.mtimeMs > Date.now() - TEMP_DERIVATIVE_RETENTION_MS) {
+        return;
+      }
+
+      const outcome = await this.deleteAbsolutePathSafely(pruneRootDir, tempAbsolutePath, context);
+      if (outcome === 'deleted') {
+        context.summary.deletedTempFiles += 1;
+      }
+    });
+  }
+
+  private inspectReelOwnerState(imageId: number, cutoffIso: string): ReelOwnerState {
+    const row = databaseManager.connection.prepare(
+      `SELECT id, relative_path, checksum_or_fingerprint, file_size, mtime_ms, media_type, is_deleted, deleted_at
+       FROM images
+       WHERE id = ?`
+    ).get(imageId) as ReelOwnerRow | undefined;
+
+    if (!row || row.media_type !== 'video') {
+      return { retainCurrentVersion: false, currentVersion: null, currentOutputPath: null };
+    }
+
+    const retainCurrentVersion =
+      row.is_deleted === 0 ||
+      !row.deleted_at ||
+      row.deleted_at > cutoffIso ||
+      this.isImageRetainedByActiveTrash(row.id);
+
+    if (!retainCurrentVersion) {
+      return { retainCurrentVersion: false, currentVersion: null, currentOutputPath: null };
+    }
+
+    const location = getReelRemuxLocation(row);
+    return { retainCurrentVersion: true, currentVersion: location.version, currentOutputPath: location.output };
+  }
+
+  private async cleanupStaleReelRemuxes(context: DerivativeCleanupContext): Promise<void> {
+    const reelRemuxRoot = getReelRemuxRootDir();
+    if (await hasSymlinkSegmentWithinRoot(appConfig.previewsDir, reelRemuxRoot)) {
+      return;
+    }
+
+    const rootStat = await lstatEntryIfPresent(reelRemuxRoot);
+    if (rootStat === null || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      return;
+    }
+
+    const entries = await fs.readdir(reelRemuxRoot, { withFileTypes: true }).catch((error: unknown) => {
+      const filesystemError = error as NodeJS.ErrnoException;
+      if (filesystemError.code === 'ENOENT') {
+        return [];
+      }
+
+      throw error;
+    });
+
+    const handledKeys = new Set<string>();
+    const protectedPreviews = context.pendingRecovery.protectedPreviews;
+    const isProtectedPreview = (absolutePath: string): boolean => {
+      if (protectedPreviews.size === 0) {
+        return false;
+      }
+      const relativeToPreviews = path.relative(path.resolve(appConfig.previewsDir), path.resolve(absolutePath));
+      if (!relativeToPreviews || isRelativePathOutsideRoot(relativeToPreviews)) {
+        return false;
+      }
+      return protectedPreviews.has(normalizeReferenceKey(stripDerivativeStampSuffix(relativeToPreviews)));
+    };
+
+    const collectReelEntry = async (
+      file: { absolutePath: string; name: string; mtimeMs: number },
+      owner: { imageId: number; initialOwner: ReelOwnerState } | null
+    ): Promise<void> => {
+      if (context.busyKeys.has(normalizeFsKey(file.absolutePath))) {
+        return;
+      }
+
+      const tempOwnerPath = resolveTemporaryFileOwnerPath(file.absolutePath, file.name);
+      if (tempOwnerPath !== null) {
+        await this.collectTemporaryFileCandidate(reelRemuxRoot, file.absolutePath, tempOwnerPath, file.mtimeMs, context);
+        return;
+      }
+
+      const baseAbsolutePath = isDerivativeStampFile(file.absolutePath)
+        ? stripDerivativeStampSuffix(file.absolutePath)
+        : file.absolutePath;
+      const pairKey = normalizeFsKey(baseAbsolutePath);
+      if (handledKeys.has(pairKey) || context.busyKeys.has(pairKey) || isProtectedPreview(baseAbsolutePath)) {
+        return;
+      }
+
+      if (owner !== null) {
+        const isInitialCurrent =
+          owner.initialOwner.retainCurrentVersion &&
+          owner.initialOwner.currentOutputPath !== null &&
+          pairKey === normalizeFsKey(owner.initialOwner.currentOutputPath);
+        if (isInitialCurrent) {
+          return;
+        }
+      }
+
+      const initialRetentionMs = owner?.initialOwner.retainCurrentVersion
+        ? SUPERSEDED_REEL_REMUX_RETENTION_MS
+        : STALE_DERIVATIVE_RETENTION_MS;
+      if (file.mtimeMs > Date.now() - initialRetentionMs) {
+        return;
+      }
+
+      await this.collectStalePairUnderLock({
+        pruneRootDir: reelRemuxRoot,
+        assetAbsolutePath: baseAbsolutePath,
+        minRetentionMs: owner !== null ? SUPERSEDED_REEL_REMUX_RETENTION_MS : STALE_DERIVATIVE_RETENTION_MS,
+        evaluateRetention: () => {
+          if (isProtectedPreview(baseAbsolutePath)) {
+            return { retained: true, retentionMs: STALE_DERIVATIVE_RETENTION_MS };
+          }
+          if (owner === null) {
+            return { retained: false, retentionMs: STALE_DERIVATIVE_RETENTION_MS };
+          }
+          const freshOwner = this.inspectReelOwnerState(owner.imageId, context.cutoffIso);
+          const isFreshCurrent =
+            freshOwner.retainCurrentVersion &&
+            freshOwner.currentOutputPath !== null &&
+            pairKey === normalizeFsKey(freshOwner.currentOutputPath);
+          if (isFreshCurrent) {
+            return { retained: true, retentionMs: STALE_DERIVATIVE_RETENTION_MS };
+          }
+          return {
+            retained: false,
+            retentionMs: freshOwner.retainCurrentVersion
+              ? SUPERSEDED_REEL_REMUX_RETENTION_MS
+              : STALE_DERIVATIVE_RETENTION_MS
+          };
+        },
+        counterField: 'deletedReelRemuxFiles',
+        handledKeys,
+        context
+      });
+    };
+
+    for (const entry of entries) {
+      if (isProtectedDirectoryName(entry.name) || entry.isSymbolicLink() || entry.name === DERIVATIVE_KEEP_FILE) {
+        continue;
+      }
+
+      const entryPath = safeJoin(reelRemuxRoot, entry.name);
+      const entryStat = await lstatEntryIfPresent(entryPath);
+      if (entryStat === null || entryStat.isSymbolicLink()) {
+        continue;
+      }
+
+      if (entryStat.isFile()) {
+        await collectReelEntry({ absolutePath: entryPath, name: entry.name, mtimeMs: entryStat.mtimeMs }, null);
+        continue;
+      }
+
+      if (!entryStat.isDirectory()) {
+        continue;
+      }
+
+      const filesInDir = await listDerivativeFiles(entryPath, '', false);
+      const parsedImageId = /^[1-9]\d*$/.test(entry.name) ? Number(entry.name) : Number.NaN;
+      const imageId = Number.isSafeInteger(parsedImageId) && parsedImageId > 0 ? parsedImageId : null;
+      const owner = imageId !== null ? { imageId, initialOwner: this.inspectReelOwnerState(imageId, context.cutoffIso) } : null;
+
+      for (const file of filesInDir) {
+        await collectReelEntry(file, owner);
+      }
+
+      if (
+        (owner === null || !owner.initialOwner.retainCurrentVersion) &&
+        filesInDir.length === 0 &&
+        entryStat.mtimeMs <= Date.now() - STALE_DERIVATIVE_RETENTION_MS
+      ) {
+        await pruneEmptyDirectories(reelRemuxRoot, entryPath, context.suppressDirectoryPruning);
+      }
+    }
+  }
+
+  private async deleteAbsolutePathSafely(
+    pruneRootDir: string,
+    absolutePath: string,
+    context: DerivativeCleanupContext
+  ): Promise<UnlinkOutcome> {
+    const outcome = await removeFileIfPresent(absolutePath, {
+      tolerateBusy: true,
+      onBusy: (error) => {
+        context.busyKeys.add(normalizeFsKey(absolutePath));
+        context.summary.skippedBusyFiles += 1;
+        context.summary.warningCount += 1;
+        logDerivativeBusyWarning('unlink', absolutePath, error);
+      }
+    });
+    if (outcome !== 'deleted') {
+      return outcome;
+    }
+
+    await pruneEmptyDirectories(pruneRootDir, path.dirname(absolutePath), context.suppressDirectoryPruning);
+    return 'deleted';
   }
 }
 

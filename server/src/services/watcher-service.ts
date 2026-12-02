@@ -6,6 +6,7 @@ import { EXCLUDED_FOLDERS_SETTING_KEY } from '../constants/app-setting-keys.js';
 import { appSettingsRepository } from '../db/repositories.js';
 import { scannerService } from './scanner-service.js';
 import { log } from './log-service.js';
+import { isStoragePersistentWritable } from '../db/database-open-guard.js';
 import { storageService } from './storage-service.js';
 import { getRelativeGalleryPath, getSourceFolderPathFromRelativePath, isHiddenPath, matchesRelativeRoot } from '../utils/path-utils.js';
 
@@ -28,6 +29,10 @@ class WatcherService {
     }
 
     const storageState = storageService.refreshAvailability();
+    if (!isStoragePersistentWritable(storageService)) {
+      log.info('Gallery watcher not started because persistent database is unavailable');
+      return;
+    }
     if (!storageState.libraryAvailable) {
       log.info('Gallery watcher not started because configured storage is unavailable', {
         reason: storageState.reason

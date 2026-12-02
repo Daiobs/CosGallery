@@ -22,6 +22,8 @@ describe.sequential('Companion real HTTP boundary on synthetic database', () => 
       await fs.mkdir(path.join(root, suffix), { recursive: true }); vi.stubEnv(key, path.join(root, suffix));
     }
     vi.resetModules();
+    const { initializePersistentDatabase } = await import('../src/db/init-database.js');
+    initializePersistentDatabase();
     manager = (await import('../src/db/database.js')).databaseManager;
     const { authService } = await import('../src/services/auth-service.js');
     authService.setAdminPassword('synthetic-companion-admin'); authService.setViewerAccess('password', 'synthetic-companion-viewer');

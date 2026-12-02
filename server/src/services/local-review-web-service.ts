@@ -15,6 +15,8 @@ import { LocalIngestService, localIngestService } from './local-ingest-service.j
 import { normalizeReviewPath } from './local-ingest-review-inventory.js';
 import { reviewPlanHash, type LocalIngestReviewPlan } from './local-ingest-review-plan.js';
 import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js';
+import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
+import { storageService } from './storage-service.js';
 
 /** Explicit review guards are conflicts; unexpected I/O/programming errors are not. */
 export class LocalReviewError extends Error {}
@@ -161,6 +163,7 @@ export class LocalReviewWebService {
   }
 
   create(input: unknown) {
+    assertStoragePersistentWritable(storageService, 'local review session creation');
     const request = z.object({ creatorId: id, target: localReviewTargetSchema, requestKey: key }).strict().parse(input);
     const previous = this.db.prepare('SELECT id,creator_id,target_key FROM local_review_web_sessions WHERE request_key=?').get(request.requestKey) as { id: string; creator_id: number; target_key: string } | undefined;
     if (previous) {
@@ -206,6 +209,7 @@ export class LocalReviewWebService {
 
   /** Only an explicit refresh may replace unconfirmed preview evidence. */
   refresh(sessionId: string, requestKey: string) {
+    assertStoragePersistentWritable(storageService, 'local review session refresh');
     key.parse(requestKey); const row = this.row(sessionId);
     if (row.choices_json || row.recovery_json || this.db.prepare('SELECT 1 FROM local_review_web_file_actions WHERE session_id=? LIMIT 1').get(sessionId))
       throw new LocalReviewError('已确认或已有文件处置的审核不能刷新；请继续原请求。');
@@ -310,6 +314,7 @@ export class LocalReviewWebService {
   }
 
   execute(sessionId: string, input: unknown) {
+    assertStoragePersistentWritable(storageService, 'local review execution');
     const confirmation = localReviewExecuteSchema.parse(input), row = this.row(sessionId);
     if (row.choices_json) {
       if (!same(JSON.parse(row.choices_json), confirmation)) throw new LocalReviewError('已确认审核不可改写；请继续原请求，不重复新建决定。');
@@ -340,6 +345,7 @@ export class LocalReviewWebService {
   }
 
   retry(sessionId: string, requestKey: string) {
+    assertStoragePersistentWritable(storageService, 'local review retry');
     key.parse(requestKey); const row = this.row(sessionId);
     if (['running', 'submitted', 'preparing', 'completed'].includes(row.status)) return this.get(sessionId);
     if (!['failed', 'interrupted'].includes(row.status)) throw new LocalReviewError('当前审核不需要继续。');

@@ -35,6 +35,7 @@
     "reconcile:costuan-numbering": "node scripts/run-workspace-script.mjs server reconcile:costuan-numbering",
     "test": "node scripts/run-workspace-script.mjs server test && node scripts/run-workspace-script.mjs client test",
     "test:server": "node scripts/run-workspace-script.mjs server test",
+    "test:server:win-core": "node scripts/run-win-core-tests.mjs",
     "test:client": "node scripts/run-workspace-script.mjs client test"
   },
   "devDependencies": {

@@ -34,11 +34,11 @@ async function main(): Promise<void> {
     }
     const input = JSON.parse(await fs.readFile(args[0], 'utf8'));
     if (command === 'preview-review') {
-      const { DatabaseSync } = await import('node:sqlite');
       const { appConfig } = await import('../config/env.js');
+      const { openGuardedDatabase } = await import('../db/database-open-guard.js');
       const { LocalIngestService } = await import('../services/local-ingest-service.js');
       const { LocalIngestSettingsService } = await import('../services/local-ingest-settings-service.js');
-      const db = new DatabaseSync(appConfig.databasePath, { readOnly: true });
+      const db = openGuardedDatabase(appConfig.databasePath, { mode: 'read', nodeEnv: appConfig.nodeEnv });
       closeDatabase = () => db.close();
       const settings = new LocalIngestSettingsService(appConfig.galleryRoot, {
         get: key => (db.prepare('SELECT value FROM app_settings WHERE key=?').get(key) as {value:string}|undefined)?.value ?? null,

@@ -17,6 +17,8 @@ import { applyDerivativeErrorHeaders, applyNoStoreMediaHeaders, applyProtectedMe
 import { normalizePath, safeJoin } from '../utils/path-utils.js';
 import { sendUnexpectedError } from '../middleware/http-errors.js';
 import { mediaGenerationLimit } from '../services/media-generation-queue.js';
+import { isStoragePersistentWritable } from '../db/database-open-guard.js';
+import { storageService } from '../services/storage-service.js';
 
 // Singleflight is per actual output, independent of the URL used to request it.
 const inflightGenerations = new Map<string, Promise<void>>();
@@ -150,6 +152,9 @@ async function serveKnownDerivative(
     if (await tryServeCurrent()) return;
     if (scannerService.isLibraryRebuildRequired()) {
       sendError(response, 409, 'Library rebuild required before generating derivatives.'); return;
+    }
+    if (!isStoragePersistentWritable(storageService)) {
+      sendError(response, 503, 'Persistent database is unavailable; derivative generation is blocked.', 'DATABASE_UNAVAILABLE'); return;
     }
     await queueLazyGeneration(output, requestedPath, kind, initial.id, version,validateScope);
     const current = findCurrentImageRecord(requestedPath, kind, initial.id);

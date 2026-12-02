@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
+import { openGuardedDatabase } from '../db/database-open-guard.js';
 import { ConfirmedWorkSortService } from '../services/confirmed-work-sort-service.js';
 
 // Deliberately does not import environment or DatabaseManager: this maintenance
@@ -12,9 +13,8 @@ if (command !== 'apply' || !databasePath || !planPath || !path.isAbsolute(databa
 } else {
   let db: DatabaseSync | undefined;
   try {
-    if (!fs.statSync(databasePath).isFile()) throw new Error('Existing database file required');
     const input: unknown = JSON.parse(fs.readFileSync(planPath, 'utf8'));
-    db = new DatabaseSync(databasePath);
+    db = openGuardedDatabase(databasePath, { mode: 'write' });
     db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000');
     process.stdout.write(JSON.stringify(new ConfirmedWorkSortService(db).apply(input)) + '\n');
   } catch (error) {

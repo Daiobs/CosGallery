@@ -7,6 +7,8 @@ import { CompanionReadService, CompanionReadError, COUNT_POLICY_VERSION, type Co
 import { CompanionDirectoryService } from '../services/companion-directory-service.js';
 import { createRateLimiter } from '../middleware/rate-limit.js';
 import { companionAccessErrors } from './companion-grant-routes.js';
+import { isStoragePersistentWritable } from '../db/database-open-guard.js';
+import { storageService } from '../services/storage-service.js';
 
 type Access = ReturnType<CompanionGrantService['authenticate']>;
 const MAX_DIRECTORY_PAGE_BYTES = 262_144;
@@ -38,6 +40,13 @@ export function createCompanionRouter(
     };
     if (!isLoopbackAddress(request.socket.remoteAddress)) {
       throw new CompanionAccessError(403, 'COMPANION_LOCAL_ONLY', '只读连接仅对本机开放。');
+    }
+    if (!isStoragePersistentWritable(storageService)) {
+      response.status(503).json({
+        code: 'DATABASE_UNAVAILABLE',
+        message: '持久数据库当前不可用，只读连接已暂停。'
+      });
+      return;
     }
     const origin = request.get('origin');
     if (origin !== undefined) {

@@ -1,7 +1,7 @@
-import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 
 import { appConfig } from '../config/env.js';
+import { openGuardedDatabase } from '../db/database-open-guard.js';
 import { CostuanNumberingReconciliationService } from '../services/costuan-numbering-reconciliation-service.js';
 
 const APPLY_CONFIRMATION = 'COSTUAN_NUMBERING_RECONCILIATION_V1';
@@ -56,7 +56,10 @@ function parseOptions(argv: string[]): Options {
 
 function main(): void {
   const options = parseOptions(process.argv.slice(2));
-  const database = new DatabaseSync(options.databasePath, { readOnly: !options.apply });
+  const database = openGuardedDatabase(options.databasePath, {
+    mode: options.apply ? 'write' : 'read',
+    nodeEnv: appConfig.nodeEnv
+  });
   try {
     database.exec('PRAGMA foreign_keys = ON');
     const service = new CostuanNumberingReconciliationService(database);

@@ -7,3 +7,13 @@ const result = creatorNames.length > 0
   ? await scannerService.scanCosCreators(creatorNames, 'script')
   : await scannerService.scanAll('script');
 console.log(JSON.stringify(result, null, 2));
+
+if (
+  !result
+  || result.status === 'failed'
+  || result.status === 'skipped_unavailable'
+  || result.safetyGuard?.blocked
+  || result.discoveryTrusted === false
+) {
+  process.exitCode = 1;
+}

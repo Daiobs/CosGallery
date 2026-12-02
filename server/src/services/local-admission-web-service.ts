@@ -15,6 +15,8 @@ import { laterAdmissionCompletions, admissionItemIdentity, assertNoLaterAdmissio
 import { LocalAdmissionTitleCandidates, type AdmissionMatchEvidence, type AdmissionPeerCandidate } from './local-admission-title-candidates.js';
 import { assertNewAdmissionOwnership, ownershipErrorPlan, ownershipErrorText } from './local-admission-plan-ownership.js';
 import { decodeAdmissionIssue, admissionErrorDetail, admissionErrorMessage } from './local-admission-execution-issue.js';
+import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
+import { storageService } from './storage-service.js';
 
 const ROOT_KEY = 'local-admission.waiting-root.v1';
 const reservedDirectory = (name:string) => /^\.local-(?:admission|review)-/i.test(name);
@@ -101,6 +103,7 @@ export class LocalAdmissionWebService {
   settings() {return {waitingRoot:String(this.db.prepare('SELECT value FROM app_settings WHERE key=?').get(ROOT_KEY)?.value ?? path.join(path.dirname(this.galleryRoot),'cos等待入库')),
     galleryRoot:this.galleryRoot,archiveInboxRoot:localIngestSettingsService.get().inboxRoot};}
   async saveSettings(value:string) {
+    assertStoragePersistentWritable(storageService, 'local admission settings update');
     this.assertIdle(); const waitingRoot=await strictDirectory(value); await this.validateRoot(waitingRoot);
     this.assertIdle(); this.db.prepare('INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(ROOT_KEY,waitingRoot);
     return this.settings();
@@ -574,9 +577,11 @@ export class LocalAdmissionWebService {
     return this.collection(id);
   }
   async previewCollection(raw:unknown) {
+    assertStoragePersistentWritable(storageService, 'local admission collection preview');
     return this.publishCollectionPreview(await this.prepareCollectionPreview(raw));
   }
   async repreviewCollection(id:string,raw:unknown={}) {
+    assertStoragePersistentWritable(storageService, 'local admission collection repreview');
     const request=collectionRepreviewSchema.parse(raw);this.assertDraftCollection(id);
     if(!request.refreshDirectories)this.assertCollectionScopeNotCompletedLater(id,request.scopes??this.collectionScope(id).scopes);
     const prepared=request.refreshDirectories?await this.refreshCollectionDirectories(id):await this.prepareCollectionPreview(request.scopes?{scopes:request.scopes}:this.collectionScope(id));
@@ -722,6 +727,7 @@ export class LocalAdmissionWebService {
   }
   private remainingSignature(id:string) {return hash(this.remainingItems(id).map(row=>[row.batchId,row.summary.key,row.inputRoot,row.summary.sourceRelativePath]));}
   async remainingCollection(id:string) {
+    assertStoragePersistentWritable(storageService, 'local admission remaining collection');
     this.assertRemainingIdle(id);
     const remaining=this.remainingItems(id);if(!remaining.length)throw new AdmissionWebError('没有尚未执行的暂缓项；已开始项请继续原确认计划');
     const sourceSignature=hash(remaining.map(row=>[row.batchId,row.summary.key,row.inputRoot,row.summary.sourceRelativePath]));
@@ -763,6 +769,7 @@ export class LocalAdmissionWebService {
     catch(error){console.error('[local-admission-web] empty parent cleanup record failed; admission remains completed:',message(error));}
   }
   async cleanupEmptyParents(id:string) {
+    assertStoragePersistentWritable(storageService, 'local admission parent cleanup');
     this.assertRemainingIdle(id);
     await runAdmissionCollectionExclusive(this.db,async()=>{
       for(const child of this.db.prepare('SELECT batch_id FROM local_admission_web_collection_batches WHERE collection_id=? ORDER BY position').all(id))
@@ -777,6 +784,7 @@ export class LocalAdmissionWebService {
     return true;
   }
   async executeCollection(id:string,raw:unknown) {
+    assertStoragePersistentWritable(storageService, 'local admission collection execution');
     const request=collectionExecuteSchema.parse(raw);if(this.collectionRequest(request.requestKey,id,'execute',request))return this.collection(id);
     const record=this.collectionRow(id);if(record.state!=='draft'||record.has_confirmation)throw new AdmissionWebError('集中确认已保存，请继续原集合');
     this.assertIdle();
@@ -814,6 +822,7 @@ export class LocalAdmissionWebService {
     this.scheduleCollection(id,token);return this.collection(id);
   }
   resumeCollection(id:string,raw:unknown) {
+    assertStoragePersistentWritable(storageService, 'local admission collection resume');
     const request=webResumeSchema.parse(raw);if(this.collectionRequest(request.requestKey,id,'resume',request))return this.collection(id);
     const row=this.collectionRow(id);if(!row.has_confirmation)throw new AdmissionWebError('请先集中确认');
     if(this.collection(id).state==='completed')return this.collection(id);
@@ -974,6 +983,7 @@ export class LocalAdmissionWebService {
       this.db.prepare('INSERT INTO local_admission_web_requests VALUES(?,?,?,?,?)').run(request.requestKey,id,'execute',hash(request),now());
   }
   async execute(id:string,raw:unknown) {
+    assertStoragePersistentWritable(storageService, 'local admission execution');
     this.assertStandalone(id);
     const request=webExecuteSchema.parse(raw);if(this.request(request.requestKey,id,'execute',request))return this.get(id);
     this.assertIdle();const prepared=await this.prepareExecution(id,request);
@@ -985,6 +995,7 @@ export class LocalAdmissionWebService {
     return this.get(id);
   }
   resume(id:string,raw:unknown) {
+    assertStoragePersistentWritable(storageService, 'local admission resume');
     this.assertStandalone(id);
     const request=webResumeSchema.parse(raw);if(this.request(request.requestKey,id,'resume',request))return this.get(id);
     const row=this.row(id);if(!row.confirmed_json)throw new AdmissionWebError('尚未确认，请先预览并确认');

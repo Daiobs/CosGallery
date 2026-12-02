@@ -177,7 +177,25 @@ describe('enforced security headers', () => {
       const { createApp } = await import('../src/app.js');
       const response = await requestTestApp(createApp(), 'GET', '/api/health');
       expect(response.status).toBe(200);
-      expect(response.body.storage).toEqual({ available: false, reason: 'Configured library storage is unavailable.', usingInMemoryDatabase: false });
+      expect(response.body).toMatchObject({
+        contractVersion: 1,
+        ok: false,
+        readiness: 'degraded',
+        authState: 'uninitialized',
+        storage: {
+          available: false,
+          reason: 'Configured library storage is unavailable.',
+          usingInMemoryDatabase: false,
+          persistenceMode: 'persistent',
+          libraryIdentityState: 'missing_root'
+        },
+        capabilities: {
+          databaseWritable: true,
+          libraryReadable: false,
+          libraryMutationsAllowed: false,
+          draining: false
+        }
+      });
       expect(JSON.stringify(response.body)).not.toMatch(/private|secret|sqlite/);
       const { databaseManager } = await import('../src/db/database.js');
       databaseManager.close();

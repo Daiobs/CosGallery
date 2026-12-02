@@ -11,6 +11,7 @@ import {
 import { galleryService } from '../src/services/gallery-service.js';
 import { assertLegacyPostRemovalAllowed } from '../src/services/media-trash-service.js';
 import { scannerService } from '../src/services/scanner-service.js';
+import { storageService } from '../src/services/storage-service.js';
 import { watcherService } from '../src/services/watcher-service.js';
 import { authService } from '../src/services/auth-service.js';
 import { apiRouter } from '../src/routes/api.js';
@@ -22,6 +23,14 @@ describe('retained removal identities and legacy restore compatibility', () => {
     db = new DatabaseSync(':memory:');
     db.exec(schemaSql);
     vi.spyOn(databaseManager, 'connection', 'get').mockReturnValue(db);
+    vi.spyOn(storageService, 'getState').mockReturnValue({
+      libraryAvailable: true,
+      reason: null,
+      usingInMemoryDatabase: false,
+      databasePath: ':memory:',
+      persistenceMode: 'persistent',
+      galleryRootStatus: 'ok'
+    });
     db.exec(`INSERT INTO folders(id,slug,name,folder_path,avatar_image_id) VALUES(1,'synthetic','Synthetic','Synthetic',NULL);
       INSERT INTO posts(id,folder_id,source_path,sort_timestamp) VALUES(1,1,'Synthetic/Album',1);
       INSERT INTO images(id,folder_id,filename,extension,relative_path,absolute_path,file_size,width,height,mime_type,checksum_or_fingerprint,mtime_ms,first_seen_at,sort_timestamp,thumbnail_path,preview_path)

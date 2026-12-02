@@ -8,10 +8,13 @@ import {
   ARCHIVE_CATALOG_LAST_REFRESH_AT_SETTING_KEY
 } from '../constants/app-setting-keys.js';
 import { databaseManager } from '../db/database.js';
+import { libraryIdentityService } from './library-identity-service.js';
 import {
   ArchiveCatalogService,
+  CatalogReconcileSafetyError,
   type ArchiveCatalogReport,
-  type LocalReconciliationResult
+  type LocalReconciliationResult,
+  type LocalRootReconciliationSafetyOptions
 } from './archive-catalog-service.js';
 import {
   ArchiveDownloadTaskService,
@@ -43,11 +46,14 @@ export type ArchiveCatalogCreatorPipelineResult = {
   tasks: ArchiveDownloadTaskSummary;
 };
 
-type ArchiveCatalogPipelineOptions = {
+export type ArchiveCatalogPipelineOptions = {
   galleryRoot?: string;
   reportPath?: string;
   defaultInboxRoot?: string;
   onProgress?: (message: string) => void;
+  expectedTopLevelDirNames?: string[];
+  expectedWorkRelativePaths?: string[];
+  verifyGalleryRootIdentity?: boolean;
 };
 
 type ArchiveCatalogCreatorPipelineOptions = {
@@ -83,6 +89,15 @@ export class ArchiveCatalogPipelineService {
 
   /** Unknown/offline local state must not become an empty set. This does not gate source collection. */
   private async assertMetadataHandoffLocalState(galleryRoot: string, creatorIds: number[]): Promise<void> {
+    const fold = (value: string) => (process.platform === 'win32' ? value.toLocaleLowerCase() : value);
+    if (fold(path.resolve(galleryRoot)) === fold(path.resolve(appConfig.galleryRoot))) {
+      const preflight = libraryIdentityService.preflight({ galleryRoot, database: this.database });
+      if (preflight.blocking) {
+        throw new Error(
+          `图库根目录身份校验未通过（${preflight.reasonCode ?? preflight.state}），已保留来源；尚未计算缺失作品。`
+        );
+      }
+    }
     const entries = await (async () => {
       try {
         const root = await fs.lstat(galleryRoot);
@@ -147,7 +162,28 @@ export class ArchiveCatalogPipelineService {
     const metadataService = new ArchiveMetadataTaskService(this.database);
 
     options.onProgress?.('正在只读核对图库账本……');
-    const local = await catalogService.reconcileLocalRoot(galleryRoot, options.onProgress);
+    const fold = (value: string) => (process.platform === 'win32' ? value.toLocaleLowerCase() : value);
+    const verifyGalleryRootIdentity =
+      options.verifyGalleryRootIdentity
+      ?? fold(galleryRoot) === fold(path.resolve(appConfig.galleryRoot));
+    const safetyOptions: LocalRootReconciliationSafetyOptions = {
+      verifyGalleryRootIdentity,
+      ...(options.expectedTopLevelDirNames !== undefined
+        ? { expectedTopLevelDirNames: options.expectedTopLevelDirNames }
+        : {}),
+      ...(options.expectedWorkRelativePaths !== undefined
+        ? { expectedWorkRelativePaths: options.expectedWorkRelativePaths }
+        : {})
+    };
+    const local = await catalogService.reconcileLocalRoot(galleryRoot, options.onProgress, safetyOptions);
+    if (verifyGalleryRootIdentity) {
+      const postPreflight = libraryIdentityService.preflight({ galleryRoot, database: this.database });
+      if (postPreflight.blocking) {
+        throw new CatalogReconcileSafetyError(
+          `账本刷新后图库根身份复核失败（${postPreflight.reasonCode ?? postPreflight.state}），已中止缺失任务规划。`
+        );
+      }
+    }
     const report = catalogService.buildReconciliationReport(galleryRoot);
     await fs.mkdir(path.dirname(reportPath), { recursive: true });
     await fs.writeFile(reportPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
@@ -193,6 +229,15 @@ export class ArchiveCatalogPipelineService {
     }
 
     const galleryRoot = path.resolve(options.galleryRoot);
+    const fold = (value: string) => (process.platform === 'win32' ? value.toLocaleLowerCase() : value);
+    if (fold(galleryRoot) === fold(path.resolve(appConfig.galleryRoot))) {
+      const preflight = libraryIdentityService.preflight({ galleryRoot, database: this.database });
+      if (preflight.blocking) {
+        throw new CatalogReconcileSafetyError(
+          `博主定向账本刷新前图库根身份校验失败（${preflight.reasonCode ?? preflight.state}），已中止账本写入与缺失任务规划。`
+        );
+      }
+    }
     const catalogService = new ArchiveCatalogService(this.database);
     const downloadService = new ArchiveDownloadTaskService(this.database);
     options.onProgress?.(`正在只读核对博主账本：${creatorFolderName}……`);

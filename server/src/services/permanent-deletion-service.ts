@@ -4,6 +4,10 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { appConfig } from '../config/env.js';
+import {
+  assertStoragePersistentWritable,
+  isStoragePersistentWritable
+} from '../db/database-open-guard.js';
 import { folderRepository, postRepository } from '../db/repositories.js';
 import { databaseManager } from '../db/database.js';
 import type { ImageRecord } from '../types/models.js';
@@ -14,6 +18,7 @@ import {
   PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME
 } from './maintenance-operation-lock.js';
 import { storageService } from './storage-service.js';
+import { libraryIdentityService } from './library-identity-service.js';
 import { runWithAdmissionBarrier } from './local-admission-lock.js';
 
 const QUARANTINE_DIRECTORY_NAME = PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME;
@@ -451,6 +456,13 @@ export class PermanentDeletionService {
     operationId: string; targetId: number; targets: RemovalFileTarget[]; commit: () => void; validateQuarantined?: () => Promise<void>;
   }): Promise<{ cleanupPending: boolean }> {
     if (storageService.getState().usingInMemoryDatabase) throw new Error('Configured database is offline');
+    assertStoragePersistentWritable(storageService, 'permanent work file removal');
+    const preflight = libraryIdentityService.preflight();
+    if (preflight.blocking) {
+      throw new Error(
+        `Library root identity check failed (${preflight.reasonCode ?? preflight.state}): ${preflight.detail ?? preflight.sanitizedReason ?? 'file removal is blocked.'}`
+      );
+    }
     const targets = await this.buildValidatedCandidates(input.operationId, input.targets.map(t => ({ ...t, label: 'Confirmed removal target' })));
     for (const target of targets) {
       const expected = input.targets.find(t=>t.root===target.root && normalizePath(t.relativePath)===target.originalRelativePath);
@@ -539,6 +551,13 @@ export class PermanentDeletionService {
   private async deletePostInternal(postId: number): Promise<{ id: number; folderSlug: string } | null> {
     if (storageService.getState().usingInMemoryDatabase) {
       throw new Error('Permanent deletion is unavailable while the configured database is offline');
+    }
+    assertStoragePersistentWritable(storageService, 'permanent post deletion');
+    const preflight = libraryIdentityService.preflight();
+    if (preflight.blocking) {
+      throw new Error(
+        `Permanent deletion is blocked because library root preflight failed (${preflight.reasonCode ?? preflight.state}): ${preflight.detail ?? preflight.sanitizedReason ?? 'root check failed.'}`
+      );
     }
 
     const post = postRepository.findById(postId);
@@ -866,13 +885,31 @@ export class PermanentDeletionService {
     if (operationId !== undefined && !/^[0-9a-f-]{36}$/i.test(operationId)) throw new Error('Invalid deletion operation identifier');
     const journalDirectory = path.join(appConfig.galleryRoot, QUARANTINE_DIRECTORY_NAME, 'journals');
     // Preserve offline startup when there is no durable filesystem work to recover.
-    if (storageService.getState().usingInMemoryDatabase) {
+    const storageState = storageService.getState();
+    if (storageState.usingInMemoryDatabase || !isStoragePersistentWritable(storageService)) {
       if (operationId) throw new Error('Cannot recover permanent deletions while the configured database is offline');
       const stats = await lstatIfPresent(journalDirectory);
       if (!stats) return;
       await assertNoSymlinkTraversal(appConfig.galleryRoot, journalDirectory, 'Deletion journal directory');
       if (!stats.isDirectory() || stats.isSymbolicLink()) throw new Error('Deletion journal path is not a directory');
       if ((await fs.readdir(journalDirectory)).some(name => name.endsWith('.json'))) throw new Error('Cannot recover permanent deletions while the configured database is offline');
+      return;
+    }
+    // Verify gallery root presence and identity BEFORE reconciling or completing
+    // any deletion journals. On a wrong, empty, relocated, or missing root we must
+    // preserve all recovery material and never mark a missing journal as completed.
+    const identityPreflight = libraryIdentityService.preflight();
+    if (identityPreflight.blocking) {
+      const guardMessage = `Library root failed identity preflight (${identityPreflight.reasonCode ?? identityPreflight.state}); deferred deletion recovery and preserved all recovery material.`;
+      if (operationId) {
+        throw new Error(guardMessage);
+      }
+      if (identityPreflight.pendingRemovalOperations > 0) {
+        log.error(guardMessage, {
+          state: identityPreflight.state,
+          pendingRemovalOperations: identityPreflight.pendingRemovalOperations
+        });
+      }
       return;
     }
     if(!operationId) await this.reconcileUnjournaledWorkOperations(journalDirectory);
@@ -885,6 +922,10 @@ export class PermanentDeletionService {
       await assertNoSymlinkTraversal(appConfig.galleryRoot, journalPath, 'Deletion journal path');
       if (await lstatIfPresent(journalPath)) continue;
       try {
+        const journalDirStats = await lstatIfPresent(journalDirectory);
+        if (!journalDirStats || !journalDirStats.isDirectory() || journalDirStats.isSymbolicLink()) {
+          throw new Error('图库隔离日志目录缺失，无法核对已提交删除的残留标记；请确认挂载盘并保留恢复材料。');
+        }
         const receipt = readMediaCleanupReceipt(this.workCleanupOperation(operation.operation_id));
         if (!receipt) throw new Error('恢复日志缺失，且没有可验证的媒体清理完成凭据；请保留恢复材料并核对，不能自动判定删除成功。');
         await this.finishReceiptedWorkCleanup(receipt, journalPath);

@@ -4,7 +4,23 @@ import { pathToFileURL } from 'node:url';
 import { log } from '../services/log-service.js';
 import { runStartupMigrations } from '../db/migration.js';
 
-export async function main(): Promise<void> {
+export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
+  const flags = argv.filter((arg) => arg !== '--');
+  if (flags.includes('--init')) {
+    const unknownFlags = flags.filter((flag) => flag !== '--init');
+    if (unknownFlags.length > 0) {
+      throw new Error(`Unknown migrate flag(s): ${unknownFlags.join(', ')}`);
+    }
+    const { initializePersistentDatabase } = await import('../db/init-database.js');
+    const initResult = initializePersistentDatabase();
+    log.info(`Initialized new SQLite database (${initResult.migrationsApplied} migrations applied)`);
+    return;
+  }
+
+  if (flags.length > 0) {
+    throw new Error(`Unknown migrate flag(s): ${flags.join(', ')}`);
+  }
+
   const result = runStartupMigrations();
 
   if (!result.usedInMemoryDatabase && result.baselineInserted) {

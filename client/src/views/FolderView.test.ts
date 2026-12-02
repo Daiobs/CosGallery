@@ -3,9 +3,11 @@ import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { galleryTestRouter, workDetail } from '../../test/work-gallery-fixtures';
 import FolderGrid from '../components/FolderGrid.vue';
+import { i18n } from '../locales';
+import { useAppStore } from '../stores/app';
 import { useFoldersStore } from '../stores/folders';
 import { useFolderStoriesStore } from '../stores/folder-stories';
-import type { FolderSummary } from '../types/api';
+import type { AppStatus, FolderSummary } from '../types/api';
 import FolderView from './FolderView.vue';
 import { fetchFolder } from '../api/gallery';
 vi.mock('../api/gallery', () => ({ fetchFolder: vi.fn().mockResolvedValue({ canonicalCreatorId: null }) }));
@@ -60,5 +62,76 @@ describe('FolderView work navigation opt-in', () => {
     await flushPromises();
     expect(load).toHaveBeenCalledWith('creator', true, undefined);
     expect(wrapper.getComponent(FolderGrid).props('navigationMode')).toBe(mode ?? 'post');
+  });
+
+  it('localizes folder empty, error, rebuilding, and stories retry copy in zh locale', async () => {
+    i18n.global.locale.value = 'zh';
+    const appStore = useAppStore();
+    const folders = useFoldersStore();
+    const stories = useFolderStoriesStore();
+    vi.spyOn(folders, 'loadFolder').mockResolvedValue();
+    vi.spyOn(stories, 'fetchStories').mockResolvedValue();
+
+    const router = galleryTestRouter();
+    await router.push('/f/creator');
+
+    // 1. Library unavailable
+    appStore.$patch({
+      stats: { storage: { available: false, reason: 'Offline disk' }, scan: { isScanning: false, scanReason: null } } as unknown as AppStatus
+    });
+    const unavailableWrapper = mount(FolderView, { props: { slug: 'creator' }, global: { plugins: [router] } });
+    await flushPromises();
+    expect(unavailableWrapper.text()).toContain('图库存储不可用');
+    expect(unavailableWrapper.text()).not.toContain('Library storage unavailable');
+    unavailableWrapper.unmount();
+
+    // 2. Rebuilding index
+    appStore.$patch({
+      stats: { storage: { available: true, reason: null }, scan: { isScanning: true, scanReason: 'rebuild' } } as unknown as AppStatus
+    });
+    const rebuildingWrapper = mount(FolderView, { props: { slug: 'creator' }, global: { plugins: [router] } });
+    await flushPromises();
+    expect(rebuildingWrapper.text()).toContain('正在重建图库索引');
+    expect(rebuildingWrapper.text()).not.toContain('Rebuilding the library index');
+    rebuildingWrapper.unmount();
+
+    // 3. Load error
+    appStore.$patch({
+      stats: { storage: { available: true, reason: null }, scan: { isScanning: false, scanReason: null } } as unknown as AppStatus
+    });
+    folders.folderError = 'Boom';
+    const errorWrapper = mount(FolderView, { props: { slug: 'creator' }, global: { plugins: [router] } });
+    await flushPromises();
+    expect(errorWrapper.text()).toContain('无法加载文件夹');
+    expect(errorWrapper.text()).not.toContain('Could not load folder');
+    errorWrapper.unmount();
+
+    // 4. Empty posts + stories error retry button
+    folders.folderError = null;
+    folders.currentFolder = {
+      id: 7, slug: 'creator', name: 'Creator', description: null, folderPath: 'Creator', breadcrumb: null,
+      contentRating: 'R15', imageCount: 0, videoCount: 1
+    } as FolderSummary;
+    folders.currentImages = [];
+    stories.listError = 'Stories failed';
+    const emptyWrapper = mount(FolderView, {
+      props: { slug: 'creator' },
+      global: { plugins: [router], stubs: { FolderHeader: true, StoriesModal: true } }
+    });
+    await flushPromises();
+    expect(emptyWrapper.text()).toContain('重试故事');
+    expect(emptyWrapper.text()).not.toContain('Retry Stories');
+    expect(emptyWrapper.text()).toContain('此文件夹暂无帖子');
+    expect(emptyWrapper.text()).not.toContain('No posts in this folder');
+    emptyWrapper.unmount();
+
+    // 5. Empty direct posts when folder is null
+    folders.currentFolder = null;
+    stories.listError = null;
+    const noDirectWrapper = mount(FolderView, { props: { slug: 'creator' }, global: { plugins: [router] } });
+    await flushPromises();
+    expect(noDirectWrapper.text()).toContain('此应用文件夹没有直接帖子');
+    expect(noDirectWrapper.text()).not.toContain('No direct posts in this app folder');
+    noDirectWrapper.unmount();
   });
 });

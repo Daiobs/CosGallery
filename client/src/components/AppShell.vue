@@ -87,6 +87,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
+import { useI18n } from 'vue-i18n';
 import { useRoute } from 'vue-router';
 
 import SidebarNav from './SidebarNav.vue';
@@ -103,6 +104,7 @@ import {
 
 const appStore = useAppStore();
 const route = useRoute();
+const { t } = useI18n();
 const sidebarExpanded = ref(false);
 const isStandaloneDisplay = ref(false);
 const isExploreShell = computed(() => route.meta.shell === 'explore');
@@ -113,14 +115,14 @@ const showStickyScanStatus = computed(() => Boolean(activeScan.value?.isScanning
 
 const stickyScanTitle = computed(() => {
   if (activeScan.value?.scanReason === 'rebuild') {
-    return 'Rebuilding library';
+    return t('appShell.scanStatus.rebuildingLibrary');
   }
 
   if (activeScan.value?.scanReason === 'rebuild-thumbnails') {
-    return 'Regenerating thumbnails';
+    return t('appShell.scanStatus.regeneratingThumbnails');
   }
 
-  return 'Scanning library';
+  return t('appShell.scanStatus.scanningLibrary');
 });
 
 const stickyScanPhaseLabel = computed(() => getScanPhaseLabel(activeScan.value));

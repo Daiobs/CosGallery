@@ -20,6 +20,7 @@ import type {
   FolderShareUnlockResult,
   FolderStoriesPayload,
   FolderStoryFeedPayload,
+  HealthResponseV1,
   HomeFeedDefaultSetting,
   UpdateCollectionResult,
   UpdateExcludedFoldersSettingResult,
@@ -665,6 +666,10 @@ export function deleteImage(id: number) {
   });
 }
 
+export function fetchHealth() {
+  return requestJson<HealthResponseV1>('/api/health');
+}
+
 export function fetchStats() {
   return requestJson<AppStatus>('/api/status');
 }
@@ -754,7 +759,15 @@ export function updateViewerAccess(mode: ViewerAccessMode, viewerPassword?: stri
   });
 }
 
-export function triggerManualScan() {
+export function triggerManualScan(options?: { confirmMissingDigest?: string }) {
+  const confirmMissingDigest = options?.confirmMissingDigest?.trim();
+  if (confirmMissingDigest) {
+    return requestJson<ManualScanResult>('/api/admin/rescan', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ confirmMissingDigest })
+    });
+  }
   return requestJson<ManualScanResult>('/api/admin/rescan', {
     method: 'POST'
   });

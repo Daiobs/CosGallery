@@ -8,17 +8,36 @@ import {
   AUTH_PASSWORD_SALT_SETTING_KEY,
   AUTH_SESSION_SECRET_SETTING_KEY,
   AUTH_SESSION_VERSION_SETTING_KEY,
+  AUTH_STATE_SETTING_KEY,
   AUTH_VIEWER_ACCESS_MODE_SETTING_KEY,
   AUTH_VIEWER_PASSWORD_HASH_SETTING_KEY,
   AUTH_VIEWER_PASSWORD_SALT_SETTING_KEY
 } from '../constants/app-setting-keys.js';
+import { databaseManager } from '../db/database.js';
+import { resolvePersistenceMode } from '../db/database-open-guard.js';
 import { appSettingsRepository } from '../db/repositories.js';
+import { storageService } from './storage-service.js';
 
 export type AuthRole = 'admin' | 'viewer' | 'anonymous';
 export type SessionRole = Exclude<AuthRole, 'anonymous'>;
 export type ViewerAccessMode = 'off' | 'password' | 'public';
 export type LikesMode = 'shared' | 'local';
+export type AuthIntegrityState = 'uninitialized' | 'disabled' | 'enabled' | 'corrupt';
 type SupportedLocale = 'en' | 'es' | 'zh';
+
+export const AUTH_CONFIG_CORRUPT_CODE = 'AUTH_CONFIG_CORRUPT';
+export const AUTH_CONFIG_CORRUPT_MESSAGE =
+  'Authentication configuration is invalid or corrupted. Access is blocked until repaired.';
+
+export class AuthConfigCorruptError extends Error {
+  readonly status = 503;
+  readonly code = AUTH_CONFIG_CORRUPT_CODE;
+
+  constructor(message = AUTH_CONFIG_CORRUPT_MESSAGE) {
+    super(message);
+    this.name = 'AuthConfigCorruptError';
+  }
+}
 
 export interface AuthCapabilities {
   canManageLibrary: boolean;
@@ -31,6 +50,7 @@ export interface AuthCapabilities {
 }
 
 interface AuthConfigSnapshot {
+  state: AuthIntegrityState;
   enabled: boolean;
   adminPasswordHash: Buffer | null;
   adminPasswordSalt: Buffer | null;
@@ -49,6 +69,7 @@ interface SessionPayload {
 
 export interface AuthStatus {
   enabled: boolean;
+  authState: AuthIntegrityState;
   authenticated: boolean;
   role: AuthRole;
   accessMode: ViewerAccessMode;
@@ -61,8 +82,24 @@ export const AUTH_SESSION_COOKIE_NAME = 'foldergram_session';
 export const AUTH_PASSWORD_MIN_LENGTH = 8;
 export const AUTH_PASSWORD_MAX_LENGTH = 256;
 const PASSWORD_HASH_LENGTH = 64;
+const PASSWORD_SALT_LENGTH = 16;
+const SESSION_SECRET_MIN_LENGTH = 32;
 const SESSION_DURATION_MS = 30 * 24 * 60 * 60 * 1000;
 const SUPPORTED_LOCALES = ['en', 'es', 'zh'] as const;
+const CANONICAL_BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+const STRICT_POSITIVE_INT_RE = /^[1-9]\d*$/;
+
+const CORRUPT_SNAPSHOT: AuthConfigSnapshot = {
+  state: 'corrupt',
+  enabled: false,
+  adminPasswordHash: null,
+  adminPasswordSalt: null,
+  viewerPasswordHash: null,
+  viewerPasswordSalt: null,
+  sessionSecret: null,
+  sessionVersion: 0,
+  viewerAccessMode: 'off'
+};
 
 function parseSupportedLocale(value: string | null): SupportedLocale | null {
   if (!value) {
@@ -72,38 +109,60 @@ function parseSupportedLocale(value: string | null): SupportedLocale | null {
   return (SUPPORTED_LOCALES as readonly string[]).includes(value) ? (value as SupportedLocale) : null;
 }
 
-function getDefaultLocale(): SupportedLocale | null {
-  return parseSupportedLocale(appSettingsRepository.get(APP_DEFAULT_LOCALE_SETTING_KEY));
+function isDatabaseBlocked(): boolean {
+  try {
+    if (typeof storageService.getState !== 'function') {
+      return false;
+    }
+    return resolvePersistenceMode(storageService.getState()) === 'blocked';
+  } catch {
+    return true;
+  }
 }
 
-function decodeBase64Url(value: string | null): Buffer | null {
-  if (!value) {
+function getDefaultLocale(): SupportedLocale | null {
+  if (isDatabaseBlocked()) {
     return null;
   }
-
   try {
-    const buffer = Buffer.from(value, 'base64url');
-    return buffer.length > 0 ? buffer : null;
+    return parseSupportedLocale(appSettingsRepository.get(APP_DEFAULT_LOCALE_SETTING_KEY));
   } catch {
     return null;
   }
 }
 
-function parseSessionVersion(value: string | null): number {
-  if (!value) {
-    return 0;
+function decodeStrictBase64Url(
+  value: string | null,
+  constraints: { exactBytes?: number; minBytes?: number }
+): Buffer | null {
+  if (value === null || value.length === 0 || !CANONICAL_BASE64URL_RE.test(value)) {
+    return null;
+  }
+
+  try {
+    const buffer = Buffer.from(value, 'base64url');
+    if (buffer.toString('base64url') !== value) {
+      return null;
+    }
+    if (constraints.exactBytes !== undefined && buffer.length !== constraints.exactBytes) {
+      return null;
+    }
+    if (constraints.minBytes !== undefined && buffer.length < constraints.minBytes) {
+      return null;
+    }
+    return buffer;
+  } catch {
+    return null;
+  }
+}
+
+function parseStrictSessionVersion(value: string | null): number | null {
+  if (value === null || !STRICT_POSITIVE_INT_RE.test(value)) {
+    return null;
   }
 
   const parsed = Number.parseInt(value, 10);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
-}
-
-function parseViewerAccessMode(value: string | null): ViewerAccessMode {
-  if (value === 'password' || value === 'public') {
-    return value;
-  }
-
-  return 'off';
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null;
 }
 
 function createCapabilities(role: AuthRole): AuthCapabilities {
@@ -142,11 +201,43 @@ function createCapabilities(role: AuthRole): AuthCapabilities {
   };
 }
 
-function createStatus(role: AuthRole, authenticated: boolean, enabled: boolean, accessMode: ViewerAccessMode): AuthStatus {
+function createCorruptCapabilities(): AuthCapabilities {
+  return {
+    canManageLibrary: false,
+    canDeleteMedia: false,
+    canAccessSettings: false,
+    canUseSharedLikes: false,
+    canUseLocalFavorites: false,
+    canUseSharedCollections: false,
+    canUseLocalCollections: false
+  };
+}
+
+function createStatus(
+  role: AuthRole,
+  authenticated: boolean,
+  enabled: boolean,
+  accessMode: ViewerAccessMode,
+  authState: AuthIntegrityState
+): AuthStatus {
+  if (authState === 'corrupt') {
+    return {
+      enabled: false,
+      authState: 'corrupt',
+      authenticated: false,
+      role: 'anonymous',
+      accessMode: 'off',
+      likesMode: 'local',
+      defaultLocale: getDefaultLocale(),
+      capabilities: createCorruptCapabilities()
+    };
+  }
+
   const capabilities = authenticated ? createCapabilities(role) : createCapabilities('anonymous');
 
   return {
     enabled,
+    authState,
     authenticated,
     role,
     accessMode,
@@ -157,29 +248,105 @@ function createStatus(role: AuthRole, authenticated: boolean, enabled: boolean, 
 }
 
 function loadAuthConfig(): AuthConfigSnapshot {
-  const adminPasswordHash = decodeBase64Url(appSettingsRepository.get(AUTH_PASSWORD_HASH_SETTING_KEY));
-  const adminPasswordSalt = decodeBase64Url(appSettingsRepository.get(AUTH_PASSWORD_SALT_SETTING_KEY));
-  const viewerPasswordHash = decodeBase64Url(appSettingsRepository.get(AUTH_VIEWER_PASSWORD_HASH_SETTING_KEY));
-  const viewerPasswordSalt = decodeBase64Url(appSettingsRepository.get(AUTH_VIEWER_PASSWORD_SALT_SETTING_KEY));
-  const sessionSecret = decodeBase64Url(appSettingsRepository.get(AUTH_SESSION_SECRET_SETTING_KEY));
-  const sessionVersion = parseSessionVersion(appSettingsRepository.get(AUTH_SESSION_VERSION_SETTING_KEY));
-  const enabled = adminPasswordHash !== null && adminPasswordSalt !== null && sessionSecret !== null && sessionVersion > 0;
-  const rawViewerAccessMode = parseViewerAccessMode(appSettingsRepository.get(AUTH_VIEWER_ACCESS_MODE_SETTING_KEY));
-  const viewerAccessMode =
-    enabled && rawViewerAccessMode === 'password' && viewerPasswordHash !== null && viewerPasswordSalt !== null
-      ? 'password'
-      : enabled && rawViewerAccessMode === 'public'
-        ? 'public'
-        : 'off';
+  if (isDatabaseBlocked()) {
+    return CORRUPT_SNAPSHOT;
+  }
+
+  const rawState = appSettingsRepository.get(AUTH_STATE_SETTING_KEY);
+  const rawAdminHash = appSettingsRepository.get(AUTH_PASSWORD_HASH_SETTING_KEY);
+  const rawAdminSalt = appSettingsRepository.get(AUTH_PASSWORD_SALT_SETTING_KEY);
+  const rawSessionSecret = appSettingsRepository.get(AUTH_SESSION_SECRET_SETTING_KEY);
+  const rawSessionVersion = appSettingsRepository.get(AUTH_SESSION_VERSION_SETTING_KEY);
+  const rawViewerMode = appSettingsRepository.get(AUTH_VIEWER_ACCESS_MODE_SETTING_KEY);
+  const rawViewerHash = appSettingsRepository.get(AUTH_VIEWER_PASSWORD_HASH_SETTING_KEY);
+  const rawViewerSalt = appSettingsRepository.get(AUTH_VIEWER_PASSWORD_SALT_SETTING_KEY);
+
+  const hasAnyAuthDetailKey = [
+    rawAdminHash,
+    rawAdminSalt,
+    rawSessionSecret,
+    rawSessionVersion,
+    rawViewerMode,
+    rawViewerHash,
+    rawViewerSalt
+  ].some((value) => value !== null);
+
+  if (rawState !== null && rawState !== 'enabled' && rawState !== 'disabled') {
+    return CORRUPT_SNAPSHOT;
+  }
+
+  if (rawState === null && !hasAnyAuthDetailKey) {
+    return {
+      state: 'uninitialized',
+      enabled: false,
+      adminPasswordHash: null,
+      adminPasswordSalt: null,
+      viewerPasswordHash: null,
+      viewerPasswordSalt: null,
+      sessionSecret: null,
+      sessionVersion: 0,
+      viewerAccessMode: 'off'
+    };
+  }
+
+  if (rawState === 'disabled') {
+    if (hasAnyAuthDetailKey) {
+      // Contradiction (e.g. new(disabled) -> old(enable) -> new): fail closed.
+      return CORRUPT_SNAPSHOT;
+    }
+
+    return {
+      state: 'disabled',
+      enabled: false,
+      adminPasswordHash: null,
+      adminPasswordSalt: null,
+      viewerPasswordHash: null,
+      viewerPasswordSalt: null,
+      sessionSecret: null,
+      sessionVersion: 0,
+      viewerAccessMode: 'off'
+    };
+  }
+
+  // rawState === 'enabled' OR (rawState === null && hasAnyAuthDetailKey):
+  // Require ALL 4 core keys valid AND consistent viewer configuration.
+  const adminPasswordHash = decodeStrictBase64Url(rawAdminHash, { exactBytes: PASSWORD_HASH_LENGTH });
+  const adminPasswordSalt = decodeStrictBase64Url(rawAdminSalt, { exactBytes: PASSWORD_SALT_LENGTH });
+  const sessionSecret = decodeStrictBase64Url(rawSessionSecret, { minBytes: SESSION_SECRET_MIN_LENGTH });
+  const sessionVersion = parseStrictSessionVersion(rawSessionVersion);
+
+  if (!adminPasswordHash || !adminPasswordSalt || !sessionSecret || sessionVersion === null) {
+    return CORRUPT_SNAPSHOT;
+  }
+
+  if (rawViewerMode !== null && rawViewerMode !== 'off' && rawViewerMode !== 'password' && rawViewerMode !== 'public') {
+    return CORRUPT_SNAPSHOT;
+  }
+
+  const viewerAccessMode: ViewerAccessMode = rawViewerMode ?? 'off';
+  let viewerPasswordHash: Buffer | null = null;
+  let viewerPasswordSalt: Buffer | null = null;
+
+  if (viewerAccessMode === 'password') {
+    viewerPasswordHash = decodeStrictBase64Url(rawViewerHash, { exactBytes: PASSWORD_HASH_LENGTH });
+    viewerPasswordSalt = decodeStrictBase64Url(rawViewerSalt, { exactBytes: PASSWORD_SALT_LENGTH });
+    if (!viewerPasswordHash || !viewerPasswordSalt) {
+      return CORRUPT_SNAPSHOT;
+    }
+  } else if (rawViewerHash !== null || rawViewerSalt !== null) {
+    // Orphan viewer credential keys are forbidden in off/public viewer modes.
+    return CORRUPT_SNAPSHOT;
+  }
 
   return {
-    enabled,
-    adminPasswordHash: enabled ? adminPasswordHash : null,
-    adminPasswordSalt: enabled ? adminPasswordSalt : null,
-    viewerPasswordHash: viewerAccessMode === 'password' ? viewerPasswordHash : null,
-    viewerPasswordSalt: viewerAccessMode === 'password' ? viewerPasswordSalt : null,
-    sessionSecret: enabled ? sessionSecret : null,
-    sessionVersion: enabled ? sessionVersion : 0,
+    state: 'enabled',
+    enabled: true,
+    adminPasswordHash,
+    adminPasswordSalt,
+    viewerPasswordHash,
+    viewerPasswordSalt,
+    sessionSecret,
+    sessionVersion,
     viewerAccessMode
   };
 }
@@ -278,24 +445,41 @@ function isSecureRequest(request: express.Request): boolean {
   return firstValue === 'https' || firstValue === 'https:';
 }
 
-let authConfig = loadAuthConfig();
+// Lazily initialized: importing auth-service.ts NEVER opens SQLite.
+let cachedAuthConfig: { generation: number; snapshot: AuthConfigSnapshot } | null = null;
 
-function getAnonymousStatus(): AuthStatus {
-  return createStatus('anonymous', false, authConfig.enabled, authConfig.viewerAccessMode);
+function ensureAuthConfigLoaded(): AuthConfigSnapshot {
+  if (isDatabaseBlocked()) {
+    return CORRUPT_SNAPSHOT;
+  }
+
+  const currentGeneration = databaseManager.generation;
+  if (cachedAuthConfig && cachedAuthConfig.generation === currentGeneration && currentGeneration > 0) {
+    return cachedAuthConfig.snapshot;
+  }
+
+  const snapshot = loadAuthConfig();
+  cachedAuthConfig = {
+    generation: databaseManager.generation,
+    snapshot
+  };
+  return snapshot;
 }
 
-function createAuthenticatedStatus(role: SessionRole = 'admin'): AuthStatus {
-  return createStatus(role, true, authConfig.enabled, authConfig.viewerAccessMode);
+function getAnonymousStatus(config: AuthConfigSnapshot): AuthStatus {
+  return createStatus('anonymous', false, config.enabled, config.viewerAccessMode, config.state);
 }
 
-function storeSessionConfig(nextSessionVersion: number): void {
-  const sessionSecret = randomBytes(32);
-  appSettingsRepository.set(AUTH_SESSION_SECRET_SETTING_KEY, sessionSecret.toString('base64url'));
-  appSettingsRepository.set(AUTH_SESSION_VERSION_SETTING_KEY, String(nextSessionVersion));
+function createAuthenticatedStatus(config: AuthConfigSnapshot, role: SessionRole = 'admin'): AuthStatus {
+  return createStatus(role, true, config.enabled, config.viewerAccessMode, config.state);
 }
 
-function getRequestSessionRole(request: express.Request): SessionRole | null {
-  if (!authConfig.enabled || !authConfig.sessionSecret) {
+function getRequestSessionRole(request: express.Request, config: AuthConfigSnapshot): SessionRole | null {
+  if (config.state === 'corrupt') {
+    return null;
+  }
+
+  if (!config.enabled || !config.sessionSecret) {
     return 'admin';
   }
 
@@ -305,7 +489,7 @@ function getRequestSessionRole(request: express.Request): SessionRole | null {
     return null;
   }
 
-  const payload = parseSessionToken(token, authConfig.sessionSecret);
+  const payload = parseSessionToken(token, config.sessionSecret);
   if (!payload) {
     return null;
   }
@@ -314,49 +498,91 @@ function getRequestSessionRole(request: express.Request): SessionRole | null {
     return null;
   }
 
-  return payload.sv === authConfig.sessionVersion ? payload.role : null;
+  return payload.sv === config.sessionVersion ? payload.role : null;
 }
 
 export const authService = {
-  refresh(): void {
-    authConfig = loadAuthConfig();
+  initialize(): AuthIntegrityState {
+    cachedAuthConfig = null;
+    return ensureAuthConfigLoaded().state;
+  },
+
+  refresh(): AuthIntegrityState {
+    cachedAuthConfig = null;
+    return ensureAuthConfigLoaded().state;
+  },
+
+  getAuthState(): AuthIntegrityState {
+    return ensureAuthConfigLoaded().state;
+  },
+
+  isCorrupt(): boolean {
+    return ensureAuthConfigLoaded().state === 'corrupt';
+  },
+
+  isUnauthenticatedAccessAllowed(): boolean {
+    const config = ensureAuthConfigLoaded();
+    return config.state === 'uninitialized' || config.state === 'disabled';
   },
 
   getViewerAccessMode(): ViewerAccessMode {
-    return authConfig.viewerAccessMode;
+    return ensureAuthConfigLoaded().viewerAccessMode;
   },
 
   isEnabled(): boolean {
-    return authConfig.enabled;
+    return ensureAuthConfigLoaded().enabled;
   },
 
   isPublicViewerAccessEnabled(): boolean {
-    return authConfig.enabled && authConfig.viewerAccessMode === 'public';
+    const config = ensureAuthConfigLoaded();
+    return config.state === 'enabled' && config.viewerAccessMode === 'public';
   },
 
   getStatus(request: express.Request): AuthStatus {
-    if (!authConfig.enabled) {
-      return createStatus('admin', true, false, 'off');
+    const config = ensureAuthConfigLoaded();
+    if (config.state === 'corrupt') {
+      return createStatus('anonymous', false, false, 'off', 'corrupt');
+    }
+
+    if (!config.enabled) {
+      return createStatus('admin', true, false, 'off', config.state);
     }
 
     return this.getRequestAuthContext(request);
   },
 
   getLoggedOutStatus(): AuthStatus {
-    return authConfig.enabled ? getAnonymousStatus() : createStatus('admin', true, false, 'off');
+    const config = ensureAuthConfigLoaded();
+    if (config.state === 'corrupt') {
+      return createStatus('anonymous', false, false, 'off', 'corrupt');
+    }
+
+    return config.enabled
+      ? getAnonymousStatus(config)
+      : createStatus('admin', true, false, 'off', config.state);
   },
 
   getAuthenticatedStatus(role: SessionRole = 'admin'): AuthStatus {
-    return createAuthenticatedStatus(role);
+    const config = ensureAuthConfigLoaded();
+    if (config.state === 'corrupt') {
+      return createStatus('anonymous', false, false, 'off', 'corrupt');
+    }
+
+    return createAuthenticatedStatus(config, role);
   },
 
   getRequestAuthContext(request: express.Request): AuthStatus {
-    if (!authConfig.enabled) {
-      return createStatus('admin', true, false, 'off');
+    const config = ensureAuthConfigLoaded();
+    if (config.state === 'corrupt') {
+      return createStatus('anonymous', false, false, 'off', 'corrupt');
     }
 
-    const role = getRequestSessionRole(request);
-    return role ? createAuthenticatedStatus(role) : getAnonymousStatus();
+    if (!config.enabled) {
+      return createStatus('admin', true, false, 'off', config.state);
+    }
+
+    const role = getRequestSessionRole(request, config);
+    return role ? createAuthenticatedStatus(config, role) : getAnonymousStatus(config);
   },
 
   isAuthenticatedRequest(request: express.Request): boolean {
@@ -368,31 +594,39 @@ export const authService = {
   },
 
   verifyAdminPassword(password: string): boolean {
-    if (!authConfig.enabled || !authConfig.adminPasswordHash || !authConfig.adminPasswordSalt) {
+    const config = ensureAuthConfigLoaded();
+    if (config.state !== 'enabled' || !config.adminPasswordHash || !config.adminPasswordSalt) {
       return false;
     }
 
-    const expectedHash = hashPassword(password, authConfig.adminPasswordSalt);
+    const expectedHash = hashPassword(password, config.adminPasswordSalt);
     return (
-      expectedHash.length === authConfig.adminPasswordHash.length &&
-      timingSafeEqual(expectedHash, authConfig.adminPasswordHash)
+      expectedHash.length === config.adminPasswordHash.length &&
+      timingSafeEqual(expectedHash, config.adminPasswordHash)
     );
   },
 
   verifyViewerPassword(password: string): boolean {
-    if (authConfig.viewerAccessMode !== 'password' || !authConfig.viewerPasswordHash || !authConfig.viewerPasswordSalt) {
+    const config = ensureAuthConfigLoaded();
+    if (
+      config.state !== 'enabled' ||
+      config.viewerAccessMode !== 'password' ||
+      !config.viewerPasswordHash ||
+      !config.viewerPasswordSalt
+    ) {
       return false;
     }
 
-    const expectedHash = hashPassword(password, authConfig.viewerPasswordSalt);
+    const expectedHash = hashPassword(password, config.viewerPasswordSalt);
     return (
-      expectedHash.length === authConfig.viewerPasswordHash.length &&
-      timingSafeEqual(expectedHash, authConfig.viewerPasswordHash)
+      expectedHash.length === config.viewerPasswordHash.length &&
+      timingSafeEqual(expectedHash, config.viewerPasswordHash)
     );
   },
 
   authenticatePassword(password: string): SessionRole | null {
-    if (!authConfig.enabled) {
+    const config = ensureAuthConfigLoaded();
+    if (config.state !== 'enabled') {
       return null;
     }
 
@@ -408,33 +642,60 @@ export const authService = {
   },
 
   setAdminPassword(password: string): AuthStatus {
-    if (authConfig.viewerAccessMode === 'password' && this.verifyViewerPassword(password)) {
+    const config = ensureAuthConfigLoaded();
+    if (config.state === 'corrupt') {
+      throw new AuthConfigCorruptError();
+    }
+
+    if (config.viewerAccessMode === 'password' && this.verifyViewerPassword(password)) {
       throw new Error('Viewer password must be different from the admin password.');
     }
 
-    const salt = randomBytes(16);
+    const salt = randomBytes(PASSWORD_SALT_LENGTH);
     const passwordHash = hashPassword(password, salt);
-    const nextSessionVersion = Math.max(1, authConfig.sessionVersion + 1);
+    const sessionSecret = randomBytes(SESSION_SECRET_MIN_LENGTH);
+    const nextSessionVersion = Math.max(1, config.sessionVersion + 1);
 
-    appSettingsRepository.set(AUTH_PASSWORD_HASH_SETTING_KEY, passwordHash.toString('base64url'));
-    appSettingsRepository.set(AUTH_PASSWORD_SALT_SETTING_KEY, salt.toString('base64url'));
+    const setEntries: Array<{ key: string; value: string }> = [
+      { key: AUTH_STATE_SETTING_KEY, value: 'enabled' },
+      { key: AUTH_PASSWORD_HASH_SETTING_KEY, value: passwordHash.toString('base64url') },
+      { key: AUTH_PASSWORD_SALT_SETTING_KEY, value: salt.toString('base64url') },
+      { key: AUTH_SESSION_SECRET_SETTING_KEY, value: sessionSecret.toString('base64url') },
+      { key: AUTH_SESSION_VERSION_SETTING_KEY, value: String(nextSessionVersion) }
+    ];
+    const removeKeys: string[] = [];
 
-    if (!authConfig.enabled) {
-      appSettingsRepository.set(AUTH_VIEWER_ACCESS_MODE_SETTING_KEY, 'off');
-      appSettingsRepository.remove(AUTH_VIEWER_PASSWORD_HASH_SETTING_KEY);
-      appSettingsRepository.remove(AUTH_VIEWER_PASSWORD_SALT_SETTING_KEY);
+    if (!config.enabled) {
+      setEntries.push({ key: AUTH_VIEWER_ACCESS_MODE_SETTING_KEY, value: 'off' });
+      removeKeys.push(AUTH_VIEWER_PASSWORD_HASH_SETTING_KEY, AUTH_VIEWER_PASSWORD_SALT_SETTING_KEY);
     }
 
-    storeSessionConfig(nextSessionVersion);
+    appSettingsRepository.applyMutationBatch({ set: setEntries, remove: removeKeys });
 
+    // Refresh in-memory config ONLY after transaction COMMIT succeeds.
     this.refresh();
-    return createAuthenticatedStatus('admin');
+    return createAuthenticatedStatus(ensureAuthConfigLoaded(), 'admin');
   },
 
   setViewerAccess(mode: ViewerAccessMode, viewerPassword: string | null = null): AuthStatus {
-    if (!authConfig.enabled) {
+    const config = ensureAuthConfigLoaded();
+    if (config.state === 'corrupt') {
+      throw new AuthConfigCorruptError();
+    }
+
+    if (!config.enabled) {
       throw new Error('Enable the admin password before configuring viewer access.');
     }
+
+    const sessionSecret = randomBytes(SESSION_SECRET_MIN_LENGTH);
+    const nextSessionVersion = Math.max(1, config.sessionVersion + 1);
+    const setEntries: Array<{ key: string; value: string }> = [
+      { key: AUTH_STATE_SETTING_KEY, value: 'enabled' },
+      { key: AUTH_VIEWER_ACCESS_MODE_SETTING_KEY, value: mode },
+      { key: AUTH_SESSION_SECRET_SETTING_KEY, value: sessionSecret.toString('base64url') },
+      { key: AUTH_SESSION_VERSION_SETTING_KEY, value: String(nextSessionVersion) }
+    ];
+    const removeKeys: string[] = [];
 
     if (mode === 'password') {
       if (!viewerPassword) {
@@ -445,47 +706,60 @@ export const authService = {
         throw new Error('Viewer password must be different from the admin password.');
       }
 
-      const viewerSalt = randomBytes(16);
+      const viewerSalt = randomBytes(PASSWORD_SALT_LENGTH);
       const viewerHash = hashPassword(viewerPassword, viewerSalt);
-      appSettingsRepository.set(AUTH_VIEWER_PASSWORD_HASH_SETTING_KEY, viewerHash.toString('base64url'));
-      appSettingsRepository.set(AUTH_VIEWER_PASSWORD_SALT_SETTING_KEY, viewerSalt.toString('base64url'));
+      setEntries.push(
+        { key: AUTH_VIEWER_PASSWORD_HASH_SETTING_KEY, value: viewerHash.toString('base64url') },
+        { key: AUTH_VIEWER_PASSWORD_SALT_SETTING_KEY, value: viewerSalt.toString('base64url') }
+      );
     } else {
-      appSettingsRepository.remove(AUTH_VIEWER_PASSWORD_HASH_SETTING_KEY);
-      appSettingsRepository.remove(AUTH_VIEWER_PASSWORD_SALT_SETTING_KEY);
+      removeKeys.push(AUTH_VIEWER_PASSWORD_HASH_SETTING_KEY, AUTH_VIEWER_PASSWORD_SALT_SETTING_KEY);
     }
 
-    appSettingsRepository.set(AUTH_VIEWER_ACCESS_MODE_SETTING_KEY, mode);
-    storeSessionConfig(Math.max(1, authConfig.sessionVersion + 1));
+    appSettingsRepository.applyMutationBatch({ set: setEntries, remove: removeKeys });
 
+    // Refresh in-memory config ONLY after transaction COMMIT succeeds.
     this.refresh();
-    return createAuthenticatedStatus('admin');
+    return createAuthenticatedStatus(ensureAuthConfigLoaded(), 'admin');
   },
 
   disable(): AuthStatus {
-    appSettingsRepository.remove(AUTH_PASSWORD_HASH_SETTING_KEY);
-    appSettingsRepository.remove(AUTH_PASSWORD_SALT_SETTING_KEY);
-    appSettingsRepository.remove(AUTH_SESSION_SECRET_SETTING_KEY);
-    appSettingsRepository.remove(AUTH_SESSION_VERSION_SETTING_KEY);
-    appSettingsRepository.remove(AUTH_VIEWER_ACCESS_MODE_SETTING_KEY);
-    appSettingsRepository.remove(AUTH_VIEWER_PASSWORD_HASH_SETTING_KEY);
-    appSettingsRepository.remove(AUTH_VIEWER_PASSWORD_SALT_SETTING_KEY);
+    const config = ensureAuthConfigLoaded();
+    if (config.state === 'corrupt') {
+      throw new AuthConfigCorruptError();
+    }
 
+    appSettingsRepository.applyMutationBatch({
+      set: [{ key: AUTH_STATE_SETTING_KEY, value: 'disabled' }],
+      remove: [
+        AUTH_PASSWORD_HASH_SETTING_KEY,
+        AUTH_PASSWORD_SALT_SETTING_KEY,
+        AUTH_SESSION_SECRET_SETTING_KEY,
+        AUTH_SESSION_VERSION_SETTING_KEY,
+        AUTH_VIEWER_ACCESS_MODE_SETTING_KEY,
+        AUTH_VIEWER_PASSWORD_HASH_SETTING_KEY,
+        AUTH_VIEWER_PASSWORD_SALT_SETTING_KEY
+      ]
+    });
+
+    // Refresh in-memory config ONLY after transaction COMMIT succeeds.
     this.refresh();
-    return createStatus('admin', true, false, 'off');
+    return createStatus('admin', true, false, 'off', ensureAuthConfigLoaded().state);
   },
 
   setAuthenticatedSession(response: express.Response, request: express.Request, role: SessionRole = 'admin'): void {
-    if (!authConfig.enabled || !authConfig.sessionSecret) {
+    const config = ensureAuthConfigLoaded();
+    if (config.state !== 'enabled' || !config.sessionSecret) {
       return;
     }
 
     const payload: SessionPayload = {
       exp: Date.now() + SESSION_DURATION_MS,
       role,
-      sv: authConfig.sessionVersion
+      sv: config.sessionVersion
     };
     const encodedPayload = Buffer.from(JSON.stringify(payload)).toString('base64url');
-    const signature = signValue(encodedPayload, authConfig.sessionSecret);
+    const signature = signValue(encodedPayload, config.sessionSecret);
 
     response.cookie(AUTH_SESSION_COOKIE_NAME, `${encodedPayload}.${signature}`, {
       encode: (value) => value,

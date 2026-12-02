@@ -11,6 +11,8 @@ import { withDerivativeOutputRead } from '../services/derivative-output-lock.js'
 import { mediaGenerationLimit } from '../services/media-generation-queue.js';
 import { maintenanceOperationLock } from '../services/maintenance-operation-lock.js';
 import { scannerService } from '../services/scanner-service.js';
+import { isStoragePersistentWritable } from '../db/database-open-guard.js';
+import { storageService } from '../services/storage-service.js';
 import { sendUnexpectedError } from '../middleware/http-errors.js';
 import { serveDerivativeForImage } from './lazy-derivatives.js';
 
@@ -66,6 +68,9 @@ export async function serveReelMedia(request: express.Request, response: express
     // Authoritative post identity/visibility and recipe version gate even warm
     // cache reads; the generic /previews route cannot serve these private paths.
     if (kind === 'remux' && await serveRemux()) return;
+    if (kind === 'remux' && !isStoragePersistentWritable(storageService)) {
+      throw new ReelPlaybackError(503, 'DATABASE_UNAVAILABLE', 'Persistent database is unavailable; media generation is blocked.');
+    }
     const playback = await resolveReelPlayback(id, kind === 'remux',identity);
     validate();
     if (kind === 'original') {
@@ -76,6 +81,7 @@ export async function serveReelMedia(request: express.Request, response: express
     }
     if (!playback.remuxUrl) throw new ReelPlaybackError(404, 'REEL_REMUX_UNAVAILABLE', 'Lossless playback media is unavailable.');
     if (scannerService.isLibraryRebuildRequired()) throw new ReelPlaybackError(409, 'LIBRARY_REBUILD_REQUIRED', 'Library rebuild required before generating media.');
+    if (!isStoragePersistentWritable(storageService)) throw new ReelPlaybackError(503, 'DATABASE_UNAVAILABLE', 'Persistent database is unavailable; media generation is blocked.');
     let pending = remuxes.get(remux.output);
     if (!pending) {
       const work = mediaGenerationLimit(() => maintenanceOperationLock.runGeneration(async () => {

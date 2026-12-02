@@ -541,14 +541,31 @@ function buildPlan(database: DatabaseSync, input: ReconcileCreatorWorkPostTopolo
     const desiredIds = new Set(entry.items.map((item) => item.imageId));
     const extraItems = currentItems.filter((item) => !desiredIds.has(item.imageId));
     if (extraItems.length > 0) {
-      addConflict(conflicts, {
-        code: 'POST_ITEM_ACTIVE_OWNER_CONFLICT',
-        message: `Active destination Post ${post!.id} contains media outside ${entry.sourcePath}`,
-        targetSourcePath: entry.sourcePath,
-        currentOwnerPostId: post!.id,
-        expectedDestinationPostId: post!.id,
-        imageIds: extraItems.map((item) => item.imageId)
+      const extraImageRows = listByIds<ImageRow>(database, 'images', extraItems.map((item) => item.imageId));
+      const extraImageById = new Map(extraImageRows.map((row) => [row.id, row]));
+      const conflictingExtraItems = extraItems.filter((item) => {
+        const extraImage = extraImageById.get(item.imageId);
+        if (!extraImage) return false;
+        const normalizedRel = normalizePath(extraImage.relative_path);
+        const belongsToThisWork =
+          extraImage.folder_id === entry.workFolderId
+          && normalizedRel.startsWith(`${entry.sourcePath}/`);
+        const missingFromDisk = !input.pathExists(normalizedRel);
+        if (belongsToThisWork && (extraImage.is_deleted === 1 || (extraImage.is_trashed === 0 && missingFromDisk))) {
+          return false;
+        }
+        return true;
       });
+      if (conflictingExtraItems.length > 0) {
+        addConflict(conflicts, {
+          code: 'POST_ITEM_ACTIVE_OWNER_CONFLICT',
+          message: `Active destination Post ${post!.id} contains media outside ${entry.sourcePath}`,
+          targetSourcePath: entry.sourcePath,
+          currentOwnerPostId: post!.id,
+          expectedDestinationPostId: post!.id,
+          imageIds: conflictingExtraItems.map((item) => item.imageId)
+        });
+      }
     }
     const needsMetadataUpdate = Boolean(post && (
       post.folder_id !== input.ownerFolderId
@@ -865,8 +882,10 @@ export function reconcileCreatorWorkPostTopology(
 ): CreatorWorkPostTopologySummary {
   if (options.dryRun) return buildPlan(database, input).summary;
 
+  const nestedInTransaction = database.isTransaction;
+  const savepointName = nestedInTransaction ? 'sp_creator_work_post_topology' : null;
   try {
-    database.exec('BEGIN IMMEDIATE');
+    database.exec(savepointName ? `SAVEPOINT ${savepointName}` : 'BEGIN IMMEDIATE');
   } catch (error) {
     const summary = buildPlan(database, input).summary;
     const detail = error instanceof Error ? error.message : String(error);
@@ -888,11 +907,16 @@ export function reconcileCreatorWorkPostTopology(
       throw new CreatorWorkPostTopologyError(plan.summary.conflicts[0]!, plan.summary);
     }
     const result = applyPlan(database, plan);
-    database.exec('COMMIT');
+    database.exec(savepointName ? `RELEASE SAVEPOINT ${savepointName}` : 'COMMIT');
     return result;
   } catch (error) {
     try {
-      database.exec('ROLLBACK');
+      if (savepointName) {
+        database.exec(`ROLLBACK TO SAVEPOINT ${savepointName}`);
+        database.exec(`RELEASE SAVEPOINT ${savepointName}`);
+      } else {
+        database.exec('ROLLBACK');
+      }
     } catch {
       // Preserve the original failure. SQLite may already have rolled back an
       // aborted transaction, and a second rollback must not hide its cause.

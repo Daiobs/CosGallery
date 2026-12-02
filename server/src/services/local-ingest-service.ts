@@ -15,6 +15,8 @@ import { runWithAdmissionBarrier } from './local-admission-lock.js';
 import { appConfig } from '../config/env.js';
 import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js';
 import { databaseManager } from '../db/database.js';
+import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
+import { storageService } from './storage-service.js';
 import { normalizeCreatorIdentity } from '../utils/creator-identity.js';
 import { ArchiveCatalogPipelineService } from './archive-catalog-pipeline-service.js';
 import { preserveDownloadStagedAt } from './archive-download-activity.js';
@@ -181,6 +183,16 @@ export async function runCreatorScopedLocalIngestReconciliation(
   );
   const galleryIndexMs = performance.now() - indexStarted;
   if (!scan) throw new LocalIngestFailure('COSGALLERY_SCAN_FAILED', 'CosGallery did not return a scan result');
+  if (
+    scan.safetyGuard?.blocked
+    || scan.status === 'skipped_unavailable'
+    || (!workFolderName && (scan.status !== 'completed' || scan.discoveryTrusted === false))
+  ) {
+    throw new LocalIngestFailure(
+      'COSGALLERY_SCAN_FAILED',
+      scan.safetyGuard?.message ?? scan.error_text ?? `CosGallery scan ended ${scan.status}; skipped creator catalog reconciliation`
+    );
+  }
   const ledgerStarted = performance.now();
   await new ArchiveCatalogPipelineService(database).refreshAfterCreatorGalleryScan({
     galleryRoot: libraryRoot,
@@ -1189,6 +1201,7 @@ export class LocalIngestService {
   }
 
   async recoverInterruptedJobs(): Promise<number> {
+    assertStoragePersistentWritable(storageService, 'local ingest job recovery');
     const cutoff = new Date(this.now().getTime() - this.claimLeaseMs).toISOString();
     const timestamp = this.timestamp();
     const running = this.database.prepare(
@@ -1764,11 +1777,13 @@ export class LocalIngestService {
   }
 
   async scanInbox(allowlistInput?: string[]): Promise<LocalIngestDiscoveryResult> {
+    assertStoragePersistentWritable(storageService, 'local ingest inbox scan');
     const { waitingPaths: _waitingPaths, ...result } = await this.scanInboxPass(allowlistInput);
     return result;
   }
 
   async scanInboxWithStableRecheck(): Promise<LocalIngestDiscoveryResult> {
+    assertStoragePersistentWritable(storageService, 'local ingest inbox scan');
     const first = await this.scanInboxPass();
     if (first.waitingPaths.length === 0) {
       const { waitingPaths: _waitingPaths, ...result } = first;
@@ -1944,6 +1959,7 @@ export class LocalIngestService {
   }
 
   async resumeReview(input: LocalIngestReviewPlan): Promise<LocalIngestJob> {
+    assertStoragePersistentWritable(storageService, 'local ingest review resume');
     const plan = reviewPlanSchema.parse(input);
     if (!plan.confirmed) throw new LocalIngestFailure('REVIEW_RECOVERY_CONFIRMATION', 'Recovery requires this exact confirmed plan', true);
     const jobId = plan.request.jobId, hash = reviewPlanHash(plan);
@@ -2342,6 +2358,7 @@ export class LocalIngestService {
   }
 
   async retainOriginals(input: LocalIngestManualPlacementInput): Promise<LocalIngestJob> {
+    assertStoragePersistentWritable(storageService, 'local ingest retain originals');
     const fail = (detail: string): never => { throw new LocalIngestFailure('RETAINED_ORIGINALS_INVALID', detail, true); };
     if (![input.jobId, input.expectedCreatorId, input.expectedSourceWorkId, input.expectedDownloadTaskId]
       .every((id) => Number.isSafeInteger(id) && id > 0)
@@ -2450,6 +2467,7 @@ export class LocalIngestService {
   }
 
   async adoptManualPlacement(input: LocalIngestManualPlacementInput): Promise<LocalIngestJob> {
+    assertStoragePersistentWritable(storageService, 'local ingest manual placement');
     if (!Number.isSafeInteger(input.jobId) || input.jobId <= 0) {
       throw new LocalIngestFailure('MANUAL_PLACEMENT_SCOPE_INVALID', 'A positive jobId is required', true);
     }
@@ -2960,6 +2978,7 @@ export class LocalIngestService {
   }
 
   async runJob(id: number): Promise<LocalIngestJob> {
+    assertStoragePersistentWritable(storageService, 'local ingest job execution');
     return (await this.runJobWithOutcome(id)).job;
   }
 
@@ -3192,6 +3211,7 @@ export class LocalIngestService {
   }
 
   async retryCleanup(id: number): Promise<LocalIngestJob> {
+    assertStoragePersistentWritable(storageService, 'local ingest cleanup');
     const job = this.getJobRow(id);
     if (job.status !== 'ingested') throw new Error('Cleanup is only available after ingest has been confirmed');
     if (manualPlacementSummary(safeJsonParse(job.summary_json))?.retainOriginals === true) {
@@ -3317,6 +3337,7 @@ export class LocalIngestService {
     options: { allowlist?: string[]; jobIds?: number[]; creatorIds?: number[] } = {},
     callbacks: LocalIngestBatchCallbacks = {}
   ): Promise<LocalIngestBatchResult> {
+    assertStoragePersistentWritable(storageService, 'local ingest batch execution');
     if (options.jobIds && options.creatorIds) {
       throw new Error('Choose either jobIds or creatorIds for one explicit batch scope, not both');
     }

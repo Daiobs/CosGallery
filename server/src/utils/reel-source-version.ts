@@ -34,6 +34,12 @@ export function getReelOriginalVersion(image: ReelVersionRecord): string {
     .digest('hex')
     .slice(0, 24);
 }
+export const REEL_REMUX_DIRECTORY_NAME = '.reel-remux';
+
+export function getReelRemuxRootDir(): string {
+  return safeJoin(appConfig.previewsDir, REEL_REMUX_DIRECTORY_NAME);
+}
+
 export function getReelRemuxLocation(image: ReelVersionRecord) {
   const mediaType = `video-remux:${reelSourceIdentity(image)}`;
   const version = derivativeVersion(
@@ -46,7 +52,7 @@ export function getReelRemuxLocation(image: ReelVersionRecord) {
     mediaType,
     output: safeJoin(
       appConfig.previewsDir,
-      `.reel-remux/${image.id}/${version}.mp4`,
+      `${REEL_REMUX_DIRECTORY_NAME}/${image.id}/${version}.mp4`,
     ),
   };
 }

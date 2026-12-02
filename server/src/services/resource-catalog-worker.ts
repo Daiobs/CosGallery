@@ -1,10 +1,10 @@
-import { DatabaseSync } from 'node:sqlite';
 import { parentPort, workerData } from 'node:worker_threads';
 import { setTimeout } from 'node:timers/promises';
+import { openGuardedDatabase } from '../db/database-open-guard.js';
 import { ResourceCatalogReadModel } from './resource-catalog-read-model.js';
 
 // Never imports application database initialization, migrations, scanners or media services.
-const db = new DatabaseSync(String(workerData.databasePath));
+const db = openGuardedDatabase(String(workerData.databasePath), { mode: 'write' });
 db.exec('PRAGMA busy_timeout=5000');
 const model = new ResourceCatalogReadModel(db);
 let stopping = false;
