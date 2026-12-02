@@ -135,6 +135,149 @@ export function extractRequestErrorDetail(error: unknown, fallbackSummary: strin
   };
 }
 
+export type TranslateFn = (key: string, params?: Record<string, unknown>) => string;
+
+const GENERIC_HTTP_STATUS_MESSAGE_RE = /^Request failed with status \d+$/i;
+const DATABASE_UNAVAILABLE_CODES = new Set([
+  'DATABASE_UNAVAILABLE',
+  'DATABASE_FILE_MISSING',
+  'DATABASE_UNACCESSIBLE',
+  'DATABASE_FILE_EMPTY',
+  'DATABASE_UNSAFE_SYMLINK',
+  'DATABASE_CORRUPT'
+]);
+
+function isTimeoutOrAbortError(error: unknown): error is Error {
+  if (!(error instanceof Error) && !(typeof DOMException === 'function' && error instanceof DOMException)) {
+    return false;
+  }
+  const err = error as Error;
+  return (
+    err.name === 'TimeoutError' ||
+    err.name === 'AbortError' ||
+    /request timed out|timed?\s*out/i.test(err.message)
+  );
+}
+
+function isNetworkOfflineError(error: unknown): error is Error {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  if (
+    error instanceof TypeError &&
+    ((typeof navigator !== 'undefined' && navigator.onLine === false) ||
+      /fetch|network|load failed/i.test(error.message))
+  ) {
+    return true;
+  }
+  return /failed to fetch|networkerror|network request failed|load failed|err_network/i.test(error.message);
+}
+
+export function formatSystemApiError(
+  error: unknown,
+  t: TranslateFn,
+  fallbackSummary?: string
+): StructuredErrorInfo {
+  const effectiveFallback = fallbackSummary ?? t('settings.apiErrors.generic');
+
+  if (error instanceof RequestError) {
+    const base = extractRequestErrorDetail(error, effectiveFallback);
+    const payload = isRecord(error.payload) ? error.payload : null;
+    const payloadMessage =
+      payload && typeof payload.message === 'string' && payload.message.trim().length > 0
+        ? payload.message.trim()
+        : null;
+    const rawMessage = error.message.trim() || null;
+    const technicalDetail =
+      payloadMessage && rawMessage && payloadMessage !== rawMessage
+        ? `${payloadMessage} (${rawMessage})`
+        : (payloadMessage ?? rawMessage);
+
+    let localizedSummary: string | null = null;
+    if (base.code === 'SERVICE_SHUTTING_DOWN') {
+      localizedSummary = t('settings.apiErrors.serviceShuttingDown');
+    } else if (base.code === 'STORAGE_TOPOLOGY_INVALID') {
+      localizedSummary = t('settings.apiErrors.storageTopologyInvalid');
+    } else if (base.code && DATABASE_UNAVAILABLE_CODES.has(base.code)) {
+      localizedSummary = t('settings.apiErrors.databaseUnavailable');
+    } else if (base.code === 'AUTH_CONFIG_CORRUPT') {
+      localizedSummary = t('settings.apiErrors.authConfigCorrupt');
+    } else if (error.status === 403) {
+      localizedSummary = t('settings.apiErrors.http403');
+    } else if (error.status === 409) {
+      localizedSummary = t('settings.apiErrors.http409');
+    } else if (error.status === 429) {
+      localizedSummary = t('settings.apiErrors.http429');
+    } else if (error.status === 500) {
+      localizedSummary = t('settings.apiErrors.http500');
+    } else if (error.status === 503) {
+      localizedSummary = t('settings.apiErrors.http503');
+    }
+
+    if (localizedSummary) {
+      return {
+        ...base,
+        summary: localizedSummary,
+        detail: technicalDetail
+      };
+    }
+
+    const nonGenericMessage =
+      payloadMessage && !GENERIC_HTTP_STATUS_MESSAGE_RE.test(payloadMessage)
+        ? payloadMessage
+        : rawMessage && !GENERIC_HTTP_STATUS_MESSAGE_RE.test(rawMessage)
+          ? rawMessage
+          : null;
+
+    return {
+      ...base,
+      summary: nonGenericMessage ?? effectiveFallback,
+      detail: technicalDetail
+    };
+  }
+
+  if (isTimeoutOrAbortError(error)) {
+    const rawDetail = error.message.trim() || error.name;
+    return {
+      summary: t('settings.apiErrors.timeout'),
+      detail: rawDetail,
+      code: error.name === 'AbortError' ? 'ABORT_ERROR' : 'TIMEOUT_ERROR',
+      status: null,
+      requestId: null,
+      safetyGuard: null
+    };
+  }
+
+  if (isNetworkOfflineError(error)) {
+    const rawDetail = error.message.trim() || null;
+    return {
+      summary: t('settings.apiErrors.network'),
+      detail: rawDetail,
+      code: 'NETWORK_ERROR',
+      status: null,
+      requestId: null,
+      safetyGuard: null
+    };
+  }
+
+  return extractRequestErrorDetail(error, effectiveFallback);
+}
+
+export function formatDiagnosticBytes(bytes: number | null | undefined): string | null {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) {
+    return null;
+  }
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let value = bytes;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+  }
+  const decimals = unitIndex === 0 ? 0 : value >= 100 ? 0 : value >= 10 ? 1 : 2;
+  return `${value.toFixed(decimals)} ${units[unitIndex]}`;
+}
+
 export function getHealthIssueCodes(
   health: HealthResponseV1 | null,
   adminStats?: AppStats | null

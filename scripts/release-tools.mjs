@@ -236,26 +236,53 @@ export async function probeRuntime({ baseUrl, manifest }) {
       throw new Error('Invalid health response')
     }
   }
+  if (health.runtime !== undefined) {
+    if (
+      !health.runtime ||
+      typeof health.runtime !== 'object' ||
+      Array.isArray(health.runtime) ||
+      typeof health.runtime.nodeVersion !== 'string' ||
+      (health.runtime.buildNodeVersion !== null && typeof health.runtime.buildNodeVersion !== 'string') ||
+      typeof health.runtime.majorAligned !== 'boolean'
+    ) {
+      throw new Error('Invalid health response')
+    }
+  }
   const readinessOk = health.readiness === undefined ? true : health.readiness === 'ready'
   const authOk = health.authState === undefined ? true : health.authState !== 'corrupt'
   const databaseWritableOk = health.capabilities?.databaseWritable === undefined ? true : health.capabilities.databaseWritable === true
   const persistenceOk = health.storage.persistenceMode === undefined ? true : health.storage.persistenceMode === 'persistent'
   const drainingOk = health.capabilities?.draining === undefined ? true : health.capabilities.draining === false
+  const runtimeAlignedOk = health.runtime?.majorAligned === undefined ? true : health.runtime.majorAligned === true
+  const writable =
+    health.capabilities?.databaseWritable !== undefined
+      ? health.capabilities.databaseWritable
+      : !health.storage.usingInMemoryDatabase && health.storage.persistenceMode !== 'blocked'
   const serverBuild = identity(health.build, 'runtime server')
   const clientBuild = identity(client, 'runtime client')
   const paired = sameIdentity(serverBuild, clientBuild)
   const matchesManifest = manifest === undefined ? null : sameIdentity(serverBuild, manifest.build) && sameIdentity(clientBuild, manifest.build)
   return {
-    ok: health.ok && readinessOk && authOk && databaseWritableOk && persistenceOk && drainingOk && health.storage.available && !health.storage.usingInMemoryDatabase && paired && matchesManifest !== false,
+    ok: health.ok && readinessOk && authOk && databaseWritableOk && persistenceOk && drainingOk && runtimeAlignedOk && health.storage.available && !health.storage.usingInMemoryDatabase && paired && matchesManifest !== false,
     health: {
       ok: health.ok,
       storageAvailable: health.storage.available,
       usingInMemoryDatabase: health.storage.usingInMemoryDatabase,
+      writable,
       ...(health.contractVersion !== undefined ? { contractVersion: health.contractVersion } : {}),
       ...(health.readiness !== undefined ? { readiness: health.readiness } : {}),
       ...(health.authState !== undefined ? { authState: health.authState } : {}),
       ...(health.storage.persistenceMode !== undefined ? { persistenceMode: health.storage.persistenceMode } : {}),
-      ...(health.capabilities?.databaseWritable !== undefined ? { databaseWritable: health.capabilities.databaseWritable } : {})
+      ...(health.capabilities?.databaseWritable !== undefined ? { databaseWritable: health.capabilities.databaseWritable } : {}),
+      ...(health.runtime !== undefined
+        ? {
+            runtime: {
+              nodeVersion: health.runtime.nodeVersion,
+              buildNodeVersion: health.runtime.buildNodeVersion,
+              majorAligned: health.runtime.majorAligned
+            }
+          }
+        : {})
     },
     serverBuild,
     clientBuild,

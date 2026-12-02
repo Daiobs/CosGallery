@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
@@ -62,10 +63,186 @@ export interface StartupMigrationResult {
   usedInMemoryDatabase: boolean;
 }
 
+export const STARTUP_VALIDATION_STAMP_FILENAME = '.startup-validation-stamp.json';
+export const STARTUP_VALIDATION_STAMP_MAX_AGE_MS = 60_000;
+
+export interface StartupValidationStamp {
+  version: 1;
+  databasePath: string;
+  sizeBytes: number;
+  mtimeMs: number;
+  latestMigrationVersion: string;
+  validatedAtMs: number;
+  schemaSignature: string;
+}
+
 export interface StartupMigrationOptions {
   databasePath?: string;
   migrationsDirectory?: string;
   spawnSyncImpl?: typeof spawnSync;
+  allowRecentValidationStamp?: boolean;
+  writeValidationStamp?: boolean;
+  validationStampMaxAgeMs?: number;
+}
+
+let armedRecentValidationStampHandoff = false;
+
+export function armRecentValidationStampHandoff(): void {
+  armedRecentValidationStampHandoff = true;
+}
+
+export function resetRecentValidationStampHandoff(): void {
+  armedRecentValidationStampHandoff = false;
+}
+
+function consumeArmedRecentValidationStampHandoff(): boolean {
+  if (!armedRecentValidationStampHandoff) {
+    return false;
+  }
+  armedRecentValidationStampHandoff = false;
+  return true;
+}
+
+function canonicalizeDatabasePath(databasePath: string): string {
+  const resolved = path.resolve(databasePath);
+  try {
+    return path.normalize(fs.realpathSync.native(resolved));
+  } catch {
+    return path.normalize(resolved);
+  }
+}
+
+function foldDatabasePathForCompare(canonicalPath: string): string {
+  return process.platform === 'win32' ? canonicalPath.toLocaleLowerCase() : canonicalPath;
+}
+
+export function getStartupValidationStampPath(databasePath: string): string {
+  const canonicalPath = canonicalizeDatabasePath(databasePath);
+  return path.join(path.dirname(canonicalPath), STARTUP_VALIDATION_STAMP_FILENAME);
+}
+
+function computeSchemaSignature(database: DatabaseSync): string {
+  const rows = database
+    .prepare("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name")
+    .all() as Array<{ type: string; name: string; tbl_name: string; sql: string }>;
+  return createHash('sha256').update(JSON.stringify(rows)).digest('hex');
+}
+
+function hasNonEmptyWalSidecar(canonicalDatabasePath: string): boolean {
+  try {
+    const walStat = fs.lstatSync(`${canonicalDatabasePath}-wal`);
+    return walStat.isFile() && walStat.size > 0;
+  } catch {
+    return false;
+  }
+}
+
+function canReuseRecentValidationStamp(
+  databasePath: string,
+  database: DatabaseSync,
+  maxAgeMs: number
+): { reusable: boolean; stampPath: string } {
+  const canonicalPath = canonicalizeDatabasePath(databasePath);
+  const stampPath = path.join(path.dirname(canonicalPath), STARTUP_VALIDATION_STAMP_FILENAME);
+  try {
+    const stampStat = fs.lstatSync(stampPath);
+    if (!stampStat.isFile() || stampStat.isSymbolicLink() || stampStat.size > 64 * 1024) {
+      return { reusable: false, stampPath };
+    }
+    const parsed = JSON.parse(fs.readFileSync(stampPath, 'utf8')) as Partial<StartupValidationStamp>;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      parsed.version !== 1 ||
+      typeof parsed.databasePath !== 'string' ||
+      typeof parsed.sizeBytes !== 'number' ||
+      !Number.isFinite(parsed.sizeBytes) ||
+      typeof parsed.mtimeMs !== 'number' ||
+      !Number.isFinite(parsed.mtimeMs) ||
+      typeof parsed.latestMigrationVersion !== 'string' ||
+      parsed.latestMigrationVersion.length === 0 ||
+      typeof parsed.validatedAtMs !== 'number' ||
+      !Number.isFinite(parsed.validatedAtMs) ||
+      typeof parsed.schemaSignature !== 'string' ||
+      parsed.schemaSignature.length === 0
+    ) {
+      return { reusable: false, stampPath };
+    }
+
+    const ageMs = Date.now() - parsed.validatedAtMs;
+    if (ageMs < 0 || ageMs > maxAgeMs) {
+      return { reusable: false, stampPath };
+    }
+
+    if (
+      foldDatabasePathForCompare(canonicalizeDatabasePath(parsed.databasePath)) !==
+      foldDatabasePathForCompare(canonicalPath)
+    ) {
+      return { reusable: false, stampPath };
+    }
+
+    if (hasNonEmptyWalSidecar(canonicalPath)) {
+      return { reusable: false, stampPath };
+    }
+
+    const dbStat = fs.statSync(canonicalPath);
+    if (dbStat.size !== parsed.sizeBytes || dbStat.mtimeMs !== parsed.mtimeMs) {
+      return { reusable: false, stampPath };
+    }
+
+    const latestMigrationVersion = appliedMigrationVersions(database).at(-1) ?? '';
+    if (latestMigrationVersion !== parsed.latestMigrationVersion) {
+      return { reusable: false, stampPath };
+    }
+
+    if (computeSchemaSignature(database) !== parsed.schemaSignature) {
+      return { reusable: false, stampPath };
+    }
+
+    return { reusable: true, stampPath };
+  } catch {
+    return { reusable: false, stampPath };
+  }
+}
+
+function writeStartupValidationStampBestEffort(
+  databasePath: string,
+  latestMigrationVersion: string,
+  schemaSignature: string
+): void {
+  if (databasePath === ':memory:' || !latestMigrationVersion || !schemaSignature) {
+    return;
+  }
+
+  let tmpPath: string | null = null;
+  try {
+    const canonicalPath = canonicalizeDatabasePath(databasePath);
+    const dbStat = fs.statSync(canonicalPath);
+    const stampPath = path.join(path.dirname(canonicalPath), STARTUP_VALIDATION_STAMP_FILENAME);
+    const payload: StartupValidationStamp = {
+      version: 1,
+      databasePath: canonicalPath,
+      sizeBytes: dbStat.size,
+      mtimeMs: dbStat.mtimeMs,
+      latestMigrationVersion,
+      validatedAtMs: Date.now(),
+      schemaSignature
+    };
+    tmpPath = `${stampPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+    fs.writeFileSync(tmpPath, `${JSON.stringify(payload)}\n`, 'utf8');
+    fs.renameSync(tmpPath, stampPath);
+    tmpPath = null;
+  } catch {
+    // Best-effort handoff stamp: never break migrations if the stamp cannot be written.
+  } finally {
+    if (tmpPath) {
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // Ignore temp cleanup failure.
+      }
+    }
+  }
 }
 
 export function defaultMigrationsDirectory(): string {
@@ -145,13 +322,13 @@ function hasCompleteFolderSharesSchema(database: DatabaseSync): boolean {
   );
 }
 
-function repairIncorrectFolderSharesMigrationMarker(database: DatabaseSync, beforeMutation: () => void): void {
+function repairIncorrectFolderSharesMigrationMarker(database: DatabaseSync, beforeMutation: () => void): boolean {
   if (!migrationVersionExists(database, FOLDER_SHARES_MIGRATION_VERSION)) {
-    return;
+    return false;
   }
 
   if (hasCompleteFolderSharesSchema(database)) {
-    return;
+    return false;
   }
 
   const hasShareLinks = tableExists(database, 'folder_share_links');
@@ -162,7 +339,7 @@ function repairIncorrectFolderSharesMigrationMarker(database: DatabaseSync, befo
     beforeMutation();
     removeMigrationVersion(database, FOLDER_SHARES_MIGRATION_VERSION);
     log.info('Removed an incomplete migration 000004 marker so folder-sharing tables can be created');
-    return;
+    return true;
   }
 
   throw new Error(
@@ -170,9 +347,9 @@ function repairIncorrectFolderSharesMigrationMarker(database: DatabaseSync, befo
   );
 }
 
-function repairInterruptedPostsMigrationMarker(database: DatabaseSync, validateBeforeMigration: ((database: DatabaseSync) => void) | null, beforeMutation: () => void): void {
+function repairInterruptedPostsMigrationMarker(database: DatabaseSync, validateBeforeMigration: ((database: DatabaseSync) => void) | null, beforeMutation: () => void): boolean {
   if (!migrationVersionExists(database, POSTS_MIGRATION_VERSION)) {
-    return;
+    return false;
   }
 
   const hasCarouselOwner = tableHasColumn(database, 'folders', 'carousel_owner_folder_id');
@@ -196,7 +373,7 @@ function repairInterruptedPostsMigrationMarker(database: DatabaseSync, validateB
     // With no pending migration the final validation below is sufficient. Never
     // reuse a pre-migration result across a schema/data-changing migration.
     validateBeforeMigration?.(database);
-    return;
+    return false;
   }
 
   const stillUsesPreMigrationPostSchema =
@@ -254,22 +431,31 @@ function repairInterruptedPostsMigrationMarker(database: DatabaseSync, validateB
   }
 
   log.info('Reset an interrupted migration 000005 marker so the posts migration can resume');
+  return true;
 }
 
-function repairKnownIncompleteMigrationMarkers(databasePath: string, options: StartupMigrationOptions, validate: (database: DatabaseSync) => void, beforeMutation: () => void): string[] {
+function repairKnownIncompleteMigrationMarkers(
+  databasePath: string,
+  options: StartupMigrationOptions,
+  validate: (database: DatabaseSync) => void,
+  beforeMutation: () => void
+): { versions: string[]; repaired: boolean } {
   const database = new DatabaseSync(databasePath);
 
   try {
     if (!tableExists(database, 'schema_migrations')) {
-      return [];
+      return { versions: [], repaired: false };
     }
 
-    repairIncorrectFolderSharesMigrationMarker(database, beforeMutation);
+    const folderSharesRepaired = repairIncorrectFolderSharesMigrationMarker(database, beforeMutation);
     const versions = appliedMigrationVersions(database);
     const pending = fs.readdirSync(options.migrationsDirectory ?? defaultMigrationsDirectory())
       .some(name => { const version = /^(\d+)_.*\.sql$/.exec(name)?.[1]; return version !== undefined && !versions.includes(version); });
-    repairInterruptedPostsMigrationMarker(database, pending ? validate : null, beforeMutation);
-    return appliedMigrationVersions(database);
+    const postsRepaired = repairInterruptedPostsMigrationMarker(database, pending ? validate : null, beforeMutation);
+    return {
+      versions: appliedMigrationVersions(database),
+      repaired: folderSharesRepaired || postsRepaired
+    };
   } finally {
     database.close();
   }
@@ -358,7 +544,8 @@ export function runDbmateUp(databasePath: string, options: StartupMigrationOptio
     {
       cwd: repositoryRoot,
       env: process.env,
-      stdio: 'inherit'
+      stdio: 'inherit',
+      windowsHide: true
     }
   );
 
@@ -557,14 +744,17 @@ function assertNoRows(database: DatabaseSync, sql: string, message: string): voi
   }
 }
 
-export function validatePostsMigrationCompleteness(database: DatabaseSync): void {
+export function validatePostsMigrationCompleteness(
+  database: DatabaseSync,
+  options: { skipIntegrityCheck?: boolean } = {}
+): void {
   if (!migrationVersionExists(database, POSTS_MIGRATION_VERSION)) {
     return;
   }
 
   let stage = 'structure';
   let started = performance.now();
-  let completed = false;
+  let finalStatus: 'ok' | 'failed' | 'skipped_recent_stamp' = 'failed';
   const nextStage = (next: string) => {
     log.diagnostic('Startup database validation stage', { stage, durationMs: Number((performance.now() - started).toFixed(2)), status: 'ok' });
     stage = next; started = performance.now();
@@ -763,6 +953,10 @@ export function validatePostsMigrationCompleteness(database: DatabaseSync): void
     );
   }
   nextStage('integrity');
+  if (options.skipIntegrityCheck) {
+    finalStatus = 'skipped_recent_stamp';
+    return;
+  }
   const integrityRows = database.prepare('PRAGMA integrity_check').all() as Array<Record<string, unknown>>;
   const integrityMessages = integrityRows.flatMap((row) => Object.values(row).map(String));
   if (integrityMessages.length !== 1 || integrityMessages[0].toLowerCase() !== 'ok') {
@@ -770,9 +964,9 @@ export function validatePostsMigrationCompleteness(database: DatabaseSync): void
       `Migration 000005 integrity check failed: integrity_check returned ${integrityMessages.join('; ') || 'no result'}.`
     );
   }
-  completed = true;
+  finalStatus = 'ok';
   } finally {
-    log.diagnostic('Startup database validation stage', { stage, durationMs: Number((performance.now() - started).toFixed(2)), status: completed ? 'ok' : 'failed' });
+    log.diagnostic('Startup database validation stage', { stage, durationMs: Number((performance.now() - started).toFixed(2)), status: finalStatus });
   }
 }
 
@@ -814,18 +1008,24 @@ export function runStartupMigrations(options: StartupMigrationOptions = {}): Sta
     throw error;
   }
 
+  const allowRecentValidationStamp =
+    options.allowRecentValidationStamp !== undefined
+      ? options.allowRecentValidationStamp
+      : consumeArmedRecentValidationStampHandoff();
+
   let validationRuns = 0;
-  const validate = (database: DatabaseSync) => {
+  const validate = (database: DatabaseSync, validateOptions: { skipIntegrityCheck?: boolean } = {}) => {
     if (migrationVersionExists(database, POSTS_MIGRATION_VERSION)) validationRuns++;
-    validatePostsMigrationCompleteness(database);
+    validatePostsMigrationCompleteness(database, validateOptions);
   };
   const beforeMutation = migrationRecoveryProtection(databasePath);
   const baselineResult = preCheck.exists
     ? baselineExistingDatabase(databasePath, options, beforeMutation)
     : { baselineInserted: false, existingSchemaDetected: false };
-  const before = preCheck.exists
-    ? repairKnownIncompleteMigrationMarkers(databasePath, options, validate, beforeMutation)
-    : [];
+  const markerRepairResult = preCheck.exists
+    ? repairKnownIncompleteMigrationMarkers(databasePath, options, (db) => validate(db), beforeMutation)
+    : { versions: [], repaired: false };
+  const before = markerRepairResult.versions;
   const pending = fs.readdirSync(options.migrationsDirectory ?? defaultMigrationsDirectory())
     .some(name => { const version = /^(\d+)_.*\.sql$/.exec(name)?.[1]; return version !== undefined && !before.includes(version); });
   if (pending) beforeMutation();
@@ -836,6 +1036,8 @@ export function runStartupMigrations(options: StartupMigrationOptions = {}): Sta
     throw error;
   }
 
+  let stampLatestMigrationVersion = '';
+  let stampSchemaSignature = '';
   const database = openGuardedDatabase(databasePath, {
     mode: 'write',
     nodeEnv: appConfig.nodeEnv
@@ -843,15 +1045,51 @@ export function runStartupMigrations(options: StartupMigrationOptions = {}): Sta
   try {
     const applied = appliedMigrationVersions(database).filter(version => !before.includes(version));
     log.diagnostic('Startup migration phase', { status: 'ok', migrationsApplied: applied, migrationExecuted: applied.length > 0, durationMs: Number((performance.now() - migrationStarted).toFixed(2)) });
-    validate(database);
+
+    let skipIntegrityCheck = false;
+    let consumedStampPath: string | null = null;
+    if (
+      allowRecentValidationStamp &&
+      applied.length === 0 &&
+      !baselineResult.baselineInserted &&
+      !markerRepairResult.repaired &&
+      migrationVersionExists(database, POSTS_MIGRATION_VERSION)
+    ) {
+      const stampCheck = canReuseRecentValidationStamp(
+        databasePath,
+        database,
+        options.validationStampMaxAgeMs ?? STARTUP_VALIDATION_STAMP_MAX_AGE_MS
+      );
+      if (stampCheck.reusable) {
+        skipIntegrityCheck = true;
+        consumedStampPath = stampCheck.stampPath;
+      }
+    }
+
+    validate(database, { skipIntegrityCheck });
+    if (consumedStampPath) {
+      try {
+        fs.rmSync(consumedStampPath, { force: true });
+      } catch {
+        // Best-effort single-use consumption of startup validation handoff stamp.
+      }
+    }
     if (tableExists(database, 'archive_catalog_creators') && tableHasColumn(database, 'archive_catalog_creators', 'is_active')) {
       const marker = database.prepare('SELECT value FROM app_settings WHERE key=?').get('managed_creators.migration_000016') as { value: string } | undefined;
       if (!marker || JSON.parse(marker.value).completed !== true) beforeMutation();
     }
     completeManagedCreatorMigration(database, appConfig.galleryRoot);
+    if (options.writeValidationStamp && !skipIntegrityCheck) {
+      stampLatestMigrationVersion = appliedMigrationVersions(database).at(-1) ?? '';
+      stampSchemaSignature = computeSchemaSignature(database);
+    }
   } finally {
     log.diagnostic('Startup database validation summary', { validationRuns });
     database.close();
+  }
+
+  if (options.writeValidationStamp && stampLatestMigrationVersion && stampSchemaSignature) {
+    writeStartupValidationStampBestEffort(databasePath, stampLatestMigrationVersion, stampSchemaSignature);
   }
 
   if (!options.databasePath) {

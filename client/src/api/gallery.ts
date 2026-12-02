@@ -3,6 +3,7 @@ import type {
   AppLocaleSetting,
   AccentColor,
   AccentColorSetting,
+  AdminDiagnosticsResponse,
   AppStatus,
   AppStats,
   AuthMutationResult,
@@ -676,6 +677,10 @@ export function fetchStats() {
 
 export function fetchAdminStats() {
   return requestJson<AppStats>('/api/admin/stats');
+}
+
+export function fetchAdminDiagnostics() {
+  return requestJson<AdminDiagnosticsResponse>('/api/admin/diagnostics');
 }
 
 export function fetchScanProgress() {

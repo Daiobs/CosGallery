@@ -39,7 +39,7 @@ function fixture(t) {
   const records = { dependencies: path.join(root, 'dependencies.json'), recovery: path.join(root, 'recovery.json') }
   for (const file of Object.values(records)) writeJson(file, { synthetic: true, note: 'No production state' })
   const command = { argv: [process.execPath, '--version'], inputs: [], cwd: sourceRoot, expected: 'Synthetic successful exit; this is never executed by prepare' }
-  const profile = { schema: 'cosgallery-deployment-profile/v1', sourceRoot, candidateSha, baselineSha: candidateSha, manifest, serverDist, clientDist, records, runtime: { node: '24.21.0', pnpm: '10.28.0', platform: 'win32', arch: 'x64' }, regression: [structuredClone(command)], steps: deploymentStages.map(stage => ({ ...command, stage })), acceptance: { auth: 'enabled', checks: [{ method: 'GET', path: '/api/health', access: 'public', expectedStatus: 200 }, { method: 'GET', path: '/build-info.json', access: 'public', expectedStatus: 200 }, { method: 'GET', path: '/api/admin/status', access: 'admin', expectedStatus: 401 }] } }
+  const profile = { schema: 'cosgallery-deployment-profile/v1', sourceRoot, candidateSha, baselineSha: candidateSha, manifest, serverDist, clientDist, records, runtime: { node: '24.21.0', pnpm: '10.28.0', platform: 'win32', arch: 'x64' }, regression: [structuredClone(command)], steps: deploymentStages.map(stage => ({ ...command, stage })), acceptance: { auth: 'enabled', checks: [{ method: 'GET', path: '/api/health', access: 'public', expectedStatus: 200 }, { method: 'GET', path: '/build-info.json', access: 'public', expectedStatus: 200 }, { method: 'GET', path: '/api/admin/scan-progress', access: 'admin', expectedStatus: 401 }] } }
   const evidenceFile = path.join(root, 'evidence.json'), profileFile = path.join(root, 'profile.json')
   function evidence() {
     const plan = prepareDeployment({ profile, requireEvidence: false })
@@ -318,4 +318,61 @@ test('repository root comparison accepts Windows path aliases but still rejects 
   const rejected = prepareDeployment({ profile: f.profile, requireEvidence: false })
   assert.equal(rejected.ok, false)
   assert.ok(rejected.issues.some(issue => issue.field === 'candidateSha' && /repository root/.test(issue.message)))
+})
+
+test('pure maintenance and workflow edits preserve appBuildInputs equivalence while build-info script edits invalidate it', t => {
+  const f = fixture(t)
+  writeFileSync(path.join(f.profile.sourceRoot, 'package.json'), JSON.stringify({
+    name: 'foldergram',
+    version: '1.2.3',
+    scripts: { build: 'node scripts/write-build-info.mjs', lint: 'node scripts/check-governance.mjs' }
+  }))
+  mkdirSync(path.join(f.profile.sourceRoot, 'scripts'), { recursive: true })
+  writeFileSync(path.join(f.profile.sourceRoot, 'scripts/build-info.mjs'), 'export const v = 1')
+  writeFileSync(path.join(f.profile.sourceRoot, 'scripts/release-preflight.mjs'), 'export const helper = 1')
+  f.profile.candidateSha = f.commit()
+  f.profile.baselineSha = f.profile.candidateSha
+  const baseTree = f.git('rev-parse', 'HEAD^{tree}')
+  for (const dir of [f.profile.serverDist, f.profile.clientDist]) {
+    writeJson(path.join(dir, 'build-info.json'), { product: 'CosGallery', version: '1.2.3', commit: f.profile.candidateSha, tree: baseTree, dirty: false })
+  }
+  writeJson(f.profile.manifest, createManifest({ ...f.profile, declaredSourceSha: f.profile.candidateSha }))
+  f.evidence()
+  const before = f.prepare()
+  assert.equal(before.offlineReady, true)
+
+  // Pure maintenance/workflow/docs/lint-script changes MUST keep appBuildInputs & dependencyInputs equivalent.
+  mkdirSync(path.join(f.profile.sourceRoot, '.github/workflows'), { recursive: true })
+  writeFileSync(path.join(f.profile.sourceRoot, '.github/workflows/deploy-docs.yml'), 'node-version: 24')
+  writeFileSync(path.join(f.profile.sourceRoot, 'scripts/release-preflight.mjs'), 'export const helper = 2')
+  writeFileSync(path.join(f.profile.sourceRoot, 'SECURITY.md'), 'updated security policy')
+  writeFileSync(path.join(f.profile.sourceRoot, 'package.json'), JSON.stringify({
+    name: 'foldergram',
+    version: '1.2.3',
+    scripts: { build: 'node scripts/write-build-info.mjs', lint: 'node scripts/check-governance.mjs --strict' }
+  }))
+  f.profile.candidateSha = f.commit()
+  const manifest = JSON.parse(readFileSync(f.profile.manifest, 'utf8'))
+  manifest.declaredSourceSha = f.profile.candidateSha
+  writeJson(f.profile.manifest, manifest)
+
+  const afterMaintenance = f.prepare()
+  assert.equal(afterMaintenance.issues.some(issue => issue.field === 'buildEquivalence'), false)
+  assert.equal(afterMaintenance.context.candidate.appBuildInputs, before.context.candidate.appBuildInputs)
+  assert.equal(afterMaintenance.context.candidate.dependencyInputs, before.context.candidate.dependencyInputs)
+  assert.notEqual(afterMaintenance.context.candidate.maintenanceInputs, before.context.candidate.maintenanceInputs)
+  assert.equal(afterMaintenance.evidenceStatus.ci, 'missing-or-stale')
+  assert.equal(afterMaintenance.evidenceStatus.review, 'missing-or-stale')
+  assert.equal(afterMaintenance.evidenceStatus.regression, 'reusable')
+  assert.equal(afterMaintenance.evidenceStatus.dependencies, 'reusable')
+  assert.equal(afterMaintenance.evidenceStatus.recovery, 'reusable')
+
+  // Editing build-info script MUST invalidate appBuildInputs and fail buildEquivalence.
+  writeFileSync(path.join(f.profile.sourceRoot, 'scripts/build-info.mjs'), 'export const v = 2')
+  f.profile.candidateSha = f.commit()
+  manifest.declaredSourceSha = f.profile.candidateSha
+  writeJson(f.profile.manifest, manifest)
+  const afterBuildInfoEdit = prepareDeployment({ profile: f.profile, requireEvidence: false })
+  assert.equal(afterBuildInfoEdit.ok, false)
+  assert.ok(afterBuildInfoEdit.issues.some(issue => issue.field === 'buildEquivalence'))
 })

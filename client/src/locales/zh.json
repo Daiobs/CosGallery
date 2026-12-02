@@ -688,6 +688,81 @@
           "mutationsBlocked": "图库变更已拦截"
         }
       },
+      "diagnostics": {
+        "title": "运行态与存储诊断",
+        "description": "脱敏汇总数据库、目录后台任务、活跃操作、恢复点、各存储卷空间及运行版本配对状态。",
+        "expandButton": "展开诊断详情",
+        "collapseButton": "收起诊断详情",
+        "refreshButton": "刷新",
+        "refreshing": "刷新中...",
+        "loading": "正在加载运行态诊断...",
+        "empty": "尚未加载诊断信息，点击“刷新”获取实时快照。",
+        "staleNotice": "最近一次诊断刷新失败，下方显示的是上一次快照。",
+        "summaryBadges": {
+          "runtimeAligned": "Node 版本对齐",
+          "runtimeMismatch": "Node 主版本不一致",
+          "lowSpace": "{count} 个卷空间偏低",
+          "nonDailyRecovery": "{count} 个非每日恢复点",
+          "activeOps": "{count} 项进行中操作"
+        },
+        "runtime": {
+          "title": "运行时与构建配对",
+          "nodeVersion": "当前运行 Node",
+          "buildNodeVersion": "构建时 Node",
+          "alignment": "主版本一致性",
+          "aligned": "已对齐",
+          "mismatch": "主版本不一致（建议重新构建或统一解释器）",
+          "appBuild": "应用构建版本"
+        },
+        "catalog": {
+          "title": "数据库与目录后台 Worker",
+          "databaseSize": "数据库大小",
+          "workerState": "目录更新器状态",
+          "workerRunning": "运行中",
+          "workerStopping": "停止中",
+          "workerRestartScheduled": "等待重启",
+          "workerStopped": "空闲 / 未运行",
+          "publication": "目录发布版本号",
+          "creators": "目录博主状态",
+          "creatorsSummary": "共 {total} · 待更新 {pending} · 失败 {failed}"
+        },
+        "operations": {
+          "title": "活跃操作、待处理清理与回收站",
+          "scan": "图库扫描",
+          "scanRunning": "进行中",
+          "scanIdle": "空闲",
+          "localIngestJobs": "活跃本地入库任务",
+          "admissionBatches": "活跃网页收编批次",
+          "reviewSessions": "活跃审阅会话",
+          "pendingRemovals": "待完成移除操作",
+          "mediaTrash": "媒体回收站数量",
+          "workRemovalTrash": "作品回收站数量"
+        },
+        "recovery": {
+          "title": "应用恢复点摘要",
+          "autoStatus": "每日自动恢复点",
+          "autoEnabled": "已开启",
+          "autoDisabled": "未开启",
+          "counts": "恢复点数量",
+          "countsSummary": "共 {total} 个（每日 {daily} · 非每日 {nonDaily}）",
+          "latest": "最近创建",
+          "nonDailyReminder": "当前保留 {count} 个非每日恢复点（手动、迁移前或重建前），它们不会随每日策略自动清理，空间紧张时请按需人工复核。"
+        },
+        "volumes": {
+          "title": "存储卷剩余空间",
+          "lowSpaceBadge": "空间不足 (< 5 GiB)",
+          "available": "可用",
+          "unavailable": "不可用",
+          "spaceSummary": "可用 {free} / 总计 {total}",
+          "roles": {
+            "gallery": "图库卷",
+            "database": "数据库卷",
+            "thumbnails": "缩略图缓存卷",
+            "previews": "预览图缓存卷",
+            "backup": "恢复点备份卷"
+          }
+        }
+      },
       "lastScan": {
         "title": "上次扫描",
         "description": "应用记录的最近一次已完成运行。",
@@ -820,7 +895,23 @@
       "adminStatsLoadFallback": "无法获取管理员图库统计信息，部分配置项可能不是最新状态。",
       "healthLoadTitle": "系统健康检查失败",
       "healthLoadFallback": "无法获取系统健康状态，请检查服务是否在线。",
+      "diagnosticsLoadTitle": "运行态诊断加载失败",
+      "diagnosticsLoadFallback": "暂时无法获取运行态与存储诊断信息，请稍后重试。",
       "statusRefreshFallback": "状态刷新失败，部分页面数值可能未更新。"
+    },
+    "apiErrors": {
+      "generic": "请求未能完成，请稍后重试。",
+      "http403": "当前操作需要管理员权限。",
+      "http409": "当前操作与图库或任务状态冲突，请刷新核对后再试。",
+      "http429": "请求过于频繁或已有维护任务正在执行，请稍后再试。",
+      "http500": "服务端发生内部异常，请展开技术详情并结合请求标识排查。",
+      "http503": "服务暂时不可用或处于受保护降级状态，请稍后重试。",
+      "serviceShuttingDown": "服务正在安全排空并准备停服，请等待重启完成后再试。",
+      "storageTopologyInvalid": "存储目录拓扑校验未通过（例如存在符号链接或目录重叠），请先修正配置路径。",
+      "databaseUnavailable": "持久化 SQLite 数据库当前不可用或已阻断，请先检查存储访问后再试。",
+      "authConfigCorrupt": "认证配置损坏或不完整，系统已自动阻断操作，请修复后重试。",
+      "timeout": "请求超时，服务端未在规定时间内响应，请检查服务负载后重试。",
+      "network": "无法连接到服务端，请确认服务已启动且网络连接正常。"
     }
   },
   "galleryStatistics": {

@@ -21,6 +21,7 @@ import { createServer } from "node:http";
 import { appConfig } from "./config/env.js";
 import { createApp } from "./app.js";
 import { databaseManager } from "./db/database.js";
+import { armRecentValidationStampHandoff } from "./db/migration.js";
 import { collectionRepository } from "./db/repositories.js";
 import { registerLocalAdmissionWebDrainHook } from "./routes/local-admission-web-routes.js";
 import { log } from "./services/log-service.js";
@@ -77,6 +78,7 @@ function startCatalogUpdates(): void {
 }
 
 async function bootstrap(): Promise<void> {
+  armRecentValidationStampHandoff();
   await permanentDeletionService.recoverPendingDeletions();
   const app = createApp();
   const server = createServer(app);

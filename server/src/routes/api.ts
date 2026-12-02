@@ -60,14 +60,10 @@ import {
   LibraryRebuildBlockedError,
   scannerService
 } from '../services/scanner-service.js';
-import { assertStoragePersistentWritable, resolvePersistenceMode } from '../db/database-open-guard.js';
+import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
 import { storageService } from '../services/storage-service.js';
-import {
-  formatSanitizedLibraryIdentityReason,
-  isBlockingLibraryIdentityState,
-  libraryIdentityService,
-  type LibraryIdentityState
-} from '../services/library-identity-service.js';
+import { libraryIdentityService } from '../services/library-identity-service.js';
+import { evaluateSystemHealthSnapshot, getAdminDiagnostics } from '../services/admin-diagnostics-service.js';
 import { watcherService } from '../services/watcher-service.js';
 import { serveDerivativeForImage } from './lazy-derivatives.js';
 import { logRequestFailure, sendUnexpectedError } from '../middleware/http-errors.js';
@@ -706,65 +702,54 @@ router.use((request, response, next) => {
 });
 
 router.get('/health', (_request, response) => {
-  const storageState = storageService.getState();
-  const persistenceMode = resolvePersistenceMode(storageState);
-  const usingInMemoryDatabase = storageState.usingInMemoryDatabase;
-  const authState = authService.getAuthState();
-  const databaseWritable = persistenceMode === 'persistent' && !usingInMemoryDatabase;
-  const baseLibraryAvailable = storageState.libraryAvailable;
-
-  let libraryIdentityState: LibraryIdentityState;
-  if (!baseLibraryAvailable) {
-    libraryIdentityState =
-      storageState.galleryRootStatus === 'ok'
-        ? 'unverified'
-        : (storageState.galleryRootStatus ?? 'missing_root');
-  } else if (persistenceMode === 'blocked') {
-    libraryIdentityState = 'unverified';
-  } else {
-    libraryIdentityState = libraryIdentityService.preflight().state;
-  }
-
-  const identityBlocking = isBlockingLibraryIdentityState(libraryIdentityState);
-  const libraryAvailable = baseLibraryAvailable && !identityBlocking;
-  const draining = shutdownCoordinator.isDraining();
-  const libraryReadable = libraryAvailable && persistenceMode !== 'blocked' && authState !== 'corrupt';
-  const libraryMutationsAllowed = databaseWritable && libraryAvailable && authState !== 'corrupt' && !draining;
-  const readiness = draining
-    ? 'draining'
-    : (databaseWritable && libraryAvailable && authState !== 'corrupt' ? 'ready' : 'degraded');
-  const reason = persistenceMode === 'blocked'
-    ? 'Configured database is unavailable.'
-    : !baseLibraryAvailable
-      ? (storageState.galleryRootStatus === 'topology_invalid'
-          ? formatSanitizedLibraryIdentityReason('topology_invalid')
-          : 'Configured library storage is unavailable.')
-      : !libraryAvailable
-        ? (formatSanitizedLibraryIdentityReason(libraryIdentityState) ?? 'Configured library storage is unavailable.')
-        : usingInMemoryDatabase
-          ? 'Configured database is running in non-persistent memory mode.'
-          : null;
+  const snapshot = evaluateSystemHealthSnapshot();
 
   response.json({
     contractVersion: 1,
-    ok: readiness === 'ready',
+    ok: snapshot.readiness === 'ready',
     timestamp: new Date().toISOString(),
     build: buildInfo,
-    readiness,
-    authState,
+    runtime: snapshot.runtime,
+    readiness: snapshot.readiness,
+    authState: snapshot.authState,
     storage: {
-      available: libraryAvailable,
-      reason,
-      usingInMemoryDatabase,
-      persistenceMode,
-      libraryIdentityState
+      available: snapshot.libraryAvailable,
+      reason: snapshot.reason,
+      usingInMemoryDatabase: snapshot.usingInMemoryDatabase,
+      persistenceMode: snapshot.persistenceMode,
+      libraryIdentityState: snapshot.libraryIdentityState
     },
     capabilities: {
-      databaseWritable,
-      libraryReadable,
-      libraryMutationsAllowed,
-      draining
+      databaseWritable: snapshot.databaseWritable,
+      libraryReadable: snapshot.libraryReadable,
+      libraryMutationsAllowed: snapshot.libraryMutationsAllowed,
+      draining: snapshot.draining
     }
+  });
+});
+
+router.get('/ready', (_request, response) => {
+  const snapshot = evaluateSystemHealthSnapshot();
+  if (snapshot.readiness === 'ready') {
+    response.status(200).json({
+      ok: true,
+      readiness: 'ready',
+      persistenceMode: snapshot.persistenceMode,
+      libraryIdentityState: snapshot.libraryIdentityState,
+      authState: snapshot.authState,
+      writable: true
+    });
+    return;
+  }
+
+  response.status(503).json({
+    ok: false,
+    readiness: snapshot.readiness,
+    persistenceMode: snapshot.persistenceMode,
+    libraryIdentityState: snapshot.libraryIdentityState,
+    authState: snapshot.authState,
+    writable: false,
+    reason: snapshot.readyReason ?? 'Service is not ready.'
   });
 });
 
@@ -2492,6 +2477,14 @@ router.post('/admin/settings/carousels-migration-decision', requireCapability('c
 router.get('/admin/stats', requireCapability('canAccessSettings', 'Admin access is required.'), async (_request, response) => {
   try {
     response.json(await galleryService.getStatsAsync());
+  } catch (error) {
+    sendUnexpectedError(response, error);
+  }
+});
+
+router.get('/admin/diagnostics', requireCapability('canAccessSettings', 'Admin access is required.'), async (_request, response) => {
+  try {
+    response.json(await getAdminDiagnostics());
   } catch (error) {
     sendUnexpectedError(response, error);
   }

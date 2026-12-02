@@ -521,7 +521,7 @@
                 <div class="flex flex-col md:flex-row items-center gap-4 max-sm:items-stretch mt-3">
                   <p class="m-0 flex-1 text-muted">{{ viewerAccessDescription }}</p>
                   <button class="btn-primary min-w-[13rem]" type="button" :disabled="authStore.loading" @click="saveViewerAccess">
-                    {{ authStore.loading ? 'Saving...' : viewerAccessButtonLabel }}
+                    {{ authStore.loading ? t('common.saving') : viewerAccessButtonLabel }}
                   </button>
                 </div>
 
@@ -1707,6 +1707,308 @@
             </dl>
           </section>
 
+          <section class="card grid gap-[1rem] p-8" data-test="status-diagnostics-card">
+            <div class="flex items-start justify-between gap-4 max-sm:flex-col">
+              <div class="min-w-0">
+                <h2 class="m-0 text-[1.18rem]">{{ t('settings.status.diagnostics.title') }}</h2>
+                <p class="m-0 mt-[0.35rem] text-muted">{{ t('settings.status.diagnostics.description') }}</p>
+              </div>
+              <div class="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  class="inline-flex min-h-9 items-center justify-center rounded-[0.85rem] border border-border bg-surface-alt px-3.5 text-[0.84rem] font-semibold text-text cursor-pointer hover:bg-surface-hover disabled:opacity-60"
+                  type="button"
+                  :disabled="loadingDiagnostics"
+                  data-test="status-diagnostics-refresh"
+                  @click="refreshDiagnostics"
+                >
+                  {{ loadingDiagnostics ? t('settings.status.diagnostics.refreshing') : t('settings.status.diagnostics.refreshButton') }}
+                </button>
+                <button
+                  class="inline-flex min-h-9 items-center justify-center rounded-[0.85rem] border border-border bg-surface px-3.5 text-[0.84rem] font-semibold text-text cursor-pointer hover:bg-surface-hover"
+                  type="button"
+                  :aria-expanded="diagnosticsExpanded"
+                  data-test="status-diagnostics-toggle"
+                  @click="toggleDiagnosticsExpanded"
+                >
+                  {{ diagnosticsExpanded ? t('settings.status.diagnostics.collapseButton') : t('settings.status.diagnostics.expandButton') }}
+                </button>
+              </div>
+            </div>
+
+            <div v-if="diagnostics" class="flex flex-wrap gap-2 text-[0.76rem] font-semibold" data-test="status-diagnostics-summary-badges">
+              <span
+                class="inline-flex items-center rounded-full px-3 py-1 border"
+                :class="
+                  diagnostics.runtime.majorAligned
+                    ? 'border-border bg-surface-alt text-[var(--status-success-text)]'
+                    : 'border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger-strong)]'
+                "
+                data-test="diagnostics-badge-runtime"
+              >
+                {{
+                  diagnostics.runtime.majorAligned
+                    ? t('settings.status.diagnostics.summaryBadges.runtimeAligned')
+                    : t('settings.status.diagnostics.summaryBadges.runtimeMismatch')
+                }}
+              </span>
+              <span
+                v-if="diagnosticsLowSpaceCount > 0"
+                class="inline-flex items-center rounded-full px-3 py-1 border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-strong)]"
+                data-test="diagnostics-badge-low-space"
+              >
+                {{ t('settings.status.diagnostics.summaryBadges.lowSpace', { count: formatCount(diagnosticsLowSpaceCount) }) }}
+              </span>
+              <span
+                v-if="diagnostics.recoveryPoints.nonDailyCount > 0"
+                class="inline-flex items-center rounded-full px-3 py-1 border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-strong)]"
+                data-test="diagnostics-badge-nondaily"
+              >
+                {{ t('settings.status.diagnostics.summaryBadges.nonDailyRecovery', { count: formatCount(diagnostics.recoveryPoints.nonDailyCount) }) }}
+              </span>
+              <span
+                v-if="diagnosticsActiveOperationCount > 0"
+                class="inline-flex items-center rounded-full px-3 py-1 border border-border bg-surface-alt text-text"
+                data-test="diagnostics-badge-active-ops"
+              >
+                {{ t('settings.status.diagnostics.summaryBadges.activeOps', { count: formatCount(diagnosticsActiveOperationCount) }) }}
+              </span>
+            </div>
+
+            <TechnicalErrorNotice
+              v-if="diagnosticsError"
+              :error="diagnosticsError"
+              :title="t('settings.technicalError.diagnosticsLoadTitle')"
+              tone="warning"
+              test-id="settings-diagnostics-error"
+            >
+              <template #actions>
+                <button
+                  class="inline-flex min-h-8 items-center justify-center rounded-full border border-[var(--status-warning-border)] bg-surface px-3 text-[0.8rem] font-semibold text-[var(--status-warning-strong)] cursor-pointer hover:bg-surface-hover disabled:opacity-60"
+                  type="button"
+                  :disabled="loadingDiagnostics"
+                  data-test="retry-diagnostics-button"
+                  @click="refreshDiagnostics"
+                >
+                  {{ t('settings.technicalError.retryButton') }}
+                </button>
+              </template>
+            </TechnicalErrorNotice>
+
+            <p
+              v-if="diagnosticsError && diagnostics"
+              class="m-0 rounded-[0.85rem] border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-3.5 py-2 text-[0.82rem] text-[var(--status-warning-text)]"
+              data-test="status-diagnostics-stale"
+            >
+              {{ t('settings.status.diagnostics.staleNotice') }}
+            </p>
+
+            <div v-if="diagnosticsExpanded" class="grid gap-4" data-test="status-diagnostics-body">
+              <p v-if="loadingDiagnostics && !diagnostics" class="m-0 text-[0.88rem] text-muted">
+                {{ t('settings.status.diagnostics.loading') }}
+              </p>
+              <p v-else-if="!diagnostics" class="m-0 text-[0.88rem] text-muted">
+                {{ t('settings.status.diagnostics.empty') }}
+              </p>
+              <template v-else>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div class="rounded-[0.95rem] border border-border bg-surface-alt p-4 grid gap-2.5" data-test="diagnostics-runtime">
+                    <h3 class="m-0 text-[0.82rem] font-bold tracking-[0.06em] uppercase text-muted">
+                      {{ t('settings.status.diagnostics.runtime.title') }}
+                    </h3>
+                    <dl class="m-0 grid gap-1.5 text-[0.86rem]">
+                      <div class="flex items-center justify-between gap-2">
+                        <dt class="text-muted">{{ t('settings.status.diagnostics.runtime.nodeVersion') }}</dt>
+                        <dd class="m-0 font-mono font-semibold text-text">{{ diagnostics.runtime.nodeVersion }}</dd>
+                      </div>
+                      <div class="flex items-center justify-between gap-2">
+                        <dt class="text-muted">{{ t('settings.status.diagnostics.runtime.buildNodeVersion') }}</dt>
+                        <dd class="m-0 font-mono font-semibold text-text">{{ diagnostics.runtime.buildNodeVersion ?? t('settings.status.health.unavailable') }}</dd>
+                      </div>
+                      <div class="flex items-center justify-between gap-2">
+                        <dt class="text-muted">{{ t('settings.status.diagnostics.runtime.alignment') }}</dt>
+                        <dd
+                          class="m-0 font-semibold"
+                          :class="diagnostics.runtime.majorAligned ? 'text-[var(--status-success-text)]' : 'text-[var(--status-danger-text)]'"
+                        >
+                          {{
+                            diagnostics.runtime.majorAligned
+                              ? t('settings.status.diagnostics.runtime.aligned')
+                              : t('settings.status.diagnostics.runtime.mismatch')
+                          }}
+                        </dd>
+                      </div>
+                      <div class="flex items-center justify-between gap-2">
+                        <dt class="text-muted">{{ t('settings.status.diagnostics.runtime.appBuild') }}</dt>
+                        <dd class="m-0 font-mono text-text">{{ diagnosticsBuildLabel }}</dd>
+                      </div>
+                    </dl>
+                  </div>
+
+                  <div class="rounded-[0.95rem] border border-border bg-surface-alt p-4 grid gap-2.5" data-test="diagnostics-catalog">
+                    <h3 class="m-0 text-[0.82rem] font-bold tracking-[0.06em] uppercase text-muted">
+                      {{ t('settings.status.diagnostics.catalog.title') }}
+                    </h3>
+                    <dl class="m-0 grid gap-1.5 text-[0.86rem]">
+                      <div class="flex items-center justify-between gap-2">
+                        <dt class="text-muted">{{ t('settings.status.diagnostics.catalog.databaseSize') }}</dt>
+                        <dd class="m-0 font-mono font-semibold text-text">{{ diagnosticsDatabaseSizeLabel }}</dd>
+                      </div>
+                      <div class="flex items-center justify-between gap-2">
+                        <dt class="text-muted">{{ t('settings.status.diagnostics.catalog.workerState') }}</dt>
+                        <dd class="m-0 font-semibold text-text">{{ diagnosticsCatalogWorkerLabel }}</dd>
+                      </div>
+                      <div class="flex items-center justify-between gap-2">
+                        <dt class="text-muted">{{ t('settings.status.diagnostics.catalog.publication') }}</dt>
+                        <dd class="m-0 font-mono text-text">
+                          {{ diagnostics.catalog.publication !== null ? `#${formatCount(diagnostics.catalog.publication)}` : t('settings.status.health.unavailable') }}
+                        </dd>
+                      </div>
+                      <div class="flex items-center justify-between gap-2">
+                        <dt class="text-muted">{{ t('settings.status.diagnostics.catalog.creators') }}</dt>
+                        <dd class="m-0 text-text">
+                          {{
+                            t('settings.status.diagnostics.catalog.creatorsSummary', {
+                              total: formatCount(diagnostics.catalog.totalCreators),
+                              pending: formatCount(diagnostics.catalog.pendingCreators),
+                              failed: formatCount(diagnostics.catalog.failedCreators)
+                            })
+                          }}
+                        </dd>
+                      </div>
+                    </dl>
+                  </div>
+
+                  <div class="rounded-[0.95rem] border border-border bg-surface-alt p-4 grid gap-2.5" data-test="diagnostics-operations">
+                    <h3 class="m-0 text-[0.82rem] font-bold tracking-[0.06em] uppercase text-muted">
+                      {{ t('settings.status.diagnostics.operations.title') }}
+                    </h3>
+                    <dl class="m-0 grid gap-1.5 text-[0.86rem]">
+                      <div class="flex items-center justify-between gap-2">
+                        <dt class="text-muted">{{ t('settings.status.diagnostics.operations.scan') }}</dt>
+                        <dd class="m-0 font-semibold text-text">
+                          {{ diagnostics.operations.scanRunning ? t('settings.status.diagnostics.operations.scanRunning') : t('settings.status.diagnostics.operations.scanIdle') }}
+                        </dd>
+                      </div>
+                      <div class="flex items-center justify-between gap-2">
+                        <dt class="text-muted">{{ t('settings.status.diagnostics.operations.localIngestJobs') }}</dt>
+                        <dd class="m-0 font-mono text-text">{{ formatCount(diagnostics.operations.activeLocalIngestJobs) }}</dd>
+                      </div>
+                      <div class="flex items-center justify-between gap-2">
+                        <dt class="text-muted">{{ t('settings.status.diagnostics.operations.admissionBatches') }}</dt>
+                        <dd class="m-0 font-mono text-text">{{ formatCount(diagnostics.operations.activeLocalAdmissionBatches) }}</dd>
+                      </div>
+                      <div class="flex items-center justify-between gap-2">
+                        <dt class="text-muted">{{ t('settings.status.diagnostics.operations.reviewSessions') }}</dt>
+                        <dd class="m-0 font-mono text-text">{{ formatCount(diagnostics.operations.activeLocalReviewSessions) }}</dd>
+                      </div>
+                      <div class="flex items-center justify-between gap-2">
+                        <dt class="text-muted">{{ t('settings.status.diagnostics.operations.pendingRemovals') }}</dt>
+                        <dd
+                          class="m-0 font-mono font-semibold"
+                          :class="diagnostics.operations.pendingRemovalOperations > 0 ? 'text-[var(--status-warning-text)]' : 'text-text'"
+                        >
+                          {{ formatCount(diagnostics.operations.pendingRemovalOperations) }}
+                        </dd>
+                      </div>
+                      <div class="flex items-center justify-between gap-2">
+                        <dt class="text-muted">{{ t('settings.status.diagnostics.operations.mediaTrash') }}</dt>
+                        <dd class="m-0 font-mono text-text">{{ formatCount(diagnostics.operations.activeMediaTrashCount) }}</dd>
+                      </div>
+                      <div class="flex items-center justify-between gap-2">
+                        <dt class="text-muted">{{ t('settings.status.diagnostics.operations.workRemovalTrash') }}</dt>
+                        <dd class="m-0 font-mono text-text">{{ formatCount(diagnostics.operations.activeWorkRemovalTrashCount) }}</dd>
+                      </div>
+                    </dl>
+                  </div>
+
+                  <div class="rounded-[0.95rem] border border-border bg-surface-alt p-4 grid gap-2.5" data-test="diagnostics-recovery">
+                    <h3 class="m-0 text-[0.82rem] font-bold tracking-[0.06em] uppercase text-muted">
+                      {{ t('settings.status.diagnostics.recovery.title') }}
+                    </h3>
+                    <dl class="m-0 grid gap-1.5 text-[0.86rem]">
+                      <div class="flex items-center justify-between gap-2">
+                        <dt class="text-muted">{{ t('settings.status.diagnostics.recovery.autoStatus') }}</dt>
+                        <dd class="m-0 font-semibold text-text">
+                          {{
+                            diagnostics.recoveryPoints.autoEnabled
+                              ? t('settings.status.diagnostics.recovery.autoEnabled')
+                              : t('settings.status.diagnostics.recovery.autoDisabled')
+                          }}
+                        </dd>
+                      </div>
+                      <div class="flex items-center justify-between gap-2">
+                        <dt class="text-muted">{{ t('settings.status.diagnostics.recovery.counts') }}</dt>
+                        <dd class="m-0 text-text">
+                          {{
+                            t('settings.status.diagnostics.recovery.countsSummary', {
+                              total: formatCount(diagnostics.recoveryPoints.totalCount),
+                              daily: formatCount(diagnostics.recoveryPoints.dailyCount),
+                              nonDaily: formatCount(diagnostics.recoveryPoints.nonDailyCount)
+                            })
+                          }}
+                        </dd>
+                      </div>
+                      <div class="flex items-center justify-between gap-2">
+                        <dt class="text-muted">{{ t('settings.status.diagnostics.recovery.latest') }}</dt>
+                        <dd class="m-0 text-text">{{ formatDateTime(diagnostics.recoveryPoints.latestCreatedAt) }}</dd>
+                      </div>
+                    </dl>
+                    <p
+                      v-if="diagnostics.recoveryPoints.nonDailyCount > 0"
+                      class="m-0 rounded-[0.75rem] border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-3 py-2 text-[0.8rem] text-[var(--status-warning-text)]"
+                      data-test="diagnostics-nondaily-reminder"
+                    >
+                      {{ t('settings.status.diagnostics.recovery.nonDailyReminder', { count: formatCount(diagnostics.recoveryPoints.nonDailyCount) }) }}
+                    </p>
+                  </div>
+                </div>
+
+                <div class="rounded-[0.95rem] border border-border bg-surface-alt p-4 grid gap-2.5" data-test="diagnostics-volumes">
+                  <h3 class="m-0 text-[0.82rem] font-bold tracking-[0.06em] uppercase text-muted">
+                    {{ t('settings.status.diagnostics.volumes.title') }}
+                  </h3>
+                  <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                    <div
+                      v-for="volume in diagnostics.volumes"
+                      :key="volume.role"
+                      class="rounded-[0.8rem] border px-3.5 py-2.5 grid gap-1 bg-surface"
+                      :class="
+                        volume.lowSpaceWarning
+                          ? 'border-[var(--status-warning-border)]'
+                          : !volume.available
+                            ? 'border-[var(--status-danger-border)]'
+                            : 'border-border'
+                      "
+                      :data-test="`diagnostics-volume-${volume.role}`"
+                    >
+                      <div class="flex items-center justify-between gap-2">
+                        <span class="text-[0.84rem] font-semibold text-text">
+                          {{ t(`settings.status.diagnostics.volumes.roles.${volume.role}`) }}
+                        </span>
+                        <span
+                          v-if="volume.lowSpaceWarning"
+                          class="inline-flex items-center rounded-full px-2 py-0.5 text-[0.7rem] font-bold bg-[var(--status-warning-bg)] text-[var(--status-warning-strong)] border border-[var(--status-warning-border)]"
+                          data-test="diagnostics-volume-low-space"
+                        >
+                          {{ t('settings.status.diagnostics.volumes.lowSpaceBadge') }}
+                        </span>
+                        <span
+                          v-else-if="!volume.available"
+                          class="inline-flex items-center rounded-full px-2 py-0.5 text-[0.7rem] font-bold bg-[var(--status-danger-bg)] text-[var(--status-danger-strong)] border border-[var(--status-danger-border)]"
+                        >
+                          {{ t('settings.status.diagnostics.volumes.unavailable') }}
+                        </span>
+                      </div>
+                      <span class="text-[0.8rem] font-mono text-muted">
+                        {{ formatVolumeSpaceLabel(volume) }}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </template>
+            </div>
+          </section>
+
           <section class="card grid gap-[1.15rem] p-8">
             <div class="flex items-start justify-between gap-4">
               <div>
@@ -1780,6 +2082,7 @@ import ApplicationRecoveryPanel from '../components/ApplicationRecoveryPanel.vue
 import CompanionGrantPanel from '../components/CompanionGrantPanel.vue';
 import TechnicalErrorNotice from '../components/TechnicalErrorNotice.vue';
 import {
+  fetchAdminDiagnostics,
   fetchAdminScanProgress,
   fetchAdminStats,
   fetchHealth,
@@ -1809,7 +2112,9 @@ import { useViewerStore } from '../stores/viewer';
 import {
   ACCENT_COLORS,
   type AccentColor,
+  type AdminDiagnosticsResponse,
   type AppStats,
+  type DiagnosticVolumeInfo,
   type FeedMode,
   type FolderImageOrder,
   type HealthResponseV1,
@@ -1822,6 +2127,8 @@ import {
 import { readSidebarInteraction, saveSidebarPreference, SIDEBAR_INTERACTION_KEY, SIDEBAR_PREFERENCE_EVENT } from '../utils/sidebar-preferences';
 import {
   extractRequestErrorDetail,
+  formatDiagnosticBytes,
+  formatSystemApiError,
   getHealthIssueCodes,
   isBlockingIdentityState,
   isHealthDegraded,
@@ -1858,9 +2165,14 @@ const loadingAdminStats = ref(false);
 const refreshingHealthAndStatus = ref(false);
 const healthError = ref<StructuredErrorInfo | null>(null);
 const adminStatsError = ref<StructuredErrorInfo | null>(null);
+const diagnostics = ref<AdminDiagnosticsResponse | null>(null);
+const loadingDiagnostics = ref(false);
+const diagnosticsError = ref<StructuredErrorInfo | null>(null);
+const diagnosticsExpanded = ref(false);
 const safetyDigestNowMs = ref(Date.now());
 let healthRequestGeneration = 0;
 let adminStatsRequestGeneration = 0;
+let diagnosticsRequestGeneration = 0;
 let warmScanAbortToken = 0;
 const authFeedback = ref<{ tone: 'success' | 'error'; message: string } | null>(null);
 const viewerFeedback = ref<{ tone: 'success' | 'error'; message: string } | null>(null);
@@ -2265,6 +2577,59 @@ const healthBuildLabel = computed(() => {
   if (build.dirty) parts.push('dirty');
   return parts.length > 0 ? parts.join(' · ') : t('settings.status.health.unavailable');
 });
+const diagnosticsBuildLabel = computed(() => {
+  const runtime = diagnostics.value?.runtime;
+  if (!runtime) {
+    return t('settings.status.health.unavailable');
+  }
+  const parts: string[] = [];
+  if (runtime.appVersion) {
+    parts.push(/^\d/.test(runtime.appVersion) ? `v${runtime.appVersion}` : runtime.appVersion);
+  }
+  if (runtime.commit) parts.push(runtime.commit.slice(0, 7));
+  if (runtime.dirty) parts.push('dirty');
+  return parts.length > 0 ? parts.join(' · ') : t('settings.status.health.unavailable');
+});
+const diagnosticsDatabaseSizeLabel = computed(() => {
+  const formatted = formatDiagnosticBytes(diagnostics.value?.persistence.databaseSizeBytes ?? null);
+  return formatted ?? t('settings.status.health.unavailable');
+});
+const diagnosticsCatalogWorkerLabel = computed(() => {
+  const catalog = diagnostics.value?.catalog;
+  if (!catalog) {
+    return t('settings.status.health.unavailable');
+  }
+  if (catalog.updaterRunning) return t('settings.status.diagnostics.catalog.workerRunning');
+  if (catalog.updaterStopping) return t('settings.status.diagnostics.catalog.workerStopping');
+  if (catalog.restartScheduled) return t('settings.status.diagnostics.catalog.workerRestartScheduled');
+  return t('settings.status.diagnostics.catalog.workerStopped');
+});
+const diagnosticsLowSpaceCount = computed(() =>
+  (diagnostics.value?.volumes ?? []).filter((volume) => volume.lowSpaceWarning).length
+);
+const diagnosticsActiveOperationCount = computed(() => {
+  const ops = diagnostics.value?.operations;
+  if (!ops) return 0;
+  return (
+    (ops.scanRunning ? 1 : 0) +
+    ops.activeLocalIngestJobs +
+    ops.activeLocalAdmissionBatches +
+    ops.activeLocalReviewSessions +
+    ops.pendingRemovalOperations
+  );
+});
+
+function formatVolumeSpaceLabel(volume: DiagnosticVolumeInfo): string {
+  if (!volume.available) {
+    return t('settings.status.diagnostics.volumes.unavailable');
+  }
+  const free = formatDiagnosticBytes(volume.freeBytes);
+  const total = formatDiagnosticBytes(volume.totalBytes);
+  if (free && total) {
+    return t('settings.status.diagnostics.volumes.spaceSummary', { free, total });
+  }
+  return t('settings.status.diagnostics.volumes.available');
+}
 const scanSafetyGuardReasonSummary = computed(() => {
   if (!scanSafetyGuard.value) {
     return '';
@@ -3158,7 +3523,7 @@ async function enableAccessProtection() {
     enablePasswordConfirmation.value = '';
     setAuthSuccess(t('settings.access.enable.success'));
   } catch (error) {
-    setAuthError(error instanceof Error ? error.message : t('settings.access.enable.error'));
+    setAuthError(formatSystemApiError(error, t, t('settings.access.enable.error')).summary);
   }
 }
 
@@ -3186,7 +3551,7 @@ async function changeAccessPassword() {
     showChangePasswordForm.value = false;
     setAuthSuccess(t('settings.access.change.success'));
   } catch (error) {
-    setAuthError(error instanceof Error ? error.message : t('settings.access.change.error'));
+    setAuthError(formatSystemApiError(error, t, t('settings.access.change.error')).summary);
   }
 }
 
@@ -3213,7 +3578,7 @@ async function disableAccessProtection() {
     viewerPasswordConfirmation.value = '';
     setAuthSuccess(t('settings.access.danger.success'));
   } catch (error) {
-    setAuthError(error instanceof Error ? error.message : t('settings.access.danger.error'));
+    setAuthError(formatSystemApiError(error, t, t('settings.access.danger.error')).summary);
   }
 }
 
@@ -3248,7 +3613,7 @@ async function saveViewerAccess() {
         : t('settings.access.viewer.success.off')
     );
   } catch (error) {
-    setViewerError(error instanceof Error ? error.message : t('settings.access.viewer.error'));
+    setViewerError(formatSystemApiError(error, t, t('settings.access.viewer.error')).summary);
   }
 }
 
@@ -3262,7 +3627,7 @@ async function signOut() {
   try {
     await authStore.logout();
   } catch (error) {
-    setAuthError(error instanceof Error ? error.message : t('settings.access.danger.signOutError'));
+    setAuthError(formatSystemApiError(error, t, t('settings.access.danger.signOutError')).summary);
   }
 }
 
@@ -3545,10 +3910,10 @@ async function saveGeneralSettings() {
     try {
       await appStore.fetchStats({ background: true, lightweight: true });
       if (appStore.error) {
-        adminStatsError.value = extractRequestErrorDetail(new Error(appStore.error), t('settings.technicalError.statusRefreshFallback'));
+        adminStatsError.value = formatSystemApiError(new Error(appStore.error), t, t('settings.technicalError.statusRefreshFallback'));
       }
     } catch (refreshError) {
-      adminStatsError.value = extractRequestErrorDetail(refreshError, t('settings.technicalError.statusRefreshFallback'));
+      adminStatsError.value = formatSystemApiError(refreshError, t, t('settings.technicalError.statusRefreshFallback'));
     }
     if (shouldSaveStories || shouldSaveCarousels || shouldSaveExcludedFolders) {
       scanSafetyGuard.value = null;
@@ -3556,7 +3921,7 @@ async function saveGeneralSettings() {
       await refreshAdminStats();
     }
 
-    const message = error instanceof Error ? error.message : t('settings.general.errors.update');
+    const message = formatSystemApiError(error, t, t('settings.general.errors.update')).summary;
 
     if (savedParts.length > 0) {
       setGeneralSettingsFeedback(
@@ -3651,7 +4016,7 @@ async function refreshAdminStats() {
     await loadAdminStats(generation);
   } catch (error) {
     if (generation === adminStatsRequestGeneration) {
-      adminStatsError.value = extractRequestErrorDetail(error, t('settings.technicalError.adminStatsLoadFallback'));
+      adminStatsError.value = formatSystemApiError(error, t, t('settings.technicalError.adminStatsLoadFallback'));
     }
   } finally {
     if (generation === adminStatsRequestGeneration) {
@@ -3671,7 +4036,7 @@ async function refreshHealth() {
     }
   } catch (error) {
     if (generation === healthRequestGeneration) {
-      healthError.value = extractRequestErrorDetail(error, t('settings.technicalError.healthLoadFallback'));
+      healthError.value = formatSystemApiError(error, t, t('settings.technicalError.healthLoadFallback'));
     }
   } finally {
     if (generation === healthRequestGeneration) {
@@ -3680,14 +4045,50 @@ async function refreshHealth() {
   }
 }
 
+async function refreshDiagnostics() {
+  if (typeof fetchAdminDiagnostics !== 'function') {
+    return;
+  }
+  const generation = ++diagnosticsRequestGeneration;
+  loadingDiagnostics.value = true;
+  try {
+    const nextDiagnostics = await fetchAdminDiagnostics();
+    if (generation === diagnosticsRequestGeneration) {
+      if (nextDiagnostics && typeof nextDiagnostics === 'object' && 'runtime' in nextDiagnostics) {
+        diagnostics.value = nextDiagnostics;
+        diagnosticsError.value = null;
+      }
+    }
+  } catch (error) {
+    if (generation === diagnosticsRequestGeneration) {
+      diagnosticsError.value = formatSystemApiError(error, t, t('settings.technicalError.diagnosticsLoadFallback'));
+    }
+  } finally {
+    if (generation === diagnosticsRequestGeneration) {
+      loadingDiagnostics.value = false;
+    }
+  }
+}
+
+function toggleDiagnosticsExpanded() {
+  diagnosticsExpanded.value = !diagnosticsExpanded.value;
+  if (diagnosticsExpanded.value && !diagnostics.value && !loadingDiagnostics.value) {
+    void refreshDiagnostics();
+  }
+}
+
 async function refreshHealthAndStatus() {
   refreshingHealthAndStatus.value = true;
   try {
-    await Promise.all([
+    const tasks: Array<Promise<unknown>> = [
       refreshHealth(),
       appStore.fetchStats({ background: true, lightweight: true }),
       refreshAdminStats()
-    ]);
+    ];
+    if (currentCategory.value === 'status') {
+      tasks.push(refreshDiagnostics());
+    }
+    await Promise.all(tasks);
   } finally {
     refreshingHealthAndStatus.value = false;
   }
@@ -3759,7 +4160,7 @@ async function runManualScan(confirmMissingDigest?: string) {
     await Promise.all([foldersStore.fetchFolders(true), feedStore.loadInitial(true)]);
   } catch (error) {
     stopWarmScanStatus();
-    const info = extractRequestErrorDetail(error, t('settings.library.errors.startScan'));
+    const info = formatSystemApiError(error, t, t('settings.library.errors.startScan'));
     scanErrorInfo.value = info;
     safetyDigestNowMs.value = Date.now();
     scanSafetyGuard.value = info.safetyGuard?.blocked ? info.safetyGuard : null;
@@ -3812,7 +4213,7 @@ async function runLibraryRebuild() {
     ]);
   } catch (error) {
     stopWarmScanStatus();
-    rebuildErrorInfo.value = extractRequestErrorDetail(error, t('settings.library.errors.rebuild'));
+    rebuildErrorInfo.value = formatSystemApiError(error, t, t('settings.library.errors.rebuild'));
     await appStore.fetchStats({ background: true, lightweight: true });
     await Promise.all([refreshAdminStats(), refreshHealth()]);
   } finally {
@@ -3846,7 +4247,7 @@ async function runThumbnailRebuild() {
     ]);
   } catch (error) {
     stopWarmScanStatus();
-    thumbnailRebuildErrorInfo.value = extractRequestErrorDetail(error, t('settings.library.errors.regenerate'));
+    thumbnailRebuildErrorInfo.value = formatSystemApiError(error, t, t('settings.library.errors.regenerate'));
     await appStore.fetchStats({ background: true, lightweight: true });
     await Promise.all([refreshAdminStats(), refreshHealth()]);
   } finally {
@@ -3907,9 +4308,16 @@ onBeforeUnmount(() => {
   stopWarmScanStatus();
   healthRequestGeneration += 1;
   adminStatsRequestGeneration += 1;
+  diagnosticsRequestGeneration += 1;
   window.removeEventListener('message', handleArchiveTaskSyncResult);
   window.removeEventListener(SIDEBAR_PREFERENCE_EVENT, handleSidebarPreferenceChange);
   window.removeEventListener('storage', handleSidebarPreferenceStorage);
+});
+
+watch(currentCategory, (category) => {
+  if (category === 'status' && !diagnostics.value && !loadingDiagnostics.value) {
+    void refreshDiagnostics();
+  }
 });
 
 watch(

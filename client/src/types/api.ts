@@ -1097,11 +1097,18 @@ export interface HealthBuildInfo {
   node?: string | null;
 }
 
+export interface HealthRuntimeInfo {
+  nodeVersion: string;
+  buildNodeVersion: string | null;
+  majorAligned: boolean;
+}
+
 export interface HealthResponseV1 {
   contractVersion: 1;
   ok: boolean;
   timestamp: string;
   build?: HealthBuildInfo;
+  runtime?: HealthRuntimeInfo;
   readiness: HealthReadiness;
   authState: AuthHealthState;
   storage: {
@@ -1117,6 +1124,77 @@ export interface HealthResponseV1 {
     libraryMutationsAllowed: boolean;
     draining: boolean;
   };
+}
+
+export type DiagnosticVolumeRole = 'gallery' | 'database' | 'thumbnails' | 'previews' | 'backup';
+
+export interface DiagnosticVolumeInfo {
+  role: DiagnosticVolumeRole;
+  available: boolean;
+  freeBytes: number | null;
+  totalBytes: number | null;
+  lowSpaceWarning: boolean;
+}
+
+export interface AdminDiagnosticsResponse {
+  generatedAt: string;
+  readiness: HealthReadiness;
+  draining: boolean;
+  persistence: {
+    mode: PersistenceMode;
+    writable: boolean;
+    usingInMemoryDatabase: boolean;
+    errorCode: string | null;
+    databaseSizeBytes: number | null;
+  };
+  library: {
+    available: boolean;
+    identityState: LibraryIdentityState;
+    rebuildRequired: boolean;
+    topologyValid: boolean;
+    topologyIssueCount: number;
+    sanitizedReason: string | null;
+  };
+  auth: {
+    state: AuthHealthState;
+    enabled: boolean;
+    corrupt: boolean;
+  };
+  runtime: HealthRuntimeInfo & {
+    appVersion: string;
+    commit: string | null;
+    dirty: boolean | null;
+    builtAt: string | null;
+  };
+  catalog: {
+    updaterRunning: boolean;
+    updaterStopping: boolean;
+    restartScheduled: boolean;
+    publication: number | null;
+    totalCreators: number;
+    pendingCreators: number;
+    failedCreators: number;
+    latestGeneratedAt: string | null;
+    lastPublishedAt: string | null;
+    lastFailureAt: string | null;
+  };
+  operations: {
+    scanRunning: boolean;
+    activeLocalIngestJobs: number;
+    activeLocalAdmissionBatches: number;
+    activeLocalReviewSessions: number;
+    pendingRemovalOperations: number;
+    activeMediaTrashCount: number;
+    activeWorkRemovalTrashCount: number;
+  };
+  recoveryPoints: {
+    autoEnabled: boolean;
+    totalCount: number;
+    dailyCount: number;
+    nonDailyCount: number;
+    latestCreatedAt: string | null;
+  };
+  volumes: DiagnosticVolumeInfo[];
 }
 
 export type ScanSafetyGuardReasonCode =

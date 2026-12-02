@@ -73,7 +73,7 @@
     "checks": [
       { "method": "GET", "path": "/api/health", "access": "public", "expectedStatus": 200 },
       { "method": "GET", "path": "/build-info.json", "access": "public", "expectedStatus": 200 },
-      { "method": "GET", "path": "/api/admin/status", "access": "admin", "expectedStatus": 401 }
+      { "method": "GET", "path": "/api/admin/scan-progress", "access": "admin", "expectedStatus": 401 }
     ]
   }
 }
