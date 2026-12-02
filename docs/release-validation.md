@@ -42,7 +42,7 @@ node scripts/release-tools.mjs install --manifest $manifest --server-dist $serve
 node scripts/release-tools.mjs runtime --base-url 'http://127.0.0.1:<授权端口>' --manifest $manifest
 ```
 
-该命令只 GET `/api/health` 和 `/build-info.json`，分别读取服务端运行身份和正在提供的客户端身份，并可与提供的清单比对。只允许 `127.0.0.1`、`localhost` 或 `[::1]`，拒绝凭据、路径、重定向、非本机主机及不明确的端口；每个请求有 5 秒超时和 64 KiB 响应上限。结果仅包含健康、存储可用状态、内存数据库标志和身份比对，不输出其他响应内容。端点成功不代表数据库全量完整、受影响交互已验收或源码已等价，也不授予启停服务的权限。
+该命令只 GET `/api/health` 和 `/build-info.json`，分别读取服务端运行身份和正在提供的客户端身份，并可与提供的清单比对。只允许 `127.0.0.1`、`localhost` 或 `[::1]`，拒绝凭据、路径、重定向、非本机主机及不明确的端口；每个请求有 5 秒超时和 64 KiB 响应上限。结果仅包含健康、就绪状态（`readiness`）、持久化模式（`persistenceMode`）、可写标志（`writable`）、运行时与构建 Node 主版本对齐状态（`runtime.majorAligned`）、存储可用状态、内存数据库标志和身份比对，不输出其他响应内容（向后兼容旧版不含扩展字段的 `/api/health` 响应）。监控或进程探针也可匿名轮询零磁盘写入的 `GET /api/ready`（就绪返回 200，降级或正在排空返回 503）。端点成功不代表数据库全量完整、受影响交互已验收或源码已等价，也不授予启停服务的权限。
 
 ## 一次准备完整输入
 
@@ -66,7 +66,7 @@ node scripts/release-tools.mjs runtime --base-url 'http://127.0.0.1:<授权端�
 
 依赖记录应说明锁文件、运行时、配套 CLI / 原生模块、已准备的依赖目录及相应验证结果。恢复记录应说明旧代码、依赖、配置的恢复方式以及**当前数据保护政策**；回退代码不意味着可以用旧数据库覆盖后续业务数据。工具只绑定这两份记录的哈希，不扫描依赖或恢复目录，也不会因为 JSON 文件存在就证明依赖可用、恢复有效。六类证据中的依赖、兼容与恢复审查负责确认其内容适用。
 
-匿名验收至少包含 `/api/health` 与 `/build-info.json`，两者为 `public`、预期 200。认证开启时，列出的 `admin` 路径预期为 401；这表示匿名访问边界正确，不能记为管理员功能验收。这里只声明预期，不验证路由是否存在或 GET 是否有派生写入；须选用已确认适合本次只读验收的路径。既有 `runtime` 命令仍只访问健康和构建身份两条路径。
+匿名验收至少包含 `/api/health` 与 `/build-info.json`，两者为 `public`、预期 200。认证开启时，列出的 `admin` 路径（例如真实轻量的 `/api/admin/scan-progress`）预期为 401；这表示匿名访问边界正确，不能记为管理员功能验收。这里只声明预期，不验证路由是否存在或 GET 是否有派生写入；须选用已确认适合本次只读验收的真实路径。既有 `runtime` 命令仍只访问健康和构建身份两条路径。
 
 完整六步骤 profile 用于提前审查切换方案，**不扩大当前授权**。仅获准离线安装并保持关闭时，到离线安装核对完成即停止；不能因为 profile 有 `start` / `health` 就执行它们，也无需为获得完整计时状态补做未授权阶段。准备期间仍可保留已关闭或由用户管理的服务状态。
 
@@ -99,7 +99,7 @@ $plan.evidenceTemplate | ConvertTo-Json -Depth 100 | Out-File -Encoding utf8 -No
 | `dependencies` | 构建与依赖输入、锁文件、运行时及依赖记录哈希 |
 | `recovery` | 基线、目标构建与依赖输入、运行时及恢复记录哈希；coverage 必须覆盖 `code`、`dependencies`、`configuration`、`data-policy` |
 
-工具分别绑定构建输入与依赖输入，并单列锁文件和迁移摘要。构建输入排除 `docs/`、根 Markdown 和许可证文本；依赖输入更保守，仅排除 Markdown 和许可证文本，因此 `docs/package.json`、文档构建配置等仍会使相关依赖证据失效。文档或 Squash 身份变化且两类输入都一致时，可以保留原干净构建及仍适用的回归、依赖证据；源码 SHA、产物构建 SHA 和实际运行身份仍分别记录，不修改 build-info。
+工具将追踪输入分层为应用构建输入（`appBuildInputs` / `buildInputs`：`server/**`、`client/**`、`pnpm-lock.yaml`、`pnpm-workspace.yaml`、根 `package.json` 构建/依赖字段、Node 版本固定文件及 `scripts/build-info*.mjs` / `scripts/write-build-info.mjs`）、依赖输入（`dependencyInputs`：锁文件、工作区配置、`.npmrc` 及全部工作区 `package.json`，含 `docs/package.json`）与纯维护/文档输入（`maintenanceInputs`：其余 `scripts/**`、`.github/**`、`docs/**`、`SECURITY.md` 等），并单列锁文件和迁移摘要。仅修改纯维护脚本、工作流或文档（且未改动 `docs/package.json` 等依赖清单）时，`appBuildInputs` 与 `dependencyInputs` 保持等价，不会误报应用 `dist/` 产物失配；可以保留原干净构建及仍适用的回归、依赖与恢复证据，但新 Head 的 `ci` 与 `review` 回执仍须针对精确提交更新。源码 SHA、产物构建 SHA 和实际运行身份仍分别记录，不修改 `build-info.json`。
 
 完成证据后运行一次完整准备检查：
 
@@ -150,3 +150,20 @@ $stageEnd = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
 首次准备争取几分钟、已有候选的纯切换争取几十秒，是待后续授权实测验证的目标；下载、构建、必要 CI、迁移和实际启动耗时须分别说明，不能用合成测试或命令时间之和宣称已经达到生产停服目标。
 
 `pnpm test:release-tools` 覆盖合成产物、离线计划与计时契约，运行核查测试只使用随机端口上的合成 HTTP 服务，不接触实际运行实例。
+
+## 候选交付与回退五层核对清单
+
+每次真实候选交付或回退前，按以下五层逐项核对，不把任一层的通过冒充其他层完成：
+
+| 层级 | 核对目标 | 关键证据与门槛 | 失败处理 / 回退边界 |
+| --- | --- | --- | --- |
+| 1. 源码提交 | 确认精确候选 SHA、干净工作树、输入分层等价性及当前授权范围 | 精确 Head 已通过现有全部 Verify 检查（Node 22/24、Windows 契约、Chromium 冒烟）；若仅变动 `maintenanceInputs` 可记录与基线构建的等价性，否则须基于该提交重新构建 | CI 未覆盖当前精确 Head 或工作树 dirty 时中止交付，不沿用旧 Head 结论 |
+| 2. 配套 `build-info` | 确认 `server/dist/build-info.json` 与 `client/dist/build-info.json` 完全一致且干净 | `product`、`version`、`commit`、`tree` 一致，`dirty: false`，`node` 与目标运行时主版本一致；通过 `release-tools.mjs manifest` 与 `verify` 逐文件核验 | 任一端缺失、dirty、哈希不符或 Node 主版本错配时禁止进入安装 |
+| 3. 安装目录离线核对 | 确认目标目录、用户本地修改、配置与恢复材料受保护 | 已确认适用恢复点或明确数据保护策略；不覆盖未提交修改、`.env`、密钥、数据库与原媒体；离线 `install` / `verify` 核对通过 | 发现文件冲突、路径重叠或链接异常时停止，保留现场人工核对 |
+| 4. 隔离启动与单步切换 | 按独立步骤执行 `read-check` → `stop` → `confirm-exit` → `install` → `start` | 每步独立调用，不在同一请求混用进程控制与 HTTP 检查；核对实际启动的 Node 解释器路径与进程身份；仅授权离线安装时停在步骤 3 保持关闭 | 任一阶段失败即停止推进；确认进程未退出前不替换产物 |
+| 5. 运行期核查与回退边界 | 验证服务就绪、身份配对、匿名边界与受影响页面交互 | 执行 `release-tools.mjs runtime`（核对 `readiness`、`persistenceMode`、`writable`、`runtime.majorAligned` 及双端 `build-info`）、检查 `GET /api/ready` 返回 200 与 `/api/admin/scan-progress` 匿名 401，并完成受影响页面只读/隔离核查 | **代码回退与数据保护分离**：仅切换回上一已验证干净产物与匹配运行时，绝不盲目用旧恢复点覆盖切换后已写入的新业务数据；仅在明确授权且按[隔离恢复指南](/application-recovery-points#隔离恢复步骤)核对后才恢复数据库 |
+
+### 本机 IDE 运行配置与单 Node 解释器统一建议
+
+- 若在 PyCharm / JetBrains 等本机 IDE 中维护本地运行配置（例如 `.run/*.run.xml`），建议将构建、迁移、测试与服务启动配置统一指向同一份官方 Node 24.21.0 运行时目录中的 `node.exe`（与 `.node-version` 及目标运行环境一致），避免构建与运行跨 Node 主版本导致原生依赖或 `/api/health` 中 `runtime.majorAligned` 告警。
+- `.run/` 属于本机个人配置目录，不会由仓库脚本或自动化任务自动改写或提交；调整前请先确认当前服务状态并在 IDE 内手动核对解释器与环境变量。

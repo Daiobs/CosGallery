@@ -4,6 +4,7 @@ import type { GalleryLabel } from '../types/gallery-labels.js';
 import { parseAccentColor, type AccentColor } from '../types/accent-color.js';
 import { assertLegacyPostRemovalAllowed, assertLegacyPostRestoreAllowed } from './media-trash-service.js';
 import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 
 import {
@@ -73,9 +74,9 @@ import { deserializeImageExifData } from '../utils/exif-utils.js';
 import { buildMonthDayKey, countFeedBursts, diversifyFeedCandidates, groupFeedBursts, listMonthDayKeysAroundDate } from '../utils/feed-utils.js';
 import { shouldPreferMomentRail, type FeedRailKind } from '../utils/feed-rail-utils.js';
 import { parseNestedFolderTitleFormatSetting, serializeNestedFolderTitleFormatSetting } from '../utils/folder-title-format.js';
-import { countSupportedRootMediaFiles } from '../utils/gallery-root-utils.js';
+import { isSupportedMediaFile } from '../utils/image-utils.js';
 import { resolveOriginalPath } from '../utils/media-paths.js';
-import { getLeafPathName, getParentRelativePath, getPathBreadcrumb } from '../utils/path-utils.js';
+import { getLeafPathName, getParentRelativePath, getPathBreadcrumb, isHiddenPath } from '../utils/path-utils.js';
 import { buildReelQueue, shuffleReelCandidates, type ReelAffinitySignals } from '../utils/reels-utils.js';
 import { parseTreatStoriesAsFoldersSetting, serializeTreatStoriesAsFoldersSetting } from '../utils/stories-utils.js';
 import { scannerService } from './scanner-service.js';
@@ -373,16 +374,106 @@ function resolveOriginalMediaFile(id: number): { path: string; filename: string 
   };
 }
 
-function countDerivativeFilesOnDisk(rootPath: string, kind: 'thumbnail' | 'preview'): number {
-  try {
-    const entries = fs.readdirSync(rootPath, { withFileTypes: true });
-    let count = 0;
+const ADMIN_FS_STATS_CACHE_TTL_MS = 30_000;
+const ADMIN_FS_STATS_CACHE_MAX_ENTRIES = 16;
+
+interface AdminFsStatsCounts {
+  thumbnailCount: number;
+  previewCount: number;
+  ignoredRootMediaCount: number;
+}
+
+interface AdminFsStatsSnapshot extends AdminFsStatsCounts {
+  updatedAt: number;
+}
+
+interface AdminFsStatsCacheEntry {
+  snapshot: AdminFsStatsSnapshot | null;
+  inFlight: Promise<AdminFsStatsSnapshot> | null;
+  generation: number;
+}
+
+interface RootMediaCacheEntry {
+  count: number | null;
+  updatedAt: number;
+  inFlight: Promise<number> | null;
+  generation: number;
+}
+
+const ZERO_ADMIN_FS_STATS: AdminFsStatsCounts = {
+  thumbnailCount: 0,
+  previewCount: 0,
+  ignoredRootMediaCount: 0
+};
+
+const adminFsStatsCache = new Map<string, AdminFsStatsCacheEntry>();
+const rootMediaCountCache = new Map<string, RootMediaCacheEntry>();
+
+function buildAdminFsStatsCacheKey(
+  thumbnailsDir: string,
+  previewsDir: string,
+  galleryRoot: string
+): string {
+  return `${path.resolve(thumbnailsDir)}\0${path.resolve(previewsDir)}\0${path.resolve(galleryRoot)}`;
+}
+
+function pruneIdleCacheEntries<T extends { inFlight: Promise<unknown> | null }>(cache: Map<string, T>): void {
+  if (cache.size < ADMIN_FS_STATS_CACHE_MAX_ENTRIES) {
+    return;
+  }
+  for (const [candidateKey, candidateEntry] of cache) {
+    if (!candidateEntry.inFlight) {
+      cache.delete(candidateKey);
+      if (cache.size < ADMIN_FS_STATS_CACHE_MAX_ENTRIES) {
+        break;
+      }
+    }
+  }
+}
+
+function getOrCreateAdminFsStatsCacheEntry(key: string): AdminFsStatsCacheEntry {
+  let entry = adminFsStatsCache.get(key);
+  if (!entry) {
+    pruneIdleCacheEntries(adminFsStatsCache);
+    entry = { snapshot: null, inFlight: null, generation: 0 };
+    adminFsStatsCache.set(key, entry);
+  }
+  return entry;
+}
+
+function getOrCreateRootMediaCacheEntry(galleryRoot: string): { key: string; entry: RootMediaCacheEntry } {
+  const key = path.resolve(galleryRoot);
+  let entry = rootMediaCountCache.get(key);
+  if (!entry) {
+    pruneIdleCacheEntries(rootMediaCountCache);
+    entry = { count: null, updatedAt: 0, inFlight: null, generation: 0 };
+    rootMediaCountCache.set(key, entry);
+  }
+  return { key, entry };
+}
+
+async function countDerivativeFilesOnDiskAsync(rootPath: string, kind: 'thumbnail' | 'preview'): Promise<number> {
+  const stack: string[] = [rootPath];
+  let count = 0;
+
+  while (stack.length > 0) {
+    const currentPath = stack.pop()!;
+    let entries: fs.Dirent[];
+
+    try {
+      entries = await fsPromises.readdir(currentPath, { withFileTypes: true });
+    } catch (error) {
+      const filesystemError = error as NodeJS.ErrnoException;
+      if (filesystemError.code === 'ENOENT') {
+        continue;
+      }
+
+      throw error;
+    }
 
     for (const entry of entries) {
-      const entryPath = path.join(rootPath, entry.name);
-
       if (entry.isDirectory()) {
-        count += countDerivativeFilesOnDisk(entryPath, kind);
+        stack.push(path.join(currentPath, entry.name));
         continue;
       }
 
@@ -390,16 +481,203 @@ function countDerivativeFilesOnDisk(rootPath: string, kind: 'thumbnail' | 'previ
         count += 1;
       }
     }
+  }
 
-    return count;
-  } catch (error) {
-    const filesystemError = error as NodeJS.ErrnoException;
-    if (filesystemError.code === 'ENOENT') {
-      return 0;
+  return count;
+}
+
+async function countSupportedRootMediaFilesAsync(galleryRoot: string): Promise<number> {
+  try {
+    const entries = await fsPromises.readdir(galleryRoot, { withFileTypes: true });
+    let count = 0;
+
+    for (const entry of entries) {
+      if (isHiddenPath(entry.name)) {
+        continue;
+      }
+
+      if (!entry.isFile() && !entry.isSymbolicLink()) {
+        continue;
+      }
+
+      if (isSupportedMediaFile(entry.name)) {
+        count += 1;
+      }
     }
 
-    throw error;
+    return count;
+  } catch {
+    return 0;
   }
+}
+
+function startRootMediaCountRefresh(galleryRoot: string, forceNew = false): Promise<number> {
+  const { key, entry } = getOrCreateRootMediaCacheEntry(galleryRoot);
+  if (!forceNew && entry.inFlight) {
+    return entry.inFlight;
+  }
+
+  if (forceNew) {
+    entry.generation += 1;
+  }
+  const runGeneration = entry.generation;
+
+  const refreshPromise = countSupportedRootMediaFilesAsync(galleryRoot).then((count) => {
+    if (rootMediaCountCache.get(key) === entry && entry.generation === runGeneration) {
+      entry.count = count;
+      entry.updatedAt = Date.now();
+    }
+    return count;
+  });
+
+  entry.inFlight = refreshPromise;
+  void refreshPromise.then(
+    () => {
+      if (entry.inFlight === refreshPromise) {
+        entry.inFlight = null;
+      }
+    },
+    () => {
+      if (entry.inFlight === refreshPromise) {
+        entry.inFlight = null;
+      }
+    }
+  );
+
+  return refreshPromise;
+}
+
+function readIgnoredRootMediaCountSync(galleryRoot: string): number {
+  const { entry } = getOrCreateRootMediaCacheEntry(galleryRoot);
+  if (entry.count === null) {
+    void startRootMediaCountRefresh(galleryRoot, false).catch(() => {});
+    return 0;
+  }
+
+  if (Date.now() - entry.updatedAt >= ADMIN_FS_STATS_CACHE_TTL_MS) {
+    void startRootMediaCountRefresh(galleryRoot, false).catch(() => {});
+  }
+
+  return entry.count;
+}
+
+function startAdminFsStatsRefresh(
+  key: string,
+  entry: AdminFsStatsCacheEntry,
+  thumbnailsDir: string,
+  previewsDir: string,
+  galleryRoot: string,
+  forceNew = false
+): Promise<AdminFsStatsSnapshot> {
+  if (!forceNew && entry.inFlight) {
+    return entry.inFlight;
+  }
+
+  if (forceNew) {
+    entry.generation += 1;
+  }
+  const runGeneration = entry.generation;
+
+  const refreshPromise = (async (): Promise<AdminFsStatsSnapshot> => {
+    const [thumbnailCount, previewCount, ignoredRootMediaCount] = await Promise.all([
+      countDerivativeFilesOnDiskAsync(thumbnailsDir, 'thumbnail'),
+      countDerivativeFilesOnDiskAsync(previewsDir, 'preview'),
+      startRootMediaCountRefresh(galleryRoot, forceNew)
+    ]);
+
+    const snapshot: AdminFsStatsSnapshot = {
+      thumbnailCount,
+      previewCount,
+      ignoredRootMediaCount,
+      updatedAt: Date.now()
+    };
+
+    if (adminFsStatsCache.get(key) === entry && entry.generation === runGeneration) {
+      entry.snapshot = snapshot;
+    }
+
+    return snapshot;
+  })();
+
+  entry.inFlight = refreshPromise;
+  void refreshPromise.then(
+    () => {
+      if (entry.inFlight === refreshPromise) {
+        entry.inFlight = null;
+      }
+    },
+    () => {
+      if (entry.inFlight === refreshPromise) {
+        entry.inFlight = null;
+      }
+    }
+  );
+
+  return refreshPromise;
+}
+
+async function resolveAdminFsStatsAsync(
+  thumbnailsDir: string,
+  previewsDir: string,
+  galleryRoot: string,
+  options: { forceRefresh?: boolean } = {}
+): Promise<AdminFsStatsCounts> {
+  const key = buildAdminFsStatsCacheKey(thumbnailsDir, previewsDir, galleryRoot);
+  const entry = getOrCreateAdminFsStatsCacheEntry(key);
+
+  if (options.forceRefresh) {
+    return startAdminFsStatsRefresh(key, entry, thumbnailsDir, previewsDir, galleryRoot, true);
+  }
+
+  if (!entry.snapshot) {
+    return startAdminFsStatsRefresh(key, entry, thumbnailsDir, previewsDir, galleryRoot, false);
+  }
+
+  if (Date.now() - entry.snapshot.updatedAt >= ADMIN_FS_STATS_CACHE_TTL_MS) {
+    void startAdminFsStatsRefresh(key, entry, thumbnailsDir, previewsDir, galleryRoot, false).catch(() => {});
+  }
+
+  return entry.snapshot;
+}
+
+function readAdminFsStatsSync(
+  thumbnailsDir: string,
+  previewsDir: string,
+  galleryRoot: string
+): AdminFsStatsCounts {
+  const key = buildAdminFsStatsCacheKey(thumbnailsDir, previewsDir, galleryRoot);
+  const entry = getOrCreateAdminFsStatsCacheEntry(key);
+
+  if (!entry.snapshot) {
+    void startAdminFsStatsRefresh(key, entry, thumbnailsDir, previewsDir, galleryRoot, false).catch(() => {});
+    return {
+      thumbnailCount: 0,
+      previewCount: 0,
+      ignoredRootMediaCount: readIgnoredRootMediaCountSync(galleryRoot)
+    };
+  }
+
+  if (Date.now() - entry.snapshot.updatedAt >= ADMIN_FS_STATS_CACHE_TTL_MS) {
+    void startAdminFsStatsRefresh(key, entry, thumbnailsDir, previewsDir, galleryRoot, false).catch(() => {});
+  }
+
+  return entry.snapshot;
+}
+
+function invalidateAdminFsStatsCache(): void {
+  for (const entry of adminFsStatsCache.values()) {
+    entry.generation += 1;
+    entry.snapshot = null;
+    entry.inFlight = null;
+  }
+  adminFsStatsCache.clear();
+  for (const entry of rootMediaCountCache.values()) {
+    entry.generation += 1;
+    entry.count = null;
+    entry.updatedAt = 0;
+    entry.inFlight = null;
+  }
+  rootMediaCountCache.clear();
 }
 
 function getParentFolderDisplayName(folderPath: string): string | null {
@@ -2381,7 +2659,7 @@ export const galleryService = {
       libraryIndex: {
         rebuildRequired,
         reason: rebuildRequired ? 'gallery_root_changed' : null,
-        ignoredRootMediaCount: storageState.libraryAvailable ? countSupportedRootMediaFiles(appConfig.galleryRoot) : 0
+        ignoredRootMediaCount: storageState.libraryAvailable ? readIgnoredRootMediaCountSync(appConfig.galleryRoot) : 0
       },
       preferences: {
         accentColor: parseAccentColor(appSettingsRepository.get(APP_ACCENT_COLOR_SETTING_KEY)),
@@ -2420,7 +2698,7 @@ export const galleryService = {
     };
   },
 
-  getStats() {
+  buildAdminStatsPayload(fsCounts: AdminFsStatsCounts) {
     const lastCompletedScan = scanRunRepository.latestCompleted() ?? null;
     const storageState = storageService.getState();
     const currentGalleryRoot = appConfig.galleryRoot;
@@ -2450,8 +2728,8 @@ export const galleryService = {
       indexedVideos: storageState.libraryAvailable ? imageRepository.countVisibleVideoCandidates() : 0,
       deletedImages: storageState.libraryAvailable ? imageRepository.countDeleted() : 0,
       galleryStatistics: storageState.libraryAvailable ? getGalleryStatistics() : { creators: 0, works: 0, photos: 0 },
-      thumbnailCount: storageState.libraryAvailable ? countDerivativeFilesOnDisk(appConfig.thumbnailsDir, 'thumbnail') : 0,
-      previewCount: storageState.libraryAvailable ? countDerivativeFilesOnDisk(appConfig.previewsDir, 'preview') : 0,
+      thumbnailCount: storageState.libraryAvailable ? fsCounts.thumbnailCount : 0,
+      previewCount: storageState.libraryAvailable ? fsCounts.previewCount : 0,
       lastScan: lastCompletedScan,
       scan: this.getAdminScanProgress(),
       storage: {
@@ -2467,7 +2745,7 @@ export const galleryService = {
         lastSuccessfulGalleryRoot,
         legacyDerivativeMigrationPending: pendingDerivativeMigrationRows > 0,
         pendingDerivativeMigrationRows,
-        ignoredRootMediaCount: storageState.libraryAvailable ? countSupportedRootMediaFiles(currentGalleryRoot) : 0
+        ignoredRootMediaCount: storageState.libraryAvailable ? fsCounts.ignoredRootMediaCount : 0
       },
       preferences: {
         accentColor: parseAccentColor(appSettingsRepository.get(APP_ACCENT_COLOR_SETTING_KEY)),
@@ -2483,6 +2761,33 @@ export const galleryService = {
       carouselsMigration,
       excludedFolders
     };
+  },
+
+  getStats() {
+    const storageState = storageService.getState();
+    const fsCounts = storageState.libraryAvailable
+      ? readAdminFsStatsSync(appConfig.thumbnailsDir, appConfig.previewsDir, appConfig.galleryRoot)
+      : ZERO_ADMIN_FS_STATS;
+
+    return this.buildAdminStatsPayload(fsCounts);
+  },
+
+  async getStatsAsync(options?: { forceRefresh?: boolean }) {
+    const storageState = storageService.getState();
+    const fsCounts = storageState.libraryAvailable
+      ? await resolveAdminFsStatsAsync(
+          appConfig.thumbnailsDir,
+          appConfig.previewsDir,
+          appConfig.galleryRoot,
+          options
+        )
+      : ZERO_ADMIN_FS_STATS;
+
+    return this.buildAdminStatsPayload(fsCounts);
+  },
+
+  invalidateStatsFsCache() {
+    invalidateAdminFsStatsCache();
   },
 
   setDefaultHomeFeedMode(mode: FeedMode) {

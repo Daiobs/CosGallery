@@ -688,6 +688,81 @@
           "mutationsBlocked": "Library mutations blocked"
         }
       },
+      "diagnostics": {
+        "title": "Runtime & Storage Diagnostics",
+        "description": "Sanitized operational snapshot for database, catalog worker, active tasks, recovery points, storage space, and runtime pairing.",
+        "expandButton": "Show diagnostics",
+        "collapseButton": "Hide diagnostics",
+        "refreshButton": "Refresh",
+        "refreshing": "Refreshing...",
+        "loading": "Loading runtime diagnostics...",
+        "empty": "Diagnostics are not loaded yet. Click Refresh to query live status.",
+        "staleNotice": "The latest diagnostics refresh failed; showing the previous snapshot.",
+        "summaryBadges": {
+          "runtimeAligned": "Node aligned",
+          "runtimeMismatch": "Node major mismatch",
+          "lowSpace": "{count} low-space volume(s)",
+          "nonDailyRecovery": "{count} non-daily recovery point(s)",
+          "activeOps": "{count} active task(s)"
+        },
+        "runtime": {
+          "title": "Runtime & Build Pairing",
+          "nodeVersion": "Running Node",
+          "buildNodeVersion": "Build Node",
+          "alignment": "Major version pairing",
+          "aligned": "Aligned",
+          "mismatch": "Mismatch (rebuild recommended)",
+          "appBuild": "Application build"
+        },
+        "catalog": {
+          "title": "Database & Catalog Worker",
+          "databaseSize": "Database size",
+          "workerState": "Catalog updater",
+          "workerRunning": "Running",
+          "workerStopping": "Stopping",
+          "workerRestartScheduled": "Restart scheduled",
+          "workerStopped": "Idle / stopped",
+          "publication": "Catalog publication",
+          "creators": "Catalog creators",
+          "creatorsSummary": "{total} total · {pending} pending · {failed} failed"
+        },
+        "operations": {
+          "title": "Active Operations & Trash",
+          "scan": "Library scan",
+          "scanRunning": "Running",
+          "scanIdle": "Idle",
+          "localIngestJobs": "Active ingest jobs",
+          "admissionBatches": "Active admission batches",
+          "reviewSessions": "Active review sessions",
+          "pendingRemovals": "Pending removal operations",
+          "mediaTrash": "Media trash items",
+          "workRemovalTrash": "Trashed works"
+        },
+        "recovery": {
+          "title": "Recovery Points Summary",
+          "autoStatus": "Automatic daily points",
+          "autoEnabled": "Enabled",
+          "autoDisabled": "Disabled",
+          "counts": "Stored points",
+          "countsSummary": "{total} total ({daily} daily · {nonDaily} non-daily)",
+          "latest": "Latest point",
+          "nonDailyReminder": "{count} non-daily recovery point(s) (manual, pre-migration, or pre-rebuild) are retained outside daily pruning; review periodically to manage disk space."
+        },
+        "volumes": {
+          "title": "Storage Volumes Free Space",
+          "lowSpaceBadge": "Low space (< 5 GiB)",
+          "available": "Available",
+          "unavailable": "Unavailable",
+          "spaceSummary": "{free} free / {total} total",
+          "roles": {
+            "gallery": "Gallery",
+            "database": "Database",
+            "thumbnails": "Thumbnails",
+            "previews": "Previews",
+            "backup": "Backups"
+          }
+        }
+      },
       "lastScan": {
         "title": "Last Scan",
         "description": "Most recent completed run tracked by the app.",
@@ -820,7 +895,23 @@
       "adminStatsLoadFallback": "Unable to load administrator library statistics. Some settings may be out of date.",
       "healthLoadTitle": "System health check failed",
       "healthLoadFallback": "Unable to fetch system health status. Check whether the server is reachable.",
+      "diagnosticsLoadTitle": "Failed to load runtime diagnostics",
+      "diagnosticsLoadFallback": "Unable to fetch runtime and storage diagnostics right now.",
       "statusRefreshFallback": "Failed to refresh library status. Displayed counts may be stale."
+    },
+    "apiErrors": {
+      "generic": "The request could not be completed. Please try again.",
+      "http403": "Administrator permission is required for this action.",
+      "http409": "This action conflicts with the current library or operation state. Refresh and review before retrying.",
+      "http429": "Too many requests or another maintenance task is already running. Please wait and try again.",
+      "http500": "An internal server error occurred. Check the technical details and request ID.",
+      "http503": "The service is temporarily unavailable or protected in degraded mode. Please try again shortly.",
+      "serviceShuttingDown": "The server is shutting down and draining active work. Wait until restart finishes, then retry.",
+      "storageTopologyInvalid": "Storage directory topology validation failed (for example symlink or overlapping roots). Fix the configured directories before retrying.",
+      "databaseUnavailable": "The persistent SQLite database is unavailable or blocked. Verify storage access before retrying.",
+      "authConfigCorrupt": "Authentication configuration is invalid or corrupted. Access is blocked until configuration is repaired.",
+      "timeout": "The request timed out before the server responded. Please check server load and try again.",
+      "network": "Unable to reach the server. Check whether the service is running and your network connection is available."
     }
   },
   "galleryStatistics": {

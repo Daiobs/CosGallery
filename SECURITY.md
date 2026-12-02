@@ -6,8 +6,11 @@ Report suspected vulnerabilities privately using GitHub's **Report a vulnerabili
 
 Maintained code is the current main branch; Node support is defined in package.json and checked by the Node 22/24 CI matrix. Draft candidates are not released or automatically approved for production.
 
-## Explicitly deferred H1 work
+## Security boundaries and remaining scope
 
-Administrator authentication defaults/enforcement, executable-path boundary changes, Host/Origin/Referer/CSRF/proxy changes, and development listener/file-exposure changes are **deferred by the user and not remediated** by this governance PR. Existing protections remain. Password write-only handling, response headers and error redaction do not resolve those boundaries.
+The four H1 items originally deferred in PR42 are now accounted for as follows (aligned with `docs/governance-runtime.md`):
+
+- **Implemented**: startup-configured 7-Zip executable path boundary (`LOCAL_INGEST_SEVEN_ZIP_PATH`), Host/Origin/Referer/CSRF/proxy boundary enforcement (`trust proxy: false`, `SERVER_ALLOWED_HOSTS`, `CSRF_TRUSTED_ORIGINS`), and the Vite development listener and file-exposure boundary (`docs/h1-development-boundary.md`).
+- **Retained by design / out of scope**: administrator password protection remains an explicit local opt-in toggle under **Settings → Access** without forced first-run credential initialization; WAL/NORMAL SQLite journaling, public cloud deployment, and original-media backup are not enabled.
 
 Recovery points contain sensitive application data/configuration and possibly private keys. They are not a backup of original media or protection against loss of the entire disk. Current-file redaction does not erase Git history; suspected exposed credentials require a separate scoped response rather than a force-push by default.

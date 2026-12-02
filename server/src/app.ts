@@ -22,6 +22,15 @@ import { lazyThumbnailsRouter, lazyPreviewsRouter } from './routes/lazy-derivati
 import { securityHeaders } from './middleware/security-headers.js';
 import { createHttpErrorHandler, requestIdentity } from './middleware/http-errors.js';
 import { MediaTrashError } from './services/media-trash-service.js';
+import {
+  SERVICE_SHUTTING_DOWN_CODE,
+  SERVICE_SHUTTING_DOWN_MESSAGE,
+  ServiceShuttingDownError,
+  shutdownCoordinator
+} from './services/shutdown-coordinator.js';
+import { StorageTopologyError } from './services/storage-topology-validator.js';
+import { InsufficientDiskSpaceError } from './services/disk-space-guard.js';
+import { LibraryRelocationError } from './services/library-relocation-service.js';
 
 const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -30,6 +39,25 @@ export function applyApiNoStoreHeaders(response: Pick<express.Response, 'setHead
   if (authService.isEnabled() || authService.isCorrupt()) {
     response.setHeader('Vary', 'Cookie');
   }
+}
+
+export function requireNotDraining(
+  request: express.Request,
+  response: express.Response,
+  next: express.NextFunction
+): void {
+  const method = request.method.toUpperCase();
+  if (shutdownCoordinator.isDraining() && method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+    authService.setNoStoreHeaders(response);
+    response.status(503).json({
+      ok: false,
+      code: SERVICE_SHUTTING_DOWN_CODE,
+      message: SERVICE_SHUTTING_DOWN_MESSAGE
+    });
+    return;
+  }
+
+  next();
 }
 
 export function requireWritableDatabase(
@@ -89,9 +117,9 @@ export function createApp() {
     applyApiNoStoreHeaders(response);
     next();
   });
-  app.use('/api/archive-bridge', archiveBridgeRouter);
-  app.use('/api', blockPublicDemoMutations, requireTrustedMutationRequest, requireWritableDatabase, requireApiAuthentication, createWorkRemovalRouter());
-  app.use('/api', blockPublicDemoMutations, requireTrustedMutationRequest, requireWritableDatabase, requireApiAuthentication, apiRouter);
+  app.use('/api/archive-bridge', requireNotDraining, archiveBridgeRouter);
+  app.use('/api', requireNotDraining, blockPublicDemoMutations, requireTrustedMutationRequest, requireWritableDatabase, requireApiAuthentication, createWorkRemovalRouter());
+  app.use('/api', requireNotDraining, blockPublicDemoMutations, requireTrustedMutationRequest, requireWritableDatabase, requireApiAuthentication, apiRouter);
 
   if (appConfig.nodeEnv === 'production') {
     if (fs.existsSync(clientDist)) {
@@ -105,8 +133,16 @@ export function createApp() {
       ? { status: error.status, code: error.code, message: error.message }
       : error instanceof AuthConfigCorruptError
         ? { status: error.status, code: error.code, message: error.message }
-        : error instanceof DatabaseOpenGuardError
-          ? { status: error.status, code: 'DATABASE_UNAVAILABLE', message: 'Persistent database is unavailable.' } : null));
+        : error instanceof StorageTopologyError
+          ? { status: error.status, code: error.code, message: error.message }
+          : error instanceof LibraryRelocationError
+            ? { status: error.status, code: error.code, message: error.message }
+            : error instanceof InsufficientDiskSpaceError
+              ? { status: error.status, code: error.code, message: error.message }
+              : error instanceof ServiceShuttingDownError
+                ? { status: error.status, code: error.code, message: error.message }
+                : error instanceof DatabaseOpenGuardError
+                  ? { status: error.status, code: 'DATABASE_UNAVAILABLE', message: 'Persistent database is unavailable.' } : null));
 
   return app;
 }

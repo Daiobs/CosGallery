@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
 import { RequestError } from '../api/http';
+import { createFoldergramI18n } from '../locales';
 import type { HealthResponseV1, ScanSafetyGuardReport } from '../types/api';
 import {
   extractRequestErrorDetail,
   extractSafetyGuardReport,
+  formatDiagnosticBytes,
+  formatSystemApiError,
   getHealthIssueCodes,
   isBlockingIdentityState,
   isHealthDegraded
@@ -157,5 +160,75 @@ describe('system-health-display helpers', () => {
       requestId: null,
       safetyGuard: null
     });
+  });
+
+  it('formats HTTP 403/409/429/500/503, known error codes, TimeoutError/AbortError, and network failures across zh/en/es while preserving technical details', () => {
+    const i18n = createFoldergramI18n('zh');
+    const t = (key: string, params?: Record<string, unknown>) =>
+      params ? i18n.global.t(key, params) : i18n.global.t(key);
+
+    // Known specific codes override generic HTTP status copy.
+    const shuttingDown = formatSystemApiError(
+      new RequestError('Server draining', 503, { code: 'SERVICE_SHUTTING_DOWN', message: 'Server shutting down', requestId: 'req-drain' }),
+      t
+    );
+    expect(shuttingDown.summary).toContain('安全排空');
+    expect(shuttingDown.detail).toContain('Server shutting down');
+    expect(shuttingDown.code).toBe('SERVICE_SHUTTING_DOWN');
+    expect(shuttingDown.status).toBe(503);
+    expect(shuttingDown.requestId).toBe('req-drain');
+
+    const topology = formatSystemApiError(
+      new RequestError('Bad topology', 409, { code: 'STORAGE_TOPOLOGY_INVALID', message: 'Symlink overlap' }),
+      t
+    );
+    expect(topology.summary).toContain('拓扑校验');
+    expect(topology.detail).toContain('Symlink overlap');
+
+    const dbUnavailable = formatSystemApiError(
+      new RequestError('DB blocked', 503, { code: 'DATABASE_UNAVAILABLE', message: 'Persistent DB blocked' }),
+      t
+    );
+    expect(dbUnavailable.summary).toContain('SQLite');
+
+    const authCorrupt = formatSystemApiError(
+      new RequestError('Auth corrupt', 503, { code: 'AUTH_CONFIG_CORRUPT', message: 'Invalid auth keys' }),
+      t
+    );
+    expect(authCorrupt.summary).toContain('认证配置损坏');
+
+    // Status-based formatting in English & Spanish too.
+    i18n.global.locale.value = 'en';
+    expect(formatSystemApiError(new RequestError('Forbidden', 403), t).summary).toContain('Administrator permission');
+    expect(formatSystemApiError(new RequestError('Conflict', 409), t).summary).toContain('conflicts');
+    expect(formatSystemApiError(new RequestError('Rate limited', 429), t).summary).toContain('Too many requests');
+    expect(formatSystemApiError(new RequestError('Crash', 500), t).summary).toContain('internal server error');
+    expect(formatSystemApiError(new RequestError('Down', 503), t).summary).toContain('temporarily unavailable');
+
+    const timeoutErr = new DOMException('Request timed out after 30000ms', 'TimeoutError');
+    const formattedTimeout = formatSystemApiError(timeoutErr, t);
+    expect(formattedTimeout.summary).toContain('timed out');
+    expect(formattedTimeout.code).toBe('TIMEOUT_ERROR');
+    expect(formattedTimeout.detail).toContain('30000ms');
+
+    const abortErr = new DOMException('Aborted', 'AbortError');
+    expect(formatSystemApiError(abortErr, t).code).toBe('ABORT_ERROR');
+
+    const networkErr = new TypeError('Failed to fetch');
+    const formattedNet = formatSystemApiError(networkErr, t);
+    expect(formattedNet.summary).toContain('Unable to reach the server');
+    expect(formattedNet.code).toBe('NETWORK_ERROR');
+
+    i18n.global.locale.value = 'es';
+    expect(formatSystemApiError(new RequestError('Forbidden', 403), t).summary).toContain('administrador');
+    expect(formatSystemApiError(networkErr, t).summary).toContain('conectar con el servidor');
+  });
+
+  it('formats diagnostic byte sizes cleanly', () => {
+    expect(formatDiagnosticBytes(null)).toBeNull();
+    expect(formatDiagnosticBytes(-1)).toBeNull();
+    expect(formatDiagnosticBytes(512)).toBe('512 B');
+    expect(formatDiagnosticBytes(2048)).toBe('2.00 KiB');
+    expect(formatDiagnosticBytes(5 * 1024 * 1024 * 1024)).toBe('5.00 GiB');
   });
 });

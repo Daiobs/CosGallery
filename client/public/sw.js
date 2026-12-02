@@ -1,7 +1,11 @@
-const CACHE_VERSION = 'foldergram-v3';
+const CACHE_BUILD_STAMP = '__COSGALLERY_SW_CACHE_VERSION__';
+const CACHE_VERSION = CACHE_BUILD_STAMP.startsWith('__')
+  ? 'cosgallery-dev'
+  : `cosgallery-${CACHE_BUILD_STAMP}`;
 const APP_SHELL_CACHE = `${CACHE_VERSION}-app-shell`;
 const RUNTIME_CACHE = `${CACHE_VERSION}-runtime`;
-const IS_LOCALHOST = self.location.hostname === 'localhost' || self.location.hostname === '127.0.0.1';
+const LOCALHOST_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+const IS_LOCALHOST = LOCALHOST_HOSTNAMES.has(self.location.hostname);
 const APP_SHELL_URLS = [
   '/',
   '/manifest.webmanifest',
@@ -10,6 +14,38 @@ const APP_SHELL_URLS = [
   '/icon-192.png',
   '/icon-512.png',
 ];
+
+function hasNoCacheOrNoStore(headers) {
+  const cacheControl = headers?.get?.('cache-control');
+  if (!cacheControl) {
+    return false;
+  }
+
+  return /\b(?:no-store|no-cache)\b/i.test(cacheControl);
+}
+
+function hasNoStore(headers) {
+  const cacheControl = headers?.get?.('cache-control');
+  if (!cacheControl) {
+    return false;
+  }
+
+  return /\bno-store\b/i.test(cacheControl);
+}
+
+function isNetworkFirstPath(pathname) {
+  return pathname === '/build-info.json' || pathname === '/sw.js';
+}
+
+function shouldBypassRuntimeCache(response) {
+  return (
+    !response.ok ||
+    response.type === 'opaque' ||
+    response.status === 206 ||
+    response.headers.has('content-range') ||
+    hasNoCacheOrNoStore(response.headers)
+  );
+}
 
 self.addEventListener('install', (event) => {
   if (IS_LOCALHOST) {
@@ -67,7 +103,23 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(event.request).catch(async () => {
         const cache = await caches.open(APP_SHELL_CACHE);
-        return cache.match('/') || Response.error();
+        return (await cache.match('/')) || Response.error();
+      })
+    );
+    return;
+  }
+
+  if (isNetworkFirstPath(url.pathname) || hasNoCacheOrNoStore(event.request.headers)) {
+    event.respondWith(
+      fetch(event.request).catch(async () => {
+        if (isNetworkFirstPath(url.pathname) || hasNoStore(event.request.headers)) {
+          return Response.error();
+        }
+        const cached = await caches.match(event.request);
+        if (cached && !hasNoStore(cached.headers)) {
+          return cached;
+        }
+        return Response.error();
       })
     );
     return;
@@ -75,25 +127,30 @@ self.addEventListener('fetch', (event) => {
 
   event.respondWith(
     caches.match(event.request).then(async (cachedResponse) => {
-      if (cachedResponse) {
+      if (cachedResponse && !hasNoCacheOrNoStore(cachedResponse.headers)) {
         return cachedResponse;
       }
 
-      const response = await fetch(event.request);
+      try {
+        const response = await fetch(event.request);
 
-      if (
-        !response.ok ||
-        response.type === 'opaque' ||
-        response.status === 206 ||
-        response.headers.has('content-range') ||
-        response.headers.get('cache-control')?.includes('no-store')
-      ) {
+        if (shouldBypassRuntimeCache(response)) {
+          if (cachedResponse) {
+            const cache = await caches.open(RUNTIME_CACHE);
+            await cache.delete(event.request);
+          }
+          return response;
+        }
+
+        const cache = await caches.open(RUNTIME_CACHE);
+        await cache.put(event.request, response.clone());
         return response;
+      } catch {
+        if (cachedResponse && !hasNoStore(cachedResponse.headers)) {
+          return cachedResponse;
+        }
+        return Response.error();
       }
-
-      const cache = await caches.open(RUNTIME_CACHE);
-      cache.put(event.request, response.clone());
-      return response;
     })
   );
 });

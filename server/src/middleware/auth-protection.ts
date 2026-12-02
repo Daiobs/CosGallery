@@ -18,7 +18,7 @@ function isSafeReadMethod(method: string): boolean {
 function isDiagnosticStatusRoute(request: express.Request): boolean {
   const method = request.method.toUpperCase();
   const routePath = request.path;
-  return method === 'GET' && (routePath === '/health' || routePath === '/auth/status');
+  return method === 'GET' && (routePath === '/health' || routePath === '/ready' || routePath === '/auth/status');
 }
 
 function isPublicApiRoute(request: express.Request): boolean {

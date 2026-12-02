@@ -27,17 +27,6 @@ vi.mock('../views/PostView.vue', async () => {
   };
 });
 
-vi.mock('../views/LibraryView.vue', async () => {
-  const { defineComponent } = await import('vue');
-
-  return {
-    default: defineComponent({
-      name: 'LibraryView',
-      template: '<div data-test="library-view">library-view</div>'
-    })
-  };
-});
-
 vi.mock('../views/LikesView.vue', async () => {
   const { defineComponent } = await import('vue');
 

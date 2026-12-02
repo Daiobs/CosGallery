@@ -5,7 +5,12 @@ import { spawnSync } from 'node:child_process';
 import { DatabaseSync, backup } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { ApplicationRecoveryConfig, RecoveryPoint, RecoveryReason, RecoveryPointError, readRecoveryPoints } from './application-recovery-core.js';
+import { diskSpaceGuard, estimateSqliteTotalBytesSync, InsufficientDiskSpaceError } from './disk-space-guard.js';
 import { LocalIngestPasswordStore } from './local-ingest-password-store.js';
+import { getCurrentProcessIdentity, isLockOwnerAlive, type LockOwnerDescriptor, type ProcessIdentity } from '../utils/process-identity.js';
+
+const RECOVERY_PERMISSIONS_TIMEOUT_MS = 30_000;
+const RECOVERY_PERMISSIONS_MAX_BUFFER_BYTES = 1024 * 1024;
 
 const fail = (code: string, message: string): never => { throw new RecoveryPointError(code, message); };
 const contained = (parent: string, child: string) => { const relative = path.relative(parent, child); return !relative || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative)); };
@@ -29,14 +34,30 @@ export function validateRecoveryRoot(config: ApplicationRecoveryConfig): string 
 function secureDirectory(root: string) {
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   if (process.platform === 'win32') {
-    const identity = spawnSync('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true });
-    const sid = identity.stdout?.match(/S-1-5-[0-9-]+/)?.[0];
+    const identity = spawnSync('whoami.exe', ['/user', '/fo', 'csv', '/nh'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: RECOVERY_PERMISSIONS_TIMEOUT_MS,
+      maxBuffer: RECOVERY_PERMISSIONS_MAX_BUFFER_BYTES,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    const sid = !identity.error && identity.status === 0 ? identity.stdout?.match(/S-1-5-[0-9-]+/)?.[0] : undefined;
     if (!sid) return fail('RECOVERY_PERMISSIONS', '无法确认恢复点访问权限。');
     // Replace rather than append ACLs: pre-existing explicit Everyone grants must not survive.
     const literal = root.replace(/'/g, "''");
-    const script = `$ErrorActionPreference='Stop'; $acl=New-Object System.Security.AccessControl.DirectorySecurity; $acl.SetAccessRuleProtection($true,$false); $sid=New-Object System.Security.Principal.SecurityIdentifier('${sid}'); $acl.SetOwner($sid); $rule=New-Object System.Security.AccessControl.FileSystemAccessRule($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'); $acl.AddAccessRule($rule); [System.IO.Directory]::SetAccessControl('${literal}',$acl)`;
-    const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { windowsHide: true, encoding: 'utf8' });
-    if (result.status !== 0) return fail('RECOVERY_PERMISSIONS', '无法限制恢复点访问权限，未复制配置或密钥。');
+    const script = `$ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; $acl=New-Object System.Security.AccessControl.DirectorySecurity; $acl.SetAccessRuleProtection($true,$false); $sid=New-Object System.Security.Principal.SecurityIdentifier('${sid}'); $acl.SetOwner($sid); $rule=New-Object System.Security.AccessControl.FileSystemAccessRule($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'); $acl.AddAccessRule($rule); [System.IO.Directory]::SetAccessControl('${literal}',$acl)`;
+    const result = spawnSync(
+      'powershell.exe',
+      ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+      {
+        windowsHide: true,
+        encoding: 'utf8',
+        timeout: RECOVERY_PERMISSIONS_TIMEOUT_MS,
+        maxBuffer: RECOVERY_PERMISSIONS_MAX_BUFFER_BYTES,
+        stdio: ['ignore', 'pipe', 'pipe']
+      }
+    );
+    if (result.error || result.status !== 0) return fail('RECOVERY_PERMISSIONS', '无法限制恢复点访问权限，未复制配置或密钥。');
   } else fs.chmodSync(root, 0o700);
 }
 function shaFile(filename: string): string {
@@ -113,7 +134,11 @@ function validateSnapshotConfiguration(filename: string, partial: string, config
     return typeof password === 'string';
   } finally { db.close(); }
 }
-function acquire(root: string, owner: { pid: number; id: string; startedAt: string; reason: RecoveryReason }) {
+function acquire(
+  root: string,
+  owner: ProcessIdentity & { id: string; startedAt: string; reason: RecoveryReason },
+  staleAfterMs = 15 * 60_000
+) {
   const lock = path.join(root, '.recovery-lock');
   try { fs.mkdirSync(lock); } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
@@ -121,7 +146,11 @@ function acquire(root: string, owner: { pid: number; id: string; startedAt: stri
     if (!observed.isDirectory() || observed.isSymbolicLink()) return fail('RECOVERY_UNSAFE_PATH', '恢复点锁目录异常，未接管。');
     let priorText: string | null = null;
     let live = true;
-    try { priorText = fs.readFileSync(path.join(lock, 'owner.json'), 'utf8'); const prior = JSON.parse(priorText); try { process.kill(prior.pid, 0); } catch (e) { live = (e as NodeJS.ErrnoException).code !== 'ESRCH'; } } catch { live = Date.now() - observed.mtimeMs < 10 * 60_000; }
+    try {
+      priorText = fs.readFileSync(path.join(lock, 'owner.json'), 'utf8');
+      const prior = JSON.parse(priorText) as LockOwnerDescriptor;
+      live = isLockOwnerAlive(prior, { staleAfterMs: Math.max(staleAfterMs, 15 * 60_000) });
+    } catch { live = Date.now() - observed.mtimeMs < 10 * 60_000; }
     if (live) return fail('RECOVERY_BUSY', '已有恢复点正在生成，请等待其完成。');
     // Reapers arbitrate inside the observed lock, then recheck identity/owner. A
     // competing worker may already have replaced it between observation and mkdir.
@@ -165,7 +194,7 @@ export async function generateRecoveryPoint(config: ApplicationRecoveryConfig, r
   const id = `point-${startedAt.replace(/[^0-9]/g, '')}-${crypto.randomUUID()}`;
   const root = validateRecoveryRoot(config);
   secureDirectory(root);
-  const release = acquire(root, { pid: process.pid, id, startedAt, reason });
+  const release = acquire(root, { ...getCurrentProcessIdentity(), id, startedAt, reason }, config.timeoutMs);
   const partial = path.join(root, `.partial-${id}`);
   let source: DatabaseSync | undefined;
   try {
@@ -175,9 +204,20 @@ export async function generateRecoveryPoint(config: ApplicationRecoveryConfig, r
     }
     fs.mkdirSync(partial, { mode: 0o700 });
     const inputs = collectInputs(config);
-    const sourceSize = fs.statSync(config.sourceDbPath).size;
-    const space = fs.statfsSync(root);
-    if (space.bavail * space.bsize < sourceSize * 2 + inputs.files.reduce((n, file) => n + file.bytes, 0) + 16 * 1024 * 1024) return fail('RECOVERY_NO_SPACE', '恢复点目录剩余空间不足。');
+    const sourceSize = estimateSqliteTotalBytesSync(config.sourceDbPath);
+    const requiredBytes = sourceSize * 2 + inputs.files.reduce((n, file) => n + file.bytes, 0) + 16 * 1024 * 1024;
+    try {
+      diskSpaceGuard.assertSufficientSpaceSync({
+        targetPath: root,
+        role: 'backupRoot',
+        requiredBytes
+      });
+    } catch (error) {
+      if (error instanceof InsufficientDiskSpaceError) {
+        return fail('RECOVERY_NO_SPACE', error.message);
+      }
+      throw error;
+    }
     source = new DatabaseSync(config.sourceDbPath, { readOnly: true });
     source.exec('PRAGMA busy_timeout=5000');
     const expected = inventory(source);

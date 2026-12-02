@@ -21,7 +21,10 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     throw new Error(`Unknown migrate flag(s): ${flags.join(', ')}`);
   }
 
-  const result = runStartupMigrations();
+  const result = runStartupMigrations({
+    allowRecentValidationStamp: false,
+    writeValidationStamp: true
+  });
 
   if (!result.usedInMemoryDatabase && result.baselineInserted) {
     log.info('Marked existing SQLite database as Dbmate baseline');

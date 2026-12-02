@@ -171,6 +171,7 @@ test('unhealthy or mismatched runtime returns nonzero and requests only public e
     { health: { ...normalV1, authState: 'corrupt' }, client: info },
     { health: { ...normalV1, capabilities: { ...normalV1.capabilities, databaseWritable: false } }, client: info },
     { health: { ...normalV1, storage: { ...normalV1.storage, persistenceMode: 'blocked' } }, client: info },
+    { health: { ...normalV1, runtime: { nodeVersion: 'v24.21.0', buildNodeVersion: 'v22.16.0', majorAligned: false } }, client: info },
     { health: normal, client: another },
     { health: { ...normal, build: another }, client: another },
   ]
@@ -230,6 +231,7 @@ test('runtime makes only bounded GETs to explicitly selected loopback fixture', 
         ok: true,
         timestamp: '2026-11-28T00:00:00.000Z',
         build: info,
+        runtime: { nodeVersion: 'v24.21.0', buildNodeVersion: 'v24.21.0', majorAligned: true },
         readiness: 'ready',
         authState: 'enabled',
         storage: { available: true, reason: null, usingInMemoryDatabase: false, persistenceMode: 'persistent', libraryIdentityState: 'unverified' },
@@ -247,7 +249,10 @@ test('runtime makes only bounded GETs to explicitly selected loopback fixture', 
   assert.equal(v1Result.ok, true)
   assert.equal(v1Result.health.readiness, 'ready')
   assert.equal(v1Result.health.authState, 'enabled')
+  assert.equal(v1Result.health.persistenceMode, 'persistent')
+  assert.equal(v1Result.health.writable, true)
   assert.equal(v1Result.health.databaseWritable, true)
+  assert.equal(v1Result.health.runtime.majorAligned, true)
   mode = 'redirect'
   await assert.rejects(probeRuntime({ baseUrl }), /unexpected HTTP status 302/)
   mode = 'oversized'

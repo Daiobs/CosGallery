@@ -17,6 +17,14 @@ import { reviewPlanHash, type LocalIngestReviewPlan } from './local-ingest-revie
 import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js';
 import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
 import { storageService } from './storage-service.js';
+import { shutdownCoordinator } from './shutdown-coordinator.js';
+import {
+  clearReviewSessionOwnerIdentity,
+  getCurrentProcessIdentity,
+  inspectLockOwnerLiveness,
+  readReviewSessionOwnerIdentity,
+  writeReviewSessionOwnerIdentity
+} from '../utils/process-identity.js';
 
 /** Explicit review guards are conflicts; unexpected I/O/programming errors are not. */
 export class LocalReviewError extends Error {}
@@ -56,14 +64,36 @@ type Row = { id: string; creator_id: number; target_key: string; target_json: st
 type ActionRow = { relative_path: string; source_path: string; quarantine_path: string;
   fingerprint_json: string; state: 'intent' | 'moved' };
 const active = new Map<string, Promise<void>>();
+export async function waitForLocalReviewWebIdle(): Promise<void> {
+  while (active.size > 0) {
+    await Promise.allSettled([...active.values()]);
+  }
+}
 const reviewRulesVersion = 2;
 const encoded = (value: unknown) => JSON.stringify(value);
 const same = (left: unknown, right: unknown) => encoded(left) === encoded(right);
 const targetKey = (target: LocalReviewTarget) => target.kind === 'stage3' ? `stage3:${target.jobId}` : `admission:${target.planId}:${target.itemKey}`;
-function alive(pid: number): boolean { try { process.kill(pid, 0); return true; } catch (error) {
-  if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
-  throw new LocalReviewError('审核所有者进程状态无法确认；保留现场。');
-} }
+function isReviewOwnerAlive(
+  db: DatabaseSync,
+  sessionId: string,
+  ownerPid: number | null,
+  updatedAt: string
+): boolean {
+  if (!ownerPid) return false;
+  const sidecar = readReviewSessionOwnerIdentity(db, sessionId);
+  const matched = sidecar && sidecar.pid === ownerPid ? sidecar : null;
+  const liveness = inspectLockOwnerLiveness({
+    pid: ownerPid,
+    processStartTimeMs: matched?.processStartTimeMs ?? null,
+    hostname: matched?.hostname ?? null,
+    acquiredAt: matched?.acquiredAt ?? null,
+    heartbeatAt: matched?.heartbeatAt ?? updatedAt
+  });
+  if (liveness.reason === 'unknown_permission') {
+    throw new LocalReviewError('审核所有者进程状态无法确认；保留现场。');
+  }
+  return liveness.alive;
+}
 async function exists(filename: string) { try { await fs.lstat(filename); return true; } catch (error) {
   if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error;
 } }
@@ -116,7 +146,7 @@ export class LocalReviewWebService {
     const row = this.db.prepare(`SELECT ${projection} FROM local_review_web_sessions WHERE id=?`).get(sessionId) as Row | undefined;
     if (!row) throw new LocalReviewError('审核批次不存在。');
     if (['preparing', 'submitted', 'running'].includes(row.status) && !active.has(row.id)
-      && (!row.owner_pid || !alive(row.owner_pid))) {
+      && (!row.owner_pid || !isReviewOwnerAlive(this.db, row.id, row.owner_pid, row.updated_at))) {
       this.update(row.id, { status: 'interrupted', phase: 'interrupted', owner_pid: null, error: '服务进程已中断；原范围保留，请明确继续。' });
       return this.row(sessionId, lightweight);
     }
@@ -128,6 +158,11 @@ export class LocalReviewWebService {
     const fields = Object.keys(data) as Array<keyof typeof data>;
     this.db.prepare(`UPDATE local_review_web_sessions SET ${fields.map(name => `${name}=?`).join(',')} WHERE id=?`)
       .run(...fields.map(name => data[name] as string | number | null), sessionId);
+    if (values.owner_pid === null) {
+      clearReviewSessionOwnerIdentity(this.db, sessionId);
+    } else if (values.owner_pid === process.pid) {
+      writeReviewSessionOwnerIdentity(this.db, sessionId, getCurrentProcessIdentity());
+    }
   }
 
   private folderState(target: Extract<LocalReviewTarget, { kind: 'admission' }>, creatorId: number) {
@@ -163,6 +198,7 @@ export class LocalReviewWebService {
   }
 
   create(input: unknown) {
+    shutdownCoordinator.assertNotDraining('local review session creation');
     assertStoragePersistentWritable(storageService, 'local review session creation');
     const request = z.object({ creatorId: id, target: localReviewTargetSchema, requestKey: key }).strict().parse(input);
     const previous = this.db.prepare('SELECT id,creator_id,target_key FROM local_review_web_sessions WHERE request_key=?').get(request.requestKey) as { id: string; creator_id: number; target_key: string } | undefined;
@@ -179,6 +215,7 @@ export class LocalReviewWebService {
     const sessionId = randomUUID(), now = new Date().toISOString();
     this.db.prepare(`INSERT INTO local_review_web_sessions(id,creator_id,target_key,target_json,request_key,status,phase,owner_pid,created_at,updated_at)
       VALUES(?,?,?,?,?,'preparing','inspecting',?,?,?)`).run(sessionId, request.creatorId, targetKey(request.target), encoded(request.target), request.requestKey, process.pid, now, now);
+    writeReviewSessionOwnerIdentity(this.db, sessionId, getCurrentProcessIdentity());
     this.schedule(sessionId, () => this.inspect(sessionId));
     return this.get(sessionId);
   }
@@ -209,6 +246,7 @@ export class LocalReviewWebService {
 
   /** Only an explicit refresh may replace unconfirmed preview evidence. */
   refresh(sessionId: string, requestKey: string) {
+    shutdownCoordinator.assertNotDraining('local review session refresh');
     assertStoragePersistentWritable(storageService, 'local review session refresh');
     key.parse(requestKey); const row = this.row(sessionId);
     if (row.choices_json || row.recovery_json || this.db.prepare('SELECT 1 FROM local_review_web_file_actions WHERE session_id=? LIMIT 1').get(sessionId))
@@ -223,6 +261,7 @@ export class LocalReviewWebService {
       AND NOT EXISTS(SELECT 1 FROM local_review_web_file_actions WHERE session_id=?)`)
       .run(process.pid, new Date().toISOString(), sessionId, row.updated_at, sessionId);
     if (!changed.changes) throw new LocalReviewError('审核状态已变化，请读取最新状态。');
+    writeReviewSessionOwnerIdentity(this.db, sessionId, getCurrentProcessIdentity());
     this.schedule(sessionId, () => this.inspect(sessionId));
     return this.get(sessionId);
   }
@@ -247,6 +286,14 @@ export class LocalReviewWebService {
 
   /** Test/maintenance wait only. HTTP never awaits the long operation. */
   async wait(sessionId: string) { await active.get(sessionId); return this.get(sessionId); }
+
+  static waitForIdle(): Promise<void> {
+    return waitForLocalReviewWebIdle();
+  }
+
+  waitForIdle(): Promise<void> {
+    return waitForLocalReviewWebIdle();
+  }
 
   private async classify(root: string, relativePath: string, size: number, stage3: boolean): Promise<LocalReviewFile> {
     const extension = path.extname(relativePath).toLowerCase();
@@ -314,6 +361,7 @@ export class LocalReviewWebService {
   }
 
   execute(sessionId: string, input: unknown) {
+    shutdownCoordinator.assertNotDraining('local review execution');
     assertStoragePersistentWritable(storageService, 'local review execution');
     const confirmation = localReviewExecuteSchema.parse(input), row = this.row(sessionId);
     if (row.choices_json) {
@@ -340,11 +388,13 @@ export class LocalReviewWebService {
     const current = this.row(sessionId);
     if (current.choices_json !== encoded(confirmation)) throw new LocalReviewError('并发确认已变化，请刷新。');
     if (!changed.changes) return this.get(sessionId);
+    writeReviewSessionOwnerIdentity(this.db, sessionId, getCurrentProcessIdentity());
     this.schedule(sessionId, () => this.perform(sessionId));
     return this.get(sessionId);
   }
 
   retry(sessionId: string, requestKey: string) {
+    shutdownCoordinator.assertNotDraining('local review retry');
     assertStoragePersistentWritable(storageService, 'local review retry');
     key.parse(requestKey); const row = this.row(sessionId);
     if (['running', 'submitted', 'preparing', 'completed'].includes(row.status)) return this.get(sessionId);
@@ -353,6 +403,7 @@ export class LocalReviewWebService {
       WHERE id=? AND status=? AND updated_at=?`).run(row.choices_json ? 'submitted' : 'preparing', process.pid,
         new Date().toISOString(), sessionId, row.status, row.updated_at);
     if (!changed.changes) return this.get(sessionId);
+    writeReviewSessionOwnerIdentity(this.db, sessionId, getCurrentProcessIdentity());
     this.schedule(sessionId, () => row.choices_json ? this.perform(sessionId) : this.inspect(sessionId));
     return this.get(sessionId);
   }

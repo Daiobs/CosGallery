@@ -3,9 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 
 import type express from 'express';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 type ApiModule = typeof import('../src/routes/api.js');
+type DatabaseModule = typeof import('../src/db/database.js');
 type EnvModule = typeof import('../src/config/env.js');
 
 interface MockResponse {
@@ -26,6 +27,7 @@ describe.sequential('admin route rate limiting', () => {
   let tempRoot = '';
   let apiRouter: ApiModule['apiRouter'];
   let appConfig: EnvModule['appConfig'];
+  let databaseManager: DatabaseModule['databaseManager'] | undefined;
 
   beforeAll(async () => {
     tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'insta-admin-rate-limit-'));
@@ -39,11 +41,13 @@ describe.sequential('admin route rate limiting', () => {
   });
 
   beforeEach(async () => {
+    databaseManager?.close();
     await fs.rm(tempRoot, { recursive: true, force: true });
     await fs.mkdir(tempRoot, { recursive: true });
 
     vi.resetModules();
     ({ appConfig } = await import('../src/config/env.js'));
+    ({ databaseManager } = await import('../src/db/database.js'));
     ({ apiRouter } = await import('../src/routes/api.js'));
 
     await Promise.all([
@@ -54,13 +58,18 @@ describe.sequential('admin route rate limiting', () => {
     ]);
   });
 
+  afterEach(() => {
+    databaseManager?.close();
+  });
+
   afterAll(async () => {
+    databaseManager?.close();
     vi.unstubAllEnvs();
     vi.resetModules();
     await fs.rm(tempRoot, { recursive: true, force: true });
   });
 
-  it('does not attach the mutation rate limiter to admin stats', () => {
+  it('does not attach the mutation rate limiter to admin stats', async () => {
     const handlers = getRouteHandlers('/admin/stats', 'get');
 
     expect(handlers.length).toBeGreaterThanOrEqual(2);
@@ -71,7 +80,7 @@ describe.sequential('admin route rate limiting', () => {
     for (let attempt = 0; attempt < 12; attempt += 1) {
       const response = createResponse();
 
-      terminalHandler(request, response as unknown as express.Response, vi.fn());
+      await terminalHandler(request, response as unknown as express.Response, vi.fn());
 
       expect(response.status).not.toHaveBeenCalled();
       expect(response.json).toHaveBeenCalledOnce();

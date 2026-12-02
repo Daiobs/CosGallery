@@ -1,6 +1,6 @@
 import net from 'node:net';
 import path from 'node:path';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { defineConfig, loadEnv, type Plugin } from 'vite';
@@ -49,6 +49,35 @@ async function resolveDevClientPort(basePort: number, host: string): Promise<num
   throw new Error(`No available Vite client port found in range ${basePort}-${basePort + DEV_CLIENT_PORT_RANGE_SIZE - 1}.`);
 }
 
+export const SW_CACHE_VERSION_PLACEHOLDER = '__COSGALLERY_SW_CACHE_VERSION__';
+
+export function formatSwCacheStamp(info: {
+  version?: string | null;
+  commit?: string | null;
+  tree?: string | null;
+  dirty?: boolean | null;
+  builtAt?: string | null;
+}): string {
+  const sanitize = (value: string) => value.replace(/[^a-zA-Z0-9._-]/g, '-');
+  const versionPart = info.version ? `v${sanitize(info.version)}` : 'v0';
+  const commitPart = info.commit ? sanitize(info.commit.slice(0, 12)) : 'nogit';
+  const treePart = info.tree ? sanitize(info.tree.slice(0, 8)) : '';
+  const dirtyPart = info.dirty ? 'dirty' : '';
+  const builtAtMs = info.builtAt ? Date.parse(info.builtAt) : Number.NaN;
+  const timePart = Number.isFinite(builtAtMs) ? String(builtAtMs) : String(Date.now());
+  return [versionPart, commitPart, treePart, dirtyPart, timePart].filter(Boolean).join('-');
+}
+
+export function stampServiceWorkerSource(
+  source: string,
+  info: Parameters<typeof formatSwCacheStamp>[0]
+): string {
+  if (!source.includes(SW_CACHE_VERSION_PLACEHOLDER)) {
+    throw new Error(`Service worker template is missing placeholder ${SW_CACHE_VERSION_PLACEHOLDER}.`);
+  }
+  return source.replaceAll(SW_CACHE_VERSION_PLACEHOLDER, formatSwCacheStamp(info));
+}
+
 export function recoveryFileProtection(backupRoot: string): Plugin {
   return privateDevelopmentFiles([backupRoot]);
 }
@@ -73,7 +102,21 @@ export default defineConfig(async ({ command, mode }) => {
       __INTLIFY_PROD_DEVTOOLS__: JSON.stringify(false)
     },
     plugins: [
-      { name: 'cosgallery-build-identity', generateBundle() { this.emitFile({ type: 'asset', fileName: 'build-info.json', source: JSON.stringify(buildInfo, null, 2) }); } },
+      {
+        name: 'cosgallery-build-identity',
+        generateBundle() {
+          this.emitFile({
+            type: 'asset',
+            fileName: 'build-info.json',
+            source: JSON.stringify(buildInfo, null, 2)
+          });
+        },
+        writeBundle(outputOptions: { dir?: string }) {
+          const outDir = outputOptions.dir ?? path.resolve(configDirectory, 'dist');
+          const swTemplate = readFileSync(path.resolve(configDirectory, 'public', 'sw.js'), 'utf-8');
+          writeFileSync(path.join(outDir, 'sw.js'), stampServiceWorkerSource(swTemplate, buildInfo), 'utf-8');
+        }
+      },
       privateDevelopmentFiles([
         backupRoot,
         ...['DATA_ROOT', 'GALLERY_ROOT', 'DB_DIR', 'THUMBNAILS_DIR', 'PREVIEWS_DIR']

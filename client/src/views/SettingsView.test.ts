@@ -3,7 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import * as galleryApi from '../api/gallery';
-import type { AppStats, AppStatus, HealthResponseV1, PlacesStatus, ScanSafetyGuardReport } from '../types/api';
+import type { AdminDiagnosticsResponse, AppStats, AppStatus, HealthResponseV1, PlacesStatus, ScanSafetyGuardReport } from '../types/api';
 import { useAppStore } from '../stores/app';
 import { useAuthStore } from '../stores/auth';
 import SettingsView from './SettingsView.vue';
@@ -148,6 +148,81 @@ function createHealthResponse(overrides: Partial<HealthResponseV1> = {}): Health
   };
 }
 
+function createAdminDiagnosticsResponse(
+  overrides: Partial<AdminDiagnosticsResponse> = {}
+): AdminDiagnosticsResponse {
+  return {
+    generatedAt: '2026-12-02T00:00:00.000Z',
+    readiness: 'ready',
+    draining: false,
+    persistence: {
+      mode: 'persistent',
+      writable: true,
+      usingInMemoryDatabase: false,
+      errorCode: null,
+      databaseSizeBytes: 256 * 1024 * 1024
+    },
+    library: {
+      available: true,
+      identityState: 'verified',
+      rebuildRequired: false,
+      topologyValid: true,
+      topologyIssueCount: 0,
+      sanitizedReason: null
+    },
+    auth: {
+      state: 'uninitialized',
+      enabled: false,
+      corrupt: false
+    },
+    runtime: {
+      nodeVersion: 'v24.21.0',
+      buildNodeVersion: 'v24.21.0',
+      majorAligned: true,
+      appVersion: '1.2.2',
+      commit: '96f7622a7212c334b52b691fecf3f13df1133821',
+      dirty: false,
+      builtAt: '2026-12-02T00:00:00.000Z'
+    },
+    catalog: {
+      updaterRunning: true,
+      updaterStopping: false,
+      restartScheduled: false,
+      publication: 14,
+      totalCreators: 20,
+      pendingCreators: 0,
+      failedCreators: 0,
+      latestGeneratedAt: '2026-12-02T00:00:00.000Z',
+      lastPublishedAt: '2026-12-02T00:00:00.000Z',
+      lastFailureAt: null
+    },
+    operations: {
+      scanRunning: false,
+      activeLocalIngestJobs: 0,
+      activeLocalAdmissionBatches: 0,
+      activeLocalReviewSessions: 0,
+      pendingRemovalOperations: 0,
+      activeMediaTrashCount: 0,
+      activeWorkRemovalTrashCount: 0
+    },
+    recoveryPoints: {
+      autoEnabled: true,
+      totalCount: 3,
+      dailyCount: 3,
+      nonDailyCount: 0,
+      latestCreatedAt: '2026-12-02T00:00:00.000Z'
+    },
+    volumes: [
+      { role: 'gallery', available: true, freeBytes: 120 * 1024 * 1024 * 1024, totalBytes: 500 * 1024 * 1024 * 1024, lowSpaceWarning: false },
+      { role: 'database', available: true, freeBytes: 80 * 1024 * 1024 * 1024, totalBytes: 256 * 1024 * 1024 * 1024, lowSpaceWarning: false },
+      { role: 'thumbnails', available: true, freeBytes: 80 * 1024 * 1024 * 1024, totalBytes: 256 * 1024 * 1024 * 1024, lowSpaceWarning: false },
+      { role: 'previews', available: true, freeBytes: 80 * 1024 * 1024 * 1024, totalBytes: 256 * 1024 * 1024 * 1024, lowSpaceWarning: false },
+      { role: 'backup', available: true, freeBytes: 80 * 1024 * 1024 * 1024, totalBytes: 256 * 1024 * 1024 * 1024, lowSpaceWarning: false }
+    ],
+    ...overrides
+  };
+}
+
 function createPlacesStatus(prepared = false): PlacesStatus {
   return {
     prepared,
@@ -203,6 +278,7 @@ describe('SettingsView', () => {
     });
     vi.spyOn(galleryApi, 'fetchAdminStats').mockResolvedValue(createAppStats());
     vi.spyOn(galleryApi, 'fetchHealth').mockResolvedValue(createHealthResponse());
+    vi.spyOn(galleryApi, 'fetchAdminDiagnostics').mockResolvedValue(createAdminDiagnosticsResponse());
   });
 
   it('places recovery points in the default library controls rather than access settings', async () => {
@@ -1717,6 +1793,235 @@ describe('SettingsView', () => {
       await flushPromises();
       expect(healthSpy).toHaveBeenCalledTimes(3);
       expect(wrapper.find('[data-test="status-health-stale"]').exists()).toBe(true);
+      wrapper.unmount();
+    });
+  });
+
+  describe('W2-UX3A admin stats deduplication and lightweight scan warm-up', () => {
+    it('fetches /api/admin/stats only once on cold mount when appStore.stats is empty and hydrates appStore from it', async () => {
+      const appStore = useAppStore();
+      appStore.$patch({ stats: null, loadingStats: false });
+      const hydratedStats = createAppStats();
+      hydratedStats.indexedPosts = 77;
+      hydratedStats.preferences.defaultHomeFeedMode = 'recent';
+      hydratedStats.preferences.accentColor = 'teal';
+      hydratedStats.excludedFolders.customExcludedFolders = ['Archive/raw'];
+
+      const fetchAdminStatsSpy = vi.spyOn(galleryApi, 'fetchAdminStats').mockResolvedValue(hydratedStats);
+      const fetchStatusSpy = vi.spyOn(galleryApi, 'fetchStats').mockResolvedValue(createAppStatus());
+      const appStoreFetchSpy = vi.spyOn(appStore, 'fetchStats');
+      vi.spyOn(galleryApi, 'fetchPlacesStatus').mockResolvedValue(createPlacesStatus());
+
+      const wrapper = mountSettingsView();
+      await flushPromises();
+
+      expect(fetchAdminStatsSpy).toHaveBeenCalledTimes(1);
+      expect(fetchStatusSpy).not.toHaveBeenCalled();
+      expect(appStoreFetchSpy).not.toHaveBeenCalled();
+      expect(appStore.stats?.indexedPosts).toBe(77);
+      expect(appStore.accentColor).toBe('teal');
+      expect(document.documentElement.dataset.accent).toBe('teal');
+
+      await openGeneralSettingsSidebarTab(wrapper);
+      expect(wrapper.get<HTMLTextAreaElement>('textarea').element.value).toBe('Archive/raw');
+      wrapper.unmount();
+    });
+
+    it('polls lightweight /api/admin/scan-progress in warmScanStatus instead of firing /api/admin/stats', async () => {
+      vi.useFakeTimers();
+      const appStore = useAppStore();
+      appStore.$patch({ stats: createAppStatus() });
+      const fetchAdminStatsSpy = vi.spyOn(galleryApi, 'fetchAdminStats').mockResolvedValue(createAppStats());
+      const fetchStatusSpy = vi.spyOn(galleryApi, 'fetchStats').mockResolvedValue(createAppStatus());
+      const startPollingSpy = vi.spyOn(appStore, 'startStatsPolling').mockImplementation(() => {});
+      vi.spyOn(galleryApi, 'fetchPlacesStatus').mockResolvedValue(createPlacesStatus());
+      vi.spyOn(useFoldersStore(), 'fetchFolders').mockResolvedValue();
+      vi.spyOn(useFeedStore(), 'loadInitial').mockResolvedValue();
+
+      const idleProgress = createAppStatus().scan;
+      const activeProgress = {
+        ...idleProgress,
+        isScanning: true,
+        scanReason: 'manual' as const,
+        phase: 'discovery' as const
+      };
+      const scanProgressSpy = vi
+        .spyOn(galleryApi, 'fetchAdminScanProgress')
+        .mockResolvedValueOnce(idleProgress)
+        .mockResolvedValueOnce(activeProgress);
+
+      let resolveScan!: (value: { ok: boolean; lastScan: null; archiveCatalog: null }) => void;
+      vi.spyOn(galleryApi, 'triggerManualScan').mockReturnValue(
+        new Promise((resolve) => {
+          resolveScan = resolve;
+        })
+      );
+
+      const wrapper = mountSettingsView();
+      try {
+        await flushPromises();
+        expect(fetchAdminStatsSpy).toHaveBeenCalledTimes(1);
+
+        const scanButton = wrapper.findAll('button').find((button) => button.text() === 'Run Scan Library')!;
+        await scanButton.trigger('click');
+        await flushPromises();
+
+        // First warm poll at 150ms -> scan not yet active; MUST use scan-progress, NOT /api/admin/stats.
+        await vi.advanceTimersByTimeAsync(150);
+        await flushPromises();
+        expect(scanProgressSpy).toHaveBeenCalledTimes(1);
+        expect(fetchAdminStatsSpy).toHaveBeenCalledTimes(1);
+
+        // Second warm poll at +250ms -> scan is now active; hands off to appStore.startStatsPolling() and stops warming.
+        await vi.advanceTimersByTimeAsync(250);
+        await flushPromises();
+        expect(scanProgressSpy).toHaveBeenCalledTimes(2);
+        expect(appStore.stats?.scan.isScanning).toBe(true);
+        expect(startPollingSpy).toHaveBeenCalledTimes(1);
+        expect(fetchAdminStatsSpy).toHaveBeenCalledTimes(1);
+
+        // Further time elapsing must NOT fire additional warm polls or /api/admin/stats calls.
+        await vi.advanceTimersByTimeAsync(2000);
+        await flushPromises();
+        expect(scanProgressSpy).toHaveBeenCalledTimes(2);
+        expect(fetchAdminStatsSpy).toHaveBeenCalledTimes(1);
+
+        // Finishing the scan refreshes /api/admin/stats exactly once (plus lightweight /api/status).
+        resolveScan({ ok: true, lastScan: null, archiveCatalog: null });
+        await flushPromises();
+        expect(fetchAdminStatsSpy).toHaveBeenCalledTimes(2);
+        expect(fetchStatusSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        wrapper.unmount();
+        vi.clearAllTimers();
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  describe('W2-UX1 collapsible runtime & storage diagnostics panel and localized API errors', () => {
+    async function openStatusTab(wrapper: ReturnType<typeof mountSettingsView>) {
+      const statusButton = wrapper
+        .findAll('button')
+        .find((button) => ['Status', '状态', 'Estado'].some((label) => button.text().includes(label)));
+      expect(statusButton).toBeDefined();
+      await statusButton!.trigger('click');
+      await flushPromises();
+    }
+
+    it('loads /api/admin/diagnostics lazily in Status tab, collapses by default, and renders alerts, recovery reminder, volume low-space badge, and Node mismatch', async () => {
+      useAppStore().$patch({ stats: createAppStatus() });
+      vi.spyOn(galleryApi, 'fetchPlacesStatus').mockResolvedValue(createPlacesStatus());
+      const diagSpy = vi.spyOn(galleryApi, 'fetchAdminDiagnostics').mockResolvedValue(
+        createAdminDiagnosticsResponse({
+          runtime: {
+            nodeVersion: 'v24.21.0',
+            buildNodeVersion: 'v22.16.0',
+            majorAligned: false,
+            appVersion: '1.2.2',
+            commit: 'abcdef1234567890abcdef1234567890abcdef12',
+            dirty: false,
+            builtAt: '2026-12-02T00:00:00.000Z'
+          },
+          catalog: {
+            updaterRunning: true,
+            updaterStopping: false,
+            restartScheduled: false,
+            publication: 42,
+            totalCreators: 10,
+            pendingCreators: 2,
+            failedCreators: 1,
+            latestGeneratedAt: '2026-12-02T00:00:00.000Z',
+            lastPublishedAt: '2026-12-02T00:00:00.000Z',
+            lastFailureAt: null
+          },
+          operations: {
+            scanRunning: false,
+            activeLocalIngestJobs: 1,
+            activeLocalAdmissionBatches: 2,
+            activeLocalReviewSessions: 1,
+            pendingRemovalOperations: 1,
+            activeMediaTrashCount: 4,
+            activeWorkRemovalTrashCount: 2
+          },
+          recoveryPoints: {
+            autoEnabled: true,
+            totalCount: 5,
+            dailyCount: 3,
+            nonDailyCount: 2,
+            latestCreatedAt: '2026-12-02T00:00:00.000Z'
+          },
+          volumes: [
+            { role: 'gallery', available: true, freeBytes: 2 * 1024 * 1024 * 1024, totalBytes: 500 * 1024 * 1024 * 1024, lowSpaceWarning: true },
+            { role: 'database', available: true, freeBytes: 50 * 1024 * 1024 * 1024, totalBytes: 256 * 1024 * 1024 * 1024, lowSpaceWarning: false },
+            { role: 'thumbnails', available: true, freeBytes: 50 * 1024 * 1024 * 1024, totalBytes: 256 * 1024 * 1024 * 1024, lowSpaceWarning: false },
+            { role: 'previews', available: true, freeBytes: 50 * 1024 * 1024 * 1024, totalBytes: 256 * 1024 * 1024 * 1024, lowSpaceWarning: false },
+            { role: 'backup', available: false, freeBytes: null, totalBytes: null, lowSpaceWarning: false }
+          ]
+        })
+      );
+
+      const wrapper = mountSettingsView();
+      await flushPromises();
+
+      // Does not fire diagnostics fetch while on the default Library tab.
+      expect(diagSpy).not.toHaveBeenCalled();
+
+      await openStatusTab(wrapper);
+      expect(diagSpy).toHaveBeenCalledTimes(1);
+
+      // Collapsed by default, but critical summary badges are visible immediately.
+      expect(wrapper.find('[data-test="status-diagnostics-card"]').exists()).toBe(true);
+      expect(wrapper.find('[data-test="status-diagnostics-body"]').exists()).toBe(false);
+      expect(wrapper.get('[data-test="diagnostics-badge-runtime"]').text()).toContain('Node major mismatch');
+      expect(wrapper.get('[data-test="diagnostics-badge-low-space"]').text()).toContain('1 low-space volume');
+      expect(wrapper.get('[data-test="diagnostics-badge-nondaily"]').text()).toContain('2 non-daily recovery point');
+      expect(wrapper.get('[data-test="diagnostics-badge-active-ops"]').text()).toContain('5 active task');
+
+      // Expand details and inspect all diagnostic panels.
+      await wrapper.get('[data-test="status-diagnostics-toggle"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.find('[data-test="status-diagnostics-body"]').exists()).toBe(true);
+      expect(wrapper.get('[data-test="diagnostics-runtime"]').text()).toContain('v24.21.0');
+      expect(wrapper.get('[data-test="diagnostics-runtime"]').text()).toContain('v22.16.0');
+      expect(wrapper.get('[data-test="diagnostics-catalog"]').text()).toContain('256 MiB');
+      expect(wrapper.get('[data-test="diagnostics-catalog"]').text()).toContain('#42');
+      expect(wrapper.get('[data-test="diagnostics-operations"]').text()).toContain('4');
+      expect(wrapper.get('[data-test="diagnostics-nondaily-reminder"]').text()).toContain('2 non-daily recovery point');
+      expect(wrapper.get('[data-test="diagnostics-volume-gallery"]').find('[data-test="diagnostics-volume-low-space"]').exists()).toBe(true);
+      expect(wrapper.get('[data-test="diagnostics-volume-backup"]').text()).toContain('Unavailable');
+      wrapper.unmount();
+    });
+
+    it('renders localized user-facing API error summaries in zh/en with technical details and retry on diagnostics failure', async () => {
+      const appStore = useAppStore();
+      appStore.setLocale('zh', { persist: false });
+      appStore.$patch({ stats: createAppStatus() });
+      vi.spyOn(galleryApi, 'fetchPlacesStatus').mockResolvedValue(createPlacesStatus());
+      const diagSpy = vi
+        .spyOn(galleryApi, 'fetchAdminDiagnostics')
+        .mockRejectedValueOnce(
+          new RequestError('Server shutting down', 503, {
+            code: 'SERVICE_SHUTTING_DOWN',
+            message: 'Draining active hooks',
+            requestId: 'req-diag-503'
+          })
+        )
+        .mockResolvedValueOnce(createAdminDiagnosticsResponse());
+
+      const wrapper = mountSettingsView();
+      await flushPromises();
+      await openStatusTab(wrapper);
+
+      const errorNotice = wrapper.get('[data-test="settings-diagnostics-error"]');
+      expect(errorNotice.get('[data-test="technical-error-summary"]').text()).toContain('安全排空');
+      expect(errorNotice.get('[data-test="technical-error-details"]').text()).toContain('SERVICE_SHUTTING_DOWN');
+      expect(errorNotice.get('[data-test="technical-error-details"]').text()).toContain('req-diag-503');
+
+      await wrapper.get('[data-test="retry-diagnostics-button"]').trigger('click');
+      await flushPromises();
+      expect(diagSpy).toHaveBeenCalledTimes(2);
+      expect(wrapper.find('[data-test="settings-diagnostics-error"]').exists()).toBe(false);
       wrapper.unmount();
     });
   });

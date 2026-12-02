@@ -28,6 +28,47 @@ function regularFile(value, label) {
   return resolved
 }
 
+const rootPackageAppBuildFields = ['name', 'version', 'type', 'packageManager', 'engines', 'workspaces', 'dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies', 'overrides', 'pnpm']
+const rootPackageDependencyFields = ['name', 'version', 'packageManager', 'engines', 'workspaces', 'dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies', 'overrides', 'pnpm']
+const isBuildScriptName = key => key === 'build' || key.startsWith('build:') || /^(?:pre|post)?(?:install|prepare|pack|publish)$/.test(key)
+const isLifecycleScriptName = key => /^(?:pre|post)?(?:install|prepare|pack|publish)$/.test(key)
+const isAppBuildScript = entryPath => /^scripts\/(?:build-info(?!\.test\.)[^/]*\.m?[jt]s|write-build-info\.mjs|run-workspace-script\.mjs)$/.test(entryPath)
+
+function projectRootPackageJson(rawText, fields, scriptMatcher) {
+  try {
+    const parsed = JSON.parse(rawText)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const projected = {}
+    for (const field of fields) if (Object.hasOwn(parsed, field)) projected[field] = parsed[field]
+    if (parsed.scripts && typeof parsed.scripts === 'object' && !Array.isArray(parsed.scripts)) {
+      const scripts = Object.fromEntries(Object.entries(parsed.scripts).filter(([key]) => scriptMatcher(key)))
+      if (Object.keys(scripts).length > 0) projected.scripts = scripts
+    }
+    return projected
+  } catch {
+    return null
+  }
+}
+
+function projectRootPackageMaintenance(rawText) {
+  try {
+    const parsed = JSON.parse(rawText)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const projected = {}
+    for (const [key, value] of Object.entries(parsed)) {
+      if (key === 'scripts' && value && typeof value === 'object' && !Array.isArray(value)) {
+        const scripts = Object.fromEntries(Object.entries(value).filter(([scriptKey]) => !isBuildScriptName(scriptKey)))
+        if (Object.keys(scripts).length > 0) projected.scripts = scripts
+      } else if (!rootPackageAppBuildFields.includes(key)) {
+        projected[key] = value
+      }
+    }
+    return projected
+  } catch {
+    return null
+  }
+}
+
 function sourceSnapshot(root, revision) {
   sha(revision)
   const canonicalRoot = realpathSync.native(root)
@@ -44,13 +85,68 @@ function sourceSnapshot(root, revision) {
     return { mode: match[1], type: match[2], object: match[3], path: match[4] }
   })
   for (const required of ['pnpm-lock.yaml', 'package.json', 'server/package.json', 'client/package.json']) demand(entries.some(entry => entry.path === required && entry.type === 'blob'), `Missing tracked build input: ${required}`)
-  // Conservative: all tracked inputs except documentation/governance prose. No
-  // custom caller exclusions that could silently weaken artifact equivalence.
-  const inputs = entries.filter(entry => !entry.path.startsWith('docs/') && !/^[^/]+\.md$/i.test(entry.path) && !['LICENSE', 'LICENSE.md'].includes(entry.path))
-  demand(inputs.every(entry => entry.type === 'blob' && entry.mode !== '120000'), 'Build inputs cannot contain links or submodules')
-  const dependencyInputs = entries.filter(entry => !/\.md$/i.test(entry.path) && !['LICENSE', 'LICENSE.md'].includes(entry.path))
-  demand(dependencyInputs.every(entry => entry.type === 'blob' && entry.mode !== '120000'), 'Dependency inputs cannot contain links or submodules')
-  return { sha: revision, tree, buildInputs: digest(inputs), dependencyInputs: digest(dependencyInputs), lockfile: digest(entries.filter(entry => entry.path === 'pnpm-lock.yaml')), migrations: digest(entries.filter(entry => entry.path.startsWith('server/db/migrations/'))) }
+  // Stratify tracked repository inputs into:
+  // 1) appBuildInputs: server/**, client/**, lockfile/workspace/runtime pins, build-info scripts, and root package.json build/dependency fields.
+  // 2) dependencyInputs: lockfile, workspace config, .npmrc, and all workspace package.json manifests (including docs/package.json).
+  // 3) maintenanceInputs: pure maintenance scripts, CI workflows, docs prose, SECURITY.md, and non-build root package.json fields.
+  const isAppBuildEntry = entry =>
+    entry.path.startsWith('server/') ||
+    entry.path.startsWith('client/') ||
+    entry.path === 'pnpm-lock.yaml' ||
+    entry.path === 'pnpm-workspace.yaml' ||
+    entry.path === '.npmrc' ||
+    entry.path === '.node-version' ||
+    entry.path === '.nvmrc' ||
+    entry.path === 'package.json' ||
+    isAppBuildScript(entry.path)
+  const isDependencyEntry = entry =>
+    entry.path === 'pnpm-lock.yaml' ||
+    entry.path === 'pnpm-workspace.yaml' ||
+    entry.path === '.npmrc' ||
+    entry.path.endsWith('/.npmrc') ||
+    entry.path === 'package.json' ||
+    entry.path.endsWith('/package.json')
+
+  const appBuildRaw = entries.filter(isAppBuildEntry)
+  demand(appBuildRaw.every(entry => entry.type === 'blob' && entry.mode !== '120000'), 'Build inputs cannot contain links or submodules')
+  const dependencyRaw = entries.filter(isDependencyEntry)
+  demand(dependencyRaw.every(entry => entry.type === 'blob' && entry.mode !== '120000'), 'Dependency inputs cannot contain links or submodules')
+
+  const rawRootPackage = git('show', `${revision}:package.json`)
+  const rootAppBuildProjection = projectRootPackageJson(rawRootPackage, rootPackageAppBuildFields, isBuildScriptName)
+  const rootDependencyProjection = projectRootPackageJson(rawRootPackage, rootPackageDependencyFields, isLifecycleScriptName)
+  const rootMaintenanceProjection = projectRootPackageMaintenance(rawRootPackage)
+
+  const appBuildItems = appBuildRaw.map(entry =>
+    entry.path === 'package.json' && rootAppBuildProjection !== null
+      ? { path: 'package.json', mode: entry.mode, type: entry.type, fields: rootAppBuildProjection }
+      : entry
+  )
+  const dependencyItems = dependencyRaw.map(entry =>
+    entry.path === 'package.json' && rootDependencyProjection !== null
+      ? { path: 'package.json', mode: entry.mode, type: entry.type, fields: rootDependencyProjection }
+      : entry
+  )
+  const maintenanceItems = [
+    ...entries.filter(entry => !isAppBuildEntry(entry) && !isDependencyEntry(entry)),
+    ...(rootMaintenanceProjection !== null && Object.keys(rootMaintenanceProjection).length > 0
+      ? [{ path: 'package.json#maintenance', fields: rootMaintenanceProjection }]
+      : [])
+  ]
+
+  const appBuildDigest = digest(appBuildItems)
+  const dependencyDigest = digest(dependencyItems)
+  const maintenanceDigest = digest(maintenanceItems)
+  return {
+    sha: revision,
+    tree,
+    buildInputs: appBuildDigest,
+    appBuildInputs: appBuildDigest,
+    dependencyInputs: dependencyDigest,
+    maintenanceInputs: maintenanceDigest,
+    lockfile: digest(entries.filter(entry => entry.path === 'pnpm-lock.yaml')),
+    migrations: digest(entries.filter(entry => entry.path.startsWith('server/db/migrations/')))
+  }
 }
 
 function command(value, label, check, hashFile) {

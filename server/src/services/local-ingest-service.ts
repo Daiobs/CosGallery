@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, createReadStream, type Dirent } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -17,6 +18,12 @@ import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js
 import { databaseManager } from '../db/database.js';
 import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
 import { storageService } from './storage-service.js';
+import { shutdownCoordinator } from './shutdown-coordinator.js';
+import {
+  diskSpaceGuard,
+  InsufficientDiskSpaceError,
+  type DiskSpaceGuard
+} from './disk-space-guard.js';
 import { normalizeCreatorIdentity } from '../utils/creator-identity.js';
 import { ArchiveCatalogPipelineService } from './archive-catalog-pipeline-service.js';
 import { preserveDownloadStagedAt } from './archive-download-activity.js';
@@ -53,6 +60,30 @@ const VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv', '.ts']);
 const ADVERTISEMENT_EXTENSIONS = new Set(['.txt', '.html', '.htm', '.url']);
 const TEMPORARY_SUFFIXES = ['.crdownload', '.tmp', '.downloading', '.part'];
 const EXTRACTION_TIMEOUT_MS = 30 * 60 * 1000;
+const WINDOWS_RESERVED_DEVICE_NAME_PATTERN = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
+export interface ArchiveSafetyLimits {
+  maxTotalUncompressedBytes: number;
+  maxEntries: number;
+  maxSingleEntryBytes: number;
+  maxCompressionRatio: number;
+  compressionRatioThresholdBytes: number;
+}
+
+export const DEFAULT_ARCHIVE_SAFETY_LIMITS: Readonly<ArchiveSafetyLimits> = {
+  maxTotalUncompressedBytes: 32 * 1024 * 1024 * 1024, // 32 GiB
+  maxEntries: 50_000,
+  maxSingleEntryBytes: 8 * 1024 * 1024 * 1024, // 8 GiB
+  maxCompressionRatio: 200,
+  compressionRatioThresholdBytes: 256 * 1024 * 1024 // 256 MiB
+};
+
+export interface ArchiveSafetySummary {
+  entryCount: number;
+  totalUncompressedBytes: number;
+  maxEntryBytes: number;
+  compressionRatio: number;
+}
 
 export type LocalIngestStatus = 'queued' | 'running' | 'awaiting_review' | 'reconciling' | 'ingested' | 'failed';
 export type LocalIngestPhase =
@@ -142,6 +173,8 @@ export type LocalIngestRuntimeDependencies = {
   extractionTimeoutMs?: number;
   claimLeaseMs?: number;
   expectedGalleryRoot?: string;
+  archiveSafetyLimits?: Partial<ArchiveSafetyLimits>;
+  diskSpaceGuard?: DiskSpaceGuard;
 };
 
 type LocalIngestRescanResult = {
@@ -565,25 +598,166 @@ async function discoverContentRoot(levelTwoRoot: string): Promise<string> {
   }
 }
 
-function parseSevenZipEntryPaths(stdout: string): string[] {
-  const separatorIndex = stdout.indexOf('----------');
-  const body = separatorIndex >= 0 ? stdout.slice(separatorIndex) : stdout;
-  return body
-    .split(/\r?\n/)
-    .filter((line) => line.startsWith('Path = '))
-    .map((line) => line.slice('Path = '.length).trim())
-    .filter(Boolean);
+type SevenZipListingEntry = {
+  path: string;
+  fields: Map<string, string>;
+};
+
+function parseSevenZipListingEntries(stdout: string): SevenZipListingEntry[] {
+  const cleaned = stdout.replace(/^\uFEFF/, '');
+  const lines = cleaned.split(/\r?\n/);
+  const separatorIndex = lines.findIndex((line) => line.trim() === '----------');
+  const bodyLines = separatorIndex >= 0 ? lines.slice(separatorIndex + 1) : lines;
+
+  const entries: SevenZipListingEntry[] = [];
+  let fields = new Map<string, string>();
+  const flush = (): void => {
+    if (fields.size === 0) return;
+    const entryPath = fields.get('Path')?.trim() ?? '';
+    if (entryPath) {
+      entries.push({ path: entryPath, fields });
+    }
+    fields = new Map();
+  };
+
+  for (const line of bodyLines) {
+    if (!line.trim()) {
+      flush();
+      continue;
+    }
+    const delimiter = line.indexOf(' = ');
+    if (delimiter <= 0) continue;
+    const key = line.slice(0, delimiter).trim();
+    const value = line.slice(delimiter + 3).trim();
+    if (key === 'Path' && fields.has('Path')) {
+      flush();
+    }
+    fields.set(key, value);
+  }
+  flush();
+  return entries;
+}
+
+function isSymlinkOrReparseEntry(fields: Map<string, string>): boolean {
+  for (const key of fields.keys()) {
+    if (/(?:symbolic|hard)\s*link|reparse/i.test(key)) return true;
+  }
+  const attributes = fields.get('Attributes') ?? '';
+  const mode = fields.get('Mode') ?? '';
+  if (/reparse|\bsymlink\b|\blink\b/i.test(attributes)) return true;
+  // 7-Zip Windows/NTFS attribute tokens use uppercase L for symlink/reparse points (e.g. "L", "D L", "D...L", "....L").
+  if (/(?:^|\s)[A-Z_.-]*L[A-Z_.-]*(?:\s|$)/.test(attributes)) return true;
+  for (const field of [attributes, mode]) {
+    if (/(?:^|\s)l[rwxStTs-]{9}(?:\s|$)/.test(field)) return true;
+  }
+  if (mode && /^0?[0-7]{5,6}$/.test(mode)) {
+    const fileType = Number.parseInt(mode, 8) & 0o170000;
+    if (fileType === 0o120000) return true;
+  }
+  return false;
 }
 
 export function assertSafeArchiveEntry(entryPath: string): void {
   const normalized = entryPath.replace(/\\/g, '/');
+  const parts = normalized.split('/');
   if (
+    !normalized ||
+    /[\x00-\x1f\x7f]/.test(normalized) ||
     normalized.startsWith('/') ||
     /^[a-zA-Z]:/.test(normalized) ||
-    normalized.split('/').some((part) => part === '..')
+    normalized.includes(':') ||
+    parts.some((part) => part === '..' || WINDOWS_RESERVED_DEVICE_NAME_PATTERN.test(part))
   ) {
     throw new LocalIngestFailure('UNSAFE_ARCHIVE_PATH', `Archive entry uses an unsafe path: ${entryPath}`, true);
   }
+}
+
+export function assertArchiveListingSafe(
+  stdout: string,
+  archiveSizeBytes: number,
+  limits: Partial<ArchiveSafetyLimits> = {}
+): ArchiveSafetySummary {
+  const effective: ArchiveSafetyLimits = {
+    maxTotalUncompressedBytes: limits.maxTotalUncompressedBytes ?? DEFAULT_ARCHIVE_SAFETY_LIMITS.maxTotalUncompressedBytes,
+    maxEntries: limits.maxEntries ?? DEFAULT_ARCHIVE_SAFETY_LIMITS.maxEntries,
+    maxSingleEntryBytes: limits.maxSingleEntryBytes ?? DEFAULT_ARCHIVE_SAFETY_LIMITS.maxSingleEntryBytes,
+    maxCompressionRatio: limits.maxCompressionRatio ?? DEFAULT_ARCHIVE_SAFETY_LIMITS.maxCompressionRatio,
+    compressionRatioThresholdBytes:
+      limits.compressionRatioThresholdBytes ?? DEFAULT_ARCHIVE_SAFETY_LIMITS.compressionRatioThresholdBytes
+  };
+
+  const entries = parseSevenZipListingEntries(stdout);
+  let entryCount = 0;
+  let totalUncompressedBytes = 0;
+  let maxEntryBytes = 0;
+
+  for (const entry of entries) {
+    assertSafeArchiveEntry(entry.path);
+    if (isSymlinkOrReparseEntry(entry.fields)) {
+      throw new LocalIngestFailure(
+        'UNSAFE_ARCHIVE_PATH',
+        `Archive entry uses a symlink or reparse point: ${entry.path}`,
+        true
+      );
+    }
+
+    entryCount += 1;
+    if (entryCount > effective.maxEntries) {
+      throw new LocalIngestFailure(
+        'ARCHIVE_BOMB_DETECTED',
+        `Archive exceeds maximum allowed entry count (${effective.maxEntries})`,
+        true
+      );
+    }
+
+    const rawSize = entry.fields.get('Size');
+    if (rawSize !== undefined && rawSize.length > 0) {
+      if (!/^\d+$/.test(rawSize)) {
+        throw new LocalIngestFailure(
+          'ARCHIVE_BOMB_DETECTED',
+          `Archive entry reports an invalid uncompressed size: ${entry.path}`,
+          true
+        );
+      }
+      const size = Number(rawSize);
+      if (!Number.isSafeInteger(size) || size < 0 || size > effective.maxSingleEntryBytes) {
+        throw new LocalIngestFailure(
+          'ARCHIVE_BOMB_DETECTED',
+          `Archive entry exceeds maximum single-entry uncompressed size (${effective.maxSingleEntryBytes} bytes): ${entry.path}`,
+          true
+        );
+      }
+      if (size > maxEntryBytes) maxEntryBytes = size;
+      totalUncompressedBytes += size;
+      if (!Number.isSafeInteger(totalUncompressedBytes) || totalUncompressedBytes > effective.maxTotalUncompressedBytes) {
+        throw new LocalIngestFailure(
+          'ARCHIVE_BOMB_DETECTED',
+          `Archive exceeds maximum total uncompressed size (${effective.maxTotalUncompressedBytes} bytes)`,
+          true
+        );
+      }
+    }
+  }
+
+  const denominator = Math.max(Number.isFinite(archiveSizeBytes) && archiveSizeBytes > 0 ? archiveSizeBytes : 1, 1);
+  const compressionRatio = totalUncompressedBytes / denominator;
+  if (
+    totalUncompressedBytes > effective.compressionRatioThresholdBytes &&
+    compressionRatio > effective.maxCompressionRatio
+  ) {
+    throw new LocalIngestFailure(
+      'ARCHIVE_BOMB_DETECTED',
+      `Archive compression ratio (${compressionRatio.toFixed(1)}x) exceeds safety limit (${effective.maxCompressionRatio}x)`,
+      true
+    );
+  }
+
+  return {
+    entryCount,
+    totalUncompressedBytes,
+    maxEntryBytes,
+    compressionRatio
+  };
 }
 
 function runCommand(command: string, args: string[], timeoutMs: number): Promise<SevenZipResult> {
@@ -619,7 +793,7 @@ async function validateVideo(filePath: string): Promise<void> {
     ['-v', 'error', '-show_entries', transportStream ? 'format=format_name:stream=codec_type,width,height' : 'format=duration',
       '-of', transportStream ? 'json' : 'default=noprint_wrappers=1:nokey=1', filePath],
     60_000,
-    { shell: false }
+    { shell: false, signal: shutdownCoordinator.signal }
   ).catch(() => null);
   if (!result || result.code !== 0) {
     throw new LocalIngestFailure('MEDIA_UNREADABLE', `Video cannot be probed: ${path.basename(filePath)}`, true);
@@ -670,7 +844,11 @@ export class LocalIngestService {
   private readonly extractionTimeoutMs: number;
   private readonly claimLeaseMs: number;
   private readonly expectedGalleryRoot: string;
+  private readonly archiveSafetyLimits: Partial<ArchiveSafetyLimits> | undefined;
+  private readonly diskGuard: DiskSpaceGuard;
   private readonly inFlightJobs = new Map<number, Promise<LocalIngestJob>>();
+  private readonly activeOperations = new Map<object, Promise<unknown>>();
+  private readonly activeWebReviewContext = new AsyncLocalStorage<boolean>();
   private readonly monotonicNow: () => number;
   private readonly performanceRuns = new Map<number, { phases: Record<string, number>; stop?: () => void }>();
 
@@ -697,6 +875,8 @@ export class LocalIngestService {
     this.extractionTimeoutMs = dependencies.extractionTimeoutMs ?? EXTRACTION_TIMEOUT_MS;
     this.claimLeaseMs = dependencies.claimLeaseMs ?? 2 * 60 * 1000;
     this.expectedGalleryRoot = dependencies.expectedGalleryRoot ?? appConfig.galleryRoot;
+    this.archiveSafetyLimits = dependencies.archiveSafetyLimits;
+    this.diskGuard = dependencies.diskSpaceGuard ?? diskSpaceGuard;
   }
 
   private get database(): DatabaseSync {
@@ -704,6 +884,28 @@ export class LocalIngestService {
     // tests and build tooling: merely importing the service must never open or
     // migrate the configured production database.
     return this.databaseOverride ?? databaseManager.connection;
+  }
+
+  private trackOperation<T>(operation: () => Promise<T>): Promise<T> {
+    const token = {};
+    const tracked = Promise.resolve()
+      .then(operation)
+      .finally(() => {
+        this.activeOperations.delete(token);
+      });
+    this.activeOperations.set(token, tracked);
+    return tracked;
+  }
+
+  async waitForIdle(): Promise<void> {
+    while (this.inFlightJobs.size > 0 || this.activeOperations.size > 0) {
+      const pending: Promise<unknown>[] = [
+        ...this.inFlightJobs.values(),
+        ...this.activeOperations.values()
+      ];
+      await Promise.allSettled(pending);
+      await Promise.resolve();
+    }
   }
 
   // One in-memory timer per claimed operation. Persist only once, after all
@@ -1201,7 +1403,9 @@ export class LocalIngestService {
   }
 
   async recoverInterruptedJobs(): Promise<number> {
+    shutdownCoordinator.assertNotDraining('local ingest job recovery');
     assertStoragePersistentWritable(storageService, 'local ingest job recovery');
+    return this.trackOperation(async () => {
     const cutoff = new Date(this.now().getTime() - this.claimLeaseMs).toISOString();
     const timestamp = this.timestamp();
     const running = this.database.prepare(
@@ -1250,6 +1454,7 @@ export class LocalIngestService {
          )`
     ).run(timestamp, cutoff);
     return Number(running.changes) + Number(reconciling.changes) + Number(cleanup.changes);
+    });
   }
 
   private async assertInside(
@@ -1777,35 +1982,42 @@ export class LocalIngestService {
   }
 
   async scanInbox(allowlistInput?: string[]): Promise<LocalIngestDiscoveryResult> {
+    shutdownCoordinator.assertNotDraining('local ingest inbox scan');
     assertStoragePersistentWritable(storageService, 'local ingest inbox scan');
-    const { waitingPaths: _waitingPaths, ...result } = await this.scanInboxPass(allowlistInput);
-    return result;
+    return this.trackOperation(async () => {
+      const { waitingPaths: _waitingPaths, ...result } = await this.scanInboxPass(allowlistInput);
+      return result;
+    });
   }
 
   async scanInboxWithStableRecheck(): Promise<LocalIngestDiscoveryResult> {
+    shutdownCoordinator.assertNotDraining('local ingest inbox scan');
     assertStoragePersistentWritable(storageService, 'local ingest inbox scan');
-    const first = await this.scanInboxPass();
-    if (first.waitingPaths.length === 0) {
-      const { waitingPaths: _waitingPaths, ...result } = first;
-      return result;
-    }
-    const settings = this.settingsService.get();
-    await this.wait(settings.fileStableSeconds * 1000);
-    const second = await this.scanInboxPass(undefined, new Set(first.waitingPaths.map(filesystemPathKey)));
-    const jobs = [...first.jobs, ...second.jobs]
-      .filter((job, index, values) => values.findIndex((candidate) => candidate.id === job.id) === index);
-    return {
-      allowlist: first.allowlist,
-      discoveredCreators: first.discoveredCreators,
-      discoveredArchives: first.discoveredArchives,
-      createdJobs: first.createdJobs + second.createdJobs,
-      existingJobs: first.existingJobs + second.existingJobs,
-      waitingStable: second.waitingStable,
-      awaitingReview: first.awaitingReview + second.awaitingReview,
-      reconciledDownloadedTasks: first.reconciledDownloadedTasks + second.reconciledDownloadedTasks,
-      ignoredFiles: first.ignoredFiles,
-      jobs
-    };
+    return this.trackOperation(async () => {
+      const first = await this.scanInboxPass();
+      if (first.waitingPaths.length === 0) {
+        const { waitingPaths: _waitingPaths, ...result } = first;
+        return result;
+      }
+      const settings = this.settingsService.get();
+      await this.wait(settings.fileStableSeconds * 1000);
+      shutdownCoordinator.assertNotDraining('local ingest inbox scan');
+      const second = await this.scanInboxPass(undefined, new Set(first.waitingPaths.map(filesystemPathKey)));
+      const jobs = [...first.jobs, ...second.jobs]
+        .filter((job, index, values) => values.findIndex((candidate) => candidate.id === job.id) === index);
+      return {
+        allowlist: first.allowlist,
+        discoveredCreators: first.discoveredCreators,
+        discoveredArchives: first.discoveredArchives,
+        createdJobs: first.createdJobs + second.createdJobs,
+        existingJobs: first.existingJobs + second.existingJobs,
+        waitingStable: second.waitingStable,
+        awaitingReview: first.awaitingReview + second.awaitingReview,
+        reconciledDownloadedTasks: first.reconciledDownloadedTasks + second.reconciledDownloadedTasks,
+        ignoredFiles: first.ignoredFiles,
+        jobs
+      };
+    });
   }
 
   private mappingForJob(job: LocalIngestJobRow): MappingRow {
@@ -1868,10 +2080,12 @@ export class LocalIngestService {
 
   /** Web file preparation shares the original cross-process barrier. No claim is stolen. */
   async withWebReviewPreparation<T>(jobId: number, action: () => Promise<T>): Promise<T> {
-    return runWithAdmissionBarrier(this.database, async () => {
-      this.assertReviewIdle(this.getJobRow(jobId), false, true);
-      return action();
-    });
+    return this.activeWebReviewContext.run(true, () => this.trackOperation(() =>
+      runWithAdmissionBarrier(this.database, async () => {
+        this.assertReviewIdle(this.getJobRow(jobId), false, true);
+        return action();
+      })
+    ));
   }
 
   /** Read-only inventory of this previously extracted review job, never a new admission. */
@@ -1959,7 +2173,11 @@ export class LocalIngestService {
   }
 
   async resumeReview(input: LocalIngestReviewPlan): Promise<LocalIngestJob> {
+    if (!this.activeWebReviewContext.getStore()) {
+      shutdownCoordinator.assertNotDraining('local ingest review resume');
+    }
     assertStoragePersistentWritable(storageService, 'local ingest review resume');
+    return this.trackOperation(async () => {
     const plan = reviewPlanSchema.parse(input);
     if (!plan.confirmed) throw new LocalIngestFailure('REVIEW_RECOVERY_CONFIRMATION', 'Recovery requires this exact confirmed plan', true);
     const jobId = plan.request.jobId, hash = reviewPlanHash(plan);
@@ -1991,6 +2209,7 @@ export class LocalIngestService {
       });
       if (result.ownership !== 'acquired') throw new LocalIngestFailure('REVIEW_RECOVERY_ACTIVE', 'Recovery did not acquire this job', true);
       return result.job;
+    });
     });
   }
 
@@ -2060,9 +2279,11 @@ export class LocalIngestService {
     };
   }
 
-  private async assertArchiveSafe(jobId: number, archivePath: string): Promise<void> {
+  private async assertArchiveSafe(jobId: number, archivePath: string): Promise<ArchiveSafetySummary> {
+    const archiveStat = await fs.stat(archivePath).catch(() => null);
+    const archiveSizeBytes = archiveStat?.size ?? 0;
     const result = await this.runSevenZip(jobId, 'list', archivePath);
-    for (const entryPath of parseSevenZipEntryPaths(result.stdout)) assertSafeArchiveEntry(entryPath);
+    return assertArchiveListingSafe(result.stdout, archiveSizeBytes, this.archiveSafetyLimits);
   }
 
   private async assertExtractedTreeSafe(root: string): Promise<void> {
@@ -2073,11 +2294,23 @@ export class LocalIngestService {
     }
   }
 
-  private async assertDiskSpace(job: LocalIngestJobRow, processingRoot: string): Promise<void> {
-    const stats = await fs.statfs(processingRoot);
-    const available = Number(stats.bavail) * Number(stats.bsize);
-    const required = Math.max(job.source_archive_size * 3, 1024 * 1024 * 1024);
-    if (available < required) throw new LocalIngestFailure('DISK_SPACE_INSUFFICIENT', 'Insufficient free space for safe two-level extraction');
+  private async assertDiskSpaceForBytes(
+    targetPath: string,
+    requiredBytes: number,
+    role = 'processingRoot'
+  ): Promise<void> {
+    try {
+      await this.diskGuard.assertSufficientSpace({
+        targetPath,
+        role,
+        requiredBytes
+      });
+    } catch (error) {
+      if (error instanceof InsufficientDiskSpaceError) {
+        throw new LocalIngestFailure('INSUFFICIENT_DISK_SPACE', error.message, false);
+      }
+      throw error;
+    }
   }
 
   private async validateAndStage(
@@ -2274,6 +2507,10 @@ export class LocalIngestService {
       if (manifest) {
         await this.timed(job.id, 'staging_move', () => finishStagingMove(binding, manifest));
       } else {
+        const stagingCopyBytes =
+          media.reduce((sum, entry) => sum + entry.size, 0) +
+          originals.reduce((sum, entry) => sum + entry.size, 0);
+        await this.assertDiskSpaceForBytes(processingPath, Math.ceil(stagingCopyBytes * 1.1), 'processingRoot');
         const stopStaging = this.startTiming(job.id, 'staging_copy');
         await fs.mkdir(readyBuildPath, { recursive: true });
         // A previous copy may have stopped between files. Only an exact subset
@@ -2358,6 +2595,7 @@ export class LocalIngestService {
   }
 
   async retainOriginals(input: LocalIngestManualPlacementInput): Promise<LocalIngestJob> {
+    shutdownCoordinator.assertNotDraining('local ingest retain originals');
     assertStoragePersistentWritable(storageService, 'local ingest retain originals');
     const fail = (detail: string): never => { throw new LocalIngestFailure('RETAINED_ORIGINALS_INVALID', detail, true); };
     if (![input.jobId, input.expectedCreatorId, input.expectedSourceWorkId, input.expectedDownloadTaskId]
@@ -2467,6 +2705,7 @@ export class LocalIngestService {
   }
 
   async adoptManualPlacement(input: LocalIngestManualPlacementInput): Promise<LocalIngestJob> {
+    shutdownCoordinator.assertNotDraining('local ingest manual placement');
     assertStoragePersistentWritable(storageService, 'local ingest manual placement');
     if (!Number.isSafeInteger(input.jobId) || input.jobId <= 0) {
       throw new LocalIngestFailure('MANUAL_PLACEMENT_SCOPE_INVALID', 'A positive jobId is required', true);
@@ -2978,8 +3217,9 @@ export class LocalIngestService {
   }
 
   async runJob(id: number): Promise<LocalIngestJob> {
+    shutdownCoordinator.assertNotDraining('local ingest job execution');
     assertStoragePersistentWritable(storageService, 'local ingest job execution');
-    return (await this.runJobWithOutcome(id)).job;
+    return this.trackOperation(async () => (await this.runJobWithOutcome(id)).job);
   }
 
   private async runJobWithOutcome(
@@ -3095,7 +3335,6 @@ export class LocalIngestService {
       await fs.mkdir(processingPath, { recursive: true });
       await fs.mkdir(levelOneRoot, { recursive: true });
       await fs.mkdir(levelTwoRoot, { recursive: true });
-      await this.assertDiskSpace(job, settings.processingRoot);
       this.updateJob(id, {
         status: 'running',
         phase: 'testing_outer',
@@ -3104,10 +3343,14 @@ export class LocalIngestService {
         errorCode: null,
         errorDetail: null
       });
-      await this.timed(id, 'outer_list', () => this.assertArchiveSafe(id, job.source_archive_path));
+      const outerSafety = await this.timed(id, 'outer_list', () => this.assertArchiveSafe(id, job.source_archive_path));
       await this.timed(id, 'outer_test', () => this.runSevenZip(id, 'test', job.source_archive_path));
       this.updateJob(id, { phase: 'extracting_outer' });
       if (!(await pathExists(levelOneCompleteMarker))) {
+        const levelOneRequiredBytes = Math.ceil(
+          Math.max(outerSafety.totalUncompressedBytes, job.source_archive_size * 2) * 1.1
+        );
+        await this.assertDiskSpaceForBytes(settings.processingRoot, levelOneRequiredBytes, 'processingRoot');
         await this.timed(id, 'outer_extract', () => this.runSevenZip(id, 'extract', job.source_archive_path, levelOneRoot));
         await fs.writeFile(levelOneCompleteMarker, nowIso(), { flag: 'w' });
       }
@@ -3148,10 +3391,15 @@ export class LocalIngestService {
         ? previousSummary.innerWorkingName
         : path.relative(levelOneRoot, innerWorkingPath);
       this.updateJob(id, { phase: 'testing_inner' });
-      await this.timed(id, 'inner_list', () => this.assertArchiveSafe(id, innerWorkingPath));
+      const innerSafety = await this.timed(id, 'inner_list', () => this.assertArchiveSafe(id, innerWorkingPath));
       await this.timed(id, 'inner_test', () => this.runSevenZip(id, 'test', innerWorkingPath));
       this.updateJob(id, { phase: 'extracting_inner' });
       if (!(await pathExists(levelTwoCompleteMarker))) {
+        const innerArchiveSize = (await fs.stat(innerWorkingPath).catch(() => null))?.size ?? 0;
+        const levelTwoRequiredBytes = Math.ceil(
+          Math.max(innerSafety.totalUncompressedBytes, innerArchiveSize * 2) * 1.1
+        );
+        await this.assertDiskSpaceForBytes(settings.processingRoot, levelTwoRequiredBytes, 'processingRoot');
         await this.timed(id, 'inner_extract', () => this.runSevenZip(id, 'extract', innerWorkingPath, levelTwoRoot));
         await fs.writeFile(levelTwoCompleteMarker, nowIso(), { flag: 'w' });
       }
@@ -3211,14 +3459,17 @@ export class LocalIngestService {
   }
 
   async retryCleanup(id: number): Promise<LocalIngestJob> {
+    shutdownCoordinator.assertNotDraining('local ingest cleanup');
     assertStoragePersistentWritable(storageService, 'local ingest cleanup');
-    const job = this.getJobRow(id);
-    if (job.status !== 'ingested') throw new Error('Cleanup is only available after ingest has been confirmed');
-    if (manualPlacementSummary(safeJsonParse(job.summary_json))?.retainOriginals === true) {
-      throw new Error('Original retention was explicitly requested for this job; cleanup is disabled');
-    }
-    if (job.cleanup_status === 'recycled') return this.getJob(id);
-    return this.runWithClaim(id, () => this.withPerformance(id, 'cleanup', () => this.retryCleanupClaimed(id)));
+    return this.trackOperation(async () => {
+      const job = this.getJobRow(id);
+      if (job.status !== 'ingested') throw new Error('Cleanup is only available after ingest has been confirmed');
+      if (manualPlacementSummary(safeJsonParse(job.summary_json))?.retainOriginals === true) {
+        throw new Error('Original retention was explicitly requested for this job; cleanup is disabled');
+      }
+      if (job.cleanup_status === 'recycled') return this.getJob(id);
+      return this.runWithClaim(id, () => this.withPerformance(id, 'cleanup', () => this.retryCleanupClaimed(id)));
+    });
   }
 
   private async retryCleanupClaimed(id: number): Promise<LocalIngestJob> {
@@ -3337,7 +3588,9 @@ export class LocalIngestService {
     options: { allowlist?: string[]; jobIds?: number[]; creatorIds?: number[] } = {},
     callbacks: LocalIngestBatchCallbacks = {}
   ): Promise<LocalIngestBatchResult> {
+    shutdownCoordinator.assertNotDraining('local ingest batch execution');
     assertStoragePersistentWritable(storageService, 'local ingest batch execution');
+    return this.trackOperation(async () => {
     if (options.jobIds && options.creatorIds) {
       throw new Error('Choose either jobIds or creatorIds for one explicit batch scope, not both');
     }
@@ -3380,6 +3633,9 @@ export class LocalIngestService {
     });
     notify(null);
     for (const row of selected) {
+      if (shutdownCoordinator.isDraining()) {
+        break;
+      }
       notify(mapJob(row));
       const execution = await this.runJobWithOutcome(row.id);
       const result = execution.job;
@@ -3425,6 +3681,7 @@ export class LocalIngestService {
       unchanged,
       items
     };
+    });
   }
 }
 

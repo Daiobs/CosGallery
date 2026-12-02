@@ -9,9 +9,13 @@ import type { ImageRecord, PlaceDetail, PlaceRecord, PlaceSummary } from '../typ
 import { deserializeImageExifData } from '../utils/exif-utils.js';
 import { resolveUniqueSlug, slugifyFolderName } from '../utils/slug.js';
 import { log } from './log-service.js';
+import { shutdownCoordinator } from './shutdown-coordinator.js';
 
 const GEONAMES_URL = 'https://download.geonames.org/export/dump/cities500.zip';
 const ADMIN1_CODES_URL = 'https://download.geonames.org/export/dump/admin1CodesASCII.txt';
+export const GEODATA_FETCH_TIMEOUT_MS = 60_000;
+export const MAX_GEODATA_DOWNLOAD_BYTES = 50 * 1024 * 1024; // 50 MiB
+export const MAX_GEODATA_UNCOMPRESSED_BYTES = 150 * 1024 * 1024; // 150 MiB
 const MAX_CITY_DISTANCE_KM = 50;
 const LOCAL_PLACE_MATCH_DISTANCE_KM = 1;
 const MAJOR_CITY_PREFERENCE_DISTANCE_KM = 8;
@@ -178,10 +182,23 @@ function selectBestCity(candidates: GeonamesCity[]): GeonamesCity | null {
   return preferredMajorCity ?? nearest;
 }
 
-function readFirstZipTextFile(buffer: Buffer): string {
+export function readFirstZipTextFile(
+  buffer: Buffer,
+  maxUncompressedBytes = MAX_GEODATA_UNCOMPRESSED_BYTES
+): string {
+  if (buffer.length < 4) {
+    return buffer.toString('utf8');
+  }
   const signature = buffer.readUInt32LE(0);
   if (signature !== 0x04034b50) {
+    if (buffer.length > maxUncompressedBytes) {
+      throw new Error(`GeoNames payload exceeds maximum uncompressed size of ${maxUncompressedBytes} bytes.`);
+    }
     return buffer.toString('utf8');
+  }
+
+  if (buffer.length < 30) {
+    throw new Error('GeoNames zip header is truncated.');
   }
 
   const compressionMethod = buffer.readUInt16LE(8);
@@ -190,15 +207,98 @@ function readFirstZipTextFile(buffer: Buffer): string {
   const fileNameLength = buffer.readUInt16LE(26);
   const extraLength = buffer.readUInt16LE(28);
   const dataStart = 30 + fileNameLength + extraLength;
+
+  if (dataStart > buffer.length) {
+    throw new Error('GeoNames zip local header exceeds archive length.');
+  }
+  if (uncompressedSize > maxUncompressedBytes) {
+    throw new Error(`GeoNames zip entry exceeds maximum uncompressed size of ${maxUncompressedBytes} bytes.`);
+  }
+  if (compressionMethod !== 0 && compressionMethod !== 8) {
+    throw new Error(`GeoNames zip uses unsupported compression method (${compressionMethod}).`);
+  }
+
   const dataEnd = compressedSize > 0 ? dataStart + compressedSize : buffer.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]), dataStart);
   const compressed = buffer.subarray(dataStart, dataEnd > dataStart ? dataEnd : undefined);
-  const raw = compressionMethod === 8 ? inflateRawSync(compressed) : compressed;
+
+  let raw: Buffer;
+  if (compressionMethod === 8) {
+    try {
+      raw = inflateRawSync(compressed, { maxOutputLength: maxUncompressedBytes });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'ERR_BUFFER_TOO_LARGE' || error instanceof RangeError) {
+        throw new Error(`GeoNames zip entry exceeds maximum uncompressed size of ${maxUncompressedBytes} bytes.`);
+      }
+      throw error;
+    }
+  } else {
+    if (compressed.length > maxUncompressedBytes) {
+      throw new Error(`GeoNames zip entry exceeds maximum uncompressed size of ${maxUncompressedBytes} bytes.`);
+    }
+    raw = compressed;
+  }
 
   if (uncompressedSize > 0 && raw.length < uncompressedSize) {
     throw new Error('GeoNames zip file could not be fully decompressed.');
   }
 
   return raw.toString('utf8');
+}
+
+async function fetchBoundedBuffer(
+  url: string,
+  label: string,
+  maxBytes: number,
+  timeoutMs = GEODATA_FETCH_TIMEOUT_MS
+): Promise<Buffer> {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = typeof AbortSignal.any === 'function'
+    ? AbortSignal.any([timeoutSignal, shutdownCoordinator.signal])
+    : timeoutSignal;
+
+  const response = await fetch(url, { signal });
+  if (!response.ok) {
+    throw new Error(`Unable to download ${label} (${response.status}).`);
+  }
+
+  const contentLengthHeader = response.headers.get('content-length');
+  if (contentLengthHeader) {
+    const declaredLength = Number(contentLengthHeader);
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`${label} download exceeds maximum allowed size of ${maxBytes} bytes.`);
+    }
+  }
+
+  if (!response.body) {
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.length > maxBytes) {
+      throw new Error(`${label} download exceeds maximum allowed size of ${maxBytes} bytes.`);
+    }
+    return buffer;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error(`${label} download exceeds maximum allowed size of ${maxBytes} bytes.`);
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return Buffer.concat(chunks, totalBytes);
 }
 
 function parseAdmin1Rows(text: string): Map<string, string> {
@@ -294,23 +394,13 @@ export const geodataService = {
 
   async prepare(): Promise<ReturnType<typeof this.getStatus>> {
     await fsPromises.mkdir(appConfig.geodataDir, { recursive: true });
-    const [citiesResponse, admin1Response] = await Promise.all([
-      fetch(GEONAMES_URL),
-      fetch(ADMIN1_CODES_URL)
+    const [zipBuffer, admin1Buffer] = await Promise.all([
+      fetchBoundedBuffer(GEONAMES_URL, 'GeoNames cities500.zip', MAX_GEODATA_DOWNLOAD_BYTES),
+      fetchBoundedBuffer(ADMIN1_CODES_URL, 'GeoNames admin1 codes', MAX_GEODATA_DOWNLOAD_BYTES)
     ]);
-    if (!citiesResponse.ok) {
-      throw new Error(`Unable to download GeoNames cities500.zip (${citiesResponse.status}).`);
-    }
-    if (!admin1Response.ok) {
-      throw new Error(`Unable to download GeoNames admin1 codes (${admin1Response.status}).`);
-    }
-
-    const [zipBuffer, admin1Text] = await Promise.all([
-      citiesResponse.arrayBuffer(),
-      admin1Response.text()
-    ]);
+    const admin1Text = admin1Buffer.toString('utf8');
     const cities = parseGeonamesRows(
-      readFirstZipTextFile(Buffer.from(zipBuffer)),
+      readFirstZipTextFile(zipBuffer, MAX_GEODATA_UNCOMPRESSED_BYTES),
       parseAdmin1Rows(admin1Text)
     );
     const tempPath = `${appConfig.geodataPath}.tmp`;

@@ -12,11 +12,21 @@ import { appSettingsRepository } from '../db/repositories.js';
 import {
   assertLocalIngestRootPolicy,
   assertLocalIngestRootPolicySync,
+  canonicalizeLocalIngestPathSync,
+  LocalIngestPathError,
   normalizeAbsoluteLocalIngestPath
 } from '../utils/local-ingest-paths.js';
 import { trustedSevenZip } from '../utils/trusted-seven-zip.js';
 import { RequestInputError } from '../utils/request-input-error.js';
 import { LocalIngestPasswordStore, LOCAL_INGEST_PASSWORD_SETTING_KEY } from './local-ingest-password-store.js';
+import {
+  assertValidStorageTopology,
+  buildAppStorageTopologySnapshot,
+  validateStorageTopology,
+  type StorageTopologySnapshot
+} from './storage-topology-validator.js';
+
+const LOCAL_ADMISSION_WAITING_ROOT_SETTING_KEY = 'local-admission.waiting-root.v1';
 
 const localIngestSettingsSchema = z.object({
   libraryRoot: z.string().trim().min(1),
@@ -84,6 +94,22 @@ export function defaultLocalIngestSettings(galleryRoot = appConfig.galleryRoot):
   };
 }
 
+function comparisonPath(value: string): string {
+  const normalized = path.normalize(value);
+  return process.platform === 'win32' ? normalized.toLocaleLowerCase() : normalized;
+}
+
+function assertLibraryRootMatchesExpected(libraryRoot: string, expectedGalleryRoot: string): void {
+  const canonicalLibrary = canonicalizeLocalIngestPathSync(normalizeAbsoluteLocalIngestPath(libraryRoot, 'libraryRoot'));
+  const canonicalExpected = canonicalizeLocalIngestPathSync(normalizeAbsoluteLocalIngestPath(expectedGalleryRoot, 'GALLERY_ROOT'));
+  if (comparisonPath(canonicalLibrary) !== comparisonPath(canonicalExpected)) {
+    throw new LocalIngestPathError(
+      'LIBRARY_ROOT_MISMATCH',
+      'V1 libraryRoot must match the GALLERY_ROOT startup configuration'
+    );
+  }
+}
+
 function normalizeSettings(settings: LocalIngestSettings, expectedGalleryRoot = appConfig.galleryRoot): LocalIngestSettings {
   if (settings.sevenZipPath !== trustedSevenZip.executable) {
     throw new RequestInputError('7-Zip路径由LOCAL_INGEST_SEVEN_ZIP_PATH启动配置指定，网页不能修改。', 'SEVEN_ZIP_STARTUP_OWNED');
@@ -96,7 +122,7 @@ function normalizeSettings(settings: LocalIngestSettings, expectedGalleryRoot = 
     sevenZipPath: trustedSevenZip.executable,
     maxExtractionDepth: 2 as const
   };
-  assertLocalIngestRootPolicySync(normalized, expectedGalleryRoot);
+  assertLibraryRootMatchesExpected(normalized.libraryRoot, expectedGalleryRoot);
   return normalized;
 }
 
@@ -106,7 +132,12 @@ function parseStoredSettings(raw: string | null, expectedGalleryRoot = appConfig
     const stored = localIngestSettingsSchema.parse(JSON.parse(raw));
     // libraryRoot became startup-owned in V1. Preserve the user's other legacy
     // settings while projecting the effective scanner root into the view.
-    return normalizeSettings({ ...stored, libraryRoot: expectedGalleryRoot, sevenZipPath: trustedSevenZip.executable }, expectedGalleryRoot);
+    const normalized = normalizeSettings(
+      { ...stored, libraryRoot: expectedGalleryRoot, sevenZipPath: trustedSevenZip.executable },
+      expectedGalleryRoot
+    );
+    assertLocalIngestRootPolicySync(normalized, expectedGalleryRoot);
+    return normalized;
   } catch {
     return normalizeSettings(defaultLocalIngestSettings(expectedGalleryRoot), expectedGalleryRoot);
   }
@@ -188,8 +219,32 @@ export class LocalIngestSettingsService {
   constructor(
     private readonly expectedGalleryRoot = appConfig.galleryRoot,
     private readonly repository: LocalIngestSettingsRepository = appSettingsRepository,
-    private readonly passwordStore = new LocalIngestPasswordStore(path.join(appConfig.dataRoot, 'private'))
+    private readonly passwordStore = new LocalIngestPasswordStore(path.join(appConfig.dataRoot, 'private')),
+    private readonly topologyContext: Partial<StorageTopologySnapshot> = {}
   ) {}
+
+  private buildTopologySnapshot(
+    settings: Pick<LocalIngestSettings, 'libraryRoot' | 'inboxRoot' | 'processingRoot'>,
+    explicitWaitingRoot?: string
+  ): StorageTopologySnapshot {
+    const storedWaitingRoot = this.repository.get(LOCAL_ADMISSION_WAITING_ROOT_SETTING_KEY);
+    const waitingRoot =
+      explicitWaitingRoot !== undefined
+        ? explicitWaitingRoot
+        : (typeof storedWaitingRoot === 'string' && storedWaitingRoot.trim().length > 0 ? storedWaitingRoot : undefined);
+    return buildAppStorageTopologySnapshot({
+      ...this.topologyContext,
+      galleryRoot: this.expectedGalleryRoot,
+      inboxRoot: settings.inboxRoot,
+      processingRoot: settings.processingRoot,
+      waitingRoot
+    });
+  }
+
+  assertValidWaitingRoot(waitingRoot: string): void {
+    const current = this.get();
+    assertValidStorageTopology(this.buildTopologySnapshot(current, waitingRoot));
+  }
 
   private passwordState(): { password: string | null; source: 'environment' | 'local' | 'none'; override: 'inherit' | 'local' | 'cleared' } {
     const stored = this.repository.get(LOCAL_INGEST_PASSWORD_SETTING_KEY);
@@ -220,8 +275,10 @@ export class LocalIngestSettingsService {
     return password;
   }
 
-  save(input: LocalIngestSettings & { allowlist?: string[]; quarantineRoot?: string; archivePassword?: string; clearArchivePassword?: boolean }): LocalIngestSettingsView {
+  save(input: LocalIngestSettings & { allowlist?: string[]; quarantineRoot?: string; waitingRoot?: string; archivePassword?: string; clearArchivePassword?: boolean }): LocalIngestSettingsView {
     const settings = normalizeSettings(localIngestSettingsSchema.parse(input), this.expectedGalleryRoot);
+    assertValidStorageTopology(this.buildTopologySnapshot(settings, input.waitingRoot));
+    assertLocalIngestRootPolicySync(settings, this.expectedGalleryRoot);
     const allowlist = [...new Set(allowlistSchema.parse(input.allowlist ?? parseStoredAllowlist(this.repository.get(LOCAL_INGEST_ALLOWLIST_SETTING_KEY))))];
     const legacyQuarantineRoot = input.quarantineRoot
       ?? parseLegacyQuarantineRoot(this.repository.get(LOCAL_INGEST_SETTINGS_SETTING_KEY));
@@ -255,7 +312,7 @@ export class LocalIngestSettingsService {
     return { ...current, allowlist };
   }
 
-  async validate(input?: LocalIngestSettings): Promise<LocalIngestSettingsValidation> {
+  async validate(input?: LocalIngestSettings & { waitingRoot?: string }): Promise<LocalIngestSettingsValidation> {
     const settings = normalizeSettings(localIngestSettingsSchema.parse(input ?? this.get()), this.expectedGalleryRoot);
     const rootPolicyErrors: string[] = [];
     try {
@@ -263,10 +320,18 @@ export class LocalIngestSettingsService {
     } catch (error) {
       rootPolicyErrors.push(error instanceof Error ? error.message : 'Configured roots violate the local ingest path policy');
     }
+    const topology = validateStorageTopology(this.buildTopologySnapshot(settings, input?.waitingRoot));
+    if (!topology.ok) {
+      for (const issue of topology.issues) {
+        if (!rootPolicyErrors.includes(issue.sanitizedMessage)) {
+          rootPolicyErrors.push(issue.sanitizedMessage);
+        }
+      }
+    }
     const [libraryRoot, inboxRoot, processingRoot, sevenZip] = await Promise.all([
       inspectPath(settings.libraryRoot, false),
       inspectPath(settings.inboxRoot, false),
-      inspectPath(settings.processingRoot, true),
+      inspectPath(settings.processingRoot, rootPolicyErrors.length === 0),
       validateSevenZip(settings.sevenZipPath)
     ]);
     const paths = { libraryRoot, inboxRoot, processingRoot };

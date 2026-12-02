@@ -247,16 +247,34 @@ export class ResourceCatalogBuilder {
           /* No invented count for malformed historical evidence. */
         }
       }
+      const pathEq = (left: string, right: string) =>
+        process.platform === 'win32' ? `lower(${left})=lower(${right})` : `${left}=${right}`;
+      const ingestTargetNorm = "rtrim(replace(j.target_path,char(92),'/'),'/')";
+      const localAbsNorm = "rtrim(replace(l.absolute_path,char(92),'/'),'/')";
+      const localRelSuffix = "'/' || trim(replace(f.relative_path,char(92),'/'),'/') || '/' || trim(replace(l.relative_path,char(92),'/'),'/')";
       const ingestRetention = db
         .prepare(
           `SELECT l.id AS localId,
         MIN(CAST(json_extract(j.summary_json,'$.retainedOriginalCount') AS INTEGER)) AS minCount,
         MAX(CAST(json_extract(j.summary_json,'$.retainedOriginalCount') AS INTEGER)) AS maxCount
         FROM archive_catalog_works w JOIN archive_catalog_local_works l ON l.work_id=w.id
+        JOIN archive_catalog_local_creator_folders f ON f.id=l.local_creator_folder_id
         JOIN archive_catalog_source_works s ON s.work_id=w.id
         JOIN local_ingest_jobs j ON j.source_work_id=s.id AND j.creator_id=w.creator_id
         WHERE w.creator_id=? AND j.status='ingested'
-        AND replace(j.target_path,char(92),'/')=replace(l.absolute_path,char(92),'/')
+        AND j.target_path IS NOT NULL
+        AND (
+          ${pathEq(ingestTargetNorm, localAbsNorm)}
+          OR (
+            trim(replace(f.relative_path,char(92),'/'),'/')<>''
+            AND trim(replace(l.relative_path,char(92),'/'),'/')<>''
+            AND length(${ingestTargetNorm})>=length(${localRelSuffix})
+            AND ${pathEq(
+              `substr(${ingestTargetNorm},length(${ingestTargetNorm})-length(${localRelSuffix})+1)`,
+              localRelSuffix
+            )}
+          )
+        )
         AND json_valid(j.summary_json) AND json_type(j.summary_json,'$.retainedOriginalCount')='integer'
         AND json_extract(j.summary_json,'$.retainedOriginalCount')>=0
         GROUP BY l.id`,

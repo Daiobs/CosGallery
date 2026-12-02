@@ -11,6 +11,7 @@ import {
   CAROUSELS_APPLIED_MODE_SETTING_KEY,
   EXCLUDED_FOLDERS_SETTING_KEY,
   LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY,
+  LIBRARY_IDENTITY_SETTING_KEY,
   LIBRARY_REBUILD_REQUIRED_SETTING_KEY,
   PREVIOUS_GALLERY_ROOT_SETTING_KEY,
   TREAT_STORIES_AS_FOLDERS_SETTING_KEY,
@@ -51,6 +52,7 @@ import {
 } from './archive-catalog-pipeline-service.js';
 import { CatalogReconcileSafetyError } from './archive-catalog-service.js';
 import {
+  areGalleryRootsEquivalent,
   libraryIdentityService,
   type LibraryIdentityPreflightResult,
   type LibraryIdentityReasonCode,
@@ -70,6 +72,12 @@ import {
   type ScanSafetyGuardReport
 } from './scan-safety-gate.js';
 import { storageService } from './storage-service.js';
+import { shutdownCoordinator } from './shutdown-coordinator.js';
+import {
+  assertValidStorageTopology,
+  buildAppStorageTopologySnapshot,
+  StorageTopologyError
+} from './storage-topology-validator.js';
 import {
   CreatorWorkPostTopologyError,
   reconcileCreatorWorkPostTopology,
@@ -325,6 +333,7 @@ interface DerivativeProcessingSummary {
 interface FullScanContextOptions {
   rebuildDerivativeReuseIndex?: RebuildDerivativeReuseIndex;
   isLibraryRebuild?: boolean;
+  preservedLibraryIdentity?: { libraryId: string; createdAt: string } | null;
   creatorNames?: string[];
   workFolderName?: string;
   confirmMissingDigest?: string;
@@ -763,7 +772,9 @@ class ScannerService {
     const storedGalleryRoot = appSettingsRepository.get(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY);
     const normalizedStoredGalleryRoot = storedGalleryRoot ? normalizePath(storedGalleryRoot) : null;
     const hasStoredGalleryRoot = normalizedStoredGalleryRoot !== null;
-    const galleryRootChanged = normalizedStoredGalleryRoot !== currentGalleryRoot;
+    const galleryRootChanged = normalizedStoredGalleryRoot !== null
+      ? !areGalleryRootsEquivalent(normalizedStoredGalleryRoot, currentGalleryRoot)
+      : true;
     const hasIndexedFolders = folderRepository.getAll().length > 0;
     const pendingDerivativeMigrationRows = imageRepository.countPendingDerivativeMigrationRows();
     const requiresDerivativeMigration = pendingDerivativeMigrationRows > 0;
@@ -774,6 +785,7 @@ class ScannerService {
       if (relocationValidation.status === 'validated') {
         this.clearLibraryRebuildRequirement();
         appSettingsRepository.set(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY, currentGalleryRoot);
+        libraryIdentityService.ensureOrRefreshAfterScan(databaseManager.connection, appConfig.galleryRoot);
         log.info(
           joinLogParts([
             'Gallery root relocation validated',
@@ -856,6 +868,7 @@ class ScannerService {
   }
 
   async scanAll(reason = 'manual', options: EnqueueScanOptions = {}): Promise<ScanRunResult | undefined> {
+    shutdownCoordinator.assertNotDraining('library scan');
     const resolvedOptions = resolveFullScanOptions({
       allowDerivativeMigration: reason !== 'startup' && !reason.startsWith('watcher'),
       ...options
@@ -1021,7 +1034,7 @@ class ScannerService {
     }
     const compared = (value: string) => process.platform === 'win32' ? value.toLocaleLowerCase() : value;
     const storedGalleryRoot = appSettingsRepository.get(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY);
-    if (storedGalleryRoot && compared(normalizePath(storedGalleryRoot)) !== compared(normalizePath(appConfig.galleryRoot))) {
+    if (storedGalleryRoot && !areGalleryRootsEquivalent(storedGalleryRoot, appConfig.galleryRoot)) {
       throw new Error('Work-scoped scans require a full scan after the gallery root changes');
     }
     const creatorPath = path.join(appConfig.galleryRoot, creatorName);
@@ -1077,7 +1090,9 @@ class ScannerService {
   }
 
   async rebuildLibraryIndex(reason = 'rebuild'): Promise<ScanRunResult | undefined> {
+    shutdownCoordinator.assertNotDraining('library index rebuild');
     maintenanceRepository.assertLibraryIndexResetAllowed();
+    assertValidStorageTopology(buildAppStorageTopologySnapshot());
     const storageState = storageService.refreshAvailability();
     if (!storageState.libraryAvailable) {
       throw new Error(storageState.reason ?? 'Configured library storage is unavailable');
@@ -1098,11 +1113,18 @@ class ScannerService {
   }
 
   async rebuildThumbnails(reason = 'rebuild-thumbnails'): Promise<ScanRunResult | undefined> {
+    shutdownCoordinator.assertNotDraining('thumbnail rebuild');
+    assertStoragePersistentWritable(storageService, 'thumbnail rebuild');
+    if (this.isLibraryRebuildRequired()) {
+      throw new Error(LIBRARY_REBUILD_REQUIRED_MESSAGE);
+    }
+    assertValidStorageTopology(buildAppStorageTopologySnapshot());
     const summary = await this.enqueue(async () => this.performThumbnailRebuild(reason));
     return this.resolveScanRunResult(summary);
   }
 
   async scanChangedPaths(relativePaths: string[], reason = 'watcher'): Promise<ScanRunResult | undefined> {
+    shutdownCoordinator.assertNotDraining('incremental library scan');
     if (relativePaths.length === 0) {
       return scanRunRepository.latest();
     }
@@ -2854,6 +2876,7 @@ class ScannerService {
 
   private async performLibraryRebuild(reason: string, options: FullScanOptions): Promise<ScanSummary> {
     assertStoragePersistentWritable(storageService, 'library rebuild');
+    assertValidStorageTopology(buildAppStorageTopologySnapshot());
     const storageState = storageService.refreshAvailability();
     if (!storageState.libraryAvailable) {
       throw new Error(storageState.reason ?? 'Configured library storage is unavailable');
@@ -2868,14 +2891,19 @@ class ScannerService {
       ])
     );
 
+    const priorIdentity = libraryIdentityService.readStoredIdentity(databaseManager.connection);
     const rebuildDerivativeReuseIndex = this.createRebuildDerivativeReuseIndex(imageRepository.listActive());
     maintenanceRepository.resetLibraryIndex();
     appSettingsRepository.remove(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY);
+    appSettingsRepository.remove(LIBRARY_IDENTITY_SETTING_KEY);
     libraryIdentityService.resetSessionBaseline(databaseManager.connection, appConfig.galleryRoot);
 
     const summary = await this.performFullScan(reason, options, {
       rebuildDerivativeReuseIndex,
-      isLibraryRebuild: true
+      isLibraryRebuild: true,
+      preservedLibraryIdentity: priorIdentity
+        ? { libraryId: priorIdentity.libraryId, createdAt: priorIdentity.createdAt }
+        : null
     });
     if (summary.status !== 'failed' && summary.status !== 'skipped_unavailable') {
       this.clearLibraryRebuildRequirement();
@@ -2889,6 +2917,7 @@ class ScannerService {
     if (this.isLibraryRebuildRequired()) {
       throw new Error(LIBRARY_REBUILD_REQUIRED_MESSAGE);
     }
+    assertValidStorageTopology(buildAppStorageTopologySnapshot());
 
     const runId = scanRunRepository.start();
     const summary = createEmptySummary();
@@ -2954,9 +2983,17 @@ class ScannerService {
         currentFolder: null
       });
 
+      assertValidStorageTopology(buildAppStorageTopologySnapshot());
       await this.clearThumbnailCache();
       derivativeSummary = await this.processDerivativeJobs(derivativeJobs, errors);
     } catch (error) {
+      if (error instanceof StorageTopologyError) {
+        summary.status = 'failed';
+        summary.error_text = error.message;
+        this.finishRun(runId, summary);
+        this.finishProgress();
+        throw error;
+      }
       summary.status = 'failed';
       summary.error_text = error instanceof Error ? error.message : String(error);
       log.error('Thumbnail rebuild failed', summary.error_text);
@@ -3019,7 +3056,9 @@ class ScannerService {
     const storedGalleryRoot = appSettingsRepository.get(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY);
     const normalizedStoredGalleryRoot = storedGalleryRoot ? normalizePath(storedGalleryRoot) : null;
     const hasStoredGalleryRoot = normalizedStoredGalleryRoot !== null;
-    const galleryRootChanged = normalizedStoredGalleryRoot !== currentGalleryRoot;
+    const galleryRootChanged = normalizedStoredGalleryRoot !== null
+      ? !areGalleryRootsEquivalent(normalizedStoredGalleryRoot, currentGalleryRoot)
+      : true;
     const avifMetadataRepairPending = this.isAvifMetadataRepairPending();
     const deferredAbsences = createDeferredAbsencePlan();
     const imageProcessingContext: ImageProcessingContext = {
@@ -3525,6 +3564,11 @@ class ScannerService {
           value: serializeTreatCarouselsAsFoldersSetting(treatCarouselsAsFolders)
         }
       ]);
+      libraryIdentityService.ensureOrRefreshAfterScan(
+        databaseManager.connection,
+        appConfig.galleryRoot,
+        contextOptions.preservedLibraryIdentity ?? null
+      );
     }
 
     if (!workScoped && absenceGatePassed && summary.status === 'completed' && !errors.hasErrors && avifMetadataRepairPending) {

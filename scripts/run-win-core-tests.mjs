@@ -148,6 +148,11 @@ const OPTIONAL_WAVE1_SUITES = [
   'test/derivative-gc-lifecycle.test.ts',
   'test/persistence-fail-closed.test.ts',
   'test/scan-safety-gate.test.ts',
+  'test/storage-topology-validator.test.ts',
+  'test/shutdown-coordinator.test.ts',
+  'test/library-relocation-and-identity.test.ts',
+  'test/readiness-and-diagnostics.test.ts',
+  'test/runtime-hardening.test.ts',
 ];
 
 const VIDEO_TEST_CASES = [
@@ -520,10 +525,24 @@ export function runWinCoreCli(argv = process.argv.slice(2), env = process.env) {
     console.log(`[win-core] Optional Wave 1+ suites not yet present (auto-included when added): ${absentOptionalSuites.join(', ')}`);
   }
 
-  const forwardedArgs = argv[0] === '--' ? argv.slice(1) : argv;
-  if (forwardedArgs.includes('--dry-run-check')) {
+  const rawForwardedArgs = argv[0] === '--' ? argv.slice(1) : argv;
+  if (rawForwardedArgs.includes('--dry-run-check')) {
     console.log(`[win-core] Dry-run check passed (fixture root ready: ${path.basename(canonicalFixtureRoot)}).`);
     process.exit(0);
+  }
+
+  const forwardedArgs = [...rawForwardedArgs];
+  const hasFlag = (name) => forwardedArgs.some((arg) => arg === name || arg.startsWith(`${name}=`));
+  if (process.env.CI === 'true') {
+    if (!hasFlag('--testTimeout')) {
+      forwardedArgs.push('--testTimeout=30000');
+    }
+    if (!hasFlag('--hookTimeout')) {
+      forwardedArgs.push('--hookTimeout=30000');
+    }
+    if (process.platform === 'win32' && !hasFlag('--maxWorkers')) {
+      forwardedArgs.push('--maxWorkers=2');
+    }
   }
 
   const vitestBin = path.join(serverDir, 'node_modules', 'vitest', 'vitest.mjs');

@@ -2,10 +2,69 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { AdmissionWebError, LocalAdmissionWebService } from '../services/local-admission-web-service.js';
 import { databaseManager } from '../db/database.js';
+import {
+  SHUTDOWN_HOOK_PRIORITY,
+  ServiceShuttingDownError,
+  shutdownCoordinator,
+  type ShutdownCoordinator
+} from '../services/shutdown-coordinator.js';
+
+const mountedIdleWaiters = new Set<() => Promise<void>>();
+let unregisterDefaultDrainHook: (() => void) | null = null;
+
+export async function waitForLocalAdmissionWebIdle(): Promise<void> {
+  await Promise.allSettled([
+    LocalAdmissionWebService.waitForIdle(),
+    ...[...mountedIdleWaiters].map((wait) => wait())
+  ]);
+}
+
+export function registerLocalAdmissionWebDrainHook(
+  coordinator: ShutdownCoordinator = shutdownCoordinator
+): () => void {
+  if (coordinator === shutdownCoordinator) {
+    unregisterDefaultDrainHook?.();
+    const unregister = coordinator.registerDrainHook(
+      'local-admission-web',
+      () => waitForLocalAdmissionWebIdle(),
+      { priority: SHUTDOWN_HOOK_PRIORITY.DRAIN_WORK }
+    );
+    unregisterDefaultDrainHook = unregister;
+    return () => {
+      if (unregisterDefaultDrainHook === unregister) {
+        unregisterDefaultDrainHook = null;
+      }
+      unregister();
+    };
+  }
+  return coordinator.registerDrainHook(
+    'local-admission-web',
+    () => waitForLocalAdmissionWebIdle(),
+    { priority: SHUTDOWN_HOOK_PRIORITY.DRAIN_WORK }
+  );
+}
 
 export function createLocalAdmissionWebRouter(service?:LocalAdmissionWebService) {
   const router=Router();let instance=service,connection:import('node:sqlite').DatabaseSync|undefined;
   const current=()=>{if(service)return service;const db=databaseManager.connection;if(db!==connection){connection=db;instance=new LocalAdmissionWebService(db);}return instance!;};
+  const waiter = service
+    ? (() => {
+        const ref = new WeakRef(service);
+        const fn = async () => {
+          const target = ref.deref();
+          if (!target) {
+            mountedIdleWaiters.delete(fn);
+            return;
+          }
+          await target.waitForIdle();
+        };
+        return fn;
+      })()
+    : async () => {
+        await instance?.waitForIdle();
+      };
+  mountedIdleWaiters.add(waiter);
+  registerLocalAdmissionWebDrainHook();
   const id=z.string().uuid(),number=z.coerce.number().int().positive();
   router.get('/settings',(_req,res)=>res.json(current().settings()));
   router.get('/workspace',async(_req,res)=>res.json(await current().workspace()));
@@ -30,7 +89,9 @@ export function createLocalAdmissionWebRouter(service?:LocalAdmissionWebService)
   router.post('/batches/:id/resume',(req,res)=>res.status(202).json(current().resume(id.parse(req.params.id),req.body)));
   router.post('/batches/:id/repreview',async(req,res)=>res.status(201).json(await current().repreview(id.parse(req.params.id),z.object({keys:z.array(z.string().min(1)).max(500).optional()}).strict().parse(req.body).keys)));
   router.use((error:unknown,_req:import('express').Request,res:import('express').Response,next:import('express').NextFunction)=>{
-    if(error instanceof AdmissionWebError)res.status(error.status).json({message:error.message});else next(error);
+    if(error instanceof ServiceShuttingDownError)res.status(error.status).json({ok:false,code:error.code,message:error.message});
+    else if(error instanceof AdmissionWebError)res.status(error.status).json({message:error.message});
+    else next(error);
   });
   return router;
 }

@@ -20,6 +20,7 @@ import {
 import { storageService } from './storage-service.js';
 import { libraryIdentityService } from './library-identity-service.js';
 import { runWithAdmissionBarrier } from './local-admission-lock.js';
+import { shutdownCoordinator } from './shutdown-coordinator.js';
 
 const QUARANTINE_DIRECTORY_NAME = PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME;
 const JOURNAL_VERSION = 1;
@@ -549,6 +550,7 @@ export class PermanentDeletionService {
   }
 
   private async deletePostInternal(postId: number): Promise<{ id: number; folderSlug: string } | null> {
+    shutdownCoordinator.assertNotDraining('permanent post deletion');
     if (storageService.getState().usingInMemoryDatabase) {
       throw new Error('Permanent deletion is unavailable while the configured database is offline');
     }

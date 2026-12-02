@@ -1,9 +1,29 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { requestJson } from './http';
+import { DEFAULT_REQUEST_TIMEOUT_MS, requestJson } from './http';
+
+function createAbortableFetchMock() {
+  return vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+    return new Promise((_resolve, reject) => {
+      const signal = init?.signal;
+      if (signal?.aborted) {
+        reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+        return;
+      }
+      signal?.addEventListener(
+        'abort',
+        () => {
+          reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+        },
+        { once: true }
+      );
+    });
+  });
+}
 
 describe('requestJson', () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -43,5 +63,106 @@ describe('requestJson', () => {
         cache: 'reload'
       })
     );
+  });
+
+  it('aborts standard requests after the default timeout and clears the timer on completion', async () => {
+    vi.useFakeTimers();
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+    const fetchMock = createAbortableFetchMock();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pending = requestJson('/api/feed');
+    const rejection = expect(pending).rejects.toThrow(`Request timed out after ${DEFAULT_REQUEST_TIMEOUT_MS}ms`);
+
+    await vi.advanceTimersByTimeAsync(DEFAULT_REQUEST_TIMEOUT_MS);
+    await rejection;
+    expect(clearTimeoutSpy).toHaveBeenCalled();
+
+    // Ensure timeoutMs is never leaked to fetch options and timer is cleaned up on fast success.
+    clearTimeoutSpy.mockClear();
+    const fastFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: vi.fn().mockResolvedValue({ ok: true })
+    });
+    vi.stubGlobal('fetch', fastFetch);
+
+    await requestJson('/api/feed', { timeoutMs: 2500 });
+    expect(fastFetch.mock.calls[0]?.[1]).not.toHaveProperty('timeoutMs');
+    expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('supports external AbortSignal cancellation combined with timeout and cleans up listeners', async () => {
+    vi.useFakeTimers();
+    const fetchMock = createAbortableFetchMock();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const controller = new AbortController();
+    const pending = requestJson('/api/feed', { signal: controller.signal, timeoutMs: 10_000 });
+    const reason = new Error('User cancelled');
+    controller.abort(reason);
+
+    await expect(pending).rejects.toBe(reason);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Timeout still triggers even when an un-aborted external AbortSignal is provided.
+    const slowController = new AbortController();
+    const timedPending = requestJson('/api/feed', { signal: slowController.signal, timeoutMs: 1200 });
+    const timedRejection = expect(timedPending).rejects.toThrow('Request timed out after 1200ms');
+    await vi.advanceTimersByTimeAsync(1200);
+    await timedRejection;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('supports fallback signal composition when AbortSignal.any is unavailable', async () => {
+    vi.useFakeTimers();
+    const originalAny = AbortSignal.any;
+    Object.defineProperty(AbortSignal, 'any', { configurable: true, value: undefined });
+    try {
+      const fetchMock = createAbortableFetchMock();
+      vi.stubGlobal('fetch', fetchMock);
+
+      const controller = new AbortController();
+      const removeListenerSpy = vi.spyOn(controller.signal, 'removeEventListener');
+      const pending = requestJson('/api/feed', { signal: controller.signal, timeoutMs: 5000 });
+      const reason = new Error('Cancelled via fallback');
+      controller.abort(reason);
+
+      await expect(pending).rejects.toBe(reason);
+      expect(removeListenerSpy).toHaveBeenCalledWith('abort', expect.any(Function));
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      Object.defineProperty(AbortSignal, 'any', { configurable: true, value: originalAny });
+    }
+  });
+
+  it('disables default timeout when timeoutMs is 0 or for known long-running admin mutations', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: vi.fn().mockResolvedValue({ ok: true })
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await requestJson('/api/feed', { timeoutMs: 0 });
+    expect(fetchMock.mock.calls[0]?.[1]?.signal).toBeUndefined();
+
+    for (const endpoint of [
+      '/api/admin/rescan',
+      '/api/admin/rebuild-index',
+      '/api/admin/rebuild-thumbnails',
+      '/api/admin/recovery-points',
+      '/api/admin/local-ingest/run',
+      '/api/admin/local-admission/batches/b1/execute'
+    ]) {
+      fetchMock.mockClear();
+      await requestJson(endpoint, { method: 'POST' });
+      expect(fetchMock.mock.calls[0]?.[1]?.signal, endpoint).toBeUndefined();
+    }
+
+    // Explicit timeoutMs still overrides long-running exemption.
+    fetchMock.mockClear();
+    await requestJson('/api/admin/rescan', { method: 'POST', timeoutMs: 120_000 });
+    expect(fetchMock.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
   });
 });

@@ -29,8 +29,10 @@ describe('theme before application startup', () => {
     expect(document.documentElement.dataset.theme).toBe('light');
   });
 
-  it('sets the theme ahead of render-blocking styles and the splash markup', () => {
-    expect(html.indexOf('id="fg-initial-theme"')).toBeLessThan(html.indexOf('rel="stylesheet"'));
+  it('sets the theme ahead of inline styles and the splash markup without external render-blocking Google Fonts', () => {
+    expect(html).not.toContain('fonts.googleapis.com');
+    expect(html).not.toContain('fonts.gstatic.com');
+    expect(html.indexOf('id="fg-initial-theme"')).toBeLessThan(html.indexOf('<style>'));
     expect(html.indexOf('id="fg-initial-theme"')).toBeLessThan(html.indexOf('id="fg-splash"'));
   });
 });

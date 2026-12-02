@@ -1,7 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
+import { isLockOwnerAlive, type LockOwnerDescriptor } from '../utils/process-identity.js';
+import { killProcessTree } from '../utils/run-process.js';
+
+const MAX_RECOVERY_WORKER_STDOUT_BYTES = 4 * 1024 * 1024;
 
 export type RecoveryReason = 'manual' | 'daily' | 'pre-migration' | 'pre-rebuild' | 'maintenance';
 export interface ApplicationRecoveryConfig {
@@ -101,9 +106,12 @@ export class ApplicationRecoveryService {
     let active: RecoveryActive | null = localActive.get(path.resolve(this.config.backupRoot)) ?? null;
     let lastFailure: RecoveryFailure | null = localFailures.get(path.resolve(this.config.backupRoot)) ?? null;
     try {
-      const owner = readRecoveryJson(path.join(this.config.backupRoot, '.recovery-lock', 'owner.json')) as RecoveryActive & { pid: number };
-      try { process.kill(owner.pid, 0); active = { id: owner.id, startedAt: owner.startedAt, reason: owner.reason }; } catch {
-        if (!lastFailure && (!points[0] || owner.startedAt > points[0].completedAt)) lastFailure = { at: owner.startedAt, code: 'RECOVERY_INTERRUPTED', message: '上次恢复点生成被中断；未完成目录不是成功恢复点。' };
+      const owner = readRecoveryJson(path.join(this.config.backupRoot, '.recovery-lock', 'owner.json')) as RecoveryActive & LockOwnerDescriptor;
+      const staleAfterMs = Math.max(this.config.timeoutMs ?? 15 * 60_000, 15 * 60_000);
+      if (isLockOwnerAlive(owner, { staleAfterMs })) {
+        active = { id: owner.id, startedAt: owner.startedAt, reason: owner.reason };
+      } else if (!lastFailure && (!points[0] || owner.startedAt > points[0].completedAt)) {
+        lastFailure = { at: owner.startedAt, code: 'RECOVERY_INTERRUPTED', message: '上次恢复点生成被中断；未完成目录不是成功恢复点。' };
       }
     } catch { /* No active worker. */ }
     try { const failure = readRecoveryJson(path.join(this.config.backupRoot, 'last-failure.json')) as RecoveryFailure; if (typeof failure.at === 'string' && typeof failure.code === 'string' && typeof failure.message === 'string' && (!lastFailure || failure.at > lastFailure.at)) lastFailure = failure; } catch { /* No recorded failure. */ }
@@ -115,14 +123,59 @@ export class ApplicationRecoveryService {
     if (pending) return pending;
     localActive.set(key, { id: 'starting', startedAt: new Date().toISOString(), reason });
     const promise = new Promise<RecoveryPoint>((resolve, reject) => {
-      const child = spawn(process.execPath, workerArgs(), { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-      const timer = setTimeout(() => { child.kill(); reject(new RecoveryPointError('RECOVERY_TIMEOUT', '恢复点生成超时，未完成产物不会发布。')); }, this.config.timeoutMs ?? 15 * 60_000);
+      const child = spawn(process.execPath, workerArgs(), {
+        detached: process.platform === 'win32' ? false : true,
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+      const decoder = new StringDecoder('utf8');
       let output = '';
-      child.stdout.on('data', chunk => { output += String(chunk); });
+      let outputBytes = 0;
+      let outputTruncated = false;
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        const pid = child.pid;
+        const killPromise = pid ? killProcessTree(pid).catch(() => undefined) : Promise.resolve();
+        void killPromise.finally(() => {
+          try { child.kill('SIGKILL'); } catch { /* Already exited. */ }
+          child.stdout.destroy();
+          child.stderr.destroy();
+          reject(new RecoveryPointError('RECOVERY_TIMEOUT', '恢复点生成超时，未完成产物不会发布。'));
+        });
+      }, this.config.timeoutMs ?? 15 * 60_000);
+      timer.unref?.();
+      child.stdout.on('data', (rawChunk: Buffer | string) => {
+        if (outputTruncated) return;
+        const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk, 'utf8');
+        if (outputBytes + chunk.length <= MAX_RECOVERY_WORKER_STDOUT_BYTES) {
+          outputBytes += chunk.length;
+          output += decoder.write(chunk);
+        } else {
+          const remaining = Math.max(0, MAX_RECOVERY_WORKER_STDOUT_BYTES - outputBytes);
+          if (remaining > 0) {
+            outputBytes += remaining;
+            output += decoder.write(chunk.subarray(0, remaining));
+          }
+          outputTruncated = true;
+        }
+      });
       // Never forward worker stderr: SQLite or filesystem messages can contain private paths.
       child.stderr.resume();
-      child.on('error', () => { clearTimeout(timer); reject(new RecoveryPointError('RECOVERY_WORKER_FAILED', '无法启动恢复点后台进程。')); });
-      child.on('close', () => { clearTimeout(timer); try { resolve(parseWorkerResult(output)); } catch (error) { reject(error); } });
+      child.on('error', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(new RecoveryPointError('RECOVERY_WORKER_FAILED', '无法启动恢复点后台进程。'));
+      });
+      child.on('close', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        output += decoder.end();
+        try { resolve(parseWorkerResult(output)); } catch (error) { reject(error); }
+      });
       child.stdin.on('error', () => {});
       child.stdin.end(JSON.stringify({ config: this.config, reason }));
     }).then(point => { localFailures.delete(key); return point; }, error => {

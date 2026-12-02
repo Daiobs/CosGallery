@@ -17,6 +17,18 @@ import { assertNewAdmissionOwnership, ownershipErrorPlan, ownershipErrorText } f
 import { decodeAdmissionIssue, admissionErrorDetail, admissionErrorMessage } from './local-admission-execution-issue.js';
 import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
 import { storageService } from './storage-service.js';
+import { shutdownCoordinator } from './shutdown-coordinator.js';
+import { buildAppStorageTopologySnapshot, validateStorageTopology } from './storage-topology-validator.js';
+import {
+  formatOwnerTokenWithIdentity,
+  getCurrentProcessIdentity,
+  isLockOwnerAlive,
+  parseOwnerTokenIdentity,
+  readReviewSessionOwnerIdentity,
+  type LockOwnerDescriptor
+} from '../utils/process-identity.js';
+
+const activeAdmissionTasks = new Set<Promise<void>>();
 
 const ROOT_KEY = 'local-admission.waiting-root.v1';
 const reservedDirectory = (name:string) => /^\.local-(?:admission|review)-/i.test(name);
@@ -82,7 +94,16 @@ function confirmationOwnershipError(error:unknown):unknown {
   const planId=ownershipErrorPlan(message(error));
   return planId?new AdmissionWebError(`${ownershipErrorText(message(error))} 所属批次：${planId}。`):error;
 }
-function alive(pid:number|null) { if (!pid) return false; try {process.kill(pid,0);return true;} catch(e) {return (e as NodeJS.ErrnoException).code !== 'ESRCH';} }
+function ownerAlive(pid: number | null | undefined, ownerToken?: string | null, updatedAt?: string | null) {
+  if (!pid) return false;
+  const embedded = parseOwnerTokenIdentity(ownerToken);
+  return isLockOwnerAlive({
+    pid,
+    processStartTimeMs: embedded.processStartTimeMs,
+    hostname: embedded.hostname,
+    heartbeatAt: updatedAt
+  });
+}
 async function strictDirectory(value:string) {
   if (!path.isAbsolute(value)) throw new AdmissionWebError('等待区必须是绝对路径',400);
   // Reject linked ancestors as well as a linked final component; do not treat a junction as permission.
@@ -103,6 +124,7 @@ export class LocalAdmissionWebService {
   settings() {return {waitingRoot:String(this.db.prepare('SELECT value FROM app_settings WHERE key=?').get(ROOT_KEY)?.value ?? path.join(path.dirname(this.galleryRoot),'cos等待入库')),
     galleryRoot:this.galleryRoot,archiveInboxRoot:localIngestSettingsService.get().inboxRoot};}
   async saveSettings(value:string) {
+    shutdownCoordinator.assertNotDraining('local admission settings update');
     assertStoragePersistentWritable(storageService, 'local admission settings update');
     this.assertIdle(); const waitingRoot=await strictDirectory(value); await this.validateRoot(waitingRoot);
     this.assertIdle(); this.db.prepare('INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(ROOT_KEY,waitingRoot);
@@ -115,6 +137,19 @@ export class LocalAdmissionWebService {
     const settings=localIngestSettingsService.get();
     for(const other of [this.galleryRoot,settings.inboxRoot,settings.processingRoot]){
       if(isSameOrNestedPath(root,other)||isSameOrNestedPath(other,root))throw new AdmissionWebError('已解压等待区必须与正式图库、压缩包等待区和处理中目录独立');
+    }
+    const topology = validateStorageTopology(buildAppStorageTopologySnapshot({
+      galleryRoot: this.galleryRoot,
+      inboxRoot: settings.inboxRoot,
+      processingRoot: settings.processingRoot,
+      waitingRoot: root
+    }));
+    const waitingIssues = topology.issues.filter((issue) => issue.roles.includes('waitingRoot'));
+    if (waitingIssues.length > 0) {
+      throw new AdmissionWebError(
+        `已解压等待区路径与系统目录冲突：${waitingIssues.map((issue) => issue.sanitizedMessage).join('; ')}`,
+        409
+      );
     }
     if((await fs.stat(root,{bigint:true})).dev!==(await fs.stat(this.galleryRoot,{bigint:true})).dev)throw new AdmissionWebError('本轮只支持同卷移动，请先准备到与图库同卷的等待区');
     return root;
@@ -306,6 +341,7 @@ export class LocalAdmissionWebService {
         .run(id,item.summary.key,position,JSON.stringify(item.summary),item.preview?JSON.stringify(item.preview):null);
   }
   async preview(raw:unknown) {
+    shutdownCoordinator.assertNotDraining('local admission preview');
     const prepared=await this.preparePreview(raw),id=prepared.id;
     this.db.exec('BEGIN IMMEDIATE');
     try{this.savePreview(prepared);this.db.exec('COMMIT');}catch(e){this.db.exec('ROLLBACK');throw e;}
@@ -328,7 +364,7 @@ export class LocalAdmissionWebService {
       this.assertNotCompletedLater(String(batch.id),keys);
     }
   }
-  private effectiveState(row:Pick<Batch,'state'|'owner_pid'>){return ['queued','running'].includes(row.state)&&!alive(row.owner_pid)?'interrupted':row.state;}
+  private effectiveState(row:Pick<Batch,'state'|'owner_pid'|'owner_token'|'updated_at'>){return ['queued','running'].includes(row.state)&&!ownerAlive(row.owner_pid,row.owner_token,row.updated_at)?'interrupted':row.state;}
   private blockingBatch(error:string|null,creatorId:number) {
     const id=ownershipErrorPlan(error);if(!id)return undefined;
     const row=this.db.prepare('SELECT id FROM local_admission_web_batches WHERE id=? AND creator_id=?').get(id,creatorId);
@@ -336,7 +372,7 @@ export class LocalAdmissionWebService {
   }
   get(id:string,later=laterAdmissionCompletions(this.db,[id])) {
     // No manifest/content reads, hashing or directory traversal on progress polling.
-    const row=this.db.prepare(`SELECT id,creator_id,input_root,source_evidence_id,state,created_at,updated_at,error,owner_pid,context_json FROM local_admission_web_batches WHERE id=?`).get(id) as Omit<Batch,'confirmed_json'|'owner_token'>|undefined;
+    const row=this.db.prepare(`SELECT id,creator_id,input_root,source_evidence_id,state,created_at,updated_at,error,owner_pid,owner_token,context_json FROM local_admission_web_batches WHERE id=?`).get(id) as Omit<Batch,'confirmed_json'>|undefined;
     if(!row)throw new AdmissionWebError('导入批次不存在',404);
     const counts=this.db.prepare(`SELECT COUNT(*) total,SUM(action NOT IN ('skip','defer')) selected,SUM(action='skip') skipped,SUM(action='defer') deferred
       FROM local_admission_web_items WHERE batch_id=?`).get(id)!;
@@ -428,9 +464,20 @@ export class LocalAdmissionWebService {
     if(item.action==='skip')return none('此项目已明确跳过。');
     const issue=decodeAdmissionIssue(item.last_error);
     if(issue?.kind==='dependency')return none(issue.message);
-    const activeReview=this.db.prepare(`SELECT owner_pid FROM local_review_web_sessions
+    const activeReview=this.db.prepare(`SELECT id,owner_pid,updated_at FROM local_review_web_sessions
       WHERE target_key=? AND status IN ('preparing','submitted','running')`).all(`admission:${batch.id}:${String(item.item_key)}`);
-    if(activeReview.some(row=>alive(Number(row.owner_pid))))return none('原项目的文件审核仍在执行，请等待完成。');
+    if(activeReview.some(row=>{
+      const pid=row.owner_pid==null?null:Number(row.owner_pid);
+      const sidecar=readReviewSessionOwnerIdentity(this.db,String(row.id));
+      const matched=sidecar&&sidecar.pid===pid?sidecar:null;
+      return isLockOwnerAlive({
+        pid,
+        processStartTimeMs:matched?.processStartTimeMs??null,
+        hostname:matched?.hostname??null,
+        acquiredAt:matched?.acquiredAt??null,
+        heartbeatAt:matched?.heartbeatAt??String(row.updated_at??'')
+      });
+    }))return none('原项目的文件审核仍在执行，请等待完成。');
     if(item.state==null){
       if(item.confirmed_plan_item)return {nextAction:'resume_plan',nextActionReason:'本项属于原确认计划但尚未执行，请核对暂停原因后继续原计划。'};
       if(!batch.collectionId)return {nextAction:'prepare_preview',nextActionReason:'此项目没有执行记录，可为尚未执行的目录准备新预览。'};
@@ -445,6 +492,7 @@ export class LocalAdmissionWebService {
     return none('当前记录不支持网页文件审核或自动推断下一步。');
   }
   async repreview(id:string,keys?:string[]) {
+    shutdownCoordinator.assertNotDraining('local admission repreview');
     this.assertStandalone(id);
     const batch=this.row(id);if(['running','queued'].includes(this.effectiveState(batch)))throw new AdmissionWebError('执行中不能重新预览');
     const context=JSON.parse(batch.context_json) as Context;
@@ -577,10 +625,12 @@ export class LocalAdmissionWebService {
     return this.collection(id);
   }
   async previewCollection(raw:unknown) {
+    shutdownCoordinator.assertNotDraining('local admission collection preview');
     assertStoragePersistentWritable(storageService, 'local admission collection preview');
     return this.publishCollectionPreview(await this.prepareCollectionPreview(raw));
   }
   async repreviewCollection(id:string,raw:unknown={}) {
+    shutdownCoordinator.assertNotDraining('local admission collection repreview');
     assertStoragePersistentWritable(storageService, 'local admission collection repreview');
     const request=collectionRepreviewSchema.parse(raw);this.assertDraftCollection(id);
     if(!request.refreshDirectories)this.assertCollectionScopeNotCompletedLater(id,request.scopes??this.collectionScope(id).scopes);
@@ -709,9 +759,9 @@ export class LocalAdmissionWebService {
   private assertRemainingIdle(id:string) {
     const row=this.collectionRow(id);
     if(!row.has_confirmation)throw new AdmissionWebError('未确认批次请在原集中核对页面继续');
-    if(alive(row.owner_pid))throw new AdmissionWebError('集中导入仍有活动执行所有者');
-    for(const child of this.db.prepare(`SELECT b.owner_pid FROM local_admission_web_collection_batches c JOIN local_admission_web_batches b ON b.id=c.batch_id WHERE c.collection_id=?`).all(id))
-      if(alive(Number(child.owner_pid)))throw new AdmissionWebError('子批次仍有活动执行所有者');
+    if(ownerAlive(row.owner_pid,row.owner_token,row.updated_at))throw new AdmissionWebError('集中导入仍有活动执行所有者');
+    for(const child of this.db.prepare(`SELECT b.owner_pid,b.owner_token,b.updated_at FROM local_admission_web_collection_batches c JOIN local_admission_web_batches b ON b.id=c.batch_id WHERE c.collection_id=?`).all(id))
+      if(ownerAlive(child.owner_pid==null?null:Number(child.owner_pid),child.owner_token==null?null:String(child.owner_token),String(child.updated_at??'')))throw new AdmissionWebError('子批次仍有活动执行所有者');
     this.assertIdle();
   }
   private remainingDraft(id:string):string|null {
@@ -727,6 +777,7 @@ export class LocalAdmissionWebService {
   }
   private remainingSignature(id:string) {return hash(this.remainingItems(id).map(row=>[row.batchId,row.summary.key,row.inputRoot,row.summary.sourceRelativePath]));}
   async remainingCollection(id:string) {
+    shutdownCoordinator.assertNotDraining('local admission remaining collection');
     assertStoragePersistentWritable(storageService, 'local admission remaining collection');
     this.assertRemainingIdle(id);
     const remaining=this.remainingItems(id);if(!remaining.length)throw new AdmissionWebError('没有尚未执行的暂缓项；已开始项请继续原确认计划');
@@ -769,6 +820,7 @@ export class LocalAdmissionWebService {
     catch(error){console.error('[local-admission-web] empty parent cleanup record failed; admission remains completed:',message(error));}
   }
   async cleanupEmptyParents(id:string) {
+    shutdownCoordinator.assertNotDraining('local admission parent cleanup');
     assertStoragePersistentWritable(storageService, 'local admission parent cleanup');
     this.assertRemainingIdle(id);
     await runAdmissionCollectionExclusive(this.db,async()=>{
@@ -784,6 +836,7 @@ export class LocalAdmissionWebService {
     return true;
   }
   async executeCollection(id:string,raw:unknown) {
+    shutdownCoordinator.assertNotDraining('local admission collection execution');
     assertStoragePersistentWritable(storageService, 'local admission collection execution');
     const request=collectionExecuteSchema.parse(raw);if(this.collectionRequest(request.requestKey,id,'execute',request))return this.collection(id);
     const record=this.collectionRow(id);if(record.state!=='draft'||record.has_confirmation)throw new AdmissionWebError('集中确认已保存，请继续原集合');
@@ -809,7 +862,7 @@ export class LocalAdmissionWebService {
     // Filesystem reads above do not hold a SQLite read snapshot. Commit all children
     // under one fresh write transaction; no child can run before the last validates.
     if(this.collectionRequest(request.requestKey,id,'execute',request))return this.collection(id);
-    const token=randomUUID();this.db.exec('BEGIN IMMEDIATE');
+    const token=formatOwnerTokenWithIdentity(randomUUID(),getCurrentProcessIdentity());this.db.exec('BEGIN IMMEDIATE');
     try{
       this.assertIdle();for(const child of prepared)this.assertPreparedCurrent(child);
       const changed=this.db.prepare("UPDATE local_admission_web_collections SET state='queued',confirmed_json=?,owner_pid=?,owner_token=?,updated_at=?,error=NULL WHERE id=? AND state='draft' AND confirmed_json IS NULL")
@@ -822,12 +875,13 @@ export class LocalAdmissionWebService {
     this.scheduleCollection(id,token);return this.collection(id);
   }
   resumeCollection(id:string,raw:unknown) {
+    shutdownCoordinator.assertNotDraining('local admission collection resume');
     assertStoragePersistentWritable(storageService, 'local admission collection resume');
     const request=webResumeSchema.parse(raw);if(this.collectionRequest(request.requestKey,id,'resume',request))return this.collection(id);
     const row=this.collectionRow(id);if(!row.has_confirmation)throw new AdmissionWebError('请先集中确认');
     if(this.collection(id).state==='completed')return this.collection(id);
     if(['queued','running'].includes(this.effectiveState(row)))throw new AdmissionWebError('集中队列仍在执行');
-    this.assertIdle(undefined,id);const token=randomUUID();
+    this.assertIdle(undefined,id);const token=formatOwnerTokenWithIdentity(randomUUID(),getCurrentProcessIdentity());
     this.db.exec('BEGIN IMMEDIATE');
     try{
       const current=this.collectionRow(id);if(['queued','running'].includes(this.effectiveState(current)))throw new AdmissionWebError('集中队列已被另一请求继续');
@@ -847,7 +901,16 @@ export class LocalAdmissionWebService {
   }
   private scheduleCollection(id:string,token:string) {
     const key=`collection:${id}`;
-    const task=new Promise<void>(resolve=>setImmediate(resolve)).then(async()=>{
+    let task!:Promise<void>;
+    task=new Promise<void>(resolve=>setImmediate(resolve)).then(async()=>{
+      const heartbeat=setInterval(()=>{
+        try{
+          const stamp=now();
+          this.db.prepare('UPDATE local_admission_web_collections SET updated_at=? WHERE id=? AND owner_token=?').run(stamp,id,token);
+          this.db.prepare('UPDATE local_admission_web_batches SET updated_at=? WHERE owner_token=? AND id IN (SELECT batch_id FROM local_admission_web_collection_batches WHERE collection_id=?)').run(stamp,token,id);
+        }catch{/* Best-effort owner heartbeat. */}
+      },30_000);
+      heartbeat.unref?.();
       try{
         await runAdmissionCollectionExclusive(this.db,async()=>{
           const changed=this.db.prepare("UPDATE local_admission_web_collections SET state='running',updated_at=? WHERE id=? AND owner_token=?").run(now(),id,token);
@@ -879,24 +942,25 @@ export class LocalAdmissionWebService {
         });
       }catch(e){this.db.prepare("UPDATE local_admission_web_collections SET state='partial',error=?,updated_at=? WHERE id=? AND owner_token=?").run(message(e),now(),id,token);}
       finally{
+        clearInterval(heartbeat);
         this.db.prepare('UPDATE local_admission_web_batches SET owner_pid=NULL,owner_token=NULL WHERE owner_token=? AND id IN (SELECT batch_id FROM local_admission_web_collection_batches WHERE collection_id=?)').run(token,id);
-        this.db.prepare('UPDATE local_admission_web_collections SET owner_pid=NULL,owner_token=NULL WHERE id=? AND owner_token=?').run(id,token);this.tasks.delete(key);
+        this.db.prepare('UPDATE local_admission_web_collections SET owner_pid=NULL,owner_token=NULL WHERE id=? AND owner_token=?').run(id,token);this.tasks.delete(key);activeAdmissionTasks.delete(task);
       }
     });
-    this.tasks.set(key,task);void task.catch(error=>console.error('[local-admission-web] collection dispatch record failed:',message(error)));
+    this.tasks.set(key,task);activeAdmissionTasks.add(task);void task.catch(error=>console.error('[local-admission-web] collection dispatch record failed:',message(error)));
   }
   private assertIdle(exceptId?:string,exceptCollection?:string,insideOwnedLock=false) {
-    for(const row of this.db.prepare("SELECT id,owner_pid FROM local_admission_web_collections WHERE state IN ('queued','running')").all()){
-      if(row.id!==exceptCollection&&alive(Number(row.owner_pid)))throw new AdmissionWebError('已有集中导入正在执行，请等待完成');}
+    for(const row of this.db.prepare("SELECT id,owner_pid,owner_token,updated_at FROM local_admission_web_collections WHERE state IN ('queued','running')").all()){
+      if(row.id!==exceptCollection&&ownerAlive(row.owner_pid==null?null:Number(row.owner_pid),row.owner_token==null?null:String(row.owner_token),String(row.updated_at??'')))throw new AdmissionWebError('已有集中导入正在执行，请等待完成');}
     const operation=this.db.prepare('SELECT value FROM app_settings WHERE key=?').get(LOCAL_ADMISSION_LOCK_KEY);
     if(operation&&!insideOwnedLock){
-      let owner:{pid:number;token:string;kind:string};
+      let owner:LockOwnerDescriptor&{pid:number;token:string;kind:string};
       try{owner=JSON.parse(String(operation.value));}catch{throw new AdmissionWebError('现有执行所有者信息无法核对，请先处理原任务');}
       if(!Number.isSafeInteger(owner.pid)||owner.pid<=0||!owner.token||!owner.kind)throw new AdmissionWebError('现有执行所有者信息无法核对，请先处理原任务');
-      if(alive(owner.pid))throw new AdmissionWebError('接纳、扫描或 Stage3 正在执行，请等待完成');
+      if(isLockOwnerAlive(owner))throw new AdmissionWebError('接纳、扫描或 Stage3 正在执行，请等待完成');
     }
-    for(const row of this.db.prepare("SELECT id,state,owner_pid FROM local_admission_web_batches WHERE state IN ('queued','running')").all()){
-      if(row.id!==exceptId&&this.collectionId(String(row.id))!==exceptCollection&&alive(Number(row.owner_pid)))throw new AdmissionWebError('已有导入批次正在执行');}
+    for(const row of this.db.prepare("SELECT id,state,owner_pid,owner_token,updated_at FROM local_admission_web_batches WHERE state IN ('queued','running')").all()){
+      if(row.id!==exceptId&&this.collectionId(String(row.id))!==exceptCollection&&ownerAlive(row.owner_pid==null?null:Number(row.owner_pid),row.owner_token==null?null:String(row.owner_token),String(row.updated_at??'')))throw new AdmissionWebError('已有导入批次正在执行');}
     if(this.db.prepare("SELECT id FROM scan_runs WHERE status='running' LIMIT 1").get()||this.db.prepare("SELECT id FROM local_ingest_jobs WHERE status IN ('running','reconciling') AND claim_token IS NOT NULL LIMIT 1").get())throw new AdmissionWebError('扫描或 Stage3 正在执行');
   }
   private request(key:string,id:string,kind:string,payload:unknown) {
@@ -983,25 +1047,27 @@ export class LocalAdmissionWebService {
       this.db.prepare('INSERT INTO local_admission_web_requests VALUES(?,?,?,?,?)').run(request.requestKey,id,'execute',hash(request),now());
   }
   async execute(id:string,raw:unknown) {
+    shutdownCoordinator.assertNotDraining('local admission execution');
     assertStoragePersistentWritable(storageService, 'local admission execution');
     this.assertStandalone(id);
     const request=webExecuteSchema.parse(raw);if(this.request(request.requestKey,id,'execute',request))return this.get(id);
     this.assertIdle();const prepared=await this.prepareExecution(id,request);
     if(this.request(request.requestKey,id,'execute',request))return this.get(id);
-    const token=randomUUID(),plan=prepared.plan;this.db.exec('BEGIN IMMEDIATE');
+    const token=formatOwnerTokenWithIdentity(randomUUID(),getCurrentProcessIdentity()),plan=prepared.plan;this.db.exec('BEGIN IMMEDIATE');
     try{this.assertIdle();this.assertPreparedCurrent(prepared);this.saveExecution(prepared,token);this.db.exec('COMMIT');}
     catch(e){this.db.exec('ROLLBACK');throw e;}
     if(plan)this.schedule(id,token,plan);
     return this.get(id);
   }
   resume(id:string,raw:unknown) {
+    shutdownCoordinator.assertNotDraining('local admission resume');
     assertStoragePersistentWritable(storageService, 'local admission resume');
     this.assertStandalone(id);
     const request=webResumeSchema.parse(raw);if(this.request(request.requestKey,id,'resume',request))return this.get(id);
     const row=this.row(id);if(!row.confirmed_json)throw new AdmissionWebError('尚未确认，请先预览并确认');
     if(row.state==='completed')return this.get(id);
     if(['running','queued'].includes(this.effectiveState(row)))throw new AdmissionWebError('原任务仍在执行，不重复提交');
-    this.assertIdle(id);const plan=admissionPlanSchema.parse(JSON.parse(row.confirmed_json));const token=randomUUID();
+    this.assertIdle(id);const plan=admissionPlanSchema.parse(JSON.parse(row.confirmed_json));const token=formatOwnerTokenWithIdentity(randomUUID(),getCurrentProcessIdentity());
     this.db.exec('BEGIN IMMEDIATE');try{
       this.assertIdle(id);
       this.assertNotCompletedLater(id,plan.items.map(item=>item.key));
@@ -1014,7 +1080,13 @@ export class LocalAdmissionWebService {
   private schedule(id:string,token:string,plan:AdmissionPlan) {
     // Dispatch is ephemeral, but the immutable payload, receipt and existing checkpoints are durable.
     // A dead-process receipt is shown as interrupted; opening a page never automatically replays it.
-    const task=new Promise<void>(resolve=>setImmediate(resolve)).then(async()=>{
+    let task!:Promise<void>;
+    task=new Promise<void>(resolve=>setImmediate(resolve)).then(async()=>{
+      const heartbeat=setInterval(()=>{
+        try{this.db.prepare('UPDATE local_admission_web_batches SET updated_at=? WHERE id=? AND owner_token=?').run(now(),id,token);}
+        catch{/* Best-effort owner heartbeat. */}
+      },30_000);
+      heartbeat.unref?.();
       this.db.prepare("UPDATE local_admission_web_batches SET state='running',updated_at=? WHERE id=? AND owner_token=?").run(now(),id,token);
       try {await strictDirectory(plan.inputRoot);await strictDirectory(plan.galleryRoot);this.assertCreatorIdle(plan.creatorId);
         const result=await this.admission.apply(plan,{continueReviewable:true});this.db.prepare('UPDATE local_admission_web_batches SET state=?,error=?,updated_at=? WHERE id=? AND owner_token=?')
@@ -1028,11 +1100,16 @@ export class LocalAdmissionWebService {
         const state=checkpoint?.state==='indexed'?'failed':'needs_review';
         this.db.prepare('UPDATE local_admission_web_batches SET state=?,error=?,updated_at=? WHERE id=? AND owner_token=?').run(state,message(e),now(),id,token);
       }
-      finally {this.db.prepare('UPDATE local_admission_web_batches SET owner_pid=NULL,owner_token=NULL WHERE id=? AND owner_token=?').run(id,token);this.tasks.delete(id);}
+      finally {clearInterval(heartbeat);this.db.prepare('UPDATE local_admission_web_batches SET owner_pid=NULL,owner_token=NULL WHERE id=? AND owner_token=?').run(id,token);this.tasks.delete(id);activeAdmissionTasks.delete(task);}
     });
-    this.tasks.set(id,task);void task.catch(error=>console.error('[local-admission-web] dispatch record failed:',message(error)));
+    this.tasks.set(id,task);activeAdmissionTasks.add(task);void task.catch(error=>console.error('[local-admission-web] dispatch record failed:',message(error)));
   }
-  async waitForIdle() {await Promise.all([...this.tasks.values()]);}
+  async waitForIdle() {
+    while(this.tasks.size>0){await Promise.allSettled([...this.tasks.values()]);}
+  }
+  static async waitForIdle() {
+    while(activeAdmissionTasks.size>0){await Promise.allSettled([...activeAdmissionTasks]);}
+  }
   private assertCreatorIdle(creatorId:number) {
     if(this.db.prepare(`SELECT t.id FROM archive_catalog_download_tasks t JOIN archive_catalog_source_works s ON s.id=t.source_work_id
       JOIN archive_catalog_works w ON w.id=s.work_id WHERE w.creator_id=? AND t.status IN ('claimed','downloading') LIMIT 1`).get(creatorId))throw new AdmissionWebError('当前博主有活动领取或下载任务，请等待完成');

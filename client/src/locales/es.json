@@ -688,6 +688,81 @@
           "mutationsBlocked": "Cambios de biblioteca bloqueados"
         }
       },
+      "diagnostics": {
+        "title": "Diagnóstico de ejecución y almacenamiento",
+        "description": "Resumen saneado de la base de datos, trabajador de catálogo, tareas activas, puntos de recuperación, espacio en disco y emparejamiento de versión.",
+        "expandButton": "Mostrar diagnóstico",
+        "collapseButton": "Ocultar diagnóstico",
+        "refreshButton": "Actualizar",
+        "refreshing": "Actualizando...",
+        "loading": "Cargando diagnóstico del sistema...",
+        "empty": "Aún no se ha cargado el diagnóstico. Pulsa Actualizar para consultar el estado actual.",
+        "staleNotice": "Falló la última actualización del diagnóstico; se muestra la captura anterior.",
+        "summaryBadges": {
+          "runtimeAligned": "Node alineado",
+          "runtimeMismatch": "Desajuste mayor de Node",
+          "lowSpace": "{count} volumen(es) con poco espacio",
+          "nonDailyRecovery": "{count} punto(s) no diarios",
+          "activeOps": "{count} tarea(s) activa(s)"
+        },
+        "runtime": {
+          "title": "Emparejamiento de ejecución y compilación",
+          "nodeVersion": "Node en ejecución",
+          "buildNodeVersion": "Node de compilación",
+          "alignment": "Alineación de versión mayor",
+          "aligned": "Alineado",
+          "mismatch": "Desajuste (se recomienda recompilar)",
+          "appBuild": "Compilación de la app"
+        },
+        "catalog": {
+          "title": "Base de datos y trabajador de catálogo",
+          "databaseSize": "Tamaño de la base de datos",
+          "workerState": "Actualizador de catálogo",
+          "workerRunning": "En ejecución",
+          "workerStopping": "Deteniéndose",
+          "workerRestartScheduled": "Reinicio programado",
+          "workerStopped": "Inactivo / detenido",
+          "publication": "Publicación del catálogo",
+          "creators": "Creadores en catálogo",
+          "creatorsSummary": "{total} total · {pending} pendientes · {failed} con error"
+        },
+        "operations": {
+          "title": "Operaciones activas y papelera",
+          "scan": "Escaneo de biblioteca",
+          "scanRunning": "En curso",
+          "scanIdle": "Inactivo",
+          "localIngestJobs": "Trabajos de ingesta activos",
+          "admissionBatches": "Lotes de admisión activos",
+          "reviewSessions": "Sesiones de revisión activas",
+          "pendingRemovals": "Eliminaciones pendientes",
+          "mediaTrash": "Elementos en papelera multimedia",
+          "workRemovalTrash": "Obras en papelera"
+        },
+        "recovery": {
+          "title": "Resumen de puntos de recuperación",
+          "autoStatus": "Puntos diarios automáticos",
+          "autoEnabled": "Activado",
+          "autoDisabled": "Desactivado",
+          "counts": "Puntos guardados",
+          "countsSummary": "{total} en total ({daily} diarios · {nonDaily} no diarios)",
+          "latest": "Último punto",
+          "nonDailyReminder": "Hay {count} punto(s) de recuperación no diarios (manuales, previos a migración o reconstrucción) fuera de la purga diaria; revísalos periódicamente para liberar espacio."
+        },
+        "volumes": {
+          "title": "Espacio libre en volúmenes",
+          "lowSpaceBadge": "Poco espacio (< 5 GiB)",
+          "available": "Disponible",
+          "unavailable": "No disponible",
+          "spaceSummary": "{free} libre / {total} total",
+          "roles": {
+            "gallery": "Galería",
+            "database": "Base de datos",
+            "thumbnails": "Miniaturas",
+            "previews": "Vistas previas",
+            "backup": "Respaldos"
+          }
+        }
+      },
       "lastScan": {
         "title": "Último escaneo",
         "description": "La ejecución completada más reciente registrada por la app.",
@@ -820,7 +895,23 @@
       "adminStatsLoadFallback": "No se pudieron obtener las estadísticas de administrador. Algunos ajustes pueden no estar actualizados.",
       "healthLoadTitle": "Falló la comprobación de salud del sistema",
       "healthLoadFallback": "No se pudo consultar el estado de salud del sistema. Verifica si el servidor responde.",
+      "diagnosticsLoadTitle": "No se pudo cargar el diagnóstico del sistema",
+      "diagnosticsLoadFallback": "No se pudo obtener el diagnóstico de ejecución y almacenamiento en este momento.",
       "statusRefreshFallback": "No se pudo actualizar el estado de la biblioteca. Los recuentos mostrados pueden estar desactualizados."
+    },
+    "apiErrors": {
+      "generic": "No se pudo completar la solicitud. Inténtalo de nuevo.",
+      "http403": "Se requieren permisos de administrador para esta acción.",
+      "http409": "Esta acción entra en conflicto con el estado actual de la biblioteca o tarea. Actualiza y revisa antes de reintentar.",
+      "http429": "Demasiadas solicitudes o ya hay una tarea de mantenimiento en ejecución. Espera e inténtalo de nuevo.",
+      "http500": "Ocurrió un error interno en el servidor. Revisa los detalles técnicos y el ID de solicitud.",
+      "http503": "El servicio no está disponible temporalmente o está protegido en modo degradado. Inténtalo de nuevo en breve.",
+      "serviceShuttingDown": "El servidor se está cerrando y vaciando las tareas activas. Espera a que se reinicie e inténtalo de nuevo.",
+      "storageTopologyInvalid": "Falló la validación de la topología de directorios (por ejemplo, enlace simbólico o rutas superpuestas). Corrige las rutas antes de reintentar.",
+      "databaseUnavailable": "La base de datos SQLite persistente no está disponible o está bloqueada. Verifica el acceso al almacenamiento antes de reintentar.",
+      "authConfigCorrupt": "La configuración de autenticación es inválida o está dañada. El acceso permanece bloqueado hasta repararla.",
+      "timeout": "La solicitud agotó el tiempo de espera antes de recibir respuesta del servidor. Comprueba la carga del servidor e inténtalo de nuevo.",
+      "network": "No se pudo conectar con el servidor. Comprueba que el servicio esté activo y que haya conexión de red."
     }
   },
   "galleryStatistics": {

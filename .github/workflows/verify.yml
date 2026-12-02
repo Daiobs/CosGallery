@@ -116,6 +116,43 @@ jobs:
           set -o pipefail
           pnpm build:docs 2>&1 | tee "$RUNNER_TEMP/cosgallery-verify-logs/docs-build.log"
 
+      - name: Security hygiene checks
+        if: matrix.node == 24
+        id: security_hygiene
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/cosgallery-verify-logs"
+          set -o pipefail
+          {
+            node -e '
+              const { execFileSync } = require("node:child_process");
+              const fs = require("node:fs");
+              const files = execFileSync("git", ["ls-files"], { encoding: "utf8" }).split(/\r?\n/).filter(Boolean);
+              const rules = [
+                { name: "PEM private key", regex: new RegExp("-----BEGIN " + "(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----") },
+                { name: "GitHub classic token", regex: new RegExp("\\b" + "gh" + "p_[A-Za-z0-9]{36}\\b") },
+                { name: "GitHub fine-grained token", regex: new RegExp("\\b" + "github_" + "pat_[A-Za-z0-9_]{20,}\\b") },
+                { name: "AWS access key", regex: new RegExp("\\b" + "AK" + "IA[0-9A-Z]{16}\\b") }
+              ];
+              const findings = [];
+              for (const file of files) {
+                if (/\.(?:png|jpe?g|webp|gif|avif|ico|woff2?|zip|7z|mp4|mkv|mov|sqlite|pdf)$/i.test(file)) continue;
+                let text;
+                try { text = fs.readFileSync(file, "utf8"); } catch { continue; }
+                for (const rule of rules) {
+                  if (rule.regex.test(text)) findings.push(`${file}: ${rule.name}`);
+                }
+              }
+              if (findings.length > 0) {
+                console.error("Secret hygiene check failed:\n" + findings.join("\n"));
+                process.exit(1);
+              }
+              console.log(`Secret hygiene check passed across ${files.length} tracked files.`);
+            '
+            echo "Running non-blocking production dependency advisory audit..."
+            pnpm audit --prod --audit-level=high || echo "::warning::pnpm audit reported advisories or registry was unreachable (non-blocking)"
+          } 2>&1 | tee "$RUNNER_TEMP/cosgallery-verify-logs/security-hygiene.log"
+
       - name: Reject emitted source artifacts
         id: clean_tree
         shell: bash
@@ -150,6 +187,7 @@ jobs:
           SERVER_BUILD: ${{ steps.server_build.outcome }}
           CLIENT_BUILD: ${{ steps.client_build.outcome }}
           DOCS_BUILD: ${{ steps.docs_build.outcome }}
+          SECURITY_HYGIENE: ${{ steps.security_hygiene.outcome }}
           CLEAN_TREE: ${{ steps.clean_tree.outcome }}
         run: |
           {
@@ -177,6 +215,7 @@ jobs:
             printf '| Server build | %s |\n' "${SERVER_BUILD:-not run}"
             printf '| Client build | %s |\n' "${CLIENT_BUILD:-not run}"
             printf '| Documentation build (Node 24) | %s |\n' "${DOCS_BUILD:-not run}"
+            printf '| Security hygiene checks (Node 24) | %s |\n' "${SECURITY_HYGIENE:-not run}"
             printf '| Source tree clean | %s |\n' "${CLEAN_TREE:-not run}"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -193,13 +232,14 @@ jobs:
             ${{ runner.temp }}/cosgallery-verify-logs/server-build.log
             ${{ runner.temp }}/cosgallery-verify-logs/client-build.log
             ${{ runner.temp }}/cosgallery-verify-logs/docs-build.log
+            ${{ runner.temp }}/cosgallery-verify-logs/security-hygiene.log
           if-no-files-found: ignore
           retention-days: 7
 
   windows-contracts:
     name: Windows command and release contracts (Node 24)
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -217,6 +257,15 @@ jobs:
       - name: Check synthetic release and path contracts
         id: release
         run: pnpm test:release-tools
+      - name: Run Windows core server tests
+        id: win_core
+        shell: pwsh
+        run: |
+          $logDir = Join-Path $env:RUNNER_TEMP 'cosgallery-win-core-logs'
+          New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+          $logFile = Join-Path $logDir 'win-core.log'
+          pnpm test:server:win-core -- --testTimeout=30000 --hookTimeout=30000 --maxWorkers=2 2>&1 | Tee-Object -FilePath $logFile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Summarize Windows checks
         if: always()
         shell: pwsh
@@ -225,6 +274,7 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           RUNNER_RESULT: ${{ steps.runner.outcome }}
           RELEASE_RESULT: ${{ steps.release.outcome }}
+          WIN_CORE_RESULT: ${{ steps.win_core.outcome }}
         run: |
           @(
             '## Windows command and release contracts (Node 24)'
@@ -232,7 +282,16 @@ jobs:
             "- PR head SHA: ``$env:PR_HEAD_SHA``"
             "- Workspace runner: $env:RUNNER_RESULT"
             "- Release contracts: $env:RELEASE_RESULT"
+            "- Windows core server tests: $env:WIN_CORE_RESULT"
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+      - name: Upload Windows core test logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-core-logs
+          path: ${{ runner.temp }}/cosgallery-win-core-logs/win-core.log
+          if-no-files-found: ignore
+          retention-days: 7
 
   browser-smoke:
     name: Synthetic Chromium interaction smoke (Node 24)
