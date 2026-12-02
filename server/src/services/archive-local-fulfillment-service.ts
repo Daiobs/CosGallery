@@ -6,15 +6,40 @@ import { assertWorkNotRemoved, workRemovedSql } from './work-removal-guards.js';
 // Observation timestamps deliberately do not version content. Changes to the
 // actual source declaration require another explicit acceptance.
 export const sourceVersionSql = (s: string) => `json_object('workId',${s}.work_id,'sourceId',${s}.source_work_id,'order',${s}.source_order,'title',${s}.source_title,'media',${s}.media_summary,'metadata',${s}.metadata_json)`;
+const pathFoldSql = (expr: string) => (process.platform === 'win32' ? `lower(${expr})` : expr);
+export const localRelativePathSql = (l: string) => `COALESCE(
+ (SELECT CASE
+   WHEN trim(replace(version_folder.relative_path,char(92),'/'),'/')='' THEN trim(replace(${l}.relative_path,char(92),'/'),'/')
+   WHEN trim(replace(${l}.relative_path,char(92),'/'),'/')='' THEN trim(replace(version_folder.relative_path,char(92),'/'),'/')
+   ELSE trim(replace(version_folder.relative_path,char(92),'/'),'/') || '/' || trim(replace(${l}.relative_path,char(92),'/'),'/')
+  END
+  FROM archive_catalog_local_creator_folders version_folder WHERE version_folder.id=${l}.local_creator_folder_id),
+ trim(replace(${l}.relative_path,char(92),'/'),'/'))`;
 // Reuse the existing media-index evidence, not another filesystem hash pass.
-// Ordering is explicit; scan/thumbnail timestamps are deliberately excluded.
-export const localVersionSql = (l: string) => `json_object('workId',${l}.work_id,'path',${l}.absolute_path,'images',${l}.image_count,'videos',${l}.video_count,'bytes',${l}.total_bytes,
+// Ordering is explicit; scan/thumbnail timestamps and host-specific absolute root prefixes are deliberately excluded.
+export const localVersionSql = (l: string) => `json_object('workId',${l}.work_id,'path',${localRelativePathSql(l)},'images',${l}.image_count,'videos',${l}.video_count,'bytes',${l}.total_bytes,
  'post',(SELECT json_array(version_post.id,version_post.source_path,version_post.is_deleted,version_post.is_trashed) FROM posts version_post WHERE version_post.id=${l}.post_id),
  'media',(SELECT json_group_array(json_array(version_item.position,version_image.id,version_image.relative_path,version_image.media_type,version_image.file_size,version_image.checksum_or_fingerprint,version_image.mtime_ms,version_image.is_deleted,version_image.is_trashed) ORDER BY version_item.position,version_image.id)
  FROM post_items version_item JOIN images version_image ON version_image.id=version_item.image_id WHERE version_item.post_id=${l}.post_id))`;
 const authorizedLocalVersionSql = (f: string) => `COALESCE((SELECT adjustment.after_snapshot_json
  FROM media_fulfillment_adjustments adjustment WHERE adjustment.fulfillment_id=${f}.id
  ORDER BY adjustment.id DESC LIMIT 1),${f}.local_snapshot_json)`;
+/**
+ * Accepts exact relative-path snapshots as well as legacy absolute-path snapshots whose
+ * `$.path` resolves to the same creator/work relative path after a valid library relocation.
+ */
+export const localVersionMatchesSql = (snapshotExpr: string, l: string) => {
+ const snapPath = `rtrim(replace(CAST(json_extract(${snapshotExpr},'$.path') AS TEXT),char(92),'/'),'/')`;
+ const relPath = localRelativePathSql(l);
+ const relSuffix = `('/' || ${relPath})`;
+ return `(${snapshotExpr}=${localVersionSql(l)} OR (json_valid(${snapshotExpr})
+  AND json_type(${snapshotExpr},'$.path')='text'
+  AND json_remove(${snapshotExpr},'$.path')=json_remove(${localVersionSql(l)},'$.path')
+  AND (${pathFoldSql(snapPath)}=${pathFoldSql(relPath)}
+   OR ${pathFoldSql(snapPath)}=${pathFoldSql(`rtrim(replace(${l}.absolute_path,char(92),'/'),'/')`)}
+   OR (${relPath}<>'' AND length(${snapPath})>=length(${relSuffix})
+    AND ${pathFoldSql(`substr(${snapPath},length(${snapPath})-length(${relSuffix})+1)`)}=${pathFoldSql(relSuffix)}))))`;
+};
 export const fulfillmentValidSql = (s: string) => `EXISTS (SELECT 1 FROM archive_catalog_local_fulfillments fulfilled
  JOIN archive_catalog_work_decisions accepted ON accepted.id=fulfilled.decision_id
  JOIN archive_catalog_local_works accepted_local ON accepted_local.id=fulfilled.local_work_id
@@ -24,7 +49,7 @@ export const fulfillmentValidSql = (s: string) => `EXISTS (SELECT 1 FROM archive
  AND accepted_local.is_active=1 AND accepted_folder.is_active=1 AND accepted_local.work_id=${s}.work_id
  AND EXISTS (SELECT 1 FROM posts accepted_post JOIN post_items accepted_item ON accepted_item.post_id=accepted_post.id JOIN images accepted_image ON accepted_image.id=accepted_item.image_id WHERE accepted_post.id=accepted_local.post_id AND accepted_post.is_deleted=0 AND accepted_post.is_trashed=0 AND accepted_image.is_deleted=0 AND accepted_image.is_trashed=0)
  AND NOT ${workRemovedSql(`${s}.work_id`)}
- AND fulfilled.source_snapshot_json=${sourceVersionSql(s)} AND ${authorizedLocalVersionSql('fulfilled')}=${localVersionSql('accepted_local')})`;
+ AND fulfilled.source_snapshot_json=${sourceVersionSql(s)} AND ${localVersionMatchesSql(authorizedLocalVersionSql('fulfilled'), 'accepted_local')})`;
 /** A revoked/changed acceptance is a review hold, never an automatic re-download. */
 export const acquisitionHeldSql = (s: string) => `(${workRemovedSql(`${s}.work_id`)} OR EXISTS (SELECT 1 FROM archive_catalog_local_fulfillments held WHERE held.source_work_id=${s}.id)
  OR EXISTS (SELECT 1 FROM archive_catalog_collections reuse_collection,
@@ -64,7 +89,7 @@ export function captureMediaAdjustment(db: DatabaseSync, postId: number): MediaA
     AND l.is_active=1 AND folder.is_active=1 AND f.state='active' AND d.state='active' AND d.kind='accept_version'
     AND NOT ${workRemovedSql('f.work_id')}
     AND f.source_snapshot_json=${sourceVersionSql('s')}
-    AND ${authorizedLocalVersionSql('f')}=${localVersionSql('l')}`).all(postId) as unknown as MediaAdjustmentCapture;
+    AND ${localVersionMatchesSql(authorizedLocalVersionSql('f'), 'l')}`).all(postId) as unknown as MediaAdjustmentCapture;
 }
 
 export function recordMediaAdjustment(db: DatabaseSync, captured: MediaAdjustmentCapture, reason: string): void {

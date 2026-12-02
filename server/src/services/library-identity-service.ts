@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -7,10 +7,11 @@ import { appConfig } from '../config/env.js';
 import {
   EXCLUDED_FOLDERS_SETTING_KEY,
   LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY,
+  LIBRARY_IDENTITY_SETTING_KEY,
   LIBRARY_REBUILD_REQUIRED_SETTING_KEY
 } from '../constants/app-setting-keys.js';
 import { databaseManager } from '../db/database.js';
-import { resolvePersistenceMode } from '../db/database-open-guard.js';
+import { assertStoragePersistentWritable, resolvePersistenceMode } from '../db/database-open-guard.js';
 import {
   getEffectiveExcludedFolderRules,
   matchesExcludedFolder,
@@ -18,6 +19,13 @@ import {
 } from '../utils/excluded-folder-rules.js';
 import { isHiddenPath, matchesRelativeRoot, normalizePath } from '../utils/path-utils.js';
 import { storageService } from './storage-service.js';
+import {
+  assertValidStorageTopology,
+  buildAppStorageTopologySnapshot
+} from './storage-topology-validator.js';
+
+export const LIBRARY_IDENTITY_FILE_NAME = '.cosgallery-library-identity.json';
+export const MAX_PERSISTED_ANCHOR_FOLDERS = 10;
 
 export type LibraryIdentityState =
   | 'verified'
@@ -37,12 +45,51 @@ export type LibraryIdentityReasonCode =
   | 'LIBRARY_IDENTITY_UNVERIFIED'
   | 'LIBRARY_RELOCATION_REQUIRED';
 
+export type LibraryIdentityFileStatus =
+  | 'absent'
+  | 'matched'
+  | 'unclaimed'
+  | 'mismatch'
+  | 'malformed';
+
+export interface LibraryIdentityAnchor {
+  folderPath: string;
+  sampleWorkPath?: string;
+  dev?: string;
+  ino?: string;
+}
+
+export interface LibraryIdentityRecord {
+  version: 1;
+  libraryId: string;
+  createdAt: string;
+  canonicalRoot: string;
+  volumeHint?: {
+    dev?: string;
+    ino?: string;
+  };
+  anchorFolders: LibraryIdentityAnchor[];
+}
+
+export interface LibraryIdentityFilePayload {
+  version: 1;
+  libraryId: string;
+  createdAt: string;
+}
+
+export type LibraryIdentityFileReadResult =
+  | { present: false }
+  | { present: true; valid: true; payload: LibraryIdentityFilePayload; filePath: string }
+  | { present: true; valid: false; error: string; filePath: string };
+
 export interface LibraryIdentityPreflightResult {
   state: LibraryIdentityState;
   blocking: boolean;
   reasonCode: LibraryIdentityReasonCode | null;
   sanitizedReason: string | null;
   detail: string | null;
+  libraryId: string | null;
+  identityFileStatus: LibraryIdentityFileStatus;
   galleryRoot: string;
   galleryRootRealPath: string | null;
   rootDeviceId: string | null;
@@ -63,15 +110,105 @@ export interface LibraryIdentityPreflightOptions {
   skipDatabaseCheck?: boolean;
 }
 
+export interface WriteLibraryIdentityFileOptions {
+  galleryRoot?: string;
+  database?: DatabaseSync;
+  confirmWrite: boolean;
+}
+
+export interface WriteLibraryIdentityFileResult {
+  written: boolean;
+  alreadyExisted: boolean;
+  libraryId: string;
+  createdAt: string;
+  fileName: string;
+  filePath: string;
+}
+
+export type LibraryIdentityWriteErrorCode =
+  | 'CONFIRMATION_REQUIRED'
+  | 'DATABASE_NOT_PERSISTENT'
+  | 'TOPOLOGY_INVALID'
+  | 'IDENTITY_NOT_VERIFIED'
+  | 'IDENTITY_UNINITIALIZED'
+  | 'IDENTITY_FILE_MISMATCH'
+  | 'IDENTITY_FILE_UNSAFE_TARGET';
+
+export class LibraryIdentityWriteError extends Error {
+  constructor(
+    readonly code: LibraryIdentityWriteErrorCode,
+    message: string
+  ) {
+    super(message);
+    this.name = 'LibraryIdentityWriteError';
+  }
+}
+
 const MAX_SAMPLED_SUBFOLDER_ANCHORS = 24;
+const MAX_IDENTITY_FILE_BYTES = 65_536;
+
+function stripWindowsDevicePrefix(value: string): string {
+  if (process.platform !== 'win32') {
+    return value;
+  }
+  if (/^\\\\\?\\[A-Za-z]:[\\/]/.test(value)) {
+    return value.slice(4);
+  }
+  return value;
+}
 
 function foldPathKey(value: string): string {
   const normalized = normalizePath(value);
   return process.platform === 'win32' ? normalized.toLocaleLowerCase() : normalized;
 }
 
-function normalizeRootForComparison(rootPath: string): string {
-  return foldPathKey(path.resolve(rootPath));
+function tryRealpathNative(targetPath: string): string | null {
+  try {
+    return path.normalize(stripWindowsDevicePrefix(fs.realpathSync.native(targetPath)));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Pure read-only canonicalization via nearest existing ancestor + realpathSync.native.
+ * Never creates directories or files (Q1=A).
+ */
+export function canonicalizeGalleryRootReadOnly(rootPath: string): string {
+  let cursor = path.normalize(path.resolve(stripWindowsDevicePrefix(rootPath)));
+  const missingSegments: string[] = [];
+
+  for (;;) {
+    try {
+      fs.lstatSync(cursor);
+      const realBase = tryRealpathNative(cursor) ?? cursor;
+      return missingSegments.length > 0
+        ? path.normalize(path.resolve(realBase, ...missingSegments))
+        : path.normalize(realBase);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        return path.normalize(path.resolve(stripWindowsDevicePrefix(rootPath)));
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        return path.normalize(path.resolve(stripWindowsDevicePrefix(rootPath)));
+      }
+      missingSegments.unshift(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function canonicalRootComparisonKey(rootPath: string): string {
+  const canonical = canonicalizeGalleryRootReadOnly(rootPath);
+  const parsed = path.parse(canonical);
+  const stripped = canonical === parsed.root ? canonical : canonical.replace(/[\\/]+$/, '');
+  return foldPathKey(stripped);
+}
+
+export function areGalleryRootsEquivalent(left: string, right: string): boolean {
+  return canonicalRootComparisonKey(left) === canonicalRootComparisonKey(right);
 }
 
 export function isBlockingLibraryIdentityState(state: LibraryIdentityState): boolean {
@@ -119,6 +256,178 @@ function readAppSetting(database: DatabaseSync, key: string): string | null {
     .prepare('SELECT value FROM app_settings WHERE key = ?')
     .get(key) as { value: string } | undefined;
   return row?.value ?? null;
+}
+
+function isDatabasePersistentFile(database: DatabaseSync): boolean {
+  try {
+    const rows = database.prepare('PRAGMA database_list').all() as Array<{ name?: string; file?: string }>;
+    const main = rows.find((row) => row.name === 'main');
+    return typeof main?.file === 'string' && main.file.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+export function readLibraryIdentityFile(galleryRoot: string): LibraryIdentityFileReadResult {
+  const filePath = path.join(path.resolve(galleryRoot), LIBRARY_IDENTITY_FILE_NAME);
+  let stats: fs.Stats;
+  try {
+    stats = fs.lstatSync(filePath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+    if (code === 'ENOENT') {
+      return { present: false };
+    }
+    return {
+      present: true,
+      valid: false,
+      filePath,
+      error: `Library identity file could not be inspected${code ? ` (${code})` : ''}.`
+    };
+  }
+
+  if (stats.isSymbolicLink() || !stats.isFile()) {
+    return {
+      present: true,
+      valid: false,
+      filePath,
+      error: 'Library identity file must be a regular file (not a directory or symbolic link).'
+    };
+  }
+
+  if (stats.size <= 0 || stats.size > MAX_IDENTITY_FILE_BYTES) {
+    return {
+      present: true,
+      valid: false,
+      filePath,
+      error: 'Library identity file size is invalid.'
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return {
+      present: true,
+      valid: false,
+      filePath,
+      error: 'Library identity file is not valid JSON.'
+    };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {
+      present: true,
+      valid: false,
+      filePath,
+      error: 'Library identity file must contain a JSON object.'
+    };
+  }
+
+  const candidate = parsed as Record<string, unknown>;
+  if (
+    candidate.version !== 1
+    || !isNonEmptyString(candidate.libraryId)
+    || !isNonEmptyString(candidate.createdAt)
+  ) {
+    return {
+      present: true,
+      valid: false,
+      filePath,
+      error: 'Library identity file is missing required version 1 fields.'
+    };
+  }
+
+  return {
+    present: true,
+    valid: true,
+    filePath,
+    payload: {
+      version: 1,
+      libraryId: candidate.libraryId.trim(),
+      createdAt: candidate.createdAt.trim()
+    }
+  };
+}
+
+export type StoredLibraryIdentityReadResult =
+  | { status: 'absent' }
+  | { status: 'valid'; record: LibraryIdentityRecord }
+  | { status: 'malformed'; error: string };
+
+export function readStoredLibraryIdentity(database: DatabaseSync): StoredLibraryIdentityReadResult {
+  const raw = readAppSetting(database, LIBRARY_IDENTITY_SETTING_KEY);
+  if (raw === null) {
+    return { status: 'absent' };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { status: 'malformed', error: 'Stored library.identity.v1 setting is not valid JSON.' };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { status: 'malformed', error: 'Stored library.identity.v1 setting must be a JSON object.' };
+  }
+
+  const candidate = parsed as Record<string, unknown>;
+  if (
+    candidate.version !== 1
+    || !isNonEmptyString(candidate.libraryId)
+    || !isNonEmptyString(candidate.createdAt)
+    || !isNonEmptyString(candidate.canonicalRoot)
+    || !Array.isArray(candidate.anchorFolders)
+  ) {
+    return { status: 'malformed', error: 'Stored library.identity.v1 setting is missing required fields.' };
+  }
+
+  let volumeHint: { dev?: string; ino?: string } | undefined;
+  if (candidate.volumeHint !== undefined) {
+    if (!candidate.volumeHint || typeof candidate.volumeHint !== 'object' || Array.isArray(candidate.volumeHint)) {
+      return { status: 'malformed', error: 'Stored library.identity.v1 volumeHint is invalid.' };
+    }
+    const hint = candidate.volumeHint as Record<string, unknown>;
+    volumeHint = {
+      ...(isNonEmptyString(hint.dev) ? { dev: hint.dev.trim() } : {}),
+      ...(isNonEmptyString(hint.ino) ? { ino: hint.ino.trim() } : {})
+    };
+  }
+
+  const anchorFolders: LibraryIdentityAnchor[] = [];
+  for (const item of candidate.anchorFolders.slice(0, MAX_PERSISTED_ANCHOR_FOLDERS)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return { status: 'malformed', error: 'Stored library.identity.v1 anchor entry is invalid.' };
+    }
+    const anchor = item as Record<string, unknown>;
+    if (!isNonEmptyString(anchor.folderPath)) {
+      return { status: 'malformed', error: 'Stored library.identity.v1 anchor folderPath is invalid.' };
+    }
+    anchorFolders.push({
+      folderPath: normalizePath(anchor.folderPath.trim()),
+      ...(isNonEmptyString(anchor.sampleWorkPath) ? { sampleWorkPath: normalizePath(anchor.sampleWorkPath.trim()) } : {}),
+      ...(isNonEmptyString(anchor.dev) ? { dev: anchor.dev.trim() } : {}),
+      ...(isNonEmptyString(anchor.ino) ? { ino: anchor.ino.trim() } : {})
+    });
+  }
+
+  return {
+    status: 'valid',
+    record: {
+      version: 1,
+      libraryId: candidate.libraryId.trim(),
+      createdAt: candidate.createdAt.trim(),
+      canonicalRoot: candidate.canonicalRoot.trim(),
+      ...(volumeHint && (volumeHint.dev || volumeHint.ino) ? { volumeHint } : {}),
+      anchorFolders
+    }
+  };
 }
 
 function listRemovedRelativePaths(database: DatabaseSync): string[] {
@@ -219,6 +528,166 @@ function sampleSubFolderAnchors(candidatesByTopLevel: Map<string, string[]>, max
   return sampled;
 }
 
+function selectRepresentativeTopLevelKeys(keys: string[], maxCount: number): string[] {
+  const sorted = [...keys].sort((left, right) => left.localeCompare(right));
+  if (sorted.length <= maxCount) {
+    return sorted;
+  }
+  const selected: string[] = [];
+  const step = sorted.length / maxCount;
+  for (let index = 0; index < maxCount; index += 1) {
+    selected.push(sorted[Math.floor(index * step)]!);
+  }
+  return selected;
+}
+
+function collectAnchorFoldersFromIndex(
+  canonicalRoot: string,
+  indexedTopLevelNames: Map<string, string>,
+  activeSubFoldersByTopLevel: Map<string, string[]>
+): LibraryIdentityAnchor[] {
+  const selectedKeys = selectRepresentativeTopLevelKeys(
+    [...indexedTopLevelNames.keys()],
+    MAX_PERSISTED_ANCHOR_FOLDERS
+  );
+  const anchors: LibraryIdentityAnchor[] = [];
+
+  for (const key of selectedKeys) {
+    const folderPath = indexedTopLevelNames.get(key);
+    if (!folderPath) continue;
+    const subFolders = activeSubFoldersByTopLevel.get(key);
+    const sampleWorkPath = subFolders && subFolders.length > 0
+      ? [...subFolders].sort((left, right) => left.localeCompare(right))[0]
+      : undefined;
+
+    let dev: string | undefined;
+    let ino: string | undefined;
+    try {
+      const stat = fs.lstatSync(path.join(canonicalRoot, folderPath), { bigint: true });
+      if (stat.isDirectory() && !stat.isSymbolicLink()) {
+        dev = stat.dev.toString();
+        ino = stat.ino.toString();
+      }
+    } catch {
+      // Skip stat metadata if folder is not currently statable.
+    }
+
+    anchors.push({
+      folderPath,
+      ...(sampleWorkPath ? { sampleWorkPath } : {}),
+      ...(dev !== undefined ? { dev } : {}),
+      ...(ino !== undefined ? { ino } : {})
+    });
+  }
+
+  return anchors;
+}
+
+export function buildLibraryIdentityRecord(options: {
+  database: DatabaseSync;
+  canonicalRoot: string;
+  libraryId?: string;
+  createdAt?: string;
+}): LibraryIdentityRecord {
+  const canonicalRoot = canonicalizeGalleryRootReadOnly(options.canonicalRoot);
+  let volumeHint: { dev?: string; ino?: string } | undefined;
+  try {
+    const rootStats = fs.lstatSync(canonicalRoot, { bigint: true });
+    if (rootStats.isDirectory() && !rootStats.isSymbolicLink()) {
+      volumeHint = {
+        dev: rootStats.dev.toString(),
+        ino: rootStats.ino.toString()
+      };
+    }
+  } catch {
+    // Keep volumeHint omitted if root cannot be stat'd.
+  }
+
+  const excludedRules = getEffectiveExcludedFolderRules({
+    envRules: appConfig.galleryExcludedFolders,
+    customRules: parseExcludedFolderRulesFromSetting(readAppSetting(options.database, EXCLUDED_FOLDERS_SETTING_KEY))
+  });
+  const removedPaths = listRemovedRelativePaths(options.database);
+
+  const indexedTopLevelNames = new Map<string, string>();
+  const activeSubFoldersByTopLevel = new Map<string, string[]>();
+
+  if (tableExists(options.database, 'folders')) {
+    const folderRows = options.database
+      .prepare(
+        `SELECT
+           f.folder_path,
+           CASE
+             WHEN EXISTS (SELECT 1 FROM images AS i WHERE i.folder_id = f.id AND i.is_deleted = 0)
+               OR EXISTS (SELECT 1 FROM posts AS p WHERE p.folder_id = f.id AND p.is_deleted = 0)
+             THEN 1 ELSE 0
+           END AS is_active
+         FROM folders AS f
+         ORDER BY f.folder_path ASC`
+      )
+      .all() as Array<{ folder_path: string; is_active: number }>;
+
+    for (const row of folderRows) {
+      if (row.is_active !== 1) continue;
+      const normalized = normalizePath(row.folder_path);
+      if (
+        !normalized
+        || isHiddenPath(normalized)
+        || matchesRelativeRoot(normalized, appConfig.managedGalleryRelativeIgnores)
+        || matchesExcludedFolder(normalized, excludedRules)
+        || isPathCoveredByRemovedList(normalized, removedPaths)
+      ) {
+        continue;
+      }
+      const segments = normalized.split('/').filter(Boolean);
+      const top = segments[0];
+      if (!top) continue;
+      const topKey = foldPathKey(top);
+      if (!indexedTopLevelNames.has(topKey)) {
+        indexedTopLevelNames.set(topKey, top);
+      }
+      if (segments.length >= 2) {
+        const list = activeSubFoldersByTopLevel.get(topKey) ?? [];
+        list.push(normalized);
+        activeSubFoldersByTopLevel.set(topKey, list);
+      }
+    }
+  }
+
+  return {
+    version: 1,
+    libraryId: options.libraryId ?? randomUUID(),
+    createdAt: options.createdAt ?? new Date().toISOString(),
+    canonicalRoot,
+    ...(volumeHint ? { volumeHint } : {}),
+    anchorFolders: collectAnchorFoldersFromIndex(
+      canonicalRoot,
+      indexedTopLevelNames,
+      activeSubFoldersByTopLevel
+    )
+  };
+}
+
+function upsertLibraryIdentitySetting(
+  database: DatabaseSync,
+  record: LibraryIdentityRecord,
+  mode: 'insert_if_absent' | 'upsert'
+): boolean {
+  if (!tableExists(database, 'app_settings')) {
+    return false;
+  }
+  const sql = mode === 'insert_if_absent'
+    ? 'INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)'
+    : `INSERT INTO app_settings (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`;
+  try {
+    database.prepare(sql).run(LIBRARY_IDENTITY_SETTING_KEY, JSON.stringify(record));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 class LibraryIdentityService {
   private readonly sessionPhysicalRoots = new WeakMap<
     DatabaseSync,
@@ -242,16 +711,72 @@ class LibraryIdentityService {
       perDb.clear();
       return;
     }
-    try {
-      perDb.delete(foldPathKey(fs.realpathSync.native(path.resolve(galleryRoot))));
-    } catch {
-      perDb.delete(foldPathKey(path.resolve(galleryRoot)));
+    perDb.delete(canonicalRootComparisonKey(galleryRoot));
+  }
+
+  readStoredIdentity(database?: DatabaseSync): LibraryIdentityRecord | null {
+    let targetDb = database;
+    if (!targetDb) {
+      try {
+        targetDb = databaseManager.connection;
+      } catch {
+        return null;
+      }
     }
+    const stored = readStoredLibraryIdentity(targetDb);
+    return stored.status === 'valid' ? stored.record : null;
   }
 
   /**
-   * Pure read-only identity preflight for GALLERY_ROOT (Q1=A: writes zero files, zero mkdirSync).
-   * Prevents wrong-disk, empty-mount, symlink-root, same-path swap, unverified, and unvalidated-relocation runs from
+   * Initializes or refreshes DB-only library.identity.v1 after a trusted scan or rebuild.
+   * Preserves immutable libraryId/createdAt once established and NEVER writes to GALLERY_ROOT (Q1=A).
+   */
+  ensureOrRefreshAfterScan(
+    database: DatabaseSync,
+    galleryRoot = appConfig.galleryRoot,
+    preservedIdentity: { libraryId: string; createdAt: string } | null = null
+  ): LibraryIdentityRecord | null {
+    if (!tableExists(database, 'app_settings')) {
+      return null;
+    }
+
+    const stored = readStoredLibraryIdentity(database);
+    const identityFile = readLibraryIdentityFile(galleryRoot);
+
+    let libraryId: string;
+    let createdAt: string;
+    if (stored.status === 'valid') {
+      libraryId = stored.record.libraryId;
+      createdAt = stored.record.createdAt;
+    } else if (preservedIdentity) {
+      libraryId = preservedIdentity.libraryId;
+      createdAt = preservedIdentity.createdAt;
+    } else if (identityFile.present && identityFile.valid) {
+      libraryId = identityFile.payload.libraryId;
+      createdAt = identityFile.payload.createdAt;
+    } else {
+      libraryId = randomUUID();
+      createdAt = new Date().toISOString();
+    }
+
+    const record = buildLibraryIdentityRecord({
+      database,
+      canonicalRoot: galleryRoot,
+      libraryId,
+      createdAt
+    });
+    upsertLibraryIdentitySetting(database, record, 'upsert');
+    return record;
+  }
+
+  writeIdentityFile(options: WriteLibraryIdentityFileOptions): WriteLibraryIdentityFileResult {
+    return writeLibraryIdentityFile(options);
+  }
+
+  /**
+   * Pure read-only-on-disk identity preflight for GALLERY_ROOT (Q1=A: writes zero files, zero mkdirSync to GALLERY_ROOT).
+   * Prevents wrong-disk, empty-mount, symlink-root, same-path swap (in-session & cross-restart),
+   * identity-file mismatch/corruption, unverified, and unvalidated-relocation runs from
    * reaching destructive scans, catalog deactivation, or 2PC deletion recovery.
    */
   preflight(options: LibraryIdentityPreflightOptions = {}): LibraryIdentityPreflightResult {
@@ -262,6 +787,8 @@ class LibraryIdentityService {
       reasonCode: 'LIBRARY_IDENTITY_UNVERIFIED',
       sanitizedReason: formatSanitizedLibraryIdentityReason('unverified'),
       detail: 'Library root identity could not be verified.',
+      libraryId: null,
+      identityFileStatus: 'absent',
       galleryRoot: resolvedRoot,
       galleryRootRealPath: null,
       rootDeviceId: null,
@@ -276,7 +803,7 @@ class LibraryIdentityService {
       pendingRemovalOperations: 0
     };
 
-    // 1. Read-only filesystem verification (zero mkdirSync).
+    // 1. Read-only filesystem verification (zero mkdirSync, zero writes to GALLERY_ROOT).
     let rootStats: fs.BigIntStats;
     try {
       rootStats = fs.lstatSync(resolvedRoot, { bigint: true });
@@ -310,7 +837,7 @@ class LibraryIdentityService {
     let rootEntries: fs.Dirent[];
     try {
       fs.accessSync(resolvedRoot, fs.constants.R_OK);
-      rootRealPath = fs.realpathSync.native(resolvedRoot);
+      rootRealPath = path.normalize(stripWindowsDevicePrefix(fs.realpathSync.native(resolvedRoot)));
       rootEntries = fs.readdirSync(resolvedRoot, { withFileTypes: true });
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code;
@@ -326,6 +853,12 @@ class LibraryIdentityService {
 
     baseResult.galleryRootRealPath = rootRealPath;
 
+    // 2. Read-only inspection of optional .cosgallery-library-identity.json (NEVER creates or modifies it).
+    const identityFile = readLibraryIdentityFile(resolvedRoot);
+    if (identityFile.present && !identityFile.valid) {
+      baseResult.identityFileStatus = 'malformed';
+    }
+
     if (options.skipDatabaseCheck) {
       return {
         ...baseResult,
@@ -333,7 +866,7 @@ class LibraryIdentityService {
       };
     }
 
-    // 2. Resolve database handle without opening if persistence is blocked.
+    // 3. Resolve database handle without opening if persistence is blocked.
     let database = options.database;
     if (!database) {
       const storageState =
@@ -361,7 +894,15 @@ class LibraryIdentityService {
     // Wrap all SQLite queries so transient SQLITE_BUSY/corrupt errors fail closed as
     // blocking 'unverified' instead of crashing unauthenticated /api/health with HTTP 500.
     try {
-      return this.evaluateWithDatabase(database, resolvedRoot, rootRealPath, rootStats, rootEntries, baseResult);
+      return this.evaluateWithDatabase(
+        database,
+        resolvedRoot,
+        rootRealPath,
+        rootStats,
+        rootEntries,
+        identityFile,
+        baseResult
+      );
     } catch {
       return {
         ...baseResult,
@@ -376,6 +917,7 @@ class LibraryIdentityService {
     rootRealPath: string,
     rootStats: fs.BigIntStats,
     rootEntries: fs.Dirent[],
+    identityFile: LibraryIdentityFileReadResult,
     baseResult: LibraryIdentityPreflightResult
   ): LibraryIdentityPreflightResult {
     if (!tableExists(database, 'folders')) {
@@ -383,6 +925,55 @@ class LibraryIdentityService {
         ...baseResult,
         detail: 'Required library schema tables are absent; library root identity could not be verified.'
       };
+    }
+
+    // Malformed / symlinked / corrupt identity file on disk ALWAYS blocks as identity_mismatch.
+    if (identityFile.present && !identityFile.valid) {
+      return {
+        ...baseResult,
+        state: 'identity_mismatch',
+        blocking: true,
+        reasonCode: 'LIBRARY_IDENTITY_MISMATCH',
+        sanitizedReason: formatSanitizedLibraryIdentityReason('identity_mismatch'),
+        identityFileStatus: 'malformed',
+        detail: `Library identity file is malformed or invalid: ${identityFile.error}`
+      };
+    }
+
+    const storedIdentityRead = readStoredLibraryIdentity(database);
+    if (storedIdentityRead.status === 'malformed') {
+      return {
+        ...baseResult,
+        state: 'identity_mismatch',
+        blocking: true,
+        reasonCode: 'LIBRARY_IDENTITY_MISMATCH',
+        sanitizedReason: formatSanitizedLibraryIdentityReason('identity_mismatch'),
+        detail: storedIdentityRead.error
+      };
+    }
+    const storedIdentity = storedIdentityRead.status === 'valid' ? storedIdentityRead.record : null;
+    if (storedIdentity) {
+      baseResult.libraryId = storedIdentity.libraryId;
+    }
+
+    // Validate optional on-disk identity file against stored DB library.identity.v1.
+    if (identityFile.present && identityFile.valid) {
+      if (storedIdentity) {
+        if (identityFile.payload.libraryId !== storedIdentity.libraryId) {
+          return {
+            ...baseResult,
+            state: 'identity_mismatch',
+            blocking: true,
+            reasonCode: 'LIBRARY_IDENTITY_MISMATCH',
+            sanitizedReason: formatSanitizedLibraryIdentityReason('identity_mismatch'),
+            identityFileStatus: 'mismatch',
+            detail: 'On-disk .cosgallery-library-identity.json libraryId does not match the database library identity.'
+          };
+        }
+        baseResult.identityFileStatus = 'matched';
+      } else {
+        baseResult.identityFileStatus = 'unclaimed';
+      }
     }
 
     const excludedRules = getEffectiveExcludedFolderRules({
@@ -414,7 +1005,7 @@ class LibraryIdentityService {
     }
     baseResult.actualTopLevelDirNames = [...actualTopLevelDirs.values()].sort((a, b) => a.localeCompare(b));
 
-    // 3. Single combined query for all folders + active flag (collapses two full scans into one).
+    // 4. Single combined query for all folders + active flag.
     const folderRows = database
       .prepare(
         `SELECT
@@ -463,16 +1054,24 @@ class LibraryIdentityService {
       }
     }
 
-    // 4. Relocation / rebuild-required gate.
+    // 5. Relocation / rebuild-required gate (case-insensitive canonical comparison on Windows).
     const rebuildRequired = readAppSetting(database, LIBRARY_REBUILD_REQUIRED_SETTING_KEY) === '1';
     const storedGalleryRoot = readAppSetting(database, LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY);
+    const currentCanonicalKey = canonicalRootComparisonKey(rootRealPath);
     const hasConfiguredRootChange = Boolean(
       storedGalleryRoot
-      && normalizeRootForComparison(storedGalleryRoot) !== normalizeRootForComparison(resolvedRoot)
+      && canonicalRootComparisonKey(storedGalleryRoot) !== currentCanonicalKey
     );
-    const hasExistingLibraryEvidence = indexedTopLevelNames.size > 0 || pendingRemovals.count > 0;
+    const hasIdentityRootChange = Boolean(
+      storedIdentity
+      && canonicalRootComparisonKey(storedIdentity.canonicalRoot) !== currentCanonicalKey
+    );
+    const hasExistingLibraryEvidence =
+      indexedTopLevelNames.size > 0
+      || pendingRemovals.count > 0
+      || Boolean(storedIdentity && storedIdentity.anchorFolders.length > 0);
 
-    if (rebuildRequired || (hasConfiguredRootChange && hasExistingLibraryEvidence)) {
+    if (rebuildRequired || ((hasConfiguredRootChange || hasIdentityRootChange) && hasExistingLibraryEvidence)) {
       baseResult.indexedTopLevelCount = indexedTopLevelNames.size;
       return {
         ...baseResult,
@@ -484,12 +1083,28 @@ class LibraryIdentityService {
       };
     }
 
-    // 5. Handle zero active folders:
+    // 6. Handle zero active folders:
     //    - If pending 2PC removal operations exist (e.g., 1-work library right after commit),
     //      NEVER classify as 'uninitialized'; derive top-level anchors from pending removal
     //      manifests / known folders / active catalog folders and fail closed on empty/wrong disk!
     if (indexedTopLevelNames.size === 0) {
       if (pendingRemovals.count === 0) {
+        if (
+          storedIdentity?.volumeHint?.dev
+          && storedIdentity.volumeHint.ino
+          && (storedIdentity.volumeHint.dev !== rootStats.dev.toString()
+            || storedIdentity.volumeHint.ino !== rootStats.ino.toString())
+        ) {
+          return {
+            ...baseResult,
+            state: 'identity_mismatch',
+            blocking: true,
+            reasonCode: 'LIBRARY_IDENTITY_MISMATCH',
+            sanitizedReason: formatSanitizedLibraryIdentityReason('identity_mismatch'),
+            detail: 'Library root physical volume or directory identity changed at the same path across restarts.'
+          };
+        }
+
         return {
           ...baseResult,
           state: 'uninitialized',
@@ -500,7 +1115,7 @@ class LibraryIdentityService {
           anchorFingerprint: createHash('sha256')
             .update(
               JSON.stringify({
-                rootRealPath: foldPathKey(rootRealPath),
+                rootRealPath: currentCanonicalKey,
                 rootDeviceId: rootStats.dev.toString(),
                 rootInode: rootStats.ino.toString(),
                 state: 'uninitialized'
@@ -549,7 +1164,7 @@ class LibraryIdentityService {
 
     baseResult.indexedTopLevelCount = indexedTopLevelNames.size;
 
-    // 6. Content-based identity preflight against known top-level & sampled work folders.
+    // 7. Content-based identity preflight against known top-level & sampled work folders.
     const matchedTopLevelKeys: string[] = [];
     for (const topKey of indexedTopLevelNames.keys()) {
       if (actualTopLevelDirs.has(topKey)) {
@@ -658,15 +1273,101 @@ class LibraryIdentityService {
       };
     }
 
-    // 7. In-session physical root identity check (dev, ino) to detect same-path volume/directory swaps
+    // 8. Cross-restart persisted library.identity.v1 O(1) physical & anchor verification (<= 10 lstatSync calls).
+    if (storedIdentity) {
+      if (
+        storedIdentity.volumeHint?.dev
+        && storedIdentity.volumeHint.ino
+        && (storedIdentity.volumeHint.dev !== rootStats.dev.toString()
+          || storedIdentity.volumeHint.ino !== rootStats.ino.toString())
+      ) {
+        return {
+          ...baseResult,
+          state: 'identity_mismatch',
+          blocking: true,
+          reasonCode: 'LIBRARY_IDENTITY_MISMATCH',
+          sanitizedReason: formatSanitizedLibraryIdentityReason('identity_mismatch'),
+          detail: 'Library root physical volume or directory identity changed at the same path across restarts.'
+        };
+      }
+
+      const activePersistedAnchors = storedIdentity.anchorFolders
+        .slice(0, MAX_PERSISTED_ANCHOR_FOLDERS)
+        .filter((anchor) => {
+          const normalized = normalizePath(anchor.folderPath);
+          const topKey = foldPathKey(normalized.split('/')[0] ?? normalized);
+          return (
+            !isHiddenPath(normalized)
+            && !matchesRelativeRoot(normalized, appConfig.managedGalleryRelativeIgnores)
+            && !matchesExcludedFolder(normalized, excludedRules)
+            && !isPathCoveredByRemovedList(normalized, removedPaths)
+            && !pendingRemovals.topLevelNames.has(topKey)
+          );
+        });
+
+      let presentAnchors = 0;
+      let missingAnchors = 0;
+      let matchedIdentityAnchors = 0;
+      let changedIdentityAnchors = 0;
+
+      for (const anchor of activePersistedAnchors) {
+        try {
+          const anchorStat = fs.lstatSync(path.join(resolvedRoot, anchor.folderPath), { bigint: true });
+          if (!anchorStat.isDirectory() || anchorStat.isSymbolicLink()) {
+            missingAnchors += 1;
+            continue;
+          }
+          presentAnchors += 1;
+          if (anchor.dev && anchor.ino) {
+            if (anchorStat.dev.toString() === anchor.dev && anchorStat.ino.toString() === anchor.ino) {
+              matchedIdentityAnchors += 1;
+            } else {
+              changedIdentityAnchors += 1;
+            }
+          }
+        } catch {
+          missingAnchors += 1;
+        }
+      }
+
+      if (
+        changedIdentityAnchors > 0
+        && (matchedIdentityAnchors === 0 || changedIdentityAnchors * 2 > presentAnchors)
+      ) {
+        return {
+          ...baseResult,
+          state: 'identity_mismatch',
+          blocking: true,
+          reasonCode: 'LIBRARY_IDENTITY_MISMATCH',
+          sanitizedReason: formatSanitizedLibraryIdentityReason('identity_mismatch'),
+          detail: 'Library root physical volume or directory identity changed for persisted anchor folders across restarts.'
+        };
+      }
+
+      if (
+        activePersistedAnchors.length > 0
+        && missingAnchors * 2 > activePersistedAnchors.length
+        && (foreignTopLevelCount > 0 || presentAnchors === 0)
+      ) {
+        return {
+          ...baseResult,
+          state: 'identity_mismatch',
+          blocking: true,
+          reasonCode: 'LIBRARY_IDENTITY_MISMATCH',
+          sanitizedReason: formatSanitizedLibraryIdentityReason('identity_mismatch'),
+          detail: `Majority of persisted library anchor folders (${missingAnchors}/${activePersistedAnchors.length}) disappeared while the library root is non-empty.`
+        };
+      }
+    }
+
+    // 9. In-session physical root identity check (dev, ino) to detect same-path volume/directory swaps
     //    without writing any marker files to GALLERY_ROOT (Q1=A).
-    const physicalKey = foldPathKey(rootRealPath);
     let perDb = this.sessionPhysicalRoots.get(database);
     if (!perDb) {
       perDb = new Map();
       this.sessionPhysicalRoots.set(database, perDb);
     }
-    const existingPhysical = perDb.get(physicalKey);
+    const existingPhysical = perDb.get(currentCanonicalKey);
     if (existingPhysical && (existingPhysical.dev !== rootStats.dev || existingPhysical.ino !== rootStats.ino)) {
       return {
         ...baseResult,
@@ -678,13 +1379,45 @@ class LibraryIdentityService {
       };
     }
     if (!existingPhysical) {
-      perDb.set(physicalKey, { dev: rootStats.dev, ino: rootStats.ino });
+      perDb.set(currentCanonicalKey, { dev: rootStats.dev, ino: rootStats.ino });
+    }
+
+    // 10. Legacy seamless migration: initialize library.identity.v1 in DB ONLY (zero writes to GALLERY_ROOT!)
+    //     when indexed library evidence exists, root matches last_successful_gallery_root (or unset), and anchors passed.
+    let activeLibraryId = storedIdentity?.libraryId ?? null;
+    if (!storedIdentity && indexedTopLevelNames.size > 0 && !hasConfiguredRootChange && !rebuildRequired) {
+      const migratedRecord: LibraryIdentityRecord = {
+        version: 1,
+        libraryId: identityFile.present && identityFile.valid ? identityFile.payload.libraryId : randomUUID(),
+        createdAt: identityFile.present && identityFile.valid ? identityFile.payload.createdAt : new Date().toISOString(),
+        canonicalRoot: rootRealPath,
+        volumeHint: {
+          dev: rootStats.dev.toString(),
+          ino: rootStats.ino.toString()
+        },
+        anchorFolders: collectAnchorFoldersFromIndex(
+          rootRealPath,
+          indexedTopLevelNames,
+          activeSubFoldersByTopLevel
+        )
+      };
+      if (upsertLibraryIdentitySetting(database, migratedRecord, 'insert_if_absent')) {
+        const persisted = readStoredLibraryIdentity(database);
+        if (persisted.status === 'valid') {
+          activeLibraryId = persisted.record.libraryId;
+          if (identityFile.present && identityFile.valid) {
+            baseResult.identityFileStatus =
+              identityFile.payload.libraryId === activeLibraryId ? 'matched' : 'mismatch';
+          }
+        }
+      }
     }
 
     const anchorFingerprint = createHash('sha256')
       .update(
         JSON.stringify({
-          rootRealPath: physicalKey,
+          libraryId: activeLibraryId,
+          rootRealPath: currentCanonicalKey,
           rootDeviceId: rootStats.dev.toString(),
           rootInode: rootStats.ino.toString(),
           matchedTopLevel: [...matchedTopLevelKeys].sort((a, b) => a.localeCompare(b))
@@ -694,6 +1427,7 @@ class LibraryIdentityService {
 
     return {
       ...baseResult,
+      libraryId: activeLibraryId,
       state: 'verified',
       blocking: false,
       reasonCode: null,
@@ -705,3 +1439,196 @@ class LibraryIdentityService {
 }
 
 export const libraryIdentityService = new LibraryIdentityService();
+
+/**
+ * Explicit opt-in writer for `<GALLERY_ROOT>/.cosgallery-library-identity.json` (Q1=A).
+ * NEVER called automatically during startup, health checks, scans, preflight, or relocation preview.
+ */
+export function writeLibraryIdentityFile(
+  options: WriteLibraryIdentityFileOptions
+): WriteLibraryIdentityFileResult {
+  if (options.confirmWrite !== true) {
+    throw new LibraryIdentityWriteError(
+      'CONFIRMATION_REQUIRED',
+      'Explicit confirmation (--confirm-write-identity-file) is required before writing an identity file into GALLERY_ROOT.'
+    );
+  }
+
+  const resolvedRoot = path.resolve(options.galleryRoot ?? appConfig.galleryRoot);
+
+  // 1. Require a persistent writable database (never in-memory or blocked).
+  let database = options.database;
+  if (!database) {
+    try {
+      assertStoragePersistentWritable(storageService, 'write library identity file');
+    } catch (error) {
+      throw new LibraryIdentityWriteError(
+        'DATABASE_NOT_PERSISTENT',
+        error instanceof Error ? error.message : 'Persistent writable database is required.'
+      );
+    }
+    database = databaseManager.connection;
+  }
+  if (!isDatabasePersistentFile(database)) {
+    throw new LibraryIdentityWriteError(
+      'DATABASE_NOT_PERSISTENT',
+      'Writing an on-disk library identity file requires a persistent SQLite database file.'
+    );
+  }
+
+  // 2. Validate global storage topology for the target gallery root.
+  try {
+    assertValidStorageTopology(buildAppStorageTopologySnapshot({ galleryRoot: resolvedRoot }));
+  } catch (error) {
+    throw new LibraryIdentityWriteError(
+      'TOPOLOGY_INVALID',
+      error instanceof Error ? error.message : 'Storage topology validation failed.'
+    );
+  }
+
+  // 3. Refuse symlink / junction / non-directory galleryRoot.
+  let rootStats: fs.Stats;
+  try {
+    rootStats = fs.lstatSync(resolvedRoot);
+  } catch {
+    throw new LibraryIdentityWriteError(
+      'TOPOLOGY_INVALID',
+      'Target gallery root does not exist or is inaccessible.'
+    );
+  }
+  if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) {
+    throw new LibraryIdentityWriteError(
+      'IDENTITY_FILE_UNSAFE_TARGET',
+      'Refusing to write library identity file into a symbolic link, junction, or non-directory.'
+    );
+  }
+
+  // 4. Verify active library identity via preflight (also runs DB-only legacy migration if needed).
+  const preflight = libraryIdentityService.preflight({
+    galleryRoot: resolvedRoot,
+    database
+  });
+  if (preflight.state === 'uninitialized') {
+    throw new LibraryIdentityWriteError(
+      'IDENTITY_UNINITIALIZED',
+      'Library has no indexed records yet; scan the library before writing an on-disk identity file.'
+    );
+  }
+  if (preflight.state !== 'verified') {
+    throw new LibraryIdentityWriteError(
+      preflight.identityFileStatus === 'mismatch' || preflight.identityFileStatus === 'malformed'
+        ? 'IDENTITY_FILE_MISMATCH'
+        : 'IDENTITY_NOT_VERIFIED',
+      preflight.detail ?? preflight.sanitizedReason ?? `Library identity is not verified (${preflight.state}).`
+    );
+  }
+
+  const stored = readStoredLibraryIdentity(database);
+  if (stored.status !== 'valid') {
+    throw new LibraryIdentityWriteError(
+      'IDENTITY_UNINITIALIZED',
+      'Persisted library.identity.v1 metadata is unavailable or malformed.'
+    );
+  }
+
+  if (!areGalleryRootsEquivalent(stored.record.canonicalRoot, resolvedRoot)) {
+    throw new LibraryIdentityWriteError(
+      'IDENTITY_NOT_VERIFIED',
+      'Target gallery root does not match the persisted canonical library root.'
+    );
+  }
+
+  // 5. Inspect existing target file (refuse symlinks/directories/mismatched files).
+  const targetPath = path.join(resolvedRoot, LIBRARY_IDENTITY_FILE_NAME);
+  const existingFile = readLibraryIdentityFile(resolvedRoot);
+  if (existingFile.present) {
+    if (!existingFile.valid) {
+      throw new LibraryIdentityWriteError(
+        'IDENTITY_FILE_UNSAFE_TARGET',
+        existingFile.error
+      );
+    }
+    if (existingFile.payload.libraryId !== stored.record.libraryId) {
+      throw new LibraryIdentityWriteError(
+        'IDENTITY_FILE_MISMATCH',
+        'Existing .cosgallery-library-identity.json belongs to a different library.'
+      );
+    }
+    return {
+      written: false,
+      alreadyExisted: true,
+      libraryId: stored.record.libraryId,
+      createdAt: existingFile.payload.createdAt,
+      fileName: LIBRARY_IDENTITY_FILE_NAME,
+      filePath: targetPath
+    };
+  }
+
+  // 6. Atomic write via exclusive temp file + fsync + rename (refuses symlink targets).
+  const payload: LibraryIdentityFilePayload = {
+    version: 1,
+    libraryId: stored.record.libraryId,
+    createdAt: stored.record.createdAt
+  };
+  const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+  const tempPath = path.join(
+    resolvedRoot,
+    `${LIBRARY_IDENTITY_FILE_NAME}.tmp.${process.pid}.${randomUUID()}`
+  );
+
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(tempPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o644);
+    fs.writeFileSync(fd, serialized, 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+
+    // Final TOCTOU safety check on parent root and target path before rename.
+    const recheckRoot = fs.lstatSync(resolvedRoot);
+    if (recheckRoot.isSymbolicLink() || !recheckRoot.isDirectory()) {
+      throw new LibraryIdentityWriteError(
+        'IDENTITY_FILE_UNSAFE_TARGET',
+        'Target gallery root changed to an unsafe link before atomic rename.'
+      );
+    }
+    try {
+      const targetStat = fs.lstatSync(targetPath);
+      if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
+        throw new LibraryIdentityWriteError(
+          'IDENTITY_FILE_UNSAFE_TARGET',
+          'Refusing to overwrite a symlink or non-regular target at the identity file path.'
+        );
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | null | undefined)?.code !== 'ENOENT') {
+        throw error;
+      }
+    }
+
+    fs.renameSync(tempPath, targetPath);
+  } catch (error) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error during cleanup.
+      }
+    }
+    try {
+      fs.unlinkSync(tempPath);
+    } catch {
+      // Ignore cleanup error if temp file was never created or already moved.
+    }
+    throw error;
+  }
+
+  return {
+    written: true,
+    alreadyExisted: false,
+    libraryId: payload.libraryId,
+    createdAt: payload.createdAt,
+    fileName: LIBRARY_IDENTITY_FILE_NAME,
+    filePath: targetPath
+  };
+}

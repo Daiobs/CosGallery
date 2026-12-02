@@ -11,6 +11,7 @@ import {
   CAROUSELS_APPLIED_MODE_SETTING_KEY,
   EXCLUDED_FOLDERS_SETTING_KEY,
   LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY,
+  LIBRARY_IDENTITY_SETTING_KEY,
   LIBRARY_REBUILD_REQUIRED_SETTING_KEY,
   PREVIOUS_GALLERY_ROOT_SETTING_KEY,
   TREAT_STORIES_AS_FOLDERS_SETTING_KEY,
@@ -51,6 +52,7 @@ import {
 } from './archive-catalog-pipeline-service.js';
 import { CatalogReconcileSafetyError } from './archive-catalog-service.js';
 import {
+  areGalleryRootsEquivalent,
   libraryIdentityService,
   type LibraryIdentityPreflightResult,
   type LibraryIdentityReasonCode,
@@ -330,6 +332,7 @@ interface DerivativeProcessingSummary {
 interface FullScanContextOptions {
   rebuildDerivativeReuseIndex?: RebuildDerivativeReuseIndex;
   isLibraryRebuild?: boolean;
+  preservedLibraryIdentity?: { libraryId: string; createdAt: string } | null;
   creatorNames?: string[];
   workFolderName?: string;
   confirmMissingDigest?: string;
@@ -768,7 +771,9 @@ class ScannerService {
     const storedGalleryRoot = appSettingsRepository.get(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY);
     const normalizedStoredGalleryRoot = storedGalleryRoot ? normalizePath(storedGalleryRoot) : null;
     const hasStoredGalleryRoot = normalizedStoredGalleryRoot !== null;
-    const galleryRootChanged = normalizedStoredGalleryRoot !== currentGalleryRoot;
+    const galleryRootChanged = normalizedStoredGalleryRoot !== null
+      ? !areGalleryRootsEquivalent(normalizedStoredGalleryRoot, currentGalleryRoot)
+      : true;
     const hasIndexedFolders = folderRepository.getAll().length > 0;
     const pendingDerivativeMigrationRows = imageRepository.countPendingDerivativeMigrationRows();
     const requiresDerivativeMigration = pendingDerivativeMigrationRows > 0;
@@ -779,6 +784,7 @@ class ScannerService {
       if (relocationValidation.status === 'validated') {
         this.clearLibraryRebuildRequirement();
         appSettingsRepository.set(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY, currentGalleryRoot);
+        libraryIdentityService.ensureOrRefreshAfterScan(databaseManager.connection, appConfig.galleryRoot);
         log.info(
           joinLogParts([
             'Gallery root relocation validated',
@@ -1026,7 +1032,7 @@ class ScannerService {
     }
     const compared = (value: string) => process.platform === 'win32' ? value.toLocaleLowerCase() : value;
     const storedGalleryRoot = appSettingsRepository.get(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY);
-    if (storedGalleryRoot && compared(normalizePath(storedGalleryRoot)) !== compared(normalizePath(appConfig.galleryRoot))) {
+    if (storedGalleryRoot && !areGalleryRootsEquivalent(storedGalleryRoot, appConfig.galleryRoot)) {
       throw new Error('Work-scoped scans require a full scan after the gallery root changes');
     }
     const creatorPath = path.join(appConfig.galleryRoot, creatorName);
@@ -2880,14 +2886,19 @@ class ScannerService {
       ])
     );
 
+    const priorIdentity = libraryIdentityService.readStoredIdentity(databaseManager.connection);
     const rebuildDerivativeReuseIndex = this.createRebuildDerivativeReuseIndex(imageRepository.listActive());
     maintenanceRepository.resetLibraryIndex();
     appSettingsRepository.remove(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY);
+    appSettingsRepository.remove(LIBRARY_IDENTITY_SETTING_KEY);
     libraryIdentityService.resetSessionBaseline(databaseManager.connection, appConfig.galleryRoot);
 
     const summary = await this.performFullScan(reason, options, {
       rebuildDerivativeReuseIndex,
-      isLibraryRebuild: true
+      isLibraryRebuild: true,
+      preservedLibraryIdentity: priorIdentity
+        ? { libraryId: priorIdentity.libraryId, createdAt: priorIdentity.createdAt }
+        : null
     });
     if (summary.status !== 'failed' && summary.status !== 'skipped_unavailable') {
       this.clearLibraryRebuildRequirement();
@@ -3040,7 +3051,9 @@ class ScannerService {
     const storedGalleryRoot = appSettingsRepository.get(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY);
     const normalizedStoredGalleryRoot = storedGalleryRoot ? normalizePath(storedGalleryRoot) : null;
     const hasStoredGalleryRoot = normalizedStoredGalleryRoot !== null;
-    const galleryRootChanged = normalizedStoredGalleryRoot !== currentGalleryRoot;
+    const galleryRootChanged = normalizedStoredGalleryRoot !== null
+      ? !areGalleryRootsEquivalent(normalizedStoredGalleryRoot, currentGalleryRoot)
+      : true;
     const avifMetadataRepairPending = this.isAvifMetadataRepairPending();
     const deferredAbsences = createDeferredAbsencePlan();
     const imageProcessingContext: ImageProcessingContext = {
@@ -3546,6 +3559,11 @@ class ScannerService {
           value: serializeTreatCarouselsAsFoldersSetting(treatCarouselsAsFolders)
         }
       ]);
+      libraryIdentityService.ensureOrRefreshAfterScan(
+        databaseManager.connection,
+        appConfig.galleryRoot,
+        contextOptions.preservedLibraryIdentity ?? null
+      );
     }
 
     if (!workScoped && absenceGatePassed && summary.status === 'completed' && !errors.hasErrors && avifMetadataRepairPending) {
