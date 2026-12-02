@@ -2466,8 +2466,12 @@ router.post('/admin/settings/carousels-migration-decision', requireCapability('c
   }
 });
 
-router.get('/admin/stats', requireCapability('canAccessSettings', 'Admin access is required.'), (_request, response) => {
-  response.json(galleryService.getStats());
+router.get('/admin/stats', requireCapability('canAccessSettings', 'Admin access is required.'), async (_request, response) => {
+  try {
+    response.json(await galleryService.getStatsAsync());
+  } catch (error) {
+    sendUnexpectedError(response, error);
+  }
 });
 
 export { router as apiRouter };

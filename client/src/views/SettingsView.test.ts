@@ -1721,4 +1721,106 @@ describe('SettingsView', () => {
     });
   });
 
+  describe('W2-UX3A admin stats deduplication and lightweight scan warm-up', () => {
+    it('fetches /api/admin/stats only once on cold mount when appStore.stats is empty and hydrates appStore from it', async () => {
+      const appStore = useAppStore();
+      appStore.$patch({ stats: null, loadingStats: false });
+      const hydratedStats = createAppStats();
+      hydratedStats.indexedPosts = 77;
+      hydratedStats.preferences.defaultHomeFeedMode = 'recent';
+      hydratedStats.preferences.accentColor = 'teal';
+      hydratedStats.excludedFolders.customExcludedFolders = ['Archive/raw'];
+
+      const fetchAdminStatsSpy = vi.spyOn(galleryApi, 'fetchAdminStats').mockResolvedValue(hydratedStats);
+      const fetchStatusSpy = vi.spyOn(galleryApi, 'fetchStats').mockResolvedValue(createAppStatus());
+      const appStoreFetchSpy = vi.spyOn(appStore, 'fetchStats');
+      vi.spyOn(galleryApi, 'fetchPlacesStatus').mockResolvedValue(createPlacesStatus());
+
+      const wrapper = mountSettingsView();
+      await flushPromises();
+
+      expect(fetchAdminStatsSpy).toHaveBeenCalledTimes(1);
+      expect(fetchStatusSpy).not.toHaveBeenCalled();
+      expect(appStoreFetchSpy).not.toHaveBeenCalled();
+      expect(appStore.stats?.indexedPosts).toBe(77);
+      expect(appStore.accentColor).toBe('teal');
+      expect(document.documentElement.dataset.accent).toBe('teal');
+
+      await openGeneralSettingsSidebarTab(wrapper);
+      expect(wrapper.get<HTMLTextAreaElement>('textarea').element.value).toBe('Archive/raw');
+      wrapper.unmount();
+    });
+
+    it('polls lightweight /api/admin/scan-progress in warmScanStatus instead of firing /api/admin/stats', async () => {
+      vi.useFakeTimers();
+      const appStore = useAppStore();
+      appStore.$patch({ stats: createAppStatus() });
+      const fetchAdminStatsSpy = vi.spyOn(galleryApi, 'fetchAdminStats').mockResolvedValue(createAppStats());
+      const fetchStatusSpy = vi.spyOn(galleryApi, 'fetchStats').mockResolvedValue(createAppStatus());
+      const startPollingSpy = vi.spyOn(appStore, 'startStatsPolling').mockImplementation(() => {});
+      vi.spyOn(galleryApi, 'fetchPlacesStatus').mockResolvedValue(createPlacesStatus());
+      vi.spyOn(useFoldersStore(), 'fetchFolders').mockResolvedValue();
+      vi.spyOn(useFeedStore(), 'loadInitial').mockResolvedValue();
+
+      const idleProgress = createAppStatus().scan;
+      const activeProgress = {
+        ...idleProgress,
+        isScanning: true,
+        scanReason: 'manual' as const,
+        phase: 'discovery' as const
+      };
+      const scanProgressSpy = vi
+        .spyOn(galleryApi, 'fetchAdminScanProgress')
+        .mockResolvedValueOnce(idleProgress)
+        .mockResolvedValueOnce(activeProgress);
+
+      let resolveScan!: (value: { ok: boolean; lastScan: null; archiveCatalog: null }) => void;
+      vi.spyOn(galleryApi, 'triggerManualScan').mockReturnValue(
+        new Promise((resolve) => {
+          resolveScan = resolve;
+        })
+      );
+
+      const wrapper = mountSettingsView();
+      try {
+        await flushPromises();
+        expect(fetchAdminStatsSpy).toHaveBeenCalledTimes(1);
+
+        const scanButton = wrapper.findAll('button').find((button) => button.text() === 'Run Scan Library')!;
+        await scanButton.trigger('click');
+        await flushPromises();
+
+        // First warm poll at 150ms -> scan not yet active; MUST use scan-progress, NOT /api/admin/stats.
+        await vi.advanceTimersByTimeAsync(150);
+        await flushPromises();
+        expect(scanProgressSpy).toHaveBeenCalledTimes(1);
+        expect(fetchAdminStatsSpy).toHaveBeenCalledTimes(1);
+
+        // Second warm poll at +250ms -> scan is now active; hands off to appStore.startStatsPolling() and stops warming.
+        await vi.advanceTimersByTimeAsync(250);
+        await flushPromises();
+        expect(scanProgressSpy).toHaveBeenCalledTimes(2);
+        expect(appStore.stats?.scan.isScanning).toBe(true);
+        expect(startPollingSpy).toHaveBeenCalledTimes(1);
+        expect(fetchAdminStatsSpy).toHaveBeenCalledTimes(1);
+
+        // Further time elapsing must NOT fire additional warm polls or /api/admin/stats calls.
+        await vi.advanceTimersByTimeAsync(2000);
+        await flushPromises();
+        expect(scanProgressSpy).toHaveBeenCalledTimes(2);
+        expect(fetchAdminStatsSpy).toHaveBeenCalledTimes(1);
+
+        // Finishing the scan refreshes /api/admin/stats exactly once (plus lightweight /api/status).
+        resolveScan({ ok: true, lastScan: null, archiveCatalog: null });
+        await flushPromises();
+        expect(fetchAdminStatsSpy).toHaveBeenCalledTimes(2);
+        expect(fetchStatusSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        wrapper.unmount();
+        vi.clearAllTimers();
+        vi.useRealTimers();
+      }
+    });
+  });
+
 });

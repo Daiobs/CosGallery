@@ -1780,8 +1780,10 @@ import ApplicationRecoveryPanel from '../components/ApplicationRecoveryPanel.vue
 import CompanionGrantPanel from '../components/CompanionGrantPanel.vue';
 import TechnicalErrorNotice from '../components/TechnicalErrorNotice.vue';
 import {
+  fetchAdminScanProgress,
   fetchAdminStats,
   fetchHealth,
+  fetchScanProgress,
   triggerLibraryRebuild,
   triggerManualScan,
   triggerThumbnailRebuild,
@@ -3487,7 +3489,7 @@ async function saveGeneralSettings() {
       accentColorDraft.value = appStore.accentColor;
     }
 
-    await appStore.fetchStats({ background: true });
+    await appStore.fetchStats({ background: true, lightweight: true });
 
     if (shouldSaveStories || shouldSaveCarousels || shouldSaveExcludedFolders) {
       scanSafetyGuard.value = null;
@@ -3541,7 +3543,7 @@ async function saveGeneralSettings() {
     }
   } catch (error) {
     try {
-      await appStore.fetchStats({ background: true });
+      await appStore.fetchStats({ background: true, lightweight: true });
       if (appStore.error) {
         adminStatsError.value = extractRequestErrorDetail(new Error(appStore.error), t('settings.technicalError.statusRefreshFallback'));
       }
@@ -3576,15 +3578,53 @@ async function warmScanStatus(token: number) {
       return;
     }
 
-    await appStore.fetchStats({ background: true });
-    if (token !== warmScanAbortToken || appStore.stats?.scan.isScanning) {
-      return;
+    try {
+      const progress = authStore.canAccessSettings
+        ? await fetchAdminScanProgress()
+        : await fetchScanProgress();
+      if (token !== warmScanAbortToken) {
+        return;
+      }
+
+      if (appStore.stats) {
+        appStore.updateScanProgress(progress);
+      }
+
+      if (progress.isScanning) {
+        if (!appStore.stats) {
+          await appStore.fetchStats({ background: true, lightweight: true });
+          if (token !== warmScanAbortToken) {
+            return;
+          }
+        }
+        appStore.startStatsPolling();
+        return;
+      }
+    } catch {
+      if (token !== warmScanAbortToken) {
+        return;
+      }
     }
   }
 }
 
 function stopWarmScanStatus() {
   warmScanAbortToken += 1;
+}
+
+function hydrateAppStoreFromAdminStats(stats: AppStats) {
+  appStore.$patch({
+    stats,
+    error: null,
+    statsPollFailures: 0
+  });
+  appStore.syncLocaleFromStats(stats);
+  appStore.syncAccentFromStats(stats);
+  if (stats.scan.isScanning) {
+    appStore.startStatsPolling();
+  } else {
+    appStore.stopStatsPolling();
+  }
 }
 
 async function loadAdminStats(generation?: number) {
@@ -3594,6 +3634,10 @@ async function loadAdminStats(generation?: number) {
   }
   adminStats.value = stats;
   adminStatsError.value = null;
+
+  if (!appStore.stats && !appStore.loadingStats) {
+    hydrateAppStoreFromAdminStats(stats);
+  }
 
   if (!excludedFoldersHydrated.value || savingGeneralSettings.value || !excludedFoldersDirty.value) {
     syncExcludedFoldersFromSaved();
@@ -3641,7 +3685,7 @@ async function refreshHealthAndStatus() {
   try {
     await Promise.all([
       refreshHealth(),
-      appStore.fetchStats({ background: true }),
+      appStore.fetchStats({ background: true, lightweight: true }),
       refreshAdminStats()
     ]);
   } finally {
@@ -3710,7 +3754,7 @@ async function runManualScan(confirmMissingDigest?: string) {
         refreshedAt: catalog.refreshedAt
       }, window.location.origin);
     }
-    await appStore.fetchStats({ background: true });
+    await appStore.fetchStats({ background: true, lightweight: true });
     await Promise.all([refreshAdminStats(), refreshHealth()]);
     await Promise.all([foldersStore.fetchFolders(true), feedStore.loadInitial(true)]);
   } catch (error) {
@@ -3719,7 +3763,7 @@ async function runManualScan(confirmMissingDigest?: string) {
     scanErrorInfo.value = info;
     safetyDigestNowMs.value = Date.now();
     scanSafetyGuard.value = info.safetyGuard?.blocked ? info.safetyGuard : null;
-    await appStore.fetchStats({ background: true });
+    await appStore.fetchStats({ background: true, lightweight: true });
     await Promise.all([refreshAdminStats(), refreshHealth()]);
   } finally {
     stopWarmScanStatus();
@@ -3758,7 +3802,7 @@ async function runLibraryRebuild() {
     likesStore.resetForRebuild();
     momentsStore.resetForRebuild();
     viewerStore.reset();
-    await appStore.fetchStats({ background: true });
+    await appStore.fetchStats({ background: true, lightweight: true });
     await Promise.all([refreshAdminStats(), refreshHealth()]);
     await Promise.all([
       foldersStore.fetchFolders(true),
@@ -3769,7 +3813,7 @@ async function runLibraryRebuild() {
   } catch (error) {
     stopWarmScanStatus();
     rebuildErrorInfo.value = extractRequestErrorDetail(error, t('settings.library.errors.rebuild'));
-    await appStore.fetchStats({ background: true });
+    await appStore.fetchStats({ background: true, lightweight: true });
     await Promise.all([refreshAdminStats(), refreshHealth()]);
   } finally {
     stopWarmScanStatus();
@@ -3792,7 +3836,7 @@ async function runThumbnailRebuild() {
     void warmScanStatus(warmToken);
     await request;
     stopWarmScanStatus();
-    await appStore.fetchStats({ background: true });
+    await appStore.fetchStats({ background: true, lightweight: true });
     await Promise.all([refreshAdminStats(), refreshHealth()]);
     await Promise.all([
       foldersStore.fetchFolders(true),
@@ -3803,7 +3847,7 @@ async function runThumbnailRebuild() {
   } catch (error) {
     stopWarmScanStatus();
     thumbnailRebuildErrorInfo.value = extractRequestErrorDetail(error, t('settings.library.errors.regenerate'));
-    await appStore.fetchStats({ background: true });
+    await appStore.fetchStats({ background: true, lightweight: true });
     await Promise.all([refreshAdminStats(), refreshHealth()]);
   } finally {
     stopWarmScanStatus();
@@ -3835,9 +3879,6 @@ onMounted(async () => {
   window.addEventListener('message', handleArchiveTaskSyncResult);
   window.addEventListener(SIDEBAR_PREFERENCE_EVENT, handleSidebarPreferenceChange);
   window.addEventListener('storage', handleSidebarPreferenceStorage);
-  if (!appStore.stats && !appStore.loadingStats) {
-    await appStore.fetchStats();
-  }
 
   if (appStore.stats) {
     syncLocaleSelectionFromSaved();
@@ -3845,8 +3886,21 @@ onMounted(async () => {
     syncStoriesModeFromSaved();
     syncCarouselsModeFromSaved();
   }
-  await placesStore.fetchStatus();
-  await Promise.all([refreshAdminStats(), refreshHealth()]);
+  await Promise.all([placesStore.fetchStatus(), refreshAdminStats(), refreshHealth()]);
+  if (appStore.stats) {
+    if (!localeSelectionHydrated.value) {
+      syncLocaleSelectionFromSaved();
+    }
+    if (!feedDefaultsHydrated.value) {
+      syncFeedDefaultsFromSaved();
+    }
+    if (!storiesModeHydrated.value) {
+      syncStoriesModeFromSaved();
+    }
+    if (!carouselsModeHydrated.value) {
+      syncCarouselsModeFromSaved();
+    }
+  }
 });
 
 onBeforeUnmount(() => {

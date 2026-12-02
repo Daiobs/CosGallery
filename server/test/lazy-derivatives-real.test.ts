@@ -149,7 +149,7 @@ describe.sequential('real lazy image derivatives in isolated storage', () => {
   });
 
   it('counts only published derivative media, including legacy cache, excluding sidecars and actual temporary names', async () => {
-    const before = gallery.getStats();
+    const before = await gallery.getStatsAsync({ forceRefresh: true });
     const thumb = path.join(config.thumbnailsDir, 'count-fixture');
     const preview = path.join(config.previewsDir, 'count-fixture');
     await fs.mkdir(path.join(thumb, 'nested'), { recursive: true });
@@ -158,12 +158,12 @@ describe.sequential('real lazy image derivatives in isolated storage', () => {
     for (const [dir, names] of [[thumb, ['old.webp', 'nested/tmp-legitimate.webp', 'old.webp.version.json', `old.webp.version.json.${uuid}.tmp`, `.new.${uuid}.tmp.webp`, '.gitkeep', 'other.txt', 'invalid.mp4']], [preview, ['old.webp', 'old.mp4', 'a-tmp.mp4', `.new.${uuid}.tmp.mp4`, 'old.mp4.version.json', 'other.jpg']]] as const) {
       for (const name of names) await fs.writeFile(path.join(dir, name), 'fixture');
     }
-    const during = gallery.getStats();
+    const during = await gallery.getStatsAsync({ forceRefresh: true });
     expect(during.thumbnailCount - before.thumbnailCount).toBe(2);
     expect(during.previewCount - before.previewCount).toBe(3);
     await fs.rename(path.join(thumb, `.new.${uuid}.tmp.webp`), path.join(thumb, 'new.webp'));
     await fs.writeFile(path.join(thumb, 'new.webp.version.json'), '{}');
-    expect(gallery.getStats().thumbnailCount - during.thumbnailCount).toBe(1);
+    expect((await gallery.getStatsAsync({ forceRefresh: true })).thumbnailCount - during.thumbnailCount).toBe(1);
   });
 
   it('serves reliable indexed A without statting source B; absent or unstamped A reports pending index without publishing B', async () => {

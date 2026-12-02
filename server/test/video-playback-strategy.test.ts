@@ -98,7 +98,7 @@ describe.sequential('video playback strategy mapping', () => {
       fs.writeFile(path.join(appConfig.previewsDir, 'clips', 'reel-2.mp4'), 'preview-video-transcoded')
     ]);
 
-    const stats = galleryService.getStats();
+    const stats = await galleryService.getStatsAsync({ forceRefresh: true });
     expect(stats.previewCount).toBe(3);
   });
 
