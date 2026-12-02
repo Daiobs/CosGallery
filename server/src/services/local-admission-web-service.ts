@@ -18,6 +18,7 @@ import { decodeAdmissionIssue, admissionErrorDetail, admissionErrorMessage } fro
 import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
 import { storageService } from './storage-service.js';
 import { shutdownCoordinator } from './shutdown-coordinator.js';
+import { buildAppStorageTopologySnapshot, validateStorageTopology } from './storage-topology-validator.js';
 
 const activeAdmissionTasks = new Set<Promise<void>>();
 
@@ -119,6 +120,19 @@ export class LocalAdmissionWebService {
     const settings=localIngestSettingsService.get();
     for(const other of [this.galleryRoot,settings.inboxRoot,settings.processingRoot]){
       if(isSameOrNestedPath(root,other)||isSameOrNestedPath(other,root))throw new AdmissionWebError('已解压等待区必须与正式图库、压缩包等待区和处理中目录独立');
+    }
+    const topology = validateStorageTopology(buildAppStorageTopologySnapshot({
+      galleryRoot: this.galleryRoot,
+      inboxRoot: settings.inboxRoot,
+      processingRoot: settings.processingRoot,
+      waitingRoot: root
+    }));
+    const waitingIssues = topology.issues.filter((issue) => issue.roles.includes('waitingRoot'));
+    if (waitingIssues.length > 0) {
+      throw new AdmissionWebError(
+        `已解压等待区路径与系统目录冲突：${waitingIssues.map((issue) => issue.sanitizedMessage).join('; ')}`,
+        409
+      );
     }
     if((await fs.stat(root,{bigint:true})).dev!==(await fs.stat(this.galleryRoot,{bigint:true})).dev)throw new AdmissionWebError('本轮只支持同卷移动，请先准备到与图库同卷的等待区');
     return root;

@@ -77,6 +77,7 @@ import {
   SERVICE_SHUTTING_DOWN_MESSAGE,
   shutdownCoordinator
 } from '../services/shutdown-coordinator.js';
+import { StorageTopologyError } from '../services/storage-topology-validator.js';
 
 const router = express.Router();
 router.use((request, response, next) => {
@@ -2359,9 +2360,20 @@ router.post(
       });
       return;
     }
+    if (error instanceof StorageTopologyError) {
+      response.status(error.status).json({
+        ok: false,
+        code: error.code,
+        message: error.message,
+        issues: error.issues
+      });
+      return;
+    }
     throw error;
   } finally {
-    await watcherService.start();
+    if (!shutdownCoordinator.isDraining()) {
+      await watcherService.start();
+    }
   }
 });
 
@@ -2398,11 +2410,22 @@ router.post(
       lastScan
     });
   } catch (error) {
+    if (error instanceof StorageTopologyError) {
+      response.status(error.status).json({
+        ok: false,
+        code: error.code,
+        message: error.message,
+        issues: error.issues
+      });
+      return;
+    }
     const message = error instanceof Error ? error.message : 'Unable to regenerate thumbnails.';
     if (/rebuild required/i.test(message)) response.status(409).json({ code: 'LIBRARY_REBUILD_REQUIRED', message: LIBRARY_REBUILD_REQUIRED_MESSAGE });
     else sendUnexpectedError(response, error);
   } finally {
-    await watcherService.start();
+    if (!shutdownCoordinator.isDraining()) {
+      await watcherService.start();
+    }
   }
 });
 

@@ -575,6 +575,34 @@ describe.sequential('W2-S4B ShutdownCoordinator, draining guard & clean DB close
           message: SERVICE_SHUTTING_DOWN_MESSAGE
         });
 
+        const workRemovalResponse = await requestTestApp(
+          app,
+          'POST',
+          '/api/works/1/removal',
+          mutationHeaders,
+          {}
+        );
+        expect(workRemovalResponse.status).toBe(503);
+        expect(workRemovalResponse.body).toEqual({
+          ok: false,
+          code: SERVICE_SHUTTING_DOWN_CODE,
+          message: SERVICE_SHUTTING_DOWN_MESSAGE
+        });
+
+        const bridgePostResponse = await requestTestApp(
+          app,
+          'POST',
+          '/api/archive-bridge/metadata-tasks/1/source-evidence',
+          mutationHeaders,
+          {}
+        );
+        expect(bridgePostResponse.status).toBe(503);
+        expect(bridgePostResponse.body).toEqual({
+          ok: false,
+          code: SERVICE_SHUTTING_DOWN_CODE,
+          message: SERVICE_SHUTTING_DOWN_MESSAGE
+        });
+
         drainGate.resolve();
         const result = await shutdownPromise;
         expect(result.exitCode).toBe(0);

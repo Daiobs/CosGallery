@@ -491,6 +491,18 @@ describe.sequential('W2-S1B StorageTopologyValidator and enforcement gates', () 
         );
         expect(ctx.imageRepository.countFeed()).toBe(1);
         expect(await fs.readFile(ctx.originalFile, 'utf8')).toBe('synthetic-original-image-bytes');
+
+        // HTTP rebuild-thumbnails endpoint MUST surface 409 STORAGE_TOPOLOGY_INVALID (not 500).
+        const rebuildThumbHttp = await requestTestApp(app, 'POST', '/api/admin/rebuild-thumbnails', {
+          host: 'localhost:4141',
+          'x-foldergram-intent': '1'
+        });
+        expect(rebuildThumbHttp.status).toBe(409);
+        expect(rebuildThumbHttp.body).toMatchObject({
+          ok: false,
+          code: 'STORAGE_TOPOLOGY_INVALID'
+        });
+        expect(JSON.stringify(rebuildThumbHttp.body)).not.toContain(ctx.root);
       } finally {
         ctx.cleanup();
       }
