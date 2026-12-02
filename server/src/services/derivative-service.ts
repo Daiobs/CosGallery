@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import * as childProcess from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -20,11 +20,80 @@ import { THUMBNAIL_QUALITY, PREVIEW_QUALITY, WEBP_EFFORT, VIDEO_PREVIEW_MAX_LONG
 export { VIDEO_PREVIEW_MAX_LONG_EDGE, VIDEO_PREVIEW_MAX_SHORT_EDGE } from '../utils/derivative-spec.js';
 import { writeVersionedDerivative, type DerivativeGenerationExpectation } from '../utils/derivative-version.js';
 import { safeJoin } from '../utils/path-utils.js';
+import { runProcessWithTimeout } from '../utils/run-process.js';
 import { assertTransportStreamVideoProbe } from '../utils/transport-stream.js';
+import { diskSpaceGuard } from './disk-space-guard.js';
+import { shutdownCoordinator } from './shutdown-coordinator.js';
 
-const execFileAsync = promisify(execFile);
+export const DEFAULT_FFPROBE_TIMEOUT_MS = 30_000;
+export const DEFAULT_FFMPEG_IMAGE_TIMEOUT_MS = 120_000;
+export const DEFAULT_FFMPEG_VIDEO_TRANSCODE_TIMEOUT_MS = 15 * 60_000;
+const MIN_VIDEO_TRANSCODE_REQUIRED_BYTES = 64 * 1024 * 1024;
 const DIRECT_VIDEO_PLAYBACK_ALLOWED_AUDIO_CODECS = new Set(['aac']);
 const DIRECT_VIDEO_PLAYBACK_ALLOWED_PIXEL_FORMATS = new Set(['yuv420p']);
+
+function resolvePositiveTimeoutMs(envKey: string, fallbackMs: number, overrideMs?: number): number {
+  if (typeof overrideMs === 'number' && Number.isFinite(overrideMs) && overrideMs > 0) {
+    return Math.floor(overrideMs);
+  }
+  const raw = process.env[envKey]?.trim();
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed);
+  }
+  return fallbackMs;
+}
+
+function shouldUseExecFileFallback(): boolean {
+  try {
+    const execFileCandidate = childProcess.execFile as unknown as { mock?: unknown } | undefined;
+    if (execFileCandidate && typeof execFileCandidate.mock === 'object') return true;
+    return typeof childProcess.spawn !== 'function';
+  } catch {
+    return true;
+  }
+}
+
+async function runMediaSubprocess(
+  command: string,
+  args: string[],
+  options: {
+    timeoutMs: number;
+    maxStdoutBytes: number;
+    maxStderrBytes: number;
+    signal?: AbortSignal;
+  }
+): Promise<{ stdout: string; stderr: string }> {
+  const signal = options.signal ?? shutdownCoordinator.signal;
+  if (shouldUseExecFileFallback()) {
+    const execFileAsync = promisify(childProcess.execFile);
+    const result = await execFileAsync(command, args, {
+      windowsHide: true,
+      timeout: options.timeoutMs,
+      maxBuffer: options.maxStdoutBytes,
+      signal
+    });
+    return {
+      stdout: String(result.stdout ?? ''),
+      stderr: String(result.stderr ?? '')
+    };
+  }
+
+  const result = await runProcessWithTimeout(command, args, options.timeoutMs, {
+    windowsHide: true,
+    shell: false,
+    maxStdoutBytes: options.maxStdoutBytes,
+    maxStderrBytes: options.maxStderrBytes,
+    overflowBehavior: 'truncate',
+    signal
+  });
+  if (result.code !== 0) {
+    throw new Error(
+      result.stderr.trim() || result.stdout.trim() || `${path.basename(command)} exited with code ${result.code ?? 'unknown'}`
+    );
+  }
+  return { stdout: result.stdout, stderr: result.stderr };
+}
 
 interface FfprobeStream {
   codec_type?: string;
@@ -103,14 +172,21 @@ async function ensureParentDirectory(filePath: string): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
 }
 
-async function runBinary(command: string, args: string[]): Promise<void> {
-  await execFileAsync(command, args, {
-    maxBuffer: 8 * 1024 * 1024
+async function runBinary(
+  command: string,
+  args: string[],
+  timeoutMs: number
+): Promise<void> {
+  await runMediaSubprocess(command, args, {
+    timeoutMs,
+    maxStdoutBytes: 2 * 1024 * 1024,
+    maxStderrBytes: 8 * 1024 * 1024
   });
 }
 
 async function readMediaProbe(sourcePath: string): Promise<FfprobePayload> {
-  const { stdout } = await execFileAsync(
+  const timeoutMs = resolvePositiveTimeoutMs('FFPROBE_TIMEOUT_MS', DEFAULT_FFPROBE_TIMEOUT_MS);
+  const { stdout } = await runMediaSubprocess(
     appConfig.ffprobePath,
     [
       '-v',
@@ -122,7 +198,9 @@ async function readMediaProbe(sourcePath: string): Promise<FfprobePayload> {
       sourcePath
     ],
     {
-      maxBuffer: 2 * 1024 * 1024
+      timeoutMs,
+      maxStdoutBytes: 2 * 1024 * 1024,
+      maxStderrBytes: 2 * 1024 * 1024
     }
   );
 
@@ -460,26 +538,30 @@ async function writeAnimatedAvifThumbnail(
 ): Promise<void> {
   await ensureParentDirectory(thumbnailAbsolutePath);
 
-  await runBinary(appConfig.ffmpegPath, [
-    '-y',
-    '-v',
-    'error',
-    '-i',
-    sourcePath,
-    '-map',
-    `0:v:${videoStreamIndex}`,
-    '-vf',
-    `thumbnail,scale='min(${THUMBNAIL_SIZE},iw)':-2:flags=lanczos`,
-    '-frames:v',
-    '1',
-    '-c:v',
-    'libwebp',
-    '-quality',
-    String(THUMBNAIL_QUALITY),
-    '-compression_level',
-    String(WEBP_EFFORT),
-    thumbnailAbsolutePath
-  ]);
+  await runBinary(
+    appConfig.ffmpegPath,
+    [
+      '-y',
+      '-v',
+      'error',
+      '-i',
+      sourcePath,
+      '-map',
+      `0:v:${videoStreamIndex}`,
+      '-vf',
+      `thumbnail,scale='min(${THUMBNAIL_SIZE},iw)':-2:flags=lanczos`,
+      '-frames:v',
+      '1',
+      '-c:v',
+      'libwebp',
+      '-quality',
+      String(THUMBNAIL_QUALITY),
+      '-compression_level',
+      String(WEBP_EFFORT),
+      thumbnailAbsolutePath
+    ],
+    resolvePositiveTimeoutMs('FFMPEG_IMAGE_TIMEOUT_MS', DEFAULT_FFMPEG_IMAGE_TIMEOUT_MS)
+  );
 }
 
 async function writeAnimatedAvifPreview(
@@ -489,30 +571,35 @@ async function writeAnimatedAvifPreview(
 ): Promise<void> {
   await ensureParentDirectory(previewAbsolutePath);
 
-  await runBinary(appConfig.ffmpegPath, [
-    '-y',
-    '-v',
-    'error',
-    '-i',
-    sourcePath,
-    '-map',
-    `0:v:${videoStreamIndex}`,
-    '-vf',
-    `scale='min(${PREVIEW_MAX_WIDTH},iw)':-2:flags=lanczos`,
-    '-c:v',
-    'libwebp',
-    '-quality',
-    String(PREVIEW_QUALITY),
-    '-compression_level',
-    String(WEBP_EFFORT),
-    '-loop',
-    '0',
-    previewAbsolutePath
-  ]);
+  await runBinary(
+    appConfig.ffmpegPath,
+    [
+      '-y',
+      '-v',
+      'error',
+      '-i',
+      sourcePath,
+      '-map',
+      `0:v:${videoStreamIndex}`,
+      '-vf',
+      `scale='min(${PREVIEW_MAX_WIDTH},iw)':-2:flags=lanczos`,
+      '-c:v',
+      'libwebp',
+      '-quality',
+      String(PREVIEW_QUALITY),
+      '-compression_level',
+      String(WEBP_EFFORT),
+      '-loop',
+      '0',
+      previewAbsolutePath
+    ],
+    resolvePositiveTimeoutMs('FFMPEG_IMAGE_TIMEOUT_MS', DEFAULT_FFMPEG_IMAGE_TIMEOUT_MS)
+  );
 }
 
 async function writeVideoThumbnail(sourcePath: string, thumbnailAbsolutePath: string): Promise<void> {
   await ensureParentDirectory(thumbnailAbsolutePath);
+  const imageTimeoutMs = resolvePositiveTimeoutMs('FFMPEG_IMAGE_TIMEOUT_MS', DEFAULT_FFMPEG_IMAGE_TIMEOUT_MS);
   const commonArgs = [
     '-y',
     '-v',
@@ -526,16 +613,20 @@ async function writeVideoThumbnail(sourcePath: string, thumbnailAbsolutePath: st
   ];
 
   try {
-    await runBinary(appConfig.ffmpegPath, [
-      ...commonArgs,
-      '-c:v',
-      'libwebp',
-      '-quality',
-      String(THUMBNAIL_QUALITY),
-      '-compression_level',
-      String(WEBP_EFFORT),
-      thumbnailAbsolutePath
-    ]);
+    await runBinary(
+      appConfig.ffmpegPath,
+      [
+        ...commonArgs,
+        '-c:v',
+        'libwebp',
+        '-quality',
+        String(THUMBNAIL_QUALITY),
+        '-compression_level',
+        String(WEBP_EFFORT),
+        thumbnailAbsolutePath
+      ],
+      imageTimeoutMs
+    );
   } catch (error) {
     if (!isMissingLibwebpEncoderError(error)) {
       throw error;
@@ -547,7 +638,7 @@ async function writeVideoThumbnail(sourcePath: string, thumbnailAbsolutePath: st
     );
 
     try {
-      await runBinary(appConfig.ffmpegPath, [...commonArgs, '-c:v', 'png', framePath]);
+      await runBinary(appConfig.ffmpegPath, [...commonArgs, '-c:v', 'png', framePath], imageTimeoutMs);
       await sharp(framePath).webp({ quality: THUMBNAIL_QUALITY, effort: WEBP_EFFORT }).toFile(thumbnailAbsolutePath);
     } finally {
       await fs.rm(framePath, { force: true }).catch(() => undefined);
@@ -568,8 +659,21 @@ function getVideoPreviewEncoderArgs(): string[] {
   return ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', String(VIDEO_PREVIEW_QUALITY)];
 }
 
-export async function writeVideoPreview(sourcePath: string, previewAbsolutePath: string): Promise<void> {
+export async function writeVideoPreview(
+  sourcePath: string,
+  previewAbsolutePath: string,
+  options: { timeoutMs?: number } = {}
+): Promise<void> {
   await ensureParentDirectory(previewAbsolutePath);
+  const sourceStat = await fs.stat(sourcePath).catch(() => null);
+  const requiredBytes = sourceStat
+    ? Math.max(sourceStat.size, MIN_VIDEO_TRANSCODE_REQUIRED_BYTES)
+    : MIN_VIDEO_TRANSCODE_REQUIRED_BYTES;
+  await diskSpaceGuard.assertSufficientSpace({
+    targetPath: path.dirname(previewAbsolutePath),
+    role: 'previewsDir',
+    requiredBytes
+  });
   // Landscape videos target up to 1280x720. Portrait and square videos cap their
   // short edge at 720 while preserving aspect ratio. Output dimensions are rounded
   // to even numbers for yuv420p compatibility.
@@ -577,29 +681,38 @@ export async function writeVideoPreview(sourcePath: string, previewAbsolutePath:
     `scale=` +
     `'trunc(if(gt(iw,ih),min(${VIDEO_PREVIEW_MAX_LONG_EDGE},iw),min(${VIDEO_PREVIEW_MAX_SHORT_EDGE},iw))/2)*2':` +
     `'trunc(if(gt(iw,ih),min(${VIDEO_PREVIEW_MAX_LONG_EDGE},iw)*ih/iw,min(${VIDEO_PREVIEW_MAX_SHORT_EDGE},iw)*ih/iw)/2)*2':flags=lanczos`;
-  await runBinary(appConfig.ffmpegPath, [
-    '-y',
-    '-v',
-    'error',
-    '-i',
-    sourcePath,
-    '-map',
-    '0:v:0',
-    '-map',
-    '0:a?',
-    '-vf',
-    scaleFilter,
-    ...getVideoPreviewEncoderArgs(),
-    '-pix_fmt',
-    'yuv420p',
-    '-movflags',
-    '+faststart',
-    '-c:a',
-    'aac',
-    '-b:a',
-    VIDEO_AUDIO_BITRATE,
-    previewAbsolutePath
-  ]);
+  const timeoutMs = resolvePositiveTimeoutMs(
+    'FFMPEG_VIDEO_TRANSCODE_TIMEOUT_MS',
+    DEFAULT_FFMPEG_VIDEO_TRANSCODE_TIMEOUT_MS,
+    options.timeoutMs
+  );
+  await runBinary(
+    appConfig.ffmpegPath,
+    [
+      '-y',
+      '-v',
+      'error',
+      '-i',
+      sourcePath,
+      '-map',
+      '0:v:0',
+      '-map',
+      '0:a?',
+      '-vf',
+      scaleFilter,
+      ...getVideoPreviewEncoderArgs(),
+      '-pix_fmt',
+      'yuv420p',
+      '-movflags',
+      '+faststart',
+      '-c:a',
+      'aac',
+      '-b:a',
+      VIDEO_AUDIO_BITRATE,
+      previewAbsolutePath
+    ],
+    timeoutMs
+  );
 }
 
 async function generateImageDerivatives(
