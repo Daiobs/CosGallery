@@ -152,13 +152,26 @@ class StorageService {
     return this.refreshAvailability();
   }
 
+  getDatabaseBlockedError(): { code: DatabaseOpenGuardErrorCode; message: string } | null {
+    if (this.databaseBlockedCode === null) {
+      return null;
+    }
+    return {
+      code: this.databaseBlockedCode,
+      message:
+        this.databaseBlockedMessage ??
+        'Configured SQLite database is unavailable. CosGallery will not fall back to an in-memory database.'
+    };
+  }
+
   getDatabasePath(): string {
     const state = this.prepareStartup();
     this.probeRuntimePersistentDatabase();
-    if (this.databaseBlockedCode || resolvePersistenceMode(state) === 'blocked') {
+    const blocked = this.getDatabaseBlockedError();
+    if (blocked || resolvePersistenceMode(state) === 'blocked') {
       throw new DatabaseOpenGuardError(
-        this.databaseBlockedCode ?? 'DATABASE_UNAVAILABLE',
-        this.databaseBlockedMessage ??
+        blocked?.code ?? 'DATABASE_UNAVAILABLE',
+        blocked?.message ??
           'Configured SQLite database is unavailable. CosGallery will not fall back to an in-memory database.'
       );
     }

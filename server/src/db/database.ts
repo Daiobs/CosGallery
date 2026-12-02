@@ -47,6 +47,108 @@ export function withImmediateTransaction<T>(database: DatabaseSync, fn: () => T)
   }
 }
 
+function assertDatabaseNotBlockedInMemory(): void {
+  const blocked = storageService.getDatabaseBlockedError?.();
+  if (blocked) {
+    throw new DatabaseOpenGuardError(blocked.code, blocked.message);
+  }
+}
+
+/**
+ * Wraps persistent SQLite entry points (exec / prepare / statement execution) with:
+ * 1) an O(1) in-memory blocked-state check (zero per-SQL filesystem stat overhead), and
+ * 2) immediate fatal-error reporting for non-transactional SQLite failures.
+ */
+function instrumentPersistentDatabaseErrors(db: DatabaseSync): DatabaseSync {
+  const origExec = db.exec.bind(db);
+  const origPrepare = db.prepare.bind(db);
+
+  db.exec = function guardedExec(sql: string): void {
+    const isRollback = sql.trim().toUpperCase() === 'ROLLBACK';
+    if (!isRollback) {
+      assertDatabaseNotBlockedInMemory();
+    }
+    try {
+      return origExec(sql);
+    } catch (error) {
+      storageService.reportDatabaseRuntimeError?.(error);
+      throw error;
+    }
+  };
+
+  db.prepare = function guardedPrepare(sql: string) {
+    assertDatabaseNotBlockedInMemory();
+    let stmt: ReturnType<DatabaseSync['prepare']>;
+    try {
+      stmt = origPrepare(sql);
+    } catch (error) {
+      storageService.reportDatabaseRuntimeError?.(error);
+      throw error;
+    }
+
+    const origRun = stmt.run.bind(stmt) as (...args: unknown[]) => ReturnType<typeof stmt.run>;
+    const origGet = stmt.get.bind(stmt) as (...args: unknown[]) => ReturnType<typeof stmt.get>;
+    const origAll = stmt.all.bind(stmt) as (...args: unknown[]) => ReturnType<typeof stmt.all>;
+    const origIterate = stmt.iterate.bind(stmt) as (...args: unknown[]) => ReturnType<typeof stmt.iterate>;
+
+    stmt.run = ((...args: unknown[]) => {
+      assertDatabaseNotBlockedInMemory();
+      try {
+        return origRun(...args);
+      } catch (error) {
+        storageService.reportDatabaseRuntimeError?.(error);
+        throw error;
+      }
+    }) as typeof stmt.run;
+
+    stmt.get = ((...args: unknown[]) => {
+      assertDatabaseNotBlockedInMemory();
+      try {
+        return origGet(...args);
+      } catch (error) {
+        storageService.reportDatabaseRuntimeError?.(error);
+        throw error;
+      }
+    }) as typeof stmt.get;
+
+    stmt.all = ((...args: unknown[]) => {
+      assertDatabaseNotBlockedInMemory();
+      try {
+        return origAll(...args);
+      } catch (error) {
+        storageService.reportDatabaseRuntimeError?.(error);
+        throw error;
+      }
+    }) as typeof stmt.all;
+
+    stmt.iterate = ((...args: unknown[]) => {
+      assertDatabaseNotBlockedInMemory();
+      let iterator: ReturnType<typeof origIterate>;
+      try {
+        iterator = origIterate(...args);
+      } catch (error) {
+        storageService.reportDatabaseRuntimeError?.(error);
+        throw error;
+      }
+      const origNext = iterator.next.bind(iterator);
+      iterator.next = function guardedNext(...nextArgs: Parameters<typeof origNext>) {
+        assertDatabaseNotBlockedInMemory();
+        try {
+          return origNext(...nextArgs);
+        } catch (error) {
+          storageService.reportDatabaseRuntimeError?.(error);
+          throw error;
+        }
+      };
+      return iterator;
+    }) as typeof stmt.iterate;
+
+    return stmt;
+  };
+
+  return db;
+}
+
 const GLOBAL_DB_KEY = Symbol.for('foldergram.database.connection');
 const GLOBAL_DB_GENERATION_KEY = Symbol.for('foldergram.database.generation');
 
@@ -62,6 +164,7 @@ class DatabaseManager {
   }
 
   get connection(): DatabaseSync {
+    assertDatabaseNotBlockedInMemory();
     const globalObj = globalThis as unknown as Record<symbol, DatabaseSync | null>;
     if (globalObj[GLOBAL_DB_KEY]) {
       return globalObj[GLOBAL_DB_KEY]!;
@@ -103,6 +206,7 @@ class DatabaseManager {
           db.close();
           throw error;
         }
+        instrumentPersistentDatabaseErrors(db);
         storageService.markDatabaseReady?.();
       } catch (error) {
         const mappedCode = classifyFatalSqlitePersistenceError(error) ?? 'DATABASE_UNAVAILABLE';

@@ -1471,8 +1471,10 @@ describe.sequential('W1-S2A persistence fail-closed, init-db, auth state machine
         expect(healthy.body.capabilities.databaseWritable).toBe(true);
 
         // Fault 1: Fatal SQLite persistence error during an immediate transaction trips blocked mode immediately.
+        const heldConnection = databaseManager.connection;
+        const heldReadStmt = heldConnection.prepare('SELECT 1 AS ok');
         expect(() =>
-          withImmediateTransaction(databaseManager.connection, () => {
+          withImmediateTransaction(heldConnection, () => {
             throw Object.assign(new Error('attempt to write a readonly database'), {
               errcode: 8,
               errstr: 'SQLITE_READONLY'
@@ -1481,6 +1483,11 @@ describe.sequential('W1-S2A persistence fail-closed, init-db, auth state machine
         ).toThrow(/readonly database/i);
 
         expect(storageService.isPersistentDatabaseWritable()).toBe(false);
+        // Cached databaseManager.connection AND pre-captured handles/statements must all refuse access when blocked.
+        expect(() => databaseManager.connection).toThrow(/readonly database/i);
+        expect(() => heldConnection.prepare('SELECT 1')).toThrow(/readonly database/i);
+        expect(() => heldConnection.exec('SELECT 1')).toThrow(/readonly database/i);
+        expect(() => heldReadStmt.get()).toThrow(/readonly database/i);
         const blockedHealth = await requestTestApp(app, 'GET', '/api/health', host);
         expect(blockedHealth.body).toMatchObject({
           ok: false,
@@ -1498,13 +1505,38 @@ describe.sequential('W1-S2A persistence fail-closed, init-db, auth state machine
         });
 
         // File side effects (permanent deletion & scan) must fail closed without touching original files or creating quarantine.
-        await expect(permanentDeletionService.deletePost(post!.id)).rejects.toThrow(/Persistent database is unavailable/i);
+        await expect(permanentDeletionService.deletePost(post!.id)).rejects.toThrow(/Persistent database is unavailable|readonly database/i);
         expect(fsSync.existsSync(originalFile)).toBe(true);
         expect(fsSync.existsSync(path.join(galleryRoot, '.foldergram-delete-quarantine'))).toBe(false);
-        await expect(scannerService.scanAll('manual')).rejects.toThrow(/Persistent database is unavailable/i);
+        await expect(scannerService.scanAll('manual')).rejects.toThrow(/Persistent database is unavailable|readonly database/i);
 
-        // Fault 2: Runtime on-disk DB identity drift (unlink/replace) is caught by storageService runtime probe.
+        // Fault 2: Non-transactional direct SQLite write hitting native SQLITE_READONLY (via PRAGMA query_only = ON)
+        // must immediately trip blocked mode and reject cached connection & file side effects without transaction wrapper.
         storageService.markDatabaseReady();
+        expect(storageService.isPersistentDatabaseWritable()).toBe(true);
+        const directDb = databaseManager.connection;
+        directDb.exec('PRAGMA query_only = ON');
+        expect(() =>
+          directDb
+            .prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('cg5_05_probe', '1')")
+            .run()
+        ).toThrow(/readonly database/i);
+        expect(storageService.isPersistentDatabaseWritable()).toBe(false);
+        expect(() => databaseManager.connection).toThrow(/readonly database/i);
+        const nonTxBlockedHealth = await requestTestApp(app, 'GET', '/api/health', host);
+        expect(nonTxBlockedHealth.body).toMatchObject({
+          ok: false,
+          readiness: 'degraded',
+          storage: { persistenceMode: 'blocked', libraryIdentityState: 'unverified' },
+          capabilities: { databaseWritable: false, libraryMutationsAllowed: false }
+        });
+        await expect(permanentDeletionService.deletePost(post!.id)).rejects.toThrow(/Persistent database is unavailable|readonly database/i);
+        expect(fsSync.existsSync(originalFile)).toBe(true);
+
+        // Fault 3: Runtime on-disk DB identity drift (unlink/replace) is caught by storageService runtime probe
+        // and subsequently blocks cached databaseManager.connection as well.
+        storageService.markDatabaseReady();
+        databaseManager.connection.exec('PRAGMA query_only = OFF');
         expect(storageService.isPersistentDatabaseWritable()).toBe(true);
         storageService.setOpenedDatabaseIdentity({
           path: dbPath,
@@ -1512,10 +1544,11 @@ describe.sequential('W1-S2A persistence fail-closed, init-db, auth state machine
           ino: 999_999n
         });
         expect(storageService.isPersistentDatabaseWritable()).toBe(false);
+        expect(() => databaseManager.connection).toThrow(/identity changed/i);
         const driftedHealth = await requestTestApp(app, 'GET', '/api/health', host);
         expect(driftedHealth.body.storage.persistenceMode).toBe('blocked');
         expect(driftedHealth.body.capabilities.databaseWritable).toBe(false);
-        await expect(permanentDeletionService.deletePost(post!.id)).rejects.toThrow(/Persistent database is unavailable/i);
+        await expect(permanentDeletionService.deletePost(post!.id)).rejects.toThrow(/Persistent database is unavailable|identity changed/i);
         expect(fsSync.existsSync(originalFile)).toBe(true);
       } finally {
         vi.doUnmock('../src/services/derivative-service.js');
