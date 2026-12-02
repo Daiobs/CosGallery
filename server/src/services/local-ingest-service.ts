@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, createReadStream, type Dirent } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -17,6 +18,7 @@ import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js
 import { databaseManager } from '../db/database.js';
 import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
 import { storageService } from './storage-service.js';
+import { shutdownCoordinator } from './shutdown-coordinator.js';
 import { normalizeCreatorIdentity } from '../utils/creator-identity.js';
 import { ArchiveCatalogPipelineService } from './archive-catalog-pipeline-service.js';
 import { preserveDownloadStagedAt } from './archive-download-activity.js';
@@ -671,6 +673,8 @@ export class LocalIngestService {
   private readonly claimLeaseMs: number;
   private readonly expectedGalleryRoot: string;
   private readonly inFlightJobs = new Map<number, Promise<LocalIngestJob>>();
+  private readonly activeOperations = new Map<object, Promise<unknown>>();
+  private readonly activeWebReviewContext = new AsyncLocalStorage<boolean>();
   private readonly monotonicNow: () => number;
   private readonly performanceRuns = new Map<number, { phases: Record<string, number>; stop?: () => void }>();
 
@@ -704,6 +708,28 @@ export class LocalIngestService {
     // tests and build tooling: merely importing the service must never open or
     // migrate the configured production database.
     return this.databaseOverride ?? databaseManager.connection;
+  }
+
+  private trackOperation<T>(operation: () => Promise<T>): Promise<T> {
+    const token = {};
+    const tracked = Promise.resolve()
+      .then(operation)
+      .finally(() => {
+        this.activeOperations.delete(token);
+      });
+    this.activeOperations.set(token, tracked);
+    return tracked;
+  }
+
+  async waitForIdle(): Promise<void> {
+    while (this.inFlightJobs.size > 0 || this.activeOperations.size > 0) {
+      const pending: Promise<unknown>[] = [
+        ...this.inFlightJobs.values(),
+        ...this.activeOperations.values()
+      ];
+      await Promise.allSettled(pending);
+      await Promise.resolve();
+    }
   }
 
   // One in-memory timer per claimed operation. Persist only once, after all
@@ -1201,7 +1227,9 @@ export class LocalIngestService {
   }
 
   async recoverInterruptedJobs(): Promise<number> {
+    shutdownCoordinator.assertNotDraining('local ingest job recovery');
     assertStoragePersistentWritable(storageService, 'local ingest job recovery');
+    return this.trackOperation(async () => {
     const cutoff = new Date(this.now().getTime() - this.claimLeaseMs).toISOString();
     const timestamp = this.timestamp();
     const running = this.database.prepare(
@@ -1250,6 +1278,7 @@ export class LocalIngestService {
          )`
     ).run(timestamp, cutoff);
     return Number(running.changes) + Number(reconciling.changes) + Number(cleanup.changes);
+    });
   }
 
   private async assertInside(
@@ -1777,35 +1806,42 @@ export class LocalIngestService {
   }
 
   async scanInbox(allowlistInput?: string[]): Promise<LocalIngestDiscoveryResult> {
+    shutdownCoordinator.assertNotDraining('local ingest inbox scan');
     assertStoragePersistentWritable(storageService, 'local ingest inbox scan');
-    const { waitingPaths: _waitingPaths, ...result } = await this.scanInboxPass(allowlistInput);
-    return result;
+    return this.trackOperation(async () => {
+      const { waitingPaths: _waitingPaths, ...result } = await this.scanInboxPass(allowlistInput);
+      return result;
+    });
   }
 
   async scanInboxWithStableRecheck(): Promise<LocalIngestDiscoveryResult> {
+    shutdownCoordinator.assertNotDraining('local ingest inbox scan');
     assertStoragePersistentWritable(storageService, 'local ingest inbox scan');
-    const first = await this.scanInboxPass();
-    if (first.waitingPaths.length === 0) {
-      const { waitingPaths: _waitingPaths, ...result } = first;
-      return result;
-    }
-    const settings = this.settingsService.get();
-    await this.wait(settings.fileStableSeconds * 1000);
-    const second = await this.scanInboxPass(undefined, new Set(first.waitingPaths.map(filesystemPathKey)));
-    const jobs = [...first.jobs, ...second.jobs]
-      .filter((job, index, values) => values.findIndex((candidate) => candidate.id === job.id) === index);
-    return {
-      allowlist: first.allowlist,
-      discoveredCreators: first.discoveredCreators,
-      discoveredArchives: first.discoveredArchives,
-      createdJobs: first.createdJobs + second.createdJobs,
-      existingJobs: first.existingJobs + second.existingJobs,
-      waitingStable: second.waitingStable,
-      awaitingReview: first.awaitingReview + second.awaitingReview,
-      reconciledDownloadedTasks: first.reconciledDownloadedTasks + second.reconciledDownloadedTasks,
-      ignoredFiles: first.ignoredFiles,
-      jobs
-    };
+    return this.trackOperation(async () => {
+      const first = await this.scanInboxPass();
+      if (first.waitingPaths.length === 0) {
+        const { waitingPaths: _waitingPaths, ...result } = first;
+        return result;
+      }
+      const settings = this.settingsService.get();
+      await this.wait(settings.fileStableSeconds * 1000);
+      shutdownCoordinator.assertNotDraining('local ingest inbox scan');
+      const second = await this.scanInboxPass(undefined, new Set(first.waitingPaths.map(filesystemPathKey)));
+      const jobs = [...first.jobs, ...second.jobs]
+        .filter((job, index, values) => values.findIndex((candidate) => candidate.id === job.id) === index);
+      return {
+        allowlist: first.allowlist,
+        discoveredCreators: first.discoveredCreators,
+        discoveredArchives: first.discoveredArchives,
+        createdJobs: first.createdJobs + second.createdJobs,
+        existingJobs: first.existingJobs + second.existingJobs,
+        waitingStable: second.waitingStable,
+        awaitingReview: first.awaitingReview + second.awaitingReview,
+        reconciledDownloadedTasks: first.reconciledDownloadedTasks + second.reconciledDownloadedTasks,
+        ignoredFiles: first.ignoredFiles,
+        jobs
+      };
+    });
   }
 
   private mappingForJob(job: LocalIngestJobRow): MappingRow {
@@ -1868,10 +1904,12 @@ export class LocalIngestService {
 
   /** Web file preparation shares the original cross-process barrier. No claim is stolen. */
   async withWebReviewPreparation<T>(jobId: number, action: () => Promise<T>): Promise<T> {
-    return runWithAdmissionBarrier(this.database, async () => {
-      this.assertReviewIdle(this.getJobRow(jobId), false, true);
-      return action();
-    });
+    return this.activeWebReviewContext.run(true, () => this.trackOperation(() =>
+      runWithAdmissionBarrier(this.database, async () => {
+        this.assertReviewIdle(this.getJobRow(jobId), false, true);
+        return action();
+      })
+    ));
   }
 
   /** Read-only inventory of this previously extracted review job, never a new admission. */
@@ -1959,7 +1997,11 @@ export class LocalIngestService {
   }
 
   async resumeReview(input: LocalIngestReviewPlan): Promise<LocalIngestJob> {
+    if (!this.activeWebReviewContext.getStore()) {
+      shutdownCoordinator.assertNotDraining('local ingest review resume');
+    }
     assertStoragePersistentWritable(storageService, 'local ingest review resume');
+    return this.trackOperation(async () => {
     const plan = reviewPlanSchema.parse(input);
     if (!plan.confirmed) throw new LocalIngestFailure('REVIEW_RECOVERY_CONFIRMATION', 'Recovery requires this exact confirmed plan', true);
     const jobId = plan.request.jobId, hash = reviewPlanHash(plan);
@@ -1991,6 +2033,7 @@ export class LocalIngestService {
       });
       if (result.ownership !== 'acquired') throw new LocalIngestFailure('REVIEW_RECOVERY_ACTIVE', 'Recovery did not acquire this job', true);
       return result.job;
+    });
     });
   }
 
@@ -2358,6 +2401,7 @@ export class LocalIngestService {
   }
 
   async retainOriginals(input: LocalIngestManualPlacementInput): Promise<LocalIngestJob> {
+    shutdownCoordinator.assertNotDraining('local ingest retain originals');
     assertStoragePersistentWritable(storageService, 'local ingest retain originals');
     const fail = (detail: string): never => { throw new LocalIngestFailure('RETAINED_ORIGINALS_INVALID', detail, true); };
     if (![input.jobId, input.expectedCreatorId, input.expectedSourceWorkId, input.expectedDownloadTaskId]
@@ -2467,6 +2511,7 @@ export class LocalIngestService {
   }
 
   async adoptManualPlacement(input: LocalIngestManualPlacementInput): Promise<LocalIngestJob> {
+    shutdownCoordinator.assertNotDraining('local ingest manual placement');
     assertStoragePersistentWritable(storageService, 'local ingest manual placement');
     if (!Number.isSafeInteger(input.jobId) || input.jobId <= 0) {
       throw new LocalIngestFailure('MANUAL_PLACEMENT_SCOPE_INVALID', 'A positive jobId is required', true);
@@ -2978,8 +3023,9 @@ export class LocalIngestService {
   }
 
   async runJob(id: number): Promise<LocalIngestJob> {
+    shutdownCoordinator.assertNotDraining('local ingest job execution');
     assertStoragePersistentWritable(storageService, 'local ingest job execution');
-    return (await this.runJobWithOutcome(id)).job;
+    return this.trackOperation(async () => (await this.runJobWithOutcome(id)).job);
   }
 
   private async runJobWithOutcome(
@@ -3211,14 +3257,17 @@ export class LocalIngestService {
   }
 
   async retryCleanup(id: number): Promise<LocalIngestJob> {
+    shutdownCoordinator.assertNotDraining('local ingest cleanup');
     assertStoragePersistentWritable(storageService, 'local ingest cleanup');
-    const job = this.getJobRow(id);
-    if (job.status !== 'ingested') throw new Error('Cleanup is only available after ingest has been confirmed');
-    if (manualPlacementSummary(safeJsonParse(job.summary_json))?.retainOriginals === true) {
-      throw new Error('Original retention was explicitly requested for this job; cleanup is disabled');
-    }
-    if (job.cleanup_status === 'recycled') return this.getJob(id);
-    return this.runWithClaim(id, () => this.withPerformance(id, 'cleanup', () => this.retryCleanupClaimed(id)));
+    return this.trackOperation(async () => {
+      const job = this.getJobRow(id);
+      if (job.status !== 'ingested') throw new Error('Cleanup is only available after ingest has been confirmed');
+      if (manualPlacementSummary(safeJsonParse(job.summary_json))?.retainOriginals === true) {
+        throw new Error('Original retention was explicitly requested for this job; cleanup is disabled');
+      }
+      if (job.cleanup_status === 'recycled') return this.getJob(id);
+      return this.runWithClaim(id, () => this.withPerformance(id, 'cleanup', () => this.retryCleanupClaimed(id)));
+    });
   }
 
   private async retryCleanupClaimed(id: number): Promise<LocalIngestJob> {
@@ -3337,7 +3386,9 @@ export class LocalIngestService {
     options: { allowlist?: string[]; jobIds?: number[]; creatorIds?: number[] } = {},
     callbacks: LocalIngestBatchCallbacks = {}
   ): Promise<LocalIngestBatchResult> {
+    shutdownCoordinator.assertNotDraining('local ingest batch execution');
     assertStoragePersistentWritable(storageService, 'local ingest batch execution');
+    return this.trackOperation(async () => {
     if (options.jobIds && options.creatorIds) {
       throw new Error('Choose either jobIds or creatorIds for one explicit batch scope, not both');
     }
@@ -3380,6 +3431,9 @@ export class LocalIngestService {
     });
     notify(null);
     for (const row of selected) {
+      if (shutdownCoordinator.isDraining()) {
+        break;
+      }
       notify(mapJob(row));
       const execution = await this.runJobWithOutcome(row.id);
       const result = execution.job;
@@ -3425,6 +3479,7 @@ export class LocalIngestService {
       unchanged,
       items
     };
+    });
   }
 }
 

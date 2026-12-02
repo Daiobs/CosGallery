@@ -20,13 +20,22 @@ import { createServer } from "node:http";
 
 import { appConfig } from "./config/env.js";
 import { createApp } from "./app.js";
+import { databaseManager } from "./db/database.js";
 import { collectionRepository } from "./db/repositories.js";
+import { registerLocalAdmissionWebDrainHook } from "./routes/local-admission-web-routes.js";
 import { log } from "./services/log-service.js";
 import { localIngestService } from "./services/local-ingest-service.js";
 import { localIngestSettingsService } from "./services/local-ingest-settings-service.js";
 import { runLocalIngestStartup } from "./services/local-ingest-startup.js";
+import { LocalReviewWebService } from "./services/local-review-web-service.js";
+import { maintenanceOperationLock } from "./services/maintenance-operation-lock.js";
 import { permanentDeletionService } from "./services/permanent-deletion-service.js";
 import { scannerService } from "./services/scanner-service.js";
+import {
+  DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS,
+  SHUTDOWN_HOOK_PRIORITY,
+  shutdownCoordinator
+} from "./services/shutdown-coordinator.js";
 import { watcherService } from "./services/watcher-service.js";
 import { startResourceCatalogUpdater, stopResourceCatalogUpdater } from "./services/resource-catalog-updater.js";
 import { startAutomaticRecoveryPoints, stopAutomaticRecoveryPoints } from "./services/application-recovery-service.js";
@@ -54,6 +63,10 @@ function logServerReady(): void {
 }
 
 function startCatalogUpdates(): void {
+  if (shutdownCoordinator.isDraining()) {
+    return;
+  }
+
   try {
     startResourceCatalogUpdater();
   } catch (error: unknown) {
@@ -74,6 +87,109 @@ async function bootstrap(): Promise<void> {
     log.info(`Repaired ${repairedCollectionMemberships} saved collection memberships`);
   }
 
+  let localIngestStartupPromise: Promise<void> | null = null;
+  let hardExitTimer: ReturnType<typeof setTimeout> | null = null;
+  const drainTimeoutMs = appConfig.shutdownDrainTimeoutMs ?? DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS;
+  const hardExitGraceMs = Math.min(5_000, Math.max(500, Math.floor(drainTimeoutMs / 2)));
+
+  shutdownCoordinator.configure({ drainTimeoutMs });
+  shutdownCoordinator.setHttpServer(server);
+  shutdownCoordinator.setDatabaseCloseHook(() => {
+    databaseManager.close();
+  });
+  shutdownCoordinator.registerDrainHook("watcher", () => watcherService.stop(), {
+    priority: SHUTDOWN_HOOK_PRIORITY.STOP_TRIGGERS
+  });
+  shutdownCoordinator.registerDrainHook("automatic-recovery-points", () => stopAutomaticRecoveryPoints(), {
+    priority: SHUTDOWN_HOOK_PRIORITY.STOP_TRIGGERS
+  });
+  shutdownCoordinator.registerDrainHook("resource-catalog-updater", () => stopResourceCatalogUpdater(), {
+    priority: SHUTDOWN_HOOK_PRIORITY.STOP_TRIGGERS
+  });
+  shutdownCoordinator.registerDrainHook(
+    "local-ingest-startup",
+    async () => {
+      await localIngestStartupPromise;
+    },
+    { priority: SHUTDOWN_HOOK_PRIORITY.DRAIN_WORK }
+  );
+  registerLocalAdmissionWebDrainHook();
+  shutdownCoordinator.registerDrainHook("local-review-web", () => LocalReviewWebService.waitForIdle(), {
+    priority: SHUTDOWN_HOOK_PRIORITY.DRAIN_WORK
+  });
+  shutdownCoordinator.registerDrainHook("local-ingest", () => localIngestService.waitForIdle(), {
+    priority: SHUTDOWN_HOOK_PRIORITY.DRAIN_WORK
+  });
+  shutdownCoordinator.registerDrainHook(
+    "maintenance-operation-lock",
+    () => maintenanceOperationLock.runExclusive(async () => {}),
+    { priority: SHUTDOWN_HOOK_PRIORITY.MAINTENANCE_LOCK }
+  );
+
+  const unbindSignals = () => {
+    process.off("SIGINT", onSigint);
+    process.off("SIGTERM", onSigterm);
+  };
+
+  const triggerShutdown = (signal: string) => {
+    if (!shutdownCoordinator.isDraining()) {
+      log.info(`Received ${signal}, initiating graceful shutdown`);
+      const fallbackDelayMs = drainTimeoutMs + hardExitGraceMs;
+      hardExitTimer = setTimeout(() => {
+        log.error(`Shutdown hard fallback reached after ${fallbackDelayMs}ms; forcing process exit`);
+        const code = typeof process.exitCode === "number" && process.exitCode !== 0 ? process.exitCode : 1;
+        process.exit(code);
+      }, fallbackDelayMs);
+      hardExitTimer.unref();
+    }
+
+    void shutdownCoordinator
+      .shutdown(signal, { drainTimeoutMs })
+      .then((result) => {
+        if (result.timedOut || result.failedHooks.length > 0) {
+          log.error("Graceful shutdown completed with issues", {
+            reason: result.reason,
+            timedOut: result.timedOut,
+            completedHooks: result.completedHooks,
+            failedHooks: result.failedHooks,
+            elapsedMs: result.elapsedMs,
+            exitCode: result.exitCode
+          });
+        } else {
+          log.info("Graceful shutdown completed cleanly", {
+            reason: result.reason,
+            completedHooks: result.completedHooks,
+            elapsedMs: result.elapsedMs
+          });
+        }
+        if (result.exitCode !== 0 || process.exitCode === undefined) {
+          process.exitCode = result.exitCode;
+        }
+      })
+      .catch((error: unknown) => {
+        log.error("Unexpected error during graceful shutdown", error);
+        process.exitCode = 1;
+      })
+      .finally(() => {
+        unbindSignals();
+        if (hardExitTimer) {
+          clearTimeout(hardExitTimer);
+        }
+        hardExitTimer = setTimeout(() => {
+          log.error(`Event loop remained active ${hardExitGraceMs}ms after shutdown; forcing process exit`);
+          const code = typeof process.exitCode === "number" && process.exitCode !== 0 ? process.exitCode : 1;
+          process.exit(code);
+        }, hardExitGraceMs);
+        hardExitTimer.unref();
+      });
+  };
+
+  const onSigint = () => triggerShutdown("SIGINT");
+  const onSigterm = () => triggerShutdown("SIGTERM");
+
+  process.on("SIGINT", onSigint);
+  process.on("SIGTERM", onSigterm);
+
   server.on("error", (error: NodeJS.ErrnoException) => {
     if (error.code === "EADDRINUSE") {
       log.error(
@@ -84,6 +200,12 @@ async function bootstrap(): Promise<void> {
       log.error("HTTP server failed to start", error.message);
     }
 
+    unbindSignals();
+    if (hardExitTimer) {
+      clearTimeout(hardExitTimer);
+      hardExitTimer = null;
+    }
+    databaseManager.close();
     process.exitCode = 1;
   });
 
@@ -93,6 +215,10 @@ async function bootstrap(): Promise<void> {
   const startupAction = scannerService.handleStartup("startup");
 
   server.listen(appConfig.port, appConfig.host, () => {
+    if (shutdownCoordinator.isDraining()) {
+      return;
+    }
+
     logServerReady();
     startAutomaticRecoveryPoints();
     if (startupAction === "blocked") {
@@ -107,36 +233,27 @@ async function bootstrap(): Promise<void> {
       );
     }
 
-    void runLocalIngestStartup({
-      scanEnabled: appConfig.localIngestStartupScan,
-      recoverInterruptedJobs: () => localIngestService.recoverInterruptedJobs(),
-      getAllowlist: () => localIngestSettingsService.get().allowlist,
-      scanInbox: () => localIngestService.scanInbox(),
-      logInfo: (message) => log.info(message)
-    }).catch((error: unknown) => {
-      log.info("Local ingest startup recovery or compensation scan could not complete", error instanceof Error ? error.message : String(error));
-    }).finally(() => {
-      // Preserve local recovery's existing failure behavior while keeping its
-      // startup writes ahead of catalog publication. HTTP need not await scans.
-      startCatalogUpdates();
+    localIngestStartupPromise = new Promise<void>((resolve) => {
+      void runLocalIngestStartup({
+        scanEnabled: appConfig.localIngestStartupScan,
+        recoverInterruptedJobs: () => localIngestService.recoverInterruptedJobs(),
+        getAllowlist: () => localIngestSettingsService.get().allowlist,
+        scanInbox: () => localIngestService.scanInbox(),
+        logInfo: (message) => log.info(message)
+      }).catch((error: unknown) => {
+        log.info("Local ingest startup recovery or compensation scan could not complete", error instanceof Error ? error.message : String(error));
+      }).finally(() => {
+        // Preserve local recovery's existing failure behavior while keeping its
+        // startup writes ahead of catalog publication. HTTP need not await scans.
+        startCatalogUpdates();
+        resolve();
+      });
     });
   });
-
-  async function shutdown(signal: string): Promise<void> {
-    log.info(`Received ${signal}, shutting down`);
-    const httpClosed = new Promise<void>(resolve => server.close(() => resolve()));
-    await stopAutomaticRecoveryPoints();
-    await stopResourceCatalogUpdater();
-    await watcherService.stop();
-    await httpClosed;
-    process.exit(0);
-  }
-
-  process.on("SIGINT", () => void shutdown("SIGINT"));
-  process.on("SIGTERM", () => void shutdown("SIGTERM"));
 }
 
 void bootstrap().catch((error: unknown) => {
   log.error("Server startup failed", error);
+  databaseManager.close();
   process.exitCode = 1;
 });

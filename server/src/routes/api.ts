@@ -72,8 +72,31 @@ import { watcherService } from '../services/watcher-service.js';
 import { serveDerivativeForImage } from './lazy-derivatives.js';
 import { logRequestFailure, sendUnexpectedError } from '../middleware/http-errors.js';
 import { buildInfo } from '../build-info.js';
+import {
+  SERVICE_SHUTTING_DOWN_CODE,
+  SERVICE_SHUTTING_DOWN_MESSAGE,
+  shutdownCoordinator
+} from '../services/shutdown-coordinator.js';
 
 const router = express.Router();
+router.use((request, response, next) => {
+  const method = request.method.toUpperCase();
+  if (
+    shutdownCoordinator.isDraining() &&
+    method !== 'GET' &&
+    method !== 'HEAD' &&
+    method !== 'OPTIONS'
+  ) {
+    response.status(503).json({
+      ok: false,
+      code: SERVICE_SHUTTING_DOWN_CODE,
+      message: SERVICE_SHUTTING_DOWN_MESSAGE
+    });
+    return;
+  }
+
+  next();
+});
 router.use(createMediaTrashRouter());
 
 function managedResponse(response: express.Response, action: () => unknown, status = 200) {
@@ -703,7 +726,7 @@ router.get('/health', (_request, response) => {
 
   const identityBlocking = isBlockingLibraryIdentityState(libraryIdentityState);
   const libraryAvailable = baseLibraryAvailable && !identityBlocking;
-  const draining = false;
+  const draining = shutdownCoordinator.isDraining();
   const libraryReadable = libraryAvailable && persistenceMode !== 'blocked' && authState !== 'corrupt';
   const libraryMutationsAllowed = databaseWritable && libraryAvailable && authState !== 'corrupt' && !draining;
   const readiness = draining

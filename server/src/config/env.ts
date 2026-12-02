@@ -48,6 +48,7 @@ const envSchema = z.object({
   GALLERY_EXCLUDED_FOLDERS: z.string().optional(),
   IMAGE_DETAIL_SOURCE: z.enum(['preview', 'original']).default('preview'),
   DERIVATIVE_MODE: z.enum(['eager', 'lazy']).default('eager'),
+  SHUTDOWN_DRAIN_TIMEOUT_MS: z.coerce.number().int().min(100).max(300_000).default(30_000),
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development')
 });
 
@@ -242,5 +243,6 @@ export const appConfig = {
   geodataPath: path.join(geodataDir, 'geonames-cities500.sqlite'),
   geodataMetadataPath: path.join(geodataDir, 'geonames-cities500.meta.json'),
   imageDetailSource: parsed.IMAGE_DETAIL_SOURCE,
-  derivativeMode: parsed.DERIVATIVE_MODE
+  derivativeMode: parsed.DERIVATIVE_MODE,
+  shutdownDrainTimeoutMs: parsed.SHUTDOWN_DRAIN_TIMEOUT_MS
 };

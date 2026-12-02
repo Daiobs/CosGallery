@@ -17,6 +17,7 @@ import { reviewPlanHash, type LocalIngestReviewPlan } from './local-ingest-revie
 import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js';
 import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
 import { storageService } from './storage-service.js';
+import { shutdownCoordinator } from './shutdown-coordinator.js';
 
 /** Explicit review guards are conflicts; unexpected I/O/programming errors are not. */
 export class LocalReviewError extends Error {}
@@ -56,6 +57,11 @@ type Row = { id: string; creator_id: number; target_key: string; target_json: st
 type ActionRow = { relative_path: string; source_path: string; quarantine_path: string;
   fingerprint_json: string; state: 'intent' | 'moved' };
 const active = new Map<string, Promise<void>>();
+export async function waitForLocalReviewWebIdle(): Promise<void> {
+  while (active.size > 0) {
+    await Promise.allSettled([...active.values()]);
+  }
+}
 const reviewRulesVersion = 2;
 const encoded = (value: unknown) => JSON.stringify(value);
 const same = (left: unknown, right: unknown) => encoded(left) === encoded(right);
@@ -163,6 +169,7 @@ export class LocalReviewWebService {
   }
 
   create(input: unknown) {
+    shutdownCoordinator.assertNotDraining('local review session creation');
     assertStoragePersistentWritable(storageService, 'local review session creation');
     const request = z.object({ creatorId: id, target: localReviewTargetSchema, requestKey: key }).strict().parse(input);
     const previous = this.db.prepare('SELECT id,creator_id,target_key FROM local_review_web_sessions WHERE request_key=?').get(request.requestKey) as { id: string; creator_id: number; target_key: string } | undefined;
@@ -209,6 +216,7 @@ export class LocalReviewWebService {
 
   /** Only an explicit refresh may replace unconfirmed preview evidence. */
   refresh(sessionId: string, requestKey: string) {
+    shutdownCoordinator.assertNotDraining('local review session refresh');
     assertStoragePersistentWritable(storageService, 'local review session refresh');
     key.parse(requestKey); const row = this.row(sessionId);
     if (row.choices_json || row.recovery_json || this.db.prepare('SELECT 1 FROM local_review_web_file_actions WHERE session_id=? LIMIT 1').get(sessionId))
@@ -247,6 +255,14 @@ export class LocalReviewWebService {
 
   /** Test/maintenance wait only. HTTP never awaits the long operation. */
   async wait(sessionId: string) { await active.get(sessionId); return this.get(sessionId); }
+
+  static waitForIdle(): Promise<void> {
+    return waitForLocalReviewWebIdle();
+  }
+
+  waitForIdle(): Promise<void> {
+    return waitForLocalReviewWebIdle();
+  }
 
   private async classify(root: string, relativePath: string, size: number, stage3: boolean): Promise<LocalReviewFile> {
     const extension = path.extname(relativePath).toLowerCase();
@@ -314,6 +330,7 @@ export class LocalReviewWebService {
   }
 
   execute(sessionId: string, input: unknown) {
+    shutdownCoordinator.assertNotDraining('local review execution');
     assertStoragePersistentWritable(storageService, 'local review execution');
     const confirmation = localReviewExecuteSchema.parse(input), row = this.row(sessionId);
     if (row.choices_json) {
@@ -345,6 +362,7 @@ export class LocalReviewWebService {
   }
 
   retry(sessionId: string, requestKey: string) {
+    shutdownCoordinator.assertNotDraining('local review retry');
     assertStoragePersistentWritable(storageService, 'local review retry');
     key.parse(requestKey); const row = this.row(sessionId);
     if (['running', 'submitted', 'preparing', 'completed'].includes(row.status)) return this.get(sessionId);
