@@ -77,10 +77,7 @@
               spellcheck="false"
               @focus="activateSearch"
               @click="activateSearch"
-              @keydown.down="handleArrowDown"
-              @keydown.up="handleArrowUp"
-              @keydown.enter.prevent="handleEnter"
-              @keydown.esc.prevent.stop="handleEscape"
+              @keydown="handleInputKeydown"
             />
             <button
               v-if="searchQuery.length > 0"
@@ -450,6 +447,7 @@ const activeSearchTab = ref<SearchTab>(
 );
 
 let searchDebounceTimer: number | null = null;
+let suppressRecentOnNextEmpty = false;
 
 const likedCountByFolder = computed(() =>
   buildLikedCountByFolder(likesStore.items)
@@ -572,6 +570,12 @@ watch(
       exploreStore.resetSearch();
       activeSearchTab.value = 'media';
 
+      if (suppressRecentOnNextEmpty) {
+        suppressRecentOnNextEmpty = false;
+        dismissRecentPopover();
+        return;
+      }
+
       if (previousValue.length > 0) {
         isSearchActive.value = recentSearchQueries.value.length > 0;
       }
@@ -579,6 +583,7 @@ watch(
       return;
     }
 
+    suppressRecentOnNextEmpty = false;
     isSearchActive.value = true;
 
     if (tab !== 'media') {
@@ -695,6 +700,34 @@ function handleEnter() {
   commitSearch();
 }
 
+function isEscapeKey(event: KeyboardEvent): boolean {
+  return event.key === 'Escape' || event.key === 'Esc' || event.code === 'Escape';
+}
+
+function handleInputKeydown(event: KeyboardEvent) {
+  if (event.key === 'ArrowDown' || event.key === 'Down') {
+    handleArrowDown(event);
+    return;
+  }
+
+  if (event.key === 'ArrowUp' || event.key === 'Up') {
+    handleArrowUp(event);
+    return;
+  }
+
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    handleEnter();
+    return;
+  }
+
+  if (isEscapeKey(event)) {
+    event.preventDefault();
+    event.stopPropagation();
+    void handleEscape();
+  }
+}
+
 async function applyRecentSearch(query: string) {
   activeRecentIndex.value = -1;
   commitSearch(query);
@@ -732,6 +765,10 @@ async function closeSearch() {
   if (searchDebounceTimer !== null) {
     window.clearTimeout(searchDebounceTimer);
     searchDebounceTimer = null;
+  }
+
+  if (trimmedSearchQuery.value.length > 0) {
+    suppressRecentOnNextEmpty = true;
   }
 
   searchQuery.value = '';
@@ -835,7 +872,7 @@ async function retrySearch() {
 }
 
 function handleWindowKeydown(event: KeyboardEvent) {
-  if (event.key !== 'Escape') {
+  if (!isEscapeKey(event)) {
     return;
   }
 

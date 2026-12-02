@@ -442,11 +442,12 @@ describe('explore search popover (Plan A) and canonical folder search', () => {
       expect(wrapper.find(`button[aria-label="${i18n.global.t('explore.back')}"]`).exists()).toBe(true);
       expect(wrapper.get('[data-test="results"]').text()).toBe('99');
 
-      // Escape while hasActiveQuery runs closeSearch() and restores discovery wall
+      // Escape while hasActiveQuery runs closeSearch(), restores discovery wall, and keeps popover closed
       await input.trigger('keydown', { key: 'Escape' });
       await flushPromises();
       expect((input.element as HTMLInputElement).value).toBe('');
       expect(wrapper.get('[data-test="results"]').text()).toBe('30,20,10');
+      expect(wrapper.find('[data-test="recent-searches-popover"]').exists()).toBe(false);
     } finally {
       wrapper.unmount();
     }
