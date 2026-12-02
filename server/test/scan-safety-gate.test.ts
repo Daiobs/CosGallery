@@ -935,4 +935,145 @@ describe.sequential('W1-S1A read-only storage probe, root identity preflight & d
       }
     });
   });
+
+  describe('7. Review-hardening regressions (1-work recovery preflight, 585k covering index, rebuild/health/thumbnail guards)', () => {
+    it('blocks 2PC recovery_pending completion on a 1-work library when disk is empty or swapped to a foreign CosGallery disk', async () => {
+      const env = await setupIsolatedEnv('one-work-recovery-preflight');
+      try {
+        await createMediaFile(env.galleryRoot, 'SoloCreator/Work01/01.jpg', 'solo');
+        expect((await env.scannerService.scanAll('initial'))?.status).toBe('completed');
+
+        // Simulate a 1-work library where the sole work was removed and folders/posts have 0 remaining active rows,
+        // leaving a committed removal_operation whose payload_json references SoloCreator/Work01.
+        env.databaseManager.connection.exec(
+          'UPDATE folders SET avatar_image_id = NULL; DELETE FROM post_items; DELETE FROM posts; DELETE FROM images; DELETE FROM folders;'
+        );
+        const opId = '11111111-2222-4333-8444-555555555555';
+        const nowIso = new Date().toISOString();
+        env.databaseManager.connection
+          .prepare(
+            `INSERT INTO removal_operations (operation_id, kind, target_id, mode, state, payload_json, created_at, updated_at)
+             VALUES (?, 'work', 1, 'permanent', 'committed', ?, ?, ?)`
+          )
+          .run(
+            opId,
+            JSON.stringify({
+              snapshot: {
+                files: [{ root: 'gallery', relativePath: 'SoloCreator/Work01/01.jpg' }]
+              },
+              mediaCleanupReceipt: {
+                relativePath: 'SoloCreator/Work01',
+                cleanedAt: nowIso
+              }
+            }),
+            nowIso,
+            nowIso
+          );
+
+        // Case A: Empty disk -> MUST NOT treat as 'uninitialized'; MUST block as 'empty_mismatch'!
+        await fs.rm(path.join(env.galleryRoot, 'SoloCreator'), { recursive: true, force: true });
+        const emptyPreflight = env.libraryIdentityService.preflight();
+        expect(emptyPreflight.state).toBe('empty_mismatch');
+        expect(emptyPreflight.blocking).toBe(true);
+        expect(emptyPreflight.pendingRemovalOperations).toBe(1);
+        expect(emptyPreflight.indexedTopLevelCount).toBeGreaterThanOrEqual(1);
+
+        await env.permanentDeletionService.recoverPendingDeletions();
+        const stateAfterEmpty = env.databaseManager.connection
+          .prepare('SELECT state FROM removal_operations WHERE operation_id = ?')
+          .get(opId) as { state: string };
+        expect(stateAfterEmpty.state).toBe('committed');
+
+        // Case B: Foreign CosGallery disk that even contains .foldergram-delete-quarantine/journals/ -> MUST block as 'identity_mismatch'!
+        await createMediaFile(env.galleryRoot, 'ForeignCreator/OtherWork/01.jpg', 'foreign');
+        await fs.mkdir(path.join(env.galleryRoot, '.foldergram-delete-quarantine', 'journals'), { recursive: true });
+        const foreignPreflight = env.libraryIdentityService.preflight();
+        expect(foreignPreflight.state).toBe('identity_mismatch');
+        expect(foreignPreflight.blocking).toBe(true);
+
+        await env.permanentDeletionService.recoverPendingDeletions();
+        const stateAfterForeign = env.databaseManager.connection
+          .prepare('SELECT state FROM removal_operations WHERE operation_id = ?')
+          .get(opId) as { state: string };
+        expect(stateAfterForeign.state).toBe('committed');
+      } finally {
+        env.cleanup();
+      }
+    });
+
+    it('uses covering index idx_images_move_signature in computeIndexGeneration and skips images table for posted creators in baseline', async () => {
+      const env = await setupIsolatedEnv('scale-query-plan');
+      try {
+        await createMediaFile(env.galleryRoot, 'CreatorScale/Work01/01.jpg', 'scale-1');
+        await createMediaFile(env.galleryRoot, 'CreatorScale/Work01/02.jpg', 'scale-2');
+        expect((await env.scannerService.scanAll('initial'))?.status).toBe('completed');
+
+        const planRows = env.databaseManager.connection
+          .prepare(
+            'EXPLAIN QUERY PLAN SELECT COALESCE(SUM(file_size), 0) FROM images INDEXED BY idx_images_move_signature WHERE is_deleted = 0 AND is_trashed = 0'
+          )
+          .all() as Array<{ detail: string }>;
+        expect(planRows.some((row) => /USING COVERING INDEX idx_images_move_signature/i.test(row.detail))).toBe(true);
+
+        const { captureScanCoverageBaseline, computeIndexGeneration } = await import('../src/services/scan-safety-gate.js');
+        const gen = computeIndexGeneration(env.databaseManager.connection);
+        expect(gen).toMatch(/^[a-f0-9]{64}$/);
+
+        const baseline = captureScanCoverageBaseline(env.databaseManager.connection, {
+          excludedRules: [],
+          scopedCreatorNames: null
+        });
+        expect(baseline.indexedActiveCreators).toBe(1);
+        expect(baseline.indexedActiveWorks).toBe(1);
+        const creatorRecord = [...baseline.creators.values()][0]!;
+        expect(creatorRecord.activeWorkPaths.has('CreatorScale/Work01')).toBe(true);
+        // CosGallery creators with active posts skip scanning the images table completely!
+        expect(creatorRecord.activeImagePaths.size).toBe(0);
+      } finally {
+        env.cleanup();
+      }
+    });
+
+    it('refuses rebuildLibraryIndex on empty mount, reports unverified in /health for cache-only failure, and blocks /admin/rebuild-thumbnails on empty mount', async () => {
+      const env = await setupIsolatedEnv('rebuild-and-health-guards');
+      try {
+        await createMediaFile(env.galleryRoot, 'KeepCreator/Work01/01.jpg', 'keep');
+        expect((await env.scannerService.scanAll('initial'))?.status).toBe('completed');
+
+        const app = env.createApp();
+        const headers = { host: 'localhost:4141', 'x-foldergram-intent': '1' };
+
+        // L1: Cache-only failure (replace thumbnailsDir with a regular file) while galleryRoot is healthy ->
+        // /api/health MUST report libraryIdentityState: 'unverified', NOT 'missing_root'!
+        const thumbBackup = path.join(env.root, 'thumbs-backup');
+        await fs.rename(env.thumbnailsDir, thumbBackup);
+        await fs.writeFile(env.thumbnailsDir, 'not-a-directory');
+        env.storageService.refreshAvailability();
+        try {
+          const healthCacheFail = await requestTestApp(app, 'GET', '/api/health', headers);
+          expect(healthCacheFail.status).toBe(200);
+          expect(healthCacheFail.body.storage.available).toBe(false);
+          expect(healthCacheFail.body.storage.libraryIdentityState).toBe('unverified');
+        } finally {
+          await fs.rm(env.thumbnailsDir, { force: true });
+          await fs.rename(thumbBackup, env.thumbnailsDir);
+          env.storageService.refreshAvailability();
+        }
+
+        // M2 + L2: Replace galleryRoot with empty mount ->
+        // rebuildLibraryIndex throws BEFORE wiping DB, AND POST /api/admin/rebuild-thumbnails returns 409!
+        await fs.rm(path.join(env.galleryRoot, 'KeepCreator'), { recursive: true, force: true });
+        await expect(env.scannerService.rebuildLibraryIndex('rebuild')).rejects.toThrow(/0 directories|empty/i);
+        expect(env.repos.postRepository.findBySourcePath('KeepCreator/Work01')?.is_deleted).toBe(0);
+
+        const thumbRebuildBlocked = await requestTestApp(app, 'POST', '/api/admin/rebuild-thumbnails', headers, {});
+        expect(thumbRebuildBlocked.status).toBe(409);
+        expect(thumbRebuildBlocked.body.ok).toBe(false);
+        expect(thumbRebuildBlocked.body.code).toBe('EMPTY_LIBRARY_ROOT');
+        expect(thumbRebuildBlocked.body.safetyGuard?.blocked).toBe(true);
+      } finally {
+        env.cleanup();
+      }
+    });
+  });
 });

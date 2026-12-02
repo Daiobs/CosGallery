@@ -125,9 +125,13 @@ function listRemovedRelativePaths(database: DatabaseSync): string[] {
   return rows.map((row) => foldPathKey(row.relative_path)).filter(Boolean);
 }
 
-function listPendingRemovalRelativePaths(database: DatabaseSync): { count: number; paths: Set<string> } {
+function listPendingRemovalMetadata(database: DatabaseSync): {
+  count: number;
+  workPaths: Set<string>;
+  topLevelNames: Map<string, string>;
+} {
   if (!tableExists(database, 'removal_operations')) {
-    return { count: 0, paths: new Set() };
+    return { count: 0, workPaths: new Set(), topLevelNames: new Map() };
   }
   const rows = database
     .prepare(
@@ -139,7 +143,8 @@ function listPendingRemovalRelativePaths(database: DatabaseSync): { count: numbe
     )
     .all() as Array<{ payload_json: string }>;
 
-  const paths = new Set<string>();
+  const workPaths = new Set<string>();
+  const topLevelNames = new Map<string, string>();
   for (const row of rows) {
     try {
       const payload = JSON.parse(row.payload_json) as {
@@ -147,12 +152,15 @@ function listPendingRemovalRelativePaths(database: DatabaseSync): { count: numbe
       };
       for (const file of payload.snapshot?.files ?? []) {
         if (file.root !== 'gallery' || typeof file.relativePath !== 'string') continue;
-        const normalized = foldPathKey(file.relativePath);
+        const normalized = normalizePath(file.relativePath);
         const segments = normalized.split('/').filter(Boolean);
+        if (segments.length >= 1) {
+          topLevelNames.set(foldPathKey(segments[0]!), segments[0]!);
+        }
         if (segments.length >= 2) {
-          paths.add(`${segments[0]}/${segments[1]}`);
+          workPaths.add(foldPathKey(`${segments[0]}/${segments[1]}`));
         } else if (segments.length === 1) {
-          paths.add(segments[0]!);
+          workPaths.add(foldPathKey(segments[0]!));
         }
       }
     } catch {
@@ -160,7 +168,23 @@ function listPendingRemovalRelativePaths(database: DatabaseSync): { count: numbe
     }
   }
 
-  return { count: rows.length, paths };
+  return { count: rows.length, workPaths, topLevelNames };
+}
+
+function listCatalogLocalCreatorTopLevelNames(database: DatabaseSync): Map<string, string> {
+  const names = new Map<string, string>();
+  if (!tableExists(database, 'archive_catalog_local_creator_folders')) {
+    return names;
+  }
+  const rows = database
+    .prepare('SELECT folder_name FROM archive_catalog_local_creator_folders WHERE is_active = 1')
+    .all() as Array<{ folder_name: string }>;
+  for (const row of rows) {
+    const normalized = normalizePath(row.folder_name);
+    const top = normalized.split('/')[0];
+    if (top) names.set(foldPathKey(top), top);
+  }
+  return names;
 }
 
 function isPathCoveredByRemovedList(relativePath: string, removedPaths: string[]): boolean {
@@ -285,6 +309,22 @@ class LibraryIdentityService {
       }
     }
 
+    // Wrap all SQLite queries so transient SQLITE_BUSY/corrupt errors degrade cleanly to
+    // 'unverified' instead of crashing unauthenticated /api/health with HTTP 500.
+    try {
+      return this.evaluateWithDatabase(database, resolvedRoot, rootRealPath, rootEntries, baseResult);
+    } catch {
+      return baseResult;
+    }
+  }
+
+  private evaluateWithDatabase(
+    database: DatabaseSync,
+    resolvedRoot: string,
+    rootRealPath: string,
+    rootEntries: fs.Dirent[],
+    baseResult: LibraryIdentityPreflightResult
+  ): LibraryIdentityPreflightResult {
     if (!tableExists(database, 'folders')) {
       return baseResult;
     }
@@ -294,7 +334,7 @@ class LibraryIdentityService {
       customRules: parseExcludedFolderRulesFromSetting(readAppSetting(database, EXCLUDED_FOLDERS_SETTING_KEY))
     });
     const removedPaths = listRemovedRelativePaths(database);
-    const pendingRemovals = listPendingRemovalRelativePaths(database);
+    const pendingRemovals = listPendingRemovalMetadata(database);
     baseResult.pendingRemovalOperations = pendingRemovals.count;
 
     const actualTopLevelDirs = new Map<string, string>();
@@ -318,33 +358,37 @@ class LibraryIdentityService {
     }
     baseResult.actualTopLevelDirNames = [...actualTopLevelDirs.values()].sort((a, b) => a.localeCompare(b));
 
-    // 3. Query all indexed top-level anchors & active indexed folders.
-    const allFolderRows = database
-      .prepare('SELECT id, folder_path, role FROM folders ORDER BY folder_path ASC')
-      .all() as Array<{ id: number; folder_path: string; role: string }>;
-    const allKnownTopLevelKeys = new Set<string>();
-    for (const row of allFolderRows) {
-      const normalized = normalizePath(row.folder_path);
-      const top = normalized.split('/')[0];
-      if (top) allKnownTopLevelKeys.add(foldPathKey(top));
-    }
-
-    const activeFolderRows = database
+    // 3. Single combined query for all folders + active flag (collapses two full scans into one).
+    const folderRows = database
       .prepare(
-        `SELECT f.id, f.folder_path, f.role
+        `SELECT
+           f.folder_path,
+           CASE
+             WHEN EXISTS (SELECT 1 FROM images AS i WHERE i.folder_id = f.id AND i.is_deleted = 0)
+               OR EXISTS (SELECT 1 FROM posts AS p WHERE p.folder_id = f.id AND p.is_deleted = 0)
+             THEN 1 ELSE 0
+           END AS is_active
          FROM folders AS f
-         WHERE EXISTS (SELECT 1 FROM images AS i WHERE i.folder_id = f.id AND i.is_deleted = 0)
-            OR EXISTS (SELECT 1 FROM posts AS p WHERE p.folder_id = f.id AND p.is_deleted = 0)
          ORDER BY f.folder_path ASC`
       )
-      .all() as Array<{ id: number; folder_path: string; role: string }>;
+      .all() as Array<{ folder_path: string; is_active: number }>;
 
+    const allKnownTopLevelKeys = new Map<string, string>();
     const indexedTopLevelNames = new Map<string, string>();
     const activeSubFoldersByTopLevel = new Map<string, string[]>();
 
-    for (const row of activeFolderRows) {
+    for (const row of folderRows) {
       const normalized = normalizePath(row.folder_path);
       if (!normalized) continue;
+      const segments = normalized.split('/').filter(Boolean);
+      const top = segments[0];
+      if (!top) continue;
+      const topKey = foldPathKey(top);
+      if (!allKnownTopLevelKeys.has(topKey)) {
+        allKnownTopLevelKeys.set(topKey, top);
+      }
+
+      if (row.is_active !== 1) continue;
       if (
         isHiddenPath(normalized)
         || matchesRelativeRoot(normalized, appConfig.managedGalleryRelativeIgnores)
@@ -353,21 +397,15 @@ class LibraryIdentityService {
       ) {
         continue;
       }
-      const segments = normalized.split('/').filter(Boolean);
-      const top = segments[0];
-      if (!top) continue;
-      const topKey = foldPathKey(top);
       if (!indexedTopLevelNames.has(topKey)) {
         indexedTopLevelNames.set(topKey, top);
       }
-      if (segments.length >= 2 && !pendingRemovals.paths.has(foldPathKey(normalized))) {
+      if (segments.length >= 2 && !pendingRemovals.workPaths.has(foldPathKey(normalized))) {
         const list = activeSubFoldersByTopLevel.get(topKey) ?? [];
         list.push(normalized);
         activeSubFoldersByTopLevel.set(topKey, list);
       }
     }
-
-    baseResult.indexedTopLevelCount = indexedTopLevelNames.size;
 
     // 4. Relocation / rebuild-required gate.
     const rebuildRequired = readAppSetting(database, LIBRARY_REBUILD_REQUIRED_SETTING_KEY) === '1';
@@ -379,6 +417,7 @@ class LibraryIdentityService {
     const hasExistingLibraryEvidence = indexedTopLevelNames.size > 0 || pendingRemovals.count > 0;
 
     if (rebuildRequired || (hasConfiguredRootChange && hasExistingLibraryEvidence)) {
+      baseResult.indexedTopLevelCount = indexedTopLevelNames.size;
       return {
         ...baseResult,
         state: 'relocation_required',
@@ -389,17 +428,60 @@ class LibraryIdentityService {
       };
     }
 
-    // 5. Fresh / uninitialized index (no active indexed folders yet).
+    // 5. Handle zero active folders:
+    //    - If pending 2PC removal operations exist (e.g., 1-work library right after commit),
+    //      NEVER classify as 'uninitialized'; derive top-level anchors from pending removal
+    //      manifests / known folders / active catalog folders and fail closed on empty/wrong disk!
     if (indexedTopLevelNames.size === 0) {
-      return {
-        ...baseResult,
-        state: 'uninitialized',
-        blocking: false,
-        anchorFingerprint: createHash('sha256')
-          .update(JSON.stringify({ rootRealPath: foldPathKey(rootRealPath), state: 'uninitialized' }))
-          .digest('hex')
-      };
+      if (pendingRemovals.count === 0) {
+        return {
+          ...baseResult,
+          state: 'uninitialized',
+          blocking: false,
+          anchorFingerprint: createHash('sha256')
+            .update(JSON.stringify({ rootRealPath: foldPathKey(rootRealPath), state: 'uninitialized' }))
+            .digest('hex')
+        };
+      }
+
+      const fallbackAnchors = new Map<string, string>();
+      for (const [key, name] of pendingRemovals.topLevelNames.entries()) {
+        fallbackAnchors.set(key, name);
+      }
+      if (fallbackAnchors.size === 0) {
+        for (const [key, name] of allKnownTopLevelKeys.entries()) {
+          if (!isPathCoveredByRemovedList(name, removedPaths)) {
+            fallbackAnchors.set(key, name);
+          }
+        }
+      }
+      if (fallbackAnchors.size === 0) {
+        for (const [key, name] of listCatalogLocalCreatorTopLevelNames(database).entries()) {
+          fallbackAnchors.set(key, name);
+        }
+      }
+
+      if (fallbackAnchors.size === 0) {
+        // Pending removal exists but no anchor names could be derived (e.g. malformed payload) -> fail closed.
+        const isEmpty = actualTopLevelDirs.size === 0;
+        const state: LibraryIdentityState = isEmpty ? 'empty_mismatch' : 'identity_mismatch';
+        const reasonCode: LibraryIdentityReasonCode = isEmpty ? 'EMPTY_LIBRARY_ROOT' : 'LIBRARY_IDENTITY_MISMATCH';
+        return {
+          ...baseResult,
+          state,
+          blocking: true,
+          reasonCode,
+          sanitizedReason: formatSanitizedLibraryIdentityReason(state),
+          detail: 'Pending permanent deletion operation exists but gallery root anchors could not be verified.'
+        };
+      }
+
+      for (const [key, name] of fallbackAnchors.entries()) {
+        indexedTopLevelNames.set(key, name);
+      }
     }
+
+    baseResult.indexedTopLevelCount = indexedTopLevelNames.size;
 
     // 6. Content-based identity preflight against known top-level & sampled work folders.
     const matchedTopLevelKeys: string[] = [];
@@ -497,7 +579,8 @@ class LibraryIdentityService {
     if (
       sampledSubFolders.length > 0
       && matchedSubFolderCount === 0
-      && (foreignTopLevelCount > 0 || indexedTopLevelNames.size >= 2)
+      && pendingRemovals.count === 0
+      && (foreignTopLevelCount > 0 || indexedTopLevelNames.size >= 2 || sampledSubFolders.length >= 2)
     ) {
       return {
         ...baseResult,

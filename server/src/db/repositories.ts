@@ -2956,19 +2956,33 @@ export const imageRepository = {
     const result = database
       .prepare('UPDATE images SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE folder_id = ? AND is_deleted = 0')
       .run(deletedAt, deletedAt, folderId);
-    const normalizedExcluded = [...new Set(excludedSourcePaths.map((value) => normalizePath(value)).filter(Boolean))];
-    const excludeClause =
-      normalizedExcluded.length > 0
-        ? ` AND source_path NOT IN (${normalizedExcluded.map(() => '?').join(', ')})`
-        : '';
-    if (postType) {
+    const excludedSet = new Set(excludedSourcePaths.map((value) => normalizePath(value)).filter(Boolean));
+    if (excludedSet.size === 0) {
+      if (postType) {
+        database
+          .prepare('UPDATE posts SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE folder_id = ? AND post_type = ? AND is_deleted = 0')
+          .run(deletedAt, deletedAt, folderId, postType);
+      } else {
+        database
+          .prepare('UPDATE posts SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE folder_id = ? AND is_deleted = 0')
+          .run(deletedAt, deletedAt, folderId);
+      }
+      return Number(result.changes ?? 0);
+    }
+
+    const postRows = (postType
+      ? database.prepare('SELECT id, source_path FROM posts WHERE folder_id = ? AND post_type = ? AND is_deleted = 0').all(folderId, postType)
+      : database.prepare('SELECT id, source_path FROM posts WHERE folder_id = ? AND is_deleted = 0').all(folderId)
+    ) as Array<{ id: number; source_path: string }>;
+    const toSoftDeleteIds = postRows
+      .filter((row) => !excludedSet.has(normalizePath(row.source_path)))
+      .map((row) => row.id);
+    for (let i = 0; i < toSoftDeleteIds.length; i += 500) {
+      const chunk = toSoftDeleteIds.slice(i, i + 500);
+      const placeholders = chunk.map(() => '?').join(', ');
       database
-        .prepare(`UPDATE posts SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE folder_id = ? AND post_type = ? AND is_deleted = 0${excludeClause}`)
-        .run(deletedAt, deletedAt, folderId, postType, ...normalizedExcluded);
-    } else {
-      database
-        .prepare(`UPDATE posts SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE folder_id = ? AND is_deleted = 0${excludeClause}`)
-        .run(deletedAt, deletedAt, folderId, ...normalizedExcluded);
+        .prepare(`UPDATE posts SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE id IN (${placeholders}) AND is_deleted = 0`)
+        .run(deletedAt, deletedAt, ...chunk);
     }
     return Number(result.changes ?? 0);
   },
@@ -4511,11 +4525,27 @@ export const folderScanStateRepository = {
       return Number(result.changes ?? 0);
     }
 
-    const normalizedFolderPaths = activeFolderPaths.map((folderPath) => normalizePath(folderPath));
-    const placeholders = normalizedFolderPaths.map(() => '?').join(', ');
-    const statement = database.prepare(`DELETE FROM folder_scan_state WHERE folder_path NOT IN (${placeholders})`);
-    const result = statement.run(...normalizedFolderPaths);
-    return Number(result.changes ?? 0);
+    const activeSet = new Set(activeFolderPaths.map((folderPath) => normalizePath(folderPath)));
+    const existingRows = database
+      .prepare('SELECT folder_path FROM folder_scan_state')
+      .all() as Array<{ folder_path: string }>;
+    const toDelete = existingRows
+      .map((row) => row.folder_path)
+      .filter((folderPath) => !activeSet.has(normalizePath(folderPath)));
+    if (toDelete.length === 0) {
+      return 0;
+    }
+
+    let totalDeleted = 0;
+    for (let i = 0; i < toDelete.length; i += 500) {
+      const chunk = toDelete.slice(i, i + 500);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const result = database
+        .prepare(`DELETE FROM folder_scan_state WHERE folder_path IN (${placeholders})`)
+        .run(...chunk);
+      totalDeleted += Number(result.changes ?? 0);
+    }
+    return totalDeleted;
   }
 };
 

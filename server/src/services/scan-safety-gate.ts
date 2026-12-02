@@ -53,7 +53,8 @@ export interface DeferredFolderClear {
 export interface DeferredFolderImageAbsence {
   folderId: number;
   folderPath: string;
-  activeRelativePaths: string[];
+  /** Only the actual missing relative_paths computed read-only during scan (never buffers 585k active paths). */
+  missingRelativePaths: string[];
 }
 
 export interface DeferredCreatorPostAbsence {
@@ -78,6 +79,7 @@ export interface DeferredFolderScanStateUpsert {
 
 export interface DeferredTopologyCommit {
   creatorPath: string;
+  retiredLegacyPostIds: number[];
   apply: () => void;
 }
 
@@ -103,7 +105,6 @@ export interface BaselineCreatorRecord {
 }
 
 export interface ScanCoverageBaseline {
-  indexGeneration: string;
   creators: Map<number, BaselineCreatorRecord>;
   indexedActiveCreators: number;
   indexedActiveWorks: number;
@@ -115,6 +116,8 @@ export interface ResolvedDeferredAbsences {
   missingFolderPaths: string[];
   missingPostPaths: string[];
   missingImagePaths: string[];
+  softDeleteReservedCarouselsForLegacyMode: boolean;
+  deferredTopologySignatures: string[];
   unexplainedMissingCreators: string[];
   unexplainedMissingWorks: string[];
   wipedCreators: string[];
@@ -129,6 +132,7 @@ interface RegisteredMissingDigestEntry {
 const DEFAULT_MISSING_DIGEST_TTL_MS = 15 * 60 * 1000;
 const MAX_REGISTERED_DIGESTS = 64;
 const SINGLE_CREATOR_WIPE_WORK_THRESHOLD = 5;
+const SQL_IN_CHUNK_SIZE = 500;
 
 function foldPathKey(value: string): string {
   const normalized = normalizePath(value);
@@ -170,6 +174,19 @@ export function createDeferredAbsencePlan(): DeferredAbsencePlan {
   };
 }
 
+export function createEmptyCoverageBaseline(): ScanCoverageBaseline {
+  return {
+    creators: new Map(),
+    indexedActiveCreators: 0,
+    indexedActiveWorks: 0
+  };
+}
+
+/**
+ * Captures active creator/work baseline strictly from folders + posts (O(posts), ~10k rows max),
+ * and queries images ONLY for normal folders that have ZERO active posts (0 rows in CosGallery mode,
+ * never materializing 585k image rows into heap!).
+ */
 export function captureScanCoverageBaseline(
   database: DatabaseSync,
   options: {
@@ -178,46 +195,34 @@ export function captureScanCoverageBaseline(
   }
 ): ScanCoverageBaseline {
   const removedPaths = listRemovedPaths(database);
-  const normalFolders = database
-    .prepare("SELECT id, folder_path FROM folders WHERE role = 'normal' ORDER BY id ASC")
-    .all() as Array<{ id: number; folder_path: string }>;
 
-  const activePosts = database
-    .prepare(
-      `SELECT id, folder_id, source_path
-       FROM posts
-       WHERE is_deleted = 0 AND is_trashed = 0`
-    )
-    .all() as Array<{ id: number; folder_id: number; source_path: string }>;
-
-  const activeImages = database
-    .prepare(
-      `SELECT i.id, i.folder_id, i.relative_path, f.role, f.carousel_owner_folder_id, f.story_owner_folder_id
-       FROM images AS i
-       JOIN folders AS f ON f.id = i.folder_id
-       WHERE i.is_deleted = 0 AND i.is_trashed = 0`
-    )
-    .all() as Array<{
-    id: number;
-    folder_id: number;
-    relative_path: string;
-    role: string;
-    carousel_owner_folder_id: number | null;
-    story_owner_folder_id: number | null;
-  }>;
+  let normalFolders: Array<{ id: number; folder_path: string }>;
+  if (options.scopedCreatorNames && options.scopedCreatorNames.size > 0) {
+    const names = [...options.scopedCreatorNames];
+    normalFolders = [];
+    for (let i = 0; i < names.length; i += SQL_IN_CHUNK_SIZE) {
+      const chunk = names.slice(i, i + SQL_IN_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      normalFolders.push(
+        ...(database
+          .prepare(
+            `SELECT id, folder_path
+             FROM folders
+             WHERE role = 'normal' AND LOWER(folder_path) IN (${placeholders})
+             ORDER BY id ASC`
+          )
+          .all(...chunk) as Array<{ id: number; folder_path: string }>)
+      );
+    }
+  } else {
+    normalFolders = database
+      .prepare("SELECT id, folder_path FROM folders WHERE role = 'normal' ORDER BY id ASC")
+      .all() as Array<{ id: number; folder_path: string }>;
+  }
 
   const creators = new Map<number, BaselineCreatorRecord>();
-  const normalFolderById = new Map<number, { id: number; folder_path: string }>();
-
   for (const folder of normalFolders) {
     const normalizedPath = normalizePath(folder.folder_path);
-    normalFolderById.set(folder.id, folder);
-    if (
-      options.scopedCreatorNames
-      && !options.scopedCreatorNames.has(normalizedPath.toLocaleLowerCase())
-    ) {
-      continue;
-    }
     if (isExplainedPath(normalizedPath, options.excludedRules, removedPaths)) {
       continue;
     }
@@ -229,34 +234,88 @@ export function captureScanCoverageBaseline(
     });
   }
 
-  for (const post of activePosts) {
-    const creator = creators.get(post.folder_id);
-    if (!creator) continue;
-    const normalizedSource = normalizePath(post.source_path);
-    if (isExplainedPath(normalizedSource, options.excludedRules, removedPaths)) {
-      continue;
-    }
-    creator.activeWorkPaths.add(normalizedSource);
+  if (creators.size === 0) {
+    return createEmptyCoverageBaseline();
   }
 
-  for (const image of activeImages) {
-    const ownerFolderId =
-      image.role === 'carousel_source' && image.carousel_owner_folder_id !== null
-        ? image.carousel_owner_folder_id
-        : image.role === 'normal'
-          ? image.folder_id
-          : null;
-    if (ownerFolderId === null) continue;
-    const creator = creators.get(ownerFolderId);
-    if (!creator) continue;
-    const normalizedImagePath = normalizePath(image.relative_path);
-    if (isExplainedPath(normalizedImagePath, options.excludedRules, removedPaths)) {
-      continue;
+  // Load active non-trashed posts (scoped to target creator IDs when creator-scoped).
+  if (options.scopedCreatorNames && options.scopedCreatorNames.size > 0) {
+    const creatorIds = [...creators.keys()];
+    for (let i = 0; i < creatorIds.length; i += SQL_IN_CHUNK_SIZE) {
+      const chunk = creatorIds.slice(i, i + SQL_IN_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const postRows = database
+        .prepare(
+          `SELECT folder_id, source_path
+           FROM posts
+           WHERE folder_id IN (${placeholders}) AND is_deleted = 0 AND is_trashed = 0`
+        )
+        .all(...chunk) as Array<{ folder_id: number; source_path: string }>;
+      for (const post of postRows) {
+        const creator = creators.get(post.folder_id);
+        if (!creator) continue;
+        const normalizedSource = normalizePath(post.source_path);
+        if (!isExplainedPath(normalizedSource, options.excludedRules, removedPaths)) {
+          creator.activeWorkPaths.add(normalizedSource);
+        }
+      }
     }
-    creator.activeImagePaths.add(normalizedImagePath);
+  } else {
+    const postStmt = database.prepare(
+      'SELECT folder_id, source_path FROM posts WHERE is_deleted = 0 AND is_trashed = 0'
+    );
+    for (const row of postStmt.iterate() as Iterable<{ folder_id: number; source_path: string }>) {
+      const creator = creators.get(row.folder_id);
+      if (!creator) continue;
+      const normalizedSource = normalizePath(row.source_path);
+      if (!isExplainedPath(normalizedSource, options.excludedRules, removedPaths)) {
+        creator.activeWorkPaths.add(normalizedSource);
+      }
+    }
   }
 
-  // Keep only creators that actually have unexplained active content.
+  // Query images ONLY for normal folders that had ZERO active posts (0 folders in normal CosGallery mode!).
+  const postlessFolderIds: number[] = [];
+  for (const [folderId, record] of creators.entries()) {
+    if (record.activeWorkPaths.size === 0) {
+      postlessFolderIds.push(folderId);
+    }
+  }
+
+  if (postlessFolderIds.length > 0) {
+    for (let i = 0; i < postlessFolderIds.length; i += SQL_IN_CHUNK_SIZE) {
+      const chunk = postlessFolderIds.slice(i, i + SQL_IN_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const imgStmt = database.prepare(
+        `SELECT i.folder_id, i.relative_path, f.role, f.carousel_owner_folder_id
+         FROM images AS i
+         JOIN folders AS f ON f.id = i.folder_id
+         WHERE i.is_deleted = 0 AND i.is_trashed = 0
+           AND (i.folder_id IN (${placeholders}) OR f.carousel_owner_folder_id IN (${placeholders}))`
+      );
+      for (const image of imgStmt.iterate(...chunk, ...chunk) as Iterable<{
+        folder_id: number;
+        relative_path: string;
+        role: string;
+        carousel_owner_folder_id: number | null;
+      }>) {
+        const ownerFolderId =
+          image.role === 'carousel_source' && image.carousel_owner_folder_id !== null
+            ? image.carousel_owner_folder_id
+            : image.role === 'normal'
+              ? image.folder_id
+              : null;
+        if (ownerFolderId === null) continue;
+        const creator = creators.get(ownerFolderId);
+        if (!creator) continue;
+        const normalizedImagePath = normalizePath(image.relative_path);
+        if (!isExplainedPath(normalizedImagePath, options.excludedRules, removedPaths)) {
+          creator.activeImagePaths.add(normalizedImagePath);
+        }
+      }
+    }
+  }
+
   let indexedActiveWorks = 0;
   for (const [folderId, record] of [...creators.entries()]) {
     if (record.activeWorkPaths.size === 0 && record.activeImagePaths.size === 0) {
@@ -267,7 +326,6 @@ export function captureScanCoverageBaseline(
   }
 
   return {
-    indexGeneration: computeIndexGeneration(database),
     creators,
     indexedActiveCreators: creators.size,
     indexedActiveWorks
@@ -275,12 +333,9 @@ export function captureScanCoverageBaseline(
 }
 
 /**
- * Computes a deterministic generation fingerprint of the library index state
- * (completed scan runs + folder/post/image counts + active byte total).
- * Evaluated at the commit gate (post-discovery) so idempotent metadata refreshes
- * during a preview scan never cause false self-invalidation, while any real
- * library addition, deletion, trash change, file-size change, or completed scan
- * immediately invalidates pending confirmation digests.
+ * Lazily computes a deterministic generation fingerprint ONLY when confirmation
+ * is needed (R1–R4 triggered & canConfirm === true). Uses covering index
+ * `idx_images_move_signature` for SUM(file_size) so SQLite performs zero main-table lookups.
  */
 export function computeIndexGeneration(database: DatabaseSync): string {
   const latestScanRow = database
@@ -288,6 +343,16 @@ export function computeIndexGeneration(database: DatabaseSync): string {
       "SELECT COALESCE(MAX(id), 0) AS max_id FROM scan_runs WHERE finished_at IS NOT NULL AND status IN ('completed', 'completed_with_errors')"
     )
     .get() as { max_id: number };
+
+  const hasMoveSigIndex = Boolean(
+    database
+      .prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'index' AND name = 'idx_images_move_signature'")
+      .get()
+  );
+  const bytesSubquery = hasMoveSigIndex
+    ? '(SELECT COALESCE(SUM(file_size), 0) FROM images INDEXED BY idx_images_move_signature WHERE is_deleted = 0 AND is_trashed = 0)'
+    : '(SELECT COALESCE(SUM(file_size), 0) FROM images WHERE is_deleted = 0 AND is_trashed = 0)';
+
   const countsRow = database
     .prepare(
       `SELECT
@@ -299,7 +364,7 @@ export function computeIndexGeneration(database: DatabaseSync): string {
          (SELECT COUNT(*) FROM images WHERE is_deleted = 0) AS active_image_count,
          (SELECT COUNT(*) FROM images WHERE is_trashed = 1) AS trashed_image_count,
          (SELECT COALESCE(MAX(id), 0) FROM images) AS max_image_id,
-         (SELECT COALESCE(SUM(file_size), 0) FROM images WHERE is_deleted = 0) AS active_total_bytes`
+         ${bytesSubquery} AS active_total_bytes`
     )
     .get() as {
     folder_count: number;
@@ -344,8 +409,16 @@ export function resolveDeferredAbsences(
   const missingImagePaths = new Set<string>();
 
   const folderPathById = new Map<number, string>();
-  for (const row of database.prepare('SELECT id, folder_path FROM folders').all() as Array<{ id: number; folder_path: string }>) {
-    folderPathById.set(row.id, normalizePath(row.folder_path));
+  if (plan.missingFolderIds.length > 0) {
+    for (let i = 0; i < plan.missingFolderIds.length; i += SQL_IN_CHUNK_SIZE) {
+      const chunk = plan.missingFolderIds.slice(i, i + SQL_IN_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      for (const row of database
+        .prepare(`SELECT id, folder_path FROM folders WHERE id IN (${placeholders})`)
+        .all(...chunk) as Array<{ id: number; folder_path: string }>) {
+        folderPathById.set(row.id, normalizePath(row.folder_path));
+      }
+    }
   }
 
   const activeReservedCarouselsByOwner = new Map<number, Set<string>>();
@@ -357,17 +430,25 @@ export function resolveDeferredAbsences(
     activeReservedCarouselsByOwner.set(carouselAbsence.ownerFolderId, set);
   }
 
+  // Hoist prepared statements outside loops (zero per-iteration SQLite prepare overhead).
+  const activeImagesByFolderStmt = database.prepare(
+    'SELECT relative_path FROM images WHERE folder_id = ? AND is_deleted = 0'
+  );
+  const activePostsByFolderStmt = database.prepare(
+    'SELECT source_path FROM posts WHERE folder_id = ? AND is_deleted = 0'
+  );
+  const activePostsByFolderTypeStmt = database.prepare(
+    'SELECT source_path FROM posts WHERE folder_id = ? AND post_type = ? AND is_deleted = 0'
+  );
+  const activeCarouselPostsStmt = database.prepare(
+    'SELECT source_path FROM posts WHERE folder_id = ? AND is_deleted = 0 AND source_path LIKE ?'
+  );
+
   const collectFolderImagesAndPosts = (folderId: number, postType?: PostType): boolean => {
-    const imgs = database
-      .prepare('SELECT relative_path FROM images WHERE folder_id = ? AND is_deleted = 0')
-      .all(folderId) as Array<{ relative_path: string }>;
-    const posts = postType
-      ? (database
-          .prepare('SELECT source_path FROM posts WHERE folder_id = ? AND post_type = ? AND is_deleted = 0')
-          .all(folderId, postType) as Array<{ source_path: string }>)
-      : (database
-          .prepare('SELECT source_path FROM posts WHERE folder_id = ? AND is_deleted = 0')
-          .all(folderId) as Array<{ source_path: string }>);
+    const imgs = activeImagesByFolderStmt.all(folderId) as Array<{ relative_path: string }>;
+    const posts = (postType
+      ? activePostsByFolderTypeStmt.all(folderId, postType)
+      : activePostsByFolderStmt.all(folderId)) as Array<{ source_path: string }>;
     const activeReservedForOwner = postType === 'single' ? activeReservedCarouselsByOwner.get(folderId) : undefined;
 
     for (const img of imgs) missingImagePaths.add(normalizePath(img.relative_path));
@@ -396,30 +477,32 @@ export function resolveDeferredAbsences(
     }
   }
 
+  // Only folders with actual missing relative_paths appear in folderImageAbsences (batch lookup per folder).
+  // Re-check against currently active rows in case a file was move-reconciled to another folder scanned later.
   for (const imgAbsence of plan.folderImageAbsences) {
-    const active = new Set(imgAbsence.activeRelativePaths.map((p) => normalizePath(p)));
-    const rows = database
-      .prepare('SELECT relative_path FROM images WHERE folder_id = ? AND is_deleted = 0')
-      .all(imgAbsence.folderId) as Array<{ relative_path: string }>;
-    for (const row of rows) {
-      const normalized = normalizePath(row.relative_path);
-      if (!active.has(normalized)) {
-        missingImagePaths.add(normalized);
-        const matchingPost = database
-          .prepare('SELECT source_path FROM posts WHERE source_path = ? AND is_deleted = 0')
-          .get(row.relative_path) as { source_path: string } | undefined;
-        if (matchingPost) {
-          missingPostPaths.add(normalizePath(matchingPost.source_path));
-        }
+    if (imgAbsence.missingRelativePaths.length === 0) continue;
+    const stillActiveInFolder = new Set(
+      (activeImagesByFolderStmt.all(imgAbsence.folderId) as Array<{ relative_path: string }>)
+        .map((row) => normalizePath(row.relative_path))
+    );
+    if (stillActiveInFolder.size === 0) continue;
+    const folderPostSourcePaths = new Set(
+      (activePostsByFolderStmt.all(imgAbsence.folderId) as Array<{ source_path: string }>)
+        .map((row) => normalizePath(row.source_path))
+    );
+    for (const relPath of imgAbsence.missingRelativePaths) {
+      const normalized = normalizePath(relPath);
+      if (!stillActiveInFolder.has(normalized)) continue;
+      missingImagePaths.add(normalized);
+      if (folderPostSourcePaths.has(normalized)) {
+        missingPostPaths.add(normalized);
       }
     }
   }
 
   for (const postAbsence of plan.creatorPostAbsences) {
     const active = new Set(postAbsence.activeWorkPaths.map((p) => normalizePath(p)));
-    const rows = database
-      .prepare('SELECT source_path FROM posts WHERE folder_id = ? AND is_deleted = 0')
-      .all(postAbsence.ownerFolderId) as Array<{ source_path: string }>;
+    const rows = activePostsByFolderStmt.all(postAbsence.ownerFolderId) as Array<{ source_path: string }>;
     for (const row of rows) {
       const normalized = normalizePath(row.source_path);
       if (!active.has(normalized)) {
@@ -431,9 +514,9 @@ export function resolveDeferredAbsences(
   for (const carouselAbsence of plan.reservedCarouselAbsences) {
     const normalizedPrefix = `${normalizePath(carouselAbsence.carouselsRootPath)}/`;
     const active = new Set(carouselAbsence.activeCarouselPostPaths.map((p) => normalizePath(p)));
-    const rows = database
-      .prepare('SELECT source_path FROM posts WHERE folder_id = ? AND is_deleted = 0 AND source_path LIKE ?')
-      .all(carouselAbsence.ownerFolderId, `${normalizedPrefix}%`) as Array<{ source_path: string }>;
+    const rows = activeCarouselPostsStmt.all(carouselAbsence.ownerFolderId, `${normalizedPrefix}%`) as Array<{
+      source_path: string;
+    }>;
     for (const row of rows) {
       const normalized = normalizePath(row.source_path);
       if (!active.has(normalized)) {
@@ -442,7 +525,6 @@ export function resolveDeferredAbsences(
     }
   }
 
-  // Classify unexplained disappearances against baseline (excluding excluded_folders, work_removals, and trashed items).
   const unexplainedMissingCreators: string[] = [];
   const unexplainedMissingWorks: string[] = [];
   const wipedCreators: string[] = [];
@@ -481,11 +563,15 @@ export function resolveDeferredAbsences(
     }
   }
 
+  const deferredTopologySignatures = plan.deferredTopologyCommits
+    .map((entry) => `${normalizePath(entry.creatorPath)}:${[...entry.retiredLegacyPostIds].sort((a, b) => a - b).join(',')}`)
+    .sort((a, b) => a.localeCompare(b));
+
   const hasPendingAbsences =
     missingFolderIds.size > 0
     || missingPostPaths.size > 0
     || missingImagePaths.size > 0
-    || plan.deferredTopologyCommits.length > 0
+    || deferredTopologySignatures.length > 0
     || plan.softDeleteReservedCarouselsForLegacyMode;
 
   return {
@@ -494,6 +580,8 @@ export function resolveDeferredAbsences(
     missingFolderPaths: [...missingFolderPaths].sort((a, b) => a.localeCompare(b)),
     missingPostPaths: [...missingPostPaths].sort((a, b) => a.localeCompare(b)),
     missingImagePaths: [...missingImagePaths].sort((a, b) => a.localeCompare(b)),
+    softDeleteReservedCarouselsForLegacyMode: plan.softDeleteReservedCarouselsForLegacyMode,
+    deferredTopologySignatures,
     unexplainedMissingCreators: unexplainedMissingCreators.sort((a, b) => a.localeCompare(b)),
     unexplainedMissingWorks: unexplainedMissingWorks.sort((a, b) => a.localeCompare(b)),
     wipedCreators: wipedCreators.sort((a, b) => a.localeCompare(b))
@@ -567,7 +655,7 @@ export interface EvaluateScanSafetyGateInput {
   preScanPreflight: LibraryIdentityPreflightResult;
   postScanPreflight: LibraryIdentityPreflightResult;
   baseline: ScanCoverageBaseline;
-  confirmationIndexGeneration?: string;
+  getConfirmationIndexGeneration: () => string;
   resolvedAbsences: ResolvedDeferredAbsences;
   ioErrorCount: number;
   partialWriteOccurred: boolean;
@@ -588,21 +676,28 @@ function buildConfirmationPayloadHash(input: {
   excludedRules: string[];
   resolvedAbsences: ResolvedDeferredAbsences;
 }): string {
-  return createHash('sha256')
-    .update(
-      JSON.stringify({
-        version: 1,
-        libraryIdentityAnchor: input.libraryIdentityAnchor,
-        scope: input.scope,
-        indexGeneration: input.indexGeneration,
-        excludedRules: [...input.excludedRules].sort((a, b) => a.localeCompare(b)),
-        missingFolderIds: input.resolvedAbsences.missingFolderIds,
-        missingFolderPaths: input.resolvedAbsences.missingFolderPaths,
-        missingPostPaths: input.resolvedAbsences.missingPostPaths,
-        missingImagePaths: input.resolvedAbsences.missingImagePaths
-      })
-    )
-    .digest('hex');
+  const hash = createHash('sha256');
+  hash.update(
+    JSON.stringify({
+      version: 1,
+      libraryIdentityAnchor: input.libraryIdentityAnchor,
+      scope: input.scope,
+      indexGeneration: input.indexGeneration,
+      excludedRules: [...input.excludedRules].sort((a, b) => a.localeCompare(b)),
+      softDeleteReservedCarouselsForLegacyMode: input.resolvedAbsences.softDeleteReservedCarouselsForLegacyMode,
+      deferredTopologySignatures: input.resolvedAbsences.deferredTopologySignatures
+    })
+  );
+  // Stream missing collections incrementally into SHA-256 to avoid giant single-string allocations.
+  hash.update('\0folders:');
+  for (const id of input.resolvedAbsences.missingFolderIds) hash.update(`${id},`);
+  hash.update('\0folderPaths:');
+  for (const p of input.resolvedAbsences.missingFolderPaths) hash.update(`${p}\0`);
+  hash.update('\0posts:');
+  for (const p of input.resolvedAbsences.missingPostPaths) hash.update(`${p}\0`);
+  hash.update('\0images:');
+  for (const p of input.resolvedAbsences.missingImagePaths) hash.update(`${p}\0`);
+  return hash.digest('hex');
 }
 
 export function evaluateScanSafetyGate(input: EvaluateScanSafetyGateInput): EvaluateScanSafetyGateResult {
@@ -647,7 +742,7 @@ export function evaluateScanSafetyGate(input: EvaluateScanSafetyGateInput): Eval
     };
   }
 
-  // 2. Rule R5: Any I/O or discovery operational error blocks ALL deferred absences (NEVER confirmable).
+  // 2. Rule R5: Any filesystem/operational I/O error blocks ALL deferred absences (NEVER confirmable).
   if (input.ioErrorCount > 0) {
     missingDigestRegistry.invalidate(input.confirmMissingDigest);
     if (!input.resolvedAbsences.hasPendingAbsences) {
@@ -696,7 +791,6 @@ export function evaluateScanSafetyGate(input: EvaluateScanSafetyGateInput): Eval
   const wipedCreators = input.resolvedAbsences.wipedCreators;
 
   if (!input.isCreatorScoped) {
-    // R1: Indexed library dropped to 0 discovered active creators/media.
     const actualTopLevelCount = input.postScanPreflight.actualTopLevelDirNames.length;
     if (
       indexedActiveCreators > 0
@@ -708,7 +802,6 @@ export function evaluateScanSafetyGate(input: EvaluateScanSafetyGateInput): Eval
       triggeredMessage = `All ${indexedActiveCreators} indexed active creator/folder unit(s) disappeared during scan; destructive soft-deletes were withheld.`;
     }
 
-    // R2: Small library guard (< 5 active creators).
     if (!triggeredRule && indexedActiveCreators > 0 && indexedActiveCreators < 5) {
       if (unexplainedMissingCreators >= 2) {
         triggeredRule = 'R2';
@@ -725,7 +818,6 @@ export function evaluateScanSafetyGate(input: EvaluateScanSafetyGateInput): Eval
       }
     }
 
-    // R3: Medium/large library drop guard (>= 5 active creators).
     if (!triggeredRule && indexedActiveCreators >= 5) {
       if (unexplainedMissingCreators / indexedActiveCreators >= 0.3) {
         triggeredRule = 'R3';
@@ -739,7 +831,6 @@ export function evaluateScanSafetyGate(input: EvaluateScanSafetyGateInput): Eval
     }
   }
 
-  // R4: Any single creator with >= 5 active works suddenly wiped to 0 (full OR creator-scoped).
   if (!triggeredRule && wipedCreators.length > 0) {
     triggeredRule = 'R4';
     triggeredCode = 'SINGLE_CREATOR_WIPED';
@@ -780,10 +871,11 @@ export function evaluateScanSafetyGate(input: EvaluateScanSafetyGateInput): Eval
     };
   }
 
+  // Lazily compute indexGeneration ONLY when R1-R4 actually triggers confirmation!
   const payloadHash = buildConfirmationPayloadHash({
     libraryIdentityAnchor: input.postScanPreflight.anchorFingerprint!,
     scope: input.scope,
-    indexGeneration: input.confirmationIndexGeneration ?? input.baseline.indexGeneration,
+    indexGeneration: input.getConfirmationIndexGeneration(),
     excludedRules: input.excludedRules,
     resolvedAbsences: input.resolvedAbsences
   });

@@ -13,6 +13,7 @@ if (
   || result.status === 'failed'
   || result.status === 'skipped_unavailable'
   || result.safetyGuard?.blocked
+  || result.discoveryTrusted === false
 ) {
   process.exitCode = 1;
 }

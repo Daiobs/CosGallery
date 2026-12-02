@@ -865,8 +865,10 @@ export function reconcileCreatorWorkPostTopology(
 ): CreatorWorkPostTopologySummary {
   if (options.dryRun) return buildPlan(database, input).summary;
 
+  const nestedInTransaction = database.isTransaction;
+  const savepointName = nestedInTransaction ? 'sp_creator_work_post_topology' : null;
   try {
-    database.exec('BEGIN IMMEDIATE');
+    database.exec(savepointName ? `SAVEPOINT ${savepointName}` : 'BEGIN IMMEDIATE');
   } catch (error) {
     const summary = buildPlan(database, input).summary;
     const detail = error instanceof Error ? error.message : String(error);
@@ -888,11 +890,16 @@ export function reconcileCreatorWorkPostTopology(
       throw new CreatorWorkPostTopologyError(plan.summary.conflicts[0]!, plan.summary);
     }
     const result = applyPlan(database, plan);
-    database.exec('COMMIT');
+    database.exec(savepointName ? `RELEASE SAVEPOINT ${savepointName}` : 'COMMIT');
     return result;
   } catch (error) {
     try {
-      database.exec('ROLLBACK');
+      if (savepointName) {
+        database.exec(`ROLLBACK TO SAVEPOINT ${savepointName}`);
+        database.exec(`RELEASE SAVEPOINT ${savepointName}`);
+      } else {
+        database.exec('ROLLBACK');
+      }
     } catch {
       // Preserve the original failure. SQLite may already have rolled back an
       // aborted transaction, and a second rollback must not hide its cause.

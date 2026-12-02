@@ -687,7 +687,10 @@ router.get('/health', (_request, response) => {
 
   let libraryIdentityState: LibraryIdentityState;
   if (!baseLibraryAvailable) {
-    libraryIdentityState = storageState.galleryRootStatus === 'topology_invalid' ? 'topology_invalid' : 'missing_root';
+    libraryIdentityState =
+      storageState.galleryRootStatus === 'ok'
+        ? 'unverified'
+        : (storageState.galleryRootStatus ?? 'missing_root');
   } else if (persistenceMode === 'blocked') {
     libraryIdentityState = 'unverified';
   } else {
@@ -2337,6 +2340,17 @@ router.post(
 
   try {
     const lastScan = await scannerService.rebuildThumbnails('rebuild-thumbnails');
+    if (lastScan?.safetyGuard?.blocked) {
+      const status = lastScan.safetyGuard.code === 'LIBRARY_ROOT_MISSING' ? 503 : 409;
+      response.status(status).json({
+        ok: false,
+        code: lastScan.safetyGuard.code,
+        message: lastScan.safetyGuard.message,
+        lastScan,
+        safetyGuard: lastScan.safetyGuard
+      });
+      return;
+    }
     response.json({
       ok: true,
       lastScan

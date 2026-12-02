@@ -324,7 +324,7 @@ async function scanLocalRoot(
   const resolvedRoot = path.resolve(rootPath);
   const rootStat = await fs.lstat(resolvedRoot);
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
-    throw new CatalogReconcileSafetyError(`图库根目录不是安全的直接文件夹：${resolvedRoot}`);
+    throw new CatalogReconcileSafetyError('图库根目录不是安全的直接文件夹，已中止账本扫描。');
   }
 
   const creatorEntries = (await fs.readdir(resolvedRoot, { withFileTypes: true }))
@@ -1021,13 +1021,14 @@ export class ArchiveCatalogService {
       }
     }
 
+    const rootMatchClause = process.platform === 'win32' ? 'LOWER(root_path) = LOWER(?)' : 'root_path = ?';
     const existingActiveLocalCreatorCount = Number(
       (
         this.database
           .prepare(
             `SELECT COUNT(*) AS count
              FROM archive_catalog_local_creator_folders
-             WHERE root_path = ? AND is_active = 1`
+             WHERE ${rootMatchClause} AND is_active = 1`
           )
           .get(resolvedRoot) as { count: number } | undefined
       )?.count ?? 0
@@ -1064,8 +1065,11 @@ export class ArchiveCatalogService {
     onProgress?: (message: string) => void;
   }): Promise<LocalReconciliationResult> {
     const resolvedRoot = path.resolve(options.rootPath);
-    const rootStat = await fs.stat(resolvedRoot);
-    if (!rootStat.isDirectory()) throw new Error(`图库根目录不是文件夹：${resolvedRoot}`);
+    const rootStat = await fs.lstat(resolvedRoot);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+      throw new CatalogReconcileSafetyError('图库根目录不是安全的直接文件夹，已中止博主定向对账。');
+    }
+    const rootRealBefore = await fs.realpath(resolvedRoot);
     if (options.creators.length === 0) {
       throw new Error('博主定向对账至少需要一个明确的博主范围。');
     }
@@ -1100,6 +1104,13 @@ export class ArchiveCatalogService {
       }
       explicitCreatorIds.set(snapshot.relativePath, scope.creatorId);
       snapshots.push(snapshot);
+    }
+
+    const postRootStat = await fs.lstat(resolvedRoot);
+    const postRootReal = await fs.realpath(resolvedRoot);
+    const fold = (value: string) => (process.platform === 'win32' ? value.toLocaleLowerCase() : value);
+    if (!postRootStat.isDirectory() || postRootStat.isSymbolicLink() || fold(postRootReal) !== fold(rootRealBefore)) {
+      throw new CatalogReconcileSafetyError('博主定向对账期间图库根目录状态异常，已中止本地账本写入。');
     }
 
     return this.reconcileLocalSnapshots({

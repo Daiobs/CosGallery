@@ -225,6 +225,15 @@ export class ArchiveCatalogPipelineService {
     }
 
     const galleryRoot = path.resolve(options.galleryRoot);
+    const fold = (value: string) => (process.platform === 'win32' ? value.toLocaleLowerCase() : value);
+    if (fold(galleryRoot) === fold(path.resolve(appConfig.galleryRoot))) {
+      const preflight = libraryIdentityService.preflight({ galleryRoot, database: this.database });
+      if (preflight.blocking) {
+        throw new CatalogReconcileSafetyError(
+          `博主定向账本刷新前图库根身份校验失败（${preflight.reasonCode ?? preflight.state}），已中止账本写入与缺失任务规划。`
+        );
+      }
+    }
     const catalogService = new ArchiveCatalogService(this.database);
     const downloadService = new ArchiveDownloadTaskService(this.database);
     options.onProgress?.(`正在只读核对博主账本：${creatorFolderName}……`);
