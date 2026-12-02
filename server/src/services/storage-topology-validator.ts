@@ -297,11 +297,50 @@ function isOsTempPrefixAncestor(ancestorPath: string, configuredPath: string): b
   return isStrictlyWithinPath(ancestorPath, tmpDir) && isSameOrWithinPath(tmpDir, configuredPath);
 }
 
+interface AncestorProbeCacheEntry {
+  status: 'ok' | 'missing' | 'error';
+  isSymlink: boolean;
+  realPath: string | null;
+}
+
+function probeAncestorReadOnly(
+  cursor: string,
+  cache: Map<string, AncestorProbeCacheEntry>
+): AncestorProbeCacheEntry {
+  const folded = foldPathForCompare(cursor);
+  const cached = cache.get(folded);
+  if (cached) {
+    return cached;
+  }
+
+  try {
+    const stat = fs.lstatSync(cursor);
+    const isSymlink = stat.isSymbolicLink();
+    const entry: AncestorProbeCacheEntry = {
+      status: 'ok',
+      isSymlink,
+      realPath: isSymlink ? tryRealpathNative(cursor) : null
+    };
+    cache.set(folded, entry);
+    return entry;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+    const entry: AncestorProbeCacheEntry = {
+      status: code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : 'error',
+      isSymlink: false,
+      realPath: null
+    };
+    cache.set(folded, entry);
+    return entry;
+  }
+}
+
 function checkAncestorSymlinks(
   entry: NormalizedTopologyEntry,
   allEntries: readonly NormalizedTopologyEntry[],
   issues: StorageTopologyIssue[],
-  seenKeys: Set<string>
+  seenKeys: Set<string>,
+  ancestorCache: Map<string, AncestorProbeCacheEntry>
 ): void {
   let cursor = path.dirname(entry.resolvedPath);
   const visited = new Set<string>();
@@ -313,18 +352,13 @@ function checkAncestorSymlinks(
     }
     visited.add(folded);
 
-    let stat: fs.Stats | null = null;
-    try {
-      stat = fs.lstatSync(cursor);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-        break;
-      }
+    const probed = probeAncestorReadOnly(cursor, ancestorCache);
+    if (probed.status === 'error') {
+      break;
     }
 
-    if (stat?.isSymbolicLink()) {
-      const realAncestor = tryRealpathNative(cursor);
+    if (probed.isSymlink) {
+      const realAncestor = probed.realPath;
       const overlappedRoles: StorageTopologyRole[] = [];
 
       if (realAncestor) {
@@ -602,15 +636,29 @@ export function buildAppStorageTopologySnapshot(
   };
 }
 
+export interface ValidateStorageTopologyOptions {
+  /**
+   * When true (default), inspect direct children of derivative cache roots
+   * (thumbnailsDir/previewsDir) for symlinks/junctions overlapping protected roots.
+   * Hot read-only availability probes can set this to false to avoid fs.readdirSync.
+   */
+  inspectDerivativeChildren?: boolean;
+}
+
 /**
  * Pure read-only global storage topology validator.
  * Performs ZERO filesystem writes or mkdirSync calls (Q1=A).
  */
-export function validateStorageTopology(snapshot: StorageTopologySnapshot): StorageTopologyValidationResult {
+export function validateStorageTopology(
+  snapshot: StorageTopologySnapshot,
+  options: ValidateStorageTopologyOptions = {}
+): StorageTopologyValidationResult {
+  const inspectDerivativeChildren = options.inspectDerivativeChildren ?? true;
   const issues: StorageTopologyIssue[] = [];
   const seenKeys = new Set<string>();
   const rawEntries = collectRawEntries(snapshot);
   const normalizedEntries: NormalizedTopologyEntry[] = [];
+  const ancestorCache = new Map<string, AncestorProbeCacheEntry>();
 
   for (const { role, rawPath } of rawEntries) {
     if (!path.isAbsolute(rawPath)) {
@@ -645,9 +693,9 @@ export function validateStorageTopology(snapshot: StorageTopologySnapshot): Stor
       });
     }
 
-    checkAncestorSymlinks(entry, normalizedEntries, issues, seenKeys);
+    checkAncestorSymlinks(entry, normalizedEntries, issues, seenKeys, ancestorCache);
 
-    if (DERIVATIVE_CACHE_ROLES.has(entry.role)) {
+    if (inspectDerivativeChildren && DERIVATIVE_CACHE_ROLES.has(entry.role)) {
       checkDerivativeDirectChildSymlinks(entry, normalizedEntries, issues, seenKeys);
     }
 
@@ -669,20 +717,26 @@ export function validateStorageTopology(snapshot: StorageTopologySnapshot): Stor
   };
 }
 
-export function assertValidStorageTopology(snapshot: StorageTopologySnapshot): void {
-  const result = validateStorageTopology(snapshot);
+export function assertValidStorageTopology(
+  snapshot: StorageTopologySnapshot,
+  options: ValidateStorageTopologyOptions = {}
+): void {
+  const result = validateStorageTopology(snapshot, options);
   if (!result.ok) {
     throw new StorageTopologyError(result.issues);
   }
 }
 
 export class StorageTopologyValidator {
-  validate(snapshot: StorageTopologySnapshot): StorageTopologyValidationResult {
-    return validateStorageTopology(snapshot);
+  validate(
+    snapshot: StorageTopologySnapshot,
+    options?: ValidateStorageTopologyOptions
+  ): StorageTopologyValidationResult {
+    return validateStorageTopology(snapshot, options);
   }
 
-  assertValid(snapshot: StorageTopologySnapshot): void {
-    assertValidStorageTopology(snapshot);
+  assertValid(snapshot: StorageTopologySnapshot, options?: ValidateStorageTopologyOptions): void {
+    assertValidStorageTopology(snapshot, options);
   }
 }
 

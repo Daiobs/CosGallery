@@ -198,7 +198,7 @@ describe.sequential('excluded folders feature', () => {
     expect(galleryService.searchMedia('avatar-1', 1, 20).total).toBe(0);
   });
 
-  it('keeps managed gallery roots separate from bare-name excluded folder matching', async () => {
+  it('blocks THUMBNAILS_DIR nested inside GALLERY_ROOT via W2-S1B topology guard and preserves path-scoped exclusion separation', async () => {
     vi.unstubAllEnvs();
     vi.stubEnv('NODE_ENV', 'test');
     vi.stubEnv('DATA_ROOT', path.join(tempRoot, 'data'));
@@ -218,6 +218,7 @@ describe.sequential('excluded folders feature', () => {
     ({ galleryService } = await import('../src/services/gallery-service.js'));
     ({ scannerService } = await import('../src/services/scanner-service.js'));
     ({ imageRepository, maintenanceRepository } = await import('../src/db/repositories.js'));
+    const { storageService } = await import('../src/services/storage-service.js');
 
     await Promise.all([
       fs.mkdir(appConfig.galleryRoot, { recursive: true }),
@@ -230,10 +231,48 @@ describe.sequential('excluded folders feature', () => {
     await createSourceFile('Trips/photo-1.jpg');
     await createSourceFile('Trips/thumbnails/photo-2.jpg');
 
+    // W2-S1B (DATA-01): THUMBNAILS_DIR inside GALLERY_ROOT is a forbidden storage topology overlap.
+    expect(appConfig.managedGalleryRelativeIgnores).toEqual(['thumbnails']);
+    const availability = storageService.refreshAvailability();
+    expect(availability.libraryAvailable).toBe(false);
+    expect(availability.galleryRootStatus).toBe('topology_invalid');
+
+    const blockedScan = await scannerService.scanAll('manual');
+    expect(blockedScan?.status).toBe('failed');
+    expect(blockedScan?.discoveryTrusted).toBe(false);
+    expect(blockedScan?.safetyGuard?.blocked).toBe(true);
+    expect(galleryService.listFolders()).toEqual([]);
+
+    // With a legal non-overlapping topology, path-scoped excluded rules still stay separate from nested bare names.
+    const { databaseManager } = await import('../src/db/database.js');
+    databaseManager.close();
+
+    vi.stubEnv('THUMBNAILS_DIR', path.join(tempRoot, 'thumbnails-separate'));
+    vi.resetModules();
+    vi.doMock('../src/services/derivative-service.js', () => ({
+      generateDerivatives: generateDerivativesMock,
+      generateThumbnailDerivative: generateThumbnailDerivativeMock,
+      readMediaMetadata: readMediaMetadataMock
+    }));
+
+    ({ appConfig } = await import('../src/config/env.js'));
+    ({ galleryService } = await import('../src/services/gallery-service.js'));
+    ({ scannerService } = await import('../src/services/scanner-service.js'));
+    ({ imageRepository, maintenanceRepository } = await import('../src/db/repositories.js'));
+    await fs.mkdir(appConfig.thumbnailsDir, { recursive: true });
+    maintenanceRepository.resetLibraryIndex();
+    galleryService.setExcludedFolders(['Archive/thumbnails']);
+    await createSourceFile('Archive/thumbnails/excluded-1.jpg');
+    await createSourceFile('Trips/thumbnails/photo-2.jpg');
+
     await scannerService.scanAll('manual');
 
-    expect(galleryService.listFolders().map((folder) => folder.folderPath).sort()).toEqual(['Trips', 'Trips/thumbnails']);
-    expect(imageRepository.getByRelativePath('thumbnails/managed-1.jpg')).toBeUndefined();
+    expect(galleryService.listFolders().map((folder) => folder.folderPath).sort()).toEqual([
+      'Trips',
+      'Trips/thumbnails',
+      'thumbnails'
+    ]);
+    expect(imageRepository.getByRelativePath('Archive/thumbnails/excluded-1.jpg')).toBeUndefined();
     expect(imageRepository.getByRelativePath('Trips/thumbnails/photo-2.jpg')?.is_deleted).toBe(0);
 
     await createSourceFile('Trips/thumbnails/photo-3.jpg');

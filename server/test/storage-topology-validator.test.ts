@@ -535,7 +535,7 @@ describe.sequential('W2-S1B StorageTopologyValidator and enforcement gates', () 
           )
         ).toBe(true);
 
-        const storageState = ctx.storageService.refreshAvailability();
+        const storageState = ctx.storageService.refreshAvailability({ inspectDerivativeChildren: true });
         expect(storageState.libraryAvailable).toBe(false);
         expect(storageState.galleryRootStatus).toBe('topology_invalid');
 

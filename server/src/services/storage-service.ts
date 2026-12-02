@@ -72,7 +72,7 @@ class StorageService {
     const isolatedTestAllowed = isIsolatedTestDatabaseAllowed(appConfig.databasePath, {
       nodeEnv: appConfig.nodeEnv
     });
-    const libraryAvailability = this.checkLibraryAvailability();
+    const libraryAvailability = this.checkLibraryAvailability({ inspectDerivativeChildren: true });
 
     let persistenceMode: PersistenceMode = 'persistent';
     let usingInMemoryDatabase = false;
@@ -139,10 +139,12 @@ class StorageService {
     return this.state;
   }
 
-  refreshAvailability(): StorageState {
+  refreshAvailability(options: { inspectDerivativeChildren?: boolean } = {}): StorageState {
     const current = this.prepareStartup();
     this.probeRuntimePersistentDatabase();
-    const libraryAvailability = this.checkLibraryAvailability();
+    const libraryAvailability = this.checkLibraryAvailability({
+      inspectDerivativeChildren: options.inspectDerivativeChildren ?? false
+    });
 
     this.state = {
       ...current,
@@ -276,8 +278,15 @@ class StorageService {
   }
 
   isPersistentDatabaseWritable(): boolean {
-    const state = this.getState();
-    return !state.usingInMemoryDatabase && resolvePersistenceMode(state) === 'persistent';
+    const current = this.prepareStartup();
+    this.probeRuntimePersistentDatabase();
+    const persistenceMode = this.databaseBlockedCode ? 'blocked' : current.persistenceMode;
+    this.state = {
+      ...current,
+      persistenceMode,
+      databaseErrorCode: this.databaseBlockedCode
+    };
+    return !current.usingInMemoryDatabase && resolvePersistenceMode(this.state) === 'persistent';
   }
 
   assertPersistentDatabaseWritable(operation = 'this operation'): void {
@@ -289,8 +298,10 @@ class StorageService {
     }
   }
 
-  private checkLibraryAvailability(): DirectoryStatus {
-    const topology = validateStorageTopology(buildAppStorageTopologySnapshot());
+  private checkLibraryAvailability(options: { inspectDerivativeChildren?: boolean } = {}): DirectoryStatus {
+    const topology = validateStorageTopology(buildAppStorageTopologySnapshot(), {
+      inspectDerivativeChildren: options.inspectDerivativeChildren ?? false
+    });
     if (!topology.ok) {
       const sanitizedReasons = topology.issues.map((issue) => issue.sanitizedMessage);
       return {
