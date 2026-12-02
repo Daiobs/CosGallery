@@ -2101,6 +2101,7 @@ import {
   updateCarouselsMode
 } from '../api/gallery';
 import { SUPPORTED_LOCALES, type SupportedLocale } from '../locales';
+import { writeRememberedHomeFeedMode } from '../utils/home-feed-cache';
 import { useAppStore } from '../stores/app';
 import { useAuthStore } from '../stores/auth';
 import { useFeedStore } from '../stores/feed';
@@ -3814,6 +3815,7 @@ async function saveGeneralSettings() {
         appStore.stats.preferences.defaultHomeFeedMode = payload.defaultMode;
       }
       homeFeedDefaultMode.value = payload.defaultMode;
+      writeRememberedHomeFeedMode(payload.defaultMode);
     }
 
     if (shouldSaveReels) {

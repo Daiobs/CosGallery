@@ -6,12 +6,13 @@
     @scroll="handleScroll"
   >
     <div
-      v-for="item in items"
+      v-for="(item, index) in items"
       :key="item.id"
       :ref="setPanelRef(item.id)"
       class="reel-deck__panel"
     >
       <ReelPlayerCard
+        v-if="isWithinWindow(index)"
         :item="item"
         :folder="folderLookup.get(item.folderSlug) ?? null"
         :active="item.id === activeReelId"
@@ -24,6 +25,9 @@
           />
         </template>
       </ReelPlayerCard>
+      <div v-else class="reel-deck__placeholder" aria-hidden="true">
+        <div class="reel-deck__placeholder-stage" />
+      </div>
     </div>
 
     <div v-if="loading && items.length > 0" class="reel-deck__status" role="status" aria-live="polite">
@@ -57,6 +61,19 @@ const emit = defineEmits<{
 const scrollerElement = ref<HTMLElement | null>(null);
 const panelElements = new Map<number, HTMLElement>();
 const folderLookup = computed(() => new Map(props.folders.map((folder) => [folder.slug, folder])));
+
+const REEL_WINDOW_RADIUS = 2;
+const activeIndex = computed(() => {
+  if (props.items.length === 0) {
+    return 0;
+  }
+  const index = props.items.findIndex((item) => item.id === props.activeReelId);
+  return index >= 0 ? index : 0;
+});
+
+function isWithinWindow(index: number): boolean {
+  return Math.abs(index - activeIndex.value) <= REEL_WINDOW_RADIUS;
+}
 
 let resizeObserver: ResizeObserver | null = null;
 let scrollFrame = 0;
@@ -349,6 +366,24 @@ defineExpose({
   min-height: 100%;
   scroll-snap-align: start;
   scroll-snap-stop: always;
+}
+
+.reel-deck__placeholder {
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  padding: 0.375rem 0;
+}
+
+.reel-deck__placeholder-stage {
+  width: min(100%, var(--reels-desktop-stage-width, 24.4rem));
+  max-width: calc(100% - 1.25rem);
+  max-height: 100%;
+  aspect-ratio: 9 / 16;
+  border-radius: 0.6rem;
+  background: #000;
 }
 
 .reel-deck__status {

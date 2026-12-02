@@ -9,6 +9,10 @@ import type { PostMediaItem } from '../types/api';
 import CarouselMediaStage from './CarouselMediaStage.vue';
 import { mixedOrientationItems } from '../../test/work-gallery-fixtures';
 
+if (!customElements.get('media-player')) {
+  customElements.define('media-player', class extends HTMLElement {});
+}
+
 describe('CarouselMediaStage', () => {
   enableAutoUnmount(afterEach);
   beforeEach(() => {
@@ -336,5 +340,69 @@ describe('CarouselMediaStage', () => {
     expect(removeListener).toHaveBeenCalledWith('pointerup', expect.any(Function));
     expect(removeListener).toHaveBeenCalledWith('pointercancel', expect.any(Function));
     removeListener.mockRestore();
+  });
+
+  it('handles truncated preview items, emits request-more proactively, holds pending index, and recovers on failure', async () => {
+    const allTenItems: PostMediaItem[] = Array.from({ length: 10 }, (_, idx) => ({
+      imageId: 901 + idx,
+      position: idx + 1,
+      filename: `slide-${idx + 1}.jpg`,
+      mediaType: 'image',
+      width: 1080,
+      height: 1350,
+      durationMs: null,
+      isAnimated: false,
+      thumbnailUrl: `/thumbs/${901 + idx}.webp`,
+      previewUrl: `/previews/${901 + idx}.webp`,
+      originalUrl: `/api/originals/${901 + idx}`
+    }));
+
+    const wrapper = mount(CarouselMediaStage, {
+      props: {
+        items: allTenItems.slice(0, 3),
+        totalCount: 10,
+        loadingMore: false,
+        modelValue: 0
+      },
+      global: {
+        stubs: {
+          ResilientImage: { props: ['src', 'loading'], template: '<img :src="src" :data-loading="loading" />' }
+        }
+      }
+    });
+
+    // Shows full totalCount (1 / 10) and keeps Next button available
+    expect(wrapper.get('[aria-live="polite"]').text()).toBe('1 / 10');
+    expect(wrapper.get('[aria-roledescription="carousel"]').attributes('aria-label')).toContain('10');
+    expect(wrapper.get('img').attributes('data-loading')).toBe('lazy');
+
+    // Moving to slide 2 proactively requests remaining slides
+    await wrapper.get('button[aria-label="Next carousel item"]').trigger('click');
+    expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual([1]);
+    expect(wrapper.emitted('request-more')).toHaveLength(1);
+
+    // Move to slide 3 (last preview item) -> Next button is STILL visible because totalCount is 10
+    await wrapper.setProps({ modelValue: 2 });
+    expect(wrapper.get('[aria-live="polite"]').text()).toBe('3 / 10');
+    const nextBtn = wrapper.get('button[aria-label="Next carousel item"]');
+
+    // Click Next onto slide 4 before hydration finishes -> holds pendingIndex and displays loading state
+    await nextBtn.trigger('click');
+    await wrapper.setProps({ loadingMore: true });
+    expect(wrapper.find('[data-test="carousel-loading-more"]').exists()).toBe(true);
+    expect(wrapper.emitted('update:modelValue')).toHaveLength(1);
+
+    // Simulate hydration failure (loadingMore -> false without items expanding) -> recovers cleanly
+    await wrapper.setProps({ loadingMore: false });
+    expect(wrapper.find('[data-test="carousel-loading-more"]').exists()).toBe(false);
+
+    // Retry Next -> holds pendingIndex again, then items expand to 10 -> auto-jumps to index 3 (4 / 10)!
+    await nextBtn.trigger('click');
+    await wrapper.setProps({ loadingMore: true });
+    expect(wrapper.find('[data-test="carousel-loading-more"]').exists()).toBe(true);
+
+    await wrapper.setProps({ items: allTenItems, loadingMore: false });
+    expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual([3]);
+    expect(wrapper.find('[data-test="carousel-loading-more"]').exists()).toBe(false);
   });
 });

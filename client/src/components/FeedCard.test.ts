@@ -3,8 +3,10 @@ import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { useAuthStore } from '../stores/auth';
+import { useFeedStore } from '../stores/feed';
 import { useLikesStore } from '../stores/likes';
-import type { FeedItem } from '../types/api';
+import * as galleryApi from '../api/gallery';
+import type { FeedItem, PostMediaItem } from '../types/api';
 import FeedCard from './FeedCard.vue';
 
 vi.mock('vidstack/bundle', () => ({}));
@@ -422,5 +424,77 @@ describe('FeedCard', () => {
 
     await restrictedWrapper.get('button[aria-label="More options"]').trigger('click');
     expect(restrictedWrapper.text()).not.toContain('Edit caption');
+  });
+
+  it('hydrates truncated carousel mediaItems on demand, deduplicates calls, advances past slide 3, and recovers on failure', async () => {
+    const fullMediaItems: PostMediaItem[] = Array.from({ length: 10 }, (_, idx) => ({
+      imageId: 2001 + idx,
+      position: idx + 1,
+      filename: `carousel-${idx + 1}.jpg`,
+      mediaType: 'image',
+      width: 1200,
+      height: 1500,
+      durationMs: null,
+      isAnimated: false,
+      thumbnailUrl: `/thumbs/${2001 + idx}.webp`,
+      previewUrl: `/previews/${2001 + idx}.webp`,
+      originalUrl: `/api/originals/${2001 + idx}`
+    }));
+
+    const truncatedPost: FeedItem = {
+      ...createImageItem(910),
+      postType: 'carousel',
+      itemCount: 10,
+      mediaItems: fullMediaItems.slice(0, 3)
+    };
+
+    const feedStore = useFeedStore();
+    feedStore.items = [truncatedPost];
+
+    let resolveMedia!: (payload: { id: number; itemCount: number; mediaItems: PostMediaItem[] }) => void;
+    const fetchMediaSpy = vi
+      .spyOn(galleryApi, 'fetchPostMedia')
+      .mockRejectedValueOnce(new Error('temporary offline'))
+      .mockImplementationOnce(() => new Promise(done => { resolveMedia = done; }));
+
+    const wrapper = mount(FeedCard, {
+      props: {
+        item: feedStore.items[0]!,
+        avatarUrl: null,
+        context: 'home'
+      },
+      global: {
+        stubs: globalStubs
+      }
+    });
+
+    // Displays 1 / 10 immediately from itemCount
+    expect(wrapper.get('[aria-live="polite"]').text()).toBe('1 / 10');
+
+    // Clicking Next to slide 2 triggers first fetch (which fails) -> recovers cleanly
+    await wrapper.get('button[aria-label="Next carousel item"]').trigger('click');
+    await flushPromises();
+    expect(fetchMediaSpy).toHaveBeenCalledTimes(1);
+    expect(wrapper.get('[aria-live="polite"]').text()).toBe('2 / 10');
+
+    // Clicking Next to slide 3 triggers retry (now pending)
+    await wrapper.get('button[aria-label="Next carousel item"]').trigger('click');
+    expect(wrapper.get('[aria-live="polite"]').text()).toBe('3 / 10');
+    expect(fetchMediaSpy).toHaveBeenCalledTimes(2);
+
+    // Clicking Next past slide 3 while request is in flight deduplicates (still 2 calls) and shows loading indicator
+    await wrapper.get('button[aria-label="Next carousel item"]').trigger('click');
+    expect(fetchMediaSpy).toHaveBeenCalledTimes(2);
+    expect(wrapper.find('[data-test="carousel-loading-more"]').exists()).toBe(true);
+
+    // Resolve full 10 items -> auto-advances to 4 / 10 and updates original link to slide 4's imageId
+    resolveMedia({ id: 910, itemCount: 10, mediaItems: fullMediaItems });
+    await flushPromises();
+
+    expect(wrapper.get('[aria-live="polite"]').text()).toBe('4 / 10');
+    expect(wrapper.find('[data-test="carousel-loading-more"]').exists()).toBe(false);
+    expect(wrapper.get('a[aria-label="Open original file"]').attributes('href')).toBe('/api/originals/2004');
+    expect(feedStore.items[0]?.mediaItems).toHaveLength(10);
+    wrapper.unmount();
   });
 });

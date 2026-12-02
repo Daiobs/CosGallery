@@ -8,6 +8,7 @@
     @keydown="handleSurfaceKeydown"
   >
     <media-player
+      v-if="vidstackReady"
       ref="playerElement"
       class="video-media-player__player h-full w-full object-contain"
       :class="`video-media-player__player--${variant}`"
@@ -125,6 +126,12 @@
         </template>
       </VideoProgressFooter>
     </media-player>
+    <img
+      v-else-if="poster"
+      class="h-full w-full object-contain bg-black"
+      :src="poster"
+      :alt="alt || title || ''"
+    />
 
     <div
       v-if="nativePlayback && playbackStatus"
@@ -152,16 +159,21 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import type { MediaPlayerElement } from 'vidstack/elements';
-import type { MediaFullscreenChangeEvent, MediaLoadingStrategy, PlayerSrc } from 'vidstack';
+import type { MediaFullscreenChangeEvent, MediaLoadingStrategy, MediaProviderLoader, PlayerSrc } from 'vidstack';
 
 import { videoPreviewWouldDownscale } from '../utils/media';
 import { diagnoseMediaFailure, mediaAccessKey, reportMediaLoadIssue } from '../utils/media-load-diagnostics';
 import VideoProgressFooter from './VideoProgressFooter.vue';
 import { useVideoPlayback } from '../composables/useVideoPlayback';
-import { ReelOriginalLoader } from '../utils/reel-original-loader';
+import {
+  ensureVidstackLoaded,
+  getLoadedReelOriginalLoader,
+  isVidstackRegistered,
+  loadReelOriginalLoader
+} from '../utils/vidstack-loader';
 import { fetchGalleryVideoPlayback } from '../api/gallery';
 
 const props = withDefaults(
@@ -218,9 +230,46 @@ const emit = defineEmits<{
 
 const { t } = useI18n();
 const playerElement = ref<MediaPlayerElement | null>(null);
+const vidstackReady = ref(isVidstackRegistered());
 const nativePlayback = computed(() => Number.isSafeInteger(props.mediaId) && Number(props.mediaId) > 0);
-const originalLoaders = [new ReelOriginalLoader()];
-const defaultLoaders: ReelOriginalLoader[] = [];
+const cachedReelOriginalLoader = getLoadedReelOriginalLoader();
+const originalLoaders = shallowRef<MediaProviderLoader[]>(cachedReelOriginalLoader ? [new cachedReelOriginalLoader()] : []);
+const defaultLoaders: MediaProviderLoader[] = [];
+let playerActive = true;
+
+async function ensurePlayerRuntime() {
+  try {
+    const tasks: Array<Promise<unknown>> = [];
+    if (!vidstackReady.value) {
+      tasks.push(ensureVidstackLoaded());
+    }
+    if (nativePlayback.value && originalLoaders.value.length === 0) {
+      tasks.push(
+        loadReelOriginalLoader().then((Loader) => {
+          if (playerActive && originalLoaders.value.length === 0) {
+            originalLoaders.value = [new Loader()];
+          }
+        })
+      );
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+    if (playerActive && !vidstackReady.value) {
+      vidstackReady.value = true;
+    }
+  } catch {
+    // Keep poster fallback if async player chunk fails to load.
+  }
+}
+
+watch(
+  nativePlayback,
+  () => {
+    void ensurePlayerRuntime();
+  },
+  { immediate: true }
+);
 const knownDuration = () => Number.isFinite(props.durationMs) && Number(props.durationMs) > 0 ? Number(props.durationMs) / 1000 : 0;
 const durationSec = ref(knownDuration());
 const currentTimeSec = ref(0);
@@ -467,6 +516,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  playerActive = false;
   if (!nativePlayback.value && playerElement.value) {
     try {
       playerElement.value.pause();

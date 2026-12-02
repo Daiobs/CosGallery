@@ -157,6 +157,7 @@
             @keydown="handleVideoSurfaceKeydown"
           >
             <media-player
+              v-if="vidstackReady"
               ref="playerElement"
               class="viewer__player"
               :src.prop="videoSource"
@@ -253,6 +254,16 @@
                 </template>
               </VideoProgressFooter>
             </media-player>
+            <ResilientImage
+              v-else
+              class="viewer__media-image"
+              :src="image.thumbnailUrl"
+              :alt="image.filename"
+              :width="image.width"
+              :height="image.height"
+              loading="eager"
+              :retry-while="appStore.isScanning"
+            />
             <div
               v-if="showVideoPausedIndicator"
               class="viewer__pause-indicator"
@@ -597,13 +608,14 @@
 
 <script setup lang="ts">
 import { folderReadingRoute } from '../utils/work-gallery';
-  import "vidstack/bundle"
 
   import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue"
   import { useI18n } from "vue-i18n"
   import { RouterLink, useRoute, useRouter } from "vue-router"
   import type { PlayerSrc } from "vidstack"
   import type { MediaPlayerElement } from "vidstack/elements"
+
+  import { ensureVidstackLoaded, isVidstackRegistered } from "../utils/vidstack-loader"
 
   import { useHorizontalSwipe } from "../composables/useHorizontalSwipe"
   import { useImageCaptionEditor } from "../composables/useImageCaptionEditor"
@@ -644,6 +656,8 @@ import { folderReadingRoute } from '../utils/work-gallery';
   const router = useRouter()
   const { locale, t } = useI18n()
   const playerElement = ref<MediaPlayerElement | null>(null)
+  const vidstackReady = ref(isVidstackRegistered())
+  let viewerActive = true
   const cardWrapperElement = ref<HTMLElement | null>(null)
   const sidebarElement = ref<HTMLElement | null>(null)
   const sidebarToggleElement = ref<HTMLButtonElement | null>(null)
@@ -672,6 +686,9 @@ import { folderReadingRoute } from '../utils/work-gallery';
   const usesMediaStage = computed(() =>
     (props.image?.postType === 'carousel' && orderedItems.value.length > 1) ||
     (isWorkContext.value && orderedItems.value.length === 1 && orderedItems.value[0]?.mediaType === 'video')
+  )
+  const shouldLoadViewerVidstack = computed(
+    () => !usesMediaStage.value && props.image?.mediaType === 'video'
   )
   const activeMediaImageId = computed(() => activeMediaItem.value?.imageId ?? props.image?.id ?? null)
   const activeMediaFilename = computed(() => activeMediaItem.value?.filename ?? props.image?.filename ?? '')
@@ -1646,6 +1663,29 @@ import { folderReadingRoute } from '../utils/work-gallery';
     },
   )
 
+  watch(
+    shouldLoadViewerVidstack,
+    async (needsVidstack) => {
+      if (!needsVidstack || vidstackReady.value) {
+        return
+      }
+      try {
+        await ensureVidstackLoaded()
+        if (!viewerActive) {
+          return
+        }
+        vidstackReady.value = true
+        await nextTick()
+        if (viewerActive) {
+          void attemptVideoPlayback()
+        }
+      } catch {
+        // Keep poster fallback rendered if async player chunk fails to load.
+      }
+    },
+    { immediate: true },
+  )
+
   watch(playerElement, player => {
     videoDurationMs.value = props.image?.durationMs ?? 0
     videoCurrentTimeMs.value = 0
@@ -1813,6 +1853,7 @@ import { folderReadingRoute } from '../utils/work-gallery';
   })
 
   onUnmounted(() => {
+    viewerActive = false
     resetSidebarSheetGesture()
     resetMediaSheetRevealGesture()
     window.removeEventListener("resize", updateSidebarLayout)

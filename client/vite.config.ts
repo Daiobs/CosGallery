@@ -6,7 +6,6 @@ import { fileURLToPath } from 'node:url';
 import { defineConfig, loadEnv, type Plugin } from 'vite';
 import UnoCSS from 'unocss/vite';
 import vue from '@vitejs/plugin-vue';
-import { vite as vidstack } from 'vidstack/plugins';
 import { createBuildInfo } from '../scripts/build-info.mjs';
 import { developmentFileAllow, developmentFileDeny, privateDevelopmentFiles, resolveDevelopmentHost } from './dev-server-security';
 
@@ -123,9 +122,6 @@ export default defineConfig(async ({ command, mode }) => {
           .map(key => path.resolve(repositoryRoot, env[key] || 'data'))
       ]),
       UnoCSS(),
-      vidstack({
-        include: /src\/components\//
-      }),
       vue({
         template: {
           compilerOptions: {

@@ -10,6 +10,7 @@ import {
 } from '../db/database-open-guard.js';
 import { folderRepository, postRepository } from '../db/repositories.js';
 import { databaseManager } from '../db/database.js';
+import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import type { ImageRecord } from '../types/models.js';
 import { normalizePath } from '../utils/path-utils.js';
 import { log } from './log-service.js';
@@ -615,8 +616,12 @@ export class PermanentDeletionService {
     let deleted: { id: number; folderSlug: string } | undefined;
     try {
       deleted = postRepository.deletePostAndImages(post.id);
+      if (deleted) {
+        invalidateGalleryStatisticsCache();
+      }
     } catch (error) {
       if (!postRepository.findById(post.id)) {
+        invalidateGalleryStatisticsCache();
         log.error('Permanent deletion transaction outcome was committed despite an error; cleanup will be retried', {
           operationId,
           postId: post.id,

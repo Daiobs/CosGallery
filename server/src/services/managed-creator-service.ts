@@ -5,6 +5,7 @@ import { z } from 'zod';
 
 import { appConfig } from '../config/env.js';
 import { databaseManager } from '../db/database.js';
+import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { normalizeCreatorIdentity } from '../utils/creator-identity.js';
 import { ArchiveCatalogQueryService } from './archive-catalog-query-service.js';
 import { normalizedAbsoluteCreatorPath } from './local-creator-folder-bridge-service.js';
@@ -70,6 +71,7 @@ export class ManagedCreatorService {
     try {
       const result = action();
       this.database.exec(ownWriteTransaction ? 'COMMIT' : 'RELEASE managed_creator_mutation');
+      invalidateGalleryStatisticsCache();
       return result;
     } catch (error) {
       this.database.exec(ownWriteTransaction ? 'ROLLBACK' : 'ROLLBACK TO managed_creator_mutation; RELEASE managed_creator_mutation');

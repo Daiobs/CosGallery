@@ -56,4 +56,64 @@ describe('ReelDeck localization', () => {
     expect(wrapper.get('section.reel-deck').attributes('aria-label')).toBe(expectedAria);
     expect(wrapper.get('[role="status"]').text()).toBe(expectedLoading);
   });
+
+  it('windows mounted ReelPlayerCard instances to activeIndex ± 2 while keeping all scroll-snap panels in DOM', async () => {
+    const items: ReelItem[] = Array.from({ length: 20 }, (_, index) => ({
+      ...sampleReel,
+      id: index + 1,
+      mediaId: index + 1,
+      postId: 100 + index + 1,
+      filename: `reel-${index + 1}.mp4`
+    }));
+
+    const wrapper = mount(ReelDeck, {
+      props: {
+        items,
+        folders: [],
+        activeReelId: 1,
+        loading: false
+      },
+      global: {
+        stubs: {
+          ReelPlayerCard: {
+            name: 'ReelPlayerCard',
+            props: ['item', 'active'],
+            template: '<div class="reel-player-card-stub" :data-reel-id="item.id" :data-active="String(active)" />'
+          }
+        }
+      }
+    });
+
+    // All 20 scroll-snap panels remain in DOM
+    expect(wrapper.findAll('.reel-deck__panel')).toHaveLength(20);
+    // At index 0: only indices 0, 1, 2 mount (3 instances <= 5)
+    expect(wrapper.findAll('.reel-player-card-stub').map((el) => el.attributes('data-reel-id'))).toEqual([
+      '1',
+      '2',
+      '3'
+    ]);
+    expect(wrapper.findAll('.reel-deck__placeholder')).toHaveLength(17);
+
+    // Move to middle (id 11, index 10): mounts indices 8..12 (5 instances <= 5)
+    await wrapper.setProps({ activeReelId: 11 });
+    expect(wrapper.findAll('.reel-deck__panel')).toHaveLength(20);
+    expect(wrapper.findAll('.reel-player-card-stub').map((el) => el.attributes('data-reel-id'))).toEqual([
+      '9',
+      '10',
+      '11',
+      '12',
+      '13'
+    ]);
+    expect(wrapper.findAll('.reel-player-card-stub').length).toBeLessThanOrEqual(5);
+    expect(wrapper.findAll('.reel-deck__placeholder')).toHaveLength(15);
+    expect(wrapper.get('.reel-player-card-stub[data-reel-id="11"]').attributes('data-active')).toBe('true');
+
+    // Move to end (id 20, index 19): mounts indices 17, 18, 19 (3 instances <= 5)
+    await wrapper.setProps({ activeReelId: 20 });
+    expect(wrapper.findAll('.reel-player-card-stub').map((el) => el.attributes('data-reel-id'))).toEqual([
+      '18',
+      '19',
+      '20'
+    ]);
+  });
 });

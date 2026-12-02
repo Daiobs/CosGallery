@@ -5,6 +5,7 @@ import type { DatabaseSync } from 'node:sqlite';
 
 import { appConfig } from '../config/env.js';
 import { databaseManager } from '../db/database.js';
+import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import {
   assertPathInsideLocalIngestRoot,
   canonicalizeLocalIngestPath,
@@ -371,6 +372,7 @@ export class LocalIngestDestinationService {
        SET preferred_local_creator_folder_id = ?, updated_at = ?
        WHERE id = ?`
     ).run(localCreatorFolderId, new Date().toISOString(), creatorId);
+    invalidateGalleryStatisticsCache();
     return this.getPreference(creatorId);
   }
 

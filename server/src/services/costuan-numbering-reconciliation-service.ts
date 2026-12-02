@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 
 import { sanitizeArchiveDirectoryName } from './archive-download-task-service.js';
+import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { preserveDownloadStagedAt } from './archive-download-activity.js';
 import { parseWorkTitle } from '../utils/work-title.js';
 import { isWorkTitleCandidate } from '../utils/work-title-candidate.js';
@@ -822,6 +823,7 @@ export class CostuanNumberingReconciliationService {
         throw new Error('Costuan numbering reconciliation did not converge to an idempotent state');
       }
       this.database.exec('COMMIT');
+      invalidateGalleryStatisticsCache();
       return {
         applied: {
           sourceWorksAdded: before.sourceWorksToAdd.length,

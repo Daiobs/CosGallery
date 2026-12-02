@@ -10,6 +10,7 @@
         @keydown="handleSurfaceKeydown"
       >
         <media-player
+          v-if="vidstackReady"
           ref="playerElement"
           class="reel-player-card__player"
           :src.prop="videoSource"
@@ -42,6 +43,12 @@
             </media-time-slider>
           </div>
         </media-player>
+        <img
+          v-else
+          class="reel-player-card__poster-fallback"
+          :src="item.thumbnailUrl"
+          :alt="item.filename"
+        />
 
         <div v-if="active && statusText" class="reel-player-card__status" role="status" aria-live="polite" @click.stop>
           <span>{{ statusText }}</span>
@@ -121,20 +128,23 @@
 
 <script setup lang="ts">
 import { folderReadingRoute } from '../utils/work-gallery';
-import 'vidstack/bundle';
 
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, ref, shallowRef } from 'vue';
 import { RouterLink } from 'vue-router';
+import type { MediaProviderLoader } from 'vidstack';
 import type { MediaPlayerElement } from 'vidstack/elements';
 
 import { useAppStore } from '../stores/app';
 import { useReelPlayback } from '../composables/useReelPlayback';
 import type { ReelItem, FolderSummary } from '../types/api';
 import { formatFolderTitle } from '../utils/folder-titles';
+import {
+  ensureVidstackLoaded,
+  getLoadedReelOriginalLoader,
+  isVidstackRegistered,
+  loadReelOriginalLoader
+} from '../utils/vidstack-loader';
 import Avatar from './Avatar.vue';
-import { ReelOriginalLoader } from '../utils/reel-original-loader';
-
-const originalLoaders = [new ReelOriginalLoader()];
 
 const props = defineProps<{
   item: ReelItem;
@@ -143,6 +153,42 @@ const props = defineProps<{
 }>();
 const appStore = useAppStore();
 const playerElement = ref<MediaPlayerElement | null>(null);
+const vidstackReady = ref(isVidstackRegistered());
+const cachedReelOriginalLoader = getLoadedReelOriginalLoader();
+const originalLoaders = shallowRef<MediaProviderLoader[]>(cachedReelOriginalLoader ? [new cachedReelOriginalLoader()] : []);
+let cardActive = true;
+
+async function ensureReelRuntime() {
+  try {
+    const tasks: Array<Promise<unknown>> = [];
+    if (!vidstackReady.value) {
+      tasks.push(ensureVidstackLoaded());
+    }
+    if (originalLoaders.value.length === 0) {
+      tasks.push(
+        loadReelOriginalLoader().then((Loader) => {
+          if (cardActive && originalLoaders.value.length === 0) {
+            originalLoaders.value = [new Loader()];
+          }
+        })
+      );
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+    if (cardActive && !vidstackReady.value) {
+      vidstackReady.value = true;
+    }
+  } catch {
+    // Keep poster fallback if async player chunk fails to load.
+  }
+}
+
+void ensureReelRuntime();
+
+onBeforeUnmount(() => {
+  cardActive = false;
+});
 const { videoSource, state, statusText, toggle, play, canUsePreview, usePreview } = useReelPlayback(
   () => props.item, () => props.active, playerElement, () => appStore.videoMuted
 );
@@ -238,7 +284,11 @@ function toggleSound() {
 }
 
 .reel-player-card__player :deep(video),
-.reel-player-card__player :deep(img) {
+.reel-player-card__player :deep(img),
+.reel-player-card__poster-fallback {
+  display: block;
+  width: 100%;
+  height: 100%;
   object-fit: contain;
   background: #000;
 }

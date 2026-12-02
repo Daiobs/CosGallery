@@ -19,6 +19,7 @@ import {
 } from '../constants/app-setting-keys.js';
 import { appConfig } from '../config/env.js';
 import { databaseManager, runInWriteTransaction, withImmediateTransaction } from '../db/database.js';
+import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { runWithAdmissionBarrier } from './local-admission-lock.js';
 import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js';
 import {
@@ -1334,6 +1335,7 @@ class ScannerService {
     this.stopHeartbeat();
     this.progressHydrated = true;
     this.progress = createIdleProgress(scanRunRepository.latestCompleted() ?? this.progress.lastCompletedScan);
+    invalidateGalleryStatisticsCache();
   }
 
   private finishRun(runId: number, summary: ScanSummary): void {
@@ -1341,6 +1343,7 @@ class ScannerService {
       ...summary,
       finished_at: new Date().toISOString()
     });
+    invalidateGalleryStatisticsCache();
   }
 
   private async applyScanErrors(summary: ScanSummary, errors: ScanErrorCollector): Promise<void> {

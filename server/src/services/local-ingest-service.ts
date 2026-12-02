@@ -12,6 +12,7 @@ import { isKnownAdvertisementImage } from '../utils/local-advertisements.js';
 import { inspectReviewFiles, matchReviewInventory, normalizeReviewPath, parseReviewArchiveInventory } from './local-ingest-review-inventory.js';
 import { readReviewRecovery, reviewHash, reviewPlanHash, reviewPlanSchema, reviewRequestSchema, type LocalIngestReviewPlan, type LocalIngestReviewRequest } from './local-ingest-review-plan.js';
 import { runWithAdmissionBarrier } from './local-admission-lock.js';
+import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 
 import { appConfig } from '../config/env.js';
 import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js';
@@ -1618,6 +1619,7 @@ export class LocalIngestService {
     try {
       const result = action();
       this.database.exec('COMMIT');
+      invalidateGalleryStatisticsCache();
       return result;
     } catch (error) {
       this.database.exec('ROLLBACK');

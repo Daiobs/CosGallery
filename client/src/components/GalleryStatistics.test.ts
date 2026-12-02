@@ -40,4 +40,47 @@ describe('canonical gallery statistics', () => {
     await nextTick();
     expect(wrapper.get('[data-stat="creators"] dd').text()).toBe('—');
   });
+
+  it('displays SWR cached statistics while status is pending and clears them on error, unavailability, or reset', async () => {
+    window.sessionStorage.setItem(
+      'cosgallery-sidebar-gallery-stats',
+      JSON.stringify({ creators: 120, works: 2450, photos: 89100 })
+    );
+
+    const { wrapper, app } = setup(null);
+    expect(wrapper.findAll('dd').map(row => row.text())).toEqual(['120', '2.5K', '89.1K']);
+    expect(wrapper.get('section.gallery-statistics').attributes('aria-busy')).toBeUndefined();
+
+    // Once app.stats loads WITHOUT galleryStatistics, SWR snapshot must NOT override live response
+    app.stats = {
+      storage: { available: true, reason: null },
+      folders: 999
+    } as AppStatus;
+    await nextTick();
+    expect(wrapper.findAll('dd').map(row => row.text())).toEqual(['—', '—', '—']);
+
+    // Reset clears cached snapshot and displays pending placeholder with aria-busy
+    app.resetProtectedState();
+    await nextTick();
+    expect(window.sessionStorage.getItem('cosgallery-sidebar-gallery-stats')).toBeNull();
+    expect(wrapper.findAll('dd').map(row => row.text())).toEqual(['—', '—', '—']);
+    expect(wrapper.get('section.gallery-statistics').attributes('aria-busy')).toBe('true');
+
+    // Live valid stats populate sessionStorage, then error clears it
+    app.stats = {
+      storage: { available: true, reason: null },
+      galleryStatistics: { creators: 5, works: 12, photos: 340 }
+    } as AppStatus;
+    await nextTick();
+    expect(JSON.parse(window.sessionStorage.getItem('cosgallery-sidebar-gallery-stats')!)).toEqual({
+      creators: 5,
+      works: 12,
+      photos: 340
+    });
+
+    app.error = 'Network lost';
+    await nextTick();
+    expect(window.sessionStorage.getItem('cosgallery-sidebar-gallery-stats')).toBeNull();
+    expect(wrapper.findAll('dd').map(row => row.text())).toEqual(['—', '—', '—']);
+  });
 });

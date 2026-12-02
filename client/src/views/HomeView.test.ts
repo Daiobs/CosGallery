@@ -392,4 +392,191 @@ describe('HomeView', () => {
     expect(wrapper.findAll('[data-feed-mode]')).toHaveLength(3);
     wrapper.unmount();
   });
+
+  it('shows feed skeleton immediately while /api/status is pending and hides it on unavailable/error/scan states', async () => {
+    let resolveStatus!: (status: AppStatus) => void;
+    vi.spyOn(galleryApi, 'fetchStats').mockImplementationOnce(() => new Promise(done => { resolveStatus = done; }));
+    vi.spyOn(galleryApi, 'fetchFeed').mockResolvedValue({ items: [], page: 1, limit: 18, total: 0, hasMore: false, mode: 'random' });
+
+    const wrapper = mountHomeView();
+    await flushPromises();
+
+    // FeedList renders with showSkeleton=true while /api/status is pending
+    const feedList = wrapper.findComponent({ name: 'FeedList' });
+    expect(feedList.exists()).toBe(true);
+    expect(feedList.props('showSkeleton')).toBe(true);
+
+    // Unavailable storage hides FeedList / skeleton cleanly
+    const unavailableStatus = createAppStatus({ isScanning: false });
+    unavailableStatus.storage.available = false;
+    resolveStatus(unavailableStatus);
+    await flushPromises();
+    expect(wrapper.findComponent({ name: 'FeedList' }).exists()).toBe(false);
+    wrapper.unmount();
+
+    // Status error hides FeedList / skeleton cleanly
+    useAppStore().resetProtectedState();
+    useFeedStore().resetForRebuild();
+    vi.mocked(galleryApi.fetchStats).mockRejectedValueOnce(new Error('status offline'));
+    const errorWrapper = mountHomeView();
+    await flushPromises();
+    expect(errorWrapper.findComponent({ name: 'FeedList' }).exists()).toBe(false);
+    errorWrapper.unmount();
+
+    // Initial scan state hides FeedList / skeleton cleanly
+    useAppStore().resetProtectedState();
+    useFeedStore().resetForRebuild();
+    useAppStore().$patch({ stats: createAppStatus({ isScanning: true }) });
+    vi.spyOn(useFeedStore(), 'loadInitial').mockResolvedValue();
+    const scanWrapper = mountHomeView();
+    await flushPromises();
+    expect(scanWrapper.findComponent({ name: 'FeedList' }).exists()).toBe(false);
+    scanWrapper.unmount();
+  });
+
+  it('launches /api/status and /api/feed in parallel when a remembered home feed mode exists', async () => {
+    window.localStorage.setItem('cosgallery-home-feed-mode', 'recent');
+    let resolveStatus!: (status: AppStatus) => void;
+    vi.spyOn(galleryApi, 'fetchStats').mockImplementationOnce(() => new Promise(done => { resolveStatus = done; }));
+    const fetch = vi.spyOn(galleryApi, 'fetchFeed').mockResolvedValue({
+      items: [],
+      page: 1,
+      limit: 18,
+      total: 0,
+      hasMore: false,
+      mode: 'recent'
+    });
+
+    const wrapper = mountHomeView();
+    await flushPromises();
+
+    // /api/feed started immediately in parallel BEFORE /api/status resolved!
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledWith(1, 18, 'recent', undefined);
+
+    const status = createAppStatus({ isScanning: false });
+    status.preferences.defaultHomeFeedMode = 'recent';
+    resolveStatus(status);
+    await flushPromises();
+
+    // Matching server default does not trigger a duplicate feed request
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(window.localStorage.getItem('cosgallery-home-feed-mode')).toBe('recent');
+    wrapper.unmount();
+  });
+
+  it('reconciles when server defaultHomeFeedMode differs from the remembered mode, unless user explicitly clicked', async () => {
+    window.localStorage.setItem('cosgallery-home-feed-mode', 'recent');
+    let resolveStatus!: (status: AppStatus) => void;
+    vi.spyOn(galleryApi, 'fetchStats').mockImplementationOnce(() => new Promise(done => { resolveStatus = done; }));
+    const fetch = vi.spyOn(galleryApi, 'fetchFeed').mockImplementation(async (page, limit, mode) => ({
+      items: [],
+      page,
+      limit,
+      total: 0,
+      hasMore: false,
+      mode
+    }));
+
+    const wrapper = mountHomeView();
+    await flushPromises();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenNthCalledWith(1, 1, 18, 'recent', undefined);
+
+    const status = createAppStatus({ isScanning: false });
+    status.preferences.defaultHomeFeedMode = 'rediscover';
+    resolveStatus(status);
+    await flushPromises();
+
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch).toHaveBeenNthCalledWith(2, 1, 18, 'rediscover', undefined);
+    expect(window.localStorage.getItem('cosgallery-home-feed-mode')).toBe('rediscover');
+    wrapper.unmount();
+
+    // Now verify explicit user click wins over server default
+    useAppStore().resetProtectedState();
+    useFeedStore().resetForRebuild();
+    fetch.mockClear();
+    window.localStorage.setItem('cosgallery-home-feed-mode', 'recent');
+    let resolveStatus2!: (status: AppStatus) => void;
+    vi.mocked(galleryApi.fetchStats).mockImplementationOnce(() => new Promise(done => { resolveStatus2 = done; }));
+
+    const wrapper2 = mountHomeView();
+    await flushPromises();
+    await wrapper2.get('[data-feed-mode="rediscover"]').trigger('click');
+    await flushPromises();
+    expect(fetch).toHaveBeenLastCalledWith(1, 18, 'rediscover', undefined);
+
+    const status2 = createAppStatus({ isScanning: false });
+    status2.preferences.defaultHomeFeedMode = 'random';
+    resolveStatus2(status2);
+    await flushPromises();
+
+    // User click wins: still on rediscover, never switched to random
+    expect(fetch).toHaveBeenLastCalledWith(1, 18, 'rediscover', undefined);
+    expect(wrapper2.get('[data-feed-mode="rediscover"]').attributes('aria-pressed')).toBe('true');
+    wrapper2.unmount();
+  });
+
+  it('cancels and clears a speculative remembered-mode feed when storage turns out unavailable', async () => {
+    window.localStorage.setItem('cosgallery-home-feed-mode', 'recent');
+    let resolveStatus!: (status: AppStatus) => void;
+    let resolveFeed!: (payload: Awaited<ReturnType<typeof galleryApi.fetchFeed>>) => void;
+    vi.spyOn(galleryApi, 'fetchStats').mockImplementationOnce(() => new Promise(done => { resolveStatus = done; }));
+    vi.spyOn(galleryApi, 'fetchFeed').mockImplementationOnce(() => new Promise(done => { resolveFeed = done; }));
+
+    const wrapper = mountHomeView();
+    await flushPromises();
+
+    const unavailableStatus = createAppStatus({ isScanning: false });
+    unavailableStatus.storage.available = false;
+    resolveStatus(unavailableStatus);
+    await flushPromises();
+
+    // Even if speculative feed resolves late, it must be discarded cleanly
+    resolveFeed({
+      items: [createMomentCapsule('late-1', 'Late').coverImage],
+      page: 1,
+      limit: 18,
+      total: 1,
+      hasMore: false,
+      mode: 'recent'
+    });
+    await flushPromises();
+
+    expect(useFeedStore().items).toHaveLength(0);
+    expect(useFeedStore().initialized).toBe(false);
+    expect(wrapper.findComponent({ name: 'EmptyState' }).exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it('renders SWR cached mode circle covers while loading and clears them when unavailable', async () => {
+    window.sessionStorage.setItem(
+      'cosgallery-home-mode-covers',
+      JSON.stringify(['/thumbs/swr-1.webp', '/thumbs/swr-2.webp', '/thumbs/swr-3.webp'])
+    );
+    let resolveStatus!: (status: AppStatus) => void;
+    vi.spyOn(galleryApi, 'fetchStats').mockImplementationOnce(() => new Promise(done => { resolveStatus = done; }));
+
+    const wrapper = mountHomeView();
+    await flushPromises();
+
+    expect(wrapper.get('[data-feed-mode="recent"] img').attributes('src')).toBe('/thumbs/swr-1.webp');
+    expect(wrapper.get('[data-feed-mode="rediscover"] img').attributes('src')).toBe('/thumbs/swr-2.webp');
+    expect(wrapper.get('[data-feed-mode="random"] img').attributes('src')).toBe('/thumbs/swr-3.webp');
+
+    // Stale SWR cover error still falls back cleanly to icon
+    await wrapper.get('[data-feed-mode="recent"] img').trigger('error');
+    expect(wrapper.get('[data-feed-mode="recent"]').find('img').exists()).toBe(false);
+    expect(wrapper.get('[data-feed-mode="recent"] .story-rail__fallback').exists()).toBe(true);
+
+    // Unavailable storage clears cached covers
+    const unavailableStatus = createAppStatus({ isScanning: false });
+    unavailableStatus.storage.available = false;
+    resolveStatus(unavailableStatus);
+    await flushPromises();
+
+    expect(window.sessionStorage.getItem('cosgallery-home-mode-covers')).toBeNull();
+    wrapper.unmount();
+  });
 });

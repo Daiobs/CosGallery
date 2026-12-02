@@ -14,6 +14,7 @@ import {
   PREVIOUS_GALLERY_ROOT_SETTING_KEY
 } from '../constants/app-setting-keys.js';
 import { databaseManager, withImmediateTransaction } from '../db/database.js';
+import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { appSettingsRepository, folderRepository, imageRepository } from '../db/repositories.js';
 import type { ImageRecord } from '../types/models.js';
 import {
@@ -1505,6 +1506,7 @@ export function applyRelocation(
   });
 
   libraryIdentityService.resetSessionBaseline(database);
+  invalidateGalleryStatisticsCache();
 
   return {
     ok: true,

@@ -7,6 +7,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 
 import { databaseManager } from '../db/database.js';
+import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { libraryIdentityService } from './library-identity-service.js';
 import { LocalSourceReuseService } from './local-source-reuse-service.js';
 import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js';
@@ -213,6 +214,7 @@ function withTransaction<T>(database: DatabaseSync, operation: () => T): T {
   try {
     const result = operation();
     database.exec(ownWriteTransaction ? 'COMMIT' : 'RELEASE archive_catalog_import');
+    invalidateGalleryStatisticsCache();
     return result;
   } catch (error) {
     database.exec(ownWriteTransaction ? 'ROLLBACK' : 'ROLLBACK TO archive_catalog_import; RELEASE archive_catalog_import');

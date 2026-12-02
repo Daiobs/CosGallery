@@ -39,6 +39,17 @@ if (
   });
 }
 
+if (
+  !window.sessionStorage ||
+  typeof window.sessionStorage.clear !== 'function' ||
+  typeof window.sessionStorage.getItem !== 'function'
+) {
+  Object.defineProperty(window, 'sessionStorage', {
+    configurable: true,
+    value: createMemoryStorage()
+  });
+}
+
 if (!globalThis.matchMedia) {
   Object.defineProperty(globalThis, 'matchMedia', {
     writable: true,
@@ -90,6 +101,7 @@ config.global.plugins = [...(config.global.plugins ?? []), i18n];
 
 afterEach(() => {
   window.localStorage.clear();
+  window.sessionStorage.clear();
   i18n.global.locale.value = 'en';
   syncDocumentLanguage('en');
 });
