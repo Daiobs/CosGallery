@@ -799,7 +799,7 @@ describe.sequential('W1-S2A persistence fail-closed, init-db, auth state machine
           ok: false,
           readiness: 'degraded',
           authState: 'corrupt',
-          storage: { available: true, persistenceMode: 'persistent', libraryIdentityState: 'unverified' },
+          storage: { available: true, persistenceMode: 'persistent', libraryIdentityState: 'uninitialized' },
           capabilities: {
             databaseWritable: true,
             libraryReadable: false,
@@ -1052,7 +1052,7 @@ describe.sequential('W1-S2A persistence fail-closed, init-db, auth state machine
             available: true,
             usingInMemoryDatabase: true,
             persistenceMode: 'explicit_memory',
-            libraryIdentityState: 'unverified'
+            libraryIdentityState: 'uninitialized'
           },
           capabilities: {
             databaseWritable: false,
@@ -1241,7 +1241,7 @@ describe.sequential('W1-S2A persistence fail-closed, init-db, auth state machine
             reason: null,
             usingInMemoryDatabase: false,
             persistenceMode: 'persistent',
-            libraryIdentityState: 'unverified'
+            libraryIdentityState: 'uninitialized'
           },
           capabilities: {
             databaseWritable: true,

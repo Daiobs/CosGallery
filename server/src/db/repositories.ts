@@ -4544,6 +4544,10 @@ export const scanRunRepository = {
     );
   },
 
+  getById(id: number): ScanRunRecord | undefined {
+    return database.prepare('SELECT * FROM scan_runs WHERE id = ?').get(id) as ScanRunRecord | undefined;
+  },
+
   latest(): ScanRunRecord | undefined {
     return database.prepare('SELECT * FROM scan_runs ORDER BY id DESC LIMIT 1').get() as ScanRunRecord | undefined;
   },

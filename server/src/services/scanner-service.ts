@@ -44,6 +44,11 @@ import {
 import { log } from './log-service.js';
 import { placeResolutionService } from './place-service.js';
 import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
+import {
+  libraryIdentityService,
+  type LibraryIdentityPreflightResult,
+  type LibraryIdentityState
+} from './library-identity-service.js';
 import { storageService } from './storage-service.js';
 import {
   CreatorWorkPostTopologyError,
@@ -106,11 +111,57 @@ export interface ScopedAdmissionIssue {
   detail?: string;
 }
 
-export type CosCreatorScanResult = ScanRunRecord & { admissionIssue?: ScopedAdmissionIssue };
+export type ScanSafetyGuardReasonCode =
+  | 'LIBRARY_ROOT_MISSING'
+  | 'LIBRARY_ROOT_TOPOLOGY_INVALID'
+  | 'EMPTY_LIBRARY_ROOT'
+  | 'LIBRARY_IDENTITY_MISMATCH'
+  | 'LIBRARY_RELOCATION_REQUIRED'
+  | 'MASS_CREATOR_DISAPPEARANCE'
+  | 'MASS_WORK_DISAPPEARANCE'
+  | 'SINGLE_CREATOR_WIPED'
+  | 'DISCOVERY_IO_ERROR'
+  | 'CONFIRMATION_INVALID_OR_EXPIRED'
+  | 'CONFIRMATION_MISMATCH'
+  | 'CATALOG_ROOT_REVERIFY_FAILED';
+
+export interface ScanSafetyGuardMetrics {
+  indexedActiveCreators: number;
+  discoveredActiveCreators: number;
+  unexplainedMissingCreators: number;
+  indexedActiveWorks: number;
+  unexplainedMissingWorks: number;
+  wipedCreators: string[];
+  ioErrorCount: number;
+}
+
+export interface ScanSafetyGuardReport {
+  blocked: boolean;
+  code: ScanSafetyGuardReasonCode;
+  rule: 'IDENTITY' | 'R1' | 'R2' | 'R3' | 'R4' | 'R5' | 'CONFIRMATION' | 'CATALOG_REVERIFY';
+  message: string;
+  identityState: LibraryIdentityState;
+  canConfirm: boolean;
+  missingDigest: string | null;
+  missingDigestExpiresAt: string | null;
+  partialWriteWithoutAbsenceCommit: boolean;
+  metrics: ScanSafetyGuardMetrics;
+}
+
+export type ScanRunResult = ScanRunRecord & {
+  identityState?: LibraryIdentityState;
+  discoveryTrusted?: boolean;
+  safetyGuard?: ScanSafetyGuardReport;
+};
+
+export type CosCreatorScanResult = ScanRunResult & { admissionIssue?: ScopedAdmissionIssue };
 
 interface ScanSummary {
   runId?: number;
   admissionIssue?: ScopedAdmissionIssue;
+  identityState?: LibraryIdentityState;
+  discoveryTrusted?: boolean;
+  safetyGuard?: ScanSafetyGuardReport;
   status: string;
   scanned_files: number;
   new_files: number;
@@ -252,6 +303,7 @@ interface DerivativeProcessingSummary {
 
 interface FullScanContextOptions {
   rebuildDerivativeReuseIndex?: RebuildDerivativeReuseIndex;
+  isLibraryRebuild?: boolean;
   creatorNames?: string[];
   workFolderName?: string;
 }
@@ -754,14 +806,30 @@ class ScannerService {
     return 'idle';
   }
 
-  async scanAll(reason = 'manual', options: EnqueueScanOptions = {}): Promise<ScanRunRecord | undefined> {
+  private resolveScanRunResult(summary: ScanSummary): ScanRunResult | undefined {
+    const run =
+      summary.runId !== undefined
+        ? scanRunRepository.getById(summary.runId)
+        : scanRunRepository.latest();
+    if (!run) {
+      return undefined;
+    }
+    return {
+      ...run,
+      ...(summary.identityState !== undefined ? { identityState: summary.identityState } : {}),
+      ...(summary.discoveryTrusted !== undefined ? { discoveryTrusted: summary.discoveryTrusted } : {}),
+      ...(summary.safetyGuard !== undefined ? { safetyGuard: summary.safetyGuard } : {})
+    };
+  }
+
+  async scanAll(reason = 'manual', options: EnqueueScanOptions = {}): Promise<ScanRunResult | undefined> {
     const resolvedOptions = resolveFullScanOptions({
       allowDerivativeMigration: reason !== 'startup' && !reason.startsWith('watcher'),
       ...options
     });
 
-    await this.enqueue(async () => this.performFullScan(reason, resolvedOptions), options);
-    return scanRunRepository.latest();
+    const summary = await this.enqueue(async () => this.performFullScan(reason, resolvedOptions), options);
+    return this.resolveScanRunResult(summary);
   }
 
   async scanCosCreators(
@@ -798,7 +866,7 @@ class ScannerService {
       options
     );
     // Use this queued job's run, never the latest row from an unrelated queued scan.
-    const run = databaseManager.connection.prepare('SELECT * FROM scan_runs WHERE id=?').get(summary.runId!) as ScanRunRecord | undefined;
+    const run = this.resolveScanRunResult(summary);
     return run && summary.admissionIssue ? { ...run, admissionIssue: summary.admissionIssue } : run;
   }
 
@@ -838,7 +906,7 @@ class ScannerService {
     }
   }
 
-  async rebuildLibraryIndex(reason = 'rebuild'): Promise<ScanRunRecord | undefined> {
+  async rebuildLibraryIndex(reason = 'rebuild'): Promise<ScanRunResult | undefined> {
     maintenanceRepository.assertLibraryIndexResetAllowed();
     // Backup runs before queue/maintenance/admission locks, so a failed backup
     // cannot clear the index or deadlock recursively with the scan barrier.
@@ -850,16 +918,16 @@ class ScannerService {
       allowDerivativeMigration: true
     });
 
-    await this.enqueue(async () => this.performLibraryRebuild(reason, resolvedOptions));
-    return scanRunRepository.latest();
+    const summary = await this.enqueue(async () => this.performLibraryRebuild(reason, resolvedOptions));
+    return this.resolveScanRunResult(summary);
   }
 
-  async rebuildThumbnails(reason = 'rebuild-thumbnails'): Promise<ScanRunRecord | undefined> {
-    await this.enqueue(async () => this.performThumbnailRebuild(reason));
-    return scanRunRepository.latest();
+  async rebuildThumbnails(reason = 'rebuild-thumbnails'): Promise<ScanRunResult | undefined> {
+    const summary = await this.enqueue(async () => this.performThumbnailRebuild(reason));
+    return this.resolveScanRunResult(summary);
   }
 
-  async scanChangedPaths(relativePaths: string[], reason = 'watcher'): Promise<ScanRunRecord | undefined> {
+  async scanChangedPaths(relativePaths: string[], reason = 'watcher'): Promise<ScanRunResult | undefined> {
     if (relativePaths.length === 0) {
       return scanRunRepository.latest();
     }
@@ -869,12 +937,12 @@ class ScannerService {
         repairUnchangedDerivatives: false,
         allowDerivativeMigration: false
       });
-      await this.enqueue(async () => this.performFullScan(reason, options));
-      return scanRunRepository.latest();
+      const summary = await this.enqueue(async () => this.performFullScan(reason, options));
+      return this.resolveScanRunResult(summary);
     }
 
-    await this.enqueue(async () => this.performIncrementalScan(relativePaths, reason));
-    return scanRunRepository.latest();
+    const summary = await this.enqueue(async () => this.performIncrementalScan(relativePaths, reason));
+    return this.resolveScanRunResult(summary);
   }
 
   private async enqueue(job: () => Promise<ScanSummary>, options: EnqueueScanOptions = {}): Promise<ScanSummary> {
@@ -1093,13 +1161,39 @@ class ScannerService {
     summary.warning_text = `${warnings.sampleText.slice(0, sampleLimit)}${reportNotice}`;
   }
 
-  private finishUnavailableRun(runId: number, reason: string): ScanSummary {
-    const storageState = storageService.refreshAvailability();
-    const summary = {
+  private finishUnavailableRun(runId: number, reason: string, storageState = storageService.refreshAvailability()): ScanSummary {
+    const isTopologyInvalid = storageState.galleryRootStatus === 'topology_invalid';
+    const code: ScanSafetyGuardReasonCode = isTopologyInvalid ? 'LIBRARY_ROOT_TOPOLOGY_INVALID' : 'LIBRARY_ROOT_MISSING';
+    const identityState: LibraryIdentityState = isTopologyInvalid ? 'topology_invalid' : 'missing_root';
+    const message = storageState.reason ?? 'Configured library storage is unavailable';
+    const safetyGuard: ScanSafetyGuardReport = {
+      blocked: true,
+      code,
+      rule: 'IDENTITY',
+      message,
+      identityState,
+      canConfirm: false,
+      missingDigest: null,
+      missingDigestExpiresAt: null,
+      partialWriteWithoutAbsenceCommit: false,
+      metrics: {
+        indexedActiveCreators: 0,
+        discoveredActiveCreators: 0,
+        unexplainedMissingCreators: 0,
+        indexedActiveWorks: 0,
+        unexplainedMissingWorks: 0,
+        wipedCreators: [],
+        ioErrorCount: 0
+      }
+    };
+    const summary: ScanSummary = {
       ...createEmptySummary(),
       runId,
-      status: 'skipped_unavailable',
-      error_text: storageState.reason ?? 'Configured library storage is unavailable'
+      identityState,
+      discoveryTrusted: false,
+      safetyGuard,
+      status: isTopologyInvalid ? 'failed' : 'skipped_unavailable',
+      error_text: `[SAFETY_GUARD:${code}] ${message}`
     };
 
     this.finishRun(runId, summary);
@@ -1108,8 +1202,61 @@ class ScannerService {
     log.info(
       joinLogParts([
         `Skipped scan (${reason})`,
-        'storage unavailable',
+        isTopologyInvalid ? 'invalid library root topology' : 'storage unavailable',
         storageState.reason
+      ])
+    );
+
+    return summary;
+  }
+
+  private finishIdentityBlockedRun(
+    runId: number,
+    reason: string,
+    preflight: LibraryIdentityPreflightResult
+  ): ScanSummary {
+    const code: ScanSafetyGuardReasonCode = preflight.reasonCode ?? 'LIBRARY_IDENTITY_MISMATCH';
+    const message = preflight.detail ?? preflight.sanitizedReason ?? 'Library root identity preflight failed.';
+    const safetyGuard: ScanSafetyGuardReport = {
+      blocked: true,
+      code,
+      rule: 'IDENTITY',
+      message,
+      identityState: preflight.state,
+      canConfirm: false,
+      missingDigest: null,
+      missingDigestExpiresAt: null,
+      partialWriteWithoutAbsenceCommit: false,
+      metrics: {
+        indexedActiveCreators: preflight.indexedTopLevelCount,
+        discoveredActiveCreators: preflight.matchedTopLevelCount,
+        unexplainedMissingCreators: Math.max(0, preflight.indexedTopLevelCount - preflight.matchedTopLevelCount),
+        indexedActiveWorks: 0,
+        unexplainedMissingWorks: 0,
+        wipedCreators: [],
+        ioErrorCount: 0
+      }
+    };
+    const status = preflight.state === 'missing_root' ? 'skipped_unavailable' : 'failed';
+    const summary: ScanSummary = {
+      ...createEmptySummary(),
+      runId,
+      identityState: preflight.state,
+      discoveryTrusted: false,
+      safetyGuard,
+      status,
+      error_text: `[SAFETY_GUARD:${code}] ${message}`
+    };
+
+    this.finishRun(runId, summary);
+    this.finishProgress();
+
+    log.error(
+      joinLogParts([
+        `Blocked scan (${reason})`,
+        formatStep('identity-state', preflight.state),
+        formatStep('code', code),
+        message
       ])
     );
 
@@ -2303,7 +2450,8 @@ class ScannerService {
     appSettingsRepository.remove(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY);
 
     const summary = await this.performFullScan(reason, options, {
-      rebuildDerivativeReuseIndex
+      rebuildDerivativeReuseIndex,
+      isLibraryRebuild: true
     });
     if (summary.status !== 'failed' && summary.status !== 'skipped_unavailable') {
       this.clearLibraryRebuildRequirement();
@@ -2320,6 +2468,7 @@ class ScannerService {
 
     const runId = scanRunRepository.start();
     const summary = createEmptySummary();
+    summary.runId = runId;
     const errors = new ScanErrorCollector(runId, reason);
     let derivativeSummary: DerivativeProcessingSummary = {
       durationMs: 0,
@@ -2329,8 +2478,14 @@ class ScannerService {
     };
     const rebuildStartedAt = performance.now();
 
-    if (!storageService.refreshAvailability().libraryAvailable) {
-      return this.finishUnavailableRun(runId, reason);
+    const storageState = storageService.refreshAvailability();
+    if (!storageState.libraryAvailable) {
+      return this.finishUnavailableRun(runId, reason, storageState);
+    }
+
+    const identityPreflight = libraryIdentityService.preflight();
+    if (identityPreflight.blocking) {
+      return this.finishIdentityBlockedRun(runId, reason, identityPreflight);
     }
 
     this.beginProgress(reason, runId);
@@ -2459,9 +2614,22 @@ class ScannerService {
       : null;
     const workScoped = contextOptions.workFolderName !== undefined;
 
-    if (!storageService.refreshAvailability().libraryAvailable) {
-      return this.finishUnavailableRun(runId, reason);
+    const storageState = storageService.refreshAvailability();
+    if (!storageState.libraryAvailable) {
+      return this.finishUnavailableRun(runId, reason, storageState);
     }
+
+    const identityPreflight = libraryIdentityService.preflight();
+    if (
+      identityPreflight.blocking
+      && !(contextOptions.isLibraryRebuild && identityPreflight.state === 'relocation_required')
+    ) {
+      if (identityPreflight.state === 'relocation_required' && !this.isLibraryRebuildRequired() && normalizedStoredGalleryRoot) {
+        this.markLibraryRebuildRequired(normalizedStoredGalleryRoot);
+      }
+      return this.finishIdentityBlockedRun(runId, reason, identityPreflight);
+    }
+    summary.identityState = identityPreflight.state;
 
     this.beginProgress(reason, runId);
     log.info(
@@ -2817,6 +2985,7 @@ class ScannerService {
     }
 
     this.finishRun(runId, summary);
+    summary.discoveryTrusted = summary.status === 'completed' && !errors.hasErrors && !summary.safetyGuard?.blocked;
     log.table(`Finished full scan (${reason})`, [
       ['Status', summary.status],
       ['Files', summary.scanned_files],
@@ -2836,13 +3005,21 @@ class ScannerService {
     assertStoragePersistentWritable(storageService, 'incremental library scan');
     const runId = scanRunRepository.start();
     const summary = createEmptySummary();
+    summary.runId = runId;
     const errors = new ScanErrorCollector(runId, reason);
     const derivativeJobs = new Map<string, DerivativeJob>();
     let fallbackReason: string | null = null;
 
-    if (!storageService.refreshAvailability().libraryAvailable) {
-      return this.finishUnavailableRun(runId, reason);
+    const storageState = storageService.refreshAvailability();
+    if (!storageState.libraryAvailable) {
+      return this.finishUnavailableRun(runId, reason, storageState);
     }
+
+    const identityPreflight = libraryIdentityService.preflight();
+    if (identityPreflight.blocking) {
+      return this.finishIdentityBlockedRun(runId, reason, identityPreflight);
+    }
+    summary.identityState = identityPreflight.state;
 
     const normalizedPaths = [...new Set(relativePaths.map((value) => normalizePath(value)).filter(Boolean))];
     const impactedSourceFolders = new Set<string>();

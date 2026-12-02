@@ -57,6 +57,12 @@ import { createRateLimiter } from '../middleware/rate-limit.js';
 import { LIBRARY_REBUILD_REQUIRED_MESSAGE, scannerService } from '../services/scanner-service.js';
 import { resolvePersistenceMode } from '../db/database-open-guard.js';
 import { storageService } from '../services/storage-service.js';
+import {
+  formatSanitizedLibraryIdentityReason,
+  isBlockingLibraryIdentityState,
+  libraryIdentityService,
+  type LibraryIdentityState
+} from '../services/library-identity-service.js';
 import { watcherService } from '../services/watcher-service.js';
 import { serveDerivativeForImage } from './lazy-derivatives.js';
 import { logRequestFailure, sendUnexpectedError } from '../middleware/http-errors.js';
@@ -676,8 +682,19 @@ router.get('/health', (_request, response) => {
   const usingInMemoryDatabase = storageState.usingInMemoryDatabase;
   const authState = authService.getAuthState();
   const databaseWritable = persistenceMode === 'persistent' && !usingInMemoryDatabase;
-  const libraryAvailable = storageState.libraryAvailable;
-  const libraryIdentityState = libraryAvailable ? 'unverified' : 'missing_root';
+  const baseLibraryAvailable = storageState.libraryAvailable;
+
+  let libraryIdentityState: LibraryIdentityState;
+  if (!baseLibraryAvailable) {
+    libraryIdentityState = storageState.galleryRootStatus === 'topology_invalid' ? 'topology_invalid' : 'missing_root';
+  } else if (persistenceMode === 'blocked') {
+    libraryIdentityState = 'unverified';
+  } else {
+    libraryIdentityState = libraryIdentityService.preflight().state;
+  }
+
+  const identityBlocking = isBlockingLibraryIdentityState(libraryIdentityState);
+  const libraryAvailable = baseLibraryAvailable && !identityBlocking;
   const draining = false;
   const libraryReadable = libraryAvailable && persistenceMode !== 'blocked' && authState !== 'corrupt';
   const libraryMutationsAllowed = databaseWritable && libraryAvailable && authState !== 'corrupt' && !draining;
@@ -687,7 +704,7 @@ router.get('/health', (_request, response) => {
   const reason = persistenceMode === 'blocked'
     ? 'Configured database is unavailable.'
     : !libraryAvailable
-      ? 'Configured library storage is unavailable.'
+      ? (formatSanitizedLibraryIdentityReason(libraryIdentityState) ?? 'Configured library storage is unavailable.')
       : usingInMemoryDatabase
         ? 'Configured database is running in non-persistent memory mode.'
         : null;
@@ -2203,6 +2220,27 @@ router.post(
     }
 
     const lastScan = await scannerService.scanAll('manual');
+    if (lastScan?.safetyGuard?.blocked) {
+      const status = lastScan.safetyGuard.code === 'LIBRARY_ROOT_MISSING' ? 503 : 409;
+      response.status(status).json({
+        ok: false,
+        code: lastScan.safetyGuard.code,
+        message: lastScan.safetyGuard.message,
+        lastScan,
+        safetyGuard: lastScan.safetyGuard
+      });
+      return;
+    }
+    if (!lastScan || lastScan.status !== 'completed') {
+      const status = lastScan?.status === 'skipped_unavailable' ? 503 : 409;
+      response.status(status).json({
+        ok: false,
+        code: lastScan?.status === 'skipped_unavailable' ? 'LIBRARY_STORAGE_UNAVAILABLE' : 'SCAN_NOT_COMPLETED',
+        message: lastScan?.error_text ?? '图库扫描未完整完成，已跳过账本刷新。',
+        lastScan
+      });
+      return;
+    }
     await watcherService.start();
     let archiveCatalog: ArchiveCatalogPipelineResult;
     try {

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 
 import { appConfig } from '../config/env.js';
 import {
@@ -13,6 +14,8 @@ import { log } from './log-service.js';
 
 export { resolvePersistenceMode, type PersistenceMode };
 
+export type GalleryRootProbeStatus = 'ok' | 'missing_root' | 'topology_invalid';
+
 export interface StorageState {
   libraryAvailable: boolean;
   reason: string | null;
@@ -20,16 +23,22 @@ export interface StorageState {
   databasePath: string;
   persistenceMode?: PersistenceMode;
   databaseErrorCode?: DatabaseOpenGuardErrorCode | null;
+  galleryRootStatus?: GalleryRootProbeStatus;
 }
 
 interface DirectoryStatus {
   available: boolean;
   reason: string | null;
+  rootStatus?: GalleryRootProbeStatus;
 }
 
 function formatDirectoryError(label: string, directoryPath: string, error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   return `${label} unavailable at ${directoryPath}: ${message}`;
+}
+
+function getErrnoCode(error: unknown): string | undefined {
+  return (error as NodeJS.ErrnoException | null | undefined)?.code;
 }
 
 class StorageService {
@@ -42,7 +51,8 @@ class StorageService {
     usingInMemoryDatabase: false,
     databasePath: appConfig.databasePath,
     persistenceMode: 'persistent',
-    databaseErrorCode: null
+    databaseErrorCode: null,
+    galleryRootStatus: 'ok'
   };
 
   prepareStartup(): StorageState {
@@ -105,7 +115,8 @@ class StorageService {
       usingInMemoryDatabase,
       databasePath,
       persistenceMode,
-      databaseErrorCode
+      databaseErrorCode,
+      galleryRootStatus: libraryAvailability.rootStatus ?? (libraryAvailability.available ? 'ok' : 'missing_root')
     };
     this.prepared = true;
 
@@ -127,7 +138,8 @@ class StorageService {
       libraryAvailable: libraryAvailability.available,
       reason: libraryAvailability.reason,
       persistenceMode: this.databaseBlockedCode ? 'blocked' : current.persistenceMode,
-      databaseErrorCode: this.databaseBlockedCode
+      databaseErrorCode: this.databaseBlockedCode,
+      galleryRootStatus: libraryAvailability.rootStatus ?? (libraryAvailability.available ? 'ok' : 'missing_root')
     };
 
     return this.state;
@@ -188,41 +200,107 @@ class StorageService {
   }
 
   private checkLibraryAvailability(): DirectoryStatus {
-    const issues = [
-      this.ensureDirectory(appConfig.galleryRoot, 'Gallery directory'),
-      this.ensureDirectory(appConfig.thumbnailsDir, 'Thumbnails directory'),
-      this.ensureDirectory(appConfig.previewsDir, 'Previews directory')
-    ]
+    const galleryStatus = this.probeGalleryRootReadOnly(appConfig.galleryRoot, 'Gallery directory');
+    const thumbnailsStatus = this.probeWritableCacheDirectoryReadOnly(appConfig.thumbnailsDir, 'Thumbnails directory');
+    const previewsStatus = this.probeWritableCacheDirectoryReadOnly(appConfig.previewsDir, 'Previews directory');
+
+    const issues = [galleryStatus, thumbnailsStatus, previewsStatus]
       .filter((entry) => !entry.available)
       .map((entry) => entry.reason)
       .filter((entry): entry is string => Boolean(entry));
 
     return {
       available: issues.length === 0,
-      reason: issues.length > 0 ? issues.join(' | ') : null
+      reason: issues.length > 0 ? issues.join(' | ') : null,
+      rootStatus: galleryStatus.rootStatus ?? (galleryStatus.available ? 'ok' : 'missing_root')
     };
   }
 
-  private ensureDirectory(directoryPath: string, label: string): DirectoryStatus {
+  /**
+   * Read-only probe for GALLERY_ROOT. Never calls mkdirSync.
+   * Rejects missing directories, non-directories, and symlinks/junctions.
+   */
+  private probeGalleryRootReadOnly(directoryPath: string, label: string): DirectoryStatus {
     try {
-      fs.mkdirSync(directoryPath, { recursive: true });
-
-      if (!fs.statSync(directoryPath).isDirectory()) {
+      const stats = fs.lstatSync(directoryPath);
+      if (stats.isSymbolicLink() || !stats.isDirectory()) {
         return {
           available: false,
-          reason: `${label} path is not a directory: ${directoryPath}`
+          rootStatus: 'topology_invalid',
+          reason: `${label} path is not a direct directory: ${directoryPath}`
         };
       }
-
+      fs.accessSync(directoryPath, fs.constants.R_OK);
       return {
         available: true,
+        rootStatus: 'ok',
         reason: null
       };
     } catch (error) {
       return {
         available: false,
+        rootStatus: 'missing_root',
         reason: formatDirectoryError(label, directoryPath, error)
       };
+    }
+  }
+
+  /**
+   * Read-only probe for derivative cache roots (thumbnails / previews).
+   * Never calls mkdirSync during health/status probing. If the leaf directory does
+   * not exist yet, validates that its immediate parent is an existing, non-symlink,
+   * writable directory without creating anything.
+   */
+  private probeWritableCacheDirectoryReadOnly(directoryPath: string, label: string): DirectoryStatus {
+    const resolvedPath = path.resolve(directoryPath);
+    try {
+      const stats = fs.lstatSync(resolvedPath);
+      if (stats.isSymbolicLink() || !stats.isDirectory()) {
+        return {
+          available: false,
+          reason: `${label} path is not a direct directory: ${directoryPath}`
+        };
+      }
+      fs.accessSync(resolvedPath, fs.constants.R_OK | fs.constants.W_OK);
+      return {
+        available: true,
+        reason: null
+      };
+    } catch (error) {
+      if (getErrnoCode(error) !== 'ENOENT') {
+        return {
+          available: false,
+          reason: formatDirectoryError(label, directoryPath, error)
+        };
+      }
+
+      const parentPath = path.dirname(resolvedPath);
+      if (!parentPath || parentPath === resolvedPath) {
+        return {
+          available: false,
+          reason: formatDirectoryError(label, directoryPath, error)
+        };
+      }
+
+      try {
+        const parentStats = fs.lstatSync(parentPath);
+        if (parentStats.isSymbolicLink() || !parentStats.isDirectory()) {
+          return {
+            available: false,
+            reason: `${label} parent path is not a direct directory: ${parentPath}`
+          };
+        }
+        fs.accessSync(parentPath, fs.constants.R_OK | fs.constants.W_OK);
+        return {
+          available: true,
+          reason: null
+        };
+      } catch (parentError) {
+        return {
+          available: false,
+          reason: formatDirectoryError(label, directoryPath, parentError)
+        };
+      }
     }
   }
 }
