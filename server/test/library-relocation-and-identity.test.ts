@@ -1280,5 +1280,35 @@ describe.sequential('W2-S1C: Cross-Restart Library Identity & Non-Destructive Tw
       expect(verified.blocking).toBe(false);
       expect(verified.libraryId).toBe(originalLibraryId);
     });
+
+    it('invalidates planDigest inside BEGIN IMMEDIATE if newRoot is physically swapped between preview and apply', async () => {
+      const env = await setupIsolatedEnv('relocate-swap-toctou');
+      const oldRoot = env.paths.galleryRoot;
+      const newRoot = path.join(env.paths.root, 'gallery-swapped-target');
+      const decoyRoot = path.join(env.paths.root, 'gallery-decoy-target');
+      await createMediaFile(oldRoot, 'CreatorSwap/Work01/01.jpg', 'swap-payload-01');
+      expect((await env.current.scannerService.scanAll('initial'))?.status).toBe('completed');
+
+      await copyDirectoryRecursive(oldRoot, newRoot);
+      const preview = env.current.relocationModule.previewRelocation(newRoot);
+      expect(preview.canApply).toBe(true);
+
+      // Swap newRoot at the exact same path with a physically distinct directory holding identical files.
+      await copyDirectoryRecursive(oldRoot, decoyRoot);
+      await fs.rm(newRoot, { recursive: true, force: true });
+      await fs.rename(decoyRoot, newRoot);
+
+      expect(() =>
+        env.current.relocationModule.applyRelocation(newRoot, {
+          planDigest: preview.planDigest
+        })
+      ).toThrowError(expect.objectContaining({ code: 'PLAN_DIGEST_MISMATCH' }));
+
+      // Stored gallery root and images must remain completely untouched after rollback.
+      const imageRow = env.current.db
+        .prepare('SELECT absolute_path FROM images WHERE relative_path = ?')
+        .get('CreatorSwap/Work01/01.jpg') as { absolute_path: string };
+      expect(imageRow.absolute_path).toContain(oldRoot);
+    });
   });
 });

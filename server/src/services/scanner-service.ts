@@ -72,6 +72,7 @@ import {
   type ScanSafetyGuardReport
 } from './scan-safety-gate.js';
 import { storageService } from './storage-service.js';
+import { shutdownCoordinator } from './shutdown-coordinator.js';
 import {
   assertValidStorageTopology,
   buildAppStorageTopologySnapshot,
@@ -867,6 +868,7 @@ class ScannerService {
   }
 
   async scanAll(reason = 'manual', options: EnqueueScanOptions = {}): Promise<ScanRunResult | undefined> {
+    shutdownCoordinator.assertNotDraining('library scan');
     const resolvedOptions = resolveFullScanOptions({
       allowDerivativeMigration: reason !== 'startup' && !reason.startsWith('watcher'),
       ...options
@@ -1088,6 +1090,7 @@ class ScannerService {
   }
 
   async rebuildLibraryIndex(reason = 'rebuild'): Promise<ScanRunResult | undefined> {
+    shutdownCoordinator.assertNotDraining('library index rebuild');
     maintenanceRepository.assertLibraryIndexResetAllowed();
     assertValidStorageTopology(buildAppStorageTopologySnapshot());
     const storageState = storageService.refreshAvailability();
@@ -1110,6 +1113,7 @@ class ScannerService {
   }
 
   async rebuildThumbnails(reason = 'rebuild-thumbnails'): Promise<ScanRunResult | undefined> {
+    shutdownCoordinator.assertNotDraining('thumbnail rebuild');
     assertStoragePersistentWritable(storageService, 'thumbnail rebuild');
     if (this.isLibraryRebuildRequired()) {
       throw new Error(LIBRARY_REBUILD_REQUIRED_MESSAGE);
@@ -1120,6 +1124,7 @@ class ScannerService {
   }
 
   async scanChangedPaths(relativePaths: string[], reason = 'watcher'): Promise<ScanRunResult | undefined> {
+    shutdownCoordinator.assertNotDraining('incremental library scan');
     if (relativePaths.length === 0) {
       return scanRunRepository.latest();
     }

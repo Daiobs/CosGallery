@@ -32,6 +32,7 @@ import {
   readStoredLibraryIdentity
 } from './library-identity-service.js';
 import { PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME } from './maintenance-operation-lock.js';
+import { shutdownCoordinator } from './shutdown-coordinator.js';
 import { storageService } from './storage-service.js';
 import {
   buildAppStorageTopologySnapshot,
@@ -938,8 +939,14 @@ function computeRelocationPlanDigest(input: {
   libraryId: string | null;
   oldCanonicalRoot: string;
   newCanonicalRoot: string | null;
+  newRootDeviceId: string | null;
+  newRootInode: string | null;
   indexedFolders: number;
+  indexedLocalCreatorFolders: number;
+  indexedLocalWorks: number;
+  missingLocalWorkCount: number;
   indexedImages: number;
+  sizeMismatchCount: number;
   missingFileCount: number;
   blockers: readonly RelocationBlocker[];
 }): string {
@@ -951,8 +958,14 @@ function computeRelocationPlanDigest(input: {
         newCanonicalRoot: input.newCanonicalRoot
           ? foldPathKey(normalizePrefixForMatch(input.newCanonicalRoot))
           : null,
+        newRootDeviceId: input.newRootDeviceId,
+        newRootInode: input.newRootInode,
         indexedFolders: input.indexedFolders,
+        indexedLocalCreatorFolders: input.indexedLocalCreatorFolders,
+        indexedLocalWorks: input.indexedLocalWorks,
+        missingLocalWorkCount: input.missingLocalWorkCount,
         indexedImages: input.indexedImages,
+        sizeMismatchCount: input.sizeMismatchCount,
         missingFileCount: input.missingFileCount,
         blockers: input.blockers.map((blocker) => ({
           code: blocker.code,
@@ -1161,12 +1174,30 @@ export function previewRelocation(
     );
   }
 
+  let newRootDeviceId: string | null = null;
+  let newRootInode: string | null = null;
+  if (newCanonicalRoot && evaluation.targetInspectable) {
+    try {
+      const targetRootStat = fs.lstatSync(newCanonicalRoot, { bigint: true });
+      newRootDeviceId = targetRootStat.dev.toString();
+      newRootInode = targetRootStat.ino.toString();
+    } catch {
+      // Target root disappeared mid-preview; keep null so apply re-check rejects cleanly.
+    }
+  }
+
   const planDigest = computeRelocationPlanDigest({
     libraryId: evaluation.libraryId,
     oldCanonicalRoot,
     newCanonicalRoot,
+    newRootDeviceId,
+    newRootInode,
     indexedFolders,
+    indexedLocalCreatorFolders,
+    indexedLocalWorks,
+    missingLocalWorkCount,
     indexedImages,
+    sizeMismatchCount,
     missingFileCount,
     blockers
   });
@@ -1247,6 +1278,7 @@ export function applyRelocation(
   newRoot: string,
   options: ApplyRelocationOptions
 ): RelocationApplyResult {
+  shutdownCoordinator.assertNotDraining('library relocation');
   const expectedDigest = typeof options?.planDigest === 'string' ? options.planDigest.trim() : '';
   if (!expectedDigest) {
     throw new LibraryRelocationError(
@@ -1255,15 +1287,11 @@ export function applyRelocation(
     );
   }
 
-  const evaluation = evaluateRelocationBlockersInternal(newRoot, options);
-  const preview = previewRelocation(newRoot, options);
-
-  if (!preview.canApply || preview.blockers.length > 0 || !preview.newCanonicalRoot || !evaluation.database) {
-    const primaryCode = preview.blockers.some((blocker) => blocker.code === 'DATABASE_NOT_PERSISTENT_WRITABLE')
-      ? 'DATABASE_NOT_PERSISTENT_WRITABLE'
-      : 'RELOCATION_BLOCKED';
+  const resolvedDb = resolveDatabaseForRelocation(options);
+  if (!resolvedDb.persistentWritable || !resolvedDb.database) {
+    const preview = previewRelocation(newRoot, options);
     throw new LibraryRelocationError(
-      primaryCode,
+      'DATABASE_NOT_PERSISTENT_WRITABLE',
       `Library relocation is blocked: ${preview.blockers.map((blocker) => `${blocker.code}: ${blocker.message}`).join('; ')}`,
       {
         blockers: preview.blockers,
@@ -1272,46 +1300,67 @@ export function applyRelocation(
     );
   }
 
-  if (preview.planDigest !== expectedDigest) {
-    throw new LibraryRelocationError(
-      'PLAN_DIGEST_MISMATCH',
-      'Relocation planDigest does not match the current library state; run previewRelocation again.',
-      {
-        expectedPlanDigest: expectedDigest,
-        actualPlanDigest: preview.planDigest
-      }
-    );
-  }
-
-  const database = evaluation.database;
-  const newCanonicalRoot = preview.newCanonicalRoot;
-  const oldRootPrefixes = evaluation.oldRootPrefixes;
+  const database = resolvedDb.database;
   const nowIso = new Date().toISOString();
 
-  // Preserve immutable libraryId/createdAt (or adopt valid target identity file if legacy DB had none).
-  const storedIdentity = readStoredLibraryIdentity(database);
-  const targetIdentityFile = readLibraryIdentityFile(newCanonicalRoot);
-  const libraryId =
-    storedIdentity.status === 'valid'
-      ? storedIdentity.record.libraryId
-      : targetIdentityFile.present && targetIdentityFile.valid
-        ? targetIdentityFile.payload.libraryId
-        : randomUUID();
-  const createdAt =
-    storedIdentity.status === 'valid'
-      ? storedIdentity.record.createdAt
-      : targetIdentityFile.present && targetIdentityFile.valid
-        ? targetIdentityFile.payload.createdAt
-        : nowIso;
+  // Execute blocker evaluation, planDigest verification, identity capture, and all path rewrites
+  // inside ONE BEGIN IMMEDIATE transaction to prevent TOCTOU drift between preview and commit.
+  const applied = withImmediateTransaction(database, () => {
+    const txOptions: RelocationPreviewOptions = { ...options, database };
+    const evaluation = evaluateRelocationBlockersInternal(newRoot, txOptions);
+    const preview = previewRelocation(newRoot, txOptions);
 
-  const nextIdentity = buildLibraryIdentityRecord({
-    database,
-    canonicalRoot: newCanonicalRoot,
-    libraryId,
-    createdAt
-  });
+    if (!preview.canApply || preview.blockers.length > 0 || !preview.newCanonicalRoot) {
+      const primaryCode = preview.blockers.some((blocker) => blocker.code === 'DATABASE_NOT_PERSISTENT_WRITABLE')
+        ? 'DATABASE_NOT_PERSISTENT_WRITABLE'
+        : 'RELOCATION_BLOCKED';
+      throw new LibraryRelocationError(
+        primaryCode,
+        `Library relocation is blocked: ${preview.blockers.map((blocker) => `${blocker.code}: ${blocker.message}`).join('; ')}`,
+        {
+          blockers: preview.blockers,
+          planDigest: preview.planDigest
+        }
+      );
+    }
 
-  const updatedCounts = withImmediateTransaction(database, () => {
+    if (preview.planDigest !== expectedDigest) {
+      throw new LibraryRelocationError(
+        'PLAN_DIGEST_MISMATCH',
+        'Relocation planDigest does not match the current library state; run previewRelocation again.',
+        {
+          expectedPlanDigest: expectedDigest,
+          actualPlanDigest: preview.planDigest
+        }
+      );
+    }
+
+    const newCanonicalRoot = preview.newCanonicalRoot;
+    const oldRootPrefixes = evaluation.oldRootPrefixes;
+
+    // Preserve immutable libraryId/createdAt (or adopt valid target identity file if legacy DB had none).
+    const storedIdentity = readStoredLibraryIdentity(database);
+    const targetIdentityFile = readLibraryIdentityFile(newCanonicalRoot);
+    const libraryId =
+      storedIdentity.status === 'valid'
+        ? storedIdentity.record.libraryId
+        : targetIdentityFile.present && targetIdentityFile.valid
+          ? targetIdentityFile.payload.libraryId
+          : randomUUID();
+    const createdAt =
+      storedIdentity.status === 'valid'
+        ? storedIdentity.record.createdAt
+        : targetIdentityFile.present && targetIdentityFile.valid
+          ? targetIdentityFile.payload.createdAt
+          : nowIso;
+
+    const nextIdentity = buildLibraryIdentityRecord({
+      database,
+      canonicalRoot: newCanonicalRoot,
+      libraryId,
+      createdAt
+    });
+
     let updatedImages = 0;
     let updatedCreatorFolders = 0;
     let updatedLocalWorks = 0;
@@ -1441,12 +1490,17 @@ export function applyRelocation(
     }
 
     return {
-      images: updatedImages,
-      localCreatorFolders: updatedCreatorFolders,
-      localWorks: updatedLocalWorks,
-      workRemovalPaths: updatedWorkRemovalPaths,
-      localFulfillments: updatedFulfillments,
-      mediaFulfillmentAdjustments: updatedAdjustments
+      preview,
+      nextIdentity,
+      newCanonicalRoot,
+      updatedCounts: {
+        images: updatedImages,
+        localCreatorFolders: updatedCreatorFolders,
+        localWorks: updatedLocalWorks,
+        workRemovalPaths: updatedWorkRemovalPaths,
+        localFulfillments: updatedFulfillments,
+        mediaFulfillmentAdjustments: updatedAdjustments
+      }
     };
   });
 
@@ -1454,13 +1508,13 @@ export function applyRelocation(
 
   return {
     ok: true,
-    planDigest: preview.planDigest,
-    libraryId: nextIdentity.libraryId,
-    oldCanonicalRoot: preview.oldCanonicalRoot,
-    newCanonicalRoot,
-    updatedCounts,
-    warnings: preview.warnings,
-    affectedIngestConfigPaths: preview.summary.affectedIngestConfigPaths
+    planDigest: applied.preview.planDigest,
+    libraryId: applied.nextIdentity.libraryId,
+    oldCanonicalRoot: applied.preview.oldCanonicalRoot,
+    newCanonicalRoot: applied.newCanonicalRoot,
+    updatedCounts: applied.updatedCounts,
+    warnings: applied.preview.warnings,
+    affectedIngestConfigPaths: applied.preview.summary.affectedIngestConfigPaths
   };
 }
 

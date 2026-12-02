@@ -300,6 +300,9 @@ describe.sequential('W2-S4B ShutdownCoordinator, draining guard & clean DB close
       const { LocalAdmissionWebService } = await import('../src/services/local-admission-web-service.js');
       const { LocalReviewWebService } = await import('../src/services/local-review-web-service.js');
       const { localIngestService } = await import('../src/services/local-ingest-service.js');
+      const { scannerService } = await import('../src/services/scanner-service.js');
+      const { permanentDeletionService } = await import('../src/services/permanent-deletion-service.js');
+      const { libraryRelocationService } = await import('../src/services/library-relocation-service.js');
       const { databaseManager } = await import('../src/db/database.js');
 
       shutdownCoordinator.resetForTest();
@@ -351,6 +354,17 @@ describe.sequential('W2-S4B ShutdownCoordinator, draining guard & clean DB close
           code: SERVICE_SHUTTING_DOWN_CODE,
           status: 503
         });
+        await expect(scannerService.scanAll('manual')).rejects.toMatchObject({
+          code: SERVICE_SHUTTING_DOWN_CODE,
+          status: 503
+        });
+        await expect(permanentDeletionService.deletePost(1)).rejects.toMatchObject({
+          code: SERVICE_SHUTTING_DOWN_CODE,
+          status: 503
+        });
+        expect(() => libraryRelocationService.applyRelocation(galleryRoot, { planDigest: 'x' })).toThrowError(
+          DynamicServiceShuttingDownError
+        );
 
         // Database close must still be waiting on the in-flight admission task.
         expect(order).toEqual(['admission:waiting']);
@@ -454,6 +468,48 @@ describe.sequential('W2-S4B ShutdownCoordinator, draining guard & clean DB close
         timedOut: true,
         critical: true
       });
+    });
+
+    it('still invokes STOP_TRIGGERS best-effort when HTTP server close times out and blocks scanner/deletion/relocation while draining', async () => {
+      vi.useFakeTimers();
+
+      const coordinator = new ShutdownCoordinator({ drainTimeoutMs: 300 });
+      const events: string[] = [];
+
+      coordinator.setHttpServer({
+        listening: true,
+        close: vi.fn(() => {
+          // Deliberately hang HTTP close until timeout.
+        }),
+        closeIdleConnections: vi.fn(),
+        closeAllConnections: vi.fn()
+      });
+      coordinator.registerDrainHook(
+        'watcher',
+        () => {
+          events.push('watcher:stopped');
+        },
+        { priority: SHUTDOWN_HOOK_PRIORITY.STOP_TRIGGERS }
+      );
+      coordinator.registerDrainHook(
+        'skipped-drain-work',
+        () => {
+          events.push('drain-work:should-not-run');
+        },
+        { priority: SHUTDOWN_HOOK_PRIORITY.DRAIN_WORK }
+      );
+      coordinator.setDatabaseCloseHook(() => {
+        events.push('database:closed');
+      });
+
+      const shutdownPromise = coordinator.shutdown('SIGTERM');
+      await vi.advanceTimersByTimeAsync(300);
+      const result = await shutdownPromise;
+
+      expect(result.timedOut).toBe(true);
+      expect(result.exitCode).toBe(1);
+      expect(events).toEqual(['watcher:stopped', 'database:closed']);
+      expect(result.completedHooks).toEqual(['watcher', 'database']);
     });
   });
 

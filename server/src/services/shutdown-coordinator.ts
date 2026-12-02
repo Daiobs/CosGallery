@@ -293,9 +293,38 @@ export class ShutdownCoordinator {
       (left, right) => (left.priority - right.priority) || (left.sequence - right.sequence)
     );
 
+    const httpTimedOut = timedOut;
     for (const entry of orderedHooks) {
       if (timedOut) {
-        break;
+        // Even if HTTP server close timed out, still invoke lightweight STOP_TRIGGERS
+        // (watcher, automatic recovery timer, catalog updater) best-effort so background
+        // triggers stop firing new work before closing SQLite.
+        if (!httpTimedOut || entry.priority > SHUTDOWN_HOOK_PRIORITY.STOP_TRIGGERS) {
+          break;
+        }
+        const stopTriggerGraceMs = Math.min(1_000, timeoutMs);
+        const stopOutcome = await waitWithRemainingTime(
+          Promise.resolve().then(() => entry.fn()),
+          stopTriggerGraceMs
+        );
+        if (stopOutcome.timedOut) {
+          failedHooks.push({
+            name: entry.name,
+            error: `Stop trigger "${entry.name}" timed out after ${stopTriggerGraceMs}ms`,
+            critical: entry.critical,
+            timedOut: true
+          });
+        } else if (stopOutcome.rejected) {
+          failedHooks.push({
+            name: entry.name,
+            error: formatError(stopOutcome.error),
+            critical: entry.critical,
+            timedOut: false
+          });
+        } else {
+          completedHooks.push(entry.name);
+        }
+        continue;
       }
 
       const budgetMs = remainingMs();
