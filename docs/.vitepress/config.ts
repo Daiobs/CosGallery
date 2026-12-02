@@ -58,7 +58,7 @@ export default defineConfig({
       { text: '维护与开发', link: '/reference-index' }
     ],
     socialLinks: [
-      { icon: 'github', link: 'https://github.com/Brilliant666/CosGallery' }
+      { icon: 'github', link: 'https://github.com/Daiobs/CosGallery' }
     ],
     sidebar: [
       {

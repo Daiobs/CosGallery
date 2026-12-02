@@ -14,7 +14,7 @@ import { createTextCompression, mountClientDelivery } from './middleware/text-de
 import { denyRecoveryFileRequests } from './middleware/protected-recovery-files.js';
 import { apiRouter } from './routes/api.js';
 import { createWorkRemovalRouter } from './routes/work-removal-routes.js';
-import { archiveBridgeRouter } from './routes/archive-bridge.js';
+import { createArchiveBridgeRouter } from './routes/archive-bridge.js';
 import { createCompanionRouter } from './routes/companion-routes.js';
 import { AuthConfigCorruptError, authService } from './services/auth-service.js';
 import { storageService } from './services/storage-service.js';
@@ -100,13 +100,25 @@ export function createApp() {
   // boundaries remain; no normal API/session/bridge privileges or CORS changes.
   app.use('/api/companion/v1', createCompanionRouter());
 
+  // Dedicated loopback-only bridge surface. Mounted before global JSON body
+  // parsing so loopback, proxy-header, extension-origin CORS, auth and rate
+  // limits run before any payload is parsed.
+  app.use(
+    '/api/archive-bridge',
+    (_request, response, next) => {
+      applyApiNoStoreHeaders(response);
+      next();
+    },
+    requireNotDraining,
+    createArchiveBridgeRouter()
+  );
+
   // Only bounded source-evidence text needs more than the default JSON limit.
   // The service separately caps raw text, lines, URLs and diagnostics; no uploads.
   app.use('/api/admin/archive-catalog/source-evidence', express.json({ limit: '1mb' }));
   // Bounded selection/confirmation payloads only; files and manifests are never uploaded.
   app.use('/api/admin/local-admission', express.json({ limit: '1mb' }));
   app.use('/api/admin/local-review', express.json({ limit: '1mb' }));
-  app.use('/api/archive-bridge/metadata-tasks/:id/source-evidence', express.json({ limit: '1mb' }));
   app.use(express.json());
 
   // Disk provenance is checked in every mode, including eager/background output.
@@ -117,7 +129,6 @@ export function createApp() {
     applyApiNoStoreHeaders(response);
     next();
   });
-  app.use('/api/archive-bridge', requireNotDraining, archiveBridgeRouter);
   app.use('/api', requireNotDraining, blockPublicDemoMutations, requireTrustedMutationRequest, requireWritableDatabase, requireApiAuthentication, createWorkRemovalRouter());
   app.use('/api', requireNotDraining, blockPublicDemoMutations, requireTrustedMutationRequest, requireWritableDatabase, requireApiAuthentication, apiRouter);
 

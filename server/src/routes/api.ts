@@ -13,7 +13,10 @@ import { ArchiveCatalogQueryService } from '../services/archive-catalog-query-se
 import { CatalogReconcileSafetyError } from '../services/archive-catalog-service.js';
 import { ManagedCreatorError, ManagedCreatorService, managedFolderRatingSchema } from '../services/managed-creator-service.js';
 import { CreatorGalleryLabelService, galleryLabelSchema } from '../services/creator-gallery-label-service.js';
-import { ArchiveBridgeService } from '../services/archive-bridge-service.js';
+import {
+  ArchiveBridgeService,
+  archiveBridgeTokenExpiresInDaysSchema
+} from '../services/archive-bridge-service.js';
 import { ArchiveDownloadTaskService } from '../services/archive-download-task-service.js';
 import { ArchiveMetadataTaskService } from '../services/archive-metadata-task-service.js';
 import { createCreatorSyncReadRouter } from './creator-sync-read-routes.js';
@@ -2032,21 +2035,42 @@ router.post(
   }
 );
 
+const bridgeTokenMutationRateLimiter = createRateLimiter({ windowMs: 60_000, max: 30 });
+const rotateBridgeTokenBodySchema = z.object({
+  expiresInDays: archiveBridgeTokenExpiresInDaysSchema.nullable().optional()
+}).strict();
+
 router.get(
   '/admin/archive-catalog/bridge-token',
   requireCapability('canAccessSettings', 'Admin access is required.'),
   (_request, response) => {
     const service = new ArchiveBridgeService();
-    response.json({ configured: service.isConfigured() });
+    response.json(service.getStatus());
   }
 );
 
 router.post(
   '/admin/archive-catalog/bridge-token',
   requireCapability('canManageLibrary', 'Admin access is required.'),
+  bridgeTokenMutationRateLimiter,
+  (request, response) => {
+    const body = rotateBridgeTokenBodySchema.parse(request.body === undefined ? {} : request.body);
+    const service = new ArchiveBridgeService();
+    const { token, expiresAt } = service.rotateTokenWithMetadata({
+      expiresInDays: body.expiresInDays
+    });
+    response.json({ token, expiresAt });
+  }
+);
+
+router.delete(
+  '/admin/archive-catalog/bridge-token',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  bridgeTokenMutationRateLimiter,
   (_request, response) => {
     const service = new ArchiveBridgeService();
-    response.json({ token: service.rotateToken() });
+    const { revokedAt } = service.revokeToken();
+    response.json({ ok: true, configured: false, revokedAt });
   }
 );
 

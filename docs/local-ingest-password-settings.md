@@ -36,13 +36,18 @@ key reject symbolic-link/junction targets; the key must be a single-link regular
 without falling back to an environment secret. Explicit replacement/clearing can
 repair the saved decision. No error includes the secret or key material.
 
-The key uses restrictive POSIX creation modes. On Windows, protection depends on
-the inherited directory/file ACL; this is **not DPAPI or a claim that POSIX modes
-enforce Windows ACLs**. Keep the server data directory restricted to the service
-user. Backups intended to preserve this local setting need both the database and
-the separate key, protected together as sensitive recovery material; neither
-belongs in Git, client assets, exports or public reports. Possession of both
-permits decryption. The key is retained when clearing/replacing the password.
+The key directory and key file use restrictive POSIX permissions (`0700` / `0600`)
+on Unix-like systems. On Windows, creating or saving the local key actively replaces
+the NTFS DACL on `DATA_ROOT/private` and `local-ingest-archive-password.key` with
+a protected owner-only ACL (inheritance disabled, current service-account SID granted
+FullControl only, stripping inherited or stray `Users`/`Everyone` entries). This is
+**Windows NTFS ACL enforcement, not DPAPI**; any process running as the same Windows
+user (or an administrator / SYSTEM account) can still read the key. Keep the server
+data directory restricted to the service user. Backups intended to preserve this local
+setting need both the database and the separate key, protected together as sensitive
+recovery material; neither belongs in Git, client assets, exports or public reports.
+Possession of both permits decryption. The key is retained when clearing/replacing
+the password.
 
 `PUT /api/admin/local-ingest/allowlist` accepts only `{ allowlist: string[] }` and
 returns the ordinary settings view. It validates/deduplicates the list and writes

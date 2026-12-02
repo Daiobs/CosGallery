@@ -25,4 +25,4 @@
 
 README 顶部图标沿用项目已有的 [Foldergram 图标](../../public/logo.svg)，保留上游致谢。状态和导航徽章由 [Shields.io](https://shields.io/) 提供，外部图片不可用时仍保留替代文字及目标链接。
 
-这些截图随本仓库文档按 [AGPL-3.0](https://github.com/Brilliant666/CosGallery/blob/main/LICENSE) 分发。
+这些截图随本仓库文档按 [AGPL-3.0](https://github.com/Daiobs/CosGallery/blob/main/LICENSE) 分发。

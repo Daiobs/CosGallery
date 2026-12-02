@@ -73,7 +73,7 @@ description: 按实际阶段定位 CosGallery 的存储、启动、目录、接�
 
 网盘暂存后仍需用户完成本地下载；仅点击刷新不能替代下载与稳定性检查。若作品其实已经通过另一批次入库，先核对可靠 Work 对应与本地满足，不再次解压重复目录，不用来源数减本地数猜缺失。
 
-插件更新后按[插件说明](https://github.com/Brilliant666/Script/tree/main/CostuanArchiveManager)核对加载目录和显示版本，不自动继续历史队列，也不要将网页登录密码误当 bridge 连接令牌。
+插件更新后按[插件说明](https://github.com/Daiobs/Script/tree/main/CostuanArchiveManager)核对加载目录和显示版本，不自动继续历史队列，也不要将网页登录密码误当 bridge 连接令牌。
 
 ## 解压密码显示未配置或无法解密
 

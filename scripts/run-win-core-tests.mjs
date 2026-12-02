@@ -153,6 +153,8 @@ const OPTIONAL_WAVE1_SUITES = [
   'test/library-relocation-and-identity.test.ts',
   'test/readiness-and-diagnostics.test.ts',
   'test/runtime-hardening.test.ts',
+  'test/archive-bridge-security.test.ts',
+  'test/private-fs-acl.test.ts',
 ];
 
 const VIDEO_TEST_CASES = [

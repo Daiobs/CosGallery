@@ -18,7 +18,7 @@ hero:
       link: /creator-admission-navigation
     - theme: alt
       text: GitHub
-      link: https://github.com/Brilliant666/CosGallery
+      link: https://github.com/Daiobs/CosGallery
 features:
   - title: 分类与浏览
     details: 图库按 Cosplay、写真、自拍、福利姬发现博主；首页切换最新、重新发现与随机，照片使用缓存预览，视频原件优先。

@@ -69,7 +69,7 @@ NO 在每位博主范围内按生效排序时间从早到晚编排，稳定 ID �
 
 ## 插件版本更新会自动继续旧队列吗？
 
-不会。插件 0.11.9 增加的部分来源资料留存与同请求重传，不等于放宽严格自动检查/暂存规则。更新不自动恢复旧任务。本仓库不会替用户自动安装或重载浏览器扩展，操作参考[配套插件说明](https://github.com/Brilliant666/Script/tree/main/CostuanArchiveManager)。
+不会。插件 0.11.9 增加的部分来源资料留存与同请求重传，不等于放宽严格自动检查/暂存规则。更新不自动恢复旧任务。本仓库不会替用户自动安装或重载浏览器扩展，操作参考[配套插件说明](https://github.com/Daiobs/Script/tree/main/CostuanArchiveManager)。
 
 ## 所有 TXT、URL、PDF 或超大 JPEG 都能当广告删除吗？
 

@@ -27,7 +27,7 @@ CosGallery 当前面向本机与受控自托管环境。继承的密码保护不
 
 所有入口先核对Host：默认允许loopback与明确的非通配监听主机，其他主机通过 `SERVER_ALLOWED_HOSTS` 精确配置。Host校验不替代用户登录，也不赋予插件管理权限。继承的管理员密码开关保持不变，请在“设置 → 安全与访问”启用；不新增强制首次设置或管理员CLI。开发监听、文件范围及合成验证见[开发访问边界](/h1-development-boundary)。
 
-`/api/archive-bridge` 在普通网页认证/变更中间件之前注册，单独要求 loopback 连接与有效的 `x-cosgallery-bridge-token`。它允许扩展跨域通信，不应被描述为“没有网页 Cookie 就不能使用”，也不能把连接令牌当作可公开信息。反向代理配置不当可能削弱本机来源假设，不要直接把 bridge 代理到公网。
+`/api/archive-bridge` 在全局 JSON 解析和普通网页认证/变更中间件之前注册，单独要求 loopback 连接、拒绝携带代理转发头（`Forwarded`、`X-Forwarded-*`、`X-Real-IP`），仅允许受支持的浏览器扩展来源（`chrome-extension://[a-p]{32}` 与 `moz-extension://` UUID，不发送通配 `Access-Control-Allow-Origin: *`）或不含网页来源头的本机后台请求，并对严格 `OPTIONS` 预检、失败鉴权及已认证请求实施分级限流。令牌支持可选有效期与显式撤销（未配置元数据的既有令牌保持向后兼容），但仍不应把连接令牌当作可公开信息，也不要把 bridge 代理到公网。
 
 插件会在用户授权流程内访问 Costuan 和网盘；这与仅浏览本地图册不同。资料留存不等于批准下载，部分来源证据也不能绕过完整目录核验、活动 claim 和明确任务范围。
 
@@ -53,7 +53,7 @@ CosGallery 当前面向本机与受控自托管环境。继承的密码保护不
 
 本地保存的解压密码使用 AES-256-GCM 加密，密文在数据库，独立 key 在 `DATA_ROOT/private/local-ingest-archive-password.key`。备份需同时保留两者，并作为敏感恢复材料保护；二者一起泄漏即可解密。key 丢失或密文损坏时拒绝静默回退，不应随意生成新 key 覆盖旧文件。
 
-Windows 保护依赖目录和文件 ACL，不能把 POSIX 创建权限视为 Windows ACL 或 DPAPI 保证。`.env`、数据库、密钥、浏览器扩展存储、Cookie、连接令牌和真实业务导出均不应提交到 Git 或公开报告。
+在类 Unix 系统上，私有目录与密钥文件使用 `0700` / `0600` 权限；在 Windows 上，创建或保存本地密钥时会主动将 `DATA_ROOT/private` 目录及密钥文件的 NTFS DACL 替换为受保护的仅当前运行账号可访问权限（禁用继承并移除 `Users` / `Everyone` 等权限项）。该保护属于 **Windows NTFS ACL 加固，而非 DPAPI**，同账号进程或管理员仍可读取。`.env`、数据库、密钥、浏览器扩展存储、Cookie、连接令牌和真实业务导出均不应提交到 Git 或公开报告。
 
 ## 备份和部署建议
 
