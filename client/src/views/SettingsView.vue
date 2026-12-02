@@ -16,7 +16,7 @@
     >
       <div class="flex items-start justify-between gap-4 max-sm:flex-col">
         <div class="grid gap-[0.35rem] min-w-0">
-          <span class="eyebrow text-[var(--status-danger-strong)]">{{ t('settings.healthBanner.eyebrow') }}</span>
+          <span class="inline-flex w-fit self-start items-center rounded-full px-3 py-1 text-[0.74rem] font-bold tracking-[0.06em] uppercase border border-[var(--status-danger-border)] bg-surface text-[var(--status-danger-strong)]">{{ t('settings.healthBanner.eyebrow') }}</span>
           <h2 class="m-0 text-[1.12rem]">{{ t('settings.healthBanner.title') }}</h2>
           <p class="m-0 text-muted">{{ t('settings.healthBanner.description') }}</p>
         </div>
@@ -1377,7 +1377,7 @@
             >
               <div class="flex items-start justify-between gap-3 max-sm:flex-col">
                 <div class="grid gap-1">
-                  <span class="eyebrow text-[var(--status-danger-strong)]">{{ t('settings.safetyGate.eyebrow') }}</span>
+                  <span class="inline-flex w-fit self-start items-center rounded-full px-3 py-1 text-[0.74rem] font-bold tracking-[0.06em] uppercase border border-[var(--status-danger-border)] bg-surface text-[var(--status-danger-strong)]">{{ t('settings.safetyGate.eyebrow') }}</span>
                   <h3 class="m-0 text-[1rem] font-semibold text-text">{{ t('settings.safetyGate.title') }}</h3>
                   <p class="m-0 text-[0.9rem] text-[var(--status-danger-text)]">
                     {{ scanSafetyGuardReasonSummary }}
