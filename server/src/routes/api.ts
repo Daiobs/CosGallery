@@ -10,6 +10,7 @@ import {
   type ArchiveCatalogPipelineResult
 } from '../services/archive-catalog-pipeline-service.js';
 import { ArchiveCatalogQueryService } from '../services/archive-catalog-query-service.js';
+import { CatalogReconcileSafetyError } from '../services/archive-catalog-service.js';
 import { ManagedCreatorError, ManagedCreatorService, managedFolderRatingSchema } from '../services/managed-creator-service.js';
 import { CreatorGalleryLabelService, galleryLabelSchema } from '../services/creator-gallery-label-service.js';
 import { ArchiveBridgeService } from '../services/archive-bridge-service.js';
@@ -55,7 +56,7 @@ import { SourceIndexOutdatedError } from '../utils/derivative-version.js';
 import { requireCapability } from '../middleware/auth-protection.js';
 import { createRateLimiter } from '../middleware/rate-limit.js';
 import { LIBRARY_REBUILD_REQUIRED_MESSAGE, scannerService } from '../services/scanner-service.js';
-import { resolvePersistenceMode } from '../db/database-open-guard.js';
+import { assertStoragePersistentWritable, resolvePersistenceMode } from '../db/database-open-guard.js';
 import { storageService } from '../services/storage-service.js';
 import {
   formatSanitizedLibraryIdentityReason,
@@ -1666,6 +1667,17 @@ router.post(
   '/admin/archive-catalog/download-tasks/plan',
   requireCapability('canManageLibrary', 'Admin access is required.'),
   (request, response) => {
+    assertStoragePersistentWritable(storageService, 'plan missing archive download tasks');
+    const preflight = libraryIdentityService.preflight();
+    if (preflight.blocking) {
+      const status = preflight.state === 'missing_root' ? 503 : 409;
+      response.status(status).json({
+        code: preflight.reasonCode ?? 'LIBRARY_IDENTITY_MISMATCH',
+        message: preflight.sanitizedReason ?? 'Configured library root is unavailable or failed identity verification.',
+        libraryIdentityState: preflight.state
+      });
+      return;
+    }
     const body = archiveDownloadPlanBodySchema.parse(request.body);
     const service = new ArchiveDownloadTaskService();
     const result = service.planMissing(body);
@@ -2205,12 +2217,16 @@ const requireNoScanInProgress = (_request: express.Request, response: express.Re
   next();
 };
 
+const adminRescanBodySchema = z.object({
+  confirmMissingDigest: z.string().trim().min(1).max(256).optional()
+}).optional();
+
 router.post(
   '/admin/rescan',
   requireCapability('canManageLibrary', 'Admin access is required.'),
   adminMutationRateLimiter,
   requireNoScanInProgress,
-  async (_request, response) => {
+  async (request, response) => {
   try {
     if (scannerService.isLibraryRebuildRequired()) {
       response.status(409).json({
@@ -2219,7 +2235,15 @@ router.post(
       return;
     }
 
-    const lastScan = await scannerService.scanAll('manual');
+    const body = request.body && typeof request.body === 'object' && Object.keys(request.body as Record<string, unknown>).length > 0
+      ? adminRescanBodySchema.parse(request.body)
+      : undefined;
+
+    const outcome = await scannerService.scanAllAndRefreshCatalog('manual', {
+      confirmMissingDigest: body?.confirmMissingDigest
+    });
+    const lastScan = outcome.lastScan;
+
     if (lastScan?.safetyGuard?.blocked) {
       const status = lastScan.safetyGuard.code === 'LIBRARY_ROOT_MISSING' ? 503 : 409;
       response.status(status).json({
@@ -2241,12 +2265,19 @@ router.post(
       });
       return;
     }
-    await watcherService.start();
-    let archiveCatalog: ArchiveCatalogPipelineResult;
-    try {
-      archiveCatalog = await new ArchiveCatalogPipelineService().refreshAfterGalleryScan();
-    } catch (error) {
-      logRequestFailure(response, error);
+    if (outcome.catalogError) {
+      logRequestFailure(response, outcome.catalogError);
+      if (outcome.catalogError instanceof CatalogReconcileSafetyError) {
+        response.status(409).json({
+          ok: false,
+          code: outcome.catalogError.code,
+          message: outcome.catalogError.message,
+          requestId: response.locals.requestId,
+          lastScan,
+          safetyGuard: outcome.safetyGuard
+        });
+        return;
+      }
       response.status(500).json({
         code: 'CATALOG_REFRESH_FAILED',
         message: '图库媒体扫描已完成，但账本核对或缺失任务刷新失败。',
@@ -2255,10 +2286,12 @@ router.post(
       });
       return;
     }
+
+    await watcherService.start();
     response.json({
       ok: true,
       lastScan,
-      archiveCatalog
+      archiveCatalog: outcome.archiveCatalog
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Unable to run a manual scan and refresh the archive catalog.';

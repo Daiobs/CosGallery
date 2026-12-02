@@ -11,7 +11,7 @@ describe.sequential('sparse saved-item and place reads',()=>{
  let gallery:typeof import('../src/services/gallery-service.js')['galleryService'];
  beforeAll(async()=>{
   root=await fs.mkdtemp(path.join(os.tmpdir(),'sparse-gallery-reads-'));
-  for(const key of ['DATA_ROOT','GALLERY_ROOT','DB_DIR','THUMBNAILS_DIR','PREVIEWS_DIR'])vi.stubEnv(key,path.join(root,key));
+  for(const key of ['DATA_ROOT','GALLERY_ROOT','DB_DIR','THUMBNAILS_DIR','PREVIEWS_DIR']){const dir=path.join(root,key);await fs.mkdir(dir,{recursive:true});vi.stubEnv(key,dir);}
   vi.stubEnv('NODE_ENV','test');vi.resetModules();
   ({databaseManager:manager}=await import('../src/db/database.js'));
   repos=await import('../src/db/repositories.js');

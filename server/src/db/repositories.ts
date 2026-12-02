@@ -987,9 +987,10 @@ export const folderRepository = {
       if (
         manualImage &&
         belongsToFolder &&
-        manualImage.is_deleted === 0 &&
         manualImage.is_trashed === 0
       ) {
+        // Keep manual cover selection intact across scan-driven soft-deletes (is_deleted = 1);
+        // read queries automatically fall back while missing and restore it when the file returns.
         return {
           imageId: manualImage.id,
           source: 'manual'
@@ -2950,19 +2951,24 @@ export const imageRepository = {
     return removedCount;
   },
 
-  markAllDeletedByFolder(folderId: number, postType?: PostType): number {
+  markAllDeletedByFolder(folderId: number, postType?: PostType, excludedSourcePaths: string[] = []): number {
     const deletedAt = nowIso();
     const result = database
       .prepare('UPDATE images SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE folder_id = ? AND is_deleted = 0')
       .run(deletedAt, deletedAt, folderId);
+    const normalizedExcluded = [...new Set(excludedSourcePaths.map((value) => normalizePath(value)).filter(Boolean))];
+    const excludeClause =
+      normalizedExcluded.length > 0
+        ? ` AND source_path NOT IN (${normalizedExcluded.map(() => '?').join(', ')})`
+        : '';
     if (postType) {
       database
-        .prepare('UPDATE posts SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE folder_id = ? AND post_type = ? AND is_deleted = 0')
-        .run(deletedAt, deletedAt, folderId, postType);
+        .prepare(`UPDATE posts SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE folder_id = ? AND post_type = ? AND is_deleted = 0${excludeClause}`)
+        .run(deletedAt, deletedAt, folderId, postType, ...normalizedExcluded);
     } else {
       database
-        .prepare('UPDATE posts SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE folder_id = ? AND is_deleted = 0')
-        .run(deletedAt, deletedAt, folderId);
+        .prepare(`UPDATE posts SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE folder_id = ? AND is_deleted = 0${excludeClause}`)
+        .run(deletedAt, deletedAt, folderId, ...normalizedExcluded);
     }
     return Number(result.changes ?? 0);
   },

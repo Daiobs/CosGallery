@@ -222,12 +222,19 @@ class StorageService {
    */
   private probeGalleryRootReadOnly(directoryPath: string, label: string): DirectoryStatus {
     try {
-      const stats = fs.lstatSync(directoryPath);
-      if (stats.isSymbolicLink() || !stats.isDirectory()) {
+      const lstats = fs.lstatSync(directoryPath);
+      if (lstats.isSymbolicLink() || !lstats.isDirectory()) {
         return {
           available: false,
           rootStatus: 'topology_invalid',
           reason: `${label} path is not a direct directory: ${directoryPath}`
+        };
+      }
+      if (!fs.statSync(directoryPath).isDirectory()) {
+        return {
+          available: false,
+          rootStatus: 'topology_invalid',
+          reason: `${label} path is not a directory: ${directoryPath}`
         };
       }
       fs.accessSync(directoryPath, fs.constants.R_OK);

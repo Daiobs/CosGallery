@@ -7,6 +7,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 
 import { databaseManager } from '../db/database.js';
+import { libraryIdentityService } from './library-identity-service.js';
 import { LocalSourceReuseService } from './local-source-reuse-service.js';
 import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js';
 import { LocalCreatorFolderBridgeService, normalizedAbsoluteCreatorPath } from './local-creator-folder-bridge-service.js';
@@ -302,13 +303,29 @@ async function inspectWorkDirectory(rootPath: string, workPath: string): Promise
   };
 }
 
+export class CatalogReconcileSafetyError extends Error {
+  readonly code = 'CATALOG_ROOT_REVERIFY_FAILED' as const;
+
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'CatalogReconcileSafetyError';
+  }
+}
+
+export interface LocalRootReconciliationSafetyOptions {
+  expectedTopLevelDirNames?: string[];
+  verifyGalleryRootIdentity?: boolean;
+}
+
 async function scanLocalRoot(
   rootPath: string,
   onProgress?: (message: string) => void
 ): Promise<LocalCreatorSnapshot[]> {
   const resolvedRoot = path.resolve(rootPath);
-  const rootStat = await fs.stat(resolvedRoot);
-  if (!rootStat.isDirectory()) throw new Error(`图库根目录不是文件夹：${resolvedRoot}`);
+  const rootStat = await fs.lstat(resolvedRoot);
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+    throw new CatalogReconcileSafetyError(`图库根目录不是安全的直接文件夹：${resolvedRoot}`);
+  }
 
   const creatorEntries = (await fs.readdir(resolvedRoot, { withFileTypes: true }))
     .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
@@ -960,10 +977,78 @@ export class ArchiveCatalogService {
 
   async reconcileLocalRoot(
     rootPath: string,
-    onProgress?: (message: string) => void
+    onProgress?: (message: string) => void,
+    safetyOptions: LocalRootReconciliationSafetyOptions = {}
   ): Promise<LocalReconciliationResult> {
     const resolvedRoot = path.resolve(rootPath);
+    let rootRealBefore: string;
+    try {
+      const preStat = await fs.lstat(resolvedRoot);
+      if (!preStat.isDirectory() || preStat.isSymbolicLink()) {
+        throw new CatalogReconcileSafetyError('图库根目录不是安全的直接文件夹，已中止账本对账。');
+      }
+      rootRealBefore = await fs.realpath(resolvedRoot);
+    } catch (error) {
+      if (error instanceof CatalogReconcileSafetyError) throw error;
+      throw new CatalogReconcileSafetyError('图库根目录不可用或无法读取，已中止账本对账。', { cause: error });
+    }
+
     const snapshots = await scanLocalRoot(resolvedRoot, onProgress);
+
+    // Re-verify root presence, identity, and snapshot completeness BEFORE writing
+    // any LocalWork / LocalCreatorFolder deactivations.
+    try {
+      const postStat = await fs.lstat(resolvedRoot);
+      if (!postStat.isDirectory() || postStat.isSymbolicLink()) {
+        throw new CatalogReconcileSafetyError('账本二次扫描后图库根目录不再是有效直接目录，已中止账本停用。');
+      }
+      const rootRealAfter = await fs.realpath(resolvedRoot);
+      const fold = (value: string) => (process.platform === 'win32' ? value.toLocaleLowerCase() : value);
+      if (fold(rootRealAfter) !== fold(rootRealBefore)) {
+        throw new CatalogReconcileSafetyError('账本二次扫描期间图库根目录实际目标发生变化，已中止账本停用。');
+      }
+    } catch (error) {
+      if (error instanceof CatalogReconcileSafetyError) throw error;
+      throw new CatalogReconcileSafetyError('账本二次扫描期间图库根目录失联，已中止账本停用与缺失任务规划。', { cause: error });
+    }
+
+    if (safetyOptions.verifyGalleryRootIdentity) {
+      const preflight = libraryIdentityService.preflight({ galleryRoot: resolvedRoot, database: this.database });
+      if (preflight.blocking) {
+        throw new CatalogReconcileSafetyError(
+          `账本写入前根身份复核失败（${preflight.reasonCode ?? preflight.state}），已中止 LocalWork 停用与缺失任务规划。`
+        );
+      }
+    }
+
+    const existingActiveLocalCreatorCount = Number(
+      (
+        this.database
+          .prepare(
+            `SELECT COUNT(*) AS count
+             FROM archive_catalog_local_creator_folders
+             WHERE root_path = ? AND is_active = 1`
+          )
+          .get(resolvedRoot) as { count: number } | undefined
+      )?.count ?? 0
+    );
+    if (existingActiveLocalCreatorCount > 0 && snapshots.length === 0) {
+      throw new CatalogReconcileSafetyError(
+        `账本二次扫描发现 0 个本地博主目录（库内原有 ${existingActiveLocalCreatorCount} 个活跃目录），已中止停用与缺失任务规划。`
+      );
+    }
+
+    if (safetyOptions.expectedTopLevelDirNames && safetyOptions.expectedTopLevelDirNames.length > 0) {
+      const fold = (value: string) => (process.platform === 'win32' ? value.toLocaleLowerCase() : value);
+      const observedTopLevel = new Set(snapshots.map((snapshot) => fold(snapshot.folderName)));
+      const disappeared = safetyOptions.expectedTopLevelDirNames.filter((name) => !observedTopLevel.has(fold(name)));
+      if (disappeared.length > 0) {
+        throw new CatalogReconcileSafetyError(
+          `账本二次扫描期间 ${disappeared.length} 个已验证博主目录消失，已中止 LocalWork 停用与缺失任务规划。`
+        );
+      }
+    }
+
     return this.reconcileLocalSnapshots({
       resolvedRoot,
       snapshots,
