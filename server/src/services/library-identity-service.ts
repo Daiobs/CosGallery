@@ -1308,7 +1308,8 @@ class LibraryIdentityService {
       let presentAnchors = 0;
       let missingAnchors = 0;
       let matchedIdentityAnchors = 0;
-      let changedIdentityAnchors = 0;
+      let changedVolumeAnchors = 0;
+      let changedInodeSameVolumeAnchors = 0;
 
       for (const anchor of activePersistedAnchors) {
         try {
@@ -1319,10 +1320,12 @@ class LibraryIdentityService {
           }
           presentAnchors += 1;
           if (anchor.dev && anchor.ino) {
-            if (anchorStat.dev.toString() === anchor.dev && anchorStat.ino.toString() === anchor.ino) {
+            if (anchorStat.dev.toString() !== anchor.dev) {
+              changedVolumeAnchors += 1;
+            } else if (anchorStat.ino.toString() === anchor.ino) {
               matchedIdentityAnchors += 1;
             } else {
-              changedIdentityAnchors += 1;
+              changedInodeSameVolumeAnchors += 1;
             }
           }
         } catch {
@@ -1330,9 +1333,15 @@ class LibraryIdentityService {
         }
       }
 
+      // Root (dev, ino) was already verified above; on the same physical root & volume,
+      // a single recreated directory (e.g. deleted and re-created via permanent deletion)
+      // is not a disk swap. Block on any volume change OR majority multi-anchor inode replacement.
       if (
-        changedIdentityAnchors > 0
-        && (matchedIdentityAnchors === 0 || changedIdentityAnchors * 2 > presentAnchors)
+        changedVolumeAnchors > 0
+        || (
+          changedInodeSameVolumeAnchors >= 2
+          && (matchedIdentityAnchors === 0 || changedInodeSameVolumeAnchors * 2 > presentAnchors)
+        )
       ) {
         return {
           ...baseResult,

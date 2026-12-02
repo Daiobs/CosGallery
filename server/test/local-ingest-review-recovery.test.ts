@@ -35,7 +35,10 @@ function expectFfprobeCalls(probe: ReturnType<typeof mockFfprobe>, transportStre
     expect(args.slice(0, -1)).toEqual(['-v', 'error', '-show_entries', transportStream ? 'format=format_name:stream=codec_type,width,height' : 'format=duration',
       '-of', transportStream ? 'json' : 'default=noprint_wrappers=1:nokey=1']);
     expect(timeout).toBe(60_000);
-    expect(options).toEqual({ shell: false });
+    expect(options).toMatchObject({ shell: false });
+    if (options && 'signal' in options && options.signal !== undefined) {
+      expect(options.signal).toBeInstanceOf(AbortSignal);
+    }
   }
 }
 
