@@ -1074,6 +1074,97 @@ export interface LikeMutationResult {
   ok: boolean;
 }
 
+export type HealthReadiness = 'ready' | 'degraded' | 'draining';
+export type PersistenceMode = 'persistent' | 'explicit_memory' | 'blocked';
+export type AuthHealthState = 'uninitialized' | 'disabled' | 'enabled' | 'corrupt';
+export type LibraryIdentityState =
+  | 'verified'
+  | 'unverified'
+  | 'uninitialized'
+  | 'missing_root'
+  | 'empty_mismatch'
+  | 'identity_mismatch'
+  | 'relocation_required'
+  | 'topology_invalid';
+
+export interface HealthBuildInfo {
+  product?: string;
+  version?: string;
+  commit?: string | null;
+  tree?: string | null;
+  dirty?: boolean | null;
+  builtAt?: string | null;
+  node?: string | null;
+}
+
+export interface HealthResponseV1 {
+  contractVersion: 1;
+  ok: boolean;
+  timestamp: string;
+  build?: HealthBuildInfo;
+  readiness: HealthReadiness;
+  authState: AuthHealthState;
+  storage: {
+    available: boolean;
+    reason: string | null;
+    usingInMemoryDatabase: boolean;
+    persistenceMode: PersistenceMode;
+    libraryIdentityState: LibraryIdentityState;
+  };
+  capabilities: {
+    databaseWritable: boolean;
+    libraryReadable: boolean;
+    libraryMutationsAllowed: boolean;
+    draining: boolean;
+  };
+}
+
+export type ScanSafetyGuardReasonCode =
+  | 'LIBRARY_ROOT_MISSING'
+  | 'LIBRARY_ROOT_TOPOLOGY_INVALID'
+  | 'EMPTY_LIBRARY_ROOT'
+  | 'LIBRARY_IDENTITY_MISMATCH'
+  | 'LIBRARY_RELOCATION_REQUIRED'
+  | 'MASS_CREATOR_DISAPPEARANCE'
+  | 'MASS_WORK_DISAPPEARANCE'
+  | 'SINGLE_CREATOR_WIPED'
+  | 'DISCOVERY_IO_ERROR'
+  | 'CONFIRMATION_INVALID_OR_EXPIRED'
+  | 'CONFIRMATION_MISMATCH'
+  | 'CATALOG_ROOT_REVERIFY_FAILED';
+
+export interface ScanSafetyGuardMetrics {
+  indexedActiveCreators: number;
+  discoveredActiveCreators: number;
+  unexplainedMissingCreators: number;
+  indexedActiveWorks: number;
+  unexplainedMissingWorks: number;
+  wipedCreators: string[];
+  ioErrorCount: number;
+}
+
+export interface ScanSafetyGuardReport {
+  blocked: boolean;
+  code: ScanSafetyGuardReasonCode;
+  rule: 'IDENTITY' | 'R1' | 'R2' | 'R3' | 'R4' | 'R5' | 'CONFIRMATION' | 'CATALOG_REVERIFY';
+  message: string;
+  identityState: LibraryIdentityState;
+  canConfirm: boolean;
+  missingDigest: string | null;
+  missingDigestExpiresAt: string | null;
+  partialWriteWithoutAbsenceCommit: boolean;
+  metrics: ScanSafetyGuardMetrics;
+}
+
+export interface ScanSafetyGuardErrorPayload {
+  ok?: false;
+  code?: string;
+  message?: string;
+  requestId?: string;
+  lastScan?: ScanRunSummary | null;
+  safetyGuard?: ScanSafetyGuardReport | null;
+}
+
 export interface ScanRunSummary {
   id: number;
   started_at: string;
@@ -1086,6 +1177,9 @@ export interface ScanRunSummary {
   error_text: string | null;
   warning_count: number;
   warning_text: string | null;
+  identityState?: LibraryIdentityState;
+  discoveryTrusted?: boolean;
+  safetyGuard?: ScanSafetyGuardReport;
 }
 
 export interface ScanProgress {
@@ -1143,7 +1237,7 @@ export interface ManualScanResult {
     reportPath: string;
     plan: ArchiveDownloadPlanResult;
     tasks: ArchiveDownloadTaskSummary;
-  };
+  } | null;
 }
 
 export interface RebuildLibraryResult {

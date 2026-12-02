@@ -638,7 +638,55 @@
         "storage": "Almacenamiento",
         "folders": "Carpetas",
         "indexedPosts": "Publicaciones indexadas",
-        "indexedVideos": "Videos indexados"
+        "indexedMediaAssets": "Archivos multimedia indexados",
+        "indexedVideos": "Videos indexados",
+        "canonicalTitle": "Recuentos canónicos de la galería"
+      },
+      "health": {
+        "title": "Salud del sistema y persistencia",
+        "description": "Estado en vivo de la persistencia de la base de datos, identidad raíz de la biblioteca y configuración de autenticación.",
+        "refreshButton": "Volver a comprobar",
+        "refreshing": "Comprobando...",
+        "readiness": "Disponibilidad",
+        "persistence": "Persistencia de la base de datos",
+        "libraryIdentity": "Identidad de la raíz",
+        "authState": "Configuración de acceso",
+        "capabilities": "Permisos de escritura",
+        "buildVersion": "Compilación activa",
+        "unavailable": "No disponible",
+        "staleNotice": "La última comprobación de salud falló; los valores mostrados corresponden a una captura anterior. Pulsa Volver a comprobar para verificar el estado actual.",
+        "readinessValues": {
+          "ready": "Listo",
+          "degraded": "Degradado (protegido)",
+          "draining": "Cerrando de forma segura"
+        },
+        "persistenceValues": {
+          "persistent": "SQLite persistente",
+          "explicit_memory": "Base en memoria no persistente",
+          "blocked": "Base de datos no disponible (bloqueada)"
+        },
+        "identityValues": {
+          "verified": "Verificada",
+          "unverified": "Sin verificar",
+          "uninitialized": "Biblioteca vacía sin inicializar",
+          "missing_root": "Falta la carpeta raíz",
+          "empty_mismatch": "Montaje vacío no coincidente",
+          "identity_mismatch": "Disco incorrecto / identidad no coincidente",
+          "relocation_required": "Ruta cambiada (requiere reubicación/reconstrucción)",
+          "topology_invalid": "Topología raíz no válida (enlace simbólico o no directorio)"
+        },
+        "authValues": {
+          "uninitialized": "Sin contraseña (local predeterminado)",
+          "disabled": "Contraseña desactivada",
+          "enabled": "Contraseña activada",
+          "corrupt": "Configuración de acceso dañada (escrituras bloqueadas)"
+        },
+        "capabilityValues": {
+          "writable": "BD escribible",
+          "readOnly": "BD solo lectura / bloqueada",
+          "mutationsAllowed": "Cambios de biblioteca permitidos",
+          "mutationsBlocked": "Cambios de biblioteca bloqueados"
+        }
       },
       "lastScan": {
         "title": "Último escaneo",
@@ -660,6 +708,114 @@
           "removed": "eliminados"
         }
       }
+    },
+    "healthBanner": {
+      "eyebrow": "Alerta de salud del sistema",
+      "title": "Esta instancia funciona en modo degradado protegido",
+      "description": "Para evitar daños en metadatos por discos incorrectos, montajes vacíos o fallos de configuración, las operaciones destructivas están bloqueadas.",
+      "recheckButton": "Volver a comprobar salud",
+      "rechecking": "Comprobando...",
+      "reasonLabel": "Motivo del diagnóstico",
+      "recoveryHeading": "Pasos recomendados de recuperación",
+      "issues": {
+        "database_blocked": {
+          "title": "Base de datos no disponible o apertura bloqueada",
+          "step1": "Comprueba el acceso al directorio, los permisos y que gallery.sqlite exista y no esté vacío.",
+          "step2": "Si hace falta recuperar, restaura desde el punto de recuperación más reciente antes de reiniciar."
+        },
+        "memory_database": {
+          "title": "Ejecutando en modo de base de datos en memoria no persistente",
+          "step1": "Los cambios en memoria no se guardan en disco y las mutaciones de la biblioteca están desactivadas.",
+          "step2": "Verifica la configuración de la ruta persistente y reinicia la aplicación."
+        },
+        "auth_corrupt": {
+          "title": "Configuración de autenticación incompleta o dañada (Fail-Closed)",
+          "step1": "El acceso de administrador se bloqueó automáticamente para evitar exposición sin credenciales.",
+          "step2": "Revisa auth.* en app_settings o restaura desde un punto de recuperación y reinicia."
+        },
+        "missing_root": {
+          "title": "Falta el directorio raíz de la biblioteca o no es accesible",
+          "step1": "Confirma que la unidad externa esté conectada y sea legible por la cuenta actual.",
+          "step2": "Pulsa Volver a comprobar salud al reconectar; no hace falta reconstruir el índice."
+        },
+        "empty_mismatch": {
+          "title": "Se montó un directorio vacío donde se esperaba una biblioteca indexada",
+          "step1": "Verifica que no se haya montado un volumen vacío y no reconstruyas el índice todavía.",
+          "step2": "Reconecta el volumen original y pulsa Volver a comprobar salud."
+        },
+        "identity_mismatch": {
+          "title": "El contenido de la carpeta no coincide con la biblioteca indexada",
+          "step1": "Comprueba si se conectó otro disco, cambió la letra de unidad o la subcarpeta es incorrecta.",
+          "step2": "Conecta el volumen esperado y pulsa Volver a comprobar salud."
+        },
+        "relocation_required": {
+          "title": "Cambió la ruta raíz configurada de la biblioteca",
+          "step1": "Si la letra de unidad cambió temporalmente, restaura la original y vuelve a comprobar.",
+          "step2": "Si moviste la biblioteca a propósito, verifica la ruta y crea un punto de recuperación antes de continuar."
+        },
+        "topology_invalid": {
+          "title": "La raíz de la galería es un enlace simbólico, junction o no es un directorio",
+          "step1": "Apunta GALLERY_ROOT directamente a un directorio local normal en lugar de un enlace simbólico.",
+          "step2": "Actualiza la configuración, reinicia y vuelve a comprobar."
+        },
+        "storage_unavailable": {
+          "title": "Los directorios de almacenamiento o caché no están disponibles",
+          "step1": "Comprueba que los directorios de miniaturas y vistas previas sean legibles, escribibles y normales.",
+          "step2": "Corrige los permisos o el montaje y pulsa Volver a comprobar salud."
+        },
+        "draining": {
+          "title": "El servicio está vaciando tareas activas antes de detenerse",
+          "step1": "Espera a que finalicen las tareas en curso sin iniciar nuevos escaneos.",
+          "step2": "Recarga la página cuando el servicio vuelva a iniciarse."
+        }
+      }
+    },
+    "safetyGate": {
+      "eyebrow": "Puerta de seguridad de escaneo activada",
+      "title": "Se retuvieron eliminaciones lógicas y desactivaciones del catálogo",
+      "ruleLabel": "Regla",
+      "identityLabel": "Identidad raíz",
+      "metricsCreators": "Creadores indexados / detectados: {indexed} / {discovered} (faltantes sin explicar: {missing})",
+      "metricsWorks": "Obras indexadas: {indexed} (faltantes sin explicar: {missing})",
+      "metricsIoErrors": "Errores de E/S en descubrimiento: {count}",
+      "wipedCreatorsLabel": "Creadores grandes reducidos a 0 obras: {creators}",
+      "partialWriteNotice": "Nota: los archivos nuevos o actualizados se guardaron con seguridad, pero se retuvieron todas las bajas lógicas, cambios de portada y desactivaciones del catálogo.",
+      "notConfirmableHint": "Este bloqueo corresponde a identidad no coincidente, montaje vacío o errores de E/S y no puede forzarse. Resuelve la conexión o permisos y vuelve a escanear.",
+      "confirmButton": "Confirmar faltantes y resincronizar",
+      "confirmingButton": "Confirmando y sincronizando...",
+      "expiresLabel": "El resumen de confirmación de un solo uso vence el: {time}",
+      "digestExpiredHint": "Este resumen de confirmación ha caducado. Vuelve a ejecutar el escaneo de la biblioteca para generar un resumen actualizado antes de confirmar.",
+      "confirmDialogTitle": "¿Confirmar esta desaparición masiva?",
+      "confirmDialogMessage": "Confirma solo si eliminaste o moviste estos directorios intencionalmente. Este resumen de un solo uso está vinculado a la identidad verificada y la lista exacta (vence el {time}); cualquier cambio lo invalida.",
+      "confirmDialogConfirm": "Confirmar y reescanear",
+      "confirmDialogLoading": "Confirmando sincronización...",
+      "dismissButton": "Cerrar",
+      "reasons": {
+        "LIBRARY_ROOT_MISSING": "Falta el directorio raíz de la biblioteca o no se puede leer; el escaneo se detuvo con seguridad.",
+        "LIBRARY_ROOT_TOPOLOGY_INVALID": "La raíz tiene topología no válida (enlace simbólico o no directorio); el escaneo se detuvo.",
+        "EMPTY_LIBRARY_ROOT": "Desaparecieron todos los directorios indexados (montaje vacío); se bloqueó la baja masiva.",
+        "LIBRARY_IDENTITY_MISMATCH": "El contenido no coincide con los anclajes indexados (posible disco incorrecto); se bloquearon cambios destructivos.",
+        "LIBRARY_RELOCATION_REQUIRED": "Cambió la ruta raíz de la biblioteca; verifica o ejecuta la migración/reconstrucción primero.",
+        "MASS_CREATOR_DISAPPEARANCE": "Desaparecieron varios directorios activos de creadores inesperadamente; se espera confirmación.",
+        "MASS_WORK_DISAPPEARANCE": "Desapareció una gran parte de obras activas inesperadamente; se espera confirmación.",
+        "SINGLE_CREATOR_WIPED": "Un creador con 5 o más obras activas quedó en 0 obras; se espera confirmación.",
+        "DISCOVERY_IO_ERROR": "Hubo errores de E/S durante el descubrimiento; se retuvieron todas las limpiezas para evitar pérdida por lectura parcial.",
+        "CONFIRMATION_INVALID_OR_EXPIRED": "El resumen de confirmación no es válido, ya se usó o expiró. Se generó uno nuevo para revisar.",
+        "CONFIRMATION_MISMATCH": "El estado de la biblioteca cambió desde la vista previa, invalidando el resumen anterior. Revisa el nuevo resumen.",
+        "CATALOG_ROOT_REVERIFY_FAILED": "Falló la reverificación de la raíz antes de refrescar el catálogo (posible desconexión); se abortó la desactivación de LocalWork."
+      }
+    },
+    "technicalError": {
+      "detailsLabel": "Detalles técnicos",
+      "codeLabel": "Código de error",
+      "statusLabel": "Estado de respuesta",
+      "requestIdLabel": "ID de solicitud",
+      "retryButton": "Reintentar",
+      "adminStatsLoadTitle": "No se pudieron cargar las estadísticas de administrador",
+      "adminStatsLoadFallback": "No se pudieron obtener las estadísticas de administrador. Algunos ajustes pueden no estar actualizados.",
+      "healthLoadTitle": "Falló la comprobación de salud del sistema",
+      "healthLoadFallback": "No se pudo consultar el estado de salud del sistema. Verifica si el servidor responde.",
+      "statusRefreshFallback": "No se pudo actualizar el estado de la biblioteca. Los recuentos mostrados pueden estar desactualizados."
     }
   },
   "galleryStatistics": {

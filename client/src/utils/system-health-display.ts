@@ -1,0 +1,189 @@
+import { RequestError } from '../api/http';
+import type {
+  AppStats,
+  HealthResponseV1,
+  LibraryIdentityState,
+  ScanSafetyGuardReport
+} from '../types/api';
+
+export interface StructuredErrorInfo {
+  summary: string;
+  detail: string | null;
+  code: string | null;
+  status: number | null;
+  requestId: string | null;
+  safetyGuard: ScanSafetyGuardReport | null;
+}
+
+export type HealthIssueCode =
+  | 'database_blocked'
+  | 'memory_database'
+  | 'auth_corrupt'
+  | 'missing_root'
+  | 'empty_mismatch'
+  | 'identity_mismatch'
+  | 'relocation_required'
+  | 'topology_invalid'
+  | 'storage_unavailable'
+  | 'draining';
+
+const BLOCKING_IDENTITY_STATES = new Set<LibraryIdentityState>([
+  'missing_root',
+  'empty_mismatch',
+  'identity_mismatch',
+  'relocation_required',
+  'topology_invalid'
+]);
+
+export function isBlockingIdentityState(state: LibraryIdentityState | null | undefined): boolean {
+  return state !== undefined && state !== null && BLOCKING_IDENTITY_STATES.has(state);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function isValidSafetyGuardReport(value: unknown): value is ScanSafetyGuardReport {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const metrics = value.metrics;
+  if (!isRecord(metrics)) {
+    return false;
+  }
+  return (
+    typeof value.blocked === 'boolean' &&
+    typeof value.code === 'string' &&
+    typeof value.rule === 'string' &&
+    typeof value.message === 'string' &&
+    typeof value.identityState === 'string' &&
+    typeof value.canConfirm === 'boolean' &&
+    typeof metrics.indexedActiveCreators === 'number' &&
+    typeof metrics.discoveredActiveCreators === 'number' &&
+    typeof metrics.unexplainedMissingCreators === 'number' &&
+    typeof metrics.indexedActiveWorks === 'number' &&
+    typeof metrics.unexplainedMissingWorks === 'number' &&
+    typeof metrics.ioErrorCount === 'number' &&
+    Array.isArray(metrics.wipedCreators) &&
+    metrics.wipedCreators.every((item) => typeof item === 'string')
+  );
+}
+
+export function extractSafetyGuardReport(error: unknown): ScanSafetyGuardReport | null {
+  if (!(error instanceof RequestError) || !isRecord(error.payload)) {
+    return null;
+  }
+  const direct = error.payload.safetyGuard;
+  if (isValidSafetyGuardReport(direct)) {
+    return direct;
+  }
+  const lastScan = error.payload.lastScan;
+  if (isRecord(lastScan) && isValidSafetyGuardReport(lastScan.safetyGuard)) {
+    return lastScan.safetyGuard;
+  }
+  return null;
+}
+
+export function extractRequestErrorDetail(error: unknown, fallbackSummary: string): StructuredErrorInfo {
+  if (error instanceof RequestError) {
+    const payload = isRecord(error.payload) ? error.payload : null;
+    const code = payload && typeof payload.code === 'string' && payload.code.trim().length > 0 ? payload.code.trim() : null;
+    const requestId =
+      payload && typeof payload.requestId === 'string' && payload.requestId.trim().length > 0
+        ? payload.requestId.trim()
+        : null;
+    const payloadMessage =
+      payload && typeof payload.message === 'string' && payload.message.trim().length > 0
+        ? payload.message.trim()
+        : null;
+    const safetyGuard = extractSafetyGuardReport(error);
+    const rawDetail = error.message.trim() || payloadMessage;
+    const summary = payloadMessage || error.message.trim() || fallbackSummary;
+
+    return {
+      summary,
+      detail: rawDetail && rawDetail !== summary ? rawDetail : (code || requestId || error.status ? rawDetail : null),
+      code: safetyGuard?.code ?? code,
+      status: error.status,
+      requestId,
+      safetyGuard
+    };
+  }
+
+  if (error instanceof Error) {
+    const message = error.message.trim();
+    return {
+      summary: message || fallbackSummary,
+      detail: message && message !== fallbackSummary ? message : null,
+      code: null,
+      status: null,
+      requestId: null,
+      safetyGuard: null
+    };
+  }
+
+  const stringified = typeof error === 'string' ? error.trim() : '';
+  return {
+    summary: stringified || fallbackSummary,
+    detail: stringified && stringified !== fallbackSummary ? stringified : null,
+    code: null,
+    status: null,
+    requestId: null,
+    safetyGuard: null
+  };
+}
+
+export function getHealthIssueCodes(
+  health: HealthResponseV1 | null,
+  adminStats?: AppStats | null
+): HealthIssueCode[] {
+  const issues: HealthIssueCode[] = [];
+
+  if (health) {
+    if (health.storage.persistenceMode === 'blocked') {
+      issues.push('database_blocked');
+    } else if (health.storage.usingInMemoryDatabase || health.storage.persistenceMode === 'explicit_memory') {
+      issues.push('memory_database');
+    }
+
+    if (health.authState === 'corrupt') {
+      issues.push('auth_corrupt');
+    }
+
+    const identityState = health.storage.libraryIdentityState;
+    if (identityState === 'missing_root') {
+      issues.push('missing_root');
+    } else if (identityState === 'empty_mismatch') {
+      issues.push('empty_mismatch');
+    } else if (identityState === 'identity_mismatch') {
+      issues.push('identity_mismatch');
+    } else if (identityState === 'relocation_required') {
+      issues.push('relocation_required');
+    } else if (identityState === 'topology_invalid') {
+      issues.push('topology_invalid');
+    } else if (!health.storage.available) {
+      issues.push('storage_unavailable');
+    }
+
+    if (health.readiness === 'draining' || health.capabilities.draining) {
+      issues.push('draining');
+    }
+  } else if (adminStats?.storage.usingInMemoryDatabase) {
+    issues.push('memory_database');
+  }
+
+  return issues;
+}
+
+export function isHealthDegraded(
+  health: HealthResponseV1 | null,
+  adminStats?: AppStats | null
+): boolean {
+  if (getHealthIssueCodes(health, adminStats).length > 0) {
+    return true;
+  }
+  if (!health) {
+    return false;
+  }
+  return !health.ok || health.readiness !== 'ready' || !health.capabilities.databaseWritable;
+}
