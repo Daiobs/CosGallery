@@ -208,6 +208,44 @@ describe('test binary discovery', () => {
     });
   });
 
+  it('discovers extensionless tools on POSIX PATH and ignores .exe-only entries', () => {
+    const root = createTempDir();
+    const exeOnlyDir = path.join(root, 'exe-only');
+    createFakeBinary(exeOnlyDir, '7z.exe');
+    const posixBinDir = path.join(root, 'posix-bin');
+    const posix7z = createFakeBinary(posixBinDir, '7z');
+
+    // On Windows hosts, absolute temp paths contain a drive colon (`C:`) that collides with POSIX `:` splitting.
+    const relExeOnly = path.relative(process.cwd(), exeOnlyDir);
+    const relPosixBin = path.relative(process.cwd(), posixBinDir);
+    if (relExeOnly.includes(':') || relPosixBin.includes(':')) {
+      return;
+    }
+
+    const found = discoverTestBinary('7z', {
+      platform: 'linux',
+      env: {
+        PATH: `${relExeOnly}:${relPosixBin}`
+      },
+      standardPaths: { '7z': [] }
+    });
+    expect(found).toEqual({
+      tool: '7z',
+      path: path.resolve(posix7z),
+      source: 'path'
+    });
+
+    const wrongCase = discoverTestBinary('7z', {
+      platform: 'linux',
+      env: {
+        Path: relPosixBin
+      },
+      standardPaths: { '7z': [] }
+    });
+    expect(wrongCase.path).toBeNull();
+    expect(wrongCase.source).toBe('missing');
+  });
+
   it('falls back to standard Windows install locations only for 7z on win32', () => {
     const root = createTempDir();
     const missingFirst = path.join(root, 'Program Files', '7-Zip', '7z.exe');

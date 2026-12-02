@@ -105,7 +105,6 @@ function resolveFromPath(
 
   const delimiter = platform === 'win32' ? ';' : ':';
   const candidates = candidateNamesForTool(tool, platform);
-  const pathModule = platform === 'win32' ? path.win32 : path.posix;
 
   for (const rawEntry of pathValue.split(delimiter)) {
     const trimmed = rawEntry.trim().replace(/^"(.*)"$/, '$1').trim();
@@ -113,7 +112,8 @@ function resolveFromPath(
       continue;
     }
     for (const candidateName of candidates) {
-      const candidatePath = pathModule.join(trimmed, candidateName);
+      // Use the host path module because validateFilePath probes the local filesystem via path.resolve/fs.statSync.
+      const candidatePath = path.join(trimmed, candidateName);
       const check = validateFilePath(candidatePath);
       if (check.valid) {
         return check.resolved;
