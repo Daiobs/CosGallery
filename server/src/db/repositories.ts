@@ -1,4 +1,4 @@
-import { databaseManager, withImmediateTransaction } from './database.js';
+import { databaseManager, runInWriteTransaction, withImmediateTransaction } from './database.js';
 import { createUnchangedReadCache } from './unchanged-read-cache.js';
 import { effectivePostSortSql } from './work-sort-sql.js';
 import { getReelOriginalVersion } from '../utils/reel-source-version.js';
@@ -1624,27 +1624,17 @@ export const postRepository = {
   },
 
   setPostItems(postId: number, items: Array<{ imageId: number; position: number }>): void {
-    database.exec('BEGIN IMMEDIATE');
-    try {
+    runInWriteTransaction(databaseManager.connection, 'set_post_items', () => {
       this.replacePostItems(postId, items);
-      database.exec('COMMIT');
-    } catch (error) {
-      database.exec('ROLLBACK');
-      throw error;
-    }
+    });
   },
 
   upsertPostWithItems(input: UpsertPostInput, items: Array<{ imageId: number; position: number }>): PostRecord {
-    database.exec('BEGIN IMMEDIATE');
-    try {
+    return runInWriteTransaction(databaseManager.connection, 'upsert_post_with_items', () => {
       const post = this.upsertPost(input);
       this.replacePostItems(post.id, items);
-      database.exec('COMMIT');
       return post;
-    } catch (error) {
-      database.exec('ROLLBACK');
-      throw error;
-    }
+    });
   },
 
   replacePostItems(postId: number, items: Array<{ imageId: number; position: number }>): void {
@@ -1767,11 +1757,9 @@ export const postRepository = {
   },
 
   deletePostAndImages(postId: number): { id: number; folderSlug: string } | undefined {
-    database.exec('BEGIN IMMEDIATE');
-    try {
+    return runInWriteTransaction(databaseManager.connection, 'delete_post_and_images', () => {
       const post = this.findById(postId);
       if (!post) {
-        database.exec('ROLLBACK');
         return undefined;
       }
 
@@ -1806,12 +1794,8 @@ export const postRepository = {
         folderRepository.syncAvatarSelection(folderId);
       }
 
-      database.exec('COMMIT');
       return { id: post.id, folderSlug: folder?.slug ?? '' };
-    } catch (error) {
-      database.exec('ROLLBACK');
-      throw error;
-    }
+    });
   },
 
   hydratePostItems(posts: FeedPost[]): FeedPost[] {
@@ -3298,27 +3282,54 @@ export const imageRepository = {
     }
   },
 
-  assignPlace(id: number, placeId: number | null): void {
-    const updatedAt = nowIso();
-    database.exec('BEGIN IMMEDIATE');
-    try {
-      database.prepare('UPDATE images SET place_id = ?, updated_at = ? WHERE id = ?').run(placeId, updatedAt, id);
+  hasRepresentativePostPlaceMismatch(id: number, placeId: number | null): boolean {
+    return Boolean(
       database.prepare(
         `
-        UPDATE posts
-        SET place_id = ?, updated_at = ?
-        WHERE id IN (
-          SELECT post_id
-          FROM post_items
-          WHERE image_id = ? AND position = 1
-        )
+        SELECT 1
+        FROM posts
+        INNER JOIN post_items ON post_items.post_id = posts.id
+        WHERE post_items.image_id = ?
+          AND post_items.position = 1
+          AND posts.place_id IS NOT ?
+        LIMIT 1
         `
-      ).run(placeId, updatedAt, id);
-      database.exec('COMMIT');
-    } catch (error) {
-      database.exec('ROLLBACK');
-      throw error;
+      ).get(id, placeId)
+    );
+  },
+
+  assignPlace(id: number, placeId: number | null): void {
+    const currentImage = database.prepare('SELECT place_id FROM images WHERE id = ?').get(id) as
+      | { place_id: number | null }
+      | undefined;
+    if (!currentImage) {
+      return;
     }
+    const hasMismatchedPost = this.hasRepresentativePostPlaceMismatch(id, placeId);
+    if (currentImage.place_id === placeId && !hasMismatchedPost) {
+      return;
+    }
+
+    const updatedAt = nowIso();
+    runInWriteTransaction(databaseManager.connection, 'assign_image_place', () => {
+      if (currentImage.place_id !== placeId) {
+        database.prepare('UPDATE images SET place_id = ?, updated_at = ? WHERE id = ?').run(placeId, updatedAt, id);
+      }
+      if (hasMismatchedPost) {
+        database.prepare(
+          `
+          UPDATE posts
+          SET place_id = ?, updated_at = ?
+          WHERE id IN (
+            SELECT post_id
+            FROM post_items
+            WHERE image_id = ? AND position = 1
+          )
+            AND place_id IS NOT ?
+          `
+        ).run(placeId, updatedAt, id, placeId);
+      }
+    });
   },
 
   reconcileMove(input: ReconcileImageMoveInput): ImageRecord {
@@ -4724,8 +4735,7 @@ export const maintenanceRepository = {
   },
   resetLibraryIndex(): void {
     this.assertLibraryIndexResetAllowed();
-    database.exec('BEGIN IMMEDIATE');
-    try {
+    runInWriteTransaction(databaseManager.connection, 'reset_library_index', () => {
       this.assertLibraryIndexResetAllowed();
       database.exec(`
       UPDATE folders SET avatar_image_id = NULL;
@@ -4743,11 +4753,7 @@ export const maintenanceRepository = {
       DELETE FROM app_settings WHERE key = '${SHARE_SESSION_SECRET_SETTING_KEY}';
       DELETE FROM sqlite_sequence WHERE name IN ('folders', 'images', 'posts', 'scan_runs');
       `);
-      database.exec('COMMIT');
-    } catch (error) {
-      if (database.isTransaction) database.exec('ROLLBACK');
-      throw error;
-    }
+    });
   }
 };
 

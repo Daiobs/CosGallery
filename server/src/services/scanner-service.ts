@@ -18,7 +18,7 @@ import {
   TREAT_CAROUSELS_AS_FOLDERS_SETTING_KEY
 } from '../constants/app-setting-keys.js';
 import { appConfig } from '../config/env.js';
-import { databaseManager, withImmediateTransaction } from '../db/database.js';
+import { databaseManager, runInWriteTransaction, withImmediateTransaction } from '../db/database.js';
 import { runWithAdmissionBarrier } from './local-admission-lock.js';
 import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js';
 import {
@@ -28,7 +28,10 @@ import {
   imageRepository,
   maintenanceRepository,
   postRepository,
-  scanRunRepository
+  scanRunRepository,
+  type RefreshIndexedImageInput,
+  type ReconcileImageMoveInput,
+  type UpsertImageInput
 } from '../db/repositories.js';
 import { generateDerivatives, generateThumbnailDerivative, readMediaMetadata } from './derivative-service.js';
 import {
@@ -43,8 +46,11 @@ import {
   PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME
 } from './maintenance-operation-lock.js';
 import { log } from './log-service.js';
-import { placeResolutionService } from './place-service.js';
-import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
+import { placeResolutionService, type ResolvedPlaceCandidate } from './place-service.js';
+import {
+  assertStoragePersistentWritable,
+  classifyFatalSqlitePersistenceError
+} from '../db/database-open-guard.js';
 import {
   ArchiveCatalogPipelineService,
   type ArchiveCatalogPipelineOptions,
@@ -214,6 +220,43 @@ interface ProcessedFileSummary {
   relativePath: string;
 }
 
+type PreparedImageWrite =
+  | {
+      kind: 'noop';
+      file: IndexedFileCandidate;
+      summary: ProcessedFileSummary;
+    }
+  | {
+      kind: 'assign_place';
+      file: IndexedFileCandidate;
+      image: ImageRecord;
+      placeCandidate: ResolvedPlaceCandidate;
+      summary: ProcessedFileSummary;
+    }
+  | {
+      kind: 'refresh';
+      file: IndexedFileCandidate;
+      input: RefreshIndexedImageInput;
+      placeCandidate: ResolvedPlaceCandidate;
+      summary: ProcessedFileSummary;
+    }
+  | {
+      kind: 'reconcile_move';
+      file: IndexedFileCandidate;
+      input: ReconcileImageMoveInput;
+      placeCandidate: ResolvedPlaceCandidate;
+      summary: ProcessedFileSummary;
+    }
+  | {
+      kind: 'upsert';
+      file: IndexedFileCandidate;
+      input: UpsertImageInput;
+      placeCandidate: ResolvedPlaceCandidate;
+      summary: ProcessedFileSummary;
+    };
+
+type PreparedImageMutation = Exclude<PreparedImageWrite, { kind: 'noop' }>;
+
 interface IndexedFileCandidate {
   absolutePath: string;
   relativePath: string;
@@ -379,6 +422,7 @@ export interface ScanProgressSnapshot {
 
 const discoveryLimit = pLimit(appConfig.scanDiscoveryConcurrency);
 const derivativeLimit = pLimit(appConfig.scanDerivativeConcurrency);
+const SCAN_COMMIT_CHUNK_SIZE = 100;
 const HEARTBEAT_INTERVAL_MS = 5000;
 const DERIVATIVE_CACHE_KEEP_FILE = '.gitkeep';
 const ROOT_DISCOVERY_LABEL = '(root)';
@@ -1645,14 +1689,21 @@ class ScannerService {
       };
     }
 
-    const removedFiles = existingFolder ? imageRepository.markAllDeletedByFolder(existingFolder.id, 'single') : 0;
+    const removedFiles = runInWriteTransaction(
+      databaseManager.connection,
+      'clear_indexed_folder',
+      () => {
+        const count = existingFolder ? imageRepository.markAllDeletedByFolder(existingFolder.id, 'single') : 0;
 
-    if (existingFolder) {
-      // Preserve manual avatar selections across scan-driven absences.
-      folderRepository.syncAvatarSelection(existingFolder.id);
-    }
+        if (existingFolder) {
+          // Preserve manual avatar selections across scan-driven absences.
+          folderRepository.syncAvatarSelection(existingFolder.id);
+        }
 
-    folderScanStateRepository.delete(sourceFolderPath);
+        folderScanStateRepository.delete(sourceFolderPath);
+        return count;
+      }
+    );
 
     return {
       folder: existingFolder ?? null,
@@ -2382,6 +2433,10 @@ class ScannerService {
     carouselPostFolders.sort((a, b) => compareNaturalFilename(a.name, b.name));
 
     const activeCarouselPostPaths: string[] = [];
+    const pendingCarouselPostUpserts: Array<{
+      postRelativePath: string;
+      discoveredFiles: IndexedFileCandidate[];
+    }> = [];
     let carouselHadErrors = false;
     let ownerFolder = existingFolders.find((folder) => (
       folder.role === 'normal' && normalizePath(folder.folder_path) === normalizePath(sourceFolder.relativePath)
@@ -2487,42 +2542,10 @@ class ScannerService {
         folderHadErrors: statResult.folderHadErrors
       });
 
-      const indexedImageRecords: ImageRecord[] = [];
-      for (const fileCandidate of statResult.discoveredFiles) {
-        const normalizedRelPath = normalizePath(fileCandidate.relativePath);
-        const imgRecord = imageRepository.getByRelativePath(normalizedRelPath);
-        if (imgRecord) indexedImageRecords.push(imgRecord);
-      }
-      indexedImageRecords.sort((a, b) => compareNaturalFilename(a.filename, b.filename));
-
-      if (indexedImageRecords.length > 0) {
-        const imageIds = indexedImageRecords.map((img) => img.id);
-        const existingPost =
-          postRepository.findByExactImageIds(imageIds) ?? postRepository.findBySourcePath(postRelativePath);
-        const firstItem = indexedImageRecords[0];
-        const newestItemTimestamp = Math.max(...indexedImageRecords.map((image) => image.sort_timestamp));
-        const sortTimestamp = existingPost?.sort_timestamp ?? newestItemTimestamp;
-        const takenAt = firstItem.taken_at ?? null;
-
-        const itemsPayload = indexedImageRecords.map((img, idx) => ({
-          imageId: img.id,
-          position: idx + 1
-        }));
-        postRepository.upsertPostWithItems({
-          existingPostId: existingPost?.id,
-          id: !existingPost && indexedImageRecords.length === 1 ? firstItem.id : undefined,
-          folderId: ownerFolder.id,
-          placeId: firstItem.place_id,
-          postType: indexedImageRecords.length > 1 ? 'carousel' : 'single',
-          sourcePath: postRelativePath,
-          caption: existingPost?.caption ?? null,
-          takenAt,
-          takenAtSource: firstItem.taken_at_source,
-          sortTimestamp,
-          isDeleted: 0,
-          isTrashed: 0
-        }, itemsPayload);
-      }
+      pendingCarouselPostUpserts.push({
+        postRelativePath,
+        discoveredFiles: statResult.discoveredFiles
+      });
 
       if (statResult.folderHadErrors || result.folderHadErrors) {
         carouselHadErrors = true;
@@ -2531,16 +2554,75 @@ class ScannerService {
       carouselResults.push(result);
     }
 
-    if (ownerFolder && !carouselHadErrors) {
-      if (context.deferredAbsences) {
-        context.deferredAbsences.reservedCarouselAbsences.push({
-          ownerFolderId: ownerFolder.id,
-          carouselsRootPath: carouselsRelativePath,
-          activeCarouselPostPaths
+    const shouldSoftDeleteMissingCarousels = Boolean(
+      ownerFolder && !carouselHadErrors && !context.deferredAbsences
+    );
+    if (ownerFolder && (pendingCarouselPostUpserts.length > 0 || shouldSoftDeleteMissingCarousels)) {
+      const totalCarouselChunks = Math.max(
+        1,
+        Math.ceil(pendingCarouselPostUpserts.length / SCAN_COMMIT_CHUNK_SIZE)
+      );
+      for (let chunkIndex = 0; chunkIndex < totalCarouselChunks; chunkIndex += 1) {
+        const chunkStart = chunkIndex * SCAN_COMMIT_CHUNK_SIZE;
+        const chunkEntries = pendingCarouselPostUpserts.slice(chunkStart, chunkStart + SCAN_COMMIT_CHUNK_SIZE);
+        const isLastChunk = chunkIndex === totalCarouselChunks - 1;
+        runInWriteTransaction(databaseManager.connection, 'commit_reserved_carousels', () => {
+          for (const entry of chunkEntries) {
+            const indexedImageRecords: ImageRecord[] = [];
+            for (const fileCandidate of entry.discoveredFiles) {
+              const normalizedRelPath = normalizePath(fileCandidate.relativePath);
+              const imgRecord = imageRepository.getByRelativePath(normalizedRelPath);
+              if (imgRecord) indexedImageRecords.push(imgRecord);
+            }
+            indexedImageRecords.sort((a, b) => compareNaturalFilename(a.filename, b.filename));
+
+            if (indexedImageRecords.length > 0) {
+              const imageIds = indexedImageRecords.map((img) => img.id);
+              const existingPost =
+                postRepository.findByExactImageIds(imageIds) ?? postRepository.findBySourcePath(entry.postRelativePath);
+              const firstItem = indexedImageRecords[0];
+              const newestItemTimestamp = Math.max(...indexedImageRecords.map((image) => image.sort_timestamp));
+              const sortTimestamp = existingPost?.sort_timestamp ?? newestItemTimestamp;
+              const takenAt = firstItem.taken_at ?? null;
+
+              const itemsPayload = indexedImageRecords.map((img, idx) => ({
+                imageId: img.id,
+                position: idx + 1
+              }));
+              postRepository.upsertPostWithItems({
+                existingPostId: existingPost?.id,
+                id: !existingPost && indexedImageRecords.length === 1 ? firstItem.id : undefined,
+                folderId: ownerFolder.id,
+                placeId: firstItem.place_id,
+                postType: indexedImageRecords.length > 1 ? 'carousel' : 'single',
+                sourcePath: entry.postRelativePath,
+                caption: existingPost?.caption ?? null,
+                takenAt,
+                takenAtSource: firstItem.taken_at_source,
+                sortTimestamp,
+                isDeleted: 0,
+                isTrashed: 0
+              }, itemsPayload);
+            }
+          }
+
+          if (isLastChunk && shouldSoftDeleteMissingCarousels) {
+            postRepository.softDeleteMissingReservedCarousels(
+              ownerFolder.id,
+              carouselsRelativePath,
+              activeCarouselPostPaths
+            );
+          }
         });
-      } else {
-        postRepository.softDeleteMissingReservedCarousels(ownerFolder.id, carouselsRelativePath, activeCarouselPostPaths);
       }
+    }
+
+    if (ownerFolder && !carouselHadErrors && context.deferredAbsences) {
+      context.deferredAbsences.reservedCarouselAbsences.push({
+        ownerFolderId: ownerFolder.id,
+        carouselsRootPath: carouselsRelativePath,
+        activeCarouselPostPaths
+      });
     }
 
     return { ownerFolder, results: carouselResults };
@@ -2657,113 +2739,269 @@ class ScannerService {
       };
     }
 
-    const scanFile = async (file: IndexedFileCandidate) => {
-      try {
-        const result = await this.processImageFile(folder, file, options, context);
+    const recordCommittedSummary = (result: ProcessedFileSummary) => {
+      if (result.status === 'new') {
+        newFiles += 1;
+      }
 
-        if (result.status === 'new') {
-          newFiles += 1;
-        }
+      if (result.status === 'updated') {
+        updatedFiles += 1;
+      }
 
-        if (result.status === 'updated') {
-          updatedFiles += 1;
+      if (result.status === 'unchanged') {
+        unchangedFiles += 1;
+        if (result.refreshedIndexedRow) {
+          refreshedUnchangedRows += 1;
+        } else {
+          skippedUnchangedRows += 1;
         }
+      }
 
-        if (result.status === 'unchanged') {
-          unchangedFiles += 1;
-          if (result.refreshedIndexedRow) {
-            refreshedUnchangedRows += 1;
-          } else {
-            skippedUnchangedRows += 1;
-          }
-        }
-
-        if (result.derivativeJob) {
-          this.queueDerivativeJob(derivativeJobs, result.derivativeJob);
-        }
-      } catch (error) {
-        folderHadErrors = true;
-        const message = error instanceof Error ? error.message : String(error);
-        const detail = formatScanError(file.relativePath, message, {
-          sourcePath: file.absolutePath
-        });
-        await errors.add(detail, error);
-        log.error(joinLogParts(['Failed to index media', formatStep('file', file.relativePath), message]));
-
-        if (appConfig.scanMediaErrorMode === 'fail') {
-          if (context.admissionContentReview && error instanceof MediaContentError) throw error;
-          throw new Error(detail, { cause: error });
-        }
-      } finally {
-        this.setProgress({
-          processedImages: this.progress.processedImages + 1
-        });
+      if (result.derivativeJob) {
+        this.queueDerivativeJob(derivativeJobs, result.derivativeJob);
       }
     };
 
-    if (appConfig.scanMediaErrorMode === 'fail') {
-      for (const file of discoveredFiles) {
-        await scanFile(file);
+    const recordFileIndexError = async (file: IndexedFileCandidate, error: unknown): Promise<void> => {
+      folderHadErrors = true;
+      const message = error instanceof Error ? error.message : String(error);
+      const detail = formatScanError(file.relativePath, message, {
+        sourcePath: file.absolutePath
+      });
+      await errors.add(detail, error);
+      log.error(joinLogParts(['Failed to index media', formatStep('file', file.relativePath), message]));
+
+      if (appConfig.scanMediaErrorMode === 'fail') {
+        if (context.admissionContentReview && error instanceof MediaContentError) throw error;
+        throw new Error(detail, { cause: error });
       }
-    } else {
-      await Promise.all(discoveredFiles.map((file) => discoveryLimit(() => scanFile(file))));
-    }
+    };
 
     let removedFiles = 0;
-    if (!folderHadErrors) {
-      if (context.deferredAbsences) {
-        const missingRelativePaths: string[] = [];
-        if (imageRepository.countByFolder(folder.id) > 0) {
-          const activePathSet = new Set(activeRelativePaths);
-          const existingRows = databaseManager.connection
-            .prepare('SELECT relative_path FROM images WHERE folder_id = ? AND is_deleted = 0')
-            .all(folder.id) as Array<{ relative_path: string }>;
-          for (const row of existingRows) {
-            if (!activePathSet.has(row.relative_path)) {
-              missingRelativePaths.push(row.relative_path);
-            }
-          }
-        }
-        if (missingRelativePaths.length > 0) {
-          context.deferredAbsences.folderImageAbsences.push({
-            folderId: folder.id,
-            folderPath: normalizedFolderPath,
-            missingRelativePaths
+    const totalChunks = Math.ceil(discoveredFiles.length / SCAN_COMMIT_CHUNK_SIZE);
+
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+      const chunkStart = chunkIndex * SCAN_COMMIT_CHUNK_SIZE;
+      const chunkFiles = discoveredFiles.slice(chunkStart, chunkStart + SCAN_COMMIT_CHUNK_SIZE);
+      const isLastChunk = chunkIndex === totalChunks - 1;
+
+      // Phase 1 (async, read-only): metadata/EXIF/move-candidate/geodata lookup without holding any SQLite transaction.
+      const preparedSlots: Array<PreparedImageWrite | null> = new Array(chunkFiles.length).fill(null);
+      const prepareFileAt = async (slotIndex: number, file: IndexedFileCandidate) => {
+        try {
+          preparedSlots[slotIndex] = await this.prepareImageFile(folder, file, options, context);
+        } catch (error) {
+          await recordFileIndexError(file, error);
+        } finally {
+          this.setProgress({
+            processedImages: this.progress.processedImages + 1
           });
         }
-        if (folder.avatar_image_id === null) {
-          folderRepository.syncAvatarSelection(folder.id);
-        } else {
-          context.deferredAbsences.avatarSyncFolderIds.add(folder.id);
+      };
+
+      if (appConfig.scanMediaErrorMode === 'fail') {
+        for (let slotIndex = 0; slotIndex < chunkFiles.length; slotIndex += 1) {
+          await prepareFileAt(slotIndex, chunkFiles[slotIndex]!);
         }
-        context.deferredAbsences.pendingScanStateUpserts.push({
-          folderPath: normalizedFolderPath,
-          signature: folderSignature.signature,
-          fileCount: folderSignature.fileCount,
-          maxMtimeMs: folderSignature.maxMtimeMs,
-          totalSize: folderSignature.totalSize
-        });
       } else {
-        removedFiles = imageRepository.markFolderImagesDeleted(folder.id, activeRelativePaths);
-        folderRepository.syncAvatarSelection(folder.id);
-        folderScanStateRepository.upsert({
-          folderPath: normalizedFolderPath,
-          signature: folderSignature.signature,
-          fileCount: folderSignature.fileCount,
-          maxMtimeMs: folderSignature.maxMtimeMs,
-          totalSize: folderSignature.totalSize
-        });
-        folderScanStates.set(normalizedFolderPath, {
-          folder_path: normalizedFolderPath,
-          signature: folderSignature.signature,
-          file_count: folderSignature.fileCount,
-          max_mtime_ms: folderSignature.maxMtimeMs,
-          total_size: folderSignature.totalSize,
-          updated_at: new Date().toISOString()
-        });
+        await Promise.all(
+          chunkFiles.map((file, slotIndex) => discoveryLimit(() => prepareFileAt(slotIndex, file)))
+        );
       }
-    } else if (folder.avatar_image_id === null) {
-      folderRepository.syncAvatarSelection(folder.id);
+
+      const noopOps: Array<Extract<PreparedImageWrite, { kind: 'noop' }>> = [];
+      let remainingWriteOps: PreparedImageMutation[] = [];
+      for (const prepared of preparedSlots) {
+        if (!prepared) continue;
+        if (prepared.kind === 'noop') {
+          noopOps.push(prepared);
+        } else {
+          remainingWriteOps.push(prepared);
+        }
+      }
+
+      // Phase 2 (short synchronous BEGIN IMMEDIATE): commit chunk writes (+ folder tail on final chunk).
+      const shouldCommitFolderTail = (): {
+        runNonDeferredTail: boolean;
+        runDeferredAvatarSync: boolean;
+        runErrorAvatarSync: boolean;
+      } => {
+        if (!isLastChunk) {
+          return {
+            runNonDeferredTail: false,
+            runDeferredAvatarSync: false,
+            runErrorAvatarSync: false
+          };
+        }
+        const hasDeferredOrErrorAvatarSync = (): boolean => {
+          if (folder.avatar_image_id !== null) {
+            return false;
+          }
+          if (remainingWriteOps.length > 0) {
+            return true;
+          }
+          const nextAvatar = folderRepository.resolveAvatarSelection(folder.id);
+          return Boolean(
+            nextAvatar !== null
+            && (folder.avatar_image_id !== nextAvatar.imageId || folder.avatar_source !== nextAvatar.source)
+          );
+        };
+        if (folderHadErrors) {
+          return {
+            runNonDeferredTail: false,
+            runDeferredAvatarSync: false,
+            runErrorAvatarSync: hasDeferredOrErrorAvatarSync()
+          };
+        }
+        if (context.deferredAbsences) {
+          return {
+            runNonDeferredTail: false,
+            runDeferredAvatarSync: hasDeferredOrErrorAvatarSync(),
+            runErrorAvatarSync: false
+          };
+        }
+        if (remainingWriteOps.length > 0) {
+          return {
+            runNonDeferredTail: true,
+            runDeferredAvatarSync: false,
+            runErrorAvatarSync: false
+          };
+        }
+        // When the chunk has zero file writes, verify whether any folder-tail write is actually needed.
+        const activePathSet = new Set(activeRelativePaths);
+        const existingRows = databaseManager.connection
+          .prepare('SELECT relative_path FROM images WHERE folder_id = ? AND is_deleted = 0')
+          .all(folder.id) as Array<{ relative_path: string }>;
+        const hasRemovedImages = existingRows.some((row) => !activePathSet.has(row.relative_path));
+        const nextAvatar = folderRepository.resolveAvatarSelection(folder.id);
+        const needsAvatarSync = Boolean(
+          nextAvatar !== null
+          && (folder.avatar_image_id !== nextAvatar.imageId || folder.avatar_source !== nextAvatar.source)
+        );
+        const needsScanStateUpsert =
+          !storedFolderState
+          || storedFolderState.signature !== folderSignature.signature
+          || storedFolderState.file_count !== folderSignature.fileCount
+          || storedFolderState.max_mtime_ms !== folderSignature.maxMtimeMs
+          || storedFolderState.total_size !== folderSignature.totalSize;
+        return {
+          runNonDeferredTail: hasRemovedImages || needsAvatarSync || needsScanStateUpsert,
+          runDeferredAvatarSync: false,
+          runErrorAvatarSync: false
+        };
+      };
+
+      let committedWriteOps: PreparedImageMutation[] = [];
+      let committedNonDeferredScanState = false;
+      for (;;) {
+        const tail = shouldCommitFolderTail();
+        const needsTransaction =
+          remainingWriteOps.length > 0
+          || tail.runNonDeferredTail
+          || tail.runDeferredAvatarSync
+          || tail.runErrorAvatarSync;
+        if (!needsTransaction) {
+          committedWriteOps = [];
+          break;
+        }
+
+        let failingOpIndex = -1;
+        try {
+          const chunkOutcome = runInWriteTransaction(databaseManager.connection, 'scan_folder_chunk', () => {
+            for (let i = 0; i < remainingWriteOps.length; i += 1) {
+              failingOpIndex = i;
+              this.applyPreparedImageWrite(remainingWriteOps[i]!);
+            }
+            failingOpIndex = -1;
+
+            let chunkRemovedFiles = 0;
+            let upsertedScanState = false;
+            if (tail.runNonDeferredTail) {
+              chunkRemovedFiles = imageRepository.markFolderImagesDeleted(folder.id, activeRelativePaths);
+              folderRepository.syncAvatarSelection(folder.id);
+              folderScanStateRepository.upsert({
+                folderPath: normalizedFolderPath,
+                signature: folderSignature.signature,
+                fileCount: folderSignature.fileCount,
+                maxMtimeMs: folderSignature.maxMtimeMs,
+                totalSize: folderSignature.totalSize
+              });
+              upsertedScanState = true;
+            } else if (tail.runDeferredAvatarSync || tail.runErrorAvatarSync) {
+              folderRepository.syncAvatarSelection(folder.id);
+            }
+            return { chunkRemovedFiles, upsertedScanState };
+          });
+
+          removedFiles += chunkOutcome.chunkRemovedFiles;
+          committedNonDeferredScanState = chunkOutcome.upsertedScanState;
+          committedWriteOps = remainingWriteOps;
+          break;
+        } catch (error) {
+          const failedOp = failingOpIndex >= 0 ? remainingWriteOps[failingOpIndex] : undefined;
+          if (!failedOp) {
+            throw error;
+          }
+          await recordFileIndexError(failedOp.file, error);
+          // recordFileIndexError throws in 'fail' mode; in 'skip' mode drop the failing item
+          // (without re-invoking it) and retry committing the remaining prepared items cleanly.
+          if (classifyFatalSqlitePersistenceError(error) !== null) {
+            committedWriteOps = [];
+            break;
+          }
+          remainingWriteOps = remainingWriteOps.filter((_, index) => index !== failingOpIndex);
+        }
+      }
+
+      for (const op of noopOps) {
+        recordCommittedSummary(op.summary);
+      }
+      for (const op of committedWriteOps) {
+        recordCommittedSummary(op.summary);
+      }
+
+      if (isLastChunk) {
+        if (committedNonDeferredScanState) {
+          folderScanStates.set(normalizedFolderPath, {
+            folder_path: normalizedFolderPath,
+            signature: folderSignature.signature,
+            file_count: folderSignature.fileCount,
+            max_mtime_ms: folderSignature.maxMtimeMs,
+            total_size: folderSignature.totalSize,
+            updated_at: new Date().toISOString()
+          });
+        } else if (!folderHadErrors && context.deferredAbsences) {
+          const missingRelativePaths: string[] = [];
+          if (imageRepository.countByFolder(folder.id) > 0) {
+            const activePathSet = new Set(activeRelativePaths);
+            const existingRows = databaseManager.connection
+              .prepare('SELECT relative_path FROM images WHERE folder_id = ? AND is_deleted = 0')
+              .all(folder.id) as Array<{ relative_path: string }>;
+            for (const row of existingRows) {
+              if (!activePathSet.has(row.relative_path)) {
+                missingRelativePaths.push(row.relative_path);
+              }
+            }
+          }
+          if (missingRelativePaths.length > 0) {
+            context.deferredAbsences.folderImageAbsences.push({
+              folderId: folder.id,
+              folderPath: normalizedFolderPath,
+              missingRelativePaths
+            });
+          }
+          if (folder.avatar_image_id !== null) {
+            context.deferredAbsences.avatarSyncFolderIds.add(folder.id);
+          }
+          context.deferredAbsences.pendingScanStateUpserts.push({
+            folderPath: normalizedFolderPath,
+            signature: folderSignature.signature,
+            fileCount: folderSignature.fileCount,
+            maxMtimeMs: folderSignature.maxMtimeMs,
+            totalSize: folderSignature.totalSize
+          });
+        }
+      }
     }
 
     return {
@@ -4090,15 +4328,18 @@ class ScannerService {
       }
     }
 
-    if (missingCandidates.length === 0) {
+    const unclaimedMissingCandidates = missingCandidates.filter(
+      (candidate) => !context.claimedMoveImageIds.has(candidate.id)
+    );
+    if (unclaimedMissingCandidates.length === 0) {
       return undefined;
     }
 
     const requestedBasename = path.basename(file.relativePath).toLowerCase();
-    const basenameMatches = missingCandidates.filter((candidate) => candidate.filename.toLowerCase() === requestedBasename);
+    const basenameMatches = unclaimedMissingCandidates.filter((candidate) => candidate.filename.toLowerCase() === requestedBasename);
     const selectedCandidate =
-      missingCandidates.length === 1
-        ? missingCandidates[0]
+      unclaimedMissingCandidates.length === 1
+        ? unclaimedMissingCandidates[0]
         : basenameMatches.length === 1
           ? basenameMatches[0]
           : undefined;
@@ -4148,7 +4389,30 @@ class ScannerService {
     }
   }
 
-  private async processImageFile(
+  private applyPreparedImageWrite(operation: PreparedImageMutation): void {
+    switch (operation.kind) {
+      case 'assign_place':
+        placeResolutionService.applyResolvedPlaceCandidate(operation.image, operation.placeCandidate);
+        return;
+      case 'refresh': {
+        const image = imageRepository.refreshIndexed(operation.input);
+        placeResolutionService.applyResolvedPlaceCandidate(image, operation.placeCandidate);
+        return;
+      }
+      case 'reconcile_move': {
+        const image = imageRepository.reconcileMove(operation.input);
+        placeResolutionService.applyResolvedPlaceCandidate(image, operation.placeCandidate);
+        return;
+      }
+      case 'upsert': {
+        const image = imageRepository.upsert(operation.input);
+        placeResolutionService.applyResolvedPlaceCandidate(image, operation.placeCandidate);
+        return;
+      }
+    }
+  }
+
+  private async prepareImageFile(
     folder: FolderRecord,
     file: IndexedFileCandidate,
     options: FullScanOptions = resolveFullScanOptions(),
@@ -4159,7 +4423,7 @@ class ScannerService {
       moveReconciliationEnabled: false,
       claimedMoveImageIds: new Set<number>()
     }
-  ): Promise<ProcessedFileSummary> {
+  ): Promise<PreparedImageWrite> {
     const fingerprint = createFingerprint(file.relativePath, file.stats.size, file.stats.mtimeMs);
     const extension = path.extname(file.absolutePath).toLowerCase();
     const mediaType = getMediaTypeFromExtension(extension);
@@ -4234,6 +4498,24 @@ class ScannerService {
         && metadataIsAnimated
         && metadataTakenAt !== existingByPath.taken_at;
 
+      const summary: ProcessedFileSummary = {
+        status: 'unchanged',
+        derivativeJob: !appConfig.derivativeMode || appConfig.derivativeMode === 'eager'
+          ? (shouldQueueDerivativeJobForStatus('unchanged', options) || needsPlaybackStrategyBackfill
+            ? {
+                absolutePath: file.absolutePath,
+                relativePath: file.relativePath,
+                thumbnailPath,
+                previewPath,
+                force: false,
+                kind: 'all'
+              }
+            : null)
+          : null,
+        refreshedIndexedRow,
+        relativePath: file.relativePath
+      };
+
       if (
         refreshedIndexedRow
         || needsTakenAtBackfill
@@ -4256,51 +4538,60 @@ class ScannerService {
           stableFallbackTimestamp: existingByPath.sort_timestamp
         });
 
-        const image = imageRepository.refreshIndexed({
-          folderId: folder.id,
-          assetKey,
-          filename: path.basename(file.absolutePath),
-          extension,
-          relativePath: file.relativePath,
-          absolutePath: file.absolutePath,
-          fileSize: file.stats.size,
-          width: metadataWidth,
-          height: metadataHeight,
-          displayOrientation: metadataDisplayOrientation,
-          mediaType,
-          mimeType: getMimeTypeFromExtension(extension),
-          durationMs: metadataDurationMs,
-          isAnimated: metadataIsAnimated,
-          fingerprint,
-          mtimeMs: file.stats.mtimeMs,
-          takenAt: resolvedTakenAt.takenAt,
-          takenAtSource: resolvedTakenAt.source,
-          exifJson: mediaType === 'image' ? (metadataExifJson ?? '{}') : null,
-          thumbnailPath,
-          previewPath,
-          playbackStrategy: metadataPlaybackStrategy
-        });
-        placeResolutionService.resolveImage(image);
-      } else if (existingByPath.place_id === null) {
-        placeResolutionService.resolveImage(existingByPath);
+        const nextExifJson = mediaType === 'image' ? (metadataExifJson ?? '{}') : null;
+        const placeCandidate = placeResolutionService.resolvePlaceCandidate(nextExifJson, existingByPath.id);
+        return {
+          kind: 'refresh',
+          file,
+          input: {
+            folderId: folder.id,
+            assetKey,
+            filename: path.basename(file.absolutePath),
+            extension,
+            relativePath: file.relativePath,
+            absolutePath: file.absolutePath,
+            fileSize: file.stats.size,
+            width: metadataWidth,
+            height: metadataHeight,
+            displayOrientation: metadataDisplayOrientation,
+            mediaType,
+            mimeType: getMimeTypeFromExtension(extension),
+            durationMs: metadataDurationMs,
+            isAnimated: metadataIsAnimated,
+            fingerprint,
+            mtimeMs: file.stats.mtimeMs,
+            takenAt: resolvedTakenAt.takenAt,
+            takenAtSource: resolvedTakenAt.source,
+            exifJson: nextExifJson,
+            thumbnailPath,
+            previewPath,
+            playbackStrategy: metadataPlaybackStrategy
+          },
+          placeCandidate,
+          summary
+        };
+      }
+
+      if (existingByPath.place_id === null) {
+        const placeCandidate = placeResolutionService.resolvePlaceCandidate(existingByPath.exif_json, existingByPath.id);
+        const needsPlaceClear =
+          placeCandidate.kind === 'clear'
+          && imageRepository.hasRepresentativePostPlaceMismatch(existingByPath.id, null);
+        if (placeCandidate.kind === 'city' || needsPlaceClear) {
+          return {
+            kind: 'assign_place',
+            file,
+            image: existingByPath,
+            placeCandidate,
+            summary
+          };
+        }
       }
 
       return {
-        status: 'unchanged',
-        derivativeJob: !appConfig.derivativeMode || appConfig.derivativeMode === 'eager'
-          ? (shouldQueueDerivativeJobForStatus('unchanged', options) || needsPlaybackStrategyBackfill
-            ? {
-                absolutePath: file.absolutePath,
-                relativePath: file.relativePath,
-                thumbnailPath,
-                previewPath,
-                force: false,
-                kind: 'all'
-              }
-            : null)
-          : null,
-        refreshedIndexedRow,
-        relativePath: file.relativePath
+        kind: 'noop',
+        file,
+        summary
       };
     }
 
@@ -4338,33 +4629,59 @@ class ScannerService {
           storeEmptyObject: true
         })
       : null;
+    const placeCandidate = placeResolutionService.resolvePlaceCandidate(exifJson);
+
+    const summary: ProcessedFileSummary = {
+      status: existing ? 'updated' : 'new',
+      derivativeJob: appConfig.derivativeMode === 'lazy'
+        ? null
+        : {
+            absolutePath: file.absolutePath,
+            relativePath: file.relativePath,
+            thumbnailPath,
+            previewPath,
+            force: existing ? !canReuseDerivativeFiles : options.forceNewFileDerivatives,
+            kind: 'all'
+          },
+      refreshedIndexedRow: false,
+      relativePath: file.relativePath
+    };
 
     if (moveCandidate) {
-      const image = imageRepository.reconcileMove({
-        id: moveCandidate.id,
-        folderId: folder.id,
-        filename: path.basename(file.absolutePath),
-        extension,
-        relativePath: file.relativePath,
-        absolutePath: file.absolutePath,
-        fileSize: file.stats.size,
-        width: metadata.width,
-        height: metadata.height,
-        displayOrientation: mediaType === 'image' ? (metadata.displayOrientation ?? 1) : null,
-        mediaType,
-        mimeType: getMimeTypeFromExtension(extension),
-        durationMs: metadata.durationMs,
-        isAnimated: metadata.isAnimated,
-        fingerprint,
-        mtimeMs: file.stats.mtimeMs,
-        takenAt: resolvedTakenAt.takenAt,
-        takenAtSource: resolvedTakenAt.source,
-        exifJson,
-        playbackStrategy: metadata.playbackStrategy
-      });
-      placeResolutionService.resolveImage(image);
-    } else {
-      const image = imageRepository.upsert({
+      return {
+        kind: 'reconcile_move',
+        file,
+        input: {
+          id: moveCandidate.id,
+          folderId: folder.id,
+          filename: path.basename(file.absolutePath),
+          extension,
+          relativePath: file.relativePath,
+          absolutePath: file.absolutePath,
+          fileSize: file.stats.size,
+          width: metadata.width,
+          height: metadata.height,
+          displayOrientation: mediaType === 'image' ? (metadata.displayOrientation ?? 1) : null,
+          mediaType,
+          mimeType: getMimeTypeFromExtension(extension),
+          durationMs: metadata.durationMs,
+          isAnimated: metadata.isAnimated,
+          fingerprint,
+          mtimeMs: file.stats.mtimeMs,
+          takenAt: resolvedTakenAt.takenAt,
+          takenAtSource: resolvedTakenAt.source,
+          exifJson,
+          playbackStrategy: metadata.playbackStrategy
+        },
+        placeCandidate,
+        summary
+      };
+    }
+
+    return {
+      kind: 'upsert',
+      file,
+      input: {
         folderId: folder.id,
         assetKey,
         filename: path.basename(file.absolutePath),
@@ -4389,24 +4706,9 @@ class ScannerService {
         thumbnailPath,
         previewPath,
         playbackStrategy: metadata.playbackStrategy
-      });
-      placeResolutionService.resolveImage(image);
-    }
-
-    return {
-      status: existing ? 'updated' : 'new',
-      derivativeJob: appConfig.derivativeMode === 'lazy'
-        ? null
-        : {
-            absolutePath: file.absolutePath,
-            relativePath: file.relativePath,
-            thumbnailPath,
-            previewPath,
-            force: existing ? !canReuseDerivativeFiles : options.forceNewFileDerivatives,
-            kind: 'all'
-          },
-      refreshedIndexedRow: false,
-      relativePath: file.relativePath
+      },
+      placeCandidate,
+      summary
     };
   }
 }

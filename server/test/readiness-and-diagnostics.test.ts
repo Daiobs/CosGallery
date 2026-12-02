@@ -113,7 +113,7 @@ describe.sequential('W2-S2B & NEW-11 startup handoff, readiness probe, and admin
         schemaSignature: string;
       };
       expect(stamp.version).toBe(1);
-      expect(stamp.latestMigrationVersion).toBe('000031');
+      expect(stamp.latestMigrationVersion).toBe('000032');
       expect(stamp.schemaSignature).toMatch(/^[a-f0-9]{64}$/);
 
       // 2. Armed server startup (simulating index.ts -> databaseManager.connection) skips duplicate integrity_check
@@ -318,8 +318,6 @@ describe.sequential('W2-S2B & NEW-11 startup handoff, readiness probe, and admin
       const db = databaseManager.connection;
       db.prepare("INSERT INTO archive_catalog_creators (id, canonical_name, normalized_name, seed_source, seed_source_creator_id) VALUES (1, 'Creator A', 'creator a', 'manual', 'seed-1')").run();
       db.prepare("INSERT INTO archive_catalog_works (id, creator_id, display_title) VALUES (10, 1, 'Work 10')").run();
-      db.prepare("UPDATE resource_catalog_meta SET publication = 7 WHERE id = 1").run();
-      db.prepare("UPDATE resource_catalog_state SET generation = 3, built_generation = 2, last_error = 'synthetic retryable' WHERE creator_id = 1").run();
       db.prepare(
         `INSERT INTO local_ingest_jobs (
            creator_id, source_archive_path, source_archive_name, source_archive_size,
@@ -345,6 +343,8 @@ describe.sequential('W2-S2B & NEW-11 startup handoff, readiness probe, and admin
         `INSERT INTO work_removals (work_id, state, operation_id, snapshot_json, created_at)
          VALUES (10, 'trashed', 'op-1', '{}', '2026-12-01T00:00:00.000Z')`
       ).run();
+      db.prepare("UPDATE resource_catalog_meta SET publication = 7 WHERE id = 1").run();
+      db.prepare("UPDATE resource_catalog_state SET generation = 3, built_generation = 2, last_error = 'synthetic retryable' WHERE creator_id = 1").run();
       db.prepare(
         `INSERT INTO folders (id, slug, name, folder_path, role)
          VALUES (1, 'creator-a', 'Creator A', 'Creator A', 'normal')`

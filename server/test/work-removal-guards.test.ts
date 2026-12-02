@@ -1,5 +1,7 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { schemaSql } from '../src/db/schema.js';
 import {
@@ -183,4 +185,205 @@ describe('removed Work acquisition barriers', () => {
       );
     },
   );
+
+  it('clears resource_catalog_state retry errors on work_removals insert, update, and delete', () => {
+    const readState = () =>
+      db
+        .prepare(
+          'SELECT generation, last_error, failed_generation, retry_after FROM resource_catalog_state WHERE creator_id=1',
+        )
+        .get() as {
+        generation: number;
+        last_error: string | null;
+        failed_generation: number | null;
+        retry_after: string | null;
+      };
+    const poisonRetry = () => {
+      db.prepare(
+        "UPDATE resource_catalog_state SET last_error='synthetic projection error', failed_generation=generation, retry_after='2099-01-01T00:00:00Z' WHERE creator_id=1",
+      ).run();
+    };
+
+    // 1. DELETE (restore from trash) clears retry state and bumps generation
+    poisonRetry();
+    const beforeDelete = readState().generation;
+    db.prepare('DELETE FROM work_removals WHERE work_id=?').run(workId);
+    expect(readState()).toEqual({
+      generation: beforeDelete + 1,
+      last_error: null,
+      failed_generation: null,
+      retry_after: null,
+    });
+
+    // 2. INSERT (trash) clears retry state and bumps generation
+    poisonRetry();
+    const beforeInsert = readState().generation;
+    db.prepare(
+      "INSERT INTO work_removals(work_id,state,operation_id,snapshot_json,created_at) VALUES(?,'trashed','remove','{}','now')",
+    ).run(workId);
+    expect(readState()).toEqual({
+      generation: beforeInsert + 1,
+      last_error: null,
+      failed_generation: null,
+      retry_after: null,
+    });
+
+    // 3. UPDATE (trashed -> deleted) clears retry state and bumps generation
+    poisonRetry();
+    const beforeUpdate = readState().generation;
+    db.prepare(
+      "UPDATE work_removals SET state='deleted' WHERE work_id=?",
+    ).run(workId);
+    expect(readState()).toEqual({
+      generation: beforeUpdate + 1,
+      last_error: null,
+      failed_generation: null,
+      retry_after: null,
+    });
+  });
+
+  it('prevents reattaching an unmatched or other-work local copy to a removed Work while allowing permanent-delete detaching', () => {
+    const otherWorkId = Number(
+      db
+        .prepare(
+          "INSERT INTO archive_catalog_works(creator_id,display_title) VALUES(1,'Other Work')",
+        )
+        .run().lastInsertRowid,
+    );
+    const localFolderId = (
+      db
+        .prepare('SELECT id FROM archive_catalog_local_creator_folders LIMIT 1')
+        .get() as { id: number }
+    ).id;
+    const unmatchedLocalId = Number(
+      db
+        .prepare(
+          `INSERT INTO archive_catalog_local_works(local_creator_folder_id,work_id,relative_path,absolute_path,folder_name,match_status,scanned_at)
+           VALUES(?,NULL,'Unmatched',?,'Unmatched','unmatched','now')`,
+        )
+        .run(localFolderId, path.join(root, 'Synthetic', 'Unmatched'))
+        .lastInsertRowid,
+    );
+    const otherLocalId = Number(
+      db
+        .prepare(
+          `INSERT INTO archive_catalog_local_works(local_creator_folder_id,work_id,relative_path,absolute_path,folder_name,match_status,scanned_at)
+           VALUES(?,?,'Other',?,'Other','matched','now')`,
+        )
+        .run(localFolderId, otherWorkId, path.join(root, 'Synthetic', 'Other'))
+        .lastInsertRowid,
+    );
+
+    // Reattaching an unmatched local copy (NULL -> removed workId) must fail
+    expect(() =>
+      db
+        .prepare('UPDATE archive_catalog_local_works SET work_id=? WHERE id=?')
+        .run(workId, unmatchedLocalId),
+    ).toThrow('Removed Work cannot acquire local copies');
+
+    // Reattaching another Work's local copy (otherWorkId -> removed workId) must fail
+    expect(() =>
+      db
+        .prepare('UPDATE archive_catalog_local_works SET work_id=? WHERE id=?')
+        .run(workId, otherLocalId),
+    ).toThrow('Removed Work cannot acquire local copies');
+
+    // Legitimate permanent-delete detach (post_id=NULL, is_active=0 where work_id is unchanged) must remain allowed
+    const removedLocalId = (
+      db
+        .prepare('SELECT id FROM archive_catalog_local_works WHERE work_id=?')
+        .get(workId) as { id: number }
+    ).id;
+    expect(() =>
+      db
+        .prepare(
+          'UPDATE archive_catalog_local_works SET post_id=NULL,is_active=0 WHERE id=?',
+        )
+        .run(removedLocalId),
+    ).not.toThrow();
+  });
+
+  it('makes deleted work_removals records immutable against downgrade, work_id change, and delete', () => {
+    const otherWorkId = Number(
+      db
+        .prepare(
+          "INSERT INTO archive_catalog_works(creator_id,display_title) VALUES(1,'Other Work')",
+        )
+        .run().lastInsertRowid,
+    );
+    // Legitimate transition trashed -> deleted succeeds
+    expect(() =>
+      db
+        .prepare("UPDATE work_removals SET state='deleted' WHERE work_id=?")
+        .run(workId),
+    ).not.toThrow();
+
+    // Downgrade deleted -> trashed is blocked
+    expect(() =>
+      db
+        .prepare("UPDATE work_removals SET state='trashed' WHERE work_id=?")
+        .run(workId),
+    ).toThrow('Deleted Work removal record is immutable');
+
+    // Re-keying work_id on a deleted row is blocked
+    expect(() =>
+      db
+        .prepare('UPDATE work_removals SET work_id=? WHERE work_id=?')
+        .run(otherWorkId, workId),
+    ).toThrow('Deleted Work removal record is immutable');
+
+    // Deleting a deleted work_removals record is blocked
+    expect(() =>
+      db.prepare('DELETE FROM work_removals WHERE work_id=?').run(workId),
+    ).toThrow('Deleted Work removal record is immutable');
+
+    expect(
+      db
+        .prepare('SELECT work_id, state FROM work_removals WHERE work_id=?')
+        .get(workId),
+    ).toEqual({ work_id: workId, state: 'deleted' });
+  });
+
+  it('applies migration 000032 cleanly on top of 000028 triggers and supports rollback', () => {
+    const migrationsDir = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '../db/migrations',
+    );
+    const migrationSql = fs.readFileSync(
+      path.join(migrationsDir, '000032_harden_work_removal_triggers.sql'),
+      'utf8',
+    );
+    const [upSql, downSql] = migrationSql
+      .replace('-- migrate:up', '')
+      .split('-- migrate:down');
+
+    // Roll down then re-apply up on the active DB to verify migration SQL directly
+    db.exec(downSql!);
+    expect(
+      db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type='trigger' AND name IN ('work_removal_dirty_update','work_removal_prevent_local_reattach','work_removal_preserve_deleted_update','work_removal_preserve_deleted_delete')",
+        )
+        .all(),
+    ).toEqual([]);
+
+    db.exec(upSql!);
+    const triggers = (
+      db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'work_removal_%' ORDER BY name",
+        )
+        .all() as Array<{ name: string }>
+    ).map((row) => row.name);
+    expect(triggers).toEqual([
+      'work_removal_dirty_delete',
+      'work_removal_dirty_insert',
+      'work_removal_dirty_update',
+      'work_removal_preserve_deleted_delete',
+      'work_removal_preserve_deleted_update',
+      'work_removal_preserve_local',
+      'work_removal_prevent_local_insert',
+      'work_removal_prevent_local_reattach',
+    ]);
+  });
 });
