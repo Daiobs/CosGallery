@@ -6,7 +6,7 @@ import { i18n } from '../locales';
 import { useAppStore } from '../stores/app';
 import { useCreatorReadingStore } from '../stores/creator-reading';
 import { useExploreStore } from '../stores/explore';
-import type { AppStatus, FeedItem } from '../types/api';
+import type { AppStatus, FeedItem, FolderSummary } from '../types/api';
 import ExploreView from './ExploreView.vue';
 
 vi.mock('../api/gallery', () => ({ fetchFeed: vi.fn(), fetchFeedSearch: vi.fn(), fetchFolders: vi.fn() }));
@@ -229,5 +229,273 @@ describe('explore back-navigation search state preservation', () => {
     expect(fetchFeedSearch).toHaveBeenCalledTimes(2);
     expect(wrapper.get('[data-test=results]').text()).toBe('1,2');
     wrapper.unmount();
+  });
+});
+
+describe('explore search popover (Plan A) and canonical folder search', () => {
+  const mountAttached = () =>
+    mount(ExploreView, {
+      attachTo: document.body,
+      global: {
+        stubs: {
+          Avatar: true,
+          ExploreGrid: {
+            props: ['items'],
+            template: '<div data-test="results">{{ items.map(item => item.id).join(",") }}</div>'
+          },
+          InfiniteLoader: { template: '<div data-test="infinite-loader" />' }
+        }
+      }
+    });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.resetAllMocks();
+    setActivePinia(createPinia());
+    window.localStorage.clear();
+    i18n.global.locale.value = 'en';
+    routerState.route.query = {};
+    routerState.replace.mockImplementation(async (value) => {
+      routerState.route.query = value.query;
+    });
+    vi.mocked(fetchFeed).mockResolvedValue(page([10, 20, 30], true));
+    vi.mocked(fetchFeedSearch).mockResolvedValue(page([99], false));
+    vi.mocked(fetchFolders).mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('keeps the explore masonry wall mounted on focus without header layout jump, and closes popover on outside pointerdown or Escape', async () => {
+    window.localStorage.setItem(
+      'foldergram-recent-search-queries',
+      JSON.stringify(['Aurora-Nova', 'Starlight_Alias'])
+    );
+
+    const wrapper = mountAttached();
+    try {
+      await flushPromises();
+
+      const wallBefore = wrapper.get('[data-test="results"]').element;
+      const loaderBefore = wrapper.get('[data-test="infinite-loader"]').element;
+      const header = wrapper.get('header');
+      const input = wrapper.get('input[type="search"]');
+
+      expect(wrapper.find('[data-test="recent-searches-popover"]').exists()).toBe(false);
+      expect(wrapper.find(`button[aria-label="${i18n.global.t('explore.back')}"]`).exists()).toBe(false);
+      expect(header.classes()).toContain('justify-center');
+      expect(header.classes()).not.toContain('max-w-[35rem]');
+
+      // Focus opens the popover while keeping the masonry wall mounted and header stable
+      (input.element as HTMLInputElement).focus();
+      await input.trigger('focus');
+      await flushPromises();
+
+      const popover = wrapper.get('[data-test="recent-searches-popover"]');
+      expect(popover.classes()).toContain('explore-view__recent-popover');
+      expect(popover.classes()).toContain('inset-x-0');
+      expect(popover.classes()).toContain('z-20');
+      expect(input.attributes('aria-expanded')).toBe('true');
+      expect(input.attributes('aria-controls')).toBe('explore-recent-searches-listbox');
+      expect(popover.get('[role="listbox"]').attributes('id')).toBe('explore-recent-searches-listbox');
+      expect(popover.findAll('[role="option"]')).toHaveLength(2);
+
+      // Masonry wall and InfiniteLoader stay mounted (same DOM nodes, zero unmount/flash)
+      expect(wrapper.get('[data-test="results"]').element).toBe(wallBefore);
+      expect(wrapper.get('[data-test="infinite-loader"]').element).toBe(loaderBefore);
+      // Header does not show Back button or jump to max-w-[35rem] when !hasActiveQuery
+      expect(wrapper.find(`button[aria-label="${i18n.global.t('explore.back')}"]`).exists()).toBe(false);
+      expect(header.classes()).toContain('justify-center');
+      expect(header.classes()).not.toContain('max-w-[35rem]');
+
+      // Pointerdown inside popover keeps it open
+      popover.element.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+      await flushPromises();
+      expect(wrapper.find('[data-test="recent-searches-popover"]').exists()).toBe(true);
+
+      // Pointerdown outside closes popover
+      document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+      await flushPromises();
+      expect(wrapper.find('[data-test="recent-searches-popover"]').exists()).toBe(false);
+      expect(input.attributes('aria-expanded')).toBe('false');
+
+      // Reopen and dismiss with Escape (blurs input, keeps masonry wall)
+      await input.trigger('focus');
+      await flushPromises();
+      expect(wrapper.find('[data-test="recent-searches-popover"]').exists()).toBe(true);
+      await input.trigger('keydown', { key: 'Escape' });
+      await flushPromises();
+      expect(wrapper.find('[data-test="recent-searches-popover"]').exists()).toBe(false);
+      expect(document.activeElement).not.toBe(input.element);
+      expect(wrapper.get('[data-test="results"]').element).toBe(wallBefore);
+
+      // Reopen and dismiss via window Escape listener
+      await input.trigger('focus');
+      await flushPromises();
+      expect(wrapper.find('[data-test="recent-searches-popover"]').exists()).toBe(true);
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      await flushPromises();
+      expect(wrapper.find('[data-test="recent-searches-popover"]').exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('supports single-item delete and clear all while keeping input focused and closing when empty', async () => {
+    window.localStorage.setItem(
+      'foldergram-recent-search-queries',
+      JSON.stringify(['Aurora-Nova', 'Lantern Pavilion'])
+    );
+
+    const wrapper = mountAttached();
+    try {
+      await flushPromises();
+      const input = wrapper.get('input[type="search"]');
+      (input.element as HTMLInputElement).focus();
+      await input.trigger('focus');
+      await flushPromises();
+
+      const deleteButtons = wrapper.findAll('[data-test="remove-recent-search"]');
+      expect(deleteButtons).toHaveLength(2);
+      expect(deleteButtons[0]!.attributes('aria-label')).toBe(
+        i18n.global.t('explore.removeRecentItem', { query: 'Aurora-Nova' })
+      );
+
+      // Delete first item -> popover stays open with remaining item, input stays focused
+      await deleteButtons[0]!.trigger('mousedown');
+      await deleteButtons[0]!.trigger('click');
+      await flushPromises();
+
+      expect(wrapper.findAll('[data-test="recent-search-option"]')).toHaveLength(1);
+      expect(wrapper.get('[data-test="recent-search-option"]').text()).toContain('Lantern Pavilion');
+      expect(document.activeElement).toBe(input.element);
+
+      // Delete last remaining item -> popover closes cleanly, input stays focused
+      await wrapper.get('[data-test="remove-recent-search"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.find('[data-test="recent-searches-popover"]').exists()).toBe(false);
+      expect(useExploreStore().recentSearchQueries).toEqual([]);
+      expect(document.activeElement).toBe(input.element);
+
+      // Seed again and verify Clear all closes popover and keeps input focused
+      useExploreStore().recordRecentSearch('Midnight Conservatory');
+      useExploreStore().recordRecentSearch('Crimson Courtyard');
+      await input.trigger('click');
+      await flushPromises();
+      expect(wrapper.find('[data-test="recent-searches-popover"]').exists()).toBe(true);
+
+      await wrapper.get('[data-test="clear-recent-searches"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.find('[data-test="recent-searches-popover"]').exists()).toBe(false);
+      expect(useExploreStore().recentSearchQueries).toEqual([]);
+      expect(document.activeElement).toBe(input.element);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('supports cyclic ArrowDown / ArrowUp / Enter keyboard navigation in the recent popover and Escape to close active search', async () => {
+    window.localStorage.setItem(
+      'foldergram-recent-search-queries',
+      JSON.stringify(['Aurora-Nova', 'Lantern Pavilion', 'Velvet Stage'])
+    );
+
+    const wrapper = mountAttached();
+    try {
+      await flushPromises();
+      const input = wrapper.get('input[type="search"]');
+      (input.element as HTMLInputElement).focus();
+      await input.trigger('focus');
+      await flushPromises();
+
+      // ArrowDown cycles 0 -> 1 -> 2 -> 0
+      await input.trigger('keydown', { key: 'ArrowDown' });
+      expect(input.attributes('aria-activedescendant')).toBe('explore-recent-search-option-0');
+      expect(wrapper.findAll('[role="option"]')[0]!.attributes('aria-selected')).toBe('true');
+
+      await input.trigger('keydown', { key: 'ArrowDown' });
+      expect(input.attributes('aria-activedescendant')).toBe('explore-recent-search-option-1');
+      expect(wrapper.findAll('[role="option"]')[1]!.attributes('aria-selected')).toBe('true');
+
+      await input.trigger('keydown', { key: 'ArrowDown' });
+      expect(input.attributes('aria-activedescendant')).toBe('explore-recent-search-option-2');
+
+      await input.trigger('keydown', { key: 'ArrowDown' });
+      expect(input.attributes('aria-activedescendant')).toBe('explore-recent-search-option-0');
+
+      // ArrowUp wraps from 0 -> 2 -> 1
+      await input.trigger('keydown', { key: 'ArrowUp' });
+      expect(input.attributes('aria-activedescendant')).toBe('explore-recent-search-option-2');
+
+      await input.trigger('keydown', { key: 'ArrowUp' });
+      expect(input.attributes('aria-activedescendant')).toBe('explore-recent-search-option-1');
+
+      // Enter applies highlighted item ('Lantern Pavilion')
+      await input.trigger('keydown', { key: 'Enter' });
+      await vi.advanceTimersByTimeAsync(180);
+      await flushPromises();
+
+      expect((input.element as HTMLInputElement).value).toBe('Lantern Pavilion');
+      expect(fetchFeedSearch).toHaveBeenLastCalledWith('Lantern Pavilion', 1, 30);
+      expect(wrapper.find('[data-test="recent-searches-popover"]').exists()).toBe(false);
+      expect(wrapper.find(`button[aria-label="${i18n.global.t('explore.back')}"]`).exists()).toBe(true);
+      expect(wrapper.get('[data-test="results"]').text()).toBe('99');
+
+      // Escape while hasActiveQuery runs closeSearch() and restores discovery wall
+      await input.trigger('keydown', { key: 'Escape' });
+      await flushPromises();
+      expect((input.element as HTMLInputElement).value).toBe('');
+      expect(wrapper.get('[data-test="results"]').text()).toBe('30,20,10');
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('matches folders by canonical creator name and alias, displays helpful context, and feeds committed queries back into the popover', async () => {
+    const folders: FolderSummary[] = [
+      {
+        id: 1,
+        canonicalCreatorId: 42,
+        canonicalCreatorName: 'Aurora-Nova',
+        creatorAliases: ['Starlight_Alias', '月光・影'],
+        slug: 'alpha-dir',
+        name: 'AlphaDir',
+        description: null,
+        folderPath: 'Cos/AlphaDir',
+        breadcrumb: 'Cos / AlphaDir',
+        contentRating: 'R15',
+        imageCount: 12,
+        videoCount: 0,
+        latestImageMtimeMs: 1_700_000_000_000,
+        avatarImageId: null,
+        avatarUrl: null
+      }
+    ];
+    vi.mocked(fetchFolders).mockResolvedValue(folders);
+    routerState.route.query = { q: 'starlightalias', tab: 'folders' };
+
+    const wrapper = mountAttached();
+    try {
+      await flushPromises();
+
+      const folderButton = wrapper.get('button.explore-view__result');
+      expect(folderButton.text()).toContain('AlphaDir');
+      expect(folderButton.text()).toContain('Aurora-Nova');
+      expect(folderButton.text()).toContain(
+        i18n.global.t('explore.folderAliasContext', { alias: 'Starlight_Alias' })
+      );
+
+      // Clicking the folder commits the alias search to recent searches
+      await folderButton.trigger('click');
+      await flushPromises();
+      expect(routerState.push).toHaveBeenCalledWith({
+        name: 'canonical-creator',
+        params: { creatorId: '42' }
+      });
+      expect(useExploreStore().recentSearchQueries).toContain('starlightalias');
+    } finally {
+      wrapper.unmount();
+    }
   });
 });

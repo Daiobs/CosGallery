@@ -200,6 +200,25 @@ export const useExploreStore = defineStore('explore', {
       this.persistRecentSearches();
     },
 
+    removeRecentSearch(query: string) {
+      const normalizedTarget = normalizeSearchQuery(query);
+      if (normalizedTarget.length === 0) {
+        return;
+      }
+
+      this.initializeRecentSearches();
+
+      const nextQueries = this.recentSearchQueries.filter(
+        (entry) => normalizeSearchQuery(entry) !== normalizedTarget
+      );
+      if (nextQueries.length === this.recentSearchQueries.length) {
+        return;
+      }
+
+      this.recentSearchQueries = nextQueries;
+      this.persistRecentSearches();
+    },
+
     clearRecentSearches() {
       this.initializeRecentSearches();
       this.recentSearchQueries = [];

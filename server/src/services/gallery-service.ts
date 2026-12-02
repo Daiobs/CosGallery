@@ -899,23 +899,64 @@ function mapTrashImage(image: IndexedTrashImage): TrashImage {
   };
 }
 
+interface PreloadedFolderCanonicalCreator {
+  canonicalCreatorId: number | null;
+  canonicalCreatorName: string | null;
+  creatorAliases: string[];
+}
+
+const EMPTY_FOLDER_CANONICAL_CREATOR: PreloadedFolderCanonicalCreator = {
+  canonicalCreatorId: null,
+  canonicalCreatorName: null,
+  creatorAliases: []
+};
+
+function resolveFolderCanonicalCreator(
+  folderId: number,
+  preloadedIdentity?: PreloadedFolderCanonicalCreator
+): PreloadedFolderCanonicalCreator {
+  if (preloadedIdentity !== undefined) {
+    return preloadedIdentity;
+  }
+
+  if (!appConfig.cosGalleryMode) {
+    return EMPTY_FOLDER_CANONICAL_CREATOR;
+  }
+
+  const uniqueCreator = canonicalCreatorGalleryRepository.getUniqueCreatorForFolder(folderId);
+  if (!uniqueCreator) {
+    return EMPTY_FOLDER_CANONICAL_CREATOR;
+  }
+
+  const creatorAliases: string[] = [];
+  for (const row of canonicalCreatorGalleryRepository.listAliases(uniqueCreator.creatorId)) {
+    if (!creatorAliases.includes(row.alias)) {
+      creatorAliases.push(row.alias);
+    }
+  }
+
+  return {
+    canonicalCreatorId: uniqueCreator.creatorId,
+    canonicalCreatorName: uniqueCreator.canonicalName,
+    creatorAliases
+  };
+}
+
 function buildFolderSummary(
   folder: FolderSummaryRecord,
-  preloadedCanonicalCreatorId?: number | null
+  preloadedCanonicalCreator?: PreloadedFolderCanonicalCreator
 ) {
   const workNavigationMode = appConfig.cosGalleryMode && folder.role === 'normal' ? 'work-gallery' : 'post';
-  const canonicalCreatorId = preloadedCanonicalCreatorId !== undefined
-    ? preloadedCanonicalCreatorId
-    : appConfig.cosGalleryMode
-      ? canonicalCreatorGalleryRepository.getUniqueCreatorIdForFolder(folder.id)
-      : null;
+  const identity = resolveFolderCanonicalCreator(folder.id, preloadedCanonicalCreator);
   const hasPreloadedAvatarSummary =
     Object.hasOwn(folder, 'summary_avatar_image_id') || Object.hasOwn(folder, 'summary_avatar_thumbnail_path');
 
   if (hasPreloadedAvatarSummary) {
     return {
       id: folder.id,
-      canonicalCreatorId,
+      canonicalCreatorId: identity.canonicalCreatorId,
+      canonicalCreatorName: identity.canonicalCreatorName,
+      creatorAliases: identity.creatorAliases,
       slug: folder.slug,
       name: folder.name,
       description: folder.description,
@@ -946,7 +987,9 @@ function buildFolderSummary(
 
   return {
     id: folder.id,
-    canonicalCreatorId,
+    canonicalCreatorId: identity.canonicalCreatorId,
+    canonicalCreatorName: identity.canonicalCreatorName,
+    creatorAliases: identity.creatorAliases,
     slug: folder.slug,
     name: folder.name,
     description: folder.description,
@@ -966,7 +1009,7 @@ function buildFolderSummary(
 }
 
 function buildSharedFolderSummary(folder: FolderSummaryRecord): SharedFolderSummary {
-  const summary = buildFolderSummary(folder);
+  const summary = buildFolderSummary(folder, EMPTY_FOLDER_CANONICAL_CREATOR);
 
   return {
     id: summary.id,
@@ -1965,10 +2008,31 @@ export const galleryService = {
       return [];
     }
 
-    const creatorIds = new Map(appConfig.cosGalleryMode
-      ? canonicalCreatorGalleryRepository.listUniqueFolderCreatorIds().map(row => [row.folderId, row.creatorId])
-      : []);
-    return folderRepository.getAllSummaries().map(folder => buildFolderSummary(folder, creatorIds.get(folder.id) ?? null));
+    const folderIdentities = new Map<number, PreloadedFolderCanonicalCreator>();
+    if (appConfig.cosGalleryMode) {
+      const uniqueCreators = canonicalCreatorGalleryRepository.listUniqueFolderCreators();
+      if (uniqueCreators.length > 0) {
+        const aliasesByCreator = new Map<number, string[]>();
+        for (const row of canonicalCreatorGalleryRepository.listAliases()) {
+          const aliases = aliasesByCreator.get(row.creatorId) ?? [];
+          if (!aliases.includes(row.alias)) {
+            aliases.push(row.alias);
+          }
+          aliasesByCreator.set(row.creatorId, aliases);
+        }
+        for (const entry of uniqueCreators) {
+          folderIdentities.set(entry.folderId, {
+            canonicalCreatorId: entry.creatorId,
+            canonicalCreatorName: entry.canonicalName,
+            creatorAliases: aliasesByCreator.get(entry.creatorId) ?? []
+          });
+        }
+      }
+    }
+
+    return folderRepository.getAllSummaries().map(folder =>
+      buildFolderSummary(folder, folderIdentities.get(folder.id) ?? EMPTY_FOLDER_CANONICAL_CREATOR)
+    );
   },
 
   listPlaces() {

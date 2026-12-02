@@ -169,6 +169,8 @@ export interface PlaceDetail extends PlaceSummary {
 
 export interface FolderSummary {
   canonicalCreatorId?: number | null;
+  canonicalCreatorName?: string | null;
+  creatorAliases?: string[];
   id: number;
   slug: string;
   name: string;

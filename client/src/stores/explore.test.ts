@@ -1,7 +1,8 @@
 import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fetchFeed, fetchFeedSearch } from '../api/gallery';
-import type { FeedItem } from '../types/api';
+import type { FeedItem, FolderSummary } from '../types/api';
+import { findMatchedFolderAlias, searchFolders } from '../utils/explore';
 import { parseStoredRecentSearchQueries, useExploreStore } from './explore';
 
 vi.mock('../api/gallery', () => ({ fetchFeed: vi.fn(), fetchFeedSearch: vi.fn() }));
@@ -119,5 +120,131 @@ describe('explore recent search history thresholds', () => {
       store.recordRecentSearch(`item-${i}`);
     }
     expect(store.recentSearchQueries).toHaveLength(12);
+  });
+
+  it('removes a single recent search case-insensitively with trimming and persists to localStorage', () => {
+    const store = useExploreStore();
+    store.recordRecentSearch('Aurora Nova');
+    store.recordRecentSearch('小柔');
+    store.recordRecentSearch('Lantern Pavilion');
+
+    expect(store.recentSearchQueries).toEqual(['Lantern Pavilion', '小柔', 'Aurora Nova']);
+
+    store.removeRecentSearch('  aurora   nova  ');
+    expect(store.recentSearchQueries).toEqual(['Lantern Pavilion', '小柔']);
+    expect(JSON.parse(window.localStorage.getItem('foldergram-recent-search-queries') ?? '[]')).toEqual([
+      'Lantern Pavilion',
+      '小柔'
+    ]);
+
+    // Unknown or blank queries are safe no-ops.
+    store.removeRecentSearch('   ');
+    store.removeRecentSearch('non-existent');
+    expect(store.recentSearchQueries).toEqual(['Lantern Pavilion', '小柔']);
+
+    store.removeRecentSearch('小柔');
+    store.removeRecentSearch('LANTERN PAVILION');
+    expect(store.recentSearchQueries).toEqual([]);
+    expect(JSON.parse(window.localStorage.getItem('foldergram-recent-search-queries') ?? 'null')).toEqual([]);
+  });
+});
+
+function createFolder(overrides: Partial<FolderSummary> & { id: number; slug: string; name: string }): FolderSummary {
+  return {
+    description: null,
+    folderPath: overrides.name,
+    breadcrumb: overrides.name,
+    contentRating: 'R15',
+    imageCount: 10,
+    videoCount: 0,
+    latestImageMtimeMs: 1_700_000_000_000,
+    avatarImageId: null,
+    avatarUrl: null,
+    ...overrides
+  };
+}
+
+describe('explore folder search with canonical creator names and aliases', () => {
+  it('matches canonicalCreatorName, creatorAliases, and punctuation/spacing-normalized identities', () => {
+    const alpha = createFolder({
+      id: 1,
+      slug: 'physical-alpha',
+      name: 'AlphaDir',
+      folderPath: 'Cos/AlphaDir',
+      breadcrumb: 'Cos / AlphaDir',
+      canonicalCreatorId: 10,
+      canonicalCreatorName: 'Aurora-Nova',
+      creatorAliases: ['Starlight_Alias', '月光・影']
+    });
+    const beta = createFolder({
+      id: 2,
+      slug: 'physical-beta',
+      name: 'BetaDir',
+      folderPath: 'Cos/BetaDir',
+      breadcrumb: 'Cos / BetaDir',
+      canonicalCreatorId: 20,
+      canonicalCreatorName: 'Solstice',
+      creatorAliases: ['@solar.flare']
+    });
+    const unlinked = createFolder({
+      id: 3,
+      slug: 'unlinked-gamma',
+      name: 'GammaDir',
+      folderPath: 'GammaDir',
+      breadcrumb: 'GammaDir'
+    });
+    const folders = [alpha, beta, unlinked];
+
+    expect(searchFolders(folders, 'Aurora-Nova').map((f) => f.id)).toEqual([1]);
+    expect(searchFolders(folders, 'auroranova').map((f) => f.id)).toEqual([1]);
+    expect(searchFolders(folders, 'Aurora Nova').map((f) => f.id)).toEqual([1]);
+    expect(searchFolders(folders, 'Starlight_Alias').map((f) => f.id)).toEqual([1]);
+    expect(searchFolders(folders, '@starlight-alias').map((f) => f.id)).toEqual([1]);
+    expect(searchFolders(folders, '月光影').map((f) => f.id)).toEqual([1]);
+    expect(searchFolders(folders, 'solar flare').map((f) => f.id)).toEqual([2]);
+    // Cross-field query: folder path + alias
+    expect(searchFolders(folders, 'cos starlightalias').map((f) => f.id)).toEqual([1]);
+    // Punctuation-only query whose normalized identity is empty must not match unrelated folders
+    expect(searchFolders(folders, '---')).toEqual([]);
+    expect(searchFolders(folders, '@@@')).toEqual([]);
+    expect(searchFolders(folders, '···')).toEqual([]);
+  });
+
+  it('ranks exact canonical creator name above exact folder name and exact alias', () => {
+    const canonicalMatch = createFolder({
+      id: 1,
+      slug: 'dir-one',
+      name: 'DirOne',
+      canonicalCreatorName: 'Nebula'
+    });
+    const folderMatch = createFolder({
+      id: 2,
+      slug: 'dir-two',
+      name: 'Nebula'
+    });
+    const aliasMatch = createFolder({
+      id: 3,
+      slug: 'dir-three',
+      name: 'DirThree',
+      canonicalCreatorName: 'OtherCreator',
+      creatorAliases: ['Nebula']
+    });
+
+    expect(searchFolders([aliasMatch, folderMatch, canonicalMatch], 'nebula').map((f) => f.id)).toEqual([1, 2, 3]);
+  });
+
+  it('identifies the first matched alias while excluding display title and canonical name', () => {
+    const folder = createFolder({
+      id: 1,
+      slug: 'alpha',
+      name: 'AlphaDir',
+      canonicalCreatorName: 'Aurora-Nova',
+      creatorAliases: ['Aurora-Nova', 'Starlight_Alias', '月光・影']
+    });
+
+    expect(findMatchedFolderAlias(folder, 'starlightalias', ['AlphaDir', 'Aurora-Nova'])).toBe('Starlight_Alias');
+    expect(findMatchedFolderAlias(folder, '月光影', ['AlphaDir', 'Aurora-Nova'])).toBe('月光・影');
+    expect(findMatchedFolderAlias(folder, 'Aurora-Nova', ['AlphaDir', 'Aurora-Nova'])).toBeNull();
+    expect(findMatchedFolderAlias(folder, '---', ['AlphaDir', 'Aurora-Nova'])).toBeNull();
   });
 });
