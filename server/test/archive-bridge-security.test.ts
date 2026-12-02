@@ -41,22 +41,39 @@ async function sendRawHttp(
 
   try {
     return await new Promise<RawHttpResponse>((resolve, reject) => {
-      const requestHeaders: Record<string, string> = { ...(options.headers ?? {}) };
+      const requestHeaders: Record<string, string> = {
+        Connection: 'close',
+        ...(options.headers ?? {})
+      };
       if (options.rawBody !== undefined && requestHeaders['Content-Length'] === undefined && requestHeaders['content-length'] === undefined) {
         requestHeaders['Content-Length'] = String(Buffer.byteLength(options.rawBody));
       }
+      let settled = false;
+      let responseStarted = false;
+      const finishResolve = (value: RawHttpResponse) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+      const finishReject = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        reject(error);
+      };
       const req = http.request(
         {
           hostname: '127.0.0.1',
           port: address.port,
           path: options.urlPath,
           method: options.method,
+          agent: false,
           headers: requestHeaders
         },
         (res) => {
+          responseStarted = true;
           const chunks: Buffer[] = [];
           res.on('data', (chunk: Buffer) => chunks.push(chunk));
-          res.on('error', reject);
+          res.on('error', finishReject);
           res.on('end', () => {
             const headers = new Headers();
             for (let i = 0; i < res.rawHeaders.length; i += 2) {
@@ -71,18 +88,29 @@ async function sendRawHttp(
                 body = null;
               }
             }
-            resolve({ status: res.statusCode ?? 0, headers, rawBody, body });
+            req.destroy();
+            finishResolve({ status: res.statusCode ?? 0, headers, rawBody, body });
           });
         }
       );
-      req.on('error', reject);
+      req.on('error', (error: NodeJS.ErrnoException) => {
+        // When the server rejects an oversized/unauthorized payload before draining the body,
+        // Linux can emit EPIPE/ECONNRESET on the client write side while the HTTP response is arriving.
+        if (responseStarted && (error.code === 'EPIPE' || error.code === 'ECONNRESET')) {
+          return;
+        }
+        finishReject(error);
+      });
       if (options.rawBody !== undefined) {
         req.write(options.rawBody);
       }
       req.end();
     });
   } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
   }
 }
 
@@ -430,13 +458,16 @@ describe.sequential('Archive bridge security alignment & token lifecycle', () =>
     expect(badOrigin.status).toBe(403);
 
     // Authenticated standard bridge route enforces 256kb bound (rejects > 256kb with 413)
-    const oversizedClaim = await requestTestApp(
-      app,
-      'POST',
-      '/api/archive-bridge/download-tasks/claim',
-      { ...host, 'x-cosgallery-bridge-token': bridgeToken },
-      { workerId: 'w', padding: 'a'.repeat(300_000) }
-    );
+    const oversizedClaim = await sendRawHttp(app, {
+      method: 'POST',
+      urlPath: '/api/archive-bridge/download-tasks/claim',
+      headers: {
+        ...host,
+        'x-cosgallery-bridge-token': bridgeToken,
+        'Content-Type': 'application/json'
+      },
+      rawBody: JSON.stringify({ workerId: 'w', padding: 'a'.repeat(300_000) })
+    });
     expect(oversizedClaim.status).toBe(413);
 
     // Authenticated validate-source accepts large resourceDirectoryText payloads (> 1.5MB) without 413
@@ -451,30 +482,38 @@ describe.sequential('Archive bridge security alignment & token lifecycle', () =>
       rounds: plan.items.map((item) => ({ taskId: item.task!.id, checkRoundId: item.task!.checkRoundId! }))
     })[0]!;
 
-    const largeValidate = await requestTestApp(
-      app,
-      'POST',
-      `/api/archive-bridge/metadata-tasks/${claimed.id}/validate-source`,
-      { ...host, origin: chromeOrigin, 'x-cosgallery-bridge-token': bridgeToken },
-      {
+    const largeValidate = await sendRawHttp(app, {
+      method: 'POST',
+      urlPath: `/api/archive-bridge/metadata-tasks/${claimed.id}/validate-source`,
+      headers: {
+        ...host,
+        origin: chromeOrigin,
+        'x-cosgallery-bridge-token': bridgeToken,
+        'Content-Type': 'application/json'
+      },
+      rawBody: JSON.stringify({
         workerId: 'bridge-sec-worker',
         expectedAttempt: claimed.attemptCount,
         canonicalCreatorId: creator.id,
         postId: 'large-payload-post',
         title: 'BridgeLargePayloadCreator COS写真合集[1套][持续更新]',
         resourceDirectoryText: `BridgeLargePayloadCreator NO.001 One [1P-1MB]\n${'a'.repeat(1_500_000)}`
-      }
-    );
+      })
+    });
     expect(largeValidate.status, JSON.stringify(largeValidate.body)).toBe(200);
     expect(largeValidate.body.ok).toBe(true);
 
     // Unknown bridge route terminates with 404 (never falls through to /api)
-    const unknown = await requestTestApp(app, 'GET', '/api/archive-bridge/does-not-exist', {
-      ...host,
-      'x-cosgallery-bridge-token': bridgeToken
+    const unknown = await sendRawHttp(app, {
+      method: 'GET',
+      urlPath: '/api/archive-bridge/does-not-exist',
+      headers: {
+        ...host,
+        'x-cosgallery-bridge-token': bridgeToken
+      }
     });
     expect(unknown.status).toBe(404);
-  });
+  }, 15_000);
 
   it('enforces failed-auth throttling (20/min -> 429) and authenticated request rate limiting', async () => {
     // Use fresh isolated app instance so failed-auth lockout doesn't affect other tests
