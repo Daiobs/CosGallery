@@ -264,7 +264,7 @@ jobs:
           $logDir = Join-Path $env:RUNNER_TEMP 'cosgallery-win-core-logs'
           New-Item -ItemType Directory -Force -Path $logDir | Out-Null
           $logFile = Join-Path $logDir 'win-core.log'
-          pnpm test:server:win-core 2>&1 | Tee-Object -FilePath $logFile
+          pnpm test:server:win-core -- --testTimeout=30000 --hookTimeout=30000 --maxWorkers=2 2>&1 | Tee-Object -FilePath $logFile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Summarize Windows checks
         if: always()

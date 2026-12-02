@@ -1025,11 +1025,11 @@ describe.sequential('W2-S1C: Cross-Restart Library Identity & Non-Destructive Tw
         ).generation
       );
 
-      // Copy gallery files to newRoot, inject 1ms mtimeMs jitter on Work01/02.jpg, and add an extra untracked folder.
+      // Copy gallery files to newRoot, inject deterministic mtimeMs jitter on Work01/02.jpg, and add an extra untracked folder.
       await copyDirectoryRecursive(oldRoot, newRoot);
       const jitterFile = path.join(newRoot, 'CreatorOne', 'Work01', '02.jpg');
       const jitterStat = await fs.stat(jitterFile);
-      await fs.utimes(jitterFile, jitterStat.atime, new Date(jitterStat.mtimeMs + 1));
+      await fs.utimes(jitterFile, jitterStat.atime, new Date(Math.round(jitterStat.mtimeMs) + 50));
       await createMediaFile(newRoot, 'ExtraCreator/NewSet/01.jpg', 'extra');
 
       // Stage 1: previewRelocation (via CLI --preview) tolerates 1ms mtime drift and does NOT set LIBRARY_REBUILD_REQUIRED!
@@ -1251,7 +1251,7 @@ describe.sequential('W2-S1C: Cross-Restart Library Identity & Non-Destructive Tw
       await copyDirectoryRecursive(oldRoot, newRoot);
       const jitterTarget = path.join(newRoot, 'CreatorMove', 'Work01', '01.jpg');
       const stat = await fs.stat(jitterTarget);
-      await fs.utimes(jitterTarget, stat.atime, new Date(stat.mtimeMs + 1));
+      await fs.utimes(jitterTarget, stat.atime, new Date(Math.round(stat.mtimeMs) + 50));
 
       const restarted = await env.restart({ galleryRoot: newRoot });
       restarted.repos.appSettingsRepository.set(LIBRARY_REBUILD_REQUIRED_SETTING_KEY, '1');
