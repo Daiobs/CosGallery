@@ -12,6 +12,11 @@ import {
   type PersistenceMode
 } from '../db/database-open-guard.js';
 import { log } from './log-service.js';
+import {
+  buildAppStorageTopologySnapshot,
+  validateStorageTopology,
+  type StorageTopologyIssue
+} from './storage-topology-validator.js';
 
 export { resolvePersistenceMode, type PersistenceMode };
 
@@ -25,12 +30,14 @@ export interface StorageState {
   persistenceMode?: PersistenceMode;
   databaseErrorCode?: DatabaseOpenGuardErrorCode | null;
   galleryRootStatus?: GalleryRootProbeStatus;
+  topologyIssues?: StorageTopologyIssue[];
 }
 
 interface DirectoryStatus {
   available: boolean;
   reason: string | null;
   rootStatus?: GalleryRootProbeStatus;
+  topologyIssues?: StorageTopologyIssue[];
 }
 
 function formatDirectoryError(label: string, directoryPath: string, error: unknown): string {
@@ -118,7 +125,8 @@ class StorageService {
       databasePath,
       persistenceMode,
       databaseErrorCode,
-      galleryRootStatus: libraryAvailability.rootStatus ?? (libraryAvailability.available ? 'ok' : 'missing_root')
+      galleryRootStatus: libraryAvailability.rootStatus ?? (libraryAvailability.available ? 'ok' : 'missing_root'),
+      ...(libraryAvailability.topologyIssues ? { topologyIssues: libraryAvailability.topologyIssues } : {})
     };
     this.prepared = true;
 
@@ -142,7 +150,8 @@ class StorageService {
       reason: libraryAvailability.reason,
       persistenceMode: this.databaseBlockedCode ? 'blocked' : current.persistenceMode,
       databaseErrorCode: this.databaseBlockedCode,
-      galleryRootStatus: libraryAvailability.rootStatus ?? (libraryAvailability.available ? 'ok' : 'missing_root')
+      galleryRootStatus: libraryAvailability.rootStatus ?? (libraryAvailability.available ? 'ok' : 'missing_root'),
+      topologyIssues: libraryAvailability.topologyIssues
     };
 
     return this.state;
@@ -281,6 +290,17 @@ class StorageService {
   }
 
   private checkLibraryAvailability(): DirectoryStatus {
+    const topology = validateStorageTopology(buildAppStorageTopologySnapshot());
+    if (!topology.ok) {
+      const sanitizedReasons = topology.issues.map((issue) => issue.sanitizedMessage);
+      return {
+        available: false,
+        rootStatus: 'topology_invalid',
+        reason: `Storage topology validation failed: ${sanitizedReasons.join(' | ')}`,
+        topologyIssues: topology.issues
+      };
+    }
+
     const galleryStatus = this.probeGalleryRootReadOnly(appConfig.galleryRoot, 'Gallery directory');
     const thumbnailsStatus = this.probeWritableCacheDirectoryReadOnly(appConfig.thumbnailsDir, 'Thumbnails directory');
     const previewsStatus = this.probeWritableCacheDirectoryReadOnly(appConfig.previewsDir, 'Previews directory');

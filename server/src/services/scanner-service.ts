@@ -71,6 +71,11 @@ import {
 } from './scan-safety-gate.js';
 import { storageService } from './storage-service.js';
 import {
+  assertValidStorageTopology,
+  buildAppStorageTopologySnapshot,
+  StorageTopologyError
+} from './storage-topology-validator.js';
+import {
   CreatorWorkPostTopologyError,
   reconcileCreatorWorkPostTopology,
   type CreatorWorkPostTopologyEntry,
@@ -1078,6 +1083,7 @@ class ScannerService {
 
   async rebuildLibraryIndex(reason = 'rebuild'): Promise<ScanRunResult | undefined> {
     maintenanceRepository.assertLibraryIndexResetAllowed();
+    assertValidStorageTopology(buildAppStorageTopologySnapshot());
     const storageState = storageService.refreshAvailability();
     if (!storageState.libraryAvailable) {
       throw new Error(storageState.reason ?? 'Configured library storage is unavailable');
@@ -1098,6 +1104,11 @@ class ScannerService {
   }
 
   async rebuildThumbnails(reason = 'rebuild-thumbnails'): Promise<ScanRunResult | undefined> {
+    assertStoragePersistentWritable(storageService, 'thumbnail rebuild');
+    if (this.isLibraryRebuildRequired()) {
+      throw new Error(LIBRARY_REBUILD_REQUIRED_MESSAGE);
+    }
+    assertValidStorageTopology(buildAppStorageTopologySnapshot());
     const summary = await this.enqueue(async () => this.performThumbnailRebuild(reason));
     return this.resolveScanRunResult(summary);
   }
@@ -2854,6 +2865,7 @@ class ScannerService {
 
   private async performLibraryRebuild(reason: string, options: FullScanOptions): Promise<ScanSummary> {
     assertStoragePersistentWritable(storageService, 'library rebuild');
+    assertValidStorageTopology(buildAppStorageTopologySnapshot());
     const storageState = storageService.refreshAvailability();
     if (!storageState.libraryAvailable) {
       throw new Error(storageState.reason ?? 'Configured library storage is unavailable');
@@ -2889,6 +2901,7 @@ class ScannerService {
     if (this.isLibraryRebuildRequired()) {
       throw new Error(LIBRARY_REBUILD_REQUIRED_MESSAGE);
     }
+    assertValidStorageTopology(buildAppStorageTopologySnapshot());
 
     const runId = scanRunRepository.start();
     const summary = createEmptySummary();
@@ -2954,9 +2967,17 @@ class ScannerService {
         currentFolder: null
       });
 
+      assertValidStorageTopology(buildAppStorageTopologySnapshot());
       await this.clearThumbnailCache();
       derivativeSummary = await this.processDerivativeJobs(derivativeJobs, errors);
     } catch (error) {
+      if (error instanceof StorageTopologyError) {
+        summary.status = 'failed';
+        summary.error_text = error.message;
+        this.finishRun(runId, summary);
+        this.finishProgress();
+        throw error;
+      }
       summary.status = 'failed';
       summary.error_text = error instanceof Error ? error.message : String(error);
       log.error('Thumbnail rebuild failed', summary.error_text);
