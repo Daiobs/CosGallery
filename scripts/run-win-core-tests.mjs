@@ -148,6 +148,11 @@ const OPTIONAL_WAVE1_SUITES = [
   'test/derivative-gc-lifecycle.test.ts',
   'test/persistence-fail-closed.test.ts',
   'test/scan-safety-gate.test.ts',
+  'test/storage-topology-validator.test.ts',
+  'test/shutdown-coordinator.test.ts',
+  'test/library-relocation-and-identity.test.ts',
+  'test/readiness-and-diagnostics.test.ts',
+  'test/runtime-hardening.test.ts',
 ];
 
 const VIDEO_TEST_CASES = [
