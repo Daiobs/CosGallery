@@ -178,7 +178,7 @@ describe('VideoMediaPlayer scoped original playback', () => {
     fail(player, { code: 4 });
     await flushPromises();
     expect(player.src).toEqual({ src: remux.remuxUrl, type: 'video/mp4' });
-    const previewButton = wrapper.findAll('.video-media-player__status button').find(button => button.text().includes('兼容预览'))!;
+    const previewButton = wrapper.get('[data-test="use-compatible-preview"]');
     await previewButton.trigger('click');
     await flushPromises();
     expect(player.src).toEqual({ src: original.previewUrl, type: 'video/mp4' });

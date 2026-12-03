@@ -12,11 +12,12 @@
       ref="playerElement"
       class="video-media-player__player h-full w-full object-contain"
       :class="`video-media-player__player--${variant}`"
-      :src.prop="computedSource"
+      :src.prop="resolvedComputedSource"
       :title.prop="title || alt || ''"
       :fullscreenOrientation.prop="'none'"
       :playsInline.prop="playsinline"
       :muted.prop="muted"
+      :storage.prop="videoMuteStorage"
       :autoPlay.prop="nativePlayback ? false : autoplay"
       :loop.prop="loop"
       :load="load"
@@ -24,8 +25,11 @@
       @fullscreen-change="handleFullscreenChange"
       @auto-play-fail="handleAutoplayFail"
       @error="handleMediaError"
+      @media-mute-request="emit('mute-change', true)"
+      @media-unmute-request="emit('mute-change', false)"
+      @media-volume-change-request="emit('mute-change', $event.detail === 0)"
     >
-      <media-provider :loaders.prop="nativePlayback ? originalLoaders : defaultLoaders" />
+      <media-provider :loaders.prop="effectiveLoaders" />
       <media-poster
         v-if="poster"
         class="video-media-player__poster"
@@ -77,7 +81,6 @@
               class="video-media-player__control"
               :aria-label="t('post.viewer.toggleSound')"
               data-swipe-ignore="true"
-              @click.stop="handleMuteClick"
             >
               <span
                 class="video-media-player__control-icon video-media-player__mute-icon video-media-player__mute-icon--on i-fluent-speaker-2-16-regular"
@@ -133,23 +136,23 @@
       :alt="alt || title || ''"
     />
 
-    <div
-      v-if="nativePlayback && playbackStatus"
-      class="video-media-player__status"
-      role="status"
-      aria-live="polite"
-      data-swipe-ignore="true"
-      @click.stop
-    >
-      <span>{{ playbackStatus }}</span>
-      <button v-if="playbackState === 'blocked' || playbackState === 'error'" type="button" @click.stop="togglePlayback">
-        {{ playbackState === 'blocked' ? '点击播放' : '重试' }}
-      </button>
-      <button v-if="canUsePreview" type="button" @click.stop="usePreview">使用兼容预览（可能需要转换）</button>
-    </div>
+    <LocalVideoFeedback
+      :poster="poster"
+      :has-frame="hasFrame"
+      :pending="isVideoPending"
+      :failed="isVideoFailed"
+      :blocked="nativePlayback && playbackState === 'blocked'"
+      :status-message="nativePlayback ? playbackStatus : ''"
+      :can-use-preview="nativePlayback && canUsePreview"
+      :spinner-delay="220"
+      status-class="video-media-player__status"
+      @retry="retryPlayback"
+      @play="togglePlayback"
+      @use-preview="usePreview"
+    />
 
     <div
-      v-if="nativePlayback ? playbackState === 'paused' : showPausedIndicator"
+      v-if="(nativePlayback ? playbackState === 'paused' : showPausedIndicator) && !isVideoPending && !isVideoFailed"
       class="video-media-player__pause-indicator absolute inset-0 m-auto flex h-14 w-14 items-center justify-center rounded-full bg-black/60 text-white pointer-events-none transition-opacity"
       aria-hidden="true"
     >
@@ -164,21 +167,28 @@ import { useI18n } from 'vue-i18n';
 import type { MediaPlayerElement } from 'vidstack/elements';
 import type { MediaFullscreenChangeEvent, MediaLoadingStrategy, MediaProviderLoader, PlayerSrc } from 'vidstack';
 
+import { fetchGalleryVideoPlayback } from '../api/gallery';
+import { useLazyHlsLoader } from '../composables/useLazyHlsLoader';
+import { useNativeVideoMuteSync } from '../composables/useNativeVideoMuteSync';
+import { useVideoFrameReady } from '../composables/useVideoFrameReady';
+import { useVideoPlayback } from '../composables/useVideoPlayback';
+import { toPlayerSrc } from '../utils/hls-detection';
 import { videoPreviewWouldDownscale } from '../utils/media';
 import { diagnoseMediaFailure, mediaAccessKey, reportMediaLoadIssue } from '../utils/media-load-diagnostics';
-import VideoProgressFooter from './VideoProgressFooter.vue';
-import { useVideoPlayback } from '../composables/useVideoPlayback';
+import { applyVideoMutePreference, createVideoMuteStorage } from '../utils/video-mute';
 import {
   ensureVidstackLoaded,
   getLoadedReelOriginalLoader,
   isVidstackRegistered,
   loadReelOriginalLoader
 } from '../utils/vidstack-loader';
-import { fetchGalleryVideoPlayback } from '../api/gallery';
+import LocalVideoFeedback from './LocalVideoFeedback.vue';
+import VideoProgressFooter from './VideoProgressFooter.vue';
 
 const props = withDefaults(
   defineProps<{
     src: string | PlayerSrc;
+    hlsUrl?: string | null;
     mediaId?: number | null;
     durationMs?: number | null;
     originalUrl?: string;
@@ -199,6 +209,7 @@ const props = withDefaults(
     timeLabel?: string;
   }>(),
   {
+    hlsUrl: null,
     originalUrl: '',
     playbackStrategy: null,
     width: null,
@@ -219,8 +230,7 @@ const props = withDefaults(
 );
 
 const emit = defineEmits<{
-  'toggle-mute': [];
-  'autoplay-muted': [];
+  'mute-change': [muted: boolean];
   'toggle-hd': [isHd: boolean];
   'toggle-playback': [];
   'fullscreen-change': [isFullscreen: boolean];
@@ -229,12 +239,16 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n();
+const videoMuteStorage = createVideoMuteStorage(() => props.muted);
 const playerElement = ref<MediaPlayerElement | null>(null);
+useNativeVideoMuteSync(playerElement, () => props.muted, (muted) => emit('mute-change', muted));
 const vidstackReady = ref(isVidstackRegistered());
 const nativePlayback = computed(() => Number.isSafeInteger(props.mediaId) && Number(props.mediaId) > 0);
 const cachedReelOriginalLoader = getLoadedReelOriginalLoader();
 const originalLoaders = shallowRef<MediaProviderLoader[]>(cachedReelOriginalLoader ? [new cachedReelOriginalLoader()] : []);
 const defaultLoaders: MediaProviderLoader[] = [];
+const nonNativeFailed = ref(false);
+const nonNativeRetryNonce = ref(0);
 let playerActive = true;
 
 async function ensurePlayerRuntime() {
@@ -317,16 +331,42 @@ const activeVideoUrl = computed<string>(() => {
   if (isHd.value && props.originalUrl) {
     return props.originalUrl;
   }
+  if (props.hlsUrl) {
+    return props.hlsUrl;
+  }
   return basePreviewUrl.value;
 });
 
 const computedSource = computed<PlayerSrc>(() => {
   if (nativePlayback.value) return videoSource.value;
-  return {
-    src: activeVideoUrl.value,
-    type: 'video/mp4'
-  };
+  return toPlayerSrc(activeVideoUrl.value);
 });
+
+const {
+  loaders: effectiveLoaders,
+  resolvedSource: resolvedComputedSource,
+  hlsError,
+  retry: retryHlsLoader
+} = useLazyHlsLoader(
+  () => computedSource.value,
+  () => (nativePlayback.value ? originalLoaders.value : defaultLoaders)
+);
+
+const resolvedSourceKey = computed(() => {
+  const src = resolvedComputedSource.value;
+  if (typeof src === 'string') return src ? `${props.mediaId ?? ''}:${src}:${nonNativeRetryNonce.value}` : null;
+  if (src && typeof src === 'object' && 'src' in src && typeof src.src === 'string') {
+    return src.src ? `${props.mediaId ?? ''}:${src.src}:${nonNativeRetryNonce.value}` : null;
+  }
+  return null;
+});
+const { hasFrame } = useVideoFrameReady(playerElement, () => resolvedSourceKey.value);
+const isVideoFailed = computed(() => (nativePlayback.value ? playbackState.value === 'error' : nonNativeFailed.value) || hlsError.value);
+const isVideoPending = computed(() =>
+  nativePlayback.value
+    ? playbackState.value === 'resolving' || playbackState.value === 'preparing' || playbackState.value === 'buffering'
+    : false
+);
 
 function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
@@ -345,33 +385,45 @@ function handleFullscreenChange(event: MediaFullscreenChangeEvent) {
   emit('fullscreen-change', Boolean(event.detail));
 }
 
-function handleMuteClick() {
-  emit('toggle-mute');
-}
-
 let mediaErrorGeneration = 0;
-watch(() => props.src, () => { mediaErrorGeneration += 1; });
+watch([() => props.src, () => props.hlsUrl], () => {
+  mediaErrorGeneration += 1;
+  nonNativeFailed.value = false;
+});
 onBeforeUnmount(() => { mediaErrorGeneration += 1; });
 async function handleMediaError() {
   // The shared state machine diagnoses only the scoped original on demand.
   // Probing a cold preview here would itself start an unwanted conversion.
   if (nativePlayback.value) return;
+  nonNativeFailed.value = true;
   const source = activeVideoUrl.value, generation = mediaErrorGeneration, access = mediaAccessKey();
   const code = await diagnoseMediaFailure(source);
   if (code && generation === mediaErrorGeneration && source === activeVideoUrl.value && access === mediaAccessKey()) reportMediaLoadIssue(source, code);
 }
 
-async function handleAutoplayFail() {
+function handleAutoplayFail() {
   if (nativePlayback.value) return;
-  const player = playerElement.value;
-  if (!player || !props.autoplay || props.muted) return;
+  // A blocked autoplay attempt must not change the user's sound preference.
+  isPaused.value = true;
+  showPausedIndicator.value = true;
+}
 
-  // Browsers commonly reject audible autoplay. Keep carousel playback automatic
-  // by retrying muted and persist that state through the owning app store.
-  player.muted = true;
-  emit('autoplay-muted');
+async function retryPlayback() {
+  const hlsLoaded = await retryHlsLoader();
+  if (!hlsLoaded) return;
   await nextTick();
-  await player.play().catch(() => {});
+  if (nativePlayback.value) {
+    await toggleNativePlayback();
+    return;
+  }
+  nonNativeFailed.value = false;
+  nonNativeRetryNonce.value += 1;
+  const player = playerElement.value;
+  if (!player) return;
+  applyVideoMutePreference(player, props.muted);
+  await player.play().catch(() => {
+    nonNativeFailed.value = true;
+  });
 }
 
 async function toggleHd() {
@@ -538,6 +590,10 @@ watch(() => props.durationMs, () => { if (!durationSec.value) durationSec.value 
 watch(playerElement, () => {
   if (removeEventListeners) removeEventListeners();
   setupListeners();
+});
+
+watch([playerElement, () => props.muted], ([player, muted]) => {
+  if (player) applyVideoMutePreference(player, muted);
 });
 
 defineExpose({

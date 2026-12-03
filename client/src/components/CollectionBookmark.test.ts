@@ -478,4 +478,63 @@ describe('CollectionBookmark', () => {
 
     wrapper.unmount();
   });
+
+  it('positions the popover to the left in desktop reels placement and lazily resolves parent postId on save', async () => {
+    const parentPost = createFeedItem(900);
+    const resolveItem = vi.fn().mockResolvedValue(parentPost);
+    const collectionsStore = useCollectionsStore();
+    const savedCollection = createCollection('saved', 'Saved', true);
+    const membershipPayload = {
+      imageId: 900,
+      isSaved: false,
+      items: [createMembership(savedCollection, false)]
+    };
+    collectionsStore.$patch({ items: [savedCollection] });
+    vi.spyOn(collectionsStore, 'fetchMembership').mockResolvedValue(membershipPayload);
+    const toggleSpy = vi.spyOn(collectionsStore, 'toggleDefaultSave').mockResolvedValue(undefined);
+
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
+
+    const wrapper = mount(CollectionBookmark, {
+      attachTo: document.body,
+      props: {
+        postId: 900,
+        resolveItem,
+        placement: 'reels'
+      },
+      global: {
+        stubs: {
+          ResilientImage: { template: '<img data-test="cover" />' }
+        }
+      }
+    });
+
+    vi.spyOn(wrapper.get('.collection-bookmark__button').element, 'getBoundingClientRect').mockReturnValue({
+      top: 400, left: 960, right: 996, bottom: 436, width: 36, height: 36, x: 960, y: 400, toJSON: () => ({})
+    });
+
+    // Hover opens to the left on desktop reels
+    await wrapper.get('.collection-bookmark').trigger('pointerenter');
+    vi.advanceTimersByTime(1_000);
+    await flushPromises();
+    const popover = document.body.querySelector<HTMLElement>('.collection-bookmark__popover');
+    expect(popover).not.toBeNull();
+    expect(popover?.dataset.placement).toBe('left');
+    expect(resolveItem).not.toHaveBeenCalled();
+
+    // Switching active postId closes the popover automatically
+    await wrapper.setProps({ postId: 901 });
+    await flushPromises();
+    expect(document.body.querySelector('.collection-bookmark__popover')).toBeNull();
+
+    // Clicking resolves the parent summary and saves under parent postId
+    await wrapper.setProps({ postId: 900 });
+    await wrapper.get('.collection-bookmark__button').trigger('click');
+    await flushPromises();
+    expect(resolveItem).toHaveBeenCalledTimes(1);
+    expect(toggleSpy).toHaveBeenCalledExactlyOnceWith(parentPost);
+
+    wrapper.unmount();
+  });
 });

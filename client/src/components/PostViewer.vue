@@ -184,11 +184,16 @@
               :fullscreenOrientation.prop="'none'"
               :playsInline.prop="true"
               :muted.prop="appStore.videoMuted"
+              :storage.prop="videoMuteStorage"
               :loop.prop="true"
               load="eager"
               preload="metadata"
+              @error="handleViewerVideoError"
+              @media-mute-request="appStore.setVideoMuted(true)"
+              @media-unmute-request="appStore.setVideoMuted(false)"
+              @media-volume-change-request="appStore.setVideoMuted($event.detail === 0)"
               >
-                <media-provider />
+                <media-provider :loaders.prop="viewerVideoLoaders" />
               <media-poster
                 class="viewer__player-poster"
                 :src.prop="image.thumbnailUrl"
@@ -283,8 +288,18 @@
               loading="eager"
               :retry-while="appStore.isScanning"
             />
+            <LocalVideoFeedback
+              v-if="vidstackReady"
+              :poster="image.thumbnailUrl"
+              :has-frame="hasViewerVideoFrame"
+              :pending="false"
+              :failed="isViewerVideoFailed"
+              cover-fit="contain"
+              :spinner-delay="220"
+              @retry="retryViewerVideoPlayback"
+            />
             <div
-              v-if="showVideoPausedIndicator"
+              v-if="showVideoPausedIndicator && !isViewerVideoFailed"
               class="viewer__pause-indicator"
               aria-hidden="true"
             >
@@ -635,10 +650,15 @@ import { folderReadingRoute } from '../utils/work-gallery';
   import type { MediaPlayerElement } from "vidstack/elements"
 
   import { ensureVidstackLoaded, isVidstackRegistered } from "../utils/vidstack-loader"
+  import { toPlayerSrc } from "../utils/hls-detection"
+  import { applyVideoMutePreference, createVideoMuteStorage } from "../utils/video-mute"
 
   import { useHorizontalSwipe } from "../composables/useHorizontalSwipe"
   import { useImageCaptionEditor } from "../composables/useImageCaptionEditor"
+  import { useLazyHlsLoader } from "../composables/useLazyHlsLoader"
+  import { useNativeVideoMuteSync } from "../composables/useNativeVideoMuteSync"
   import { usePostMediaSelection } from "../composables/usePostMediaSelection"
+  import { useVideoFrameReady } from "../composables/useVideoFrameReady"
   import type { ImageDetail, FolderSummary } from "../types/api"
   import { useAppStore } from "../stores/app"
   import { useAuthStore } from "../stores/auth"
@@ -650,6 +670,7 @@ import { folderReadingRoute } from '../utils/work-gallery';
   import Avatar from "./Avatar.vue"
   import CarouselMediaStage from "./CarouselMediaStage.vue"
   import CollectionBookmark from "./CollectionBookmark.vue"
+  import LocalVideoFeedback from "./LocalVideoFeedback.vue"
   import PostCaptionModal from "./PostCaptionModal.vue"
   import ResilientImage from "./ResilientImage.vue"
   import VideoProgressFooter from "./VideoProgressFooter.vue"
@@ -669,12 +690,14 @@ import { folderReadingRoute } from '../utils/work-gallery';
 
   const likesStore = useLikesStore()
   const appStore = useAppStore()
+  const videoMuteStorage = createVideoMuteStorage(() => appStore.videoMuted)
   const authStore = useAuthStore()
   const foldersStore = useFoldersStore()
   const route = useRoute()
   const router = useRouter()
   const { locale, t } = useI18n()
   const playerElement = ref<MediaPlayerElement | null>(null)
+  useNativeVideoMuteSync(playerElement, () => appStore.videoMuted, (muted) => appStore.setVideoMuted(muted))
   const vidstackReady = ref(isVidstackRegistered())
   let viewerActive = true
   const cardWrapperElement = ref<HTMLElement | null>(null)
@@ -687,6 +710,8 @@ import { folderReadingRoute } from '../utils/work-gallery';
   const isSidebarSheetDragging = ref(false)
   const isPlayingHd = ref(false)
   const isVideoPaused = ref(false)
+  const viewerVideoFailed = ref(false)
+  const viewerVideoRetryNonce = ref(0)
   const videoDurationMs = ref(props.image?.durationMs ?? 0)
   const videoCurrentTimeMs = ref(0)
   const sidebarSheetDragOffset = ref(0)
@@ -740,8 +765,6 @@ import { folderReadingRoute } from '../utils/work-gallery';
     value: string
   }
 
-  let videoMuteSyncToken = 0
-  let playerReady = false
   let pendingVideoRestore: { currentTime: number; wasPaused: boolean } | null = null
   let removePlayerEventListeners: (() => void) | null = null
   let sidebarSheetPointerId: number | null = null
@@ -788,18 +811,30 @@ import { folderReadingRoute } from '../utils/work-gallery';
       return props.image.originalUrl
     }
 
+    if (props.image.hlsUrl) {
+      return props.image.hlsUrl
+    }
+
     return props.image.previewUrl
   })
-  const videoSource = computed<PlayerSrc>(() => {
+  const rawVideoSource = computed<PlayerSrc>(() => {
     if (!props.image || props.image.mediaType !== "video") {
       return { src: props.image?.previewUrl ?? "", type: "video/mp4" }
     }
 
-    return {
-      src: videoSrc.value,
-      type: "video/mp4",
-    }
+    return toPlayerSrc(videoSrc.value)
   })
+  const {
+    loaders: viewerVideoLoaders,
+    resolvedSource: videoSource,
+    hlsError: viewerVideoHlsError,
+    retry: retryViewerVideoHls
+  } = useLazyHlsLoader(() => (shouldLoadViewerVidstack.value ? rawVideoSource.value : ''))
+  const { hasFrame: hasViewerVideoFrame } = useVideoFrameReady(
+    playerElement,
+    () => (shouldLoadViewerVidstack.value && props.image ? `${props.image.id}:${videoSrc.value}:${viewerVideoRetryNonce.value}` : null)
+  )
+  const isViewerVideoFailed = computed(() => viewerVideoFailed.value || viewerVideoHlsError.value)
   const mediaShellStyle = computed(() => {
     if (!props.image) {
       return undefined
@@ -1023,14 +1058,7 @@ import { folderReadingRoute } from '../utils/work-gallery';
   })
 
   function syncVideoMuted(player: MediaPlayerElement, muted: boolean) {
-    const token = ++videoMuteSyncToken
-    player.muted = muted
-
-    requestAnimationFrame(() => {
-      if (videoMuteSyncToken === token) {
-        videoMuteSyncToken = 0
-      }
-    })
+    applyVideoMutePreference(player, muted)
   }
 
   function isPrimaryPlainClick(event: MouseEvent) {
@@ -1502,23 +1530,10 @@ import { folderReadingRoute } from '../utils/work-gallery';
 
     try {
       await player.play()
-      isVideoPaused.value = false
-      return
-    } catch {
-      if (appStore.videoMuted) {
-        // Ignore autoplay rejections and leave manual controls available.
-        isVideoPaused.value = true
-        return
-      }
-    }
-
-    syncVideoMuted(player, true)
-
-    try {
-      await player.play()
+      viewerVideoFailed.value = false
       isVideoPaused.value = false
     } catch {
-      // Ignore autoplay rejections and leave manual controls available.
+      // Preserve the shared sound preference when the browser blocks autoplay.
       isVideoPaused.value = true
     }
   }
@@ -1533,24 +1548,24 @@ import { folderReadingRoute } from '../utils/work-gallery';
 
     try {
       await player.play()
+      viewerVideoFailed.value = false
       isVideoPaused.value = false
     } catch {
       // Ignore playback rejections and leave manual controls available.
     }
   }
 
-  function handlePlayerVolumeChange() {
-    const player = playerElement.value
-    // Ignore volume-change events that fire before the player has fully initialized.
-    // Vidstack can emit these during its own setup with muted=false, which would
-    // overwrite the persisted muted preference read from localStorage.
-    if (!player || !playerReady || videoMuteSyncToken !== 0) {
-      return
-    }
+  function handleViewerVideoError() {
+    viewerVideoFailed.value = true
+  }
 
-    if (player.muted !== appStore.videoMuted) {
-      appStore.setVideoMuted(player.muted)
-    }
+  async function retryViewerVideoPlayback() {
+    viewerVideoFailed.value = false
+    viewerVideoRetryNonce.value += 1
+    const hlsLoaded = await retryViewerVideoHls()
+    if (!hlsLoaded) return
+    await nextTick()
+    await resumeVideoPlayback()
   }
 
   function toggleHdSource() {
@@ -1597,7 +1612,7 @@ import { folderReadingRoute } from '../utils/work-gallery';
     }
 
     const handleReady = () => {
-      playerReady = true
+      viewerVideoFailed.value = false
       void handlePlayerReadyForPlayback()
     }
     const handlePlay = () => {
@@ -1607,9 +1622,6 @@ import { folderReadingRoute } from '../utils/work-gallery';
     const handlePause = () => {
       isVideoPaused.value = props.image?.mediaType === "video"
       syncVideoTimelineState(player)
-    }
-    const handleVolume = () => {
-      handlePlayerVolumeChange()
     }
     const handleDuration = (event: Event) => {
       if (event instanceof CustomEvent && typeof event.detail === "number" && event.detail > 0) {
@@ -1640,7 +1652,6 @@ import { folderReadingRoute } from '../utils/work-gallery';
     player.addEventListener("can-play", handleReady)
     player.addEventListener("play", handlePlay)
     player.addEventListener("pause", handlePause)
-    player.addEventListener("volume-change", handleVolume)
     player.addEventListener("duration-change", handleDuration)
     player.addEventListener("time-update", handleTimeUpdate)
     player.addEventListener("ended", handleEnded)
@@ -1650,7 +1661,6 @@ import { folderReadingRoute } from '../utils/work-gallery';
       player.removeEventListener("can-play", handleReady)
       player.removeEventListener("play", handlePlay)
       player.removeEventListener("pause", handlePause)
-      player.removeEventListener("volume-change", handleVolume)
       player.removeEventListener("duration-change", handleDuration)
       player.removeEventListener("time-update", handleTimeUpdate)
       player.removeEventListener("ended", handleEnded)
@@ -1670,6 +1680,7 @@ import { folderReadingRoute } from '../utils/work-gallery';
       resetMediaSheetRevealGesture()
       isPlayingHd.value = false
       isVideoPaused.value = false
+      viewerVideoFailed.value = false
       videoDurationMs.value = props.image?.durationMs ?? 0
       videoCurrentTimeMs.value = 0
       pendingVideoRestore = null
@@ -1715,7 +1726,7 @@ import { folderReadingRoute } from '../utils/work-gallery';
   watch(playerElement, player => {
     videoDurationMs.value = props.image?.durationMs ?? 0
     videoCurrentTimeMs.value = 0
-    playerReady = false
+    viewerVideoFailed.value = false
     bindPlayerEventListeners(player)
   })
 

@@ -6,6 +6,15 @@
     @scroll="handleScroll"
   >
     <div
+      v-if="items.length === 0 && loading"
+      class="reel-deck__panel reel-deck__panel--skeleton"
+    >
+      <ReelStage :width="9" :height="16">
+        <ReelSkeleton />
+      </ReelStage>
+    </div>
+
+    <div
       v-for="(item, index) in items"
       :key="item.id"
       :ref="setPanelRef(item.id)"
@@ -30,8 +39,17 @@
       </div>
     </div>
 
-    <div v-if="loading && items.length > 0" class="reel-deck__status" role="status" aria-live="polite">
-      {{ t('reels.deck.loadingMore') }}
+    <div
+      v-if="loading && items.length > 0"
+      class="reel-deck__panel reel-deck__panel--loading-more"
+      role="status"
+      aria-live="polite"
+      :aria-label="t('reels.deck.loadingMore')"
+    >
+      <ReelStage :width="lastItem?.width ?? 9" :height="lastItem?.height ?? 16">
+        <ReelSkeleton :loading-more="true" />
+      </ReelStage>
+      <span class="sr-only">{{ t('reels.deck.loadingMore') }}</span>
     </div>
   </section>
 </template>
@@ -43,6 +61,8 @@ import { useI18n } from 'vue-i18n';
 import type { ReelItem, FolderSummary } from '../types/api';
 import { getActiveReelId, shouldPrefetchReels } from '../utils/reels';
 import ReelPlayerCard from './ReelPlayerCard.vue';
+import ReelSkeleton from './ReelSkeleton.vue';
+import ReelStage from './ReelStage.vue';
 
 const { t } = useI18n();
 
@@ -61,6 +81,7 @@ const emit = defineEmits<{
 const scrollerElement = ref<HTMLElement | null>(null);
 const panelElements = new Map<number, HTMLElement>();
 const folderLookup = computed(() => new Map(props.folders.map((folder) => [folder.slug, folder])));
+const lastItem = computed(() => props.items.at(-1) ?? null);
 
 const REEL_WINDOW_RADIUS = 2;
 const activeIndex = computed(() => {
@@ -384,14 +405,5 @@ defineExpose({
   aspect-ratio: 9 / 16;
   border-radius: 0.6rem;
   background: #000;
-}
-
-.reel-deck__status {
-  padding: 0.75rem 0 1.5rem;
-  text-align: center;
-  font-size: 0.78rem;
-  font-weight: 700;
-  letter-spacing: 0.03em;
-  color: rgba(255, 255, 255, 0.68);
 }
 </style>

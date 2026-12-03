@@ -176,4 +176,22 @@ describe('reels store', () => {
     store.cursor='cursor';store.reset();expect(store.cursor).toBeNull();
   });
 
+  it('distinguishes isInitialLoading from isLoadingMore', () => {
+    const store = useReelsStore();
+    expect(store.isInitialLoading).toBe(false);
+    expect(store.isLoadingMore).toBe(false);
+
+    store.$patch({ loading: true, initialized: false, items: [] });
+    expect(store.isInitialLoading).toBe(true);
+    expect(store.isLoadingMore).toBe(false);
+
+    store.$patch({ loading: true, initialized: true, items: [createReelItem(1)] });
+    expect(store.isInitialLoading).toBe(false);
+    expect(store.isLoadingMore).toBe(true);
+
+    store.$patch({ loading: false });
+    expect(store.isInitialLoading).toBe(false);
+    expect(store.isLoadingMore).toBe(false);
+  });
+
 });

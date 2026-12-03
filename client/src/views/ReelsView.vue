@@ -13,12 +13,6 @@
       <button class="removal-button removal-neutral" type="button" :disabled="reelsStore.loading" @click="reelsStore.loadInitial(true)">{{ t('reels.view.reload') }}</button>
     </section>
 
-    <section v-else-if="showLoadingState" class="reels-view__message-card">
-      <p class="reels-view__eyebrow">{{ t('nav.reels') }}</p>
-      <h1 class="reels-view__title">{{ t('reels.view.loadingTitle') }}</h1>
-      <p class="reels-view__message">{{ t('reels.view.loadingDescription') }}</p>
-    </section>
-
     <section v-else-if="reelsStore.initialized && reelsStore.items.length === 0" class="reels-view__message-card">
       <p class="reels-view__eyebrow">{{ t('nav.reels') }}</p>
       <h1 class="reels-view__title">{{ t('reels.view.emptyTitle') }}</h1>
@@ -168,7 +162,6 @@ const activeFolder = computed(() =>
 const activeIndex = computed(() => reelsStore.items.findIndex((item) => item.id === reelsStore.activeReelId));
 const canGoPrevious = computed(() => activeIndex.value > 0);
 const canGoNext = computed(() => activeIndex.value >= 0 && activeIndex.value < reelsStore.items.length - 1);
-const showLoadingState = computed(() => reelsStore.loading && !reelsStore.initialized);
 
 function handleActiveChange(id: number) {
   reelsStore.setActiveReel(id);
@@ -209,7 +202,7 @@ function shouldCaptureGlobalWheel(event: WheelEvent) {
     return true;
   }
 
-  if (target.closest('.sidebar')) {
+  if (target.closest('.sidebar, .collection-bookmark__popover')) {
     return false;
   }
 
@@ -312,17 +305,23 @@ watch(activeItem, (item) => {
   transform: translateX(-50%);
 }
 
-.reels-view__action-rail--desktop :deep(.reel-action-rail__button) {
+.reels-view__action-rail--desktop :deep(.reel-action-rail__button),
+.reels-view__action-rail--desktop :deep(.collection-bookmark__button) {
   color: color-mix(in srgb, var(--text) 82%, transparent);
 }
 
-.reels-view__action-rail--desktop :deep(.reel-action-rail__button:hover:not(:disabled)) {
+.reels-view__action-rail--desktop :deep(.reel-action-rail__button:hover:not(:disabled)),
+.reels-view__action-rail--desktop :deep(.collection-bookmark__button:hover:not(:disabled)) {
   color: var(--text);
 }
 
 .reels-view__action-rail--desktop :deep(.reel-action-rail__icon) {
   width: 1.6rem;
   height: 1.6rem;
+}
+
+.reels-view__action-rail--desktop :deep(.collection-bookmark) {
+  --collection-bookmark-icon-size: 1.6rem;
 }
 
 .reels-view__action-rail--desktop :deep(.reel-action-rail__info-panel) {
@@ -347,12 +346,14 @@ watch(activeItem, (item) => {
   display: block;
 }
 
-.reels-view__action-rail--mobile :deep(.reel-action-rail__button) {
+.reels-view__action-rail--mobile :deep(.reel-action-rail__button),
+.reels-view__action-rail--mobile :deep(.collection-bookmark__button) {
   color: rgba(255, 255, 255, 0.96);
   filter: drop-shadow(0 6px 16px rgba(0, 0, 0, 0.28));
 }
 
-.reels-view__action-rail--mobile :deep(.reel-action-rail__button:hover:not(:disabled)) {
+.reels-view__action-rail--mobile :deep(.reel-action-rail__button:hover:not(:disabled)),
+.reels-view__action-rail--mobile :deep(.collection-bookmark__button:hover:not(:disabled)) {
   color: #fff;
 }
 

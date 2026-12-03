@@ -5,6 +5,7 @@ import * as galleryApi from '../api/gallery';
 import { createPinia, setActivePinia } from 'pinia';
 
 import { useAuthStore } from '../stores/auth';
+import { useCollectionsStore } from '../stores/collections';
 import { useLikesStore } from '../stores/likes';
 import type { CanonicalWorkSummary, ReelItem } from '../types/api';
 import ReelActionRail from './ReelActionRail.vue';
@@ -55,7 +56,9 @@ describe('ReelActionRail', () => {
         canDeleteMedia: false,
         canAccessSettings: false,
         canUseSharedLikes: false,
-        canUseLocalFavorites: true
+        canUseLocalFavorites: true,
+        canUseSharedCollections: false,
+        canUseLocalCollections: true
       }
     });
 
@@ -154,7 +157,7 @@ describe('ReelActionRail', () => {
     await wrapper.setProps({item:createReelItem(23)});finish(parentSummary(1022));await flushPromises();expect(useLikesStore().items).toEqual([]);
   });
 
-  it('renders the download control between the info toggle and folder link', () => {
+  it('renders Bookmark below Like and Download between Details and Folder', () => {
     const item = createReelItem(22);
 
     const wrapper = mount(ReelActionRail, {
@@ -174,15 +177,40 @@ describe('ReelActionRail', () => {
 
     const controls = wrapper.findAll('.reel-action-rail > *');
 
-    expect(controls).toHaveLength(4);
-    expect(controls[1]?.find('button[aria-label="Show reel details"]').exists()).toBe(true);
+    expect(controls).toHaveLength(5);
+    expect(controls[0]?.attributes('aria-label')).toBe('Like this content');
+    expect(controls[1]?.find('button[aria-label="Save this item"]').exists()).toBe(true);
+    expect(controls[2]?.find('button[aria-label="Show reel details"]').exists()).toBe(true);
 
-    const downloadLink = controls[2];
+    const downloadLink = controls[3];
 
     expect(downloadLink?.attributes('aria-label')).toBe('Download original file');
     expect(downloadLink?.attributes('href')).toBe('/api/reels/media/22/original?v=fixed&download=1');
     expect(downloadLink?.attributes('title')).toBe('Download original file');
-    expect(controls[3]?.attributes('data-test')).toBe('folder-link');
+    expect(controls[4]?.attributes('data-test')).toBe('folder-link');
     expect(wrapper.getComponent({name:'RouterLink'}).props('to')).toEqual({name:'image',params:{id:'1022'},query:{media:'22',context:'work'}});
+  });
+
+  it('saves and queries collections under parent postId rather than child reel mediaId', async () => {
+    const collectionsStore = useCollectionsStore();
+    const item = { ...createReelItem(28), postId: 950 };
+    const wrapper = mountRail(item);
+
+    await wrapper.get('.collection-bookmark__button').trigger('click');
+    await flushPromises();
+
+    expect(galleryApi.fetchPostSummary).toHaveBeenCalledExactlyOnceWith(950);
+    expect(collectionsStore.isSaved(950)).toBe(true);
+    expect(collectionsStore.isSaved(28)).toBe(false);
+
+    // Switching to another video in the same parent Work keeps saved state synced and reuses cached summary
+    await wrapper.setProps({ item: { ...item, id: 29, mediaId: 29, mediaPosition: 2 } });
+    await flushPromises();
+    expect(wrapper.get('.collection-bookmark__button').attributes('aria-label')).toBe('Remove from saved');
+    await wrapper.get('.collection-bookmark__button').trigger('click');
+    await flushPromises();
+    expect(collectionsStore.isSaved(950)).toBe(false);
+    expect(galleryApi.fetchPostSummary).toHaveBeenCalledTimes(1);
+    wrapper.unmount();
   });
 });

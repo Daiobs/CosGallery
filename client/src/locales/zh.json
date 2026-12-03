@@ -1589,5 +1589,13 @@
     "loadFailed": "无法读取作品回收站。",
     "restoreAction": "恢复整个作品",
     "permanentAction": "永久删除"
+  },
+  "streamingVideo": {
+    "loading": "正在加载视频…",
+    "unavailable": "视频暂时无法播放，请重试。",
+    "retry": "重试",
+    "play": "点击播放",
+    "autoplayBlocked": "浏览器阻止了自动播放，请点击播放。",
+    "useCompatiblePreview": "使用兼容预览（可能需要转换）"
   }
 }

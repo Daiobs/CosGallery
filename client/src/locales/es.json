@@ -1589,5 +1589,13 @@
     "loadFailed": "No se pudo cargar la papelera de obras.",
     "restoreAction": "Restaurar obra completa",
     "permanentAction": "Eliminar permanentemente"
+  },
+  "streamingVideo": {
+    "loading": "Cargando video...",
+    "unavailable": "No se pudo reproducir este video.",
+    "retry": "Reintentar reproducción",
+    "play": "Reproducir video",
+    "autoplayBlocked": "El navegador bloqueó la reproducción automática. Haz clic para reproducir.",
+    "useCompatiblePreview": "Usar vista previa compatible (puede requerir conversión)"
   }
 }

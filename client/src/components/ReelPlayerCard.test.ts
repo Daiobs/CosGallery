@@ -504,11 +504,11 @@ describe('ReelPlayerCard', () => {
     player.dispatchEvent(new CustomEvent('error', { detail: { code: 4 } }));
     await flushPromises();
     expect((player.src as { src: string }).src).toBe(remuxCandidate.remuxUrl);
-    const button = wrapper.findAll('button').find(b => b.text().includes('使用兼容预览'))!;
+    const button = wrapper.get('[data-test="use-compatible-preview"]');
     await button.trigger('click');
     await flushPromises();
     expect((player.src as { src: string }).src).toBe(coldCompatible.previewUrl);
-    expect(wrapper.text()).not.toContain('使用兼容预览');
+    expect(wrapper.find('[data-test="use-compatible-preview"]').exists()).toBe(false);
   });
 
   it.each([false, true])('does not switch sources on network or ambiguous unsupported errors with previewReady=%s', async (previewReady) => {
@@ -653,5 +653,70 @@ describe('ReelPlayerCard', () => {
 
     expect(player.pauseCallCount).toBe(0);
     expect(wrapper.find('.reel-player-card__pause-indicator').exists()).toBe(false);
+  });
+
+  it('syncs Vidstack mute/unmute/volume requests and holds poster cover until ready', async () => {
+    autoReady = false;
+    const appStore = useAppStore();
+    appStore.setVideoMuted(true);
+
+    const wrapper = mount(ReelPlayerCard, {
+      attachTo: document.body,
+      props: {
+        item: createReelItem(55),
+        folder: createFolder(),
+        active: true
+      },
+      global: { stubs: globalStubs }
+    });
+
+    await flushPromises();
+    const cover = wrapper.get('img.local-video-feedback__cover');
+    expect(cover.isVisible()).toBe(true);
+
+    const player = getPlayerElement(wrapper);
+    player.ready = true;
+    player.dispatchEvent(new Event('can-play'));
+    await flushPromises();
+    expect((cover.element as HTMLElement).style.display).toBe('none');
+
+    player.dispatchEvent(new Event('media-unmute-request'));
+    expect(appStore.videoMuted).toBe(false);
+    player.dispatchEvent(new Event('media-mute-request'));
+    expect(appStore.videoMuted).toBe(true);
+    const volZero = new Event('media-volume-change-request');
+    Object.defineProperty(volZero, 'detail', { value: 0.5 });
+    player.dispatchEvent(volZero);
+    expect(appStore.videoMuted).toBe(false);
+    wrapper.unmount();
+  });
+
+  it('supports optional hlsUrl playback from ReelPlayback and falls back to previewUrl on HLS failure', async () => {
+    vi.mocked(fetchReelPlayback).mockResolvedValue({
+      previewUrl: '/previews/7.mp4?v=fallback',
+      previewReady: true,
+      originalUrl: null,
+      originalMimeType: null,
+      hlsUrl: 'https://pub-demo.r2.dev/reels/7/master.m3u8'
+    });
+
+    const wrapper = mountActive();
+    await flushPromises();
+
+    const player = getPlayerElement(wrapper);
+    await vi.waitFor(() => {
+      expect(player.src).toEqual({
+        src: 'https://pub-demo.r2.dev/reels/7/master.m3u8',
+        type: 'application/vnd.apple.mpegurl'
+      });
+    });
+
+    // If HLS fails, falls back cleanly to previewUrl
+    player.dispatchEvent(new CustomEvent('error', { detail: { code: 4 } }));
+    await flushPromises();
+    expect(player.src).toEqual({
+      src: '/previews/7.mp4?v=fallback',
+      type: 'video/mp4'
+    });
   });
 });

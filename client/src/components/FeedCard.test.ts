@@ -2,12 +2,14 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { useAppStore } from '../stores/app';
 import { useAuthStore } from '../stores/auth';
 import { useFeedStore } from '../stores/feed';
 import { useLikesStore } from '../stores/likes';
 import * as galleryApi from '../api/gallery';
 import type { FeedItem, PostMediaItem } from '../types/api';
 import FeedCard from './FeedCard.vue';
+import FeedList from './FeedList.vue';
 
 vi.mock('vidstack/bundle', () => ({}));
 vi.mock('vue-router', async () => {
@@ -495,6 +497,169 @@ describe('FeedCard', () => {
     expect(wrapper.find('[data-test="carousel-loading-more"]').exists()).toBe(false);
     expect(wrapper.get('a[aria-label="Open original file"]').attributes('href')).toBe('/api/originals/2004');
     expect(feedStore.items[0]?.mediaItems).toHaveLength(10);
+    wrapper.unmount();
+  });
+
+  it.each([-1000, 1000])('pauses an audible video scrolled out of view at %ipx after leaving fullscreen', async (offscreenTop) => {
+    const observers: FeedVideoObserver[] = [];
+    class FeedVideoObserver {
+      target: Element | null = null;
+      constructor(private callback: IntersectionObserverCallback) {
+        observers.push(this);
+      }
+      observe(target: Element) { this.target = target; }
+      disconnect() { this.target = null; }
+      unobserve() { this.target = null; }
+      report(ratio: number, top = 0) {
+        if (!this.target) throw new Error('Video visibility observer is disconnected');
+        this.callback([{
+          target: this.target,
+          isIntersecting: ratio > 0,
+          intersectionRatio: ratio,
+          boundingClientRect: { top, height: 400 }
+        } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+      }
+    }
+    vi.stubGlobal('IntersectionObserver', FeedVideoObserver);
+    const appStore = useAppStore();
+    appStore.setVideoMuted(false);
+    const wrapper = mount(FeedList, {
+      props: { items: [createVideoItem(8052), createVideoItem(8053)], context: 'home' },
+      global: { stubs: globalStubs }
+    });
+    await flushPromises();
+
+    const [player, nextPlayer] = wrapper.findAll('media-player').map(node => node.element as unknown as FakeMediaPlayerElement);
+    const nextObserver = observers.find(entry => entry.target === nextPlayer.parentElement)!;
+    let observer = observers.find(entry => entry.target === player.parentElement)!;
+    observer.report(0.9);
+    await flushPromises();
+    expect(player.paused).toBe(false);
+
+    for (let cycle = 0; cycle < 2; cycle += 1) {
+      const changeFullscreen = async (fullscreen: boolean) => {
+        // Vidstack's DOMEvent extends Event, not CustomEvent, and its attribute can lag behind detail.
+        const event = new Event('fullscreen-change');
+        Object.defineProperty(event, 'detail', { value: fullscreen });
+        player.dispatchEvent(event);
+        player.toggleAttribute('data-fullscreen', fullscreen);
+        await flushPromises();
+      };
+      await changeFullscreen(true);
+      expect(observer.target).toBeNull();
+      expect(player.paused).toBe(false);
+
+      await changeFullscreen(false);
+      observer = observers.at(-1)!;
+      expect(observer.target).toBe(player.parentElement);
+      observer.report(0.9);
+      await flushPromises();
+
+      observer.report(0, offscreenTop);
+      nextObserver.report(0.9);
+      await flushPromises();
+      expect(player.paused).toBe(true);
+      expect(nextPlayer.paused).toBe(false);
+      expect(player.muted).toBe(false);
+      expect(appStore.videoMuted).toBe(false);
+
+      nextObserver.report(0, -offscreenTop);
+      observer.report(0.9);
+      await flushPromises();
+      expect(player.paused).toBe(false);
+      expect(nextPlayer.paused).toBe(true);
+    }
+    wrapper.unmount();
+  });
+
+  it('scales IntersectionObserver thresholds for tall vertical videos so they still autoplay in Home feed', async () => {
+    const observers: Array<{
+      thresholds: number[];
+      callback: IntersectionObserverCallback;
+      target: Element | null;
+    }> = [];
+    class TallVideoObserver {
+      target: Element | null = null;
+      thresholds: number[];
+      constructor(public callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        this.thresholds = Array.isArray(options?.threshold) ? options.threshold : [options?.threshold ?? 0];
+        observers.push(this);
+      }
+      observe(target: Element) { this.target = target; }
+      disconnect() { this.target = null; }
+      unobserve() { this.target = null; }
+    }
+    let resizeCallback: ResizeObserverCallback | null = null;
+    class FakeResizeObserver {
+      constructor(callback: ResizeObserverCallback) { resizeCallback = callback; }
+      observe() {}
+      disconnect() {}
+      unobserve() {}
+    }
+    vi.stubGlobal('IntersectionObserver', TallVideoObserver);
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+    Object.defineProperty(document.documentElement, 'clientWidth', { configurable: true, value: 1280 });
+    Object.defineProperty(document.documentElement, 'clientHeight', { configurable: true, value: 720 });
+
+    const tallItem = { ...createVideoItem(8090), width: 320, height: 1600 };
+    const wrapper = mount(FeedList, {
+      props: { items: [tallItem], context: 'home' },
+      global: { stubs: globalStubs }
+    });
+    await flushPromises();
+
+    const shell = wrapper.get('.feed-card__video-shell').element as HTMLElement;
+    vi.spyOn(shell, 'getBoundingClientRect').mockReturnValue({
+      width: 500, height: 2500, top: 0, left: 0, right: 500, bottom: 2500, x: 0, y: 0, toJSON: () => ({})
+    });
+    resizeCallback?.([], {} as ResizeObserver);
+
+    const activeObserver = observers.at(-1)!;
+    // Maximum possible intersection ratio for a 2500px tall video in a 720px viewport is 720/2500 = 0.288
+    expect(activeObserver.thresholds.at(-1)).toBeCloseTo(720 / 2500, 3);
+
+    // Reporting raw ratio 0.25 (~87% of viewport-possible area) activates playback
+    activeObserver.callback([{
+      target: shell,
+      isIntersecting: true,
+      intersectionRatio: 0.25,
+      boundingClientRect: { top: -800, height: 2500 }
+    } as IntersectionObserverEntry], activeObserver as unknown as IntersectionObserver);
+    await flushPromises();
+
+    const player = wrapper.get('media-player').element as unknown as FakeMediaPlayerElement;
+    expect(player.paused).toBe(false);
+    wrapper.unmount();
+  });
+
+  it('preserves appStore.videoMuted when audible autoplay is blocked and syncs Vidstack mute requests', async () => {
+    const appStore = useAppStore();
+    appStore.setVideoMuted(false);
+
+    const wrapper = mount(FeedCard, {
+      props: {
+        item: createVideoItem(8091),
+        avatarUrl: null,
+        context: 'home',
+        isActiveVideo: false
+      },
+      global: { stubs: globalStubs }
+    });
+    await flushPromises();
+
+    const player = wrapper.get('media-player').element as unknown as FakeMediaPlayerElement;
+    player.play = vi.fn().mockRejectedValue(new DOMException('blocked', 'NotAllowedError'));
+
+    await wrapper.setProps({ isActiveVideo: true });
+    await flushPromises();
+
+    expect(appStore.videoMuted).toBe(false);
+    expect(wrapper.find('.feed-card__pause-indicator').exists()).toBe(true);
+
+    player.dispatchEvent(new Event('media-mute-request'));
+    expect(appStore.videoMuted).toBe(true);
+    player.dispatchEvent(new Event('media-unmute-request'));
+    expect(appStore.videoMuted).toBe(false);
     wrapper.unmount();
   });
 });
