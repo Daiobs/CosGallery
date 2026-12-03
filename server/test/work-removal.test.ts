@@ -1250,5 +1250,18 @@ describe.sequential(
         await fs.readFile(path.join(f.copies[0].absolute, '01.jpg'), 'utf8'),
       ).toBe('synthetic');
     });
+    it('fails closed on new permanent Work removal when a corrupt journal with indeterminate targets exists', async () => {
+      const f = await fixture();
+      await act(f.workId, 'trash');
+      const p = await service.preview(f.workId, 'permanent');
+      await write(journalPath('00000000-0000-4000-8000-000000000099'), '{corrupt-journal');
+      await expect(service.execute(f.workId, p.previewToken)).rejects.toThrow(/indeterminate targets/i);
+      expect(
+        await fs.readFile(path.join(f.copies[0].absolute, '01.jpg'), 'utf8'),
+      ).toBe('synthetic');
+      expect(db.prepare('SELECT state FROM work_removals').get()).toEqual({
+        state: 'trashed',
+      });
+    });
   },
 );

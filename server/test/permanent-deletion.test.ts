@@ -501,6 +501,155 @@ describe.sequential('crash-recoverable permanent post deletion', () => {
     expect(scanResult?.status).toBe('completed');
   });
 
+  it('fails closed on destructive deletePost when pending recovery targets are indeterminate or overlapping while keeping reads and scans healthy', async () => {
+    await createSingle('guard-anchor-a/keep-a.jpg');
+    await createSingle('guard-anchor-b/keep-b.jpg');
+    const brokenPost = await createSingle('guard-overlap/photo.jpg');
+    const unrelatedPost = await createSingle('guard-unrelated/other.jpg');
+    const secondUnrelatedPost = await createSingle('guard-unrelated-2/third.jpg');
+
+    const interruptingService = new PermanentDeletionService({
+      afterQuarantine: () => {
+        throw new SimulatedDeletionInterruptionError();
+      }
+    });
+    await expect(interruptingService.deletePost(brokenPost.post.id)).rejects.toBeInstanceOf(SimulatedDeletionInterruptionError);
+
+    const journalsDir = path.join(appConfig.galleryRoot, '.foldergram-delete-quarantine', 'journals');
+    const [brokenJournalName] = await journalFiles();
+    expect(brokenJournalName).toBeTruthy();
+
+    // Occupy brokenPost's original destination so recovery cannot restore it.
+    await writeFile(originalPath(brokenPost.images[0]), 'conflicting-replacement');
+
+    const service = new PermanentDeletionService();
+    // 1. Overlapping same postId must fail closed before writing a new journal or deleting DB row.
+    await expect(service.deletePost(brokenPost.post.id)).rejects.toThrow(/unresolved deletion recovery journal/i);
+    expect(postRepository.findById(brokenPost.post.id)).toBeDefined();
+    expect(await journalFiles()).toEqual([brokenJournalName]);
+    await expect(fs.readFile(originalPath(brokenPost.images[0]), 'utf8')).resolves.toBe('conflicting-replacement');
+
+    // 2. Overlapping file path under a different postId must also fail closed.
+    const overlappingPost = await createSingle('guard-overlap-alias/alias.jpg');
+    databaseManager.connection
+      .prepare('UPDATE images SET thumbnail_path = ? WHERE id = ?')
+      .run(brokenPost.images[0].thumbnail_path, overlappingPost.images[0].id);
+    await expect(service.deletePost(overlappingPost.post.id)).rejects.toThrow(/overlap an unresolved deletion recovery journal/i);
+    expect(postRepository.findById(overlappingPost.post.id)).toBeDefined();
+    expect(await journalFiles()).toEqual([brokenJournalName]);
+
+    // 3. Disjoint post deletion still works when only a known-scope journal failed.
+    const deletedUnrelated = await service.deletePost(unrelatedPost.post.id);
+    expect(deletedUnrelated).toMatchObject({ id: unrelatedPost.post.id });
+    expect(postRepository.findById(unrelatedPost.post.id)).toBeUndefined();
+    expect(await journalFiles()).toEqual([brokenJournalName]);
+
+    // 4. Corrupt journal (indeterminate scope) blocks ALL new deletePost calls fail-closed.
+    const corruptJournalPath = path.join(journalsDir, '00-corrupt.json');
+    await fs.writeFile(corruptJournalPath, '{broken-json');
+    await expect(service.deletePost(secondUnrelatedPost.post.id)).rejects.toThrow(/indeterminate targets/i);
+    expect(postRepository.findById(secondUnrelatedPost.post.id)).toBeDefined();
+    await expectPostFiles(secondUnrelatedPost.images, true);
+    expect(await journalFiles()).toEqual(['00-corrupt.json', brokenJournalName]);
+
+    // 5. Startup recovery and read-only browsing remain operational during degraded state.
+    await expect(service.recoverPendingDeletions()).resolves.toBeUndefined();
+    const feedRes = await requestTestApp(app, 'GET', '/api/feed');
+    expect(feedRes.status).toBe(200);
+
+    // 6. Removing the corrupt journal unblocks disjoint deletions while keeping the overlapping post blocked.
+    await fs.unlink(corruptJournalPath);
+    const deletedSecond = await service.deletePost(secondUnrelatedPost.post.id);
+    expect(deletedSecond).toMatchObject({ id: secondUnrelatedPost.post.id });
+    expect(postRepository.findById(secondUnrelatedPost.post.id)).toBeUndefined();
+    await expect(service.deletePost(brokenPost.post.id)).rejects.toThrow(/unresolved deletion recovery journal/i);
+
+    // 7. Once the conflicting original is cleared, recovery completes cleanly and deletes resume.
+    await fs.unlink(originalPath(brokenPost.images[0]));
+    await expect(service.recoverPendingDeletions()).resolves.toBeUndefined();
+    expect(service.getRecoveryStatus().failedCount).toBe(0);
+    expect(await journalFiles()).toEqual([]);
+    await expect(fs.readFile(originalPath(brokenPost.images[0]), 'utf8')).resolves.toBe('original:guard-overlap/photo.jpg');
+
+    const deletedBrokenAfterResolve = await service.deletePost(brokenPost.post.id);
+    expect(deletedBrokenAfterResolve).toMatchObject({ id: brokenPost.post.id });
+    expect(postRepository.findById(brokenPost.post.id)).toBeUndefined();
+
+    // 8. Re-introduce a corrupt journal and verify healthy scans still succeed while deletePost stays fail-closed.
+    const postDuringCorruptScan = await createSingle('guard-scan/photo.jpg');
+    await fs.mkdir(journalsDir, { recursive: true });
+    await fs.writeFile(corruptJournalPath, '{broken-json');
+    readMediaMetadataMock.mockResolvedValue({
+      width: 1200,
+      height: 800,
+      takenAt: null,
+      durationMs: null,
+      mediaType: 'image',
+      playbackStrategy: 'preview',
+      isAnimated: false
+    });
+    generateDerivativesMock.mockImplementation(async (_src: string, relativePath: string) => ({
+      width: 1200,
+      height: 800,
+      takenAt: null,
+      durationMs: null,
+      mediaType: 'image',
+      playbackStrategy: 'preview',
+      isAnimated: false,
+      thumbnailPath: `generated/${relativePath}.thumbnail.webp`,
+      previewPath: `generated/${relativePath}.preview.webp`,
+      generatedThumbnail: false,
+      generatedPreview: false
+    }));
+    const scanResult = await scannerService.scanAll('manual');
+    expect(scanResult?.status).toBe('completed');
+    await expect(service.deletePost(postDuringCorruptScan.post.id)).rejects.toThrow(/indeterminate targets/i);
+    expect(postRepository.findById(postDuringCorruptScan.post.id)).toBeDefined();
+  });
+
+  it('fails closed on deletePost when a journal filename mismatches its operationId or journals path is invalid', async () => {
+    const targetPost = await createSingle('guard-mismatch/photo.jpg');
+    const journalsDir = path.join(appConfig.galleryRoot, '.foldergram-delete-quarantine', 'journals');
+    await fs.mkdir(journalsDir, { recursive: true });
+
+    // Filename does not match operationId inside JSON -> indeterminate scope -> must block deletePost.
+    const mismatchedPath = path.join(journalsDir, 'wrong-name.json');
+    await fs.writeFile(
+      mismatchedPath,
+      JSON.stringify({
+        version: 1,
+        operationId: '00000000-0000-4000-8000-000000000042',
+        postId: 999999,
+        folderSlug: 'other',
+        createdAt: new Date().toISOString(),
+        entries: [
+          {
+            root: 'gallery',
+            originalRelativePath: 'other/unrelated.jpg',
+            quarantineRelativePath: '.foldergram-delete-quarantine/files/00000000-0000-4000-8000-000000000042/0000-gallery',
+            wasPresent: true,
+            identity: { device: '1', inode: '1', size: '1', modifiedNanoseconds: '1' }
+          }
+        ]
+      })
+    );
+
+    const service = new PermanentDeletionService();
+    await expect(service.deletePost(targetPost.post.id)).rejects.toThrow(/indeterminate targets/i);
+    expect(postRepository.findById(targetPost.post.id)).toBeDefined();
+
+    // Remove mismatched journal and replace journals directory with a regular file -> indeterminate -> blocks deletePost, keeps startup recovery non-throwing.
+    await fs.unlink(mismatchedPath);
+    await fs.rm(journalsDir, { recursive: true, force: true });
+    await fs.writeFile(journalsDir, 'not-a-directory');
+
+    await expect(service.recoverPendingDeletions()).resolves.toBeUndefined();
+    expect(service.getRecoveryStatus().failedCount).toBe(1);
+    await expect(service.deletePost(targetPost.post.id)).rejects.toThrow(/indeterminate targets/i);
+    expect(postRepository.findById(targetPost.post.id)).toBeDefined();
+    await expectPostFiles(targetPost.images, true);
+  });
+
   async function createSingle(relativePath: string): Promise<CreatedPost> {
     const folderPath = relativePath.split('/').slice(0, -1).join('/');
     const ownerFolder = folderRepository.getByFolderPath(folderPath) ?? folderRepository.upsert({
