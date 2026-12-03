@@ -25,6 +25,7 @@ import {
 import { log } from '../services/log-service.js';
 import { storageService } from '../services/storage-service.js';
 import { createApplicationRecoveryService } from '../services/application-recovery-service.js';
+import { canUseTestMigrationTemplate, copyTestMigrationTemplate } from './test-migration-template.js';
 
 export const BASELINE_MIGRATION_VERSION = '000001';
 const CAPTION_MIGRATION_VERSION = '000002';
@@ -1026,11 +1027,45 @@ export function runStartupMigrations(options: StartupMigrationOptions = {}): Sta
     ? repairKnownIncompleteMigrationMarkers(databasePath, options, (db) => validate(db), beforeMutation)
     : { versions: [], repaired: false };
   const before = markerRepairResult.versions;
-  const pending = fs.readdirSync(options.migrationsDirectory ?? defaultMigrationsDirectory())
+  const effectiveMigrationsDirectory = options.migrationsDirectory ?? defaultMigrationsDirectory();
+  const pending = fs.readdirSync(effectiveMigrationsDirectory)
     .some(name => { const version = /^(\d+)_.*\.sql$/.exec(name)?.[1]; return version !== undefined && !before.includes(version); });
   if (pending) beforeMutation();
   const migrationStarted = performance.now();
-  try { runDbmateUp(databasePath, options); }
+  const useTemplate =
+    !preCheck.exists &&
+    canUseTestMigrationTemplate({
+      targetDatabasePath: databasePath,
+      nodeEnv: appConfig.nodeEnv,
+      migrationsDirectory: effectiveMigrationsDirectory,
+      defaultMigrationsDirectory: defaultMigrationsDirectory(),
+      hasCustomSpawnSync: options.spawnSyncImpl !== undefined
+    });
+  const shouldRunDbmate =
+    !preCheck.exists ||
+    before.length === 0 ||
+    pending ||
+    baselineResult.baselineInserted ||
+    markerRepairResult.repaired ||
+    options.spawnSyncImpl !== undefined;
+  try {
+    if (useTemplate) {
+      copyTestMigrationTemplate(databasePath, {
+        migrationsDirectory: effectiveMigrationsDirectory,
+        materialize: (tempDbPath, migrationsDir) => {
+          runDbmateUp(tempDbPath, { migrationsDirectory: migrationsDir });
+          const templateDb = new DatabaseSync(tempDbPath);
+          try {
+            validatePostsMigrationCompleteness(templateDb);
+          } finally {
+            templateDb.close();
+          }
+        }
+      });
+    } else if (shouldRunDbmate) {
+      runDbmateUp(databasePath, options);
+    }
+  }
   catch (error) {
     log.diagnostic('Startup migration phase', { status: 'failed', durationMs: Number((performance.now() - migrationStarted).toFixed(2)), validationRuns });
     throw error;

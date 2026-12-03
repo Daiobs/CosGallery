@@ -28,71 +28,73 @@ function createMemoryStorage(): Storage {
   };
 }
 
-if (
-  !window.localStorage ||
-  typeof window.localStorage.clear !== 'function' ||
-  typeof window.localStorage.getItem !== 'function'
-) {
-  Object.defineProperty(window, 'localStorage', {
-    configurable: true,
-    value: createMemoryStorage()
-  });
-}
-
-if (
-  !window.sessionStorage ||
-  typeof window.sessionStorage.clear !== 'function' ||
-  typeof window.sessionStorage.getItem !== 'function'
-) {
-  Object.defineProperty(window, 'sessionStorage', {
-    configurable: true,
-    value: createMemoryStorage()
-  });
-}
-
-if (!globalThis.matchMedia) {
-  Object.defineProperty(globalThis, 'matchMedia', {
-    writable: true,
-    value: (query: string) => ({
-      matches: false,
-      media: query,
-      onchange: null,
-      addListener: () => {},
-      removeListener: () => {},
-      addEventListener: () => {},
-      removeEventListener: () => {},
-      dispatchEvent: () => false
-    })
-  });
-}
-
-if (!globalThis.ResizeObserver) {
-  class MockResizeObserver {
-    observe() {}
-
-    unobserve() {}
-
-    disconnect() {}
+if (typeof window !== 'undefined') {
+  if (
+    !window.localStorage ||
+    typeof window.localStorage.clear !== 'function' ||
+    typeof window.localStorage.getItem !== 'function'
+  ) {
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      value: createMemoryStorage()
+    });
   }
 
-  globalThis.ResizeObserver = MockResizeObserver as typeof ResizeObserver;
-}
+  if (
+    !window.sessionStorage ||
+    typeof window.sessionStorage.clear !== 'function' ||
+    typeof window.sessionStorage.getItem !== 'function'
+  ) {
+    Object.defineProperty(window, 'sessionStorage', {
+      configurable: true,
+      value: createMemoryStorage()
+    });
+  }
 
-if (!globalThis.requestAnimationFrame) {
-  globalThis.requestAnimationFrame = (callback: FrameRequestCallback) =>
-    window.setTimeout(() => callback(Date.now()), 0);
-}
+  if (!globalThis.matchMedia) {
+    Object.defineProperty(globalThis, 'matchMedia', {
+      writable: true,
+      value: (query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false
+      })
+    });
+  }
 
-if (!globalThis.cancelAnimationFrame) {
-  globalThis.cancelAnimationFrame = (handle: number) => {
-    window.clearTimeout(handle);
-  };
-}
+  if (!globalThis.ResizeObserver) {
+    class MockResizeObserver {
+      observe() {}
 
-Object.defineProperty(globalThis, 'scrollTo', {
-  writable: true,
-  value: () => {}
-});
+      unobserve() {}
+
+      disconnect() {}
+    }
+
+    globalThis.ResizeObserver = MockResizeObserver as typeof ResizeObserver;
+  }
+
+  if (!globalThis.requestAnimationFrame) {
+    globalThis.requestAnimationFrame = (callback: FrameRequestCallback) =>
+      window.setTimeout(() => callback(Date.now()), 0);
+  }
+
+  if (!globalThis.cancelAnimationFrame) {
+    globalThis.cancelAnimationFrame = (handle: number) => {
+      window.clearTimeout(handle);
+    };
+  }
+
+  Object.defineProperty(globalThis, 'scrollTo', {
+    writable: true,
+    value: () => {}
+  });
+}
 
 // Most component fixtures assert English copy explicitly. Keep their test locale
 // fixed; startup/default-language behavior is covered by locale and app-store tests.
@@ -100,8 +102,12 @@ i18n.global.locale.value = 'en';
 config.global.plugins = [...(config.global.plugins ?? []), i18n];
 
 afterEach(() => {
-  window.localStorage.clear();
-  window.sessionStorage.clear();
+  if (typeof window !== 'undefined') {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+  }
   i18n.global.locale.value = 'en';
-  syncDocumentLanguage('en');
+  if (typeof document !== 'undefined') {
+    syncDocumentLanguage('en');
+  }
 });

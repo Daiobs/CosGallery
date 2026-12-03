@@ -9,6 +9,7 @@ import { creatorDeletionSchemaSql } from './creator-deletion-schema.js';
 
 export const schemaSql = `
 PRAGMA foreign_keys = ON;
+SAVEPOINT __foldergram_schema_init;
 
 CREATE TABLE IF NOT EXISTS folders (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -617,4 +618,6 @@ ${localReviewWebSchemaSql}
 ${localAdmissionCollectionSchemaSql}
 ${workRemovalSchemaSql}
 ${creatorDeletionSchemaSql}
+
+RELEASE __foldergram_schema_init;
 `;

@@ -543,7 +543,7 @@ export function runWinCoreCli(argv = process.argv.slice(2), env = process.env) {
       forwardedArgs.push('--hookTimeout=30000');
     }
     if (process.platform === 'win32' && !hasFlag('--maxWorkers')) {
-      forwardedArgs.push('--maxWorkers=2');
+      forwardedArgs.push('--maxWorkers=3');
     }
   }
 

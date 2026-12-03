@@ -264,7 +264,7 @@ jobs:
           $logDir = Join-Path $env:RUNNER_TEMP 'cosgallery-win-core-logs'
           New-Item -ItemType Directory -Force -Path $logDir | Out-Null
           $logFile = Join-Path $logDir 'win-core.log'
-          pnpm test:server:win-core -- --testTimeout=30000 --hookTimeout=30000 --maxWorkers=2 2>&1 | Tee-Object -FilePath $logFile
+          pnpm test:server:win-core -- --testTimeout=30000 --hookTimeout=30000 --maxWorkers=3 2>&1 | Tee-Object -FilePath $logFile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Summarize Windows checks
         if: always()
@@ -308,6 +308,11 @@ jobs:
           cache: pnpm
       - name: Install locked dependencies
         run: pnpm install --frozen-lockfile
+      - name: Cache Playwright Chromium browser
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('client/package.json', 'pnpm-lock.yaml') }}
       - name: Install Chromium and system dependencies
         run: pnpm --dir client exec playwright install --with-deps --only-shell chromium
       - name: Run isolated browser interactions

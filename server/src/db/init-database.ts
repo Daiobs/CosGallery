@@ -15,6 +15,10 @@ import {
   runDbmateUp,
   validatePostsMigrationCompleteness
 } from './migration.js';
+import {
+  canUseTestMigrationTemplate,
+  copyTestMigrationTemplate
+} from './test-migration-template.js';
 
 const INIT_LOCK_DIR_NAME = '.gallery-init-lock';
 const DEPLOYMENT_EVIDENCE_SIBLING_DIRS = [
@@ -210,13 +214,35 @@ export function initializePersistentDatabase(
     assertNoExistingDeploymentEvidence(siblingDirectories);
 
     tempDbPath = path.join(dbDir, `gallery.sqlite.init-${process.pid}-${randomUUID()}.tmp`);
-    fs.closeSync(fs.openSync(tempDbPath, 'wx'));
-
     const migrationsDirectory = options.migrationsDirectory ?? defaultMigrationsDirectory();
-    runDbmateUp(tempDbPath, {
+    const useTemplate = canUseTestMigrationTemplate({
+      targetDatabasePath: resolvedDbPath,
+      nodeEnv: appConfig.nodeEnv,
       migrationsDirectory,
-      spawnSyncImpl: options.spawnSyncImpl
+      defaultMigrationsDirectory: defaultMigrationsDirectory(),
+      hasCustomSpawnSync: options.spawnSyncImpl !== undefined
     });
+    if (useTemplate) {
+      copyTestMigrationTemplate(tempDbPath, {
+        migrationsDirectory,
+        exclusive: true,
+        materialize: (templateTempPath, migrationsDir) => {
+          runDbmateUp(templateTempPath, { migrationsDirectory: migrationsDir });
+          const templateDb = new DatabaseSync(templateTempPath);
+          try {
+            validatePostsMigrationCompleteness(templateDb);
+          } finally {
+            templateDb.close();
+          }
+        }
+      });
+    } else {
+      fs.closeSync(fs.openSync(tempDbPath, 'wx'));
+      runDbmateUp(tempDbPath, {
+        migrationsDirectory,
+        spawnSyncImpl: options.spawnSyncImpl
+      });
+    }
 
     let migrationsApplied = 0;
     const database = new DatabaseSync(tempDbPath);

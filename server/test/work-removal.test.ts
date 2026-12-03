@@ -86,57 +86,71 @@ describe.sequential(
         id,
       );
     async function fixture() {
-      const creatorId = Number(
-        db
-          .prepare(
-            "INSERT INTO archive_catalog_creators(canonical_name,normalized_name,seed_source,seed_source_creator_id) VALUES('Synthetic','synthetic','test','creator')",
-          )
-          .run().lastInsertRowid,
+      const preparedCopies = await Promise.all(
+        ['Copy One', 'Copy Two'].map(async (name) => {
+          const relative = `Synthetic/${name}`;
+          const absolute = path.join(config.galleryRoot, relative);
+          const preparedImages = await Promise.all(
+            ['01.jpg', '02.jpg'].map(async (filename) => {
+              const relativePath = `${relative}/${filename}`;
+              const absolutePath = path.join(config.galleryRoot, relativePath);
+              await Promise.all([
+                write(absolutePath),
+                write(path.join(config.thumbnailsDir, relativePath + '.webp')),
+                write(path.join(config.previewsDir, relativePath + '.webp')),
+              ]);
+              const stat = await fs.stat(absolutePath);
+              return { filename, relativePath, absolutePath, stat };
+            }),
+          );
+          await write(path.join(absolute, 'notes.txt'), 'private attachment');
+          return { name, relative, absolute, preparedImages };
+        }),
       );
-      const owner = repo.folderRepository.upsert({
-        slug: 'synthetic',
-        name: 'Synthetic',
-        folderPath: 'Synthetic',
-      });
-      const localFolderId = Number(
-        db
-          .prepare(
-            `INSERT INTO archive_catalog_local_creator_folders(gallery_folder_id,creator_id,root_path,relative_path,absolute_path,folder_name,match_status,scanned_at) VALUES(?,?,?,'Synthetic',?,'Synthetic','matched',CURRENT_TIMESTAMP)`,
-          )
-          .run(
-            owner.id,
-            creatorId,
-            config.galleryRoot,
-            path.join(config.galleryRoot, 'Synthetic'),
-          ).lastInsertRowid,
-      );
-      const workId = Number(
-        db
-          .prepare(
-            "INSERT INTO archive_catalog_works(creator_id,display_title) VALUES(?,'Album A')",
-          )
-          .run(creatorId).lastInsertRowid,
-      );
-      const copies = [];
-      for (const name of ['Copy One', 'Copy Two']) {
-        const relative = `Synthetic/${name}`;
-        const absolute = path.join(config.galleryRoot, relative);
-        const folder = repo.folderRepository.upsert({
-          slug: name.toLowerCase().replaceAll(' ', '-'),
-          name,
-          folderPath: relative,
-          role: 'carousel_source',
-          carouselOwnerFolderId: owner.id,
+
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const creatorId = Number(
+          db
+            .prepare(
+              "INSERT INTO archive_catalog_creators(canonical_name,normalized_name,seed_source,seed_source_creator_id) VALUES('Synthetic','synthetic','test','creator')",
+            )
+            .run().lastInsertRowid,
+        );
+        const owner = repo.folderRepository.upsert({
+          slug: 'synthetic',
+          name: 'Synthetic',
+          folderPath: 'Synthetic',
         });
-        const images = [];
-        for (const filename of ['01.jpg', '02.jpg']) {
-          const relativePath = `${relative}/${filename}`;
-          const absolutePath = path.join(config.galleryRoot, relativePath);
-          await write(absolutePath);
-          const stat = await fs.stat(absolutePath);
-          await write(path.join(config.thumbnailsDir, relativePath + '.webp'));
-          await write(path.join(config.previewsDir, relativePath + '.webp'));
-          images.push(
+        const localFolderId = Number(
+          db
+            .prepare(
+              `INSERT INTO archive_catalog_local_creator_folders(gallery_folder_id,creator_id,root_path,relative_path,absolute_path,folder_name,match_status,scanned_at) VALUES(?,?,?,'Synthetic',?,'Synthetic','matched',CURRENT_TIMESTAMP)`,
+            )
+            .run(
+              owner.id,
+              creatorId,
+              config.galleryRoot,
+              path.join(config.galleryRoot, 'Synthetic'),
+            ).lastInsertRowid,
+        );
+        const workId = Number(
+          db
+            .prepare(
+              "INSERT INTO archive_catalog_works(creator_id,display_title) VALUES(?,'Album A')",
+            )
+            .run(creatorId).lastInsertRowid,
+        );
+        const copies = [];
+        for (const { name, relative, absolute, preparedImages } of preparedCopies) {
+          const folder = repo.folderRepository.upsert({
+            slug: name.toLowerCase().replaceAll(' ', '-'),
+            name,
+            folderPath: relative,
+            role: 'carousel_source',
+            carouselOwnerFolderId: owner.id,
+          });
+          const images = preparedImages.map(({ filename, relativePath, absolutePath, stat }) =>
             repo.imageRepository.upsert({
               folderId: folder.id,
               filename,
@@ -160,38 +174,43 @@ describe.sequential(
               previewPath: relativePath + '.webp',
             }),
           );
+          const post = repo.postRepository.upsertPostWithItems(
+            {
+              folderId: owner.id,
+              sourcePath: relative,
+              postType: 'carousel',
+              sortTimestamp: 1,
+              takenAt: 1,
+              takenAtSource: 'mtime',
+              isDeleted: 0,
+              isTrashed: 0,
+            },
+            images.map((i: any, n: number) => ({
+              imageId: i.id,
+              position: n + 1,
+            })),
+          );
+          const localId = Number(
+            db
+              .prepare(
+                `INSERT INTO archive_catalog_local_works(local_creator_folder_id,work_id,post_id,relative_path,absolute_path,folder_name,image_count,total_bytes,match_status,scanned_at,identity_policy) VALUES(?,?,?,?,?,?,2,18,'matched',CURRENT_TIMESTAMP,'manual')`,
+              )
+              .run(localFolderId, workId, post.id, name, absolute, name)
+              .lastInsertRowid,
+          );
+          copies.push({ localId, post, images, absolute, relative });
         }
-        const post = repo.postRepository.upsertPostWithItems(
-          {
-            folderId: owner.id,
-            sourcePath: relative,
-            postType: 'carousel',
-            sortTimestamp: 1,
-            takenAt: 1,
-            takenAtSource: 'mtime',
-            isDeleted: 0,
-            isTrashed: 0,
-          },
-          images.map((i: any, n: number) => ({
-            imageId: i.id,
-            position: n + 1,
-          })),
-        );
-        const localId = Number(
-          db
-            .prepare(
-              `INSERT INTO archive_catalog_local_works(local_creator_folder_id,work_id,post_id,relative_path,absolute_path,folder_name,image_count,total_bytes,match_status,scanned_at,identity_policy) VALUES(?,?,?,?,?,?,2,18,'matched',CURRENT_TIMESTAMP,'manual')`,
-            )
-            .run(localFolderId, workId, post.id, name, absolute, name)
-            .lastInsertRowid,
-        );
-        await write(path.join(absolute, 'notes.txt'), 'private attachment');
-        copies.push({ localId, post, images, absolute, relative });
+        db.prepare(
+          'UPDATE archive_catalog_works SET primary_local_work_id=? WHERE id=?',
+        ).run(copies[0].localId, workId);
+        db.exec('COMMIT');
+        return { creatorId, workId, copies };
+      } catch (error) {
+        if (db.isTransaction) {
+          db.exec('ROLLBACK');
+        }
+        throw error;
       }
-      db.prepare(
-        'UPDATE archive_catalog_works SET primary_local_work_id=? WHERE id=?',
-      ).run(copies[0].localId, workId);
-      return { creatorId, workId, copies };
     }
     async function act(workId: number, mode: string) {
       const p = await service.preview(workId, mode);

@@ -151,7 +151,7 @@ it('GET is metadata-only, rejects arbitrary destinations and blocks secret stati
     const created = await fetch(`${base}/api/admin/recovery-points`, { method: 'POST', headers: {'content-type':'application/json'}, body: '{}' });
     expect(created.status).toBe(202);
     expect((await created.json()).active).not.toBeNull();
-    const deadline = Date.now() + 4000;
+    const deadline = Date.now() + 15_000;
     while (service.getStatus().active && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
     expect(service.getStatus().active).toBeNull();
     expect(service.getStatus().points).toHaveLength(1);

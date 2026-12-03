@@ -6,17 +6,25 @@ import { isolatedTestEnvironment } from '../scripts/test-environment.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isolatedDefaultDataRoot = path.join(os.tmpdir(), `foldergram-vitest-${process.pid}`);
+const availableCpus = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
+const defaultMaxWorkers =
+  process.platform === 'win32'
+    ? Math.min(Math.max(2, availableCpus), 3)
+    : Math.min(Math.max(2, availableCpus), 4);
 
 export default defineConfig({
   root: __dirname,
   test: {
     include: ['test/**/*.test.ts'],
-    setupFiles: ['./test/setup.ts'],
+    globalSetup: ['./test/global-setup.ts'],
+    setupFiles: ['./test/setup-worker-env.ts', './test/setup.ts'],
     // Explicit storage/config overrides also replace paths inherited from an IDE
-    // or shell; individual tests can still install their own synthetic fixtures.
+    // or shell; setup-worker-env.ts narrows each fork to its own PID-scoped root
+    // before any src/ module is imported.
     env: isolatedTestEnvironment(isolatedDefaultDataRoot),
-    fileParallelism: false,
-    maxWorkers: 1,
+    pool: 'forks',
+    fileParallelism: true,
+    maxWorkers: defaultMaxWorkers,
     minWorkers: 1
   }
 });
