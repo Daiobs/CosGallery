@@ -1,4 +1,5 @@
-import type { ScanOperation, ScanProgress } from '../types/api';
+import { i18n } from '../locales';
+import type { ScanOperation, ScanProgress, ScanRunSummary } from '../types/api';
 
 export interface ScanBarState {
   indeterminate: boolean;
@@ -34,6 +35,43 @@ function calculateDeterminatePercent(current: number, total: number): number {
   }
 
   return Math.max(0, Math.min(100, Math.round((current / total) * 100)));
+}
+
+export function getScanTitle(scan: ScanProgress | null): string {
+  if (scan?.scanReason === 'rebuild') {
+    return i18n.global.t('appShell.scanStatus.rebuildingLibrary');
+  }
+
+  if (scan?.scanReason === 'rebuild-thumbnails') {
+    return i18n.global.t('appShell.scanStatus.regeneratingThumbnails');
+  }
+
+  return i18n.global.t('appShell.scanStatus.scanningLibrary');
+}
+
+export function getScanResultLabel(result: ScanRunSummary): string {
+  if (result.status === 'cancelled') {
+    return i18n.global.t('scanActivity.cancelled');
+  }
+
+  if (result.status === 'completed') {
+    return i18n.global.t('scanActivity.completed');
+  }
+
+  if (result.status === 'completed_with_errors') {
+    return i18n.global.t('scanActivity.completedWithErrors');
+  }
+
+  return i18n.global.t('scanActivity.failed');
+}
+
+export function getActiveScanStateLabel(scan: ScanProgress | null): string | null {
+  const state = scan?.operation?.state;
+  if (state === 'queued' || state === 'cancelling') {
+    return i18n.global.t(`scanActivity.state.${state}`);
+  }
+
+  return null;
 }
 
 export function getScanPhaseLabel(scan: ScanProgress | null): string {
@@ -152,13 +190,13 @@ export function getScanBarState(scan: ScanProgress | null): ScanBarState {
 
   if (scan.phase === 'migration') {
     return {
-      indeterminate: false,
+      indeterminate: scan.migrationTotalRows <= 0,
       percent: calculateDeterminatePercent(scan.processedMigrationRows, scan.migrationTotalRows)
     };
   }
 
   return {
-    indeterminate: false,
+    indeterminate: scan.queuedDerivativeJobs <= 0,
     percent: calculateDeterminatePercent(scan.processedDerivativeJobs, scan.queuedDerivativeJobs)
   };
 }

@@ -31,6 +31,7 @@ import {
 import { StorageTopologyError } from './services/storage-topology-validator.js';
 import { InsufficientDiskSpaceError } from './services/disk-space-guard.js';
 import { LibraryRelocationError } from './services/library-relocation-service.js';
+import { ScanControlError } from './services/scan-operation.js';
 
 const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -148,7 +149,9 @@ export function createApp() {
           ? { status: error.status, code: error.code, message: error.message }
           : error instanceof LibraryRelocationError
             ? { status: error.status, code: error.code, message: error.message }
-            : error instanceof InsufficientDiskSpaceError
+            : error instanceof ScanControlError
+              ? { status: error.status, code: error.code, message: error.message }
+              : error instanceof InsufficientDiskSpaceError
               ? { status: error.status, code: error.code, message: error.message }
               : error instanceof ServiceShuttingDownError
                 ? { status: error.status, code: error.code, message: error.message }

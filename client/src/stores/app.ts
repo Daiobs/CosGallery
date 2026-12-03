@@ -3,6 +3,7 @@ import type { RouteLocationNormalized } from 'vue-router';
 
 import {
   acknowledgeScanIssues,
+  controlScanOperation,
   fetchAdminScanProgress,
   fetchAdminStats,
   fetchScanProgress,
@@ -16,7 +17,17 @@ import {
   syncDocumentLanguage,
   type SupportedLocale
 } from '../locales';
-import { ACCENT_COLORS, type AccentColor, type AppStatus, type FeedMode, type FolderImageOrder, type ReelsFeedMode, type ScanProgress, type ScanRunSummary } from '../types/api';
+import {
+  ACCENT_COLORS,
+  type AccentColor,
+  type AppStatus,
+  type FeedMode,
+  type FolderImageOrder,
+  type ReelsFeedMode,
+  type ScanControl,
+  type ScanProgress,
+  type ScanRunSummary
+} from '../types/api';
 import { clearCachedGalleryStatistics, clearCachedModeCovers } from '../utils/home-feed-cache';
 import { useAuthStore } from './auth';
 
@@ -37,10 +48,13 @@ interface AppState {
   reelModalBackgroundPath: string | null;
   statsPollFailures: number;
   statsPollTimer: number | null;
-  statsPollInFlight: boolean;
+  scanStatusUnavailable: boolean;
+  scanControlPending: boolean;
+  scanControlError: boolean;
   acknowledgedScanResults: string[];
   scanAcknowledgementPending: boolean;
   scanAcknowledgementError: boolean;
+  scanCompletion: { result: ScanRunSummary; surface: string | null } | null;
 }
 
 const LOCALE_STORAGE_KEY = 'foldergram-locale';
@@ -50,6 +64,32 @@ const RECENT_OPENED_FOLDERS_STORAGE_KEY = 'foldergram-recent-opened-folders';
 const RECENT_CREATORS_STORAGE_KEY = 'cosgallery-recent-viewed-creators';
 const RECENT_OPENED_FOLDERS_LIMIT = 24;
 const SCAN_PROGRESS_POLL_INTERVAL_MS = 1000;
+const IDLE_SCAN_POLL_INTERVAL_MS = 5000;
+const SCAN_COMPLETION_DURATION_MS = 6000;
+
+interface ScanStoreRuntime {
+  inFlightScanRequest: Promise<void> | null;
+  scanSnapshotRevision: number;
+  scanCapabilityGeneration: number;
+  completionTimer: number | undefined;
+  discoverScanUntil: number;
+}
+
+const scanRuntimes = new WeakMap<object, ScanStoreRuntime>();
+function getScanRuntime(store: object): ScanStoreRuntime {
+  let runtime = scanRuntimes.get(store);
+  if (!runtime) {
+    runtime = {
+      inFlightScanRequest: null,
+      scanSnapshotRevision: 0,
+      scanCapabilityGeneration: 0,
+      completionTimer: undefined,
+      discoverScanUntil: 0
+    };
+    scanRuntimes.set(store, runtime);
+  }
+  return runtime;
+}
 
 // Only equivalent initialization reads share a promise. Explicit refreshes remain
 // new generations, including refreshes following mutations in another view.
@@ -117,10 +157,13 @@ export const useAppStore = defineStore('app', {
     reelModalBackgroundPath: null,
     statsPollFailures: 0,
     statsPollTimer: null,
-    statsPollInFlight: false,
+    scanStatusUnavailable: false,
+    scanControlPending: false,
+    scanControlError: false,
     acknowledgedScanResults: [],
     scanAcknowledgementPending: false,
-    scanAcknowledgementError: false
+    scanAcknowledgementError: false,
+    scanCompletion: null
   }),
   getters: {
     isLibraryUnavailable: (state) => state.stats?.storage.available === false,
@@ -128,7 +171,7 @@ export const useAppStore = defineStore('app', {
     isLibraryRebuildRequired: (state) => state.stats?.libraryIndex.rebuildRequired === true,
     isScanning: (state) => state.stats?.scan.isScanning === true,
     isRebuilding: (state) => state.stats?.scan.isScanning === true && state.stats?.scan.scanReason === 'rebuild',
-    hasCompletedScan: (state) => state.stats?.scan.lastCompletedScan !== null,
+    hasCompletedScan: (state) => Boolean(state.stats?.scan.lastCompletedScan),
     isInitialScan: (state) => state.stats?.scan.isScanning === true && state.stats?.scan.lastCompletedScan === null,
     defaultHomeFeedMode: (state): FeedMode => state.stats?.preferences.defaultHomeFeedMode ?? 'random',
     accentColor: (state): AccentColor => resolveAccentColor(state.stats?.preferences.accentColor),
@@ -403,84 +446,139 @@ export const useAppStore = defineStore('app', {
       this.startStatsPolling();
     },
 
-    markScanStatusUnavailable() {
-      if (!this.stats) {
+    showScanCompletion(result: ScanRunSummary | null, surface: string | null) {
+      if (
+        !result
+        || !this.shouldUseAdminScanProgress()
+        || (this.stats?.scan.lastCompletedScan?.id ?? 0) > result.id
+        || (this.scanCompletion?.result.id ?? 0) > result.id
+      ) {
         return;
       }
 
-      this.stats = {
-        ...this.stats,
-        scan: {
-          ...this.stats.scan,
-          isScanning: false,
-          scanReason: null,
-          phase: 'idle',
-          startedAt: null,
-          runId: null,
-          migrationTotalRows: 0,
-          processedMigrationRows: 0,
-          migratedDerivativeFiles: 0,
-          missingDerivativeFiles: 0,
-          repairedDerivativeFiles: 0,
-          backfilledAssetKeys: 0,
-          discoveredFolders: 0,
-          processedFolders: 0,
-          discoveredImages: 0,
-          processedImages: 0,
-          queuedDerivativeJobs: 0,
-          processedDerivativeJobs: 0,
-          generatedThumbnails: 0,
-          generatedPreviews: 0,
-          currentOperation: null,
-          currentFile: null,
-          currentPhaseMessage: null,
-          currentFolder: null
-        }
+      const runtime = getScanRuntime(this);
+      window.clearTimeout(runtime.completionTimer);
+      this.scanCompletion = {
+        result: { ...result, error_text: null, warning_text: null },
+        surface
       };
+      if (surface !== null) {
+        runtime.completionTimer = window.setTimeout(() => {
+          if (this.scanCompletion?.surface === surface) {
+            this.scanCompletion = null;
+          }
+        }, SCAN_COMPLETION_DURATION_MS);
+      }
+    },
+
+    reviewDeferredScanCompletion() {
+      if (this.scanCompletion?.surface === null) {
+        this.scanCompletion = null;
+      }
+    },
+
+    discardSupersededScanCompletion(latest: ScanRunSummary | null) {
+      if (!latest || !this.scanCompletion || latest.id <= this.scanCompletion.result.id) {
+        return;
+      }
+
+      const runtime = getScanRuntime(this);
+      window.clearTimeout(runtime.completionTimer);
+      this.scanCompletion = null;
+    },
+
+    leaveScanSurface(fullPath: string) {
+      if (this.scanCompletion?.surface === fullPath) {
+        const runtime = getScanRuntime(this);
+        window.clearTimeout(runtime.completionTimer);
+        this.scanCompletion = null;
+      }
+    },
+
+    scanStatusPending() {
+      const runtime = getScanRuntime(this);
+      runtime.discoverScanUntil = Date.now() + 3000;
+      this.refreshVisibleScanStatus();
     },
 
     startStatsPolling() {
-      if (this.statsPollTimer) {
+      if (this.statsPollTimer !== null || document.visibilityState === 'hidden') {
         return;
       }
 
-      this.statsPollTimer = window.setInterval(() => {
+      const runtime = getScanRuntime(this);
+      const delay = this.stats?.scan.isScanning || Date.now() < runtime.discoverScanUntil
+        ? SCAN_PROGRESS_POLL_INTERVAL_MS
+        : IDLE_SCAN_POLL_INTERVAL_MS;
+
+      this.statsPollTimer = window.setTimeout(() => {
         if (document.visibilityState === 'hidden') {
+          this.statsPollTimer = null;
           return;
         }
 
-        if (!this.stats?.scan.isScanning) {
-          this.stopStatsPolling();
-          return;
-        }
-
-        if (this.statsPollInFlight) {
-          return;
-        }
-
-        this.statsPollInFlight = true;
+        const timer = this.statsPollTimer;
         void this.refreshScanProgress().finally(() => {
-          this.statsPollInFlight = false;
+          if (this.statsPollTimer !== timer) {
+            return;
+          }
+          this.statsPollTimer = null;
+          this.startStatsPolling();
         });
-      }, SCAN_PROGRESS_POLL_INTERVAL_MS);
+      }, delay);
     },
 
     stopStatsPolling() {
-      if (this.statsPollTimer) {
-        clearInterval(this.statsPollTimer);
-        this.statsPollTimer = null;
+      if (this.statsPollTimer === null) {
+        return;
       }
 
-      this.statsPollFailures = 0;
-      this.statsPollInFlight = false;
+      window.clearTimeout(this.statsPollTimer);
+      this.statsPollTimer = null;
+    },
+
+    refreshVisibleScanStatus() {
+      this.stopStatsPolling();
+      if (document.visibilityState === 'hidden') {
+        return;
+      }
+
+      void this.refreshScanProgress();
+      this.startStatsPolling();
+    },
+
+    resetScanCapability() {
+      const runtime = getScanRuntime(this);
+      runtime.scanCapabilityGeneration += 1;
+      runtime.inFlightScanRequest = null;
+      window.clearTimeout(runtime.completionTimer);
+      this.scanCompletion = null;
+      this.scanControlPending = false;
+      this.scanControlError = false;
+      if (this.stats && !this.shouldUseAdminScanProgress()) {
+        const { lastCompletedScan, operation } = this.stats.scan;
+        this.updateScanProgress({
+          ...this.stats.scan,
+          currentFile: null,
+          currentFolder: null,
+          recentIssues: [],
+          operation: operation && { state: operation.state, controls: [] },
+          lastCompletedScan: lastCompletedScan && { ...lastCompletedScan, error_text: null, warning_text: null }
+        });
+      }
     },
 
     resetProtectedState() {
+      const runtime = getScanRuntime(this);
       this.statsGeneration += 1;
       initialStatusRequests.delete(this);
       this.statsContext = null;
       this.stopStatsPolling();
+      this.resetScanCapability();
+      runtime.discoverScanUntil = 0;
       this.stats = null;
+      this.statsPollFailures = 0;
+      this.scanStatusUnavailable = false;
       this.loadingStats = false;
       this.error = null;
       this.imageModalBackgroundPath = null;
@@ -501,6 +599,9 @@ export const useAppStore = defineStore('app', {
         return;
       }
 
+      const runtime = getScanRuntime(this);
+      runtime.scanSnapshotRevision += 1;
+      this.discardSupersededScanCompletion(progress.lastCompletedScan);
       this.stats = {
         ...this.stats,
         scan: progress
@@ -546,6 +647,8 @@ export const useAppStore = defineStore('app', {
       // Stats calls also follow mutations: do not share an older read with a
       // newer refresh. Only the latest request in this access context may win.
       this.statsGeneration += 1;
+      const runtime = getScanRuntime(this);
+      const requestRevision = runtime.scanSnapshotRevision;
       const admin = !options.lightweight && this.shouldUseAdminScanProgress();
       const contextKey = () => `${this.statsGeneration}:${accessContextKey()}`;
       const key = contextKey();
@@ -557,28 +660,29 @@ export const useAppStore = defineStore('app', {
       try {
         const stats = admin ? await fetchAdminStats() : await fetchStatus();
         if (!current()) return;
-        this.stats = stats;
+        const previous = this.stats?.scan;
+        const sameProgress =
+          !admin
+          && previous
+          && previous.isScanning === stats.scan.isScanning
+          && previous.runId === stats.scan.runId
+          && previous.lastCompletedScan?.id === stats.scan.lastCompletedScan?.id;
+        const scan =
+          previous && (requestRevision !== runtime.scanSnapshotRevision || sameProgress)
+            ? previous
+            : !admin && previous?.recentIssues && stats.scan.recentIssues === undefined
+              ? { ...stats.scan, recentIssues: previous.recentIssues }
+              : stats.scan;
+        this.discardSupersededScanCompletion(scan.lastCompletedScan);
+        this.stats = { ...stats, scan };
         this.statsContext = accessContextKey();
         this.syncLocaleFromStats(this.stats);
         this.syncAccentFromStats(this.stats);
-        this.statsPollFailures = 0;
         if (options.background && this.error) this.error = null;
-        if (this.stats.scan.isScanning) {
-          this.startStatsPolling();
-        } else {
-          this.stopStatsPolling();
-        }
       } catch (error) {
         if (!current()) return;
         const message = error instanceof Error ? error.message : 'Unable to load app stats';
-        if (options.background) {
-          this.statsPollFailures += 1;
-          if (this.statsPollFailures >= 3) {
-            this.stopStatsPolling();
-            this.markScanStatusUnavailable();
-            this.error = 'Lost connection while refreshing scan status.';
-          }
-        } else {
+        if (!options.background) {
           this.error = message;
         }
       } finally {
@@ -586,39 +690,120 @@ export const useAppStore = defineStore('app', {
       }
     },
 
-    async refreshScanProgress() {
-      if (!this.stats) {
-        await this.fetchStats({ background: true, lightweight: true });
+    async sendScanControl(action: ScanControl) {
+      const operation = this.stats?.scan.operation;
+      if (
+        !useAuthStore().canManageLibrary
+        || !operation?.id
+        || !operation.controls.includes(action)
+        || this.scanControlPending
+        || this.scanStatusUnavailable
+      ) {
         return;
       }
 
-      const key = `${this.statsGeneration}:${accessContextKey()}`;
-      const current = () => key === `${this.statsGeneration}:${accessContextKey()}`;
+      const runtime = getScanRuntime(this);
+      const requestGeneration = runtime.scanCapabilityGeneration;
+      this.scanControlPending = true;
+      this.scanControlError = false;
       try {
-        const progress = this.shouldUseAdminScanProgress()
-          ? await fetchAdminScanProgress()
-          : await fetchScanProgress();
-
-        if (!current()) return;
-        this.updateScanProgress(progress);
-        this.statsPollFailures = 0;
-
-        if (this.error) {
-          this.error = null;
-        }
-
-        if (!progress.isScanning) {
-          this.stopStatsPolling();
-          await this.fetchStats({ background: true, lightweight: true });
+        const { operation: updated } = await controlScanOperation(operation.id, action);
+        const scan = this.stats?.scan;
+        if (
+          requestGeneration === runtime.scanCapabilityGeneration
+          && this.shouldUseAdminScanProgress()
+          && scan?.operation?.id === updated.id
+          && scan?.isScanning
+        ) {
+          this.updateScanProgress({ ...scan, operation: updated });
         }
       } catch {
-        if (!current()) return;
-        this.statsPollFailures += 1;
+        if (requestGeneration === runtime.scanCapabilityGeneration) {
+          this.scanControlError = true;
+        }
+      } finally {
+        if (requestGeneration === runtime.scanCapabilityGeneration) {
+          // Wait out an older read before requesting a fresh post-mutation snapshot.
+          await runtime.inFlightScanRequest;
+          if (requestGeneration === runtime.scanCapabilityGeneration) {
+            this.scanControlPending = false;
+            this.refreshVisibleScanStatus();
+          }
+        }
+      }
+    },
 
-        if (this.statsPollFailures >= 3) {
-          this.stopStatsPolling();
-          this.markScanStatusUnavailable();
-          this.error = 'Lost connection while refreshing scan status.';
+    async refreshScanProgress() {
+      const runtime = getScanRuntime(this);
+      if (runtime.inFlightScanRequest) {
+        return runtime.inFlightScanRequest;
+      }
+
+      const requestCapabilityGeneration = runtime.scanCapabilityGeneration;
+      const initialStatsGeneration = this.statsGeneration;
+      const initialContext = accessContextKey();
+      const admin = this.shouldUseAdminScanProgress();
+      const isStillCurrent = () =>
+        requestCapabilityGeneration === runtime.scanCapabilityGeneration
+        && initialContext === accessContextKey()
+        && admin === this.shouldUseAdminScanProgress();
+
+      const request = (async () => {
+        try {
+          if (!this.stats) {
+            await this.fetchStats({ background: true, lightweight: true });
+            if (!this.stats) {
+              throw new Error('Status unavailable');
+            }
+          } else if (this.statsGeneration !== initialStatsGeneration) {
+            return;
+          }
+          if (!isStillCurrent()) {
+            return;
+          }
+
+          const generationAfterStatus = this.statsGeneration;
+          const progress = admin ? await fetchAdminScanProgress() : await fetchScanProgress();
+          if (!isStillCurrent() || this.statsGeneration !== generationAfterStatus) {
+            return;
+          }
+
+          const previous = this.stats?.scan;
+          if (previous?.operation?.id !== progress.operation?.id) {
+            this.scanControlError = false;
+          }
+          this.updateScanProgress(progress);
+          this.statsPollFailures = 0;
+          this.scanStatusUnavailable = false;
+
+          if (this.error) {
+            this.error = null;
+          }
+
+          if (
+            (previous?.isScanning && !progress.isScanning)
+            || previous?.lastCompletedScan?.id !== progress.lastCompletedScan?.id
+          ) {
+            await this.fetchStats({ background: true, lightweight: true });
+          }
+        } catch {
+          if (!isStillCurrent()) {
+            return;
+          }
+
+          this.statsPollFailures += 1;
+          if (this.statsPollFailures >= 2) {
+            this.scanStatusUnavailable = true;
+          }
+        }
+      })();
+
+      runtime.inFlightScanRequest = request;
+      try {
+        await request;
+      } finally {
+        if (runtime.inFlightScanRequest === request) {
+          runtime.inFlightScanRequest = null;
         }
       }
     }

@@ -232,6 +232,7 @@
     />
 
     <div class="z-50 mt-auto pt-10 pb-2">
+      <slot name="activity" />
       <div class="relative">
         <div
           v-if="moreMenuOpen"
@@ -361,10 +362,11 @@ import { readSidebarInteraction, readSidebarClickExpanded, saveSidebarPreference
   import { usePlacesStore } from "../stores/places"
   import BrandMark from "./BrandMark.vue"
 
-  const props = withDefaults(defineProps<{ expanded?: boolean }>(), { expanded: false })
+  const props = withDefaults(defineProps<{ expanded?: boolean; panelOpen?: boolean }>(), { expanded: false, panelOpen: false })
   const emit = defineEmits<{
     'expanded-change': [expanded: boolean]
     openDisplayPreferences: [anchor: HTMLButtonElement]
+    openMore: []
   }>()
   const { t } = useI18n()
   const appVersion = __APP_VERSION__
@@ -425,6 +427,7 @@ import { readSidebarInteraction, readSidebarClickExpanded, saveSidebarPreference
   }
 
   function toggleMoreMenu() {
+    if (!moreMenuOpen.value) emit('openMore')
     moreMenuOpen.value = !moreMenuOpen.value
   }
 
@@ -668,6 +671,13 @@ import { readSidebarInteraction, readSidebarClickExpanded, saveSidebarPreference
     },
   )
 
+  watch(
+    () => props.panelOpen,
+    (open) => {
+      if (open) closeMoreMenu()
+    },
+  )
+
   watch([moreMenuOpen, keyboardFocus, touchExpanded], reconcileExpansion, { flush: 'sync' })
   watch(moreMenuOpen, open => {
     // Removing a focused menu item does not reliably dispatch focusout.
@@ -717,13 +727,15 @@ import { readSidebarInteraction, readSidebarClickExpanded, saveSidebarPreference
 
 /* Keep text laid out at its final size while the row clips it during resizing. */
 .sidebar__label,
+:slotted(.sidebar__label),
 .sidebar__meta {
   flex-shrink: 0;
   opacity: 0;
   transition: opacity var(--sidebar-width-duration, 180ms) var(--sidebar-motion-easing, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
-.sidebar__label {
+.sidebar__label,
+:slotted(.sidebar__label) {
   max-width: calc(var(--sidebar-expanded-width, 15rem) - 5.85rem);
   text-overflow: ellipsis;
 }
@@ -746,6 +758,7 @@ import { readSidebarInteraction, readSidebarClickExpanded, saveSidebarPreference
 .sidebar--expanded .sidebar__statistics { pointer-events: auto; }
 
 .sidebar--expanded .sidebar__label,
+.sidebar--expanded :slotted(.sidebar__label),
 .sidebar--expanded .sidebar__meta {
   opacity: 1;
 }
@@ -767,6 +780,7 @@ import { readSidebarInteraction, readSidebarClickExpanded, saveSidebarPreference
 @media (prefers-reduced-motion: reduce) {
   .sidebar,
   .sidebar__label,
+  :slotted(.sidebar__label),
   .sidebar__meta {
     transition: none;
   }

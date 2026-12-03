@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { fetchPostSummary, fetchReel, fetchReels, fetchReelPlayback, fetchGalleryVideoPlayback, addImageToCollection, fetchCosGalleryCreators, fetchCreatorGalleryLabels, updateCreatorGalleryLabels, fetchLocalIngestInboxCreators, fetchSharedImage, fetchSharedPost } from './gallery';
+import { fetchPostSummary, fetchReel, fetchReels, fetchReelPlayback, fetchGalleryVideoPlayback, addImageToCollection, fetchCosGalleryCreators, fetchCreatorGalleryLabels, updateCreatorGalleryLabels, fetchLocalIngestInboxCreators, fetchSharedImage, fetchSharedPost, triggerManualScan, controlScanOperation } from './gallery';
 
 describe('post and image API namespaces', () => {
   afterEach(() => {
@@ -99,5 +99,34 @@ describe('post and image API namespaces', () => {
       '/api/admin/local-ingest/inbox-creators',
       expect.objectContaining({ cache: 'no-store', credentials: 'same-origin' })
     );
+  });
+
+  it('sends manual rescan options only when provided and posts cancel-only scan controls', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: vi.fn().mockResolvedValue({ ok: true, lastScan: null, archiveCatalog: null })
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await triggerManualScan();
+    await triggerManualScan({ repairDerivatives: false });
+    await triggerManualScan({ repairDerivatives: true, confirmMissingDigest: 'a'.repeat(64) });
+    await controlScanOperation('a5a784a8-63e4-44a7-9647-233ed410c317', 'cancel');
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/admin/rescan');
+    expect(fetchMock.mock.calls[0]?.[1].body).toBeUndefined();
+
+    expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/admin/rescan');
+    expect(JSON.parse(fetchMock.mock.calls[1]?.[1].body)).toEqual({ repairDerivatives: false });
+
+    expect(fetchMock.mock.calls[2]?.[0]).toBe('/api/admin/rescan');
+    expect(JSON.parse(fetchMock.mock.calls[2]?.[1].body)).toEqual({
+      repairDerivatives: true,
+      confirmMissingDigest: 'a'.repeat(64)
+    });
+
+    expect(fetchMock.mock.calls[3]?.[0]).toBe('/api/admin/scan-operations/a5a784a8-63e4-44a7-9647-233ed410c317/cancel');
+    expect(fetchMock.mock.calls[3]?.[1].method).toBe('POST');
+    expect(fetchMock.mock.calls[3]?.[1].headers.get('x-foldergram-intent')).toBe('1');
   });
 });

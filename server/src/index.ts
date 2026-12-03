@@ -21,8 +21,9 @@ import { createServer } from "node:http";
 import { appConfig } from "./config/env.js";
 import { createApp } from "./app.js";
 import { databaseManager } from "./db/database.js";
+import { isStoragePersistentWritable } from "./db/database-open-guard.js";
 import { armRecentValidationStampHandoff } from "./db/migration.js";
-import { collectionRepository } from "./db/repositories.js";
+import { collectionRepository, scanRunRepository } from "./db/repositories.js";
 import { registerLocalAdmissionWebDrainHook } from "./routes/local-admission-web-routes.js";
 import { log } from "./services/log-service.js";
 import { localIngestService } from "./services/local-ingest-service.js";
@@ -38,6 +39,7 @@ import {
   shutdownCoordinator
 } from "./services/shutdown-coordinator.js";
 import { watcherService } from "./services/watcher-service.js";
+import { storageService } from "./services/storage-service.js";
 import { startResourceCatalogUpdater, stopResourceCatalogUpdater } from "./services/resource-catalog-updater.js";
 import { startAutomaticRecoveryPoints, stopAutomaticRecoveryPoints } from "./services/application-recovery-service.js";
 
@@ -87,6 +89,16 @@ async function bootstrap(): Promise<void> {
     // and is exposed through admin stats and diagnostics.
     log.error("Permanent deletion recovery failed; server startup will continue", error);
   }
+  try {
+    if (isStoragePersistentWritable(storageService)) {
+      const recoveredScanRuns = scanRunRepository.recoverInterrupted();
+      if (recoveredScanRuns > 0) {
+        log.info(`Recovered ${recoveredScanRuns} interrupted scan run(s) from previous server session`);
+      }
+    }
+  } catch (error) {
+    log.error("Interrupted scan run recovery failed; server startup will continue", error);
+  }
   const app = createApp();
   const server = createServer(app);
   const portVariableName = appConfig.nodeEnv === "production" ? "SERVER_PORT" : "DEV_SERVER_PORT";
@@ -106,7 +118,21 @@ async function bootstrap(): Promise<void> {
   shutdownCoordinator.setDatabaseCloseHook(() => {
     databaseManager.close();
   });
-  shutdownCoordinator.registerDrainHook("watcher", () => watcherService.stop(), {
+  shutdownCoordinator.signal.addEventListener(
+    "abort",
+    () => {
+      scannerService.stopActiveOperationForShutdown();
+    },
+    { once: true }
+  );
+  shutdownCoordinator.registerDrainHook(
+    "scanner-cancel",
+    () => {
+      scannerService.stopActiveOperationForShutdown();
+    },
+    { priority: SHUTDOWN_HOOK_PRIORITY.STOP_TRIGGERS }
+  );
+  shutdownCoordinator.registerDrainHook("watcher", () => watcherService.stop({ waitForIdle: false }), {
     priority: SHUTDOWN_HOOK_PRIORITY.STOP_TRIGGERS
   });
   shutdownCoordinator.registerDrainHook("automatic-recovery-points", () => stopAutomaticRecoveryPoints(), {
@@ -114,6 +140,9 @@ async function bootstrap(): Promise<void> {
   });
   shutdownCoordinator.registerDrainHook("resource-catalog-updater", () => stopResourceCatalogUpdater(), {
     priority: SHUTDOWN_HOOK_PRIORITY.STOP_TRIGGERS
+  });
+  shutdownCoordinator.registerDrainHook("watcher-batch", () => watcherService.waitForIdle(), {
+    priority: SHUTDOWN_HOOK_PRIORITY.DRAIN_WORK
   });
   shutdownCoordinator.registerDrainHook(
     "local-ingest-startup",
@@ -236,7 +265,7 @@ async function bootstrap(): Promise<void> {
       return;
     }
 
-    if (startupAction === "idle" && appConfig.isDevelopment) {
+    if (startupAction === "idle" && appConfig.isDevelopment && appConfig.galleryWatchEnabled) {
       log.info(
         "Gallery watcher idle until a user-triggered scan or rebuild starts it",
       );

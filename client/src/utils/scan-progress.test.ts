@@ -2,11 +2,14 @@ import { describe, expect, it } from 'vitest';
 
 import type { ScanProgress } from '../types/api';
 import {
+  getActiveScanStateLabel,
   getInitialScanStats,
   getScanActionLine,
   getScanBarState,
   getScanMetricLine,
-  getScanSummary
+  getScanResultLabel,
+  getScanSummary,
+  getScanTitle
 } from './scan-progress';
 
 function createScanProgress(overrides: Partial<ScanProgress> = {}): ScanProgress {
@@ -70,5 +73,35 @@ describe('scan progress helpers', () => {
       { label: 'Files repaired', value: '2' },
       { label: 'Missing files', value: '1' }
     ]);
+  });
+
+  it('keeps migration and derivatives progress bars indeterminate when totals are zero', () => {
+    expect(getScanBarState(createScanProgress({ phase: 'migration', migrationTotalRows: 0 }))).toEqual({
+      indeterminate: true,
+      percent: 0
+    });
+    expect(getScanBarState(createScanProgress({ phase: 'derivatives', queuedDerivativeJobs: 0 }))).toEqual({
+      indeterminate: true,
+      percent: 0
+    });
+    expect(getScanBarState(createScanProgress({ phase: 'derivatives', queuedDerivativeJobs: 4, processedDerivativeJobs: 2 }))).toEqual({
+      indeterminate: false,
+      percent: 50
+    });
+  });
+
+  it('formats scan titles, active queued/cancelling labels, and terminal result labels', () => {
+    expect(getScanTitle(createScanProgress({ scanReason: 'manual' }))).toBe('Scanning library');
+    expect(getScanTitle(createScanProgress({ scanReason: 'rebuild' }))).toBe('Rebuilding library');
+    expect(getScanTitle(createScanProgress({ scanReason: 'rebuild-thumbnails' }))).toBe('Regenerating thumbnails');
+
+    expect(getActiveScanStateLabel(createScanProgress({ operation: { state: 'queued', controls: [] } }))).toBe('Scan queued');
+    expect(getActiveScanStateLabel(createScanProgress({ operation: { state: 'cancelling', controls: [] } }))).toBe('Cancelling scan…');
+    expect(getActiveScanStateLabel(createScanProgress({ operation: { state: 'running', controls: ['cancel'] } }))).toBeNull();
+
+    expect(getScanResultLabel({ status: 'completed' })).toBe('Scan completed.');
+    expect(getScanResultLabel({ status: 'completed_with_errors' })).toBe('Scan completed with errors.');
+    expect(getScanResultLabel({ status: 'cancelled' })).toBe('Scan cancelled. Completed work has been kept.');
+    expect(getScanResultLabel({ status: 'failed' })).toBe('Scan could not finish.');
   });
 });

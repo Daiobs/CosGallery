@@ -2800,6 +2800,9 @@ export const galleryService = {
       ...scanProgress,
       currentFolder: null,
       currentFile: null,
+      ...(scanProgress.operation
+        ? { operation: { state: scanProgress.operation.state, controls: [] as const } }
+        : {}),
       lastCompletedScan: toViewerSafeScanSummary(lastCompletedScan)
     };
   },

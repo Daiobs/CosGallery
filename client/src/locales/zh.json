@@ -434,17 +434,17 @@
     "library": {
       "legacyMigration": {
         "title": "旧版派生资源迁移待处理",
-        "messageOne": "{count} 条已索引媒体记录仍在使用旧的镜像缩略图和预览路径。运行“扫描图库”即可将其迁移到资源键存储。",
-        "messageOther": "{count} 条已索引媒体记录仍在使用旧的镜像缩略图和预览路径。运行“扫描图库”即可将它们迁移到资源键存储。"
+        "messageOne": "{count} 条已索引媒体记录仍在使用旧的镜像缩略图和预览路径。运行扫描即可将其迁移到资源键存储。",
+        "messageOther": "{count} 条已索引媒体记录仍在使用旧的镜像缩略图和预览路径。运行扫描即可将它们迁移到资源键存储。"
       },
       "carouselReconciliation": {
         "title": "轮播文件夹更新待处理",
-        "scanDescription": "已保存的轮播文件夹模式尚未应用到索引。请运行“扫描图库”以更新文件夹和帖子。",
+        "scanDescription": "已保存的轮播文件夹模式尚未应用到索引。请运行扫描以更新文件夹和帖子。",
         "rebuildDescription": "已保存的轮播文件夹模式尚未应用到索引。请使用下方的“重建图库索引”，将其应用到当前图库位置。"
       },
       "scanCard": {
         "title": "扫描图库",
-        "description": "扫描媒体后会自动核对图库账本，根据平台作品与本地收录差集生成全部缺失任务，并通知 Costuan 插件刷新任务。"
+        "description": "扫描新增、更新和删除的媒体。选择修复派生文件还会检查未更改媒体对应的已生成文件。"
       },
       "statusLabel": {
         "storageUnavailable": "存储不可用",
@@ -454,16 +454,19 @@
       },
       "scanButton": {
         "active": "正在扫描图库...",
-        "idle": "运行图库扫描"
+        "changes": "扫描更改",
+        "repair": "扫描并修复派生文件"
       },
       "scanActionNote": {
         "loading": "正在加载当前图库状态...",
         "rebuildRequired": "由于图库位置已更改，请先重建图库索引。",
-        "otherTaskActive": "当前还有其他图库任务正在运行。实时进度会显示在置顶状态栏中。",
-        "progress": "实时进度会显示在置顶状态栏中。",
-        "legacyMigration": "运行“扫描图库”可将旧的镜像缩略图和预览图迁移到资源键存储布局。",
-        "carouselReconciliation": "运行“扫描图库”，将已保存的轮播文件夹模式应用到已索引的文件夹和帖子。",
-        "idle": "依次扫描媒体、只读核对本地账本并幂等刷新缺失任务；不会自动开始网盘暂存。"
+        "otherTaskActive": "当前还有其他图库任务正在运行。实时进度显示在扫描图库卡片中。",
+        "progress": "实时进度显示在扫描图库卡片中。",
+        "progressChanges": "正在扫描图库更改。实时进度显示在扫描图库卡片中。",
+        "progressRepair": "正在扫描更改并修复派生文件。实时进度显示在扫描图库卡片中。",
+        "legacyMigration": "运行扫描可将旧的镜像缩略图和预览图迁移到资源键存储布局。",
+        "carouselReconciliation": "运行扫描，将已保存的轮播文件夹模式应用到已索引的文件夹和帖子。",
+        "idle": "两种操作都会发现图库更改、只读核对本地账本并幂等刷新缺失任务。修复还会检查未更改媒体对应的已生成文件。"
       },
       "thumbnailCard": {
         "title": "重新生成缩略图",
@@ -476,10 +479,10 @@
       "thumbnailActionNote": {
         "loading": "正在加载当前图库状态...",
         "rebuildRequired": "在为新的图库位置重建索引之前，此操作不可用。",
-        "progress": "实时进度会显示在置顶状态栏中。",
+        "progress": "实时进度显示在扫描图库卡片中。",
         "rebuildActive": "请先等待完整重建完成。",
         "scanActive": "请先等待当前扫描完成。",
-        "legacyMigration": "此操作会保留当前缩略图路径，不会迁移旧的镜像衍生资源。请改为运行“扫描图库”以将其迁移到资源键存储。",
+        "legacyMigration": "此操作会保留当前缩略图路径，不会迁移旧的镜像衍生资源。请改为运行扫描以将其迁移到资源键存储。",
         "idle": "需要更快的纯缩略图刷新时可使用此操作。"
       },
       "dangerZone": {
@@ -496,7 +499,7 @@
       },
       "rebuildActionNote": {
         "loading": "正在加载当前图库状态...",
-        "progress": "实时进度会显示在置顶状态栏中。",
+        "progress": "实时进度显示在扫描图库卡片中。",
         "thumbnailActive": "请先等待缩略图重新生成完成。",
         "scanActive": "请先等待当前扫描完成。",
         "rebuildRequired": "由于图库位置已更改，建议执行此操作。",
@@ -1636,5 +1639,36 @@
     "play": "点击播放",
     "autoplayBlocked": "浏览器阻止了自动播放，请点击播放。",
     "useCompatiblePreview": "使用兼容预览（可能需要转换）"
+  },
+  "scanActivity": {
+    "state": {
+      "queued": "扫描已排队",
+      "cancelling": "正在取消扫描…"
+    },
+    "controls": {
+      "cancel": "取消扫描",
+      "keepsWork": "已完成的工作会保留。",
+      "error": "扫描状态已更改，或无法发送请求。请检查当前状态并重试。",
+      "unavailable": "此阶段无法取消。"
+    },
+    "title": "图库活动",
+    "showDetails": "显示图库活动",
+    "runningDetails": "图库正在扫描。查看详情",
+    "attentionDetails": "图库扫描需要处理。查看详情",
+    "unavailableDetails": "无法获取扫描状态。查看详情",
+    "unavailable": "状态不可用",
+    "openSettings": "打开设置",
+    "openLibrary": "打开图库",
+    "openIssue": "在状态页查看扫描结果",
+    "openStatus": "在状态页查看上次扫描",
+    "acknowledge": "确认已查看",
+    "acknowledgeResults": "确认已查看 {count} 个结果",
+    "earlierIssue": "较早的扫描需要处理",
+    "similarResults": "{count} 次扫描报告了此问题。",
+    "details": "详情",
+    "completed": "扫描完成。",
+    "completedWithErrors": "扫描完成，但有错误。",
+    "failed": "未能完成扫描。",
+    "cancelled": "扫描已取消，已完成的工作已保留。"
   }
 }

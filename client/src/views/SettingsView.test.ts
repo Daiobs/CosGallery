@@ -18,8 +18,14 @@ import { readSidebarInteraction, SIDEBAR_CLICK_EXPANDED_KEY, SIDEBAR_INTERACTION
 
 
 vi.mock('vue-router', () => ({
+  RouterLink: {
+    props: ['to'],
+    template: '<a><slot /></a>'
+  },
   useRoute: () => ({
-    query: {}
+    query: {},
+    hash: '',
+    fullPath: '/settings'
   })
 }));
 
@@ -693,7 +699,7 @@ describe('SettingsView', () => {
 
     expect(wrapper.text()).toContain('Legacy derivative migration pending');
     expect(wrapper.text()).toContain('24 indexed media records still use the old mirrored thumbnail and preview paths.');
-    expect(wrapper.text()).toContain('Run Scan Library to move legacy mirrored thumbnails and previews into the asset-key storage layout.');
+    expect(wrapper.text()).toContain('Run a scan to move legacy mirrored thumbnails and previews into the asset-key storage layout.');
     expect(wrapper.text()).toContain('This keeps the current thumbnail paths and does not migrate legacy mirrored derivatives.');
   });
 
@@ -712,10 +718,10 @@ describe('SettingsView', () => {
 
     expect(wrapper.text()).toContain('Carousel folder update pending');
     expect(wrapper.text()).toContain(
-      'The saved Carousel folder mode has not been applied to the index. Run Scan Library to update folders and posts.'
+      'The saved Carousel folder mode has not been applied to the index. Run a scan to update folders and posts.'
     );
     expect(wrapper.text()).toContain(
-      'Run Scan Library to apply the saved Carousel folder mode to indexed folders and posts.'
+      'Run a scan to apply the saved Carousel folder mode to indexed folders and posts.'
     );
     expect(wrapper.text()).not.toContain('settings.library.carouselReconciliation');
     expect(wrapper.text()).not.toContain('settings.library.scanActionNote.carouselReconciliation');
@@ -1142,8 +1148,8 @@ describe('SettingsView', () => {
     await flushPromises();
 
     expect(wrapper.text()).toContain('Carousel folder update pending');
-    expect(wrapper.text()).toContain('Run Scan Library to update folders and posts.');
-    const scanButton = wrapper.findAll('button').find((button) => button.text() === 'Run Scan Library');
+    expect(wrapper.text()).toContain('Run a scan to update folders and posts.');
+    const scanButton = wrapper.findAll('button').find((button) => button.text() === 'Scan for changes');
     expect(scanButton?.attributes('disabled')).toBeUndefined();
 
     await openGeneralSettingsSidebarTab(wrapper);
@@ -1171,7 +1177,7 @@ describe('SettingsView', () => {
     await flushPromises();
 
     expect(wrapper.text()).toContain('Rebuild Library Index below to apply it to the current gallery location.');
-    const scanButton = wrapper.findAll('button').find((button) => button.text() === 'Run Scan Library');
+    const scanButton = wrapper.findAll('button').find((button) => button.text() === 'Scan for changes');
     const rebuildButton = wrapper.findAll('button').find((button) => button.text() === 'Rebuild Library Index');
     expect(scanButton?.attributes('disabled')).toBeDefined();
     expect(rebuildButton?.attributes('disabled')).toBeUndefined();
@@ -1457,7 +1463,7 @@ describe('SettingsView', () => {
       const wrapper = mountSettingsView();
       await flushPromises();
 
-      const scanButton = wrapper.findAll('button').find((button) => button.text() === 'Run Scan Library');
+      const scanButton = wrapper.findAll('button').find((button) => button.text() === 'Scan for changes');
       expect(scanButton).toBeDefined();
       await scanButton!.trigger('click');
       await flushPromises();
@@ -1563,7 +1569,7 @@ describe('SettingsView', () => {
       const wrapper = mountSettingsView();
       await flushPromises();
 
-      const scanButton = wrapper.findAll('button').find((button) => button.text() === 'Run Scan Library');
+      const scanButton = wrapper.findAll('button').find((button) => button.text() === 'Scan for changes');
       await scanButton!.trigger('click');
       await flushPromises();
 
@@ -1576,8 +1582,8 @@ describe('SettingsView', () => {
       await flushPromises();
 
       expect(scanSpy).toHaveBeenCalledTimes(2);
-      expect(scanSpy).toHaveBeenNthCalledWith(1);
-      expect(scanSpy).toHaveBeenNthCalledWith(2, { confirmMissingDigest: digest });
+      expect(scanSpy).toHaveBeenNthCalledWith(1, { repairDerivatives: false });
+      expect(scanSpy).toHaveBeenNthCalledWith(2, { repairDerivatives: false, confirmMissingDigest: digest });
       expect(wrapper.find('[data-test="scan-safety-gate-notice"]').exists()).toBe(false);
       wrapper.unmount();
     });
@@ -1637,10 +1643,12 @@ describe('SettingsView', () => {
       const wrapper = mountSettingsView();
       await flushPromises();
 
-      const scanBtn = wrapper.findAll('button').find((b) => b.text() === 'Run Scan Library')!;
+      const scanBtn = wrapper.findAll('button').find((b) => b.text() === 'Scan for changes')!;
+      const repairBtn = wrapper.findAll('button').find((b) => b.text() === 'Scan and repair derivatives')!;
       const thumbBtn = wrapper.findAll('button').find((b) => b.text() === 'Regenerate Thumbnails')!;
       const rebuildBtn = wrapper.findAll('button').find((b) => b.text() === 'Rebuild Library Index')!;
       expect(scanBtn.attributes('disabled')).toBeDefined();
+      expect(repairBtn.attributes('disabled')).toBeDefined();
       expect(thumbBtn.attributes('disabled')).toBeDefined();
       expect(rebuildBtn.attributes('disabled')).toBeDefined();
 
@@ -1738,7 +1746,7 @@ describe('SettingsView', () => {
       const wrapper = mountSettingsView();
       await flushPromises();
 
-      const scanButton = wrapper.findAll('button').find((button) => button.text() === 'Run Scan Library')!;
+      const scanButton = wrapper.findAll('button').find((button) => button.text() === 'Scan for changes')!;
       await scanButton.trigger('click');
       await flushPromises();
 
@@ -1747,7 +1755,7 @@ describe('SettingsView', () => {
       wrapper.getComponent({ name: 'ConfirmDialog' }).vm.$emit('confirm');
       await flushPromises();
 
-      expect(scanSpy).toHaveBeenNthCalledWith(2, { confirmMissingDigest: digest1 });
+      expect(scanSpy).toHaveBeenNthCalledWith(2, { repairDerivatives: false, confirmMissingDigest: digest1 });
       expect(wrapper.get('[data-test="scan-safety-gate-notice"]').text()).toContain('CONFIRMATION');
 
       // Confirm again -> submits refreshed digest2 and succeeds!
@@ -1755,7 +1763,7 @@ describe('SettingsView', () => {
       wrapper.getComponent({ name: 'ConfirmDialog' }).vm.$emit('confirm');
       await flushPromises();
 
-      expect(scanSpy).toHaveBeenNthCalledWith(3, { confirmMissingDigest: digest2 });
+      expect(scanSpy).toHaveBeenNthCalledWith(3, { repairDerivatives: false, confirmMissingDigest: digest2 });
       expect(wrapper.find('[data-test="scan-safety-gate-notice"]').exists()).toBe(false);
 
       // Expired digest is blocked client-side before re-triggering a full scan.
@@ -1805,7 +1813,7 @@ describe('SettingsView', () => {
       await flushPromises();
 
       // Trigger a manual scan while initial mount health check #1 is still in flight -> starts health check #2.
-      const scanButton = wrapper.findAll('button').find((button) => button.text() === 'Run Scan Library')!;
+      const scanButton = wrapper.findAll('button').find((button) => button.text() === 'Scan for changes')!;
       await scanButton.trigger('click');
       await flushPromises();
 
@@ -1860,13 +1868,12 @@ describe('SettingsView', () => {
       wrapper.unmount();
     });
 
-    it('polls lightweight /api/admin/scan-progress in warmScanStatus instead of firing /api/admin/stats', async () => {
+    it('polls lightweight /api/admin/scan-progress via scanStatusPending instead of firing /api/admin/stats', async () => {
       vi.useFakeTimers();
       const appStore = useAppStore();
       appStore.$patch({ stats: createAppStatus() });
       const fetchAdminStatsSpy = vi.spyOn(galleryApi, 'fetchAdminStats').mockResolvedValue(createAppStats());
       const fetchStatusSpy = vi.spyOn(galleryApi, 'fetchStats').mockResolvedValue(createAppStatus());
-      const startPollingSpy = vi.spyOn(appStore, 'startStatsPolling').mockImplementation(() => {});
       vi.spyOn(galleryApi, 'fetchPlacesStatus').mockResolvedValue(createPlacesStatus());
       vi.spyOn(useFoldersStore(), 'fetchFolders').mockResolvedValue();
       vi.spyOn(useFeedStore(), 'loadInitial').mockResolvedValue();
@@ -1881,7 +1888,8 @@ describe('SettingsView', () => {
       const scanProgressSpy = vi
         .spyOn(galleryApi, 'fetchAdminScanProgress')
         .mockResolvedValueOnce(idleProgress)
-        .mockResolvedValueOnce(activeProgress);
+        .mockResolvedValueOnce(activeProgress)
+        .mockResolvedValue(idleProgress);
 
       let resolveScan!: (value: { ok: boolean; lastScan: null; archiveCatalog: null }) => void;
       vi.spyOn(galleryApi, 'triggerManualScan').mockReturnValue(
@@ -1895,40 +1903,122 @@ describe('SettingsView', () => {
         await flushPromises();
         expect(fetchAdminStatsSpy).toHaveBeenCalledTimes(1);
 
-        const scanButton = wrapper.findAll('button').find((button) => button.text() === 'Run Scan Library')!;
+        const scanButton = wrapper.findAll('button').find((button) => button.text() === 'Scan for changes')!;
         await scanButton.trigger('click');
         await flushPromises();
 
-        // First warm poll at 150ms -> scan not yet active; MUST use scan-progress, NOT /api/admin/stats.
-        await vi.advanceTimersByTimeAsync(150);
-        await flushPromises();
+        // scanStatusPending() fires an immediate lightweight scan-progress poll (NOT /api/admin/stats).
         expect(scanProgressSpy).toHaveBeenCalledTimes(1);
         expect(fetchAdminStatsSpy).toHaveBeenCalledTimes(1);
 
-        // Second warm poll at +250ms -> scan is now active; hands off to appStore.startStatsPolling() and stops warming.
-        await vi.advanceTimersByTimeAsync(250);
+        // Next active poll at 1000ms picks up active scanning state in appStore without firing /api/admin/stats.
+        await vi.advanceTimersByTimeAsync(1000);
         await flushPromises();
         expect(scanProgressSpy).toHaveBeenCalledTimes(2);
         expect(appStore.stats?.scan.isScanning).toBe(true);
-        expect(startPollingSpy).toHaveBeenCalledTimes(1);
         expect(fetchAdminStatsSpy).toHaveBeenCalledTimes(1);
 
-        // Further time elapsing must NOT fire additional warm polls or /api/admin/stats calls.
-        await vi.advanceTimersByTimeAsync(2000);
-        await flushPromises();
-        expect(scanProgressSpy).toHaveBeenCalledTimes(2);
-        expect(fetchAdminStatsSpy).toHaveBeenCalledTimes(1);
-
-        // Finishing the scan refreshes /api/admin/stats exactly once (plus lightweight /api/status).
+        // Finishing the scan refreshes /api/admin/stats once and lightweight /api/status (never firing /api/admin/stats during polling).
         resolveScan({ ok: true, lastScan: null, archiveCatalog: null });
         await flushPromises();
         expect(fetchAdminStatsSpy).toHaveBeenCalledTimes(2);
-        expect(fetchStatusSpy).toHaveBeenCalledTimes(1);
+        expect(fetchStatusSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
       } finally {
+        appStore.stopStatsPolling();
         wrapper.unmount();
         vi.clearAllTimers();
         vi.useRealTimers();
       }
+    });
+
+    it('supports dual scan modes, preserves repair mode through safety-gate confirmation, and suppresses catalog notice on cancel', async () => {
+      const appStore = useAppStore();
+      appStore.$patch({ stats: createAppStatus() });
+      vi.spyOn(appStore, 'fetchStats').mockResolvedValue();
+      vi.spyOn(appStore, 'refreshScanProgress').mockResolvedValue();
+      vi.spyOn(galleryApi, 'fetchPlacesStatus').mockResolvedValue(createPlacesStatus());
+      vi.spyOn(galleryApi, 'fetchAdminStats').mockResolvedValue(createAppStats());
+      vi.spyOn(useFoldersStore(), 'fetchFolders').mockResolvedValue();
+      vi.spyOn(useFeedStore(), 'loadInitial').mockResolvedValue();
+      const postMessageSpy = vi.spyOn(window, 'postMessage');
+
+      const digest = 'c'.repeat(64);
+      const guard: ScanSafetyGuardReport = {
+        blocked: true,
+        code: 'SINGLE_CREATOR_WIPED',
+        rule: 'R4',
+        message: 'Creator vanished.',
+        identityState: 'verified',
+        canConfirm: true,
+        missingDigest: digest,
+        missingDigestExpiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+        partialWriteWithoutAbsenceCommit: false,
+        metrics: {
+          indexedActiveCreators: 3,
+          discoveredActiveCreators: 2,
+          unexplainedMissingCreators: 1,
+          indexedActiveWorks: 6,
+          unexplainedMissingWorks: 2,
+          wipedCreators: ['CreatorA'],
+          ioErrorCount: 0
+        }
+      };
+
+      const cancelledRun = {
+        id: 41,
+        started_at: '2026-12-03T09:00:00.000Z',
+        finished_at: '2026-12-03T09:00:05.000Z',
+        status: 'cancelled' as const,
+        scanned_files: 4,
+        new_files: 0,
+        updated_files: 0,
+        removed_files: 0,
+        error_text: null,
+        warning_count: 0,
+        warning_text: null
+      };
+
+      const scanSpy = vi
+        .spyOn(galleryApi, 'triggerManualScan')
+        .mockRejectedValueOnce(
+          new RequestError(guard.message, 409, {
+            ok: false,
+            code: guard.code,
+            message: guard.message,
+            safetyGuard: guard
+          })
+        )
+        .mockResolvedValueOnce({
+          ok: true,
+          cancelled: true,
+          lastScan: cancelledRun,
+          archiveCatalog: null
+        });
+
+      const wrapper = mountSettingsView();
+      await flushPromises();
+
+      // Click "Scan and repair derivatives" -> triggers repairDerivatives: true.
+      await wrapper.get('[data-test="scan-repair-button"]').trigger('click');
+      await flushPromises();
+      expect(scanSpy).toHaveBeenNthCalledWith(1, { repairDerivatives: true });
+
+      // Confirm safety gate -> MUST preserve repairDerivatives: true!
+      await wrapper.get('[data-test="safety-gate-confirm-button"]').trigger('click');
+      wrapper.getComponent({ name: 'ConfirmDialog' }).vm.$emit('confirm');
+      await flushPromises();
+      expect(scanSpy).toHaveBeenNthCalledWith(2, {
+        repairDerivatives: true,
+        confirmMissingDigest: digest
+      });
+
+      // Cancelled response shows completion status inline and does NOT emit archive-tasks-updated.
+      expect(wrapper.text()).toContain('Scan cancelled. Completed work has been kept.');
+      expect(postMessageSpy).not.toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'cosgallery:archive-tasks-updated' }),
+        expect.anything()
+      );
+      wrapper.unmount();
     });
   });
 

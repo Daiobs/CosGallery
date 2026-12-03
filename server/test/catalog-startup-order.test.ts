@@ -20,9 +20,17 @@ vi.mock('../src/config/env.js', () => ({ appConfig: {
   backupAutomatic: { enabled: false, intervalHours: 24, retainDaily: 7, retainWeekly: 4 },
 } }));
 vi.mock('../src/app.js', () => ({ createApp: vi.fn(() => ({})) }));
-vi.mock('../src/db/repositories.js', () => ({ collectionRepository: {
-  ensureDefaultCollection: vi.fn(), repairDefaultMemberships: vi.fn(() => 0),
-} }));
+vi.mock('../src/db/repositories.js', () => ({
+  collectionRepository: {
+    ensureDefaultCollection: vi.fn(), repairDefaultMemberships: vi.fn(() => 0),
+  },
+  scanRunRepository: {
+    recoverInterrupted: vi.fn(() => 0),
+  },
+}));
+vi.mock('../src/services/storage-service.js', () => ({
+  storageService: { isPersistentDatabaseWritable: vi.fn(() => true) },
+}));
 vi.mock('../src/services/log-service.js', () => ({ log: {
   info: deps.info, error: deps.error, table: vi.fn(),
 } }));
@@ -36,8 +44,10 @@ vi.mock('../src/services/local-ingest-startup.js', () => ({ runLocalIngestStartu
 vi.mock('../src/services/permanent-deletion-service.js', () => ({
   permanentDeletionService: { recoverPendingDeletions: deps.recoverDeletion },
 }));
-vi.mock('../src/services/scanner-service.js', () => ({ scannerService: { handleStartup: deps.handleStartup } }));
-vi.mock('../src/services/watcher-service.js', () => ({ watcherService: { stop: vi.fn() } }));
+vi.mock('../src/services/scanner-service.js', () => ({
+  scannerService: { handleStartup: deps.handleStartup, stopActiveOperationForShutdown: vi.fn() },
+}));
+vi.mock('../src/services/watcher-service.js', () => ({ watcherService: { stop: vi.fn(), waitForIdle: vi.fn() } }));
 vi.mock('../src/services/resource-catalog-updater.js', () => ({
   startResourceCatalogUpdater: deps.startWorker, stopResourceCatalogUpdater: vi.fn(),
 }));

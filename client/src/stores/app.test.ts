@@ -8,12 +8,14 @@ import { useAuthStore } from './auth';
 
 const {
   acknowledgeScanIssuesMock,
+  controlScanOperationMock,
   fetchAdminScanProgressMock,
   fetchAdminStatsMock,
   fetchScanProgressMock,
   fetchStatusMock
 } = vi.hoisted(() => ({
   acknowledgeScanIssuesMock: vi.fn(),
+  controlScanOperationMock: vi.fn(),
   fetchAdminScanProgressMock: vi.fn(),
   fetchAdminStatsMock: vi.fn(),
   fetchScanProgressMock: vi.fn(),
@@ -22,6 +24,7 @@ const {
 
 vi.mock('../api/gallery', () => ({
   acknowledgeScanIssues: acknowledgeScanIssuesMock,
+  controlScanOperation: controlScanOperationMock,
   fetchAdminScanProgress: fetchAdminScanProgressMock,
   fetchAdminStats: fetchAdminStatsMock,
   fetchScanProgress: fetchScanProgressMock,
@@ -154,6 +157,7 @@ describe('useAppStore locale preferences', () => {
     delete document.documentElement.dataset.accent;
     i18n.global.locale.value = DEFAULT_LOCALE;
     acknowledgeScanIssuesMock.mockReset().mockResolvedValue({ ok: true, recentIssues: [] });
+    controlScanOperationMock.mockReset();
     fetchAdminScanProgressMock.mockReset();
     fetchAdminStatsMock.mockReset();
     fetchScanProgressMock.mockReset();
@@ -530,6 +534,134 @@ describe('useAppStore locale preferences', () => {
       expect(store.acknowledgedScanResults).toEqual([]);
       expect(store.scanAcknowledgementPending).toBe(false);
       expect(store.scanAcknowledgementError).toBe(false);
+      expect(store.scanStatusUnavailable).toBe(false);
+      expect(store.scanControlPending).toBe(false);
+      expect(store.scanControlError).toBe(false);
+      expect(store.scanCompletion).toBeNull();
+    });
+  });
+
+  describe('scan activity lifecycle and cancel-only control', () => {
+    const completedRun: ScanRunSummary = {
+      id: 30,
+      started_at: '2026-12-03T08:00:00.000Z',
+      finished_at: '2026-12-03T08:01:00.000Z',
+      status: 'completed',
+      scanned_files: 12,
+      new_files: 2,
+      updated_files: 0,
+      removed_files: 0,
+      error_text: null,
+      warning_count: 0,
+      warning_text: null
+    };
+
+    it('sends cancel control and surfaces scanControlError when control fails', async () => {
+      const store = useAppStore();
+      const status = createAppStatus();
+      status.scan = {
+        ...status.scan,
+        isScanning: true,
+        scanReason: 'manual',
+        phase: 'derivatives',
+        queuedDerivativeJobs: 4,
+        processedDerivativeJobs: 1,
+        operation: {
+          id: 'a5a784a8-63e4-44a7-9647-233ed410c317',
+          state: 'running',
+          controls: ['cancel']
+        }
+      };
+      store.stats = status;
+
+      controlScanOperationMock.mockResolvedValueOnce({
+        ok: true,
+        operation: {
+          id: 'a5a784a8-63e4-44a7-9647-233ed410c317',
+          state: 'cancelling',
+          controls: []
+        }
+      });
+      fetchAdminScanProgressMock.mockResolvedValueOnce({
+        ...status.scan,
+        operation: {
+          id: 'a5a784a8-63e4-44a7-9647-233ed410c317',
+          state: 'cancelling',
+          controls: []
+        }
+      });
+
+      await store.sendScanControl('cancel');
+      expect(controlScanOperationMock).toHaveBeenCalledWith('a5a784a8-63e4-44a7-9647-233ed410c317', 'cancel');
+      expect(store.scanControlPending).toBe(false);
+      expect(store.scanControlError).toBe(false);
+      expect(store.stats.scan.operation?.state).toBe('cancelling');
+
+      // Failed control sets scanControlError and refreshes progress.
+      store.stats.scan.operation = {
+        id: 'a5a784a8-63e4-44a7-9647-233ed410c317',
+        state: 'running',
+        controls: ['cancel']
+      };
+      controlScanOperationMock.mockRejectedValueOnce(new Error('Conflict'));
+      fetchAdminScanProgressMock.mockResolvedValueOnce(status.scan);
+      await store.sendScanControl('cancel');
+      expect(store.scanControlError).toBe(true);
+    });
+
+    it('preserves last known stats.scan and flags scanStatusUnavailable on transient progress failures', async () => {
+      const store = useAppStore();
+      const status = createAppStatus();
+      status.scan = {
+        ...status.scan,
+        isScanning: true,
+        scanReason: 'manual',
+        phase: 'derivatives',
+        queuedDerivativeJobs: 4,
+        processedDerivativeJobs: 2
+      };
+      store.stats = status;
+
+      fetchAdminScanProgressMock
+        .mockRejectedValueOnce(new Error('503 unavailable'))
+        .mockRejectedValueOnce(new Error('503 unavailable'));
+      await store.refreshScanProgress();
+      expect(store.scanStatusUnavailable).toBe(false);
+
+      await store.refreshScanProgress();
+      expect(store.scanStatusUnavailable).toBe(true);
+      expect(store.stats?.scan.isScanning).toBe(true);
+      expect(store.stats?.scan.processedDerivativeJobs).toBe(2);
+
+      fetchAdminScanProgressMock.mockResolvedValueOnce({
+        ...status.scan,
+        processedDerivativeJobs: 3
+      });
+      await store.refreshScanProgress();
+
+      expect(store.scanStatusUnavailable).toBe(false);
+      expect(store.stats?.scan.processedDerivativeJobs).toBe(3);
+    });
+
+    it('tracks in-place and deferred scan completion and discards superseded completions', () => {
+      const store = useAppStore();
+      store.stats = createAppStatus();
+
+      store.showScanCompletion(completedRun, '/settings');
+      expect(store.scanCompletion?.surface).toBe('/settings');
+      store.leaveScanSurface('/settings');
+      expect(store.scanCompletion).toBeNull();
+
+      // Deferred completion (user left the originating surface before completion).
+      store.showScanCompletion(completedRun, null);
+      expect(store.scanCompletion?.surface).toBeNull();
+      store.discardSupersededScanCompletion({ ...completedRun, id: completedRun.id + 1, status: 'cancelled' });
+      expect(store.scanCompletion).toBeNull();
+
+      store.showScanCompletion({ ...completedRun, id: completedRun.id + 2 }, null);
+      expect(store.scanCompletion?.surface).toBeNull();
+      store.reviewDeferredScanCompletion();
+      expect(store.scanCompletion).toBeNull();
     });
   });
 });

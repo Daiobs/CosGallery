@@ -6,6 +6,7 @@ import { getReelOriginalVersion } from '../utils/reel-source-version.js';
 import { derivativeVersion, derivativeSourceVersion } from '../utils/derivative-version.js';
 import {
   SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX,
+  SCAN_DERIVATIVE_REPAIR_PENDING_SETTING_KEY,
   SHARE_SESSION_SECRET_SETTING_KEY
 } from '../constants/app-setting-keys.js';
 import { normalizeCreatorIdentity } from '../utils/creator-identity.js';
@@ -4905,7 +4906,7 @@ export const maintenanceRepository = {
       DELETE FROM folders;
       DELETE FROM folder_scan_state;
       DELETE FROM scan_runs;
-      DELETE FROM app_settings WHERE key = '${SHARE_SESSION_SECRET_SETTING_KEY}' OR key LIKE '${SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX}%';
+      DELETE FROM app_settings WHERE key IN ('${SHARE_SESSION_SECRET_SETTING_KEY}', '${SCAN_DERIVATIVE_REPAIR_PENDING_SETTING_KEY}') OR key LIKE '${SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX}%';
       DELETE FROM sqlite_sequence WHERE name IN ('folders', 'images', 'posts', 'scan_runs');
       `);
     });
@@ -5022,6 +5023,15 @@ export const scanRunRepository = {
     return database
       .prepare('SELECT * FROM scan_runs WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1')
       .get() as ScanRunRecord | undefined;
+  },
+
+  recoverInterrupted(): number {
+    const result = database.prepare(`
+      UPDATE scan_runs
+      SET finished_at = ?, status = 'failed', error_text = 'Scan interrupted by server restart. Run a scan to continue.'
+      WHERE finished_at IS NULL AND status = 'running'
+    `).run(nowIso());
+    return Number(result.changes ?? 0);
   },
 
   recentIssues(): ScanRunRecord[] {

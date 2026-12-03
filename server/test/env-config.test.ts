@@ -32,6 +32,7 @@ describe.sequential('derivative mode env config', () => {
     delete process.env.FFMPEG_VIDEO_ENCODER;
     delete process.env.SCAN_MEDIA_ERROR_MODE;
     delete process.env.GALLERY_EXCLUDED_FOLDERS;
+    delete process.env.GALLERY_WATCH_ENABLED;
   });
 
   afterAll(async () => {
@@ -55,6 +56,7 @@ describe.sequential('derivative mode env config', () => {
     expect(appConfig.scanMediaErrorMode).toBe('skip');
     expect(appConfig.scanErrorReportDir).toBe(path.join(tempRoot, 'data', 'scan-errors'));
     expect(appConfig.galleryExcludedFolders).toEqual([]);
+    expect(appConfig.galleryWatchEnabled).toBe(false);
     expect(appConfig.ffmpegPath).toBe('ffmpeg');
     expect(appConfig.ffprobePath).toBe('ffprobe');
     expect(appConfig.ffmpegVideoEncoder).toBe('libx264');
@@ -124,6 +126,32 @@ describe.sequential('derivative mode env config', () => {
   it('rejects invalid excluded folder env rules', async () => {
     await stubBaseEnv();
     vi.stubEnv('GALLERY_EXCLUDED_FOLDERS', '../outside,*/cache');
+    vi.doMock('dotenv', () => ({
+      default: {
+        config: vi.fn()
+      }
+    }));
+
+    await expect(import('../src/config/env.js')).rejects.toThrow();
+  });
+
+  it('allows explicitly enabling the development watcher via GALLERY_WATCH_ENABLED=true', async () => {
+    await stubBaseEnv();
+    vi.stubEnv('GALLERY_WATCH_ENABLED', 'true');
+    vi.doMock('dotenv', () => ({
+      default: {
+        config: vi.fn()
+      }
+    }));
+
+    const { appConfig } = await import('../src/config/env.js') as EnvModule;
+
+    expect(appConfig.galleryWatchEnabled).toBe(true);
+  });
+
+  it('rejects invalid GALLERY_WATCH_ENABLED values', async () => {
+    await stubBaseEnv();
+    vi.stubEnv('GALLERY_WATCH_ENABLED', 'yes');
     vi.doMock('dotenv', () => ({
       default: {
         config: vi.fn()
