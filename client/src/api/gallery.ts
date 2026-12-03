@@ -3,6 +3,7 @@ import type {
   AppLocaleSetting,
   AccentColor,
   AccentColorSetting,
+  AppearanceSettings,
   AdminDiagnosticsResponse,
   AppStatus,
   AppStats,
@@ -846,6 +847,18 @@ export function updateAccentColor(accentColor: AccentColor) {
     method: 'PUT',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ accentColor })
+  });
+}
+
+export function fetchAppearance(init?: RequestInit) {
+  return requestJson<AppearanceSettings>('/api/appearance', init);
+}
+
+export function updateAppearance(appearance: AppearanceSettings) {
+  return requestJson<AppearanceSettings>('/api/admin/settings/appearance', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(appearance)
   });
 }
 

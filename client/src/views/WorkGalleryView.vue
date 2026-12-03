@@ -22,7 +22,13 @@
       <div v-if="mediaItems.length === 0" class="card work-gallery__state" role="alert">
         {{ t('workGallery.empty') }}
       </div>
-      <div v-else class="work-gallery__grid" :aria-label="t('workGallery.mediaList')">
+      <div
+        v-else
+        ref="gridElement"
+        class="work-gallery__grid"
+        :class="{ 'work-gallery__grid--justified': isJustified }"
+        :aria-label="t('workGallery.mediaList')"
+      >
         <WorkMediaCard
           v-for="(item, index) in mediaItems"
           :key="item.imageId"
@@ -31,6 +37,8 @@
           :post-id="work.id"
           :background-path="backgroundPath"
           :creator-id="canonicalId"
+          :justified="isJustified"
+          :style="isJustified ? justifiedTileStyles[index] : undefined"
         />
       </div>
     </template>
@@ -51,6 +59,7 @@ import { RouterLink, useRoute, useRouter } from 'vue-router';
 
 import { fetchCanonicalCreator, fetchCanonicalCreatorWork, fetchImage, fetchFolder } from '../api/gallery';
 import { RequestError } from '../api/http';
+import { useJustifiedAlbumGridPreference } from '../composables/useJustifiedAlbumGridPreference';
 import WorkMediaCard from '../components/WorkMediaCard.vue';
 import PostView from './PostView.vue';
 import { useAuthStore } from '../stores/auth';
@@ -58,6 +67,7 @@ import { useAppStore } from '../stores/app';
 import { useFoldersStore } from '../stores/folders';
 import { useCreatorReadingStore } from '../stores/creator-reading';
 import type { ImageDetail } from '../types/api';
+import { justifiedTiles } from '../utils/justified-grid';
 import { canonicalCreatorRoute, canonicalWorkGalleryRoute, libraryReadingQuery, orderedMediaItems, parsePositiveId, workTitle } from '../utils/work-gallery';
 
 const props = defineProps<{ slug?: string; creatorId?: string; postId: string }>();
@@ -76,6 +86,42 @@ const canonicalCreatorName = ref<string | null>(null);
 let loadToken = 0;
 let nameToken = 0;
 const mediaItems = computed(() => orderedMediaItems(work.value?.mediaItems));
+const { enabled: justifiedEnabled } = useJustifiedAlbumGridPreference();
+const gridElement = ref<HTMLElement | null>(null);
+const gridWidth = ref(0);
+const isJustified = computed(() => justifiedEnabled.value && gridWidth.value > 0);
+const justifiedTileStyles = computed(() => {
+  if (!isJustified.value) return [];
+  const target = Math.max(112, Math.min(220, gridWidth.value / 3.5));
+  return justifiedTiles(mediaItems.value, gridWidth.value, target, 4)
+    .map((tile) => ({ width: `${tile.width}px`, height: `${tile.height}px` }));
+});
+
+function measureGrid() {
+  gridWidth.value = gridElement.value?.clientWidth ?? 0;
+}
+
+watch(
+  gridElement,
+  (element, _previous, onCleanup) => {
+    if (!element) {
+      gridWidth.value = 0;
+      return;
+    }
+    measureGrid();
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(measureGrid);
+      observer.observe(element);
+    }
+    window.addEventListener('resize', measureGrid);
+    onCleanup(() => {
+      observer?.disconnect();
+      window.removeEventListener('resize', measureGrid);
+    });
+  },
+  { immediate: true, flush: 'post' }
+);
 const imageCount = computed(() => mediaItems.value.filter((item) => item.mediaType === 'image').length);
 const videoCount = computed(() => mediaItems.value.length - imageCount.value);
 const canonicalId = computed(() => props.creatorId ? parsePositiveId(props.creatorId) : null);
@@ -215,10 +261,10 @@ onBeforeUnmount(() => { loadToken += 1; nameToken += 1; window.removeEventListen
 .work-gallery__state { padding: 2rem; text-align: center; overflow-wrap: anywhere; }
 .work-gallery__state h1 { font-size: 1.2rem; }
 .work-gallery__grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; }
-.work-gallery__viewer { position: fixed; inset: 0; z-index: 40; display: flex; align-items: center; justify-content: center; padding: 2rem; height: 100dvh; overflow: hidden; background: rgb(0 0 0 / 72%); overscroll-behavior: contain; }
-@media (max-width: 768px) { .work-gallery__viewer { padding: 0.85rem; } }
+.work-gallery__viewer { position: fixed; inset: 0; z-index: 40; display: flex; align-items: center; justify-content: center; padding: 0; height: 100dvh; overflow: hidden; background: rgb(0 0 0 / 72%); overscroll-behavior: contain; }
 @media (min-width: 640px) { .work-gallery__grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (min-width: 1024px) { .work-gallery__grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
 @media (min-width: 1280px) { .work-gallery__grid { grid-template-columns: repeat(5, minmax(0, 1fr)); } }
 @media (min-width: 1600px) { .work-gallery__grid { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
+.work-gallery__grid.work-gallery__grid--justified { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px; min-width: 0; }
 </style>

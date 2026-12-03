@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as galleryApi from '../api/gallery';
 import type { AdminDiagnosticsResponse, AppStats, AppStatus, HealthResponseV1, PlacesStatus, ScanSafetyGuardReport } from '../types/api';
 import { useAppStore } from '../stores/app';
+import { useAppearanceStore } from '../stores/appearance';
 import { useAuthStore } from '../stores/auth';
 import SettingsView from './SettingsView.vue';
 import { useFeedStore } from '../stores/feed';
@@ -480,6 +481,38 @@ describe('SettingsView', () => {
     wrapper.unmount();
   });
 
+  it('hydrates and saves the instance default theme alongside accent color via appearance API', async () => {
+    const appStore = useAppStore();
+    const appearanceStore = useAppearanceStore();
+    appStore.$patch({ stats: createAppStatus() });
+    appearanceStore.apply({ theme: 'light', accent: 'purple' });
+    vi.spyOn(appStore, 'fetchStats').mockResolvedValue();
+    const updateAppearanceSpy = vi.spyOn(galleryApi, 'updateAppearance').mockResolvedValue({
+      theme: 'dark',
+      accent: 'teal'
+    });
+
+    const wrapper = mountSettingsView();
+    await flushPromises();
+    await openGeneralSettingsSidebarTab(wrapper);
+
+    const select = wrapper.get<HTMLSelectElement>('[data-testid="default-theme-settings"] select');
+    expect(select.element.value).toBe('light');
+    expect(select.element.disabled).toBe(false);
+
+    await select.setValue('dark');
+    await wrapper.get('input[value="teal"]').setValue();
+    await wrapper.findAll('button').find((button) => button.text() === 'Save changes')!.trigger('click');
+    await flushPromises();
+
+    expect(updateAppearanceSpy).toHaveBeenCalledExactlyOnceWith({ theme: 'dark', accent: 'teal' });
+    expect(appearanceStore.theme).toBe('dark');
+    expect(appearanceStore.accent).toBe('teal');
+    expect(document.documentElement.dataset.theme).toBe('dark');
+    expect(document.documentElement.dataset.accent).toBe('teal');
+    wrapper.unmount();
+  });
+
   it('renders the combined feed defaults card with separate home and reels groups', async () => {
     const appStore = useAppStore();
     appStore.$patch({
@@ -624,7 +657,7 @@ describe('SettingsView', () => {
 
     const localeOverrideNotice = wrapper.get('[data-testid="locale-override-notice"]');
     expect(localeOverrideNotice.attributes('role')).toBe('status');
-    expect(localeOverrideNotice.attributes('class')).toContain('bg-[rgba(24,119,242,0.08)]');
+    expect(localeOverrideNotice.attributes('class')).toContain('bg-[rgba(var(--accent-rgb),0.08)]');
     expect(localeOverrideNotice.text()).toContain('El valor predeterminado de la app es Chino.');
     expect(localeOverrideNotice.text()).toContain('Este navegador está usando temporalmente Español');
     expect(localeOverrideNotice.text()).toContain('configuración solo de este navegador');

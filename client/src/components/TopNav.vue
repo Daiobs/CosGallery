@@ -86,6 +86,7 @@
 
         <div class="mobile-nav__more">
           <button
+            ref="moreButton"
             class="mobile-nav__item mobile-nav__more-button"
             :class="moreButtonClasses"
             type="button"
@@ -189,20 +190,11 @@
             <button
               class="mobile-nav__menu-item"
               type="button"
-              :aria-label="themeLabel"
-              @click="handleAppearanceToggle"
+              aria-haspopup="dialog"
+              @click="openDisplayPreferences"
             >
-              <span
-                v-if="appStore.theme === 'light'"
-                class="mobile-nav__menu-icon i-fluent-weather-moon-20-regular"
-                aria-hidden="true"
-              />
-              <span
-                v-else
-                class="mobile-nav__menu-icon i-fluent-weather-sunny-20-regular"
-                aria-hidden="true"
-              />
-              <span>{{ t('nav.switchAppearance') }}</span>
+              <span class="mobile-nav__menu-icon i-fluent-desktop-20-regular" aria-hidden="true" />
+              <span>{{ t('displayPreferences.title') }}</span>
             </button>
 
             <button
@@ -229,22 +221,21 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { RouterLink, useRoute } from 'vue-router';
 
-import { useAppStore } from '../stores/app';
 import { useAuthStore } from '../stores/auth';
 import { useCollectionsStore } from '../stores/collections';
 import { useLikesStore } from '../stores/likes';
 import { usePlacesStore } from '../stores/places';
 import BrandMark from './BrandMark.vue';
 
+const emit = defineEmits<{ openDisplayPreferences: [anchor: HTMLButtonElement] }>();
 const { t } = useI18n();
-const appStore = useAppStore();
 const authStore = useAuthStore();
 const collectionsStore = useCollectionsStore();
 const likesStore = useLikesStore();
 const placesStore = usePlacesStore();
 const route = useRoute();
 const moreMenuOpen = ref(false);
-const themeLabel = computed(() => (appStore.theme === 'light' ? t('nav.switchToDarkMode') : t('nav.switchToLightMode')));
+const moreButton = ref<HTMLButtonElement | null>(null);
 const signOutLabel = computed(() => (authStore.accessMode === 'public' ? t('nav.returnToPublicView') : t('nav.signOut')));
 const showPlacesNav = computed(() => placesStore.items.length > 0 && placesStore.listError === null);
 const isPlacesRoute = computed(() => route.name === 'places' || route.name === 'place');
@@ -263,13 +254,15 @@ function closeMoreMenu() {
   moreMenuOpen.value = false;
 }
 
-function toggleMoreMenu() {
-  moreMenuOpen.value = !moreMenuOpen.value;
+function openDisplayPreferences() {
+  closeMoreMenu();
+  if (moreButton.value) {
+    emit('openDisplayPreferences', moreButton.value);
+  }
 }
 
-function handleAppearanceToggle() {
-  appStore.toggleTheme();
-  closeMoreMenu();
+function toggleMoreMenu() {
+  moreMenuOpen.value = !moreMenuOpen.value;
 }
 
 function handleUnlockAdmin() {

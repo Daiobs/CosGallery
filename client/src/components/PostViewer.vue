@@ -1,28 +1,31 @@
 <template>
   <section
     v-if="image"
-    :class="['viewer relative', { 'viewer--modal': isModal, 'viewer--work': isWorkContext }]"
+    :class="[
+      'viewer relative',
+      {
+        'viewer--modal': isModal,
+        'viewer--work': isWorkContext,
+        'viewer--details-docked': isModal && !isModalSidebarCollapsible && isSidebarExpanded,
+      },
+    ]"
+    :style="mediaShellStyle"
     @wheel="handleWheel"
   >
-    <!-- Close button (modal only) -->
     <button
       v-if="isModal"
-      class="viewer__modal-close"
+      class="viewer__overlay-button viewer__modal-close"
       type="button"
       :aria-label="t('post.viewer.close')"
+      :title="t('post.viewer.close')"
       @click="$emit('close')"
     >
-      <svg
-        class="viewer__modal-close-icon"
-        viewBox="0 0 24 24"
-        role="presentation"
-      >
+      <svg class="viewer__modal-close-icon" viewBox="0 0 24 24" aria-hidden="true">
         <path
-          d="m7 7 10 10M17 7 7 17"
+          d="m4.5 4.5 15 15M19.5 4.5l-15 15"
           fill="none"
           stroke="currentColor"
           stroke-linecap="round"
-          stroke-linejoin="round"
           stroke-width="1.8"
         />
       </svg>
@@ -31,12 +34,8 @@
     <!-- Previous nav -->
     <RouterLink
       v-if="previousNavigationImageId"
-      :class="[
-        'inline-flex items-center justify-center w-[2.2rem] h-[2.2rem] rounded-full text-[#111] bg-white/88 shadow-[0_8px_20px_rgba(0,0,0,0.18)]',
-        isModal
-          ? 'fixed top-1/2 z-45 -translate-y-1/2 left-[5px]'
-          : 'absolute top-1/2 z-2 -mt-[1.1rem] left-[-3.25rem] max-md:left-[-2.75rem]',
-      ]"
+      class="viewer__navigation viewer__navigation--previous"
+      :class="isModal ? 'viewer__navigation--modal' : 'viewer__navigation--page'"
       :to="{
         name: 'image',
         params: { id: String(previousNavigationImageId) },
@@ -44,76 +43,71 @@
       }"
       :aria-label="t('post.viewer.previous')"
     >
-      <svg class="w-4 h-4" viewBox="0 0 24 24" role="presentation">
+      <svg class="viewer__navigation-icon" viewBox="0 0 24 24" aria-hidden="true">
         <path
-          d="m14.5 6.5-5 5 5 5"
+          d="m14.5 5.5-6.5 6.5 6.5 6.5"
           fill="none"
           stroke="currentColor"
           stroke-linecap="round"
           stroke-linejoin="round"
-          stroke-width="1.8"
+          stroke-width="1.5"
         />
       </svg>
     </RouterLink>
 
-    <!-- Next nav -->
-    <RouterLink
-      v-if="nextNavigationImageId"
-      :class="[
-        'inline-flex items-center justify-center w-[2.2rem] h-[2.2rem] rounded-full text-[#111] bg-white/88 shadow-[0_8px_20px_rgba(0,0,0,0.18)]',
-        isModal
-          ? 'fixed top-1/2 z-45 -translate-y-1/2 right-[5px]'
-          : 'absolute top-1/2 z-2 -mt-[1.1rem] right-[-3.25rem] max-md:right-[-2.75rem]',
-      ]"
-      :to="{
-        name: 'image',
-        params: { id: String(nextNavigationImageId) },
-        query: route.query,
-      }"
-      :aria-label="t('post.viewer.next')"
-    >
-      <svg class="w-4 h-4" viewBox="0 0 24 24" role="presentation">
-        <path
-          d="m9.5 6.5 5 5-5 5"
-          fill="none"
-          stroke="currentColor"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          stroke-width="1.8"
-        />
-      </svg>
-    </RouterLink>
-
-    <button
-      v-if="isModalSidebarCollapsible"
-      ref="sidebarToggleElement"
-      class="viewer__sidebar-toggle"
-      type="button"
-      :aria-expanded="isSidebarExpanded"
-      :aria-label="
-        isSidebarExpanded ? t('post.viewer.hideDetails') : t('post.viewer.showDetails')
-      "
-      @click="toggleSidebar"
-    >
-      <span
-        :class="
-          isSidebarExpanded
-            ? 'i-fluent-panel-left-contract-16-filled'
-            : 'i-fluent-panel-left-expand-16-filled'
+    <div :class="isModal ? 'viewer__right-controls' : 'contents'">
+      <!-- Next nav -->
+      <RouterLink
+        v-if="nextNavigationImageId"
+        class="viewer__navigation viewer__navigation--next"
+        :class="isModal ? 'viewer__navigation--modal' : 'viewer__navigation--page'"
+        :to="{
+          name: 'image',
+          params: { id: String(nextNavigationImageId) },
+          query: route.query,
+        }"
+        :aria-label="t('post.viewer.next')"
+      >
+        <svg class="viewer__navigation-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path
+            d="m9.5 5.5 6.5 6.5-6.5 6.5"
+            fill="none"
+            stroke="currentColor"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-width="1.5"
+          />
+        </svg>
+      </RouterLink>
+      <button
+        v-if="isModal"
+        ref="sidebarToggleElement"
+        class="viewer__overlay-button viewer__sidebar-toggle"
+        type="button"
+        :aria-expanded="isSidebarExpanded"
+        :aria-label="
+          isSidebarExpanded ? t('post.viewer.hideDetails') : t('post.viewer.showDetails')
         "
-        class="viewer__sidebar-toggle-icon"
-        aria-hidden="true"
-      />
-    </button>
+        :title="
+          isSidebarExpanded ? t('post.viewer.hideDetails') : t('post.viewer.showDetails')
+        "
+        @click="toggleSidebar"
+      >
+        <svg class="viewer__sidebar-toggle-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.7" />
+          <path d="M15 4v16" fill="none" stroke="currentColor" stroke-width="1.7" />
+        </svg>
+      </button>
+    </div>
 
     <!-- Card -->
-      <div
-        ref="cardWrapperElement"
-        :class="[
-          'card viewer__card-wrapper',
+    <div
+      ref="cardWrapperElement"
+      :class="[
+        'viewer__card-wrapper',
         {
+          card: !isModal,
           'viewer__card-wrapper--modal': isModal,
-          'viewer__card-wrapper--compact': isModalSidebarCollapsible,
           'viewer__card-wrapper--carousel': isStandardCarousel,
         },
       ]"
@@ -151,7 +145,6 @@
         <div
           v-else-if="isStandardCarousel"
           class="viewer__media-shell viewer__media-shell--carousel"
-          :style="mediaShellStyle"
         >
           <CarouselMediaStage
             v-model="carouselIndex"
@@ -168,7 +161,6 @@
         <template v-else-if="image.mediaType === 'video'">
           <div
             class="viewer__media-shell viewer__media-shell--video viewer__media-shell--video-interactive"
-            :style="mediaShellStyle"
             :aria-label="t('post.viewer.togglePlayback')"
             role="button"
             tabindex="0"
@@ -310,7 +302,6 @@
         <div
           v-else
           class="viewer__media-shell viewer__media-shell--image"
-          :style="mediaShellStyle"
         >
           <ResilientImage
             class="viewer__media-image"
@@ -337,18 +328,19 @@
       <aside
         ref="sidebarElement"
         :class="[
-        'viewer__sidebar',
-        {
-          'viewer__sidebar--modal': isModal,
+          'viewer__sidebar',
+          {
+            'viewer__sidebar--modal': isModal,
             'viewer__sidebar--drawer': isModalSidebarCollapsible,
             'viewer__sidebar--drawer-open':
               isModalSidebarCollapsible && isSidebarExpanded,
+            'viewer__sidebar--hidden': isModal && !isModalSidebarCollapsible && !isSidebarExpanded,
             'viewer__sidebar--dragging': isSidebarSheetDragging,
           },
         ]"
         :style="sidebarSheetStyle"
-        :aria-hidden="isModalSidebarCollapsible && !isSidebarExpanded"
-        :inert="isModalSidebarCollapsible && !isSidebarExpanded"
+        :aria-hidden="isModal && !isSidebarExpanded"
+        :inert="isModal && !isSidebarExpanded"
         @pointercancel="handleSidebarSheetPointercancel"
         @pointerdown="handleSidebarSheetPointerdown"
         @pointermove="handleSidebarSheetPointermove"
@@ -641,7 +633,7 @@
 </template>
 
 <script setup lang="ts">
-import { folderReadingRoute } from '../utils/work-gallery';
+import { folderReadingRoute, parsePositiveId } from '../utils/work-gallery';
 
   import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue"
   import { useI18n } from "vue-i18n"
@@ -662,6 +654,7 @@ import { folderReadingRoute } from '../utils/work-gallery';
   import type { ImageDetail, FolderSummary } from "../types/api"
   import { useAppStore } from "../stores/app"
   import { useAuthStore } from "../stores/auth"
+  import { useCreatorReadingStore } from "../stores/creator-reading"
   import { useLikesStore } from "../stores/likes"
   import { useFoldersStore } from "../stores/folders"
   import { resolveDisplayCaption } from "../utils/caption"
@@ -692,6 +685,7 @@ import { folderReadingRoute } from '../utils/work-gallery';
   const appStore = useAppStore()
   const videoMuteStorage = createVideoMuteStorage(() => appStore.videoMuted)
   const authStore = useAuthStore()
+  const creatorReadingStore = useCreatorReadingStore()
   const foldersStore = useFoldersStore()
   const route = useRoute()
   const router = useRouter()
@@ -705,8 +699,9 @@ import { folderReadingRoute } from '../utils/work-gallery';
   const sidebarToggleElement = ref<HTMLButtonElement | null>(null)
   const wheelDeltaAccumulator = ref(0)
   const navigationLockedUntil = ref(0)
-  const isSidebarCollapsible = ref(false)
-  const isSidebarExpanded = ref(true)
+  const MODAL_SIDEBAR_COLLAPSE_BREAKPOINT = 960
+  const isSidebarCollapsible = ref(props.isModal === true && shouldUseSidebarDrawer())
+  const isSidebarExpanded = ref(!isSidebarCollapsible.value)
   const isSidebarSheetDragging = ref(false)
   const isPlayingHd = ref(false)
   const isVideoPaused = ref(false)
@@ -754,7 +749,6 @@ import { folderReadingRoute } from '../utils/work-gallery';
   })
   const originalMediaUrl = computed(() => activeMediaItem.value?.originalUrl ?? (activeMediaImageId.value ? getOriginalMediaUrl(activeMediaImageId.value) : ""))
   const downloadOriginalMediaUrl = computed(() => activeMediaImageId.value ? getOriginalMediaDownloadUrl(activeMediaImageId.value) : "")
-  const MODAL_SIDEBAR_COLLAPSE_BREAKPOINT = 960
   const SHEET_SWIPE_MIN_DISTANCE = 56
   const SHEET_SWIPE_MAX_HORIZONTAL_DISTANCE = 96
   const SHEET_SWIPE_MIN_VERTICAL_RATIO = 1.15
@@ -841,11 +835,16 @@ import { folderReadingRoute } from '../utils/work-gallery';
     }
 
     const primaryItem = isStandardCarousel.value ? orderedItems.value[0] : null
-    const width = Math.max(primaryItem?.width ?? props.image.width, 1)
-    const height = Math.max(primaryItem?.height ?? props.image.height, 1)
+    const width = isWorkContext.value
+      ? Math.max(activeMediaWidth.value, 1)
+      : Math.max(primaryItem?.width ?? props.image.width, 1)
+    const height = isWorkContext.value
+      ? Math.max(activeMediaHeight.value, 1)
+      : Math.max(primaryItem?.height ?? props.image.height, 1)
 
     return {
       "--viewer-media-aspect-ratio": `${width} / ${height}`,
+      "--viewer-media-ratio": width / height || 1,
       "--viewer-media-intrinsic-width": `${width}px`,
     }
   })
@@ -1005,18 +1004,43 @@ import { folderReadingRoute } from '../utils/work-gallery';
     () => props.isModal === true && isSidebarCollapsible.value,
   )
   const isLikesNavigationContext = computed(() => {
-    if (props.isModal !== true || !appStore.imageModalBackgroundPath) {
+    if (isWorkContext.value || props.isModal !== true || !appStore.imageModalBackgroundPath) {
       return false
     }
 
-    return router.resolve(appStore.imageModalBackgroundPath).name === "likes"
+    const backgroundRoute = router.resolve(appStore.imageModalBackgroundPath)
+    return (
+      backgroundRoute.name === "likes" ||
+      (backgroundRoute.name === "folder" && backgroundRoute.query?.tab === "likes") ||
+      (backgroundRoute.name === "canonical-creator" && backgroundRoute.query?.tab === "likes")
+    )
   })
   const likesNavigationIds = computed(() => {
-    if (!props.image || !isLikesNavigationContext.value) {
+    const backgroundPath = appStore.imageModalBackgroundPath
+    if (!props.image || !isLikesNavigationContext.value || !backgroundPath) {
       return null
     }
 
-    const currentIndex = likesStore.items.findIndex(
+    const backgroundRoute = router.resolve(backgroundPath)
+    let navigationItems = likesStore.items
+    if (backgroundRoute.name === "folder") {
+      navigationItems = likesStore.itemsForFolder(String(backgroundRoute.params?.slug ?? ""))
+    } else if (backgroundRoute.name === "canonical-creator") {
+      const creatorKey = String(backgroundRoute.params?.creatorId ?? "")
+      const numericCreatorId = parsePositiveId(creatorKey)
+      const cachedFolderIds = creatorReadingStore.pages[creatorKey]?.creator.folderIds
+      const folderIds =
+        cachedFolderIds && cachedFolderIds.length > 0
+          ? cachedFolderIds
+          : numericCreatorId !== null
+            ? foldersStore.items
+                .filter((folder) => folder.canonicalCreatorId === numericCreatorId)
+                .map((folder) => folder.id)
+            : []
+      navigationItems = likesStore.itemsForFolders(folderIds)
+    }
+
+    const currentIndex = navigationItems.findIndex(
       item => item.id === props.image?.id,
     )
     if (currentIndex === -1) {
@@ -1024,16 +1048,28 @@ import { folderReadingRoute } from '../utils/work-gallery';
     }
 
     return {
-      previousImageId: likesStore.items[currentIndex - 1]?.id ?? null,
-      nextImageId: likesStore.items[currentIndex + 1]?.id ?? null,
+      previousImageId: navigationItems[currentIndex - 1]?.id ?? null,
+      nextImageId: navigationItems[currentIndex + 1]?.id ?? null,
     }
   })
-  const previousNavigationImageId = computed(
-    () => isWorkContext.value ? null : likesNavigationIds.value?.previousImageId ?? props.image?.previousImageId ?? null,
-  )
-  const nextNavigationImageId = computed(
-    () => isWorkContext.value ? null : likesNavigationIds.value?.nextImageId ?? props.image?.nextImageId ?? null,
-  )
+  const previousNavigationImageId = computed(() => {
+    if (isWorkContext.value) {
+      return null
+    }
+    if (isLikesNavigationContext.value) {
+      return likesNavigationIds.value?.previousImageId ?? null
+    }
+    return props.image?.previousImageId ?? null
+  })
+  const nextNavigationImageId = computed(() => {
+    if (isWorkContext.value) {
+      return null
+    }
+    if (isLikesNavigationContext.value) {
+      return likesNavigationIds.value?.nextImageId ?? null
+    }
+    return props.image?.nextImageId ?? null
+  })
   const isModalSidebarOverlayVisible = computed(
     () => isModalSidebarCollapsible.value && isSidebarExpanded.value,
   )
@@ -1273,6 +1309,13 @@ import { folderReadingRoute } from '../utils/work-gallery';
     mediaSheetRevealStartY = 0
   }
 
+  function shouldUseSidebarDrawer() {
+    if (typeof window === "undefined") {
+      return false
+    }
+    return window.innerWidth <= MODAL_SIDEBAR_COLLAPSE_BREAKPOINT || window.innerHeight > window.innerWidth
+  }
+
   function updateSidebarLayout() {
     resetSidebarSheetGesture()
     resetMediaSheetRevealGesture()
@@ -1283,24 +1326,19 @@ import { folderReadingRoute } from '../utils/work-gallery';
       return
     }
 
-    const nextCollapsible = window.innerWidth <= MODAL_SIDEBAR_COLLAPSE_BREAKPOINT
+    const nextCollapsible = shouldUseSidebarDrawer()
     const wasCollapsible = isSidebarCollapsible.value
 
     isSidebarCollapsible.value = nextCollapsible
 
-    if (!nextCollapsible) {
-      isSidebarExpanded.value = true
-      return
-    }
-
-    if (!wasCollapsible) {
+    if (nextCollapsible !== wasCollapsible) {
       focusSidebarToggle()
-      isSidebarExpanded.value = false
+      isSidebarExpanded.value = !nextCollapsible
     }
   }
 
   function openSidebar() {
-    if (!isModalSidebarCollapsible.value) {
+    if (!props.isModal) {
       return
     }
 
@@ -1309,7 +1347,7 @@ import { folderReadingRoute } from '../utils/work-gallery';
   }
 
   function toggleSidebar() {
-    if (!isModalSidebarCollapsible.value) {
+    if (!props.isModal) {
       return
     }
 
@@ -1322,7 +1360,7 @@ import { folderReadingRoute } from '../utils/work-gallery';
   }
 
   function closeSidebar(options: { restoreFocus?: boolean } = {}) {
-    if (!isModalSidebarCollapsible.value) {
+    if (!props.isModal) {
       return
     }
 
@@ -1913,12 +1951,8 @@ import { folderReadingRoute } from '../utils/work-gallery';
 </script>
 
 <style scoped>
-/* Only work viewers resize their carousel frame; inherited flex min-content sizing
-   must not let a landscape frame push the metadata sidebar outside the viewport. */
-.viewer--work { width: 100%; min-width: 0; }
-.viewer--work .viewer__media-shell[aria-roledescription="carousel"] { height: auto; min-width: 0; }
-.viewer--work .viewer__media--modal { container-type: size; }
-.viewer--work .viewer__media--modal .viewer__media-shell[aria-roledescription="carousel"] {
-  width: min(100cqw, calc(100cqh * var(--work-media-ratio)));
-}
+/* Only standalone work viewers resize their carousel frame from 100% width;
+   modal work viewers inherit borderless sizing via --viewer-media-ratio. */
+.viewer--work:not(.viewer--modal) { width: 100%; min-width: 0; }
+.viewer--work:not(.viewer--modal) .viewer__media-shell[aria-roledescription="carousel"] { height: auto; min-width: 0; }
 </style>

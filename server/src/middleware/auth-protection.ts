@@ -32,6 +32,7 @@ function isPublicApiRoute(request: express.Request): boolean {
 
   return (
     isDiagnosticStatusRoute(request) ||
+    (method === 'GET' && path === '/appearance') ||
     (method === 'POST' && (path === '/auth/login' || path === '/auth/logout' || path === '/auth/unlock-admin')) ||
     isShareReadRoute ||
     isShareUnlockRoute

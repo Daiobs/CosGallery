@@ -54,6 +54,24 @@ describe('useLikesStore localization', () => {
     expect(store.collectionSectionLabel).toBe('收藏内容');
     expect(store.toggleAriaLabel(true)).toBe('取消收藏此内容');
   });
+
+  it('filters liked items by folder slug and folder id lists while preserving order', () => {
+    const store = useLikesStore();
+    const first = createFeedItem(1);
+    const second = { ...createFeedItem(2), folderSlug: 'other-folder', folderId: 2 };
+    const third = createFeedItem(3);
+    const fourth = { ...createFeedItem(4), folderSlug: 'creator-alt', folderId: 2290 };
+
+    store.syncFromItems([first, second, third, fourth], 'shared');
+
+    expect(store.itemsForFolder('animal-planet').map((item) => item.id)).toEqual([1, 3]);
+    expect(store.itemsForFolders([1, 2290]).map((item) => item.id)).toEqual([1, 3, 4]);
+    expect(store.itemsForFolders([]).map((item) => item.id)).toEqual([]);
+
+    store.items = store.items.filter((item) => item.id !== 1);
+    expect(store.itemsForFolder('animal-planet').map((item) => item.id)).toEqual([3]);
+    expect(store.itemsForFolders([1, 2290]).map((item) => item.id)).toEqual([3, 4]);
+  });
 });
 
 describe('like action recovery', () => {

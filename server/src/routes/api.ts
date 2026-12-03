@@ -1,6 +1,7 @@
 import express from 'express';
 import { z } from 'zod';
 import { ACCENT_COLORS } from '../types/accent-color.js';
+import { getAppearance, saveAppearance } from '../services/appearance-service.js';
 
 import { AUTH_PASSWORD_MAX_LENGTH, AUTH_PASSWORD_MIN_LENGTH, authService } from '../services/auth-service.js';
 import { ARCHIVE_CATALOG_INBOX_ROOT_SETTING_KEY } from '../constants/app-setting-keys.js';
@@ -999,6 +1000,11 @@ router.get('/status', (_request, response) => {
   response.json(galleryService.getStatus());
 });
 
+router.get('/appearance', (_request, response) => {
+  response.setHeader('Cache-Control', 'no-store');
+  response.json(getAppearance());
+});
+
 router.get('/scan-progress', (_request, response) => {
   response.json(galleryService.getScanProgress());
 });
@@ -1006,6 +1012,14 @@ router.get('/scan-progress', (_request, response) => {
 router.get('/admin/scan-progress', requireCapability('canAccessSettings', 'Admin access is required.'), (_request, response) => {
   response.json(galleryService.getAdminScanProgress());
 });
+
+router.put(
+  '/admin/settings/appearance',
+  requireCapability('canAccessSettings', 'Admin access is required.'),
+  (request, response) => {
+    response.json(saveAppearance(request.body));
+  }
+);
 
 router.put(
   '/admin/settings/accent-color',

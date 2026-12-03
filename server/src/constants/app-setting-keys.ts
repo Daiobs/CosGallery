@@ -16,6 +16,7 @@ export const REELS_FEED_DEFAULT_MODE_SETTING_KEY = 'feed.default_reels_mode';
 export const FOLDER_IMAGE_DEFAULT_ORDER_SETTING_KEY = 'folder.default_image_order';
 export const NESTED_FOLDER_TITLE_FORMAT_SETTING_KEY = 'folder.nested_title_format';
 export const APP_DEFAULT_LOCALE_SETTING_KEY = 'app.default_locale';
+export const APP_DEFAULT_THEME_SETTING_KEY = 'app.default_theme';
 export const APP_ACCENT_COLOR_SETTING_KEY = 'app.accent_color';
 export const AUTH_STATE_SETTING_KEY = 'auth.state';
 export const AUTH_PASSWORD_HASH_SETTING_KEY = 'auth.password_hash';

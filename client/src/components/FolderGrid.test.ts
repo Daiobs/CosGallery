@@ -1,7 +1,8 @@
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { galleryTestRouter, mediaItem, workDetail } from '../../test/work-gallery-fixtures';
+import { useJustifiedAlbumGridPreference } from '../composables/useJustifiedAlbumGridPreference';
 import { useAppStore } from '../stores/app';
 import FolderGrid from './FolderGrid.vue';
 import ResilientImage from './ResilientImage.vue';
@@ -9,7 +10,12 @@ import type { CanonicalWorkSummary } from '../types/api';
 
 describe('FolderGrid explicit navigation', () => {
   enableAutoUnmount(afterEach);
-  beforeEach(() => setActivePinia(createPinia()));
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    window.localStorage.clear();
+    useJustifiedAlbumGridPreference().setEnabled(false);
+    vi.restoreAllMocks();
+  });
 
   async function render(props: Record<string, unknown> = {}) {
     const router = galleryTestRouter();
@@ -112,5 +118,36 @@ describe('FolderGrid explicit navigation', () => {
     const item = workDetail();
     const { wrapper } = await render({ items: [item], variant: 'works' });
     expect(wrapper.getComponent(ResilientImage).props()).toMatchObject({ src: item.thumbnailUrl, alt: item.filename });
+  });
+
+  it('activates justified album grid only for albumGrid posts and never for works or reels', async () => {
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(900);
+    useJustifiedAlbumGridPreference().setEnabled(true);
+    const wide = { ...workDetail(), id: 1, width: 1600, height: 800 };
+    const tall = { ...workDetail(), id: 2, width: 800, height: 1600 };
+
+    const { wrapper: postsWrapper } = await render({ items: [wide, tall], variant: 'posts', albumGrid: true });
+    await flushPromises();
+    expect(postsWrapper.get('section').classes()).toContain('flex');
+    const links = postsWrapper.findAll('a');
+    expect(links).toHaveLength(2);
+    const wideWidth = parseFloat(links[0]!.element.style.width);
+    const wideHeight = parseFloat(links[0]!.element.style.height);
+    const tallWidth = parseFloat(links[1]!.element.style.width);
+    const tallHeight = parseFloat(links[1]!.element.style.height);
+    expect(wideWidth / wideHeight).toBeCloseTo(2, 2);
+    expect(tallWidth / tallHeight).toBeCloseTo(0.5, 2);
+    expect(postsWrapper.findAllComponents(ResilientImage)[0]!.attributes('class')).toContain('object-contain');
+
+    const { wrapper: worksWrapper } = await render({ items: [summary()], variant: 'works', albumGrid: true });
+    await flushPromises();
+    expect(worksWrapper.get('section').classes()).toContain('grid');
+    expect(worksWrapper.get('a').classes()).toContain('aspect-[2/3]');
+    expect(worksWrapper.get('a').attributes('style')).toBeUndefined();
+
+    const { wrapper: reelsWrapper } = await render({ items: [wide], variant: 'reels', albumGrid: true });
+    await flushPromises();
+    expect(reelsWrapper.get('section').classes()).toContain('grid');
+    expect(reelsWrapper.get('a').classes()).toContain('aspect-[9/14]');
   });
 });

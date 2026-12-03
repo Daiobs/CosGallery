@@ -1,4 +1,43 @@
 {
+  "displayPreferences": {
+    "appearance": {
+      "label": "Apariencia",
+      "description": "Elige un tema para este navegador. Predeterminado de la app sigue el tema configurado en Ajustes.",
+      "appDefault": "Predeterminado de la app"
+    },
+    "done": "Listo",
+    "title": "Preferencias de visualización",
+    "description": "Los cambios se aplican de inmediato y se guardan en este navegador.",
+    "suggestedFolders": {
+      "label": "Mostrar carpetas sugeridas en escritorio",
+      "description": "Muestra carpetas sugeridas junto a Inicio en pantallas anchas. Desactivar esta opción da más espacio al feed."
+    },
+    "justifiedAlbumGrid": {
+      "label": "Cuadrícula de álbum justificada",
+      "description": "Conserva las proporciones de las fotos en álbumes y carpetas de la aplicación en lugar de recortarlas en mosaicos uniformes."
+    },
+    "fitTallMedia": {
+      "label": "Ajustar contenido vertical a la pantalla",
+      "description": "Reduce solo el contenido que supera la altura de la ventana de escritorio. Funciona con o sin carpetas sugeridas."
+    },
+    "saved": "Guardado en este navegador.",
+    "sessionOnly": "Algunas preferencias no se pudieron guardar en este navegador. Los cambios no guardados solo se aplican durante esta sesión."
+  },
+  "appearance": {
+    "title": "Apariencia",
+    "description": "Configura el tema predeterminado y el color de acento de esta instancia.",
+    "theme": "Apariencia predeterminada",
+    "instanceDefault": "Predeterminado de la instancia",
+    "system": "Sistema",
+    "light": "Claro",
+    "dark": "Oscuro",
+    "accent": "Color de acento",
+    "accentHelp": "Para botones, enlaces y elementos destacados.",
+    "save": "Guardar apariencia",
+    "saving": "Guardando…",
+    "saved": "Apariencia guardada.",
+    "saveError": "No se pudo guardar la apariencia. Inténtalo de nuevo."
+  },
   "workGallery": {
     "backToCreator": "← Volver a {name}",
     "backToGallery": "← Volver a la galería",
@@ -104,9 +143,6 @@
     "sidebarLocalHint": "Solo se guarda en este navegador. El modo de clic recuerda si la barra está expandida.",
     "settings": "Ajustes",
     "unlockAdmin": "Desbloquear admin",
-    "switchAppearance": "Cambiar apariencia",
-    "switchToDarkMode": "Cambiar al modo oscuro",
-    "switchToLightMode": "Cambiar al modo claro",
     "signOut": "Cerrar sesión",
     "returnToPublicView": "Volver a la vista pública",
     "recentCreators": "Vistos recientemente",

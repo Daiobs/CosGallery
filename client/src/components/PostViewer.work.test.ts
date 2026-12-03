@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -46,6 +48,8 @@ describe('PostViewer work context', () => {
     expect(carousel.props('followActiveAspectRatio')).toBe(true);
     expect(carousel.element.style.aspectRatio).toBe('6000 / 4000');
     expect(wrapper.classes()).toContain('viewer--work');
+    expect((wrapper.element as HTMLElement).style.getPropertyValue('--viewer-media-aspect-ratio')).toBe('6000 / 4000');
+    expect(Number((wrapper.element as HTMLElement).style.getPropertyValue('--viewer-media-ratio'))).toBe(1.5);
     expect(carousel.element.style.getPropertyValue('--work-media-ratio')).toBe('1.5');
     expect(carousel.get('img').classes()).toContain('object-contain');
     expect(carousel.get('img').attributes('src')).toBe('/previews/702.webp');
@@ -63,6 +67,8 @@ describe('PostViewer work context', () => {
       await wrapper.get('button[aria-label="Next carousel item"]').trigger('click');
       await flushPromises();
       expect(carousel.element.style.aspectRatio).toBe(ratio);
+      expect((wrapper.element as HTMLElement).style.getPropertyValue('--viewer-media-aspect-ratio')).toBe(ratio);
+      expect(Number((wrapper.element as HTMLElement).style.getPropertyValue('--viewer-media-ratio'))).toBe(id === 703 ? 4000 / 6000 : 1920 / 1080);
       expect(Number(carousel.element.style.getPropertyValue('--work-media-ratio'))).toBe(id === 703 ? 4000 / 6000 : 1920 / 1080);
       expect(router.currentRoute.value.query.media).toBe(String(id));
       expect(wrapper.get('.viewer__sidebar-filename').text()).toBe(filename);
@@ -87,15 +93,19 @@ describe('PostViewer work context', () => {
   it.each(['', 'feed', 'likes', 'collection', 'place', 'search'])('retains first-item framing outside work context (%s)', async (context) => {
     const { wrapper } = await render(`?media=702${context ? `&context=${context}` : ''}`, workDetail(mixedOrientationItems()));
     const carousel = wrapper.getComponent(CarouselMediaStage);
-    const shell = wrapper.get('.viewer__media-shell--carousel');
     expect(carousel.props('followActiveAspectRatio')).toBe(false);
     expect(carousel.props('fitContainer')).toBe(true);
     expect(wrapper.classes()).not.toContain('viewer--work');
     expect(carousel.element.style.getPropertyValue('--work-media-ratio')).toBe('');
     expect(carousel.props('modelValue')).toBe(1);
-    expect((shell.element as HTMLElement).style.getPropertyValue('--viewer-media-aspect-ratio')).toBe('4000 / 6000');
+    expect((wrapper.element as HTMLElement).style.getPropertyValue('--viewer-media-aspect-ratio')).toBe('4000 / 6000');
     expect(carousel.element.style.aspectRatio).toBe('auto');
     expect(carousel.get('img').classes()).toContain('object-contain');
+  });
+
+  it('avoids container-type size on modal work viewer so borderless modal height cannot collapse', () => {
+    const source = readFileSync(path.resolve(process.cwd(), 'src/components/PostViewer.vue'), 'utf8');
+    expect(source).not.toMatch(/container-type\s*:\s*size/);
   });
 
   it('starts at the selected video and updates all current-media information and actions', async () => {

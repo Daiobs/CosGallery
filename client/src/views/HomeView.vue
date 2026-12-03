@@ -2,10 +2,12 @@
   <section
     ref="homeLayoutElement"
     :class="[
-      'grid gap-[4rem] items-start justify-center mx-auto',
-      isCompactHomeLayout
+      'home-layout grid gap-[4rem] items-start justify-center mx-auto',
+      { 'home-layout--compact': isSingleColumnLayout },
+      { 'home-layout--wide-feed': isWideHomeFeed },
+      isSingleColumnLayout
         ? 'grid-cols-1 w-full'
-        : 'grid-cols-[minmax(0,39.375rem)_19.9375rem] w-[min(100%,63.3125rem)]',
+        : 'grid-cols-[minmax(0,39.375rem)_19.9375rem] w-[min(100%,63.3125rem)] md:relative',
     ]"
   >
     <!-- Main feed column -->
@@ -33,7 +35,7 @@
         </div>
       </section>
 
-      <section v-if="!appStore.isLibraryUnavailable" class="home-feed-modes mb-5 min-w-0 w-full max-w-[39.375rem]" data-test="feed-modes">
+      <section v-if="!appStore.isLibraryUnavailable" class="home-feed-modes home-layout__header home-layout__feed-width mx-auto mb-5 min-w-0 w-full max-w-[39.375rem]" data-test="feed-modes">
         <div class="story-rail-shell story-rail-shell--feed-modes">
           <div class="stories-bar story-rail story-rail--feed-modes" role="group" :aria-label="t('home.feedModesLabel')">
             <div class="story-rail__track">
@@ -79,7 +81,7 @@
       <ErrorState v-else-if="feedStore.error" title="Could not load feed" :message="feedStore.error" />
 
       <!-- Initial scan state (no feed yet) -->
-      <section v-else-if="showInitialScanState" class="grid gap-[0.85rem] px-5 py-5 mb-[1.1rem] border border-border rounded-[1rem] shadow-[var(--shadow)]" style="background: radial-gradient(circle at top right, rgba(0,149,246,0.12), transparent 38%), linear-gradient(180deg, var(--surface) 0%, color-mix(in srgb, var(--surface) 90%, var(--accent) 10%) 100%);">
+      <section v-else-if="showInitialScanState" class="grid gap-[0.85rem] px-5 py-5 mb-[1.1rem] border border-border rounded-[1rem] shadow-[var(--shadow)]" style="background: radial-gradient(circle at top right, rgba(var(--accent-rgb),0.12), transparent 38%), linear-gradient(180deg, var(--surface) 0%, color-mix(in srgb, var(--surface) 90%, var(--accent) 10%) 100%);">
         <div class="flex items-start justify-between gap-3 max-sm:flex-col max-sm:items-start">
           <span class="text-accent-strong text-[0.75rem] font-bold tracking-[0.08em] uppercase">Startup scan in progress</span>
           <span
@@ -133,7 +135,7 @@
       <template v-else>
         <div
           v-if="feedStoryError"
-          class="mx-auto mb-[1.1rem] grid w-full max-w-[29.375rem] gap-[0.75rem] rounded-[1rem] border border-[rgba(214,48,49,0.24)] bg-[rgba(214,48,49,0.08)] px-4 py-[0.95rem] text-[#c0392b]"
+          class="home-layout__feed-width mx-auto mb-[1.1rem] grid w-full max-w-[29.375rem] gap-[0.75rem] rounded-[1rem] border border-[rgba(214,48,49,0.24)] bg-[rgba(214,48,49,0.08)] px-4 py-[0.95rem] text-[#c0392b]"
           role="alert"
         >
           <p class="m-0 text-[0.92rem]">{{ feedStoryError }}</p>
@@ -150,15 +152,16 @@
         </div>
 
         <!-- Feed cards in home-layout context: transparent card, no shadow -->
-        <div class="w-full max-w-[29.375rem] mx-auto flex flex-col gap-[1.2rem]">
+        <div class="home-layout__feed-width w-full max-w-[29.375rem] mx-auto flex flex-col gap-[1.2rem]">
           <FeedList
             :items="feedStore.items"
             context="home"
+            :fit-tall-media="fitTallMediaOnDesktop"
             :show-skeleton="showFeedSkeleton"
             @open-folder-story="openFeedFolderStory"
           />
         </div>
-        <div class="w-full max-w-[29.375rem] mx-auto">
+        <div class="home-layout__feed-width w-full max-w-[29.375rem] mx-auto">
           <InfiniteLoader v-if="initialFeedReady" :loading="feedStore.loading" :has-more="feedStore.hasMore" @load-more="feedStore.loadMore" />
         </div>
       </template>
@@ -178,7 +181,7 @@
       v-if="
         !appStore.isLibraryUnavailable &&
         recommendedFolders.length > 0 &&
-        !isCompactHomeLayout
+        !isSingleColumnLayout
       "
       class="sticky top-8 grid min-w-0 grid-cols-1 gap-[1.15rem] w-[19.9375rem] text-muted"
       :aria-label="t('home.sidebar.ariaLabel')"
@@ -238,6 +241,8 @@ import { useFeedStore } from '../stores/feed';
 import { useFolderStoriesStore } from '../stores/folder-stories';
 import { useLikesStore } from '../stores/likes';
 import { useFoldersStore } from '../stores/folders';
+import { useSuggestedFoldersPreference } from '../composables/useSuggestedFoldersPreference';
+import { useFitTallMediaPreference } from '../composables/useFitTallMediaPreference';
 import type { FeedMode } from '../types/api';
 import { formatFolderTitle } from '../utils/folder-titles';
 import {
@@ -256,6 +261,8 @@ const feedStore = useFeedStore();
 const folderStoriesStore = useFolderStoriesStore();
 const likesStore = useLikesStore();
 const foldersStore = useFoldersStore();
+const suggestedFoldersPreference = useSuggestedFoldersPreference();
+const fitTallMediaPreference = useFitTallMediaPreference();
 const { t } = useI18n();
 const likedCountByFolder = computed(() => buildLikedCountByFolder(likesStore.items));
 const recommendedFolders = computed(() =>
@@ -265,6 +272,10 @@ const activeFeedStoryId = ref<string | null>(null);
 const feedStoryRetrySlug = ref<string | null>(null);
 const homeLayoutElement = ref<HTMLElement | null>(null);
 const isCompactHomeLayout = ref(false);
+const isDesktopHomeLayout = ref(typeof window === 'undefined' ? true : window.innerWidth >= 768);
+const fitTallMediaOnDesktop = computed(() => isDesktopHomeLayout.value && fitTallMediaPreference.enabled.value);
+const isWideHomeFeed = computed(() => isDesktopHomeLayout.value && !suggestedFoldersPreference.enabled.value);
+const isSingleColumnLayout = computed(() => isCompactHomeLayout.value || !suggestedFoldersPreference.enabled.value);
 const requestingHomeScan = ref(false);
 const homeScanError = ref<string | null>(null);
 const feedStoryError = ref<string | null>(null);
@@ -409,7 +420,7 @@ const homeSetupNoticeDescription = computed(() => {
 const homeSetupNoticeStyle = computed(() =>
   ignoredRootMediaCount.value > 0
     ? 'background: radial-gradient(circle at top right, rgba(210,161,51,0.16), transparent 38%), linear-gradient(180deg, color-mix(in srgb, var(--surface) 92%, #fff4d1 8%) 0%, color-mix(in srgb, var(--surface) 88%, #ffeab1 12%) 100%); border-color: color-mix(in srgb, var(--border) 70%, #d2a133 30%);'
-    : 'background: radial-gradient(circle at top right, rgba(0,149,246,0.12), transparent 38%), linear-gradient(180deg, var(--surface) 0%, color-mix(in srgb, var(--surface) 92%, var(--accent) 8%) 100%); border-color: color-mix(in srgb, var(--border) 78%, var(--accent) 22%);'
+    : 'background: radial-gradient(circle at top right, rgba(var(--accent-rgb),0.12), transparent 38%), linear-gradient(180deg, var(--surface) 0%, color-mix(in srgb, var(--surface) 92%, var(--accent) 8%) 100%); border-color: color-mix(in srgb, var(--border) 78%, var(--accent) 22%);'
 );
 const homeScanDisabled = computed(
   () =>
@@ -528,8 +539,9 @@ async function retryFeedFolderStory() {
 }
 
 function updateHomeLayout() {
-  const layoutWidth = homeLayoutElement.value?.clientWidth ?? window.innerWidth;
-  isCompactHomeLayout.value = layoutWidth <= HOME_RIGHT_RAIL_BREAKPOINT;
+  isDesktopHomeLayout.value = window.innerWidth >= 768;
+  const layoutWidth = homeLayoutElement.value?.clientWidth || window.innerWidth;
+  isCompactHomeLayout.value = layoutWidth <= HOME_RIGHT_RAIL_BREAKPOINT || window.innerHeight > window.innerWidth;
 }
 
 async function runHomeScan() {
@@ -564,14 +576,13 @@ async function initializeHomeFeed() {
 
 onMounted(async () => {
   updateHomeLayout();
+  window.addEventListener('resize', updateHomeLayout);
 
   if (typeof ResizeObserver !== 'undefined' && homeLayoutElement.value) {
     homeLayoutResizeObserver = new ResizeObserver(() => {
       updateHomeLayout();
     });
     homeLayoutResizeObserver.observe(homeLayoutElement.value);
-  } else {
-    window.addEventListener('resize', updateHomeLayout);
   }
 
   if (!appStore.stats) {

@@ -2,8 +2,9 @@ import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { FeedItem, ImageDetail } from '../types/api';
+import type { FeedItem, FolderSummary, ImageDetail } from '../types/api';
 import { useAppStore } from '../stores/app';
+import { useCreatorReadingStore } from '../stores/creator-reading';
 import { useFoldersStore } from '../stores/folders';
 import { useLikesStore } from '../stores/likes';
 import PostViewer from './PostViewer.vue';
@@ -212,7 +213,7 @@ describe('PostViewer', () => {
       props: { image, isModal: true },
       global: { stubs: globalStubs }
     });
-    const singleStyle = wrapper.get('.viewer__media-shell').attributes('style');
+    const singleStyle = wrapper.attributes('style');
     await wrapper.setProps({
       image: {
         ...image,
@@ -224,20 +225,20 @@ describe('PostViewer', () => {
         ]
       }
     });
-    const shell = wrapper.get('.viewer__media-shell--carousel');
-    expect(shell.attributes('style')).toBe(singleStyle);
-    expect((shell.element as HTMLElement).style.getPropertyValue('--viewer-media-aspect-ratio')).toBe('2880 / 1800');
+    expect(wrapper.attributes('style')).toBe(singleStyle);
+    expect((wrapper.element as HTMLElement).style.getPropertyValue('--viewer-media-aspect-ratio')).toBe('2880 / 1800');
+    expect((wrapper.element as HTMLElement).style.getPropertyValue('--viewer-media-ratio')).toBe('1.6');
     const stage = wrapper.getComponent({ name: 'CarouselMediaStage' });
     expect(stage.props('fitContainer')).toBe(true);
     expect((stage.element as HTMLElement).style.aspectRatio).toBe('auto');
     await stage.get('button[aria-label="Next carousel item"]').trigger('click');
     expect(wrapper.text()).toContain('1200 × 1800');
-    expect(shell.attributes('style')).toBe(singleStyle);
+    expect(wrapper.attributes('style')).toBe(singleStyle);
     await stage.get('button[aria-label="Next carousel item"]').trigger('click');
     expect(stage.findComponent({ name: 'VideoMediaPlayer' }).exists()).toBe(true);
     expect(wrapper.get('.viewer__card-wrapper').classes()).toContain('viewer__card-wrapper--carousel');
     expect(wrapper.get('.viewer__media').classes()).toContain('viewer__media--carousel');
-    expect(shell.attributes('style')).toBe(singleStyle);
+    expect(wrapper.attributes('style')).toBe(singleStyle);
   });
 
   it('shows a favorite failure for the current media and clears it when moving to another item', async () => {
@@ -273,6 +274,114 @@ describe('PostViewer', () => {
     expect(wrapper.get('a[aria-label="Next item"]').attributes('data-to')).toContain('"id":"13"');
     expect(wrapper.text()).toContain('Folder Path');
     expect(wrapper.text()).toContain('animal-planet/post-12.jpg');
+  });
+
+  it('keeps folder Likes navigation scoped to that folder and stops when unliked', async () => {
+    useAppStore().setImageModalBackground('/f/animal-planet?tab=likes');
+    mockRouterResolve.mockReturnValue({
+      name: 'folder',
+      params: { slug: 'animal-planet' },
+      query: { tab: 'likes' }
+    });
+    const likesStore = useLikesStore();
+    likesStore.syncFromItems([
+      createFeedItem(11),
+      { ...createFeedItem(99), folderId: 8, folderSlug: 'other-folder' },
+      createFeedItem(12),
+      createFeedItem(13)
+    ], 'shared');
+
+    const wrapper = mount(PostViewer, {
+      props: {
+        image: createImageDetail(12, { previousImageId: 98, nextImageId: 100 }),
+        isModal: true
+      },
+      global: { stubs: globalStubs }
+    });
+
+    expect(wrapper.get('a[aria-label="Previous item"]').attributes('data-to')).toContain('"id":"11"');
+    expect(wrapper.get('a[aria-label="Next item"]').attributes('data-to')).toContain('"id":"13"');
+
+    likesStore.removeImage(12);
+    await flushPromises();
+
+    expect(wrapper.find('a[aria-label="Previous item"]').exists()).toBe(false);
+    expect(wrapper.find('a[aria-label="Next item"]').exists()).toBe(false);
+  });
+
+  it('scopes canonical creator Likes navigation across linked folders with foldersStore fallback', async () => {
+    useAppStore().setImageModalBackground('/library/166?tab=likes');
+    mockRouterResolve.mockReturnValue({
+      name: 'canonical-creator',
+      params: { creatorId: '166' },
+      query: { tab: 'likes' }
+    });
+    useFoldersStore().items = [
+      { id: 7, canonicalCreatorId: 166, slug: 'animal-planet', name: 'AnimalPlanet' } as FolderSummary,
+      { id: 18, canonicalCreatorId: 166, slug: 'animal-alt', name: 'AnimalAlt' } as FolderSummary
+    ];
+    const likesStore = useLikesStore();
+    likesStore.syncFromItems([
+      createFeedItem(11),
+      { ...createFeedItem(99), folderId: 99, folderSlug: 'unrelated' },
+      { ...createFeedItem(12), folderId: 18, folderSlug: 'animal-alt' },
+      createFeedItem(13)
+    ], 'shared');
+
+    const wrapper = mount(PostViewer, {
+      props: {
+        image: createImageDetail(12, { previousImageId: 900, nextImageId: 901 }),
+        isModal: true
+      },
+      global: { stubs: globalStubs }
+    });
+
+    expect(wrapper.get('a[aria-label="Previous item"]').attributes('data-to')).toContain('"id":"11"');
+    expect(wrapper.get('a[aria-label="Next item"]').attributes('data-to')).toContain('"id":"13"');
+
+    useCreatorReadingStore().save('166', {
+      creator: { id: 166, folderIds: [18] } as never,
+      items: [],
+      total: 0,
+      nextPage: 2,
+      hasMore: false,
+      scrollY: 0
+    });
+    await flushPromises();
+
+    expect(wrapper.find('a[aria-label="Previous item"]').exists()).toBe(false);
+    expect(wrapper.find('a[aria-label="Next item"]').exists()).toBe(false);
+  });
+
+  it('toggles docked modal details on desktop landscape and collapses into a drawer on portrait desktop', async () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1280 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 800 });
+
+    const wrapper = mount(PostViewer, {
+      props: {
+        image: createImageDetail(12, { previousImageId: null, nextImageId: null }),
+        isModal: true
+      },
+      global: { stubs: globalStubs }
+    });
+    await flushPromises();
+
+    expect(wrapper.classes()).toContain('viewer--details-docked');
+    expect(wrapper.get('aside.viewer__sidebar').classes()).not.toContain('viewer__sidebar--hidden');
+
+    await wrapper.get('button.viewer__sidebar-toggle').trigger('click');
+    await flushPromises();
+
+    expect(wrapper.classes()).not.toContain('viewer--details-docked');
+    expect(wrapper.get('aside.viewer__sidebar').classes()).toContain('viewer__sidebar--hidden');
+
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1080 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 1920 });
+    window.dispatchEvent(new Event('resize'));
+    await flushPromises();
+
+    expect(wrapper.get('aside.viewer__sidebar').classes()).toContain('viewer__sidebar--drawer');
+    expect(wrapper.get('aside.viewer__sidebar').classes()).not.toContain('viewer__sidebar--drawer-open');
   });
 
   it('shows the cover action for videos and uses the current item id when setting cover', async () => {

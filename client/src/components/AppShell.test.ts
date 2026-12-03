@@ -18,7 +18,11 @@ async function setup() {
   await router.isReady();
   const wrapper = mount(AppShell, { global: { plugins: [createPinia(), router], stubs: {
     TopNav: true,
-    SidebarNav: { props: ['expanded'], emits: ['expanded-change'], template: '<button data-test="sidebar-intent" :aria-expanded="expanded" @click="$emit(\'expanded-change\', !expanded)">Change interaction intent</button>' }
+    SidebarNav: {
+      props: ['expanded'],
+      emits: ['expanded-change', 'open-display-preferences'],
+      template: '<div><button data-test="sidebar-intent" :aria-expanded="expanded" @click="$emit(\'expanded-change\', !expanded)">Change interaction intent</button><button data-test="open-display-prefs" class="sidebar__more" @click="$emit(\'open-display-preferences\', $event.currentTarget)">More</button></div>'
+    }
   } } });
   await flushPromises();
   return { wrapper, router, toggle: () => wrapper.get('[data-test="sidebar-intent"]') };
@@ -100,5 +104,27 @@ describe('sidebar interaction state', () => {
     await flushPromises();
     expect(wrapper.text()).toContain(expectedZh);
     expect(wrapper.text()).not.toContain(oldEn);
+  });
+
+  it('opens DisplayPreferencesDialog from navigation, closes on Done, and dismisses on route change', async () => {
+    const { wrapper, router } = await setup();
+    expect(document.body.querySelector('dialog.display-preferences-dialog')).toBeNull();
+
+    await wrapper.get('[data-test="open-display-prefs"]').trigger('click');
+    await flushPromises();
+    expect(document.body.querySelector('dialog.display-preferences-dialog')).not.toBeNull();
+
+    const doneButton = document.body.querySelector<HTMLButtonElement>('dialog.display-preferences-dialog button.btn-primary');
+    doneButton?.click();
+    await flushPromises();
+    expect(document.body.querySelector('dialog.display-preferences-dialog')).toBeNull();
+
+    await wrapper.get('[data-test="open-display-prefs"]').trigger('click');
+    await flushPromises();
+    expect(document.body.querySelector('dialog.display-preferences-dialog')).not.toBeNull();
+
+    await router.push('/library');
+    await flushPromises();
+    expect(document.body.querySelector('dialog.display-preferences-dialog')).toBeNull();
   });
 });

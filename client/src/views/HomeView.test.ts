@@ -10,6 +10,8 @@ import { useFeedStore } from '../stores/feed';
 import { useFoldersStore } from '../stores/folders';
 import { useMomentsStore } from '../stores/moments';
 import { useAuthStore } from '../stores/auth';
+import { useFitTallMediaPreference } from '../composables/useFitTallMediaPreference';
+import { useSuggestedFoldersPreference } from '../composables/useSuggestedFoldersPreference';
 import * as galleryApi from '../api/gallery';
 import HomeView from './HomeView.vue';
 
@@ -137,6 +139,9 @@ describe('HomeView', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     vi.restoreAllMocks();
+    window.localStorage.clear();
+    useSuggestedFoldersPreference().setEnabled(true);
+    useFitTallMediaPreference().setEnabled(false);
     vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => {
       queueMicrotask(() => callback(0));
       return 1;
@@ -146,6 +151,11 @@ describe('HomeView', () => {
       configurable: true,
       writable: true,
       value: 1280
+    });
+    Object.defineProperty(window, 'innerHeight', {
+      configurable: true,
+      writable: true,
+      value: 800
     });
   });
 
@@ -577,6 +587,50 @@ describe('HomeView', () => {
     await flushPromises();
 
     expect(window.sessionStorage.getItem('cosgallery-home-mode-covers')).toBeNull();
+    wrapper.unmount();
+  });
+
+  it('hides suggested folders and widens the desktop feed when suggested folders preference is off', async () => {
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1200);
+    useAppStore().$patch({ stats: createAppStatus({ isScanning: false }) });
+    useFoldersStore().items = [recommendationFolder(1), recommendationFolder(2)];
+    vi.spyOn(useFeedStore(), 'loadInitial').mockResolvedValue();
+    vi.spyOn(useMomentsStore(), 'fetchMoments').mockResolvedValue();
+
+    const wrapper = mountHomeView();
+    await flushPromises();
+
+    expect(wrapper.find('aside').exists()).toBe(true);
+    expect(wrapper.classes()).not.toContain('home-layout--wide-feed');
+
+    useSuggestedFoldersPreference().setEnabled(false);
+    await flushPromises();
+
+    expect(wrapper.find('aside').exists()).toBe(false);
+    expect(wrapper.classes()).toContain('home-layout--wide-feed');
+    expect(wrapper.classes()).toContain('home-layout--compact');
+    wrapper.unmount();
+  });
+
+  it('threads fitTallMedia to FeedList only on desktop widths', async () => {
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1200);
+    useAppStore().$patch({ stats: createAppStatus({ isScanning: false }) });
+    useFeedStore().items = [createMomentCapsule('feed-1', 'Feed').coverImage];
+    useFeedStore().initialized = true;
+    vi.spyOn(useFeedStore(), 'loadInitial').mockResolvedValue();
+    vi.spyOn(useMomentsStore(), 'fetchMoments').mockResolvedValue();
+
+    useFitTallMediaPreference().setEnabled(true);
+    const wrapper = mountHomeView();
+    await flushPromises();
+
+    expect(wrapper.findComponent({ name: 'FeedList' }).props('fitTallMedia')).toBe(true);
+
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 640 });
+    window.dispatchEvent(new Event('resize'));
+    await flushPromises();
+
+    expect(wrapper.findComponent({ name: 'FeedList' }).props('fitTallMedia')).toBe(false);
     wrapper.unmount();
   });
 });
