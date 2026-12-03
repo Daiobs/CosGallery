@@ -3509,7 +3509,12 @@ class ScannerService {
       if (!normalizedSource || isExemptPath(normalizedSource)) return;
       const memberRows = activePostImagesStmt.all(postId) as Array<{ relative_path: string }>;
       for (const row of memberRows) {
-        addFileCandidate(row.relative_path);
+        const normalizedImg = normalizePath(row.relative_path);
+        // Only probe member paths that still belong to the retiring post's source_path;
+        // files already move-reconciled into an active destination work belong to the new work.
+        if (normalizedImg === normalizedSource || normalizedImg.startsWith(`${normalizedSource}/`)) {
+          addFileCandidate(normalizedImg);
+        }
       }
       if (dirSpec) {
         candidateWorkDirs.set(normalizedSource, dirSpec);
