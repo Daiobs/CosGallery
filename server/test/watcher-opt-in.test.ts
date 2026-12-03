@@ -1,8 +1,16 @@
+import { EventEmitter } from 'node:events';
 import path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-type WatcherAllListener = (eventName: string, absolutePath: string) => void;
+class FakeFSWatcher extends EventEmitter {
+  close: ReturnType<typeof vi.fn>;
+
+  constructor(closeMock: ReturnType<typeof vi.fn>) {
+    super();
+    this.close = closeMock;
+  }
+}
 
 describe.sequential('watcher opt-in and bounded queue', () => {
   const galleryRoot = path.resolve(path.sep, 'gallery');
@@ -25,17 +33,8 @@ describe.sequential('watcher opt-in and bounded queue', () => {
     scanAllImpl?: (...args: unknown[]) => Promise<unknown>;
     scanChangedPathsImpl?: (...args: unknown[]) => Promise<unknown>;
   } = {}) {
-    let listener: WatcherAllListener | null = null;
     const closeMock = vi.fn().mockResolvedValue(undefined);
-    const fakeWatcher = {
-      on: vi.fn((event: string, cb: WatcherAllListener) => {
-        if (event === 'all') {
-          listener = cb;
-        }
-        return fakeWatcher;
-      }),
-      close: closeMock
-    };
+    const fakeWatcher = new FakeFSWatcher(closeMock);
     const watchMock = vi.fn(() => fakeWatcher);
     const scanAllMock = vi.fn(options.scanAllImpl ?? (async () => ({ status: 'completed' })));
     const scanChangedPathsMock = vi.fn(options.scanChangedPathsImpl ?? (async () => ({ status: 'completed' })));
@@ -87,6 +86,7 @@ describe.sequential('watcher opt-in and bounded queue', () => {
     const { watcherService } = await import('../src/services/watcher-service.js');
     return {
       watcherService,
+      fakeWatcher,
       watchMock,
       closeMock,
       scanAllMock,
@@ -94,7 +94,10 @@ describe.sequential('watcher opt-in and bounded queue', () => {
       invalidateCacheMock,
       logErrorMock,
       emitEvent: (eventName: string, relativePath: string) => {
-        listener?.(eventName, path.join(galleryRoot, relativePath));
+        fakeWatcher.emit('all', eventName, path.join(galleryRoot, relativePath));
+      },
+      emitError: (error: unknown) => {
+        fakeWatcher.emit('error', error);
       }
     };
   }
@@ -215,5 +218,30 @@ describe.sequential('watcher opt-in and bounded queue', () => {
     expect(idleSettled).toBe(true);
     expect(harness.logErrorMock).not.toHaveBeenCalled();
     expect(harness.invalidateCacheMock).not.toHaveBeenCalled();
+  });
+
+  it('subscribes to chokidar error events, logs without crashing, and keeps watching subsequent changes', async () => {
+    const harness = await loadWatcherHarness({ isDevelopment: true, galleryWatchEnabled: true });
+    await harness.watcherService.start();
+
+    expect(harness.fakeWatcher.listenerCount('error')).toBeGreaterThanOrEqual(1);
+
+    const epermError = Object.assign(new Error('EPERM: operation not permitted, watch'), { code: 'EPERM' });
+    expect(() => harness.emitError(epermError)).not.toThrow();
+    expect(() => harness.emitError('transient watch warning')).not.toThrow();
+    expect(harness.logErrorMock).toHaveBeenNthCalledWith(1, 'Gallery watcher error', epermError.message);
+    expect(harness.logErrorMock).toHaveBeenNthCalledWith(2, 'Gallery watcher error', 'transient watch warning');
+
+    // Subsequent file events continue to schedule and execute scans normally.
+    harness.emitEvent('add', 'creatorA/work1/recovered.jpg');
+    await vi.advanceTimersByTimeAsync(700);
+    expect(harness.scanChangedPathsMock).toHaveBeenCalledTimes(1);
+    expect(harness.scanChangedPathsMock).toHaveBeenCalledWith(['creatorA/work1/recovered.jpg'], 'watcher');
+
+    // Late error events after stop() are ignored cleanly without throwing or logging.
+    harness.logErrorMock.mockClear();
+    await harness.watcherService.stop();
+    expect(() => harness.emitError(new Error('late close error'))).not.toThrow();
+    expect(harness.logErrorMock).not.toHaveBeenCalled();
   });
 });

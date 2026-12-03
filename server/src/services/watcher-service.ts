@@ -46,11 +46,19 @@ class WatcherService {
       return;
     }
 
-    this.watcher = chokidar.watch(appConfig.galleryRoot, {
+    const watcher = chokidar.watch(appConfig.galleryRoot, {
       ignoreInitial: true
     });
+    this.watcher = watcher;
 
-    this.watcher.on('all', (eventName: string, absolutePath: string) => {
+    watcher.on('error', (error: unknown) => {
+      if (this.watcher !== watcher || shutdownCoordinator.isDraining()) {
+        return;
+      }
+      log.error('Gallery watcher error', error instanceof Error ? error.message : String(error));
+    });
+
+    watcher.on('all', (eventName: string, absolutePath: string) => {
       const relativePath = getRelativeGalleryPath(appConfig.galleryRoot, absolutePath);
       if (!relativePath || isHiddenPath(relativePath)) {
         return;
