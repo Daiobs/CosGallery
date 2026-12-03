@@ -2,6 +2,7 @@ import { defineStore } from 'pinia';
 import type { RouteLocationNormalized } from 'vue-router';
 
 import {
+  acknowledgeScanIssues,
   fetchAdminScanProgress,
   fetchAdminStats,
   fetchScanProgress,
@@ -15,7 +16,7 @@ import {
   syncDocumentLanguage,
   type SupportedLocale
 } from '../locales';
-import { ACCENT_COLORS, type AccentColor, type AppStatus, type FeedMode, type FolderImageOrder, type ReelsFeedMode, type ScanProgress } from '../types/api';
+import { ACCENT_COLORS, type AccentColor, type AppStatus, type FeedMode, type FolderImageOrder, type ReelsFeedMode, type ScanProgress, type ScanRunSummary } from '../types/api';
 import { clearCachedGalleryStatistics, clearCachedModeCovers } from '../utils/home-feed-cache';
 import { useAuthStore } from './auth';
 
@@ -36,6 +37,9 @@ interface AppState {
   statsPollFailures: number;
   statsPollTimer: number | null;
   statsPollInFlight: boolean;
+  acknowledgedScanResults: string[];
+  scanAcknowledgementPending: boolean;
+  scanAcknowledgementError: boolean;
 }
 
 const THEME_STORAGE_KEY = 'foldergram-theme';
@@ -53,6 +57,10 @@ const initialStatusRequests = new WeakMap<object, { key: string; promise: Promis
 function accessContextKey() {
   const auth = useAuthStore();
   return JSON.stringify([auth.role, auth.authenticated, auth.enabled, auth.accessMode, auth.capabilities]);
+}
+
+export function scanResultIdentityKey(result: Pick<ScanRunSummary, 'id' | 'started_at' | 'finished_at'>): string {
+  return `${result.id}/${result.started_at}/${result.finished_at ?? ''}`;
 }
 
 function parseStoredRecentFolderSlugs(value: string | null): string[] {
@@ -108,7 +116,10 @@ export const useAppStore = defineStore('app', {
     imageModalBackgroundPath: null,
     statsPollFailures: 0,
     statsPollTimer: null,
-    statsPollInFlight: false
+    statsPollInFlight: false,
+    acknowledgedScanResults: [],
+    scanAcknowledgementPending: false,
+    scanAcknowledgementError: false
   }),
   getters: {
     isLibraryUnavailable: (state) => state.stats?.storage.available === false,
@@ -126,7 +137,15 @@ export const useAppStore = defineStore('app', {
     nestedFolderTitleFormat: (state) => state.stats?.preferences.nestedFolderTitleFormat ?? 'folder',
     treatStoriesAsFolders: (state) => state.stats?.preferences.treatStoriesAsFolders === true,
     treatCarouselsAsFolders: (state) => state.stats?.preferences.treatCarouselsAsFolders === true,
-    isCarouselsReconciliationPending: (state) => state.stats?.carouselsMigration?.reconciliationPending === true
+    isCarouselsReconciliationPending: (state) => state.stats?.carouselsMigration?.reconciliationPending === true,
+    unacknowledgedScanIssues: (state): ScanRunSummary[] => {
+      const issues = state.stats?.scan.recentIssues ?? [];
+      if (state.acknowledgedScanResults.length === 0) {
+        return issues;
+      }
+      const acknowledged = new Set(state.acknowledgedScanResults);
+      return issues.filter((result) => !acknowledged.has(scanResultIdentityKey(result)));
+    }
   },
   actions: {
     persistOpenedFolderState() {
@@ -293,6 +312,55 @@ export const useAppStore = defineStore('app', {
       this.imageModalBackgroundPath = null;
     },
 
+    isScanResultAcknowledged(result: Pick<ScanRunSummary, 'id' | 'started_at' | 'finished_at'>): boolean {
+      return this.acknowledgedScanResults.includes(scanResultIdentityKey(result));
+    },
+
+    async acknowledgeScanResults(results: readonly ScanRunSummary[]): Promise<boolean> {
+      const terminalResults = results.filter((result): result is ScanRunSummary & { finished_at: string } =>
+        Boolean(result && typeof result.finished_at === 'string' && result.finished_at.length > 0)
+      );
+      if (terminalResults.length === 0 || !this.shouldUseAdminScanProgress() || this.scanAcknowledgementPending) {
+        return false;
+      }
+
+      const keys = terminalResults.map(scanResultIdentityKey);
+      if (keys.every((key) => this.acknowledgedScanResults.includes(key))) {
+        return true;
+      }
+
+      const contextKey = accessContextKey();
+      this.scanAcknowledgementPending = true;
+      this.scanAcknowledgementError = false;
+      try {
+        const response = await acknowledgeScanIssues(terminalResults);
+        if (accessContextKey() !== contextKey) {
+          return false;
+        }
+        // Keep an older in-flight poll from restoring issues already saved as acknowledged.
+        this.acknowledgedScanResults = [...new Set([...this.acknowledgedScanResults, ...keys])].slice(-50);
+        if (this.stats?.scan) {
+          const nextIssues = response.recentIssues ?? (this.stats.scan.recentIssues ?? []).filter(
+            (entry) => !this.acknowledgedScanResults.includes(scanResultIdentityKey(entry))
+          );
+          this.stats.scan = {
+            ...this.stats.scan,
+            recentIssues: nextIssues
+          };
+        }
+        return true;
+      } catch {
+        if (accessContextKey() === contextKey) {
+          this.scanAcknowledgementError = true;
+        }
+        return false;
+      } finally {
+        if (accessContextKey() === contextKey) {
+          this.scanAcknowledgementPending = false;
+        }
+      }
+    },
+
     markLibraryRebuildStarted() {
       if (!this.stats) {
         return;
@@ -415,6 +483,9 @@ export const useAppStore = defineStore('app', {
       this.loadingStats = false;
       this.error = null;
       this.imageModalBackgroundPath = null;
+      this.acknowledgedScanResults = [];
+      this.scanAcknowledgementPending = false;
+      this.scanAcknowledgementError = false;
       clearCachedGalleryStatistics();
       clearCachedModeCovers();
     },

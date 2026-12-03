@@ -695,6 +695,21 @@ export function fetchAdminScanProgress() {
   return requestJson<ScanProgress>('/api/admin/scan-progress');
 }
 
+export function acknowledgeScanIssues(
+  results: readonly Pick<import('../types/api').ScanRunSummary, 'id' | 'started_at' | 'finished_at'>[]
+) {
+  return requestJson<{ ok: boolean; recentIssues?: import('../types/api').ScanRunSummary[] }>(
+    '/api/admin/scan-issues/acknowledge',
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        results: results.map(({ id, started_at, finished_at }) => ({ id, started_at, finished_at }))
+      })
+    }
+  );
+}
+
 export function fetchAuthStatus() {
   return requestJson<AuthStatus>('/api/auth/status');
 }

@@ -483,16 +483,24 @@
       }
     },
     "notices": {
+      "deletionRecovery": {
+        "eyebrow": "删除恢复警告",
+        "title": "{count} 个永久删除操作需要处理",
+        "description": "CosGallery 无法安全完成或回滚该操作。隔离文件和日志保持不变，服务器和图库仍可使用。",
+        "postLabel": "帖子 {postId}"
+      },
       "scanWarning": {
         "eyebrow": "扫描警告",
         "title": "扫描完成，发现 {count} 个结构警告",
-        "title_plural": "扫描完成，发现 {count} 个结构警告"
+        "title_plural": "扫描完成，发现 {count} 个结构警告",
+        "dismissAria": "确认已查看扫描警告"
       },
       "scanError": {
         "eyebrow": "扫描需要注意",
         "title": "上一次扫描已完成，但包含错误",
         "fullReportPrefix": "完整报告：",
         "dismissAria": "关闭扫描警告",
+        "acknowledgeError": "无法保存确认状态，请重试。",
         "actionNote": "重新运行一次图库扫描，以重试失败的媒体并补齐缺失的缩略图或预览图。",
         "messages": {
           "genericNoDetails": "上一次运行期间有部分媒体处理失败。请再次扫描图库，以重试遗漏的文件和衍生资源生成。",
@@ -501,6 +509,14 @@
           "withSample": "上一次运行期间有部分媒体处理失败。请查看下面的示例错误，然后再次扫描图库，以重试遗漏的文件和衍生资源生成。"
         },
         "detailMore": "{line}（另有 {count} 条）"
+      },
+      "earlierScanIssues": {
+        "eyebrow": "较早的扫描需要处理",
+        "title": "较早的扫描记录包含异常或警告",
+        "description": "请核对以下较早的未完成或含警告扫描结果，确认后可标记为已查看。",
+        "acknowledgeButton": "确认已查看",
+        "acknowledgeCountButton": "确认已查看 {count} 个结果",
+        "entryLabel": "扫描 #{id}"
       },
       "ignoredRootMedia": {
         "dismissAria": "关闭图库根目录警告",
@@ -703,7 +719,8 @@
           "runtimeMismatch": "Node 主版本不一致",
           "lowSpace": "{count} 个卷空间偏低",
           "nonDailyRecovery": "{count} 个非每日恢复点",
-          "activeOps": "{count} 项进行中操作"
+          "activeOps": "{count} 项进行中操作",
+          "deletionRecovery": "{count} 项删除恢复警告"
         },
         "runtime": {
           "title": "运行时与构建配对",

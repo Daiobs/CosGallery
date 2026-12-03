@@ -483,16 +483,24 @@
       }
     },
     "notices": {
+      "deletionRecovery": {
+        "eyebrow": "Deletion Recovery Warning",
+        "title": "{count} permanent deletion needs attention",
+        "description": "CosGallery could not safely finish or roll back the operation. The quarantined files and journal were left untouched. The server and library remain available.",
+        "postLabel": "Post {postId}"
+      },
       "scanWarning": {
         "eyebrow": "Scan Warning",
         "title": "Scan completed with {count} structural warning",
-        "title_plural": "Scan completed with {count} structural warnings"
+        "title_plural": "Scan completed with {count} structural warnings",
+        "dismissAria": "Acknowledge scan warning"
       },
       "scanError": {
         "eyebrow": "Scan Needs Attention",
         "title": "The last scan completed with errors",
         "fullReportPrefix": "Full report:",
         "dismissAria": "Dismiss scan warning",
+        "acknowledgeError": "Could not save the acknowledgement. Please try again.",
         "actionNote": "Run a new library scan to retry failed media and fill in any missing thumbnails or previews.",
         "messages": {
           "genericNoDetails": "Some media failed during the last run. Scan the library again to retry any missed files and derivative generation.",
@@ -501,6 +509,14 @@
           "withSample": "Some media failed during the last run. Review the sample error below, then scan the library again to retry any missed files and derivative generation."
         },
         "detailMore": "{line} (+{count} more)"
+      },
+      "earlierScanIssues": {
+        "eyebrow": "Earlier Scan Needs Attention",
+        "title": "Earlier scan reported issues",
+        "description": "Review earlier unfinished or warning scan results below, then acknowledge them once checked.",
+        "acknowledgeButton": "Acknowledge",
+        "acknowledgeCountButton": "Acknowledge {count} results",
+        "entryLabel": "Scan #{id}"
       },
       "ignoredRootMedia": {
         "dismissAria": "Dismiss gallery root warning",
@@ -703,7 +719,8 @@
           "runtimeMismatch": "Node major mismatch",
           "lowSpace": "{count} low-space volume(s)",
           "nonDailyRecovery": "{count} non-daily recovery point(s)",
-          "activeOps": "{count} active task(s)"
+          "activeOps": "{count} active task(s)",
+          "deletionRecovery": "{count} deletion recovery warning(s)"
         },
         "runtime": {
           "title": "Runtime & Build Pairing",

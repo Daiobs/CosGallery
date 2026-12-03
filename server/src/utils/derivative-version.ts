@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import { renameSync } from 'node:fs';
 import path from 'node:path';
 import { appConfig } from '../config/env.js';
+import { isNonemptyDerivative } from './derivative-cache.js';
 import { PREVIEW_MAX_WIDTH, THUMBNAIL_SIZE } from './image-utils.js';
 import { withDerivativeOutputWrite } from '../services/derivative-output-lock.js';
 import {
@@ -82,6 +83,7 @@ export async function readDerivativeStampFile(stampFilePath: string): Promise<De
       parsed.version.length === 0 ||
       typeof parsed.size !== 'number' ||
       !Number.isFinite(parsed.size) ||
+      parsed.size <= 0 ||
       typeof parsed.mtimeMs !== 'number' ||
       !Number.isFinite(parsed.mtimeMs)
     ) {
@@ -101,12 +103,23 @@ export async function readDerivativeStampFile(stampFilePath: string): Promise<De
 export async function hasCurrentDerivative(output: string, version: string): Promise<boolean> {
   try {
     const [stat, stamp] = await Promise.all([fs.stat(output), readDerivativeStampFile(derivativeStampPath(output))]);
-    return stat.isFile() && stamp !== null && stamp.version === version && stamp.size === stat.size && stamp.mtimeMs === stat.mtimeMs;
+    return (
+      stat.isFile() &&
+      stat.size > 0 &&
+      stamp !== null &&
+      stamp.size > 0 &&
+      stamp.version === version &&
+      stamp.size === stat.size &&
+      stamp.mtimeMs === stat.mtimeMs
+    );
   } catch { return false; }
 }
 
 export async function stampDerivative(output: string, version: string): Promise<void> {
   const stat = await fs.stat(output);
+  if (!stat.isFile() || stat.size <= 0) {
+    throw new Error('Refusing to stamp an empty derivative file.');
+  }
   const target = derivativeStampPath(output);
   const temporary = `${target}.${randomUUID()}.tmp`;
   try {
@@ -132,6 +145,9 @@ export async function writeVersionedDerivative(
     const temporary = path.join(path.dirname(output), `.${path.basename(output, path.extname(output))}.${randomUUID()}.tmp${path.extname(output)}`);
     try {
       await write(temporary);
+      if (!(await isNonemptyDerivative(temporary))) {
+        throw new Error('Derivative generator produced an empty file.');
+      }
       const after = await fs.stat(source);
       if (derivativeSourceVersion(after.size, after.mtimeMs) !== sourceVersion) {
         throw new SourceIndexOutdatedError();

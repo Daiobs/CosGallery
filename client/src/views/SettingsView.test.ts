@@ -2024,6 +2024,103 @@ describe('SettingsView', () => {
       expect(wrapper.find('[data-test="settings-diagnostics-error"]').exists()).toBe(false);
       wrapper.unmount();
     });
+
+    it('shows a persistent deletion recovery warning banner and diagnostics badge when recovery fails', async () => {
+      useAppStore().$patch({ stats: createAppStatus() });
+      vi.spyOn(galleryApi, 'fetchPlacesStatus').mockResolvedValue(createPlacesStatus());
+      const failure = {
+        journalName: 'operation-1.json',
+        operationId: 'operation-1',
+        postId: 6070,
+        folderSlug: 'photos',
+        createdAt: '2026-08-29T15:14:55.472Z',
+        message: 'Unable to restore 1 quarantined deletion target(s)'
+      };
+      const stats = createAppStats();
+      stats.deletionRecovery = { failedCount: 1, failures: [failure] };
+      vi.spyOn(galleryApi, 'fetchAdminStats').mockResolvedValue(stats);
+      vi.spyOn(galleryApi, 'fetchAdminDiagnostics').mockResolvedValue(
+        createAdminDiagnosticsResponse({
+          deletionRecovery: { failedCount: 1, failures: [failure] }
+        })
+      );
+
+      const wrapper = mountSettingsView();
+      await flushPromises();
+
+      const warning = wrapper.get('[data-test="deletion-recovery-warning"]');
+      expect(warning.text()).toContain('1 permanent deletion needs attention');
+      expect(warning.text()).toContain('Post 6070');
+      expect(warning.text()).toContain('The server and library remain available.');
+
+      await openStatusTab(wrapper);
+      expect(wrapper.get('[data-test="diagnostics-badge-deletion-recovery"]').text()).toContain('1 deletion recovery warning');
+      wrapper.unmount();
+    });
+
+    it('persists scan warning acknowledgements to the server, retries failures, and surfaces new warnings', async () => {
+      const warningScan = {
+        id: 21,
+        started_at: '2026-12-01T10:00:00.000Z',
+        finished_at: '2026-12-01T10:00:12.000Z',
+        status: 'completed' as const,
+        scanned_files: 50,
+        new_files: 3,
+        updated_files: 0,
+        removed_files: 0,
+        error_text: null,
+        warning_count: 1,
+        warning_text: 'Ignored oversized carousel directory.'
+      };
+      const earlierFailure = {
+        ...warningScan,
+        id: 19,
+        started_at: '2026-11-30T10:00:00.000Z',
+        finished_at: '2026-11-30T10:00:12.000Z',
+        status: 'failed' as const,
+        error_text: 'Scan interrupted by server restart.',
+        warning_count: 0,
+        warning_text: null
+      };
+
+      const stats = createAppStats();
+      stats.lastScan = warningScan;
+      stats.scan.lastCompletedScan = warningScan;
+      stats.scan.recentIssues = [warningScan, earlierFailure];
+      useAppStore().$patch({ stats });
+      vi.spyOn(galleryApi, 'fetchPlacesStatus').mockResolvedValue(createPlacesStatus());
+      vi.spyOn(galleryApi, 'fetchAdminStats').mockResolvedValue(stats);
+      const acknowledgeSpy = vi
+        .spyOn(galleryApi, 'acknowledgeScanIssues')
+        .mockRejectedValueOnce(new Error('Database busy'))
+        .mockResolvedValueOnce({ ok: true, recentIssues: [earlierFailure] })
+        .mockResolvedValueOnce({ ok: true, recentIssues: [] });
+
+      const wrapper = mountSettingsView();
+      await flushPromises();
+
+      expect(wrapper.find('[data-test="scan-warning-banner"]').exists()).toBe(true);
+      expect(wrapper.find('[data-test="earlier-scan-issues-notice"]').exists()).toBe(true);
+
+      // Failed save keeps the warning visible and shows an inline alert.
+      await wrapper.get('[data-test="dismiss-scan-warning-button"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.get('[data-test="scan-acknowledgement-error"]').text()).toContain('Could not save the acknowledgement');
+      expect(wrapper.find('[data-test="scan-warning-banner"]').exists()).toBe(true);
+
+      // Retry succeeds and hides the warning banner while leaving the earlier issue visible.
+      await wrapper.get('[data-test="dismiss-scan-warning-button"]').trigger('click');
+      await flushPromises();
+      expect(acknowledgeSpy).toHaveBeenCalledTimes(2);
+      expect(wrapper.find('[data-test="scan-warning-banner"]').exists()).toBe(false);
+      expect(wrapper.find('[data-test="earlier-scan-issues-notice"]').exists()).toBe(true);
+
+      // Acknowledge the earlier issue too.
+      await wrapper.get('[data-test="acknowledge-earlier-scan-issues-button"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.find('[data-test="earlier-scan-issues-notice"]').exists()).toBe(false);
+      wrapper.unmount();
+    });
   });
 
 });

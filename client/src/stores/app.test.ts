@@ -2,16 +2,18 @@ import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { DEFAULT_LOCALE, i18n } from '../locales';
-import { ACCENT_COLORS, type AppStatus } from '../types/api';
-import { useAppStore } from './app';
+import { ACCENT_COLORS, type AppStatus, type ScanRunSummary } from '../types/api';
+import { scanResultIdentityKey, useAppStore } from './app';
 import { useAuthStore } from './auth';
 
 const {
+  acknowledgeScanIssuesMock,
   fetchAdminScanProgressMock,
   fetchAdminStatsMock,
   fetchScanProgressMock,
   fetchStatusMock
 } = vi.hoisted(() => ({
+  acknowledgeScanIssuesMock: vi.fn(),
   fetchAdminScanProgressMock: vi.fn(),
   fetchAdminStatsMock: vi.fn(),
   fetchScanProgressMock: vi.fn(),
@@ -19,6 +21,7 @@ const {
 }));
 
 vi.mock('../api/gallery', () => ({
+  acknowledgeScanIssues: acknowledgeScanIssuesMock,
   fetchAdminScanProgress: fetchAdminScanProgressMock,
   fetchAdminStats: fetchAdminStatsMock,
   fetchScanProgress: fetchScanProgressMock,
@@ -150,6 +153,7 @@ describe('useAppStore locale preferences', () => {
     document.documentElement.lang = '';
     delete document.documentElement.dataset.accent;
     i18n.global.locale.value = DEFAULT_LOCALE;
+    acknowledgeScanIssuesMock.mockReset().mockResolvedValue({ ok: true, recentIssues: [] });
     fetchAdminScanProgressMock.mockReset();
     fetchAdminStatsMock.mockReset();
     fetchScanProgressMock.mockReset();
@@ -436,5 +440,95 @@ describe('useAppStore locale preferences', () => {
     expect(i18n.global.locale.value).toBe('es');
     expect(document.documentElement.lang).toBe('es');
     expect(window.localStorage.getItem('foldergram-locale')).toBe('es');
+  });
+
+  describe('scan issue acknowledgements', () => {
+    const issue: ScanRunSummary = {
+      id: 12,
+      started_at: '2026-12-01T10:00:00.000Z',
+      finished_at: '2026-12-01T10:00:10.000Z',
+      status: 'completed_with_errors',
+      scanned_files: 40,
+      new_files: 2,
+      updated_files: 0,
+      removed_files: 0,
+      error_text: 'Sample scan error',
+      warning_count: 0,
+      warning_text: null
+    };
+    const olderIssue: ScanRunSummary = {
+      ...issue,
+      id: 10,
+      started_at: '2026-11-30T10:00:00.000Z',
+      finished_at: '2026-11-30T10:00:10.000Z',
+      status: 'completed',
+      error_text: null,
+      warning_count: 1,
+      warning_text: 'Structural warning'
+    };
+
+    it('waits for server persistence before dismissing issues and ignores duplicate clicks', async () => {
+      const store = useAppStore();
+      const status = createAppStatus();
+      store.stats = { ...status, scan: { ...status.scan, recentIssues: [issue, olderIssue] } };
+
+      let resolveSave!: (value: { ok: boolean; recentIssues: ScanRunSummary[] }) => void;
+      acknowledgeScanIssuesMock.mockReturnValueOnce(new Promise((resolve) => { resolveSave = resolve; }));
+
+      const first = store.acknowledgeScanResults(store.unacknowledgedScanIssues);
+      expect(store.scanAcknowledgementPending).toBe(true);
+      expect(store.unacknowledgedScanIssues).toHaveLength(2);
+
+      const duplicate = await store.acknowledgeScanResults(store.unacknowledgedScanIssues);
+      expect(duplicate).toBe(false);
+      expect(acknowledgeScanIssuesMock).toHaveBeenCalledTimes(1);
+
+      resolveSave({ ok: true, recentIssues: [] });
+      expect(await first).toBe(true);
+      expect(store.scanAcknowledgementPending).toBe(false);
+      expect(store.unacknowledgedScanIssues).toEqual([]);
+      expect(store.isScanResultAcknowledged(issue)).toBe(true);
+
+      // A stale poll containing the already-saved issues stays filtered out.
+      store.updateScanProgress({ ...store.stats.scan, recentIssues: [issue, olderIssue] });
+      expect(store.unacknowledgedScanIssues).toEqual([]);
+    });
+
+    it('keeps issues visible when saving fails and supports retry', async () => {
+      acknowledgeScanIssuesMock
+        .mockRejectedValueOnce(new Error('Database unavailable'))
+        .mockResolvedValueOnce({ ok: true, recentIssues: [] });
+      const store = useAppStore();
+      const status = createAppStatus();
+      store.stats = { ...status, scan: { ...status.scan, recentIssues: [issue] } };
+
+      expect(await store.acknowledgeScanResults([issue])).toBe(false);
+      expect(store.scanAcknowledgementPending).toBe(false);
+      expect(store.scanAcknowledgementError).toBe(true);
+      expect(store.unacknowledgedScanIssues.map(scanResultIdentityKey)).toEqual([scanResultIdentityKey(issue)]);
+
+      expect(await store.acknowledgeScanResults([issue])).toBe(true);
+      expect(store.scanAcknowledgementError).toBe(false);
+      expect(store.unacknowledgedScanIssues).toEqual([]);
+    });
+
+    it('ignores late responses after access context changes and resets state on logout', async () => {
+      const store = useAppStore();
+      const status = createAppStatus();
+      store.stats = { ...status, scan: { ...status.scan, recentIssues: [issue] } };
+      let resolveSave!: (value: { ok: boolean; recentIssues: ScanRunSummary[] }) => void;
+      acknowledgeScanIssuesMock.mockReturnValueOnce(new Promise((resolve) => { resolveSave = resolve; }));
+
+      const pending = store.acknowledgeScanResults([issue]);
+      useAuthStore().capabilities.canAccessSettings = false;
+      resolveSave({ ok: true, recentIssues: [] });
+      expect(await pending).toBe(false);
+      expect(store.isScanResultAcknowledged(issue)).toBe(false);
+
+      store.resetProtectedState();
+      expect(store.acknowledgedScanResults).toEqual([]);
+      expect(store.scanAcknowledgementPending).toBe(false);
+      expect(store.scanAcknowledgementError).toBe(false);
+    });
   });
 });

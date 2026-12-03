@@ -87,11 +87,14 @@ describe('PostViewer work context', () => {
   it.each(['', 'feed', 'likes', 'collection', 'place', 'search'])('retains first-item framing outside work context (%s)', async (context) => {
     const { wrapper } = await render(`?media=702${context ? `&context=${context}` : ''}`, workDetail(mixedOrientationItems()));
     const carousel = wrapper.getComponent(CarouselMediaStage);
+    const shell = wrapper.get('.viewer__media-shell--carousel');
     expect(carousel.props('followActiveAspectRatio')).toBe(false);
+    expect(carousel.props('fitContainer')).toBe(true);
     expect(wrapper.classes()).not.toContain('viewer--work');
     expect(carousel.element.style.getPropertyValue('--work-media-ratio')).toBe('');
     expect(carousel.props('modelValue')).toBe(1);
-    expect(carousel.element.style.aspectRatio).toBe('4000 / 6000');
+    expect((shell.element as HTMLElement).style.getPropertyValue('--viewer-media-aspect-ratio')).toBe('4000 / 6000');
+    expect(carousel.element.style.aspectRatio).toBe('auto');
     expect(carousel.get('img').classes()).toContain('object-contain');
   });
 

@@ -15,6 +15,10 @@ import {
   type LibraryIdentityState
 } from './library-identity-service.js';
 import { getResourceCatalogUpdaterStatus } from './resource-catalog-updater.js';
+import {
+  permanentDeletionService,
+  type PermanentDeletionRecoveryStatus
+} from './permanent-deletion-service.js';
 import { scannerService } from './scanner-service.js';
 import { shutdownCoordinator } from './shutdown-coordinator.js';
 import { storageService, type StorageState } from './storage-service.js';
@@ -106,6 +110,7 @@ export interface AdminDiagnosticsSnapshot {
     activeMediaTrashCount: number;
     activeWorkRemovalTrashCount: number;
   };
+  deletionRecovery: PermanentDeletionRecoveryStatus;
   recoveryPoints: {
     autoEnabled: boolean;
     totalCount: number;
@@ -543,6 +548,7 @@ export async function getAdminDiagnostics(
       lastFailureAt: updaterStatus.lastFailureAt
     },
     operations,
+    deletionRecovery: permanentDeletionService.getRecoveryStatus(),
     recoveryPoints,
     volumes
   };

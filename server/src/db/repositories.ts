@@ -4,7 +4,10 @@ import { invalidateGalleryStatisticsCache } from '../services/gallery-statistics
 import { effectivePostSortSql } from './work-sort-sql.js';
 import { getReelOriginalVersion } from '../utils/reel-source-version.js';
 import { derivativeVersion, derivativeSourceVersion } from '../utils/derivative-version.js';
-import { SHARE_SESSION_SECRET_SETTING_KEY } from '../constants/app-setting-keys.js';
+import {
+  SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX,
+  SHARE_SESSION_SECRET_SETTING_KEY
+} from '../constants/app-setting-keys.js';
 import { normalizeCreatorIdentity } from '../utils/creator-identity.js';
 import { normalizePath, safeJoin } from '../utils/path-utils.js';
 import { resolveUniqueSlug, slugifyFolderName } from '../utils/slug.js';
@@ -1747,6 +1750,44 @@ export const postRepository = {
       return this.findById(matchingPosts[0].post_id);
     }
     return undefined;
+  },
+
+  findByUnambiguousImageMembership(imageIds: number[]): PostRecord | undefined {
+    if (imageIds.length === 0) return undefined;
+    const placeholders = imageIds.map(() => '?').join(',');
+    const owners = database
+      .prepare(`SELECT DISTINCT post_id FROM post_items WHERE image_id IN (${placeholders}) LIMIT 2`)
+      .all(...imageIds) as Array<{ post_id: number }>;
+
+    // New or modified slides may have no owner. Never merge multiple existing posts.
+    return owners.length === 1 ? this.findById(owners[0].post_id) : undefined;
+  },
+
+  listCarouselSourceImages(): Array<{
+    postId: number;
+    sourcePath: string;
+    relativePath: string;
+    fileSize: number;
+    mtimeMs: number;
+    extension: string;
+  }> {
+    return database.prepare(`
+      SELECT posts.id AS postId, posts.source_path AS sourcePath,
+        images.relative_path AS relativePath, images.file_size AS fileSize,
+        images.mtime_ms AS mtimeMs, images.extension
+      FROM post_items
+      INNER JOIN posts ON posts.id = post_items.post_id
+      INNER JOIN images ON images.id = post_items.image_id
+      INNER JOIN folders AS source_folders ON source_folders.id = images.folder_id
+      WHERE source_folders.role = 'carousel_source' AND images.is_deleted = 0
+    `).all() as Array<{
+      postId: number;
+      sourcePath: string;
+      relativePath: string;
+      fileSize: number;
+      mtimeMs: number;
+      extension: string;
+    }>;
   },
 
   isExplicitFolderCover(postId: number): boolean {
@@ -4864,7 +4905,7 @@ export const maintenanceRepository = {
       DELETE FROM folders;
       DELETE FROM folder_scan_state;
       DELETE FROM scan_runs;
-      DELETE FROM app_settings WHERE key = '${SHARE_SESSION_SECRET_SETTING_KEY}';
+      DELETE FROM app_settings WHERE key = '${SHARE_SESSION_SECRET_SETTING_KEY}' OR key LIKE '${SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX}%';
       DELETE FROM sqlite_sequence WHERE name IN ('folders', 'images', 'posts', 'scan_runs');
       `);
     });
@@ -4981,5 +5022,49 @@ export const scanRunRepository = {
     return database
       .prepare('SELECT * FROM scan_runs WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1')
       .get() as ScanRunRecord | undefined;
+  },
+
+  recentIssues(): ScanRunRecord[] {
+    return database.prepare(`
+      SELECT issues.* FROM (
+        SELECT * FROM scan_runs
+        WHERE finished_at IS NOT NULL
+          AND (
+            status IN ('failed', 'completed_with_errors', 'skipped_unavailable')
+            OR (status = 'completed' AND COALESCE(warning_count, 0) > 0)
+          )
+        ORDER BY id DESC
+        LIMIT 10
+      ) AS issues
+      WHERE NOT EXISTS (
+        SELECT 1 FROM app_settings
+        WHERE key = ? || issues.id
+          AND value = issues.started_at || '/' || issues.finished_at
+      )
+      ORDER BY issues.id DESC
+    `).all(SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX) as unknown as ScanRunRecord[];
+  },
+
+  acknowledgeIssues(results: Pick<ScanRunRecord, 'id' | 'started_at' | 'finished_at'>[]): void {
+    if (results.length === 0) {
+      return;
+    }
+    withImmediateTransaction(databaseManager.connection, () => {
+      databaseManager.connection.prepare(`
+        INSERT INTO app_settings (key, value)
+        SELECT ? || scan_runs.id, scan_runs.started_at || '/' || scan_runs.finished_at
+        FROM scan_runs
+        JOIN json_each(?) AS requested
+          ON scan_runs.id = json_extract(requested.value, '$.id')
+          AND scan_runs.started_at = json_extract(requested.value, '$.started_at')
+          AND scan_runs.finished_at = json_extract(requested.value, '$.finished_at')
+        WHERE scan_runs.finished_at IS NOT NULL
+          AND (
+            scan_runs.status IN ('failed', 'completed_with_errors', 'skipped_unavailable')
+            OR (scan_runs.status = 'completed' AND COALESCE(scan_runs.warning_count, 0) > 0)
+          )
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      `).run(SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX, JSON.stringify(results));
+    });
   }
 };

@@ -4,7 +4,7 @@ import { ACCENT_COLORS } from '../types/accent-color.js';
 
 import { AUTH_PASSWORD_MAX_LENGTH, AUTH_PASSWORD_MIN_LENGTH, authService } from '../services/auth-service.js';
 import { ARCHIVE_CATALOG_INBOX_ROOT_SETTING_KEY } from '../constants/app-setting-keys.js';
-import { appSettingsRepository, maintenanceRepository } from '../db/repositories.js';
+import { appSettingsRepository, maintenanceRepository, scanRunRepository } from '../db/repositories.js';
 import {
   ArchiveCatalogPipelineService,
   type ArchiveCatalogPipelineResult
@@ -56,6 +56,7 @@ import { galleryService } from '../services/gallery-service.js';
 import { ReelPlaybackError, resolveReelPlayback, resolveReelMediaPlayback, resolveGalleryMediaPlayback } from '../services/reel-playback-service.js';
 import { serveReelMedia, serveReelPreview } from './reel-media.js';
 import { SourceIndexOutdatedError } from '../utils/derivative-version.js';
+import { applyOriginalMediaHeaders } from '../utils/media-response.js';
 import { requireCapability } from '../middleware/auth-protection.js';
 import { createRateLimiter } from '../middleware/rate-limit.js';
 import {
@@ -2264,6 +2265,8 @@ router.get('/originals/:id', (request, response) => {
     return;
   }
 
+  applyOriginalMediaHeaders(response);
+
   if (query.download) {
     response.download(originalMedia.path, originalMedia.filename);
     return;
@@ -2277,6 +2280,28 @@ const adminMutationRateLimiter = createRateLimiter({
   max: 10,
   message: 'Too many administrative requests. Please try again in a minute.'
 });
+
+const acknowledgeScanIssuesBodySchema = z.object({
+  results: z.array(z.object({
+    id: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    started_at: z.string().datetime({ offset: true }),
+    finished_at: z.string().datetime({ offset: true })
+  }).strict()).min(1).max(10)
+}).strict();
+
+router.post(
+  '/admin/scan-issues/acknowledge',
+  requireCapability('canAccessSettings', 'Admin access is required.'),
+  adminMutationRateLimiter,
+  (request, response) => {
+    const { results } = acknowledgeScanIssuesBodySchema.parse(request.body);
+    scanRunRepository.acknowledgeIssues(results);
+    response.json({
+      ok: true,
+      recentIssues: scanRunRepository.recentIssues()
+    });
+  }
+);
 
 const requireNoScanInProgress = (_request: express.Request, response: express.Response, next: express.NextFunction) => {
   if (scannerService.getProgress().isScanning) {

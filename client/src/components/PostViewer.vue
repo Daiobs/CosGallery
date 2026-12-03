@@ -114,6 +114,7 @@
         {
           'viewer__card-wrapper--modal': isModal,
           'viewer__card-wrapper--compact': isModalSidebarCollapsible,
+          'viewer__card-wrapper--carousel': isStandardCarousel,
         },
       ]"
     >
@@ -125,6 +126,7 @@
             'viewer__media--modal': isModal,
             'viewer__media--page': !isModal,
             'viewer__media--swipe-enabled': isModal || isWorkContext,
+            'viewer__media--carousel': isStandardCarousel,
           },
         ]"
         @pointercancel="handleMediaPointercancel"
@@ -133,12 +135,12 @@
         @pointerup="handleMediaPointerup"
       >
         <CarouselMediaStage
-          v-if="usesMediaStage"
+          v-if="usesMediaStage && isWorkContext"
           v-model="carouselIndex"
           class="viewer__media-shell"
           :items="orderedItems"
-          :follow-active-aspect-ratio="isWorkContext"
-          :style="isWorkContext ? { '--work-media-ratio': Math.max(activeMediaWidth, 1) / Math.max(activeMediaHeight, 1) } : undefined"
+          :follow-active-aspect-ratio="true"
+          :style="{ '--work-media-ratio': Math.max(activeMediaWidth, 1) / Math.max(activeMediaHeight, 1) }"
           prefer-preview
           native-video-playback
           :retry-while="appStore.isScanning"
@@ -146,6 +148,23 @@
           :muted="appStore.videoMuted"
           autoplay
         />
+        <div
+          v-else-if="isStandardCarousel"
+          class="viewer__media-shell viewer__media-shell--carousel"
+          :style="mediaShellStyle"
+        >
+          <CarouselMediaStage
+            v-model="carouselIndex"
+            :items="orderedItems"
+            fit-container
+            prefer-preview
+            native-video-playback
+            :retry-while="appStore.isScanning"
+            loading="eager"
+            :muted="appStore.videoMuted"
+            autoplay
+          />
+        </div>
         <template v-else-if="image.mediaType === 'video'">
           <div
             class="viewer__media-shell viewer__media-shell--video viewer__media-shell--video-interactive"
@@ -687,6 +706,9 @@ import { folderReadingRoute } from '../utils/work-gallery';
     (props.image?.postType === 'carousel' && orderedItems.value.length > 1) ||
     (isWorkContext.value && orderedItems.value.length === 1 && orderedItems.value[0]?.mediaType === 'video')
   )
+  const isStandardCarousel = computed(() =>
+    props.image?.postType === 'carousel' && orderedItems.value.length > 1 && !isWorkContext.value
+  )
   const shouldLoadViewerVidstack = computed(
     () => !usesMediaStage.value && props.image?.mediaType === 'video'
   )
@@ -783,9 +805,13 @@ import { folderReadingRoute } from '../utils/work-gallery';
       return undefined
     }
 
+    const primaryItem = isStandardCarousel.value ? orderedItems.value[0] : null
+    const width = Math.max(primaryItem?.width ?? props.image.width, 1)
+    const height = Math.max(primaryItem?.height ?? props.image.height, 1)
+
     return {
-      "--viewer-media-aspect-ratio": `${props.image.width} / ${props.image.height}`,
-      "--viewer-media-intrinsic-width": `${props.image.width}px`,
+      "--viewer-media-aspect-ratio": `${width} / ${height}`,
+      "--viewer-media-intrinsic-width": `${width}px`,
     }
   })
 
