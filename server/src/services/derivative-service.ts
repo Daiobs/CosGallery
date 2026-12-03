@@ -683,6 +683,20 @@ function getVideoPreviewEncoderArgs(): string[] {
 let audioDecoderCodecsCache: { ffmpegPath: string; promise: Promise<Set<string>> } | undefined;
 const inflightVideoPreviews = new Map<string, Promise<void>>();
 
+export function parseAudioDecoderCodecs(stdout: string): Set<string> {
+  const codecs = new Set<string>();
+  for (const line of stdout.split(/\r?\n/)) {
+    // FFmpeg prints six capability flags followed by the decoder name.
+    // A '(codec ...)' suffix identifies aliases such as mp3float -> mp3.
+    const decoder = line.match(/^\s*A[.A-Z]{5}\s+(\S+)\s+(.*)$/);
+    if (decoder && decoder[1] !== '=') {
+      const canonicalCodec = decoder[2].match(/\(codec (\S+)\)/)?.[1];
+      codecs.add(canonicalCodec ?? decoder[1]);
+    }
+  }
+  return codecs;
+}
+
 async function getAudioDecoderCodecs(): Promise<Set<string>> {
   const ffmpegPath = appConfig.ffmpegPath;
   if (!audioDecoderCodecsCache || audioDecoderCodecsCache.ffmpegPath !== ffmpegPath) {
@@ -696,19 +710,7 @@ async function getAudioDecoderCodecs(): Promise<Set<string>> {
         maxStderrBytes: 1024 * 1024
       }
     )
-      .then(({ stdout }) => {
-        const codecs = new Set<string>();
-        for (const line of stdout.split('\n')) {
-          // FFmpeg prints six capability flags followed by the decoder name.
-          // A '(codec ...)' suffix identifies aliases such as mp3float -> mp3.
-          const decoder = line.match(/^\s*A[.A-Z]{5}\s+(\S+)\s+(.*)$/);
-          if (decoder) {
-            const canonicalCodec = decoder[2].match(/\(codec (\S+)\)/)?.[1];
-            codecs.add(canonicalCodec ?? decoder[1]);
-          }
-        }
-        return codecs;
-      })
+      .then(({ stdout }) => parseAudioDecoderCodecs(stdout))
       .catch((error: unknown) => {
         if (audioDecoderCodecsCache?.promise === promise) {
           audioDecoderCodecsCache = undefined;
