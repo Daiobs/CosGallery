@@ -47,7 +47,7 @@ vi.mock('../src/services/permanent-deletion-service.js', () => ({
 vi.mock('../src/services/scanner-service.js', () => ({
   scannerService: { handleStartup: deps.handleStartup, stopActiveOperationForShutdown: vi.fn() },
 }));
-vi.mock('../src/services/watcher-service.js', () => ({ watcherService: { stop: vi.fn() } }));
+vi.mock('../src/services/watcher-service.js', () => ({ watcherService: { stop: vi.fn(), waitForIdle: vi.fn() } }));
 vi.mock('../src/services/resource-catalog-updater.js', () => ({
   startResourceCatalogUpdater: deps.startWorker, stopResourceCatalogUpdater: vi.fn(),
 }));

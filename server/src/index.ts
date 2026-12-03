@@ -132,7 +132,7 @@ async function bootstrap(): Promise<void> {
     },
     { priority: SHUTDOWN_HOOK_PRIORITY.STOP_TRIGGERS }
   );
-  shutdownCoordinator.registerDrainHook("watcher", () => watcherService.stop(), {
+  shutdownCoordinator.registerDrainHook("watcher", () => watcherService.stop({ waitForIdle: false }), {
     priority: SHUTDOWN_HOOK_PRIORITY.STOP_TRIGGERS
   });
   shutdownCoordinator.registerDrainHook("automatic-recovery-points", () => stopAutomaticRecoveryPoints(), {
@@ -140,6 +140,9 @@ async function bootstrap(): Promise<void> {
   });
   shutdownCoordinator.registerDrainHook("resource-catalog-updater", () => stopResourceCatalogUpdater(), {
     priority: SHUTDOWN_HOOK_PRIORITY.STOP_TRIGGERS
+  });
+  shutdownCoordinator.registerDrainHook("watcher-batch", () => watcherService.waitForIdle(), {
+    priority: SHUTDOWN_HOOK_PRIORITY.DRAIN_WORK
   });
   shutdownCoordinator.registerDrainHook(
     "local-ingest-startup",

@@ -42,6 +42,7 @@ import {
   type DerivativeMigrationProgress,
   type DerivativeMigrationSummary
 } from './derivative-migration-service.js';
+import { withDerivativeOutputWrite } from './derivative-output-lock.js';
 import { libraryRelocationService } from './library-relocation-service.js';
 import {
   maintenanceOperationLock,
@@ -87,7 +88,7 @@ import {
   type ScanSafetyGuardReport
 } from './scan-safety-gate.js';
 import { storageService } from './storage-service.js';
-import { shutdownCoordinator } from './shutdown-coordinator.js';
+import { ServiceShuttingDownError, shutdownCoordinator } from './shutdown-coordinator.js';
 import {
   assertValidStorageTopology,
   buildAppStorageTopologySnapshot,
@@ -107,6 +108,7 @@ import {
   isSupportedMediaFile
 } from '../utils/image-utils.js';
 import { generateAssetKey, getPreviewPathForAssetKey, getThumbnailPathForAssetKey } from '../utils/derivative-paths.js';
+import { derivativeStampPath } from '../utils/derivative-spec.js';
 import { resolveTakenAt, serializeImageExifData } from '../utils/exif-utils.js';
 import { resolveOriginalPath } from '../utils/media-paths.js';
 import {
@@ -889,6 +891,25 @@ class ScannerService {
     }
   }
 
+  private async removeStaleDerivativeFileBestEffort(targetPath: string): Promise<void> {
+    try {
+      await fs.rm(targetPath, { force: true });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+      if (code === 'EBUSY' || code === 'EPERM') {
+        log.diagnostic(
+          joinLogParts([
+            'Stale derivative invalidation skipped (file busy)',
+            formatStep('code', code),
+            formatStep('path', normalizePath(targetPath))
+          ])
+        );
+        return;
+      }
+      throw error;
+    }
+  }
+
   private ensureProgressHydrated(): void {
     if (this.progressHydrated) {
       return;
@@ -1319,38 +1340,48 @@ class ScannerService {
         options.beforeEnqueue();
       }
       const operation = new LocalScanOperation(reason);
-      const runWithMaintenanceLock = () => maintenanceOperationLock.runExclusive(async () => {
-        return runWithAdmissionBarrier(databaseManager.connection, async () => {
-          this.activeOperation = operation;
-          operation.state = 'running';
-          try {
-            const { permanentDeletionService } = await import('./permanent-deletion-service.js');
-            try {
-              await permanentDeletionService.recoverPendingDeletionsWhileLocked();
-            } catch (error) {
-              log.error('Permanent deletion recovery failed; scan will continue', error);
-            }
-            const summary = await job();
-            operation.finish(
-              summary.status === 'cancelled'
-                ? 'cancelled'
-                : summary.status === 'failed' || summary.status === 'skipped_unavailable'
-                  ? 'failed'
-                  : 'completed'
-            );
-            return summary;
-          } catch (error) {
-            operation.finish(
-              error instanceof ScanCancelledError || operation.isCancelling ? 'cancelled' : 'failed'
-            );
-            throw error;
-          } finally {
-            this.activeOperation = null;
-            this.terminalOperation = operation;
-            this.finishProgress();
+      const runWithMaintenanceLock = () => {
+        if (shutdownCoordinator.isDraining()) {
+          operation.finish('cancelled');
+          throw new ServiceShuttingDownError(`Server is shutting down and cannot start ${reason} scan.`);
+        }
+        return maintenanceOperationLock.runExclusive(async () => {
+          if (shutdownCoordinator.isDraining()) {
+            operation.finish('cancelled');
+            throw new ServiceShuttingDownError(`Server is shutting down and cannot start ${reason} scan.`);
           }
+          return runWithAdmissionBarrier(databaseManager.connection, async () => {
+            this.activeOperation = operation;
+            operation.state = 'running';
+            try {
+              const { permanentDeletionService } = await import('./permanent-deletion-service.js');
+              try {
+                await permanentDeletionService.recoverPendingDeletionsWhileLocked();
+              } catch (error) {
+                log.error('Permanent deletion recovery failed; scan will continue', error);
+              }
+              const summary = await job();
+              operation.finish(
+                summary.status === 'cancelled'
+                  ? 'cancelled'
+                  : summary.status === 'failed' || summary.status === 'skipped_unavailable'
+                    ? 'failed'
+                    : 'completed'
+              );
+              return summary;
+            } catch (error) {
+              operation.finish(
+                error instanceof ScanCancelledError || operation.isCancelling ? 'cancelled' : 'failed'
+              );
+              throw error;
+            } finally {
+              this.activeOperation = null;
+              this.terminalOperation = operation;
+              this.finishProgress();
+            }
+          });
         });
-      });
+      };
       this.queue = this.queue.then(runWithMaintenanceLock, runWithMaintenanceLock);
       return await this.queue;
     } finally {
@@ -5175,6 +5206,8 @@ class ScannerService {
 
     // Invalidate outputs before committing the replacement fingerprint so a later
     // repair scan after cancellation cannot reuse outputs from the replaced file.
+    // Always coordinate through withDerivativeOutputWrite (global lock order:
+    // maintenanceOperationLock -> derivative-output-lock) and remove stamp sidecars.
     if (existing && !canReuseDerivativeFiles && appConfig.derivativeMode !== 'lazy') {
       const stalePaths: string[] = [];
       try {
@@ -5187,8 +5220,11 @@ class ScannerService {
       } catch {
         // Ignore invalid legacy derivative paths; generation will report if needed.
       }
-      if (stalePaths.length > 0) {
-        await Promise.all(stalePaths.map((targetPath) => fs.rm(targetPath, { force: true })));
+      for (const targetPath of stalePaths) {
+        await withDerivativeOutputWrite(targetPath, async () => {
+          await this.removeStaleDerivativeFileBestEffort(derivativeStampPath(targetPath));
+          await this.removeStaleDerivativeFileBestEffort(targetPath);
+        });
       }
     }
 

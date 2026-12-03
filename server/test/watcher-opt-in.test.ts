@@ -181,4 +181,39 @@ describe.sequential('watcher opt-in and bounded queue', () => {
     await vi.advanceTimersByTimeAsync(1000);
     expect(harness.scanChangedPathsMock).toHaveBeenCalledTimes(2);
   });
+
+  it('awaits in-flight batches on stop() and waitForIdle(), and ignores ServiceShuttingDownError cleanly', async () => {
+    const { ServiceShuttingDownError } = await import('../src/services/shutdown-coordinator.js');
+    let rejectBatch!: (reason?: unknown) => void;
+    const harness = await loadWatcherHarness({
+      isDevelopment: true,
+      galleryWatchEnabled: true,
+      scanChangedPathsImpl: () => new Promise<void>((_resolve, reject) => {
+        rejectBatch = reject;
+      })
+    });
+
+    await harness.watcherService.start();
+    harness.emitEvent('add', 'creatorA/work1/in-flight.jpg');
+    await vi.advanceTimersByTimeAsync(700);
+    expect(harness.scanChangedPathsMock).toHaveBeenCalledTimes(1);
+
+    // stop({ waitForIdle: false }) closes chokidar immediately without waiting for the batch.
+    await harness.watcherService.stop({ waitForIdle: false });
+    expect(harness.closeMock).toHaveBeenCalledTimes(1);
+
+    let idleSettled = false;
+    const waitPromise = harness.watcherService.waitForIdle().then(() => {
+      idleSettled = true;
+    });
+    await Promise.resolve();
+    expect(idleSettled).toBe(false);
+
+    // Rejecting with ServiceShuttingDownError finishes the batch without error logging or cache invalidation.
+    rejectBatch(new ServiceShuttingDownError());
+    await waitPromise;
+    expect(idleSettled).toBe(true);
+    expect(harness.logErrorMock).not.toHaveBeenCalled();
+    expect(harness.invalidateCacheMock).not.toHaveBeenCalled();
+  });
 });

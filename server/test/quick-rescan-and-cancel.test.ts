@@ -34,12 +34,15 @@ async function createMediaFile(
 describe.sequential('Wave 5C quick change scan, AVIF guard, safe cancel-only & shutdown recovery', () => {
   let tempRoot = '';
   let activeDbClose: (() => void) | null = null;
+  let activeShutdownReset: (() => void) | null = null;
 
   beforeAll(async () => {
     tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-wave5c-scan-'));
   });
 
   beforeEach(() => {
+    activeShutdownReset?.();
+    activeShutdownReset = null;
     activeDbClose?.();
     activeDbClose = null;
     vi.restoreAllMocks();
@@ -51,6 +54,8 @@ describe.sequential('Wave 5C quick change scan, AVIF guard, safe cancel-only & s
   });
 
   afterAll(async () => {
+    activeShutdownReset?.();
+    activeShutdownReset = null;
     activeDbClose?.();
     activeDbClose = null;
     vi.restoreAllMocks();
@@ -95,6 +100,8 @@ describe.sequential('Wave 5C quick change scan, AVIF guard, safe cancel-only & s
     }));
 
     const { getMediaTypeFromExtension, getPreviewRelativePath, getThumbnailRelativePath } = await import('../src/utils/image-utils.js');
+    const { derivativeStampPath } = await import('../src/utils/derivative-spec.js');
+    const { withDerivativeOutputRead } = await import('../src/services/derivative-output-lock.js');
     readMediaMetadataMock.mockImplementation(async (sourcePath: string) => {
       const mediaType = getMediaTypeFromExtension(path.extname(sourcePath));
       return {
@@ -108,9 +115,9 @@ describe.sequential('Wave 5C quick change scan, AVIF guard, safe cancel-only & s
       };
     });
     generateDerivativesMock.mockImplementation(async (
-      _sourcePath: string,
+      sourcePath: string,
       relativePath: string,
-      _force = false,
+      force = false,
       targets?: { thumbnailPath?: string; previewPath?: string }
     ) => {
       const mediaType = getMediaTypeFromExtension(path.extname(relativePath));
@@ -118,10 +125,20 @@ describe.sequential('Wave 5C quick change scan, AVIF guard, safe cancel-only & s
       const previewPath = targets?.previewPath ?? getPreviewRelativePath(relativePath, mediaType);
       const thumbAbs = path.join(thumbnailsDir, thumbnailPath);
       const prevAbs = path.join(previewsDir, previewPath);
-      await fs.mkdir(path.dirname(thumbAbs), { recursive: true });
-      await fs.mkdir(path.dirname(prevAbs), { recursive: true });
-      await fs.writeFile(thumbAbs, `thumb:${relativePath}`);
-      await fs.writeFile(prevAbs, `preview:${relativePath}`);
+      const thumbStampAbs = derivativeStampPath(thumbAbs);
+      const prevStampAbs = derivativeStampPath(prevAbs);
+      const sourceText = await fs.readFile(sourcePath, 'utf8').catch(() => 'missing');
+      const writeOutput = async (outputAbs: string, stampAbs: string, payload: string) => {
+        if (!force && fsSync.existsSync(outputAbs) && fsSync.existsSync(stampAbs)) {
+          return false;
+        }
+        await fs.mkdir(path.dirname(outputAbs), { recursive: true });
+        await fs.writeFile(outputAbs, payload);
+        await fs.writeFile(stampAbs, JSON.stringify({ version: `v:${sourceText}`, size: payload.length, mtimeMs: Date.now() }));
+        return true;
+      };
+      const generatedThumbnail = await writeOutput(thumbAbs, thumbStampAbs, `thumb:${relativePath}:${sourceText}`);
+      const generatedPreview = await writeOutput(prevAbs, prevStampAbs, `preview:${relativePath}:${sourceText}`);
       return {
         width: 1200,
         height: 1600,
@@ -132,8 +149,8 @@ describe.sequential('Wave 5C quick change scan, AVIF guard, safe cancel-only & s
         isAnimated: false,
         thumbnailPath,
         previewPath,
-        generatedThumbnail: true,
-        generatedPreview: true
+        generatedThumbnail,
+        generatedPreview
       };
     });
     generateThumbnailDerivativeMock.mockImplementation(async (
@@ -145,6 +162,7 @@ describe.sequential('Wave 5C quick change scan, AVIF guard, safe cancel-only & s
       const thumbAbs = path.join(thumbnailsDir, thumbnailPath);
       await fs.mkdir(path.dirname(thumbAbs), { recursive: true });
       await fs.writeFile(thumbAbs, `thumb:${relativePath}`);
+      await fs.writeFile(derivativeStampPath(thumbAbs), JSON.stringify({ version: 'thumb', size: 1, mtimeMs: Date.now() }));
       return {
         thumbnailPath,
         generatedThumbnail: true
@@ -166,7 +184,13 @@ describe.sequential('Wave 5C quick change scan, AVIF guard, safe cancel-only & s
     const { ScanControlError } = await import('../src/services/scan-operation.js');
     const { maintenanceOperationLock } = await import('../src/services/maintenance-operation-lock.js');
     const { missingDigestRegistry } = await import('../src/services/scan-safety-gate.js');
-    const { ShutdownCoordinator, SHUTDOWN_HOOK_PRIORITY } = await import('../src/services/shutdown-coordinator.js');
+    const {
+      ServiceShuttingDownError,
+      ShutdownCoordinator,
+      SHUTDOWN_HOOK_PRIORITY,
+      shutdownCoordinator
+    } = await import('../src/services/shutdown-coordinator.js');
+    activeShutdownReset = () => shutdownCoordinator.resetForTest();
     const { ArchiveCatalogPipelineService } = await import('../src/services/archive-catalog-pipeline-service.js');
     const { storageService } = await import('../src/services/storage-service.js');
     storageService.refreshAvailability();
@@ -175,6 +199,7 @@ describe.sequential('Wave 5C quick change scan, AVIF guard, safe cancel-only & s
       galleryRoot,
       thumbnailsDir,
       previewsDir,
+      initializePersistentDatabase,
       databaseManager,
       appSettingsRepository,
       folderScanStateRepository,
@@ -184,9 +209,13 @@ describe.sequential('Wave 5C quick change scan, AVIF guard, safe cancel-only & s
       ScanControlError,
       maintenanceOperationLock,
       missingDigestRegistry,
+      ServiceShuttingDownError,
       ShutdownCoordinator,
       SHUTDOWN_HOOK_PRIORITY,
-      ArchiveCatalogPipelineService
+      shutdownCoordinator,
+      ArchiveCatalogPipelineService,
+      derivativeStampPath,
+      withDerivativeOutputRead
     };
   }
 
@@ -267,6 +296,10 @@ describe.sequential('Wave 5C quick change scan, AVIF guard, safe cancel-only & s
 
     const catalogRefreshSpy = vi.spyOn(env.ArchiveCatalogPipelineService.prototype, 'refreshAfterGalleryScan');
     let cancelledOnce = false;
+    let lockEntered = false;
+    let lockSawCancelledRun = false;
+    let lockSawIdleProgress = false;
+    let concurrentLockProbePromise: Promise<boolean> | null = null;
     const baseReadMeta = readMediaMetadataMock.getMockImplementation()!;
     readMediaMetadataMock.mockImplementation(async (sourcePath: string) => {
       if (!cancelledOnce && String(sourcePath).includes('CreatorC')) {
@@ -278,6 +311,16 @@ describe.sequential('Wave 5C quick change scan, AVIF guard, safe cancel-only & s
         expect(snapshot.state).toBe('cancelling');
         // Second cancel call while cancelling is idempotent.
         expect(env.scannerService.controlOperation(progress.operation!.id!, 'cancel').state).toBe('cancelling');
+        // Prove a concurrent maintenanceOperationLock caller stays blocked until cancel unwind finishes.
+        concurrentLockProbePromise = env.maintenanceOperationLock.runExclusive(async () => {
+          lockEntered = true;
+          lockSawCancelledRun = env.scanRunRepository.latest()?.status === 'cancelled';
+          lockSawIdleProgress = env.scannerService.getProgress().isScanning === false;
+          return true;
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(lockEntered).toBe(false);
       }
       return baseReadMeta(sourcePath);
     });
@@ -287,6 +330,8 @@ describe.sequential('Wave 5C quick change scan, AVIF guard, safe cancel-only & s
       confirmMissingDigest: registered.digest
     });
     expect(result.lastScan?.status).toBe('cancelled');
+    expect(result.lastScan?.discoveryTrusted).toBe(false);
+    expect(result.discoveryTrusted).toBe(false);
     expect(result.archiveCatalog).toBeNull();
     expect(catalogRefreshSpy).not.toHaveBeenCalled();
 
@@ -303,41 +348,48 @@ describe.sequential('Wave 5C quick change scan, AVIF guard, safe cancel-only & s
     // confirmMissingDigest MUST be invalidated.
     expect(env.missingDigestRegistry.consume(registered.digest, 'synthetic-payload-hash')).toBe('invalid_or_expired');
 
-    // maintenanceOperationLock MUST be cleanly released after unwind.
-    const lockAcquired = await env.maintenanceOperationLock.runExclusive(async () => true);
-    expect(lockAcquired).toBe(true);
+    // Concurrent lock probe MUST have waited until cancel unwind committed 'cancelled' and cleared progress.
+    expect(await concurrentLockProbePromise).toBe(true);
+    expect(lockSawCancelledRun).toBe(true);
+    expect(lockSawIdleProgress).toBe(true);
   });
 
-  it('RED LINE 2 (derivatives cancel): discards DeferredAbsencePlan, invalidates replaced derivatives, persists derivative_repair_pending, and self-heals on next quick scan', async () => {
+  it('RED LINE 2 (derivatives cancel): discards DeferredAbsencePlan, invalidates replaced derivatives + stamps via output lock, persists derivative_repair_pending, and self-heals on next quick scan', async () => {
     const env = await setupIsolatedEnv('cancel-derivatives');
-    await createMediaFile(env.galleryRoot, 'CreatorA/Work1/01.jpg', 'img-a1-v1');
     await createMediaFile(env.galleryRoot, 'CreatorB/Work2/01.jpg', 'img-b1');
     await createMediaFile(env.galleryRoot, 'CreatorC/Work3/01.jpg', 'img-c1');
+    await createMediaFile(env.galleryRoot, 'CreatorZ/Work9/01.jpg', 'img-z1-v1');
 
     const initial = await env.scannerService.scanAll('manual');
     expect(initial?.status).toBe('completed');
 
-    // Record old thumbnail path for CreatorA/Work1/01.jpg.
-    const rowABefore = env.databaseManager.connection
-      .prepare('SELECT thumbnail_path FROM images WHERE relative_path = ?')
-      .get('CreatorA/Work1/01.jpg') as { thumbnail_path: string };
-    const thumbA = path.join(env.thumbnailsDir, rowABefore.thumbnail_path);
-    expect(fsSync.existsSync(thumbA)).toBe(true);
+    // Record old thumbnail/preview paths and stamps for replaced file CreatorZ/Work9/01.jpg.
+    const rowZBefore = env.databaseManager.connection
+      .prepare('SELECT thumbnail_path, preview_path FROM images WHERE relative_path = ?')
+      .get('CreatorZ/Work9/01.jpg') as { thumbnail_path: string; preview_path: string };
+    const thumbZ = path.join(env.thumbnailsDir, rowZBefore.thumbnail_path);
+    const prevZ = path.join(env.previewsDir, rowZBefore.preview_path);
+    const thumbZStamp = env.derivativeStampPath(thumbZ);
+    const prevZStamp = env.derivativeStampPath(prevZ);
+    expect(fsSync.existsSync(thumbZ)).toBe(true);
+    expect(fsSync.existsSync(prevZ)).toBe(true);
+    expect(fsSync.existsSync(thumbZStamp)).toBe(true);
+    expect(fsSync.existsSync(prevZStamp)).toBe(true);
 
-    // Replace CreatorA/Work1/01.jpg with different content & newer mtime; add several new files to ensure multiple derivative jobs;
-    // AND remove CreatorC/Work3 so DeferredAbsencePlan has a pending soft-delete!
-    await createMediaFile(env.galleryRoot, 'CreatorA/Work1/01.jpg', 'img-a1-v2-replaced-longer', 5_000);
+    // Replace CreatorZ/Work9/01.jpg (queued AFTER CreatorB files so cancel skips its derivative job);
+    // add several new files in CreatorB/Work2; AND remove CreatorC/Work3 so DeferredAbsencePlan has a pending soft-delete!
     await createMediaFile(env.galleryRoot, 'CreatorB/Work2/02.jpg', 'img-b2');
     await createMediaFile(env.galleryRoot, 'CreatorB/Work2/03.jpg', 'img-b3');
     await createMediaFile(env.galleryRoot, 'CreatorB/Work2/04.jpg', 'img-b4');
     await createMediaFile(env.galleryRoot, 'CreatorB/Work2/05.jpg', 'img-b5');
+    await createMediaFile(env.galleryRoot, 'CreatorZ/Work9/01.jpg', 'img-z1-v2-replaced-longer', 5_000);
     await fs.rm(path.join(env.galleryRoot, 'CreatorC'), { recursive: true, force: true });
 
     const baseGen = generateDerivativesMock.getMockImplementation()!;
-    let genCalls = 0;
+    const ranRelativePaths: string[] = [];
     generateDerivativesMock.mockImplementation(async (sourcePath: string, relativePath: string, force?: boolean, targets?: { thumbnailPath?: string; previewPath?: string }) => {
-      genCalls += 1;
-      if (genCalls === 1) {
+      ranRelativePaths.push(relativePath);
+      if (ranRelativePaths.length === 1) {
         const progress = env.scannerService.getProgress();
         expect(progress.phase).toBe('derivatives');
         expect(progress.operation?.controls).toEqual(['cancel']);
@@ -348,8 +400,16 @@ describe.sequential('Wave 5C quick change scan, AVIF guard, safe cancel-only & s
 
     const cancelled = await env.scannerService.scanAll('manual', { repairUnchangedDerivatives: false });
     expect(cancelled?.status).toBe('cancelled');
-    // Fewer than all 5 jobs ran because cancel aborted unstarted derivative jobs.
-    expect(genCalls).toBeLessThan(5);
+    expect(cancelled?.discoveryTrusted).toBe(false);
+    // Fewer than all 5 jobs ran, and replaced CreatorZ/Work9/01.jpg's derivative job was skipped before cancel!
+    expect(ranRelativePaths.length).toBeLessThan(5);
+    expect(ranRelativePaths).not.toContain('CreatorZ/Work9/01.jpg');
+
+    // Stale derivatives AND stamp sidecars for replaced CreatorZ/Work9/01.jpg MUST already be invalidated on disk!
+    expect(fsSync.existsSync(thumbZ)).toBe(false);
+    expect(fsSync.existsSync(prevZ)).toBe(false);
+    expect(fsSync.existsSync(thumbZStamp)).toBe(false);
+    expect(fsSync.existsSync(prevZStamp)).toBe(false);
 
     // RED LINE 2: Even though discovery finished and entered derivatives, DeferredAbsencePlan MUST be 100% discarded!
     const rowC = env.databaseManager.connection
@@ -370,8 +430,13 @@ describe.sequential('Wave 5C quick change scan, AVIF guard, safe cancel-only & s
 
     const recovered = await env.scannerService.scanAll('manual', { repairUnchangedDerivatives: false });
     expect(recovered?.status).toBe('completed');
-    // Because scanner.derivative_repair_pending was '1', the quick scan auto-upgraded to repair ALL missing derivatives (including replaced CreatorA/Work1/01.jpg)!
+    // Because scanner.derivative_repair_pending was '1', the quick scan auto-upgraded to repair ALL missing derivatives (including replaced CreatorZ/Work9/01.jpg)!
     expect(env.appSettingsRepository.get(SCAN_DERIVATIVE_REPAIR_PENDING_SETTING_KEY)).toBeNull();
+    expect(generateDerivativesMock.mock.calls.some(([, rel]) => rel === 'CreatorZ/Work9/01.jpg')).toBe(true);
+    expect(await fs.readFile(thumbZ, 'utf8')).toBe('thumb:CreatorZ/Work9/01.jpg:img-z1-v2-replaced-longer');
+    expect(await fs.readFile(prevZ, 'utf8')).toBe('preview:CreatorZ/Work9/01.jpg:img-z1-v2-replaced-longer');
+    expect(fsSync.existsSync(thumbZStamp)).toBe(true);
+    expect(fsSync.existsSync(prevZStamp)).toBe(true);
     const allActiveRows = env.databaseManager.connection
       .prepare('SELECT relative_path, thumbnail_path, preview_path FROM images WHERE is_deleted = 0')
       .all() as Array<{ relative_path: string; thumbnail_path: string; preview_path: string }>;
@@ -385,6 +450,59 @@ describe.sequential('Wave 5C quick change scan, AVIF guard, safe cancel-only & s
     env.appSettingsRepository.set(SCAN_DERIVATIVE_REPAIR_PENDING_SETTING_KEY, '1');
     env.maintenanceRepository.resetLibraryIndex();
     expect(env.appSettingsRepository.get(SCAN_DERIVATIVE_REPAIR_PENDING_SETTING_KEY)).toBeNull();
+  });
+
+  it('coordinates stale-derivative invalidation through withDerivativeOutputWrite without racing concurrent withDerivativeOutputRead readers', async () => {
+    const env = await setupIsolatedEnv('output-lock-invalidation');
+    await createMediaFile(env.galleryRoot, 'CreatorA/Work1/01.jpg', 'img-a1-v1');
+    const initial = await env.scannerService.scanAll('manual');
+    expect(initial?.status).toBe('completed');
+
+    const row = env.databaseManager.connection
+      .prepare('SELECT thumbnail_path, preview_path FROM images WHERE relative_path = ?')
+      .get('CreatorA/Work1/01.jpg') as { thumbnail_path: string; preview_path: string };
+    const thumbAbs = path.join(env.thumbnailsDir, row.thumbnail_path);
+    const thumbStampAbs = env.derivativeStampPath(thumbAbs);
+    expect(fsSync.existsSync(thumbAbs)).toBe(true);
+    expect(fsSync.existsSync(thumbStampAbs)).toBe(true);
+
+    // Replace the source image so prepareImageFile must invalidate the stale derivative.
+    await createMediaFile(env.galleryRoot, 'CreatorA/Work1/01.jpg', 'img-a1-v2-replaced', 5_000);
+
+    let releaseReader!: () => void;
+    let readerAcquired!: () => void;
+    const readerAcquiredPromise = new Promise<void>((resolve) => { readerAcquired = resolve; });
+    const readerGatePromise = new Promise<void>((resolve) => { releaseReader = resolve; });
+
+    let sawFilesIntactDuringRead = false;
+    const readerPromise = env.withDerivativeOutputRead(thumbAbs, async () => {
+      readerAcquired();
+      await readerGatePromise;
+      sawFilesIntactDuringRead = fsSync.existsSync(thumbAbs) && fsSync.existsSync(thumbStampAbs);
+    });
+    await readerAcquiredPromise;
+
+    let invalidatedBeforeRegen = false;
+    const baseGen = generateDerivativesMock.getMockImplementation()!;
+    generateDerivativesMock.mockImplementation(async (sourcePath: string, relativePath: string, force?: boolean, targets?: { thumbnailPath?: string; previewPath?: string }) => {
+      invalidatedBeforeRegen = !fsSync.existsSync(thumbAbs) && !fsSync.existsSync(thumbStampAbs);
+      return baseGen(sourcePath, relativePath, force, targets);
+    });
+
+    const scanPromise = env.scannerService.scanAll('manual', { repairUnchangedDerivatives: false });
+    // Yield a few ticks to give prepareImageFile a chance to reach withDerivativeOutputWrite(thumbAbs).
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(fsSync.existsSync(thumbAbs)).toBe(true);
+    expect(fsSync.existsSync(thumbStampAbs)).toBe(true);
+
+    releaseReader();
+    await readerPromise;
+    const rescan = await scanPromise;
+
+    expect(rescan?.status).toBe('completed');
+    expect(sawFilesIntactDuringRead).toBe(true);
+    expect(invalidatedBeforeRegen).toBe(true);
+    expect(await fs.readFile(thumbAbs, 'utf8')).toBe('thumb:CreatorA/Work1/01.jpg:img-a1-v2-replaced');
   });
 
   it('rejects cancel on non-cancellable ops (rebuild, thumbnails, scoped creator scan) and stale IDs with ScanControlError (409)', async () => {
@@ -467,34 +585,73 @@ describe.sequential('Wave 5C quick change scan, AVIF guard, safe cancel-only & s
     expect(env.appSettingsRepository.get(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY)).toBeTruthy();
   });
 
-  it('cancels active scan on ShutdownCoordinator drain and recovers orphaned running scan_runs on startup', async () => {
+  it('cancels active scan on singleton ShutdownCoordinator drain, rejects queued scan #2 cleanly before DB close, and recovers orphaned running scan_runs on startup', async () => {
     const env = await setupIsolatedEnv('shutdown-and-recover');
     await createMediaFile(env.galleryRoot, 'CreatorA/Work1/01.jpg', 'img-a1');
     await createMediaFile(env.galleryRoot, 'CreatorB/Work2/01.jpg', 'img-b1');
 
-    const coordinator = new env.ShutdownCoordinator();
-    coordinator.signal.addEventListener('abort', () => {
+    const events: string[] = [];
+    env.shutdownCoordinator.resetForTest();
+    env.shutdownCoordinator.signal.addEventListener('abort', () => {
       env.scannerService.stopActiveOperationForShutdown();
     }, { once: true });
-    coordinator.registerDrainHook('scanner-cancel', () => {
+    env.shutdownCoordinator.registerDrainHook('scanner-cancel', () => {
       env.scannerService.stopActiveOperationForShutdown();
     }, { priority: env.SHUTDOWN_HOOK_PRIORITY.STOP_TRIGGERS });
+    env.shutdownCoordinator.registerDrainHook(
+      'maintenance-operation-lock',
+      () => env.maintenanceOperationLock.runExclusive(async () => {
+        events.push('maintenance-lock-drained');
+      }),
+      { priority: env.SHUTDOWN_HOOK_PRIORITY.MAINTENANCE_LOCK }
+    );
+    env.shutdownCoordinator.setDatabaseCloseHook(() => {
+      events.push('db-close');
+      env.databaseManager.close();
+    });
 
     const baseGen = generateDerivativesMock.getMockImplementation()!;
-    let drainPromise: Promise<unknown> | null = null;
+    let drainPromise: Promise<Awaited<ReturnType<typeof env.shutdownCoordinator.shutdown>>> | null = null;
+    let queuedScanPromise: Promise<unknown> | null = null;
     generateDerivativesMock.mockImplementation(async (sourcePath: string, relativePath: string, force?: boolean, targets?: { thumbnailPath?: string; previewPath?: string }) => {
       if (!drainPromise) {
-        drainPromise = coordinator.shutdown('SIGTERM');
+        // Queue a second scan BEFORE shutdown begins so it waits behind Scan #1 in ScannerService.queue.
+        queuedScanPromise = env.scannerService.scanAll('watcher', { allowDerivativeMigration: false });
+        drainPromise = env.shutdownCoordinator.shutdown('SIGTERM');
       }
       return baseGen(sourcePath, relativePath, force, targets);
     });
 
     const scanResult = await env.scannerService.scanAll('manual');
-    await drainPromise;
+    events.push('scan1-settled');
     expect(scanResult?.status).toBe('cancelled');
+    expect(scanResult?.discoveryTrusted).toBe(false);
 
-    // Lock is released cleanly after shutdown cancel unwinds.
+    // Queued Scan #2 MUST reject with ServiceShuttingDownError without running or touching closed SQLite.
+    await expect(queuedScanPromise).rejects.toBeInstanceOf(env.ServiceShuttingDownError);
+
+    const shutdownResult = await drainPromise!;
+    expect(shutdownResult).toMatchObject({
+      reason: 'SIGTERM',
+      timedOut: false,
+      completedHooks: ['scanner-cancel', 'maintenance-operation-lock', 'database'],
+      failedHooks: [],
+      exitCode: 0
+    });
+
+    // Exact drain order: Scan #1 unwinds and releases maintenance lock BEFORE priority-60 drain hook and BEFORE DB close.
+    expect(events.indexOf('maintenance-lock-drained')).toBeLessThan(events.indexOf('db-close'));
+    expect(events.indexOf('scan1-settled')).toBeLessThan(events.indexOf('db-close'));
+
+    // Lock is released cleanly after shutdown drain completes.
     expect(await env.maintenanceOperationLock.runExclusive(async () => 'free')).toBe('free');
+
+    // Re-open database (simulating restart) and verify only Scan #1 row exists (queued Scan #2 never wrote a scan_runs row).
+    env.shutdownCoordinator.resetForTest();
+    const scanRunCount = env.databaseManager.connection
+      .prepare('SELECT COUNT(*) AS count FROM scan_runs')
+      .get() as { count: number };
+    expect(scanRunCount.count).toBe(1);
 
     // Insert an orphaned running row and verify scanRunRepository.recoverInterrupted() marks ONLY running/unfinished rows as failed.
     const orphanId = env.scanRunRepository.start();

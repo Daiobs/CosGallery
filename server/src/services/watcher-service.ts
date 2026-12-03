@@ -5,6 +5,7 @@ import { getEffectiveExcludedFolderRules, matchesExcludedFolder, parseExcludedFo
 import { EXCLUDED_FOLDERS_SETTING_KEY } from '../constants/app-setting-keys.js';
 import { appSettingsRepository } from '../db/repositories.js';
 import { scannerService } from './scanner-service.js';
+import { ServiceShuttingDownError, shutdownCoordinator } from './shutdown-coordinator.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { log } from './log-service.js';
 import { isStoragePersistentWritable } from '../db/database-open-guard.js';
@@ -19,6 +20,7 @@ class WatcherService {
   private debounceTimer: NodeJS.Timeout | null = null;
   private fullRescanRequested = false;
   private batchRunning = false;
+  private activeBatchPromise: Promise<void> | null = null;
 
   private getEffectiveExcludedFolderRules(): string[] {
     return getEffectiveExcludedFolderRules({
@@ -93,10 +95,10 @@ class WatcherService {
       clearTimeout(this.debounceTimer);
     }
 
-    this.debounceTimer = setTimeout(async () => {
+    this.debounceTimer = setTimeout(() => {
       const watcher = this.watcher;
       this.debounceTimer = null;
-      if (!watcher) {
+      if (!watcher || shutdownCoordinator.isDraining()) {
         return;
       }
 
@@ -106,38 +108,61 @@ class WatcherService {
       this.pendingPaths.clear();
       this.fullRescanRequested = false;
 
-      try {
-        if (this.watcher !== watcher) {
-          return;
-        }
-
-        if (fullRescan) {
-          await scannerService.scanAll('watcher', {
-            allowDerivativeMigration: false
-          });
-          invalidateGalleryStatisticsCache();
-          return;
-        }
-
-        if (queued.length > 0) {
-          if (this.watcher !== watcher) {
+      const batchPromise = (async () => {
+        try {
+          if (this.watcher !== watcher || shutdownCoordinator.isDraining()) {
             return;
           }
-          await scannerService.scanChangedPaths(queued, 'watcher');
-          invalidateGalleryStatisticsCache();
+
+          if (fullRescan) {
+            await scannerService.scanAll('watcher', {
+              allowDerivativeMigration: false
+            });
+            if (this.watcher === watcher && !shutdownCoordinator.isDraining()) {
+              invalidateGalleryStatisticsCache();
+            }
+            return;
+          }
+
+          if (queued.length > 0) {
+            if (this.watcher !== watcher || shutdownCoordinator.isDraining()) {
+              return;
+            }
+            await scannerService.scanChangedPaths(queued, 'watcher');
+            if (this.watcher === watcher && !shutdownCoordinator.isDraining()) {
+              invalidateGalleryStatisticsCache();
+            }
+          }
+        } catch (error) {
+          if (error instanceof ServiceShuttingDownError) {
+            return;
+          }
+          log.error('Gallery watcher scan failed', error instanceof Error ? error.message : String(error));
+        } finally {
+          this.batchRunning = false;
+          if (this.activeBatchPromise === batchPromise) {
+            this.activeBatchPromise = null;
+          }
+          if (
+            this.watcher === watcher
+            && !shutdownCoordinator.isDraining()
+            && (this.pendingPaths.size > 0 || this.fullRescanRequested)
+          ) {
+            this.scheduleScan();
+          }
         }
-      } catch (error) {
-        log.error('Gallery watcher scan failed', error instanceof Error ? error.message : String(error));
-      } finally {
-        this.batchRunning = false;
-        if (this.watcher === watcher && (this.pendingPaths.size > 0 || this.fullRescanRequested)) {
-          this.scheduleScan();
-        }
-      }
+      })();
+      this.activeBatchPromise = batchPromise;
     }, 700);
   }
 
-  async stop(): Promise<void> {
+  async waitForIdle(): Promise<void> {
+    if (this.activeBatchPromise) {
+      await this.activeBatchPromise;
+    }
+  }
+
+  async stop(options: { waitForIdle?: boolean } = {}): Promise<void> {
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -147,9 +172,14 @@ class WatcherService {
     this.fullRescanRequested = false;
 
     if (this.watcher) {
-      await this.watcher.close();
+      const watcherToClose = this.watcher;
       this.watcher = null;
+      await watcherToClose.close();
       log.info('Gallery watcher stopped');
+    }
+
+    if (options.waitForIdle !== false) {
+      await this.waitForIdle();
     }
   }
 }
