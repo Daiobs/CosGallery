@@ -3363,7 +3363,7 @@ class ScannerService {
     isExemptPath: (relativePath: string) => boolean,
     recursive: boolean,
     isWorkRoot = false
-  ): Promise<{ found: boolean; ioError?: string }> {
+  ): Promise<{ found: boolean; empty: boolean; ioError?: string }> {
     const queue: Array<{ relativePath: string; absolutePath: string; workRoot: boolean }> = [
       {
         relativePath: normalizePath(relativeDirPath),
@@ -3371,6 +3371,7 @@ class ScannerService {
         workRoot: isWorkRoot
       }
     ];
+    let rootEntryCount = -1;
 
     while (queue.length > 0) {
       const current = queue.shift()!;
@@ -3380,12 +3381,17 @@ class ScannerService {
       } catch (error) {
         const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
         if (code === 'ENOENT' || code === 'ENOTDIR') {
+          if (rootEntryCount < 0) rootEntryCount = 0;
           continue;
         }
         return {
           found: false,
+          empty: false,
           ioError: error instanceof Error ? error.message : String(error)
         };
+      }
+      if (rootEntryCount < 0) {
+        rootEntryCount = entries.length;
       }
 
       for (const entry of entries) {
@@ -3394,7 +3400,7 @@ class ScannerService {
           continue;
         }
         if (entry.isFile() && isSupportedMediaFile(entry.name)) {
-          return { found: true };
+          return { found: true, empty: false };
         }
         if (recursive && entry.isDirectory()) {
           if (current.workRoot && entry.name === RETAINED_ORIGINALS_DIRECTORY) {
@@ -3409,7 +3415,7 @@ class ScannerService {
       }
     }
 
-    return { found: false };
+    return { found: false, empty: rootEntryCount === 0 };
   }
 
   private async revalidateDeferredAbsencePlanBeforeCommit(
@@ -3418,6 +3424,7 @@ class ScannerService {
   ): Promise<{
     drifted: boolean;
     reappearedPaths: string[];
+    truncatedReappeared: boolean;
     ioErrors: Array<{ relativePath: string; message: string }>;
   }> {
     const hasCandidateScopes =
@@ -3427,7 +3434,7 @@ class ScannerService {
       || plan.creatorPostAbsences.length > 0
       || plan.reservedCarouselAbsences.length > 0;
     if (!hasCandidateScopes) {
-      return { drifted: false, reappearedPaths: [], ioErrors: [] };
+      return { drifted: false, reappearedPaths: [], truncatedReappeared: false, ioErrors: [] };
     }
 
     const db = databaseManager.connection;
@@ -3476,21 +3483,22 @@ class ScannerService {
       'SELECT relative_path FROM images WHERE folder_id = ? AND is_deleted = 0'
     );
     const activePostsByFolderStmt = db.prepare(
-      'SELECT id, source_path FROM posts WHERE folder_id = ? AND is_deleted = 0'
+      'SELECT id, source_path, post_type FROM posts WHERE folder_id = ? AND is_deleted = 0'
     );
     const activePostsByFolderTypeStmt = db.prepare(
-      'SELECT id, source_path FROM posts WHERE folder_id = ? AND post_type = ? AND is_deleted = 0'
+      'SELECT id, source_path, post_type FROM posts WHERE folder_id = ? AND post_type = ? AND is_deleted = 0'
     );
     const activeCarouselPostsStmt = db.prepare(
-      'SELECT id, source_path FROM posts WHERE folder_id = ? AND is_deleted = 0 AND source_path LIKE ?'
+      'SELECT id, source_path, post_type FROM posts WHERE folder_id = ? AND is_deleted = 0 AND source_path LIKE ?'
     );
     const activePostImagesStmt = db.prepare(
-      `SELECT i.relative_path
+      `SELECT i.relative_path, i.folder_id
        FROM post_items AS pi
        JOIN images AS i ON i.id = pi.image_id
        WHERE pi.post_id = ? AND i.is_deleted = 0`
     );
 
+    const missingFolderIdSet = new Set(plan.missingFolderIds);
     const candidateFilePaths = new Set<string>();
     const candidateWorkDirs = new Map<string, { recursive: boolean; isWorkRoot: boolean }>();
 
@@ -3503,22 +3511,34 @@ class ScannerService {
     const addPostCandidates = (
       postId: number,
       sourcePath: string,
+      ownerFolderId: number,
       dirSpec?: { recursive: boolean; isWorkRoot: boolean }
-    ) => {
+    ): boolean => {
       const normalizedSource = normalizePath(sourcePath);
-      if (!normalizedSource || isExemptPath(normalizedSource)) return;
-      const memberRows = activePostImagesStmt.all(postId) as Array<{ relative_path: string }>;
+      if (!normalizedSource || isExemptPath(normalizedSource)) return false;
+      const memberRows = activePostImagesStmt.all(postId) as Array<{ relative_path: string; folder_id: number }>;
+      let addedAnyMember = false;
+      let hasRehomedMember = false;
       for (const row of memberRows) {
+        // Images already adopted into a different active folder during this scan (for example,
+        // toggling treatCarouselsAsFolders / treatStoriesAsFolders or move reconciliation)
+        // are intentionally live under their new owner and are not absent files.
+        if (row.folder_id !== ownerFolderId && !missingFolderIdSet.has(row.folder_id)) {
+          hasRehomedMember = true;
+          continue;
+        }
         const normalizedImg = normalizePath(row.relative_path);
         // Only probe member paths that still belong to the retiring post's source_path;
         // files already move-reconciled into an active destination work belong to the new work.
         if (normalizedImg === normalizedSource || normalizedImg.startsWith(`${normalizedSource}/`)) {
           addFileCandidate(normalizedImg);
+          addedAnyMember = true;
         }
       }
-      if (dirSpec) {
+      if (dirSpec && (addedAnyMember || !hasRehomedMember)) {
         candidateWorkDirs.set(normalizedSource, dirSpec);
       }
+      return addedAnyMember || (memberRows.length === 0 && !hasRehomedMember);
     };
 
     const activeReservedCarouselsByOwner = new Map<number, Set<string>>();
@@ -3551,14 +3571,15 @@ class ScannerService {
       for (const img of imgs) addFileCandidate(img.relative_path);
       const posts = (clear.postType
         ? activePostsByFolderTypeStmt.all(clear.folderId, clear.postType)
-        : activePostsByFolderStmt.all(clear.folderId)) as Array<{ id: number; source_path: string }>;
+        : activePostsByFolderStmt.all(clear.folderId)) as Array<{ id: number; source_path: string; post_type: string }>;
       const activeReservedForOwner = clear.postType === 'single'
         ? activeReservedCarouselsByOwner.get(clear.folderId)
         : undefined;
       for (const post of posts) {
+        if (plan.softDeleteReservedCarouselsForLegacyMode && post.post_type === 'carousel') continue;
         const normalized = normalizePath(post.source_path);
         if (activeReservedForOwner?.has(normalized)) continue;
-        addPostCandidates(post.id, normalized);
+        addPostCandidates(post.id, normalized, clear.folderId);
       }
     }
 
@@ -3572,16 +3593,23 @@ class ScannerService {
       const imgs = activeImagesByFolderStmt.all(folderId) as Array<{ relative_path: string }>;
       for (const img of imgs) addFileCandidate(img.relative_path);
 
-      const posts = activePostsByFolderStmt.all(folderId) as Array<{ id: number; source_path: string }>;
+      const posts = activePostsByFolderStmt.all(folderId) as Array<{ id: number; source_path: string; post_type: string }>;
+      let hasUnrehomedPostCandidate = false;
       for (const post of posts) {
-        addPostCandidates(
-          post.id,
-          post.source_path,
-          appConfig.cosGalleryMode ? { recursive: true, isWorkRoot: true } : undefined
-        );
+        if (plan.softDeleteReservedCarouselsForLegacyMode && post.post_type === 'carousel') continue;
+        if (
+          addPostCandidates(
+            post.id,
+            post.source_path,
+            folderId,
+            appConfig.cosGalleryMode ? { recursive: true, isWorkRoot: true } : undefined
+          )
+        ) {
+          hasUnrehomedPostCandidate = true;
+        }
       }
 
-      if (normalizedFolderPath && (imgs.length > 0 || posts.length > 0)) {
+      if (normalizedFolderPath && (imgs.length > 0 || hasUnrehomedPostCandidate)) {
         if (appConfig.cosGalleryMode && folderRow?.role === 'carousel_source') {
           candidateWorkDirs.set(normalizedFolderPath, { recursive: true, isWorkRoot: true });
         } else if (folderRow?.role === 'story_capsule') {
@@ -3594,11 +3622,11 @@ class ScannerService {
 
     for (const postAbsence of plan.creatorPostAbsences) {
       const activeSet = new Set(postAbsence.activeWorkPaths.map((p) => normalizePath(p)));
-      const posts = activePostsByFolderStmt.all(postAbsence.ownerFolderId) as Array<{ id: number; source_path: string }>;
+      const posts = activePostsByFolderStmt.all(postAbsence.ownerFolderId) as Array<{ id: number; source_path: string; post_type: string }>;
       for (const post of posts) {
         const normalized = normalizePath(post.source_path);
         if (!activeSet.has(normalized)) {
-          addPostCandidates(post.id, normalized, { recursive: true, isWorkRoot: true });
+          addPostCandidates(post.id, normalized, postAbsence.ownerFolderId, { recursive: true, isWorkRoot: true });
         }
       }
     }
@@ -3609,68 +3637,240 @@ class ScannerService {
       const posts = activeCarouselPostsStmt.all(carouselAbsence.ownerFolderId, `${normalizedPrefix}%`) as Array<{
         id: number;
         source_path: string;
+        post_type: string;
       }>;
       for (const post of posts) {
         const normalized = normalizePath(post.source_path);
         if (!activeSet.has(normalized)) {
-          addPostCandidates(post.id, normalized, { recursive: false, isWorkRoot: false });
+          addPostCandidates(post.id, normalized, carouselAbsence.ownerFolderId, { recursive: false, isWorkRoot: false });
         }
       }
     }
 
     if (candidateFilePaths.size === 0 && candidateWorkDirs.size === 0) {
-      return { drifted: false, reappearedPaths: [], ioErrors: [] };
+      return { drifted: false, reappearedPaths: [], truncatedReappeared: false, ioErrors: [] };
     }
+
+    const REVALIDATION_READDIR_BATCH_THRESHOLD = 16;
+    const REVALIDATION_MAX_REAPPEARED_SAMPLE = 20;
+    const REVALIDATION_MAX_IO_ERRORS = 5;
+    const foldName = (value: string) =>
+      process.platform === 'win32' || process.platform === 'darwin' ? value.toLocaleLowerCase() : value;
 
     const reappearedPaths = new Set<string>();
     const ioErrors: Array<{ relativePath: string; message: string }> = [];
+    let truncatedReappeared = false;
     const limit = pLimit(Math.max(1, appConfig.scanDiscoveryConcurrency));
+    const shouldStop = () =>
+      ioErrors.length >= REVALIDATION_MAX_IO_ERRORS
+      || reappearedPaths.size >= REVALIDATION_MAX_REAPPEARED_SAMPLE;
 
-    await Promise.all(
-      [...candidateFilePaths].map((relativePath) =>
-        limit(async () => {
-          const outcome = await this.probeDeferredAbsencePath(relativePath);
-          if (outcome === 'present') {
-            reappearedPaths.add(relativePath);
-          } else if (outcome !== 'absent') {
-            ioErrors.push({ relativePath, message: outcome.message });
-          }
-        })
-      )
-    );
-
-    // Only inspect missing work/folder directories for newly substituted media or I/O errors
-    // when none of that directory's original files already proved reappearance.
+    // 1. Directory-first pruning: probing missing work/folder directories first turns
+    //    O(N_files) lstat syscalls into O(N_dirs) whenever whole works or creators are absent.
+    const prunedDirPrefixes: string[] = [];
     await Promise.all(
       [...candidateWorkDirs.entries()].map(([dirPath, spec]) =>
         limit(async () => {
-          const alreadyCaught = [...reappearedPaths].some((p) => p === dirPath || p.startsWith(`${dirPath}/`));
-          if (alreadyCaught) return;
+          if (shouldStop()) {
+            if (reappearedPaths.size >= REVALIDATION_MAX_REAPPEARED_SAMPLE) truncatedReappeared = true;
+            return;
+          }
           const dirOutcome = await this.probeDeferredAbsencePath(dirPath);
           if (dirOutcome === 'absent') {
+            prunedDirPrefixes.push(fold(dirPath));
             return;
           }
           if (dirOutcome !== 'present') {
             ioErrors.push({ relativePath: dirPath, message: dirOutcome.message });
+            prunedDirPrefixes.push(fold(dirPath));
             return;
           }
           const mediaCheck = await this.hasSupportedMediaInDirectory(dirPath, isExemptPath, spec.recursive, spec.isWorkRoot);
           if (mediaCheck.ioError) {
             ioErrors.push({ relativePath: dirPath, message: mediaCheck.ioError });
+            prunedDirPrefixes.push(fold(dirPath));
           } else if (mediaCheck.found) {
-            reappearedPaths.add(dirPath);
+            if (reappearedPaths.size < REVALIDATION_MAX_REAPPEARED_SAMPLE) {
+              reappearedPaths.add(dirPath);
+            } else {
+              truncatedReappeared = true;
+            }
+            prunedDirPrefixes.push(fold(dirPath));
+          } else if (mediaCheck.empty) {
+            // Directory exists on disk with zero entries: none of its indexed children can exist.
+            prunedDirPrefixes.push(fold(dirPath));
           }
         })
       )
     );
+
+    // 2. Group remaining unpruned file candidates by parent directory so large confirmed
+    //    deletions inside a still-existing folder use one fs.readdir() instead of N lstat()s.
+    if (!shouldStop() && candidateFilePaths.size > 0) {
+      const filesByParentDir = new Map<string, string[]>();
+      for (const relativePath of candidateFilePaths) {
+        const foldedFile = fold(relativePath);
+        if (prunedDirPrefixes.some((prefix) => foldedFile === prefix || foldedFile.startsWith(`${prefix}/`))) {
+          continue;
+        }
+        const slashIdx = relativePath.lastIndexOf('/');
+        const parentDir = slashIdx > 0 ? relativePath.slice(0, slashIdx) : '.';
+        const list = filesByParentDir.get(parentDir);
+        if (list) {
+          list.push(relativePath);
+        } else {
+          filesByParentDir.set(parentDir, [relativePath]);
+        }
+      }
+
+      const probeFile = async (relativePath: string) => {
+        if (shouldStop()) {
+          if (reappearedPaths.size >= REVALIDATION_MAX_REAPPEARED_SAMPLE) truncatedReappeared = true;
+          return;
+        }
+        const outcome = await this.probeDeferredAbsencePath(relativePath);
+        if (outcome === 'present') {
+          if (reappearedPaths.size < REVALIDATION_MAX_REAPPEARED_SAMPLE) {
+            reappearedPaths.add(relativePath);
+          } else {
+            truncatedReappeared = true;
+          }
+        } else if (outcome !== 'absent') {
+          ioErrors.push({ relativePath, message: outcome.message });
+        }
+      };
+
+      await Promise.all(
+        [...filesByParentDir.entries()].map(([parentDir, filesInDir]) =>
+          limit(async () => {
+            if (shouldStop()) {
+              if (reappearedPaths.size >= REVALIDATION_MAX_REAPPEARED_SAMPLE) truncatedReappeared = true;
+              return;
+            }
+            if (filesInDir.length >= REVALIDATION_READDIR_BATCH_THRESHOLD) {
+              const absDir = parentDir === '.' ? appConfig.galleryRoot : resolveOriginalPath(parentDir);
+              let entryNames: string[];
+              try {
+                entryNames = await fs.readdir(absDir);
+              } catch (error) {
+                const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+                if (code === 'ENOENT' || code === 'ENOTDIR') {
+                  return;
+                }
+                ioErrors.push({
+                  relativePath: parentDir,
+                  message: error instanceof Error ? error.message : String(error)
+                });
+                return;
+              }
+              const presentNames = new Set(entryNames.map((name) => foldName(name)));
+              for (const filePath of filesInDir) {
+                const slashIdx = filePath.lastIndexOf('/');
+                const base = slashIdx >= 0 ? filePath.slice(slashIdx + 1) : filePath;
+                if (!presentNames.has(foldName(base))) {
+                  continue;
+                }
+                await probeFile(filePath);
+                if (shouldStop()) {
+                  if (reappearedPaths.size >= REVALIDATION_MAX_REAPPEARED_SAMPLE) truncatedReappeared = true;
+                  return;
+                }
+              }
+              return;
+            }
+
+            if (filesInDir.length >= 2 && parentDir !== '.') {
+              const parentOutcome = await this.probeDeferredAbsencePath(parentDir);
+              if (parentOutcome === 'absent') {
+                return;
+              }
+              if (parentOutcome !== 'present') {
+                ioErrors.push({ relativePath: parentDir, message: parentOutcome.message });
+                return;
+              }
+            }
+
+            for (const filePath of filesInDir) {
+              await probeFile(filePath);
+              if (shouldStop()) {
+                if (reappearedPaths.size >= REVALIDATION_MAX_REAPPEARED_SAMPLE) truncatedReappeared = true;
+                return;
+              }
+            }
+          })
+        )
+      );
+    }
 
     const sortedReappeared = [...reappearedPaths].sort((a, b) => a.localeCompare(b));
     ioErrors.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
     return {
       drifted: sortedReappeared.length > 0 || ioErrors.length > 0,
       reappearedPaths: sortedReappeared,
+      truncatedReappeared,
       ioErrors
     };
+  }
+
+  /**
+   * Synchronous root-identity gate run right before commitDeferredAbsences() / commitDeferredScanStatesOnly()
+   * with zero async gap between preflight() and the SQLite commit transaction (CG-R17-03 / CG5-06).
+   */
+  private verifyCommitRootIdentity(
+    referencePreflight: LibraryIdentityPreflightResult,
+    coverageBaseline: ReturnType<typeof captureScanCoverageBaseline>,
+    resolvedAbsences: ReturnType<typeof resolveDeferredAbsences>,
+    summary: ScanSummary,
+    errors: ScanErrorCollector,
+    phaseDetail: string
+  ): { blocked: boolean; preflight: LibraryIdentityPreflightResult } {
+    const commitPreflight = libraryIdentityService.preflight();
+    const drifted = Boolean(
+      commitPreflight.blocking
+      || (referencePreflight.anchorFingerprint
+        && commitPreflight.anchorFingerprint
+        && commitPreflight.anchorFingerprint !== referencePreflight.anchorFingerprint)
+      || (referencePreflight.rootDeviceId
+        && commitPreflight.rootDeviceId
+        && commitPreflight.rootDeviceId !== referencePreflight.rootDeviceId)
+      || (referencePreflight.rootInode
+        && commitPreflight.rootInode
+        && commitPreflight.rootInode !== referencePreflight.rootInode)
+    );
+    if (!drifted) {
+      return { blocked: false, preflight: commitPreflight };
+    }
+    const code: ScanSafetyGuardReasonCode = commitPreflight.reasonCode ?? 'LIBRARY_IDENTITY_MISMATCH';
+    const message = commitPreflight.detail
+      ?? commitPreflight.sanitizedReason
+      ?? `Library root verification failed ${phaseDetail}; deferred removals were withheld.`;
+    summary.identityState = commitPreflight.state;
+    summary.safetyGuard = {
+      blocked: true,
+      code,
+      rule: 'IDENTITY',
+      message,
+      identityState: commitPreflight.state,
+      canConfirm: false,
+      missingDigest: null,
+      missingDigestExpiresAt: null,
+      partialWriteWithoutAbsenceCommit: summary.new_files > 0 || summary.updated_files > 0,
+      metrics: {
+        indexedActiveCreators: coverageBaseline.indexedActiveCreators,
+        discoveredActiveCreators: Math.max(0, coverageBaseline.indexedActiveCreators - resolvedAbsences.unexplainedMissingCreators.length),
+        unexplainedMissingCreators: resolvedAbsences.unexplainedMissingCreators.length,
+        indexedActiveWorks: coverageBaseline.indexedActiveWorks,
+        unexplainedMissingWorks: resolvedAbsences.unexplainedMissingWorks.length,
+        indexedActiveImages: coverageBaseline.indexedActiveImages,
+        unexplainedMissingImages: resolvedAbsences.unexplainedMissingImages.length,
+        wipedCreators: resolvedAbsences.wipedCreators,
+        ioErrorCount: errors.operationalErrorCount
+      }
+    };
+    summary.discoveryTrusted = false;
+    summary.status = commitPreflight.state === 'missing_root' ? 'skipped_unavailable' : 'failed';
+    summary.error_text = `[SAFETY_GUARD:${code}] ${message}`;
+    return { blocked: true, preflight: commitPreflight };
   }
 
   private invalidateDriftedScanStates(plan: DeferredAbsencePlan): void {
@@ -3821,7 +4021,13 @@ class ScannerService {
         ? { libraryId: priorIdentity.libraryId, createdAt: priorIdentity.createdAt }
         : null
     });
-    if (summary.status !== 'failed' && summary.status !== 'skipped_unavailable') {
+    if (
+      summary.status !== 'failed'
+      && summary.status !== 'skipped_unavailable'
+      && summary.status !== 'cancelled'
+      && !summary.safetyGuard?.blocked
+      && summary.discoveryTrusted !== false
+    ) {
       this.clearLibraryRebuildRequirement();
     }
 
@@ -4032,6 +4238,7 @@ class ScannerService {
         });
     let absenceGatePassed = false;
     let absenceDriftDetected = false;
+    let absenceDriftMessage: string | null = null;
 
     this.beginProgress(reason, runId);
     log.info(
@@ -4431,51 +4638,19 @@ class ScannerService {
         let commitPreflight = postScanPreflight;
         let postDerivativeBlocked = false;
         if (derivativeJobs.size > 0) {
-          commitPreflight = libraryIdentityService.preflight();
-          const postDerivativeDrifted = Boolean(
-            commitPreflight.blocking
-            || (postScanPreflight.anchorFingerprint
-              && commitPreflight.anchorFingerprint
-              && commitPreflight.anchorFingerprint !== postScanPreflight.anchorFingerprint)
-            || (postScanPreflight.rootDeviceId
-              && commitPreflight.rootDeviceId
-              && postScanPreflight.rootDeviceId !== commitPreflight.rootDeviceId)
-            || (postScanPreflight.rootInode
-              && commitPreflight.rootInode
-              && postScanPreflight.rootInode !== commitPreflight.rootInode)
+          const postDerivativeCheck = this.verifyCommitRootIdentity(
+            postScanPreflight,
+            coverageBaseline,
+            resolvedAbsences,
+            summary,
+            errors,
+            'after derivative generation'
           );
-          if (postDerivativeDrifted) {
-            postDerivativeBlocked = true;
-            const code: ScanSafetyGuardReasonCode = commitPreflight.reasonCode ?? 'LIBRARY_IDENTITY_MISMATCH';
-            const message = commitPreflight.detail
-              ?? commitPreflight.sanitizedReason
-              ?? 'Library root verification failed after derivative generation; deferred removals were withheld.';
-            summary.identityState = commitPreflight.state;
-            summary.safetyGuard = {
-              blocked: true,
-              code,
-              rule: 'IDENTITY',
-              message,
-              identityState: commitPreflight.state,
-              canConfirm: false,
-              missingDigest: null,
-              missingDigestExpiresAt: null,
-              partialWriteWithoutAbsenceCommit: summary.new_files > 0 || summary.updated_files > 0,
-              metrics: {
-                indexedActiveCreators: coverageBaseline.indexedActiveCreators,
-                discoveredActiveCreators: Math.max(0, coverageBaseline.indexedActiveCreators - resolvedAbsences.unexplainedMissingCreators.length),
-                unexplainedMissingCreators: resolvedAbsences.unexplainedMissingCreators.length,
-                indexedActiveWorks: coverageBaseline.indexedActiveWorks,
-                unexplainedMissingWorks: resolvedAbsences.unexplainedMissingWorks.length,
-                indexedActiveImages: coverageBaseline.indexedActiveImages,
-                unexplainedMissingImages: resolvedAbsences.unexplainedMissingImages.length,
-                wipedCreators: resolvedAbsences.wipedCreators,
-                ioErrorCount: errors.operationalErrorCount
-              }
-            };
-            summary.discoveryTrusted = false;
-            summary.status = commitPreflight.state === 'missing_root' ? 'skipped_unavailable' : 'failed';
-            summary.error_text = `[SAFETY_GUARD:${code}] ${message}`;
+          commitPreflight = postDerivativeCheck.preflight;
+          postDerivativeBlocked = postDerivativeCheck.blocked;
+          if (postDerivativeBlocked) {
+            missingDigestRegistry.invalidate(contextOptions.confirmMissingDigest);
+            this.invalidateDriftedScanStates(deferredAbsences);
           }
         }
 
@@ -4532,30 +4707,68 @@ class ScannerService {
                 );
               } else {
                 const sample = revalidation.reappearedPaths.slice(0, 5).join(', ');
-                const extra = revalidation.reappearedPaths.length > 5
-                  ? ` (+${revalidation.reappearedPaths.length - 5} more)`
-                  : '';
-                const warningMessage = `Deferred absence commit withheld: ${revalidation.reappearedPaths.length} missing path(s) reappeared on disk before commit (${sample}${extra}); re-run scan to converge.`;
+                const countLabel = revalidation.truncatedReappeared
+                  ? `${revalidation.reappearedPaths.length}+`
+                  : String(revalidation.reappearedPaths.length);
+                const extra = revalidation.truncatedReappeared
+                  ? ' (+more)'
+                  : revalidation.reappearedPaths.length > 5
+                    ? ` (+${revalidation.reappearedPaths.length - 5} more)`
+                    : '';
+                const warningMessage = `Deferred absence commit withheld: ${countLabel} missing path(s) reappeared on disk before commit (${sample}${extra}); re-run scan to converge.`;
                 await warnings.add(warningMessage);
+                absenceDriftMessage = warningMessage;
                 summary.discoveryTrusted = false;
+                if (summary.status !== 'failed' && summary.status !== 'cancelled') {
+                  summary.status = 'completed_with_errors';
+                }
                 log.info(
                   joinLogParts([
                     `Withheld stale deferred absence plan (${reason})`,
-                    formatStep('reappeared', revalidation.reappearedPaths.length),
+                    formatStep('reappeared', countLabel),
                     `${sample}${extra}`
                   ])
                 );
               }
             } else {
-              const committed = this.commitDeferredAbsences(deferredAbsences);
-              summary.removed_files += committed.removedFiles;
-              metrics.removedFolderStateRows = committed.removedFolderStateRows;
-              absenceGatePassed = true;
+              // Final synchronous root-identity check right before SQLite commit with zero async gap (CG-R17-03 / CG5-06).
+              const preCommitIdentity = this.verifyCommitRootIdentity(
+                postScanPreflight,
+                coverageBaseline,
+                resolvedAbsences,
+                summary,
+                errors,
+                'immediately before absence commit'
+              );
+              commitPreflight = preCommitIdentity.preflight;
+              if (preCommitIdentity.blocked) {
+                missingDigestRegistry.invalidate(contextOptions.confirmMissingDigest);
+                this.invalidateDriftedScanStates(deferredAbsences);
+              } else {
+                const committed = this.commitDeferredAbsences(deferredAbsences);
+                summary.removed_files += committed.removedFiles;
+                metrics.removedFolderStateRows = committed.removedFolderStateRows;
+                absenceGatePassed = true;
+                if (!workScoped) postRepository.syncRepresentativePlaces();
+              }
+            }
+          } else {
+            const preStateIdentity = this.verifyCommitRootIdentity(
+              postScanPreflight,
+              coverageBaseline,
+              resolvedAbsences,
+              summary,
+              errors,
+              'before scan-state commit'
+            );
+            commitPreflight = preStateIdentity.preflight;
+            if (preStateIdentity.blocked) {
+              missingDigestRegistry.invalidate(contextOptions.confirmMissingDigest);
+              this.invalidateDriftedScanStates(deferredAbsences);
+            } else {
+              this.commitDeferredScanStatesOnly(deferredAbsences);
               if (!workScoped) postRepository.syncRepresentativePlaces();
             }
-          } else if (!commitPreflight.blocking) {
-            this.commitDeferredScanStatesOnly(deferredAbsences);
-            if (!workScoped) postRepository.syncRepresentativePlaces();
           }
         }
       }
@@ -4635,6 +4848,14 @@ class ScannerService {
     }
     await this.applyScanErrors(summary, errors);
     await this.applyScanWarnings(summary, warnings);
+    if (absenceDriftMessage) {
+      if (summary.status !== 'failed' && summary.status !== 'cancelled') {
+        summary.status = 'completed_with_errors';
+      }
+      summary.error_text = summary.error_text
+        ? `${summary.error_text}\n${absenceDriftMessage}`.slice(0, MAX_SCAN_ERROR_TEXT_LENGTH)
+        : absenceDriftMessage.slice(0, MAX_SCAN_ERROR_TEXT_LENGTH);
+    }
     if (workScoped && errors.hasOnlyContentFailures) {
       summary.admissionIssue = {
         kind: 'review',
@@ -4816,6 +5037,7 @@ class ScannerService {
 
     let absenceGatePassed = false;
     let absenceDriftDetected = false;
+    let absenceDriftMessage: string | null = null;
     try {
       const existingFolders = folderRepository.getAll();
       const usedSlugs = new Set(existingFolders.map((folder) => folder.slug));
@@ -4907,51 +5129,18 @@ class ScannerService {
         let commitPreflight = postScanPreflight;
         let postDerivativeBlocked = false;
         if (derivativeJobs.size > 0) {
-          commitPreflight = libraryIdentityService.preflight();
-          const postDerivativeDrifted = Boolean(
-            commitPreflight.blocking
-            || (postScanPreflight.anchorFingerprint
-              && commitPreflight.anchorFingerprint
-              && commitPreflight.anchorFingerprint !== postScanPreflight.anchorFingerprint)
-            || (postScanPreflight.rootDeviceId
-              && commitPreflight.rootDeviceId
-              && postScanPreflight.rootDeviceId !== commitPreflight.rootDeviceId)
-            || (postScanPreflight.rootInode
-              && commitPreflight.rootInode
-              && postScanPreflight.rootInode !== commitPreflight.rootInode)
+          const postDerivativeCheck = this.verifyCommitRootIdentity(
+            postScanPreflight,
+            coverageBaseline,
+            resolvedAbsences,
+            summary,
+            errors,
+            'after derivative generation'
           );
-          if (postDerivativeDrifted) {
-            postDerivativeBlocked = true;
-            const code: ScanSafetyGuardReasonCode = commitPreflight.reasonCode ?? 'LIBRARY_IDENTITY_MISMATCH';
-            const message = commitPreflight.detail
-              ?? commitPreflight.sanitizedReason
-              ?? 'Library root verification failed after derivative generation; deferred removals were withheld.';
-            summary.identityState = commitPreflight.state;
-            summary.safetyGuard = {
-              blocked: true,
-              code,
-              rule: 'IDENTITY',
-              message,
-              identityState: commitPreflight.state,
-              canConfirm: false,
-              missingDigest: null,
-              missingDigestExpiresAt: null,
-              partialWriteWithoutAbsenceCommit: summary.new_files > 0 || summary.updated_files > 0,
-              metrics: {
-                indexedActiveCreators: coverageBaseline.indexedActiveCreators,
-                discoveredActiveCreators: Math.max(0, coverageBaseline.indexedActiveCreators - resolvedAbsences.unexplainedMissingCreators.length),
-                unexplainedMissingCreators: resolvedAbsences.unexplainedMissingCreators.length,
-                indexedActiveWorks: coverageBaseline.indexedActiveWorks,
-                unexplainedMissingWorks: resolvedAbsences.unexplainedMissingWorks.length,
-                indexedActiveImages: coverageBaseline.indexedActiveImages,
-                unexplainedMissingImages: resolvedAbsences.unexplainedMissingImages.length,
-                wipedCreators: resolvedAbsences.wipedCreators,
-                ioErrorCount: errors.operationalErrorCount
-              }
-            };
-            summary.discoveryTrusted = false;
-            summary.status = commitPreflight.state === 'missing_root' ? 'skipped_unavailable' : 'failed';
-            summary.error_text = `[SAFETY_GUARD:${code}] ${message}`;
+          commitPreflight = postDerivativeCheck.preflight;
+          postDerivativeBlocked = postDerivativeCheck.blocked;
+          if (postDerivativeBlocked) {
+            this.invalidateDriftedScanStates(deferredAbsences);
           }
         }
 
@@ -5007,29 +5196,65 @@ class ScannerService {
                 );
               } else {
                 const sample = revalidation.reappearedPaths.slice(0, 5).join(', ');
-                const extra = revalidation.reappearedPaths.length > 5
-                  ? ` (+${revalidation.reappearedPaths.length - 5} more)`
-                  : '';
-                const warningMessage = `Deferred absence commit withheld: ${revalidation.reappearedPaths.length} missing path(s) reappeared on disk before commit (${sample}${extra}); re-run scan to converge.`;
+                const countLabel = revalidation.truncatedReappeared
+                  ? `${revalidation.reappearedPaths.length}+`
+                  : String(revalidation.reappearedPaths.length);
+                const extra = revalidation.truncatedReappeared
+                  ? ' (+more)'
+                  : revalidation.reappearedPaths.length > 5
+                    ? ` (+${revalidation.reappearedPaths.length - 5} more)`
+                    : '';
+                const warningMessage = `Deferred absence commit withheld: ${countLabel} missing path(s) reappeared on disk before commit (${sample}${extra}); re-run scan to converge.`;
                 await warnings.add(warningMessage);
+                absenceDriftMessage = warningMessage;
                 summary.discoveryTrusted = false;
+                if (summary.status !== 'failed' && summary.status !== 'cancelled') {
+                  summary.status = 'completed_with_errors';
+                }
                 log.info(
                   joinLogParts([
                     `Withheld stale deferred absence plan (${reason})`,
-                    formatStep('reappeared', revalidation.reappearedPaths.length),
+                    formatStep('reappeared', countLabel),
                     `${sample}${extra}`
                   ])
                 );
               }
             } else {
-              const committed = this.commitDeferredAbsences(deferredAbsences);
-              summary.removed_files += committed.removedFiles;
-              absenceGatePassed = true;
+              // Final synchronous root-identity check right before SQLite commit with zero async gap (CG-R17-03 / CG5-06).
+              const preCommitIdentity = this.verifyCommitRootIdentity(
+                postScanPreflight,
+                coverageBaseline,
+                resolvedAbsences,
+                summary,
+                errors,
+                'immediately before absence commit'
+              );
+              commitPreflight = preCommitIdentity.preflight;
+              if (preCommitIdentity.blocked) {
+                this.invalidateDriftedScanStates(deferredAbsences);
+              } else {
+                const committed = this.commitDeferredAbsences(deferredAbsences);
+                summary.removed_files += committed.removedFiles;
+                absenceGatePassed = true;
+                postRepository.syncRepresentativePlaces();
+              }
+            }
+          } else {
+            const preStateIdentity = this.verifyCommitRootIdentity(
+              postScanPreflight,
+              coverageBaseline,
+              resolvedAbsences,
+              summary,
+              errors,
+              'before scan-state commit'
+            );
+            commitPreflight = preStateIdentity.preflight;
+            if (preStateIdentity.blocked) {
+              this.invalidateDriftedScanStates(deferredAbsences);
+            } else {
+              this.commitDeferredScanStatesOnly(deferredAbsences);
               postRepository.syncRepresentativePlaces();
             }
-          } else if (!commitPreflight.blocking) {
-            this.commitDeferredScanStatesOnly(deferredAbsences);
-            postRepository.syncRepresentativePlaces();
           }
         }
       }
@@ -5051,6 +5276,14 @@ class ScannerService {
     }
     await this.applyScanErrors(summary, errors);
     await this.applyScanWarnings(summary, warnings);
+    if (absenceDriftMessage) {
+      if (summary.status !== 'failed' && summary.status !== 'cancelled') {
+        summary.status = 'completed_with_errors';
+      }
+      summary.error_text = summary.error_text
+        ? `${summary.error_text}\n${absenceDriftMessage}`.slice(0, MAX_SCAN_ERROR_TEXT_LENGTH)
+        : absenceDriftMessage.slice(0, MAX_SCAN_ERROR_TEXT_LENGTH);
+    }
 
     if (
       eager

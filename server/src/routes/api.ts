@@ -2401,13 +2401,26 @@ router.post(
       });
       return;
     }
-    if (!lastScan || lastScan.status !== 'completed') {
-      const status = lastScan?.status === 'skipped_unavailable' ? 503 : 409;
+    if (!lastScan || lastScan.status !== 'completed' || lastScan.discoveryTrusted === false) {
+      const isUnavailable = lastScan?.status === 'skipped_unavailable';
+      const isUntrusted = lastScan?.discoveryTrusted === false && lastScan?.status !== 'failed';
+      const status = isUnavailable ? 503 : 409;
+      const code = isUnavailable
+        ? 'LIBRARY_STORAGE_UNAVAILABLE'
+        : isUntrusted
+          ? 'SCAN_DISCOVERY_UNTRUSTED'
+          : 'SCAN_NOT_COMPLETED';
       response.status(status).json({
         ok: false,
-        code: lastScan?.status === 'skipped_unavailable' ? 'LIBRARY_STORAGE_UNAVAILABLE' : 'SCAN_NOT_COMPLETED',
-        message: lastScan?.error_text ?? '图库扫描未完整完成，已跳过账本刷新。',
-        lastScan
+        code,
+        message:
+          lastScan?.error_text
+          ?? lastScan?.warning_text
+          ?? (isUntrusted
+            ? '扫描期间磁盘文件发生变化，缺席提交已扣留并跳过账本刷新；请重新扫描以收敛。'
+            : '图库扫描未完整完成，已跳过账本刷新。'),
+        lastScan,
+        archiveCatalog: null
       });
       return;
     }

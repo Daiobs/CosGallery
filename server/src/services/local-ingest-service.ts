@@ -220,11 +220,15 @@ export async function runCreatorScopedLocalIngestReconciliation(
   if (
     scan.safetyGuard?.blocked
     || scan.status === 'skipped_unavailable'
-    || (!workFolderName && (scan.status !== 'completed' || scan.discoveryTrusted === false))
+    || scan.status !== 'completed'
+    || scan.discoveryTrusted === false
   ) {
     throw new LocalIngestFailure(
       'COSGALLERY_SCAN_FAILED',
-      scan.safetyGuard?.message ?? scan.error_text ?? `CosGallery scan ended ${scan.status}; skipped creator catalog reconciliation`
+      scan.safetyGuard?.message
+        ?? scan.error_text
+        ?? scan.warning_text
+        ?? `CosGallery scan ended ${scan.status}; skipped creator catalog reconciliation`
     );
   }
   const ledgerStarted = performance.now();

@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
+import sharp from 'sharp';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -9,6 +10,7 @@ import {
   LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY,
   SCAN_DERIVATIVE_REPAIR_PENDING_SETTING_KEY
 } from '../src/constants/app-setting-keys.js';
+import { requestTestApp } from './http-test-utils.js';
 
 const generateThumbnailDerivativeMock = vi.fn();
 const generateDerivativesMock = vi.fn();
@@ -155,17 +157,20 @@ describe.sequential('CG-AUD-01 pre-commit deferred absence revalidation and conv
       appSettingsRepository,
       folderScanStateRepository,
       imageRepository,
-      postRepository
+      postRepository,
+      scanRunRepository
     } = await import('../src/db/repositories.js');
     const { derivativeMigrationService } = await import('../src/services/derivative-migration-service.js');
     const { scannerService } = await import('../src/services/scanner-service.js');
+    const { storageService } = await import('../src/services/storage-service.js');
+    storageService.refreshAvailability();
 
     activeDbClose = () => databaseManager.close();
 
     // Seed an empty creator row helper for archive catalog assertions.
-    const seedCatalogCreator = (name: string) => {
+    const seedCatalogCreator = (name: string): number => {
       const now = new Date().toISOString();
-      databaseManager.connection
+      const inserted = databaseManager.connection
         .prepare(
           `INSERT INTO archive_catalog_creators (
              canonical_name, normalized_name, preference, effective_rating,
@@ -173,6 +178,7 @@ describe.sequential('CG-AUD-01 pre-commit deferred absence revalidation and conv
            ) VALUES (?, ?, 'liked', 'R15', 'test', ?, ?, ?)`
         )
         .run(name, name.toLocaleLowerCase(), `seed-${name}`, now, now);
+      return Number(inserted.lastInsertRowid);
     };
 
     const getPostItemPaths = (sourcePath: string): string[] => {
@@ -216,6 +222,7 @@ describe.sequential('CG-AUD-01 pre-commit deferred absence revalidation and conv
       folderScanStateRepository,
       imageRepository,
       postRepository,
+      scanRunRepository,
       derivativeMigrationService,
       scannerService,
       seedCatalogCreator,
@@ -269,7 +276,8 @@ describe.sequential('CG-AUD-01 pre-commit deferred absence revalidation and conv
     releaseDerivatives.resolve();
 
     const drifted = await scanPromise;
-    expect(drifted.lastScan?.status).toBe('completed');
+    expect(drifted.lastScan?.status).toBe('completed_with_errors');
+    expect(drifted.lastScan?.error_text).toContain('Deferred absence commit withheld');
     expect(drifted.lastScan?.removed_files).toBe(0);
     expect(drifted.lastScan?.warning_count).toBeGreaterThanOrEqual(1);
     expect(drifted.lastScan?.discoveryTrusted).toBe(false);
@@ -334,7 +342,8 @@ describe.sequential('CG-AUD-01 pre-commit deferred absence revalidation and conv
     release.resolve();
 
     const drifted = await scanPromise;
-    expect(drifted?.status).toBe('completed');
+    expect(drifted?.status).toBe('completed_with_errors');
+    expect(drifted?.error_text).toContain('Deferred absence commit withheld');
     expect(drifted?.removed_files).toBe(0);
     expect(drifted?.discoveryTrusted).toBe(false);
     expect(drifted?.warning_count).toBeGreaterThanOrEqual(1);
@@ -387,7 +396,8 @@ describe.sequential('CG-AUD-01 pre-commit deferred absence revalidation and conv
     release.resolve();
 
     const drifted = await scanPromise;
-    expect(drifted?.status).toBe('completed');
+    expect(drifted?.status).toBe('completed_with_errors');
+    expect(drifted?.error_text).toContain('Deferred absence commit withheld');
     expect(drifted?.removed_files).toBe(0);
     expect(drifted?.discoveryTrusted).toBe(false);
     expect(drifted?.warning_count).toBeGreaterThanOrEqual(1);
@@ -448,7 +458,8 @@ describe.sequential('CG-AUD-01 pre-commit deferred absence revalidation and conv
     release.resolve();
 
     const drifted = await scanPromise;
-    expect(drifted?.status).toBe('completed');
+    expect(drifted?.status).toBe('completed_with_errors');
+    expect(drifted?.error_text).toContain('Deferred absence commit withheld');
     expect(drifted?.removed_files).toBe(0);
     expect(drifted?.discoveryTrusted).toBe(false);
     expect(drifted?.warning_count).toBeGreaterThanOrEqual(1);
@@ -530,7 +541,8 @@ describe.sequential('CG-AUD-01 pre-commit deferred absence revalidation and conv
     readdirSpy.mockRestore();
 
     expect(generateDerivativesMock).not.toHaveBeenCalled();
-    expect(drifted.lastScan?.status).toBe('completed');
+    expect(drifted.lastScan?.status).toBe('completed_with_errors');
+    expect(drifted.lastScan?.error_text).toContain('Deferred absence commit withheld');
     expect(drifted.lastScan?.removed_files).toBe(0);
     expect(drifted.lastScan?.discoveryTrusted).toBe(false);
     expect(drifted.discoveryTrusted).toBe(false);
@@ -578,8 +590,9 @@ describe.sequential('CG-AUD-01 pre-commit deferred absence revalidation and conv
     release.resolve();
 
     const drifted = await scanPromise;
-    // Previously crashed with POST_ITEM_ACTIVE_OWNER_CONFLICT; now completes cleanly with untrusted warning.
-    expect(drifted.lastScan?.status).toBe('completed');
+    // Previously crashed with POST_ITEM_ACTIVE_OWNER_CONFLICT; now finishes as completed_with_errors with untrusted drift detail.
+    expect(drifted.lastScan?.status).toBe('completed_with_errors');
+    expect(drifted.lastScan?.error_text).toContain('Deferred absence commit withheld');
     expect(drifted.lastScan?.error_text ?? '').not.toContain('POST_ITEM_ACTIVE_OWNER_CONFLICT');
     expect(drifted.lastScan?.discoveryTrusted).toBe(false);
     expect(drifted.discoveryTrusted).toBe(false);
@@ -635,7 +648,8 @@ describe.sequential('CG-AUD-01 pre-commit deferred absence revalidation and conv
     release.resolve();
 
     const drifted = await scanPromise;
-    expect(drifted?.status).toBe('completed');
+    expect(drifted?.status).toBe('completed_with_errors');
+    expect(drifted?.error_text).toContain('Deferred absence commit withheld');
     expect(drifted?.discoveryTrusted).toBe(false);
     expect(drifted?.removed_files).toBe(0);
     expect(env.imageRepository.getByRelativePath('CreatorA/WorkNested/sub/deep/01_nested.jpg')?.is_deleted).toBe(0);
@@ -783,5 +797,516 @@ describe.sequential('CG-AUD-01 pre-commit deferred absence revalidation and conv
     expect(env.postRepository.findBySourcePath('CreatorA/WorkEmptyDir')?.is_deleted).toBe(1);
     expect(env.imageRepository.getByRelativePath('CreatorExcluded/WorkEx/01_ex.jpg')?.is_deleted).toBe(1);
     expect(env.postRepository.findBySourcePath('CreatorExcluded/WorkEx')?.is_deleted).toBe(1);
+  });
+
+  it('CG-R17-01 (manual rescan HTTP contract): returns HTTP 409 SCAN_DISCOVERY_UNTRUSTED on drift while distinguishing cancelled and trusted 200', async () => {
+    const env = await setupIsolatedEnv('r17-01-rescan-contract', { cosGalleryMode: true, derivativeMode: 'eager' });
+    env.seedCatalogCreator('CreatorA');
+
+    await createMediaFile(env.galleryRoot, 'CreatorA/Work1_A/01_A.jpg', 'img-a');
+    await createMediaFile(env.galleryRoot, 'CreatorA/Work2/01_B.jpg', 'img-b');
+    expect((await env.scannerService.scanAllAndRefreshCatalog('initial')).lastScan?.status).toBe('completed');
+
+    const { createApp } = await import('../src/app.js');
+    const { watcherService } = await import('../src/services/watcher-service.js');
+    const watcherStartSpy = vi.spyOn(watcherService, 'start').mockResolvedValue();
+    const app = createApp();
+    const adminHeaders = { 'x-foldergram-intent': '1' };
+
+    // 1. Trigger a real file-reappearance drift through POST /api/admin/rescan.
+    const work1Src = path.join(env.galleryRoot, 'CreatorA', 'Work1_A');
+    const work1Stage = path.join(env.stagingDir, 'Work1_A');
+    await fs.rename(work1Src, work1Stage);
+    await createMediaFile(env.galleryRoot, 'CreatorA/Work2/02_new.jpg', 'img-new');
+
+    const entered = createDeferred<void>();
+    const release = createDeferred<void>();
+    const baseImpl = generateDerivativesMock.getMockImplementation()!;
+    let barrierUsed = false;
+    generateDerivativesMock.mockImplementation(async (sourcePath, relativePath, force, targets) => {
+      if (!barrierUsed && relativePath === 'CreatorA/Work2/02_new.jpg') {
+        barrierUsed = true;
+        entered.resolve();
+        await release.promise;
+      }
+      return baseImpl(sourcePath, relativePath, force, targets);
+    });
+
+    const driftedReq = requestTestApp(app, 'POST', '/api/admin/rescan', adminHeaders, { repairDerivatives: false });
+    await entered.promise;
+    await fs.rename(work1Stage, work1Src);
+    release.resolve();
+
+    const driftedRes = await driftedReq;
+    expect(driftedRes.status).toBe(409);
+    expect(driftedRes.body).toMatchObject({
+      ok: false,
+      code: 'SCAN_DISCOVERY_UNTRUSTED',
+      archiveCatalog: null,
+      lastScan: {
+        status: 'completed_with_errors',
+        discoveryTrusted: false
+      }
+    });
+    expect(String(driftedRes.body.message)).toContain('Deferred absence commit withheld');
+    expect(watcherStartSpy).not.toHaveBeenCalled();
+
+    // Persisted scan run is surfaced as an unacknowledged scan issue for operator visibility.
+    const unacknowledged = env.scanRunRepository.recentIssues();
+    expect(unacknowledged.some((run) => run.id === driftedRes.body.lastScan.id && run.status === 'completed_with_errors')).toBe(true);
+
+    // 2. Follow-up clean rescan returns HTTP 200 ok:true with refreshed archiveCatalog.
+    generateDerivativesMock.mockImplementation(baseImpl);
+    const convergedRes = await requestTestApp(app, 'POST', '/api/admin/rescan', adminHeaders, { repairDerivatives: false });
+    expect(convergedRes.status).toBe(200);
+    expect(convergedRes.body).toMatchObject({
+      ok: true,
+      lastScan: {
+        status: 'completed',
+        discoveryTrusted: true
+      }
+    });
+    expect(convergedRes.body.archiveCatalog).not.toBeNull();
+    expect(watcherStartSpy).toHaveBeenCalledTimes(1);
+
+    // 3. Cancelled rescan keeps its distinct HTTP 200 { ok: true, cancelled: true, archiveCatalog: null } contract.
+    await createMediaFile(env.galleryRoot, 'CreatorA/Work2/03_cancel.jpg', 'img-cancel');
+    const enteredCancel = createDeferred<void>();
+    const releaseCancel = createDeferred<void>();
+    let cancelBarrierUsed = false;
+    generateDerivativesMock.mockImplementation(async (sourcePath, relativePath, force, targets) => {
+      if (!cancelBarrierUsed && relativePath === 'CreatorA/Work2/03_cancel.jpg') {
+        cancelBarrierUsed = true;
+        enteredCancel.resolve();
+        await releaseCancel.promise;
+      }
+      return baseImpl(sourcePath, relativePath, force, targets);
+    });
+
+    const cancelReq = requestTestApp(app, 'POST', '/api/admin/rescan', adminHeaders, { repairDerivatives: false });
+    await enteredCancel.promise;
+    const opId = env.scannerService.getProgress().operation?.id;
+    expect(opId).toBeTruthy();
+    env.scannerService.controlOperation(opId!, 'cancel');
+    releaseCancel.resolve();
+
+    const cancelRes = await cancelReq;
+    expect(cancelRes.status).toBe(200);
+    expect(cancelRes.body).toMatchObject({
+      ok: true,
+      cancelled: true,
+      archiveCatalog: null,
+      lastScan: {
+        status: 'cancelled',
+        discoveryTrusted: false
+      }
+    });
+    expect(watcherStartSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('CG-R17-02 (LocalFolderAdmissionService): blocks post linking, catalog reconcile, and indexed checkpoint on work-scoped drift and converges on retry', async () => {
+    const env = await setupIsolatedEnv('r17-02-admission-gate', { cosGalleryMode: true, derivativeMode: 'eager' });
+    const inboxRoot = path.join(env.root, 'inbox');
+    await fs.mkdir(inboxRoot, { recursive: true });
+
+    const { ManagedCreatorService } = await import('../src/services/managed-creator-service.js');
+    const { LocalFolderAdmissionService } = await import('../src/services/local-folder-admission-service.js');
+    const { ArchiveCatalogService } = await import('../src/services/archive-catalog-service.js');
+
+    const creatorId = new ManagedCreatorService(env.db, env.galleryRoot).create({
+      name: 'CreatorA',
+      rating: 'R15',
+      preference: 'liked'
+    }).id;
+
+    const workDirName = 'WorkAdmit';
+    const inboxWorkDir = path.join(inboxRoot, workDirName);
+    await fs.mkdir(inboxWorkDir, { recursive: true });
+    const tinyJpeg = await sharp({ create: { width: 16, height: 16, channels: 3, background: '#336699' } }).jpeg().toBuffer();
+    await fs.writeFile(path.join(inboxWorkDir, '01_A.jpg'), tinyJpeg);
+    await fs.writeFile(path.join(inboxWorkDir, '02_B.jpg'), tinyJpeg);
+
+    const admission = new LocalFolderAdmissionService(env.db, env.galleryRoot);
+    const preview = await admission.preview({
+      creatorId,
+      inputRoot: inboxRoot,
+      directories: [workDirName]
+    });
+    const plan = {
+      ...preview,
+      confirmed: true,
+      items: preview.items.map((item) => ({ ...item, reason: 'Synthetic confirmed admission' }))
+    };
+
+    // Interrupt immediately after move, then pre-index only 01_A.jpg (simulating a partial prior scan
+    // so 02_B.jpg is new during resumed admission and triggers derivative generation).
+    await expect(admission.apply(plan, { stopAfterMove: true })).rejects.toThrow('Simulated interruption after move');
+    const fileASrc = path.join(env.galleryRoot, 'CreatorA', workDirName, '01_A.jpg');
+    const fileAStage = path.join(env.stagingDir, '01_A.jpg');
+    const fileBSrc = path.join(env.galleryRoot, 'CreatorA', workDirName, '02_B.jpg');
+    const fileBStage = path.join(env.stagingDir, '02_B.jpg');
+    await fs.rename(fileBSrc, fileBStage);
+    const preIndex = await env.scannerService.scanCosCreators(['CreatorA'], 'pre-seed', { workFolderName: workDirName });
+    expect(preIndex?.status).toBe('completed');
+    expect(env.getPostItemPaths(`CreatorA/${workDirName}`)).toEqual([`CreatorA/${workDirName}/01_A.jpg`]);
+    await fs.rename(fileBStage, fileBSrc);
+
+    const reconcileSpy = vi.spyOn(ArchiveCatalogService.prototype, 'reconcileLocalCreators');
+
+    // Hook into real scanCosCreators (after verifyTarget passes) to trigger a real file-reappearance drift.
+    const origScanCosCreators = env.scannerService.scanCosCreators.bind(env.scannerService);
+    const entered = createDeferred<void>();
+    const release = createDeferred<void>();
+    const baseDerivImpl = generateDerivativesMock.getMockImplementation()!;
+    let barrierUsed = false;
+    generateDerivativesMock.mockImplementation(async (sourcePath, relativePath, force, targets) => {
+      if (!barrierUsed && relativePath === `CreatorA/${workDirName}/02_B.jpg`) {
+        barrierUsed = true;
+        entered.resolve();
+        await release.promise;
+      }
+      return baseDerivImpl(sourcePath, relativePath, force, targets);
+    });
+
+    const scanSpy = vi.spyOn(env.scannerService, 'scanCosCreators').mockImplementationOnce(async (...args) => {
+      await fs.rename(fileASrc, fileAStage);
+      return origScanCosCreators(...args);
+    });
+
+    const driftedApplyPromise = admission.apply(plan);
+    await entered.promise;
+    await fs.rename(fileAStage, fileASrc);
+    release.resolve();
+
+    await expect(driftedApplyPromise).rejects.toThrow(
+      /Scoped media indexing did not complete:.*Deferred absence commit withheld/
+    );
+    scanSpy.mockRestore();
+
+    const getAdmissionItem = () =>
+      env.db
+        .prepare('SELECT state, local_work_id, last_error FROM archive_local_admission_items WHERE plan_id = ?')
+        .get(plan.planId) as { state: string; local_work_id: number; last_error: string | null };
+    const getLocalWorkPostId = (localWorkId: number) =>
+      (env.db.prepare('SELECT post_id FROM archive_catalog_local_works WHERE id = ?').get(localWorkId) as { post_id: number | null })
+        .post_id;
+
+    // Must remain at files_verified without attaching post_id or reconciling catalog.
+    const afterDrift = getAdmissionItem();
+    expect(afterDrift.state).toBe('files_verified');
+    expect(afterDrift.last_error).toContain('Scoped media indexing did not complete:');
+    expect(getLocalWorkPostId(afterDrift.local_work_id)).toBeNull();
+    expect(reconcileSpy).not.toHaveBeenCalled();
+    expect(env.imageRepository.getByRelativePath(`CreatorA/${workDirName}/01_A.jpg`)?.is_deleted).toBe(0);
+
+    // Defense-in-depth: even if scanCosCreators returned status='completed' with discoveryTrusted=false, admission still blocks.
+    const untrustedCompletedSpy = vi.spyOn(env.scannerService, 'scanCosCreators').mockResolvedValueOnce({
+      id: 999,
+      started_at: new Date().toISOString(),
+      finished_at: new Date().toISOString(),
+      status: 'completed',
+      scanned_files: 1,
+      new_files: 0,
+      updated_files: 0,
+      removed_files: 0,
+      error_text: null,
+      warning_count: 1,
+      warning_text: 'Synthetic untrusted discovery',
+      discoveryTrusted: false
+    });
+    await expect(admission.apply(plan)).rejects.toThrow(/Scoped media indexing did not complete: Synthetic untrusted discovery/);
+    untrustedCompletedSpy.mockRestore();
+    expect(getAdmissionItem().state).toBe('files_verified');
+    expect(getLocalWorkPostId(afterDrift.local_work_id)).toBeNull();
+    expect(reconcileSpy).not.toHaveBeenCalled();
+
+    // Retry with clean scanner converges and completes admission.
+    generateDerivativesMock.mockImplementation(baseDerivImpl);
+    const completed = await admission.apply(plan);
+    expect(completed.completed).toBe(true);
+    expect(getAdmissionItem().state).toBe('completed');
+    expect(getLocalWorkPostId(afterDrift.local_work_id)).toBeTruthy();
+    expect(reconcileSpy).toHaveBeenCalledTimes(1);
+    expect(env.getPostItemPaths(`CreatorA/${workDirName}`)).toEqual([
+      `CreatorA/${workDirName}/01_A.jpg`,
+      `CreatorA/${workDirName}/02_B.jpg`
+    ]);
+  });
+
+  it('CG-R17-02 (local-ingest work-scoped reconciliation): blocks catalog refresh on work-scoped drift and converges on retry', async () => {
+    const env = await setupIsolatedEnv('r17-02-ingest-gate', { cosGalleryMode: true, derivativeMode: 'eager' });
+    const creatorId = env.seedCatalogCreator('CreatorA');
+
+    await createMediaFile(env.galleryRoot, 'CreatorA/Work1/01_A.jpg', 'a');
+    await createMediaFile(env.galleryRoot, 'CreatorA/Work1/02_B.jpg', 'b');
+    expect((await env.scannerService.scanAll('initial'))?.status).toBe('completed');
+
+    const { ArchiveCatalogPipelineService } = await import('../src/services/archive-catalog-pipeline-service.js');
+    const { runCreatorScopedLocalIngestReconciliation } = await import('../src/services/local-ingest-service.js');
+    const refreshSpy = vi
+      .spyOn(ArchiveCatalogPipelineService.prototype, 'refreshAfterCreatorGalleryScan')
+      .mockResolvedValue({} as never);
+
+    const fileASrc = path.join(env.galleryRoot, 'CreatorA', 'Work1', '01_A.jpg');
+    const fileAStage = path.join(env.stagingDir, '01_A.jpg');
+    await fs.rename(fileASrc, fileAStage);
+    await createMediaFile(env.galleryRoot, 'CreatorA/Work1/03_new.jpg', 'new');
+
+    const entered = createDeferred<void>();
+    const release = createDeferred<void>();
+    const baseImpl = generateDerivativesMock.getMockImplementation()!;
+    let barrierUsed = false;
+    generateDerivativesMock.mockImplementation(async (sourcePath, relativePath, force, targets) => {
+      if (!barrierUsed && relativePath === 'CreatorA/Work1/03_new.jpg') {
+        barrierUsed = true;
+        entered.resolve();
+        await release.promise;
+      }
+      return baseImpl(sourcePath, relativePath, force, targets);
+    });
+
+    const reconcilePromise = runCreatorScopedLocalIngestReconciliation(
+      env.db,
+      env.galleryRoot,
+      creatorId,
+      'CreatorA',
+      'Work1'
+    );
+    await entered.promise;
+    await fs.rename(fileAStage, fileASrc);
+    release.resolve();
+
+    let caught: unknown;
+    try {
+      await reconcilePromise;
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught).toMatchObject({ code: 'COSGALLERY_SCAN_FAILED' });
+    expect((caught as Error).message).toContain('Deferred absence commit withheld');
+    expect(refreshSpy).not.toHaveBeenCalled();
+    expect(env.imageRepository.getByRelativePath('CreatorA/Work1/01_A.jpg')?.is_deleted).toBe(0);
+    expect(env.getPostItemPaths('CreatorA/Work1')).toContain('CreatorA/Work1/01_A.jpg');
+
+    // Defense-in-depth: even if scanCosCreators returned status='completed' with discoveryTrusted=false, work-scoped gate blocks.
+    const untrustedSpy = vi.spyOn(env.scannerService, 'scanCosCreators').mockResolvedValueOnce({
+      id: 998,
+      started_at: new Date().toISOString(),
+      finished_at: new Date().toISOString(),
+      status: 'completed',
+      scanned_files: 2,
+      new_files: 0,
+      updated_files: 0,
+      removed_files: 0,
+      error_text: null,
+      warning_count: 1,
+      warning_text: 'Synthetic work-scoped untrusted discovery',
+      discoveryTrusted: false
+    });
+    await expect(
+      runCreatorScopedLocalIngestReconciliation(env.db, env.galleryRoot, creatorId, 'CreatorA', 'Work1')
+    ).rejects.toMatchObject({ code: 'COSGALLERY_SCAN_FAILED' });
+    untrustedSpy.mockRestore();
+    expect(refreshSpy).not.toHaveBeenCalled();
+
+    // Clean retry converges and invokes work-scoped catalog refresh.
+    generateDerivativesMock.mockImplementation(baseImpl);
+    const settled = await runCreatorScopedLocalIngestReconciliation(
+      env.db,
+      env.galleryRoot,
+      creatorId,
+      'CreatorA',
+      'Work1'
+    );
+    expect(settled.scanStatus).toBe('completed');
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+    expect(refreshSpy).toHaveBeenCalledWith({
+      galleryRoot: env.galleryRoot,
+      creatorId,
+      creatorFolderName: 'CreatorA',
+      workFolderName: 'Work1'
+    });
+  });
+
+  it.each(['lazy', 'eager'] as const)(
+    'CG-R17-03 (%s mode): blocks same-path galleryRoot swap during async pre-commit absence revalidation with CG5-06 LIBRARY_IDENTITY_MISMATCH',
+    async (derivativeMode) => {
+      const env = await setupIsolatedEnv(`r17-03-root-swap-${derivativeMode}`, {
+        cosGalleryMode: true,
+        derivativeMode
+      });
+      env.seedCatalogCreator('CreatorA');
+
+      await createMediaFile(env.galleryRoot, 'CreatorA/Work1_A/01_A.jpg', 'a');
+      await createMediaFile(env.galleryRoot, 'CreatorA/Work2/01_B.jpg', 'b');
+      const initial = await env.scannerService.scanAllAndRefreshCatalog('initial');
+      expect(initial.lastScan?.status).toBe('completed');
+      expect(initial.discoveryTrusted).toBe(true);
+
+      // Prepare a distinct foreign directory (separate inode + foreign top-level creator, no CreatorA/Work1_A).
+      const foreignRoot = path.join(env.root, 'foreign-gallery');
+      const backupRoot = path.join(env.root, 'original-gallery-backup');
+      await createMediaFile(foreignRoot, 'ForeignCreator/ForeignWork/01_foreign.jpg', 'foreign');
+
+      // Delete Work1_A so discovery schedules a deferred absence; in eager mode also add a new file so derivativeJobs.size > 0.
+      const work1Abs = path.join(env.galleryRoot, 'CreatorA', 'Work1_A');
+      await fs.rm(work1Abs, { recursive: true, force: true });
+      if (derivativeMode === 'eager') {
+        await createMediaFile(env.galleryRoot, 'CreatorA/Work2/02_new.jpg', 'new');
+      }
+
+      // Swap galleryRoot to foreignRoot right inside async revalidateDeferredAbsencePlanBeforeCommit()
+      // (after discovery and after eager post-derivative check, right before pre-commit verification).
+      const origLstat = fs.lstat.bind(fs);
+      let swapped = false;
+      const lstatSpy = vi.spyOn(fs, 'lstat').mockImplementation((async (
+        targetPath: Parameters<typeof fs.lstat>[0],
+        opts?: Parameters<typeof fs.lstat>[1]
+      ) => {
+        if (!swapped && typeof targetPath === 'string' && path.resolve(targetPath) === path.resolve(work1Abs)) {
+          swapped = true;
+          await fs.rename(env.galleryRoot, backupRoot);
+          await fs.rename(foreignRoot, env.galleryRoot);
+        }
+        return origLstat(targetPath, opts as never);
+      }) as typeof fs.lstat);
+
+      const blocked = await env.scannerService.scanAllAndRefreshCatalog('manual', {
+        repairUnchangedDerivatives: false
+      });
+      lstatSpy.mockRestore();
+
+      expect(swapped).toBe(true);
+      expect(blocked.lastScan?.status).toBe('failed');
+      expect(blocked.lastScan?.safetyGuard?.blocked).toBe(true);
+      expect(blocked.lastScan?.safetyGuard?.rule).toBe('IDENTITY');
+      expect(blocked.lastScan?.safetyGuard?.code).toBe('LIBRARY_IDENTITY_MISMATCH');
+      expect(blocked.lastScan?.discoveryTrusted).toBe(false);
+      expect(blocked.discoveryTrusted).toBe(false);
+      expect(blocked.archiveCatalog).toBeNull();
+      expect(env.imageRepository.getByRelativePath('CreatorA/Work1_A/01_A.jpg')?.is_deleted).toBe(0);
+      expect(env.postRepository.findBySourcePath('CreatorA/Work1_A')?.is_deleted).toBe(0);
+
+      // Restore original galleryRoot and verify next scan converges cleanly.
+      await fs.rename(env.galleryRoot, foreignRoot);
+      await fs.rename(backupRoot, env.galleryRoot);
+      const recovered = await env.scannerService.scanAllAndRefreshCatalog('manual', {
+        repairUnchangedDerivatives: false
+      });
+      expect(recovered.lastScan?.status).toBe('completed');
+      expect(recovered.discoveryTrusted).toBe(true);
+      expect(env.imageRepository.getByRelativePath('CreatorA/Work1_A/01_A.jpg')?.is_deleted).toBe(1);
+    }
+  );
+
+  it('CG-R17-03 (large-scale revalidation perf): prunes 20 deleted works (600 files) by dir and batches 100 deleted files via readdir with bounded lstats', async () => {
+    const env = await setupIsolatedEnv('r17-03-reval-perf', { cosGalleryMode: true, derivativeMode: 'lazy' });
+
+    // Seed 20 whole works (30 files each = 600) + 1 partial work (101 files: 100 will be deleted, 1 kept).
+    for (let w = 1; w <= 20; w += 1) {
+      const workName = `Work${String(w).padStart(2, '0')}`;
+      const workDir = path.join(env.galleryRoot, 'CreatorA', workName);
+      await fs.mkdir(workDir, { recursive: true });
+      await Promise.all(
+        Array.from({ length: 30 }, (_, idx) =>
+          fs.writeFile(path.join(workDir, `${String(idx + 1).padStart(3, '0')}.jpg`), 'img')
+        )
+      );
+    }
+    const partialDir = path.join(env.galleryRoot, 'CreatorA', 'WorkPartial');
+    await fs.mkdir(partialDir, { recursive: true });
+    await Promise.all(
+      Array.from({ length: 101 }, (_, idx) =>
+        fs.writeFile(
+          path.join(partialDir, idx === 0 ? '000_keep.jpg' : `${String(idx).padStart(3, '0')}_del.jpg`),
+          'img'
+        )
+      )
+    );
+
+    const initial = await env.scannerService.scanAll('initial');
+    expect(initial?.status).toBe('completed');
+    expect(initial?.scanned_files).toBe(701);
+
+    // Delete 20 whole works (600 files) and 100 files inside WorkPartial (total 700 missing files).
+    await Promise.all(
+      Array.from({ length: 20 }, (_, idx) =>
+        fs.rm(path.join(env.galleryRoot, 'CreatorA', `Work${String(idx + 1).padStart(2, '0')}`), {
+          recursive: true,
+          force: true
+        })
+      )
+    );
+    await Promise.all(
+      Array.from({ length: 100 }, (_, idx) =>
+        fs.rm(path.join(partialDir, `${String(idx + 1).padStart(3, '0')}_del.jpg`))
+      )
+    );
+
+    // Pass 1: hits R2 mass-delete guard to obtain a confirmMissingDigest.
+    const guarded = await env.scannerService.scanAll('manual', { repairUnchangedDerivatives: false });
+    expect(guarded?.safetyGuard?.blocked).toBe(true);
+    expect(guarded?.safetyGuard?.canConfirm).toBe(true);
+    const digest = guarded?.safetyGuard?.missingDigest;
+    expect(digest).toBeTruthy();
+
+    // Pass 2a: simulate 1 of the 100 deleted files in WorkPartial reappearing right when batched readdir runs!
+    const origReaddir = fs.readdir.bind(fs);
+    let restoredOne = false;
+    let partialReaddirHits = 0;
+    const readdirSpy = vi.spyOn(fs, 'readdir').mockImplementation((async (
+      targetPath: Parameters<typeof fs.readdir>[0],
+      opts?: Parameters<typeof fs.readdir>[1]
+    ) => {
+      if (typeof targetPath === 'string' && path.resolve(targetPath) === path.resolve(partialDir)) {
+        partialReaddirHits += 1;
+        // Hit 1 is discovery; Hit 2 is batched revalidation inside revalidateDeferredAbsencePlanBeforeCommit.
+        if (partialReaddirHits === 2 && !restoredOne) {
+          restoredOne = true;
+          await fs.writeFile(path.join(partialDir, '050_del.jpg'), 'reappeared');
+        }
+      }
+      return origReaddir(targetPath, opts as never);
+    }) as typeof fs.readdir);
+    const lstatSpyDrift = vi.spyOn(fs, 'lstat');
+
+    const drifted = await env.scannerService.scanAll('manual', {
+      repairUnchangedDerivatives: false,
+      confirmMissingDigest: digest!
+    });
+    const driftLstatCount = lstatSpyDrift.mock.calls.length;
+    readdirSpy.mockRestore();
+    lstatSpyDrift.mockRestore();
+
+    expect(restoredOne).toBe(true);
+    expect(drifted?.status).toBe('completed_with_errors');
+    expect(drifted?.discoveryTrusted).toBe(false);
+    expect(drifted?.removed_files).toBe(0);
+    expect(drifted?.error_text).toContain('CreatorA/WorkPartial/050_del.jpg');
+    expect(driftLstatCount).toBeLessThan(60);
+
+    // Clean up the single reappeared file, obtain fresh confirmation digest, and verify confirmed deletion commits all 700
+    // with bounded lstat calls (< 60 instead of 700+).
+    await fs.rm(path.join(partialDir, '050_del.jpg'));
+    const guarded2 = await env.scannerService.scanAll('manual', { repairUnchangedDerivatives: false });
+    const digest2 = guarded2?.safetyGuard?.missingDigest;
+    expect(digest2).toBeTruthy();
+
+    const lstatSpyCommit = vi.spyOn(fs, 'lstat');
+    const confirmed = await env.scannerService.scanAll('manual', {
+      repairUnchangedDerivatives: false,
+      confirmMissingDigest: digest2!
+    });
+    const commitLstatCount = lstatSpyCommit.mock.calls.length;
+    lstatSpyCommit.mockRestore();
+
+    expect(confirmed?.status).toBe('completed');
+    expect(confirmed?.discoveryTrusted).toBe(true);
+    expect(confirmed?.removed_files).toBe(700);
+    expect(commitLstatCount).toBeLessThan(60);
+    expect(env.imageRepository.getByRelativePath('CreatorA/WorkPartial/000_keep.jpg')?.is_deleted).toBe(0);
+    expect(env.imageRepository.getByRelativePath('CreatorA/Work01/001.jpg')?.is_deleted).toBe(1);
+    expect(env.imageRepository.getByRelativePath('CreatorA/WorkPartial/100_del.jpg')?.is_deleted).toBe(1);
   });
 });
