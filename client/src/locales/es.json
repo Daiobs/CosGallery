@@ -1211,7 +1211,10 @@
       "emptyDescription": "Agrega videos indexados a tu biblioteca y aparecerán aquí después del próximo escaneo.",
       "navigationAria": "Navegación de reels",
       "previous": "Reel anterior",
-      "next": "Siguiente reel"
+      "next": "Siguiente reel",
+      "invalidReelId": "ID de reel no válido.",
+      "notAReel": "Este elemento no es un reel.",
+      "loadSingleError": "No se pudo cargar el reel."
     },
     "rail": {
       "parentLoadError": "No se pudo cargar el elemento multimedia al que pertenece. Inténtalo de nuevo.",

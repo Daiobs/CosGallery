@@ -1,11 +1,32 @@
 import { defineStore } from 'pinia';
 
-import { fetchReels } from '../api/gallery';
+import { fetchReel, fetchReels } from '../api/gallery';
+import { i18n } from '../locales';
 import type { ReelItem, ReelsFeedMode } from '../types/api';
 import { resolveReelsAffinitySnapshot, type ReelsAffinitySnapshot } from '../utils/reels';
 import { useAppStore } from './app';
 
+interface ReelSessionSnapshot {
+  mode: ReelsFeedMode;
+  loadedMode: ReelsFeedMode | null;
+  items: ReelItem[];
+  page: number;
+  cursor: string | null;
+  hasMore: boolean;
+  initialized: boolean;
+  seed: number | null;
+  affinitySnapshot: ReelsAffinitySnapshot | null;
+  activeReelId: number | null;
+}
+
+const MAX_SAVED_REEL_SESSIONS = 5;
+// A page can contain only IDs already in the queue (including the Home anchor).
+// Look ahead a bounded number of pages, without spinning on a broken cursor.
+const MAX_OVERLAP_PAGES_PER_LOAD = 16;
+
 interface ReelsState {
+  sessionKey: string;
+  savedSessions: Record<string, ReelSessionSnapshot>;
   mode: ReelsFeedMode;
   loadedMode: ReelsFeedMode | null;
   items: ReelItem[];
@@ -19,6 +40,8 @@ interface ReelsState {
   affinitySnapshot: ReelsAffinitySnapshot | null;
   activeReelId: number | null;
   cursor: string | null;
+  requestId: number;
+  openReelRequestId: number;
 }
 
 function createReelsSeed(): number {
@@ -32,6 +55,8 @@ function createReelsSeed(): number {
 
 export const useReelsStore = defineStore('reels', {
   state: (): ReelsState => ({
+    sessionKey: 'standalone',
+    savedSessions: {},
     mode: 'random',
     loadedMode: null,
     items: [],
@@ -44,7 +69,9 @@ export const useReelsStore = defineStore('reels', {
     seed: null,
     affinitySnapshot: null,
     activeReelId: null,
-    cursor: null
+    cursor: null,
+    requestId: 0,
+    openReelRequestId: 0
   }),
   getters: {
     activeItem: (state) => state.items.find((item) => item.id === state.activeReelId) ?? state.items[0] ?? null,
@@ -80,7 +107,68 @@ export const useReelsStore = defineStore('reels', {
       this.activeReelId = id;
     },
 
+    invalidatePendingOpenReel() {
+      this.openReelRequestId += 1;
+    },
+
+    saveSession() {
+      if (!this.initialized) {
+        return;
+      }
+
+      // Retain bounded queues for Back/Forward, without retaining media elements.
+      delete this.savedSessions[this.sessionKey];
+      this.savedSessions[this.sessionKey] = {
+        mode: this.mode,
+        loadedMode: this.loadedMode,
+        items: [...this.items],
+        page: this.page,
+        cursor: this.cursor,
+        hasMore: this.hasMore,
+        initialized: this.initialized,
+        seed: this.seed,
+        affinitySnapshot: this.affinitySnapshot,
+        activeReelId: this.activeReelId
+      };
+      while (Object.keys(this.savedSessions).length > MAX_SAVED_REEL_SESSIONS) {
+        delete this.savedSessions[Object.keys(this.savedSessions)[0]!];
+      }
+    },
+
+    pauseSession() {
+      // Reject delayed detail and page responses after unmount.
+      this.requestId += 1;
+      this.invalidatePendingOpenReel();
+      this.loading = false;
+      this.saveSession();
+    },
+
+    activateSession(key: string) {
+      if (key === this.sessionKey) {
+        return;
+      }
+
+      this.pauseSession();
+      this.sessionKey = key;
+      const saved = this.savedSessions[key];
+      delete this.savedSessions[key];
+      this.items = saved ? [...saved.items] : [];
+      this.mode = saved?.mode ?? 'random';
+      this.loadedMode = saved?.loadedMode ?? null;
+      this.page = saved?.page ?? 1;
+      this.cursor = saved?.cursor ?? null;
+      this.hasMore = saved?.hasMore ?? true;
+      this.initialized = saved?.initialized ?? false;
+      this.seed = saved?.seed ?? null;
+      this.affinitySnapshot = saved?.affinitySnapshot ?? null;
+      this.activeReelId = saved?.activeReelId ?? null;
+      this.loading = false;
+      this.error = null;
+    },
+
     reset() {
+      this.sessionKey = 'standalone';
+      this.savedSessions = {};
       this.mode = 'random';
       this.loadedMode = null;
       this.items = [];
@@ -93,15 +181,15 @@ export const useReelsStore = defineStore('reels', {
       this.affinitySnapshot = null;
       this.activeReelId = null;
       this.cursor = null;
+      this.requestId += 1;
+      this.invalidatePendingOpenReel();
     },
 
     async loadInitial(force = false) {
-      if (this.loading) {
-        return;
-      }
-
       const modeChanged = this.syncModeWithDefault(force);
-      if (force) this.seed = null;
+      if (force) {
+        this.seed = null;
+      }
       const queueRequiresSeed = this.mode !== 'recent';
       const queueMatchesMode = this.loadedMode === this.mode && (!queueRequiresSeed || this.seed !== null);
 
@@ -109,6 +197,12 @@ export const useReelsStore = defineStore('reels', {
         return;
       }
 
+      if (this.loading && !force && !modeChanged) {
+        return;
+      }
+
+      this.requestId += 1;
+      this.loading = false;
       this.items = [];
       this.loadedMode = null;
       this.page = 1;
@@ -136,42 +230,111 @@ export const useReelsStore = defineStore('reels', {
         this.affinitySnapshot = null;
       }
 
+      const requestId = ++this.requestId;
       this.loading = true;
       this.error = null;
 
       try {
-        const payload = await fetchReels(
-          this.page,
-          this.limit,
-          this.mode,
-          this.mode === 'recent' ? undefined : this.ensureSeed(),
-          {
-            ...(this.cursor ? { cursor: this.cursor } : {}),
-            ...(this.mode === 'recommended'
-              ? {
-                  lastFolder: this.affinitySnapshot?.lastFolder ?? null,
-                  recentFolders: this.affinitySnapshot?.recentFolders ?? []
-                }
-              : {})
-          }
-        );
+        let addedUnique = false;
+        let checkedPages = 0;
+        while (this.hasMore && !addedUnique && checkedPages < MAX_OVERLAP_PAGES_PER_LOAD) {
+          checkedPages += 1;
+          const previousCursor = this.cursor;
+          const payload = await fetchReels(
+            this.page,
+            this.limit,
+            this.mode,
+            this.mode === 'recent' ? undefined : this.ensureSeed(),
+            {
+              ...(this.cursor ? { cursor: this.cursor } : {}),
+              ...(this.mode === 'recommended'
+                ? {
+                    lastFolder: this.affinitySnapshot?.lastFolder ?? null,
+                    recentFolders: this.affinitySnapshot?.recentFolders ?? []
+                  }
+                : {})
+            }
+          );
 
-        const knownMediaIds = new Set(this.items.map(item => item.mediaId));
-        this.items.push(...payload.items.filter(item => !knownMediaIds.has(item.mediaId)));
-        this.cursor = payload.nextCursor ?? null;
-        this.loadedMode = payload.mode ?? this.mode;
-        this.page += 1;
-        this.hasMore = payload.hasMore;
-        this.initialized = true;
+          if (requestId !== this.requestId) {
+            return;
+          }
+
+          const knownMediaIds = new Set(this.items.map((item) => item.mediaId));
+          const uniqueItems = payload.items.filter((item) => {
+            if (knownMediaIds.has(item.mediaId)) {
+              return false;
+            }
+            knownMediaIds.add(item.mediaId);
+            return true;
+          });
+          this.items.push(...uniqueItems);
+          addedUnique = uniqueItems.length > 0;
+          this.cursor = payload.nextCursor ?? null;
+          this.loadedMode = payload.mode ?? this.mode;
+          this.page = (payload.page ?? this.page) + 1;
+          this.hasMore = payload.hasMore;
+          this.initialized = true;
+
+          // A server returning the same non-null cursor cannot advance.
+          if (this.hasMore && previousCursor !== null && this.cursor === previousCursor) {
+            this.hasMore = false;
+            this.error = 'Reels pagination did not advance';
+            break;
+          }
+        }
 
         if (this.activeReelId === null && this.items.length > 0) {
           this.activeReelId = this.items[0]?.id ?? null;
         }
       } catch (error) {
+        if (requestId !== this.requestId) {
+          return;
+        }
         this.error = error instanceof Error ? error.message : 'Unable to load reels';
       } finally {
-        this.loading = false;
+        if (requestId === this.requestId) {
+          this.loading = false;
+        }
       }
+    },
+
+    async openReel(id: number): Promise<boolean> {
+      const openRequestId = ++this.openReelRequestId;
+      this.error = null;
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        throw new Error(i18n.global.t('reels.view.invalidReelId'));
+      }
+
+      if (!this.initialized) {
+        await this.loadInitial();
+        if (openRequestId !== this.openReelRequestId) {
+          return false;
+        }
+      }
+
+      let item = this.items.find((reel) => reel.mediaId === id || reel.id === id);
+      if (!item) {
+        const detail = await fetchReel(id);
+        // A completed older request must never replace a newer URL's active Reel.
+        if (openRequestId !== this.openReelRequestId) {
+          return false;
+        }
+        if (detail.mediaType !== 'video') {
+          throw new Error(i18n.global.t('reels.view.notAReel'));
+        }
+        item = detail;
+        // Keep the requested Reel in the current queue without changing its original identity.
+        this.items = [item, ...this.items.filter((reel) => reel.mediaId !== item!.mediaId && reel.id !== item!.id)];
+      }
+
+      if (openRequestId !== this.openReelRequestId) {
+        return false;
+      }
+
+      this.activeReelId = item.id;
+      this.error = null;
+      return true;
     },
 
     async prefetchIfNeeded(activeIndex: number) {
@@ -185,7 +348,10 @@ export const useReelsStore = defineStore('reels', {
     },
 
     updateImageCaption(id: number, caption: string | null) {
-      this.items = this.items.map(item => item.postId === id ? { ...item, caption } : item);
+      this.items = this.items.map((item) => (item.postId === id ? { ...item, caption } : item));
+      for (const snapshot of Object.values(this.savedSessions)) {
+        snapshot.items = snapshot.items.map((item) => (item.postId === id ? { ...item, caption } : item));
+      }
     }
   }
 });

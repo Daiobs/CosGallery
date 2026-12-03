@@ -1,5 +1,23 @@
 <template>
-  <section class="reels-view">
+  <section class="reels-view" :class="{ 'reels-view--home-overlay': isHomeOverlay }">
+    <button
+      v-if="isHomeOverlay"
+      class="reels-view__close"
+      type="button"
+      :aria-label="t('common.close')"
+      @click="closeViewer"
+    >
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path
+          d="M4 4L20 20M20 4L4 20"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.2"
+          stroke-linecap="round"
+        />
+      </svg>
+    </button>
+
     <section v-if="appStore.isLibraryUnavailable" class="reels-view__message-card">
       <p class="reels-view__eyebrow">{{ t('nav.reels') }}</p>
       <h1 class="reels-view__title">{{ t('reels.view.libraryUnavailableTitle') }}</h1>
@@ -10,7 +28,7 @@
       <p class="reels-view__eyebrow">{{ t('nav.reels') }}</p>
       <h1 class="reels-view__title">{{ t('reels.view.loadErrorTitle') }}</h1>
       <p class="reels-view__message">{{ reelsStore.error }}</p>
-      <button class="removal-button removal-neutral" type="button" :disabled="reelsStore.loading" @click="reelsStore.loadInitial(true)">{{ t('reels.view.reload') }}</button>
+      <button class="removal-button removal-neutral" type="button" :disabled="reelsStore.loading" @click="reloadReels">{{ t('reels.view.reload') }}</button>
     </section>
 
     <section v-else-if="reelsStore.initialized && reelsStore.items.length === 0" class="reels-view__message-card">
@@ -124,8 +142,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { useRoute, useRouter } from 'vue-router';
 
 import ReelActionRail from '../components/ReelActionRail.vue';
 import ReelDeck from '../components/ReelDeck.vue';
@@ -134,6 +153,8 @@ import { useAppStore } from '../stores/app';
 import { useFoldersStore } from '../stores/folders';
 import { useReelsStore } from '../stores/reels';
 
+const route = useRoute();
+const router = useRouter();
 const appStore = useAppStore();
 const foldersStore = useFoldersStore();
 const reelsStore = useReelsStore();
@@ -142,7 +163,10 @@ const deckElement = ref<InstanceType<typeof ReelDeck> | null>(null);
 const isInfoSidebarOpen = ref(false);
 const viewportWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 0);
 const viewportHeight = ref(typeof window !== 'undefined' ? window.innerHeight : 0);
-const isMobileViewport = computed(() => viewportWidth.value <= 768);
+const isMobileViewport = computed(() => viewportWidth.value < 768);
+const isHomeOverlay = computed(
+  () => route.query.from === 'home' && Boolean(appStore.reelModalBackgroundPath)
+);
 const desktopInfoPanelSide = computed<'left' | 'right'>(() =>
   !isMobileViewport.value && viewportWidth.value > viewportHeight.value ? 'right' : 'left'
 );
@@ -161,10 +185,198 @@ const activeFolder = computed(() =>
 );
 const activeIndex = computed(() => reelsStore.items.findIndex((item) => item.id === reelsStore.activeReelId));
 const canGoPrevious = computed(() => activeIndex.value > 0);
-const canGoNext = computed(() => activeIndex.value >= 0 && activeIndex.value < reelsStore.items.length - 1);
+const canGoNext = computed(
+  () => activeIndex.value >= 0 && (activeIndex.value < reelsStore.items.length - 1 || reelsStore.hasMore)
+);
+let pendingDeckRouteId: string | null = null;
+let latestRouteRequest = 0;
+let loadingLinkedReel = false;
+let hasInvalidRouteError = false;
+
+function parsePositiveId(value: string): number | null {
+  if (!/^[1-9]\d*$/.test(value)) {
+    return null;
+  }
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+function getRouteReelId(): string {
+  const raw = route.params.id;
+  if (typeof raw === 'string') {
+    return raw;
+  }
+  if (Array.isArray(raw)) {
+    return raw[0] ?? '';
+  }
+  return '';
+}
+
+function getHistoryState(): Record<string, unknown> | null {
+  return typeof window !== 'undefined' && window.history.state && typeof window.history.state === 'object'
+    ? (window.history.state as Record<string, unknown>)
+    : null;
+}
+
+function activateHistorySession(historyState: unknown = getHistoryState()): boolean {
+  const historyKey = (historyState as { reelSessionKey?: unknown } | null)?.reelSessionKey;
+  const key =
+    isHomeOverlay.value && typeof historyKey === 'string' && historyKey.startsWith('home:')
+      ? historyKey
+      : 'standalone';
+  if (key === reelsStore.sessionKey) {
+    return false;
+  }
+
+  // A history jump may reuse this component even when the URL is identical.
+  // Invalidate work belonging to the old session before changing its queue.
+  latestRouteRequest += 1;
+  loadingLinkedReel = false;
+  pendingDeckRouteId = null;
+  hasInvalidRouteError = false;
+  reelsStore.activateSession(key);
+  isInfoSidebarOpen.value = false;
+  return true;
+}
+
+function handleHistoryPopstate(event: PopStateEvent) {
+  // Ignore exits to Home/folders: onBeforeUnmount snapshots that session.
+  if (
+    !window.location.pathname.startsWith('/reels/') ||
+    new URLSearchParams(window.location.search).get('from') !== 'home' ||
+    !isHomeOverlay.value ||
+    !activateHistorySession(event.state)
+  ) {
+    return;
+  }
+
+  const incomingId = window.location.pathname.match(/^\/reels\/(\d+)\/?$/)?.[1];
+  // Different URLs are handled by the route watcher after Vue Router updates.
+  // Same-URL jumps don't trigger that watcher, so restore the active panel now.
+  if (incomingId && getRouteReelId() === incomingId) {
+    void openLinkedReel(incomingId);
+  }
+}
 
 function handleActiveChange(id: number) {
+  // An in-flight explicit URL navigation takes precedence over stale scroll events.
+  if (loadingLinkedReel) {
+    return;
+  }
+  latestRouteRequest += 1;
+  reelsStore.invalidatePendingOpenReel();
   reelsStore.setActiveReel(id);
+  const nextId = String(id);
+  if (getRouteReelId() !== nextId) {
+    pendingDeckRouteId = nextId;
+    void router.replace({
+      name: 'reels',
+      params: { id: nextId },
+      query: route.query,
+      ...(isHomeOverlay.value ? { state: { reelSessionKey: reelsStore.sessionKey } } : {})
+    });
+  }
+}
+
+function closeViewer() {
+  if (!isHomeOverlay.value) {
+    return;
+  }
+  const backgroundPath = appStore.reelModalBackgroundPath;
+  if (backgroundPath && getHistoryState()?.back === backgroundPath) {
+    router.back();
+  } else {
+    void router.replace(backgroundPath ?? { name: 'home' });
+  }
+}
+
+async function openLinkedReel(value: string) {
+  const request = ++latestRouteRequest;
+  loadingLinkedReel = true;
+  reelsStore.error = null;
+  const id = parsePositiveId(value);
+  if (id === null) {
+    reelsStore.invalidatePendingOpenReel();
+    hasInvalidRouteError = true;
+    reelsStore.error = t('reels.view.invalidReelId');
+    loadingLinkedReel = false;
+    return;
+  }
+
+  hasInvalidRouteError = false;
+  try {
+    const applied = await reelsStore.openReel(id);
+    if (!applied || request !== latestRouteRequest || getRouteReelId() !== value) {
+      return;
+    }
+    await nextTick();
+    if (request === latestRouteRequest && getRouteReelId() === value) {
+      deckElement.value?.scrollToReel(id);
+    }
+  } catch (error) {
+    if (request === latestRouteRequest && getRouteReelId() === value) {
+      hasInvalidRouteError = true;
+      reelsStore.error = error instanceof Error ? error.message : t('reels.view.loadSingleError');
+    }
+  } finally {
+    if (request === latestRouteRequest) {
+      loadingLinkedReel = false;
+    }
+  }
+}
+
+async function openReelsEntry() {
+  const request = ++latestRouteRequest;
+  // A cancelled deep-link load must not keep scroll-to-URL updates disabled.
+  loadingLinkedReel = false;
+  reelsStore.invalidatePendingOpenReel();
+  if (hasInvalidRouteError) {
+    reelsStore.error = null;
+    hasInvalidRouteError = false;
+  }
+  await reelsStore.loadInitial();
+  if (request !== latestRouteRequest || getRouteReelId()) {
+    return;
+  }
+  if (!reelsStore.error && reelsStore.activeReelId !== null) {
+    const id = String(reelsStore.activeReelId);
+    pendingDeckRouteId = id;
+    await router.replace({
+      name: 'reels',
+      params: { id },
+      query: route.query,
+      ...(isHomeOverlay.value ? { state: { reelSessionKey: reelsStore.sessionKey } } : {})
+    });
+  }
+}
+
+async function reloadReels() {
+  const requestedId = getRouteReelId();
+  if (requestedId) {
+    const parsedId = parsePositiveId(requestedId);
+    if (parsedId !== null) {
+      hasInvalidRouteError = false;
+      await reelsStore.loadInitial(true);
+      if (reelsStore.error) {
+        return;
+      }
+      await openLinkedReel(requestedId);
+      return;
+    }
+  }
+
+  hasInvalidRouteError = false;
+  await reelsStore.loadInitial(true);
+  if (!reelsStore.error && reelsStore.activeReelId !== null) {
+    const id = String(reelsStore.activeReelId);
+    pendingDeckRouteId = id;
+    await router.replace({
+      name: 'reels',
+      params: { id },
+      query: route.query,
+      ...(isHomeOverlay.value ? { state: { reelSessionKey: reelsStore.sessionKey } } : {})
+    });
+  }
 }
 
 async function handlePrefetch(activeIndex: number) {
@@ -222,14 +434,43 @@ function handleGlobalWheel(event: WheelEvent) {
   deckElement.value?.navigateByWheel(event.deltaY);
 }
 
+watch(
+  () => route.params.id,
+  () => {
+    activateHistorySession();
+    const value = getRouteReelId();
+    if (value && value === pendingDeckRouteId) {
+      pendingDeckRouteId = null;
+      return;
+    }
+    pendingDeckRouteId = null;
+    if (value.length > 0) {
+      void openLinkedReel(value);
+    } else {
+      void openReelsEntry();
+    }
+  }
+);
+
 onMounted(async () => {
+  activateHistorySession();
+  window.addEventListener('popstate', handleHistoryPopstate);
   updateViewportMode();
   window.addEventListener('resize', updateViewportMode);
   window.addEventListener('wheel', handleGlobalWheel, { passive: false });
-  await reelsStore.loadInitial();
+  const requestedId = getRouteReelId();
+  if (requestedId.length > 0) {
+    await openLinkedReel(requestedId);
+  } else {
+    await openReelsEntry();
+  }
 });
 
 onBeforeUnmount(() => {
+  latestRouteRequest += 1;
+  loadingLinkedReel = false;
+  reelsStore.pauseSession();
+  window.removeEventListener('popstate', handleHistoryPopstate);
   window.removeEventListener('resize', updateViewportMode);
   window.removeEventListener('wheel', handleGlobalWheel);
 });
@@ -243,10 +484,43 @@ watch(activeItem, (item) => {
 
 <style scoped>
 .reels-view {
+  position: relative;
   height: 100%;
   min-height: 100%;
   background: var(--bg);
   color: var(--text);
+}
+
+.reels-view__close {
+  position: absolute;
+  z-index: 10;
+  top: 0.75rem;
+  right: clamp(1rem, 3.5vw, 2.5rem);
+  display: grid;
+  place-items: center;
+  width: 3rem;
+  height: 3rem;
+  padding: 0.375rem;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  transition: opacity 0.16s ease, background-color 0.16s ease;
+}
+
+.reels-view__close:hover {
+  background: color-mix(in srgb, var(--surface-hover) 72%, transparent);
+}
+
+.reels-view__close svg {
+  width: 1.85rem;
+  height: 1.85rem;
+}
+
+.reels-view__close:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
 }
 
 .reels-view__layout {
@@ -440,7 +714,23 @@ watch(activeItem, (item) => {
   color: var(--muted);
 }
 
-@media (max-width: 768px) {
+@media (max-width: 767.98px) {
+  .reels-view__close {
+    top: calc(0.75rem + env(safe-area-inset-top, 0px));
+    right: calc(0.75rem + env(safe-area-inset-right, 0px));
+    background: rgba(0, 0, 0, 0.36);
+    color: #fff;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+  }
+
+  .reels-view__close:hover {
+    background: rgba(0, 0, 0, 0.52);
+  }
+
+  .reels-view__close:focus-visible {
+    outline-color: #fff;
+  }
+
   .reels-view__layout {
     display: block;
     padding: 0;

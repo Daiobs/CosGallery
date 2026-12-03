@@ -393,4 +393,27 @@ describe('gallery statistics placement', () => {
     expect(sidebar.get('.sidebar__statistics').attributes('aria-hidden')).toBe('false');
     expect(useAppStore().recentOpenedCreatorKeys).toEqual(['creator:42']);
   });
+
+  it('keeps Home active instead of Reels while a Home Reel overlay is open, and activates Reels on standalone routes', async () => {
+    const { sidebar, router } = await setup();
+    const appStore = useAppStore();
+    appStore.setReelModalBackground('/');
+    await router.push({ name: 'reels', query: { from: 'home' } });
+    await flushPromises();
+
+    const homeLink = sidebar.get('a[href="/"]');
+    const reelsLink = sidebar.get('a[href="/reels"]');
+    expect(homeLink.classes()).toContain('router-link-active');
+    expect(homeLink.find('.i-fluent-home-16-filled').exists()).toBe(true);
+    expect(reelsLink.classes()).not.toContain('router-link-active');
+    expect(reelsLink.find('.i-fluent-play-circle-24-regular').exists()).toBe(true);
+
+    appStore.clearReelModalBackground();
+    await router.push({ name: 'reels' });
+    await flushPromises();
+
+    expect(homeLink.classes()).not.toContain('router-link-active');
+    expect(reelsLink.classes()).toContain('router-link-active');
+    expect(reelsLink.find('.i-fluent-play-circle-24-filled').exists()).toBe(true);
+  });
 });

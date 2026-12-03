@@ -302,6 +302,42 @@ describe('router', () => {
     expect(router.currentRoute.value.name).toBe('reels');
     expect(router.currentRoute.value.meta.shell).toBe('reels');
     expect(wrapper.get('[data-test="reels-view-route"]').text()).toBe('reels-view-route');
+
+    const appStore = useAppStore(pinia);
+    appStore.clearReelModalBackground();
+
+    // Direct /reels/:id?from=home without mounted Home strips from=home into standalone /reels/:id.
+    await router.replace('/reels/42?from=home');
+    await flushPromises();
+    expect(router.currentRoute.value.name).toBe('reels');
+    expect(router.currentRoute.value.params.id).toBe('42');
+    expect(router.currentRoute.value.query.from).toBeUndefined();
+    expect(router.currentRoute.value.fullPath).toBe('/reels/42');
+
+    // Home -> /reels/:id?from=home with reelModalBackgroundPath preserves query and scroll.
+    await router.replace('/');
+    appStore.setReelModalBackground('/');
+    const homeLoc = router.resolve('/');
+    const reelLoc = router.resolve('/reels/42?from=home');
+    const nextReelLoc = router.resolve('/reels/43?from=home');
+    const folderLoc = router.resolve('/f/creator');
+    expect(router.options.scrollBehavior!(reelLoc, homeLoc, { left: 0, top: 300 })).toBe(false);
+    expect(router.options.scrollBehavior!(homeLoc, reelLoc, { left: 0, top: 300 })).toBe(false);
+    expect(router.options.scrollBehavior!(nextReelLoc, reelLoc, { left: 0, top: 0 })).toBe(false);
+    expect(router.options.scrollBehavior!(folderLoc, reelLoc, null)).toEqual({ top: 0 });
+
+    await router.push('/reels/42?from=home');
+    await flushPromises();
+    expect(router.currentRoute.value.fullPath).toBe('/reels/42?from=home');
+
+    // Returning to Home and clicking sidebar Reels (without from=home) clears reelModalBackgroundPath.
+    await router.replace('/');
+    expect(appStore.reelModalBackgroundPath).toBe('/');
+    await router.push('/reels');
+    await flushPromises();
+    expect(appStore.reelModalBackgroundPath).toBeNull();
+    expect(router.currentRoute.value.name).toBe('reels');
+    wrapper.unmount();
   });
 
   it('requires saved-item access for collections routes', async () => {

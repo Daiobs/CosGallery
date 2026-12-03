@@ -40,6 +40,15 @@ const CostuanWorkspace = () => import('../views/CostuanWorkspace.vue');
 
 function shouldPreserveModalScroll(to: RouteLocationNormalized, from: RouteLocationNormalized) {
   const appStore = useAppStore(pinia);
+  const reelBackground = appStore.reelModalBackgroundPath;
+  if (
+    reelBackground &&
+    ((to.name === 'reels' && (from.fullPath === reelBackground || from.name === 'reels')) ||
+      (from.name === 'reels' && (to.fullPath === reelBackground || to.name === 'reels')))
+  ) {
+    return true;
+  }
+
   const backgroundPath = appStore.imageModalBackgroundPath;
 
   if (!backgroundPath) {
@@ -82,7 +91,7 @@ export const router = createRouter({
       }
     },
     {
-      path: '/reels',
+      path: '/reels/:id?',
       name: 'reels',
       component: ReelsView,
       meta: {
@@ -263,9 +272,13 @@ export const router = createRouter({
       // Infinite loading records its range in the URL without jumping to the top.
       return false;
     }
-    // Work modals keep the gallery mounted. Its exact locked position wins over
-    // an older history position (e.g. after Back, re-opening and closing again).
-    if ((to.query.context === 'work' || from.query.context === 'work') && shouldPreserveModalScroll(to, from)) {
+    // Work modals and Home Reel overlays keep their background view mounted.
+    // Their exact locked position wins over an older history position
+    // (e.g. after Back, re-opening and closing again).
+    if (
+      (to.query.context === 'work' || from.query.context === 'work' || to.query.from === 'home' || from.query.from === 'home') &&
+      shouldPreserveModalScroll(to, from)
+    ) {
       return false;
     }
 
@@ -313,7 +326,25 @@ export function canAccessRoute(route: Pick<RouteLocationNormalized, 'meta'>): bo
   return true;
 }
 
-router.beforeEach((to) => {
+router.beforeEach((to, from) => {
+  const appStore = useAppStore(pinia);
+  // Opening or refreshing a bookmarked Home-origin Reel starts a new session:
+  // without the mounted Home background it is a standalone Reels route.
+  if (to.name === 'reels' && to.query.from === 'home' && !appStore.reelModalBackgroundPath) {
+    return {
+      name: 'reels',
+      params: to.params,
+      query: { ...to.query, from: undefined },
+      hash: to.hash,
+      replace: true
+    };
+  }
+  // A fresh visit from the sidebar is a standalone Reels page, not a
+  // resurrection of an earlier Home overlay. Back/Forward retains the
+  // from=home URL that was created when the Home media surface was opened.
+  if (to.name === 'reels' && from.name === 'home' && to.query.from !== 'home') {
+    appStore.clearReelModalBackground();
+  }
   if (to.name === 'archive-catalog') {
     const destination = legacyCatalogDestination(to);
     if (destination) return destination;

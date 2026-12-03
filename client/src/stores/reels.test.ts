@@ -194,4 +194,237 @@ describe('reels store', () => {
     expect(store.isLoadingMore).toBe(false);
   });
 
+  it('opens a deep-linked Reel outside the current page via fetchReel without duplicating mediaId', async () => {
+    const reelsStore = useReelsStore();
+    reelsStore.$patch({ initialized: true, items: [createReelItem(11), createReelItem(12)], activeReelId: 11 });
+    const fetchReelSpy = vi.spyOn(galleryApi, 'fetchReel').mockResolvedValue(createReelItem(99));
+
+    expect(await reelsStore.openReel(99)).toBe(true);
+    expect(fetchReelSpy).toHaveBeenCalledWith(99);
+    expect(reelsStore.items.map((item) => item.mediaId)).toEqual([99, 11, 12]);
+    expect(reelsStore.activeReelId).toBe(99);
+
+    expect(await reelsStore.openReel(99)).toBe(true);
+    expect(fetchReelSpy).toHaveBeenCalledTimes(1);
+    expect(reelsStore.items.map((item) => item.mediaId)).toEqual([99, 11, 12]);
+  });
+
+  it('never lets an older deep-link request override a newer Reel', async () => {
+    const reelsStore = useReelsStore();
+    reelsStore.$patch({ initialized: true, items: [createReelItem(11)], activeReelId: 11, error: 'Stale error' });
+
+    let resolveOld: ((item: ReelItem) => void) | undefined;
+    const oldRequest = new Promise<ReelItem>((resolve) => {
+      resolveOld = resolve;
+    });
+    const fetchReelSpy = vi.spyOn(galleryApi, 'fetchReel').mockImplementation((id) =>
+      id === 99 ? oldRequest : Promise.resolve(createReelItem(100))
+    );
+
+    const oldOpen = reelsStore.openReel(99);
+    const newOpen = reelsStore.openReel(100);
+    expect(await newOpen).toBe(true);
+    expect(reelsStore.activeReelId).toBe(100);
+    expect(reelsStore.error).toBeNull();
+
+    resolveOld?.(createReelItem(99));
+    expect(await oldOpen).toBe(false);
+    expect(reelsStore.items.map((item) => item.id)).toEqual([100, 11]);
+    expect(reelsStore.activeReelId).toBe(100);
+    expect(fetchReelSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('cancels an outstanding deep link when invalidated', async () => {
+    const reelsStore = useReelsStore();
+    reelsStore.$patch({ initialized: true, items: [createReelItem(11)], activeReelId: 11 });
+    let resolvePending: ((item: ReelItem) => void) | undefined;
+    vi.spyOn(galleryApi, 'fetchReel').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolvePending = resolve;
+        })
+    );
+
+    const pending = reelsStore.openReel(99);
+    reelsStore.invalidatePendingOpenReel();
+    resolvePending?.(createReelItem(99));
+    expect(await pending).toBe(false);
+    expect(reelsStore.activeReelId).toBe(11);
+  });
+
+  it('rejects invalid and non-video deep links with localized errors', async () => {
+    const reelsStore = useReelsStore();
+    reelsStore.$patch({ initialized: true, items: [createReelItem(11)] });
+    await expect(reelsStore.openReel(-1)).rejects.toThrow('Invalid reel ID.');
+    await expect(reelsStore.openReel(0)).rejects.toThrow('Invalid reel ID.');
+    vi.spyOn(galleryApi, 'fetchReel').mockResolvedValue({
+      ...createReelItem(88),
+      mediaType: 'image'
+    });
+    await expect(reelsStore.openReel(88)).rejects.toThrow('This item is not a reel.');
+    expect(reelsStore.items.map((item) => item.id)).toEqual([11]);
+  });
+
+  it('continues random pagination across anchor overlap and duplicate-only pages and halts on stuck cursors', async () => {
+    useAppStore().$patch({ stats: createAppStatus('random') });
+    const pages = [
+      [1, 2, 3, 4, 5, 6],
+      [7, 8, 9, 10, 11, 12],
+      [8, 9, 10, 11, 12, 7],
+      [13, 14, 15, 16, 17, 18],
+      [19, 20, 21, 22, 23, 24]
+    ];
+    const fetchSpy = vi.spyOn(galleryApi, 'fetchReels').mockImplementation(async (page, limit, mode) => ({
+      mode,
+      items: (pages[page - 1] ?? []).map(createReelItem),
+      page,
+      limit,
+      total: 1000,
+      hasMore: page < pages.length,
+      nextCursor: page < pages.length ? `cursor-${page + 1}` : null
+    }));
+    vi.spyOn(galleryApi, 'fetchReel').mockResolvedValue(createReelItem(8));
+
+    const store = useReelsStore();
+    await store.openReel(8);
+    expect(store.items.map((item) => item.id)).toEqual([8, 1, 2, 3, 4, 5, 6]);
+    const stableSeed = store.seed;
+    await store.loadMore();
+    expect(store.items.map((item) => item.id)).toEqual([8, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12]);
+    await store.loadMore();
+    expect(store.items.map((item) => item.id)).toEqual([8, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]);
+    await store.loadMore();
+    expect(store.items).toHaveLength(24);
+    expect(new Set(store.items.map((item) => item.mediaId)).size).toBe(24);
+    expect(fetchSpy).toHaveBeenCalledTimes(5);
+    expect(fetchSpy.mock.calls.every((call) => call[1] === 6 && call[3] === stableSeed)).toBe(true);
+    expect(store.hasMore).toBe(false);
+
+    // Stuck non-null cursor breaks out cleanly instead of looping.
+    store.$patch({ hasMore: true, cursor: 'stuck-cursor', page: 6 });
+    fetchSpy.mockResolvedValueOnce({
+      mode: 'random',
+      items: [createReelItem(1)],
+      page: 6,
+      limit: 6,
+      total: 1000,
+      hasMore: true,
+      nextCursor: 'stuck-cursor'
+    });
+    await store.loadMore();
+    expect(store.hasMore).toBe(false);
+    expect(store.error).toBe('Reels pagination did not advance');
+  });
+
+  it('pages through 1,000 random reels without duplicates and ends recommended queues cleanly', async () => {
+    useAppStore().$patch({ stats: createAppStatus('random') });
+    const fetchSpy = vi.spyOn(galleryApi, 'fetchReels').mockImplementation(async (page, limit, mode) => {
+      const start = (page - 1) * limit + 1;
+      const ids = Array.from({ length: Math.max(0, Math.min(limit, 1001 - start)) }, (_, index) => start + index);
+      return {
+        mode,
+        page,
+        limit,
+        total: 1000,
+        items: ids.map(createReelItem),
+        hasMore: start + ids.length <= 1000,
+        nextCursor: start + ids.length <= 1000 ? `random-${page + 1}` : null
+      };
+    });
+    vi.spyOn(galleryApi, 'fetchReel').mockResolvedValue(createReelItem(8));
+
+    const store = useReelsStore();
+    await store.openReel(8);
+    while (store.hasMore && fetchSpy.mock.calls.length < 200) {
+      await store.loadMore();
+    }
+
+    const ids = store.items.map((item) => item.mediaId);
+    expect(ids).toHaveLength(1000);
+    expect(new Set(ids).size).toBe(1000);
+    expect(ids.filter((id) => id === 8)).toEqual([8]);
+    expect(store.hasMore).toBe(false);
+    expect(fetchSpy).toHaveBeenCalledTimes(167);
+    expect(fetchSpy.mock.calls.every((call) => call[1] === 6 && call[3] === store.seed)).toBe(true);
+  });
+
+  it('isolates Home sessions, evicts oldest beyond cap, rejects late responses, and updates captions in saved sessions', async () => {
+    useAppStore().$patch({ stats: createAppStatus('random') });
+    let resolveOldPage!: (value: Awaited<ReturnType<typeof galleryApi.fetchReels>>) => void;
+    const oldPage = new Promise<Awaited<ReturnType<typeof galleryApi.fetchReels>>>((resolve) => {
+      resolveOldPage = resolve;
+    });
+    const fetchSpy = vi
+      .spyOn(galleryApi, 'fetchReels')
+      .mockResolvedValueOnce({
+        mode: 'random',
+        items: [{ ...createReelItem(1), postId: 500 }, createReelItem(2)],
+        page: 1,
+        limit: 6,
+        total: 1000,
+        hasMore: true,
+        nextCursor: 'A-2'
+      })
+      .mockImplementationOnce(() => oldPage)
+      .mockResolvedValueOnce({
+        mode: 'random',
+        items: [createReelItem(24), createReelItem(26)],
+        page: 1,
+        limit: 6,
+        total: 1000,
+        hasMore: false,
+        nextCursor: null
+      });
+    vi.spyOn(galleryApi, 'fetchReel').mockImplementation(async (id) => createReelItem(id));
+
+    const store = useReelsStore();
+    store.activateSession('home:A');
+    await store.openReel(8);
+    const seedA = store.seed;
+    store.setActiveReel(2);
+    const lateLoad = store.loadMore();
+    store.pauseSession();
+    store.activateSession('home:B');
+    await store.openReel(25);
+    const seedB = store.seed;
+    expect(seedB).not.toBe(seedA);
+    expect(store.items.map((item) => item.id)).toEqual([25, 24, 26]);
+
+    resolveOldPage({
+      mode: 'random',
+      items: [createReelItem(8), createReelItem(9)],
+      page: 2,
+      limit: 6,
+      total: 1000,
+      hasMore: false,
+      nextCursor: null
+    });
+    await lateLoad;
+    expect(store.items.map((item) => item.id)).toEqual([25, 24, 26]);
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+
+    // Caption updates propagate to saved sessions too.
+    store.updateImageCaption(500, 'Updated album caption');
+
+    store.pauseSession();
+    store.activateSession('home:A');
+    expect(store.items.map((item) => item.id)).toEqual([8, 1, 2]);
+    expect(store.items.find((item) => item.mediaId === 1)?.caption).toBe('Updated album caption');
+    expect(store.activeReelId).toBe(2);
+    expect(store.seed).toBe(seedA);
+
+    // Evicts oldest sessions beyond MAX_SAVED_REEL_SESSIONS (5).
+    for (const key of ['home:1', 'home:2', 'home:3', 'home:4', 'home:5', 'home:6']) {
+      store.activateSession(key);
+      store.$patch({ initialized: true, items: [createReelItem(10)], activeReelId: 10 });
+      store.saveSession();
+    }
+    expect(Object.keys(store.savedSessions).length).toBeLessThanOrEqual(5);
+    expect(store.savedSessions['home:A']).toBeUndefined();
+
+    store.reset();
+    expect(store.sessionKey).toBe('standalone');
+    expect(store.savedSessions).toEqual({});
+  });
+
 });

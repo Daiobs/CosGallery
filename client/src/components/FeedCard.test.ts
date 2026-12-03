@@ -1,3 +1,4 @@
+import { reactive } from 'vue';
 import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,16 +12,23 @@ import type { FeedItem, PostMediaItem } from '../types/api';
 import FeedCard from './FeedCard.vue';
 import FeedList from './FeedList.vue';
 
+const navigationMocks = vi.hoisted(() => ({
+  route: {
+    name: 'home',
+    fullPath: '/',
+    query: {} as Record<string, string>
+  },
+  push: vi.fn()
+}));
+
 vi.mock('vidstack/bundle', () => ({}));
 vi.mock('vue-router', async () => {
   const actual = await vi.importActual<typeof import('vue-router')>('vue-router');
 
   return {
     ...actual,
-    useRoute: () => ({
-      fullPath: '/',
-      query: {}
-    })
+    useRoute: () => navigationMocks.route,
+    useRouter: () => ({ push: navigationMocks.push })
   };
 });
 
@@ -139,11 +147,12 @@ const globalStubs = {
     template: '<img data-test="resilient-image" />'
   },
   RouterLink: {
-    props: ['custom', 'to'],
+    props: { custom: Boolean, to: [String, Object] },
+    setup: () => ({ navigate: () => {} }),
     template: `
       <template v-if="custom">
         <span class="router-link-stub" :data-to="typeof to === 'string' ? to : JSON.stringify(to)">
-          <slot href="#" :navigate="() => {}" />
+          <slot href="#" :navigate="navigate" />
         </span>
       </template>
       <a v-else v-bind="$attrs" :data-to="typeof to === 'string' ? to : JSON.stringify(to)"><slot /></a>
@@ -154,6 +163,12 @@ const globalStubs = {
 describe('FeedCard', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
+    navigationMocks.route = reactive({
+      name: 'home',
+      fullPath: '/',
+      query: {}
+    });
+    navigationMocks.push.mockReset();
     vi.stubGlobal(
       'IntersectionObserver',
       class {
@@ -179,7 +194,7 @@ describe('FeedCard', () => {
     wrapper.unmount();
   });
 
-  it('updates the home video aspect ratio from the loaded video element when metadata disagrees with indexed dimensions', async () => {
+  it('keeps the Home single-video preview in a fixed 4:5 frame regardless of loaded video dimensions', async () => {
     const wrapper = mount(FeedCard, {
       props: {
         item: createVideoItem(804),
@@ -197,7 +212,9 @@ describe('FeedCard', () => {
     const player = wrapper.get('media-player').element as unknown as FakeMediaPlayerElement;
     const container = player.parentElement as HTMLElement;
 
-    expect(container.style.aspectRatio).toBe('1920 / 1080');
+    expect(container.style.aspectRatio).toBe('4 / 5');
+    expect(container.style.width).toBe('min(100%, 468px)');
+    expect(container.style.marginInline).toBe('auto');
 
     const video = document.createElement('video');
     Object.defineProperty(video, 'videoWidth', {
@@ -213,13 +230,72 @@ describe('FeedCard', () => {
 
     await flushPromises();
 
-    expect(container.style.aspectRatio).toBe('1080 / 1920');
+    expect(container.style.aspectRatio).toBe('4 / 5');
   });
 
-  it('toggles playback from home-feed video clicks and shows the paused indicator', async () => {
+  it('scales the 4:5 Home single-video frame down on short viewports when fitTallMedia is enabled', async () => {
+    const originalInnerHeight = window.innerHeight;
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 480 });
+    try {
+      const wrapper = mount(FeedCard, {
+        props: {
+          item: createVideoItem(8041),
+          avatarUrl: null,
+          context: 'home',
+          isActiveVideo: false,
+          fitTallMedia: true
+        },
+        global: {
+          stubs: globalStubs
+        }
+      });
+
+      await flushPromises();
+      const shell = wrapper.get('.feed-card__video-shell');
+      const el = shell.element as HTMLElement;
+      expect(shell.classes()).toContain('feed-card__video-shell--fit');
+      expect(el.style.aspectRatio).toBe('4 / 5');
+      expect(el.style.height).toBe('448px');
+      expect(el.style.width).toBe('358.4px');
+      expect(el.style.marginInline).toBe('auto');
+
+      // When viewport is tall enough for 468 x 585, falls back to fixed 4:5 max 468px frame.
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: 900 });
+      window.dispatchEvent(new Event('resize'));
+      await flushPromises();
+      expect(el.style.height).toBe('');
+      expect(el.style.width).toBe('min(100%, 468px)');
+      expect(el.style.aspectRatio).toBe('4 / 5');
+      wrapper.unmount();
+    } finally {
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: originalInnerHeight });
+    }
+  });
+
+  it('opens the immersive Home Reel overlay using mediaId when clicking a Home single-video surface, while fullscreen clicks still toggle playback', async () => {
+    const appStore = useAppStore();
+    appStore.setImageModalBackground('/moments/1');
+    const itemWithDistinctMediaId: FeedItem = {
+      ...createVideoItem(805),
+      mediaItems: [
+        {
+          imageId: 4805,
+          position: 1,
+          filename: 'clip-805.mp4',
+          mediaType: 'video',
+          width: 1920,
+          height: 1080,
+          durationMs: 31_000,
+          isAnimated: false,
+          thumbnailUrl: '/thumbs/805.webp',
+          previewUrl: '/previews/805.mp4'
+        }
+      ]
+    };
+
     const wrapper = mount(FeedCard, {
       props: {
-        item: createVideoItem(805),
+        item: itemWithDistinctMediaId,
         avatarUrl: null,
         context: 'home',
         isActiveVideo: true
@@ -231,24 +307,173 @@ describe('FeedCard', () => {
 
     await flushPromises();
 
+    const shell = wrapper.get('.feed-card__video-shell');
     const player = wrapper.get('media-player').element as unknown as FakeMediaPlayerElement;
+    expect(shell.attributes('aria-label')).toBe('Open reel');
     expect(player.playCallCount).toBeGreaterThanOrEqual(1);
     expect(player.paused).toBe(false);
-    expect(wrapper.find('.feed-card__pause-indicator').exists()).toBe(false);
 
-    await wrapper.get('.feed-card__video-shell').trigger('click');
+    await shell.trigger('click');
     await flushPromises();
 
+    expect(appStore.imageModalBackgroundPath).toBeNull();
+    expect(appStore.reelModalBackgroundPath).toBe('/');
+    expect(navigationMocks.push).toHaveBeenCalledWith({
+      name: 'reels',
+      params: { id: '4805' },
+      query: { from: 'home' },
+      state: { reelSessionKey: expect.stringMatching(/^home:[0-9a-f]{32}$/) }
+    });
+
+    // Clicking the surface while fullscreen toggles playback instead of opening the Reel overlay.
+    navigationMocks.push.mockClear();
+    const enterFs = new Event('fullscreen-change');
+    Object.defineProperty(enterFs, 'detail', { value: true });
+    player.dispatchEvent(enterFs);
+    await flushPromises();
+
+    expect(shell.attributes('aria-label')).toBe('Toggle playback');
+    await shell.trigger('click');
+    await flushPromises();
+    expect(navigationMocks.push).not.toHaveBeenCalled();
     expect(player.pauseCallCount).toBe(1);
     expect(player.paused).toBe(true);
     expect(wrapper.find('.feed-card__pause-indicator').exists()).toBe(true);
 
-    await wrapper.get('.feed-card__video-shell').trigger('click');
+    await shell.trigger('click');
     await flushPromises();
-
-    expect(player.playCallCount).toBeGreaterThanOrEqual(2);
     expect(player.paused).toBe(false);
     expect(wrapper.find('.feed-card__pause-indicator').exists()).toBe(false);
+  });
+
+  it('clears image modal background for default-context single videos while keeping carousels starting with video on image routes', async () => {
+    const appStore = useAppStore();
+    appStore.setImageModalBackground('/moments/1');
+
+    const video = mount(FeedCard, {
+      props: {
+        item: {
+          ...createVideoItem(806),
+          mediaItems: [
+            {
+              imageId: 9806,
+              position: 1,
+              filename: 'clip-806.mp4',
+              mediaType: 'video',
+              width: 1080,
+              height: 1920,
+              durationMs: 31_000,
+              isAnimated: false,
+              thumbnailUrl: '/thumbs/806.webp',
+              previewUrl: '/previews/806.mp4'
+            }
+          ]
+        },
+        avatarUrl: null,
+        context: 'default'
+      },
+      global: { stubs: globalStubs }
+    });
+    const videoLinkData = video.get('.router-link-stub').attributes('data-to');
+    expect(videoLinkData).toContain('"name":"reels"');
+    expect(videoLinkData).toContain('"id":"9806"');
+    expect(videoLinkData).not.toContain('"from":"home"');
+    await video.get('a.relative.block').trigger('click');
+    expect(appStore.imageModalBackgroundPath).toBeNull();
+    video.unmount();
+
+    const image = mount(FeedCard, {
+      props: { item: createImageItem(807), avatarUrl: null, context: 'default' },
+      global: { stubs: globalStubs }
+    });
+    await image.get('a.relative.block').trigger('click');
+    expect(appStore.imageModalBackgroundPath).toBe('/');
+    image.unmount();
+
+    const carouselStartingWithVideo = mount(FeedCard, {
+      props: {
+        item: {
+          ...createVideoItem(808),
+          postType: 'carousel',
+          itemCount: 2,
+          mediaItems: [
+            {
+              imageId: 9808,
+              position: 1,
+              filename: 'clip-1.mp4',
+              mediaType: 'video',
+              width: 1080,
+              height: 1920,
+              durationMs: 10_000,
+              isAnimated: false,
+              thumbnailUrl: '/thumbs/9808.webp',
+              previewUrl: '/previews/9808.mp4'
+            },
+            {
+              imageId: 9809,
+              position: 2,
+              filename: 'photo-2.jpg',
+              mediaType: 'image',
+              width: 1200,
+              height: 1500,
+              durationMs: null,
+              isAnimated: false,
+              thumbnailUrl: '/thumbs/9809.webp',
+              previewUrl: '/previews/9809.webp'
+            }
+          ]
+        },
+        avatarUrl: null,
+        context: 'home'
+      },
+      global: { stubs: globalStubs }
+    });
+    const carouselActionLink = carouselStartingWithVideo.findAll('.router-link-stub').find((node) =>
+      node.attributes('data-to')?.includes('"name":"image"')
+    );
+    expect(carouselActionLink?.attributes('data-to')).toContain('"id":"808"');
+    expect(carouselStartingWithVideo.get('a[aria-label="Open media"]').exists()).toBe(true);
+    carouselStartingWithVideo.unmount();
+  });
+
+  it('pauses active Home video playback in FeedList when the reels route overlays Home', async () => {
+    const observers: Array<{ callback: IntersectionObserverCallback; target: Element | null }> = [];
+    class ListVideoObserver {
+      target: Element | null = null;
+      constructor(public callback: IntersectionObserverCallback) {
+        observers.push(this);
+      }
+      observe(target: Element) { this.target = target; }
+      disconnect() { this.target = null; }
+      unobserve() { this.target = null; }
+    }
+    vi.stubGlobal('IntersectionObserver', ListVideoObserver);
+
+    const wrapper = mount(FeedList, {
+      props: { items: [createVideoItem(8095)], context: 'home' },
+      global: { stubs: globalStubs }
+    });
+    await flushPromises();
+
+    const player = wrapper.get('media-player').element as unknown as FakeMediaPlayerElement;
+    const observer = observers.at(-1)!;
+    observer.callback([{
+      target: observer.target!,
+      isIntersecting: true,
+      intersectionRatio: 0.9,
+      boundingClientRect: { top: 0, height: 400 }
+    } as IntersectionObserverEntry], observer as unknown as IntersectionObserver);
+    await flushPromises();
+    expect(player.paused).toBe(false);
+
+    navigationMocks.route.name = 'reels';
+    await flushPromises();
+    expect(player.paused).toBe(true);
+
+    navigationMocks.route.name = 'home';
+    await flushPromises();
+    expect(player.paused).toBe(false);
+    wrapper.unmount();
   });
 
   it('renders the bottom progress UI and keeps slider clicks from pausing the home video', async () => {
@@ -335,7 +560,7 @@ describe('FeedCard', () => {
     expect(wrapper.get('button[aria-label="Like this content"]').attributes('title')).toBe('Like this content');
     expect(wrapper.get('a[aria-label="Open media"]').attributes('title')).toBe('Open media');
     const postRouteLink = wrapper
-      .findAll('a[data-to]')
+      .findAll('[data-to]')
       .find((candidate) => candidate.attributes('data-to')?.includes('"name":"image"'));
 
     expect(postRouteLink?.attributes('data-to')).toContain('"name":"image"');

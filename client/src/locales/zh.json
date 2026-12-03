@@ -1211,7 +1211,10 @@
       "emptyDescription": "将已索引的视频添加到图库后，它们会在下一次扫描后出现在这里。",
       "navigationAria": "短片导航",
       "previous": "上一条短片",
-      "next": "下一条短片"
+      "next": "下一条短片",
+      "invalidReelId": "无效的短片 ID。",
+      "notAReel": "该条目不是短片。",
+      "loadSingleError": "无法加载该短片。"
     },
     "rail": {
       "parentLoadError": "无法读取所属媒体条目，请重试。",

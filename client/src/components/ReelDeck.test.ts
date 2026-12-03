@@ -1,5 +1,5 @@
-import { enableAutoUnmount, mount } from '@vue/test-utils';
-import { afterEach, describe, expect, it } from 'vitest';
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { i18n } from '../locales';
 import type { ReelItem } from '../types/api';
@@ -137,5 +137,53 @@ describe('ReelDeck localization', () => {
       '19',
       '20'
     ]);
+    expect(wrapper.findAll('.reel-deck__panel').map((el) => el.attributes('data-reel-id'))).toHaveLength(20);
+    expect(wrapper.get('.reel-deck__panel[data-reel-id="20"]').exists()).toBe(true);
+  });
+
+  it('scrolls to activeReelId on mount, exposes scrollToReel honoring scrollPaddingTop, and emits prefetch at tail on Next', async () => {
+    const items: ReelItem[] = [1, 2, 3].map((id) => ({
+      ...sampleReel,
+      id,
+      mediaId: id,
+      postId: 100 + id,
+      filename: `reel-${id}.mp4`
+    }));
+
+    const scrollToSpy = vi.fn();
+    const wrapper = mount(ReelDeck, {
+      props: {
+        items,
+        folders: [],
+        activeReelId: 2,
+        loading: false
+      },
+      global: {
+        stubs: {
+          ReelPlayerCard: true
+        }
+      }
+    });
+
+    const scroller = wrapper.get('section.reel-deck').element as HTMLElement;
+    scroller.scrollTo = scrollToSpy;
+    scroller.style.scrollPaddingTop = '16px';
+    const panels = wrapper.findAll('.reel-deck__panel');
+    panels.forEach((panel, index) => {
+      Object.defineProperty(panel.element, 'offsetTop', { configurable: true, value: index * 700 });
+    });
+
+    await flushPromises();
+    const vm = wrapper.vm as unknown as {
+      scrollToReel: (id: number) => void;
+      goToNext: () => void;
+    };
+
+    vm.scrollToReel(3);
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: 1384, behavior: 'instant' });
+
+    await wrapper.setProps({ activeReelId: 3 });
+    vm.goToNext();
+    expect(wrapper.emitted('prefetch')).toContainEqual([2]);
   });
 });

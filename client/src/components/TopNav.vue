@@ -8,7 +8,7 @@
         <a
           :href="href"
           class="mobile-nav__item mobile-nav__brand"
-          :class="isActive ? mobileNavActiveClass : ''"
+          :class="isActive || isHomeReelOverlay ? mobileNavActiveClass : ''"
           :aria-label="t('nav.foldergramHome')"
           @click="handleNavNavigate($event, navigate)"
         >
@@ -21,11 +21,11 @@
           <a
             :href="href"
             class="mobile-nav__item"
-            :class="isActive ? mobileNavActiveClass : ''"
+            :class="isActive && !isHomeReelOverlay ? mobileNavActiveClass : ''"
             :aria-label="t('nav.reels')"
             @click="handleNavNavigate($event, navigate)"
           >
-            <span class="mobile-nav__icon" :class="isActive ? 'i-fluent-play-circle-24-filled' : 'i-fluent-play-circle-24-regular'" aria-hidden="true" />
+            <span class="mobile-nav__icon" :class="isActive && !isHomeReelOverlay ? 'i-fluent-play-circle-24-filled' : 'i-fluent-play-circle-24-regular'" aria-hidden="true" />
           </a>
         </RouterLink>
 
@@ -221,6 +221,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { RouterLink, useRoute } from 'vue-router';
 
+import { useAppStore } from '../stores/app';
 import { useAuthStore } from '../stores/auth';
 import { useCollectionsStore } from '../stores/collections';
 import { useLikesStore } from '../stores/likes';
@@ -229,6 +230,7 @@ import BrandMark from './BrandMark.vue';
 
 const emit = defineEmits<{ openDisplayPreferences: [anchor: HTMLButtonElement] }>();
 const { t } = useI18n();
+const appStore = useAppStore();
 const authStore = useAuthStore();
 const collectionsStore = useCollectionsStore();
 const likesStore = useLikesStore();
@@ -238,6 +240,9 @@ const moreMenuOpen = ref(false);
 const moreButton = ref<HTMLButtonElement | null>(null);
 const signOutLabel = computed(() => (authStore.accessMode === 'public' ? t('nav.returnToPublicView') : t('nav.signOut')));
 const showPlacesNav = computed(() => placesStore.items.length > 0 && placesStore.listError === null);
+const isHomeReelOverlay = computed(
+  () => route.name === 'reels' && route.query.from === 'home' && Boolean(appStore.reelModalBackgroundPath)
+);
 const isPlacesRoute = computed(() => route.name === 'places' || route.name === 'place');
 const isLikesRoute = computed(() => route.name === 'likes');
 const isCollectionsRoute = computed(() => route.name === 'collections' || route.name === 'collection');

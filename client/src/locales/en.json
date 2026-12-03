@@ -1211,7 +1211,10 @@
       "emptyDescription": "Add indexed videos to your library and they will show up here after the next scan.",
       "navigationAria": "Reel navigation",
       "previous": "Previous reel",
-      "next": "Next reel"
+      "next": "Next reel",
+      "invalidReelId": "Invalid reel ID.",
+      "notAReel": "This item is not a reel.",
+      "loadSingleError": "Unable to load reel."
     },
     "rail": {
       "parentLoadError": "Could not load the parent media entry. Please try again.",

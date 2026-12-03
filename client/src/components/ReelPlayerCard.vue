@@ -491,7 +491,7 @@ function toggleSound() {
   height: 1rem;
 }
 
-@media (max-width: 768px) {
+@media (max-width: 767.98px) {
   .reel-player-card__overlay {
     display: block;
     padding: 0 4.85rem 1rem 1rem;
