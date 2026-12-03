@@ -221,6 +221,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { RouterLink, useRoute } from 'vue-router';
 
+import { useAppStore } from '../stores/app';
 import { useAuthStore } from '../stores/auth';
 import { useCollectionsStore } from '../stores/collections';
 import { useLikesStore } from '../stores/likes';
@@ -229,6 +230,7 @@ import BrandMark from './BrandMark.vue';
 
 const emit = defineEmits<{ openDisplayPreferences: [anchor: HTMLButtonElement] }>();
 const { t } = useI18n();
+const appStore = useAppStore();
 const authStore = useAuthStore();
 const collectionsStore = useCollectionsStore();
 const likesStore = useLikesStore();

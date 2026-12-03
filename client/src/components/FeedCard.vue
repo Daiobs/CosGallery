@@ -675,7 +675,7 @@ const homeVideoFrameStyle = computed(() => {
   }
 
   const mediaHeight = Math.max(96, viewportHeight.value - 32);
-  const fittedWidth = Math.min(effectiveWidth, mediaHeight * HOME_VIDEO_ASPECT_RATIO);
+  const fittedWidth = Math.round(Math.min(effectiveWidth, mediaHeight * HOME_VIDEO_ASPECT_RATIO) * 100) / 100;
   return {
     aspectRatio: '4 / 5',
     width: `${fittedWidth}px`,

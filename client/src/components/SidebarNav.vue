@@ -355,6 +355,7 @@ import { readSidebarInteraction, readSidebarClickExpanded, saveSidebarPreference
   import { useI18n } from "vue-i18n"
   import { RouterLink, useRoute } from "vue-router"
 
+  import { useAppStore } from "../stores/app"
   import { useAuthStore } from "../stores/auth"
   import { useLikesStore } from "../stores/likes"
   import { usePlacesStore } from "../stores/places"
@@ -368,6 +369,7 @@ import { readSidebarInteraction, readSidebarClickExpanded, saveSidebarPreference
   const { t } = useI18n()
   const appVersion = __APP_VERSION__
   const buildIdentity = `${__BUILD_INFO__.product} ${appVersion} · ${__BUILD_INFO__.commit?.slice(0, 12) ?? 'unverified'}${__BUILD_INFO__.dirty ? ' (modified build)' : ''}`
+  const appStore = useAppStore()
   const authStore = useAuthStore()
   const likesStore = useLikesStore()
   const placesStore = usePlacesStore()
