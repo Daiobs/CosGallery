@@ -48,6 +48,7 @@ try {
       if (request.method() === 'PATCH') Object.assign(folder, request.postDataJSON());
       body = folder;
     } else if (url.pathname.endsWith('/share-links')) body = { links: [], password: { enabled: false, updatedAt: null } };
+    else if (url.pathname === '/api/likes') body = { items: [], ids: [], total: 0 };
     else if (url.pathname === '/api/admin/archive-catalog') body = { items: [{ ...row, preference: url.searchParams.get('preference') || row.preference, name: url.searchParams.get('q') ? `匹配:${url.searchParams.get('q')}` : row.name }], summary, total: 1, page: 1, limit: 50, hasMore: false };
     else { unexpected.push(url.pathname); return route.fulfill({ status: 500, json: { error: 'Unhandled synthetic endpoint' } }); }
     await route.fulfill({ status: 200, json: body });
