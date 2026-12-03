@@ -2458,7 +2458,7 @@ class ScannerService {
       Boolean(context.deferredAbsences)
       && (context.deferredAbsences?.folderImageAbsences.length ?? 0) > deferredImageAbsencesStart;
     if (!creatorHadErrors) {
-      if ((dryRun.postsToRetire > 0 || creatorHasDeferredImageAbsences) && context.deferredAbsences && workFolderName === undefined) {
+      if ((dryRun.postsToRetire > 0 || creatorHasDeferredImageAbsences) && context.deferredAbsences) {
         context.deferredAbsences.deferredTopologyCommits.push({
           creatorPath: sourceFolder.relativePath,
           retiredLegacyPostIds: dryRun.affectedLegacyPosts.map((post) => post.id),
@@ -3342,6 +3342,358 @@ class ScannerService {
     };
   }
 
+  private async probeDeferredAbsencePath(relativePath: string): Promise<'absent' | 'present' | { kind: 'io_error'; message: string }> {
+    try {
+      await fs.lstat(resolveOriginalPath(relativePath));
+      return 'present';
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return 'absent';
+      }
+      return {
+        kind: 'io_error',
+        message: error instanceof Error ? error.message : String(error)
+      };
+    }
+  }
+
+  private async hasSupportedMediaInDirectory(
+    relativeDirPath: string,
+    isExemptPath: (relativePath: string) => boolean,
+    recursive: boolean,
+    isWorkRoot = false
+  ): Promise<{ found: boolean; ioError?: string }> {
+    const queue: Array<{ relativePath: string; absolutePath: string; workRoot: boolean }> = [
+      {
+        relativePath: normalizePath(relativeDirPath),
+        absolutePath: resolveOriginalPath(relativeDirPath),
+        workRoot: isWorkRoot
+      }
+    ];
+
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      let entries: fsSync.Dirent[];
+      try {
+        entries = await fs.readdir(current.absolutePath, { withFileTypes: true });
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+          continue;
+        }
+        return {
+          found: false,
+          ioError: error instanceof Error ? error.message : String(error)
+        };
+      }
+
+      for (const entry of entries) {
+        const childRel = normalizePath(`${current.relativePath}/${entry.name}`);
+        if (isHiddenPath(childRel) || isExemptPath(childRel)) {
+          continue;
+        }
+        if (entry.isFile() && isSupportedMediaFile(entry.name)) {
+          return { found: true };
+        }
+        if (recursive && entry.isDirectory()) {
+          if (current.workRoot && entry.name === RETAINED_ORIGINALS_DIRECTORY) {
+            continue;
+          }
+          queue.push({
+            relativePath: childRel,
+            absolutePath: path.join(current.absolutePath, entry.name),
+            workRoot: false
+          });
+        }
+      }
+    }
+
+    return { found: false };
+  }
+
+  private async revalidateDeferredAbsencePlanBeforeCommit(
+    plan: DeferredAbsencePlan,
+    excludedFolderRules: string[]
+  ): Promise<{
+    drifted: boolean;
+    reappearedPaths: string[];
+    ioErrors: Array<{ relativePath: string; message: string }>;
+  }> {
+    const hasCandidateScopes =
+      plan.folderClears.length > 0
+      || plan.folderImageAbsences.length > 0
+      || plan.missingFolderIds.length > 0
+      || plan.creatorPostAbsences.length > 0
+      || plan.reservedCarouselAbsences.length > 0;
+    if (!hasCandidateScopes) {
+      return { drifted: false, reappearedPaths: [], ioErrors: [] };
+    }
+
+    const db = databaseManager.connection;
+    const fold = (value: string) => (process.platform === 'win32' ? value.toLocaleLowerCase() : value);
+    const hasTable = (tableName: string): boolean => {
+      const row = db
+        .prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ?")
+        .get(tableName) as { found: number } | undefined;
+      return row?.found === 1;
+    };
+    const removedRows = hasTable('work_removal_paths')
+      ? (db.prepare('SELECT relative_path FROM work_removal_paths').all() as Array<{ relative_path: string }>)
+      : [];
+    const removedPrefixes = removedRows.map((row) => fold(normalizePath(row.relative_path))).filter(Boolean);
+    const activeTrashRows = hasTable('media_trash_entries')
+      ? (db
+          .prepare(
+            `SELECT i.relative_path
+             FROM media_trash_entries AS m
+             JOIN images AS i ON i.id = m.image_id
+             WHERE m.active = 1`
+          )
+          .all() as Array<{ relative_path: string }>)
+      : [];
+    const activeTrashPaths = new Set(activeTrashRows.map((row) => fold(normalizePath(row.relative_path))).filter(Boolean));
+
+    const isExemptPath = (relativePath: string): boolean => {
+      const normalized = normalizePath(relativePath);
+      if (!normalized) return true;
+      if (isHiddenPath(normalized)) return true;
+      if (matchesRelativeRoot(normalized, appConfig.managedGalleryRelativeIgnores)) return true;
+      if (matchesExcludedFolder(normalized, excludedFolderRules)) return true;
+      const folded = fold(normalized);
+      if (activeTrashPaths.has(folded)) return true;
+      if (removedPrefixes.some((prefix) => folded === prefix || folded.startsWith(`${prefix}/`))) return true;
+      if (appConfig.cosGalleryMode) {
+        const segments = normalized.split('/');
+        if (segments.length >= 3 && segments[2] === RETAINED_ORIGINALS_DIRECTORY) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const activeImagesByFolderStmt = db.prepare(
+      'SELECT relative_path FROM images WHERE folder_id = ? AND is_deleted = 0'
+    );
+    const activePostsByFolderStmt = db.prepare(
+      'SELECT id, source_path FROM posts WHERE folder_id = ? AND is_deleted = 0'
+    );
+    const activePostsByFolderTypeStmt = db.prepare(
+      'SELECT id, source_path FROM posts WHERE folder_id = ? AND post_type = ? AND is_deleted = 0'
+    );
+    const activeCarouselPostsStmt = db.prepare(
+      'SELECT id, source_path FROM posts WHERE folder_id = ? AND is_deleted = 0 AND source_path LIKE ?'
+    );
+    const activePostImagesStmt = db.prepare(
+      `SELECT i.relative_path
+       FROM post_items AS pi
+       JOIN images AS i ON i.id = pi.image_id
+       WHERE pi.post_id = ? AND i.is_deleted = 0`
+    );
+
+    const candidateFilePaths = new Set<string>();
+    const candidateWorkDirs = new Map<string, { recursive: boolean; isWorkRoot: boolean }>();
+
+    const addFileCandidate = (relativePath: string) => {
+      const normalized = normalizePath(relativePath);
+      if (!normalized || isExemptPath(normalized)) return;
+      candidateFilePaths.add(normalized);
+    };
+
+    const addPostCandidates = (
+      postId: number,
+      sourcePath: string,
+      dirSpec?: { recursive: boolean; isWorkRoot: boolean }
+    ) => {
+      const normalizedSource = normalizePath(sourcePath);
+      if (!normalizedSource || isExemptPath(normalizedSource)) return;
+      const memberRows = activePostImagesStmt.all(postId) as Array<{ relative_path: string }>;
+      for (const row of memberRows) {
+        addFileCandidate(row.relative_path);
+      }
+      if (dirSpec) {
+        candidateWorkDirs.set(normalizedSource, dirSpec);
+      }
+    };
+
+    const activeReservedCarouselsByOwner = new Map<number, Set<string>>();
+    for (const carouselAbsence of plan.reservedCarouselAbsences) {
+      const set = activeReservedCarouselsByOwner.get(carouselAbsence.ownerFolderId) ?? new Set<string>();
+      for (const activePath of carouselAbsence.activeCarouselPostPaths) {
+        set.add(normalizePath(activePath));
+      }
+      activeReservedCarouselsByOwner.set(carouselAbsence.ownerFolderId, set);
+    }
+
+    for (const imgAbsence of plan.folderImageAbsences) {
+      if (imgAbsence.missingRelativePaths.length === 0) continue;
+      const stillActiveInFolder = new Set(
+        (activeImagesByFolderStmt.all(imgAbsence.folderId) as Array<{ relative_path: string }>)
+          .map((row) => normalizePath(row.relative_path))
+      );
+      if (stillActiveInFolder.size === 0) continue;
+      for (const relPath of imgAbsence.missingRelativePaths) {
+        const normalized = normalizePath(relPath);
+        if (stillActiveInFolder.has(normalized)) {
+          addFileCandidate(normalized);
+        }
+      }
+    }
+
+    for (const clear of plan.folderClears) {
+      if (isExemptPath(clear.folderPath)) continue;
+      const imgs = activeImagesByFolderStmt.all(clear.folderId) as Array<{ relative_path: string }>;
+      for (const img of imgs) addFileCandidate(img.relative_path);
+      const posts = (clear.postType
+        ? activePostsByFolderTypeStmt.all(clear.folderId, clear.postType)
+        : activePostsByFolderStmt.all(clear.folderId)) as Array<{ id: number; source_path: string }>;
+      const activeReservedForOwner = clear.postType === 'single'
+        ? activeReservedCarouselsByOwner.get(clear.folderId)
+        : undefined;
+      for (const post of posts) {
+        const normalized = normalizePath(post.source_path);
+        if (activeReservedForOwner?.has(normalized)) continue;
+        addPostCandidates(post.id, normalized);
+      }
+    }
+
+    for (const folderId of plan.missingFolderIds) {
+      const folderRow = db
+        .prepare('SELECT folder_path, role FROM folders WHERE id = ?')
+        .get(folderId) as { folder_path: string; role: string } | undefined;
+      const normalizedFolderPath = folderRow ? normalizePath(folderRow.folder_path) : null;
+      if (normalizedFolderPath && isExemptPath(normalizedFolderPath)) continue;
+
+      const imgs = activeImagesByFolderStmt.all(folderId) as Array<{ relative_path: string }>;
+      for (const img of imgs) addFileCandidate(img.relative_path);
+
+      const posts = activePostsByFolderStmt.all(folderId) as Array<{ id: number; source_path: string }>;
+      for (const post of posts) {
+        addPostCandidates(
+          post.id,
+          post.source_path,
+          appConfig.cosGalleryMode ? { recursive: true, isWorkRoot: true } : undefined
+        );
+      }
+
+      if (normalizedFolderPath && (imgs.length > 0 || posts.length > 0)) {
+        if (appConfig.cosGalleryMode && folderRow?.role === 'carousel_source') {
+          candidateWorkDirs.set(normalizedFolderPath, { recursive: true, isWorkRoot: true });
+        } else if (folderRow?.role === 'story_capsule') {
+          candidateWorkDirs.set(normalizedFolderPath, { recursive: true, isWorkRoot: false });
+        } else if (folderRow?.role === 'carousel_source' || (!appConfig.cosGalleryMode && folderRow?.role === 'normal')) {
+          candidateWorkDirs.set(normalizedFolderPath, { recursive: false, isWorkRoot: false });
+        }
+      }
+    }
+
+    for (const postAbsence of plan.creatorPostAbsences) {
+      const activeSet = new Set(postAbsence.activeWorkPaths.map((p) => normalizePath(p)));
+      const posts = activePostsByFolderStmt.all(postAbsence.ownerFolderId) as Array<{ id: number; source_path: string }>;
+      for (const post of posts) {
+        const normalized = normalizePath(post.source_path);
+        if (!activeSet.has(normalized)) {
+          addPostCandidates(post.id, normalized, { recursive: true, isWorkRoot: true });
+        }
+      }
+    }
+
+    for (const carouselAbsence of plan.reservedCarouselAbsences) {
+      const normalizedPrefix = `${normalizePath(carouselAbsence.carouselsRootPath)}/`;
+      const activeSet = new Set(carouselAbsence.activeCarouselPostPaths.map((p) => normalizePath(p)));
+      const posts = activeCarouselPostsStmt.all(carouselAbsence.ownerFolderId, `${normalizedPrefix}%`) as Array<{
+        id: number;
+        source_path: string;
+      }>;
+      for (const post of posts) {
+        const normalized = normalizePath(post.source_path);
+        if (!activeSet.has(normalized)) {
+          addPostCandidates(post.id, normalized, { recursive: false, isWorkRoot: false });
+        }
+      }
+    }
+
+    if (candidateFilePaths.size === 0 && candidateWorkDirs.size === 0) {
+      return { drifted: false, reappearedPaths: [], ioErrors: [] };
+    }
+
+    const reappearedPaths = new Set<string>();
+    const ioErrors: Array<{ relativePath: string; message: string }> = [];
+    const limit = pLimit(Math.max(1, appConfig.scanDiscoveryConcurrency));
+
+    await Promise.all(
+      [...candidateFilePaths].map((relativePath) =>
+        limit(async () => {
+          const outcome = await this.probeDeferredAbsencePath(relativePath);
+          if (outcome === 'present') {
+            reappearedPaths.add(relativePath);
+          } else if (outcome !== 'absent') {
+            ioErrors.push({ relativePath, message: outcome.message });
+          }
+        })
+      )
+    );
+
+    // Only inspect missing work/folder directories for newly substituted media or I/O errors
+    // when none of that directory's original files already proved reappearance.
+    await Promise.all(
+      [...candidateWorkDirs.entries()].map(([dirPath, spec]) =>
+        limit(async () => {
+          const alreadyCaught = [...reappearedPaths].some((p) => p === dirPath || p.startsWith(`${dirPath}/`));
+          if (alreadyCaught) return;
+          const dirOutcome = await this.probeDeferredAbsencePath(dirPath);
+          if (dirOutcome === 'absent') {
+            return;
+          }
+          if (dirOutcome !== 'present') {
+            ioErrors.push({ relativePath: dirPath, message: dirOutcome.message });
+            return;
+          }
+          const mediaCheck = await this.hasSupportedMediaInDirectory(dirPath, isExemptPath, spec.recursive, spec.isWorkRoot);
+          if (mediaCheck.ioError) {
+            ioErrors.push({ relativePath: dirPath, message: mediaCheck.ioError });
+          } else if (mediaCheck.found) {
+            reappearedPaths.add(dirPath);
+          }
+        })
+      )
+    );
+
+    const sortedReappeared = [...reappearedPaths].sort((a, b) => a.localeCompare(b));
+    ioErrors.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+    return {
+      drifted: sortedReappeared.length > 0 || ioErrors.length > 0,
+      reappearedPaths: sortedReappeared,
+      ioErrors
+    };
+  }
+
+  private invalidateDriftedScanStates(plan: DeferredAbsencePlan): void {
+    const affectedFolderPaths = new Set<string>();
+    for (const upsert of plan.pendingScanStateUpserts) {
+      affectedFolderPaths.add(normalizePath(upsert.folderPath));
+    }
+    for (const absence of plan.folderImageAbsences) {
+      affectedFolderPaths.add(normalizePath(absence.folderPath));
+    }
+    for (const clear of plan.folderClears) {
+      affectedFolderPaths.add(normalizePath(clear.folderPath));
+    }
+    for (const missingPath of plan.missingFolderPaths) {
+      affectedFolderPaths.add(normalizePath(missingPath));
+    }
+    if (affectedFolderPaths.size === 0) {
+      return;
+    }
+    withImmediateTransaction(databaseManager.connection, () => {
+      for (const folderPath of affectedFolderPaths) {
+        if (folderPath) {
+          folderScanStateRepository.delete(folderPath);
+        }
+      }
+    });
+  }
+
   private commitDeferredAbsences(plan: DeferredAbsencePlan): { removedFiles: number; removedFolderStateRows: number } {
     return withImmediateTransaction(databaseManager.connection, () => {
       // Run any deferred legacy-post topology retirements atomically inside this transaction (using SAVEPOINT).
@@ -3674,6 +4026,7 @@ class ScannerService {
           scopedCreatorNames
         });
     let absenceGatePassed = false;
+    let absenceDriftDetected = false;
 
     this.beginProgress(reason, runId);
     log.info(
@@ -4123,11 +4476,78 @@ class ScannerService {
 
         if (!postDerivativeBlocked) {
           if (gateResult.allowAbsenceCommit) {
-            const committed = this.commitDeferredAbsences(deferredAbsences);
-            summary.removed_files += committed.removedFiles;
-            metrics.removedFolderStateRows = committed.removedFolderStateRows;
-            absenceGatePassed = true;
-            if (!workScoped) postRepository.syncRepresentativePlaces();
+            const revalidation = await this.revalidateDeferredAbsencePlanBeforeCommit(
+              deferredAbsences,
+              excludedFolderRules
+            );
+            if (revalidation.drifted) {
+              absenceDriftDetected = true;
+              missingDigestRegistry.invalidate(contextOptions.confirmMissingDigest);
+              this.invalidateDriftedScanStates(deferredAbsences);
+              if (revalidation.ioErrors.length > 0) {
+                for (const ioError of revalidation.ioErrors) {
+                  await errors.add(formatScanError(ioError.relativePath, ioError.message));
+                }
+                const sample = revalidation.ioErrors
+                  .slice(0, 5)
+                  .map((entry) => `${entry.relativePath}: ${entry.message}`)
+                  .join('; ');
+                const message = `Pre-commit absence revalidation encountered ${revalidation.ioErrors.length} filesystem I/O error(s) (${sample}); all deferred soft-deletes, Post retirements, and folder-state commits were withheld.`;
+                summary.safetyGuard = {
+                  blocked: true,
+                  code: 'DISCOVERY_IO_ERROR',
+                  rule: 'R5',
+                  message,
+                  identityState: commitPreflight.state,
+                  canConfirm: false,
+                  missingDigest: null,
+                  missingDigestExpiresAt: null,
+                  partialWriteWithoutAbsenceCommit: summary.new_files > 0 || summary.updated_files > 0,
+                  metrics: {
+                    indexedActiveCreators: coverageBaseline.indexedActiveCreators,
+                    discoveredActiveCreators: Math.max(0, coverageBaseline.indexedActiveCreators - resolvedAbsences.unexplainedMissingCreators.length),
+                    unexplainedMissingCreators: resolvedAbsences.unexplainedMissingCreators.length,
+                    indexedActiveWorks: coverageBaseline.indexedActiveWorks,
+                    unexplainedMissingWorks: resolvedAbsences.unexplainedMissingWorks.length,
+                    indexedActiveImages: coverageBaseline.indexedActiveImages,
+                    unexplainedMissingImages: resolvedAbsences.unexplainedMissingImages.length,
+                    wipedCreators: resolvedAbsences.wipedCreators,
+                    ioErrorCount: Math.max(revalidation.ioErrors.length, errors.operationalErrorCount)
+                  }
+                };
+                summary.discoveryTrusted = false;
+                summary.status = 'failed';
+                summary.error_text = `[SAFETY_GUARD:DISCOVERY_IO_ERROR] ${message}`;
+                log.error(
+                  joinLogParts([
+                    `Pre-commit absence revalidation failed (${reason})`,
+                    formatStep('io-errors', revalidation.ioErrors.length),
+                    message
+                  ])
+                );
+              } else {
+                const sample = revalidation.reappearedPaths.slice(0, 5).join(', ');
+                const extra = revalidation.reappearedPaths.length > 5
+                  ? ` (+${revalidation.reappearedPaths.length - 5} more)`
+                  : '';
+                const warningMessage = `Deferred absence commit withheld: ${revalidation.reappearedPaths.length} missing path(s) reappeared on disk before commit (${sample}${extra}); re-run scan to converge.`;
+                await warnings.add(warningMessage);
+                summary.discoveryTrusted = false;
+                log.info(
+                  joinLogParts([
+                    `Withheld stale deferred absence plan (${reason})`,
+                    formatStep('reappeared', revalidation.reappearedPaths.length),
+                    `${sample}${extra}`
+                  ])
+                );
+              }
+            } else {
+              const committed = this.commitDeferredAbsences(deferredAbsences);
+              summary.removed_files += committed.removedFiles;
+              metrics.removedFolderStateRows = committed.removedFolderStateRows;
+              absenceGatePassed = true;
+              if (!workScoped) postRepository.syncRepresentativePlaces();
+            }
           } else if (!commitPreflight.blocking) {
             this.commitDeferredScanStatesOnly(deferredAbsences);
             if (!workScoped) postRepository.syncRepresentativePlaces();
@@ -4139,6 +4559,7 @@ class ScannerService {
         !workScoped
         && !scopedCreatorNames
         && absenceGatePassed
+        && !absenceDriftDetected
         && gateResult.discoveryTrusted
         && summary.status === 'completed'
         && !errors.hasErrors
@@ -4222,6 +4643,7 @@ class ScannerService {
       !workScoped
       && !scopedCreatorNames
       && absenceGatePassed
+      && !absenceDriftDetected
       && summary.status !== 'failed'
       && summary.status !== 'cancelled'
       && !summary.safetyGuard?.blocked
@@ -4243,13 +4665,14 @@ class ScannerService {
       );
     }
 
-    if (!workScoped && absenceGatePassed && summary.status === 'completed' && !errors.hasErrors && avifMetadataRepairPending) {
+    if (!workScoped && absenceGatePassed && !absenceDriftDetected && summary.status === 'completed' && !errors.hasErrors && avifMetadataRepairPending) {
       this.markAvifMetadataRepairComplete();
     }
 
     if (
       eager
       && absenceGatePassed
+      && !absenceDriftDetected
       && summary.status === 'completed'
       && !errors.hasErrors
       && !summary.safetyGuard?.blocked
@@ -4259,7 +4682,7 @@ class ScannerService {
     }
 
     this.finishRun(runId, summary);
-    summary.discoveryTrusted = absenceGatePassed && summary.status === 'completed' && !errors.hasErrors && !summary.safetyGuard?.blocked;
+    summary.discoveryTrusted = absenceGatePassed && !absenceDriftDetected && summary.status === 'completed' && !errors.hasErrors && !summary.safetyGuard?.blocked;
     log.table(`Finished full scan (${reason})`, [
       ['Status', summary.status],
       ['Files', summary.scanned_files],
@@ -4283,6 +4706,7 @@ class ScannerService {
     const summary = createEmptySummary();
     summary.runId = runId;
     const errors = new ScanErrorCollector(runId, reason);
+    const warnings = new ScanErrorCollector(runId, reason, 'warning');
     const derivativeJobs = new Map<string, DerivativeJob>();
     const operation = this.activeOperation;
     const eager = appConfig.derivativeMode !== 'lazy';
@@ -4386,6 +4810,7 @@ class ScannerService {
     );
 
     let absenceGatePassed = false;
+    let absenceDriftDetected = false;
     try {
       const existingFolders = folderRepository.getAll();
       const usedSlugs = new Set(existingFolders.map((folder) => folder.slug));
@@ -4527,10 +4952,76 @@ class ScannerService {
 
         if (!postDerivativeBlocked) {
           if (gateResult.allowAbsenceCommit) {
-            const committed = this.commitDeferredAbsences(deferredAbsences);
-            summary.removed_files += committed.removedFiles;
-            absenceGatePassed = true;
-            postRepository.syncRepresentativePlaces();
+            const revalidation = await this.revalidateDeferredAbsencePlanBeforeCommit(
+              deferredAbsences,
+              excludedFolderRules
+            );
+            if (revalidation.drifted) {
+              absenceDriftDetected = true;
+              this.invalidateDriftedScanStates(deferredAbsences);
+              if (revalidation.ioErrors.length > 0) {
+                for (const ioError of revalidation.ioErrors) {
+                  await errors.add(formatScanError(ioError.relativePath, ioError.message));
+                }
+                const sample = revalidation.ioErrors
+                  .slice(0, 5)
+                  .map((entry) => `${entry.relativePath}: ${entry.message}`)
+                  .join('; ');
+                const message = `Pre-commit absence revalidation encountered ${revalidation.ioErrors.length} filesystem I/O error(s) (${sample}); all deferred soft-deletes, Post retirements, and folder-state commits were withheld.`;
+                summary.safetyGuard = {
+                  blocked: true,
+                  code: 'DISCOVERY_IO_ERROR',
+                  rule: 'R5',
+                  message,
+                  identityState: commitPreflight.state,
+                  canConfirm: false,
+                  missingDigest: null,
+                  missingDigestExpiresAt: null,
+                  partialWriteWithoutAbsenceCommit: summary.new_files > 0 || summary.updated_files > 0,
+                  metrics: {
+                    indexedActiveCreators: coverageBaseline.indexedActiveCreators,
+                    discoveredActiveCreators: Math.max(0, coverageBaseline.indexedActiveCreators - resolvedAbsences.unexplainedMissingCreators.length),
+                    unexplainedMissingCreators: resolvedAbsences.unexplainedMissingCreators.length,
+                    indexedActiveWorks: coverageBaseline.indexedActiveWorks,
+                    unexplainedMissingWorks: resolvedAbsences.unexplainedMissingWorks.length,
+                    indexedActiveImages: coverageBaseline.indexedActiveImages,
+                    unexplainedMissingImages: resolvedAbsences.unexplainedMissingImages.length,
+                    wipedCreators: resolvedAbsences.wipedCreators,
+                    ioErrorCount: Math.max(revalidation.ioErrors.length, errors.operationalErrorCount)
+                  }
+                };
+                summary.discoveryTrusted = false;
+                summary.status = 'failed';
+                summary.error_text = `[SAFETY_GUARD:DISCOVERY_IO_ERROR] ${message}`;
+                log.error(
+                  joinLogParts([
+                    `Pre-commit absence revalidation failed (${reason})`,
+                    formatStep('io-errors', revalidation.ioErrors.length),
+                    message
+                  ])
+                );
+              } else {
+                const sample = revalidation.reappearedPaths.slice(0, 5).join(', ');
+                const extra = revalidation.reappearedPaths.length > 5
+                  ? ` (+${revalidation.reappearedPaths.length - 5} more)`
+                  : '';
+                const warningMessage = `Deferred absence commit withheld: ${revalidation.reappearedPaths.length} missing path(s) reappeared on disk before commit (${sample}${extra}); re-run scan to converge.`;
+                await warnings.add(warningMessage);
+                summary.discoveryTrusted = false;
+                log.info(
+                  joinLogParts([
+                    `Withheld stale deferred absence plan (${reason})`,
+                    formatStep('reappeared', revalidation.reappearedPaths.length),
+                    `${sample}${extra}`
+                  ])
+                );
+              }
+            } else {
+              const committed = this.commitDeferredAbsences(deferredAbsences);
+              summary.removed_files += committed.removedFiles;
+              absenceGatePassed = true;
+              postRepository.syncRepresentativePlaces();
+            }
           } else if (!commitPreflight.blocking) {
             this.commitDeferredScanStatesOnly(deferredAbsences);
             postRepository.syncRepresentativePlaces();
@@ -4554,11 +5045,13 @@ class ScannerService {
       operation.controllable = false;
     }
     await this.applyScanErrors(summary, errors);
+    await this.applyScanWarnings(summary, warnings);
 
     if (
       eager
       && !hadDerivativeRepairPending
       && absenceGatePassed
+      && !absenceDriftDetected
       && summary.status === 'completed'
       && !errors.hasErrors
       && !summary.safetyGuard?.blocked
@@ -4567,7 +5060,7 @@ class ScannerService {
     }
 
     this.finishRun(runId, summary);
-    summary.discoveryTrusted = absenceGatePassed && summary.status === 'completed' && !errors.hasErrors && !summary.safetyGuard?.blocked;
+    summary.discoveryTrusted = absenceGatePassed && !absenceDriftDetected && summary.status === 'completed' && !errors.hasErrors && !summary.safetyGuard?.blocked;
     log.table(`Finished incremental scan (${reason})`, [
       ['Status', summary.status],
       ['Files', summary.scanned_files],
