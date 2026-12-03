@@ -401,7 +401,7 @@ describe.sequential('COS gallery mode', () => {
     expect(inactive.body.items).toEqual([expect.objectContaining({ key: `creator:${secondCreatorId}`, rosterStatus: 'inactive' })]);
   });
 
-  it('allows only creator rating changes in public demo mode', async () => {
+  it('blocks creator rating and other mutations in public demo mode', async () => {
     const workPath = path.join(appConfig.galleryRoot, 'Creator B', 'Creator B NO.001');
     await fs.mkdir(workPath, { recursive: true });
     await fs.writeFile(path.join(workPath, '01.jpg'), 'image');
@@ -411,6 +411,7 @@ describe.sequential('COS gallery mode', () => {
     const { ManagedCreatorService } = await import('../src/services/managed-creator-service.js');
     const managed = new ManagedCreatorService(databaseManager.connection, appConfig.galleryRoot);
     managed.linkFolder(creator.id, { creatorId: managed.create({name:creator.name}).id });
+    const beforeRating = creatorRatingRepository.listCreators()[0]?.contentRating ?? null;
     const ratingResponse = await requestTestApp(
       app,
       'PATCH',
@@ -418,9 +419,9 @@ describe.sequential('COS gallery mode', () => {
       { 'x-foldergram-intent': '1' },
       { contentRating: 'R18' }
     );
-    expect(ratingResponse.status).toBe(200);
-    expect(ratingResponse.body.creator).toMatchObject({ id: creator.id, contentRating: 'R18' });
-    expect(creatorRatingRepository.listCreators()[0]).toMatchObject({ name: 'Creator B', contentRating: 'R18' });
+    expect(ratingResponse.status).toBe(403);
+    expect(ratingResponse.body).toEqual({ message: 'Disabled in public demo.' });
+    expect(creatorRatingRepository.listCreators()[0]).toMatchObject({ name: 'Creator B', contentRating: beforeRating });
 
     const blockedPostRating = await requestTestApp(
       app,

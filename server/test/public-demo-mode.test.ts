@@ -2,9 +2,10 @@ import type express from 'express';
 
 import { describe, expect, it, vi } from 'vitest';
 
-function createRequest(method: string): express.Request {
+function createRequest(method: string, originalUrl = '/api/test'): express.Request {
   return {
-    method
+    method,
+    originalUrl
   } as express.Request;
 }
 
@@ -49,6 +50,29 @@ describe.sequential('blockPublicDemoMutations', () => {
 
     expect(next).toHaveBeenCalledOnce();
     expect(response.status).not.toHaveBeenCalled();
+    vi.unstubAllEnvs();
+  });
+
+  it('blocks creator content-rating PATCH even when COS_GALLERY_MODE=1 and PUBLIC_DEMO_MODE=1', async () => {
+    vi.resetModules();
+    vi.stubEnv('COS_GALLERY_MODE', '1');
+    vi.stubEnv('PUBLIC_DEMO_MODE', '1');
+
+    const middleware = await import('../src/middleware/public-demo-mode.js');
+    for (const url of [
+      '/api/cos-gallery/creators/1/content-rating',
+      '/api/cos-gallery/creators/1/content-rating?source=demo'
+    ]) {
+      const request = createRequest('PATCH', url);
+      const response = createResponse();
+      const next = vi.fn();
+
+      middleware.blockPublicDemoMutations(request, response, next);
+
+      expect(next).not.toHaveBeenCalled();
+      expect(response.status).toHaveBeenCalledWith(403);
+      expect(response.json).toHaveBeenCalledWith({ message: middleware.PUBLIC_DEMO_DISABLED_MESSAGE });
+    }
     vi.unstubAllEnvs();
   });
 

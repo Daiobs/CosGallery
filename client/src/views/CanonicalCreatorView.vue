@@ -27,7 +27,11 @@
             <p class="m-0">以下作品的主副本当前不可用，未自动切换或删除其他副本：</p>
             <ul><li v-for="work in creator.unavailablePrimaryWorks" :key="work.workId">{{ work.title }} · {{ work.reason }}</li></ul>
           </div>
-          <div class="mb-px flex justify-center border-b border-border py-2" aria-label="全部图册"><span class="i-fluent-grid-24-regular h-7 w-7" aria-hidden="true" /></div>
+          <div class="mb-3 flex items-center justify-start border-b border-border pb-2.5 pt-1" data-test="creator-works-header">
+            <h2 class="m-0 text-[0.88rem] font-semibold tracking-[0.01em] text-muted">
+              {{ t('library.creatorAllWorksCount', { count: worksCount }) }}
+            </h2>
+          </div>
           <FolderGrid v-if="items.length" :items="items" variant="works" navigation-mode="canonical-work-gallery" :canonical-creator-id="creator.id" show-work-labels />
           <div v-else-if="!loading && !error" class="p-8 text-center text-muted">该博主当前没有可浏览作品。</div>
           <InfiniteLoader v-if="!error" :loading="loading" :has-more="hasMore" @load-more="loadMore" />
@@ -40,6 +44,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
+import { useI18n } from 'vue-i18n';
 import { RouterLink, useRoute, useRouter, onBeforeRouteLeave } from 'vue-router';
 import { fetchCanonicalCreatorWorks } from '../api/gallery';
 import Avatar from '../components/Avatar.vue';
@@ -54,6 +59,7 @@ import type { CosGalleryCreator, CanonicalWorkSummary, FolderSummary } from '../
 import { parsePositiveId, libraryReturnRoute } from '../utils/work-gallery';
 
 const props = defineProps<{ creatorId: string }>();
+const { t } = useI18n();
 const route = useRoute();
 const router = useRouter();
 const appStore = useAppStore();
@@ -62,6 +68,7 @@ const reading = useCreatorReadingStore();
 const creator = shallowRef<CosGalleryCreator | null>(null);
 const items = ref<CanonicalWorkSummary[]>([]);
 const total = ref(0);
+const worksCount = computed(() => total.value);
 const nextPage = ref(1);
 const hasMore = ref(true);
 const loading = ref(false);

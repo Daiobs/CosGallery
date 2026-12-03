@@ -301,6 +301,10 @@ export function fetchPostSummary(id: number) {
   return requestJson<import('../types/api').CanonicalWorkSummary>(`/api/posts/${id}/summary`);
 }
 
+export function fetchPostMedia(id: number) {
+  return requestJson<import('../types/api').PostMediaPayload>(`/api/posts/${id}/media`);
+}
+
 export function fetchImage(id: number, mediaType?: 'image' | 'video') {
   const params = new URLSearchParams();
   if (mediaType) {

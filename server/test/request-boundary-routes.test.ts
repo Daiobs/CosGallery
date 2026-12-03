@@ -44,10 +44,38 @@ describe.sequential('Host, origin, CLI identity and scoped bridge boundaries', (
   });
 
   it('preserves extension bridge token scope, not an admin API bypass', async () => {
-    const headers = { host: 'localhost:4141', origin: 'chrome-extension://synthetic', 'x-cosgallery-bridge-token': bridgeToken };
-    expect((await requestTestApp(app, 'GET', '/api/archive-bridge/ping', headers)).status).toBe(200);
+    const allowedOrigin = `chrome-extension://${'a'.repeat(32)}`;
+    const headers = { host: 'localhost:4141', origin: allowedOrigin, 'x-cosgallery-bridge-token': bridgeToken };
+    const allowed = await requestTestApp(app, 'GET', '/api/archive-bridge/ping', headers);
+    expect(allowed.status).toBe(200);
+    expect(allowed.headers.get('access-control-allow-origin')).toBe(allowedOrigin);
     expect((await requestTestApp(app, 'GET', '/api/archive-bridge/ping', { host: 'localhost:4141' })).status).toBe(401);
     expect((await requestTestApp(app, 'GET', '/api/admin/local-ingest/operation', headers)).status).toBe(401);
+
+    for (const disallowedOrigin of ['chrome-extension://synthetic', 'https://example.com', 'null']) {
+      const rejected = await requestTestApp(app, 'GET', '/api/archive-bridge/ping', {
+        host: 'localhost:4141',
+        origin: disallowedOrigin,
+        'x-cosgallery-bridge-token': bridgeToken
+      });
+      expect(rejected.status).toBe(403);
+      expect(rejected.headers.get('access-control-allow-origin')).toBeNull();
+    }
+
+    for (const proxyHeader of [
+      { 'x-forwarded-for': '203.0.113.10' },
+      { 'x-forwarded-host': 'localhost:4141' },
+      { 'x-forwarded-proto': 'https' },
+      { 'x-real-ip': '203.0.113.10' },
+      { forwarded: 'for=203.0.113.10' }
+    ]) {
+      const proxied = await requestTestApp(app, 'GET', '/api/archive-bridge/ping', {
+        ...headers,
+        ...proxyHeader
+      });
+      expect(proxied.status).toBe(403);
+      expect(proxied.headers.get('access-control-allow-origin')).toBeNull();
+    }
   });
 
   it('CLI intent alone is not identity; an authenticated CLI session remains usable', async () => {

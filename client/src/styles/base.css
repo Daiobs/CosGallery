@@ -432,6 +432,22 @@ img[data-loaded="true"] {
   background: var(--avatar-fallback);
 }
 
+.story-rail--feed-modes .story-rail__cover--loading::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(110deg, transparent 20%, rgba(255, 255, 255, 0.22) 50%, transparent 80%);
+  background-size: 200% 100%;
+  animation: story-cover-shimmer 1.4s ease-in-out infinite;
+  pointer-events: none;
+}
+
+@keyframes story-cover-shimmer {
+  0% { background-position: 150% 0; }
+  100% { background-position: -150% 0; }
+}
+
 .story-rail__cover img {
   width: 100%;
   height: 100%;
@@ -493,6 +509,7 @@ img[data-loaded="true"] {
     transform: none;
   }
   .story-rail__loading { animation: none; }
+  .story-rail--feed-modes .story-rail__cover--loading::after { animation: none; }
 }
 
 .viewer__sidebar::-webkit-scrollbar {

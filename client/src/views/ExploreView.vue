@@ -5,10 +5,10 @@
     >
       <header
         class="flex items-center gap-3"
-        :class="showSearchChrome ? 'max-w-[35rem]' : 'justify-center'"
+        :class="hasActiveQuery ? 'max-w-[35rem]' : 'justify-center'"
       >
         <button
-          v-if="showSearchChrome"
+          v-if="hasActiveQuery"
           class="inline-flex h-11 w-11 items-center justify-center rounded-full border-0 bg-transparent p-0 text-muted transition-colors duration-150 hover:bg-surface-hover hover:text-text"
           type="button"
           :aria-label="t('explore.back')"
@@ -31,66 +31,176 @@
         </button>
 
         <div
-          class="explore-view__search flex flex-1 items-center gap-3 rounded-full bg-surface-alt px-4 py-[0.82rem]"
+          ref="searchContainer"
+          class="explore-view__search-shell relative min-w-0 flex-1"
         >
-          <svg
-            class="h-[1.15rem] w-[1.15rem] flex-shrink-0 text-muted"
-            viewBox="0 0 24 24"
-            role="presentation"
-          >
-            <circle
-              cx="11"
-              cy="11"
-              r="7"
-              fill="none"
-              stroke="currentColor"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              stroke-width="1.8"
-            />
-            <path
-              d="m21 21-4.35-4.35"
-              fill="none"
-              stroke="currentColor"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              stroke-width="1.8"
-            />
-          </svg>
-          <input
-            ref="searchInput"
-            v-model="searchQuery"
-            class="w-full border-0 bg-transparent p-0 text-[1rem] text-text outline-none placeholder:text-muted"
-            type="search"
-            :aria-label="t('explore.searchLabel')"
-            :placeholder="t('explore.searchPlaceholder')"
-            spellcheck="false"
-            @focus="activateSearch"
-            @keydown.enter.prevent="commitSearch()"
-            @keydown.esc.prevent="handleEscape"
-          />
-          <button
-            v-if="searchQuery.length > 0"
-            class="inline-flex h-6 w-6 items-center justify-center rounded-full border-0 bg-surface-hover p-0 text-muted transition-colors duration-150 hover:bg-border hover:text-text"
-            type="button"
-            :aria-label="t('explore.clearSearch')"
-            @click="clearSearch"
+          <div
+            class="explore-view__search flex items-center gap-3 rounded-full bg-surface-alt px-4 py-[0.82rem]"
           >
             <svg
-              class="h-[0.85rem] w-[0.85rem]"
+              class="h-[1.15rem] w-[1.15rem] flex-shrink-0 text-muted"
               viewBox="0 0 24 24"
               role="presentation"
             >
-              <path
-                d="m8 8 8 8M16 8l-8 8"
+              <circle
+                cx="11"
+                cy="11"
+                r="7"
                 fill="none"
                 stroke="currentColor"
                 stroke-linecap="round"
                 stroke-linejoin="round"
-                stroke-width="2.1"
+                stroke-width="1.8"
+              />
+              <path
+                d="m21 21-4.35-4.35"
+                fill="none"
+                stroke="currentColor"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="1.8"
               />
             </svg>
-          </button>
+            <input
+              ref="searchInput"
+              v-model="searchQuery"
+              class="w-full border-0 bg-transparent p-0 text-[1rem] text-text outline-none placeholder:text-muted"
+              type="search"
+              role="combobox"
+              aria-autocomplete="list"
+              aria-haspopup="listbox"
+              :aria-expanded="showRecentSearches ? 'true' : 'false'"
+              :aria-controls="showRecentSearches ? recentListboxId : undefined"
+              :aria-activedescendant="activeRecentOptionId"
+              :aria-label="t('explore.searchLabel')"
+              :placeholder="t('explore.searchPlaceholder')"
+              spellcheck="false"
+              @focus="activateSearch"
+              @click="activateSearch"
+              @keydown="handleInputKeydown"
+            />
+            <button
+              v-if="searchQuery.length > 0"
+              class="inline-flex h-6 w-6 items-center justify-center rounded-full border-0 bg-surface-hover p-0 text-muted transition-colors duration-150 hover:bg-border hover:text-text"
+              type="button"
+              :aria-label="t('explore.clearSearch')"
+              @click="clearSearch"
+            >
+              <svg
+                class="h-[0.85rem] w-[0.85rem]"
+                viewBox="0 0 24 24"
+                role="presentation"
+              >
+                <path
+                  d="m8 8 8 8M16 8l-8 8"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2.1"
+                />
+              </svg>
+            </button>
+          </div>
+
+          <div
+            v-if="showRecentSearches"
+            class="explore-view__recent-popover inset-x-0 z-20"
+            data-test="recent-searches-popover"
+          >
+            <div class="explore-view__recent-header">
+              <span class="text-[0.88rem] font-semibold tracking-[-0.01em] text-text">
+                {{ t('explore.recentTitle') }}
+              </span>
+              <button
+                class="explore-view__recent-clear"
+                type="button"
+                data-test="clear-recent-searches"
+                @mousedown.prevent
+                @click="clearRecentSearches"
+              >
+                {{ t('explore.clearAll') }}
+              </button>
+            </div>
+
+            <div
+              :id="recentListboxId"
+              class="explore-view__recent-list"
+              role="listbox"
+              :aria-label="t('explore.recentListAria')"
+            >
+              <div
+                v-for="(query, index) in recentSearchQueries"
+                :id="recentOptionId(index)"
+                :key="query"
+                class="explore-view__recent-item"
+                :class="{ 'explore-view__recent-item--active': activeRecentIndex === index }"
+                role="option"
+                :aria-selected="activeRecentIndex === index ? 'true' : 'false'"
+                data-test="recent-search-option"
+              >
+                <button
+                  class="explore-view__recent-query"
+                  type="button"
+                  tabindex="-1"
+                  @mousedown.prevent
+                  @mouseenter="activeRecentIndex = index"
+                  @click="applyRecentSearch(query)"
+                >
+                  <span class="explore-view__recent-query-icon" aria-hidden="true">
+                    <svg class="h-[1rem] w-[1rem]" viewBox="0 0 24 24" role="presentation">
+                      <circle
+                        cx="11"
+                        cy="11"
+                        r="7"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        stroke-width="1.8"
+                      />
+                      <path
+                        d="m21 21-4.35-4.35"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        stroke-width="1.8"
+                      />
+                    </svg>
+                  </span>
+                  <span class="min-w-0 flex-1 truncate text-left text-[0.95rem] text-text">
+                    {{ query }}
+                  </span>
+                </button>
+                <button
+                  class="explore-view__recent-remove"
+                  type="button"
+                  tabindex="-1"
+                  data-test="remove-recent-search"
+                  :aria-label="t('explore.removeRecentItem', { query })"
+                  @mousedown.prevent
+                  @click.stop="removeRecentSearch(query)"
+                >
+                  <svg
+                    class="h-[0.9rem] w-[0.9rem]"
+                    viewBox="0 0 24 24"
+                    role="presentation"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="m8 8 8 8M16 8l-8 8"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      stroke-width="2"
+                    />
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       </header>
 
@@ -102,61 +212,6 @@
           {{ t('reels.view.libraryUnavailableTitle') }}
         </h1>
         <p class="m-0 text-muted">{{ appStore.libraryUnavailableReason }}</p>
-      </section>
-
-      <section v-else-if="showRecentSearches" class="max-w-[35rem]">
-        <div class="grid gap-4 pt-2">
-          <div class="flex items-center justify-between gap-3">
-            <h1
-              class="m-0 text-[1.45rem] font-semibold tracking-[-0.03em] text-text"
-            >
-              {{ t('explore.recentTitle') }}
-            </h1>
-            <button
-              class="explore-view__recent-clear"
-              type="button"
-              @click="clearRecentSearches"
-            >
-              {{ t('explore.clearAll') }}
-            </button>
-          </div>
-
-          <div class="grid gap-1">
-            <button
-              v-for="query in recentSearchQueries"
-              :key="query"
-              class="explore-view__recent-query"
-              type="button"
-              @click="applyRecentSearch(query)"
-            >
-              <span class="explore-view__recent-query-icon" aria-hidden="true">
-                <svg class="h-[1rem] w-[1rem]" viewBox="0 0 24 24" role="presentation">
-                  <circle
-                    cx="11"
-                    cy="11"
-                    r="7"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    stroke-width="1.8"
-                  />
-                  <path
-                    d="m21 21-4.35-4.35"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    stroke-width="1.8"
-                  />
-                </svg>
-              </span>
-              <span class="min-w-0 flex-1 truncate text-left text-[0.96rem] text-text">
-                {{ query }}
-              </span>
-            </button>
-          </div>
-        </div>
       </section>
 
       <section v-else-if="hasActiveQuery" class="grid gap-5">
@@ -364,13 +419,14 @@ import { useExploreStore } from '../stores/explore';
 import { useFoldersStore } from '../stores/folders';
 import { useLikesStore } from '../stores/likes';
 import type { FolderSummary } from '../types/api';
-import { searchFolders, rankExploreItems } from '../utils/explore';
+import { findMatchedFolderAlias, searchFolders, rankExploreItems } from '../utils/explore';
 import { formatFolderTitle } from '../utils/folder-titles';
 import { buildLikedCountByFolder } from '../utils/home-recommendations';
 
 type SearchTab = 'media' | 'folders';
 
 const SEARCH_DEBOUNCE_MS = 180;
+const recentListboxId = 'explore-recent-searches-listbox';
 
 const appStore = useAppStore();
 const creatorReadingStore = useCreatorReadingStore();
@@ -381,14 +437,17 @@ const route = useRoute();
 const router = useRouter();
 const { t, locale } = useI18n();
 
+const searchContainer = ref<HTMLElement | null>(null);
 const searchInput = ref<HTMLInputElement | null>(null);
 const searchQuery = ref(readRouteQueryValue(route.query.q));
 const isSearchActive = ref(searchQuery.value.trim().length > 0);
+const activeRecentIndex = ref(-1);
 const activeSearchTab = ref<SearchTab>(
   searchQuery.value.trim().length > 0 ? parseSearchTab(route.query.tab) : 'media'
 );
 
 let searchDebounceTimer: number | null = null;
+let suppressRecentOnNextEmpty = false;
 
 const likedCountByFolder = computed(() =>
   buildLikedCountByFolder(likesStore.items)
@@ -406,8 +465,12 @@ const showRecentSearches = computed(
     !hasActiveQuery.value &&
     recentSearchQueries.value.length > 0
 );
-const showSearchChrome = computed(
-  () => hasActiveQuery.value || showRecentSearches.value
+const activeRecentOptionId = computed(() =>
+  showRecentSearches.value &&
+  activeRecentIndex.value >= 0 &&
+  activeRecentIndex.value < recentSearchQueries.value.length
+    ? recentOptionId(activeRecentIndex.value)
+    : undefined
 );
 const folderSearchResults = computed(() =>
   searchFolders(foldersStore.items, trimmedSearchQuery.value)
@@ -507,6 +570,12 @@ watch(
       exploreStore.resetSearch();
       activeSearchTab.value = 'media';
 
+      if (suppressRecentOnNextEmpty) {
+        suppressRecentOnNextEmpty = false;
+        dismissRecentPopover();
+        return;
+      }
+
       if (previousValue.length > 0) {
         isSearchActive.value = recentSearchQueries.value.length > 0;
       }
@@ -514,6 +583,7 @@ watch(
       return;
     }
 
+    suppressRecentOnNextEmpty = false;
     isSearchActive.value = true;
 
     if (tab !== 'media') {
@@ -553,15 +623,113 @@ watch(
   }
 );
 
+watch(showRecentSearches, (visible) => {
+  if (!visible) {
+    activeRecentIndex.value = -1;
+  }
+});
+
+watch(
+  () => recentSearchQueries.value.length,
+  (length) => {
+    if (length === 0) {
+      activeRecentIndex.value = -1;
+      return;
+    }
+
+    if (activeRecentIndex.value >= length) {
+      activeRecentIndex.value = length - 1;
+    }
+  }
+);
+
+function recentOptionId(index: number): string {
+  return `explore-recent-search-option-${index}`;
+}
+
+function dismissRecentPopover() {
+  isSearchActive.value = false;
+  activeRecentIndex.value = -1;
+}
+
 function activateSearch() {
-  isSearchActive.value = true;
+  if (hasActiveQuery.value || recentSearchQueries.value.length > 0) {
+    isSearchActive.value = true;
+  }
 }
 
 function commitSearch(query = trimmedSearchQuery.value) {
   exploreStore.recordRecentSearch(query);
 }
 
+function handleArrowDown(event: KeyboardEvent) {
+  if (hasActiveQuery.value || recentSearchQueries.value.length === 0) {
+    return;
+  }
+
+  event.preventDefault();
+  if (!isSearchActive.value) {
+    isSearchActive.value = true;
+    activeRecentIndex.value = 0;
+    return;
+  }
+
+  const count = recentSearchQueries.value.length;
+  activeRecentIndex.value = activeRecentIndex.value < 0 ? 0 : (activeRecentIndex.value + 1) % count;
+}
+
+function handleArrowUp(event: KeyboardEvent) {
+  if (!showRecentSearches.value) {
+    return;
+  }
+
+  event.preventDefault();
+  const count = recentSearchQueries.value.length;
+  activeRecentIndex.value = activeRecentIndex.value <= 0 ? count - 1 : activeRecentIndex.value - 1;
+}
+
+function handleEnter() {
+  if (showRecentSearches.value && activeRecentIndex.value >= 0) {
+    const selected = recentSearchQueries.value[activeRecentIndex.value];
+    if (selected) {
+      void applyRecentSearch(selected);
+      return;
+    }
+  }
+
+  commitSearch();
+}
+
+function isEscapeKey(event: KeyboardEvent): boolean {
+  return event.key === 'Escape' || event.key === 'Esc' || event.code === 'Escape';
+}
+
+function handleInputKeydown(event: KeyboardEvent) {
+  if (event.key === 'ArrowDown' || event.key === 'Down') {
+    handleArrowDown(event);
+    return;
+  }
+
+  if (event.key === 'ArrowUp' || event.key === 'Up') {
+    handleArrowUp(event);
+    return;
+  }
+
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    handleEnter();
+    return;
+  }
+
+  if (isEscapeKey(event)) {
+    event.preventDefault();
+    event.stopPropagation();
+    void handleEscape();
+  }
+}
+
 async function applyRecentSearch(query: string) {
+  activeRecentIndex.value = -1;
   commitSearch(query);
   activeSearchTab.value = 'media';
   isSearchActive.value = true;
@@ -572,12 +740,22 @@ async function applyRecentSearch(query: string) {
   searchInput.value?.setSelectionRange(query.length, query.length);
 }
 
+async function removeRecentSearch(query: string) {
+  exploreStore.removeRecentSearch(query);
+
+  if (recentSearchQueries.value.length === 0) {
+    dismissRecentPopover();
+  } else if (activeRecentIndex.value >= recentSearchQueries.value.length) {
+    activeRecentIndex.value = recentSearchQueries.value.length - 1;
+  }
+
+  await nextTick();
+  searchInput.value?.focus();
+}
+
 async function clearRecentSearches() {
   exploreStore.clearRecentSearches();
-
-  if (!hasActiveQuery.value) {
-    isSearchActive.value = false;
-  }
+  dismissRecentPopover();
 
   await nextTick();
   searchInput.value?.focus();
@@ -589,9 +767,13 @@ async function closeSearch() {
     searchDebounceTimer = null;
   }
 
+  if (trimmedSearchQuery.value.length > 0) {
+    suppressRecentOnNextEmpty = true;
+  }
+
   searchQuery.value = '';
   activeSearchTab.value = 'media';
-  isSearchActive.value = false;
+  dismissRecentPopover();
   exploreStore.resetSearch();
 
   await nextTick();
@@ -606,6 +788,7 @@ async function clearSearch() {
 
   searchQuery.value = '';
   activeSearchTab.value = 'media';
+  activeRecentIndex.value = -1;
   exploreStore.resetSearch();
 
   await nextTick();
@@ -614,8 +797,15 @@ async function clearSearch() {
 }
 
 async function handleEscape() {
-  if (hasActiveQuery.value || showRecentSearches.value) {
+  if (hasActiveQuery.value) {
     await closeSearch();
+    return;
+  }
+
+  if (showRecentSearches.value) {
+    dismissRecentPopover();
+    await nextTick();
+    searchInput.value?.blur();
     return;
   }
 
@@ -636,12 +826,29 @@ function handleSearchMediaOpen() {
 }
 
 function describeFolder(folder: FolderSummary): string {
+  const displayTitle = formatDisplayFolderTitle(folder).trim();
+  const canonicalName = folder.canonicalCreatorName?.trim() ?? '';
+  const showCanonicalName =
+    canonicalName.length > 0 &&
+    canonicalName.toLocaleLowerCase() !== displayTitle.toLocaleLowerCase();
+  const matchedAlias = findMatchedFolderAlias(folder, trimmedSearchQuery.value, [
+    displayTitle,
+    canonicalName
+  ]);
   const location = folder.breadcrumb ?? folder.folderPath;
   const postLabel = folder.imageCount === 1
     ? t('explore.folderPostsOne', { count: new Intl.NumberFormat(locale.value).format(folder.imageCount) })
     : t('explore.folderPostsOther', { count: new Intl.NumberFormat(locale.value).format(folder.imageCount) });
 
-  return `${location} • ${postLabel}`;
+  const parts: string[] = [];
+  if (showCanonicalName) {
+    parts.push(canonicalName);
+  }
+  if (matchedAlias) {
+    parts.push(t('explore.folderAliasContext', { alias: matchedAlias }));
+  }
+  parts.push(location, postLabel);
+  return parts.join(' • ');
 }
 
 async function loadMore() {
@@ -665,11 +872,29 @@ async function retrySearch() {
 }
 
 function handleWindowKeydown(event: KeyboardEvent) {
-  if (event.key !== 'Escape' || !showSearchChrome.value) {
+  if (!isEscapeKey(event)) {
     return;
   }
 
+  if (!hasActiveQuery.value && !showRecentSearches.value) {
+    return;
+  }
+
+  event.preventDefault();
   void handleEscape();
+}
+
+function handleDocumentPointerDown(event: PointerEvent) {
+  if (!showRecentSearches.value) {
+    return;
+  }
+
+  const target = event.target;
+  if (target instanceof Node && searchContainer.value?.contains(target)) {
+    return;
+  }
+
+  dismissRecentPopover();
 }
 
 onMounted(async () => {
@@ -685,6 +910,7 @@ onMounted(async () => {
   }
 
   window.addEventListener('keydown', handleWindowKeydown);
+  document.addEventListener('pointerdown', handleDocumentPointerDown);
   await Promise.all(tasks);
 });
 
@@ -694,6 +920,7 @@ onUnmounted(() => {
   }
 
   window.removeEventListener('keydown', handleWindowKeydown);
+  document.removeEventListener('pointerdown', handleDocumentPointerDown);
 });
 
 function readRouteQueryValue(value: unknown): string {
@@ -757,34 +984,78 @@ function parseSearchTab(value: unknown): SearchTab {
   box-shadow: 0 14px 28px rgba(0, 149, 246, 0.18);
 }
 
+.explore-view__recent-popover {
+  position: absolute;
+  top: calc(100% + 0.5rem);
+  inset-inline: 0;
+  z-index: 20;
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.75rem 0.65rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 1.15rem;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  max-height: min(28rem, calc(100dvh - 8rem));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.explore-view__recent-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.1rem 0.5rem 0.35rem;
+}
+
 .explore-view__recent-clear {
   border: 0;
   background: transparent;
   color: var(--muted);
   cursor: pointer;
-  padding: 0;
-  transition: color 0.15s ease;
+  padding: 0.2rem 0.35rem;
+  border-radius: 0.5rem;
+  font-size: 0.84rem;
+  transition: color 0.15s ease, background-color 0.15s ease;
 }
 
 .explore-view__recent-clear:hover {
+  background: var(--surface-hover);
   color: var(--text);
+}
+
+.explore-view__recent-list {
+  display: grid;
+  gap: 0.15rem;
+}
+
+.explore-view__recent-item {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  border-radius: 0.85rem;
+  transition: background-color 0.15s ease;
+}
+
+.explore-view__recent-item:hover,
+.explore-view__recent-item--active {
+  background: var(--surface-hover);
 }
 
 .explore-view__recent-query {
   display: flex;
   align-items: center;
-  gap: 0.8rem;
-  width: 100%;
-  padding: 0.72rem 0.3rem;
+  gap: 0.75rem;
+  min-width: 0;
+  flex: 1;
+  min-height: 2.75rem;
+  padding: 0.45rem 0.4rem 0.45rem 0.5rem;
   border: 0;
+  border-radius: 0.85rem;
   background: transparent;
   color: inherit;
   cursor: pointer;
-  transition: background-color 0.15s ease;
-}
-
-.explore-view__recent-query:hover {
-  background: var(--surface-hover);
 }
 
 .explore-view__recent-query-icon {
@@ -792,12 +1063,49 @@ function parseSearchTab(value: unknown): SearchTab {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  width: 2.2rem;
-  height: 2.2rem;
+  width: 2rem;
+  height: 2rem;
   border-radius: 999px;
-  background: var(--surface);
+  background: var(--surface-alt);
   color: var(--muted);
   box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.explore-view__recent-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 2.25rem;
+  height: 2.25rem;
+  margin-right: 0.25rem;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.explore-view__recent-remove:hover {
+  background: var(--border);
+  color: var(--text);
+}
+
+@media (max-width: 767.98px) {
+  .explore-view__recent-popover {
+    max-height: min(24rem, calc(100dvh - 10rem));
+    overflow-y: auto;
+  }
+
+  .explore-view__recent-query {
+    min-height: 2.85rem;
+  }
+
+  .explore-view__recent-remove {
+    width: 2.5rem;
+    height: 2.5rem;
+  }
 }
 
 .explore-view__result {

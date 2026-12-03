@@ -1450,6 +1450,9 @@
       "error": "Unable to delete this app folder."
     }
   },
+  "library": {
+    "creatorAllWorksCount": "All works · {count}"
+  },
   "trashPage": {
     "eyebrow": "Trash",
     "title": "Trashed works and media",
@@ -1492,10 +1495,12 @@
   },
   "explore": {
     "back": "Back to explore",
-    "searchPlaceholder": "Search",
+    "searchPlaceholder": "Search creators, aliases, work titles, or files",
     "clearSearch": "Clear search",
-    "recentTitle": "Recent",
+    "recentTitle": "Recent searches",
     "clearAll": "Clear all",
+    "recentListAria": "Recent searches",
+    "removeRecentItem": "Remove recent search: {query}",
     "tabsAria": "Search result tabs",
     "tabs": {
       "media": "Photos & Videos",
@@ -1506,14 +1511,15 @@
       "load": "Could not load explore"
     },
     "emptySearchTitle": "No matching photos or videos",
-    "emptySearchDescription": "Try a different filename or folder keyword.",
+    "emptySearchDescription": "Try a different creator name, alias, work title, filename, or folder keyword.",
     "loadingFolders": "Loading library folders...",
     "noFoldersFound": "No matching library folders found.",
     "emptyTitle": "Nothing to explore yet",
     "emptyDescription": "There is no media to display in the library yet.",
     "folderPostsOne": "{count} media item",
     "folderPostsOther": "{count} media items",
-    "searchLabel": "Search media or library folders"
+    "folderAliasContext": "aka {alias}",
+    "searchLabel": "Search creators, aliases, work titles, media, or library folders"
   },
   "mediaRemoval": {
     "legacyTitle": "Other trashed galleries",

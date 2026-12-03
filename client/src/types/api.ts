@@ -84,6 +84,12 @@ export interface PostMediaItem {
   exif?: ImageExifData | null;
 }
 
+export interface PostMediaPayload {
+  id: number;
+  itemCount: number;
+  mediaItems: PostMediaItem[];
+}
+
 export interface ReelPlayback {
   previewUrl: string;
   previewReady: boolean;
@@ -169,6 +175,8 @@ export interface PlaceDetail extends PlaceSummary {
 
 export interface FolderSummary {
   canonicalCreatorId?: number | null;
+  canonicalCreatorName?: string | null;
+  creatorAliases?: string[];
   id: number;
   slug: string;
   name: string;
@@ -1332,9 +1340,15 @@ export interface RebuildThumbnailsResult {
   lastScan: ScanRunSummary | null;
 }
 
+export interface GalleryStatistics {
+  creators: number;
+  works: number;
+  photos: number;
+}
+
 export interface AppStatus {
   /** Canonical visible creators/works and photos in their selected local copies. */
-  galleryStatistics?: { creators: number; works: number; photos: number };
+  galleryStatistics?: GalleryStatistics;
   folders: number;
   indexedImages: number;
   indexedPosts: number;

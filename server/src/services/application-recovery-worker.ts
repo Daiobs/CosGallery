@@ -1,16 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawnSync } from 'node:child_process';
 import { DatabaseSync, backup } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { ApplicationRecoveryConfig, RecoveryPoint, RecoveryReason, RecoveryPointError, readRecoveryPoints } from './application-recovery-core.js';
 import { diskSpaceGuard, estimateSqliteTotalBytesSync, InsufficientDiskSpaceError } from './disk-space-guard.js';
 import { LocalIngestPasswordStore } from './local-ingest-password-store.js';
+import { hardenPrivateDirectory } from '../utils/private-fs-acl.js';
 import { getCurrentProcessIdentity, isLockOwnerAlive, type LockOwnerDescriptor, type ProcessIdentity } from '../utils/process-identity.js';
-
-const RECOVERY_PERMISSIONS_TIMEOUT_MS = 30_000;
-const RECOVERY_PERMISSIONS_MAX_BUFFER_BYTES = 1024 * 1024;
 
 const fail = (code: string, message: string): never => { throw new RecoveryPointError(code, message); };
 const contained = (parent: string, child: string) => { const relative = path.relative(parent, child); return !relative || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative)); };
@@ -33,32 +30,11 @@ export function validateRecoveryRoot(config: ApplicationRecoveryConfig): string 
 }
 function secureDirectory(root: string) {
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-  if (process.platform === 'win32') {
-    const identity = spawnSync('whoami.exe', ['/user', '/fo', 'csv', '/nh'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: RECOVERY_PERMISSIONS_TIMEOUT_MS,
-      maxBuffer: RECOVERY_PERMISSIONS_MAX_BUFFER_BYTES,
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
-    const sid = !identity.error && identity.status === 0 ? identity.stdout?.match(/S-1-5-[0-9-]+/)?.[0] : undefined;
-    if (!sid) return fail('RECOVERY_PERMISSIONS', '无法确认恢复点访问权限。');
-    // Replace rather than append ACLs: pre-existing explicit Everyone grants must not survive.
-    const literal = root.replace(/'/g, "''");
-    const script = `$ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; $acl=New-Object System.Security.AccessControl.DirectorySecurity; $acl.SetAccessRuleProtection($true,$false); $sid=New-Object System.Security.Principal.SecurityIdentifier('${sid}'); $acl.SetOwner($sid); $rule=New-Object System.Security.AccessControl.FileSystemAccessRule($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'); $acl.AddAccessRule($rule); [System.IO.Directory]::SetAccessControl('${literal}',$acl)`;
-    const result = spawnSync(
-      'powershell.exe',
-      ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
-      {
-        windowsHide: true,
-        encoding: 'utf8',
-        timeout: RECOVERY_PERMISSIONS_TIMEOUT_MS,
-        maxBuffer: RECOVERY_PERMISSIONS_MAX_BUFFER_BYTES,
-        stdio: ['ignore', 'pipe', 'pipe']
-      }
-    );
-    if (result.error || result.status !== 0) return fail('RECOVERY_PERMISSIONS', '无法限制恢复点访问权限，未复制配置或密钥。');
-  } else fs.chmodSync(root, 0o700);
+  try {
+    hardenPrivateDirectory(root);
+  } catch {
+    return fail('RECOVERY_PERMISSIONS', '无法限制恢复点访问权限，未复制配置或密钥。');
+  }
 }
 function shaFile(filename: string): string {
   const hash = crypto.createHash('sha256');

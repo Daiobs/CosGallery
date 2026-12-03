@@ -37,6 +37,7 @@ export function searchFolders(folders: FolderSummary[], query: string): FolderSu
     return [];
   }
 
+  const normalizedQueryIdentity = normalizeIdentityText(query);
   const queryTokens = normalizedQuery.split(' ').filter(Boolean);
 
   return folders
@@ -45,13 +46,77 @@ export function searchFolders(folders: FolderSummary[], query: string): FolderSu
       const slug = normalizeText(folder.slug);
       const breadcrumb = normalizeText(folder.breadcrumb ?? '');
       const folderPath = normalizeText(folder.folderPath);
-      const haystack = `${name} ${slug} ${breadcrumb} ${folderPath}`.trim();
+      const canonicalName = normalizeText(folder.canonicalCreatorName ?? '');
+      const canonicalNameIdentity = normalizeIdentityText(folder.canonicalCreatorName ?? '');
+      const aliases = (folder.creatorAliases ?? []).map(normalizeText).filter(Boolean);
+      const aliasIdentities = (folder.creatorAliases ?? []).map(normalizeIdentityText).filter(Boolean);
+      const haystack = `${name} ${slug} ${breadcrumb} ${folderPath} ${canonicalName} ${aliases.join(' ')}`.trim();
 
-      if (!queryTokens.every((token) => haystack.includes(token))) {
+      const allTokensMatch = queryTokens.every((token) => {
+        if (haystack.includes(token)) {
+          return true;
+        }
+
+        const tokenIdentity = normalizeIdentityText(token);
+        if (tokenIdentity.length === 0) {
+          return false;
+        }
+
+        return (
+          (canonicalNameIdentity.length > 0 && canonicalNameIdentity.includes(tokenIdentity)) ||
+          aliasIdentities.some((aliasIdentity) => aliasIdentity.includes(tokenIdentity))
+        );
+      });
+
+      if (!allTokensMatch) {
         return null;
       }
 
       let score = 0;
+
+      if (canonicalName.length > 0) {
+        if (
+          canonicalName === normalizedQuery ||
+          (normalizedQueryIdentity.length > 0 && canonicalNameIdentity === normalizedQueryIdentity)
+        ) {
+          score += 125;
+        } else if (
+          canonicalName.startsWith(normalizedQuery) ||
+          (normalizedQueryIdentity.length > 0 && canonicalNameIdentity.startsWith(normalizedQueryIdentity))
+        ) {
+          score += 68;
+        } else if (
+          canonicalName.includes(normalizedQuery) ||
+          (normalizedQueryIdentity.length > 0 && canonicalNameIdentity.includes(normalizedQueryIdentity))
+        ) {
+          score += 44;
+        }
+      }
+
+      if (aliases.length > 0 || aliasIdentities.length > 0) {
+        let bestAliasScore = 0;
+        for (const alias of aliases) {
+          if (alias === normalizedQuery) {
+            bestAliasScore = Math.max(bestAliasScore, 82);
+          } else if (alias.startsWith(normalizedQuery)) {
+            bestAliasScore = Math.max(bestAliasScore, 44);
+          } else if (alias.includes(normalizedQuery)) {
+            bestAliasScore = Math.max(bestAliasScore, 28);
+          }
+        }
+        if (normalizedQueryIdentity.length > 0) {
+          for (const aliasIdentity of aliasIdentities) {
+            if (aliasIdentity === normalizedQueryIdentity) {
+              bestAliasScore = Math.max(bestAliasScore, 82);
+            } else if (aliasIdentity.startsWith(normalizedQueryIdentity)) {
+              bestAliasScore = Math.max(bestAliasScore, 44);
+            } else if (aliasIdentity.includes(normalizedQueryIdentity)) {
+              bestAliasScore = Math.max(bestAliasScore, 28);
+            }
+          }
+        }
+        score += bestAliasScore;
+      }
 
       if (name === normalizedQuery) {
         score += 90;
@@ -78,6 +143,32 @@ export function searchFolders(folders: FolderSummary[], query: string): FolderSu
       }
 
       for (const token of queryTokens) {
+        const tokenIdentity = normalizeIdentityText(token);
+
+        if (
+          canonicalName.startsWith(token) ||
+          (tokenIdentity.length > 0 && canonicalNameIdentity.startsWith(tokenIdentity))
+        ) {
+          score += 12;
+        } else if (
+          canonicalName.includes(token) ||
+          (tokenIdentity.length > 0 && canonicalNameIdentity.includes(tokenIdentity))
+        ) {
+          score += 6;
+        }
+
+        if (
+          aliases.some((alias) => alias.startsWith(token)) ||
+          (tokenIdentity.length > 0 && aliasIdentities.some((aliasIdentity) => aliasIdentity.startsWith(tokenIdentity)))
+        ) {
+          score += 8;
+        } else if (
+          aliases.some((alias) => alias.includes(token)) ||
+          (tokenIdentity.length > 0 && aliasIdentities.some((aliasIdentity) => aliasIdentity.includes(tokenIdentity)))
+        ) {
+          score += 4;
+        }
+
         if (name.startsWith(token)) {
           score += 10;
         } else if (name.includes(token)) {
@@ -117,6 +208,56 @@ export function searchFolders(folders: FolderSummary[], query: string): FolderSu
       return left.folder.name.localeCompare(right.folder.name, undefined, { sensitivity: 'base' });
     })
     .map((entry) => entry.folder);
+}
+
+export function findMatchedFolderAlias(
+  folder: FolderSummary,
+  query: string,
+  excludedNames: ReadonlyArray<string | null | undefined> = []
+): string | null {
+  const aliases = folder.creatorAliases ?? [];
+  if (aliases.length === 0) {
+    return null;
+  }
+
+  const normalizedQuery = normalizeText(query);
+  if (normalizedQuery.length === 0) {
+    return null;
+  }
+
+  const queryTokens = normalizedQuery.split(' ').filter(Boolean);
+  const excludedSet = new Set(
+    excludedNames
+      .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+      .map((value) => normalizeText(value))
+  );
+
+  for (const rawAlias of aliases) {
+    const trimmedAlias = rawAlias.trim();
+    if (trimmedAlias.length === 0) {
+      continue;
+    }
+
+    const normalizedAlias = normalizeText(trimmedAlias);
+    if (excludedSet.has(normalizedAlias)) {
+      continue;
+    }
+
+    const aliasIdentity = normalizeIdentityText(trimmedAlias);
+    const matched = queryTokens.some((token) => {
+      if (normalizedAlias.includes(token)) {
+        return true;
+      }
+      const tokenIdentity = normalizeIdentityText(token);
+      return tokenIdentity.length > 0 && aliasIdentity.includes(tokenIdentity);
+    });
+
+    if (matched) {
+      return trimmedAlias;
+    }
+  }
+
+  return null;
 }
 
 function getExploreItemScore(
@@ -167,6 +308,10 @@ function normalizeLogarithmicValue(value: number, cap: number): number {
 
 function normalizeText(value: string): string {
   return value.trim().toLocaleLowerCase().replace(/\s+/g, ' ');
+}
+
+function normalizeIdentityText(value: string): string {
+  return value.normalize('NFKC').toLocaleLowerCase().replace(/[\s_\-@·・.]+/gu, '');
 }
 
 function getItemJitter(id: number): number {

@@ -5,6 +5,10 @@ import { createPinia, setActivePinia } from 'pinia';
 import { i18n } from '../locales';
 import VideoMediaPlayer from './VideoMediaPlayer.vue';
 
+if (!customElements.get('media-player')) {
+  customElements.define('media-player', class extends HTMLElement {});
+}
+
 describe('VideoMediaPlayer', () => {
   beforeEach(() => {
     setActivePinia(createPinia());

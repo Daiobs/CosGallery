@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 
-import { databaseManager } from '../db/database.js';
+import { databaseManager, runInWriteTransaction } from '../db/database.js';
+import { RequestInputError } from '../utils/request-input-error.js';
 import {directShareMetadata,currentBaiduDeliverySql} from './archive-baidu-delivery.js';
 import { preserveDownloadStagedAt, recordDownloadStagedAt } from './archive-download-activity.js';
 import { acquisitionHeldSql, fulfillmentValidSql, sourceNeedsAcquisitionSql } from './archive-local-fulfillment-service.js';
@@ -202,6 +203,10 @@ function mapTask(row: TaskRow): ArchiveDownloadTask {
 export class ArchiveDownloadTaskService {
   constructor(private readonly database: DatabaseSync = databaseManager.connection) {}
 
+  private withImmediateWrite<T>(savepointName: string, action: () => T): T {
+    return runInWriteTransaction(this.database, savepointName, action);
+  }
+
   getLatestTargetRoot(): string | null {
     const row = this.database.prepare(
       `SELECT target_root
@@ -247,8 +252,7 @@ export class ArchiveDownloadTaskService {
     let skippedWithoutDelivery = 0;
     const timestamp = nowIso();
 
-    this.database.exec('BEGIN IMMEDIATE');
-    try {
+    this.withImmediateWrite('plan_missing_download_tasks', () => {
       reconciledLocal = this.reconcileAlreadyLocalTasks(provider, creatorIds, timestamp);
       removedOutOfScope = this.removeOutOfScopeTasks(provider, creatorIds);
       const candidates = this.database.prepare(
@@ -317,11 +321,7 @@ export class ArchiveDownloadTaskService {
         if (Number(result.changes ?? 0) > 0) created += 1;
         else existing += 1;
       }
-      this.database.exec('COMMIT');
-    } catch (error) {
-      this.database.exec('ROLLBACK');
-      throw error;
-    }
+    });
 
     return {
       created,
@@ -339,8 +339,7 @@ export class ArchiveDownloadTaskService {
     if (![taskId, creatorId].every(value => Number.isSafeInteger(value) && value > 0)) {
       throw new RequestInputError('审核恢复需要精确的下载任务和博主身份。');
     }
-    this.database.exec('BEGIN IMMEDIATE');
-    try {
+    return this.withImmediateWrite('reconcile_reviewed_local_task', () => {
       const task = this.database.prepare(
         `SELECT tasks.source_work_id, tasks.status
          FROM archive_catalog_download_tasks tasks
@@ -372,7 +371,6 @@ export class ArchiveDownloadTaskService {
       ).get(task.source_work_id, creatorId);
       if (!local) throw new RequestInputError('审核恢复的来源尚未关联到可用的精确本地作品，或存在人工决定需保留。');
       if (task.status === 'ingested') {
-        this.database.exec('COMMIT');
         return 0;
       }
       // A real staged timestamp is saved before the status transition. Existing
@@ -384,12 +382,8 @@ export class ArchiveDownloadTaskService {
          WHERE id=? AND source_work_id=? AND status IN ('pending','failed','staged','downloaded')`
       ).run(nowIso(), nowIso(), taskId, task.source_work_id);
       if (Number(result.changes) !== 1) throw new RequestInputError('审核恢复的任务状态已变化，未完成精确对账。');
-      this.database.exec('COMMIT');
       return 1;
-    } catch (error) {
-      this.database.exec('ROLLBACK');
-      throw error;
-    }
+    });
   }
 
   private reconcileAlreadyLocalTasks(
@@ -400,8 +394,7 @@ export class ArchiveDownloadTaskService {
     const creatorFilter = creatorIds === null
       ? ''
       : `AND works.creator_id IN (${creatorIds.map(() => '?').join(', ')})`;
-    this.database.exec('SAVEPOINT reconcile_download_activity');
-    try {
+    return this.withImmediateWrite('reconcile_download_activity', () => {
       preserveDownloadStagedAt(this.database, { provider, creatorIds });
       const result = this.database.prepare(
       `UPDATE archive_catalog_download_tasks
@@ -424,12 +417,8 @@ export class ArchiveDownloadTaskService {
               ${creatorFilter}
           )`
     ).run(timestamp, timestamp, provider, ...(creatorIds ?? []));
-      this.database.exec('RELEASE reconcile_download_activity');
       return Number(result.changes ?? 0);
-    } catch (error) {
-      this.database.exec('ROLLBACK TO reconcile_download_activity; RELEASE reconcile_download_activity');
-      throw error;
-    }
+    });
   }
 
   private removeOutOfScopeTasks(provider: string, creatorIds: number[] | null = null): number {
@@ -518,36 +507,39 @@ export class ArchiveDownloadTaskService {
   claim(options: { workerId: string; limit?: number; seedTaskId?: number }): ArchiveDownloadTask[] {
     const workerId = options.workerId.trim().slice(0, 120);
     if (!workerId) throw new RequestInputError('下载工作端标识不能为空。');
+    if (
+      options.seedTaskId !== undefined
+      && (!Number.isSafeInteger(options.seedTaskId) || options.seedTaskId <= 0)
+    ) {
+      throw new RequestInputError('指定暂存任务 ID 无效，不能扩大领取范围。');
+    }
     const limit = Math.min(500, Math.max(1, options.limit ?? 1));
     const timestamp = nowIso();
-    const ids: number[] = [];
 
-    if (options.seedTaskId !== undefined) {
-      if (!Number.isSafeInteger(options.seedTaskId) || options.seedTaskId <= 0) throw new RequestInputError('指定暂存任务 ID 无效，不能扩大领取范围。');
-      const target = this.database.prepare(`SELECT works.creator_id, tasks.provider,
-          ${acquisitionHeldSql('source_works')} AS acquisition_held,
-          creators.is_active AS creator_active, source_works.is_active AS source_active, collections.is_active AS collection_active,
-          EXISTS (SELECT 1 FROM archive_catalog_deliveries deliveries WHERE deliveries.collection_id=collections.id
-            AND deliveries.provider=tasks.provider AND ${currentBaiduDeliverySql('deliveries','tasks.target_filename')}) AS delivery_ready
-        FROM archive_catalog_download_tasks tasks
-        JOIN archive_catalog_source_works source_works ON source_works.id=tasks.source_work_id
-        JOIN archive_catalog_works works ON works.id=source_works.work_id
-        JOIN archive_catalog_creators creators ON creators.id=works.creator_id
-        JOIN archive_catalog_collections collections ON collections.id=source_works.collection_id
-        WHERE tasks.id=?`).get(options.seedTaskId) as {creator_id:number;provider:string;creator_active:number;source_active:number;collection_active:number;delivery_ready:number;acquisition_held:number}|undefined;
-      if (!target) throw new RequestInputError('指定暂存任务不存在。');
-      if(target.acquisition_held) throw new RequestInputError('指定任务已有本地接受决定或待复核，不能再次领取。');
-      if (!target.creator_active || !target.source_active || !target.collection_active || !target.delivery_ready) {
-        throw new RequestInputError('指定暂存任务的博主已停用或来源目录不可用，请先核验 Stage 1。');
+    return this.withImmediateWrite('claim_download_tasks', () => {
+      if (options.seedTaskId !== undefined) {
+        const target = this.database.prepare(`SELECT works.creator_id, tasks.provider,
+            ${acquisitionHeldSql('source_works')} AS acquisition_held,
+            creators.is_active AS creator_active, source_works.is_active AS source_active, collections.is_active AS collection_active,
+            EXISTS (SELECT 1 FROM archive_catalog_deliveries deliveries WHERE deliveries.collection_id=collections.id
+              AND deliveries.provider=tasks.provider AND ${currentBaiduDeliverySql('deliveries','tasks.target_filename')}) AS delivery_ready
+          FROM archive_catalog_download_tasks tasks
+          JOIN archive_catalog_source_works source_works ON source_works.id=tasks.source_work_id
+          JOIN archive_catalog_works works ON works.id=source_works.work_id
+          JOIN archive_catalog_creators creators ON creators.id=works.creator_id
+          JOIN archive_catalog_collections collections ON collections.id=source_works.collection_id
+          WHERE tasks.id=?`).get(options.seedTaskId) as {creator_id:number;provider:string;creator_active:number;source_active:number;collection_active:number;delivery_ready:number;acquisition_held:number}|undefined;
+        if (!target) throw new RequestInputError('指定暂存任务不存在。');
+        if (target.acquisition_held) throw new RequestInputError('指定任务已有本地接受决定或待复核，不能再次领取。');
+        if (!target.creator_active || !target.source_active || !target.collection_active || !target.delivery_ready) {
+          throw new RequestInputError('指定暂存任务的博主已停用或来源目录不可用，请先核验 Stage 1。');
+        }
+        this.reconcileAlreadyLocalTasks(target.provider, [target.creator_id], timestamp);
+      } else {
+        this.reconcileAlreadyLocalTasks('baidu', null, timestamp);
       }
-      this.reconcileAlreadyLocalTasks(target.provider,[target.creator_id]);
-    } else {
-      this.reconcileAlreadyLocalTasks('baidu');
-    }
 
-    this.database.exec('BEGIN IMMEDIATE');
-    try {
-      const seed = options.seedTaskId
+      const seed = options.seedTaskId !== undefined
         ? this.database.prepare(
           `SELECT tasks.id, works.creator_id, source_works.collection_id, tasks.provider,
                   tasks.status, tasks.claimed_by
@@ -589,7 +581,6 @@ export class ArchiveDownloadTaskService {
         } | undefined;
 
       if (!seed) {
-        this.database.exec('COMMIT');
         return [];
       }
       if (!['pending', 'failed', 'claimed'].includes(seed.status)) {
@@ -614,7 +605,7 @@ export class ArchiveDownloadTaskService {
              AND ${currentBaiduDeliverySql('d','tasks.target_filename')})
            AND (
              tasks.status IN ('pending', 'failed')
-             OR (tasks.status = 'claimed' AND tasks.claimed_by = ?)
+             OR (tasks.status = 'claimed' AND (tasks.claimed_by = ? OR tasks.claimed_by IS NULL))
            )
          ORDER BY source_works.source_order, tasks.id
          LIMIT ?`
@@ -623,11 +614,12 @@ export class ArchiveDownloadTaskService {
         status: ArchiveDownloadTaskStatus;
         claimed_by: string | null;
       }>;
+      const ids: number[] = [];
       const update = this.database.prepare(
         `UPDATE archive_catalog_download_tasks
          SET status = 'claimed', claimed_by = ?, claimed_at = ?, updated_at = ?,
              attempt_count = attempt_count + 1, last_error = NULL
-         WHERE id = ? AND status IN ('pending', 'failed')`
+         WHERE id = ? AND (status IN ('pending', 'failed') OR (status = 'claimed' AND claimed_by IS NULL))`
       );
       for (const row of rows) {
         if (row.status === 'claimed' && row.claimed_by === workerId) {
@@ -637,13 +629,9 @@ export class ArchiveDownloadTaskService {
         const result = update.run(workerId, timestamp, timestamp, row.id);
         if (Number(result.changes ?? 0) > 0) ids.push(row.id);
       }
-      this.database.exec('COMMIT');
-    } catch (error) {
-      this.database.exec('ROLLBACK');
-      throw error;
-    }
 
-    return ids.map((id) => this.get(id)).filter((task): task is ArchiveDownloadTask => task !== null);
+      return ids.map((id) => this.get(id)).filter((task): task is ArchiveDownloadTask => task !== null);
+    });
   }
 
   update(id: number, patch: {
@@ -652,44 +640,74 @@ export class ArchiveDownloadTaskService {
     error?: string | null;
     workerId?: string;
   }): ArchiveDownloadTask | null {
-    const current = this.get(id);
-    if (!current) return null;
-    if(current.acquisitionState !== 'required' && ['pending','claimed','downloading'].includes(patch.status) && patch.status!==current.status) throw new RequestInputError('本地接受决定阻止重新获取；需明确复核，历史回执仍可正常提交。');
-    if (patch.status !== current.status && !ALLOWED_TRANSITIONS[current.status].has(patch.status)) {
-      throw new RequestInputError(`下载任务不能从 ${current.status} 变更为 ${patch.status}。`);
-    }
-    if (current.claimedBy && patch.workerId && current.claimedBy !== patch.workerId) {
-      throw new RequestInputError('下载任务已由其他工作端领取。');
-    }
-    const timestamp = nowIso();
-    const startedAt = patch.status === 'downloading' && !current.startedAt ? timestamp : current.startedAt;
-    const completedAt = ['downloaded', 'ingested'].includes(patch.status) ? timestamp : null;
-    this.database.exec('SAVEPOINT update_download_activity');
-    try {
+    const normalizedWorkerId = patch.workerId?.trim().slice(0, 120) || null;
+    return this.withImmediateWrite('update_download_activity', () => {
+      const current = this.get(id);
+      if (!current) return null;
+      if (
+        current.acquisitionState !== 'required'
+        && ['pending', 'claimed', 'downloading'].includes(patch.status)
+        && patch.status !== current.status
+      ) {
+        throw new RequestInputError('本地接受决定阻止重新获取；需明确复核，历史回执仍可正常提交。');
+      }
+      if (patch.status !== current.status && !ALLOWED_TRANSITIONS[current.status].has(patch.status)) {
+        throw new RequestInputError(`下载任务不能从 ${current.status} 变更为 ${patch.status}。`);
+      }
+      if (current.claimedBy && normalizedWorkerId && current.claimedBy !== normalizedWorkerId) {
+        throw new RequestInputError('下载任务已由其他工作端领取。');
+      }
+      const timestamp = nowIso();
+      const startedAt = patch.status === 'downloading' && !current.startedAt ? timestamp : current.startedAt;
+      const completedAt = ['downloaded', 'ingested'].includes(patch.status) ? timestamp : null;
+      const clearsLease =
+        patch.status === 'pending'
+        || patch.status === 'failed'
+        || patch.status === 'cancelled'
+        || patch.status === 'downloaded'
+        || patch.status === 'ingested';
+      const nextClaimedBy = clearsLease
+        ? null
+        : patch.status === 'claimed'
+          ? (normalizedWorkerId ?? current.claimedBy)
+          : patch.status === 'downloading'
+            ? (current.claimedBy ?? normalizedWorkerId)
+            : current.claimedBy;
+      const nextClaimedAt = clearsLease
+        ? null
+        : patch.status === 'claimed'
+          ? (current.status === 'claimed' ? (current.claimedAt ?? timestamp) : timestamp)
+          : patch.status === 'downloading'
+            ? (current.claimedAt ?? (nextClaimedBy ? timestamp : null))
+            : current.claimedAt;
+
       preserveDownloadStagedAt(this.database, { taskId: id });
-      this.database.prepare(
-      `UPDATE archive_catalog_download_tasks
-       SET status = ?, download_id = COALESCE(?, download_id), last_error = ?,
-           started_at = ?, completed_at = ?, updated_at = ?
-       WHERE id = ?`
-    ).run(
-      patch.status,
-      patch.downloadId ?? null,
-      patch.error?.trim().slice(0, 1000) || null,
-      startedAt,
-      completedAt,
-      timestamp,
-      id
-    );
+      const result = this.database.prepare(
+        `UPDATE archive_catalog_download_tasks
+         SET status = ?, download_id = COALESCE(?, download_id), last_error = ?,
+             claimed_by = ?, claimed_at = ?,
+             started_at = ?, completed_at = ?, updated_at = ?
+         WHERE id = ? AND status = ?`
+      ).run(
+        patch.status,
+        patch.downloadId ?? null,
+        patch.error?.trim().slice(0, 1000) || null,
+        nextClaimedBy,
+        nextClaimedAt,
+        startedAt,
+        completedAt,
+        timestamp,
+        id,
+        current.status
+      );
+      if (Number(result.changes ?? 0) !== 1) {
+        throw new RequestInputError('下载任务状态已变化，请刷新后重试。');
+      }
       if (patch.status === 'staged' && current.status !== 'staged') {
         recordDownloadStagedAt(this.database, id, timestamp);
       }
-      this.database.exec('RELEASE update_download_activity');
-    } catch (error) {
-      this.database.exec('ROLLBACK TO update_download_activity; RELEASE update_download_activity');
-      throw error;
-    }
-    return this.get(id);
+      return this.get(id);
+    });
   }
 
   get(id: number): ArchiveDownloadTask | null {
@@ -763,4 +781,3 @@ export class ArchiveDownloadTaskService {
               )`;
   }
 }
-import { RequestInputError } from '../utils/request-input-error.js';

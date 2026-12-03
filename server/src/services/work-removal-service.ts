@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { appConfig } from '../config/env.js';
 import { databaseManager } from '../db/database.js';
+import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { maintenanceOperationLock } from './maintenance-operation-lock.js';
 import { runWithAdmissionBarrier } from './local-admission-lock.js';
 import {
@@ -815,6 +816,7 @@ export class WorkRemovalService {
         operationId,
       );
       db.exec('COMMIT');
+      invalidateGalleryStatisticsCache();
     } catch (error) {
       db.exec('ROLLBACK');
       throw error;

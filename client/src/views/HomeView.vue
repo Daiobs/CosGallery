@@ -52,7 +52,11 @@
               >
                 <span class="story-rail__ring">
                   <span class="story-rail__ring-inner">
-                    <span class="story-rail__avatar story-rail__cover" aria-hidden="true">
+                    <span
+                      class="story-rail__avatar story-rail__cover"
+                      :class="{ 'story-rail__cover--loading': !mode.coverUrl && showModeCoverPlaceholder }"
+                      aria-hidden="true"
+                    >
                       <img v-if="mode.coverUrl && !failedModeCovers.has(mode.coverUrl)" :src="mode.coverUrl" alt="" loading="lazy" @error="failedModeCovers.add(mode.coverUrl)" />
                       <span v-else :class="mode.icon" class="story-rail__fallback" />
                       <span v-if="selectedFeedMode === mode.id && feedStore.loading" class="story-rail__loading" />
@@ -150,7 +154,7 @@
           <FeedList
             :items="feedStore.items"
             context="home"
-            :show-skeleton="!feedStore.initialized && feedStore.loading"
+            :show-skeleton="showFeedSkeleton"
             @open-folder-story="openFeedFolderStory"
           />
         </div>
@@ -236,6 +240,13 @@ import { useLikesStore } from '../stores/likes';
 import { useFoldersStore } from '../stores/folders';
 import type { FeedMode } from '../types/api';
 import { formatFolderTitle } from '../utils/folder-titles';
+import {
+  clearCachedModeCovers,
+  readCachedModeCovers,
+  readRememberedHomeFeedMode,
+  writeCachedModeCovers,
+  writeRememberedHomeFeedMode
+} from '../utils/home-feed-cache';
 import { buildLikedCountByFolder, selectHomeRecommendations } from '../utils/home-recommendations';
 import { getInitialScanStats, getScanActionLine, getScanPhaseLabel, getScanSummary } from '../utils/scan-progress';
 
@@ -261,7 +272,10 @@ const initialFeedReady = ref(false);
 let homeActive = true;
 const explicitMode = ref<FeedMode | null>(null);
 const failedModeCovers = ref(new Set<string>());
+const cachedModeCovers = ref<Array<string | null>>(readCachedModeCovers());
 const firstFeedSettled = ref(false);
+let awaitingInitialStatus = false;
+let speculativeMode: FeedMode | null = null;
 let homeGeneration = 0;
 const pendingHomeWaits = new Set<() => void>();
 const homeAccessKey = () => JSON.stringify([authStore.role, authStore.authenticated, authStore.accessMode, authStore.capabilities]);
@@ -280,16 +294,18 @@ function waitForFeedSettlement() {
   });
 }
 
-async function loadHomeFeed(load: () => Promise<void>) {
+async function loadHomeFeed(load: () => Promise<void>, options: { allowPendingStatus?: boolean } = {}) {
   cancelHomeWork();
   const generation = homeGeneration, access = homeAccessKey(), feedGeneration = feedStore.generation;
   const current = () => homeActive && generation === homeGeneration && access === homeAccessKey()
     && feedGeneration === feedStore.generation
-    && authStore.accessGranted && Boolean(appStore.stats) && !appStore.isLibraryUnavailable;
+    && authStore.accessGranted
+    && (options.allowPendingStatus || Boolean(appStore.stats))
+    && !appStore.isLibraryUnavailable;
   await load();
   if (!current()) return;
   await waitForFeedSettlement();
-  if (current()) firstFeedSettled.value = true;
+  if (current() && Boolean(appStore.stats)) firstFeedSettled.value = true;
 }
 function formatDisplayFolderTitle(folder: (typeof recommendedFolders.value)[number]) {
   return formatFolderTitle(folder, appStore.nestedFolderTitleFormat);
@@ -303,10 +319,33 @@ function formatCount(value: number) {
 }
 
 const selectedFeedMode = computed(() => explicitMode.value ?? feedStore.mode);
-const modeThumbnailUrls = computed(() => [...new Set([
+const liveModeThumbnailUrls = computed(() => [...new Set([
   ...foldersStore.items.map(folder => folder.avatarUrl),
   ...feedStore.items.map(item => item.thumbnailUrl)
 ].filter((url): url is string => Boolean(url)))]);
+const isModeCoversLoading = computed(
+  () =>
+    !appStore.isLibraryUnavailable &&
+    !appStore.error &&
+    (foldersStore.loadingList || feedStore.loading || !appStore.stats || !initialFeedReady.value)
+);
+const modeThumbnailUrls = computed<Array<string | null>>(() => {
+  if (liveModeThumbnailUrls.value.length > 0) {
+    return liveModeThumbnailUrls.value;
+  }
+
+  if (!appStore.isLibraryUnavailable && isModeCoversLoading.value && cachedModeCovers.value.length > 0) {
+    return cachedModeCovers.value;
+  }
+
+  return [];
+});
+const showModeCoverPlaceholder = computed(
+  () =>
+    isModeCoversLoading.value &&
+    liveModeThumbnailUrls.value.length === 0 &&
+    cachedModeCovers.value.every((url) => !url)
+);
 const feedModes = computed<Array<{ id: FeedMode; label: string; description: string; icon: string; coverUrl: string | null }>>(() => [
   {
     id: 'recent',
@@ -343,6 +382,16 @@ const showHomeSetupNotice = computed(
     feedStore.initialized &&
     feedStore.items.length === 0 &&
     !hasIndexedFolders.value
+);
+const showFeedSkeleton = computed(
+  () =>
+    !feedStore.initialized &&
+    !appStore.isLibraryUnavailable &&
+    !appStore.error &&
+    !feedStore.error &&
+    !showInitialScanState.value &&
+    !showHomeSetupNotice.value &&
+    (feedStore.loading || !appStore.stats || !initialFeedReady.value)
 );
 const homeSetupNoticeEyebrow = computed(() => (ignoredRootMediaCount.value > 0 ? 'Gallery Root' : 'Get Started'));
 const homeSetupNoticeEyebrowClass = computed(() => (ignoredRootMediaCount.value > 0 ? 'text-[#9f6a00]' : 'text-accent-strong'));
@@ -427,10 +476,11 @@ async function warmScanStatus() {
 
 async function selectMode(mode: FeedMode) {
   explicitMode.value = mode;
+  writeRememberedHomeFeedMode(mode);
   // User intent wins over a late saved preference, but storage/access status is
-  // still required before any request is made.
+  // still required before any request is made on a cold start.
   if (!initialFeedReady.value) return;
-  await loadHomeFeed(() => feedStore.setMode(mode));
+  await loadHomeFeed(() => feedStore.setMode(mode), { allowPendingStatus: awaitingInitialStatus });
 }
 
 async function openFeedFolderStory(slug: string) {
@@ -525,19 +575,125 @@ onMounted(async () => {
   }
 
   if (!appStore.stats) {
-    await appStore.ensureStatus();
+    const rememberedMode = readRememberedHomeFeedMode();
+    awaitingInitialStatus = true;
+    const statusPromise = appStore.ensureStatus();
+
+    if (rememberedMode && !appStore.isLibraryUnavailable && authStore.accessGranted) {
+      speculativeMode = rememberedMode;
+      if (explicitMode.value || !feedStore.initialized) {
+        feedStore.initializeMode(explicitMode.value ?? rememberedMode);
+      }
+      initialFeedReady.value = true;
+      void loadHomeFeed(() => feedStore.loadInitial(), { allowPendingStatus: true });
+    }
+
+    await statusPromise;
+    awaitingInitialStatus = false;
+
+    if (!homeActive) {
+      speculativeMode = null;
+      return;
+    }
+
+    if (appStore.isLibraryUnavailable || !appStore.stats || !authStore.accessGranted) {
+      if (appStore.isLibraryUnavailable) {
+        cachedModeCovers.value = [];
+        clearCachedModeCovers();
+      }
+      if (speculativeMode !== null) {
+        speculativeMode = null;
+        cancelHomeWork();
+        feedStore.resetForRebuild();
+        initialFeedReady.value = false;
+        firstFeedSettled.value = false;
+      }
+      return;
+    }
+
+    if (speculativeMode !== null) {
+      const startedMode = speculativeMode;
+      speculativeMode = null;
+      if (!explicitMode.value) {
+        writeRememberedHomeFeedMode(appStore.defaultHomeFeedMode);
+        if (appStore.defaultHomeFeedMode !== startedMode) {
+          feedStore.resetForRebuild();
+          feedStore.initializeMode(appStore.defaultHomeFeedMode);
+          await loadHomeFeed(() => feedStore.loadInitial());
+        } else {
+          await waitForFeedSettlement();
+          if (homeActive && appStore.stats && !appStore.isLibraryUnavailable && authStore.accessGranted) {
+            firstFeedSettled.value = true;
+          }
+        }
+      } else {
+        writeRememberedHomeFeedMode(explicitMode.value);
+        await waitForFeedSettlement();
+        if (homeActive && appStore.stats && !appStore.isLibraryUnavailable && authStore.accessGranted) {
+          firstFeedSettled.value = true;
+        }
+      }
+      return;
+    }
+
+    writeRememberedHomeFeedMode(explicitMode.value ?? appStore.defaultHomeFeedMode);
+    await initializeHomeFeed();
+    return;
   }
 
+  if (appStore.isLibraryUnavailable) {
+    cachedModeCovers.value = [];
+    clearCachedModeCovers();
+    return;
+  }
+
+  writeRememberedHomeFeedMode(explicitMode.value ?? appStore.defaultHomeFeedMode);
   await initializeHomeFeed();
 });
 
+watch(
+  liveModeThumbnailUrls,
+  (urls) => {
+    if (urls.length === 0 || appStore.isLibraryUnavailable) {
+      return;
+    }
+    const resolved = urls.slice(0, 3);
+    cachedModeCovers.value = resolved;
+    writeCachedModeCovers(resolved);
+  },
+  { immediate: true }
+);
+
+watch(
+  () => appStore.isLibraryUnavailable,
+  (unavailable) => {
+    if (unavailable) {
+      cachedModeCovers.value = [];
+      clearCachedModeCovers();
+    }
+  }
+);
+
 watch(() => appStore.stats, async (stats) => {
   if (!stats) {
+    speculativeMode = null;
     cancelHomeWork();
     firstFeedSettled.value = false;
     initialFeedReady.value = false;
     explicitMode.value = null;
+    cachedModeCovers.value = readCachedModeCovers();
     return;
+  }
+  if (awaitingInitialStatus) {
+    return;
+  }
+  if (appStore.isLibraryUnavailable) {
+    cachedModeCovers.value = [];
+    clearCachedModeCovers();
+    return;
+  }
+  if (!explicitMode.value) {
+    writeRememberedHomeFeedMode(appStore.defaultHomeFeedMode);
   }
   await initializeHomeFeed();
 });

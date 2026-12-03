@@ -16,6 +16,7 @@ import {
   type SupportedLocale
 } from '../locales';
 import { ACCENT_COLORS, type AccentColor, type AppStatus, type FeedMode, type FolderImageOrder, type ReelsFeedMode, type ScanProgress } from '../types/api';
+import { clearCachedGalleryStatistics, clearCachedModeCovers } from '../utils/home-feed-cache';
 import { useAuthStore } from './auth';
 
 interface AppState {
@@ -414,6 +415,8 @@ export const useAppStore = defineStore('app', {
       this.loadingStats = false;
       this.error = null;
       this.imageModalBackgroundPath = null;
+      clearCachedGalleryStatistics();
+      clearCachedModeCovers();
     },
 
     shouldUseAdminScanProgress() {

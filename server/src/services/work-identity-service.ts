@@ -2,6 +2,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { assertPathNotRemoved, assertWorkNotRemoved } from './work-removal-guards.js';
+import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 
 export type LocalIdentityInput = {
   creatorId: number; rootPath: string; creatorFolderName: string; absolutePath: string;
@@ -22,6 +23,7 @@ export class WorkIdentityService {
     try {
       const result = action();
       this.database.exec(ownWriteTransaction ? 'COMMIT' : 'RELEASE local_identity');
+      invalidateGalleryStatisticsCache();
       return result;
     } catch (error) {
       this.database.exec(ownWriteTransaction ? 'ROLLBACK' : 'ROLLBACK TO local_identity; RELEASE local_identity');
@@ -105,6 +107,7 @@ export class WorkIdentityService {
     this.database.prepare('UPDATE archive_catalog_local_works SET post_id=? WHERE id=?').run(postId,localWorkId);
     const count = this.database.prepare('SELECT COUNT(*) n FROM archive_catalog_local_works WHERE work_id=?').get(local.work_id) as {n:number};
     if (count.n === 1) this.database.prepare('UPDATE archive_catalog_works SET primary_local_work_id=? WHERE id=? AND primary_local_work_id IS NULL').run(localWorkId,local.work_id);
+    invalidateGalleryStatisticsCache();
   }
 
   choosePrimary(localWorkId: number, reason: string): void {
@@ -116,6 +119,7 @@ export class WorkIdentityService {
     if (previous.primary_local_work_id === localWorkId) return;
     this.decision(randomUUID(),'primary_copy',local.work_id,localWorkId,null,reason,{previousLocalId:previous.primary_local_work_id,localWorkId});
     this.database.prepare('UPDATE archive_catalog_works SET primary_local_work_id=? WHERE id=?').run(localWorkId,local.work_id);
+    invalidateGalleryStatisticsCache();
   }
 
   excludeSource(localWorkId: number, sourceWorkId: number, reason: string, key: string): number {
@@ -126,6 +130,7 @@ export class WorkIdentityService {
     if (source.work_id === local.work_id) throw new Error('Exclusion conflicts with existing identity; revoke or correct the mapping first');
     const decisionId=this.decision(key,'different_work',local.work_id,localWorkId,sourceWorkId,reason,{localWorkId,sourceWorkId,reason});
     this.database.prepare("UPDATE archive_catalog_local_works SET identity_policy='local_only' WHERE id=? AND identity_policy='auto'").run(localWorkId);
+    invalidateGalleryStatisticsCache();
     return decisionId;
   }
 
@@ -141,6 +146,7 @@ export class WorkIdentityService {
     if (existing && existing.work_id !== input.workId) throw new Error('Existing explicit source mapping conflicts');
     this.database.prepare('INSERT INTO archive_catalog_source_bindings(collection_id,source_work_id,work_id,decision_id) VALUES(?,?,?,?) ON CONFLICT(collection_id,source_work_id) DO UPDATE SET decision_id=excluded.decision_id').run(input.collectionId,input.sourceWorkId,input.workId,decisionId);
     this.database.prepare("UPDATE archive_catalog_works SET title_policy='manual' WHERE id=?").run(input.workId);
+    invalidateGalleryStatisticsCache();
     return decisionId;
   }
 
@@ -174,6 +180,7 @@ export class WorkIdentityService {
         this.database.prepare("UPDATE archive_catalog_local_fulfillments SET state='revoked',revoked_at=CURRENT_TIMESTAMP,revoked_reason=? WHERE local_work_id=? AND state='active'").run(reason,decision.local_work_id);
       }
       this.database.exec('RELEASE revoke_identity');
+      invalidateGalleryStatisticsCache();
     } catch(error) { this.database.exec('ROLLBACK TO revoke_identity; RELEASE revoke_identity'); throw error; }
   }
 }

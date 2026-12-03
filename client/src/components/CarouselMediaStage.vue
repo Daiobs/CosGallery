@@ -4,7 +4,7 @@
     :style="{ aspectRatio, touchAction: 'pan-y pinch-zoom' }"
     role="group"
     aria-roledescription="carousel"
-    :aria-label="t('post.carousel.label', { count: items.length })"
+    :aria-label="t('post.carousel.label', { count: effectiveCount })"
     tabindex="0"
     @keydown.left="handleKeyLeft"
     @keydown.right="handleKeyRight"
@@ -59,7 +59,7 @@
       <span class="i-fluent-chevron-left-20-filled h-5 w-5" aria-hidden="true" />
     </button>
     <button
-      v-if="activeIndex < items.length - 1"
+      v-if="activeIndex < effectiveCount - 1"
       class="absolute right-3 top-1/2 z-2 inline-flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full border-0 bg-black/55 text-white shadow-lg cursor-pointer"
       type="button"
       :aria-label="t('post.carousel.nextItem')"
@@ -70,22 +70,34 @@
     </button>
 
     <div
+      v-if="pendingIndex !== null"
+      class="absolute inset-0 z-3 flex items-center justify-center bg-black/35 pointer-events-none"
+      role="status"
+      aria-live="polite"
+      data-swipe-ignore="true"
+      data-test="carousel-loading-more"
+    >
+      <span class="h-7 w-7 rounded-full border-2 border-white/85 border-r-transparent animate-spin" aria-hidden="true" />
+      <span class="sr-only">{{ t('common.loading') }}</span>
+    </div>
+
+    <div
       class="absolute right-3 top-3 z-2 rounded-full bg-black/60 px-2.5 py-1 text-xs font-semibold text-white"
       aria-live="polite"
       data-swipe-ignore="true"
     >
-      {{ t('post.carousel.position', { current: activeIndex + 1, count: items.length }) }}
+      {{ t('post.carousel.position', { current: activeIndex + 1, count: effectiveCount }) }}
     </div>
     <div
-      v-if="items.length <= 10"
+      v-if="effectiveCount <= 10"
       class="absolute inset-x-0 bottom-3 z-2 flex justify-center gap-1.5 pointer-events-none"
       aria-hidden="true"
     >
       <span
-        v-for="(_, index) in items"
-        :key="index"
+        v-for="dotIndex in effectiveCount"
+        :key="dotIndex"
         class="h-1.5 w-1.5 rounded-full shadow"
-        :class="index === activeIndex ? 'bg-white' : 'bg-white/45'"
+        :class="dotIndex - 1 === activeIndex ? 'bg-white' : 'bg-white/45'"
       />
     </div>
   </div>
@@ -103,6 +115,8 @@ import VideoMediaPlayer from './VideoMediaPlayer.vue';
 const props = withDefaults(
   defineProps<{
     items: PostMediaItem[];
+    totalCount?: number;
+    loadingMore?: boolean;
     modelValue?: number;
     preferPreview?: boolean;
     followActiveAspectRatio?: boolean;
@@ -113,6 +127,8 @@ const props = withDefaults(
     nativeVideoPlayback?: boolean;
   }>(),
   {
+    totalCount: undefined,
+    loadingMore: false,
     modelValue: 0,
     preferPreview: false,
     followActiveAspectRatio: false,
@@ -126,6 +142,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   'update:modelValue': [index: number];
+  'request-more': [];
 }>();
 
 const { t } = useI18n();
@@ -133,10 +150,13 @@ const appStore = useAppStore();
 const pointerId = ref<number | null>(null);
 const pointerStartX = ref(0);
 const pointerStartY = ref(0);
+const pendingIndex = ref<number | null>(null);
 let swiping = false;
 let suppressPointerClick = false;
 let pointerTarget: HTMLElement | null = null;
 
+const effectiveCount = computed(() => Math.max(props.totalCount ?? props.items.length, props.items.length));
+const hasTruncatedItems = computed(() => props.items.length < effectiveCount.value);
 const activeIndex = computed(() => Math.min(Math.max(props.modelValue, 0), Math.max(props.items.length - 1, 0)));
 // Work viewers follow the selected media; feed/share callers retain their stable first-item frame.
 const frameItem = computed(() => props.followActiveAspectRatio
@@ -157,7 +177,19 @@ function isGestureIgnored(target: EventTarget | null): boolean {
 }
 
 function setIndex(index: number) {
-  const nextIndex = Math.min(Math.max(index, 0), Math.max(props.items.length - 1, 0));
+  const maxIndex = Math.max(effectiveCount.value - 1, 0);
+  const nextIndex = Math.min(Math.max(index, 0), maxIndex);
+
+  if (hasTruncatedItems.value && (nextIndex >= 1 || nextIndex >= props.items.length - 1)) {
+    emit('request-more');
+  }
+
+  if (nextIndex >= props.items.length) {
+    pendingIndex.value = nextIndex;
+    return;
+  }
+
+  pendingIndex.value = null;
   if (nextIndex !== activeIndex.value) emit('update:modelValue', nextIndex);
 }
 
@@ -254,8 +286,34 @@ function handleClick(event: MouseEvent) {
 }
 
 watch(
+  () => props.items.length,
+  (length) => {
+    if (pendingIndex.value !== null && pendingIndex.value < length) {
+      const target = pendingIndex.value;
+      pendingIndex.value = null;
+      emit('update:modelValue', target);
+    }
+  }
+);
+
+watch(
+  () => props.loadingMore,
+  (loading, previous) => {
+    if (previous && !loading && pendingIndex.value !== null && pendingIndex.value >= props.items.length) {
+      pendingIndex.value = null;
+    }
+  }
+);
+
+watch(
   () => props.items.map((item) => item.imageId).join(','),
   () => {
+    if (pendingIndex.value !== null && pendingIndex.value < props.items.length) {
+      const target = pendingIndex.value;
+      pendingIndex.value = null;
+      emit('update:modelValue', target);
+      return;
+    }
     if (activeIndex.value >= props.items.length) emit('update:modelValue', 0);
   }
 );

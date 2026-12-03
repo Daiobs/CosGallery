@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 
 import { databaseManager } from '../db/database.js';
+import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import type { PostType, TakenAtSource } from '../types/models.js';
 import { normalizePath } from '../utils/path-utils.js';
 
@@ -908,6 +909,7 @@ export function reconcileCreatorWorkPostTopology(
     }
     const result = applyPlan(database, plan);
     database.exec(savepointName ? `RELEASE SAVEPOINT ${savepointName}` : 'COMMIT');
+    invalidateGalleryStatisticsCache();
     return result;
   } catch (error) {
     try {

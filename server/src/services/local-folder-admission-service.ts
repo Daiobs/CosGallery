@@ -7,6 +7,7 @@ import { assertPathInsideLocalIngestRoot, isSameOrNestedPath } from '../utils/lo
 import { isSupportedVideoFile } from '../utils/image-utils.js';
 import { LocalIngestDestinationService } from './local-ingest-destination-service.js';
 import { WorkIdentityService } from './work-identity-service.js';
+import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { assertPathNotRemoved, assertWorkNotRemoved } from './work-removal-guards.js';
 import { SourceEvidenceService } from './source-evidence-service.js';
 import { runAdmissionExclusive } from './local-admission-lock.js';
@@ -540,6 +541,7 @@ export class LocalFolderAdmissionService {
         }
       }
       this.db.exec(own?'COMMIT':'RELEASE admission_case');
+      invalidateGalleryStatisticsCache();
     }catch(error){this.db.exec(own?'ROLLBACK':'ROLLBACK TO admission_case; RELEASE admission_case');throw error;}
   }
 

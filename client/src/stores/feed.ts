@@ -1,9 +1,20 @@
 import { defineStore } from 'pinia';
 
-import { fetchFeed } from '../api/gallery';
-import type { FeedItem, FeedMode } from '../types/api';
+import { fetchFeed, fetchPostMedia } from '../api/gallery';
+import type { FeedItem, FeedMode, PostMediaItem } from '../types/api';
 import { updateCaptionInItems } from '../utils/caption';
 import { useAuthStore } from './auth';
+
+const inFlightPostMedia = new WeakMap<object, Map<number, { generation: number; promise: Promise<PostMediaItem[]> }>>();
+
+function getPostMediaMap(store: object): Map<number, { generation: number; promise: Promise<PostMediaItem[]> }> {
+  let map = inFlightPostMedia.get(store);
+  if (!map) {
+    map = new Map();
+    inFlightPostMedia.set(store, map);
+  }
+  return map;
+}
 
 interface FeedState {
   mode: FeedMode;
@@ -86,6 +97,7 @@ export const useFeedStore = defineStore('feed', {
 
     resetForRebuild() {
       this.generation += 1;
+      getPostMediaMap(this).clear();
       this.loadedMode = null;
       this.items = [];
       this.page = 1;
@@ -94,6 +106,45 @@ export const useFeedStore = defineStore('feed', {
       this.error = null;
       this.initialized = false;
       this.reloadRequested = false;
+    },
+
+    async hydratePostMedia(postId: number): Promise<PostMediaItem[]> {
+      const existing = this.items.find((item) => item.id === postId);
+      if (
+        existing?.mediaItems &&
+        typeof existing.itemCount === 'number' &&
+        existing.mediaItems.length >= existing.itemCount
+      ) {
+        return existing.mediaItems;
+      }
+
+      const requests = getPostMediaMap(this);
+      const pending = requests.get(postId);
+      if (pending && pending.generation === this.generation) {
+        return pending.promise;
+      }
+
+      const requestGeneration = this.generation;
+      const promise = fetchPostMedia(postId)
+        .then((payload) => {
+          if (requestGeneration === this.generation) {
+            const target = this.items.find((item) => item.id === postId);
+            if (target) {
+              target.mediaItems = payload.mediaItems;
+              target.itemCount = payload.itemCount;
+            }
+          }
+          return payload.mediaItems;
+        })
+        .finally(() => {
+          const current = requests.get(postId);
+          if (current?.promise === promise) {
+            requests.delete(postId);
+          }
+        });
+
+      requests.set(postId, { generation: requestGeneration, promise });
+      return promise;
     },
 
     async loadInitial(force = false) {

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { enableAutoUnmount } from '@vue/test-utils';
 import InfiniteLoader from '../components/InfiniteLoader.vue';
 import CreatorFolderActions from '../components/CreatorFolderActions.vue';
+import { i18n } from '../locales';
 import { useCreatorReadingStore } from '../stores/creator-reading';
 
 import { fetchCanonicalCreatorWorks } from '../api/gallery';
@@ -223,5 +224,30 @@ describe('CanonicalCreatorView', () => {
     expect(window.scrollTo).not.toHaveBeenCalled();
     expect(fetchWorks).toHaveBeenCalledTimes(1);
     expect(useCreatorReadingStore().pages['166']?.creator.localFolders?.[1]?.name).toBe('Updated directory');
+  });
+
+  it('replaces the floating 4-grid icon with a localized left-aligned all-works divider header', async () => {
+    const router = galleryTestRouter();
+    await router.push('/library/166');
+    i18n.global.locale.value = 'zh';
+    const wrapper = mount(CanonicalCreatorView, { props: { creatorId: '166' }, global: { plugins: [router] } });
+    await flushPromises();
+
+    expect(wrapper.find('.i-fluent-grid-24-regular').exists()).toBe(false);
+    expect(wrapper.find('[aria-label="全部图册"]').exists()).toBe(false);
+
+    const header = wrapper.get('[data-test="creator-works-header"]');
+    expect(header.classes()).toContain('border-b');
+    expect(header.classes()).toContain('border-border');
+    expect(header.classes()).toContain('justify-start');
+    expect(header.get('h2').text()).toBe('全部作品 · 25');
+
+    i18n.global.locale.value = 'en';
+    await flushPromises();
+    expect(header.get('h2').text()).toBe('All works · 25');
+
+    i18n.global.locale.value = 'es';
+    await flushPromises();
+    expect(header.get('h2').text()).toBe('Todas las obras · 25');
   });
 });

@@ -1450,6 +1450,9 @@
       "error": "No se pudo eliminar esta carpeta de la app."
     }
   },
+  "library": {
+    "creatorAllWorksCount": "Todas las obras · {count}"
+  },
   "trashPage": {
     "eyebrow": "Papelera",
     "title": "Obras y archivos multimedia en la papelera",
@@ -1492,10 +1495,12 @@
   },
   "explore": {
     "back": "Volver a Explorar",
-    "searchPlaceholder": "Buscar",
+    "searchPlaceholder": "Buscar creadores, alias, títulos de obras o archivos",
     "clearSearch": "Borrar búsqueda",
-    "recentTitle": "Reciente",
+    "recentTitle": "Búsquedas recientes",
     "clearAll": "Borrar todo",
+    "recentListAria": "Búsquedas recientes",
+    "removeRecentItem": "Eliminar búsqueda reciente: {query}",
     "tabsAria": "Pestañas de resultados de búsqueda",
     "tabs": {
       "media": "Fotos y videos",
@@ -1506,14 +1511,15 @@
       "load": "No se pudo cargar Explorar"
     },
     "emptySearchTitle": "No hay fotos ni videos que coincidan",
-    "emptySearchDescription": "Prueba con otro nombre de archivo o palabra clave de carpeta.",
+    "emptySearchDescription": "Prueba con otro nombre de creador, alias, título de obra, nombre de archivo o palabra clave de carpeta.",
     "loadingFolders": "Cargando carpetas de la biblioteca...",
     "noFoldersFound": "No se encontraron carpetas de la biblioteca que coincidan.",
     "emptyTitle": "Todavía no hay nada para explorar",
     "emptyDescription": "Todavía no hay archivos multimedia para mostrar en la biblioteca.",
     "folderPostsOne": "{count} elemento multimedia",
     "folderPostsOther": "{count} elementos multimedia",
-    "searchLabel": "Buscar medios o carpetas de la biblioteca"
+    "folderAliasContext": "alias: {alias}",
+    "searchLabel": "Buscar creadores, alias, títulos de obras, medios o carpetas de la biblioteca"
   },
   "mediaRemoval": {
     "legacyTitle": "Otras galerías en la papelera",

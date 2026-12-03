@@ -59,11 +59,14 @@
       v-if="isCarousel"
       v-model="carouselIndex"
       class="rounded-[0.5rem] border border-border"
-      :items="item.mediaItems!"
+      :items="displayedMediaItems"
+      :total-count="carouselTotalCount"
+      :loading-more="hydratingMedia"
       :prefer-preview="isHomeContext"
       :retry-while="appStore.isScanning"
       loading="lazy"
       :muted="appStore.videoMuted"
+      @request-more="requestMoreCarouselMedia"
     />
 
     <RouterLink v-else-if="!isHomeContext" custom :to="imageRoute" v-slot="{ href, navigate }">
@@ -124,6 +127,7 @@
       @keydown="handleHomeVideoSurfaceKeydown"
     >
       <media-player
+        v-if="vidstackReady"
         ref="homePlayerElement"
         class="feed-card__player"
         :src.prop="homeVideoSource"
@@ -195,6 +199,14 @@
           </template>
         </VideoProgressFooter>
       </media-player>
+      <ResilientImage
+        v-else
+        :src="item.thumbnailUrl"
+        :alt="item.filename"
+        loading="lazy"
+        :retry-while="appStore.isScanning"
+        class="h-full w-full object-cover"
+      />
       <div
         v-if="showHomeVideoPausedIndicator"
         class="feed-card__pause-indicator"
@@ -429,7 +441,6 @@
 
 <script setup lang="ts">
 import { folderReadingRoute } from '../utils/work-gallery';
-import 'vidstack/bundle';
 
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -445,12 +456,13 @@ import { useFeedStore } from '../stores/feed';
 import { useFoldersStore } from '../stores/folders';
 import { useLikesStore } from '../stores/likes';
 import { useMomentsStore } from '../stores/moments';
-import type { FeedItem } from '../types/api';
+import type { FeedItem, PostMediaItem } from '../types/api';
 import { resolveDisplayCaption } from '../utils/caption';
 import { formatFolderTitle } from '../utils/folder-titles';
 import { formatMediaDuration, formatVideoTimestamp } from '../utils/media';
 import { resolveFeedAspectRatio } from '../utils/media-layout';
 import { getOriginalMediaDownloadUrl, getOriginalMediaUrl } from '../utils/original-media';
+import { ensureVidstackLoaded, isVidstackRegistered } from '../utils/vidstack-loader';
 import Avatar from './Avatar.vue';
 import CarouselMediaStage from './CarouselMediaStage.vue';
 import CollectionBookmark from './CollectionBookmark.vue';
@@ -512,6 +524,10 @@ const homeVideoCurrentTimeMs = ref(0);
 const lastHomeImageTapAt = ref(0);
 const heartBurstEl = ref<HTMLElement | null>(null);
 const carouselIndex = ref(0);
+const localHydratedMediaItems = ref<PostMediaItem[] | null>(null);
+const hydratingMedia = ref(false);
+const vidstackReady = ref(isVidstackRegistered());
+let isCardMounted = true;
 
 let homeImageTapResetTimer: ReturnType<typeof setTimeout> | null = null;
 let homeVideoObserver: IntersectionObserver | null = null;
@@ -531,7 +547,16 @@ const imageRoute = computed(() => ({
   query: route.query
 }));
 const isHomeContext = computed(() => props.context === 'home');
-const isCarousel = computed(() => props.item.postType === 'carousel' && (props.item.mediaItems?.length ?? 0) > 1);
+const displayedMediaItems = computed<PostMediaItem[]>(() => {
+  const propItems = props.item.mediaItems ?? [];
+  const localItems = localHydratedMediaItems.value ?? [];
+  return localItems.length > propItems.length ? localItems : propItems;
+});
+const carouselTotalCount = computed(() => Math.max(props.item.itemCount ?? 0, displayedMediaItems.value.length));
+const isCarousel = computed(() => props.item.postType === 'carousel' && carouselTotalCount.value > 1);
+const shouldLoadHomeVidstack = computed(
+  () => isHomeContext.value && !isCarousel.value && props.item.mediaType === 'video'
+);
 const showHomeStoryAvatar = computed(() => isHomeContext.value && props.hasAvatarStory);
 const shouldOpenPostInModal = computed(() => props.context !== 'home');
 const displayFolderTitle = computed(() => formatFolderTitle(props.item, appStore.nestedFolderTitleFormat));
@@ -554,7 +579,7 @@ const mediaAspectRatio = computed(() => resolveFeedAspectRatio(props.item.width,
 const homeVideoAspectRatio = computed(() => loadedHomeVideoAspectRatio.value ?? mediaAspectRatio.value);
 const homeImageSrc = computed(() => (props.item.isAnimated ? props.item.previewUrl : props.item.thumbnailUrl));
 const activeMediaImageId = computed(() =>
-  isCarousel.value ? props.item.mediaItems?.[carouselIndex.value]?.imageId ?? props.item.id : props.item.id
+  isCarousel.value ? displayedMediaItems.value[carouselIndex.value]?.imageId ?? props.item.id : props.item.id
 );
 const originalMediaUrl = computed(() => getOriginalMediaUrl(activeMediaImageId.value));
 const downloadOriginalMediaUrl = computed(() => getOriginalMediaDownloadUrl(activeMediaImageId.value));
@@ -1030,6 +1055,51 @@ async function confirmDelete() {
   }
 }
 
+async function requestMoreCarouselMedia() {
+  if (hydratingMedia.value || displayedMediaItems.value.length >= carouselTotalCount.value) {
+    return;
+  }
+
+  const targetPostId = props.item.id;
+  hydratingMedia.value = true;
+  try {
+    const items = await feedStore.hydratePostMedia(targetPostId);
+    if (isCardMounted && props.item.id === targetPostId && items.length > 0) {
+      localHydratedMediaItems.value = items;
+    }
+  } catch {
+    // Keep the card responsive so CarouselMediaStage clears pendingIndex and allows retry.
+  } finally {
+    if (isCardMounted && props.item.id === targetPostId) {
+      hydratingMedia.value = false;
+    }
+  }
+}
+
+watch(
+  shouldLoadHomeVidstack,
+  async (needsVidstack) => {
+    if (!needsVidstack || vidstackReady.value) {
+      return;
+    }
+
+    try {
+      await ensureVidstackLoaded();
+      if (!isCardMounted) {
+        return;
+      }
+      vidstackReady.value = true;
+      await nextTick();
+      if (isCardMounted) {
+        void syncHomeVideoPlayback();
+      }
+    } catch {
+      // Keep poster fallback rendered if async player chunk fails to load.
+    }
+  },
+  { immediate: true }
+);
+
 watch(
   () => homeVideoTarget.value,
   () => {
@@ -1045,6 +1115,9 @@ watch(
     isHomeVideoPaused.value = false;
     homeVideoDurationMs.value = props.item.durationMs ?? 0;
     homeVideoCurrentTimeMs.value = 0;
+    carouselIndex.value = 0;
+    localHydratedMediaItems.value = null;
+    hydratingMedia.value = false;
   }
 );
 
@@ -1107,6 +1180,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  isCardMounted = false;
   clearHomeImageTapResetTimer();
   stopHomeVideoObserver();
   isHomeVideoPaused.value = false;

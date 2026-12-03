@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { appConfig } from '../config/env.js';
 import { databaseManager } from '../db/database.js';
+import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { safeJoin } from '../utils/path-utils.js';
 import { maintenanceOperationLock } from './maintenance-operation-lock.js';
 import { runWithAdmissionBarrier } from './local-admission-lock.js';
@@ -168,6 +169,7 @@ export class MediaTrashService {
     try {
       const result = action();
       this.db.exec('COMMIT');
+      invalidateGalleryStatisticsCache();
       return result;
     } catch (error) {
       this.db.exec('ROLLBACK');

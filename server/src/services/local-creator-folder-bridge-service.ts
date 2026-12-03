@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 
 export function normalizedAbsoluteCreatorPath(value: string, root?: string): string | null {
   if (!value || /^[a-z]:(?![\\/])/iu.test(value)) return null;
@@ -50,6 +51,7 @@ export class LocalCreatorFolderBridgeService {
         }
       }
       this.database.exec('RELEASE creator_folder_backfill');
+      invalidateGalleryStatisticsCache();
     } catch (error) {
       this.database.exec('ROLLBACK TO creator_folder_backfill; RELEASE creator_folder_backfill');
       throw error;

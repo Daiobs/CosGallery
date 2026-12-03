@@ -1450,6 +1450,9 @@
       "error": "无法删除此应用文件夹。"
     }
   },
+  "library": {
+    "creatorAllWorksCount": "全部作品 · {count}"
+  },
   "trashPage": {
     "eyebrow": "回收站",
     "title": "已回收的作品与媒体",
@@ -1492,10 +1495,12 @@
   },
   "explore": {
     "back": "返回探索",
-    "searchPlaceholder": "搜索",
+    "searchPlaceholder": "搜索博主、别名、作品标题或文件名",
     "clearSearch": "清除搜索",
-    "recentTitle": "最近",
+    "recentTitle": "最近搜索",
     "clearAll": "清除全部",
+    "recentListAria": "最近搜索记录",
+    "removeRecentItem": "删除最近搜索：{query}",
     "tabsAria": "搜索结果标签页",
     "tabs": {
       "media": "照片和视频",
@@ -1506,14 +1511,15 @@
       "load": "无法加载探索页"
     },
     "emptySearchTitle": "没有匹配的照片或视频",
-    "emptySearchDescription": "请尝试其他文件名或文件夹关键词。",
+    "emptySearchDescription": "请尝试其他博主名、别名、作品标题、文件名或目录关键词。",
     "loadingFolders": "正在加载图库目录…",
     "noFoldersFound": "未找到匹配的图库目录。",
     "emptyTitle": "暂时没有可探索内容",
     "emptyDescription": "图库暂时没有可展示的媒体内容。",
     "folderPostsOne": "{count} 项媒体",
     "folderPostsOther": "{count} 项媒体",
-    "searchLabel": "搜索媒体或图库目录"
+    "folderAliasContext": "别名：{alias}",
+    "searchLabel": "搜索博主、别名、作品标题、媒体或图库目录"
   },
   "mediaRemoval": {
     "legacyTitle": "其他图集回收记录",

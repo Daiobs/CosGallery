@@ -16,7 +16,7 @@
 <p>
   <a href="docs/quick-start.md"><img src="https://img.shields.io/badge/%E5%BF%AB%E9%80%9F%E5%BC%80%E5%A7%8B-7C3AED?style=for-the-badge" alt="快速开始"></a>
   <a href="docs/index.md"><img src="https://img.shields.io/badge/%E4%BD%BF%E7%94%A8%E6%96%87%E6%A1%A3-4B4263?style=for-the-badge" alt="使用文档"></a>
-  <a href="https://github.com/Brilliant666/CosGallery/issues"><img src="https://img.shields.io/badge/%E9%97%AE%E9%A2%98%E5%8F%8D%E9%A6%88-4B4263?style=for-the-badge" alt="问题反馈"></a>
+  <a href="https://github.com/Daiobs/CosGallery/issues"><img src="https://img.shields.io/badge/%E9%97%AE%E9%A2%98%E5%8F%8D%E9%A6%88-4B4263?style=for-the-badge" alt="问题反馈"></a>
 </p>
 
 <p><a href="#界面预览">界面预览</a> · <a href="#核心能力">核心能力</a> · <a href="#本机运行">本机运行</a> · <a href="#文档导航">文档导航</a></p>
@@ -84,7 +84,7 @@
 
 [Costuan 操作指南](docs/local-ingest-closed-loop.md) · [来源资料与对应](docs/source-evidence-local-admission.md)
 
-配套的 [CostuanArchiveManager](https://github.com/Brilliant666/Script/tree/main/CostuanArchiveManager) 是独立扩展，负责来源与暂存协作，不随图库自动安装或重载。
+配套的 [CostuanArchiveManager](https://github.com/Daiobs/Script/tree/main/CostuanArchiveManager) 是独立扩展，负责来源与暂存协作，不随图库自动安装或重载。
 
 </details>
 
@@ -97,7 +97,7 @@
 下面是首次安装的 PowerShell 示例：
 
 ```powershell
-git clone https://github.com/Brilliant666/CosGallery.git
+git clone https://github.com/Daiobs/CosGallery.git
 cd CosGallery
 pnpm install --frozen-lockfile
 Copy-Item .env.example .env

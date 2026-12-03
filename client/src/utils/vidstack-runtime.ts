@@ -1,0 +1,18 @@
+import 'vidstack/player/styles/base.css';
+import 'vidstack/player/styles/default/sliders.css';
+import 'vidstack/player';
+
+import {
+  MediaFullscreenButtonElement,
+  MediaMuteButtonElement,
+  MediaPlayButtonElement,
+  MediaPosterElement,
+  MediaTimeSliderElement,
+  defineCustomElement
+} from 'vidstack/elements';
+
+defineCustomElement(MediaPosterElement);
+defineCustomElement(MediaPlayButtonElement);
+defineCustomElement(MediaMuteButtonElement);
+defineCustomElement(MediaFullscreenButtonElement);
+defineCustomElement(MediaTimeSliderElement);

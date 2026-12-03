@@ -1,9 +1,11 @@
-import { databaseManager, withImmediateTransaction } from './database.js';
+import { databaseManager, runInWriteTransaction, withImmediateTransaction } from './database.js';
 import { createUnchangedReadCache } from './unchanged-read-cache.js';
+import { invalidateGalleryStatisticsCache } from '../services/gallery-statistics-cache.js';
 import { effectivePostSortSql } from './work-sort-sql.js';
 import { getReelOriginalVersion } from '../utils/reel-source-version.js';
 import { derivativeVersion, derivativeSourceVersion } from '../utils/derivative-version.js';
 import { SHARE_SESSION_SECRET_SETTING_KEY } from '../constants/app-setting-keys.js';
+import { normalizeCreatorIdentity } from '../utils/creator-identity.js';
 import { normalizePath, safeJoin } from '../utils/path-utils.js';
 import { resolveUniqueSlug, slugifyFolderName } from '../utils/slug.js';
 import { RequestInputError } from '../utils/request-input-error.js';
@@ -51,6 +53,7 @@ import type { DatabaseSync } from 'node:sqlite';
 export interface FeedReadOptions {
   // Candidate selection may defer media, but API results must be batch-hydrated before returning.
   hydrateMedia?: boolean;
+  mediaPreviewLimit?: number;
 }
 
 const database = new Proxy({} as DatabaseSync, {
@@ -528,6 +531,76 @@ interface MediaSearchSql {
   rankParams: string[];
 }
 
+interface SqlPredicate {
+  sql: string;
+  params: string[];
+}
+
+const COS_GALLERY_WORK_SEARCH_FIELD_SQL = [
+  POST_SOURCE_PATH_SEARCH_SQL,
+  POST_CAPTION_SEARCH_SQL,
+  FOLDER_NAME_SEARCH_SQL
+] as const;
+
+const UNIQUE_ACTIVE_MATCHED_FOLDER_OWNER_SQL = `
+  local_folder.gallery_folder_id = posts.folder_id
+  AND local_folder.is_active = 1
+  AND local_folder.match_status = 'matched'
+  AND local_folder.creator_id IS NOT NULL
+  AND NOT EXISTS (
+    SELECT 1
+    FROM archive_catalog_local_creator_folders AS competing_folder
+    WHERE competing_folder.gallery_folder_id = posts.folder_id
+      AND competing_folder.is_active = 1
+      AND competing_folder.match_status = 'matched'
+      AND competing_folder.creator_id IS NOT NULL
+      AND competing_folder.creator_id <> local_folder.creator_id
+  )
+`;
+
+const POST_LINKED_ACTIVE_WORK_FROM_WHERE_SQL = `
+  FROM archive_catalog_local_works AS copy
+  INNER JOIN archive_catalog_works AS work ON work.id = copy.work_id
+  INNER JOIN archive_catalog_local_creator_folders AS local_folder
+    ON local_folder.id = copy.local_creator_folder_id
+  WHERE copy.is_active = 1
+    AND ${UNIQUE_ACTIVE_MATCHED_FOLDER_OWNER_SQL}
+    AND local_folder.creator_id = work.creator_id
+    AND NOT EXISTS (
+      SELECT 1
+      FROM work_removals AS removed
+      WHERE removed.work_id = work.id
+    )
+    AND (
+      copy.post_id = posts.id
+      OR (
+        copy.post_id IS NULL
+        AND copy.match_status = 'matched'
+        AND posts.source_path = rtrim(replace(local_folder.relative_path, char(92), '/'), '/') || '/' || ltrim(replace(copy.relative_path, char(92), '/'), '/')
+        AND NOT EXISTS (
+          SELECT 1
+          FROM archive_catalog_local_works AS competing_copy
+          INNER JOIN archive_catalog_local_creator_folders AS competing_owner
+            ON competing_owner.id = competing_copy.local_creator_folder_id
+          WHERE competing_copy.is_active = 1
+            AND competing_copy.work_id IS NOT NULL
+            AND competing_copy.work_id <> work.id
+            AND competing_owner.is_active = 1
+            AND competing_owner.match_status = 'matched'
+            AND competing_owner.gallery_folder_id = posts.folder_id
+            AND (
+              competing_copy.post_id = posts.id
+              OR (
+                competing_copy.post_id IS NULL
+                AND competing_copy.match_status = 'matched'
+                AND posts.source_path = rtrim(replace(competing_owner.relative_path, char(92), '/'), '/') || '/' || ltrim(replace(competing_copy.relative_path, char(92), '/'), '/')
+              )
+            )
+        )
+      )
+    )
+`;
+
 function nowIso(): string {
   return new Date().toISOString();
 }
@@ -570,6 +643,163 @@ export function resolveImageId(id: number): number {
   return id;
 }
 
+function toLikePattern(value: string, mode: 'prefix' | 'contains'): string {
+  const escaped = escapeLikePattern(value);
+  return mode === 'prefix' ? `${escaped}%` : `%${escaped}%`;
+}
+
+function buildCanonicalCreatorNamePredicate(term: string, mode: 'exact' | 'prefix' | 'contains'): SqlPredicate {
+  const identityTerm = normalizeCreatorIdentity(term);
+  const comparisons: string[] = [];
+  const params: string[] = [];
+
+  if (mode === 'exact') {
+    comparisons.push('LOWER(creator.canonical_name) = ?');
+    params.push(term);
+    if (identityTerm.length > 0) {
+      comparisons.push('creator.normalized_name = ?');
+      params.push(identityTerm);
+    }
+  } else {
+    comparisons.push("LOWER(creator.canonical_name) LIKE ? ESCAPE '\\'");
+    params.push(toLikePattern(term, mode));
+    if (identityTerm.length > 0) {
+      comparisons.push("creator.normalized_name LIKE ? ESCAPE '\\'");
+      params.push(toLikePattern(identityTerm, mode));
+    }
+  }
+
+  return {
+    sql: `EXISTS (
+      SELECT 1
+      FROM archive_catalog_local_creator_folders AS local_folder
+      INNER JOIN archive_catalog_creators AS creator ON creator.id = local_folder.creator_id
+      WHERE ${UNIQUE_ACTIVE_MATCHED_FOLDER_OWNER_SQL}
+        AND (${comparisons.join(' OR ')})
+    )`,
+    params
+  };
+}
+
+function buildCanonicalCreatorAliasPredicate(term: string, mode: 'exact' | 'prefix' | 'contains'): SqlPredicate {
+  const identityTerm = normalizeCreatorIdentity(term);
+  const comparisons: string[] = [];
+  const params: string[] = [];
+
+  if (mode === 'exact') {
+    comparisons.push('LOWER(alias_row.alias) = ?');
+    params.push(term);
+    if (identityTerm.length > 0) {
+      comparisons.push('alias_row.normalized_alias = ?');
+      params.push(identityTerm);
+    }
+  } else {
+    comparisons.push("LOWER(alias_row.alias) LIKE ? ESCAPE '\\'");
+    params.push(toLikePattern(term, mode));
+    if (identityTerm.length > 0) {
+      comparisons.push("alias_row.normalized_alias LIKE ? ESCAPE '\\'");
+      params.push(toLikePattern(identityTerm, mode));
+    }
+  }
+
+  return {
+    sql: `EXISTS (
+      SELECT 1
+      FROM archive_catalog_local_creator_folders AS local_folder
+      INNER JOIN archive_catalog_creators AS creator ON creator.id = local_folder.creator_id
+      INNER JOIN archive_catalog_creator_aliases AS alias_row ON alias_row.creator_id = creator.id
+      WHERE ${UNIQUE_ACTIVE_MATCHED_FOLDER_OWNER_SQL}
+        AND (${comparisons.join(' OR ')})
+    )`,
+    params
+  };
+}
+
+function buildWorkDisplayTitlePredicate(term: string, mode: 'exact' | 'prefix' | 'contains'): SqlPredicate {
+  const condition = mode === 'exact'
+    ? "LOWER(COALESCE(work.display_title, '')) = ?"
+    : "LOWER(COALESCE(work.display_title, '')) LIKE ? ESCAPE '\\'";
+  const param = mode === 'exact' ? term : toLikePattern(term, mode);
+
+  return {
+    sql: `EXISTS (
+      SELECT 1
+      ${POST_LINKED_ACTIVE_WORK_FROM_WHERE_SQL}
+        AND ${condition}
+    )`,
+    params: [param]
+  };
+}
+
+function buildCanonicalSearchTokenPredicates(token: string): SqlPredicate[] {
+  return [
+    buildCanonicalCreatorNamePredicate(token, 'contains'),
+    buildCanonicalCreatorAliasPredicate(token, 'contains'),
+    buildWorkDisplayTitlePredicate(token, 'contains')
+  ];
+}
+
+function appendTieredRankPredicate(
+  rankSqlParts: string[],
+  rankParams: string[],
+  exact: SqlPredicate,
+  prefix: SqlPredicate,
+  contains: SqlPredicate,
+  weights: readonly [number, number, number]
+): void {
+  rankSqlParts.push(`CASE
+      WHEN ${exact.sql} THEN ${weights[0]}
+      WHEN ${prefix.sql} THEN ${weights[1]}
+      WHEN ${contains.sql} THEN ${weights[2]}
+      ELSE 0
+    END`);
+  rankParams.push(...exact.params, ...prefix.params, ...contains.params);
+}
+
+function appendTokenRankPredicate(
+  rankSqlParts: string[],
+  rankParams: string[],
+  predicate: SqlPredicate,
+  weight: number
+): void {
+  rankSqlParts.push(`CASE WHEN ${predicate.sql} THEN ${weight} ELSE 0 END`);
+  rankParams.push(...predicate.params);
+}
+
+function buildCosGalleryWorkSearchSql(query?: string): { whereSql: string; whereParams: string[] } | null {
+  if (!query) {
+    return null;
+  }
+
+  const normalizedQuery = normalizeSearchQuery(query);
+  if (normalizedQuery.length === 0) {
+    return null;
+  }
+
+  const normalizedTokens = [...new Set(normalizedQuery.split(' ').filter(Boolean))];
+  const tokenClauses: string[] = [];
+  const whereParams: string[] = [];
+
+  for (const token of normalizedTokens) {
+    const tokenPattern = toLikePattern(token, 'contains');
+    const fieldClauses = COS_GALLERY_WORK_SEARCH_FIELD_SQL.map((fieldSql) => `${fieldSql} LIKE ? ESCAPE '\\'`);
+    const tokenParams = COS_GALLERY_WORK_SEARCH_FIELD_SQL.map(() => tokenPattern);
+
+    for (const predicate of buildCanonicalSearchTokenPredicates(token)) {
+      fieldClauses.push(predicate.sql);
+      tokenParams.push(...predicate.params);
+    }
+
+    tokenClauses.push(`(${fieldClauses.join(' OR ')})`);
+    whereParams.push(...tokenParams);
+  }
+
+  return {
+    whereSql: tokenClauses.join(' AND '),
+    whereParams
+  };
+}
+
 function buildMediaSearchSql(query: string): MediaSearchSql | null {
   const normalizedQuery = normalizeSearchQuery(query);
   if (normalizedQuery.length === 0) {
@@ -577,13 +807,26 @@ function buildMediaSearchSql(query: string): MediaSearchSql | null {
   }
 
   const normalizedTokens = [...new Set(normalizedQuery.split(' ').filter(Boolean))];
-  const tokenClauseSql = `(${MEDIA_SEARCH_FIELD_SQL.map((fieldSql) => `${fieldSql} LIKE ? ESCAPE '\\'`).join(' OR ')})`;
-  const whereSql = normalizedTokens.map(() => tokenClauseSql).join(' AND ');
-  const whereParams = normalizedTokens.flatMap((token) =>
-    MEDIA_SEARCH_FIELD_SQL.map(() => `%${escapeLikePattern(token)}%`)
-  );
-  const queryContainsPattern = `%${escapeLikePattern(normalizedQuery)}%`;
-  const queryPrefixPattern = `${escapeLikePattern(normalizedQuery)}%`;
+  const tokenClauses: string[] = [];
+  const whereParams: string[] = [];
+
+  for (const token of normalizedTokens) {
+    const tokenPattern = toLikePattern(token, 'contains');
+    const fieldClauses = MEDIA_SEARCH_FIELD_SQL.map((fieldSql) => `${fieldSql} LIKE ? ESCAPE '\\'`);
+    const tokenParams = MEDIA_SEARCH_FIELD_SQL.map(() => tokenPattern);
+
+    for (const predicate of buildCanonicalSearchTokenPredicates(token)) {
+      fieldClauses.push(predicate.sql);
+      tokenParams.push(...predicate.params);
+    }
+
+    tokenClauses.push(`(${fieldClauses.join(' OR ')})`);
+    whereParams.push(...tokenParams);
+  }
+
+  const whereSql = tokenClauses.join(' AND ');
+  const queryContainsPattern = toLikePattern(normalizedQuery, 'contains');
+  const queryPrefixPattern = toLikePattern(normalizedQuery, 'prefix');
 
   const rankSqlParts = [
     `CASE
@@ -636,8 +879,33 @@ function buildMediaSearchSql(query: string): MediaSearchSql | null {
     queryContainsPattern
   ];
 
+  appendTieredRankPredicate(
+    rankSqlParts,
+    rankParams,
+    buildWorkDisplayTitlePredicate(normalizedQuery, 'exact'),
+    buildWorkDisplayTitlePredicate(normalizedQuery, 'prefix'),
+    buildWorkDisplayTitlePredicate(normalizedQuery, 'contains'),
+    [250, 190, 150]
+  );
+  appendTieredRankPredicate(
+    rankSqlParts,
+    rankParams,
+    buildCanonicalCreatorNamePredicate(normalizedQuery, 'exact'),
+    buildCanonicalCreatorNamePredicate(normalizedQuery, 'prefix'),
+    buildCanonicalCreatorNamePredicate(normalizedQuery, 'contains'),
+    [145, 104, 72]
+  );
+  appendTieredRankPredicate(
+    rankSqlParts,
+    rankParams,
+    buildCanonicalCreatorAliasPredicate(normalizedQuery, 'exact'),
+    buildCanonicalCreatorAliasPredicate(normalizedQuery, 'prefix'),
+    buildCanonicalCreatorAliasPredicate(normalizedQuery, 'contains'),
+    [135, 96, 66]
+  );
+
   for (const token of normalizedTokens) {
-    const tokenPattern = `%${escapeLikePattern(token)}%`;
+    const tokenPattern = toLikePattern(token, 'contains');
     rankSqlParts.push(
       `CASE WHEN ${POST_CAPTION_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 20 ELSE 0 END`,
       `CASE WHEN ${IMAGE_FILENAME_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 18 ELSE 0 END`,
@@ -660,6 +928,9 @@ function buildMediaSearchSql(query: string): MediaSearchSql | null {
       tokenPattern,
       tokenPattern
     );
+    appendTokenRankPredicate(rankSqlParts, rankParams, buildWorkDisplayTitlePredicate(token, 'contains'), 20);
+    appendTokenRankPredicate(rankSqlParts, rankParams, buildCanonicalCreatorNamePredicate(token, 'contains'), 15);
+    appendTokenRankPredicate(rankSqlParts, rankParams, buildCanonicalCreatorAliasPredicate(token, 'contains'), 14);
   }
 
   return {
@@ -813,6 +1084,12 @@ export interface UpsertCityPlaceInput {
 
 const readFolderSummaries = createUnchangedReadCache<FolderSummaryRecord[]>();
 const readPendingDerivativeCount = createUnchangedReadCache<number>();
+const readVisibleFolderCount = createUnchangedReadCache<number>();
+const readHasLegacyStoriesCandidates = createUnchangedReadCache<boolean>();
+const readHasLegacyCarouselsCandidates = createUnchangedReadCache<boolean>();
+const readVisiblePostSummary = createUnchangedReadCache<{ posts: number; carousels: number }>();
+const readVisibleMediaAssetsCount = createUnchangedReadCache<number>();
+const readVisibleVideoCandidatesCount = createUnchangedReadCache<number>();
 
 export const folderRepository = {
   getAll(): FolderRecord[] {
@@ -872,6 +1149,7 @@ export const folderRepository = {
         updated_at = excluded.updated_at
       `
     ).run(input.slug, input.name, normalizedFolderPath, role, storyOwnerFolderId, carouselOwnerFolderId, nowIso());
+    invalidateGalleryStatisticsCache();
 
     return this.getByFolderPath(normalizedFolderPath) as FolderRecord;
   },
@@ -900,6 +1178,7 @@ export const folderRepository = {
       database
         .prepare('UPDATE folders SET slug = ?, role = ?, story_owner_folder_id = ?, carousel_owner_folder_id = ?, updated_at = ? WHERE id = ?')
         .run(input.slug, role, storyOwnerFolderId, carouselOwnerFolderId, nowIso(), existing.id);
+      invalidateGalleryStatisticsCache();
 
       return {
         folder: this.getById(existing.id) as FolderRecord,
@@ -917,30 +1196,32 @@ export const folderRepository = {
   },
 
   count(): number {
-    return Number(
-      (
-        database
-          .prepare(
-            `
-            SELECT COUNT(*) AS count
-            FROM folders
-            WHERE folders.role = 'normal'
-              AND (
-                EXISTS (
-                  SELECT 1
-                  FROM posts
-                  WHERE posts.folder_id = folders.id AND posts.is_deleted = 0 AND posts.is_trashed = 0
+    return readVisibleFolderCount(databaseManager.connection, () =>
+      Number(
+        (
+          database
+            .prepare(
+              `
+              SELECT COUNT(*) AS count
+              FROM folders
+              WHERE folders.role = 'normal'
+                AND (
+                  EXISTS (
+                    SELECT 1
+                    FROM posts
+                    WHERE posts.folder_id = folders.id AND posts.is_deleted = 0 AND posts.is_trashed = 0
+                  )
+                  OR EXISTS (
+                    SELECT 1
+                    FROM images
+                    WHERE images.folder_id = folders.id AND ${VISIBLE_IMAGE_WHERE_UNSCOPED_SQL}
+                  )
                 )
-                OR EXISTS (
-                  SELECT 1
-                  FROM images
-                  WHERE images.folder_id = folders.id AND ${VISIBLE_IMAGE_WHERE_UNSCOPED_SQL}
-                )
-              )
-            `
-          )
-          .get() as { count: number }
-      ).count
+              `
+            )
+            .get() as { count: number }
+        ).count
+      )
     );
   },
 
@@ -969,6 +1250,7 @@ export const folderRepository = {
 
   delete(id: number): void {
     database.prepare('DELETE FROM folders WHERE id = ?').run(id);
+    invalidateGalleryStatisticsCache();
   },
 
   resolveAvatarSelection(folderId: number): { imageId: number | null; source: FolderAvatarSource } | null {
@@ -1056,41 +1338,45 @@ export const folderRepository = {
   },
 
   hasLegacyStoriesCandidates(): boolean {
-    const row = database
-      .prepare(
-        `
-        SELECT 1 AS found
-        FROM folders
-        WHERE
-          LOWER(folder_path) = 'stories'
-          OR LOWER(folder_path) LIKE '%/stories'
-          OR LOWER(folder_path) LIKE 'stories/%'
-          OR LOWER(folder_path) LIKE '%/stories/%'
-        LIMIT 1
-        `
-      )
-      .get() as { found: number } | undefined;
+    return readHasLegacyStoriesCandidates(databaseManager.connection, () => {
+      const row = database
+        .prepare(
+          `
+          SELECT 1 AS found
+          FROM folders
+          WHERE
+            LOWER(folder_path) = 'stories'
+            OR LOWER(folder_path) LIKE '%/stories'
+            OR LOWER(folder_path) LIKE 'stories/%'
+            OR LOWER(folder_path) LIKE '%/stories/%'
+          LIMIT 1
+          `
+        )
+        .get() as { found: number } | undefined;
 
-    return row?.found === 1;
+      return row?.found === 1;
+    });
   },
 
   hasLegacyCarouselsCandidates(): boolean {
-    const row = database
-      .prepare(
-        `
-        SELECT 1 AS found
-        FROM folders
-        WHERE
-          LOWER(folder_path) = 'carousels'
-          OR LOWER(folder_path) LIKE '%/carousels'
-          OR LOWER(folder_path) LIKE 'carousels/%'
-          OR LOWER(folder_path) LIKE '%/carousels/%'
-        LIMIT 1
-        `
-      )
-      .get() as { found: number } | undefined;
+    return readHasLegacyCarouselsCandidates(databaseManager.connection, () => {
+      const row = database
+        .prepare(
+          `
+          SELECT 1 AS found
+          FROM folders
+          WHERE
+            LOWER(folder_path) = 'carousels'
+            OR LOWER(folder_path) LIKE '%/carousels'
+            OR LOWER(folder_path) LIKE 'carousels/%'
+            OR LOWER(folder_path) LIKE '%/carousels/%'
+          LIMIT 1
+          `
+        )
+        .get() as { found: number } | undefined;
 
-    return row?.found === 1;
+      return row?.found === 1;
+    });
   }
 };
 
@@ -1270,6 +1556,7 @@ export const postRepository = {
         updatedAt,
         targetPost.id
       );
+      invalidateGalleryStatisticsCache();
       return this.findById(targetPost.id)!;
     }
 
@@ -1351,31 +1638,25 @@ export const postRepository = {
       );
     }
 
+    invalidateGalleryStatisticsCache();
     return this.findBySourcePath(input.sourcePath) as PostRecord;
   },
 
   setPostItems(postId: number, items: Array<{ imageId: number; position: number }>): void {
-    database.exec('BEGIN IMMEDIATE');
-    try {
+    runInWriteTransaction(databaseManager.connection, 'set_post_items', () => {
       this.replacePostItems(postId, items);
-      database.exec('COMMIT');
-    } catch (error) {
-      database.exec('ROLLBACK');
-      throw error;
-    }
+    });
+    invalidateGalleryStatisticsCache();
   },
 
   upsertPostWithItems(input: UpsertPostInput, items: Array<{ imageId: number; position: number }>): PostRecord {
-    database.exec('BEGIN IMMEDIATE');
-    try {
-      const post = this.upsertPost(input);
-      this.replacePostItems(post.id, items);
-      database.exec('COMMIT');
-      return post;
-    } catch (error) {
-      database.exec('ROLLBACK');
-      throw error;
-    }
+    const post = runInWriteTransaction(databaseManager.connection, 'upsert_post_with_items', () => {
+      const saved = this.upsertPost(input);
+      this.replacePostItems(saved.id, items);
+      return saved;
+    });
+    invalidateGalleryStatisticsCache();
+    return post;
   },
 
   replacePostItems(postId: number, items: Array<{ imageId: number; position: number }>): void {
@@ -1384,6 +1665,7 @@ export const postRepository = {
     for (const item of items) {
       statement.run(postId, item.imageId, item.position);
     }
+    invalidateGalleryStatisticsCache();
   },
 
   syncRepresentativePlaces(): number {
@@ -1498,11 +1780,9 @@ export const postRepository = {
   },
 
   deletePostAndImages(postId: number): { id: number; folderSlug: string } | undefined {
-    database.exec('BEGIN IMMEDIATE');
-    try {
+    const deleted = runInWriteTransaction(databaseManager.connection, 'delete_post_and_images', () => {
       const post = this.findById(postId);
       if (!post) {
-        database.exec('ROLLBACK');
         return undefined;
       }
 
@@ -1537,21 +1817,38 @@ export const postRepository = {
         folderRepository.syncAvatarSelection(folderId);
       }
 
-      database.exec('COMMIT');
       return { id: post.id, folderSlug: folder?.slug ?? '' };
-    } catch (error) {
-      database.exec('ROLLBACK');
-      throw error;
+    });
+    if (deleted) {
+      invalidateGalleryStatisticsCache();
     }
+    return deleted;
   },
 
-  hydratePostItems(posts: FeedPost[]): FeedPost[] {
+  hydratePostItems(posts: FeedPost[], options?: { maxItemsPerPost?: number }): FeedPost[] {
     if (posts.length === 0) {
+      return posts;
+    }
+
+    const hasMaxItems = typeof options?.maxItemsPerPost === 'number' && Number.isFinite(options.maxItemsPerPost);
+    const maxItemsPerPost = hasMaxItems ? Math.max(0, Math.floor(options!.maxItemsPerPost!)) : undefined;
+
+    if (maxItemsPerPost === 0) {
+      for (const post of posts) {
+        const preservedCount = typeof post.itemCount === 'number' && Number.isFinite(post.itemCount)
+          ? Number(post.itemCount)
+          : 0;
+        post.mediaItems = [];
+        post.itemCount = preservedCount;
+        post.postType = preservedCount > 1 ? 'carousel' : (post.postType || 'single');
+      }
       return posts;
     }
 
     const postIds = posts.map((p) => p.id);
     const placeholders = postIds.map(() => '?').join(', ');
+    const positionLimitClause = maxItemsPerPost !== undefined ? ' AND pi.position <= ?' : '';
+    const queryParams = maxItemsPerPost !== undefined ? [...postIds, maxItemsPerPost] : postIds;
     const rows = database
       .prepare(
         `
@@ -1575,11 +1872,11 @@ export const postRepository = {
           img.exif_json AS exifJson
         FROM post_items pi
         JOIN images img ON pi.image_id = img.id
-        WHERE pi.post_id IN (${placeholders})
+        WHERE pi.post_id IN (${placeholders})${positionLimitClause}
         ORDER BY pi.post_id, pi.position ASC
         `
       )
-      .all(...postIds) as Array<{
+      .all(...queryParams) as Array<{
         postId: number;
         position: number;
         imageId: number;
@@ -1628,8 +1925,15 @@ export const postRepository = {
     for (const post of posts) {
       const items = itemsByPostId.get(post.id) ?? [];
       post.mediaItems = items;
-      post.itemCount = items.length;
-      post.postType = items.length > 1 ? 'carousel' : (post.postType || 'single');
+      if (maxItemsPerPost !== undefined) {
+        const preservedCount = typeof post.itemCount === 'number' && Number.isFinite(post.itemCount)
+          ? Number(post.itemCount)
+          : undefined;
+        post.itemCount = preservedCount !== undefined ? Math.max(preservedCount, items.length) : items.length;
+      } else {
+        post.itemCount = items.length;
+      }
+      post.postType = post.itemCount > 1 ? 'carousel' : (post.postType || 'single');
 
       if (items.length > 0) {
         const first = items[0];
@@ -1646,6 +1950,28 @@ export const postRepository = {
     }
 
     return posts;
+  },
+
+  getReadablePostMedia(postId: number): { id: number; itemCount: number; mediaItems: PostMediaItem[] } | undefined {
+    const row = database.prepare(
+      `
+      SELECT posts.id
+      FROM posts
+      INNER JOIN folders ON folders.id = posts.folder_id
+      WHERE posts.id = ? AND posts.is_deleted = 0 AND posts.is_trashed = 0 AND ${NORMAL_FOLDER_ROLE_SQL}
+      `
+    ).get(postId) as { id: number } | undefined;
+
+    if (!row) {
+      return undefined;
+    }
+
+    const hydrated = this.hydratePostItems([{ id: row.id } as FeedPost])[0];
+    return {
+      id: row.id,
+      itemCount: hydrated.mediaItems.length,
+      mediaItems: hydrated.mediaItems
+    };
   },
 
   listFeed(page: number, limit: number): FeedPost[] {
@@ -1674,15 +2000,10 @@ export const postRepository = {
       clauses.push('posts.content_rating = ?');
       params.push(contentRating);
     }
-    const normalizedQuery = query?.trim().toLocaleLowerCase();
-    if (normalizedQuery) {
-      const pattern = `%${escapeLikePattern(normalizedQuery)}%`;
-      clauses.push(`(
-        LOWER(posts.source_path) LIKE ? ESCAPE '\\'
-        OR LOWER(COALESCE(posts.caption, '')) LIKE ? ESCAPE '\\'
-        OR LOWER(folders.name) LIKE ? ESCAPE '\\'
-      )`);
-      params.push(pattern, pattern, pattern);
+    const workSearch = buildCosGalleryWorkSearchSql(query);
+    if (workSearch) {
+      clauses.push(workSearch.whereSql);
+      params.push(...workSearch.whereParams);
     }
 
     const offset = (page - 1) * limit;
@@ -1707,15 +2028,10 @@ export const postRepository = {
       clauses.push('posts.content_rating = ?');
       params.push(contentRating);
     }
-    const normalizedQuery = query?.trim().toLocaleLowerCase();
-    if (normalizedQuery) {
-      const pattern = `%${escapeLikePattern(normalizedQuery)}%`;
-      clauses.push(`(
-        LOWER(posts.source_path) LIKE ? ESCAPE '\\'
-        OR LOWER(COALESCE(posts.caption, '')) LIKE ? ESCAPE '\\'
-        OR LOWER(folders.name) LIKE ? ESCAPE '\\'
-      )`);
-      params.push(pattern, pattern, pattern);
+    const workSearch = buildCosGalleryWorkSearchSql(query);
+    if (workSearch) {
+      clauses.push(workSearch.whereSql);
+      params.push(...workSearch.whereParams);
     }
 
     const row = database.prepare(
@@ -1736,14 +2052,16 @@ export const postRepository = {
   },
 
   countVisibleMediaAssets(): number {
-    return Number((database.prepare(
-      `SELECT COUNT(*) AS count
-       FROM post_items
-       INNER JOIN posts ON posts.id = post_items.post_id
-       WHERE posts.is_deleted = 0
-         AND posts.is_trashed = 0
-         AND posts.folder_id IN (${NORMAL_FOLDER_ID_SUBQUERY_SQL})`
-    ).get() as { count: number }).count);
+    return readVisibleMediaAssetsCount(databaseManager.connection, () =>
+      Number((database.prepare(
+        `SELECT COUNT(*) AS count
+         FROM post_items
+         INNER JOIN posts ON posts.id = post_items.post_id
+         WHERE posts.is_deleted = 0
+           AND posts.is_trashed = 0
+           AND posts.folder_id IN (${NORMAL_FOLDER_ID_SUBQUERY_SQL})`
+      ).get() as { count: number }).count)
+    );
   },
 
   countVisibleCarousels(): number {
@@ -1755,12 +2073,14 @@ export const postRepository = {
   countVisiblePostSummary(): { posts: number; carousels: number } {
     // Status needs both counts: apply the identical cover/primary-copy rules once.
     // Media assets and single videos intentionally retain their separate scope.
-    const row = database.prepare(
-      `SELECT COUNT(*) AS posts,
-              COALESCE(SUM(CASE WHEN post_type = 'carousel' THEN 1 ELSE 0 END), 0) AS carousels
-       FROM posts WHERE ${VISIBLE_POST_WHERE_UNSCOPED_SQL}`
-    ).get() as { posts: number; carousels: number };
-    return { posts: Number(row.posts), carousels: Number(row.carousels) };
+    return readVisiblePostSummary(databaseManager.connection, () => {
+      const row = database.prepare(
+        `SELECT COUNT(*) AS posts,
+                COALESCE(SUM(CASE WHEN post_type = 'carousel' THEN 1 ELSE 0 END), 0) AS carousels
+         FROM posts WHERE ${VISIBLE_POST_WHERE_UNSCOPED_SQL}`
+      ).get() as { posts: number; carousels: number };
+      return { posts: Number(row.posts), carousels: Number(row.carousels) };
+    });
   },
 
   countVisibleSingleVideos(): number {
@@ -1831,7 +2151,10 @@ export const postRepository = {
 
     return options.hydrateMedia === false
       ? posts.map((post) => ({ ...post, mediaItems: [] }))
-      : this.hydratePostItems(posts);
+      : this.hydratePostItems(
+          posts,
+          options.mediaPreviewLimit !== undefined ? { maxItemsPerPost: options.mediaPreviewLimit } : undefined
+        );
   },
 
   countRediscover(cutoffTimestamp: number): number {
@@ -1861,7 +2184,10 @@ export const postRepository = {
 
     return options.hydrateMedia === false
       ? posts.map((post) => ({ ...post, mediaItems: [] }))
-      : this.hydratePostItems(posts);
+      : this.hydratePostItems(
+          posts,
+          options.mediaPreviewLimit !== undefined ? { maxItemsPerPost: options.mediaPreviewLimit } : undefined
+        );
   },
 
   listRandom(page: number, limit: number, seed: number, options: FeedReadOptions = {}): FeedPost[] {
@@ -1877,7 +2203,10 @@ export const postRepository = {
 
     return options.hydrateMedia === false
       ? posts.map((post) => ({ ...post, mediaItems: [] }))
-      : this.hydratePostItems(posts);
+      : this.hydratePostItems(
+          posts,
+          options.mediaPreviewLimit !== undefined ? { maxItemsPerPost: options.mediaPreviewLimit } : undefined
+        );
   },
 
   getReelPlaybackImage(postId: number): ImageRecord | undefined {
@@ -1909,7 +2238,9 @@ export const postRepository = {
   },
 
   countVisibleVideoCandidates(): number {
-    return Number(database.prepare(`SELECT COUNT(*) n ${REEL_FROM_SQL} WHERE ${VISIBLE_REEL_WHERE_SQL}`).get()!.n);
+    return readVisibleVideoCandidatesCount(databaseManager.connection, () =>
+      Number(database.prepare(`SELECT COUNT(*) n ${REEL_FROM_SQL} WHERE ${VISIBLE_REEL_WHERE_SQL}`).get()!.n)
+    );
   },
 
   listVisibleVideoCandidates(): ReelCandidate[] {
@@ -2025,7 +2356,10 @@ export const postRepository = {
 
     return options.hydrateMedia === false
       ? posts.map((post) => ({ ...post, mediaItems: [] }))
-      : this.hydratePostItems(posts);
+      : this.hydratePostItems(
+          posts,
+          options.mediaPreviewLimit !== undefined ? { maxItemsPerPost: options.mediaPreviewLimit } : undefined
+        );
   },
 
   countByEffectiveTimeRange(startTimestamp: number, endTimestamp: number): number {
@@ -2060,7 +2394,10 @@ export const postRepository = {
 
     return options.hydrateMedia === false
       ? posts.map((post) => ({ ...post, mediaItems: [] }))
-      : this.hydratePostItems(posts);
+      : this.hydratePostItems(
+          posts,
+          options.mediaPreviewLimit !== undefined ? { maxItemsPerPost: options.mediaPreviewLimit } : undefined
+        );
   },
 
   listPlacePosts(placeId: number, page: number, limit: number): FeedPost[] {
@@ -2253,6 +2590,7 @@ export const postRepository = {
   softDeletePost(id: number): void {
     const deletedAt = nowIso();
     database.prepare('UPDATE posts SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE id = ?').run(deletedAt, deletedAt, id);
+    invalidateGalleryStatisticsCache();
   },
 
   softDeleteMissingByFolder(folderId: number, activeSourcePaths: string[], postType?: PostType): number {
@@ -2306,16 +2644,21 @@ export const postRepository = {
         )
     `).run(deletedAt, deletedAt);
 
+    if (Number(result.changes ?? 0) > 0) {
+      invalidateGalleryStatisticsCache();
+    }
     return Number(result.changes ?? 0);
   },
 
   softDeletePostBySourcePath(sourcePath: string): void {
     const deletedAt = nowIso();
     database.prepare('UPDATE posts SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE source_path = ?').run(deletedAt, deletedAt, sourcePath);
+    invalidateGalleryStatisticsCache();
   },
 
   restorePost(id: number): void {
     database.prepare('UPDATE posts SET is_deleted = 0, deleted_at = NULL, updated_at = ? WHERE id = ?').run(nowIso(), id);
+    invalidateGalleryStatisticsCache();
   },
 
   trashPost(id: number, trashedAt = nowIso()): boolean {
@@ -2339,6 +2682,7 @@ export const postRepository = {
         WHERE id IN (SELECT image_id FROM post_items WHERE post_id = ?)
         `
       ).run(trashedAt, now, resolvedId);
+      invalidateGalleryStatisticsCache();
       return true;
     }
     return false;
@@ -2365,6 +2709,7 @@ export const postRepository = {
         WHERE id IN (SELECT image_id FROM post_items WHERE post_id = ?)
         `
       ).run(now, resolvedId);
+      invalidateGalleryStatisticsCache();
       return true;
     }
     return false;
@@ -2378,6 +2723,7 @@ export const postRepository = {
 
     const folder = folderRepository.getById(post.folder_id);
     database.prepare('DELETE FROM posts WHERE id = ?').run(post.id);
+    invalidateGalleryStatisticsCache();
     return {
       id: post.id,
       folderSlug: folder?.slug ?? ''
@@ -2482,15 +2828,20 @@ export const canonicalCreatorGalleryRepository = {
         workId: number; title: string; postId: number | null; absolutePath: string | null; indexedAvailable: number;
       }>;
   },
-  listUniqueFolderCreatorIds(): Array<{ folderId: number; creatorId: number }> {
-    return database.prepare(`SELECT local.gallery_folder_id AS folderId, MIN(local.creator_id) AS creatorId
+  listUniqueFolderCreators(): Array<{ folderId: number; creatorId: number; canonicalName: string }> {
+    return database.prepare(`SELECT local.gallery_folder_id AS folderId, MIN(local.creator_id) AS creatorId,
+      MIN(creators.canonical_name) AS canonicalName
       FROM archive_catalog_local_creator_folders local
       JOIN archive_catalog_creators creators ON creators.id=local.creator_id
       JOIN folders ON folders.id=local.gallery_folder_id AND folders.role='normal'
       WHERE local.is_active=1 AND local.match_status='matched'
       GROUP BY local.gallery_folder_id HAVING COUNT(DISTINCT local.creator_id)=1`).all() as unknown as Array<{
-        folderId: number; creatorId: number;
+        folderId: number; creatorId: number; canonicalName: string;
       }>;
+  },
+
+  listUniqueFolderCreatorIds(): Array<{ folderId: number; creatorId: number }> {
+    return this.listUniqueFolderCreators().map(({ folderId, creatorId }) => ({ folderId, creatorId }));
   },
 
   getVisibleMediaSummary(creatorId: number) {
@@ -2509,14 +2860,18 @@ export const canonicalCreatorGalleryRepository = {
         };
   },
 
-  getUniqueCreatorIdForFolder(folderId: number): number | null {
-    const row = database.prepare(`SELECT MIN(local.creator_id) AS creatorId
+  getUniqueCreatorForFolder(folderId: number): { creatorId: number; canonicalName: string } | null {
+    const row = database.prepare(`SELECT MIN(local.creator_id) AS creatorId, MIN(creators.canonical_name) AS canonicalName
       FROM archive_catalog_local_creator_folders local
       JOIN archive_catalog_creators creators ON creators.id=local.creator_id
       JOIN folders ON folders.id=local.gallery_folder_id AND folders.role='normal'
       WHERE local.gallery_folder_id=? AND local.is_active=1 AND local.match_status='matched'
-      HAVING COUNT(DISTINCT local.creator_id)=1`).get(folderId) as { creatorId: number } | undefined;
-    return row?.creatorId ?? null;
+      HAVING COUNT(DISTINCT local.creator_id)=1`).get(folderId) as { creatorId: number; canonicalName: string } | undefined;
+    return row ? { creatorId: row.creatorId, canonicalName: row.canonicalName } : null;
+  },
+
+  getUniqueCreatorIdForFolder(folderId: number): number | null {
+    return this.getUniqueCreatorForFolder(folderId)?.creatorId ?? null;
   },
 
   listFolderCandidates(creatorId?: number): CosGalleryFolderCandidateRecord[] {
@@ -2842,6 +3197,7 @@ export const imageRepository = {
       }, [{ imageId: record.id, position: 1 }]);
     }
 
+    invalidateGalleryStatisticsCache();
     return record;
   },
 
@@ -2923,6 +3279,7 @@ export const imageRepository = {
       }, [{ imageId: record.id, position: 1 }]);
     }
 
+    invalidateGalleryStatisticsCache();
     return record;
   },
 
@@ -2934,6 +3291,7 @@ export const imageRepository = {
     database
       .prepare('UPDATE posts SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE source_path = ?')
       .run(deletedAt, deletedAt, relativePath);
+    invalidateGalleryStatisticsCache();
   },
 
   markFolderImagesDeleted(folderId: number, activeRelativePaths: string[]): number {
@@ -2967,6 +3325,7 @@ export const imageRepository = {
           .prepare('UPDATE posts SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE folder_id = ? AND is_deleted = 0')
           .run(deletedAt, deletedAt, folderId);
       }
+      invalidateGalleryStatisticsCache();
       return Number(result.changes ?? 0);
     }
 
@@ -2984,6 +3343,7 @@ export const imageRepository = {
         .prepare(`UPDATE posts SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), updated_at = ? WHERE id IN (${placeholders}) AND is_deleted = 0`)
         .run(deletedAt, deletedAt, ...chunk);
     }
+    invalidateGalleryStatisticsCache();
     return Number(result.changes ?? 0);
   },
 
@@ -2991,6 +3351,7 @@ export const imageRepository = {
     const timestamp = nowIso();
     database.prepare('UPDATE images SET is_deleted = 0, deleted_at = NULL, updated_at = ? WHERE relative_path = ?').run(timestamp, relativePath);
     database.prepare('UPDATE posts SET is_deleted = 0, deleted_at = NULL, updated_at = ? WHERE source_path = ?').run(timestamp, relativePath);
+    invalidateGalleryStatisticsCache();
   },
 
   countByMediaType(mediaType?: MediaType): number {
@@ -3030,27 +3391,54 @@ export const imageRepository = {
     }
   },
 
-  assignPlace(id: number, placeId: number | null): void {
-    const updatedAt = nowIso();
-    database.exec('BEGIN IMMEDIATE');
-    try {
-      database.prepare('UPDATE images SET place_id = ?, updated_at = ? WHERE id = ?').run(placeId, updatedAt, id);
+  hasRepresentativePostPlaceMismatch(id: number, placeId: number | null): boolean {
+    return Boolean(
       database.prepare(
         `
-        UPDATE posts
-        SET place_id = ?, updated_at = ?
-        WHERE id IN (
-          SELECT post_id
-          FROM post_items
-          WHERE image_id = ? AND position = 1
-        )
+        SELECT 1
+        FROM posts
+        INNER JOIN post_items ON post_items.post_id = posts.id
+        WHERE post_items.image_id = ?
+          AND post_items.position = 1
+          AND posts.place_id IS NOT ?
+        LIMIT 1
         `
-      ).run(placeId, updatedAt, id);
-      database.exec('COMMIT');
-    } catch (error) {
-      database.exec('ROLLBACK');
-      throw error;
+      ).get(id, placeId)
+    );
+  },
+
+  assignPlace(id: number, placeId: number | null): void {
+    const currentImage = database.prepare('SELECT place_id FROM images WHERE id = ?').get(id) as
+      | { place_id: number | null }
+      | undefined;
+    if (!currentImage) {
+      return;
     }
+    const hasMismatchedPost = this.hasRepresentativePostPlaceMismatch(id, placeId);
+    if (currentImage.place_id === placeId && !hasMismatchedPost) {
+      return;
+    }
+
+    const updatedAt = nowIso();
+    runInWriteTransaction(databaseManager.connection, 'assign_image_place', () => {
+      if (currentImage.place_id !== placeId) {
+        database.prepare('UPDATE images SET place_id = ?, updated_at = ? WHERE id = ?').run(placeId, updatedAt, id);
+      }
+      if (hasMismatchedPost) {
+        database.prepare(
+          `
+          UPDATE posts
+          SET place_id = ?, updated_at = ?
+          WHERE id IN (
+            SELECT post_id
+            FROM post_items
+            WHERE image_id = ? AND position = 1
+          )
+            AND place_id IS NOT ?
+          `
+        ).run(placeId, updatedAt, id, placeId);
+      }
+    });
   },
 
   reconcileMove(input: ReconcileImageMoveInput): ImageRecord {
@@ -3129,6 +3517,7 @@ export const imageRepository = {
       }, [{ imageId: record.id, position: 1 }]);
     }
 
+    invalidateGalleryStatisticsCache();
     return record;
   },
 
@@ -3143,7 +3532,11 @@ export const imageRepository = {
   deleteById(id: number): boolean {
     const postRes = postRepository.deletePost(id);
     const result = database.prepare('DELETE FROM images WHERE id = ?').run(id);
-    return Number(result.changes ?? 0) > 0 || postRes !== undefined;
+    const changed = Number(result.changes ?? 0) > 0 || postRes !== undefined;
+    if (changed) {
+      invalidateGalleryStatisticsCache();
+    }
+    return changed;
   },
 
   listFeed(page: number, limit: number): FeedImage[] {
@@ -4456,8 +4849,7 @@ export const maintenanceRepository = {
   },
   resetLibraryIndex(): void {
     this.assertLibraryIndexResetAllowed();
-    database.exec('BEGIN IMMEDIATE');
-    try {
+    runInWriteTransaction(databaseManager.connection, 'reset_library_index', () => {
       this.assertLibraryIndexResetAllowed();
       database.exec(`
       UPDATE folders SET avatar_image_id = NULL;
@@ -4475,11 +4867,8 @@ export const maintenanceRepository = {
       DELETE FROM app_settings WHERE key = '${SHARE_SESSION_SECRET_SETTING_KEY}';
       DELETE FROM sqlite_sequence WHERE name IN ('folders', 'images', 'posts', 'scan_runs');
       `);
-      database.exec('COMMIT');
-    } catch (error) {
-      if (database.isTransaction) database.exec('ROLLBACK');
-      throw error;
-    }
+    });
+    invalidateGalleryStatisticsCache();
   }
 };
 

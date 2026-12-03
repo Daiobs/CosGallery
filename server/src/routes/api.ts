@@ -13,7 +13,10 @@ import { ArchiveCatalogQueryService } from '../services/archive-catalog-query-se
 import { CatalogReconcileSafetyError } from '../services/archive-catalog-service.js';
 import { ManagedCreatorError, ManagedCreatorService, managedFolderRatingSchema } from '../services/managed-creator-service.js';
 import { CreatorGalleryLabelService, galleryLabelSchema } from '../services/creator-gallery-label-service.js';
-import { ArchiveBridgeService } from '../services/archive-bridge-service.js';
+import {
+  ArchiveBridgeService,
+  archiveBridgeTokenExpiresInDaysSchema
+} from '../services/archive-bridge-service.js';
 import { ArchiveDownloadTaskService } from '../services/archive-download-task-service.js';
 import { ArchiveMetadataTaskService } from '../services/archive-metadata-task-service.js';
 import { createCreatorSyncReadRouter } from './creator-sync-read-routes.js';
@@ -339,7 +342,20 @@ const deleteFolderQuerySchema = z.object({
 });
 const feedQuerySchema = paginationQuerySchema.extend({
   mode: z.enum(['recent', 'rediscover', 'random']).default('random'),
-  seed: z.coerce.number().int().nonnegative().optional()
+  seed: z.coerce.number().int().nonnegative().optional(),
+  fullMedia: z.preprocess((value) => {
+    if (value === undefined || value === null || value === '') {
+      return undefined;
+    }
+    if (value === true || value === 'true' || value === '1' || value === 1) {
+      return true;
+    }
+    if (value === false || value === 'false' || value === '0' || value === 0) {
+      return false;
+    }
+    return value;
+  }, z.boolean().optional()),
+  mediaPreviewLimit: z.coerce.number().int().min(0).max(500).optional()
 });
 const reelsQuerySchema = paginationQuerySchema.extend({
   cursor: z.string().min(1).max(256).optional(),
@@ -894,7 +910,11 @@ router.put('/auth/viewer-access', authRateLimiter, (request, response) => {
 
 router.get('/feed', (request, response) => {
   const query = feedQuerySchema.parse(request.query);
-  response.json(galleryService.getFeed(query.page, query.limit, query.mode, query.seed));
+  const feedOptions =
+    query.fullMedia !== undefined || query.mediaPreviewLimit !== undefined
+      ? { fullMedia: query.fullMedia, mediaPreviewLimit: query.mediaPreviewLimit }
+      : undefined;
+  response.json(galleryService.getFeed(query.page, query.limit, query.mode, query.seed, feedOptions));
 });
 
 router.get('/reels', (request, response) => {
@@ -1563,6 +1583,16 @@ router.get('/posts/:id/summary', (request, response) => {
   response.json(summary);
 });
 
+router.get('/posts/:id/media', (request, response) => {
+  const { id } = imageIdSchema.parse(request.params);
+  const media = galleryService.getPostMedia(id);
+  if (!media) {
+    response.status(404).json({ message: 'Post not found' });
+    return;
+  }
+  response.json(media);
+});
+
 router.get(['/posts/:id', '/images/:id'], (request, response) => {
   const params = imageIdSchema.parse(request.params);
   const query = mediaTypeQuerySchema.parse(request.query);
@@ -2032,21 +2062,42 @@ router.post(
   }
 );
 
+const bridgeTokenMutationRateLimiter = createRateLimiter({ windowMs: 60_000, max: 30 });
+const rotateBridgeTokenBodySchema = z.object({
+  expiresInDays: archiveBridgeTokenExpiresInDaysSchema.nullable().optional()
+}).strict();
+
 router.get(
   '/admin/archive-catalog/bridge-token',
   requireCapability('canAccessSettings', 'Admin access is required.'),
   (_request, response) => {
     const service = new ArchiveBridgeService();
-    response.json({ configured: service.isConfigured() });
+    response.json(service.getStatus());
   }
 );
 
 router.post(
   '/admin/archive-catalog/bridge-token',
   requireCapability('canManageLibrary', 'Admin access is required.'),
+  bridgeTokenMutationRateLimiter,
+  (request, response) => {
+    const body = rotateBridgeTokenBodySchema.parse(request.body === undefined ? {} : request.body);
+    const service = new ArchiveBridgeService();
+    const { token, expiresAt } = service.rotateTokenWithMetadata({
+      expiresInDays: body.expiresInDays
+    });
+    response.json({ token, expiresAt });
+  }
+);
+
+router.delete(
+  '/admin/archive-catalog/bridge-token',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  bridgeTokenMutationRateLimiter,
   (_request, response) => {
     const service = new ArchiveBridgeService();
-    response.json({ token: service.rotateToken() });
+    const { revokedAt } = service.revokeToken();
+    response.json({ ok: true, configured: false, revokedAt });
   }
 );
 

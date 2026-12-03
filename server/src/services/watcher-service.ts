@@ -5,6 +5,7 @@ import { getEffectiveExcludedFolderRules, matchesExcludedFolder, parseExcludedFo
 import { EXCLUDED_FOLDERS_SETTING_KEY } from '../constants/app-setting-keys.js';
 import { appSettingsRepository } from '../db/repositories.js';
 import { scannerService } from './scanner-service.js';
+import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { log } from './log-service.js';
 import { isStoragePersistentWritable } from '../db/database-open-guard.js';
 import { storageService } from './storage-service.js';
@@ -83,11 +84,13 @@ class WatcherService {
           await scannerService.scanAll('watcher', {
             allowDerivativeMigration: false
           });
+          invalidateGalleryStatisticsCache();
           return;
         }
 
         if (queued.length > 0) {
           await scannerService.scanChangedPaths(queued, 'watcher');
+          invalidateGalleryStatisticsCache();
         }
       }, 700);
     });

@@ -1,6 +1,6 @@
 # Security policy
 
-CosGallery is maintained in this repository by [Brilliant666](https://github.com/Brilliant666), with upstream Foldergram attribution and AGPL-3.0 preserved. No invented security mailbox or response-time guarantee is provided.
+CosGallery is maintained in this repository by [Daiobs](https://github.com/Daiobs), with upstream Foldergram attribution and AGPL-3.0 preserved. No invented security mailbox or response-time guarantee is provided.
 
 Report suspected vulnerabilities privately using GitHub's **Report a vulnerability** action if available. If private reporting is unavailable, contact the repository owner through an existing private channel to arrange a confidential report. Do not put credentials, personal paths, media lists, database copies or an exploitable private-instance link in public issues.
 

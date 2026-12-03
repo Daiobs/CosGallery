@@ -25,7 +25,7 @@ description: 从 CosGallery 源码安装本机服务，区分运行环境、媒�
 以下为 Windows PowerShell 示例，工作目录是新克隆的仓库根目录：
 
 ```powershell
-git clone https://github.com/Brilliant666/CosGallery.git
+git clone https://github.com/Daiobs/CosGallery.git
 cd CosGallery
 pnpm install --frozen-lockfile
 Copy-Item .env.example .env

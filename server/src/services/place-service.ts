@@ -528,24 +528,28 @@ export const geodataService = {
   }
 };
 
+export type ResolvedPlaceCandidate =
+  | { kind: 'clear' }
+  | { kind: 'skip' }
+  | { kind: 'city'; city: GeonamesCity };
+
 export const placeResolutionService = {
   placeSummary: toPlaceSummary,
   placeDetail: toPlaceDetail,
 
-  resolveImage(image: Pick<ImageRecord, 'id' | 'exif_json'>): PlaceSummary | null {
-    const exif = deserializeImageExifData(image.exif_json);
+  resolvePlaceCandidate(exifJson: string | null, imageId?: number): ResolvedPlaceCandidate {
+    const exif = deserializeImageExifData(exifJson);
     if (
       typeof exif?.latitude !== 'number' ||
       !Number.isFinite(exif.latitude) ||
       typeof exif.longitude !== 'number' ||
       !Number.isFinite(exif.longitude)
     ) {
-      imageRepository.assignPlace(image.id, null);
-      return null;
+      return { kind: 'clear' };
     }
 
     if (!geodataService.isPrepared()) {
-      return null;
+      return { kind: 'skip' };
     }
 
     let city: GeonamesCity | null;
@@ -553,17 +557,36 @@ export const placeResolutionService = {
       city = geodataService.findNearestCity(exif.latitude, exif.longitude);
     } catch (error) {
       log.info('Unable to query offline place data', {
-        imageId: image.id,
+        ...(imageId === undefined ? {} : { imageId }),
         error: error instanceof Error ? error.message : String(error)
       });
-      return null;
+      return { kind: 'skip' };
     }
 
     if (!city) {
+      return { kind: 'clear' };
+    }
+
+    return { kind: 'city', city };
+  },
+
+  applyResolvedPlaceCandidate(
+    image: Pick<ImageRecord, 'id'> & { place_id?: number | null },
+    candidate: ResolvedPlaceCandidate
+  ): PlaceSummary | null {
+    if (candidate.kind === 'skip') {
+      return null;
+    }
+
+    if (candidate.kind === 'clear') {
+      if (image.place_id === null && !imageRepository.hasRepresentativePostPlaceMismatch(image.id, null)) {
+        return null;
+      }
       imageRepository.assignPlace(image.id, null);
       return null;
     }
 
+    const { city } = candidate;
     const existing = placeRepository.getByGeonamesId(city.geonameId);
     const place = placeRepository.upsertCity({
       geonamesId: city.geonameId,
@@ -580,6 +603,11 @@ export const placeResolutionService = {
 
     imageRepository.assignPlace(image.id, place.id);
     return toPlaceSummary(place);
+  },
+
+  resolveImage(image: Pick<ImageRecord, 'id' | 'exif_json'> & { place_id?: number | null }): PlaceSummary | null {
+    const candidate = this.resolvePlaceCandidate(image.exif_json, image.id);
+    return this.applyResolvedPlaceCandidate(image, candidate);
   },
 
   rebuildAssignments(batchSize = 250) {

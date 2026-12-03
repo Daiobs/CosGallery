@@ -2,16 +2,19 @@ import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { hardenPrivateDirectory, hardenPrivateFile } from '../utils/private-fs-acl.js';
+
 // The database contains only authenticated ciphertext (or an explicit disabled
 // marker). The key is separate, startup-owned, and never part of an API view.
 export const LOCAL_INGEST_PASSWORD_SETTING_KEY = 'local_ingest.archive_password';
 const AAD = Buffer.from('cosgallery.local-ingest.archive-password.v1');
 const STORAGE_ERROR = 'Unable to read or protect the saved archive password';
+const KEY_FILENAME = 'local-ingest-archive-password.key';
 
 export class LocalIngestPasswordStore {
   constructor(private readonly privateRoot: string) {}
 
-  private key(create: boolean): Buffer {
+  private validatePrivateRoot(): string {
     const root = path.resolve(this.privateRoot);
     const ancestors: string[] = [];
     for (let current = root;; current = path.dirname(current)) {
@@ -24,17 +27,46 @@ export class LocalIngestPasswordStore {
         if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(STORAGE_ERROR);
       }
     }
-    if (create) fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-    const filename = path.join(root, 'local-ingest-archive-password.key');
-    if (create && !fs.existsSync(filename)) {
-      try {
-        fs.writeFileSync(filename, randomBytes(32), { flag: 'wx', mode: 0o600 });
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      }
-    }
+    return root;
+  }
+
+  private validateKeyFile(filename: string): void {
     const stat = fs.lstatSync(filename);
     if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1) throw new Error(STORAGE_ERROR);
+  }
+
+  ensurePrivatePermissions(): void {
+    try {
+      const root = this.validatePrivateRoot();
+      if (!fs.existsSync(root)) return;
+      hardenPrivateDirectory(root);
+      const filename = path.join(root, KEY_FILENAME);
+      if (fs.existsSync(filename)) {
+        this.validateKeyFile(filename);
+        hardenPrivateFile(filename);
+      }
+    } catch {
+      throw new Error(STORAGE_ERROR);
+    }
+  }
+
+  private key(create: boolean): Buffer {
+    const root = this.validatePrivateRoot();
+    const filename = path.join(root, KEY_FILENAME);
+    if (create) {
+      fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+      hardenPrivateDirectory(root);
+      if (!fs.existsSync(filename)) {
+        try {
+          fs.writeFileSync(filename, randomBytes(32), { flag: 'wx', mode: 0o600 });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        }
+      }
+      this.validateKeyFile(filename);
+      hardenPrivateFile(filename);
+    }
+    this.validateKeyFile(filename);
     const key = fs.readFileSync(filename);
     if (key.length !== 32) throw new Error(STORAGE_ERROR);
     return key;

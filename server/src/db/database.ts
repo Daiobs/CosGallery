@@ -39,7 +39,43 @@ export function withImmediateTransaction<T>(database: DatabaseSync, fn: () => T)
       storageService.reportDatabaseRuntimeError?.(error);
     }
     try {
-      database.exec('ROLLBACK');
+      if (database.isTransaction) {
+        database.exec('ROLLBACK');
+      }
+    } catch {
+      // Ignore secondary rollback failure when SQLite has already rolled back.
+    }
+    throw error;
+  }
+}
+
+const VALID_SAVEPOINT_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Runs a synchronous write callback inside a top-level `BEGIN IMMEDIATE` transaction
+ * (reserving the SQLite writer lock before any read so `busy_timeout` works cleanly
+ * instead of failing on a deferred read-to-write upgrade), or a nested `SAVEPOINT`
+ * when the caller already owns an active transaction.
+ */
+export function runInWriteTransaction<T>(
+  database: DatabaseSync,
+  savepointName: string,
+  fn: () => T
+): T {
+  if (!VALID_SAVEPOINT_NAME_RE.test(savepointName)) {
+    throw new Error(`Invalid SQLite savepoint name: ${savepointName}`);
+  }
+  if (!database.isTransaction) {
+    return withImmediateTransaction(database, fn);
+  }
+  database.exec(`SAVEPOINT ${savepointName}`);
+  try {
+    const result = fn();
+    database.exec(`RELEASE ${savepointName}`);
+    return result;
+  } catch (error) {
+    try {
+      database.exec(`ROLLBACK TO ${savepointName}; RELEASE ${savepointName}`);
     } catch {
       // Ignore secondary rollback failure when SQLite has already rolled back.
     }
@@ -64,7 +100,8 @@ function instrumentPersistentDatabaseErrors(db: DatabaseSync): DatabaseSync {
   const origPrepare = db.prepare.bind(db);
 
   db.exec = function guardedExec(sql: string): void {
-    const isRollback = sql.trim().toUpperCase() === 'ROLLBACK';
+    const normalizedSql = sql.trim().toUpperCase();
+    const isRollback = normalizedSql === 'ROLLBACK' || normalizedSql.startsWith('ROLLBACK TO ');
     if (!isRollback) {
       assertDatabaseNotBlockedInMemory();
     }
