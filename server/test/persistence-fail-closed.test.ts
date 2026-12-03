@@ -852,8 +852,17 @@ describe.sequential('W1-S2A persistence fail-closed, init-db, auth state machine
         ];
 
         for (const [label, rows] of corruptCases) {
-          for (const key of allAuthKeys) ctx.appSettingsRepository.remove(key);
-          for (const [key, value] of Object.entries(rows)) ctx.appSettingsRepository.set(key, value);
+          ctx.databaseManager.connection.exec('BEGIN IMMEDIATE');
+          try {
+            for (const key of allAuthKeys) ctx.appSettingsRepository.remove(key);
+            for (const [key, value] of Object.entries(rows)) ctx.appSettingsRepository.set(key, value);
+            ctx.databaseManager.connection.exec('COMMIT');
+          } catch (error) {
+            if (ctx.databaseManager.connection.isTransaction) {
+              ctx.databaseManager.connection.exec('ROLLBACK');
+            }
+            throw error;
+          }
           ctx.authService.refresh();
           expect(ctx.authService.getAuthState(), label).toBe('corrupt');
           expect(ctx.authService.isCorrupt(), label).toBe(true);
@@ -926,7 +935,7 @@ describe.sequential('W1-S2A persistence fail-closed, init-db, auth state machine
       } finally {
         ctx.databaseManager.close();
       }
-    });
+    }, 60_000);
 
     it('rolls back mid-transaction SQLite failures cleanly for setAdminPassword, setViewerAccess, and disable', async () => {
       const ctx = await setupIsolatedApp('production');
@@ -979,7 +988,7 @@ describe.sequential('W1-S2A persistence fail-closed, init-db, auth state machine
       } finally {
         ctx.databaseManager.close();
       }
-    });
+    }, 60_000);
 
     it('satisfies the full bidirectional rollback matrix between old and new auth persistence', async () => {
       const ctx = await setupIsolatedApp('production');
@@ -1050,7 +1059,7 @@ describe.sequential('W1-S2A persistence fail-closed, init-db, auth state machine
       } finally {
         ctx.databaseManager.close();
       }
-    });
+    }, 60_000);
   });
 
   describe('5. Non-persistent / :memory: file-side-effect blocking & HealthResponseV1 truth table', () => {

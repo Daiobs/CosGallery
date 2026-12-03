@@ -42,6 +42,7 @@ export async function requestTestApp(
           port: address.port,
           path: urlPath,
           method,
+          agent: false,
           headers: {
             ...(serializedBody === undefined ? {} : {
               'Content-Type': 'application/json',
@@ -90,6 +91,7 @@ export async function requestTestApp(
       request.end();
     });
   } finally {
+    server.closeIdleConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }
