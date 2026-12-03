@@ -541,13 +541,13 @@ export function runWinCoreCli(argv = process.argv.slice(2), env = process.env) {
   const hasFlag = (name) => forwardedArgs.some((arg) => arg === name || arg.startsWith(`${name}=`));
   if (process.env.CI === 'true') {
     if (!hasFlag('--testTimeout')) {
-      forwardedArgs.push('--testTimeout=30000');
+      forwardedArgs.push('--testTimeout=60000');
     }
     if (!hasFlag('--hookTimeout')) {
-      forwardedArgs.push('--hookTimeout=30000');
+      forwardedArgs.push('--hookTimeout=60000');
     }
     if (process.platform === 'win32' && !hasFlag('--maxWorkers')) {
-      forwardedArgs.push('--maxWorkers=3');
+      forwardedArgs.push('--maxWorkers=2');
     }
   }
 

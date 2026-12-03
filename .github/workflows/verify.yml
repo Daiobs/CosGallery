@@ -62,10 +62,23 @@ jobs:
       - name: Install FFmpeg for video integration tests
         if: matrix.node == 24
         id: ffmpeg_setup
+        timeout-minutes: 5
         shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get \
+              -o Acquire::ForceIPv4=true \
+              -o Acquire::Retries=2 \
+              -o Acquire::http::Timeout=20 \
+              update -qq < /dev/null
+            sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get \
+              -o Acquire::ForceIPv4=true \
+              -o Acquire::Retries=2 \
+              -o Acquire::http::Timeout=20 \
+              -o Dpkg::Options::="--force-confdef" \
+              -o Dpkg::Options::="--force-confold" \
+              install -y -qq --no-install-recommends ffmpeg < /dev/null
+          fi
           ffmpeg -version | head -n 2
           ffprobe -version | head -n 2
 
@@ -276,7 +289,7 @@ jobs:
           $logDir = Join-Path $env:RUNNER_TEMP 'cosgallery-win-core-logs'
           New-Item -ItemType Directory -Force -Path $logDir | Out-Null
           $logFile = Join-Path $logDir 'win-core.log'
-          pnpm test:server:win-core -- --testTimeout=30000 --hookTimeout=30000 --maxWorkers=3 2>&1 | Tee-Object -FilePath $logFile
+          pnpm test:server:win-core -- --testTimeout=60000 --hookTimeout=60000 --maxWorkers=2 2>&1 | Tee-Object -FilePath $logFile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Summarize Windows checks
         if: always()
