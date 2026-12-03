@@ -1744,7 +1744,16 @@ Errors:
 ### `POST /api/admin/rescan`
 
 Runs a manual scan against the current library and then starts the development
-watcher.
+watcher when `GALLERY_WATCH_ENABLED=true`.
+
+Optional JSON body:
+
+```json
+{
+  "repairDerivatives": false,
+  "confirmMissingDigest": "..."
+}
+```
 
 Success:
 
@@ -1761,10 +1770,14 @@ Success:
 
 Notes:
 
+- `repairDerivatives` defaults to `true` when omitted (preserving backward compatibility for callers posting an empty body so full derivative verification and repair still runs by default)
+- pass `"repairDerivatives": false` (as used by the quick change scan UI action) to skip unchanged folder derivative verification unless a prior cancelled scan left `scanner.derivative_repair_pending` active
 - in `SCAN_MEDIA_ERROR_MODE=skip`, a successful rescan can also return `"status": "completed_with_errors"` when supported media was skipped and reported
+- active cancellable full scans can be safely cancelled via `POST /api/admin/scan-operations/:id/cancel` (cancel-only; discards `DeferredAbsencePlan`, skips catalog refresh, and preserves safety-gate baselines)
 
 Errors:
 
+- `400` when the request body is malformed or `repairDerivatives` is not a boolean
 - `409` with the library-rebuild-required message when the gallery root changed
 - `403` for viewer sessions
 - `500` for scan failures surfaced from the scanner

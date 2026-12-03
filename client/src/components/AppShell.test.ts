@@ -254,14 +254,34 @@ describe('sidebar interaction state', () => {
     expect(document.body.querySelector('dialog.display-preferences-dialog')).toBeNull();
   });
 
-  it('keeps home shell active, marks nav inert, and auto-closes DisplayPreferencesDialog during a Home Reel overlay', async () => {
+  it('keeps home shell active, marks nav inert, and auto-closes DisplayPreferencesDialog and ScanActivityPanel during a Home Reel overlay', async () => {
     const pinia = createPinia();
     setActivePinia(pinia);
     const appStore = useAppStore(pinia);
+    appStore.$patch({
+      stats: {
+        scan: {
+          isScanning: true,
+          scanReason: 'manual',
+          phase: 'discovery',
+          discoveredFolders: 1,
+          processedFolders: 0,
+          discoveredImages: 1,
+          processedImages: 0,
+          operation: {
+            id: 'a5a784a8-63e4-44a7-9647-233ed410c317',
+            state: 'running',
+            controls: ['cancel']
+          }
+        }
+      } as unknown as AppStatus
+    });
     const router = createRouter({
       history: createMemoryHistory(),
       routes: [
         { path: '/', name: 'home', component: { template: '<p>Home</p>' } },
+        { path: '/library', name: 'library', component: { template: '<p>Library</p>' } },
+        { path: '/settings', name: 'settings', component: { template: '<p>Settings</p>' } },
         { path: '/reels/:id?', name: 'reels', meta: { shell: 'reels' }, component: { template: '<p>Reels</p>' } }
       ]
     });
@@ -270,12 +290,13 @@ describe('sidebar interaction state', () => {
     await router.isReady();
 
     const wrapper = mount(AppShell, {
+      attachTo: document.body,
       global: {
         plugins: [pinia, router],
         stubs: {
           SidebarNav: {
             emits: ['open-display-preferences'],
-            template: '<aside data-test="sidebar"><button data-test="open-display-prefs" @click="$emit(\'open-display-preferences\', $event.currentTarget)">More</button></aside>'
+            template: '<aside data-test="sidebar"><slot name="activity" /><button data-test="open-display-prefs" @click="$emit(\'open-display-preferences\', $event.currentTarget)">More</button></aside>'
           },
           TopNav: { template: '<nav data-test="top-nav" />' }
         }
@@ -283,15 +304,22 @@ describe('sidebar interaction state', () => {
     });
     await flushPromises();
 
-    // Open DisplayPreferencesDialog on Home, then open Home Reel overlay -> dialog must auto-dismiss.
+    // Open DisplayPreferencesDialog on Home, then open ScanActivityPanel -> mutually exclusive.
     await wrapper.get('[data-test="open-display-prefs"]').trigger('click');
     await flushPromises();
     expect(document.body.querySelector('dialog.display-preferences-dialog')).not.toBeNull();
 
+    await wrapper.get('[data-test="scan-activity-trigger"]').trigger('click');
+    await flushPromises();
+    expect(document.body.querySelector('dialog.display-preferences-dialog')).toBeNull();
+    expect(document.body.querySelector('#scan-activity-details')).not.toBeNull();
+
+    // Opening Home Reel overlay auto-closes ScanActivityPanel and marks nav inert.
     appStore.setReelModalBackground('/');
     await router.push('/reels/42?from=home');
     await flushPromises();
 
+    expect(document.body.querySelector('#scan-activity-details')).toBeNull();
     expect(document.body.querySelector('dialog.display-preferences-dialog')).toBeNull();
     expect(wrapper.get('.app-shell').classes()).toContain('app-shell--home');
     expect(wrapper.get('.app-shell').classes()).not.toContain('app-shell--reels');
@@ -299,6 +327,18 @@ describe('sidebar interaction state', () => {
     expect(wrapper.get('[data-test="sidebar"]').attributes('aria-hidden')).toBe('true');
     expect(wrapper.get('[data-test="top-nav"]').attributes('inert')).toBeDefined();
     expect(wrapper.get('[data-test="top-nav"]').attributes('aria-hidden')).toBe('true');
+
+    // Return to Home, open DisplayPreferencesDialog, then re-open Home Reel overlay -> auto-closes DisplayPreferencesDialog too.
+    await router.push('/');
+    await flushPromises();
+    await wrapper.get('[data-test="open-display-prefs"]').trigger('click');
+    await flushPromises();
+    expect(document.body.querySelector('dialog.display-preferences-dialog')).not.toBeNull();
+
+    appStore.setReelModalBackground('/');
+    await router.push('/reels/42?from=home');
+    await flushPromises();
+    expect(document.body.querySelector('dialog.display-preferences-dialog')).toBeNull();
 
     // Standalone Reels drops home shell and restores interactive nav.
     appStore.clearReelModalBackground();
