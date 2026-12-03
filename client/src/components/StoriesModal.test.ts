@@ -522,4 +522,51 @@ describe('StoriesModal', () => {
     expect(wrapper.text()).toContain(expectedFooterDate);
     expect(wrapper.text()).not.toContain('1 items · Latest');
   });
+
+  it('syncs native story video volumechange with appStore.videoMuted and restores volume on unmute', async () => {
+    const appStore = useAppStore();
+    appStore.setVideoMuted(true);
+
+    const videoItem = createVideoItem(811);
+    const capsule = createCapsule('mute-sync-stories', 'Mute Sync', videoItem);
+    const store = createStore([capsule], {
+      [capsule.id]: [videoItem]
+    });
+
+    const wrapper = mount(StoriesModal, {
+      props: {
+        items: [capsule],
+        initialId: capsule.id,
+        railSingularLabel: 'Story',
+        store
+      },
+      global: {
+        stubs: {
+          Avatar: { template: '<div data-test="avatar" />' },
+          ResilientImage: { template: '<img data-test="resilient-image" />' }
+        }
+      }
+    });
+
+    await flushPromises();
+    const video = wrapper.get('video.story-stage__video').element as HTMLVideoElement;
+    expect(video.muted).toBe(true);
+
+    video.muted = false;
+    video.volume = 1;
+    video.dispatchEvent(new Event('volumechange'));
+    await flushPromises();
+    expect(appStore.videoMuted).toBe(false);
+
+    video.volume = 0;
+    video.dispatchEvent(new Event('volumechange'));
+    await flushPromises();
+    expect(appStore.videoMuted).toBe(true);
+
+    appStore.setVideoMuted(false);
+    await flushPromises();
+    expect(video.muted).toBe(false);
+    expect(video.volume).toBe(1);
+    wrapper.unmount();
+  });
 });

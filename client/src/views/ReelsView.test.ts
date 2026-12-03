@@ -423,4 +423,33 @@ describe('ReelsView', () => {
     sidebar.remove();
     wrapper.unmount();
   });
+
+  it('keeps the deck mounted during initial loading and does not capture wheel events inside collection bookmark popovers', async () => {
+    const reelsStore = useReelsStore();
+    reelsStore.$patch({ items: [], activeReelId: null, initialized: false, loading: true });
+    let finishLoading!: () => void;
+    vi.spyOn(reelsStore, 'loadInitial').mockImplementation(() => new Promise((resolve) => { finishLoading = resolve; }));
+
+    const wrapper = mount(ReelsView, { attachTo: document.body });
+    await flushPromises();
+
+    // Deck stays mounted during initial loading (no text message card flash)
+    expect(wrapper.find('[data-test="reel-deck"]').exists()).toBe(true);
+    expect(wrapper.find('.reels-view__message-card').exists()).toBe(false);
+
+    // Wheel inside collection bookmark popover does not scroll the Reels deck
+    const popover = document.createElement('div');
+    popover.className = 'collection-bookmark__popover';
+    document.body.appendChild(popover);
+    popover.dispatchEvent(new WheelEvent('wheel', { deltaY: 200, bubbles: true, cancelable: true }));
+    expect(deckControls.navigateByWheel).not.toHaveBeenCalled();
+
+    reelsStore.$patch({ items: [createReelItem(101, 'alpha', 'Alpha')], activeReelId: 101, initialized: true, loading: false });
+    finishLoading();
+    await flushPromises();
+    expect(wrapper.find('[data-test="reel-deck"]').exists()).toBe(true);
+
+    popover.remove();
+    wrapper.unmount();
+  });
 });

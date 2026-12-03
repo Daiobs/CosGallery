@@ -1,143 +1,161 @@
 <template>
-  <article class="reel-player-card">
-    <div class="reel-player-card__stage">
-      <div
-        class="reel-player-card__surface"
-        :aria-label="active ? 'Toggle playback' : undefined"
-        :role="active ? 'button' : undefined"
-        :tabindex="active ? 0 : -1"
-        @click="handleSurfaceClick"
-        @keydown="handleSurfaceKeydown"
+  <ReelStage :width="item.width" :height="item.height">
+    <div
+      class="reel-player-card__surface"
+      :aria-label="active ? 'Toggle playback' : undefined"
+      :role="active ? 'button' : undefined"
+      :tabindex="active ? 0 : -1"
+      @click="handleSurfaceClick"
+      @keydown="handleSurfaceKeydown"
+    >
+      <media-player
+        v-if="vidstackReady"
+        ref="playerElement"
+        class="reel-player-card__player"
+        :src.prop="resolvedVideoSource"
+        :title.prop="item.filename"
+        :fullscreenOrientation.prop="'none'"
+        :playsInline.prop="true"
+        :muted.prop="appStore.videoMuted"
+        :storage.prop="videoMuteStorage"
+        :loop.prop="true"
+        :load="playerLoadMode"
+        preload="metadata"
+        @media-mute-request="appStore.setVideoMuted(true)"
+        @media-unmute-request="appStore.setVideoMuted(false)"
+        @media-volume-change-request="appStore.setVideoMuted($event.detail === 0)"
       >
-        <media-player
-          v-if="vidstackReady"
-          ref="playerElement"
-          class="reel-player-card__player"
-          :src.prop="videoSource"
-          :title.prop="item.filename"
-          :fullscreenOrientation.prop="'none'"
-          :playsInline.prop="true"
-          :muted.prop="appStore.videoMuted"
-          :loop.prop="true"
-          :load="playerLoadMode"
-          preload="metadata"
-        >
-            <media-provider :loaders.prop="originalLoaders" />
-          <media-poster
-            :src.prop="item.thumbnailUrl"
-            :alt.prop="item.filename"
-          />
-          <!-- TikTok-style bottom seek bar -->
-          <div class="reel-player-card__seekbar-shell">
-            <media-time-slider
-              class="reel-player-card__seekbar"
-              aria-label="Seek video"
-              @click.stop
-              @pointerdown.stop
-              @pointerup.stop
-            >
-              <div class="reel-player-card__seekbar-track" />
-              <div class="reel-player-card__seekbar-track reel-player-card__seekbar-progress" />
-              <div class="reel-player-card__seekbar-track reel-player-card__seekbar-fill" />
-              <div class="reel-player-card__seekbar-thumb" />
-            </media-time-slider>
-          </div>
-        </media-player>
-        <img
-          v-else
-          class="reel-player-card__poster-fallback"
-          :src="item.thumbnailUrl"
-          :alt="item.filename"
+        <media-provider :loaders.prop="playerLoaders" />
+        <media-poster
+          :src.prop="item.thumbnailUrl"
+          :alt.prop="item.filename"
         />
-
-        <div v-if="active && statusText" class="reel-player-card__status" role="status" aria-live="polite" @click.stop>
-          <span>{{ statusText }}</span>
-          <button v-if="state === 'blocked' || state === 'error'" type="button" @click.stop="toggle">
-            {{ state === 'blocked' ? '点击播放' : '重试' }}
-          </button>
-          <button v-if="canUsePreview" type="button" @click.stop="usePreview">使用兼容预览（可能需要转换）</button>
+        <!-- TikTok-style bottom seek bar -->
+        <div class="reel-player-card__seekbar-shell">
+          <media-time-slider
+            class="reel-player-card__seekbar"
+            aria-label="Seek video"
+            @click.stop
+            @pointerdown.stop
+            @pointerup.stop
+          >
+            <div class="reel-player-card__seekbar-track" />
+            <div class="reel-player-card__seekbar-track reel-player-card__seekbar-progress" />
+            <div class="reel-player-card__seekbar-track reel-player-card__seekbar-fill" />
+            <div class="reel-player-card__seekbar-thumb" />
+          </media-time-slider>
         </div>
+      </media-player>
+      <img
+        v-else
+        class="reel-player-card__poster-fallback"
+        :src="item.thumbnailUrl"
+        :alt="item.filename"
+      />
 
-        <div
-          v-if="showPausedIndicator"
-          class="reel-player-card__pause-indicator"
-          aria-hidden="true"
-        >
-          <span class="reel-player-card__pause-icon i-fluent-play-20-filled" />
-        </div>
+      <LocalVideoFeedback
+        :poster="item.thumbnailUrl"
+        :has-frame="hasFrame"
+        :pending="isPlaybackPending"
+        :failed="isPlaybackFailed"
+        :blocked="state === 'blocked'"
+        :status-message="statusText"
+        :can-use-preview="canUsePreview"
+        :active="active"
+        :spinner-delay="REEL_LOADING_SPINNER_DELAY_MS"
+        status-class="reel-player-card__status"
+        @retry="toggle"
+        @play="toggle"
+        @use-preview="usePreview"
+      />
 
-        <div class="reel-player-card__bottom-fade" aria-hidden="true" />
+      <ReelSkeleton
+        v-if="active && !hasFrame && !item.thumbnailUrl && !isPlaybackFailed && state !== 'blocked'"
+      />
 
-        <div
-          class="reel-player-card__overlay"
-          :class="{ 'reel-player-card__overlay--visible': active }"
-        >
-          <div class="reel-player-card__copy">
-            <RouterLink
-              class="reel-player-card__folder-row reel-player-card__folder-link"
-              :to="folderReadingRoute(item.folderSlug, item.creatorId)"
-              aria-label="Open folder"
-              @click.stop
-            >
-              <Avatar
-                class="reel-player-card__avatar"
-                :name="displayFolderTitle"
-                :src="folder?.avatarUrl ?? null"
-              />
-              <div class="reel-player-card__text">
-                <strong class="reel-player-card__folder-name">
-                  {{ displayFolderTitle }}
-                </strong>
-                <p class="reel-player-card__folder-description">
-                  {{ folderDescription }}
-                </p>
-              </div>
-            </RouterLink>
-          </div>
+      <div
+        v-if="showPausedIndicator && !isPlaybackPending && !isPlaybackFailed"
+        class="reel-player-card__pause-indicator"
+        aria-hidden="true"
+      >
+        <span class="reel-player-card__pause-icon i-fluent-play-20-filled" />
+      </div>
 
-          <div class="reel-player-card__controls">
-            <div
-              v-if="$slots['mobile-action-rail']"
-              class="reel-player-card__mobile-actions"
-            >
-              <slot name="mobile-action-rail" />
+      <div class="reel-player-card__bottom-fade" aria-hidden="true" />
+
+      <div
+        class="reel-player-card__overlay"
+        :class="{ 'reel-player-card__overlay--visible': active }"
+      >
+        <div class="reel-player-card__copy">
+          <RouterLink
+            class="reel-player-card__folder-row reel-player-card__folder-link"
+            :to="folderReadingRoute(item.folderSlug, item.creatorId)"
+            aria-label="Open folder"
+            @click.stop
+          >
+            <Avatar
+              class="reel-player-card__avatar"
+              :name="displayFolderTitle"
+              :src="folder?.avatarUrl ?? null"
+            />
+            <div class="reel-player-card__text">
+              <strong class="reel-player-card__folder-name">
+                {{ displayFolderTitle }}
+              </strong>
+              <p class="reel-player-card__folder-description">
+                {{ folderDescription }}
+              </p>
             </div>
+          </RouterLink>
+        </div>
 
-            <button
-              class="reel-player-card__sound-button"
-              type="button"
-              :aria-label="appStore.videoMuted ? 'Enable sound' : 'Mute sound'"
-              @click.stop="toggleSound"
-            >
-              <span
-                class="reel-player-card__sound-icon"
-                :class="
-                  appStore.videoMuted
-                    ? 'i-fluent-speaker-mute-16-regular'
-                    : 'i-fluent-speaker-2-16-regular'
-                "
-                aria-hidden="true"
-              />
-            </button>
+        <div class="reel-player-card__controls">
+          <div
+            v-if="$slots['mobile-action-rail']"
+            class="reel-player-card__mobile-actions"
+          >
+            <slot name="mobile-action-rail" />
           </div>
+
+          <button
+            class="reel-player-card__sound-button"
+            type="button"
+            :aria-label="appStore.videoMuted ? 'Enable sound' : 'Mute sound'"
+            @click.stop="toggleSound"
+          >
+            <span
+              class="reel-player-card__sound-icon"
+              :class="
+                appStore.videoMuted
+                  ? 'i-fluent-speaker-mute-16-regular'
+                  : 'i-fluent-speaker-2-16-regular'
+              "
+              aria-hidden="true"
+            />
+          </button>
         </div>
       </div>
     </div>
-  </article>
+  </ReelStage>
 </template>
 
 <script setup lang="ts">
 import { folderReadingRoute } from '../utils/work-gallery';
 
-import { computed, onBeforeUnmount, ref, shallowRef } from 'vue';
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import type { MediaProviderLoader } from 'vidstack';
 import type { MediaPlayerElement } from 'vidstack/elements';
 
-import { useAppStore } from '../stores/app';
+import { useLazyHlsLoader } from '../composables/useLazyHlsLoader';
+import { useNativeVideoMuteSync } from '../composables/useNativeVideoMuteSync';
 import { useReelPlayback } from '../composables/useReelPlayback';
+import { useVideoFrameReady } from '../composables/useVideoFrameReady';
+import { useAppStore } from '../stores/app';
 import type { ReelItem, FolderSummary } from '../types/api';
 import { formatFolderTitle } from '../utils/folder-titles';
+import { applyVideoMutePreference, createVideoMuteStorage } from '../utils/video-mute';
 import {
   ensureVidstackLoaded,
   getLoadedReelOriginalLoader,
@@ -145,6 +163,11 @@ import {
   loadReelOriginalLoader
 } from '../utils/vidstack-loader';
 import Avatar from './Avatar.vue';
+import LocalVideoFeedback from './LocalVideoFeedback.vue';
+import ReelSkeleton from './ReelSkeleton.vue';
+import ReelStage from './ReelStage.vue';
+
+const REEL_LOADING_SPINNER_DELAY_MS = 220;
 
 const props = defineProps<{
   item: ReelItem;
@@ -152,7 +175,9 @@ const props = defineProps<{
   active: boolean;
 }>();
 const appStore = useAppStore();
+const videoMuteStorage = createVideoMuteStorage(() => appStore.videoMuted);
 const playerElement = ref<MediaPlayerElement | null>(null);
+useNativeVideoMuteSync(playerElement, () => appStore.videoMuted, (muted) => appStore.setVideoMuted(muted));
 const vidstackReady = ref(isVidstackRegistered());
 const cachedReelOriginalLoader = getLoadedReelOriginalLoader();
 const originalLoaders = shallowRef<MediaProviderLoader[]>(cachedReelOriginalLoader ? [new cachedReelOriginalLoader()] : []);
@@ -192,6 +217,25 @@ onBeforeUnmount(() => {
 const { videoSource, state, statusText, toggle, play, canUsePreview, usePreview } = useReelPlayback(
   () => props.item, () => props.active, playerElement, () => appStore.videoMuted
 );
+const {
+  loaders: playerLoaders,
+  resolvedSource: resolvedVideoSource,
+  hlsError
+} = useLazyHlsLoader(() => videoSource.value, () => originalLoaders.value);
+const resolvedSourceKey = computed(() => {
+  if (!props.active) return null;
+  const src = resolvedVideoSource.value;
+  if (typeof src === 'string') return src ? `${props.item.mediaId}:${src}` : null;
+  if (src && typeof src === 'object' && 'src' in src && typeof src.src === 'string') {
+    return src.src ? `${props.item.mediaId}:${src.src}` : null;
+  }
+  return null;
+});
+const { hasFrame } = useVideoFrameReady(playerElement, () => resolvedSourceKey.value);
+const isPlaybackFailed = computed(() => state.value === 'error' || hlsError.value);
+const isPlaybackPending = computed(
+  () => state.value === 'resolving' || state.value === 'preparing' || state.value === 'buffering'
+);
 const playerLoadMode = computed(() => (props.active ? 'eager' : 'visible'));
 const showPausedIndicator = computed(() => props.active && state.value === 'paused');
 const displayFolderTitle = computed(() => formatFolderTitle(props.folder ?? props.item, appStore.nestedFolderTitleFormat));
@@ -199,6 +243,13 @@ const folderDescription = computed(() => {
   const segments = props.item.folderPath.replace(/\\/g, '/').split('/').filter(Boolean);
   return segments.at(-1) ? `${segments.at(-1)}/${props.item.filename}` : props.item.filename;
 });
+
+watch(
+  [playerElement, () => appStore.videoMuted],
+  ([player, muted]) => {
+    if (player) applyVideoMutePreference(player, muted);
+  }
+);
 
 function isInteractiveTarget(target: EventTarget | null): boolean {
   return target instanceof HTMLElement && Boolean(target.closest('a, button, media-time-slider'));
@@ -212,48 +263,16 @@ function handleSurfaceKeydown(event: KeyboardEvent) {
   void toggle();
 }
 function toggleSound() {
-  appStore.setVideoMuted(!appStore.videoMuted);
+  const nextMuted = !appStore.videoMuted;
+  appStore.setVideoMuted(nextMuted);
+  if (playerElement.value) {
+    applyVideoMutePreference(playerElement.value, nextMuted);
+  }
   if (props.active && playerElement.value?.paused) void play(true);
 }
 </script>
 
 <style scoped>
-.reel-player-card {
-  --reel-stage-gap: 0.75rem;
-  --reel-stage-inline-gap: 1.25rem;
-  --reel-stage-max-width: 24.4rem;
-  display: grid;
-  place-items: center;
-  box-sizing: border-box;
-  width: 100%;
-  height: 100%;
-  padding: calc(var(--reel-stage-gap) / 2) 0;
-  container-type: size;
-}
-
-.reel-player-card__stage {
-  position: relative;
-  justify-self: center;
-  align-self: center;
-  width: min(100%, var(--reels-desktop-stage-width, var(--reel-stage-max-width)));
-  height: auto;
-  max-height: 100%;
-  max-width: calc(100% - var(--reel-stage-inline-gap));
-  aspect-ratio: 9 / 16;
-  overflow: hidden;
-  border-radius: 0.6rem;
-  background: #000;
-  box-shadow: none;
-}
-
-@supports (width: 1cqw) {
-  .reel-player-card__stage {
-    /* Fit the card's actual content box, then derive height from width. Do not
-       independently clamp both axes: that overrides the 9:16 aspect ratio. */
-    width: min(calc(100cqw - var(--reel-stage-inline-gap)), calc(100cqh * 9 / 16));
-  }
-}
-
 .reel-player-card__surface {
   position: relative;
   display: block;
@@ -466,18 +485,6 @@ function toggleSound() {
 }
 
 @media (max-width: 768px) {
-  .reel-player-card {
-    --reel-stage-gap: 0;
-    --reel-stage-inline-gap: 0;
-    padding: 0;
-  }
-
-  .reel-player-card__stage {
-    max-width: none;
-    max-height: none;
-    border-radius: 0;
-  }
-
   .reel-player-card__overlay {
     display: block;
     padding: 0 4.85rem 1rem 1rem;

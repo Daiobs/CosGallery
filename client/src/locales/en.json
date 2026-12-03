@@ -1589,5 +1589,13 @@
     "loadFailed": "Unable to load work Trash.",
     "restoreAction": "Restore whole work",
     "permanentAction": "Permanently delete"
+  },
+  "streamingVideo": {
+    "loading": "Loading video...",
+    "unavailable": "This video could not be played.",
+    "retry": "Retry playback",
+    "play": "Play video",
+    "autoplayBlocked": "Autoplay was blocked by your browser. Click to play.",
+    "useCompatiblePreview": "Use compatible preview (may need conversion)"
   }
 }

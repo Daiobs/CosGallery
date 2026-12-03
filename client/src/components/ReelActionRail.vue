@@ -17,6 +17,13 @@
       />
     </button>
 
+    <CollectionBookmark
+      :key="item.postId"
+      :post-id="item.postId"
+      :resolve-item="resolveParentPostSummary"
+      placement="reels"
+    />
+
     <div class="reel-action-rail__info-wrap">
       <button
         class="reel-action-rail__button"
@@ -69,7 +76,8 @@ import { RouterLink } from 'vue-router';
 
 import { useAuthStore } from '../stores/auth';
 import { useLikesStore } from '../stores/likes';
-import type { ReelItem } from '../types/api';
+import type { CanonicalWorkSummary, ReelItem } from '../types/api';
+import CollectionBookmark from './CollectionBookmark.vue';
 
 const props = defineProps<{
   item: ReelItem;
@@ -89,12 +97,31 @@ const downloadOriginalMediaUrl = computed(() => props.item.originalDownloadUrl);
 const loadingParent = ref(false);
 const actionError = ref<string | null>(null);
 let actionGeneration = 0;
+let cachedParentSummary: CanonicalWorkSummary | null = null;
 watch(() => props.item.postId, () => {
   ++actionGeneration;
+  cachedParentSummary = null;
   loadingParent.value = false;
   actionError.value = null;
 });
 onBeforeUnmount(() => { ++actionGeneration; });
+
+async function resolveParentPostSummary(): Promise<CanonicalWorkSummary> {
+  const postId = props.item.postId;
+  if (cachedParentSummary && cachedParentSummary.id === postId) {
+    return cachedParentSummary;
+  }
+
+  const parent = await fetchPostSummary(postId);
+  if (parent.id !== postId || parent.representation !== 'summary') {
+    throw new Error(t('reels.rail.parentLoadError'));
+  }
+
+  if (props.item.postId === postId) {
+    cachedParentSummary = parent;
+  }
+  return parent;
+}
 
 async function handleLike() {
   const postId = props.item.postId;
@@ -111,9 +138,8 @@ async function handleLike() {
   const mode = authStore.likesMode;
   loadingParent.value = true;
   try {
-    const parent = await fetchPostSummary(postId);
+    const parent = await resolveParentPostSummary();
     if (turn !== actionGeneration || props.item.postId !== postId || authStore.likesMode !== mode || !authStore.canUseSavedItems) return;
-    if (parent.id !== postId || parent.representation !== 'summary') throw new Error(t('reels.rail.parentLoadError'));
     // A different control may have added this post while the summary loaded.
     if (!likesStore.isLiked(postId)) await likesStore.toggleLike(parent);
   } catch (error) {

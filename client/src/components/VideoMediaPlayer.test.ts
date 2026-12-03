@@ -48,7 +48,7 @@ describe('VideoMediaPlayer', () => {
     expect((wrapper.find('media-player').element as any).autoPlay).toBe(true);
   });
 
-  it('retries blocked audible autoplay while muted', async () => {
+  it('preserves the user mute preference and shows paused state when autoplay fails', async () => {
     const wrapper = mount(VideoMediaPlayer, {
       props: {
         src: '/test-video.mp4',
@@ -61,12 +61,39 @@ describe('VideoMediaPlayer', () => {
     });
 
     const playerEl = wrapper.find('media-player').element as any;
+    playerEl.muted = false;
     playerEl.play = vi.fn().mockResolvedValue(undefined);
     playerEl.dispatchEvent(new CustomEvent('auto-play-fail'));
-    await vi.waitFor(() => expect(playerEl.play).toHaveBeenCalled());
+    await wrapper.vm.$nextTick();
 
-    expect(playerEl.muted).toBe(true);
-    expect(wrapper.emitted('autoplay-muted')).toHaveLength(1);
+    expect(playerEl.play).not.toHaveBeenCalled();
+    expect(playerEl.muted).toBe(false);
+    expect(wrapper.emitted('mute-change')).toBeUndefined();
+    expect(wrapper.find('.video-media-player__pause-indicator').exists()).toBe(true);
+  });
+
+  it('emits mute-change from Vidstack mute/unmute/volume requests', async () => {
+    const wrapper = mount(VideoMediaPlayer, {
+      props: {
+        src: '/test-video.mp4',
+        muted: true
+      },
+      global: {
+        plugins: [i18n]
+      }
+    });
+
+    const playerEl = wrapper.find('media-player').element;
+    playerEl.dispatchEvent(new Event('media-unmute-request'));
+    playerEl.dispatchEvent(new Event('media-mute-request'));
+    const volEvent = new Event('media-volume-change-request');
+    Object.defineProperty(volEvent, 'detail', { value: 0 });
+    playerEl.dispatchEvent(volEvent);
+    const volNonZero = new Event('media-volume-change-request');
+    Object.defineProperty(volNonZero, 'detail', { value: 0.6 });
+    playerEl.dispatchEvent(volNonZero);
+
+    expect(wrapper.emitted('mute-change')).toEqual([[false], [true], [true], [false]]);
   });
 
   it('evaluates HD eligibility based on playbackStrategy, dimensions, and originalUrl', async () => {

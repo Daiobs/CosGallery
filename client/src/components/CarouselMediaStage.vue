@@ -20,6 +20,7 @@
         v-if="item.mediaType === 'video' && index === activeIndex"
         class="h-full w-full object-contain bg-black"
         :src="item.previewUrl"
+        :hls-url="item.hlsUrl"
         :media-id="nativeVideoPlayback ? item.imageId : undefined"
         :duration-ms="item.durationMs ?? undefined"
         :original-url="item.originalUrl"
@@ -31,8 +32,7 @@
         :muted="appStore.videoMuted"
         :autoplay="autoplay"
         variant="viewer"
-        @autoplay-muted="appStore.setVideoMuted(true)"
-        @toggle-mute="appStore.setVideoMuted(!appStore.videoMuted)"
+        @mute-change="appStore.setVideoMuted"
       />
       <ResilientImage
         v-else-if="index === activeIndex"

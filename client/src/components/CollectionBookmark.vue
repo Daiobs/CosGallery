@@ -19,7 +19,7 @@
       :aria-expanded="popoverOpen"
       :aria-label="buttonLabel"
       :title="buttonLabel"
-      :disabled="collectionsStore.isPending(item.id)"
+      :disabled="resolvingItem || collectionsStore.isPending(targetItemId)"
       @click.stop="handleBookmarkClick"
       @pointerdown="handlePointerDown"
       @pointerup="handlePointerUp"
@@ -56,7 +56,7 @@
             type="button"
             :aria-label="t('collections.bookmark.createCollection')"
             :title="t('collections.bookmark.createCollection')"
-            :disabled="creatingCollection || collectionsStore.isPending(item.id)"
+            :disabled="creatingCollection || resolvingItem || collectionsStore.isPending(targetItemId)"
             @click="startCreating"
           >
             <span class="i-fluent-add-16-filled" aria-hidden="true" />
@@ -73,7 +73,7 @@
             :placeholder="t('collections.bookmark.namePlaceholder')"
             @keydown.esc.stop.prevent="cancelCreating"
           />
-          <button class="collection-bookmark__submit" type="submit" :disabled="creatingCollection || collectionsStore.isPending(item.id)">
+          <button class="collection-bookmark__submit" type="submit" :disabled="creatingCollection || resolvingItem || collectionsStore.isPending(targetItemId)">
             <span class="i-fluent-checkmark-16-filled" aria-hidden="true" />
           </button>
         </form>
@@ -88,7 +88,7 @@
             :key="collection.slug"
             class="collection-bookmark__row"
             type="button"
-            :disabled="collectionsStore.isCollectionPending(collection.slug, item.id)"
+            :disabled="resolvingItem || collectionsStore.isCollectionPending(collection.slug, targetItemId)"
             @click="toggleCollection(collection.slug)"
           >
             <span class="collection-bookmark__cover">
@@ -122,8 +122,10 @@ import type { CollectionSummary, FeedItem, ImageDetail } from '../types/api';
 import ResilientImage from './ResilientImage.vue';
 
 const props = defineProps<{
-  item: FeedItem | ImageDetail;
-  placement: 'feed' | 'viewer';
+  item?: FeedItem | ImageDetail;
+  postId?: number;
+  resolveItem?: () => Promise<FeedItem>;
+  placement: 'feed' | 'viewer' | 'reels';
 }>();
 
 const { t } = useI18n();
@@ -134,10 +136,11 @@ const buttonElement = ref<HTMLButtonElement | null>(null);
 const popoverElement = ref<HTMLElement | null>(null);
 const createInputElement = ref<HTMLInputElement | null>(null);
 const popoverOpen = ref(false);
-const popoverPlacement = ref<'top' | 'bottom'>('top');
+const popoverPlacement = ref<'top' | 'bottom' | 'left'>('top');
 const popoverStyle = ref<Record<string, string>>({});
 const creating = ref(false);
 const creatingCollection = ref(false);
+const resolvingItem = ref(false);
 const collectionName = ref('');
 const localError = ref<string | null>(null);
 const quickError = ref<string | null>(null);
@@ -145,6 +148,7 @@ const longPressTimer = ref<ReturnType<typeof setTimeout> | null>(null);
 const suppressNextClick = ref(false);
 let openTimer: ReturnType<typeof setTimeout> | null = null;
 let closeTimer: ReturnType<typeof setTimeout> | null = null;
+let resolveGeneration = 0;
 const popoverViewportMargin = 12;
 const popoverGap = 10;
 const popoverOpenDelayMs = 1000;
@@ -152,12 +156,13 @@ const popoverMinHeightPx = 116;
 const popoverPreferredMaxHeightPx = 324;
 const popoverArrowEdgePaddingPx = 20;
 
+const targetItemId = computed(() => props.postId ?? props.item?.id ?? 0);
 const canUseCollections = computed(() => authStore.canUseSharedCollections || authStore.canUseLocalCollections);
-const isSaved = computed(() => collectionsStore.isSaved(props.item.id));
+const isSaved = computed(() => collectionsStore.isSaved(targetItemId.value));
 const buttonLabel = computed(() =>
   isSaved.value ? t('collections.bookmark.removeSavedPost') : t('collections.bookmark.savePost')
 );
-const memberships = computed(() => collectionsStore.membershipByImageId[props.item.id]?.items ?? collectionsStore.items.map((collection) => ({
+const memberships = computed(() => collectionsStore.membershipByImageId[targetItemId.value]?.items ?? collectionsStore.items.map((collection) => ({
   ...collection,
   containsImage: collection.isDefault && isSaved.value
 })));
@@ -166,14 +171,23 @@ const customMemberships = computed(() => memberships.value.filter((collection) =
 watch(
   () => props.item,
   (item) => {
-    collectionsStore.syncSavedState(item);
+    if (item) {
+      collectionsStore.syncSavedState(item);
+    }
   },
   {
     immediate: true
   }
 );
 
-watch(() => props.item.id, () => { quickError.value = null; });
+watch(targetItemId, () => {
+  resolveGeneration += 1;
+  resolvingItem.value = false;
+  quickError.value = null;
+  if (popoverOpen.value) {
+    closePopover();
+  }
+});
 
 function clearCloseTimer() {
   if (closeTimer) {
@@ -213,12 +227,16 @@ function scheduleClose() {
 async function openPopover() {
   clearOpenTimer();
   clearCloseTimer();
+  const id = targetItemId.value;
+  if (!id) return;
   popoverOpen.value = true;
   localError.value = null;
   await nextTick();
   updatePopoverPosition();
-  await collectionsStore.fetchMembership(props.item.id).catch((error) => {
-    localError.value = error instanceof Error ? error.message : t('collections.bookmark.errors.loadCollections');
+  await collectionsStore.fetchMembership(id).catch((error) => {
+    if (targetItemId.value === id) {
+      localError.value = error instanceof Error ? error.message : t('collections.bookmark.errors.loadCollections');
+    }
   });
   await nextTick();
   updatePopoverPosition();
@@ -253,6 +271,26 @@ function updatePopoverPosition() {
   const popoverRect = popover.getBoundingClientRect();
   const measuredWidth = popoverRect.width || popover.offsetWidth;
   const measuredHeight = popoverRect.height || popover.offsetHeight || popoverPreferredMaxHeightPx;
+
+  const leftOfButton = buttonRect.left - measuredWidth - popoverGap;
+  if (props.placement === 'reels' && window.innerWidth > 768 && leftOfButton >= popoverViewportMargin) {
+    const maxHeight = Math.min(window.innerHeight - 2 * popoverViewportMargin, popoverPreferredMaxHeightPx);
+    const height = Math.min(measuredHeight, maxHeight);
+    const buttonCenter = buttonRect.top + buttonRect.height / 2;
+    const top = clamp(buttonCenter - height / 2, popoverViewportMargin, window.innerHeight - height - popoverViewportMargin);
+    const arrowTop = clamp(buttonCenter - top, popoverArrowEdgePaddingPx, height - popoverArrowEdgePaddingPx);
+
+    popoverPlacement.value = 'left';
+    popoverStyle.value = {
+      '--collection-bookmark-arrow-top': `${Math.round(arrowTop)}px`,
+      left: `${Math.round(leftOfButton)}px`,
+      top: `${Math.round(top)}px`,
+      minHeight: `${Math.min(popoverMinHeightPx, Math.round(maxHeight))}px`,
+      maxHeight: `${Math.round(maxHeight)}px`
+    };
+    return;
+  }
+
   const availableAbove = Math.max(buttonRect.top - popoverViewportMargin - popoverGap, 0);
   const availableBelow = Math.max(window.innerHeight - buttonRect.bottom - popoverViewportMargin - popoverGap, 0);
   const nextPlacement = availableAbove >= measuredHeight || availableAbove >= availableBelow ? 'top' : 'bottom';
@@ -327,6 +365,37 @@ function handleFocusOut(event: FocusEvent) {
   }
 }
 
+async function resolveActionItem(): Promise<FeedItem | null> {
+  if (props.item) {
+    return props.item;
+  }
+  if (!props.resolveItem) {
+    return null;
+  }
+
+  const expectedId = targetItemId.value;
+  if (!expectedId || resolvingItem.value) {
+    return null;
+  }
+
+  const turn = ++resolveGeneration;
+  resolvingItem.value = true;
+  try {
+    const resolved = await props.resolveItem();
+    if (turn !== resolveGeneration || targetItemId.value !== expectedId) {
+      return null;
+    }
+    if (resolved.id !== expectedId) {
+      throw new Error(t('reels.rail.parentLoadError'));
+    }
+    return resolved;
+  } finally {
+    if (turn === resolveGeneration) {
+      resolvingItem.value = false;
+    }
+  }
+}
+
 async function handleBookmarkClick() {
   clearOpenTimer();
   if (suppressNextClick.value) {
@@ -334,13 +403,19 @@ async function handleBookmarkClick() {
     return;
   }
 
-  const item = props.item;
+  const expectedId = targetItemId.value;
+  if (!expectedId || resolvingItem.value || collectionsStore.isPending(expectedId)) {
+    return;
+  }
+
   quickError.value = null;
   try {
+    const item = await resolveActionItem();
+    if (!item || targetItemId.value !== expectedId) return;
     const error = await collectionsStore.toggleDefaultSave(item);
-    if (props.item.id === item.id) quickError.value = error ?? null;
+    if (targetItemId.value === expectedId) quickError.value = error ?? null;
   } catch (error) {
-    if (props.item.id === item.id) {
+    if (targetItemId.value === expectedId) {
       quickError.value = error instanceof Error ? error.message : t('collections.detail.edit.updateError');
     }
   }
@@ -376,7 +451,7 @@ function clearLongPressTimer() {
 }
 
 async function startCreating() {
-  if (creatingCollection.value || collectionsStore.isPending(props.item.id)) return;
+  if (creatingCollection.value || resolvingItem.value || collectionsStore.isPending(targetItemId.value)) return;
   creating.value = true;
   localError.value = null;
   await nextTick();
@@ -391,8 +466,9 @@ function cancelCreating() {
 }
 
 async function submitCreate() {
-  if (creatingCollection.value) return;
-  if (collectionsStore.isPending(props.item.id)) {
+  const expectedId = targetItemId.value;
+  if (creatingCollection.value || resolvingItem.value || !expectedId) return;
+  if (collectionsStore.isPending(expectedId)) {
     localError.value = t('collections.bookmark.errors.busy');
     return;
   }
@@ -406,28 +482,38 @@ async function submitCreate() {
   localError.value = null;
 
   try {
-    await collectionsStore.createAndAdd(name, props.item);
+    const item = await resolveActionItem();
+    if (!item || targetItemId.value !== expectedId) return;
+    await collectionsStore.createAndAdd(name, item);
     collectionName.value = '';
     closePopover();
   } catch (error) {
-    localError.value = error instanceof Error ? error.message : t('collections.detail.edit.createError');
-    await nextTick();
-    updatePopoverPosition();
+    if (targetItemId.value === expectedId) {
+      localError.value = error instanceof Error ? error.message : t('collections.detail.edit.createError');
+      await nextTick();
+      updatePopoverPosition();
+    }
   } finally {
     creatingCollection.value = false;
   }
 }
 
 async function toggleCollection(slug: string) {
+  const expectedId = targetItemId.value;
+  if (resolvingItem.value || !expectedId) return;
   localError.value = null;
 
   try {
-    await collectionsStore.toggleCollectionMembership(slug, props.item);
+    const item = await resolveActionItem();
+    if (!item || targetItemId.value !== expectedId) return;
+    await collectionsStore.toggleCollectionMembership(slug, item);
     if (!creating.value) {
       closePopover();
     }
   } catch (error) {
-    localError.value = error instanceof Error ? error.message : t('collections.detail.edit.updateError');
+    if (targetItemId.value === expectedId) {
+      localError.value = error instanceof Error ? error.message : t('collections.detail.edit.updateError');
+    }
   }
 }
 
@@ -445,6 +531,7 @@ watch(popoverOpen, (isOpen) => {
 });
 
 onBeforeUnmount(() => {
+  resolveGeneration += 1;
   clearOpenTimer();
   clearCloseTimer();
   clearLongPressTimer();

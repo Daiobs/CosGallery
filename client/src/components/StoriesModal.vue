@@ -171,6 +171,7 @@
               @pause="handleStoryVideoPause"
               @play="handleStoryVideoPlay"
               @timeupdate="handleStoryVideoTimeUpdate"
+              @volumechange="handleStoryVideoVolumeChange"
             />
             <ResilientImage
               v-else-if="displayImage"
@@ -263,6 +264,7 @@ import type { FeedItem, RailCapsule, RailViewerStoreContract } from '../types/ap
 import { useAppStore } from '../stores/app';
 import { formatFolderTitle } from '../utils/folder-titles';
 import { getOriginalMediaDownloadUrl } from '../utils/original-media';
+import { applyVideoMutePreference } from '../utils/video-mute';
 import Avatar from './Avatar.vue';
 import ResilientImage from './ResilientImage.vue';
 
@@ -724,7 +726,7 @@ function syncMediaPlayback() {
     return;
   }
 
-  player.muted = appStore.videoMuted;
+  applyVideoMutePreference(player, appStore.videoMuted);
 
   if (isPaused.value) {
     player.pause();
@@ -732,9 +734,28 @@ function syncMediaPlayback() {
   }
 
   void player.play().catch(() => {
-    // Ignore autoplay rejections so the viewer can continue advancing.
+    // Preserve the shared sound preference if the browser blocks autoplay.
   });
 }
+
+function handleStoryVideoVolumeChange(event: Event) {
+  const player = event.currentTarget as HTMLVideoElement | null;
+  if (!player || displayImage.value?.mediaType !== 'video') {
+    return;
+  }
+
+  const muted = player.muted || player.volume === 0;
+  if (muted !== appStore.videoMuted) {
+    appStore.setVideoMuted(muted);
+  }
+}
+
+watch(
+  [videoElement, () => appStore.videoMuted],
+  ([player, muted]) => {
+    if (player) applyVideoMutePreference(player, muted);
+  }
+);
 
 function handleStoryVideoLoadedMetadata() {
   syncStoryVideoTiming();

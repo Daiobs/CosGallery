@@ -443,6 +443,38 @@ describe('PostViewer', () => {
     expect(wrapper.find('.viewer__pause-indicator').exists()).toBe(true);
   });
 
+  it('preserves unmuted preference on blocked autoplay and syncs Vidstack mute requests', async () => {
+    const appStore = useAppStore();
+    appStore.setVideoMuted(false);
+
+    const wrapper = mount(PostViewer, {
+      props: {
+        image: createVideoDetail(28),
+        isModal: true
+      },
+      global: { stubs: globalStubs }
+    });
+
+    const player = wrapper.get('media-player').element as unknown as FakeMediaPlayerElement;
+    player.play = vi.fn(async () => {
+      player.playCallCount += 1;
+      player.paused = true;
+      throw new DOMException('blocked', 'NotAllowedError');
+    });
+
+    player.dispatchEvent(new Event('can-play'));
+    await flushPromises();
+
+    expect(appStore.videoMuted).toBe(false);
+    expect(wrapper.find('.viewer__pause-indicator').exists()).toBe(true);
+
+    player.dispatchEvent(new Event('media-mute-request'));
+    expect(appStore.videoMuted).toBe(true);
+    player.dispatchEvent(new Event('media-unmute-request'));
+    expect(appStore.videoMuted).toBe(false);
+    wrapper.unmount();
+  });
+
   it('shows an inline caption edit button in the summary instead of the footer actions', () => {
     const wrapper = mount(PostViewer, {
       props: {

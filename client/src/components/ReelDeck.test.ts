@@ -55,6 +55,28 @@ describe('ReelDeck localization', () => {
 
     expect(wrapper.get('section.reel-deck').attributes('aria-label')).toBe(expectedAria);
     expect(wrapper.get('[role="status"]').text()).toBe(expectedLoading);
+    expect(wrapper.find('.reel-deck__panel--loading-more .reel-skeleton').exists()).toBe(true);
+    expect(wrapper.find('.reel-deck__status').exists()).toBe(false);
+  });
+
+  it('renders an initial proportional ReelSkeleton stage when loading with no items yet', () => {
+    i18n.global.locale.value = 'en';
+    const wrapper = mount(ReelDeck, {
+      props: {
+        items: [],
+        folders: [],
+        activeReelId: null,
+        loading: true
+      },
+      global: {
+        stubs: {
+          ReelPlayerCard: true
+        }
+      }
+    });
+
+    expect(wrapper.find('.reel-deck__panel--skeleton .reel-player-card__stage').exists()).toBe(true);
+    expect(wrapper.find('.reel-deck__panel--skeleton .reel-skeleton[role="status"]').exists()).toBe(true);
   });
 
   it('windows mounted ReelPlayerCard instances to activeIndex ± 2 while keeping all scroll-snap panels in DOM', async () => {

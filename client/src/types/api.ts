@@ -76,6 +76,7 @@ export interface PostMediaItem {
   isAnimated: boolean | null;
   thumbnailUrl: string;
   previewUrl: string;
+  hlsUrl?: string | null;
   playbackStrategy?: 'preview' | 'original' | null;
   originalUrl?: string;
   mimeType?: string;
@@ -98,6 +99,7 @@ export interface ReelPlayback {
   remuxUrl?: string | null;
   remuxMimeType?: string | null;
   remuxReady?: boolean;
+  hlsUrl?: string | null;
 }
 
 export interface FeedItem {
@@ -121,6 +123,7 @@ export interface FeedItem {
   isAnimated?: boolean | null;
   thumbnailUrl: string;
   previewUrl: string;
+  hlsUrl?: string | null;
   sortTimestamp: number;
   takenAt: number | null;
   isSaved?: boolean;
@@ -383,6 +386,7 @@ export interface SharedFeedItem {
   isAnimated?: boolean | null;
   thumbnailUrl: string;
   previewUrl: string;
+  hlsUrl?: string | null;
   sortTimestamp: number;
   postType?: PostType;
   itemCount?: number;
@@ -405,6 +409,7 @@ export interface SharedImageDetail {
   isAnimated?: boolean | null;
   thumbnailUrl: string;
   previewUrl: string;
+  hlsUrl?: string | null;
   sortTimestamp: number;
   nextImageId: number | null;
   previousImageId: number | null;

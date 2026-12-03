@@ -3,6 +3,8 @@ import type { MediaPlayerElement } from 'vidstack/elements';
 import type { PlayerSrc } from 'vidstack';
 import { fetchReelPlayback } from '../api/gallery';
 import type { ReelPlayback } from '../types/api';
+import { HLS_MIME_TYPE, isHlsUrl, normalizeMimeType } from '../utils/hls-detection';
+import { applyVideoMutePreference } from '../utils/video-mute';
 
 export interface VideoPlaybackItem { mediaId: number; previewUrl: string }
 
@@ -50,11 +52,12 @@ export function useVideoPlayback(
   const canUsePreview = computed(() => state.value === 'error' && Boolean(plan.value)
     && source.value !== plan.value?.previewUrl);
 
-  function selectSource(url: string, mime = 'video/mp4') {
+  function selectSource(url: string, mime?: string | null) {
     epoch += 1;
     pendingPlay = null;
     attemptedSources.add(url);
-    sourceMime.value = mime.split(';')[0]!.trim();
+    const resolvedMime = mime ? normalizeMimeType(mime) : (isHlsUrl(url) ? HLS_MIME_TYPE : 'video/mp4');
+    sourceMime.value = resolvedMime || 'video/mp4';
     source.value = url;
     state.value = 'preparing';
   }
@@ -79,6 +82,8 @@ export function useVideoPlayback(
         selectSource(candidate.originalUrl!, candidate.originalMimeType!);
       } else if (canPlayRemux(candidate)) {
         selectSource(candidate.remuxUrl!, candidate.remuxMimeType!);
+      } else if (candidate.hlsUrl) {
+        selectSource(candidate.hlsUrl, HLS_MIME_TYPE);
       } else {
         selectSource(candidate.previewUrl);
       }
@@ -145,6 +150,10 @@ export function useVideoPlayback(
       void chooseFallback(true);
       return;
     }
+    if ((code === 4 || name === 'NotSupportedError') && plan.value?.hlsUrl && source.value === plan.value.hlsUrl) {
+      void chooseFallback(false);
+      return;
+    }
     state.value = 'error';
   }
 
@@ -173,7 +182,7 @@ export function useVideoPlayback(
     if (gesture) { userPaused = false; state.value = 'preparing'; }
     const token = epoch;
     pendingPlay = token;
-    target.muted = muted();
+    applyVideoMutePreference(target, muted());
     try {
       await target.play();
       if (token === epoch && target === player.value && active() && !userPaused && !target.paused) state.value = 'playing';
