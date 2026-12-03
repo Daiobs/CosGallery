@@ -1,8 +1,10 @@
-import { mount } from '@vue/test-utils';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { flushPromises, mount } from '@vue/test-utils';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 
 import { i18n } from '../locales';
+import { HLS_MIME_TYPE } from '../utils/hls-detection';
+import * as vidstackLoader from '../utils/vidstack-loader';
 import VideoMediaPlayer from './VideoMediaPlayer.vue';
 
 if (!customElements.get('media-player')) {
@@ -12,6 +14,12 @@ if (!customElements.get('media-player')) {
 describe('VideoMediaPlayer', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
+    vidstackLoader.resetVidstackLoaderForTests();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vidstackLoader.resetVidstackLoaderForTests();
   });
 
   it('renders media player with VideoProgressFooter and swipe-ignore tags', () => {
@@ -232,5 +240,51 @@ describe('VideoMediaPlayer', () => {
 
     wrapper.unmount();
     expect(mockPlayer.pause).toHaveBeenCalled();
+  });
+
+  it('retries failed HLS chunk import when user clicks retry on the same HLS source', async () => {
+    class FakeHlsLoader {
+      readonly name = 'fake-hls';
+      target: HTMLElement | null = null;
+      canPlay() { return true; }
+      mediaType() { return 'video' as const; }
+      async load() { return {} as any; }
+    }
+
+    const loadSpy = vi
+      .spyOn(vidstackLoader, 'loadHlsManifestLoader')
+      .mockRejectedValueOnce(new Error('network error'))
+      .mockResolvedValueOnce(FakeHlsLoader as any);
+
+    const wrapper = mount(VideoMediaPlayer, {
+      props: {
+        src: '/test-video.mp4',
+        hlsUrl: 'https://pub.r2.dev/works/77/master.m3u8',
+        poster: '/test-poster.webp'
+      },
+      global: {
+        plugins: [i18n]
+      }
+    });
+
+    await flushPromises();
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+    const retryBtn = wrapper.find('[data-test="retry-playback"]');
+    expect(retryBtn.exists()).toBe(true);
+
+    const playerEl = wrapper.find('media-player').element as HTMLElement & { play?: () => Promise<void>; src?: unknown };
+    playerEl.play = vi.fn().mockResolvedValue(undefined);
+
+    await retryBtn.trigger('click');
+    await flushPromises();
+
+    expect(loadSpy).toHaveBeenCalledTimes(2);
+    expect(wrapper.find('[data-test="retry-playback"]').exists()).toBe(false);
+    expect(playerEl.src).toEqual({
+      src: 'https://pub.r2.dev/works/77/master.m3u8',
+      type: HLS_MIME_TYPE
+    });
+    expect(playerEl.play).toHaveBeenCalledTimes(1);
+    wrapper.unmount();
   });
 });

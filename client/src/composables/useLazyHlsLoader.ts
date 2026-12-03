@@ -21,36 +21,64 @@ export function useLazyHlsLoader(
   const hlsLoader = shallowRef<MediaProviderLoader | null>(cached ? new cached() : null);
   const hlsError = ref(false);
   let active = true;
+  let loadRequestId = 0;
 
   const needsHls = computed(() => isHlsSource(source()));
 
+  const sourceWatchKey = computed(() => {
+    if (!needsHls.value) return '';
+    const raw = source();
+    if (typeof raw === 'string') return raw;
+    if (raw && typeof raw === 'object' && 'src' in raw && typeof raw.src === 'string') {
+      return raw.src;
+    }
+    return 'hls';
+  });
+
+  async function ensureLoaded(): Promise<boolean> {
+    if (!needsHls.value) {
+      loadRequestId += 1;
+      hlsError.value = false;
+      return true;
+    }
+    if (hlsLoader.value) {
+      hlsError.value = false;
+      return true;
+    }
+
+    const existing = getLoadedHlsManifestLoader();
+    if (existing) {
+      hlsLoader.value = new existing();
+      hlsError.value = false;
+      return true;
+    }
+
+    const requestId = ++loadRequestId;
+    hlsError.value = false;
+    try {
+      const LoaderClass = await loadHlsManifestLoader();
+      if (!active || requestId !== loadRequestId || !needsHls.value) return false;
+      hlsLoader.value = new LoaderClass();
+      hlsError.value = false;
+      return true;
+    } catch {
+      if (!active || requestId !== loadRequestId || !needsHls.value) return false;
+      hlsError.value = true;
+      return false;
+    }
+  }
+
   watch(
-    needsHls,
-    async (isHls) => {
-      if (!isHls) {
-        hlsError.value = false;
-        return;
-      }
-      if (hlsLoader.value) return;
-
-      const existing = getLoadedHlsManifestLoader();
-      if (existing) {
-        hlsLoader.value = new existing();
-        return;
-      }
-
-      try {
-        const LoaderClass = await loadHlsManifestLoader();
-        if (!active) return;
-        hlsLoader.value = new LoaderClass();
-        hlsError.value = false;
-      } catch {
-        if (!active) return;
-        hlsError.value = true;
-      }
+    sourceWatchKey,
+    () => {
+      void ensureLoaded();
     },
     { immediate: true }
   );
+
+  function retry(): Promise<boolean> {
+    return ensureLoaded();
+  }
 
   const loaders = computed<MediaProviderLoader[]>(() => {
     const extra = baseLoaders?.() ?? [];
@@ -80,6 +108,7 @@ export function useLazyHlsLoader(
     hlsReady,
     hlsError,
     loaders,
-    resolvedSource
+    resolvedSource,
+    retry
   };
 }

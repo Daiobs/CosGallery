@@ -172,4 +172,97 @@ describe('HlsManifestLoader & useLazyHlsLoader', () => {
 
     wrapper.unmount();
   });
+
+  it('retries dynamic HLS loader import for the same HLS source after a failure and recovers on success', async () => {
+    const loadSpy = vi
+      .spyOn(vidstackLoader, 'loadHlsManifestLoader')
+      .mockRejectedValueOnce(new Error('transient chunk fetch error'))
+      .mockResolvedValueOnce(HlsManifestLoader);
+
+    const source = ref<{ src: string; type: string }>({
+      src: 'https://pub.r2.dev/works/99/master.m3u8',
+      type: HLS_MIME_TYPE
+    });
+    let api!: ReturnType<typeof useLazyHlsLoader>;
+
+    const Host = defineComponent({
+      setup() {
+        api = useLazyHlsLoader(() => source.value as any);
+        return {};
+      },
+      template: '<div />'
+    });
+
+    const wrapper = mount(Host);
+    await flushPromises();
+
+    // First load fails: hlsError is raised and source remains gated so CDN fallback cannot race.
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+    expect(api.hlsError.value).toBe(true);
+    expect(api.hlsReady.value).toBe(false);
+    expect(api.loaders.value).toEqual([]);
+    expect(api.resolvedSource.value).toBe('');
+
+    // Retry for the exact same HLS source: re-triggers dynamic import and succeeds.
+    const retried = await api.retry();
+    await flushPromises();
+
+    expect(retried).toBe(true);
+    expect(loadSpy).toHaveBeenCalledTimes(2);
+    expect(api.hlsError.value).toBe(false);
+    expect(api.hlsReady.value).toBe(true);
+    expect(api.loaders.value).toHaveLength(1);
+    expect(api.loaders.value[0]).toBeInstanceOf(HlsManifestLoader);
+    expect(api.resolvedSource.value).toEqual({
+      src: 'https://pub.r2.dev/works/99/master.m3u8',
+      type: HLS_MIME_TYPE
+    });
+
+    wrapper.unmount();
+  });
+
+  it('re-triggers HLS loader import when switching to a different HLS source after a previous failure', async () => {
+    const loadSpy = vi
+      .spyOn(vidstackLoader, 'loadHlsManifestLoader')
+      .mockRejectedValueOnce(new Error('first chunk error'))
+      .mockResolvedValueOnce(HlsManifestLoader);
+
+    const source = ref<{ src: string; type: string }>({
+      src: 'https://pub.r2.dev/works/1/master.m3u8',
+      type: HLS_MIME_TYPE
+    });
+    let api!: ReturnType<typeof useLazyHlsLoader>;
+
+    const Host = defineComponent({
+      setup() {
+        api = useLazyHlsLoader(() => source.value as any);
+        return {};
+      },
+      template: '<div />'
+    });
+
+    const wrapper = mount(Host);
+    await flushPromises();
+
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+    expect(api.hlsError.value).toBe(true);
+    expect(api.resolvedSource.value).toBe('');
+
+    // Switching directly to another .m3u8 source clears the stuck failure and retries loading.
+    source.value = {
+      src: 'https://pub.r2.dev/works/2/master.m3u8',
+      type: HLS_MIME_TYPE
+    };
+    await flushPromises();
+
+    expect(loadSpy).toHaveBeenCalledTimes(2);
+    expect(api.hlsError.value).toBe(false);
+    expect(api.hlsReady.value).toBe(true);
+    expect(api.resolvedSource.value).toEqual({
+      src: 'https://pub.r2.dev/works/2/master.m3u8',
+      type: HLS_MIME_TYPE
+    });
+
+    wrapper.unmount();
+  });
 });

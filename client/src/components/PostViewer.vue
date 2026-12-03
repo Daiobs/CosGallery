@@ -827,7 +827,8 @@ import { folderReadingRoute } from '../utils/work-gallery';
   const {
     loaders: viewerVideoLoaders,
     resolvedSource: videoSource,
-    hlsError: viewerVideoHlsError
+    hlsError: viewerVideoHlsError,
+    retry: retryViewerVideoHls
   } = useLazyHlsLoader(() => (shouldLoadViewerVidstack.value ? rawVideoSource.value : ''))
   const { hasFrame: hasViewerVideoFrame } = useVideoFrameReady(
     playerElement,
@@ -1561,6 +1562,9 @@ import { folderReadingRoute } from '../utils/work-gallery';
   async function retryViewerVideoPlayback() {
     viewerVideoFailed.value = false
     viewerVideoRetryNonce.value += 1
+    const hlsLoaded = await retryViewerVideoHls()
+    if (!hlsLoaded) return
+    await nextTick()
     await resumeVideoPlayback()
   }
 

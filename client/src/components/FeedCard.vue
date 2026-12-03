@@ -615,7 +615,8 @@ const rawHomeVideoSource = computed<PlayerSrc>(() =>
 const {
   loaders: homeVideoLoaders,
   resolvedSource: homeVideoSource,
-  hlsError: homeVideoHlsError
+  hlsError: homeVideoHlsError,
+  retry: retryHomeVideoHls
 } = useLazyHlsLoader(() => (shouldLoadHomeVidstack.value ? rawHomeVideoSource.value : ''));
 const { hasFrame: hasHomeVideoFrame } = useVideoFrameReady(
   homePlayerElement,
@@ -873,6 +874,9 @@ function handleHomeVideoError() {
 async function retryHomeVideoPlayback() {
   homeVideoFailed.value = false;
   homeVideoRetryNonce.value += 1;
+  const hlsLoaded = await retryHomeVideoHls();
+  if (!hlsLoaded) return;
+  await nextTick();
   await syncHomeVideoPlayback();
 }
 

@@ -162,7 +162,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import type { MediaPlayerElement } from 'vidstack/elements';
 import type { MediaFullscreenChangeEvent, MediaLoadingStrategy, MediaProviderLoader, PlayerSrc } from 'vidstack';
@@ -345,7 +345,8 @@ const computedSource = computed<PlayerSrc>(() => {
 const {
   loaders: effectiveLoaders,
   resolvedSource: resolvedComputedSource,
-  hlsError
+  hlsError,
+  retry: retryHlsLoader
 } = useLazyHlsLoader(
   () => computedSource.value,
   () => (nativePlayback.value ? originalLoaders.value : defaultLoaders)
@@ -408,6 +409,9 @@ function handleAutoplayFail() {
 }
 
 async function retryPlayback() {
+  const hlsLoaded = await retryHlsLoader();
+  if (!hlsLoaded) return;
+  await nextTick();
   if (nativePlayback.value) {
     await toggleNativePlayback();
     return;

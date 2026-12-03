@@ -64,7 +64,7 @@
         :active="active"
         :spinner-delay="REEL_LOADING_SPINNER_DELAY_MS"
         status-class="reel-player-card__status"
-        @retry="toggle"
+        @retry="retryPlayback"
         @play="toggle"
         @use-preview="usePreview"
       />
@@ -143,7 +143,7 @@
 <script setup lang="ts">
 import { folderReadingRoute } from '../utils/work-gallery';
 
-import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import type { MediaProviderLoader } from 'vidstack';
 import type { MediaPlayerElement } from 'vidstack/elements';
@@ -220,7 +220,8 @@ const { videoSource, state, statusText, toggle, play, canUsePreview, usePreview 
 const {
   loaders: playerLoaders,
   resolvedSource: resolvedVideoSource,
-  hlsError
+  hlsError,
+  retry: retryHlsLoader
 } = useLazyHlsLoader(() => videoSource.value, () => originalLoaders.value);
 const resolvedSourceKey = computed(() => {
   if (!props.active) return null;
@@ -261,6 +262,12 @@ function handleSurfaceKeydown(event: KeyboardEvent) {
   if (isInteractiveTarget(event.target) || (event.key !== 'Enter' && event.key !== ' ')) return;
   event.preventDefault();
   void toggle();
+}
+async function retryPlayback() {
+  const hlsLoaded = await retryHlsLoader();
+  if (!hlsLoaded) return;
+  await nextTick();
+  await toggle();
 }
 function toggleSound() {
   const nextMuted = !appStore.videoMuted;
