@@ -9,8 +9,22 @@ export const REVIEW_SESSION_OWNER_SETTING_PREFIX = 'local-review-web.owner.v1:';
 
 const PROBE_CACHE_TTL_MS = 2_000;
 const PROBE_CACHE_MAX_ENTRIES = 128;
-const PROBE_TIMEOUT_MS = 3_000;
+const POSIX_PROBE_TIMEOUT_MS = 3_000;
+const WINDOWS_PROBE_TIMEOUT_MS = 8_000;
+const WINDOWS_PROBE_RETRY_TIMEOUT_MS = 5_000;
 const OWNER_TOKEN_IDENTITY_MARKER = '|pidv1:';
+
+export interface ProbeProcessStartTimeOptions {
+  platform?: NodeJS.Platform;
+  spawnSync?: typeof childProcess.spawnSync;
+  timeoutMs?: number;
+  retryTimeoutMs?: number;
+}
+
+interface ProbeOutcome {
+  value: number | null;
+  cacheable: boolean;
+}
 
 export interface ProcessIdentity {
   pid: number;
@@ -88,68 +102,108 @@ function readLinuxBootTimeMs(): number | null {
   return cachedLinuxBootTimeMs;
 }
 
-function probeLinuxProcessStartTimeMs(pid: number): number | null {
+function probeLinuxProcessStartTimeMs(pid: number): ProbeOutcome {
   const bootTimeMs = readLinuxBootTimeMs();
-  if (bootTimeMs === null) return null;
+  if (bootTimeMs === null) return { value: null, cacheable: false };
   try {
     const raw = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
     const closeParen = raw.lastIndexOf(')');
-    if (closeParen < 0) return null;
+    if (closeParen < 0) return { value: null, cacheable: true };
     // Fields after ") " start at index 0 = field 3 (state), so field 22 (starttime) is index 19.
     const fields = raw.slice(closeParen + 2).trim().split(/\s+/);
     const startTicks = Number(fields[19]);
-    if (!Number.isFinite(startTicks) || startTicks < 0) return null;
+    if (!Number.isFinite(startTicks) || startTicks < 0) return { value: null, cacheable: true };
     // Linux USER_HZ is 100 on x86_64/arm64 standard kernels.
-    return Math.round(bootTimeMs + (startTicks / 100) * 1000);
+    return { value: Math.round(bootTimeMs + (startTicks / 100) * 1000), cacheable: true };
   } catch {
-    return null;
+    return { value: null, cacheable: true };
   }
 }
 
-function probeWindowsProcessStartTimeMs(pid: number): number | null {
+function isTimeoutSpawnError(error: Error | undefined): boolean {
+  return Boolean(error && (error as NodeJS.ErrnoException).code === 'ETIMEDOUT');
+}
+
+function probeWindowsProcessStartTimeMs(
+  pid: number,
+  options: ProbeProcessStartTimeOptions = {}
+): ProbeOutcome {
   try {
-    if (typeof childProcess.spawnSync !== 'function') return null;
+    const runSpawnSync = options.spawnSync ?? childProcess.spawnSync;
+    if (typeof runSpawnSync !== 'function') return { value: null, cacheable: false };
+    // Use .NET BCL System.Diagnostics.Process directly instead of Get-Process so PowerShell
+    // skips importing Microsoft.PowerShell.Management under parallel Windows CPU load.
     const script =
-      `try { $p = Get-Process -Id ${pid} -ErrorAction Stop; ` +
-      `[DateTimeOffset]::new($p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds() } catch { }`;
-    const result = childProcess.spawnSync(
-      'powershell.exe',
-      ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
-      {
-        windowsHide: true,
-        timeout: PROBE_TIMEOUT_MS,
-        encoding: 'utf8',
-        maxBuffer: 64 * 1024,
-        stdio: ['ignore', 'pipe', 'ignore']
+      `try { $p = [System.Diagnostics.Process]::GetProcessById(${pid}); ` +
+      `try { [DateTimeOffset]::new($p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds() } finally { $p.Dispose() } } catch { }`;
+    const timeouts = [
+      options.timeoutMs ?? WINDOWS_PROBE_TIMEOUT_MS,
+      options.retryTimeoutMs ?? WINDOWS_PROBE_RETRY_TIMEOUT_MS
+    ];
+    for (let attempt = 0; attempt < timeouts.length; attempt += 1) {
+      const result = runSpawnSync(
+        'powershell.exe',
+        ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
+        {
+          windowsHide: true,
+          timeout: timeouts[attempt],
+          encoding: 'utf8',
+          maxBuffer: 64 * 1024,
+          stdio: ['ignore', 'pipe', 'ignore']
+        }
+      );
+      if (result.error) {
+        if (attempt === 0 && isTimeoutSpawnError(result.error)) {
+          continue;
+        }
+        return { value: null, cacheable: false };
       }
-    );
-    if (result.error || result.status !== 0) return null;
-    const parsed = Number((result.stdout ?? '').trim());
-    return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : null;
+      if (result.signal || result.status !== 0) {
+        return { value: null, cacheable: false };
+      }
+      const parsed = Number((result.stdout ?? '').trim());
+      return {
+        value: Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : null,
+        cacheable: true
+      };
+    }
+    return { value: null, cacheable: false };
   } catch {
-    return null;
+    return { value: null, cacheable: false };
   }
 }
 
-function probePosixProcessStartTimeMs(pid: number): number | null {
+function probePosixProcessStartTimeMs(
+  pid: number,
+  options: ProbeProcessStartTimeOptions = {}
+): ProbeOutcome {
   try {
-    if (typeof childProcess.spawnSync !== 'function') return null;
-    const result = childProcess.spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+    const runSpawnSync = options.spawnSync ?? childProcess.spawnSync;
+    if (typeof runSpawnSync !== 'function') return { value: null, cacheable: false };
+    const result = runSpawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
       windowsHide: true,
-      timeout: PROBE_TIMEOUT_MS,
+      timeout: options.timeoutMs ?? POSIX_PROBE_TIMEOUT_MS,
       encoding: 'utf8',
       maxBuffer: 16 * 1024,
       stdio: ['ignore', 'pipe', 'ignore']
     });
-    if (result.error || result.status !== 0) return null;
+    if (result.error || result.signal || result.status !== 0) {
+      return { value: null, cacheable: false };
+    }
     const parsed = Date.parse((result.stdout ?? '').trim());
-    return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : null;
+    return {
+      value: Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : null,
+      cacheable: true
+    };
   } catch {
-    return null;
+    return { value: null, cacheable: false };
   }
 }
 
-export function probeProcessStartTimeMs(pid: number): number | null {
+export function probeProcessStartTimeMs(
+  pid: number,
+  options: ProbeProcessStartTimeOptions = {}
+): number | null {
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
   if (pid === process.pid) return CURRENT_PROCESS_START_TIME_MS;
 
@@ -159,21 +213,24 @@ export function probeProcessStartTimeMs(pid: number): number | null {
     return cached.value;
   }
 
-  let value: number | null;
-  if (process.platform === 'linux') {
-    value = probeLinuxProcessStartTimeMs(pid);
-  } else if (process.platform === 'win32') {
-    value = probeWindowsProcessStartTimeMs(pid);
+  const platform = options.platform ?? process.platform;
+  let outcome: ProbeOutcome;
+  if (platform === 'linux') {
+    outcome = probeLinuxProcessStartTimeMs(pid);
+  } else if (platform === 'win32') {
+    outcome = probeWindowsProcessStartTimeMs(pid, options);
   } else {
-    value = probePosixProcessStartTimeMs(pid);
+    outcome = probePosixProcessStartTimeMs(pid, options);
   }
 
-  if (probeCache.size >= PROBE_CACHE_MAX_ENTRIES) {
-    const oldest = probeCache.keys().next().value;
-    if (oldest !== undefined) probeCache.delete(oldest);
+  if (outcome.cacheable) {
+    if (probeCache.size >= PROBE_CACHE_MAX_ENTRIES) {
+      const oldest = probeCache.keys().next().value;
+      if (oldest !== undefined) probeCache.delete(oldest);
+    }
+    probeCache.set(pid, { value: outcome.value, expiresAt: now + PROBE_CACHE_TTL_MS });
   }
-  probeCache.set(pid, { value, expiresAt: now + PROBE_CACHE_TTL_MS });
-  return value;
+  return outcome.value;
 }
 
 function defaultCheckPidExists(pid: number): PidExistenceState {

@@ -43,11 +43,13 @@ import {
   readMovableImageMetadata
 } from '../src/utils/movable-image-metadata.js';
 import {
+  clearProcessStartTimeCache,
   formatOwnerTokenWithIdentity,
   getCurrentProcessIdentity,
   getCurrentProcessStartTimeMs,
   inspectLockOwnerLiveness,
   isLockOwnerAlive,
+  probeProcessStartTimeMs,
   writeReviewSessionOwnerIdentity
 } from '../src/utils/process-identity.js';
 import {
@@ -419,6 +421,65 @@ describe('process-identity PID-reuse protection across all 4 lock sites', () => 
         { nowMs, staleAfterMs: 10 * 60_000 }
       )
     ).toEqual({ alive: false, reason: 'stale_expired' });
+  });
+
+  it('retries once on Windows probe ETIMEDOUT, avoids Get-Process module load, and never caches transient probe failures', () => {
+    clearProcessStartTimeCache();
+    const targetPid = process.pid + 700_001;
+    const timeoutErr = Object.assign(new Error('spawnSync powershell.exe ETIMEDOUT'), { code: 'ETIMEDOUT' });
+    const expectedStart = 1_750_000_000_123;
+
+    // 1) Transient ETIMEDOUT on attempt 1 -> retries once and succeeds using System.Diagnostics.Process.
+    const calls1: Array<{ cmd: string; args: readonly string[]; timeout?: number }> = [];
+    const mockSpawnRetrySuccess = vi.fn((cmd: string, args?: readonly string[], opts?: { timeout?: number }) => {
+      calls1.push({ cmd, args: args ?? [], timeout: opts?.timeout });
+      if (calls1.length === 1) {
+        return { pid: 0, output: [], stdout: '', stderr: '', status: null, signal: 'SIGTERM', error: timeoutErr };
+      }
+      return { pid: 0, output: [], stdout: `${expectedStart}\r\n`, stderr: '', status: 0, signal: null };
+    });
+
+    expect(
+      probeProcessStartTimeMs(targetPid, {
+        platform: 'win32',
+        spawnSync: mockSpawnRetrySuccess as unknown as typeof import('node:child_process').spawnSync
+      })
+    ).toBe(expectedStart);
+    expect(calls1).toHaveLength(2);
+    expect(calls1[0]!.cmd).toBe('powershell.exe');
+    expect(calls1[0]!.args.join(' ')).toContain('[System.Diagnostics.Process]::GetProcessById(');
+    expect(calls1[0]!.args.join(' ')).not.toContain('Get-Process');
+    expect(calls1[0]!.timeout).toBeGreaterThanOrEqual(8_000);
+
+    // 2) If both attempts hit ETIMEDOUT, null is NOT cached — an immediate follow-up probe re-runs and succeeds.
+    clearProcessStartTimeCache();
+    const targetPid2 = targetPid + 1;
+    let attemptCount = 0;
+    const mockSpawnTransientThenOk = vi.fn(() => {
+      attemptCount += 1;
+      if (attemptCount <= 2) {
+        return { pid: 0, output: [], stdout: '', stderr: '', status: null, signal: 'SIGTERM', error: timeoutErr };
+      }
+      return { pid: 0, output: [], stdout: `${expectedStart}\r\n`, stderr: '', status: 0, signal: null };
+    });
+
+    expect(
+      probeProcessStartTimeMs(targetPid2, {
+        platform: 'win32',
+        spawnSync: mockSpawnTransientThenOk as unknown as typeof import('node:child_process').spawnSync
+      })
+    ).toBeNull();
+    expect(attemptCount).toBe(2);
+
+    expect(
+      probeProcessStartTimeMs(targetPid2, {
+        platform: 'win32',
+        spawnSync: mockSpawnTransientThenOk as unknown as typeof import('node:child_process').spawnSync
+      })
+    ).toBe(expectedStart);
+    expect(attemptCount).toBe(3);
+
+    clearProcessStartTimeCache();
   });
 
   it('reclaims a reused-PID lock in local-admission-lock.ts (both same-PID and live child-PID reuse)', async () => {

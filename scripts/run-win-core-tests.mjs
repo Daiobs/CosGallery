@@ -155,6 +155,10 @@ const OPTIONAL_WAVE1_SUITES = [
   'test/runtime-hardening.test.ts',
   'test/archive-bridge-security.test.ts',
   'test/private-fs-acl.test.ts',
+  'test/video-derivative-strategy.test.ts',
+  'test/watcher-opt-in.test.ts',
+  'test/quick-rescan-and-cancel.test.ts',
+  'test/scanner-deferred-absence-revalidation.test.ts',
 ];
 
 const VIDEO_TEST_CASES = [

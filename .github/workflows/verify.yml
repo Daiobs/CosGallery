@@ -59,6 +59,16 @@ jobs:
         if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
         run: git diff --check "${{ github.event.before }}...${{ github.sha }}"
 
+      - name: Install FFmpeg for video integration tests
+        if: matrix.node == 24
+        id: ffmpeg_setup
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version | head -n 2
+          ffprobe -version | head -n 2
+
       - name: Run server and migration tests
         id: server_tests
         shell: bash
@@ -180,6 +190,7 @@ jobs:
           INSTALL: ${{ steps.install.outcome }}
           PR_DIFF: ${{ steps.pr_diff.outcome }}
           PUSH_DIFF: ${{ steps.push_diff.outcome }}
+          FFMPEG_SETUP: ${{ steps.ffmpeg_setup.outcome }}
           SERVER_TESTS: ${{ steps.server_tests.outcome }}
           GOVERNANCE: ${{ steps.governance.outcome }}
           CLIENT_TESTS: ${{ steps.client_tests.outcome }}
@@ -208,6 +219,7 @@ jobs:
             printf '| Locked dependency installation | %s |\n' "${INSTALL:-not run}"
             printf '| PR diff check | %s |\n' "${PR_DIFF:-not run}"
             printf '| Push diff check | %s |\n' "${PUSH_DIFF:-not run}"
+            printf '| FFmpeg setup (Node 24) | %s |\n' "${FFMPEG_SETUP:-not run}"
             printf '| Server and migration tests | %s |\n' "${SERVER_TESTS:-not run}"
             printf '| Governance and build metadata | %s |\n' "${GOVERNANCE:-not run}"
             printf '| Client tests | %s |\n' "${CLIENT_TESTS:-not run}"
