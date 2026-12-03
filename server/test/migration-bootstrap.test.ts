@@ -156,6 +156,7 @@ describe.sequential('dbmate startup migrations', () => {
 
   function stubBaseEnv(): void {
     vi.stubEnv('NODE_ENV', 'test');
+    vi.stubEnv('COSGALLERY_TEST_MIGRATION_TEMPLATE', '0');
     vi.stubEnv('DATA_ROOT', path.join(tempRoot, 'data'));
     vi.stubEnv('GALLERY_ROOT', path.join(tempRoot, 'gallery'));
     vi.stubEnv('DB_DIR', path.join(tempRoot, 'db'));

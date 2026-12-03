@@ -197,10 +197,14 @@ describe.sequential('admin stats non-blocking filesystem snapshot (W2-UX3A)', ()
     const staleImmediate = await galleryService.getStatsAsync();
     expect(staleImmediate.thumbnailCount).toBe(1);
 
-    // Wait briefly for the background async refresh to settle, then verify updated snapshot is served.
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    const refreshed = await galleryService.getStatsAsync();
-    expect(refreshed.thumbnailCount).toBe(2);
+    // Wait for the background async refresh to settle, then verify updated snapshot is served.
+    await vi.waitFor(
+      async () => {
+        const refreshed = await galleryService.getStatsAsync();
+        expect(refreshed.thumbnailCount).toBe(2);
+      },
+      { timeout: 2_000, interval: 10 }
+    );
   });
 
   it('handles ENOENT directories cleanly and skips FS I/O when storage is unavailable', async () => {
@@ -236,10 +240,13 @@ describe.sequential('admin stats non-blocking filesystem snapshot (W2-UX3A)', ()
     expect(coldSync.previewCount).toBe(0);
     expect(readdirSyncSpy).not.toHaveBeenCalled();
 
-    await new Promise((resolve) => setTimeout(resolve, 60));
-
-    const warmedSync = galleryService.getStats();
-    expect(warmedSync.previewCount).toBe(1);
+    await vi.waitFor(
+      () => {
+        const warmedSync = galleryService.getStats();
+        expect(warmedSync.previewCount).toBe(1);
+      },
+      { timeout: 2_000, interval: 10 }
+    );
     expect(readdirSyncSpy).not.toHaveBeenCalled();
   });
 });

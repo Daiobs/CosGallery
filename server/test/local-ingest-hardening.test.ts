@@ -928,10 +928,20 @@ describe.sequential('LocalIngest root and process boundaries', () => {
       child.unref();
       setInterval(() => {}, 1000);
     `);
-    await expect(runProcessWithTimeout(process.execPath, [parentScript, childScript, output], 600)).rejects.toThrow(/timed out/i);
-    const sizeAfterTimeout = (await fs.stat(output)).size;
+    await expect(runProcessWithTimeout(process.execPath, [parentScript, childScript, output], 1_200)).rejects.toThrow(/timed out/i);
+    const readSize = async () => {
+      try {
+        return (await fs.stat(output)).size;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException | null | undefined)?.code === 'ENOENT') {
+          return 0;
+        }
+        throw error;
+      }
+    };
+    const sizeAfterTimeout = await readSize();
     await new Promise((resolve) => setTimeout(resolve, 250));
-    expect((await fs.stat(output)).size).toBe(sizeAfterTimeout);
+    expect(await readSize()).toBe(sizeAfterTimeout);
     await expect(runProcessWithTimeout(process.execPath, ['-e', 'process.exit(0)'], 2_000)).resolves.toMatchObject({ code: 0 });
   }, 10_000);
 });

@@ -179,11 +179,18 @@ describe.sequential('read-only own resource catalog', () => {
           .run(local, work);
       return { work, local, post: post.id, image: image.id };
     };
-    for (let n = 0; n < 1005; n++)
-      samples.push(
-        add(1, n < 2 ? 'Same title' : `Title ${n}`, 1000 + Math.floor(n / 2)),
-      );
-    add(2, 'Separate', 1000);
+    db.connection.exec('BEGIN IMMEDIATE');
+    try {
+      for (let n = 0; n < 1005; n++)
+        samples.push(
+          add(1, n < 2 ? 'Same title' : `Title ${n}`, 1000 + Math.floor(n / 2)),
+        );
+      add(2, 'Separate', 1000);
+      db.connection.exec('COMMIT');
+    } catch (error) {
+      db.connection.exec('ROLLBACK');
+      throw error;
+    }
   }, 60000);
   afterAll(async () => {
     db?.close();

@@ -1,15 +1,42 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import test from 'node:test'
+import test, { after } from 'node:test'
 import { createManifest } from './release-tools.mjs'
 import { deploymentStages, prepareDeployment, requiredChecks } from './release-preflight.mjs'
 
 const cli = fileURLToPath(new URL('./release-tools.mjs', import.meta.url))
 const writeJson = (file, value) => writeFileSync(file, JSON.stringify(value))
+let baseFixtureRepo = null
+after(() => {
+  if (baseFixtureRepo) {
+    rmSync(baseFixtureRepo.root, { recursive: true, force: true })
+    baseFixtureRepo = null
+  }
+})
+function getBaseFixtureRepo() {
+  if (baseFixtureRepo) return baseFixtureRepo
+  const root = mkdtempSync(path.join(tmpdir(), 'cosgallery-preflight-base-'))
+  const sourceRoot = path.join(root, '合成 source')
+  mkdirSync(sourceRoot)
+  const runGit = (...args) => {
+    const result = spawnSync('git', ['-c', `safe.directory=${sourceRoot.replaceAll('\\', '/')}`, '-c', 'core.hooksPath=', '-c', 'commit.gpgsign=false', '-c', 'user.name=Synthetic', '-c', 'user.email=synthetic@example.invalid', '-C', sourceRoot, ...args], { encoding: 'utf8', windowsHide: true })
+    assert.equal(result.status, 0, result.stderr)
+    return result.stdout.trim()
+  }
+  runGit('init', '--quiet')
+  for (const file of ['package.json', 'server/package.json', 'client/package.json', 'pnpm-lock.yaml', 'server/db/migrations/000001.sql', 'client/src/app.ts']) {
+    mkdirSync(path.dirname(path.join(sourceRoot, file)), { recursive: true })
+    writeFileSync(path.join(sourceRoot, file), 'synthetic')
+  }
+  runGit('add', '--all')
+  runGit('commit', '--quiet', '-m', 'Synthetic fixture')
+  baseFixtureRepo = { root, sourceRoot, candidateSha: runGit('rev-parse', 'HEAD'), tree: runGit('rev-parse', 'HEAD^{tree}') }
+  return baseFixtureRepo
+}
 function fixture(t) {
   const root = mkdtempSync(path.join(tmpdir(), 'cosgallery-preflight-'))
   t.after(() => {
@@ -17,21 +44,17 @@ function fixture(t) {
     assert.match(path.basename(root), /^cosgallery-preflight-[^\\/]+$/)
     rmSync(root, { recursive: true, force: true })
   })
+  const base = getBaseFixtureRepo()
   const sourceRoot = path.join(root, '合成 source')
-  mkdirSync(sourceRoot)
+  cpSync(base.sourceRoot, sourceRoot, { recursive: true })
   const git = (...args) => {
     const result = spawnSync('git', ['-c', `safe.directory=${sourceRoot.replaceAll('\\', '/')}`, '-c', 'core.hooksPath=', '-c', 'commit.gpgsign=false', '-c', 'user.name=Synthetic', '-c', 'user.email=synthetic@example.invalid', '-C', sourceRoot, ...args], { encoding: 'utf8', windowsHide: true })
     assert.equal(result.status, 0, result.stderr)
     return result.stdout.trim()
   }
-  git('init', '--quiet')
-  for (const file of ['package.json', 'server/package.json', 'client/package.json', 'pnpm-lock.yaml', 'server/db/migrations/000001.sql', 'client/src/app.ts']) {
-    mkdirSync(path.dirname(path.join(sourceRoot, file)), { recursive: true })
-    writeFileSync(path.join(sourceRoot, file), 'synthetic')
-  }
   const commit = () => { git('add', '--all'); git('commit', '--quiet', '-m', 'Synthetic fixture'); return git('rev-parse', 'HEAD') }
-  const candidateSha = commit()
-  const build = { product: 'CosGallery', version: '1.2.3', commit: candidateSha, tree: git('rev-parse', 'HEAD^{tree}'), dirty: false }
+  const candidateSha = base.candidateSha
+  const build = { product: 'CosGallery', version: '1.2.3', commit: candidateSha, tree: base.tree, dirty: false }
   const serverDist = path.join(root, 'server dist'), clientDist = path.join(root, 'client dist')
   for (const dir of [serverDist, clientDist]) { mkdirSync(dir); writeJson(path.join(dir, 'build-info.json'), build); writeFileSync(path.join(dir, 'app.js'), 'synthetic artifact') }
   const manifest = path.join(root, 'manifest.json')

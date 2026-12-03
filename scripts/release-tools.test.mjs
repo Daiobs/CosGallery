@@ -139,17 +139,8 @@ test('dirty or incomplete build identity refuses CLI install before creating des
 })
 
 test('unhealthy or mismatched runtime returns nonzero and requests only public endpoints', async t => {
-  const f = fixture(t), file = path.join(f.root, 'manifest.json'), requests = []
+  const f = fixture(t), file = path.join(f.root, 'manifest.json')
   writeFileSync(file, JSON.stringify(f.manifest))
-  let health, client
-  const server = createServer((req, res) => {
-    requests.push([req.method, req.url])
-    res.end(JSON.stringify(req.url === '/api/health' ? health : client))
-  })
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise(resolve => server.close(resolve)))
-  const port = server.address().port
-  assert.notEqual(port, 4141)
   const normal = { ok: true, storage: { available: true, usingInMemoryDatabase: false }, build: info }
   const normalV1 = {
     contractVersion: 1,
@@ -175,18 +166,33 @@ test('unhealthy or mismatched runtime returns nonzero and requests only public e
     { health: normal, client: another },
     { health: { ...normal, build: another }, client: another },
   ]
-  for (const scenario of cases) {
-    health = scenario.health; client = scenario.client; requests.length = 0
-    const cli = await new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, [executable, 'runtime', '--base-url', `http://127.0.0.1:${port}`, '--manifest', file], { windowsHide: true })
-      let output = ''
-      child.stdout.on('data', chunk => { output += chunk })
-      child.on('error', reject)
-      child.on('close', code => resolve({ code, output }))
-    })
-    assert.equal(cli.code, 1)
-    assert.equal(JSON.parse(cli.output).ok, false)
-    assert.deepEqual(requests.sort(), [['GET', '/api/health'], ['GET', '/build-info.json']])
+  for (let i = 0; i < cases.length; i += 4) {
+    await Promise.all(cases.slice(i, i + 4).map(async (scenario) => {
+      const scenarioRequests = []
+      const scenarioServer = createServer((req, res) => {
+        scenarioRequests.push([req.method, req.url])
+        if (req.url === '/api/health') res.end(JSON.stringify(scenario.health))
+        else if (req.url === '/build-info.json') res.end(JSON.stringify(scenario.client))
+        else { res.writeHead(404); res.end() }
+      })
+      await new Promise(resolve => scenarioServer.listen(0, '127.0.0.1', resolve))
+      try {
+        const scenarioPort = scenarioServer.address().port
+        assert.notEqual(scenarioPort, 4141)
+        const cli = await new Promise((resolve, reject) => {
+          const child = spawn(process.execPath, [executable, 'runtime', '--base-url', `http://127.0.0.1:${scenarioPort}`, '--manifest', file], { windowsHide: true })
+          let output = ''
+          child.stdout.on('data', chunk => { output += chunk })
+          child.on('error', reject)
+          child.on('close', code => resolve({ code, output }))
+        })
+        assert.equal(cli.code, 1)
+        assert.equal(JSON.parse(cli.output).ok, false)
+        assert.deepEqual(scenarioRequests.sort(), [['GET', '/api/health'], ['GET', '/build-info.json']])
+      } finally {
+        await new Promise(resolve => scenarioServer.close(resolve))
+      }
+    }))
   }
 })
 

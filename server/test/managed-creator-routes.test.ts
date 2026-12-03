@@ -13,8 +13,8 @@ describe.sequential('managed creator admin API', () => {
   const headers={'x-foldergram-intent':'1'};
   beforeAll(async()=>{
     tempRoot=await fs.mkdtemp(path.join(os.tmpdir(),'roster-routes-'));
-    vi.stubEnv('NODE_ENV','test');vi.stubEnv('COS_GALLERY_MODE','1');vi.stubEnv('DATA_ROOT',tempRoot);vi.stubEnv('GALLERY_ROOT',path.join(tempRoot,'gallery'));vi.stubEnv('DB_DIR',path.join(tempRoot,'db'));
-    await fs.mkdir(path.join(tempRoot,'gallery','Unlinked'),{recursive:true});vi.resetModules();
+    vi.stubEnv('NODE_ENV','test');vi.stubEnv('COS_GALLERY_MODE','1');vi.stubEnv('DATA_ROOT',tempRoot);vi.stubEnv('GALLERY_ROOT',path.join(tempRoot,'gallery'));vi.stubEnv('DB_DIR',path.join(tempRoot,'db'));vi.stubEnv('THUMBNAILS_DIR',path.join(tempRoot,'thumbnails'));vi.stubEnv('PREVIEWS_DIR',path.join(tempRoot,'previews'));
+    await Promise.all([fs.mkdir(path.join(tempRoot,'gallery','Unlinked'),{recursive:true}),fs.mkdir(path.join(tempRoot,'thumbnails'),{recursive:true}),fs.mkdir(path.join(tempRoot,'previews'),{recursive:true})]);vi.resetModules();
     db=(await import('../src/db/database.js')).databaseManager;
     app=(await import('../src/app.js')).createApp();
     folderId=Number(db.connection.prepare(`INSERT INTO folders(slug,name,folder_path) VALUES('unlinked','Unlinked','Unlinked')`).run().lastInsertRowid);

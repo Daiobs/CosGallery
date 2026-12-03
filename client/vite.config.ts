@@ -90,6 +90,11 @@ export default defineConfig(async ({ command, mode }) => {
   const devHost = resolveDevelopmentHost(env.DEV_CLIENT_HOST);
   const isVitest = process.env.VITEST === 'true';
   const resolvedDevClientPort = command === 'serve' && !isVitest ? await resolveDevClientPort(devClientPort, devHost) : devClientPort;
+  const nodeEnvironmentTestGlobs = [
+    'src/api/{companion-grants,creator-sync,first-collection,http,local-admission,managed-creators,source-evidence}.test.ts',
+    'src/stores/{auth,feed,folders,folder-stories,moments,moments-initialization,places,reels,trash,viewer}.test.ts',
+    'src/utils/{admission-repreview,caption,cos-gallery-titles,folder-titles,library-navigation,scan-progress,system-health-display}.test.ts'
+  ];
 
   return {
     envDir: repositoryRoot,
@@ -121,7 +126,7 @@ export default defineConfig(async ({ command, mode }) => {
         ...['DATA_ROOT', 'GALLERY_ROOT', 'DB_DIR', 'THUMBNAILS_DIR', 'PREVIEWS_DIR']
           .map(key => path.resolve(repositoryRoot, env[key] || 'data'))
       ]),
-      UnoCSS(),
+      ...(!isVitest ? [UnoCSS()] : []),
       vue({
         template: {
           compilerOptions: {
@@ -151,9 +156,34 @@ export default defineConfig(async ({ command, mode }) => {
     },
     preview: { host: devHost },
     test: {
-      environment: 'jsdom',
-      setupFiles: './vitest.setup.ts',
-      css: true
+      projects: [
+        {
+          extends: true,
+          test: {
+            name: 'node',
+            environment: 'node',
+            include: nodeEnvironmentTestGlobs,
+            setupFiles: './vitest.setup.ts'
+          }
+        },
+        {
+          extends: true,
+          test: {
+            name: 'jsdom',
+            environment: 'jsdom',
+            exclude: [
+              '**/node_modules/**',
+              '**/dist/**',
+              '**/.{idea,git,cache,output,temp}/**',
+              ...nodeEnvironmentTestGlobs
+            ],
+            setupFiles: './vitest.setup.ts',
+            css: {
+              include: [/WorkMediaCard\.vue/, /WorkGalleryView\.vue/]
+            }
+          }
+        }
+      ]
     }
   };
 });
