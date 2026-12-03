@@ -14,6 +14,7 @@ import {
   LIBRARY_IDENTITY_SETTING_KEY,
   LIBRARY_REBUILD_REQUIRED_SETTING_KEY,
   PREVIOUS_GALLERY_ROOT_SETTING_KEY,
+  SCAN_DERIVATIVE_REPAIR_PENDING_SETTING_KEY,
   TREAT_STORIES_AS_FOLDERS_SETTING_KEY,
   TREAT_CAROUSELS_AS_FOLDERS_SETTING_KEY
 } from '../constants/app-setting-keys.js';
@@ -46,6 +47,13 @@ import {
   maintenanceOperationLock,
   PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME
 } from './maintenance-operation-lock.js';
+import {
+  LocalScanOperation,
+  ScanCancelledError,
+  ScanControlError,
+  type ScanControl,
+  type ScanOperationSnapshot
+} from './scan-operation.js';
 import { log } from './log-service.js';
 import { placeResolutionService, type ResolvedPlaceCandidate } from './place-service.js';
 import {
@@ -107,7 +115,8 @@ import {
   matchesRelativeRoot,
   getSourceFolderPathFromRelativePath,
   isHiddenPath,
-  normalizePath
+  normalizePath,
+  safeJoin
 } from '../utils/path-utils.js';
 import {
   getEffectiveExcludedFolderRules,
@@ -452,6 +461,7 @@ export interface ScanProgressSnapshot {
   currentPhaseMessage: string | null;
   currentFolder: string | null;
   lastCompletedScan: ScanRunRecord | null;
+  operation?: ScanOperationSnapshot;
 }
 
 const discoveryLimit = pLimit(appConfig.scanDiscoveryConcurrency);
@@ -811,6 +821,73 @@ class ScannerService {
   private progress = createIdleProgress(null);
   private progressHydrated = false;
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private activeOperation: LocalScanOperation | null = null;
+  private terminalOperation: LocalScanOperation | null = null;
+
+  private scanTask<T>(task: () => Promise<T>): Promise<T> {
+    return this.activeOperation?.run(task) ?? task();
+  }
+
+  private async runDiscoveryTasks<T>(items: T[], task: (item: T) => Promise<void>): Promise<void> {
+    if (items.length === 0) {
+      return;
+    }
+
+    if (appConfig.scanMediaErrorMode === 'fail') {
+      for (const item of items) {
+        await this.scanTask(() => task(item));
+      }
+      return;
+    }
+
+    const iterator = items.values();
+    const workerCount = Math.min(items.length, appConfig.scanDiscoveryConcurrency);
+    const workers = Array.from({ length: workerCount }, async () => {
+      let failure: unknown;
+      for (let next = iterator.next(); !next.done; next = iterator.next()) {
+        try {
+          await this.scanTask(() => discoveryLimit(() => task(next.value)));
+        } catch (error) {
+          if (error instanceof ScanCancelledError) {
+            throw error;
+          }
+          failure ??= error;
+        }
+      }
+      if (failure) {
+        throw failure;
+      }
+    });
+
+    const results = await Promise.allSettled(workers);
+    await this.activeOperation?.checkpoint();
+    const failure = results.find((result) => result.status === 'rejected');
+    if (failure?.status === 'rejected') {
+      throw failure.reason;
+    }
+  }
+
+  controlOperation(id: string, action: ScanControl): ScanOperationSnapshot {
+    const operation = this.activeOperation ?? this.terminalOperation;
+    if (!operation || operation.id !== id) {
+      throw new ScanControlError('That scan operation is no longer current.');
+    }
+    operation.control(action);
+    return operation.snapshot;
+  }
+
+  stopActiveOperationForShutdown(): void {
+    const operation = this.activeOperation;
+    if (operation?.controls.includes('cancel')) {
+      operation.control('cancel');
+    }
+  }
+
+  private markDerivativeRepairPending(): void {
+    if (appConfig.derivativeMode !== 'lazy') {
+      appSettingsRepository.set(SCAN_DERIVATIVE_REPAIR_PENDING_SETTING_KEY, '1');
+    }
+  }
 
   private ensureProgressHydrated(): void {
     if (this.progressHydrated) {
@@ -824,8 +901,18 @@ class ScannerService {
 
   getProgress(): ScanProgressSnapshot {
     this.ensureProgressHydrated();
+    const operation = this.activeOperation ?? this.terminalOperation;
     return {
       ...this.progress,
+      ...(operation ? { operation: operation.snapshot } : {}),
+      ...(this.activeOperation
+        ? {
+            isScanning: true,
+            scanReason: this.activeOperation.reason,
+            phase: this.progress.phase === 'idle' ? 'discovery' as const : this.progress.phase,
+            startedAt: this.activeOperation.startedAt
+          }
+        : {}),
       lastCompletedScan: this.progress.lastCompletedScan ? { ...this.progress.lastCompletedScan } : null
     };
   }
@@ -952,7 +1039,7 @@ class ScannerService {
       ...options
     });
 
-    const summary = await this.enqueue(async () => {
+    const summary = await this.enqueue(reason, async () => {
       const deferFinishProgress = Boolean(options.__afterTrustedScanLocked);
       try {
         const scanSummary = await this.performFullScan(reason, resolvedOptions, {
@@ -1088,6 +1175,7 @@ class ScannerService {
       ...options
     });
     const summary = await this.enqueue(
+      reason,
       async () => this.performFullScan(reason, resolvedOptions, {
         creatorNames: normalizedCreatorNames,
         workFolderName: options.workFolderName,
@@ -1186,7 +1274,7 @@ class ScannerService {
       allowDerivativeMigration: true
     });
 
-    const summary = await this.enqueue(async () => this.performLibraryRebuild(reason, resolvedOptions));
+    const summary = await this.enqueue(reason, async () => this.performLibraryRebuild(reason, resolvedOptions));
     return this.resolveScanRunResult(summary);
   }
 
@@ -1197,7 +1285,7 @@ class ScannerService {
       throw new Error(LIBRARY_REBUILD_REQUIRED_MESSAGE);
     }
     assertValidStorageTopology(buildAppStorageTopologySnapshot());
-    const summary = await this.enqueue(async () => this.performThumbnailRebuild(reason));
+    const summary = await this.enqueue(reason, async () => this.performThumbnailRebuild(reason));
     return this.resolveScanRunResult(summary);
   }
 
@@ -1212,15 +1300,15 @@ class ScannerService {
         repairUnchangedDerivatives: false,
         allowDerivativeMigration: false
       });
-      const summary = await this.enqueue(async () => this.performFullScan(reason, options));
+      const summary = await this.enqueue(reason, async () => this.performFullScan(reason, options));
       return this.resolveScanRunResult(summary);
     }
 
-    const summary = await this.enqueue(async () => this.performIncrementalScan(relativePaths, reason));
+    const summary = await this.enqueue(reason, async () => this.performIncrementalScan(relativePaths, reason));
     return this.resolveScanRunResult(summary);
   }
 
-  private async enqueue(job: () => Promise<ScanSummary>, options: EnqueueScanOptions = {}): Promise<ScanSummary> {
+  private async enqueue(reason: string, job: () => Promise<ScanSummary>, options: EnqueueScanOptions = {}): Promise<ScanSummary> {
     if (options.rejectIfBusy && this.activeOrQueuedJobs > 0) {
       throw new ScanBusyError();
     }
@@ -1230,15 +1318,37 @@ class ScannerService {
       if (options.beforeEnqueue) {
         options.beforeEnqueue();
       }
+      const operation = new LocalScanOperation(reason);
       const runWithMaintenanceLock = () => maintenanceOperationLock.runExclusive(async () => {
         return runWithAdmissionBarrier(databaseManager.connection, async () => {
-        const { permanentDeletionService } = await import('./permanent-deletion-service.js');
-        try {
-          await permanentDeletionService.recoverPendingDeletionsWhileLocked();
-        } catch (error) {
-          log.error('Permanent deletion recovery failed; scan will continue', error);
-        }
-        return job();
+          this.activeOperation = operation;
+          operation.state = 'running';
+          try {
+            const { permanentDeletionService } = await import('./permanent-deletion-service.js');
+            try {
+              await permanentDeletionService.recoverPendingDeletionsWhileLocked();
+            } catch (error) {
+              log.error('Permanent deletion recovery failed; scan will continue', error);
+            }
+            const summary = await job();
+            operation.finish(
+              summary.status === 'cancelled'
+                ? 'cancelled'
+                : summary.status === 'failed' || summary.status === 'skipped_unavailable'
+                  ? 'failed'
+                  : 'completed'
+            );
+            return summary;
+          } catch (error) {
+            operation.finish(
+              error instanceof ScanCancelledError || operation.isCancelling ? 'cancelled' : 'failed'
+            );
+            throw error;
+          } finally {
+            this.activeOperation = null;
+            this.terminalOperation = operation;
+            this.finishProgress();
+          }
         });
       });
       this.queue = this.queue.then(runWithMaintenanceLock, runWithMaintenanceLock);
@@ -1388,7 +1498,7 @@ class ScannerService {
       return;
     }
 
-    if (summary.status !== 'failed') {
+    if (summary.status !== 'failed' && summary.status !== 'cancelled') {
       summary.status = 'completed_with_errors';
     }
 
@@ -1614,8 +1724,7 @@ class ScannerService {
       currentFolder: currentRelativePath ? normalizePath(currentRelativePath) : ROOT_DISCOVERY_LABEL
     });
 
-    const entries = await fs
-      .readdir(currentAbsolutePath, { withFileTypes: true })
+    const entries = await this.scanTask(() => fs.readdir(currentAbsolutePath, { withFileTypes: true }))
       .catch((error: unknown) => {
         const filesystemError = error as NodeJS.ErrnoException;
         if (filesystemError.code === 'ENOENT') {
@@ -1773,8 +1882,7 @@ class ScannerService {
   ): Promise<SourceFolderScanResult> {
     const sourceFolderPath = normalizePath(sourceFolder.relativePath);
     const folderStartedAt = performance.now();
-    const entries = await fs
-      .readdir(sourceFolder.absolutePath, { withFileTypes: true })
+    const entries = await this.scanTask(() => fs.readdir(sourceFolder.absolutePath, { withFileTypes: true }))
       .catch((error: unknown) => {
         const filesystemError = error as NodeJS.ErrnoException;
         if (filesystemError.code === 'ENOENT') {
@@ -1873,6 +1981,9 @@ class ScannerService {
           ...(sourceIdentity ? { sourceIdentity } : {})
         });
       } catch (error) {
+        if (error instanceof ScanCancelledError) {
+          throw error;
+        }
         folderHadErrors = true;
         const message = error instanceof Error ? error.message : String(error);
         const detail = formatScanError(file.relativePath, message, {
@@ -1890,13 +2001,7 @@ class ScannerService {
       }
     };
 
-    if (appConfig.scanMediaErrorMode === 'fail') {
-      for (const file of files) {
-        await statFile(file);
-      }
-    } else {
-      await Promise.all(files.map((file) => discoveryLimit(() => statFile(file))));
-    }
+    await this.runDiscoveryTasks(files, statFile);
 
     return {
       activeRelativePaths,
@@ -1915,8 +2020,7 @@ class ScannerService {
       return [];
     }
 
-    const entries = await fs
-      .readdir(currentAbsolutePath, { withFileTypes: true })
+    const entries = await this.scanTask(() => fs.readdir(currentAbsolutePath, { withFileTypes: true }))
       .catch((error: unknown) => {
         const filesystemError = error as NodeJS.ErrnoException;
         if (filesystemError.code === 'ENOENT') {
@@ -1971,8 +2075,7 @@ class ScannerService {
     context: ImageProcessingContext,
     excludedFolderRules: string[]
   ): Promise<SourceFolderScanResult[]> {
-    const ownerEntries = await fs
-      .readdir(sourceFolder.absolutePath, { withFileTypes: true })
+    const ownerEntries = await this.scanTask(() => fs.readdir(sourceFolder.absolutePath, { withFileTypes: true }))
       .catch((error: unknown) => {
         const filesystemError = error as NodeJS.ErrnoException;
         if (filesystemError.code === 'ENOENT') {
@@ -2006,8 +2109,7 @@ class ScannerService {
 
     const storiesAbsolutePath = path.join(sourceFolder.absolutePath, storiesDirectory.name);
     const storiesRelativePath = normalizePath(`${sourceFolder.relativePath}/${storiesDirectory.name}`);
-    const storiesEntries = await fs
-      .readdir(storiesAbsolutePath, { withFileTypes: true })
+    const storiesEntries = await this.scanTask(() => fs.readdir(storiesAbsolutePath, { withFileTypes: true }))
       .catch((error: unknown) => {
         const filesystemError = error as NodeJS.ErrnoException;
         if (filesystemError.code === 'ENOENT') {
@@ -2153,8 +2255,7 @@ class ScannerService {
     }
     const creatorEntries = workFolderName !== undefined
       ? [{ name: workFolderName, isDirectory: () => true }]
-      : await fs
-      .readdir(sourceFolder.absolutePath, { withFileTypes: true })
+      : await this.scanTask(() => fs.readdir(sourceFolder.absolutePath, { withFileTypes: true }))
       .catch((error: unknown) => {
         const filesystemError = error as NodeJS.ErrnoException;
         if (filesystemError.code === 'ENOENT') {
@@ -2193,6 +2294,7 @@ class ScannerService {
     let creatorHadErrors = false;
 
     for (const workEntry of workEntries) {
+      await this.activeOperation?.checkpoint();
       const workRelativePath = normalizePath(`${sourceFolder.relativePath}/${workEntry.name}`);
       const workAbsolutePath = path.join(sourceFolder.absolutePath, workEntry.name);
       const recursiveFiles = await this.collectRecursiveMediaFiles(
@@ -2301,6 +2403,7 @@ class ScannerService {
         }
       }
     };
+    await this.activeOperation?.checkpoint();
     const dryRun = reconcileCreatorWorkPostTopology(topologyInput, { dryRun: true });
     log.info('Creator work Post topology dry-run', {
       creator: sourceFolder.relativePath,
@@ -2344,6 +2447,7 @@ class ScannerService {
           }
         });
       } else {
+        await this.activeOperation?.checkpoint();
         postTopologyRepair = reconcileCreatorWorkPostTopology(topologyInput, {
           dryRun: false,
           expectedRevision: dryRun.revision
@@ -2396,8 +2500,7 @@ class ScannerService {
     discovery: CarouselDiscovery,
     excludedFolderRules: string[]
   ): Promise<ReservedCarouselScanResult> {
-    const ownerEntries = await fs
-      .readdir(sourceFolder.absolutePath, { withFileTypes: true })
+    const ownerEntries = await this.scanTask(() => fs.readdir(sourceFolder.absolutePath, { withFileTypes: true }))
       .catch((error: unknown) => {
         const filesystemError = error as NodeJS.ErrnoException;
         if (filesystemError.code === 'ENOENT') {
@@ -2442,8 +2545,7 @@ class ScannerService {
 
     const carouselsAbsolutePath = path.join(sourceFolder.absolutePath, carouselsDirectory.name);
     const carouselsRelativePath = normalizePath(`${sourceFolder.relativePath}/${carouselsDirectory.name}`);
-    const carouselsEntries = await fs
-      .readdir(carouselsAbsolutePath, { withFileTypes: true })
+    const carouselsEntries = await this.scanTask(() => fs.readdir(carouselsAbsolutePath, { withFileTypes: true }))
       .catch((error: unknown) => {
         const filesystemError = error as NodeJS.ErrnoException;
         if (filesystemError.code === 'ENOENT' || filesystemError.code === 'ENOTDIR') {
@@ -2502,11 +2604,11 @@ class ScannerService {
     )) ?? null;
 
     for (const postEntry of carouselPostFolders) {
+      await this.activeOperation?.checkpoint();
       const postRelativePath = normalizePath(`${carouselsRelativePath}/${postEntry.name}`);
       const postAbsolutePath = path.join(carouselsAbsolutePath, postEntry.name);
 
-      const postDirEntries = await fs
-        .readdir(postAbsolutePath, { withFileTypes: true })
+      const postDirEntries = await this.scanTask(() => fs.readdir(postAbsolutePath, { withFileTypes: true }))
         .catch((error: unknown) => {
           const filesystemError = error as NodeJS.ErrnoException;
           if (filesystemError.code === 'ENOENT' || filesystemError.code === 'ENOTDIR') {
@@ -2670,7 +2772,7 @@ class ScannerService {
       );
       for (const candidate of index.get(signature) ?? []) {
         if (candidate.postId === destinationPost.id) continue;
-        if (await this.pathExists(resolveOriginalPath(candidate.relativePath))) continue;
+        if (await this.scanTask(() => this.pathExists(resolveOriginalPath(candidate.relativePath)))) continue;
         throw new CarouselReconciliationError(
           `Cannot safely reconcile ${sourcePath}: incoming slides match a different indexed post (${candidate.sourcePath}). ` +
           'Move the renamed carousel to a directory name that has not been indexed and scan again.'
@@ -2707,7 +2809,7 @@ class ScannerService {
           !sourceExists.has(owner.id)
         ) {
           // Access failures must abort validation; only confirmed absence permits a rename.
-          sourceExists.set(owner.id, await this.pathExists(resolveOriginalPath(owner.source_path)));
+          sourceExists.set(owner.id, await this.scanTask(() => this.pathExists(resolveOriginalPath(owner.source_path))));
         }
       }
     }
@@ -2752,9 +2854,11 @@ class ScannerService {
       plans.push({ pending, existingPost });
     }
 
+    await this.activeOperation?.checkpoint();
     if (plans.length > 0) {
       const totalChunks = Math.ceil(plans.length / SCAN_COMMIT_CHUNK_SIZE);
       for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+        await this.activeOperation?.checkpoint();
         const chunkPlans = plans.slice(
           chunkIndex * SCAN_COMMIT_CHUNK_SIZE,
           (chunkIndex + 1) * SCAN_COMMIT_CHUNK_SIZE
@@ -2877,6 +2981,9 @@ class ScannerService {
     const storedFolderState = folderScanStates.get(normalizedFolderPath);
     const hasCompleteTakenAtMetadata = imageRepository.countMissingTimestampMetadataByFolder(folder.id) === 0;
     const hasCompletePlaybackStrategyMetadata = imageRepository.countMissingPlaybackStrategyByFolder(folder.id) === 0;
+    const needsAvifMetadataRepair = context.avifMetadataRepairPending && discoveredFiles.some(
+      (file) => path.extname(file.relativePath).toLowerCase() === '.avif'
+    );
     const hasMatchingIndexedFiles =
       discoveredFiles.length > 0 &&
       hasCompleteTakenAtMetadata &&
@@ -2889,6 +2996,7 @@ class ScannerService {
 
     if (
       !folderHadErrors &&
+      !needsAvifMetadataRepair &&
       shouldSkipFolderBySignature({
         currentSignature: folderSignature.signature,
         galleryRootChanged: context.galleryRootChanged,
@@ -2961,6 +3069,7 @@ class ScannerService {
     const totalChunks = Math.ceil(discoveredFiles.length / SCAN_COMMIT_CHUNK_SIZE);
 
     for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+      await this.activeOperation?.checkpoint();
       const chunkStart = chunkIndex * SCAN_COMMIT_CHUNK_SIZE;
       const chunkFiles = discoveredFiles.slice(chunkStart, chunkStart + SCAN_COMMIT_CHUNK_SIZE);
       const isLastChunk = chunkIndex === totalChunks - 1;
@@ -2971,6 +3080,9 @@ class ScannerService {
         try {
           preparedSlots[slotIndex] = await this.prepareImageFile(folder, file, options, context);
         } catch (error) {
+          if (error instanceof ScanCancelledError) {
+            throw error;
+          }
           await recordFileIndexError(file, error);
         } finally {
           this.setProgress({
@@ -2979,19 +3091,10 @@ class ScannerService {
         }
       };
 
-      if (appConfig.scanMediaErrorMode === 'fail') {
-        for (let slotIndex = 0; slotIndex < chunkFiles.length; slotIndex += 1) {
-          await prepareFileAt(slotIndex, chunkFiles[slotIndex]!);
-        }
-      } else {
-        const results = await Promise.allSettled(
-          chunkFiles.map((file, slotIndex) => discoveryLimit(() => prepareFileAt(slotIndex, file)))
-        );
-        const failure = results.find((result) => result.status === 'rejected');
-        if (failure?.status === 'rejected') {
-          throw failure.reason;
-        }
-      }
+      const chunkEntries = chunkFiles.map((file, slotIndex) => ({ slotIndex, file }));
+      await this.runDiscoveryTasks(chunkEntries, ({ slotIndex, file }) => prepareFileAt(slotIndex, file));
+
+      await this.activeOperation?.checkpoint();
 
       const noopOps: Array<Extract<PreparedImageWrite, { kind: 'noop' }>> = [];
       let remainingWriteOps: PreparedImageMutation[] = [];
@@ -3122,6 +3225,9 @@ class ScannerService {
           committedWriteOps = remainingWriteOps;
           break;
         } catch (error) {
+          if (error instanceof ScanCancelledError) {
+            throw error;
+          }
           const failedOp = failingOpIndex >= 0 ? remainingWriteOps[failingOpIndex] : undefined;
           if (!failedOp) {
             throw error;
@@ -3500,6 +3606,12 @@ class ScannerService {
       ? new Set(contextOptions.creatorNames.map((name) => normalizePath(name).toLocaleLowerCase()))
       : null;
     const workScoped = contextOptions.workFolderName !== undefined;
+    const operation = this.activeOperation;
+    const eager = appConfig.derivativeMode !== 'lazy';
+    const hadDerivativeRepairPending = eager && appSettingsRepository.get(SCAN_DERIVATIVE_REPAIR_PENDING_SETTING_KEY) === '1';
+    if (!workScoped && !scopedCreatorNames && hadDerivativeRepairPending && !options.repairUnchangedDerivatives) {
+      options = { ...options, repairUnchangedDerivatives: true };
+    }
     const scanScopeKey = workScoped
       ? `work:${normalizePath(contextOptions.creatorNames?.[0] ?? '')}/${normalizePath(contextOptions.workFolderName ?? '')}`
       : scopedCreatorNames
@@ -3630,6 +3742,18 @@ class ScannerService {
         });
         this.logProgress('phase');
       }
+      const isControllableFullScan =
+        !contextOptions.isLibraryRebuild
+        && reason !== 'rebuild'
+        && (!requiresDerivativeMigration || migrationSummary.complete)
+        && !workScoped
+        && !scopedCreatorNames;
+      if (operation && isControllableFullScan) {
+        operation.controllable = true;
+        if (shutdownCoordinator.isDraining()) {
+          operation.control('cancel');
+        }
+      }
       imageProcessingContext.moveReconciliationEnabled =
         !galleryRootChanged && migrationSummary.complete && migrationComplete;
 
@@ -3710,7 +3834,7 @@ class ScannerService {
 
       const verifiedWorkRelativePaths: string[] = [];
       if (appConfig.cosGalleryMode) {
-        const creatorEntries = await fs.readdir(appConfig.galleryRoot, { withFileTypes: true });
+        const creatorEntries = await this.scanTask(() => fs.readdir(appConfig.galleryRoot, { withFileTypes: true }));
         const creators = creatorEntries
           .filter((entry) => {
             if (!entry.isDirectory()) return false;
@@ -3725,6 +3849,7 @@ class ScannerService {
           .sort((a, b) => compareNaturalFilename(a.name, b.name));
 
         for (const creator of creators) {
+          await operation?.checkpoint();
           const sourceFolder = {
             absolutePath: path.join(appConfig.galleryRoot, creator.name),
             relativePath: normalizePath(creator.name)
@@ -3835,6 +3960,8 @@ class ScannerService {
         await this.reconcileCarouselPosts(carouselDiscovery, deferredAbsences);
       }
 
+      await operation?.checkpoint();
+
       if (!scopedCreatorNames) {
         for (const folder of existingFolders) {
           if (!discoveredFolderIds.has(folder.id)) {
@@ -3874,32 +4001,6 @@ class ScannerService {
       summary.verifiedTopLevelDirNames = postScanPreflight.actualTopLevelDirNames;
       summary.verifiedWorkRelativePaths = appConfig.cosGalleryMode ? verifiedWorkRelativePaths : undefined;
 
-      if (gateResult.allowAbsenceCommit) {
-        const committed = this.commitDeferredAbsences(deferredAbsences);
-        summary.removed_files += committed.removedFiles;
-        metrics.removedFolderStateRows = committed.removedFolderStateRows;
-        absenceGatePassed = true;
-        if (!workScoped) postRepository.syncRepresentativePlaces();
-      } else if (gateResult.safetyGuard?.blocked) {
-        summary.safetyGuard = gateResult.safetyGuard;
-        summary.discoveryTrusted = false;
-        summary.status = 'failed';
-        summary.error_text = `[SAFETY_GUARD:${gateResult.safetyGuard.code}] ${gateResult.safetyGuard.message}`;
-        log.error(
-          joinLogParts([
-            `Scan safety gate blocked absence commit (${reason})`,
-            formatStep('rule', gateResult.safetyGuard.rule),
-            formatStep('code', gateResult.safetyGuard.code),
-            formatStep('can-confirm', formatToggle(gateResult.safetyGuard.canConfirm)),
-            formatStep('partial-write', formatToggle(gateResult.safetyGuard.partialWriteWithoutAbsenceCommit)),
-            gateResult.safetyGuard.message
-          ])
-        );
-      } else if (!postScanPreflight.blocking) {
-        this.commitDeferredScanStatesOnly(deferredAbsences);
-        if (!workScoped) postRepository.syncRepresentativePlaces();
-      }
-
       metrics.discoveryDurationMs = elapsedMilliseconds(discoveryStartedAt);
       metrics.derivativeJobsQueued = derivativeJobs.size;
 
@@ -3914,8 +4015,93 @@ class ScannerService {
         ['Duration', formatDuration(metrics.discoveryDurationMs)]
       ]);
 
-      if (!summary.safetyGuard?.blocked) {
+      if (gateResult.safetyGuard?.blocked) {
+        summary.safetyGuard = gateResult.safetyGuard;
+        summary.discoveryTrusted = false;
+        summary.status = 'failed';
+        summary.error_text = `[SAFETY_GUARD:${gateResult.safetyGuard.code}] ${gateResult.safetyGuard.message}`;
+        log.error(
+          joinLogParts([
+            `Scan safety gate blocked absence commit (${reason})`,
+            formatStep('rule', gateResult.safetyGuard.rule),
+            formatStep('code', gateResult.safetyGuard.code),
+            formatStep('can-confirm', formatToggle(gateResult.safetyGuard.canConfirm)),
+            formatStep('partial-write', formatToggle(gateResult.safetyGuard.partialWriteWithoutAbsenceCommit)),
+            gateResult.safetyGuard.message
+          ])
+        );
+      } else {
+        if (eager && derivativeJobs.size > 0) {
+          this.markDerivativeRepairPending();
+        }
         derivativeSummary = await this.processDerivativeJobs([...derivativeJobs.values()], errors);
+
+        // Seal cancellation before committing any deferred removals or folder scan states.
+        await operation?.sealControls();
+
+        let commitPreflight = postScanPreflight;
+        let postDerivativeBlocked = false;
+        if (derivativeJobs.size > 0) {
+          commitPreflight = libraryIdentityService.preflight();
+          const postDerivativeDrifted = Boolean(
+            commitPreflight.blocking
+            || (postScanPreflight.anchorFingerprint
+              && commitPreflight.anchorFingerprint
+              && commitPreflight.anchorFingerprint !== postScanPreflight.anchorFingerprint)
+            || (postScanPreflight.rootDeviceId
+              && commitPreflight.rootDeviceId
+              && postScanPreflight.rootDeviceId !== commitPreflight.rootDeviceId)
+            || (postScanPreflight.rootInode
+              && commitPreflight.rootInode
+              && postScanPreflight.rootInode !== commitPreflight.rootInode)
+          );
+          if (postDerivativeDrifted) {
+            postDerivativeBlocked = true;
+            const code: ScanSafetyGuardReasonCode = commitPreflight.reasonCode ?? 'LIBRARY_IDENTITY_MISMATCH';
+            const message = commitPreflight.detail
+              ?? commitPreflight.sanitizedReason
+              ?? 'Library root verification failed after derivative generation; deferred removals were withheld.';
+            summary.identityState = commitPreflight.state;
+            summary.safetyGuard = {
+              blocked: true,
+              code,
+              rule: 'IDENTITY',
+              message,
+              identityState: commitPreflight.state,
+              canConfirm: false,
+              missingDigest: null,
+              missingDigestExpiresAt: null,
+              partialWriteWithoutAbsenceCommit: summary.new_files > 0 || summary.updated_files > 0,
+              metrics: {
+                indexedActiveCreators: coverageBaseline.indexedActiveCreators,
+                discoveredActiveCreators: Math.max(0, coverageBaseline.indexedActiveCreators - resolvedAbsences.unexplainedMissingCreators.length),
+                unexplainedMissingCreators: resolvedAbsences.unexplainedMissingCreators.length,
+                indexedActiveWorks: coverageBaseline.indexedActiveWorks,
+                unexplainedMissingWorks: resolvedAbsences.unexplainedMissingWorks.length,
+                indexedActiveImages: coverageBaseline.indexedActiveImages,
+                unexplainedMissingImages: resolvedAbsences.unexplainedMissingImages.length,
+                wipedCreators: resolvedAbsences.wipedCreators,
+                ioErrorCount: errors.operationalErrorCount
+              }
+            };
+            summary.discoveryTrusted = false;
+            summary.status = commitPreflight.state === 'missing_root' ? 'skipped_unavailable' : 'failed';
+            summary.error_text = `[SAFETY_GUARD:${code}] ${message}`;
+          }
+        }
+
+        if (!postDerivativeBlocked) {
+          if (gateResult.allowAbsenceCommit) {
+            const committed = this.commitDeferredAbsences(deferredAbsences);
+            summary.removed_files += committed.removedFiles;
+            metrics.removedFolderStateRows = committed.removedFolderStateRows;
+            absenceGatePassed = true;
+            if (!workScoped) postRepository.syncRepresentativePlaces();
+          } else if (!commitPreflight.blocking) {
+            this.commitDeferredScanStatesOnly(deferredAbsences);
+            if (!workScoped) postRepository.syncRepresentativePlaces();
+          }
+        }
       }
 
       if (
@@ -3931,55 +4117,65 @@ class ScannerService {
         await derivativeMigrationService.cleanupStaleDerivatives();
       }
     } catch (error) {
-      if (!(error instanceof MediaContentError) && !(error instanceof MediaContentReviewStop)) errors.markOperationalFailure();
-      summary.status = 'failed';
-      summary.discoveryTrusted = false;
-      const baseErrorMessage = error instanceof Error ? error.message : String(error);
-      const pendingAtAbort = resolveDeferredAbsences(
-        databaseManager.connection,
-        deferredAbsences,
-        coverageBaseline,
-        excludedFolderRules
-      );
-      if (
-        !(error instanceof MediaContentError)
-        && !(error instanceof MediaContentReviewStop)
-        && !(error instanceof CreatorWorkPostTopologyError)
-        && !(error instanceof CarouselReconciliationError)
-        && pendingAtAbort.hasPendingAbsences
-      ) {
-        const postAbortPreflight = libraryIdentityService.preflight();
-        const discoveredActiveCreators = Math.max(
-          0,
-          coverageBaseline.indexedActiveCreators - pendingAtAbort.unexplainedMissingCreators.length
-        );
-        summary.safetyGuard = {
-          blocked: true,
-          code: 'DISCOVERY_IO_ERROR',
-          rule: 'R5',
-          message: `Scan aborted due to I/O or discovery failure (${baseErrorMessage}); all deferred soft-deletes, Post retirements, and folder-state cleanups were withheld.`,
-          identityState: postAbortPreflight.state,
-          canConfirm: false,
-          missingDigest: null,
-          missingDigestExpiresAt: null,
-          partialWriteWithoutAbsenceCommit: summary.new_files > 0 || summary.updated_files > 0,
-          metrics: {
-            indexedActiveCreators: coverageBaseline.indexedActiveCreators,
-            discoveredActiveCreators,
-            unexplainedMissingCreators: pendingAtAbort.unexplainedMissingCreators.length,
-            indexedActiveWorks: coverageBaseline.indexedActiveWorks,
-            unexplainedMissingWorks: pendingAtAbort.unexplainedMissingWorks.length,
-            wipedCreators: pendingAtAbort.wipedCreators,
-            ioErrorCount: Math.max(1, errors.operationalErrorCount)
-          }
-        };
-        summary.error_text = `[SAFETY_GUARD:DISCOVERY_IO_ERROR] ${summary.safetyGuard.message}`;
+      if (error instanceof ScanCancelledError || operation?.isCancelling) {
+        missingDigestRegistry.invalidate(contextOptions.confirmMissingDigest);
+        summary.status = 'cancelled';
+        summary.discoveryTrusted = false;
+        log.info(`Full scan cancelled (${reason})`);
       } else {
-        summary.error_text = baseErrorMessage;
+        if (!(error instanceof MediaContentError) && !(error instanceof MediaContentReviewStop)) errors.markOperationalFailure();
+        summary.status = 'failed';
+        summary.discoveryTrusted = false;
+        const baseErrorMessage = error instanceof Error ? error.message : String(error);
+        const pendingAtAbort = resolveDeferredAbsences(
+          databaseManager.connection,
+          deferredAbsences,
+          coverageBaseline,
+          excludedFolderRules
+        );
+        if (
+          !(error instanceof MediaContentError)
+          && !(error instanceof MediaContentReviewStop)
+          && !(error instanceof CreatorWorkPostTopologyError)
+          && !(error instanceof CarouselReconciliationError)
+          && pendingAtAbort.hasPendingAbsences
+        ) {
+          const postAbortPreflight = libraryIdentityService.preflight();
+          const discoveredActiveCreators = Math.max(
+            0,
+            coverageBaseline.indexedActiveCreators - pendingAtAbort.unexplainedMissingCreators.length
+          );
+          summary.safetyGuard = {
+            blocked: true,
+            code: 'DISCOVERY_IO_ERROR',
+            rule: 'R5',
+            message: `Scan aborted due to I/O or discovery failure (${baseErrorMessage}); all deferred soft-deletes, Post retirements, and folder-state cleanups were withheld.`,
+            identityState: postAbortPreflight.state,
+            canConfirm: false,
+            missingDigest: null,
+            missingDigestExpiresAt: null,
+            partialWriteWithoutAbsenceCommit: summary.new_files > 0 || summary.updated_files > 0,
+            metrics: {
+              indexedActiveCreators: coverageBaseline.indexedActiveCreators,
+              discoveredActiveCreators,
+              unexplainedMissingCreators: pendingAtAbort.unexplainedMissingCreators.length,
+              indexedActiveWorks: coverageBaseline.indexedActiveWorks,
+              unexplainedMissingWorks: pendingAtAbort.unexplainedMissingWorks.length,
+              wipedCreators: pendingAtAbort.wipedCreators,
+              ioErrorCount: Math.max(1, errors.operationalErrorCount)
+            }
+          };
+          summary.error_text = `[SAFETY_GUARD:DISCOVERY_IO_ERROR] ${summary.safetyGuard.message}`;
+        } else {
+          summary.error_text = baseErrorMessage;
+        }
+        log.error('Full scan failed', summary.error_text);
       }
-      log.error('Full scan failed', summary.error_text);
     }
 
+    if (operation) {
+      operation.controllable = false;
+    }
     await this.applyScanErrors(summary, errors);
     await this.applyScanWarnings(summary, warnings);
     if (workScoped && errors.hasOnlyContentFailures) {
@@ -3991,7 +4187,14 @@ class ScannerService {
       };
     }
 
-    if (!workScoped && !scopedCreatorNames && absenceGatePassed && summary.status !== 'failed' && !summary.safetyGuard?.blocked) {
+    if (
+      !workScoped
+      && !scopedCreatorNames
+      && absenceGatePassed
+      && summary.status !== 'failed'
+      && summary.status !== 'cancelled'
+      && !summary.safetyGuard?.blocked
+    ) {
       appSettingsRepository.setMany([
         {
           key: LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY,
@@ -4013,6 +4216,17 @@ class ScannerService {
       this.markAvifMetadataRepairComplete();
     }
 
+    if (
+      eager
+      && absenceGatePassed
+      && summary.status === 'completed'
+      && !errors.hasErrors
+      && !summary.safetyGuard?.blocked
+      && ((!workScoped && !scopedCreatorNames) || !hadDerivativeRepairPending)
+    ) {
+      appSettingsRepository.remove(SCAN_DERIVATIVE_REPAIR_PENDING_SETTING_KEY);
+    }
+
     this.finishRun(runId, summary);
     summary.discoveryTrusted = absenceGatePassed && summary.status === 'completed' && !errors.hasErrors && !summary.safetyGuard?.blocked;
     log.table(`Finished full scan (${reason})`, [
@@ -4024,7 +4238,7 @@ class ScannerService {
       ['Thumbnails', derivativeSummary.generatedThumbnails],
       ['Previews', derivativeSummary.generatedPreviews],
       ['Duration', formatDuration(elapsedMilliseconds(scanStartedAt))]
-    ], summary.status === 'completed' ? 'success' : summary.status === 'completed_with_errors' ? 'warning' : 'error');
+    ], summary.status === 'completed' ? 'success' : summary.status === 'completed_with_errors' || summary.status === 'cancelled' ? 'warning' : 'error');
     if (!contextOptions.deferFinishProgress) {
       this.finishProgress();
     }
@@ -4039,6 +4253,9 @@ class ScannerService {
     summary.runId = runId;
     const errors = new ScanErrorCollector(runId, reason);
     const derivativeJobs = new Map<string, DerivativeJob>();
+    const operation = this.activeOperation;
+    const eager = appConfig.derivativeMode !== 'lazy';
+    const hadDerivativeRepairPending = eager && appSettingsRepository.get(SCAN_DERIVATIVE_REPAIR_PENDING_SETTING_KEY) === '1';
     let fallbackReason: string | null = null;
 
     const storageState = storageService.refreshAvailability();
@@ -4051,6 +4268,16 @@ class ScannerService {
       return this.finishIdentityBlockedRun(runId, reason, identityPreflight);
     }
     summary.identityState = identityPreflight.state;
+
+    if (hadDerivativeRepairPending) {
+      this.finishRun(runId, summary);
+      return this.performFullScan(
+        `${reason}:repair-fallback`,
+        resolveFullScanOptions({
+          allowDerivativeMigration: false
+        })
+      );
+    }
 
     const normalizedPaths = [...new Set(relativePaths.map((value) => normalizePath(value)).filter(Boolean))];
     const impactedSourceFolders = new Set<string>();
@@ -4111,6 +4338,13 @@ class ScannerService {
       discoveredImages: 0
     });
 
+    if (operation) {
+      operation.controllable = true;
+      if (shutdownCoordinator.isDraining()) {
+        operation.control('cancel');
+      }
+    }
+
     log.info(
       joinLogParts([
         `Starting incremental scan (${reason})`,
@@ -4146,6 +4380,7 @@ class ScannerService {
       });
 
       for (const sourceFolderPath of impactedSourceFolders) {
+        await operation?.checkpoint();
         const result = await this.scanSourceFolder(
           {
             absolutePath: path.join(appConfig.galleryRoot, sourceFolderPath),
@@ -4171,6 +4406,8 @@ class ScannerService {
         this.logProgress('folder');
       }
 
+      await operation?.checkpoint();
+
       const postScanPreflight = libraryIdentityService.preflight();
       const resolvedAbsences = resolveDeferredAbsences(
         databaseManager.connection,
@@ -4194,30 +4431,109 @@ class ScannerService {
       });
       summary.identityState = postScanPreflight.state;
 
-      if (gateResult.allowAbsenceCommit) {
-        const committed = this.commitDeferredAbsences(deferredAbsences);
-        summary.removed_files += committed.removedFiles;
-        absenceGatePassed = true;
-        postRepository.syncRepresentativePlaces();
-        await this.processDerivativeJobs([...derivativeJobs.values()], errors);
-      } else if (gateResult.safetyGuard?.blocked) {
+      if (gateResult.safetyGuard?.blocked) {
         summary.safetyGuard = gateResult.safetyGuard;
         summary.discoveryTrusted = false;
         summary.status = 'failed';
         summary.error_text = `[SAFETY_GUARD:${gateResult.safetyGuard.code}] ${gateResult.safetyGuard.message}`;
-      } else if (!postScanPreflight.blocking) {
-        this.commitDeferredScanStatesOnly(deferredAbsences);
-        postRepository.syncRepresentativePlaces();
+      } else {
+        if (eager && derivativeJobs.size > 0) {
+          this.markDerivativeRepairPending();
+        }
         await this.processDerivativeJobs([...derivativeJobs.values()], errors);
+        await operation?.sealControls();
+
+        let commitPreflight = postScanPreflight;
+        let postDerivativeBlocked = false;
+        if (derivativeJobs.size > 0) {
+          commitPreflight = libraryIdentityService.preflight();
+          const postDerivativeDrifted = Boolean(
+            commitPreflight.blocking
+            || (postScanPreflight.anchorFingerprint
+              && commitPreflight.anchorFingerprint
+              && commitPreflight.anchorFingerprint !== postScanPreflight.anchorFingerprint)
+            || (postScanPreflight.rootDeviceId
+              && commitPreflight.rootDeviceId
+              && postScanPreflight.rootDeviceId !== commitPreflight.rootDeviceId)
+            || (postScanPreflight.rootInode
+              && commitPreflight.rootInode
+              && postScanPreflight.rootInode !== commitPreflight.rootInode)
+          );
+          if (postDerivativeDrifted) {
+            postDerivativeBlocked = true;
+            const code: ScanSafetyGuardReasonCode = commitPreflight.reasonCode ?? 'LIBRARY_IDENTITY_MISMATCH';
+            const message = commitPreflight.detail
+              ?? commitPreflight.sanitizedReason
+              ?? 'Library root verification failed after derivative generation; deferred removals were withheld.';
+            summary.identityState = commitPreflight.state;
+            summary.safetyGuard = {
+              blocked: true,
+              code,
+              rule: 'IDENTITY',
+              message,
+              identityState: commitPreflight.state,
+              canConfirm: false,
+              missingDigest: null,
+              missingDigestExpiresAt: null,
+              partialWriteWithoutAbsenceCommit: summary.new_files > 0 || summary.updated_files > 0,
+              metrics: {
+                indexedActiveCreators: coverageBaseline.indexedActiveCreators,
+                discoveredActiveCreators: Math.max(0, coverageBaseline.indexedActiveCreators - resolvedAbsences.unexplainedMissingCreators.length),
+                unexplainedMissingCreators: resolvedAbsences.unexplainedMissingCreators.length,
+                indexedActiveWorks: coverageBaseline.indexedActiveWorks,
+                unexplainedMissingWorks: resolvedAbsences.unexplainedMissingWorks.length,
+                indexedActiveImages: coverageBaseline.indexedActiveImages,
+                unexplainedMissingImages: resolvedAbsences.unexplainedMissingImages.length,
+                wipedCreators: resolvedAbsences.wipedCreators,
+                ioErrorCount: errors.operationalErrorCount
+              }
+            };
+            summary.discoveryTrusted = false;
+            summary.status = commitPreflight.state === 'missing_root' ? 'skipped_unavailable' : 'failed';
+            summary.error_text = `[SAFETY_GUARD:${code}] ${message}`;
+          }
+        }
+
+        if (!postDerivativeBlocked) {
+          if (gateResult.allowAbsenceCommit) {
+            const committed = this.commitDeferredAbsences(deferredAbsences);
+            summary.removed_files += committed.removedFiles;
+            absenceGatePassed = true;
+            postRepository.syncRepresentativePlaces();
+          } else if (!commitPreflight.blocking) {
+            this.commitDeferredScanStatesOnly(deferredAbsences);
+            postRepository.syncRepresentativePlaces();
+          }
+        }
       }
     } catch (error) {
-      summary.status = 'failed';
-      summary.discoveryTrusted = false;
-      summary.error_text = error instanceof Error ? error.message : String(error);
-      log.error('Incremental scan failed', summary.error_text);
+      if (error instanceof ScanCancelledError || operation?.isCancelling) {
+        summary.status = 'cancelled';
+        summary.discoveryTrusted = false;
+        log.info(`Incremental scan cancelled (${reason})`);
+      } else {
+        summary.status = 'failed';
+        summary.discoveryTrusted = false;
+        summary.error_text = error instanceof Error ? error.message : String(error);
+        log.error('Incremental scan failed', summary.error_text);
+      }
     }
 
+    if (operation) {
+      operation.controllable = false;
+    }
     await this.applyScanErrors(summary, errors);
+
+    if (
+      eager
+      && !hadDerivativeRepairPending
+      && absenceGatePassed
+      && summary.status === 'completed'
+      && !errors.hasErrors
+      && !summary.safetyGuard?.blocked
+    ) {
+      appSettingsRepository.remove(SCAN_DERIVATIVE_REPAIR_PENDING_SETTING_KEY);
+    }
 
     this.finishRun(runId, summary);
     summary.discoveryTrusted = absenceGatePassed && summary.status === 'completed' && !errors.hasErrors && !summary.safetyGuard?.blocked;
@@ -4227,17 +4543,21 @@ class ScannerService {
       ['New', summary.new_files],
       ['Updated', summary.updated_files],
       ['Removed', summary.removed_files]
-    ], summary.status === 'completed' ? 'success' : summary.status === 'completed_with_errors' ? 'warning' : 'error');
+    ], summary.status === 'completed' ? 'success' : summary.status === 'completed_with_errors' || summary.status === 'cancelled' ? 'warning' : 'error');
     this.finishProgress();
 
     return summary;
   }
 
   private queueDerivativeJob(queue: Map<string, DerivativeJob>, job: DerivativeJob): void {
+    const wasEmpty = queue.size === 0;
     const existing = queue.get(job.relativePath);
 
     if (!existing) {
       queue.set(job.relativePath, job);
+      if (wasEmpty) {
+        this.markDerivativeRepairPending();
+      }
       return;
     }
 
@@ -4330,6 +4650,9 @@ class ScannerService {
           }
         }
       } catch (error) {
+        if (error instanceof ScanCancelledError) {
+          throw error;
+        }
         const message = error instanceof Error ? error.message : String(error);
         const detail = formatScanError(job.relativePath, message, {
           sourcePath: job.absolutePath
@@ -4349,10 +4672,29 @@ class ScannerService {
 
     if (appConfig.scanMediaErrorMode === 'fail') {
       for (const job of jobs) {
-        await processJob(job);
+        await this.scanTask(() => derivativeLimit(() => processJob(job)));
       }
     } else {
-      await Promise.all(jobs.map((job) => derivativeLimit(() => processJob(job))));
+      let failure: unknown;
+      const iterator = jobs.values();
+      const workerCount = Math.min(jobs.length, appConfig.scanDerivativeConcurrency);
+      const workers = Array.from({ length: workerCount }, async () => {
+        for (let next = iterator.next(); !next.done; next = iterator.next()) {
+          try {
+            await this.scanTask(() => derivativeLimit(() => processJob(next.value)));
+          } catch (error) {
+            if (error instanceof ScanCancelledError) {
+              return;
+            }
+            failure ??= error;
+          }
+        }
+      });
+      await Promise.all(workers);
+      await this.activeOperation?.checkpoint();
+      if (failure) {
+        throw failure;
+      }
     }
 
     const summary = {
@@ -4523,7 +4865,7 @@ class ScannerService {
         continue;
       }
 
-      if (!(await this.pathExists(candidatePath))) {
+      if (!(await this.scanTask(() => this.pathExists(candidatePath)))) {
         missingCandidates.push(candidate);
       }
     }
@@ -4830,6 +5172,25 @@ class ScannerService {
         })
       : null;
     const placeCandidate = placeResolutionService.resolvePlaceCandidate(exifJson);
+
+    // Invalidate outputs before committing the replacement fingerprint so a later
+    // repair scan after cancellation cannot reuse outputs from the replaced file.
+    if (existing && !canReuseDerivativeFiles && appConfig.derivativeMode !== 'lazy') {
+      const stalePaths: string[] = [];
+      try {
+        stalePaths.push(safeJoin(appConfig.thumbnailsDir, thumbnailPath));
+      } catch {
+        // Ignore invalid legacy derivative paths; generation will report if needed.
+      }
+      try {
+        stalePaths.push(safeJoin(appConfig.previewsDir, previewPath));
+      } catch {
+        // Ignore invalid legacy derivative paths; generation will report if needed.
+      }
+      if (stalePaths.length > 0) {
+        await Promise.all(stalePaths.map((targetPath) => fs.rm(targetPath, { force: true })));
+      }
+    }
 
     const summary: ProcessedFileSummary = {
       status: existing ? 'updated' : 'new',

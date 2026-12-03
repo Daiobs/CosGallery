@@ -789,13 +789,32 @@ export function updateViewerAccess(mode: ViewerAccessMode, viewerPassword?: stri
   });
 }
 
-export function triggerManualScan(options?: { confirmMissingDigest?: string }) {
+export interface ManualScanOptions {
+  confirmMissingDigest?: string;
+  repairDerivatives?: boolean;
+}
+
+export function controlScanOperation(id: string, action: import('../types/api').ScanControl) {
+  return requestJson<{ ok: boolean; operation: import('../types/api').ScanOperationStatus }>(
+    `/api/admin/scan-operations/${encodeURIComponent(id)}/${action}`,
+    { method: 'POST' }
+  );
+}
+
+export function triggerManualScan(options?: ManualScanOptions) {
+  const payload: ManualScanOptions = {};
   const confirmMissingDigest = options?.confirmMissingDigest?.trim();
   if (confirmMissingDigest) {
+    payload.confirmMissingDigest = confirmMissingDigest;
+  }
+  if (options?.repairDerivatives !== undefined) {
+    payload.repairDerivatives = options.repairDerivatives;
+  }
+  if (Object.keys(payload).length > 0) {
     return requestJson<ManualScanResult>('/api/admin/rescan', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ confirmMissingDigest })
+      body: JSON.stringify(payload)
     });
   }
   return requestJson<ManualScanResult>('/api/admin/rescan', {

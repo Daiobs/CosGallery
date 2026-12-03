@@ -434,17 +434,17 @@
     "library": {
       "legacyMigration": {
         "title": "Migración heredada de derivados pendiente",
-        "messageOne": "{count} registro de medio indexado aún usa las antiguas rutas reflejadas de miniaturas y vistas previas. Ejecuta Escanear biblioteca para moverlo al almacenamiento por clave de recurso.",
-        "messageOther": "{count} registros de medios indexados aún usan las antiguas rutas reflejadas de miniaturas y vistas previas. Ejecuta Escanear biblioteca para moverlos al almacenamiento por clave de recurso."
+        "messageOne": "{count} registro de medio indexado aún usa las antiguas rutas reflejadas de miniaturas y vistas previas. Ejecuta un escaneo para moverlo al almacenamiento por clave de recurso.",
+        "messageOther": "{count} registros de medios indexados aún usan las antiguas rutas reflejadas de miniaturas y vistas previas. Ejecuta un escaneo para moverlos al almacenamiento por clave de recurso."
       },
       "carouselReconciliation": {
         "title": "Actualización de carpetas de carrusel pendiente",
-        "scanDescription": "El modo guardado de las carpetas de carrusel aún no se ha aplicado al índice. Ejecuta Escanear biblioteca para actualizar las carpetas y publicaciones.",
+        "scanDescription": "El modo guardado de las carpetas de carrusel aún no se ha aplicado al índice. Ejecuta un escaneo para actualizar las carpetas y publicaciones.",
         "rebuildDescription": "El modo guardado de las carpetas de carrusel aún no se ha aplicado al índice. Usa Reconstruir índice de la biblioteca abajo para aplicarlo a la ubicación actual de la galería."
       },
       "scanCard": {
         "title": "Escanear biblioteca",
-        "description": "Después de escanear los medios, Foldergram concilia el catálogo, planifica las obras faltantes y notifica a la extensión Costuan para actualizar sus tareas."
+        "description": "Busca adiciones, actualizaciones y eliminaciones. Elige reparar derivados para comprobar también los medios generados de los archivos sin cambios."
       },
       "statusLabel": {
         "storageUnavailable": "Almacenamiento no disponible",
@@ -454,16 +454,19 @@
       },
       "scanButton": {
         "active": "Escaneando biblioteca...",
-        "idle": "Ejecutar escaneo de la biblioteca"
+        "changes": "Buscar cambios",
+        "repair": "Escanear y reparar derivados"
       },
       "scanActionNote": {
         "loading": "Cargando el estado actual de la biblioteca...",
         "rebuildRequired": "Reconstruye primero el índice de la biblioteca porque cambió la ubicación de la galería.",
-        "otherTaskActive": "Hay otra tarea de biblioteca en ejecución. El progreso en vivo aparece en la barra de estado fija.",
-        "progress": "El progreso en vivo aparece en la barra de estado fija.",
-        "legacyMigration": "Ejecuta Escanear biblioteca para mover miniaturas y vistas previas reflejadas heredadas al diseño de almacenamiento con claves de recursos.",
-        "carouselReconciliation": "Ejecuta Escanear biblioteca para aplicar el modo guardado de las carpetas de carrusel a las carpetas y publicaciones indexadas.",
-        "idle": "Escanea los medios, concilia el catálogo local en modo de solo lectura y actualiza las tareas faltantes de forma idempotente. No inicia la copia en la nube automáticamente."
+        "otherTaskActive": "Hay otra tarea de biblioteca en ejecución. El progreso en directo aparece en la tarjeta Escanear biblioteca.",
+        "progress": "El progreso en directo aparece en la tarjeta Escanear biblioteca.",
+        "progressChanges": "Buscando cambios en la galería. El progreso en directo aparece en la tarjeta Escanear biblioteca.",
+        "progressRepair": "Buscando cambios y reparando derivados. El progreso en directo aparece en la tarjeta Escanear biblioteca.",
+        "legacyMigration": "Ejecuta un escaneo para mover miniaturas y vistas previas reflejadas heredadas al diseño de almacenamiento con claves de recursos.",
+        "carouselReconciliation": "Ejecuta un escaneo para aplicar el modo guardado de las carpetas de carrusel a las carpetas y publicaciones indexadas.",
+        "idle": "Ambas acciones detectan cambios en la galería, concilian el catálogo local en modo de solo lectura y actualizan las tareas faltantes de forma idempotente. Reparar también comprueba los medios generados de los archivos sin cambios."
       },
       "thumbnailCard": {
         "title": "Regenerar miniaturas",
@@ -476,10 +479,10 @@
       "thumbnailActionNote": {
         "loading": "Cargando el estado actual de la biblioteca...",
         "rebuildRequired": "No disponible hasta que se reconstruya el índice de la biblioteca para la nueva ubicación de la galería.",
-        "progress": "El progreso en vivo aparece en la barra de estado fija.",
+        "progress": "El progreso en directo aparece en la tarjeta Escanear biblioteca.",
         "rebuildActive": "Espera a que termine la reconstrucción completa primero.",
         "scanActive": "Espera a que termine el escaneo actual primero.",
-        "legacyMigration": "Esto conserva las rutas actuales de las miniaturas y no migra los derivados reflejados heredados. Ejecuta Escanear biblioteca para moverlos al almacenamiento con claves de recursos.",
+        "legacyMigration": "Esto conserva las rutas actuales de las miniaturas y no migra los derivados reflejados heredados. Ejecuta un escaneo para moverlos al almacenamiento con claves de recursos.",
         "idle": "Usa esto para una actualización más rápida solo de miniaturas."
       },
       "dangerZone": {
@@ -496,7 +499,7 @@
       },
       "rebuildActionNote": {
         "loading": "Cargando el estado actual de la biblioteca...",
-        "progress": "El progreso en vivo aparece en la barra de estado fija.",
+        "progress": "El progreso en directo aparece en la tarjeta Escanear biblioteca.",
         "thumbnailActive": "Espera a que termine primero la regeneración de miniaturas.",
         "scanActive": "Espera a que termine el escaneo actual primero.",
         "rebuildRequired": "Recomendado porque cambió la ubicación de la galería.",
@@ -1636,5 +1639,36 @@
     "play": "Reproducir video",
     "autoplayBlocked": "El navegador bloqueó la reproducción automática. Haz clic para reproducir.",
     "useCompatiblePreview": "Usar vista previa compatible (puede requerir conversión)"
+  },
+  "scanActivity": {
+    "state": {
+      "queued": "Escaneo en cola",
+      "cancelling": "Cancelando escaneo…"
+    },
+    "controls": {
+      "cancel": "Cancelar escaneo",
+      "keepsWork": "Se conservará el trabajo completado.",
+      "error": "El escaneo cambió o no se pudo enviar la solicitud. Comprueba el estado e inténtalo de nuevo.",
+      "unavailable": "La cancelación no está disponible durante esta etapa."
+    },
+    "title": "Actividad de la biblioteca",
+    "showDetails": "Mostrar actividad de la biblioteca",
+    "runningDetails": "Escaneo de la biblioteca en curso. Ver detalles",
+    "attentionDetails": "El escaneo de la biblioteca requiere atención. Ver detalles",
+    "unavailableDetails": "Estado del escaneo no disponible. Ver detalles",
+    "unavailable": "Estado no disponible",
+    "openSettings": "Abrir ajustes",
+    "openLibrary": "Abrir biblioteca",
+    "openIssue": "Ver el resultado del escaneo en Estado",
+    "openStatus": "Ver el último escaneo en Estado",
+    "acknowledge": "Marcar como revisado",
+    "acknowledgeResults": "Marcar {count} resultados como revisados",
+    "earlierIssue": "Un escaneo anterior requiere atención",
+    "similarResults": "{count} escaneos notificaron este problema.",
+    "details": "Detalles",
+    "completed": "Escaneo completado.",
+    "completedWithErrors": "Escaneo completado con errores.",
+    "failed": "No se pudo completar el escaneo.",
+    "cancelled": "Escaneo cancelado. Se conservó el trabajo completado."
   }
 }

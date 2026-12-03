@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import { i18n } from '../locales';
 import { useAppStore } from '../stores/app';
+import { useAuthStore } from '../stores/auth';
 import type { AppStatus } from '../types/api';
 import AppShell from './AppShell.vue';
 
@@ -75,10 +76,22 @@ describe('sidebar interaction state', () => {
     ['rebuild', '正在重建图库', 'Rebuilding library'],
     ['rebuild-thumbnails', '正在重新生成缩略图', 'Regenerating thumbnails'],
     ['manual', '正在扫描图库', 'Scanning library']
-  ] as const)('localizes sticky scan status title for %s in zh locale', async (scanReason, expectedZh, oldEn) => {
+  ] as const)('shows non-blocking activity panel with localized zh title for %s without sticky bottom banner', async (scanReason, expectedZh, oldEn) => {
     i18n.global.locale.value = 'zh';
     const pinia = createPinia();
     setActivePinia(pinia);
+    useAuthStore(pinia).$patch({
+      role: 'admin',
+      authenticated: true,
+      capabilities: {
+        canManageLibrary: true,
+        canAccessSettings: true,
+        canDeleteMedia: true,
+        canUseLocalFavorites: true,
+        canUseSharedLikes: false,
+        canUseLocalCollections: true
+      }
+    });
     useAppStore(pinia).$patch({
       stats: {
         scan: {
@@ -88,22 +101,135 @@ describe('sidebar interaction state', () => {
           discoveredFolders: 1,
           processedFolders: 0,
           discoveredImages: 1,
-          processedImages: 0
+          processedImages: 0,
+          operation: {
+            id: 'a5a784a8-63e4-44a7-9647-233ed410c317',
+            state: 'running',
+            controls: scanReason === 'manual' ? ['cancel'] : []
+          }
         }
       } as unknown as AppStatus
     });
     const router = createRouter({
       history: createMemoryHistory(),
-      routes: [{ path: '/', component: { template: '<p>Home</p>' } }]
+      routes: [
+        { path: '/', component: { template: '<p>Home</p>' } },
+        { path: '/library', name: 'library', component: { template: '<p>Library</p>' } },
+        { path: '/settings', name: 'settings', component: { template: '<p>Settings</p>' } }
+      ]
     });
     await router.push('/');
     await router.isReady();
     const wrapper = mount(AppShell, {
-      global: { plugins: [pinia, router], stubs: { TopNav: true, SidebarNav: true } }
+      attachTo: document.body,
+      global: {
+        plugins: [pinia, router],
+        stubs: {
+          TopNav: true,
+          SidebarNav: {
+            props: ['expanded', 'panelOpen'],
+            template: '<div><slot name="activity" /></div>'
+          }
+        }
+      }
     });
     await flushPromises();
-    expect(wrapper.text()).toContain(expectedZh);
-    expect(wrapper.text()).not.toContain(oldEn);
+
+    // No fixed bottom sticky scan bar exists anywhere in the shell.
+    expect(wrapper.find('.app-shell__scan-status').exists()).toBe(false);
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+
+    // Open the opt-in activity panel via the sidebar trigger.
+    const trigger = wrapper.get('[data-test="scan-activity-trigger"]');
+    await trigger.trigger('click');
+    await flushPromises();
+
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.textContent).toContain(expectedZh);
+    expect(dialog!.textContent).not.toContain(oldEn);
+    // Cancel-only: never render Pause or Resume controls.
+    expect(dialog!.textContent).not.toContain('暂停');
+    expect(dialog!.textContent).not.toContain('Pause');
+    expect(dialog!.textContent).not.toContain('Resume');
+    if (scanReason === 'manual') {
+      expect(dialog!.textContent).toContain('取消扫描');
+    } else {
+      expect(dialog!.textContent).not.toContain('取消扫描');
+    }
+
+    // Pressing Escape closes the dialog.
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    await flushPromises();
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('hides cancel controls from non-admin viewers in the activity panel', async () => {
+    i18n.global.locale.value = 'en';
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    useAuthStore(pinia).$patch({
+      role: 'viewer',
+      authenticated: true,
+      capabilities: {
+        canManageLibrary: false,
+        canAccessSettings: false,
+        canDeleteMedia: false,
+        canUseLocalFavorites: true,
+        canUseSharedLikes: false,
+        canUseLocalCollections: true
+      }
+    });
+    useAppStore(pinia).$patch({
+      stats: {
+        scan: {
+          isScanning: true,
+          scanReason: 'manual',
+          phase: 'derivatives',
+          queuedDerivativeJobs: 4,
+          processedDerivativeJobs: 2,
+          generatedThumbnails: 2,
+          generatedPreviews: 0,
+          operation: {
+            state: 'running',
+            controls: []
+          }
+        }
+      } as unknown as AppStatus
+    });
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', component: { template: '<p>Home</p>' } },
+        { path: '/library', name: 'library', component: { template: '<p>Library</p>' } },
+        { path: '/settings', name: 'settings', component: { template: '<p>Settings</p>' } }
+      ]
+    });
+    await router.push('/');
+    await router.isReady();
+    const wrapper = mount(AppShell, {
+      attachTo: document.body,
+      global: {
+        plugins: [pinia, router],
+        stubs: {
+          TopNav: true,
+          SidebarNav: {
+            props: ['expanded', 'panelOpen'],
+            template: '<div><slot name="activity" /></div>'
+          }
+        }
+      }
+    });
+    await flushPromises();
+
+    await wrapper.get('[data-test="scan-activity-trigger"]').trigger('click');
+    await flushPromises();
+
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.textContent).toContain('Open Library');
+    expect(dialog!.textContent).not.toContain('Cancel scan');
+    expect(dialog!.textContent).not.toContain('Pause');
   });
 
   it('opens DisplayPreferencesDialog from navigation, closes on Done, and dismisses on route change', async () => {

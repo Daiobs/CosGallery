@@ -39,7 +39,7 @@
 
 <script setup lang="ts">
 import { isGalleryReadingRoute, sanitizedGalleryQuery } from './utils/creator-gallery-labels';
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { RouterView, useRoute, useRouter, type RouteLocationNormalizedLoaded } from 'vue-router';
 
@@ -328,6 +328,17 @@ function unlockModalScroll(options: { restoreScroll?: boolean } = {}) {
   }
 }
 
+function refreshVisibleScanStatus() {
+  if (authStore.accessGranted && !isPublicShareRoute.value) {
+    appStore.refreshVisibleScanStatus();
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('focus', refreshVisibleScanStatus);
+  document.addEventListener('visibilitychange', refreshVisibleScanStatus);
+});
+
 onUnmounted(() => {
   isUnmounted = true;
   if (focusRestoreFrame) {
@@ -338,6 +349,8 @@ onUnmounted(() => {
     cancelAnimationFrame(clearBackgroundFrame);
     clearBackgroundFrame = 0;
   }
+  window.removeEventListener('focus', refreshVisibleScanStatus);
+  document.removeEventListener('visibilitychange', refreshVisibleScanStatus);
   unlockModalScroll({ restoreScroll: false });
   appStore.stopStatsPolling();
 });
@@ -387,10 +400,29 @@ watch(
     if (identityChanged) resetProtectedState();
     if (!hadAccess || !appStore.stats || likesMode !== previousLikesMode || identityChanged) {
       await loadProtectedState(Boolean(hadAccess));
+      if (authStore.accessGranted && !isPublicShareRoute.value) {
+        appStore.startStatsPolling();
+      }
     }
   },
   {
     immediate: true
+  }
+);
+
+watch(isPublicShareRoute, (publicShare) => {
+  if (publicShare) {
+    appStore.stopStatsPolling();
+  } else {
+    refreshVisibleScanStatus();
+  }
+});
+
+watch(
+  () => authStore.canAccessSettings,
+  () => {
+    appStore.resetScanCapability();
+    refreshVisibleScanStatus();
   }
 );
 

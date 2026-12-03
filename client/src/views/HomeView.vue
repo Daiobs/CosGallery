@@ -94,6 +94,10 @@
         </div>
         <h2 class="m-0">Indexing your library</h2>
         <p class="m-0 text-muted">{{ scanDescription }}</p>
+        <div v-if="appStore.scanStatusUnavailable" class="flex items-center gap-2" role="status">
+          {{ t('scanActivity.unavailable') }}
+          <button type="button" class="btn-ghost" @click="appStore.refreshScanProgress()">{{ t('common.retry') }}</button>
+        </div>
         <p v-if="scanActionLine" class="m-0 text-[0.86rem] font-semibold text-text">{{ scanActionLine }}</p>
         <dl class="grid grid-cols-4 gap-[0.8rem] m-0 max-sm:grid-cols-2">
           <div
@@ -166,6 +170,10 @@
         </div>
       </template>
 
+      <p v-if="scanCompletion" class="mx-auto mt-4 max-w-[29.375rem] text-accent-strong" role="status">
+        {{ getScanResultLabel(scanCompletion) }}
+      </p>
+
       <StoriesModal
         v-if="activeFeedStoryId && folderStoriesStore.items.length"
         :items="folderStoriesStore.items"
@@ -224,9 +232,9 @@
 
 <script setup lang="ts">
 import { folderReadingRoute } from '../utils/work-gallery';
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, inject, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { RouterLink } from 'vue-router';
+import { routerKey, RouterLink } from 'vue-router';
 
 import { triggerManualScan } from '../api/gallery';
 import Avatar from '../components/Avatar.vue';
@@ -253,9 +261,17 @@ import {
   writeRememberedHomeFeedMode
 } from '../utils/home-feed-cache';
 import { buildLikedCountByFolder, selectHomeRecommendations } from '../utils/home-recommendations';
-import { getInitialScanStats, getScanActionLine, getScanPhaseLabel, getScanSummary } from '../utils/scan-progress';
+import {
+  getActiveScanStateLabel,
+  getInitialScanStats,
+  getScanActionLine,
+  getScanPhaseLabel,
+  getScanResultLabel,
+  getScanSummary
+} from '../utils/scan-progress';
 
 const appStore = useAppStore();
+const router = inject(routerKey, null);
 const authStore = useAuthStore();
 const feedStore = useFeedStore();
 const folderStoriesStore = useFolderStoriesStore();
@@ -277,6 +293,11 @@ const fitTallMediaOnDesktop = computed(() => isDesktopHomeLayout.value && fitTal
 const isWideHomeFeed = computed(() => isDesktopHomeLayout.value && !suggestedFoldersPreference.enabled.value);
 const isSingleColumnLayout = computed(() => isCompactHomeLayout.value || !suggestedFoldersPreference.enabled.value);
 const requestingHomeScan = ref(false);
+const scanCompletion = computed(() =>
+  appStore.scanCompletion?.surface === (router?.currentRoute.value.fullPath ?? '/')
+    ? appStore.scanCompletion.result
+    : null
+);
 const homeScanError = ref<string | null>(null);
 const feedStoryError = ref<string | null>(null);
 const initialFeedReady = ref(false);
@@ -457,33 +478,16 @@ const homeScanNote = computed(() => {
 
   return 'Run a scan after adding folders or moving files so the library can index them.';
 });
-const initialScanPhaseLabel = computed(() => getScanPhaseLabel(appStore.stats?.scan ?? null));
+const initialScanPhaseLabel = computed(() => {
+  const scan = appStore.stats?.scan ?? null;
+  return getActiveScanStateLabel(scan) ?? getScanPhaseLabel(scan);
+});
 const initialScanStats = computed(() => getInitialScanStats(appStore.stats?.scan ?? null));
 const scanDescription = computed(() => {
   const scan = appStore.stats?.scan;
   return scan ? getScanSummary(scan) : 'Preparing scan status...';
 });
 const scanActionLine = computed(() => getScanActionLine(appStore.stats?.scan ?? null));
-
-function wait(milliseconds: number) {
-  return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
-}
-
-async function warmScanStatus() {
-  for (let attempt = 0; attempt < 12; attempt += 1) {
-    await wait(attempt === 0 ? 150 : 250);
-
-    try {
-      await appStore.fetchStats({ background: true });
-    } catch {
-      // The rescan request may win the race; keep polling until scan state flips or the request finishes.
-    }
-
-    if (appStore.stats?.scan.isScanning) {
-      return;
-    }
-  }
-}
 
 async function selectMode(mode: FeedMode) {
   explicitMode.value = mode;
@@ -552,11 +556,17 @@ async function runHomeScan() {
   requestingHomeScan.value = true;
   homeScanError.value = null;
 
+  const surface = router?.currentRoute.value.fullPath ?? '/';
   try {
     const request = triggerManualScan();
-    void warmScanStatus();
-    await request;
-    await appStore.fetchStats({ background: true });
+    appStore.scanStatusPending();
+    const response = await request;
+    appStore.showScanCompletion(
+      response?.lastScan ?? null,
+      homeActive && (router?.currentRoute.value.fullPath ?? '/') === surface ? surface : null
+    );
+    await appStore.refreshScanProgress();
+    await appStore.fetchStats({ background: true, lightweight: true });
     await Promise.all([foldersStore.fetchFolders(true), loadHomeFeed(() => feedStore.loadInitial(true))]);
   } catch (error) {
     homeScanError.value = error instanceof Error ? error.message : 'Unable to start a library scan.';

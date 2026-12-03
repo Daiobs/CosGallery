@@ -175,8 +175,8 @@
 
       <div class="flex items-center gap-4 max-sm:flex-col-reverse max-sm:items-stretch">
         <p class="m-0 text-muted">{{ t('settings.notices.scanError.actionNote') }}</p>
-        <button class="btn-primary min-w-[11.5rem]" type="button" :disabled="scanActionDisabled" @click="runManualScan()">
-          {{ scanButtonLabel }}
+        <button class="btn-primary min-w-[11.5rem]" type="button" :disabled="scanActionDisabled" @click="runManualScan({ mode: 'repair' })">
+          {{ scanRepairButtonLabel }}
         </button>
       </div>
     </section>
@@ -1486,16 +1486,30 @@
               </div>
             </div>
 
+            <ScanActivityContent :show-issues="false" />
+
             <div class="flex flex-col md:flex-row items-center gap-4 max-sm:items-stretch mt-4">
               <p class="m-0 flex-1 text-muted">{{ scanActionNote }}</p>
-              <button
-                class="btn-primary min-w-[13rem]"
-                type="button"
-                :disabled="scanActionDisabled"
-                @click="runManualScan()"
-              >
-                {{ scanButtonLabel }}
-              </button>
+              <div class="flex flex-col gap-2 sm:flex-row">
+                <button
+                  class="btn-primary min-w-[13rem]"
+                  type="button"
+                  :disabled="scanActionDisabled"
+                  data-test="scan-changes-button"
+                  @click="runManualScan({ mode: 'changes' })"
+                >
+                  {{ scanChangesButtonLabel }}
+                </button>
+                <button
+                  class="inline-flex min-h-11 w-full items-center justify-center rounded-[0.95rem] border border-border bg-surface-alt px-4 text-center text-[0.9rem] font-semibold text-text transition-colors duration-180 hover:bg-surface-hover disabled:cursor-wait disabled:opacity-60 sm:w-auto"
+                  type="button"
+                  :disabled="scanActionDisabled"
+                  data-test="scan-repair-button"
+                  @click="runManualScan({ mode: 'repair' })"
+                >
+                  {{ scanRepairButtonLabel }}
+                </button>
+              </div>
             </div>
 
             <p v-if="scanPipelineNotice" class="m-0 px-4 py-[0.85rem] border border-[rgba(30,150,90,0.24)] rounded-[0.9rem] text-[#19734a] bg-[rgba(30,150,90,0.08)]">{{ scanPipelineNotice }}</p>
@@ -2165,13 +2179,14 @@
               </div>
               <div class="flex flex-col gap-1 py-3 border-b border-border md:border-b-0">
                 <dt class="m-0 text-muted text-[0.76rem] font-bold tracking-[0.08em] uppercase">{{ t('settings.status.lastScan.filesScanned') }}</dt>
-                <dd class="m-0 text-[1.45rem] font-medium tracking-tight">{{ formatCount(lastCompletedScan?.scanned_files ?? 0) }}</dd>
+                <dd class="m-0 text-[1.45rem] font-medium tracking-tight">{{ formatCount(statusScan?.scanned_files ?? 0) }}</dd>
               </div>
               <div class="flex flex-col gap-1 py-3 border-b-0">
                 <dt class="m-0 text-muted text-[0.76rem] font-bold tracking-[0.08em] uppercase">{{ t('settings.status.lastScan.changes') }}</dt>
                 <dd class="m-0 text-[1rem] font-medium leading-relaxed whitespace-pre-line">{{ lastScanChangeSummary }}</dd>
               </div>
             </dl>
+            <pre v-if="statusScan?.error_text" class="m-0 whitespace-pre-wrap break-all text-[0.8rem] text-muted">{{ statusScan.error_text }}</pre>
           </section>
         </template>
       </div>
@@ -2218,13 +2233,12 @@ import { useRoute } from 'vue-router';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
 import ApplicationRecoveryPanel from '../components/ApplicationRecoveryPanel.vue';
 import CompanionGrantPanel from '../components/CompanionGrantPanel.vue';
+import ScanActivityContent from '../components/ScanActivityContent.vue';
 import TechnicalErrorNotice from '../components/TechnicalErrorNotice.vue';
 import {
   fetchAdminDiagnostics,
-  fetchAdminScanProgress,
   fetchAdminStats,
   fetchHealth,
-  fetchScanProgress,
   triggerLibraryRebuild,
   triggerManualScan,
   triggerThumbnailRebuild,
@@ -2297,6 +2311,8 @@ const scanPipelineNotice = ref<string | null>(null);
 const rebuildErrorInfo = ref<StructuredErrorInfo | null>(null);
 const thumbnailRebuildErrorInfo = ref<StructuredErrorInfo | null>(null);
 const requestingScan = ref(false);
+const selectedScanMode = ref<'changes' | 'repair' | null>(null);
+const safetyGuardScanMode = ref<'changes' | 'repair'>('changes');
 const rebuilding = ref(false);
 const rebuildingThumbnails = ref(false);
 const savingGeneralSettings = ref(false);
@@ -2317,7 +2333,7 @@ const safetyDigestNowMs = ref(Date.now());
 let healthRequestGeneration = 0;
 let adminStatsRequestGeneration = 0;
 let diagnosticsRequestGeneration = 0;
-let warmScanAbortToken = 0;
+let settingsMounted = true;
 const authFeedback = ref<{ tone: 'success' | 'error'; message: string } | null>(null);
 const viewerFeedback = ref<{ tone: 'success' | 'error'; message: string } | null>(null);
 const generalSettingsFeedback = ref<{ tone: 'success' | 'error'; message: string } | null>(null);
@@ -2436,10 +2452,6 @@ const dismissedStoriesMigrationNotice = ref(loadDismissedStoriesNotice(STORIES_M
 const dismissedStoriesAnnouncement = ref(loadDismissedStoriesNotice(STORIES_ANNOUNCEMENT_STORAGE_KEY));
 const dismissedCarouselsAnnouncement = ref(loadDismissedStoriesNotice(CAROUSELS_ANNOUNCEMENT_STORAGE_KEY));
 const dismissedPlacesOnboardingBanner = ref(loadDismissedStoriesNotice(PLACES_ONBOARDING_STORAGE_KEY));
-
-function wait(milliseconds: number) {
-  return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
-}
 
 function formatCount(value: number) {
   return new Intl.NumberFormat(locale.value).format(value);
@@ -2594,7 +2606,14 @@ function syncExcludedFoldersFromSaved() {
 }
 
 const scan = computed(() => appStore.stats?.scan ?? null);
-const lastCompletedScan = computed(() => adminStats.value?.lastScan ?? scan.value?.lastCompletedScan ?? null);
+const lastCompletedScan = computed(() => {
+  const latest = scan.value?.lastCompletedScan;
+  const admin = adminStats.value?.lastScan;
+  if (admin && (!latest || admin.id > latest.id || (latest.id === admin.id && !latest.error_text && !latest.warning_text))) {
+    return admin;
+  }
+  return latest ?? null;
+});
 const activeScanReason = computed(() => scan.value?.scanReason ?? null);
 const canonicalGalleryStatistics = computed(() => adminStats.value?.galleryStatistics ?? appStore.stats?.galleryStatistics ?? null);
 const indexedPostsCount = computed(() => appStore.stats?.indexedPosts ?? appStore.stats?.indexedImages ?? 0);
@@ -3181,12 +3200,19 @@ const statusLabel = computed(() => {
 
   return t('settings.library.statusLabel.ready');
 });
-const scanButtonLabel = computed(() => {
-  if (scanProgressActive.value) {
+const scanChangesButtonLabel = computed(() => {
+  if (scanProgressActive.value && selectedScanMode.value === 'changes') {
     return t('settings.library.scanButton.active');
   }
 
-  return t('settings.library.scanButton.idle');
+  return t('settings.library.scanButton.changes');
+});
+const scanRepairButtonLabel = computed(() => {
+  if (scanProgressActive.value && selectedScanMode.value === 'repair') {
+    return t('settings.library.scanButton.active');
+  }
+
+  return t('settings.library.scanButton.repair');
 });
 const scanActionNote = computed(() => {
   if (waitingForInitialStatus.value) {
@@ -3206,6 +3232,14 @@ const scanActionNote = computed(() => {
   }
 
   if (scanProgressActive.value) {
+    if (selectedScanMode.value === 'repair') {
+      return t('settings.library.scanActionNote.progressRepair');
+    }
+
+    if (selectedScanMode.value === 'changes') {
+      return t('settings.library.scanActionNote.progressChanges');
+    }
+
     return t('settings.library.scanActionNote.progress');
   }
 
@@ -3395,31 +3429,39 @@ const viewerAccessButtonLabel = computed(() => {
 const storageLabel = computed(() =>
   isStorageStatusUnavailable.value ? t('settings.status.storage.unavailable') : t('settings.status.storage.available')
 );
+const statusScan = computed(() => {
+  const id = route.query?.scan;
+  return typeof id === 'string'
+    ? (adminStats.value?.scan.recentIssues ?? scan.value?.recentIssues)?.find((result) => String(result.id) === id) ?? lastCompletedScan.value
+    : lastCompletedScan.value;
+});
 const lastScanStatus = computed(() => {
-  if (!lastCompletedScan.value) {
+  if (!statusScan.value) {
     return t('settings.status.lastScan.statusValues.none');
   }
 
-  switch (lastCompletedScan.value.status) {
+  switch (statusScan.value.status) {
     case 'completed':
       return t('settings.status.lastScan.statusValues.completed');
     case 'completed_with_errors':
       return t('settings.status.lastScan.statusValues.completedWithErrors');
     case 'failed':
       return t('settings.status.lastScan.statusValues.failed');
+    case 'cancelled':
+      return t('scanActivity.cancelled');
     case 'running':
       return t('settings.status.lastScan.statusValues.running');
     default:
-      return lastCompletedScan.value.status.replaceAll('_', ' ');
+      return statusScan.value.status.replaceAll('_', ' ');
   }
 });
-const lastScanFinishedAt = computed(() => formatDateTime(lastCompletedScan.value?.finished_at));
+const lastScanFinishedAt = computed(() => formatDateTime(statusScan.value?.finished_at));
 const lastScanChangeSummary = computed(() => {
-  if (!lastCompletedScan.value) {
+  if (!statusScan.value) {
     return `${formatCount(0)} ${t('settings.status.lastScan.changeValues.new')}\n${formatCount(0)} ${t('settings.status.lastScan.changeValues.updated')}\n${formatCount(0)} ${t('settings.status.lastScan.changeValues.removed')}`;
   }
 
-  return `${formatCount(lastCompletedScan.value.new_files)} ${t('settings.status.lastScan.changeValues.new')}\n${formatCount(lastCompletedScan.value.updated_files)} ${t('settings.status.lastScan.changeValues.updated')}\n${formatCount(lastCompletedScan.value.removed_files)} ${t('settings.status.lastScan.changeValues.removed')}`;
+  return `${formatCount(statusScan.value.new_files)} ${t('settings.status.lastScan.changeValues.new')}\n${formatCount(statusScan.value.updated_files)} ${t('settings.status.lastScan.changeValues.updated')}\n${formatCount(statusScan.value.removed_files)} ${t('settings.status.lastScan.changeValues.removed')}`;
 });
 const rawRecentScanIssues = computed<ScanRunSummary[] | undefined>(
   () => adminStats.value?.scan.recentIssues ?? appStore.stats?.scan.recentIssues
@@ -3484,6 +3526,8 @@ function formatScanIssueStatus(status: string): string {
       return t('settings.status.lastScan.statusValues.completedWithErrors');
     case 'failed':
       return t('settings.status.lastScan.statusValues.failed');
+    case 'cancelled':
+      return t('scanActivity.cancelled');
     case 'running':
       return t('settings.status.lastScan.statusValues.running');
     default:
@@ -4184,47 +4228,6 @@ async function saveGeneralSettings() {
   }
 }
 
-async function warmScanStatus(token: number) {
-  for (let attempt = 0; attempt < 12; attempt += 1) {
-    await wait(attempt === 0 ? 150 : 250);
-    if (token !== warmScanAbortToken) {
-      return;
-    }
-
-    try {
-      const progress = authStore.canAccessSettings
-        ? await fetchAdminScanProgress()
-        : await fetchScanProgress();
-      if (token !== warmScanAbortToken) {
-        return;
-      }
-
-      if (appStore.stats) {
-        appStore.updateScanProgress(progress);
-      }
-
-      if (progress.isScanning) {
-        if (!appStore.stats) {
-          await appStore.fetchStats({ background: true, lightweight: true });
-          if (token !== warmScanAbortToken) {
-            return;
-          }
-        }
-        appStore.startStatsPolling();
-        return;
-      }
-    } catch {
-      if (token !== warmScanAbortToken) {
-        return;
-      }
-    }
-  }
-}
-
-function stopWarmScanStatus() {
-  warmScanAbortToken += 1;
-}
-
 function hydrateAppStoreFromAdminStats(stats: AppStats) {
   appStore.$patch({
     stats,
@@ -4235,8 +4238,6 @@ function hydrateAppStoreFromAdminStats(stats: AppStats) {
   appStore.syncAccentFromStats(stats);
   if (stats.scan.isScanning) {
     appStore.startStatsPolling();
-  } else {
-    appStore.stopStatsPolling();
   }
 }
 
@@ -4378,31 +4379,38 @@ async function confirmSafetyGuardRescan() {
     );
     return;
   }
-  await runManualScan(digest);
+  await runManualScan({ mode: safetyGuardScanMode.value, confirmMissingDigest: digest });
 }
 
-async function runManualScan(confirmMissingDigest?: string) {
+async function runManualScan(options: { mode?: 'changes' | 'repair'; confirmMissingDigest?: string } = {}) {
   if (scanActionDisabled.value) {
     return;
   }
 
+  const mode = options.mode ?? 'changes';
+  const confirmMissingDigest = options.confirmMissingDigest;
   requestingScan.value = true;
+  selectedScanMode.value = mode;
   scanErrorInfo.value = null;
   if (!confirmMissingDigest) {
     scanSafetyGuard.value = null;
   }
   scanPipelineNotice.value = null;
-  const warmToken = ++warmScanAbortToken;
+  const surface = route.fullPath ?? '/settings';
 
   try {
-    const request = confirmMissingDigest
-      ? triggerManualScan({ confirmMissingDigest })
-      : triggerManualScan();
-    void warmScanStatus(warmToken);
+    const request = triggerManualScan({
+      repairDerivatives: mode === 'repair',
+      ...(confirmMissingDigest ? { confirmMissingDigest } : {})
+    });
+    appStore.scanStatusPending();
     const result = await request;
-    stopWarmScanStatus();
+    appStore.showScanCompletion(
+      result?.lastScan ?? null,
+      settingsMounted && (route.fullPath ?? '/settings') === surface ? surface : null
+    );
     scanSafetyGuard.value = null;
-    const catalog = result.archiveCatalog;
+    const catalog = !result?.cancelled ? result?.archiveCatalog : null;
     if (catalog) {
       scanPipelineNotice.value = `全链路刷新完成：核对 ${catalog.local.creatorFolders} 位本地博主、${catalog.local.localWorks} 套作品；新增 ${catalog.plan.created} 条缺失任务，当前可领取 ${catalog.tasks.pending + catalog.tasks.failed} 条。已向 Costuan 插件发出任务刷新通知。`;
       window.postMessage({
@@ -4411,20 +4419,24 @@ async function runManualScan(confirmMissingDigest?: string) {
         refreshedAt: catalog.refreshedAt
       }, window.location.origin);
     }
+    await appStore.refreshScanProgress();
     await appStore.fetchStats({ background: true, lightweight: true });
     await Promise.all([refreshAdminStats(), refreshHealth()]);
     await Promise.all([foldersStore.fetchFolders(true), feedStore.loadInitial(true)]);
   } catch (error) {
-    stopWarmScanStatus();
     const info = formatSystemApiError(error, t, t('settings.library.errors.startScan'));
     scanErrorInfo.value = info;
     safetyDigestNowMs.value = Date.now();
     scanSafetyGuard.value = info.safetyGuard?.blocked ? info.safetyGuard : null;
+    if (info.safetyGuard?.blocked) {
+      safetyGuardScanMode.value = mode;
+    }
+    await appStore.refreshScanProgress();
     await appStore.fetchStats({ background: true, lightweight: true });
     await Promise.all([refreshAdminStats(), refreshHealth()]);
   } finally {
-    stopWarmScanStatus();
     requestingScan.value = false;
+    selectedScanMode.value = null;
   }
 }
 
@@ -4446,12 +4458,15 @@ async function runLibraryRebuild() {
   rebuilding.value = true;
   rebuildErrorInfo.value = null;
   confirmRebuildOpen.value = false;
-  const warmToken = ++warmScanAbortToken;
+  const surface = route.fullPath ?? '/settings';
   try {
     const request = triggerLibraryRebuild();
-    void warmScanStatus(warmToken);
-    await request;
-    stopWarmScanStatus();
+    appStore.scanStatusPending();
+    const response = await request;
+    appStore.showScanCompletion(
+      response?.lastScan ?? null,
+      settingsMounted && (route.fullPath ?? '/settings') === surface ? surface : null
+    );
     // Rebuild may be rejected before touching the index. Preserve cached views
     // until the server confirms the rebuild completed.
     feedStore.resetForRebuild();
@@ -4459,6 +4474,7 @@ async function runLibraryRebuild() {
     likesStore.resetForRebuild();
     momentsStore.resetForRebuild();
     viewerStore.reset();
+    await appStore.refreshScanProgress();
     await appStore.fetchStats({ background: true, lightweight: true });
     await Promise.all([refreshAdminStats(), refreshHealth()]);
     await Promise.all([
@@ -4468,12 +4484,11 @@ async function runLibraryRebuild() {
       momentsStore.fetchMoments(true)
     ]);
   } catch (error) {
-    stopWarmScanStatus();
     rebuildErrorInfo.value = formatSystemApiError(error, t, t('settings.library.errors.rebuild'));
+    await appStore.refreshScanProgress();
     await appStore.fetchStats({ background: true, lightweight: true });
     await Promise.all([refreshAdminStats(), refreshHealth()]);
   } finally {
-    stopWarmScanStatus();
     rebuilding.value = false;
   }
 }
@@ -4486,13 +4501,17 @@ async function runThumbnailRebuild() {
   rebuildingThumbnails.value = true;
   thumbnailRebuildErrorInfo.value = null;
   confirmThumbnailRebuildOpen.value = false;
-  const warmToken = ++warmScanAbortToken;
+  const surface = route.fullPath ?? '/settings';
 
   try {
     const request = triggerThumbnailRebuild();
-    void warmScanStatus(warmToken);
-    await request;
-    stopWarmScanStatus();
+    appStore.scanStatusPending();
+    const response = await request;
+    appStore.showScanCompletion(
+      response?.lastScan ?? null,
+      settingsMounted && (route.fullPath ?? '/settings') === surface ? surface : null
+    );
+    await appStore.refreshScanProgress();
     await appStore.fetchStats({ background: true, lightweight: true });
     await Promise.all([refreshAdminStats(), refreshHealth()]);
     await Promise.all([
@@ -4502,12 +4521,11 @@ async function runThumbnailRebuild() {
       momentsStore.fetchMoments(true)
     ]);
   } catch (error) {
-    stopWarmScanStatus();
     thumbnailRebuildErrorInfo.value = formatSystemApiError(error, t, t('settings.library.errors.regenerate'));
+    await appStore.refreshScanProgress();
     await appStore.fetchStats({ background: true, lightweight: true });
     await Promise.all([refreshAdminStats(), refreshHealth()]);
   } finally {
-    stopWarmScanStatus();
     rebuildingThumbnails.value = false;
   }
 }
@@ -4561,7 +4579,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
-  stopWarmScanStatus();
+  settingsMounted = false;
   healthRequestGeneration += 1;
   adminStatsRequestGeneration += 1;
   diagnosticsRequestGeneration += 1;
@@ -4569,6 +4587,17 @@ onBeforeUnmount(() => {
   window.removeEventListener(SIDEBAR_PREFERENCE_EVENT, handleSidebarPreferenceChange);
   window.removeEventListener('storage', handleSidebarPreferenceStorage);
 });
+
+watch(
+  () => route.hash,
+  (hash) => {
+    const category = (hash ?? '').replace(/^#/, '');
+    if (category === 'library' || category === 'general' || category === 'places' || category === 'access' || category === 'status') {
+      currentCategory.value = category;
+    }
+  },
+  { immediate: true }
+);
 
 watch(currentCategory, (category) => {
   if (category === 'status' && !diagnostics.value && !loadingDiagnostics.value) {

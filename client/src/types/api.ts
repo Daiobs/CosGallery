@@ -1299,6 +1299,15 @@ export interface PermanentDeletionRecoveryStatus {
   failures: PermanentDeletionRecoveryFailure[];
 }
 
+export type ScanControl = 'cancel';
+export type ScanOperationState = 'queued' | 'running' | 'cancelling' | 'completed' | 'cancelled' | 'failed';
+
+export interface ScanOperationStatus {
+  id?: string;
+  state: ScanOperationState;
+  controls: ScanControl[];
+}
+
 export interface ScanProgress {
   isScanning: boolean;
   scanReason: string | null;
@@ -1325,10 +1334,12 @@ export interface ScanProgress {
   currentFolder: string | null;
   lastCompletedScan: ScanRunSummary | null;
   recentIssues?: ScanRunSummary[];
+  operation?: ScanOperationStatus;
 }
 
 export interface ManualScanResult {
   ok: boolean;
+  cancelled?: boolean;
   lastScan: ScanRunSummary | null;
   archiveCatalog: {
     refreshedAt: string;

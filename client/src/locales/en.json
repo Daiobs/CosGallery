@@ -434,17 +434,17 @@
     "library": {
       "legacyMigration": {
         "title": "Legacy derivative migration pending",
-        "messageOne": "{count} indexed media record still uses the old mirrored thumbnail and preview paths. Run Scan Library to move it into asset-key storage.",
-        "messageOther": "{count} indexed media records still use the old mirrored thumbnail and preview paths. Run Scan Library to move them into asset-key storage."
+        "messageOne": "{count} indexed media record still uses the old mirrored thumbnail and preview paths. Run a scan to move it into asset-key storage.",
+        "messageOther": "{count} indexed media records still use the old mirrored thumbnail and preview paths. Run a scan to move them into asset-key storage."
       },
       "carouselReconciliation": {
         "title": "Carousel folder update pending",
-        "scanDescription": "The saved Carousel folder mode has not been applied to the index. Run Scan Library to update folders and posts.",
+        "scanDescription": "The saved Carousel folder mode has not been applied to the index. Run a scan to update folders and posts.",
         "rebuildDescription": "The saved Carousel folder mode has not been applied to the index. Rebuild Library Index below to apply it to the current gallery location."
       },
       "scanCard": {
         "title": "Scan Library",
-        "description": "After scanning media, Foldergram reconciles the archive catalog, plans missing works, and notifies the Costuan extension to refresh its tasks."
+        "description": "Scan for additions, updates, and removals. Choose derivative repair to also check generated media for unchanged files."
       },
       "statusLabel": {
         "storageUnavailable": "Storage unavailable",
@@ -454,16 +454,19 @@
       },
       "scanButton": {
         "active": "Scanning library...",
-        "idle": "Run Scan Library"
+        "changes": "Scan for changes",
+        "repair": "Scan and repair derivatives"
       },
       "scanActionNote": {
         "loading": "Loading current library status...",
         "rebuildRequired": "Rebuild the library index first because the gallery location changed.",
-        "otherTaskActive": "Another library task is running. Live progress appears in the sticky status bar.",
-        "progress": "Live progress appears in the sticky status bar.",
-        "legacyMigration": "Run Scan Library to move legacy mirrored thumbnails and previews into the asset-key storage layout.",
-        "carouselReconciliation": "Run Scan Library to apply the saved Carousel folder mode to indexed folders and posts.",
-        "idle": "Scans media, reconciles the local catalog read-only, and refreshes missing tasks idempotently. It does not start cloud staging automatically."
+        "otherTaskActive": "Another library task is running. Live progress appears in the Scan Library card.",
+        "progress": "Live progress appears in the Scan Library card.",
+        "progressChanges": "Scanning for gallery changes. Live progress appears in the Scan Library card.",
+        "progressRepair": "Scanning for changes and repairing derivatives. Live progress appears in the Scan Library card.",
+        "legacyMigration": "Run a scan to move legacy mirrored thumbnails and previews into the asset-key storage layout.",
+        "carouselReconciliation": "Run a scan to apply the saved Carousel folder mode to indexed folders and posts.",
+        "idle": "Both actions discover gallery changes, reconcile the local catalog read-only, and refresh missing tasks idempotently. Repair also checks generated media for unchanged files."
       },
       "thumbnailCard": {
         "title": "Regenerate Thumbnails",
@@ -476,10 +479,10 @@
       "thumbnailActionNote": {
         "loading": "Loading current library status...",
         "rebuildRequired": "Unavailable until the library index is rebuilt for the new gallery location.",
-        "progress": "Live progress appears in the sticky status bar.",
+        "progress": "Live progress appears in the Scan Library card.",
         "rebuildActive": "Wait for the full rebuild to finish first.",
         "scanActive": "Wait for the current scan to finish first.",
-        "legacyMigration": "This keeps the current thumbnail paths and does not migrate legacy mirrored derivatives. Run Scan Library instead to move them into asset-key storage.",
+        "legacyMigration": "This keeps the current thumbnail paths and does not migrate legacy mirrored derivatives. Run a scan instead to move them into asset-key storage.",
         "idle": "Use this for a faster thumbnail-only refresh."
       },
       "dangerZone": {
@@ -496,7 +499,7 @@
       },
       "rebuildActionNote": {
         "loading": "Loading current library status...",
-        "progress": "Live progress appears in the sticky status bar.",
+        "progress": "Live progress appears in the Scan Library card.",
         "thumbnailActive": "Wait for thumbnail regeneration to finish first.",
         "scanActive": "Wait for the current scan to finish first.",
         "rebuildRequired": "Recommended because the gallery location changed.",
@@ -1636,5 +1639,36 @@
     "play": "Play video",
     "autoplayBlocked": "Autoplay was blocked by your browser. Click to play.",
     "useCompatiblePreview": "Use compatible preview (may need conversion)"
+  },
+  "scanActivity": {
+    "state": {
+      "queued": "Scan queued",
+      "cancelling": "Cancelling scan…"
+    },
+    "controls": {
+      "cancel": "Cancel scan",
+      "keepsWork": "Completed work will be kept.",
+      "error": "The scan changed or the request could not be sent. Check the current status and try again.",
+      "unavailable": "Cancellation is unavailable during this stage."
+    },
+    "title": "Library activity",
+    "showDetails": "Show library activity",
+    "runningDetails": "Library scan in progress. Show details",
+    "attentionDetails": "Library scan needs attention. Show details",
+    "unavailableDetails": "Scan status unavailable. Show details",
+    "unavailable": "Status unavailable",
+    "openSettings": "Open Settings",
+    "openLibrary": "Open Library",
+    "openIssue": "View scan result in Status",
+    "openStatus": "View last scan in Status",
+    "acknowledge": "Acknowledge",
+    "acknowledgeResults": "Acknowledge {count} results",
+    "earlierIssue": "Earlier scan needs attention",
+    "similarResults": "{count} scans reported this issue.",
+    "details": "Details",
+    "completed": "Scan completed.",
+    "completedWithErrors": "Scan completed with errors.",
+    "failed": "Scan could not finish.",
+    "cancelled": "Scan cancelled. Completed work has been kept."
   }
 }

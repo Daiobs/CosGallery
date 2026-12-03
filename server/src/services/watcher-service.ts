@@ -11,11 +11,14 @@ import { isStoragePersistentWritable } from '../db/database-open-guard.js';
 import { storageService } from './storage-service.js';
 import { getRelativeGalleryPath, getSourceFolderPathFromRelativePath, isHiddenPath, matchesRelativeRoot } from '../utils/path-utils.js';
 
+const MAX_PENDING_PATHS = 512;
+
 class WatcherService {
   private watcher: FSWatcher | null = null;
   private pendingPaths = new Set<string>();
   private debounceTimer: NodeJS.Timeout | null = null;
   private fullRescanRequested = false;
+  private batchRunning = false;
 
   private getEffectiveExcludedFolderRules(): string[] {
     return getEffectiveExcludedFolderRules({
@@ -25,7 +28,7 @@ class WatcherService {
   }
 
   async start(): Promise<void> {
-    if (this.watcher || !appConfig.isDevelopment) {
+    if (this.watcher || !appConfig.isDevelopment || !appConfig.galleryWatchEnabled) {
       return;
     }
 
@@ -45,7 +48,7 @@ class WatcherService {
       ignoreInitial: true
     });
 
-    this.watcher.on('all', async (eventName: string, absolutePath: string) => {
+    this.watcher.on('all', (eventName: string, absolutePath: string) => {
       const relativePath = getRelativeGalleryPath(appConfig.galleryRoot, absolutePath);
       if (!relativePath || isHiddenPath(relativePath)) {
         return;
@@ -66,21 +69,49 @@ class WatcherService {
 
       if (eventName === 'addDir' || eventName === 'unlinkDir') {
         this.fullRescanRequested = true;
-      } else {
-        this.pendingPaths.add(relativePath);
-      }
-
-      if (this.debounceTimer) {
-        clearTimeout(this.debounceTimer);
-      }
-
-      this.debounceTimer = setTimeout(async () => {
-        const queued = [...this.pendingPaths];
         this.pendingPaths.clear();
-        this.debounceTimer = null;
+      } else if (!this.fullRescanRequested) {
+        this.pendingPaths.add(relativePath);
+        if (this.pendingPaths.size > MAX_PENDING_PATHS) {
+          this.pendingPaths.clear();
+          this.fullRescanRequested = true;
+        }
+      }
 
-        if (this.fullRescanRequested) {
-          this.fullRescanRequested = false;
+      this.scheduleScan();
+    });
+
+    log.info('Gallery watcher started');
+  }
+
+  private scheduleScan(): void {
+    if (!this.watcher || this.batchRunning) {
+      return;
+    }
+
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+    }
+
+    this.debounceTimer = setTimeout(async () => {
+      const watcher = this.watcher;
+      this.debounceTimer = null;
+      if (!watcher) {
+        return;
+      }
+
+      this.batchRunning = true;
+      const queued = [...this.pendingPaths];
+      const fullRescan = this.fullRescanRequested;
+      this.pendingPaths.clear();
+      this.fullRescanRequested = false;
+
+      try {
+        if (this.watcher !== watcher) {
+          return;
+        }
+
+        if (fullRescan) {
           await scannerService.scanAll('watcher', {
             allowDerivativeMigration: false
           });
@@ -89,13 +120,21 @@ class WatcherService {
         }
 
         if (queued.length > 0) {
+          if (this.watcher !== watcher) {
+            return;
+          }
           await scannerService.scanChangedPaths(queued, 'watcher');
           invalidateGalleryStatisticsCache();
         }
-      }, 700);
-    });
-
-    log.info('Gallery watcher started');
+      } catch (error) {
+        log.error('Gallery watcher scan failed', error instanceof Error ? error.message : String(error));
+      } finally {
+        this.batchRunning = false;
+        if (this.watcher === watcher && (this.pendingPaths.size > 0 || this.fullRescanRequested)) {
+          this.scheduleScan();
+        }
+      }
+    }, 700);
   }
 
   async stop(): Promise<void> {
@@ -103,6 +142,9 @@ class WatcherService {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+
+    this.pendingPaths.clear();
+    this.fullRescanRequested = false;
 
     if (this.watcher) {
       await this.watcher.close();

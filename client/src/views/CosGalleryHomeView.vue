@@ -42,6 +42,17 @@
       <p v-if="legacyRatingLabel" role="status" class="m-0 rounded-xl border border-amber-300 px-4 py-3 text-sm text-amber-700">当前沿用旧链接的“{{ legacyRatingLabel }}”筛选，范围未改变。日常入口已收起；选择分级“全部”可退出此筛选，身份管理请前往博主库。</p>
     </header>
 
+    <div
+      v-if="scan?.isScanning"
+      class="mb-5 flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-[0.9rem] border border-border bg-surface px-3 py-2"
+      data-test="library-scan-progress"
+    >
+      <ScanProgressContent :scan="scan" compact announce />
+      <div class="flex flex-wrap items-center gap-2">
+        <button v-if="openScanActivity" type="button" class="btn-ghost" @click="openScanActivity">{{ t('scanActivity.details') }}</button>
+      </div>
+    </div>
+
     <div v-if="error" class="flex flex-wrap items-center gap-3 rounded-2xl border border-red-300 bg-red-50 px-4 py-3 text-red-700" role="alert">
       <p class="m-0 flex-1">{{ error }}</p>
       <button type="button" class="btn-primary" data-test="retry-creators" :disabled="loading" @click="retryCreators">{{ t('common.retry') }}</button>
@@ -115,12 +126,15 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { RouterLink, useRoute, useRouter, onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router';
 
 import { fetchCosGalleryCreators } from '../api/gallery';
 import CreatorGalleryLabelsDialog from '../components/CreatorGalleryLabelsDialog.vue';
+import ScanProgressContent from '../components/ScanProgressContent.vue';
+import { openScanActivityKey } from '../components/scan-activity';
+import { useAppStore } from '../stores/app';
 import { useAuthStore } from '../stores/auth';
 import { creatorGalleryLabelOptions, parseCreatorGalleryLabel, sanitizedGalleryQuery } from '../utils/creator-gallery-labels';
 import type { ContentRating, CosGalleryCreator } from '../types/api';
@@ -140,6 +154,9 @@ const creators = ref<CosGalleryCreator[]>([]);
 const route = useRoute();
 const router = useRouter();
 const reading = useCreatorReadingStore();
+const appStore = useAppStore();
+const scan = computed(() => appStore.stats?.scan ?? null);
+const openScanActivity = inject(openScanActivityKey, null);
 const auth = useAuthStore();
 const editingCreator = ref<CosGalleryCreator | null>(null);
 const label = computed(() => parseCreatorGalleryLabel(route.query.label));

@@ -63,6 +63,7 @@ import { createRateLimiter } from '../middleware/rate-limit.js';
 import {
   LIBRARY_REBUILD_REQUIRED_MESSAGE,
   LibraryRebuildBlockedError,
+  ScanBusyError,
   scannerService
 } from '../services/scanner-service.js';
 import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
@@ -2339,9 +2340,23 @@ const requireNoScanInProgress = (_request: express.Request, response: express.Re
   next();
 };
 
+router.post(
+  '/admin/scan-operations/:id/:action',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  (request, response) => {
+    const id = z.string().uuid().parse(request.params.id);
+    const action = z.enum(['cancel']).parse(request.params.action);
+    response.json({
+      ok: true,
+      operation: scannerService.controlOperation(id, action)
+    });
+  }
+);
+
 const adminRescanBodySchema = z.object({
-  confirmMissingDigest: z.string().trim().min(1).max(256).optional()
-}).optional();
+  confirmMissingDigest: z.string().trim().min(1).max(256).optional(),
+  repairDerivatives: z.boolean().optional()
+});
 
 router.post(
   '/admin/rescan',
@@ -2349,6 +2364,8 @@ router.post(
   adminMutationRateLimiter,
   requireNoScanInProgress,
   async (request, response) => {
+  const body = adminRescanBodySchema.parse(request.body === undefined ? {} : request.body);
+
   try {
     if (scannerService.isLibraryRebuildRequired()) {
       response.status(409).json({
@@ -2357,15 +2374,22 @@ router.post(
       return;
     }
 
-    const body = request.body && typeof request.body === 'object' && Object.keys(request.body as Record<string, unknown>).length > 0
-      ? adminRescanBodySchema.parse(request.body)
-      : undefined;
-
     const outcome = await scannerService.scanAllAndRefreshCatalog('manual', {
-      confirmMissingDigest: body?.confirmMissingDigest
+      confirmMissingDigest: body.confirmMissingDigest,
+      repairUnchangedDerivatives: body.repairDerivatives ?? true,
+      rejectIfBusy: true
     });
     const lastScan = outcome.lastScan;
 
+    if (lastScan?.status === 'cancelled') {
+      response.json({
+        ok: true,
+        cancelled: true,
+        lastScan,
+        archiveCatalog: null
+      });
+      return;
+    }
     if (lastScan?.safetyGuard?.blocked) {
       const status = lastScan.safetyGuard.code === 'LIBRARY_ROOT_MISSING' ? 503 : 409;
       response.status(status).json({
@@ -2416,6 +2440,10 @@ router.post(
       archiveCatalog: outcome.archiveCatalog
     });
   } catch (error) {
+    if (error instanceof ScanBusyError || (error instanceof Error && error.name === 'ScanBusyError')) {
+      response.status(429).json({ message: error.message });
+      return;
+    }
     const message = error instanceof Error ? error.message : 'Unable to run a manual scan and refresh the archive catalog.';
     if (/rebuild required/i.test(message)) response.status(409).json({ code: 'LIBRARY_REBUILD_REQUIRED', message: LIBRARY_REBUILD_REQUIRED_MESSAGE });
     else sendUnexpectedError(response, error);
