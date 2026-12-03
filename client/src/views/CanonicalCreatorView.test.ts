@@ -5,14 +5,21 @@ import { enableAutoUnmount } from '@vue/test-utils';
 import InfiniteLoader from '../components/InfiniteLoader.vue';
 import CreatorFolderActions from '../components/CreatorFolderActions.vue';
 import { i18n } from '../locales';
+import { useAuthStore } from '../stores/auth';
 import { useCreatorReadingStore } from '../stores/creator-reading';
+import { useLikesStore } from '../stores/likes';
 
-import { fetchCanonicalCreatorWorks } from '../api/gallery';
-import type { CanonicalCreatorWorksPayload, CanonicalWorkSummary, CosGalleryCreator } from '../types/api';
+import { fetchCanonicalCreatorWorks, fetchLikes, likeImage, unlikeImage } from '../api/gallery';
+import type { CanonicalCreatorWorksPayload, CanonicalWorkSummary, CosGalleryCreator, FeedItem } from '../types/api';
 import { galleryTestRouter, workDetail } from '../../test/work-gallery-fixtures';
 import CanonicalCreatorView from './CanonicalCreatorView.vue';
 
-vi.mock('../api/gallery', () => ({ fetchCanonicalCreatorWorks: vi.fn() }));
+vi.mock('../api/gallery', () => ({
+  fetchCanonicalCreatorWorks: vi.fn(),
+  fetchLikes: vi.fn().mockResolvedValue({ items: [] }),
+  likeImage: vi.fn().mockResolvedValue({}),
+  unlikeImage: vi.fn().mockResolvedValue({})
+}));
 
 const fetchWorks = vi.mocked(fetchCanonicalCreatorWorks);
 
@@ -85,7 +92,11 @@ describe('CanonicalCreatorView', () => {
     vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => { cb(0); return 1; });
     vi.stubGlobal('scrollTo', vi.fn());
     setActivePinia(createPinia());
+    i18n.global.locale.value = 'en';
     fetchWorks.mockReset().mockImplementation(async (_id, page = 1) => payload(page));
+    vi.mocked(fetchLikes).mockReset().mockResolvedValue({ items: [], total: 0, page: 1, limit: 100, hasMore: false } as Awaited<ReturnType<typeof fetchLikes>>);
+    vi.mocked(likeImage).mockReset().mockResolvedValue({} as Awaited<ReturnType<typeof likeImage>>);
+    vi.mocked(unlikeImage).mockReset().mockResolvedValue({} as Awaited<ReturnType<typeof unlikeImage>>);
   });
 
   it('reloads a genuinely invalidated active creator and rejects the previous response', async () => {
@@ -249,5 +260,84 @@ describe('CanonicalCreatorView', () => {
     i18n.global.locale.value = 'es';
     await flushPromises();
     expect(header.get('h2').text()).toBe('Todas las obras · 25');
+  });
+
+  it('shows a Likes tab aggregating likes across all linked folders and returns to Works when emptied', async () => {
+    const likedA: FeedItem = {
+      ...workDetail(),
+      id: 901,
+      folderId: 1,
+      folderSlug: 'lunananya',
+      folderName: 'lunananya'
+    };
+    const likedB: FeedItem = {
+      ...workDetail(),
+      id: 902,
+      folderId: 2290,
+      folderSlug: 'lunana',
+      folderName: 'lunana'
+    };
+    const unrelated: FeedItem = {
+      ...workDetail(),
+      id: 999,
+      folderId: 9999,
+      folderSlug: 'someone-else',
+      folderName: 'someone-else'
+    };
+    const likesStore = useLikesStore();
+    likesStore.syncFromItems([likedA, unrelated, likedB], 'shared');
+    likesStore.initialized = true;
+
+    const router = galleryTestRouter();
+    await router.push('/library/166');
+    const wrapper = mount(CanonicalCreatorView, { props: { creatorId: '166' }, global: { plugins: [router] } });
+    await flushPromises();
+
+    const likesButton = wrapper.get('button[aria-label="Likes"]');
+    expect(likesButton.text()).toContain('Likes · 2');
+    await likesButton.trigger('click');
+    await flushPromises();
+
+    expect(router.currentRoute.value.query.tab).toBe('likes');
+    expect(wrapper.findComponent(InfiniteLoader).exists()).toBe(false);
+    expect(wrapper.findAll('a[href^="/post/"]').map((link) => link.attributes('href'))).toEqual([
+      '/post/901?tab=likes',
+      '/post/902?tab=likes'
+    ]);
+
+    likesStore.syncFromItems([unrelated], 'shared');
+    await flushPromises();
+
+    expect(router.currentRoute.value.query.tab).toBeUndefined();
+    expect(wrapper.find('button[aria-label="Likes"]').exists()).toBe(false);
+  });
+
+  it('hides the Likes tab when saved items are unavailable', async () => {
+    const authStore = useAuthStore();
+    authStore.$patch({
+      enabled: true,
+      authenticated: false,
+      role: 'anonymous',
+      accessMode: 'public',
+      likesMode: 'local',
+      capabilities: {
+        ...authStore.capabilities,
+        canUseSharedLikes: false,
+        canUseLocalFavorites: false,
+        canUseSharedCollections: false,
+        canUseLocalCollections: false
+      }
+    });
+    const likesStore = useLikesStore();
+    likesStore.syncFromItems([{ ...workDetail(), id: 901, folderId: 1, folderSlug: 'lunananya' }], 'local');
+    likesStore.initialized = true;
+
+    const router = galleryTestRouter();
+    await router.push('/library/166?tab=likes');
+    const wrapper = mount(CanonicalCreatorView, { props: { creatorId: '166' }, global: { plugins: [router] } });
+    await flushPromises();
+
+    expect(wrapper.find('button[aria-label="Likes"], button[aria-label="Favorites"]').exists()).toBe(false);
+    expect(router.currentRoute.value.query.tab).toBeUndefined();
   });
 });

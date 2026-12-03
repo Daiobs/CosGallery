@@ -10,6 +10,7 @@ import WorkGalleryView from './WorkGalleryView.vue';
 import PostView from './PostView.vue';
 import { useAuthStore } from '../stores/auth';
 import { useCreatorReadingStore } from '../stores/creator-reading';
+import { useJustifiedAlbumGridPreference } from '../composables/useJustifiedAlbumGridPreference';
 import type { AppStatus, CanonicalWorkSummary } from '../types/api';
 import { RequestError } from '../api/http';
 
@@ -43,6 +44,8 @@ describe('WorkGalleryView', () => {
   enableAutoUnmount(afterEach);
   beforeEach(() => {
     setActivePinia(createPinia());
+    window.localStorage.clear();
+    useJustifiedAlbumGridPreference().setEnabled(false);
     fetchMock.mockReset().mockResolvedValue(workDetail());
     vi.mocked(fetchGalleryVideoPlayback).mockReset().mockImplementation(async mediaId => ({
       originalUrl: `/api/gallery/media/${mediaId}/original`, originalMimeType: 'video/mp4',
@@ -473,5 +476,43 @@ describe('WorkGalleryView', () => {
     resolveFirst(workDetail());
     await flushPromises();
     expect(wrapper.get('[data-position="1"] a').attributes('href')).toContain('/post/124?');
+  });
+
+  it('renders a justified equal-height work media grid after async load when enabled and shrinks on resize', async () => {
+    let width = 1000;
+    let resizeCallback: ResizeObserverCallback | undefined;
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(() => width);
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: ResizeObserverCallback) { resizeCallback = callback; }
+      observe() {}
+      disconnect() {}
+    });
+    useJustifiedAlbumGridPreference().setEnabled(true);
+    fetchMock.mockResolvedValue(workDetail(mixedOrientationItems()));
+
+    const { wrapper } = await render();
+    const grid = wrapper.get('.work-gallery__grid');
+    expect(grid.classes()).toContain('work-gallery__grid--justified');
+
+    const cards = wrapper.findAll('article.work-media-card');
+    expect(cards).toHaveLength(5);
+    expect(cards.every((card) => card.classes().includes('work-media-card--justified'))).toBe(true);
+    const firstWidth = parseFloat(cards[0]!.element.style.width);
+    const firstHeight = parseFloat(cards[0]!.element.style.height);
+    const secondWidth = parseFloat(cards[1]!.element.style.width);
+    const secondHeight = parseFloat(cards[1]!.element.style.height);
+    expect(firstWidth / firstHeight).toBeCloseTo(4000 / 6000, 2);
+    expect(secondWidth / secondHeight).toBeCloseTo(6000 / 4000, 2);
+    expect(wrapper.find('[data-position="4"] .work-media-card__video').exists()).toBe(true);
+
+    width = 480;
+    resizeCallback?.([], {} as ResizeObserver);
+    await flushPromises();
+    expect(parseFloat(cards[0]!.element.style.width)).toBeLessThan(firstWidth);
+
+    useJustifiedAlbumGridPreference().setEnabled(false);
+    await flushPromises();
+    expect(grid.classes()).not.toContain('work-gallery__grid--justified');
+    vi.unstubAllGlobals();
   });
 });

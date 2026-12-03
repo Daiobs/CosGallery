@@ -31,9 +31,16 @@ export interface AppLocaleSetting {
 
 export const ACCENT_COLORS = ['blue', 'purple', 'rose', 'teal', 'amber', 'slate'] as const;
 export type AccentColor = typeof ACCENT_COLORS[number];
+export type InstanceTheme = 'system' | 'light' | 'dark';
+export type BrowserTheme = 'instance' | InstanceTheme;
 
 export interface AccentColorSetting {
   accentColor: AccentColor;
+}
+
+export interface AppearanceSettings {
+  theme: InstanceTheme;
+  accent: AccentColor;
 }
 
 export interface ReelsFeedDefaultSetting {

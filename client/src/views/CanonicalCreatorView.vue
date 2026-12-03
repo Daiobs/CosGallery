@@ -1,6 +1,6 @@
 <template>
   <section class="w-full" :aria-busy="loading">
-    <div class="mx-auto grid w-full max-w-[69rem] gap-[0.15rem]">
+    <div class="mx-auto grid w-full max-w-[69rem] min-w-0 gap-[0.15rem]">
       <RouterLink class="mb-5 inline-flex font-semibold text-text no-underline hover:text-accent" :to="libraryReturn">返回我的图库</RouterLink>
       <div v-if="appStore.isLibraryUnavailable" class="card p-8 text-center text-muted">{{ appStore.libraryUnavailableReason }}</div>
       <div v-else-if="loading && !creator" class="card p-8 text-center text-muted">正在加载博主图册…</div>
@@ -22,19 +22,75 @@
             <CreatorFolderActions :key="creator.id" :folders="creator.localFolders ?? []" @updated="updateLocalFolder" />
           </div>
         </header>
-        <section class="mx-auto w-[min(100%,66.5625rem)]">
+        <section class="mx-auto w-[min(100%,66.5625rem)] min-w-0">
           <div v-if="creator.unavailablePrimaryWorks?.length" class="card mb-4 p-4 text-muted" role="status">
             <p class="m-0">以下作品的主副本当前不可用，未自动切换或删除其他副本：</p>
             <ul><li v-for="work in creator.unavailablePrimaryWorks" :key="work.workId">{{ work.title }} · {{ work.reason }}</li></ul>
           </div>
-          <div class="mb-3 flex items-center justify-start border-b border-border pb-2.5 pt-1" data-test="creator-works-header">
-            <h2 class="m-0 text-[0.88rem] font-semibold tracking-[0.01em] text-muted">
+          <div class="mb-3 flex items-center justify-start gap-6 border-b border-border pb-2.5 pt-1" data-test="creator-works-header">
+            <button
+              v-if="hasLikesTab"
+              class="relative inline-flex cursor-pointer items-center border-0 bg-transparent p-0 transition-colors duration-[180ms]"
+              :class="activeTab === 'works' ? 'text-text' : 'text-muted hover:text-text'"
+              type="button"
+              :aria-pressed="activeTab === 'works'"
+              @click="setTab('works')"
+            >
+              <h2 class="m-0 text-[0.88rem] font-semibold tracking-[0.01em]" :class="activeTab === 'works' ? 'text-text' : 'text-muted'">
+                {{ t('library.creatorAllWorksCount', { count: worksCount }) }}
+              </h2>
+              <span
+                v-if="activeTab === 'works'"
+                class="absolute -bottom-[0.68rem] left-0 right-0 h-[2px] rounded-full bg-current"
+                aria-hidden="true"
+              />
+            </button>
+            <h2 v-else class="m-0 text-[0.88rem] font-semibold tracking-[0.01em] text-muted">
               {{ t('library.creatorAllWorksCount', { count: worksCount }) }}
             </h2>
+            <button
+              v-if="hasLikesTab"
+              class="relative inline-flex cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-[0.88rem] font-semibold tracking-[0.01em] transition-colors duration-[180ms]"
+              :class="activeTab === 'likes' ? 'text-text' : 'text-muted hover:text-text'"
+              type="button"
+              :aria-label="likesStore.collectionLabel"
+              :title="likesStore.collectionLabel"
+              :aria-pressed="activeTab === 'likes'"
+              @click="setTab('likes')"
+            >
+              <span class="i-fluent-heart-20-filled h-[1.05rem] w-[1.05rem]" aria-hidden="true" />
+              <span>{{ likesStore.collectionLabel }} · {{ likedItems.length }}</span>
+              <span
+                v-if="activeTab === 'likes'"
+                class="absolute -bottom-[0.68rem] left-0 right-0 h-[2px] rounded-full bg-current"
+                aria-hidden="true"
+              />
+            </button>
           </div>
-          <FolderGrid v-if="items.length" :items="items" variant="works" navigation-mode="canonical-work-gallery" :canonical-creator-id="creator.id" show-work-labels />
-          <div v-else-if="!loading && !error" class="p-8 text-center text-muted">该博主当前没有可浏览作品。</div>
-          <InfiniteLoader v-if="!error" :loading="loading" :has-more="hasMore" @load-more="loadMore" />
+          <template v-if="activeTab === 'likes'">
+            <div v-if="likesStore.loading" class="card mt-5 p-8 text-center">
+              <p class="text-muted">{{ likesStore.loadingLabel }}</p>
+            </div>
+            <EmptyState
+              v-else-if="likesReady && likedItems.length === 0"
+              class="mt-5"
+              :title="likesStore.emptyTitle"
+              :description="likesStore.emptyDescription"
+            />
+            <FolderGrid
+              v-else
+              :items="likedItems"
+              variant="posts"
+              navigation-mode="post"
+              album-grid
+              show-work-labels
+            />
+          </template>
+          <template v-else>
+            <FolderGrid v-if="items.length" :items="items" variant="works" navigation-mode="canonical-work-gallery" :canonical-creator-id="creator.id" show-work-labels />
+            <div v-else-if="!loading && !error" class="p-8 text-center text-muted">该博主当前没有可浏览作品。</div>
+            <InfiniteLoader v-if="!error" :loading="loading" :has-more="hasMore" @load-more="loadMore" />
+          </template>
         </section>
       </template>
       <div v-if="error" class="p-8 text-center" role="alert"><h2>无法加载博主图册</h2><p class="text-muted">{{ error }}</p><button class="btn" type="button" @click="loadMore">重试</button></div>
@@ -43,16 +99,18 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { RouterLink, useRoute, useRouter, onBeforeRouteLeave } from 'vue-router';
 import { fetchCanonicalCreatorWorks } from '../api/gallery';
 import Avatar from '../components/Avatar.vue';
+import EmptyState from '../components/EmptyState.vue';
 import FolderGrid from '../components/FolderGrid.vue';
 import InfiniteLoader from '../components/InfiniteLoader.vue';
 import CreatorFolderActions from '../components/CreatorFolderActions.vue';
 import { useAppStore } from '../stores/app';
 import { useAuthStore } from '../stores/auth';
+import { useLikesStore } from '../stores/likes';
 import { parseCreatorGalleryLabel } from '../utils/creator-gallery-labels';
 import { useCreatorReadingStore } from '../stores/creator-reading';
 import type { CosGalleryCreator, CanonicalWorkSummary, FolderSummary } from '../types/api';
@@ -64,6 +122,7 @@ const route = useRoute();
 const router = useRouter();
 const appStore = useAppStore();
 const authStore = useAuthStore();
+const likesStore = useLikesStore();
 const reading = useCreatorReadingStore();
 const creator = shallowRef<CosGalleryCreator | null>(null);
 const items = ref<CanonicalWorkSummary[]>([]);
@@ -76,12 +135,51 @@ const error = ref<string | null>(null);
 let loadToken = 0;
 let activeKey = '';
 let generation = reading.generation;
+const activeTab = computed<'works' | 'likes'>(() => (route.query.tab === 'likes' ? 'likes' : 'works'));
+const likedItems = computed(() => likesStore.itemsForFolders(creator.value?.folderIds ?? []));
+const hasLikesTab = computed(() => authStore.canUseSavedItems && likedItems.value.length > 0);
+const likesReady = computed(() => !authStore.canUseSavedItems || (likesStore.initialized && !likesStore.loading));
 const libraryReturn = computed(() => libraryReturnRoute(route.query, authStore.isAdmin));
 const activeLabel = computed(() => parseCreatorGalleryLabel(route.query.label));
 const updatedDate = computed(() => {
   const timestamp = creator.value?.latestImageMtimeMs ?? creator.value?.latestWorkAt;
   return timestamp ? new Date(timestamp).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : '';
 });
+
+async function setTab(tab: 'works' | 'likes') {
+  if (activeTab.value === tab) {
+    return;
+  }
+
+  const nextQuery =
+    tab === 'works'
+      ? Object.fromEntries(Object.entries(route.query).filter(([key]) => key !== 'tab'))
+      : { ...route.query, tab };
+
+  await router.replace({
+    name: 'canonical-creator',
+    params: { creatorId: props.creatorId },
+    query: nextQuery
+  });
+}
+
+async function redirectInvalidLikesTab() {
+  if (
+    route.name !== 'canonical-creator' ||
+    activeTab.value !== 'likes' ||
+    !likesReady.value ||
+    !creator.value ||
+    hasLikesTab.value
+  ) {
+    return;
+  }
+
+  await router.replace({
+    name: 'canonical-creator',
+    params: { creatorId: props.creatorId },
+    query: Object.fromEntries(Object.entries(route.query).filter(([key]) => key !== 'tab'))
+  });
+}
 
 function save() {
   if (creator.value && activeKey && generation === reading.generation) reading.save(activeKey, { creator: creator.value, items: [...items.value], total: total.value, nextPage: nextPage.value, hasMore: hasMore.value, scrollY: window.scrollY });
@@ -143,6 +241,10 @@ watch(() => [props.creatorId, reading.generation] as const, async ([id]) => {
     while (token === loadToken && !error.value && !appStore.isLibraryUnavailable && hasMore.value && nextPage.value <= Math.min(requested, 1000));
   }
 }, { immediate: true });
+onMounted(() => {
+  void likesStore.initialize();
+});
+watch([() => route.name, creator, likesReady, hasLikesTab, activeTab], redirectInvalidLikesTab, { immediate: true });
 onBeforeRouteLeave(save);
 onBeforeUnmount(() => { loadToken += 1; });
 </script>

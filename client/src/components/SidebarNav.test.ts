@@ -94,18 +94,20 @@ describe('sidebar hover intent', () => {
     expect(sidebar.classes()).toContain('sidebar--expanded');
   });
 
-  it('collapses after appearance menu removal when the next pointer move is outside and no sidebar pointerleave arrives', async () => {
+  it('collapses after display preferences menu removal when the next pointer move is outside and no sidebar pointerleave arrives', async () => {
     const { sidebar } = await setup();
     await sidebar.trigger('pointerenter', { pointerType: 'mouse', clientX: 18, clientY: 220 });
     await vi.advanceTimersByTimeAsync(100);
     const more = sidebar.get('button[aria-haspopup="menu"]');
-    for (const theme of ['dark', 'light']) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
       await more.trigger('click');
       expect(more.attributes('aria-expanded')).toBe('true');
-      const appearance = sidebar.findAll('button').find(button => button.find('.i-fluent-weather-moon-20-regular, .i-fluent-weather-sunny-20-regular').exists())!;
-      await appearance.trigger('pointermove', { pointerType: 'mouse', clientX: 144, clientY: 700 });
-      await appearance.trigger('click');
-      expect(useAppStore().theme).toBe(theme);
+      const displayPreferences = sidebar.get('button[aria-haspopup="dialog"]');
+      expect(displayPreferences.find('.i-fluent-desktop-20-regular').exists()).toBe(true);
+      await displayPreferences.trigger('pointermove', { pointerType: 'mouse', clientX: 144, clientY: 700 });
+      await displayPreferences.trigger('click');
+      expect(sidebar.emitted('openDisplayPreferences')).toHaveLength(attempt + 1);
+      expect(sidebar.emitted('openDisplayPreferences')?.[attempt]?.[0]).toBe(more.element);
       expect(more.attributes('aria-expanded')).toBe('false');
     }
     await vi.advanceTimersByTimeAsync(500);

@@ -1,6 +1,6 @@
 <template>
   <main class="min-h-screen bg-bg px-5 py-6 text-text sm:px-8 sm:py-8">
-    <section class="mx-auto grid w-full max-w-[66rem] gap-6">
+    <section class="mx-auto grid w-full max-w-[66rem] min-w-0 gap-6">
       <header class="flex items-center justify-between gap-4 border-b border-border pb-4">
         <RouterLink class="inline-flex items-center gap-2 text-text no-underline" :to="{ name: 'home' }">
           <span class="i-fluent-folder-24-filled h-6 w-6 text-accent" aria-hidden="true" />
@@ -8,7 +8,7 @@
         </RouterLink>
       </header>
 
-      <section v-if="shareStore.access?.granted && shareStore.folder" class="grid gap-6">
+      <section v-if="shareStore.access?.granted && shareStore.folder" class="grid min-w-0 gap-6">
         <div class="grid grid-cols-[7.5rem_minmax(0,1fr)] items-center gap-6 max-sm:grid-cols-1 max-sm:text-center">
           <div class="grid place-items-center">
             <Avatar class="h-[7.25rem] w-[7.25rem]" :name="displayFolderTitle" :src="shareStore.folder.avatarThumbnailUrl" />
@@ -30,8 +30,8 @@
           title="No posts in this shared folder"
           description="This folder share is valid, but there are no visible posts right now."
         />
-        <section v-else class="grid gap-5">
-          <FolderGrid :items="shareStore.images" variant="posts" :shared-slug="slug" />
+        <section v-else class="grid min-w-0 gap-5">
+          <FolderGrid :items="shareStore.images" variant="posts" :shared-slug="slug" album-grid />
           <InfiniteLoader :loading="shareStore.loading" :has-more="shareStore.hasMore" @load-more="loadMore" />
         </section>
       </section>

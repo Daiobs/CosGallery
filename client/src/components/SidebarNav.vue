@@ -298,20 +298,14 @@
           <button
             class="flex items-center gap-[0.95rem] w-full px-[1.2rem] py-[1rem] border-0 bg-transparent text-[0.98rem] text-text cursor-pointer text-left transition-colors duration-150 hover:bg-surface-hover"
             type="button"
-            :aria-label="appearanceLabel"
-            @click="handleAppearanceToggle"
+            aria-haspopup="dialog"
+            @click="openDisplayPreferences"
           >
             <span
-              v-if="appStore.theme === 'light'"
-              class="i-fluent-weather-moon-20-regular w-[1.18rem] h-[1.18rem] shrink-0"
+              class="i-fluent-desktop-20-regular w-[1.18rem] h-[1.18rem] shrink-0"
               aria-hidden="true"
             />
-            <span
-              v-else
-              class="i-fluent-weather-sunny-20-regular w-[1.18rem] h-[1.18rem] shrink-0"
-              aria-hidden="true"
-            />
-            <span>{{ t('nav.switchAppearance') }}</span>
+            <span>{{ t('displayPreferences.title') }}</span>
           </button>
 
           <button
@@ -331,7 +325,7 @@
 
         <button
           ref="moreButton"
-          class="sidebar-item w-full"
+          class="sidebar__more sidebar-item w-full"
           :class="moreMenuOpen ? 'bg-surface-hover font-semibold' : ''"
           type="button"
           aria-haspopup="menu"
@@ -361,18 +355,19 @@ import { readSidebarInteraction, readSidebarClickExpanded, saveSidebarPreference
   import { useI18n } from "vue-i18n"
   import { RouterLink, useRoute } from "vue-router"
 
-  import { useAppStore } from "../stores/app"
   import { useAuthStore } from "../stores/auth"
   import { useLikesStore } from "../stores/likes"
   import { usePlacesStore } from "../stores/places"
   import BrandMark from "./BrandMark.vue"
 
   const props = withDefaults(defineProps<{ expanded?: boolean }>(), { expanded: false })
-  const emit = defineEmits<{ 'expanded-change': [expanded: boolean] }>()
+  const emit = defineEmits<{
+    'expanded-change': [expanded: boolean]
+    openDisplayPreferences: [anchor: HTMLButtonElement]
+  }>()
   const { t } = useI18n()
   const appVersion = __APP_VERSION__
   const buildIdentity = `${__BUILD_INFO__.product} ${appVersion} · ${__BUILD_INFO__.commit?.slice(0, 12) ?? 'unverified'}${__BUILD_INFO__.dirty ? ' (modified build)' : ''}`
-  const appStore = useAppStore()
   const authStore = useAuthStore()
   const likesStore = useLikesStore()
   const placesStore = usePlacesStore()
@@ -397,9 +392,6 @@ import { readSidebarInteraction, readSidebarClickExpanded, saveSidebarPreference
   let desktopMedia: MediaQueryList | undefined
   let touchMedia: MediaQueryList | undefined
 
-  const appearanceLabel = computed(() =>
-    appStore.theme === "light" ? t("nav.switchToDarkMode") : t("nav.switchToLightMode"),
-  )
   const showPlacesNav = computed(() =>
     placesStore.items.length > 0 && placesStore.listError === null,
   )
@@ -413,10 +405,17 @@ import { readSidebarInteraction, readSidebarClickExpanded, saveSidebarPreference
     authStore.accessMode === "public" ? t("nav.returnToPublicView") : t("nav.signOut"),
   )
   const sidebarActiveClass =
-    "router-link-active bg-[color-mix(in_srgb,var(--surface)_92%,transparent_8%)] font-bold"
+    "router-link-active bg-[var(--sidebar-active-background)] font-bold"
 
   function closeMoreMenu() {
     moreMenuOpen.value = false
+  }
+
+  function openDisplayPreferences() {
+    closeMoreMenu()
+    if (moreButton.value) {
+      emit('openDisplayPreferences', moreButton.value)
+    }
   }
 
   function toggleMoreMenu() {
@@ -620,11 +619,6 @@ import { readSidebarInteraction, readSidebarClickExpanded, saveSidebarPreference
     touchControls.value = Boolean(desktopMedia?.matches && touchMedia?.matches)
     desktop.value = Boolean(desktopMedia?.matches)
     requestExpanded(desktop.value && sidebarInteraction.value === 'click' && clickExpanded.value)
-  }
-
-  function handleAppearanceToggle() {
-    appStore.toggleTheme()
-    closeMoreMenu()
   }
 
   function handleUnlockAdmin() {

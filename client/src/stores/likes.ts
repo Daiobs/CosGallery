@@ -101,6 +101,14 @@ export const useLikesStore = defineStore('likes', {
   getters: {
     isLiked: (state) => (id: number) => state.likedIds.includes(id),
     isPending: (state) => (id: number) => state.pendingIds.includes(id),
+    itemsForFolder: (state) => (slug: string) => state.items.filter((item) => item.folderSlug === slug),
+    itemsForFolders: (state) => (folderIds: readonly number[]) => {
+      if (folderIds.length === 0) {
+        return [];
+      }
+      const allowed = new Set(folderIds);
+      return state.items.filter((item) => allowed.has(item.folderId));
+    },
     actionError: (state) => (id: number) => state.actionErrors[id] ?? null,
     collectionLabel: (state) => {
       void i18n.global.locale.value;

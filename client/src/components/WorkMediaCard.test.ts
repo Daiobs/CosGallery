@@ -84,4 +84,17 @@ describe('WorkMediaCard visual contract', () => {
     expect(wrapper.get('.work-media-card__placeholder').text()).toContain('Thumbnail');
     expect(['', '0px']).toContain(getComputedStyle(wrapper.get('a').element).borderTopWidth);
   });
+
+  it('applies justified modifier classes without breaking base borderless styling', async () => {
+    const router = galleryTestRouter();
+    await router.push('/f/creator/works/123');
+    const wrapper = mount(WorkMediaCard, {
+      attachTo: document.body,
+      props: { item: mixedOrientationItems()[1]!, postId: 123, ordinal: 2, backgroundPath: '/f/creator/works/123', justified: true },
+      global: { plugins: [router] }
+    });
+    expect(wrapper.get('article').classes()).toContain('work-media-card--justified');
+    expect(getComputedStyle(wrapper.get('img').element).objectFit).toBe('contain');
+    expect(getComputedStyle(wrapper.get('.work-media-card__link').element).aspectRatio).toBe('auto');
+  });
 });

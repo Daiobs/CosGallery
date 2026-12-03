@@ -292,7 +292,7 @@
           <p class="m-0 text-muted">{{ t('settings.places.banner.helper') }}</p>
           </div>
           <button
-            class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border-0 bg-[rgba(24,119,242,0.08)] text-accent-strong cursor-pointer transition-colors duration-180 hover:bg-[rgba(24,119,242,0.14)]"
+            class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border-0 bg-[rgba(var(--accent-rgb),0.08)] text-accent-strong cursor-pointer transition-colors duration-180 hover:bg-[rgba(var(--accent-rgb),0.14)]"
             type="button"
             :aria-label="t('settings.places.banner.dismissAria')"
             @click.stop="dismissPlacesOnboardingBanner"
@@ -447,7 +447,7 @@
               {{ authProtectionDescription }}
             </p>
 
-            <div v-if="authFeedback" class="rounded-[0.95rem] px-4 py-3 text-[0.9rem]" :class="authFeedback.tone === 'error' ? 'border border-[rgba(214,48,49,0.24)] text-[#c0392b] bg-[rgba(214,48,49,0.08)]' : 'border border-[rgba(24,119,242,0.2)] text-accent-strong bg-[rgba(24,119,242,0.08)]'">
+            <div v-if="authFeedback" class="rounded-[0.95rem] px-4 py-3 text-[0.9rem]" :class="authFeedback.tone === 'error' ? 'border border-[rgba(214,48,49,0.24)] text-[#c0392b] bg-[rgba(214,48,49,0.08)]' : 'border border-[rgba(var(--accent-rgb),0.2)] text-accent-strong bg-[rgba(var(--accent-rgb),0.08)]'">
               {{ authFeedback.message }}
             </div>
 
@@ -494,7 +494,7 @@
                     <p class="m-0 mt-[0.25rem] text-muted">{{ t('settings.access.change.description') }}</p>
                   </div>
                   <button
-                    class="inline-flex min-h-11 items-center justify-center rounded-[0.95rem] border border-[rgba(24,119,242,0.2)] bg-[rgba(24,119,242,0.08)] px-4 text-[0.9rem] font-semibold text-accent-strong transition-colors duration-180 hover:bg-[rgba(24,119,242,0.16)] disabled:cursor-wait disabled:opacity-60 max-sm:w-full"
+                    class="inline-flex min-h-11 items-center justify-center rounded-[0.95rem] border border-[rgba(var(--accent-rgb),0.2)] bg-[rgba(var(--accent-rgb),0.08)] px-4 text-[0.9rem] font-semibold text-accent-strong transition-colors duration-180 hover:bg-[rgba(var(--accent-rgb),0.16)] disabled:cursor-wait disabled:opacity-60 max-sm:w-full"
                     type="button"
                     :aria-expanded="showChangePasswordForm"
                     :disabled="authStore.loading"
@@ -564,7 +564,7 @@
 
                 <div
                   class="rounded-[0.95rem] border px-4 py-3"
-                  :class="viewerAccessActive ? 'border-[rgba(24,119,242,0.18)] bg-[rgba(24,119,242,0.06)]' : 'border-border bg-[color-mix(in_srgb,var(--surface-alt)_82%,transparent_18%)]'"
+                  :class="viewerAccessActive ? 'border-[rgba(var(--accent-rgb),0.18)] bg-[rgba(var(--accent-rgb),0.06)]' : 'border-border bg-[color-mix(in_srgb,var(--surface-alt)_82%,transparent_18%)]'"
                 >
                   <p class="m-0 text-[0.92rem] font-semibold text-text">{{ viewerAccessSummaryTitle }}</p>
                   <p class="m-0 mt-[0.3rem] text-[0.88rem] text-muted">{{ viewerAccessSummary }}</p>
@@ -626,7 +626,7 @@
                   </button>
                 </div>
 
-                <div v-if="viewerFeedback" class="rounded-[0.95rem] px-4 py-3 text-[0.9rem] mt-2" :class="viewerFeedback.tone === 'error' ? 'border border-[rgba(214,48,49,0.24)] text-[#c0392b] bg-[rgba(214,48,49,0.08)]' : 'border border-[rgba(24,119,242,0.2)] text-accent-strong bg-[rgba(24,119,242,0.08)]'">
+                <div v-if="viewerFeedback" class="rounded-[0.95rem] px-4 py-3 text-[0.9rem] mt-2" :class="viewerFeedback.tone === 'error' ? 'border border-[rgba(214,48,49,0.24)] text-[#c0392b] bg-[rgba(214,48,49,0.08)]' : 'border border-[rgba(var(--accent-rgb),0.2)] text-accent-strong bg-[rgba(var(--accent-rgb),0.08)]'">
                   {{ viewerFeedback.message }}
                 </div>
               </div>
@@ -757,7 +757,7 @@
                 </p>
               </div>
               <button
-                class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border-0 bg-[rgba(24,119,242,0.08)] text-accent-strong cursor-pointer transition-colors duration-180 hover:bg-[rgba(24,119,242,0.14)]"
+                class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border-0 bg-[rgba(var(--accent-rgb),0.08)] text-accent-strong cursor-pointer transition-colors duration-180 hover:bg-[rgba(var(--accent-rgb),0.14)]"
                 type="button"
                 :aria-label="t('settings.general.carouselsAnnouncement.dismissAria')"
                 @click="dismissCarouselsAnnouncement"
@@ -847,7 +847,7 @@
                 </p>
               </div>
               <button
-                class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border-0 bg-[rgba(24,119,242,0.08)] text-accent-strong cursor-pointer transition-colors duration-180 hover:bg-[rgba(24,119,242,0.14)]"
+                class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border-0 bg-[rgba(var(--accent-rgb),0.08)] text-accent-strong cursor-pointer transition-colors duration-180 hover:bg-[rgba(var(--accent-rgb),0.14)]"
                 type="button"
                 :aria-label="t('settings.general.announcement.dismissAria')"
                 @click="dismissStoriesAnnouncement"
@@ -882,12 +882,42 @@
             <div
               v-if="generalSettingsFeedback"
               class="mx-6 mt-5 rounded-[0.95rem] px-4 py-3 text-[0.9rem]"
-              :class="generalSettingsFeedback.tone === 'error' ? 'border border-[rgba(214,48,49,0.24)] text-[#c0392b] bg-[rgba(214,48,49,0.08)]' : 'border border-[rgba(24,119,242,0.2)] text-accent-strong bg-[rgba(24,119,242,0.08)]'"
+              :class="generalSettingsFeedback.tone === 'error' ? 'border border-[rgba(214,48,49,0.24)] text-[#c0392b] bg-[rgba(214,48,49,0.08)]' : 'border border-[rgba(var(--accent-rgb),0.2)] text-accent-strong bg-[rgba(var(--accent-rgb),0.08)]'"
             >
               {{ generalSettingsFeedback.message }}
             </div>
 
             <div class="divide-y divide-border">
+              <div class="px-6 py-4" data-testid="default-theme-settings">
+                <div class="grid gap-3 md:grid-cols-[minmax(0,1fr)_auto] md:items-center">
+                  <div class="min-w-0">
+                    <label class="m-0 block text-[0.96rem] font-semibold text-text" :for="defaultThemeSelectId">
+                      {{ t('appearance.theme') }}
+                    </label>
+                    <p class="m-0 mt-[0.25rem] text-[0.84rem] text-muted">{{ t('appearance.description') }}</p>
+                  </div>
+
+                  <div class="relative w-full md:w-[18rem] md:justify-self-end">
+                    <select
+                      :id="defaultThemeSelectId"
+                      v-model="defaultThemeDraft"
+                      class="h-[3.2rem] w-full appearance-none rounded-[0.9rem] border border-border bg-[color-mix(in_srgb,var(--surface-alt)_80%,transparent_20%)] px-3 pr-11 text-[0.9rem] font-semibold text-text outline-none transition-[border-color,box-shadow] duration-180 hover:border-[color-mix(in_srgb,var(--accent)_22%,var(--border)_78%)] hover:bg-surface-hover focus:border-[color-mix(in_srgb,var(--accent)_35%,var(--border)_65%)] focus:shadow-[0_0_0_4px_color-mix(in_srgb,var(--accent-soft)_76%,transparent_24%)]"
+                      :disabled="savingGeneralSettings || waitingForInitialStatus || !appearanceStore.ready"
+                      @change="clearGeneralSettingsFeedback"
+                    >
+                      <option v-for="mode in instanceThemeOptions" :key="mode" :value="mode">
+                        {{ t(`appearance.${mode}`) }}
+                      </option>
+                    </select>
+                    <span
+                      class="pointer-events-none absolute right-3 top-1/2 h-5 w-5 -translate-y-1/2 text-muted"
+                      aria-hidden="true"
+                    >
+                      <span class="i-fluent-chevron-down-20-regular block h-5 w-5" />
+                    </span>
+                  </div>
+                </div>
+              </div>
               <fieldset class="m-0 min-w-0 border-0 px-6 py-4" data-testid="accent-color-settings">
                 <legend class="float-left mb-1 w-full p-0 text-[0.96rem] font-semibold text-text">{{ t('settings.general.accentColor.label') }}</legend>
                 <p class="clear-both m-0 text-[0.84rem] text-muted">{{ t('settings.general.accentColor.description') }}</p>
@@ -951,7 +981,7 @@
                   v-if="showSavedDefaultLocaleNotice"
                   data-testid="locale-override-notice"
                   role="status"
-                  class="mt-3 rounded-[0.95rem] border border-[rgba(24,119,242,0.2)] bg-[rgba(24,119,242,0.08)] px-4 py-3 text-[0.82rem] leading-[1.5] text-accent-strong"
+                  class="mt-3 rounded-[0.95rem] border border-[rgba(var(--accent-rgb),0.2)] bg-[rgba(var(--accent-rgb),0.08)] px-4 py-3 text-[0.82rem] leading-[1.5] text-accent-strong"
                 >
                   {{ t('settings.general.language.overrideNotice', { savedLabel: savedLocaleOptionLabel, currentLabel: selectedLocaleOptionLabel }) }}
                 </div>
@@ -1302,7 +1332,7 @@
                       <span
                         v-for="rule in envExcludedFolders"
                         :key="`env-${rule}`"
-                        class="inline-flex items-center rounded-full bg-[rgba(24,119,242,0.08)] px-3 py-[0.35rem] text-[0.78rem] font-medium text-accent-strong"
+                        class="inline-flex items-center rounded-full bg-[rgba(var(--accent-rgb),0.08)] px-3 py-[0.35rem] text-[0.78rem] font-medium text-accent-strong"
                       >
                         {{ rule }}
                       </span>
@@ -2211,6 +2241,7 @@ import {
 import { SUPPORTED_LOCALES, type SupportedLocale } from '../locales';
 import { writeRememberedHomeFeedMode } from '../utils/home-feed-cache';
 import { scanResultIdentityKey, useAppStore } from '../stores/app';
+import { useAppearanceStore } from '../stores/appearance';
 import { useAuthStore } from '../stores/auth';
 import { useFeedStore } from '../stores/feed';
 import { useFoldersStore } from '../stores/folders';
@@ -2227,6 +2258,7 @@ import {
   type FeedMode,
   type FolderImageOrder,
   type HealthResponseV1,
+  type InstanceTheme,
   type LibraryIdentityState,
   type NestedFolderTitleFormat,
   type PermanentDeletionRecoveryFailure,
@@ -2248,6 +2280,7 @@ import {
 
 const { t, te, locale } = useI18n();
 const appStore = useAppStore();
+const appearanceStore = useAppearanceStore();
 const authStore = useAuthStore();
 const feedStore = useFeedStore();
 const foldersStore = useFoldersStore();
@@ -2304,6 +2337,11 @@ const homeFeedDefaultMode = ref<FeedMode>('random');
 const reelsFeedDefaultMode = ref<ReelsFeedMode>('random');
 const folderImageOrderDefault = ref<FolderImageOrder>('newest');
 const nestedFolderTitleFormat = ref<NestedFolderTitleFormat>('folder');
+const defaultThemeSelectId = 'settings-default-theme-select';
+const instanceThemeOptions: readonly InstanceTheme[] = ['system', 'light', 'dark'];
+const defaultThemeDraft = ref<InstanceTheme>(appearanceStore.theme);
+const savedDefaultTheme = ref<InstanceTheme>(appearanceStore.theme);
+const defaultThemeHydrated = ref(appearanceStore.ready);
 const accentColorDraft = ref<AccentColor>('purple');
 const savedAccentColor = ref<AccentColor>('purple');
 const accentColorHydrated = ref(false);
@@ -2877,6 +2915,9 @@ const folderImageOrderDirty = computed(
 const nestedFolderTitleDirty = computed(
   () => feedDefaultsHydrated.value && nestedFolderTitleFormat.value !== savedNestedFolderTitleFormat.value
 );
+const defaultThemeDirty = computed(
+  () => defaultThemeHydrated.value && defaultThemeDraft.value !== savedDefaultTheme.value
+);
 const accentColorDirty = computed(
   () => accentColorHydrated.value && accentColorDraft.value !== savedAccentColor.value
 );
@@ -2888,6 +2929,7 @@ const defaultSettingsDirtyCount = computed(
       reelsFeedDefaultDirty.value,
       folderImageOrderDirty.value,
       nestedFolderTitleDirty.value,
+      defaultThemeDirty.value,
       accentColorDirty.value
     ].filter(Boolean).length
 );
@@ -2919,7 +2961,7 @@ const hasUnsavedFolderRuleChanges = computed(
   () => excludedFoldersDirty.value || hasUnsavedReservedFolderRuleChanges.value
 );
 const generalSettingsDirty = computed(
-  () => localeDirty.value || feedDefaultsDirty.value || accentColorDirty.value || storiesModeDirty.value || carouselsModeDirty.value || excludedFoldersDirty.value || storiesModeRequiresDecision.value || carouselsModeRequiresDecision.value
+  () => localeDirty.value || feedDefaultsDirty.value || defaultThemeDirty.value || accentColorDirty.value || storiesModeDirty.value || carouselsModeDirty.value || excludedFoldersDirty.value || storiesModeRequiresDecision.value || carouselsModeRequiresDecision.value
 );
 const showSavedDefaultLocaleNotice = computed(
   () => savedLocaleSelection.value !== null && appStore.locale !== savedLocaleSelection.value
@@ -2983,6 +3025,10 @@ const generalSettingsActionNote = computed(() => {
 
   if (nestedFolderTitleDirty.value) {
     return t('settings.general.actionNote.nestedFolderTitleOnly');
+  }
+
+  if (defaultThemeDirty.value) {
+    return t('appearance.description');
   }
 
   if (accentColorDirty.value) {
@@ -3889,16 +3935,25 @@ async function saveGeneralSettings() {
   const shouldSaveReels = reelsFeedDefaultDirty.value;
   const shouldSaveFolderOrder = folderImageOrderDirty.value;
   const shouldSaveNestedFolderTitle = nestedFolderTitleDirty.value;
+  const shouldSaveDefaultTheme = defaultThemeDirty.value;
+  const nextDefaultTheme = defaultThemeDraft.value;
   const shouldSaveAccentColor = accentColorDirty.value;
   const nextAccentColor = accentColorDraft.value;
   const shouldSaveAnyDefault =
-    shouldSaveLocale || shouldSaveHome || shouldSaveReels || shouldSaveFolderOrder || shouldSaveNestedFolderTitle || shouldSaveAccentColor;
+    shouldSaveLocale ||
+    shouldSaveHome ||
+    shouldSaveReels ||
+    shouldSaveFolderOrder ||
+    shouldSaveNestedFolderTitle ||
+    shouldSaveDefaultTheme ||
+    shouldSaveAccentColor;
   const savedDefaultCount = [
     shouldSaveLocale,
     shouldSaveHome,
     shouldSaveReels,
     shouldSaveFolderOrder,
     shouldSaveNestedFolderTitle,
+    shouldSaveDefaultTheme,
     shouldSaveAccentColor
   ].filter(Boolean).length;
   const savedParts: string[] = [];
@@ -4009,13 +4064,38 @@ async function saveGeneralSettings() {
       nestedFolderTitleFormat.value = payload.titleFormat;
     }
 
-    if (shouldSaveAccentColor) {
+    if (shouldSaveDefaultTheme) {
+      const targetAccent = shouldSaveAccentColor ? nextAccentColor : savedAccentColor.value;
+      const saved = await appearanceStore.save({
+        theme: nextDefaultTheme,
+        accent: targetAccent
+      });
+      if (!saved) {
+        throw new Error(t(appearanceStore.error || 'appearance.saveError'));
+      }
+      savedParts.push(t('appearance.theme'));
+      savedDefaultTheme.value = appearanceStore.theme;
+      defaultThemeDraft.value = appearanceStore.theme;
+      if (shouldSaveAccentColor) {
+        savedParts.push(t('settings.general.feedback.parts.accentColor'));
+        if (appStore.stats) {
+          appStore.stats.preferences.accentColor = appearanceStore.accent;
+        }
+        appStore.syncAccentFromStats();
+        savedAccentColor.value = appStore.accentColor;
+        accentColorDraft.value = appStore.accentColor;
+      }
+    } else if (shouldSaveAccentColor) {
       const payload = await updateAccentColor(nextAccentColor);
       savedParts.push(t('settings.general.feedback.parts.accentColor'));
       if (appStore.stats) {
         appStore.stats.preferences.accentColor = payload.accentColor;
       }
       appStore.syncAccentFromStats();
+      appearanceStore.$patch({
+        accent: appStore.accentColor,
+        revision: appearanceStore.revision + 1
+      });
       savedAccentColor.value = appStore.accentColor;
       accentColorDraft.value = appStore.accentColor;
     }
@@ -4069,6 +4149,8 @@ async function saveGeneralSettings() {
         'success',
         t('settings.general.feedback.nestedFolderTitleSaved', { label: selectedNestedFolderTitleOption.value.label })
       );
+    } else if (shouldSaveDefaultTheme) {
+      setGeneralSettingsFeedback('success', t('appearance.saved'));
     } else if (shouldSaveAccentColor) {
       setGeneralSettingsFeedback('success', t('settings.general.feedback.accentColorSaved'));
     }
@@ -4529,6 +4611,20 @@ watch(
   {
     immediate: true
   }
+);
+
+watch(
+  () => [appearanceStore.ready, appearanceStore.theme, savingGeneralSettings.value] as const,
+  ([ready, savedTheme, saving]) => {
+    if (!ready || saving) return;
+    const preserveDraft = defaultThemeHydrated.value && defaultThemeDirty.value;
+    savedDefaultTheme.value = savedTheme;
+    if (!preserveDraft) {
+      defaultThemeDraft.value = savedTheme;
+    }
+    defaultThemeHydrated.value = true;
+  },
+  { immediate: true }
 );
 
 watch(

@@ -6,6 +6,7 @@
       :key="item.id"
       :item="item"
       :context="context"
+      :fit-tall-media="fitTallMedia"
       :has-avatar-story="folderLookup.get(item.folderSlug)?.hasAvatarStory ?? false"
       :avatar-url="folderLookup.get(item.folderSlug)?.avatarUrl ?? null"
       :is-active-video="context === 'home' && item.id === activeVideoId"
@@ -36,9 +37,11 @@ const props = withDefaults(
     items: FeedItem[];
     showSkeleton?: boolean;
     context?: 'default' | 'home';
+    fitTallMedia?: boolean;
   }>(),
   {
-    context: 'default'
+    context: 'default',
+    fitTallMedia: false
   }
 );
 

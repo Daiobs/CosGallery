@@ -15,10 +15,11 @@
       class="hidden md:flex fixed top-0 left-0 h-screen z-30"
       :expanded="sidebarExpanded"
       @expanded-change="sidebarExpanded = $event"
+      @open-display-preferences="openDisplayPreferences"
     />
     <!-- Content: margin-left matches sidebar width on desktop -->
     <div class="app-shell__content flex flex-1 min-h-screen min-w-0 flex-col">
-      <TopNav />
+      <TopNav @open-display-preferences="openDisplayPreferences" />
       <main
         class="app-shell__main flex-1 min-h-0"
         :class="[
@@ -82,14 +83,19 @@
         </div>
       </section>
     </div>
+
+    <Teleport to="body">
+      <DisplayPreferencesDialog v-if="displayPreferencesAnchor" @close="closeDisplayPreferences()" />
+    </Teleport>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, nextTick, onMounted, ref, shallowRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRoute } from 'vue-router';
 
+import DisplayPreferencesDialog from './DisplayPreferencesDialog.vue';
 import SidebarNav from './SidebarNav.vue';
 import TopNav from './TopNav.vue';
 
@@ -107,6 +113,7 @@ const route = useRoute();
 const { t } = useI18n();
 const sidebarExpanded = ref(false);
 const isStandaloneDisplay = ref(false);
+const displayPreferencesAnchor = shallowRef<HTMLButtonElement | null>(null);
 const isExploreShell = computed(() => route.meta.shell === 'explore');
 const isReelsShell = computed(() => route.meta.shell === 'reels');
 const isImmersiveShell = computed(() => isExploreShell.value || isReelsShell.value);
@@ -130,6 +137,29 @@ const stickyScanSummary = computed(() => getScanSummary(activeScan.value));
 const stickyScanActionLine = computed(() => getScanActionLine(activeScan.value));
 const stickyScanMetricLine = computed(() => getScanMetricLine(activeScan.value));
 const stickyScanBarState = computed(() => getScanBarState(activeScan.value));
+
+function openDisplayPreferences(anchor: HTMLButtonElement) {
+  displayPreferencesAnchor.value = anchor;
+}
+
+async function closeDisplayPreferences(restoreFocus = true) {
+  const anchor = displayPreferencesAnchor.value;
+  displayPreferencesAnchor.value = null;
+  if (!restoreFocus || !anchor) return;
+  await nextTick();
+  const isMobileViewport = window.matchMedia?.('(max-width: 767.98px)').matches ?? false;
+  const target = anchor.getClientRects().length
+    ? anchor
+    : document.querySelector<HTMLButtonElement>(isMobileViewport ? '.mobile-nav__more-button' : '.sidebar__more');
+  target?.focus();
+}
+
+watch(
+  () => route.fullPath,
+  () => {
+    void closeDisplayPreferences(false);
+  }
+);
 
 onMounted(() => {
   const navigatorWithStandalone = navigator as Navigator & { standalone?: boolean };

@@ -186,7 +186,8 @@ describe('useAppStore locale preferences', () => {
     expect(document.documentElement.dataset.theme).toBe('dark');
     store.setTheme('light');
     expect(document.documentElement.dataset.accent).toBe(accentColor);
-    expect(window.localStorage.length).toBe(1);
+    expect(document.documentElement.style.colorScheme).toBe('light');
+    expect(window.localStorage.length).toBe(0);
     expect(fetchAdminStatsMock).not.toHaveBeenCalled();
   });
 

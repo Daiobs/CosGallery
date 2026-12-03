@@ -1,10 +1,15 @@
 <template>
-  <section class="grid gap-[1px]" :class="columns === 'three' ? 'grid-cols-3' : 'grid-cols-3 md:grid-cols-4'">
-    <RouterLink v-for="item in items" :key="item.id" custom :to="buildItemRoute(item)" v-slot="{ href, navigate }">
+  <section
+    ref="gridElement"
+    class="min-w-0"
+    :class="isJustified ? 'flex flex-wrap items-start gap-[4px]' : ['grid gap-[1px]', columns === 'three' ? 'grid-cols-3' : 'grid-cols-3 md:grid-cols-4']"
+  >
+    <RouterLink v-for="(item, index) in items" :key="item.id" custom :to="buildItemRoute(item)" v-slot="{ href, navigate }">
       <a
         :href="href"
         class="group relative overflow-hidden bg-surface-alt"
-        :class="variant === 'reels' ? 'aspect-[9/14]' : variant === 'works' ? 'aspect-[2/3]' : variant === 'posts' ? 'aspect-[3/4]' : 'aspect-square'"
+        :class="isJustified ? 'shrink-0' : variant === 'reels' ? 'aspect-[9/14]' : variant === 'works' ? 'aspect-[2/3]' : variant === 'posts' ? 'aspect-[3/4]' : 'aspect-square'"
+        :style="isJustified ? tileStyles[index] : undefined"
         @click="handleImageNavigation($event, navigate)"
         :aria-label="navigationMode !== 'post' && !sharedSlug ? t('workGallery.openWork', { title: item.caption || item.carouselTitle || item.filename }) : item.postType === 'carousel' ? t('post.carousel.open', { count: item.itemCount ?? item.mediaItems?.length ?? 0 }) : undefined"
       >
@@ -13,7 +18,8 @@
           :alt="workCardCover(item)?.filename ?? item.filename"
           loading="lazy"
           :retry-while="appStore.isScanning"
-          class="h-full w-full object-cover group-hover:scale-[1.03] group-hover:opacity-90"
+          class="h-full w-full group-hover:opacity-90"
+          :class="isJustified ? 'object-contain' : 'object-cover group-hover:scale-[1.03]'"
           style="transition: transform 0.22s ease, opacity 0.22s ease;"
         />
         <div v-if="item.mediaType === 'video'" class="absolute inset-x-0 top-0 flex items-center justify-between px-2 py-2 text-white pointer-events-none bg-[linear-gradient(180deg,rgba(10,14,24,0.72)_0%,rgba(10,14,24,0)_100%)]">
@@ -44,12 +50,15 @@
 </template>
 
 <script setup lang="ts">
+import { computed, ref, watch } from 'vue';
 import { RouterLink, useRoute } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 
+import { useJustifiedAlbumGridPreference } from '../composables/useJustifiedAlbumGridPreference';
 import { useAppStore } from '../stores/app';
 import type { CanonicalWorkSummary, FeedItem, SharedFeedItem } from '../types/api';
 import { formatCosGalleryWorkLabel } from '../utils/cos-gallery-titles';
+import { justifiedTiles } from '../utils/justified-grid';
 import { formatMediaDuration } from '../utils/media';
 import { canonicalWorkGalleryRoute, workGalleryRoute } from '../utils/work-gallery';
 import ResilientImage from './ResilientImage.vue';
@@ -60,6 +69,7 @@ const props = withDefaults(
     variant?: 'square' | 'posts' | 'works' | 'reels';
     columns?: 'adaptive' | 'three';
     sharedSlug?: string | null;
+    albumGrid?: boolean;
     showWorkLabels?: boolean;
     navigationMode?: 'post' | 'work-gallery' | 'canonical-work-gallery';
     canonicalCreatorId?: number | null;
@@ -68,6 +78,7 @@ const props = withDefaults(
     variant: 'square',
     columns: 'adaptive',
     sharedSlug: null,
+    albumGrid: false,
     showWorkLabels: false,
     navigationMode: 'post',
     canonicalCreatorId: null
@@ -77,6 +88,46 @@ const props = withDefaults(
 const appStore = useAppStore();
 const route = useRoute();
 const { t } = useI18n();
+const { enabled: justifiedEnabled } = useJustifiedAlbumGridPreference();
+const gridElement = ref<HTMLElement | null>(null);
+const gridWidth = ref(0);
+const isJustified = computed(
+  () => props.albumGrid && props.variant === 'posts' && justifiedEnabled.value && gridWidth.value > 0
+);
+const tileStyles = computed(() => {
+  if (!isJustified.value) return [];
+  const target = Math.max(112, Math.min(220, gridWidth.value / 3.5));
+  return justifiedTiles(props.items, gridWidth.value, target, 4)
+    .map((tile) => ({ width: `${tile.width}px`, height: `${tile.height}px` }));
+});
+
+function measureGrid() {
+  gridWidth.value = gridElement.value?.clientWidth ?? 0;
+}
+
+watch(
+  [gridElement, () => props.albumGrid],
+  ([element, albumGrid], _previous, onCleanup) => {
+    if (!albumGrid || !element) {
+      gridWidth.value = 0;
+      return;
+    }
+
+    measureGrid();
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(measureGrid);
+      observer.observe(element);
+    }
+    window.addEventListener('resize', measureGrid);
+
+    onCleanup(() => {
+      observer?.disconnect();
+      window.removeEventListener('resize', measureGrid);
+    });
+  },
+  { immediate: true, flush: 'post' }
+);
 
 function workCardCover(item: CanonicalWorkSummary | FeedItem | SharedFeedItem) {
   if (props.variant !== 'works' || props.sharedSlug || !('representation' in item) || item.representation !== 'summary') return undefined;

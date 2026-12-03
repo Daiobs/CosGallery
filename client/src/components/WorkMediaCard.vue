@@ -1,5 +1,10 @@
 <template>
-  <article class="work-media-card" :data-media-id="item.imageId" :data-position="item.position">
+  <article
+    class="work-media-card"
+    :class="{ 'work-media-card--justified': justified }"
+    :data-media-id="item.imageId"
+    :data-position="item.position"
+  >
     <RouterLink
       :to="workMediaRoute(postId, item.imageId, creatorId ?? undefined, creatorId ? backgroundPath : undefined)"
       custom
@@ -53,6 +58,7 @@ const props = defineProps<{
   postId: number;
   backgroundPath: string;
   creatorId?: number | null;
+  justified?: boolean;
 }>();
 const { t } = useI18n();
 const appStore = useAppStore();
@@ -121,4 +127,7 @@ onBeforeUnmount(() => { errorGeneration += 1; });
 .work-media-card__video { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: white; filter: drop-shadow(0 1px 3px rgb(0 0 0 / 70%)); }
 .work-media-card__duration { position: absolute; right: 0.5rem; bottom: 0.5rem; padding: 0.2rem 0.45rem; border-radius: 0.35rem; background: rgb(0 0 0 / 65%); font-size: 0.75rem; }
 .work-media-card__retry { position: absolute; bottom: 0.5rem; left: 0.5rem; z-index: 1; border: 1px solid var(--border); border-radius: 0.4rem; padding: 0.25rem 0.5rem; background: var(--surface); color: var(--text); font-size: 0.75rem; cursor: pointer; }
+.work-media-card--justified { flex-shrink: 0; }
+.work-media-card--justified .work-media-card__link { aspect-ratio: auto; width: 100%; height: 100%; }
+.work-media-card--justified .work-media-card__image { object-fit: contain; }
 </style>

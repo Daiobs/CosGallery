@@ -5,6 +5,7 @@ import { AUTH_REQUIRED_EVENT } from './api/http';
 import { i18n } from './locales';
 import { canAccessRoute, router } from './router';
 import { useAppStore } from './stores/app';
+import { useAppearanceStore } from './stores/appearance';
 import { useAuthStore } from './stores/auth';
 import { pinia } from './stores/pinia';
 import './styles/base.css';
@@ -54,7 +55,24 @@ async function bootstrap() {
   const authStore = useAuthStore(pinia);
 
   appStore.initializeLocale();
-  appStore.initializeTheme();
+  const appearanceStore = useAppearanceStore(pinia);
+  appearanceStore.initialize();
+  void appearanceStore.load();
+  const systemAppearance = window.matchMedia?.('(prefers-color-scheme: dark)');
+  systemAppearance?.addEventListener?.('change', () => appearanceStore.render());
+  window.addEventListener('focus', () => {
+    void appearanceStore.load();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      void appearanceStore.load();
+    }
+  });
+  window.setInterval(() => {
+    if (!document.hidden) {
+      void appearanceStore.load();
+    }
+  }, 15000);
 
   if (typeof appStore.initializeVideoMuted === 'function') {
     appStore.initializeVideoMuted();
