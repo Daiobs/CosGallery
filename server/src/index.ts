@@ -79,7 +79,14 @@ function startCatalogUpdates(): void {
 
 async function bootstrap(): Promise<void> {
   armRecentValidationStampHandoff();
-  await permanentDeletionService.recoverPendingDeletions();
+  try {
+    await permanentDeletionService.recoverPendingDeletions();
+  } catch (error) {
+    // Recovery is best-effort. A broken deletion journal must never make the
+    // entire gallery unavailable; the pending operation remains quarantined
+    // and is exposed through admin stats and diagnostics.
+    log.error("Permanent deletion recovery failed; server startup will continue", error);
+  }
   const app = createApp();
   const server = createServer(app);
   const portVariableName = appConfig.nodeEnv === "production" ? "SERVER_PORT" : "DEV_SERVER_PORT";

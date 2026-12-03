@@ -1,7 +1,7 @@
 <template>
   <div
-    class="relative h-full w-full overflow-hidden bg-surface-alt outline-none select-none"
-    :style="{ aspectRatio, touchAction: 'pan-y pinch-zoom' }"
+    class="relative h-full w-full min-h-0 min-w-0 overflow-hidden bg-surface-alt outline-none select-none"
+    :style="{ aspectRatio: fitContainer ? 'auto' : aspectRatio, touchAction: 'pan-y pinch-zoom' }"
     role="group"
     aria-roledescription="carousel"
     :aria-label="t('post.carousel.label', { count: effectiveCount })"
@@ -125,6 +125,7 @@ const props = withDefaults(
     muted?: boolean;
     autoplay?: boolean;
     nativeVideoPlayback?: boolean;
+    fitContainer?: boolean;
   }>(),
   {
     totalCount: undefined,
@@ -136,7 +137,8 @@ const props = withDefaults(
     loading: 'lazy',
     muted: true,
     autoplay: false,
-    nativeVideoPlayback: false
+    nativeVideoPlayback: false,
+    fitContainer: false
   }
 );
 

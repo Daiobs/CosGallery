@@ -118,4 +118,24 @@ describe('persistent derivative source and recipe provenance', () => {
     await Promise.all([readerFailure, writing]);
     expect(await fs.readFile(output, 'utf8')).toBe('new result');
   });
+
+  it('rejects 0-byte outputs as cache hits and refuses to overwrite valid outputs with empty files', async () => {
+    await versions.writeVersionedDerivative(source, output, 'thumbnail', 'image', false, write);
+    const currentVersion = await version();
+    expect(await versions.hasCurrentDerivative(output, currentVersion)).toBe(true);
+
+    // Refuses publishing an empty temp file while preserving the prior valid derivative.
+    await expect(versions.writeVersionedDerivative(source, output, 'thumbnail', 'image', true, async (temporary) => {
+      await fs.writeFile(temporary, '');
+    })).rejects.toThrow(/empty/i);
+    expect(await fs.readFile(output, 'utf8')).toBe('derivative fixture');
+    expect((await fs.readdir(root)).some((name) => name.includes('.tmp'))).toBe(false);
+
+    // Truncating the cached output to 0 bytes invalidates the cache hit and triggers regeneration.
+    await fs.writeFile(output, '');
+    expect(await versions.hasCurrentDerivative(output, currentVersion)).toBe(false);
+    await expect(versions.stampDerivative(output, currentVersion)).rejects.toThrow(/empty/i);
+    expect(await versions.writeVersionedDerivative(source, output, 'thumbnail', 'image', false, write)).toBe(true);
+    expect(await fs.readFile(output, 'utf8')).toBe('derivative fixture');
+  });
 });

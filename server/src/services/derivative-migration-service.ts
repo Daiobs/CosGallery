@@ -31,6 +31,7 @@ import {
   stripDerivativeStampTemporarySuffix
 } from '../utils/derivative-spec.js';
 import { readDerivativeStampFile, type DerivativeKind } from '../utils/derivative-version.js';
+import { isNonemptyDerivative } from '../utils/derivative-cache.js';
 import {
   getReelRemuxLocation,
   getReelRemuxRootDir,
@@ -831,8 +832,8 @@ class DerivativeMigrationService {
       callbacks.onPreviewMoved?.();
     }
 
-    const nextThumbnailExists = await fileExists(safeJoin(appConfig.thumbnailsDir, nextThumbnailPath));
-    const nextPreviewExists = await fileExists(safeJoin(appConfig.previewsDir, nextPreviewPath));
+    const nextThumbnailExists = await isNonemptyDerivative(safeJoin(appConfig.thumbnailsDir, nextThumbnailPath));
+    const nextPreviewExists = await isNonemptyDerivative(safeJoin(appConfig.previewsDir, nextPreviewPath));
     const resolvedThumbnailPath = nextThumbnailExists ? nextThumbnailPath : row.thumbnail_path;
     const resolvedPreviewPath = nextPreviewExists ? nextPreviewPath : row.preview_path;
 
@@ -991,8 +992,8 @@ class DerivativeMigrationService {
     }
 
     const sourceExists = sourcePath ? await fileExists(sourcePath) : false;
-    const thumbnailExistsBeforeGenerate = await fileExists(thumbnailAbsolutePath);
-    const previewExistsBeforeGenerate = await fileExists(previewAbsolutePath);
+    const thumbnailExistsBeforeGenerate = await isNonemptyDerivative(thumbnailAbsolutePath);
+    const previewExistsBeforeGenerate = await isNonemptyDerivative(previewAbsolutePath);
 
     if ((!thumbnailExistsBeforeGenerate || !previewExistsBeforeGenerate) && sourcePath && sourceExists) {
       try {
@@ -1014,8 +1015,8 @@ class DerivativeMigrationService {
       }
     }
 
-    const thumbnailExists = await fileExists(thumbnailAbsolutePath);
-    const previewExists = await fileExists(previewAbsolutePath);
+    const thumbnailExists = await isNonemptyDerivative(thumbnailAbsolutePath);
+    const previewExists = await isNonemptyDerivative(previewAbsolutePath);
     const resolvedThumbnailPath = thumbnailExists ? targetThumbnailPath : row.thumbnail_path;
     const resolvedPreviewPath = previewExists ? targetPreviewPath : row.preview_path;
 
@@ -1024,11 +1025,11 @@ class DerivativeMigrationService {
     }
 
     let missingFiles = 0;
-    if (!(await fileExists(safeJoin(appConfig.thumbnailsDir, resolvedThumbnailPath)))) {
+    if (!(await isNonemptyDerivative(safeJoin(appConfig.thumbnailsDir, resolvedThumbnailPath)))) {
       missingFiles += 1;
     }
 
-    if (!(await fileExists(safeJoin(appConfig.previewsDir, resolvedPreviewPath)))) {
+    if (!(await isNonemptyDerivative(safeJoin(appConfig.previewsDir, resolvedPreviewPath)))) {
       missingFiles += 1;
     }
 
@@ -1089,8 +1090,11 @@ class DerivativeMigrationService {
         return 0;
       }
 
-      // Target asset already exists: never clobber an existing target stamp.
-      if (dstAssetEntry !== null) {
+      const dstHasNonemptyAsset = dstAssetEntry !== null && dstAssetEntry.size > 0;
+      const srcHasNonemptyAsset = srcAssetEntry !== null && srcAssetEntry.size > 0;
+
+      // Target asset already exists and is non-empty: never clobber an existing target stamp.
+      if (dstHasNonemptyAsset) {
         let removedOrMovedSource = false;
 
         if (srcAssetEntry !== null) {
@@ -1154,8 +1158,8 @@ class DerivativeMigrationService {
         return 0;
       }
 
-      // Neither destination asset nor source asset exists (e.g. sidecar-only): never migrate stray sidecar.
-      if (srcAssetEntry === null) {
+      // Source asset is missing or 0 bytes: never promote an empty file or stray sidecar.
+      if (!srcHasNonemptyAsset) {
         if (srcStampEntry !== null) {
           const outcome = await removeFileIfPresent(currentStampPath, {
             tolerateBusy: true,
@@ -1167,6 +1171,23 @@ class DerivativeMigrationService {
         }
 
         return 0;
+      }
+
+      // Empty (0-byte) destination placeholder: discard it so a valid non-empty source can replace it.
+      if (dstAssetEntry !== null && dstAssetEntry.size === 0) {
+        const emptyDstOutcome = await removeFileIfPresent(nextAbsolutePath, {
+          tolerateBusy: true,
+          onBusy: (error) => logDerivativeBusyWarning('migrate-cleanup-empty-destination', nextAbsolutePath, error)
+        });
+        if (emptyDstOutcome === 'busy') {
+          return 0;
+        }
+        if (dstStampEntry !== null) {
+          await removeFileIfPresent(nextStampPath, {
+            tolerateBusy: true,
+            onBusy: (error) => logDerivativeBusyWarning('migrate-cleanup-empty-destination-stamp', nextStampPath, error)
+          });
+        }
       }
 
       // Verify source stamp against source asset BEFORE moving asset.
@@ -1223,7 +1244,7 @@ class DerivativeMigrationService {
   }
 
   private async promoteDerivativeCandidate(rootDir: string, targetPath: string, candidates: string[]): Promise<number> {
-    if (await fileExists(safeJoin(rootDir, targetPath))) {
+    if (await isNonemptyDerivative(safeJoin(rootDir, targetPath))) {
       return 0;
     }
 
@@ -1233,7 +1254,7 @@ class DerivativeMigrationService {
       }
 
       const movedFiles = await this.migrateDerivativeFile(rootDir, candidatePath, targetPath);
-      if (movedFiles > 0 || await fileExists(safeJoin(rootDir, targetPath))) {
+      if (movedFiles > 0 || await isNonemptyDerivative(safeJoin(rootDir, targetPath))) {
         return movedFiles;
       }
     }

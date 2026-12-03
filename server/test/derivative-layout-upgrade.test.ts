@@ -657,6 +657,62 @@ describe.sequential('derivative layout upgrade', () => {
     await expect(fs.stat(path.join(appConfig.previewsDir, legacyPreviewPath))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  it('replaces 0-byte cached outputs with valid legacy derivatives and ignores 0-byte legacy sources', async () => {
+    const folder = folderRepository.upsert({
+      slug: 'empty-repair',
+      name: 'empty-repair',
+      folderPath: 'empty-repair'
+    });
+    const relativePath = 'empty-repair/photo.jpg';
+    const absolutePath = path.join(appConfig.galleryRoot, relativePath);
+    const assetKey = 'deadbeefcafebabe1234567890abcdef';
+    const legacyThumbnailPath = getThumbnailRelativePath(relativePath);
+    const legacyPreviewPath = getPreviewRelativePath(relativePath, 'image');
+    const targetThumbnailPath = getThumbnailPathForAssetKey(assetKey);
+    const targetPreviewPath = getPreviewPathForAssetKey(assetKey, 'image');
+
+    await Promise.all([
+      fs.mkdir(path.dirname(absolutePath), { recursive: true }),
+      fs.mkdir(path.dirname(path.join(appConfig.thumbnailsDir, legacyThumbnailPath)), { recursive: true }),
+      fs.mkdir(path.dirname(path.join(appConfig.previewsDir, legacyPreviewPath)), { recursive: true }),
+      fs.mkdir(path.dirname(path.join(appConfig.thumbnailsDir, targetThumbnailPath)), { recursive: true }),
+      fs.mkdir(path.dirname(path.join(appConfig.previewsDir, targetPreviewPath)), { recursive: true })
+    ]);
+    await fs.writeFile(absolutePath, 'source:empty-repair/photo.jpg');
+    await fs.writeFile(path.join(appConfig.thumbnailsDir, legacyThumbnailPath), 'valid-legacy-thumb');
+    await fs.writeFile(path.join(appConfig.previewsDir, legacyPreviewPath), '');
+    await fs.writeFile(path.join(appConfig.thumbnailsDir, targetThumbnailPath), '');
+    await fs.writeFile(path.join(appConfig.previewsDir, targetPreviewPath), 'valid-existing-preview');
+
+    imageRepository.upsert({
+      folderId: folder.id,
+      filename: 'photo.jpg',
+      extension: '.jpg',
+      relativePath,
+      absolutePath,
+      fileSize: Buffer.byteLength('source:empty-repair/photo.jpg'),
+      width: 1200,
+      height: 800,
+      mediaType: 'image',
+      mimeType: getMimeTypeFromExtension('.jpg'),
+      durationMs: null,
+      fingerprint: 'empty-repair-row',
+      mtimeMs: Date.parse('2026-03-06T10:00:00.000Z'),
+      firstSeenAt: '2026-03-06T10:00:00.000Z',
+      sortTimestamp: Date.parse('2026-03-06T10:00:00.000Z'),
+      takenAt: Date.parse('2026-03-06T10:00:00.000Z'),
+      takenAtSource: 'mtime',
+      exifJson: '{}',
+      thumbnailPath: legacyThumbnailPath,
+      previewPath: legacyPreviewPath,
+      assetKey
+    });
+
+    await derivativeMigrationService.ensureMigrated();
+    await expect(fs.readFile(path.join(appConfig.thumbnailsDir, targetThumbnailPath), 'utf8')).resolves.toBe('valid-legacy-thumb');
+    await expect(fs.readFile(path.join(appConfig.previewsDir, targetPreviewPath), 'utf8')).resolves.toBe('valid-existing-preview');
+  });
+
   it('preserves the same row, likes, and derivative paths when a file is moved to a new folder path', async () => {
     const initialRelativePath = 'phones/set-a/photo.jpg';
     const movedRelativePath = 'phones/photo.jpg';

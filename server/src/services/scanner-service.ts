@@ -137,7 +137,7 @@ import {
 } from '../utils/scan-utils.js';
 import { resolveUniqueSlug, slugifyFolderPath } from '../utils/slug.js';
 import { diagnosedMediaContentError, MediaContentError } from '../utils/media-content-error.js';
-import type { FolderRecord, FolderRole, FolderScanStateRecord, ImageRecord, ScanRunRecord } from '../types/models.js';
+import type { FolderRecord, FolderRole, FolderScanStateRecord, ImageRecord, PostRecord, ScanRunRecord } from '../types/models.js';
 
 export interface ScopedAdmissionIssue {
   kind: 'review';
@@ -307,6 +307,38 @@ interface ReservedCarouselScanResult {
   verifiedWorkRelativePaths?: string[];
 }
 
+interface PendingCarouselPost {
+  folderId: number;
+  sourcePath: string;
+  images: Array<Pick<ImageRecord, 'id' | 'place_id' | 'taken_at' | 'taken_at_source' | 'sort_timestamp'>>;
+}
+
+interface CarouselDiscoveryScope {
+  folderId: number;
+  rootPath: string;
+  activePaths: string[];
+  hadErrors: boolean;
+}
+
+interface CarouselDiscovery {
+  posts: PendingCarouselPost[];
+  scopes: CarouselDiscoveryScope[];
+}
+
+class SourcePathAccessError extends Error {
+  constructor(targetPath: string, cause: unknown) {
+    super(`Cannot inspect indexed source ${targetPath}: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+    this.name = 'SourcePathAccessError';
+  }
+}
+
+class CarouselReconciliationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CarouselReconciliationError';
+  }
+}
+
 interface IndexedFileReference {
   absolutePath: string;
   relativePath: string;
@@ -341,6 +373,7 @@ interface ImageProcessingContext {
   moveReconciliationEnabled: boolean;
   claimedMoveImageIds: Set<number>;
   rebuildDerivativeReuseIndex?: RebuildDerivativeReuseIndex;
+  carouselSourceIndex?: Map<string, ReturnType<typeof postRepository.listCarouselSourceImages>>;
   admissionContentReview?: boolean;
   deferredAbsences?: DeferredAbsencePlan;
 }
@@ -1200,7 +1233,11 @@ class ScannerService {
       const runWithMaintenanceLock = () => maintenanceOperationLock.runExclusive(async () => {
         return runWithAdmissionBarrier(databaseManager.connection, async () => {
         const { permanentDeletionService } = await import('./permanent-deletion-service.js');
-        await permanentDeletionService.recoverPendingDeletionsWhileLocked();
+        try {
+          await permanentDeletionService.recoverPendingDeletionsWhileLocked();
+        } catch (error) {
+          log.error('Permanent deletion recovery failed; scan will continue', error);
+        }
         return job();
         });
       });
@@ -2356,6 +2393,7 @@ class ScannerService {
     warnings: ScanErrorCollector,
     options: FullScanOptions,
     context: ImageProcessingContext,
+    discovery: CarouselDiscovery,
     excludedFolderRules: string[]
   ): Promise<ReservedCarouselScanResult> {
     const ownerEntries = await fs
@@ -2388,6 +2426,17 @@ class ScannerService {
     });
 
     if (!carouselsDirectory) {
+      const existingOwner = existingFolders.find((folder) => (
+        folder.role === 'normal' && normalizePath(folder.folder_path) === normalizePath(sourceFolder.relativePath)
+      ));
+      if (existingOwner) {
+        discovery.scopes.push({
+          folderId: existingOwner.id,
+          rootPath: normalizePath(`${sourceFolder.relativePath}/carousels`),
+          activePaths: [],
+          hadErrors: false
+        });
+      }
       return { ownerFolder: null, results: [] };
     }
 
@@ -2397,7 +2446,7 @@ class ScannerService {
       .readdir(carouselsAbsolutePath, { withFileTypes: true })
       .catch((error: unknown) => {
         const filesystemError = error as NodeJS.ErrnoException;
-        if (filesystemError.code === 'ENOENT') {
+        if (filesystemError.code === 'ENOENT' || filesystemError.code === 'ENOTDIR') {
           return null;
         }
 
@@ -2405,6 +2454,17 @@ class ScannerService {
       });
 
     if (!carouselsEntries) {
+      const existingOwner = existingFolders.find((folder) => (
+        folder.role === 'normal' && normalizePath(folder.folder_path) === normalizePath(sourceFolder.relativePath)
+      ));
+      if (existingOwner) {
+        discovery.scopes.push({
+          folderId: existingOwner.id,
+          rootPath: carouselsRelativePath,
+          activePaths: [],
+          hadErrors: false
+        });
+      }
       return { ownerFolder: null, results: [] };
     }
 
@@ -2436,10 +2496,6 @@ class ScannerService {
     carouselPostFolders.sort((a, b) => compareNaturalFilename(a.name, b.name));
 
     const activeCarouselPostPaths: string[] = [];
-    const pendingCarouselPostUpserts: Array<{
-      postRelativePath: string;
-      discoveredFiles: IndexedFileCandidate[];
-    }> = [];
     let carouselHadErrors = false;
     let ownerFolder = existingFolders.find((folder) => (
       folder.role === 'normal' && normalizePath(folder.folder_path) === normalizePath(sourceFolder.relativePath)
@@ -2451,20 +2507,14 @@ class ScannerService {
 
       const postDirEntries = await fs
         .readdir(postAbsolutePath, { withFileTypes: true })
-        .catch(async (error: unknown) => {
+        .catch((error: unknown) => {
           const filesystemError = error as NodeJS.ErrnoException;
-          if (filesystemError.code === 'ENOENT') {
+          if (filesystemError.code === 'ENOENT' || filesystemError.code === 'ENOTDIR') {
             return null;
           }
-          carouselHadErrors = true;
-          const message = error instanceof Error ? error.message : String(error);
-          const detail = formatScanError(postRelativePath, message, { sourcePath: postAbsolutePath });
-          await errors.add(detail, error);
-          log.error(joinLogParts(['Failed to read carousel post directory', formatStep('folder', postRelativePath), message]));
-          if (appConfig.scanMediaErrorMode === 'fail') {
-            throw new Error(detail, { cause: error });
-          }
-          return null;
+          // Permission and I/O failures must abort discovery rather than treating
+          // an unreadable carousel directory as absent or retiring its post.
+          throw error;
         });
 
       if (!postDirEntries) continue;
@@ -2527,6 +2577,7 @@ class ScannerService {
       });
 
       const statResult = await this.statIndexedFiles(directFiles, errors);
+      await this.validateCarouselDestination(postRelativePath, statResult.discoveredFiles, context);
       const result = await this.scanIndexedFolderFiles({
         folderPath: postRelativePath,
         scannedFileCount: directFiles.length,
@@ -2545,10 +2596,27 @@ class ScannerService {
         folderHadErrors: statResult.folderHadErrors
       });
 
-      pendingCarouselPostUpserts.push({
-        postRelativePath,
-        discoveredFiles: statResult.discoveredFiles
-      });
+      const indexedImageRecords: ImageRecord[] = [];
+      for (const fileCandidate of statResult.discoveredFiles) {
+        const normalizedRelPath = normalizePath(fileCandidate.relativePath);
+        const imgRecord = imageRepository.getByRelativePath(normalizedRelPath);
+        if (imgRecord) indexedImageRecords.push(imgRecord);
+      }
+      indexedImageRecords.sort((a, b) => compareNaturalFilename(a.filename, b.filename));
+
+      if (indexedImageRecords.length > 0) {
+        discovery.posts.push({
+          folderId: ownerFolder.id,
+          sourcePath: postRelativePath,
+          images: indexedImageRecords.map(({ id, place_id, taken_at, taken_at_source, sort_timestamp }) => ({
+            id,
+            place_id,
+            taken_at,
+            taken_at_source,
+            sort_timestamp
+          }))
+        });
+      }
 
       if (statResult.folderHadErrors || result.folderHadErrors) {
         carouselHadErrors = true;
@@ -2557,78 +2625,187 @@ class ScannerService {
       carouselResults.push(result);
     }
 
-    const shouldSoftDeleteMissingCarousels = Boolean(
-      ownerFolder && !carouselHadErrors && !context.deferredAbsences
-    );
-    if (ownerFolder && (pendingCarouselPostUpserts.length > 0 || shouldSoftDeleteMissingCarousels)) {
-      const totalCarouselChunks = Math.max(
-        1,
-        Math.ceil(pendingCarouselPostUpserts.length / SCAN_COMMIT_CHUNK_SIZE)
+    if (ownerFolder) {
+      discovery.scopes.push({
+        folderId: ownerFolder.id,
+        rootPath: carouselsRelativePath,
+        activePaths: activeCarouselPostPaths,
+        hadErrors: carouselHadErrors
+      });
+    }
+
+    return { ownerFolder, results: carouselResults };
+  }
+
+  private async validateCarouselDestination(
+    sourcePath: string,
+    files: IndexedFileCandidate[],
+    context: ImageProcessingContext
+  ): Promise<void> {
+    const index = context.carouselSourceIndex;
+    if (!index) return;
+    const destinationPost = postRepository.findBySourcePath(sourcePath);
+    if (!destinationPost) return;
+
+    const currentPaths = new Set(files.map((file) => file.relativePath));
+    const indexedItems = postRepository.listImageRecords(destinationPost.id);
+    const membershipChanged =
+      indexedItems.length !== files.length ||
+      indexedItems.some((image) => !currentPaths.has(image.relative_path));
+    const mediaChanged = files.some((file) => {
+      const existingByPath = imageRepository.getByRelativePath(file.relativePath);
+      return (
+        existingByPath?.checksum_or_fingerprint !==
+        createFingerprint(file.relativePath, file.stats.size, file.stats.mtimeMs)
       );
-      for (let chunkIndex = 0; chunkIndex < totalCarouselChunks; chunkIndex += 1) {
-        const chunkStart = chunkIndex * SCAN_COMMIT_CHUNK_SIZE;
-        const chunkEntries = pendingCarouselPostUpserts.slice(chunkStart, chunkStart + SCAN_COMMIT_CHUNK_SIZE);
-        const isLastChunk = chunkIndex === totalCarouselChunks - 1;
+    });
+    // Without a change, deleting a duplicate elsewhere is indistinguishable from a rename.
+    if (!membershipChanged && !mediaChanged) return;
+
+    for (const file of files) {
+      const signature = createReusableDerivativeSignature(
+        file.stats.size,
+        file.stats.mtimeMs,
+        path.extname(file.relativePath)
+      );
+      for (const candidate of index.get(signature) ?? []) {
+        if (candidate.postId === destinationPost.id) continue;
+        if (await this.pathExists(resolveOriginalPath(candidate.relativePath))) continue;
+        throw new CarouselReconciliationError(
+          `Cannot safely reconcile ${sourcePath}: incoming slides match a different indexed post (${candidate.sourcePath}). ` +
+          'Move the renamed carousel to a directory name that has not been indexed and scan again.'
+        );
+      }
+    }
+  }
+
+  private async reconcileCarouselPosts(
+    discovery: CarouselDiscovery,
+    deferredAbsences?: DeferredAbsencePlan
+  ): Promise<void> {
+    if (discovery.posts.length === 0 && discovery.scopes.length === 0) {
+      return;
+    }
+
+    const ownersByImage = new Map<number, number>();
+    const destinationsByPost = new Map<number, Set<string>>();
+    const sourceExists = new Map<number, boolean>();
+
+    // Discover every destination before any carousel can replace its memberships.
+    // Otherwise the first directory visited could claim a split post's history.
+    for (const pending of discovery.posts) {
+      for (const image of pending.images) {
+        const owner = postRepository.findByImageId(image.id);
+        if (!owner) continue;
+        ownersByImage.set(image.id, owner.id);
+        const destinations = destinationsByPost.get(owner.id) ?? new Set<string>();
+        destinations.add(pending.sourcePath);
+        destinationsByPost.set(owner.id, destinations);
+        if (
+          owner.source_path !== pending.sourcePath &&
+          findReservedCarouselsOwnerPath(owner.source_path) !== null &&
+          !sourceExists.has(owner.id)
+        ) {
+          // Access failures must abort validation; only confirmed absence permits a rename.
+          sourceExists.set(owner.id, await this.pathExists(resolveOriginalPath(owner.source_path)));
+        }
+      }
+    }
+
+    for (const [postId, destinations] of destinationsByPost) {
+      if (destinations.size > 1) {
+        throw new CarouselReconciliationError(
+          `Cannot safely reconcile post ${postId}: its indexed slides have multiple carousel destinations ` +
+          `(${[...destinations].sort().join(', ')}). Keep its surviving slides together in one carousel directory and scan again.`
+        );
+      }
+    }
+
+    const plans: Array<{ pending: PendingCarouselPost; existingPost: PostRecord | undefined }> = [];
+    for (const pending of discovery.posts) {
+      const imageIds = pending.images.map((image) => image.id);
+      const destinationPost = postRepository.findBySourcePath(pending.sourcePath);
+      let existingPost = postRepository.findByExactImageIds(imageIds) ?? destinationPost;
+      if (!existingPost) {
+        const previousPost = postRepository.findByUnambiguousImageMembership(imageIds);
+        if (previousPost && sourceExists.get(previousPost.id) === false) {
+          existingPost = previousPost;
+        }
+      }
+      if (destinationPost && existingPost && destinationPost.id !== existingPost.id) {
+        throw new CarouselReconciliationError(
+          `Cannot safely reconcile ${pending.sourcePath}: the destination already belongs to a different indexed post. ` +
+          'Move the renamed carousel to a directory name that has not been indexed and scan again.'
+        );
+      }
+      if (
+        imageIds.some((imageId) => {
+          const ownerId = ownersByImage.get(imageId);
+          return ownerId !== undefined && ownerId !== existingPost?.id;
+        })
+      ) {
+        throw new CarouselReconciliationError(
+          `Cannot safely reconcile ${pending.sourcePath}: its slides already belong to a different indexed post. ` +
+          'Keep existing posts separate and use a directory name that has not been indexed for a renamed carousel.'
+        );
+      }
+      plans.push({ pending, existingPost });
+    }
+
+    if (plans.length > 0) {
+      const totalChunks = Math.ceil(plans.length / SCAN_COMMIT_CHUNK_SIZE);
+      for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+        const chunkPlans = plans.slice(
+          chunkIndex * SCAN_COMMIT_CHUNK_SIZE,
+          (chunkIndex + 1) * SCAN_COMMIT_CHUNK_SIZE
+        );
         runInWriteTransaction(databaseManager.connection, 'commit_reserved_carousels', () => {
-          for (const entry of chunkEntries) {
-            const indexedImageRecords: ImageRecord[] = [];
-            for (const fileCandidate of entry.discoveredFiles) {
-              const normalizedRelPath = normalizePath(fileCandidate.relativePath);
-              const imgRecord = imageRepository.getByRelativePath(normalizedRelPath);
-              if (imgRecord) indexedImageRecords.push(imgRecord);
-            }
-            indexedImageRecords.sort((a, b) => compareNaturalFilename(a.filename, b.filename));
-
-            if (indexedImageRecords.length > 0) {
-              const imageIds = indexedImageRecords.map((img) => img.id);
-              const existingPost =
-                postRepository.findByExactImageIds(imageIds) ?? postRepository.findBySourcePath(entry.postRelativePath);
-              const firstItem = indexedImageRecords[0];
-              const newestItemTimestamp = Math.max(...indexedImageRecords.map((image) => image.sort_timestamp));
-              const sortTimestamp = existingPost?.sort_timestamp ?? newestItemTimestamp;
-              const takenAt = firstItem.taken_at ?? null;
-
-              const itemsPayload = indexedImageRecords.map((img, idx) => ({
-                imageId: img.id,
-                position: idx + 1
-              }));
-              postRepository.upsertPostWithItems({
+          for (const { pending, existingPost } of chunkPlans) {
+            const firstItem = pending.images[0]!;
+            postRepository.upsertPostWithItems(
+              {
                 existingPostId: existingPost?.id,
-                id: !existingPost && indexedImageRecords.length === 1 ? firstItem.id : undefined,
-                folderId: ownerFolder.id,
+                id: !existingPost && pending.images.length === 1 ? firstItem.id : undefined,
+                folderId: pending.folderId,
                 placeId: firstItem.place_id,
-                postType: indexedImageRecords.length > 1 ? 'carousel' : 'single',
-                sourcePath: entry.postRelativePath,
+                postType: pending.images.length > 1 ? 'carousel' : 'single',
+                sourcePath: pending.sourcePath,
                 caption: existingPost?.caption ?? null,
-                takenAt,
+                takenAt: firstItem.taken_at ?? null,
                 takenAtSource: firstItem.taken_at_source,
-                sortTimestamp,
+                sortTimestamp:
+                  existingPost?.sort_timestamp ??
+                  Math.max(...pending.images.map((image) => image.sort_timestamp)),
                 isDeleted: 0,
                 isTrashed: 0
-              }, itemsPayload);
-            }
-          }
-
-          if (isLastChunk && shouldSoftDeleteMissingCarousels) {
-            postRepository.softDeleteMissingReservedCarousels(
-              ownerFolder.id,
-              carouselsRelativePath,
-              activeCarouselPostPaths
+              },
+              pending.images.map((image, index) => ({ imageId: image.id, position: index + 1 }))
             );
           }
         });
       }
     }
 
-    if (ownerFolder && !carouselHadErrors && context.deferredAbsences) {
-      context.deferredAbsences.reservedCarouselAbsences.push({
-        ownerFolderId: ownerFolder.id,
-        carouselsRootPath: carouselsRelativePath,
-        activeCarouselPostPaths
-      });
+    // Feed all carousel absence scopes through DeferredAbsencePlan so Wave 1
+    // R1-R6 scan safety gates govern every soft-delete commit.
+    for (const scope of discovery.scopes) {
+      if (scope.hadErrors) continue;
+      if (deferredAbsences) {
+        deferredAbsences.reservedCarouselAbsences.push({
+          ownerFolderId: scope.folderId,
+          carouselsRootPath: scope.rootPath,
+          activeCarouselPostPaths: scope.activePaths
+        });
+      } else {
+        runInWriteTransaction(databaseManager.connection, 'soft_delete_missing_carousels', () => {
+          postRepository.softDeleteMissingReservedCarousels(
+            scope.folderId,
+            scope.rootPath,
+            scope.activePaths
+          );
+        });
+      }
     }
-
-    return { ownerFolder, results: carouselResults };
   }
 
   private async scanIndexedFolderFiles({
@@ -2774,7 +2951,7 @@ class ScannerService {
       await errors.add(detail, error);
       log.error(joinLogParts(['Failed to index media', formatStep('file', file.relativePath), message]));
 
-      if (appConfig.scanMediaErrorMode === 'fail') {
+      if (appConfig.scanMediaErrorMode === 'fail' || error instanceof SourcePathAccessError) {
         if (context.admissionContentReview && error instanceof MediaContentError) throw error;
         throw new Error(detail, { cause: error });
       }
@@ -2807,9 +2984,13 @@ class ScannerService {
           await prepareFileAt(slotIndex, chunkFiles[slotIndex]!);
         }
       } else {
-        await Promise.all(
+        const results = await Promise.allSettled(
           chunkFiles.map((file, slotIndex) => discoveryLimit(() => prepareFileAt(slotIndex, file)))
         );
+        const failure = results.find((result) => result.status === 'rejected');
+        if (failure?.status === 'rejected') {
+          throw failure.reason;
+        }
       }
 
       const noopOps: Array<Extract<PreparedImageWrite, { kind: 'noop' }>> = [];
@@ -3453,6 +3634,17 @@ class ScannerService {
         !galleryRootChanged && migrationSummary.complete && migrationComplete;
 
       const existingFolders = folderRepository.getAll();
+      if (!appConfig.cosGalleryMode && !treatCarouselsAsFolders && !galleryRootChanged) {
+        const index: NonNullable<ImageProcessingContext['carouselSourceIndex']> = new Map();
+        // Keep original identities even if another folder is processed before the destination.
+        for (const image of postRepository.listCarouselSourceImages()) {
+          const signature = createReusableDerivativeSignature(image.fileSize, image.mtimeMs, image.extension);
+          const candidates = index.get(signature) ?? [];
+          candidates.push(image);
+          index.set(signature, candidates);
+        }
+        imageProcessingContext.carouselSourceIndex = index;
+      }
       if (!workScoped && treatCarouselsAsFolders) {
         deferredAbsences.softDeleteReservedCarouselsForLegacyMode = true;
       }
@@ -3572,6 +3764,7 @@ class ScannerService {
           this.logProgress('folder');
         }
       } else {
+        const carouselDiscovery: CarouselDiscovery = { posts: [], scopes: [] };
         await this.walkMediaSourceFolders(appConfig.galleryRoot, async (sourceFolder) => {
           discoveredSourceFolders += 1;
           const result = await this.scanSourceFolder(
@@ -3618,6 +3811,7 @@ class ScannerService {
               warnings,
               options,
               imageProcessingContext,
+              carouselDiscovery,
               excludedFolderRules
             );
             const ownerFolder = carouselScan.ownerFolder ?? result.folder;
@@ -3637,6 +3831,8 @@ class ScannerService {
           this.setProgress({ processedFolders: this.progress.processedFolders + 1 });
           this.logProgress('folder');
         }, null, treatStoriesAsFolders, treatCarouselsAsFolders, excludedFolderRules);
+
+        await this.reconcileCarouselPosts(carouselDiscovery, deferredAbsences);
       }
 
       if (!scopedCreatorNames) {
@@ -3749,6 +3945,7 @@ class ScannerService {
         !(error instanceof MediaContentError)
         && !(error instanceof MediaContentReviewStop)
         && !(error instanceof CreatorWorkPostTopologyError)
+        && !(error instanceof CarouselReconciliationError)
         && pendingAtAbort.hasPendingAbsences
       ) {
         const postAbortPreflight = libraryIdentityService.preflight();
@@ -4230,7 +4427,7 @@ class ScannerService {
       if (code === 'ENOENT' || code === 'ENOTDIR') {
         return false;
       }
-      throw error;
+      throw new SourcePathAccessError(targetPath, error);
     }
   }
 
@@ -4319,14 +4516,14 @@ class ScannerService {
 
     const missingCandidates: ImageRecord[] = [];
     for (const candidate of candidates) {
-      let candidatePath: string | null = null;
+      let candidatePath: string;
       try {
         candidatePath = resolveOriginalPath(candidate.relative_path);
       } catch {
-        candidatePath = null;
+        continue;
       }
 
-      if (!candidatePath || !(await this.pathExists(candidatePath))) {
+      if (!(await this.pathExists(candidatePath))) {
         missingCandidates.push(candidate);
       }
     }

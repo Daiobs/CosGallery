@@ -1195,6 +1195,7 @@ export interface AdminDiagnosticsResponse {
     activeMediaTrashCount: number;
     activeWorkRemovalTrashCount: number;
   };
+  deletionRecovery?: PermanentDeletionRecoveryStatus;
   recoveryPoints: {
     autoEnabled: boolean;
     totalCount: number;
@@ -1272,6 +1273,20 @@ export interface ScanRunSummary {
   safetyGuard?: ScanSafetyGuardReport;
 }
 
+export interface PermanentDeletionRecoveryFailure {
+  journalName: string;
+  operationId: string | null;
+  postId: number | null;
+  folderSlug: string | null;
+  createdAt: string | null;
+  message: string;
+}
+
+export interface PermanentDeletionRecoveryStatus {
+  failedCount: number;
+  failures: PermanentDeletionRecoveryFailure[];
+}
+
 export interface ScanProgress {
   isScanning: boolean;
   scanReason: string | null;
@@ -1297,6 +1312,7 @@ export interface ScanProgress {
   currentPhaseMessage: string | null;
   currentFolder: string | null;
   lastCompletedScan: ScanRunSummary | null;
+  recentIssues?: ScanRunSummary[];
 }
 
 export interface ManualScanResult {
@@ -1401,6 +1417,7 @@ export interface AppStats extends AppStatus {
     legacyDerivativeMigrationPending: boolean;
     pendingDerivativeMigrationRows: number;
   };
+  deletionRecovery?: PermanentDeletionRecoveryStatus;
   lastScan: ScanRunSummary | null;
 }
 

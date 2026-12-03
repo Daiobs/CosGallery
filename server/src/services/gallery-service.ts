@@ -2786,7 +2786,8 @@ export const galleryService = {
 
     return {
       ...scanProgress,
-      lastCompletedScan
+      lastCompletedScan,
+      recentIssues: scanRunRepository.recentIssues()
     };
   },
 
@@ -2853,7 +2854,8 @@ export const galleryService = {
       },
       storiesMigration,
       carouselsMigration,
-      excludedFolders
+      excludedFolders,
+      deletionRecovery: permanentDeletionService.getRecoveryStatus()
     };
   },
 

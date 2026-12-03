@@ -483,16 +483,24 @@
       }
     },
     "notices": {
+      "deletionRecovery": {
+        "eyebrow": "Advertencia de recuperación de eliminación",
+        "title": "{count} eliminación permanente necesita atención",
+        "description": "CosGallery no pudo finalizar ni revertir la operación de forma segura. Los archivos en cuarentena y el diario no se modificaron. El servidor y la biblioteca siguen disponibles.",
+        "postLabel": "Publicación {postId}"
+      },
       "scanWarning": {
         "eyebrow": "Aviso de escaneo",
         "title": "El escaneo terminó con {count} aviso estructural",
-        "title_plural": "El escaneo terminó con {count} avisos estructurales"
+        "title_plural": "El escaneo terminó con {count} avisos estructurales",
+        "dismissAria": "Marcar aviso de escaneo como revisado"
       },
       "scanError": {
         "eyebrow": "El escaneo necesita atención",
         "title": "El último escaneo terminó con errores",
         "fullReportPrefix": "Informe completo:",
         "dismissAria": "Descartar advertencia del escaneo",
+        "acknowledgeError": "No se pudo guardar la confirmación. Inténtalo de nuevo.",
         "actionNote": "Ejecuta un nuevo escaneo de la biblioteca para reintentar medios fallidos y completar miniaturas o vistas previas faltantes.",
         "messages": {
           "genericNoDetails": "Algunos medios fallaron durante la última ejecución. Vuelve a escanear la biblioteca para reintentar cualquier archivo omitido y la generación de derivados.",
@@ -501,6 +509,14 @@
           "withSample": "Algunos medios fallaron durante la última ejecución. Revisa el error de ejemplo a continuación, luego vuelve a escanear la biblioteca para reintentar cualquier archivo omitido y la generación de derivados."
         },
         "detailMore": "{line} (+{count} más)"
+      },
+      "earlierScanIssues": {
+        "eyebrow": "Un escaneo anterior requiere atención",
+        "title": "Un escaneo anterior informó problemas",
+        "description": "Revisa los resultados de escaneos anteriores con errores o avisos a continuación y márcalos como revisados cuando corresponda.",
+        "acknowledgeButton": "Marcar como revisado",
+        "acknowledgeCountButton": "Marcar {count} resultados como revisados",
+        "entryLabel": "Escaneo #{id}"
       },
       "ignoredRootMedia": {
         "dismissAria": "Descartar advertencia de la raíz de la galería",
@@ -703,7 +719,8 @@
           "runtimeMismatch": "Desajuste mayor de Node",
           "lowSpace": "{count} volumen(es) con poco espacio",
           "nonDailyRecovery": "{count} punto(s) no diarios",
-          "activeOps": "{count} tarea(s) activa(s)"
+          "activeOps": "{count} tarea(s) activa(s)",
+          "deletionRecovery": "{count} advertencia(s) de recuperación de eliminación"
         },
         "runtime": {
           "title": "Emparejamiento de ejecución y compilación",

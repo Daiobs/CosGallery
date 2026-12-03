@@ -16,8 +16,18 @@ import {
   getPreviewRelativePath,
   getThumbnailRelativePath
 } from '../utils/image-utils.js';
-import { THUMBNAIL_QUALITY, PREVIEW_QUALITY, WEBP_EFFORT, VIDEO_PREVIEW_MAX_LONG_EDGE, VIDEO_PREVIEW_MAX_SHORT_EDGE, VIDEO_PREVIEW_QUALITY, VIDEO_AUDIO_BITRATE } from '../utils/derivative-spec.js';
+import {
+  THUMBNAIL_QUALITY,
+  PREVIEW_QUALITY,
+  WEBP_EFFORT,
+  VIDEO_PREVIEW_MAX_LONG_EDGE,
+  VIDEO_PREVIEW_MAX_SHORT_EDGE,
+  VIDEO_PREVIEW_QUALITY,
+  VIDEO_AUDIO_BITRATE,
+  isDerivativeTemporaryFile
+} from '../utils/derivative-spec.js';
 export { VIDEO_PREVIEW_MAX_LONG_EDGE, VIDEO_PREVIEW_MAX_SHORT_EDGE } from '../utils/derivative-spec.js';
+import { isNonemptyDerivative } from '../utils/derivative-cache.js';
 import { writeVersionedDerivative, type DerivativeGenerationExpectation } from '../utils/derivative-version.js';
 import { safeJoin } from '../utils/path-utils.js';
 import { runProcessWithTimeout } from '../utils/run-process.js';
@@ -96,6 +106,7 @@ async function runMediaSubprocess(
 }
 
 interface FfprobeStream {
+  index?: number;
   codec_type?: string;
   codec_name?: string;
   width?: number;
@@ -192,7 +203,7 @@ async function readMediaProbe(sourcePath: string): Promise<FfprobePayload> {
       '-v',
       'error',
       '-show_entries',
-      'format=duration,format_name,nb_streams:format_tags=creation_time,major_brand,compatible_brands:stream=codec_type,codec_name,width,height,pix_fmt,duration,nb_frames:stream_tags=creation_time,rotate,title,handler_name:stream_side_data=rotation',
+      'format=duration,format_name,nb_streams:format_tags=creation_time,major_brand,compatible_brands:stream=index,codec_type,codec_name,width,height,pix_fmt,duration,nb_frames:stream_tags=creation_time,rotate,title,handler_name:stream_side_data=rotation',
       '-of',
       'json',
       sourcePath
@@ -472,7 +483,10 @@ async function resolveVideoPlaybackStrategy(
     : 'preview';
 }
 
-async function readVideoMetadata(sourcePath: string, options: ReadMediaMetadataOptions = {}): Promise<MediaMetadata> {
+async function inspectVideoSource(
+  sourcePath: string,
+  _options: ReadMediaMetadataOptions = {}
+): Promise<{ metadata: MediaMetadata; payload: FfprobePayload }> {
   const payload = await readMediaProbe(sourcePath);
   assertTransportStreamVideoProbe(sourcePath, payload);
   const videoStream = payload.streams?.find((stream) => stream.codec_type === 'video');
@@ -482,15 +496,22 @@ async function readVideoMetadata(sourcePath: string, options: ReadMediaMetadataO
   const displayDimensions = resolveVideoDisplayDimensions(videoStream);
 
   return {
-    width: displayDimensions.width,
-    height: displayDimensions.height,
-    takenAt,
-    exif: null,
-    durationMs,
-    mediaType: 'video',
-    playbackStrategy: await resolveVideoPlaybackStrategy(sourcePath, payload),
-    isAnimated: false
+    metadata: {
+      width: displayDimensions.width,
+      height: displayDimensions.height,
+      takenAt,
+      exif: null,
+      durationMs,
+      mediaType: 'video',
+      playbackStrategy: await resolveVideoPlaybackStrategy(sourcePath, payload),
+      isAnimated: false
+    },
+    payload
   };
+}
+
+async function readVideoMetadata(sourcePath: string, options: ReadMediaMetadataOptions = {}): Promise<MediaMetadata> {
+  return (await inspectVideoSource(sourcePath, options)).metadata;
 }
 
 export async function readMediaMetadata(
@@ -659,10 +680,115 @@ function getVideoPreviewEncoderArgs(): string[] {
   return ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', String(VIDEO_PREVIEW_QUALITY)];
 }
 
+let audioDecoderCodecsCache: { ffmpegPath: string; promise: Promise<Set<string>> } | undefined;
+const inflightVideoPreviews = new Map<string, Promise<void>>();
+
+async function getAudioDecoderCodecs(): Promise<Set<string>> {
+  const ffmpegPath = appConfig.ffmpegPath;
+  if (!audioDecoderCodecsCache || audioDecoderCodecsCache.ffmpegPath !== ffmpegPath) {
+    const timeoutMs = resolvePositiveTimeoutMs('FFPROBE_TIMEOUT_MS', DEFAULT_FFPROBE_TIMEOUT_MS);
+    const promise = runMediaSubprocess(
+      ffmpegPath,
+      ['-hide_banner', '-decoders'],
+      {
+        timeoutMs,
+        maxStdoutBytes: 2 * 1024 * 1024,
+        maxStderrBytes: 1024 * 1024
+      }
+    )
+      .then(({ stdout }) => {
+        const codecs = new Set<string>();
+        for (const line of stdout.split('\n')) {
+          // FFmpeg prints six capability flags followed by the decoder name.
+          // A '(codec ...)' suffix identifies aliases such as mp3float -> mp3.
+          const decoder = line.match(/^\s*A[.A-Z]{5}\s+(\S+)\s+(.*)$/);
+          if (decoder) {
+            const canonicalCodec = decoder[2].match(/\(codec (\S+)\)/)?.[1];
+            codecs.add(canonicalCodec ?? decoder[1]);
+          }
+        }
+        return codecs;
+      })
+      .catch((error: unknown) => {
+        if (audioDecoderCodecsCache?.promise === promise) {
+          audioDecoderCodecsCache = undefined;
+        }
+        throw error;
+      });
+    audioDecoderCodecsCache = { ffmpegPath, promise };
+  }
+  return audioDecoderCodecsCache.promise;
+}
+
+async function selectPreviewAudio(
+  sourcePath: string,
+  sourceProbe?: FfprobePayload
+): Promise<number | null> {
+  const payload = sourceProbe ?? (await readMediaProbe(sourcePath));
+  const streams = payload.streams?.filter((stream) => stream.codec_type === 'audio') ?? [];
+  if (streams.length === 0) {
+    return null;
+  }
+
+  const codecs = await getAudioDecoderCodecs();
+  const selected = streams.find((stream) => Boolean(stream.codec_name && codecs.has(stream.codec_name)));
+  if (!selected || typeof selected.index !== 'number' || !Number.isInteger(selected.index) || selected.index < 0) {
+    throw new Error('No audio track has an available FFmpeg decoder; refusing to create a silent preview.');
+  }
+  return selected.index;
+}
+
+async function validatePublishedVideoPreview(outputPath: string, expectAudio: boolean): Promise<void> {
+  if (!(await isNonemptyDerivative(outputPath))) {
+    throw new Error('FFmpeg produced an empty video preview.');
+  }
+  const output = await readMediaProbe(outputPath);
+  const video = output.streams?.find((stream) => stream.codec_type === 'video');
+  const audio = output.streams?.filter((stream) => stream.codec_type === 'audio') ?? [];
+  const hasCompatibleVideo = video?.codec_name === 'h264' && video.pix_fmt === 'yuv420p';
+  const hasPositiveDimensions = (video?.width ?? 0) > 0 && (video?.height ?? 0) > 0;
+  const hasMp4Container = output.format?.format_name?.toLowerCase().includes('mp4') ?? false;
+  const hasPositiveDuration = (parseFfprobeFloat(output.format?.duration) ?? 0) > 0;
+  const hasExpectedAudio = expectAudio
+    ? audio.length === 1 && audio[0]?.codec_name === 'aac'
+    : audio.length === 0;
+  if (
+    !hasCompatibleVideo ||
+    !hasPositiveDimensions ||
+    !hasMp4Container ||
+    !hasPositiveDuration ||
+    !hasExpectedAudio
+  ) {
+    throw new Error('FFmpeg produced an invalid video preview.');
+  }
+}
+
 export async function writeVideoPreview(
   sourcePath: string,
   previewAbsolutePath: string,
-  options: { timeoutMs?: number } = {}
+  options: { timeoutMs?: number; sourceProbe?: FfprobePayload } = {}
+): Promise<void> {
+  const outputPath = path.resolve(previewAbsolutePath);
+  const existing = inflightVideoPreviews.get(outputPath);
+  if (existing) {
+    return existing;
+  }
+
+  const generation = publishVideoPreview(sourcePath, outputPath, options);
+  inflightVideoPreviews.set(outputPath, generation);
+  try {
+    await generation;
+  } finally {
+    if (inflightVideoPreviews.get(outputPath) === generation) {
+      inflightVideoPreviews.delete(outputPath);
+    }
+  }
+}
+
+async function publishVideoPreview(
+  sourcePath: string,
+  previewAbsolutePath: string,
+  options: { timeoutMs?: number; sourceProbe?: FfprobePayload } = {}
 ): Promise<void> {
   await ensureParentDirectory(previewAbsolutePath);
   const sourceStat = await fs.stat(sourcePath).catch(() => null);
@@ -674,6 +800,19 @@ export async function writeVideoPreview(
     role: 'previewsDir',
     requiredBytes
   });
+  const audioIndex = await selectPreviewAudio(sourcePath, options.sourceProbe);
+  // When called via writeVersionedDerivative, previewAbsolutePath is already a
+  // unique generator-owned temporary file matching DERIVATIVE_TEMP_FILE_PATTERN.
+  // Direct callers get an atomic temporary MP4 beside the destination using the
+  // same GC-recognized naming convention.
+  const alreadyTemporary = isDerivativeTemporaryFile(previewAbsolutePath);
+  const extension = path.extname(previewAbsolutePath) || '.mp4';
+  const temporaryPath = alreadyTemporary
+    ? previewAbsolutePath
+    : path.join(
+        path.dirname(previewAbsolutePath),
+        `.${path.basename(previewAbsolutePath, extension)}.${randomUUID()}.tmp${extension}`
+      );
   // Landscape videos target up to 1280x720. Portrait and square videos cap their
   // short edge at 720 while preserving aspect ratio. Output dimensions are rounded
   // to even numbers for yuv420p compatibility.
@@ -686,33 +825,39 @@ export async function writeVideoPreview(
     DEFAULT_FFMPEG_VIDEO_TRANSCODE_TIMEOUT_MS,
     options.timeoutMs
   );
-  await runBinary(
-    appConfig.ffmpegPath,
-    [
-      '-y',
-      '-v',
-      'error',
-      '-i',
-      sourcePath,
-      '-map',
-      '0:v:0',
-      '-map',
-      '0:a?',
-      '-vf',
-      scaleFilter,
-      ...getVideoPreviewEncoderArgs(),
-      '-pix_fmt',
-      'yuv420p',
-      '-movflags',
-      '+faststart',
-      '-c:a',
-      'aac',
-      '-b:a',
-      VIDEO_AUDIO_BITRATE,
-      previewAbsolutePath
-    ],
-    timeoutMs
-  );
+  try {
+    await runBinary(
+      appConfig.ffmpegPath,
+      [
+        '-y',
+        '-v',
+        'error',
+        '-i',
+        sourcePath,
+        '-map',
+        '0:v:0',
+        ...(audioIndex === null ? ['-an'] : ['-map', `0:${audioIndex}`]),
+        '-vf',
+        scaleFilter,
+        ...getVideoPreviewEncoderArgs(),
+        '-pix_fmt',
+        'yuv420p',
+        '-movflags',
+        '+faststart',
+        ...(audioIndex === null ? [] : ['-c:a', 'aac', '-b:a', VIDEO_AUDIO_BITRATE]),
+        temporaryPath
+      ],
+      timeoutMs
+    );
+    await validatePublishedVideoPreview(temporaryPath, audioIndex !== null);
+    if (!alreadyTemporary) {
+      await fs.rename(temporaryPath, previewAbsolutePath);
+    }
+  } finally {
+    if (!alreadyTemporary) {
+      await fs.rm(temporaryPath, { force: true }).catch(() => undefined);
+    }
+  }
 }
 
 async function generateImageDerivatives(
@@ -760,11 +905,12 @@ async function generateVideoDerivatives(
   sourcePath: string,
   thumbnailAbsolutePath: string,
   previewAbsolutePath: string,
-  force: boolean
+  force: boolean,
+  sourceProbe?: FfprobePayload
 ): Promise<Pick<DerivativeResult, 'generatedThumbnail' | 'generatedPreview'>> {
   const shouldWriteThumbnail = await writeVersionedDerivative(sourcePath, thumbnailAbsolutePath, 'thumbnail', 'video', force, temporary => writeVideoThumbnail(sourcePath, temporary));
 
-  const shouldWritePreview = await writeVersionedDerivative(sourcePath, previewAbsolutePath, 'preview', 'video', force, temporary => writeVideoPreview(sourcePath, temporary));
+  const shouldWritePreview = await writeVersionedDerivative(sourcePath, previewAbsolutePath, 'preview', 'video', force, temporary => writeVideoPreview(sourcePath, temporary, { sourceProbe }));
 
   return {
     generatedThumbnail: shouldWriteThumbnail,
@@ -858,8 +1004,15 @@ export async function generateDerivatives(
   let generated: Pick<DerivativeResult, 'generatedThumbnail' | 'generatedPreview'>;
 
   if (mediaType === 'video') {
-    metadata = await readVideoMetadata(sourcePath);
-    generated = await generateVideoDerivatives(sourcePath, thumbnailAbsolutePath, previewAbsolutePath, force);
+    const inspected = await inspectVideoSource(sourcePath);
+    metadata = inspected.metadata;
+    generated = await generateVideoDerivatives(
+      sourcePath,
+      thumbnailAbsolutePath,
+      previewAbsolutePath,
+      force,
+      inspected.payload
+    );
   } else if (isAvif) {
     const avifSource = await inspectAvifSource(sourcePath, {
       requireAnimatedVideoStreamIndex: true

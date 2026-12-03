@@ -724,4 +724,177 @@ describe.sequential('carousel posts feature', () => {
     expect(postRepository.listFeed(1, 10).map((post) => post.id)).toContain(carousel.id);
     expect(postRepository.listImageRecords(carousel.id).map((image) => image.id)).toEqual(originalItemIds);
   });
+
+  it('preserves post identity, caption, likes, and sort date when renaming a carousel with added, removed, and modified slides', async () => {
+    appSettingsRepository.set(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY, appConfig.galleryRoot);
+    const carouselsRoot = path.join(appConfig.galleryRoot, 'album', 'carousels');
+    const oldDir = path.join(carouselsRoot, 'summer-set');
+    const newDir = path.join(carouselsRoot, 'summer-set-edited');
+    await fs.mkdir(oldDir, { recursive: true });
+    await fs.writeFile(path.join(oldDir, '01.jpg'), 'slide-one-stable');
+    await fs.writeFile(path.join(oldDir, '02.jpg'), 'slide-two-removed');
+    await fs.writeFile(path.join(oldDir, '03.jpg'), 'slide-three-modified');
+
+    await scannerService.scanAll('manual');
+    const original = postRepository.listFeed(1, 10)[0]!;
+    galleryService.updateImageCaption(original.id, 'Edited summer carousel');
+    galleryService.likeImage(original.id);
+    const originalSort = postRepository.findById(original.id)!.sort_timestamp;
+
+    await fs.rename(oldDir, newDir);
+    await fs.rm(path.join(newDir, '02.jpg'));
+    await fs.writeFile(path.join(newDir, '03.jpg'), 'slide-three-modified-new-bytes-longer');
+    await fs.writeFile(path.join(newDir, '04.jpg'), 'slide-four-added');
+
+    const rescan = await scannerService.scanAll('manual');
+    expect(rescan?.status).toBe('completed');
+    const after = postRepository.listFeed(1, 10);
+    expect(after).toHaveLength(1);
+    expect(after[0]!.id).toBe(original.id);
+    expect(after[0]!.caption).toBe('Edited summer carousel');
+    expect(after[0]!.mediaItems.map((m) => m.filename)).toEqual(['01.jpg', '03.jpg', '04.jpg']);
+    expect(galleryService.getLikes().items.map((item) => item.id)).toContain(original.id);
+    expect(postRepository.findById(original.id)!.sort_timestamp).toBe(originalSort);
+
+    // Repeat scan remains idempotent.
+    const repeatScan = await scannerService.scanAll('manual');
+    expect(repeatScan?.status).toBe('completed');
+    expect(postRepository.listFeed(1, 10).map((p) => p.id)).toEqual([original.id]);
+  });
+
+  it('reconciles simultaneous carousel renames with duplicate filenames without UNIQUE constraint collisions', async () => {
+    appSettingsRepository.set(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY, appConfig.galleryRoot);
+    const carouselsRoot = path.join(appConfig.galleryRoot, 'album', 'carousels');
+    const anchorDir = path.join(carouselsRoot, 'anchor-set');
+    const dirA = path.join(carouselsRoot, 'set-a');
+    const dirB = path.join(carouselsRoot, 'set-b');
+    await fs.mkdir(anchorDir, { recursive: true });
+    await fs.mkdir(dirA, { recursive: true });
+    await fs.mkdir(dirB, { recursive: true });
+    const sharedCover = 'identical-cover-bytes';
+    const fixedTime = new Date('2026-06-01T12:00:00.000Z');
+    await fs.writeFile(path.join(anchorDir, '01.jpg'), 'anchor-one');
+    await fs.writeFile(path.join(anchorDir, '02.jpg'), 'anchor-two-long');
+    await fs.writeFile(path.join(dirA, '01.jpg'), sharedCover);
+    await fs.writeFile(path.join(dirA, '02.jpg'), 'unique-a-slide-two');
+    await fs.writeFile(path.join(dirB, '01.jpg'), sharedCover);
+    await fs.writeFile(path.join(dirB, '02.jpg'), 'unique-b-slide-two-different-length');
+    await fs.utimes(path.join(dirA, '01.jpg'), fixedTime, fixedTime);
+    await fs.utimes(path.join(dirB, '01.jpg'), fixedTime, fixedTime);
+
+    await scannerService.scanAll('manual');
+    const initial = postRepository.listFeed(1, 10);
+    expect(initial).toHaveLength(3);
+    const postA = initial.find((p) => p.sourcePath === 'album/carousels/set-a')!;
+    const postB = initial.find((p) => p.sourcePath === 'album/carousels/set-b')!;
+
+    await fs.rename(dirA, path.join(carouselsRoot, 'set-a-renamed'));
+    await fs.rename(dirB, path.join(carouselsRoot, 'set-b-renamed'));
+
+    const rescan = await scannerService.scanAll('manual');
+    expect(rescan?.status).toBe('completed');
+    const after = postRepository.listFeed(1, 10);
+    expect(after).toHaveLength(3);
+    expect(after.find((p) => p.sourcePath === 'album/carousels/set-a-renamed')?.id).toBe(postA.id);
+    expect(after.find((p) => p.sourcePath === 'album/carousels/set-b-renamed')?.id).toBe(postB.id);
+  });
+
+  it('rejects split carousel destinations without corrupting memberships and recovers once slides are reunited', async () => {
+    appSettingsRepository.set(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY, appConfig.galleryRoot);
+    const carouselsRoot = path.join(appConfig.galleryRoot, 'album', 'carousels');
+    const originalDir = path.join(carouselsRoot, 'trip');
+    const splitA = path.join(carouselsRoot, 'trip-part-a');
+    const splitB = path.join(carouselsRoot, 'trip-part-b');
+    await fs.mkdir(originalDir, { recursive: true });
+    await fs.writeFile(path.join(originalDir, '01.jpg'), 'trip-slide-one');
+    await fs.writeFile(path.join(originalDir, '02.jpg'), 'trip-slide-two-longer');
+
+    await scannerService.scanAll('manual');
+    const original = postRepository.listFeed(1, 10)[0]!;
+    const originalIds = postRepository.listImageRecords(original.id).map((img) => img.id);
+
+    await fs.mkdir(splitA, { recursive: true });
+    await fs.mkdir(splitB, { recursive: true });
+    await fs.rename(path.join(originalDir, '01.jpg'), path.join(splitA, '01.jpg'));
+    await fs.rename(path.join(originalDir, '02.jpg'), path.join(splitB, '02.jpg'));
+    await fs.rm(originalDir, { recursive: true, force: true });
+
+    const splitScan = await scannerService.scanAll('manual');
+    expect(splitScan?.status).toBe('failed');
+    expect(splitScan?.error_text).toMatch(/multiple carousel destinations/i);
+    // Original membership remains intact after failed reconciliation.
+    expect(postRepository.findById(original.id)?.is_deleted).toBe(0);
+    expect(postRepository.listImageRecords(original.id).map((img) => img.id)).toEqual(originalIds);
+
+    // Reunite slides into one destination directory and rescan -> succeeds and keeps original post ID!
+    await fs.rename(path.join(splitB, '02.jpg'), path.join(splitA, '02.jpg'));
+    await fs.rm(splitB, { recursive: true, force: true });
+    const recovered = await scannerService.scanAll('manual');
+    expect(recovered?.status).toBe('completed');
+    const postsAfter = postRepository.listFeed(1, 10);
+    expect(postsAfter).toHaveLength(1);
+    expect(postsAfter[0]!.id).toBe(original.id);
+    expect(postsAfter[0]!.sourcePath).toBe('album/carousels/trip-part-a');
+  });
+
+  it('rejects renaming one carousel onto another indexed destination without merging post histories', async () => {
+    appSettingsRepository.set(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY, appConfig.galleryRoot);
+    const carouselsRoot = path.join(appConfig.galleryRoot, 'album', 'carousels');
+    const dirA = path.join(carouselsRoot, 'alpha');
+    const dirB = path.join(carouselsRoot, 'beta');
+    await fs.mkdir(dirA, { recursive: true });
+    await fs.mkdir(dirB, { recursive: true });
+    await fs.writeFile(path.join(dirA, 'a1.jpg'), 'alpha-slide-one');
+    await fs.writeFile(path.join(dirA, 'a2.jpg'), 'alpha-slide-two-long');
+    await fs.writeFile(path.join(dirB, 'b1.jpg'), 'beta-slide-one-different');
+    await fs.writeFile(path.join(dirB, 'b2.jpg'), 'beta-slide-two-different-long');
+
+    await scannerService.scanAll('manual');
+    const before = postRepository.listFeed(1, 10);
+    expect(before).toHaveLength(2);
+    const alphaPost = before.find((p) => p.sourcePath === 'album/carousels/alpha')!;
+    const betaPost = before.find((p) => p.sourcePath === 'album/carousels/beta')!;
+
+    // Overwrite beta's directory with alpha's slides.
+    await fs.rm(dirB, { recursive: true, force: true });
+    await fs.rename(dirA, dirB);
+
+    const conflictScan = await scannerService.scanAll('manual');
+    expect(conflictScan?.status).toBe('failed');
+    expect(conflictScan?.error_text).toMatch(/match a different indexed post/i);
+    expect(postRepository.findById(alphaPost.id)?.is_deleted).toBe(0);
+    expect(postRepository.findById(betaPost.id)?.is_deleted).toBe(0);
+  });
+
+  it('aborts instead of soft-deleting carousels when reading a carousel directory fails with EACCES', async () => {
+    appSettingsRepository.set(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY, appConfig.galleryRoot);
+    const carouselsRoot = path.join(appConfig.galleryRoot, 'album', 'carousels');
+    const dirA = path.join(carouselsRoot, 'protected-set');
+    await fs.mkdir(dirA, { recursive: true });
+    await fs.writeFile(path.join(dirA, '01.jpg'), 'protected-one');
+    await fs.writeFile(path.join(dirA, '02.jpg'), 'protected-two');
+
+    await scannerService.scanAll('manual');
+    const original = postRepository.listFeed(1, 10)[0]!;
+
+    const realReaddir = fs.readdir.bind(fs);
+    const readdirSpy = vi.spyOn(fs, 'readdir').mockImplementation(((target: Parameters<typeof fs.readdir>[0], options?: Parameters<typeof fs.readdir>[1]) => {
+      if (String(target).replaceAll('\\', '/').endsWith('/album/carousels/protected-set')) {
+        return Promise.reject(Object.assign(new Error('Permission denied'), { code: 'EACCES' }));
+      }
+      return realReaddir(target, options as never);
+    }) as typeof fs.readdir);
+
+    let failedScan;
+    try {
+      failedScan = await scannerService.scanAll('manual');
+    } finally {
+      readdirSpy.mockRestore();
+    }
+
+    expect(failedScan?.status).toBe('failed');
+    expect(failedScan?.error_text).toMatch(/Permission denied/i);
+    expect(postRepository.findById(original.id)?.is_deleted).toBe(0);
+    expect(postRepository.listFeed(1, 10).map((p) => p.id)).toContain(original.id);
+  });
 });

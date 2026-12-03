@@ -428,6 +428,79 @@ describe.sequential('crash-recoverable permanent post deletion', () => {
     expect(await journalFiles()).toEqual([]);
   });
 
+  it('degrades unrestorable and corrupt deletion journals without blocking healthy recovery, scans, or exposing host paths', async () => {
+    const { permanentDeletionService } = await import('../src/services/permanent-deletion-service.js');
+    const { getAdminDiagnostics } = await import('../src/services/admin-diagnostics-service.js');
+
+    const brokenPost = await createSingle('degrade-broken/photo.jpg');
+    const healthyPost = await createSingle('degrade-healthy/photo.jpg');
+
+    const interruptingService = new PermanentDeletionService({
+      afterQuarantine: () => {
+        throw new SimulatedDeletionInterruptionError();
+      }
+    });
+    await expect(interruptingService.deletePost(brokenPost.post.id)).rejects.toBeInstanceOf(SimulatedDeletionInterruptionError);
+
+    const journalsDir = path.join(appConfig.galleryRoot, '.foldergram-delete-quarantine', 'journals');
+    const [brokenJournalName] = await journalFiles();
+    expect(brokenJournalName).toBeTruthy();
+    // Place a conflicting file at the original destination so restoreEntry refuses to overwrite it.
+    await writeFile(originalPath(brokenPost.images[0]), 'conflicting-new-original');
+
+    // Create a second interrupted journal (its pre-delete recovery sees brokenPost fail without blocking).
+    await expect(interruptingService.deletePost(healthyPost.post.id)).rejects.toBeInstanceOf(SimulatedDeletionInterruptionError);
+    // Also place a corrupt JSON journal alongside.
+    await fs.writeFile(path.join(journalsDir, '00-corrupt.json'), '{not-valid-json');
+    expect(await journalFiles()).toHaveLength(3);
+
+    // Startup/background recovery must NOT throw, must recover healthyPost, and must preserve brokenPost's journal.
+    await expect(permanentDeletionService.recoverPendingDeletions()).resolves.toBeUndefined();
+    await expect(fs.readFile(originalPath(healthyPost.images[0]), 'utf8')).resolves.toBe('original:degrade-healthy/photo.jpg');
+    expect(await journalFiles()).toEqual(['00-corrupt.json', brokenJournalName]);
+
+    const status = permanentDeletionService.getRecoveryStatus();
+    expect(status.failedCount).toBe(2);
+    expect(status.failures.map((f) => f.journalName)).toEqual(['00-corrupt.json', brokenJournalName]);
+
+    // Exposed cleanly through both admin stats and admin diagnostics with zero host path leakage.
+    const adminStats = galleryService.getStats();
+    expect(adminStats.deletionRecovery.failedCount).toBe(2);
+
+    const diagnostics = await getAdminDiagnostics();
+    expect(diagnostics.deletionRecovery.failedCount).toBe(2);
+    const serialized = JSON.stringify(diagnostics);
+    expect(serialized).not.toContain(tempRoot);
+    expect(serialized).not.toContain(appConfig.galleryRoot);
+    expect(serialized).not.toMatch(/[A-Za-z]:\\\\/);
+
+    // Subsequent library scans still complete without being blocked by the degraded deletion journal.
+    readMediaMetadataMock.mockResolvedValue({
+      width: 1200,
+      height: 800,
+      takenAt: null,
+      durationMs: null,
+      mediaType: 'image',
+      playbackStrategy: 'preview',
+      isAnimated: false
+    });
+    generateDerivativesMock.mockImplementation(async (_src: string, relativePath: string) => ({
+      width: 1200,
+      height: 800,
+      takenAt: null,
+      durationMs: null,
+      mediaType: 'image',
+      playbackStrategy: 'preview',
+      isAnimated: false,
+      thumbnailPath: `generated/${relativePath}.thumbnail.webp`,
+      previewPath: `generated/${relativePath}.preview.webp`,
+      generatedThumbnail: false,
+      generatedPreview: false
+    }));
+    const scanResult = await scannerService.scanAll('manual');
+    expect(scanResult?.status).toBe('completed');
+  });
+
   async function createSingle(relativePath: string): Promise<CreatedPost> {
     const folderPath = relativePath.split('/').slice(0, -1).join('/');
     const ownerFolder = folderRepository.getByFolderPath(folderPath) ?? folderRepository.upsert({

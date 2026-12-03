@@ -35,6 +35,47 @@ interface FileIdentity {
   modifiedNanoseconds: string;
 }
 
+export interface PermanentDeletionRecoveryFailure {
+  journalName: string;
+  operationId: string | null;
+  postId: number | null;
+  folderSlug: string | null;
+  createdAt: string | null;
+  message: string;
+}
+
+export interface PermanentDeletionRecoveryStatus {
+  failedCount: number;
+  failures: PermanentDeletionRecoveryFailure[];
+}
+
+function sanitizeRecoveryFailureMessage(error: unknown): string {
+  const raw = error instanceof Error ? error.message : 'Unknown permanent deletion recovery error';
+  const configuredRoots = [
+    appConfig.galleryRoot,
+    appConfig.thumbnailsDir,
+    appConfig.previewsDir,
+    appConfig.dataRoot,
+    appConfig.dbDir,
+    appConfig.backupRoot
+  ]
+    .filter((root): root is string => typeof root === 'string' && root.trim().length > 0)
+    .flatMap((root) => {
+      const normalized = normalizePath(root);
+      const native = path.resolve(root);
+      return normalized === native ? [native] : [native, normalized];
+    })
+    .sort((left, right) => right.length - left.length);
+
+  let sanitized = raw;
+  for (const root of configuredRoots) {
+    const escaped = root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    sanitized = sanitized.replace(new RegExp(escaped, process.platform === 'win32' ? 'gi' : 'g'), '<configured-root>');
+  }
+  sanitized = sanitized.replace(/[A-Za-z]:\\[^\s'"`,;)]+/g, '<host-path>');
+  return sanitized;
+}
+
 interface DirectoryIdentity {
   device: string;
   inode: string;
@@ -433,9 +474,34 @@ function parseJournal(value: unknown): DeletionJournal {
 
 export class PermanentDeletionService {
   private readonly renameFile: (sourcePath: string, destinationPath: string) => Promise<void>;
+  private recoveryFailures = new Map<string, PermanentDeletionRecoveryFailure>();
 
   constructor(private readonly hooks: PermanentDeletionServiceHooks = {}) {
     this.renameFile = hooks.rename ?? ((sourcePath, destinationPath) => fs.rename(sourcePath, destinationPath));
+  }
+
+  getRecoveryStatus(): PermanentDeletionRecoveryStatus {
+    const failures = [...this.recoveryFailures.values()]
+      .sort((left, right) => left.journalName.localeCompare(right.journalName));
+    return {
+      failedCount: failures.length,
+      failures
+    };
+  }
+
+  private recordRecoveryFailure(
+    journalName: string,
+    error: unknown,
+    journal?: Pick<DeletionJournal, 'operationId' | 'postId' | 'folderSlug' | 'createdAt'>
+  ): void {
+    this.recoveryFailures.set(journalName, {
+      journalName,
+      operationId: journal?.operationId ?? null,
+      postId: journal?.postId ?? null,
+      folderSlug: journal?.folderSlug ?? null,
+      createdAt: journal?.createdAt ?? null,
+      message: sanitizeRecoveryFailureMessage(error)
+    });
   }
 
   deletePost(postId: number): Promise<{ id: number; folderSlug: string } | null> {
@@ -802,6 +868,9 @@ export class PermanentDeletionService {
 
     if (restoreErrors.length > 0) {
       const restoreError = new AggregateError(restoreErrors, `Unable to restore ${restoreErrors.length} quarantined deletion target(s)`);
+      if (journal.operationKind !== 'work') {
+        this.recordRecoveryFailure(path.basename(journalPath), restoreError, journal);
+      }
       log.error('Permanent deletion rollback requires recovery', {
         operationId: journal.operationId,
         postId: journal.postId,
@@ -812,6 +881,7 @@ export class PermanentDeletionService {
 
     await this.removeMoveMarkers(journal);
     this.unlinkInternalFileIfPresent(appConfig.galleryRoot, journalPath, 'Deletion journal');
+    this.recoveryFailures.delete(path.basename(journalPath));
   }
 
   private async restoreEntry(entry: DeletionJournalEntry, moveCompleted: boolean): Promise<void> {
@@ -896,10 +966,22 @@ export class PermanentDeletionService {
     if (storageState.usingInMemoryDatabase || !isStoragePersistentWritable(storageService)) {
       if (operationId) throw new Error('Cannot recover permanent deletions while the configured database is offline');
       const stats = await lstatIfPresent(journalDirectory);
-      if (!stats) return;
+      if (!stats) {
+        this.recoveryFailures.clear();
+        return;
+      }
       await assertNoSymlinkTraversal(appConfig.galleryRoot, journalDirectory, 'Deletion journal directory');
-      if (!stats.isDirectory() || stats.isSymbolicLink()) throw new Error('Deletion journal path is not a directory');
-      if ((await fs.readdir(journalDirectory)).some(name => name.endsWith('.json'))) throw new Error('Cannot recover permanent deletions while the configured database is offline');
+      if (!stats.isDirectory() || stats.isSymbolicLink()) {
+        const error = new Error('Deletion journal path is not a directory');
+        this.recordRecoveryFailure('journals', error);
+        throw error;
+      }
+      if ((await fs.readdir(journalDirectory)).some(name => name.endsWith('.json'))) {
+        const error = new Error('Cannot recover permanent deletions while the configured database is offline');
+        this.recordRecoveryFailure('journals', error);
+        throw error;
+      }
+      this.recoveryFailures.clear();
       return;
     }
     // Verify gallery root presence and identity BEFORE reconciling or completing
@@ -944,58 +1026,94 @@ export class PermanentDeletionService {
       }
       if (operationId) return;
     }
-    const directoryStats = await lstatIfPresent(journalDirectory);
-    if (!directoryStats) {
-      if (operationId) throw new Error('Deletion recovery journal is missing; manual review is required');
+    let journalNames: string[];
+    try {
+      const directoryStats = await lstatIfPresent(journalDirectory);
+      if (!directoryStats) {
+        if (operationId) throw new Error('Deletion recovery journal is missing; manual review is required');
+        this.recoveryFailures.clear();
+        return;
+      }
+      await assertNoSymlinkTraversal(appConfig.galleryRoot, journalDirectory, 'Deletion journal directory');
+      if (!directoryStats.isDirectory() || directoryStats.isSymbolicLink()) {
+        throw new Error('Deletion journal path is not a directory');
+      }
+
+      // An explicit retry owns exactly one already-confirmed operation. It must
+      // not inspect or resume unrelated journals in the same directory.
+      journalNames = operationId ? [`${operationId}.json`] : (await fs.readdir(journalDirectory))
+        .filter((name) => name.endsWith('.json')).sort((left, right) => left.localeCompare(right));
+      if (journalNames.length > 0 && storageService.getState().usingInMemoryDatabase) {
+        throw new Error('Cannot recover permanent deletions while the configured database is offline');
+      }
+    } catch (error) {
+      if (operationId) throw error;
+      this.recordRecoveryFailure('journals', error);
+      log.error('Permanent deletion recovery check failed; server operation will continue', error);
       return;
     }
-    await assertNoSymlinkTraversal(appConfig.galleryRoot, journalDirectory, 'Deletion journal directory');
-    if (!directoryStats.isDirectory() || directoryStats.isSymbolicLink()) {
-      throw new Error('Deletion journal path is not a directory');
-    }
 
-    // An explicit retry owns exactly one already-confirmed operation. It must
-    // not inspect or resume unrelated journals in the same directory.
-    const journalNames = operationId ? [`${operationId}.json`] : (await fs.readdir(journalDirectory))
-      .filter((name) => name.endsWith('.json')).sort((left, right) => left.localeCompare(right));
-    if (journalNames.length > 0 && storageService.getState().usingInMemoryDatabase) {
-      throw new Error('Cannot recover permanent deletions while the configured database is offline');
-    }
-    for (const journalName of journalNames) {
-      const journalPath = resolveRelativePathWithinRoot(
-        appConfig.galleryRoot,
-        path.join(QUARANTINE_DIRECTORY_NAME, 'journals', journalName),
-        'Deletion journal path'
-      );
-      await assertNoSymlinkTraversal(appConfig.galleryRoot, journalPath, 'Deletion journal path');
-      const stats = await fs.lstat(journalPath);
-      if (!stats.isFile() || stats.isSymbolicLink()) {
-        throw new Error(`Deletion journal is not a regular file: ${journalName}`);
-      }
-      const journal = parseJournal(JSON.parse(await fs.readFile(journalPath, 'utf8')));
-      if (`${journal.operationId}.json` !== journalName || (operationId && journal.operationKind !== 'work')) {
-        throw new Error('Deletion journal does not match the requested operation');
-      }
-
-      const committed = journal.operationKind === 'work'
-        ? databaseManager.connection.prepare("SELECT 1 FROM removal_operations WHERE operation_id=? AND state IN ('committed','completed','cleanup_pending')").get(journal.operationId)
-        : !postRepository.findById(journal.postId);
-      if (!committed) {
-        try { await this.restoreJournal(journal, journalPath); }
-        catch(error) {
-          if(journal.operationKind!=='work') throw error;
-          databaseManager.connection.prepare("UPDATE removal_operations SET state='recovery_pending',error=?,updated_at=? WHERE operation_id=?").run(String(error),new Date().toISOString(),journal.operationId);
-          // The Work tombstone keeps this precise scope unavailable. Retain all
-          // recovery material and let the authenticated recycle-bin UI retry it.
-          continue;
+    if (!operationId) {
+      const activeJournalNames = new Set(journalNames);
+      for (const recordedName of this.recoveryFailures.keys()) {
+        if (recordedName !== 'journals' && !activeJournalNames.has(recordedName)) {
+          this.recoveryFailures.delete(recordedName);
         }
-        if (journal.operationKind === 'work') databaseManager.connection.prepare("UPDATE removal_operations SET state='failed',error='Interrupted operation restored its quarantined files; preview again',updated_at=? WHERE operation_id=?").run(new Date().toISOString(),journal.operationId);
-        log.info('Recovered interrupted permanent deletion by restoring quarantined files', {
-          operationId: journal.operationId,
-          postId: journal.postId
+      }
+      this.recoveryFailures.delete('journals');
+    }
+
+    for (const journalName of journalNames) {
+      let journal: DeletionJournal | undefined;
+      try {
+        const journalPath = resolveRelativePathWithinRoot(
+          appConfig.galleryRoot,
+          path.join(QUARANTINE_DIRECTORY_NAME, 'journals', journalName),
+          'Deletion journal path'
+        );
+        await assertNoSymlinkTraversal(appConfig.galleryRoot, journalPath, 'Deletion journal path');
+        const stats = await fs.lstat(journalPath);
+        if (!stats.isFile() || stats.isSymbolicLink()) {
+          throw new Error(`Deletion journal is not a regular file: ${journalName}`);
+        }
+        journal = parseJournal(JSON.parse(await fs.readFile(journalPath, 'utf8')));
+        if (`${journal.operationId}.json` !== journalName || (operationId && journal.operationKind !== 'work')) {
+          throw new Error('Deletion journal does not match the requested operation');
+        }
+
+        const committed = journal.operationKind === 'work'
+          ? databaseManager.connection.prepare("SELECT 1 FROM removal_operations WHERE operation_id=? AND state IN ('committed','completed','cleanup_pending')").get(journal.operationId)
+          : !postRepository.findById(journal.postId);
+        if (!committed) {
+          try { await this.restoreJournal(journal, journalPath); }
+          catch(error) {
+            if (error instanceof SimulatedDeletionInterruptionError) throw error;
+            if (journal.operationKind === 'work') {
+              databaseManager.connection.prepare("UPDATE removal_operations SET state='recovery_pending',error=?,updated_at=? WHERE operation_id=?").run(String(error),new Date().toISOString(),journal.operationId);
+              // The Work tombstone keeps this precise scope unavailable. Retain all
+              // recovery material and let the authenticated recycle-bin UI retry it.
+              continue;
+            }
+            throw error;
+          }
+          if (journal.operationKind === 'work') databaseManager.connection.prepare("UPDATE removal_operations SET state='failed',error='Interrupted operation restored its quarantined files; preview again',updated_at=? WHERE operation_id=?").run(new Date().toISOString(),journal.operationId);
+          this.recoveryFailures.delete(journalName);
+          log.info('Recovered interrupted permanent deletion by restoring quarantined files', {
+            operationId: journal.operationId,
+            postId: journal.postId
+          });
+        } else {
+          await this.tryCleanupCommittedJournal(journal, journalPath);
+        }
+      } catch (error) {
+        if (error instanceof SimulatedDeletionInterruptionError || operationId) throw error;
+        this.recordRecoveryFailure(journalName, error, journal);
+        log.error('Permanent deletion recovery remains pending; server operation will continue', {
+          journalName,
+          operationId: journal?.operationId ?? null,
+          postId: journal?.postId ?? null,
+          error
         });
-      } else {
-        await this.tryCleanupCommittedJournal(journal, journalPath);
       }
     }
   }
@@ -1027,9 +1145,14 @@ export class PermanentDeletionService {
         this.unlinkInternalFileIfPresent(appConfig.galleryRoot, journalPath, 'Deletion journal');
         await this.syncDirectoryIfSupported(path.dirname(journalPath));
       }
+      this.recoveryFailures.delete(path.basename(journalPath));
     } catch (error) {
       if (error instanceof SimulatedDeletionInterruptionError) throw error;
-      if (journal.operationKind === 'work') databaseManager.connection.prepare("UPDATE removal_operations SET state='cleanup_pending',error=?,updated_at=? WHERE operation_id=?").run(String(error), new Date().toISOString(), journal.operationId);
+      if (journal.operationKind === 'work') {
+        databaseManager.connection.prepare("UPDATE removal_operations SET state='cleanup_pending',error=?,updated_at=? WHERE operation_id=?").run(String(error), new Date().toISOString(), journal.operationId);
+      } else {
+        this.recordRecoveryFailure(path.basename(journalPath), error, journal);
+      }
       log.error('Permanent deletion cleanup is pending and will be retried', {
         operationId: journal.operationId,
         postId: journal.postId,

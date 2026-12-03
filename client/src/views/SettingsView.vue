@@ -114,9 +114,30 @@
     </TechnicalErrorNotice>
 
     <section
+      v-if="failedDeletionRecoveryCount > 0"
+      class="card grid gap-[0.75rem] px-5 py-4 border-[color-mix(in_srgb,#d93025_38%,var(--border)_62%)]"
+      style="background: linear-gradient(180deg, color-mix(in srgb, var(--surface) 96%, #fff0ed 4%) 0%, color-mix(in srgb, var(--surface) 91%, #ffe4df 9%) 100%);"
+      role="alert"
+      data-test="deletion-recovery-warning"
+    >
+      <div class="grid gap-[0.3rem]">
+        <span class="eyebrow text-[#b42318]">{{ t('settings.notices.deletionRecovery.eyebrow') }}</span>
+        <h2 class="m-0 text-[1.05rem]">{{ t('settings.notices.deletionRecovery.title', { count: failedDeletionRecoveryCount }) }}</h2>
+        <p class="m-0 text-[0.88rem] leading-[1.5] text-muted">{{ t('settings.notices.deletionRecovery.description') }}</p>
+      </div>
+      <ul class="m-0 grid gap-2 pl-5 text-[0.82rem] leading-[1.45] text-[#8f2d24]">
+        <li v-for="failure in deletionRecoveryFailures" :key="failure.journalName">
+          <span class="font-semibold">{{ deletionRecoveryFailureLabel(failure) }}</span>
+          <span>: {{ failure.message }}</span>
+        </li>
+      </ul>
+    </section>
+
+    <section
       v-if="showScanErrorNotice"
       class="card grid gap-[1rem] p-8 border-[color-mix(in_srgb,#d2a133_45%,var(--border)_55%)]"
       style="background: radial-gradient(circle at top right, rgba(210,161,51,0.18), transparent 42%), linear-gradient(180deg, color-mix(in srgb, var(--surface) 92%, #fff4d1 8%) 0%, color-mix(in srgb, var(--surface) 86%, #ffeab1 14%) 100%);"
+      data-test="scan-error-banner"
     >
       <div class="flex items-start justify-between gap-4">
         <div class="grid gap-[0.35rem]">
@@ -131,14 +152,26 @@
           </p>
         </div>
         <button
-          class="inline-flex h-9 w-9 items-center justify-center rounded-full border-0 bg-[rgba(159,106,0,0.08)] text-[#9f6a00] cursor-pointer transition-colors duration-180 hover:bg-[rgba(159,106,0,0.14)]"
+          class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border-0 bg-[rgba(159,106,0,0.08)] text-[#9f6a00] cursor-pointer transition-colors duration-180 hover:bg-[rgba(159,106,0,0.14)] disabled:cursor-wait disabled:opacity-60"
           type="button"
+          :disabled="appStore.scanAcknowledgementPending"
+          :aria-busy="appStore.scanAcknowledgementPending"
           :aria-label="t('settings.notices.scanError.dismissAria')"
+          data-test="dismiss-scan-error-button"
           @click="dismissScanErrorNotice"
         >
           <span class="i-fluent-dismiss-20-filled h-5 w-5" aria-hidden="true" />
         </button>
       </div>
+
+      <p
+        v-if="appStore.scanAcknowledgementError"
+        class="m-0 text-[0.82rem] font-medium text-[#b42318]"
+        role="alert"
+        data-test="scan-acknowledgement-error"
+      >
+        {{ t('settings.notices.scanError.acknowledgeError') }}
+      </p>
 
       <div class="flex items-center gap-4 max-sm:flex-col-reverse max-sm:items-stretch">
         <p class="m-0 text-muted">{{ t('settings.notices.scanError.actionNote') }}</p>
@@ -151,10 +184,78 @@
     <section
       v-if="showScanWarningNotice"
       class="card grid gap-[0.45rem] px-5 py-4 border-[color-mix(in_srgb,#d2a133_35%,var(--border)_65%)]"
+      data-test="scan-warning-banner"
     >
-      <span class="eyebrow text-[#9f6a00]">{{ t('settings.notices.scanWarning.eyebrow') }}</span>
-      <h2 class="m-0 text-[1rem]">{{ t('settings.notices.scanWarning.title', { count: lastCompletedScan?.warning_count ?? 0 }) }}</h2>
+      <div class="flex items-start justify-between gap-4">
+        <div class="grid gap-[0.35rem] min-w-0">
+          <span class="eyebrow text-[#9f6a00]">{{ t('settings.notices.scanWarning.eyebrow') }}</span>
+          <h2 class="m-0 text-[1rem]">{{ t('settings.notices.scanWarning.title', { count: lastCompletedScan?.warning_count ?? 0 }) }}</h2>
+        </div>
+        <button
+          class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border-0 bg-[rgba(159,106,0,0.08)] text-[#9f6a00] cursor-pointer transition-colors duration-180 hover:bg-[rgba(159,106,0,0.14)] disabled:cursor-wait disabled:opacity-60"
+          type="button"
+          :disabled="appStore.scanAcknowledgementPending"
+          :aria-busy="appStore.scanAcknowledgementPending"
+          :aria-label="t('settings.notices.scanWarning.dismissAria')"
+          data-test="dismiss-scan-warning-button"
+          @click="dismissScanWarningNotice"
+        >
+          <span class="i-fluent-dismiss-20-filled h-5 w-5" aria-hidden="true" />
+        </button>
+      </div>
       <p class="m-0 whitespace-pre-line text-[0.84rem] leading-[1.5] text-muted">{{ lastCompletedScan?.warning_text }}</p>
+      <p
+        v-if="appStore.scanAcknowledgementError && !showScanErrorNotice"
+        class="m-0 text-[0.82rem] font-medium text-[#b42318]"
+        role="alert"
+        data-test="scan-acknowledgement-error"
+      >
+        {{ t('settings.notices.scanError.acknowledgeError') }}
+      </p>
+    </section>
+
+    <section
+      v-if="showEarlierScanIssuesNotice"
+      class="card grid gap-[0.65rem] px-5 py-4 border-[color-mix(in_srgb,#d2a133_35%,var(--border)_65%)]"
+      data-test="earlier-scan-issues-notice"
+    >
+      <div class="flex items-start justify-between gap-4 max-sm:flex-col">
+        <div class="grid gap-[0.3rem] min-w-0">
+          <span class="eyebrow text-[#9f6a00]">{{ t('settings.notices.earlierScanIssues.eyebrow') }}</span>
+          <h2 class="m-0 text-[1rem]">{{ t('settings.notices.earlierScanIssues.title') }}</h2>
+          <p class="m-0 text-[0.84rem] leading-[1.5] text-muted">{{ t('settings.notices.earlierScanIssues.description') }}</p>
+        </div>
+        <button
+          class="inline-flex min-h-9 shrink-0 items-center justify-center rounded-[0.85rem] border border-[color-mix(in_srgb,#d2a133_45%,var(--border)_55%)] bg-[rgba(159,106,0,0.08)] px-3.5 text-[0.84rem] font-semibold text-[#9f6a00] cursor-pointer transition-colors duration-180 hover:bg-[rgba(159,106,0,0.14)] disabled:cursor-wait disabled:opacity-60"
+          type="button"
+          :disabled="appStore.scanAcknowledgementPending"
+          :aria-busy="appStore.scanAcknowledgementPending"
+          data-test="acknowledge-earlier-scan-issues-button"
+          @click="acknowledgeEarlierScanIssues"
+        >
+          {{
+            earlierUnacknowledgedScanIssues.length > 1
+              ? t('settings.notices.earlierScanIssues.acknowledgeCountButton', { count: earlierUnacknowledgedScanIssues.length })
+              : t('settings.notices.earlierScanIssues.acknowledgeButton')
+          }}
+        </button>
+      </div>
+      <ul class="m-0 grid gap-1.5 pl-5 text-[0.82rem] leading-[1.45] text-muted">
+        <li v-for="issue in earlierUnacknowledgedScanIssues" :key="scanResultIdentityKey(issue)">
+          <span class="font-semibold text-text">{{ t('settings.notices.earlierScanIssues.entryLabel', { id: issue.id }) }}</span>
+          <span> · {{ formatScanIssueStatus(issue.status) }}</span>
+          <span v-if="issue.finished_at"> · {{ formatDateTime(issue.finished_at) }}</span>
+          <span v-if="issue.error_text || issue.warning_text"> — {{ (issue.error_text || issue.warning_text || '').split('\n')[0] }}</span>
+        </li>
+      </ul>
+      <p
+        v-if="appStore.scanAcknowledgementError && !showScanErrorNotice && !showScanWarningNotice"
+        class="m-0 text-[0.82rem] font-medium text-[#b42318]"
+        role="alert"
+        data-test="scan-acknowledgement-error"
+      >
+        {{ t('settings.notices.scanError.acknowledgeError') }}
+      </p>
     </section>
 
     <section
@@ -1772,6 +1873,13 @@
               >
                 {{ t('settings.status.diagnostics.summaryBadges.activeOps', { count: formatCount(diagnosticsActiveOperationCount) }) }}
               </span>
+              <span
+                v-if="(diagnostics.deletionRecovery?.failedCount ?? 0) > 0"
+                class="inline-flex items-center rounded-full px-3 py-1 border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] text-[var(--status-danger-strong)]"
+                data-test="diagnostics-badge-deletion-recovery"
+              >
+                {{ t('settings.status.diagnostics.summaryBadges.deletionRecovery', { count: formatCount(diagnostics.deletionRecovery?.failedCount ?? 0) }) }}
+              </span>
             </div>
 
             <TechnicalErrorNotice
@@ -2102,7 +2210,7 @@ import {
 } from '../api/gallery';
 import { SUPPORTED_LOCALES, type SupportedLocale } from '../locales';
 import { writeRememberedHomeFeedMode } from '../utils/home-feed-cache';
-import { useAppStore } from '../stores/app';
+import { scanResultIdentityKey, useAppStore } from '../stores/app';
 import { useAuthStore } from '../stores/auth';
 import { useFeedStore } from '../stores/feed';
 import { useFoldersStore } from '../stores/folders';
@@ -2121,7 +2229,9 @@ import {
   type HealthResponseV1,
   type LibraryIdentityState,
   type NestedFolderTitleFormat,
+  type PermanentDeletionRecoveryFailure,
   type ReelsFeedMode,
+  type ScanRunSummary,
   type ScanSafetyGuardReport,
   type ViewerAccessMode
 } from '../types/api';
@@ -2179,6 +2289,9 @@ const authFeedback = ref<{ tone: 'success' | 'error'; message: string } | null>(
 const viewerFeedback = ref<{ tone: 'success' | 'error'; message: string } | null>(null);
 const generalSettingsFeedback = ref<{ tone: 'success' | 'error'; message: string } | null>(null);
 const adminStats = ref<AppStats | null>(null);
+const deletionRecovery = computed(() => adminStats.value?.deletionRecovery ?? diagnostics.value?.deletionRecovery ?? null);
+const failedDeletionRecoveryCount = computed(() => deletionRecovery.value?.failedCount ?? 0);
+const deletionRecoveryFailures = computed(() => deletionRecovery.value?.failures ?? []);
 const showChangePasswordForm = ref(false);
 const showDisablePasswordForm = ref(false);
 const enablePassword = ref('');
@@ -2272,37 +2385,14 @@ function formatExcludedFolderRules(rules: string[]): string {
   return rules.join('\n');
 }
 
-function loadDismissedScanErrorNotice(): { scanId: number; dismissedUntil: number } | null {
-  if (typeof window === 'undefined') {
-    return null;
+function deletionRecoveryFailureLabel(failure: PermanentDeletionRecoveryFailure): string {
+  if (failure.postId !== null) {
+    return t('settings.notices.deletionRecovery.postLabel', { postId: failure.postId });
   }
 
-  const rawValue = window.localStorage.getItem(SCAN_ERROR_NOTICE_STORAGE_KEY);
-  if (!rawValue) {
-    return null;
-  }
-
-  try {
-    const parsed = JSON.parse(rawValue) as { scanId?: unknown; dismissedUntil?: unknown };
-    if (
-      typeof parsed.scanId !== 'number' ||
-      !Number.isFinite(parsed.scanId) ||
-      typeof parsed.dismissedUntil !== 'number' ||
-      !Number.isFinite(parsed.dismissedUntil)
-    ) {
-      return null;
-    }
-
-    return {
-      scanId: parsed.scanId,
-      dismissedUntil: parsed.dismissedUntil
-    };
-  } catch {
-    return null;
-  }
+  return failure.operationId ?? failure.journalName;
 }
 
-const dismissedScanErrorNotice = ref(loadDismissedScanErrorNotice());
 const dismissedIgnoredRootMediaNotice = ref(loadDismissedIgnoredRootMediaNotice());
 const dismissedStoriesMigrationNotice = ref(loadDismissedStoriesNotice(STORIES_MIGRATION_NOTICE_STORAGE_KEY));
 const dismissedStoriesAnnouncement = ref(loadDismissedStoriesNotice(STORIES_ANNOUNCEMENT_STORAGE_KEY));
@@ -3285,6 +3375,29 @@ const lastScanChangeSummary = computed(() => {
 
   return `${formatCount(lastCompletedScan.value.new_files)} ${t('settings.status.lastScan.changeValues.new')}\n${formatCount(lastCompletedScan.value.updated_files)} ${t('settings.status.lastScan.changeValues.updated')}\n${formatCount(lastCompletedScan.value.removed_files)} ${t('settings.status.lastScan.changeValues.removed')}`;
 });
+const rawRecentScanIssues = computed<ScanRunSummary[] | undefined>(
+  () => adminStats.value?.scan.recentIssues ?? appStore.stats?.scan.recentIssues
+);
+const unacknowledgedScanIssues = computed<ScanRunSummary[]>(() => {
+  const issues = rawRecentScanIssues.value ?? [];
+  return issues.filter((result) => !appStore.isScanResultAcknowledged(result));
+});
+
+function isScanIssueUnacknowledged(scanRun: ScanRunSummary | null): boolean {
+  if (!scanRun || appStore.isScanResultAcknowledged(scanRun)) {
+    return false;
+  }
+
+  const recentIssues = rawRecentScanIssues.value;
+  if (Array.isArray(recentIssues)) {
+    const targetKey = scanResultIdentityKey(scanRun);
+    return unacknowledgedScanIssues.value.some((entry) => scanResultIdentityKey(entry) === targetKey);
+  }
+
+  // Wait for admin stats when available so previously acknowledged server issues do not flash on load.
+  return !loadingAdminStats.value;
+}
+
 const showScanErrorNotice = computed(() => {
   if (appStore.isLibraryUnavailable || appStore.isScanning) {
     return false;
@@ -3294,23 +3407,43 @@ const showScanErrorNotice = computed(() => {
     return false;
   }
 
-  const dismissed = dismissedScanErrorNotice.value;
-  if (!dismissed) {
-    return true;
-  }
-
-  if (dismissed.scanId !== lastCompletedScan.value.id) {
-    return true;
-  }
-
-  return Date.now() >= dismissed.dismissedUntil;
+  return isScanIssueUnacknowledged(lastCompletedScan.value);
 });
 const showScanWarningNotice = computed(() =>
   !appStore.isLibraryUnavailable &&
   !appStore.isScanning &&
   lastCompletedScan.value?.status === 'completed' &&
-  (lastCompletedScan.value.warning_count ?? 0) > 0
+  (lastCompletedScan.value.warning_count ?? 0) > 0 &&
+  isScanIssueUnacknowledged(lastCompletedScan.value)
 );
+const earlierUnacknowledgedScanIssues = computed<ScanRunSummary[]>(() => {
+  const shownPrimaryKey =
+    (showScanErrorNotice.value || showScanWarningNotice.value) && lastCompletedScan.value
+      ? scanResultIdentityKey(lastCompletedScan.value)
+      : null;
+
+  return unacknowledgedScanIssues.value.filter(
+    (entry) => !shownPrimaryKey || scanResultIdentityKey(entry) !== shownPrimaryKey
+  );
+});
+const showEarlierScanIssuesNotice = computed(
+  () => !appStore.isLibraryUnavailable && !appStore.isScanning && earlierUnacknowledgedScanIssues.value.length > 0
+);
+
+function formatScanIssueStatus(status: string): string {
+  switch (status) {
+    case 'completed':
+      return t('settings.status.lastScan.statusValues.completed');
+    case 'completed_with_errors':
+      return t('settings.status.lastScan.statusValues.completedWithErrors');
+    case 'failed':
+      return t('settings.status.lastScan.statusValues.failed');
+    case 'running':
+      return t('settings.status.lastScan.statusValues.running');
+    default:
+      return status.replaceAll('_', ' ');
+  }
+}
 const ignoredRootMediaCount = computed(() => appStore.stats?.libraryIndex.ignoredRootMediaCount ?? 0);
 const showIgnoredRootMediaNotice = computed(() => {
   if (appStore.isLibraryUnavailable || (appStore.stats?.folders ?? 0) === 0 || ignoredRootMediaCount.value === 0) {
@@ -3384,21 +3517,52 @@ const legacyDerivativeMigrationMessage = computed(() => {
     : t('settings.library.legacyMigration.messageOther', { count: formatCount(count) });
 });
 
-function dismissScanErrorNotice() {
-  const scanId = lastCompletedScan.value?.id;
-  if (!scanId) {
+async function acknowledgeScanNoticeResults(results: readonly ScanRunSummary[]) {
+  if (results.length === 0) {
     return;
   }
 
-  const nextDismissal = {
-    scanId,
-    dismissedUntil: Date.now() + NOTICE_DISMISS_MS
-  };
-
-  dismissedScanErrorNotice.value = nextDismissal;
-  if (typeof window !== 'undefined') {
-    window.localStorage.setItem(SCAN_ERROR_NOTICE_STORAGE_KEY, JSON.stringify(nextDismissal));
+  const saved = await appStore.acknowledgeScanResults(results);
+  if (!saved) {
+    return;
   }
+
+  if (adminStats.value?.scan) {
+    const nextIssues = appStore.stats?.scan.recentIssues ?? (adminStats.value.scan.recentIssues ?? []).filter(
+      (entry) => !appStore.isScanResultAcknowledged(entry)
+    );
+    adminStats.value = {
+      ...adminStats.value,
+      scan: {
+        ...adminStats.value.scan,
+        recentIssues: nextIssues
+      }
+    };
+  }
+
+  if (typeof window !== 'undefined') {
+    window.localStorage.removeItem(SCAN_ERROR_NOTICE_STORAGE_KEY);
+  }
+}
+
+async function dismissScanErrorNotice() {
+  if (!lastCompletedScan.value) {
+    return;
+  }
+
+  await acknowledgeScanNoticeResults([lastCompletedScan.value]);
+}
+
+async function dismissScanWarningNotice() {
+  if (!lastCompletedScan.value) {
+    return;
+  }
+
+  await acknowledgeScanNoticeResults([lastCompletedScan.value]);
+}
+
+async function acknowledgeEarlierScanIssues() {
+  await acknowledgeScanNoticeResults(earlierUnacknowledgedScanIssues.value);
 }
 
 function loadDismissedIgnoredRootMediaNotice(): { galleryRoot: string; ignoredRootMediaCount: number; dismissedUntil: number } | null {
@@ -4004,6 +4168,14 @@ async function loadAdminStats(generation?: number) {
 
   if (!appStore.stats && !appStore.loadingStats) {
     hydrateAppStoreFromAdminStats(stats);
+  } else if (appStore.stats && stats.scan.recentIssues !== undefined) {
+    appStore.stats = {
+      ...appStore.stats,
+      scan: {
+        ...appStore.stats.scan,
+        recentIssues: stats.scan.recentIssues
+      }
+    };
   }
 
   if (!excludedFoldersHydrated.value || savingGeneralSettings.value || !excludedFoldersDirty.value) {
