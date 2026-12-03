@@ -89,6 +89,9 @@ export default defineConfig(async ({ command, mode }) => {
   const devClientPort = Number.parseInt(env.DEV_CLIENT_PORT ?? '4141', 10);
   const devHost = resolveDevelopmentHost(env.DEV_CLIENT_HOST);
   const isVitest = process.env.VITEST === 'true';
+  // ci-browser-smoke sets VITEST=true only to skip dev port probing while running
+  // Vite in development mode for real browser rendering (which needs virtual:uno.css).
+  const isVitestUnitRun = isVitest && mode === 'test';
   const resolvedDevClientPort = command === 'serve' && !isVitest ? await resolveDevClientPort(devClientPort, devHost) : devClientPort;
   const nodeEnvironmentTestGlobs = [
     'src/api/{companion-grants,creator-sync,first-collection,http,local-admission,managed-creators,source-evidence}.test.ts',
@@ -126,7 +129,7 @@ export default defineConfig(async ({ command, mode }) => {
         ...['DATA_ROOT', 'GALLERY_ROOT', 'DB_DIR', 'THUMBNAILS_DIR', 'PREVIEWS_DIR']
           .map(key => path.resolve(repositoryRoot, env[key] || 'data'))
       ]),
-      ...(!isVitest ? [UnoCSS()] : []),
+      ...(!isVitestUnitRun ? [UnoCSS()] : []),
       vue({
         template: {
           compilerOptions: {
