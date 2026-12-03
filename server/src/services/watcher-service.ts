@@ -108,7 +108,8 @@ class WatcherService {
       this.pendingPaths.clear();
       this.fullRescanRequested = false;
 
-      const batchPromise = (async () => {
+      let batchPromise: Promise<void> | null = null;
+      batchPromise = (async () => {
         try {
           if (this.watcher !== watcher || shutdownCoordinator.isDraining()) {
             return;
