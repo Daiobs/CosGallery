@@ -25,6 +25,7 @@ describe.sequential('video derivative strategy', () => {
   let appConfig: AppConfigModule['appConfig'];
   let generateDerivatives: DerivativeServiceModule['generateDerivatives'];
   let generatePreviewDerivative: DerivativeServiceModule['generatePreviewDerivative'];
+  let parseAudioDecoderCodecs: DerivativeServiceModule['parseAudioDecoderCodecs'];
   let writeVideoPreview: DerivativeServiceModule['writeVideoPreview'];
 
   beforeAll(async () => {
@@ -42,7 +43,12 @@ describe.sequential('video derivative strategy', () => {
     vi.resetModules();
 
     ({ appConfig } = await import('../src/config/env.js'));
-    ({ generateDerivatives, generatePreviewDerivative, writeVideoPreview } = await import('../src/services/derivative-service.js'));
+    ({
+      generateDerivatives,
+      generatePreviewDerivative,
+      parseAudioDecoderCodecs,
+      writeVideoPreview
+    } = await import('../src/services/derivative-service.js'));
   });
 
   afterAll(async () => {
@@ -266,6 +272,58 @@ describe.sequential('video derivative strategy', () => {
     expect(conversion?.[1]).not.toContain('0:a?');
     expect(conversion?.[1].at(-1)).not.toBe(output);
     expect(await fs.readFile(output, 'utf8')).toBe('valid-preview');
+  });
+
+  it('parses Windows CRLF ffmpeg -decoders output and ignores header legend rows', async () => {
+    const crlfDecodersOutput = [
+      'Decoders:',
+      ' V..... = Video',
+      ' A..... = Audio',
+      ' S..... = Subtitle',
+      ' ------',
+      ' V....D h264                 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10',
+      ' A....D aac                  AAC (Advanced Audio Coding)',
+      ' A....D aac_fixed            AAC (Advanced Audio Coding) (codec aac)',
+      ' A....D mp3float             MP3 (MPEG audio layer 3) (codec mp3)',
+      ' A....D pcm_s16le            PCM signed 16-bit little-endian',
+      ''
+    ].join('\r\n');
+
+    const parsed = parseAudioDecoderCodecs(crlfDecodersOutput);
+    expect(parsed.has('aac')).toBe(true);
+    expect(parsed.has('mp3')).toBe(true);
+    expect(parsed.has('pcm_s16le')).toBe(true);
+    expect(parsed.has('=')).toBe(false);
+    expect(parsed.has('h264')).toBe(false);
+    expect(parsed.has('mp3float')).toBe(false);
+
+    const originalFfmpegPath = appConfig.ffmpegPath;
+    (appConfig as { ffmpegPath: string }).ffmpegPath = 'ffmpeg-win-crlf.exe';
+    try {
+      const baseMock = createExecFileAsyncMock({
+        streams: [
+          { index: 0, codec_type: 'video', codec_name: 'hevc' },
+          { index: 1, codec_type: 'audio', codec_name: 'apac' },
+          { index: 2, codec_type: 'audio', codec_name: 'aac' }
+        ]
+      });
+      execFileAsyncMock.mockImplementation(async (command: string, args: string[]) => {
+        if (args.includes('-decoders')) {
+          return { stdout: crlfDecodersOutput, stderr: '' };
+        }
+        return baseMock(command, args);
+      });
+
+      const output = path.join(tempRoot, 'windows-crlf-audio.mp4');
+      await writeVideoPreview('source-win.mov', output);
+      const conversion = execFileAsyncMock.mock.calls.find(
+        ([command, args]) => command === 'ffmpeg-win-crlf.exe' && args.includes('-i')
+      );
+      expect(conversion?.[1]).toContain('0:2');
+      expect(await fs.readFile(output, 'utf8')).toBe('valid-preview');
+    } finally {
+      (appConfig as { ffmpegPath: string }).ffmpegPath = originalFfmpegPath;
+    }
   });
 
   it('preserves silent videos without requiring an audio decoder', async () => {
