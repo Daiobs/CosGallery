@@ -19,6 +19,7 @@
       :key="item.id"
       :ref="setPanelRef(item.id)"
       class="reel-deck__panel"
+      :data-reel-id="item.id"
     >
       <ReelPlayerCard
         v-if="isWithinWindow(index)"
@@ -212,7 +213,7 @@ function handleScroll() {
   scheduleActiveUpdate();
 }
 
-function scrollToIndex(index: number) {
+function scrollToIndex(index: number, behavior: ScrollBehavior = 'smooth') {
   const nextItem = props.items[index];
   const scroller = scrollerElement.value;
   if (!nextItem || !scroller) {
@@ -224,10 +225,16 @@ function scrollToIndex(index: number) {
     return;
   }
 
-  scroller.scrollTo({
-    top: panel.offsetTop,
-    behavior: 'smooth'
-  });
+  const topInset = parseFloat(getComputedStyle(scroller).scrollPaddingTop) || 0;
+  const targetTop = Math.max(0, panel.offsetTop - topInset);
+  if (typeof scroller.scrollTo === 'function') {
+    scroller.scrollTo({
+      top: targetTop,
+      behavior
+    });
+  } else {
+    scroller.scrollTop = targetTop;
+  }
 }
 
 function navigateByOffset(offset: number) {
@@ -243,6 +250,11 @@ function navigateByOffset(offset: number) {
   const nextIndex = Math.min(props.items.length - 1, Math.max(0, activeIndex + offset));
   if (nextIndex === activeIndex) {
     wheelDeltaAccumulator = 0;
+    // A bounded overlap batch can add no panels. Allow a deliberate Next
+    // interaction at the tail to resume fetching from its advanced cursor.
+    if (offset > 0) {
+      emit('prefetch', activeIndex);
+    }
     return;
   }
 
@@ -250,6 +262,14 @@ function navigateByOffset(offset: number) {
   wheelDeltaAccumulator = 0;
   scheduleNavigationFallbackUnlock();
   scrollToIndex(nextIndex);
+}
+
+function scrollToReel(id: number) {
+  const index = props.items.findIndex((item) => item.id === id);
+  if (index >= 0) {
+    scrollToIndex(index, 'instant');
+    scheduleActiveUpdate();
+  }
 }
 
 function goToPrevious() {
@@ -345,7 +365,11 @@ onMounted(async () => {
   }
 
   window.addEventListener('keydown', handleKeydown);
-  scheduleActiveUpdate();
+  if (props.activeReelId !== null) {
+    scrollToReel(props.activeReelId);
+  } else {
+    scheduleActiveUpdate();
+  }
 });
 
 onBeforeUnmount(() => {
@@ -363,7 +387,8 @@ onBeforeUnmount(() => {
 defineExpose({
   goToPrevious,
   goToNext,
-  navigateByWheel
+  navigateByWheel,
+  scrollToReel
 });
 </script>
 

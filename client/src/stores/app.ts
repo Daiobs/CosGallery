@@ -34,6 +34,7 @@ interface AppState {
   // Creator identities for recent navigation, with legacy slugs supported during migration.
   recentOpenedCreatorKeys: string[];
   imageModalBackgroundPath: string | null;
+  reelModalBackgroundPath: string | null;
   statsPollFailures: number;
   statsPollTimer: number | null;
   statsPollInFlight: boolean;
@@ -113,6 +114,7 @@ export const useAppStore = defineStore('app', {
     recentOpenedFolderSlugs: [],
     recentOpenedCreatorKeys: [],
     imageModalBackgroundPath: null,
+    reelModalBackgroundPath: null,
     statsPollFailures: 0,
     statsPollTimer: null,
     statsPollInFlight: false,
@@ -303,6 +305,14 @@ export const useAppStore = defineStore('app', {
       this.imageModalBackgroundPath = null;
     },
 
+    setReelModalBackground(path: string) {
+      this.reelModalBackgroundPath = path;
+    },
+
+    clearReelModalBackground() {
+      this.reelModalBackgroundPath = null;
+    },
+
     isScanResultAcknowledged(result: Pick<ScanRunSummary, 'id' | 'started_at' | 'finished_at'>): boolean {
       return this.acknowledgedScanResults.includes(scanResultIdentityKey(result));
     },
@@ -474,6 +484,7 @@ export const useAppStore = defineStore('app', {
       this.loadingStats = false;
       this.error = null;
       this.imageModalBackgroundPath = null;
+      this.reelModalBackgroundPath = null;
       this.acknowledgedScanResults = [];
       this.scanAcknowledgementPending = false;
       this.scanAcknowledgementError = false;

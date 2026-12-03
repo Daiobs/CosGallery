@@ -61,6 +61,8 @@ import type {
   PlaybackStrategy,
   PostMediaItem,
   PostRecord,
+  ReelCandidate,
+  ReelItem,
   SharedFeedItem,
   SharedFolderSummary,
   SharedImageDetail,
@@ -745,6 +747,25 @@ function mapFeedImage(image: IndexedFeedImage): FeedImage {
   return {
     ...mapFeedCover(image),
     mediaItems: mapPostMediaItems(image.mediaItems)
+  };
+}
+
+function mapReelCandidate(row: ReelCandidate): ReelItem {
+  const { sourceIdentity: _sourceIdentity, scopedPreviewUrl, likedAt: _likedAt, ...candidate } = row;
+  const mapped = mapFeedImage(candidate);
+  return {
+    ...mapped,
+    postType: mapped.postType ?? 'single',
+    itemCount: mapped.itemCount ?? 1,
+    previewUrl: scopedPreviewUrl,
+    mediaId: candidate.mediaId,
+    postId: candidate.postId,
+    mediaPosition: candidate.mediaPosition,
+    creatorId: candidate.creatorId,
+    mimeType: candidate.mimeType,
+    fileSize: candidate.fileSize,
+    originalDownloadUrl: candidate.originalDownloadUrl,
+    mediaItems: mapped.mediaItems ?? []
   };
 }
 
@@ -1936,14 +1957,17 @@ export const galleryService = {
       ...payload,
       page,
       limit,
-      items: payload.items.map(({ sourceIdentity, scopedPreviewUrl, likedAt, ...candidate }) => ({
-        ...mapFeedImage(candidate),
-        previewUrl: scopedPreviewUrl,
-        mediaId: candidate.mediaId,
-        postId: candidate.postId,
-        mediaPosition: candidate.mediaPosition
-      }))
+      items: payload.items.map(mapReelCandidate)
     };
+  },
+
+  getReelByMediaId(mediaId: number): ReelItem | null {
+    if (!storageService.getState().libraryAvailable) {
+      return null;
+    }
+
+    const candidate = imageRepository.listVisibleVideoCandidatesByIds([mediaId])[0];
+    return candidate ? mapReelCandidate(candidate) : null;
   },
 
   searchMedia(query: string, page: number, limit: number) {

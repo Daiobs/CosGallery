@@ -6,12 +6,15 @@
     :class="{
       'app-shell--standalone': isStandaloneDisplay,
       'app-shell--sidebar-expanded': sidebarExpanded,
+      'app-shell--home': isHomeShell,
       'app-shell--explore': isExploreShell,
       'app-shell--reels': isReelsShell
     }"
   >
     <!-- Sidebar: fixed on desktop, hidden on mobile -->
     <SidebarNav
+      :inert="isHomeReelOverlay || undefined"
+      :aria-hidden="isHomeReelOverlay ? 'true' : undefined"
       class="hidden md:flex fixed top-0 left-0 h-screen z-30"
       :expanded="sidebarExpanded"
       @expanded-change="sidebarExpanded = $event"
@@ -19,7 +22,11 @@
     />
     <!-- Content: margin-left matches sidebar width on desktop -->
     <div class="app-shell__content flex flex-1 min-h-screen min-w-0 flex-col">
-      <TopNav @open-display-preferences="openDisplayPreferences" />
+      <TopNav
+        :inert="isHomeReelOverlay || undefined"
+        :aria-hidden="isHomeReelOverlay ? 'true' : undefined"
+        @open-display-preferences="openDisplayPreferences"
+      />
       <main
         class="app-shell__main flex-1 min-h-0"
         :class="[
@@ -114,8 +121,12 @@ const { t } = useI18n();
 const sidebarExpanded = ref(false);
 const isStandaloneDisplay = ref(false);
 const displayPreferencesAnchor = shallowRef<HTMLButtonElement | null>(null);
+const isHomeReelOverlay = computed(
+  () => route.name === 'reels' && route.query.from === 'home' && Boolean(appStore.reelModalBackgroundPath)
+);
+const isHomeShell = computed(() => route.name === 'home' || isHomeReelOverlay.value);
 const isExploreShell = computed(() => route.meta.shell === 'explore');
-const isReelsShell = computed(() => route.meta.shell === 'reels');
+const isReelsShell = computed(() => route.meta.shell === 'reels' && !isHomeReelOverlay.value);
 const isImmersiveShell = computed(() => isExploreShell.value || isReelsShell.value);
 const activeScan = computed(() => appStore.stats?.scan ?? null);
 const showStickyScanStatus = computed(() => Boolean(activeScan.value?.isScanning));
@@ -139,13 +150,14 @@ const stickyScanMetricLine = computed(() => getScanMetricLine(activeScan.value))
 const stickyScanBarState = computed(() => getScanBarState(activeScan.value));
 
 function openDisplayPreferences(anchor: HTMLButtonElement) {
+  if (isHomeReelOverlay.value) return;
   displayPreferencesAnchor.value = anchor;
 }
 
 async function closeDisplayPreferences(restoreFocus = true) {
   const anchor = displayPreferencesAnchor.value;
   displayPreferencesAnchor.value = null;
-  if (!restoreFocus || !anchor) return;
+  if (!restoreFocus || !anchor || isHomeReelOverlay.value) return;
   await nextTick();
   const isMobileViewport = window.matchMedia?.('(max-width: 767.98px)').matches ?? false;
   const target = anchor.getClientRects().length
@@ -160,6 +172,12 @@ watch(
     void closeDisplayPreferences(false);
   }
 );
+
+watch(isHomeReelOverlay, (overlayOpen) => {
+  if (overlayOpen) {
+    void closeDisplayPreferences(false);
+  }
+});
 
 onMounted(() => {
   const navigatorWithStandalone = navigator as Navigator & { standalone?: boolean };
@@ -224,6 +242,18 @@ onMounted(() => {
 @media (prefers-reduced-motion: reduce) {
   .app-shell {
     --sidebar-width-duration: 0ms;
+  }
+}
+
+/* The mobile nav ends at 768px while UnoCSS md starts at 980px.
+   Keep desktop navigation visible across the intermediate tablet/portrait range. */
+@media (min-width: 768px) and (max-width: 979.98px) {
+  .app-shell :deep(> .sidebar) {
+    display: flex;
+  }
+
+  .app-shell :deep(.mobile-nav) {
+    display: none;
   }
 }
 

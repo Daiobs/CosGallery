@@ -127,4 +127,63 @@ describe('sidebar interaction state', () => {
     await flushPromises();
     expect(document.body.querySelector('dialog.display-preferences-dialog')).toBeNull();
   });
+
+  it('keeps home shell active, marks nav inert, and auto-closes DisplayPreferencesDialog during a Home Reel overlay', async () => {
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const appStore = useAppStore(pinia);
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', name: 'home', component: { template: '<p>Home</p>' } },
+        { path: '/reels/:id?', name: 'reels', meta: { shell: 'reels' }, component: { template: '<p>Reels</p>' } }
+      ]
+    });
+
+    await router.push('/');
+    await router.isReady();
+
+    const wrapper = mount(AppShell, {
+      global: {
+        plugins: [pinia, router],
+        stubs: {
+          SidebarNav: {
+            emits: ['open-display-preferences'],
+            template: '<aside data-test="sidebar"><button data-test="open-display-prefs" @click="$emit(\'open-display-preferences\', $event.currentTarget)">More</button></aside>'
+          },
+          TopNav: { template: '<nav data-test="top-nav" />' }
+        }
+      }
+    });
+    await flushPromises();
+
+    // Open DisplayPreferencesDialog on Home, then open Home Reel overlay -> dialog must auto-dismiss.
+    await wrapper.get('[data-test="open-display-prefs"]').trigger('click');
+    await flushPromises();
+    expect(document.body.querySelector('dialog.display-preferences-dialog')).not.toBeNull();
+
+    appStore.setReelModalBackground('/');
+    await router.push('/reels/42?from=home');
+    await flushPromises();
+
+    expect(document.body.querySelector('dialog.display-preferences-dialog')).toBeNull();
+    expect(wrapper.get('.app-shell').classes()).toContain('app-shell--home');
+    expect(wrapper.get('.app-shell').classes()).not.toContain('app-shell--reels');
+    expect(wrapper.get('[data-test="sidebar"]').attributes('inert')).toBeDefined();
+    expect(wrapper.get('[data-test="sidebar"]').attributes('aria-hidden')).toBe('true');
+    expect(wrapper.get('[data-test="top-nav"]').attributes('inert')).toBeDefined();
+    expect(wrapper.get('[data-test="top-nav"]').attributes('aria-hidden')).toBe('true');
+
+    // Standalone Reels drops home shell and restores interactive nav.
+    appStore.clearReelModalBackground();
+    await router.push('/reels/42');
+    await flushPromises();
+
+    expect(wrapper.get('.app-shell').classes()).toContain('app-shell--reels');
+    expect(wrapper.get('.app-shell').classes()).not.toContain('app-shell--home');
+    expect(wrapper.get('[data-test="sidebar"]').attributes('inert')).toBeUndefined();
+    expect(wrapper.get('[data-test="sidebar"]').attributes('aria-hidden')).toBeUndefined();
+    expect(wrapper.get('[data-test="top-nav"]').attributes('inert')).toBeUndefined();
+    expect(wrapper.get('[data-test="top-nav"]').attributes('aria-hidden')).toBeUndefined();
+  });
 });

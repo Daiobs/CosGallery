@@ -209,6 +209,7 @@ describe.sequential('reels feed', () => {
       }
       expect(imageRepository.listVisibleVideoCandidates()).toEqual([]);
       expect(imageRepository.listVisibleVideoCandidatesByIds([video.id])).toEqual([]);
+      expect(galleryService.getReelByMediaId(video.id)).toBeNull();
       expect(imageRepository.countVisibleVideoCandidates()).toBe(0);
       expect(postRepository.getReelPlaybackMedia(video.id)).toBeUndefined();
       if (mode === 'secondary') expect(postRepository.getGalleryPlaybackMedia(video.id)?.id).toBe(video.id);
@@ -235,6 +236,80 @@ describe.sequential('reels feed', () => {
     const page2=galleryService.getReels(2,1,'recent',7,{},page1.nextCursor!);
     expect(page2.items).toEqual([]);
     expect(imageRepository.listVisibleVideoCandidatesByIds([second.id])[0]).toMatchObject({postId:newOwner.id});
+  });
+
+  it('looks up a single reel by mediaId with identical shape to getReels and never falls back to postId', async () => {
+    const { databaseManager } = await import('../src/db/database.js');
+    const { postRepository } = await import('../src/db/repositories.js');
+    const { storageService } = await import('../src/services/storage-service.js');
+    const db = databaseManager.connection;
+
+    // Reserve a post ID so standalone post.id differs from video.id.
+    const fillerPhoto = await createIndexedMedia('lookup', 'photo.jpg', 1_778_400_005_000);
+    const standaloneVideo = await createIndexedMedia('lookup', 'standalone.mp4', 1_778_400_004_000);
+    const carouselCover = await createIndexedMedia('lookup', 'album-photo.jpg', 1_778_400_003_000);
+    const carouselVideo = await createIndexedMedia('lookup', 'nested.mp4', 1_778_400_002_000);
+    const trashedVideo = await createIndexedMedia('lookup', 'trashed.mp4', 1_778_400_001_000);
+
+    const standalonePost = postRepository.findByImageId(standaloneVideo.id)!;
+    // Shift post ID away from image ID to verify no postId fallback occurs.
+    const shiftedPostId = standalonePost.id + 500;
+    db.prepare('INSERT INTO posts(id, folder_id, source_path, post_type, caption, content_rating, sort_timestamp, is_deleted, is_trashed) SELECT ?, folder_id, source_path || \'-shifted\', post_type, caption, content_rating, sort_timestamp, is_deleted, is_trashed FROM posts WHERE id = ?').run(shiftedPostId, standalonePost.id);
+    db.prepare('UPDATE post_items SET post_id = ? WHERE post_id = ?').run(shiftedPostId, standalonePost.id);
+    db.prepare('DELETE FROM posts WHERE id = ?').run(standalonePost.id);
+
+    const carouselPost = postRepository.findByImageId(carouselCover.id)!;
+    const oldCarouselVideoPost = postRepository.findByImageId(carouselVideo.id)!;
+    db.prepare('DELETE FROM post_items WHERE post_id = ?').run(oldCarouselVideoPost.id);
+    db.prepare('DELETE FROM posts WHERE id = ?').run(oldCarouselVideoPost.id);
+    db.prepare("UPDATE posts SET post_type = 'carousel' WHERE id = ?").run(carouselPost.id);
+    db.prepare('INSERT INTO post_items(post_id, image_id, position) VALUES(?, ?, 2)').run(carouselPost.id, carouselVideo.id);
+
+    expect(imageRepository.moveToTrash(trashedVideo.id)).toBe(true);
+
+    const feed = galleryService.getReels(1, 10, 'recent', 1);
+    const standaloneFromFeed = feed.items.find((item) => item.mediaId === standaloneVideo.id)!;
+    const carouselFromFeed = feed.items.find((item) => item.mediaId === carouselVideo.id)!;
+
+    const standaloneSingle = galleryService.getReelByMediaId(standaloneVideo.id);
+    const carouselSingle = galleryService.getReelByMediaId(carouselVideo.id);
+
+    expect(standaloneSingle).toEqual(standaloneFromFeed);
+    expect(standaloneSingle).toMatchObject({
+      id: standaloneVideo.id,
+      mediaId: standaloneVideo.id,
+      postId: shiftedPostId,
+      mediaPosition: 1,
+      mediaType: 'video',
+      mimeType: 'video/mp4',
+      fileSize: 2048
+    });
+    expect(standaloneSingle?.mediaItems).toHaveLength(1);
+    expect(standaloneSingle?.previewUrl).toContain(`/api/reels/media/${standaloneVideo.id}/preview?v=`);
+    expect(standaloneSingle?.originalDownloadUrl).toContain(`/api/reels/media/${standaloneVideo.id}/original?v=`);
+
+    expect(carouselSingle).toEqual(carouselFromFeed);
+    expect(carouselSingle).toMatchObject({
+      id: carouselVideo.id,
+      mediaId: carouselVideo.id,
+      postId: carouselPost.id,
+      mediaPosition: 2
+    });
+    expect(carouselSingle?.mediaItems).toHaveLength(1);
+
+    // Must never fall back from mediaId to postId, and must exclude photos/trashed/missing.
+    expect(galleryService.getReelByMediaId(shiftedPostId)).toBeNull();
+    expect(galleryService.getReelByMediaId(carouselPost.id)).toBeNull();
+    expect(galleryService.getReelByMediaId(fillerPhoto.id)).toBeNull();
+    expect(galleryService.getReelByMediaId(trashedVideo.id)).toBeNull();
+    expect(galleryService.getReelByMediaId(999_999)).toBeNull();
+
+    // Returns null when storage is unavailable.
+    vi.spyOn(storageService, 'getState').mockReturnValue({
+      libraryAvailable: false,
+      reason: 'offline'
+    } as ReturnType<typeof storageService.getState>);
+    expect(galleryService.getReelByMediaId(standaloneVideo.id)).toBeNull();
   });
 
   async function createIndexedMedia(

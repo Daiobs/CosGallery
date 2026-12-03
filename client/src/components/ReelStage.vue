@@ -73,7 +73,7 @@ const stageRatio = computed(() => {
   }
 }
 
-@media (max-width: 768px) {
+@media (max-width: 767.98px) {
   .reel-player-card {
     --reel-stage-gap: 0;
     --reel-stage-inline-gap: 0;

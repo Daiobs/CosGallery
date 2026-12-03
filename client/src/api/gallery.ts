@@ -54,6 +54,7 @@ import type {
   PlacesPrepareResult,
   PlacesRebuildResult,
   PlacesStatus,
+  ReelItem,
   ReelsFeedMode,
   RestoreImageResult,
   RebuildLibraryResult,
@@ -77,6 +78,10 @@ export function fetchFeed(page = 1, limit = 24, mode: FeedMode = 'random', seed?
   }
 
   return requestJson<PaginatedFeed>(`/api/feed?${params.toString()}`);
+}
+
+export function fetchReel(mediaId: number) {
+  return requestJson<ReelItem>(`/api/reels/media/${mediaId}`);
 }
 
 export function fetchReelPlayback(mediaId: number, signal?: AbortSignal, fallback = false) {

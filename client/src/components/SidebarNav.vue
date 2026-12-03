@@ -58,13 +58,13 @@
         <a
           :href="href"
           class="sidebar__link sidebar-item"
-          :class="isActive ? sidebarActiveClass : ''"
+          :class="isActive || isHomeReelOverlay ? sidebarActiveClass : ''"
           @click="navigate"
         >
           <span
             class="sidebar__icon flex-shrink-0 w-[1.45rem] h-[1.45rem]"
             :class="
-              isActive ? 'i-fluent-home-16-filled' : 'i-fluent-home-16-regular'
+              isActive || isHomeReelOverlay ? 'i-fluent-home-16-filled' : 'i-fluent-home-16-regular'
             "
             aria-hidden="true"
           />
@@ -83,13 +83,13 @@
         <a
           :href="href"
           class="sidebar__link sidebar-item"
-          :class="isActive ? sidebarActiveClass : ''"
+          :class="isActive && !isHomeReelOverlay ? sidebarActiveClass : ''"
           @click="navigate"
         >
           <span
             class="sidebar__icon flex-shrink-0 w-[1.45rem] h-[1.45rem]"
             :class="
-              isActive
+              isActive && !isHomeReelOverlay
                 ? 'i-fluent-play-circle-24-filled'
                 : 'i-fluent-play-circle-24-regular'
             "
@@ -394,6 +394,10 @@ import { readSidebarInteraction, readSidebarClickExpanded, saveSidebarPreference
 
   const showPlacesNav = computed(() =>
     placesStore.items.length > 0 && placesStore.listError === null,
+  )
+  // Until reload, opening a Reel from Home retains Home navigation context.
+  const isHomeReelOverlay = computed(() =>
+    route.name === 'reels' && route.query.from === 'home' && Boolean(appStore.reelModalBackgroundPath),
   )
   const isPlacesRoute = computed(() =>
     route.name === "places" || route.name === "place",

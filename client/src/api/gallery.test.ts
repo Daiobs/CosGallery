@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { fetchPostSummary, fetchReels, fetchReelPlayback, fetchGalleryVideoPlayback, addImageToCollection, fetchCosGalleryCreators, fetchCreatorGalleryLabels, updateCreatorGalleryLabels, fetchLocalIngestInboxCreators, fetchSharedImage, fetchSharedPost } from './gallery';
+import { fetchPostSummary, fetchReel, fetchReels, fetchReelPlayback, fetchGalleryVideoPlayback, addImageToCollection, fetchCosGalleryCreators, fetchCreatorGalleryLabels, updateCreatorGalleryLabels, fetchLocalIngestInboxCreators, fetchSharedImage, fetchSharedPost } from './gallery';
 
 describe('post and image API namespaces', () => {
   afterEach(() => {
@@ -13,6 +13,7 @@ describe('post and image API namespaces', () => {
     await fetchReelPlayback(901,undefined,true);expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/reels/media/901/playback?fallback=1');
     await fetchReels(2,6,'recommended',42,{cursor:'opaque:value/next',lastFolder:'alpha'});
     const url=new URL(fetchMock.mock.calls[1]![0],'http://test.invalid');expect(url.searchParams.get('cursor')).toBe('opaque:value/next');expect(url.searchParams.get('lastFolder')).toBe('alpha');
+    await fetchReel(901);expect(fetchMock.mock.calls[2]?.[0]).toBe('/api/reels/media/901');
   });
 
   it('fetches a parent post summary without loading all album media',async()=>{

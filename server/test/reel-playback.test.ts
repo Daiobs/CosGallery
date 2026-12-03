@@ -356,6 +356,13 @@ describe.sequential('scoped reel playback resolution', () => {
     }
     const media=await request('/reels/media/:id/playback',video.image.id);
     expect(media.json.mock.calls[0][0].originalUrl).toContain(`/media/${video.image.id}/original?v=`);
+    const singleReel=await request('/reels/media/:id',video.image.id);
+    expect(singleReel.setHeader).toHaveBeenCalledWith('Cache-Control','no-store');
+    expect(singleReel.json.mock.calls[0][0]).toMatchObject({id:video.image.id,mediaId:video.image.id,postId:photo.post.id,mediaPosition:2});
+    const missingReel=await request('/reels/media/:id',photo.image.id);
+    expect(missingReel.setHeader).toHaveBeenCalledWith('Cache-Control','no-store');
+    expect(missingReel.status).toHaveBeenCalledWith(404);
+    expect(missingReel.json.mock.calls[0][0]).toEqual({code:'REEL_NOT_FOUND',message:'Reel not found.'});
     const hydrate=vi.spyOn(repositories.postRepository,'hydratePostItems');
     const summary=await request('/posts/:id/summary',photo.post.id);
     expect(summary.json.mock.calls[0][0]).toMatchObject({id:photo.post.id,representation:'summary',itemCount:2,imageCount:1,videoCount:1});
@@ -367,6 +374,7 @@ describe.sequential('scoped reel playback resolution', () => {
     db.prepare('UPDATE posts SET is_trashed=1 WHERE id=?').run(photo.post.id);
     expect((await request('/posts/:id/summary',photo.post.id)).status).toHaveBeenCalledWith(404);
     expect((await request('/reels/media/:id/playback',video.image.id)).status).toHaveBeenCalledWith(404);
+    expect((await request('/reels/media/:id',video.image.id)).status).toHaveBeenCalledWith(404);
   });
 
   it.each(['single', 'carousel'] as const)('resolves gallery %s videos through the API without probing or generating', async postType => {
@@ -385,7 +393,7 @@ describe.sequential('scoped reel playback resolution', () => {
     expect(inspect).not.toHaveBeenCalled();
   });
 
-  it.each(['/reels/1/playback', '/gallery/media/1/playback', '/gallery/media/1/original', '/gallery/media/1/remux', '/gallery/media/1/preview'])('uses existing API viewer authentication for %s without requiring admin', route => {
+  it.each(['/reels/media/1', '/reels/1/playback', '/gallery/media/1/playback', '/gallery/media/1/original', '/gallery/media/1/remux', '/gallery/media/1/preview'])('uses existing API viewer authentication for %s without requiring admin', route => {
     auth.setAdminPassword('playback-password-123');
     const req = { method: 'GET', path: route, get: () => undefined } as unknown as express.Request;
     const blocked = response();

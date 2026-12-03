@@ -941,6 +941,18 @@ router.get('/reels', (request, response) => {
   }
 });
 
+router.get('/reels/media/:id', (request, response) => {
+  const params = imageIdSchema.parse(request.params);
+  authService.setNoStoreHeaders(response);
+  const item = galleryService.getReelByMediaId(params.id);
+  if (!item) {
+    response.status(404).json({ code: 'REEL_NOT_FOUND', message: 'Reel not found.' });
+    return;
+  }
+
+  response.json(item);
+});
+
 for (const scope of ['reels', 'gallery'] as const) {
   router.get(`/${scope}/media/:id/playback`, async (request, response) => {
     const params = imageIdSchema.parse(request.params);

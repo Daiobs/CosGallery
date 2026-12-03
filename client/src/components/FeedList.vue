@@ -18,6 +18,7 @@
 
 <script setup lang="ts">
 import { computed, reactive, watch } from 'vue';
+import { useRoute } from 'vue-router';
 
 import { useFoldersStore } from '../stores/folders';
 import type { FeedItem } from '../types/api';
@@ -50,10 +51,11 @@ const emit = defineEmits<{
 }>();
 
 const foldersStore = useFoldersStore();
+const route = useRoute();
 const folderLookup = computed(() => new Map(foldersStore.items.map((folder) => [folder.slug, folder])));
 const videoVisibilityById = reactive(new Map<number, Omit<HomeVideoVisibilityChange, 'id'>>());
 const activeVideoId = computed<number | null>(() => {
-  if (props.context !== 'home') {
+  if (props.context !== 'home' || route.name === 'reels') {
     return null;
   }
 
