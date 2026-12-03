@@ -89,8 +89,13 @@ describe('App Home Reel overlay lifecycle, focus trap, and modal transitions', (
   enableAutoUnmount(afterEach);
   const histories: ReturnType<typeof createWebHistory>[] = [];
 
+  let pinia = createPinia();
+
   beforeEach(() => {
-    setActivePinia(createPinia());
+    window.history.replaceState(null, '', '/');
+    document.body.removeAttribute('style');
+    pinia = createPinia();
+    setActivePinia(pinia);
     useAuthStore().ready = true;
     vi.spyOn(useAppStore(), 'fetchStats').mockResolvedValue();
     vi.spyOn(useFoldersStore(), 'fetchFolders').mockResolvedValue();
@@ -116,6 +121,7 @@ describe('App Home Reel overlay lifecycle, focus trap, and modal transitions', (
 
   afterEach(() => {
     histories.splice(0).forEach((history) => history.destroy());
+    document.body.removeAttribute('style');
     vi.restoreAllMocks();
   });
 
@@ -146,7 +152,7 @@ describe('App Home Reel overlay lifecycle, focus trap, and modal transitions', (
     const wrapper = mount(App, {
       attachTo: document.body,
       global: {
-        plugins: [router],
+        plugins: [pinia, router],
         stubs: {
           AppShell: { template: '<main><slot /></main>' },
           AdminUnlockDialog: true
@@ -219,7 +225,7 @@ describe('App Home Reel overlay lifecycle, focus trap, and modal transitions', (
     const wrapper = mount(App, {
       attachTo: document.body,
       global: {
-        plugins: [router],
+        plugins: [pinia, router],
         stubs: {
           AppShell: { template: '<main><slot /></main>' },
           AdminUnlockDialog: true
@@ -266,7 +272,7 @@ describe('App Home Reel overlay lifecycle, focus trap, and modal transitions', (
     const wrapper = mount(App, {
       attachTo: document.body,
       global: {
-        plugins: [router],
+        plugins: [pinia, router],
         stubs: {
           AppShell: { template: '<main><slot /></main>' },
           AdminUnlockDialog: true
@@ -287,6 +293,8 @@ describe('App Home Reel overlay lifecycle, focus trap, and modal transitions', (
       state: { reelSessionKey: 'home:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }
     });
     await flushPromises();
+    expect(wrapper.find('.app__reel-modal-layer').exists()).toBe(true);
+    expect(document.body.style.position).toBe('fixed');
     expect(document.body.style.top).toBe('-910px');
 
     await router.push('/f/alpha');

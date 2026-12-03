@@ -85,6 +85,9 @@ let lockedScrollY = 0;
 let lockedBackgroundPath: string | null = null;
 let lockedBackgroundKind: ActiveModalKind = null;
 let modalScrollLocked = false;
+let isUnmounted = false;
+let focusRestoreFrame = 0;
+let clearBackgroundFrame = 0;
 const reelModalElement = ref<HTMLElement | null>(null);
 let reelModalOpener: HTMLElement | null = null;
 const previousBodyStyles = {
@@ -326,6 +329,15 @@ function unlockModalScroll(options: { restoreScroll?: boolean } = {}) {
 }
 
 onUnmounted(() => {
+  isUnmounted = true;
+  if (focusRestoreFrame) {
+    cancelAnimationFrame(focusRestoreFrame);
+    focusRestoreFrame = 0;
+  }
+  if (clearBackgroundFrame) {
+    cancelAnimationFrame(clearBackgroundFrame);
+    clearBackgroundFrame = 0;
+  }
   unlockModalScroll({ restoreScroll: false });
   appStore.stopStatsPolling();
 });
@@ -424,7 +436,7 @@ watch(
     if (isVisible) {
       reelModalOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       await nextTick();
-      if (showReelModal.value) {
+      if (!isUnmounted && showReelModal.value) {
         focusReelModal();
       }
       return;
@@ -437,8 +449,15 @@ watch(
     const opener = reelModalOpener;
     reelModalOpener = null;
     await nextTick();
-    requestAnimationFrame(() => {
-      if (route.name !== 'home') {
+    if (isUnmounted) {
+      return;
+    }
+    if (focusRestoreFrame) {
+      cancelAnimationFrame(focusRestoreFrame);
+    }
+    focusRestoreFrame = requestAnimationFrame(() => {
+      focusRestoreFrame = 0;
+      if (isUnmounted || route.name !== 'home') {
         return;
       }
 
@@ -485,12 +504,19 @@ watch(
     }
 
     await nextTick();
-    if (modalVisible.value) {
+    if (isUnmounted || modalVisible.value) {
       return;
     }
     unlockModalScroll();
 
-    requestAnimationFrame(() => {
+    if (clearBackgroundFrame) {
+      cancelAnimationFrame(clearBackgroundFrame);
+    }
+    clearBackgroundFrame = requestAnimationFrame(() => {
+      clearBackgroundFrame = 0;
+      if (isUnmounted) {
+        return;
+      }
       if (route.name !== 'image') {
         appStore.clearImageModalBackground();
       }
