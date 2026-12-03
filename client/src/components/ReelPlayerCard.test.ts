@@ -719,4 +719,34 @@ describe('ReelPlayerCard', () => {
       type: 'video/mp4'
     });
   });
+
+  it('keeps the steady 9:16 stage contract for both portrait and landscape videos without leaking dimension attrs', async () => {
+    const portraitWrapper = mount(ReelPlayerCard, {
+      props: {
+        item: { ...createReelItem(90), width: 1080, height: 1920 },
+        folder: createFolder(),
+        active: false
+      },
+      global: { stubs: globalStubs }
+    });
+    const landscapeWrapper = mount(ReelPlayerCard, {
+      props: {
+        item: { ...createReelItem(91), width: 1920, height: 1080 },
+        folder: createFolder(),
+        active: false
+      },
+      global: { stubs: globalStubs }
+    });
+
+    await flushPromises();
+
+    for (const wrapper of [portraitWrapper, landscapeWrapper]) {
+      const card = wrapper.get('article.reel-player-card');
+      expect(card.attributes('width')).toBeUndefined();
+      expect(card.attributes('height')).toBeUndefined();
+      const stage = wrapper.get('.reel-player-card__stage');
+      expect(stage.attributes('style')).toBeUndefined();
+      expect(stage.classes()).not.toContain('reel-player-card__stage--landscape');
+    }
+  });
 });

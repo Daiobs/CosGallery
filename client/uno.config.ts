@@ -92,7 +92,7 @@ export default defineConfig({
     // Nav link/button in sidebar
     [
       "sidebar-item",
-      "flex items-center gap-4 min-h-[3rem] px-[0.75rem] py-[0.7rem] border-0 rounded-[1rem] color-inherit bg-transparent cursor-pointer transition-colors duration-150 hover:bg-white/8",
+      "flex items-center gap-4 min-h-[3rem] px-[0.75rem] py-[0.7rem] border-0 rounded-[1rem] color-inherit bg-transparent cursor-pointer transition-colors duration-150 hover:bg-surface-hover",
     ],
     // Avatar circle base
     [

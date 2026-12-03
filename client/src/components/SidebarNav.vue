@@ -11,7 +11,6 @@
     <div class="sidebar__header relative flex h-12 shrink-0 items-center overflow-hidden">
       <div class="sidebar__brand relative inline-flex h-12 w-12 shrink-0 items-center justify-center rounded-[1rem] p-[0.3rem]" :title="buildIdentity">
         <span class="sidebar__brand-art pointer-events-none inline-flex items-center justify-center" aria-hidden="true">
-          <span class="absolute top-[0.16rem] left-1/2 -translate-x-1/2 text-[0.42rem] leading-none tracking-[0.08em] text-muted">{{ appVersion }}</span>
           <BrandMark />
         </span>
         <button
@@ -185,7 +184,7 @@
             >{{ likesStore.collectionLabel }}</span
           >
           <small
-            class="sidebar__badge sidebar__meta ml-auto min-w-[1.5rem] overflow-hidden whitespace-nowrap rounded-full bg-white/12 px-[0.45rem] py-[0.1rem] text-center text-[0.72rem] font-bold text-white/86"
+            class="sidebar__badge sidebar__meta ml-auto min-w-[1.5rem] overflow-hidden whitespace-nowrap rounded-full bg-[color-mix(in_srgb,var(--text)_11%,transparent)] px-[0.45rem] py-[0.1rem] text-center text-[0.72rem] font-bold text-text"
             >{{ likesStore.items.length }}</small
           >
         </a>

@@ -1,9 +1,5 @@
 <template>
-  <article
-    class="reel-player-card"
-    :class="{ 'reel-player-card--portrait': isPortrait }"
-    :style="{ '--reel-item-ratio': String(stageRatio) }"
-  >
+  <article class="reel-player-card">
     <div class="reel-player-card__stage">
       <slot />
     </div>
@@ -11,26 +7,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue';
-
-const props = withDefaults(
-  defineProps<{
-    width?: number;
-    height?: number;
-  }>(),
-  {
-    width: 9,
-    height: 16
-  }
-);
-
-const isPortrait = computed(() => props.height >= props.width);
-const stageRatio = computed(() => {
-  if (props.width > 0 && props.height > 0) {
-    return props.width / props.height;
-  }
-  return 9 / 16;
-});
+// Keep optional media dimension props accepted so callers do not leak width/height attrs onto <article>.
+// Desktop Reels always renders a fixed 9:16 steady stage (videos letterbox via object-fit: contain).
+defineProps<{
+  width?: number;
+  height?: number;
+}>();
 </script>
 
 <style scoped>
@@ -55,7 +37,7 @@ const stageRatio = computed(() => {
   height: auto;
   max-height: 100%;
   max-width: calc(100% - var(--reel-stage-inline-gap));
-  aspect-ratio: var(--reel-item-ratio, 9 / 16);
+  aspect-ratio: 9 / 16;
   overflow: hidden;
   border-radius: 0.6rem;
   background: #000;
@@ -64,11 +46,11 @@ const stageRatio = computed(() => {
 
 @supports (width: 1cqw) {
   .reel-player-card__stage {
-    /* Fit the card's actual content box, then derive height from width so
-       portrait and landscape stages preserve their natural ratio cleanly. */
+    /* Fit the card's actual content box, then derive height from width. Do not
+       independently clamp both axes: that overrides the 9:16 aspect ratio. */
     width: min(
       calc(100cqw - var(--reel-stage-inline-gap)),
-      calc(100cqh * var(--reel-item-ratio, 9 / 16))
+      calc(100cqh * 9 / 16)
     );
   }
 }
@@ -85,6 +67,7 @@ const stageRatio = computed(() => {
     height: 100%;
     max-width: none;
     max-height: none;
+    aspect-ratio: auto;
     border-radius: 0;
   }
 }

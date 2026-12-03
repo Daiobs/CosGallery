@@ -352,4 +352,53 @@ describe('sidebar interaction state', () => {
     expect(wrapper.get('[data-test="top-nav"]').attributes('inert')).toBeUndefined();
     expect(wrapper.get('[data-test="top-nav"]').attributes('aria-hidden')).toBeUndefined();
   });
+
+  it('passes aria-hidden="true" and inert onto unstubbed SidebarNav and TopNav roots during a Home Reel overlay', async () => {
+    vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const appStore = useAppStore(pinia);
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', name: 'home', component: { template: '<p>Home</p>' } },
+        { path: '/reels/:id?', name: 'reels', meta: { shell: 'reels' }, component: { template: '<p>Reels</p>' } },
+        { path: '/explore', name: 'explore', component: { template: '<p>Explore</p>' } },
+        { path: '/library', name: 'library', component: { template: '<p>Library</p>' } },
+        { path: '/places', name: 'places', component: { template: '<p>Places</p>' } },
+        { path: '/likes', name: 'likes', component: { template: '<p>Likes</p>' } },
+        { path: '/collections', name: 'collections', component: { template: '<p>Collections</p>' } },
+        { path: '/trash', name: 'trash', component: { template: '<p>Trash</p>' } },
+        { path: '/settings', name: 'settings', component: { template: '<p>Settings</p>' } },
+        { path: '/archive-catalog', name: 'archive-catalog', component: { template: '<p>Catalog</p>' } },
+        { path: '/creator-admission', name: 'creator-admission', component: { template: '<p>Admission</p>' } }
+      ]
+    });
+    await router.push('/');
+    await router.isReady();
+
+    const wrapper = mount(AppShell, {
+      attachTo: document.body,
+      global: { plugins: [pinia, router] }
+    });
+    await flushPromises();
+
+    appStore.setReelModalBackground('/');
+    await router.push('/reels/42?from=home');
+    await flushPromises();
+
+    const sidebarAside = wrapper.get('aside.sidebar');
+    const mobileNav = wrapper.get('nav.mobile-nav');
+    expect(sidebarAside.attributes('inert')).toBeDefined();
+    expect(sidebarAside.attributes('aria-hidden')).toBe('true');
+    expect(mobileNav.attributes('inert')).toBeDefined();
+    expect(mobileNav.attributes('aria-hidden')).toBe('true');
+
+    await router.push('/');
+    await flushPromises();
+    expect(sidebarAside.attributes('inert')).toBeUndefined();
+    expect(sidebarAside.attributes('aria-hidden')).toBeUndefined();
+    expect(mobileNav.attributes('inert')).toBeUndefined();
+    expect(mobileNav.attributes('aria-hidden')).toBeUndefined();
+  });
 });

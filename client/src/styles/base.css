@@ -253,10 +253,6 @@ img[data-loaded="true"] {
 }
 
 /* ── Scrollbar styles ───────────────────────────────────────── */
-.sidebar__nav {
-  justify-content: safe center;
-}
-
 .sidebar__nav::-webkit-scrollbar {
   display: none;
 }
