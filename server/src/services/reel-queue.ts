@@ -32,7 +32,7 @@ export function createReelQueuePager(options: {
     key: string;
     cursor?: string;
     limit: number;
-    build: () => T[];
+    build: () => QueueIdentity[];
     read: (ids: number[]) => T[];
   }): { items: T[]; total: number; hasMore: boolean; nextCursor: string | null } {
     const store = stores.get(input.database) ?? new Map<string, Snapshot>();

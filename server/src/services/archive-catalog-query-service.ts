@@ -234,7 +234,7 @@ export class ArchiveCatalogQueryService {
   }
 
   getCreatorDetail(creatorId: number): ArchiveCatalogCreatorDetail | null {
-    const item = this.buildCreatorItems().find((creator) => creator.id === creatorId);
+    const item = this.buildCreatorItems(creatorId)[0];
     if (!item) return null;
 
     const aliases = this.database.prepare(
@@ -334,10 +334,11 @@ export class ArchiveCatalogQueryService {
       match_status: 'unmatched' | 'ambiguous';
     }>;
 
+    const allLocalFolders = this.listLocalFolders();
     return {
       ...item,
-      localFolders: this.listLocalFolders().filter(folder => folder.creatorId === creatorId),
-      unlinkedLocalFolders: this.listLocalFolders().filter(folder => folder.creatorId === null),
+      localFolders: allLocalFolders.filter(folder => folder.creatorId === creatorId),
+      unlinkedLocalFolders: allLocalFolders.filter(folder => folder.creatorId === null),
       impact: {
         sources:item.sourceCount,collections:item.sourceCollections,remoteWorks:item.remoteWorks,localWorks:item.localWorks,localFolders:item.localFolderCount,
         unfinishedDownloadTasks: (this.database.prepare(`SELECT count(*) AS count FROM archive_catalog_download_tasks tasks
@@ -406,39 +407,51 @@ export class ArchiveCatalogQueryService {
       creatorId:row.creator_id,matchStatus:row.match_status??'unmatched',matchMethod:row.match_method,workCount:row.work_count}));
   }
 
-  private buildCreatorItems(): ArchiveCatalogCreatorListItem[] {
+  private buildCreatorItems(creatorId?: number): ArchiveCatalogCreatorListItem[] {
+    const scoped = creatorId !== undefined;
+    const scopeParam = scoped ? [creatorId] : [];
     const creators = this.database.prepare(
        `SELECT creators.*,
        (SELECT count(*) FROM archive_catalog_creator_aliases WHERE creator_id=creators.id AND alias COLLATE BINARY<>creators.canonical_name COLLATE BINARY) AS alias_count,
        (SELECT count(*) FROM archive_catalog_creator_sources WHERE creator_id=creators.id AND source NOT IN ('hentaiclub','manual-history')) AS source_count,
        (SELECT count(*) FROM archive_catalog_local_creator_folders WHERE creator_id=creators.id AND is_active=1 AND gallery_folder_id IS NOT NULL) AS local_folder_count
-       FROM archive_catalog_creators creators`
-    ).all() as CreatorRow[];
+       FROM archive_catalog_creators creators${scoped ? ' WHERE creators.id = ?' : ''}`
+    ).all(...scopeParam) as CreatorRow[];
+    if (creators.length === 0) {
+      return [];
+    }
     const collections = this.database.prepare(
       `SELECT id, creator_id, observed_at
        FROM archive_catalog_collections
-       WHERE is_active = 1`
-    ).all() as CollectionRow[];
+       WHERE is_active = 1${scoped ? ' AND creator_id = ?' : ''}`
+    ).all(...scopeParam) as CollectionRow[];
     const remoteWorks = this.database.prepare(
       `SELECT works.creator_id, works.id AS work_id
        FROM archive_catalog_source_works source_works
        JOIN archive_catalog_works works ON works.id = source_works.work_id
        JOIN archive_catalog_collections collections ON collections.id = source_works.collection_id
-       WHERE source_works.is_active = 1 AND collections.is_active = 1`
-    ).all() as RemoteWorkRow[];
-    const missingRows=this.database.prepare(`SELECT DISTINCT works.creator_id,works.id AS work_id FROM archive_catalog_source_works source_works JOIN archive_catalog_works works ON works.id=source_works.work_id JOIN archive_catalog_collections c ON c.id=source_works.collection_id WHERE source_works.is_active=1 AND c.is_active=1 AND ${sourceNeedsAcquisitionSql('source_works')}`).all() as RemoteWorkRow[];
+       WHERE source_works.is_active = 1 AND collections.is_active = 1${scoped ? ' AND works.creator_id = ?' : ''}`
+    ).all(...scopeParam) as RemoteWorkRow[];
+    const missingRows = this.database.prepare(
+      `SELECT DISTINCT works.creator_id, works.id AS work_id
+       FROM archive_catalog_source_works source_works
+       JOIN archive_catalog_works works ON works.id = source_works.work_id
+       JOIN archive_catalog_collections c ON c.id = source_works.collection_id
+       WHERE source_works.is_active = 1 AND c.is_active = 1${scoped ? ' AND works.creator_id = ?' : ''} AND ${sourceNeedsAcquisitionSql('source_works')}`
+    ).all(...scopeParam) as RemoteWorkRow[];
     const localWorks = this.database.prepare(
       `SELECT local_folders.creator_id, local_works.work_id, local_works.match_status
        FROM archive_catalog_local_works local_works
        JOIN archive_catalog_local_creator_folders local_folders
          ON local_folders.id = local_works.local_creator_folder_id
-       WHERE local_works.is_active = 1 AND local_folders.is_active = 1`
-    ).all() as LocalWorkRow[];
+       WHERE local_works.is_active = 1 AND local_folders.is_active = 1${scoped ? ' AND local_folders.creator_id = ?' : ''}`
+    ).all(...scopeParam) as LocalWorkRow[];
 
     const collectionsByCreator = new Map<number, Set<number>>();
     const latestObservationByCreator = new Map<number, string>();
     const remoteByCreator = new Map<number, Set<number>>();
     const matchedByCreator = new Map<number, Set<number>>();
+    const missingCountByCreator = new Map<number, number>();
     const localCountByCreator = new Map<number, number>();
     const unresolvedCountByCreator = new Map<number, number>();
     for (const collection of collections) {
@@ -449,6 +462,7 @@ export class ArchiveCatalogQueryService {
       }
     }
     for (const work of remoteWorks) addToSetMap(remoteByCreator, work.creator_id, work.work_id);
+    for (const row of missingRows) increment(missingCountByCreator, row.creator_id);
     for (const work of localWorks) {
       if (work.creator_id === null) continue;
       increment(localCountByCreator, work.creator_id);
@@ -459,9 +473,9 @@ export class ArchiveCatalogQueryService {
     }
 
     return creators.map((creator) => {
-      const remote = remoteByCreator.get(creator.id) ?? new Set<number>();
-      const matched = matchedByCreator.get(creator.id) ?? new Set<number>();
-      const missingWorks = missingRows.filter(row=>row.creator_id===creator.id).length;
+      const remote = remoteByCreator.get(creator.id);
+      const matched = matchedByCreator.get(creator.id);
+      const missingWorks = missingCountByCreator.get(creator.id) ?? 0;
       return {
         id: creator.id,
         name: creator.canonical_name,
@@ -477,9 +491,9 @@ export class ArchiveCatalogQueryService {
         preference: creator.preference,
         rating: creator.effective_rating,
         sourceCollections: collectionsByCreator.get(creator.id)?.size ?? 0,
-        remoteWorks: remote.size,
+        remoteWorks: remote?.size ?? 0,
         localWorks: localCountByCreator.get(creator.id) ?? 0,
-        matchedWorks: matched.size,
+        matchedWorks: matched?.size ?? 0,
         missingWorks,
         unresolvedLocalWorks: unresolvedCountByCreator.get(creator.id) ?? 0,
         latestSourceObservation: latestObservationByCreator.get(creator.id) ?? null
@@ -496,30 +510,71 @@ export class ArchiveCatalogQueryService {
       `SELECT
          (SELECT COUNT(*) FROM archive_catalog_collections WHERE is_active = 1) AS source_collections,
          (SELECT COUNT(*) FROM archive_catalog_local_creator_folders
-          WHERE is_active = 1 AND match_status <> 'matched') AS unresolved_creator_folders`
-    ).get() as { source_collections: number; unresolved_creator_folders: number };
+          WHERE is_active = 1 AND match_status <> 'matched') AS unresolved_creator_folders,
+         (SELECT COUNT(*) FROM folders
+          LEFT JOIN archive_catalog_local_creator_folders local
+            ON local.gallery_folder_id = folders.id AND local.is_active = 1
+          WHERE folders.role = 'normal'
+            AND local.creator_id IS NULL
+            AND EXISTS (
+              SELECT 1 FROM posts WHERE posts.folder_id = folders.id AND posts.is_deleted = 0 AND posts.is_trashed = 0
+            )) AS unlinked_local_folders`
+    ).get() as { source_collections: number; unresolved_creator_folders: number; unlinked_local_folders: number };
+
+    let activeCreators = 0;
+    let inactiveCreators = 0;
+    let unsetPreference = 0;
+    let unclassified = 0;
+    let creatorsWithoutLocalWorks = 0;
+    let liked = 0;
+    let kept = 0;
+    let r15 = 0;
+    let r18 = 0;
+    let creatorsWithSources = 0;
+    let creatorsWithLocalWorks = 0;
+    let remoteWorks = 0;
+    let localWorks = 0;
+    let matchedWorks = 0;
+    let missingWorks = 0;
+    let unresolvedLocalWorks = 0;
+    for (const item of items) {
+      if (item.isActive) activeCreators += 1; else inactiveCreators += 1;
+      if (item.preference === null) unsetPreference += 1;
+      else if (item.preference === 'liked') liked += 1;
+      else if (item.preference === 'kept') kept += 1;
+      if (item.rating === null) unclassified += 1;
+      else if (item.rating === 'R15') r15 += 1;
+      else if (item.rating === 'R18') r18 += 1;
+      if (item.localWorks === 0) creatorsWithoutLocalWorks += 1; else creatorsWithLocalWorks += 1;
+      if (item.sourceCollections > 0) creatorsWithSources += 1;
+      remoteWorks += item.remoteWorks;
+      localWorks += item.localWorks;
+      matchedWorks += item.matchedWorks;
+      missingWorks += item.missingWorks;
+      unresolvedLocalWorks += item.unresolvedLocalWorks;
+    }
 
     return {
       creators: items.length,
-      activeCreators:items.filter(item=>item.isActive).length,
-      inactiveCreators:items.filter(item=>!item.isActive).length,
-      unsetPreference:items.filter(item=>item.preference===null).length,
-      unclassified:items.filter(item=>item.rating===null).length,
-      creatorsWithoutLocalWorks:items.filter(item=>item.localWorks===0).length,
-      unlinkedLocalFolders:this.listLocalFolders().filter(folder=>folder.workCount>0&&folder.creatorId===null).length,
-      liked: items.filter((item) => item.preference === 'liked').length,
-      kept: items.filter((item) => item.preference === 'kept').length,
-      r15: items.filter((item) => item.rating === 'R15').length,
-      r18: items.filter((item) => item.rating === 'R18').length,
-      creatorsWithSources: items.filter((item) => item.sourceCollections > 0).length,
-      creatorsWithLocalWorks: items.filter((item) => item.localWorks > 0).length,
+      activeCreators,
+      inactiveCreators,
+      unsetPreference,
+      unclassified,
+      creatorsWithoutLocalWorks,
+      unlinkedLocalFolders: scalar.unlinked_local_folders,
+      liked,
+      kept,
+      r15,
+      r18,
+      creatorsWithSources,
+      creatorsWithLocalWorks,
       sourceCollections: scalar.source_collections,
-      remoteWorks: items.reduce((sum, item) => sum + item.remoteWorks, 0),
-      localWorks: items.reduce((sum, item) => sum + item.localWorks, 0),
-      matchedWorks: items.reduce((sum, item) => sum + item.matchedWorks, 0),
-      missingWorks: items.reduce((sum, item) => sum + item.missingWorks, 0),
+      remoteWorks,
+      localWorks,
+      matchedWorks,
+      missingWorks,
       unresolvedCreatorFolders: scalar.unresolved_creator_folders,
-      unresolvedLocalWorks: items.reduce((sum, item) => sum + item.unresolvedLocalWorks, 0)
+      unresolvedLocalWorks
     };
   }
 }

@@ -32,13 +32,21 @@ export const localVersionMatchesSql = (snapshotExpr: string, l: string) => {
  const snapPath = `rtrim(replace(CAST(json_extract(${snapshotExpr},'$.path') AS TEXT),char(92),'/'),'/')`;
  const relPath = localRelativePathSql(l);
  const relSuffix = `('/' || ${relPath})`;
- return `(${snapshotExpr}=${localVersionSql(l)} OR (json_valid(${snapshotExpr})
-  AND json_type(${snapshotExpr},'$.path')='text'
-  AND json_remove(${snapshotExpr},'$.path')=json_remove(${localVersionSql(l)},'$.path')
-  AND (${pathFoldSql(snapPath)}=${pathFoldSql(relPath)}
-   OR ${pathFoldSql(snapPath)}=${pathFoldSql(`rtrim(replace(${l}.absolute_path,char(92),'/'),'/')`)}
-   OR (${relPath}<>'' AND length(${snapPath})>=length(${relSuffix})
-    AND ${pathFoldSql(`substr(${snapPath},length(${snapPath})-length(${relSuffix})+1)`)}=${pathFoldSql(relSuffix)}))))`;
+ // Evaluate localVersionSql(l) at most once: if $.path already matches the current relative path,
+ // compare the full JSON verbatim; otherwise verify relocated path match before computing localVersionSql(l).
+ return `(json_valid(${snapshotExpr}) AND (
+  CASE
+   WHEN json_extract(${snapshotExpr},'$.path')=${relPath} THEN ${snapshotExpr}=${localVersionSql(l)}
+   ELSE (
+    json_type(${snapshotExpr},'$.path')='text'
+    AND (${pathFoldSql(snapPath)}=${pathFoldSql(relPath)}
+     OR ${pathFoldSql(snapPath)}=${pathFoldSql(`rtrim(replace(${l}.absolute_path,char(92),'/'),'/')`)}
+     OR (${relPath}<>'' AND length(${snapPath})>=length(${relSuffix})
+      AND ${pathFoldSql(`substr(${snapPath},length(${snapPath})-length(${relSuffix})+1)`)}=${pathFoldSql(relSuffix)}))
+    AND json_remove(${snapshotExpr},'$.path')=json_remove(${localVersionSql(l)},'$.path')
+   )
+  END
+ ))`;
 };
 export const fulfillmentValidSql = (s: string) => `EXISTS (SELECT 1 FROM archive_catalog_local_fulfillments fulfilled
  JOIN archive_catalog_work_decisions accepted ON accepted.id=fulfilled.decision_id
@@ -69,7 +77,7 @@ export const legacyLocalCoverageSql = (s: string) => `EXISTS (SELECT 1 FROM arch
  AND NOT EXISTS (SELECT 1 FROM archive_catalog_work_decisions manual_decision WHERE manual_decision.local_work_id=legacy_local.id))`;
 // Missing coverage and permission to acquire are separate: stale/revoked
 // acceptances remain uncovered, while their hold prevents silent re-download.
-export const sourceNeedsAcquisitionSql = (s: string) => `(NOT ${workRemovedSql(`${s}.work_id`)} AND NOT ${fulfillmentValidSql(s)} AND NOT ${legacyLocalCoverageSql(s)})`;
+export const sourceNeedsAcquisitionSql = (s: string) => `(NOT ${workRemovedSql(`${s}.work_id`)} AND NOT ${legacyLocalCoverageSql(s)} AND NOT ${fulfillmentValidSql(s)})`;
 
 export type MediaAdjustmentCapture = Array<{ fulfillmentId: number; localWorkId: number; before: string }>;
 

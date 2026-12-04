@@ -85,13 +85,16 @@ const INGEST_STATUSES = ['queued', 'running', 'awaiting_review', 'reconciling', 
 // means known active ledger rows, not a claim that the disk was checked now.
 // Source coverage comes from actual active Costuan collections/source works, not
 // metadata task presence. Distinct work identity (not title/number) defines gaps.
-const COHORT_CTES = `
+function buildCohortCtesSql(scopedCreatorId?: number): { sql: string; values: number[] } {
+  const scoped = scopedCreatorId !== undefined;
+  const v = scoped ? [scopedCreatorId] : [];
+  const sql = `
   local_rows AS MATERIALIZED (
     SELECT local.id, local.work_id, local.match_status, folders.creator_id,linked_work.creator_id AS linked_creator_id
     FROM archive_catalog_local_works local
     JOIN archive_catalog_local_creator_folders folders ON folders.id=local.local_creator_folder_id
     LEFT JOIN archive_catalog_works linked_work ON linked_work.id=local.work_id
-    WHERE local.is_active=1 AND folders.is_active=1 AND folders.creator_id IS NOT NULL
+    WHERE local.is_active=1 AND folders.is_active=1 AND folders.creator_id IS NOT NULL${scoped ? ' AND folders.creator_id=?' : ''}
   ),
   local_counts AS (
     SELECT creator_id, COUNT(*) AS local_works,
@@ -103,7 +106,7 @@ const COHORT_CTES = `
     FROM archive_catalog_source_works source
     JOIN archive_catalog_works work ON work.id=source.work_id
     JOIN archive_catalog_collections collections ON collections.id=source.collection_id AND collections.creator_id=work.creator_id
-    WHERE source.source='costuan' AND collections.source='costuan' AND source.is_active=1 AND collections.is_active=1
+    WHERE source.source='costuan' AND collections.source='costuan' AND source.is_active=1 AND collections.is_active=1${scoped ? ' AND work.creator_id=?' : ''}
   ),
   source_counts AS (
     SELECT creator_id, COUNT(*) AS source_works, COUNT(DISTINCT collection_id) AS source_collections,
@@ -119,7 +122,7 @@ const COHORT_CTES = `
           THEN CASE WHEN json_type(collections.metadata_json,'$.supplementalContents')='array'
             THEN json_extract(collections.metadata_json,'$.supplementalContents') ELSE '[]' END
           ELSE '[]' END) item
-      WHERE collections.source='costuan' AND collections.is_active=1 AND item.type='object'
+      WHERE collections.source='costuan' AND collections.is_active=1${scoped ? ' AND collections.creator_id=?' : ''} AND item.type='object'
         AND json_extract(CASE WHEN item.type='object' THEN item.value ELSE '{}' END,'$.status')='awaiting_review'
         AND json_type(CASE WHEN item.type='object' THEN item.value ELSE '{}' END,'$.label')='text'
         AND TRIM(json_extract(CASE WHEN item.type='object' THEN item.value ELSE '{}' END,'$.label'))<>''
@@ -143,7 +146,7 @@ const COHORT_CTES = `
   ),
   aliases AS (
     SELECT creator_id, json_group_array(alias) AS aliases_json
-    FROM (SELECT DISTINCT creator_id, alias FROM archive_catalog_creator_aliases ORDER BY creator_id,alias)
+    FROM (SELECT DISTINCT creator_id, alias FROM archive_catalog_creator_aliases${scoped ? ' WHERE creator_id=?' : ''} ORDER BY creator_id,alias)
     GROUP BY creator_id
   ),
   roster AS (
@@ -168,7 +171,35 @@ const COHORT_CTES = `
     LEFT JOIN delivery_counts ON delivery_counts.creator_id=creators.id
     LEFT JOIN aliases ON aliases.creator_id=creators.id
     LEFT JOIN archive_catalog_metadata_tasks tasks ON tasks.creator_id=creators.id AND tasks.source='costuan'
+    ${scoped ? 'WHERE creators.id=?' : ''}
   )`;
+  return { sql, values: scoped ? [...v, ...v, ...v, ...v, ...v] : [] };
+}
+
+function foldSqliteNoCase(value: string): string {
+  return value.replace(/[A-Z]/g, (ch) => ch.toLowerCase());
+}
+
+function compareSqliteNoCase(left: string, right: string): number {
+  const a = foldSqliteNoCase(left);
+  const b = foldSqliteNoCase(right);
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function preferenceOrder(preference: 'liked' | 'kept' | null): number {
+  return preference === 'liked' ? 0 : preference === 'kept' ? 1 : 2;
+}
+
+function compareRosterByPreferenceAndName(
+  left: Pick<RosterRow, 'preference' | 'creator_name' | 'creator_id'>,
+  right: Pick<RosterRow, 'preference' | 'creator_name' | 'creator_id'>
+): number {
+  const prefDiff = preferenceOrder(left.preference) - preferenceOrder(right.preference);
+  if (prefDiff !== 0) return prefDiff;
+  const nameDiff = compareSqliteNoCase(left.creator_name, right.creator_name);
+  if (nameDiff !== 0) return nameDiff;
+  return left.creator_id - right.creator_id;
+}
 
 type RosterRow = {
   creator_id: number; creator_name: string; preference: 'liked' | 'kept' | null; rating: 'R15' | 'R18' | null;
@@ -190,37 +221,14 @@ function pageOptions(options: CreatorSyncPageOptions): { page: number; limit: nu
   return { page, limit };
 }
 
-function whereFilters(options: CreatorSyncFilters): { sql: string; values: Array<string | number> } {
-  const clauses: string[] = [], values: Array<string | number> = [];
+function validateFilters(options: CreatorSyncFilters): void {
   const enums = { preference: ['all', 'liked', 'kept', 'unset'], rating: ['all', 'R15', 'R18', 'unclassified'],
     enabled: ['all', 'enabled', 'disabled'], local: ['all', 'present', 'absent'], source: ['all', 'present', 'absent'] };
   for (const [key, allowed] of Object.entries(enums)) {
     const value = options[key as keyof typeof enums];
     if (value !== undefined && !allowed.includes(value)) throw new Error(`无效筛选条件 ${key}。`);
   }
-  const enabled = options.enabled ?? 'enabled';
-  if (enabled !== 'all') { clauses.push('is_active=?'); values.push(enabled === 'enabled' ? 1 : 0); }
-  if (options.preference && options.preference !== 'all') {
-    clauses.push(options.preference === 'unset' ? 'preference IS NULL' : 'preference=?');
-    if (options.preference !== 'unset') values.push(options.preference);
-  }
-  if (options.rating && options.rating !== 'all') {
-    clauses.push(options.rating === 'unclassified' ? 'rating IS NULL' : 'rating=?');
-    if (options.rating !== 'unclassified') values.push(options.rating);
-  }
-  if (options.local && options.local !== 'all') clauses.push(`local_works ${options.local === 'present' ? '>' : '='} 0`);
-  if (options.source && options.source !== 'all') clauses.push(`source_works ${options.source === 'present' ? '>' : '='} 0`);
   if (options.q !== undefined && (typeof options.q !== 'string' || options.q.length > 255)) throw new Error('搜索词无效。');
-  if (options.q?.trim()) {
-    const escaped = (value: string) => `%${value.replace(/[\\%_]/g, '\\$&')}%`;
-    const plain = escaped(options.q.normalize('NFKC').trim());
-    const normalized = normalizeCreatorIdentity(options.q);
-    clauses.push(`(creator_name LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM archive_catalog_creator_aliases a
-      WHERE a.creator_id=roster.creator_id AND a.alias LIKE ? ESCAPE '\\')${normalized ? ` OR normalized_name LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM archive_catalog_creator_aliases a WHERE a.creator_id=roster.creator_id AND a.normalized_alias LIKE ? ESCAPE '\\')` : ''})`);
-    values.push(plain, plain);
-    if (normalized) values.push(escaped(normalized), escaped(normalized));
-  }
-  return { sql: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '', values };
 }
 
 function rosterItem(row: RosterRow): CreatorSyncRosterItem {
@@ -260,57 +268,110 @@ export class CreatorSyncQueryService {
     catch (error) { this.database.exec('ROLLBACK TO creator_sync_read; RELEASE creator_sync_read'); throw error; }
   }
 
-  private cohort(options: CreatorSyncFilters) {
-    const filters = whereFilters(options);
+  private filteredRoster(options: CreatorSyncFilters, scopedCreatorId?: number): RosterRow[] {
+    validateFilters(options);
     // Compute indexed source coverage once inside this request's read snapshot.
     // Reuse only the small creator aggregate, never a persistent media/version
     // cache. Later requests always re-evaluate the full acceptance evidence.
-    const rows = this.database.prepare(`WITH ${COHORT_CTES} SELECT * FROM roster`).all();
-    if (!rows.length) return { sql: `WITH ${COHORT_CTES}, cohort AS (SELECT * FROM roster ${filters.sql})`, values: filters.values };
-    const columns = Object.keys(rows[0]).map(column => `json_extract(row.value,'$.${column}') AS ${column}`).join(',');
-    // Prevent a status-first task join from repeatedly decoding the JSON array
-    // for every task. Materialization is statement-local and can be indexed by
-    // SQLite; it does not outlive this request's read snapshot.
-    return { sql: `WITH roster AS MATERIALIZED (SELECT ${columns} FROM json_each(?) row), cohort AS MATERIALIZED (SELECT * FROM roster ${filters.sql})`,
-      values: [JSON.stringify(rows), ...filters.values] };
+    const ctes = buildCohortCtesSql(scopedCreatorId);
+    const rows = this.database.prepare(`WITH ${ctes.sql} SELECT * FROM roster`).all(...ctes.values) as RosterRow[];
+    if (rows.length === 0) return [];
+
+    let queryMatchedCreatorIds: Set<number> | null = null;
+    if (options.q?.trim()) {
+      const escaped = (value: string) => `%${value.replace(/[\\%_]/g, '\\$&')}%`;
+      const plain = escaped(options.q.normalize('NFKC').trim());
+      const normalized = normalizeCreatorIdentity(options.q);
+      const queryParams: Array<string | number> = [];
+      let scopeSql = '';
+      if (scopedCreatorId !== undefined) {
+        scopeSql = 'c.id=? AND ';
+        queryParams.push(scopedCreatorId);
+      }
+      queryParams.push(plain, plain);
+      if (normalized) queryParams.push(escaped(normalized), escaped(normalized));
+      const matched = this.database.prepare(
+        `SELECT c.id FROM archive_catalog_creators c
+         WHERE ${scopeSql}(c.canonical_name LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM archive_catalog_creator_aliases a
+           WHERE a.creator_id=c.id AND a.alias LIKE ? ESCAPE '\\')${normalized ? ` OR c.normalized_name LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM archive_catalog_creator_aliases a WHERE a.creator_id=c.id AND a.normalized_alias LIKE ? ESCAPE '\\')` : ''})`
+      ).all(...queryParams) as Array<{ id: number }>;
+      queryMatchedCreatorIds = new Set(matched.map(row => row.id));
+    }
+
+    const enabled = options.enabled ?? 'enabled';
+    return rows.filter((row) => {
+      if (enabled !== 'all' && (row.is_active === 1) !== (enabled === 'enabled')) return false;
+      if (options.preference && options.preference !== 'all') {
+        if (options.preference === 'unset' ? row.preference !== null : row.preference !== options.preference) return false;
+      }
+      if (options.rating && options.rating !== 'all') {
+        if (options.rating === 'unclassified' ? row.rating !== null : row.rating !== options.rating) return false;
+      }
+      if (options.local && options.local !== 'all') {
+        if (options.local === 'present' ? row.local_works <= 0 : row.local_works !== 0) return false;
+      }
+      if (options.source && options.source !== 'all') {
+        if (options.source === 'present' ? row.source_works <= 0 : row.source_works !== 0) return false;
+      }
+      if (queryMatchedCreatorIds && !queryMatchedCreatorIds.has(row.creator_id)) return false;
+      return true;
+    });
   }
 
   roster(options: CreatorSyncPageOptions = {}): CreatorSyncPage<CreatorSyncRosterItem> {
     const { page, limit } = pageOptions(options);
     return this.read(() => {
-      const cohort = this.cohort(options);
-      const total = (this.database.prepare(`${cohort.sql} SELECT COUNT(*) AS count FROM cohort`).get(...cohort.values) as { count: number }).count;
-      const rows = this.database.prepare(`${cohort.sql} SELECT * FROM cohort
-        ORDER BY CASE preference WHEN 'liked' THEN 0 WHEN 'kept' THEN 1 ELSE 2 END, creator_name COLLATE NOCASE,creator_id LIMIT ? OFFSET ?`)
-        .all(...cohort.values, limit, (page - 1) * limit) as RosterRow[];
-      return { items: rows.map(rosterItem), total, page, limit, hasMore: page * limit < total, readAt: new Date().toISOString() };
+      const cohortRows = this.filteredRoster(options);
+      cohortRows.sort(compareRosterByPreferenceAndName);
+      const offset = (page - 1) * limit;
+      const slice = cohortRows.slice(offset, offset + limit);
+      return { items: slice.map(rosterItem), total: cohortRows.length, page, limit, hasMore: page * limit < cohortRows.length, readAt: new Date().toISOString() };
     });
   }
 
   stats(options: CreatorSyncFilters = {}): CreatorSyncStats {
     return this.read(() => {
-      const cohort = this.cohort(options);
-      const counts = this.database.prepare(`${cohort.sql} SELECT COUNT(*) AS total, COALESCE(SUM(is_active),0) AS enabled,
-        COALESCE(SUM(CASE WHEN local_works>0 THEN 1 ELSE 0 END),0) AS withLocal,
-        COALESCE(SUM(CASE WHEN source_works>0 THEN 1 ELSE 0 END),0) AS withSource,
-        COALESCE(SUM(source_works),0) AS source,COALESCE(SUM(local_works),0) AS local,
-        COALESCE(SUM(matched_local_works),0) AS matchedLocal,COALESCE(SUM(missing_works),0) AS missing FROM cohort`)
-        .get(...cohort.values) as { total: number; enabled: number; withLocal: number; withSource: number; source: number; local: number; matchedLocal: number; missing: number };
-      const metadata = this.database.prepare(`${cohort.sql} SELECT tasks.status,COUNT(*) AS count FROM archive_catalog_metadata_tasks tasks
-        JOIN cohort ON cohort.creator_id=tasks.creator_id WHERE tasks.source='costuan' GROUP BY tasks.status`).all(...cohort.values) as Array<{ status: string; count: number }>;
-      const download = this.database.prepare(`${cohort.sql} SELECT tasks.status,COUNT(*) AS count FROM archive_catalog_download_tasks tasks
-        JOIN archive_catalog_source_works source ON source.id=tasks.source_work_id JOIN archive_catalog_works work ON work.id=source.work_id
-        JOIN cohort ON cohort.creator_id=work.creator_id GROUP BY tasks.status`).all(...cohort.values) as Array<{ status: string; count: number }>;
-      const ingest = this.database.prepare(`${cohort.sql} SELECT jobs.status,COUNT(*) AS count FROM local_ingest_jobs jobs
-        JOIN cohort ON cohort.creator_id=jobs.creator_id GROUP BY jobs.status`).all(...cohort.values) as Array<{ status: string; count: number }>;
+      const cohortRows = this.filteredRoster(options);
+      let enabled = 0;
+      let withLocal = 0;
+      let withSource = 0;
+      let source = 0;
+      let local = 0;
+      let matchedLocal = 0;
+      let missing = 0;
+      const creatorIds: number[] = [];
+      for (const row of cohortRows) {
+        creatorIds.push(row.creator_id);
+        if (row.is_active) enabled += 1;
+        if (row.local_works > 0) withLocal += 1;
+        if (row.source_works > 0) withSource += 1;
+        source += row.source_works;
+        local += row.local_works;
+        matchedLocal += row.matched_local_works;
+        missing += row.missing_works;
+      }
+      const creatorIdsJson = JSON.stringify(creatorIds);
+      const metadata = creatorIds.length === 0 ? [] : this.database.prepare(
+        `SELECT tasks.status,COUNT(*) AS count FROM archive_catalog_metadata_tasks tasks
+         WHERE tasks.source='costuan' AND tasks.creator_id IN (SELECT value FROM json_each(?)) GROUP BY tasks.status`
+      ).all(creatorIdsJson) as Array<{ status: string; count: number }>;
+      const download = creatorIds.length === 0 ? [] : this.database.prepare(
+        `SELECT tasks.status,COUNT(*) AS count FROM archive_catalog_download_tasks tasks
+         JOIN archive_catalog_source_works source ON source.id=tasks.source_work_id
+         JOIN archive_catalog_works work ON work.id=source.work_id
+         WHERE work.creator_id IN (SELECT value FROM json_each(?)) GROUP BY tasks.status`
+      ).all(creatorIdsJson) as Array<{ status: string; count: number }>;
+      const ingest = creatorIds.length === 0 ? [] : this.database.prepare(
+        `SELECT jobs.status,COUNT(*) AS count FROM local_ingest_jobs jobs
+         WHERE jobs.creator_id IN (SELECT value FROM json_each(?)) GROUP BY jobs.status`
+      ).all(creatorIdsJson) as Array<{ status: string; count: number }>;
       const unlinked = this.database.prepare(`SELECT COUNT(*) AS total,COALESCE(SUM(local_works),0) AS localWorks FROM
         (SELECT folders.id,COUNT(local.id) AS local_works FROM archive_catalog_local_creator_folders folders
           LEFT JOIN archive_catalog_local_works local ON local.local_creator_folder_id=folders.id AND local.is_active=1
           WHERE folders.is_active=1 AND folders.creator_id IS NULL GROUP BY folders.id)`).get() as { total: number; localWorks: number };
-      return { readAt: new Date().toISOString(), creators: { total: counts.total, enabled: counts.enabled,
-        disabled: counts.total - counts.enabled, withLocal: counts.withLocal, withSource: counts.withSource },
-        works: { source: counts.source, local: counts.local, matchedLocal: counts.matchedLocal,
-          unresolvedLocal: counts.local - counts.matchedLocal, missing: counts.missing },
+      return { readAt: new Date().toISOString(), creators: { total: cohortRows.length, enabled,
+        disabled: cohortRows.length - enabled, withLocal, withSource },
+        works: { source, local, matchedLocal, unresolvedLocal: local - matchedLocal, missing },
         execution: { metadata: summary(METADATA_STATUSES, metadata), download: summary(DOWNLOAD_STATUSES, download), ingest: summary(INGEST_STATUSES, ingest) },
         unlinkedLocalFolders: { ...unlinked, scope: 'all-unlinked' } };
     });
@@ -323,112 +384,177 @@ export class CreatorSyncQueryService {
       throw new Error('来源检查任务状态无效。');
     }
     return this.read(() => {
-      const cohort = this.cohort(options);
-      const statusClause = options.status === 'no_task' ? ' AND metadata_task_id IS NULL'
-        : options.status ? ' AND metadata_status=?' : '';
-      const values = options.status && options.status !== 'no_task' ? [...cohort.values, options.status] : cohort.values;
-      const scope = `${cohort.sql}, metadata_scope AS (SELECT * FROM cohort
-        WHERE (source_works>0 OR metadata_task_id IS NOT NULL)${statusClause})`;
-      const counts = this.database.prepare(`${scope} SELECT COUNT(*) AS total,
-        COALESCE(SUM(CASE WHEN source_works>0 THEN 1 ELSE 0 END),0) AS sourceCreators,
-        COALESCE(SUM(source_collections),0) AS sourceCollections FROM metadata_scope`)
-        .get(...values) as { total: number; sourceCreators: number; sourceCollections: number };
-      const tasks = summary(METADATA_STATUSES, this.database.prepare(`${scope}
-        SELECT metadata_status AS status,COUNT(*) AS count FROM metadata_scope
-        WHERE metadata_task_id IS NOT NULL GROUP BY metadata_status`).all(...values) as Array<{ status: string; count: number }>);
-      const rows = this.database.prepare(`${scope} SELECT * FROM metadata_scope
-        ORDER BY CASE preference WHEN 'liked' THEN 0 WHEN 'kept' THEN 1 ELSE 2 END,creator_name COLLATE NOCASE,creator_id LIMIT ? OFFSET ?`)
-        .all(...values, limit, (page - 1) * limit) as RosterRow[];
-      return { items: rows.map(rosterItem), total: counts.total, page, limit, hasMore: page * limit < counts.total,
-        readAt: new Date().toISOString(), summary: { sourceCreators: counts.sourceCreators,
-          sourceCollections: counts.sourceCollections, taskTotal: tasks.total, tasks } };
+      const cohortRows = this.filteredRoster(options);
+      const scopedRows = cohortRows.filter((row) => {
+        if (row.source_works <= 0 && row.metadata_task_id === null) return false;
+        if (options.status === 'no_task') return row.metadata_task_id === null;
+        if (options.status) return row.metadata_status === options.status;
+        return true;
+      });
+      let sourceCreators = 0;
+      let sourceCollections = 0;
+      const taskStatusCounts = new Map<string, number>();
+      for (const row of scopedRows) {
+        if (row.source_works > 0) sourceCreators += 1;
+        sourceCollections += row.source_collections;
+        if (row.metadata_task_id !== null && row.metadata_status !== null) {
+          taskStatusCounts.set(row.metadata_status, (taskStatusCounts.get(row.metadata_status) ?? 0) + 1);
+        }
+      }
+      const tasks = summary(METADATA_STATUSES, [...taskStatusCounts].map(([status, count]) => ({ status, count })));
+      scopedRows.sort(compareRosterByPreferenceAndName);
+      const offset = (page - 1) * limit;
+      const slice = scopedRows.slice(offset, offset + limit);
+      return { items: slice.map(rosterItem), total: scopedRows.length, page, limit, hasMore: page * limit < scopedRows.length,
+        readAt: new Date().toISOString(), summary: { sourceCreators,
+          sourceCollections, taskTotal: tasks.total, tasks } };
     });
-  }
-
-  private taskScope(options: CreatorSyncDownloadOptions, creatorId?: number) {
-    const cohort = this.cohort(options), conditions: string[] = [], values = [...cohort.values];
-    if (options.status !== undefined) {
-      if (!DOWNLOAD_STATUSES.includes(options.status)) throw new Error('暂存任务状态无效。');
-      conditions.push('tasks.status=?'); values.push(options.status);
-    }
-    if (creatorId !== undefined) {
-      if (!Number.isSafeInteger(creatorId) || creatorId <= 0) throw new Error('必须指定有效的规范 creatorId。');
-      conditions.push('work.creator_id=?'); values.push(creatorId);
-    }
-    return { sql: `${cohort.sql}, task_scope AS (SELECT tasks.*,work.creator_id,${fulfillmentValidSql('source')} AS local_satisfied,${acquisitionHeldSql('source')} AS acquisition_held FROM archive_catalog_download_tasks tasks
-      JOIN archive_catalog_source_works source ON source.id=tasks.source_work_id
-      JOIN archive_catalog_works work ON work.id=source.work_id JOIN cohort ON cohort.creator_id=work.creator_id
-      ${conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''})`, values };
   }
 
   downloadCreators(options: CreatorSyncDownloadCreatorOptions = {}): CreatorSyncPage<CreatorSyncDownloadCreator> & { summary: ArchiveDownloadTaskSummary; taskTotal: number } {
     if (options.sort !== undefined && options.sort !== 'recent' && options.sort !== 'name') throw new Error('博主排序无效。');
+    if (options.status !== undefined && !DOWNLOAD_STATUSES.includes(options.status)) throw new Error('暂存任务状态无效。');
     const { page, limit } = pageOptions(options);
     return this.read(() => {
-      const scope = this.taskScope(options);
-      const grouped = this.database.prepare(`${scope.sql} SELECT creator_id, status,COUNT(*) AS count FROM task_scope GROUP BY creator_id,status`)
-        .all(...scope.values) as Array<{ creator_id: number; status: ArchiveDownloadTaskStatus; count: number }>;
+      const cohortRows = this.filteredRoster(options);
+      const cohortById = new Map<number, RosterRow>(cohortRows.map(row => [row.creator_id, row]));
+      if (cohortRows.length === 0) {
+        const emptySummary = summary(DOWNLOAD_STATUSES, []);
+        return { items: [], total: 0, page, limit, hasMore: false, readAt: new Date().toISOString(), summary: emptySummary, taskTotal: 0 };
+      }
+
+      const cohortIdsJson = JSON.stringify(cohortRows.map(row => row.creator_id));
+      const statusClause = options.status !== undefined ? ' AND tasks.status=?' : '';
+      const taskParams = options.status !== undefined ? [cohortIdsJson, options.status] : [cohortIdsJson];
+
+      // Single pass over task_scope computing status counts AND acceptance evidence together.
+      const combinedRows = this.database.prepare(
+        `WITH scoped_tasks AS (
+           SELECT work.creator_id, tasks.status,
+             ${fulfillmentValidSql('source')} AS local_satisfied,
+             ${acquisitionHeldSql('source')} AS acquisition_held
+           FROM archive_catalog_download_tasks tasks
+           JOIN archive_catalog_source_works source ON source.id=tasks.source_work_id
+           JOIN archive_catalog_works work ON work.id=source.work_id
+           WHERE work.creator_id IN (SELECT value FROM json_each(?))${statusClause}
+         )
+         SELECT creator_id, status, COUNT(*) AS count,
+           SUM(local_satisfied) AS satisfied,
+           SUM(CASE WHEN acquisition_held AND NOT local_satisfied THEN 1 ELSE 0 END) AS review
+         FROM scoped_tasks
+         GROUP BY creator_id, status`
+      ).all(...taskParams) as Array<{ creator_id: number; status: ArchiveDownloadTaskStatus; count: number; satisfied: number; review: number }>;
+
       const byCreator = new Map<number, Array<{ status: string; count: number }>>();
       const totals = new Map<string, number>();
-      for (const row of grouped) {
-        const statuses = byCreator.get(row.creator_id) ?? []; statuses.push(row); byCreator.set(row.creator_id, statuses);
+      const acceptance = new Map<number, { satisfied: number; review: number }>();
+      for (const row of combinedRows) {
+        const statuses = byCreator.get(row.creator_id) ?? [];
+        statuses.push({ status: row.status, count: row.count });
+        byCreator.set(row.creator_id, statuses);
         totals.set(row.status, (totals.get(row.status) ?? 0) + row.count);
+        const acc = acceptance.get(row.creator_id) ?? { satisfied: 0, review: 0 };
+        acc.satisfied += row.satisfied;
+        acc.review += row.review;
+        acceptance.set(row.creator_id, acc);
       }
       const completeSummary = summary(DOWNLOAD_STATUSES, [...totals].map(([status, count]) => ({ status, count })));
-      // These are read-side evidence, not new execution timestamps. Stage3 may
-      // overwrite download updated/completed_at and clear claimed_at. Retained
-      // staging evidence survives those changes; historical staged rows still
-      // use their current timestamp until their next write preserves it.
-      // Older ingested rows without evidence fall back to source observation.
-      // Activity is creator-wide even when the displayed tasks are status-filtered.
-      const activitySql = `${scope.sql}, activity_tasks AS MATERIALIZED (
-        SELECT tasks.*,work.creator_id,julianday(staging.value) AS staged_event FROM archive_catalog_download_tasks tasks
-        JOIN archive_catalog_source_works source ON source.id=tasks.source_work_id
-        JOIN archive_catalog_works work ON work.id=source.work_id
-        LEFT JOIN app_settings staging ON staging.key='${DOWNLOAD_STAGED_AT_PREFIX}'||tasks.id
-        WHERE work.creator_id IN (SELECT creator_id FROM task_scope)
-      ), check_context AS (
-        SELECT cohort.*,CASE WHEN json_valid(context.value) THEN context.value ELSE '{}' END AS context_json
-        FROM cohort LEFT JOIN app_settings context ON context.key='archive.metadata-task.context.'||cohort.metadata_task_id
-        WHERE cohort.creator_id IN (SELECT creator_id FROM task_scope)
-      ), check_history AS (
-        SELECT checks.creator_id,CASE WHEN history.type='object' THEN history.value ELSE '{}' END AS entry
-        FROM check_context checks,json_each(CASE WHEN json_type(checks.context_json,'$.history')='array'
-          THEN json_extract(checks.context_json,'$.history') ELSE '[]' END) history
-      ), activity_events AS (
-        SELECT creator_id,julianday(metadata_claimed_at) AS event_time FROM check_context
-          WHERE metadata_status='claimed'
-        UNION ALL
-        SELECT creator_id,julianday(CASE WHEN metadata_status='failed' THEN metadata_updated_at ELSE metadata_completed_at END) FROM check_context
-          WHERE metadata_attempt_count>0 AND (metadata_status IN ('failed','not_found')
-            OR (metadata_status='completed' AND json_type(context_json,'$.receipt')='object'))
-        UNION ALL
-        SELECT creator_id,julianday(json_extract(entry,'$.completedAt')) FROM check_history
-          WHERE json_extract(entry,'$.attemptCount')>0
-            AND (json_extract(entry,'$.status') IN ('failed','not_found')
-              OR (json_extract(entry,'$.status')='completed' AND json_type(entry,'$.receipt')='object'))
-        UNION ALL
-        SELECT creator_id,julianday(claimed_at) FROM activity_tasks
-        UNION ALL
-        SELECT creator_id,COALESCE(staged_event,CASE WHEN status='staged' THEN julianday(updated_at) END) FROM activity_tasks
-      ), activity_times AS (
-        SELECT creator_id,MAX(event_time) AS latest_event FROM activity_events GROUP BY creator_id
-      ), ordered_creators AS (
-        SELECT cohort.*,COALESCE(activity_times.latest_event,julianday(cohort.latest_source_at)) AS last_activity,
-          CASE WHEN cohort.metadata_status='claimed' OR EXISTS (SELECT 1 FROM activity_tasks tasks
-            WHERE tasks.creator_id=cohort.creator_id AND tasks.status IN ('claimed','downloading')) THEN 1 ELSE 0 END AS active
-        FROM cohort LEFT JOIN activity_times ON activity_times.creator_id=cohort.creator_id
-        WHERE cohort.creator_id IN (SELECT creator_id FROM task_scope)
-      )`;
-      const order = options.sort === 'name'
-        ? "CASE preference WHEN 'liked' THEN 0 WHEN 'kept' THEN 1 ELSE 2 END,creator_name COLLATE NOCASE,creator_id"
-        : 'active DESC,last_activity DESC,creator_name COLLATE NOCASE,creator_id';
-      const rows = this.database.prepare(`${activitySql} SELECT creator_id,creator_name,preference,rating,is_active FROM ordered_creators
-        ORDER BY ${order} LIMIT ? OFFSET ?`)
-        .all(...scope.values, limit, (page - 1) * limit) as Array<Pick<RosterRow, 'creator_id' | 'creator_name' | 'preference' | 'rating' | 'is_active'>>;
-      const acceptanceRows=this.database.prepare(`${scope.sql} SELECT creator_id,SUM(local_satisfied) AS satisfied,SUM(CASE WHEN acquisition_held AND NOT local_satisfied THEN 1 ELSE 0 END) AS review FROM task_scope GROUP BY creator_id`).all(...scope.values) as Array<{creator_id:number;satisfied:number;review:number}>;
-      const acceptance=new Map(acceptanceRows.map(row=>[row.creator_id,row]));
-      const items = rows.map(row => {
+      if (byCreator.size === 0) {
+        return { items: [], total: 0, page, limit, hasMore: false, readAt: new Date().toISOString(), summary: completeSummary, taskTotal: 0 };
+      }
+
+      const activeCreatorIds = [...byCreator.keys()];
+      let orderedRows: Array<Pick<RosterRow, 'creator_id' | 'creator_name' | 'preference' | 'rating' | 'is_active'>>;
+      if (options.sort === 'name') {
+        orderedRows = activeCreatorIds
+          .map(id => cohortById.get(id)!)
+          .sort(compareRosterByPreferenceAndName)
+          .slice((page - 1) * limit, page * limit);
+      } else {
+        const activeCohortSubset = activeCreatorIds.map(id => {
+          const r = cohortById.get(id)!;
+          return {
+            creator_id: r.creator_id,
+            creator_name: r.creator_name,
+            preference: r.preference,
+            rating: r.rating,
+            is_active: r.is_active,
+            latest_source_at: r.latest_source_at,
+            metadata_task_id: r.metadata_task_id,
+            metadata_status: r.metadata_status,
+            metadata_attempt_count: r.metadata_attempt_count,
+            metadata_claimed_at: r.metadata_claimed_at,
+            metadata_completed_at: r.metadata_completed_at,
+            metadata_updated_at: r.metadata_updated_at
+          };
+        });
+        const subsetJson = JSON.stringify(activeCohortSubset);
+        const activeIdsJson = JSON.stringify(activeCreatorIds);
+        // These are read-side evidence, not new execution timestamps. Stage3 may
+        // overwrite download updated/completed_at and clear claimed_at. Retained
+        // staging evidence survives those changes; historical staged rows still
+        // use their current timestamp until their next write preserves it.
+        // Older ingested rows without evidence fall back to source observation.
+        // Activity is creator-wide even when the displayed tasks are status-filtered.
+        orderedRows = this.database.prepare(
+          `WITH active_cohort AS MATERIALIZED (
+             SELECT
+               json_extract(row.value,'$.creator_id') AS creator_id,
+               json_extract(row.value,'$.creator_name') AS creator_name,
+               json_extract(row.value,'$.preference') AS preference,
+               json_extract(row.value,'$.rating') AS rating,
+               json_extract(row.value,'$.is_active') AS is_active,
+               json_extract(row.value,'$.latest_source_at') AS latest_source_at,
+               json_extract(row.value,'$.metadata_task_id') AS metadata_task_id,
+               json_extract(row.value,'$.metadata_status') AS metadata_status,
+               json_extract(row.value,'$.metadata_attempt_count') AS metadata_attempt_count,
+               json_extract(row.value,'$.metadata_claimed_at') AS metadata_claimed_at,
+               json_extract(row.value,'$.metadata_completed_at') AS metadata_completed_at,
+               json_extract(row.value,'$.metadata_updated_at') AS metadata_updated_at
+             FROM json_each(?) row
+           ), activity_tasks AS MATERIALIZED (
+             SELECT tasks.*,work.creator_id,julianday(staging.value) AS staged_event FROM archive_catalog_download_tasks tasks
+             JOIN archive_catalog_source_works source ON source.id=tasks.source_work_id
+             JOIN archive_catalog_works work ON work.id=source.work_id
+             LEFT JOIN app_settings staging ON staging.key='${DOWNLOAD_STAGED_AT_PREFIX}'||tasks.id
+             WHERE work.creator_id IN (SELECT value FROM json_each(?))
+           ), check_context AS (
+             SELECT cohort.*,CASE WHEN json_valid(context.value) THEN context.value ELSE '{}' END AS context_json
+             FROM active_cohort cohort LEFT JOIN app_settings context ON context.key='archive.metadata-task.context.'||cohort.metadata_task_id
+           ), check_history AS (
+             SELECT checks.creator_id,CASE WHEN history.type='object' THEN history.value ELSE '{}' END AS entry
+             FROM check_context checks,json_each(CASE WHEN json_type(checks.context_json,'$.history')='array'
+               THEN json_extract(checks.context_json,'$.history') ELSE '[]' END) history
+           ), activity_events AS (
+             SELECT creator_id,julianday(metadata_claimed_at) AS event_time FROM check_context
+               WHERE metadata_status='claimed'
+             UNION ALL
+             SELECT creator_id,julianday(CASE WHEN metadata_status='failed' THEN metadata_updated_at ELSE metadata_completed_at END) FROM check_context
+               WHERE metadata_attempt_count>0 AND (metadata_status IN ('failed','not_found')
+                 OR (metadata_status='completed' AND json_type(context_json,'$.receipt')='object'))
+             UNION ALL
+             SELECT creator_id,julianday(json_extract(entry,'$.completedAt')) FROM check_history
+               WHERE json_extract(entry,'$.attemptCount')>0
+                 AND (json_extract(entry,'$.status') IN ('failed','not_found')
+                   OR (json_extract(entry,'$.status')='completed' AND json_type(entry,'$.receipt')='object'))
+             UNION ALL
+             SELECT creator_id,julianday(claimed_at) FROM activity_tasks
+             UNION ALL
+             SELECT creator_id,COALESCE(staged_event,CASE WHEN status='staged' THEN julianday(updated_at) END) FROM activity_tasks
+           ), activity_times AS (
+             SELECT creator_id,MAX(event_time) AS latest_event FROM activity_events GROUP BY creator_id
+           ), ordered_creators AS (
+             SELECT cohort.*,COALESCE(activity_times.latest_event,julianday(cohort.latest_source_at)) AS last_activity,
+               CASE WHEN cohort.metadata_status='claimed' OR EXISTS (SELECT 1 FROM activity_tasks tasks
+                 WHERE tasks.creator_id=cohort.creator_id AND tasks.status IN ('claimed','downloading')) THEN 1 ELSE 0 END AS active
+             FROM active_cohort cohort LEFT JOIN activity_times ON activity_times.creator_id=cohort.creator_id
+           )
+           SELECT creator_id,creator_name,preference,rating,is_active FROM ordered_creators
+           ORDER BY active DESC,last_activity DESC,creator_name COLLATE NOCASE,creator_id LIMIT ? OFFSET ?`
+        ).all(subsetJson, activeIdsJson, limit, (page - 1) * limit) as Array<Pick<RosterRow, 'creator_id' | 'creator_name' | 'preference' | 'rating' | 'is_active'>>;
+      }
+
+      const items = orderedRows.map(row => {
         const counts = summary(DOWNLOAD_STATUSES, byCreator.get(row.creator_id)!);
         return { creatorId: row.creator_id, creatorName: row.creator_name, preference: row.preference, rating: row.rating,
           isActive: !!row.is_active, total: counts.total, summary: counts,
@@ -441,14 +567,33 @@ export class CreatorSyncQueryService {
 
   downloadTaskPage(options: CreatorSyncDownloadOptions & { creatorId: number }): CreatorSyncPage<ArchiveDownloadTask> & { summary: ArchiveDownloadTaskSummary } {
     if (!options || !Number.isSafeInteger(options.creatorId) || options.creatorId <= 0) throw new Error('任务明细必须指定有效的规范 creatorId。');
+    if (options.status !== undefined && !DOWNLOAD_STATUSES.includes(options.status)) throw new Error('暂存任务状态无效。');
     const { page, limit } = pageOptions(options);
     return this.read(() => {
-      const scope = this.taskScope(options, options.creatorId);
+      validateFilters(options);
       const creator = this.database.prepare('SELECT id FROM archive_catalog_creators WHERE id=?').get(options.creatorId);
       if (!creator) throw new RequestInputError('规范博主不存在，不能将查询失败显示为 0 条。', 'CREATOR_SCOPE_NOT_FOUND');
-      const counts = summary(DOWNLOAD_STATUSES, this.database.prepare(`${scope.sql} SELECT status,COUNT(*) AS count FROM task_scope GROUP BY status`)
-        .all(...scope.values) as Array<{ status: string; count: number }>);
-      const items = this.database.prepare(`${scope.sql}, deliveries_ranked AS (
+
+      const matchedCohort = this.filteredRoster(options, options.creatorId);
+      if (matchedCohort.length === 0) {
+        const emptySummary = summary(DOWNLOAD_STATUSES, []);
+        return { items: [], summary: emptySummary, total: 0, page, limit, hasMore: false, readAt: new Date().toISOString() };
+      }
+
+      const conditions = ['work.creator_id=?'];
+      const scopeValues: Array<string | number> = [options.creatorId];
+      if (options.status !== undefined) {
+        conditions.push('tasks.status=?');
+        scopeValues.push(options.status);
+      }
+      const taskScopeSql = `WITH task_scope AS (SELECT tasks.*,work.creator_id,${fulfillmentValidSql('source')} AS local_satisfied,${acquisitionHeldSql('source')} AS acquisition_held FROM archive_catalog_download_tasks tasks
+        JOIN archive_catalog_source_works source ON source.id=tasks.source_work_id
+        JOIN archive_catalog_works work ON work.id=source.work_id
+        WHERE ${conditions.join(' AND ')})`;
+
+      const counts = summary(DOWNLOAD_STATUSES, this.database.prepare(`${taskScopeSql} SELECT status,COUNT(*) AS count FROM task_scope GROUP BY status`)
+        .all(...scopeValues) as Array<{ status: string; count: number }>);
+      const items = this.database.prepare(`${taskScopeSql}, deliveries_ranked AS (
         SELECT deliveries.*,ROW_NUMBER() OVER (PARTITION BY collection_id,provider ORDER BY last_seen_at DESC,id DESC) AS ranking
         FROM archive_catalog_deliveries deliveries
         WHERE collection_id IN (SELECT source.collection_id FROM task_scope tasks JOIN archive_catalog_source_works source ON source.id=tasks.source_work_id)
@@ -471,7 +616,7 @@ export class CreatorSyncQueryService {
       LEFT JOIN deliveries_ranked deliveries ON deliveries.collection_id=source.collection_id AND deliveries.provider=tasks.provider AND deliveries.ranking=1
       ORDER BY CASE tasks.status WHEN 'pending' THEN 0 WHEN 'failed' THEN 1 WHEN 'claimed' THEN 2 WHEN 'staged' THEN 3
         WHEN 'downloading' THEN 4 WHEN 'downloaded' THEN 5 WHEN 'ingested' THEN 6 ELSE 7 END,source.source_order,tasks.id LIMIT ? OFFSET ?`)
-        .all(...scope.values, limit, (page - 1) * limit) as ArchiveDownloadTask[];
+        .all(...scopeValues, limit, (page - 1) * limit) as ArchiveDownloadTask[];
       return { items, summary: counts, total: counts.total, page, limit, hasMore: page * limit < counts.total, readAt: new Date().toISOString() };
     });
   }

@@ -147,7 +147,7 @@ const HAS_AVATAR_STORY_SQL = `
   EXISTS (
     SELECT 1
     FROM folders AS story_folders
-    INNER JOIN images AS story_images ON story_images.folder_id = story_folders.id
+    CROSS JOIN images AS story_images ON story_images.folder_id = story_folders.id
     WHERE story_folders.story_owner_folder_id = folders.id
       AND story_folders.role IN ('story_root', 'story_capsule')
       AND story_images.is_deleted = 0
@@ -266,6 +266,31 @@ const VISIBLE_REEL_WHERE_SQL = `${READABLE_VIDEO_WHERE_SQL} AND ${DEFAULT_WORK_C
 const REEL_FROM_SQL = `FROM images JOIN post_items ON post_items.image_id=images.id
   JOIN posts ON posts.id=post_items.post_id JOIN folders ON folders.id=posts.folder_id`;
 const REEL_ORDER_SQL = 'images.sort_timestamp DESC, images.id DESC';
+const REEL_QUEUE_SEED_SELECT_SQL = `SELECT images.id,posts.id AS postId,folders.slug AS folderSlug,
+  images.width,images.height,images.duration_ms AS durationMs,
+  images.sort_timestamp AS sortTimestamp,images.taken_at AS takenAt,
+  likes.created_at AS likedAt,
+  images.relative_path AS reelSourcePath,images.checksum_or_fingerprint AS reelFingerprint,
+  images.file_size AS fileSize,images.mtime_ms AS reelMtimeMs
+  FROM images
+  CROSS JOIN post_items ON post_items.image_id=images.id
+  CROSS JOIN posts ON posts.id=post_items.post_id
+  CROSS JOIN folders ON folders.id=posts.folder_id
+  LEFT JOIN likes ON likes.post_id=posts.id`;
+
+export interface ReelQueueSeedRecord {
+  id: number;
+  postId: number;
+  folderSlug: string;
+  width: number;
+  height: number;
+  durationMs: number | null;
+  sortTimestamp: number;
+  takenAt: number | null;
+  likedAt: string | null;
+  sourceIdentity: string;
+}
+
 const REEL_SELECT_SQL = `SELECT images.id,images.id AS mediaId,posts.id AS postId,post_items.position AS mediaPosition,
   (SELECT CASE WHEN COUNT(DISTINCT cf.creator_id)=1 THEN MIN(cf.creator_id) ELSE NULL END FROM archive_catalog_local_creator_folders cf
     JOIN archive_catalog_creators cc ON cc.id=cf.creator_id AND cc.is_active=1
@@ -294,6 +319,44 @@ function mapReelCandidates(rows: unknown[], withMedia: boolean): ReelCandidate[]
     }]:[]};
   });
 }
+
+const BASE_POST_SELECT_NO_COUNT_SQL = `
+  SELECT
+    posts.id,
+    posts.folder_id AS folderId,
+    folders.slug AS folderSlug,
+    folders.name AS folderName,
+    folders.folder_path AS folderPath,
+    images.filename,
+    posts.caption AS caption,
+    posts.post_type AS postType,
+    posts.content_rating AS contentRating,
+    posts.source_path AS sourcePath,
+    ${WORK_DISPLAY_TITLE_SQL} AS workDisplayTitle,
+    images.width,
+    images.height,
+    images.media_type AS mediaType,
+    images.duration_ms AS durationMs,
+    images.is_animated AS isAnimated,
+    printf('%lld:%lld', images.file_size, round(images.mtime_ms)) AS derivativeSourceVersion,
+    images.thumbnail_path AS thumbnailUrl,
+    images.preview_path AS previewUrl,
+    images.playback_strategy AS playbackStrategy,
+    posts.sort_timestamp AS sortTimestamp,
+    posts.taken_at AS takenAt,
+    0 AS itemCount,
+    ${POST_SAVED_SELECT_SQL},
+    places.id AS placeId,
+    places.slug AS placeSlug,
+    places.display_name AS placeName,
+    places.kind AS placeKind,
+    places.is_approximate AS placeIsApproximate
+  FROM posts
+  INNER JOIN folders ON folders.id = posts.folder_id
+  JOIN post_items ON post_items.post_id = posts.id AND post_items.position = 1
+  JOIN images ON images.id = post_items.image_id
+  LEFT JOIN places ON places.id = posts.place_id
+`;
 
 const BASE_POST_SELECT_SQL = `
   SELECT
@@ -609,13 +672,84 @@ function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, '\\$&');
 }
 
-function isValidJson(str: string): boolean {
-  try {
-    JSON.parse(str);
-    return true;
-  } catch {
-    return false;
+function parseJsonSafe<T = unknown>(str: string | null | undefined): T | null {
+  if (!str || str === '{}') {
+    return null;
   }
+  try {
+    return JSON.parse(str) as T;
+  } catch {
+    return null;
+  }
+}
+
+function buildLocalMonthDayRanges(
+  monthDayKeys: string[],
+  minTimestampMs: number,
+  maxYearExclusive: number
+): Array<{ s: number; e: number }> | null {
+  if (!Number.isFinite(minTimestampMs) || minTimestampMs < 0) {
+    return null;
+  }
+  const parsedKeys: Array<{ month: number; day: number }> = [];
+  for (const key of monthDayKeys) {
+    const match = /^(\d{2})-(\d{2})$/.exec(key);
+    if (!match) return null;
+    const month = Number(match[1]);
+    const day = Number(match[2]);
+    if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+    parsedKeys.push({ month, day });
+  }
+  const minYear = Math.max(1970, new Date(minTimestampMs).getFullYear());
+  if (minYear >= maxYearExclusive) {
+    return [];
+  }
+  const raw: Array<{ s: number; e: number }> = [];
+  for (let year = minYear; year < maxYearExclusive; year += 1) {
+    for (const { month, day } of parsedKeys) {
+      const start = new Date(year, month - 1, day, 0, 0, 0, 0);
+      if (start.getFullYear() !== year || start.getMonth() !== month - 1 || start.getDate() !== day) {
+        continue;
+      }
+      const end = new Date(year, month - 1, day + 1, 0, 0, 0, 0);
+      raw.push({ s: start.getTime(), e: end.getTime() });
+    }
+  }
+  if (raw.length === 0) {
+    return [];
+  }
+  raw.sort((a, b) => a.s - b.s);
+  const merged: Array<{ s: number; e: number }> = [raw[0]!];
+  for (let i = 1; i < raw.length; i += 1) {
+    const curr = merged[merged.length - 1]!;
+    const next = raw[i]!;
+    if (next.s <= curr.e) {
+      if (next.e > curr.e) curr.e = next.e;
+    } else {
+      merged.push(next);
+    }
+  }
+  return merged;
+}
+
+function loadFeedPostsByOrderedIds(postIds: number[]): FeedPost[] {
+  if (postIds.length === 0) {
+    return [];
+  }
+  const placeholders = postIds.map(() => '?').join(', ');
+  const rows = database.prepare(
+    `
+    ${BASE_POST_SELECT_SQL}
+    WHERE posts.id IN (${placeholders})
+    `
+  ).all(...postIds) as unknown as FeedPost[];
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const ordered: FeedPost[] = [];
+  for (const id of postIds) {
+    const row = byId.get(id);
+    if (row) ordered.push(row);
+  }
+  return ordered;
 }
 
 export function resolvePostIdByImageId(imageId: number): number | undefined {
@@ -941,6 +1075,83 @@ const readHasLegacyCarouselsCandidates = createUnchangedReadCache<boolean>();
 const readVisiblePostSummary = createUnchangedReadCache<{ posts: number; carousels: number }>();
 const readVisibleMediaAssetsCount = createUnchangedReadCache<number>();
 const readVisibleVideoCandidatesCount = createUnchangedReadCache<number>();
+const readFeedCount = createUnchangedReadCache<number>();
+const readExifTakenAtCount = createUnchangedReadCache<number>();
+const readUnscopedFolderCandidates = createUnchangedReadCache<CosGalleryFolderCandidateRecord[]>();
+const readMinVisiblePostEffectiveTime = createUnchangedReadCache<number | null>();
+const readExcludedFeedPostIdsCache = createUnchangedReadCache<number[]>();
+const readExcludedReelScopeCache = createUnchangedReadCache<{ postIds: number[]; imageIds: number[] }>();
+
+function getExcludedFeedPostIds(): number[] {
+  return readExcludedFeedPostIdsCache(databaseManager.connection, () => {
+    const rows = database.prepare(
+      `
+      SELECT DISTINCT pi.post_id AS postId
+      FROM folders f
+      CROSS JOIN images cover ON cover.folder_id = f.id
+      JOIN post_items pi ON pi.image_id = cover.id AND pi.position = 1
+      JOIN posts p ON p.id = pi.post_id AND p.folder_id = f.id
+      WHERE f.role = 'normal'
+        AND LOWER(cover.filename) IN (${COVER_FILENAME_SQL})
+      UNION
+      SELECT DISTINCT presentation_copy.post_id AS postId
+      FROM archive_catalog_local_works presentation_copy
+      JOIN archive_catalog_works presentation_work ON presentation_work.id = presentation_copy.work_id
+      WHERE presentation_copy.post_id IS NOT NULL
+        AND presentation_work.primary_local_work_id IS NOT NULL
+        AND (
+          presentation_work.primary_local_work_id <> presentation_copy.id
+          OR presentation_copy.is_active <> 1
+          OR NOT EXISTS (
+            SELECT 1 FROM archive_catalog_local_creator_folders presentation_folder
+            WHERE presentation_folder.id = presentation_copy.local_creator_folder_id
+              AND presentation_folder.is_active = 1
+          )
+        )
+      `
+    ).all() as Array<{ postId: number }>;
+    return rows.map((r) => Number(r.postId)).filter((id) => Number.isSafeInteger(id));
+  });
+}
+
+function getExcludedReelScope(): { postIds: number[]; imageIds: number[] } {
+  return readExcludedReelScopeCache(databaseManager.connection, () => {
+    const basePostIds = getExcludedFeedPostIds();
+    const removedRows = database.prepare(
+      `
+      SELECT DISTINCT copy.post_id AS postId
+      FROM work_removals removed
+      JOIN archive_catalog_local_works copy ON copy.work_id = removed.work_id
+      WHERE copy.post_id IS NOT NULL
+      UNION
+      SELECT DISTINCT p.id AS postId
+      FROM work_removals removed
+      JOIN work_removal_paths held ON held.work_id = removed.work_id
+      JOIN posts p ON p.source_path = held.relative_path
+      `
+    ).all() as Array<{ postId: number }>;
+    const postIdSet = new Set<number>(basePostIds);
+    for (const row of removedRows) {
+      const id = Number(row.postId);
+      if (Number.isSafeInteger(id)) postIdSet.add(id);
+    }
+    const trashedImageRows = database.prepare(
+      'SELECT DISTINCT image_id AS imageId FROM media_trash_entries WHERE active = 1'
+    ).all() as Array<{ imageId: number }>;
+    const imageIds = trashedImageRows
+      .map((r) => Number(r.imageId))
+      .filter((id) => Number.isSafeInteger(id));
+    return { postIds: [...postIdSet], imageIds };
+  });
+}
+
+function buildNotInIntegerClause(columnSql: string, ids: number[]): { sql: string; params: string[] } {
+  if (ids.length === 0) return { sql: '', params: [] };
+  if (ids.length <= 200) {
+    return { sql: ` AND ${columnSql} NOT IN (${ids.join(',')})`, params: [] };
+  }
+  return { sql: ` AND ${columnSql} NOT IN (SELECT value FROM json_each(?))`, params: [JSON.stringify(ids)] };
+}
 
 export const folderRepository = {
   getAll(): FolderRecord[] {
@@ -971,12 +1182,111 @@ export const folderRepository = {
       .get(normalizePath(folderPath)) as FolderRecord | undefined;
   },
 
+  getNamesByFolderPaths(folderPaths: string[]): Map<string, string> {
+    const result = new Map<string, string>();
+    if (folderPaths.length === 0) {
+      return result;
+    }
+    const unique = [...new Set(folderPaths.map((p) => normalizePath(p)))];
+    for (let i = 0; i < unique.length; i += 500) {
+      const chunk = unique.slice(i, i + 500);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = database
+        .prepare(`SELECT folder_path, name FROM folders WHERE folder_path IN (${placeholders})`)
+        .all(...chunk) as Array<{ folder_path: string; name: string }>;
+      for (const row of rows) {
+        result.set(row.folder_path, row.name);
+      }
+    }
+    return result;
+  },
+
   getSummaryBySlug(slug: string): FolderSummaryRecord | undefined {
     return database
       .prepare(
         `
-        ${FOLDER_SUMMARY_SELECT_SQL}
-        WHERE folders.slug = ? AND folders.role = 'normal'
+        WITH folder_summary_base AS (
+          SELECT
+            folders.*,
+            CASE WHEN EXISTS (
+              SELECT 1
+              FROM posts rating_posts
+              WHERE rating_posts.folder_id = folders.id
+                AND rating_posts.is_deleted = 0
+                AND rating_posts.is_trashed = 0
+                AND rating_posts.content_rating = 'R18'
+            ) THEN 'R18' ELSE 'R15' END AS content_rating,
+            (
+              SELECT COUNT(*)
+              FROM posts
+              WHERE posts.folder_id = folders.id
+                AND posts.is_deleted = 0
+                AND posts.is_trashed = 0
+                AND ${DEFAULT_WORK_COPY_SQL}
+            ) AS post_count,
+            (
+              SELECT COUNT(*)
+              FROM posts p
+              JOIN post_items pi ON pi.post_id = p.id AND pi.position = 1
+              JOIN images img ON img.id = pi.image_id
+              WHERE p.folder_id = folders.id
+                AND p.is_deleted = 0
+                AND p.is_trashed = 0
+                AND ${DEFAULT_WORK_COPY_SQL.replaceAll('posts.id', 'p.id')}
+                AND NOT (
+                  img.folder_id = p.folder_id
+                  AND LOWER(img.filename) IN (${COVER_FILENAME_SQL})
+                )
+            ) AS image_count,
+            (
+              SELECT COUNT(*)
+              FROM posts p
+              JOIN post_items pi ON pi.post_id = p.id AND pi.position = 1
+              JOIN images img ON img.id = pi.image_id
+              WHERE p.folder_id = folders.id
+                AND p.is_deleted = 0
+                AND p.is_trashed = 0
+                AND p.post_type = 'carousel'
+                AND ${DEFAULT_WORK_COPY_SQL.replaceAll('posts.id', 'p.id')}
+                AND NOT (
+                  img.folder_id = p.folder_id
+                  AND LOWER(img.filename) IN (${COVER_FILENAME_SQL})
+                )
+            ) AS carousel_count,
+            (
+              SELECT COUNT(*)
+              FROM posts p
+              JOIN post_items pi ON pi.post_id = p.id AND pi.position = 1
+              JOIN images img ON img.id = pi.image_id
+              WHERE p.folder_id = folders.id
+                AND p.is_deleted = 0
+                AND p.is_trashed = 0
+                AND p.post_type = 'single'
+                AND ${DEFAULT_WORK_COPY_SQL.replaceAll('posts.id', 'p.id')}
+                AND img.media_type = 'video'
+            ) AS video_count,
+            (
+              SELECT MAX(img.mtime_ms)
+              FROM posts p
+              JOIN post_items pi ON pi.post_id = p.id
+              JOIN images img ON img.id = pi.image_id
+              WHERE p.folder_id = folders.id
+                AND p.is_deleted = 0
+                AND p.is_trashed = 0
+                AND ${DEFAULT_WORK_COPY_SQL.replaceAll('posts.id', 'p.id')}
+            ) AS latest_image_mtime_ms,
+            CASE WHEN ${HAS_AVATAR_STORY_SQL} THEN 1 ELSE 0 END AS has_avatar_story,
+            ${FOLDER_SUMMARY_AVATAR_IMAGE_ID_SQL} AS summary_avatar_image_id
+          FROM folders
+          WHERE folders.slug = ? AND folders.role = 'normal'
+        )
+        SELECT
+          folder_summary_base.*,
+          CASE WHEN avatar_image.id IS NOT NULL THEN printf('%lld:%lld', avatar_image.file_size, round(avatar_image.mtime_ms)) END AS summary_avatar_source_version,
+          avatar_image.media_type AS summary_avatar_media_type,
+          avatar_image.thumbnail_path AS summary_avatar_thumbnail_path
+        FROM folder_summary_base
+        LEFT JOIN images AS avatar_image ON avatar_image.id = folder_summary_base.summary_avatar_image_id
         `
       )
       .get(slug) as FolderSummaryRecord | undefined;
@@ -1581,18 +1891,21 @@ export const postRepository = {
     const uniqueImageIds = [...new Set(imageIds)];
     if (uniqueImageIds.length !== imageIds.length) return undefined;
     const placeholders = uniqueImageIds.map(() => '?').join(',');
+    // Scope candidate post_ids via the first image_id before aggregating post_items,
+    // avoiding a full 600k-row post_items table scan.
     const matchingPosts = database
       .prepare(
         `
         SELECT post_id
         FROM post_items
+        WHERE post_id IN (SELECT post_id FROM post_items WHERE image_id = ?)
         GROUP BY post_id
         HAVING COUNT(*) = ?
           AND SUM(CASE WHEN image_id IN (${placeholders}) THEN 1 ELSE 0 END) = ?
         LIMIT 2
         `
       )
-      .all(uniqueImageIds.length, ...uniqueImageIds, uniqueImageIds.length) as Array<{ post_id: number }>;
+      .all(uniqueImageIds[0]!, uniqueImageIds.length, ...uniqueImageIds, uniqueImageIds.length) as Array<{ post_id: number }>;
 
     if (matchingPosts.length === 1) {
       return this.findById(matchingPosts[0].post_id);
@@ -1807,7 +2120,7 @@ export const postRepository = {
         mimeType: row.mimeType,
         fileSize: row.fileSize,
         relativePath: row.relativePath,
-        exif: row.exifJson && isValidJson(row.exifJson) ? JSON.parse(row.exifJson) : null
+        exif: parseJsonSafe(row.exifJson)
       });
     }
 
@@ -1896,14 +2209,17 @@ export const postRepository = {
     }
 
     const offset = (page - 1) * limit;
-    const posts = database.prepare(
+    const idRows = database.prepare(
       `
-      ${BASE_POST_SELECT_SQL}
+      SELECT posts.id
+      FROM posts
+      CROSS JOIN folders ON folders.id = posts.folder_id
       WHERE ${clauses.join(' AND ')}
       ORDER BY posts.sort_timestamp DESC, posts.id DESC
       LIMIT ? OFFSET ?
       `
-    ).all(...params, limit, offset) as unknown as FeedPost[];
+    ).all(...params, limit, offset) as Array<{ id: number }>;
+    const posts = loadFeedPostsByOrderedIds(idRows.map((r) => r.id));
     return posts.map((post) => ({
       ...post,
       mediaItems: []
@@ -1911,6 +2227,9 @@ export const postRepository = {
   },
 
   countCosGalleryWorks(contentRating?: 'R15' | 'R18', query?: string): number {
+    if (!contentRating && !query?.trim()) {
+      return this.countFeed();
+    }
     const clauses = [VISIBLE_POST_WHERE_SQL];
     const params: string[] = [];
     if (contentRating) {
@@ -1927,7 +2246,7 @@ export const postRepository = {
       `
       SELECT COUNT(*) AS count
       FROM posts
-      INNER JOIN folders ON folders.id = posts.folder_id
+      CROSS JOIN folders ON folders.id = posts.folder_id
       WHERE ${clauses.join(' AND ')}
       `
     ).get(...params) as { count: number };
@@ -1935,9 +2254,20 @@ export const postRepository = {
   },
 
   countFeed(): number {
-    return Number(
-      (database.prepare(`SELECT COUNT(*) AS count FROM posts WHERE ${VISIBLE_POST_WHERE_UNSCOPED_SQL}`).get() as { count: number }).count
-    );
+    return readFeedCount(databaseManager.connection, () => {
+      const excluded = buildNotInIntegerClause('id', getExcludedFeedPostIds());
+      return Number(
+        (
+          database
+            .prepare(
+              `SELECT COUNT(*) AS count FROM posts
+               WHERE is_deleted = 0 AND is_trashed = 0
+                 AND folder_id IN (${NORMAL_FOLDER_ID_SUBQUERY_SQL})${excluded.sql}`
+            )
+            .get(...excluded.params) as { count: number }
+        ).count
+      );
+    });
   },
 
   countVisibleMediaAssets(): number {
@@ -2029,14 +2359,18 @@ export const postRepository = {
   },
 
   listRecentCandidates(offset: number, limit: number, options: FeedReadOptions = {}): FeedPost[] {
-    const posts = database.prepare(
+    const excluded = buildNotInIntegerClause('posts.id', getExcludedFeedPostIds());
+    const idRows = database.prepare(
       `
-      ${BASE_POST_SELECT_SQL}
-      WHERE ${VISIBLE_POST_WHERE_SQL}
+      SELECT posts.id
+      FROM posts
+      CROSS JOIN folders ON folders.id = posts.folder_id
+      WHERE posts.is_deleted = 0 AND posts.is_trashed = 0 AND ${NORMAL_FOLDER_ROLE_SQL}${excluded.sql}
       ORDER BY ${EFFECTIVE_FEED_TIME_SQL} DESC, posts.sort_timestamp DESC, posts.id DESC
       LIMIT ? OFFSET ?
       `
-    ).all(limit, offset) as unknown as FeedPost[];
+    ).all(...excluded.params, limit, offset) as Array<{ id: number }>;
+    const posts = loadFeedPostsByOrderedIds(idRows.map((r) => r.id));
 
     return options.hydrateMedia === false
       ? posts.map((post) => ({ ...post, mediaItems: [] }))
@@ -2047,29 +2381,60 @@ export const postRepository = {
   },
 
   countRediscover(cutoffTimestamp: number): number {
+    const excluded = buildNotInIntegerClause('id', getExcludedFeedPostIds());
     return Number(
       (
         database
-          .prepare(`SELECT COUNT(*) AS count FROM posts WHERE ${VISIBLE_POST_WHERE_UNSCOPED_SQL} AND ${EFFECTIVE_FEED_TIME_SQL} <= ?`)
-          .get(cutoffTimestamp) as { count: number }
+          .prepare(
+            `SELECT COUNT(*) AS count FROM posts
+             WHERE is_deleted = 0 AND is_trashed = 0
+               AND folder_id IN (${NORMAL_FOLDER_ID_SUBQUERY_SQL})
+               AND ${EFFECTIVE_FEED_TIME_SQL} <= ?${excluded.sql}`
+          )
+          .get(cutoffTimestamp, ...excluded.params) as { count: number }
       ).count
     );
   },
 
   listRediscoverCandidates(offset: number, limit: number, cutoffTimestamp: number, options: FeedReadOptions = {}): FeedPost[] {
-    const posts = database.prepare(
+    // Liked posts always precede unliked posts, each ordered by effective time DESC.
+    // Querying the small likes table first lets the unliked slice stream directly
+    // from idx_posts_visible_effective_time with zero temp B-tree sort.
+    const excluded = buildNotInIntegerClause('posts.id', getExcludedFeedPostIds());
+    const likedIdRows = database.prepare(
       `
-      ${BASE_POST_SELECT_SQL}
-      LEFT JOIN likes ON likes.post_id = posts.id
-      WHERE ${VISIBLE_POST_WHERE_SQL} AND ${EFFECTIVE_FEED_TIME_SQL} <= ?
-      ORDER BY
-        CASE WHEN likes.post_id IS NULL THEN 0 ELSE 1 END DESC,
-        ${EFFECTIVE_FEED_TIME_SQL} DESC,
-        posts.sort_timestamp DESC,
-        posts.id DESC
-      LIMIT ? OFFSET ?
+      SELECT posts.id
+      FROM likes
+      CROSS JOIN posts ON posts.id = likes.post_id
+      CROSS JOIN folders ON folders.id = posts.folder_id
+      WHERE posts.is_deleted = 0 AND posts.is_trashed = 0 AND ${NORMAL_FOLDER_ROLE_SQL}${excluded.sql}
+        AND ${EFFECTIVE_FEED_TIME_SQL} <= ?
+      ORDER BY ${EFFECTIVE_FEED_TIME_SQL} DESC, posts.sort_timestamp DESC, posts.id DESC
       `
-    ).all(cutoffTimestamp, limit, offset) as unknown as FeedPost[];
+    ).all(...excluded.params, cutoffTimestamp) as Array<{ id: number }>;
+    const pickedIds: number[] = [];
+    if (offset < likedIdRows.length) {
+      const likedSlice = likedIdRows.slice(offset, offset + limit);
+      for (const row of likedSlice) pickedIds.push(row.id);
+    }
+    const remaining = limit - pickedIds.length;
+    if (remaining > 0) {
+      const unlikedOffset = Math.max(0, offset - likedIdRows.length);
+      const unlikedRows = database.prepare(
+        `
+        SELECT posts.id
+        FROM posts
+        CROSS JOIN folders ON folders.id = posts.folder_id
+        WHERE posts.is_deleted = 0 AND posts.is_trashed = 0 AND ${NORMAL_FOLDER_ROLE_SQL}${excluded.sql}
+          AND ${EFFECTIVE_FEED_TIME_SQL} <= ?
+          AND NOT EXISTS (SELECT 1 FROM likes WHERE likes.post_id = posts.id)
+        ORDER BY ${EFFECTIVE_FEED_TIME_SQL} DESC, posts.sort_timestamp DESC, posts.id DESC
+        LIMIT ? OFFSET ?
+        `
+      ).all(...excluded.params, cutoffTimestamp, remaining, unlikedOffset) as Array<{ id: number }>;
+      for (const row of unlikedRows) pickedIds.push(row.id);
+    }
+    const posts = loadFeedPostsByOrderedIds(pickedIds);
 
     return options.hydrateMedia === false
       ? posts.map((post) => ({ ...post, mediaItems: [] }))
@@ -2081,14 +2446,18 @@ export const postRepository = {
 
   listRandom(page: number, limit: number, seed: number, options: FeedReadOptions = {}): FeedPost[] {
     const offset = (page - 1) * limit;
-    const posts = database.prepare(
+    const excluded = buildNotInIntegerClause('posts.id', getExcludedFeedPostIds());
+    const idRows = database.prepare(
       `
-      ${BASE_POST_SELECT_SQL}
-      WHERE ${VISIBLE_POST_WHERE_SQL}
+      SELECT posts.id
+      FROM posts
+      CROSS JOIN folders ON folders.id = posts.folder_id
+      WHERE posts.is_deleted = 0 AND posts.is_trashed = 0 AND ${NORMAL_FOLDER_ROLE_SQL}${excluded.sql}
       ORDER BY ABS(((posts.id * 1103515245) + (? * 1013904223)) % 2147483647), posts.id DESC
       LIMIT ? OFFSET ?
       `
-    ).all(seed, limit, offset) as unknown as FeedPost[];
+    ).all(...excluded.params, seed, limit, offset) as Array<{ id: number }>;
+    const posts = loadFeedPostsByOrderedIds(idRows.map((r) => r.id));
 
     return options.hydrateMedia === false
       ? posts.map((post) => ({ ...post, mediaItems: [] }))
@@ -2133,7 +2502,87 @@ export const postRepository = {
   },
 
   listVisibleVideoCandidates(): ReelCandidate[] {
-    return mapReelCandidates(database.prepare(`${REEL_SELECT_SQL} WHERE ${VISIBLE_REEL_WHERE_SQL} ORDER BY ${REEL_ORDER_SQL}`).all(),false);
+    // Queue construction only needs ranking fields and sourceIdentity; full presentation
+    // fields (creatorId, workDisplayTitle, isSaved, places, preview URLs) are hydrated
+    // per page by listVisibleVideoCandidatesByIds().
+    // Excluded posts (covers, secondary copies, removed works) and active recycled images
+    // are pre-resolved once per unchanged DB version instead of running 5 correlated
+    // NOT EXISTS subqueries on every video row.
+    const scope = getExcludedReelScope();
+    const excludedPosts = buildNotInIntegerClause('posts.id', scope.postIds);
+    const excludedImages = buildNotInIntegerClause('images.id', scope.imageIds);
+    const rows = database
+      .prepare(
+        `${REEL_QUEUE_SEED_SELECT_SQL}
+         WHERE images.media_type = 'video'
+           AND images.is_deleted = 0
+           AND images.is_trashed = 0
+           AND posts.is_deleted = 0
+           AND posts.is_trashed = 0
+           AND ${NORMAL_FOLDER_ROLE_SQL}
+           AND LOWER(images.filename) NOT IN (${COVER_FILENAME_SQL})
+           ${excludedPosts.sql}${excludedImages.sql}
+         ORDER BY ${REEL_ORDER_SQL}`
+      )
+      .all(...excludedPosts.params, ...excludedImages.params) as Array<{
+        id: number;
+        postId: number;
+        folderSlug: string;
+        width: number;
+        height: number;
+        durationMs: number | null;
+        sortTimestamp: number;
+        takenAt: number | null;
+        likedAt: string | null;
+        reelSourcePath: string;
+        reelFingerprint: string;
+        fileSize: number;
+        reelMtimeMs: number;
+      }>;
+    return rows.map((row) => {
+      const version = getReelOriginalVersion({
+        id: row.id,
+        relative_path: row.reelSourcePath,
+        checksum_or_fingerprint: row.reelFingerprint,
+        file_size: row.fileSize,
+        mtime_ms: row.reelMtimeMs
+      });
+      return {
+        id: row.id,
+        mediaId: row.id,
+        postId: row.postId,
+        mediaPosition: 1,
+        creatorId: null,
+        folderId: 0,
+        folderSlug: row.folderSlug,
+        folderName: '',
+        folderPath: '',
+        filename: '',
+        caption: null,
+        postType: 'single',
+        sourcePath: '',
+        workDisplayTitle: null,
+        width: row.width,
+        height: row.height,
+        mediaType: 'video',
+        durationMs: row.durationMs,
+        isAnimated: false,
+        mimeType: '',
+        fileSize: row.fileSize,
+        thumbnailUrl: '',
+        previewUrl: '',
+        sortTimestamp: row.sortTimestamp,
+        takenAt: row.takenAt,
+        itemCount: 1,
+        isSaved: false,
+        place: null,
+        likedAt: row.likedAt,
+        sourceIdentity: `${row.postId}:${version}`,
+        scopedPreviewUrl: '',
+        originalDownloadUrl: '',
+        mediaItems: []
+      } as unknown as ReelCandidate;
+    });
   },
 
   listVisibleVideoCandidatesByIds(mediaIds: number[]): ReelCandidate[] {
@@ -2186,9 +2635,51 @@ export const postRepository = {
     }).length;
   },
 
+  getMinVisibleEffectiveTime(): number | null {
+    return readMinVisiblePostEffectiveTime(databaseManager.connection, () => {
+      const row = database.prepare(
+        `SELECT ${EFFECTIVE_FEED_TIME_SQL} AS minTs
+         FROM posts
+         WHERE is_deleted = 0 AND is_trashed = 0
+         ORDER BY ${EFFECTIVE_FEED_TIME_SQL} ASC
+         LIMIT 1`
+      ).get() as { minTs: number | null } | undefined;
+      return row?.minTs ?? null;
+    });
+  },
+
   countByMonthDayKeys(monthDayKeys: string[], maxYearExclusive: number): number {
     if (monthDayKeys.length === 0) {
       return 0;
+    }
+
+    const minTs = this.getMinVisibleEffectiveTime();
+    if (minTs === null) {
+      return 0;
+    }
+    const ranges = buildLocalMonthDayRanges(monthDayKeys, minTs, maxYearExclusive);
+    if (ranges !== null) {
+      if (ranges.length === 0) return 0;
+      return Number(
+        (
+          database.prepare(
+            `
+            WITH ranges AS (
+              SELECT
+                CAST(json_extract(value, '$.s') AS INTEGER) AS start_ms,
+                CAST(json_extract(value, '$.e') AS INTEGER) AS end_ms
+              FROM json_each(?)
+            )
+            SELECT COUNT(*) AS count
+            FROM ranges
+            CROSS JOIN posts
+            WHERE ${VISIBLE_POST_WHERE_UNSCOPED_SQL}
+              AND ${EFFECTIVE_FEED_TIME_SQL} >= ranges.start_ms
+              AND ${EFFECTIVE_FEED_TIME_SQL} < ranges.end_ms
+            `
+          ).get(JSON.stringify(ranges)) as { count: number }
+        ).count
+      );
     }
 
     const placeholders = monthDayKeys.map(() => '?').join(', ');
@@ -2215,18 +2706,50 @@ export const postRepository = {
     }
 
     const offset = (page - 1) * limit;
-    const placeholders = monthDayKeys.map(() => '?').join(', ');
-
-    const posts = database.prepare(
-      `
-      ${BASE_POST_SELECT_SQL}
-      WHERE ${VISIBLE_POST_WHERE_SQL}
-        AND strftime('%m-%d', ${EFFECTIVE_FEED_TIME_SQL} / 1000, 'unixepoch', 'localtime') IN (${placeholders})
-        AND CAST(strftime('%Y', ${EFFECTIVE_FEED_TIME_SQL} / 1000, 'unixepoch', 'localtime') AS INTEGER) < ?
-      ORDER BY ${EFFECTIVE_FEED_TIME_SQL} DESC, posts.sort_timestamp DESC, posts.id DESC
-      LIMIT ? OFFSET ?
-      `
-    ).all(...monthDayKeys, maxYearExclusive, limit, offset) as unknown as FeedPost[];
+    const minTs = this.getMinVisibleEffectiveTime();
+    if (minTs === null) {
+      return [];
+    }
+    const ranges = buildLocalMonthDayRanges(monthDayKeys, minTs, maxYearExclusive);
+    let posts: FeedPost[];
+    if (ranges !== null) {
+      if (ranges.length === 0) return [];
+      const idRows = database.prepare(
+        `
+        WITH ranges AS (
+          SELECT
+            CAST(json_extract(value, '$.s') AS INTEGER) AS start_ms,
+            CAST(json_extract(value, '$.e') AS INTEGER) AS end_ms
+          FROM json_each(?)
+        )
+        SELECT posts.id
+        FROM ranges
+        CROSS JOIN posts
+        CROSS JOIN folders ON folders.id = posts.folder_id
+        WHERE ${VISIBLE_POST_WHERE_SQL}
+          AND ${EFFECTIVE_FEED_TIME_SQL} >= ranges.start_ms
+          AND ${EFFECTIVE_FEED_TIME_SQL} < ranges.end_ms
+        ORDER BY ${EFFECTIVE_FEED_TIME_SQL} DESC, posts.sort_timestamp DESC, posts.id DESC
+        LIMIT ? OFFSET ?
+        `
+      ).all(JSON.stringify(ranges), limit, offset) as Array<{ id: number }>;
+      posts = loadFeedPostsByOrderedIds(idRows.map((r) => r.id));
+    } else {
+      const placeholders = monthDayKeys.map(() => '?').join(', ');
+      const idRows = database.prepare(
+        `
+        SELECT posts.id
+        FROM posts
+        CROSS JOIN folders ON folders.id = posts.folder_id
+        WHERE ${VISIBLE_POST_WHERE_SQL}
+          AND strftime('%m-%d', ${EFFECTIVE_FEED_TIME_SQL} / 1000, 'unixepoch', 'localtime') IN (${placeholders})
+          AND CAST(strftime('%Y', ${EFFECTIVE_FEED_TIME_SQL} / 1000, 'unixepoch', 'localtime') AS INTEGER) < ?
+        ORDER BY ${EFFECTIVE_FEED_TIME_SQL} DESC, posts.sort_timestamp DESC, posts.id DESC
+        LIMIT ? OFFSET ?
+        `
+      ).all(...monthDayKeys, maxYearExclusive, limit, offset) as Array<{ id: number }>;
+      posts = loadFeedPostsByOrderedIds(idRows.map((r) => r.id));
+    }
 
     return options.hydrateMedia === false
       ? posts.map((post) => ({ ...post, mediaItems: [] }))
@@ -2255,16 +2778,18 @@ export const postRepository = {
 
   listByEffectiveTimeRange(startTimestamp: number, endTimestamp: number, page: number, limit: number, options: FeedReadOptions = {}): FeedPost[] {
     const offset = (page - 1) * limit;
-
-    const posts = database.prepare(
+    const idRows = database.prepare(
       `
-      ${BASE_POST_SELECT_SQL}
+      SELECT posts.id
+      FROM posts
+      CROSS JOIN folders ON folders.id = posts.folder_id
       WHERE ${VISIBLE_POST_WHERE_SQL}
         AND ${EFFECTIVE_FEED_TIME_SQL} BETWEEN ? AND ?
       ORDER BY ${EFFECTIVE_FEED_TIME_SQL} DESC, posts.sort_timestamp DESC, posts.id DESC
       LIMIT ? OFFSET ?
       `
-    ).all(startTimestamp, endTimestamp, limit, offset) as unknown as FeedPost[];
+    ).all(startTimestamp, endTimestamp, limit, offset) as Array<{ id: number }>;
+    const posts = loadFeedPostsByOrderedIds(idRows.map((r) => r.id));
 
     return options.hydrateMedia === false
       ? posts.map((post) => ({ ...post, mediaItems: [] }))
@@ -2438,7 +2963,7 @@ export const postRepository = {
       relativePath: detailRow.relativePath,
       mimeType: detailRow.mimeType,
       fileSize: detailRow.fileSize,
-      exif: detailRow.exifJson && isValidJson(detailRow.exifJson) ? JSON.parse(detailRow.exifJson) : null,
+      exif: parseJsonSafe(detailRow.exifJson),
       originalUrl: detailRow.originalUrl,
       playbackStrategy: detailRow.playbackStrategy,
       nextPostId,
@@ -2749,136 +3274,150 @@ export const canonicalCreatorGalleryRepository = {
   },
 
   listFolderCandidates(creatorId?: number): CosGalleryFolderCandidateRecord[] {
-    // Scope before aggregating Posts/media, not after projecting the full gallery.
-    // Keep all owners of the selected folders in the ownership grouping below:
-    // filtering that grouping to creatorId would hide ambiguous legacy ownership.
-    const scoped = creatorId !== undefined;
-    return database.prepare(
-      `
-      WITH ${scoped ? `selected_folders AS (
-        SELECT DISTINCT gallery_folder_id FROM archive_catalog_local_creator_folders WHERE creator_id=?
-      ),` : ''} visible_works AS (
+    const queryCandidates = (): CosGalleryFolderCandidateRecord[] => {
+      // Scope before aggregating Posts/media, not after projecting the full gallery.
+      // Keep all owners of the selected folders in the ownership grouping below:
+      // filtering that grouping to creatorId would hide ambiguous legacy ownership.
+      const scoped = creatorId !== undefined;
+      return database.prepare(
+        `
+        WITH ${scoped ? `selected_folders AS (
+          SELECT DISTINCT gallery_folder_id FROM archive_catalog_local_creator_folders WHERE creator_id=?
+        ),` : ''} visible_works AS (
+          SELECT
+            posts.id,
+            posts.folder_id,
+            posts.sort_timestamp
+          FROM posts
+          INNER JOIN folders ON folders.id = posts.folder_id
+          WHERE posts.is_deleted = 0
+            AND posts.is_trashed = 0
+            AND ${DEFAULT_WORK_COPY_SQL}
+            AND folders.role = 'normal'
+            ${scoped ? 'AND posts.folder_id IN (SELECT gallery_folder_id FROM selected_folders)' : ''}
+            AND NOT EXISTS (
+              SELECT 1
+              FROM post_items AS cover_items
+              INNER JOIN images AS cover_images ON cover_images.id = cover_items.image_id
+              WHERE cover_items.post_id = posts.id
+                AND cover_items.position = 1
+                AND cover_images.folder_id = posts.folder_id
+                AND LOWER(cover_images.filename) IN (${COVER_FILENAME_SQL})
+            )
+        ),
+        folder_totals AS (
+          SELECT
+            folder_id,
+            COUNT(DISTINCT id) AS work_count,
+            MAX(sort_timestamp) AS latest_work_at
+          FROM visible_works
+          GROUP BY folder_id
+        ),
+        candidate_base AS (
+          SELECT
+            folders.id AS folderId,
+            folders.slug,
+            folders.name AS folderName,
+            folders.folder_path AS folderPath,
+            folders.description,
+            creators.id AS canonicalCreatorId,
+            creators.canonical_name AS canonicalName,
+            creators.is_active AS creatorIsActive,
+            creators.effective_rating AS contentRating,
+            creators.preference,
+            CASE WHEN creators.id IS NULL THEN 0 ELSE (
+              SELECT COUNT(*)
+              FROM archive_catalog_creator_sources AS sources
+              WHERE sources.creator_id = creators.id
+            ) END AS ratingSourceCount,
+            COALESCE(folder_totals.work_count, 0) AS workCount,
+            folder_totals.latest_work_at AS latestWorkAt,
+            (
+              SELECT avatar.id
+              FROM images AS avatar
+              WHERE avatar.id = folders.avatar_image_id
+                AND avatar.is_deleted = 0
+                AND avatar.is_trashed = 0
+              LIMIT 1
+            ) AS explicitAvatarId,
+            (
+              SELECT cover.id
+              FROM images AS cover ${scoped ? 'INDEXED BY idx_images_folder_visible_sort' : ''}
+              WHERE cover.folder_id = folders.id
+                AND cover.is_deleted = 0
+                AND cover.is_trashed = 0
+                AND LOWER(cover.filename) IN (${COVER_FILENAME_SQL})
+              ORDER BY cover.id ASC
+              LIMIT 1
+            ) AS explicitCoverId
+          FROM folders
+          LEFT JOIN folder_totals ON folder_totals.folder_id = folders.id
+          LEFT JOIN (
+            SELECT gallery_folder_id, MIN(creator_id) AS creator_id
+            FROM archive_catalog_local_creator_folders
+            WHERE ${scoped ? 'gallery_folder_id IN (SELECT gallery_folder_id FROM selected_folders) AND' : ''}
+              match_status='matched' AND creator_id IS NOT NULL AND (is_active=1 OR EXISTS (
+              SELECT 1 FROM archive_catalog_works known_work JOIN archive_catalog_local_works known_copy
+                ON known_copy.id=known_work.primary_local_work_id
+              WHERE known_copy.local_creator_folder_id=archive_catalog_local_creator_folders.id
+            ))
+            GROUP BY gallery_folder_id HAVING COUNT(DISTINCT creator_id)=1
+          ) AS local
+            ON local.gallery_folder_id = folders.id
+          LEFT JOIN archive_catalog_creators AS creators ON creators.id = local.creator_id
+          WHERE folders.role = 'normal'
+            ${scoped ? 'AND folders.id IN (SELECT gallery_folder_id FROM selected_folders) AND creators.id=?' : ''}
+            AND (folder_totals.work_count>0 OR EXISTS (
+              SELECT 1 FROM archive_catalog_works primary_work
+              JOIN archive_catalog_local_works primary_copy ON primary_copy.id=primary_work.primary_local_work_id
+              JOIN archive_catalog_local_creator_folders primary_folder ON primary_folder.id=primary_copy.local_creator_folder_id
+              WHERE primary_folder.gallery_folder_id=folders.id
+            ))
+        )
         SELECT
-          posts.id,
-          posts.folder_id,
-          posts.sort_timestamp
-        FROM posts
-        INNER JOIN folders ON folders.id = posts.folder_id
-        WHERE posts.is_deleted = 0
-          AND posts.is_trashed = 0
-          AND ${DEFAULT_WORK_COPY_SQL}
-          AND folders.role = 'normal'
-          ${scoped ? 'AND posts.folder_id IN (SELECT gallery_folder_id FROM selected_folders)' : ''}
-          AND NOT EXISTS (
-            SELECT 1
-            FROM post_items AS cover_items
-            INNER JOIN images AS cover_images ON cover_images.id = cover_items.image_id
-            WHERE cover_items.post_id = posts.id
-              AND cover_items.position = 1
-              AND cover_images.folder_id = posts.folder_id
-              AND LOWER(cover_images.filename) IN (${COVER_FILENAME_SQL})
-          )
-      ),
-      folder_totals AS (
-        SELECT
-          folder_id,
-          COUNT(DISTINCT id) AS work_count,
-          MAX(sort_timestamp) AS latest_work_at
-        FROM visible_works
-        GROUP BY folder_id
-      )
-      SELECT
-        folders.id AS folderId,
-        folders.slug,
-        folders.name AS folderName,
-        folders.folder_path AS folderPath,
-        folders.description,
-        creators.id AS canonicalCreatorId,
-        creators.canonical_name AS canonicalName,
-        creators.is_active AS creatorIsActive,
-        creators.effective_rating AS contentRating,
-        creators.preference,
-        CASE WHEN creators.id IS NULL THEN 0 ELSE (
-          SELECT COUNT(*)
-          FROM archive_catalog_creator_sources AS sources
-          WHERE sources.creator_id = creators.id
-        ) END AS ratingSourceCount,
-        COALESCE(folder_totals.work_count, 0) AS workCount,
-        folder_totals.latest_work_at AS latestWorkAt,
-        COALESCE(
-          (
-            SELECT avatar.id
-            FROM images AS avatar
-            WHERE avatar.id = folders.avatar_image_id
-              AND avatar.is_deleted = 0
-              AND avatar.is_trashed = 0
-            LIMIT 1
-          ),
-          (
-            SELECT cover.id
-            FROM images AS cover ${scoped ? 'INDEXED BY idx_images_folder_visible_sort' : ''}
-            WHERE cover.folder_id = folders.id
-              AND cover.is_deleted = 0
-              AND cover.is_trashed = 0
-              AND LOWER(cover.filename) IN (${COVER_FILENAME_SQL})
-            ORDER BY cover.id ASC
-            LIMIT 1
-          ),
-          (
-            SELECT media.id
-            FROM visible_works AS candidate_works
-            ${scoped ? 'CROSS' : 'INNER'} JOIN post_items AS candidate_items ON candidate_items.post_id = candidate_works.id
-            ${scoped ? 'CROSS' : 'INNER'} JOIN images AS media ON media.id = candidate_items.image_id
-            WHERE candidate_works.folder_id = folders.id
-              AND media.is_deleted = 0
-              AND media.is_trashed = 0
-              AND media.media_type = 'image'
-            ORDER BY candidate_works.sort_timestamp DESC, candidate_works.id DESC, candidate_items.position ASC
-            LIMIT 1
-          )
-        ) AS coverImageId,
-        CASE
-          WHEN EXISTS (
-            SELECT 1 FROM images AS avatar
-            WHERE avatar.id = folders.avatar_image_id
-              AND avatar.is_deleted = 0
-              AND avatar.is_trashed = 0
-          ) THEN 1
-          WHEN EXISTS (
-            SELECT 1 FROM images AS cover
-            WHERE cover.folder_id = folders.id
-              AND cover.is_deleted = 0
-              AND cover.is_trashed = 0
-              AND LOWER(cover.filename) IN (${COVER_FILENAME_SQL})
-          ) THEN 2
-          ELSE 3
-        END AS coverPriority
-      FROM folders
-      LEFT JOIN folder_totals ON folder_totals.folder_id = folders.id
-      LEFT JOIN (
-        SELECT gallery_folder_id, MIN(creator_id) AS creator_id
-        FROM archive_catalog_local_creator_folders
-        WHERE ${scoped ? 'gallery_folder_id IN (SELECT gallery_folder_id FROM selected_folders) AND' : ''}
-          match_status='matched' AND creator_id IS NOT NULL AND (is_active=1 OR EXISTS (
-          SELECT 1 FROM archive_catalog_works known_work JOIN archive_catalog_local_works known_copy
-            ON known_copy.id=known_work.primary_local_work_id
-          WHERE known_copy.local_creator_folder_id=archive_catalog_local_creator_folders.id
-        ))
-        GROUP BY gallery_folder_id HAVING COUNT(DISTINCT creator_id)=1
-      ) AS local
-        ON local.gallery_folder_id = folders.id
-      LEFT JOIN archive_catalog_creators AS creators ON creators.id = local.creator_id
-      WHERE folders.role = 'normal'
-        ${scoped ? 'AND folders.id IN (SELECT gallery_folder_id FROM selected_folders) AND creators.id=?' : ''}
-        AND (folder_totals.work_count>0 OR EXISTS (
-          SELECT 1 FROM archive_catalog_works primary_work
-          JOIN archive_catalog_local_works primary_copy ON primary_copy.id=primary_work.primary_local_work_id
-          JOIN archive_catalog_local_creator_folders primary_folder ON primary_folder.id=primary_copy.local_creator_folder_id
-          WHERE primary_folder.gallery_folder_id=folders.id
-        ))
-      ORDER BY folder_totals.latest_work_at DESC, folders.id ASC
-      `
-    ).all(...(scoped ? [creatorId, creatorId] : [])) as unknown as CosGalleryFolderCandidateRecord[];
+          folderId,
+          slug,
+          folderName,
+          folderPath,
+          description,
+          canonicalCreatorId,
+          canonicalName,
+          creatorIsActive,
+          contentRating,
+          preference,
+          ratingSourceCount,
+          workCount,
+          latestWorkAt,
+          COALESCE(
+            explicitAvatarId,
+            explicitCoverId,
+            (
+              SELECT media.id
+              FROM visible_works AS candidate_works
+              ${scoped ? 'CROSS' : 'INNER'} JOIN post_items AS candidate_items ON candidate_items.post_id = candidate_works.id
+              ${scoped ? 'CROSS' : 'INNER'} JOIN images AS media ON media.id = candidate_items.image_id
+              WHERE candidate_works.folder_id = candidate_base.folderId
+                AND media.is_deleted = 0
+                AND media.is_trashed = 0
+                AND media.media_type = 'image'
+              ORDER BY candidate_works.sort_timestamp DESC, candidate_works.id DESC, candidate_items.position ASC
+              LIMIT 1
+            )
+          ) AS coverImageId,
+          CASE
+            WHEN explicitAvatarId IS NOT NULL THEN 1
+            WHEN explicitCoverId IS NOT NULL THEN 2
+            ELSE 3
+          END AS coverPriority
+        FROM candidate_base
+        ORDER BY latestWorkAt DESC, folderId ASC
+        `
+      ).all(...(scoped ? [creatorId, creatorId] : [])) as unknown as CosGalleryFolderCandidateRecord[];
+    };
+    if (creatorId === undefined) {
+      return readUnscopedFolderCandidates(databaseManager.connection, queryCandidates);
+    }
+    return queryCandidates();
   },
 
   listAliases(creatorId?: number): CosGalleryCreatorAliasRecord[] {
@@ -2901,11 +3440,36 @@ export const canonicalCreatorGalleryRepository = {
     const direction = order === 'oldest' ? 'ASC' : 'DESC';
     const mediaTypeClause = mediaType ? ' AND images.media_type = ?' : '';
     const params = mediaType
-      ? [creatorId, mediaType, limit, offset]
-      : [creatorId, limit, offset];
+      ? [creatorId, creatorId, mediaType, limit, offset]
+      : [creatorId, creatorId, limit, offset];
+    // Pre-materialize this creator's confirmed sort overrides once per query (0 rows for
+    // typical creators) instead of executing a 4-table correlated join for every post.
+    const effectiveSortFromCteSql = `COALESCE((SELECT MIN(cs.adopted_timestamp)
+      FROM creator_confirmed_sort cs
+      WHERE cs.gallery_folder_id=posts.folder_id
+        AND (cs.post_id=posts.id OR (cs.post_id IS NULL AND posts.source_path=cs.legacy_source_path))
+        AND NOT EXISTS (
+          SELECT 1 FROM archive_catalog_local_works other
+          JOIN archive_catalog_local_creator_folders owner ON owner.id=other.local_creator_folder_id
+          WHERE other.work_id IS NOT NULL AND other.work_id<>cs.work_id
+            AND owner.gallery_folder_id=posts.folder_id
+            AND (other.post_id=posts.id OR (other.post_id IS NULL AND
+              posts.source_path=rtrim(replace(owner.relative_path,char(92),'/'),'/') || '/' || ltrim(replace(other.relative_path,char(92),'/'),'/')))
+        )
+      HAVING COUNT(DISTINCT cs.work_id)=1), posts.sort_timestamp)`;
     const posts = database.prepare(
       `
-      ${BASE_POST_SELECT_SQL.replace('posts.sort_timestamp AS sortTimestamp', `${effectivePostSortSql()} AS sortTimestamp`)}
+      WITH creator_confirmed_sort AS MATERIALIZED (
+        SELECT c.work_id, c.adopted_timestamp, l.post_id, f.gallery_folder_id,
+          rtrim(replace(f.relative_path,char(92),'/'),'/') || '/' || ltrim(replace(l.relative_path,char(92),'/'),'/') AS legacy_source_path
+        FROM archive_catalog_work_sort_confirmations c
+        JOIN archive_catalog_works w ON w.id=c.work_id
+        JOIN archive_catalog_local_works l ON l.work_id=w.id
+        JOIN archive_catalog_local_creator_folders f ON f.id=l.local_creator_folder_id
+        WHERE c.state='confirmed' AND w.creator_id=?
+          AND f.creator_id=w.creator_id AND f.match_status='matched' AND l.match_status='matched'
+      )
+      ${BASE_POST_SELECT_NO_COUNT_SQL.replace('posts.sort_timestamp AS sortTimestamp', `${effectiveSortFromCteSql} AS sortTimestamp`)}
       WHERE posts.folder_id IN (${CANONICAL_CREATOR_FOLDER_IDS_SQL})
         AND ${VISIBLE_POST_WHERE_SQL}${mediaTypeClause}
       ORDER BY sortTimestamp ${direction}, posts.id ${direction}
@@ -2971,6 +3535,23 @@ export const imageRepository = {
 
   getById(id: number): ImageRecord | undefined {
     return database.prepare('SELECT * FROM images WHERE id = ?').get(id) as ImageRecord | undefined;
+  },
+
+  getByIds(ids: number[]): Map<number, ImageRecord> {
+    const result = new Map<number, ImageRecord>();
+    if (ids.length === 0) return result;
+    const unique = [...new Set(ids)];
+    for (let i = 0; i < unique.length; i += 500) {
+      const chunk = unique.slice(i, i + 500);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = database
+        .prepare(`SELECT * FROM images WHERE id IN (${placeholders})`)
+        .all(...chunk) as unknown as ImageRecord[];
+      for (const row of rows) {
+        result.set(row.id, row);
+      }
+    }
+    return result;
   },
 
   getByThumbnailPath(thumbnailPath: string): ImageRecord | undefined {
@@ -3763,13 +4344,17 @@ export const imageRepository = {
   },
 
   countByTakenAtSource(source: TakenAtSource): number {
-    return Number(
+    const read = () => Number(
       (
         database
           .prepare(`SELECT COUNT(*) AS count FROM images WHERE ${VISIBLE_IMAGE_WHERE_UNSCOPED_SQL} AND taken_at_source = ?`)
           .get(source) as { count: number }
       ).count
     );
+    if (source === 'exif') {
+      return readExifTakenAtCount(databaseManager.connection, read);
+    }
+    return read();
   },
 
   getLatestFolderImageId(folderId: number): number | null {
@@ -4640,6 +5225,21 @@ export const appSettingsRepository = {
   get(key: string): string | null {
     const row = database.prepare('SELECT value FROM app_settings WHERE key = ?').get(key) as Pick<AppSettingRecord, 'value'> | undefined;
     return row?.value ?? null;
+  },
+
+  getMany(keys: readonly string[]): Map<string, string | null> {
+    const result = new Map<string, string | null>();
+    if (keys.length === 0) return result;
+    const unique = [...new Set(keys)];
+    for (const key of unique) result.set(key, null);
+    const placeholders = unique.map(() => '?').join(', ');
+    const rows = database
+      .prepare(`SELECT key, value FROM app_settings WHERE key IN (${placeholders})`)
+      .all(...unique) as Array<Pick<AppSettingRecord, 'key' | 'value'>>;
+    for (const row of rows) {
+      result.set(row.key, row.value);
+    }
+    return result;
   },
 
   set(key: string, value: string): void {

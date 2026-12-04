@@ -24,6 +24,112 @@ import {
   buildAppStorageTopologySnapshot
 } from './storage-topology-validator.js';
 
+interface PreflightDbProjection {
+  excludedRules: ReturnType<typeof getEffectiveExcludedFolderRules>;
+  removedPaths: ReturnType<typeof listRemovedRelativePaths>;
+  pendingRemovals: ReturnType<typeof listPendingRemovalMetadata>;
+  allKnownTopLevelKeys: Map<string, string>;
+  indexedTopLevelNames: Map<string, string>;
+  activeSubFoldersByTopLevel: Map<string, string[]>;
+}
+
+const preflightDbProjectionCache = new WeakMap<
+  DatabaseSync,
+  { versionKey: string; value: PreflightDbProjection }
+>();
+
+function readPreflightDbVersionKey(database: DatabaseSync, configKey: string): string | null {
+  if ((database as DatabaseSync & { isTransaction?: boolean }).isTransaction !== false) {
+    preflightDbProjectionCache.delete(database);
+    return null;
+  }
+  const row = database.prepare(
+    'SELECT total_changes() AS changes, data_version, schema_version FROM pragma_data_version, pragma_schema_version'
+  ).get() as { changes: number; data_version: number; schema_version: number };
+  return `${row.changes}:${row.data_version}:${row.schema_version}:${configKey}`;
+}
+
+function readPreflightDbProjection(database: DatabaseSync): PreflightDbProjection {
+  const configKey = JSON.stringify([appConfig.galleryExcludedFolders, appConfig.managedGalleryRelativeIgnores]);
+  const beforeKey = readPreflightDbVersionKey(database, configKey);
+  if (beforeKey !== null) {
+    const cached = preflightDbProjectionCache.get(database);
+    if (cached?.versionKey === beforeKey) {
+      return cached.value;
+    }
+  }
+
+  const excludedRules = getEffectiveExcludedFolderRules({
+    envRules: appConfig.galleryExcludedFolders,
+    customRules: parseExcludedFolderRulesFromSetting(readAppSetting(database, EXCLUDED_FOLDERS_SETTING_KEY))
+  });
+  const removedPaths = listRemovedRelativePaths(database);
+  const pendingRemovals = listPendingRemovalMetadata(database);
+
+  const folderRows = database
+    .prepare(
+      `SELECT
+         f.folder_path,
+         CASE
+           WHEN EXISTS (SELECT 1 FROM images AS i WHERE i.folder_id = f.id AND i.is_deleted = 0)
+             OR EXISTS (SELECT 1 FROM posts AS p WHERE p.folder_id = f.id AND p.is_deleted = 0)
+           THEN 1 ELSE 0
+         END AS is_active
+       FROM folders AS f
+       ORDER BY f.folder_path ASC`
+    )
+    .all() as Array<{ folder_path: string; is_active: number }>;
+
+  const allKnownTopLevelKeys = new Map<string, string>();
+  const indexedTopLevelNames = new Map<string, string>();
+  const activeSubFoldersByTopLevel = new Map<string, string[]>();
+
+  for (const row of folderRows) {
+    const normalized = normalizePath(row.folder_path);
+    if (!normalized) continue;
+    const segments = normalized.split('/').filter(Boolean);
+    const top = segments[0];
+    if (!top) continue;
+    const topKey = foldPathKey(top);
+    if (!allKnownTopLevelKeys.has(topKey)) {
+      allKnownTopLevelKeys.set(topKey, top);
+    }
+
+    if (row.is_active !== 1) continue;
+    if (
+      isHiddenPath(normalized)
+      || matchesRelativeRoot(normalized, appConfig.managedGalleryRelativeIgnores)
+      || matchesExcludedFolder(normalized, excludedRules)
+      || isPathCoveredByRemovedList(normalized, removedPaths)
+    ) {
+      continue;
+    }
+    if (!indexedTopLevelNames.has(topKey)) {
+      indexedTopLevelNames.set(topKey, top);
+    }
+    if (segments.length >= 2 && !pendingRemovals.workPaths.has(foldPathKey(normalized))) {
+      const list = activeSubFoldersByTopLevel.get(topKey) ?? [];
+      list.push(normalized);
+      activeSubFoldersByTopLevel.set(topKey, list);
+    }
+  }
+
+  const projection: PreflightDbProjection = {
+    excludedRules,
+    removedPaths,
+    pendingRemovals,
+    allKnownTopLevelKeys,
+    indexedTopLevelNames,
+    activeSubFoldersByTopLevel
+  };
+  if (beforeKey !== null && beforeKey === readPreflightDbVersionKey(database, configKey)) {
+    preflightDbProjectionCache.set(database, { versionKey: beforeKey, value: projection });
+  } else {
+    preflightDbProjectionCache.delete(database);
+  }
+  return projection;
+}
+
 export const LIBRARY_IDENTITY_FILE_NAME = '.cosgallery-library-identity.json';
 export const MAX_PERSISTED_ANCHOR_FOLDERS = 10;
 
@@ -976,12 +1082,17 @@ class LibraryIdentityService {
       }
     }
 
-    const excludedRules = getEffectiveExcludedFolderRules({
-      envRules: appConfig.galleryExcludedFolders,
-      customRules: parseExcludedFolderRulesFromSetting(readAppSetting(database, EXCLUDED_FOLDERS_SETTING_KEY))
-    });
-    const removedPaths = listRemovedRelativePaths(database);
-    const pendingRemovals = listPendingRemovalMetadata(database);
+    // 4. DB-side folder & removal anchor projection (cached only while SQLite proves unchanged;
+    //    all filesystem checks above and below still run live on every preflight).
+    const dbProjection = readPreflightDbProjection(database);
+    const {
+      excludedRules,
+      removedPaths,
+      pendingRemovals,
+      allKnownTopLevelKeys,
+      activeSubFoldersByTopLevel
+    } = dbProjection;
+    let indexedTopLevelNames = dbProjection.indexedTopLevelNames;
     baseResult.pendingRemovalOperations = pendingRemovals.count;
 
     const actualTopLevelDirs = new Map<string, string>();
@@ -1004,55 +1115,6 @@ class LibraryIdentityService {
       actualTopLevelDirs.set(foldPathKey(normalized), normalized);
     }
     baseResult.actualTopLevelDirNames = [...actualTopLevelDirs.values()].sort((a, b) => a.localeCompare(b));
-
-    // 4. Single combined query for all folders + active flag.
-    const folderRows = database
-      .prepare(
-        `SELECT
-           f.folder_path,
-           CASE
-             WHEN EXISTS (SELECT 1 FROM images AS i WHERE i.folder_id = f.id AND i.is_deleted = 0)
-               OR EXISTS (SELECT 1 FROM posts AS p WHERE p.folder_id = f.id AND p.is_deleted = 0)
-             THEN 1 ELSE 0
-           END AS is_active
-         FROM folders AS f
-         ORDER BY f.folder_path ASC`
-      )
-      .all() as Array<{ folder_path: string; is_active: number }>;
-
-    const allKnownTopLevelKeys = new Map<string, string>();
-    const indexedTopLevelNames = new Map<string, string>();
-    const activeSubFoldersByTopLevel = new Map<string, string[]>();
-
-    for (const row of folderRows) {
-      const normalized = normalizePath(row.folder_path);
-      if (!normalized) continue;
-      const segments = normalized.split('/').filter(Boolean);
-      const top = segments[0];
-      if (!top) continue;
-      const topKey = foldPathKey(top);
-      if (!allKnownTopLevelKeys.has(topKey)) {
-        allKnownTopLevelKeys.set(topKey, top);
-      }
-
-      if (row.is_active !== 1) continue;
-      if (
-        isHiddenPath(normalized)
-        || matchesRelativeRoot(normalized, appConfig.managedGalleryRelativeIgnores)
-        || matchesExcludedFolder(normalized, excludedRules)
-        || isPathCoveredByRemovedList(normalized, removedPaths)
-      ) {
-        continue;
-      }
-      if (!indexedTopLevelNames.has(topKey)) {
-        indexedTopLevelNames.set(topKey, top);
-      }
-      if (segments.length >= 2 && !pendingRemovals.workPaths.has(foldPathKey(normalized))) {
-        const list = activeSubFoldersByTopLevel.get(topKey) ?? [];
-        list.push(normalized);
-        activeSubFoldersByTopLevel.set(topKey, list);
-      }
-    }
 
     // 5. Relocation / rebuild-required gate (case-insensitive canonical comparison on Windows).
     const rebuildRequired = readAppSetting(database, LIBRARY_REBUILD_REQUIRED_SETTING_KEY) === '1';
@@ -1157,9 +1219,7 @@ class LibraryIdentityService {
         };
       }
 
-      for (const [key, name] of fallbackAnchors.entries()) {
-        indexedTopLevelNames.set(key, name);
-      }
+      indexedTopLevelNames = new Map(fallbackAnchors);
     }
 
     baseResult.indexedTopLevelCount = indexedTopLevelNames.size;

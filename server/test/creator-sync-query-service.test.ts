@@ -68,12 +68,10 @@ describe('shared creator sync read model', () => {
     const result=service.downloadCreators({status:'staged',sort:'recent'});
     expect(result).toMatchObject({total:1,taskTotal:2,summary:{staged:2,claimed:0}});
     const activity=prepare.mock.calls.map(([sql])=>sql).find(sql=>sql.includes('FROM ordered_creators'))!;
-    expect(activity).toContain('roster AS MATERIALIZED');
-    expect(activity).toContain('cohort AS MATERIALIZED');
-    // Keep task_scope flattenable: count/order-only reads must not eagerly
-    // compute acceptance snapshots they do not use.
-    expect(activity).toContain('task_scope AS (');
+    expect(activity).toContain('active_cohort AS MATERIALIZED');
     expect(activity).toContain('activity_tasks AS MATERIALIZED');
+    // Activity ordering must never re-evaluate acceptance fulfillment snapshots.
+    expect(activity).not.toContain('archive_catalog_local_fulfillments');
   });
 
   it('reads the entire canonical roster, not just metadata tasks, with aliases and multi-folder identity', () => {
@@ -398,11 +396,11 @@ describe('shared creator sync read model', () => {
     for (let n = 0; n < 110; n++) creator(`Roster-${n}`);
     const before = snapshot(); db.exec('PRAGMA query_only=ON');
     const prepare = vi.spyOn(db, 'prepare');
-    // One expensive roster read plus bounded lightweight aggregate queries.
-    service.roster({ limit: 100 }); expect(prepare).toHaveBeenCalledTimes(3); prepare.mockClear();
-    service.metadataCreators({ limit: 100 }); expect(prepare).toHaveBeenCalledTimes(4); prepare.mockClear();
-    service.stats(); expect(prepare).toHaveBeenCalledTimes(6); prepare.mockClear();
-    service.downloadCreators(); expect(prepare).toHaveBeenCalledTimes(4); prepare.mockClear();
+    // One expensive roster read plus strictly fewer bounded lightweight aggregate queries.
+    service.roster({ limit: 100 }); expect(prepare).toHaveBeenCalledTimes(1); prepare.mockClear();
+    service.metadataCreators({ limit: 100 }); expect(prepare).toHaveBeenCalledTimes(1); prepare.mockClear();
+    service.stats(); expect(prepare).toHaveBeenCalledTimes(5); prepare.mockClear();
+    service.downloadCreators(); expect(prepare).toHaveBeenCalledTimes(3); prepare.mockClear();
     service.downloadTaskPage({ creatorId: a }); expect(prepare).toHaveBeenCalledTimes(4); prepare.mockRestore();
     expect(snapshot()).toBe(before);
     expect(() => service.roster({ page: 0 })).toThrow();

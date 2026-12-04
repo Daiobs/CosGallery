@@ -683,10 +683,21 @@ function invalidateAdminFsStatsCache(): void {
   rootMediaCountCache.clear();
 }
 
-function getParentFolderDisplayName(folderPath: string): string | null {
+function getParentFolderDisplayName(
+  folderPath: string,
+  preloadedParentNames?: Map<string, string>
+): string | null {
   const parentFolderPath = getParentRelativePath(folderPath);
   if (!parentFolderPath) {
     return null;
+  }
+
+  if (preloadedParentNames !== undefined) {
+    const cachedName = preloadedParentNames.get(parentFolderPath);
+    if (cachedName?.trim()) {
+      return cachedName.trim();
+    }
+    return getLeafPathName(parentFolderPath);
   }
 
   const parentFolder = folderRepository.getByFolderPath(parentFolderPath);
@@ -697,7 +708,21 @@ function getParentFolderDisplayName(folderPath: string): string | null {
   return getLeafPathName(parentFolderPath);
 }
 
-function mapFeedCover(image: IndexedFeedImage): Omit<FeedImage, 'mediaItems'> {
+function preloadParentFolderDisplayNames(folderPaths: Iterable<string>): Map<string, string> {
+  const parentPaths: string[] = [];
+  for (const folderPath of folderPaths) {
+    const parentPath = getParentRelativePath(folderPath);
+    if (parentPath) {
+      parentPaths.push(parentPath);
+    }
+  }
+  return parentPaths.length > 0 ? folderRepository.getNamesByFolderPaths(parentPaths) : new Map<string, string>();
+}
+
+function mapFeedCover(
+  image: IndexedFeedImage,
+  preloadedParentNames?: Map<string, string>
+): Omit<FeedImage, 'mediaItems'> {
   const { derivativeSourceVersion, playbackStrategy, placeId, placeSlug, placeName, placeKind, placeIsApproximate, isSaved, mediaItems, itemCount, ...rest } = image;
   return {
     ...rest,
@@ -705,7 +730,7 @@ function mapFeedCover(image: IndexedFeedImage): Omit<FeedImage, 'mediaItems'> {
     carouselTitle: rest.workDisplayTitle ?? (rest.postType === 'carousel' && rest.sourcePath ? getLeafPathName(rest.sourcePath) : null),
     isAnimated: Boolean(rest.isAnimated),
     isSaved: Boolean(isSaved),
-    folderParentName: getParentFolderDisplayName(rest.folderPath),
+    folderParentName: getParentFolderDisplayName(rest.folderPath, preloadedParentNames),
     folderBreadcrumb: getPathBreadcrumb(rest.folderPath),
     thumbnailUrl: toPublicMediaUrl('/thumbnails', rest.thumbnailUrl, mediaVersion(image, 'thumbnail')),
     previewUrl: buildPreviewUrl({
@@ -743,16 +768,22 @@ function mapPostMediaItems(items: PostMediaItem[] | undefined): PostMediaItem[] 
   }));
 }
 
-function mapFeedImage(image: IndexedFeedImage): FeedImage {
+function mapFeedImage(
+  image: IndexedFeedImage,
+  preloadedParentNames?: Map<string, string>
+): FeedImage {
   return {
-    ...mapFeedCover(image),
+    ...mapFeedCover(image, preloadedParentNames),
     mediaItems: mapPostMediaItems(image.mediaItems)
   };
 }
 
-function mapReelCandidate(row: ReelCandidate): ReelItem {
+function mapReelCandidate(
+  row: ReelCandidate,
+  preloadedParentNames?: Map<string, string>
+): ReelItem {
   const { sourceIdentity: _sourceIdentity, scopedPreviewUrl, likedAt: _likedAt, ...candidate } = row;
-  const mapped = mapFeedImage(candidate);
+  const mapped = mapFeedImage(candidate, preloadedParentNames);
   return {
     ...mapped,
     postType: mapped.postType ?? 'single',
@@ -769,10 +800,13 @@ function mapReelCandidate(row: ReelCandidate): ReelItem {
   };
 }
 
-function mapCanonicalWorkSummary(item: CanonicalWorkSummary): CanonicalWorkSummary {
+function mapCanonicalWorkSummary(
+  item: CanonicalWorkSummary,
+  preloadedParentNames?: Map<string, string>
+): CanonicalWorkSummary {
   const { cardCover, ...firstMedia } = item;
   return {
-    ...mapFeedCover(firstMedia),
+    ...mapFeedCover(firstMedia, preloadedParentNames),
     ...(cardCover ? { cardCover: {
       imageId: cardCover.imageId,
       filename: cardCover.filename,
@@ -949,7 +983,8 @@ function resolveFolderCanonicalCreator(
 
 function buildFolderSummary(
   folder: FolderSummaryRecord,
-  preloadedCanonicalCreator?: PreloadedFolderCanonicalCreator
+  preloadedCanonicalCreator?: PreloadedFolderCanonicalCreator,
+  preloadedParentNames?: Map<string, string>
 ) {
   const workNavigationMode = appConfig.cosGalleryMode && folder.role === 'normal' ? 'work-gallery' : 'post';
   const identity = resolveFolderCanonicalCreator(folder.id, preloadedCanonicalCreator);
@@ -965,7 +1000,7 @@ function buildFolderSummary(
       slug: folder.slug,
       name: folder.name,
       description: folder.description,
-      parentFolderName: getParentFolderDisplayName(folder.folder_path),
+      parentFolderName: getParentFolderDisplayName(folder.folder_path, preloadedParentNames),
       folderPath: folder.folder_path,
       breadcrumb: getPathBreadcrumb(folder.folder_path),
       workNavigationMode,
@@ -998,7 +1033,7 @@ function buildFolderSummary(
     slug: folder.slug,
     name: folder.name,
     description: folder.description,
-    parentFolderName: getParentFolderDisplayName(folder.folder_path),
+    parentFolderName: getParentFolderDisplayName(folder.folder_path, preloadedParentNames),
     folderPath: folder.folder_path,
     breadcrumb: getPathBreadcrumb(folder.folder_path),
     workNavigationMode,
@@ -1084,7 +1119,9 @@ function formatMonthYear(date: Date): string {
 }
 
 function mapFeedItems(items: IndexedFeedImage[]): FeedImage[] {
-  return items.map((item) => mapFeedImage(item));
+  if (items.length === 0) return [];
+  const parentNames = preloadParentFolderDisplayNames(items.map((item) => item.folderPath));
+  return items.map((item) => mapFeedImage(item, parentNames));
 }
 
 function mapCollectionSummary(collection: CollectionSummaryRecord) {
@@ -1184,8 +1221,13 @@ function chooseCanonicalCreatorCover<T extends {
   })[0]!;
 }
 
-function hydrateCosGalleryCreatorCover(creator: CosGalleryIdentityItem): CosGalleryIdentityItem {
-  const cover = creator.coverImageId === null ? undefined : imageRepository.getById(creator.coverImageId);
+function hydrateCosGalleryCreatorCover(
+  creator: CosGalleryIdentityItem,
+  preloadedCovers?: Map<number, ImageRecord>
+): CosGalleryIdentityItem {
+  const cover = creator.coverImageId === null
+    ? undefined
+    : (preloadedCovers !== undefined ? preloadedCovers.get(creator.coverImageId) : imageRepository.getById(creator.coverImageId));
   const coverUrl = cover?.thumbnail_path
     ? toPublicMediaUrl('/thumbnails', cover.thumbnail_path, imageDerivativeVersion(cover, 'thumbnail'))
     : null;
@@ -1197,6 +1239,15 @@ function hydrateCosGalleryCreatorCover(creator: CosGalleryIdentityItem): CosGall
     coverWidth: cover?.width ?? null,
     coverHeight: cover?.height ?? null
   };
+}
+
+function hydrateCosGalleryCreatorCovers(creators: CosGalleryIdentityItem[]): CosGalleryIdentityItem[] {
+  if (creators.length === 0) return [];
+  const coverIds = creators
+    .map((creator) => creator.coverImageId)
+    .filter((id): id is number => id !== null);
+  const coversById = coverIds.length > 0 ? imageRepository.getByIds(coverIds) : new Map<number, ImageRecord>();
+  return creators.map((creator) => hydrateCosGalleryCreatorCover(creator, coversById));
 }
 
 function buildCosGalleryIdentityItems(creatorId?: number, options: { hydrateCovers?: boolean } = {}): CosGalleryIdentityItem[] {
@@ -1218,7 +1269,7 @@ function buildCosGalleryIdentityItems(creatorId?: number, options: { hydrateCove
     values.push(candidate);
     grouped.set(key, values);
   }
-  return [...grouped.entries()].map(([key, values]) => {
+  const items = [...grouped.entries()].map(([key, values]) => {
     const first = values[0]!;
     const coverSource = chooseCanonicalCreatorCover(values);
     const canonicalCreatorId = first.canonicalCreatorId;
@@ -1264,8 +1315,10 @@ function buildCosGalleryIdentityItems(creatorId?: number, options: { hydrateCove
       coverWidth: null,
       coverHeight: null
     };
-    return options.hydrateCovers === false ? creator : hydrateCosGalleryCreatorCover(creator);
-  }).sort((left, right) =>
+    return creator;
+  });
+  const hydrated = options.hydrateCovers === false ? items : hydrateCosGalleryCreatorCovers(items);
+  return hydrated.sort((left, right) =>
     (right.latestWorkAt ?? 0) - (left.latestWorkAt ?? 0)
     || left.name.localeCompare(right.name)
     || left.key.localeCompare(right.key)
@@ -1747,9 +1800,9 @@ export const galleryService = {
         .some(value => value?.toLocaleLowerCase().includes(normalizedQuery));
     });
     const offset = (page - 1) * limit;
+    const pageSlice = hydrateCosGalleryCreatorCovers(filtered.slice(offset, offset + limit));
     return {
-      items: filtered.slice(offset, offset + limit).map(creator =>
-        presentGalleryCreator(hydrateCosGalleryCreatorCover(creator), includePreference)),
+      items: pageSlice.map(creator => presentGalleryCreator(creator, includePreference)),
       page,
       limit,
       total: filtered.length,
@@ -1797,9 +1850,10 @@ export const galleryService = {
       getDefaultFolderImageOrder(),
       mediaType
     );
+    const parentNames = preloadParentFolderDisplayNames(items.map((item) => item.folderPath));
     return {
       creator,
-      ...buildPaginatedPayload(items.map(item => mapCanonicalWorkSummary(item)), page, limit, total)
+      ...buildPaginatedPayload(items.map(item => mapCanonicalWorkSummary(item, parentNames)), page, limit, total)
     };
   },
 
@@ -1944,20 +1998,19 @@ export const galleryService = {
         const sessionSeed = Number.isFinite(seed)
           ? Number(seed)
           : Number(new Date().toISOString().slice(0, 10).replaceAll('-', ''));
-        const ordered = mode === 'random'
+        return mode === 'random'
           ? shuffleReelCandidates(candidates, sessionSeed)
           : buildReelQueue(candidates, sessionSeed, signals);
-        const byId = new Map(candidates.map(candidate => [candidate.id, candidate]));
-        return ordered.map(candidate => byId.get(candidate.id)!);
       },
       read: ids => imageRepository.listVisibleVideoCandidatesByIds(ids)
     });
+    const parentNames = preloadParentFolderDisplayNames(payload.items.map((item) => item.folderPath));
     return {
       mode,
       ...payload,
       page,
       limit,
-      items: payload.items.map(mapReelCandidate)
+      items: payload.items.map((item) => mapReelCandidate(item, parentNames))
     };
   },
 
@@ -2077,8 +2130,10 @@ export const galleryService = {
       }
     }
 
-    return folderRepository.getAllSummaries().map(folder =>
-      buildFolderSummary(folder, folderIdentities.get(folder.id) ?? EMPTY_FOLDER_CANONICAL_CREATOR)
+    const summaries = folderRepository.getAllSummaries();
+    const parentNames = preloadParentFolderDisplayNames(summaries.map((folder) => folder.folder_path));
+    return summaries.map(folder =>
+      buildFolderSummary(folder, folderIdentities.get(folder.id) ?? EMPTY_FOLDER_CANONICAL_CREATOR, parentNames)
     );
   },
 
@@ -2302,11 +2357,10 @@ export const galleryService = {
     const total = imageRepository.countVisibleByFolder(folder.id, mediaType);
     const defaultFolderImageOrder = getDefaultFolderImageOrder();
 
+    const rawItems = imageRepository.listFolderImages(folder.id, page, limit, mediaType, defaultFolderImageOrder);
     return {
       folder: buildFolderSummary(folder),
-      items: imageRepository
-        .listFolderImages(folder.id, page, limit, mediaType, defaultFolderImageOrder)
-        .map((image) => mapFeedImage(image)),
+      items: mapFeedItems(rawItems),
       page,
       limit,
       total,
@@ -2743,16 +2797,41 @@ export const galleryService = {
 
   getStatus() {
     const storageState = storageService.getState();
-    const rebuildRequired = appSettingsRepository.get(LIBRARY_REBUILD_REQUIRED_SETTING_KEY) === '1';
-    const defaultHomeFeedMode = getDefaultHomeFeedMode();
-    const defaultLocale = getDefaultLocale();
-    const defaultReelsFeedMode = getDefaultReelsFeedMode();
-    const defaultFolderImageOrder = getDefaultFolderImageOrder();
-    const nestedFolderTitleFormat = getNestedFolderTitleFormat();
-    const treatStoriesAsFolders = getTreatStoriesAsFolders();
-    const storiesMigration = getStoriesMigrationStatus();
-    const treatCarouselsAsFolders = getTreatCarouselsAsFolders();
-    const carouselsMigration = getCarouselsMigrationStatus();
+    const settings = appSettingsRepository.getMany([
+      LIBRARY_REBUILD_REQUIRED_SETTING_KEY,
+      HOME_FEED_DEFAULT_MODE_SETTING_KEY,
+      APP_DEFAULT_LOCALE_SETTING_KEY,
+      REELS_FEED_DEFAULT_MODE_SETTING_KEY,
+      FOLDER_IMAGE_DEFAULT_ORDER_SETTING_KEY,
+      NESTED_FOLDER_TITLE_FORMAT_SETTING_KEY,
+      TREAT_STORIES_AS_FOLDERS_SETTING_KEY,
+      STORIES_MIGRATION_DECISION_SETTING_KEY,
+      TREAT_CAROUSELS_AS_FOLDERS_SETTING_KEY,
+      CAROUSELS_MIGRATION_DECISION_SETTING_KEY,
+      CAROUSELS_APPLIED_MODE_SETTING_KEY,
+      APP_ACCENT_COLOR_SETTING_KEY
+    ]);
+    const rebuildRequired = settings.get(LIBRARY_REBUILD_REQUIRED_SETTING_KEY) === '1';
+    const storedHomeMode = settings.get(HOME_FEED_DEFAULT_MODE_SETTING_KEY) ?? null;
+    const defaultHomeFeedMode = storedHomeMode === null && appConfig.cosGalleryMode ? 'recent' : parseFeedMode(storedHomeMode);
+    const defaultLocale = parseSupportedLocale(settings.get(APP_DEFAULT_LOCALE_SETTING_KEY) ?? null);
+    const defaultReelsFeedMode = parseReelsFeedMode(settings.get(REELS_FEED_DEFAULT_MODE_SETTING_KEY) ?? null);
+    const defaultFolderImageOrder = parseFolderImageOrder(settings.get(FOLDER_IMAGE_DEFAULT_ORDER_SETTING_KEY) ?? null);
+    const nestedFolderTitleFormat = parseNestedFolderTitleFormatSetting(settings.get(NESTED_FOLDER_TITLE_FORMAT_SETTING_KEY) ?? null);
+    const treatStoriesAsFolders = parseTreatStoriesAsFoldersSetting(settings.get(TREAT_STORIES_AS_FOLDERS_SETTING_KEY) ?? null);
+    const storiesMigration = {
+      hasLegacyStoriesCandidates: folderRepository.hasLegacyStoriesCandidates(),
+      decisionPending: (settings.get(STORIES_MIGRATION_DECISION_SETTING_KEY) ?? null) === null
+    };
+    const treatCarouselsAsFolders = parseTreatCarouselsAsFoldersSetting(settings.get(TREAT_CAROUSELS_AS_FOLDERS_SETTING_KEY) ?? null);
+    const carouselsDecision = settings.get(CAROUSELS_MIGRATION_DECISION_SETTING_KEY) ?? null;
+    const carouselsSelectedMode = serializeTreatCarouselsAsFoldersSetting(treatCarouselsAsFolders);
+    const carouselsAppliedMode = settings.get(CAROUSELS_APPLIED_MODE_SETTING_KEY) ?? null;
+    const carouselsMigration = {
+      hasLegacyCarouselsCandidates: folderRepository.hasLegacyCarouselsCandidates(),
+      decisionPending: carouselsDecision === null,
+      reconciliationPending: carouselsDecision !== null && carouselsAppliedMode !== carouselsSelectedMode
+    };
     const postCounts = storageState.libraryAvailable ? imageRepository.countVisiblePostSummary() : { posts: 0, carousels: 0 };
     const indexedPosts = postCounts.posts;
 
@@ -2777,7 +2856,7 @@ export const galleryService = {
         ignoredRootMediaCount: storageState.libraryAvailable ? readIgnoredRootMediaCountSync(appConfig.galleryRoot) : 0
       },
       preferences: {
-        accentColor: parseAccentColor(appSettingsRepository.get(APP_ACCENT_COLOR_SETTING_KEY)),
+        accentColor: parseAccentColor(settings.get(APP_ACCENT_COLOR_SETTING_KEY) ?? null),
         defaultLocale,
         defaultHomeFeedMode,
         defaultReelsFeedMode,
