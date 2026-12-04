@@ -693,13 +693,14 @@ export class LocalFolderAdmissionService {
           await this.detachRecoveredMedia(plan,item,state.local_work_id!,scope.sourcePath);
           const {scannerService}=await import('./scanner-service.js');
           const scan=await scannerService.scanCosCreators([scope.creatorDirectory],'local-folder-admission',{workFolderName:scope.workFolderName});
-          if(scan?.status!=='completed'){
+          if(!scan||scan.status!=='completed'||scan.discoveryTrusted===false||scan.safetyGuard?.blocked){
             if(scan?.admissionIssue){
               // A typed content diagnosis cannot bypass the original full manifest.
               await this.verifyTarget(plan,item);
               throw new AdmissionReviewRequiredError(scan.admissionIssue);
             }
-            throw Error(scan?.error_text?`Scoped media indexing did not complete: ${scan.error_text}`:'Scoped media indexing did not complete');
+            const detail=scan?.safetyGuard?.message??scan?.error_text??scan?.warning_text;
+            throw Error(detail?`Scoped media indexing did not complete: ${detail}`:'Scoped media indexing did not complete');
           }
           const post=this.db.prepare('SELECT id,folder_id FROM posts WHERE source_path=? AND is_deleted=0 AND is_trashed=0').get(scope.sourcePath) as {id:number;folder_id:number}|undefined;
           if(!post)throw Error('Scoped Post was not found; keep files and retry indexing');
