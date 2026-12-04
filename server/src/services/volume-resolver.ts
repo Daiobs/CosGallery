@@ -240,30 +240,44 @@ export class VolumeResolver {
     return row?.volume_id ?? PRIMARY_VOLUME_ID;
   }
 
-  getVolumeRuntimeById(volumeId: number, database?: DatabaseSync): VolumeRuntimeInfo | undefined {
+  getVolumeRuntimeById(
+    volumeId: number,
+    database?: DatabaseSync,
+    options: { requireVerifiedIdentity?: boolean } = {}
+  ): VolumeRuntimeInfo | undefined {
     const db = this.getDatabase(database);
     const snapshot = volumeRegistryService.probeSnapshot(db, {
       fullIdentityPreflight: false,
+      requireVerifiedIdentity: options.requireVerifiedIdentity ?? true,
       readOnlyProbe: true
     });
     return snapshot.volumes.find((entry) => entry.volume.id === volumeId);
   }
 
-  getVolumeForFolder(folderId: number, database?: DatabaseSync): VolumeRuntimeInfo | undefined {
+  getVolumeForFolder(
+    folderId: number,
+    database?: DatabaseSync,
+    options: { requireVerifiedIdentity?: boolean } = {}
+  ): VolumeRuntimeInfo | undefined {
     const db = this.getDatabase(database);
     const volumeId = this.getVolumeIdForFolder(folderId, db);
-    return this.getVolumeRuntimeById(volumeId, db);
+    return this.getVolumeRuntimeById(volumeId, db, options);
   }
 
-  isFolderVolumeOnline(folderId: number, database?: DatabaseSync): boolean {
-    const info = this.getVolumeForFolder(folderId, database);
+  isFolderVolumeOnline(
+    folderId: number,
+    database?: DatabaseSync,
+    options: { requireVerifiedIdentity?: boolean } = {}
+  ): boolean {
+    const info = this.getVolumeForFolder(folderId, database, options);
     return info ? info.online : true;
   }
 
-  getOnlineVolumeIds(database?: DatabaseSync): number[] {
+  getOnlineVolumeIds(database?: DatabaseSync, options: { requireVerifiedIdentity?: boolean } = {}): number[] {
     const db = this.getDatabase(database);
     const snapshot = volumeRegistryService.probeSnapshot(db, {
       fullIdentityPreflight: false,
+      requireVerifiedIdentity: options.requireVerifiedIdentity ?? true,
       readOnlyProbe: true
     });
     if (!snapshot.hydrated) {
@@ -276,6 +290,7 @@ export class VolumeResolver {
     const db = this.getDatabase(database);
     const snapshot = volumeRegistryService.probeSnapshot(db, {
       fullIdentityPreflight: false,
+      requireVerifiedIdentity: true,
       readOnlyProbe: true
     });
     if (!snapshot.hydrated) {
@@ -324,7 +339,16 @@ export class VolumeResolver {
     info: VolumeRuntimeInfo;
   } {
     const db = this.getDatabase(database);
-    const info = this.getVolumeRuntimeById(volumeId, db);
+    // Validate pure lexical path containment BEFORE volume state checks so traversal attempts
+    // always fail with a path error (404) rather than masking as a volume error.
+    const rawVolume = volumeRegistryService.getRecordById(db, volumeId);
+    const preCheckRoot =
+      !rawVolume || rawVolume.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER
+        ? appConfig.galleryRoot
+        : rawVolume.root_path;
+    safeJoin(preCheckRoot, relativePath);
+
+    const info = this.getVolumeRuntimeById(volumeId, db, { requireVerifiedIdentity: true });
     if (!info) {
       throw new VolumeAvailabilityError({
         status: 404,

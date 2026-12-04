@@ -165,6 +165,7 @@ export function createApplicationRecoveryService(databasePath = appConfig.databa
     configFiles: [...(hasEnvFile ? [{ path: envPath, label: '.env' }] : []), ...runEnvironments.map(({ filename }, index) => ({ path: filename, label: `.run/${index}-${path.basename(filename)}` }))],
     privateRoot: path.join(appConfig.dataRoot, 'private'),
     automatic: appConfig.backupAutomatic,
+    requireDistinctMount: appConfig.backupRequireMount,
     configurationGaps: [
       ...injected.map(key => `Process-injected ${key} must be restored separately; its value is not exported.`),
       ...run.gaps,

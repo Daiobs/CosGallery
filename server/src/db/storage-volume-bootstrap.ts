@@ -85,25 +85,200 @@ export function listVolumeRootPathsById(database: DatabaseSync): Map<number, str
   return map;
 }
 
+/**
+ * Authoritative Unicode directory occupation key for cross-volume creator folder uniqueness.
+ * Applies NFKC normalization + full Unicode case-folding (toLowerCase()) + slash normalization.
+ * SQLite's built-in LOWER() is ASCII-only and acts solely as secondary DB defense-in-depth;
+ * full Unicode uniqueness is enforced here in the TypeScript service & preflight layer.
+ */
+export function normalizeCreatorFolderOccupationKey(relativePath: string): string {
+  const normalized = relativePath.trim().replaceAll('\\', '/').replace(/^\/+|\/+$/g, '');
+  const topSegment = normalized.split('/')[0] ?? normalized;
+  return topSegment.normalize('NFKC').toLowerCase();
+}
+
 export function assertNoActiveCreatorFolderCaseDuplicates(database: DatabaseSync): void {
   if (!tableExists(database, 'archive_catalog_local_creator_folders')) {
     return;
   }
-  const duplicates = database
+  const activeRows = database
     .prepare(
-      `SELECT LOWER(relative_path) AS folded_path, GROUP_CONCAT(id) AS ids, COUNT(*) AS cnt
+      `SELECT id, relative_path
        FROM archive_catalog_local_creator_folders
        WHERE is_active = 1
          AND NOT (COALESCE(match_method, '') = 'manual-admission' AND gallery_folder_id IS NULL)
-       GROUP BY LOWER(relative_path)
-       HAVING COUNT(*) > 1`
+       ORDER BY id ASC`
     )
-    .all() as Array<{ folded_path: string; ids: string; cnt: number }>;
+    .all() as Array<{ id: number; relative_path: string }>;
+
+  const idsByKey = new Map<string, number[]>();
+  for (const row of activeRows) {
+    const key = normalizeCreatorFolderOccupationKey(row.relative_path);
+    const list = idsByKey.get(key) ?? [];
+    list.push(row.id);
+    idsByKey.set(key, list);
+  }
+
+  const duplicates: Array<{ ids: string; cnt: number }> = [];
+  for (const ids of idsByKey.values()) {
+    if (ids.length > 1) {
+      duplicates.push({ ids: ids.join(','), cnt: ids.length });
+    }
+  }
 
   if (duplicates.length > 0) {
     const summary = duplicates.map((row) => `[ids=${row.ids}, count=${row.cnt}]`).join(', ');
     throw new Error(
-      `STORAGE_VOLUME_MIGRATION_CONFLICT: archive_catalog_local_creator_folders contains duplicate active case-insensitive creator folders (${summary}). Resolve active duplicates before applying migration 000034.`
+      `STORAGE_VOLUME_MIGRATION_CONFLICT: archive_catalog_local_creator_folders contains duplicate active Unicode/case-folded creator folders (${summary}). Resolve active duplicates before applying migration 000034.`
+    );
+  }
+}
+
+export class CreatorVolumeInvariantError extends Error {
+  public readonly status = 409;
+
+  constructor(
+    public readonly code: 'CREATOR_MULTI_VOLUME_CONFLICT' | 'CREATOR_FOLDER_UNICODE_CONFLICT',
+    message: string
+  ) {
+    super(message);
+    this.name = 'CreatorVolumeInvariantError';
+  }
+}
+
+/**
+ * Authoritative TypeScript enforcement of Wave 6 invariants:
+ * 1. One canonical creator belongs to at most one storage volume (all active local folders share volume_id).
+ * 2. Cross-volume creator directory occupation is unique under full Unicode NFKC + case folding
+ *    (never relying solely on SQLite's ASCII-only LOWER()).
+ */
+export function assertCreatorVolumeInvariants(
+  database: DatabaseSync,
+  input: {
+    creatorId: number | null;
+    volumeId: number;
+    relativePath: string;
+    excludeRowId?: number;
+    allowTransitionalManualAdmission?: boolean;
+  }
+): void {
+  if (!tableExists(database, 'archive_catalog_local_creator_folders')) {
+    return;
+  }
+  const hasVolumeCol = database
+    .prepare("SELECT 1 FROM pragma_table_info('archive_catalog_local_creator_folders') WHERE name = 'volume_id' LIMIT 1")
+    .get();
+  if (!hasVolumeCol) {
+    return;
+  }
+
+  if (input.creatorId !== null) {
+    const otherVolumeRow = database
+      .prepare(
+        `SELECT id, volume_id
+         FROM archive_catalog_local_creator_folders
+         WHERE creator_id = ?
+           AND is_active = 1
+           AND volume_id <> ?
+           AND (? IS NULL OR id <> ?)
+         LIMIT 1`
+      )
+      .get(input.creatorId, input.volumeId, input.excludeRowId ?? null, input.excludeRowId ?? null) as
+      | { id: number; volume_id: number }
+      | undefined;
+
+    if (otherVolumeRow) {
+      throw new CreatorVolumeInvariantError(
+        'CREATOR_MULTI_VOLUME_CONFLICT',
+        `Canonical creator #${input.creatorId} already has an active folder on storage volume #${otherVolumeRow.volume_id}; a canonical creator may belong to only one storage volume.`
+      );
+    }
+  }
+
+  if (!input.allowTransitionalManualAdmission) {
+    const targetKey = normalizeCreatorFolderOccupationKey(input.relativePath);
+    const activeRows = database
+      .prepare(
+        `SELECT id, volume_id, relative_path
+         FROM archive_catalog_local_creator_folders
+         WHERE is_active = 1
+           AND NOT (COALESCE(match_method, '') = 'manual-admission' AND gallery_folder_id IS NULL)
+           AND (? IS NULL OR id <> ?)`
+      )
+      .all(input.excludeRowId ?? null, input.excludeRowId ?? null) as Array<{
+      id: number;
+      volume_id: number;
+      relative_path: string;
+    }>;
+
+    for (const row of activeRows) {
+      if (normalizeCreatorFolderOccupationKey(row.relative_path) === targetKey) {
+        throw new CreatorVolumeInvariantError(
+          'CREATOR_FOLDER_UNICODE_CONFLICT',
+          `Active creator folder occupation collides under Unicode NFKC/case normalization with existing folder #${row.id} on storage volume #${row.volume_id}.`
+        );
+      }
+    }
+  }
+}
+
+export class MultiVolumeOperationUnsupportedError extends Error {
+  public readonly status = 409;
+  public readonly code = 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' as const;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'MultiVolumeOperationUnsupportedError';
+  }
+}
+
+/**
+ * Returns true if the loaded SQLite database contains any secondary storage volume rows or
+ * references outside PRIMARY_VOLUME_ID (1). Used by #6A fail-closed guards on legacy
+ * single-volume scan/delete/ingest paths before #6B multi-volume writers land.
+ */
+export function hasSecondaryVolumeData(database: DatabaseSync): boolean {
+  if (!tableExists(database, 'storage_volumes')) {
+    return false;
+  }
+  if (database.prepare('SELECT 1 FROM storage_volumes WHERE id <> ? LIMIT 1').get(PRIMARY_VOLUME_ID)) {
+    return true;
+  }
+  const checkTableVolume = (tableName: string, columnName: string): boolean => {
+    if (!tableExists(database, tableName)) return false;
+    const hasCol = database
+      .prepare(`SELECT 1 FROM pragma_table_info('${tableName}') WHERE name = ? LIMIT 1`)
+      .get(columnName);
+    if (!hasCol) return false;
+    return Boolean(
+      database
+        .prepare(`SELECT 1 FROM ${tableName} WHERE ${columnName} IS NOT NULL AND ${columnName} <> ? LIMIT 1`)
+        .get(PRIMARY_VOLUME_ID)
+    );
+  };
+  return (
+    checkTableVolume('folders', 'volume_id') ||
+    checkTableVolume('archive_catalog_local_creator_folders', 'volume_id') ||
+    checkTableVolume('removal_operations', 'volume_id')
+  );
+}
+
+export function assertPrimaryOnlyOperationSupportedIn6A(
+  database: DatabaseSync,
+  operationLabel: string,
+  targetVolumeId?: number | null
+): void {
+  if (targetVolumeId !== undefined && targetVolumeId !== null) {
+    if (targetVolumeId !== PRIMARY_VOLUME_ID) {
+      throw new MultiVolumeOperationUnsupportedError(
+        `${operationLabel} targeting secondary storage volume #${targetVolumeId} is blocked in PR #6A (multi-volume mutations require #6B).`
+      );
+    }
+    return;
+  }
+  if (hasSecondaryVolumeData(database)) {
+    throw new MultiVolumeOperationUnsupportedError(
+      `${operationLabel} is blocked because this database contains secondary storage volume records; multi-volume scanning and mutations require #6B.`
     );
   }
 }

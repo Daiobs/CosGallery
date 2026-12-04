@@ -15,6 +15,10 @@ import { diskSpaceGuard, estimateSqliteTotalBytesSync, InsufficientDiskSpaceErro
 import { LocalIngestPasswordStore } from './local-ingest-password-store.js';
 import { hardenPrivateDirectory } from '../utils/private-fs-acl.js';
 import { getCurrentProcessIdentity, isLockOwnerAlive, type LockOwnerDescriptor, type ProcessIdentity } from '../utils/process-identity.js';
+import {
+  recordBackupTargetBindingBestEffort,
+  verifyBackupTargetMedium
+} from './backup-target-identity.js';
 
 const fail = (code: string, message: string): never => { throw new RecoveryPointError(code, message); };
 const normalizeForContain = (value: string) => (process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value));
@@ -82,6 +86,18 @@ export function validateRecoveryRoot(config: ApplicationRecoveryConfig): string 
     { requireWritableAncestor: true }
   );
   if (root === path.parse(root).root || fs.existsSync(root) && !fs.lstatSync(root).isDirectory()) return fail('RECOVERY_UNSAFE_PATH', '恢复点目录不可用。');
+  const dbDir = path.isAbsolute(config.sourceDbPath) ? path.dirname(path.resolve(config.sourceDbPath)) : undefined;
+  const mediumCheck = verifyBackupTargetMedium({
+    backupRoot: root,
+    dbDir,
+    requireDistinctMount: config.requireDistinctMount === true
+  });
+  if (!mediumCheck.ok) {
+    return fail(
+      mediumCheck.code ?? 'RECOVERY_BACKUP_ROOT_UNAVAILABLE',
+      mediumCheck.sanitizedReason ?? '备份目录所在磁盘未连接或不可用。'
+    );
+  }
   const strictProtectedPaths = [config.sourceDbPath, ...(config.privateRoot ? [config.privateRoot] : []), ...config.configFiles.map(file => file.path)];
   for (const item of strictProtectedPaths) {
     const actual = resolved(item);
@@ -355,6 +371,7 @@ export async function generateRecoveryPoint(config: ApplicationRecoveryConfig, r
     };
     fs.writeFileSync(path.join(partial, 'metadata.json'), JSON.stringify(point, null, 2), { flag: 'wx', mode: 0o600 });
     fs.renameSync(partial, path.join(root, id));
+    recordBackupTargetBindingBestEffort(root, config.sourceDbPath);
     // Publication is complete before retention. Cleanup failure never invalidates a usable point.
     try { applyRecoveryRetention(root, config.instanceId, config.automatic?.retainDaily, config.automatic?.retainWeekly); } catch { /* Keep more recovery points on cleanup failure. */ }
     return point;

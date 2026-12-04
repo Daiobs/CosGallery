@@ -28,6 +28,10 @@ import { derivativeVersion as buildDerivativeVersion, imageDerivativeVersion } f
 import { isPublishedDerivativeFile } from '../utils/derivative-spec.js';
 import { appConfig } from '../config/env.js';
 import { databaseManager } from '../db/database.js';
+import {
+  assertPrimaryOnlyOperationSupportedIn6A,
+  PRIMARY_VOLUME_ID
+} from '../db/storage-volume-bootstrap.js';
 import { getGalleryStatistics } from '../db/gallery-statistics-repository.js';
 import { getCachedGalleryStatistics, invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { createReelQueuePager, ReelQueueExpiredError } from './reel-queue.js';
@@ -881,7 +885,7 @@ function mapSharedFeedImage(image: IndexedFeedImage): SharedFeedItem {
 
 function mapImageDetail(image: IndexedImageDetail): ImageDetail {
   const { derivativeSourceVersion, playbackStrategy, exifJson, placeId, placeSlug, placeName, placeKind, placeIsApproximate, isSaved, mediaItems, itemCount, ...rest } = image as any;
-  const volumeInfo = volumeResolver.getVolumeForFolder(rest.folderId);
+  const volumeInfo = volumeResolver.getVolumeForFolder(rest.folderId, undefined, { requireVerifiedIdentity: false });
   const isVolumeOnline = volumeInfo ? volumeInfo.online : true;
   // When IMAGE_DETAIL_SOURCE=original and the target volume is offline/disabled/blocked,
   // fall back to persistent cached WebP previews so offline lightbox browsing remains smooth.
@@ -2854,7 +2858,11 @@ export const galleryService = {
     const indexedPosts = postCounts.posts;
     const openDb = databaseManager.getOpenConnectionOrNull();
     const volumeSnapshot = openDb
-      ? volumeRegistryService.probeSnapshot(openDb, { fullIdentityPreflight: false, readOnlyProbe: true })
+      ? volumeRegistryService.probeSnapshot(openDb, {
+          fullIdentityPreflight: false,
+          requireVerifiedIdentity: false,
+          readOnlyProbe: true
+        })
       : null;
     const volumes = (volumeSnapshot?.volumes ?? []).map((entry) => ({
       id: entry.volume.id,
@@ -3139,6 +3147,13 @@ export const galleryService = {
     }
 
     const volumeInfo = volumeResolver.getVolumeForFolder(post.folder_id);
+    if (volumeInfo && volumeInfo.volume.id !== PRIMARY_VOLUME_ID) {
+      assertPrimaryOnlyOperationSupportedIn6A(
+        databaseManager.connection,
+        'Permanent post deletion',
+        volumeInfo.volume.id
+      );
+    }
     if (volumeInfo && !volumeInfo.online) {
       throw buildVolumeAvailabilityError(volumeInfo);
     }

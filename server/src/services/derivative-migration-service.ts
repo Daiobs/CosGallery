@@ -1,4 +1,4 @@
-import fsSync, { type Stats } from 'node:fs';
+import type { Stats } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -757,7 +757,8 @@ class DerivativeMigrationService {
     const db = databaseManager.connection;
     const hasFolderVolumeColumn = tableHasColumn(db, 'folders', 'volume_id');
     const volumeSnapshot = volumeRegistryService.probeSnapshot(db, {
-      fullIdentityPreflight: false,
+      fullIdentityPreflight: true,
+      requireVerifiedIdentity: true,
       readOnlyProbe: true
     });
     const onlineVolumeIds = volumeSnapshot.hydrated
@@ -915,7 +916,7 @@ class DerivativeMigrationService {
     let missingFiles = 0;
     let repairErrors = 0;
 
-    const onlineVolumeIds = volumeResolver.getOnlineVolumeIds();
+    const onlineVolumeIds = volumeResolver.getOnlineVolumeIds(undefined, { requireVerifiedIdentity: false });
     for (const row of imageRepository.listActiveForVolumes(onlineVolumeIds)) {
       const currentFile = normalizePath(row.relative_path);
       let fatalRepairError: string | null = null;
@@ -1321,30 +1322,11 @@ class DerivativeMigrationService {
     if (context.protectedNonOnlineVolumeIds.has(volumeId)) {
       return true;
     }
+    // Live verified identity re-check inside output write lock (W6-21-01):
+    // O(1) (dev, ino, mtimeNs, identityFile) lease check escalates immediately to full
+    // identity preflight on mid-GC disk disconnect, replacement, or wrong-disk swap.
     const db = databaseManager.connection;
-    let effectiveRoot = context.volumeRootsById.get(volumeId) ?? appConfig.galleryRoot;
-    if (tableExists(db, 'storage_volumes')) {
-      const vol = db
-        .prepare('SELECT is_enabled, root_path FROM storage_volumes WHERE id = ?')
-        .get(volumeId) as { is_enabled: number; root_path: string } | undefined;
-      if (vol) {
-        if (vol.is_enabled === 0) {
-          context.protectedNonOnlineVolumeIds.add(volumeId);
-          return true;
-        }
-        if (vol.root_path && vol.root_path !== PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER) {
-          effectiveRoot = vol.root_path;
-        }
-      }
-    }
-    // Live reachability re-check inside lock: catches mid-GC disk disconnect immediately.
-    try {
-      const stat = fsSync.lstatSync(effectiveRoot);
-      if (stat.isSymbolicLink() || !stat.isDirectory()) {
-        context.protectedNonOnlineVolumeIds.add(volumeId);
-        return true;
-      }
-    } catch {
+    if (!volumeRegistryService.verifyVolumeOnlineUnderLock(db, volumeId)) {
       context.protectedNonOnlineVolumeIds.add(volumeId);
       return true;
     }

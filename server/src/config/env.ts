@@ -26,6 +26,7 @@ const envSchema = z.object({
   GALLERY_ROOT: z.string().optional(),
   DB_DIR: z.string().optional(),
   BACKUP_ROOT: z.string().trim().min(1).optional(),
+  BACKUP_ROOT_REQUIRE_MOUNT: z.enum(['true', 'false', '1', '0']).default('false'),
   APP_RUN_CONFIG_FILE: z.string().trim().min(1).optional(),
   BACKUP_AUTO_ENABLED: z.enum(['true', 'false', '1', '0']).default('false'),
   BACKUP_INTERVAL_HOURS: z.coerce.number().int().min(24).default(24),
@@ -163,7 +164,7 @@ export function isEnvironmentValueRestorable(key: string, value: string, materia
       case 'FFMPEG_PATH': return environment.FFMPEG_PATH ?? ffmpegDefault;
       case 'FFPROBE_PATH': return environment.FFPROBE_PATH ?? ffprobeDefault;
       case 'LOG_VERBOSE': case 'PUBLIC_DEMO_MODE': case 'COS_GALLERY_MODE': return parseBooleanFlag(environment[key]);
-      case 'BACKUP_AUTO_ENABLED': case 'LOCAL_INGEST_STARTUP_SCAN': return environment[key] === 'true' || environment[key] === '1';
+      case 'BACKUP_AUTO_ENABLED': case 'BACKUP_ROOT_REQUIRE_MOUNT': case 'LOCAL_INGEST_STARTUP_SCAN': return environment[key] === 'true' || environment[key] === '1';
       default: return environment[key as keyof ParsedEnvironment];
     }
   };
@@ -215,6 +216,7 @@ export const appConfig = {
   dbDir,
   backupRoot,
   backupRootExplicit: parsed.BACKUP_ROOT !== undefined,
+  backupRequireMount: parsed.BACKUP_ROOT_REQUIRE_MOUNT === 'true' || parsed.BACKUP_ROOT_REQUIRE_MOUNT === '1',
   runConfigurationFile: parsed.APP_RUN_CONFIG_FILE ? resolveFromRoot(parsed.APP_RUN_CONFIG_FILE) : null,
   backupAutomatic: {
     enabled: parsed.BACKUP_AUTO_ENABLED === 'true' || parsed.BACKUP_AUTO_ENABLED === '1',

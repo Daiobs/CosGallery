@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+import sharp from 'sharp';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { LIBRARY_IDENTITY_SETTING_KEY } from '../src/constants/app-setting-keys.js';
@@ -870,6 +872,615 @@ describe.sequential('Wave 6 PR #6A: StorageVolume foundation, 000034 migration &
     const metaRow = conn.prepare('SELECT identity_meta_json FROM storage_volumes WHERE id = 2').get() as { identity_meta_json: string };
     const refreshedMeta = JSON.parse(metaRow.identity_meta_json) as { volumeHint?: { ino?: string } };
     expect(refreshedMeta.volumeHint?.ino).not.toBe('88888888');
+
+    env.databaseManager.close();
+  });
+
+  it('W6-21-01: enforces O(1) verified physical lease (zero readdirSync on steady-state hot path) and immediately blocks runtime/mid-GC/cold-start wrong-disk swaps across originals, lazy derivatives, Reels originals, and stale derivative GC', async () => {
+    const env = await initIsolatedServer();
+    const conn = env.databaseManager.connection;
+    const libraryId = randomUUID();
+    const primaryRow = conn.prepare('SELECT volume_uuid FROM storage_volumes WHERE id = 1').get() as { volume_uuid: string };
+    const primaryUuid = primaryRow.volume_uuid;
+
+    const validJpeg = await sharp({
+      create: { width: 32, height: 32, channels: 3, background: { r: 20, g: 140, b: 220 } }
+    })
+      .jpeg({ quality: 85 })
+      .toBuffer();
+    const wrongJpeg = await sharp({
+      create: { width: 32, height: 32, channels: 3, background: { r: 220, g: 30, b: 30 } }
+    })
+      .jpeg({ quality: 85 })
+      .toBuffer();
+
+    const okMedia = await seedMediaInVolume(env, {
+      volumeId: 1,
+      volumeRoot: env.dirs.GALLERY_ROOT,
+      folderPath: 'CreatorAlpha',
+      filename: 'ok.jpg',
+      writeSource: false,
+      writeThumbCache: true,
+      writePreviewCache: true
+    });
+    const uncachedMedia = await seedMediaInVolume(env, {
+      volumeId: 1,
+      volumeRoot: env.dirs.GALLERY_ROOT,
+      folderPath: 'CreatorAlpha',
+      filename: 'uncached.jpg',
+      writeSource: false,
+      writeThumbCache: false,
+      writePreviewCache: false
+    });
+    const reelMedia = await seedMediaInVolume(env, {
+      volumeId: 1,
+      volumeRoot: env.dirs.GALLERY_ROOT,
+      folderPath: 'CreatorAlpha',
+      filename: 'clip.mp4',
+      mediaType: 'video',
+      writeSource: true,
+      writeThumbCache: true,
+      writePreviewCache: true
+    });
+    const agedDeleted = await seedMediaInVolume(env, {
+      volumeId: 1,
+      volumeRoot: env.dirs.GALLERY_ROOT,
+      folderPath: 'CreatorAlpha',
+      filename: 'aged-deleted.jpg',
+      writeSource: false,
+      writeThumbCache: true,
+      writePreviewCache: false,
+      cacheAgeMs: THIRTY_FIVE_DAYS_MS,
+      isDeleted: true,
+      deletedAgeMs: THIRTY_FIVE_DAYS_MS
+    });
+
+    await fs.mkdir(path.dirname(okMedia.absolutePath), { recursive: true });
+    await fs.writeFile(okMedia.absolutePath, validJpeg);
+    await fs.writeFile(uncachedMedia.absolutePath, validJpeg);
+    const okStat = await fs.stat(okMedia.absolutePath);
+    const uncachedStat = await fs.stat(uncachedMedia.absolutePath);
+    conn.prepare('UPDATE images SET file_size = ?, mtime_ms = ? WHERE id = ?').run(okStat.size, okStat.mtimeMs, okMedia.image.id);
+    conn.prepare('UPDATE images SET file_size = ?, mtime_ms = ? WHERE id = ?').run(uncachedStat.size, uncachedStat.mtimeMs, uncachedMedia.image.id);
+
+    // Write genuine v2 anchor and record verified identity baseline on Vol 1.
+    await fs.writeFile(
+      path.join(env.dirs.GALLERY_ROOT, env.LIBRARY_IDENTITY_FILE_NAME),
+      JSON.stringify({ version: 2, libraryId, volumeUuid: primaryUuid, createdAt: new Date().toISOString() })
+    );
+    const rootStat = await fs.lstat(env.dirs.GALLERY_ROOT, { bigint: true });
+    const creatorStat = await fs.lstat(path.join(env.dirs.GALLERY_ROOT, 'CreatorAlpha'), { bigint: true });
+    conn
+      .prepare('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)')
+      .run(
+        LIBRARY_IDENTITY_SETTING_KEY,
+        JSON.stringify({
+          version: 1,
+          libraryId,
+          createdAt: new Date().toISOString(),
+          canonicalRoot: env.dirs.GALLERY_ROOT,
+          volumeHint: { dev: rootStat.dev.toString(), ino: rootStat.ino.toString() },
+          anchorFolders: [{ folderPath: 'CreatorAlpha', dev: creatorStat.dev.toString(), ino: creatorStat.ino.toString() }]
+        })
+      );
+    conn
+      .prepare('UPDATE storage_volumes SET identity_meta_json = ? WHERE id = 1')
+      .run(
+        JSON.stringify({
+          anchorVersion: 2,
+          volumeHint: { dev: rootStat.dev.toString(), ino: rootStat.ino.toString() },
+          anchorFolders: [{ folderPath: 'CreatorAlpha', dev: creatorStat.dev.toString(), ino: creatorStat.ino.toString() }]
+        })
+      );
+
+    // 1. Prime verified lease via full preflight.
+    const verifiedSnap = env.volumeRegistryService.probeSnapshot(conn, { fullIdentityPreflight: true, readOnlyProbe: false });
+    expect(verifiedSnap.volumes.find((v) => v.volume.id === 1)?.state).toBe('online_verified');
+
+    // 2. Steady-state hot path MUST reuse O(1) physical lease with ZERO fs.readdirSync calls!
+    const readdirSpy = vi.spyOn(fsSync, 'readdirSync');
+    for (let i = 0; i < 3; i += 1) {
+      const origRes = await requestTestApp(env.app, 'GET', `/api/originals/${okMedia.image.id}`);
+      expect(origRes.status).toBe(200);
+      expect(Number(origRes.headers.get('content-length'))).toBe(validJpeg.length);
+      expect(origRes.body).toBe(validJpeg.toString('utf8'));
+      expect(env.volumeRegistryService.verifyVolumeOnlineUnderLock(conn, 1)).toBe(true);
+      expect(env.volumeRegistryService.probeSnapshot(conn, { fullIdentityPreflight: false }).volumes[0]?.state).toBe('online_verified');
+    }
+    expect(readdirSpy).not.toHaveBeenCalled();
+    readdirSpy.mockRestore();
+
+    // 3. Runtime hot-swap: move genuine Vol 1 away and place a DIFFERENT disk at the exact same path!
+    const genuineStash = path.join(root, 'vol-a-genuine-stash');
+    await fs.rename(env.dirs.GALLERY_ROOT, genuineStash);
+    await fs.mkdir(path.join(env.dirs.GALLERY_ROOT, 'CreatorAlpha'), { recursive: true });
+    await fs.writeFile(
+      path.join(env.dirs.GALLERY_ROOT, env.LIBRARY_IDENTITY_FILE_NAME),
+      JSON.stringify({ version: 2, libraryId, volumeUuid: randomUUID(), createdAt: new Date().toISOString() })
+    );
+    await fs.writeFile(okMedia.absolutePath, wrongJpeg);
+    await fs.writeFile(uncachedMedia.absolutePath, wrongJpeg);
+    await fs.writeFile(reelMedia.absolutePath, 'wrong-disk-video-bytes');
+
+    // WITHOUT calling fullIdentityPreflight=true first, BOTH fast probes MUST detect lease break & block!
+    const fastBlockedDefault = env.volumeRegistryService.probeSnapshot(conn, { fullIdentityPreflight: false });
+    expect(fastBlockedDefault.volumes[0]?.state).toBe('identity_mismatch_blocked');
+    expect(fastBlockedDefault.volumes[0]?.online).toBe(false);
+    expect(fastBlockedDefault.volumes[0]?.blocked).toBe(true);
+
+    const fastBlockedStatus = env.volumeRegistryService.probeSnapshot(conn, {
+      fullIdentityPreflight: false,
+      requireVerifiedIdentity: false,
+      readOnlyProbe: true
+    });
+    expect(fastBlockedStatus.volumes[0]?.state).toBe('identity_mismatch_blocked');
+    expect(fastBlockedStatus.volumes[0]?.online).toBe(false);
+
+    // Originals, lazy derivatives, and Reels originals MUST return 409 VOLUME_IDENTITY_BLOCKED (ZERO wrong bytes)!
+    const origWrong = await requestTestApp(env.app, 'GET', `/api/originals/${okMedia.image.id}`);
+    expect(origWrong.status).toBe(409);
+    expect(origWrong.body).toMatchObject({ code: 'VOLUME_IDENTITY_BLOCKED' });
+    expect(origWrong.body).not.toBe(wrongJpeg.toString('utf8'));
+
+    const lazyWrong = await requestTestApp(env.app, 'GET', `/thumbnails/${uncachedMedia.image.thumbnail_path}`);
+    expect(lazyWrong.status).toBe(409);
+    expect(lazyWrong.body).toMatchObject({ code: 'VOLUME_IDENTITY_BLOCKED' });
+    await expect(fs.access(uncachedMedia.thumbAbs)).rejects.toThrow();
+
+    const reelOrigVer = env.getReelOriginalVersion(reelMedia.image);
+    const reelOrigWrong = await requestTestApp(env.app, 'GET', `/api/reels/${reelMedia.post.id}/original?v=${reelOrigVer}`);
+    expect(reelOrigWrong.status).toBe(409);
+    expect(reelOrigWrong.body).toMatchObject({ code: 'VOLUME_IDENTITY_BLOCKED' });
+
+    // Stale derivative GC MUST delete 0 files and preserve Vol 1's aged soft-deleted derivative + stamp!
+    const gcWhileSwapped = await env.derivativeMigrationService.cleanupStaleDerivatives();
+    expect(gcWhileSwapped.deletedFiles).toBe(0);
+    expect(gcWhileSwapped.deletedOrphans).toBe(0);
+    await expect(fs.access(agedDeleted.thumbAbs)).resolves.toBeUndefined();
+    await expect(fs.access(env.versions.derivativeStampPath(agedDeleted.thumbAbs))).resolves.toBeUndefined();
+
+    // 4. Cold-start with wrong disk already mounted (no prior lease) MUST also fail closed immediately!
+    env.volumeRegistryService.resetForTest(conn);
+    const coldStartOrig = await requestTestApp(env.app, 'GET', `/api/originals/${okMedia.image.id}`);
+    expect(coldStartOrig.status).toBe(409);
+    expect(coldStartOrig.body).toMatchObject({ code: 'VOLUME_IDENTITY_BLOCKED' });
+
+    // 5. Mid-GC hot-swap: Vol 1 passes GC entry preflight, then wrong disk is swapped BEFORE in-lock unlink!
+    const wrongStash = path.join(root, 'vol-a-wrong-stash');
+    await fs.rename(env.dirs.GALLERY_ROOT, wrongStash);
+    await fs.rename(genuineStash, env.dirs.GALLERY_ROOT);
+    env.volumeRegistryService.resetForTest(conn);
+    expect(env.volumeRegistryService.probeSnapshot(conn, { fullIdentityPreflight: true }).volumes[0]?.state).toBe('online_verified');
+
+    const origVerifyUnderLock = env.volumeRegistryService.verifyVolumeOnlineUnderLock.bind(env.volumeRegistryService);
+    let swappedMidGc = false;
+    const lockSpy = vi.spyOn(env.volumeRegistryService, 'verifyVolumeOnlineUnderLock').mockImplementation((db, volId) => {
+      if (!swappedMidGc && volId === 1) {
+        swappedMidGc = true;
+        fsSync.renameSync(env.dirs.GALLERY_ROOT, genuineStash);
+        fsSync.renameSync(wrongStash, env.dirs.GALLERY_ROOT);
+      }
+      return origVerifyUnderLock(db, volId);
+    });
+    const midGcSummary = await env.derivativeMigrationService.cleanupStaleDerivatives();
+    lockSpy.mockRestore();
+    expect(swappedMidGc).toBe(true);
+    expect(midGcSummary.deletedFiles).toBe(0);
+    await expect(fs.access(agedDeleted.thumbAbs)).resolves.toBeUndefined();
+    await expect(fs.access(env.versions.derivativeStampPath(agedDeleted.thumbAbs))).resolves.toBeUndefined();
+
+    env.databaseManager.close();
+  });
+
+  it('W6-21-02: deterministic offline_preserved -> replug valid v2 anchor (changed dev/ino) -> interleaved fast probes -> full probes self-heals reliably while blocking genuine online hot-swap wrong disks', async () => {
+    const env = await initIsolatedServer();
+    const conn = env.databaseManager.connection;
+    const libraryId = randomUUID();
+    const vol2Uuid = randomUUID();
+    const vol2Root = path.join(root, 'vol-2-interleave');
+    await fs.mkdir(path.join(vol2Root, 'CreatorV2'), { recursive: true });
+    await fs.writeFile(
+      path.join(vol2Root, env.LIBRARY_IDENTITY_FILE_NAME),
+      JSON.stringify({ version: 2, libraryId, volumeUuid: vol2Uuid, createdAt: new Date().toISOString() })
+    );
+    const initialVol2Stat = await fs.lstat(vol2Root, { bigint: true });
+    const initialCreatorStat = await fs.lstat(path.join(vol2Root, 'CreatorV2'), { bigint: true });
+
+    conn
+      .prepare('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)')
+      .run(
+        LIBRARY_IDENTITY_SETTING_KEY,
+        JSON.stringify({ version: 1, libraryId, createdAt: new Date().toISOString(), canonicalRoot: env.dirs.GALLERY_ROOT, anchorFolders: [] })
+      );
+    conn
+      .prepare(
+        `INSERT INTO storage_volumes (id, volume_uuid, slug, display_name, driver_kind, root_path, canonical_root_key, is_primary, is_enabled, is_writable, access_mode, identity_meta_json, sort_order)
+         VALUES (2, ?, 'vol-2', 'Interleave Disk', 'local', ?, ?, 0, 1, 1, 'read_write', ?, 1)`
+      )
+      .run(
+        vol2Uuid,
+        env.normalizeVolumeRootPath(vol2Root),
+        env.computeCanonicalRootKey(vol2Root),
+        JSON.stringify({
+          anchorVersion: 2,
+          volumeHint: { dev: initialVol2Stat.dev.toString(), ino: initialVol2Stat.ino.toString() },
+          anchorFolders: [{ folderPath: 'CreatorV2', dev: initialCreatorStat.dev.toString(), ino: initialCreatorStat.ino.toString() }]
+        })
+      );
+    await seedMediaInVolume(env, {
+      volumeId: 2,
+      volumeRoot: vol2Root,
+      folderPath: 'CreatorV2',
+      filename: 'v2-photo.jpg',
+      writeThumbCache: true
+    });
+
+    // Step 1: Verified online baseline.
+    const initialSnap = env.volumeRegistryService.probeSnapshot(conn, { fullIdentityPreflight: true, readOnlyProbe: false });
+    expect(initialSnap.volumes.find((v) => v.volume.id === 2)?.state).toBe('online_verified');
+
+    // Step 2: Unplug -> offline_preserved.
+    const vol2Stash = path.join(root, 'vol-2-offline-stash');
+    await fs.rename(vol2Root, vol2Stash);
+    const offlineSnap = env.volumeRegistryService.probeSnapshot(conn, { fullIdentityPreflight: true, readOnlyProbe: true });
+    expect(offlineSnap.volumes.find((v) => v.volume.id === 2)?.state).toBe('offline_preserved');
+
+    // Step 3: Replug with brand-new directory inode (dev/ino changed) & valid v2 anchor.
+    await fs.cp(vol2Stash, vol2Root, { recursive: true });
+    const repluggedStat = await fs.lstat(vol2Root, { bigint: true });
+    expect(repluggedStat.ino).not.toBe(initialVol2Stat.ino);
+
+    // Step 4: Deterministic interleaving!
+    // 4a. Non-security fast status probe MUST NOT clobber offline_preserved or claim online_verified.
+    const interleavedStatus = env.volumeRegistryService.probeSnapshot(conn, {
+      fullIdentityPreflight: false,
+      requireVerifiedIdentity: false,
+      readOnlyProbe: true
+    });
+    expect(interleavedStatus.volumes.find((v) => v.volume.id === 2)?.state).not.toBe('online_verified');
+
+    // 4b. Fast media probe (requireVerifiedIdentity=true, readOnlyProbe=true) escalates & self-heals using preserved wasPreviouslyOffline!
+    const interleavedMedia = env.volumeRegistryService.probeSnapshot(conn, {
+      fullIdentityPreflight: false,
+      requireVerifiedIdentity: true,
+      readOnlyProbe: true
+    });
+    expect(interleavedMedia.volumes.find((v) => v.volume.id === 2)?.state).toBe('online_verified');
+
+    // 4c. Full identity probe #1 (readOnlyProbe=false) persists refreshed volumeHint + anchorFolders to DB and stays online_verified!
+    const fullProbe1 = env.volumeRegistryService.probeSnapshot(conn, {
+      fullIdentityPreflight: true,
+      readOnlyProbe: false
+    });
+    expect(fullProbe1.volumes.find((v) => v.volume.id === 2)?.state).toBe('online_verified');
+
+    // 4d. Full identity probe #2 (wasPreviouslyOffline=false) AND simulated restart (resetForTest) BOTH stay online_verified!
+    const fullProbe2 = env.volumeRegistryService.probeSnapshot(conn, {
+      fullIdentityPreflight: true,
+      readOnlyProbe: true
+    });
+    expect(fullProbe2.volumes.find((v) => v.volume.id === 2)?.state).toBe('online_verified');
+
+    const persistedMeta = JSON.parse(
+      (conn.prepare('SELECT identity_meta_json FROM storage_volumes WHERE id = 2').get() as { identity_meta_json: string }).identity_meta_json
+    ) as { volumeHint?: { ino?: string }; anchorFolders?: Array<{ ino?: string }> };
+    expect(persistedMeta.volumeHint?.ino).toBe(repluggedStat.ino.toString());
+    expect(persistedMeta.anchorFolders?.[0]?.ino).not.toBe(initialCreatorStat.ino.toString());
+
+    env.volumeRegistryService.resetForTest(conn);
+    const afterRestart = env.volumeRegistryService.probeSnapshot(conn, { fullIdentityPreflight: true, readOnlyProbe: true });
+    expect(afterRestart.volumes.find((v) => v.volume.id === 2)?.state).toBe('online_verified');
+
+    // Step 5: Online hot-swap (WITHOUT offline_preserved) to a wrong disk (and even to a cloned-UUID different-inode disk!) MUST block!
+    const onlineHotSwapStash = path.join(root, 'vol-2-hotswap-stash');
+    await fs.rename(vol2Root, onlineHotSwapStash);
+    await fs.cp(onlineHotSwapStash, vol2Root, { recursive: true }); // Different inode, same v2 anchor, NO offline transition!
+    const hotSwapFast = env.volumeRegistryService.probeSnapshot(conn, { fullIdentityPreflight: false, requireVerifiedIdentity: true });
+    expect(hotSwapFast.volumes.find((v) => v.volume.id === 2)?.state).toBe('identity_mismatch_blocked');
+    const hotSwapFull = env.volumeRegistryService.probeSnapshot(conn, { fullIdentityPreflight: true, readOnlyProbe: true });
+    expect(hotSwapFull.volumes.find((v) => v.volume.id === 2)?.state).toBe('identity_mismatch_blocked');
+
+    // Step 6: Offline -> replug WRONG-UUID disk MUST also block!
+    await fs.rm(vol2Root, { recursive: true, force: true });
+    expect(env.volumeRegistryService.probeSnapshot(conn, { fullIdentityPreflight: true }).volumes.find((v) => v.volume.id === 2)?.state).toBe('offline_preserved');
+    await fs.mkdir(path.join(vol2Root, 'CreatorV2'), { recursive: true });
+    await fs.writeFile(
+      path.join(vol2Root, env.LIBRARY_IDENTITY_FILE_NAME),
+      JSON.stringify({ version: 2, libraryId, volumeUuid: randomUUID(), createdAt: new Date().toISOString() })
+    );
+    const wrongReplug = env.volumeRegistryService.probeSnapshot(conn, { fullIdentityPreflight: true });
+    expect(wrongReplug.volumes.find((v) => v.volume.id === 2)?.state).toBe('identity_mismatch_blocked');
+
+    env.databaseManager.close();
+  });
+
+  it('W6-21-03: allows normal first-time backup, then blocks unmounted writable mountpoint directories and foreign disks until original backup medium returns (plus optional distinct-mount check)', async () => {
+    const env = await initIsolatedServer();
+    const { generateRecoveryPoint, validateRecoveryRoot } = await import('../src/services/application-recovery-worker.js');
+    const { probeBackupStorageReadOnly } = await import('../src/services/volume-registry-service.js');
+    const {
+      BACKUP_ROOT_IDENTITY_FILENAME,
+      BACKUP_TARGET_BINDING_FILENAME,
+      verifyBackupTargetMedium
+    } = await import('../src/services/backup-target-identity.js');
+
+    const recoveryOpts = {
+      backupRoot: env.dirs.BACKUP_ROOT,
+      sourceDbPath: env.appConfig.databasePath,
+      instanceId: 'test-w6-21-03',
+      codeVersion: 'test-6a',
+      configFiles: [],
+      forbiddenRoots: [env.dirs.GALLERY_ROOT, env.dirs.THUMBNAILS_DIR, env.dirs.PREVIEWS_DIR]
+    };
+
+    // 1. Normal first-time backup on a fresh writable directory succeeds and writes paired identity markers (leaving gallery.sqlite untouched).
+    expect(probeBackupStorageReadOnly(env.dirs.BACKUP_ROOT).available).toBe(true);
+    expect(() => validateRecoveryRoot(recoveryOpts)).not.toThrow();
+
+    const dbBytesBefore = await fs.readFile(env.appConfig.databasePath);
+    const point = await generateRecoveryPoint(recoveryOpts, 'manual');
+    expect(point.status).toBe('success');
+    const dbBytesAfter = await fs.readFile(env.appConfig.databasePath);
+    expect(dbBytesAfter.equals(dbBytesBefore)).toBe(true);
+
+    await expect(fs.access(path.join(env.dirs.BACKUP_ROOT, BACKUP_ROOT_IDENTITY_FILENAME))).resolves.toBeUndefined();
+    await expect(fs.access(path.join(env.dirs.DB_DIR, BACKUP_TARGET_BINDING_FILENAME))).resolves.toBeUndefined();
+
+    // 2. Simulate Linux/Docker removable backup disk unmount leaving an EMPTY WRITABLE host directory at BACKUP_ROOT!
+    const backupDiskStash = path.join(root, 'backup-disk-stashed');
+    await fs.rename(env.dirs.BACKUP_ROOT, backupDiskStash);
+    await fs.mkdir(env.dirs.BACKUP_ROOT, { recursive: true });
+
+    const probeUnmounted = probeBackupStorageReadOnly(env.dirs.BACKUP_ROOT);
+    expect(probeUnmounted.available).toBe(false);
+    expect(probeUnmounted.sanitizedReason).toBeTruthy();
+    expect(probeUnmounted.sanitizedReason).not.toContain(root);
+
+    let unmountErr: unknown = null;
+    try {
+      validateRecoveryRoot(recoveryOpts);
+    } catch (error) {
+      unmountErr = error;
+    }
+    expect(unmountErr).toMatchObject({ code: 'RECOVERY_BACKUP_ROOT_UNAVAILABLE' });
+
+    // 3. Simulate a DIFFERENT backup medium mounted at BACKUP_ROOT (mismatched backupRootId).
+    await fs.writeFile(
+      path.join(env.dirs.BACKUP_ROOT, BACKUP_ROOT_IDENTITY_FILENAME),
+      JSON.stringify({ version: 1, backupRootId: randomUUID(), createdAt: new Date().toISOString() })
+    );
+    expect(probeBackupStorageReadOnly(env.dirs.BACKUP_ROOT).available).toBe(false);
+    expect(() => validateRecoveryRoot(recoveryOpts)).toThrow();
+
+    // 4. Replug the genuine backup medium -> both read-only probe and validateRecoveryRoot succeed again!
+    await fs.rm(env.dirs.BACKUP_ROOT, { recursive: true, force: true });
+    await fs.rename(backupDiskStash, env.dirs.BACKUP_ROOT);
+    expect(probeBackupStorageReadOnly(env.dirs.BACKUP_ROOT).available).toBe(true);
+    expect(() => validateRecoveryRoot(recoveryOpts)).not.toThrow();
+
+    // 5. Optional BACKUP_ROOT_REQUIRE_MOUNT=true (distinct-mount check before even the first backup).
+    const freshUnboundRoot = path.join(root, 'fresh-unbound-backup');
+    await fs.mkdir(freshUnboundRoot, { recursive: true });
+    const sameDevBlock = verifyBackupTargetMedium({
+      backupRoot: freshUnboundRoot,
+      dbDir: path.join(root, 'fresh-unbound-db'),
+      requireDistinctMount: true,
+      platform: 'linux',
+      statSyncFn: () => ({ dev: 2049n })
+    });
+    expect(sameDevBlock.ok).toBe(false);
+    expect(sameDevBlock.code).toBe('RECOVERY_BACKUP_ROOT_UNAVAILABLE');
+    expect(sameDevBlock.sanitizedReason).toMatch(/root filesystem/i);
+
+    const distinctDevAllow = verifyBackupTargetMedium({
+      backupRoot: freshUnboundRoot,
+      dbDir: path.join(root, 'fresh-unbound-db'),
+      requireDistinctMount: true,
+      platform: 'linux',
+      statSyncFn: (target) => ({ dev: target === '/' ? 2049n : 2065n })
+    });
+    expect(distinctDevAllow.ok).toBe(true);
+
+    env.databaseManager.close();
+  });
+
+  it('Governance #1: authoritatively enforces single-volume canonical creator ownership and full Unicode NFKC/case-folding directory occupation uniqueness', async () => {
+    const env = await initIsolatedServer();
+    const conn = env.databaseManager.connection;
+    const {
+      assertCreatorVolumeInvariants,
+      assertNoActiveCreatorFolderCaseDuplicates,
+      normalizeCreatorFolderOccupationKey
+    } = await import('../src/db/storage-volume-bootstrap.js');
+    const { ManagedCreatorService } = await import('../src/services/managed-creator-service.js');
+
+    // Full Unicode NFKC + non-ASCII case normalization (beyond SQLite ASCII-only LOWER()).
+    expect(normalizeCreatorFolderOccupationKey('Café')).toBe(normalizeCreatorFolderOccupationKey('café'));
+    expect(normalizeCreatorFolderOccupationKey('Café')).toBe(normalizeCreatorFolderOccupationKey('Cafe\u0301'));
+    expect(normalizeCreatorFolderOccupationKey('Ａlpha')).toBe(normalizeCreatorFolderOccupationKey('alpha'));
+
+    const vol2Root = path.join(root, 'vol-2-gov1');
+    await fs.mkdir(vol2Root, { recursive: true });
+    conn
+      .prepare(
+        `INSERT INTO storage_volumes (id, volume_uuid, slug, display_name, driver_kind, root_path, canonical_root_key, is_primary, is_enabled, is_writable, access_mode, sort_order)
+         VALUES (2, ?, 'vol-2', 'Vol 2', 'local', ?, ?, 0, 1, 1, 'read_write', 1)`
+      )
+      .run(randomUUID(), env.normalizeVolumeRootPath(vol2Root), env.computeCanonicalRootKey(vol2Root));
+
+    const now = new Date().toISOString();
+    const c1 = Number(
+      conn
+        .prepare("INSERT INTO archive_catalog_creators (canonical_name, normalized_name, seed_source, seed_source_creator_id, is_active, created_at, updated_at) VALUES ('CreatorOne', 'creatorone', 'manual', 'seed-c1', 1, ?, ?)")
+        .run(now, now).lastInsertRowid
+    );
+    const c2 = Number(
+      conn
+        .prepare("INSERT INTO archive_catalog_creators (canonical_name, normalized_name, seed_source, seed_source_creator_id, is_active, created_at, updated_at) VALUES ('CreatorTwo', 'creatortwo', 'manual', 'seed-c2', 1, ?, ?)")
+        .run(now, now).lastInsertRowid
+    );
+
+    const f1 = env.repositories.folderRepository.upsert({ slug: 'cafe-upper', name: 'Café', folderPath: 'Café' });
+    const f2 = env.repositories.folderRepository.upsert({ slug: 'creator-one-v2', name: 'CreatorOneV2', folderPath: 'CreatorOneV2' });
+    const f3 = env.repositories.folderRepository.upsert({ slug: 'cafe-nfd-v2', name: 'Cafe\u0301', folderPath: 'Cafe\u0301' });
+    conn.prepare('UPDATE folders SET volume_id = 1 WHERE id = ?').run(f1.id);
+    conn.prepare('UPDATE folders SET volume_id = 2 WHERE id IN (?, ?)').run(f2.id, f3.id);
+
+    const managed = new ManagedCreatorService(conn, env.dirs.GALLERY_ROOT);
+    managed.linkFolder(f1.id, { creatorId: c1 });
+
+    // 1. Same canonical creator cannot bind a second active folder on another volume (CREATOR_MULTI_VOLUME_CONFLICT)!
+    expect(() =>
+      assertCreatorVolumeInvariants(conn, {
+        creatorId: c1,
+        volumeId: 2,
+        relativePath: 'CreatorOneV2'
+      })
+    ).toThrow(/may belong to only one storage volume/i);
+    expect(() => managed.linkFolder(f2.id, { creatorId: c1 })).toThrow(/may belong to only one storage volume/i);
+
+    // 2. Different creator on Vol 2 cannot occupy a Unicode NFKC/case-colliding folder name ('Cafe\u0301' / 'café' vs 'Café')!
+    expect(() =>
+      assertCreatorVolumeInvariants(conn, {
+        creatorId: c2,
+        volumeId: 2,
+        relativePath: 'café'
+      })
+    ).toThrow(/Unicode NFKC\/case normalization/i);
+    expect(() => managed.linkFolder(f3.id, { creatorId: c2 })).toThrow(/Unicode NFKC\/case normalization/i);
+
+    // 3. Direct DB check catches non-ASCII Unicode duplicates (NFD 'Cafe\u0301' vs NFC 'Café') that SQLite ASCII LOWER() misses!
+    conn
+      .prepare(
+        `INSERT INTO archive_catalog_local_creator_folders
+           (creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, match_method, is_active, volume_id, scanned_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'matched', 'manual', 1, 2, ?, ?, ?)`
+      )
+      .run(c2, f3.id, vol2Root, 'Cafe\u0301', path.join(vol2Root, 'Cafe\u0301'), 'Cafe\u0301', now, now, now);
+    expect(() => assertNoActiveCreatorFolderCaseDuplicates(conn)).toThrow(/STORAGE_VOLUME_MIGRATION_CONFLICT.*Unicode\/case-folded/i);
+
+    env.databaseManager.close();
+  });
+
+  it('Governance #3: fails closed on legacy single-volume scan/delete/work-removal/ingest paths when DB contains secondary volume data and preserves Vol 2 removal_operations untouched', async () => {
+    const env = await initIsolatedServer();
+    const conn = env.databaseManager.connection;
+    const { scannerService } = await import('../src/services/scanner-service.js');
+    const { galleryService } = await import('../src/services/gallery-service.js');
+    const { permanentDeletionService } = await import('../src/services/permanent-deletion-service.js');
+    const { WorkRemovalService } = await import('../src/services/work-removal-service.js');
+    const { LocalFolderAdmissionService } = await import('../src/services/local-folder-admission-service.js');
+    const { LocalIngestService } = await import('../src/services/local-ingest-service.js');
+    const { ArchiveCatalogService } = await import('../src/services/archive-catalog-service.js');
+
+    const vol2Root = path.join(root, 'vol-2-gov3');
+    await fs.mkdir(vol2Root, { recursive: true });
+    conn
+      .prepare(
+        `INSERT INTO storage_volumes (id, volume_uuid, slug, display_name, driver_kind, root_path, canonical_root_key, is_primary, is_enabled, is_writable, access_mode, sort_order)
+         VALUES (2, ?, 'vol-2', 'Secondary Vol', 'local', ?, ?, 0, 1, 1, 'read_write', 1)`
+      )
+      .run(randomUUID(), env.normalizeVolumeRootPath(vol2Root), env.computeCanonicalRootKey(vol2Root));
+
+    const vol2Media = await seedMediaInVolume(env, {
+      volumeId: 2,
+      volumeRoot: vol2Root,
+      folderPath: 'CreatorV2/Work01',
+      filename: 'v2.jpg',
+      writeThumbCache: true,
+      writePreviewCache: true
+    });
+    const vol1Media = await seedMediaInVolume(env, {
+      volumeId: 1,
+      volumeRoot: env.dirs.GALLERY_ROOT,
+      folderPath: 'CreatorV1',
+      filename: 'v1.jpg',
+      writeThumbCache: true
+    });
+
+    const now = new Date().toISOString();
+    const creatorId = Number(
+      conn
+        .prepare("INSERT INTO archive_catalog_creators (canonical_name, normalized_name, seed_source, seed_source_creator_id, is_active, created_at, updated_at) VALUES ('CreatorV2', 'creatorv2', 'manual', 'seed-v2', 1, ?, ?)")
+        .run(now, now).lastInsertRowid
+    );
+    const localCreatorFolderId = Number(
+      conn
+        .prepare(
+          `INSERT INTO archive_catalog_local_creator_folders
+             (creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, match_method, is_active, volume_id, scanned_at, created_at, updated_at)
+           VALUES (?, ?, ?, 'CreatorV2', ?, 'CreatorV2', 'matched', 'manual', 1, 2, ?, ?, ?)`
+        )
+        .run(creatorId, vol2Media.folder.id, vol2Root, path.join(vol2Root, 'CreatorV2'), now, now, now).lastInsertRowid
+    );
+    const workId = Number(
+      conn
+        .prepare(
+          `INSERT INTO archive_catalog_works (creator_id, display_title, created_at, updated_at)
+           VALUES (?, 'Work01', ?, ?)`
+        )
+        .run(creatorId, now, now).lastInsertRowid
+    );
+    conn
+      .prepare(
+        `INSERT INTO archive_catalog_local_works
+           (local_creator_folder_id, work_id, post_id, folder_name, relative_path, absolute_path, image_count, video_count, match_status, is_active, scanned_at, created_at, updated_at)
+         VALUES (?, ?, ?, 'Work01', 'Work01', ?, 1, 0, 'matched', 1, ?, ?, ?)`
+      )
+      .run(localCreatorFolderId, workId, vol2Media.post.id, path.join(vol2Root, 'CreatorV2', 'Work01'), now, now, now);
+
+    // Seed two Vol 2 removal_operations ('executing' and 'committed') that MUST remain untouched!
+    const execOpId = randomUUID();
+    const committedOpId = randomUUID();
+    conn
+      .prepare(
+        `INSERT INTO removal_operations (operation_id, kind, target_id, mode, state, payload_json, volume_id, created_at, updated_at)
+         VALUES (?, 'work', ?, 'permanent', 'executing', '{"snapshot":{"files":[]}}', 2, ?, ?),
+                (?, 'work', ?, 'permanent', 'committed', '{"snapshot":{"files":[]}}', 2, ?, ?)`
+      )
+      .run(execOpId, workId, now, now, committedOpId, workId, now, now);
+
+    // 1. All legacy scanner & catalog reconcile entry points fail closed with MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A!
+    await expect(scannerService.scanAll('manual')).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
+    await expect(scannerService.scanCosCreators(['CreatorV2'])).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
+    await expect(scannerService.rebuildThumbnails()).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
+    await expect(scannerService.scanChangedPaths(['CreatorV2/Work01/v2.jpg'])).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
+    await expect(new ArchiveCatalogService(conn).reconcileLocalRoot(env.dirs.GALLERY_ROOT)).rejects.toMatchObject({
+      code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A'
+    });
+
+    // 2. Permanent deletion & gallery delete on Vol 2 fail closed (and HTTP endpoint returns 409, never 500)!
+    await expect(galleryService.deleteImage(vol2Media.post.id)).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
+    await expect(permanentDeletionService.deletePost(vol2Media.post.id)).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
+    const httpDel = await requestTestApp(env.app, 'DELETE', `/api/images/${vol2Media.post.id}`, { 'x-foldergram-intent': '1' });
+    expect(httpDel.status).toBe(409);
+    expect(httpDel.body).toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
+
+    // 3. Work removal preview & retry on Vol 2 fail closed!
+    const workRemoval = new WorkRemovalService(() => conn, permanentDeletionService);
+    await expect(workRemoval.preview(workId, 'trash')).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
+    await expect(workRemoval.retry(committedOpId)).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
+
+    // 4. Local folder admission & local ingest fail closed!
+    const admission = new LocalFolderAdmissionService(conn, env.dirs.GALLERY_ROOT);
+    await expect(
+      admission.preview({ creatorId, inputRoot: path.join(root, 'fake-waiting'), directories: ['Work02'] })
+    ).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
+    const ingest = new LocalIngestService(conn);
+    await expect(ingest.scanInbox()).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
+
+    // 5. Startup deletion recovery preserves Vol 2 removal_operations rows & Vol 2 files 100% untouched!
+    await expect(permanentDeletionService.recoverPendingDeletions()).resolves.toBeUndefined();
+    const opRows = conn
+      .prepare('SELECT operation_id, state, error FROM removal_operations WHERE operation_id IN (?, ?) ORDER BY operation_id')
+      .all(execOpId, committedOpId) as Array<{ operation_id: string; state: string; error: string | null }>;
+    expect(opRows.find((r) => r.operation_id === execOpId)).toMatchObject({ state: 'executing', error: null });
+    expect(opRows.find((r) => r.operation_id === committedOpId)).toMatchObject({ state: 'committed', error: null });
+    await expect(fs.access(vol2Media.absolutePath)).resolves.toBeUndefined();
+    await expect(fs.access(vol1Media.absolutePath)).resolves.toBeUndefined();
+    expect(
+      (conn.prepare('SELECT is_deleted FROM images WHERE id = ?').get(vol2Media.image.id) as { is_deleted: number } | undefined)?.is_deleted
+    ).toBe(0);
 
     env.databaseManager.close();
   });

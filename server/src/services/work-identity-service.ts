@@ -2,7 +2,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { assertPathNotRemoved, assertWorkNotRemoved } from './work-removal-guards.js';
-import { resolveVolumeIdByRootPath } from '../db/storage-volume-bootstrap.js';
+import { assertCreatorVolumeInvariants, resolveVolumeIdByRootPath } from '../db/storage-volume-bootstrap.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 
 export type LocalIdentityInput = {
@@ -89,6 +89,14 @@ export class WorkIdentityService {
         ).get(resolvedRoot, input.creatorFolderName)
       ) as {id:number;creator_id:number|null}|undefined;
       if (folder && folder.creator_id !== input.creatorId) throw new Error('Creator directory is already owned by another identity');
+      if (!folder) {
+        assertCreatorVolumeInvariants(this.database, {
+          creatorId: input.creatorId,
+          volumeId,
+          relativePath: input.creatorFolderName,
+          allowTransitionalManualAdmission: true
+        });
+      }
       const folderId = folder?.id ?? Number(this.database.prepare(`INSERT INTO archive_catalog_local_creator_folders
         (volume_id,creator_id,root_path,relative_path,absolute_path,folder_name,match_status,match_method,scanned_at)
         VALUES(?,?,?,?,?,?,'matched','manual-admission',CURRENT_TIMESTAMP)`).run(volumeId,input.creatorId,resolvedRoot,input.creatorFolderName,creatorPath,input.creatorFolderName).lastInsertRowid);

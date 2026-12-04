@@ -110,6 +110,7 @@ const STRIPPED_ENV_KEYS = new Set([
   'BACKUP_INTERVAL_HOURS',
   'BACKUP_RETAIN_DAILY',
   'BACKUP_RETAIN_WEEKLY',
+  'BACKUP_ROOT_REQUIRE_MOUNT',
   'LOCAL_INGEST_STARTUP_SCAN',
   'SERVER_HOST',
   'SERVER_ALLOWED_HOSTS',
@@ -159,6 +160,7 @@ const OPTIONAL_WAVE1_SUITES = [
   'test/watcher-opt-in.test.ts',
   'test/quick-rescan-and-cancel.test.ts',
   'test/scanner-deferred-absence-revalidation.test.ts',
+  'test/storage-volumes-foundation.test.ts',
 ];
 
 const VIDEO_TEST_CASES = [

@@ -7,7 +7,11 @@ import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 
 import { databaseManager } from '../db/database.js';
-import { resolveVolumeIdByRootPath } from '../db/storage-volume-bootstrap.js';
+import {
+  assertCreatorVolumeInvariants,
+  assertPrimaryOnlyOperationSupportedIn6A,
+  resolveVolumeIdByRootPath
+} from '../db/storage-volume-bootstrap.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { libraryIdentityService } from './library-identity-service.js';
 import { LocalSourceReuseService } from './local-source-reuse-service.js';
@@ -984,6 +988,7 @@ export class ArchiveCatalogService {
     onProgress?: (message: string) => void,
     safetyOptions: LocalRootReconciliationSafetyOptions = {}
   ): Promise<LocalReconciliationResult> {
+    assertPrimaryOnlyOperationSupportedIn6A(this.database, 'Local catalog reconciliation');
     const resolvedRoot = path.resolve(rootPath);
     let rootRealBefore: string;
     let rootDevBefore: bigint;
@@ -1162,6 +1167,7 @@ export class ArchiveCatalogService {
     workFolderName?: string;
     onProgress?: (message: string) => void;
   }): Promise<LocalReconciliationResult> {
+    assertPrimaryOnlyOperationSupportedIn6A(this.database, 'Local creator catalog reconciliation');
     const resolvedRoot = path.resolve(options.rootPath);
     const rootStat = await fs.lstat(resolvedRoot, { bigint: true });
     if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
@@ -1857,6 +1863,14 @@ export class ArchiveCatalogService {
     } | undefined;
 
     if (existing) {
+      if (existing.creator_id !== input.creatorId || existing.is_active !== 1) {
+        assertCreatorVolumeInvariants(this.database, {
+          creatorId: input.creatorId,
+          volumeId: resolvedVolumeId,
+          relativePath: input.snapshot.relativePath,
+          excludeRowId: existing.id
+        });
+      }
       const changed =
         existing.creator_id !== input.creatorId ||
         existing.root_path !== input.rootPath ||
@@ -1892,6 +1906,11 @@ export class ArchiveCatalogService {
       return existing.id;
     }
 
+    assertCreatorVolumeInvariants(this.database, {
+      creatorId: input.creatorId,
+      volumeId: resolvedVolumeId,
+      relativePath: input.snapshot.relativePath
+    });
     const result = this.database.prepare(
       `INSERT INTO archive_catalog_local_creator_folders (
          volume_id, creator_id, root_path, relative_path, absolute_path, folder_name,

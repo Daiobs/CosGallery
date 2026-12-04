@@ -233,6 +233,7 @@ export interface LibraryIdentityPreflightResult {
   identityFileVersion?: 1 | 2 | null;
   volumeUuidFromFile?: string | null;
   volumeHintRefreshed?: { dev: string; ino: string } | null;
+  anchorFoldersRefreshed?: LibraryIdentityAnchor[] | null;
   galleryRoot: string;
   galleryRootRealPath: string | null;
   rootDeviceId: string | null;
@@ -1416,7 +1417,7 @@ class LibraryIdentityService {
         state: 'topology_invalid',
         blocking: true,
         reasonCode: 'LIBRARY_ROOT_TOPOLOGY_INVALID',
-        sanitizedReason: formatSanitizedLibraryIdentityReason('topology_invalid'),
+        sanitizedReason: 'An indexed library directory was replaced by a symbolic link.',
         detail: `Indexed library directory was replaced by a symbolic link: ${symlinkedIndexedAnchors.join(', ')}.`
       };
     }
@@ -1499,6 +1500,7 @@ class LibraryIdentityService {
     //    RFC §2.1 #4: When reconnecting from offline_preserved with a matching v2 anchor
     //    (libraryId + volumeUuid) and passing folder anchors, allow smooth dev/ino self-heal.
     let volumeHintRefreshed: { dev: string; ino: string } | null = null;
+    let anchorFoldersRefreshed: LibraryIdentityAnchor[] | null = null;
     if (effectiveVolumeHint || effectiveAnchorFolders.length > 0) {
       const rootPhysicalChanged = Boolean(
         effectiveVolumeHint?.dev
@@ -1539,6 +1541,7 @@ class LibraryIdentityService {
       let matchedIdentityAnchors = 0;
       let changedVolumeAnchors = 0;
       let changedInodeSameVolumeAnchors = 0;
+      const observedRefreshedAnchors: LibraryIdentityAnchor[] = [];
 
       for (const anchor of activePersistedAnchors) {
         try {
@@ -1548,6 +1551,12 @@ class LibraryIdentityService {
             continue;
           }
           presentAnchors += 1;
+          observedRefreshedAnchors.push({
+            folderPath: anchor.folderPath,
+            ...(anchor.sampleWorkPath ? { sampleWorkPath: anchor.sampleWorkPath } : {}),
+            dev: anchorStat.dev.toString(),
+            ino: anchorStat.ino.toString()
+          });
           if (anchor.dev && anchor.ino) {
             if (anchorStat.dev.toString() !== anchor.dev) {
               changedVolumeAnchors += 1;
@@ -1559,6 +1568,13 @@ class LibraryIdentityService {
           }
         } catch {
           missingAnchors += 1;
+        }
+      }
+
+      if (allowV2OfflineReconnectHeal && (volumeHintRefreshed || changedVolumeAnchors > 0 || changedInodeSameVolumeAnchors > 0)) {
+        volumeHintRefreshed = { dev: rootStats.dev.toString(), ino: rootStats.ino.toString() };
+        if (observedRefreshedAnchors.length > 0) {
+          anchorFoldersRefreshed = observedRefreshedAnchors;
         }
       }
 
@@ -1681,6 +1697,7 @@ class LibraryIdentityService {
       sanitizedReason: null,
       detail: null,
       volumeHintRefreshed,
+      anchorFoldersRefreshed,
       anchorFingerprint
     };
   }

@@ -394,6 +394,7 @@ class StorageService {
       const volumeSnapshot: VolumeRegistrySnapshot = volumeRegistryService.probeSnapshot(openDb, {
         inspectDerivativeChildren,
         fullIdentityPreflight: false,
+        requireVerifiedIdentity: false,
         readOnlyProbe: true
       });
       if (volumeSnapshot.hydrated) {

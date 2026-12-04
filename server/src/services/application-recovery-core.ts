@@ -20,6 +20,8 @@ export interface ApplicationRecoveryConfig {
   forbiddenRoots: string[];
   configurationGaps?: string[];
   automatic?: { enabled: boolean; intervalHours?: number; retainDaily?: number; retainWeekly?: number };
+  /** Require BACKUP_ROOT to reside on a distinct mounted filesystem on POSIX hosts (W6-21-03). */
+  requireDistinctMount?: boolean;
   /** Bounded backup/validation execution; integration leaves the 15 minute default. */
   timeoutMs?: number;
 }

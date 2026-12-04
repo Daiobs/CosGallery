@@ -18,6 +18,7 @@ import { appConfig } from '../config/env.js';
 import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js';
 import { databaseManager } from '../db/database.js';
 import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
+import { assertPrimaryOnlyOperationSupportedIn6A } from '../db/storage-volume-bootstrap.js';
 import { storageService } from './storage-service.js';
 import { shutdownCoordinator } from './shutdown-coordinator.js';
 import {
@@ -1990,6 +1991,7 @@ export class LocalIngestService {
   async scanInbox(allowlistInput?: string[]): Promise<LocalIngestDiscoveryResult> {
     shutdownCoordinator.assertNotDraining('local ingest inbox scan');
     assertStoragePersistentWritable(storageService, 'local ingest inbox scan');
+    assertPrimaryOnlyOperationSupportedIn6A(this.database, 'Local ingest inbox scan');
     return this.trackOperation(async () => {
       const { waitingPaths: _waitingPaths, ...result } = await this.scanInboxPass(allowlistInput);
       return result;
@@ -1999,6 +2001,7 @@ export class LocalIngestService {
   async scanInboxWithStableRecheck(): Promise<LocalIngestDiscoveryResult> {
     shutdownCoordinator.assertNotDraining('local ingest inbox scan');
     assertStoragePersistentWritable(storageService, 'local ingest inbox scan');
+    assertPrimaryOnlyOperationSupportedIn6A(this.database, 'Local ingest inbox scan');
     return this.trackOperation(async () => {
       const first = await this.scanInboxPass();
       if (first.waitingPaths.length === 0) {
@@ -2183,6 +2186,7 @@ export class LocalIngestService {
       shutdownCoordinator.assertNotDraining('local ingest review resume');
     }
     assertStoragePersistentWritable(storageService, 'local ingest review resume');
+    assertPrimaryOnlyOperationSupportedIn6A(this.database, 'Local ingest review resume');
     return this.trackOperation(async () => {
     const plan = reviewPlanSchema.parse(input);
     if (!plan.confirmed) throw new LocalIngestFailure('REVIEW_RECOVERY_CONFIRMATION', 'Recovery requires this exact confirmed plan', true);
@@ -2603,6 +2607,7 @@ export class LocalIngestService {
   async retainOriginals(input: LocalIngestManualPlacementInput): Promise<LocalIngestJob> {
     shutdownCoordinator.assertNotDraining('local ingest retain originals');
     assertStoragePersistentWritable(storageService, 'local ingest retain originals');
+    assertPrimaryOnlyOperationSupportedIn6A(this.database, 'Local ingest retain originals');
     const fail = (detail: string): never => { throw new LocalIngestFailure('RETAINED_ORIGINALS_INVALID', detail, true); };
     if (![input.jobId, input.expectedCreatorId, input.expectedSourceWorkId, input.expectedDownloadTaskId]
       .every((id) => Number.isSafeInteger(id) && id > 0)
@@ -2713,6 +2718,7 @@ export class LocalIngestService {
   async adoptManualPlacement(input: LocalIngestManualPlacementInput): Promise<LocalIngestJob> {
     shutdownCoordinator.assertNotDraining('local ingest manual placement');
     assertStoragePersistentWritable(storageService, 'local ingest manual placement');
+    assertPrimaryOnlyOperationSupportedIn6A(this.database, 'Local ingest manual placement');
     if (!Number.isSafeInteger(input.jobId) || input.jobId <= 0) {
       throw new LocalIngestFailure('MANUAL_PLACEMENT_SCOPE_INVALID', 'A positive jobId is required', true);
     }
@@ -3225,6 +3231,7 @@ export class LocalIngestService {
   async runJob(id: number): Promise<LocalIngestJob> {
     shutdownCoordinator.assertNotDraining('local ingest job execution');
     assertStoragePersistentWritable(storageService, 'local ingest job execution');
+    assertPrimaryOnlyOperationSupportedIn6A(this.database, 'Local ingest job execution');
     return this.trackOperation(async () => (await this.runJobWithOutcome(id)).job);
   }
 
@@ -3467,6 +3474,7 @@ export class LocalIngestService {
   async retryCleanup(id: number): Promise<LocalIngestJob> {
     shutdownCoordinator.assertNotDraining('local ingest cleanup');
     assertStoragePersistentWritable(storageService, 'local ingest cleanup');
+    assertPrimaryOnlyOperationSupportedIn6A(this.database, 'Local ingest cleanup');
     return this.trackOperation(async () => {
       const job = this.getJobRow(id);
       if (job.status !== 'ingested') throw new Error('Cleanup is only available after ingest has been confirmed');
@@ -3596,6 +3604,7 @@ export class LocalIngestService {
   ): Promise<LocalIngestBatchResult> {
     shutdownCoordinator.assertNotDraining('local ingest batch execution');
     assertStoragePersistentWritable(storageService, 'local ingest batch execution');
+    assertPrimaryOnlyOperationSupportedIn6A(this.database, 'Local ingest batch execution');
     return this.trackOperation(async () => {
     if (options.jobIds && options.creatorIds) {
       throw new Error('Choose either jobIds or creatorIds for one explicit batch scope, not both');
