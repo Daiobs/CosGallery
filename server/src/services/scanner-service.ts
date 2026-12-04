@@ -132,6 +132,7 @@ import { generateAssetKey, getPreviewPathForAssetKey, getThumbnailPathForAssetKe
 import { derivativeStampPath } from '../utils/derivative-spec.js';
 import { resolveTakenAt, serializeImageExifData } from '../utils/exif-utils.js';
 import { resolveOriginalPath } from '../utils/media-paths.js';
+import { sanitizeHostPathsInMessage } from '../utils/path-sanitization.js';
 import {
   getFolderDisplayInfo,
   getRelativeGalleryPath,
@@ -5696,7 +5697,11 @@ class ScannerService {
       if (!(error instanceof MediaContentError) && !(error instanceof MediaContentReviewStop)) {
         errors.markOperationalFailure();
       }
-      const baseErrorMessage = error instanceof Error ? error.message : String(error);
+      const rawErrorMessage = error instanceof Error ? error.message : String(error);
+      const baseErrorMessage = sanitizeHostPathsInMessage(rawErrorMessage, {
+        knownRoots: [volumeRoot, appConfig.galleryRoot],
+        knownRootPlaceholder: '<storage-root>'
+      });
       const pendingAtAbort = resolveDeferredAbsences(
         db,
         deferredAbsences,

@@ -2466,6 +2466,15 @@ router.post(
     }
     if (outcome.catalogError) {
       logRequestFailure(response, outcome.catalogError);
+      if (outcome.catalogError instanceof VolumeAvailabilityError) {
+        response.status(outcome.catalogError.status).json({
+          ok: false,
+          ...outcome.catalogError.toResponseBody(),
+          requestId: response.locals.requestId,
+          lastScan
+        });
+        return;
+      }
       if (outcome.catalogError instanceof CatalogReconcileSafetyError) {
         response.status(409).json({
           ok: false,

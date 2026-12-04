@@ -17,6 +17,7 @@ import { tableExists, tableHasColumn } from '../db/schema-compat.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { libraryIdentityService } from './library-identity-service.js';
 import { LocalSourceReuseService } from './local-source-reuse-service.js';
+import { VolumeAvailabilityError } from './volume-resolver.js';
 import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js';
 import { LocalCreatorFolderBridgeService, normalizedAbsoluteCreatorPath } from './local-creator-folder-bridge-service.js';
 import { normalizeCreatorIdentity } from '../utils/creator-identity.js';
@@ -989,16 +990,45 @@ export class ArchiveCatalogService {
   private loadStorageVolumeRow(volumeId: number): {
     id: number;
     volume_uuid: string;
+    display_name: string;
     is_primary: number;
+    is_enabled: number;
     identity_meta_json: string | null;
   } | null {
     if (!tableExists(this.database, 'storage_volumes')) return null;
     const row = this.database
-      .prepare('SELECT id, volume_uuid, is_primary, identity_meta_json FROM storage_volumes WHERE id = ?')
+      .prepare('SELECT id, volume_uuid, display_name, is_primary, is_enabled, identity_meta_json FROM storage_volumes WHERE id = ?')
       .get(volumeId) as
-      | { id: number; volume_uuid: string; is_primary: number; identity_meta_json: string | null }
+      | {
+          id: number;
+          volume_uuid: string;
+          display_name: string;
+          is_primary: number;
+          is_enabled: number;
+          identity_meta_json: string | null;
+        }
       | undefined;
     return row ?? null;
+  }
+
+  /**
+   * Central catalog reconciliation admission gate (R3-01):
+   * Disabled volumes (is_enabled = 0) are frozen read-only per frozen RFC #3 and must
+   * never be scanned or have their local catalog ledger mutated from any caller.
+   */
+  private assertVolumeEnabledForCatalogReconciliation(volumeId: number | undefined): void {
+    if (volumeId === undefined) return;
+    const row = this.loadStorageVolumeRow(volumeId);
+    if (row && row.is_enabled === 0) {
+      throw new VolumeAvailabilityError({
+        status: 409,
+        code: 'VOLUME_DISABLED',
+        message: `存储卷“${row.display_name}”已停用（暂停同步与写入），已中止本地账本对账与写入。`,
+        volumeId: row.id,
+        volumeName: row.display_name,
+        volumeStatus: 'disabled'
+      });
+    }
   }
 
   private parseStoredVolumeMeta(raw: string | null | undefined): StorageVolumeIdentityMeta | null {
@@ -1024,6 +1054,7 @@ export class ArchiveCatalogService {
       : resolveVolumeIdByRootPath(this.database, resolvedRoot);
     const resolvedVolumeId = resolvedVolumeMatch.volumeId;
     const scopedVolumeId = resolvedVolumeMatch.matched ? resolvedVolumeId : undefined;
+    this.assertVolumeEnabledForCatalogReconciliation(scopedVolumeId);
     const volumeRow = this.loadStorageVolumeRow(resolvedVolumeId);
     let rootRealBefore: string;
     let rootDevBefore: bigint;
@@ -1242,6 +1273,7 @@ export class ArchiveCatalogService {
       ? { volumeId: options.volumeId, matched: true }
       : resolveVolumeIdByRootPath(this.database, resolvedRoot);
     const scopedVolumeId = resolvedVolumeMatch.matched ? resolvedVolumeMatch.volumeId : undefined;
+    this.assertVolumeEnabledForCatalogReconciliation(scopedVolumeId);
     const rootStat = await fs.lstat(resolvedRoot, { bigint: true });
     if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
       throw new CatalogReconcileSafetyError('图库根目录不是安全的直接文件夹，已中止博主定向对账。');
@@ -1327,6 +1359,8 @@ export class ArchiveCatalogService {
       unmatchedWorks: 0,
       ambiguousWorks: 0
     };
+
+    this.assertVolumeEnabledForCatalogReconciliation(input.volumeId);
 
     withTransaction(this.database, () => {
       const activeCreatorPaths = new Set<string>();

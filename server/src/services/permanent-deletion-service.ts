@@ -18,6 +18,7 @@ import {
 } from '../db/storage-volume-bootstrap.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import type { ImageRecord, VolumeRuntimeState } from '../types/models.js';
+import { sanitizeHostPathsInMessage } from '../utils/path-sanitization.js';
 import { normalizePath } from '../utils/path-utils.js';
 import { log } from './log-service.js';
 import {
@@ -93,30 +94,19 @@ function listAllRegisteredVolumeRootsForSanitization(): string[] {
 
 function sanitizeRecoveryFailureMessage(error: unknown): string {
   const raw = error instanceof Error ? error.message : 'Unknown permanent deletion recovery error';
-  const configuredRoots = [
-    appConfig.galleryRoot,
-    ...listAllRegisteredVolumeRootsForSanitization(),
-    appConfig.thumbnailsDir,
-    appConfig.previewsDir,
-    appConfig.dataRoot,
-    appConfig.dbDir,
-    appConfig.backupRoot
-  ]
-    .filter((root): root is string => typeof root === 'string' && root.trim().length > 0)
-    .flatMap((root) => {
-      const normalized = normalizePath(root);
-      const native = path.resolve(root);
-      return normalized === native ? [native] : [native, normalized];
-    })
-    .sort((left, right) => right.length - left.length);
-
-  let sanitized = raw;
-  for (const root of configuredRoots) {
-    const escaped = root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    sanitized = sanitized.replace(new RegExp(escaped, process.platform === 'win32' ? 'gi' : 'g'), '<configured-root>');
-  }
-  sanitized = sanitized.replace(/[A-Za-z]:\\[^\s'"`,;)]+/g, '<host-path>');
-  return sanitized;
+  return sanitizeHostPathsInMessage(raw, {
+    knownRoots: [
+      appConfig.galleryRoot,
+      ...listAllRegisteredVolumeRootsForSanitization(),
+      appConfig.thumbnailsDir,
+      appConfig.previewsDir,
+      appConfig.dataRoot,
+      appConfig.dbDir,
+      appConfig.backupRoot
+    ],
+    knownRootPlaceholder: '<configured-root>',
+    hostPathPlaceholder: '<host-path>'
+  });
 }
 
 interface DirectoryIdentity {
@@ -718,6 +708,17 @@ export class PermanentDeletionService {
     return mapKey;
   }
 
+  /**
+   * Intentional safety-first fault-domain exception (R3-03 ruling):
+   * Healthy cold-disk disconnects and known-scope (`scopeKnown = true`) recovery failures on another
+   * volume NEVER block unrelated permanent deletions on online volumes (verified by R2-07).
+   * However, when ANY volume has an unresolved INDETERMINATE (`scopeKnown = false`) journal failure
+   * (corrupt/unparseable JSON, unreadable journals directory, or cross-volume journal identity
+   * mismatch), permanent deletion fails closed globally across volumes because `thumbnailsDir` and
+   * `previewsDir` (and their quarantine subdirectories) are globally shared across all volumes and
+   * an unreadable/corrupt journal cannot safely prove zero target overlap against shared cache roots.
+   * Browsing, scanning, and soft-trash on online volumes remain unaffected.
+   */
   private assertNoIndeterminateRecoveryFailure(operationLabel: string): void {
     const indeterminate = [...this.recoveryFailures.values()]
       .filter((entry) => !entry.scopeKnown)
@@ -2039,7 +2040,7 @@ export class PermanentDeletionService {
               const workMapKey = this.setPendingWorkTargets(volumeId, journalName, journal);
               activePendingWorkMapKeysForVolume.add(workMapKey);
               db.prepare("UPDATE removal_operations SET state='recovery_pending',error=?,updated_at=? WHERE operation_id=?")
-                .run(String(error), new Date().toISOString(), journal.operationId);
+                .run(sanitizeRecoveryFailureMessage(error), new Date().toISOString(), journal.operationId);
               recordUnresolvedOperation(journal.operationId, sanitizeRecoveryFailureMessage(error), { missingOriginals });
               if (operationId) throw error;
               continue;
@@ -2307,7 +2308,7 @@ export class PermanentDeletionService {
       if (journal.operationKind === 'work') {
         this.setPendingWorkTargets(volumeId, journalName, journal);
         databaseManager.connection.prepare("UPDATE removal_operations SET state='cleanup_pending',error=?,updated_at=? WHERE operation_id=?")
-          .run(String(error), new Date().toISOString(), journal.operationId);
+          .run(sanitizeRecoveryFailureMessage(error), new Date().toISOString(), journal.operationId);
       } else {
         this.recordRecoveryFailure(journalName, error, journal, { volumeId });
         this.updatePostRemovalOperationState(journal.operationId, 'cleanup_pending', sanitizeRecoveryFailureMessage(error));

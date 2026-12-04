@@ -9,6 +9,7 @@ import {
   PRIMARY_VOLUME_ID
 } from '../db/storage-volume-bootstrap.js';
 import { matchesExcludedFolder } from '../utils/excluded-folder-rules.js';
+import { sanitizeHostPathsInMessage } from '../utils/path-sanitization.js';
 import { isHiddenPath, matchesRelativeRoot, normalizePath } from '../utils/path-utils.js';
 import type { VolumeRuntimeInfo } from './volume-registry-service.js';
 
@@ -297,11 +298,22 @@ export function detectCrossVolumeCreatorConflicts(options: {
     try {
       entries = fs.readdirSync(rootPath, { withFileTypes: true });
     } catch (error) {
-      // Three-state evidence (R2-05): an online volume whose root cannot be enumerated
-      // is UNKNOWN ('read_error'), NEVER treated as empty or CONFIRMED_ABSENT.
+      // Three-state evidence (R2-05) & host-path redaction (R3-02): an online volume whose
+      // root cannot be enumerated is UNKNOWN ('read_error'), NEVER treated as empty or
+      // CONFIRMED_ABSENT, and its diagnostic message must never expose raw host absolute paths.
       const errno = error as NodeJS.ErrnoException | null | undefined;
-      const code = typeof errno?.code === 'string' ? errno.code : null;
-      const rawMessage = error instanceof Error ? error.message : String(error);
+      const code = typeof errno?.code === 'string' && /^[A-Z0-9_]+$/i.test(errno.code)
+        ? errno.code.toUpperCase()
+        : null;
+      const sanitizedDetail = code
+        ? 'root directory could not be read.'
+        : sanitizeHostPathsInMessage(
+            error instanceof Error ? error.message : String(error),
+            {
+              knownRoots: [rootPath, appConfig.galleryRoot],
+              knownRootPlaceholder: '<storage-root>'
+            }
+          );
       empty.enumerationStatusByVolumeId.set(info.volume.id, 'read_error');
       empty.enumerationFailures.push({
         volumeId: info.volume.id,
@@ -309,7 +321,7 @@ export function detectCrossVolumeCreatorConflicts(options: {
         volumeSlug: info.volume.slug,
         volumeDisplayName: info.volume.display_name,
         code,
-        message: `Failed to enumerate storage volume "${info.volume.display_name}"${code ? ` (${code})` : ''}: ${rawMessage}`
+        message: `Failed to enumerate storage volume "${info.volume.display_name}"${code ? ` (${code})` : ''}: ${sanitizedDetail}`
       });
       continue;
     }
