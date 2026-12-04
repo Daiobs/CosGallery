@@ -2,7 +2,20 @@ import { getActivePinia } from 'pinia';
 import { shallowRef } from 'vue';
 import { useAuthStore } from '../stores/auth';
 
-export type MediaLoadCode = 'SOURCE_INDEX_OUTDATED' | 'DERIVATIVE_VERSION_CHANGED';
+export type MediaLoadCode =
+  | 'SOURCE_INDEX_OUTDATED'
+  | 'DERIVATIVE_VERSION_CHANGED'
+  | 'VOLUME_OFFLINE'
+  | 'VOLUME_DISABLED'
+  | 'VOLUME_IDENTITY_BLOCKED';
+
+const RECOGNIZED_MEDIA_LOAD_CODES = new Set<string>([
+  'SOURCE_INDEX_OUTDATED',
+  'DERIVATIVE_VERSION_CHANGED',
+  'VOLUME_OFFLINE',
+  'VOLUME_DISABLED',
+  'VOLUME_IDENTITY_BLOCKED'
+]);
 export const mediaLoadNotice = shallowRef<{ code: MediaLoadCode; count: number } | null>(null);
 const reported = new Map<string, MediaLoadCode>();
 const recent = new Map<string, { expires: number; promise: Promise<MediaLoadCode | null> }>();
@@ -45,7 +58,7 @@ async function readDiagnostic(url: string): Promise<MediaLoadCode | null> {
   const timeout = setTimeout(() => controller.abort(), 5000);
   try {
     const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store', headers: { Range: 'bytes=0-0' }, signal: controller.signal });
-    if (response.status !== 409 || !response.headers.get('content-type')?.includes('application/json')) {
+    if ((response.status !== 409 && response.status !== 503) || !response.headers.get('content-type')?.includes('application/json')) {
       await response.body?.cancel();
       return null;
     }
@@ -62,7 +75,7 @@ async function readDiagnostic(url: string): Promise<MediaLoadCode | null> {
         text += decoder.decode(chunk.value, { stream: true });
       }
       const code: unknown = JSON.parse(text + decoder.decode()).code;
-      return code === 'SOURCE_INDEX_OUTDATED' || code === 'DERIVATIVE_VERSION_CHANGED' ? code : null;
+      return typeof code === 'string' && RECOGNIZED_MEDIA_LOAD_CODES.has(code) ? (code as MediaLoadCode) : null;
     } finally { await reader.cancel().catch(() => {}); }
   } catch { return null; }
   finally { clearTimeout(timeout); }

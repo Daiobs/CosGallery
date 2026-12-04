@@ -143,7 +143,7 @@ describe('canonical gallery statistics', () => {
     expect(getGalleryStatistics(db)).toEqual({ creators: 1, works: 1, photos: 1 });
     db!.prepare('UPDATE images SET is_trashed=1 WHERE id=?').run(copy.images[0]);
     expect(getGalleryStatistics(db)).toEqual({ creators: 1, works: 1, photos: 0 });
-    db!.exec(`INSERT INTO removal_operations VALUES('remove','work',${work},'trash','complete','{}','fixed','fixed',NULL);
+    db!.exec(`INSERT INTO removal_operations(operation_id,kind,target_id,mode,state,payload_json,created_at,updated_at,error) VALUES('remove','work',${work},'trash','complete','{}','fixed','fixed',NULL);
       INSERT INTO work_removals VALUES(${work},'trashed','remove','{}','fixed')`);
     expect(getGalleryStatistics(db)).toEqual({ creators: 1, works: 0, photos: 0 });
   });

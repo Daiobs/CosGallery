@@ -1,5 +1,7 @@
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { listVolumeRootPathsById, PRIMARY_VOLUME_ID } from '../db/storage-volume-bootstrap.js';
+import { tableHasColumn } from '../db/schema-compat.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 
 export function normalizedAbsoluteCreatorPath(value: string, root?: string): string | null {
@@ -23,14 +25,52 @@ export class LocalCreatorFolderBridgeService {
   constructor(private readonly database: DatabaseSync) {}
 
   preview(galleryRoot: string, catalogFolderIds?: number[]): FolderBridgeResult[] {
-    const gallery = this.database.prepare("SELECT id, folder_path FROM folders WHERE role='normal'").all() as Array<{id:number;folder_path:string}>;
-    const locals = this.database.prepare('SELECT id, absolute_path, gallery_folder_id FROM archive_catalog_local_creator_folders WHERE is_active=1').all() as Array<{id:number;absolute_path:string;gallery_folder_id:number|null}>;
-    const results = locals.map(local => {
+    const hasFolderVolume = tableHasColumn(this.database, 'folders', 'volume_id');
+    const hasLocalVolume = tableHasColumn(this.database, 'archive_catalog_local_creator_folders', 'volume_id');
+    const volumeRoots = listVolumeRootPathsById(this.database);
+    const hasMultipleVolumes = volumeRoots.size > 1;
+
+    const gallery = this.database
+      .prepare(
+        hasFolderVolume
+          ? "SELECT id, folder_path, volume_id FROM folders WHERE role='normal'"
+          : "SELECT id, folder_path, 1 AS volume_id FROM folders WHERE role='normal'"
+      )
+      .all() as Array<{ id: number; folder_path: string; volume_id: number }>;
+    const locals = this.database
+      .prepare(
+        hasLocalVolume
+          ? 'SELECT id, absolute_path, gallery_folder_id, volume_id, root_path, relative_path FROM archive_catalog_local_creator_folders WHERE is_active=1'
+          : 'SELECT id, absolute_path, gallery_folder_id, 1 AS volume_id, root_path, relative_path FROM archive_catalog_local_creator_folders WHERE is_active=1'
+      )
+      .all() as Array<{
+        id: number;
+        absolute_path: string;
+        gallery_folder_id: number | null;
+        volume_id: number;
+        root_path: string;
+        relative_path: string;
+      }>;
+
+    const results = locals.map((local) => {
       const absolute = normalizedAbsoluteCreatorPath(local.absolute_path);
-      const candidates = absolute === null ? [] : gallery.filter(folder => normalizedAbsoluteCreatorPath(folder.folder_path, galleryRoot) === absolute).map(folder => folder.id);
+      const candidates = absolute === null
+        ? []
+        : gallery
+            .filter((folder) => {
+              if (hasMultipleVolumes && folder.volume_id !== local.volume_id) {
+                return false;
+              }
+              const folderRoot =
+                folder.volume_id === PRIMARY_VOLUME_ID
+                  ? (galleryRoot || volumeRoots.get(folder.volume_id) || '')
+                  : (volumeRoots.get(folder.volume_id) ?? galleryRoot);
+              return normalizedAbsoluteCreatorPath(folder.folder_path, folderRoot) === absolute;
+            })
+            .map((folder) => folder.id);
       let status: FolderBridgeResult['status'] = candidates.length === 1 ? 'exact' : candidates.length ? 'ambiguous' : 'missing';
       if (local.gallery_folder_id !== null && (candidates.length !== 1 || candidates[0] !== local.gallery_folder_id)) status = 'conflict';
-      return {catalogFolderId:local.id,galleryFolderId:local.gallery_folder_id,status,candidates};
+      return { catalogFolderId: local.id, galleryFolderId: local.gallery_folder_id, status, candidates };
     });
     for (const result of results) {
       if (result.status !== 'exact') continue;

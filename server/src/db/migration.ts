@@ -16,6 +16,10 @@ import {
 } from './database-open-guard.js';
 import { completeManagedCreatorMigration } from './managed-creator-migration.js';
 import {
+  assertNoActiveCreatorFolderCaseDuplicates,
+  completeStorageVolumeBootstrap
+} from './storage-volume-bootstrap.js';
+import {
   applyBaselineCompatMigrations,
   assertNoLegacySchema,
   rebuildBaselineForeignKeys,
@@ -35,6 +39,7 @@ const POSTS_MIGRATION_VERSION = '000005';
 const COS_GALLERY_MIGRATION_VERSION = '000007';
 const CREATOR_RATINGS_MIGRATION_VERSION = '000008';
 const REDUNDANT_INDEX_MIGRATION_VERSION = '000027';
+export const STORAGE_VOLUMES_MIGRATION_VERSION = '000034';
 export const ARCHIVE_CATALOG_MIGRATION_VERSION = '000009';
 const SCHEMA_MIGRATIONS_TABLE_SQL = 'CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY)';
 const APP_SCHEMA_TABLES = [
@@ -771,6 +776,7 @@ export function validatePostsMigrationCompleteness(
   const hasCosGalleryMigration = migrationVersionExists(database, COS_GALLERY_MIGRATION_VERSION);
   const hasCreatorRatingsMigration = migrationVersionExists(database, CREATOR_RATINGS_MIGRATION_VERSION);
   const hasRedundantIndexMigration = migrationVersionExists(database, REDUNDANT_INDEX_MIGRATION_VERSION);
+  const hasStorageVolumesMigration = migrationVersionExists(database, STORAGE_VOLUMES_MIGRATION_VERSION);
 
   validateRequiredColumns(database, 'folders', [
     { name: 'carousel_owner_folder_id', type: 'INTEGER', notNull: false, defaultValue: null }
@@ -866,6 +872,36 @@ export function validatePostsMigrationCompleteness(
     requiredIndexes.push(
       ['creator_rating_sources', 'idx_creator_rating_sources_folder', ['folder_id', 'is_manual', 'rating'], false],
       ['creator_rating_sources', 'idx_creator_rating_sources_source', ['source', 'source_creator_id'], false]
+    );
+  }
+  if (hasStorageVolumesMigration) {
+    validateRequiredColumns(database, 'storage_volumes', [
+      { name: 'id', type: 'INTEGER', notNull: true, primaryKeyPosition: 1 },
+      { name: 'volume_uuid', type: 'TEXT', notNull: true },
+      { name: 'slug', type: 'TEXT', notNull: true },
+      { name: 'display_name', type: 'TEXT', notNull: true },
+      { name: 'driver_kind', type: 'TEXT', notNull: true, defaultValue: "'local'" },
+      { name: 'root_path', type: 'TEXT', notNull: true },
+      { name: 'canonical_root_key', type: 'TEXT', notNull: true },
+      { name: 'legacy_gallery_root', type: 'TEXT', notNull: false },
+      { name: 'is_primary', type: 'INTEGER', notNull: true, defaultValue: '0' },
+      { name: 'is_enabled', type: 'INTEGER', notNull: true, defaultValue: '1' },
+      { name: 'is_writable', type: 'INTEGER', notNull: true, defaultValue: '1' }
+    ]);
+    validateRequiredColumns(database, 'folders', [
+      { name: 'volume_id', type: 'INTEGER', notNull: true, defaultValue: '1' }
+    ]);
+    validateRequiredColumns(database, 'folder_scan_state', [
+      { name: 'volume_id', type: 'INTEGER', notNull: true, defaultValue: '1' }
+    ]);
+    validateRequiredColumns(database, 'archive_catalog_local_creator_folders', [
+      { name: 'volume_id', type: 'INTEGER', notNull: true, defaultValue: '1' }
+    ]);
+    requiredIndexes.push(
+      ['folders', 'idx_folders_volume_role', ['volume_id', 'role', 'folder_path'], false],
+      ['folder_scan_state', 'idx_folder_scan_state_volume', ['volume_id', 'folder_path'], false],
+      ['archive_catalog_local_creator_folders', 'idx_archive_local_creator_vol_rel_active', ['volume_id', 'relative_path'], true],
+      ['archive_catalog_local_creator_folders', 'idx_archive_local_creator_volume_active', ['volume_id', 'is_active'], false]
     );
   }
   for (const [tableName, indexName, columns, unique] of requiredIndexes) {
@@ -1039,8 +1075,18 @@ export function runStartupMigrations(options: StartupMigrationOptions = {}): Sta
     : { versions: [], repaired: false };
   const before = markerRepairResult.versions;
   const effectiveMigrationsDirectory = options.migrationsDirectory ?? defaultMigrationsDirectory();
-  const pending = fs.readdirSync(effectiveMigrationsDirectory)
-    .some(name => { const version = /^(\d+)_.*\.sql$/.exec(name)?.[1]; return version !== undefined && !before.includes(version); });
+  const pendingVersions = fs.readdirSync(effectiveMigrationsDirectory)
+    .map(name => /^(\d+)_.*\.sql$/.exec(name)?.[1])
+    .filter((version): version is string => version !== undefined && !before.includes(version));
+  const pending = pendingVersions.length > 0;
+  if (preCheck.exists && pendingVersions.includes(STORAGE_VOLUMES_MIGRATION_VERSION)) {
+    const preflightDb = new DatabaseSync(databasePath, { readOnly: true });
+    try {
+      assertNoActiveCreatorFolderCaseDuplicates(preflightDb);
+    } finally {
+      preflightDb.close();
+    }
+  }
   if (pending) beforeMutation();
   const migrationStarted = performance.now();
   const useTemplate =
@@ -1125,6 +1171,7 @@ export function runStartupMigrations(options: StartupMigrationOptions = {}): Sta
         // Best-effort single-use consumption of startup validation handoff stamp.
       }
     }
+    completeStorageVolumeBootstrap(database, appConfig.galleryRoot);
     if (tableExists(database, 'archive_catalog_creators') && tableHasColumn(database, 'archive_catalog_creators', 'is_active')) {
       const marker = database.prepare('SELECT value FROM app_settings WHERE key=?').get('managed_creators.migration_000016') as { value: string } | undefined;
       if (!marker || JSON.parse(marker.value).completed !== true) beforeMutation();

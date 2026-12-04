@@ -522,6 +522,13 @@ export interface CollectionMutationResult {
   collection?: CollectionSummary;
 }
 
+export interface ImageVolumeSummary {
+  id: number;
+  displayName: string;
+  state: VolumeRuntimeState;
+  online: boolean;
+}
+
 export interface ImageDetail extends FeedItem {
   folderAvatarImageId: number | null;
   relativePath: string;
@@ -530,6 +537,7 @@ export interface ImageDetail extends FeedItem {
   exif: ImageExifData | null;
   originalUrl: string;
   playbackStrategy?: 'preview' | 'original' | null;
+  volume?: ImageVolumeSummary;
   nextImageId: number | null;
   previousImageId: number | null;
 }
@@ -1095,6 +1103,72 @@ export interface LikeMutationResult {
 }
 
 export type HealthReadiness = 'ready' | 'degraded' | 'draining';
+export type HealthReadinessDetail =
+  | 'ready'
+  | 'degraded_offline_volumes'
+  | 'degraded_all_offline_readonly'
+  | 'degraded_blocked'
+  | 'draining';
+export type VolumeRuntimeState =
+  | 'online_verified'
+  | 'online_uninitialized'
+  | 'offline_preserved'
+  | 'disabled'
+  | 'identity_mismatch_blocked'
+  | 'empty_review_blocked'
+  | 'overlap_blocked'
+  | 'drive_letter_rebind_required';
+
+export interface StorageVolumeSummary {
+  totalEnabled: number;
+  online: number;
+  offlinePreserved: number;
+  blocked: number;
+  writableOnline: number;
+  disabled: number;
+}
+
+export interface AppStatusVolumeItem {
+  id: number;
+  slug: string;
+  displayName: string;
+  isPrimary: boolean;
+  isEnabled: boolean;
+  isWritable: boolean;
+  accessMode: 'read_write' | 'read_only_archive';
+  state: VolumeRuntimeState;
+  online: boolean;
+  writable: boolean;
+  offlinePreserved: boolean;
+  blocked: boolean;
+  indexedFolderCount: number;
+  indexedImageCount: number;
+}
+
+export interface DiagnosticStorageVolumeInfo {
+  id: number;
+  slug: string;
+  displayName: string;
+  driverKind: 'local';
+  isPrimary: boolean;
+  isEnabled: boolean;
+  isWritable: boolean;
+  isDefaultIngestTarget: boolean;
+  accessMode: 'read_write' | 'read_only_archive';
+  state: VolumeRuntimeState;
+  online: boolean;
+  writable: boolean;
+  blocked: boolean;
+  offlinePreserved: boolean;
+  indexedFolderCount: number;
+  indexedImageCount: number;
+  identityState: LibraryIdentityState;
+  identityFileStatus: 'absent' | 'matched' | 'unclaimed' | 'mismatch' | 'malformed';
+  anchorVersion: 1 | 2 | null;
+  sanitizedReason: string | null;
+  pendingDeletionOpsCount: number;
+}
+
 export type PersistenceMode = 'persistent' | 'explicit_memory' | 'blocked';
 export type AuthHealthState = 'uninitialized' | 'disabled' | 'enabled' | 'corrupt';
 export type LibraryIdentityState =
@@ -1130,6 +1204,7 @@ export interface HealthResponseV1 {
   build?: HealthBuildInfo;
   runtime?: HealthRuntimeInfo;
   readiness: HealthReadiness;
+  readinessDetail?: HealthReadinessDetail;
   authState: AuthHealthState;
   storage: {
     available: boolean;
@@ -1137,6 +1212,9 @@ export interface HealthResponseV1 {
     usingInMemoryDatabase: boolean;
     persistenceMode: PersistenceMode;
     libraryIdentityState: LibraryIdentityState;
+    mode?: 'multi_volume';
+    volumeSummary?: StorageVolumeSummary;
+    backupAvailable?: boolean;
   };
   capabilities: {
     databaseWritable: boolean;
@@ -1216,6 +1294,11 @@ export interface AdminDiagnosticsResponse {
     latestCreatedAt: string | null;
   };
   volumes: DiagnosticVolumeInfo[];
+  storageVolumes?: DiagnosticStorageVolumeInfo[];
+  backupStorage?: {
+    available: boolean;
+    sanitizedReason: string | null;
+  };
 }
 
 export type ScanSafetyGuardReasonCode =
@@ -1399,6 +1482,13 @@ export interface AppStatus {
     available: boolean;
     reason: string | null;
   };
+  volumes?: AppStatusVolumeItem[];
+  hasOfflineVolumes?: boolean;
+  offlineVolumeNames?: string[];
+  hasWritableOnlineVolume?: boolean;
+  isReadOnlyOfflineMode?: boolean;
+  pendingRebindCandidatesCount?: number;
+  crossVolumeConflictsCount?: number;
   libraryIndex: {
     rebuildRequired: boolean;
     reason: 'gallery_root_changed' | null;

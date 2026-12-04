@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { appConfig } from '../config/env.js';
+import { databaseManager } from '../db/database.js';
 import {
   assertDatabaseDirectoryReachable,
   classifyFatalSqlitePersistenceError,
@@ -14,9 +15,16 @@ import {
 import { log } from './log-service.js';
 import {
   buildAppStorageTopologySnapshot,
+  buildCoreOnlyStorageTopologySnapshot,
   validateStorageTopology,
   type StorageTopologyIssue
 } from './storage-topology-validator.js';
+import {
+  probeBackupStorageReadOnly,
+  volumeRegistryService,
+  type VolumeRegistrySnapshot,
+  type VolumeRegistrySummary
+} from './volume-registry-service.js';
 
 export { resolvePersistenceMode, type PersistenceMode };
 
@@ -31,6 +39,11 @@ export interface StorageState {
   databaseErrorCode?: DatabaseOpenGuardErrorCode | null;
   galleryRootStatus?: GalleryRootProbeStatus;
   topologyIssues?: StorageTopologyIssue[];
+  mode?: 'multi_volume';
+  coreAvailable?: boolean;
+  offlineReadOnlyMode?: boolean;
+  backupAvailable?: boolean;
+  volumeSummary?: VolumeRegistrySummary;
 }
 
 interface DirectoryStatus {
@@ -38,6 +51,10 @@ interface DirectoryStatus {
   reason: string | null;
   rootStatus?: GalleryRootProbeStatus;
   topologyIssues?: StorageTopologyIssue[];
+  coreAvailable?: boolean;
+  offlineReadOnlyMode?: boolean;
+  backupAvailable?: boolean;
+  volumeSummary?: VolumeRegistrySummary;
 }
 
 function formatDirectoryError(label: string, directoryPath: string, error: unknown): string {
@@ -75,7 +92,7 @@ class StorageService {
     const isolatedTestAllowed = isIsolatedTestDatabaseAllowed(appConfig.databasePath, {
       nodeEnv: appConfig.nodeEnv
     });
-    const libraryAvailability = this.checkLibraryAvailability({ inspectDerivativeChildren: true });
+    const libraryAvailability = this.checkLibraryAvailability({ inspectDerivativeChildren: true, preDatabase: true });
 
     let persistenceMode: PersistenceMode = 'persistent';
     let usingInMemoryDatabase = false;
@@ -129,6 +146,11 @@ class StorageService {
       persistenceMode,
       databaseErrorCode,
       galleryRootStatus: libraryAvailability.rootStatus ?? (libraryAvailability.available ? 'ok' : 'missing_root'),
+      mode: 'multi_volume',
+      coreAvailable: libraryAvailability.coreAvailable ?? true,
+      offlineReadOnlyMode: libraryAvailability.offlineReadOnlyMode ?? false,
+      backupAvailable: libraryAvailability.backupAvailable ?? probeBackupStorageReadOnly(appConfig.backupRoot).available,
+      ...(libraryAvailability.volumeSummary ? { volumeSummary: libraryAvailability.volumeSummary } : {}),
       ...(libraryAvailability.topologyIssues ? { topologyIssues: libraryAvailability.topologyIssues } : {})
     };
     this.prepared = true;
@@ -157,6 +179,11 @@ class StorageService {
       persistenceMode: this.databaseBlockedCode ? 'blocked' : current.persistenceMode,
       databaseErrorCode: this.databaseBlockedCode,
       galleryRootStatus: libraryAvailability.rootStatus ?? (libraryAvailability.available ? 'ok' : 'missing_root'),
+      mode: 'multi_volume',
+      coreAvailable: libraryAvailability.coreAvailable ?? true,
+      offlineReadOnlyMode: libraryAvailability.offlineReadOnlyMode ?? false,
+      backupAvailable: libraryAvailability.backupAvailable ?? probeBackupStorageReadOnly(appConfig.backupRoot).available,
+      volumeSummary: libraryAvailability.volumeSummary,
       topologyIssues: libraryAvailability.topologyIssues
     };
     this.lastAvailabilityCheckAtMs = Date.now();
@@ -317,14 +344,117 @@ class StorageService {
     }
   }
 
-  private checkLibraryAvailability(options: { inspectDerivativeChildren?: boolean } = {}): DirectoryStatus {
+  private checkLibraryAvailability(
+    options: { inspectDerivativeChildren?: boolean; preDatabase?: boolean } = {}
+  ): DirectoryStatus {
+    const inspectDerivativeChildren = options.inspectDerivativeChildren ?? false;
+    const backupAvailable = probeBackupStorageReadOnly(appConfig.backupRoot).available;
+
+    // Phase 1: Always validate core permanent cache roots (thumbnails / previews).
+    const thumbnailsStatus = this.probeWritableCacheDirectoryReadOnly(appConfig.thumbnailsDir, 'Thumbnails directory');
+    const previewsStatus = this.probeWritableCacheDirectoryReadOnly(appConfig.previewsDir, 'Previews directory');
+    const cacheIssues = [thumbnailsStatus, previewsStatus]
+      .filter((entry) => !entry.available)
+      .map((entry) => entry.reason)
+      .filter((entry): entry is string => Boolean(entry));
+
+    // Phase 2: If DB is already open (post-bootstrap) and not blocked, evaluate full multi-volume registry.
+    const openDb = !options.preDatabase && this.databaseBlockedCode === null
+      ? databaseManager.getOpenConnectionOrNull()
+      : null;
+
+    if (openDb) {
+      const coreTopology = validateStorageTopology(buildCoreOnlyStorageTopologySnapshot(), {
+        inspectDerivativeChildren
+      });
+      if (!coreTopology.ok) {
+        const sanitizedReasons = coreTopology.issues.map((issue) => issue.sanitizedMessage);
+        return {
+          available: false,
+          coreAvailable: false,
+          offlineReadOnlyMode: false,
+          backupAvailable,
+          rootStatus: 'topology_invalid',
+          reason: `Storage topology validation failed: ${sanitizedReasons.join(' | ')}`,
+          topologyIssues: coreTopology.issues
+        };
+      }
+
+      if (cacheIssues.length > 0) {
+        return {
+          available: false,
+          coreAvailable: false,
+          offlineReadOnlyMode: false,
+          backupAvailable,
+          rootStatus: 'ok',
+          reason: cacheIssues.join(' | ')
+        };
+      }
+
+      const volumeSnapshot: VolumeRegistrySnapshot = volumeRegistryService.probeSnapshot(openDb, {
+        inspectDerivativeChildren,
+        fullIdentityPreflight: false,
+        readOnlyProbe: true
+      });
+      if (volumeSnapshot.hydrated) {
+        const { summary } = volumeSnapshot;
+        if (volumeSnapshot.globalTopologyBlocked) {
+          const sanitizedReasons = volumeSnapshot.topologyIssues.map((issue) => issue.sanitizedMessage);
+          return {
+            available: false,
+            coreAvailable: false,
+            offlineReadOnlyMode: false,
+            backupAvailable: volumeSnapshot.backupStorage.available,
+            volumeSummary: summary,
+            rootStatus: 'topology_invalid',
+            reason: `Storage topology validation failed: ${sanitizedReasons.join(' | ')}`,
+            topologyIssues: volumeSnapshot.topologyIssues
+          };
+        }
+
+        const enabledVolumes = volumeSnapshot.volumes.filter((v) => v.volume.is_enabled === 1);
+        const hasAllVolumesTopologyBlocked =
+          enabledVolumes.length > 0 && enabledVolumes.every((v) => v.state === 'overlap_blocked');
+        const hasAnyReadableVolume = enabledVolumes.some(
+          (v) =>
+            v.online ||
+            v.offlinePreserved ||
+            (!v.uninitializedMissing && v.state !== 'overlap_blocked')
+        );
+        const canReadLibrary = !hasAllVolumesTopologyBlocked && hasAnyReadableVolume;
+        const offlineReadOnlyMode = summary.online === 0 && summary.offlinePreserved > 0 && summary.blocked === 0;
+        const hasTopologyFailure =
+          !canReadLibrary &&
+          enabledVolumes.some((v) => v.state === 'overlap_blocked');
+
+        const firstIssueReason = enabledVolumes
+          .find((v) => v.sanitizedReason !== null)
+          ?.sanitizedReason ?? null;
+
+        return {
+          available: canReadLibrary,
+          coreAvailable: true,
+          offlineReadOnlyMode,
+          backupAvailable: volumeSnapshot.backupStorage.available,
+          volumeSummary: summary,
+          rootStatus: hasTopologyFailure ? 'topology_invalid' : (canReadLibrary && !offlineReadOnlyMode ? 'ok' : 'missing_root'),
+          reason: canReadLibrary && !offlineReadOnlyMode ? null : firstIssueReason,
+          ...(volumeSnapshot.topologyIssues.length > 0 ? { topologyIssues: volumeSnapshot.topologyIssues } : {})
+        };
+      }
+    }
+
+    // Pre-DB fallback (or unhydrated DB): validate configured single-root topology + cache + galleryRoot.
     const topology = validateStorageTopology(buildAppStorageTopologySnapshot(), {
-      inspectDerivativeChildren: options.inspectDerivativeChildren ?? false
+      inspectDerivativeChildren
     });
     if (!topology.ok) {
       const sanitizedReasons = topology.issues.map((issue) => issue.sanitizedMessage);
       return {
         available: false,
+        coreAvailable: false,
+        offlineReadOnlyMode: false,
+        backupAvailable,
         rootStatus: 'topology_invalid',
         reason: `Storage topology validation failed: ${sanitizedReasons.join(' | ')}`,
         topologyIssues: topology.issues
@@ -332,9 +462,6 @@ class StorageService {
     }
 
     const galleryStatus = this.probeGalleryRootReadOnly(appConfig.galleryRoot, 'Gallery directory');
-    const thumbnailsStatus = this.probeWritableCacheDirectoryReadOnly(appConfig.thumbnailsDir, 'Thumbnails directory');
-    const previewsStatus = this.probeWritableCacheDirectoryReadOnly(appConfig.previewsDir, 'Previews directory');
-
     const issues = [galleryStatus, thumbnailsStatus, previewsStatus]
       .filter((entry) => !entry.available)
       .map((entry) => entry.reason)
@@ -342,6 +469,9 @@ class StorageService {
 
     return {
       available: issues.length === 0,
+      coreAvailable: cacheIssues.length === 0,
+      offlineReadOnlyMode: false,
+      backupAvailable,
       reason: issues.length > 0 ? issues.join(' | ') : null,
       rootStatus: galleryStatus.rootStatus ?? (galleryStatus.available ? 'ok' : 'missing_root')
     };

@@ -11,7 +11,10 @@ import {
   LIBRARY_REBUILD_REQUIRED_SETTING_KEY
 } from '../constants/app-setting-keys.js';
 import { databaseManager } from '../db/database.js';
+import { registerLibraryIndexResetHook } from '../db/library-reset-hooks.js';
 import { assertStoragePersistentWritable, resolvePersistenceMode } from '../db/database-open-guard.js';
+import { tableHasColumn } from '../db/schema-compat.js';
+import type { StorageVolumeIdentityMeta } from '../db/storage-volume-bootstrap.js';
 import {
   getEffectiveExcludedFolderRules,
   matchesExcludedFolder,
@@ -35,7 +38,7 @@ interface PreflightDbProjection {
 
 const preflightDbProjectionCache = new WeakMap<
   DatabaseSync,
-  { versionKey: string; value: PreflightDbProjection }
+  Map<string, { versionKey: string; value: PreflightDbProjection }>
 >();
 
 function readPreflightDbVersionKey(database: DatabaseSync, configKey: string): string | null {
@@ -49,11 +52,12 @@ function readPreflightDbVersionKey(database: DatabaseSync, configKey: string): s
   return `${row.changes}:${row.data_version}:${row.schema_version}:${configKey}`;
 }
 
-function readPreflightDbProjection(database: DatabaseSync): PreflightDbProjection {
-  const configKey = JSON.stringify([appConfig.galleryExcludedFolders, appConfig.managedGalleryRelativeIgnores]);
+function readPreflightDbProjection(database: DatabaseSync, volumeId?: number): PreflightDbProjection {
+  const scopeKey = volumeId !== undefined ? `vol:${volumeId}` : 'all';
+  const configKey = JSON.stringify([appConfig.galleryExcludedFolders, appConfig.managedGalleryRelativeIgnores, scopeKey]);
   const beforeKey = readPreflightDbVersionKey(database, configKey);
   if (beforeKey !== null) {
-    const cached = preflightDbProjectionCache.get(database);
+    const cached = preflightDbProjectionCache.get(database)?.get(scopeKey);
     if (cached?.versionKey === beforeKey) {
       return cached.value;
     }
@@ -63,22 +67,38 @@ function readPreflightDbProjection(database: DatabaseSync): PreflightDbProjectio
     envRules: appConfig.galleryExcludedFolders,
     customRules: parseExcludedFolderRulesFromSetting(readAppSetting(database, EXCLUDED_FOLDERS_SETTING_KEY))
   });
-  const removedPaths = listRemovedRelativePaths(database);
-  const pendingRemovals = listPendingRemovalMetadata(database);
+  const removedPaths = listRemovedRelativePaths(database, volumeId);
+  const pendingRemovals = listPendingRemovalMetadata(database, volumeId);
 
-  const folderRows = database
-    .prepare(
-      `SELECT
-         f.folder_path,
-         CASE
-           WHEN EXISTS (SELECT 1 FROM images AS i WHERE i.folder_id = f.id AND i.is_deleted = 0)
-             OR EXISTS (SELECT 1 FROM posts AS p WHERE p.folder_id = f.id AND p.is_deleted = 0)
-           THEN 1 ELSE 0
-         END AS is_active
-       FROM folders AS f
-       ORDER BY f.folder_path ASC`
-    )
-    .all() as Array<{ folder_path: string; is_active: number }>;
+  const filterByVolume = volumeId !== undefined && tableHasColumn(database, 'folders', 'volume_id');
+  const folderRows = (filterByVolume
+    ? database
+        .prepare(
+          `SELECT
+             f.folder_path,
+             CASE
+               WHEN EXISTS (SELECT 1 FROM images AS i WHERE i.folder_id = f.id AND i.is_deleted = 0)
+                 OR EXISTS (SELECT 1 FROM posts AS p WHERE p.folder_id = f.id AND p.is_deleted = 0)
+               THEN 1 ELSE 0
+             END AS is_active
+           FROM folders AS f
+           WHERE f.volume_id = ?
+           ORDER BY f.folder_path ASC`
+        )
+        .all(volumeId)
+    : database
+        .prepare(
+          `SELECT
+             f.folder_path,
+             CASE
+               WHEN EXISTS (SELECT 1 FROM images AS i WHERE i.folder_id = f.id AND i.is_deleted = 0)
+                 OR EXISTS (SELECT 1 FROM posts AS p WHERE p.folder_id = f.id AND p.is_deleted = 0)
+               THEN 1 ELSE 0
+             END AS is_active
+           FROM folders AS f
+           ORDER BY f.folder_path ASC`
+        )
+        .all()) as Array<{ folder_path: string; is_active: number }>;
 
   const allKnownTopLevelKeys = new Map<string, string>();
   const indexedTopLevelNames = new Map<string, string>();
@@ -123,7 +143,12 @@ function readPreflightDbProjection(database: DatabaseSync): PreflightDbProjectio
     activeSubFoldersByTopLevel
   };
   if (beforeKey !== null && beforeKey === readPreflightDbVersionKey(database, configKey)) {
-    preflightDbProjectionCache.set(database, { versionKey: beforeKey, value: projection });
+    let byScope = preflightDbProjectionCache.get(database);
+    if (!byScope) {
+      byScope = new Map();
+      preflightDbProjectionCache.set(database, byScope);
+    }
+    byScope.set(scopeKey, { versionKey: beforeKey, value: projection });
   } else {
     preflightDbProjectionCache.delete(database);
   }
@@ -177,11 +202,20 @@ export interface LibraryIdentityRecord {
   anchorFolders: LibraryIdentityAnchor[];
 }
 
-export interface LibraryIdentityFilePayload {
+export interface LibraryIdentityFilePayloadV1 {
   version: 1;
   libraryId: string;
   createdAt: string;
 }
+
+export interface LibraryIdentityFilePayloadV2 {
+  version: 2;
+  libraryId: string;
+  volumeUuid: string;
+  createdAt: string;
+}
+
+export type LibraryIdentityFilePayload = LibraryIdentityFilePayloadV1 | LibraryIdentityFilePayloadV2;
 
 export type LibraryIdentityFileReadResult =
   | { present: false }
@@ -196,6 +230,9 @@ export interface LibraryIdentityPreflightResult {
   detail: string | null;
   libraryId: string | null;
   identityFileStatus: LibraryIdentityFileStatus;
+  identityFileVersion?: 1 | 2 | null;
+  volumeUuidFromFile?: string | null;
+  volumeHintRefreshed?: { dev: string; ino: string } | null;
   galleryRoot: string;
   galleryRootRealPath: string | null;
   rootDeviceId: string | null;
@@ -214,6 +251,12 @@ export interface LibraryIdentityPreflightOptions {
   galleryRoot?: string;
   database?: DatabaseSync;
   skipDatabaseCheck?: boolean;
+  volumeId?: number;
+  volumeUuid?: string;
+  isPrimary?: boolean;
+  storedVolumeMeta?: StorageVolumeIdentityMeta | null;
+  wasPreviouslyOffline?: boolean;
+  readOnlyProbe?: boolean;
 }
 
 export interface WriteLibraryIdentityFileOptions {
@@ -436,6 +479,33 @@ export function readLibraryIdentityFile(galleryRoot: string): LibraryIdentityFil
   }
 
   const candidate = parsed as Record<string, unknown>;
+  if (candidate.version === 2) {
+    if (
+      !isNonEmptyString(candidate.libraryId)
+      || !isNonEmptyString(candidate.volumeUuid)
+      || !isNonEmptyString(candidate.createdAt)
+    ) {
+      return {
+        present: true,
+        valid: false,
+        filePath,
+        error: 'Library identity file is missing required version 2 fields.'
+      };
+    }
+
+    return {
+      present: true,
+      valid: true,
+      filePath,
+      payload: {
+        version: 2,
+        libraryId: candidate.libraryId.trim(),
+        volumeUuid: candidate.volumeUuid.trim(),
+        createdAt: candidate.createdAt.trim()
+      }
+    };
+  }
+
   if (
     candidate.version !== 1
     || !isNonEmptyString(candidate.libraryId)
@@ -445,7 +515,7 @@ export function readLibraryIdentityFile(galleryRoot: string): LibraryIdentityFil
       present: true,
       valid: false,
       filePath,
-      error: 'Library identity file is missing required version 1 fields.'
+      error: 'Library identity file is missing required version 1 or 2 fields.'
     };
   }
 
@@ -536,17 +606,22 @@ export function readStoredLibraryIdentity(database: DatabaseSync): StoredLibrary
   };
 }
 
-function listRemovedRelativePaths(database: DatabaseSync): string[] {
+function listRemovedRelativePaths(database: DatabaseSync, volumeId?: number): string[] {
   if (!tableExists(database, 'work_removal_paths')) {
     return [];
   }
-  const rows = database
-    .prepare('SELECT relative_path FROM work_removal_paths')
-    .all() as Array<{ relative_path: string }>;
+  const hasVolumeCol = volumeId !== undefined && tableHasColumn(database, 'work_removal_paths', 'volume_id');
+  const rows = (hasVolumeCol
+    ? database
+        .prepare('SELECT relative_path FROM work_removal_paths WHERE volume_id = ? OR (volume_id IS NULL AND ? = 1)')
+        .all(volumeId, volumeId)
+    : database
+        .prepare('SELECT relative_path FROM work_removal_paths')
+        .all()) as Array<{ relative_path: string }>;
   return rows.map((row) => foldPathKey(row.relative_path)).filter(Boolean);
 }
 
-function listPendingRemovalMetadata(database: DatabaseSync): {
+function listPendingRemovalMetadata(database: DatabaseSync, volumeId?: number): {
   count: number;
   workPaths: Set<string>;
   topLevelNames: Map<string, string>;
@@ -554,15 +629,27 @@ function listPendingRemovalMetadata(database: DatabaseSync): {
   if (!tableExists(database, 'removal_operations')) {
     return { count: 0, workPaths: new Set(), topLevelNames: new Map() };
   }
-  const rows = database
-    .prepare(
-      `SELECT payload_json
-       FROM removal_operations
-       WHERE kind = 'work'
-         AND mode = 'permanent'
-         AND state IN ('executing', 'committed', 'cleanup_pending', 'recovery_pending')`
-    )
-    .all() as Array<{ payload_json: string }>;
+  const hasVolumeCol = volumeId !== undefined && tableHasColumn(database, 'removal_operations', 'volume_id');
+  const rows = (hasVolumeCol
+    ? database
+        .prepare(
+          `SELECT payload_json
+           FROM removal_operations
+           WHERE kind = 'work'
+             AND mode = 'permanent'
+             AND state IN ('executing', 'committed', 'cleanup_pending', 'recovery_pending')
+             AND (volume_id = ? OR (volume_id IS NULL AND ? = 1))`
+        )
+        .all(volumeId, volumeId)
+    : database
+        .prepare(
+          `SELECT payload_json
+           FROM removal_operations
+           WHERE kind = 'work'
+             AND mode = 'permanent'
+             AND state IN ('executing', 'committed', 'cleanup_pending', 'recovery_pending')`
+        )
+        .all()) as Array<{ payload_json: string }>;
 
   const workPaths = new Set<string>();
   const topLevelNames = new Map<string, string>();
@@ -592,14 +679,19 @@ function listPendingRemovalMetadata(database: DatabaseSync): {
   return { count: rows.length, workPaths, topLevelNames };
 }
 
-function listCatalogLocalCreatorTopLevelNames(database: DatabaseSync): Map<string, string> {
+function listCatalogLocalCreatorTopLevelNames(database: DatabaseSync, volumeId?: number): Map<string, string> {
   const names = new Map<string, string>();
   if (!tableExists(database, 'archive_catalog_local_creator_folders')) {
     return names;
   }
-  const rows = database
-    .prepare('SELECT folder_name FROM archive_catalog_local_creator_folders WHERE is_active = 1')
-    .all() as Array<{ folder_name: string }>;
+  const hasVolumeCol = volumeId !== undefined && tableHasColumn(database, 'archive_catalog_local_creator_folders', 'volume_id');
+  const rows = (hasVolumeCol
+    ? database
+        .prepare('SELECT folder_name FROM archive_catalog_local_creator_folders WHERE is_active = 1 AND volume_id = ?')
+        .all(volumeId)
+    : database
+        .prepare('SELECT folder_name FROM archive_catalog_local_creator_folders WHERE is_active = 1')
+        .all()) as Array<{ folder_name: string }>;
   for (const row of rows) {
     const normalized = normalizePath(row.folder_name);
     const top = normalized.split('/')[0];
@@ -1007,7 +1099,8 @@ class LibraryIdentityService {
         rootStats,
         rootEntries,
         identityFile,
-        baseResult
+        baseResult,
+        options
       );
     } catch {
       return {
@@ -1024,8 +1117,11 @@ class LibraryIdentityService {
     rootStats: fs.BigIntStats,
     rootEntries: fs.Dirent[],
     identityFile: LibraryIdentityFileReadResult,
-    baseResult: LibraryIdentityPreflightResult
+    baseResult: LibraryIdentityPreflightResult,
+    options: LibraryIdentityPreflightOptions = {}
   ): LibraryIdentityPreflightResult {
+    const isSecondaryVolume = options.isPrimary === false || (options.volumeId !== undefined && options.volumeId !== 1);
+    const effectiveVolumeId = options.volumeId;
     if (!tableExists(database, 'folders')) {
       return {
         ...baseResult,
@@ -1062,8 +1158,14 @@ class LibraryIdentityService {
       baseResult.libraryId = storedIdentity.libraryId;
     }
 
-    // Validate optional on-disk identity file against stored DB library.identity.v1.
+    let v2AnchorMatched = false;
+    // Validate optional on-disk identity file (v1 or v2) against stored DB libraryId & volumeUuid.
     if (identityFile.present && identityFile.valid) {
+      baseResult.identityFileVersion = identityFile.payload.version;
+      if (identityFile.payload.version === 2) {
+        baseResult.volumeUuidFromFile = identityFile.payload.volumeUuid;
+      }
+
       if (storedIdentity) {
         if (identityFile.payload.libraryId !== storedIdentity.libraryId) {
           return {
@@ -1076,15 +1178,52 @@ class LibraryIdentityService {
             detail: 'On-disk .cosgallery-library-identity.json libraryId does not match the database library identity.'
           };
         }
+        if (identityFile.payload.version === 2 && options.volumeUuid) {
+          if (identityFile.payload.volumeUuid !== options.volumeUuid) {
+            return {
+              ...baseResult,
+              state: 'identity_mismatch',
+              blocking: true,
+              reasonCode: 'LIBRARY_IDENTITY_MISMATCH',
+              sanitizedReason: formatSanitizedLibraryIdentityReason('identity_mismatch'),
+              identityFileStatus: 'mismatch',
+              detail: 'On-disk v2 volume anchor volumeUuid belongs to a different volume in this library.'
+            };
+          }
+          v2AnchorMatched = true;
+        } else if (isSecondaryVolume && identityFile.payload.version === 1) {
+          return {
+            ...baseResult,
+            state: 'identity_mismatch',
+            blocking: true,
+            reasonCode: 'LIBRARY_IDENTITY_MISMATCH',
+            sanitizedReason: formatSanitizedLibraryIdentityReason('identity_mismatch'),
+            identityFileStatus: 'mismatch',
+            detail: 'Secondary storage volume cannot use a legacy v1 primary anchor file.'
+          };
+        }
         baseResult.identityFileStatus = 'matched';
       } else {
+        if (identityFile.payload.version === 2 && options.volumeUuid && identityFile.payload.volumeUuid !== options.volumeUuid) {
+          return {
+            ...baseResult,
+            state: 'identity_mismatch',
+            blocking: true,
+            reasonCode: 'LIBRARY_IDENTITY_MISMATCH',
+            sanitizedReason: formatSanitizedLibraryIdentityReason('identity_mismatch'),
+            identityFileStatus: 'mismatch',
+            detail: 'On-disk v2 volume anchor volumeUuid does not match the registered volume.'
+          };
+        }
+        if (identityFile.payload.version === 2 && options.volumeUuid && identityFile.payload.volumeUuid === options.volumeUuid) {
+          v2AnchorMatched = true;
+        }
         baseResult.identityFileStatus = 'unclaimed';
       }
     }
 
-    // 4. DB-side folder & removal anchor projection (cached only while SQLite proves unchanged;
-    //    all filesystem checks above and below still run live on every preflight).
-    const dbProjection = readPreflightDbProjection(database);
+    // 4. DB-side folder & removal anchor projection (partitioned by volumeId when specified).
+    const dbProjection = readPreflightDbProjection(database, effectiveVolumeId);
     const {
       excludedRules,
       removedPaths,
@@ -1116,24 +1255,24 @@ class LibraryIdentityService {
     }
     baseResult.actualTopLevelDirNames = [...actualTopLevelDirs.values()].sort((a, b) => a.localeCompare(b));
 
-    // 5. Relocation / rebuild-required gate (case-insensitive canonical comparison on Windows).
+    // 5. Relocation / rebuild-required gate (primary volume only; secondary volumes track their own root_path).
     const rebuildRequired = readAppSetting(database, LIBRARY_REBUILD_REQUIRED_SETTING_KEY) === '1';
     const storedGalleryRoot = readAppSetting(database, LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY);
     const currentCanonicalKey = canonicalRootComparisonKey(rootRealPath);
-    const hasConfiguredRootChange = Boolean(
+    const hasConfiguredRootChange = !isSecondaryVolume && Boolean(
       storedGalleryRoot
       && canonicalRootComparisonKey(storedGalleryRoot) !== currentCanonicalKey
     );
-    const hasIdentityRootChange = Boolean(
+    const hasIdentityRootChange = !isSecondaryVolume && Boolean(
       storedIdentity
       && canonicalRootComparisonKey(storedIdentity.canonicalRoot) !== currentCanonicalKey
     );
     const hasExistingLibraryEvidence =
       indexedTopLevelNames.size > 0
       || pendingRemovals.count > 0
-      || Boolean(storedIdentity && storedIdentity.anchorFolders.length > 0);
+      || (!isSecondaryVolume && Boolean(storedIdentity && storedIdentity.anchorFolders.length > 0));
 
-    if (rebuildRequired || ((hasConfiguredRootChange || hasIdentityRootChange) && hasExistingLibraryEvidence)) {
+    if ((!isSecondaryVolume && rebuildRequired) || ((hasConfiguredRootChange || hasIdentityRootChange) && hasExistingLibraryEvidence)) {
       baseResult.indexedTopLevelCount = indexedTopLevelNames.size;
       return {
         ...baseResult,
@@ -1145,6 +1284,14 @@ class LibraryIdentityService {
       };
     }
 
+    const effectiveVolumeHint = isSecondaryVolume
+      ? options.storedVolumeMeta?.volumeHint
+      : (options.storedVolumeMeta?.volumeHint ?? storedIdentity?.volumeHint);
+    const effectiveAnchorFolders = isSecondaryVolume
+      ? (options.storedVolumeMeta?.anchorFolders ?? [])
+      : (options.storedVolumeMeta?.anchorFolders ?? storedIdentity?.anchorFolders ?? []);
+    const allowV2OfflineReconnectHeal = Boolean(options.wasPreviouslyOffline && v2AnchorMatched);
+
     // 6. Handle zero active folders:
     //    - If pending 2PC removal operations exist (e.g., 1-work library right after commit),
     //      NEVER classify as 'uninitialized'; derive top-level anchors from pending removal
@@ -1152,10 +1299,11 @@ class LibraryIdentityService {
     if (indexedTopLevelNames.size === 0) {
       if (pendingRemovals.count === 0) {
         if (
-          storedIdentity?.volumeHint?.dev
-          && storedIdentity.volumeHint.ino
-          && (storedIdentity.volumeHint.dev !== rootStats.dev.toString()
-            || storedIdentity.volumeHint.ino !== rootStats.ino.toString())
+          !allowV2OfflineReconnectHeal
+          && effectiveVolumeHint?.dev
+          && effectiveVolumeHint.ino
+          && (effectiveVolumeHint.dev !== rootStats.dev.toString()
+            || effectiveVolumeHint.ino !== rootStats.ino.toString())
         ) {
           return {
             ...baseResult,
@@ -1167,6 +1315,19 @@ class LibraryIdentityService {
           };
         }
 
+        let volumeHintRefreshed: { dev: string; ino: string } | null = null;
+        if (
+          allowV2OfflineReconnectHeal
+          && effectiveVolumeHint?.dev
+          && effectiveVolumeHint.ino
+          && (effectiveVolumeHint.dev !== rootStats.dev.toString()
+            || effectiveVolumeHint.ino !== rootStats.ino.toString())
+        ) {
+          volumeHintRefreshed = { dev: rootStats.dev.toString(), ino: rootStats.ino.toString() };
+          const perDb = this.sessionPhysicalRoots.get(database);
+          perDb?.set(currentCanonicalKey, { dev: rootStats.dev, ino: rootStats.ino });
+        }
+
         return {
           ...baseResult,
           state: 'uninitialized',
@@ -1174,6 +1335,7 @@ class LibraryIdentityService {
           reasonCode: null,
           sanitizedReason: null,
           detail: null,
+          volumeHintRefreshed,
           anchorFingerprint: createHash('sha256')
             .update(
               JSON.stringify({
@@ -1199,7 +1361,7 @@ class LibraryIdentityService {
         }
       }
       if (fallbackAnchors.size === 0) {
-        for (const [key, name] of listCatalogLocalCreatorTopLevelNames(database).entries()) {
+        for (const [key, name] of listCatalogLocalCreatorTopLevelNames(database, effectiveVolumeId).entries()) {
           fallbackAnchors.set(key, name);
         }
       }
@@ -1333,14 +1495,18 @@ class LibraryIdentityService {
       };
     }
 
-    // 8. Cross-restart persisted library.identity.v1 O(1) physical & anchor verification (<= 10 lstatSync calls).
-    if (storedIdentity) {
-      if (
-        storedIdentity.volumeHint?.dev
-        && storedIdentity.volumeHint.ino
-        && (storedIdentity.volumeHint.dev !== rootStats.dev.toString()
-          || storedIdentity.volumeHint.ino !== rootStats.ino.toString())
-      ) {
+    // 8. Cross-restart persisted physical & anchor verification (<= 10 lstatSync calls).
+    //    RFC §2.1 #4: When reconnecting from offline_preserved with a matching v2 anchor
+    //    (libraryId + volumeUuid) and passing folder anchors, allow smooth dev/ino self-heal.
+    let volumeHintRefreshed: { dev: string; ino: string } | null = null;
+    if (effectiveVolumeHint || effectiveAnchorFolders.length > 0) {
+      const rootPhysicalChanged = Boolean(
+        effectiveVolumeHint?.dev
+        && effectiveVolumeHint.ino
+        && (effectiveVolumeHint.dev !== rootStats.dev.toString()
+          || effectiveVolumeHint.ino !== rootStats.ino.toString())
+      );
+      if (rootPhysicalChanged && !allowV2OfflineReconnectHeal) {
         return {
           ...baseResult,
           state: 'identity_mismatch',
@@ -1350,8 +1516,11 @@ class LibraryIdentityService {
           detail: 'Library root physical volume or directory identity changed at the same path across restarts.'
         };
       }
+      if (rootPhysicalChanged && allowV2OfflineReconnectHeal) {
+        volumeHintRefreshed = { dev: rootStats.dev.toString(), ino: rootStats.ino.toString() };
+      }
 
-      const activePersistedAnchors = storedIdentity.anchorFolders
+      const activePersistedAnchors = effectiveAnchorFolders
         .slice(0, MAX_PERSISTED_ANCHOR_FOLDERS)
         .filter((anchor) => {
           const normalized = normalizePath(anchor.folderPath);
@@ -1395,12 +1564,16 @@ class LibraryIdentityService {
 
       // Root (dev, ino) was already verified above; on the same physical root & volume,
       // a single recreated directory (e.g. deleted and re-created via permanent deletion)
-      // is not a disk swap. Block on any volume change OR majority multi-anchor inode replacement.
+      // is not a disk swap. Block on any volume change OR majority multi-anchor inode replacement
+      // (unless smooth v2 offline->online reconnect self-heal applies with surviving anchors).
       if (
-        changedVolumeAnchors > 0
-        || (
-          changedInodeSameVolumeAnchors >= 2
-          && (matchedIdentityAnchors === 0 || changedInodeSameVolumeAnchors * 2 > presentAnchors)
+        !allowV2OfflineReconnectHeal
+        && (
+          changedVolumeAnchors > 0
+          || (
+            changedInodeSameVolumeAnchors >= 2
+            && (matchedIdentityAnchors === 0 || changedInodeSameVolumeAnchors * 2 > presentAnchors)
+          )
         )
       ) {
         return {
@@ -1438,23 +1611,27 @@ class LibraryIdentityService {
     }
     const existingPhysical = perDb.get(currentCanonicalKey);
     if (existingPhysical && (existingPhysical.dev !== rootStats.dev || existingPhysical.ino !== rootStats.ino)) {
-      return {
-        ...baseResult,
-        state: 'identity_mismatch',
-        blocking: true,
-        reasonCode: 'LIBRARY_IDENTITY_MISMATCH',
-        sanitizedReason: formatSanitizedLibraryIdentityReason('identity_mismatch'),
-        detail: 'Library root physical volume or directory identity changed at the same path during this session.'
-      };
-    }
-    if (!existingPhysical) {
+      if (allowV2OfflineReconnectHeal) {
+        perDb.set(currentCanonicalKey, { dev: rootStats.dev, ino: rootStats.ino });
+        volumeHintRefreshed = { dev: rootStats.dev.toString(), ino: rootStats.ino.toString() };
+      } else {
+        return {
+          ...baseResult,
+          state: 'identity_mismatch',
+          blocking: true,
+          reasonCode: 'LIBRARY_IDENTITY_MISMATCH',
+          sanitizedReason: formatSanitizedLibraryIdentityReason('identity_mismatch'),
+          detail: 'Library root physical volume or directory identity changed at the same path during this session.'
+        };
+      }
+    } else if (!existingPhysical) {
       perDb.set(currentCanonicalKey, { dev: rootStats.dev, ino: rootStats.ino });
     }
 
     // 10. Legacy seamless migration: initialize library.identity.v1 in DB ONLY (zero writes to GALLERY_ROOT!)
     //     when indexed library evidence exists, root matches last_successful_gallery_root (or unset), and anchors passed.
     let activeLibraryId = storedIdentity?.libraryId ?? null;
-    if (!storedIdentity && indexedTopLevelNames.size > 0 && !hasConfiguredRootChange && !rebuildRequired) {
+    if (!options.readOnlyProbe && !isSecondaryVolume && !storedIdentity && indexedTopLevelNames.size > 0 && !hasConfiguredRootChange && !rebuildRequired) {
       const migratedRecord: LibraryIdentityRecord = {
         version: 1,
         libraryId: identityFile.present && identityFile.valid ? identityFile.payload.libraryId : randomUUID(),
@@ -1486,6 +1663,7 @@ class LibraryIdentityService {
       .update(
         JSON.stringify({
           libraryId: activeLibraryId,
+          volumeUuid: options.volumeUuid ?? null,
           rootRealPath: currentCanonicalKey,
           rootDeviceId: rootStats.dev.toString(),
           rootInode: rootStats.ino.toString(),
@@ -1502,12 +1680,16 @@ class LibraryIdentityService {
       reasonCode: null,
       sanitizedReason: null,
       detail: null,
+      volumeHintRefreshed,
       anchorFingerprint
     };
   }
 }
 
 export const libraryIdentityService = new LibraryIdentityService();
+registerLibraryIndexResetHook((database) => {
+  libraryIdentityService.resetSessionBaseline(database);
+});
 
 /**
  * Explicit opt-in writer for `<GALLERY_ROOT>/.cosgallery-library-identity.json` (Q1=A).

@@ -963,11 +963,19 @@
       "http500": "An internal server error occurred. Check the technical details and request ID.",
       "http503": "The service is temporarily unavailable or protected in degraded mode. Please try again shortly.",
       "serviceShuttingDown": "The server is shutting down and draining active work. Wait until restart finishes, then retry.",
+      "volumeOffline": "The target storage volume is offline. Cached media remains readable; reconnect the drive to access originals or run writes.",
+      "volumeDisabled": "This storage volume is paused for sync and writes (frozen read-only). Cached media remains readable.",
+      "volumeIdentityBlocked": "Storage volume identity or topology validation failed. Access is blocked until the drive and path are verified.",
+      "recoveryBackupRootUnavailable": "The configured backup storage volume is offline or unavailable. Existing recovery points remain intact.",
       "storageTopologyInvalid": "Storage directory topology validation failed (for example symlink or overlapping roots). Fix the configured directories before retrying.",
       "databaseUnavailable": "The persistent SQLite database is unavailable or blocked. Verify storage access before retrying.",
       "authConfigCorrupt": "Authentication configuration is invalid or corrupted. Access is blocked until configuration is repaired.",
       "timeout": "The request timed out before the server responded. Please check server load and try again.",
       "network": "Unable to reach the server. Check whether the service is running and your network connection is available."
+    },
+    "storageBanner": {
+      "allOffline": "Cold-disk read-only mode: original drives are offline, while cached thumbnails, previews, and metadata remain browsable.",
+      "partialOffline": "Some storage volumes are offline ({names}): cached media stays readable until those drives are reconnected."
     }
   },
   "galleryStatistics": {

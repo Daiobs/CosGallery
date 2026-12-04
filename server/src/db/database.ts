@@ -10,6 +10,7 @@ import {
   openGuardedDatabase
 } from './database-open-guard.js';
 import { runStartupMigrations } from './migration.js';
+import { completeStorageVolumeBootstrap } from './storage-volume-bootstrap.js';
 import { assertNoLegacySchema } from './schema-compat.js';
 import { schemaSql } from './schema.js';
 import { applySqliteRuntimePragmas } from './sqlite-pragmas.js';
@@ -17,6 +18,7 @@ import { storageService } from '../services/storage-service.js';
 
 function initializeTransientDatabase(database: DatabaseSync): DatabaseSync {
   database.exec(schemaSql);
+  completeStorageVolumeBootstrap(database, appConfig.galleryRoot);
   return database;
 }
 
@@ -300,6 +302,11 @@ class DatabaseManager {
   private bumpGeneration(): void {
     const globalObj = globalThis as unknown as Record<symbol, number | undefined>;
     globalObj[GLOBAL_DB_GENERATION_KEY] = (globalObj[GLOBAL_DB_GENERATION_KEY] ?? 0) + 1;
+  }
+
+  getOpenConnectionOrNull(): DatabaseSync | null {
+    const globalObj = globalThis as unknown as Record<symbol, DatabaseSync | null>;
+    return globalObj[GLOBAL_DB_KEY] ?? null;
   }
 
   get connection(): DatabaseSync {

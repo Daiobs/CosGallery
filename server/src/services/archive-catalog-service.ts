@@ -7,6 +7,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 
 import { databaseManager } from '../db/database.js';
+import { resolveVolumeIdByRootPath } from '../db/storage-volume-bootstrap.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { libraryIdentityService } from './library-identity-service.js';
 import { LocalSourceReuseService } from './local-source-reuse-service.js';
@@ -1787,7 +1788,13 @@ export class ArchiveCatalogService {
   }
 
   private deactivateMissingLocalCreatorFolders(rootPath: string, activePaths: Set<string>): void {
-    const parameters: Array<string | number> = [rootPath];
+    const resolvedVolume = resolveVolumeIdByRootPath(this.database, rootPath);
+    const scopeClause = resolvedVolume.matched
+      ? 'volume_id = ?'
+      : 'volume_id = ? AND root_path = ?';
+    const parameters: Array<string | number> = resolvedVolume.matched
+      ? [resolvedVolume.volumeId]
+      : [resolvedVolume.volumeId, rootPath];
     const activeFilter = activePaths.size === 0
       ? ''
       : `AND relative_path NOT IN (${[...activePaths].map(() => '?').join(', ')})`;
@@ -1795,7 +1802,7 @@ export class ArchiveCatalogService {
     const staleFolders = this.database.prepare(
       `SELECT id
        FROM archive_catalog_local_creator_folders
-       WHERE root_path = ?
+       WHERE ${scopeClause}
          AND is_active = 1
          ${activeFilter}`
     ).all(...parameters) as Array<{ id: number }>;
@@ -1821,28 +1828,77 @@ export class ArchiveCatalogService {
     status: MatchStatus;
     method: string | null;
     scannedAt: string;
+    volumeId?: number;
   }): number {
-    this.database.prepare(
+    const resolvedVolumeId = input.volumeId ?? resolveVolumeIdByRootPath(this.database, input.rootPath).volumeId;
+    const existing = (
+      this.database.prepare(
+        `SELECT id, creator_id, root_path, absolute_path, folder_name, match_status, match_method, is_active
+         FROM archive_catalog_local_creator_folders
+         WHERE volume_id = ? AND relative_path = ? AND is_active = 1
+         LIMIT 1`
+      ).get(resolvedVolumeId, input.snapshot.relativePath) ??
+      this.database.prepare(
+        `SELECT id, creator_id, root_path, absolute_path, folder_name, match_status, match_method, is_active
+         FROM archive_catalog_local_creator_folders
+         WHERE volume_id = ? AND root_path = ? AND relative_path = ?
+         ORDER BY is_active DESC, id DESC
+         LIMIT 1`
+      ).get(resolvedVolumeId, input.rootPath, input.snapshot.relativePath)
+    ) as {
+      id: number;
+      creator_id: number | null;
+      root_path: string;
+      absolute_path: string;
+      folder_name: string;
+      match_status: string;
+      match_method: string | null;
+      is_active: number;
+    } | undefined;
+
+    if (existing) {
+      const changed =
+        existing.creator_id !== input.creatorId ||
+        existing.root_path !== input.rootPath ||
+        existing.absolute_path !== input.snapshot.absolutePath ||
+        existing.folder_name !== input.snapshot.folderName ||
+        existing.match_status !== input.status ||
+        existing.match_method !== input.method ||
+        existing.is_active !== 1;
+      if (changed) {
+        this.database.prepare(
+          `UPDATE archive_catalog_local_creator_folders
+           SET creator_id = ?,
+               root_path = ?,
+               absolute_path = ?,
+               folder_name = ?,
+               match_status = ?,
+               match_method = ?,
+               is_active = 1,
+               scanned_at = ?,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = ?`
+        ).run(
+          input.creatorId,
+          input.rootPath,
+          input.snapshot.absolutePath,
+          input.snapshot.folderName,
+          input.status,
+          input.method,
+          input.scannedAt,
+          existing.id
+        );
+      }
+      return existing.id;
+    }
+
+    const result = this.database.prepare(
       `INSERT INTO archive_catalog_local_creator_folders (
-         creator_id, root_path, relative_path, absolute_path, folder_name,
+         volume_id, creator_id, root_path, relative_path, absolute_path, folder_name,
          match_status, match_method, scanned_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(root_path, relative_path) DO UPDATE SET
-          creator_id = excluded.creator_id,
-         absolute_path = excluded.absolute_path,
-         folder_name = excluded.folder_name,
-         match_status = excluded.match_status,
-         match_method = excluded.match_method,
-          is_active = 1,
-          scanned_at = excluded.scanned_at,
-          updated_at = CURRENT_TIMESTAMP
-        WHERE archive_catalog_local_creator_folders.creator_id IS NOT excluded.creator_id
-           OR archive_catalog_local_creator_folders.absolute_path IS NOT excluded.absolute_path
-           OR archive_catalog_local_creator_folders.folder_name IS NOT excluded.folder_name
-           OR archive_catalog_local_creator_folders.match_status IS NOT excluded.match_status
-           OR archive_catalog_local_creator_folders.match_method IS NOT excluded.match_method
-           OR archive_catalog_local_creator_folders.is_active <> 1`
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
+      resolvedVolumeId,
       input.creatorId,
       input.rootPath,
       input.snapshot.relativePath,
@@ -1852,11 +1908,7 @@ export class ArchiveCatalogService {
       input.method,
       input.scannedAt
     );
-    const row = this.database.prepare(
-      `SELECT id FROM archive_catalog_local_creator_folders
-       WHERE root_path = ? AND relative_path = ?`
-    ).get(input.rootPath, input.snapshot.relativePath) as { id: number };
-    return row.id;
+    return Number(result.lastInsertRowid);
   }
 
   private upsertLocalWork(input: {

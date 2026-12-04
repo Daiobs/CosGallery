@@ -32,6 +32,7 @@ import { StorageTopologyError } from './services/storage-topology-validator.js';
 import { InsufficientDiskSpaceError } from './services/disk-space-guard.js';
 import { LibraryRelocationError } from './services/library-relocation-service.js';
 import { ScanControlError } from './services/scan-operation.js';
+import { VolumeAvailabilityError } from './services/volume-resolver.js';
 
 const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -163,8 +164,10 @@ export function createApp() {
               ? { status: error.status, code: error.code, message: error.message }
               : error instanceof ServiceShuttingDownError
                 ? { status: error.status, code: error.code, message: error.message }
-                : error instanceof DatabaseOpenGuardError
-                  ? { status: error.status, code: 'DATABASE_UNAVAILABLE', message: 'Persistent database is unavailable.' } : null));
+                : error instanceof VolumeAvailabilityError
+                  ? { status: error.status, code: error.code, message: error.message }
+                  : error instanceof DatabaseOpenGuardError
+                    ? { status: error.status, code: 'DATABASE_UNAVAILABLE', message: 'Persistent database is unavailable.' } : null));
 
   return app;
 }

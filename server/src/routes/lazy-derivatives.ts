@@ -12,13 +12,13 @@ import { scannerService } from '../services/scanner-service.js';
 import { maintenanceOperationLock } from '../services/maintenance-operation-lock.js';
 import { withDerivativeOutputRead } from '../services/derivative-output-lock.js';
 import { hasCurrentDerivative, imageDerivativeVersion, derivativeSourceVersion, SourceIndexOutdatedError, type DerivativeKind } from '../utils/derivative-version.js';
-import { resolveOriginalPath } from '../utils/media-paths.js';
 import { applyDerivativeErrorHeaders, applyNoStoreMediaHeaders, applyProtectedMediaHeaders } from '../utils/media-response.js';
 import { normalizePath, safeJoin } from '../utils/path-utils.js';
 import { sendUnexpectedError } from '../middleware/http-errors.js';
 import { imageGenerationLimit, videoGenerationLimit } from '../services/media-generation-queue.js';
 import { isStoragePersistentWritable } from '../db/database-open-guard.js';
 import { storageService } from '../services/storage-service.js';
+import { VolumeAvailabilityError, volumeResolver } from '../services/volume-resolver.js';
 
 // Singleflight is per actual output, independent of the URL used to request it.
 const inflightGenerations = new Map<string, Promise<void>>();
@@ -78,7 +78,7 @@ function queueLazyGeneration(output: string, requestedPath: string, kind: Deriva
     };
     validate();
     if (await hasCurrentDerivative(output, imageDerivativeVersion(record, kind))) return;
-    const source = resolveOriginalPath(record.relative_path);
+    const { absolutePath: source } = volumeResolver.assertOnlineLocalPathForImage(record);
     // Before AVIF inspection / codec work; the writer checks again after taking
     // the output lease and before publication. Hot reliable A never stats B.
     const sourceStat = await fs.stat(source);
@@ -125,7 +125,7 @@ function sendDerivativeFile(response: express.Response, output: string, root: st
 
 async function serveKnownDerivative(
   request: express.Request, response: express.Response, requestedPath: string,
-  kind: DerivativeKind, expectedId?: number, options?: { noStore?: boolean; validate?:()=>void }
+  kind: DerivativeKind, expectedId?: number, options?: { noStore?: boolean; redactVolumeDetails?: boolean; validate?:()=>void }
 ): Promise<void> {
   const root = kind === 'thumbnail' ? appConfig.thumbnailsDir : appConfig.previewsDir;
   const output = resolveDerivativePath(root, requestedPath);
@@ -159,6 +159,7 @@ async function serveKnownDerivative(
     if (!isStoragePersistentWritable(storageService)) {
       sendError(response, 503, 'Persistent database is unavailable; derivative generation is blocked.', 'DATABASE_UNAVAILABLE'); return;
     }
+    volumeResolver.assertOnlineLocalPathForImage(initial);
     await queueLazyGeneration(output, requestedPath, kind, initial.media_type, initial.id, version, validateScope);
     const current = findCurrentImageRecord(requestedPath, kind, initial.id);
     if (!current) throw new DerivativeRecordNotFoundError();
@@ -166,7 +167,10 @@ async function serveKnownDerivative(
   } catch (error) {
     if (response.headersSent || response.destroyed || response.writableEnded || request.aborted || isConnectionTerminationError(error)) return;
     if (error instanceof DerivativeScopeError) throw error.cause;
-    if (error instanceof DerivativeRecordNotFoundError) sendError(response, 404, 'Derivative not found.');
+    if (error instanceof VolumeAvailabilityError) {
+      applyDerivativeErrorHeaders(response);
+      response.status(error.status).json(error.toResponseBody({ redactVolumeDetails: options?.redactVolumeDetails }));
+    } else if (error instanceof DerivativeRecordNotFoundError) sendError(response, 404, 'Derivative not found.');
     else if (error instanceof Error && 'status' in error && error.status === 416) sendError(response, 416, 'Requested media range is not satisfiable.');
     else if (error instanceof SourceIndexOutdatedError) sendError(response, 409, error.message, error.code);
     else if (error instanceof DerivativeVersionChangedError) sendError(response, 409, 'Media changed during generation; refresh the gallery.', 'DERIVATIVE_VERSION_CHANGED');
@@ -175,7 +179,7 @@ async function serveKnownDerivative(
 }
 
 export async function serveDerivativeForImage(
-  response: express.Response, imageRecord: ImageRecord, kind: DerivativeKind, options?: { noStore?: boolean; validate?:()=>void }
+  response: express.Response, imageRecord: ImageRecord, kind: DerivativeKind, options?: { noStore?: boolean; redactVolumeDetails?: boolean; validate?:()=>void }
 ): Promise<void> {
   const requestedPath = kind === 'thumbnail' ? imageRecord.thumbnail_path : imageRecord.preview_path;
   await serveKnownDerivative(response.req, response, requestedPath, kind, imageRecord.id, options);

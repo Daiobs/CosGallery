@@ -57,7 +57,8 @@ import { galleryService } from '../services/gallery-service.js';
 import { ReelPlaybackError, resolveReelPlayback, resolveReelMediaPlayback, resolveGalleryMediaPlayback } from '../services/reel-playback-service.js';
 import { serveReelMedia, serveReelPreview } from './reel-media.js';
 import { SourceIndexOutdatedError } from '../utils/derivative-version.js';
-import { applyOriginalMediaHeaders } from '../utils/media-response.js';
+import { applyDerivativeErrorHeaders, applyOriginalMediaHeaders } from '../utils/media-response.js';
+import { VolumeAvailabilityError } from '../services/volume-resolver.js';
 import { requireCapability } from '../middleware/auth-protection.js';
 import { createRateLimiter } from '../middleware/rate-limit.js';
 import {
@@ -69,7 +70,7 @@ import {
 import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
 import { storageService } from '../services/storage-service.js';
 import { libraryIdentityService } from '../services/library-identity-service.js';
-import { evaluateSystemHealthSnapshot, getAdminDiagnostics } from '../services/admin-diagnostics-service.js';
+import { evaluateSystemHealthSnapshot, getAdminDiagnostics, toDiagnosticStorageVolumes } from '../services/admin-diagnostics-service.js';
 import { watcherService } from '../services/watcher-service.js';
 import { serveDerivativeForImage } from './lazy-derivatives.js';
 import { logRequestFailure, sendUnexpectedError } from '../middleware/http-errors.js';
@@ -686,7 +687,8 @@ const PUBLIC_SENSITIVE_MEDIA_KEYS = new Set([
   'exif',
   'exifJson',
   'relativePath',
-  'sourcePath'
+  'sourcePath',
+  'volume'
 ]);
 
 function redactPublicMediaMetadata(value: unknown): unknown {
@@ -730,13 +732,17 @@ router.get('/health', (_request, response) => {
     build: buildInfo,
     runtime: snapshot.runtime,
     readiness: snapshot.readiness,
+    readinessDetail: snapshot.readinessDetail,
     authState: snapshot.authState,
     storage: {
       available: snapshot.libraryAvailable,
       reason: snapshot.reason,
       usingInMemoryDatabase: snapshot.usingInMemoryDatabase,
       persistenceMode: snapshot.persistenceMode,
-      libraryIdentityState: snapshot.libraryIdentityState
+      libraryIdentityState: snapshot.libraryIdentityState,
+      mode: 'multi_volume',
+      volumeSummary: snapshot.volumeSummary,
+      backupAvailable: snapshot.backupAvailable
     },
     capabilities: {
       databaseWritable: snapshot.databaseWritable,
@@ -753,10 +759,12 @@ router.get('/ready', (_request, response) => {
     response.status(200).json({
       ok: true,
       readiness: 'ready',
+      readinessDetail: snapshot.readinessDetail,
       persistenceMode: snapshot.persistenceMode,
       libraryIdentityState: snapshot.libraryIdentityState,
       authState: snapshot.authState,
-      writable: true
+      writable: snapshot.libraryMutationsAllowed,
+      volumeSummary: snapshot.volumeSummary
     });
     return;
   }
@@ -764,10 +772,12 @@ router.get('/ready', (_request, response) => {
   response.status(503).json({
     ok: false,
     readiness: snapshot.readiness,
+    readinessDetail: snapshot.readinessDetail,
     persistenceMode: snapshot.persistenceMode,
     libraryIdentityState: snapshot.libraryIdentityState,
     authState: snapshot.authState,
     writable: false,
+    volumeSummary: snapshot.volumeSummary,
     reason: snapshot.readyReason ?? 'Service is not ready.'
   });
 });
@@ -963,7 +973,9 @@ for (const scope of ['reels', 'gallery'] as const) {
       const resolve = scope === 'gallery' ? resolveGalleryMediaPlayback : resolveReelMediaPlayback;
       response.json(await resolve(params.id, query.fallback === '1'));
     } catch (error) {
-      if (error instanceof ReelPlaybackError || error instanceof SourceIndexOutdatedError) {
+      if (error instanceof VolumeAvailabilityError) {
+        response.status(error.status).json(error.toResponseBody());
+      } else if (error instanceof ReelPlaybackError || error instanceof SourceIndexOutdatedError) {
         response.status(error instanceof ReelPlaybackError ? error.status : 409).json({ code: error.code, message: error.message });
       } else {
         sendUnexpectedError(response, error);
@@ -989,7 +1001,9 @@ router.get('/reels/:id/playback', async (request, response) => {
   try {
     response.json(await resolveReelPlayback(params.id, query.fallback === '1'));
   } catch (error) {
-    if (error instanceof ReelPlaybackError || error instanceof SourceIndexOutdatedError) {
+    if (error instanceof VolumeAvailabilityError) {
+      response.status(error.status).json(error.toResponseBody());
+    } else if (error instanceof ReelPlaybackError || error instanceof SourceIndexOutdatedError) {
       response.status(error instanceof ReelPlaybackError ? error.status : 409).json({ code: error.code, message: error.message });
     } else {
       sendUnexpectedError(response, error);
@@ -1422,7 +1436,7 @@ router.get('/share/images/:id/thumbnail', async (request, response) => {
     return;
   }
 
-  await serveDerivativeForImage(response, image, 'thumbnail', { noStore: true });
+  await serveDerivativeForImage(response, image, 'thumbnail', { noStore: true, redactVolumeDetails: true });
 });
 
 router.get('/share/images/:id/preview', async (request, response) => {
@@ -1438,7 +1452,7 @@ router.get('/share/images/:id/preview', async (request, response) => {
     return;
   }
 
-  await serveDerivativeForImage(response, image, 'preview', { noStore: true });
+  await serveDerivativeForImage(response, image, 'preview', { noStore: true, redactVolumeDetails: true });
 });
 
 router.get('/places', (_request, response) => {
@@ -2285,7 +2299,17 @@ router.delete(['/posts/:id', '/images/:id'], requireCapability('canDeleteMedia',
 router.get('/originals/:id', (request, response) => {
   const params = imageIdSchema.parse(request.params);
   const query = originalMediaQuerySchema.parse(request.query);
-  const originalMedia = galleryService.getOriginalMediaFile(params.id);
+  let originalMedia: { path: string; filename: string } | null;
+  try {
+    originalMedia = galleryService.getOriginalMediaFile(params.id);
+  } catch (error) {
+    if (error instanceof VolumeAvailabilityError) {
+      applyDerivativeErrorHeaders(response);
+      response.status(error.status).json(error.toResponseBody());
+      return;
+    }
+    throw error;
+  }
 
   if (!originalMedia) {
     response.status(404).json({ message: 'Original media not found' });
@@ -2628,6 +2652,23 @@ router.get('/admin/stats', requireCapability('canAccessSettings', 'Admin access 
 router.get('/admin/diagnostics', requireCapability('canAccessSettings', 'Admin access is required.'), async (_request, response) => {
   try {
     response.json(await getAdminDiagnostics());
+  } catch (error) {
+    sendUnexpectedError(response, error);
+  }
+});
+
+// Read-only storage volume listing (#6A staging fence: write/rebind/remove endpoints open in #6C).
+router.get('/admin/storage/volumes', requireCapability('canAccessSettings', 'Admin access is required.'), (_request, response) => {
+  try {
+    const health = evaluateSystemHealthSnapshot();
+    response.json({
+      volumes: toDiagnosticStorageVolumes(health.volumeSnapshot),
+      summary: health.volumeSummary,
+      backupStorage: {
+        available: health.backupAvailable,
+        sanitizedReason: health.volumeSnapshot?.backupStorage.sanitizedReason ?? null
+      }
+    });
   } catch (error) {
     sendUnexpectedError(response, error);
   }

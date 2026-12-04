@@ -963,11 +963,19 @@
       "http500": "Ocurrió un error interno en el servidor. Revisa los detalles técnicos y el ID de solicitud.",
       "http503": "El servicio no está disponible temporalmente o está protegido en modo degradado. Inténtalo de nuevo en breve.",
       "serviceShuttingDown": "El servidor se está cerrando y vaciando las tareas activas. Espera a que se reinicie e inténtalo de nuevo.",
+      "volumeOffline": "El volumen de almacenamiento está desconectado. El contenido en caché sigue siendo legible; vuelve a conectar el disco para acceder a los originales.",
+      "volumeDisabled": "Este volumen está pausado para sincronización y escritura (solo lectura). El contenido en caché sigue disponible.",
+      "volumeIdentityBlocked": "La verificación de identidad o topología del volumen falló. El acceso queda bloqueado hasta verificar la unidad y la ruta.",
+      "recoveryBackupRootUnavailable": "El volumen de copias de seguridad configurado no está disponible o está desconectado. Los puntos de recuperación existentes se conservan.",
       "storageTopologyInvalid": "Falló la validación de la topología de directorios (por ejemplo, enlace simbólico o rutas superpuestas). Corrige las rutas antes de reintentar.",
       "databaseUnavailable": "La base de datos SQLite persistente no está disponible o está bloqueada. Verifica el acceso al almacenamiento antes de reintentar.",
       "authConfigCorrupt": "La configuración de autenticación es inválida o está dañada. El acceso permanece bloqueado hasta repararla.",
       "timeout": "La solicitud agotó el tiempo de espera antes de recibir respuesta del servidor. Comprueba la carga del servidor e inténtalo de nuevo.",
       "network": "No se pudo conectar con el servidor. Comprueba que el servicio esté activo y que haya conexión de red."
+    },
+    "storageBanner": {
+      "allOffline": "Modo solo lectura sin discos: los discos originales están desconectados, pero las miniaturas, vistas previas y metadatos en caché siguen disponibles.",
+      "partialOffline": "Algunos volúmenes están desconectados ({names}): el contenido en caché sigue siendo legible hasta reconectar los discos."
     }
   },
   "galleryStatistics": {

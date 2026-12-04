@@ -1,4 +1,4 @@
-import type { Stats } from 'node:fs';
+import fsSync, { type Stats } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -11,9 +11,14 @@ import {
 import { appConfig } from '../config/env.js';
 import { databaseManager } from '../db/database.js';
 import { appSettingsRepository, imageRepository } from '../db/repositories.js';
+import { tableExists, tableHasColumn } from '../db/schema-compat.js';
+import {
+  listVolumeRootPathsById,
+  PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER,
+  PRIMARY_VOLUME_ID
+} from '../db/storage-volume-bootstrap.js';
 import type { ImageRecord } from '../types/models.js';
 import { getMediaTypeFromExtension, getPreviewRelativePath, getThumbnailRelativePath } from '../utils/image-utils.js';
-import { resolveOriginalPath } from '../utils/media-paths.js';
 import {
   DERIVATIVE_STORAGE_LAYOUT_VERSION,
   LEGACY_DERIVATIVE_STORAGE_LAYOUT_VERSIONS,
@@ -33,7 +38,7 @@ import {
 import { readDerivativeStampFile, type DerivativeKind } from '../utils/derivative-version.js';
 import { isNonemptyDerivative } from '../utils/derivative-cache.js';
 import {
-  getReelRemuxLocation,
+  getReelRemuxCandidateLocations,
   getReelRemuxRootDir,
   REEL_REMUX_DIRECTORY_NAME,
   type ReelVersionRecord
@@ -49,6 +54,8 @@ import { log } from './log-service.js';
 import { PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME } from './maintenance-operation-lock.js';
 import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
 import { storageService } from './storage-service.js';
+import { volumeRegistryService } from './volume-registry-service.js';
+import { volumeResolver } from './volume-resolver.js';
 
 const MIGRATION_BATCH_SIZE = 200;
 // Soft-deleted and unreferenced derivatives wait 30 days before GC.
@@ -115,12 +122,14 @@ interface StreamedImageReferenceRow {
   preview_path: string;
   is_deleted: number;
   deleted_at: string | null;
+  volume_id: number;
 }
 
 interface FreshDerivativeRow {
   id: number;
   is_deleted: number;
   deleted_at: string | null;
+  volume_id: number;
 }
 
 interface PendingRecoveryState {
@@ -145,21 +154,27 @@ interface DerivativeCleanupContext {
   cutoffIso: string;
   referenceIndex: DerivativeReferenceIndex;
   pendingRecovery: PendingRecoveryState;
+  onlineVolumeIds: number[];
+  protectedNonOnlineVolumeIds: Set<number>;
+  hasFolderVolumeColumn: boolean;
+  volumeRootsById: Map<number, string>;
   suppressDirectoryPruning: boolean;
   summary: DerivativeCleanupSummary;
   busyKeys: Set<string>;
 }
 
 interface ReelOwnerRow extends ReelVersionRecord {
+  folder_id: number;
+  volume_id: number;
   media_type: string;
   is_deleted: number;
   deleted_at: string | null;
 }
 
 interface ReelOwnerState {
+  retainAllForImage: boolean;
   retainCurrentVersion: boolean;
-  currentVersion: string | null;
-  currentOutputPath: string | null;
+  retainedOutputKeys: Set<string>;
 }
 
 interface ListedDerivativeFile {
@@ -739,12 +754,43 @@ class DerivativeMigrationService {
   async cleanupStaleDerivatives(): Promise<DerivativeCleanupSummary> {
     assertStoragePersistentWritable(storageService, 'stale derivative cleanup');
     const cutoffIso = new Date(Date.now() - STALE_DERIVATIVE_RETENTION_MS).toISOString();
-    const pendingRecovery = await this.inspectPendingRecoveryState();
-    const referenceIndex = this.buildDerivativeReferenceIndex(cutoffIso, pendingRecovery);
+    const db = databaseManager.connection;
+    const hasFolderVolumeColumn = tableHasColumn(db, 'folders', 'volume_id');
+    const volumeSnapshot = volumeRegistryService.probeSnapshot(db, {
+      fullIdentityPreflight: false,
+      readOnlyProbe: true
+    });
+    const onlineVolumeIds = volumeSnapshot.hydrated
+      ? volumeSnapshot.volumes.filter((entry) => entry.online).map((entry) => entry.volume.id)
+      : [PRIMARY_VOLUME_ID];
+    const protectedNonOnlineVolumeIds = volumeSnapshot.hydrated
+      ? new Set(volumeSnapshot.volumes.filter((entry) => !entry.online).map((entry) => entry.volume.id))
+      : new Set<number>();
+    const onlineVolumeRoots = volumeSnapshot.hydrated
+      ? volumeSnapshot.volumes
+          .filter((entry) => entry.online)
+          .map((entry) =>
+            entry.volume.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER
+              ? appConfig.galleryRoot
+              : entry.volume.root_path
+          )
+      : [appConfig.galleryRoot];
+    const volumeRootsById = listVolumeRootPathsById(db);
+    const pendingRecovery = await this.inspectPendingRecoveryState(onlineVolumeRoots);
+    const referenceIndex = this.buildDerivativeReferenceIndex(
+      cutoffIso,
+      pendingRecovery,
+      protectedNonOnlineVolumeIds,
+      hasFolderVolumeColumn
+    );
     const context: DerivativeCleanupContext = {
       cutoffIso,
       referenceIndex,
       pendingRecovery,
+      onlineVolumeIds,
+      protectedNonOnlineVolumeIds,
+      hasFolderVolumeColumn,
+      volumeRootsById,
       suppressDirectoryPruning: pendingRecovery.active,
       summary: {
         deletedFiles: 0,
@@ -758,7 +804,8 @@ class DerivativeMigrationService {
     };
     const softDeletedHandledKeys = new Set<string>();
 
-    for (const candidate of imageRepository.listSoftDeletedDerivativeCandidates(cutoffIso)) {
+    // Layer 1: Only collect soft-deleted derivative candidates belonging to currently online volumes.
+    for (const candidate of imageRepository.listSoftDeletedDerivativeCandidates(cutoffIso, onlineVolumeIds)) {
       await this.collectExpiredSoftDeletedPair(appConfig.thumbnailsDir, 'thumbnail', candidate.thumbnail_path, context, softDeletedHandledKeys);
       await this.collectExpiredSoftDeletedPair(appConfig.previewsDir, 'preview', candidate.preview_path, context, softDeletedHandledKeys);
     }
@@ -868,7 +915,8 @@ class DerivativeMigrationService {
     let missingFiles = 0;
     let repairErrors = 0;
 
-    for (const row of imageRepository.listActive()) {
+    const onlineVolumeIds = volumeResolver.getOnlineVolumeIds();
+    for (const row of imageRepository.listActiveForVolumes(onlineVolumeIds)) {
       const currentFile = normalizePath(row.relative_path);
       let fatalRepairError: string | null = null;
 
@@ -986,7 +1034,7 @@ class DerivativeMigrationService {
     const previewAbsolutePath = safeJoin(appConfig.previewsDir, targetPreviewPath);
     let sourcePath: string | null = null;
     try {
-      sourcePath = resolveOriginalPath(row.relative_path);
+      sourcePath = volumeResolver.assertOnlineLocalPathForImage(row).absolutePath;
     } catch {
       sourcePath = null;
     }
@@ -1266,7 +1314,44 @@ class DerivativeMigrationService {
     return [...new Set(paths.filter(Boolean).map((value) => normalizePath(value)))];
   }
 
-  private async inspectPendingRecoveryState(): Promise<PendingRecoveryState> {
+  private isVolumeCurrentlyProtectedNonOnline(
+    volumeId: number,
+    context: DerivativeCleanupContext
+  ): boolean {
+    if (context.protectedNonOnlineVolumeIds.has(volumeId)) {
+      return true;
+    }
+    const db = databaseManager.connection;
+    let effectiveRoot = context.volumeRootsById.get(volumeId) ?? appConfig.galleryRoot;
+    if (tableExists(db, 'storage_volumes')) {
+      const vol = db
+        .prepare('SELECT is_enabled, root_path FROM storage_volumes WHERE id = ?')
+        .get(volumeId) as { is_enabled: number; root_path: string } | undefined;
+      if (vol) {
+        if (vol.is_enabled === 0) {
+          context.protectedNonOnlineVolumeIds.add(volumeId);
+          return true;
+        }
+        if (vol.root_path && vol.root_path !== PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER) {
+          effectiveRoot = vol.root_path;
+        }
+      }
+    }
+    // Live reachability re-check inside lock: catches mid-GC disk disconnect immediately.
+    try {
+      const stat = fsSync.lstatSync(effectiveRoot);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        context.protectedNonOnlineVolumeIds.add(volumeId);
+        return true;
+      }
+    } catch {
+      context.protectedNonOnlineVolumeIds.add(volumeId);
+      return true;
+    }
+    return false;
+  }
+
+  private async inspectPendingRecoveryState(onlineVolumeRoots: string[]): Promise<PendingRecoveryState> {
     const protectedThumbnails = new Set<string>();
     const protectedPreviews = new Set<string>();
     let active = false;
@@ -1283,10 +1368,11 @@ class DerivativeMigrationService {
       }
     };
 
+    // Layer 5A: protect all active/pending 2PC deletion operations regardless of volume online state.
     const pendingOps = databaseManager.connection.prepare(
       `SELECT operation_id, state, payload_json
        FROM removal_operations
-       WHERE state IN ('executing', 'recovery_pending')`
+       WHERE state IN ('executing', 'committed', 'cleanup_pending', 'recovery_pending')`
     ).all() as Array<{ operation_id: string; state: string; payload_json?: string }>;
 
     if (pendingOps.length > 0) {
@@ -1310,61 +1396,94 @@ class DerivativeMigrationService {
       }
     }
 
-    const journalsDir = path.join(
-      appConfig.galleryRoot,
-      PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME,
-      'journals'
-    );
-
-    if (await hasSymlinkSegmentWithinRoot(appConfig.galleryRoot, journalsDir)) {
-      return { active: true, protectedThumbnails, protectedPreviews };
-    }
-
-    const journalsDirStat = await lstatEntryIfPresent(journalsDir);
-    if (journalsDirStat === null) {
-      return { active, protectedThumbnails, protectedPreviews };
-    }
-    if (journalsDirStat.isSymbolicLink() || !journalsDirStat.isDirectory()) {
-      return { active: true, protectedThumbnails, protectedPreviews };
-    }
-
-    const entries = await fs.readdir(journalsDir, { withFileTypes: true }).catch((error: unknown) => {
-      const filesystemError = error as NodeJS.ErrnoException;
-      if (filesystemError.code === 'ENOENT') {
-        return [];
-      }
-
-      throw error;
-    });
-
-    for (const entry of entries) {
-      if (!entry.name.toLowerCase().endsWith('.json')) {
-        continue;
-      }
-
-      active = true;
-      if (entry.isSymbolicLink()) {
-        continue;
-      }
-
-      const journalPath = path.join(journalsDir, entry.name);
-      const journalStat = await lstatEntryIfPresent(journalPath);
-      if (journalStat === null || journalStat.isSymbolicLink() || !journalStat.isFile()) {
-        continue;
-      }
-
-      try {
-        const parsed = JSON.parse(await fs.readFile(journalPath, 'utf8')) as {
-          entries?: Array<{ root?: unknown; originalRelativePath?: unknown }>;
-        };
-        if (Array.isArray(parsed?.entries)) {
-          for (const item of parsed.entries) {
-            rememberProtectedEntry(item?.root, item?.originalRelativePath);
-          }
-        }
-      } catch {
-        // Corrupt or unreadable journal: conservatively treat recovery as active.
+    // Layer 5B: protect persistent cache quarantine directories under THUMBNAILS_DIR / PREVIEWS_DIR.
+    for (const cacheRoot of [appConfig.thumbnailsDir, appConfig.previewsDir]) {
+      const quarantineFilesDir = path.join(cacheRoot, PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME, 'files');
+      if (await hasSymlinkSegmentWithinRoot(cacheRoot, quarantineFilesDir)) {
         active = true;
+        continue;
+      }
+      const qStat = await lstatEntryIfPresent(quarantineFilesDir);
+      if (qStat === null) {
+        continue;
+      }
+      if (qStat.isSymbolicLink() || !qStat.isDirectory()) {
+        active = true;
+        continue;
+      }
+      const qEntries = await fs.readdir(quarantineFilesDir, { withFileTypes: true }).catch(() => []);
+      if (qEntries.length > 0) {
+        active = true;
+      }
+    }
+
+    // Layer 5C: scan 2PC journals across ALL currently online volume roots (never blocking on offline volumes).
+    const seenRoots = new Set<string>();
+    for (const volumeRoot of onlineVolumeRoots) {
+      const rootKey = normalizeFsKey(volumeRoot);
+      if (seenRoots.has(rootKey)) {
+        continue;
+      }
+      seenRoots.add(rootKey);
+
+      const journalsDir = path.join(
+        volumeRoot,
+        PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME,
+        'journals'
+      );
+
+      if (await hasSymlinkSegmentWithinRoot(volumeRoot, journalsDir)) {
+        active = true;
+        continue;
+      }
+
+      const journalsDirStat = await lstatEntryIfPresent(journalsDir);
+      if (journalsDirStat === null) {
+        continue;
+      }
+      if (journalsDirStat.isSymbolicLink() || !journalsDirStat.isDirectory()) {
+        active = true;
+        continue;
+      }
+
+      const entries = await fs.readdir(journalsDir, { withFileTypes: true }).catch((error: unknown) => {
+        const filesystemError = error as NodeJS.ErrnoException;
+        if (filesystemError.code === 'ENOENT') {
+          return [];
+        }
+
+        throw error;
+      });
+
+      for (const entry of entries) {
+        if (!entry.name.toLowerCase().endsWith('.json')) {
+          continue;
+        }
+
+        active = true;
+        if (entry.isSymbolicLink()) {
+          continue;
+        }
+
+        const journalPath = path.join(journalsDir, entry.name);
+        const journalStat = await lstatEntryIfPresent(journalPath);
+        if (journalStat === null || journalStat.isSymbolicLink() || !journalStat.isFile()) {
+          continue;
+        }
+
+        try {
+          const parsed = JSON.parse(await fs.readFile(journalPath, 'utf8')) as {
+            entries?: Array<{ root?: unknown; originalRelativePath?: unknown }>;
+          };
+          if (Array.isArray(parsed?.entries)) {
+            for (const item of parsed.entries) {
+              rememberProtectedEntry(item?.root, item?.originalRelativePath);
+            }
+          }
+        } catch {
+          // Corrupt or unreadable journal: conservatively treat recovery as active.
+          active = true;
+        }
       }
     }
 
@@ -1411,7 +1530,9 @@ class DerivativeMigrationService {
 
   private buildDerivativeReferenceIndex(
     cutoffIso: string,
-    pendingRecovery: PendingRecoveryState
+    pendingRecovery: PendingRecoveryState,
+    protectedNonOnlineVolumeIds: Set<number>,
+    hasFolderVolumeColumn: boolean
   ): DerivativeReferenceIndex {
     const trashedImageIds = this.loadActiveTrashedImageIds();
     const retainedThumbnails = new Set<string>(pendingRecovery.protectedThumbnails);
@@ -1440,11 +1561,18 @@ class DerivativeMigrationService {
       }
     };
 
+    // Layer 2: force retained = true for every derivative row owned by any non-online volume.
     const stmt = databaseManager.connection.prepare(
-      'SELECT id, thumbnail_path, preview_path, is_deleted, deleted_at FROM images'
+      hasFolderVolumeColumn
+        ? `SELECT i.id, i.thumbnail_path, i.preview_path, i.is_deleted, i.deleted_at, f.volume_id
+           FROM images i
+           JOIN folders f ON f.id = i.folder_id`
+        : `SELECT id, thumbnail_path, preview_path, is_deleted, deleted_at, ${PRIMARY_VOLUME_ID} AS volume_id
+           FROM images`
     );
     for (const row of stmt.iterate() as Iterable<StreamedImageReferenceRow>) {
       const retained =
+        protectedNonOnlineVolumeIds.has(row.volume_id) ||
         row.is_deleted === 0 ||
         trashedImageIds.has(row.id) ||
         !row.deleted_at ||
@@ -1524,17 +1652,35 @@ class DerivativeMigrationService {
     let rows: FreshDerivativeRow[];
     if (extraIds.length === 0) {
       rows = databaseManager.connection.prepare(
-        `SELECT id, is_deleted, deleted_at FROM images WHERE ${column} IN (${pathPlaceholders})`
+        context.hasFolderVolumeColumn
+          ? `SELECT images.id, images.is_deleted, images.deleted_at, folders.volume_id
+             FROM images
+             JOIN folders ON folders.id = images.folder_id
+             WHERE ${column} IN (${pathPlaceholders})`
+          : `SELECT id, is_deleted, deleted_at, ${PRIMARY_VOLUME_ID} AS volume_id
+             FROM images
+             WHERE ${column} IN (${pathPlaceholders})`
       ).all(...candidates) as unknown as FreshDerivativeRow[];
     } else {
       const idPlaceholders = extraIds.map(() => '?').join(', ');
       const rawRows = databaseManager.connection.prepare(
-        `SELECT id, ${column} AS derivative_path, is_deleted, deleted_at FROM images WHERE ${column} IN (${pathPlaceholders}) OR id IN (${idPlaceholders})`
+        context.hasFolderVolumeColumn
+          ? `SELECT images.id, images.${column} AS derivative_path, images.is_deleted, images.deleted_at, folders.volume_id
+             FROM images
+             JOIN folders ON folders.id = images.folder_id
+             WHERE ${column} IN (${pathPlaceholders}) OR images.id IN (${idPlaceholders})`
+          : `SELECT id, ${column} AS derivative_path, is_deleted, deleted_at, ${PRIMARY_VOLUME_ID} AS volume_id
+             FROM images
+             WHERE ${column} IN (${pathPlaceholders}) OR id IN (${idPlaceholders})`
       ).all(...candidates, ...extraIds) as unknown as Array<FreshDerivativeRow & { derivative_path: string }>;
       rows = rawRows.filter((row) => normalizeReferenceKey(row.derivative_path) === normalizedKey);
     }
 
+    // Layer 3: live in-lock non-online volume re-check protects against mid-GC disk disconnects.
     for (const row of rows) {
+      if (this.isVolumeCurrentlyProtectedNonOnline(row.volume_id, context)) {
+        return true;
+      }
       if (row.is_deleted === 0 || !row.deleted_at || row.deleted_at > context.cutoffIso) {
         return true;
       }
@@ -1775,29 +1921,45 @@ class DerivativeMigrationService {
     });
   }
 
-  private inspectReelOwnerState(imageId: number, cutoffIso: string): ReelOwnerState {
+  private inspectReelOwnerState(imageId: number, context: DerivativeCleanupContext): ReelOwnerState {
     const row = databaseManager.connection.prepare(
-      `SELECT id, relative_path, checksum_or_fingerprint, file_size, mtime_ms, media_type, is_deleted, deleted_at
-       FROM images
-       WHERE id = ?`
+      context.hasFolderVolumeColumn
+        ? `SELECT i.id, i.folder_id, i.relative_path, i.checksum_or_fingerprint, i.file_size, i.mtime_ms,
+                  i.media_type, i.is_deleted, i.deleted_at, f.volume_id
+           FROM images i
+           JOIN folders f ON f.id = i.folder_id
+           WHERE i.id = ?`
+        : `SELECT id, folder_id, relative_path, checksum_or_fingerprint, file_size, mtime_ms,
+                  media_type, is_deleted, deleted_at, ${PRIMARY_VOLUME_ID} AS volume_id
+           FROM images
+           WHERE id = ?`
     ).get(imageId) as ReelOwnerRow | undefined;
 
     if (!row || row.media_type !== 'video') {
-      return { retainCurrentVersion: false, currentVersion: null, currentOutputPath: null };
+      return { retainAllForImage: false, retainCurrentVersion: false, retainedOutputKeys: new Set() };
+    }
+
+    // Layer 4: 100% exempt all .reel-remux files owned by any non-online volume.
+    if (this.isVolumeCurrentlyProtectedNonOnline(row.volume_id, context)) {
+      return { retainAllForImage: true, retainCurrentVersion: true, retainedOutputKeys: new Set() };
     }
 
     const retainCurrentVersion =
       row.is_deleted === 0 ||
       !row.deleted_at ||
-      row.deleted_at > cutoffIso ||
+      row.deleted_at > context.cutoffIso ||
       this.isImageRetainedByActiveTrash(row.id);
 
     if (!retainCurrentVersion) {
-      return { retainCurrentVersion: false, currentVersion: null, currentOutputPath: null };
+      return { retainAllForImage: false, retainCurrentVersion: false, retainedOutputKeys: new Set() };
     }
 
-    const location = getReelRemuxLocation(row);
-    return { retainCurrentVersion: true, currentVersion: location.version, currentOutputPath: location.output };
+    // Dual-key retention (#4=B): retain BOTH primary (libraryId) and DB legacy_gallery_root outputs.
+    const retainedOutputKeys = new Set<string>();
+    for (const candidate of getReelRemuxCandidateLocations(row)) {
+      retainedOutputKeys.add(normalizeFsKey(candidate.output));
+    }
+    return { retainAllForImage: false, retainCurrentVersion: true, retainedOutputKeys };
   }
 
   private async cleanupStaleReelRemuxes(context: DerivativeCleanupContext): Promise<void> {
@@ -1837,6 +1999,10 @@ class DerivativeMigrationService {
       file: { absolutePath: string; name: string; mtimeMs: number },
       owner: { imageId: number; initialOwner: ReelOwnerState } | null
     ): Promise<void> => {
+      if (owner?.initialOwner.retainAllForImage) {
+        return;
+      }
+
       if (context.busyKeys.has(normalizeFsKey(file.absolutePath))) {
         return;
       }
@@ -1858,8 +2024,7 @@ class DerivativeMigrationService {
       if (owner !== null) {
         const isInitialCurrent =
           owner.initialOwner.retainCurrentVersion &&
-          owner.initialOwner.currentOutputPath !== null &&
-          pairKey === normalizeFsKey(owner.initialOwner.currentOutputPath);
+          owner.initialOwner.retainedOutputKeys.has(pairKey);
         if (isInitialCurrent) {
           return;
         }
@@ -1883,11 +2048,13 @@ class DerivativeMigrationService {
           if (owner === null) {
             return { retained: false, retentionMs: STALE_DERIVATIVE_RETENTION_MS };
           }
-          const freshOwner = this.inspectReelOwnerState(owner.imageId, context.cutoffIso);
+          const freshOwner = this.inspectReelOwnerState(owner.imageId, context);
+          if (freshOwner.retainAllForImage) {
+            return { retained: true, retentionMs: STALE_DERIVATIVE_RETENTION_MS };
+          }
           const isFreshCurrent =
             freshOwner.retainCurrentVersion &&
-            freshOwner.currentOutputPath !== null &&
-            pairKey === normalizeFsKey(freshOwner.currentOutputPath);
+            freshOwner.retainedOutputKeys.has(pairKey);
           if (isFreshCurrent) {
             return { retained: true, retentionMs: STALE_DERIVATIVE_RETENTION_MS };
           }
@@ -1927,7 +2094,11 @@ class DerivativeMigrationService {
       const filesInDir = await listDerivativeFiles(entryPath, '', false);
       const parsedImageId = /^[1-9]\d*$/.test(entry.name) ? Number(entry.name) : Number.NaN;
       const imageId = Number.isSafeInteger(parsedImageId) && parsedImageId > 0 ? parsedImageId : null;
-      const owner = imageId !== null ? { imageId, initialOwner: this.inspectReelOwnerState(imageId, context.cutoffIso) } : null;
+      const owner = imageId !== null ? { imageId, initialOwner: this.inspectReelOwnerState(imageId, context) } : null;
+
+      if (owner?.initialOwner.retainAllForImage) {
+        continue;
+      }
 
       for (const file of filesInDir) {
         await collectReelEntry(file, owner);

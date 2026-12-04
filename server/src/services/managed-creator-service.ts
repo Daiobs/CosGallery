@@ -5,6 +5,7 @@ import { z } from 'zod';
 
 import { appConfig } from '../config/env.js';
 import { databaseManager } from '../db/database.js';
+import { listVolumeRootPathsById, PRIMARY_VOLUME_ID } from '../db/storage-volume-bootstrap.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { normalizeCreatorIdentity } from '../utils/creator-identity.js';
 import { ArchiveCatalogQueryService } from './archive-catalog-query-service.js';
@@ -397,16 +398,20 @@ export class ManagedCreatorService {
           match_status='matched', match_method='manual', updated_at=? WHERE id=?`)
           .run(creatorId, folderId, new Date().toISOString(), existing.id);
       } else {
-        const style = /^[a-z]:[\\/]|^(?:\\\\|\/\/)/iu.test(this.galleryRoot) ? path.win32 : path.posix;
-        const root = style.resolve(this.galleryRoot);
+        const folderMeta = this.database.prepare('SELECT volume_id FROM folders WHERE id=?').get(folderId) as { volume_id?: number } | undefined;
+        const volumeId = folderMeta?.volume_id ?? PRIMARY_VOLUME_ID;
+        const volumeRoots = listVolumeRootPathsById(this.database);
+        const effectiveRoot = volumeRoots.get(volumeId) ?? this.galleryRoot;
+        const style = /^[a-z]:[\\/]|^(?:\\\\|\/\/)/iu.test(effectiveRoot) ? path.win32 : path.posix;
+        const root = style.resolve(effectiveRoot);
         const relative = style.relative(root, style.resolve(root, folder.folderPath));
         if (!relative || relative.startsWith('..') || style.isAbsolute(relative)) {
           throw new ManagedCreatorError(409, 'LOCAL_FOLDER_PATH_INVALID', '目录必须位于正式图库根目录内');
         }
         const timestamp = new Date().toISOString();
         this.database.prepare(`INSERT INTO archive_catalog_local_creator_folders
-          (creator_id,root_path,relative_path,absolute_path,folder_name,match_status,match_method,is_active,scanned_at,created_at,updated_at,gallery_folder_id)
-          VALUES (?,?,?,?,?,'matched','manual',1,?,?,?,?)`).run(creatorId, root, relative, style.resolve(root, folder.folderPath), folder.name,
+          (volume_id,creator_id,root_path,relative_path,absolute_path,folder_name,match_status,match_method,is_active,scanned_at,created_at,updated_at,gallery_folder_id)
+          VALUES (?,?,?,?,?,?,'matched','manual',1,?,?,?,?)`).run(volumeId, creatorId, root, relative, style.resolve(root, folder.folderPath), folder.name,
           timestamp, timestamp, timestamp, folderId);
       }
       return this.requireCreator(creatorId);

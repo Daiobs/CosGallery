@@ -26,6 +26,7 @@ export type StorageTopologyIssueSeverity = 'error';
 
 export type StorageTopologyIssueCode =
   | 'STORAGE_TOPOLOGY_NON_ABSOLUTE_PATH'
+  | 'STORAGE_TOPOLOGY_DISK_ROOT_FORBIDDEN'
   | 'STORAGE_TOPOLOGY_ROOT_SYMLINK'
   | 'STORAGE_TOPOLOGY_ANCESTOR_SYMLINK'
   | 'STORAGE_TOPOLOGY_CHILD_SYMLINK_OVERLAP'
@@ -39,11 +40,46 @@ export interface StorageTopologyIssue {
   severity: StorageTopologyIssueSeverity;
   roles: StorageTopologyRole[];
   sanitizedMessage: string;
+  volumeIds?: number[];
 }
 
 export interface StorageTopologyValidationResult {
   ok: boolean;
   issues: StorageTopologyIssue[];
+}
+
+export interface StorageTopologyVolumeInput {
+  volumeId: number;
+  slug: string;
+  label: string;
+  rootPath: string;
+  isEnabled: boolean;
+  waitingRootPath?: string | null;
+  processingRootPath?: string | null;
+}
+
+export interface StorageTopologySnapshotV2 {
+  volumes: StorageTopologyVolumeInput[];
+  dataRoot?: string | null;
+  dbDir?: string | null;
+  dbPath?: string | null;
+  thumbnailsDir?: string | null;
+  previewsDir?: string | null;
+  privateDir?: string | null;
+  catalogDir?: string | null;
+  scanErrorReportDir?: string | null;
+  retainedOriginalsDir?: string | readonly string[] | null;
+  quarantineDir?: string | readonly string[] | null;
+  backupRoot?: string | null;
+  globalInboxRoot?: string | null;
+  globalProcessingRoot?: string | null;
+  globalWaitingRoot?: string | null;
+  downloadTaskRoots?: readonly string[] | null;
+}
+
+export interface StorageTopologyValidationResultV2 extends StorageTopologyValidationResult {
+  globalTopologyBlocked: boolean;
+  blockedVolumeIds: number[];
 }
 
 export interface StorageTopologySnapshot {
@@ -111,6 +147,21 @@ interface NormalizedTopologyEntry {
   canonicalPath: string;
   exists: boolean;
   targetStat: fs.Stats | null;
+  volumeId?: number;
+}
+
+function isFilesystemDiskRoot(resolvedPath: string): boolean {
+  const normalized = path.normalize(stripWindowsDevicePrefix(resolvedPath));
+  const parsed = path.parse(normalized);
+  if (!parsed.root) {
+    return false;
+  }
+  const strippedNormalized = normalized.replace(/[\\/]+$/, '');
+  const strippedRoot = parsed.root.replace(/[\\/]+$/, '');
+  if (process.platform === 'win32') {
+    return strippedNormalized.toLocaleLowerCase() === strippedRoot.toLocaleLowerCase();
+  }
+  return normalized === parsed.root;
 }
 
 function stripWindowsDevicePrefix(value: string): string {
@@ -284,12 +335,20 @@ function addUniqueIssue(
   seenKeys: Set<string>,
   issue: StorageTopologyIssue
 ): void {
-  const key = `${issue.code}|${issue.roles.join(',')}|${issue.sanitizedMessage}`;
+  const volumeKey = issue.volumeIds && issue.volumeIds.length > 0 ? [...issue.volumeIds].sort((a, b) => a - b).join(',') : '';
+  const key = `${issue.code}|${issue.roles.join(',')}|${volumeKey}|${issue.sanitizedMessage}`;
   if (seenKeys.has(key)) {
     return;
   }
   seenKeys.add(key);
   issues.push(issue);
+}
+
+function collectVolumeIds(...entries: Array<NormalizedTopologyEntry | undefined>): number[] | undefined {
+  const ids = [...new Set(entries.map((entry) => entry?.volumeId).filter((id): id is number => id !== undefined))].sort(
+    (a, b) => a - b
+  );
+  return ids.length > 0 ? ids : undefined;
 }
 
 function isOsTempPrefixAncestor(ancestorPath: string, configuredPath: string): boolean {
@@ -510,6 +569,9 @@ function validateEntryPair(
     return;
   }
 
+  const volumeIds = collectVolumeIds(left, right);
+  const withVolumes = volumeIds ? { volumeIds } : {};
+
   // Case 1: dataRoot container relationships.
   if (left.role === 'dataRoot' || right.role === 'dataRoot') {
     const container = left.role === 'dataRoot' ? left : right;
@@ -520,7 +582,8 @@ function validateEntryPair(
         code: 'STORAGE_TOPOLOGY_EQUAL_ROOTS',
         severity: 'error',
         roles: [other.role, container.role],
-        sanitizedMessage: `${other.role} must not equal ${container.role}.`
+        sanitizedMessage: `${other.role} must not equal ${container.role}.`,
+        ...withVolumes
       });
       return;
     }
@@ -530,7 +593,8 @@ function validateEntryPair(
         code: 'STORAGE_TOPOLOGY_FORBIDDEN_CONTAINMENT',
         severity: 'error',
         roles: [other.role, container.role],
-        sanitizedMessage: `${other.role} must not contain ${container.role}.`
+        sanitizedMessage: `${other.role} must not contain ${container.role}.`,
+        ...withVolumes
       });
     }
     // dataRoot strictly containing a sibling operational subdir is allowed (standard layout).
@@ -543,7 +607,8 @@ function validateEntryPair(
       code: 'STORAGE_TOPOLOGY_EQUAL_ROOTS',
       severity: 'error',
       roles: [left.role, right.role],
-      sanitizedMessage: `${left.role} and ${right.role} must not point to the same directory.`
+      sanitizedMessage: `${left.role} and ${right.role} must not point to the same directory.`,
+      ...withVolumes
     });
     return;
   }
@@ -562,7 +627,8 @@ function validateEntryPair(
         code: 'STORAGE_TOPOLOGY_QUARANTINE_MISPLACED',
         severity: 'error',
         roles: [parent.role, child.role],
-        sanitizedMessage: `quarantineDir inside ${parent.role} must be the reserved delete-quarantine subdirectory.`
+        sanitizedMessage: `quarantineDir inside ${parent.role} must be the reserved delete-quarantine subdirectory.`,
+        ...withVolumes
       });
       return;
     }
@@ -570,7 +636,8 @@ function validateEntryPair(
       code: 'STORAGE_TOPOLOGY_FORBIDDEN_CONTAINMENT',
       severity: 'error',
       roles: [parent.role, child.role],
-      sanitizedMessage: `${parent.role} must not contain ${child.role}.`
+      sanitizedMessage: `${parent.role} must not contain ${child.role}.`,
+      ...withVolumes
     });
     return;
   }
@@ -585,7 +652,8 @@ function validateEntryPair(
         code: 'STORAGE_TOPOLOGY_RETAINED_ORIGINALS_MISPLACED',
         severity: 'error',
         roles: [parent.role, child.role],
-        sanitizedMessage: `retainedOriginalsDir inside ${parent.role} must use the reserved retained-originals directory name.`
+        sanitizedMessage: `retainedOriginalsDir inside ${parent.role} must use the reserved retained-originals directory name.`,
+        ...withVolumes
       });
       return;
     }
@@ -593,7 +661,8 @@ function validateEntryPair(
       code: 'STORAGE_TOPOLOGY_FORBIDDEN_CONTAINMENT',
       severity: 'error',
       roles: [parent.role, child.role],
-      sanitizedMessage: `${parent.role} must not contain ${child.role}.`
+      sanitizedMessage: `${parent.role} must not contain ${child.role}.`,
+      ...withVolumes
     });
     return;
   }
@@ -604,7 +673,8 @@ function validateEntryPair(
       code: 'STORAGE_TOPOLOGY_FORBIDDEN_CONTAINMENT',
       severity: 'error',
       roles: [parent.role, child.role],
-      sanitizedMessage: `${parent.role} must not contain ${child.role}.`
+      sanitizedMessage: `${parent.role} must not contain ${child.role}.`,
+      ...withVolumes
     });
   }
 }
@@ -645,62 +715,112 @@ export interface ValidateStorageTopologyOptions {
   inspectDerivativeChildren?: boolean;
 }
 
-/**
- * Pure read-only global storage topology validator.
- * Performs ZERO filesystem writes or mkdirSync calls (Q1=A).
- */
-export function validateStorageTopology(
-  snapshot: StorageTopologySnapshot,
+function runTopologyValidationOnEntries(
+  rawEntries: Array<{ role: StorageTopologyRole; rawPath: string; volumeId?: number }>,
   options: ValidateStorageTopologyOptions = {}
 ): StorageTopologyValidationResult {
   const inspectDerivativeChildren = options.inspectDerivativeChildren ?? true;
   const issues: StorageTopologyIssue[] = [];
   const seenKeys = new Set<string>();
-  const rawEntries = collectRawEntries(snapshot);
   const normalizedEntries: NormalizedTopologyEntry[] = [];
   const ancestorCache = new Map<string, AncestorProbeCacheEntry>();
 
-  for (const { role, rawPath } of rawEntries) {
+  for (const { role, rawPath, volumeId } of rawEntries) {
+    const withVolume = volumeId !== undefined ? { volumeIds: [volumeId] } : {};
     if (!path.isAbsolute(rawPath)) {
       addUniqueIssue(issues, seenKeys, {
         code: 'STORAGE_TOPOLOGY_NON_ABSOLUTE_PATH',
         severity: 'error',
         roles: [role],
-        sanitizedMessage: `${role} must be an absolute path.`
+        sanitizedMessage: `${role} must be an absolute path.`,
+        ...withVolume
       });
       continue;
     }
 
     const resolvedPath = path.normalize(path.resolve(rawPath));
+    if (PEER_OPERATIONAL_ROLES.has(role) && isFilesystemDiskRoot(resolvedPath)) {
+      addUniqueIssue(issues, seenKeys, {
+        code: 'STORAGE_TOPOLOGY_DISK_ROOT_FORBIDDEN',
+        severity: 'error',
+        roles: [role],
+        sanitizedMessage: `${role} must not point directly to a filesystem disk root.`,
+        ...withVolume
+      });
+      continue;
+    }
+
     const { canonicalPath, exists, targetStat } = canonicalizeNearestExistingReadOnly(resolvedPath);
+    if (PEER_OPERATIONAL_ROLES.has(role) && isFilesystemDiskRoot(canonicalPath)) {
+      addUniqueIssue(issues, seenKeys, {
+        code: 'STORAGE_TOPOLOGY_DISK_ROOT_FORBIDDEN',
+        severity: 'error',
+        roles: [role],
+        sanitizedMessage: `${role} must not resolve to a filesystem disk root.`,
+        ...withVolume
+      });
+      continue;
+    }
+
     normalizedEntries.push({
       role,
       resolvedPath,
       canonicalPath,
       exists,
-      targetStat
+      targetStat,
+      ...(volumeId !== undefined ? { volumeId } : {})
     });
   }
 
   // 1. Leaf and ancestor symlink / NTFS junction checks.
   for (const entry of normalizedEntries) {
+    const withVolume = entry.volumeId !== undefined ? { volumeIds: [entry.volumeId] } : {};
     if (entry.exists && entry.targetStat?.isSymbolicLink()) {
       addUniqueIssue(issues, seenKeys, {
         code: 'STORAGE_TOPOLOGY_ROOT_SYMLINK',
         severity: 'error',
         roles: [entry.role],
-        sanitizedMessage: `${entry.role} must not be a symlink or NTFS junction.`
+        sanitizedMessage: `${entry.role} must not be a symlink or NTFS junction.`,
+        ...withVolume
       });
     }
 
+    const beforeAncestorLen = issues.length;
     checkAncestorSymlinks(entry, normalizedEntries, issues, seenKeys, ancestorCache);
+    if (entry.volumeId !== undefined) {
+      for (let i = beforeAncestorLen; i < issues.length; i += 1) {
+        if (!issues[i]!.volumeIds) {
+          issues[i]!.volumeIds = [entry.volumeId];
+        }
+      }
+    }
 
     if (inspectDerivativeChildren && DERIVATIVE_CACHE_ROLES.has(entry.role)) {
+      const beforeChildLen = issues.length;
       checkDerivativeDirectChildSymlinks(entry, normalizedEntries, issues, seenKeys);
+      for (let i = beforeChildLen; i < issues.length; i += 1) {
+        const issue = issues[i]!;
+        if (issue.roles.includes('galleryRoot') && !issue.volumeIds) {
+          const matchedVolIds = normalizedEntries
+            .filter((item) => item.role === 'galleryRoot' && item.volumeId !== undefined)
+            .map((item) => item.volumeId!);
+          if (matchedVolIds.length > 0) {
+            issue.volumeIds = matchedVolIds;
+          }
+        }
+      }
     }
 
     if (QUARANTINE_OWNER_ROLES.has(entry.role)) {
+      const beforeQuarantineLen = issues.length;
       checkImplicitQuarantineSymlinks(entry, issues, seenKeys);
+      if (entry.volumeId !== undefined) {
+        for (let i = beforeQuarantineLen; i < issues.length; i += 1) {
+          if (!issues[i]!.volumeIds) {
+            issues[i]!.volumeIds = [entry.volumeId];
+          }
+        }
+      }
     }
   }
 
@@ -715,6 +835,124 @@ export function validateStorageTopology(
     ok: issues.length === 0,
     issues
   };
+}
+
+/**
+ * Pure read-only global storage topology validator.
+ * Performs ZERO filesystem writes or mkdirSync calls (Q1=A).
+ */
+export function validateStorageTopology(
+  snapshot: StorageTopologySnapshot,
+  options: ValidateStorageTopologyOptions = {}
+): StorageTopologyValidationResult {
+  const rawEntries = collectRawEntries(snapshot);
+  return runTopologyValidationOnEntries(rawEntries, options);
+}
+
+const CORE_SYSTEM_ROLES = new Set<StorageTopologyRole>([
+  'dataRoot',
+  'dbDir',
+  'privateDir',
+  'thumbnailsDir',
+  'previewsDir',
+  'catalogDir',
+  'scanErrorReportDir'
+]);
+
+/**
+ * Multi-volume read-only storage topology validator (RFC §3.1).
+ * Evaluates all 1..N storage volumes (online via realpathSync.native, offline via platform lexical paths),
+ * per-volume waiting/processing roots, and core system directories with per-volume fault isolation.
+ */
+export function validateStorageTopologyV2(
+  snapshot: StorageTopologySnapshotV2,
+  options: ValidateStorageTopologyOptions = {}
+): StorageTopologyValidationResultV2 {
+  const effectiveDbDir =
+    snapshot.dbDir ??
+    (typeof snapshot.dbPath === 'string' && snapshot.dbPath.trim().length > 0 && snapshot.dbPath !== ':memory:'
+      ? path.dirname(snapshot.dbPath)
+      : null);
+
+  const rawEntries: Array<{ role: StorageTopologyRole; rawPath: string; volumeId?: number }> = collectRawEntries({
+    dataRoot: snapshot.dataRoot,
+    dbDir: effectiveDbDir,
+    privateDir: snapshot.privateDir,
+    thumbnailsDir: snapshot.thumbnailsDir,
+    previewsDir: snapshot.previewsDir,
+    quarantineDir: snapshot.quarantineDir,
+    backupRoot: snapshot.backupRoot,
+    inboxRoot: snapshot.globalInboxRoot,
+    processingRoot: snapshot.globalProcessingRoot,
+    waitingRoot: snapshot.globalWaitingRoot,
+    scanErrorReportDir: snapshot.scanErrorReportDir,
+    catalogDir: snapshot.catalogDir,
+    retainedOriginalsDir: snapshot.retainedOriginalsDir
+  });
+
+  if (Array.isArray(snapshot.downloadTaskRoots)) {
+    for (const targetRoot of snapshot.downloadTaskRoots) {
+      if (typeof targetRoot === 'string' && targetRoot.trim().length > 0) {
+        rawEntries.push({ role: 'inboxRoot', rawPath: targetRoot.trim() });
+      }
+    }
+  }
+
+  for (const volume of snapshot.volumes) {
+    if (typeof volume.rootPath === 'string' && volume.rootPath.trim().length > 0) {
+      rawEntries.push({
+        role: 'galleryRoot',
+        rawPath: volume.rootPath.trim(),
+        volumeId: volume.volumeId
+      });
+    }
+    if (typeof volume.waitingRootPath === 'string' && volume.waitingRootPath.trim().length > 0) {
+      rawEntries.push({
+        role: 'waitingRoot',
+        rawPath: volume.waitingRootPath.trim(),
+        volumeId: volume.volumeId
+      });
+    }
+    if (typeof volume.processingRootPath === 'string' && volume.processingRootPath.trim().length > 0) {
+      rawEntries.push({
+        role: 'processingRoot',
+        rawPath: volume.processingRootPath.trim(),
+        volumeId: volume.volumeId
+      });
+    }
+  }
+
+  const base = runTopologyValidationOnEntries(rawEntries, options);
+  const blockedVolumeIdSet = new Set<number>();
+  let globalTopologyBlocked = false;
+
+  for (const issue of base.issues) {
+    if (issue.volumeIds && issue.volumeIds.length > 0) {
+      for (const volId of issue.volumeIds) {
+        blockedVolumeIdSet.add(volId);
+      }
+    } else if (issue.roles.some((role) => CORE_SYSTEM_ROLES.has(role))) {
+      globalTopologyBlocked = true;
+    } else if (issue.roles.length > 0 && !issue.roles.includes('galleryRoot')) {
+      globalTopologyBlocked = true;
+    }
+  }
+
+  return {
+    ok: base.ok,
+    issues: base.issues,
+    globalTopologyBlocked,
+    blockedVolumeIds: [...blockedVolumeIdSet].sort((a, b) => a - b)
+  };
+}
+
+export function buildCoreOnlyStorageTopologySnapshot(
+  overrides: Partial<StorageTopologySnapshot> = {}
+): StorageTopologySnapshot {
+  return buildAppStorageTopologySnapshot({
+    ...overrides,
+    galleryRoot: null
+  });
 }
 
 export function assertValidStorageTopology(

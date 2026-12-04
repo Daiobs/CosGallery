@@ -75,4 +75,14 @@ describe('bounded media failure diagnostics', () => {
     expect(await pending).toBeNull();
     expect(mediaLoadNotice.value).toBeNull();
   });
+  it('recognizes 503 VOLUME_OFFLINE/VOLUME_DISABLED and 409 VOLUME_IDENTITY_BLOCKED responses', async () => {
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ code: 'VOLUME_OFFLINE' }), { status: 503, headers: { 'content-type': 'application/json' } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ code: 'VOLUME_DISABLED' }), { status: 503, headers: { 'content-type': 'application/json' } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ code: 'VOLUME_IDENTITY_BLOCKED' }), { status: 409, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetch);
+    expect(await diagnoseMediaFailure('/thumbnails/cold-a.webp?v=1')).toBe('VOLUME_OFFLINE');
+    expect(await diagnoseMediaFailure('/previews/frozen-b.webp?v=1')).toBe('VOLUME_DISABLED');
+    expect(await diagnoseMediaFailure('/previews/blocked-c.webp?v=1')).toBe('VOLUME_IDENTITY_BLOCKED');
+  });
 });

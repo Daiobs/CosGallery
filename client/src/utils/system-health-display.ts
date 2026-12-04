@@ -26,6 +26,7 @@ export type HealthIssueCode =
   | 'relocation_required'
   | 'topology_invalid'
   | 'storage_unavailable'
+  | 'all_volumes_offline'
   | 'draining';
 
 const BLOCKING_IDENTITY_STATES = new Set<LibraryIdentityState>([
@@ -196,6 +197,14 @@ export function formatSystemApiError(
     let localizedSummary: string | null = null;
     if (base.code === 'SERVICE_SHUTTING_DOWN') {
       localizedSummary = t('settings.apiErrors.serviceShuttingDown');
+    } else if (base.code === 'VOLUME_OFFLINE') {
+      localizedSummary = t('settings.apiErrors.volumeOffline');
+    } else if (base.code === 'VOLUME_DISABLED') {
+      localizedSummary = t('settings.apiErrors.volumeDisabled');
+    } else if (base.code === 'VOLUME_IDENTITY_BLOCKED' || base.code === 'VOLUME_EMPTY_REVIEW_REQUIRED') {
+      localizedSummary = t('settings.apiErrors.volumeIdentityBlocked');
+    } else if (base.code === 'RECOVERY_BACKUP_ROOT_UNAVAILABLE') {
+      localizedSummary = t('settings.apiErrors.recoveryBackupRootUnavailable');
     } else if (base.code === 'STORAGE_TOPOLOGY_INVALID') {
       localizedSummary = t('settings.apiErrors.storageTopologyInvalid');
     } else if (base.code && DATABASE_UNAVAILABLE_CODES.has(base.code)) {
@@ -312,6 +321,10 @@ export function getHealthIssueCodes(
       }
     } else if (!health.storage.available) {
       issues.push('storage_unavailable');
+    }
+
+    if (health.readinessDetail === 'degraded_all_offline_readonly') {
+      issues.push('all_volumes_offline');
     }
 
     if (health.readiness === 'draining' || health.capabilities.draining) {

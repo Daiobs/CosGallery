@@ -38,6 +38,22 @@ function readRecoveryFacts(databasePath: string) {
         const waitingRoot = get('local-admission.waiting-root.v1');
         if (waitingRoot) forbiddenRoots.push(waitingRoot);
       }
+      if (database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_volumes'").get()) {
+        const volumes = database
+          .prepare('SELECT root_path, waiting_root_path, processing_root_path FROM storage_volumes')
+          .all() as Array<{
+            root_path: string | null;
+            waiting_root_path: string | null;
+            processing_root_path: string | null;
+          }>;
+        for (const volume of volumes) {
+          for (const candidate of [volume.root_path, volume.waiting_root_path, volume.processing_root_path]) {
+            if (typeof candidate === 'string' && candidate && candidate !== '__PENDING_PRIMARY_BOOTSTRAP__') {
+              forbiddenRoots.push(candidate);
+            }
+          }
+        }
+      }
     } finally { database.close(); }
   }
   return { forbiddenRoots, requiredPrivateFiles };

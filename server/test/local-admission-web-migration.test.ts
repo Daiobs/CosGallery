@@ -8,14 +8,32 @@ import {schemaSql} from '../src/db/schema.js';
 const migration=fs.readFileSync(new URL('../db/migrations/000025_local_admission_web.sql',import.meta.url),'utf8');
 const up=migration.split('-- migrate:down')[0].replace('-- migrate:up','');
 const tables=['local_admission_web_batches','local_admission_web_items','local_admission_web_requests','local_review_web_sessions','local_review_web_file_actions'];
-function definitions(db:DatabaseSync){return tables.map(table=>({table,columns:db.prepare(`PRAGMA table_info(${table})`).all(),foreignKeys:db.prepare(`PRAGMA foreign_key_list(${table})`).all(),indexes:db.prepare(`PRAGMA index_list(${table})`).all()}));}
+const post000025AdditiveColumns:Record<string,Set<string>>={
+  local_admission_web_batches:new Set(['target_volume_id','target_volume_uuid'])
+};
+function definitions(db:DatabaseSync){
+  return tables.map(table=>{
+    const ignoredCols=post000025AdditiveColumns[table]??new Set<string>();
+    return {
+      table,
+      columns:db.prepare(`PRAGMA table_info(${table})`).all().filter((col)=>!ignoredCols.has(String((col as Record<string,unknown>).name))),
+      foreignKeys:db.prepare(`PRAGMA foreign_key_list(${table})`).all()
+        .filter((fk)=>!ignoredCols.has(String((fk as Record<string,unknown>).from)))
+        .map((fk)=>{const {id:_id,...rest}=fk as Record<string,unknown>;return rest;}),
+      indexes:db.prepare(`PRAGMA index_list(${table})`).all()
+    };
+  });
+}
 
 describe('000025 web orchestration migration',()=>{
   it('upgrade matches fresh schema, preserves business facts and original payloads, repeats and reopens',()=>{
     const directory=fs.mkdtempSync(path.join(os.tmpdir(),'admission-web-upgrade-'));
     const filename=path.join(directory,'test.sqlite');let db=new DatabaseSync(filename);
     try{
-      db.exec(schemaSql);const expected=definitions(db);
+      db.exec(schemaSql);
+      const batchColumns=db.prepare('PRAGMA table_info(local_admission_web_batches)').all().map((col)=>String((col as Record<string,unknown>).name));
+      expect(batchColumns).toEqual(expect.arrayContaining(['target_volume_id','target_volume_uuid']));
+      const expected=definitions(db);
       db.exec(`INSERT INTO archive_catalog_creators(id,canonical_name,normalized_name,seed_source,seed_source_creator_id) VALUES(1,'中文博主','中文博主','test','1');
         INSERT INTO archive_catalog_works(id,creator_id,display_title) VALUES(1,1,'原作品');
         INSERT INTO archive_local_admission_plans(plan_id,payload_json,content_hash) VALUES('original','{"historical":true}','original-hash');`);

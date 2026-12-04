@@ -23,6 +23,17 @@ export interface ApplicationRecoveryConfig {
   /** Bounded backup/validation execution; integration leaves the 15 minute default. */
   timeoutMs?: number;
 }
+export interface RecoveryStorageSummary {
+  volumeCount: number;
+  volumes: Array<{
+    id: number;
+    slug: string;
+    driverKind: string;
+    isPrimary: boolean;
+    volumeUuid: string;
+  }>;
+}
+
 export interface RecoveryPoint {
   format: 'cosgallery-application-recovery-v1';
   id: string;
@@ -38,6 +49,7 @@ export interface RecoveryPoint {
   validation: { integrity: 'ok'; foreignKeys: 0; tables: number };
   timings: { backupMs: number; validationMs: number; totalMs: number };
   bytes: number;
+  storageSummary?: RecoveryStorageSummary;
 }
 export interface RecoveryFailure { at: string; code: string; message: string }
 export interface RecoveryActive { id: string; startedAt: string; reason: RecoveryReason }
@@ -72,6 +84,26 @@ function isRecoveryPoint(value: unknown, id: string): value is RecoveryPoint {
     && finiteNonnegative(file.bytes) && Number.isSafeInteger(file.bytes)
     && typeof file.sha256 === 'string' && /^[0-9a-f]{64}$/.test(file.sha256))) return false;
   if (!value.files.some(file => file.name === 'gallery.sqlite') || new Set(value.files.map(file => file.name)).size !== value.files.length) return false;
+  if (value.storageSummary !== undefined) {
+    if (
+      !object(value.storageSummary) ||
+      !finiteNonnegative(value.storageSummary.volumeCount) ||
+      !Number.isSafeInteger(value.storageSummary.volumeCount) ||
+      !Array.isArray(value.storageSummary.volumes) ||
+      !value.storageSummary.volumes.every(
+        (vol) =>
+          object(vol) &&
+          finiteNonnegative(vol.id) &&
+          Number.isSafeInteger(vol.id) &&
+          nonemptyString(vol.slug) &&
+          nonemptyString(vol.driverKind) &&
+          typeof vol.isPrimary === 'boolean' &&
+          nonemptyString(vol.volumeUuid)
+      )
+    ) {
+      return false;
+    }
+  }
   return object(value.configuration) && typeof value.configuration.complete === 'boolean' && stringList(value.configuration.gaps)
     && object(value.validation) && value.validation.integrity === 'ok' && value.validation.foreignKeys === 0
     && finiteNonnegative(value.validation.tables) && Number.isSafeInteger(value.validation.tables) && value.validation.tables > 0

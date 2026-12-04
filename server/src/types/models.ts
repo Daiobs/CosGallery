@@ -23,11 +23,51 @@ export interface ImageExifData {
   altitudeMeters?: number;
 }
 
+export type VolumeDriverKind = 'local' | 'r2_readonly';
+export type VolumeAccessMode = 'read_write' | 'read_only_archive';
+export type VolumeRuntimeState =
+  | 'online_verified'
+  | 'online_uninitialized'
+  | 'offline_preserved'
+  | 'drive_letter_rebind_required'
+  | 'identity_mismatch_blocked'
+  | 'empty_review_blocked'
+  | 'overlap_blocked'
+  | 'disabled';
+
+export interface StorageVolumeRecord {
+  id: number;
+  volume_uuid: string;
+  slug: string;
+  display_name: string;
+  driver_kind: VolumeDriverKind;
+  root_path: string;
+  canonical_root_key: string;
+  last_applied_env_root: string | null;
+  legacy_gallery_root: string | null;
+  is_primary: number;
+  is_enabled: number;
+  is_writable: number;
+  is_default_ingest_target: number;
+  access_mode: VolumeAccessMode;
+  waiting_root_path: string | null;
+  processing_root_path: string | null;
+  driver_config_json: string | null;
+  identity_meta_json: string | null;
+  last_verified_at: string | null;
+  last_seen_online_at: string | null;
+  last_offline_detected_at: string | null;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface FolderRecord {
   id: number;
   slug: string;
   name: string;
   folder_path: string;
+  volume_id?: number;
   role: FolderRole;
   story_owner_folder_id: number | null;
   carousel_owner_folder_id: number | null;
@@ -226,6 +266,7 @@ export interface FolderScanStateRecord {
   max_mtime_ms: number;
   total_size: number;
   updated_at: string;
+  volume_id?: number;
 }
 
 export interface LikeRecord {
@@ -371,6 +412,13 @@ export interface ReelCandidate extends ReelItem {
   scopedPreviewUrl: string;
 }
 
+export interface ImageVolumeSummary {
+  id: number;
+  displayName: string;
+  state: VolumeRuntimeState;
+  online: boolean;
+}
+
 export interface ImageDetail extends FeedImage {
   folderAvatarImageId: number | null;
   relativePath: string;
@@ -379,6 +427,7 @@ export interface ImageDetail extends FeedImage {
   exif: ImageExifData | null;
   originalUrl: string;
   playbackStrategy?: PlaybackStrategy | null;
+  volume?: ImageVolumeSummary;
   nextImageId: number | null;
   previousImageId: number | null;
 }
