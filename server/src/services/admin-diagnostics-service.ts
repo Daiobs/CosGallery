@@ -22,10 +22,22 @@ import {
 import { scannerService } from './scanner-service.js';
 import { shutdownCoordinator } from './shutdown-coordinator.js';
 import { storageService, type StorageState } from './storage-service.js';
+import {
+  probeBackupStorageReadOnly,
+  volumeRegistryService,
+  type VolumeRegistrySnapshot,
+  type VolumeRegistrySummary
+} from './volume-registry-service.js';
+import type { VolumeAccessMode, VolumeDriverKind, VolumeRuntimeState } from '../types/models.js';
 
 export const DEFAULT_LOW_SPACE_WARNING_BYTES = 5 * 1024 * 1024 * 1024;
 
 export type ReadinessState = 'ready' | 'degraded' | 'draining';
+export type ReadinessDetail =
+  | 'ready'
+  | 'degraded_offline_volumes'
+  | 'degraded_all_offline_readonly'
+  | 'unavailable';
 export type DiagnosticVolumeRole = 'gallery' | 'database' | 'thumbnails' | 'previews' | 'backup';
 
 export interface RuntimeAlignmentInfo {
@@ -46,9 +58,13 @@ export interface SystemHealthEvaluation {
   libraryReadable: boolean;
   libraryMutationsAllowed: boolean;
   readiness: ReadinessState;
+  readinessDetail: ReadinessDetail;
   reason: string | null;
   readyReason: string | null;
   runtime: RuntimeAlignmentInfo;
+  volumeSummary: VolumeRegistrySummary;
+  backupAvailable: boolean;
+  volumeSnapshot: VolumeRegistrySnapshot | null;
 }
 
 export interface DiagnosticVolumeInfo {
@@ -57,6 +73,40 @@ export interface DiagnosticVolumeInfo {
   freeBytes: number | null;
   totalBytes: number | null;
   lowSpaceWarning: boolean;
+}
+
+export interface DiagnosticStorageVolumeInfo {
+  id: number;
+  volumeUuid: string;
+  slug: string;
+  displayName: string;
+  driverKind: VolumeDriverKind;
+  isPrimary: boolean;
+  isEnabled: boolean;
+  isWritable: boolean;
+  isDefaultIngestTarget: boolean;
+  accessMode: VolumeAccessMode;
+  state: VolumeRuntimeState;
+  online: boolean;
+  offlinePreserved: boolean;
+  blocked: boolean;
+  identityState: LibraryIdentityState;
+  anchorVersion: 1 | 2 | null;
+  indexedFolderCount: number;
+  indexedImageCount: number;
+  pendingDeletionOpsCount: number;
+  topologyIssueCount: number;
+  sanitizedReason: string | null;
+  lastVerifiedAt: string | null;
+  lastSeenOnlineAt: string | null;
+  lastOfflineDetectedAt: string | null;
+}
+
+export interface DiagnosticBackupStorageInfo {
+  available: boolean;
+  sanitizedReason: string | null;
+  lastBackupAt: string | null;
+  lastBackupStatus: 'ok' | 'none' | 'unavailable';
 }
 
 export interface AdminDiagnosticsSnapshot {
@@ -119,6 +169,10 @@ export interface AdminDiagnosticsSnapshot {
     latestCreatedAt: string | null;
   };
   volumes: DiagnosticVolumeInfo[];
+  storageVolumes: DiagnosticStorageVolumeInfo[];
+  backupStorage: DiagnosticBackupStorageInfo;
+  crossVolumeConflicts: unknown[];
+  rebindCandidates: unknown[];
 }
 
 export interface AdminDiagnosticsOptions {
@@ -152,38 +206,151 @@ export function getRuntimeAlignmentInfo(
   };
 }
 
+const EMPTY_VOLUME_SUMMARY: VolumeRegistrySummary = {
+  totalEnabled: 0,
+  online: 0,
+  offlinePreserved: 0,
+  blocked: 0,
+  writableOnline: 0,
+  disabled: 0
+};
+
+export function toDiagnosticStorageVolumes(snapshot: VolumeRegistrySnapshot | null): DiagnosticStorageVolumeInfo[] {
+  if (!snapshot || !snapshot.hydrated) {
+    return [];
+  }
+  return snapshot.volumes.map((item) => ({
+    id: item.volume.id,
+    volumeUuid: item.volume.volume_uuid,
+    slug: item.volume.slug,
+    displayName: item.volume.display_name,
+    driverKind: item.volume.driver_kind,
+    isPrimary: item.volume.is_primary === 1,
+    isEnabled: item.volume.is_enabled === 1,
+    isWritable: item.volume.is_writable === 1,
+    isDefaultIngestTarget: item.volume.is_default_ingest_target === 1,
+    accessMode: item.volume.access_mode,
+    state: item.state,
+    online: item.online,
+    offlinePreserved: item.offlinePreserved,
+    blocked: item.blocked,
+    identityState: item.identityState,
+    anchorVersion: item.anchorVersion,
+    indexedFolderCount: item.indexedFolderCount,
+    indexedImageCount: item.indexedImageCount,
+    pendingDeletionOpsCount: item.pendingDeletionOpsCount,
+    topologyIssueCount: item.topologyIssues.length,
+    sanitizedReason: item.sanitizedReason,
+    lastVerifiedAt: item.volume.last_verified_at,
+    lastSeenOnlineAt: item.volume.last_seen_online_at,
+    lastOfflineDetectedAt: item.volume.last_offline_detected_at
+  }));
+}
+
 export function evaluateSystemHealthSnapshot(): SystemHealthEvaluation {
   const storageState = storageService.getState({ forceRefresh: true });
   const persistenceMode = resolvePersistenceMode(storageState);
   const usingInMemoryDatabase = storageState.usingInMemoryDatabase;
   const authState = authService.getAuthState();
   const databaseWritable = persistenceMode === 'persistent' && !usingInMemoryDatabase;
-  const baseLibraryAvailable = storageState.libraryAvailable;
+  const draining = shutdownCoordinator.isDraining();
+  const backupProbe = probeBackupStorageReadOnly(appConfig.backupRoot);
 
-  let libraryIdentityState: LibraryIdentityState;
-  if (!baseLibraryAvailable) {
-    libraryIdentityState =
-      storageState.galleryRootStatus === 'ok'
-        ? 'unverified'
-        : (storageState.galleryRootStatus ?? 'missing_root');
-  } else if (persistenceMode === 'blocked') {
-    libraryIdentityState = 'unverified';
-  } else {
-    libraryIdentityState = libraryIdentityService.preflight().state;
+  // Preserve exact legacy evaluation whenever a test mocks storageService.getState() without multi-volume metadata.
+  const isLegacyMockedState = storageState.mode !== 'multi_volume';
+
+  if (isLegacyMockedState || persistenceMode === 'blocked' || storageState.coreAvailable === false) {
+    const baseLibraryAvailable = storageState.libraryAvailable && storageState.coreAvailable !== false;
+    let libraryIdentityState: LibraryIdentityState;
+    if (!baseLibraryAvailable) {
+      libraryIdentityState =
+        storageState.galleryRootStatus === 'ok'
+          ? 'unverified'
+          : (storageState.galleryRootStatus ?? 'missing_root');
+    } else if (persistenceMode === 'blocked') {
+      libraryIdentityState = 'unverified';
+    } else {
+      libraryIdentityState = libraryIdentityService.preflight().state;
+    }
+
+    const identityBlocking = isBlockingLibraryIdentityState(libraryIdentityState);
+    const libraryAvailable = baseLibraryAvailable && !identityBlocking;
+    const libraryReadable = libraryAvailable && persistenceMode !== 'blocked' && authState !== 'corrupt';
+    const libraryMutationsAllowed = databaseWritable && libraryAvailable && authState !== 'corrupt' && !draining;
+    const readiness: ReadinessState = draining
+      ? 'draining'
+      : (databaseWritable && libraryAvailable && authState !== 'corrupt' ? 'ready' : 'degraded');
+    const readinessDetail: ReadinessDetail = readiness === 'ready' ? 'ready' : 'unavailable';
+
+    const reason = persistenceMode === 'blocked'
+      ? 'Configured database is unavailable.'
+      : !baseLibraryAvailable
+        ? (storageState.galleryRootStatus === 'topology_invalid'
+            ? formatSanitizedLibraryIdentityReason('topology_invalid')
+            : 'Configured library storage is unavailable.')
+        : !libraryAvailable
+          ? (formatSanitizedLibraryIdentityReason(libraryIdentityState) ?? 'Configured library storage is unavailable.')
+          : usingInMemoryDatabase
+            ? 'Configured database is running in non-persistent memory mode.'
+            : null;
+
+    const readyReason = readiness === 'ready'
+      ? null
+      : draining
+        ? 'Service is draining active work before shutdown.'
+        : authState === 'corrupt'
+          ? 'Authentication configuration is invalid or corrupted.'
+          : (reason ?? 'Service is running in degraded mode.');
+
+    return {
+      storageState,
+      persistenceMode,
+      usingInMemoryDatabase,
+      authState,
+      databaseWritable,
+      libraryIdentityState,
+      libraryAvailable,
+      draining,
+      libraryReadable,
+      libraryMutationsAllowed,
+      readiness,
+      readinessDetail,
+      reason,
+      readyReason,
+      runtime: getRuntimeAlignmentInfo(),
+      volumeSummary: storageState.volumeSummary ?? EMPTY_VOLUME_SUMMARY,
+      backupAvailable: storageState.backupAvailable ?? backupProbe.available,
+      volumeSnapshot: null
+    };
   }
 
-  const identityBlocking = isBlockingLibraryIdentityState(libraryIdentityState);
-  const libraryAvailable = baseLibraryAvailable && !identityBlocking;
-  const draining = shutdownCoordinator.isDraining();
-  const libraryReadable = libraryAvailable && persistenceMode !== 'blocked' && authState !== 'corrupt';
-  const libraryMutationsAllowed = databaseWritable && libraryAvailable && authState !== 'corrupt' && !draining;
-  const readiness: ReadinessState = draining
-    ? 'draining'
-    : (databaseWritable && libraryAvailable && authState !== 'corrupt' ? 'ready' : 'degraded');
+  // Multi-volume evaluation with live database connection.
+  let database: DatabaseSync | null = databaseManager.getOpenConnectionOrNull();
+  if (!database) {
+    try {
+      database = databaseManager.connection;
+    } catch {
+      database = null;
+    }
+  }
 
-  const reason = persistenceMode === 'blocked'
-    ? 'Configured database is unavailable.'
-    : !baseLibraryAvailable
+  const volumeSnapshot = database
+    ? volumeRegistryService.probeSnapshot(database, { fullIdentityPreflight: true, readOnlyProbe: true })
+    : null;
+  if (!volumeSnapshot || !volumeSnapshot.hydrated) {
+    const baseLibraryAvailable = storageState.libraryAvailable;
+    const libraryIdentityState: LibraryIdentityState = !baseLibraryAvailable
+      ? (storageState.galleryRootStatus === 'ok' ? 'unverified' : (storageState.galleryRootStatus ?? 'missing_root'))
+      : libraryIdentityService.preflight().state;
+    const identityBlocking = isBlockingLibraryIdentityState(libraryIdentityState);
+    const libraryAvailable = baseLibraryAvailable && !identityBlocking;
+    const libraryReadable = libraryAvailable && authState !== 'corrupt';
+    const libraryMutationsAllowed = databaseWritable && libraryAvailable && authState !== 'corrupt' && !draining;
+    const readiness: ReadinessState = draining
+      ? 'draining'
+      : (databaseWritable && libraryAvailable && authState !== 'corrupt' ? 'ready' : 'degraded');
+    const readinessDetail: ReadinessDetail = readiness === 'ready' ? 'ready' : 'unavailable';
+    const reason = !baseLibraryAvailable
       ? (storageState.galleryRootStatus === 'topology_invalid'
           ? formatSanitizedLibraryIdentityReason('topology_invalid')
           : 'Configured library storage is unavailable.')
@@ -192,6 +359,107 @@ export function evaluateSystemHealthSnapshot(): SystemHealthEvaluation {
         : usingInMemoryDatabase
           ? 'Configured database is running in non-persistent memory mode.'
           : null;
+    const readyReason = readiness === 'ready'
+      ? null
+      : draining
+        ? 'Service is draining active work before shutdown.'
+        : authState === 'corrupt'
+          ? 'Authentication configuration is invalid or corrupted.'
+          : (reason ?? 'Service is running in degraded mode.');
+    return {
+      storageState,
+      persistenceMode,
+      usingInMemoryDatabase,
+      authState,
+      databaseWritable,
+      libraryIdentityState,
+      libraryAvailable,
+      draining,
+      libraryReadable,
+      libraryMutationsAllowed,
+      readiness,
+      readinessDetail,
+      reason,
+      readyReason,
+      runtime: getRuntimeAlignmentInfo(),
+      volumeSummary: storageState.volumeSummary ?? EMPTY_VOLUME_SUMMARY,
+      backupAvailable: backupProbe.available,
+      volumeSnapshot
+    };
+  }
+
+  const { summary } = volumeSnapshot;
+  const enabledVolumes = volumeSnapshot.volumes.filter((v) => v.volume.is_enabled === 1);
+  const primaryVol = enabledVolumes.find((v) => v.volume.is_primary === 1) ?? enabledVolumes[0] ?? null;
+  const blockedVol = enabledVolumes.find((v) => v.blocked) ?? null;
+  const onlineVol = enabledVolumes.find((v) => v.online) ?? null;
+
+  const hasAnyBlocked = volumeSnapshot.globalTopologyBlocked || summary.blocked > 0;
+  const allEnabledOfflinePreserved =
+    !hasAnyBlocked && summary.totalEnabled > 0 && summary.online === 0 && summary.offlinePreserved > 0;
+  const partialOfflinePreserved = !hasAnyBlocked && summary.online > 0 && summary.offlinePreserved > 0;
+
+  let libraryIdentityState: LibraryIdentityState;
+  if (volumeSnapshot.globalTopologyBlocked) {
+    libraryIdentityState = 'topology_invalid';
+  } else if (primaryVol?.blocked) {
+    libraryIdentityState = primaryVol.identityState;
+  } else if (blockedVol) {
+    libraryIdentityState = blockedVol.identityState;
+  } else if (summary.online > 0) {
+    libraryIdentityState = primaryVol?.online ? primaryVol.identityState : (onlineVol?.identityState ?? 'verified');
+  } else if (allEnabledOfflinePreserved) {
+    libraryIdentityState = 'missing_root';
+  } else {
+    libraryIdentityState = primaryVol?.identityState ?? 'missing_root';
+  }
+
+  // Frozen #2=B contract:
+  // - Scenario 1 (online >= 1, blocked === 0, some offline_preserved):
+  //   /api/ready -> 200 (readiness='ready', readinessDetail='degraded_offline_volumes', writable=true)
+  //   /api/health -> 200 (storage.available=true, libraryReadable=true, libraryMutationsAllowed=true)
+  // - Scenario 2 (online === 0, all enabled offline_preserved, blocked === 0):
+  //   /api/ready -> 503 (ok=false, readiness='degraded', readinessDetail='degraded_all_offline_readonly', writable=false)
+  //   /api/health -> 200 (storage.available=true, libraryReadable=true, libraryMutationsAllowed=false)
+  const libraryAvailable =
+    !volumeSnapshot.globalTopologyBlocked &&
+    (summary.online > 0 || summary.offlinePreserved > 0);
+  const libraryReadable = libraryAvailable && authState !== 'corrupt';
+  const libraryMutationsAllowed =
+    databaseWritable &&
+    !volumeSnapshot.globalTopologyBlocked &&
+    !hasAnyBlocked &&
+    summary.writableOnline > 0 &&
+    authState !== 'corrupt' &&
+    !draining;
+
+  let readiness: ReadinessState;
+  let readinessDetail: ReadinessDetail;
+  if (draining) {
+    readiness = 'draining';
+    readinessDetail = 'unavailable';
+  } else if (databaseWritable && authState !== 'corrupt' && !hasAnyBlocked && summary.online > 0) {
+    readiness = 'ready';
+    readinessDetail = partialOfflinePreserved ? 'degraded_offline_volumes' : 'ready';
+  } else if (databaseWritable && authState !== 'corrupt' && allEnabledOfflinePreserved) {
+    readiness = 'degraded';
+    readinessDetail = 'degraded_all_offline_readonly';
+  } else {
+    readiness = 'degraded';
+    readinessDetail = 'unavailable';
+  }
+
+  const reason = volumeSnapshot.globalTopologyBlocked
+    ? formatSanitizedLibraryIdentityReason('topology_invalid')
+    : blockedVol
+      ? (blockedVol.sanitizedReason ?? formatSanitizedLibraryIdentityReason(blockedVol.identityState) ?? 'Configured library storage is unavailable.')
+      : allEnabledOfflinePreserved
+        ? 'All library storage volumes are offline; cached metadata and derivatives remain readable in read-only mode.'
+        : !libraryReadable
+          ? (formatSanitizedLibraryIdentityReason(libraryIdentityState) ?? 'Configured library storage is unavailable.')
+          : usingInMemoryDatabase
+            ? 'Configured database is running in non-persistent memory mode.'
+            : null;
 
   const readyReason = readiness === 'ready'
     ? null
@@ -199,7 +467,9 @@ export function evaluateSystemHealthSnapshot(): SystemHealthEvaluation {
       ? 'Service is draining active work before shutdown.'
       : authState === 'corrupt'
         ? 'Authentication configuration is invalid or corrupted.'
-        : (reason ?? 'Service is running in degraded mode.');
+        : allEnabledOfflinePreserved
+          ? 'All library storage volumes are offline; read-only cached browsing remains available.'
+          : (reason ?? 'Service is running in degraded mode.');
 
   return {
     storageState,
@@ -213,9 +483,13 @@ export function evaluateSystemHealthSnapshot(): SystemHealthEvaluation {
     libraryReadable,
     libraryMutationsAllowed,
     readiness,
+    readinessDetail,
     reason,
     readyReason,
-    runtime: getRuntimeAlignmentInfo()
+    runtime: getRuntimeAlignmentInfo(),
+    volumeSummary: summary,
+    backupAvailable: volumeSnapshot.backupStorage.available,
+    volumeSnapshot
   };
 }
 
@@ -504,6 +778,18 @@ export async function getAdminDiagnostics(
     )
   );
 
+  const backupProbe = health.volumeSnapshot?.backupStorage ?? probeBackupStorageReadOnly(appConfig.backupRoot);
+  const backupStorage: DiagnosticBackupStorageInfo = {
+    available: backupProbe.available,
+    sanitizedReason: backupProbe.sanitizedReason,
+    lastBackupAt: recoveryPoints.latestCreatedAt,
+    lastBackupStatus: !backupProbe.available
+      ? 'unavailable'
+      : recoveryPoints.latestCreatedAt
+        ? 'ok'
+        : 'none'
+  };
+
   return {
     generatedAt: new Date().toISOString(),
     readiness: health.readiness,
@@ -550,6 +836,10 @@ export async function getAdminDiagnostics(
     operations,
     deletionRecovery: permanentDeletionService.getRecoveryStatus(),
     recoveryPoints,
-    volumes
+    volumes,
+    storageVolumes: toDiagnosticStorageVolumes(health.volumeSnapshot),
+    backupStorage,
+    crossVolumeConflicts: [],
+    rebindCandidates: []
   };
 }

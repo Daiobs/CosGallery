@@ -4,6 +4,11 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { appConfig } from '../config/env.js';
 import { databaseManager } from '../db/database.js';
+import { tableHasColumn } from '../db/schema-compat.js';
+import {
+  assertPrimaryOnlyOperationSupportedIn6A,
+  PRIMARY_VOLUME_ID
+} from '../db/storage-volume-bootstrap.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { maintenanceOperationLock } from './maintenance-operation-lock.js';
 import { runWithAdmissionBarrier } from './local-admission-lock.js';
@@ -16,6 +21,7 @@ import {
 } from './permanent-deletion-service.js';
 import { ResourceCatalogService } from './resource-catalog-service.js';
 import { storageService } from './storage-service.js';
+import { volumeRegistryService } from './volume-registry-service.js';
 
 export type WorkRemovalMode = 'trash' | 'permanent' | 'restore';
 type Row = Record<string, any>;
@@ -87,6 +93,65 @@ export class WorkRemovalService {
         'STORAGE_UNAVAILABLE',
         '图库或持久数据库当前不可用，无法修改作品。',
       );
+    const snapshot = volumeRegistryService.probeSnapshot(this.database(), {
+      fullIdentityPreflight: false,
+      requireVerifiedIdentity: true,
+      readOnlyProbe: true,
+    });
+    const primary = snapshot.volumes.find((item) => item.volume.id === PRIMARY_VOLUME_ID);
+    if (primary && !primary.online) {
+      throw new WorkRemovalError(
+        409,
+        primary.state === 'identity_mismatch_blocked'
+          ? 'VOLUME_IDENTITY_BLOCKED'
+          : 'VOLUME_OFFLINE',
+        primary.sanitizedReason ?? '主存储卷当前不可用或身份校验失败，已阻断作品修改。',
+      );
+    }
+  }
+
+  private assertPrimaryVolumeWorkOnly(workId: number, creatorId: number) {
+    const db = this.database();
+    if (tableHasColumn(db, 'archive_catalog_local_creator_folders', 'volume_id')) {
+      const secondaryLocal = db
+        .prepare(
+          `SELECT f.volume_id
+           FROM archive_catalog_local_works l
+           JOIN archive_catalog_local_creator_folders f ON f.id = l.local_creator_folder_id
+           WHERE l.work_id = ? AND f.volume_id IS NOT NULL AND f.volume_id <> ?
+           LIMIT 1`,
+        )
+        .get(workId, PRIMARY_VOLUME_ID) as { volume_id: number } | undefined;
+      if (secondaryLocal) {
+        assertPrimaryOnlyOperationSupportedIn6A(db, 'Work removal', secondaryLocal.volume_id);
+      }
+      const secondaryCreatorFolder = db
+        .prepare(
+          `SELECT volume_id
+           FROM archive_catalog_local_creator_folders
+           WHERE creator_id = ? AND is_active = 1 AND volume_id IS NOT NULL AND volume_id <> ?
+           LIMIT 1`,
+        )
+        .get(creatorId, PRIMARY_VOLUME_ID) as { volume_id: number } | undefined;
+      if (secondaryCreatorFolder) {
+        assertPrimaryOnlyOperationSupportedIn6A(db, 'Work removal', secondaryCreatorFolder.volume_id);
+      }
+    }
+    if (tableHasColumn(db, 'folders', 'volume_id')) {
+      const secondaryPostFolder = db
+        .prepare(
+          `SELECT fl.volume_id
+           FROM posts p
+           JOIN folders fl ON fl.id = p.folder_id
+           JOIN archive_catalog_local_works l ON l.post_id = p.id
+           WHERE l.work_id = ? AND fl.volume_id IS NOT NULL AND fl.volume_id <> ?
+           LIMIT 1`,
+        )
+        .get(workId, PRIMARY_VOLUME_ID) as { volume_id: number } | undefined;
+      if (secondaryPostFolder) {
+        assertPrimaryOnlyOperationSupportedIn6A(db, 'Work removal', secondaryPostFolder.volume_id);
+      }
+    }
   }
   listTrash() {
     const pending = this
@@ -254,6 +319,7 @@ export class WorkRemovalService {
       .get(workId) as Row | undefined;
     if (!work)
       throw new WorkRemovalError(404, 'WORK_NOT_FOUND', '作品不存在。');
+    this.assertPrimaryVolumeWorkOnly(workId, Number(work.creator_id));
     const removal = db
       .prepare('SELECT * FROM work_removals WHERE work_id=?')
       .get(workId) as Row | undefined;
@@ -561,6 +627,15 @@ export class WorkRemovalService {
   async retry(operationId: string) {
     this.checkOnline();
     return this.locked(async () => {
+      const db = this.database();
+      if (tableHasColumn(db, 'removal_operations', 'volume_id')) {
+        const opRow = db
+          .prepare('SELECT volume_id FROM removal_operations WHERE operation_id = ?')
+          .get(operationId) as { volume_id: number | null } | undefined;
+        if (opRow?.volume_id !== undefined && opRow.volume_id !== null && opRow.volume_id !== PRIMARY_VOLUME_ID) {
+          assertPrimaryOnlyOperationSupportedIn6A(db, 'Work removal retry', opRow.volume_id);
+        }
+      }
       const operation = this.status(operationId);
       if (operation.state === 'completed') return operation;
       if (

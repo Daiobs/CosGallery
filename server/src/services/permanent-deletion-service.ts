@@ -10,6 +10,11 @@ import {
 } from '../db/database-open-guard.js';
 import { folderRepository, postRepository } from '../db/repositories.js';
 import { databaseManager } from '../db/database.js';
+import { tableExists, tableHasColumn } from '../db/schema-compat.js';
+import {
+  assertPrimaryOnlyOperationSupportedIn6A,
+  PRIMARY_VOLUME_ID
+} from '../db/storage-volume-bootstrap.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import type { ImageRecord } from '../types/models.js';
 import { normalizePath } from '../utils/path-utils.js';
@@ -668,12 +673,61 @@ export class PermanentDeletionService {
     return this.recoverPendingDeletionsInternal(operationId);
   }
 
+  private resolveFolderVolumeId(folderId: number): number {
+    const db = databaseManager.connection;
+    if (!tableHasColumn(db, 'folders', 'volume_id')) {
+      return PRIMARY_VOLUME_ID;
+    }
+    const row = db
+      .prepare('SELECT volume_id FROM folders WHERE id = ?')
+      .get(folderId) as { volume_id: number | null } | undefined;
+    return row?.volume_id ?? PRIMARY_VOLUME_ID;
+  }
+
+  private resolveWorkOperationVolumeId(operationId: string, targetWorkId?: number): number {
+    const db = databaseManager.connection;
+    if (tableHasColumn(db, 'removal_operations', 'volume_id')) {
+      const row = db
+        .prepare('SELECT volume_id, target_id FROM removal_operations WHERE operation_id = ?')
+        .get(operationId) as { volume_id: number | null; target_id: number | null } | undefined;
+      if (row?.volume_id !== undefined && row.volume_id !== null && row.volume_id !== PRIMARY_VOLUME_ID) {
+        return row.volume_id;
+      }
+      if (targetWorkId === undefined && typeof row?.target_id === 'number') {
+        targetWorkId = row.target_id;
+      }
+    }
+    if (
+      typeof targetWorkId === 'number' &&
+      tableExists(db, 'archive_catalog_local_works') &&
+      tableHasColumn(db, 'archive_catalog_local_creator_folders', 'volume_id')
+    ) {
+      const secondaryLocal = db
+        .prepare(
+          `SELECT f.volume_id
+           FROM archive_catalog_local_works l
+           JOIN archive_catalog_local_creator_folders f ON f.id = l.local_creator_folder_id
+           WHERE l.work_id = ?
+             AND f.volume_id IS NOT NULL
+             AND f.volume_id <> ?
+           LIMIT 1`
+        )
+        .get(targetWorkId, PRIMARY_VOLUME_ID) as { volume_id: number } | undefined;
+      if (secondaryLocal) {
+        return secondaryLocal.volume_id;
+      }
+    }
+    return PRIMARY_VOLUME_ID;
+  }
+
   /** Caller owns both maintenance and cross-process admission locks. */
   async executeFileRemovalWhileLocked(input: {
     operationId: string; targetId: number; targets: RemovalFileTarget[]; commit: () => void; validateQuarantined?: () => Promise<void>;
   }): Promise<{ cleanupPending: boolean }> {
     if (storageService.getState().usingInMemoryDatabase) throw new Error('Configured database is offline');
     assertStoragePersistentWritable(storageService, 'permanent work file removal');
+    const operationVolumeId = this.resolveWorkOperationVolumeId(input.operationId, input.targetId);
+    assertPrimaryOnlyOperationSupportedIn6A(databaseManager.connection, 'Permanent work file removal', operationVolumeId);
     const preflight = libraryIdentityService.preflight();
     if (preflight.blocking) {
       throw new Error(
@@ -782,6 +836,8 @@ export class PermanentDeletionService {
 
     const post = postRepository.findById(postId);
     if (!post) return null;
+    const folderVolumeId = this.resolveFolderVolumeId(post.folder_id);
+    assertPrimaryOnlyOperationSupportedIn6A(databaseManager.connection, 'Permanent post deletion', folderVolumeId);
     if (databaseManager.connection.prepare('SELECT 1 FROM archive_catalog_local_works WHERE post_id=?').get(postId)) {
       throw new Error('Use whole-Work removal from the resource catalog and recycle bin');
     }
@@ -1075,9 +1131,17 @@ export class PermanentDeletionService {
   private async reconcileUnjournaledWorkOperations(journalDirectory: string): Promise<void> {
     if (storageService.getState().usingInMemoryDatabase) return;
     const db=databaseManager.connection;
-    const operations=db.prepare("SELECT operation_id,payload_json FROM removal_operations WHERE kind='work' AND mode='permanent' AND state='executing'").all() as Array<{operation_id:string;payload_json:string}>;
+    const operations=db.prepare("SELECT operation_id,target_id,payload_json FROM removal_operations WHERE kind='work' AND mode='permanent' AND state='executing'").all() as Array<{operation_id:string;target_id:number;payload_json:string}>;
     for(const operation of operations) {
       if(!/^[0-9a-f-]{36}$/i.test(operation.operation_id)) throw new Error('Invalid persisted removal operation identifier');
+      const operationVolumeId = this.resolveWorkOperationVolumeId(operation.operation_id, operation.target_id);
+      if (operationVolumeId !== PRIMARY_VOLUME_ID) {
+        log.info('Deferred unjournaled removal reconciliation for secondary storage volume in PR #6A; preserved operation state untouched', {
+          operationId: operation.operation_id,
+          volumeId: operationVolumeId
+        });
+        continue;
+      }
       const journalPath=path.join(journalDirectory,`${operation.operation_id}.json`);
       await assertNoSymlinkTraversal(appConfig.galleryRoot,journalPath,'Deletion journal path');
       if(await lstatIfPresent(journalPath)) continue;
@@ -1154,11 +1218,29 @@ export class PermanentDeletionService {
       }
       return;
     }
+    if (operationId !== undefined) {
+      const requestedVolumeId = this.resolveWorkOperationVolumeId(operationId);
+      if (requestedVolumeId !== PRIMARY_VOLUME_ID) {
+        assertPrimaryOnlyOperationSupportedIn6A(
+          databaseManager.connection,
+          'Permanent deletion recovery',
+          requestedVolumeId
+        );
+      }
+    }
     if(!operationId) await this.reconcileUnjournaledWorkOperations(journalDirectory);
     const pending = operationId ? [{ operation_id: operationId }] : databaseManager.connection.prepare(
       "SELECT operation_id FROM removal_operations WHERE kind='work' AND mode='permanent' AND state IN ('committed','cleanup_pending')"
     ).all() as Array<{operation_id:string}>;
     for (const operation of pending) {
+      const operationVolumeId = this.resolveWorkOperationVolumeId(operation.operation_id);
+      if (operationVolumeId !== PRIMARY_VOLUME_ID) {
+        log.info('Deferred pending removal cleanup for secondary storage volume in PR #6A; preserved operation state untouched', {
+          operationId: operation.operation_id,
+          volumeId: operationVolumeId
+        });
+        continue;
+      }
       const journalPath = path.join(journalDirectory, `${operation.operation_id}.json`);
       if (!/^[0-9a-f-]{36}$/i.test(operation.operation_id)) throw new Error('Invalid persisted removal operation identifier');
       await assertNoSymlinkTraversal(appConfig.galleryRoot, journalPath, 'Deletion journal path');

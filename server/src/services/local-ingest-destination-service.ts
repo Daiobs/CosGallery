@@ -5,6 +5,11 @@ import type { DatabaseSync } from 'node:sqlite';
 
 import { appConfig } from '../config/env.js';
 import { databaseManager } from '../db/database.js';
+import { tableHasColumn } from '../db/schema-compat.js';
+import {
+  assertPrimaryOnlyOperationSupportedIn6A,
+  PRIMARY_VOLUME_ID
+} from '../db/storage-volume-bootstrap.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import {
   assertPathInsideLocalIngestRoot,
@@ -24,6 +29,7 @@ type CreatorDirectoryRow = {
   folder_name: string | null;
   match_status: string | null;
   local_folder_active: number | null;
+  volume_id: number | null;
   gallery_folder_path: string | null;
   gallery_folder_name: string | null;
   gallery_folder_role: string | null;
@@ -142,7 +148,7 @@ export class LocalIngestDestinationService {
       absolute_path: String(bridge?.absolute_path ?? absolute), folder_name: String(folder.name),
       // An explicit link is about to confirm an unowned, active bridge.
       match_status: bridge?.creator_id == null ? 'matched' : String(bridge.match_status),
-      local_folder_active: Number(bridge?.is_active ?? 1), gallery_folder_path: String(folder.folder_path),
+      local_folder_active: Number(bridge?.is_active ?? 1), volume_id: Number((bridge as { volume_id?: number } | undefined)?.volume_id ?? PRIMARY_VOLUME_ID), gallery_folder_path: String(folder.folder_path),
       gallery_folder_name: String(folder.name), gallery_folder_role: String(folder.role), work_count: 0
     });
     return { ...base, valid: candidate?.valid ?? false, unavailableReason: candidate?.unavailableReason ?? null };
@@ -165,6 +171,7 @@ export class LocalIngestDestinationService {
               NULL AS folder_name,
               NULL AS match_status,
               NULL AS local_folder_active,
+              NULL AS volume_id,
               NULL AS gallery_folder_path,
               NULL AS gallery_folder_name,
               NULL AS gallery_folder_role,
@@ -178,6 +185,8 @@ export class LocalIngestDestinationService {
 
   private rowsForCreator(creatorId: number): CreatorDirectoryRow[] {
     const creator = this.requireCreator(creatorId);
+    const hasVolumeId = tableHasColumn(this.database, 'archive_catalog_local_creator_folders', 'volume_id');
+    const volumeSelect = hasVolumeId ? 'local.volume_id' : 'NULL AS volume_id';
     const rows = this.database.prepare(
       `SELECT creators.id AS creator_id,
               creators.canonical_name,
@@ -190,6 +199,7 @@ export class LocalIngestDestinationService {
               local.folder_name,
               local.match_status,
               local.is_active AS local_folder_active,
+              ${volumeSelect},
               folders.folder_path AS gallery_folder_path,
               folders.name AS gallery_folder_name,
               folders.role AS gallery_folder_role,
@@ -231,6 +241,7 @@ export class LocalIngestDestinationService {
       unavailableReason: reason
     });
     if (row.local_folder_active !== 1 || row.match_status !== 'matched') return invalid('目录关系已失效或未确认');
+    if (row.volume_id !== null && row.volume_id !== PRIMARY_VOLUME_ID) return invalid('该博主归属附加存储卷，PR #6A 暂不支持向非主卷入库');
     if (row.gallery_folder_role !== 'normal') return invalid('目标不是图库的博主根目录');
 
     try {
@@ -443,6 +454,23 @@ export class LocalIngestDestinationService {
     workTitle: string,
     excludeJobId?: number
   ): Promise<LocalIngestTargetPlan> {
+    if (tableHasColumn(this.database, 'archive_catalog_local_creator_folders', 'volume_id')) {
+      const secondaryRow = this.database
+        .prepare(
+          `SELECT volume_id
+           FROM archive_catalog_local_creator_folders
+           WHERE creator_id = ? AND is_active = 1 AND volume_id IS NOT NULL AND volume_id <> ?
+           LIMIT 1`
+        )
+        .get(creatorId, PRIMARY_VOLUME_ID) as { volume_id: number } | undefined;
+      if (secondaryRow) {
+        assertPrimaryOnlyOperationSupportedIn6A(
+          this.database,
+          'Local ingest target resolution',
+          secondaryRow.volume_id
+        );
+      }
+    }
     const preference = await this.getPreference(creatorId);
     if (preference.mode === 'selection-required') {
       throw new LocalIngestDestinationError('PREFERRED_INGEST_DIRECTORY_REQUIRED', preference.message);

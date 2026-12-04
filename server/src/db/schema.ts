@@ -11,11 +11,56 @@ export const schemaSql = `
 PRAGMA foreign_keys = ON;
 SAVEPOINT __foldergram_schema_init;
 
+CREATE TABLE IF NOT EXISTS storage_volumes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  volume_uuid TEXT NOT NULL UNIQUE,
+  slug TEXT NOT NULL UNIQUE,
+  display_name TEXT NOT NULL,
+  driver_kind TEXT NOT NULL DEFAULT 'local'
+    CHECK (driver_kind IN ('local', 'r2_readonly')),
+  root_path TEXT NOT NULL,
+  canonical_root_key TEXT NOT NULL UNIQUE,
+  last_applied_env_root TEXT NULL,
+  legacy_gallery_root TEXT NULL,
+  is_primary INTEGER NOT NULL DEFAULT 0 CHECK (is_primary IN (0, 1)),
+  is_enabled INTEGER NOT NULL DEFAULT 1 CHECK (is_enabled IN (0, 1)),
+  is_writable INTEGER NOT NULL DEFAULT 1 CHECK (is_writable IN (0, 1)),
+  is_default_ingest_target INTEGER NOT NULL DEFAULT 0 CHECK (is_default_ingest_target IN (0, 1)),
+  access_mode TEXT NOT NULL DEFAULT 'read_write'
+    CHECK (access_mode IN ('read_write', 'read_only_archive')),
+  waiting_root_path TEXT NULL,
+  processing_root_path TEXT NULL,
+  driver_config_json TEXT NULL,
+  identity_meta_json TEXT NULL,
+  last_verified_at TEXT NULL,
+  last_seen_online_at TEXT NULL,
+  last_offline_detected_at TEXT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_storage_volumes_single_primary
+  ON storage_volumes(is_primary) WHERE is_primary = 1;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_storage_volumes_single_default_ingest
+  ON storage_volumes(is_default_ingest_target) WHERE is_default_ingest_target = 1;
+
+INSERT OR IGNORE INTO storage_volumes (
+  id, volume_uuid, slug, display_name, driver_kind,
+  root_path, canonical_root_key, is_primary, is_enabled, is_writable,
+  is_default_ingest_target, access_mode, sort_order
+) VALUES (
+  1, '__PENDING_PRIMARY_BOOTSTRAP__', 'primary', 'Primary Library', 'local',
+  '__PENDING_PRIMARY_BOOTSTRAP__', '__PENDING_PRIMARY_BOOTSTRAP__', 1, 1, 1,
+  1, 'read_write', 0
+);
+
 CREATE TABLE IF NOT EXISTS folders (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   slug TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL,
   folder_path TEXT NOT NULL,
+  volume_id INTEGER NOT NULL DEFAULT 1 REFERENCES storage_volumes(id),
   role TEXT NOT NULL DEFAULT 'normal',
   story_owner_folder_id INTEGER NULL,
   carousel_owner_folder_id INTEGER NULL,
@@ -152,7 +197,9 @@ CREATE TABLE IF NOT EXISTS scan_runs (
   removed_files INTEGER NOT NULL DEFAULT 0,
   error_text TEXT NULL,
   warning_count INTEGER NOT NULL DEFAULT 0,
-  warning_text TEXT NULL
+  warning_text TEXT NULL,
+  volume_id INTEGER NULL REFERENCES storage_volumes(id),
+  volume_summary_json TEXT NULL
 );
 
 CREATE TABLE IF NOT EXISTS app_settings (
@@ -166,7 +213,20 @@ CREATE TABLE IF NOT EXISTS folder_scan_state (
   file_count INTEGER NOT NULL,
   max_mtime_ms REAL NOT NULL,
   total_size INTEGER NOT NULL,
-  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  volume_id INTEGER NOT NULL DEFAULT 1 REFERENCES storage_volumes(id)
+);
+
+CREATE TABLE IF NOT EXISTS creator_volume_rebind_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  creator_folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+  from_volume_id INTEGER NOT NULL REFERENCES storage_volumes(id) ON DELETE RESTRICT,
+  to_volume_id INTEGER NOT NULL REFERENCES storage_volumes(id) ON DELETE RESTRICT,
+  creator_folder_path TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('committing', 'committed', 'failed')),
+  verified_sample_json TEXT NULL,
+  committed_at TEXT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS likes (
@@ -338,6 +398,7 @@ CREATE TABLE IF NOT EXISTS archive_catalog_source_works (
 
 CREATE TABLE IF NOT EXISTS archive_catalog_local_creator_folders (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
+  volume_id INTEGER NOT NULL DEFAULT 1 REFERENCES storage_volumes(id) ON DELETE RESTRICT,
   gallery_folder_id INTEGER NULL REFERENCES folders(id) ON DELETE SET NULL,
   creator_id INTEGER NULL,
   root_path TEXT NOT NULL,
@@ -350,7 +411,6 @@ CREATE TABLE IF NOT EXISTS archive_catalog_local_creator_folders (
   scanned_at TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  UNIQUE(root_path, relative_path),
   FOREIGN KEY (creator_id) REFERENCES archive_catalog_creators(id) ON DELETE SET NULL,
   CHECK (match_status IN ('matched', 'unmatched', 'ambiguous')),
   CHECK (is_active IN (0, 1))
@@ -408,7 +468,8 @@ CREATE TABLE IF NOT EXISTS archive_catalog_local_fulfillments (
 );
 CREATE TABLE IF NOT EXISTS archive_local_admission_plans (
  plan_id TEXT PRIMARY KEY, content_hash TEXT NOT NULL, payload_json TEXT NOT NULL,
- created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+ created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ target_volume_id INTEGER NULL REFERENCES storage_volumes(id), target_volume_uuid TEXT NULL
 );
 CREATE TABLE IF NOT EXISTS archive_local_admission_items (
  plan_id TEXT NOT NULL REFERENCES archive_local_admission_plans(plan_id), item_key TEXT NOT NULL, state TEXT NOT NULL,
@@ -497,6 +558,8 @@ CREATE TABLE IF NOT EXISTS local_ingest_jobs (
   claim_token TEXT NULL,
   claimed_at TEXT NULL,
   claim_heartbeat_at TEXT NULL,
+  target_volume_id INTEGER NULL REFERENCES storage_volumes(id),
+  target_volume_uuid TEXT NULL,
   FOREIGN KEY (archive_download_task_id) REFERENCES archive_catalog_download_tasks(id) ON DELETE SET NULL,
   FOREIGN KEY (source_work_id) REFERENCES archive_catalog_source_works(id) ON DELETE CASCADE,
   FOREIGN KEY (creator_id) REFERENCES archive_catalog_creators(id) ON DELETE CASCADE,
@@ -526,6 +589,7 @@ CREATE TABLE IF NOT EXISTS local_ingest_file_observations (
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_folders_folder_path ON folders(folder_path);
+CREATE INDEX IF NOT EXISTS idx_folders_volume_role ON folders(volume_id, role, folder_path);
 CREATE INDEX IF NOT EXISTS idx_folders_role ON folders(role);
 CREATE INDEX IF NOT EXISTS idx_folders_story_owner_role ON folders(story_owner_folder_id, role, folder_path COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_folders_carousel_owner ON folders(carousel_owner_folder_id);
@@ -562,6 +626,8 @@ CREATE INDEX IF NOT EXISTS idx_creator_rating_sources_source ON creator_rating_s
 CREATE INDEX IF NOT EXISTS idx_places_display_name ON places(display_name);
 CREATE INDEX IF NOT EXISTS idx_places_geonames_id ON places(geonames_id);
 CREATE INDEX IF NOT EXISTS idx_folder_scan_state_updated_at ON folder_scan_state(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_folder_scan_state_volume ON folder_scan_state(volume_id, folder_path);
+CREATE INDEX IF NOT EXISTS idx_creator_volume_rebind_events_folder ON creator_volume_rebind_events(creator_folder_id, created_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_likes_created_at ON likes(created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_collections_single_default ON collections(is_default) WHERE is_default = 1;
@@ -578,6 +644,9 @@ CREATE INDEX IF NOT EXISTS idx_archive_catalog_creators_preferred_local_folder
   ON archive_catalog_creators(preferred_local_creator_folder_id);
 CREATE INDEX IF NOT EXISTS idx_catalog_folder_gallery ON archive_catalog_local_creator_folders(gallery_folder_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_catalog_folder_gallery_active ON archive_catalog_local_creator_folders(gallery_folder_id) WHERE is_active=1 AND gallery_folder_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_archive_local_creator_vol_rel_active ON archive_catalog_local_creator_folders(volume_id, relative_path) WHERE is_active = 1;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_archive_local_creator_active_rel_ci ON archive_catalog_local_creator_folders(LOWER(relative_path)) WHERE is_active = 1 AND NOT (COALESCE(match_method, '') = 'manual-admission' AND gallery_folder_id IS NULL);
+CREATE INDEX IF NOT EXISTS idx_archive_local_creator_volume_active ON archive_catalog_local_creator_folders(volume_id, is_active);
 CREATE INDEX IF NOT EXISTS idx_archive_catalog_creators_normalized_name ON archive_catalog_creators(normalized_name);
 CREATE INDEX IF NOT EXISTS idx_archive_catalog_aliases_normalized ON archive_catalog_creator_aliases(normalized_alias, creator_id);
 CREATE INDEX IF NOT EXISTS idx_archive_catalog_sources_creator ON archive_catalog_creator_sources(creator_id, source);
@@ -609,9 +678,20 @@ CREATE INDEX IF NOT EXISTS idx_local_ingest_file_observations_creator
   ON local_ingest_file_observations(creator_id, last_observed_at);
 
 ${resourceCatalogSchemaSql}
+DROP TRIGGER IF EXISTS rc_dirty_archive_catalog_local_creator_folders_update;
+CREATE TRIGGER rc_dirty_archive_catalog_local_creator_folders_update
+AFTER UPDATE OF volume_id,creator_id,gallery_folder_id,root_path,relative_path,absolute_path,match_status,is_active ON archive_catalog_local_creator_folders
+WHEN OLD.volume_id IS NOT NEW.volume_id OR OLD.creator_id IS NOT NEW.creator_id OR OLD.gallery_folder_id IS NOT NEW.gallery_folder_id OR OLD.root_path IS NOT NEW.root_path OR OLD.relative_path IS NOT NEW.relative_path OR OLD.absolute_path IS NOT NEW.absolute_path OR OLD.match_status IS NOT NEW.match_status OR OLD.is_active IS NOT NEW.is_active
+BEGIN
+ INSERT INTO resource_catalog_state(creator_id,generation)
+ SELECT creator_id,1 FROM (SELECT OLD.creator_id AS creator_id UNION SELECT creator_id FROM archive_catalog_local_creator_folders WHERE gallery_folder_id=OLD.gallery_folder_id UNION SELECT w.creator_id FROM archive_catalog_local_works l JOIN archive_catalog_works w ON w.id=l.work_id WHERE l.local_creator_folder_id=OLD.id UNION SELECT NEW.creator_id AS creator_id UNION SELECT creator_id FROM archive_catalog_local_creator_folders WHERE gallery_folder_id=NEW.gallery_folder_id UNION SELECT w.creator_id FROM archive_catalog_local_works l JOIN archive_catalog_works w ON w.id=l.work_id WHERE l.local_creator_folder_id=NEW.id) WHERE creator_id IS NOT NULL
+ ON CONFLICT(creator_id) DO UPDATE SET generation=generation+1,last_error=NULL,failed_generation=NULL,retry_after=NULL;
+END;
 ${workSortSchemaSql}
 ${sourceEvidenceSchemaSql}
 ${localAdmissionWebSchemaSql}
+ALTER TABLE local_admission_web_batches ADD COLUMN target_volume_id INTEGER NULL REFERENCES storage_volumes(id);
+ALTER TABLE local_admission_web_batches ADD COLUMN target_volume_uuid TEXT NULL;
 ${localReviewWebSchemaSql}
 ${localAdmissionCollectionSchemaSql}
 ${workRemovalSchemaSql}

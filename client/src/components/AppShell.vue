@@ -40,6 +40,18 @@
           <ScanActivityTrigger v-if="showActivity" v-bind="activityTrigger" mobile @activate="toggleActivity" />
         </template>
       </TopNav>
+      <div
+        v-if="appStore.hasOfflineVolumes && !isImmersiveShell"
+        class="mx-10 mt-3 rounded-lg border border-border bg-surface px-4 py-2 text-xs text-muted md:mx-[0.9rem]"
+        role="status"
+        data-test="offline-volume-banner"
+      >
+        {{
+          appStore.isReadOnlyOfflineMode
+            ? t('settings.storageBanner.allOffline')
+            : t('settings.storageBanner.partialOffline', { names: appStore.offlineVolumeNames.join('、') })
+        }}
+      </div>
       <main
         class="app-shell__main flex-1 min-h-0"
         :class="[

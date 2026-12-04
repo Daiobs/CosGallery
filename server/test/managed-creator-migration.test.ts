@@ -16,9 +16,12 @@ describe('000016 reversible managed-creator migration',()=>{
     try {
       // Removal history intentionally survives downgrade, so omit its newer
       // tables/triggers when constructing this synthetic pre-000016 fixture.
-      // Reconstruct the older fixture in reverse dependency order: 000023
+      // Reconstruct the older fixture in reverse dependency order: 000034's
+      // partial index references 000016's gallery_folder_id, and 000023
       // references 000022 state, whose triggers reference 000016 fields.
-      db.exec(schemaSql.replace(workRemovalSchemaSql,''));db.exec(evidenceDown);db.exec(sortDown);db.exec(catalogDown);db.exec(down);
+      db.exec(schemaSql.replace(workRemovalSchemaSql,''));
+      db.exec('DROP INDEX IF EXISTS idx_archive_local_creator_active_rel_ci;');
+      db.exec(evidenceDown);db.exec(sortDown);db.exec(catalogDown);db.exec(down);
       db.exec(`INSERT INTO archive_catalog_creators(id,canonical_name,normalized_name,preference,effective_rating,seed_source,seed_source_creator_id,created_at,updated_at)
         VALUES(42,'Historical','historical','liked','R18','hentaiclub','old-name','old-created','old-updated');
         INSERT INTO archive_catalog_creator_sources(creator_id,source,source_creator_id,source_display_name,metadata_json,first_seen_at,last_seen_at)

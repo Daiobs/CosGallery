@@ -19,6 +19,7 @@ import { assertNoLaterAdmissionCompletion } from './local-admission-later-comple
 import { assertNewAdmissionOwnership, admissionItemOwnershipGuard, foreignCaseCheckpointGuard } from './local-admission-plan-ownership.js';
 import { AdmissionReviewRequiredError, encodeAdmissionIssue, admissionErrorMessage, type AdmissionExecutionIssue } from './local-admission-execution-issue.js';
 import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
+import { assertPrimaryOnlyOperationSupportedIn6A } from '../db/storage-volume-bootstrap.js';
 import { storageService } from './storage-service.js';
 
 const leaf = z.string().min(1).refine(v => !/[\\/:\x00]/.test(v) && v!=='.' && v!=='..', 'A direct child directory name is required');
@@ -90,6 +91,7 @@ export class LocalFolderAdmissionService {
   }
 
   async preview(input:{creatorId:number;inputRoot:string;directories:string[];sourceEvidenceId?:number;acceptExistingVersion?:boolean}) {
+    assertPrimaryOnlyOperationSupportedIn6A(this.db, 'Local folder admission preview');
     if(!Number.isSafeInteger(input.creatorId)||input.creatorId<=0||!Array.isArray(input.directories)||!input.directories.length)throw Error('Explicit creator and non-empty directory scope required');
     if(input.acceptExistingVersion!==undefined&&typeof input.acceptExistingVersion!=='boolean')throw Error('acceptExistingVersion must be an explicit boolean');
     if(input.sourceEvidenceId!==undefined)new SourceEvidenceService(this.db).assertAdmissionReference(input.sourceEvidenceId,input.creatorId);
@@ -330,6 +332,7 @@ export class LocalFolderAdmissionService {
   /** Explicit historical cleanup never edits or silently upgrades the immutable plan. */
   async recycleAdvertisements(raw:unknown){
     assertStoragePersistentWritable(storageService, 'local folder admission advertisement recycling');
+    assertPrimaryOnlyOperationSupportedIn6A(this.db, 'Local folder admission advertisement recycling');
     if(this.db.isTransaction)throw Error('Advertisement recycling requires committed intent outside a caller transaction');
     return runAdmissionExclusive(this.db,async()=>{
       const request=advertisementRecycleSchema.parse(raw);this.idle();
@@ -383,6 +386,7 @@ export class LocalFolderAdmissionService {
   /** Record explicit, already-performed removals. Never deletes files or rewrites a plan. */
   async recover(raw:unknown,beforeVerify?:()=>Promise<void>){
     assertStoragePersistentWritable(storageService, 'local folder admission recovery');
+    assertPrimaryOnlyOperationSupportedIn6A(this.db, 'Local folder admission recovery');
     return runAdmissionExclusive(this.db,async()=>{
       this.idle();const request=recoverySchema.parse(raw);
       const saved=this.db.prepare('SELECT payload_json,content_hash FROM archive_local_admission_plans WHERE plan_id=?').get(request.planId) as {payload_json:string;content_hash:string}|undefined;
@@ -584,6 +588,7 @@ export class LocalFolderAdmissionService {
   /** Each DB checkpoint commits before/after a filesystem step, never pretending rename is part of SQLite. */
   async apply(raw:unknown,options:{stopAfterMove?:boolean;continueReviewable?:boolean}={}) {
     assertStoragePersistentWritable(storageService, 'local folder admission execution');
+    assertPrimaryOnlyOperationSupportedIn6A(this.db, 'Local folder admission execution');
     return runAdmissionExclusive(this.db,()=>this.applyConfirmed(raw,options));
   }
 

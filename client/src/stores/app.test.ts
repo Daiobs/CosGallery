@@ -687,4 +687,47 @@ describe('useAppStore locale preferences', () => {
       expect(store.scanCompletion).toBeNull();
     });
   });
+
+  describe('multi-volume offline status getters', () => {
+    beforeEach(() => {
+      setActivePinia(createPinia());
+    });
+
+    it('keeps SPA unlocked (isLibraryUnavailable=false) during cold-disk all-offline read-only mode', () => {
+      const store = useAppStore();
+      store.stats = {
+        ...createAppStatus(),
+        storage: { available: true, reason: null },
+        volumes: [
+          {
+            id: 1,
+            slug: 'primary',
+            displayName: 'Primary Disk',
+            isPrimary: true,
+            isEnabled: true,
+            isWritable: true,
+            accessMode: 'read_write',
+            state: 'offline_preserved',
+            online: false,
+            writable: false,
+            offlinePreserved: true,
+            blocked: false,
+            indexedFolderCount: 10,
+            indexedImageCount: 200
+          }
+        ],
+        hasOfflineVolumes: true,
+        offlineVolumeNames: ['Primary Disk'],
+        hasWritableOnlineVolume: false,
+        isReadOnlyOfflineMode: true
+      };
+
+      expect(store.isLibraryUnavailable).toBe(false);
+      expect(store.hasOfflineVolumes).toBe(true);
+      expect(store.offlineVolumeNames).toEqual(['Primary Disk']);
+      expect(store.hasWritableOnlineVolume).toBe(false);
+      expect(store.isReadOnlyOfflineMode).toBe(true);
+      expect(store.offlineVolumes).toHaveLength(1);
+    });
+  });
 });

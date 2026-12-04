@@ -1,11 +1,14 @@
 import { databaseManager, runInWriteTransaction, withImmediateTransaction } from './database.js';
+import { notifyLibraryIndexReset } from './library-reset-hooks.js';
 import { createUnchangedReadCache } from './unchanged-read-cache.js';
 import { searchVisiblePostMatches } from './media-search.js';
 import { invalidateGalleryStatisticsCache } from '../services/gallery-statistics-cache.js';
 import { effectivePostSortSql } from './work-sort-sql.js';
-import { getReelOriginalVersion } from '../utils/reel-source-version.js';
+import { getReelOriginalVersion, clearReelSourceVersionCache } from '../utils/reel-source-version.js';
 import { derivativeVersion, derivativeSourceVersion } from '../utils/derivative-version.js';
+import { tableExists } from './schema-compat.js';
 import {
+  LIBRARY_IDENTITY_SETTING_KEY,
   SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX,
   SCAN_DERIVATIVE_REPAIR_PENDING_SETTING_KEY,
   SHARE_SESSION_SECRET_SETTING_KEY
@@ -2910,7 +2913,7 @@ export const postRepository = {
         images.preview_path AS previewUrl,
         images.playback_strategy AS playbackStrategy,
         images.exif_json AS exifJson,
-        images.absolute_path AS originalUrl,
+        '' AS originalUrl,
         posts.sort_timestamp AS sortTimestamp,
         posts.taken_at AS takenAt,
         ${POST_SAVED_SELECT_SQL},
@@ -4300,6 +4303,23 @@ export const imageRepository = {
       .all() as unknown as ImageRecord[];
   },
 
+  listActiveForVolumes(volumeIds: readonly number[]): ImageRecord[] {
+    if (volumeIds.length === 0) {
+      return [];
+    }
+    const placeholders = volumeIds.map(() => '?').join(', ');
+    return database
+      .prepare(
+        `SELECT images.*
+         FROM images
+         JOIN folders ON folders.id = images.folder_id
+         WHERE images.is_deleted = 0
+           AND folders.volume_id IN (${placeholders})
+         ORDER BY images.folder_id ASC, images.sort_timestamp DESC, images.id DESC`
+      )
+      .all(...volumeIds) as unknown as ImageRecord[];
+  },
+
   iterateActiveRelocationCheck(): IterableIterator<
     Pick<ImageRecord, 'relative_path' | 'file_size' | 'mtime_ms' | 'extension'>
   > {
@@ -4513,7 +4533,28 @@ export const imageRepository = {
     ).all(fileSize, Math.round(mtimeMs), extension) as unknown as ImageRecord[];
   },
 
-  listSoftDeletedDerivativeCandidates(cutoffIso: string): Array<Pick<ImageRecord, 'id' | 'thumbnail_path' | 'preview_path'>> {
+  listSoftDeletedDerivativeCandidates(
+    cutoffIso: string,
+    onlineVolumeIds?: readonly number[]
+  ): Array<Pick<ImageRecord, 'id' | 'thumbnail_path' | 'preview_path'>> {
+    if (onlineVolumeIds !== undefined) {
+      if (onlineVolumeIds.length === 0) {
+        return [];
+      }
+      const placeholders = onlineVolumeIds.map(() => '?').join(', ');
+      return database.prepare(
+        `
+        SELECT images.id, images.thumbnail_path, images.preview_path
+        FROM images
+        JOIN folders ON folders.id = images.folder_id
+        WHERE images.is_deleted = 1
+          AND images.deleted_at IS NOT NULL
+          AND images.deleted_at <= ?
+          AND folders.volume_id IN (${placeholders})
+        ORDER BY images.id ASC
+        `
+      ).all(cutoffIso, ...onlineVolumeIds) as Array<Pick<ImageRecord, 'id' | 'thumbnail_path' | 'preview_path'>>;
+    }
     return database.prepare(
       `
       SELECT id, thumbnail_path, preview_path
@@ -5409,11 +5450,16 @@ export const maintenanceRepository = {
       DELETE FROM folders;
       DELETE FROM folder_scan_state;
       DELETE FROM scan_runs;
-      DELETE FROM app_settings WHERE key IN ('${SHARE_SESSION_SECRET_SETTING_KEY}', '${SCAN_DERIVATIVE_REPAIR_PENDING_SETTING_KEY}') OR key LIKE '${SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX}%';
+      DELETE FROM app_settings WHERE key IN ('${SHARE_SESSION_SECRET_SETTING_KEY}', '${SCAN_DERIVATIVE_REPAIR_PENDING_SETTING_KEY}', '${LIBRARY_IDENTITY_SETTING_KEY}') OR key LIKE '${SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX}%';
       DELETE FROM sqlite_sequence WHERE name IN ('folders', 'images', 'posts', 'scan_runs');
       `);
+      if (tableExists(databaseManager.connection, 'storage_volumes')) {
+        databaseManager.connection.prepare('UPDATE storage_volumes SET identity_meta_json = NULL').run();
+      }
     });
     invalidateGalleryStatisticsCache();
+    clearReelSourceVersionCache();
+    notifyLibraryIndexReset(databaseManager.connection);
   }
 };
 

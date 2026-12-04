@@ -5,6 +5,12 @@ import { z } from 'zod';
 
 import { appConfig } from '../config/env.js';
 import { databaseManager } from '../db/database.js';
+import {
+  assertCreatorVolumeInvariants,
+  CreatorVolumeInvariantError,
+  listVolumeRootPathsById,
+  PRIMARY_VOLUME_ID
+} from '../db/storage-volume-bootstrap.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { normalizeCreatorIdentity } from '../utils/creator-identity.js';
 import { ArchiveCatalogQueryService } from './archive-catalog-query-service.js';
@@ -378,8 +384,8 @@ export class ManagedCreatorService {
       if (!rootAbsolute || !absolute.startsWith(`${rootAbsolute}/`)) {
         throw new ManagedCreatorError(409, 'LOCAL_FOLDER_PATH_INVALID', '目录必须位于正式图库根目录内');
       }
-      const rows = this.database.prepare(`SELECT id,root_path,absolute_path,gallery_folder_id,creator_id FROM archive_catalog_local_creator_folders
-        WHERE is_active=1`).all() as Array<{id:number;root_path:string;absolute_path:string;gallery_folder_id:number|null;creator_id:number|null}>;
+      const rows = this.database.prepare(`SELECT id,volume_id,root_path,relative_path,absolute_path,gallery_folder_id,creator_id FROM archive_catalog_local_creator_folders
+        WHERE is_active=1`).all() as Array<{id:number;volume_id:number;root_path:string;relative_path:string;absolute_path:string;gallery_folder_id:number|null;creator_id:number|null}>;
       const matches = rows.filter(row => row.gallery_folder_id === folderId
         || normalizedAbsoluteCreatorPath(row.absolute_path) === absolute);
       if (matches.length > 1 || matches.some(row => row.gallery_folder_id !== null && row.gallery_folder_id !== folderId)) {
@@ -389,6 +395,21 @@ export class ManagedCreatorService {
       if (existing && existing.creator_id !== null && existing.creator_id !== creatorId) {
         throw new ManagedCreatorError(409, 'LOCAL_FOLDER_ALREADY_LINKED', '目录已有其他博主关系');
       }
+      const folderMeta = this.database.prepare('SELECT volume_id FROM folders WHERE id=?').get(folderId) as { volume_id?: number } | undefined;
+      const targetVolumeId = existing?.volume_id ?? folderMeta?.volume_id ?? PRIMARY_VOLUME_ID;
+      try {
+        assertCreatorVolumeInvariants(this.database, {
+          creatorId,
+          volumeId: targetVolumeId,
+          relativePath: existing?.relative_path ?? folder.folderPath,
+          excludeRowId: existing?.id
+        });
+      } catch (error) {
+        if (error instanceof CreatorVolumeInvariantError) {
+          throw new ManagedCreatorError(409, error.code, error.message);
+        }
+        throw error;
+      }
       if (existing) {
         const conflict = this.database.prepare(`SELECT 1 FROM archive_catalog_local_works local JOIN archive_catalog_works works ON works.id=local.work_id
           WHERE local.local_creator_folder_id=? AND works.creator_id<>? LIMIT 1`).get(existing.id, creatorId);
@@ -397,16 +418,19 @@ export class ManagedCreatorService {
           match_status='matched', match_method='manual', updated_at=? WHERE id=?`)
           .run(creatorId, folderId, new Date().toISOString(), existing.id);
       } else {
-        const style = /^[a-z]:[\\/]|^(?:\\\\|\/\/)/iu.test(this.galleryRoot) ? path.win32 : path.posix;
-        const root = style.resolve(this.galleryRoot);
+        const volumeId = targetVolumeId;
+        const volumeRoots = listVolumeRootPathsById(this.database);
+        const effectiveRoot = volumeRoots.get(volumeId) ?? this.galleryRoot;
+        const style = /^[a-z]:[\\/]|^(?:\\\\|\/\/)/iu.test(effectiveRoot) ? path.win32 : path.posix;
+        const root = style.resolve(effectiveRoot);
         const relative = style.relative(root, style.resolve(root, folder.folderPath));
         if (!relative || relative.startsWith('..') || style.isAbsolute(relative)) {
           throw new ManagedCreatorError(409, 'LOCAL_FOLDER_PATH_INVALID', '目录必须位于正式图库根目录内');
         }
         const timestamp = new Date().toISOString();
         this.database.prepare(`INSERT INTO archive_catalog_local_creator_folders
-          (creator_id,root_path,relative_path,absolute_path,folder_name,match_status,match_method,is_active,scanned_at,created_at,updated_at,gallery_folder_id)
-          VALUES (?,?,?,?,?,'matched','manual',1,?,?,?,?)`).run(creatorId, root, relative, style.resolve(root, folder.folderPath), folder.name,
+          (volume_id,creator_id,root_path,relative_path,absolute_path,folder_name,match_status,match_method,is_active,scanned_at,created_at,updated_at,gallery_folder_id)
+          VALUES (?,?,?,?,?,?,'matched','manual',1,?,?,?,?)`).run(volumeId, creatorId, root, relative, style.resolve(root, folder.folderPath), folder.name,
           timestamp, timestamp, timestamp, folderId);
       }
       return this.requireCreator(creatorId);

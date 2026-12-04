@@ -3,7 +3,8 @@ export const workRemovalSchemaSql = `
 CREATE TABLE IF NOT EXISTS removal_operations (
  operation_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target_id INTEGER NOT NULL,
  mode TEXT NOT NULL, state TEXT NOT NULL, payload_json TEXT NOT NULL,
- created_at TEXT NOT NULL, updated_at TEXT NOT NULL, error TEXT
+ created_at TEXT NOT NULL, updated_at TEXT NOT NULL, error TEXT,
+ volume_id INTEGER NULL REFERENCES storage_volumes(id), volume_uuid TEXT NULL
 );
 CREATE TABLE IF NOT EXISTS work_removals (
  work_id INTEGER PRIMARY KEY REFERENCES archive_catalog_works(id),
@@ -15,6 +16,7 @@ CREATE TABLE IF NOT EXISTS work_removal_paths (
  work_id INTEGER NOT NULL REFERENCES archive_catalog_works(id),
  local_work_id INTEGER NOT NULL REFERENCES archive_catalog_local_works(id),
  absolute_path TEXT NOT NULL, relative_path TEXT NOT NULL,
+ volume_id INTEGER NULL REFERENCES storage_volumes(id),
  PRIMARY KEY(work_id,local_work_id)
 );
 CREATE TABLE IF NOT EXISTS media_trash_entries (
@@ -35,6 +37,8 @@ CREATE TABLE IF NOT EXISTS media_fulfillment_adjustments (
 );
 CREATE INDEX IF NOT EXISTS idx_media_fulfillment_adjustments_latest ON media_fulfillment_adjustments(fulfillment_id,id DESC);
 CREATE INDEX IF NOT EXISTS idx_work_removal_paths_relative_path ON work_removal_paths(relative_path);
+CREATE INDEX IF NOT EXISTS idx_work_removal_paths_volume_rel ON work_removal_paths(volume_id,relative_path);
+CREATE INDEX IF NOT EXISTS idx_removal_operations_volume_state ON removal_operations(volume_id,state);
 CREATE INDEX IF NOT EXISTS idx_media_trash_entries_active_post ON media_trash_entries(active,post_id,image_id);
 CREATE INDEX IF NOT EXISTS idx_media_trash_entries_active_image ON media_trash_entries(active,image_id);
 CREATE TRIGGER IF NOT EXISTS work_removal_dirty_insert AFTER INSERT ON work_removals BEGIN

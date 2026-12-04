@@ -2,6 +2,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { assertPathNotRemoved, assertWorkNotRemoved } from './work-removal-guards.js';
+import { assertCreatorVolumeInvariants, resolveVolumeIdByRootPath } from '../db/storage-volume-bootstrap.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 
 export type LocalIdentityInput = {
@@ -77,12 +78,28 @@ export class WorkIdentityService {
       const creatorPath = path.resolve(input.rootPath,input.creatorFolderName);
       const relative = input.relativePath.replaceAll('\\','/').replace(new RegExp('^' + input.creatorFolderName.replace(/[.*+?^${}()|[\]\\]/g,'\\$&') + '/'),'');
       if (relative.includes('/') || relative === '..' || path.resolve(creatorPath,relative) !== path.resolve(input.absolutePath)) throw new Error('Only an explicit direct work directory can be registered');
-      const folder = this.database.prepare('SELECT id,creator_id FROM archive_catalog_local_creator_folders WHERE root_path=? AND relative_path=?')
-        .get(path.resolve(input.rootPath),input.creatorFolderName) as {id:number;creator_id:number|null}|undefined;
+      const resolvedRoot = path.resolve(input.rootPath);
+      const volumeId = resolveVolumeIdByRootPath(this.database, resolvedRoot).volumeId;
+      const folder = (
+        this.database.prepare(
+          'SELECT id,creator_id FROM archive_catalog_local_creator_folders WHERE volume_id=? AND relative_path=? AND is_active=1 LIMIT 1'
+        ).get(volumeId, input.creatorFolderName) ??
+        this.database.prepare(
+          'SELECT id,creator_id FROM archive_catalog_local_creator_folders WHERE root_path=? AND relative_path=? ORDER BY is_active DESC, id DESC LIMIT 1'
+        ).get(resolvedRoot, input.creatorFolderName)
+      ) as {id:number;creator_id:number|null}|undefined;
       if (folder && folder.creator_id !== input.creatorId) throw new Error('Creator directory is already owned by another identity');
+      if (!folder) {
+        assertCreatorVolumeInvariants(this.database, {
+          creatorId: input.creatorId,
+          volumeId,
+          relativePath: input.creatorFolderName,
+          allowTransitionalManualAdmission: true
+        });
+      }
       const folderId = folder?.id ?? Number(this.database.prepare(`INSERT INTO archive_catalog_local_creator_folders
-        (creator_id,root_path,relative_path,absolute_path,folder_name,match_status,match_method,scanned_at)
-        VALUES(?,?,?,?,?,'matched','manual-admission',CURRENT_TIMESTAMP)`).run(input.creatorId,path.resolve(input.rootPath),input.creatorFolderName,creatorPath,input.creatorFolderName).lastInsertRowid);
+        (volume_id,creator_id,root_path,relative_path,absolute_path,folder_name,match_status,match_method,scanned_at)
+        VALUES(?,?,?,?,?,?,'matched','manual-admission',CURRENT_TIMESTAMP)`).run(volumeId,input.creatorId,resolvedRoot,input.creatorFolderName,creatorPath,input.creatorFolderName).lastInsertRowid);
       const existing = this.database.prepare('SELECT id,work_id FROM archive_catalog_local_works WHERE local_creator_folder_id=? AND relative_path=?').get(folderId,relative) as {id:number;work_id:number|null}|undefined;
       if (existing) throw new Error('Target local directory already has an identity; use its existing plan');
       const localId = Number(this.database.prepare(`INSERT INTO archive_catalog_local_works

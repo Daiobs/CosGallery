@@ -3,27 +3,108 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync, backup } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import { ApplicationRecoveryConfig, RecoveryPoint, RecoveryReason, RecoveryPointError, readRecoveryPoints } from './application-recovery-core.js';
+import {
+  ApplicationRecoveryConfig,
+  RecoveryPoint,
+  RecoveryReason,
+  RecoveryPointError,
+  readRecoveryPoints,
+  type RecoveryStorageSummary
+} from './application-recovery-core.js';
 import { diskSpaceGuard, estimateSqliteTotalBytesSync, InsufficientDiskSpaceError } from './disk-space-guard.js';
 import { LocalIngestPasswordStore } from './local-ingest-password-store.js';
 import { hardenPrivateDirectory } from '../utils/private-fs-acl.js';
 import { getCurrentProcessIdentity, isLockOwnerAlive, type LockOwnerDescriptor, type ProcessIdentity } from '../utils/process-identity.js';
+import {
+  recordBackupTargetBindingBestEffort,
+  verifyBackupTargetMedium
+} from './backup-target-identity.js';
 
 const fail = (code: string, message: string): never => { throw new RecoveryPointError(code, message); };
-const contained = (parent: string, child: string) => { const relative = path.relative(parent, child); return !relative || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative)); };
-function resolved(value: string): string {
+const normalizeForContain = (value: string) => (process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value));
+const contained = (parent: string, child: string) => {
+  const relative = path.relative(normalizeForContain(parent), normalizeForContain(child));
+  return !relative || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
+};
+function resolved(
+  value: string,
+  missingRootCode = 'RECOVERY_UNSAFE_PATH',
+  missingRootMessage = '无法核对恢复点目录。',
+  options?: { requireWritableAncestor?: boolean }
+): string {
   if (!path.isAbsolute(value)) return fail('RECOVERY_UNSAFE_PATH', '恢复点路径必须由实例配置解析为绝对路径。');
   let cursor = path.resolve(value);
   const suffix: string[] = [];
-  while (!fs.existsSync(cursor)) { suffix.unshift(path.basename(cursor)); const parent = path.dirname(cursor); if (parent === cursor) return fail('RECOVERY_UNSAFE_PATH', '无法核对恢复点目录。'); cursor = parent; }
+  while (!fs.existsSync(cursor)) {
+    suffix.unshift(path.basename(cursor));
+    const parent = path.dirname(cursor);
+    if (parent === cursor) return fail(missingRootCode, missingRootMessage);
+    cursor = parent;
+  }
+  if (suffix.length > 0) {
+    try {
+      if (!fs.statSync(cursor).isDirectory()) {
+        return fail(missingRootCode, missingRootMessage);
+      }
+    } catch {
+      return fail(missingRootCode, missingRootMessage);
+    }
+  }
+  if (options?.requireWritableAncestor) {
+    try {
+      fs.accessSync(cursor, fs.constants.W_OK);
+    } catch {
+      return fail(missingRootCode, missingRootMessage);
+    }
+  }
+  return path.join(fs.realpathSync(cursor), ...suffix);
+}
+/**
+ * Resolve a forbidden root for overlap checks without failing when an offline cold-disk volume
+ * (e.g. an unmounted drive letter) is absent on the filesystem.
+ */
+function resolveForOverlapCheck(value: string): string {
+  if (!path.isAbsolute(value)) return fail('RECOVERY_UNSAFE_PATH', '恢复点路径必须由实例配置解析为绝对路径。');
+  let cursor = path.resolve(value);
+  const suffix: string[] = [];
+  while (!fs.existsSync(cursor)) {
+    suffix.unshift(path.basename(cursor));
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      // Unmounted drive or absent cold-disk root: fall back to pure lexical normalization.
+      return path.resolve(value);
+    }
+    cursor = parent;
+  }
   return path.join(fs.realpathSync(cursor), ...suffix);
 }
 export function validateRecoveryRoot(config: ApplicationRecoveryConfig): string {
-  const root = resolved(config.backupRoot);
+  const root = resolved(
+    config.backupRoot,
+    'RECOVERY_BACKUP_ROOT_UNAVAILABLE',
+    '备份目录所在磁盘未连接或不可用。',
+    { requireWritableAncestor: true }
+  );
   if (root === path.parse(root).root || fs.existsSync(root) && !fs.lstatSync(root).isDirectory()) return fail('RECOVERY_UNSAFE_PATH', '恢复点目录不可用。');
-  const protectedPaths = [config.sourceDbPath, ...config.forbiddenRoots, ...(config.privateRoot ? [config.privateRoot] : []), ...config.configFiles.map(file => file.path)];
-  for (const item of protectedPaths) {
+  const dbDir = path.isAbsolute(config.sourceDbPath) ? path.dirname(path.resolve(config.sourceDbPath)) : undefined;
+  const mediumCheck = verifyBackupTargetMedium({
+    backupRoot: root,
+    dbDir,
+    requireDistinctMount: config.requireDistinctMount === true
+  });
+  if (!mediumCheck.ok) {
+    return fail(
+      mediumCheck.code ?? 'RECOVERY_BACKUP_ROOT_UNAVAILABLE',
+      mediumCheck.sanitizedReason ?? '备份目录所在磁盘未连接或不可用。'
+    );
+  }
+  const strictProtectedPaths = [config.sourceDbPath, ...(config.privateRoot ? [config.privateRoot] : []), ...config.configFiles.map(file => file.path)];
+  for (const item of strictProtectedPaths) {
     const actual = resolved(item);
+    if (contained(root, actual) || contained(actual, root)) return fail('RECOVERY_UNSAFE_PATH', '恢复点目录与数据库、配置、媒体或对外目录重叠。');
+  }
+  for (const item of config.forbiddenRoots) {
+    const actual = resolveForOverlapCheck(item);
     if (contained(root, actual) || contained(actual, root)) return fail('RECOVERY_UNSAFE_PATH', '恢复点目录与数据库、配置、媒体或对外目录重叠。');
   }
   return root;
@@ -84,10 +165,60 @@ export function validateRecoveryDatabase(filename: string, expected: ReturnType<
     return { integrity: 'ok' as const, foreignKeys: 0 as const, tables: actual.tables.length };
   } finally { db.close(); }
 }
-function validateSnapshotConfiguration(filename: string, partial: string, config: ApplicationRecoveryConfig): boolean {
+function validateSnapshotConfiguration(
+  filename: string,
+  partial: string,
+  config: ApplicationRecoveryConfig
+): { snapshotHasPasswordDecision: boolean; storageSummary?: RecoveryStorageSummary } {
   const db = new DatabaseSync(filename, { readOnly: true });
   try {
-    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_settings'").get()) return false;
+    const roots: string[] = [];
+    let storageSummary: RecoveryStorageSummary | undefined;
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_volumes'").get()) {
+      const volumeRows = db
+        .prepare(
+          `SELECT id, slug, driver_kind, is_primary, volume_uuid, root_path, waiting_root_path, processing_root_path
+           FROM storage_volumes
+           ORDER BY sort_order ASC, id ASC`
+        )
+        .all() as Array<{
+          id: number;
+          slug: string;
+          driver_kind: string;
+          is_primary: number;
+          volume_uuid: string;
+          root_path: string | null;
+          waiting_root_path: string | null;
+          processing_root_path: string | null;
+        }>;
+      for (const vol of volumeRows) {
+        for (const candidate of [vol.root_path, vol.waiting_root_path, vol.processing_root_path]) {
+          if (typeof candidate === 'string' && candidate && candidate !== '__PENDING_PRIMARY_BOOTSTRAP__') {
+            roots.push(candidate);
+          }
+        }
+      }
+      if (volumeRows.length > 0) {
+        // Persist strictly non-sensitive volume metadata (zero host paths) in recovery metadata.json.
+        storageSummary = {
+          volumeCount: volumeRows.length,
+          volumes: volumeRows.map((vol) => ({
+            id: Number(vol.id),
+            slug: String(vol.slug),
+            driverKind: String(vol.driver_kind),
+            isPrimary: Number(vol.is_primary) === 1,
+            volumeUuid: String(vol.volume_uuid)
+          }))
+        };
+      }
+    }
+
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_settings'").get()) {
+      if (roots.length > 0) {
+        validateRecoveryRoot({ ...config, forbiddenRoots: [...config.forbiddenRoots, ...roots] });
+      }
+      return { snapshotHasPasswordDecision: false, storageSummary };
+    }
     const get = (key: string) => db.prepare('SELECT value FROM app_settings WHERE key=?').get(key)?.value;
     const password = get('local_ingest.archive_password');
     if (typeof password === 'string') {
@@ -95,7 +226,6 @@ function validateSnapshotConfiguration(filename: string, partial: string, config
       try { new LocalIngestPasswordStore(path.join(partial, 'private')).decrypt(password); }
       catch { return fail('RECOVERY_KEY_MISMATCH', '副本中的加密配置缺少匹配密钥，恢复点未发布。'); }
     }
-    const roots: string[] = [];
     const setting = get('local_ingest.settings');
     if (typeof setting === 'string') {
       let parsed: Record<string, unknown>;
@@ -107,7 +237,7 @@ function validateSnapshotConfiguration(filename: string, partial: string, config
     validateRecoveryRoot({ ...config, forbiddenRoots: [...config.forbiddenRoots, ...roots] });
     // A validated stored password or explicit disabled decision takes precedence
     // over the environment, exactly as LocalIngestSettingsService.passwordState.
-    return typeof password === 'string';
+    return { snapshotHasPasswordDecision: typeof password === 'string', storageSummary };
   } finally { db.close(); }
 }
 function acquire(
@@ -210,7 +340,7 @@ export async function generateRecoveryPoint(config: ApplicationRecoveryConfig, r
     }
     const validationStart = performance.now();
     const validation = validateRecoveryDatabase(destination, expected);
-    const snapshotHasPasswordDecision = validateSnapshotConfiguration(destination, partial, config);
+    const { snapshotHasPasswordDecision, storageSummary } = validateSnapshotConfiguration(destination, partial, config);
     const validationMs = performance.now() - validationStart;
     if (JSON.stringify(inventory(source)) !== JSON.stringify(expected) || JSON.stringify(collectInputs(config)) !== JSON.stringify(inputs)) return fail('RECOVERY_CONFIG_CHANGED', '生成期间结构、配置或密钥发生变化，请重试；旧恢复点保持。');
     source.close(); source = undefined;
@@ -222,9 +352,26 @@ export async function generateRecoveryPoint(config: ApplicationRecoveryConfig, r
     // Refine only this snapshot's published explanation, never the captured
     // inputs used by the configuration/key change checks above.
     const effectiveGaps = snapshotHasPasswordDecision ? inputs.gaps.filter(gap => gap !== 'Process-injected LOCAL_INGEST_ARCHIVE_PASSWORD must be restored separately; its value is not exported.') : inputs.gaps;
-    const point: RecoveryPoint = { format: 'cosgallery-application-recovery-v1', id, status: 'success', reason, startedAt, completedAt: new Date().toISOString(), instanceId: config.instanceId, codeVersion: config.codeVersion, schemaVersions: expected.schemaVersions, files, configuration: { complete: !effectiveGaps.length, gaps: effectiveGaps }, validation, timings: { backupMs, validationMs, totalMs: performance.now() - started }, bytes: files.reduce((n, file) => n + file.bytes, 0) };
+    const point: RecoveryPoint = {
+      format: 'cosgallery-application-recovery-v1',
+      id,
+      status: 'success',
+      reason,
+      startedAt,
+      completedAt: new Date().toISOString(),
+      instanceId: config.instanceId,
+      codeVersion: config.codeVersion,
+      schemaVersions: expected.schemaVersions,
+      files,
+      configuration: { complete: !effectiveGaps.length, gaps: effectiveGaps },
+      validation,
+      timings: { backupMs, validationMs, totalMs: performance.now() - started },
+      bytes: files.reduce((n, file) => n + file.bytes, 0),
+      ...(storageSummary ? { storageSummary } : {})
+    };
     fs.writeFileSync(path.join(partial, 'metadata.json'), JSON.stringify(point, null, 2), { flag: 'wx', mode: 0o600 });
     fs.renameSync(partial, path.join(root, id));
+    recordBackupTargetBindingBestEffort(root, config.sourceDbPath);
     // Publication is complete before retention. Cleanup failure never invalidates a usable point.
     try { applyRecoveryRetention(root, config.instanceId, config.automatic?.retainDaily, config.automatic?.retainWeekly); } catch { /* Keep more recovery points on cleanup failure. */ }
     return point;

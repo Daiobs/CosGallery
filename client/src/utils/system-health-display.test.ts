@@ -231,4 +231,64 @@ describe('system-health-display helpers', () => {
     expect(formatDiagnosticBytes(2048)).toBe('2.00 KiB');
     expect(formatDiagnosticBytes(5 * 1024 * 1024 * 1024)).toBe('5.00 GiB');
   });
+
+  it('recognizes multi-volume offline/blocked API errors and #2=B readiness scenarios', () => {
+    const i18n = createFoldergramI18n('zh');
+    const t = (key: string, params?: Record<string, unknown>) => i18n.global.t(key, params ?? {});
+
+    expect(
+      formatSystemApiError(new RequestError('Offline', 503, { code: 'VOLUME_OFFLINE' }), t).summary
+    ).toContain('离线');
+    expect(
+      formatSystemApiError(new RequestError('Paused', 503, { code: 'VOLUME_DISABLED' }), t).summary
+    ).toContain('冻结只读');
+    expect(
+      formatSystemApiError(new RequestError('Blocked', 409, { code: 'VOLUME_IDENTITY_BLOCKED' }), t).summary
+    ).toContain('校验受阻');
+    expect(
+      formatSystemApiError(new RequestError('Backup offline', 503, { code: 'RECOVERY_BACKUP_ROOT_UNAVAILABLE' }), t).summary
+    ).toContain('备份目录');
+
+    // Scenario 1: partial cold disk offline with online >= 1 -> ready (not degraded)
+    const partialOffline = makeHealth({
+      ok: true,
+      readiness: 'ready',
+      readinessDetail: 'degraded_offline_volumes',
+      storage: {
+        available: true,
+        reason: null,
+        usingInMemoryDatabase: false,
+        persistenceMode: 'persistent',
+        libraryIdentityState: 'verified',
+        mode: 'multi_volume',
+        volumeSummary: { totalEnabled: 2, online: 1, offlinePreserved: 1, blocked: 0, writableOnline: 1, disabled: 0 }
+      }
+    });
+    expect(isHealthDegraded(partialOffline)).toBe(false);
+    expect(getHealthIssueCodes(partialOffline)).toEqual([]);
+
+    // Scenario 2: all volumes offline_preserved -> degraded_all_offline_readonly while libraryReadable stays true
+    const allOffline = makeHealth({
+      ok: false,
+      readiness: 'degraded',
+      readinessDetail: 'degraded_all_offline_readonly',
+      storage: {
+        available: true,
+        reason: 'All configured storage volumes are offline.',
+        usingInMemoryDatabase: false,
+        persistenceMode: 'persistent',
+        libraryIdentityState: 'verified',
+        mode: 'multi_volume',
+        volumeSummary: { totalEnabled: 2, online: 0, offlinePreserved: 2, blocked: 0, writableOnline: 0, disabled: 0 }
+      },
+      capabilities: {
+        databaseWritable: true,
+        libraryReadable: true,
+        libraryMutationsAllowed: false,
+        draining: false
+      }
+    });
+    expect(isHealthDegraded(allOffline)).toBe(true);
+    expect(getHealthIssueCodes(allOffline)).toEqual(['all_volumes_offline']);
+  });
 });

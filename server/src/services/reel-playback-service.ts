@@ -3,13 +3,13 @@ import path from 'node:path';
 import { appConfig } from '../config/env.js';
 import { postRepository } from '../db/repositories.js';
 import { derivativeSourceVersion, hasCurrentDerivative, imageDerivativeVersion, SourceIndexOutdatedError } from '../utils/derivative-version.js';
-import { resolveOriginalPath } from '../utils/media-paths.js';
 import { safeJoin } from '../utils/path-utils.js';
 import { scannerService } from './scanner-service.js';
 import { getMimeTypeFromExtension, SUPPORTED_VIDEO_EXTENSIONS } from '../utils/image-utils.js';
 import { inspectReelVideo } from './reel-video-format.js';
-import { getReelOriginalVersion, getReelRemuxLocation } from '../utils/reel-source-version.js';
-export { getReelOriginalVersion, getReelRemuxLocation } from '../utils/reel-source-version.js';
+import { getReelOriginalVersion, getReelRemuxCandidateLocations, getReelRemuxLocation } from '../utils/reel-source-version.js';
+import { buildVolumeAvailabilityError, VolumeAvailabilityError, volumeResolver } from './volume-resolver.js';
+export { getReelOriginalVersion, getReelRemuxCandidateLocations, getReelRemuxLocation } from '../utils/reel-source-version.js';
 
 export class ReelPlaybackError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) { super(message); }
@@ -74,21 +74,38 @@ export async function resolveReelPlayback(id: number, inspectFallback = false, i
     remuxMimeType: null,
     remuxReady: false
   };
-  const remux = getReelRemuxLocation(initial);
-  result.remuxReady = await hasCurrentDerivative(remux.output, remux.version);
-  recheck();
-  if (result.remuxReady) {
-    result.remuxUrl = `${base}/remux?v=${remux.version}`;
-    result.remuxMimeType = 'video/mp4';
+  const remuxCandidates = getReelRemuxCandidateLocations(initial);
+  const primaryRemux = remuxCandidates[0]!;
+  for (const candidate of remuxCandidates) {
+    if (await hasCurrentDerivative(candidate.output, candidate.version)) {
+      result.remuxReady = true;
+      result.remuxUrl = `${base}/remux?v=${candidate.version}`;
+      result.remuxMimeType = 'video/mp4';
+      break;
+    }
   }
+  recheck();
   // A cache hit does not displace a compatible original. Preview-only media can
   // still use a reliable cache without requiring the source disk to be online.
   if (scannerService.isLibraryRebuildRequired()) {
     if (previewReady || result.remuxReady) return result;
     throw new ReelPlaybackError(409, 'LIBRARY_REBUILD_REQUIRED', 'Library rebuild required before resolving original media.');
   }
+  const volumeInfo = volumeResolver.getVolumeForFolder(initial.folder_id);
+  if (volumeInfo && !volumeInfo.online) {
+    if (previewReady || result.remuxReady) return result;
+    throw buildVolumeAvailabilityError(volumeInfo);
+  }
   let source: string;
-  try { source = resolveOriginalPath(initial.relative_path); } catch { throw notFound(); }
+  try {
+    source = volumeResolver.assertOnlineLocalPathForImage(initial).absolutePath;
+  } catch (error) {
+    if (error instanceof VolumeAvailabilityError) {
+      if (previewReady || result.remuxReady) return result;
+      throw error;
+    }
+    throw notFound();
+  }
   let stat;
   try { stat = await fs.stat(source); } catch (error) {
     if (error && typeof error === 'object' && 'code' in error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
@@ -120,7 +137,7 @@ export async function resolveReelPlayback(id: number, inspectFallback = false, i
     }
     recheck();
     if (format.mode === 'remux' || (format.mode === 'original' && format.mimeType === 'video/mp4')) {
-      result.remuxUrl = `${base}/remux?v=${remux.version}`;
+      result.remuxUrl = `${base}/remux?v=${primaryRemux.version}`;
       result.remuxMimeType = 'video/mp4';
     }
   }

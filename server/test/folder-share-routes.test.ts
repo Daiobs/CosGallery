@@ -189,6 +189,7 @@ describe.sequential('folder share API routes', () => {
     }, carouselItems.map((image, index) => ({ imageId: image.id, position: index + 1 })));
 
     await fs.mkdir(path.join(tempRoot, 'gallery', 'folder-a'), { recursive: true });
+    await fs.mkdir(path.join(tempRoot, 'gallery', 'folder-a', 'carousels', 'trip'), { recursive: true });
     await fs.mkdir(path.join(tempRoot, 'gallery', 'folder-b'), { recursive: true });
 
     const tinyJpeg = await sharp({

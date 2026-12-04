@@ -20,6 +20,7 @@ import {
 } from '../constants/app-setting-keys.js';
 import { appConfig } from '../config/env.js';
 import { databaseManager, runInWriteTransaction, withImmediateTransaction } from '../db/database.js';
+import { assertPrimaryOnlyOperationSupportedIn6A } from '../db/storage-volume-bootstrap.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { runWithAdmissionBarrier } from './local-admission-lock.js';
 import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js';
@@ -1056,6 +1057,7 @@ class ScannerService {
 
   async scanAll(reason = 'manual', options: EnqueueScanOptions = {}): Promise<ScanRunResult | undefined> {
     shutdownCoordinator.assertNotDraining('library scan');
+    assertPrimaryOnlyOperationSupportedIn6A(databaseManager.connection, 'Full library scan');
     const resolvedOptions = resolveFullScanOptions({
       allowDerivativeMigration: reason !== 'startup' && !reason.startsWith('watcher'),
       ...options
@@ -1175,6 +1177,7 @@ class ScannerService {
     reason = 'local-ingest',
     options: EnqueueScanOptions & { workFolderName?: string } = {}
   ): Promise<CosCreatorScanResult | undefined> {
+    assertPrimaryOnlyOperationSupportedIn6A(databaseManager.connection, 'Creator-scoped scan');
     if (!appConfig.cosGalleryMode) {
       throw new Error('Creator-scoped scans are only available in CosGallery mode');
     }
@@ -1279,6 +1282,7 @@ class ScannerService {
 
   async rebuildLibraryIndex(reason = 'rebuild'): Promise<ScanRunResult | undefined> {
     shutdownCoordinator.assertNotDraining('library index rebuild');
+    assertPrimaryOnlyOperationSupportedIn6A(databaseManager.connection, 'Library index rebuild');
     maintenanceRepository.assertLibraryIndexResetAllowed();
     assertValidStorageTopology(buildAppStorageTopologySnapshot());
     const storageState = storageService.refreshAvailability();
@@ -1302,6 +1306,7 @@ class ScannerService {
 
   async rebuildThumbnails(reason = 'rebuild-thumbnails'): Promise<ScanRunResult | undefined> {
     shutdownCoordinator.assertNotDraining('thumbnail rebuild');
+    assertPrimaryOnlyOperationSupportedIn6A(databaseManager.connection, 'Thumbnail rebuild');
     assertStoragePersistentWritable(storageService, 'thumbnail rebuild');
     if (this.isLibraryRebuildRequired()) {
       throw new Error(LIBRARY_REBUILD_REQUIRED_MESSAGE);
@@ -1313,6 +1318,7 @@ class ScannerService {
 
   async scanChangedPaths(relativePaths: string[], reason = 'watcher'): Promise<ScanRunResult | undefined> {
     shutdownCoordinator.assertNotDraining('incremental library scan');
+    assertPrimaryOnlyOperationSupportedIn6A(databaseManager.connection, 'Incremental library scan');
     if (relativePaths.length === 0) {
       return scanRunRepository.latest();
     }

@@ -23,6 +23,7 @@ import {
   ACCENT_COLORS,
   type AccentColor,
   type AppStatus,
+  type AppStatusVolumeItem,
   type FeedMode,
   type FolderImageOrder,
   type ReelsFeedMode,
@@ -170,6 +171,20 @@ export const useAppStore = defineStore('app', {
   getters: {
     isLibraryUnavailable: (state) => state.stats?.storage.available === false,
     libraryUnavailableReason: (state) => state.stats?.storage.reason ?? 'Configured library storage is unavailable.',
+    storageVolumes: (state): AppStatusVolumeItem[] => state.stats?.volumes ?? [],
+    offlineVolumes: (state): AppStatusVolumeItem[] =>
+      (state.stats?.volumes ?? []).filter((volume) => volume.offlinePreserved || volume.state === 'disabled'),
+    hasOfflineVolumes: (state): boolean =>
+      state.stats?.hasOfflineVolumes === true ||
+      (state.stats?.volumes ?? []).some((volume) => volume.offlinePreserved || volume.state === 'disabled'),
+    offlineVolumeNames: (state): string[] =>
+      state.stats?.offlineVolumeNames ??
+      (state.stats?.volumes ?? [])
+        .filter((volume) => volume.offlinePreserved || volume.state === 'disabled')
+        .map((volume) => volume.displayName),
+    hasWritableOnlineVolume: (state): boolean =>
+      state.stats?.hasWritableOnlineVolume ?? state.stats?.storage.available !== false,
+    isReadOnlyOfflineMode: (state): boolean => state.stats?.isReadOnlyOfflineMode === true,
     isLibraryRebuildRequired: (state) => state.stats?.libraryIndex.rebuildRequired === true,
     isScanning: (state) => state.stats?.scan.isScanning === true,
     isRebuilding: (state) => state.stats?.scan.isScanning === true && state.stats?.scan.scanReason === 'rebuild',

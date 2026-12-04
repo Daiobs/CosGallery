@@ -113,7 +113,7 @@ describe.sequential('W2-S2B & NEW-11 startup handoff, readiness probe, and admin
         schemaSignature: string;
       };
       expect(stamp.version).toBe(1);
-      expect(stamp.latestMigrationVersion).toBe('000033');
+      expect(stamp.latestMigrationVersion).toBe('000034');
       expect(stamp.schemaSignature).toMatch(/^[a-f0-9]{64}$/);
 
       // 2. Armed server startup (simulating index.ts -> databaseManager.connection) skips duplicate integrity_check
@@ -232,14 +232,23 @@ describe.sequential('W2-S2B & NEW-11 startup handoff, readiness probe, and admin
 
       const readyRes = await requestTestApp(app, 'GET', '/api/ready');
       expect(readyRes.status).toBe(200);
-      expect(readyRes.body).toEqual({
-        ok: true,
-        readiness: 'ready',
-        persistenceMode: 'persistent',
-        libraryIdentityState: 'uninitialized',
-        authState: 'enabled',
-        writable: true
-      });
+      expect(readyRes.body).toEqual(
+        expect.objectContaining({
+          ok: true,
+          readiness: 'ready',
+          readinessDetail: 'ready',
+          persistenceMode: 'persistent',
+          libraryIdentityState: 'uninitialized',
+          authState: 'enabled',
+          writable: true,
+          volumeSummary: expect.objectContaining({
+            totalEnabled: 1,
+            online: 1,
+            offlinePreserved: 0,
+            blocked: 0
+          })
+        })
+      );
 
       // Zero disk writes check.
       const afterStat = await fs.stat(dbPath);

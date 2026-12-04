@@ -28,6 +28,10 @@ import { derivativeVersion as buildDerivativeVersion, imageDerivativeVersion } f
 import { isPublishedDerivativeFile } from '../utils/derivative-spec.js';
 import { appConfig } from '../config/env.js';
 import { databaseManager } from '../db/database.js';
+import {
+  assertPrimaryOnlyOperationSupportedIn6A,
+  PRIMARY_VOLUME_ID
+} from '../db/storage-volume-bootstrap.js';
 import { getGalleryStatistics } from '../db/gallery-statistics-repository.js';
 import { getCachedGalleryStatistics, invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { createReelQueuePager, ReelQueueExpiredError } from './reel-queue.js';
@@ -78,7 +82,6 @@ import { buildMonthDayKey, countFeedBursts, diversifyFeedCandidates, groupFeedBu
 import { shouldPreferMomentRail, type FeedRailKind } from '../utils/feed-rail-utils.js';
 import { parseNestedFolderTitleFormatSetting, serializeNestedFolderTitleFormatSetting } from '../utils/folder-title-format.js';
 import { isSupportedMediaFile } from '../utils/image-utils.js';
-import { resolveOriginalPath } from '../utils/media-paths.js';
 import { getLeafPathName, getParentRelativePath, getPathBreadcrumb, isHiddenPath } from '../utils/path-utils.js';
 import { buildReelQueue, shuffleReelCandidates, type ReelAffinitySignals } from '../utils/reels-utils.js';
 import { parseTreatStoriesAsFoldersSetting, serializeTreatStoriesAsFoldersSetting } from '../utils/stories-utils.js';
@@ -86,6 +89,8 @@ import { scannerService } from './scanner-service.js';
 import { storageService } from './storage-service.js';
 import { geodataService, placeResolutionService } from './place-service.js';
 import { permanentDeletionService } from './permanent-deletion-service.js';
+import { volumeRegistryService } from './volume-registry-service.js';
+import { buildVolumeAvailabilityError, VolumeAvailabilityError, volumeResolver } from './volume-resolver.js';
 
 type FeedMode = 'recent' | 'rediscover' | 'random';
 type ReelsFeedMode = 'recommended' | 'recent' | 'random';
@@ -362,8 +367,11 @@ function resolveOriginalMediaFile(id: number): { path: string; filename: string 
 
   let resolvedPath: string;
   try {
-    resolvedPath = resolveOriginalPath(detail.relative_path);
-  } catch {
+    resolvedPath = volumeResolver.assertOnlineLocalPathForImage(detail).absolutePath;
+  } catch (error) {
+    if (error instanceof VolumeAvailabilityError) {
+      throw error;
+    }
     return null;
   }
 
@@ -877,7 +885,11 @@ function mapSharedFeedImage(image: IndexedFeedImage): SharedFeedItem {
 
 function mapImageDetail(image: IndexedImageDetail): ImageDetail {
   const { derivativeSourceVersion, playbackStrategy, exifJson, placeId, placeSlug, placeName, placeKind, placeIsApproximate, isSaved, mediaItems, itemCount, ...rest } = image as any;
-  const useOriginalForImages = appConfig.imageDetailSource === 'original';
+  const volumeInfo = volumeResolver.getVolumeForFolder(rest.folderId, undefined, { requireVerifiedIdentity: false });
+  const isVolumeOnline = volumeInfo ? volumeInfo.online : true;
+  // When IMAGE_DETAIL_SOURCE=original and the target volume is offline/disabled/blocked,
+  // fall back to persistent cached WebP previews so offline lightbox browsing remains smooth.
+  const useOriginalForImages = appConfig.imageDetailSource === 'original' && isVolumeOnline;
   const representativeImageId = mediaItems?.[0]?.imageId ?? rest.id;
   return {
     ...rest,
@@ -896,6 +908,16 @@ function mapImageDetail(image: IndexedImageDetail): ImageDetail {
     }, useOriginalForImages, mediaVersion(image, 'preview')),
     originalUrl: buildOriginalUrl(representativeImageId),
     playbackStrategy,
+    ...(volumeInfo
+      ? {
+          volume: {
+            id: volumeInfo.volume.id,
+            displayName: volumeInfo.volume.display_name,
+            state: volumeInfo.state,
+            online: volumeInfo.online
+          }
+        }
+      : {}),
     place: mapPlaceSummaryFromRow({ placeId, placeSlug, placeName, placeKind, placeIsApproximate }),
     mediaItems: mapPostMediaItems(mediaItems),
     itemCount: itemCount ?? (mediaItems ? mediaItems.length : 1)
@@ -2834,6 +2856,42 @@ export const galleryService = {
     };
     const postCounts = storageState.libraryAvailable ? imageRepository.countVisiblePostSummary() : { posts: 0, carousels: 0 };
     const indexedPosts = postCounts.posts;
+    const openDb = databaseManager.getOpenConnectionOrNull();
+    const volumeSnapshot = openDb
+      ? volumeRegistryService.probeSnapshot(openDb, {
+          fullIdentityPreflight: false,
+          requireVerifiedIdentity: false,
+          readOnlyProbe: true
+        })
+      : null;
+    const volumes = (volumeSnapshot?.volumes ?? []).map((entry) => ({
+      id: entry.volume.id,
+      slug: entry.volume.slug,
+      displayName: entry.volume.display_name,
+      isPrimary: entry.volume.is_primary === 1,
+      isEnabled: entry.volume.is_enabled === 1,
+      isWritable: entry.volume.is_writable === 1,
+      accessMode: entry.volume.access_mode,
+      state: entry.state,
+      online: entry.online,
+      writable: entry.writable,
+      offlinePreserved: entry.offlinePreserved,
+      blocked: entry.blocked,
+      indexedFolderCount: entry.indexedFolderCount,
+      indexedImageCount: entry.indexedImageCount
+    }));
+    const offlineVolumes = volumes.filter((entry) => entry.offlinePreserved || entry.state === 'disabled');
+    const hasOfflineVolumes = offlineVolumes.length > 0;
+    const offlineVolumeNames = offlineVolumes.map((entry) => entry.displayName);
+    const hasWritableOnlineVolume = volumeSnapshot?.hydrated
+      ? volumeSnapshot.summary.writableOnline > 0
+      : storageState.libraryAvailable;
+    const isReadOnlyOfflineMode =
+      storageState.libraryAvailable &&
+      Boolean(volumeSnapshot?.hydrated) &&
+      (volumeSnapshot?.summary.online ?? 0) === 0 &&
+      (volumeSnapshot?.summary.offlinePreserved ?? 0) > 0;
+    const primaryOnline = !volumeSnapshot?.hydrated || Boolean(volumeSnapshot.volumes.find((v) => v.volume.is_primary === 1)?.online);
 
     return {
       folders: storageState.libraryAvailable ? folderRepository.count() : 0,
@@ -2850,10 +2908,17 @@ export const galleryService = {
         available: storageState.libraryAvailable,
         reason: buildViewerSafeStorageReason(storageState.libraryAvailable)
       },
+      volumes,
+      hasOfflineVolumes,
+      offlineVolumeNames,
+      hasWritableOnlineVolume,
+      isReadOnlyOfflineMode,
+      pendingRebindCandidatesCount: 0,
+      crossVolumeConflictsCount: 0,
       libraryIndex: {
         rebuildRequired,
         reason: rebuildRequired ? 'gallery_root_changed' : null,
-        ignoredRootMediaCount: storageState.libraryAvailable ? readIgnoredRootMediaCountSync(appConfig.galleryRoot) : 0
+        ignoredRootMediaCount: storageState.libraryAvailable && primaryOnline ? readIgnoredRootMediaCountSync(appConfig.galleryRoot) : 0
       },
       preferences: {
         accentColor: parseAccentColor(settings.get(APP_ACCENT_COLOR_SETTING_KEY) ?? null),
@@ -3079,6 +3144,18 @@ export const galleryService = {
     const post = resolvePostRecord(id, options.isLegacyImageAlias);
     if (!post) {
       return null;
+    }
+
+    const volumeInfo = volumeResolver.getVolumeForFolder(post.folder_id);
+    if (volumeInfo && volumeInfo.volume.id !== PRIMARY_VOLUME_ID) {
+      assertPrimaryOnlyOperationSupportedIn6A(
+        databaseManager.connection,
+        'Permanent post deletion',
+        volumeInfo.volume.id
+      );
+    }
+    if (volumeInfo && !volumeInfo.online) {
+      throw buildVolumeAvailabilityError(volumeInfo);
     }
 
     assertLegacyPostRemovalAllowed(post.id);

@@ -2,6 +2,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch, type Ref } from 'vue';
 import type { MediaPlayerElement } from 'vidstack/elements';
 import type { PlayerSrc } from 'vidstack';
 import { fetchReelPlayback } from '../api/gallery';
+import { RequestError } from '../api/http';
 import type { ReelPlayback } from '../types/api';
 import { HLS_MIME_TYPE, isHlsUrl, normalizeMimeType } from '../utils/hls-detection';
 import { applyVideoMutePreference } from '../utils/video-mute';
@@ -9,6 +10,21 @@ import { applyVideoMutePreference } from '../utils/video-mute';
 export interface VideoPlaybackItem { mediaId: number; previewUrl: string }
 
 type PlaybackState = 'idle' | 'resolving' | 'preparing' | 'buffering' | 'playing' | 'paused' | 'blocked' | 'error';
+type VolumePlaybackBlockCode = 'VOLUME_OFFLINE' | 'VOLUME_DISABLED' | 'VOLUME_IDENTITY_BLOCKED';
+
+function extractVolumeBlockCode(error: unknown): VolumePlaybackBlockCode | null {
+  if (!(error instanceof RequestError) || !error.payload || typeof error.payload !== 'object') {
+    return null;
+  }
+  const code = (error.payload as { code?: unknown }).code;
+  if (code === 'VOLUME_OFFLINE' || code === 'VOLUME_DISABLED' || code === 'VOLUME_IDENTITY_BLOCKED') {
+    return code;
+  }
+  if (code === 'VOLUME_EMPTY_REVIEW_REQUIRED') {
+    return 'VOLUME_IDENTITY_BLOCKED';
+  }
+  return null;
+}
 
 // Only the active card resolves/loads media. No cold-preview request is issued
 // merely to discover whether it exists, and no background transcode is started.
@@ -24,18 +40,30 @@ export function useVideoPlayback(
   const source = ref('');
   const sourceMime = ref('video/mp4');
   const plan = ref<ReelPlayback | null>(null);
+  const volumeBlockCode = ref<VolumePlaybackBlockCode | null>(null);
   // Our scoped native loader supports real MOV/MKV MIME types beyond the
   // built-in PlayerSrc union. Do not relabel those bytes as MP4.
   const videoSource = computed<PlayerSrc>(() => active() && source.value
     ? { src: source.value, type: sourceMime.value } as PlayerSrc : '');
-  const statusText = computed(() => ({
-    idle: '', resolving: '正在选择播放源…', preparing: source.value === plan.value?.remuxUrl && !plan.value?.remuxReady
-      ? '正在准备播放（无损换封装，不降低清晰度）…'
-      : source.value === plan.value?.previewUrl && !plan.value?.previewReady
-        ? '正在准备播放（兼容预览，首次可能需要转换）…' : '正在准备播放…',
-    buffering: '正在缓冲…', playing: '', paused: '', blocked: '浏览器阻止了自动播放，请点击播放。',
-    error: '视频暂时无法播放，请重试。'
-  })[state.value]);
+  const statusText = computed(() => {
+    if (state.value === 'error' && volumeBlockCode.value) {
+      if (volumeBlockCode.value === 'VOLUME_DISABLED') {
+        return '该存储卷已暂停同步与写入（冻结只读），且当前视频暂无可用缓存。';
+      }
+      if (volumeBlockCode.value === 'VOLUME_IDENTITY_BLOCKED') {
+        return '该存储卷校验受阻，暂时无法加载原件或生成预览，请先在设置中检查。';
+      }
+      return '原件所在存储卷当前离线，且当前视频暂无可用缓存，请连接硬盘后再播放。';
+    }
+    return ({
+      idle: '', resolving: '正在选择播放源…', preparing: source.value === plan.value?.remuxUrl && !plan.value?.remuxReady
+        ? '正在准备播放（无损换封装，不降低清晰度）…'
+        : source.value === plan.value?.previewUrl && !plan.value?.previewReady
+          ? '正在准备播放（兼容预览，首次可能需要转换）…' : '正在准备播放…',
+      buffering: '正在缓冲…', playing: '', paused: '', blocked: '浏览器阻止了自动播放，请点击播放。',
+      error: '视频暂时无法播放，请重试。'
+    })[state.value];
+  });
   let controller: AbortController | null = null;
   let epoch = 0;
   let pendingPlay: number | null = null;
@@ -68,6 +96,7 @@ export function useVideoPlayback(
     pendingPlay = null;
     source.value = '';
     plan.value = null;
+    volumeBlockCode.value = null;
     attemptedSources.clear();
     userPaused = false;
     wantsPlay = startPlaying;
@@ -89,7 +118,10 @@ export function useVideoPlayback(
       }
     } catch (error) {
       if (token !== epoch || !active()) return;
-      if (!(error instanceof Error && error.name === 'AbortError')) state.value = 'error';
+      if (!(error instanceof Error && error.name === 'AbortError')) {
+        volumeBlockCode.value = extractVolumeBlockCode(error);
+        state.value = 'error';
+      }
     }
   }
 
@@ -126,8 +158,11 @@ export function useVideoPlayback(
       }
       if (current() && !attemptedSources.has(plan.value.previewUrl)) selectSource(plan.value.previewUrl);
       else if (current()) state.value = 'error';
-    } catch {
-      if (current()) state.value = 'error';
+    } catch (error) {
+      if (current()) {
+        volumeBlockCode.value = extractVolumeBlockCode(error);
+        state.value = 'error';
+      }
     } finally {
       if (fallbackPending === token) fallbackPending = null;
     }
