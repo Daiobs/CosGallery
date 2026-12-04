@@ -308,10 +308,18 @@ function resolveImageDisplayDimensions(
 }
 
 async function readImageMetadata(sourcePath: string): Promise<MediaMetadata> {
-  const [metadata, imageExif] = await Promise.all([
+  const [metadataResult, imageExifResult] = await Promise.allSettled([
     sharp(sourcePath, { animated: false }).metadata(),
     extractImageExif(sourcePath)
   ]);
+  if (metadataResult.status === 'rejected') {
+    throw metadataResult.reason;
+  }
+  if (imageExifResult.status === 'rejected') {
+    throw imageExifResult.reason;
+  }
+  const metadata = metadataResult.value;
+  const imageExif = imageExifResult.value;
   const displayOrientation = normalizeImageOrientation(metadata.orientation) ?? 1;
   const displayDimensions = resolveImageDisplayDimensions(metadata, displayOrientation);
 
@@ -870,14 +878,22 @@ async function generateImageDerivatives(
   previewAbsolutePath: string,
   force: boolean
 ): Promise<Pick<DerivativeResult, 'generatedThumbnail' | 'generatedPreview'>> {
-  const [shouldWriteThumbnail, shouldWritePreview] = await Promise.all([
+  const [thumbnailResult, previewResult] = await Promise.allSettled([
     writeVersionedDerivative(sourcePath, thumbnailAbsolutePath, 'thumbnail', 'image', force, temporary => writeImageThumbnail(sourcePath, temporary)),
     writeVersionedDerivative(sourcePath, previewAbsolutePath, 'preview', 'image', force, temporary => writeImagePreview(sourcePath, temporary))
   ]);
 
+  if (thumbnailResult.status === 'rejected') {
+    throw thumbnailResult.reason;
+  }
+
+  if (previewResult.status === 'rejected') {
+    throw previewResult.reason;
+  }
+
   return {
-    generatedThumbnail: shouldWriteThumbnail,
-    generatedPreview: shouldWritePreview
+    generatedThumbnail: thumbnailResult.value,
+    generatedPreview: previewResult.value
   };
 }
 

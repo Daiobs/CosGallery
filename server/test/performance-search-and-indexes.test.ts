@@ -306,4 +306,236 @@ describe('migration 000033 search dictionaries, triggers, and hot-path indexes',
       prepareSpy.mockRestore();
     }
   });
+
+  it('enforces search ordering, multi-page pagination, visibility boundaries, and atomic mid-000033 failure recovery', async () => {
+    const { root, dbDir, databaseManager, folderRepository, imageRepository, postRepository, galleryService } =
+      await setupIsolatedDb();
+    const db = databaseManager.connection;
+
+    const normalFolder = folderRepository.upsert({
+      slug: 'vis-normal',
+      name: 'Vis Normal',
+      folderPath: 'vis-normal'
+    });
+    const storyFolder = folderRepository.upsert({
+      slug: 'vis-story',
+      name: 'Vis Story',
+      folderPath: 'vis-normal/stories',
+      role: 'story_root',
+      storyOwnerFolderId: normalFolder.id
+    });
+
+    const seedPost = (opts: {
+      folderId: number;
+      filename: string;
+      caption?: string | null;
+      sortTimestamp: number;
+      exif?: Record<string, string> | null;
+    }) => {
+      const rel = `${opts.folderId}/${opts.filename}`;
+      const img = imageRepository.upsert({
+        folderId: opts.folderId,
+        filename: opts.filename,
+        extension: '.jpg',
+        relativePath: rel,
+        absolutePath: `/synthetic/${rel}`,
+        fileSize: 2048,
+        width: 1000,
+        height: 1000,
+        mediaType: 'image',
+        mimeType: 'image/jpeg',
+        durationMs: null,
+        isAnimated: false,
+        fingerprint: `fp-${rel}`,
+        mtimeMs: opts.sortTimestamp,
+        firstSeenAt: opts.sortTimestamp,
+        sortTimestamp: opts.sortTimestamp,
+        takenAt: opts.sortTimestamp,
+        takenAtSource: 'mtime',
+        exifJson: opts.exif ? JSON.stringify(opts.exif) : null,
+        thumbnailPath: `thumb/${rel}.webp`,
+        previewPath: `prev/${rel}.webp`
+      });
+      const post = postRepository.findByImageId(img.id);
+      if (post && opts.caption !== undefined) {
+        db.prepare('UPDATE posts SET caption = ? WHERE id = ?').run(opts.caption, post.id);
+      }
+      return { img, post: post! };
+    };
+
+    // 4 visible posts with distinct ranks and tie-breaking sortTimestamp/id + CJK/special chars
+    const exactCaption = seedPost({
+      folderId: normalFolder.id,
+      filename: 'img_01.jpg',
+      caption: 'aurora_100%',
+      sortTimestamp: 1_700_000_010_000
+    });
+    const prefixFilename = seedPost({
+      folderId: normalFolder.id,
+      filename: 'aurora_100%_frame.jpg',
+      sortTimestamp: 1_700_000_020_000
+    });
+    const containsOlder = seedPost({
+      folderId: normalFolder.id,
+      filename: 'x_aurora_100%_a.jpg',
+      sortTimestamp: 1_700_000_030_000
+    });
+    const containsNewer = seedPost({
+      folderId: normalFolder.id,
+      filename: 'x_aurora_100%_b.jpg',
+      sortTimestamp: 1_700_000_040_000
+    });
+    // Non-visible candidates that must NEVER leak into search results
+    const deletedItem = seedPost({
+      folderId: normalFolder.id,
+      filename: 'aurora_100%_deleted.jpg',
+      sortTimestamp: 1_700_000_050_000
+    });
+    const trashedItem = seedPost({
+      folderId: normalFolder.id,
+      filename: 'aurora_100%_trashed.jpg',
+      sortTimestamp: 1_700_000_060_000
+    });
+    const coverItem = seedPost({
+      folderId: normalFolder.id,
+      filename: 'cover_candidate.jpg',
+      caption: 'aurora_100%',
+      sortTimestamp: 1_700_000_070_000
+    });
+    db.prepare("UPDATE images SET filename = 'cover.jpg' WHERE id = ?").run(coverItem.img.id);
+    seedPost({
+      folderId: storyFolder.id,
+      filename: 'aurora_100%_story.jpg',
+      sortTimestamp: 1_700_000_080_000
+    });
+    // CJK 3+ char FTS5 trigram test
+    const cjkItem = seedPost({
+      folderId: normalFolder.id,
+      filename: '合成测试作品001.jpg',
+      sortTimestamp: 1_700_000_090_000,
+      exif: { cameraMake: 'Fujifilm', cameraModel: 'GFX100', lensModel: 'GF 80mm' }
+    });
+
+    db.prepare('UPDATE posts SET is_deleted = 1 WHERE id = ?').run(deletedItem.post.id);
+    db.prepare('UPDATE images SET is_deleted = 1 WHERE id = ?').run(deletedItem.img.id);
+    db.prepare('UPDATE posts SET is_trashed = 1 WHERE id = ?').run(trashedItem.post.id);
+    db.prepare('UPDATE images SET is_trashed = 1 WHERE id = ?').run(trashedItem.img.id);
+
+    // Non-primary work copy exclusion (DEFAULT_WORK_COPY_SQL)
+    const creatorId = Number(
+      db
+        .prepare(
+          "INSERT INTO archive_catalog_creators(canonical_name, normalized_name, seed_source, seed_source_creator_id) VALUES('SynthCreator', 'synthcreator', 'test', 'sc-1')"
+        )
+        .run().lastInsertRowid
+    );
+    const localFolderId = Number(
+      db
+        .prepare(
+          "INSERT INTO archive_catalog_local_creator_folders(gallery_folder_id, creator_id, root_path, relative_path, absolute_path, folder_name, match_status, scanned_at) VALUES(?, ?, '/synthetic', 'vis-normal', '/synthetic/vis-normal', 'vis-normal', 'matched', CURRENT_TIMESTAMP)"
+        )
+        .run(normalFolder.id, creatorId).lastInsertRowid
+    );
+    const workId = Number(
+      db
+        .prepare("INSERT INTO archive_catalog_works(creator_id, display_title) VALUES(?, 'Aurora Work')")
+        .run(creatorId).lastInsertRowid
+    );
+    const secondaryCopy = seedPost({
+      folderId: normalFolder.id,
+      filename: 'aurora_100%_secondary.jpg',
+      sortTimestamp: 1_700_000_095_000
+    });
+    const primaryLocalId = Number(
+      db
+        .prepare(
+          "INSERT INTO archive_catalog_local_works(local_creator_folder_id, work_id, post_id, relative_path, absolute_path, folder_name, image_count, total_bytes, match_status, scanned_at, identity_policy) VALUES(?, ?, ?, 'p', '/synthetic/p', 'p', 1, 1, 'matched', CURRENT_TIMESTAMP, 'manual')"
+        )
+        .run(localFolderId, workId, exactCaption.post.id).lastInsertRowid
+    );
+    db.prepare(
+      "INSERT INTO archive_catalog_local_works(local_creator_folder_id, work_id, post_id, relative_path, absolute_path, folder_name, image_count, total_bytes, match_status, scanned_at, identity_policy) VALUES(?, ?, ?, 's', '/synthetic/s', 's', 1, 1, 'matched', CURRENT_TIMESTAMP, 'manual')"
+    ).run(localFolderId, workId, secondaryCopy.post.id);
+    db.prepare('UPDATE archive_catalog_works SET primary_local_work_id = ? WHERE id = ?').run(primaryLocalId, workId);
+
+    // Exact expected order: exact caption (270) > prefix filename (198) > contains newer (158, ts=40) > contains older (158, ts=30)
+    // Excluded: deleted, trashed, cover.jpg, story_root, secondary work copy.
+    const expectedOrder = [
+      exactCaption.post.id,
+      prefixFilename.post.id,
+      containsNewer.post.id,
+      containsOlder.post.id
+    ];
+    expect(coverItem.post.id).toBeDefined();
+
+    const full = galleryService.searchMedia('aurora_100%', 1, 20);
+    expect(full.total).toBe(4);
+    expect(full.items.map((p) => p.id)).toEqual(expectedOrder);
+
+    // Multi-page pagination parity (page=1, 2, 3 with limit=2)
+    const page1 = galleryService.searchMedia('aurora_100%', 1, 2);
+    const page2 = galleryService.searchMedia('aurora_100%', 2, 2);
+    const page3 = galleryService.searchMedia('aurora_100%', 3, 2);
+    expect(page1.total).toBe(4);
+    expect(page1.items.map((p) => p.id)).toEqual(expectedOrder.slice(0, 2));
+    expect(page2.total).toBe(4);
+    expect(page2.items.map((p) => p.id)).toEqual(expectedOrder.slice(2, 4));
+    expect(page3.total).toBe(4);
+    expect(page3.items).toEqual([]);
+
+    // CJK 3+ char trigram & EXIF combined query
+    expect(galleryService.searchMedia('测试作品 gfx100', 1, 20).items.map((p) => p.id)).toEqual([cjkItem.post.id]);
+
+    // Mid-000033 SQL failure must atomically roll back to 000032 and allow clean recovery via dbmate.
+    const dbPath = path.join(dbDir, 'gallery.sqlite');
+    const sqlPath = path.resolve(process.cwd(), 'db/migrations/000033_performance_indexes_and_search.sql');
+    const full033Sql = await fs.readFile(sqlPath, 'utf8');
+    const down033Sql = full033Sql.split(/--\s*migrate:down/i)[1]!.trim();
+    db.exec(down033Sql);
+    db.prepare("DELETE FROM schema_migrations WHERE version = '000033'").run();
+    databaseManager.close();
+
+    const brokenMigDir = path.join(root, 'broken-migrations');
+    await fs.cp(path.resolve(process.cwd(), 'db/migrations'), brokenMigDir, { recursive: true });
+    const broken033Path = path.join(brokenMigDir, '000033_performance_indexes_and_search.sql');
+    await fs.writeFile(
+      broken033Path,
+      full033Sql.replace(
+        '-- migrate:down',
+        'INSERT INTO search_filename_dict(filename_lc) VALUES (NULL);\n-- migrate:down'
+      ),
+      'utf8'
+    );
+
+    const { runDbmateUp } = await import('../src/db/migration.js');
+    expect(() => runDbmateUp(dbPath, { migrationsDirectory: brokenMigDir })).toThrow(/Dbmate exited/);
+
+    const verifyAfterAbort = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      expect(
+        verifyAfterAbort.prepare("SELECT version FROM schema_migrations WHERE version = '000033'").get()
+      ).toBeUndefined();
+      expect(
+        verifyAfterAbort.prepare("SELECT name FROM sqlite_master WHERE name = 'search_filename_fts'").get()
+      ).toBeUndefined();
+      expect(verifyAfterAbort.prepare('PRAGMA integrity_check').all()).toEqual([{ integrity_check: 'ok' }]);
+    } finally {
+      verifyAfterAbort.close();
+    }
+
+    // Clean recovery using the real migration directory restores 000033 and search completely.
+    runDbmateUp(dbPath);
+    const verifyAfterRecovery = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      expect(
+        verifyAfterRecovery.prepare("SELECT version FROM schema_migrations WHERE version = '000033'").get()
+      ).toEqual({ version: '000033' });
+      expect(
+        verifyAfterRecovery.prepare("SELECT COUNT(*) AS n FROM search_filename_fts").get()
+      ).toMatchObject({ n: expect.any(Number) });
+      expect(verifyAfterRecovery.prepare('PRAGMA integrity_check').all()).toEqual([{ integrity_check: 'ok' }]);
+    } finally {
+      verifyAfterRecovery.close();
+    }
+  });
 });
