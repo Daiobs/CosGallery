@@ -1081,6 +1081,7 @@ const readUnscopedFolderCandidates = createUnchangedReadCache<CosGalleryFolderCa
 const readMinVisiblePostEffectiveTime = createUnchangedReadCache<number | null>();
 const readExcludedFeedPostIdsCache = createUnchangedReadCache<number[]>();
 const readExcludedReelScopeCache = createUnchangedReadCache<{ postIds: number[]; imageIds: number[] }>();
+const readHasAnyWorkRemovals = createUnchangedReadCache<boolean>();
 
 function getExcludedFeedPostIds(): number[] {
   return readExcludedFeedPostIdsCache(databaseManager.connection, () => {
@@ -1154,6 +1155,10 @@ function buildNotInIntegerClause(columnSql: string, ids: number[]): { sql: strin
 }
 
 export const folderRepository = {
+  hasAny(): boolean {
+    return Boolean(database.prepare('SELECT 1 FROM folders LIMIT 1').get());
+  },
+
   getAll(): FolderRecord[] {
     return database.prepare('SELECT * FROM folders ORDER BY folder_path COLLATE NOCASE ASC').all() as unknown as FolderRecord[];
   },
@@ -3533,6 +3538,61 @@ export const imageRepository = {
     return database.prepare('SELECT * FROM images WHERE relative_path = ?').get(relativePath) as ImageRecord | undefined;
   },
 
+  getByRelativePaths(relativePaths: string[]): Map<string, ImageRecord> {
+    const result = new Map<string, ImageRecord>();
+    if (relativePaths.length === 0) return result;
+    const unique = [...new Set(relativePaths)];
+    for (let i = 0; i < unique.length; i += 500) {
+      const chunk = unique.slice(i, i + 500);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = database
+        .prepare(`SELECT * FROM images WHERE relative_path IN (${placeholders})`)
+        .all(...chunk) as unknown as ImageRecord[];
+      for (const row of rows) {
+        result.set(row.relative_path, row);
+      }
+    }
+    return result;
+  },
+
+  getFolderShortcutSnapshot(folderId: number): {
+    activeRelativePaths: Set<string>;
+    hasMissingTimestampMetadata: boolean;
+    hasMissingPlaybackStrategy: boolean;
+  } {
+    const rows = database
+      .prepare(
+        `
+        SELECT
+          relative_path,
+          (taken_at IS NULL OR taken_at_source IS NULL) AS missing_ts,
+          (media_type = 'video' AND (playback_strategy IS NULL OR playback_strategy = '')) AS missing_playback
+        FROM images
+        WHERE folder_id = ? AND is_deleted = 0
+        `
+      )
+      .all(folderId) as Array<{ relative_path: string; missing_ts: number; missing_playback: number }>;
+    const activeRelativePaths = new Set<string>();
+    let hasMissingTimestampMetadata = false;
+    let hasMissingPlaybackStrategy = false;
+    for (const row of rows) {
+      activeRelativePaths.add(row.relative_path);
+      if (row.missing_ts) hasMissingTimestampMetadata = true;
+      if (row.missing_playback) hasMissingPlaybackStrategy = true;
+    }
+    return {
+      activeRelativePaths,
+      hasMissingTimestampMetadata,
+      hasMissingPlaybackStrategy
+    };
+  },
+
+  hasAnyWorkRemovals(): boolean {
+    return readHasAnyWorkRemovals(databaseManager.connection, () =>
+      Boolean(database.prepare('SELECT 1 FROM work_removals LIMIT 1').get())
+    );
+  },
+
   getById(id: number): ImageRecord | undefined {
     return database.prepare('SELECT * FROM images WHERE id = ?').get(id) as ImageRecord | undefined;
   },
@@ -4235,6 +4295,14 @@ export const imageRepository = {
     return database
       .prepare('SELECT * FROM images WHERE is_deleted = 0 ORDER BY folder_id ASC, sort_timestamp DESC, id DESC')
       .all() as unknown as ImageRecord[];
+  },
+
+  iterateActiveRelocationCheck(): IterableIterator<
+    Pick<ImageRecord, 'relative_path' | 'file_size' | 'mtime_ms' | 'extension'>
+  > {
+    return database
+      .prepare('SELECT relative_path, file_size, mtime_ms, extension FROM images WHERE is_deleted = 0 ORDER BY id ASC')
+      .iterate() as IterableIterator<Pick<ImageRecord, 'relative_path' | 'file_size' | 'mtime_ms' | 'extension'>>;
   },
 
   refreshAbsolutePathsForGalleryRoot(galleryRoot: string): number {

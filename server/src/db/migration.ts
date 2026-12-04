@@ -445,6 +445,11 @@ function repairKnownIncompleteMigrationMarkers(
   const database = new DatabaseSync(databasePath);
 
   try {
+    applySqliteRuntimePragmas(database, {
+      databasePath,
+      mode: 'validation',
+      nodeEnv: appConfig.nodeEnv
+    });
     if (!tableExists(database, 'schema_migrations')) {
       return { versions: [], repaired: false };
     }

@@ -1525,7 +1525,9 @@ function getStoredGalleryRoot(): string | null {
   return storedGalleryRoot ? normalizePath(storedGalleryRoot) : null;
 }
 
-function validateSourceFile(row: ImageRecord): { ok: true } | { ok: false; missing: boolean; reason: string } {
+function validateSourceFile(
+  row: Pick<ImageRecord, 'relative_path' | 'file_size' | 'mtime_ms' | 'extension'>
+): { ok: true } | { ok: false; missing: boolean; reason: string } {
   let sourcePath: string;
 
   try {
@@ -1592,7 +1594,7 @@ class LibraryRelocationService {
     if (
       !storedGalleryRoot
       || areGalleryRootsEquivalent(storedGalleryRoot, currentGalleryRoot)
-      || folderRepository.getAll().length === 0
+      || !folderRepository.hasAny()
     ) {
       return { status: 'not_needed' };
     }
@@ -1621,7 +1623,7 @@ class LibraryRelocationService {
     let checked = 0;
     let missing = 0;
 
-    for (const row of imageRepository.listActive()) {
+    for (const row of imageRepository.iterateActiveRelocationCheck()) {
       checked += 1;
       const validation = validateSourceFile(row);
 
