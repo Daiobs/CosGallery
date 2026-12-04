@@ -61,7 +61,7 @@ export interface FeedReadOptions {
   mediaPreviewLimit?: number;
 }
 
-const boundDatabaseMethodCache = new WeakMap<DatabaseSync, Map<PropertyKey, unknown>>();
+const boundDatabaseMethodCache = new WeakMap<DatabaseSync, Map<PropertyKey, { raw: unknown; bound: unknown }>>();
 
 const database = new Proxy({} as DatabaseSync, {
   get(_target, prop) {
@@ -71,13 +71,14 @@ const database = new Proxy({} as DatabaseSync, {
       cache = new Map();
       boundDatabaseMethodCache.set(conn, cache);
     }
-    if (cache.has(prop)) {
-      return cache.get(prop);
-    }
     const value = (conn as any)[prop];
     if (typeof value === 'function') {
+      const existing = cache.get(prop);
+      if (existing && existing.raw === value) {
+        return existing.bound;
+      }
       const bound = value.bind(conn);
-      cache.set(prop, bound);
+      cache.set(prop, { raw: value, bound });
       return bound;
     }
     return value;
@@ -3601,6 +3602,11 @@ export const imageRepository = {
     const result = new Map<number, ImageRecord>();
     if (ids.length === 0) return result;
     const unique = [...new Set(ids)];
+    if (unique.length === 1) {
+      const row = this.getById(unique[0]!);
+      if (row) result.set(row.id, row);
+      return result;
+    }
     for (let i = 0; i < unique.length; i += 500) {
       const chunk = unique.slice(i, i + 500);
       const placeholders = chunk.map(() => '?').join(', ');

@@ -167,7 +167,9 @@ class StorageService {
   getState(options: { forceRefresh?: boolean } = {}): StorageState {
     if (
       !options.forceRefresh
+      && appConfig.nodeEnv !== 'test'
       && this.prepared
+      && this.state.libraryAvailable
       && this.databaseBlockedCode === null
       && this.lastAvailabilityCheckAtMs > 0
       && (Date.now() - this.lastAvailabilityCheckAtMs) < READ_AVAILABILITY_CACHE_TTL_MS

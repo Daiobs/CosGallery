@@ -617,12 +617,6 @@ ${localAdmissionCollectionSchemaSql}
 ${workRemovalSchemaSql}
 ${creatorDeletionSchemaSql}
 
-CREATE INDEX IF NOT EXISTS idx_work_removal_paths_relative_path
-  ON work_removal_paths(relative_path);
-CREATE INDEX IF NOT EXISTS idx_media_trash_entries_active_post
-  ON media_trash_entries(active, post_id, image_id);
-CREATE INDEX IF NOT EXISTS idx_media_trash_entries_active_image
-  ON media_trash_entries(active, image_id);
 CREATE INDEX IF NOT EXISTS idx_resource_catalog_rows_creator_sort
   ON resource_catalog_rows(creator_id, (no_number IS NULL), sort_timestamp DESC, work_id);
 CREATE INDEX IF NOT EXISTS idx_resource_catalog_rows_global_sort
