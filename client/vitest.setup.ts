@@ -1,7 +1,9 @@
 import { config } from '@vue/test-utils';
 import { afterEach } from 'vitest';
 
-import { i18n, syncDocumentLanguage } from './src/locales';
+import en from './src/locales/en.json';
+import es from './src/locales/es.json';
+import { i18n, registerLocaleMessages, syncDocumentLanguage } from './src/locales';
 
 function createMemoryStorage(): Storage {
   const values = new Map<string, string>();
@@ -98,6 +100,8 @@ if (typeof window !== 'undefined') {
 
 // Most component fixtures assert English copy explicitly. Keep their test locale
 // fixed; startup/default-language behavior is covered by locale and app-store tests.
+registerLocaleMessages('en', en);
+registerLocaleMessages('es', es);
 i18n.global.locale.value = 'en';
 config.global.plugins = [...(config.global.plugins ?? []), i18n];
 

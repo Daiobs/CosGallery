@@ -12,6 +12,8 @@ import {
 import {
   DEFAULT_LOCALE,
   i18n,
+  isLocaleLoaded,
+  loadLocaleMessages,
   resolvePreferredLocale,
   resolveSupportedLocale,
   syncDocumentLanguage,
@@ -270,6 +272,9 @@ export const useAppStore = defineStore('app', {
       const resolvedLocale = resolvePreferredLocale(locale);
 
       this.locale = resolvedLocale;
+      if (!isLocaleLoaded(resolvedLocale)) {
+        void loadLocaleMessages(resolvedLocale);
+      }
       i18n.global.locale.value = resolvedLocale;
       syncDocumentLanguage(resolvedLocale);
 

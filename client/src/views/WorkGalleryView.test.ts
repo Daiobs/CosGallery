@@ -515,4 +515,41 @@ describe('WorkGalleryView', () => {
     expect(grid.classes()).not.toContain('work-gallery__grid--justified');
     vi.unstubAllGlobals();
   });
+
+  it('virtualizes large measured grids in both fixed and justified modes and updates on scroll', async () => {
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1280);
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
+    Object.defineProperty(window, 'scrollY', { configurable: true, writable: true, value: 0 });
+    fetchMock.mockResolvedValue(workDetail(mixedOrientationItems(500)));
+
+    const { wrapper } = await render();
+    const initialCards = wrapper.findAll('article.work-media-card');
+    expect(initialCards.length).toBeGreaterThan(0);
+    expect(initialCards.length).toBeLessThan(100);
+    expect(initialCards[0]!.attributes('data-position')).toBe('1');
+
+    const gridEl = wrapper.get('.work-gallery__grid').element as HTMLElement;
+    expect(parseFloat(gridEl.style.paddingTop)).toBe(0);
+    expect(parseFloat(gridEl.style.paddingBottom)).toBeGreaterThan(10000);
+
+    // Scroll deep into the album and verify the window shifts cleanly.
+    window.scrollY = 12000;
+    window.dispatchEvent(new Event('scroll'));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    await flushPromises();
+    const scrolledCards = wrapper.findAll('article.work-media-card');
+    expect(scrolledCards.length).toBeGreaterThan(0);
+    expect(scrolledCards.length).toBeLessThan(100);
+    expect(Number(scrolledCards[0]!.attributes('data-position'))).toBeGreaterThan(50);
+    expect(parseFloat(gridEl.style.paddingTop)).toBeGreaterThan(5000);
+
+    // Switch to justified layout and confirm row virtualization remains active.
+    useJustifiedAlbumGridPreference().setEnabled(true);
+    await flushPromises();
+    const justifiedCards = wrapper.findAll('article.work-media-card');
+    expect(justifiedCards.length).toBeGreaterThan(0);
+    expect(justifiedCards.length).toBeLessThan(150);
+    expect(wrapper.get('.work-gallery__grid').classes()).toContain('work-gallery__grid--justified');
+  });
 });

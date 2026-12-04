@@ -27,18 +27,19 @@
         ref="gridElement"
         class="work-gallery__grid"
         :class="{ 'work-gallery__grid--justified': isJustified }"
+        :style="virtualGridStyle"
         :aria-label="t('workGallery.mediaList')"
       >
         <WorkMediaCard
-          v-for="(item, index) in mediaItems"
-          :key="item.imageId"
-          :item="item"
-          :ordinal="index + 1"
+          v-for="entry in visibleMediaEntries"
+          :key="entry.item.imageId"
+          :item="entry.item"
+          :ordinal="entry.index + 1"
           :post-id="work.id"
           :background-path="backgroundPath"
           :creator-id="canonicalId"
           :justified="isJustified"
-          :style="isJustified ? justifiedTileStyles[index] : undefined"
+          :style="isJustified ? justifiedTileStyles[entry.index] : undefined"
         />
       </div>
     </template>
@@ -53,7 +54,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
+import { computed, isReactive, markRaw, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 
@@ -67,7 +68,7 @@ import { useAppStore } from '../stores/app';
 import { useFoldersStore } from '../stores/folders';
 import { useCreatorReadingStore } from '../stores/creator-reading';
 import type { ImageDetail } from '../types/api';
-import { justifiedTiles } from '../utils/justified-grid';
+import { justifiedRowLayout } from '../utils/justified-grid';
 import { canonicalCreatorRoute, canonicalWorkGalleryRoute, libraryReadingQuery, orderedMediaItems, parsePositiveId, workTitle } from '../utils/work-gallery';
 
 const props = defineProps<{ slug?: string; creatorId?: string; postId: string }>();
@@ -85,20 +86,140 @@ const error = ref<string | null>(null);
 const canonicalCreatorName = ref<string | null>(null);
 let loadToken = 0;
 let nameToken = 0;
+const VIRTUALIZE_ITEM_THRESHOLD = 60;
+const VIRTUALIZE_OVERSCAN_PX = 900;
+
+function resolveFixedGridColumns(viewportWidth: number): number {
+  if (viewportWidth >= 1600) return 6;
+  if (viewportWidth >= 1280) return 5;
+  if (viewportWidth >= 1024) return 4;
+  if (viewportWidth >= 640) return 3;
+  return 2;
+}
+
 const mediaItems = computed(() => orderedMediaItems(work.value?.mediaItems));
 const { enabled: justifiedEnabled } = useJustifiedAlbumGridPreference();
 const gridElement = ref<HTMLElement | null>(null);
 const gridWidth = ref(0);
+const gridTop = ref(0);
+const windowWidth = ref(typeof window === 'undefined' ? 0 : window.innerWidth);
+const viewportHeight = ref(typeof window === 'undefined' ? 800 : window.innerHeight);
+const scrollY = ref(typeof window === 'undefined' ? 0 : window.scrollY);
 const isJustified = computed(() => justifiedEnabled.value && gridWidth.value > 0);
-const justifiedTileStyles = computed(() => {
-  if (!isJustified.value) return [];
+const isVirtualized = computed(() => gridWidth.value > 0 && mediaItems.value.length > VIRTUALIZE_ITEM_THRESHOLD);
+const justifiedLayout = computed(() => {
+  if (!isJustified.value) return { tiles: [], rows: [], totalHeight: 0 };
   const target = Math.max(112, Math.min(220, gridWidth.value / 3.5));
-  return justifiedTiles(mediaItems.value, gridWidth.value, target, 4)
-    .map((tile) => ({ width: `${tile.width}px`, height: `${tile.height}px` }));
+  return justifiedRowLayout(mediaItems.value, gridWidth.value, target, 4);
+});
+const justifiedTileStyles = computed(() =>
+  justifiedLayout.value.tiles.map((tile) => ({ width: `${tile.width}px`, height: `${tile.height}px` }))
+);
+
+const virtualWindow = computed(() => {
+  const total = mediaItems.value.length;
+  if (!isVirtualized.value || total === 0) {
+    return { startIndex: 0, endIndex: total, paddingTop: 0, paddingBottom: 0 };
+  }
+
+  const relTop = scrollY.value - gridTop.value;
+  const viewTop = relTop - VIRTUALIZE_OVERSCAN_PX;
+  const viewBottom = relTop + viewportHeight.value + VIRTUALIZE_OVERSCAN_PX;
+
+  if (isJustified.value) {
+    const { rows, totalHeight } = justifiedLayout.value;
+    if (rows.length === 0) {
+      return { startIndex: 0, endIndex: total, paddingTop: 0, paddingBottom: 0 };
+    }
+
+    let low = 0;
+    let high = rows.length - 1;
+    let startRow = rows.length;
+    while (low <= high) {
+      const mid = (low + high) >>> 1;
+      const row = rows[mid]!;
+      if (row.top + row.height >= viewTop) {
+        startRow = mid;
+        high = mid - 1;
+      } else {
+        low = mid + 1;
+      }
+    }
+    if (startRow >= rows.length) startRow = rows.length - 1;
+
+    let endRow = startRow;
+    while (endRow < rows.length && rows[endRow]!.top <= viewBottom) {
+      endRow += 1;
+    }
+    if (endRow <= startRow) endRow = Math.min(rows.length, startRow + 1);
+
+    const firstRow = rows[startRow]!;
+    const lastRow = rows[endRow - 1]!;
+    return {
+      startIndex: firstRow.start,
+      endIndex: lastRow.end,
+      paddingTop: Math.max(0, firstRow.top),
+      paddingBottom: Math.max(0, totalHeight - (lastRow.top + lastRow.height))
+    };
+  }
+
+  const cols = resolveFixedGridColumns(windowWidth.value || gridWidth.value);
+  const gap = 1;
+  const colWidth = Math.max(1, (gridWidth.value - (cols - 1) * gap) / cols);
+  const rowHeight = colWidth * 1.5;
+  const rowStride = rowHeight + gap;
+  const totalRows = Math.ceil(total / cols);
+  const startRow = Math.max(0, Math.min(totalRows - 1, Math.floor(viewTop / rowStride)));
+  const endRow = Math.max(startRow + 1, Math.min(totalRows, Math.ceil(viewBottom / rowStride)));
+
+  return {
+    startIndex: startRow * cols,
+    endIndex: Math.min(total, endRow * cols),
+    paddingTop: startRow * rowStride,
+    paddingBottom: Math.max(0, (totalRows - endRow) * rowStride)
+  };
 });
 
+const visibleMediaEntries = computed(() => {
+  const items = mediaItems.value;
+  const { startIndex, endIndex } = virtualWindow.value;
+  const entries: Array<{ item: (typeof items)[number]; index: number }> = [];
+  for (let i = startIndex; i < endIndex; i += 1) {
+    entries.push({ item: items[i]!, index: i });
+  }
+  return entries;
+});
+
+const virtualGridStyle = computed(() => {
+  if (!isVirtualized.value) return undefined;
+  const { paddingTop, paddingBottom } = virtualWindow.value;
+  return {
+    paddingTop: `${paddingTop}px`,
+    paddingBottom: `${paddingBottom}px`
+  };
+});
+
+let scrollFrame = 0;
+
 function measureGrid() {
-  gridWidth.value = gridElement.value?.clientWidth ?? 0;
+  const element = gridElement.value;
+  gridWidth.value = element?.clientWidth ?? 0;
+  if (typeof window !== 'undefined') {
+    windowWidth.value = window.innerWidth;
+    viewportHeight.value = window.innerHeight;
+    scrollY.value = window.scrollY;
+    if (element && gridWidth.value > 0) {
+      gridTop.value = element.getBoundingClientRect().top + window.scrollY;
+    }
+  }
+}
+
+function scheduleScrollMeasure() {
+  if (scrollFrame !== 0) return;
+  scrollFrame = window.requestAnimationFrame(() => {
+    scrollFrame = 0;
+    scrollY.value = window.scrollY;
+  });
 }
 
 watch(
@@ -115,17 +236,29 @@ watch(
       observer.observe(element);
     }
     window.addEventListener('resize', measureGrid);
+    window.addEventListener('scroll', scheduleScrollMeasure, { passive: true });
     onCleanup(() => {
       observer?.disconnect();
       window.removeEventListener('resize', measureGrid);
+      window.removeEventListener('scroll', scheduleScrollMeasure);
+      if (scrollFrame !== 0) {
+        window.cancelAnimationFrame(scrollFrame);
+        scrollFrame = 0;
+      }
     });
   },
   { immediate: true, flush: 'post' }
 );
-const imageCount = computed(() => mediaItems.value.filter((item) => item.mediaType === 'image').length);
+const imageCount = computed(() => {
+  let count = 0;
+  for (const item of mediaItems.value) {
+    if (item.mediaType === 'image') count += 1;
+  }
+  return count;
+});
 const videoCount = computed(() => mediaItems.value.length - imageCount.value);
 const canonicalId = computed(() => props.creatorId ? parsePositiveId(props.creatorId) : null);
-const creatorName = computed(() => canonicalCreatorName.value || work.value?.folderName || foldersStore.items.find((folder) => folder.slug === props.slug)?.name || props.slug || '');
+const creatorName = computed(() => canonicalCreatorName.value || work.value?.folderName || (props.slug ? foldersStore.folderBySlug.get(props.slug)?.name : undefined) || props.slug || '');
 const backgroundPath = computed(() => route.name !== 'canonical-work-gallery' ? route.fullPath
   : router.resolve({ path: route.path, query: libraryReadingQuery(route.fullPath) }).fullPath);
 const showMedia = computed(() => route.name === 'canonical-work-gallery' && route.query.media !== undefined);
@@ -228,6 +361,9 @@ async function loadWork() {
         await router.replace(canonicalWorkGalleryRoute(folder.canonicalCreatorId, postId));
         return;
       }
+    }
+    if (detail.mediaItems && !isReactive(detail.mediaItems)) {
+      markRaw(detail.mediaItems);
     }
     work.value = detail;
   } catch (cause) {

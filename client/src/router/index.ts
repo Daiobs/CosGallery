@@ -2,22 +2,8 @@ import { createRouter, createWebHistory, type RouteLocationNormalized } from 'vu
 import { installRouteLoadRecovery } from '../utils/route-load-recovery';
 import { isGalleryReadingRoute, sanitizedGalleryQuery } from '../utils/creator-gallery-labels';
 
-import HomeView from '../views/HomeView.vue';
 import PostView from '../views/PostView.vue';
-import LibraryView from '../views/CosGalleryHomeView.vue';
-import LikesView from '../views/LikesView.vue';
-import CollectionsView from '../views/CollectionsView.vue';
-import CollectionView from '../views/CollectionView.vue';
-import ExploreView from '../views/ExploreView.vue';
-import FolderView from '../views/FolderView.vue';
-import WorkGalleryView from '../views/WorkGalleryView.vue';
-import CanonicalCreatorView from '../views/CanonicalCreatorView.vue';
-import MomentView from '../views/MomentView.vue';
-import PlaceView from '../views/PlaceView.vue';
-import PlacesView from '../views/PlacesView.vue';
 import ReelsView from '../views/ReelsView.vue';
-import SharedFolderView from '../views/SharedFolderView.vue';
-import SharedPostView from '../views/SharedPostView.vue';
 import { useAppStore } from '../stores/app';
 import { useAuthStore } from '../stores/auth';
 import { pinia } from '../stores/pinia';
@@ -26,9 +12,23 @@ import type { AuthCapabilities } from '../types/api';
 
 type RouteCapability = keyof AuthCapabilities;
 
-// Keep ordinary browsing in the entry; route-owned management modules load
-// only after navigation/permission guards. Component identity and KeepAlive
-// keys remain Vue Router's existing route components, not async wrappers.
+// Code-split views per route so initial load parses only the app shell and active
+// route chunk. Component identity and KeepAlive keys remain Vue Router's route
+// components, not wrapper components.
+const HomeView = () => import('../views/HomeView.vue');
+const LibraryView = () => import('../views/CosGalleryHomeView.vue');
+const LikesView = () => import('../views/LikesView.vue');
+const CollectionsView = () => import('../views/CollectionsView.vue');
+const CollectionView = () => import('../views/CollectionView.vue');
+const ExploreView = () => import('../views/ExploreView.vue');
+const FolderView = () => import('../views/FolderView.vue');
+const WorkGalleryView = () => import('../views/WorkGalleryView.vue');
+const CanonicalCreatorView = () => import('../views/CanonicalCreatorView.vue');
+const MomentView = () => import('../views/MomentView.vue');
+const PlaceView = () => import('../views/PlaceView.vue');
+const PlacesView = () => import('../views/PlacesView.vue');
+const SharedFolderView = () => import('../views/SharedFolderView.vue');
+const SharedPostView = () => import('../views/SharedPostView.vue');
 const TrashView = () => import('../views/TrashView.vue');
 const SettingsView = () => import('../views/SettingsView.vue');
 const ArchiveCatalogView = () => import('../views/ArchiveCatalogView.vue');

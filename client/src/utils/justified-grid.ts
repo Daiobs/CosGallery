@@ -8,24 +8,46 @@ export interface JustifiedTile {
   height: number;
 }
 
+export interface JustifiedRow {
+  start: number;
+  end: number;
+  top: number;
+  height: number;
+}
+
+export interface JustifiedLayout {
+  tiles: JustifiedTile[];
+  rows: JustifiedRow[];
+  totalHeight: number;
+}
+
 // Keep item order and aspect ratios, filling complete rows without stretching
 // the unfinished final row. Reserve a small rounding allowance for flex layout.
-export function justifiedTiles(
+export function justifiedRowLayout(
   items: readonly JustifiedDimensions[],
   width: number,
   target: number,
   gap: number
-): JustifiedTile[] {
-  if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(target) || target <= 0) return [];
+): JustifiedLayout {
+  if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(target) || target <= 0) {
+    return { tiles: [], rows: [], totalHeight: 0 };
+  }
   const tiles: JustifiedTile[] = [];
+  const rows: JustifiedRow[] = [];
   let row: number[] = [];
+  let rowStart = 0;
   let sum = 0;
+  let top = 0;
   const heightFor = (count: number, total: number) => Math.max(0.01, width - gap * (count - 1) - 0.5) / total;
   const finish = (complete: boolean) => {
     if (!row.length) return;
     const availableHeight = heightFor(row.length, sum);
     const height = complete ? availableHeight : Math.min(target, availableHeight);
     for (const ratio of row) tiles.push({ width: ratio * height, height });
+    const end = rowStart + row.length;
+    rows.push({ start: rowStart, end, top, height });
+    top += height + gap;
+    rowStart = end;
     row = [];
     sum = 0;
   };
@@ -47,5 +69,15 @@ export function justifiedTiles(
     if (heightFor(row.length, sum) <= target) finish(true);
   }
   finish(false);
-  return tiles;
+  const totalHeight = rows.length > 0 ? Math.max(0, top - gap) : 0;
+  return { tiles, rows, totalHeight };
+}
+
+export function justifiedTiles(
+  items: readonly JustifiedDimensions[],
+  width: number,
+  target: number,
+  gap: number
+): JustifiedTile[] {
+  return justifiedRowLayout(items, width, target, gap).tiles;
 }

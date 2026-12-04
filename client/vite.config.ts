@@ -143,6 +143,18 @@ export default defineConfig(async ({ command, mode }) => {
         'vue-i18n': 'vue-i18n/dist/vue-i18n.esm-bundler.js'
       }
     },
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks(id: string) {
+            if (!id.includes('node_modules')) return undefined;
+            if (/[\\/](?:vue-i18n|@intlify)[\\/]/.test(id)) return 'vendor-i18n';
+            if (/[\\/](?:vue|@vue|vue-router|pinia)[\\/]/.test(id)) return 'vendor-vue';
+            return undefined;
+          }
+        }
+      }
+    },
     server: {
       fs: {
         strict: true,
