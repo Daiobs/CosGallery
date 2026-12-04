@@ -202,28 +202,39 @@ export class ArchiveCatalogPipelineService {
       FROM archive_catalog_local_creator_folders WHERE creator_id IN (${placeholders})`)
       .all(...creatorIds) as Array<{creator_id:number;volume_id:number;root_path:string;relative_path:string;is_active:number}>;
 
-    const rootsToCheck: Array<{ rootPath: string; volume?: RegisteredStorageVolumeRow }> = [];
+    const rootsToCheck: Array<{ rootPath: string; volume?: RegisteredStorageVolumeRow; allowUnrelatedOffline?: boolean }> = [];
     if (multiVolumeActive) {
       if (bridges.some((bridge) => !bridge.is_active || !volumesById.has(bridge.volume_id))) {
         throw new Error('选中博主存在失效或其他图库根的目录关系，本地状态待确认；已保留来源，尚未计算缺失作品。');
       }
+      const bridgedCreatorIds = new Set(bridges.map((bridge) => bridge.creator_id));
+      const allSelectedCreatorsBridged = creatorIds.every((id) => bridgedCreatorIds.has(id));
       const checkedIds = new Set<number>();
       for (const bridge of bridges) {
         const vol = volumesById.get(bridge.volume_id);
         if (!vol || checkedIds.has(vol.id)) continue;
         checkedIds.add(vol.id);
-        rootsToCheck.push({ rootPath: this.resolveVolumeRoot(vol), volume: vol });
+        // Bridged volumes of selected creators are ALWAYS required online & identity-verified.
+        rootsToCheck.push({ rootPath: this.resolveVolumeRoot(vol), volume: vol, allowUnrelatedOffline: false });
       }
       for (const vol of registeredVolumes) {
         if (vol.is_enabled === 1 && !checkedIds.has(vol.id)) {
           checkedIds.add(vol.id);
-          rootsToCheck.push({ rootPath: this.resolveVolumeRoot(vol), volume: vol });
+          // R2-08: When every selected creator already has an active verified bridge on an online
+          // volume, an unrelated offline cold disk (missing_root / offline_preserved) must not block
+          // scoped metadata handoff. When any selected creator has NO bridge yet, all enabled volumes
+          // remain required so unknown offline state is never treated as zero local works.
+          rootsToCheck.push({
+            rootPath: this.resolveVolumeRoot(vol),
+            volume: vol,
+            allowUnrelatedOffline: allSelectedCreatorsBridged
+          });
         }
       }
     } else {
       const matchedVol = resolveVolumeIdByRootPath(this.database, galleryRoot);
       const vol = matchedVol.matched ? volumesById.get(matchedVol.volumeId) : undefined;
-      rootsToCheck.push({ rootPath: galleryRoot, volume: vol });
+      rootsToCheck.push({ rootPath: galleryRoot, volume: vol, allowUnrelatedOffline: false });
     }
 
     const names = this.database.prepare(`SELECT id AS creator_id, canonical_name AS name FROM archive_catalog_creators
@@ -247,6 +258,9 @@ export class ArchiveCatalogPipelineService {
             : {})
         });
         if (preflight.blocking) {
+          if (target.allowUnrelatedOffline && preflight.state === 'missing_root') {
+            continue;
+          }
           throw new Error(
             `图库根目录身份校验未通过（${preflight.reasonCode ?? preflight.state}），已保留来源；尚未计算缺失作品。`
           );
@@ -259,9 +273,15 @@ export class ArchiveCatalogPipelineService {
           return await fs.readdir(target.rootPath, { withFileTypes: true });
         } catch (cause) {
           const code = (cause as NodeJS.ErrnoException).code;
+          if (target.allowUnrelatedOffline && code === 'ENOENT') {
+            return null;
+          }
           throw new Error(`图库根目录不可用或无法读取${code ? `（${code}）` : ''}，已保留来源；尚未计算缺失作品。`, {cause});
         }
       })();
+      if (entries === null) {
+        continue;
+      }
       if (!multiVolumeActive && bridges.some(bridge => !bridge.is_active || path.resolve(bridge.root_path).toLocaleLowerCase() !== galleryRoot.toLocaleLowerCase())) {
         throw new Error('选中博主存在失效或其他图库根的目录关系，本地状态待确认；已保留来源，尚未计算缺失作品。');
       }

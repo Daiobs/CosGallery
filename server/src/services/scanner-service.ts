@@ -4292,6 +4292,178 @@ class ScannerService {
     return { blocked: true, preflight: commitPreflight };
   }
 
+  private verifyPreCommitCrossVolumeState(input: {
+    volume: VolumeRuntimeInfo;
+    isMultiVolume: boolean;
+    excludedFolderRules: string[];
+    effectiveSingleCreatorWipeWorkThreshold: number;
+    commitPreflight: LibraryIdentityPreflightResult;
+    coverageBaseline: ReturnType<typeof captureScanCoverageBaseline>;
+    resolvedAbsences: ReturnType<typeof resolveDeferredAbsences>;
+    summary: ScanSummary;
+    errors: ScanErrorCollector;
+  }): { blocked: boolean; drifted: boolean; warningMessage: string | null } {
+    if (!input.isMultiVolume || !input.resolvedAbsences.hasPendingAbsences) {
+      return { blocked: false, drifted: false, warningMessage: null };
+    }
+
+    const db = databaseManager.connection;
+    const volumeId = input.volume.volume.id;
+    const volumeUuid = input.volume.volume.volume_uuid;
+    const affectedCreatorKeys = new Set<string>();
+    for (const p of input.resolvedAbsences.missingFolderPaths) {
+      const k = normalizeCreatorFolderOccupationKey(p);
+      if (k) affectedCreatorKeys.add(k);
+    }
+    for (const p of input.resolvedAbsences.missingPostPaths) {
+      const k = normalizeCreatorFolderOccupationKey(p);
+      if (k) affectedCreatorKeys.add(k);
+    }
+    for (const p of input.resolvedAbsences.missingImagePaths) {
+      const k = normalizeCreatorFolderOccupationKey(p);
+      if (k) affectedCreatorKeys.add(k);
+    }
+    for (const p of input.resolvedAbsences.unexplainedMissingCreators) {
+      const k = normalizeCreatorFolderOccupationKey(p);
+      if (k) affectedCreatorKeys.add(k);
+    }
+
+    const liveSnap = volumeRegistryService.probeSnapshot(db, {
+      fullIdentityPreflight: false,
+      requireVerifiedIdentity: true,
+      readOnlyProbe: true
+    });
+    const enabledOthers = liveSnap.volumes.filter(
+      (entry) => entry.volume.id !== volumeId && entry.volume.is_enabled === 1
+    );
+
+    let siblingBecameNonOnline = enabledOthers.some((entry) => !entry.online);
+    const movedMatches: Array<{ folderName: string; targetVolumeName: string }> = [];
+
+    for (const other of enabledOthers) {
+      if (!other.online) {
+        continue;
+      }
+      const otherRoot = this.resolveVolumeRootPath(other);
+      let entries: fsSync.Dirent[];
+      try {
+        entries = fsSync.readdirSync(otherRoot, { withFileTypes: true });
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+        if (code === 'ENOENT') {
+          siblingBecameNonOnline = true;
+          continue;
+        }
+        const message = `Pre-commit cross-volume occupancy check failed while reading sibling storage volume "${other.volume.display_name}"${code ? ` (${code})` : ''}; all deferred soft-deletes, Post retirements, and folder-state commits were withheld.`;
+        input.summary.safetyGuard = {
+          blocked: true,
+          code: 'DISCOVERY_IO_ERROR',
+          rule: 'R5',
+          message,
+          identityState: input.commitPreflight.state,
+          canConfirm: false,
+          missingDigest: null,
+          missingDigestExpiresAt: null,
+          partialWriteWithoutAbsenceCommit: input.summary.new_files > 0 || input.summary.updated_files > 0,
+          volumeId,
+          volumeUuid,
+          metrics: {
+            indexedActiveCreators: input.coverageBaseline.indexedActiveCreators,
+            discoveredActiveCreators: Math.max(
+              0,
+              input.coverageBaseline.indexedActiveCreators - input.resolvedAbsences.unexplainedMissingCreators.length
+            ),
+            unexplainedMissingCreators: input.resolvedAbsences.unexplainedMissingCreators.length,
+            indexedActiveWorks: input.coverageBaseline.indexedActiveWorks,
+            unexplainedMissingWorks: input.resolvedAbsences.unexplainedMissingWorks.length,
+            indexedActiveImages: input.coverageBaseline.indexedActiveImages,
+            unexplainedMissingImages: input.resolvedAbsences.unexplainedMissingImages.length,
+            wipedCreators: input.resolvedAbsences.wipedCreators,
+            ioErrorCount: Math.max(1, input.errors.operationalErrorCount)
+          }
+        };
+        input.summary.discoveryTrusted = false;
+        input.summary.status = 'failed';
+        input.summary.error_text = `[SAFETY_GUARD:DISCOVERY_IO_ERROR] ${message}`;
+        return { blocked: true, drifted: false, warningMessage: null };
+      }
+
+      if (affectedCreatorKeys.size === 0) {
+        continue;
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+        const normalized = normalizePath(entry.name);
+        if (
+          !normalized
+          || isHiddenPath(normalized)
+          || matchesRelativeRoot(normalized, appConfig.managedGalleryRelativeIgnores)
+          || matchesExcludedFolder(normalized, input.excludedFolderRules)
+        ) {
+          continue;
+        }
+        const key = normalizeCreatorFolderOccupationKey(normalized);
+        if (key && affectedCreatorKeys.has(key)) {
+          movedMatches.push({
+            folderName: normalized,
+            targetVolumeName: other.volume.display_name
+          });
+        }
+      }
+    }
+
+    if (movedMatches.length > 0) {
+      const sample = movedMatches
+        .slice(0, 5)
+        .map((m) => `"${m.folderName}" -> "${m.targetVolumeName}"`)
+        .join(', ');
+      const warningMessage = `[REBIND_CANDIDATE_CONFIRMED_ABSENT] Deferred absence commit withheld: creator directory moved across volumes before commit (${sample}); protected from soft-delete pending safe creator rebind.`;
+      return { blocked: false, drifted: true, warningMessage };
+    }
+
+    if (
+      siblingBecameNonOnline
+      && input.effectiveSingleCreatorWipeWorkThreshold > 1
+      && input.resolvedAbsences.unexplainedMissingCreators.length > 0
+    ) {
+      const sampleCreators = input.resolvedAbsences.unexplainedMissingCreators.slice(0, 5).join(', ');
+      const message = `A sibling storage volume became offline/blocked before absence commit while whole creator directory disappeared (${sampleCreators}); deferred removals were withheld under dynamic R4=1 protection. Reconnect the offline volume for safe rebind before confirming any deletion.`;
+      input.summary.safetyGuard = {
+        blocked: true,
+        code: 'SINGLE_CREATOR_WIPED',
+        rule: 'R4',
+        message,
+        identityState: input.commitPreflight.state,
+        canConfirm: false,
+        missingDigest: null,
+        missingDigestExpiresAt: null,
+        partialWriteWithoutAbsenceCommit: input.summary.new_files > 0 || input.summary.updated_files > 0,
+        volumeId,
+        volumeUuid,
+        metrics: {
+          indexedActiveCreators: input.coverageBaseline.indexedActiveCreators,
+          discoveredActiveCreators: Math.max(
+            0,
+            input.coverageBaseline.indexedActiveCreators - input.resolvedAbsences.unexplainedMissingCreators.length
+          ),
+          unexplainedMissingCreators: input.resolvedAbsences.unexplainedMissingCreators.length,
+          indexedActiveWorks: input.coverageBaseline.indexedActiveWorks,
+          unexplainedMissingWorks: input.resolvedAbsences.unexplainedMissingWorks.length,
+          indexedActiveImages: input.coverageBaseline.indexedActiveImages,
+          unexplainedMissingImages: input.resolvedAbsences.unexplainedMissingImages.length,
+          wipedCreators: input.resolvedAbsences.unexplainedMissingCreators,
+          ioErrorCount: input.errors.operationalErrorCount
+        }
+      };
+      input.summary.discoveryTrusted = false;
+      input.summary.status = 'failed';
+      input.summary.error_text = `[SAFETY_GUARD:SINGLE_CREATOR_WIPED] ${message}`;
+      return { blocked: true, drifted: false, warningMessage: null };
+    }
+
+    return { blocked: false, drifted: false, warningMessage: null };
+  }
+
   private verifyCommitRootIdentity(
     referencePreflight: LibraryIdentityPreflightResult,
     coverageBaseline: ReturnType<typeof captureScanCoverageBaseline>,
@@ -4755,10 +4927,62 @@ class ScannerService {
       queuedJobs: 0
     };
 
-    // Prioritize completing deferred 2PC deletion recovery for this volume before scanning (RFC §7.1 #4).
+    // Prioritize completing deferred 2PC deletion recovery for this volume before scanning (RFC §7.1 #4 / R2-01).
     const { permanentDeletionService } = await import('./permanent-deletion-service.js');
-    if (typeof permanentDeletionService.recoverPendingDeletionsForVolumeWhileLocked === 'function') {
-      await permanentDeletionService.recoverPendingDeletionsForVolumeWhileLocked(volumeId);
+    const recoveryReport =
+      typeof permanentDeletionService.recoverPendingDeletionsForVolumeWhileLocked === 'function'
+        ? await permanentDeletionService.recoverPendingDeletionsForVolumeWhileLocked(volumeId)
+        : null;
+
+    if (recoveryReport?.hasUnresolvedRestoreWithMissingOriginals) {
+      missingDigestRegistry.invalidate(contextOptions.confirmMissingDigest);
+      const detail = recoveryReport.failureMessages.slice(0, 3).join('; ') || 'unresolved pending deletion recovery';
+      const message = `Scan blocked on volume "${volume.volume.display_name}" because pending 2PC deletion recovery failed while original media remains displaced in quarantine (${detail}); resolve deletion recovery before rescanning.`;
+      const safetyGuard: ScanSafetyGuardReport = {
+        blocked: true,
+        code: 'DISCOVERY_IO_ERROR',
+        rule: 'R5',
+        message,
+        identityState: volume.identityState,
+        canConfirm: false,
+        missingDigest: null,
+        missingDigestExpiresAt: null,
+        partialWriteWithoutAbsenceCommit: false,
+        ...(isMultiVolume ? { volumeId, volumeUuid } : {}),
+        metrics: {
+          indexedActiveCreators: 0,
+          discoveredActiveCreators: 0,
+          unexplainedMissingCreators: 0,
+          indexedActiveWorks: 0,
+          unexplainedMissingWorks: 0,
+          wipedCreators: [],
+          ioErrorCount: Math.max(1, recoveryReport.failureMessages.length)
+        }
+      };
+      return {
+        volumeSummary: {
+          volumeId,
+          volumeUuid,
+          slug: volume.volume.slug,
+          displayName: volume.volume.display_name,
+          status: 'failed',
+          discoveryTrusted: false,
+          scannedFiles: 0,
+          newFiles: 0,
+          updatedFiles: 0,
+          removedFiles: 0,
+          identityState: volume.identityState,
+          reasonCode: 'DISCOVERY_IO_ERROR',
+          message: `[SAFETY_GUARD:DISCOVERY_IO_ERROR] ${message}`,
+          safetyGuard
+        },
+        absenceGatePassed: false,
+        absenceDriftDetected: false,
+        absenceDriftMessage: null,
+        verifiedAnchorFingerprint: null,
+        verifiedTopLevelDirNames: [],
+        derivativeSummary
+      };
     }
 
     const identityPreflight = libraryIdentityService.preflight({
@@ -5107,6 +5331,20 @@ class ScannerService {
         isPrimary,
         storedVolumeMeta
       });
+      // R2-02: Re-check live sibling volume availability before evaluating R4 so a mid-scan
+      // disconnect of Volume B immediately tightens R4 threshold from 5 down to 1.
+      let liveMultiVolumeHasNonOnline = multiVolumeHasNonOnline;
+      if (isMultiVolume && !liveMultiVolumeHasNonOnline) {
+        const liveProbe = volumeRegistryService.probeSnapshot(db, {
+          fullIdentityPreflight: false,
+          requireVerifiedIdentity: true,
+          readOnlyProbe: true
+        });
+        liveMultiVolumeHasNonOnline = liveProbe.volumes.some(
+          (entry) => entry.volume.id !== volumeId && entry.volume.is_enabled === 1 && !entry.online
+        );
+      }
+      const effectiveSingleCreatorWipeWorkThreshold = liveMultiVolumeHasNonOnline ? 1 : singleCreatorWipeWorkThreshold;
       const volumeIoErrors = Math.max(0, errors.operationalErrorCount - errorsStart);
       const resolvedAbsences = resolveDeferredAbsences(
         db,
@@ -5115,29 +5353,67 @@ class ScannerService {
         excludedFolderRules,
         {
           volumeId: isMultiVolume ? volumeId : undefined,
-          singleCreatorWipeWorkThreshold
+          singleCreatorWipeWorkThreshold: effectiveSingleCreatorWipeWorkThreshold
         }
       );
-      const gateResult = evaluateScanSafetyGate({
-        scope: scanScopeKey,
-        isWorkScoped: workScoped,
-        isCreatorScoped: Boolean(scopedCreatorNames && !workScoped),
-        cosGalleryMode: appConfig.cosGalleryMode,
-        excludedRules: excludedFolderRules,
-        preScanPreflight: identityPreflight,
-        postScanPreflight,
-        baseline: coverageBaseline,
-        getConfirmationIndexGeneration: () =>
-          computeIndexGeneration(db, isMultiVolume ? volumeId : undefined),
-        resolvedAbsences,
-        ioErrorCount: volumeIoErrors,
-        partialWriteOccurred: localSummary.new_files > 0 || localSummary.updated_files > 0,
-        confirmMissingDigest: contextOptions.confirmMissingDigest,
-        confirmTtlMs: contextOptions.confirmTtlMs,
-        ...(isMultiVolume ? { volumeId, volumeUuid } : {}),
-        singleCreatorWipeWorkThreshold,
-        multiVolumeOfflineHint: multiVolumeHasNonOnline
-      });
+      const hasUnexplainedAbsences =
+        resolvedAbsences.unexplainedMissingCreators.length > 0
+        || resolvedAbsences.unexplainedMissingWorks.length > 0
+        || resolvedAbsences.unexplainedMissingImages.length > 0;
+      const unresolvedRecoveryBlocksAbsences = Boolean(
+        recoveryReport?.hasUnresolvedFailures && hasUnexplainedAbsences
+      );
+      const gateResult = unresolvedRecoveryBlocksAbsences
+        ? {
+            allowAbsenceCommit: false,
+            discoveryTrusted: false,
+            safetyGuard: {
+              blocked: true,
+              code: 'DISCOVERY_IO_ERROR' as ScanSafetyGuardReasonCode,
+              rule: 'R5' as const,
+              message: `Pending 2PC deletion recovery on volume "${volume.volume.display_name}" remains unresolved (${recoveryReport!.failureMessages.slice(0, 3).join('; ') || 'recovery pending'}) while indexed media appears absent; all deferred soft-deletes, Post retirements, and folder-state commits were withheld.`,
+              identityState: postScanPreflight.state,
+              canConfirm: false,
+              missingDigest: null,
+              missingDigestExpiresAt: null,
+              partialWriteWithoutAbsenceCommit: localSummary.new_files > 0 || localSummary.updated_files > 0,
+              ...(isMultiVolume ? { volumeId, volumeUuid } : {}),
+              metrics: {
+                indexedActiveCreators: coverageBaseline.indexedActiveCreators,
+                discoveredActiveCreators: Math.max(
+                  0,
+                  coverageBaseline.indexedActiveCreators - resolvedAbsences.unexplainedMissingCreators.length
+                ),
+                unexplainedMissingCreators: resolvedAbsences.unexplainedMissingCreators.length,
+                indexedActiveWorks: coverageBaseline.indexedActiveWorks,
+                unexplainedMissingWorks: resolvedAbsences.unexplainedMissingWorks.length,
+                indexedActiveImages: coverageBaseline.indexedActiveImages,
+                unexplainedMissingImages: resolvedAbsences.unexplainedMissingImages.length,
+                wipedCreators: resolvedAbsences.wipedCreators,
+                ioErrorCount: Math.max(1, volumeIoErrors)
+              }
+            }
+          }
+        : evaluateScanSafetyGate({
+            scope: scanScopeKey,
+            isWorkScoped: workScoped,
+            isCreatorScoped: Boolean(scopedCreatorNames && !workScoped),
+            cosGalleryMode: appConfig.cosGalleryMode,
+            excludedRules: excludedFolderRules,
+            preScanPreflight: identityPreflight,
+            postScanPreflight,
+            baseline: coverageBaseline,
+            getConfirmationIndexGeneration: () =>
+              computeIndexGeneration(db, isMultiVolume ? volumeId : undefined),
+            resolvedAbsences,
+            ioErrorCount: volumeIoErrors,
+            partialWriteOccurred: localSummary.new_files > 0 || localSummary.updated_files > 0,
+            confirmMissingDigest: contextOptions.confirmMissingDigest,
+            confirmTtlMs: contextOptions.confirmTtlMs,
+            ...(isMultiVolume ? { volumeId, volumeUuid } : {}),
+            singleCreatorWipeWorkThreshold: effectiveSingleCreatorWipeWorkThreshold,
+            multiVolumeOfflineHint: liveMultiVolumeHasNonOnline
+          });
 
       localSummary.identityState = postScanPreflight.state;
       metrics.discoveryDurationMs = elapsedMilliseconds(discoveryStartedAt);
@@ -5284,11 +5560,40 @@ class ScannerService {
                 missingDigestRegistry.invalidate(contextOptions.confirmMissingDigest);
                 this.invalidateDriftedScanStates(deferredAbsences);
               } else {
-                const committed = this.commitDeferredAbsences(deferredAbsences, volumeId);
-                localSummary.removed_files += committed.removedFiles;
-                metrics.removedFolderStateRows = committed.removedFolderStateRows;
-                absenceGatePassed = true;
-                if (!workScoped) postRepository.syncRepresentativePlaces();
+                // Final synchronous zero-await cross-volume occupancy & sibling-disconnect check (R2-02).
+                const crossVolumeCommitCheck = this.verifyPreCommitCrossVolumeState({
+                  volume,
+                  isMultiVolume,
+                  excludedFolderRules,
+                  effectiveSingleCreatorWipeWorkThreshold,
+                  commitPreflight,
+                  coverageBaseline,
+                  resolvedAbsences,
+                  summary: localSummary,
+                  errors
+                });
+                if (crossVolumeCommitCheck.blocked) {
+                  missingDigestRegistry.invalidate(contextOptions.confirmMissingDigest);
+                  this.invalidateDriftedScanStates(deferredAbsences);
+                } else if (crossVolumeCommitCheck.drifted) {
+                  absenceDriftDetected = true;
+                  missingDigestRegistry.invalidate(contextOptions.confirmMissingDigest);
+                  this.invalidateDriftedScanStates(deferredAbsences);
+                  const warningMessage = crossVolumeCommitCheck.warningMessage
+                    ?? 'Deferred absence commit withheld because a missing creator moved to another online storage volume before commit.';
+                  await warnings.add(warningMessage);
+                  absenceDriftMessage = warningMessage;
+                  localSummary.discoveryTrusted = false;
+                  if (localSummary.status !== 'failed' && localSummary.status !== 'cancelled') {
+                    localSummary.status = 'completed_with_errors';
+                  }
+                } else {
+                  const committed = this.commitDeferredAbsences(deferredAbsences, volumeId);
+                  localSummary.removed_files += committed.removedFiles;
+                  metrics.removedFolderStateRows = committed.removedFolderStateRows;
+                  absenceGatePassed = true;
+                  if (!workScoped) postRepository.syncRepresentativePlaces();
+                }
               }
             }
           } else {
@@ -5649,6 +5954,13 @@ class ScannerService {
         await warnings.add(`[${candidate.kind}] ${candidate.message}`);
       }
     }
+    for (const enumFailure of crossVolumePreflight.enumerationFailures) {
+      await warnings.add(`[PHASE0_ENUMERATION_IO_ERROR] ${enumFailure.message}`);
+    }
+    const effectiveHasNonOnlineVolume = hasNonOnlineVolume || crossVolumePreflight.enumerationFailures.length > 0;
+    const accumulatedRebindCandidates = new Map<string, CrossVolumeCreatorConflictEntry>(
+      crossVolumePreflight.rebindCandidates.map((entry) => [`${entry.kind}:${entry.occupationKey}`, entry])
+    );
 
     this.beginProgress(reason, runId);
     const volumeSummaries: VolumeScanExecutionSummary[] = [];
@@ -5754,8 +6066,116 @@ class ScannerService {
       const usedSlugs = new Set(folderRepository.getAll().map((folder) => folder.slug));
 
       for (let volIndex = 0; volIndex < targetVolumes.length; volIndex += 1) {
-        const volInfo = targetVolumes[volIndex]!;
+        let volInfo = targetVolumes[volIndex]!;
+        let activeCrossVolumePreflight = crossVolumePreflight;
+        let activeMultiVolumeHasNonOnline = effectiveHasNonOnlineVolume;
         await operation?.checkpoint();
+
+        // R2-02: Refresh cross-volume occupancy & live volume state before scanning subsequent volumes
+        // so mid-scan moves (A -> B) or mid-scan unplugs never leave Volume B with stale Phase-0 data.
+        if (isMultiVolume && volIndex > 0) {
+          const refreshedTargetList = this.resolveVolumeTargetList();
+          const refreshedVolInfo = refreshedTargetList.volumes.find((entry) => entry.volume.id === volInfo.volume.id);
+          if (refreshedVolInfo) {
+            volInfo = refreshedVolInfo;
+          }
+          activeCrossVolumePreflight = detectCrossVolumeCreatorConflicts({
+            database: db,
+            volumes: refreshedTargetList.volumes,
+            excludedFolderRules
+          });
+          activeMultiVolumeHasNonOnline =
+            effectiveHasNonOnlineVolume
+            || refreshedTargetList.hasNonOnlineVolume
+            || activeCrossVolumePreflight.enumerationFailures.length > 0;
+          for (const candidate of activeCrossVolumePreflight.rebindCandidates) {
+            const key = `${candidate.kind}:${candidate.occupationKey}`;
+            if (!accumulatedRebindCandidates.has(key)) {
+              accumulatedRebindCandidates.set(key, candidate);
+              await warnings.add(`[${candidate.kind}] ${candidate.message}`);
+            }
+          }
+          const midScanDupesForVolume = activeCrossVolumePreflight.duplicateConflicts.filter((entry) =>
+            entry.targetVolumeIds.includes(volInfo.volume.id)
+          );
+          if (midScanDupesForVolume.length > 0) {
+            const dupeErr = new CrossVolumeDuplicateCreatorError(midScanDupesForVolume);
+            volumeSummaries.push({
+              volumeId: volInfo.volume.id,
+              volumeUuid: volInfo.volume.volume_uuid,
+              slug: volInfo.volume.slug,
+              displayName: volInfo.volume.display_name,
+              status: 'blocked',
+              discoveryTrusted: false,
+              scannedFiles: 0,
+              newFiles: 0,
+              updatedFiles: 0,
+              removedFiles: 0,
+              identityState: volInfo.identityState,
+              reasonCode: 'CROSS_VOLUME_DUPLICATE_CREATOR',
+              message: dupeErr.message
+            });
+            summary.status = 'failed';
+            summary.error_text = summary.error_text
+              ? `${summary.error_text}\n[CROSS_VOLUME_DUPLICATE_CREATOR] ${dupeErr.message}`
+              : `[CROSS_VOLUME_DUPLICATE_CREATOR] ${dupeErr.message}`;
+            allAttemptedOnlineSucceeded = false;
+            continue;
+          }
+        }
+
+        const phase0EnumFailure = activeCrossVolumePreflight.enumerationFailures.find(
+          (entry) => entry.volumeId === volInfo.volume.id
+        );
+        if (phase0EnumFailure) {
+          // R2-05: Fail-closed when Phase-0 enumeration failed with I/O or permission error on this volume.
+          const message = `${phase0EnumFailure.message}; scan of this volume was aborted fail-closed (R5).`;
+          const enumSafetyGuard: ScanSafetyGuardReport = {
+            blocked: true,
+            code: 'DISCOVERY_IO_ERROR',
+            rule: 'R5',
+            message,
+            identityState: volInfo.identityState,
+            canConfirm: false,
+            missingDigest: null,
+            missingDigestExpiresAt: null,
+            partialWriteWithoutAbsenceCommit: false,
+            volumeId: volInfo.volume.id,
+            volumeUuid: volInfo.volume.volume_uuid,
+            metrics: {
+              indexedActiveCreators: 0,
+              discoveredActiveCreators: 0,
+              unexplainedMissingCreators: 0,
+              indexedActiveWorks: 0,
+              unexplainedMissingWorks: 0,
+              wipedCreators: [],
+              ioErrorCount: 1
+            }
+          };
+          volumeSummaries.push({
+            volumeId: volInfo.volume.id,
+            volumeUuid: volInfo.volume.volume_uuid,
+            slug: volInfo.volume.slug,
+            displayName: volInfo.volume.display_name,
+            status: 'failed',
+            discoveryTrusted: false,
+            scannedFiles: 0,
+            newFiles: 0,
+            updatedFiles: 0,
+            removedFiles: 0,
+            identityState: volInfo.identityState,
+            reasonCode: 'DISCOVERY_IO_ERROR',
+            message: `[SAFETY_GUARD:DISCOVERY_IO_ERROR] ${message}`,
+            safetyGuard: enumSafetyGuard
+          });
+          summary.safetyGuard ??= enumSafetyGuard;
+          summary.status = 'failed';
+          summary.error_text = summary.error_text
+            ? `${summary.error_text}\n[SAFETY_GUARD:DISCOVERY_IO_ERROR] ${message}`
+            : `[SAFETY_GUARD:DISCOVERY_IO_ERROR] ${message}`;
+          allAttemptedOnlineSucceeded = false;
+          continue;
+        }
 
         if (!volInfo.online) {
           if (volInfo.offlinePreserved || volInfo.state === 'offline_preserved') {
@@ -5824,8 +6244,8 @@ class ScannerService {
           volume: volInfo,
           volumeRoot: volRoot,
           isMultiVolume,
-          multiVolumeHasNonOnline: hasNonOnlineVolume,
-          crossVolumePreflight,
+          multiVolumeHasNonOnline: activeMultiVolumeHasNonOnline,
+          crossVolumePreflight: activeCrossVolumePreflight,
           errors,
           warnings,
           excludedFolderRules,
@@ -5965,16 +6385,17 @@ class ScannerService {
       appSettingsRepository.remove(SCAN_DERIVATIVE_REPAIR_PENDING_SETTING_KEY);
     }
 
+    const finalRebindCandidates = [...accumulatedRebindCandidates.values()];
     summary.volumeSummaries = volumeSummaries;
-    summary.rebindCandidates = crossVolumePreflight.rebindCandidates;
+    summary.rebindCandidates = finalRebindCandidates;
     summary.completedOnlineVolumeIds = completedOnlineVolumeIds;
     summary.verifiedAnchorFingerprintByVolumeId = verifiedAnchorFingerprintByVolumeId;
     summary.verifiedTopLevelDirNamesByVolumeId = verifiedTopLevelDirNamesByVolumeId;
     summary.verifiedWorkRelativePathsByVolumeId = verifiedWorkRelativePathsByVolumeId;
     summary.volumeSummaryJson = JSON.stringify({
       volumes: volumeSummaries,
-      ...(crossVolumePreflight.rebindCandidates.length > 0
-        ? { rebindCandidates: crossVolumePreflight.rebindCandidates }
+      ...(finalRebindCandidates.length > 0
+        ? { rebindCandidates: finalRebindCandidates }
         : {})
     });
 
@@ -6072,6 +6493,39 @@ class ScannerService {
       volumes,
       excludedFolderRules
     });
+    const phase0EnumFailure = crossVolumePreflight.enumerationFailures.find(
+      (entry) => entry.volumeId === targetVolume.volume.id
+    );
+    if (phase0EnumFailure) {
+      const message = `${phase0EnumFailure.message}; incremental scan was aborted fail-closed (R5).`;
+      summary.safetyGuard = {
+        blocked: true,
+        code: 'DISCOVERY_IO_ERROR',
+        rule: 'R5',
+        message,
+        identityState: identityPreflight.state,
+        canConfirm: false,
+        missingDigest: null,
+        missingDigestExpiresAt: null,
+        partialWriteWithoutAbsenceCommit: false,
+        ...(isMultiVolume ? { volumeId: targetVolume.volume.id, volumeUuid: targetVolume.volume.volume_uuid } : {}),
+        metrics: {
+          indexedActiveCreators: 0,
+          discoveredActiveCreators: 0,
+          unexplainedMissingCreators: 0,
+          indexedActiveWorks: 0,
+          unexplainedMissingWorks: 0,
+          wipedCreators: [],
+          ioErrorCount: 1
+        }
+      };
+      summary.status = 'failed';
+      summary.discoveryTrusted = false;
+      summary.error_text = `[SAFETY_GUARD:DISCOVERY_IO_ERROR] ${message}`;
+      this.finishRun(runId, summary);
+      this.finishProgress();
+      return summary;
+    }
     const relevantDupes = crossVolumePreflight.duplicateConflicts.filter((c) =>
       c.targetVolumeIds.includes(targetVolume.volume.id)
     );
@@ -6083,6 +6537,44 @@ class ScannerService {
       this.finishRun(runId, summary);
       this.finishProgress();
       throw dupeErr;
+    }
+
+    // R2-01: Run prioritized per-volume 2PC recovery before incremental scanning too.
+    const { permanentDeletionService } = await import('./permanent-deletion-service.js');
+    const recoveryReport =
+      typeof permanentDeletionService.recoverPendingDeletionsForVolumeWhileLocked === 'function'
+        ? await permanentDeletionService.recoverPendingDeletionsForVolumeWhileLocked(targetVolume.volume.id)
+        : null;
+    if (recoveryReport?.hasUnresolvedRestoreWithMissingOriginals) {
+      const detail = recoveryReport.failureMessages.slice(0, 3).join('; ') || 'unresolved pending deletion recovery';
+      const message = `Incremental scan blocked on volume "${targetVolume.volume.display_name}" because pending 2PC deletion recovery failed while original media remains displaced in quarantine (${detail}).`;
+      summary.safetyGuard = {
+        blocked: true,
+        code: 'DISCOVERY_IO_ERROR',
+        rule: 'R5',
+        message,
+        identityState: identityPreflight.state,
+        canConfirm: false,
+        missingDigest: null,
+        missingDigestExpiresAt: null,
+        partialWriteWithoutAbsenceCommit: false,
+        ...(isMultiVolume ? { volumeId: targetVolume.volume.id, volumeUuid: targetVolume.volume.volume_uuid } : {}),
+        metrics: {
+          indexedActiveCreators: 0,
+          discoveredActiveCreators: 0,
+          unexplainedMissingCreators: 0,
+          indexedActiveWorks: 0,
+          unexplainedMissingWorks: 0,
+          wipedCreators: [],
+          ioErrorCount: Math.max(1, recoveryReport.failureMessages.length)
+        }
+      };
+      summary.status = 'failed';
+      summary.discoveryTrusted = false;
+      summary.error_text = `[SAFETY_GUARD:DISCOVERY_IO_ERROR] ${message}`;
+      this.finishRun(runId, summary);
+      this.finishProgress();
+      return summary;
     }
 
     for (const relativePath of normalizedPaths) {
@@ -6163,7 +6655,8 @@ class ScannerService {
     let absenceGatePassed = false;
     let absenceDriftDetected = false;
     let absenceDriftMessage: string | null = null;
-    const singleCreatorWipeWorkThreshold = hasNonOnlineVolume ? 1 : 5;
+    const singleCreatorWipeWorkThreshold =
+      hasNonOnlineVolume || crossVolumePreflight.enumerationFailures.length > 0 ? 1 : 5;
     try {
       const existingFolders = isMultiVolume || tableHasColumn(db, 'folders', 'volume_id')
         ? folderRepository.getAllByVolume(targetVolume.volume.id)
@@ -6244,6 +6737,18 @@ class ScannerService {
         isPrimary,
         storedVolumeMeta
       });
+      let liveMultiVolumeHasNonOnline = hasNonOnlineVolume || crossVolumePreflight.enumerationFailures.length > 0;
+      if (isMultiVolume && !liveMultiVolumeHasNonOnline) {
+        const liveProbe = volumeRegistryService.probeSnapshot(db, {
+          fullIdentityPreflight: false,
+          requireVerifiedIdentity: true,
+          readOnlyProbe: true
+        });
+        liveMultiVolumeHasNonOnline = liveProbe.volumes.some(
+          (entry) => entry.volume.id !== targetVolume.volume.id && entry.volume.is_enabled === 1 && !entry.online
+        );
+      }
+      const effectiveSingleCreatorWipeWorkThreshold = liveMultiVolumeHasNonOnline ? 1 : singleCreatorWipeWorkThreshold;
       const resolvedAbsences = resolveDeferredAbsences(
         db,
         deferredAbsences,
@@ -6251,27 +6756,65 @@ class ScannerService {
         excludedFolderRules,
         {
           volumeId: isMultiVolume ? targetVolume.volume.id : undefined,
-          singleCreatorWipeWorkThreshold
+          singleCreatorWipeWorkThreshold: effectiveSingleCreatorWipeWorkThreshold
         }
       );
-      const gateResult = evaluateScanSafetyGate({
-        scope: isMultiVolume ? `vol:${targetVolume.volume.id}:incremental` : 'incremental',
-        isWorkScoped: false,
-        isCreatorScoped: false,
-        cosGalleryMode: appConfig.cosGalleryMode,
-        excludedRules: excludedFolderRules,
-        preScanPreflight: identityPreflight,
-        postScanPreflight,
-        baseline: coverageBaseline,
-        getConfirmationIndexGeneration: () =>
-          computeIndexGeneration(db, isMultiVolume ? targetVolume.volume.id : undefined),
-        resolvedAbsences,
-        ioErrorCount: errors.operationalErrorCount,
-        partialWriteOccurred: summary.new_files > 0 || summary.updated_files > 0,
-        ...(isMultiVolume ? { volumeId: targetVolume.volume.id, volumeUuid: targetVolume.volume.volume_uuid } : {}),
-        singleCreatorWipeWorkThreshold,
-        multiVolumeOfflineHint: hasNonOnlineVolume
-      });
+      const hasUnexplainedAbsences =
+        resolvedAbsences.unexplainedMissingCreators.length > 0
+        || resolvedAbsences.unexplainedMissingWorks.length > 0
+        || resolvedAbsences.unexplainedMissingImages.length > 0;
+      const unresolvedRecoveryBlocksAbsences = Boolean(
+        recoveryReport?.hasUnresolvedFailures && hasUnexplainedAbsences
+      );
+      const gateResult = unresolvedRecoveryBlocksAbsences
+        ? {
+            allowAbsenceCommit: false,
+            discoveryTrusted: false,
+            safetyGuard: {
+              blocked: true,
+              code: 'DISCOVERY_IO_ERROR' as ScanSafetyGuardReasonCode,
+              rule: 'R5' as const,
+              message: `Pending 2PC deletion recovery on volume "${targetVolume.volume.display_name}" remains unresolved while indexed media appears absent; deferred soft-deletes were withheld.`,
+              identityState: postScanPreflight.state,
+              canConfirm: false,
+              missingDigest: null,
+              missingDigestExpiresAt: null,
+              partialWriteWithoutAbsenceCommit: summary.new_files > 0 || summary.updated_files > 0,
+              ...(isMultiVolume ? { volumeId: targetVolume.volume.id, volumeUuid: targetVolume.volume.volume_uuid } : {}),
+              metrics: {
+                indexedActiveCreators: coverageBaseline.indexedActiveCreators,
+                discoveredActiveCreators: Math.max(
+                  0,
+                  coverageBaseline.indexedActiveCreators - resolvedAbsences.unexplainedMissingCreators.length
+                ),
+                unexplainedMissingCreators: resolvedAbsences.unexplainedMissingCreators.length,
+                indexedActiveWorks: coverageBaseline.indexedActiveWorks,
+                unexplainedMissingWorks: resolvedAbsences.unexplainedMissingWorks.length,
+                indexedActiveImages: coverageBaseline.indexedActiveImages,
+                unexplainedMissingImages: resolvedAbsences.unexplainedMissingImages.length,
+                wipedCreators: resolvedAbsences.wipedCreators,
+                ioErrorCount: Math.max(1, errors.operationalErrorCount)
+              }
+            }
+          }
+        : evaluateScanSafetyGate({
+            scope: isMultiVolume ? `vol:${targetVolume.volume.id}:incremental` : 'incremental',
+            isWorkScoped: false,
+            isCreatorScoped: false,
+            cosGalleryMode: appConfig.cosGalleryMode,
+            excludedRules: excludedFolderRules,
+            preScanPreflight: identityPreflight,
+            postScanPreflight,
+            baseline: coverageBaseline,
+            getConfirmationIndexGeneration: () =>
+              computeIndexGeneration(db, isMultiVolume ? targetVolume.volume.id : undefined),
+            resolvedAbsences,
+            ioErrorCount: errors.operationalErrorCount,
+            partialWriteOccurred: summary.new_files > 0 || summary.updated_files > 0,
+            ...(isMultiVolume ? { volumeId: targetVolume.volume.id, volumeUuid: targetVolume.volume.volume_uuid } : {}),
+            singleCreatorWipeWorkThreshold: effectiveSingleCreatorWipeWorkThreshold,
+            multiVolumeOfflineHint: liveMultiVolumeHasNonOnline
+          });
       summary.identityState = postScanPreflight.state;
 
       if (gateResult.safetyGuard?.blocked) {
@@ -6401,10 +6944,36 @@ class ScannerService {
               if (preCommitIdentity.blocked) {
                 this.invalidateDriftedScanStates(deferredAbsences);
               } else {
-                const committed = this.commitDeferredAbsences(deferredAbsences, targetVolume.volume.id);
-                summary.removed_files += committed.removedFiles;
-                absenceGatePassed = true;
-                postRepository.syncRepresentativePlaces();
+                const crossVolumeCommitCheck = this.verifyPreCommitCrossVolumeState({
+                  volume: targetVolume,
+                  isMultiVolume,
+                  excludedFolderRules,
+                  effectiveSingleCreatorWipeWorkThreshold,
+                  commitPreflight,
+                  coverageBaseline,
+                  resolvedAbsences,
+                  summary,
+                  errors
+                });
+                if (crossVolumeCommitCheck.blocked) {
+                  this.invalidateDriftedScanStates(deferredAbsences);
+                } else if (crossVolumeCommitCheck.drifted) {
+                  absenceDriftDetected = true;
+                  this.invalidateDriftedScanStates(deferredAbsences);
+                  const warningMessage = crossVolumeCommitCheck.warningMessage
+                    ?? 'Deferred absence commit withheld because a missing creator moved across storage volumes before commit.';
+                  await warnings.add(warningMessage);
+                  absenceDriftMessage = warningMessage;
+                  summary.discoveryTrusted = false;
+                  if (summary.status !== 'failed' && summary.status !== 'cancelled') {
+                    summary.status = 'completed_with_errors';
+                  }
+                } else {
+                  const committed = this.commitDeferredAbsences(deferredAbsences, targetVolume.volume.id);
+                  summary.removed_files += committed.removedFiles;
+                  absenceGatePassed = true;
+                  postRepository.syncRepresentativePlaces();
+                }
               }
             }
           } else {
@@ -6665,6 +7234,21 @@ class ScannerService {
 
     if (existingByFolder) {
       usedSlugs.delete(existingByFolder.slug);
+    } else if (tableHasColumn(databaseManager.connection, 'folders', 'volume_id')) {
+      // Layer-3 defense-in-depth (R2-02): never allow a scan for Volume B to overwrite
+      // or attach files to an existing folder row owned by another Volume A.
+      const existingAnyVolume = databaseManager.connection
+        .prepare('SELECT id, volume_id FROM folders WHERE folder_path = ? LIMIT 1')
+        .get(normalizedFolderPath) as { id: number; volume_id: number | null } | undefined;
+      if (
+        existingAnyVolume
+        && existingAnyVolume.volume_id !== null
+        && existingAnyVolume.volume_id !== volumeId
+      ) {
+        throw new Error(
+          `Cross-volume folder ownership conflict: "${normalizedFolderPath}" belongs to storage volume #${existingAnyVolume.volume_id} and cannot be indexed under volume #${volumeId}.`
+        );
+      }
     }
 
     const slug = resolveUniqueSlug(normalizedFolderPath, usedSlugs, slugifyFolderPath);

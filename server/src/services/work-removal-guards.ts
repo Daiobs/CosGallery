@@ -44,6 +44,22 @@ export function isRemovedPath(db: DatabaseSync, absolutePath: string): boolean {
   const candidate = canonical(absolutePath);
   const hasVolumeCol = tableHasColumn(db, 'work_removal_paths', 'volume_id');
   const volumeRoots = tableExists(db, 'storage_volumes') ? listVolumeRootPathsById(db) : new Map<number, string>();
+  if (!volumeRoots.has(PRIMARY_VOLUME_ID) && appConfig.galleryRoot) {
+    volumeRoots.set(PRIMARY_VOLUME_ID, appConfig.galleryRoot);
+  }
+
+  // R2-09: Identify which currently registered volume (if any) owns `candidate`.
+  // Prefer the most specific matching root path if multiple exist.
+  let candidateVolumeId: number | null = null;
+  let candidateRootLen = -1;
+  for (const [volId, rootPath] of volumeRoots.entries()) {
+    const canonicalRoot = canonical(rootPath);
+    if (isWithinOrEqual(canonicalRoot, candidate) && canonicalRoot.length > candidateRootLen) {
+      candidateVolumeId = volId;
+      candidateRootLen = canonicalRoot.length;
+    }
+  }
+
   const rows = (
     hasVolumeCol
       ? db
@@ -63,17 +79,23 @@ export function isRemovedPath(db: DatabaseSync, absolutePath: string): boolean {
   ) as Array<{ absolute_path: string; relative_path: string | null; volume_id: number | null }>;
 
   return rows.some((row) => {
-    if (row.absolute_path && isWithinOrEqual(canonical(String(row.absolute_path)), candidate)) {
-      return true;
-    }
+    const volId = row.volume_id ?? PRIMARY_VOLUME_ID;
+    // 1. Prefer live volume_id + relative_path resolution first so drive-letter rebinds stay accurate.
     if (row.relative_path) {
-      const volId = row.volume_id ?? PRIMARY_VOLUME_ID;
       const rootPath = volumeRoots.get(volId) ?? (volId === PRIMARY_VOLUME_ID ? appConfig.galleryRoot : null);
       if (rootPath) {
         const resolvedCurrent = canonical(path.resolve(rootPath, String(row.relative_path)));
         if (isWithinOrEqual(resolvedCurrent, candidate)) {
           return true;
         }
+      }
+    }
+    // 2. Historical absolute_path fallback applies ONLY when candidate does NOT belong to a
+    //    different currently registered volume (prevents stale pre-rebind paths from overblocking
+    //    another volume mounted at the old root / drive letter).
+    if (row.absolute_path && (candidateVolumeId === null || candidateVolumeId === volId)) {
+      if (isWithinOrEqual(canonical(String(row.absolute_path)), candidate)) {
+        return true;
       }
     }
     return false;

@@ -15,7 +15,19 @@ import type { VolumeRuntimeInfo } from './volume-registry-service.js';
 export type CrossVolumeCreatorConflictKind =
   | 'CROSS_VOLUME_DUPLICATE_CREATOR'
   | 'REBIND_CANDIDATE_CONFIRMED_ABSENT'
-  | 'REBIND_CANDIDATE_SOURCE_OFFLINE';
+  | 'REBIND_CANDIDATE_SOURCE_OFFLINE'
+  | 'CROSS_VOLUME_SOURCE_UNREADABLE';
+
+export type VolumeEnumerationStatus = 'enumerated' | 'offline' | 'read_error';
+
+export interface CrossVolumeEnumerationFailure {
+  volumeId: number;
+  volumeUuid: string;
+  volumeSlug: string;
+  volumeDisplayName: string;
+  code: string | null;
+  message: string;
+}
 
 export interface CrossVolumeCreatorConflictEntry {
   kind: CrossVolumeCreatorConflictKind;
@@ -38,10 +50,14 @@ export interface CrossVolumePreflightReport {
   rebindCandidates: CrossVolumeCreatorConflictEntry[];
   /** Occupation keys protected from owner soft-delete and target duplicate creation. */
   protectedOccupationKeys: Set<string>;
-  /** Occupation keys present on >= 2 online volumes simultaneously (Scenario A). */
+  /** Occupation keys present on >= 2 online volumes simultaneously (Scenario A) or blocked by unreadable source. */
   duplicateOccupationKeys: Set<string>;
-  /** Per-volume enumerated top-level directory names keyed by occupationKey. */
+  /** Per-volume enumerated top-level directory names keyed by occupationKey (only populated for 'enumerated' volumes). */
   diskTopLevelByVolumeId: Map<number, Map<string, string>>;
+  /** Explicit three-state enumeration evidence per volume (R2-05): PRESENT/ABSENT proof requires 'enumerated'. */
+  enumerationStatusByVolumeId: Map<number, VolumeEnumerationStatus>;
+  /** Online volumes whose root directory enumeration threw an I/O or permission error. */
+  enumerationFailures: CrossVolumeEnumerationFailure[];
 }
 
 export class CrossVolumeDuplicateCreatorError extends Error {
@@ -143,7 +159,14 @@ function loadActiveDbCreatorOwners(
                SELECT 1
                FROM folders AS child
                JOIN images AS ci ON ci.folder_id = child.id
-               WHERE (child.carousel_owner_folder_id = f.id OR child.story_owner_folder_id = f.id)
+               WHERE child.carousel_owner_folder_id = f.id
+                 AND ci.is_deleted = 0
+             )
+             OR EXISTS (
+               SELECT 1
+               FROM folders AS child
+               JOIN images AS ci ON ci.folder_id = child.id
+               WHERE child.story_owner_folder_id = f.id
                  AND ci.is_deleted = 0
              )
            )
@@ -241,10 +264,15 @@ export function detectCrossVolumeCreatorConflicts(options: {
     rebindCandidates: [],
     protectedOccupationKeys: new Set<string>(),
     duplicateOccupationKeys: new Set<string>(),
-    diskTopLevelByVolumeId: new Map<number, Map<string, string>>()
+    diskTopLevelByVolumeId: new Map<number, Map<string, string>>(),
+    enumerationStatusByVolumeId: new Map<number, VolumeEnumerationStatus>(),
+    enumerationFailures: []
   };
 
   if (options.volumes.length <= 1) {
+    for (const info of options.volumes) {
+      empty.enumerationStatusByVolumeId.set(info.volume.id, info.online ? 'enumerated' : 'offline');
+    }
     return empty;
   }
 
@@ -258,6 +286,7 @@ export function detectCrossVolumeCreatorConflicts(options: {
 
   for (const info of options.volumes) {
     if (!info.online) {
+      empty.enumerationStatusByVolumeId.set(info.volume.id, 'offline');
       continue;
     }
     const rootPath =
@@ -267,10 +296,25 @@ export function detectCrossVolumeCreatorConflicts(options: {
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(rootPath, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      // Three-state evidence (R2-05): an online volume whose root cannot be enumerated
+      // is UNKNOWN ('read_error'), NEVER treated as empty or CONFIRMED_ABSENT.
+      const errno = error as NodeJS.ErrnoException | null | undefined;
+      const code = typeof errno?.code === 'string' ? errno.code : null;
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      empty.enumerationStatusByVolumeId.set(info.volume.id, 'read_error');
+      empty.enumerationFailures.push({
+        volumeId: info.volume.id,
+        volumeUuid: info.volume.volume_uuid,
+        volumeSlug: info.volume.slug,
+        volumeDisplayName: info.volume.display_name,
+        code,
+        message: `Failed to enumerate storage volume "${info.volume.display_name}"${code ? ` (${code})` : ''}: ${rawMessage}`
+      });
       continue;
     }
 
+    empty.enumerationStatusByVolumeId.set(info.volume.id, 'enumerated');
     const perVolumeTopLevel = new Map<string, string>();
     const removedForVol = removedByVolume.get(info.volume.id);
     for (const entry of entries) {
@@ -305,6 +349,17 @@ export function detectCrossVolumeCreatorConflicts(options: {
   }
 
   const activeOwners = loadActiveDbCreatorOwners(options.database, options.excludedFolderRules, removedByVolume);
+
+  // Fail-closed: protect every active creator owned by a volume whose enumeration failed
+  // so neither the unreadable owner nor any sibling volume can soft-delete or duplicate them.
+  if (empty.enumerationFailures.length > 0) {
+    const failedVolumeIds = new Set(empty.enumerationFailures.map((entry) => entry.volumeId));
+    for (const [occupationKey, owner] of activeOwners.entries()) {
+      if (failedVolumeIds.has(owner.volumeId)) {
+        empty.protectedOccupationKeys.add(occupationKey);
+      }
+    }
+  }
 
   for (const [occupationKey, presenceList] of [...diskPresenceByKey.entries()].sort((a, b) =>
     a[0].localeCompare(b[0])
@@ -346,15 +401,41 @@ export function detectCrossVolumeCreatorConflicts(options: {
         continue;
       }
 
-      const ownerOnline = ownerInfo?.online === true;
-      const kind: CrossVolumeCreatorConflictKind = ownerOnline
-        ? 'REBIND_CANDIDATE_CONFIRMED_ABSENT'
-        : 'REBIND_CANDIDATE_SOURCE_OFFLINE';
+      const ownerEnumStatus = empty.enumerationStatusByVolumeId.get(dbOwner.volumeId) ?? 'offline';
       const ownerLabel = ownerInfo?.volume.display_name ?? `Volume #${dbOwner.volumeId}`;
       const targetLabel = target.info.volume.display_name;
-      const message = ownerOnline
-        ? `Creator directory "${dbOwner.folderPath}" disappeared from online volume "${ownerLabel}" and appeared on "${targetLabel}"; protected from soft-delete and duplicate indexing pending safe creator rebind.`
-        : `Creator directory "${dbOwner.folderPath}" belongs to offline/unavailable volume "${ownerLabel}" but appeared on online volume "${targetLabel}"; skipped duplicate indexing pending safe creator rebind.`;
+
+      if (ownerEnumStatus === 'read_error') {
+        // Owner volume is online in registry, but Phase-0 enumeration failed with I/O/permission error.
+        // Never classify as CONFIRMED_ABSENT; protect from both duplicate creation and soft-delete.
+        const entry: CrossVolumeCreatorConflictEntry = {
+          kind: 'CROSS_VOLUME_SOURCE_UNREADABLE',
+          occupationKey,
+          folderName: target.dirName,
+          ownerVolumeId: dbOwner.volumeId,
+          ownerVolumeSlug: ownerInfo?.volume.slug ?? null,
+          ownerVolumeDisplayName: ownerInfo?.volume.display_name ?? null,
+          ownerFolderId: dbOwner.folderId,
+          ownerFolderPath: dbOwner.folderPath,
+          targetVolumeIds: [target.info.volume.id],
+          targetVolumeSlugs: [target.info.volume.slug],
+          targetVolumeDisplayNames: [targetLabel],
+          message: `Creator directory "${dbOwner.folderPath}" belongs to "${ownerLabel}" whose root could not be enumerated (I/O or permission error), while "${targetLabel}" contains a matching directory; protected fail-closed without claiming source absence.`
+        };
+        empty.conflicts.push(entry);
+        empty.protectedOccupationKeys.add(occupationKey);
+        empty.duplicateOccupationKeys.add(occupationKey);
+        continue;
+      }
+
+      const kind: CrossVolumeCreatorConflictKind =
+        ownerEnumStatus === 'enumerated'
+          ? 'REBIND_CANDIDATE_CONFIRMED_ABSENT'
+          : 'REBIND_CANDIDATE_SOURCE_OFFLINE';
+      const message =
+        ownerEnumStatus === 'enumerated'
+          ? `Creator directory "${dbOwner.folderPath}" disappeared from online volume "${ownerLabel}" and appeared on "${targetLabel}"; protected from soft-delete and duplicate indexing pending safe creator rebind.`
+          : `Creator directory "${dbOwner.folderPath}" belongs to offline/unavailable volume "${ownerLabel}" but appeared on online volume "${targetLabel}"; skipped duplicate indexing pending safe creator rebind.`;
 
       const entry: CrossVolumeCreatorConflictEntry = {
         kind,

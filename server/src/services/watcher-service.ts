@@ -223,6 +223,17 @@ class WatcherService {
     });
   }
 
+  private trackDetachedBatch(entry: VolumeWatcherEntry): void {
+    const tracked = entry.activeBatchPromise;
+    if (!tracked || this.detachedBatchPromises.has(tracked)) {
+      return;
+    }
+    this.detachedBatchPromises.add(tracked);
+    void tracked.finally(() => {
+      this.detachedBatchPromises.delete(tracked);
+    });
+  }
+
   private handleVolumeUnplugDetected(entry: VolumeWatcherEntry): void {
     if (entry.debounceTimer) {
       clearTimeout(entry.debounceTimer);
@@ -230,6 +241,7 @@ class WatcherService {
     }
     entry.pendingPaths.clear();
     entry.fullRescanRequested = false;
+    this.trackDetachedBatch(entry);
 
     if (this.watchers.get(entry.volumeId) === entry) {
       this.watchers.delete(entry.volumeId);
@@ -338,6 +350,7 @@ class WatcherService {
     }
     entry.pendingPaths.clear();
     entry.fullRescanRequested = false;
+    this.trackDetachedBatch(entry);
 
     if (this.watchers.get(entry.volumeId) === entry) {
       this.watchers.delete(entry.volumeId);
@@ -355,14 +368,19 @@ class WatcherService {
   }
 
   async waitForIdle(): Promise<void> {
-    const promises = [...this.watchers.values()]
-      .map((entry) => entry.activeBatchPromise)
-      .filter((promise): promise is Promise<void> => promise !== null);
-    // Also wait for any detached entry promises tracked in pendingDetachedBatches.
-    if (this.detachedBatchPromises.size > 0) {
-      promises.push(...this.detachedBatchPromises);
-    }
-    if (promises.length > 0) {
+    while (true) {
+      const promises = new Set<Promise<void>>();
+      for (const entry of this.watchers.values()) {
+        if (entry.activeBatchPromise) {
+          promises.add(entry.activeBatchPromise);
+        }
+      }
+      for (const detached of this.detachedBatchPromises) {
+        promises.add(detached);
+      }
+      if (promises.size === 0) {
+        return;
+      }
       await Promise.all(promises);
     }
   }
@@ -379,13 +397,6 @@ class WatcherService {
     }
 
     for (const entry of entries) {
-      if (entry.activeBatchPromise) {
-        const tracked = entry.activeBatchPromise;
-        this.detachedBatchPromises.add(tracked);
-        void tracked.finally(() => {
-          this.detachedBatchPromises.delete(tracked);
-        });
-      }
       await this.detachVolumeWatcher(entry, { waitForIdle: false });
     }
     log.info('Gallery watcher stopped');
