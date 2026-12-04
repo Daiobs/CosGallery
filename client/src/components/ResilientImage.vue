@@ -6,6 +6,8 @@
     :width="width"
     :height="height"
     :loading="loading"
+    decoding="async"
+    :fetchpriority="fetchpriority"
     :data-loaded="loaded ? 'true' : 'false'"
     @load="handleLoad"
     @error="handleError"
@@ -24,6 +26,7 @@ const props = withDefaults(
     width?: number;
     height?: number;
     loading?: 'lazy' | 'eager';
+    fetchpriority?: 'high' | 'low' | 'auto';
     retryWhile?: boolean;
     maxRetries?: number;
     retryDelayMs?: number;
@@ -32,6 +35,7 @@ const props = withDefaults(
     src: null,
     fallbackSrc: null,
     loading: 'lazy',
+    fetchpriority: undefined,
     retryWhile: false,
     maxRetries: 8,
     retryDelayMs: 1500

@@ -687,7 +687,7 @@ const homeVideoFrameStyle = computed(() => {
 
 function updateViewportHeight() {
   viewportHeight.value = window.innerHeight;
-  if (props.fitTallMedia && isHomeContext.value) {
+  if (props.fitTallMedia && isHomeContext.value && !mediaFrameResizeObserver) {
     availableMediaWidth.value = feedCardElement.value?.getBoundingClientRect().width ?? 0;
   }
 }
@@ -695,9 +695,11 @@ function updateViewportHeight() {
 function observeMediaFrameWidth() {
   mediaFrameResizeObserver?.disconnect();
   mediaFrameResizeObserver = null;
+  window.removeEventListener('resize', updateViewportHeight);
   const card = feedCardElement.value;
   if (!card || !props.fitTallMedia || !isHomeContext.value) return;
 
+  window.addEventListener('resize', updateViewportHeight);
   // Measure the full card, so shrinking a photo never changes the available width.
   availableMediaWidth.value = card.getBoundingClientRect().width;
   if (typeof ResizeObserver !== 'undefined') {
@@ -1327,7 +1329,6 @@ watch(
 );
 
 onMounted(() => {
-  window.addEventListener('resize', updateViewportHeight);
   observeMediaFrameWidth();
   if (!isHomeVideoFullscreen.value) {
     startHomeVideoObserver();

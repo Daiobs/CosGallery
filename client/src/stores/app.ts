@@ -248,14 +248,20 @@ export const useAppStore = defineStore('app', {
 
     setTheme(theme: 'light' | 'dark') {
       this.theme = theme;
-      document.documentElement.dataset.theme = theme;
-      document.documentElement.style.colorScheme = theme;
+      if (document.documentElement.dataset.theme !== theme) {
+        document.documentElement.dataset.theme = theme;
+      }
+      if (document.documentElement.style.colorScheme !== theme) {
+        document.documentElement.style.colorScheme = theme;
+      }
     },
 
     setAccentColor(accentColor: AccentColor) {
       const resolved = resolveAccentColor(accentColor);
-      document.documentElement.dataset.accent = resolved;
-      if (this.stats) {
+      if (document.documentElement.dataset.accent !== resolved) {
+        document.documentElement.dataset.accent = resolved;
+      }
+      if (this.stats && this.stats.preferences.accentColor !== resolved) {
         this.stats.preferences.accentColor = resolved;
       }
     },
@@ -602,6 +608,9 @@ export const useAppStore = defineStore('app', {
       const runtime = getScanRuntime(this);
       runtime.scanSnapshotRevision += 1;
       this.discardSupersededScanCompletion(progress.lastCompletedScan);
+      if (JSON.stringify(this.stats.scan) === JSON.stringify(progress)) {
+        return;
+      }
       this.stats = {
         ...this.stats,
         scan: progress

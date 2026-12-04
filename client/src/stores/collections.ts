@@ -356,8 +356,17 @@ export const useCollectionsStore = defineStore('collections', {
 
       return state.savedStateByImageId[id] === true;
     },
-    isPending: (state) => (id: number) => state.pendingImageIds.includes(id),
-    isCollectionPending: (state) => (slug: string, id: number) => state.pendingImageIds.includes(id) || state.pendingCollectionKeys.includes(`${slug}:${id}`)
+    pendingImageIdSet: (state) => new Set(state.pendingImageIds),
+    pendingCollectionKeySet: (state) => new Set(state.pendingCollectionKeys),
+    isPending(): (id: number) => boolean {
+      const set = this.pendingImageIdSet;
+      return (id: number) => set.has(id);
+    },
+    isCollectionPending(): (slug: string, id: number) => boolean {
+      const idSet = this.pendingImageIdSet;
+      const keySet = this.pendingCollectionKeySet;
+      return (slug: string, id: number) => idSet.has(id) || keySet.has(`${slug}:${id}`);
+    }
   },
   actions: {
     syncSavedState(item: FeedItem) {
@@ -373,7 +382,9 @@ export const useCollectionsStore = defineStore('collections', {
     setSavedState(id: number, isSaved: boolean) {
       this.savedStateByImageId[id] = isSaved;
       this.bookmarkedStateByImageId[id] = isSaved;
-      this.currentImages = this.currentImages.map((item) => (item.id === id ? { ...item, isSaved } : item));
+      if (this.currentImages.some((item) => item.id === id && item.isSaved !== isSaved)) {
+        this.currentImages = this.currentImages.map((item) => (item.id === id ? { ...item, isSaved } : item));
+      }
     },
 
     setBookmarkedState(id: number, isBookmarked: boolean) {
@@ -628,8 +639,8 @@ export const useCollectionsStore = defineStore('collections', {
 
       this.membershipByImageId = {};
       for (const item of visibleCurrentItems) {
-        this.setSavedState(item.id, true);
-        this.setBookmarkedState(item.id, true);
+        this.savedStateByImageId[item.id] = true;
+        this.bookmarkedStateByImageId[item.id] = true;
       }
 
       if (this.currentCollection?.slug === collectionSlug) {
@@ -685,7 +696,9 @@ export const useCollectionsStore = defineStore('collections', {
         this.currentCollection = payload.collection;
         this.currentImages.push(...payload.items);
         for (const item of payload.items) {
-          this.setSavedState(item.id, item.isSaved === true);
+          const saved = item.isSaved === true;
+          this.savedStateByImageId[item.id] = saved;
+          this.bookmarkedStateByImageId[item.id] = saved;
         }
         this.currentPage += 1;
         this.currentHasMore = payload.hasMore;

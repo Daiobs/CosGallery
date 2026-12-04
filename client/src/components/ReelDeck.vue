@@ -81,16 +81,23 @@ const emit = defineEmits<{
 
 const scrollerElement = ref<HTMLElement | null>(null);
 const panelElements = new Map<number, HTMLElement>();
+const panelRefCallbacks = new Map<number, (element: Element | ComponentPublicInstance | null) => void>();
 const folderLookup = computed(() => new Map(props.folders.map((folder) => [folder.slug, folder])));
+const itemIndexById = computed(() => {
+  const map = new Map<number, number>();
+  for (let i = 0; i < props.items.length; i += 1) {
+    map.set(props.items[i]!.id, i);
+  }
+  return map;
+});
 const lastItem = computed(() => props.items.at(-1) ?? null);
 
 const REEL_WINDOW_RADIUS = 2;
 const activeIndex = computed(() => {
-  if (props.items.length === 0) {
+  if (props.items.length === 0 || props.activeReelId === null) {
     return 0;
   }
-  const index = props.items.findIndex((item) => item.id === props.activeReelId);
-  return index >= 0 ? index : 0;
+  return itemIndexById.value.get(props.activeReelId) ?? 0;
 });
 
 function isWithinWindow(index: number): boolean {
@@ -109,14 +116,20 @@ const NAVIGATION_SETTLE_DELAY_MS = 120;
 const NAVIGATION_FALLBACK_DELAY_MS = 420;
 
 function setPanelRef(id: number) {
-  return (element: Element | ComponentPublicInstance | null) => {
-    if (element instanceof HTMLElement) {
-      panelElements.set(id, element);
-      return;
-    }
+  let callback = panelRefCallbacks.get(id);
+  if (!callback) {
+    callback = (element: Element | ComponentPublicInstance | null) => {
+      if (element instanceof HTMLElement) {
+        panelElements.set(id, element);
+        return;
+      }
 
-    panelElements.delete(id);
-  };
+      panelElements.delete(id);
+      panelRefCallbacks.delete(id);
+    };
+    panelRefCallbacks.set(id, callback);
+  }
+  return callback;
 }
 
 function updateActiveReel() {
@@ -153,9 +166,9 @@ function updateActiveReel() {
     emit('activeChange', activeReelId);
   }
 
-  const activeIndex = props.items.findIndex((item) => item.id === activeReelId);
-  if (shouldPrefetchReels(activeIndex, props.items.length)) {
-    emit('prefetch', activeIndex);
+  const nextActiveIndex = itemIndexById.value.get(activeReelId) ?? -1;
+  if (shouldPrefetchReels(nextActiveIndex, props.items.length)) {
+    emit('prefetch', nextActiveIndex);
   }
 }
 
@@ -242,18 +255,18 @@ function navigateByOffset(offset: number) {
     return;
   }
 
-  const activeIndex = props.items.findIndex((item) => item.id === props.activeReelId);
-  if (activeIndex < 0) {
+  const currentActiveIndex = props.activeReelId === null ? -1 : (itemIndexById.value.get(props.activeReelId) ?? -1);
+  if (currentActiveIndex < 0) {
     return;
   }
 
-  const nextIndex = Math.min(props.items.length - 1, Math.max(0, activeIndex + offset));
-  if (nextIndex === activeIndex) {
+  const nextIndex = Math.min(props.items.length - 1, Math.max(0, currentActiveIndex + offset));
+  if (nextIndex === currentActiveIndex) {
     wheelDeltaAccumulator = 0;
     // A bounded overlap batch can add no panels. Allow a deliberate Next
     // interaction at the tail to resume fetching from its advanced cursor.
     if (offset > 0) {
-      emit('prefetch', activeIndex);
+      emit('prefetch', currentActiveIndex);
     }
     return;
   }

@@ -2,7 +2,7 @@ import { computed, ref, watch, type Ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 
 import type { ImageDetail } from '../types/api';
-import { orderedMediaItems, resolveMediaSelection } from '../utils/work-gallery';
+import { getMediaItemsSignature, orderedMediaItems, resolveMediaSelection } from '../utils/work-gallery';
 
 export function usePostMediaSelection(image: Readonly<Ref<ImageDetail | null>>) {
   const route = useRoute();
@@ -13,7 +13,7 @@ export function usePostMediaSelection(image: Readonly<Ref<ImageDetail | null>>) 
   const isCanonicalContext = computed(() => route.name === 'canonical-work-gallery' || (route.query.context === 'work' && route.query.creator !== undefined));
 
   watch(
-    [() => image.value?.id, () => items.value.map((item) => `${item.position}:${item.imageId}`).join(','), () => route.query.media],
+    [() => image.value?.id, () => getMediaItemsSignature(items.value), () => route.query.media],
     () => {
       if (!image.value) return;
       const selection = resolveMediaSelection(items.value, route.query.media);

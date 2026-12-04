@@ -78,6 +78,15 @@ export const useFoldersStore = defineStore('folders', {
     shareError: null,
     lastCreatedShareUrl: null
   }),
+  getters: {
+    folderBySlug: (state) => {
+      const map = new Map<string, FolderSummary>();
+      for (const folder of state.items) {
+        map.set(folder.slug, folder);
+      }
+      return map;
+    }
+  },
   actions: {
     removeImage(imageId: number, folderSlug: string, mediaType: FeedItem['mediaType'] = 'image') {
       useCreatorReadingStore().invalidate();

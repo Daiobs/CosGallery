@@ -79,7 +79,11 @@
               :key="index"
               class="story-stage__progress-track"
             >
-              <span class="story-stage__progress-fill" :style="{ transform: `scaleX(${segmentProgress(index)})` }" />
+              <span
+                :ref="(el) => setProgressFillRef(index, el)"
+                class="story-stage__progress-fill"
+                :style="{ transform: `scaleX(${segmentProgress(index)})` }"
+              />
             </span>
           </div>
 
@@ -325,6 +329,24 @@ const videoElement = ref<HTMLVideoElement | null>(null);
 let previousBodyOverflow = '';
 let animationFrameId = 0;
 let imageAutoplayStartedAt = 0;
+let liveElapsedMs = 0;
+const progressFillElements = new Map<number, HTMLElement>();
+
+function setProgressFillRef(index: number, el: unknown) {
+  if (el instanceof HTMLElement) {
+    progressFillElements.set(index, el);
+  } else {
+    progressFillElements.delete(index);
+  }
+}
+
+function updateActiveProgressFillDom(elapsedMs: number) {
+  const el = progressFillElements.get(activeImageIndex.value);
+  if (!el) return;
+  const duration = activeSlideDurationMs.value;
+  const ratio = duration <= 0 ? 0 : Math.max(0, Math.min(elapsedMs / duration, 1));
+  el.style.transform = `scaleX(${ratio})`;
+}
 
 const activeCapsuleIndex = computed(() => props.items.findIndex((item) => item.id === activeCapsuleId.value));
 const activeCapsule = computed(() => {
@@ -479,7 +501,8 @@ function syncStoryVideoTiming(player: HTMLVideoElement | null = videoElement.val
   activeSlideDurationMs.value = durationMs;
 
   if (Number.isFinite(player.currentTime) && player.currentTime >= 0) {
-    activeSlideElapsedMs.value = Math.min(durationMs, player.currentTime * 1000);
+    liveElapsedMs = Math.min(durationMs, player.currentTime * 1000);
+    activeSlideElapsedMs.value = liveElapsedMs;
   }
 }
 
@@ -490,12 +513,14 @@ function startImageAutoplay() {
     return;
   }
 
-  imageAutoplayStartedAt = performance.now() - activeSlideElapsedMs.value;
+  imageAutoplayStartedAt = performance.now() - liveElapsedMs;
 
   const tick = async (now: number) => {
-    activeSlideElapsedMs.value = Math.min(activeSlideDurationMs.value, now - imageAutoplayStartedAt);
+    liveElapsedMs = Math.min(activeSlideDurationMs.value, now - imageAutoplayStartedAt);
+    updateActiveProgressFillDom(liveElapsedMs);
 
-    if (activeSlideElapsedMs.value >= activeSlideDurationMs.value) {
+    if (liveElapsedMs >= activeSlideDurationMs.value) {
+      activeSlideElapsedMs.value = liveElapsedMs;
       stopAutoplay();
       await showNextImageFromAutoplay();
       return;
@@ -509,6 +534,7 @@ function startImageAutoplay() {
 
 function syncAutoplayForCurrentImage() {
   stopAutoplay();
+  liveElapsedMs = 0;
   activeSlideElapsedMs.value = 0;
   activeSlideDurationMs.value = resolveStoryDurationMs(displayImage.value);
 
@@ -526,6 +552,7 @@ function togglePaused() {
 
   if (isPaused.value) {
     stopAutoplay();
+    activeSlideElapsedMs.value = liveElapsedMs;
     syncMediaPlayback();
     return;
   }
