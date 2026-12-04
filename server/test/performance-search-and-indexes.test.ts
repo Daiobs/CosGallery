@@ -182,4 +182,128 @@ describe('migration 000033 search dictionaries, triggers, and hot-path indexes',
     ).toBeDefined();
     expect(db.prepare('PRAGMA integrity_check').all()).toEqual([{ integrity_check: 'ok' }]);
   });
+
+  it('streams broad-token and multi-token searches with exact rank parity and zero dynamic NOT IN SQL churn', async () => {
+    const { databaseManager, folderRepository, imageRepository, postRepository, galleryService } = await setupIsolatedDb();
+    const db = databaseManager.connection;
+
+    const folder = folderRepository.upsert({
+      slug: 'broad-synth-creator',
+      name: 'Broad Synth Creator',
+      folderPath: 'broad-synth-creator'
+    });
+
+    // Seed >2,050 distinct filenames ending in .jpg to trigger BROAD_FILENAME_DICT_THRESHOLD covering-index fallback.
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (let i = 1; i <= 2050; i += 1) {
+        db.prepare('INSERT OR IGNORE INTO search_filename_dict(filename_lc) VALUES (?)').run(`synthetic_bulk_${i}.jpg`);
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+
+    const imgExact = imageRepository.upsert({
+      folderId: folder.id,
+      filename: 'jpg',
+      extension: '.jpg',
+      relativePath: 'broad-synth-creator/jpg',
+      absolutePath: '/synthetic/broad-synth-creator/jpg',
+      fileSize: 1024,
+      width: 800,
+      height: 600,
+      mediaType: 'image',
+      mimeType: 'image/jpeg',
+      durationMs: null,
+      isAnimated: false,
+      fingerprint: 'fp-broad-exact',
+      mtimeMs: 1_700_000_001_000,
+      firstSeenAt: 1_700_000_001_000,
+      sortTimestamp: 1_700_000_001_000,
+      takenAt: 1_700_000_001_000,
+      takenAtSource: 'exif',
+      exifJson: JSON.stringify({ cameraMake: 'Sony', cameraModel: 'A7R5', lensModel: 'FE 50mm' }),
+      thumbnailPath: 'thumb/b1.webp',
+      previewPath: 'prev/b1.webp'
+    });
+    const imgPrefix = imageRepository.upsert({
+      folderId: folder.id,
+      filename: 'jpg_prefix_01.jpg',
+      extension: '.jpg',
+      relativePath: 'broad-synth-creator/jpg_prefix_01.jpg',
+      absolutePath: '/synthetic/broad-synth-creator/jpg_prefix_01.jpg',
+      fileSize: 1024,
+      width: 800,
+      height: 600,
+      mediaType: 'image',
+      mimeType: 'image/jpeg',
+      durationMs: null,
+      isAnimated: false,
+      fingerprint: 'fp-broad-prefix',
+      mtimeMs: 1_700_000_002_000,
+      firstSeenAt: 1_700_000_002_000,
+      sortTimestamp: 1_700_000_002_000,
+      takenAt: 1_700_000_002_000,
+      takenAtSource: 'exif',
+      exifJson: null,
+      thumbnailPath: 'thumb/b2.webp',
+      previewPath: 'prev/b2.webp'
+    });
+    const imgContains = imageRepository.upsert({
+      folderId: folder.id,
+      filename: 'frame_001.jpg',
+      extension: '.jpg',
+      relativePath: 'broad-synth-creator/frame_001.jpg',
+      absolutePath: '/synthetic/broad-synth-creator/frame_001.jpg',
+      fileSize: 1024,
+      width: 800,
+      height: 600,
+      mediaType: 'image',
+      mimeType: 'image/jpeg',
+      durationMs: null,
+      isAnimated: false,
+      fingerprint: 'fp-broad-contains',
+      mtimeMs: 1_700_000_003_000,
+      firstSeenAt: 1_700_000_003_000,
+      sortTimestamp: 1_700_000_003_000,
+      takenAt: 1_700_000_003_000,
+      takenAtSource: 'exif',
+      exifJson: JSON.stringify({ cameraMake: 'Sony', cameraModel: 'A1', lensModel: 'FE 35mm' }),
+      thumbnailPath: 'thumb/b3.webp',
+      previewPath: 'prev/b3.webp'
+    });
+
+    const pExact = postRepository.findByImageId(imgExact.id)!;
+    const pPrefix = postRepository.findByImageId(imgPrefix.id)!;
+    const pContains = postRepository.findByImageId(imgContains.id)!;
+
+    // Broad single-token filename-only query exercises covering-index single-pass rank ordering: exact > prefix > contains.
+    const broadSingle = galleryService.searchMedia('jpg', 1, 20);
+    expect(broadSingle.items.map((p) => p.id)).toEqual([pExact.id, pPrefix.id, pContains.id]);
+
+    // Multi-token combining narrow EXIF + broad filename exercises restricted EXISTS + SQL GROUP BY streaming rank.
+    // Both match 'sony' (EXIF +6) and 'jpg' (source_path +8, filename +18) with equal rank; newer sortTimestamp wins.
+    const multiExifBroad = galleryService.searchMedia('sony jpg', 1, 20);
+    expect(multiExifBroad.items.map((p) => p.id)).toEqual([pContains.id, pExact.id]);
+
+    // Repeated-token query must not falsely activate single-exact-token scoring.
+    const repeated = galleryService.searchMedia('jpg jpg', 1, 20);
+    expect(repeated.total).toBe(3);
+
+    // Non-empty buildNotInIntegerClause must always use parameterized json_each(?) rather than inline IDs.
+    db.prepare("UPDATE images SET filename = 'cover.jpg' WHERE id = ?").run(imgContains.id);
+    const prepareSpy = vi.spyOn(db, 'prepare');
+    try {
+      expect(postRepository.countFeed()).toBe(2);
+      const countSqls = prepareSpy.mock.calls
+        .map((call) => String(call[0]))
+        .filter((sql) => sql.includes('SELECT COUNT(*) AS count FROM posts'));
+      expect(countSqls.length).toBeGreaterThan(0);
+      expect(countSqls.every((sql) => sql.includes('json_each(?)') && !sql.includes(`NOT IN (${pContains.id})`))).toBe(true);
+    } finally {
+      prepareSpy.mockRestore();
+    }
+  });
 });

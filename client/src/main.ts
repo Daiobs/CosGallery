@@ -94,11 +94,18 @@ async function bootstrap() {
   try {
     await Promise.all([
       authStore.initialize(),
-      loadLocaleMessages(appStore.locale)
+      loadLocaleMessages(appStore.locale).catch(() => {
+        // Keep fallback locale active if dynamic locale chunk fails to load.
+      })
     ]);
   } catch {
     // Keep the shell mountable so the auth gate can surface the error state.
   }
+
+  appStore.syncLocaleFromAuthStatus(authStore.defaultLocale);
+  await loadLocaleMessages(appStore.locale).catch(() => {
+    // Keep fallback locale active if dynamic locale chunk fails to load.
+  });
 
   if (!canAccessRoute(router.currentRoute.value)) {
     await router.replace({ name: 'home' });

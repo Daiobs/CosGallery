@@ -552,4 +552,49 @@ describe('WorkGalleryView', () => {
     expect(justifiedCards.length).toBeLessThan(150);
     expect(wrapper.get('.work-gallery__grid').classes()).toContain('work-gallery__grid--justified');
   });
+
+  it('re-measures gridTop after canonical creator name resolves so virtualized rows stay aligned', async () => {
+    let simulatedGridTop = 100;
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1280);
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(() => ({
+      x: 0,
+      y: simulatedGridTop - window.scrollY,
+      top: simulatedGridTop - window.scrollY,
+      bottom: simulatedGridTop - window.scrollY + 20000,
+      left: 0,
+      right: 1280,
+      width: 1280,
+      height: 20000,
+      toJSON: () => ({})
+    }));
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
+    Object.defineProperty(window, 'scrollY', { configurable: true, writable: true, value: 3000 });
+
+    const pendingCreator = deferred<Awaited<ReturnType<typeof fetchCanonicalCreator>>>();
+    fetchCanonicalCreatorMock.mockReturnValueOnce(pendingCreator.promise);
+    fetchCanonicalWorkMock.mockResolvedValueOnce(workDetail(mixedOrientationItems(500)));
+
+    const { wrapper } = await renderCanonical();
+    const initialFirstPos = Number(wrapper.findAll('article.work-media-card')[0]!.attributes('data-position'));
+    expect(initialFirstPos).toBeGreaterThan(1);
+
+    // Simulate header expansion after creator metadata arrives, shifting the grid further down.
+    simulatedGridTop = 2600;
+    pendingCreator.resolve({
+      creator: {
+        id: 166,
+        key: 'creator:166',
+        identityType: 'creator',
+        canonicalCreatorId: 166,
+        canonicalName: 'Expanded Header Creator',
+        name: 'Expanded Header Creator'
+      }
+    } as Awaited<ReturnType<typeof fetchCanonicalCreator>>);
+    await flushPromises();
+
+    const updatedFirstPos = Number(wrapper.findAll('article.work-media-card')[0]!.attributes('data-position'));
+    expect(updatedFirstPos).toBe(1);
+    expect(wrapper.get('.work-gallery__creator').text()).toBe('Expanded Header Creator');
+  });
 });

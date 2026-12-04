@@ -54,7 +54,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, isReactive, markRaw, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
+import { computed, isReactive, markRaw, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 
@@ -373,6 +373,14 @@ async function loadWork() {
   }
 }
 
+watch([work, canonicalCreatorName], () => {
+  void nextTick(() => measureGrid());
+});
+watch(showMedia, (open) => {
+  if (!open) {
+    void nextTick(() => measureGrid());
+  }
+});
 watch(() => [props.slug, props.creatorId, props.postId] as const, loadWork, { immediate: true });
 watch(() => reading.generation, () => {
   if (canonicalId.value !== null && !appStore.isLibraryUnavailable) void loadCreatorName(canonicalId.value, loadToken);

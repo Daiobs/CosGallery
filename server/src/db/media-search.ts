@@ -239,98 +239,148 @@ function findWorkDisplayTitlePostIds(
 
 function loadLinkedWorkTitlesForPosts(
   database: DatabaseSync,
-  postIds: number[],
+  postRows: ReadonlyArray<{ postId: number; folderId: number; sourcePath: string }>,
   uniqueOwnerByFolderId: Map<number, CreatorOwnerInfo>
 ): Map<number, string[]> {
-  if (postIds.length === 0) return new Map();
+  if (postRows.length === 0) return new Map();
 
-  const rows = database
+  const relevantFolderIds = new Set<number>();
+  for (const post of postRows) {
+    if (uniqueOwnerByFolderId.has(post.folderId)) {
+      relevantFolderIds.add(post.folderId);
+    }
+  }
+  if (relevantFolderIds.size === 0) return new Map();
+
+  // Load all active copies for the relevant folders in a single pass, avoiding both
+  // the O(posts x copies) OR-fallback nested loop and per-row competing-copy N+1 queries.
+  const copyRows = database
     .prepare(
       `
       SELECT
-        posts.id AS postId,
-        posts.folder_id AS folderId,
-        posts.source_path AS sourcePath,
-        work.id AS workId,
+        copy.post_id AS copyPostId,
+        copy.work_id AS workId,
+        copy.match_status AS matchStatus,
+        local_folder.gallery_folder_id AS folderId,
+        local_folder.creator_id AS folderCreatorId,
+        CASE
+          WHEN copy.post_id IS NULL AND copy.match_status = 'matched'
+          THEN rtrim(replace(local_folder.relative_path, char(92), '/'), '/') || '/' || ltrim(replace(copy.relative_path, char(92), '/'), '/')
+          ELSE NULL
+        END AS fallbackSourcePath,
         LOWER(COALESCE(work.display_title, '')) AS titleLc,
-        copy.post_id AS copyPostId
-      FROM posts
-      INNER JOIN archive_catalog_local_creator_folders AS local_folder
-        ON local_folder.gallery_folder_id = posts.folder_id
-       AND local_folder.is_active = 1
-       AND local_folder.match_status = 'matched'
-       AND local_folder.creator_id IS NOT NULL
-      INNER JOIN archive_catalog_local_works AS copy
+        work.creator_id AS workCreatorId,
+        CASE WHEN removed.work_id IS NOT NULL THEN 1 ELSE 0 END AS isRemoved
+      FROM archive_catalog_local_creator_folders AS local_folder
+      CROSS JOIN archive_catalog_local_works AS copy
         ON copy.local_creator_folder_id = local_folder.id
        AND copy.is_active = 1
-       AND (
-         copy.post_id = posts.id
-         OR (
-           copy.post_id IS NULL
-           AND copy.match_status = 'matched'
-           AND posts.source_path = rtrim(replace(local_folder.relative_path, char(92), '/'), '/') || '/' || ltrim(replace(copy.relative_path, char(92), '/'), '/')
-         )
-       )
-      INNER JOIN archive_catalog_works AS work
-        ON work.id = copy.work_id
-       AND work.creator_id = local_folder.creator_id
-      WHERE posts.id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
-        AND NOT EXISTS (SELECT 1 FROM work_removals AS removed WHERE removed.work_id = work.id)
+       AND copy.work_id IS NOT NULL
+      LEFT JOIN archive_catalog_works AS work ON work.id = copy.work_id
+      LEFT JOIN work_removals AS removed ON removed.work_id = work.id
+      WHERE local_folder.gallery_folder_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
+        AND local_folder.is_active = 1
+        AND local_folder.match_status = 'matched'
       `
     )
-    .all(JSON.stringify(postIds)) as Array<{
-      postId: number;
-      folderId: number;
-      sourcePath: string;
-      workId: number;
-      titleLc: string;
+    .all(JSON.stringify([...relevantFolderIds])) as Array<{
       copyPostId: number | null;
+      workId: number;
+      matchStatus: string;
+      folderId: number;
+      folderCreatorId: number | null;
+      fallbackSourcePath: string | null;
+      titleLc: string;
+      workCreatorId: number | null;
+      isRemoved: number;
     }>;
 
-  const result = new Map<number, string[]>();
-  for (const row of rows) {
-    if (!uniqueOwnerByFolderId.has(row.folderId)) continue;
-    if (row.copyPostId !== row.postId) {
-      const competing = database
-        .prepare(
-          `
-          SELECT 1 AS found
-          FROM archive_catalog_local_works AS competing_copy
-          INNER JOIN archive_catalog_local_creator_folders AS competing_owner
-            ON competing_owner.id = competing_copy.local_creator_folder_id
-          WHERE competing_copy.is_active = 1
-            AND competing_copy.work_id IS NOT NULL
-            AND competing_copy.work_id <> ?
-            AND competing_owner.is_active = 1
-            AND competing_owner.match_status = 'matched'
-            AND competing_owner.gallery_folder_id = ?
-            AND (
-              competing_copy.post_id = ?
-              OR (
-                competing_copy.post_id IS NULL
-                AND competing_copy.match_status = 'matched'
-                AND ? = rtrim(replace(competing_owner.relative_path, char(92), '/'), '/') || '/' || ltrim(replace(competing_copy.relative_path, char(92), '/'), '/')
-              )
-            )
-          LIMIT 1
-          `
-        )
-        .get(row.workId, row.folderId, row.postId, row.sourcePath) as { found: number } | undefined;
-      if (competing) continue;
+  if (copyRows.length === 0) return new Map();
+
+  type CopyEntry = (typeof copyRows)[number];
+  const directByFolderPost = new Map<string, CopyEntry[]>();
+  const fallbackByFolderPath = new Map<string, CopyEntry[]>();
+
+  for (const copy of copyRows) {
+    if (copy.copyPostId !== null) {
+      const key = `${copy.folderId}\0${copy.copyPostId}`;
+      let list = directByFolderPost.get(key);
+      if (!list) {
+        list = [];
+        directByFolderPost.set(key, list);
+      }
+      list.push(copy);
+    } else if (copy.fallbackSourcePath !== null) {
+      const key = `${copy.folderId}\0${copy.fallbackSourcePath}`;
+      let list = fallbackByFolderPath.get(key);
+      if (!list) {
+        list = [];
+        fallbackByFolderPath.set(key, list);
+      }
+      list.push(copy);
     }
-    let list = result.get(row.postId);
-    if (!list) {
-      list = [];
-      result.set(row.postId, list);
-    }
-    list.push(row.titleLc);
   }
+
+  const result = new Map<number, string[]>();
+  for (const post of postRows) {
+    if (!uniqueOwnerByFolderId.has(post.folderId)) continue;
+    const directCopies = directByFolderPost.get(`${post.folderId}\0${post.postId}`);
+    const fallbackCopies = fallbackByFolderPath.get(`${post.folderId}\0${post.sourcePath}`);
+    if (!directCopies && !fallbackCopies) continue;
+
+    // Collect all bound work IDs (including removed/mismatched) to enforce exact competing_copy exclusion.
+    let boundWorkIds: Set<number> | null = null;
+    if (fallbackCopies && fallbackCopies.length > 0) {
+      boundWorkIds = new Set<number>();
+      if (directCopies) {
+        for (const c of directCopies) boundWorkIds.add(c.workId);
+      }
+      for (const c of fallbackCopies) boundWorkIds.add(c.workId);
+    }
+
+    const emitEligible = (copy: CopyEntry) => {
+      if (
+        copy.folderCreatorId === null ||
+        copy.workCreatorId === null ||
+        copy.workCreatorId !== copy.folderCreatorId ||
+        copy.isRemoved === 1
+      ) {
+        return;
+      }
+      let list = result.get(post.postId);
+      if (!list) {
+        list = [];
+        result.set(post.postId, list);
+      }
+      list.push(copy.titleLc);
+    };
+
+    if (directCopies) {
+      for (const copy of directCopies) {
+        emitEligible(copy);
+      }
+    }
+    if (fallbackCopies && boundWorkIds && boundWorkIds.size === 1) {
+      for (const copy of fallbackCopies) {
+        emitEligible(copy);
+      }
+    }
+  }
+
   return result;
 }
 
-function findMatchingFilenames(database: DatabaseSync, token: string): string[] {
+const BROAD_FILENAME_DICT_THRESHOLD = 2000;
+const MAX_BITMASK_TOKENS = 30;
+
+function findMatchingFilenames(
+  database: DatabaseSync,
+  token: string,
+  maxRows = BROAD_FILENAME_DICT_THRESHOLD
+): { filenames: string[]; truncated: boolean } {
   const codepointLength = [...token].length;
   const likePattern = toContainsLike(token);
+  const fetchLimit = maxRows + 1;
 
   if (codepointLength >= 3) {
     try {
@@ -343,10 +393,14 @@ function findMatchingFilenames(database: DatabaseSync, token: string): string[] 
           INNER JOIN search_filename_dict d ON d.id = f.rowid
           WHERE search_filename_fts MATCH ?
             AND d.filename_lc LIKE ? ESCAPE '\\'
+          LIMIT ?
           `
         )
-        .all(ftsLiteral, likePattern) as Array<{ filenameLc: string }>;
-      return rows.map((row) => row.filenameLc);
+        .all(ftsLiteral, likePattern, fetchLimit) as Array<{ filenameLc: string }>;
+      return {
+        filenames: rows.length > maxRows ? [] : rows.map((row) => row.filenameLc),
+        truncated: rows.length > maxRows
+      };
     } catch {
       // Fall back to dictionary scan if an unusual character triggers FTS5 parser rejection.
     }
@@ -356,20 +410,36 @@ function findMatchingFilenames(database: DatabaseSync, token: string): string[] 
     .prepare(
       `SELECT filename_lc AS filenameLc
        FROM search_filename_dict
-       WHERE filename_lc LIKE ? ESCAPE '\\'`
+       WHERE filename_lc LIKE ? ESCAPE '\\'
+       LIMIT ?`
     )
-    .all(likePattern) as Array<{ filenameLc: string }>;
-  return rows.map((row) => row.filenameLc);
+    .all(likePattern, fetchLimit) as Array<{ filenameLc: string }>;
+  return {
+    filenames: rows.length > maxRows ? [] : rows.map((row) => row.filenameLc),
+    truncated: rows.length > maxRows
+  };
+}
+
+interface TokenImageMatchResult {
+  matchedPostIds: Set<number>;
+  hasExifMatch: boolean;
+  singlePassFilenameRankByPost: Map<number, number> | null;
 }
 
 function findImageMatchedPostIdsForToken(
   database: DatabaseSync,
-  token: string
-): Set<number> {
+  token: string,
+  options: {
+    singleTokenQuery?: string;
+    restrictToPostIds?: Set<number> | null;
+  } = {}
+): TokenImageMatchResult {
   const matchedPostIds = new Set<number>();
   const likePattern = toContainsLike(token);
 
-  // 1. Dictionary EXIF lookup (~753 rows -> sub-millisecond).
+  // 1. Dictionary EXIF lookup (~752 rows -> sub-millisecond).
+  // Use CROSS JOIN from json_each -> image_search_exif -> post_items so SQLite
+  // never flips the join order into a full scan of posts/post_items x json_each.
   const matchingExifDictRows = database
     .prepare(
       `
@@ -382,49 +452,330 @@ function findImageMatchedPostIdsForToken(
     )
     .all(likePattern, likePattern, likePattern) as Array<{ id: number }>;
 
-  if (matchingExifDictRows.length > 0) {
+  const hasExifMatch = matchingExifDictRows.length > 0;
+  if (hasExifMatch) {
     const exifDictIds = matchingExifDictRows.map((row) => row.id);
-    const postRows = database
-      .prepare(
-        `
-        SELECT DISTINCT pi.post_id AS postId
-        FROM json_each(?) AS d
-        INNER JOIN image_search_exif AS e ON e.exif_dict_id = CAST(d.value AS INTEGER)
-        INNER JOIN post_items AS pi ON pi.image_id = e.image_id
-        INNER JOIN posts ON posts.id = pi.post_id
-        INNER JOIN folders ON folders.id = posts.folder_id
-        WHERE ${FAST_VISIBLE_CANDIDATE_WHERE_SQL}
-        `
-      )
-      .all(JSON.stringify(exifDictIds)) as Array<{ postId: number }>;
-    for (const row of postRows) {
-      matchedPostIds.add(row.postId);
+    const exifStmt = database.prepare(
+      `
+      SELECT DISTINCT pi.post_id AS postId
+      FROM json_each(?) AS d
+      CROSS JOIN image_search_exif AS e ON e.exif_dict_id = CAST(d.value AS INTEGER)
+      CROSS JOIN post_items AS pi ON pi.image_id = e.image_id
+      `
+    );
+    for (const row of exifStmt.iterate(JSON.stringify(exifDictIds)) as Iterable<{ postId: number }>) {
+      if (!options.restrictToPostIds || options.restrictToPostIds.has(row.postId)) {
+        matchedPostIds.add(row.postId);
+      }
     }
   }
 
-  // 2. Dictionary/FTS5 filename lookup -> index seek on idx_images_filename_lc_visible.
-  const filenames = findMatchingFilenames(database, token);
-  if (filenames.length > 0) {
-    const postRows = database
-      .prepare(
+  // 2. Bounded dictionary/FTS5 filename lookup with broad-token covering-index fallback.
+  // When this is a single-token query with zero EXIF matches, compute both matched post IDs
+  // and exact MAX(filenameRank) in one pass over idx_images_filename_lc_visible (no table heap fetch).
+  const { filenames, truncated } = findMatchingFilenames(database, token);
+  const canSinglePassFilenameRank =
+    options.singleTokenQuery !== undefined &&
+    !hasExifMatch &&
+    !options.restrictToPostIds;
+
+  if (canSinglePassFilenameRank) {
+    const singlePassFilenameRankByPost = new Map<number, number>();
+    const q = options.singleTokenQuery!;
+    if (!truncated && filenames.length > 0) {
+      const rankStmt = database.prepare(
         `
-        SELECT DISTINCT pi.post_id AS postId
+        SELECT
+          pi.post_id AS postId,
+          MAX(
+            CASE
+              WHEN LOWER(i.filename) = ? THEN 258
+              WHEN INSTR(LOWER(i.filename), ?) = 1 THEN 198
+              ELSE 158
+            END
+          ) AS bestRank
         FROM json_each(?) AS fn
-        INNER JOIN images AS i INDEXED BY idx_images_filename_lc_visible
+        CROSS JOIN images AS i INDEXED BY idx_images_filename_lc_visible
           ON LOWER(i.filename) = fn.value AND i.is_deleted = 0 AND i.is_trashed = 0
-        INNER JOIN post_items AS pi ON pi.image_id = i.id
-        INNER JOIN posts ON posts.id = pi.post_id
-        INNER JOIN folders ON folders.id = posts.folder_id
-        WHERE ${FAST_VISIBLE_CANDIDATE_WHERE_SQL}
+        CROSS JOIN post_items AS pi ON pi.image_id = i.id
+        GROUP BY pi.post_id
         `
-      )
-      .all(JSON.stringify(filenames)) as Array<{ postId: number }>;
-    for (const row of postRows) {
-      matchedPostIds.add(row.postId);
+      );
+      for (const row of rankStmt.iterate(q, q, JSON.stringify(filenames)) as Iterable<{
+        postId: number;
+        bestRank: number;
+      }>) {
+        matchedPostIds.add(row.postId);
+        singlePassFilenameRankByPost.set(row.postId, row.bestRank);
+      }
+    } else if (truncated) {
+      const rankStmt = database.prepare(
+        `
+        SELECT
+          pi.post_id AS postId,
+          MAX(
+            CASE
+              WHEN LOWER(i.filename) = ? THEN 258
+              WHEN INSTR(LOWER(i.filename), ?) = 1 THEN 198
+              ELSE 158
+            END
+          ) AS bestRank
+        FROM images AS i INDEXED BY idx_images_filename_lc_visible
+        CROSS JOIN post_items AS pi ON pi.image_id = i.id
+        WHERE i.is_deleted = 0 AND i.is_trashed = 0
+          AND INSTR(LOWER(i.filename), ?) > 0
+        GROUP BY pi.post_id
+        `
+      );
+      for (const row of rankStmt.iterate(q, q, token) as Iterable<{
+        postId: number;
+        bestRank: number;
+      }>) {
+        matchedPostIds.add(row.postId);
+        singlePassFilenameRankByPost.set(row.postId, row.bestRank);
+      }
+    }
+    return { matchedPostIds, hasExifMatch, singlePassFilenameRankByPost };
+  }
+
+  if (!truncated && filenames.length > 0) {
+    const fnStmt = database.prepare(
+      `
+      SELECT DISTINCT pi.post_id AS postId
+      FROM json_each(?) AS fn
+      CROSS JOIN images AS i INDEXED BY idx_images_filename_lc_visible
+        ON LOWER(i.filename) = fn.value AND i.is_deleted = 0 AND i.is_trashed = 0
+      CROSS JOIN post_items AS pi ON pi.image_id = i.id
+      `
+    );
+    for (const row of fnStmt.iterate(JSON.stringify(filenames)) as Iterable<{ postId: number }>) {
+      if (!options.restrictToPostIds || options.restrictToPostIds.has(row.postId)) {
+        matchedPostIds.add(row.postId);
+      }
+    }
+  } else if (truncated) {
+    if (options.restrictToPostIds && options.restrictToPostIds.size <= 4000) {
+      if (options.restrictToPostIds.size > 0) {
+        const restrictedStmt = database.prepare(
+          `
+          SELECT CAST(p.value AS INTEGER) AS postId
+          FROM json_each(?) AS p
+          WHERE EXISTS (
+            SELECT 1
+            FROM post_items AS pi
+            CROSS JOIN images AS i ON i.id = pi.image_id
+            WHERE pi.post_id = CAST(p.value AS INTEGER)
+              AND i.is_deleted = 0 AND i.is_trashed = 0
+              AND INSTR(LOWER(i.filename), ?) > 0
+          )
+          `
+        );
+        for (const row of restrictedStmt.iterate(JSON.stringify([...options.restrictToPostIds]), token) as Iterable<{
+          postId: number;
+        }>) {
+          matchedPostIds.add(row.postId);
+        }
+      }
+    } else {
+      const covStmt = database.prepare(
+        `
+        SELECT DISTINCT pi.post_id AS postId
+        FROM images AS i INDEXED BY idx_images_filename_lc_visible
+        CROSS JOIN post_items AS pi ON pi.image_id = i.id
+        WHERE i.is_deleted = 0 AND i.is_trashed = 0
+          AND INSTR(LOWER(i.filename), ?) > 0
+        `
+      );
+      for (const row of covStmt.iterate(token) as Iterable<{ postId: number }>) {
+        if (!options.restrictToPostIds || options.restrictToPostIds.has(row.postId)) {
+          matchedPostIds.add(row.postId);
+        }
+      }
     }
   }
 
-  return matchedPostIds;
+  return { matchedPostIds, hasExifMatch, singlePassFilenameRankByPost: null };
+}
+
+function computeBestImageRankStreamingSql(
+  database: DatabaseSync,
+  postsNeedingImageScan: number[],
+  postState: Map<
+    number,
+    {
+      sortTimestamp: number;
+      postRank: number;
+      unmatchedTokensAtPostLevel: number[];
+      needsImageInspection: boolean;
+    }
+  >,
+  normalizedQuery: string,
+  normalizedTokens: string[],
+  exifMatchedTokenIndices: Set<number>
+): Map<number, number> {
+  const bestImageRankByPost = new Map<number, number>();
+  if (postsNeedingImageScan.length === 0) {
+    return bestImageRankByPost;
+  }
+
+  const hasAnyExifMatch = exifMatchedTokenIndices.size > 0;
+
+  // Group posts by their required-token bitmask (typically 1-2 distinct masks) so SQLite
+  // aggregates MAX(imgRank) natively in C and streams only 1 tiny row per post via .iterate().
+  if (normalizedTokens.length <= MAX_BITMASK_TOKENS) {
+    const postsByReqMask = new Map<number, number[]>();
+    for (const postId of postsNeedingImageScan) {
+      const state = postState.get(postId);
+      if (!state) continue;
+      let reqMask = 0;
+      for (const tokenIdx of state.unmatchedTokensAtPostLevel) {
+        reqMask |= 1 << tokenIdx;
+      }
+      let bucket = postsByReqMask.get(reqMask);
+      if (!bucket) {
+        bucket = [];
+        postsByReqMask.set(reqMask, bucket);
+      }
+      bucket.push(postId);
+    }
+
+    const rankParts: string[] = [
+      'CASE WHEN LOWER(i.filename) = ? THEN 240 WHEN INSTR(LOWER(i.filename), ?) = 1 THEN 180 WHEN INSTR(LOWER(i.filename), ?) > 0 THEN 140 ELSE 0 END'
+    ];
+    const baseRankParams: Array<string | number> = [normalizedQuery, normalizedQuery, normalizedQuery];
+
+    if (hasAnyExifMatch) {
+      rankParts.push(
+        "CASE WHEN INSTR(COALESCE(d.camera_make, ''), ?) > 0 THEN 20 ELSE 0 END",
+        "CASE WHEN INSTR(COALESCE(d.camera_model, ''), ?) > 0 THEN 20 ELSE 0 END",
+        "CASE WHEN INSTR(COALESCE(d.lens_model, ''), ?) > 0 THEN 18 ELSE 0 END"
+      );
+      baseRankParams.push(normalizedQuery, normalizedQuery, normalizedQuery);
+    }
+
+    for (let idx = 0; idx < normalizedTokens.length; idx += 1) {
+      const token = normalizedTokens[idx]!;
+      rankParts.push('CASE WHEN INSTR(LOWER(i.filename), ?) > 0 THEN 18 ELSE 0 END');
+      baseRankParams.push(token);
+      if (exifMatchedTokenIndices.has(idx)) {
+        rankParts.push(
+          "CASE WHEN INSTR(COALESCE(d.camera_make, ''), ?) > 0 THEN 6 ELSE 0 END",
+          "CASE WHEN INSTR(COALESCE(d.camera_model, ''), ?) > 0 THEN 6 ELSE 0 END",
+          "CASE WHEN INSTR(COALESCE(d.lens_model, ''), ?) > 0 THEN 6 ELSE 0 END"
+        );
+        baseRankParams.push(token, token, token);
+      }
+    }
+
+    const rankExprSql = rankParts.join(' + ');
+    const exifJoinSql = hasAnyExifMatch
+      ? 'LEFT JOIN image_search_exif AS e ON e.image_id = i.id\n        LEFT JOIN search_exif_dict AS d ON d.id = e.exif_dict_id'
+      : '';
+
+    for (const [reqMask, bucketPostIds] of postsByReqMask) {
+      const whereParts: string[] = [];
+      const whereParams: Array<string | number> = [];
+      if (reqMask !== 0) {
+        for (let idx = 0; idx < normalizedTokens.length; idx += 1) {
+          if ((reqMask & (1 << idx)) === 0) continue;
+          const token = normalizedTokens[idx]!;
+          if (exifMatchedTokenIndices.has(idx)) {
+            whereParts.push(
+              "(INSTR(LOWER(i.filename), ?) > 0 OR INSTR(COALESCE(d.camera_make, ''), ?) > 0 OR INSTR(COALESCE(d.camera_model, ''), ?) > 0 OR INSTR(COALESCE(d.lens_model, ''), ?) > 0)"
+            );
+            whereParams.push(token, token, token, token);
+          } else {
+            whereParts.push('INSTR(LOWER(i.filename), ?) > 0');
+            whereParams.push(token);
+          }
+        }
+      }
+
+      const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
+      const sql = `
+        SELECT
+          pi.post_id AS postId,
+          MAX(${rankExprSql}) AS bestRank
+        FROM json_each(?) AS p
+        CROSS JOIN post_items AS pi ON pi.post_id = CAST(p.value AS INTEGER)
+        CROSS JOIN images AS i ON i.id = pi.image_id
+        ${exifJoinSql}
+        ${whereSql}
+        GROUP BY pi.post_id
+      `;
+      const stmt = database.prepare(sql);
+      for (const row of stmt.iterate(...baseRankParams, JSON.stringify(bucketPostIds), ...whereParams) as Iterable<{
+        postId: number;
+        bestRank: number;
+      }>) {
+        bestImageRankByPost.set(row.postId, row.bestRank);
+      }
+    }
+
+    return bestImageRankByPost;
+  }
+
+  // Fallback for unusually long (>30 distinct token) queries: stream via .iterate() with zero full materialization.
+  const streamStmt = database.prepare(
+    `
+    SELECT
+      pi.post_id AS postId,
+      LOWER(i.filename) AS filenameLc,
+      COALESCE(d.camera_make, '') AS cameraMake,
+      COALESCE(d.camera_model, '') AS cameraModel,
+      COALESCE(d.lens_model, '') AS lensModel
+    FROM json_each(?) AS p
+    CROSS JOIN post_items AS pi ON pi.post_id = CAST(p.value AS INTEGER)
+    CROSS JOIN images AS i ON i.id = pi.image_id
+    LEFT JOIN image_search_exif AS e ON e.image_id = i.id
+    LEFT JOIN search_exif_dict AS d ON d.id = e.exif_dict_id
+    `
+  );
+
+  for (const img of streamStmt.iterate(JSON.stringify(postsNeedingImageScan)) as Iterable<{
+    postId: number;
+    filenameLc: string;
+    cameraMake: string;
+    cameraModel: string;
+    lensModel: string;
+  }>) {
+    const state = postState.get(img.postId);
+    if (!state) continue;
+
+    let allMissingSatisfied = true;
+    for (const tokenIdx of state.unmatchedTokensAtPostLevel) {
+      const token = normalizedTokens[tokenIdx]!;
+      if (
+        !img.filenameLc.includes(token) &&
+        !img.cameraMake.includes(token) &&
+        !img.cameraModel.includes(token) &&
+        !img.lensModel.includes(token)
+      ) {
+        allMissingSatisfied = false;
+        break;
+      }
+    }
+    if (!allMissingSatisfied) continue;
+
+    let imgRank = tieredScore(img.filenameLc, normalizedQuery, [240, 180, 140]);
+    if (img.cameraMake.includes(normalizedQuery)) imgRank += 20;
+    if (img.cameraModel.includes(normalizedQuery)) imgRank += 20;
+    if (img.lensModel.includes(normalizedQuery)) imgRank += 18;
+
+    for (const token of normalizedTokens) {
+      if (img.filenameLc.includes(token)) imgRank += 18;
+      if (img.cameraMake.includes(token)) imgRank += 6;
+      if (img.cameraModel.includes(token)) imgRank += 6;
+      if (img.lensModel.includes(token)) imgRank += 6;
+    }
+
+    const prev = bestImageRankByPost.get(img.postId);
+    if (prev === undefined || imgRank > prev) {
+      bestImageRankByPost.set(img.postId, imgRank);
+    }
+  }
+
+  return bestImageRankByPost;
 }
 
 export function searchVisiblePostMatches(
@@ -444,6 +795,10 @@ export function searchVisiblePostMatches(
 
   let candidatePostIds: Set<number> | null = null;
   const anyImageMatchedPostIds = new Set<number>();
+  const exifMatchedTokenIndices = new Set<number>();
+  let singlePassFilenameRankByPost: Map<number, number> | null = null;
+  const isSingleExactTokenQuery =
+    normalizedTokens.length === 1 && normalizedQuery === normalizedTokens[0];
 
   for (let i = 0; i < normalizedTokens.length; i += 1) {
     const token = normalizedTokens[i]!;
@@ -509,9 +864,18 @@ export function searchVisiblePostMatches(
       tokenPostIds.add(postId);
     }
 
-    // 1d. Image filename + EXIF matches via dictionary & FTS5.
-    const imageMatchedPostIds = findImageMatchedPostIdsForToken(database, token);
-    for (const postId of imageMatchedPostIds) {
+    // 1d. Image filename + EXIF matches via dictionary & FTS5 (bounded for broad tokens).
+    const imageMatchResult = findImageMatchedPostIdsForToken(database, token, {
+      singleTokenQuery: isSingleExactTokenQuery ? normalizedQuery : undefined,
+      restrictToPostIds: candidatePostIds
+    });
+    if (imageMatchResult.hasExifMatch) {
+      exifMatchedTokenIndices.add(i);
+    }
+    if (imageMatchResult.singlePassFilenameRankByPost) {
+      singlePassFilenameRankByPost = imageMatchResult.singlePassFilenameRankByPost;
+    }
+    for (const postId of imageMatchResult.matchedPostIds) {
       tokenPostIds.add(postId);
       anyImageMatchedPostIds.add(postId);
     }
@@ -547,6 +911,7 @@ export function searchVisiblePostMatches(
         posts.id AS postId,
         posts.folder_id AS folderId,
         posts.sort_timestamp AS sortTimestamp,
+        posts.source_path AS sourcePath,
         LOWER(COALESCE(posts.caption, '')) AS captionLc,
         LOWER(posts.source_path) AS sourcePathLc,
         LOWER(folders.name) AS folderNameLc,
@@ -562,6 +927,7 @@ export function searchVisiblePostMatches(
       postId: number;
       folderId: number;
       sortTimestamp: number;
+      sourcePath: string;
       captionLc: string;
       sourcePathLc: string;
       folderNameLc: string;
@@ -575,7 +941,7 @@ export function searchVisiblePostMatches(
 
   const workTitlesByPostId = loadLinkedWorkTitlesForPosts(
     database,
-    postRows.map((row) => row.postId),
+    postRows,
     uniqueOwnerByFolderId
   );
 
@@ -688,69 +1054,16 @@ export function searchVisiblePostMatches(
     }
   }
 
-  const bestImageRankByPost = new Map<number, number>();
-  if (postsNeedingImageScan.length > 0) {
-    const imageRows = database
-      .prepare(
-        `
-        SELECT
-          pi.post_id AS postId,
-          LOWER(i.filename) AS filenameLc,
-          COALESCE(d.camera_make, '') AS cameraMake,
-          COALESCE(d.camera_model, '') AS cameraModel,
-          COALESCE(d.lens_model, '') AS lensModel
-        FROM json_each(?) AS p
-        INNER JOIN post_items AS pi ON pi.post_id = CAST(p.value AS INTEGER)
-        INNER JOIN images AS i ON i.id = pi.image_id
-        LEFT JOIN image_search_exif AS e ON e.image_id = i.id
-        LEFT JOIN search_exif_dict AS d ON d.id = e.exif_dict_id
-        `
-      )
-      .all(JSON.stringify(postsNeedingImageScan)) as Array<{
-        postId: number;
-        filenameLc: string;
-        cameraMake: string;
-        cameraModel: string;
-        lensModel: string;
-      }>;
-
-    for (const img of imageRows) {
-      const state = postState.get(img.postId);
-      if (!state) continue;
-
-      let allMissingSatisfied = true;
-      for (const tokenIdx of state.unmatchedTokensAtPostLevel) {
-        const token = normalizedTokens[tokenIdx]!;
-        if (
-          !img.filenameLc.includes(token) &&
-          !img.cameraMake.includes(token) &&
-          !img.cameraModel.includes(token) &&
-          !img.lensModel.includes(token)
-        ) {
-          allMissingSatisfied = false;
-          break;
-        }
-      }
-      if (!allMissingSatisfied) continue;
-
-      let imgRank = tieredScore(img.filenameLc, normalizedQuery, [240, 180, 140]);
-      if (img.cameraMake.includes(normalizedQuery)) imgRank += 20;
-      if (img.cameraModel.includes(normalizedQuery)) imgRank += 20;
-      if (img.lensModel.includes(normalizedQuery)) imgRank += 18;
-
-      for (const token of normalizedTokens) {
-        if (img.filenameLc.includes(token)) imgRank += 18;
-        if (img.cameraMake.includes(token)) imgRank += 6;
-        if (img.cameraModel.includes(token)) imgRank += 6;
-        if (img.lensModel.includes(token)) imgRank += 6;
-      }
-
-      const prev = bestImageRankByPost.get(img.postId);
-      if (prev === undefined || imgRank > prev) {
-        bestImageRankByPost.set(img.postId, imgRank);
-      }
-    }
-  }
+  const bestImageRankByPost = singlePassFilenameRankByPost
+    ? singlePassFilenameRankByPost
+    : computeBestImageRankStreamingSql(
+        database,
+        postsNeedingImageScan,
+        postState,
+        normalizedQuery,
+        normalizedTokens,
+        exifMatchedTokenIndices
+      );
 
   const matches: MediaSearchMatch[] = [];
   for (const [postId, state] of postState) {

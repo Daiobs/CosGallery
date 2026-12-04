@@ -273,7 +273,9 @@ export const useAppStore = defineStore('app', {
 
       this.locale = resolvedLocale;
       if (!isLocaleLoaded(resolvedLocale)) {
-        void loadLocaleMessages(resolvedLocale);
+        void loadLocaleMessages(resolvedLocale).catch(() => {
+          // Keep fallback locale active if dynamic locale chunk fails to load.
+        });
       }
       i18n.global.locale.value = resolvedLocale;
       syncDocumentLanguage(resolvedLocale);

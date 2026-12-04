@@ -1149,10 +1149,7 @@ function getExcludedReelScope(): { postIds: number[]; imageIds: number[] } {
 
 function buildNotInIntegerClause(columnSql: string, ids: number[]): { sql: string; params: string[] } {
   if (ids.length === 0) return { sql: '', params: [] };
-  if (ids.length <= 200) {
-    return { sql: ` AND ${columnSql} NOT IN (${ids.join(',')})`, params: [] };
-  }
-  return { sql: ` AND ${columnSql} NOT IN (SELECT value FROM json_each(?))`, params: [JSON.stringify(ids)] };
+  return { sql: ` AND ${columnSql} NOT IN (SELECT CAST(value AS INTEGER) FROM json_each(?))`, params: [JSON.stringify(ids)] };
 }
 
 export const folderRepository = {
