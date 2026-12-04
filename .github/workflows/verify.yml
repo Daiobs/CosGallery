@@ -59,6 +59,42 @@ jobs:
         if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
         run: git diff --check "${{ github.event.before }}...${{ github.sha }}"
 
+      - name: Cache FFmpeg apt archives (Node 24)
+        if: matrix.node == 24
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/cosgallery-apt-ffmpeg
+          key: ffmpeg-apt-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Install FFmpeg for video integration tests
+        if: matrix.node == 24
+        id: ffmpeg_setup
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            mkdir -p "$RUNNER_TEMP/cosgallery-apt-ffmpeg/partial"
+            # Bypass throttled azure.archive.ubuntu.com cold-miss downloads in favor of archive.ubuntu.com.
+            sudo sed -i 's|http://azure\.archive\.ubuntu\.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' \
+              /etc/apt/apt-mirrors.txt /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
+            sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get \
+              -o Acquire::ForceIPv4=true \
+              -o Acquire::Retries=3 \
+              -o Acquire::http::Timeout=20 \
+              update < /dev/null
+            sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get \
+              -o Dir::Cache::archives="$RUNNER_TEMP/cosgallery-apt-ffmpeg" \
+              -o APT::Keep-Downloaded-Packages=true \
+              -o Acquire::ForceIPv4=true \
+              -o Acquire::Retries=3 \
+              -o Acquire::http::Timeout=20 \
+              -o Dpkg::Options::="--force-confdef" \
+              -o Dpkg::Options::="--force-confold" \
+              install -y --no-install-recommends ffmpeg < /dev/null
+          fi
+          ffmpeg -version | head -n 2
+          ffprobe -version | head -n 2
+
       - name: Run server and migration tests
         id: server_tests
         shell: bash
@@ -180,6 +216,7 @@ jobs:
           INSTALL: ${{ steps.install.outcome }}
           PR_DIFF: ${{ steps.pr_diff.outcome }}
           PUSH_DIFF: ${{ steps.push_diff.outcome }}
+          FFMPEG_SETUP: ${{ steps.ffmpeg_setup.outcome }}
           SERVER_TESTS: ${{ steps.server_tests.outcome }}
           GOVERNANCE: ${{ steps.governance.outcome }}
           CLIENT_TESTS: ${{ steps.client_tests.outcome }}
@@ -208,6 +245,7 @@ jobs:
             printf '| Locked dependency installation | %s |\n' "${INSTALL:-not run}"
             printf '| PR diff check | %s |\n' "${PR_DIFF:-not run}"
             printf '| Push diff check | %s |\n' "${PUSH_DIFF:-not run}"
+            printf '| FFmpeg setup (Node 24) | %s |\n' "${FFMPEG_SETUP:-not run}"
             printf '| Server and migration tests | %s |\n' "${SERVER_TESTS:-not run}"
             printf '| Governance and build metadata | %s |\n' "${GOVERNANCE:-not run}"
             printf '| Client tests | %s |\n' "${CLIENT_TESTS:-not run}"
@@ -264,7 +302,7 @@ jobs:
           $logDir = Join-Path $env:RUNNER_TEMP 'cosgallery-win-core-logs'
           New-Item -ItemType Directory -Force -Path $logDir | Out-Null
           $logFile = Join-Path $logDir 'win-core.log'
-          pnpm test:server:win-core -- --testTimeout=30000 --hookTimeout=30000 --maxWorkers=3 2>&1 | Tee-Object -FilePath $logFile
+          pnpm test:server:win-core -- --testTimeout=60000 --hookTimeout=60000 --maxWorkers=2 2>&1 | Tee-Object -FilePath $logFile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Summarize Windows checks
         if: always()
