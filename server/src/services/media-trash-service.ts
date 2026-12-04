@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { appConfig } from '../config/env.js';
 import { databaseManager } from '../db/database.js';
+import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER } from '../db/storage-volume-bootstrap.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { safeJoin } from '../utils/path-utils.js';
 import { maintenanceOperationLock } from './maintenance-operation-lock.js';
@@ -11,6 +12,8 @@ import {
   captureMediaAdjustment,
   recordMediaAdjustment,
 } from './archive-local-fulfillment-service.js';
+import { volumeRegistryService } from './volume-registry-service.js';
+import { buildVolumeAvailabilityError, volumeResolver } from './volume-resolver.js';
 
 export class MediaTrashError extends Error {
   constructor(
@@ -63,6 +66,7 @@ export function assertLegacyPostRestoreAllowed(postId: number) {
 }
 interface MediaRow {
   id: number;
+  folder_id: number;
   filename: string;
   relative_path: string;
   thumbnail_path: string;
@@ -127,6 +131,37 @@ export class MediaTrashService {
     private readonly galleryRoot = appConfig.galleryRoot,
     private readonly thumbnailRoot = appConfig.thumbnailsDir,
   ) {}
+
+  private resolveImageVolumeRoot(folderId: number): string {
+    const volumeId = volumeResolver.getVolumeIdForFolder(folderId, this.db);
+    const snapshot = volumeRegistryService.probeSnapshot(this.db, {
+      fullIdentityPreflight: false,
+      requireVerifiedIdentity: true,
+      readOnlyProbe: true
+    });
+    if (!snapshot.hydrated || snapshot.volumes.length === 0) {
+      return this.galleryRoot;
+    }
+    const volInfo = snapshot.volumes.find((entry) => entry.volume.id === volumeId);
+    if (!volInfo) {
+      return this.galleryRoot;
+    }
+    // Preserve unit-test custom galleryRoot when primary volume is still an unbootstrapped placeholder.
+    if (volInfo.volume.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER) {
+      return this.galleryRoot;
+    }
+    if (!volInfo.online) {
+      throw buildVolumeAvailabilityError(volInfo);
+    }
+    if (!volInfo.writable) {
+      throw new MediaTrashError(
+        'VOLUME_READONLY',
+        `存储卷“${volInfo.volume.display_name}”处于只读模式，无法回收或恢复媒体。`,
+        409,
+      );
+    }
+    return volInfo.volume.root_path;
+  }
 
   private members(postId: number): number[] {
     return (
@@ -237,9 +272,10 @@ export class MediaTrashService {
               'LAST_MEDIA_CONFIRMATION_REQUIRED',
               '这是图集最后一个媒体，回收后图集将暂时不可浏览，请确认。',
             );
+          const volumeRoot = this.resolveImageVolumeRoot(image.folder_id);
           let originalIdentity: string;
           try {
-            const { stat } = checkedFile(this.galleryRoot, image.relative_path);
+            const { stat } = checkedFile(volumeRoot, image.relative_path);
             if (
               stat.size !== image.file_size ||
               Math.round(stat.mtimeMs) !== Math.round(image.mtime_ms)
@@ -347,8 +383,9 @@ export class MediaTrashService {
               'POST_IN_TRASH',
               '所属图集已整体回收，请先恢复图集。',
             );
+          const volumeRoot = this.resolveImageVolumeRoot(image.folder_id);
           try {
-            const { stat } = checkedFile(this.galleryRoot, image.relative_path);
+            const { stat } = checkedFile(volumeRoot, image.relative_path);
             if (
               !entry.original_file_identity ||
               fileIdentity(stat) !== entry.original_file_identity

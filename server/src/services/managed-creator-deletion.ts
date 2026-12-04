@@ -186,9 +186,17 @@ export function inspectCreatorDeletion(db: DatabaseSync, id: number): CreatorDel
       const count = Number(db.prepare(`SELECT COUNT(*) AS n FROM ${quote(table)} WHERE ${exclusion}(${[...conditions].map(c => `(${c})`).join(' OR ')})`).get(...args)?.n);
       add(`REFERENCE:${table}`, labels[table] ?? `业务引用：${table}`, count);
     }
+    // Storage volume operational/audit JSON columns are infrastructure telemetry, not creator evidence (RFC §7.2).
+    const exemptJsonColumns = new Set([
+      'storage_volumes.identity_meta_json',
+      'storage_volumes.driver_config_json',
+      'scan_runs.volume_summary_json',
+      'creator_volume_rebind_events.verified_sample_json'
+    ]);
     for (const col of columns) {
       const column = String(col.name);
       if (!column.endsWith('_json')) continue;
+      if (exemptJsonColumns.has(`${table}.${column}`)) continue;
       let count = 0, invalid = 0;
       const sql = `SELECT ${quote(column)} AS value FROM ${quote(table)} WHERE ${exclusion}${quote(column)} IS NOT NULL`;
       for (const row of db.prepare(sql).iterate(...(owned[table] ? [id] : []))) {

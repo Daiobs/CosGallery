@@ -161,6 +161,7 @@ const OPTIONAL_WAVE1_SUITES = [
   'test/quick-rescan-and-cancel.test.ts',
   'test/scanner-deferred-absence-revalidation.test.ts',
   'test/storage-volumes-foundation.test.ts',
+  'test/storage-volumes-pr6b.test.ts',
 ];
 
 const VIDEO_TEST_CASES = [

@@ -2,6 +2,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { databaseManager } from '../db/database.js';
+import { tableExists } from '../db/schema-compat.js';
 import {
   LIBRARY_IDENTITY_FILE_NAME,
   LibraryIdentityWriteError,
@@ -13,7 +14,7 @@ export interface WriteLibraryIdentityCliOutcome {
   output: Record<string, unknown>;
 }
 
-const USAGE = 'Usage: library:write-identity --confirm-write-identity-file';
+const USAGE = 'Usage: library:write-identity --confirm-write-identity-file [--volume <id|slug>] [--v2]';
 
 function sanitizeErrorMessage(message: string): string {
   return message
@@ -21,14 +22,50 @@ function sanitizeErrorMessage(message: string): string {
     .replace(/(?:^|[\s(])\/(?:[^\s"'`<>|;]+\/)+[^\s"'`<>|;]+/g, ' <path>');
 }
 
+function resolveVolumeIdFromSelector(selector: string): number | null {
+  const trimmed = selector.trim();
+  if (!trimmed) return null;
+  const db = databaseManager.connection;
+  if (!tableExists(db, 'storage_volumes')) return null;
+  if (/^\d+$/.test(trimmed)) {
+    const id = Number(trimmed);
+    const row = db.prepare('SELECT id FROM storage_volumes WHERE id = ?').get(id) as { id: number } | undefined;
+    return row?.id ?? null;
+  }
+  const row = db
+    .prepare('SELECT id FROM storage_volumes WHERE LOWER(slug) = LOWER(?)')
+    .get(trimmed) as { id: number } | undefined;
+  return row?.id ?? null;
+}
+
 export function runWriteLibraryIdentityCli(argv: readonly string[] = process.argv.slice(2)): WriteLibraryIdentityCliOutcome {
   const args = argv.filter((arg) => arg !== '--');
   let confirmWrite = false;
+  let forceV2 = false;
+  let volumeSelector: string | null = null;
   const unexpected: string[] = [];
 
-  for (const arg of args) {
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
     if (arg === '--confirm-write-identity-file') {
       confirmWrite = true;
+    } else if (arg === '--v2') {
+      forceV2 = true;
+    } else if (arg === '--volume') {
+      const nextValue = args[index + 1];
+      if (!nextValue || nextValue.startsWith('--')) {
+        unexpected.push(arg);
+      } else {
+        volumeSelector = nextValue;
+        index += 1;
+      }
+    } else if (arg.startsWith('--volume=')) {
+      const value = arg.slice('--volume='.length).trim();
+      if (!value) {
+        unexpected.push(arg);
+      } else {
+        volumeSelector = value;
+      }
     } else {
       unexpected.push(arg);
     }
@@ -56,8 +93,31 @@ export function runWriteLibraryIdentityCli(argv: readonly string[] = process.arg
     };
   }
 
+  let volumeId: number | undefined;
+  if (volumeSelector !== null) {
+    const resolved = resolveVolumeIdFromSelector(volumeSelector);
+    if (resolved === null) {
+      return {
+        exitCode: 1,
+        output: {
+          ok: false,
+          code: 'VOLUME_NOT_FOUND',
+          message: `Storage volume "${volumeSelector}" was not found.`
+        }
+      };
+    }
+    volumeId = resolved;
+  }
+
   try {
-    const result = writeLibraryIdentityFile({ confirmWrite: true });
+    const result =
+      volumeId !== undefined || forceV2
+        ? writeLibraryIdentityFile({
+            confirmWrite: true,
+            ...(volumeId !== undefined ? { volumeId } : {}),
+            version: 2
+          })
+        : writeLibraryIdentityFile({ confirmWrite: true });
     return {
       exitCode: 0,
       output: {
@@ -66,7 +126,14 @@ export function runWriteLibraryIdentityCli(argv: readonly string[] = process.arg
         alreadyExisted: result.alreadyExisted,
         libraryId: result.libraryId,
         createdAt: result.createdAt,
-        fileName: result.fileName
+        fileName: result.fileName,
+        ...(result.version === 2
+          ? {
+              version: result.version,
+              ...(result.volumeUuid ? { volumeUuid: result.volumeUuid } : {}),
+              ...(volumeId !== undefined ? { volumeId } : {})
+            }
+          : {})
       }
     };
   } catch (error) {

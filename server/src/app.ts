@@ -33,6 +33,7 @@ import { InsufficientDiskSpaceError } from './services/disk-space-guard.js';
 import { LibraryRelocationError } from './services/library-relocation-service.js';
 import { ScanControlError } from './services/scan-operation.js';
 import { VolumeAvailabilityError } from './services/volume-resolver.js';
+import { CrossVolumeDuplicateCreatorError } from './services/cross-volume-conflict-service.js';
 import {
   CreatorVolumeInvariantError,
   MultiVolumeOperationUnsupportedError
@@ -170,6 +171,8 @@ export function createApp() {
                 ? { status: error.status, code: error.code, message: error.message }
                 : error instanceof VolumeAvailabilityError
                   ? { status: error.status, code: error.code, message: error.message }
+                  : error instanceof CrossVolumeDuplicateCreatorError
+                    ? { status: error.status, code: error.code, message: error.message }
                   : error instanceof MultiVolumeOperationUnsupportedError
                     ? { status: error.status, code: error.code, message: error.message }
                     : error instanceof CreatorVolumeInvariantError

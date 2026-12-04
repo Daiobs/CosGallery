@@ -55,7 +55,7 @@ describe('folder scan signatures', () => {
 });
 
 describe('folder shortcut decisions', () => {
-  it('only skips full folder processing when the stored signature matches on stable startup scans', () => {
+  it('skips full folder processing when stored signature matches under stable volume identity (including path/drive-letter rebinds)', () => {
     expect(
       shouldSkipFolderBySignature({
         currentSignature: 'abc',
@@ -67,11 +67,25 @@ describe('folder shortcut decisions', () => {
       })
     ).toBe(true);
 
+    // RFC §1.4: pure root-path / drive-letter rebind preserves (volumeId, volumeUuid) and MUST still skip!
     expect(
       shouldSkipFolderBySignature({
         currentSignature: 'abc',
         galleryRootChanged: true,
         hasStoredGalleryRoot: true,
+        volumeIdentityChanged: false,
+        hasMatchingIndexedFiles: true,
+        repairUnchangedDerivatives: false,
+        storedSignature: 'abc'
+      })
+    ).toBe(true);
+
+    // Genuine volume identity change disables the shortcut.
+    expect(
+      shouldSkipFolderBySignature({
+        currentSignature: 'abc',
+        hasVerifiedVolumeBaseline: true,
+        volumeIdentityChanged: true,
         hasMatchingIndexedFiles: true,
         repairUnchangedDerivatives: false,
         storedSignature: 'abc'
@@ -105,7 +119,7 @@ describe('folder shortcut decisions', () => {
 });
 
 describe('unchanged image refresh decisions', () => {
-  it('refreshes unchanged rows when reactivation or path migration safety requires it', () => {
+  it('refreshes unchanged rows only when reactivation, missing baseline, or volume identity change requires it (retiring absolutePathChanged/galleryRootChanged rewrites)', () => {
     expect(
       shouldRefreshUnchangedImage({
         absolutePathChanged: false,
@@ -124,11 +138,21 @@ describe('unchanged image refresh decisions', () => {
       })
     ).toBe(true);
 
+    // RFC §1.4: drive-letter / root-path change without volume identity change MUST NOT rewrite 600k unchanged rows!
     expect(
       shouldRefreshUnchangedImage({
         absolutePathChanged: true,
         galleryRootChanged: true,
         hasStoredGalleryRoot: true,
+        volumeIdentityChanged: false,
+        isDeleted: false
+      })
+    ).toBe(false);
+
+    expect(
+      shouldRefreshUnchangedImage({
+        hasVerifiedVolumeBaseline: true,
+        volumeIdentityChanged: true,
         isDeleted: false
       })
     ).toBe(true);

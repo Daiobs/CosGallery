@@ -61,10 +61,13 @@ export class LocalCreatorFolderBridgeService {
               if (hasMultipleVolumes && folder.volume_id !== local.volume_id) {
                 return false;
               }
+              const registeredRoot = volumeRoots.get(folder.volume_id);
               const folderRoot =
-                folder.volume_id === PRIMARY_VOLUME_ID
-                  ? (galleryRoot || volumeRoots.get(folder.volume_id) || '')
-                  : (volumeRoots.get(folder.volume_id) ?? galleryRoot);
+                registeredRoot && registeredRoot !== '__PENDING_PRIMARY_BOOTSTRAP__'
+                  ? registeredRoot
+                  : folder.volume_id === PRIMARY_VOLUME_ID
+                    ? galleryRoot
+                    : '';
               return normalizedAbsoluteCreatorPath(folder.folder_path, folderRoot) === absolute;
             })
             .map((folder) => folder.id);

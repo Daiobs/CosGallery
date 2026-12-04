@@ -28,10 +28,7 @@ import { derivativeVersion as buildDerivativeVersion, imageDerivativeVersion } f
 import { isPublishedDerivativeFile } from '../utils/derivative-spec.js';
 import { appConfig } from '../config/env.js';
 import { databaseManager } from '../db/database.js';
-import {
-  assertPrimaryOnlyOperationSupportedIn6A,
-  PRIMARY_VOLUME_ID
-} from '../db/storage-volume-bootstrap.js';
+import { PRIMARY_VOLUME_ID } from '../db/storage-volume-bootstrap.js';
 import { getGalleryStatistics } from '../db/gallery-statistics-repository.js';
 import { getCachedGalleryStatistics, invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { createReelQueuePager, ReelQueueExpiredError } from './reel-queue.js';
@@ -3147,15 +3144,11 @@ export const galleryService = {
     }
 
     const volumeInfo = volumeResolver.getVolumeForFolder(post.folder_id);
-    if (volumeInfo && volumeInfo.volume.id !== PRIMARY_VOLUME_ID) {
-      assertPrimaryOnlyOperationSupportedIn6A(
-        databaseManager.connection,
-        'Permanent post deletion',
-        volumeInfo.volume.id
-      );
-    }
     if (volumeInfo && !volumeInfo.online) {
       throw buildVolumeAvailabilityError(volumeInfo);
+    }
+    if (volumeInfo && !volumeInfo.writable) {
+      throw new Error(`Storage volume "${volumeInfo.volume.display_name}" is read-only; permanent deletion is blocked.`);
     }
 
     assertLegacyPostRemovalAllowed(post.id);

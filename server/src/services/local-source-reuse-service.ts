@@ -1,10 +1,13 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { lstatSync } from 'node:fs';
+import { existsSync, lstatSync } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { tableExists } from '../db/schema-compat.js';
+import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER, PRIMARY_VOLUME_ID } from '../db/storage-volume-bootstrap.js';
 import { normalizeWorkTitle } from '../utils/work-title.js';
 import { isWorkTitleCandidate } from '../utils/work-title-candidate.js';
 import { ArchiveLocalFulfillmentService, fulfillmentValidSql, localVersionSql } from './archive-local-fulfillment-service.js';
+import { volumeRegistryService } from './volume-registry-service.js';
 
 // Decision keys stay stable across suggestion-rule revisions.
 const RULE='unique-work-title-v1';
@@ -13,7 +16,8 @@ type SourceInput={sourceOrder:string;label:string};
 export type SourceReuseResult={sourceOrder:string;rawTitle:string;normalizedTitle:string;ruleVersion:string;
  status:'reuse'|'missing'|'review'|'existing';reason:string;workId?:number;localWorkId?:number;candidateWorkIds?:number[];satisfied:boolean};
 type Local={id:number;work_id:number;absolute_path:string;post_id:number|null;is_active:number;identity_policy:string;
- provenance_json:string|null;folder_active:number;root_path:string;image_count:number;video_count:number};
+ provenance_json:string|null;folder_active:number;root_path:string;volume_id?:number;image_count:number;video_count:number};
+type LocalAvailability = 'online_usable' | 'offline_preserved' | 'blocked' | 'invalid';
 
 /** Complete-set, read-only resolution, shared by preparation and import. Titles
  * produce rule decisions, never a claim of byte/content equality. */
@@ -44,8 +48,13 @@ export class LocalSourceReuseService {
     const automatic=this.db.prepare("SELECT id,local_work_id FROM archive_catalog_work_decisions WHERE source_work_id=? AND kind='unique_name' AND state='active'").get(existing.id) as {id:number;local_work_id:number}|undefined;
     if(explicit && explicit.id>Math.max(revoked?.id??0,automatic?.id??0))return {...base,status:'existing',workId:existing.work_id,satisfied:!!existing.satisfied,reason:'复用后续人工确认的来源关系及版本决定'};
     if(automatic){
-     const local=this.db.prepare('SELECT l.*,f.is_active AS folder_active,f.root_path FROM archive_catalog_local_works l JOIN archive_catalog_local_creator_folders f ON f.id=l.local_creator_folder_id WHERE l.id=?').get(automatic.local_work_id) as Local|undefined;
-     if(!local||!this.usable(local)||!existing.satisfied)return {...base,status:'review',workId:existing.work_id,reason:'已有名称关联的本地版本变化或接受失效，待复核'};
+     const local=this.db.prepare('SELECT l.*,f.is_active AS folder_active,f.root_path,f.volume_id FROM archive_catalog_local_works l JOIN archive_catalog_local_creator_folders f ON f.id=l.local_creator_folder_id WHERE l.id=?').get(automatic.local_work_id) as Local|undefined;
+     const availability = local ? this.evaluateLocalAvailability(local) : 'invalid';
+     if (availability === 'offline_preserved') {
+      if (!existing.satisfied) return {...base,status:'review',workId:existing.work_id,reason:'已有名称关联的本地版本变化或接受失效，待复核'};
+      return {...base,status:'existing',workId:existing.work_id,localWorkId:local?.id,satisfied:true,reason:'所属存储卷当前离线，保留既有已接受本地版本'};
+     }
+     if(!local||availability!=='online_usable'||!existing.satisfied)return {...base,status:'review',workId:existing.work_id,reason:'已有名称关联的本地版本变化或接受失效，待复核'};
     }
     return {...base,status:revoked?'review':'existing',workId:existing.work_id,satisfied:!revoked&&!!existing.satisfied,reason:revoked?'名称关联已撤销，待人工纠正':automatic?'按唯一同名关联；本地已有，无需获取':'复用既有来源身份'};
    }
@@ -66,7 +75,7 @@ export class LocalSourceReuseService {
     return variant?{...base,status:'review',reason:'标题可能是变体，非完全同名；仅作为候选，待确认'}:base;
    }
    const w=candidates[0];
-   const locals=this.db.prepare(`SELECT l.*,f.is_active AS folder_active,f.root_path FROM archive_catalog_local_works l JOIN archive_catalog_local_creator_folders f ON f.id=l.local_creator_folder_id WHERE l.work_id=?`).all(w.id) as Local[];
+   const locals=this.db.prepare(`SELECT l.*,f.is_active AS folder_active,f.root_path,f.volume_id FROM archive_catalog_local_works l JOIN archive_catalog_local_creator_folders f ON f.id=l.local_creator_folder_id WHERE l.work_id=?`).all(w.id) as Local[];
    if(!locals.length)return {...base,status:'review',workId:w.id,reason:'同名身份存在，但没有已索引本地副本，需确认复用范围'};
    const explicitBlock=this.db.prepare(`SELECT id FROM archive_catalog_work_decisions WHERE work_id=? AND (kind='different_work' AND state='active' OR kind IN ('same_work','unique_name') AND state='revoked') LIMIT 1`).get(w.id);
    if(!binding && (explicitBlock || locals.some(l=>l.identity_policy==='local_only')))return {...base,status:'review',workId:w.id,reason:'存在明确排除、禁止自动关联或撤销决定，名称规则不覆盖'};
@@ -80,17 +89,55 @@ export class LocalSourceReuseService {
  }
 
  private usable(l:Local):boolean{
-  if(!l.is_active||!l.folder_active||!l.post_id||l.image_count+l.video_count===0)return false;
-  if(this.db.prepare("SELECT 1 FROM archive_local_admission_items WHERE local_work_id=? AND state<>'completed'").get(l.id))return false;
+  return this.evaluateLocalAvailability(l)==='online_usable';
+ }
+
+ private evaluateLocalAvailability(l:Local):LocalAvailability{
+  if(!l.is_active||!l.folder_active||!l.post_id||l.image_count+l.video_count===0)return 'invalid';
+  if(this.db.prepare("SELECT 1 FROM archive_local_admission_items WHERE local_work_id=? AND state<>'completed'").get(l.id))return 'invalid';
   const post=this.db.prepare('SELECT source_path FROM posts WHERE id=? AND is_deleted=0 AND is_trashed=0').get(l.post_id) as {source_path:string}|undefined;
-  if(!post||path.resolve(l.root_path,post.source_path)!==path.resolve(l.absolute_path))return false;
+  if(!post||path.resolve(l.root_path,post.source_path)!==path.resolve(l.absolute_path))return 'invalid';
   const media=this.db.prepare('SELECT i.relative_path,i.file_size,i.mtime_ms FROM post_items p JOIN images i ON i.id=p.image_id WHERE p.post_id=? AND i.is_deleted=0 AND i.is_trashed=0').all(l.post_id) as {relative_path:string;file_size:number;mtime_ms:number}[];
-  if(media.length!==l.image_count+l.video_count)return false;
+  if(media.length!==l.image_count+l.video_count)return 'invalid';
+
+  let effectiveRoot = l.root_path;
+  let effectiveAbsolutePath = l.absolute_path;
+  const volId = l.volume_id ?? PRIMARY_VOLUME_ID;
+  if (tableExists(this.db, 'storage_volumes')) {
+   const volumeRow = this.db.prepare('SELECT id, root_path FROM storage_volumes WHERE id = ?').get(volId) as
+    | { id: number; root_path: string }
+    | undefined;
+   const fold = (value: string) => (process.platform === 'win32' ? value.toLocaleLowerCase() : value);
+   const isRegisteredRealVolume =
+    volumeRow !== undefined
+    && volumeRow.root_path !== PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER
+    && (volId !== PRIMARY_VOLUME_ID
+      || fold(path.resolve(volumeRow.root_path)) === fold(path.resolve(l.root_path))
+      || !existsSync(l.absolute_path));
+   if (isRegisteredRealVolume) {
+    const snapshot = volumeRegistryService.probeSnapshot(this.db, {
+     fullIdentityPreflight: false,
+     requireVerifiedIdentity: true,
+     readOnlyProbe: true
+    });
+    const volInfo = snapshot.volumes.find((entry) => entry.volume.id === volId);
+    if (!volInfo) return 'blocked';
+    if (volInfo.state === 'offline_preserved' || volInfo.state === 'disabled') {
+     return 'offline_preserved';
+    }
+    if (volInfo.state !== 'online_verified') {
+     return 'blocked';
+    }
+    effectiveRoot = volInfo.volume.root_path;
+    effectiveAbsolutePath = path.resolve(effectiveRoot, post.source_path);
+   }
+  }
+
   try{
-   const dir=lstatSync(l.absolute_path);if(!dir.isDirectory()||dir.isSymbolicLink())return false;
-   for(const m of media){const file=path.resolve(l.root_path,m.relative_path),relative=path.relative(l.absolute_path,file);if(relative.startsWith('..')||path.isAbsolute(relative))return false;const s=lstatSync(file);if(!s.isFile()||s.isSymbolicLink()||s.size!==m.file_size||Math.abs(s.mtimeMs-m.mtime_ms)>1)return false;}
-   return true;
-  }catch{return false;}
+   const dir=lstatSync(effectiveAbsolutePath);if(!dir.isDirectory()||dir.isSymbolicLink())return 'invalid';
+   for(const m of media){const file=path.resolve(effectiveRoot,m.relative_path),relative=path.relative(effectiveAbsolutePath,file);if(relative.startsWith('..')||path.isAbsolute(relative))return 'invalid';const s=lstatSync(file);if(!s.isFile()||s.isSymbolicLink()||s.size!==m.file_size||Math.abs(s.mtimeMs-m.mtime_ms)>1)return 'invalid';}
+   return 'online_usable';
+  }catch{return 'invalid';}
  }
 
  /** Called only after SourceWork insertion in the same import transaction. */

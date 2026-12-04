@@ -4,6 +4,7 @@ import {
   WorkRemovalError,
   WorkRemovalService,
 } from '../services/work-removal-service.js';
+import { VolumeAvailabilityError } from '../services/volume-resolver.js';
 import { requireCapability } from '../middleware/auth-protection.js';
 export function createWorkRemovalRouter() {
   const router = Router();
@@ -81,6 +82,8 @@ export function createWorkRemovalRouter() {
       res
         .status(error.status)
         .json({ code: error.code, message: error.message });
+    else if (error instanceof VolumeAvailabilityError)
+      res.status(error.status).json(error.toResponseBody());
     else if (error instanceof z.ZodError)
       res
         .status(400)
