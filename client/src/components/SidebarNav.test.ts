@@ -416,4 +416,26 @@ describe('gallery statistics placement', () => {
     expect(reelsLink.classes()).toContain('router-link-active');
     expect(reelsLink.find('.i-fluent-play-circle-24-filled').exists()).toBe(true);
   });
+
+  it('hides visible version text above the brand logo while preserving the build identity tooltip and theme-aware likes badge', async () => {
+    const { sidebar } = await setup();
+    useAuthStore().$patch({
+      role: 'admin',
+      authenticated: true,
+      capabilities: {
+        canUseLocalFavorites: true,
+        canUseSharedLikes: false
+      }
+    });
+    await flushPromises();
+
+    const brand = sidebar.get('.sidebar__brand');
+    expect(brand.text().trim()).toBe('');
+    expect(brand.attributes('title')).toContain(__APP_VERSION__);
+
+    const badge = sidebar.get('.sidebar__badge');
+    expect(badge.classes()).toContain('text-text');
+    expect(badge.classes()).not.toContain('bg-white/12');
+    expect(badge.classes()).not.toContain('text-white/86');
+  });
 });
