@@ -1,3 +1,4 @@
+import { isReactive, markRaw } from 'vue';
 import { defineStore } from 'pinia';
 
 import { deleteImage, fetchCanonicalCreatorWork, fetchImage, trashImage } from '../api/gallery';
@@ -12,6 +13,13 @@ interface ViewerState {
 
 let viewerLoadToken = 0;
 
+function markMediaItemsRaw(image: ImageDetail): ImageDetail {
+  if (image.mediaItems && !isReactive(image.mediaItems)) {
+    markRaw(image.mediaItems);
+  }
+  return image;
+}
+
 export const useViewerStore = defineStore('viewer', {
   state: (): ViewerState => ({
     image: null,
@@ -22,7 +30,7 @@ export const useViewerStore = defineStore('viewer', {
   actions: {
     adoptAuthorizedWork(image: ImageDetail) {
       viewerLoadToken += 1;
-      this.image = image;
+      this.image = markMediaItemsRaw(image);
       this.loading = false;
       this.error = null;
     },
@@ -48,7 +56,7 @@ export const useViewerStore = defineStore('viewer', {
           return;
         }
 
-        this.image = image;
+        this.image = markMediaItemsRaw(image);
       } catch (error) {
         if (requestToken !== viewerLoadToken) {
           return;

@@ -530,29 +530,27 @@ CREATE INDEX IF NOT EXISTS idx_folders_role ON folders(role);
 CREATE INDEX IF NOT EXISTS idx_folders_story_owner_role ON folders(story_owner_folder_id, role, folder_path COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_folders_carousel_owner ON folders(carousel_owner_folder_id);
 
-CREATE INDEX IF NOT EXISTS idx_images_folder_id ON images(folder_id);
-CREATE INDEX IF NOT EXISTS idx_images_place_id ON images(place_id);
-CREATE INDEX IF NOT EXISTS idx_images_sort_timestamp ON images(sort_timestamp DESC);
-CREATE INDEX IF NOT EXISTS idx_images_taken_at ON images(taken_at DESC);
-CREATE INDEX IF NOT EXISTS idx_images_taken_at_source ON images(is_deleted, taken_at_source);
-CREATE INDEX IF NOT EXISTS idx_images_folder_sort ON images(folder_id, is_deleted, sort_timestamp DESC);
-CREATE INDEX IF NOT EXISTS idx_images_folder_media_sort ON images(folder_id, media_type, is_deleted, sort_timestamp DESC);
-CREATE INDEX IF NOT EXISTS idx_images_is_deleted ON images(is_deleted);
-CREATE INDEX IF NOT EXISTS idx_images_media_type ON images(media_type, is_deleted, sort_timestamp DESC);
-CREATE INDEX IF NOT EXISTS idx_images_visibility_flags ON images(is_deleted, is_trashed);
+CREATE INDEX IF NOT EXISTS idx_images_place_id ON images(place_id) WHERE place_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_images_move_signature ON images(file_size, ROUND(mtime_ms), LOWER(extension), id) WHERE is_deleted = 0 AND is_trashed = 0;
 CREATE INDEX IF NOT EXISTS idx_images_taken_at_source_visibility ON images(is_deleted, is_trashed, taken_at_source);
 CREATE INDEX IF NOT EXISTS idx_images_folder_visible_sort ON images(folder_id, is_deleted, is_trashed, sort_timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_images_folder_media_visible_sort ON images(folder_id, media_type, is_deleted, is_trashed, sort_timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_images_media_visible_sort ON images(media_type, is_deleted, is_trashed, sort_timestamp DESC);
-CREATE INDEX IF NOT EXISTS idx_images_trashed_listing ON images(is_trashed, is_deleted, trashed_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_images_trashed_listing ON images(is_trashed, is_deleted, trashed_at DESC, id DESC) WHERE is_trashed = 1;
 CREATE INDEX IF NOT EXISTS idx_images_thumbnail_path ON images(thumbnail_path);
 CREATE INDEX IF NOT EXISTS idx_images_preview_path ON images(preview_path);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_images_asset_key ON images(asset_key) WHERE asset_key IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_images_deleted_at ON images(deleted_at);
+CREATE INDEX IF NOT EXISTS idx_images_deleted_at ON images(deleted_at, id) WHERE deleted_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_images_folder_explicit_cover
+  ON images(folder_id, id)
+  WHERE is_deleted = 0 AND is_trashed = 0 AND LOWER(filename) IN ('cover.jpg', 'cover.jpeg', 'cover.png', 'cover.webp', 'cover.avif', 'cover.gif');
+CREATE INDEX IF NOT EXISTS idx_images_filename_lc_visible
+  ON images(LOWER(filename), id)
+  WHERE is_deleted = 0 AND is_trashed = 0;
 
 CREATE INDEX IF NOT EXISTS idx_posts_folder_visible_sort ON posts(folder_id, is_deleted, is_trashed, sort_timestamp DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_posts_visible_sort ON posts(is_deleted, is_trashed, sort_timestamp DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_posts_visible_effective_time ON posts(is_deleted, is_trashed, COALESCE(taken_at, sort_timestamp) DESC, sort_timestamp DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_posts_type_visibility ON posts(post_type, is_deleted, is_trashed);
 CREATE INDEX IF NOT EXISTS idx_posts_place_visibility ON posts(place_id, is_deleted, is_trashed, sort_timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_posts_trashed_listing ON posts(is_trashed, is_deleted, trashed_at DESC, id DESC);
@@ -618,6 +616,105 @@ ${localReviewWebSchemaSql}
 ${localAdmissionCollectionSchemaSql}
 ${workRemovalSchemaSql}
 ${creatorDeletionSchemaSql}
+
+CREATE INDEX IF NOT EXISTS idx_resource_catalog_rows_creator_sort
+  ON resource_catalog_rows(creator_id, (no_number IS NULL), sort_timestamp DESC, work_id);
+CREATE INDEX IF NOT EXISTS idx_resource_catalog_rows_global_sort
+  ON resource_catalog_rows((no_number IS NULL), sort_timestamp DESC, work_id);
+
+CREATE TABLE IF NOT EXISTS search_filename_dict (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  filename_lc TEXT NOT NULL UNIQUE
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS search_filename_fts USING fts5(
+  filename_lc,
+  content='search_filename_dict',
+  content_rowid='id',
+  tokenize='trigram'
+);
+CREATE TRIGGER IF NOT EXISTS trg_search_filename_dict_ai
+AFTER INSERT ON search_filename_dict
+BEGIN
+  INSERT INTO search_filename_fts(rowid, filename_lc) VALUES (NEW.id, NEW.filename_lc);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_search_filename_dict_ad
+AFTER DELETE ON search_filename_dict
+BEGIN
+  INSERT INTO search_filename_fts(search_filename_fts, rowid, filename_lc) VALUES ('delete', OLD.id, OLD.filename_lc);
+END;
+CREATE TABLE IF NOT EXISTS search_exif_dict (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  camera_make TEXT NOT NULL DEFAULT '',
+  camera_model TEXT NOT NULL DEFAULT '',
+  lens_model TEXT NOT NULL DEFAULT '',
+  UNIQUE(camera_make, camera_model, lens_model)
+);
+CREATE TABLE IF NOT EXISTS image_search_exif (
+  image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+  exif_dict_id INTEGER NOT NULL REFERENCES search_exif_dict(id)
+);
+CREATE INDEX IF NOT EXISTS idx_image_search_exif_dict
+  ON image_search_exif(exif_dict_id, image_id);
+CREATE TRIGGER IF NOT EXISTS trg_images_search_insert
+AFTER INSERT ON images
+BEGIN
+  INSERT OR IGNORE INTO search_filename_dict(filename_lc) VALUES (LOWER(NEW.filename));
+  INSERT OR IGNORE INTO search_exif_dict(camera_make, camera_model, lens_model)
+  SELECT
+    LOWER(COALESCE(json_extract(NEW.exif_json, '$.cameraMake'), '')),
+    LOWER(COALESCE(json_extract(NEW.exif_json, '$.cameraModel'), '')),
+    LOWER(COALESCE(json_extract(NEW.exif_json, '$.lensModel'), ''))
+  WHERE NEW.exif_json IS NOT NULL AND NEW.exif_json != '' AND NEW.exif_json != '{}' AND json_valid(NEW.exif_json)
+    AND (
+      COALESCE(json_extract(NEW.exif_json, '$.cameraMake'), '') != ''
+      OR COALESCE(json_extract(NEW.exif_json, '$.cameraModel'), '') != ''
+      OR COALESCE(json_extract(NEW.exif_json, '$.lensModel'), '') != ''
+    );
+  INSERT OR REPLACE INTO image_search_exif(image_id, exif_dict_id)
+  SELECT NEW.id, d.id
+  FROM search_exif_dict d
+  WHERE NEW.exif_json IS NOT NULL AND NEW.exif_json != '' AND NEW.exif_json != '{}' AND json_valid(NEW.exif_json)
+    AND d.camera_make = LOWER(COALESCE(json_extract(NEW.exif_json, '$.cameraMake'), ''))
+    AND d.camera_model = LOWER(COALESCE(json_extract(NEW.exif_json, '$.cameraModel'), ''))
+    AND d.lens_model = LOWER(COALESCE(json_extract(NEW.exif_json, '$.lensModel'), ''))
+    AND (d.camera_make != '' OR d.camera_model != '' OR d.lens_model != '');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_images_search_update_filename
+AFTER UPDATE OF filename ON images
+WHEN LOWER(OLD.filename) IS NOT LOWER(NEW.filename)
+BEGIN
+  INSERT OR IGNORE INTO search_filename_dict(filename_lc) VALUES (LOWER(NEW.filename));
+END;
+CREATE TRIGGER IF NOT EXISTS trg_images_search_update_exif
+AFTER UPDATE OF exif_json ON images
+WHEN OLD.exif_json IS NOT NEW.exif_json
+BEGIN
+  DELETE FROM image_search_exif WHERE image_id = NEW.id;
+  INSERT OR IGNORE INTO search_exif_dict(camera_make, camera_model, lens_model)
+  SELECT
+    LOWER(COALESCE(json_extract(NEW.exif_json, '$.cameraMake'), '')),
+    LOWER(COALESCE(json_extract(NEW.exif_json, '$.cameraModel'), '')),
+    LOWER(COALESCE(json_extract(NEW.exif_json, '$.lensModel'), ''))
+  WHERE NEW.exif_json IS NOT NULL AND NEW.exif_json != '' AND NEW.exif_json != '{}' AND json_valid(NEW.exif_json)
+    AND (
+      COALESCE(json_extract(NEW.exif_json, '$.cameraMake'), '') != ''
+      OR COALESCE(json_extract(NEW.exif_json, '$.cameraModel'), '') != ''
+      OR COALESCE(json_extract(NEW.exif_json, '$.lensModel'), '') != ''
+    );
+  INSERT OR REPLACE INTO image_search_exif(image_id, exif_dict_id)
+  SELECT NEW.id, d.id
+  FROM search_exif_dict d
+  WHERE NEW.exif_json IS NOT NULL AND NEW.exif_json != '' AND NEW.exif_json != '{}' AND json_valid(NEW.exif_json)
+    AND d.camera_make = LOWER(COALESCE(json_extract(NEW.exif_json, '$.cameraMake'), ''))
+    AND d.camera_model = LOWER(COALESCE(json_extract(NEW.exif_json, '$.cameraModel'), ''))
+    AND d.lens_model = LOWER(COALESCE(json_extract(NEW.exif_json, '$.lensModel'), ''))
+    AND (d.camera_make != '' OR d.camera_model != '' OR d.lens_model != '');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_images_search_delete
+AFTER DELETE ON images
+BEGIN
+  DELETE FROM image_search_exif WHERE image_id = OLD.id;
+END;
 
 RELEASE __foldergram_schema_init;
 `;

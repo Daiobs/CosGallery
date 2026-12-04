@@ -22,6 +22,7 @@ import {
   tableHasColumn,
   tableExists
 } from './schema-compat.js';
+import { applySqliteRuntimePragmas } from './sqlite-pragmas.js';
 import { log } from '../services/log-service.js';
 import { storageService } from '../services/storage-service.js';
 import { createApplicationRecoveryService } from '../services/application-recovery-service.js';
@@ -444,6 +445,11 @@ function repairKnownIncompleteMigrationMarkers(
   const database = new DatabaseSync(databasePath);
 
   try {
+    applySqliteRuntimePragmas(database, {
+      databasePath,
+      mode: 'validation',
+      nodeEnv: appConfig.nodeEnv
+    });
     if (!tableExists(database, 'schema_migrations')) {
       return { versions: [], repaired: false };
     }
@@ -911,29 +917,34 @@ export function validatePostsMigrationCompleteness(
     'SELECT COUNT(*) AS count FROM posts WHERE posts.is_deleted = 0 AND NOT EXISTS (SELECT 1 FROM post_items WHERE post_items.post_id = posts.id AND post_items.position = 1)',
     'post(s) lack a representative position 1 item'
   );
-  assertNoRows(
-    database,
-    `SELECT COUNT(*) AS count FROM (
-       SELECT posts.id
-       FROM posts
-       JOIN post_items ON post_items.post_id = posts.id
-       GROUP BY posts.id
-       HAVING MIN(post_items.position) <> 1 OR MAX(post_items.position) <> COUNT(*)
-     )`,
-    'post(s) have non-contiguous item positions'
-  );
-  assertNoRows(
-    database,
-    `SELECT COUNT(*) AS count FROM (
-       SELECT posts.id
-       FROM posts
-       JOIN post_items ON post_items.post_id = posts.id
-       GROUP BY posts.id, posts.post_type
-       HAVING (posts.post_type = 'single' AND COUNT(*) <> 1)
-          OR (posts.post_type = 'carousel' AND COUNT(*) < 2)
-     )`,
-    'post(s) have an item count inconsistent with post_type'
-  );
+  // Fuse contiguity and post_type count checks into a single scan of posts JOIN post_items.
+  const postMembershipIssues = database
+    .prepare(
+      `SELECT
+         SUM(CASE WHEN min_pos <> 1 OR max_pos <> item_count THEN 1 ELSE 0 END) AS non_contiguous_count,
+         SUM(CASE WHEN (post_type = 'single' AND item_count <> 1)
+                    OR (post_type = 'carousel' AND item_count < 2) THEN 1 ELSE 0 END) AS type_mismatch_count
+       FROM (
+         SELECT
+           posts.id,
+           posts.post_type,
+           MIN(post_items.position) AS min_pos,
+           MAX(post_items.position) AS max_pos,
+           COUNT(*) AS item_count
+         FROM posts
+         JOIN post_items ON post_items.post_id = posts.id
+         GROUP BY posts.id, posts.post_type
+       )`
+    )
+    .get() as { non_contiguous_count: number | null; type_mismatch_count: number | null } | undefined;
+  const nonContiguousCount = Number(postMembershipIssues?.non_contiguous_count ?? 0);
+  if (nonContiguousCount > 0) {
+    throw new Error(`Migration 000005 integrity check failed: ${nonContiguousCount} post(s) have non-contiguous item positions.`);
+  }
+  const typeMismatchCount = Number(postMembershipIssues?.type_mismatch_count ?? 0);
+  if (typeMismatchCount > 0) {
+    throw new Error(`Migration 000005 integrity check failed: ${typeMismatchCount} post(s) have an item count inconsistent with post_type.`);
+  }
   assertNoRows(
     database,
     `SELECT COUNT(*) AS count
@@ -1078,6 +1089,11 @@ export function runStartupMigrations(options: StartupMigrationOptions = {}): Sta
     nodeEnv: appConfig.nodeEnv
   });
   try {
+    applySqliteRuntimePragmas(database, {
+      databasePath,
+      mode: 'validation',
+      nodeEnv: appConfig.nodeEnv
+    });
     const applied = appliedMigrationVersions(database).filter(version => !before.includes(version));
     log.diagnostic('Startup migration phase', { status: 'ok', migrationsApplied: applied, migrationExecuted: applied.length > 0, durationMs: Number((performance.now() - migrationStarted).toFixed(2)) });
 

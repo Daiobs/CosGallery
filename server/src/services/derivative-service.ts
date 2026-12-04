@@ -41,6 +41,7 @@ export const DEFAULT_FFMPEG_VIDEO_TRANSCODE_TIMEOUT_MS = 15 * 60_000;
 const MIN_VIDEO_TRANSCODE_REQUIRED_BYTES = 64 * 1024 * 1024;
 const DIRECT_VIDEO_PLAYBACK_ALLOWED_AUDIO_CODECS = new Set(['aac']);
 const DIRECT_VIDEO_PLAYBACK_ALLOWED_PIXEL_FORMATS = new Set(['yuv420p']);
+const ANIMATED_CAPABLE_IMAGE_EXTENSIONS = new Set(['.gif', '.webp', '.avif']);
 
 function resolvePositiveTimeoutMs(envKey: string, fallbackMs: number, overrideMs?: number): number {
   if (typeof overrideMs === 'number' && Number.isFinite(overrideMs) && overrideMs > 0) {
@@ -307,10 +308,18 @@ function resolveImageDisplayDimensions(
 }
 
 async function readImageMetadata(sourcePath: string): Promise<MediaMetadata> {
-  const [metadata, imageExif] = await Promise.all([
+  const [metadataResult, imageExifResult] = await Promise.allSettled([
     sharp(sourcePath, { animated: false }).metadata(),
     extractImageExif(sourcePath)
   ]);
+  if (metadataResult.status === 'rejected') {
+    throw metadataResult.reason;
+  }
+  if (imageExifResult.status === 'rejected') {
+    throw imageExifResult.reason;
+  }
+  const metadata = metadataResult.value;
+  const imageExif = imageExifResult.value;
   const displayOrientation = normalizeImageOrientation(metadata.orientation) ?? 1;
   const displayDimensions = resolveImageDisplayDimensions(metadata, displayOrientation);
 
@@ -542,7 +551,8 @@ async function writeImageThumbnail(sourcePath: string, thumbnailAbsolutePath: st
 
 export async function writeImagePreview(sourcePath: string, previewAbsolutePath: string): Promise<void> {
   await ensureParentDirectory(previewAbsolutePath);
-  await sharp(sourcePath, { animated: true })
+  const animated = ANIMATED_CAPABLE_IMAGE_EXTENSIONS.has(path.extname(sourcePath).toLowerCase());
+  await sharp(sourcePath, { animated })
     .rotate()
     .resize({
       width: PREVIEW_MAX_WIDTH,
@@ -868,13 +878,22 @@ async function generateImageDerivatives(
   previewAbsolutePath: string,
   force: boolean
 ): Promise<Pick<DerivativeResult, 'generatedThumbnail' | 'generatedPreview'>> {
-  const shouldWriteThumbnail = await writeVersionedDerivative(sourcePath, thumbnailAbsolutePath, 'thumbnail', 'image', force, temporary => writeImageThumbnail(sourcePath, temporary));
+  const [thumbnailResult, previewResult] = await Promise.allSettled([
+    writeVersionedDerivative(sourcePath, thumbnailAbsolutePath, 'thumbnail', 'image', force, temporary => writeImageThumbnail(sourcePath, temporary)),
+    writeVersionedDerivative(sourcePath, previewAbsolutePath, 'preview', 'image', force, temporary => writeImagePreview(sourcePath, temporary))
+  ]);
 
-  const shouldWritePreview = await writeVersionedDerivative(sourcePath, previewAbsolutePath, 'preview', 'image', force, temporary => writeImagePreview(sourcePath, temporary));
+  if (thumbnailResult.status === 'rejected') {
+    throw thumbnailResult.reason;
+  }
+
+  if (previewResult.status === 'rejected') {
+    throw previewResult.reason;
+  }
 
   return {
-    generatedThumbnail: shouldWriteThumbnail,
-    generatedPreview: shouldWritePreview
+    generatedThumbnail: thumbnailResult.value,
+    generatedPreview: previewResult.value
   };
 }
 

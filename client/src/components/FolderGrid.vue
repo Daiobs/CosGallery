@@ -30,7 +30,7 @@
         </div>
         <div
           v-if="'postType' in item && item.postType === 'carousel'"
-          class="absolute top-2 right-2 flex items-center justify-center gap-[0.22rem] rounded-[0.4rem] bg-black/45 px-[0.42rem] py-[0.2rem] text-white pointer-events-none shadow-[0_1px_4px_rgba(0,0,0,0.2)] backdrop-blur-[2px]"
+          class="absolute top-2 right-2 flex items-center justify-center gap-[0.22rem] rounded-[0.4rem] bg-black/55 px-[0.42rem] py-[0.2rem] text-white pointer-events-none shadow-[0_1px_4px_rgba(0,0,0,0.2)]"
           aria-hidden="true"
         >
           <span class="i-fluent-square-multiple-24-filled w-[0.9rem] h-[0.9rem] text-white" />

@@ -26,13 +26,30 @@ function reelSourceIdentity(image: ReelVersionRecord): string {
     .digest('hex')
     .slice(0, 24);
 }
+const MAX_REEL_ORIGINAL_VERSION_CACHE_SIZE = 32_768;
+const reelOriginalVersionCache = new Map<string, string>();
+
 export function getReelOriginalVersion(image: ReelVersionRecord): string {
-  return createHash('sha256')
+  const sourceVer = derivativeSourceVersion(image.file_size, image.mtime_ms);
+  const cacheKey = `${appConfig.galleryRoot}\0${image.id}\0${image.relative_path}\0${image.checksum_or_fingerprint}\0${sourceVer}`;
+  const cached = reelOriginalVersionCache.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const digest = createHash('sha256')
     .update(
-      `${reelSourceIdentity(image)}|${derivativeSourceVersion(image.file_size, image.mtime_ms)}|reel-original-v1`,
+      `${reelSourceIdentity(image)}|${sourceVer}|reel-original-v1`,
     )
     .digest('hex')
     .slice(0, 24);
+  if (reelOriginalVersionCache.size >= MAX_REEL_ORIGINAL_VERSION_CACHE_SIZE) {
+    const oldestKey = reelOriginalVersionCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      reelOriginalVersionCache.delete(oldestKey);
+    }
+  }
+  reelOriginalVersionCache.set(cacheKey, digest);
+  return digest;
 }
 export const REEL_REMUX_DIRECTORY_NAME = '.reel-remux';
 

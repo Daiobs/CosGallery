@@ -10,7 +10,7 @@ const EXIF_METADATA_PARSE_OPTIONS = {
     pick: [...EXIF_DATE_TAGS, 'LensModel', 'FNumber', 'ExposureTime', 'ISO', 'FocalLength', 'FocalLengthIn35mmFormat']
   },
   gps: {
-    pick: ['GPSAltitude']
+    pick: ['GPSAltitude', 'GPSLatitude', 'GPSLatitudeRef', 'GPSLongitude', 'GPSLongitudeRef']
   }
 };
 
@@ -30,9 +30,6 @@ interface ExifMetadataPayload extends ExifDatePayload {
   FocalLength?: unknown;
   FocalLengthIn35mmFormat?: unknown;
   GPSAltitude?: unknown;
-}
-
-interface GpsPayload {
   latitude?: unknown;
   longitude?: unknown;
 }
@@ -232,22 +229,12 @@ export async function extractTakenAt(sourcePath: string): Promise<number | null>
 }
 
 export async function extractImageExif(sourcePath: string): Promise<ExtractedImageExif> {
-  const [metadata, gps] = await Promise.all([
-    (async () => {
-      try {
-        return (await exifr.parse(sourcePath, EXIF_METADATA_PARSE_OPTIONS)) as ExifMetadataPayload | null;
-      } catch {
-        return null;
-      }
-    })(),
-    (async () => {
-      try {
-        return (await exifr.gps(sourcePath)) as GpsPayload | null;
-      } catch {
-        return null;
-      }
-    })()
-  ]);
+  let metadata: ExifMetadataPayload | null;
+  try {
+    metadata = (await exifr.parse(sourcePath, EXIF_METADATA_PARSE_OPTIONS)) as ExifMetadataPayload | null;
+  } catch {
+    metadata = null;
+  }
 
   return {
     takenAt: extractTakenAtFromPayload(metadata),
@@ -260,8 +247,8 @@ export async function extractImageExif(sourcePath: string): Promise<ExtractedIma
       iso: metadata?.ISO,
       focalLengthMm: metadata?.FocalLength,
       focalLength35mmMm: metadata?.FocalLengthIn35mmFormat,
-      latitude: gps?.latitude,
-      longitude: gps?.longitude,
+      latitude: metadata?.latitude,
+      longitude: metadata?.longitude,
       altitudeMeters: metadata?.GPSAltitude
     })
   };

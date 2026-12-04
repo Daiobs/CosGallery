@@ -51,9 +51,19 @@ export interface DerivativeGenerationExpectation {
   validate: () => void;
 }
 
+const MAX_DERIVATIVE_VERSION_CACHE_SIZE = 32_768;
+const derivativeVersionCache = new Map<string, string>();
+
 // Bump the recipe when orientation/animation/encoder behavior changes. Display
 // titles, source links and sort decisions deliberately do not participate.
 export function derivativeVersion(sourceVersion: string, kind: DerivativeKind, mediaType = 'image'): string {
+  const encoderKey = kind === 'preview' && mediaType === 'video' ? appConfig.ffmpegVideoEncoder : '';
+  const cacheKey = `${sourceVersion}\0${kind}\0${mediaType}\0${encoderKey}`;
+  const cached = derivativeVersionCache.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+
   const recipe = kind === 'thumbnail'
     ? `thumb-v${DERIVATIVE_RECIPE_VERSION}:${THUMBNAIL_SIZE}:${THUMBNAIL_QUALITY}:${WEBP_EFFORT}`
     : mediaType.startsWith('video-remux:')
@@ -61,7 +71,15 @@ export function derivativeVersion(sourceVersion: string, kind: DerivativeKind, m
     : mediaType === 'video'
       ? `video-v${DERIVATIVE_RECIPE_VERSION}:${VIDEO_PREVIEW_MAX_LONG_EDGE}:${VIDEO_PREVIEW_MAX_SHORT_EDGE}:${appConfig.ffmpegVideoEncoder}:${VIDEO_PREVIEW_QUALITY}:aac${VIDEO_AUDIO_BITRATE}`
       : `preview-v${DERIVATIVE_RECIPE_VERSION}:${PREVIEW_MAX_WIDTH}:${PREVIEW_QUALITY}:${WEBP_EFFORT}:animated`;
-  return createHash('sha256').update(`${sourceVersion}|${mediaType}|${recipe}`).digest('hex').slice(0, 24);
+  const digest = createHash('sha256').update(`${sourceVersion}|${mediaType}|${recipe}`).digest('hex').slice(0, 24);
+  if (derivativeVersionCache.size >= MAX_DERIVATIVE_VERSION_CACHE_SIZE) {
+    const oldestKey = derivativeVersionCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      derivativeVersionCache.delete(oldestKey);
+    }
+  }
+  derivativeVersionCache.set(cacheKey, digest);
+  return digest;
 }
 
 export function derivativeSourceVersion(size: number, mtimeMs: number): string {

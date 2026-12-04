@@ -8,7 +8,7 @@ import { resolveOriginalPath } from '../utils/media-paths.js';
 import { getReelOriginalVersion, getReelRemuxLocation, getReelSourceSnapshot, ReelPlaybackError, resolveReelPlayback, type VideoPlaybackIdentity } from '../services/reel-playback-service.js';
 import { writeReelRemux } from '../services/reel-video-format.js';
 import { withDerivativeOutputRead } from '../services/derivative-output-lock.js';
-import { mediaGenerationLimit } from '../services/media-generation-queue.js';
+import { videoGenerationLimit } from '../services/media-generation-queue.js';
 import { maintenanceOperationLock } from '../services/maintenance-operation-lock.js';
 import { scannerService } from '../services/scanner-service.js';
 import { isStoragePersistentWritable } from '../db/database-open-guard.js';
@@ -84,7 +84,7 @@ export async function serveReelMedia(request: express.Request, response: express
     if (!isStoragePersistentWritable(storageService)) throw new ReelPlaybackError(503, 'DATABASE_UNAVAILABLE', 'Persistent database is unavailable; media generation is blocked.');
     let pending = remuxes.get(remux.output);
     if (!pending) {
-      const work = mediaGenerationLimit(() => maintenanceOperationLock.runGeneration(async () => {
+      const work = videoGenerationLimit(() => maintenanceOperationLock.runGeneration(async () => {
         validate();
         const stat = await fs.stat(source);
         validate();

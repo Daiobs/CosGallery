@@ -1,10 +1,15 @@
+import { toRaw } from 'vue';
 import type { ImageDetail, PostMediaItem } from '../types/api';
 import type { LocationQuery } from 'vue-router';
 import { useFoldersStore } from '../stores/folders';
 import { parseCreatorGalleryLabel } from './creator-gallery-labels';
 
+const orderedMediaCache = new WeakMap<readonly PostMediaItem[], PostMediaItem[]>();
+const mediaIndexByIdCache = new WeakMap<readonly PostMediaItem[], Map<number, number>>();
+const mediaSignatureCache = new WeakMap<readonly PostMediaItem[], string>();
+
 export function folderReadingRoute(slug: string, creatorId?: number | null) {
-  const canonicalId = creatorId ?? useFoldersStore().items.find(folder => folder.slug === slug)?.canonicalCreatorId;
+  const canonicalId = creatorId ?? useFoldersStore().folderBySlug.get(slug)?.canonicalCreatorId;
   return canonicalId ? canonicalCreatorRoute(canonicalId) : { name: 'folder', params: { slug } };
 }
 
@@ -45,13 +50,62 @@ export function parsePositiveId(value: unknown): number | null {
 }
 
 export function orderedMediaItems(items: readonly PostMediaItem[] | undefined): PostMediaItem[] {
-  return [...(items ?? [])].sort((left, right) => left.position - right.position);
+  if (!items || items.length === 0) return [];
+  const raw = toRaw(items);
+  const cached = orderedMediaCache.get(raw);
+  if (cached && cached.length === raw.length) {
+    return cached;
+  }
+  let alreadySorted = true;
+  for (let i = 1; i < raw.length; i += 1) {
+    if (raw[i - 1]!.position > raw[i]!.position) {
+      alreadySorted = false;
+      break;
+    }
+  }
+  const ordered = alreadySorted ? [...raw] : [...raw].sort((left, right) => left.position - right.position);
+  orderedMediaCache.set(raw, ordered);
+  return ordered;
+}
+
+export function getMediaIndexById(items: readonly PostMediaItem[]): Map<number, number> {
+  const raw = toRaw(items);
+  const cached = mediaIndexByIdCache.get(raw);
+  if (cached && cached.size === raw.length) {
+    return cached;
+  }
+  const map = new Map<number, number>();
+  for (let i = 0; i < raw.length; i += 1) {
+    const imageId = raw[i]!.imageId;
+    if (!map.has(imageId)) {
+      map.set(imageId, i);
+    }
+  }
+  mediaIndexByIdCache.set(raw, map);
+  return map;
+}
+
+export function getMediaItemsSignature(items: readonly PostMediaItem[]): string {
+  if (items.length === 0) return '';
+  const raw = toRaw(items);
+  const cached = mediaSignatureCache.get(raw);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const parts = new Array<string>(raw.length);
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i]!;
+    parts[i] = `${item.position}:${item.imageId}`;
+  }
+  const signature = parts.join(',');
+  mediaSignatureCache.set(raw, signature);
+  return signature;
 }
 
 export function resolveMediaSelection(items: readonly PostMediaItem[], query: unknown) {
   if (query === undefined) return { index: 0, invalid: false };
   const imageId = parsePositiveId(query);
-  const index = imageId === null ? -1 : items.findIndex((item) => item.imageId === imageId);
+  const index = imageId === null ? -1 : (getMediaIndexById(items).get(imageId) ?? -1);
   return { index: Math.max(index, 0), invalid: index < 0 };
 }
 

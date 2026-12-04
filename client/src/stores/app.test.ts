@@ -1,6 +1,7 @@
 import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import * as locales from '../locales';
 import { DEFAULT_LOCALE, i18n } from '../locales';
 import { ACCENT_COLORS, type AppStatus, type ScanRunSummary } from '../types/api';
 import { scanResultIdentityKey, useAppStore } from './app';
@@ -445,6 +446,28 @@ describe('useAppStore locale preferences', () => {
     expect(i18n.global.locale.value).toBe('es');
     expect(document.documentElement.lang).toBe('es');
     expect(window.localStorage.getItem('foldergram-locale')).toBe('es');
+  });
+
+  it('swallows dynamic locale chunk load rejections in setLocale without unhandled rejection', async () => {
+    const isLoadedSpy = vi.spyOn(locales, 'isLocaleLoaded').mockReturnValue(false);
+    const loadSpy = vi.spyOn(locales, 'loadLocaleMessages').mockRejectedValueOnce(new Error('network offline'));
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const store = useAppStore();
+      store.setLocale('es', { persist: false });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(loadSpy).toHaveBeenCalledWith('es');
+      expect(store.locale).toBe('es');
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      isLoadedSpy.mockRestore();
+      loadSpy.mockRestore();
+    }
   });
 
   describe('scan issue acknowledgements', () => {

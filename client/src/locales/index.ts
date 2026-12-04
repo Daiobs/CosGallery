@@ -1,18 +1,17 @@
 import { createI18n } from 'vue-i18n';
 
-import en from './en.json';
-import es from './es.json';
 import zh from './zh.json';
 
 export const SUPPORTED_LOCALES = ['en', 'es', 'zh'] as const;
 export type SupportedLocale = (typeof SUPPORTED_LOCALES)[number];
 export const DEFAULT_LOCALE: SupportedLocale = 'zh';
+export type LocaleMessages = typeof zh;
 
-const messages: Record<SupportedLocale, typeof en> = {
-  en,
-  es,
+const localeMessagesRegistry: Partial<Record<SupportedLocale, LocaleMessages>> = {
   zh
 };
+const loadedLocales = new Set<SupportedLocale>([DEFAULT_LOCALE]);
+const pendingLocaleLoads = new Map<SupportedLocale, Promise<void>>();
 
 export function resolveSupportedLocale(locale: string | null | undefined): SupportedLocale | null {
   if (!locale) {
@@ -58,8 +57,39 @@ export function createFoldergramI18n(locale: SupportedLocale = DEFAULT_LOCALE) {
     legacy: false,
     locale,
     fallbackLocale: DEFAULT_LOCALE,
-    messages
+    messages: { ...localeMessagesRegistry } as Record<string, LocaleMessages>
   });
 }
 
 export const i18n = createFoldergramI18n();
+
+export function isLocaleLoaded(locale: SupportedLocale): boolean {
+  return loadedLocales.has(locale);
+}
+
+export function registerLocaleMessages(locale: SupportedLocale, localeMessages: LocaleMessages) {
+  localeMessagesRegistry[locale] = localeMessages;
+  i18n.global.setLocaleMessage(locale, localeMessages);
+  loadedLocales.add(locale);
+}
+
+export async function loadLocaleMessages(locale: SupportedLocale): Promise<void> {
+  if (loadedLocales.has(locale)) {
+    return;
+  }
+  let pending = pendingLocaleLoads.get(locale);
+  if (!pending) {
+    const loader = locale === 'en'
+      ? () => import('./en.json')
+      : () => import('./es.json');
+    pending = loader()
+      .then((module) => {
+        registerLocaleMessages(locale, module.default as LocaleMessages);
+      })
+      .finally(() => {
+        pendingLocaleLoads.delete(locale);
+      });
+    pendingLocaleLoads.set(locale, pending);
+  }
+  await pending;
+}

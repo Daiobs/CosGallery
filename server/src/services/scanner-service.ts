@@ -961,9 +961,7 @@ class ScannerService {
     const galleryRootChanged = normalizedStoredGalleryRoot !== null
       ? !areGalleryRootsEquivalent(normalizedStoredGalleryRoot, currentGalleryRoot)
       : true;
-    const hasIndexedFolders = folderRepository.getAll().length > 0;
-    const pendingDerivativeMigrationRows = imageRepository.countPendingDerivativeMigrationRows();
-    const requiresDerivativeMigration = pendingDerivativeMigrationRows > 0;
+    const hasIndexedFolders = folderRepository.hasAny();
 
     if (galleryRootChanged && normalizedStoredGalleryRoot && hasIndexedFolders) {
       const relocationValidation = libraryRelocationService.validateCurrentGalleryRoot();
@@ -1014,6 +1012,9 @@ class ScannerService {
       });
       return 'scan';
     }
+
+    const pendingDerivativeMigrationRows = imageRepository.countPendingDerivativeMigrationRows();
+    const requiresDerivativeMigration = pendingDerivativeMigrationRows > 0;
 
     if (requiresDerivativeMigration) {
       log.info(
@@ -1987,14 +1988,29 @@ class ScannerService {
     const activeRelativePaths: string[] = [];
     const discoveredFiles: IndexedFileCandidate[] = [];
     let folderHadErrors = false;
+    const isWin32 = process.platform === 'win32';
+    const activeMediaTrashPaths = new Set<string>(
+      (
+        databaseManager.connection
+          .prepare('SELECT i.relative_path FROM media_trash_entries m JOIN images i ON i.id = m.image_id WHERE m.active = 1')
+          .all() as Array<{ relative_path: string }>
+      ).map((row) => {
+        const normalized = normalizePath(row.relative_path);
+        return isWin32 ? normalized.toLowerCase() : normalized;
+      })
+    );
 
     const statFile = async (file: IndexedFileReference) => {
       const normalizedRelativePath = normalizePath(file.relativePath);
       activeRelativePaths.push(normalizedRelativePath);
       // A user-recycled media original remains on disk but must not be indexed
       // back into the Post, including when it was the final visible member.
-      if (databaseManager.connection.prepare(`SELECT 1 FROM media_trash_entries m JOIN images i ON i.id=m.image_id
-        WHERE m.active=1 AND ${process.platform==='win32'?'lower(i.relative_path)=lower(?)':'i.relative_path=?'}`).get(normalizedRelativePath)) return;
+      if (
+        activeMediaTrashPaths.size > 0 &&
+        activeMediaTrashPaths.has(isWin32 ? normalizedRelativePath.toLowerCase() : normalizedRelativePath)
+      ) {
+        return;
+      }
       if (this.isManagedGalleryPath(normalizedRelativePath)) return;
 
       try {
@@ -2371,8 +2387,10 @@ class ScannerService {
       });
       if (result.folderHadErrors) creatorHadErrors = true;
 
-      const indexedImages = statResult.discoveredFiles
-        .map((file) => imageRepository.getByRelativePath(normalizePath(file.relativePath)))
+      const discoveredRelativePaths = statResult.discoveredFiles.map((file) => normalizePath(file.relativePath));
+      const indexedByRelativePath = imageRepository.getByRelativePaths(discoveredRelativePaths);
+      const indexedImages = discoveredRelativePaths
+        .map((relativePath) => indexedByRelativePath.get(relativePath))
         .filter((image): image is ImageRecord => Boolean(image))
         .sort((a, b) => compareNaturalFilename(a.relative_path, b.relative_path));
 
@@ -2381,7 +2399,7 @@ class ScannerService {
           const error = new Error(
             `LEGACY_POST_SPLIT_UNMAPPED_ITEM: ${workRelativePath} indexed ${indexedImages.length} of ${statResult.discoveredFiles.length} discovered media files`
           );
-          const missing = statResult.discoveredFiles.filter(file => !imageRepository.getByRelativePath(normalizePath(file.relativePath)));
+          const missing = statResult.discoveredFiles.filter(file => !indexedByRelativePath.has(normalizePath(file.relativePath)));
           if (workFolderName !== undefined && result.folder && missing.length > 0
             && errors.hasOnlyContentFailures && missing.every(file => errors.isKnownContentFailure(file.relativePath))) {
             throw new MediaContentReviewStop(error);
@@ -2729,10 +2747,11 @@ class ScannerService {
         folderHadErrors: statResult.folderHadErrors
       });
 
+      const discoveredCarouselPaths = statResult.discoveredFiles.map((fileCandidate) => normalizePath(fileCandidate.relativePath));
+      const carouselByRelativePath = imageRepository.getByRelativePaths(discoveredCarouselPaths);
       const indexedImageRecords: ImageRecord[] = [];
-      for (const fileCandidate of statResult.discoveredFiles) {
-        const normalizedRelPath = normalizePath(fileCandidate.relativePath);
-        const imgRecord = imageRepository.getByRelativePath(normalizedRelPath);
+      for (const normalizedRelPath of discoveredCarouselPaths) {
+        const imgRecord = carouselByRelativePath.get(normalizedRelPath);
         if (imgRecord) indexedImageRecords.push(imgRecord);
       }
       indexedImageRecords.sort((a, b) => compareNaturalFilename(a.filename, b.filename));
@@ -2785,8 +2804,9 @@ class ScannerService {
     const membershipChanged =
       indexedItems.length !== files.length ||
       indexedItems.some((image) => !currentPaths.has(image.relative_path));
+    const existingByPathMap = imageRepository.getByRelativePaths(files.map((file) => file.relativePath));
     const mediaChanged = files.some((file) => {
-      const existingByPath = imageRepository.getByRelativePath(file.relativePath);
+      const existingByPath = existingByPathMap.get(file.relativePath);
       return (
         existingByPath?.checksum_or_fingerprint !==
         createFingerprint(file.relativePath, file.stats.size, file.stats.mtimeMs)
@@ -3010,20 +3030,18 @@ class ScannerService {
       }))
     );
     const storedFolderState = folderScanStates.get(normalizedFolderPath);
-    const hasCompleteTakenAtMetadata = imageRepository.countMissingTimestampMetadataByFolder(folder.id) === 0;
-    const hasCompletePlaybackStrategyMetadata = imageRepository.countMissingPlaybackStrategyByFolder(folder.id) === 0;
     const needsAvifMetadataRepair = context.avifMetadataRepairPending && discoveredFiles.some(
       (file) => path.extname(file.relativePath).toLowerCase() === '.avif'
     );
+    const shortcutSnapshot = discoveredFiles.length > 0 && !folderHadErrors && !needsAvifMetadataRepair
+      ? imageRepository.getFolderShortcutSnapshot(folder.id)
+      : null;
     const hasMatchingIndexedFiles =
-      discoveredFiles.length > 0 &&
-      hasCompleteTakenAtMetadata &&
-      hasCompletePlaybackStrategyMetadata &&
-      imageRepository.countByFolder(folder.id) === discoveredFiles.length &&
-      discoveredFiles.every((file) => {
-        const existingImage = imageRepository.getByRelativePath(file.relativePath);
-        return existingImage?.folder_id === folder.id && existingImage.is_deleted === 0;
-      });
+      shortcutSnapshot !== null &&
+      !shortcutSnapshot.hasMissingTimestampMetadata &&
+      !shortcutSnapshot.hasMissingPlaybackStrategy &&
+      shortcutSnapshot.activeRelativePaths.size === discoveredFiles.length &&
+      discoveredFiles.every((file) => shortcutSnapshot.activeRelativePaths.has(file.relativePath));
 
     if (
       !folderHadErrors &&
@@ -3106,10 +3124,17 @@ class ScannerService {
       const isLastChunk = chunkIndex === totalChunks - 1;
 
       // Phase 1 (async, read-only): metadata/EXIF/move-candidate/geodata lookup without holding any SQLite transaction.
+      const chunkExistingByPath = imageRepository.getByRelativePaths(chunkFiles.map((file) => file.relativePath));
       const preparedSlots: Array<PreparedImageWrite | null> = new Array(chunkFiles.length).fill(null);
       const prepareFileAt = async (slotIndex: number, file: IndexedFileCandidate) => {
         try {
-          preparedSlots[slotIndex] = await this.prepareImageFile(folder, file, options, context);
+          preparedSlots[slotIndex] = await this.prepareImageFile(
+            folder,
+            file,
+            options,
+            context,
+            chunkExistingByPath
+          );
         } catch (error) {
           if (error instanceof ScanCancelledError) {
             throw error;
@@ -5726,12 +5751,15 @@ class ScannerService {
       avifMetadataRepairPending: false,
       moveReconciliationEnabled: false,
       claimedMoveImageIds: new Set<number>()
-    }
+    },
+    prefetchedExistingByPath?: Map<string, ImageRecord>
   ): Promise<PreparedImageWrite> {
     const fingerprint = createFingerprint(file.relativePath, file.stats.size, file.stats.mtimeMs);
     const extension = path.extname(file.absolutePath).toLowerCase();
     const mediaType = getMediaTypeFromExtension(extension);
-    const existingByPath = imageRepository.getByRelativePath(file.relativePath);
+    const existingByPath = prefetchedExistingByPath
+      ? prefetchedExistingByPath.get(file.relativePath)
+      : imageRepository.getByRelativePath(file.relativePath);
     const moveCandidate = existingByPath ? undefined : await this.findMoveCandidate(file, extension, context);
     const rebuildDerivativeReuseCandidate = existingByPath || moveCandidate
       ? undefined

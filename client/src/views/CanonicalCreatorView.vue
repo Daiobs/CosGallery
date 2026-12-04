@@ -99,7 +99,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
+import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { RouterLink, useRoute, useRouter, onBeforeRouteLeave } from 'vue-router';
 import { fetchCanonicalCreatorWorks } from '../api/gallery';
@@ -205,7 +205,7 @@ async function loadMore() {
     if (token !== loadToken || requestGeneration !== reading.generation) return;
     creator.value = payload.creator;
     const known = new Set(items.value.map(item => item.id));
-    items.value.push(...payload.items.filter(item => !known.has(item.id)));
+    items.value.push(...payload.items.filter(item => !known.has(item.id)).map(item => markRaw(item)));
     total.value = payload.total;
     hasMore.value = payload.hasMore;
     nextPage.value = page + 1;

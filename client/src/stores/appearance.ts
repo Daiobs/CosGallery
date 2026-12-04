@@ -64,9 +64,14 @@ export const useAppearanceStore = defineStore('appearance', {
     },
 
     apply(value: AppearanceSettings) {
+      const nextTheme = normalizeInstanceTheme(value.theme);
+      const nextAccent = normalizeAccent(value.accent);
+      if (this.ready && this.theme === nextTheme && this.accent === nextAccent) {
+        return;
+      }
       this.revision += 1;
-      this.theme = normalizeInstanceTheme(value.theme);
-      this.accent = normalizeAccent(value.accent);
+      this.theme = nextTheme;
+      this.accent = nextAccent;
       this.ready = true;
       this.render();
     },

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { appConfig } from '../config/env.js';
 import { imageRepository } from '../db/repositories.js';
 import { databaseManager } from '../db/database.js';
-import type { ImageRecord } from '../types/models.js';
+import type { ImageRecord, MediaType } from '../types/models.js';
 import { log } from '../services/log-service.js';
 import { generatePreviewDerivative, generateThumbnailDerivative } from '../services/derivative-service.js';
 import { scannerService } from '../services/scanner-service.js';
@@ -16,7 +16,7 @@ import { resolveOriginalPath } from '../utils/media-paths.js';
 import { applyDerivativeErrorHeaders, applyNoStoreMediaHeaders, applyProtectedMediaHeaders } from '../utils/media-response.js';
 import { normalizePath, safeJoin } from '../utils/path-utils.js';
 import { sendUnexpectedError } from '../middleware/http-errors.js';
-import { mediaGenerationLimit } from '../services/media-generation-queue.js';
+import { imageGenerationLimit, videoGenerationLimit } from '../services/media-generation-queue.js';
 import { isStoragePersistentWritable } from '../db/database-open-guard.js';
 import { storageService } from '../services/storage-service.js';
 
@@ -47,12 +47,14 @@ function findCurrentImageRecord(requestedPath: string, kind: DerivativeKind, exp
   // Legacy Post trash retains its preview contract. Whole-Work removals have an
   // administrative recycle-bin entry and must also close ordinary cached URLs.
   if (!record || record.is_deleted || (expectedId !== undefined && record.id !== expectedId)) return null;
-  const removed = databaseManager.connection.prepare(`SELECT 1 FROM post_items pi
-    JOIN posts p ON p.id=pi.post_id WHERE pi.image_id=? AND (
-      EXISTS (SELECT 1 FROM archive_catalog_local_works l JOIN work_removals r ON r.work_id=l.work_id WHERE l.post_id=p.id)
-      OR EXISTS (SELECT 1 FROM work_removal_paths held JOIN work_removals r ON r.work_id=held.work_id
-        WHERE held.relative_path=p.source_path)) LIMIT 1`).get(record.id);
-  if (removed) return null;
+  if (imageRepository.hasAnyWorkRemovals()) {
+    const removed = databaseManager.connection.prepare(`SELECT 1 FROM post_items pi
+      JOIN posts p ON p.id=pi.post_id WHERE pi.image_id=? AND (
+        EXISTS (SELECT 1 FROM archive_catalog_local_works l JOIN work_removals r ON r.work_id=l.work_id WHERE l.post_id=p.id)
+        OR EXISTS (SELECT 1 FROM work_removal_paths held JOIN work_removals r ON r.work_id=held.work_id
+          WHERE held.relative_path=p.source_path)) LIMIT 1`).get(record.id);
+    if (removed) return null;
+  }
   return record;
 }
 
@@ -61,10 +63,11 @@ function sendError(response: express.Response, status: number, message: string, 
   response.status(status).json({ message, ...(code ? { code } : {}) });
 }
 
-function queueLazyGeneration(output: string, requestedPath: string, kind: DerivativeKind, expectedId: number, expectedVersion: string, validateScope?:()=>void): Promise<void> {
+function queueLazyGeneration(output: string, requestedPath: string, kind: DerivativeKind, mediaType: MediaType, expectedId: number, expectedVersion: string, validateScope?:()=>void): Promise<void> {
   const pending = inflightGenerations.get(output);
   if (pending) return pending;
-  const work = mediaGenerationLimit(() => maintenanceOperationLock.runGeneration(async () => {
+  const queueLimit = mediaType === 'video' ? videoGenerationLimit : imageGenerationLimit;
+  const work = queueLimit(() => maintenanceOperationLock.runGeneration(async () => {
     const record = findCurrentImageRecord(requestedPath, kind, expectedId);
     if (!record) throw new DerivativeRecordNotFoundError();
     const validate = () => {
@@ -156,7 +159,7 @@ async function serveKnownDerivative(
     if (!isStoragePersistentWritable(storageService)) {
       sendError(response, 503, 'Persistent database is unavailable; derivative generation is blocked.', 'DATABASE_UNAVAILABLE'); return;
     }
-    await queueLazyGeneration(output, requestedPath, kind, initial.id, version,validateScope);
+    await queueLazyGeneration(output, requestedPath, kind, initial.media_type, initial.id, version, validateScope);
     const current = findCurrentImageRecord(requestedPath, kind, initial.id);
     if (!current) throw new DerivativeRecordNotFoundError();
     if (!await tryServeCurrent()) throw new DerivativeVersionChangedError();

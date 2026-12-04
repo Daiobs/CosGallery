@@ -5,35 +5,29 @@
     :data-media-id="item.imageId"
     :data-position="item.position"
   >
-    <RouterLink
-      :to="workMediaRoute(postId, item.imageId, creatorId ?? undefined, creatorId ? backgroundPath : undefined)"
-      custom
-      v-slot="{ href, navigate }"
-    >
-      <a :href="href" class="work-media-card__link" :aria-label="accessibleName" @click="openMedia($event, navigate)">
-        <span class="work-media-card__placeholder" aria-hidden="true">
-          <span :class="item.mediaType === 'video' ? 'i-fluent-video-24-regular' : 'i-fluent-image-24-regular'" class="h-8 w-8" />
-          <span>{{ item.mediaType === 'video' ? t('workGallery.videoPosterMissing') : t('workGallery.thumbnailUnavailable') }}</span>
-        </span>
-        <img
-          v-if="source && !failed"
-          :key="retryCount"
-          :src="source"
-          :alt="item.filename"
-          :width="item.width || undefined"
-          :height="item.height || undefined"
-          loading="lazy"
-          decoding="async"
-          class="work-media-card__image"
-          @error="onImageError"
-        />
-        <span class="work-media-card__number" aria-hidden="true">{{ ordinal }}</span>
-        <span v-if="item.mediaType === 'video'" class="work-media-card__video" aria-hidden="true">
-          <span class="i-fluent-play-circle-24-filled h-9 w-9" />
-          <span class="work-media-card__duration">{{ duration }}</span>
-        </span>
-      </a>
-    </RouterLink>
+    <a :href="href" class="work-media-card__link" :aria-label="accessibleName" @click="openMedia">
+      <span v-if="!source || failed" class="work-media-card__placeholder" aria-hidden="true">
+        <span :class="item.mediaType === 'video' ? 'i-fluent-video-24-regular' : 'i-fluent-image-24-regular'" class="h-8 w-8" />
+        <span>{{ item.mediaType === 'video' ? t('workGallery.videoPosterMissing') : t('workGallery.thumbnailUnavailable') }}</span>
+      </span>
+      <img
+        v-if="source && !failed"
+        :key="retryCount"
+        :src="source"
+        :alt="item.filename"
+        :width="item.width || undefined"
+        :height="item.height || undefined"
+        loading="lazy"
+        decoding="async"
+        class="work-media-card__image"
+        @error="onImageError"
+      />
+      <span class="work-media-card__number" aria-hidden="true">{{ ordinal }}</span>
+      <span v-if="item.mediaType === 'video'" class="work-media-card__video" aria-hidden="true">
+        <span class="i-fluent-play-circle-24-filled h-9 w-9" />
+        <span class="work-media-card__duration">{{ duration }}</span>
+      </span>
+    </a>
     <p v-if="sourceIssue" class="m-0 p-2 text-xs text-muted" role="status">{{ sourceIssue === 'SOURCE_INDEX_OUTDATED' ? '源文件变化，等待管理员更新索引' : '媒体地址已过期，请重新打开图集' }}</p>
     <button v-else-if="failed" type="button" class="work-media-card__retry" :aria-label="t('workGallery.retryThumbnail', { index: ordinal })" @click="retryThumbnail">
       {{ t('workGallery.retry') }}
@@ -44,7 +38,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { RouterLink } from 'vue-router';
+import { useRouter } from 'vue-router';
 
 import { useAppStore } from '../stores/app';
 import type { PostMediaItem } from '../types/api';
@@ -61,6 +55,7 @@ const props = defineProps<{
   justified?: boolean;
 }>();
 const { t } = useI18n();
+const router = useRouter();
 const appStore = useAppStore();
 const source = ref<string | null>(props.item.thumbnailUrl || null);
 const failed = ref(!source.value);
@@ -68,6 +63,10 @@ const triedPreview = ref(false);
 const retryCount = ref(0);
 const sourceIssue = ref<MediaLoadCode | null>(null);
 let errorGeneration = 0;
+const routeTarget = computed(() =>
+  workMediaRoute(props.postId, props.item.imageId, props.creatorId ?? undefined, props.creatorId ? props.backgroundPath : undefined)
+);
+const href = computed(() => router.resolve(routeTarget.value).href);
 const duration = computed(() => formatMediaDuration(props.item.durationMs) || t('workGallery.unknownDuration'));
 const accessibleName = computed(() => t('workGallery.openMedia', {
   index: props.ordinal,
@@ -102,11 +101,11 @@ function retryThumbnail() {
   retryCount.value += 1;
 }
 
-function openMedia(event: MouseEvent, navigate: () => void) {
+function openMedia(event: MouseEvent) {
   if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   event.preventDefault();
   if (!props.creatorId) appStore.setImageModalBackground(props.backgroundPath);
-  navigate();
+  void router.push(routeTarget.value);
 }
 
 watch(() => [props.item.imageId, props.item.thumbnailUrl] as const, retryThumbnail);

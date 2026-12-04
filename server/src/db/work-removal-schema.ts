@@ -34,6 +34,9 @@ CREATE TABLE IF NOT EXISTS media_fulfillment_adjustments (
  reason TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_media_fulfillment_adjustments_latest ON media_fulfillment_adjustments(fulfillment_id,id DESC);
+CREATE INDEX IF NOT EXISTS idx_work_removal_paths_relative_path ON work_removal_paths(relative_path);
+CREATE INDEX IF NOT EXISTS idx_media_trash_entries_active_post ON media_trash_entries(active,post_id,image_id);
+CREATE INDEX IF NOT EXISTS idx_media_trash_entries_active_image ON media_trash_entries(active,image_id);
 CREATE TRIGGER IF NOT EXISTS work_removal_dirty_insert AFTER INSERT ON work_removals BEGIN
  INSERT INTO resource_catalog_state(creator_id,generation)
  SELECT creator_id,1 FROM archive_catalog_works WHERE id=NEW.work_id

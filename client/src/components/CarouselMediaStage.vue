@@ -15,38 +15,39 @@
     @lostpointercapture="cancelPointer"
     @click.capture="handleClick"
   >
-    <template v-for="(item, index) in items" :key="item.imageId">
-      <VideoMediaPlayer
-        v-if="item.mediaType === 'video' && index === activeIndex"
-        class="h-full w-full object-contain bg-black"
-        :src="item.previewUrl"
-        :hls-url="item.hlsUrl"
-        :media-id="nativeVideoPlayback ? item.imageId : undefined"
-        :duration-ms="item.durationMs ?? undefined"
-        :original-url="item.originalUrl"
-        :playback-strategy="item.playbackStrategy"
-        :width="item.width"
-        :height="item.height"
-        :poster="item.thumbnailUrl"
-        :alt="item.filename"
-        :muted="appStore.videoMuted"
-        :autoplay="autoplay"
-        variant="viewer"
-        @mute-change="appStore.setVideoMuted"
-      />
-      <ResilientImage
-        v-else-if="index === activeIndex"
-        class="h-full w-full object-contain"
-        :src="item.isAnimated ? item.previewUrl : (preferPreview ? item.previewUrl : item.thumbnailUrl)"
-        :fallback-src="item.originalUrl"
-        :alt="item.filename"
-        :width="item.width"
-        :height="item.height"
-        :loading="loading"
-        :retry-while="retryWhile"
-        draggable="false"
-      />
-    </template>
+    <VideoMediaPlayer
+      v-if="activeItem && activeItem.mediaType === 'video'"
+      :key="activeItem.imageId"
+      class="h-full w-full object-contain bg-black"
+      :src="activeItem.previewUrl"
+      :hls-url="activeItem.hlsUrl"
+      :media-id="nativeVideoPlayback ? activeItem.imageId : undefined"
+      :duration-ms="activeItem.durationMs ?? undefined"
+      :original-url="activeItem.originalUrl"
+      :playback-strategy="activeItem.playbackStrategy"
+      :width="activeItem.width"
+      :height="activeItem.height"
+      :poster="activeItem.thumbnailUrl"
+      :alt="activeItem.filename"
+      :muted="appStore.videoMuted"
+      :autoplay="autoplay"
+      variant="viewer"
+      @mute-change="appStore.setVideoMuted"
+    />
+    <ResilientImage
+      v-else-if="activeItem"
+      :key="activeItem.imageId"
+      class="h-full w-full object-contain"
+      :src="activeItem.isAnimated ? activeItem.previewUrl : (preferPreview ? activeItem.previewUrl : activeItem.thumbnailUrl)"
+      :fallback-src="activeItem.originalUrl"
+      :alt="activeItem.filename"
+      :width="activeItem.width"
+      :height="activeItem.height"
+      :loading="loading"
+      fetchpriority="high"
+      :retry-while="retryWhile"
+      draggable="false"
+    />
 
     <button
       v-if="activeIndex > 0"
@@ -109,6 +110,7 @@ import { useI18n } from 'vue-i18n';
 
 import type { PostMediaItem } from '../types/api';
 import { useAppStore } from '../stores/app';
+import { getMediaItemsSignature } from '../utils/work-gallery';
 import ResilientImage from './ResilientImage.vue';
 import VideoMediaPlayer from './VideoMediaPlayer.vue';
 
@@ -159,10 +161,14 @@ let pointerTarget: HTMLElement | null = null;
 
 const effectiveCount = computed(() => Math.max(props.totalCount ?? props.items.length, props.items.length));
 const hasTruncatedItems = computed(() => props.items.length < effectiveCount.value);
-const activeIndex = computed(() => Math.min(Math.max(props.modelValue, 0), Math.max(props.items.length - 1, 0)));
+const activeIndex = computed(() => {
+  const numeric = Number.isFinite(props.modelValue) ? Math.trunc(props.modelValue) : 0;
+  return Math.min(Math.max(numeric, 0), Math.max(props.items.length - 1, 0));
+});
+const activeItem = computed(() => props.items[activeIndex.value] ?? null);
 // Work viewers follow the selected media; feed/share callers retain their stable first-item frame.
 const frameItem = computed(() => props.followActiveAspectRatio
-  ? props.items[activeIndex.value] ?? props.items[0]
+  ? activeItem.value ?? props.items[0]
   : props.items[0]);
 const aspectRatio = computed(() =>
   frameItem.value
@@ -307,8 +313,32 @@ watch(
   }
 );
 
+const prefetchedSlideUrls = new Set<string>();
+function prefetchSlide(item: PostMediaItem | undefined) {
+  if (!item || item.mediaType !== 'image' || typeof Image === 'undefined') return;
+  const url = item.isAnimated ? item.previewUrl : (props.preferPreview ? item.previewUrl : item.thumbnailUrl);
+  if (!url || prefetchedSlideUrls.has(url)) return;
+  if (prefetchedSlideUrls.size >= 64) {
+    prefetchedSlideUrls.clear();
+  }
+  prefetchedSlideUrls.add(url);
+  const img = new Image();
+  img.decoding = 'async';
+  img.src = url;
+}
+
 watch(
-  () => props.items.map((item) => item.imageId).join(','),
+  [activeIndex, () => props.items.length, () => props.preferPreview],
+  ([index]) => {
+    if (!props.preferPreview) return;
+    prefetchSlide(props.items[index + 1]);
+    prefetchSlide(props.items[index - 1]);
+  },
+  { immediate: true }
+);
+
+watch(
+  () => getMediaItemsSignature(props.items),
   () => {
     if (pendingIndex.value !== null && pendingIndex.value < props.items.length) {
       const target = pendingIndex.value;

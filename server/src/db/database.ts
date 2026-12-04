@@ -12,6 +12,7 @@ import {
 import { runStartupMigrations } from './migration.js';
 import { assertNoLegacySchema } from './schema-compat.js';
 import { schemaSql } from './schema.js';
+import { applySqliteRuntimePragmas } from './sqlite-pragmas.js';
 import { storageService } from '../services/storage-service.js';
 
 function initializeTransientDatabase(database: DatabaseSync): DatabaseSync {
@@ -90,44 +91,19 @@ function assertDatabaseNotBlockedInMemory(): void {
   }
 }
 
-/**
- * Wraps persistent SQLite entry points (exec / prepare / statement execution) with:
- * 1) an O(1) in-memory blocked-state check (zero per-SQL filesystem stat overhead), and
- * 2) immediate fatal-error reporting for non-transactional SQLite failures.
- */
-function instrumentPersistentDatabaseErrors(db: DatabaseSync): DatabaseSync {
-  const origExec = db.exec.bind(db);
-  const origPrepare = db.prepare.bind(db);
+const MAX_PREPARED_STATEMENT_CACHE_SIZE = 512;
+const SCHEMA_OR_PRAGMA_SQL_RE = /^\s*(?:CREATE|DROP|ALTER|ATTACH|DETACH|VACUUM|REINDEX|PRAGMA)\b/i;
 
-  db.exec = function guardedExec(sql: string): void {
-    const normalizedSql = sql.trim().toUpperCase();
-    const isRollback = normalizedSql === 'ROLLBACK' || normalizedSql.startsWith('ROLLBACK TO ');
-    if (!isRollback) {
-      assertDatabaseNotBlockedInMemory();
-    }
-    try {
-      return origExec(sql);
-    } catch (error) {
-      storageService.reportDatabaseRuntimeError?.(error);
-      throw error;
-    }
-  };
+function wrapStatementWithGuards(
+  stmt: ReturnType<DatabaseSync['prepare']>,
+  options: { persistent: boolean; onIteratorEnter?: () => void; onIteratorExit?: () => void }
+): ReturnType<DatabaseSync['prepare']> {
+  const origRun = stmt.run.bind(stmt) as (...args: unknown[]) => ReturnType<typeof stmt.run>;
+  const origGet = stmt.get.bind(stmt) as (...args: unknown[]) => ReturnType<typeof stmt.get>;
+  const origAll = stmt.all.bind(stmt) as (...args: unknown[]) => ReturnType<typeof stmt.all>;
+  const origIterate = stmt.iterate.bind(stmt) as (...args: unknown[]) => ReturnType<typeof stmt.iterate>;
 
-  db.prepare = function guardedPrepare(sql: string) {
-    assertDatabaseNotBlockedInMemory();
-    let stmt: ReturnType<DatabaseSync['prepare']>;
-    try {
-      stmt = origPrepare(sql);
-    } catch (error) {
-      storageService.reportDatabaseRuntimeError?.(error);
-      throw error;
-    }
-
-    const origRun = stmt.run.bind(stmt) as (...args: unknown[]) => ReturnType<typeof stmt.run>;
-    const origGet = stmt.get.bind(stmt) as (...args: unknown[]) => ReturnType<typeof stmt.get>;
-    const origAll = stmt.all.bind(stmt) as (...args: unknown[]) => ReturnType<typeof stmt.all>;
-    const origIterate = stmt.iterate.bind(stmt) as (...args: unknown[]) => ReturnType<typeof stmt.iterate>;
-
+  if (options.persistent) {
     stmt.run = ((...args: unknown[]) => {
       assertDatabaseNotBlockedInMemory();
       try {
@@ -157,30 +133,156 @@ function instrumentPersistentDatabaseErrors(db: DatabaseSync): DatabaseSync {
         throw error;
       }
     }) as typeof stmt.all;
+  }
 
+  if (options.persistent || options.onIteratorEnter) {
     stmt.iterate = ((...args: unknown[]) => {
-      assertDatabaseNotBlockedInMemory();
+      if (options.persistent) {
+        assertDatabaseNotBlockedInMemory();
+      }
       let iterator: ReturnType<typeof origIterate>;
       try {
         iterator = origIterate(...args);
       } catch (error) {
-        storageService.reportDatabaseRuntimeError?.(error);
+        if (options.persistent) {
+          storageService.reportDatabaseRuntimeError?.(error);
+        }
         throw error;
       }
+      let released = false;
+      const release = () => {
+        if (!released) {
+          released = true;
+          options.onIteratorExit?.();
+        }
+      };
+      options.onIteratorEnter?.();
       const origNext = iterator.next.bind(iterator);
+      const origReturn = typeof iterator.return === 'function' ? iterator.return.bind(iterator) : null;
+      const origThrow = typeof iterator.throw === 'function' ? iterator.throw.bind(iterator) : null;
       iterator.next = function guardedNext(...nextArgs: Parameters<typeof origNext>) {
-        assertDatabaseNotBlockedInMemory();
+        if (options.persistent) {
+          assertDatabaseNotBlockedInMemory();
+        }
         try {
-          return origNext(...nextArgs);
+          const result = origNext(...nextArgs);
+          if (result.done) {
+            release();
+          }
+          return result;
         } catch (error) {
-          storageService.reportDatabaseRuntimeError?.(error);
+          release();
+          if (options.persistent) {
+            storageService.reportDatabaseRuntimeError?.(error);
+          }
           throw error;
         }
       };
+      if (origReturn) {
+        iterator.return = function guardedReturn(...retArgs: Parameters<typeof origReturn>) {
+          release();
+          return origReturn(...retArgs);
+        };
+      }
+      if (origThrow) {
+        iterator.throw = function guardedThrow(...throwArgs: Parameters<typeof origThrow>) {
+          release();
+          return origThrow(...throwArgs);
+        };
+      }
       return iterator;
     }) as typeof stmt.iterate;
+  }
 
-    return stmt;
+  return stmt;
+}
+
+/**
+ * Wraps SQLite entry points (exec / prepare / statement execution) with:
+ * 1) an O(1) in-memory blocked-state check (zero per-SQL filesystem stat overhead) for persistent DBs,
+ * 2) immediate fatal-error reporting for non-transactional SQLite failures, and
+ * 3) a bounded per-connection prepared-statement LRU cache (cleared on DDL/PRAGMA/close,
+ *    with automatic uncached fallback if an iterate() cursor is active on the same SQL).
+ */
+function instrumentDatabaseConnection(db: DatabaseSync, options: { persistent: boolean }): DatabaseSync {
+  const origExec = db.exec.bind(db);
+  const origPrepare = db.prepare.bind(db);
+  const origClose = db.close.bind(db);
+  const statementCache = new Map<string, { stmt: ReturnType<DatabaseSync['prepare']>; activeIterators: number }>();
+
+  db.exec = function guardedExec(sql: string): void {
+    const normalizedSql = sql.trim().toUpperCase();
+    const isRollback = normalizedSql === 'ROLLBACK' || normalizedSql.startsWith('ROLLBACK TO ');
+    if (options.persistent && !isRollback) {
+      assertDatabaseNotBlockedInMemory();
+    }
+    if (SCHEMA_OR_PRAGMA_SQL_RE.test(sql)) {
+      statementCache.clear();
+    }
+    try {
+      return origExec(sql);
+    } catch (error) {
+      if (options.persistent) {
+        storageService.reportDatabaseRuntimeError?.(error);
+      }
+      throw error;
+    }
+  };
+
+  db.prepare = function guardedPrepare(sql: string) {
+    if (options.persistent) {
+      assertDatabaseNotBlockedInMemory();
+    }
+
+    const cacheable = !SCHEMA_OR_PRAGMA_SQL_RE.test(sql);
+    if (cacheable) {
+      const cached = statementCache.get(sql);
+      if (cached && cached.activeIterators === 0) {
+        // Refresh LRU position.
+        statementCache.delete(sql);
+        statementCache.set(sql, cached);
+        return cached.stmt;
+      }
+    }
+
+    let rawStmt: ReturnType<DatabaseSync['prepare']>;
+    try {
+      rawStmt = origPrepare(sql);
+    } catch (error) {
+      if (options.persistent) {
+        storageService.reportDatabaseRuntimeError?.(error);
+      }
+      throw error;
+    }
+
+    if (!cacheable || statementCache.has(sql)) {
+      return wrapStatementWithGuards(rawStmt, { persistent: options.persistent });
+    }
+
+    const entry = { stmt: rawStmt, activeIterators: 0 };
+    entry.stmt = wrapStatementWithGuards(rawStmt, {
+      persistent: options.persistent,
+      onIteratorEnter: () => {
+        entry.activeIterators += 1;
+      },
+      onIteratorExit: () => {
+        entry.activeIterators = Math.max(0, entry.activeIterators - 1);
+      }
+    });
+
+    if (statementCache.size >= MAX_PREPARED_STATEMENT_CACHE_SIZE) {
+      const oldestKey = statementCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        statementCache.delete(oldestKey);
+      }
+    }
+    statementCache.set(sql, entry);
+    return entry.stmt;
+  };
+
+  db.close = function guardedClose(): void {
+    statementCache.clear();
+    return origClose();
   };
 
   return db;
@@ -231,7 +333,11 @@ class DatabaseManager {
         });
         try {
           assertNoLegacySchema(db);
-          db.exec('PRAGMA busy_timeout=5000');
+          applySqliteRuntimePragmas(db, {
+            databasePath,
+            mode: 'runtime',
+            nodeEnv: appConfig.nodeEnv
+          });
           const resolvedPath = path.resolve(databasePath);
           const stat = fs.lstatSync(resolvedPath, { bigint: true });
           storageService.setOpenedDatabaseIdentity?.({
@@ -243,7 +349,7 @@ class DatabaseManager {
           db.close();
           throw error;
         }
-        instrumentPersistentDatabaseErrors(db);
+        instrumentDatabaseConnection(db, { persistent: true });
         storageService.markDatabaseReady?.();
       } catch (error) {
         const mappedCode = classifyFatalSqlitePersistenceError(error) ?? 'DATABASE_UNAVAILABLE';
@@ -254,7 +360,12 @@ class DatabaseManager {
     }
 
     if (databasePath === ':memory:') {
-      db.exec('PRAGMA busy_timeout=5000');
+      applySqliteRuntimePragmas(db, {
+        databasePath,
+        mode: 'runtime',
+        nodeEnv: appConfig.nodeEnv
+      });
+      instrumentDatabaseConnection(db, { persistent: false });
       storageService.setOpenedDatabaseIdentity?.(null);
     }
     globalObj[GLOBAL_DB_KEY] = db;

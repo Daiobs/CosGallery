@@ -79,11 +79,12 @@ const canonicalCreatorId = computed(() => {
   return parsePositiveId(value) ?? undefined;
 });
 const activeImage = computed(() => (viewerStore.image?.id === imageId.value ? viewerStore.image : null));
+const activeOrderedItems = computed(() => orderedMediaItems(activeImage.value?.mediaItems));
 const identityError = computed(() => (route.name === 'canonical-work-gallery' || route.query.creator !== undefined)
   && canonicalCreatorId.value === undefined ? t('post.invalidCreator') : null);
 const viewError = computed(() => identityError.value || viewerStore.error ||
   ((route.name === 'canonical-work-gallery' || (route.query.context === 'work' && route.query.creator !== undefined)) && activeImage.value
-    && resolveMediaSelection(orderedMediaItems(activeImage.value.mediaItems), route.query.media).invalid
+    && resolveMediaSelection(activeOrderedItems.value, route.query.media).invalid
     ? t('post.invalidMedia') : null));
 const returnToWork = computed(() => {
   if (route.query.context !== 'work' || !activeImage.value) return null;
@@ -100,7 +101,7 @@ const returnToWork = computed(() => {
     : canonicalWorkGalleryRoute(creatorId, activeImage.value.id);
 });
 const folder = computed(() =>
-  activeImage.value ? foldersStore.items.find((entry) => entry.slug === activeImage.value?.folderSlug) ?? null : null
+  activeImage.value ? foldersStore.folderBySlug.get(activeImage.value.folderSlug) ?? null : null
 );
 const deleteDialogMessage = computed(() => deleteTarget.value
   ? t(deleteTarget.value.last ? 'mediaRemoval.lastMessage' : 'mediaRemoval.message', { filename: deleteTarget.value.filename }) : '');

@@ -308,7 +308,20 @@ function computeRevision(database: DatabaseSync, ownerFolderId: number, desiredI
   for (const chunk of chunked(folderIds)) {
     if (chunk.length === 0) continue;
     const placeholders = chunk.map(() => '?').join(',');
-    images.push(...all(database, `SELECT * FROM images WHERE folder_id IN (${placeholders}) ORDER BY id`, ...chunk));
+    images.push(
+      ...all(
+        database,
+        `SELECT id, folder_id, place_id, asset_key, filename, extension, relative_path, absolute_path,
+                file_size, width, height, display_orientation, media_type, mime_type, duration_ms,
+                is_animated, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp,
+                taken_at, taken_at_source, thumbnail_path, preview_path, playback_strategy,
+                caption, is_trashed, trashed_at, is_deleted, deleted_at, created_at, updated_at
+         FROM images
+         WHERE folder_id IN (${placeholders})
+         ORDER BY id`,
+        ...chunk
+      )
+    );
   }
   const postItems: unknown[] = [];
   const likes: unknown[] = [];

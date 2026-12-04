@@ -2,7 +2,7 @@ import { createApp } from 'vue';
 
 import App from './App.vue';
 import { AUTH_REQUIRED_EVENT } from './api/http';
-import { i18n } from './locales';
+import { i18n, loadLocaleMessages } from './locales';
 import { canAccessRoute, router } from './router';
 import { useAppStore } from './stores/app';
 import { useAppearanceStore } from './stores/appearance';
@@ -92,10 +92,20 @@ async function bootstrap() {
   app.use(router);
 
   try {
-    await authStore.initialize();
+    await Promise.all([
+      authStore.initialize(),
+      loadLocaleMessages(appStore.locale).catch(() => {
+        // Keep fallback locale active if dynamic locale chunk fails to load.
+      })
+    ]);
   } catch {
     // Keep the shell mountable so the auth gate can surface the error state.
   }
+
+  appStore.syncLocaleFromAuthStatus(authStore.defaultLocale);
+  await loadLocaleMessages(appStore.locale).catch(() => {
+    // Keep fallback locale active if dynamic locale chunk fails to load.
+  });
 
   if (!canAccessRoute(router.currentRoute.value)) {
     await router.replace({ name: 'home' });

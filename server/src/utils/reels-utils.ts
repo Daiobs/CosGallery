@@ -1,5 +1,16 @@
 import type { FeedImage } from '../types/models.js';
 
+export interface ReelQueueSeed {
+  id: number;
+  folderSlug: string;
+  width: number;
+  height: number;
+  durationMs: number | null;
+  sortTimestamp: number;
+  takenAt: number | null;
+  likedAt: string | null;
+}
+
 export interface ReelRecommendationCandidate extends FeedImage {
   likedAt: string | null;
 }
@@ -9,8 +20,8 @@ export interface ReelAffinitySignals {
   recentOpenedFolderSlugs?: string[];
 }
 
-export interface RankedReelCandidate {
-  candidate: ReelRecommendationCandidate;
+export interface RankedReelCandidate<T extends ReelQueueSeed = ReelRecommendationCandidate> {
+  candidate: T;
   score: number;
 }
 
@@ -55,11 +66,11 @@ function createSeededUnit(seed: number, value: number): number {
   return hash / 0xffffffff;
 }
 
-function getEffectiveTimestamp(candidate: ReelRecommendationCandidate): number {
+function getEffectiveTimestamp(candidate: ReelQueueSeed): number {
   return candidate.takenAt ?? candidate.sortTimestamp;
 }
 
-function getFreshnessScore(candidate: ReelRecommendationCandidate, minimumTimestamp: number, maximumTimestamp: number): number {
+function getFreshnessScore(candidate: ReelQueueSeed, minimumTimestamp: number, maximumTimestamp: number): number {
   if (maximumTimestamp <= minimumTimestamp) {
     return 0.5;
   }
@@ -126,18 +137,18 @@ function getDurationScore(durationMs: number | null): number {
   return 0.2;
 }
 
-export function scoreReelCandidate(
-  candidate: ReelRecommendationCandidate,
+export function scoreReelCandidate<T extends ReelQueueSeed = ReelRecommendationCandidate>(
+  candidate: T,
   seed: number,
   signals: ReelAffinitySignals,
-  candidates: ReelRecommendationCandidate[]
+  candidates: T[]
 ): number {
   const context = createReelScoreContext(candidates, seed, signals);
   return scoreReelCandidateWithContext(candidate, context);
 }
 
-function createReelScoreContext(
-  candidates: ReelRecommendationCandidate[],
+function createReelScoreContext<T extends ReelQueueSeed>(
+  candidates: T[],
   seed: number,
   signals: ReelAffinitySignals
 ): ReelScoreContext {
@@ -145,8 +156,8 @@ function createReelScoreContext(
   let maximumTimestamp = Number.NEGATIVE_INFINITY;
   for (const candidate of candidates) {
     const timestamp = getEffectiveTimestamp(candidate);
-    minimumTimestamp = Math.min(minimumTimestamp, timestamp);
-    maximumTimestamp = Math.max(maximumTimestamp, timestamp);
+    if (timestamp < minimumTimestamp) minimumTimestamp = timestamp;
+    if (timestamp > maximumTimestamp) maximumTimestamp = timestamp;
   }
 
   return {
@@ -157,7 +168,7 @@ function createReelScoreContext(
   };
 }
 
-function scoreReelCandidateWithContext(candidate: ReelRecommendationCandidate, context: ReelScoreContext): number {
+function scoreReelCandidateWithContext(candidate: ReelQueueSeed, context: ReelScoreContext): number {
   const freshnessScore = getFreshnessScore(candidate, context.minimumTimestamp, context.maximumTimestamp);
   const likedScore = candidate.likedAt ? 1 : 0;
   const folderAffinityScore = context.folderAffinityLookup.get(candidate.folderSlug) ?? 0;
@@ -175,11 +186,11 @@ function scoreReelCandidateWithContext(candidate: ReelRecommendationCandidate, c
   );
 }
 
-export function rankReelCandidates(
-  candidates: ReelRecommendationCandidate[],
+export function rankReelCandidates<T extends ReelQueueSeed = ReelRecommendationCandidate>(
+  candidates: T[],
   seed: number,
   signals: ReelAffinitySignals = {}
-): RankedReelCandidate[] {
+): RankedReelCandidate<T>[] {
   const context = createReelScoreContext(candidates, seed, signals);
 
   return candidates
@@ -196,84 +207,222 @@ export function rankReelCandidates(
     });
 }
 
-export function shuffleReelCandidates(
-  candidates: ReelRecommendationCandidate[],
+export function shuffleReelCandidates<T extends { id: number } = ReelRecommendationCandidate>(
+  candidates: T[],
   seed: number
-): ReelRecommendationCandidate[] {
-  return [...candidates].sort((left, right) => {
-    const leftRank = createSeededUnit(seed, left.id);
-    const rightRank = createSeededUnit(seed, right.id);
+): T[] {
+  return candidates
+    .map((candidate) => ({ candidate, rank: createSeededUnit(seed, candidate.id) }))
+    .sort((left, right) => {
+      if (right.rank !== left.rank) {
+        return right.rank - left.rank;
+      }
 
-    if (rightRank !== leftRank) {
-      return rightRank - leftRank;
-    }
-
-    return right.id - left.id;
-  });
+      return right.candidate.id - left.candidate.id;
+    })
+    .map((entry) => entry.candidate);
 }
 
-export function buildReelQueue(
-  candidates: ReelRecommendationCandidate[],
+interface FolderHeapNode<T extends ReelQueueSeed> {
+  slug: string;
+  entries: Array<{ candidate: T; score: number; rank: number }>;
+  index: number;
+  count: number;
+  baseScore: number;
+  rank: number;
+  heapIndex: number;
+}
+
+function isBetterHeapNode<T extends ReelQueueSeed>(a: FolderHeapNode<T>, b: FolderHeapNode<T>): boolean {
+  return a.baseScore > b.baseScore || (a.baseScore === b.baseScore && a.rank < b.rank);
+}
+
+export function buildReelQueue<T extends ReelQueueSeed = ReelRecommendationCandidate>(
+  candidates: T[],
   seed: number,
   signals: ReelAffinitySignals = {}
-): ReelRecommendationCandidate[] {
-  const rankedCandidates = rankReelCandidates(candidates, seed, signals);
-  // Every candidate in a folder receives the same penalties. Only its highest
-  // ranked remaining video can win; comparing folder heads preserves the old
-  // order without searching all remaining videos for alternative folders.
-  const remaining = new Map<string, { entries: Array<RankedReelCandidate & { rank: number }>; index: number }>();
-  rankedCandidates.forEach((entry, rank) => {
-    const slug = entry.candidate.folderSlug;
-    const group = remaining.get(slug) ?? { entries: [], index: 0 };
-    group.entries.push({ ...entry, rank });
-    remaining.set(slug, group);
-  });
-  const queue: ReelRecommendationCandidate[] = [];
-  const folderCounts = new Map<string, number>();
-
-  while (remaining.size > 0) {
-    const previousFolderSlug = queue.at(-1)?.folderSlug ?? null;
-    const secondaryPreviousFolderSlug = queue.at(-2)?.folderSlug ?? null;
-    let bestFolder = '';
-    let bestRank = Number.POSITIVE_INFINITY;
-    let bestAdjustedScore = Number.NEGATIVE_INFINITY;
-
-    for (const [slug, group] of remaining) {
-      const entry = group.entries[group.index];
-      if (!entry) {
-        continue;
-      }
-
-      let adjustedScore = entry.score;
-      const hasAlternativeFolder = remaining.size > 1;
-
-      if (hasAlternativeFolder && previousFolderSlug && entry.candidate.folderSlug === previousFolderSlug) {
-        adjustedScore -= PRIMARY_REPEAT_FOLDER_PENALTY;
-      }
-
-      if (hasAlternativeFolder && secondaryPreviousFolderSlug && entry.candidate.folderSlug === secondaryPreviousFolderSlug) {
-        adjustedScore -= SECONDARY_REPEAT_FOLDER_PENALTY;
-      }
-
-      adjustedScore -= (folderCounts.get(entry.candidate.folderSlug) ?? 0) * FOLDER_REPEAT_COUNT_PENALTY;
-
-      if (adjustedScore > bestAdjustedScore || (adjustedScore === bestAdjustedScore && entry.rank < bestRank)) {
-        bestAdjustedScore = adjustedScore;
-        bestFolder = slug;
-        bestRank = entry.rank;
-      }
-    }
-
-    const group = remaining.get(bestFolder)!;
-    const nextEntry = group.entries[group.index++];
-    if (!nextEntry) {
-      break;
-    }
-
-    queue.push(nextEntry.candidate);
-    if (group.index >= group.entries.length) remaining.delete(bestFolder);
-    folderCounts.set(nextEntry.candidate.folderSlug, (folderCounts.get(nextEntry.candidate.folderSlug) ?? 0) + 1);
+): T[] {
+  if (candidates.length === 0) {
+    return [];
   }
 
+  const rankedCandidates = rankReelCandidates(candidates, seed, signals);
+  // Every candidate in a folder receives the same penalties. Only its highest
+  // ranked remaining video can win; maintaining an indexed max-heap over folder
+  // heads reduces queue construction from O(N * F) to O(N log F) with identical
+  // ordering and exact IEEE-754 penalty evaluation for the 2 recent folders.
+  const activeBySlug = new Map<string, FolderHeapNode<T>>();
+  for (let rank = 0; rank < rankedCandidates.length; rank += 1) {
+    const entry = rankedCandidates[rank]!;
+    const slug = entry.candidate.folderSlug;
+    let node = activeBySlug.get(slug);
+    if (!node) {
+      node = {
+        slug,
+        entries: [],
+        index: 0,
+        count: 0,
+        baseScore: entry.score,
+        rank,
+        heapIndex: -1
+      };
+      activeBySlug.set(slug, node);
+    }
+    node.entries.push({ candidate: entry.candidate, score: entry.score, rank });
+  }
+
+  const heap: FolderHeapNode<T>[] = [];
+  const swap = (i: number, j: number) => {
+    const a = heap[i]!;
+    const b = heap[j]!;
+    heap[i] = b;
+    heap[j] = a;
+    b.heapIndex = i;
+    a.heapIndex = j;
+  };
+  const siftUp = (idx: number) => {
+    let i = idx;
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      if (isBetterHeapNode(heap[i]!, heap[parent]!)) {
+        swap(i, parent);
+        i = parent;
+      } else {
+        break;
+      }
+    }
+  };
+  const siftDown = (idx: number) => {
+    let i = idx;
+    const len = heap.length;
+    while (true) {
+      const left = (i << 1) + 1;
+      const right = left + 1;
+      let best = i;
+      if (left < len && isBetterHeapNode(heap[left]!, heap[best]!)) {
+        best = left;
+      }
+      if (right < len && isBetterHeapNode(heap[right]!, heap[best]!)) {
+        best = right;
+      }
+      if (best === i) {
+        break;
+      }
+      swap(i, best);
+      i = best;
+    }
+  };
+  const pushHeap = (node: FolderHeapNode<T>) => {
+    node.heapIndex = heap.length;
+    heap.push(node);
+    siftUp(node.heapIndex);
+  };
+  const popHeap = (): FolderHeapNode<T> | undefined => {
+    const len = heap.length;
+    if (len === 0) return undefined;
+    const top = heap[0]!;
+    const last = heap.pop()!;
+    top.heapIndex = -1;
+    if (len > 1) {
+      heap[0] = last;
+      last.heapIndex = 0;
+      siftDown(0);
+    }
+    return top;
+  };
+  const removeAt = (idx: number) => {
+    const last = heap.pop()!;
+    if (idx < heap.length) {
+      heap[idx] = last;
+      last.heapIndex = idx;
+      siftUp(idx);
+      siftDown(last.heapIndex);
+    }
+  };
+
+  for (const node of activeBySlug.values()) {
+    pushHeap(node);
+  }
+
+  const queue: T[] = new Array<T>(rankedCandidates.length);
+  let queueLength = 0;
+  let previousFolderSlug: string | null = null;
+  let secondaryPreviousFolderSlug: string | null = null;
+
+  while (heap.length > 0) {
+    const hasAlternativeFolder = heap.length > 1;
+    let winner: FolderHeapNode<T>;
+
+    if (!hasAlternativeFolder) {
+      winner = heap[0]!;
+    } else {
+      // Find the top-ranked active folder that is neither previousFolderSlug nor secondaryPreviousFolderSlug.
+      // At most 2 pops are needed since only 2 slugs can be skipped.
+      const skipped: FolderHeapNode<T>[] = [];
+      let topOther: FolderHeapNode<T> | undefined;
+      while (heap.length > 0) {
+        const candidateNode = heap[0]!;
+        if (candidateNode.slug !== previousFolderSlug && candidateNode.slug !== secondaryPreviousFolderSlug) {
+          topOther = candidateNode;
+          break;
+        }
+        skipped.push(popHeap()!);
+      }
+      for (const skippedNode of skipped) {
+        pushHeap(skippedNode);
+      }
+
+      let bestNode: FolderHeapNode<T> | undefined;
+      let bestRank = Number.POSITIVE_INFINITY;
+      let bestAdjustedScore = Number.NEGATIVE_INFINITY;
+
+      const evaluateCandidate = (node: FolderHeapNode<T> | undefined) => {
+        if (!node) return;
+        const entry = node.entries[node.index];
+        if (!entry) return;
+        let adjustedScore = entry.score;
+        if (previousFolderSlug && node.slug === previousFolderSlug) {
+          adjustedScore -= PRIMARY_REPEAT_FOLDER_PENALTY;
+        }
+        if (secondaryPreviousFolderSlug && node.slug === secondaryPreviousFolderSlug) {
+          adjustedScore -= SECONDARY_REPEAT_FOLDER_PENALTY;
+        }
+        adjustedScore -= node.count * FOLDER_REPEAT_COUNT_PENALTY;
+        if (adjustedScore > bestAdjustedScore || (adjustedScore === bestAdjustedScore && entry.rank < bestRank)) {
+          bestAdjustedScore = adjustedScore;
+          bestRank = entry.rank;
+          bestNode = node;
+        }
+      };
+
+      evaluateCandidate(topOther);
+      if (previousFolderSlug) {
+        evaluateCandidate(activeBySlug.get(previousFolderSlug));
+      }
+      if (secondaryPreviousFolderSlug && secondaryPreviousFolderSlug !== previousFolderSlug) {
+        evaluateCandidate(activeBySlug.get(secondaryPreviousFolderSlug));
+      }
+
+      winner = bestNode!;
+    }
+
+    const nextEntry = winner.entries[winner.index++]!;
+    queue[queueLength++] = nextEntry.candidate;
+    secondaryPreviousFolderSlug = previousFolderSlug;
+    previousFolderSlug = winner.slug;
+    winner.count += 1;
+
+    if (winner.index >= winner.entries.length) {
+      activeBySlug.delete(winner.slug);
+      removeAt(winner.heapIndex);
+    } else {
+      const head = winner.entries[winner.index]!;
+      winner.baseScore = head.score - winner.count * FOLDER_REPEAT_COUNT_PENALTY;
+      winner.rank = head.rank;
+      siftDown(winner.heapIndex);
+    }
+  }
+
+  queue.length = queueLength;
   return queue;
 }

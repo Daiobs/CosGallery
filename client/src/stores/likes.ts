@@ -99,8 +99,16 @@ export const useLikesStore = defineStore('likes', {
     initialized: false
   }),
   getters: {
-    isLiked: (state) => (id: number) => state.likedIds.includes(id),
-    isPending: (state) => (id: number) => state.pendingIds.includes(id),
+    likedIdSet: (state) => new Set(state.likedIds),
+    pendingIdSet: (state) => new Set(state.pendingIds),
+    isLiked(): (id: number) => boolean {
+      const set = this.likedIdSet;
+      return (id: number) => set.has(id);
+    },
+    isPending(): (id: number) => boolean {
+      const set = this.pendingIdSet;
+      return (id: number) => set.has(id);
+    },
     itemsForFolder: (state) => (slug: string) => state.items.filter((item) => item.folderSlug === slug),
     itemsForFolders: (state) => (folderIds: readonly number[]) => {
       if (folderIds.length === 0) {

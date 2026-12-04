@@ -20,7 +20,7 @@ export const localRelativePathSql = (l: string) => `COALESCE(
 export const localVersionSql = (l: string) => `json_object('workId',${l}.work_id,'path',${localRelativePathSql(l)},'images',${l}.image_count,'videos',${l}.video_count,'bytes',${l}.total_bytes,
  'post',(SELECT json_array(version_post.id,version_post.source_path,version_post.is_deleted,version_post.is_trashed) FROM posts version_post WHERE version_post.id=${l}.post_id),
  'media',(SELECT json_group_array(json_array(version_item.position,version_image.id,version_image.relative_path,version_image.media_type,version_image.file_size,version_image.checksum_or_fingerprint,version_image.mtime_ms,version_image.is_deleted,version_image.is_trashed) ORDER BY version_item.position,version_image.id)
- FROM post_items version_item JOIN images version_image ON version_image.id=version_item.image_id WHERE version_item.post_id=${l}.post_id))`;
+ FROM post_items version_item CROSS JOIN images version_image ON version_image.id=version_item.image_id WHERE version_item.post_id=${l}.post_id))`;
 const authorizedLocalVersionSql = (f: string) => `COALESCE((SELECT adjustment.after_snapshot_json
  FROM media_fulfillment_adjustments adjustment WHERE adjustment.fulfillment_id=${f}.id
  ORDER BY adjustment.id DESC LIMIT 1),${f}.local_snapshot_json)`;
@@ -32,13 +32,21 @@ export const localVersionMatchesSql = (snapshotExpr: string, l: string) => {
  const snapPath = `rtrim(replace(CAST(json_extract(${snapshotExpr},'$.path') AS TEXT),char(92),'/'),'/')`;
  const relPath = localRelativePathSql(l);
  const relSuffix = `('/' || ${relPath})`;
- return `(${snapshotExpr}=${localVersionSql(l)} OR (json_valid(${snapshotExpr})
-  AND json_type(${snapshotExpr},'$.path')='text'
-  AND json_remove(${snapshotExpr},'$.path')=json_remove(${localVersionSql(l)},'$.path')
-  AND (${pathFoldSql(snapPath)}=${pathFoldSql(relPath)}
-   OR ${pathFoldSql(snapPath)}=${pathFoldSql(`rtrim(replace(${l}.absolute_path,char(92),'/'),'/')`)}
-   OR (${relPath}<>'' AND length(${snapPath})>=length(${relSuffix})
-    AND ${pathFoldSql(`substr(${snapPath},length(${snapPath})-length(${relSuffix})+1)`)}=${pathFoldSql(relSuffix)}))))`;
+ // Evaluate localVersionSql(l) at most once: if $.path already matches the current relative path,
+ // compare the full JSON verbatim; otherwise verify relocated path match before computing localVersionSql(l).
+ return `(json_valid(${snapshotExpr}) AND (
+  CASE
+   WHEN json_extract(${snapshotExpr},'$.path')=${relPath} THEN ${snapshotExpr}=${localVersionSql(l)}
+   ELSE (
+    json_type(${snapshotExpr},'$.path')='text'
+    AND (${pathFoldSql(snapPath)}=${pathFoldSql(relPath)}
+     OR ${pathFoldSql(snapPath)}=${pathFoldSql(`rtrim(replace(${l}.absolute_path,char(92),'/'),'/')`)}
+     OR (${relPath}<>'' AND length(${snapPath})>=length(${relSuffix})
+      AND ${pathFoldSql(`substr(${snapPath},length(${snapPath})-length(${relSuffix})+1)`)}=${pathFoldSql(relSuffix)}))
+    AND json_remove(${snapshotExpr},'$.path')=json_remove(${localVersionSql(l)},'$.path')
+   )
+  END
+ ))`;
 };
 export const fulfillmentValidSql = (s: string) => `EXISTS (SELECT 1 FROM archive_catalog_local_fulfillments fulfilled
  JOIN archive_catalog_work_decisions accepted ON accepted.id=fulfilled.decision_id
@@ -47,7 +55,7 @@ export const fulfillmentValidSql = (s: string) => `EXISTS (SELECT 1 FROM archive
  WHERE fulfilled.source_work_id=${s}.id AND fulfilled.work_id=${s}.work_id
  AND fulfilled.state='active' AND accepted.state='active' AND accepted.kind='accept_version'
  AND accepted_local.is_active=1 AND accepted_folder.is_active=1 AND accepted_local.work_id=${s}.work_id
- AND EXISTS (SELECT 1 FROM posts accepted_post JOIN post_items accepted_item ON accepted_item.post_id=accepted_post.id JOIN images accepted_image ON accepted_image.id=accepted_item.image_id WHERE accepted_post.id=accepted_local.post_id AND accepted_post.is_deleted=0 AND accepted_post.is_trashed=0 AND accepted_image.is_deleted=0 AND accepted_image.is_trashed=0)
+ AND EXISTS (SELECT 1 FROM posts accepted_post CROSS JOIN post_items accepted_item ON accepted_item.post_id=accepted_post.id CROSS JOIN images accepted_image ON accepted_image.id=accepted_item.image_id WHERE accepted_post.id=accepted_local.post_id AND accepted_post.is_deleted=0 AND accepted_post.is_trashed=0 AND accepted_image.is_deleted=0 AND accepted_image.is_trashed=0)
  AND NOT ${workRemovedSql(`${s}.work_id`)}
  AND fulfilled.source_snapshot_json=${sourceVersionSql(s)} AND ${localVersionMatchesSql(authorizedLocalVersionSql('fulfilled'), 'accepted_local')})`;
 /** A revoked/changed acceptance is a review hold, never an automatic re-download. */
@@ -69,7 +77,7 @@ export const legacyLocalCoverageSql = (s: string) => `EXISTS (SELECT 1 FROM arch
  AND NOT EXISTS (SELECT 1 FROM archive_catalog_work_decisions manual_decision WHERE manual_decision.local_work_id=legacy_local.id))`;
 // Missing coverage and permission to acquire are separate: stale/revoked
 // acceptances remain uncovered, while their hold prevents silent re-download.
-export const sourceNeedsAcquisitionSql = (s: string) => `(NOT ${workRemovedSql(`${s}.work_id`)} AND NOT ${fulfillmentValidSql(s)} AND NOT ${legacyLocalCoverageSql(s)})`;
+export const sourceNeedsAcquisitionSql = (s: string) => `(NOT ${workRemovedSql(`${s}.work_id`)} AND NOT ${legacyLocalCoverageSql(s)} AND NOT ${fulfillmentValidSql(s)})`;
 
 export type MediaAdjustmentCapture = Array<{ fulfillmentId: number; localWorkId: number; before: string }>;
 
