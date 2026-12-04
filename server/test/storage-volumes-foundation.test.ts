@@ -693,7 +693,8 @@ describe.sequential('Wave 6 PR #6A: StorageVolume foundation, 000034 migration &
     expect(diagText).not.toMatch(/[A-Za-z]:\\\\/);
 
     const { validateRecoveryRoot } = await import('../src/services/application-recovery-worker.js');
-    expect(() =>
+    let recoveryErr: unknown = null;
+    try {
       validateRecoveryRoot({
         backupRoot: missingBackupDrive,
         sourceDbPath: env.appConfig.databasePath,
@@ -701,8 +702,11 @@ describe.sequential('Wave 6 PR #6A: StorageVolume foundation, 000034 migration &
         codeVersion: 'test-6a',
         configFiles: [],
         forbiddenRoots: [env.dirs.GALLERY_ROOT]
-      })
-    ).toThrow();
+      });
+    } catch (error) {
+      recoveryErr = error;
+    }
+    expect(recoveryErr).toMatchObject({ code: 'RECOVERY_BACKUP_ROOT_UNAVAILABLE' });
 
     env.databaseManager.close();
   });

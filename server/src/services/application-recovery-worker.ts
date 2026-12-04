@@ -49,6 +49,21 @@ function resolveForOverlapCheck(value: string): string {
   return path.join(fs.realpathSync(cursor), ...suffix);
 }
 export function validateRecoveryRoot(config: ApplicationRecoveryConfig): string {
+  if (!path.isAbsolute(config.backupRoot)) return fail('RECOVERY_UNSAFE_PATH', '恢复点路径必须由实例配置解析为绝对路径。');
+  const rawBackupRoot = path.resolve(config.backupRoot);
+  if (rawBackupRoot === path.parse(rawBackupRoot).root) return fail('RECOVERY_UNSAFE_PATH', '恢复点目录不可用。');
+  if (!fs.existsSync(rawBackupRoot)) {
+    // Match probeBackupStorageReadOnly: require the immediate parent mount/container directory to exist
+    // so an unmounted POSIX external disk path (e.g. /mnt/offline-drive/data_backup) never silently writes to /.
+    const parent = path.dirname(rawBackupRoot);
+    if (!parent || parent === rawBackupRoot || !fs.existsSync(parent)) {
+      return fail('RECOVERY_BACKUP_ROOT_UNAVAILABLE', '备份目录所在磁盘未连接或不可用。');
+    }
+    const parentStat = fs.lstatSync(parent);
+    if (!parentStat.isDirectory() && !parentStat.isSymbolicLink()) {
+      return fail('RECOVERY_BACKUP_ROOT_UNAVAILABLE', '备份目录所在磁盘未连接或不可用。');
+    }
+  }
   const root = resolved(config.backupRoot, 'RECOVERY_BACKUP_ROOT_UNAVAILABLE', '备份目录所在磁盘未连接或不可用。');
   if (root === path.parse(root).root || fs.existsSync(root) && !fs.lstatSync(root).isDirectory()) return fail('RECOVERY_UNSAFE_PATH', '恢复点目录不可用。');
   const strictProtectedPaths = [config.sourceDbPath, ...(config.privateRoot ? [config.privateRoot] : []), ...config.configFiles.map(file => file.path)];
