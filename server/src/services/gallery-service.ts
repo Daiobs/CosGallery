@@ -1992,8 +1992,7 @@ export const galleryService = {
       };
     }
 
-    const total = imageRepository.countVisibleSearch(normalizedQuery);
-    const items = total > 0 ? imageRepository.listVisibleSearch(normalizedQuery, page, limit) : [];
+    const { total, items } = postRepository.searchVisiblePosts(normalizedQuery, page, limit);
 
     return buildPaginatedPayload(mapFeedItems(items), page, limit, total);
   },

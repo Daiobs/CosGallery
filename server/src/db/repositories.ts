@@ -1,5 +1,6 @@
 import { databaseManager, runInWriteTransaction, withImmediateTransaction } from './database.js';
 import { createUnchangedReadCache } from './unchanged-read-cache.js';
+import { searchVisiblePostMatches } from './media-search.js';
 import { invalidateGalleryStatisticsCache } from '../services/gallery-statistics-cache.js';
 import { effectivePostSortSql } from './work-sort-sql.js';
 import { getReelOriginalVersion } from '../utils/reel-source-version.js';
@@ -238,29 +239,8 @@ function getUnscopedFolderPostOrderSql(order: FolderImageOrder): string {
 }
 
 const POST_CAPTION_SEARCH_SQL = 'LOWER(COALESCE(posts.caption, \'\'))';
-const IMAGE_FILENAME_SEARCH_SQL = 'LOWER(images.filename)';
 const FOLDER_NAME_SEARCH_SQL = 'LOWER(folders.name)';
-const FOLDER_SLUG_SEARCH_SQL = 'LOWER(folders.slug)';
-const FOLDER_PATH_SEARCH_SQL = 'LOWER(folders.folder_path)';
 const POST_SOURCE_PATH_SEARCH_SQL = 'LOWER(posts.source_path)';
-const EXIF_CAMERA_MAKE_SEARCH_SQL =
-  "LOWER(COALESCE(CASE WHEN json_valid(images.exif_json) THEN json_extract(images.exif_json, '$.cameraMake') END, ''))";
-const EXIF_CAMERA_MODEL_SEARCH_SQL =
-  "LOWER(COALESCE(CASE WHEN json_valid(images.exif_json) THEN json_extract(images.exif_json, '$.cameraModel') END, ''))";
-const EXIF_LENS_MODEL_SEARCH_SQL =
-  "LOWER(COALESCE(CASE WHEN json_valid(images.exif_json) THEN json_extract(images.exif_json, '$.lensModel') END, ''))";
-
-const MEDIA_SEARCH_FIELD_SQL = [
-  POST_CAPTION_SEARCH_SQL,
-  IMAGE_FILENAME_SEARCH_SQL,
-  FOLDER_NAME_SEARCH_SQL,
-  FOLDER_SLUG_SEARCH_SQL,
-  FOLDER_PATH_SEARCH_SQL,
-  POST_SOURCE_PATH_SEARCH_SQL,
-  EXIF_CAMERA_MAKE_SEARCH_SQL,
-  EXIF_CAMERA_MODEL_SEARCH_SQL,
-  EXIF_LENS_MODEL_SEARCH_SQL
-] as const;
 
 const POST_SAVED_SELECT_SQL = `
   CASE WHEN EXISTS (
@@ -543,13 +523,6 @@ const ALL_FOLDER_SUMMARIES_SQL = `
   ORDER BY latest_image_mtime_ms DESC, name COLLATE NOCASE ASC, folder_path COLLATE NOCASE ASC
 `;
 
-interface MediaSearchSql {
-  whereSql: string;
-  whereParams: string[];
-  rankSql: string;
-  rankParams: string[];
-}
-
 interface SqlPredicate {
   sql: string;
   params: string[];
@@ -816,147 +789,6 @@ function buildCosGalleryWorkSearchSql(query?: string): { whereSql: string; where
   return {
     whereSql: tokenClauses.join(' AND '),
     whereParams
-  };
-}
-
-function buildMediaSearchSql(query: string): MediaSearchSql | null {
-  const normalizedQuery = normalizeSearchQuery(query);
-  if (normalizedQuery.length === 0) {
-    return null;
-  }
-
-  const normalizedTokens = [...new Set(normalizedQuery.split(' ').filter(Boolean))];
-  const tokenClauses: string[] = [];
-  const whereParams: string[] = [];
-
-  for (const token of normalizedTokens) {
-    const tokenPattern = toLikePattern(token, 'contains');
-    const fieldClauses = MEDIA_SEARCH_FIELD_SQL.map((fieldSql) => `${fieldSql} LIKE ? ESCAPE '\\'`);
-    const tokenParams = MEDIA_SEARCH_FIELD_SQL.map(() => tokenPattern);
-
-    for (const predicate of buildCanonicalSearchTokenPredicates(token)) {
-      fieldClauses.push(predicate.sql);
-      tokenParams.push(...predicate.params);
-    }
-
-    tokenClauses.push(`(${fieldClauses.join(' OR ')})`);
-    whereParams.push(...tokenParams);
-  }
-
-  const whereSql = tokenClauses.join(' AND ');
-  const queryContainsPattern = toLikePattern(normalizedQuery, 'contains');
-  const queryPrefixPattern = toLikePattern(normalizedQuery, 'prefix');
-
-  const rankSqlParts = [
-    `CASE
-      WHEN ${POST_CAPTION_SEARCH_SQL} = ? THEN 250
-      WHEN ${POST_CAPTION_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 190
-      WHEN ${POST_CAPTION_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 150
-      ELSE 0
-    END`,
-    `CASE
-      WHEN ${IMAGE_FILENAME_SEARCH_SQL} = ? THEN 240
-      WHEN ${IMAGE_FILENAME_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 180
-      WHEN ${IMAGE_FILENAME_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 140
-      ELSE 0
-    END`,
-    `CASE
-      WHEN ${FOLDER_NAME_SEARCH_SQL} = ? THEN 120
-      WHEN ${FOLDER_NAME_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 84
-      WHEN ${FOLDER_NAME_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 56
-      ELSE 0
-    END`,
-    `CASE
-      WHEN ${FOLDER_SLUG_SEARCH_SQL} = ? THEN 76
-      WHEN ${FOLDER_SLUG_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 52
-      WHEN ${FOLDER_SLUG_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 36
-      ELSE 0
-    END`,
-    `CASE WHEN ${FOLDER_PATH_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 32 ELSE 0 END`,
-    `CASE WHEN ${POST_SOURCE_PATH_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 32 ELSE 0 END`,
-    `CASE WHEN ${EXIF_CAMERA_MAKE_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 20 ELSE 0 END`,
-    `CASE WHEN ${EXIF_CAMERA_MODEL_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 20 ELSE 0 END`,
-    `CASE WHEN ${EXIF_LENS_MODEL_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 18 ELSE 0 END`
-  ];
-  const rankParams: string[] = [
-    normalizedQuery,
-    queryPrefixPattern,
-    queryContainsPattern,
-    normalizedQuery,
-    queryPrefixPattern,
-    queryContainsPattern,
-    normalizedQuery,
-    queryPrefixPattern,
-    queryContainsPattern,
-    normalizedQuery,
-    queryPrefixPattern,
-    queryContainsPattern,
-    queryContainsPattern,
-    queryContainsPattern,
-    queryContainsPattern,
-    queryContainsPattern,
-    queryContainsPattern
-  ];
-
-  appendTieredRankPredicate(
-    rankSqlParts,
-    rankParams,
-    buildWorkDisplayTitlePredicate(normalizedQuery, 'exact'),
-    buildWorkDisplayTitlePredicate(normalizedQuery, 'prefix'),
-    buildWorkDisplayTitlePredicate(normalizedQuery, 'contains'),
-    [250, 190, 150]
-  );
-  appendTieredRankPredicate(
-    rankSqlParts,
-    rankParams,
-    buildCanonicalCreatorNamePredicate(normalizedQuery, 'exact'),
-    buildCanonicalCreatorNamePredicate(normalizedQuery, 'prefix'),
-    buildCanonicalCreatorNamePredicate(normalizedQuery, 'contains'),
-    [145, 104, 72]
-  );
-  appendTieredRankPredicate(
-    rankSqlParts,
-    rankParams,
-    buildCanonicalCreatorAliasPredicate(normalizedQuery, 'exact'),
-    buildCanonicalCreatorAliasPredicate(normalizedQuery, 'prefix'),
-    buildCanonicalCreatorAliasPredicate(normalizedQuery, 'contains'),
-    [135, 96, 66]
-  );
-
-  for (const token of normalizedTokens) {
-    const tokenPattern = toLikePattern(token, 'contains');
-    rankSqlParts.push(
-      `CASE WHEN ${POST_CAPTION_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 20 ELSE 0 END`,
-      `CASE WHEN ${IMAGE_FILENAME_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 18 ELSE 0 END`,
-      `CASE WHEN ${FOLDER_NAME_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 12 ELSE 0 END`,
-      `CASE WHEN ${FOLDER_SLUG_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 8 ELSE 0 END`,
-      `CASE WHEN ${FOLDER_PATH_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 8 ELSE 0 END`,
-      `CASE WHEN ${POST_SOURCE_PATH_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 8 ELSE 0 END`,
-      `CASE WHEN ${EXIF_CAMERA_MAKE_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 6 ELSE 0 END`,
-      `CASE WHEN ${EXIF_CAMERA_MODEL_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 6 ELSE 0 END`,
-      `CASE WHEN ${EXIF_LENS_MODEL_SEARCH_SQL} LIKE ? ESCAPE '\\' THEN 6 ELSE 0 END`
-    );
-    rankParams.push(
-      tokenPattern,
-      tokenPattern,
-      tokenPattern,
-      tokenPattern,
-      tokenPattern,
-      tokenPattern,
-      tokenPattern,
-      tokenPattern,
-      tokenPattern
-    );
-    appendTokenRankPredicate(rankSqlParts, rankParams, buildWorkDisplayTitlePredicate(token, 'contains'), 20);
-    appendTokenRankPredicate(rankSqlParts, rankParams, buildCanonicalCreatorNamePredicate(token, 'contains'), 15);
-    appendTokenRankPredicate(rankSqlParts, rankParams, buildCanonicalCreatorAliasPredicate(token, 'contains'), 14);
-  }
-
-  return {
-    whereSql,
-    whereParams,
-    rankSql: rankSqlParts.join(' + '),
-    rankParams
   };
 }
 
@@ -2312,61 +2144,46 @@ export const postRepository = {
     return unique.flatMap(id=>byId.has(id)?[byId.get(id)!]:[]);
   },
 
-  listVisibleSearch(query: string, page: number, limit: number): FeedPost[] {
-    const mediaSearch = buildMediaSearchSql(query);
-    if (!mediaSearch) {
-      return [];
+  searchVisiblePosts(query: string, page: number, limit: number): { total: number; items: FeedPost[] } {
+    const matches = searchVisiblePostMatches(query, {
+      database: databaseManager.connection,
+      visiblePostWhereSql: VISIBLE_POST_WHERE_SQL
+    });
+    const total = matches.length;
+    if (total === 0) {
+      return { total: 0, items: [] };
     }
-
     const offset = (page - 1) * limit;
-    const posts = database.prepare(
+    const pageMatches = matches.slice(offset, offset + limit);
+    if (pageMatches.length === 0) {
+      return { total, items: [] };
+    }
+    const pageIds = pageMatches.map((match) => match.postId);
+    const rows = database.prepare(
       `
-      SELECT
-        base_posts.*
-      FROM (
-        SELECT
-          posts.id AS postId,
-          MAX(${mediaSearch.rankSql}) AS searchRank
-        FROM posts
-        INNER JOIN folders ON folders.id = posts.folder_id
-        JOIN post_items ON post_items.post_id = posts.id
-        JOIN images ON images.id = post_items.image_id
-        WHERE ${VISIBLE_POST_WHERE_SQL} AND ${mediaSearch.whereSql}
-        GROUP BY posts.id
-      ) AS search_matches
-      JOIN (
-        ${BASE_POST_SELECT_SQL}
-      ) AS base_posts ON base_posts.id = search_matches.postId
-      ORDER BY search_matches.searchRank DESC, base_posts.sortTimestamp DESC, base_posts.id DESC
-      LIMIT ? OFFSET ?
+      ${BASE_POST_SELECT_SQL}
+      WHERE posts.id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
       `
-    ).all(...mediaSearch.rankParams, ...mediaSearch.whereParams, limit, offset) as unknown as FeedPost[];
+    ).all(JSON.stringify(pageIds)) as unknown as FeedPost[];
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    const ordered = pageIds
+      .map((id) => byId.get(id))
+      .filter((row): row is FeedPost => row !== undefined);
+    return {
+      total,
+      items: this.hydratePostItems(ordered)
+    };
+  },
 
-    return this.hydratePostItems(posts);
+  listVisibleSearch(query: string, page: number, limit: number): FeedPost[] {
+    return this.searchVisiblePosts(query, page, limit).items;
   },
 
   countVisibleSearch(query: string): number {
-    const mediaSearch = buildMediaSearchSql(query);
-    if (!mediaSearch) {
-      return 0;
-    }
-
-    return Number(
-      (
-        database
-          .prepare(
-            `
-            SELECT COUNT(DISTINCT posts.id) AS count
-            FROM posts
-            INNER JOIN folders ON folders.id = posts.folder_id
-            JOIN post_items ON post_items.post_id = posts.id
-            JOIN images ON images.id = post_items.image_id
-            WHERE ${VISIBLE_POST_WHERE_SQL} AND ${mediaSearch.whereSql}
-            `
-          )
-          .get(...mediaSearch.whereParams) as { count: number }
-      ).count
-    );
+    return searchVisiblePostMatches(query, {
+      database: databaseManager.connection,
+      visiblePostWhereSql: VISIBLE_POST_WHERE_SQL
+    }).length;
   },
 
   countByMonthDayKeys(monthDayKeys: string[], maxYearExclusive: number): number {
