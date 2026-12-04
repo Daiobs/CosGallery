@@ -252,6 +252,8 @@ export interface ScanRunRecord {
   error_text: string | null;
   warning_count: number;
   warning_text: string | null;
+  volume_id?: number | null;
+  volume_summary_json?: string | null;
 }
 
 export interface AppSettingRecord {

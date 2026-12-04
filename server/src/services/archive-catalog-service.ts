@@ -9,12 +9,15 @@ import { z } from 'zod';
 import { databaseManager } from '../db/database.js';
 import {
   assertCreatorVolumeInvariants,
-  assertPrimaryOnlyOperationSupportedIn6A,
-  resolveVolumeIdByRootPath
+  PRIMARY_VOLUME_ID,
+  resolveVolumeIdByRootPath,
+  type StorageVolumeIdentityMeta
 } from '../db/storage-volume-bootstrap.js';
+import { tableExists, tableHasColumn } from '../db/schema-compat.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { libraryIdentityService } from './library-identity-service.js';
 import { LocalSourceReuseService } from './local-source-reuse-service.js';
+import { VolumeAvailabilityError } from './volume-resolver.js';
 import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js';
 import { LocalCreatorFolderBridgeService, normalizedAbsoluteCreatorPath } from './local-creator-folder-bridge-service.js';
 import { normalizeCreatorIdentity } from '../utils/creator-identity.js';
@@ -320,6 +323,7 @@ export class CatalogReconcileSafetyError extends Error {
 }
 
 export interface LocalRootReconciliationSafetyOptions {
+  volumeId?: number;
   expectedTopLevelDirNames?: string[];
   expectedWorkRelativePaths?: string[];
   verifyGalleryRootIdentity?: boolean;
@@ -983,13 +987,75 @@ export class ArchiveCatalogService {
     return result;
   }
 
+  private loadStorageVolumeRow(volumeId: number): {
+    id: number;
+    volume_uuid: string;
+    display_name: string;
+    is_primary: number;
+    is_enabled: number;
+    identity_meta_json: string | null;
+  } | null {
+    if (!tableExists(this.database, 'storage_volumes')) return null;
+    const row = this.database
+      .prepare('SELECT id, volume_uuid, display_name, is_primary, is_enabled, identity_meta_json FROM storage_volumes WHERE id = ?')
+      .get(volumeId) as
+      | {
+          id: number;
+          volume_uuid: string;
+          display_name: string;
+          is_primary: number;
+          is_enabled: number;
+          identity_meta_json: string | null;
+        }
+      | undefined;
+    return row ?? null;
+  }
+
+  /**
+   * Central catalog reconciliation admission gate (R3-01):
+   * Disabled volumes (is_enabled = 0) are frozen read-only per frozen RFC #3 and must
+   * never be scanned or have their local catalog ledger mutated from any caller.
+   */
+  private assertVolumeEnabledForCatalogReconciliation(volumeId: number | undefined): void {
+    if (volumeId === undefined) return;
+    const row = this.loadStorageVolumeRow(volumeId);
+    if (row && row.is_enabled === 0) {
+      throw new VolumeAvailabilityError({
+        status: 409,
+        code: 'VOLUME_DISABLED',
+        message: `存储卷“${row.display_name}”已停用（暂停同步与写入），已中止本地账本对账与写入。`,
+        volumeId: row.id,
+        volumeName: row.display_name,
+        volumeStatus: 'disabled'
+      });
+    }
+  }
+
+  private parseStoredVolumeMeta(raw: string | null | undefined): StorageVolumeIdentityMeta | null {
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as StorageVolumeIdentityMeta)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
   async reconcileLocalRoot(
     rootPath: string,
     onProgress?: (message: string) => void,
     safetyOptions: LocalRootReconciliationSafetyOptions = {}
   ): Promise<LocalReconciliationResult> {
-    assertPrimaryOnlyOperationSupportedIn6A(this.database, 'Local catalog reconciliation');
     const resolvedRoot = path.resolve(rootPath);
+    const resolvedVolumeMatch = safetyOptions.volumeId !== undefined
+      ? { volumeId: safetyOptions.volumeId, matched: true }
+      : resolveVolumeIdByRootPath(this.database, resolvedRoot);
+    const resolvedVolumeId = resolvedVolumeMatch.volumeId;
+    const scopedVolumeId = resolvedVolumeMatch.matched ? resolvedVolumeId : undefined;
+    this.assertVolumeEnabledForCatalogReconciliation(scopedVolumeId);
+    const volumeRow = this.loadStorageVolumeRow(resolvedVolumeId);
     let rootRealBefore: string;
     let rootDevBefore: bigint;
     let rootInoBefore: bigint;
@@ -1026,7 +1092,14 @@ export class ArchiveCatalogService {
     }
 
     if (safetyOptions.verifyGalleryRootIdentity) {
-      const preflight = libraryIdentityService.preflight({ galleryRoot: resolvedRoot, database: this.database });
+      const preflight = libraryIdentityService.preflight({
+        galleryRoot: resolvedRoot,
+        database: this.database,
+        volumeId: resolvedVolumeId,
+        volumeUuid: volumeRow?.volume_uuid,
+        isPrimary: volumeRow ? volumeRow.is_primary === 1 : resolvedVolumeId === PRIMARY_VOLUME_ID,
+        storedVolumeMeta: this.parseStoredVolumeMeta(volumeRow?.identity_meta_json)
+      });
       if (preflight.blocking) {
         throw new CatalogReconcileSafetyError(
           `账本写入前根身份复核失败（${preflight.reasonCode ?? preflight.state}），已中止 LocalWork 停用与缺失任务规划。`
@@ -1038,13 +1111,21 @@ export class ArchiveCatalogService {
     const rootMatchClause = process.platform === 'win32' ? 'LOWER(root_path) = LOWER(?)' : 'root_path = ?';
     const existingActiveLocalCreatorCount = Number(
       (
-        this.database
-          .prepare(
-            `SELECT COUNT(*) AS count
-             FROM archive_catalog_local_creator_folders
-             WHERE ${rootMatchClause} AND is_active = 1`
-          )
-          .get(resolvedRoot) as { count: number } | undefined
+        (scopedVolumeId !== undefined
+          ? this.database
+              .prepare(
+                `SELECT COUNT(*) AS count
+                 FROM archive_catalog_local_creator_folders
+                 WHERE volume_id = ? AND is_active = 1`
+              )
+              .get(scopedVolumeId)
+          : this.database
+              .prepare(
+                `SELECT COUNT(*) AS count
+                 FROM archive_catalog_local_creator_folders
+                 WHERE ${rootMatchClause} AND is_active = 1`
+              )
+              .get(resolvedRoot)) as { count: number } | undefined
       )?.count ?? 0
     );
     if (existingActiveLocalCreatorCount > 0 && snapshots.length === 0) {
@@ -1084,32 +1165,50 @@ export class ArchiveCatalogService {
         );
       }
     } else {
-      const activeLocalWorkRows = this.database
-        .prepare(
-          `SELECT
-             cf.relative_path AS creator_relative_path,
-             lw.relative_path AS work_relative_path
-           FROM archive_catalog_local_works AS lw
-           JOIN archive_catalog_local_creator_folders AS cf ON cf.id = lw.local_creator_folder_id
-           WHERE ${process.platform === 'win32' ? 'LOWER(cf.root_path) = LOWER(?)' : 'cf.root_path = ?'}
-             AND cf.is_active = 1
-             AND lw.is_active = 1
-             AND (cf.match_method IS NULL OR cf.match_method <> 'manual-unlinked')
-             AND (lw.work_id IS NULL OR NOT EXISTS (SELECT 1 FROM work_removals wr WHERE wr.work_id = lw.work_id))`
-        )
-        .all(resolvedRoot) as Array<{ creator_relative_path: string; work_relative_path: string }>;
+      const activeLocalWorkRows = (
+        scopedVolumeId !== undefined
+          ? this.database
+              .prepare(
+                `SELECT
+                   cf.relative_path AS creator_relative_path,
+                   lw.relative_path AS work_relative_path
+                 FROM archive_catalog_local_works AS lw
+                 JOIN archive_catalog_local_creator_folders AS cf ON cf.id = lw.local_creator_folder_id
+                 WHERE cf.volume_id = ?
+                   AND cf.is_active = 1
+                   AND lw.is_active = 1
+                   AND (cf.match_method IS NULL OR cf.match_method <> 'manual-unlinked')
+                   AND (lw.work_id IS NULL OR NOT EXISTS (SELECT 1 FROM work_removals wr WHERE wr.work_id = lw.work_id))`
+              )
+              .all(scopedVolumeId)
+          : this.database
+              .prepare(
+                `SELECT
+                   cf.relative_path AS creator_relative_path,
+                   lw.relative_path AS work_relative_path
+                 FROM archive_catalog_local_works AS lw
+                 JOIN archive_catalog_local_creator_folders AS cf ON cf.id = lw.local_creator_folder_id
+                 WHERE ${process.platform === 'win32' ? 'LOWER(cf.root_path) = LOWER(?)' : 'cf.root_path = ?'}
+                   AND cf.is_active = 1
+                   AND lw.is_active = 1
+                   AND (cf.match_method IS NULL OR cf.match_method <> 'manual-unlinked')
+                   AND (lw.work_id IS NULL OR NOT EXISTS (SELECT 1 FROM work_removals wr WHERE wr.work_id = lw.work_id))`
+              )
+              .all(resolvedRoot)
+      ) as Array<{ creator_relative_path: string; work_relative_path: string }>;
 
       if (activeLocalWorkRows.length > 0) {
-        const hasRemovalPathsTable = Boolean(
-          this.database
-            .prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'work_removal_paths'")
-            .get()
-        );
+        const hasRemovalPathsTable = tableExists(this.database, 'work_removal_paths');
+        const hasRemovalVolumeCol = hasRemovalPathsTable && tableHasColumn(this.database, 'work_removal_paths', 'volume_id');
         const removedPaths = hasRemovalPathsTable
           ? (
-              this.database
-                .prepare('SELECT relative_path FROM work_removal_paths')
-                .all() as Array<{ relative_path: string }>
+              (scopedVolumeId !== undefined && hasRemovalVolumeCol
+                ? this.database
+                    .prepare('SELECT relative_path FROM work_removal_paths WHERE volume_id = ?')
+                    .all(scopedVolumeId)
+                : this.database
+                    .prepare('SELECT relative_path FROM work_removal_paths')
+                    .all()) as Array<{ relative_path: string }>
             )
               .map((row) => fold(toPosixRelative(row.relative_path)))
               .filter(Boolean)
@@ -1155,6 +1254,7 @@ export class ArchiveCatalogService {
 
     return this.reconcileLocalSnapshots({
       resolvedRoot,
+      volumeId: scopedVolumeId,
       snapshots,
       explicitCreatorIds: null,
       deactivateMissingCreatorFolders: true
@@ -1163,12 +1263,17 @@ export class ArchiveCatalogService {
 
   async reconcileLocalCreators(options: {
     rootPath: string;
+    volumeId?: number;
     creators: LocalCreatorReconciliationScope[];
     workFolderName?: string;
     onProgress?: (message: string) => void;
   }): Promise<LocalReconciliationResult> {
-    assertPrimaryOnlyOperationSupportedIn6A(this.database, 'Local creator catalog reconciliation');
     const resolvedRoot = path.resolve(options.rootPath);
+    const resolvedVolumeMatch = options.volumeId !== undefined
+      ? { volumeId: options.volumeId, matched: true }
+      : resolveVolumeIdByRootPath(this.database, resolvedRoot);
+    const scopedVolumeId = resolvedVolumeMatch.matched ? resolvedVolumeMatch.volumeId : undefined;
+    this.assertVolumeEnabledForCatalogReconciliation(scopedVolumeId);
     const rootStat = await fs.lstat(resolvedRoot, { bigint: true });
     if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
       throw new CatalogReconcileSafetyError('图库根目录不是安全的直接文件夹，已中止博主定向对账。');
@@ -1192,7 +1297,7 @@ export class ArchiveCatalogService {
         'SELECT id FROM archive_catalog_creators WHERE id = ?'
       ).get(scope.creatorId) as { id: number } | undefined;
       if (!creator) throw new Error(`博主 ID 不存在：${scope.creatorId}`);
-      const persistent = this.findPersistentLocalFolder(path.join(resolvedRoot, actualFolderName), resolvedRoot);
+      const persistent = this.findPersistentLocalFolder(path.join(resolvedRoot, actualFolderName), resolvedRoot, scopedVolumeId);
       if (persistent && normalizedAbsoluteCreatorPath(persistent.absolute_path) !== normalizedAbsoluteCreatorPath(path.join(resolvedRoot, actualFolderName))) {
         throw new Error('LOCAL_FOLDER_LINK_CONFLICT: persistent path changed; review required before scoped reconciliation');
       }
@@ -1225,6 +1330,7 @@ export class ArchiveCatalogService {
 
     return this.reconcileLocalSnapshots({
       resolvedRoot,
+      volumeId: scopedVolumeId,
       snapshots,
       explicitCreatorIds,
       deactivateMissingCreatorFolders: false,
@@ -1234,6 +1340,7 @@ export class ArchiveCatalogService {
 
   private reconcileLocalSnapshots(input: {
     resolvedRoot: string;
+    volumeId?: number;
     snapshots: LocalCreatorSnapshot[];
     explicitCreatorIds: Map<string, number> | null;
     deactivateMissingCreatorFolders: boolean;
@@ -1253,12 +1360,14 @@ export class ArchiveCatalogService {
       ambiguousWorks: 0
     };
 
+    this.assertVolumeEnabledForCatalogReconciliation(input.volumeId);
+
     withTransaction(this.database, () => {
       const activeCreatorPaths = new Set<string>();
       for (const creatorSnapshot of input.snapshots) {
         activeCreatorPaths.add(creatorSnapshot.relativePath);
         const explicitCreatorId = input.explicitCreatorIds?.get(creatorSnapshot.relativePath);
-        const persistent = this.findPersistentLocalFolder(creatorSnapshot.absolutePath, input.resolvedRoot);
+        const persistent = this.findPersistentLocalFolder(creatorSnapshot.absolutePath, input.resolvedRoot, input.volumeId);
         if (persistent) activeCreatorPaths.add(persistent.relative_path);
         if (persistent && normalizedAbsoluteCreatorPath(persistent.absolute_path) !== normalizedAbsoluteCreatorPath(creatorSnapshot.absolutePath)) {
           result.bridgeReview.push({catalogFolderId:persistent.id,status:'path-changed',candidates:persistent.gallery_folder_id === null ? [] : [persistent.gallery_folder_id]});
@@ -1268,7 +1377,7 @@ export class ArchiveCatalogService {
         // recovery; scanning may not silently relink or clear them.
         if (persistent?.match_method === 'manual-unlinked') {
           result.unmatchedCreatorFolders.push(creatorSnapshot.folderName);
-          const existing = this.listExistingLocalWorkLinks(input.resolvedRoot, creatorSnapshot.relativePath);
+          const existing = this.listExistingLocalWorkLinks(input.resolvedRoot, creatorSnapshot.relativePath, input.volumeId);
           result.localWorks += existing.length;
           result.matchedWorks += existing.filter(row => row.match_status === 'matched').length;
           result.unmatchedWorks += existing.filter(row => row.match_status === 'unmatched').length;
@@ -1288,7 +1397,8 @@ export class ArchiveCatalogService {
 
         const existingLinks = this.listExistingLocalWorkLinks(
           input.resolvedRoot,
-          creatorSnapshot.relativePath
+          creatorSnapshot.relativePath,
+          input.volumeId
         );
 
         const localFolderId = this.upsertLocalCreatorFolder({
@@ -1297,7 +1407,8 @@ export class ArchiveCatalogService {
           snapshot: creatorSnapshot,
           status: creatorStatus,
           method: persistent?.match_method ?? (creatorStatus === 'matched' ? 'normalized-alias' : null),
-          scannedAt
+          scannedAt,
+          volumeId: input.volumeId
         });
         result.bridgeReview.push(...new LocalCreatorFolderBridgeService(this.database).backfill(input.resolvedRoot, [localFolderId])
           .filter(row => row.status !== 'exact'));
@@ -1445,7 +1556,7 @@ export class ArchiveCatalogService {
       }
 
       if (input.deactivateMissingCreatorFolders) {
-        this.deactivateMissingLocalCreatorFolders(input.resolvedRoot, activeCreatorPaths);
+        this.deactivateMissingLocalCreatorFolders(input.resolvedRoot, activeCreatorPaths, input.volumeId);
       }
     });
 
@@ -1597,13 +1708,24 @@ export class ArchiveCatalogService {
     };
   }
 
-  private findPersistentLocalFolder(absolutePath: string, galleryRoot: string) {
+  private findPersistentLocalFolder(absolutePath: string, galleryRoot: string, volumeId?: number) {
     const normalized = normalizedAbsoluteCreatorPath(absolutePath);
-    const matches = (this.database.prepare(`SELECT local.id,local.creator_id,local.absolute_path,local.relative_path,local.match_method,local.gallery_folder_id,folders.folder_path
-      FROM archive_catalog_local_creator_folders local LEFT JOIN folders ON folders.id=local.gallery_folder_id WHERE local.is_active=1`).all() as Array<{
-        id:number;creator_id:number|null;absolute_path:string;relative_path:string;match_method:string|null;gallery_folder_id:number|null;folder_path:string|null
-      }>).filter(row => normalized !== null && (normalizedAbsoluteCreatorPath(row.absolute_path) === normalized
-        || (row.folder_path !== null && normalizedAbsoluteCreatorPath(row.folder_path, galleryRoot) === normalized)));
+    const normalizedRoot = normalizedAbsoluteCreatorPath(galleryRoot);
+    const rows = (
+      volumeId !== undefined
+        ? this.database.prepare(`SELECT local.id,local.creator_id,local.root_path,local.absolute_path,local.relative_path,local.match_method,local.gallery_folder_id,folders.folder_path
+            FROM archive_catalog_local_creator_folders local LEFT JOIN folders ON folders.id=local.gallery_folder_id WHERE local.is_active=1 AND local.volume_id=?`).all(volumeId)
+        : this.database.prepare(`SELECT local.id,local.creator_id,local.root_path,local.absolute_path,local.relative_path,local.match_method,local.gallery_folder_id,folders.folder_path
+            FROM archive_catalog_local_creator_folders local LEFT JOIN folders ON folders.id=local.gallery_folder_id WHERE local.is_active=1`).all()
+    ) as Array<{
+      id:number;creator_id:number|null;root_path:string;absolute_path:string;relative_path:string;match_method:string|null;gallery_folder_id:number|null;folder_path:string|null
+    }>;
+    const matches = rows.filter(row => normalized !== null && (
+      normalizedAbsoluteCreatorPath(row.absolute_path) === normalized
+      || (row.folder_path !== null
+        && (volumeId !== undefined || normalizedAbsoluteCreatorPath(row.root_path) === normalizedRoot)
+        && normalizedAbsoluteCreatorPath(row.folder_path, galleryRoot) === normalized)
+    ));
     if (matches.length > 1) throw new Error('LOCAL_FOLDER_LINK_CONFLICT: multiple exact persistent paths');
     return matches[0];
   }
@@ -1740,7 +1862,36 @@ export class ArchiveCatalogService {
     ).all(creatorId) as RemoteWorkRow[];
   }
 
-  private listExistingLocalWorkLinks(rootPath: string, creatorRelativePath: string): ExistingLocalWorkLink[] {
+  private listExistingLocalWorkLinks(rootPath: string, creatorRelativePath: string, volumeId?: number): ExistingLocalWorkLink[] {
+    if (volumeId !== undefined) {
+      return this.database.prepare(
+        `SELECT
+           local_works.relative_path,
+           local_works.identity_policy,
+           local_works.work_id,
+           local_works.parsed_source_order,
+           local_works.match_status,
+           local_works.match_method,
+           works.creator_id AS work_creator_id,
+           CASE WHEN EXISTS (
+             SELECT 1
+             FROM archive_catalog_source_works source_works
+             JOIN archive_catalog_collections collections
+               ON collections.id = source_works.collection_id
+             WHERE source_works.work_id = local_works.work_id
+               AND source_works.is_active = 1
+               AND collections.is_active = 1
+               AND collections.creator_id = works.creator_id
+           ) THEN 1 ELSE 0 END AS has_active_source
+         FROM archive_catalog_local_creator_folders local_folders
+         JOIN archive_catalog_local_works local_works
+           ON local_works.local_creator_folder_id = local_folders.id
+         LEFT JOIN archive_catalog_works works ON works.id = local_works.work_id
+         WHERE local_folders.volume_id = ?
+           AND local_folders.relative_path = ?
+         ORDER BY local_works.relative_path`
+      ).all(volumeId, creatorRelativePath) as ExistingLocalWorkLink[];
+    }
     return this.database.prepare(
       `SELECT
          local_works.relative_path,
@@ -1793,8 +1944,10 @@ export class ArchiveCatalogService {
     ).run(localFolderId, ...activePaths);
   }
 
-  private deactivateMissingLocalCreatorFolders(rootPath: string, activePaths: Set<string>): void {
-    const resolvedVolume = resolveVolumeIdByRootPath(this.database, rootPath);
+  private deactivateMissingLocalCreatorFolders(rootPath: string, activePaths: Set<string>, volumeId?: number): void {
+    const resolvedVolume = volumeId !== undefined
+      ? { volumeId, matched: true }
+      : resolveVolumeIdByRootPath(this.database, rootPath);
     const scopeClause = resolvedVolume.matched
       ? 'volume_id = ?'
       : 'volume_id = ? AND root_path = ?';

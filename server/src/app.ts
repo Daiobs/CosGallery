@@ -3,6 +3,7 @@ import path from 'node:path';
 
 import express from 'express';
 import { ArchiveMetadataTaskError } from './services/archive-metadata-task-service.js';
+import { CatalogReconcileSafetyError } from './services/archive-catalog-service.js';
 
 import { appConfig, repositoryRoot } from './config/env.js';
 import { DatabaseOpenGuardError, isStoragePersistentWritable } from './db/database-open-guard.js';
@@ -33,6 +34,7 @@ import { InsufficientDiskSpaceError } from './services/disk-space-guard.js';
 import { LibraryRelocationError } from './services/library-relocation-service.js';
 import { ScanControlError } from './services/scan-operation.js';
 import { VolumeAvailabilityError } from './services/volume-resolver.js';
+import { CrossVolumeDuplicateCreatorError } from './services/cross-volume-conflict-service.js';
 import {
   CreatorVolumeInvariantError,
   MultiVolumeOperationUnsupportedError
@@ -170,6 +172,10 @@ export function createApp() {
                 ? { status: error.status, code: error.code, message: error.message }
                 : error instanceof VolumeAvailabilityError
                   ? { status: error.status, code: error.code, message: error.message }
+                  : error instanceof CatalogReconcileSafetyError
+                    ? { status: 409, code: error.code, message: error.message }
+                  : error instanceof CrossVolumeDuplicateCreatorError
+                    ? { status: error.status, code: error.code, message: error.message }
                   : error instanceof MultiVolumeOperationUnsupportedError
                     ? { status: error.status, code: error.code, message: error.message }
                     : error instanceof CreatorVolumeInvariantError

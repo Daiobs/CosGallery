@@ -1362,7 +1362,7 @@ describe.sequential('Wave 6 PR #6A: StorageVolume foundation, 000034 migration &
     env.databaseManager.close();
   });
 
-  it('Governance #3: fails closed on legacy single-volume scan/delete/work-removal/ingest paths when DB contains secondary volume data and preserves Vol 2 removal_operations untouched', async () => {
+  it('Governance #3: unlocks multi-volume scan/catalog/removal in PR #6B while keeping #6C admission/ingest fenced and preserving offline Vol 2 removal_operations untouched', async () => {
     const env = await initIsolatedServer();
     const conn = env.databaseManager.connection;
     const { scannerService } = await import('../src/services/scanner-service.js');
@@ -1429,7 +1429,26 @@ describe.sequential('Wave 6 PR #6A: StorageVolume foundation, 000034 migration &
       )
       .run(localCreatorFolderId, workId, vol2Media.post.id, path.join(vol2Root, 'CreatorV2', 'Work01'), now, now, now);
 
-    // Seed two Vol 2 removal_operations ('executing' and 'committed') that MUST remain untouched!
+    // 1. PR #6B unlocks multi-volume scan, catalog reconciliation, and online work-removal preview on Vol 2!
+    const scanSummary = await scannerService.scanAll('manual');
+    expect(scanSummary?.volumeSummaries?.map((entry) => entry.volumeId)).toEqual([1, 2]);
+    const catResult = await new ArchiveCatalogService(conn).reconcileLocalRoot(vol2Root);
+    expect(catResult.creatorFolders).toBe(1);
+    const workRemoval = new WorkRemovalService(() => conn, permanentDeletionService);
+    const preview = await workRemoval.preview(workId, 'trash');
+    expect(preview.work.id).toBe(workId);
+
+    // 2. PR #6C Local folder admission & local ingest MUST REMAIN fenced with MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A!
+    const admission = new LocalFolderAdmissionService(conn, env.dirs.GALLERY_ROOT);
+    await expect(
+      admission.preview({ creatorId, inputRoot: path.join(root, 'fake-waiting'), directories: ['Work02'] })
+    ).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
+    const ingest = new LocalIngestService(conn);
+    await expect(ingest.scanInbox()).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
+
+    // 3. Seed two Vol 2 removal_operations ('executing' and 'committed'), then unplug Vol 2:
+    //    deletion/work-removal fail closed with 503 VOLUME_OFFLINE (never 500)
+    //    and startup deletion recovery defers Vol 2 while preserving Vol 2 removal_operations & files untouched!
     const execOpId = randomUUID();
     const committedOpId = randomUUID();
     conn
@@ -1440,43 +1459,25 @@ describe.sequential('Wave 6 PR #6A: StorageVolume foundation, 000034 migration &
       )
       .run(execOpId, workId, now, now, committedOpId, workId, now, now);
 
-    // 1. All legacy scanner & catalog reconcile entry points fail closed with MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A!
-    await expect(scannerService.scanAll('manual')).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
-    await expect(scannerService.scanCosCreators(['CreatorV2'])).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
-    await expect(scannerService.rebuildThumbnails()).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
-    await expect(scannerService.scanChangedPaths(['CreatorV2/Work01/v2.jpg'])).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
-    await expect(new ArchiveCatalogService(conn).reconcileLocalRoot(env.dirs.GALLERY_ROOT)).rejects.toMatchObject({
-      code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A'
-    });
-
-    // 2. Permanent deletion & gallery delete on Vol 2 fail closed (and HTTP endpoint returns 409, never 500)!
-    await expect(galleryService.deleteImage(vol2Media.post.id)).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
-    await expect(permanentDeletionService.deletePost(vol2Media.post.id)).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
+    const vol2MovedAway = path.join(root, 'vol-2-gov3-offline');
+    await fs.rename(vol2Root, vol2MovedAway);
+    await expect(galleryService.deleteImage(vol2Media.post.id)).rejects.toMatchObject({ code: 'VOLUME_OFFLINE', status: 503 });
+    await expect(permanentDeletionService.deletePost(vol2Media.post.id)).rejects.toMatchObject({ code: 'VOLUME_OFFLINE', status: 503 });
     const httpDel = await requestTestApp(env.app, 'DELETE', `/api/images/${vol2Media.post.id}`, { 'x-foldergram-intent': '1' });
-    expect(httpDel.status).toBe(409);
-    expect(httpDel.body).toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
+    expect(httpDel.status).toBe(503);
+    expect(httpDel.body).toMatchObject({ code: 'VOLUME_OFFLINE', volumeId: 2, retryable: false });
+    await expect(workRemoval.preview(workId, 'trash')).rejects.toMatchObject({ code: 'VOLUME_OFFLINE', status: 503 });
+    await expect(workRemoval.retry(committedOpId)).rejects.toMatchObject({ code: 'VOLUME_OFFLINE', status: 503 });
 
-    // 3. Work removal preview & retry on Vol 2 fail closed!
-    const workRemoval = new WorkRemovalService(() => conn, permanentDeletionService);
-    await expect(workRemoval.preview(workId, 'trash')).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
-    await expect(workRemoval.retry(committedOpId)).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
-
-    // 4. Local folder admission & local ingest fail closed!
-    const admission = new LocalFolderAdmissionService(conn, env.dirs.GALLERY_ROOT);
-    await expect(
-      admission.preview({ creatorId, inputRoot: path.join(root, 'fake-waiting'), directories: ['Work02'] })
-    ).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
-    const ingest = new LocalIngestService(conn);
-    await expect(ingest.scanInbox()).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
-
-    // 5. Startup deletion recovery preserves Vol 2 removal_operations rows & Vol 2 files 100% untouched!
     await expect(permanentDeletionService.recoverPendingDeletions()).resolves.toBeUndefined();
+    const recoveryStatus = permanentDeletionService.getRecoveryStatus();
+    expect(recoveryStatus.deferredOfflineVolumes.some((v) => v.volumeId === 2 && v.pendingOperationsCount >= 2)).toBe(true);
     const opRows = conn
       .prepare('SELECT operation_id, state, error FROM removal_operations WHERE operation_id IN (?, ?) ORDER BY operation_id')
       .all(execOpId, committedOpId) as Array<{ operation_id: string; state: string; error: string | null }>;
     expect(opRows.find((r) => r.operation_id === execOpId)).toMatchObject({ state: 'executing', error: null });
     expect(opRows.find((r) => r.operation_id === committedOpId)).toMatchObject({ state: 'committed', error: null });
-    await expect(fs.access(vol2Media.absolutePath)).resolves.toBeUndefined();
+    await expect(fs.access(path.join(vol2MovedAway, 'CreatorV2/Work01/v2.jpg'))).resolves.toBeUndefined();
     await expect(fs.access(vol1Media.absolutePath)).resolves.toBeUndefined();
     expect(
       (conn.prepare('SELECT is_deleted FROM images WHERE id = ?').get(vol2Media.image.id) as { is_deleted: number } | undefined)?.is_deleted

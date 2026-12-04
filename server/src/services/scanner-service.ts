@@ -20,7 +20,13 @@ import {
 } from '../constants/app-setting-keys.js';
 import { appConfig } from '../config/env.js';
 import { databaseManager, runInWriteTransaction, withImmediateTransaction } from '../db/database.js';
-import { assertPrimaryOnlyOperationSupportedIn6A } from '../db/storage-volume-bootstrap.js';
+import {
+  normalizeCreatorFolderOccupationKey,
+  PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER,
+  PRIMARY_VOLUME_ID,
+  type StorageVolumeIdentityMeta
+} from '../db/storage-volume-bootstrap.js';
+import { tableExists, tableHasColumn } from '../db/schema-compat.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { runWithAdmissionBarrier } from './local-admission-lock.js';
 import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js';
@@ -91,6 +97,20 @@ import {
 import { storageService } from './storage-service.js';
 import { ServiceShuttingDownError, shutdownCoordinator } from './shutdown-coordinator.js';
 import {
+  volumeRegistryService,
+  type VolumeRuntimeInfo
+} from './volume-registry-service.js';
+import {
+  buildVolumeAvailabilityError,
+  VolumeAvailabilityError
+} from './volume-resolver.js';
+import {
+  CrossVolumeDuplicateCreatorError,
+  detectCrossVolumeCreatorConflicts,
+  type CrossVolumeCreatorConflictEntry,
+  type CrossVolumePreflightReport
+} from './cross-volume-conflict-service.js';
+import {
   assertValidStorageTopology,
   buildAppStorageTopologySnapshot,
   StorageTopologyError
@@ -112,6 +132,7 @@ import { generateAssetKey, getPreviewPathForAssetKey, getThumbnailPathForAssetKe
 import { derivativeStampPath } from '../utils/derivative-spec.js';
 import { resolveTakenAt, serializeImageExifData } from '../utils/exif-utils.js';
 import { resolveOriginalPath } from '../utils/media-paths.js';
+import { sanitizeHostPathsInMessage } from '../utils/path-sanitization.js';
 import {
   getFolderDisplayInfo,
   getRelativeGalleryPath,
@@ -161,13 +182,40 @@ export interface ScopedAdmissionIssue {
 export type {
   ScanSafetyGuardMetrics,
   ScanSafetyGuardReasonCode,
-  ScanSafetyGuardReport
+  ScanSafetyGuardReport,
+  CrossVolumeCreatorConflictEntry
 };
+export { CrossVolumeDuplicateCreatorError };
+
+export interface VolumeScanExecutionSummary {
+  volumeId: number;
+  volumeUuid: string;
+  slug: string;
+  displayName: string;
+  status:
+    | 'completed'
+    | 'completed_with_errors'
+    | 'skipped_offline_preserved'
+    | 'blocked'
+    | 'cancelled'
+    | 'failed';
+  discoveryTrusted: boolean;
+  scannedFiles: number;
+  newFiles: number;
+  updatedFiles: number;
+  removedFiles: number;
+  identityState?: LibraryIdentityState;
+  reasonCode?: string | null;
+  message?: string | null;
+  safetyGuard?: ScanSafetyGuardReport | null;
+}
 
 export type ScanRunResult = ScanRunRecord & {
   identityState?: LibraryIdentityState;
   discoveryTrusted?: boolean;
   safetyGuard?: ScanSafetyGuardReport;
+  volumeSummaries?: VolumeScanExecutionSummary[];
+  rebindCandidates?: CrossVolumeCreatorConflictEntry[];
 };
 
 export interface ScanAndRefreshCatalogOptions extends EnqueueScanOptions {
@@ -188,18 +236,26 @@ export class LibraryRebuildBlockedError extends Error {
   readonly status: number;
 
   constructor(
-    readonly code: LibraryIdentityReasonCode,
+    readonly code: LibraryIdentityReasonCode | 'REBUILD_REQUIRES_ALL_ENABLED_VOLUMES_ONLINE',
     readonly identityState: LibraryIdentityState,
     message: string
   ) {
     super(message);
     this.name = 'LibraryRebuildBlockedError';
-    this.status = identityState === 'missing_root' ? 503 : 409;
+    this.status = identityState === 'missing_root' || code === 'REBUILD_REQUIRES_ALL_ENABLED_VOLUMES_ONLINE' ? 503 : 409;
   }
 }
 
 interface ScanSummary {
   runId?: number;
+  volumeId?: number | null;
+  volumeSummaryJson?: string | null;
+  volumeSummaries?: VolumeScanExecutionSummary[];
+  rebindCandidates?: CrossVolumeCreatorConflictEntry[];
+  completedOnlineVolumeIds?: number[];
+  verifiedAnchorFingerprintByVolumeId?: Record<number, string | null>;
+  verifiedTopLevelDirNamesByVolumeId?: Record<number, string[]>;
+  verifiedWorkRelativePathsByVolumeId?: Record<number, string[]>;
   admissionIssue?: ScopedAdmissionIssue;
   identityState?: LibraryIdentityState;
   discoveryTrusted?: boolean;
@@ -291,6 +347,7 @@ interface ResolvedFolderOptions {
   role?: FolderRole;
   storyOwnerFolderId?: number | null;
   carouselOwnerFolderId?: number | null;
+  volumeId?: number;
 }
 
 interface IndexedFolderScanOptions {
@@ -379,6 +436,11 @@ interface SourceFolderScanResult {
 }
 
 interface ImageProcessingContext {
+  volumeId: number;
+  volumeUuid?: string | null;
+  volumeRoot: string;
+  hasVerifiedVolumeBaseline: boolean;
+  volumeIdentityChanged?: boolean;
   galleryRootChanged: boolean;
   hasStoredGalleryRoot: boolean;
   avifMetadataRepairPending: boolean;
@@ -420,6 +482,7 @@ interface DerivativeProcessingSummary {
 }
 
 interface FullScanContextOptions {
+  volumeId?: number;
   rebuildDerivativeReuseIndex?: RebuildDerivativeReuseIndex;
   isLibraryRebuild?: boolean;
   preservedLibraryIdentity?: { libraryId: string; createdAt: string } | null;
@@ -810,6 +873,7 @@ export class ScanBusyError extends Error {
 }
 
 export interface EnqueueScanOptions extends Partial<FullScanOptions> {
+  volumeId?: number;
   rejectIfBusy?: boolean;
   beforeEnqueue?: () => void;
   confirmMissingDigest?: string;
@@ -1039,6 +1103,94 @@ class ScannerService {
     return 'idle';
   }
 
+  private resolveVolumeRootPath(info: Pick<VolumeRuntimeInfo, 'volume'>): string {
+    return info.volume.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER
+      ? appConfig.galleryRoot
+      : info.volume.root_path;
+  }
+
+  private parseVolumeIdentityMeta(raw: string | null): StorageVolumeIdentityMeta | null {
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as StorageVolumeIdentityMeta;
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private resolveVolumeTargetList(): {
+    snapshot: ReturnType<typeof volumeRegistryService.probeSnapshot>;
+    volumes: VolumeRuntimeInfo[];
+    isMultiVolume: boolean;
+    hasNonOnlineVolume: boolean;
+  } {
+    const db = databaseManager.connection;
+    const snapshot = volumeRegistryService.probeSnapshot(db, {
+      fullIdentityPreflight: true,
+      requireVerifiedIdentity: true,
+      allowV2ReconnectPersist: true,
+      readOnlyProbe: false
+    });
+    if (snapshot.hydrated && snapshot.volumes.length > 0) {
+      const sorted = [...snapshot.volumes].sort(
+        (a, b) => a.volume.sort_order - b.volume.sort_order || a.volume.id - b.volume.id
+      );
+      const isMultiVolume = sorted.length >= 2;
+      const hasNonOnlineVolume = isMultiVolume && sorted.some((entry) => !entry.online);
+      return { snapshot, volumes: sorted, isMultiVolume, hasNonOnlineVolume };
+    }
+    const syntheticPrimary: VolumeRuntimeInfo = {
+      volume: {
+        id: PRIMARY_VOLUME_ID,
+        volume_uuid: 'primary-fallback',
+        slug: 'primary',
+        display_name: 'Primary Library',
+        driver_kind: 'local',
+        root_path: appConfig.galleryRoot,
+        canonical_root_key: normalizePath(appConfig.galleryRoot).toLocaleLowerCase(),
+        last_applied_env_root: appConfig.galleryRoot,
+        legacy_gallery_root: appConfig.galleryRoot,
+        waiting_root_path: null,
+        processing_root_path: null,
+        is_primary: 1,
+        is_enabled: 1,
+        is_writable: 1,
+        is_default_ingest_target: 1,
+        access_mode: 'read_write',
+        identity_meta_json: null,
+        driver_config_json: null,
+        sort_order: 0,
+        last_verified_at: null,
+        last_seen_online_at: null,
+        last_offline_detected_at: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      },
+      state: 'online_uninitialized',
+      online: true,
+      writable: true,
+      blocked: false,
+      offlinePreserved: false,
+      uninitializedMissing: false,
+      indexedFolderCount: 0,
+      indexedImageCount: 0,
+      identityState: 'uninitialized',
+      identityFileStatus: 'absent',
+      anchorVersion: null,
+      sanitizedReason: null,
+      topologyIssues: [],
+      pendingDeletionOpsCount: 0,
+      suggestedNextRootPath: null
+    };
+    return {
+      snapshot,
+      volumes: [syntheticPrimary],
+      isMultiVolume: false,
+      hasNonOnlineVolume: false
+    };
+  }
+
   private resolveScanRunResult(summary: ScanSummary): ScanRunResult | undefined {
     const run =
       summary.runId !== undefined
@@ -1051,13 +1203,14 @@ class ScannerService {
       ...run,
       ...(summary.identityState !== undefined ? { identityState: summary.identityState } : {}),
       ...(summary.discoveryTrusted !== undefined ? { discoveryTrusted: summary.discoveryTrusted } : {}),
-      ...(summary.safetyGuard !== undefined ? { safetyGuard: summary.safetyGuard } : {})
+      ...(summary.safetyGuard !== undefined ? { safetyGuard: summary.safetyGuard } : {}),
+      ...(summary.volumeSummaries !== undefined ? { volumeSummaries: summary.volumeSummaries } : {}),
+      ...(summary.rebindCandidates !== undefined ? { rebindCandidates: summary.rebindCandidates } : {})
     };
   }
 
   async scanAll(reason = 'manual', options: EnqueueScanOptions = {}): Promise<ScanRunResult | undefined> {
     shutdownCoordinator.assertNotDraining('library scan');
-    assertPrimaryOnlyOperationSupportedIn6A(databaseManager.connection, 'Full library scan');
     const resolvedOptions = resolveFullScanOptions({
       allowDerivativeMigration: reason !== 'startup' && !reason.startsWith('watcher'),
       ...options
@@ -1067,6 +1220,7 @@ class ScannerService {
       const deferFinishProgress = Boolean(options.__afterTrustedScanLocked);
       try {
         const scanSummary = await this.performFullScan(reason, resolvedOptions, {
+          volumeId: options.volumeId,
           confirmMissingDigest: options.confirmMissingDigest,
           confirmTtlMs: options.confirmTtlMs,
           deferFinishProgress
@@ -1112,23 +1266,63 @@ class ScannerService {
       ...options,
       __afterTrustedScanLocked: async (scanSummary) => {
         try {
-          const postPreflight = libraryIdentityService.preflight();
-          if (
-            postPreflight.blocking
-            || (scanSummary.verifiedAnchorFingerprint
-              && postPreflight.anchorFingerprint
-              && postPreflight.anchorFingerprint !== scanSummary.verifiedAnchorFingerprint)
-          ) {
-            throw new CatalogReconcileSafetyError(
-              `账本刷新前图库根复核失败（${postPreflight.reasonCode ?? postPreflight.state}），已中止 LocalWork 停用与缺失任务规划。`
-            );
+          const completedIds = scanSummary.completedOnlineVolumeIds;
+          const db = databaseManager.connection;
+          if (completedIds && completedIds.length > 0) {
+            const { volumes } = this.resolveVolumeTargetList();
+            const byId = new Map(volumes.map((entry) => [entry.volume.id, entry]));
+            for (const volId of completedIds) {
+              const info = byId.get(volId);
+              if (!info) continue;
+              const volRoot = this.resolveVolumeRootPath(info);
+              const postPreflight = libraryIdentityService.preflight({
+                database: db,
+                galleryRoot: volRoot,
+                volumeId: info.volume.id,
+                volumeUuid: info.volume.volume_uuid,
+                isPrimary: info.volume.is_primary === 1,
+                storedVolumeMeta: this.parseVolumeIdentityMeta(info.volume.identity_meta_json)
+              });
+              const expectedAnchor = scanSummary.verifiedAnchorFingerprintByVolumeId?.[volId];
+              if (
+                postPreflight.blocking
+                || (expectedAnchor
+                  && postPreflight.anchorFingerprint
+                  && postPreflight.anchorFingerprint !== expectedAnchor)
+              ) {
+                throw new CatalogReconcileSafetyError(
+                  `账本刷新前存储卷 #${volId} 图库根复核失败（${postPreflight.reasonCode ?? postPreflight.state}），已中止 LocalWork 停用与缺失任务规划。`
+                );
+              }
+            }
+          } else {
+            const postPreflight = libraryIdentityService.preflight();
+            if (
+              postPreflight.blocking
+              || (scanSummary.verifiedAnchorFingerprint
+                && postPreflight.anchorFingerprint
+                && postPreflight.anchorFingerprint !== scanSummary.verifiedAnchorFingerprint)
+            ) {
+              throw new CatalogReconcileSafetyError(
+                `账本刷新前图库根复核失败（${postPreflight.reasonCode ?? postPreflight.state}），已中止 LocalWork 停用与缺失任务规划。`
+              );
+            }
           }
 
           archiveCatalog = await new ArchiveCatalogPipelineService().refreshAfterGalleryScan({
             ...options.catalogOptions,
-            expectedTopLevelDirNames: scanSummary.verifiedTopLevelDirNames ?? postPreflight.actualTopLevelDirNames,
+            ...(completedIds && completedIds.length > 0 ? { onlineVolumeIds: completedIds } : {}),
+            ...(scanSummary.verifiedTopLevelDirNames !== undefined
+              ? { expectedTopLevelDirNames: scanSummary.verifiedTopLevelDirNames }
+              : {}),
             ...(scanSummary.verifiedWorkRelativePaths !== undefined
               ? { expectedWorkRelativePaths: scanSummary.verifiedWorkRelativePaths }
+              : {}),
+            ...(scanSummary.verifiedTopLevelDirNamesByVolumeId !== undefined
+              ? { expectedTopLevelDirNamesByVolumeId: scanSummary.verifiedTopLevelDirNamesByVolumeId }
+              : {}),
+            ...(scanSummary.verifiedWorkRelativePathsByVolumeId !== undefined
+              ? { expectedWorkRelativePathsByVolumeId: scanSummary.verifiedWorkRelativePathsByVolumeId }
               : {}),
             verifyGalleryRootIdentity: true
           });
@@ -1177,7 +1371,6 @@ class ScannerService {
     reason = 'local-ingest',
     options: EnqueueScanOptions & { workFolderName?: string } = {}
   ): Promise<CosCreatorScanResult | undefined> {
-    assertPrimaryOnlyOperationSupportedIn6A(databaseManager.connection, 'Creator-scoped scan');
     if (!appConfig.cosGalleryMode) {
       throw new Error('Creator-scoped scans are only available in CosGallery mode');
     }
@@ -1188,11 +1381,45 @@ class ScannerService {
     ) {
       throw new Error('Creator-scoped scans require one or more direct gallery-root directory names');
     }
+    let resolvedWorkVolumeId = options.volumeId;
     if (options.workFolderName !== undefined) {
       if (normalizedCreatorNames.length !== 1) {
         throw new Error('Work-scoped scans require exactly one creator');
       }
-      await this.validateWorkScanScope(normalizedCreatorNames[0]!, options.workFolderName);
+      const { volumes } = this.resolveVolumeTargetList();
+      let targetVolumeInfo =
+        resolvedWorkVolumeId !== undefined
+          ? volumes.find((v) => v.volume.id === resolvedWorkVolumeId)
+          : undefined;
+      if (!targetVolumeInfo) {
+        const db = databaseManager.connection;
+        const folderRow = tableExists(db, 'folders') && tableHasColumn(db, 'folders', 'volume_id')
+          ? (db
+              .prepare("SELECT volume_id FROM folders WHERE role = 'normal' AND LOWER(folder_path) = ? LIMIT 1")
+              .get(normalizedCreatorNames[0]!.toLocaleLowerCase()) as { volume_id: number | null } | undefined)
+          : undefined;
+        if (folderRow?.volume_id) {
+          targetVolumeInfo = volumes.find((v) => v.volume.id === folderRow.volume_id);
+        }
+        if (!targetVolumeInfo) {
+          targetVolumeInfo = volumes.find((v) => {
+            if (!v.online) return false;
+            const candidatePath = path.join(this.resolveVolumeRootPath(v), normalizedCreatorNames[0]!, options.workFolderName!);
+            return fsSync.existsSync(candidatePath);
+          }) ?? volumes.find((v) => v.volume.is_primary === 1) ?? volumes[0];
+        }
+      }
+      if (targetVolumeInfo && !targetVolumeInfo.online) {
+        throw buildVolumeAvailabilityError(targetVolumeInfo);
+      }
+      const workVolumeRoot = targetVolumeInfo ? this.resolveVolumeRootPath(targetVolumeInfo) : appConfig.galleryRoot;
+      resolvedWorkVolumeId = targetVolumeInfo?.volume.id ?? resolvedWorkVolumeId;
+      await this.validateWorkScanScope(
+        normalizedCreatorNames[0]!,
+        options.workFolderName,
+        workVolumeRoot,
+        resolvedWorkVolumeId ?? PRIMARY_VOLUME_ID
+      );
     }
     const resolvedOptions = resolveFullScanOptions({
       repairUnchangedDerivatives: false,
@@ -1202,6 +1429,7 @@ class ScannerService {
     const summary = await this.enqueue(
       reason,
       async () => this.performFullScan(reason, resolvedOptions, {
+        volumeId: resolvedWorkVolumeId,
         creatorNames: normalizedCreatorNames,
         workFolderName: options.workFolderName,
         confirmMissingDigest: options.confirmMissingDigest,
@@ -1214,7 +1442,12 @@ class ScannerService {
     return run && summary.admissionIssue ? { ...run, admissionIssue: summary.admissionIssue } : run;
   }
 
-  private async validateWorkScanScope(creatorName: string, workFolderName: string): Promise<void> {
+  private async validateWorkScanScope(
+    creatorName: string,
+    workFolderName: string,
+    volumeRoot = appConfig.galleryRoot,
+    volumeId = PRIMARY_VOLUME_ID
+  ): Promise<void> {
     const isDirectName = (name: string) => Boolean(name)
       && name === name.trim()
       && name !== '.' && name !== '..'
@@ -1224,13 +1457,15 @@ class ScannerService {
       throw new Error('Work-scoped scans require direct creator and work directory names');
     }
     const compared = (value: string) => process.platform === 'win32' ? value.toLocaleLowerCase() : value;
-    const storedGalleryRoot = appSettingsRepository.get(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY);
-    if (storedGalleryRoot && !areGalleryRootsEquivalent(storedGalleryRoot, appConfig.galleryRoot)) {
-      throw new Error('Work-scoped scans require a full scan after the gallery root changes');
+    if (volumeId === PRIMARY_VOLUME_ID) {
+      const storedGalleryRoot = appSettingsRepository.get(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY);
+      if (storedGalleryRoot && !areGalleryRootsEquivalent(storedGalleryRoot, volumeRoot)) {
+        throw new Error('Work-scoped scans require a full scan after the gallery root changes');
+      }
     }
-    const creatorPath = path.join(appConfig.galleryRoot, creatorName);
+    const creatorPath = path.join(volumeRoot, creatorName);
     const workPath = path.join(creatorPath, workFolderName);
-    const rootRealPath = await fs.realpath(appConfig.galleryRoot);
+    const rootRealPath = await fs.realpath(volumeRoot);
     const directories: Array<[string, string]> = [
       [creatorPath, rootRealPath],
       [workPath, path.join(rootRealPath, creatorName)]
@@ -1244,7 +1479,7 @@ class ScannerService {
       }
     }
     const relativePath = normalizePath(`${creatorName}/${workFolderName}`);
-    if (isHiddenPath(relativePath) || this.isManagedGalleryPath(relativePath)
+    if (isHiddenPath(relativePath) || this.isManagedGalleryPath(relativePath, volumeId)
       || matchesExcludedFolder(relativePath, this.getEffectiveExcludedFolderRules())) {
       throw new Error('Work-scoped scan directory is excluded from the gallery');
     }
@@ -1280,16 +1515,47 @@ class ScannerService {
     }
   }
 
+  private assertAllEnabledVolumesOnlineForRebuild(): void {
+    const { snapshot, volumes } = this.resolveVolumeTargetList();
+    if (snapshot.globalTopologyBlocked) {
+      throw new LibraryRebuildBlockedError(
+        'LIBRARY_ROOT_TOPOLOGY_INVALID',
+        'topology_invalid',
+        'Library rebuild blocked because global storage topology is invalid.'
+      );
+    }
+    const enabledVolumes = volumes.filter((v) => v.volume.is_enabled === 1);
+    const nonOnline = enabledVolumes.filter((v) => !v.online);
+    if (snapshot.hydrated && volumes.length >= 2 && nonOnline.length > 0) {
+      const names = nonOnline.map((v) => v.volume.display_name).join(', ');
+      throw new LibraryRebuildBlockedError(
+        'REBUILD_REQUIRES_ALL_ENABLED_VOLUMES_ONLINE',
+        'missing_root',
+        `Library index rebuild requires all enabled storage volumes to be online; offline/blocked volume(s): ${names}.`
+      );
+    }
+    for (const info of enabledVolumes) {
+      const preflight = libraryIdentityService.preflight({
+        database: databaseManager.connection,
+        galleryRoot: this.resolveVolumeRootPath(info),
+        volumeId: info.volume.id,
+        volumeUuid: info.volume.volume_uuid,
+        isPrimary: info.volume.is_primary === 1,
+        storedVolumeMeta: this.parseVolumeIdentityMeta(info.volume.identity_meta_json)
+      });
+      this.assertRebuildIdentityAllowed(preflight);
+    }
+  }
+
   async rebuildLibraryIndex(reason = 'rebuild'): Promise<ScanRunResult | undefined> {
     shutdownCoordinator.assertNotDraining('library index rebuild');
-    assertPrimaryOnlyOperationSupportedIn6A(databaseManager.connection, 'Library index rebuild');
     maintenanceRepository.assertLibraryIndexResetAllowed();
     assertValidStorageTopology(buildAppStorageTopologySnapshot());
     const storageState = storageService.refreshAvailability();
     if (!storageState.libraryAvailable) {
       throw new Error(storageState.reason ?? 'Configured library storage is unavailable');
     }
-    this.assertRebuildIdentityAllowed(libraryIdentityService.preflight());
+    this.assertAllEnabledVolumesOnlineForRebuild();
     // Backup runs before queue/maintenance/admission locks, so a failed backup
     // cannot clear the index or deadlock recursively with the scan barrier.
     const { createPreRebuildRecoveryPoint } = await import('./application-recovery-service.js');
@@ -1306,7 +1572,6 @@ class ScannerService {
 
   async rebuildThumbnails(reason = 'rebuild-thumbnails'): Promise<ScanRunResult | undefined> {
     shutdownCoordinator.assertNotDraining('thumbnail rebuild');
-    assertPrimaryOnlyOperationSupportedIn6A(databaseManager.connection, 'Thumbnail rebuild');
     assertStoragePersistentWritable(storageService, 'thumbnail rebuild');
     if (this.isLibraryRebuildRequired()) {
       throw new Error(LIBRARY_REBUILD_REQUIRED_MESSAGE);
@@ -1316,23 +1581,30 @@ class ScannerService {
     return this.resolveScanRunResult(summary);
   }
 
-  async scanChangedPaths(relativePaths: string[], reason = 'watcher'): Promise<ScanRunResult | undefined> {
+  async scanChangedPaths(
+    relativePaths: string[],
+    reason = 'watcher',
+    options: { volumeId?: number } = {}
+  ): Promise<ScanRunResult | undefined> {
     shutdownCoordinator.assertNotDraining('incremental library scan');
-    assertPrimaryOnlyOperationSupportedIn6A(databaseManager.connection, 'Incremental library scan');
     if (relativePaths.length === 0) {
       return scanRunRepository.latest();
     }
 
     if (appConfig.cosGalleryMode) {
-      const options = resolveFullScanOptions({
+      const scanOptions = resolveFullScanOptions({
         repairUnchangedDerivatives: false,
         allowDerivativeMigration: false
       });
-      const summary = await this.enqueue(reason, async () => this.performFullScan(reason, options));
+      const summary = await this.enqueue(reason, async () =>
+        this.performFullScan(reason, scanOptions, { volumeId: options.volumeId })
+      );
       return this.resolveScanRunResult(summary);
     }
 
-    const summary = await this.enqueue(reason, async () => this.performIncrementalScan(relativePaths, reason));
+    const summary = await this.enqueue(reason, async () =>
+      this.performIncrementalScan(relativePaths, reason, options.volumeId)
+    );
     return this.resolveScanRunResult(summary);
   }
 
@@ -1526,6 +1798,8 @@ class ScannerService {
   private finishRun(runId: number, summary: ScanSummary): void {
     scanRunRepository.finish(runId, {
       ...summary,
+      volume_id: summary.volumeId,
+      volume_summary_json: summary.volumeSummaryJson,
       finished_at: new Date().toISOString()
     });
     invalidateGalleryStatisticsCache();
@@ -1723,11 +1997,16 @@ class ScannerService {
     await this.resetDerivativeDirectory(appConfig.thumbnailsDir);
   }
 
-  private isManagedGalleryPath(relativePath: string): boolean {
-    const fold = (value:string) => process.platform==='win32' ? value.toLocaleLowerCase() : value;
+  private isManagedGalleryPath(relativePath: string, volumeId?: number): boolean {
+    const fold = (value: string) => (process.platform === 'win32' ? value.toLocaleLowerCase() : value);
     const value = fold(normalizePath(relativePath));
-    const removed = databaseManager.connection.prepare('SELECT relative_path FROM work_removal_paths').all() as Array<{relative_path:string}>;
-    return removed.some(row => value === fold(row.relative_path) || value.startsWith(`${fold(row.relative_path)}/`))
+    const db = databaseManager.connection;
+    const removed = (
+      volumeId !== undefined && tableHasColumn(db, 'work_removal_paths', 'volume_id')
+        ? db.prepare('SELECT relative_path FROM work_removal_paths WHERE volume_id = ?').all(volumeId)
+        : db.prepare('SELECT relative_path FROM work_removal_paths').all()
+    ) as Array<{ relative_path: string }>;
+    return removed.some((row) => value === fold(row.relative_path) || value.startsWith(`${fold(row.relative_path)}/`))
       || matchesRelativeRoot(relativePath, appConfig.managedGalleryRelativeIgnores);
   }
 
@@ -1752,7 +2031,9 @@ class ScannerService {
     currentRelativePath: string | null = null,
     treatStoriesAsFolders = this.shouldTreatStoriesAsFolders(),
     treatCarouselsAsFolders = this.shouldTreatCarouselsAsFolders(),
-    excludedFolderRules = this.getEffectiveExcludedFolderRules()
+    excludedFolderRules = this.getEffectiveExcludedFolderRules(),
+    volumeId?: number,
+    skipTopLevelOccupationKeys?: Set<string>
   ): Promise<void> {
     if (currentRelativePath && matchesExcludedFolder(currentRelativePath, excludedFolderRules)) {
       return;
@@ -1788,7 +2069,14 @@ class ScannerService {
       }
 
       if (entry.isDirectory()) {
-        if (this.isManagedGalleryPath(relativeEntryPath) || matchesExcludedFolder(relativeEntryPath, excludedFolderRules)) {
+        if (
+          !currentRelativePath
+          && skipTopLevelOccupationKeys
+          && skipTopLevelOccupationKeys.has(normalizeCreatorFolderOccupationKey(entry.name))
+        ) {
+          continue;
+        }
+        if (this.isManagedGalleryPath(relativeEntryPath, volumeId) || matchesExcludedFolder(relativeEntryPath, excludedFolderRules)) {
           continue;
         }
 
@@ -1838,7 +2126,9 @@ class ScannerService {
         childDirectory.relativePath,
         treatStoriesAsFolders,
         treatCarouselsAsFolders,
-        excludedFolderRules
+        excludedFolderRules,
+        volumeId,
+        skipTopLevelOccupationKeys
       );
     }
   }
@@ -1952,10 +2242,12 @@ class ScannerService {
         const absolutePath = path.join(sourceFolder.absolutePath, entry.name);
         return {
           absolutePath,
-          relativePath: getRelativeGalleryPath(appConfig.galleryRoot, absolutePath)
+          relativePath: getRelativeGalleryPath(context.volumeRoot, absolutePath)
         };
       }),
-      errors
+      errors,
+      false,
+      context.volumeId
     );
 
     const result = await this.scanIndexedFolderFiles({
@@ -1990,17 +2282,34 @@ class ScannerService {
     return result;
   }
 
-  private async statIndexedFiles(files: IndexedFileReference[], errors: ScanErrorCollector, captureIdentity = false): Promise<StatIndexedFilesResult> {
+  private async statIndexedFiles(
+    files: IndexedFileReference[],
+    errors: ScanErrorCollector,
+    captureIdentity = false,
+    volumeId?: number
+  ): Promise<StatIndexedFilesResult> {
     const activeRelativePaths: string[] = [];
     const discoveredFiles: IndexedFileCandidate[] = [];
     let folderHadErrors = false;
     const isWin32 = process.platform === 'win32';
+    const db = databaseManager.connection;
+    const trashRows = (
+      volumeId !== undefined && tableHasColumn(db, 'folders', 'volume_id')
+        ? db
+            .prepare(
+              `SELECT i.relative_path
+               FROM media_trash_entries AS m
+               JOIN images AS i ON i.id = m.image_id
+               JOIN folders AS f ON f.id = i.folder_id
+               WHERE m.active = 1 AND f.volume_id = ?`
+            )
+            .all(volumeId)
+        : db
+            .prepare('SELECT i.relative_path FROM media_trash_entries m JOIN images i ON i.id = m.image_id WHERE m.active = 1')
+            .all()
+    ) as Array<{ relative_path: string }>;
     const activeMediaTrashPaths = new Set<string>(
-      (
-        databaseManager.connection
-          .prepare('SELECT i.relative_path FROM media_trash_entries m JOIN images i ON i.id = m.image_id WHERE m.active = 1')
-          .all() as Array<{ relative_path: string }>
-      ).map((row) => {
+      trashRows.map((row) => {
         const normalized = normalizePath(row.relative_path);
         return isWin32 ? normalized.toLowerCase() : normalized;
       })
@@ -2017,7 +2326,7 @@ class ScannerService {
       ) {
         return;
       }
-      if (this.isManagedGalleryPath(normalizedRelativePath)) return;
+      if (this.isManagedGalleryPath(normalizedRelativePath, volumeId)) return;
 
       try {
         const identityBefore = captureIdentity ? await fs.lstat(file.absolutePath, { bigint: true }) : undefined;
@@ -2067,7 +2376,8 @@ class ScannerService {
     currentAbsolutePath: string,
     currentRelativePath: string,
     excludedFolderRules: string[],
-    isWorkRoot = false
+    isWorkRoot = false,
+    volumeId?: number
   ): Promise<IndexedFileReference[]> {
     if (matchesExcludedFolder(currentRelativePath, excludedFolderRules)) {
       return [];
@@ -2097,11 +2407,11 @@ class ScannerService {
 
       if (entry.isDirectory()) {
         if (isWorkRoot && entry.name === RETAINED_ORIGINALS_DIRECTORY) continue;
-        if (this.isManagedGalleryPath(relativeEntryPath) || matchesExcludedFolder(relativeEntryPath, excludedFolderRules)) {
+        if (this.isManagedGalleryPath(relativeEntryPath, volumeId) || matchesExcludedFolder(relativeEntryPath, excludedFolderRules)) {
           continue;
         }
 
-        files.push(...await this.collectRecursiveMediaFiles(path.join(currentAbsolutePath, entry.name), relativeEntryPath, excludedFolderRules));
+        files.push(...await this.collectRecursiveMediaFiles(path.join(currentAbsolutePath, entry.name), relativeEntryPath, excludedFolderRules, false, volumeId));
         continue;
       }
 
@@ -2150,7 +2460,7 @@ class ScannerService {
       const relativeEntryPath = normalizePath(`${sourceFolder.relativePath}/${entry.name}`);
       return (
         !isHiddenPath(relativeEntryPath) &&
-        !this.isManagedGalleryPath(relativeEntryPath) &&
+        !this.isManagedGalleryPath(relativeEntryPath, context.volumeId) &&
         !matchesExcludedFolder(relativeEntryPath, excludedFolderRules) &&
         isStoriesFolderName(entry.name)
       );
@@ -2190,7 +2500,7 @@ class ScannerService {
         currentFolder: storiesRelativePath,
         discoveredImages: this.progress.discoveredImages + directStoryFiles.length
       });
-      const statResult = await this.statIndexedFiles(directStoryFiles, errors);
+      const statResult = await this.statIndexedFiles(directStoryFiles, errors, false, context.volumeId);
       const result = await this.scanIndexedFolderFiles({
         folderPath: storiesRelativePath,
         scannedFileCount: directStoryFiles.length,
@@ -2233,7 +2543,7 @@ class ScannerService {
       const capsuleRelativePath = normalizePath(`${storiesRelativePath}/${entry.name}`);
       if (
         isHiddenPath(capsuleRelativePath) ||
-        this.isManagedGalleryPath(capsuleRelativePath) ||
+        this.isManagedGalleryPath(capsuleRelativePath, context.volumeId) ||
         matchesExcludedFolder(capsuleRelativePath, excludedFolderRules)
       ) {
         continue;
@@ -2243,7 +2553,9 @@ class ScannerService {
       const nestedFiles = await this.collectRecursiveMediaFiles(
         path.join(storiesAbsolutePath, entry.name),
         capsuleRelativePath,
-        excludedFolderRules
+        excludedFolderRules,
+        false,
+        context.volumeId
       );
       if (nestedFiles.length === 0) {
         continue;
@@ -2253,7 +2565,7 @@ class ScannerService {
         currentFolder: capsuleRelativePath,
         discoveredImages: this.progress.discoveredImages + nestedFiles.length
       });
-      const statResult = await this.statIndexedFiles(nestedFiles, errors);
+      const statResult = await this.statIndexedFiles(nestedFiles, errors, false, context.volumeId);
       const result = await this.scanIndexedFolderFiles({
         folderPath: capsuleRelativePath,
         scannedFileCount: nestedFiles.length,
@@ -2304,7 +2616,7 @@ class ScannerService {
     workFolderName?: string
   ): Promise<ReservedCarouselScanResult> {
     if (workFolderName !== undefined) {
-      await this.validateWorkScanScope(sourceFolder.relativePath, workFolderName);
+      await this.validateWorkScanScope(sourceFolder.relativePath, workFolderName, context.volumeRoot, context.volumeId);
     }
     const creatorEntries = workFolderName !== undefined
       ? [{ name: workFolderName, isDirectory: () => true }]
@@ -2325,7 +2637,7 @@ class ScannerService {
       existingFolders,
       usedSlugs,
       sourceFolder.relativePath,
-      { role: 'normal' }
+      { role: 'normal', volumeId: context.volumeId }
     ).folder;
     const workEntries = creatorEntries
       .filter((entry) => {
@@ -2333,7 +2645,7 @@ class ScannerService {
         const relativePath = normalizePath(`${sourceFolder.relativePath}/${entry.name}`);
         return (
           !isHiddenPath(relativePath) &&
-          !this.isManagedGalleryPath(relativePath) &&
+          !this.isManagedGalleryPath(relativePath, context.volumeId) &&
           !matchesExcludedFolder(relativePath, excludedFolderRules)
         );
       })
@@ -2354,7 +2666,8 @@ class ScannerService {
         workAbsolutePath,
         workRelativePath,
         excludedFolderRules,
-        true
+        true,
+        context.volumeId
       );
       recursiveFiles.sort((a, b) => compareNaturalFilename(a.relativePath, b.relativePath));
       if (recursiveFiles.length === 0) continue;
@@ -2372,7 +2685,12 @@ class ScannerService {
         discoveredImages: this.progress.discoveredImages + recursiveFiles.length
       });
 
-      const statResult = await this.statIndexedFiles(recursiveFiles, errors, workFolderName !== undefined);
+      const statResult = await this.statIndexedFiles(
+        recursiveFiles,
+        errors,
+        workFolderName !== undefined,
+        context.volumeId
+      );
       if (statResult.folderHadErrors) creatorHadErrors = true;
       const result = await this.scanIndexedFolderFiles({
         folderPath: workRelativePath,
@@ -2447,7 +2765,7 @@ class ScannerService {
       entries: expectedPostTopology,
       pathExists: (relativePath: string) => {
         try {
-          fsSync.lstatSync(resolveOriginalPath(relativePath));
+          fsSync.lstatSync(safeJoin(context.volumeRoot, relativePath));
           return true;
         } catch (error) {
           const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
@@ -2577,7 +2895,7 @@ class ScannerService {
       const relativeEntryPath = normalizePath(`${sourceFolder.relativePath}/${entry.name}`);
       return (
         !isHiddenPath(relativeEntryPath) &&
-        !this.isManagedGalleryPath(relativeEntryPath) &&
+        !this.isManagedGalleryPath(relativeEntryPath, context.volumeId) &&
         !matchesExcludedFolder(relativeEntryPath, excludedFolderRules) &&
         isCarouselsFolderName(entry.name)
       );
@@ -2645,7 +2963,7 @@ class ScannerService {
       const relPath = normalizePath(`${carouselsRelativePath}/${entry.name}`);
       return (
         !isHiddenPath(relPath) &&
-        !this.isManagedGalleryPath(relPath) &&
+        !this.isManagedGalleryPath(relPath, context.volumeId) &&
         !matchesExcludedFolder(relPath, excludedFolderRules)
       );
     });
@@ -2682,7 +3000,9 @@ class ScannerService {
         const nestedMedia = await this.collectRecursiveMediaFiles(
           path.join(postAbsolutePath, nestedDir.name),
           nestedRelPath,
-          excludedFolderRules
+          excludedFolderRules,
+          false,
+          context.volumeId
         );
         if (nestedMedia.length > 0) {
           await warnings.add(
@@ -2717,7 +3037,9 @@ class ScannerService {
       activeCarouselPostPaths.push(postRelativePath);
 
       if (!ownerFolder) {
-        ownerFolder = this.resolveFolder(existingFolders, usedSlugs, sourceFolder.relativePath).folder;
+        ownerFolder = this.resolveFolder(existingFolders, usedSlugs, sourceFolder.relativePath, {
+          volumeId: context.volumeId
+        }).folder;
       }
 
       const directFiles = validEntries.map((e) => {
@@ -2733,7 +3055,7 @@ class ScannerService {
         discoveredImages: this.progress.discoveredImages + directFiles.length
       });
 
-      const statResult = await this.statIndexedFiles(directFiles, errors);
+      const statResult = await this.statIndexedFiles(directFiles, errors, false, context.volumeId);
       await this.validateCarouselDestination(postRelativePath, statResult.discoveredFiles, context);
       const result = await this.scanIndexedFolderFiles({
         folderPath: postRelativePath,
@@ -2829,7 +3151,7 @@ class ScannerService {
       );
       for (const candidate of index.get(signature) ?? []) {
         if (candidate.postId === destinationPost.id) continue;
-        if (await this.scanTask(() => this.pathExists(resolveOriginalPath(candidate.relativePath)))) continue;
+        if (await this.scanTask(() => this.pathExists(safeJoin(context.volumeRoot, candidate.relativePath)))) continue;
         throw new CarouselReconciliationError(
           `Cannot safely reconcile ${sourcePath}: incoming slides match a different indexed post (${candidate.sourcePath}). ` +
           'Move the renamed carousel to a directory name that has not been indexed and scan again.'
@@ -2840,7 +3162,8 @@ class ScannerService {
 
   private async reconcileCarouselPosts(
     discovery: CarouselDiscovery,
-    deferredAbsences?: DeferredAbsencePlan
+    deferredAbsences?: DeferredAbsencePlan,
+    volumeRoot = appConfig.galleryRoot
   ): Promise<void> {
     if (discovery.posts.length === 0 && discovery.scopes.length === 0) {
       return;
@@ -2866,7 +3189,7 @@ class ScannerService {
           !sourceExists.has(owner.id)
         ) {
           // Access failures must abort validation; only confirmed absence permits a rename.
-          sourceExists.set(owner.id, await this.scanTask(() => this.pathExists(resolveOriginalPath(owner.source_path))));
+          sourceExists.set(owner.id, await this.scanTask(() => this.pathExists(safeJoin(volumeRoot, owner.source_path))));
         }
       }
     }
@@ -2993,7 +3316,8 @@ class ScannerService {
         const resolvedFolder = this.resolveFolder(existingFolders, usedSlugs, normalizedFolderPath, {
           role,
           storyOwnerFolderId,
-          carouselOwnerFolderId
+          carouselOwnerFolderId,
+          volumeId: context.volumeId
         });
 
         return {
@@ -3018,7 +3342,8 @@ class ScannerService {
     const resolvedFolder = this.resolveFolder(existingFolders, usedSlugs, normalizedFolderPath, {
       role,
       storyOwnerFolderId,
-      carouselOwnerFolderId
+      carouselOwnerFolderId,
+      volumeId: context.volumeId
     });
     const folder = resolvedFolder.folder;
     let unchangedFiles = 0;
@@ -3054,8 +3379,8 @@ class ScannerService {
       !needsAvifMetadataRepair &&
       shouldSkipFolderBySignature({
         currentSignature: folderSignature.signature,
-        galleryRootChanged: context.galleryRootChanged,
-        hasStoredGalleryRoot: context.hasStoredGalleryRoot,
+        hasVerifiedVolumeBaseline: context.hasVerifiedVolumeBaseline,
+        volumeIdentityChanged: context.volumeIdentityChanged ?? false,
         hasMatchingIndexedFiles,
         repairUnchangedDerivatives: options.repairUnchangedDerivatives,
         storedSignature: storedFolderState?.signature ?? null
@@ -3273,7 +3598,8 @@ class ScannerService {
                 signature: folderSignature.signature,
                 fileCount: folderSignature.fileCount,
                 maxMtimeMs: folderSignature.maxMtimeMs,
-                totalSize: folderSignature.totalSize
+                totalSize: folderSignature.totalSize,
+                volumeId: context.volumeId
               });
               upsertedScanState = true;
             } else if (tail.runDeferredAvatarSync || tail.runErrorAvatarSync) {
@@ -3373,9 +3699,12 @@ class ScannerService {
     };
   }
 
-  private async probeDeferredAbsencePath(relativePath: string): Promise<'absent' | 'present' | { kind: 'io_error'; message: string }> {
+  private async probeDeferredAbsencePath(
+    relativePath: string,
+    volumeRoot = appConfig.galleryRoot
+  ): Promise<'absent' | 'present' | { kind: 'io_error'; message: string }> {
     try {
-      await fs.lstat(resolveOriginalPath(relativePath));
+      await fs.lstat(safeJoin(volumeRoot, relativePath));
       return 'present';
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
@@ -3393,12 +3722,13 @@ class ScannerService {
     relativeDirPath: string,
     isExemptPath: (relativePath: string) => boolean,
     recursive: boolean,
-    isWorkRoot = false
+    isWorkRoot = false,
+    volumeRoot = appConfig.galleryRoot
   ): Promise<{ found: boolean; empty: boolean; ioError?: string }> {
     const queue: Array<{ relativePath: string; absolutePath: string; workRoot: boolean }> = [
       {
         relativePath: normalizePath(relativeDirPath),
-        absolutePath: resolveOriginalPath(relativeDirPath),
+        absolutePath: safeJoin(volumeRoot, relativeDirPath),
         workRoot: isWorkRoot
       }
     ];
@@ -3451,7 +3781,9 @@ class ScannerService {
 
   private async revalidateDeferredAbsencePlanBeforeCommit(
     plan: DeferredAbsencePlan,
-    excludedFolderRules: string[]
+    excludedFolderRules: string[],
+    volumeRoot = appConfig.galleryRoot,
+    volumeId?: number
   ): Promise<{
     drifted: boolean;
     reappearedPaths: string[];
@@ -3477,18 +3809,30 @@ class ScannerService {
       return row?.found === 1;
     };
     const removedRows = hasTable('work_removal_paths')
-      ? (db.prepare('SELECT relative_path FROM work_removal_paths').all() as Array<{ relative_path: string }>)
+      ? ((volumeId !== undefined && tableHasColumn(db, 'work_removal_paths', 'volume_id')
+          ? db.prepare('SELECT relative_path FROM work_removal_paths WHERE volume_id = ?').all(volumeId)
+          : db.prepare('SELECT relative_path FROM work_removal_paths').all()) as Array<{ relative_path: string }>)
       : [];
     const removedPrefixes = removedRows.map((row) => fold(normalizePath(row.relative_path))).filter(Boolean);
     const activeTrashRows = hasTable('media_trash_entries')
-      ? (db
-          .prepare(
-            `SELECT i.relative_path
-             FROM media_trash_entries AS m
-             JOIN images AS i ON i.id = m.image_id
-             WHERE m.active = 1`
-          )
-          .all() as Array<{ relative_path: string }>)
+      ? ((volumeId !== undefined && tableHasColumn(db, 'folders', 'volume_id')
+          ? db
+              .prepare(
+                `SELECT i.relative_path
+                 FROM media_trash_entries AS m
+                 JOIN images AS i ON i.id = m.image_id
+                 JOIN folders AS f ON f.id = i.folder_id
+                 WHERE m.active = 1 AND f.volume_id = ?`
+              )
+              .all(volumeId)
+          : db
+              .prepare(
+                `SELECT i.relative_path
+                 FROM media_trash_entries AS m
+                 JOIN images AS i ON i.id = m.image_id
+                 WHERE m.active = 1`
+              )
+              .all()) as Array<{ relative_path: string }>)
       : [];
     const activeTrashPaths = new Set(activeTrashRows.map((row) => fold(normalizePath(row.relative_path))).filter(Boolean));
 
@@ -3706,7 +4050,7 @@ class ScannerService {
             if (reappearedPaths.size >= REVALIDATION_MAX_REAPPEARED_SAMPLE) truncatedReappeared = true;
             return;
           }
-          const dirOutcome = await this.probeDeferredAbsencePath(dirPath);
+          const dirOutcome = await this.probeDeferredAbsencePath(dirPath, volumeRoot);
           if (dirOutcome === 'absent') {
             prunedDirPrefixes.push(fold(dirPath));
             return;
@@ -3716,7 +4060,7 @@ class ScannerService {
             prunedDirPrefixes.push(fold(dirPath));
             return;
           }
-          const mediaCheck = await this.hasSupportedMediaInDirectory(dirPath, isExemptPath, spec.recursive, spec.isWorkRoot);
+          const mediaCheck = await this.hasSupportedMediaInDirectory(dirPath, isExemptPath, spec.recursive, spec.isWorkRoot, volumeRoot);
           if (mediaCheck.ioError) {
             ioErrors.push({ relativePath: dirPath, message: mediaCheck.ioError });
             prunedDirPrefixes.push(fold(dirPath));
@@ -3759,7 +4103,7 @@ class ScannerService {
           if (reappearedPaths.size >= REVALIDATION_MAX_REAPPEARED_SAMPLE) truncatedReappeared = true;
           return;
         }
-        const outcome = await this.probeDeferredAbsencePath(relativePath);
+        const outcome = await this.probeDeferredAbsencePath(relativePath, volumeRoot);
         if (outcome === 'present') {
           if (reappearedPaths.size < REVALIDATION_MAX_REAPPEARED_SAMPLE) {
             reappearedPaths.add(relativePath);
@@ -3779,7 +4123,7 @@ class ScannerService {
               return;
             }
             if (filesInDir.length >= REVALIDATION_READDIR_BATCH_THRESHOLD) {
-              const absDir = parentDir === '.' ? appConfig.galleryRoot : resolveOriginalPath(parentDir);
+              const absDir = parentDir === '.' ? volumeRoot : safeJoin(volumeRoot, parentDir);
               let entryNames: string[];
               try {
                 entryNames = await fs.readdir(absDir);
@@ -3811,7 +4155,7 @@ class ScannerService {
             }
 
             if (filesInDir.length >= 2 && parentDir !== '.') {
-              const parentOutcome = await this.probeDeferredAbsencePath(parentDir);
+              const parentOutcome = await this.probeDeferredAbsencePath(parentDir, volumeRoot);
               if (parentOutcome === 'absent') {
                 return;
               }
@@ -3844,20 +4188,57 @@ class ScannerService {
   }
 
   /**
-   * Synchronous root-identity gate run right before commitDeferredAbsences() / commitDeferredScanStatesOnly()
-   * with zero async gap between preflight() and the SQLite commit transaction (CG-R17-03 / CG5-06).
+   * Synchronous zero-await per-volume identity gate run immediately before
+   * commitDeferredAbsences() / commitDeferredScanStatesOnly() (RFC §2.4 / CG-R17-03 / CG5-06).
+   * Verifies:
+   *  1. Root directory lstatSync (non-symlink, directory, exact dev/ino & realPath match).
+   *  2. Optional .cosgallery-library-identity.json (libraryId + volumeUuid) via preflight().
+   *  3. At least 1 still-online surviving top-level anchor directory via synchronous lstatSync.
    */
-  private verifyCommitRootIdentity(
+  private verifyCommitVolumeIdentity(
+    volume: VolumeRuntimeInfo | null,
+    volumeRoot: string,
     referencePreflight: LibraryIdentityPreflightResult,
     coverageBaseline: ReturnType<typeof captureScanCoverageBaseline>,
     resolvedAbsences: ReturnType<typeof resolveDeferredAbsences>,
     summary: ScanSummary,
     errors: ScanErrorCollector,
-    phaseDetail: string
+    phaseDetail: string,
+    survivingAnchorNames: string[] = []
   ): { blocked: boolean; preflight: LibraryIdentityPreflightResult } {
-    const commitPreflight = libraryIdentityService.preflight();
+    const commitPreflight = libraryIdentityService.preflight({
+      database: databaseManager.connection,
+      galleryRoot: volumeRoot,
+      ...(volume
+        ? {
+            volumeId: volume.volume.id,
+            volumeUuid: volume.volume.volume_uuid,
+            isPrimary: volume.volume.is_primary === 1,
+            storedVolumeMeta: this.parseVolumeIdentityMeta(volume.volume.identity_meta_json)
+          }
+        : {})
+    });
+
+    let survivingAnchorMissing = false;
+    if (!commitPreflight.blocking && survivingAnchorNames.length > 0) {
+      let foundAnchor = false;
+      for (const anchorName of survivingAnchorNames.slice(0, 5)) {
+        try {
+          const stat = fsSync.lstatSync(path.join(volumeRoot, anchorName));
+          if (stat.isDirectory() && !stat.isSymbolicLink()) {
+            foundAnchor = true;
+            break;
+          }
+        } catch {
+          // Try next surviving anchor sample.
+        }
+      }
+      survivingAnchorMissing = !foundAnchor;
+    }
+
     const drifted = Boolean(
       commitPreflight.blocking
+      || survivingAnchorMissing
       || (referencePreflight.anchorFingerprint
         && commitPreflight.anchorFingerprint
         && commitPreflight.anchorFingerprint !== referencePreflight.anchorFingerprint)
@@ -3867,25 +4248,33 @@ class ScannerService {
       || (referencePreflight.rootInode
         && commitPreflight.rootInode
         && commitPreflight.rootInode !== referencePreflight.rootInode)
+      || (referencePreflight.galleryRootRealPath
+        && commitPreflight.galleryRootRealPath
+        && (process.platform === 'win32'
+          ? referencePreflight.galleryRootRealPath.toLocaleLowerCase() !== commitPreflight.galleryRootRealPath.toLocaleLowerCase()
+          : referencePreflight.galleryRootRealPath !== commitPreflight.galleryRootRealPath))
     );
     if (!drifted) {
       return { blocked: false, preflight: commitPreflight };
     }
     const code: ScanSafetyGuardReasonCode = commitPreflight.reasonCode ?? 'LIBRARY_IDENTITY_MISMATCH';
-    const message = commitPreflight.detail
-      ?? commitPreflight.sanitizedReason
-      ?? `Library root verification failed ${phaseDetail}; deferred removals were withheld.`;
-    summary.identityState = commitPreflight.state;
+    const message = survivingAnchorMissing
+      ? `Surviving volume anchor directory disappeared ${phaseDetail}; deferred removals were withheld.`
+      : (commitPreflight.detail
+        ?? commitPreflight.sanitizedReason
+        ?? `Library root verification failed ${phaseDetail}; deferred removals were withheld.`);
+    summary.identityState = commitPreflight.blocking ? commitPreflight.state : 'identity_mismatch';
     summary.safetyGuard = {
       blocked: true,
       code,
       rule: 'IDENTITY',
       message,
-      identityState: commitPreflight.state,
+      identityState: summary.identityState,
       canConfirm: false,
       missingDigest: null,
       missingDigestExpiresAt: null,
       partialWriteWithoutAbsenceCommit: summary.new_files > 0 || summary.updated_files > 0,
+      ...(volume ? { volumeId: volume.volume.id, volumeUuid: volume.volume.volume_uuid } : {}),
       metrics: {
         indexedActiveCreators: coverageBaseline.indexedActiveCreators,
         discoveredActiveCreators: Math.max(0, coverageBaseline.indexedActiveCreators - resolvedAbsences.unexplainedMissingCreators.length),
@@ -3902,6 +4291,198 @@ class ScannerService {
     summary.status = commitPreflight.state === 'missing_root' ? 'skipped_unavailable' : 'failed';
     summary.error_text = `[SAFETY_GUARD:${code}] ${message}`;
     return { blocked: true, preflight: commitPreflight };
+  }
+
+  private verifyPreCommitCrossVolumeState(input: {
+    volume: VolumeRuntimeInfo;
+    isMultiVolume: boolean;
+    excludedFolderRules: string[];
+    effectiveSingleCreatorWipeWorkThreshold: number;
+    commitPreflight: LibraryIdentityPreflightResult;
+    coverageBaseline: ReturnType<typeof captureScanCoverageBaseline>;
+    resolvedAbsences: ReturnType<typeof resolveDeferredAbsences>;
+    summary: ScanSummary;
+    errors: ScanErrorCollector;
+  }): { blocked: boolean; drifted: boolean; warningMessage: string | null } {
+    if (!input.isMultiVolume || !input.resolvedAbsences.hasPendingAbsences) {
+      return { blocked: false, drifted: false, warningMessage: null };
+    }
+
+    const db = databaseManager.connection;
+    const volumeId = input.volume.volume.id;
+    const volumeUuid = input.volume.volume.volume_uuid;
+    const affectedCreatorKeys = new Set<string>();
+    for (const p of input.resolvedAbsences.missingFolderPaths) {
+      const k = normalizeCreatorFolderOccupationKey(p);
+      if (k) affectedCreatorKeys.add(k);
+    }
+    for (const p of input.resolvedAbsences.missingPostPaths) {
+      const k = normalizeCreatorFolderOccupationKey(p);
+      if (k) affectedCreatorKeys.add(k);
+    }
+    for (const p of input.resolvedAbsences.missingImagePaths) {
+      const k = normalizeCreatorFolderOccupationKey(p);
+      if (k) affectedCreatorKeys.add(k);
+    }
+    for (const p of input.resolvedAbsences.unexplainedMissingCreators) {
+      const k = normalizeCreatorFolderOccupationKey(p);
+      if (k) affectedCreatorKeys.add(k);
+    }
+
+    const liveSnap = volumeRegistryService.probeSnapshot(db, {
+      fullIdentityPreflight: false,
+      requireVerifiedIdentity: true,
+      readOnlyProbe: true
+    });
+    const enabledOthers = liveSnap.volumes.filter(
+      (entry) => entry.volume.id !== volumeId && entry.volume.is_enabled === 1
+    );
+
+    let siblingBecameNonOnline = enabledOthers.some((entry) => !entry.online);
+    const movedMatches: Array<{ folderName: string; targetVolumeName: string }> = [];
+
+    for (const other of enabledOthers) {
+      if (!other.online) {
+        continue;
+      }
+      const otherRoot = this.resolveVolumeRootPath(other);
+      let entries: fsSync.Dirent[];
+      try {
+        entries = fsSync.readdirSync(otherRoot, { withFileTypes: true });
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+        if (code === 'ENOENT') {
+          siblingBecameNonOnline = true;
+          continue;
+        }
+        const message = `Pre-commit cross-volume occupancy check failed while reading sibling storage volume "${other.volume.display_name}"${code ? ` (${code})` : ''}; all deferred soft-deletes, Post retirements, and folder-state commits were withheld.`;
+        input.summary.safetyGuard = {
+          blocked: true,
+          code: 'DISCOVERY_IO_ERROR',
+          rule: 'R5',
+          message,
+          identityState: input.commitPreflight.state,
+          canConfirm: false,
+          missingDigest: null,
+          missingDigestExpiresAt: null,
+          partialWriteWithoutAbsenceCommit: input.summary.new_files > 0 || input.summary.updated_files > 0,
+          volumeId,
+          volumeUuid,
+          metrics: {
+            indexedActiveCreators: input.coverageBaseline.indexedActiveCreators,
+            discoveredActiveCreators: Math.max(
+              0,
+              input.coverageBaseline.indexedActiveCreators - input.resolvedAbsences.unexplainedMissingCreators.length
+            ),
+            unexplainedMissingCreators: input.resolvedAbsences.unexplainedMissingCreators.length,
+            indexedActiveWorks: input.coverageBaseline.indexedActiveWorks,
+            unexplainedMissingWorks: input.resolvedAbsences.unexplainedMissingWorks.length,
+            indexedActiveImages: input.coverageBaseline.indexedActiveImages,
+            unexplainedMissingImages: input.resolvedAbsences.unexplainedMissingImages.length,
+            wipedCreators: input.resolvedAbsences.wipedCreators,
+            ioErrorCount: Math.max(1, input.errors.operationalErrorCount)
+          }
+        };
+        input.summary.discoveryTrusted = false;
+        input.summary.status = 'failed';
+        input.summary.error_text = `[SAFETY_GUARD:DISCOVERY_IO_ERROR] ${message}`;
+        return { blocked: true, drifted: false, warningMessage: null };
+      }
+
+      if (affectedCreatorKeys.size === 0) {
+        continue;
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+        const normalized = normalizePath(entry.name);
+        if (
+          !normalized
+          || isHiddenPath(normalized)
+          || matchesRelativeRoot(normalized, appConfig.managedGalleryRelativeIgnores)
+          || matchesExcludedFolder(normalized, input.excludedFolderRules)
+        ) {
+          continue;
+        }
+        const key = normalizeCreatorFolderOccupationKey(normalized);
+        if (key && affectedCreatorKeys.has(key)) {
+          movedMatches.push({
+            folderName: normalized,
+            targetVolumeName: other.volume.display_name
+          });
+        }
+      }
+    }
+
+    if (movedMatches.length > 0) {
+      const sample = movedMatches
+        .slice(0, 5)
+        .map((m) => `"${m.folderName}" -> "${m.targetVolumeName}"`)
+        .join(', ');
+      const warningMessage = `[REBIND_CANDIDATE_CONFIRMED_ABSENT] Deferred absence commit withheld: creator directory moved across volumes before commit (${sample}); protected from soft-delete pending safe creator rebind.`;
+      return { blocked: false, drifted: true, warningMessage };
+    }
+
+    if (
+      siblingBecameNonOnline
+      && input.effectiveSingleCreatorWipeWorkThreshold > 1
+      && input.resolvedAbsences.unexplainedMissingCreators.length > 0
+    ) {
+      const sampleCreators = input.resolvedAbsences.unexplainedMissingCreators.slice(0, 5).join(', ');
+      const message = `A sibling storage volume became offline/blocked before absence commit while whole creator directory disappeared (${sampleCreators}); deferred removals were withheld under dynamic R4=1 protection. Reconnect the offline volume for safe rebind before confirming any deletion.`;
+      input.summary.safetyGuard = {
+        blocked: true,
+        code: 'SINGLE_CREATOR_WIPED',
+        rule: 'R4',
+        message,
+        identityState: input.commitPreflight.state,
+        canConfirm: false,
+        missingDigest: null,
+        missingDigestExpiresAt: null,
+        partialWriteWithoutAbsenceCommit: input.summary.new_files > 0 || input.summary.updated_files > 0,
+        volumeId,
+        volumeUuid,
+        metrics: {
+          indexedActiveCreators: input.coverageBaseline.indexedActiveCreators,
+          discoveredActiveCreators: Math.max(
+            0,
+            input.coverageBaseline.indexedActiveCreators - input.resolvedAbsences.unexplainedMissingCreators.length
+          ),
+          unexplainedMissingCreators: input.resolvedAbsences.unexplainedMissingCreators.length,
+          indexedActiveWorks: input.coverageBaseline.indexedActiveWorks,
+          unexplainedMissingWorks: input.resolvedAbsences.unexplainedMissingWorks.length,
+          indexedActiveImages: input.coverageBaseline.indexedActiveImages,
+          unexplainedMissingImages: input.resolvedAbsences.unexplainedMissingImages.length,
+          wipedCreators: input.resolvedAbsences.unexplainedMissingCreators,
+          ioErrorCount: input.errors.operationalErrorCount
+        }
+      };
+      input.summary.discoveryTrusted = false;
+      input.summary.status = 'failed';
+      input.summary.error_text = `[SAFETY_GUARD:SINGLE_CREATOR_WIPED] ${message}`;
+      return { blocked: true, drifted: false, warningMessage: null };
+    }
+
+    return { blocked: false, drifted: false, warningMessage: null };
+  }
+
+  private verifyCommitRootIdentity(
+    referencePreflight: LibraryIdentityPreflightResult,
+    coverageBaseline: ReturnType<typeof captureScanCoverageBaseline>,
+    resolvedAbsences: ReturnType<typeof resolveDeferredAbsences>,
+    summary: ScanSummary,
+    errors: ScanErrorCollector,
+    phaseDetail: string
+  ): { blocked: boolean; preflight: LibraryIdentityPreflightResult } {
+    return this.verifyCommitVolumeIdentity(
+      null,
+      appConfig.galleryRoot,
+      referencePreflight,
+      coverageBaseline,
+      resolvedAbsences,
+      summary,
+      errors,
+      phaseDetail
+    );
   }
 
   private invalidateDriftedScanStates(plan: DeferredAbsencePlan): void {
@@ -3930,7 +4511,10 @@ class ScannerService {
     });
   }
 
-  private commitDeferredAbsences(plan: DeferredAbsencePlan): { removedFiles: number; removedFolderStateRows: number } {
+  private commitDeferredAbsences(
+    plan: DeferredAbsencePlan,
+    volumeId = PRIMARY_VOLUME_ID
+  ): { removedFiles: number; removedFolderStateRows: number } {
     return withImmediateTransaction(databaseManager.connection, () => {
       // Run any deferred legacy-post topology retirements atomically inside this transaction (using SAVEPOINT).
       for (const topologyCommit of plan.deferredTopologyCommits) {
@@ -3941,7 +4525,7 @@ class ScannerService {
       let removedFolderStateRows = 0;
 
       if (plan.softDeleteReservedCarouselsForLegacyMode) {
-        postRepository.softDeleteReservedCarouselsForLegacyMode();
+        postRepository.softDeleteReservedCarouselsForLegacyMode(volumeId);
       }
 
       const activeReservedCarouselsByOwner = new Map<number, string[]>();
@@ -3999,24 +4583,27 @@ class ScannerService {
       }
 
       for (const stateUpsert of plan.pendingScanStateUpserts) {
-        folderScanStateRepository.upsert(stateUpsert);
+        folderScanStateRepository.upsert({ ...stateUpsert, volumeId });
       }
 
       if (plan.deleteMissingScanStateActivePaths !== null) {
-        removedFolderStateRows = folderScanStateRepository.deleteMissing(plan.deleteMissingScanStateActivePaths);
+        removedFolderStateRows = folderScanStateRepository.deleteMissing(
+          plan.deleteMissingScanStateActivePaths,
+          volumeId
+        );
       }
 
       return { removedFiles, removedFolderStateRows };
     });
   }
 
-  private commitDeferredScanStatesOnly(plan: DeferredAbsencePlan): void {
+  private commitDeferredScanStatesOnly(plan: DeferredAbsencePlan, volumeId = PRIMARY_VOLUME_ID): void {
     if (plan.pendingScanStateUpserts.length === 0) {
       return;
     }
     withImmediateTransaction(databaseManager.connection, () => {
       for (const stateUpsert of plan.pendingScanStateUpserts) {
-        folderScanStateRepository.upsert(stateUpsert);
+        folderScanStateRepository.upsert({ ...stateUpsert, volumeId });
       }
     });
   }
@@ -4028,7 +4615,7 @@ class ScannerService {
     if (!storageState.libraryAvailable) {
       throw new Error(storageState.reason ?? 'Configured library storage is unavailable');
     }
-    this.assertRebuildIdentityAllowed(libraryIdentityService.preflight());
+    this.assertAllEnabledVolumesOnlineForRebuild();
 
     log.info(
       joinLogParts([
@@ -4043,7 +4630,7 @@ class ScannerService {
     maintenanceRepository.resetLibraryIndex();
     appSettingsRepository.remove(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY);
     appSettingsRepository.remove(LIBRARY_IDENTITY_SETTING_KEY);
-    libraryIdentityService.resetSessionBaseline(databaseManager.connection, appConfig.galleryRoot);
+    libraryIdentityService.resetSessionBaseline(databaseManager.connection);
 
     const summary = await this.performFullScan(reason, options, {
       rebuildDerivativeReuseIndex,
@@ -4089,36 +4676,91 @@ class ScannerService {
       return this.finishUnavailableRun(runId, reason, storageState);
     }
 
-    const identityPreflight = libraryIdentityService.preflight();
-    if (identityPreflight.blocking) {
-      return this.finishIdentityBlockedRun(runId, reason, identityPreflight);
+    const { snapshot, volumes, isMultiVolume } = this.resolveVolumeTargetList();
+    if (!isMultiVolume) {
+      const identityPreflight = libraryIdentityService.preflight();
+      if (identityPreflight.blocking) {
+        return this.finishIdentityBlockedRun(runId, reason, identityPreflight);
+      }
     }
+
+    const enabledVolumes = volumes.filter((entry) => entry.volume.is_enabled === 1);
+    const onlineVolumes = enabledVolumes.filter((entry) => entry.online);
+    const volumeSummaries: VolumeScanExecutionSummary[] = [];
+    for (const entry of enabledVolumes) {
+      if (!entry.online) {
+        volumeSummaries.push({
+          volumeId: entry.volume.id,
+          volumeUuid: entry.volume.volume_uuid,
+          slug: entry.volume.slug,
+          displayName: entry.volume.display_name,
+          status: entry.offlinePreserved ? 'skipped_offline_preserved' : 'blocked',
+          discoveryTrusted: entry.offlinePreserved,
+          scannedFiles: 0,
+          newFiles: 0,
+          updatedFiles: 0,
+          removedFiles: 0,
+          identityState: entry.identityState,
+          reasonCode: entry.offlinePreserved ? 'VOLUME_OFFLINE' : 'VOLUME_IDENTITY_BLOCKED',
+          message: entry.sanitizedReason
+        });
+      }
+    }
+
+    if (onlineVolumes.length === 0) {
+      summary.volumeSummaries = volumeSummaries;
+      summary.volumeSummaryJson = JSON.stringify({ volumes: volumeSummaries });
+      return this.finishUnavailableRun(runId, reason, storageState);
+    }
+
+    const allVolumesOnline = !snapshot.hydrated || volumes.every((entry) => entry.online);
+    const volumeRootById = new Map<number, string>(
+      onlineVolumes.map((entry) => [entry.volume.id, this.resolveVolumeRootPath(entry)])
+    );
 
     this.beginProgress(reason, runId);
     log.info(
       joinLogParts([
         'Rebuild thumbnails',
         formatStep('reason', reason),
-        formatStep('root', normalizePath(appConfig.galleryRoot)),
+        formatStep('online-volumes', onlineVolumes.length),
         formatStep('media-errors', appConfig.scanMediaErrorMode)
       ])
     );
 
     try {
-      const indexedImages = imageRepository.listActive();
+      const onlineIds = onlineVolumes.map((entry) => entry.volume.id);
+      const db = databaseManager.connection;
+      const indexedImages = (
+        isMultiVolume && tableHasColumn(db, 'folders', 'volume_id')
+          ? db
+              .prepare(
+                `SELECT i.*, f.volume_id AS owner_volume_id
+                 FROM images AS i
+                 JOIN folders AS f ON f.id = i.folder_id
+                 WHERE i.is_deleted = 0 AND f.volume_id IN (${onlineIds.map(() => '?').join(', ')})
+                 ORDER BY i.id ASC`
+              )
+              .all(...onlineIds)
+          : imageRepository.listActive().map((img) => ({ ...img, owner_volume_id: PRIMARY_VOLUME_ID }))
+      ) as Array<ImageRecord & { owner_volume_id?: number }>;
+
       const indexedFolders = new Set(
         indexedImages
           .map((image) => getSourceFolderPathFromRelativePath(image.relative_path))
           .filter((folderPath): folderPath is string => Boolean(folderPath))
       );
-      const derivativeJobs: DerivativeJob[] = indexedImages.map((image) => ({
-        absolutePath: resolveOriginalPath(image.relative_path),
-        relativePath: image.relative_path,
-        thumbnailPath: image.thumbnail_path,
-        previewPath: image.preview_path,
-        force: true,
-        kind: 'thumbnail'
-      }));
+      const derivativeJobs: DerivativeJob[] = indexedImages.map((image) => {
+        const ownerRoot = volumeRootById.get(image.owner_volume_id ?? PRIMARY_VOLUME_ID) ?? appConfig.galleryRoot;
+        return {
+          absolutePath: safeJoin(ownerRoot, image.relative_path),
+          relativePath: image.relative_path,
+          thumbnailPath: image.thumbnail_path,
+          previewPath: image.preview_path,
+          force: true,
+          kind: 'thumbnail'
+        };
+      });
 
       summary.scanned_files = indexedImages.length;
       this.setProgress({
@@ -4137,8 +4779,31 @@ class ScannerService {
       });
 
       assertValidStorageTopology(buildAppStorageTopologySnapshot());
-      await this.clearThumbnailCache();
+      // Only wipe the shared thumbnail directory when ALL volumes are online;
+      // when any volume is offline/disabled/blocked, preserve its cached thumbnails intact.
+      if (allVolumesOnline) {
+        await this.clearThumbnailCache();
+      }
       derivativeSummary = await this.processDerivativeJobs(derivativeJobs, errors);
+
+      for (const entry of onlineVolumes) {
+        const count = indexedImages.filter((img) => (img.owner_volume_id ?? PRIMARY_VOLUME_ID) === entry.volume.id).length;
+        volumeSummaries.push({
+          volumeId: entry.volume.id,
+          volumeUuid: entry.volume.volume_uuid,
+          slug: entry.volume.slug,
+          displayName: entry.volume.display_name,
+          status: errors.hasErrors ? 'completed_with_errors' : 'completed',
+          discoveryTrusted: !errors.hasErrors,
+          scannedFiles: count,
+          newFiles: 0,
+          updatedFiles: 0,
+          removedFiles: 0,
+          identityState: entry.identityState
+        });
+      }
+      summary.volumeSummaries = volumeSummaries;
+      summary.volumeSummaryJson = JSON.stringify({ volumes: volumeSummaries });
     } catch (error) {
       if (error instanceof StorageTopologyError) {
         summary.status = 'failed';
@@ -4171,17 +4836,75 @@ class ScannerService {
     return summary;
   }
 
-  private async performFullScan(
-    reason: string,
-    options: FullScanOptions,
-    contextOptions: FullScanContextOptions = {}
-  ): Promise<ScanSummary> {
-    assertStoragePersistentWritable(storageService, 'full library scan');
-    const runId = scanRunRepository.start();
-    const summary = createEmptySummary();
-    summary.runId = runId;
-    const errors = new ScanErrorCollector(runId, reason);
-    const warnings = new ScanErrorCollector(runId, reason, 'warning');
+  private async performSingleVolumeScan(input: {
+    runId: number;
+    reason: string;
+    options: FullScanOptions;
+    contextOptions: FullScanContextOptions;
+    volume: VolumeRuntimeInfo;
+    volumeRoot: string;
+    isMultiVolume: boolean;
+    multiVolumeHasNonOnline: boolean;
+    crossVolumePreflight: CrossVolumePreflightReport;
+    errors: ScanErrorCollector;
+    warnings: ScanErrorCollector;
+    excludedFolderRules: string[];
+    treatStoriesAsFolders: boolean;
+    treatCarouselsAsFolders: boolean;
+    avifMetadataRepairPending: boolean;
+    migrationComplete: boolean;
+    usedSlugs: Set<string>;
+    isControllableFullScan: boolean;
+  }): Promise<{
+    volumeSummary: VolumeScanExecutionSummary;
+    absenceGatePassed: boolean;
+    absenceDriftDetected: boolean;
+    absenceDriftMessage: string | null;
+    admissionIssue?: ScopedAdmissionIssue;
+    verifiedAnchorFingerprint: string | null;
+    verifiedTopLevelDirNames: string[];
+    verifiedWorkRelativePaths?: string[];
+    derivativeSummary: DerivativeProcessingSummary;
+  }> {
+    const {
+      reason,
+      options,
+      contextOptions,
+      volume,
+      volumeRoot,
+      isMultiVolume,
+      multiVolumeHasNonOnline,
+      crossVolumePreflight,
+      errors,
+      warnings,
+      excludedFolderRules,
+      treatStoriesAsFolders,
+      treatCarouselsAsFolders,
+      avifMetadataRepairPending,
+      migrationComplete,
+      usedSlugs
+    } = input;
+
+    const db = databaseManager.connection;
+    const volumeId = volume.volume.id;
+    const volumeUuid = volume.volume.volume_uuid;
+    const isPrimary = volume.volume.is_primary === 1;
+    const storedVolumeMeta = this.parseVolumeIdentityMeta(volume.volume.identity_meta_json);
+    const operation = this.activeOperation;
+    const eager = appConfig.derivativeMode !== 'lazy';
+    const workScoped = contextOptions.workFolderName !== undefined;
+    const scopedCreatorNames = contextOptions.creatorNames
+      ? new Set(contextOptions.creatorNames.map((name) => normalizePath(name).toLocaleLowerCase()))
+      : null;
+    const scanScopeKey = workScoped
+      ? `vol:${volumeId}:work:${normalizePath(contextOptions.creatorNames?.[0] ?? '')}/${normalizePath(contextOptions.workFolderName ?? '')}`
+      : scopedCreatorNames
+        ? `vol:${volumeId}:creator:${[...scopedCreatorNames].sort((a, b) => a.localeCompare(b)).join(',')}`
+        : isMultiVolume
+          ? `vol:${volumeId}:full`
+          : 'full';
+
+    const localSummary = createEmptySummary();
     const derivativeJobs = new Map<string, DerivativeJob>();
     const metrics: FullScanMetrics = {
       folderShortcutHits: 0,
@@ -4204,272 +4927,262 @@ class ScannerService {
       generatedThumbnails: 0,
       queuedJobs: 0
     };
-    const scanStartedAt = performance.now();
-    const currentGalleryRoot = normalizePath(appConfig.galleryRoot);
-    const storedGalleryRoot = appSettingsRepository.get(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY);
-    const normalizedStoredGalleryRoot = storedGalleryRoot ? normalizePath(storedGalleryRoot) : null;
-    const hasStoredGalleryRoot = normalizedStoredGalleryRoot !== null;
-    const galleryRootChanged = normalizedStoredGalleryRoot !== null
-      ? !areGalleryRootsEquivalent(normalizedStoredGalleryRoot, currentGalleryRoot)
-      : true;
-    const avifMetadataRepairPending = this.isAvifMetadataRepairPending();
-    const deferredAbsences = createDeferredAbsencePlan();
-    const imageProcessingContext: ImageProcessingContext = {
-      galleryRootChanged,
-      hasStoredGalleryRoot,
-      avifMetadataRepairPending,
-      moveReconciliationEnabled: false,
-      claimedMoveImageIds: new Set<number>(),
-      rebuildDerivativeReuseIndex: contextOptions.rebuildDerivativeReuseIndex,
-      admissionContentReview: contextOptions.workFolderName !== undefined,
-      deferredAbsences
-    };
-    const treatStoriesAsFolders = this.shouldTreatStoriesAsFolders();
-    const treatCarouselsAsFolders = this.shouldTreatCarouselsAsFolders();
-    const excludedFolderRules = this.getEffectiveExcludedFolderRules();
-    const scopedCreatorNames = contextOptions.creatorNames
-      ? new Set(contextOptions.creatorNames.map((name) => normalizePath(name).toLocaleLowerCase()))
-      : null;
-    const workScoped = contextOptions.workFolderName !== undefined;
-    const operation = this.activeOperation;
-    const eager = appConfig.derivativeMode !== 'lazy';
-    const hadDerivativeRepairPending = eager && appSettingsRepository.get(SCAN_DERIVATIVE_REPAIR_PENDING_SETTING_KEY) === '1';
-    if (!workScoped && !scopedCreatorNames && hadDerivativeRepairPending && !options.repairUnchangedDerivatives) {
-      options = { ...options, repairUnchangedDerivatives: true };
-    }
-    const scanScopeKey = workScoped
-      ? `work:${normalizePath(contextOptions.creatorNames?.[0] ?? '')}/${normalizePath(contextOptions.workFolderName ?? '')}`
-      : scopedCreatorNames
-        ? `creator:${[...scopedCreatorNames].sort((a, b) => a.localeCompare(b)).join(',')}`
-        : 'full';
 
-    const storageState = storageService.refreshAvailability();
-    if (!storageState.libraryAvailable) {
+    // Prioritize completing deferred 2PC deletion recovery for this volume before scanning (RFC §7.1 #4 / R2-01).
+    const { permanentDeletionService } = await import('./permanent-deletion-service.js');
+    const recoveryReport =
+      typeof permanentDeletionService.recoverPendingDeletionsForVolumeWhileLocked === 'function'
+        ? await permanentDeletionService.recoverPendingDeletionsForVolumeWhileLocked(volumeId)
+        : null;
+
+    if (recoveryReport?.hasUnresolvedRestoreWithMissingOriginals) {
       missingDigestRegistry.invalidate(contextOptions.confirmMissingDigest);
-      return this.finishUnavailableRun(runId, reason, storageState);
+      const detail = recoveryReport.failureMessages.slice(0, 3).join('; ') || 'unresolved pending deletion recovery';
+      const message = `Scan blocked on volume "${volume.volume.display_name}" because pending 2PC deletion recovery failed while original media remains displaced in quarantine (${detail}); resolve deletion recovery before rescanning.`;
+      const safetyGuard: ScanSafetyGuardReport = {
+        blocked: true,
+        code: 'DISCOVERY_IO_ERROR',
+        rule: 'R5',
+        message,
+        identityState: volume.identityState,
+        canConfirm: false,
+        missingDigest: null,
+        missingDigestExpiresAt: null,
+        partialWriteWithoutAbsenceCommit: false,
+        ...(isMultiVolume ? { volumeId, volumeUuid } : {}),
+        metrics: {
+          indexedActiveCreators: 0,
+          discoveredActiveCreators: 0,
+          unexplainedMissingCreators: 0,
+          indexedActiveWorks: 0,
+          unexplainedMissingWorks: 0,
+          wipedCreators: [],
+          ioErrorCount: Math.max(1, recoveryReport.failureMessages.length)
+        }
+      };
+      return {
+        volumeSummary: {
+          volumeId,
+          volumeUuid,
+          slug: volume.volume.slug,
+          displayName: volume.volume.display_name,
+          status: 'failed',
+          discoveryTrusted: false,
+          scannedFiles: 0,
+          newFiles: 0,
+          updatedFiles: 0,
+          removedFiles: 0,
+          identityState: volume.identityState,
+          reasonCode: 'DISCOVERY_IO_ERROR',
+          message: `[SAFETY_GUARD:DISCOVERY_IO_ERROR] ${message}`,
+          safetyGuard
+        },
+        absenceGatePassed: false,
+        absenceDriftDetected: false,
+        absenceDriftMessage: null,
+        verifiedAnchorFingerprint: null,
+        verifiedTopLevelDirNames: [],
+        derivativeSummary
+      };
     }
 
-    const identityPreflight = libraryIdentityService.preflight();
+    const identityPreflight = libraryIdentityService.preflight({
+      database: db,
+      galleryRoot: volumeRoot,
+      volumeId,
+      volumeUuid,
+      isPrimary,
+      storedVolumeMeta
+    });
+
+    const normalizedStoredGalleryRoot = isPrimary
+      ? (() => {
+          const raw = appSettingsRepository.get(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY);
+          return raw ? normalizePath(raw) : null;
+        })()
+      : null;
+
     if (
       identityPreflight.blocking
       && !(contextOptions.isLibraryRebuild && identityPreflight.state === 'relocation_required')
     ) {
       missingDigestRegistry.invalidate(contextOptions.confirmMissingDigest);
-      if (identityPreflight.state === 'relocation_required' && !this.isLibraryRebuildRequired() && normalizedStoredGalleryRoot) {
+      if (isPrimary && identityPreflight.state === 'relocation_required' && !this.isLibraryRebuildRequired() && normalizedStoredGalleryRoot) {
         this.markLibraryRebuildRequired(normalizedStoredGalleryRoot);
       }
-      return this.finishIdentityBlockedRun(runId, reason, identityPreflight);
+      const code: ScanSafetyGuardReasonCode = identityPreflight.reasonCode ?? 'LIBRARY_IDENTITY_MISMATCH';
+      const message = identityPreflight.detail ?? identityPreflight.sanitizedReason ?? 'Library root identity preflight failed.';
+      const safetyGuard: ScanSafetyGuardReport = {
+        blocked: true,
+        code,
+        rule: 'IDENTITY',
+        message,
+        identityState: identityPreflight.state,
+        canConfirm: false,
+        missingDigest: null,
+        missingDigestExpiresAt: null,
+        partialWriteWithoutAbsenceCommit: false,
+        ...(isMultiVolume ? { volumeId, volumeUuid } : {}),
+        metrics: {
+          indexedActiveCreators: identityPreflight.indexedTopLevelCount,
+          discoveredActiveCreators: identityPreflight.matchedTopLevelCount,
+          unexplainedMissingCreators: Math.max(0, identityPreflight.indexedTopLevelCount - identityPreflight.matchedTopLevelCount),
+          indexedActiveWorks: 0,
+          unexplainedMissingWorks: 0,
+          wipedCreators: [],
+          ioErrorCount: 0
+        }
+      };
+      return {
+        volumeSummary: {
+          volumeId,
+          volumeUuid,
+          slug: volume.volume.slug,
+          displayName: volume.volume.display_name,
+          status: identityPreflight.state === 'missing_root' ? 'skipped_offline_preserved' : 'blocked',
+          discoveryTrusted: false,
+          scannedFiles: 0,
+          newFiles: 0,
+          updatedFiles: 0,
+          removedFiles: 0,
+          identityState: identityPreflight.state,
+          reasonCode: code,
+          message,
+          safetyGuard
+        },
+        absenceGatePassed: false,
+        absenceDriftDetected: false,
+        absenceDriftMessage: null,
+        verifiedAnchorFingerprint: null,
+        verifiedTopLevelDirNames: [],
+        derivativeSummary
+      };
     }
-    summary.identityState = identityPreflight.state;
+
+    const existingFolders = isMultiVolume || tableHasColumn(db, 'folders', 'volume_id')
+      ? folderRepository.getAllByVolume(volumeId)
+      : folderRepository.getAll();
+    const folderScanStates = new Map(
+      (isMultiVolume || tableHasColumn(db, 'folder_scan_state', 'volume_id')
+        ? folderScanStateRepository.getAllByVolume(volumeId)
+        : folderScanStateRepository.getAll()
+      ).map((state) => [normalizePath(state.folder_path), state])
+    );
+
+    const hasStoredGalleryRoot = isPrimary
+      ? normalizedStoredGalleryRoot !== null
+      : (volume.volume.last_verified_at !== null || folderScanStates.size > 0);
+    const hasVerifiedVolumeBaseline = hasStoredGalleryRoot || volume.volume.last_verified_at !== null || folderScanStates.size > 0;
+
+    const deferredAbsences = createDeferredAbsencePlan();
+    const imageProcessingContext: ImageProcessingContext = {
+      volumeId,
+      volumeUuid,
+      volumeRoot,
+      hasVerifiedVolumeBaseline,
+      volumeIdentityChanged: false,
+      galleryRootChanged: false,
+      hasStoredGalleryRoot,
+      avifMetadataRepairPending,
+      moveReconciliationEnabled: migrationComplete && !contextOptions.isLibraryRebuild,
+      claimedMoveImageIds: new Set<number>(),
+      rebuildDerivativeReuseIndex: contextOptions.rebuildDerivativeReuseIndex,
+      admissionContentReview: workScoped,
+      deferredAbsences
+    };
+
     const coverageBaseline = workScoped
       ? createEmptyCoverageBaseline()
-      : captureScanCoverageBaseline(databaseManager.connection, {
+      : captureScanCoverageBaseline(db, {
           excludedRules: excludedFolderRules,
-          scopedCreatorNames
+          scopedCreatorNames,
+          volumeId: isMultiVolume ? volumeId : undefined
         });
+
+    const singleCreatorWipeWorkThreshold = multiVolumeHasNonOnline ? 1 : 5;
     let absenceGatePassed = false;
     let absenceDriftDetected = false;
     let absenceDriftMessage: string | null = null;
+    const errorsStart = errors.operationalErrorCount;
 
-    this.beginProgress(reason, runId);
-    log.info(
-      joinLogParts([
-        `Starting full scan (${reason})`,
-        formatStep('repair-derivatives', formatToggle(options.repairUnchangedDerivatives)),
-        formatStep('storage-migration', formatToggle(options.allowDerivativeMigration)),
-        formatStep('root-changed', formatToggle(galleryRootChanged)),
-        formatStep('stored-root', formatToggle(hasStoredGalleryRoot)),
-        formatStep('avif-repair', formatToggle(avifMetadataRepairPending)),
-        formatStep('media-errors', appConfig.scanMediaErrorMode),
-        formatStep('stories-as-folders', formatToggle(treatStoriesAsFolders)),
-        formatStep('carousels-as-folders', formatToggle(treatCarouselsAsFolders)),
-        excludedFolderRules.length > 0 ? formatStep('excluded-folders', excludedFolderRules.join(',')) : null,
-        appConfig.managedGalleryRelativeIgnores.length > 0
-          ? formatStep('ignored-managed-paths', appConfig.managedGalleryRelativeIgnores.join(','))
-          : null,
-        formatStep('discovery-concurrency', appConfig.scanDiscoveryConcurrency),
-        formatStep('derivative-concurrency', appConfig.scanDerivativeConcurrency)
-      ])
-    );
-
-    try {
-      // Reuse this pre-discovery result only within the current scan. Migration can
-      // change it, and the post-scan cleanup guard must still check independently.
-      let migrationComplete = derivativeMigrationService.isMigrationComplete();
-      const migrationPending = !migrationComplete;
-      const requiresDerivativeMigration = !workScoped && options.allowDerivativeMigration && migrationPending;
-      if (requiresDerivativeMigration) {
-        this.setProgress({
-          phase: 'migration',
-          currentOperation: imageRepository.countAll() > 0 ? 'checking_derivatives' : null,
-          currentFile: null,
-          currentPhaseMessage: getMigrationPhaseMessage(),
-          currentFolder: null,
-          discoveredFolders: 0,
-          processedFolders: 0,
-          discoveredImages: 0,
-          processedImages: 0,
-          queuedDerivativeJobs: 0,
-          processedDerivativeJobs: 0,
-          generatedThumbnails: 0,
-          generatedPreviews: 0,
-          repairedDerivativeFiles: 0,
-          backfilledAssetKeys: 0
-        });
-        this.updateMigrationProgress({
-          totalRows: imageRepository.countAll(),
-          processedRows: 0,
-          movedFiles: 0,
-          missingFiles: 0,
-          repairedFiles: 0,
-          backfilledAssetKeys: 0,
-          currentOperation: imageRepository.countAll() > 0 ? 'checking_derivatives' : null,
-          currentFile: null,
-          currentPhaseMessage: getMigrationPhaseMessage()
-        });
-        this.logProgress('phase');
+    // Build set of occupation keys that must NOT be created on this target volume
+    // (Scenario B / C rebind candidates owned by another volume, or Scenario A duplicates).
+    const skipOnThisVolumeDiskKeys = new Set<string>(crossVolumePreflight.duplicateOccupationKeys);
+    for (const candidate of crossVolumePreflight.rebindCandidates) {
+      if (candidate.targetVolumeIds.includes(volumeId) && candidate.ownerVolumeId !== volumeId) {
+        skipOnThisVolumeDiskKeys.add(candidate.occupationKey);
       }
+    }
 
-      let migrationSummary: DerivativeMigrationSummary = {
-        totalRows: 0,
-        processedRows: 0,
-        movedFiles: 0,
-        missingFiles: 0,
-        repairedFiles: 0,
-        backfilledAssetKeys: 0,
-        currentOperation: null,
-        currentFile: null,
-        currentPhaseMessage: getMigrationPhaseMessage(),
-        migratedRows: 0,
-        repairedRows: 0,
-        repairErrors: 0,
-        complete: migrationComplete
-      };
-      if (requiresDerivativeMigration) {
-        migrationSummary = await derivativeMigrationService.ensureMigrated({
-          onProgress: (progress) => {
-            this.updateMigrationProgress(progress);
-          },
-          onError: async (error) => {
-            await errors.add(formatScanError(error.currentFile, error.message, {
-              sourcePath: error.sourcePath
-            }));
-          }
-        });
-        migrationComplete = migrationSummary.complete && derivativeMigrationService.isMigrationComplete();
+    if (!appConfig.cosGalleryMode && !treatCarouselsAsFolders) {
+      const index: NonNullable<ImageProcessingContext['carouselSourceIndex']> = new Map();
+      for (const image of postRepository.listCarouselSourceImages(isMultiVolume ? volumeId : undefined)) {
+        const signature = createReusableDerivativeSignature(image.fileSize, image.mtimeMs, image.extension);
+        const candidates = index.get(signature) ?? [];
+        candidates.push(image);
+        index.set(signature, candidates);
       }
-      if (requiresDerivativeMigration) {
-        this.updateMigrationProgress(migrationSummary);
-        this.setProgress({
-          phase: 'discovery',
-          currentOperation: 'discovering_media',
-          currentFile: null,
-          currentPhaseMessage: getDiscoveryPhaseMessage(reason),
-          currentFolder: null
-        });
-        this.logProgress('phase');
-      }
-      const isControllableFullScan =
-        !contextOptions.isLibraryRebuild
-        && reason !== 'rebuild'
-        && (!requiresDerivativeMigration || migrationSummary.complete)
-        && !workScoped
-        && !scopedCreatorNames;
-      if (operation && isControllableFullScan) {
-        operation.controllable = true;
-        if (shutdownCoordinator.isDraining()) {
-          operation.control('cancel');
-        }
-      }
-      imageProcessingContext.moveReconciliationEnabled =
-        !galleryRootChanged && migrationSummary.complete && migrationComplete;
+      imageProcessingContext.carouselSourceIndex = index;
+    }
+    if (!workScoped && treatCarouselsAsFolders) {
+      deferredAbsences.softDeleteReservedCarouselsForLegacyMode = true;
+    }
 
-      const existingFolders = folderRepository.getAll();
-      if (!appConfig.cosGalleryMode && !treatCarouselsAsFolders && !galleryRootChanged) {
-        const index: NonNullable<ImageProcessingContext['carouselSourceIndex']> = new Map();
-        // Keep original identities even if another folder is processed before the destination.
-        for (const image of postRepository.listCarouselSourceImages()) {
-          const signature = createReusableDerivativeSignature(image.fileSize, image.mtimeMs, image.extension);
-          const candidates = index.get(signature) ?? [];
-          candidates.push(image);
-          index.set(signature, candidates);
-        }
-        imageProcessingContext.carouselSourceIndex = index;
-      }
-      if (!workScoped && treatCarouselsAsFolders) {
-        deferredAbsences.softDeleteReservedCarouselsForLegacyMode = true;
-      }
-      if (!workScoped && galleryRootChanged && normalizedStoredGalleryRoot && existingFolders.length > 0) {
-        this.markLibraryRebuildRequired(normalizedStoredGalleryRoot);
-        log.info(
-          joinLogParts([
-            'Gallery root changed',
-            formatStep('previous', normalizedStoredGalleryRoot),
-            formatStep('current', currentGalleryRoot)
-          ])
-        );
-      }
-      const folderScanStates = new Map(
-        folderScanStateRepository.getAll().map((state) => [normalizePath(state.folder_path), state])
-      );
-      const usedSlugs = new Set(existingFolders.map((folder) => folder.slug));
-      const activeFolderPaths = new Set<string>();
-      const discoveredFolderIds = new Set<number>();
-      const discoveryStartedAt = performance.now();
-      let discoveredSourceFolders = 0;
+    const activeFolderPaths = new Set<string>();
+    const discoveredFolderIds = new Set<number>();
+    const survivingTopLevelAnchorNames: string[] = [];
+    const discoveryStartedAt = performance.now();
+    let discoveredSourceFolders = 0;
 
-      const applyScanResult = (result: SourceFolderScanResult) => {
-        summary.scanned_files += result.scannedFiles;
-        summary.new_files += result.newFiles;
-        summary.updated_files += result.updatedFiles;
-        summary.removed_files += result.removedFiles;
-        metrics.unchangedFiles += result.unchangedFiles;
-        metrics.unchangedRowsRefreshed += result.refreshedUnchangedRows;
-        metrics.unchangedRowsSkippedRefresh += result.skippedUnchangedRows;
+    const applyScanResult = (result: SourceFolderScanResult) => {
+      localSummary.scanned_files += result.scannedFiles;
+      localSummary.new_files += result.newFiles;
+      localSummary.updated_files += result.updatedFiles;
+      localSummary.removed_files += result.removedFiles;
+      metrics.unchangedFiles += result.unchangedFiles;
+      metrics.unchangedRowsRefreshed += result.refreshedUnchangedRows;
+      metrics.unchangedRowsSkippedRefresh += result.skippedUnchangedRows;
 
-        if (result.discoveredDirectImages && result.folder) {
-          activeFolderPaths.add(result.sourceFolderPath);
-          discoveredFolderIds.add(result.folder.id);
-          if (result.wroteFolder) {
-            metrics.folderWritesCommitted += 1;
-          } else {
-            metrics.folderWritesSkipped += 1;
-          }
-        }
-
-        if (result.usedFolderShortcut) {
-          metrics.folderShortcutHits += 1;
-          metrics.folderShortcutImagesSkipped += result.unchangedFiles;
-          metrics.unchangedFilesSkippedDerivativeVerification += result.unchangedFiles;
-
-          log.info(
-            joinLogParts([
-              'Folder shortcut',
-              result.sourceFolderPath,
-              formatStep('files', result.unchangedFiles)
-            ])
-          );
+      if (result.discoveredDirectImages && result.folder) {
+        activeFolderPaths.add(result.sourceFolderPath);
+        discoveredFolderIds.add(result.folder.id);
+        if (result.wroteFolder) {
+          metrics.folderWritesCommitted += 1;
         } else {
-          metrics.folderShortcutMisses += 1;
-          if (options.repairUnchangedDerivatives) {
-            metrics.unchangedFilesQueuedForDerivativeVerification += result.unchangedFiles;
-          } else {
-            metrics.unchangedFilesSkippedDerivativeVerification += result.unchangedFiles;
-          }
+          metrics.folderWritesSkipped += 1;
         }
-      };
+      }
 
-      const verifiedWorkRelativePaths: string[] = [];
+      if (result.usedFolderShortcut) {
+        metrics.folderShortcutHits += 1;
+        metrics.folderShortcutImagesSkipped += result.unchangedFiles;
+        metrics.unchangedFilesSkippedDerivativeVerification += result.unchangedFiles;
+      } else {
+        metrics.folderShortcutMisses += 1;
+        if (options.repairUnchangedDerivatives) {
+          metrics.unchangedFilesQueuedForDerivativeVerification += result.unchangedFiles;
+        } else {
+          metrics.unchangedFilesSkippedDerivativeVerification += result.unchangedFiles;
+        }
+      }
+    };
+
+    const verifiedWorkRelativePaths: string[] = [];
+    try {
       if (appConfig.cosGalleryMode) {
-        const creatorEntries = await this.scanTask(() => fs.readdir(appConfig.galleryRoot, { withFileTypes: true }));
+        const creatorEntries = await this.scanTask(() => fs.readdir(volumeRoot, { withFileTypes: true }));
         const creators = creatorEntries
           .filter((entry) => {
             if (!entry.isDirectory()) return false;
             const relativePath = normalizePath(entry.name);
+            const occKey = normalizeCreatorFolderOccupationKey(relativePath);
+            if (skipOnThisVolumeDiskKeys.has(occKey)) {
+              return false;
+            }
             return (
               (!scopedCreatorNames || scopedCreatorNames.has(relativePath.toLocaleLowerCase())) &&
               !isHiddenPath(relativePath) &&
-              !this.isManagedGalleryPath(relativePath) &&
+              !this.isManagedGalleryPath(relativePath, volumeId) &&
               !matchesExcludedFolder(relativePath, excludedFolderRules)
             );
           })
@@ -4478,9 +5191,12 @@ class ScannerService {
         for (const creator of creators) {
           await operation?.checkpoint();
           const sourceFolder = {
-            absolutePath: path.join(appConfig.galleryRoot, creator.name),
+            absolutePath: path.join(volumeRoot, creator.name),
             relativePath: normalizePath(creator.name)
           };
+          if (!creator.isSymbolicLink()) {
+            survivingTopLevelAnchorNames.push(creator.name);
+          }
           discoveredSourceFolders += 1;
           this.setProgress({
             discoveredFolders: this.progress.discoveredFolders + 1,
@@ -4517,7 +5233,11 @@ class ScannerService {
         }
       } else {
         const carouselDiscovery: CarouselDiscovery = { posts: [], scopes: [] };
-        await this.walkMediaSourceFolders(appConfig.galleryRoot, async (sourceFolder) => {
+        await this.walkMediaSourceFolders(volumeRoot, async (sourceFolder) => {
+          const topSegment = sourceFolder.relativePath.split('/')[0];
+          if (topSegment && !survivingTopLevelAnchorNames.includes(topSegment)) {
+            survivingTopLevelAnchorNames.push(topSegment);
+          }
           discoveredSourceFolders += 1;
           const result = await this.scanSourceFolder(
             sourceFolder,
@@ -4582,74 +5302,144 @@ class ScannerService {
 
           this.setProgress({ processedFolders: this.progress.processedFolders + 1 });
           this.logProgress('folder');
-        }, null, treatStoriesAsFolders, treatCarouselsAsFolders, excludedFolderRules);
+        }, null, treatStoriesAsFolders, treatCarouselsAsFolders, excludedFolderRules, volumeId, skipOnThisVolumeDiskKeys);
 
-        await this.reconcileCarouselPosts(carouselDiscovery, deferredAbsences);
+        await this.reconcileCarouselPosts(carouselDiscovery, deferredAbsences, volumeRoot);
       }
 
       await operation?.checkpoint();
 
       if (!scopedCreatorNames) {
         for (const folder of existingFolders) {
-          if (!discoveredFolderIds.has(folder.id)) {
-            deferredAbsences.missingFolderIds.push(folder.id);
-            deferredAbsences.missingFolderPaths.push(normalizePath(folder.folder_path));
+          if (discoveredFolderIds.has(folder.id)) continue;
+          const occKey = normalizeCreatorFolderOccupationKey(folder.folder_path);
+          if (crossVolumePreflight.protectedOccupationKeys.has(occKey)) {
+            // Rebind-protected creator folder (Scenario B/C): exempt from soft-delete and scan-state pruning.
+            activeFolderPaths.add(normalizePath(folder.folder_path));
+            continue;
           }
+          deferredAbsences.missingFolderIds.push(folder.id);
+          deferredAbsences.missingFolderPaths.push(normalizePath(folder.folder_path));
         }
         deferredAbsences.deleteMissingScanStateActivePaths = [...activeFolderPaths];
       }
 
-      const postScanPreflight = libraryIdentityService.preflight();
+      const postScanPreflight = libraryIdentityService.preflight({
+        database: db,
+        galleryRoot: volumeRoot,
+        volumeId,
+        volumeUuid,
+        isPrimary,
+        storedVolumeMeta
+      });
+      // R2-02: Re-check live sibling volume availability before evaluating R4 so a mid-scan
+      // disconnect of Volume B immediately tightens R4 threshold from 5 down to 1.
+      let liveMultiVolumeHasNonOnline = multiVolumeHasNonOnline;
+      if (isMultiVolume && !liveMultiVolumeHasNonOnline) {
+        const liveProbe = volumeRegistryService.probeSnapshot(db, {
+          fullIdentityPreflight: false,
+          requireVerifiedIdentity: true,
+          readOnlyProbe: true
+        });
+        liveMultiVolumeHasNonOnline = liveProbe.volumes.some(
+          (entry) => entry.volume.id !== volumeId && entry.volume.is_enabled === 1 && !entry.online
+        );
+      }
+      const effectiveSingleCreatorWipeWorkThreshold = liveMultiVolumeHasNonOnline ? 1 : singleCreatorWipeWorkThreshold;
+      const volumeIoErrors = Math.max(0, errors.operationalErrorCount - errorsStart);
       const resolvedAbsences = resolveDeferredAbsences(
-        databaseManager.connection,
+        db,
         deferredAbsences,
         coverageBaseline,
-        excludedFolderRules
+        excludedFolderRules,
+        {
+          volumeId: isMultiVolume ? volumeId : undefined,
+          singleCreatorWipeWorkThreshold: effectiveSingleCreatorWipeWorkThreshold
+        }
       );
-      const gateResult = evaluateScanSafetyGate({
-        scope: scanScopeKey,
-        isWorkScoped: workScoped,
-        isCreatorScoped: Boolean(scopedCreatorNames && !workScoped),
-        cosGalleryMode: appConfig.cosGalleryMode,
-        excludedRules: excludedFolderRules,
-        preScanPreflight: identityPreflight,
-        postScanPreflight,
-        baseline: coverageBaseline,
-        getConfirmationIndexGeneration: () => computeIndexGeneration(databaseManager.connection),
-        resolvedAbsences,
-        ioErrorCount: errors.operationalErrorCount,
-        partialWriteOccurred: summary.new_files > 0 || summary.updated_files > 0,
-        confirmMissingDigest: contextOptions.confirmMissingDigest,
-        confirmTtlMs: contextOptions.confirmTtlMs
-      });
+      const hasUnexplainedAbsences =
+        resolvedAbsences.unexplainedMissingCreators.length > 0
+        || resolvedAbsences.unexplainedMissingWorks.length > 0
+        || resolvedAbsences.unexplainedMissingImages.length > 0;
+      const unresolvedRecoveryBlocksAbsences = Boolean(
+        recoveryReport?.hasUnresolvedFailures && hasUnexplainedAbsences
+      );
+      const gateResult = unresolvedRecoveryBlocksAbsences
+        ? {
+            allowAbsenceCommit: false,
+            discoveryTrusted: false,
+            safetyGuard: {
+              blocked: true,
+              code: 'DISCOVERY_IO_ERROR' as ScanSafetyGuardReasonCode,
+              rule: 'R5' as const,
+              message: `Pending 2PC deletion recovery on volume "${volume.volume.display_name}" remains unresolved (${recoveryReport!.failureMessages.slice(0, 3).join('; ') || 'recovery pending'}) while indexed media appears absent; all deferred soft-deletes, Post retirements, and folder-state commits were withheld.`,
+              identityState: postScanPreflight.state,
+              canConfirm: false,
+              missingDigest: null,
+              missingDigestExpiresAt: null,
+              partialWriteWithoutAbsenceCommit: localSummary.new_files > 0 || localSummary.updated_files > 0,
+              ...(isMultiVolume ? { volumeId, volumeUuid } : {}),
+              metrics: {
+                indexedActiveCreators: coverageBaseline.indexedActiveCreators,
+                discoveredActiveCreators: Math.max(
+                  0,
+                  coverageBaseline.indexedActiveCreators - resolvedAbsences.unexplainedMissingCreators.length
+                ),
+                unexplainedMissingCreators: resolvedAbsences.unexplainedMissingCreators.length,
+                indexedActiveWorks: coverageBaseline.indexedActiveWorks,
+                unexplainedMissingWorks: resolvedAbsences.unexplainedMissingWorks.length,
+                indexedActiveImages: coverageBaseline.indexedActiveImages,
+                unexplainedMissingImages: resolvedAbsences.unexplainedMissingImages.length,
+                wipedCreators: resolvedAbsences.wipedCreators,
+                ioErrorCount: Math.max(1, volumeIoErrors)
+              }
+            }
+          }
+        : evaluateScanSafetyGate({
+            scope: scanScopeKey,
+            isWorkScoped: workScoped,
+            isCreatorScoped: Boolean(scopedCreatorNames && !workScoped),
+            cosGalleryMode: appConfig.cosGalleryMode,
+            excludedRules: excludedFolderRules,
+            preScanPreflight: identityPreflight,
+            postScanPreflight,
+            baseline: coverageBaseline,
+            getConfirmationIndexGeneration: () =>
+              computeIndexGeneration(db, isMultiVolume ? volumeId : undefined),
+            resolvedAbsences,
+            ioErrorCount: volumeIoErrors,
+            partialWriteOccurred: localSummary.new_files > 0 || localSummary.updated_files > 0,
+            confirmMissingDigest: contextOptions.confirmMissingDigest,
+            confirmTtlMs: contextOptions.confirmTtlMs,
+            ...(isMultiVolume ? { volumeId, volumeUuid } : {}),
+            singleCreatorWipeWorkThreshold: effectiveSingleCreatorWipeWorkThreshold,
+            multiVolumeOfflineHint: liveMultiVolumeHasNonOnline
+          });
 
-      summary.identityState = postScanPreflight.state;
-      summary.verifiedAnchorFingerprint = postScanPreflight.anchorFingerprint;
-      summary.verifiedTopLevelDirNames = postScanPreflight.actualTopLevelDirNames;
-      summary.verifiedWorkRelativePaths = appConfig.cosGalleryMode ? verifiedWorkRelativePaths : undefined;
-
+      localSummary.identityState = postScanPreflight.state;
       metrics.discoveryDurationMs = elapsedMilliseconds(discoveryStartedAt);
       metrics.derivativeJobsQueued = derivativeJobs.size;
 
-      log.table('Discovery complete', [
+      log.table(`Discovery complete (${volume.volume.slug})`, [
         ['Folders', discoveredSourceFolders],
-        ['Files', summary.scanned_files],
-        ['New', summary.new_files],
-        ['Updated', summary.updated_files],
-        ['Removed', summary.removed_files],
+        ['Files', localSummary.scanned_files],
+        ['New', localSummary.new_files],
+        ['Updated', localSummary.updated_files],
+        ['Removed', localSummary.removed_files],
         ['Shortcuts', metrics.folderShortcutHits],
         ['Queued derivatives', metrics.derivativeJobsQueued],
         ['Duration', formatDuration(metrics.discoveryDurationMs)]
       ]);
 
       if (gateResult.safetyGuard?.blocked) {
-        summary.safetyGuard = gateResult.safetyGuard;
-        summary.discoveryTrusted = false;
-        summary.status = 'failed';
-        summary.error_text = `[SAFETY_GUARD:${gateResult.safetyGuard.code}] ${gateResult.safetyGuard.message}`;
+        localSummary.safetyGuard = gateResult.safetyGuard;
+        localSummary.discoveryTrusted = false;
+        localSummary.status = 'failed';
+        localSummary.error_text = `[SAFETY_GUARD:${gateResult.safetyGuard.code}] ${gateResult.safetyGuard.message}`;
         log.error(
           joinLogParts([
             `Scan safety gate blocked absence commit (${reason})`,
+            formatStep('volume', volume.volume.slug),
             formatStep('rule', gateResult.safetyGuard.rule),
             formatStep('code', gateResult.safetyGuard.code),
             formatStep('can-confirm', formatToggle(gateResult.safetyGuard.canConfirm)),
@@ -4663,19 +5453,22 @@ class ScannerService {
         }
         derivativeSummary = await this.processDerivativeJobs([...derivativeJobs.values()], errors);
 
-        // Seal cancellation before committing any deferred removals or folder scan states.
+        // Seal cancellation before committing any deferred removals or folder scan states for this volume.
         await operation?.sealControls();
 
         let commitPreflight = postScanPreflight;
         let postDerivativeBlocked = false;
         if (derivativeJobs.size > 0) {
-          const postDerivativeCheck = this.verifyCommitRootIdentity(
+          const postDerivativeCheck = this.verifyCommitVolumeIdentity(
+            volume,
+            volumeRoot,
             postScanPreflight,
             coverageBaseline,
             resolvedAbsences,
-            summary,
+            localSummary,
             errors,
-            'after derivative generation'
+            'after derivative generation',
+            survivingTopLevelAnchorNames
           );
           commitPreflight = postDerivativeCheck.preflight;
           postDerivativeBlocked = postDerivativeCheck.blocked;
@@ -4689,7 +5482,9 @@ class ScannerService {
           if (gateResult.allowAbsenceCommit) {
             const revalidation = await this.revalidateDeferredAbsencePlanBeforeCommit(
               deferredAbsences,
-              excludedFolderRules
+              excludedFolderRules,
+              volumeRoot,
+              volumeId
             );
             if (revalidation.drifted) {
               absenceDriftDetected = true;
@@ -4704,7 +5499,7 @@ class ScannerService {
                   .map((entry) => `${entry.relativePath}: ${entry.message}`)
                   .join('; ');
                 const message = `Pre-commit absence revalidation encountered ${revalidation.ioErrors.length} filesystem I/O error(s) (${sample}); all deferred soft-deletes, Post retirements, and folder-state commits were withheld.`;
-                summary.safetyGuard = {
+                localSummary.safetyGuard = {
                   blocked: true,
                   code: 'DISCOVERY_IO_ERROR',
                   rule: 'R5',
@@ -4713,7 +5508,8 @@ class ScannerService {
                   canConfirm: false,
                   missingDigest: null,
                   missingDigestExpiresAt: null,
-                  partialWriteWithoutAbsenceCommit: summary.new_files > 0 || summary.updated_files > 0,
+                  partialWriteWithoutAbsenceCommit: localSummary.new_files > 0 || localSummary.updated_files > 0,
+                  ...(isMultiVolume ? { volumeId, volumeUuid } : {}),
                   metrics: {
                     indexedActiveCreators: coverageBaseline.indexedActiveCreators,
                     discoveredActiveCreators: Math.max(0, coverageBaseline.indexedActiveCreators - resolvedAbsences.unexplainedMissingCreators.length),
@@ -4726,16 +5522,9 @@ class ScannerService {
                     ioErrorCount: Math.max(revalidation.ioErrors.length, errors.operationalErrorCount)
                   }
                 };
-                summary.discoveryTrusted = false;
-                summary.status = 'failed';
-                summary.error_text = `[SAFETY_GUARD:DISCOVERY_IO_ERROR] ${message}`;
-                log.error(
-                  joinLogParts([
-                    `Pre-commit absence revalidation failed (${reason})`,
-                    formatStep('io-errors', revalidation.ioErrors.length),
-                    message
-                  ])
-                );
+                localSummary.discoveryTrusted = false;
+                localSummary.status = 'failed';
+                localSummary.error_text = `[SAFETY_GUARD:DISCOVERY_IO_ERROR] ${message}`;
               } else {
                 const sample = revalidation.reappearedPaths.slice(0, 5).join(', ');
                 const countLabel = revalidation.truncatedReappeared
@@ -4749,55 +5538,83 @@ class ScannerService {
                 const warningMessage = `Deferred absence commit withheld: ${countLabel} missing path(s) reappeared on disk before commit (${sample}${extra}); re-run scan to converge.`;
                 await warnings.add(warningMessage);
                 absenceDriftMessage = warningMessage;
-                summary.discoveryTrusted = false;
-                if (summary.status !== 'failed' && summary.status !== 'cancelled') {
-                  summary.status = 'completed_with_errors';
+                localSummary.discoveryTrusted = false;
+                if (localSummary.status !== 'failed' && localSummary.status !== 'cancelled') {
+                  localSummary.status = 'completed_with_errors';
                 }
-                log.info(
-                  joinLogParts([
-                    `Withheld stale deferred absence plan (${reason})`,
-                    formatStep('reappeared', countLabel),
-                    `${sample}${extra}`
-                  ])
-                );
               }
             } else {
-              // Final synchronous root-identity check right before SQLite commit with zero async gap (CG-R17-03 / CG5-06).
-              const preCommitIdentity = this.verifyCommitRootIdentity(
+              // Final synchronous zero-await per-volume identity gate immediately before SQLite commit (RFC §2.4).
+              const preCommitIdentity = this.verifyCommitVolumeIdentity(
+                volume,
+                volumeRoot,
                 postScanPreflight,
                 coverageBaseline,
                 resolvedAbsences,
-                summary,
+                localSummary,
                 errors,
-                'immediately before absence commit'
+                'immediately before absence commit',
+                survivingTopLevelAnchorNames
               );
               commitPreflight = preCommitIdentity.preflight;
               if (preCommitIdentity.blocked) {
                 missingDigestRegistry.invalidate(contextOptions.confirmMissingDigest);
                 this.invalidateDriftedScanStates(deferredAbsences);
               } else {
-                const committed = this.commitDeferredAbsences(deferredAbsences);
-                summary.removed_files += committed.removedFiles;
-                metrics.removedFolderStateRows = committed.removedFolderStateRows;
-                absenceGatePassed = true;
-                if (!workScoped) postRepository.syncRepresentativePlaces();
+                // Final synchronous zero-await cross-volume occupancy & sibling-disconnect check (R2-02).
+                const crossVolumeCommitCheck = this.verifyPreCommitCrossVolumeState({
+                  volume,
+                  isMultiVolume,
+                  excludedFolderRules,
+                  effectiveSingleCreatorWipeWorkThreshold,
+                  commitPreflight,
+                  coverageBaseline,
+                  resolvedAbsences,
+                  summary: localSummary,
+                  errors
+                });
+                if (crossVolumeCommitCheck.blocked) {
+                  missingDigestRegistry.invalidate(contextOptions.confirmMissingDigest);
+                  this.invalidateDriftedScanStates(deferredAbsences);
+                } else if (crossVolumeCommitCheck.drifted) {
+                  absenceDriftDetected = true;
+                  missingDigestRegistry.invalidate(contextOptions.confirmMissingDigest);
+                  this.invalidateDriftedScanStates(deferredAbsences);
+                  const warningMessage = crossVolumeCommitCheck.warningMessage
+                    ?? 'Deferred absence commit withheld because a missing creator moved to another online storage volume before commit.';
+                  await warnings.add(warningMessage);
+                  absenceDriftMessage = warningMessage;
+                  localSummary.discoveryTrusted = false;
+                  if (localSummary.status !== 'failed' && localSummary.status !== 'cancelled') {
+                    localSummary.status = 'completed_with_errors';
+                  }
+                } else {
+                  const committed = this.commitDeferredAbsences(deferredAbsences, volumeId);
+                  localSummary.removed_files += committed.removedFiles;
+                  metrics.removedFolderStateRows = committed.removedFolderStateRows;
+                  absenceGatePassed = true;
+                  if (!workScoped) postRepository.syncRepresentativePlaces();
+                }
               }
             }
           } else {
-            const preStateIdentity = this.verifyCommitRootIdentity(
+            const preStateIdentity = this.verifyCommitVolumeIdentity(
+              volume,
+              volumeRoot,
               postScanPreflight,
               coverageBaseline,
               resolvedAbsences,
-              summary,
+              localSummary,
               errors,
-              'before scan-state commit'
+              'before scan-state commit',
+              survivingTopLevelAnchorNames
             );
             commitPreflight = preStateIdentity.preflight;
             if (preStateIdentity.blocked) {
               missingDigestRegistry.invalidate(contextOptions.confirmMissingDigest);
               this.invalidateDriftedScanStates(deferredAbsences);
             } else {
-              this.commitDeferredScanStatesOnly(deferredAbsences);
+              this.commitDeferredScanStatesOnly(deferredAbsences, volumeId);
               if (!workScoped) postRepository.syncRepresentativePlaces();
             }
           }
@@ -4809,7 +5626,700 @@ class ScannerService {
         && !scopedCreatorNames
         && absenceGatePassed
         && !absenceDriftDetected
-        && gateResult.discoveryTrusted
+        && localSummary.status !== 'failed'
+        && localSummary.status !== 'cancelled'
+        && !localSummary.safetyGuard?.blocked
+      ) {
+        if (isPrimary) {
+          appSettingsRepository.setMany([
+            {
+              key: LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY,
+              value: normalizePath(volumeRoot)
+            },
+            {
+              key: CAROUSELS_APPLIED_MODE_SETTING_KEY,
+              value: serializeTreatCarouselsAsFoldersSetting(treatCarouselsAsFolders)
+            }
+          ]);
+        }
+        libraryIdentityService.refreshVolumeIdentityAfterScan(db, {
+          volumeId,
+          volumeRoot,
+          isPrimary,
+          preservedIdentity: contextOptions.preservedLibraryIdentity ?? null
+        });
+      }
+
+      const volDiscoveryTrusted =
+        absenceGatePassed
+        && !absenceDriftDetected
+        && localSummary.status === 'completed'
+        && errors.operationalErrorCount === errorsStart
+        && !localSummary.safetyGuard?.blocked;
+
+      return {
+        volumeSummary: {
+          volumeId,
+          volumeUuid,
+          slug: volume.volume.slug,
+          displayName: volume.volume.display_name,
+          status:
+            localSummary.status === 'failed'
+              ? 'failed'
+              : localSummary.status === 'cancelled'
+                ? 'cancelled'
+                : localSummary.status === 'completed_with_errors' || errors.operationalErrorCount > errorsStart
+                  ? 'completed_with_errors'
+                  : 'completed',
+          discoveryTrusted: volDiscoveryTrusted,
+          scannedFiles: localSummary.scanned_files,
+          newFiles: localSummary.new_files,
+          updatedFiles: localSummary.updated_files,
+          removedFiles: localSummary.removed_files,
+          identityState: localSummary.identityState,
+          reasonCode: localSummary.safetyGuard?.code ?? null,
+          message: localSummary.error_text ?? absenceDriftMessage ?? null,
+          safetyGuard: localSummary.safetyGuard ?? null
+        },
+        absenceGatePassed,
+        absenceDriftDetected,
+        absenceDriftMessage,
+        verifiedAnchorFingerprint: postScanPreflight.anchorFingerprint,
+        verifiedTopLevelDirNames: postScanPreflight.actualTopLevelDirNames,
+        verifiedWorkRelativePaths: appConfig.cosGalleryMode ? verifiedWorkRelativePaths : undefined,
+        derivativeSummary
+      };
+    } catch (error) {
+      if (error instanceof ScanCancelledError || operation?.isCancelling) {
+        missingDigestRegistry.invalidate(contextOptions.confirmMissingDigest);
+        throw error instanceof ScanCancelledError ? error : new ScanCancelledError();
+      }
+      if (!(error instanceof MediaContentError) && !(error instanceof MediaContentReviewStop)) {
+        errors.markOperationalFailure();
+      }
+      const rawErrorMessage = error instanceof Error ? error.message : String(error);
+      const baseErrorMessage = sanitizeHostPathsInMessage(rawErrorMessage, {
+        knownRoots: [volumeRoot, appConfig.galleryRoot],
+        knownRootPlaceholder: '<storage-root>'
+      });
+      const pendingAtAbort = resolveDeferredAbsences(
+        db,
+        deferredAbsences,
+        coverageBaseline,
+        excludedFolderRules,
+        {
+          volumeId: isMultiVolume ? volumeId : undefined,
+          singleCreatorWipeWorkThreshold
+        }
+      );
+      if (
+        !(error instanceof MediaContentError)
+        && !(error instanceof MediaContentReviewStop)
+        && !(error instanceof CreatorWorkPostTopologyError)
+        && !(error instanceof CarouselReconciliationError)
+        && pendingAtAbort.hasPendingAbsences
+      ) {
+        const postAbortPreflight = libraryIdentityService.preflight({
+          database: db,
+          galleryRoot: volumeRoot,
+          volumeId,
+          volumeUuid,
+          isPrimary,
+          storedVolumeMeta
+        });
+        const discoveredActiveCreators = Math.max(
+          0,
+          coverageBaseline.indexedActiveCreators - pendingAtAbort.unexplainedMissingCreators.length
+        );
+        localSummary.safetyGuard = {
+          blocked: true,
+          code: 'DISCOVERY_IO_ERROR',
+          rule: 'R5',
+          message: `Scan aborted due to I/O or discovery failure (${baseErrorMessage}); all deferred soft-deletes, Post retirements, and folder-state cleanups were withheld.`,
+          identityState: postAbortPreflight.state,
+          canConfirm: false,
+          missingDigest: null,
+          missingDigestExpiresAt: null,
+          partialWriteWithoutAbsenceCommit: localSummary.new_files > 0 || localSummary.updated_files > 0,
+          ...(isMultiVolume ? { volumeId, volumeUuid } : {}),
+          metrics: {
+            indexedActiveCreators: coverageBaseline.indexedActiveCreators,
+            discoveredActiveCreators,
+            unexplainedMissingCreators: pendingAtAbort.unexplainedMissingCreators.length,
+            indexedActiveWorks: coverageBaseline.indexedActiveWorks,
+            unexplainedMissingWorks: pendingAtAbort.unexplainedMissingWorks.length,
+            wipedCreators: pendingAtAbort.wipedCreators,
+            ioErrorCount: Math.max(1, errors.operationalErrorCount)
+          }
+        };
+        localSummary.error_text = `[SAFETY_GUARD:DISCOVERY_IO_ERROR] ${localSummary.safetyGuard.message}`;
+      } else {
+        localSummary.error_text = baseErrorMessage;
+      }
+      log.error(`Full scan failed on volume ${volume.volume.slug}`, localSummary.error_text);
+      return {
+        volumeSummary: {
+          volumeId,
+          volumeUuid,
+          slug: volume.volume.slug,
+          displayName: volume.volume.display_name,
+          status: 'failed',
+          discoveryTrusted: false,
+          scannedFiles: localSummary.scanned_files,
+          newFiles: localSummary.new_files,
+          updatedFiles: localSummary.updated_files,
+          removedFiles: localSummary.removed_files,
+          identityState: localSummary.identityState,
+          reasonCode: localSummary.safetyGuard?.code ?? null,
+          message: localSummary.error_text,
+          safetyGuard: localSummary.safetyGuard ?? null
+        },
+        absenceGatePassed: false,
+        absenceDriftDetected: false,
+        absenceDriftMessage: null,
+        verifiedAnchorFingerprint: null,
+        verifiedTopLevelDirNames: [],
+        derivativeSummary
+      };
+    }
+  }
+
+  private async performFullScan(
+    reason: string,
+    options: FullScanOptions,
+    contextOptions: FullScanContextOptions = {}
+  ): Promise<ScanSummary> {
+    assertStoragePersistentWritable(storageService, 'full library scan');
+    const db = databaseManager.connection;
+    const scanStartedAt = performance.now();
+    const { snapshot, volumes, isMultiVolume, hasNonOnlineVolume } = this.resolveVolumeTargetList();
+
+    // If an explicit volumeId was requested, enforce strict fail-closed availability BEFORE creating a run.
+    if (contextOptions.volumeId !== undefined) {
+      const targetInfo = volumes.find((entry) => entry.volume.id === contextOptions.volumeId);
+      if (!targetInfo) {
+        throw new VolumeAvailabilityError({
+          status: 404,
+          code: 'VOLUME_NOT_FOUND',
+          message: `Storage volume #${contextOptions.volumeId} was not found.`,
+          volumeId: contextOptions.volumeId,
+          volumeName: `Volume #${contextOptions.volumeId}`,
+          volumeStatus: 'offline_preserved'
+        });
+      }
+      if (!targetInfo.online) {
+        throw buildVolumeAvailabilityError(targetInfo);
+      }
+    }
+
+    const runId = scanRunRepository.start({
+      volumeId: contextOptions.volumeId ?? (isMultiVolume ? null : PRIMARY_VOLUME_ID)
+    });
+    const summary = createEmptySummary();
+    summary.runId = runId;
+    summary.volumeId = contextOptions.volumeId ?? (isMultiVolume ? null : PRIMARY_VOLUME_ID);
+    const errors = new ScanErrorCollector(runId, reason);
+    const warnings = new ScanErrorCollector(runId, reason, 'warning');
+    const avifMetadataRepairPending = this.isAvifMetadataRepairPending();
+    const treatStoriesAsFolders = this.shouldTreatStoriesAsFolders();
+    const treatCarouselsAsFolders = this.shouldTreatCarouselsAsFolders();
+    const excludedFolderRules = this.getEffectiveExcludedFolderRules();
+    const scopedCreatorNames = contextOptions.creatorNames
+      ? new Set(contextOptions.creatorNames.map((name) => normalizePath(name).toLocaleLowerCase()))
+      : null;
+    const workScoped = contextOptions.workFolderName !== undefined;
+    const operation = this.activeOperation;
+    const eager = appConfig.derivativeMode !== 'lazy';
+    const hadDerivativeRepairPending = eager && appSettingsRepository.get(SCAN_DERIVATIVE_REPAIR_PENDING_SETTING_KEY) === '1';
+    if (!workScoped && !scopedCreatorNames && hadDerivativeRepairPending && !options.repairUnchangedDerivatives) {
+      options = { ...options, repairUnchangedDerivatives: true };
+    }
+
+    const storageState = storageService.refreshAvailability();
+    if (!storageState.libraryAvailable) {
+      missingDigestRegistry.invalidate(contextOptions.confirmMissingDigest);
+      return this.finishUnavailableRun(runId, reason, storageState);
+    }
+
+    // Single-volume backward compatibility: preserve exact pre-existing preflight blocking & relocation handling.
+    if (!isMultiVolume && contextOptions.volumeId === undefined) {
+      const normalizedStoredGalleryRoot = (() => {
+        const raw = appSettingsRepository.get(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY);
+        return raw ? normalizePath(raw) : null;
+      })();
+      const singlePreflight = libraryIdentityService.preflight();
+      if (
+        singlePreflight.blocking
+        && !(contextOptions.isLibraryRebuild && singlePreflight.state === 'relocation_required')
+      ) {
+        missingDigestRegistry.invalidate(contextOptions.confirmMissingDigest);
+        if (singlePreflight.state === 'relocation_required' && !this.isLibraryRebuildRequired() && normalizedStoredGalleryRoot) {
+          this.markLibraryRebuildRequired(normalizedStoredGalleryRoot);
+        }
+        return this.finishIdentityBlockedRun(runId, reason, singlePreflight);
+      }
+      summary.identityState = singlePreflight.state;
+    }
+
+    // Phase 0: Cross-volume duplicate creator & rebind candidate preflight (RFC §5.3).
+    const crossVolumePreflight = detectCrossVolumeCreatorConflicts({
+      database: db,
+      volumes,
+      excludedFolderRules
+    });
+
+    // Determine target volumes for this scan run.
+    let targetVolumes: VolumeRuntimeInfo[];
+    if (contextOptions.volumeId !== undefined) {
+      targetVolumes = volumes.filter((entry) => entry.volume.id === contextOptions.volumeId);
+    } else if (scopedCreatorNames && isMultiVolume) {
+      const targetVolIds = new Set<number>();
+      for (const creatorLower of scopedCreatorNames) {
+        const occKey = normalizeCreatorFolderOccupationKey(creatorLower);
+        const folderRow = tableHasColumn(db, 'folders', 'volume_id')
+          ? (db
+              .prepare("SELECT volume_id FROM folders WHERE role = 'normal' AND LOWER(folder_path) = ? LIMIT 1")
+              .get(creatorLower) as { volume_id: number | null } | undefined)
+          : undefined;
+        if (folderRow?.volume_id) {
+          const ownerInfo = volumes.find((v) => v.volume.id === folderRow.volume_id);
+          if (ownerInfo && !ownerInfo.online) {
+            summary.status = 'skipped_unavailable';
+            summary.discoveryTrusted = false;
+            summary.error_text = ownerInfo.sanitizedReason ?? 'Target storage volume is offline.';
+            this.finishRun(runId, summary);
+            this.finishProgress();
+            throw buildVolumeAvailabilityError(ownerInfo);
+          }
+          targetVolIds.add(folderRow.volume_id);
+          continue;
+        }
+        for (const [volId, diskMap] of crossVolumePreflight.diskTopLevelByVolumeId.entries()) {
+          if (diskMap.has(occKey)) {
+            targetVolIds.add(volId);
+          }
+        }
+      }
+      targetVolumes = targetVolIds.size > 0
+        ? volumes.filter((entry) => targetVolIds.has(entry.volume.id))
+        : volumes.filter((entry) => entry.volume.is_enabled === 1);
+    } else {
+      targetVolumes = volumes.filter((entry) => entry.volume.is_enabled === 1);
+    }
+
+    const targetVolumeIdSet = new Set(targetVolumes.map((entry) => entry.volume.id));
+    const relevantDuplicateConflicts = crossVolumePreflight.duplicateConflicts.filter((entry) => {
+      const touchesTarget = entry.targetVolumeIds.some((id) => targetVolumeIdSet.has(id));
+      if (!touchesTarget) return false;
+      if (scopedCreatorNames) {
+        return [...scopedCreatorNames].some(
+          (name) => normalizeCreatorFolderOccupationKey(name) === entry.occupationKey
+        );
+      }
+      return true;
+    });
+
+    if (relevantDuplicateConflicts.length > 0) {
+      missingDigestRegistry.invalidate(contextOptions.confirmMissingDigest);
+      const duplicateError = new CrossVolumeDuplicateCreatorError(relevantDuplicateConflicts);
+      summary.status = 'failed';
+      summary.discoveryTrusted = false;
+      summary.error_text = `[CROSS_VOLUME_DUPLICATE_CREATOR] ${duplicateError.message}`;
+      summary.volumeSummaries = targetVolumes.map((entry) => ({
+        volumeId: entry.volume.id,
+        volumeUuid: entry.volume.volume_uuid,
+        slug: entry.volume.slug,
+        displayName: entry.volume.display_name,
+        status: 'blocked',
+        discoveryTrusted: false,
+        scannedFiles: 0,
+        newFiles: 0,
+        updatedFiles: 0,
+        removedFiles: 0,
+        identityState: entry.identityState,
+        reasonCode: 'CROSS_VOLUME_DUPLICATE_CREATOR',
+        message: duplicateError.message
+      }));
+      summary.rebindCandidates = crossVolumePreflight.rebindCandidates;
+      summary.volumeSummaryJson = JSON.stringify({
+        volumes: summary.volumeSummaries,
+        conflicts: relevantDuplicateConflicts,
+        rebindCandidates: crossVolumePreflight.rebindCandidates
+      });
+      this.finishRun(runId, summary);
+      this.finishProgress();
+      throw duplicateError;
+    }
+
+    for (const candidate of crossVolumePreflight.rebindCandidates) {
+      if (
+        candidate.targetVolumeIds.some((id) => targetVolumeIdSet.has(id))
+        || (candidate.ownerVolumeId !== null && targetVolumeIdSet.has(candidate.ownerVolumeId))
+      ) {
+        await warnings.add(`[${candidate.kind}] ${candidate.message}`);
+      }
+    }
+    for (const enumFailure of crossVolumePreflight.enumerationFailures) {
+      await warnings.add(`[PHASE0_ENUMERATION_IO_ERROR] ${enumFailure.message}`);
+    }
+    const effectiveHasNonOnlineVolume = hasNonOnlineVolume || crossVolumePreflight.enumerationFailures.length > 0;
+    const accumulatedRebindCandidates = new Map<string, CrossVolumeCreatorConflictEntry>(
+      crossVolumePreflight.rebindCandidates.map((entry) => [`${entry.kind}:${entry.occupationKey}`, entry])
+    );
+
+    this.beginProgress(reason, runId);
+    const volumeSummaries: VolumeScanExecutionSummary[] = [];
+    const completedOnlineVolumeIds: number[] = [];
+    const verifiedAnchorFingerprintByVolumeId: Record<number, string | null> = {};
+    const verifiedTopLevelDirNamesByVolumeId: Record<number, string[]> = {};
+    const verifiedWorkRelativePathsByVolumeId: Record<number, string[]> = {};
+    let totalGeneratedThumbnails = 0;
+    let totalGeneratedPreviews = 0;
+    let anyAbsenceDrift = false;
+    const absenceDriftMessages: string[] = [];
+    let allAttemptedOnlineSucceeded = true;
+    let anyOnlineAttempted = false;
+
+    try {
+      let migrationComplete = derivativeMigrationService.isMigrationComplete();
+      const migrationPending = !migrationComplete;
+      const requiresDerivativeMigration = !workScoped && options.allowDerivativeMigration && migrationPending;
+      if (requiresDerivativeMigration) {
+        this.setProgress({
+          phase: 'migration',
+          currentOperation: imageRepository.countAll() > 0 ? 'checking_derivatives' : null,
+          currentFile: null,
+          currentPhaseMessage: getMigrationPhaseMessage(),
+          currentFolder: null,
+          discoveredFolders: 0,
+          processedFolders: 0,
+          discoveredImages: 0,
+          processedImages: 0,
+          queuedDerivativeJobs: 0,
+          processedDerivativeJobs: 0,
+          generatedThumbnails: 0,
+          generatedPreviews: 0,
+          repairedDerivativeFiles: 0,
+          backfilledAssetKeys: 0
+        });
+        this.updateMigrationProgress({
+          totalRows: imageRepository.countAll(),
+          processedRows: 0,
+          movedFiles: 0,
+          missingFiles: 0,
+          repairedFiles: 0,
+          backfilledAssetKeys: 0,
+          currentOperation: imageRepository.countAll() > 0 ? 'checking_derivatives' : null,
+          currentFile: null,
+          currentPhaseMessage: getMigrationPhaseMessage()
+        });
+        this.logProgress('phase');
+      }
+
+      let migrationSummary: DerivativeMigrationSummary = {
+        totalRows: 0,
+        processedRows: 0,
+        movedFiles: 0,
+        missingFiles: 0,
+        repairedFiles: 0,
+        backfilledAssetKeys: 0,
+        currentOperation: null,
+        currentFile: null,
+        currentPhaseMessage: getMigrationPhaseMessage(),
+        migratedRows: 0,
+        repairedRows: 0,
+        repairErrors: 0,
+        complete: migrationComplete
+      };
+      if (requiresDerivativeMigration) {
+        migrationSummary = await derivativeMigrationService.ensureMigrated({
+          onProgress: (progress) => {
+            this.updateMigrationProgress(progress);
+          },
+          onError: async (error) => {
+            await errors.add(formatScanError(error.currentFile, error.message, {
+              sourcePath: error.sourcePath
+            }));
+          }
+        });
+        migrationComplete = migrationSummary.complete && derivativeMigrationService.isMigrationComplete();
+        this.updateMigrationProgress(migrationSummary);
+        this.setProgress({
+          phase: 'discovery',
+          currentOperation: 'discovering_media',
+          currentFile: null,
+          currentPhaseMessage: getDiscoveryPhaseMessage(reason),
+          currentFolder: null
+        });
+        this.logProgress('phase');
+      }
+
+      const isControllableFullScan =
+        !contextOptions.isLibraryRebuild
+        && reason !== 'rebuild'
+        && (!requiresDerivativeMigration || migrationSummary.complete)
+        && !workScoped
+        && !scopedCreatorNames;
+      if (operation && isControllableFullScan) {
+        operation.controllable = true;
+        if (shutdownCoordinator.isDraining()) {
+          operation.control('cancel');
+        }
+      }
+
+      // Global slug set prevents cross-volume slug collisions on UNIQUE folders.slug.
+      const usedSlugs = new Set(folderRepository.getAll().map((folder) => folder.slug));
+
+      for (let volIndex = 0; volIndex < targetVolumes.length; volIndex += 1) {
+        let volInfo = targetVolumes[volIndex]!;
+        let activeCrossVolumePreflight = crossVolumePreflight;
+        let activeMultiVolumeHasNonOnline = effectiveHasNonOnlineVolume;
+        await operation?.checkpoint();
+
+        // R2-02: Refresh cross-volume occupancy & live volume state before scanning subsequent volumes
+        // so mid-scan moves (A -> B) or mid-scan unplugs never leave Volume B with stale Phase-0 data.
+        if (isMultiVolume && volIndex > 0) {
+          const refreshedTargetList = this.resolveVolumeTargetList();
+          const refreshedVolInfo = refreshedTargetList.volumes.find((entry) => entry.volume.id === volInfo.volume.id);
+          if (refreshedVolInfo) {
+            volInfo = refreshedVolInfo;
+          }
+          activeCrossVolumePreflight = detectCrossVolumeCreatorConflicts({
+            database: db,
+            volumes: refreshedTargetList.volumes,
+            excludedFolderRules
+          });
+          activeMultiVolumeHasNonOnline =
+            effectiveHasNonOnlineVolume
+            || refreshedTargetList.hasNonOnlineVolume
+            || activeCrossVolumePreflight.enumerationFailures.length > 0;
+          for (const candidate of activeCrossVolumePreflight.rebindCandidates) {
+            const key = `${candidate.kind}:${candidate.occupationKey}`;
+            if (!accumulatedRebindCandidates.has(key)) {
+              accumulatedRebindCandidates.set(key, candidate);
+              await warnings.add(`[${candidate.kind}] ${candidate.message}`);
+            }
+          }
+          const midScanDupesForVolume = activeCrossVolumePreflight.duplicateConflicts.filter((entry) =>
+            entry.targetVolumeIds.includes(volInfo.volume.id)
+          );
+          if (midScanDupesForVolume.length > 0) {
+            const dupeErr = new CrossVolumeDuplicateCreatorError(midScanDupesForVolume);
+            volumeSummaries.push({
+              volumeId: volInfo.volume.id,
+              volumeUuid: volInfo.volume.volume_uuid,
+              slug: volInfo.volume.slug,
+              displayName: volInfo.volume.display_name,
+              status: 'blocked',
+              discoveryTrusted: false,
+              scannedFiles: 0,
+              newFiles: 0,
+              updatedFiles: 0,
+              removedFiles: 0,
+              identityState: volInfo.identityState,
+              reasonCode: 'CROSS_VOLUME_DUPLICATE_CREATOR',
+              message: dupeErr.message
+            });
+            summary.status = 'failed';
+            summary.error_text = summary.error_text
+              ? `${summary.error_text}\n[CROSS_VOLUME_DUPLICATE_CREATOR] ${dupeErr.message}`
+              : `[CROSS_VOLUME_DUPLICATE_CREATOR] ${dupeErr.message}`;
+            allAttemptedOnlineSucceeded = false;
+            continue;
+          }
+        }
+
+        const phase0EnumFailure = activeCrossVolumePreflight.enumerationFailures.find(
+          (entry) => entry.volumeId === volInfo.volume.id
+        );
+        if (phase0EnumFailure) {
+          // R2-05: Fail-closed when Phase-0 enumeration failed with I/O or permission error on this volume.
+          const message = `${phase0EnumFailure.message}; scan of this volume was aborted fail-closed (R5).`;
+          const enumSafetyGuard: ScanSafetyGuardReport = {
+            blocked: true,
+            code: 'DISCOVERY_IO_ERROR',
+            rule: 'R5',
+            message,
+            identityState: volInfo.identityState,
+            canConfirm: false,
+            missingDigest: null,
+            missingDigestExpiresAt: null,
+            partialWriteWithoutAbsenceCommit: false,
+            volumeId: volInfo.volume.id,
+            volumeUuid: volInfo.volume.volume_uuid,
+            metrics: {
+              indexedActiveCreators: 0,
+              discoveredActiveCreators: 0,
+              unexplainedMissingCreators: 0,
+              indexedActiveWorks: 0,
+              unexplainedMissingWorks: 0,
+              wipedCreators: [],
+              ioErrorCount: 1
+            }
+          };
+          volumeSummaries.push({
+            volumeId: volInfo.volume.id,
+            volumeUuid: volInfo.volume.volume_uuid,
+            slug: volInfo.volume.slug,
+            displayName: volInfo.volume.display_name,
+            status: 'failed',
+            discoveryTrusted: false,
+            scannedFiles: 0,
+            newFiles: 0,
+            updatedFiles: 0,
+            removedFiles: 0,
+            identityState: volInfo.identityState,
+            reasonCode: 'DISCOVERY_IO_ERROR',
+            message: `[SAFETY_GUARD:DISCOVERY_IO_ERROR] ${message}`,
+            safetyGuard: enumSafetyGuard
+          });
+          summary.safetyGuard ??= enumSafetyGuard;
+          summary.status = 'failed';
+          summary.error_text = summary.error_text
+            ? `${summary.error_text}\n[SAFETY_GUARD:DISCOVERY_IO_ERROR] ${message}`
+            : `[SAFETY_GUARD:DISCOVERY_IO_ERROR] ${message}`;
+          allAttemptedOnlineSucceeded = false;
+          continue;
+        }
+
+        if (!volInfo.online) {
+          if (volInfo.offlinePreserved || volInfo.state === 'offline_preserved') {
+            volumeSummaries.push({
+              volumeId: volInfo.volume.id,
+              volumeUuid: volInfo.volume.volume_uuid,
+              slug: volInfo.volume.slug,
+              displayName: volInfo.volume.display_name,
+              status: 'skipped_offline_preserved',
+              discoveryTrusted: true,
+              scannedFiles: 0,
+              newFiles: 0,
+              updatedFiles: 0,
+              removedFiles: 0,
+              identityState: volInfo.identityState,
+              reasonCode: 'VOLUME_OFFLINE',
+              message: volInfo.sanitizedReason
+            });
+            log.info(
+              joinLogParts([
+                `Skipped offline volume during scan (${reason})`,
+                formatStep('volume', volInfo.volume.slug),
+                formatStep('state', volInfo.state)
+              ])
+            );
+            continue;
+          }
+
+          volumeSummaries.push({
+            volumeId: volInfo.volume.id,
+            volumeUuid: volInfo.volume.volume_uuid,
+            slug: volInfo.volume.slug,
+            displayName: volInfo.volume.display_name,
+            status: 'blocked',
+            discoveryTrusted: false,
+            scannedFiles: 0,
+            newFiles: 0,
+            updatedFiles: 0,
+            removedFiles: 0,
+            identityState: volInfo.identityState,
+            reasonCode: volInfo.identityState === 'topology_invalid' ? 'STORAGE_TOPOLOGY_INVALID' : 'VOLUME_IDENTITY_BLOCKED',
+            message: volInfo.sanitizedReason
+          });
+          await warnings.add(
+            `Volume "${volInfo.volume.display_name}" was skipped because it is blocked (${volInfo.state}): ${volInfo.sanitizedReason ?? 'identity/topology check failed'}`
+          );
+          continue;
+        }
+
+        // Re-enable cancel control between volumes so Wave 5C cancel works on volume 2..N too!
+        if (operation && isControllableFullScan) {
+          operation.controllable = true;
+          if (shutdownCoordinator.isDraining()) {
+            operation.control('cancel');
+          }
+          await operation.checkpoint();
+        }
+
+        anyOnlineAttempted = true;
+        const volRoot = this.resolveVolumeRootPath(volInfo);
+        const volOutcome = await this.performSingleVolumeScan({
+          runId,
+          reason,
+          options,
+          contextOptions,
+          volume: volInfo,
+          volumeRoot: volRoot,
+          isMultiVolume,
+          multiVolumeHasNonOnline: activeMultiVolumeHasNonOnline,
+          crossVolumePreflight: activeCrossVolumePreflight,
+          errors,
+          warnings,
+          excludedFolderRules,
+          treatStoriesAsFolders,
+          treatCarouselsAsFolders,
+          avifMetadataRepairPending,
+          migrationComplete: migrationSummary.complete && migrationComplete,
+          usedSlugs,
+          isControllableFullScan
+        });
+
+        volumeSummaries.push(volOutcome.volumeSummary);
+        summary.scanned_files += volOutcome.volumeSummary.scannedFiles;
+        summary.new_files += volOutcome.volumeSummary.newFiles;
+        summary.updated_files += volOutcome.volumeSummary.updatedFiles;
+        summary.removed_files += volOutcome.volumeSummary.removedFiles;
+        totalGeneratedThumbnails += volOutcome.derivativeSummary.generatedThumbnails;
+        totalGeneratedPreviews += volOutcome.derivativeSummary.generatedPreviews;
+        if (volOutcome.volumeSummary.identityState) {
+          summary.identityState = volOutcome.volumeSummary.identityState;
+        }
+        if (volOutcome.absenceDriftDetected) {
+          anyAbsenceDrift = true;
+          if (volOutcome.absenceDriftMessage) {
+            absenceDriftMessages.push(volOutcome.absenceDriftMessage);
+          }
+        }
+        if (volOutcome.volumeSummary.safetyGuard?.blocked) {
+          summary.safetyGuard ??= volOutcome.volumeSummary.safetyGuard;
+          summary.status = volOutcome.volumeSummary.status === 'skipped_offline_preserved' ? 'skipped_unavailable' : 'failed';
+          summary.error_text = summary.error_text
+            ? `${summary.error_text}\n${volOutcome.volumeSummary.message ?? volOutcome.volumeSummary.safetyGuard.message}`
+            : (volOutcome.volumeSummary.message ?? `[SAFETY_GUARD:${volOutcome.volumeSummary.safetyGuard.code}] ${volOutcome.volumeSummary.safetyGuard.message}`);
+          allAttemptedOnlineSucceeded = false;
+        } else if (volOutcome.volumeSummary.status === 'failed') {
+          summary.status = 'failed';
+          if (volOutcome.volumeSummary.message) {
+            summary.error_text = summary.error_text
+              ? `${summary.error_text}\n${volOutcome.volumeSummary.message}`
+              : volOutcome.volumeSummary.message;
+          }
+          allAttemptedOnlineSucceeded = false;
+        } else if (!volOutcome.volumeSummary.discoveryTrusted || !volOutcome.absenceGatePassed) {
+          allAttemptedOnlineSucceeded = false;
+        } else {
+          completedOnlineVolumeIds.push(volInfo.volume.id);
+          verifiedAnchorFingerprintByVolumeId[volInfo.volume.id] = volOutcome.verifiedAnchorFingerprint;
+          verifiedTopLevelDirNamesByVolumeId[volInfo.volume.id] = volOutcome.verifiedTopLevelDirNames;
+          if (volOutcome.verifiedWorkRelativePaths !== undefined) {
+            verifiedWorkRelativePathsByVolumeId[volInfo.volume.id] = volOutcome.verifiedWorkRelativePaths;
+          }
+          if (volInfo.volume.is_primary === 1 || !isMultiVolume) {
+            summary.verifiedAnchorFingerprint = volOutcome.verifiedAnchorFingerprint;
+            summary.verifiedTopLevelDirNames = volOutcome.verifiedTopLevelDirNames;
+            summary.verifiedWorkRelativePaths = volOutcome.verifiedWorkRelativePaths;
+          }
+        }
+      }
+
+      if (!anyOnlineAttempted) {
+        summary.status = 'skipped_unavailable';
+        summary.discoveryTrusted = false;
+        summary.error_text = 'No online storage volumes are currently available to scan.';
+      } else if (
+        !workScoped
+        && !scopedCreatorNames
+        && completedOnlineVolumeIds.length > 0
+        && allAttemptedOnlineSucceeded
+        && !anyAbsenceDrift
         && summary.status === 'completed'
         && !errors.hasErrors
         && !summary.safetyGuard?.blocked
@@ -4824,52 +6334,9 @@ class ScannerService {
         summary.discoveryTrusted = false;
         log.info(`Full scan cancelled (${reason})`);
       } else {
-        if (!(error instanceof MediaContentError) && !(error instanceof MediaContentReviewStop)) errors.markOperationalFailure();
         summary.status = 'failed';
         summary.discoveryTrusted = false;
-        const baseErrorMessage = error instanceof Error ? error.message : String(error);
-        const pendingAtAbort = resolveDeferredAbsences(
-          databaseManager.connection,
-          deferredAbsences,
-          coverageBaseline,
-          excludedFolderRules
-        );
-        if (
-          !(error instanceof MediaContentError)
-          && !(error instanceof MediaContentReviewStop)
-          && !(error instanceof CreatorWorkPostTopologyError)
-          && !(error instanceof CarouselReconciliationError)
-          && pendingAtAbort.hasPendingAbsences
-        ) {
-          const postAbortPreflight = libraryIdentityService.preflight();
-          const discoveredActiveCreators = Math.max(
-            0,
-            coverageBaseline.indexedActiveCreators - pendingAtAbort.unexplainedMissingCreators.length
-          );
-          summary.safetyGuard = {
-            blocked: true,
-            code: 'DISCOVERY_IO_ERROR',
-            rule: 'R5',
-            message: `Scan aborted due to I/O or discovery failure (${baseErrorMessage}); all deferred soft-deletes, Post retirements, and folder-state cleanups were withheld.`,
-            identityState: postAbortPreflight.state,
-            canConfirm: false,
-            missingDigest: null,
-            missingDigestExpiresAt: null,
-            partialWriteWithoutAbsenceCommit: summary.new_files > 0 || summary.updated_files > 0,
-            metrics: {
-              indexedActiveCreators: coverageBaseline.indexedActiveCreators,
-              discoveredActiveCreators,
-              unexplainedMissingCreators: pendingAtAbort.unexplainedMissingCreators.length,
-              indexedActiveWorks: coverageBaseline.indexedActiveWorks,
-              unexplainedMissingWorks: pendingAtAbort.unexplainedMissingWorks.length,
-              wipedCreators: pendingAtAbort.wipedCreators,
-              ioErrorCount: Math.max(1, errors.operationalErrorCount)
-            }
-          };
-          summary.error_text = `[SAFETY_GUARD:DISCOVERY_IO_ERROR] ${summary.safetyGuard.message}`;
-        } else {
-          summary.error_text = baseErrorMessage;
-        }
+        summary.error_text = error instanceof Error ? error.message : String(error);
         log.error('Full scan failed', summary.error_text);
       }
     }
@@ -4879,13 +6346,14 @@ class ScannerService {
     }
     await this.applyScanErrors(summary, errors);
     await this.applyScanWarnings(summary, warnings);
-    if (absenceDriftMessage) {
+    if (absenceDriftMessages.length > 0) {
+      const combinedDrift = absenceDriftMessages.join('\n');
       if (summary.status !== 'failed' && summary.status !== 'cancelled') {
         summary.status = 'completed_with_errors';
       }
       summary.error_text = summary.error_text
-        ? `${summary.error_text}\n${absenceDriftMessage}`.slice(0, MAX_SCAN_ERROR_TEXT_LENGTH)
-        : absenceDriftMessage.slice(0, MAX_SCAN_ERROR_TEXT_LENGTH);
+        ? `${summary.error_text}\n${combinedDrift}`.slice(0, MAX_SCAN_ERROR_TEXT_LENGTH)
+        : combinedDrift.slice(0, MAX_SCAN_ERROR_TEXT_LENGTH);
     }
     if (workScoped && errors.hasOnlyContentFailures) {
       summary.admissionIssue = {
@@ -4898,56 +6366,61 @@ class ScannerService {
 
     if (
       !workScoped
-      && !scopedCreatorNames
-      && absenceGatePassed
-      && !absenceDriftDetected
-      && summary.status !== 'failed'
-      && summary.status !== 'cancelled'
-      && !summary.safetyGuard?.blocked
+      && completedOnlineVolumeIds.length > 0
+      && allAttemptedOnlineSucceeded
+      && !anyAbsenceDrift
+      && summary.status === 'completed'
+      && !errors.hasErrors
+      && avifMetadataRepairPending
+      && (!isMultiVolume || !hasNonOnlineVolume)
     ) {
-      appSettingsRepository.setMany([
-        {
-          key: LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY,
-          value: currentGalleryRoot
-        },
-        {
-          key: CAROUSELS_APPLIED_MODE_SETTING_KEY,
-          value: serializeTreatCarouselsAsFoldersSetting(treatCarouselsAsFolders)
-        }
-      ]);
-      libraryIdentityService.ensureOrRefreshAfterScan(
-        databaseManager.connection,
-        appConfig.galleryRoot,
-        contextOptions.preservedLibraryIdentity ?? null
-      );
-    }
-
-    if (!workScoped && absenceGatePassed && !absenceDriftDetected && summary.status === 'completed' && !errors.hasErrors && avifMetadataRepairPending) {
       this.markAvifMetadataRepairComplete();
     }
 
     if (
       eager
-      && absenceGatePassed
-      && !absenceDriftDetected
+      && completedOnlineVolumeIds.length > 0
+      && allAttemptedOnlineSucceeded
+      && !anyAbsenceDrift
       && summary.status === 'completed'
       && !errors.hasErrors
       && !summary.safetyGuard?.blocked
-      && ((!workScoped && !scopedCreatorNames) || !hadDerivativeRepairPending)
+      && ((!workScoped && !scopedCreatorNames && (!isMultiVolume || !hasNonOnlineVolume)) || !hadDerivativeRepairPending)
     ) {
       appSettingsRepository.remove(SCAN_DERIVATIVE_REPAIR_PENDING_SETTING_KEY);
     }
 
+    const finalRebindCandidates = [...accumulatedRebindCandidates.values()];
+    summary.volumeSummaries = volumeSummaries;
+    summary.rebindCandidates = finalRebindCandidates;
+    summary.completedOnlineVolumeIds = completedOnlineVolumeIds;
+    summary.verifiedAnchorFingerprintByVolumeId = verifiedAnchorFingerprintByVolumeId;
+    summary.verifiedTopLevelDirNamesByVolumeId = verifiedTopLevelDirNamesByVolumeId;
+    summary.verifiedWorkRelativePathsByVolumeId = verifiedWorkRelativePathsByVolumeId;
+    summary.volumeSummaryJson = JSON.stringify({
+      volumes: volumeSummaries,
+      ...(finalRebindCandidates.length > 0
+        ? { rebindCandidates: finalRebindCandidates }
+        : {})
+    });
+
     this.finishRun(runId, summary);
-    summary.discoveryTrusted = absenceGatePassed && !absenceDriftDetected && summary.status === 'completed' && !errors.hasErrors && !summary.safetyGuard?.blocked;
+    summary.discoveryTrusted =
+      completedOnlineVolumeIds.length > 0
+      && allAttemptedOnlineSucceeded
+      && !anyAbsenceDrift
+      && summary.status === 'completed'
+      && !errors.hasErrors
+      && !summary.safetyGuard?.blocked;
+
     log.table(`Finished full scan (${reason})`, [
       ['Status', summary.status],
       ['Files', summary.scanned_files],
       ['New', summary.new_files],
       ['Updated', summary.updated_files],
       ['Removed', summary.removed_files],
-      ['Thumbnails', derivativeSummary.generatedThumbnails],
-      ['Previews', derivativeSummary.generatedPreviews],
+      ['Thumbnails', totalGeneratedThumbnails],
+      ['Previews', totalGeneratedPreviews],
       ['Duration', formatDuration(elapsedMilliseconds(scanStartedAt))]
     ], summary.status === 'completed' ? 'success' : summary.status === 'completed_with_errors' || summary.status === 'cancelled' ? 'warning' : 'error');
     if (!contextOptions.deferFinishProgress) {
@@ -4957,11 +6430,27 @@ class ScannerService {
     return summary;
   }
 
-  private async performIncrementalScan(relativePaths: string[], reason: string): Promise<ScanSummary> {
+  private async performIncrementalScan(
+    relativePaths: string[],
+    reason: string,
+    targetVolumeId?: number
+  ): Promise<ScanSummary> {
     assertStoragePersistentWritable(storageService, 'incremental library scan');
-    const runId = scanRunRepository.start();
+    const db = databaseManager.connection;
+    const { volumes, isMultiVolume, hasNonOnlineVolume } = this.resolveVolumeTargetList();
+    const resolvedVolumeId = targetVolumeId ?? PRIMARY_VOLUME_ID;
+    const targetVolume = volumes.find((entry) => entry.volume.id === resolvedVolumeId) ?? volumes[0]!;
+    if (targetVolumeId !== undefined && !targetVolume.online) {
+      throw buildVolumeAvailabilityError(targetVolume);
+    }
+    const volumeRoot = this.resolveVolumeRootPath(targetVolume);
+    const storedVolumeMeta = this.parseVolumeIdentityMeta(targetVolume.volume.identity_meta_json);
+    const isPrimary = targetVolume.volume.is_primary === 1;
+
+    const runId = scanRunRepository.start({ volumeId: targetVolume.volume.id });
     const summary = createEmptySummary();
     summary.runId = runId;
+    summary.volumeId = targetVolume.volume.id;
     const errors = new ScanErrorCollector(runId, reason);
     const warnings = new ScanErrorCollector(runId, reason, 'warning');
     const derivativeJobs = new Map<string, DerivativeJob>();
@@ -4975,7 +6464,14 @@ class ScannerService {
       return this.finishUnavailableRun(runId, reason, storageState);
     }
 
-    const identityPreflight = libraryIdentityService.preflight();
+    const identityPreflight = libraryIdentityService.preflight({
+      database: db,
+      galleryRoot: volumeRoot,
+      volumeId: targetVolume.volume.id,
+      volumeUuid: targetVolume.volume.volume_uuid,
+      isPrimary,
+      storedVolumeMeta
+    });
     if (identityPreflight.blocking) {
       return this.finishIdentityBlockedRun(runId, reason, identityPreflight);
     }
@@ -4987,7 +6483,8 @@ class ScannerService {
         `${reason}:repair-fallback`,
         resolveFullScanOptions({
           allowDerivativeMigration: false
-        })
+        }),
+        { volumeId: targetVolumeId }
       );
     }
 
@@ -4996,12 +6493,101 @@ class ScannerService {
     const treatStoriesAsFolders = this.shouldTreatStoriesAsFolders();
     const excludedFolderRules = this.getEffectiveExcludedFolderRules();
 
+    const crossVolumePreflight = detectCrossVolumeCreatorConflicts({
+      database: db,
+      volumes,
+      excludedFolderRules
+    });
+    const phase0EnumFailure = crossVolumePreflight.enumerationFailures.find(
+      (entry) => entry.volumeId === targetVolume.volume.id
+    );
+    if (phase0EnumFailure) {
+      const message = `${phase0EnumFailure.message}; incremental scan was aborted fail-closed (R5).`;
+      summary.safetyGuard = {
+        blocked: true,
+        code: 'DISCOVERY_IO_ERROR',
+        rule: 'R5',
+        message,
+        identityState: identityPreflight.state,
+        canConfirm: false,
+        missingDigest: null,
+        missingDigestExpiresAt: null,
+        partialWriteWithoutAbsenceCommit: false,
+        ...(isMultiVolume ? { volumeId: targetVolume.volume.id, volumeUuid: targetVolume.volume.volume_uuid } : {}),
+        metrics: {
+          indexedActiveCreators: 0,
+          discoveredActiveCreators: 0,
+          unexplainedMissingCreators: 0,
+          indexedActiveWorks: 0,
+          unexplainedMissingWorks: 0,
+          wipedCreators: [],
+          ioErrorCount: 1
+        }
+      };
+      summary.status = 'failed';
+      summary.discoveryTrusted = false;
+      summary.error_text = `[SAFETY_GUARD:DISCOVERY_IO_ERROR] ${message}`;
+      this.finishRun(runId, summary);
+      this.finishProgress();
+      return summary;
+    }
+    const relevantDupes = crossVolumePreflight.duplicateConflicts.filter((c) =>
+      c.targetVolumeIds.includes(targetVolume.volume.id)
+    );
+    if (relevantDupes.length > 0) {
+      const dupeErr = new CrossVolumeDuplicateCreatorError(relevantDupes);
+      summary.status = 'failed';
+      summary.discoveryTrusted = false;
+      summary.error_text = `[CROSS_VOLUME_DUPLICATE_CREATOR] ${dupeErr.message}`;
+      this.finishRun(runId, summary);
+      this.finishProgress();
+      throw dupeErr;
+    }
+
+    // R2-01: Run prioritized per-volume 2PC recovery before incremental scanning too.
+    const { permanentDeletionService } = await import('./permanent-deletion-service.js');
+    const recoveryReport =
+      typeof permanentDeletionService.recoverPendingDeletionsForVolumeWhileLocked === 'function'
+        ? await permanentDeletionService.recoverPendingDeletionsForVolumeWhileLocked(targetVolume.volume.id)
+        : null;
+    if (recoveryReport?.hasUnresolvedRestoreWithMissingOriginals) {
+      const detail = recoveryReport.failureMessages.slice(0, 3).join('; ') || 'unresolved pending deletion recovery';
+      const message = `Incremental scan blocked on volume "${targetVolume.volume.display_name}" because pending 2PC deletion recovery failed while original media remains displaced in quarantine (${detail}).`;
+      summary.safetyGuard = {
+        blocked: true,
+        code: 'DISCOVERY_IO_ERROR',
+        rule: 'R5',
+        message,
+        identityState: identityPreflight.state,
+        canConfirm: false,
+        missingDigest: null,
+        missingDigestExpiresAt: null,
+        partialWriteWithoutAbsenceCommit: false,
+        ...(isMultiVolume ? { volumeId: targetVolume.volume.id, volumeUuid: targetVolume.volume.volume_uuid } : {}),
+        metrics: {
+          indexedActiveCreators: 0,
+          discoveredActiveCreators: 0,
+          unexplainedMissingCreators: 0,
+          indexedActiveWorks: 0,
+          unexplainedMissingWorks: 0,
+          wipedCreators: [],
+          ioErrorCount: Math.max(1, recoveryReport.failureMessages.length)
+        }
+      };
+      summary.status = 'failed';
+      summary.discoveryTrusted = false;
+      summary.error_text = `[SAFETY_GUARD:DISCOVERY_IO_ERROR] ${message}`;
+      this.finishRun(runId, summary);
+      this.finishProgress();
+      return summary;
+    }
+
     for (const relativePath of normalizedPaths) {
       if (isHiddenPath(relativePath)) {
         continue;
       }
 
-      if (this.isManagedGalleryPath(relativePath)) {
+      if (this.isManagedGalleryPath(relativePath, targetVolume.volume.id)) {
         continue;
       }
 
@@ -5012,6 +6598,9 @@ class ScannerService {
       const sourceFolderPath = getSourceFolderPathFromRelativePath(relativePath);
       const exclusionTargetPath = sourceFolderPath ?? relativePath;
       if (matchesExcludedFolder(exclusionTargetPath, excludedFolderRules)) {
+        continue;
+      }
+      if (crossVolumePreflight.protectedOccupationKeys.has(normalizeCreatorFolderOccupationKey(exclusionTargetPath))) {
         continue;
       }
 
@@ -5040,7 +6629,8 @@ class ScannerService {
         fallbackReason,
         resolveFullScanOptions({
           allowDerivativeMigration: false
-        })
+        }),
+        { volumeId: targetVolumeId }
       );
     }
 
@@ -5060,6 +6650,7 @@ class ScannerService {
     log.info(
       joinLogParts([
         `Starting incremental scan (${reason})`,
+        formatStep('volume', targetVolume.volume.slug),
         formatStep('files', normalizedPaths.length),
         formatStep('source-folders', impactedSourceFolders.size),
         formatStep('media-errors', appConfig.scanMediaErrorMode)
@@ -5069,20 +6660,36 @@ class ScannerService {
     let absenceGatePassed = false;
     let absenceDriftDetected = false;
     let absenceDriftMessage: string | null = null;
+    const singleCreatorWipeWorkThreshold =
+      hasNonOnlineVolume || crossVolumePreflight.enumerationFailures.length > 0 ? 1 : 5;
     try {
-      const existingFolders = folderRepository.getAll();
-      const usedSlugs = new Set(existingFolders.map((folder) => folder.slug));
+      const existingFolders = isMultiVolume || tableHasColumn(db, 'folders', 'volume_id')
+        ? folderRepository.getAllByVolume(targetVolume.volume.id)
+        : folderRepository.getAll();
+      const usedSlugs = new Set(folderRepository.getAll().map((folder) => folder.slug));
       const folderScanStates = new Map(
-        folderScanStateRepository.getAll().map((state) => [normalizePath(state.folder_path), state])
+        (isMultiVolume || tableHasColumn(db, 'folder_scan_state', 'volume_id')
+          ? folderScanStateRepository.getAllByVolume(targetVolume.volume.id)
+          : folderScanStateRepository.getAll()
+        ).map((state) => [normalizePath(state.folder_path), state])
       );
       const deferredAbsences = createDeferredAbsencePlan();
-      const coverageBaseline = captureScanCoverageBaseline(databaseManager.connection, {
+      const coverageBaseline = captureScanCoverageBaseline(db, {
         excludedRules: excludedFolderRules,
-        scopedCreatorNames: null
+        scopedCreatorNames: null,
+        volumeId: isMultiVolume ? targetVolume.volume.id : undefined
       });
+      const hasStoredRoot = isPrimary
+        ? appSettingsRepository.get(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY) !== null
+        : (targetVolume.volume.last_verified_at !== null || folderScanStates.size > 0);
       const imageProcessingContext: ImageProcessingContext = {
+        volumeId: targetVolume.volume.id,
+        volumeUuid: targetVolume.volume.volume_uuid,
+        volumeRoot,
+        hasVerifiedVolumeBaseline: hasStoredRoot,
+        volumeIdentityChanged: false,
         galleryRootChanged: false,
-        hasStoredGalleryRoot: appSettingsRepository.get(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY) !== null,
+        hasStoredGalleryRoot: hasStoredRoot,
         avifMetadataRepairPending: false,
         moveReconciliationEnabled: false,
         claimedMoveImageIds: new Set<number>(),
@@ -5093,11 +6700,16 @@ class ScannerService {
         allowDerivativeMigration: false
       });
 
+      const survivingAnchorNames: string[] = [];
       for (const sourceFolderPath of impactedSourceFolders) {
         await operation?.checkpoint();
+        const topSeg = sourceFolderPath.split('/')[0];
+        if (topSeg && !survivingAnchorNames.includes(topSeg)) {
+          survivingAnchorNames.push(topSeg);
+        }
         const result = await this.scanSourceFolder(
           {
-            absolutePath: path.join(appConfig.galleryRoot, sourceFolderPath),
+            absolutePath: path.join(volumeRoot, sourceFolderPath),
             relativePath: sourceFolderPath
           },
           existingFolders,
@@ -5122,27 +6734,92 @@ class ScannerService {
 
       await operation?.checkpoint();
 
-      const postScanPreflight = libraryIdentityService.preflight();
+      const postScanPreflight = libraryIdentityService.preflight({
+        database: db,
+        galleryRoot: volumeRoot,
+        volumeId: targetVolume.volume.id,
+        volumeUuid: targetVolume.volume.volume_uuid,
+        isPrimary,
+        storedVolumeMeta
+      });
+      let liveMultiVolumeHasNonOnline = hasNonOnlineVolume || crossVolumePreflight.enumerationFailures.length > 0;
+      if (isMultiVolume && !liveMultiVolumeHasNonOnline) {
+        const liveProbe = volumeRegistryService.probeSnapshot(db, {
+          fullIdentityPreflight: false,
+          requireVerifiedIdentity: true,
+          readOnlyProbe: true
+        });
+        liveMultiVolumeHasNonOnline = liveProbe.volumes.some(
+          (entry) => entry.volume.id !== targetVolume.volume.id && entry.volume.is_enabled === 1 && !entry.online
+        );
+      }
+      const effectiveSingleCreatorWipeWorkThreshold = liveMultiVolumeHasNonOnline ? 1 : singleCreatorWipeWorkThreshold;
       const resolvedAbsences = resolveDeferredAbsences(
-        databaseManager.connection,
+        db,
         deferredAbsences,
         coverageBaseline,
-        excludedFolderRules
+        excludedFolderRules,
+        {
+          volumeId: isMultiVolume ? targetVolume.volume.id : undefined,
+          singleCreatorWipeWorkThreshold: effectiveSingleCreatorWipeWorkThreshold
+        }
       );
-      const gateResult = evaluateScanSafetyGate({
-        scope: 'incremental',
-        isWorkScoped: false,
-        isCreatorScoped: false,
-        cosGalleryMode: appConfig.cosGalleryMode,
-        excludedRules: excludedFolderRules,
-        preScanPreflight: identityPreflight,
-        postScanPreflight,
-        baseline: coverageBaseline,
-        getConfirmationIndexGeneration: () => computeIndexGeneration(databaseManager.connection),
-        resolvedAbsences,
-        ioErrorCount: errors.operationalErrorCount,
-        partialWriteOccurred: summary.new_files > 0 || summary.updated_files > 0
-      });
+      const hasUnexplainedAbsences =
+        resolvedAbsences.unexplainedMissingCreators.length > 0
+        || resolvedAbsences.unexplainedMissingWorks.length > 0
+        || resolvedAbsences.unexplainedMissingImages.length > 0;
+      const unresolvedRecoveryBlocksAbsences = Boolean(
+        recoveryReport?.hasUnresolvedFailures && hasUnexplainedAbsences
+      );
+      const gateResult = unresolvedRecoveryBlocksAbsences
+        ? {
+            allowAbsenceCommit: false,
+            discoveryTrusted: false,
+            safetyGuard: {
+              blocked: true,
+              code: 'DISCOVERY_IO_ERROR' as ScanSafetyGuardReasonCode,
+              rule: 'R5' as const,
+              message: `Pending 2PC deletion recovery on volume "${targetVolume.volume.display_name}" remains unresolved while indexed media appears absent; deferred soft-deletes were withheld.`,
+              identityState: postScanPreflight.state,
+              canConfirm: false,
+              missingDigest: null,
+              missingDigestExpiresAt: null,
+              partialWriteWithoutAbsenceCommit: summary.new_files > 0 || summary.updated_files > 0,
+              ...(isMultiVolume ? { volumeId: targetVolume.volume.id, volumeUuid: targetVolume.volume.volume_uuid } : {}),
+              metrics: {
+                indexedActiveCreators: coverageBaseline.indexedActiveCreators,
+                discoveredActiveCreators: Math.max(
+                  0,
+                  coverageBaseline.indexedActiveCreators - resolvedAbsences.unexplainedMissingCreators.length
+                ),
+                unexplainedMissingCreators: resolvedAbsences.unexplainedMissingCreators.length,
+                indexedActiveWorks: coverageBaseline.indexedActiveWorks,
+                unexplainedMissingWorks: resolvedAbsences.unexplainedMissingWorks.length,
+                indexedActiveImages: coverageBaseline.indexedActiveImages,
+                unexplainedMissingImages: resolvedAbsences.unexplainedMissingImages.length,
+                wipedCreators: resolvedAbsences.wipedCreators,
+                ioErrorCount: Math.max(1, errors.operationalErrorCount)
+              }
+            }
+          }
+        : evaluateScanSafetyGate({
+            scope: isMultiVolume ? `vol:${targetVolume.volume.id}:incremental` : 'incremental',
+            isWorkScoped: false,
+            isCreatorScoped: false,
+            cosGalleryMode: appConfig.cosGalleryMode,
+            excludedRules: excludedFolderRules,
+            preScanPreflight: identityPreflight,
+            postScanPreflight,
+            baseline: coverageBaseline,
+            getConfirmationIndexGeneration: () =>
+              computeIndexGeneration(db, isMultiVolume ? targetVolume.volume.id : undefined),
+            resolvedAbsences,
+            ioErrorCount: errors.operationalErrorCount,
+            partialWriteOccurred: summary.new_files > 0 || summary.updated_files > 0,
+            ...(isMultiVolume ? { volumeId: targetVolume.volume.id, volumeUuid: targetVolume.volume.volume_uuid } : {}),
+            singleCreatorWipeWorkThreshold: effectiveSingleCreatorWipeWorkThreshold,
+            multiVolumeOfflineHint: liveMultiVolumeHasNonOnline
+          });
       summary.identityState = postScanPreflight.state;
 
       if (gateResult.safetyGuard?.blocked) {
@@ -5160,13 +6837,16 @@ class ScannerService {
         let commitPreflight = postScanPreflight;
         let postDerivativeBlocked = false;
         if (derivativeJobs.size > 0) {
-          const postDerivativeCheck = this.verifyCommitRootIdentity(
+          const postDerivativeCheck = this.verifyCommitVolumeIdentity(
+            targetVolume,
+            volumeRoot,
             postScanPreflight,
             coverageBaseline,
             resolvedAbsences,
             summary,
             errors,
-            'after derivative generation'
+            'after derivative generation',
+            survivingAnchorNames
           );
           commitPreflight = postDerivativeCheck.preflight;
           postDerivativeBlocked = postDerivativeCheck.blocked;
@@ -5179,7 +6859,9 @@ class ScannerService {
           if (gateResult.allowAbsenceCommit) {
             const revalidation = await this.revalidateDeferredAbsencePlanBeforeCommit(
               deferredAbsences,
-              excludedFolderRules
+              excludedFolderRules,
+              volumeRoot,
+              targetVolume.volume.id
             );
             if (revalidation.drifted) {
               absenceDriftDetected = true;
@@ -5251,39 +6933,71 @@ class ScannerService {
                 );
               }
             } else {
-              // Final synchronous root-identity check right before SQLite commit with zero async gap (CG-R17-03 / CG5-06).
-              const preCommitIdentity = this.verifyCommitRootIdentity(
+              // Final synchronous per-volume identity check right before SQLite commit with zero async gap (RFC §2.4).
+              const preCommitIdentity = this.verifyCommitVolumeIdentity(
+                targetVolume,
+                volumeRoot,
                 postScanPreflight,
                 coverageBaseline,
                 resolvedAbsences,
                 summary,
                 errors,
-                'immediately before absence commit'
+                'immediately before absence commit',
+                survivingAnchorNames
               );
               commitPreflight = preCommitIdentity.preflight;
               if (preCommitIdentity.blocked) {
                 this.invalidateDriftedScanStates(deferredAbsences);
               } else {
-                const committed = this.commitDeferredAbsences(deferredAbsences);
-                summary.removed_files += committed.removedFiles;
-                absenceGatePassed = true;
-                postRepository.syncRepresentativePlaces();
+                const crossVolumeCommitCheck = this.verifyPreCommitCrossVolumeState({
+                  volume: targetVolume,
+                  isMultiVolume,
+                  excludedFolderRules,
+                  effectiveSingleCreatorWipeWorkThreshold,
+                  commitPreflight,
+                  coverageBaseline,
+                  resolvedAbsences,
+                  summary,
+                  errors
+                });
+                if (crossVolumeCommitCheck.blocked) {
+                  this.invalidateDriftedScanStates(deferredAbsences);
+                } else if (crossVolumeCommitCheck.drifted) {
+                  absenceDriftDetected = true;
+                  this.invalidateDriftedScanStates(deferredAbsences);
+                  const warningMessage = crossVolumeCommitCheck.warningMessage
+                    ?? 'Deferred absence commit withheld because a missing creator moved across storage volumes before commit.';
+                  await warnings.add(warningMessage);
+                  absenceDriftMessage = warningMessage;
+                  summary.discoveryTrusted = false;
+                  if (summary.status !== 'failed' && summary.status !== 'cancelled') {
+                    summary.status = 'completed_with_errors';
+                  }
+                } else {
+                  const committed = this.commitDeferredAbsences(deferredAbsences, targetVolume.volume.id);
+                  summary.removed_files += committed.removedFiles;
+                  absenceGatePassed = true;
+                  postRepository.syncRepresentativePlaces();
+                }
               }
             }
           } else {
-            const preStateIdentity = this.verifyCommitRootIdentity(
+            const preStateIdentity = this.verifyCommitVolumeIdentity(
+              targetVolume,
+              volumeRoot,
               postScanPreflight,
               coverageBaseline,
               resolvedAbsences,
               summary,
               errors,
-              'before scan-state commit'
+              'before scan-state commit',
+              survivingAnchorNames
             );
             commitPreflight = preStateIdentity.preflight;
             if (preStateIdentity.blocked) {
               this.invalidateDriftedScanStates(deferredAbsences);
             } else {
-              this.commitDeferredScanStatesOnly(deferredAbsences);
+              this.commitDeferredScanStatesOnly(deferredAbsences, targetVolume.volume.id);
               postRepository.syncRepresentativePlaces();
             }
           }
@@ -5521,9 +7235,25 @@ class ScannerService {
     const role = options.role ?? 'normal';
     const storyOwnerFolderId = options.storyOwnerFolderId ?? null;
     const carouselOwnerFolderId = options.carouselOwnerFolderId ?? null;
+    const volumeId = options.volumeId ?? existingByFolder?.volume_id ?? PRIMARY_VOLUME_ID;
 
     if (existingByFolder) {
       usedSlugs.delete(existingByFolder.slug);
+    } else if (tableHasColumn(databaseManager.connection, 'folders', 'volume_id')) {
+      // Layer-3 defense-in-depth (R2-02): never allow a scan for Volume B to overwrite
+      // or attach files to an existing folder row owned by another Volume A.
+      const existingAnyVolume = databaseManager.connection
+        .prepare('SELECT id, volume_id FROM folders WHERE folder_path = ? LIMIT 1')
+        .get(normalizedFolderPath) as { id: number; volume_id: number | null } | undefined;
+      if (
+        existingAnyVolume
+        && existingAnyVolume.volume_id !== null
+        && existingAnyVolume.volume_id !== volumeId
+      ) {
+        throw new Error(
+          `Cross-volume folder ownership conflict: "${normalizedFolderPath}" belongs to storage volume #${existingAnyVolume.volume_id} and cannot be indexed under volume #${volumeId}.`
+        );
+      }
     }
 
     const slug = resolveUniqueSlug(normalizedFolderPath, usedSlugs, slugifyFolderPath);
@@ -5533,7 +7263,8 @@ class ScannerService {
       folderPath: normalizedFolderPath,
       role,
       storyOwnerFolderId,
-      carouselOwnerFolderId
+      carouselOwnerFolderId,
+      volumeId
     });
     this.rememberFolder(existingFolders, saved.folder);
     return {
@@ -5642,7 +7373,7 @@ class ScannerService {
     }
 
     const candidates = imageRepository
-      .listMoveCandidates(file.stats.size, file.stats.mtimeMs, extension)
+      .listMoveCandidates(file.stats.size, file.stats.mtimeMs, extension, context.volumeId)
       .filter((candidate) => candidate.relative_path !== file.relativePath && !context.claimedMoveImageIds.has(candidate.id));
 
     if (candidates.length === 0) {
@@ -5653,7 +7384,7 @@ class ScannerService {
     for (const candidate of candidates) {
       let candidatePath: string;
       try {
-        candidatePath = resolveOriginalPath(candidate.relative_path);
+        candidatePath = safeJoin(context.volumeRoot, candidate.relative_path);
       } catch {
         continue;
       }
@@ -5752,6 +7483,9 @@ class ScannerService {
     file: IndexedFileCandidate,
     options: FullScanOptions = resolveFullScanOptions(),
     context: ImageProcessingContext = {
+      volumeId: PRIMARY_VOLUME_ID,
+      volumeRoot: appConfig.galleryRoot,
+      hasVerifiedVolumeBaseline: false,
       galleryRootChanged: false,
       hasStoredGalleryRoot: false,
       avifMetadataRepairPending: false,
@@ -5775,7 +7509,6 @@ class ScannerService {
       (rebuildDerivativeReuseCandidate
         ? this.hasReusableDerivativeSignature(rebuildDerivativeReuseCandidate, file, extension)
         : false);
-    const absolutePathChanged = existingByPath ? normalizePath(existingByPath.absolute_path) !== normalizePath(file.absolutePath) : false;
     const assetKey = existing?.asset_key ?? generateAssetKey();
     const thumbnailPath = existing?.thumbnail_path ?? getThumbnailPathForAssetKey(assetKey);
     const previewPath = existing?.preview_path ?? getPreviewPathForAssetKey(assetKey, mediaType);
@@ -5792,9 +7525,8 @@ class ScannerService {
 
     if (existingByPath && existingByPath.checksum_or_fingerprint === fingerprint) {
       const refreshedIndexedRow = shouldRefreshUnchangedImage({
-        absolutePathChanged,
-        galleryRootChanged: context.galleryRootChanged,
-        hasStoredGalleryRoot: context.hasStoredGalleryRoot,
+        hasVerifiedVolumeBaseline: context.hasVerifiedVolumeBaseline,
+        volumeIdentityChanged: context.volumeIdentityChanged ?? false,
         isDeleted: existingByPath.is_deleted === 1
       });
 

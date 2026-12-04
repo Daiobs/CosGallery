@@ -264,12 +264,17 @@ export interface WriteLibraryIdentityFileOptions {
   galleryRoot?: string;
   database?: DatabaseSync;
   confirmWrite: boolean;
+  volumeId?: number;
+  volumeUuid?: string;
+  version?: 1 | 2;
 }
 
 export interface WriteLibraryIdentityFileResult {
   written: boolean;
   alreadyExisted: boolean;
+  version: 1 | 2;
   libraryId: string;
+  volumeUuid?: string;
   createdAt: string;
   fileName: string;
   filePath: string;
@@ -787,6 +792,7 @@ export function buildLibraryIdentityRecord(options: {
   canonicalRoot: string;
   libraryId?: string;
   createdAt?: string;
+  volumeId?: number;
 }): LibraryIdentityRecord {
   const canonicalRoot = canonicalizeGalleryRootReadOnly(options.canonicalRoot);
   let volumeHint: { dev?: string; ino?: string } | undefined;
@@ -806,25 +812,41 @@ export function buildLibraryIdentityRecord(options: {
     envRules: appConfig.galleryExcludedFolders,
     customRules: parseExcludedFolderRulesFromSetting(readAppSetting(options.database, EXCLUDED_FOLDERS_SETTING_KEY))
   });
-  const removedPaths = listRemovedRelativePaths(options.database);
+  const removedPaths = listRemovedRelativePaths(options.database, options.volumeId);
 
   const indexedTopLevelNames = new Map<string, string>();
   const activeSubFoldersByTopLevel = new Map<string, string[]>();
 
   if (tableExists(options.database, 'folders')) {
-    const folderRows = options.database
-      .prepare(
-        `SELECT
-           f.folder_path,
-           CASE
-             WHEN EXISTS (SELECT 1 FROM images AS i WHERE i.folder_id = f.id AND i.is_deleted = 0)
-               OR EXISTS (SELECT 1 FROM posts AS p WHERE p.folder_id = f.id AND p.is_deleted = 0)
-             THEN 1 ELSE 0
-           END AS is_active
-         FROM folders AS f
-         ORDER BY f.folder_path ASC`
-      )
-      .all() as Array<{ folder_path: string; is_active: number }>;
+    const filterByVolume = options.volumeId !== undefined && tableHasColumn(options.database, 'folders', 'volume_id');
+    const folderRows = (filterByVolume
+      ? options.database
+          .prepare(
+            `SELECT
+               f.folder_path,
+               CASE
+                 WHEN EXISTS (SELECT 1 FROM images AS i WHERE i.folder_id = f.id AND i.is_deleted = 0)
+                   OR EXISTS (SELECT 1 FROM posts AS p WHERE p.folder_id = f.id AND p.is_deleted = 0)
+                 THEN 1 ELSE 0
+               END AS is_active
+             FROM folders AS f
+             WHERE f.volume_id = ?
+             ORDER BY f.folder_path ASC`
+          )
+          .all(options.volumeId!)
+      : options.database
+          .prepare(
+            `SELECT
+               f.folder_path,
+               CASE
+                 WHEN EXISTS (SELECT 1 FROM images AS i WHERE i.folder_id = f.id AND i.is_deleted = 0)
+                   OR EXISTS (SELECT 1 FROM posts AS p WHERE p.folder_id = f.id AND p.is_deleted = 0)
+                 THEN 1 ELSE 0
+               END AS is_active
+             FROM folders AS f
+             ORDER BY f.folder_path ASC`
+          )
+          .all()) as Array<{ folder_path: string; is_active: number }>;
 
     for (const row of folderRows) {
       if (row.is_active !== 1) continue;
@@ -933,7 +955,8 @@ class LibraryIdentityService {
   ensureOrRefreshAfterScan(
     database: DatabaseSync,
     galleryRoot = appConfig.galleryRoot,
-    preservedIdentity: { libraryId: string; createdAt: string } | null = null
+    preservedIdentity: { libraryId: string; createdAt: string } | null = null,
+    options: { volumeId?: number } = {}
   ): LibraryIdentityRecord | null {
     if (!tableExists(database, 'app_settings')) {
       return null;
@@ -958,14 +981,106 @@ class LibraryIdentityService {
       createdAt = new Date().toISOString();
     }
 
+    const effectiveVolumeId = options.volumeId ?? (tableExists(database, 'storage_volumes') ? 1 : undefined);
     const record = buildLibraryIdentityRecord({
       database,
       canonicalRoot: galleryRoot,
       libraryId,
-      createdAt
+      createdAt,
+      volumeId: effectiveVolumeId
     });
     upsertLibraryIdentitySetting(database, record, 'upsert');
     return record;
+  }
+
+  /**
+   * Refreshes per-volume identity_meta_json + last_verified_at / last_seen_online_at after a trusted
+   * per-volume scan. For primary volume (id=1) also updates app_settings['library.identity.v1'].
+   * NEVER writes files to disk (Q1=A).
+   */
+  refreshVolumeIdentityAfterScan(
+    database: DatabaseSync,
+    options: {
+      volumeId: number;
+      volumeRoot: string;
+      isPrimary: boolean;
+      preservedIdentity?: { libraryId: string; createdAt: string } | null;
+    }
+  ): StorageVolumeIdentityMeta | null {
+    const identityFile = readLibraryIdentityFile(options.volumeRoot);
+    const stored = readStoredLibraryIdentity(database);
+
+    let libraryId: string;
+    let createdAt: string;
+    if (stored.status === 'valid') {
+      libraryId = stored.record.libraryId;
+      createdAt = stored.record.createdAt;
+    } else if (options.preservedIdentity) {
+      libraryId = options.preservedIdentity.libraryId;
+      createdAt = options.preservedIdentity.createdAt;
+    } else if (identityFile.present && identityFile.valid) {
+      libraryId = identityFile.payload.libraryId;
+      createdAt = identityFile.payload.createdAt;
+    } else {
+      libraryId = randomUUID();
+      createdAt = new Date().toISOString();
+    }
+
+    const record = buildLibraryIdentityRecord({
+      database,
+      canonicalRoot: options.volumeRoot,
+      libraryId,
+      createdAt,
+      volumeId: options.volumeId
+    });
+
+    if (options.isPrimary) {
+      upsertLibraryIdentitySetting(database, record, 'upsert');
+    } else if (stored.status !== 'valid' && tableExists(database, 'app_settings')) {
+      const primaryRecord = buildLibraryIdentityRecord({
+        database,
+        canonicalRoot: appConfig.galleryRoot,
+        libraryId,
+        createdAt,
+        volumeId: 1
+      });
+      upsertLibraryIdentitySetting(database, primaryRecord, 'insert_if_absent');
+    }
+
+    let existingMeta: StorageVolumeIdentityMeta | null = null;
+    if (tableExists(database, 'storage_volumes')) {
+      const row = database
+        .prepare('SELECT identity_meta_json FROM storage_volumes WHERE id = ?')
+        .get(options.volumeId) as { identity_meta_json: string | null } | undefined;
+      if (row?.identity_meta_json) {
+        try {
+          existingMeta = JSON.parse(row.identity_meta_json) as StorageVolumeIdentityMeta;
+        } catch {
+          existingMeta = null;
+        }
+      }
+      const detectedAnchorVersion: 1 | 2 | undefined =
+        identityFile.present && identityFile.valid
+          ? identityFile.payload.version
+          : existingMeta?.anchorVersion;
+      const nextMeta: StorageVolumeIdentityMeta = {
+        ...(detectedAnchorVersion ? { anchorVersion: detectedAnchorVersion } : {}),
+        ...(record.volumeHint ? { volumeHint: record.volumeHint } : {}),
+        anchorFolders: record.anchorFolders
+      };
+      database
+        .prepare(
+          `UPDATE storage_volumes
+           SET identity_meta_json = ?,
+               last_verified_at = CURRENT_TIMESTAMP,
+               last_seen_online_at = CURRENT_TIMESTAMP,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = ?`
+        )
+        .run(JSON.stringify(nextMeta), options.volumeId);
+      return nextMeta;
+    }
+    return null;
   }
 
   writeIdentityFile(options: WriteLibraryIdentityFileOptions): WriteLibraryIdentityFileResult {
@@ -1722,8 +1837,6 @@ export function writeLibraryIdentityFile(
     );
   }
 
-  const resolvedRoot = path.resolve(options.galleryRoot ?? appConfig.galleryRoot);
-
   // 1. Require a persistent writable database (never in-memory or blocked).
   let database = options.database;
   if (!database) {
@@ -1743,6 +1856,56 @@ export function writeLibraryIdentityFile(
       'Writing an on-disk library identity file requires a persistent SQLite database file.'
     );
   }
+
+  let volumeRow:
+    | { id: number; volume_uuid: string; root_path: string; is_primary: number; identity_meta_json: string | null }
+    | undefined;
+  if (options.volumeId !== undefined && tableExists(database, 'storage_volumes')) {
+    volumeRow = database
+      .prepare('SELECT id, volume_uuid, root_path, is_primary, identity_meta_json FROM storage_volumes WHERE id = ?')
+      .get(options.volumeId) as
+      | { id: number; volume_uuid: string; root_path: string; is_primary: number; identity_meta_json: string | null }
+      | undefined;
+    if (!volumeRow) {
+      throw new LibraryIdentityWriteError(
+        'IDENTITY_NOT_VERIFIED',
+        `Storage volume #${options.volumeId} was not found.`
+      );
+    }
+  } else if (options.volumeUuid && tableExists(database, 'storage_volumes')) {
+    volumeRow = database
+      .prepare('SELECT id, volume_uuid, root_path, is_primary, identity_meta_json FROM storage_volumes WHERE volume_uuid = ?')
+      .get(options.volumeUuid) as
+      | { id: number; volume_uuid: string; root_path: string; is_primary: number; identity_meta_json: string | null }
+      | undefined;
+    if (!volumeRow) {
+      throw new LibraryIdentityWriteError(
+        'IDENTITY_NOT_VERIFIED',
+        `Storage volume ${options.volumeUuid} was not found.`
+      );
+    }
+  } else if (options.version === 2 && tableExists(database, 'storage_volumes')) {
+    volumeRow = database
+      .prepare('SELECT id, volume_uuid, root_path, is_primary, identity_meta_json FROM storage_volumes WHERE is_primary = 1 LIMIT 1')
+      .get() as
+      | { id: number; volume_uuid: string; root_path: string; is_primary: number; identity_meta_json: string | null }
+      | undefined;
+  }
+
+  const isVolumeScoped = Boolean(volumeRow || options.volumeId !== undefined || options.volumeUuid);
+  const targetVersion: 1 | 2 = options.version ?? (isVolumeScoped ? 2 : 1);
+  const effectiveVolumeUuid = options.volumeUuid ?? volumeRow?.volume_uuid;
+  if (targetVersion === 2 && !effectiveVolumeUuid) {
+    throw new LibraryIdentityWriteError(
+      'IDENTITY_UNINITIALIZED',
+      'Writing a v2 volume identity anchor requires a registered storage volume UUID.'
+    );
+  }
+
+  const resolvedRoot = path.resolve(
+    options.galleryRoot
+      ?? (volumeRow && volumeRow.root_path !== '__PENDING_PRIMARY_BOOTSTRAP__' ? volumeRow.root_path : appConfig.galleryRoot)
+  );
 
   // 2. Validate global storage topology for the target gallery root.
   try {
@@ -1772,17 +1935,27 @@ export function writeLibraryIdentityFile(
   }
 
   // 4. Verify active library identity via preflight (also runs DB-only legacy migration if needed).
+  let storedVolumeMeta: StorageVolumeIdentityMeta | null = null;
+  if (volumeRow?.identity_meta_json) {
+    try {
+      storedVolumeMeta = JSON.parse(volumeRow.identity_meta_json) as StorageVolumeIdentityMeta;
+    } catch {
+      storedVolumeMeta = null;
+    }
+  }
   const preflight = libraryIdentityService.preflight({
     galleryRoot: resolvedRoot,
-    database
+    database,
+    ...(volumeRow ? { volumeId: volumeRow.id, volumeUuid: volumeRow.volume_uuid, isPrimary: volumeRow.is_primary === 1, storedVolumeMeta } : {})
   });
-  if (preflight.state === 'uninitialized') {
+  const isSecondaryVolume = Boolean(volumeRow && volumeRow.is_primary === 0);
+  if (preflight.state === 'uninitialized' && !isSecondaryVolume) {
     throw new LibraryIdentityWriteError(
       'IDENTITY_UNINITIALIZED',
       'Library has no indexed records yet; scan the library before writing an on-disk identity file.'
     );
   }
-  if (preflight.state !== 'verified') {
+  if (preflight.state !== 'verified' && !(isSecondaryVolume && preflight.state === 'uninitialized')) {
     throw new LibraryIdentityWriteError(
       preflight.identityFileStatus === 'mismatch' || preflight.identityFileStatus === 'malformed'
         ? 'IDENTITY_FILE_MISMATCH'
@@ -1799,7 +1972,7 @@ export function writeLibraryIdentityFile(
     );
   }
 
-  if (!areGalleryRootsEquivalent(stored.record.canonicalRoot, resolvedRoot)) {
+  if (!isSecondaryVolume && !areGalleryRootsEquivalent(stored.record.canonicalRoot, resolvedRoot)) {
     throw new LibraryIdentityWriteError(
       'IDENTITY_NOT_VERIFIED',
       'Target gallery root does not match the persisted canonical library root.'
@@ -1822,22 +1995,45 @@ export function writeLibraryIdentityFile(
         'Existing .cosgallery-library-identity.json belongs to a different library.'
       );
     }
-    return {
-      written: false,
-      alreadyExisted: true,
-      libraryId: stored.record.libraryId,
-      createdAt: existingFile.payload.createdAt,
-      fileName: LIBRARY_IDENTITY_FILE_NAME,
-      filePath: targetPath
-    };
+    if (
+      existingFile.payload.version === 2
+      && effectiveVolumeUuid
+      && existingFile.payload.volumeUuid !== effectiveVolumeUuid
+    ) {
+      throw new LibraryIdentityWriteError(
+        'IDENTITY_FILE_MISMATCH',
+        'Existing v2 .cosgallery-library-identity.json belongs to a different storage volume.'
+      );
+    }
+    const needsV1ToV2Upgrade = targetVersion === 2 && existingFile.payload.version === 1 && !isSecondaryVolume;
+    if (!needsV1ToV2Upgrade) {
+      return {
+        written: false,
+        alreadyExisted: true,
+        version: existingFile.payload.version,
+        libraryId: stored.record.libraryId,
+        ...(existingFile.payload.version === 2 ? { volumeUuid: existingFile.payload.volumeUuid } : {}),
+        createdAt: existingFile.payload.createdAt,
+        fileName: LIBRARY_IDENTITY_FILE_NAME,
+        filePath: targetPath
+      };
+    }
   }
 
   // 6. Atomic write via exclusive temp file + fsync + rename (refuses symlink targets).
-  const payload: LibraryIdentityFilePayload = {
-    version: 1,
-    libraryId: stored.record.libraryId,
-    createdAt: stored.record.createdAt
-  };
+  const payload: LibraryIdentityFilePayload =
+    targetVersion === 2
+      ? {
+          version: 2,
+          libraryId: stored.record.libraryId,
+          volumeUuid: effectiveVolumeUuid!,
+          createdAt: stored.record.createdAt
+        }
+      : {
+          version: 1,
+          libraryId: stored.record.libraryId,
+          createdAt: stored.record.createdAt
+        };
   const serialized = `${JSON.stringify(payload, null, 2)}\n`;
   const tempPath = path.join(
     resolvedRoot,
@@ -1891,10 +2087,22 @@ export function writeLibraryIdentityFile(
     throw error;
   }
 
+  if (volumeRow && targetVersion === 2 && tableExists(database, 'storage_volumes')) {
+    const nextMeta: StorageVolumeIdentityMeta = {
+      ...(storedVolumeMeta ?? {}),
+      anchorVersion: 2
+    };
+    database
+      .prepare('UPDATE storage_volumes SET identity_meta_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+      .run(JSON.stringify(nextMeta), volumeRow.id);
+  }
+
   return {
     written: true,
     alreadyExisted: false,
+    version: payload.version,
     libraryId: payload.libraryId,
+    ...(payload.version === 2 ? { volumeUuid: payload.volumeUuid } : {}),
     createdAt: payload.createdAt,
     fileName: LIBRARY_IDENTITY_FILE_NAME,
     filePath: targetPath

@@ -46,6 +46,8 @@ export interface ScanSafetyGuardReport {
   missingDigestExpiresAt: string | null;
   partialWriteWithoutAbsenceCommit: boolean;
   metrics: ScanSafetyGuardMetrics;
+  volumeId?: number | null;
+  volumeUuid?: string | null;
 }
 
 export interface DeferredFolderClear {
@@ -145,11 +147,20 @@ function foldPathKey(value: string): string {
   return process.platform === 'win32' ? normalized.toLocaleLowerCase() : normalized;
 }
 
-function listRemovedPaths(database: DatabaseSync): string[] {
+function listRemovedPaths(database: DatabaseSync, volumeId?: number): string[] {
   const table = database
     .prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'work_removal_paths'")
     .get() as { found: number } | undefined;
   if (table?.found !== 1) return [];
+  if (volumeId !== undefined) {
+    const columns = database.prepare('PRAGMA table_info(work_removal_paths)').all() as Array<{ name: string }>;
+    if (columns.some((col) => col.name === 'volume_id')) {
+      const rows = database
+        .prepare('SELECT relative_path FROM work_removal_paths WHERE volume_id = ?')
+        .all(volumeId) as Array<{ relative_path: string }>;
+      return rows.map((row) => foldPathKey(row.relative_path)).filter(Boolean);
+    }
+  }
   const rows = database.prepare('SELECT relative_path FROM work_removal_paths').all() as Array<{ relative_path: string }>;
   return rows.map((row) => foldPathKey(row.relative_path)).filter(Boolean);
 }
@@ -199,9 +210,10 @@ export function captureScanCoverageBaseline(
   options: {
     excludedRules: string[];
     scopedCreatorNames: Set<string> | null;
+    volumeId?: number;
   }
 ): ScanCoverageBaseline {
-  const removedPaths = listRemovedPaths(database);
+  const removedPaths = listRemovedPaths(database, options.volumeId);
 
   let normalFolders: Array<{ id: number; folder_path: string }>;
   if (options.scopedCreatorNames && options.scopedCreatorNames.size > 0) {
@@ -211,20 +223,33 @@ export function captureScanCoverageBaseline(
       const chunk = names.slice(i, i + SQL_IN_CHUNK_SIZE);
       const placeholders = chunk.map(() => '?').join(', ');
       normalFolders.push(
-        ...(database
-          .prepare(
-            `SELECT id, folder_path
-             FROM folders
-             WHERE role = 'normal' AND LOWER(folder_path) IN (${placeholders})
-             ORDER BY id ASC`
-          )
-          .all(...chunk) as Array<{ id: number; folder_path: string }>)
+        ...(options.volumeId !== undefined
+          ? (database
+              .prepare(
+                `SELECT id, folder_path
+                 FROM folders
+                 WHERE role = 'normal' AND volume_id = ? AND LOWER(folder_path) IN (${placeholders})
+                 ORDER BY id ASC`
+              )
+              .all(options.volumeId, ...chunk) as Array<{ id: number; folder_path: string }>)
+          : (database
+              .prepare(
+                `SELECT id, folder_path
+                 FROM folders
+                 WHERE role = 'normal' AND LOWER(folder_path) IN (${placeholders})
+                 ORDER BY id ASC`
+              )
+              .all(...chunk) as Array<{ id: number; folder_path: string }>))
       );
     }
   } else {
-    normalFolders = database
-      .prepare("SELECT id, folder_path FROM folders WHERE role = 'normal' ORDER BY id ASC")
-      .all() as Array<{ id: number; folder_path: string }>;
+    normalFolders = options.volumeId !== undefined
+      ? (database
+          .prepare("SELECT id, folder_path FROM folders WHERE role = 'normal' AND volume_id = ? ORDER BY id ASC")
+          .all(options.volumeId) as Array<{ id: number; folder_path: string }>)
+      : (database
+          .prepare("SELECT id, folder_path FROM folders WHERE role = 'normal' ORDER BY id ASC")
+          .all() as Array<{ id: number; folder_path: string }>);
   }
 
   const creators = new Map<number, BaselineCreatorRecord>();
@@ -351,6 +376,16 @@ export function captureScanCoverageBaseline(
           .get(...chunk, ...chunk) as { count: number } | undefined;
         indexedActiveImages += Number(row?.count ?? 0);
       }
+    } else if (options.volumeId !== undefined) {
+      const row = database
+        .prepare(
+          `SELECT COUNT(*) AS count
+           FROM images AS i
+           JOIN folders AS f ON f.id = i.folder_id
+           WHERE i.is_deleted = 0 AND i.is_trashed = 0 AND f.volume_id = ?`
+        )
+        .get(options.volumeId) as { count: number } | undefined;
+      indexedActiveImages = Number(row?.count ?? 0);
     } else {
       const row = database
         .prepare('SELECT COUNT(*) AS count FROM images WHERE is_deleted = 0 AND is_trashed = 0')
@@ -372,7 +407,78 @@ export function captureScanCoverageBaseline(
  * is needed (R1–R4 triggered & canConfirm === true). Uses covering index
  * `idx_images_move_signature` for SUM(file_size) so SQLite performs zero main-table lookups.
  */
-export function computeIndexGeneration(database: DatabaseSync): string {
+export function computeIndexGeneration(database: DatabaseSync, volumeId?: number): string {
+  if (volumeId !== undefined) {
+    const scanColumns = database.prepare('PRAGMA table_info(scan_runs)').all() as Array<{ name: string }>;
+    const hasScanVolumeId = scanColumns.some((col) => col.name === 'volume_id');
+    const latestScanRow = (
+      hasScanVolumeId
+        ? database
+            .prepare(
+              "SELECT COALESCE(MAX(id), 0) AS max_id FROM scan_runs WHERE finished_at IS NOT NULL AND status IN ('completed', 'completed_with_errors') AND volume_id = ?"
+            )
+            .get(volumeId)
+        : database
+            .prepare(
+              "SELECT COALESCE(MAX(id), 0) AS max_id FROM scan_runs WHERE finished_at IS NOT NULL AND status IN ('completed', 'completed_with_errors')"
+            )
+            .get()
+    ) as { max_id: number };
+
+    const countsRow = database
+      .prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM folders WHERE volume_id = ?) AS folder_count,
+           (SELECT COALESCE(MAX(id), 0) FROM folders WHERE volume_id = ?) AS max_folder_id,
+           (SELECT COUNT(*) FROM posts AS p JOIN folders AS f ON f.id = p.folder_id WHERE f.volume_id = ? AND p.is_deleted = 0) AS active_post_count,
+           (SELECT COUNT(*) FROM posts AS p JOIN folders AS f ON f.id = p.folder_id WHERE f.volume_id = ? AND p.is_trashed = 1) AS trashed_post_count,
+           (SELECT COALESCE(MAX(p.id), 0) FROM posts AS p JOIN folders AS f ON f.id = p.folder_id WHERE f.volume_id = ?) AS max_post_id,
+           (SELECT COUNT(*) FROM images AS i JOIN folders AS f ON f.id = i.folder_id WHERE f.volume_id = ? AND i.is_deleted = 0) AS active_image_count,
+           (SELECT COUNT(*) FROM images AS i JOIN folders AS f ON f.id = i.folder_id WHERE f.volume_id = ? AND i.is_trashed = 1) AS trashed_image_count,
+           (SELECT COALESCE(MAX(i.id), 0) FROM images AS i JOIN folders AS f ON f.id = i.folder_id WHERE f.volume_id = ?) AS max_image_id,
+           (SELECT COALESCE(SUM(i.file_size), 0) FROM images AS i JOIN folders AS f ON f.id = i.folder_id WHERE f.volume_id = ? AND i.is_deleted = 0 AND i.is_trashed = 0) AS active_total_bytes`
+      )
+      .get(
+        volumeId,
+        volumeId,
+        volumeId,
+        volumeId,
+        volumeId,
+        volumeId,
+        volumeId,
+        volumeId,
+        volumeId
+      ) as {
+      folder_count: number;
+      max_folder_id: number;
+      active_post_count: number;
+      trashed_post_count: number;
+      max_post_id: number;
+      active_image_count: number;
+      trashed_image_count: number;
+      max_image_id: number;
+      active_total_bytes: number;
+    };
+
+    return createHash('sha256')
+      .update(
+        JSON.stringify({
+          volumeId,
+          latestScanId: latestScanRow.max_id,
+          folderCount: countsRow.folder_count,
+          maxFolderId: countsRow.max_folder_id,
+          activePostCount: countsRow.active_post_count,
+          trashedPostCount: countsRow.trashed_post_count,
+          maxPostId: countsRow.max_post_id,
+          activeImageCount: countsRow.active_image_count,
+          trashedImageCount: countsRow.trashed_image_count,
+          maxImageId: countsRow.max_image_id,
+          activeTotalBytes: countsRow.active_total_bytes
+        })
+      )
+      .digest('hex');
+  }
+
   const latestScanRow = database
     .prepare(
       "SELECT COALESCE(MAX(id), 0) AS max_id FROM scan_runs WHERE finished_at IS NOT NULL AND status IN ('completed', 'completed_with_errors')"
@@ -435,9 +541,17 @@ export function resolveDeferredAbsences(
   database: DatabaseSync,
   plan: DeferredAbsencePlan,
   baseline: ScanCoverageBaseline,
-  excludedRules: string[]
+  excludedRules: string[],
+  options?: {
+    volumeId?: number;
+    singleCreatorWipeWorkThreshold?: number;
+  }
 ): ResolvedDeferredAbsences {
-  const removedPaths = listRemovedPaths(database);
+  const removedPaths = listRemovedPaths(database, options?.volumeId);
+  const singleCreatorWipeWorkThreshold = Math.max(
+    1,
+    options?.singleCreatorWipeWorkThreshold ?? SINGLE_CREATOR_WIPE_WORK_THRESHOLD
+  );
   const missingFolderIds = new Set<number>();
   const missingFolderPaths = new Set<string>();
   const missingPostPaths = new Set<string>();
@@ -578,7 +692,7 @@ export function resolveDeferredAbsences(
       }
       if (missingWorkCountForCreator === creator.activeWorkPaths.size && creator.activeWorkPaths.size > 0) {
         unexplainedMissingCreators.push(creator.folderPath);
-        if (creator.activeWorkPaths.size >= SINGLE_CREATOR_WIPE_WORK_THRESHOLD) {
+        if (creator.activeWorkPaths.size >= singleCreatorWipeWorkThreshold) {
           wipedCreators.push(creator.folderPath);
         }
       }
@@ -594,6 +708,9 @@ export function resolveDeferredAbsences(
       if (missingImagesForCreator === creator.activeImagePaths.size) {
         unexplainedMissingCreators.push(creator.folderPath);
         unexplainedMissingWorks.push(creator.folderPath);
+        if (singleCreatorWipeWorkThreshold <= 1) {
+          wipedCreators.push(creator.folderPath);
+        }
       }
     }
   }
@@ -704,6 +821,10 @@ export interface EvaluateScanSafetyGateInput {
   partialWriteOccurred: boolean;
   confirmMissingDigest?: string;
   confirmTtlMs?: number;
+  volumeId?: number | null;
+  volumeUuid?: string | null;
+  singleCreatorWipeWorkThreshold?: number;
+  multiVolumeOfflineHint?: boolean;
 }
 
 export interface EvaluateScanSafetyGateResult {
@@ -718,12 +839,16 @@ function buildConfirmationPayloadHash(input: {
   indexGeneration: string;
   excludedRules: string[];
   resolvedAbsences: ResolvedDeferredAbsences;
+  volumeId?: number | null;
+  volumeUuid?: string | null;
 }): string {
   const hash = createHash('sha256');
   hash.update(
     JSON.stringify({
       version: 1,
       libraryIdentityAnchor: input.libraryIdentityAnchor,
+      ...(input.volumeId !== undefined ? { volumeId: input.volumeId } : {}),
+      ...(input.volumeUuid !== undefined ? { volumeUuid: input.volumeUuid } : {}),
       scope: input.scope,
       indexGeneration: input.indexGeneration,
       excludedRules: [...input.excludedRules].sort((a, b) => a.localeCompare(b)),
@@ -744,6 +869,14 @@ function buildConfirmationPayloadHash(input: {
 }
 
 export function evaluateScanSafetyGate(input: EvaluateScanSafetyGateInput): EvaluateScanSafetyGateResult {
+  const volumeMeta = {
+    ...(input.volumeId !== undefined ? { volumeId: input.volumeId } : {}),
+    ...(input.volumeUuid !== undefined ? { volumeUuid: input.volumeUuid } : {})
+  };
+  const effectiveR4Threshold = Math.max(
+    1,
+    input.singleCreatorWipeWorkThreshold ?? SINGLE_CREATOR_WIPE_WORK_THRESHOLD
+  );
   const discoveredActiveCreators = Math.max(
     0,
     input.baseline.indexedActiveCreators - input.resolvedAbsences.unexplainedMissingCreators.length
@@ -795,7 +928,8 @@ export function evaluateScanSafetyGate(input: EvaluateScanSafetyGateInput): Eval
         missingDigest: null,
         missingDigestExpiresAt: null,
         partialWriteWithoutAbsenceCommit: input.partialWriteOccurred,
-        metrics
+        metrics,
+        ...volumeMeta
       }
     };
   }
@@ -823,7 +957,8 @@ export function evaluateScanSafetyGate(input: EvaluateScanSafetyGateInput): Eval
         missingDigest: null,
         missingDigestExpiresAt: null,
         partialWriteWithoutAbsenceCommit: input.partialWriteOccurred,
-        metrics
+        metrics,
+        ...volumeMeta
       }
     };
   }
@@ -892,7 +1027,9 @@ export function evaluateScanSafetyGate(input: EvaluateScanSafetyGateInput): Eval
   if (!triggeredRule && wipedCreators.length > 0) {
     triggeredRule = 'R4';
     triggeredCode = 'SINGLE_CREATOR_WIPED';
-    triggeredMessage = `Creator(s) with >= ${SINGLE_CREATOR_WIPE_WORK_THRESHOLD} active works dropped to 0 works (${wipedCreators.slice(0, 5).join(', ')}); confirmation is required.`;
+    triggeredMessage = input.multiVolumeOfflineHint
+      ? `Creator(s) with >= ${effectiveR4Threshold} active work(s) dropped to 0 works while another storage volume is offline/blocked (${wipedCreators.slice(0, 5).join(', ')}); if moved manually to an offline volume, reconnect that volume and run safe rebind instead of confirming deletion.`
+      : `Creator(s) with >= ${effectiveR4Threshold} active works dropped to 0 works (${wipedCreators.slice(0, 5).join(', ')}); confirmation is required.`;
   }
 
   // Rule R6 (CG5-07): Creator & work directories remain present, yet a large share of active media files disappeared.
@@ -942,7 +1079,8 @@ export function evaluateScanSafetyGate(input: EvaluateScanSafetyGateInput): Eval
         missingDigest: null,
         missingDigestExpiresAt: null,
         partialWriteWithoutAbsenceCommit: input.partialWriteOccurred,
-        metrics
+        metrics,
+        ...volumeMeta
       }
     };
   }
@@ -953,7 +1091,9 @@ export function evaluateScanSafetyGate(input: EvaluateScanSafetyGateInput): Eval
     scope: input.scope,
     indexGeneration: input.getConfirmationIndexGeneration(),
     excludedRules: input.excludedRules,
-    resolvedAbsences: input.resolvedAbsences
+    resolvedAbsences: input.resolvedAbsences,
+    volumeId: input.volumeId,
+    volumeUuid: input.volumeUuid
   });
 
   if (input.confirmMissingDigest) {
@@ -987,7 +1127,8 @@ export function evaluateScanSafetyGate(input: EvaluateScanSafetyGateInput): Eval
         missingDigest: fresh.digest,
         missingDigestExpiresAt: fresh.expiresAt,
         partialWriteWithoutAbsenceCommit: input.partialWriteOccurred,
-        metrics
+        metrics,
+        ...volumeMeta
       }
     };
   }
@@ -1006,7 +1147,8 @@ export function evaluateScanSafetyGate(input: EvaluateScanSafetyGateInput): Eval
       missingDigest: registered.digest,
       missingDigestExpiresAt: registered.expiresAt,
       partialWriteWithoutAbsenceCommit: input.partialWriteOccurred,
-      metrics
+      metrics,
+      ...volumeMeta
     }
   };
 }

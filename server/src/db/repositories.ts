@@ -6,7 +6,8 @@ import { invalidateGalleryStatisticsCache } from '../services/gallery-statistics
 import { effectivePostSortSql } from './work-sort-sql.js';
 import { getReelOriginalVersion, clearReelSourceVersionCache } from '../utils/reel-source-version.js';
 import { derivativeVersion, derivativeSourceVersion } from '../utils/derivative-version.js';
-import { tableExists } from './schema-compat.js';
+import { tableExists, tableHasColumn } from './schema-compat.js';
+import { PRIMARY_VOLUME_ID } from './storage-volume-bootstrap.js';
 import {
   LIBRARY_IDENTITY_SETTING_KEY,
   SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX,
@@ -937,6 +938,7 @@ export interface UpsertFolderInput {
   role?: FolderRole;
   storyOwnerFolderId?: number | null;
   carouselOwnerFolderId?: number | null;
+  volumeId?: number;
 }
 
 export interface SaveFolderResult {
@@ -1056,6 +1058,7 @@ export interface UpsertFolderScanStateInput {
   fileCount: number;
   maxMtimeMs: number;
   totalSize: number;
+  volumeId?: number;
 }
 
 export interface UpsertCityPlaceInput {
@@ -1162,6 +1165,15 @@ export const folderRepository = {
 
   getAll(): FolderRecord[] {
     return database.prepare('SELECT * FROM folders ORDER BY folder_path COLLATE NOCASE ASC').all() as unknown as FolderRecord[];
+  },
+
+  getAllByVolume(volumeId: number): FolderRecord[] {
+    if (!tableHasColumn(database, 'folders', 'volume_id')) {
+      return volumeId === PRIMARY_VOLUME_ID ? this.getAll() : [];
+    }
+    return database
+      .prepare('SELECT * FROM folders WHERE volume_id = ? ORDER BY folder_path COLLATE NOCASE ASC')
+      .all(volumeId) as unknown as FolderRecord[];
   },
 
   getNormalBySlug(slug: string): FolderRecord | undefined {
@@ -1303,19 +1315,38 @@ export const folderRepository = {
     const role = input.role ?? 'normal';
     const storyOwnerFolderId = input.storyOwnerFolderId ?? null;
     const carouselOwnerFolderId = input.carouselOwnerFolderId ?? null;
-    database.prepare(
-      `
-      INSERT INTO folders (slug, name, folder_path, role, story_owner_folder_id, carousel_owner_folder_id, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(folder_path) DO UPDATE SET
-        slug = excluded.slug,
-        name = excluded.name,
-        role = excluded.role,
-        story_owner_folder_id = excluded.story_owner_folder_id,
-        carousel_owner_folder_id = excluded.carousel_owner_folder_id,
-        updated_at = excluded.updated_at
-      `
-    ).run(input.slug, input.name, normalizedFolderPath, role, storyOwnerFolderId, carouselOwnerFolderId, nowIso());
+    const volumeId = input.volumeId ?? PRIMARY_VOLUME_ID;
+    if (tableHasColumn(database, 'folders', 'volume_id')) {
+      // Never silently overwrite volume_id on an existing folder during ON CONFLICT; cross-volume
+      // ownership changes require explicit rebind.
+      database.prepare(
+        `
+        INSERT INTO folders (slug, name, folder_path, role, story_owner_folder_id, carousel_owner_folder_id, volume_id, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(folder_path) DO UPDATE SET
+          slug = excluded.slug,
+          name = excluded.name,
+          role = excluded.role,
+          story_owner_folder_id = excluded.story_owner_folder_id,
+          carousel_owner_folder_id = excluded.carousel_owner_folder_id,
+          updated_at = excluded.updated_at
+        `
+      ).run(input.slug, input.name, normalizedFolderPath, role, storyOwnerFolderId, carouselOwnerFolderId, volumeId, nowIso());
+    } else {
+      database.prepare(
+        `
+        INSERT INTO folders (slug, name, folder_path, role, story_owner_folder_id, carousel_owner_folder_id, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(folder_path) DO UPDATE SET
+          slug = excluded.slug,
+          name = excluded.name,
+          role = excluded.role,
+          story_owner_folder_id = excluded.story_owner_folder_id,
+          carousel_owner_folder_id = excluded.carousel_owner_folder_id,
+          updated_at = excluded.updated_at
+        `
+      ).run(input.slug, input.name, normalizedFolderPath, role, storyOwnerFolderId, carouselOwnerFolderId, nowIso());
+    }
     invalidateGalleryStatisticsCache();
 
     return this.getByFolderPath(normalizedFolderPath) as FolderRecord;
@@ -1930,7 +1961,7 @@ export const postRepository = {
     return owners.length === 1 ? this.findById(owners[0].post_id) : undefined;
   },
 
-  listCarouselSourceImages(): Array<{
+  listCarouselSourceImages(volumeId?: number): Array<{
     postId: number;
     sourcePath: string;
     relativePath: string;
@@ -1938,6 +1969,27 @@ export const postRepository = {
     mtimeMs: number;
     extension: string;
   }> {
+    if (volumeId !== undefined && tableHasColumn(database, 'folders', 'volume_id')) {
+      return database.prepare(`
+        SELECT posts.id AS postId, posts.source_path AS sourcePath,
+          images.relative_path AS relativePath, images.file_size AS fileSize,
+          images.mtime_ms AS mtimeMs, images.extension
+        FROM post_items
+        INNER JOIN posts ON posts.id = post_items.post_id
+        INNER JOIN images ON images.id = post_items.image_id
+        INNER JOIN folders AS source_folders ON source_folders.id = images.folder_id
+        WHERE source_folders.role = 'carousel_source'
+          AND source_folders.volume_id = ?
+          AND images.is_deleted = 0
+      `).all(volumeId) as Array<{
+        postId: number;
+        sourcePath: string;
+        relativePath: string;
+        fileSize: number;
+        mtimeMs: number;
+        extension: string;
+      }>;
+    }
     return database.prepare(`
       SELECT posts.id AS postId, posts.source_path AS sourcePath,
         images.relative_path AS relativePath, images.file_size AS fileSize,
@@ -3033,21 +3085,37 @@ export const postRepository = {
     return removedCount;
   },
 
-  softDeleteReservedCarouselsForLegacyMode(): number {
+  softDeleteReservedCarouselsForLegacyMode(volumeId?: number): number {
     const deletedAt = nowIso();
-    const result = database.prepare(`
-      UPDATE posts
-      SET is_deleted = 1,
-          deleted_at = COALESCE(deleted_at, ?),
-          updated_at = ?
-      WHERE is_deleted = 0
-        AND EXISTS (
-          SELECT 1
-          FROM folders
-          WHERE folders.id = posts.folder_id
-            AND LOWER(posts.source_path) LIKE LOWER(folders.folder_path || '/carousels/%')
-        )
-    `).run(deletedAt, deletedAt);
+    const useVolumeFilter = volumeId !== undefined && tableHasColumn(database, 'folders', 'volume_id');
+    const result = useVolumeFilter
+      ? database.prepare(`
+          UPDATE posts
+          SET is_deleted = 1,
+              deleted_at = COALESCE(deleted_at, ?),
+              updated_at = ?
+          WHERE is_deleted = 0
+            AND EXISTS (
+              SELECT 1
+              FROM folders
+              WHERE folders.id = posts.folder_id
+                AND folders.volume_id = ?
+                AND LOWER(posts.source_path) LIKE LOWER(folders.folder_path || '/carousels/%')
+            )
+        `).run(deletedAt, deletedAt, volumeId)
+      : database.prepare(`
+          UPDATE posts
+          SET is_deleted = 1,
+              deleted_at = COALESCE(deleted_at, ?),
+              updated_at = ?
+          WHERE is_deleted = 0
+            AND EXISTS (
+              SELECT 1
+              FROM folders
+              WHERE folders.id = posts.folder_id
+                AND LOWER(posts.source_path) LIKE LOWER(folders.folder_path || '/carousels/%')
+            )
+        `).run(deletedAt, deletedAt);
 
     if (Number(result.changes ?? 0) > 0) {
       invalidateGalleryStatisticsCache();
@@ -4518,19 +4586,35 @@ export const imageRepository = {
     return Number((database.prepare('SELECT COUNT(*) AS count FROM images WHERE is_deleted = 1').get() as { count: number }).count);
   },
 
-  listMoveCandidates(fileSize: number, mtimeMs: number, extension: string): ImageRecord[] {
+  listMoveCandidates(fileSize: number, mtimeMs: number, extension: string, volumeId?: number): ImageRecord[] {
+    if (volumeId === undefined || !tableHasColumn(database, 'folders', 'volume_id')) {
+      return database.prepare(
+        `
+        SELECT *
+        FROM images
+        WHERE file_size = ?
+          AND ROUND(mtime_ms) = ?
+          AND LOWER(extension) = LOWER(?)
+          AND is_deleted = 0
+          AND is_trashed = 0
+        ORDER BY id ASC
+        `
+      ).all(fileSize, Math.round(mtimeMs), extension) as unknown as ImageRecord[];
+    }
     return database.prepare(
       `
-      SELECT *
+      SELECT images.*
       FROM images
-      WHERE file_size = ?
-        AND ROUND(mtime_ms) = ?
-        AND LOWER(extension) = LOWER(?)
-        AND is_deleted = 0
-        AND is_trashed = 0
-      ORDER BY id ASC
+      INNER JOIN folders ON folders.id = images.folder_id
+      WHERE images.file_size = ?
+        AND ROUND(images.mtime_ms) = ?
+        AND LOWER(images.extension) = LOWER(?)
+        AND images.is_deleted = 0
+        AND images.is_trashed = 0
+        AND folders.volume_id = ?
+      ORDER BY images.id ASC
       `
-    ).all(fileSize, Math.round(mtimeMs), extension) as unknown as ImageRecord[];
+    ).all(fileSize, Math.round(mtimeMs), extension, volumeId) as unknown as ImageRecord[];
   },
 
   listSoftDeletedDerivativeCandidates(
@@ -5468,8 +5552,36 @@ export const folderScanStateRepository = {
     return database.prepare('SELECT * FROM folder_scan_state ORDER BY folder_path ASC').all() as unknown as FolderScanStateRecord[];
   },
 
+  getAllByVolume(volumeId: number): FolderScanStateRecord[] {
+    if (!tableHasColumn(database, 'folder_scan_state', 'volume_id')) {
+      return volumeId === PRIMARY_VOLUME_ID ? this.getAll() : [];
+    }
+    return database
+      .prepare('SELECT * FROM folder_scan_state WHERE volume_id = ? ORDER BY folder_path ASC')
+      .all(volumeId) as unknown as FolderScanStateRecord[];
+  },
+
   upsert(input: UpsertFolderScanStateInput): void {
     const normalizedFolderPath = normalizePath(input.folderPath);
+    const volumeId = input.volumeId ?? PRIMARY_VOLUME_ID;
+    if (tableHasColumn(database, 'folder_scan_state', 'volume_id')) {
+      database
+        .prepare(
+          `
+          INSERT INTO folder_scan_state (folder_path, signature, file_count, max_mtime_ms, total_size, volume_id, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(folder_path) DO UPDATE SET
+            signature = excluded.signature,
+            file_count = excluded.file_count,
+            max_mtime_ms = excluded.max_mtime_ms,
+            total_size = excluded.total_size,
+            volume_id = excluded.volume_id,
+            updated_at = excluded.updated_at
+          `
+        )
+        .run(normalizedFolderPath, input.signature, input.fileCount, input.maxMtimeMs, input.totalSize, volumeId, nowIso());
+      return;
+    }
     database
       .prepare(
         `
@@ -5499,16 +5611,21 @@ export const folderScanStateRepository = {
     return Number(result.changes ?? 0);
   },
 
-  deleteMissing(activeFolderPaths: string[]): number {
+  deleteMissing(activeFolderPaths: string[], volumeId?: number): number {
+    const useVolumeFilter = volumeId !== undefined && tableHasColumn(database, 'folder_scan_state', 'volume_id');
     if (activeFolderPaths.length === 0) {
-      const result = database.prepare('DELETE FROM folder_scan_state').run();
+      const result = useVolumeFilter
+        ? database.prepare('DELETE FROM folder_scan_state WHERE volume_id = ?').run(volumeId)
+        : database.prepare('DELETE FROM folder_scan_state').run();
       return Number(result.changes ?? 0);
     }
 
     const activeSet = new Set(activeFolderPaths.map((folderPath) => normalizePath(folderPath)));
-    const existingRows = database
-      .prepare('SELECT folder_path FROM folder_scan_state')
-      .all() as Array<{ folder_path: string }>;
+    const existingRows = (
+      useVolumeFilter
+        ? database.prepare('SELECT folder_path FROM folder_scan_state WHERE volume_id = ?').all(volumeId)
+        : database.prepare('SELECT folder_path FROM folder_scan_state').all()
+    ) as Array<{ folder_path: string }>;
     const toDelete = existingRows
       .map((row) => row.folder_path)
       .filter((folderPath) => !activeSet.has(normalizePath(folderPath)));
@@ -5520,9 +5637,13 @@ export const folderScanStateRepository = {
     for (let i = 0; i < toDelete.length; i += 500) {
       const chunk = toDelete.slice(i, i + 500);
       const placeholders = chunk.map(() => '?').join(', ');
-      const result = database
-        .prepare(`DELETE FROM folder_scan_state WHERE folder_path IN (${placeholders})`)
-        .run(...chunk);
+      const result = useVolumeFilter
+        ? database
+            .prepare(`DELETE FROM folder_scan_state WHERE volume_id = ? AND folder_path IN (${placeholders})`)
+            .run(volumeId, ...chunk)
+        : database
+            .prepare(`DELETE FROM folder_scan_state WHERE folder_path IN (${placeholders})`)
+            .run(...chunk);
       totalDeleted += Number(result.changes ?? 0);
     }
     return totalDeleted;
@@ -5530,8 +5651,14 @@ export const folderScanStateRepository = {
 };
 
 export const scanRunRepository = {
-  start(): number {
+  start(options: { volumeId?: number | null } = {}): number {
     const startedAt = nowIso();
+    if (tableHasColumn(database, 'scan_runs', 'volume_id')) {
+      const result = database
+        .prepare('INSERT INTO scan_runs (started_at, status, scanned_files, new_files, updated_files, removed_files, volume_id) VALUES (?, ?, 0, 0, 0, 0, ?)')
+        .run(startedAt, 'running', options.volumeId ?? null);
+      return Number(result.lastInsertRowid);
+    }
     const result = database
       .prepare('INSERT INTO scan_runs (started_at, status, scanned_files, new_files, updated_files, removed_files) VALUES (?, ?, 0, 0, 0, 0)')
       .run(startedAt, 'running');
@@ -5540,6 +5667,32 @@ export const scanRunRepository = {
   },
 
   finish(runId: number, input: Omit<ScanRunRecord, 'id' | 'started_at'>): void {
+    const hasVolumeCols =
+      tableHasColumn(database, 'scan_runs', 'volume_id') &&
+      tableHasColumn(database, 'scan_runs', 'volume_summary_json');
+    if (hasVolumeCols) {
+      database.prepare(
+        `
+        UPDATE scan_runs
+        SET finished_at = ?, status = ?, scanned_files = ?, new_files = ?, updated_files = ?, removed_files = ?, error_text = ?, warning_count = ?, warning_text = ?, volume_id = COALESCE(?, volume_id), volume_summary_json = ?
+        WHERE id = ?
+        `
+      ).run(
+        input.finished_at,
+        input.status,
+        input.scanned_files,
+        input.new_files,
+        input.updated_files,
+        input.removed_files,
+        input.error_text,
+        input.warning_count ?? 0,
+        input.warning_text ?? null,
+        input.volume_id ?? null,
+        input.volume_summary_json ?? null,
+        runId
+      );
+      return;
+    }
     database.prepare(
       `
       UPDATE scan_runs

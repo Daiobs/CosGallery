@@ -25,17 +25,38 @@ export interface FolderScanSignature {
 
 export interface FolderShortcutDecisionInput {
   currentSignature: string;
-  galleryRootChanged: boolean;
-  hasStoredGalleryRoot: boolean;
+  /**
+   * @deprecated Path/drive-letter rebinds preserve logical (volumeId, volumeUuid) identity
+   * and no longer force skipping folder signatures (RFC §1.4). Use volumeIdentityChanged instead.
+   */
+  galleryRootChanged?: boolean;
+  /**
+   * @deprecated Use hasVerifiedVolumeBaseline instead. Kept as backward-compatible alias.
+   */
+  hasStoredGalleryRoot?: boolean;
+  hasVerifiedVolumeBaseline?: boolean;
+  volumeIdentityChanged?: boolean;
   hasMatchingIndexedFiles: boolean;
   repairUnchangedDerivatives: boolean;
   storedSignature: string | null;
 }
 
 export interface UnchangedImageRefreshDecisionInput {
-  absolutePathChanged: boolean;
-  galleryRootChanged: boolean;
-  hasStoredGalleryRoot: boolean;
+  /**
+   * @deprecated images.absolute_path is no longer authoritative across volume rebinds (RFC §1.4).
+   * Drive-letter / root-path rebinds must NOT trigger 600k-row rewrites.
+   */
+  absolutePathChanged?: boolean;
+  /**
+   * @deprecated Use volumeIdentityChanged instead.
+   */
+  galleryRootChanged?: boolean;
+  /**
+   * @deprecated Use hasVerifiedVolumeBaseline instead. Kept as backward-compatible alias.
+   */
+  hasStoredGalleryRoot?: boolean;
+  hasVerifiedVolumeBaseline?: boolean;
+  volumeIdentityChanged?: boolean;
   isDeleted: boolean;
 }
 
@@ -87,7 +108,8 @@ export function shouldSkipFolderBySignature(input: FolderShortcutDecisionInput):
     return false;
   }
 
-  if (!input.hasStoredGalleryRoot || input.galleryRootChanged) {
+  const hasBaseline = input.hasVerifiedVolumeBaseline ?? input.hasStoredGalleryRoot ?? false;
+  if (!hasBaseline || input.volumeIdentityChanged) {
     return false;
   }
 
@@ -103,11 +125,12 @@ export function shouldRefreshUnchangedImage(input: UnchangedImageRefreshDecision
     return true;
   }
 
-  if (!input.hasStoredGalleryRoot) {
+  const hasBaseline = input.hasVerifiedVolumeBaseline ?? input.hasStoredGalleryRoot ?? false;
+  if (!hasBaseline || input.volumeIdentityChanged) {
     return true;
   }
 
-  return input.galleryRootChanged || input.absolutePathChanged;
+  return false;
 }
 
 const primaryCollator = new Intl.Collator('en', {

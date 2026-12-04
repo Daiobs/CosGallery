@@ -59,6 +59,11 @@ import { serveReelMedia, serveReelPreview } from './reel-media.js';
 import { SourceIndexOutdatedError } from '../utils/derivative-version.js';
 import { applyDerivativeErrorHeaders, applyOriginalMediaHeaders } from '../utils/media-response.js';
 import { VolumeAvailabilityError } from '../services/volume-resolver.js';
+import { CrossVolumeDuplicateCreatorError } from '../services/cross-volume-conflict-service.js';
+import {
+  CreatorVolumeInvariantError,
+  MultiVolumeOperationUnsupportedError
+} from '../db/storage-volume-bootstrap.js';
 import { requireCapability } from '../middleware/auth-protection.js';
 import { createRateLimiter } from '../middleware/rate-limit.js';
 import {
@@ -2283,7 +2288,16 @@ router.post(['/posts/:id/restore', '/images/:id/restore'], requireCapability('ca
 router.delete(['/posts/:id', '/images/:id'], requireCapability('canDeleteMedia', 'Admin access is required.'), async (request, response) => {
   const params = imageIdSchema.parse(request.params);
   const isLegacyImageAlias = request.path.includes('/images/');
-  const deleted = await galleryService.deleteImage(params.id, { isLegacyImageAlias });
+  let deleted: Awaited<ReturnType<typeof galleryService.deleteImage>>;
+  try {
+    deleted = await galleryService.deleteImage(params.id, { isLegacyImageAlias });
+  } catch (error) {
+    if (error instanceof VolumeAvailabilityError) {
+      response.status(error.status).json(error.toResponseBody());
+      return;
+    }
+    throw error;
+  }
 
   if (!deleted) {
     response.status(404).json({ message: 'Post not found' });
@@ -2379,7 +2393,8 @@ router.post(
 
 const adminRescanBodySchema = z.object({
   confirmMissingDigest: z.string().trim().min(1).max(256).optional(),
-  repairDerivatives: z.boolean().optional()
+  repairDerivatives: z.boolean().optional(),
+  volumeId: z.number().int().positive().optional()
 });
 
 router.post(
@@ -2401,6 +2416,7 @@ router.post(
     const outcome = await scannerService.scanAllAndRefreshCatalog('manual', {
       confirmMissingDigest: body.confirmMissingDigest,
       repairUnchangedDerivatives: body.repairDerivatives ?? true,
+      volumeId: body.volumeId,
       rejectIfBusy: true
     });
     const lastScan = outcome.lastScan;
@@ -2450,6 +2466,15 @@ router.post(
     }
     if (outcome.catalogError) {
       logRequestFailure(response, outcome.catalogError);
+      if (outcome.catalogError instanceof VolumeAvailabilityError) {
+        response.status(outcome.catalogError.status).json({
+          ok: false,
+          ...outcome.catalogError.toResponseBody(),
+          requestId: response.locals.requestId,
+          lastScan
+        });
+        return;
+      }
       if (outcome.catalogError instanceof CatalogReconcileSafetyError) {
         response.status(409).json({
           ok: false,
@@ -2479,6 +2504,31 @@ router.post(
   } catch (error) {
     if (error instanceof ScanBusyError || (error instanceof Error && error.name === 'ScanBusyError')) {
       response.status(429).json({ message: error.message });
+      return;
+    }
+    if (error instanceof CrossVolumeDuplicateCreatorError) {
+      response.status(error.status).json(error.toResponseBody());
+      return;
+    }
+    if (error instanceof VolumeAvailabilityError) {
+      response.status(error.status).json(error.toResponseBody());
+      return;
+    }
+    if (error instanceof StorageTopologyError) {
+      response.status(error.status).json({
+        ok: false,
+        code: error.code,
+        message: error.message,
+        issues: error.issues
+      });
+      return;
+    }
+    if (error instanceof MultiVolumeOperationUnsupportedError || error instanceof CreatorVolumeInvariantError) {
+      response.status(error.status).json({
+        ok: false,
+        code: error.code,
+        message: error.message
+      });
       return;
     }
     const message = error instanceof Error ? error.message : 'Unable to run a manual scan and refresh the archive catalog.';
@@ -2568,6 +2618,18 @@ router.post(
         code: error.code,
         message: error.message,
         issues: error.issues
+      });
+      return;
+    }
+    if (error instanceof VolumeAvailabilityError) {
+      response.status(error.status).json(error.toResponseBody());
+      return;
+    }
+    if (error instanceof MultiVolumeOperationUnsupportedError || error instanceof CreatorVolumeInvariantError) {
+      response.status(error.status).json({
+        ok: false,
+        code: error.code,
+        message: error.message
       });
       return;
     }

@@ -1,6 +1,10 @@
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, statSync } from 'node:fs';
+import path from 'node:path';
 import { databaseManager } from '../db/database.js';
+import { tableExists } from '../db/schema-compat.js';
+import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER, PRIMARY_VOLUME_ID } from '../db/storage-volume-bootstrap.js';
+import { volumeResolver } from './volume-resolver.js';
 import { assertWorkNotRemoved, workRemovedSql } from './work-removal-guards.js';
 
 // Observation timestamps deliberately do not version content. Changes to the
@@ -119,10 +123,11 @@ export class ArchiveLocalFulfillmentService {
   this.database.exec('SAVEPOINT accept_local_version');
   try {
    const source=this.database.prepare(`SELECT *,${sourceVersionSql('s')} AS snapshot FROM archive_catalog_source_works s WHERE id=?`).get(options.sourceWorkId) as any;
-   const local=this.database.prepare(`SELECT l.*,f.creator_id, f.is_active AS folder_active,${localVersionSql('l')} AS snapshot FROM archive_catalog_local_works l JOIN archive_catalog_local_creator_folders f ON f.id=l.local_creator_folder_id WHERE l.id=?`).get(options.localWorkId) as any;
+   const local=this.database.prepare(`SELECT l.*,f.creator_id, f.volume_id, f.root_path AS folder_root_path, f.is_active AS folder_active,${localVersionSql('l')} AS snapshot FROM archive_catalog_local_works l JOIN archive_catalog_local_creator_folders f ON f.id=l.local_creator_folder_id WHERE l.id=?`).get(options.localWorkId) as any;
    if(!source || !local || !source.is_active || !local.is_active || !local.folder_active || local.work_id!==source.work_id) throw new Error('接受版本必须是同一 Work 的有效来源和本地副本。');
    assertWorkNotRemoved(this.database,source.work_id);
-   if(!existsSync(local.absolute_path) || !statSync(local.absolute_path).isDirectory()) throw new Error('接受版本的本地目录不可用。');
+   const resolvedLocalDir = this.resolveVerifiedLocalDirectoryPath(local);
+   if(!existsSync(resolvedLocalDir) || lstatSync(resolvedLocalDir).isSymbolicLink() || !statSync(resolvedLocalDir).isDirectory()) throw new Error('接受版本的本地目录不可用。');
    if(!local.post_id || !this.database.prepare('SELECT 1 FROM posts p JOIN post_items pi ON pi.post_id=p.id JOIN images i ON i.id=pi.image_id WHERE p.id=? AND p.is_deleted=0 AND p.is_trashed=0 AND i.is_deleted=0 AND i.is_trashed=0 LIMIT 1').get(local.post_id)) throw new Error('本地副本尚未完成真实媒体索引，不能接受为空作品。');
    const identity=this.database.prepare(`SELECT id FROM archive_catalog_work_decisions WHERE work_id=? AND local_work_id=? AND state='active' AND kind IN ('same_work','manual','local_only','source_mapping')`).get(local.work_id,local.id);
    if(!identity) throw new Error('需要未撤销的明确作品身份决定。');
@@ -143,5 +148,34 @@ export class ArchiveLocalFulfillmentService {
    for(const taskId of options.taskIds.length?options.taskIds:[null]) insert.run(decisionId,source.work_id,source.id,local.id,taskId,source.snapshot,local.snapshot,options.reason,new Date().toISOString());
    this.database.exec('RELEASE accept_local_version');return {decisionId,replayed:false};
   }catch(error){this.database.exec('ROLLBACK TO accept_local_version; RELEASE accept_local_version');throw error;}
+ }
+
+ private resolveVerifiedLocalDirectoryPath(local: {
+  volume_id?: number | null;
+  folder_root_path?: string | null;
+  absolute_path: string;
+ }): string {
+  const volId = local.volume_id ?? PRIMARY_VOLUME_ID;
+  if (!tableExists(this.database, 'storage_volumes')) {
+   return local.absolute_path;
+  }
+  const volumeRow = this.database
+   .prepare('SELECT id, root_path FROM storage_volumes WHERE id = ?')
+   .get(volId) as { id: number; root_path: string } | undefined;
+  if (!volumeRow || volumeRow.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER) {
+   return local.absolute_path;
+  }
+  const fold = (value: string) => (process.platform === 'win32' ? value.toLocaleLowerCase() : value);
+  const folderRoot = local.folder_root_path ? path.resolve(local.folder_root_path) : null;
+  const rootMatchesVolume = folderRoot !== null && fold(path.resolve(volumeRow.root_path)) === fold(folderRoot);
+  if (volId !== PRIMARY_VOLUME_ID || rootMatchesVolume || !existsSync(local.absolute_path)) {
+   const relativePath = folderRoot ? path.relative(folderRoot, local.absolute_path).split(path.sep).join('/') : '';
+   const resolved = volumeResolver.assertOnlineLocalPath(volId, relativePath, this.database);
+   if (!resolved.absolutePath) {
+    throw new Error('接受版本的本地目录不可用。');
+   }
+   return resolved.absolutePath;
+  }
+  return local.absolute_path;
  }
 }

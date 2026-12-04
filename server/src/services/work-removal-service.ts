@@ -6,7 +6,7 @@ import { appConfig } from '../config/env.js';
 import { databaseManager } from '../db/database.js';
 import { tableHasColumn } from '../db/schema-compat.js';
 import {
-  assertPrimaryOnlyOperationSupportedIn6A,
+  PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER,
   PRIMARY_VOLUME_ID
 } from '../db/storage-volume-bootstrap.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
@@ -21,7 +21,7 @@ import {
 } from './permanent-deletion-service.js';
 import { ResourceCatalogService } from './resource-catalog-service.js';
 import { storageService } from './storage-service.js';
-import { volumeRegistryService } from './volume-registry-service.js';
+import { volumeRegistryService, type VolumeRuntimeInfo } from './volume-registry-service.js';
 
 export type WorkRemovalMode = 'trash' | 'permanent' | 'restore';
 type Row = Record<string, any>;
@@ -45,6 +45,8 @@ type Plan = {
   mode: WorkRemovalMode;
   fingerprint: string;
   expiresAt: number;
+  volumeId?: number;
+  volumeUuid?: string | null;
   snapshot: Snapshot;
 };
 export class WorkRemovalError extends Error {
@@ -85,7 +87,82 @@ export class WorkRemovalService {
       runWithAdmissionBarrier(this.database(), action),
     );
   }
-  private checkOnline() {
+  private resolveVolumeRootFromInfo(info: VolumeRuntimeInfo | null | undefined): string {
+    if (!info) return appConfig.galleryRoot;
+    return info.volume.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER
+      ? appConfig.galleryRoot
+      : info.volume.root_path;
+  }
+
+  private resolveWorkVolumeId(workId: number, creatorId?: number): number {
+    const db = this.database();
+    const volumeIds = new Set<number>();
+    if (tableHasColumn(db, 'archive_catalog_local_creator_folders', 'volume_id')) {
+      const localRows = db
+        .prepare(
+          `SELECT DISTINCT f.volume_id
+           FROM archive_catalog_local_works l
+           JOIN archive_catalog_local_creator_folders f ON f.id = l.local_creator_folder_id
+           WHERE l.work_id = ? AND f.volume_id IS NOT NULL`
+        )
+        .all(workId) as Array<{ volume_id: number }>;
+      for (const row of localRows) volumeIds.add(row.volume_id);
+    }
+    if (tableHasColumn(db, 'folders', 'volume_id')) {
+      const postRows = db
+        .prepare(
+          `SELECT DISTINCT fl.volume_id
+           FROM posts p
+           JOIN folders fl ON fl.id = p.folder_id
+           JOIN archive_catalog_local_works l ON l.post_id = p.id
+           WHERE l.work_id = ? AND fl.volume_id IS NOT NULL`
+        )
+        .all(workId) as Array<{ volume_id: number }>;
+      for (const row of postRows) volumeIds.add(row.volume_id);
+    }
+    if (volumeIds.size > 1) {
+      fail('本地副本跨多个存储卷，已阻断自动移除。');
+    }
+    if (volumeIds.size === 1) {
+      return [...volumeIds][0]!;
+    }
+    if (creatorId !== undefined && tableHasColumn(db, 'archive_catalog_local_creator_folders', 'volume_id')) {
+      const creatorFolder = db
+        .prepare(
+          `SELECT volume_id
+           FROM archive_catalog_local_creator_folders
+           WHERE creator_id = ? AND is_active = 1 AND volume_id IS NOT NULL
+           ORDER BY id ASC
+           LIMIT 1`
+        )
+        .get(creatorId) as { volume_id: number } | undefined;
+      if (creatorFolder) return creatorFolder.volume_id;
+    }
+    return PRIMARY_VOLUME_ID;
+  }
+
+  private resolveOperationVolumeId(operationId: string): number {
+    const db = this.database();
+    if (tableHasColumn(db, 'removal_operations', 'volume_id')) {
+      const row = db
+        .prepare('SELECT volume_id, target_id FROM removal_operations WHERE operation_id = ?')
+        .get(operationId) as { volume_id: number | null; target_id: number | null } | undefined;
+      if (row?.volume_id !== undefined && row.volume_id !== null) {
+        return row.volume_id;
+      }
+      if (typeof row?.target_id === 'number') {
+        return this.resolveWorkVolumeId(row.target_id);
+      }
+    }
+    return PRIMARY_VOLUME_ID;
+  }
+
+  private checkOnline(targetVolumeId?: number): {
+    volumeId: number;
+    volumeUuid: string | null;
+    volumeRoot: string;
+    info: VolumeRuntimeInfo | null;
+  } {
     const state = storageService.getState();
     if (!state.libraryAvailable || state.usingInMemoryDatabase)
       throw new WorkRemovalError(
@@ -98,60 +175,66 @@ export class WorkRemovalService {
       requireVerifiedIdentity: true,
       readOnlyProbe: true,
     });
-    const primary = snapshot.volumes.find((item) => item.volume.id === PRIMARY_VOLUME_ID);
-    if (primary && !primary.online) {
+    const effectiveVolumeId = targetVolumeId ?? PRIMARY_VOLUME_ID;
+    if (!snapshot.hydrated || snapshot.volumes.length === 0) {
+      return {
+        volumeId: effectiveVolumeId,
+        volumeUuid: null,
+        volumeRoot: appConfig.galleryRoot,
+        info: null
+      };
+    }
+    const targetInfo = snapshot.volumes.find((item) => item.volume.id === effectiveVolumeId);
+    if (!targetInfo) {
+      if (targetVolumeId !== undefined) {
+        throw new WorkRemovalError(
+          404,
+          'VOLUME_NOT_FOUND',
+          `目标存储卷 #${targetVolumeId} 不存在。`,
+        );
+      }
+      return {
+        volumeId: effectiveVolumeId,
+        volumeUuid: null,
+        volumeRoot: appConfig.galleryRoot,
+        info: null
+      };
+    }
+    if (!targetInfo.online) {
+      const isOffline =
+        targetInfo.state === 'offline_preserved'
+        || targetInfo.state === 'drive_letter_rebind_required'
+        || targetInfo.state === 'disabled';
+      const status = isOffline ? 503 : 409;
+      const code =
+        targetInfo.state === 'disabled'
+          ? 'VOLUME_DISABLED'
+          : targetInfo.state === 'identity_mismatch_blocked'
+            ? 'VOLUME_IDENTITY_BLOCKED'
+            : targetInfo.state === 'empty_review_blocked'
+              ? 'VOLUME_EMPTY_REVIEW_REQUIRED'
+              : targetInfo.state === 'overlap_blocked'
+                ? 'STORAGE_TOPOLOGY_INVALID'
+                : 'VOLUME_OFFLINE';
       throw new WorkRemovalError(
-        409,
-        primary.state === 'identity_mismatch_blocked'
-          ? 'VOLUME_IDENTITY_BLOCKED'
-          : 'VOLUME_OFFLINE',
-        primary.sanitizedReason ?? '主存储卷当前不可用或身份校验失败，已阻断作品修改。',
+        status,
+        code,
+        targetInfo.sanitizedReason ?? '目标存储卷当前离线或校验未通过，已阻断作品修改。',
       );
     }
-  }
-
-  private assertPrimaryVolumeWorkOnly(workId: number, creatorId: number) {
-    const db = this.database();
-    if (tableHasColumn(db, 'archive_catalog_local_creator_folders', 'volume_id')) {
-      const secondaryLocal = db
-        .prepare(
-          `SELECT f.volume_id
-           FROM archive_catalog_local_works l
-           JOIN archive_catalog_local_creator_folders f ON f.id = l.local_creator_folder_id
-           WHERE l.work_id = ? AND f.volume_id IS NOT NULL AND f.volume_id <> ?
-           LIMIT 1`,
-        )
-        .get(workId, PRIMARY_VOLUME_ID) as { volume_id: number } | undefined;
-      if (secondaryLocal) {
-        assertPrimaryOnlyOperationSupportedIn6A(db, 'Work removal', secondaryLocal.volume_id);
-      }
-      const secondaryCreatorFolder = db
-        .prepare(
-          `SELECT volume_id
-           FROM archive_catalog_local_creator_folders
-           WHERE creator_id = ? AND is_active = 1 AND volume_id IS NOT NULL AND volume_id <> ?
-           LIMIT 1`,
-        )
-        .get(creatorId, PRIMARY_VOLUME_ID) as { volume_id: number } | undefined;
-      if (secondaryCreatorFolder) {
-        assertPrimaryOnlyOperationSupportedIn6A(db, 'Work removal', secondaryCreatorFolder.volume_id);
-      }
+    if (!targetInfo.writable) {
+      throw new WorkRemovalError(
+        409,
+        'VOLUME_READONLY',
+        `目标存储卷“${targetInfo.volume.display_name}”处于只读模式，无法修改或删除作品。`,
+      );
     }
-    if (tableHasColumn(db, 'folders', 'volume_id')) {
-      const secondaryPostFolder = db
-        .prepare(
-          `SELECT fl.volume_id
-           FROM posts p
-           JOIN folders fl ON fl.id = p.folder_id
-           JOIN archive_catalog_local_works l ON l.post_id = p.id
-           WHERE l.work_id = ? AND fl.volume_id IS NOT NULL AND fl.volume_id <> ?
-           LIMIT 1`,
-        )
-        .get(workId, PRIMARY_VOLUME_ID) as { volume_id: number } | undefined;
-      if (secondaryPostFolder) {
-        assertPrimaryOnlyOperationSupportedIn6A(db, 'Work removal', secondaryPostFolder.volume_id);
-      }
-    }
+    return {
+      volumeId: targetInfo.volume.id,
+      volumeUuid: targetInfo.volume.volume_uuid,
+      volumeRoot: this.resolveVolumeRootFromInfo(targetInfo),
+      info: targetInfo
+    };
   }
   listTrash() {
     const pending = this
@@ -176,7 +259,12 @@ export class WorkRemovalService {
       .prepare(sql)
       .all(...args) as Row[];
   }
-  private references(workId: number, creatorId: number): Row {
+  private references(
+    workId: number,
+    creatorId: number,
+    volumeRoot = appConfig.galleryRoot,
+    volumeId?: number
+  ): Row {
     const locals = this.rows(
       'SELECT id,work_id,absolute_path FROM archive_catalog_local_works ORDER BY id',
     );
@@ -186,15 +274,27 @@ export class WorkRemovalService {
     const ownedIds = `SELECT pi.image_id FROM post_items pi JOIN archive_catalog_local_works l ON l.post_id=pi.post_id WHERE l.work_id=?
       UNION SELECT m.image_id FROM media_trash_entries m JOIN archive_catalog_local_works l ON l.post_id=m.post_id WHERE l.work_id=?`;
     const pathImages: Row[] = [];
+    const filterByVolume = volumeId !== undefined && tableHasColumn(this.database(), 'folders', 'volume_id');
     for (const absolute of ownPaths) {
       const prefix =
-        normalized(path.relative(appConfig.galleryRoot, absolute)) + '/';
+        normalized(path.relative(volumeRoot, absolute)) + '/';
       pathImages.push(
-        ...this.rows(
-          `SELECT id,relative_path FROM images WHERE substr(relative_path,1,?) ${process.platform === 'win32' ? 'COLLATE NOCASE' : ''}=? ORDER BY id`,
-          prefix.length,
-          prefix,
-        ),
+        ...(filterByVolume
+          ? this.rows(
+              `SELECT i.id, i.relative_path
+               FROM images i
+               JOIN folders f ON f.id = i.folder_id
+               WHERE f.volume_id = ? AND substr(i.relative_path,1,?) ${process.platform === 'win32' ? 'COLLATE NOCASE' : ''}=?
+               ORDER BY i.id`,
+              volumeId,
+              prefix.length,
+              prefix,
+            )
+          : this.rows(
+              `SELECT id,relative_path FROM images WHERE substr(relative_path,1,?) ${process.platform === 'win32' ? 'COLLATE NOCASE' : ''}=? ORDER BY id`,
+              prefix.length,
+              prefix,
+            )),
       );
     }
     return {
@@ -235,10 +335,13 @@ export class WorkRemovalService {
       pathImages: pathImages.sort((a, b) => a.id - b.id),
     };
   }
-  private async fileEntry(target: RemovalFileTarget): Promise<FileEntry> {
+  private async fileEntry(
+    target: RemovalFileTarget,
+    volumeRoot = appConfig.galleryRoot
+  ): Promise<FileEntry> {
     const root =
       target.root === 'gallery'
-        ? appConfig.galleryRoot
+        ? volumeRoot
         : target.root === 'thumbnails'
           ? appConfig.thumbnailsDir
           : appConfig.previewsDir;
@@ -273,8 +376,9 @@ export class WorkRemovalService {
   }
   private async collectDirectory(
     absolute: string,
+    volumeRoot = appConfig.galleryRoot
   ): Promise<RemovalFileTarget[]> {
-    const root = path.resolve(appConfig.galleryRoot);
+    const root = path.resolve(volumeRoot);
     if (!within(root, absolute) || key(root) === key(absolute))
       fail('本地副本不在当前图库根目录内，不能自动删除。');
     const segments = path.relative(root, absolute).split(path.sep);
@@ -319,7 +423,9 @@ export class WorkRemovalService {
       .get(workId) as Row | undefined;
     if (!work)
       throw new WorkRemovalError(404, 'WORK_NOT_FOUND', '作品不存在。');
-    this.assertPrimaryVolumeWorkOnly(workId, Number(work.creator_id));
+    const targetVolumeId = this.resolveWorkVolumeId(workId, Number(work.creator_id));
+    const volumeContext = this.checkOnline(targetVolumeId);
+    const volumeRoot = volumeContext.volumeRoot;
     const removal = db
       .prepare('SELECT * FROM work_removals WHERE work_id=?')
       .get(workId) as Row | undefined;
@@ -393,7 +499,7 @@ export class WorkRemovalService {
         if (local.owner_creator_id !== work.creator_id)
           fail('本地副本的博主归属存在冲突。');
         const absolute = path.resolve(local.absolute_path);
-        if (key(local.root_path) !== key(appConfig.galleryRoot))
+        if (key(local.root_path) !== key(volumeRoot))
           fail('本地副本属于另一个图库根目录。');
         if (
           allLocalPaths.some(
@@ -409,22 +515,22 @@ export class WorkRemovalService {
           local.post_id === null &&
           this.rows(
             'SELECT id FROM posts WHERE source_path=?',
-            normalized(path.relative(appConfig.galleryRoot, absolute)),
+            normalized(path.relative(volumeRoot, absolute)),
           ).length
         )
           fail('旧展示记录尚未关联本地副本，请先修复身份关联后再移除。');
         if (
           post &&
-          key(path.join(appConfig.galleryRoot, post.source_path)) !==
+          key(path.join(volumeRoot, post.source_path)) !==
             key(absolute)
         )
           fail('展示记录与副本目录不一致。');
-        const files = await this.collectDirectory(absolute);
+        const files = await this.collectDirectory(absolute, volumeRoot);
         candidates.push(...files);
         copies.push({
           id: local.id,
           directoryName: local.folder_name,
-          path: normalized(path.relative(appConfig.galleryRoot, absolute)),
+          path: normalized(path.relative(volumeRoot, absolute)),
           postId: local.post_id,
           imageCount: local.image_count,
           videoCount: local.video_count,
@@ -448,7 +554,7 @@ export class WorkRemovalService {
         !locals.some((l) =>
           within(
             key(l.absolute_path),
-            key(path.join(appConfig.galleryRoot, image.relative_path)),
+            key(path.join(volumeRoot, image.relative_path)),
           ),
         )
       )
@@ -485,7 +591,7 @@ export class WorkRemovalService {
       ),
     )) {
       try {
-        files.push(await this.fileEntry(candidate));
+        files.push(await this.fileEntry(candidate, volumeRoot));
       } catch (error) {
         blockers.push((error as Error).message);
       }
@@ -511,7 +617,7 @@ export class WorkRemovalService {
           blockers.push(`原文件缺失或已变化：${file.relativePath}`);
       }
     }
-    const references = this.references(workId, work.creator_id);
+    const references = this.references(workId, work.creator_id, volumeRoot, targetVolumeId);
     if (
       references.pathImages.some(
         (i: Row) => !images.some((owned) => owned.id === i.id),
@@ -530,6 +636,9 @@ export class WorkRemovalService {
     };
     return {
       snapshot,
+      volumeId: volumeContext.volumeId,
+      volumeUuid: volumeContext.volumeUuid,
+      volumeRoot,
       blockers: [...new Set(blockers)],
       copies,
       fingerprint: hash({ snapshot, removal, mode, blockers }),
@@ -541,7 +650,8 @@ export class WorkRemovalService {
     revision?: string,
     revisionScope: 'all' | 'creator' = 'creator',
   ) {
-    this.checkOnline();
+    const targetVolumeId = this.resolveWorkVolumeId(workId);
+    this.checkOnline(targetVolumeId);
     return this.locked(async () => {
       if (revision && mode === 'trash') {
         const creatorId = this.database()
@@ -563,13 +673,29 @@ export class WorkRemovalService {
         mode,
         fingerprint: inspected.fingerprint,
         expiresAt: Date.now() + 15 * 60 * 1000,
+        volumeId: inspected.volumeId,
+        volumeUuid: inspected.volumeUuid,
         snapshot: inspected.snapshot,
       };
-      this.database()
-        .prepare(
+      const db = this.database();
+      if (tableHasColumn(db, 'removal_operations', 'volume_id')) {
+        db.prepare(
+          `INSERT INTO removal_operations(operation_id,kind,target_id,mode,state,volume_id,volume_uuid,payload_json,created_at,updated_at) VALUES(?,'work',?,?,'previewed',?,?,?,?,?)`,
+        ).run(
+          previewToken,
+          workId,
+          mode,
+          inspected.volumeId,
+          inspected.volumeUuid,
+          JSON.stringify(plan),
+          now,
+          now,
+        );
+      } else {
+        db.prepare(
           `INSERT INTO removal_operations(operation_id,kind,target_id,mode,state,payload_json,created_at,updated_at) VALUES(?,'work',?,?,'previewed',?,?,?)`,
-        )
-        .run(previewToken, workId, mode, JSON.stringify(plan), now, now);
+        ).run(previewToken, workId, mode, JSON.stringify(plan), now, now);
+      }
       return {
         previewToken,
         mode,
@@ -625,17 +751,9 @@ export class WorkRemovalService {
     };
   }
   async retry(operationId: string) {
-    this.checkOnline();
+    const opVolumeId = this.resolveOperationVolumeId(operationId);
+    this.checkOnline(opVolumeId);
     return this.locked(async () => {
-      const db = this.database();
-      if (tableHasColumn(db, 'removal_operations', 'volume_id')) {
-        const opRow = db
-          .prepare('SELECT volume_id FROM removal_operations WHERE operation_id = ?')
-          .get(operationId) as { volume_id: number | null } | undefined;
-        if (opRow?.volume_id !== undefined && opRow.volume_id !== null && opRow.volume_id !== PRIMARY_VOLUME_ID) {
-          assertPrimaryOnlyOperationSupportedIn6A(db, 'Work removal retry', opRow.volume_id);
-        }
-      }
       const operation = this.status(operationId);
       if (operation.state === 'completed') return operation;
       if (
@@ -658,7 +776,8 @@ export class WorkRemovalService {
     });
   }
   async execute(workId: number, previewToken: string) {
-    this.checkOnline();
+    const targetVolumeId = this.resolveWorkVolumeId(workId);
+    this.checkOnline(targetVolumeId);
     return this.locked(async () => {
       const db = this.database();
       const row = db
@@ -676,7 +795,9 @@ export class WorkRemovalService {
       if (current.blockers.length) fail(current.blockers.join('；'));
       if (current.fingerprint !== plan.fingerprint)
         fail('作品、文件或引用已变化，请重新预览。');
-      const commit = () => this.commit(plan, previewToken);
+      const volumeId = current.volumeId;
+      const volumeRoot = current.volumeRoot;
+      const commit = () => this.commit(plan, previewToken, volumeId, volumeRoot);
       if (plan.mode === 'permanent') {
         db.prepare(
           "UPDATE removal_operations SET state='executing',updated_at=? WHERE operation_id=?",
@@ -686,6 +807,7 @@ export class WorkRemovalService {
             operationId: previewToken,
             targetId: workId,
             targets: plan.snapshot.files,
+            volumeId,
             commit,
             validateQuarantined: async () => {
               for (const local of plan.snapshot.locals)
@@ -693,6 +815,7 @@ export class WorkRemovalService {
                   (
                     await this.collectDirectory(
                       path.resolve(local.absolute_path),
+                      volumeRoot,
                     )
                   ).length
                 )
@@ -703,7 +826,7 @@ export class WorkRemovalService {
           const journalExists = await fs
             .stat(
               path.join(
-                appConfig.galleryRoot,
+                volumeRoot,
                 '.foldergram-delete-quarantine',
                 'journals',
                 `${previewToken}.json`,
@@ -727,7 +850,12 @@ export class WorkRemovalService {
       return this.status(previewToken);
     });
   }
-  private commit(plan: Plan, operationId: string) {
+  private commit(
+    plan: Plan,
+    operationId: string,
+    volumeId = PRIMARY_VOLUME_ID,
+    volumeRoot = appConfig.galleryRoot
+  ) {
     const db = this.database();
     const now = new Date().toISOString();
     const s = plan.snapshot;
@@ -767,7 +895,7 @@ export class WorkRemovalService {
       )
         fail('文件处置期间作品或引用发生变化，已阻止提交。');
       if (
-        hash(this.references(plan.workId, s.work.creator_id)) !==
+        hash(this.references(plan.workId, s.work.creator_id, volumeRoot, volumeId)) !==
         hash(s.references)
       )
         fail('文件处置期间共享引用或任务发生变化，已阻止提交。');
@@ -775,17 +903,31 @@ export class WorkRemovalService {
         db.prepare(
           'INSERT INTO work_removals(work_id,state,operation_id,snapshot_json,created_at) VALUES(?,?,?,?,?)',
         ).run(plan.workId, 'trashed', operationId, JSON.stringify(s), now);
+        const hasPathVolumeCol = tableHasColumn(db, 'work_removal_paths', 'volume_id');
         for (const local of s.locals) {
-          db.prepare(
-            'INSERT INTO work_removal_paths(work_id,local_work_id,absolute_path,relative_path) VALUES(?,?,?,?)',
-          ).run(
-            plan.workId,
-            local.id,
-            local.absolute_path,
-            normalized(
-              path.relative(appConfig.galleryRoot, local.absolute_path),
-            ),
+          const relativePath = normalized(
+            path.relative(volumeRoot, local.absolute_path),
           );
+          if (hasPathVolumeCol) {
+            db.prepare(
+              'INSERT INTO work_removal_paths(work_id,local_work_id,absolute_path,relative_path,volume_id) VALUES(?,?,?,?,?)',
+            ).run(
+              plan.workId,
+              local.id,
+              local.absolute_path,
+              relativePath,
+              volumeId,
+            );
+          } else {
+            db.prepare(
+              'INSERT INTO work_removal_paths(work_id,local_work_id,absolute_path,relative_path) VALUES(?,?,?,?)',
+            ).run(
+              plan.workId,
+              local.id,
+              local.absolute_path,
+              relativePath,
+            );
+          }
           db.prepare(
             'UPDATE archive_catalog_local_works SET is_active=0 WHERE id=?',
           ).run(local.id);
