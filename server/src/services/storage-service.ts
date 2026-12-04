@@ -49,8 +49,11 @@ function getErrnoCode(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException | null | undefined)?.code;
 }
 
+const READ_AVAILABILITY_CACHE_TTL_MS = 1000;
+
 class StorageService {
   private prepared = false;
+  private lastAvailabilityCheckAtMs = 0;
   private databaseBlockedCode: DatabaseOpenGuardErrorCode | null = null;
   private databaseBlockedMessage: string | null = null;
   private openedDatabaseIdentity: { path: string; dev: bigint; ino: bigint } | null = null;
@@ -129,6 +132,7 @@ class StorageService {
       ...(libraryAvailability.topologyIssues ? { topologyIssues: libraryAvailability.topologyIssues } : {})
     };
     this.prepared = true;
+    this.lastAvailabilityCheckAtMs = Date.now();
 
     if (!libraryAvailability.available) {
       log.info('Configured library storage is unavailable', {
@@ -155,11 +159,21 @@ class StorageService {
       galleryRootStatus: libraryAvailability.rootStatus ?? (libraryAvailability.available ? 'ok' : 'missing_root'),
       topologyIssues: libraryAvailability.topologyIssues
     };
+    this.lastAvailabilityCheckAtMs = Date.now();
 
     return this.state;
   }
 
-  getState(): StorageState {
+  getState(options: { forceRefresh?: boolean } = {}): StorageState {
+    if (
+      !options.forceRefresh
+      && this.prepared
+      && this.databaseBlockedCode === null
+      && this.lastAvailabilityCheckAtMs > 0
+      && (Date.now() - this.lastAvailabilityCheckAtMs) < READ_AVAILABILITY_CACHE_TTL_MS
+    ) {
+      return this.state;
+    }
     return this.refreshAvailability();
   }
 
@@ -191,6 +205,7 @@ class StorageService {
 
   setOpenedDatabaseIdentity(identity: { path: string; dev: bigint; ino: bigint } | null): void {
     this.openedDatabaseIdentity = identity;
+    this.lastAvailabilityCheckAtMs = 0;
   }
 
   reportDatabaseRuntimeError(error: unknown): boolean {
@@ -256,6 +271,7 @@ class StorageService {
   markDatabaseBlocked(code: DatabaseOpenGuardErrorCode, message: string): void {
     this.databaseBlockedCode = code;
     this.databaseBlockedMessage = message;
+    this.lastAvailabilityCheckAtMs = 0;
     this.state = {
       ...this.state,
       usingInMemoryDatabase: false,
@@ -265,6 +281,7 @@ class StorageService {
   }
 
   markDatabaseReady(): void {
+    this.lastAvailabilityCheckAtMs = 0;
     if (this.databaseBlockedCode === null) {
       return;
     }

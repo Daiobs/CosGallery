@@ -213,13 +213,15 @@ function createCorruptCapabilities(): AuthCapabilities {
   };
 }
 
-function createStatus(
+type AuthStatusCore = Omit<AuthStatus, 'defaultLocale'>;
+
+function createStatusCore(
   role: AuthRole,
   authenticated: boolean,
   enabled: boolean,
   accessMode: ViewerAccessMode,
   authState: AuthIntegrityState
-): AuthStatus {
+): AuthStatusCore {
   if (authState === 'corrupt') {
     return {
       enabled: false,
@@ -228,7 +230,6 @@ function createStatus(
       role: 'anonymous',
       accessMode: 'off',
       likesMode: 'local',
-      defaultLocale: getDefaultLocale(),
       capabilities: createCorruptCapabilities()
     };
   }
@@ -242,8 +243,21 @@ function createStatus(
     role,
     accessMode,
     likesMode: capabilities.canUseSharedLikes ? 'shared' : 'local',
-    defaultLocale: getDefaultLocale(),
     capabilities
+  };
+}
+
+function createStatus(
+  role: AuthRole,
+  authenticated: boolean,
+  enabled: boolean,
+  accessMode: ViewerAccessMode,
+  authState: AuthIntegrityState
+): AuthStatus {
+  const core = createStatusCore(role, authenticated, enabled, accessMode, authState);
+  return {
+    ...core,
+    defaultLocale: getDefaultLocale()
   };
 }
 
@@ -447,6 +461,40 @@ function isSecureRequest(request: express.Request): boolean {
 
 // Lazily initialized: importing auth-service.ts NEVER opens SQLite.
 let cachedAuthConfig: { generation: number; snapshot: AuthConfigSnapshot } | null = null;
+let authConfigEpoch = 0;
+const requestAuthCoreCache = new WeakMap<object, { generation: number; epoch: number; core: AuthStatusCore }>();
+
+function getRequestAuthCore(request: express.Request): AuthStatusCore {
+  const generation = databaseManager.generation;
+  if (request && typeof request === 'object') {
+    const cached = requestAuthCoreCache.get(request);
+    if (cached && cached.generation === generation && cached.epoch === authConfigEpoch) {
+      return cached.core;
+    }
+  }
+
+  const config = ensureAuthConfigLoaded();
+  let core: AuthStatusCore;
+  if (config.state === 'corrupt') {
+    core = createStatusCore('anonymous', false, false, 'off', 'corrupt');
+  } else if (!config.enabled) {
+    core = createStatusCore('admin', true, false, 'off', config.state);
+  } else {
+    const role = getRequestSessionRole(request, config);
+    core = role
+      ? createStatusCore(role, true, config.enabled, config.viewerAccessMode, config.state)
+      : createStatusCore('anonymous', false, config.enabled, config.viewerAccessMode, config.state);
+  }
+
+  if (request && typeof request === 'object') {
+    requestAuthCoreCache.set(request, {
+      generation: databaseManager.generation,
+      epoch: authConfigEpoch,
+      core
+    });
+  }
+  return core;
+}
 
 function ensureAuthConfigLoaded(): AuthConfigSnapshot {
   if (isDatabaseBlocked()) {
@@ -504,11 +552,13 @@ function getRequestSessionRole(request: express.Request, config: AuthConfigSnaps
 export const authService = {
   initialize(): AuthIntegrityState {
     cachedAuthConfig = null;
+    authConfigEpoch += 1;
     return ensureAuthConfigLoaded().state;
   },
 
   refresh(): AuthIntegrityState {
     cachedAuthConfig = null;
+    authConfigEpoch += 1;
     return ensureAuthConfigLoaded().state;
   },
 
@@ -572,25 +622,19 @@ export const authService = {
   },
 
   getRequestAuthContext(request: express.Request): AuthStatus {
-    const config = ensureAuthConfigLoaded();
-    if (config.state === 'corrupt') {
-      return createStatus('anonymous', false, false, 'off', 'corrupt');
-    }
-
-    if (!config.enabled) {
-      return createStatus('admin', true, false, 'off', config.state);
-    }
-
-    const role = getRequestSessionRole(request, config);
-    return role ? createAuthenticatedStatus(config, role) : getAnonymousStatus(config);
+    const core = getRequestAuthCore(request);
+    return {
+      ...core,
+      defaultLocale: getDefaultLocale()
+    };
   },
 
   isAuthenticatedRequest(request: express.Request): boolean {
-    return this.getRequestAuthContext(request).authenticated;
+    return getRequestAuthCore(request).authenticated;
   },
 
   hasCapability(request: express.Request, capability: keyof AuthCapabilities): boolean {
-    return this.getRequestAuthContext(request).capabilities[capability];
+    return getRequestAuthCore(request).capabilities[capability];
   },
 
   verifyAdminPassword(password: string): boolean {

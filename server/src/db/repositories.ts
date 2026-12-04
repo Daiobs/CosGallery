@@ -60,11 +60,26 @@ export interface FeedReadOptions {
   mediaPreviewLimit?: number;
 }
 
+const boundDatabaseMethodCache = new WeakMap<DatabaseSync, Map<PropertyKey, unknown>>();
+
 const database = new Proxy({} as DatabaseSync, {
   get(_target, prop) {
-    const conn = databaseManager.connection as any;
-    const value = conn[prop];
-    return typeof value === 'function' ? value.bind(conn) : value;
+    const conn = databaseManager.connection;
+    let cache = boundDatabaseMethodCache.get(conn);
+    if (!cache) {
+      cache = new Map();
+      boundDatabaseMethodCache.set(conn, cache);
+    }
+    if (cache.has(prop)) {
+      return cache.get(prop);
+    }
+    const value = (conn as any)[prop];
+    if (typeof value === 'function') {
+      const bound = value.bind(conn);
+      cache.set(prop, bound);
+      return bound;
+    }
+    return value;
   }
 });
 

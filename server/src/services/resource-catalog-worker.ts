@@ -1,11 +1,13 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import { setTimeout } from 'node:timers/promises';
 import { openGuardedDatabase } from '../db/database-open-guard.js';
+import { applySqliteRuntimePragmas } from '../db/sqlite-pragmas.js';
 import { ResourceCatalogReadModel } from './resource-catalog-read-model.js';
 
 // Never imports application database initialization, migrations, scanners or media services.
-const db = openGuardedDatabase(String(workerData.databasePath), { mode: 'write' });
-db.exec('PRAGMA busy_timeout=5000');
+const databasePath = String(workerData.databasePath);
+const db = openGuardedDatabase(databasePath, { mode: 'write' });
+applySqliteRuntimePragmas(db, { databasePath, mode: 'worker' });
 const model = new ResourceCatalogReadModel(db);
 let stopping = false;
 parentPort?.on('message', message => { if (message === 'stop') stopping = true; });

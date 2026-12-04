@@ -153,7 +153,7 @@ export function getRuntimeAlignmentInfo(
 }
 
 export function evaluateSystemHealthSnapshot(): SystemHealthEvaluation {
-  const storageState = storageService.getState();
+  const storageState = storageService.getState({ forceRefresh: true });
   const persistenceMode = resolvePersistenceMode(storageState);
   const usingInMemoryDatabase = storageState.usingInMemoryDatabase;
   const authState = authService.getAuthState();

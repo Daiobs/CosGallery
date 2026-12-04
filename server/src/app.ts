@@ -130,8 +130,16 @@ export function createApp() {
     applyApiNoStoreHeaders(response);
     next();
   });
-  app.use('/api', requireNotDraining, blockPublicDemoMutations, requireTrustedMutationRequest, requireWritableDatabase, requireApiAuthentication, createWorkRemovalRouter());
-  app.use('/api', requireNotDraining, blockPublicDemoMutations, requireTrustedMutationRequest, requireWritableDatabase, requireApiAuthentication, apiRouter);
+  app.use(
+    '/api',
+    requireNotDraining,
+    blockPublicDemoMutations,
+    requireTrustedMutationRequest,
+    requireWritableDatabase,
+    requireApiAuthentication,
+    createWorkRemovalRouter(),
+    apiRouter
+  );
 
   if (appConfig.nodeEnv === 'production') {
     if (fs.existsSync(clientDist)) {
