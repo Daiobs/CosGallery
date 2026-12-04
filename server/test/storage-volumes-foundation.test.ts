@@ -662,10 +662,15 @@ describe.sequential('Wave 6 PR #6A: StorageVolume foundation, 000034 migration &
   });
 
   it('MV-03: keeps browsing/ready 200 when BACKUP_ROOT is offline independently, reports backupStorage.available=false with zero raw paths, and fails recovery closed', async () => {
-    const missingBackupDrive =
-      process.platform === 'win32'
-        ? 'Q:\\CosGalleryOfflineBackupDrive\\data_backup'
-        : path.join(root, 'missing-backup-parent', 'nested', 'data_backup');
+    let missingBackupDrive: string;
+    if (process.platform === 'win32') {
+      missingBackupDrive = 'Q:\\CosGalleryOfflineBackupDrive\\data_backup';
+    } else {
+      // Simulate an unmounted/non-directory mount point on POSIX that fails closed even under root.
+      const unmountedMountStub = path.join(root, 'offline-backup-mount');
+      await fs.writeFile(unmountedMountStub, 'unmounted-stub');
+      missingBackupDrive = path.join(unmountedMountStub, 'data_backup');
+    }
     const env = await initIsolatedServer({ BACKUP_ROOT: missingBackupDrive });
     await seedMediaInVolume(env, {
       volumeId: 1,
