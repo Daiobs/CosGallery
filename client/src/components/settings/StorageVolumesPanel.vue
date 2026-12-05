@@ -382,6 +382,7 @@ import {
   upgradeStorageVolumeIdentity,
   type AdminStorageVolumeItem,
   type AdminStorageVolumesResponse,
+  type CreatorVolumeRebindCommitResponse,
   type RebindCandidateItem
 } from '../../api/storage-volumes';
 import { useAppStore } from '../../stores/app';
@@ -562,11 +563,47 @@ async function handleRebindCommitted() {
   emit('changed');
 }
 
-async function handleCreatorRebindCommitted() {
+async function handleCreatorRebindCommitted(result: CreatorVolumeRebindCommitResponse) {
   activeCreatorCandidate.value = null;
+  notice.value = '';
   await loadVolumes();
   await appStore.fetchStats({ background: true });
   emit('changed');
+
+  const scan = result.verificationScan;
+  const hasScanIssue =
+    scan != null &&
+    (scan.status === 'failed' || scan.status === 'blocked' || scan.status === 'completed_with_errors');
+  const warnings = (result.warnings ?? []).map((item) => item.trim()).filter(Boolean);
+  const scanMessage = scan?.message?.trim() ?? '';
+
+  if (hasScanIssue) {
+    const detailItems = [...warnings];
+    if (scanMessage && !detailItems.some((item) => item.includes(scanMessage))) {
+      detailItems.push(scanMessage);
+    }
+    const details = detailItems.join('；') || scan.status;
+    const feedback = t('storageVolumes.creatorRebindFeedback.verificationWarning', {
+      folder: result.creatorFolderPath,
+      status: scan.status,
+      details
+    });
+    error.value = error.value ? `${feedback}；${error.value}` : feedback;
+    return;
+  }
+
+  if (warnings.length > 0) {
+    notice.value = t('storageVolumes.creatorRebindFeedback.committedWithWarnings', {
+      folder: result.creatorFolderPath,
+      details: warnings.join('；')
+    });
+    return;
+  }
+
+  notice.value =
+    scan?.status === 'completed'
+      ? t('storageVolumes.creatorRebindFeedback.committedVerified', { folder: result.creatorFolderPath })
+      : t('storageVolumes.creatorRebindFeedback.committed', { folder: result.creatorFolderPath });
 }
 
 defineExpose({ reload: loadVolumes });

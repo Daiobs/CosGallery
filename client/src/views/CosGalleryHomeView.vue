@@ -19,18 +19,15 @@
         <button type="submit" class="h-12 rounded-full bg-accent px-6 font-semibold text-white">搜索</button>
       </form>
 
-      <div class="flex flex-wrap items-center gap-3" aria-label="博主筛选">
-        <!-- Keep filter wrapping stable without rendering grading controls on category pages. -->
-        <div class="min-h-[2.625rem] w-64 max-w-full" :aria-hidden="label ? true : undefined">
-          <div v-if="!label" role="group" aria-label="分级" class="grid grid-cols-[auto_repeat(3,minmax(0,1fr))] items-center gap-2 text-sm font-semibold">
-            <span aria-hidden="true" class="mr-1 text-muted">分级</span>
-            <button v-for="option in ratingOptions" :key="option.value" type="button" :value="option.value" :aria-pressed="rating === option.value"
-              class="rounded-full border px-3 py-2.5 transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
-              :class="rating === option.value ? 'border-accent bg-accent text-white' : 'border-border bg-surface text-text hover:border-accent/60'"
-              @click="setRating(option.value)">{{ option.label }}</button>
-          </div>
+      <div class="flex min-h-[2.625rem] flex-wrap items-center gap-3" aria-label="博主筛选">
+        <div v-if="!label" role="group" aria-label="分级" class="grid min-h-[2.625rem] w-64 max-w-full grid-cols-[auto_repeat(3,minmax(0,1fr))] items-center gap-2 text-sm font-semibold">
+          <span aria-hidden="true" class="mr-1 text-muted">分级</span>
+          <button v-for="option in ratingOptions" :key="option.value" type="button" :value="option.value" :aria-pressed="rating === option.value"
+            class="rounded-full border px-3 py-2.5 transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+            :class="rating === option.value ? 'border-accent bg-accent text-white' : 'border-border bg-surface text-text hover:border-accent/60'"
+            @click="setRating(option.value)">{{ option.label }}</button>
         </div>
-        <div v-if="auth.isAdmin" role="group" aria-label="偏好" class="flex flex-wrap items-center gap-2 text-sm font-semibold">
+        <div v-if="auth.isAdmin && !label" role="group" aria-label="偏好" class="flex flex-wrap items-center gap-2 text-sm font-semibold">
           <span aria-hidden="true" class="mr-1 text-muted">偏好</span>
           <button v-for="option in preferenceOptions" :key="option.value" type="button" :value="option.value" :aria-pressed="preference === option.value"
             class="rounded-full border px-4 py-2.5 transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
@@ -234,7 +231,7 @@ async function loadCreators(scroll: 'restore' | 'top' | 'preserve', force = fals
   try {
     const routeQuery = Array.isArray(route.query.q) ? route.query.q[0] : route.query.q;
     const appliedQuery = typeof routeQuery === 'string' ? routeQuery : '';
-    const payload = await fetchCosGalleryCreators(label.value || rating.value === 'all' ? undefined : rating.value, appliedQuery, page.value, PAGE_SIZE, !admin || preference.value === 'all' ? undefined : preference.value, label.value);
+    const payload = await fetchCosGalleryCreators(label.value || rating.value === 'all' ? undefined : rating.value, appliedQuery, page.value, PAGE_SIZE, !admin || label.value || preference.value === 'all' ? undefined : preference.value, label.value);
     if (!isCurrent()) return;
     if (await correctOutOfRangePage(payload.total)) return;
     if (!isCurrent()) return;
@@ -261,7 +258,7 @@ async function syncLocation(intent: 'filter' | 'page') {
     query: {
       ...(query.value.trim() ? { q: query.value.trim() } : {}),
       ...(label.value ? { label: label.value } : rating.value !== 'all' ? { rating: rating.value } : {}),
-      ...(auth.isAdmin && preference.value !== 'all' ? { preference: preference.value } : {}),
+      ...(auth.isAdmin && !label.value && preference.value !== 'all' ? { preference: preference.value } : {}),
       ...(page.value > 1 ? { page: String(page.value) } : {})
     }
   };
@@ -285,7 +282,7 @@ async function setRating(value: RatingFilter) {
 }
 
 async function setPreference(value: PreferenceFilter) {
-  if (!auth.isAdmin) return;
+  if (!auth.isAdmin || label.value) return;
   if (preference.value === value) return;
   preference.value = value;
   page.value = 1;
@@ -325,7 +322,7 @@ watch(() => [route.fullPath, reading.generation, reading.libraryResetVersion, au
   const routeQuery = Array.isArray(route.query.q) ? route.query.q[0] : route.query.q;
   query.value = typeof routeQuery === 'string' ? routeQuery : '';
   rating.value = !label.value && typeof route.query.rating === 'string' && validRatings.includes(route.query.rating) ? route.query.rating as RatingFilter : 'all';
-  preference.value = auth.isAdmin && (route.query.preference === 'liked' || route.query.preference === 'kept') ? route.query.preference : 'all';
+  preference.value = auth.isAdmin && !label.value && (route.query.preference === 'liked' || route.query.preference === 'kept') ? route.query.preference : 'all';
   page.value = typeof route.query.page === 'string' && /^\d+$/.test(route.query.page) && Number(route.query.page) > 0 ? Number(route.query.page) : 1;
   const scroll = navigationIntent || reading.libraryNavigationIntent === 'reset' ? 'top' : previous && previous[1] !== reading.generation ? 'preserve' : 'restore';
   reading.libraryNavigationIntent = null;

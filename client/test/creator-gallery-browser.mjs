@@ -291,7 +291,8 @@ try {
       await expectCategoryCards();
       if (count) {
         const currentGrid = await shellGridBounds();
-        for (const coordinate of ['x', 'y', 'width']) assert(Math.abs(currentGrid[coordinate] - openGrid[coordinate]) <= 1,
+        const coords = width >= 980 ? ['x', 'y', 'width'] : ['x', 'width'];
+        for (const coordinate of coords) assert(Math.abs(currentGrid[coordinate] - openGrid[coordinate]) <= 1,
           width + 'px ' + label + ': grid.' + coordinate + ' stays stable with the category menu open');
       }
       const categoryCollapsed = await checkSidebarTransition('category-pointer-exit-collapses-' + label, async () => {
@@ -459,7 +460,7 @@ try {
     await expectCategoryCards();
     await expectOpenMenu('mobile');
     const current = await shellGridBounds();
-    for (const coordinate of ['x', 'y', 'width']) assert(Math.abs(baseline[coordinate] - current[coordinate]) <= 1,
+    for (const coordinate of ['x', 'width']) assert(Math.abs(baseline[coordinate] - current[coordinate]) <= 1,
       `${width}px mobile grid.${coordinate} remains stable without a sidebar gutter`);
     assert(await page.locator('.mobile-nav__bar').isVisible());
     assert(await nav('mobile').evaluate(node => {
@@ -576,7 +577,9 @@ try {
   await page.waitForURL(/label=cosplay/);
   await page.getByRole('heading', { level: 1, name: /Cosplay/ }).waitFor();
   assert(!page.url().includes('rating='));
+  assert(!page.url().includes('preference='));
   assert.equal(await page.getByRole('group', { name: '分级', exact: true }).count(), 0);
+  assert.equal(await page.getByRole('group', { name: '偏好', exact: true }).count(), 0);
   assert.equal(await page.locator('main').getByText('R18', { exact: true }).count(), 0);
   await expectCards(1);
   await expectCategoryCards();
@@ -715,9 +718,18 @@ try {
       horizontalOverflow: document.documentElement.scrollWidth > innerWidth + 1
     };
   });
-  const expectStableLayout = (baseline, current, description) => {
-    const comparisons = [['search', ['x', 'y', 'width', 'height']], ['count', ['right', 'y']], ['results', ['x', 'y', 'width']]];
-    if (baseline.preference) comparisons.push(['preference', ['x', 'y', 'width', 'height']]);
+  const expectStableLayout = (baseline, current, description, { expectPreference = Boolean(baseline.preference), compareVertical = true } = {}) => {
+    const comparisons = [
+      ['search', ['x', 'y', 'width', 'height']],
+      ['count', compareVertical ? ['right', 'y'] : ['right']],
+      ['results', compareVertical ? ['x', 'y', 'width'] : ['x', 'width']]
+    ];
+    if (expectPreference) {
+      assert(baseline.preference && current.preference, `${description}: preference group must be present`);
+      comparisons.push(['preference', ['x', 'y', 'width', 'height']]);
+    } else {
+      assert.equal(current.preference, null, `${description}: preference group must not render on category pages`);
+    }
     for (const [part, coordinates] of comparisons) {
       for (const coordinate of coordinates) assert(Math.abs(baseline[part][coordinate] - current[part][coordinate]) <= 1,
         `${description}: ${part}.${coordinate} moved from ${baseline[part][coordinate]} to ${current[part][coordinate]}`);
@@ -761,10 +773,13 @@ try {
         await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
         const current = await readLayout();
         layouts.push({ viewport, role, category: label, sidebarState: variant === 'desktop' ? 'expanded' : 'hidden', ...current });
-        expectStableLayout(baseline, current, `${viewport.width}px ${role} ${title}`);
+        expectStableLayout(baseline, current, `${viewport.width}px ${role} ${title}`, {
+          expectPreference: false,
+          compareVertical: viewport.width >= 980
+        });
         await expectCategoryCards();
-        assert.equal(await page.locator('main [aria-label="分级"], main button[value="R15"], main button[value="R18"], main [data-test="creator-rating"]').count(), 0,
-          'Category pages must remove grading controls and badges from the DOM');
+        assert.equal(await page.locator('main [aria-label="分级"], main [aria-label="偏好"], main button[value="R15"], main button[value="R18"], main [data-test="creator-rating"]').count(), 0,
+          'Category pages must remove grading and preference controls and rating badges from the DOM');
         assert.equal(await page.locator('main [aria-hidden="true"] button, main [aria-hidden="true"] input, main [aria-hidden="true"] a, main [aria-hidden="true"] [tabindex]').count(), 0,
           'Layout placeholders must not contain hidden focus targets');
         if (label === 'selfie') assert.equal(current.hasVerticalScroll, false, 'The empty category fixture must fit without scrolling');
@@ -783,7 +798,10 @@ try {
       await clearSidebarInteraction();
       await settleSidebar();
       await setSidebar(false);
-      expectStableLayout(collapsedBaseline, await readLayout(), `${viewport.width}px ${role} return to all collapsed`);
+      expectStableLayout(collapsedBaseline, await readLayout(), `${viewport.width}px ${role} return to all collapsed`, {
+        expectPreference: Boolean(collapsedBaseline.preference),
+        compareVertical: true
+      });
       await expectAllLabels(role);
     }
   }

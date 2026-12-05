@@ -687,4 +687,162 @@ describe('Wave 6 #6C Frontend: StorageVolumesPanel, Multi-Volume Admission & Off
     expect(viewWrapper.get('[data-test="admission-preview"]').attributes('disabled')).toBeDefined();
     viewWrapper.unmount();
   });
+
+  it('displays the real .cosgallery-library-identity.json filename in addForm across zh/en/es and surfaces creator rebind verificationScan & warnings cleanly', async () => {
+    const [zhLocale, enLocale, esLocale] = await Promise.all([
+      import('../../locales/zh.json'),
+      import('../../locales/en.json'),
+      import('../../locales/es.json')
+    ]);
+    for (const locale of [zhLocale.default, enLocale.default, esLocale.default]) {
+      expect(locale.storageVolumes.addForm.writeIdentityAnchor).toContain('.cosgallery-library-identity.json');
+      expect(locale.storageVolumes.addForm.writeIdentityAnchor).not.toContain('.cosgallery-volume.json');
+    }
+
+    const candidate: storageVolumesApi.RebindCandidateItem = {
+      kind: 'REBIND_CANDIDATE_CONFIRMED_ABSENT',
+      occupationKey: 'movedcreator',
+      folderName: 'MovedCreator',
+      ownerVolumeId: 1,
+      ownerVolumeSlug: 'primary',
+      ownerVolumeDisplayName: 'Primary Disk A',
+      ownerFolderId: 22,
+      ownerFolderPath: 'MovedCreator',
+      targetVolumeIds: [2],
+      targetVolumeSlugs: ['disk-b'],
+      targetVolumeDisplayNames: ['Archive Disk B'],
+      message: '已从来源卷移走并出现在目标卷'
+    };
+    vi.spyOn(storageVolumesApi, 'fetchAdminStorageVolumes').mockResolvedValue(
+      makeVolumesResponse({ rebindCandidates: [candidate] })
+    );
+    vi.spyOn(storageVolumesApi, 'preflightCreatorVolumeRebind').mockResolvedValue({
+      canCommit: true,
+      requiresSourceOfflineConfirmation: false,
+      creatorFolderId: 22,
+      creatorFolderPath: 'MovedCreator',
+      topLevelDirName: 'MovedCreator',
+      canonicalCreatorId: 9,
+      fromVolumeId: 1,
+      fromVolumeDisplayName: 'Primary Disk A',
+      fromVolumeOnline: true,
+      toVolumeId: 2,
+      toVolumeUuid: 'vol-uuid-2',
+      toVolumeDisplayName: 'Archive Disk B',
+      planDigest: 'digest-creator-22',
+      blockers: [],
+      warnings: [],
+      summary: {
+        affectedFolderCount: 1,
+        affectedImageCount: 10,
+        sampledImageCount: 10,
+        matchedImageCount: 10,
+        missingSampleCount: 0,
+        sizeMismatchCount: 0,
+        mtimeDriftCount: 0,
+        mtimePreserved: true,
+        affectedLocalCreatorFolderCount: 1,
+        affectedLocalWorkCount: 1,
+        activeWorkTrashCount: 0,
+        activeMediaTrashCount: 0
+      }
+    });
+    vi.spyOn(useAppStore(), 'fetchStats').mockResolvedValue();
+
+    const baseCommitResult: storageVolumesApi.CreatorVolumeRebindCommitResponse = {
+      ok: true,
+      eventId: 10,
+      creatorFolderId: 22,
+      creatorFolderPath: 'MovedCreator',
+      fromVolumeId: 1,
+      toVolumeId: 2,
+      planDigest: 'digest-creator-22',
+      mtimePreserved: true,
+      updatedCounts: {
+        folders: 1,
+        folderScanStateCleared: 1,
+        imagesAbsolutePathUpdated: 10,
+        localCreatorFolders: 1,
+        localWorks: 1,
+        workRemovalPaths: 0,
+        localFulfillments: 0,
+        mediaFulfillmentAdjustments: 0
+      },
+      warnings: []
+    };
+
+    const commitSpy = vi.spyOn(storageVolumesApi, 'commitCreatorVolumeRebind');
+    const wrapper = mount(StorageVolumesPanel);
+    await flushPromises();
+
+    // Add form displays the real anchor filename
+    await wrapper.get('[data-test="storage-volumes-add-toggle"]').trigger('click');
+    expect(wrapper.get('[data-test="storage-volume-add-form"]').text()).toContain('.cosgallery-library-identity.json');
+    expect(wrapper.get('[data-test="storage-volume-add-form"]').text()).not.toContain('.cosgallery-volume.json');
+
+    const runRebindWithResponse = async (response: storageVolumesApi.CreatorVolumeRebindCommitResponse) => {
+      commitSpy.mockResolvedValueOnce(response);
+      await wrapper.get('[data-test="rebind-creator-candidate-22"]').trigger('click');
+      await wrapper.get('[data-test="creator-rebind-preflight-button"]').trigger('click');
+      await flushPromises();
+      await wrapper.get('[data-test="creator-rebind-commit-button"]').trigger('click');
+      await flushPromises();
+    };
+
+    // Case 1: Clean completed verification scan -> concise success notice, no error
+    await runRebindWithResponse({
+      ...baseCommitResult,
+      verificationScan: {
+        triggered: true,
+        status: 'completed',
+        scanRunId: 88,
+        discoveryTrusted: true,
+        message: null
+      },
+      warnings: []
+    });
+    expect(wrapper.find('[data-test="storage-volumes-error"]').exists()).toBe(false);
+    expect(wrapper.get('[data-test="storage-volumes-notice"]').text()).toContain('MovedCreator');
+    expect(wrapper.get('[data-test="storage-volumes-notice"]').text()).toContain('后置定向验证扫描已通过');
+
+    // Case 2: Failed / blocked / completed_with_errors verification scan -> prominent error alert, never swallowed
+    for (const status of ['failed', 'blocked', 'completed_with_errors'] as const) {
+      await runRebindWithResponse({
+        ...baseCommitResult,
+        verificationScan: {
+          triggered: true,
+          status,
+          scanRunId: 91,
+          discoveryTrusted: false,
+          message: `扫描诊断细节(${status})`
+        },
+        warnings: [`重绑事务已提交，但后置定向验证扫描存在状态 ${status}`]
+      });
+      expect(wrapper.find('[data-test="storage-volumes-notice"]').exists()).toBe(false);
+      const alertText = wrapper.get('[data-test="storage-volumes-error"]').text();
+      expect(alertText).toContain('MovedCreator');
+      expect(alertText).toContain(status);
+      expect(alertText).toContain(`扫描诊断细节(${status})`);
+    }
+
+    // Case 3: Completed scan with non-empty warnings (e.g. mtime drift) -> surfaced in notice
+    await runRebindWithResponse({
+      ...baseCommitResult,
+      mtimePreserved: false,
+      verificationScan: {
+        triggered: true,
+        status: 'completed',
+        scanRunId: 92,
+        discoveryTrusted: true,
+        message: null
+      },
+      warnings: ['检测到 3/10 个抽样文件存在跨文件系统时间戳漂移']
+    });
+    expect(wrapper.find('[data-test="storage-volumes-error"]').exists()).toBe(false);
+    const noticeText = wrapper.get('[data-test="storage-volumes-notice"]').text();
+    expect(noticeText).toContain('MovedCreator');
+    expect(noticeText).toContain('检测到 3/10 个抽样文件存在跨文件系统时间戳漂移');
+
+    wrapper.unmount();
+  });
 });

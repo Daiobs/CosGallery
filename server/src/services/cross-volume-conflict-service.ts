@@ -579,12 +579,14 @@ let crossVolumeStatusCache: CrossVolumeStatusCacheEntry | null = null;
 
 function buildCrossVolumeStatusCacheKey(
   dbGeneration: number,
-  volumes: readonly VolumeRuntimeInfo[]
+  volumes: readonly VolumeRuntimeInfo[],
+  excludedFolderRules: readonly string[]
 ): string {
   const volPart = volumes
     .map((v) => `${v.volume.id}:${v.volume.is_enabled}:${v.state}:${v.volume.root_path}`)
     .join('|');
-  return `${dbGeneration}#${volPart}`;
+  const rulesPart = excludedFolderRules.join('\u0000');
+  return `${dbGeneration}#${volPart}#${rulesPart}`;
 }
 
 /**
@@ -606,7 +608,7 @@ export function getCachedCrossVolumeStatusCounts(options: {
 
   const now = Date.now();
   const ttlMs = options.ttlMs ?? CROSS_VOLUME_STATUS_CACHE_TTL_MS;
-  const key = buildCrossVolumeStatusCacheKey(options.dbGeneration, options.volumes);
+  const key = buildCrossVolumeStatusCacheKey(options.dbGeneration, options.volumes, options.excludedFolderRules);
 
   if (
     crossVolumeStatusCache

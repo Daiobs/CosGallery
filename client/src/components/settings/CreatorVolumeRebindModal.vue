@@ -120,6 +120,7 @@ import { useI18n } from 'vue-i18n';
 import {
   commitCreatorVolumeRebind,
   preflightCreatorVolumeRebind,
+  type CreatorVolumeRebindCommitResponse,
   type CreatorVolumeRebindPreflightResponse,
   type RebindCandidateItem
 } from '../../api/storage-volumes';
@@ -130,7 +131,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   close: [];
-  committed: [];
+  committed: [result: CreatorVolumeRebindCommitResponse];
 }>();
 
 const { t } = useI18n();
@@ -167,13 +168,13 @@ async function runCommit() {
   busy.value = true;
   error.value = '';
   try {
-    await commitCreatorVolumeRebind({
+    const result = await commitCreatorVolumeRebind({
       creatorFolderId: preflight.value.creatorFolderId,
       toVolumeId: preflight.value.toVolumeId,
       planDigest: preflight.value.planDigest,
       confirmSourceOffline: confirmSourceOffline.value
     });
-    emit('committed');
+    emit('committed', result);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : 'Creator rebind commit failed';
   } finally {

@@ -322,4 +322,49 @@ describe('managed gallery classifications', () => {
     expect(window.scrollTo).toHaveBeenLastCalledWith({ top: 870 });
     wrapper.unmount();
   });
+
+  it('hides preference controls on category pages for admin, strips category preference deep links, and restores preference on all-gallery', async () => {
+    const auth = useAuthStore();
+    auth.applyStatus({
+      ...auth.$state,
+      enabled: true,
+      authenticated: true,
+      role: 'admin',
+      capabilities: { ...auth.capabilities, canAccessSettings: true, canManageLibrary: true }
+    });
+    vi.mocked(fetchCosGalleryCreators).mockResolvedValue(creatorPage(1, 1));
+    routerState.route.query = { label: 'cosplay', preference: 'liked', rating: 'R18' };
+    routerState.route.fullPath = '/library?label=cosplay&preference=liked&rating=R18';
+
+    const wrapper = mount(CosGalleryHomeView, { global: { stubs: { RouterLink: true } } });
+    await flushPromises();
+
+    // Deep link with label + preference + rating is sanitized immediately before fetching
+    expect(routerState.replace).toHaveBeenCalledWith({ name: 'library', query: { label: 'cosplay' } });
+    expect(routerState.route.query).toEqual({ label: 'cosplay' });
+    expect(fetchCosGalleryCreators).toHaveBeenLastCalledWith(undefined, '', 1, 60, undefined, 'cosplay');
+    expect(vi.mocked(fetchCosGalleryCreators).mock.calls.every(call => call[0] === undefined && call[4] === undefined)).toBe(true);
+    expect(wrapper.find('[aria-label="分级"]').exists()).toBe(false);
+    expect(wrapper.find('[aria-label="偏好"]').exists()).toBe(false);
+    expect(wrapper.get('[aria-label="博主筛选"]').classes()).toContain('min-h-[2.625rem]');
+
+    // Searching within a category never leaks preference back into query or API call
+    await wrapper.get('input[type="search"]').setValue('别名');
+    await wrapper.get('form').trigger('submit');
+    await flushPromises();
+    expect(routerState.route.query).toEqual({ q: '别名', label: 'cosplay' });
+    expect(fetchCosGalleryCreators).toHaveBeenLastCalledWith(undefined, '别名', 1, 60, undefined, 'cosplay');
+
+    // Returning to all-gallery restores preference controls and allows filtering normally
+    routerState.route.query = {};
+    routerState.route.fullPath = '/library';
+    await flushPromises();
+    expect(wrapper.find('[aria-label="分级"]').exists()).toBe(true);
+    expect(wrapper.find('[aria-label="偏好"]').exists()).toBe(true);
+    await wrapper.get('[aria-label="偏好"] button[value="liked"]').trigger('click');
+    await flushPromises();
+    expect(routerState.route.query).toEqual({ preference: 'liked' });
+    expect(fetchCosGalleryCreators).toHaveBeenLastCalledWith(undefined, '', 1, 60, 'liked', undefined);
+    wrapper.unmount();
+  });
 });

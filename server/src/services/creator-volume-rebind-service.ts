@@ -209,22 +209,31 @@ function refreshVolumeAnchorMeta(
   volumeOnline: boolean
 ): void {
   const meta = parseIdentityMeta(volume.identity_meta_json);
-  const folderRows = database
+  const topFolderRows = database
     .prepare(
-      `SELECT DISTINCT folder_path FROM folders
+      `SELECT DISTINCT
+         CASE
+           WHEN instr(replace(folder_path, '\\', '/'), '/') > 0
+             THEN substr(replace(folder_path, '\\', '/'), 1, instr(replace(folder_path, '\\', '/'), '/') - 1)
+           ELSE replace(folder_path, '\\', '/')
+         END AS top_folder
+       FROM folders
        WHERE role = 'normal' AND volume_id = ?
-       ORDER BY folder_path ASC
-       LIMIT 16`
+       ORDER BY top_folder ASC`
     )
-    .all(volume.id) as Array<{ folder_path: string }>;
+    .all(volume.id) as Array<{ top_folder: string }>;
 
-  if (folderRows.length === 0) {
+  if (topFolderRows.length === 0) {
     meta.anchorFolders = [];
   } else if (volumeOnline) {
     const anchors: LibraryIdentityAnchor[] = [];
-    for (const row of folderRows) {
-      const top = normalizePath(row.folder_path).split('/')[0];
+    const seenTopKeys = new Set<string>();
+    for (const row of topFolderRows) {
+      const top = normalizePath(row.top_folder).split('/')[0];
       if (!top) continue;
+      const topKey = normalizeCreatorFolderOccupationKey(top);
+      if (seenTopKeys.has(topKey)) continue;
+      seenTopKeys.add(topKey);
       try {
         const st = fs.lstatSync(safeJoin(volumeRoot, top), { bigint: true });
         if (!st.isDirectory() || st.isSymbolicLink()) continue;
@@ -240,12 +249,15 @@ function refreshVolumeAnchorMeta(
     }
     meta.anchorFolders = anchors;
   } else {
-    // Source volume is offline: remove any anchor referencing a folder that no longer belongs to this volume.
+    // Source volume is offline: inspect all remaining top-level normal folders without LIMIT truncation
+    // so anchors beyond alphabetical position 16 are never dropped erroneously.
     const remainingTopKeys = new Set(
-      folderRows.map((row) => normalizeCreatorFolderOccupationKey(normalizePath(row.folder_path).split('/')[0] ?? ''))
+      topFolderRows
+        .map((row) => normalizeCreatorFolderOccupationKey(normalizePath(row.top_folder).split('/')[0] ?? ''))
+        .filter(Boolean)
     );
     meta.anchorFolders = (meta.anchorFolders ?? []).filter((anchor) =>
-      remainingTopKeys.has(normalizeCreatorFolderOccupationKey(anchor.folderPath))
+      remainingTopKeys.has(normalizeCreatorFolderOccupationKey(normalizePath(anchor.folderPath).split('/')[0] ?? ''))
     );
   }
 

@@ -1732,7 +1732,7 @@
       "readOnlyArchive": "只读归档",
       "waitingRootPath": "同盘已解压等待区（可选，用于网页直连入库）",
       "processingRootPath": "同盘处理中目录（可选，用于压缩包入库）",
-      "writeIdentityAnchor": "写入 v2 身份锚点文件（.cosgallery-volume.json）",
+      "writeIdentityAnchor": "写入 v2 身份锚点文件（.cosgallery-library-identity.json）",
       "submit": "添加存储卷",
       "cancel": "取消"
     },
@@ -1757,6 +1757,12 @@
       "commit": "确认跨卷重绑",
       "sampleSummary": "已抽样核验 {matched} / {sampled} 个文件（共 {total} 条媒体；mtime 漂移 {drift} 条）",
       "cancel": "关闭"
+    },
+    "creatorRebindFeedback": {
+      "committedVerified": "已完成“{folder}”跨卷重绑，后置定向验证扫描已通过。",
+      "committed": "已完成“{folder}”跨卷重绑。",
+      "committedWithWarnings": "已完成“{folder}”跨卷重绑，请注意以下提示：{details}",
+      "verificationWarning": "“{folder}”跨卷重绑已提交，但后置定向验证扫描状态为 {status}：{details}"
     },
     "diagnostics": {
       "volumesHeading": "已登记图库存储卷",
