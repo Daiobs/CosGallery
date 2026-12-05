@@ -45,6 +45,7 @@ export interface VolumeRuntimeInfo {
   blocked: boolean;
   offlinePreserved: boolean;
   uninitializedMissing: boolean;
+  rootAccessFailed?: boolean;
   indexedFolderCount: number;
   indexedImageCount: number;
   identityState: LibraryIdentityState;
@@ -1559,6 +1560,7 @@ class VolumeRegistryService {
           blocked: true,
           offlinePreserved: false,
           uninitializedMissing: false,
+          rootAccessFailed: true,
           identityState: 'unverified',
           identityFileStatus: 'absent',
           anchorVersion: parsedMeta?.anchorVersion ?? null,
