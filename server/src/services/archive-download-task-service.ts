@@ -507,6 +507,138 @@ export class ArchiveDownloadTaskService {
     };
   }
 
+  private evaluateVolumeGuardState(): {
+    hasVolumeGuard: boolean;
+    runtimeBlockedVolumeIds: number[];
+    defaultIngestVolumeBlocked: boolean;
+    creatorVolumeBlockedSql: string;
+  } {
+    const hasVolumeGuard =
+      tableExists(this.database, 'storage_volumes')
+      && tableHasColumn(this.database, 'archive_catalog_local_creator_folders', 'volume_id');
+    const runtimeBlockedVolumeIds: number[] = [];
+    let defaultIngestVolumeBlocked = false;
+
+    if (hasVolumeGuard) {
+      // C6-05 + HIGH-3: Combine static DB flags with live O(1) verified-lease runtime state so tasks
+      // owned by offline_preserved, identity_mismatch_blocked, overlap_blocked, disabled, or read-only
+      // volumes — AND unmapped new creators whose default ingest target volume is unavailable — are
+      // all consistently blocked across auto-claim, seedTaskId claim, and update() reactivation.
+      const snapshot = volumeRegistryService.probeSnapshot(this.database, {
+        fullIdentityPreflight: false,
+        requireVerifiedIdentity: true,
+        readOnlyProbe: true,
+        includeBackupProbe: false
+      });
+      if (snapshot.hydrated) {
+        const blockedSet = new Set<number>();
+        for (const info of snapshot.volumes) {
+          const staticBlocked =
+            info.volume.is_enabled === 0
+            || info.volume.is_writable === 0
+            || info.volume.access_mode !== 'read_write';
+          const isUninitializedSingleTestPlaceholder =
+            snapshot.volumes.length === 1
+            && info.volume.is_primary === 1
+            && (info.volume.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER || info.uninitializedMissing)
+            && info.indexedFolderCount === 0
+            && !info.offlinePreserved
+            && !info.blocked;
+          const runtimeBlocked =
+            info.blocked
+            || (!isUninitializedSingleTestPlaceholder && (info.offlinePreserved || !info.online));
+          if (staticBlocked || runtimeBlocked) {
+            const vid = Math.trunc(info.volume.id);
+            runtimeBlockedVolumeIds.push(vid);
+            blockedSet.add(vid);
+          }
+        }
+
+        const defaultVol =
+          snapshot.volumes.find((v) => v.volume.is_default_ingest_target === 1)
+          ?? snapshot.volumes.find((v) => v.volume.is_primary === 1)
+          ?? snapshot.volumes[0]
+          ?? null;
+        defaultIngestVolumeBlocked = !defaultVol || blockedSet.has(Math.trunc(defaultVol.volume.id));
+      }
+    }
+
+    const runtimeBlockedSql =
+      runtimeBlockedVolumeIds.length > 0
+        ? ` OR lf.volume_id IN (${runtimeBlockedVolumeIds.join(',')})`
+        : '';
+    const unmappedDefaultBlockedSql = defaultIngestVolumeBlocked
+      ? ` OR NOT EXISTS (
+             SELECT 1
+             FROM archive_catalog_local_creator_folders lf_any
+             WHERE lf_any.creator_id = works.creator_id
+               AND lf_any.is_active = 1
+           )`
+      : '';
+    const creatorVolumeBlockedSql = hasVolumeGuard
+      ? `(EXISTS (
+           SELECT 1
+           FROM archive_catalog_local_creator_folders lf
+           JOIN storage_volumes sv ON sv.id = lf.volume_id
+           WHERE lf.creator_id = works.creator_id
+             AND lf.is_active = 1
+             AND (
+               sv.is_enabled = 0
+               OR sv.is_writable = 0
+               OR sv.access_mode <> 'read_write'${runtimeBlockedSql}
+             )
+         )${unmappedDefaultBlockedSql})`
+      : '0';
+
+    return {
+      hasVolumeGuard,
+      runtimeBlockedVolumeIds,
+      defaultIngestVolumeBlocked,
+      creatorVolumeBlockedSql
+    };
+  }
+
+  private isCreatorVolumeBlocked(creatorId: number): boolean {
+    const guard = this.evaluateVolumeGuardState();
+    if (!guard.hasVolumeGuard) {
+      return false;
+    }
+    const runtimeBlockedSql =
+      guard.runtimeBlockedVolumeIds.length > 0
+        ? ` OR lf.volume_id IN (${guard.runtimeBlockedVolumeIds.join(',')})`
+        : '';
+    const hasActiveLocalFolder = Boolean(
+      this.database
+        .prepare(
+          `SELECT 1 AS found
+           FROM archive_catalog_local_creator_folders
+           WHERE creator_id = ? AND is_active = 1
+           LIMIT 1`
+        )
+        .get(creatorId)
+    );
+    if (!hasActiveLocalFolder) {
+      return guard.defaultIngestVolumeBlocked;
+    }
+    return Boolean(
+      this.database
+        .prepare(
+          `SELECT 1 AS blocked
+           FROM archive_catalog_local_creator_folders lf
+           JOIN storage_volumes sv ON sv.id = lf.volume_id
+           WHERE lf.creator_id = ?
+             AND lf.is_active = 1
+             AND (
+               sv.is_enabled = 0
+               OR sv.is_writable = 0
+               OR sv.access_mode <> 'read_write'${runtimeBlockedSql}
+             )
+           LIMIT 1`
+        )
+        .get(creatorId)
+    );
+  }
+
   claim(options: { workerId: string; limit?: number; seedTaskId?: number }): ArchiveDownloadTask[] {
     const workerId = options.workerId.trim().slice(0, 120);
     if (!workerId) throw new RequestInputError('下载工作端标识不能为空。');
@@ -520,58 +652,7 @@ export class ArchiveDownloadTaskService {
     const timestamp = nowIso();
 
     return this.withImmediateWrite('claim_download_tasks', () => {
-      const hasVolumeGuard =
-        tableExists(this.database, 'storage_volumes')
-        && tableHasColumn(this.database, 'archive_catalog_local_creator_folders', 'volume_id');
-      const runtimeBlockedVolumeIds: number[] = [];
-      if (hasVolumeGuard) {
-        // C6-05: Combine static DB flags with live O(1) verified-lease runtime state so tasks owned
-        // by offline_preserved, identity_mismatch_blocked, overlap_blocked, disabled, or read-only
-        // volumes are all consistently filtered in both auto-claim and seedTaskId paths.
-        const snapshot = volumeRegistryService.probeSnapshot(this.database, {
-          fullIdentityPreflight: false,
-          requireVerifiedIdentity: true,
-          readOnlyProbe: true
-        });
-        if (snapshot.hydrated) {
-          for (const info of snapshot.volumes) {
-            const staticBlocked =
-              info.volume.is_enabled === 0
-              || info.volume.is_writable === 0
-              || info.volume.access_mode !== 'read_write';
-            const isUninitializedSingleTestPlaceholder =
-              snapshot.volumes.length === 1
-              && info.volume.is_primary === 1
-              && info.volume.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER
-              && info.indexedFolderCount === 0
-              && !info.blocked;
-            const runtimeBlocked =
-              info.blocked
-              || (!isUninitializedSingleTestPlaceholder && (info.offlinePreserved || !info.online));
-            if (staticBlocked || runtimeBlocked) {
-              runtimeBlockedVolumeIds.push(Math.trunc(info.volume.id));
-            }
-          }
-        }
-      }
-      const runtimeBlockedSql =
-        runtimeBlockedVolumeIds.length > 0
-          ? ` OR lf.volume_id IN (${runtimeBlockedVolumeIds.join(',')})`
-          : '';
-      const creatorVolumeBlockedSql = hasVolumeGuard
-        ? `EXISTS (
-             SELECT 1
-             FROM archive_catalog_local_creator_folders lf
-             JOIN storage_volumes sv ON sv.id = lf.volume_id
-             WHERE lf.creator_id = works.creator_id
-               AND lf.is_active = 1
-               AND (
-                 sv.is_enabled = 0
-                 OR sv.is_writable = 0
-                 OR sv.access_mode <> 'read_write'${runtimeBlockedSql}
-               )
-           )`
-        : '0';
+      const { creatorVolumeBlockedSql } = this.evaluateVolumeGuardState();
 
       if (options.seedTaskId !== undefined) {
         const target = this.database.prepare(`SELECT works.creator_id, tasks.provider,
@@ -712,6 +793,15 @@ export class ArchiveDownloadTaskService {
       }
       if (patch.status !== current.status && !ALLOWED_TRANSITIONS[current.status].has(patch.status)) {
         throw new RequestInputError(`下载任务不能从 ${current.status} 变更为 ${patch.status}。`);
+      }
+      // HIGH-3b: Block reactivating or claiming a task via PATCH when its owning volume
+      // (or default ingest target volume for unmapped creators) is offline, disabled, read-only, or blocked.
+      if (
+        patch.status !== current.status
+        && ['pending', 'claimed', 'downloading'].includes(patch.status)
+        && this.isCreatorVolumeBlocked(current.creatorId)
+      ) {
+        throw new RequestInputError('该博主归属的存储卷（或默认入库存储卷）当前离线、已停用（暂停同步与写入）、只读或身份异常，不能重新激活或领取下载任务。');
       }
       if (current.claimedBy && normalizedWorkerId && current.claimedBy !== normalizedWorkerId) {
         throw new RequestInputError('下载任务已由其他工作端领取。');

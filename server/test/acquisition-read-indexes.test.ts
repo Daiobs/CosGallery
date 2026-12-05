@@ -14,7 +14,8 @@ describe('acquisition read indexes',()=>{
    const definitions=()=>db.prepare("SELECT name,sql FROM sqlite_master WHERE name IN ('idx_archive_fulfillments_source_work_state','idx_archive_decisions_local_work') ORDER BY name").all().map(r=>({...r,sql:String(r.sql).replace(/\s+/g,' ')}));
    const fresh=definitions();expect(fresh).toHaveLength(2);db.exec(down);db.exec(up);db.exec(up);expect(definitions()).toEqual(fresh);
    expect(db.prepare('SELECT * FROM archive_catalog_work_decisions ORDER BY id').all()).toEqual(before);
-   for(const table of ['archive_catalog_local_fulfillments','archive_catalog_work_decisions'])expect(db.prepare(`PRAGMA index_list(${table})`).all().filter(r=>String(r.name).startsWith('idx_archive_'))).toEqual([expect.objectContaining({unique:0,partial:0})]);
+   expect(db.prepare('PRAGMA index_list(archive_catalog_local_fulfillments)').all().filter(r=>String(r.name).startsWith('idx_archive_'))).toEqual([expect.objectContaining({unique:0,partial:0}),expect.objectContaining({unique:0,partial:0})]);
+   expect(db.prepare('PRAGMA index_list(archive_catalog_work_decisions)').all().filter(r=>String(r.name).startsWith('idx_archive_'))).toEqual([expect.objectContaining({unique:0,partial:0})]);
    const plan=db.prepare(`EXPLAIN QUERY PLAN SELECT id FROM archive_catalog_source_works source WHERE ${sourceNeedsAcquisitionSql('source')}`).all().map(r=>String(r.detail)).join('\n');
    expect(plan).toContain('SEARCH fulfilled USING INDEX idx_archive_fulfillments_source_work_state');
    expect(plan).toContain('SEARCH manual_decision USING COVERING INDEX idx_archive_decisions_local_work');

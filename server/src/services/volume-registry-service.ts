@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 
@@ -28,10 +29,12 @@ import {
 } from './library-identity-service.js';
 import { verifyBackupTargetMedium } from './backup-target-identity.js';
 import { invalidateCrossVolumeStatusCache } from './cross-volume-conflict-service.js';
+import { getGalleryStatisticsInvalidationVersion } from './gallery-statistics-cache.js';
 import {
   validateStorageTopologyV2,
   type StorageTopologyIssue,
-  type StorageTopologySnapshotV2
+  type StorageTopologySnapshotV2,
+  type StorageTopologyValidationResultV2
 } from './storage-topology-validator.js';
 
 export interface VolumeRuntimeInfo {
@@ -42,6 +45,7 @@ export interface VolumeRuntimeInfo {
   blocked: boolean;
   offlinePreserved: boolean;
   uninitializedMissing: boolean;
+  rootAccessFailed?: boolean;
   indexedFolderCount: number;
   indexedImageCount: number;
   identityState: LibraryIdentityState;
@@ -95,6 +99,72 @@ export interface ProbeVolumeRegistryOptions {
    * unverified probes NEVER claim online_verified or overwrite lastVerifiedStates (W6-21-02).
    */
   requireVerifiedIdentity?: boolean;
+  /**
+   * When false, skips probing BACKUP_ROOT on disk and reuses the last cached backup status
+   * so sleeping backup USB drives never stall gallery/media/original requests (R-02 / R-06).
+   * Defaults to true for explicit full/diagnostics snapshots, false for single-volume hot paths.
+   */
+  includeBackupProbe?: boolean;
+  /**
+   * When false, avoids full multi-volume COUNT(*) scans over images/folders on hot media paths,
+   * using O(1) EXISTS probes + cached counts instead (Track 1 #4).
+   */
+  includeIndexedCounts?: boolean;
+  /**
+   * Optional soft TTL (ms) for non-security (!fullIdentityPreflight && !requireVerifiedIdentity)
+   * runtime status cache so sleeping external drives do not block the Node.js event loop (R-02).
+   * Defaults to 5000ms outside test environments and 0ms in NODE_ENV=test.
+   */
+  maxLeaseAgeMs?: number;
+}
+
+const OFFLINE_MISSING_ERRNO_CODES = new Set(['ENOENT', 'ENOTDIR', 'ENODEV', 'ENXIO']);
+const NON_SECURITY_LEASE_TTL_MS = 5_000;
+const MAX_STALE_ASYNC_SERVE_MS = 30_000;
+const BACKUP_PROBE_CACHE_TTL_MS = 15_000;
+const TOPOLOGY_CACHE_TTL_MS = 10_000;
+const VOLUME_COUNTS_CACHE_TTL_MS = 15_000;
+
+type VolumeOfflineTransitionHook = (volumeId?: number) => void;
+const volumeOfflineTransitionHooks = new Set<VolumeOfflineTransitionHook>();
+
+export function registerVolumeOfflineTransitionHook(hook: VolumeOfflineTransitionHook): () => void {
+  volumeOfflineTransitionHooks.add(hook);
+  return () => {
+    volumeOfflineTransitionHooks.delete(hook);
+  };
+}
+
+function notifyVolumeOfflineTransition(volumeId?: number): void {
+  for (const hook of volumeOfflineTransitionHooks) {
+    try {
+      hook(volumeId);
+    } catch {
+      // Ignore hook errors during read-only probes.
+    }
+  }
+}
+
+let cachedBackupProbe: { key: string; value: BackupStorageProbe; checkedAtMs: number } | null = null;
+let cachedTopologyV2: { key: string; value: StorageTopologyValidationResultV2; checkedAtMs: number } | null = null;
+let volumeCountsInvalidationGeneration = 0;
+
+function probeBackupStorageCached(
+  backupRoot = appConfig.backupRoot,
+  options: { force?: boolean; dbDir?: string; requireDistinctMount?: boolean } = {}
+): BackupStorageProbe {
+  const key = `${path.resolve(backupRoot)}|${path.resolve(options.dbDir ?? appConfig.dbDir)}|${options.requireDistinctMount ?? appConfig.backupRequireMount}`;
+  const ttlMs = appConfig.nodeEnv === 'test' ? 0 : BACKUP_PROBE_CACHE_TTL_MS;
+  if (!options.force && ttlMs > 0 && cachedBackupProbe && cachedBackupProbe.key === key && (Date.now() - cachedBackupProbe.checkedAtMs) < ttlMs) {
+    return cachedBackupProbe.value;
+  }
+  const value = probeBackupStorageReadOnly(backupRoot, options);
+  cachedBackupProbe = { key, value, checkedAtMs: Date.now() };
+  return value;
+}
+
+function getLastCachedBackupProbeOrDefault(): BackupStorageProbe {
+  return cachedBackupProbe?.value ?? { available: true, sanitizedReason: null };
 }
 
 function getErrnoCode(error: unknown): string | undefined {
@@ -214,6 +284,7 @@ function readLocalIngestGlobalRoots(database: DatabaseSync): {
 
 interface CachedVolumeIndexedCounts {
   versionKey: string;
+  cachedAtMs: number;
   value: {
     folderCounts: Map<number, number>;
     imageCounts: Map<number, number>;
@@ -253,6 +324,14 @@ interface VerifiedVolumeLease {
   dbFingerprint: string;
   physical: PhysicalRootFingerprint;
   info: VerifiedLeasePayload;
+  verifiedAtMs: number;
+}
+
+interface SoftRuntimeCacheEntry {
+  canonicalRootKey: string;
+  dbFingerprint: string;
+  info: VolumeRuntimeInfo;
+  cachedAtMs: number;
 }
 
 function probeIdentityFileStat(effectiveRootPath: string): {
@@ -264,6 +343,33 @@ function probeIdentityFileStat(effectiveRootPath: string): {
 } {
   try {
     const stat = fs.lstatSync(path.join(effectiveRootPath, LIBRARY_IDENTITY_FILE_NAME), { bigint: true });
+    return {
+      idFilePresent: true,
+      idFileDev: stat.dev,
+      idFileIno: stat.ino,
+      idFileMtimeNs: stat.mtimeNs,
+      idFileSize: stat.size
+    };
+  } catch {
+    return {
+      idFilePresent: false,
+      idFileDev: null,
+      idFileIno: null,
+      idFileMtimeNs: null,
+      idFileSize: null
+    };
+  }
+}
+
+async function probeIdentityFileStatAsync(effectiveRootPath: string): Promise<{
+  idFilePresent: boolean;
+  idFileDev: bigint | null;
+  idFileIno: bigint | null;
+  idFileMtimeNs: bigint | null;
+  idFileSize: bigint | null;
+}> {
+  try {
+    const stat = await fsPromises.lstat(path.join(effectiveRootPath, LIBRARY_IDENTITY_FILE_NAME), { bigint: true });
     return {
       idFilePresent: true,
       idFileDev: stat.dev,
@@ -296,13 +402,129 @@ function physicalFingerprintsMatch(a: PhysicalRootFingerprint, b: PhysicalRootFi
 }
 
 const volumeCountsVersionStmtCache = new WeakMap<DatabaseSync, StatementSync>();
+const volumeCountsStructuralStmtCache = new WeakMap<DatabaseSync, StatementSync>();
 const volumeIndexedCountsCache = new WeakMap<DatabaseSync, CachedVolumeIndexedCounts>();
+
+function readGlobalIdentitySettingsKey(database: DatabaseSync): string {
+  if (!tableExists(database, 'app_settings')) {
+    return '';
+  }
+  try {
+    const settingRows = database
+      .prepare('SELECT key, value FROM app_settings WHERE key IN (?, ?, ?) ORDER BY key ASC')
+      .all(
+        LIBRARY_IDENTITY_SETTING_KEY,
+        LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY,
+        LIBRARY_REBUILD_REQUIRED_SETTING_KEY
+      ) as Array<{ key: string; value: string }>;
+    return settingRows.map((row) => `${row.key}=${row.value}`).join('|');
+  } catch {
+    return '';
+  }
+}
+
+function readSingleVolumeFastFlags(
+  database: DatabaseSync,
+  volumeId: number
+): {
+  hasIndexedData: boolean;
+  hasPendingDeletions: boolean;
+  indexedFolderCount: number;
+  indexedImageCount: number;
+  pendingDeletionOpsCount: number;
+  globalIdentitySettingsKey: string;
+} {
+  const cachedCounts = volumeIndexedCountsCache.get(database)?.value;
+  let hasIndexedData = false;
+  if (tableExists(database, 'folders') && tableHasColumn(database, 'folders', 'volume_id')) {
+    hasIndexedData = Boolean(
+      database
+        .prepare(
+          `SELECT 1 AS found
+           FROM folders
+           WHERE volume_id = ?
+             AND (
+               EXISTS (SELECT 1 FROM images i WHERE i.folder_id = folders.id AND i.is_deleted = 0 LIMIT 1)
+               OR EXISTS (SELECT 1 FROM posts p WHERE p.folder_id = folders.id AND p.is_deleted = 0 LIMIT 1)
+             )
+           LIMIT 1`
+        )
+        .get(volumeId)
+    );
+  }
+  let hasPendingDeletions = false;
+  if (tableExists(database, 'removal_operations') && tableHasColumn(database, 'removal_operations', 'volume_id')) {
+    hasPendingDeletions = Boolean(
+      database
+        .prepare(
+          `SELECT 1 AS found
+           FROM removal_operations
+           WHERE COALESCE(volume_id, 1) = ?
+             AND state IN ('executing', 'committed', 'cleanup_pending', 'recovery_pending')
+           LIMIT 1`
+        )
+        .get(volumeId)
+    );
+  }
+  return {
+    hasIndexedData,
+    hasPendingDeletions,
+    indexedFolderCount: cachedCounts?.folderCounts.get(volumeId) ?? (hasIndexedData ? 1 : 0),
+    indexedImageCount: cachedCounts?.imageCounts.get(volumeId) ?? 0,
+    pendingDeletionOpsCount: cachedCounts?.pendingDeletionCounts.get(volumeId) ?? (hasPendingDeletions ? 1 : 0),
+    globalIdentitySettingsKey: readGlobalIdentitySettingsKey(database)
+  };
+}
 
 function readVolumeCountsVersionKey(database: DatabaseSync): string | null {
   if ((database as DatabaseSync & { isTransaction?: boolean }).isTransaction !== false) {
     volumeIndexedCountsCache.delete(database);
     return null;
   }
+  if (appConfig.nodeEnv === 'test') {
+    let stmt = volumeCountsVersionStmtCache.get(database);
+    if (!stmt) {
+      stmt = database.prepare(
+        'SELECT total_changes() AS changes, data_version, schema_version FROM pragma_data_version, pragma_schema_version'
+      );
+      volumeCountsVersionStmtCache.set(database, stmt);
+    }
+    const row = stmt.get() as { changes: number; data_version: number; schema_version: number };
+    return `${row.changes}:${row.data_version}:${row.schema_version}`;
+  }
+
+  // Non-test (production/dev): key on lightweight O(1) structural markers + explicit invalidation
+  // generations instead of total_changes(), so likes/settings/download-task writes never trigger
+  // full 600k-1.2M image COUNT(*) scans (Track 1 #4).
+  const statsGen = getGalleryStatisticsInvalidationVersion();
+  const hasFolders = tableExists(database, 'folders');
+  const hasImages = tableExists(database, 'images');
+  const hasRemovals = tableExists(database, 'removal_operations');
+  if (hasFolders && hasImages && hasRemovals) {
+    let stmt = volumeCountsStructuralStmtCache.get(database);
+    if (!stmt) {
+      stmt = database.prepare(
+        `SELECT
+           (SELECT data_version FROM pragma_data_version) AS data_version,
+           (SELECT schema_version FROM pragma_schema_version) AS schema_version,
+           (SELECT COUNT(*) FROM folders) AS folder_count,
+           (SELECT COALESCE(MAX(id), 0) FROM folders) AS max_folder_id,
+           (SELECT COALESCE(MAX(id), 0) FROM images) AS max_image_id,
+           (SELECT COUNT(*) FROM removal_operations WHERE state IN ('executing', 'committed', 'cleanup_pending', 'recovery_pending')) AS pending_ops`
+      );
+      volumeCountsStructuralStmtCache.set(database, stmt);
+    }
+    const row = stmt.get() as {
+      data_version: number;
+      schema_version: number;
+      folder_count: number;
+      max_folder_id: number;
+      max_image_id: number;
+      pending_ops: number;
+    };
+    return `s:${volumeCountsInvalidationGeneration}:${statsGen}:${row.data_version}:${row.schema_version}:${row.folder_count}:${row.max_folder_id}:${row.max_image_id}:${row.pending_ops}`;
+  }
+
   let stmt = volumeCountsVersionStmtCache.get(database);
   if (!stmt) {
     stmt = database.prepare(
@@ -314,16 +536,22 @@ function readVolumeCountsVersionKey(database: DatabaseSync): string | null {
   return `${row.changes}:${row.data_version}:${row.schema_version}`;
 }
 
-function listVolumeIndexedCounts(database: DatabaseSync): {
+function listVolumeIndexedCounts(
+  database: DatabaseSync,
+  volumeRecords?: readonly StorageVolumeRecord[]
+): {
   folderCounts: Map<number, number>;
   imageCounts: Map<number, number>;
   pendingDeletionCounts: Map<number, number>;
   globalIdentitySettingsKey: string;
 } {
   const versionKey = readVolumeCountsVersionKey(database);
+  const nowMs = Date.now();
   if (versionKey !== null) {
     const cached = volumeIndexedCountsCache.get(database);
-    if (cached && cached.versionKey === versionKey) {
+    const cacheFresh =
+      appConfig.nodeEnv === 'test' || (cached !== undefined && (nowMs - cached.cachedAtMs) < VOLUME_COUNTS_CACHE_TTL_MS);
+    if (cached && cached.versionKey === versionKey && cacheFresh) {
       return cached.value;
     }
   }
@@ -349,17 +577,36 @@ function listVolumeIndexedCounts(database: DatabaseSync): {
       folderCounts.set(row.volume_id, Number(row.cnt ?? 0));
     }
 
-    const imageRows = database
-      .prepare(
-        `SELECT f.volume_id, COUNT(*) AS cnt
-         FROM images i
-         JOIN folders f ON f.id = i.folder_id
-         WHERE i.is_deleted = 0 AND i.is_trashed = 0
-         GROUP BY f.volume_id`
-      )
-      .all() as Array<{ volume_id: number; cnt: number }>;
-    for (const row of imageRows) {
-      imageCounts.set(row.volume_id, Number(row.cnt ?? 0));
+    const singleVolumeId =
+      volumeRecords && volumeRecords.length === 1
+        ? volumeRecords[0]!.id
+        : null;
+    const onlyOneVolumeHasFolders =
+      singleVolumeId !== null
+      && !database.prepare('SELECT 1 FROM folders WHERE volume_id <> ? LIMIT 1').get(singleVolumeId);
+
+    if (onlyOneVolumeHasFolders && singleVolumeId !== null) {
+      // Single-volume fast path: covering index count on images without joining folders.
+      const row = database
+        .prepare('SELECT COUNT(*) AS cnt FROM images WHERE is_deleted = 0 AND is_trashed = 0')
+        .get() as { cnt: number } | undefined;
+      const cnt = Number(row?.cnt ?? 0);
+      if (cnt > 0) {
+        imageCounts.set(singleVolumeId, cnt);
+      }
+    } else {
+      const imageRows = database
+        .prepare(
+          `SELECT f.volume_id, COUNT(*) AS cnt
+           FROM images i
+           JOIN folders f ON f.id = i.folder_id
+           WHERE i.is_deleted = 0 AND i.is_trashed = 0
+           GROUP BY f.volume_id`
+        )
+        .all() as Array<{ volume_id: number; cnt: number }>;
+      for (const row of imageRows) {
+        imageCounts.set(row.volume_id, Number(row.cnt ?? 0));
+      }
     }
   }
 
@@ -377,25 +624,11 @@ function listVolumeIndexedCounts(database: DatabaseSync): {
     }
   }
 
-  let globalIdentitySettingsKey = '';
-  if (tableExists(database, 'app_settings')) {
-    try {
-      const settingRows = database
-        .prepare('SELECT key, value FROM app_settings WHERE key IN (?, ?, ?) ORDER BY key ASC')
-        .all(
-          LIBRARY_IDENTITY_SETTING_KEY,
-          LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY,
-          LIBRARY_REBUILD_REQUIRED_SETTING_KEY
-        ) as Array<{ key: string; value: string }>;
-      globalIdentitySettingsKey = settingRows.map((row) => `${row.key}=${row.value}`).join('|');
-    } catch {
-      globalIdentitySettingsKey = '';
-    }
-  }
+  const globalIdentitySettingsKey = readGlobalIdentitySettingsKey(database);
 
   const value = { folderCounts, imageCounts, pendingDeletionCounts, globalIdentitySettingsKey };
   if (versionKey !== null) {
-    volumeIndexedCountsCache.set(database, { versionKey, value });
+    volumeIndexedCountsCache.set(database, { versionKey, cachedAtMs: nowMs, value });
   }
   return value;
 }
@@ -421,6 +654,12 @@ class VolumeRegistryService {
     DatabaseSync,
     Map<number, { volumeHint: { dev: string; ino: string }; anchorFolders?: LibraryIdentityAnchor[]; persisted: boolean }>
   >();
+  /**
+   * Short-TTL non-security runtime status cache (R-02) keyed per DB & volume so sleeping external
+   * drives do not synchronously freeze the Node.js event loop on every status/list request.
+   */
+  private readonly softRuntimeCache = new WeakMap<DatabaseSync, Map<number, SoftRuntimeCacheEntry>>();
+  private readonly inFlightAsyncRefreshes = new WeakMap<DatabaseSync, Set<number>>();
   private lastSnapshot: VolumeRegistrySnapshot | null = null;
 
   listRecords(database: DatabaseSync): StorageVolumeRecord[] {
@@ -461,7 +700,11 @@ class VolumeRegistryService {
    */
   invalidateCache(database?: DatabaseSync, volumeId?: number): void {
     this.lastSnapshot = null;
+    cachedBackupProbe = null;
+    cachedTopologyV2 = null;
+    volumeCountsInvalidationGeneration += 1;
     invalidateCrossVolumeStatusCache();
+    notifyVolumeOfflineTransition(volumeId);
     if (!database) {
       return;
     }
@@ -470,69 +713,43 @@ class VolumeRegistryService {
       this.lastVerifiedStates.get(database)?.delete(volumeId);
       this.verifiedLeases.get(database)?.delete(volumeId);
       this.sessionHealedMeta.get(database)?.delete(volumeId);
+      this.softRuntimeCache.get(database)?.delete(volumeId);
       return;
     }
     this.lastVerifiedStates.delete(database);
     this.verifiedLeases.delete(database);
     this.sessionHealedMeta.delete(database);
+    this.softRuntimeCache.delete(database);
   }
 
   resetForTest(database?: DatabaseSync): void {
     this.invalidateCache(database);
   }
 
-  /**
-   * Lock-safe single-volume online verification for GC / deletion critical sections (W6-21-01).
-   * Uses the O(1) verified physical lease (rootDev, rootIno, rootMtimeNs, identityFile) and
-   * immediately escalates to full identity preflight if the disk changed or was never verified.
-   */
-  verifyVolumeOnlineUnderLock(database: DatabaseSync, volumeId: number): boolean {
-    const snapshot = this.probeSnapshot(database, {
-      fullIdentityPreflight: false,
-      requireVerifiedIdentity: true,
-      readOnlyProbe: true
-    });
-    if (!snapshot.hydrated) {
-      return true;
-    }
-    const entry = snapshot.volumes.find((item) => item.volume.id === volumeId);
-    if (!entry) {
-      return false;
-    }
-    return entry.online && !entry.blocked;
+  private buildDbFingerprint(
+    record: StorageVolumeRecord,
+    flags: { hasIndexedData: boolean; hasPendingDeletions: boolean; globalIdentitySettingsKey: string }
+  ): string {
+    return [
+      record.canonical_root_key,
+      record.waiting_root_path ?? '',
+      record.processing_root_path ?? '',
+      record.is_enabled,
+      record.is_writable,
+      record.access_mode,
+      record.last_applied_env_root ?? '',
+      record.identity_meta_json ?? '',
+      flags.hasIndexedData ? '1' : '0',
+      flags.hasPendingDeletions ? '1' : '0',
+      flags.globalIdentitySettingsKey
+    ].join('#');
   }
 
-  /**
-   * Read-only multi-volume runtime probe (Q1=A: performs zero writes to gallery volumes,
-   * and zero DB writes unless an explicit offline->online v2 anchor dev/ino self-heal occurs).
-   */
-  probeSnapshot(
+  private evaluateTopologyV2Cached(
     database: DatabaseSync,
-    options: ProbeVolumeRegistryOptions = {}
-  ): VolumeRegistrySnapshot {
-    const records = this.listRecords(database);
-    const backupStorage = probeBackupStorageReadOnly(appConfig.backupRoot);
-
-    if (records.length === 0) {
-      const emptySnapshot: VolumeRegistrySnapshot = {
-        hydrated: false,
-        volumes: [],
-        summary: {
-          totalEnabled: 0,
-          online: 0,
-          offlinePreserved: 0,
-          blocked: 0,
-          writableOnline: 0,
-          disabled: 0
-        },
-        globalTopologyBlocked: false,
-        topologyIssues: [],
-        backupStorage
-      };
-      this.lastSnapshot = emptySnapshot;
-      return emptySnapshot;
-    }
-
+    records: readonly StorageVolumeRecord[],
+    inspectDerivativeChildren: boolean
+  ): StorageTopologyValidationResultV2 {
     const globalIngestRoots = readLocalIngestGlobalRoots(database);
     const topologySnapshot: StorageTopologySnapshotV2 = {
       volumes: records
@@ -558,22 +775,219 @@ class VolumeRegistryService {
       globalProcessingRoot: globalIngestRoots.processingRoot,
       globalWaitingRoot: globalIngestRoots.waitingRoot
     };
+    const ttlMs = appConfig.nodeEnv === 'test' ? 0 : TOPOLOGY_CACHE_TTL_MS;
+    const cacheKey = ttlMs > 0 ? JSON.stringify([topologySnapshot, inspectDerivativeChildren]) : '';
+    if (
+      ttlMs > 0
+      && cachedTopologyV2
+      && cachedTopologyV2.key === cacheKey
+      && (Date.now() - cachedTopologyV2.checkedAtMs) < ttlMs
+    ) {
+      return cachedTopologyV2.value;
+    }
+    const result = validateStorageTopologyV2(topologySnapshot, { inspectDerivativeChildren });
+    if (ttlMs > 0) {
+      cachedTopologyV2 = { key: cacheKey, value: result, checkedAtMs: Date.now() };
+    }
+    return result;
+  }
 
-    const topology = validateStorageTopologyV2(topologySnapshot, {
-      inspectDerivativeChildren: options.inspectDerivativeChildren ?? false
+  private scheduleAsyncVolumeRefresh(
+    database: DatabaseSync,
+    record: StorageVolumeRecord,
+    effectiveRootPath: string
+  ): void {
+    let inFlightSet = this.inFlightAsyncRefreshes.get(database);
+    if (!inFlightSet) {
+      inFlightSet = new Set();
+      this.inFlightAsyncRefreshes.set(database, inFlightSet);
+    }
+    if (inFlightSet.has(record.id)) {
+      return;
+    }
+    inFlightSet.add(record.id);
+    const volumeId = record.id;
+    const expectedCanonicalKey = record.canonical_root_key;
+    void (async () => {
+      try {
+        const rootStat = await fsPromises.lstat(effectiveRootPath, { bigint: true });
+        if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+          this.verifiedLeases.get(database)?.delete(volumeId);
+          this.softRuntimeCache.get(database)?.delete(volumeId);
+          return;
+        }
+        await fsPromises.access(effectiveRootPath, fs.constants.R_OK);
+        const idStat = await probeIdentityFileStatAsync(effectiveRootPath);
+        const currentPhysical: PhysicalRootFingerprint = {
+          rootDev: rootStat.dev,
+          rootIno: rootStat.ino,
+          rootMtimeNs: rootStat.mtimeNs,
+          ...idStat
+        };
+        const lease = this.verifiedLeases.get(database)?.get(volumeId);
+        const soft = this.softRuntimeCache.get(database)?.get(volumeId);
+        if (
+          lease
+          && lease.canonicalRootKey === expectedCanonicalKey
+          && physicalFingerprintsMatch(lease.physical, currentPhysical)
+        ) {
+          const now = Date.now();
+          lease.verifiedAtMs = now;
+          if (soft && soft.canonicalRootKey === expectedCanonicalKey) {
+            soft.cachedAtMs = now;
+          }
+          return;
+        }
+        // Physical fingerprint changed or no prior verified lease: clear soft cache so next check re-verifies.
+        this.verifiedLeases.get(database)?.delete(volumeId);
+        this.softRuntimeCache.get(database)?.delete(volumeId);
+      } catch {
+        // Drive went offline or errored: clear cached state so next probe reflects offline/blocked cleanly.
+        this.verifiedLeases.get(database)?.delete(volumeId);
+        this.softRuntimeCache.get(database)?.delete(volumeId);
+        notifyVolumeOfflineTransition(volumeId);
+      } finally {
+        this.inFlightAsyncRefreshes.get(database)?.delete(volumeId);
+      }
+    })();
+  }
+
+  /**
+   * Targeted single-volume runtime probe (R-02 / R-06).
+   * Inspects ONLY the requested volumeId without touching sibling volumes' disks or BACKUP_ROOT,
+   * so a sleeping secondary USB HDD or backup disk never blocks requests targeting an awake volume.
+   */
+  probeVolumeById(
+    database: DatabaseSync,
+    volumeId: number,
+    options: ProbeVolumeRegistryOptions = {}
+  ): VolumeRuntimeInfo | undefined {
+    const record = this.getRecordById(database, volumeId);
+    if (!record) {
+      return undefined;
+    }
+
+    const useCounts = options.includeIndexedCounts === true;
+    let indexedFolderCount: number;
+    let indexedImageCount: number;
+    let pendingDeletionOpsCount: number;
+    let hasIndexedData: boolean;
+    let hasPendingDeletions: boolean;
+    let globalIdentitySettingsKey: string;
+
+    if (useCounts) {
+      const counts = listVolumeIndexedCounts(database);
+      indexedFolderCount = counts.folderCounts.get(record.id) ?? 0;
+      indexedImageCount = counts.imageCounts.get(record.id) ?? 0;
+      pendingDeletionOpsCount = counts.pendingDeletionCounts.get(record.id) ?? 0;
+      hasIndexedData = indexedFolderCount > 0 || indexedImageCount > 0;
+      hasPendingDeletions = pendingDeletionOpsCount > 0;
+      globalIdentitySettingsKey = counts.globalIdentitySettingsKey;
+    } else {
+      const flags = readSingleVolumeFastFlags(database, record.id);
+      indexedFolderCount = flags.indexedFolderCount;
+      indexedImageCount = flags.indexedImageCount;
+      pendingDeletionOpsCount = flags.pendingDeletionOpsCount;
+      hasIndexedData = flags.hasIndexedData;
+      hasPendingDeletions = flags.hasPendingDeletions;
+      globalIdentitySettingsKey = flags.globalIdentitySettingsKey;
+    }
+
+    let softMap = this.softRuntimeCache.get(database);
+    if (!softMap) {
+      softMap = new Map();
+      this.softRuntimeCache.set(database, softMap);
+    }
+
+    const dbFingerprint = this.buildDbFingerprint(record, {
+      hasIndexedData,
+      hasPendingDeletions,
+      globalIdentitySettingsKey
     });
-    const issuesByVolumeId = new Map<number, StorageTopologyIssue[]>();
-    for (const issue of topology.issues) {
-      if (issue.volumeIds) {
-        for (const volId of issue.volumeIds) {
-          const list = issuesByVolumeId.get(volId) ?? [];
-          list.push(issue);
-          issuesByVolumeId.set(volId, list);
+
+    const fullIdentityPreflight = options.fullIdentityPreflight ?? false;
+    const requireVerifiedIdentity = options.requireVerifiedIdentity ?? true;
+    if (!fullIdentityPreflight && !requireVerifiedIdentity && record.is_enabled === 1 && record.driver_kind === 'local') {
+      const effectiveSoftTtlMs = options.maxLeaseAgeMs ?? (appConfig.nodeEnv === 'test' ? 0 : NON_SECURITY_LEASE_TTL_MS);
+      const existingSoft = softMap.get(record.id) ?? null;
+      if (
+        effectiveSoftTtlMs > 0
+        && existingSoft !== null
+        && existingSoft.canonicalRootKey === record.canonical_root_key
+        && existingSoft.dbFingerprint === dbFingerprint
+      ) {
+        const ageMs = Date.now() - existingSoft.cachedAtMs;
+        const canWrite = record.is_writable === 1 && record.access_mode === 'read_write';
+        if (ageMs < effectiveSoftTtlMs) {
+          return {
+            ...existingSoft.info,
+            volume: record,
+            indexedFolderCount,
+            indexedImageCount,
+            pendingDeletionOpsCount,
+            writable: existingSoft.info.online ? canWrite : false
+          };
+        }
+        if (ageMs < effectiveSoftTtlMs * 3) {
+          const effectiveRootPath =
+            record.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER ? appConfig.galleryRoot : record.root_path;
+          this.scheduleAsyncVolumeRefresh(database, record, effectiveRootPath);
+          return {
+            ...existingSoft.info,
+            volume: record,
+            indexedFolderCount,
+            indexedImageCount,
+            pendingDeletionOpsCount,
+            writable: existingSoft.info.online ? canWrite : false
+          };
         }
       }
     }
 
-    const { folderCounts, imageCounts, pendingDeletionCounts, globalIdentitySettingsKey } = listVolumeIndexedCounts(database);
+    const inspectDerivativeChildren = options.inspectDerivativeChildren ?? false;
+    let volumeTopologyIssues: StorageTopologyIssue[] = [];
+    if (
+      cachedTopologyV2
+      && (appConfig.nodeEnv !== 'test' && (Date.now() - cachedTopologyV2.checkedAtMs) < TOPOLOGY_CACHE_TTL_MS)
+    ) {
+      volumeTopologyIssues = cachedTopologyV2.value.issues.filter(
+        (issue) => issue.volumeIds?.includes(record.id)
+      );
+    } else if (record.root_path !== PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER) {
+      // Validate ONLY target volume against core SSD roots (never touching sibling volumes or BACKUP_ROOT).
+      const singleTopo = validateStorageTopologyV2(
+        {
+          volumes: [
+            {
+              volumeId: record.id,
+              slug: record.slug,
+              label: record.display_name,
+              rootPath: record.root_path,
+              isEnabled: record.is_enabled === 1,
+              waitingRootPath: record.waiting_root_path,
+              processingRootPath: record.processing_root_path
+            }
+          ],
+          dataRoot: appConfig.dataRoot,
+          dbDir: appConfig.dbDir,
+          thumbnailsDir: appConfig.thumbnailsDir,
+          previewsDir: appConfig.previewsDir,
+          privateDir: path.join(appConfig.dataRoot, 'private'),
+          catalogDir: path.join(appConfig.dataRoot, 'catalog'),
+          scanErrorReportDir: appConfig.scanErrorReportDir
+        },
+        { inspectDerivativeChildren }
+      );
+      volumeTopologyIssues = singleTopo.issues.filter(
+        (issue) => !issue.volumeIds || issue.volumeIds.includes(record.id)
+      );
+    }
+
+    const enabledCountRow = tableExists(database, 'storage_volumes')
+      ? (database.prepare('SELECT COUNT(*) AS cnt FROM storage_volumes WHERE is_enabled = 1').get() as { cnt: number } | undefined)
+      : undefined;
+    const enabledCount = Number(enabledCountRow?.cnt ?? 1);
+
     let verifiedStateMap = this.lastVerifiedStates.get(database);
     if (!verifiedStateMap) {
       verifiedStateMap = new Map();
@@ -590,28 +1004,191 @@ class VolumeRegistryService {
       this.sessionHealedMeta.set(database, healedMetaMap);
     }
 
+    const parsedMeta = parseIdentityMeta(record.identity_meta_json);
+    const prevVerifiedState = verifiedStateMap.get(record.id);
+
+    const probeOutcome = this.probeSingleVolume({
+      database,
+      record,
+      enabledCount,
+      indexedFolderCount,
+      indexedImageCount,
+      pendingDeletionOpsCount,
+      volumeTopologyIssues,
+      parsedMeta,
+      healedMeta: healedMetaMap.get(record.id) ?? null,
+      existingLease: leaseMap.get(record.id) ?? null,
+      existingSoftCache: softMap.get(record.id) ?? null,
+      dbFingerprint,
+      wasPreviouslyOffline: prevVerifiedState === 'offline_preserved',
+      allowV2ReconnectPersist: options.allowV2ReconnectPersist ?? !options.readOnlyProbe,
+      readOnlyProbe: options.readOnlyProbe ?? true,
+      fullIdentityPreflight,
+      requireVerifiedIdentity,
+      maxLeaseAgeMs: options.maxLeaseAgeMs
+    });
+
+    if (probeOutcome.newLease) {
+      leaseMap.set(record.id, probeOutcome.newLease);
+    } else if (probeOutcome.clearLease) {
+      leaseMap.delete(record.id);
+    }
+    if (probeOutcome.healedMetaUpdate) {
+      healedMetaMap.set(record.id, probeOutcome.healedMetaUpdate);
+    }
+    if (probeOutcome.commitVerifiedState) {
+      verifiedStateMap.set(record.id, probeOutcome.info.state);
+    }
+    if (!probeOutcome.info.online) {
+      notifyVolumeOfflineTransition(record.id);
+    }
+    if (probeOutcome.updateSoftCache !== false) {
+      softMap.set(record.id, {
+        canonicalRootKey: record.canonical_root_key,
+        dbFingerprint,
+        info: probeOutcome.info,
+        cachedAtMs: Date.now()
+      });
+    }
+    return probeOutcome.info;
+  }
+
+  /**
+   * Lock-safe single-volume online verification for GC / deletion critical sections (W6-21-01).
+   * Uses targeted probeVolumeById (ZERO sibling-volume or BACKUP_ROOT disk I/O) with the O(1)
+   * verified physical lease (rootDev, rootIno, rootMtimeNs, identityFile) and immediately escalates
+   * to full identity preflight if the disk changed or was never verified.
+   */
+  verifyVolumeOnlineUnderLock(database: DatabaseSync, volumeId: number): boolean {
+    if (!tableExists(database, 'storage_volumes')) {
+      return true;
+    }
+    const records = this.listRecords(database);
+    if (records.length === 0) {
+      return true;
+    }
+    const entry = this.probeVolumeById(database, volumeId, {
+      fullIdentityPreflight: false,
+      requireVerifiedIdentity: true,
+      readOnlyProbe: true,
+      includeBackupProbe: false,
+      includeIndexedCounts: false
+    });
+    if (!entry) {
+      return false;
+    }
+    return entry.online && !entry.blocked;
+  }
+
+  /**
+   * Read-only multi-volume runtime probe (Q1=A: performs zero writes to gallery volumes,
+   * and zero DB writes unless an explicit offline->online v2 anchor dev/ino self-heal occurs).
+   */
+  probeSnapshot(
+    database: DatabaseSync,
+    options: ProbeVolumeRegistryOptions = {}
+  ): VolumeRegistrySnapshot {
+    const records = this.listRecords(database);
+    const shouldProbeBackup = options.includeBackupProbe ?? (options.fullIdentityPreflight !== false);
+    const backupStorage = shouldProbeBackup
+      ? probeBackupStorageCached(appConfig.backupRoot, { force: options.fullIdentityPreflight === true })
+      : getLastCachedBackupProbeOrDefault();
+
+    if (records.length === 0) {
+      const emptySnapshot: VolumeRegistrySnapshot = {
+        hydrated: false,
+        volumes: [],
+        summary: {
+          totalEnabled: 0,
+          online: 0,
+          offlinePreserved: 0,
+          blocked: 0,
+          writableOnline: 0,
+          disabled: 0
+        },
+        globalTopologyBlocked: false,
+        topologyIssues: [],
+        backupStorage
+      };
+      this.lastSnapshot = emptySnapshot;
+      return emptySnapshot;
+    }
+
+    const topology = this.evaluateTopologyV2Cached(
+      database,
+      records,
+      options.inspectDerivativeChildren ?? false
+    );
+    const issuesByVolumeId = new Map<number, StorageTopologyIssue[]>();
+    for (const issue of topology.issues) {
+      if (issue.volumeIds) {
+        for (const volId of issue.volumeIds) {
+          const list = issuesByVolumeId.get(volId) ?? [];
+          list.push(issue);
+          issuesByVolumeId.set(volId, list);
+        }
+      }
+    }
+
+    const includeCounts = options.includeIndexedCounts ?? true;
+    const fullCounts = includeCounts ? listVolumeIndexedCounts(database, records) : null;
+    let verifiedStateMap = this.lastVerifiedStates.get(database);
+    if (!verifiedStateMap) {
+      verifiedStateMap = new Map();
+      this.lastVerifiedStates.set(database, verifiedStateMap);
+    }
+    let leaseMap = this.verifiedLeases.get(database);
+    if (!leaseMap) {
+      leaseMap = new Map();
+      this.verifiedLeases.set(database, leaseMap);
+    }
+    let healedMetaMap = this.sessionHealedMeta.get(database);
+    if (!healedMetaMap) {
+      healedMetaMap = new Map();
+      this.sessionHealedMeta.set(database, healedMetaMap);
+    }
+    let softMap = this.softRuntimeCache.get(database);
+    if (!softMap) {
+      softMap = new Map();
+      this.softRuntimeCache.set(database, softMap);
+    }
+
     const enabledCount = records.filter((record) => record.is_enabled === 1).length;
     const runtimeVolumes: VolumeRuntimeInfo[] = [];
 
     for (const record of records) {
-      const indexedFolderCount = folderCounts.get(record.id) ?? 0;
-      const indexedImageCount = imageCounts.get(record.id) ?? 0;
-      const pendingDeletionOpsCount = pendingDeletionCounts.get(record.id) ?? 0;
+      let indexedFolderCount: number;
+      let indexedImageCount: number;
+      let pendingDeletionOpsCount: number;
+      let hasIndexedData: boolean;
+      let hasPendingDeletions: boolean;
+      let globalIdentitySettingsKey: string;
+
+      if (fullCounts) {
+        indexedFolderCount = fullCounts.folderCounts.get(record.id) ?? 0;
+        indexedImageCount = fullCounts.imageCounts.get(record.id) ?? 0;
+        pendingDeletionOpsCount = fullCounts.pendingDeletionCounts.get(record.id) ?? 0;
+        hasIndexedData = indexedFolderCount > 0 || indexedImageCount > 0;
+        hasPendingDeletions = pendingDeletionOpsCount > 0;
+        globalIdentitySettingsKey = fullCounts.globalIdentitySettingsKey;
+      } else {
+        const flags = readSingleVolumeFastFlags(database, record.id);
+        indexedFolderCount = flags.indexedFolderCount;
+        indexedImageCount = flags.indexedImageCount;
+        pendingDeletionOpsCount = flags.pendingDeletionOpsCount;
+        hasIndexedData = flags.hasIndexedData;
+        hasPendingDeletions = flags.hasPendingDeletions;
+        globalIdentitySettingsKey = flags.globalIdentitySettingsKey;
+      }
+
       const volumeTopologyIssues = issuesByVolumeId.get(record.id) ?? [];
       const parsedMeta = parseIdentityMeta(record.identity_meta_json);
       const prevVerifiedState = verifiedStateMap.get(record.id);
-      const dbFingerprint = [
-        record.canonical_root_key,
-        record.is_enabled,
-        record.is_writable,
-        record.access_mode,
-        record.last_applied_env_root ?? '',
-        record.identity_meta_json ?? '',
-        indexedFolderCount,
-        indexedImageCount,
-        pendingDeletionOpsCount,
+      const dbFingerprint = this.buildDbFingerprint(record, {
+        hasIndexedData,
+        hasPendingDeletions,
         globalIdentitySettingsKey
-      ].join('#');
+      });
 
       const probeOutcome = this.probeSingleVolume({
         database,
@@ -624,12 +1201,14 @@ class VolumeRegistryService {
         parsedMeta,
         healedMeta: healedMetaMap.get(record.id) ?? null,
         existingLease: leaseMap.get(record.id) ?? null,
+        existingSoftCache: softMap.get(record.id) ?? null,
         dbFingerprint,
         wasPreviouslyOffline: prevVerifiedState === 'offline_preserved',
         allowV2ReconnectPersist: options.allowV2ReconnectPersist ?? !options.readOnlyProbe,
         readOnlyProbe: options.readOnlyProbe ?? true,
         fullIdentityPreflight: options.fullIdentityPreflight ?? true,
-        requireVerifiedIdentity: options.requireVerifiedIdentity ?? true
+        requireVerifiedIdentity: options.requireVerifiedIdentity ?? true,
+        maxLeaseAgeMs: options.maxLeaseAgeMs
       });
       if (probeOutcome.newLease) {
         leaseMap.set(record.id, probeOutcome.newLease);
@@ -641,6 +1220,17 @@ class VolumeRegistryService {
       }
       if (probeOutcome.commitVerifiedState) {
         verifiedStateMap.set(record.id, probeOutcome.info.state);
+      }
+      if (!probeOutcome.info.online) {
+        notifyVolumeOfflineTransition(record.id);
+      }
+      if (probeOutcome.updateSoftCache !== false) {
+        softMap.set(record.id, {
+          canonicalRootKey: record.canonical_root_key,
+          dbFingerprint,
+          info: probeOutcome.info,
+          cachedAtMs: Date.now()
+        });
       }
       runtimeVolumes.push(probeOutcome.info);
     }
@@ -677,17 +1267,20 @@ class VolumeRegistryService {
     parsedMeta: StorageVolumeIdentityMeta | null;
     healedMeta: { volumeHint: { dev: string; ino: string }; anchorFolders?: LibraryIdentityAnchor[]; persisted: boolean } | null;
     existingLease: VerifiedVolumeLease | null;
+    existingSoftCache: SoftRuntimeCacheEntry | null;
     dbFingerprint: string;
     wasPreviouslyOffline: boolean;
     allowV2ReconnectPersist: boolean;
     readOnlyProbe: boolean;
     fullIdentityPreflight: boolean;
     requireVerifiedIdentity: boolean;
+    maxLeaseAgeMs?: number;
   }): {
     info: VolumeRuntimeInfo;
     newLease?: VerifiedVolumeLease;
     clearLease?: boolean;
     commitVerifiedState: boolean;
+    updateSoftCache?: boolean;
     healedMetaUpdate?: { volumeHint: { dev: string; ino: string }; anchorFolders?: LibraryIdentityAnchor[]; persisted: boolean };
   } {
     const {
@@ -701,12 +1294,14 @@ class VolumeRegistryService {
       parsedMeta,
       healedMeta,
       existingLease,
+      existingSoftCache,
       dbFingerprint,
       wasPreviouslyOffline,
       allowV2ReconnectPersist,
       readOnlyProbe,
       fullIdentityPreflight,
-      requireVerifiedIdentity
+      requireVerifiedIdentity,
+      maxLeaseAgeMs
     } = input;
 
     const base: Omit<
@@ -818,6 +1413,45 @@ class VolumeRegistryService {
     // 5. Read-only O(1) filesystem reachability + physical fingerprint probe (ZERO mkdirSync / writes / readdirSync).
     const effectiveRootPath =
       record.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER ? appConfig.galleryRoot : record.root_path;
+    const canWrite = record.is_writable === 1 && record.access_mode === 'read_write';
+
+    // Short-TTL soft runtime cache for non-security status/badge probes (R-02):
+    // Prevents sleeping USB mechanical drives from synchronously freezing the Node.js event loop.
+    if (!fullIdentityPreflight && !requireVerifiedIdentity) {
+      const effectiveSoftTtlMs = maxLeaseAgeMs ?? (appConfig.nodeEnv === 'test' ? 0 : NON_SECURITY_LEASE_TTL_MS);
+      if (
+        effectiveSoftTtlMs > 0
+        && existingSoftCache !== null
+        && existingSoftCache.canonicalRootKey === record.canonical_root_key
+        && existingSoftCache.dbFingerprint === dbFingerprint
+      ) {
+        const ageMs = Date.now() - existingSoftCache.cachedAtMs;
+        if (ageMs < effectiveSoftTtlMs) {
+          return {
+            info: {
+              ...existingSoftCache.info,
+              ...base,
+              writable: existingSoftCache.info.online ? canWrite : false
+            },
+            commitVerifiedState: false,
+            updateSoftCache: false
+          };
+        }
+        if (appConfig.nodeEnv !== 'test' && ageMs < MAX_STALE_ASYNC_SERVE_MS) {
+          this.scheduleAsyncVolumeRefresh(database, record, effectiveRootPath);
+          return {
+            info: {
+              ...existingSoftCache.info,
+              ...base,
+              writable: existingSoftCache.info.online ? canWrite : false
+            },
+            commitVerifiedState: false,
+            updateSoftCache: false
+          };
+        }
+      }
+    }
+
     let rootStat: fs.BigIntStats;
     try {
       rootStat = fs.lstatSync(effectiveRootPath, { bigint: true });
@@ -871,7 +1505,27 @@ class VolumeRegistryService {
         record.last_verified_at !== null ||
         record.last_seen_online_at !== null ||
         (!isPrimary && enabledCount >= 2);
-      if ((code === 'ENOENT' || code === 'ENOTDIR') && hasIndexedOrKnownData) {
+      if (code && OFFLINE_MISSING_ERRNO_CODES.has(code)) {
+        if (hasIndexedOrKnownData) {
+          return {
+            info: {
+              ...base,
+              state: 'offline_preserved',
+              online: false,
+              writable: false,
+              blocked: false,
+              offlinePreserved: true,
+              uninitializedMissing: false,
+              identityState: 'missing_root',
+              identityFileStatus: 'absent',
+              anchorVersion: parsedMeta?.anchorVersion ?? null,
+              sanitizedReason: 'Storage volume is offline; cached metadata and derivatives remain readable.',
+              suggestedNextRootPath: null
+            },
+            clearLease: true,
+            commitVerifiedState: true
+          };
+        }
         return {
           info: {
             ...base,
@@ -879,31 +1533,38 @@ class VolumeRegistryService {
             online: false,
             writable: false,
             blocked: false,
-            offlinePreserved: true,
-            uninitializedMissing: false,
+            offlinePreserved: false,
+            uninitializedMissing: true,
             identityState: 'missing_root',
             identityFileStatus: 'absent',
             anchorVersion: parsedMeta?.anchorVersion ?? null,
-            sanitizedReason: 'Storage volume is offline; cached metadata and derivatives remain readable.',
+            sanitizedReason: formatSanitizedLibraryIdentityReason('missing_root'),
             suggestedNextRootPath: null
           },
           clearLease: true,
-          commitVerifiedState: true
+          commitVerifiedState: false
         };
       }
+
+      // R-03: Non-missing filesystem / I/O / permission errors (EIO, EACCES, EBUSY, EPERM, UNKNOWN, etc.)
+      // MUST NOT be misclassified as uninitializedMissing: surface blocked fault on /api/ready,
+      // prevent scanner discoveryTrusted=true skips, keep cached SSD browsing alive, and preserve
+      // any prior offline_preserved state so v2 reconnect self-heal survives transient reconnect locks.
+      const safeCode = typeof code === 'string' && /^[A-Z0-9_]+$/i.test(code) ? code.toUpperCase() : 'IO_ERROR';
       return {
         info: {
           ...base,
-          state: 'offline_preserved',
+          state: 'identity_mismatch_blocked',
           online: false,
           writable: false,
-          blocked: false,
+          blocked: true,
           offlinePreserved: false,
-          uninitializedMissing: true,
-          identityState: 'missing_root',
+          uninitializedMissing: false,
+          rootAccessFailed: true,
+          identityState: 'unverified',
           identityFileStatus: 'absent',
           anchorVersion: parsedMeta?.anchorVersion ?? null,
-          sanitizedReason: formatSanitizedLibraryIdentityReason('missing_root'),
+          sanitizedReason: `Storage volume root could not be accessed due to a filesystem or I/O error (${safeCode}); cached metadata and derivatives remain readable.`,
           suggestedNextRootPath: null
         },
         clearLease: true,
@@ -911,7 +1572,6 @@ class VolumeRegistryService {
       };
     }
 
-    const canWrite = record.is_writable === 1 && record.access_mode === 'read_write';
     const currentPhysical: PhysicalRootFingerprint = {
       rootDev: rootStat.dev,
       rootIno: rootStat.ino,
@@ -1169,7 +1829,8 @@ class VolumeRegistryService {
         canonicalRootKey: record.canonical_root_key,
         dbFingerprint,
         physical: currentPhysical,
-        info: leasePayload
+        info: leasePayload,
+        verifiedAtMs: Date.now()
       },
       commitVerifiedState: true,
       healedMetaUpdate

@@ -4388,18 +4388,137 @@ export const imageRepository = {
       .all(...volumeIds) as unknown as ImageRecord[];
   },
 
-  iterateActiveRelocationCheck(): IterableIterator<
+  /**
+   * Keyset-paginated active image loader scoped to specific volumes (PK order, zero temp B-tree,
+   * bounded V8 heap, safe across async awaits between batches).
+   */
+  listActiveForVolumesBatch(volumeIds: readonly number[], afterId: number, limit: number): ImageRecord[] {
+    if (volumeIds.length === 0 || limit <= 0) {
+      return [];
+    }
+    if (!tableHasColumn(database, 'folders', 'volume_id')) {
+      if (!volumeIds.includes(PRIMARY_VOLUME_ID)) {
+        return [];
+      }
+      return database
+        .prepare('SELECT * FROM images WHERE is_deleted = 0 AND id > ? ORDER BY id ASC LIMIT ?')
+        .all(afterId, limit) as unknown as ImageRecord[];
+    }
+    const placeholders = volumeIds.map(() => '?').join(', ');
+    return database
+      .prepare(
+        `SELECT images.*
+         FROM images
+         JOIN folders ON folders.id = images.folder_id
+         WHERE images.is_deleted = 0
+           AND images.id > ?
+           AND folders.volume_id IN (${placeholders})
+         ORDER BY images.id ASC
+         LIMIT ?`
+      )
+      .all(afterId, ...volumeIds, limit) as unknown as ImageRecord[];
+  },
+
+  /**
+   * Slim streaming iterator for library rebuild derivative reuse (excludes exif_json to keep V8 heap bounded).
+   */
+  iterateActiveForRebuildReuse(): IterableIterator<
+    Pick<
+      ImageRecord,
+      | 'id'
+      | 'filename'
+      | 'relative_path'
+      | 'file_size'
+      | 'mtime_ms'
+      | 'extension'
+      | 'media_type'
+      | 'asset_key'
+      | 'thumbnail_path'
+      | 'preview_path'
+      | 'first_seen_at'
+      | 'sort_timestamp'
+      | 'taken_at'
+      | 'taken_at_source'
+      | 'width'
+      | 'height'
+      | 'duration_ms'
+      | 'display_orientation'
+      | 'playback_strategy'
+      | 'is_animated'
+    >
+  > {
+    return database
+      .prepare(
+        `SELECT id, filename, relative_path, file_size, mtime_ms, extension, media_type,
+                asset_key, thumbnail_path, preview_path,
+                first_seen_at, sort_timestamp, taken_at, taken_at_source,
+                width, height, duration_ms, display_orientation, playback_strategy, is_animated
+         FROM images
+         WHERE is_deleted = 0
+         ORDER BY id ASC`
+      )
+      .iterate() as IterableIterator<
+      Pick<
+        ImageRecord,
+        | 'id'
+        | 'filename'
+        | 'relative_path'
+        | 'file_size'
+        | 'mtime_ms'
+        | 'extension'
+        | 'media_type'
+        | 'asset_key'
+        | 'thumbnail_path'
+        | 'preview_path'
+        | 'first_seen_at'
+        | 'sort_timestamp'
+        | 'taken_at'
+        | 'taken_at_source'
+        | 'width'
+        | 'height'
+        | 'duration_ms'
+        | 'display_orientation'
+        | 'playback_strategy'
+        | 'is_animated'
+      >
+    >;
+  },
+
+  iterateActiveRelocationCheck(volumeId?: number): IterableIterator<
     Pick<ImageRecord, 'relative_path' | 'file_size' | 'mtime_ms' | 'extension'>
   > {
+    if (volumeId !== undefined && tableHasColumn(database, 'folders', 'volume_id')) {
+      return database
+        .prepare(
+          `SELECT images.relative_path, images.file_size, images.mtime_ms, images.extension
+           FROM images
+           JOIN folders ON folders.id = images.folder_id
+           WHERE images.is_deleted = 0 AND folders.volume_id = ?
+           ORDER BY images.id ASC`
+        )
+        .iterate(volumeId) as IterableIterator<
+        Pick<ImageRecord, 'relative_path' | 'file_size' | 'mtime_ms' | 'extension'>
+      >;
+    }
     return database
       .prepare('SELECT relative_path, file_size, mtime_ms, extension FROM images WHERE is_deleted = 0 ORDER BY id ASC')
       .iterate() as IterableIterator<Pick<ImageRecord, 'relative_path' | 'file_size' | 'mtime_ms' | 'extension'>>;
   },
 
-  refreshAbsolutePathsForGalleryRoot(galleryRoot: string): number {
-    const rows = database
-      .prepare('SELECT id, relative_path, absolute_path FROM images WHERE is_deleted = 0 ORDER BY id ASC')
-      .all() as Array<Pick<ImageRecord, 'id' | 'relative_path' | 'absolute_path'>>;
+  refreshAbsolutePathsForGalleryRoot(galleryRoot: string, volumeId?: number): number {
+    const scopeByVolume = volumeId !== undefined && tableHasColumn(database, 'folders', 'volume_id');
+    const selectStmt = scopeByVolume
+      ? database.prepare(
+          `SELECT images.id, images.relative_path, images.absolute_path
+           FROM images
+           JOIN folders ON folders.id = images.folder_id
+           WHERE images.is_deleted = 0 AND folders.volume_id = ?
+           ORDER BY images.id ASC`
+        )
+      : database.prepare('SELECT id, relative_path, absolute_path FROM images WHERE is_deleted = 0 ORDER BY id ASC');
+    const rows = (scopeByVolume ? selectStmt.iterate(volumeId) : selectStmt.iterate()) as IterableIterator<
+      Pick<ImageRecord, 'id' | 'relative_path' | 'absolute_path'>
+    >;
     const update = database.prepare('UPDATE images SET absolute_path = ?, updated_at = ? WHERE id = ?');
     const updatedAt = nowIso();
     let refreshed = 0;

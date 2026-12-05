@@ -1118,18 +1118,32 @@ class LibraryIdentityService {
     };
 
     // 1. Read-only filesystem verification (zero mkdirSync, zero writes to GALLERY_ROOT).
+    const isOfflineMissingErrno = (errno: string | undefined): boolean =>
+      errno === 'ENOENT' || errno === 'ENOTDIR' || errno === 'ENODEV' || errno === 'ENXIO';
+
     let rootStats: fs.BigIntStats;
     try {
       rootStats = fs.lstatSync(resolvedRoot, { bigint: true });
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code;
+      if (isOfflineMissingErrno(code)) {
+        return {
+          ...baseResult,
+          state: 'missing_root',
+          blocking: true,
+          reasonCode: 'LIBRARY_ROOT_MISSING',
+          sanitizedReason: formatSanitizedLibraryIdentityReason('missing_root'),
+          detail: `Library root is missing or offline${code ? ` (${code})` : ''}.`
+        };
+      }
+      const safeCode = typeof code === 'string' && /^[A-Z0-9_]+$/i.test(code) ? code.toUpperCase() : 'IO_ERROR';
       return {
         ...baseResult,
-        state: 'missing_root',
+        state: 'unverified',
         blocking: true,
-        reasonCode: 'LIBRARY_ROOT_MISSING',
-        sanitizedReason: formatSanitizedLibraryIdentityReason('missing_root'),
-        detail: `Library root is missing or inaccessible${code ? ` (${code})` : ''}.`
+        reasonCode: 'LIBRARY_IDENTITY_UNVERIFIED',
+        sanitizedReason: `Configured library storage could not be accessed due to a filesystem or I/O error (${safeCode}).`,
+        detail: `Library root could not be inspected due to I/O or permission error (${safeCode}).`
       };
     }
 
@@ -1155,13 +1169,24 @@ class LibraryIdentityService {
       rootEntries = fs.readdirSync(resolvedRoot, { withFileTypes: true });
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code;
+      if (isOfflineMissingErrno(code)) {
+        return {
+          ...baseResult,
+          state: 'missing_root',
+          blocking: true,
+          reasonCode: 'LIBRARY_ROOT_MISSING',
+          sanitizedReason: formatSanitizedLibraryIdentityReason('missing_root'),
+          detail: `Library root became unavailable during read${code ? ` (${code})` : ''}.`
+        };
+      }
+      const safeCode = typeof code === 'string' && /^[A-Z0-9_]+$/i.test(code) ? code.toUpperCase() : 'IO_ERROR';
       return {
         ...baseResult,
-        state: 'missing_root',
+        state: 'unverified',
         blocking: true,
-        reasonCode: 'LIBRARY_ROOT_MISSING',
-        sanitizedReason: formatSanitizedLibraryIdentityReason('missing_root'),
-        detail: `Library root could not be read${code ? ` (${code})` : ''}.`
+        reasonCode: 'LIBRARY_IDENTITY_UNVERIFIED',
+        sanitizedReason: `Configured library storage could not be read due to a filesystem or I/O error (${safeCode}).`,
+        detail: `Library root could not be read due to I/O or permission error (${safeCode}).`
       };
     }
 

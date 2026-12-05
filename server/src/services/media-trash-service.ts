@@ -235,10 +235,26 @@ export class MediaTrashService {
       );
   }
 
+  private async ensureVolumeRecoveryForImage(mediaId: number): Promise<void> {
+    if (this.db !== databaseManager.getOpenConnectionOrNull()) {
+      return;
+    }
+    const image = this.db
+      .prepare('SELECT folder_id FROM images WHERE id=?')
+      .get(mediaId) as { folder_id: number } | undefined;
+    if (!image) {
+      return;
+    }
+    const volumeId = volumeResolver.getVolumeIdForFolder(image.folder_id, this.db);
+    const { permanentDeletionService } = await import('./permanent-deletion-service.js');
+    await permanentDeletionService.ensureDeferredRecoveryForVolumeWhileLocked(volumeId);
+  }
+
   async trash(postId: number, mediaId: number, confirmLastMedia = false) {
     return maintenanceOperationLock.runExclusive(() =>
-      runWithAdmissionBarrier(this.db, async () =>
-        this.transaction(() => {
+      runWithAdmissionBarrier(this.db, async () => {
+        await this.ensureVolumeRecoveryForImage(mediaId);
+        return this.transaction(() => {
           this.assertWorkAvailable(postId);
           const entry = this.db
             .prepare('SELECT * FROM media_trash_entries WHERE image_id=?')
@@ -337,15 +353,16 @@ export class MediaTrashService {
           );
           recordMediaAdjustment(this.db, adjustment, `media-trash:${mediaId}`);
           return this.result(postId, mediaId);
-        }),
-      ),
+        });
+      }),
     );
   }
 
   async restore(postId: number, mediaId: number) {
     return maintenanceOperationLock.runExclusive(() =>
-      runWithAdmissionBarrier(this.db, async () =>
-        this.transaction(() => {
+      runWithAdmissionBarrier(this.db, async () => {
+        await this.ensureVolumeRecoveryForImage(mediaId);
+        return this.transaction(() => {
           this.assertWorkAvailable(postId);
           const entry = this.db
             .prepare(
@@ -431,8 +448,8 @@ export class MediaTrashService {
             `media-restore:${mediaId}`,
           );
           return this.result(postId, mediaId);
-        }),
-      ),
+        });
+      }),
     );
   }
 
@@ -448,13 +465,23 @@ export class MediaTrashService {
       ORDER BY m.trashed_at DESC,m.image_id DESC`,
       )
       .all() as Array<Record<string, unknown>>;
+    const volumeById =
+      rows.length > 0
+        ? volumeResolver.getVolumeRuntimeMap(this.db, { requireVerifiedIdentity: false })
+        : new Map();
+    const folderVolumeIds = new Map<number, number>();
     return {
       items: rows.map((row) => {
         const { folderId, ...rest } = row;
-        const volumeInfo =
-          typeof folderId === 'number'
-            ? volumeResolver.getVolumeForFolder(folderId, this.db, { requireVerifiedIdentity: false })
-            : undefined;
+        let volumeInfo;
+        if (typeof folderId === 'number' && volumeById.size > 0) {
+          let volId = folderVolumeIds.get(folderId);
+          if (volId === undefined) {
+            volId = volumeResolver.getVolumeIdForFolder(folderId, this.db);
+            folderVolumeIds.set(folderId, volId);
+          }
+          volumeInfo = volumeById.get(volId);
+        }
         return {
           ...rest,
           thumbnailUrl: `/api/trash/media/${row.mediaId}/thumbnail`,

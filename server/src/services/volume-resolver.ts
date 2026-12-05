@@ -305,12 +305,13 @@ export function assertVolumeWritableForCommitSync(
     }
   }
 
-  const snapshot = volumeRegistryService.probeSnapshot(database, {
+  const info = volumeRegistryService.probeVolumeById(database, volumeId, {
     fullIdentityPreflight: false,
     requireVerifiedIdentity: true,
-    readOnlyProbe: true
+    readOnlyProbe: true,
+    includeBackupProbe: false,
+    includeIndexedCounts: false
   });
-  const info = snapshot.volumes.find((entry) => entry.volume.id === volumeId);
   if (info) {
     assertVolumeWritable(info);
   }
@@ -353,21 +354,50 @@ export class VolumeResolver {
   getVolumeRuntimeById(
     volumeId: number,
     database?: DatabaseSync,
-    options: { requireVerifiedIdentity?: boolean } = {}
+    options: { requireVerifiedIdentity?: boolean; maxLeaseAgeMs?: number } = {}
   ): VolumeRuntimeInfo | undefined {
+    const db = this.getDatabase(database);
+    return volumeRegistryService.probeVolumeById(db, volumeId, {
+      fullIdentityPreflight: false,
+      requireVerifiedIdentity: options.requireVerifiedIdentity ?? true,
+      readOnlyProbe: true,
+      includeBackupProbe: false,
+      includeIndexedCounts: false,
+      maxLeaseAgeMs: options.maxLeaseAgeMs
+    });
+  }
+
+  /**
+   * Resolves all registered volumes once per request into a Map<volumeId, VolumeRuntimeInfo>
+   * so list endpoints (trash, collections, memberships) never trigger N+1 volume probes (R-06).
+   */
+  getVolumeRuntimeMap(
+    database?: DatabaseSync,
+    options: { requireVerifiedIdentity?: boolean; maxLeaseAgeMs?: number } = {}
+  ): Map<number, VolumeRuntimeInfo> {
     const db = this.getDatabase(database);
     const snapshot = volumeRegistryService.probeSnapshot(db, {
       fullIdentityPreflight: false,
-      requireVerifiedIdentity: options.requireVerifiedIdentity ?? true,
-      readOnlyProbe: true
+      requireVerifiedIdentity: options.requireVerifiedIdentity ?? false,
+      readOnlyProbe: true,
+      includeBackupProbe: false,
+      includeIndexedCounts: false,
+      maxLeaseAgeMs: options.maxLeaseAgeMs
     });
-    return snapshot.volumes.find((entry) => entry.volume.id === volumeId);
+    const map = new Map<number, VolumeRuntimeInfo>();
+    if (!snapshot.hydrated) {
+      return map;
+    }
+    for (const entry of snapshot.volumes) {
+      map.set(entry.volume.id, entry);
+    }
+    return map;
   }
 
   getVolumeForFolder(
     folderId: number,
     database?: DatabaseSync,
-    options: { requireVerifiedIdentity?: boolean } = {}
+    options: { requireVerifiedIdentity?: boolean; maxLeaseAgeMs?: number } = {}
   ): VolumeRuntimeInfo | undefined {
     const db = this.getDatabase(database);
     const volumeId = this.getVolumeIdForFolder(folderId, db);
@@ -388,7 +418,9 @@ export class VolumeResolver {
     const snapshot = volumeRegistryService.probeSnapshot(db, {
       fullIdentityPreflight: false,
       requireVerifiedIdentity: options.requireVerifiedIdentity ?? true,
-      readOnlyProbe: true
+      readOnlyProbe: true,
+      includeBackupProbe: false,
+      includeIndexedCounts: false
     });
     if (!snapshot.hydrated) {
       return [PRIMARY_VOLUME_ID];
@@ -401,7 +433,9 @@ export class VolumeResolver {
     const snapshot = volumeRegistryService.probeSnapshot(db, {
       fullIdentityPreflight: false,
       requireVerifiedIdentity: true,
-      readOnlyProbe: true
+      readOnlyProbe: true,
+      includeBackupProbe: false,
+      includeIndexedCounts: false
     });
     if (!snapshot.hydrated) {
       return new Set<number>();
@@ -443,6 +477,40 @@ export class VolumeResolver {
     return driver.resolveOriginal(info.volume, info.state, image.relative_path);
   }
 
+  assertOnlineLocalPathWithInfo(info: VolumeRuntimeInfo, relativePath: string): {
+    absolutePath: string;
+    volumeRoot: string;
+    info: VolumeRuntimeInfo;
+  } {
+    const preCheckRoot =
+      info.volume.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER ? appConfig.galleryRoot : info.volume.root_path;
+    safeJoin(preCheckRoot, relativePath);
+
+    if (!info.online) {
+      throw buildVolumeAvailabilityError(info);
+    }
+    const driver = this.drivers.get(info.volume.driver_kind);
+    if (!driver || driver.kind !== 'local') {
+      throw new VolumeAvailabilityError({
+        status: 503,
+        code: 'VOLUME_UNSUPPORTED_DRIVER',
+        message: `Storage volume driver "${info.volume.driver_kind}" does not support local filesystem paths.`,
+        volumeId: info.volume.id,
+        volumeName: info.volume.display_name,
+        volumeStatus: info.state
+      });
+    }
+    const location = driver.resolveOriginal(info.volume, info.state, relativePath);
+    if (!location.localAbsolutePath) {
+      throw buildVolumeAvailabilityError(info);
+    }
+    return {
+      absolutePath: location.localAbsolutePath,
+      volumeRoot: preCheckRoot,
+      info
+    };
+  }
+
   assertOnlineLocalPath(volumeId: number, relativePath: string, database?: DatabaseSync): {
     absolutePath: string;
     volumeRoot: string;
@@ -469,31 +537,7 @@ export class VolumeResolver {
         volumeStatus: 'offline_preserved'
       });
     }
-    if (!info.online) {
-      throw buildVolumeAvailabilityError(info);
-    }
-    const driver = this.drivers.get(info.volume.driver_kind);
-    if (!driver || driver.kind !== 'local') {
-      throw new VolumeAvailabilityError({
-        status: 503,
-        code: 'VOLUME_UNSUPPORTED_DRIVER',
-        message: `Storage volume driver "${info.volume.driver_kind}" does not support local filesystem paths.`,
-        volumeId: info.volume.id,
-        volumeName: info.volume.display_name,
-        volumeStatus: info.state
-      });
-    }
-    const location = driver.resolveOriginal(info.volume, info.state, relativePath);
-    if (!location.localAbsolutePath) {
-      throw buildVolumeAvailabilityError(info);
-    }
-    const volumeRoot =
-      info.volume.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER ? appConfig.galleryRoot : info.volume.root_path;
-    return {
-      absolutePath: location.localAbsolutePath,
-      volumeRoot,
-      info
-    };
+    return this.assertOnlineLocalPathWithInfo(info, relativePath);
   }
 
   assertOnlineLocalPathForImage(

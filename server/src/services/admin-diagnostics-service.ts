@@ -252,18 +252,24 @@ export function toDiagnosticStorageVolumes(snapshot: VolumeRegistrySnapshot | nu
 }
 
 export function evaluateSystemHealthSnapshot(): SystemHealthEvaluation {
-  const storageState = storageService.getState({ forceRefresh: true });
+  // R-06: Avoid redundant 3x-4x BACKUP_ROOT + multi-volume probes per /api/health or /api/ready request.
+  // Refresh storage core state without probing BACKUP_ROOT here; the single authoritative probeSnapshot
+  // below (or the legacy fallback branch) evaluates BACKUP_ROOT once.
+  const storageState = storageService.getState({ forceRefresh: true, includeBackupProbe: false });
   const persistenceMode = resolvePersistenceMode(storageState);
   const usingInMemoryDatabase = storageState.usingInMemoryDatabase;
   const authState = authService.getAuthState();
   const databaseWritable = persistenceMode === 'persistent' && !usingInMemoryDatabase;
   const draining = shutdownCoordinator.isDraining();
-  const backupProbe = probeBackupStorageReadOnly(appConfig.backupRoot);
 
   // Preserve exact legacy evaluation whenever a test mocks storageService.getState() without multi-volume metadata.
   const isLegacyMockedState = storageState.mode !== 'multi_volume';
 
   if (isLegacyMockedState || persistenceMode === 'blocked' || storageState.coreAvailable === false) {
+    const backupProbe =
+      storageState.backupAvailable !== undefined
+        ? { available: storageState.backupAvailable, sanitizedReason: null }
+        : probeBackupStorageReadOnly(appConfig.backupRoot);
     const baseLibraryAvailable = storageState.libraryAvailable && storageState.coreAvailable !== false;
     let libraryIdentityState: LibraryIdentityState;
     if (!baseLibraryAvailable) {
@@ -339,9 +345,14 @@ export function evaluateSystemHealthSnapshot(): SystemHealthEvaluation {
   }
 
   const volumeSnapshot = database
-    ? volumeRegistryService.probeSnapshot(database, { fullIdentityPreflight: true, readOnlyProbe: true })
+    ? volumeRegistryService.probeSnapshot(database, {
+        fullIdentityPreflight: true,
+        readOnlyProbe: true,
+        includeBackupProbe: true
+      })
     : null;
   if (!volumeSnapshot || !volumeSnapshot.hydrated) {
+    const backupProbe = volumeSnapshot?.backupStorage ?? probeBackupStorageReadOnly(appConfig.backupRoot);
     const baseLibraryAvailable = storageState.libraryAvailable;
     const libraryIdentityState: LibraryIdentityState = !baseLibraryAvailable
       ? (storageState.galleryRootStatus === 'ok' ? 'unverified' : (storageState.galleryRootStatus ?? 'missing_root'))

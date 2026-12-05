@@ -1,4 +1,4 @@
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 
 interface ForeignKeyRecord {
   table: string;
@@ -7,21 +7,75 @@ interface ForeignKeyRecord {
   on_delete: string;
 }
 
+interface SchemaCompatCacheEntry {
+  schemaVersion: number;
+  tables: Map<string, boolean>;
+  columns: Map<string, boolean>;
+}
+
+const schemaVersionStmtCache = new WeakMap<DatabaseSync, StatementSync>();
+const schemaCompatCache = new WeakMap<DatabaseSync, SchemaCompatCacheEntry>();
+
+function readSchemaCompatCacheEntry(database: DatabaseSync): SchemaCompatCacheEntry | null {
+  try {
+    let stmt = schemaVersionStmtCache.get(database);
+    if (!stmt) {
+      stmt = database.prepare('SELECT schema_version FROM pragma_schema_version');
+      schemaVersionStmtCache.set(database, stmt);
+    }
+    const row = stmt.get() as { schema_version: number } | undefined;
+    const schemaVersion = Number(row?.schema_version ?? -1);
+    if (!Number.isFinite(schemaVersion) || schemaVersion < 0) {
+      return null;
+    }
+    let entry = schemaCompatCache.get(database);
+    if (!entry || entry.schemaVersion !== schemaVersion) {
+      entry = {
+        schemaVersion,
+        tables: new Map<string, boolean>(),
+        columns: new Map<string, boolean>()
+      };
+      schemaCompatCache.set(database, entry);
+    }
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
 export function tableExists(database: DatabaseSync, name: string): boolean {
+  const cacheEntry = readSchemaCompatCacheEntry(database);
+  const cached = cacheEntry?.tables.get(name);
+  if (cached !== undefined) {
+    return cached;
+  }
+
   const row = database
     .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`)
     .get(name) as { name: string } | undefined;
 
-  return row?.name === name;
+  const exists = row?.name === name;
+  cacheEntry?.tables.set(name, exists);
+  return exists;
 }
 
 export function tableHasColumn(database: DatabaseSync, tableName: string, columnName: string): boolean {
+  const cacheEntry = readSchemaCompatCacheEntry(database);
+  const colKey = `${tableName}.${columnName}`;
+  const cached = cacheEntry?.columns.get(colKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+
   if (!tableExists(database, tableName)) {
+    cacheEntry?.columns.set(colKey, false);
     return false;
   }
 
   const columns = database.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>;
-  return columns.some((column) => column.name === columnName);
+  const hasColumn = columns.some((column) => column.name === columnName);
+  cacheEntry?.columns.set(colKey, hasColumn);
+  return hasColumn;
 }
 
 function tableHasForeignKey(database: DatabaseSync, tableName: string, options: {

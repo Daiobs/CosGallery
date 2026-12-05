@@ -1612,7 +1612,9 @@ class LibraryRelocationService {
     let checked = 0;
     let missing = 0;
 
-    for (const row of imageRepository.iterateActiveRelocationCheck()) {
+    // R-01: Strictly scope startup root relocation checks to PRIMARY_VOLUME_ID so secondary
+    // storage volumes never cause false relocation failures against GALLERY_ROOT.
+    for (const row of imageRepository.iterateActiveRelocationCheck(PRIMARY_VOLUME_ID)) {
       checked += 1;
       const validation = validateSourceFile(row);
 
@@ -1634,7 +1636,7 @@ class LibraryRelocationService {
       status: 'validated',
       checked,
       missing,
-      refreshed: imageRepository.refreshAbsolutePathsForGalleryRoot(appConfig.galleryRoot)
+      refreshed: imageRepository.refreshAbsolutePathsForGalleryRoot(appConfig.galleryRoot, PRIMARY_VOLUME_ID)
     };
   }
 

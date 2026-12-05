@@ -882,6 +882,24 @@ export function validateStorageTopologyV2(
       ? path.dirname(snapshot.dbPath)
       : null);
 
+  const primaryVolume = snapshot.volumes.find((vol) => vol.volumeId === 1);
+  const normalizeOptionalAbsoluteKey = (raw: string | null | undefined): string | null => {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed || !path.isAbsolute(trimmed)) return null;
+    return foldPathForCompare(path.normalize(path.resolve(trimmed)));
+  };
+  const primaryWaitingKey = normalizeOptionalAbsoluteKey(primaryVolume?.waitingRootPath);
+  const primaryProcessingKey = normalizeOptionalAbsoluteKey(primaryVolume?.processingRootPath);
+  const globalWaitingKey = normalizeOptionalAbsoluteKey(snapshot.globalWaitingRoot);
+  const globalProcessingKey = normalizeOptionalAbsoluteKey(snapshot.globalProcessingRoot);
+  // If the primary volume explicitly sets waitingRootPath / processingRootPath equal to the
+  // mirrored legacy global setting, avoid emitting a duplicate unowned entry that collides with itself.
+  const effectiveGlobalWaitingRoot =
+    primaryWaitingKey !== null && primaryWaitingKey === globalWaitingKey ? null : snapshot.globalWaitingRoot;
+  const effectiveGlobalProcessingRoot =
+    primaryProcessingKey !== null && primaryProcessingKey === globalProcessingKey ? null : snapshot.globalProcessingRoot;
+
   const rawEntries: Array<{ role: StorageTopologyRole; rawPath: string; volumeId?: number }> = collectRawEntries({
     dataRoot: snapshot.dataRoot,
     dbDir: effectiveDbDir,
@@ -891,8 +909,8 @@ export function validateStorageTopologyV2(
     quarantineDir: snapshot.quarantineDir,
     backupRoot: snapshot.backupRoot,
     inboxRoot: snapshot.globalInboxRoot,
-    processingRoot: snapshot.globalProcessingRoot,
-    waitingRoot: snapshot.globalWaitingRoot,
+    processingRoot: effectiveGlobalProcessingRoot,
+    waitingRoot: effectiveGlobalWaitingRoot,
     scanErrorReportDir: snapshot.scanErrorReportDir,
     catalogDir: snapshot.catalogDir,
     retainedOriginalsDir: snapshot.retainedOriginalsDir

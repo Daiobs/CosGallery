@@ -869,6 +869,8 @@ export class LocalFolderAdmissionService {
           if(!sourceExists)throw Error('No recorded move intent; cannot adopt target');
           await maintenanceOperationLock.runExclusive(async()=>{
             assertVolumeWritableForCommitSync(this.db,volumeCtx.volumeId,{expectedLiveRoot:volumeCtx.liveGalleryRoot});
+            const {permanentDeletionService}=await import('./permanent-deletion-service.js');
+            await permanentDeletionService.ensureDeferredRecoveryForVolumeWhileLocked(volumeCtx.volumeId);
             await fs.mkdir(path.dirname(target),{recursive:true});await regularDirectory(path.dirname(target));
           });
           if((await fs.stat(source,{bigint:true})).dev!==(await fs.stat(path.dirname(target),{bigint:true})).dev)throw Error('Cross-volume admission is not supported in V1');
