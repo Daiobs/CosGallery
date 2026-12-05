@@ -570,6 +570,13 @@ function validateEntryPair(
     return;
   }
 
+  // Global inboxRoot and historical downloadTaskRoots belong to the same inbox family (W6-GATE-01);
+  // they remain strictly isolated from galleryRoot, waitingRoot, processingRoot, backupRoot, and
+  // core system directories, but must never conflict with each other.
+  if (left.role === 'inboxRoot' && right.role === 'inboxRoot') {
+    return;
+  }
+
   const volumeIds = collectVolumeIds(left, right);
   const withVolumes = volumeIds ? { volumeIds } : {};
 
@@ -892,10 +899,29 @@ export function validateStorageTopologyV2(
   });
 
   if (Array.isArray(snapshot.downloadTaskRoots)) {
-    for (const targetRoot of snapshot.downloadTaskRoots) {
-      if (typeof targetRoot === 'string' && targetRoot.trim().length > 0) {
-        rawEntries.push({ role: 'inboxRoot', rawPath: targetRoot.trim() });
+    const seenInboxKeys = new Set<string>();
+    if (typeof snapshot.globalInboxRoot === 'string' && snapshot.globalInboxRoot.trim().length > 0) {
+      const trimmedGlobal = snapshot.globalInboxRoot.trim();
+      if (path.isAbsolute(trimmedGlobal)) {
+        seenInboxKeys.add(foldPathForCompare(path.normalize(path.resolve(trimmedGlobal))));
       }
+    }
+    for (const targetRoot of snapshot.downloadTaskRoots) {
+      if (typeof targetRoot !== 'string') {
+        continue;
+      }
+      const trimmed = targetRoot.trim();
+      if (trimmed.length === 0) {
+        continue;
+      }
+      if (path.isAbsolute(trimmed)) {
+        const key = foldPathForCompare(path.normalize(path.resolve(trimmed)));
+        if (seenInboxKeys.has(key)) {
+          continue;
+        }
+        seenInboxKeys.add(key);
+      }
+      rawEntries.push({ role: 'inboxRoot', rawPath: trimmed });
     }
   }
 
