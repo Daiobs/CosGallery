@@ -793,6 +793,8 @@ export class WorkRemovalService {
     const opVolumeId = this.resolveOperationVolumeId(operationId);
     this.checkOnline(opVolumeId);
     return this.locked(async () => {
+      // Re-verify volume availability/writability inside lock to avoid TOCTOU.
+      this.checkOnline(this.resolveOperationVolumeId(operationId));
       const operation = this.status(operationId);
       if (operation.state === 'completed') return operation;
       if (
@@ -836,6 +838,10 @@ export class WorkRemovalService {
         fail('作品、文件或引用已变化，请重新预览。');
       const volumeId = current.volumeId;
       const volumeRoot = current.volumeRoot;
+      // HIGH-2a: Run any deferred 2PC deletion recovery on a hot-replugged volume before mutating.
+      if (typeof this.files.ensureDeferredRecoveryForVolumeWhileLocked === 'function') {
+        await this.files.ensureDeferredRecoveryForVolumeWhileLocked(volumeId);
+      }
       const commit = () => this.commit(plan, previewToken, volumeId, volumeRoot);
       if (plan.mode === 'permanent') {
         db.prepare(

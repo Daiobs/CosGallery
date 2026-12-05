@@ -11,6 +11,7 @@ interface CachedGalleryStatisticsEntry {
 }
 
 let cachedEntry: CachedGalleryStatisticsEntry | null = null;
+let invalidationVersion = 0;
 
 /**
  * Short-lived summary cache for canonical galleryStatistics.
@@ -60,6 +61,11 @@ export function getCachedGalleryStatistics(
   return { ...value };
 }
 
+export function getGalleryStatisticsInvalidationVersion(): number {
+  return invalidationVersion;
+}
+
 export function invalidateGalleryStatisticsCache(): void {
+  invalidationVersion += 1;
   cachedEntry = null;
 }

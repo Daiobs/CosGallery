@@ -5,6 +5,7 @@ import type { DatabaseSync } from 'node:sqlite';
 
 import { appConfig } from '../config/env.js';
 import { databaseManager } from '../db/database.js';
+import { chunkArray, SQLITE_IN_CHUNK_SIZE } from '../db/sql-chunk-utils.js';
 import { tableExists, tableHasColumn } from '../db/schema-compat.js';
 import {
   normalizeCreatorFolderOccupationKey,
@@ -202,12 +203,13 @@ function findDirectTopLevelEntry(
   return { exactMatch, caseMismatchEntry };
 }
 
-function refreshVolumeAnchorMeta(
+function computeRefreshedVolumeAnchorMeta(
   database: DatabaseSync,
   volume: StorageVolumeRecord,
   volumeRoot: string,
-  volumeOnline: boolean
-): void {
+  volumeOnline: boolean,
+  adjustment: { excludeTopKey?: string; includeTopName?: string } = {}
+): StorageVolumeIdentityMeta {
   const meta = parseIdentityMeta(volume.identity_meta_json);
   const topFolderRows = database
     .prepare(
@@ -223,17 +225,31 @@ function refreshVolumeAnchorMeta(
     )
     .all(volume.id) as Array<{ top_folder: string }>;
 
-  if (topFolderRows.length === 0) {
+  const effectiveTopNames: string[] = [];
+  const seenKeys = new Set<string>();
+  for (const row of topFolderRows) {
+    const top = normalizePath(row.top_folder).split('/')[0];
+    if (!top) continue;
+    const key = normalizeCreatorFolderOccupationKey(top);
+    if (adjustment.excludeTopKey && key === adjustment.excludeTopKey) continue;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    effectiveTopNames.push(top);
+  }
+  if (adjustment.includeTopName) {
+    const incKey = normalizeCreatorFolderOccupationKey(adjustment.includeTopName);
+    if (!seenKeys.has(incKey)) {
+      seenKeys.add(incKey);
+      effectiveTopNames.push(adjustment.includeTopName);
+      effectiveTopNames.sort((a, b) => a.localeCompare(b));
+    }
+  }
+
+  if (effectiveTopNames.length === 0) {
     meta.anchorFolders = [];
   } else if (volumeOnline) {
     const anchors: LibraryIdentityAnchor[] = [];
-    const seenTopKeys = new Set<string>();
-    for (const row of topFolderRows) {
-      const top = normalizePath(row.top_folder).split('/')[0];
-      if (!top) continue;
-      const topKey = normalizeCreatorFolderOccupationKey(top);
-      if (seenTopKeys.has(topKey)) continue;
-      seenTopKeys.add(topKey);
+    for (const top of effectiveTopNames) {
       try {
         const st = fs.lstatSync(safeJoin(volumeRoot, top), { bigint: true });
         if (!st.isDirectory() || st.isSymbolicLink()) continue;
@@ -249,21 +265,240 @@ function refreshVolumeAnchorMeta(
     }
     meta.anchorFolders = anchors;
   } else {
-    // Source volume is offline: inspect all remaining top-level normal folders without LIMIT truncation
-    // so anchors beyond alphabetical position 16 are never dropped erroneously.
-    const remainingTopKeys = new Set(
-      topFolderRows
-        .map((row) => normalizeCreatorFolderOccupationKey(normalizePath(row.top_folder).split('/')[0] ?? ''))
-        .filter(Boolean)
-    );
     meta.anchorFolders = (meta.anchorFolders ?? []).filter((anchor) =>
-      remainingTopKeys.has(normalizeCreatorFolderOccupationKey(normalizePath(anchor.folderPath).split('/')[0] ?? ''))
+      seenKeys.has(normalizeCreatorFolderOccupationKey(normalizePath(anchor.folderPath).split('/')[0] ?? ''))
     );
   }
 
-  database
-    .prepare('UPDATE storage_volumes SET identity_meta_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-    .run(JSON.stringify(meta), volume.id);
+  return meta;
+}
+
+/**
+ * Index-guided stratified media sampling across affected creator folders (Track 1 #1).
+ * Hits idx_images_folder_visible_sort directly with ZERO ROW_NUMBER() window sort or temp B-tree.
+ */
+function sampleActiveImagesForFolders(
+  database: DatabaseSync,
+  affectedFolderIds: readonly number[],
+  maxSamples = 20
+): Array<{ relative_path: string; file_size: number; mtime_ms: number }> {
+  if (affectedFolderIds.length === 0 || maxSamples <= 0) {
+    return [];
+  }
+  const stmt = database.prepare(
+    `SELECT relative_path, file_size, mtime_ms
+     FROM images
+     WHERE folder_id = ? AND is_deleted = 0 AND is_trashed = 0
+     ORDER BY sort_timestamp DESC, id DESC
+     LIMIT ?`
+  );
+  const results: Array<{ relative_path: string; file_size: number; mtime_ms: number }> = [];
+  const folderCount = affectedFolderIds.length;
+
+  if (folderCount <= maxSamples) {
+    const basePerFolder = Math.max(1, Math.floor(maxSamples / folderCount));
+    let remainder = Math.max(0, maxSamples - basePerFolder * folderCount);
+    for (const folderId of affectedFolderIds) {
+      if (results.length >= maxSamples) break;
+      const take = basePerFolder + (remainder > 0 ? 1 : 0);
+      if (remainder > 0) remainder -= 1;
+      const rows = stmt.all(folderId, take) as Array<{
+        relative_path: string;
+        file_size: number;
+        mtime_ms: number;
+      }>;
+      for (const row of rows) {
+        results.push(row);
+        if (results.length >= maxSamples) break;
+      }
+    }
+    // Backfill remaining sample budget from folders that have additional images
+    if (results.length < maxSamples) {
+      const seenPaths = new Set(results.map((r) => r.relative_path));
+      for (const folderId of affectedFolderIds) {
+        if (results.length >= maxSamples) break;
+        const rows = stmt.all(folderId, maxSamples) as Array<{
+          relative_path: string;
+          file_size: number;
+          mtime_ms: number;
+        }>;
+        for (const row of rows) {
+          if (seenPaths.has(row.relative_path)) continue;
+          seenPaths.add(row.relative_path);
+          results.push(row);
+          if (results.length >= maxSamples) break;
+        }
+      }
+    }
+    return results;
+  }
+
+  const stride = Math.max(1, Math.floor(folderCount / maxSamples));
+  for (let i = 0; i < folderCount && results.length < maxSamples; i += stride) {
+    const folderId = affectedFolderIds[i]!;
+    const rows = stmt.all(folderId, 1) as Array<{
+      relative_path: string;
+      file_size: number;
+      mtime_ms: number;
+    }>;
+    if (rows[0]) {
+      results.push(rows[0]);
+    }
+  }
+  return results;
+}
+
+function countCreatorActiveTrashAndOps(
+  database: DatabaseSync,
+  affectedFolderIds: readonly number[],
+  localWorkIds: readonly number[],
+  canonicalCreatorId: number | null
+): {
+  activeMediaTrashCount: number;
+  activeWorkTrashCount: number;
+  activeOpsCount: number;
+} {
+  let activeMediaTrashCount = 0;
+  if (tableExists(database, 'media_trash_entries') && affectedFolderIds.length > 0) {
+    for (const chunk of chunkArray(affectedFolderIds, SQLITE_IN_CHUNK_SIZE)) {
+      const placeholders = chunk.map(() => '?').join(',');
+      activeMediaTrashCount += Number(
+        (
+          database
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM media_trash_entries mte
+               JOIN images i ON i.id = mte.image_id
+               WHERE mte.active = 1 AND i.folder_id IN (${placeholders})`
+            )
+            .get(...chunk) as { cnt: number } | undefined
+        )?.cnt ?? 0
+      );
+    }
+  }
+
+  let activeWorkTrashCount = 0;
+  if (tableExists(database, 'work_removals')) {
+    const trashedWorkIds = new Set<number>();
+    if (localWorkIds.length > 0) {
+      for (const chunk of chunkArray(localWorkIds, SQLITE_IN_CHUNK_SIZE)) {
+        const placeholders = chunk.map(() => '?').join(',');
+        const rows = database
+          .prepare(
+            `SELECT DISTINCT wr.work_id FROM work_removals wr
+             JOIN archive_catalog_local_works lw ON lw.work_id = wr.work_id
+             WHERE wr.state = 'trashed' AND lw.id IN (${placeholders})`
+          )
+          .all(...chunk) as Array<{ work_id: number }>;
+        for (const r of rows) trashedWorkIds.add(r.work_id);
+      }
+    }
+    const byCreator =
+      canonicalCreatorId !== null && tableExists(database, 'archive_catalog_works')
+        ? Number(
+            (
+              database
+                .prepare(
+                  `SELECT COUNT(DISTINCT wr.work_id) AS cnt FROM work_removals wr
+                   JOIN archive_catalog_works w ON w.id = wr.work_id
+                   WHERE wr.state = 'trashed' AND w.creator_id = ?`
+                )
+                .get(canonicalCreatorId) as { cnt: number } | undefined
+            )?.cnt ?? 0
+          )
+        : 0;
+    activeWorkTrashCount = Math.max(trashedWorkIds.size, byCreator);
+  }
+
+  let activeOpsCount = 0;
+  if (tableExists(database, 'removal_operations')) {
+    if (affectedFolderIds.length > 0) {
+      for (const chunk of chunkArray(affectedFolderIds, SQLITE_IN_CHUNK_SIZE)) {
+        const placeholders = chunk.map(() => '?').join(',');
+        activeOpsCount += Number(
+          (
+            database
+              .prepare(
+                `SELECT COUNT(*) AS cnt FROM removal_operations ro
+                 WHERE ro.state NOT IN ('completed', 'failed', 'cancelled', 'previewed')
+                   AND ro.kind = 'post'
+                   AND ro.target_id IN (SELECT id FROM posts WHERE folder_id IN (${placeholders}))`
+              )
+              .get(...chunk) as { cnt: number } | undefined
+          )?.cnt ?? 0
+        );
+      }
+    }
+    if (canonicalCreatorId !== null && tableExists(database, 'archive_catalog_works')) {
+      activeOpsCount += Number(
+        (
+          database
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM removal_operations ro
+               WHERE ro.state NOT IN ('completed', 'failed', 'cancelled', 'previewed')
+                 AND ro.kind = 'work'
+                 AND ro.target_id IN (SELECT id FROM archive_catalog_works WHERE creator_id = ?)`
+            )
+            .get(canonicalCreatorId) as { cnt: number } | undefined
+        )?.cnt ?? 0
+      );
+    }
+  }
+  if (canonicalCreatorId !== null) {
+    if (tableExists(database, 'local_ingest_jobs')) {
+      activeOpsCount += Number(
+        (
+          database
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM local_ingest_jobs
+               WHERE creator_id = ? AND status IN ('queued', 'running', 'awaiting_review', 'reconciling')`
+            )
+            .get(canonicalCreatorId) as { cnt: number } | undefined
+        )?.cnt ?? 0
+      );
+    }
+    if (tableExists(database, 'local_admission_web_batches')) {
+      activeOpsCount += Number(
+        (
+          database
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM local_admission_web_batches
+               WHERE creator_id = ? AND state IN ('queued', 'running')`
+            )
+            .get(canonicalCreatorId) as { cnt: number } | undefined
+        )?.cnt ?? 0
+      );
+    }
+    if (tableExists(database, 'archive_local_admission_plans')) {
+      activeOpsCount += Number(
+        (
+          database
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM archive_local_admission_plans p
+               WHERE json_extract(p.payload_json, '$.creatorId') = ?
+                 AND EXISTS (
+                   SELECT 1 FROM archive_local_admission_items a
+                   WHERE a.plan_id = p.plan_id AND a.state IN ('move_intent', 'files_verified', 'indexed')
+                 )`
+            )
+            .get(canonicalCreatorId) as { cnt: number } | undefined
+        )?.cnt ?? 0
+      );
+    }
+    if (tableExists(database, 'local_review_web_sessions')) {
+      activeOpsCount += Number(
+        (
+          database
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM local_review_web_sessions
+               WHERE creator_id = ? AND status NOT IN ('completed', 'failed')`
+            )
+            .get(canonicalCreatorId) as { cnt: number } | undefined
+        )?.cnt ?? 0
+      );
+    }
+  }
+
+  return { activeMediaTrashCount, activeWorkTrashCount, activeOpsCount };
 }
 
 function collectAffectedFolders(
@@ -302,6 +537,7 @@ function preflightInternal(
   fromVolumeInfo: VolumeRuntimeInfo;
   toVolumeInfo: VolumeRuntimeInfo;
   affectedFolderIds: number[];
+  localWorkIds: number[];
   sampledDetails: Array<{ relativePath: string; matched: boolean; mtimeDrifted: boolean }>;
 } {
   const folderRow = database
@@ -403,7 +639,10 @@ function preflightInternal(
   //   * Readable directory: if creator dir still exists -> HARD BLOCKER SOURCE_DIRECTORY_STILL_EXISTS;
   //     if absent -> positively proven absent (even when moving the last creator left Vol A empty).
   let requiresSourceOfflineConfirmation = false;
-  if (fromVolumeInfo.state === 'identity_mismatch_blocked') {
+  if (
+    fromVolumeInfo.state === 'identity_mismatch_blocked'
+    && fromVolumeInfo.identityState === 'identity_mismatch'
+  ) {
     requiresSourceOfflineConfirmation = true;
     warnings.push(
       `原存储卷“${fromVolumeInfo.volume.display_name}”路径当前挂载了身份不匹配的介质；提交重绑需您明确确认已完成原盘剪切移走。`
@@ -469,7 +708,6 @@ function preflightInternal(
     fromVolumeInfo.volume.id
   );
   const affectedFolderIds = affectedFolders.map((f) => f.id);
-  const folderPlaceholders = affectedFolderIds.map(() => '?').join(',');
 
   // Resolve canonical creator & local catalog folders for this creator directory
   let canonicalCreatorId: number | null = null;
@@ -506,18 +744,14 @@ function preflightInternal(
 
     // One-creator-one-volume guard: if the canonical creator has OTHER active local folders on fromVolume, block splitting!
     if (canonicalCreatorId !== null) {
-      const localIds = localCreatorFolders.map((r) => r.id);
-      const excludeClause = localIds.length > 0 ? `AND id NOT IN (${localIds.map(() => '?').join(',')})` : '';
-      const siblingCount = Number(
-        (
-          database
-            .prepare(
-              `SELECT COUNT(*) AS cnt FROM archive_catalog_local_creator_folders
-               WHERE creator_id = ? AND is_active = 1 AND volume_id = ? ${excludeClause}`
-            )
-            .get(canonicalCreatorId, fromVolumeInfo.volume.id, ...localIds) as { cnt: number } | undefined
-        )?.cnt ?? 0
-      );
+      const movedIdSet = new Set(localCreatorFolders.map((r) => r.id));
+      const allActiveCreatorFolders = database
+        .prepare(
+          `SELECT id FROM archive_catalog_local_creator_folders
+           WHERE creator_id = ? AND is_active = 1 AND volume_id = ?`
+        )
+        .all(canonicalCreatorId, fromVolumeInfo.volume.id) as Array<{ id: number }>;
+      const siblingCount = allActiveCreatorFolders.filter((row) => !movedIdSet.has(row.id)).length;
       if (siblingCount > 0) {
         blockers.push({
           code: 'CREATOR_MULTI_FOLDER_CONFLICT',
@@ -529,67 +763,27 @@ function preflightInternal(
   }
 
   const localCreatorFolderIds = localCreatorFolders.map((r) => r.id);
-  const localWorkIds: number[] =
-    localCreatorFolderIds.length > 0 && tableExists(database, 'archive_catalog_local_works')
-      ? (
-          database
-            .prepare(
-              `SELECT id FROM archive_catalog_local_works
-               WHERE local_creator_folder_id IN (${localCreatorFolderIds.map(() => '?').join(',')})`
-            )
-            .all(...localCreatorFolderIds) as Array<{ id: number }>
-        ).map((r) => r.id)
-      : [];
-
-  // #5=A: Active trash blockers (both work_removals(state='trashed') AND media_trash_entries(active=1))
-  let activeMediaTrashCount = 0;
-  if (tableExists(database, 'media_trash_entries') && affectedFolderIds.length > 0) {
-    activeMediaTrashCount = Number(
-      (
-        database
-          .prepare(
-            `SELECT COUNT(*) AS cnt FROM media_trash_entries mte
-             JOIN images i ON i.id = mte.image_id
-             WHERE mte.active = 1 AND i.folder_id IN (${folderPlaceholders})`
-          )
-          .get(...affectedFolderIds) as { cnt: number } | undefined
-      )?.cnt ?? 0
-    );
+  const localWorkIds: number[] = [];
+  if (localCreatorFolderIds.length > 0 && tableExists(database, 'archive_catalog_local_works')) {
+    for (const chunk of chunkArray(localCreatorFolderIds, SQLITE_IN_CHUNK_SIZE)) {
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = database
+        .prepare(
+          `SELECT id FROM archive_catalog_local_works
+           WHERE local_creator_folder_id IN (${placeholders})`
+        )
+        .all(...chunk) as Array<{ id: number }>;
+      for (const r of rows) localWorkIds.push(r.id);
+    }
   }
 
-  let activeWorkTrashCount = 0;
-  if (tableExists(database, 'work_removals')) {
-    const byLocalWork =
-      localWorkIds.length > 0
-        ? Number(
-            (
-              database
-                .prepare(
-                  `SELECT COUNT(DISTINCT wr.work_id) AS cnt FROM work_removals wr
-                   JOIN archive_catalog_local_works lw ON lw.work_id = wr.work_id
-                   WHERE wr.state = 'trashed'
-                     AND lw.id IN (${localWorkIds.map(() => '?').join(',')})`
-                )
-                .get(...localWorkIds) as { cnt: number } | undefined
-            )?.cnt ?? 0
-          )
-        : 0;
-    const byCreator =
-      canonicalCreatorId !== null && tableExists(database, 'archive_catalog_works')
-        ? Number(
-            (
-              database
-                .prepare(
-                  `SELECT COUNT(DISTINCT wr.work_id) AS cnt FROM work_removals wr
-                   JOIN archive_catalog_works w ON w.id = wr.work_id
-                   WHERE wr.state = 'trashed' AND w.creator_id = ?`
-                )
-                .get(canonicalCreatorId) as { cnt: number } | undefined
-            )?.cnt ?? 0
-          )
-        : 0;
-    activeWorkTrashCount = Math.max(byLocalWork, byCreator);
-  }
+  // #5=A: Active trash & in-flight operation blockers (chunked <= 500 vars per query)
+  const { activeMediaTrashCount, activeWorkTrashCount, activeOpsCount } = countCreatorActiveTrashAndOps(
+    database,
+    affectedFolderIds,
+    localWorkIds,
+    canonicalCreatorId
+  );
 
   if (activeMediaTrashCount > 0 || activeWorkTrashCount > 0) {
     blockers.push({
@@ -599,78 +793,6 @@ function preflightInternal(
     });
   }
 
-  // Active in-flight operations blockers
-  let activeOpsCount = 0;
-  if (tableExists(database, 'removal_operations') && affectedFolderIds.length > 0) {
-    activeOpsCount += Number(
-      (
-        database
-          .prepare(
-            `SELECT COUNT(*) AS cnt FROM removal_operations ro
-             WHERE ro.state NOT IN ('completed', 'failed', 'cancelled', 'previewed')
-               AND (
-                 (ro.kind = 'post' AND ro.target_id IN (SELECT id FROM posts WHERE folder_id IN (${folderPlaceholders})))
-                 OR (ro.kind = 'work' AND ? IS NOT NULL AND ro.target_id IN (SELECT id FROM archive_catalog_works WHERE creator_id = ?))
-               )`
-          )
-          .get(...affectedFolderIds, canonicalCreatorId, canonicalCreatorId) as { cnt: number } | undefined
-      )?.cnt ?? 0
-    );
-  }
-  if (canonicalCreatorId !== null) {
-    if (tableExists(database, 'local_ingest_jobs')) {
-      activeOpsCount += Number(
-        (
-          database
-            .prepare(
-              `SELECT COUNT(*) AS cnt FROM local_ingest_jobs
-               WHERE creator_id = ? AND status IN ('queued', 'running', 'awaiting_review', 'reconciling')`
-            )
-            .get(canonicalCreatorId) as { cnt: number } | undefined
-        )?.cnt ?? 0
-      );
-    }
-    if (tableExists(database, 'local_admission_web_batches')) {
-      activeOpsCount += Number(
-        (
-          database
-            .prepare(
-              `SELECT COUNT(*) AS cnt FROM local_admission_web_batches
-               WHERE creator_id = ? AND state IN ('queued', 'running')`
-            )
-            .get(canonicalCreatorId) as { cnt: number } | undefined
-        )?.cnt ?? 0
-      );
-    }
-    if (tableExists(database, 'archive_local_admission_plans')) {
-      activeOpsCount += Number(
-        (
-          database
-            .prepare(
-              `SELECT COUNT(*) AS cnt FROM archive_local_admission_plans p
-               WHERE json_extract(p.payload_json, '$.creatorId') = ?
-                 AND EXISTS (
-                   SELECT 1 FROM archive_local_admission_items a
-                   WHERE a.plan_id = p.plan_id AND a.state IN ('move_intent', 'files_verified', 'indexed')
-                 )`
-            )
-            .get(canonicalCreatorId) as { cnt: number } | undefined
-        )?.cnt ?? 0
-      );
-    }
-    if (tableExists(database, 'local_review_web_sessions')) {
-      activeOpsCount += Number(
-        (
-          database
-            .prepare(
-              `SELECT COUNT(*) AS cnt FROM local_review_web_sessions
-               WHERE creator_id = ? AND status NOT IN ('completed', 'failed')`
-            )
-            .get(canonicalCreatorId) as { cnt: number } | undefined
-        )?.cnt ?? 0
-      );
-    }
-  }
   if (activeOpsCount > 0) {
     blockers.push({
       code: 'CREATOR_HAS_ACTIVE_OPERATIONS',
@@ -679,20 +801,24 @@ function preflightInternal(
     });
   }
 
-  // Stratified content fingerprint sampling (up to 20 active images across works & stories)
-  const affectedImageCount =
-    affectedFolderIds.length > 0 && tableExists(database, 'images')
-      ? Number(
-          (
-            database
-              .prepare(
-                `SELECT COUNT(*) AS cnt FROM images
-                 WHERE folder_id IN (${folderPlaceholders}) AND is_deleted = 0 AND is_trashed = 0`
-              )
-              .get(...affectedFolderIds) as { cnt: number } | undefined
-          )?.cnt ?? 0
-        )
-      : 0;
+  // Stratified content fingerprint sampling (up to 20 active images across works & stories;
+  // chunked COUNT + index-guided sampling with ZERO ROW_NUMBER() window sort!)
+  let affectedImageCount = 0;
+  if (affectedFolderIds.length > 0 && tableExists(database, 'images')) {
+    for (const chunk of chunkArray(affectedFolderIds, SQLITE_IN_CHUNK_SIZE)) {
+      const placeholders = chunk.map(() => '?').join(',');
+      affectedImageCount += Number(
+        (
+          database
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM images
+               WHERE folder_id IN (${placeholders}) AND is_deleted = 0 AND is_trashed = 0`
+            )
+            .get(...chunk) as { cnt: number } | undefined
+        )?.cnt ?? 0
+      );
+    }
+  }
 
   let sampledImageCount = 0;
   let matchedImageCount = 0;
@@ -702,26 +828,7 @@ function preflightInternal(
   const sampledDetails: Array<{ relativePath: string; matched: boolean; mtimeDrifted: boolean }> = [];
 
   if (targetDirVerified && affectedImageCount > 0) {
-    const maxSamples = 20;
-    const stride = Math.max(1, Math.floor(affectedImageCount / maxSamples));
-    const sampledRows = database
-      .prepare(
-        `WITH ranked AS (
-           SELECT i.relative_path, i.file_size, i.mtime_ms,
-                  ROW_NUMBER() OVER (ORDER BY i.folder_id ASC, i.id ASC) AS rn
-           FROM images i
-           WHERE i.folder_id IN (${folderPlaceholders}) AND i.is_deleted = 0 AND i.is_trashed = 0
-         )
-         SELECT relative_path, file_size, mtime_ms
-         FROM ranked
-         WHERE ((rn - 1) % ?) = 0
-         LIMIT ?`
-      )
-      .all(...affectedFolderIds, stride, maxSamples) as Array<{
-      relative_path: string;
-      file_size: number;
-      mtime_ms: number;
-    }>;
+    const sampledRows = sampleActiveImagesForFolders(database, affectedFolderIds, 20);
 
     for (const sample of sampledRows) {
       sampledImageCount += 1;
@@ -739,7 +846,9 @@ function preflightInternal(
           continue;
         }
         matchedImageCount += 1;
-        const mtimeDrifted = Math.abs(Math.round(st.mtimeMs) - Math.round(sample.mtime_ms)) > 2000;
+        // R-04: Detect exact fingerprint-level mtime drift (Math.round(mtimeMs) !== Math.round(indexed))
+        // so NTFS -> exFAT/FAT32 1-1999ms rounding is honestly surfaced rather than hidden.
+        const mtimeDrifted = Math.round(st.mtimeMs) !== Math.round(sample.mtime_ms);
         if (mtimeDrifted) {
           mtimeDriftCount += 1;
         }
@@ -815,6 +924,7 @@ function preflightInternal(
     fromVolumeInfo,
     toVolumeInfo,
     affectedFolderIds,
+    localWorkIds,
     sampledDetails
   };
 }
@@ -848,54 +958,145 @@ export class CreatorVolumeRebindService {
         const { watcherService } = await import('./watcher-service.js');
         watcherWasRunning = watcherService.getWatchedVolumeIds().length > 0;
         if (watcherWasRunning) {
-          const initialCheck = preflightInternal(database, {
-            creatorFolderId: input.creatorFolderId,
-            toVolumeId: input.toVolumeId
-          });
-          await watcherService.stopVolume(initialCheck.fromVolumeInfo.volume.id);
-          await watcherService.stopVolume(initialCheck.toVolumeInfo.volume.id);
+          // Track 1 #1: O(1) PK lookup to identify fromVolumeId instead of running preflight twice.
+          const folderVolRow = tableExists(database, 'folders')
+            ? (database
+                .prepare('SELECT volume_id FROM folders WHERE id = ? LIMIT 1')
+                .get(input.creatorFolderId) as { volume_id: number | null } | undefined)
+            : undefined;
+          if (folderVolRow?.volume_id) {
+            await watcherService.stopVolume(folderVolRow.volume_id);
+          }
+          await watcherService.stopVolume(input.toVolumeId);
         }
       } catch (error) {
         if (error instanceof CreatorVolumeRebindError) throw error;
       }
 
       try {
+        // Track 1 #1 / R-08: Execute full read-only preflight, disk sampling, and anchor metadata
+        // lstatSync OUTSIDE SQLite BEGIN IMMEDIATE so slow USB I/O never holds the SQLite write lock.
+        const { result: preview, fromVolumeInfo, toVolumeInfo, affectedFolderIds, localWorkIds, sampledDetails } = preflightInternal(
+          database,
+          {
+            creatorFolderId: input.creatorFolderId,
+            toVolumeId: input.toVolumeId
+          }
+        );
+
+        if (!preview.canCommit || preview.blockers.length > 0) {
+          throw new CreatorVolumeRebindError(
+            'CREATOR_REBIND_BLOCKED',
+            `博主跨盘重绑被安全预检拦截：${preview.blockers.map((b) => b.message).join('；')}`,
+            { blockers: preview.blockers }
+          );
+        }
+        if (preview.planDigest !== expectedDigest) {
+          throw new CreatorVolumeRebindError(
+            'PLAN_DIGEST_MISMATCH',
+            '预检后博主目录或存储卷状态已变化，请重新执行预检后再提交。'
+          );
+        }
+        if (preview.requiresSourceOfflineConfirmation && input.confirmSourceOffline !== true) {
+          throw new CreatorVolumeRebindError(
+            'SOURCE_OFFLINE_CONFIRMATION_REQUIRED',
+            '原存储卷当前离线，必须显式确认已完成剪切移走（confirmSourceOffline=true）才能提交重绑。'
+          );
+        }
+
+        const fromVolumeId = fromVolumeInfo.volume.id;
+        const toVolumeId = toVolumeInfo.volume.id;
+        const fromRoot = resolveEffectiveVolumeRoot(fromVolumeInfo.volume);
+        const toRoot = resolveEffectiveVolumeRoot(toVolumeInfo.volume);
+        const topLevelKey = normalizeCreatorFolderOccupationKey(preview.topLevelDirName);
+        const precomputedFromMeta = computeRefreshedVolumeAnchorMeta(
+          database,
+          fromVolumeInfo.volume,
+          fromRoot,
+          fromVolumeInfo.online,
+          { excludeTopKey: topLevelKey }
+        );
+        const precomputedToMeta = computeRefreshedVolumeAnchorMeta(
+          database,
+          toVolumeInfo.volume,
+          toRoot,
+          true,
+          { includeTopName: preview.topLevelDirName }
+        );
+
         database.exec('BEGIN IMMEDIATE');
         let resultPayload: CreatorVolumeRebindCommitResult;
         try {
-          const { result: preview, fromVolumeInfo, toVolumeInfo, affectedFolderIds, sampledDetails } = preflightInternal(
-            database,
-            {
-              creatorFolderId: input.creatorFolderId,
-              toVolumeId: input.toVolumeId
-            }
-          );
-
-          if (!preview.canCommit || preview.blockers.length > 0) {
-            throw new CreatorVolumeRebindError(
-              'CREATOR_REBIND_BLOCKED',
-              `博主跨盘重绑被安全预检拦截：${preview.blockers.map((b) => b.message).join('；')}`,
-              { blockers: preview.blockers }
-            );
-          }
-          if (preview.planDigest !== expectedDigest) {
+          // O(1) DB-only TOCTOU verification inside BEGIN IMMEDIATE (ZERO disk lstat/readdir inside write lock!).
+          const liveFromVol = database
+            .prepare('SELECT updated_at, canonical_root_key, is_enabled FROM storage_volumes WHERE id = ? LIMIT 1')
+            .get(fromVolumeId) as { updated_at: string; canonical_root_key: string; is_enabled: number } | undefined;
+          const liveToVol = database
+            .prepare('SELECT updated_at, canonical_root_key, is_enabled, is_writable, access_mode FROM storage_volumes WHERE id = ? LIMIT 1')
+            .get(toVolumeId) as {
+              updated_at: string;
+              canonical_root_key: string;
+              is_enabled: number;
+              is_writable: number;
+              access_mode: string;
+            } | undefined;
+          const liveCreatorFolder = database
+            .prepare('SELECT volume_id, folder_path FROM folders WHERE id = ? LIMIT 1')
+            .get(preview.creatorFolderId) as { volume_id: number; folder_path: string } | undefined;
+          if (
+            !liveFromVol
+            || !liveToVol
+            || !liveCreatorFolder
+            || liveFromVol.updated_at !== fromVolumeInfo.volume.updated_at
+            || liveFromVol.canonical_root_key !== fromVolumeInfo.volume.canonical_root_key
+            || liveToVol.updated_at !== toVolumeInfo.volume.updated_at
+            || liveToVol.canonical_root_key !== toVolumeInfo.volume.canonical_root_key
+            || liveToVol.is_enabled !== 1
+            || liveToVol.is_writable !== 1
+            || liveToVol.access_mode !== 'read_write'
+            || liveCreatorFolder.volume_id !== fromVolumeId
+            || normalizePath(liveCreatorFolder.folder_path) !== preview.creatorFolderPath
+          ) {
             throw new CreatorVolumeRebindError(
               'PLAN_DIGEST_MISMATCH',
               '预检后博主目录或存储卷状态已变化，请重新执行预检后再提交。'
             );
           }
-          if (preview.requiresSourceOfflineConfirmation && input.confirmSourceOffline !== true) {
+
+          const liveAffectedFolders = collectAffectedFolders(
+            database,
+            preview.creatorFolderId,
+            preview.creatorFolderPath,
+            fromVolumeId
+          );
+          const liveAffectedFolderIds = liveAffectedFolders.map((f) => f.id);
+          if (
+            liveAffectedFolderIds.length !== affectedFolderIds.length
+            || liveAffectedFolderIds.some((id, idx) => id !== affectedFolderIds[idx])
+          ) {
             throw new CreatorVolumeRebindError(
-              'SOURCE_OFFLINE_CONFIRMATION_REQUIRED',
-              '原存储卷当前离线，必须显式确认已完成剪切移走（confirmSourceOffline=true）才能提交重绑。'
+              'PLAN_DIGEST_MISMATCH',
+              '预检后博主子目录结构已变化，请重新执行预检后再提交。'
+            );
+          }
+          const liveGuardCounts = countCreatorActiveTrashAndOps(
+            database,
+            liveAffectedFolderIds,
+            localWorkIds,
+            preview.canonicalCreatorId
+          );
+          if (
+            liveGuardCounts.activeMediaTrashCount > 0
+            || liveGuardCounts.activeWorkTrashCount > 0
+            || liveGuardCounts.activeOpsCount > 0
+          ) {
+            throw new CreatorVolumeRebindError(
+              'PLAN_DIGEST_MISMATCH',
+              '预检后检测到新增回收站项或进行中任务，请重新执行预检后再提交。'
             );
           }
 
           const now = new Date().toISOString();
-          const fromVolumeId = fromVolumeInfo.volume.id;
-          const toVolumeId = toVolumeInfo.volume.id;
-          const fromRoot = resolveEffectiveVolumeRoot(fromVolumeInfo.volume);
-          const toRoot = resolveEffectiveVolumeRoot(toVolumeInfo.volume);
           const escapedPrefix = escapeSqliteLikePattern(preview.creatorFolderPath);
           const oldRootPrefixes = [
             ...new Set([fromRoot, fromVolumeInfo.volume.root_path].filter((p) => Boolean(p) && p !== PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER))
@@ -964,21 +1165,24 @@ export class CreatorVolumeRebindService {
             folderScanStateCleared = Number(delState.changes ?? 0);
           }
 
-          // 4. Update images.absolute_path ONLY for the moved creator's folders, preserving id, mtime_ms,
-          //    asset_key, thumbnail_path, preview_path, and NEVER modifying or forging .ver stamps (#6=B)!
+          // 4. Chunked set-based SQL UPDATE for images.absolute_path ONLY for the moved creator's folders
+          //    (Track 1 #1 + #2: avoids row-by-row JS loop & unchunked IN, preserves id, mtime_ms,
+          //    asset_key, thumbnail_path, preview_path, and NEVER modifies or forges .ver stamps #6=B!).
           let imagesAbsolutePathUpdated = 0;
-          if (affectedFolderIds.length > 0 && tableExists(database, 'images')) {
-            const placeholders = affectedFolderIds.map(() => '?').join(',');
-            const imageRows = database
-              .prepare(`SELECT id, relative_path, absolute_path FROM images WHERE folder_id IN (${placeholders})`)
-              .all(...affectedFolderIds) as Array<{ id: number; relative_path: string; absolute_path: string }>;
-            const updateImage = database.prepare('UPDATE images SET absolute_path = ?, updated_at = ? WHERE id = ?');
-            for (const img of imageRows) {
-              const nextAbs = safeJoin(toRoot, img.relative_path);
-              if (nextAbs !== img.absolute_path) {
-                const r = updateImage.run(nextAbs, now, img.id);
-                imagesAbsolutePathUpdated += Number(r.changes ?? 0);
-              }
+          if (liveAffectedFolderIds.length > 0 && tableExists(database, 'images')) {
+            const toRootWithSep = toRoot.endsWith(path.sep) ? toRoot : `${toRoot}${path.sep}`;
+            for (const chunk of chunkArray(liveAffectedFolderIds, SQLITE_IN_CHUNK_SIZE)) {
+              const placeholders = chunk.map(() => '?').join(',');
+              const r = database
+                .prepare(
+                  `UPDATE images
+                   SET absolute_path = ? || REPLACE(LTRIM(REPLACE(relative_path, '\\', '/'), '/'), '/', ?),
+                       updated_at = ?
+                   WHERE folder_id IN (${placeholders})
+                     AND absolute_path <> (? || REPLACE(LTRIM(REPLACE(relative_path, '\\', '/'), '/'), '/', ?))`
+                )
+                .run(toRootWithSep, path.sep, now, ...chunk, toRootWithSep, path.sep);
+              imagesAbsolutePathUpdated += Number(r.changes ?? 0);
             }
           }
 
@@ -1020,15 +1224,19 @@ export class CreatorVolumeRebindService {
             }
 
             if (movedLocalFolderIds.length > 0 && tableExists(database, 'archive_catalog_local_works')) {
-              const lfPlaceholders = movedLocalFolderIds.map(() => '?').join(',');
-              const workRows = database
-                .prepare(
-                  `SELECT lw.id, cf.relative_path AS creator_rel, lw.relative_path AS work_rel
-                   FROM archive_catalog_local_works lw
-                   JOIN archive_catalog_local_creator_folders cf ON cf.id = lw.local_creator_folder_id
-                   WHERE lw.local_creator_folder_id IN (${lfPlaceholders})`
-                )
-                .all(...movedLocalFolderIds) as Array<{ id: number; creator_rel: string; work_rel: string }>;
+              const workRows: Array<{ id: number; creator_rel: string; work_rel: string; absolute_path: string }> = [];
+              for (const chunk of chunkArray(movedLocalFolderIds, SQLITE_IN_CHUNK_SIZE)) {
+                const lfPlaceholders = chunk.map(() => '?').join(',');
+                const rows = database
+                  .prepare(
+                    `SELECT lw.id, cf.relative_path AS creator_rel, lw.relative_path AS work_rel, lw.absolute_path
+                     FROM archive_catalog_local_works lw
+                     JOIN archive_catalog_local_creator_folders cf ON cf.id = lw.local_creator_folder_id
+                     WHERE lw.local_creator_folder_id IN (${lfPlaceholders})`
+                  )
+                  .all(...chunk) as Array<{ id: number; creator_rel: string; work_rel: string; absolute_path: string }>;
+                for (const w of rows) workRows.push(w);
+              }
               const updateLocalWork = database.prepare(
                 'UPDATE archive_catalog_local_works SET absolute_path = ?, updated_at = ? WHERE id = ?'
               );
@@ -1039,36 +1247,41 @@ export class CreatorVolumeRebindService {
                   .split('/')
                   .filter(Boolean);
                 const nextAbs = segs.length > 0 ? path.join(toRoot, ...segs) : toRoot;
-                const r = updateLocalWork.run(nextAbs, now, w.id);
-                updatedLocalWorks += Number(r.changes ?? 0);
+                if (nextAbs !== w.absolute_path) {
+                  const r = updateLocalWork.run(nextAbs, now, w.id);
+                  updatedLocalWorks += Number(r.changes ?? 0);
+                }
               }
 
               if (movedLocalWorkIds.length > 0) {
-                const lwPlaceholders = movedLocalWorkIds.map(() => '?').join(',');
                 if (tableExists(database, 'work_removal_paths') && tableHasColumn(database, 'work_removal_paths', 'volume_id')) {
-                  const wrpRows = database
-                    .prepare(
-                      `SELECT work_id, local_work_id, relative_path
-                       FROM work_removal_paths
-                       WHERE local_work_id IN (${lwPlaceholders})`
-                    )
-                    .all(...movedLocalWorkIds) as Array<{
-                    work_id: number;
-                    local_work_id: number;
-                    relative_path: string;
-                  }>;
                   const updateWrp = database.prepare(
                     'UPDATE work_removal_paths SET volume_id = ?, absolute_path = ? WHERE work_id = ? AND local_work_id = ?'
                   );
-                  for (const wrp of wrpRows) {
-                    const segs = normalizePath(wrp.relative_path).split('/').filter(Boolean);
-                    const nextAbs = segs.length > 0 ? path.join(toRoot, ...segs) : toRoot;
-                    const r = updateWrp.run(toVolumeId, nextAbs, wrp.work_id, wrp.local_work_id);
-                    updatedWorkRemovalPaths += Number(r.changes ?? 0);
+                  for (const chunk of chunkArray(movedLocalWorkIds, SQLITE_IN_CHUNK_SIZE)) {
+                    const lwPlaceholders = chunk.map(() => '?').join(',');
+                    const wrpRows = database
+                      .prepare(
+                        `SELECT work_id, local_work_id, relative_path
+                         FROM work_removal_paths
+                         WHERE local_work_id IN (${lwPlaceholders})`
+                      )
+                      .all(...chunk) as Array<{
+                      work_id: number;
+                      local_work_id: number;
+                      relative_path: string;
+                    }>;
+                    for (const wrp of wrpRows) {
+                      const segs = normalizePath(wrp.relative_path).split('/').filter(Boolean);
+                      const nextAbs = segs.length > 0 ? path.join(toRoot, ...segs) : toRoot;
+                      const r = updateWrp.run(toVolumeId, nextAbs, wrp.work_id, wrp.local_work_id);
+                      updatedWorkRemovalPaths += Number(r.changes ?? 0);
+                    }
                   }
                 }
 
                 // Rewrite embedded $.path in archive_catalog_local_fulfillments & media_fulfillment_adjustments
+                // (chunked <= 500 vars per query per Track 1 #2)
                 updatedLocalFulfillments = rewriteSnapshotJsonPathColumn(
                   database,
                   'archive_catalog_local_fulfillments',
@@ -1077,20 +1290,22 @@ export class CreatorVolumeRebindService {
                   oldRootPrefixes,
                   toRoot,
                   {
-                    whereClause: `local_work_id IN (${lwPlaceholders})`,
-                    whereParams: movedLocalWorkIds
+                    inColumn: 'local_work_id',
+                    inValues: movedLocalWorkIds
                   }
                 );
                 if (tableExists(database, 'archive_catalog_local_fulfillments')) {
-                  const fulfillmentIds = (
-                    database
+                  const fulfillmentIds: number[] = [];
+                  for (const chunk of chunkArray(movedLocalWorkIds, SQLITE_IN_CHUNK_SIZE)) {
+                    const lwPlaceholders = chunk.map(() => '?').join(',');
+                    const rows = database
                       .prepare(
                         `SELECT id FROM archive_catalog_local_fulfillments WHERE local_work_id IN (${lwPlaceholders})`
                       )
-                      .all(...movedLocalWorkIds) as Array<{ id: number }>
-                  ).map((row) => row.id);
+                      .all(...chunk) as Array<{ id: number }>;
+                    for (const row of rows) fulfillmentIds.push(row.id);
+                  }
                   if (fulfillmentIds.length > 0) {
-                    const fPlaceholders = fulfillmentIds.map(() => '?').join(',');
                     const beforeUpdated = rewriteSnapshotJsonPathColumn(
                       database,
                       'media_fulfillment_adjustments',
@@ -1099,8 +1314,8 @@ export class CreatorVolumeRebindService {
                       oldRootPrefixes,
                       toRoot,
                       {
-                        whereClause: `fulfillment_id IN (${fPlaceholders})`,
-                        whereParams: fulfillmentIds
+                        inColumn: 'fulfillment_id',
+                        inValues: fulfillmentIds
                       }
                     );
                     const afterUpdated = rewriteSnapshotJsonPathColumn(
@@ -1111,8 +1326,8 @@ export class CreatorVolumeRebindService {
                       oldRootPrefixes,
                       toRoot,
                       {
-                        whereClause: `fulfillment_id IN (${fPlaceholders})`,
-                        whereParams: fulfillmentIds
+                        inColumn: 'fulfillment_id',
+                        inValues: fulfillmentIds
                       }
                     );
                     updatedMediaFulfillmentAdjustments = beforeUpdated + afterUpdated;
@@ -1122,10 +1337,13 @@ export class CreatorVolumeRebindService {
             }
           }
 
-          // 6. Refresh both volumes' anchorFolders metadata so source volume never false-trips empty_review_blocked
-          //    and target volume includes the newly rebound creator directory.
-          refreshVolumeAnchorMeta(database, fromVolumeInfo.volume, fromRoot, fromVolumeInfo.online);
-          refreshVolumeAnchorMeta(database, toVolumeInfo.volume, toRoot, true);
+          // 6. Write precomputed anchorFolders metadata for both volumes (ZERO disk lstatSync inside BEGIN IMMEDIATE!).
+          database
+            .prepare('UPDATE storage_volumes SET identity_meta_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+            .run(JSON.stringify(precomputedFromMeta), fromVolumeId);
+          database
+            .prepare('UPDATE storage_volumes SET identity_meta_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+            .run(JSON.stringify(precomputedToMeta), toVolumeId);
 
           // 7. Mark rebind event committed
           database
@@ -1209,7 +1427,10 @@ export class CreatorVolumeRebindService {
             'creator-volume-rebind',
             {
               volumeId: committed.toVolumeId,
-              repairUnchangedDerivatives: false
+              repairUnchangedDerivatives: false,
+              // R-04 / #6=B: Never block HTTP commit response with synchronous eager video/image
+              // re-transcoding when cross-FS mtime rounding occurred; honestly defer to lazy on-demand.
+              deferDerivativeGeneration: true
             }
           );
           if (!scan) {

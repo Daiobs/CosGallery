@@ -246,6 +246,7 @@ describe.sequential('Wave 6 PR #6A: StorageVolume foundation, 000034 migration &
     const through033Dir = path.join(root, 'migrations-through-033');
     await fs.cp(migrationsDir, through033Dir, { recursive: true });
     await fs.rm(path.join(through033Dir, '000034_storage_volumes.sql'));
+    await fs.rm(path.join(through033Dir, '000035_archive_fulfillments_local_work_index.sql'));
 
     const dbPath = path.join(dbDir, 'gallery.sqlite');
     runStartupMigrations({ databasePath: dbPath, migrationsDirectory: through033Dir });

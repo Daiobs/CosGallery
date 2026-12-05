@@ -94,6 +94,7 @@ function assertDatabaseNotBlockedInMemory(): void {
 }
 
 const MAX_PREPARED_STATEMENT_CACHE_SIZE = 512;
+const MAX_CACHEABLE_SQL_LENGTH = 4096;
 const SCHEMA_OR_PRAGMA_SQL_RE = /^\s*(?:CREATE|DROP|ALTER|ATTACH|DETACH|VACUUM|REINDEX|PRAGMA)\b/i;
 
 function wrapStatementWithGuards(
@@ -236,7 +237,7 @@ function instrumentDatabaseConnection(db: DatabaseSync, options: { persistent: b
       assertDatabaseNotBlockedInMemory();
     }
 
-    const cacheable = !SCHEMA_OR_PRAGMA_SQL_RE.test(sql);
+    const cacheable = sql.length <= MAX_CACHEABLE_SQL_LENGTH && !SCHEMA_OR_PRAGMA_SQL_RE.test(sql);
     if (cacheable) {
       const cached = statementCache.get(sql);
       if (cached && cached.activeIterators === 0) {

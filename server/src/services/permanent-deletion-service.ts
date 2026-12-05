@@ -29,8 +29,16 @@ import { storageService } from './storage-service.js';
 import { libraryIdentityService } from './library-identity-service.js';
 import { runWithAdmissionBarrier } from './local-admission-lock.js';
 import { shutdownCoordinator } from './shutdown-coordinator.js';
-import { volumeRegistryService, type VolumeRuntimeInfo } from './volume-registry-service.js';
-import { buildVolumeAvailabilityError, VolumeAvailabilityError } from './volume-resolver.js';
+import {
+  registerVolumeOfflineTransitionHook,
+  volumeRegistryService,
+  type VolumeRuntimeInfo
+} from './volume-registry-service.js';
+import {
+  assertVolumeWritable,
+  buildVolumeAvailabilityError,
+  VolumeAvailabilityError
+} from './volume-resolver.js';
 
 const QUARANTINE_DIRECTORY_NAME = PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME;
 const JOURNAL_VERSION_V1 = 1;
@@ -560,9 +568,22 @@ export class PermanentDeletionService {
   private recoveryFailures = new Map<string, TrackedRecoveryFailure>();
   private pendingWorkTargetKeys = new Map<string, TrackedPendingWorkTargets>();
   private deferredOfflineVolumes = new Map<number, PermanentDeletionDeferredVolume>();
+  /**
+   * Volumes confirmed clean of pending 2PC deletion journals in this session (HIGH-2a).
+   * Automatically cleared whenever a volume goes offline or cache invalidates so hot-replug
+   * triggers deferred 2PC recovery before any non-scan write touches the volume.
+   */
+  private verifiedCleanVolumes = new Set<number>();
 
   constructor(private readonly hooks: PermanentDeletionServiceHooks = {}) {
     this.renameFile = hooks.rename ?? ((sourcePath, destinationPath) => fs.rename(sourcePath, destinationPath));
+    registerVolumeOfflineTransitionHook((volumeId) => {
+      if (volumeId !== undefined) {
+        this.verifiedCleanVolumes.delete(volumeId);
+      } else {
+        this.verifiedCleanVolumes.clear();
+      }
+    });
   }
 
   getRecoveryStatus(): PermanentDeletionRecoveryStatus {
@@ -602,13 +623,7 @@ export class PermanentDeletionService {
     isPrimary: boolean;
   } {
     const db = databaseManager.connection;
-    const snapshot = volumeRegistryService.probeSnapshot(db, {
-      fullIdentityPreflight: true,
-      requireVerifiedIdentity: true,
-      allowV2ReconnectPersist: true,
-      readOnlyProbe: false
-    });
-    if (!snapshot.hydrated || snapshot.volumes.length === 0) {
+    if (!tableExists(db, 'storage_volumes')) {
       return {
         info: null,
         volumeRoot: appConfig.galleryRoot,
@@ -616,7 +631,24 @@ export class PermanentDeletionService {
         isPrimary: volumeId === PRIMARY_VOLUME_ID
       };
     }
-    const info = snapshot.volumes.find((entry) => entry.volume.id === volumeId) ?? null;
+    const records = volumeRegistryService.listRecords(db);
+    if (records.length === 0) {
+      return {
+        info: null,
+        volumeRoot: appConfig.galleryRoot,
+        volumeUuid: null,
+        isPrimary: volumeId === PRIMARY_VOLUME_ID
+      };
+    }
+    const info =
+      volumeRegistryService.probeVolumeById(db, volumeId, {
+        fullIdentityPreflight: true,
+        requireVerifiedIdentity: true,
+        allowV2ReconnectPersist: true,
+        readOnlyProbe: false,
+        includeBackupProbe: false,
+        includeIndexedCounts: false
+      }) ?? null;
     if (!info) {
       throw new VolumeAvailabilityError({
         status: 404,
@@ -666,6 +698,7 @@ export class PermanentDeletionService {
     this.recoveryFailures.clear();
     this.pendingWorkTargetKeys.clear();
     this.deferredOfflineVolumes.clear();
+    this.verifiedCleanVolumes.clear();
   }
 
   private recordRecoveryFailure(
@@ -973,12 +1006,16 @@ export class PermanentDeletionService {
   }
 
   /**
-   * Prioritized per-volume recovery run immediately before scanning a specific online volume
-   * (RFC §7.1 #4 / R2-01). Throws if the target volume is unavailable or identity-blocked, and
-   * returns a structured report detailing any unresolved recovery failures on that volume.
+   * Prioritized per-volume recovery run immediately before scanning or mutating a specific online volume
+   * (RFC §7.1 #4 / R2-01 / HIGH-2). When `deferIfReadOnly` is true (read-only archive scans),
+   * skips all disk writes/renames/unlinks on read_only_archive volumes while still reporting any
+   * unresolved pending deletion operations or quarantine journals.
    */
-  async recoverPendingDeletionsForVolumeWhileLocked(volumeId: number): Promise<VolumeDeletionRecoveryReport> {
-    const report = await this.recoverPendingDeletionsInternal(undefined, volumeId);
+  async recoverPendingDeletionsForVolumeWhileLocked(
+    volumeId: number,
+    options: { deferIfReadOnly?: boolean } = {}
+  ): Promise<VolumeDeletionRecoveryReport> {
+    const report = await this.recoverPendingDeletionsInternal(undefined, volumeId, options);
     return (
       report ?? {
         volumeId,
@@ -989,6 +1026,98 @@ export class PermanentDeletionService {
         failureMessages: []
       }
     );
+  }
+
+  /**
+   * O(1) fast-path guard invoked by non-scan write paths (media-trash, work-removal, admission,
+   * local-ingest, legacy trash/restore) while holding maintenanceOperationLock (HIGH-2a).
+   * If the volume was offline at startup or has pending deletion operations/journals since last
+   * verification, runs deferred 2PC recovery BEFORE the write touches disk or metadata.
+   */
+  async ensureDeferredRecoveryForVolumeWhileLocked(volumeId: number): Promise<void> {
+    const storageState = storageService.getState();
+    if (storageState.usingInMemoryDatabase || !isStoragePersistentWritable(storageService)) {
+      return;
+    }
+    const pendingCount = this.countPendingRemovalOpsForVolume(volumeId);
+    if (
+      this.verifiedCleanVolumes.has(volumeId)
+      && !this.deferredOfflineVolumes.has(volumeId)
+      && pendingCount === 0
+    ) {
+      return;
+    }
+    const { info } = this.probeVolumeInfo(volumeId);
+    if (!info || info.volume.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER) {
+      if (pendingCount === 0) {
+        this.verifiedCleanVolumes.add(volumeId);
+      }
+      return;
+    }
+    if (!info.online || !info.writable) {
+      return;
+    }
+    const report = await this.recoverPendingDeletionsForVolumeWhileLocked(volumeId);
+    if (report.hasUnresolvedFailures) {
+      const detail = report.failureMessages.slice(0, 3).join('; ') || 'unresolved pending deletion recovery';
+      throw new Error(
+        `Write blocked on volume "${info.volume.display_name}" because deferred 2PC deletion recovery remains unresolved (${detail}).`
+      );
+    }
+  }
+
+  private async inspectReadOnlyDeferredVolume(
+    volumeId: number,
+    volInfo: VolumeRuntimeInfo,
+    galleryRoot: string
+  ): Promise<VolumeDeletionRecoveryReport> {
+    const report: VolumeDeletionRecoveryReport = {
+      volumeId,
+      hasUnresolvedFailures: false,
+      hasIndeterminateFailure: false,
+      hasUnresolvedRestoreWithMissingOriginals: false,
+      unresolvedOperationIds: [],
+      failureMessages: []
+    };
+    const pendingCount = this.countPendingRemovalOpsForVolume(volumeId);
+    let journalCount = 0;
+    try {
+      const journalDir = path.join(galleryRoot, QUARANTINE_DIRECTORY_NAME, 'journals');
+      const dirStat = await lstatIfPresent(journalDir);
+      if (dirStat && !dirStat.isSymbolicLink() && dirStat.isDirectory()) {
+        const names = await fs.readdir(journalDir);
+        journalCount = names.filter((name) => name.endsWith('.json')).length;
+      }
+    } catch {
+      report.hasUnresolvedFailures = true;
+      report.hasIndeterminateFailure = true;
+      report.hasUnresolvedRestoreWithMissingOriginals = true;
+      report.failureMessages.push(
+        `Read-only archive volume "${volInfo.volume.display_name}" quarantine directory could not be inspected.`
+      );
+    }
+    const totalPending = Math.max(pendingCount, journalCount);
+    if (totalPending > 0) {
+      this.deferredOfflineVolumes.set(volumeId, {
+        volumeId,
+        volumeUuid: volInfo.volume.volume_uuid,
+        slug: volInfo.volume.slug,
+        displayName: volInfo.volume.display_name,
+        state: volInfo.state,
+        pendingOperationsCount: totalPending
+      });
+      report.hasUnresolvedFailures = true;
+      report.hasUnresolvedRestoreWithMissingOriginals = true;
+      report.failureMessages.push(
+        `Storage volume "${volInfo.volume.display_name}" is read-only; deferred ${totalPending} pending 2PC deletion recovery item(s) without writing to disk.`
+      );
+      log.info('Deferred 2PC deletion recovery for read-only archive storage volume (zero disk writes)', {
+        volumeId,
+        slug: volInfo.volume.slug,
+        pendingOperationsCount: totalPending
+      });
+    }
+    return report;
   }
 
   private resolveFolderVolumeId(folderId: number): number {
@@ -2131,13 +2260,17 @@ export class PermanentDeletionService {
 
     if (this.countPendingRemovalOpsForVolume(volumeId) === 0) {
       this.deferredOfflineVolumes.delete(volumeId);
+      if (!report.hasUnresolvedFailures) {
+        this.verifiedCleanVolumes.add(volumeId);
+      }
     }
     return { seenJournals: journalNames, report };
   }
 
   private async recoverPendingDeletionsInternal(
     operationId?: string,
-    targetVolumeId?: number
+    targetVolumeId?: number,
+    options: { deferIfReadOnly?: boolean } = {}
   ): Promise<VolumeDeletionRecoveryReport | undefined> {
     if (operationId !== undefined && !/^[0-9a-f-]{36}$/i.test(operationId)) throw new Error('Invalid deletion operation identifier');
     const storageState = storageService.getState();
@@ -2171,6 +2304,9 @@ export class PermanentDeletionService {
       if (info && !info.online) {
         throw this.buildVolumeUnavailableError(info);
       }
+      if (info && !info.writable) {
+        assertVolumeWritable(info);
+      }
       const { report } = await this.recoverSingleVolumeDeletions({
         volumeId: opVolumeId,
         volumeInfo: info,
@@ -2180,11 +2316,17 @@ export class PermanentDeletionService {
       return report;
     }
 
-    // Targeted per-volume recovery (e.g. prioritized before scanning a newly-online volume).
+    // Targeted per-volume recovery (e.g. prioritized before scanning or mutating a newly-online volume).
     if (targetVolumeId !== undefined) {
       const { info, volumeRoot } = this.probeVolumeInfo(targetVolumeId);
       if (info && !info.online) {
         throw this.buildVolumeUnavailableError(info);
+      }
+      if (info && !info.writable) {
+        if (options.deferIfReadOnly) {
+          return this.inspectReadOnlyDeferredVolume(targetVolumeId, info, volumeRoot);
+        }
+        assertVolumeWritable(info);
       }
       const { report } = await this.recoverSingleVolumeDeletions({
         volumeId: targetVolumeId,
@@ -2201,7 +2343,8 @@ export class PermanentDeletionService {
       fullIdentityPreflight: true,
       requireVerifiedIdentity: true,
       allowV2ReconnectPersist: true,
-      readOnlyProbe: false
+      readOnlyProbe: false,
+      includeBackupProbe: false
     });
 
     if (!snapshot.hydrated || snapshot.volumes.length === 0) {
@@ -2220,10 +2363,24 @@ export class PermanentDeletionService {
 
     for (const volInfo of sortedVolumes) {
       const volId = volInfo.volume.id;
-      if (!volInfo.online) {
-        // R2-07: Offline/unavailable volume's existing in-memory recoveryFailures & pendingWorkTargetKeys
-        // are deliberately preserved (NEVER pruned) while the volume cannot be inspected.
-        const pendingCount = this.countPendingRemovalOpsForVolume(volId);
+      if (!volInfo.online || !volInfo.writable) {
+        // R2-07 + HIGH-2b: Offline/unavailable OR read_only_archive volumes must NEVER receive
+        // disk writes/renames/unlinks during 2PC recovery. Preserve operation state untouched and
+        // mark volume unverified so re-enabling write access or hot-replugging triggers recovery.
+        this.verifiedCleanVolumes.delete(volId);
+        let pendingCount = this.countPendingRemovalOpsForVolume(volId);
+        if (volInfo.online && !volInfo.writable) {
+          try {
+            const journalDir = path.join(this.resolveVolumeRootPath(volInfo), QUARANTINE_DIRECTORY_NAME, 'journals');
+            const dirStat = await lstatIfPresent(journalDir);
+            if (dirStat && !dirStat.isSymbolicLink() && dirStat.isDirectory()) {
+              const journalFiles = (await fs.readdir(journalDir)).filter((name) => name.endsWith('.json'));
+              pendingCount = Math.max(pendingCount, journalFiles.length);
+            }
+          } catch {
+            pendingCount = Math.max(pendingCount, 1);
+          }
+        }
         if (pendingCount > 0) {
           nextDeferredOffline.set(volId, {
             volumeId: volId,
@@ -2233,10 +2390,11 @@ export class PermanentDeletionService {
             state: volInfo.state,
             pendingOperationsCount: pendingCount
           });
-          log.info('Deferred 2PC deletion recovery for offline/unavailable storage volume; preserved operation state untouched', {
+          log.info('Deferred 2PC deletion recovery for offline/read-only storage volume; preserved operation state untouched', {
             volumeId: volId,
             slug: volInfo.volume.slug,
             state: volInfo.state,
+            writable: volInfo.writable,
             pendingOperationsCount: pendingCount
           });
         }
