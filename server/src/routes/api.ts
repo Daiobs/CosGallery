@@ -2844,7 +2844,14 @@ const creatorRebindCommitBodySchema = z.object({
   confirmSourceOffline: z.boolean().optional()
 }).strict();
 
-function sanitizeRebindPreflightForHttp<T extends { oldRootPath: string; newRootPath: string }>(
+function sanitizeRebindPreflightForHttp<
+  T extends {
+    oldRootPath: string;
+    newRootPath: string;
+    warnings?: string[];
+    blockers?: Array<{ code: string; message: string; count?: number }>;
+  }
+>(
   result: T
 ): Omit<T, 'oldRootPath' | 'newRootPath'> & { oldRootLabel: string; newRootLabel: string } {
   const { oldRootPath, newRootPath, ...rest } = result;
@@ -2857,6 +2864,17 @@ function sanitizeRebindPreflightForHttp<T extends { oldRootPath: string; newRoot
   };
   return {
     ...rest,
+    ...(Array.isArray(rest.warnings)
+      ? { warnings: rest.warnings.map((w) => sanitizeHostPathsInMessage(w)) }
+      : {}),
+    ...(Array.isArray(rest.blockers)
+      ? {
+          blockers: rest.blockers.map((b) => ({
+            ...b,
+            message: sanitizeHostPathsInMessage(b.message)
+          }))
+        }
+      : {}),
     oldRootLabel: toLabel(oldRootPath),
     newRootLabel: toLabel(newRootPath)
   };

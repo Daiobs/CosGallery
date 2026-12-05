@@ -142,6 +142,8 @@ export interface AdminStorageVolumesOverview {
   enumerationFailures: CrossVolumeEnumerationFailure[];
 }
 
+export type AdminIdentityFileSummary = Omit<WriteLibraryIdentityFileResult, 'filePath'>;
+
 export interface CreateVolumeInput {
   displayName: string;
   slug?: string;
@@ -555,7 +557,7 @@ export class VolumeManagementService {
   async createVolume(
     input: CreateVolumeInput,
     database: DatabaseSync = databaseManager.connection
-  ): Promise<{ volume: AdminStorageVolumeView; identityFile?: WriteLibraryIdentityFileResult }> {
+  ): Promise<{ volume: AdminStorageVolumeView; identityFile?: AdminIdentityFileSummary }> {
     shutdownCoordinator.assertNotDraining('create storage volume');
     assertWritableDb(database);
 
@@ -727,15 +729,17 @@ export class VolumeManagementService {
       }
     });
 
-    let identityFile: WriteLibraryIdentityFileResult | undefined;
+    let identityFile: AdminIdentityFileSummary | undefined;
     if (input.writeIdentityFile === true) {
       ensurePrimaryLibraryIdentityExists(database);
-      identityFile = writeLibraryIdentityFile({
+      const writtenIdentity = writeLibraryIdentityFile({
         database,
         volumeId: createdId,
         confirmWrite: true,
         version: 2
       });
+      const { filePath: _omittedHostFilePath, ...sanitizedIdentity } = writtenIdentity;
+      identityFile = sanitizedIdentity;
     }
 
     libraryIdentityService.resetSessionBaseline(database);

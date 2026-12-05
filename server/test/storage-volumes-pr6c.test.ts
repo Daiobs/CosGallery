@@ -147,6 +147,15 @@ describe.sequential('Wave 6 PR #6C: multi-volume management, drive-letter rebind
 
   const adminHeaders = { 'x-foldergram-intent': '1' };
 
+  function expectNoHostPathLeak(payload: unknown, forbiddenRoot: string): void {
+    const rawJson = JSON.stringify(payload);
+    expect(rawJson).not.toContain(forbiddenRoot);
+    const jsonEscaped = JSON.stringify(forbiddenRoot).slice(1, -1);
+    expect(rawJson).not.toContain(jsonEscaped);
+    const forwardSlashed = forbiddenRoot.replaceAll('\\', '/');
+    expect(rawJson).not.toContain(forwardSlashed);
+  }
+
   it('MV-04: performs single-volume rebind and atomic batch swap with zero images writes, snapshot JSON rewrites, legacy_gallery_root preserved, and zero host path leakage', async () => {
     const env = await initIsolatedEnv();
 
@@ -161,7 +170,9 @@ describe.sequential('Wave 6 PR #6C: multi-volume management, drive-letter rebind
       writeIdentityFile: true
     });
     expect(createVol2.status).toBe(201);
-    expect(JSON.stringify(createVol2.body)).not.toContain(root);
+    expectNoHostPathLeak(createVol2.body, root);
+    expect((createVol2.body as { identityFile?: Record<string, unknown> }).identityFile).toBeDefined();
+    expect((createVol2.body as { identityFile?: Record<string, unknown> }).identityFile?.filePath).toBeUndefined();
     const vol2Id = (createVol2.body as { volume: { id: number } }).volume.id;
     expect(vol2Id).toBeGreaterThan(1);
 
@@ -176,15 +187,16 @@ describe.sequential('Wave 6 PR #6C: multi-volume management, drive-letter rebind
     // Upgrade primary volume to v2 anchor so both volumes have Proof A anchors
     const upgradeVol1 = await requestTestApp(env.app, 'POST', '/api/admin/storage/volumes/1/upgrade-identity', adminHeaders, {});
     expect(upgradeVol1.status).toBe(200);
+    expectNoHostPathLeak(upgradeVol1.body, root);
 
     // Diagnostics & volumes list expose multi-volume state with ZERO raw host paths
     const listRes = await requestTestApp(env.app, 'GET', '/api/admin/storage/volumes');
     expect(listRes.status).toBe(200);
-    expect(JSON.stringify(listRes.body)).not.toContain(root);
+    expectNoHostPathLeak(listRes.body, root);
 
     const diagRes = await requestTestApp(env.app, 'GET', '/api/admin/diagnostics');
     expect(diagRes.status).toBe(200);
-    expect(JSON.stringify(diagRes.body)).not.toContain(root);
+    expectNoHostPathLeak(diagRes.body, root);
     expect((diagRes.body as { storageVolumes?: unknown[] }).storageVolumes).toHaveLength(2);
     expect((diagRes.body as { backupStorage?: { available: boolean } }).backupStorage?.available).toBe(true);
 
@@ -318,7 +330,7 @@ describe.sequential('Wave 6 PR #6C: multi-volume management, drive-letter rebind
       { newRootPath: vol1Shifted }
     );
     expect(preflightSingle.status).toBe(200);
-    expect(JSON.stringify(preflightSingle.body)).not.toContain(root);
+    expectNoHostPathLeak(preflightSingle.body, root);
     const singlePlan = preflightSingle.body as {
       canCommit: boolean;
       proofLevel: string;
@@ -335,7 +347,7 @@ describe.sequential('Wave 6 PR #6C: multi-volume management, drive-letter rebind
       { newRootPath: vol1Shifted, planDigest: singlePlan.planDigest }
     );
     expect(commitSingle.status).toBe(200);
-    expect(JSON.stringify(commitSingle.body)).not.toContain(root);
+    expectNoHostPathLeak(commitSingle.body, root);
     const singleCommitBody = commitSingle.body as {
       ok: boolean;
       updatedCounts: { images: number; localCreatorFolders: number; localWorks: number; localFulfillments: number; mediaFulfillmentAdjustments: number };
@@ -378,7 +390,7 @@ describe.sequential('Wave 6 PR #6C: multi-volume management, drive-letter rebind
     const afterDriftList = await requestTestApp(env.app, 'GET', '/api/admin/storage/volumes');
     expect(afterDriftList.status).toBe(200);
     expect((afterDriftList.body as { envDrift: { hasDrift: boolean } }).envDrift.hasDrift).toBe(true);
-    expect(JSON.stringify(afterDriftList.body)).not.toContain(root);
+    expectNoHostPathLeak(afterDriftList.body, root);
 
     // 3. Atomic batch swap: swap vol1Shifted <-> VOL2_ROOT on disk (G:\ <-> Z:\ drift!)
     const swapTemp = path.join(root, 'swap-staging-tmp');
@@ -399,7 +411,7 @@ describe.sequential('Wave 6 PR #6C: multi-volume management, drive-letter rebind
       { mappings }
     );
     expect(batchPreflight.status).toBe(200);
-    expect(JSON.stringify(batchPreflight.body)).not.toContain(root);
+    expectNoHostPathLeak(batchPreflight.body, root);
     const batchPlan = batchPreflight.body as { canCommit: boolean; batchPlanDigest: string; items: Array<{ proofLevel: string }> };
     expect(batchPlan.canCommit).toBe(true);
     expect(batchPlan.items).toHaveLength(2);
@@ -413,7 +425,7 @@ describe.sequential('Wave 6 PR #6C: multi-volume management, drive-letter rebind
       { mappings, batchPlanDigest: batchPlan.batchPlanDigest }
     );
     expect(batchCommit.status).toBe(200);
-    expect(JSON.stringify(batchCommit.body)).not.toContain(root);
+    expectNoHostPathLeak(batchCommit.body, root);
 
     // Still ZERO writes to images table after batch swap, and both volumes serve originals 200!
     expect(env.db.prepare('SELECT id, folder_id, relative_path, absolute_path FROM images ORDER BY id ASC').all()).toEqual(imagesBefore);
