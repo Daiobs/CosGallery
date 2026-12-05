@@ -1200,4 +1200,124 @@ describe.sequential('Wave 6 PR #23 Independent Deep Review Remediation (C6-01 ..
       spy.mockRestore();
     }
   });
+
+  it('W6-GATE-01: deduplicates global inboxRoot against archive_catalog_download_tasks.target_root without weakening cross-role overlap guards', async () => {
+    const env = await initIsolatedEnv({ DERIVATIVE_MODE: 'eager' });
+    await writeJpeg(env.dirs.GALLERY_ROOT, 'GateInboxCreator/Set01/a1.jpg', tinyJpegA);
+    const scan = await env.scannerService.scanAllAndRefreshCatalog('manual', { repairUnchangedDerivatives: false });
+    expect(scan.lastScan?.status).toBe('completed');
+    await requestTestApp(env.app, 'POST', '/api/admin/storage/volumes/1/upgrade-identity', adminHeaders, {});
+
+    const nowIso = new Date().toISOString();
+    const historicalDownloadRoot = path.join(root, 'historical-downloads');
+    const nestedInboxSub = path.join(env.dirs.INBOX_PRIMARY, 'legacy-sub');
+    await fs.mkdir(historicalDownloadRoot, { recursive: true });
+    await fs.mkdir(nestedInboxSub, { recursive: true });
+
+    // Persist local_ingest.settings.inboxRoot = INBOX_PRIMARY (matching real production DB state)
+    env.db
+      .prepare(
+        `INSERT INTO app_settings(key, value) VALUES ('local_ingest.settings', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+      )
+      .run(JSON.stringify({ inboxRoot: env.dirs.INBOX_PRIMARY, processingRoot: env.dirs.PROCESSING_PRIMARY }));
+
+    // Seed archive_catalog_download_tasks targeting:
+    // 1) exact same INBOX_PRIMARY, 2) trailing-slash / case variant, 3) nested subdir, 4) distinct historical root
+    const creatorId = new env.ManagedCreatorService(env.db, env.dirs.GALLERY_ROOT).create({
+      name: 'GateInboxCreator',
+      rating: 'R15',
+      preference: 'liked'
+    }).id;
+    const colId = Number(
+      env.db
+        .prepare(
+          `INSERT INTO archive_catalog_collections (creator_id, source, source_collection_id, title, observed_at, created_at, updated_at)
+           VALUES (?, 'synthetic', 'w6-gate-01-col', 'Col', ?, ?, ?)`
+        )
+        .run(creatorId, nowIso, nowIso, nowIso).lastInsertRowid
+    );
+    const workId = Number(
+      env.db
+        .prepare(`INSERT INTO archive_catalog_works (creator_id, display_title, created_at, updated_at) VALUES (?, 'Work', ?, ?)`)
+        .run(creatorId, nowIso, nowIso).lastInsertRowid
+    );
+    const insertSourceWork = env.db.prepare(
+      `INSERT INTO archive_catalog_source_works (work_id, collection_id, source, source_work_id, source_order, source_title, is_active, first_seen_at, last_seen_at)
+       VALUES (?, ?, 'synthetic', ?, ?, 'Work', 1, ?, ?)`
+    );
+    const insertTask = env.db.prepare(
+      `INSERT INTO archive_catalog_download_tasks (source_work_id, provider, target_root, target_relative_directory, target_filename, status, created_at, updated_at)
+       VALUES (?, 'baidu', ?, 'GateInboxCreator', ?, 'ingested', ?, ?)`
+    );
+
+    const caseOrSlashVariant =
+      process.platform === 'win32'
+        ? `${env.dirs.INBOX_PRIMARY.toUpperCase()}${path.sep}`
+        : `${env.dirs.INBOX_PRIMARY}${path.sep}`;
+    const taskTargetRoots = [
+      env.dirs.INBOX_PRIMARY,
+      caseOrSlashVariant,
+      nestedInboxSub,
+      historicalDownloadRoot
+    ];
+    taskTargetRoots.forEach((targetRoot, idx) => {
+      const swId = Number(insertSourceWork.run(workId, colId, `w6-gate-01-sw-${idx}`, idx + 1, nowIso, nowIso).lastInsertRowid);
+      insertTask.run(swId, targetRoot, `00${idx}.zip`, nowIso, nowIso);
+    });
+
+    // Positive control 1: createVolume succeeds (HTTP 201) despite matching inboxRoot & downloadTaskRoots
+    const createRes = await requestTestApp(env.app, 'POST', '/api/admin/storage/volumes', adminHeaders, {
+      displayName: 'Secondary Clean Vol',
+      rootPath: env.dirs.VOL2_ROOT,
+      accessMode: 'read_write',
+      writeIdentityFile: true
+    });
+    expect(createRes.status).toBe(201);
+    const vol2Id = (createRes.body as { volume: { id: number } }).volume.id;
+
+    // Positive control 2: updateVolume succeeds (HTTP 200)
+    const updateRes = await requestTestApp(env.app, 'PATCH', `/api/admin/storage/volumes/${vol2Id}`, adminHeaders, {
+      displayName: 'Secondary Renamed Vol'
+    });
+    expect(updateRes.status).toBe(200);
+
+    // Negative safety control 1: adding a volume overlapping EITHER globalInboxRoot OR historicalDownloadRoot MUST STILL fail closed!
+    const beforeVolumes = env.db.prepare('SELECT id, root_path FROM storage_volumes ORDER BY id ASC').all();
+    for (const forbiddenRoot of [
+      env.dirs.INBOX_PRIMARY,
+      path.join(env.dirs.INBOX_PRIMARY, 'bad-gallery'),
+      historicalDownloadRoot,
+      path.join(historicalDownloadRoot, 'bad-gallery')
+    ]) {
+      await fs.mkdir(forbiddenRoot, { recursive: true });
+      const blockedCreate = await requestTestApp(env.app, 'POST', '/api/admin/storage/volumes', adminHeaders, {
+        displayName: 'Forbidden Overlap Vol',
+        rootPath: forbiddenRoot,
+        accessMode: 'read_write',
+        writeIdentityFile: false
+      });
+      expect(blockedCreate.status).toBe(409);
+      expect((blockedCreate.body as { code: string }).code).toBe('STORAGE_TOPOLOGY_INVALID');
+    }
+    // Negative safety control 2: setting a volume's waitingRootPath to historicalDownloadRoot MUST STILL fail closed!
+    const blockedWaiting = await requestTestApp(env.app, 'PATCH', `/api/admin/storage/volumes/${vol2Id}`, adminHeaders, {
+      waitingRootPath: historicalDownloadRoot
+    });
+    expect(blockedWaiting.status).toBe(409);
+    expect((blockedWaiting.body as { code: string }).code).toBe('STORAGE_TOPOLOGY_INVALID');
+    expect(env.db.prepare('SELECT id, root_path FROM storage_volumes ORDER BY id ASC').all()).toEqual(beforeVolumes);
+
+    // Positive control 3: preflightVolumeRebind + commitVolumeRebind succeed cleanly!
+    const vol1Moved = path.join(root, 'vol-1-gate01-moved');
+    await fs.rename(env.dirs.GALLERY_ROOT, vol1Moved);
+    env.volumeRegistryService.invalidateCache();
+
+    const pre = env.preflightVolumeRebind({ volumeId: 1, newRootPath: vol1Moved }, env.db);
+    expect(pre.canCommit).toBe(true);
+    expect(pre.blockers).toHaveLength(0);
+    const committed = await env.commitVolumeRebind({ volumeId: 1, newRootPath: vol1Moved, planDigest: pre.planDigest }, env.db);
+    expect(committed.ok).toBe(true);
+    expect(committed.updatedCounts.images).toBe(0);
+  });
 });

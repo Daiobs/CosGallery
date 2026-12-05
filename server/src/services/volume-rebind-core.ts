@@ -717,11 +717,24 @@ function readGlobalIngestAndWaitingRoots(database: DatabaseSync): {
   }
 
   if (tableExists(database, 'archive_catalog_download_tasks')) {
+    const seenInboxKeys = new Set<string>();
+    if (globalInboxRoot) {
+      seenInboxKeys.add(computeCanonicalRootKey(globalInboxRoot));
+    }
     const rows = database
       .prepare("SELECT DISTINCT target_root FROM archive_catalog_download_tasks WHERE target_root IS NOT NULL AND TRIM(target_root) <> ''")
       .all() as Array<{ target_root: string }>;
     for (const row of rows) {
-      downloadTaskRoots.push(row.target_root);
+      const trimmed = row.target_root.trim();
+      if (!trimmed) {
+        continue;
+      }
+      const key = computeCanonicalRootKey(trimmed);
+      if (seenInboxKeys.has(key)) {
+        continue;
+      }
+      seenInboxKeys.add(key);
+      downloadTaskRoots.push(trimmed);
     }
   }
 
