@@ -31,7 +31,10 @@ export function libraryReadingQuery(path?: string, allowPreference = true): Reco
     if (!query.libraryPage && old.searchParams.get('page')) query.libraryPage = old.searchParams.get('page')!;
   }
   if (!parseCreatorGalleryLabel(query.label)) delete query.label;
-  if (query.label) delete query.rating;
+  if (query.label) {
+    delete query.rating;
+    delete query.preference;
+  }
   if (!allowPreference) delete query.preference;
   return query;
 }

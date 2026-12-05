@@ -1732,7 +1732,7 @@
       "readOnlyArchive": "Archivo solo lectura",
       "waitingRootPath": "Carpeta de espera en el mismo disco (opcional, para admisión web)",
       "processingRootPath": "Carpeta de procesamiento en el mismo disco (opcional, para ingesta)",
-      "writeIdentityAnchor": "Escribir archivo de ancla de identidad v2 (.cosgallery-volume.json)",
+      "writeIdentityAnchor": "Escribir archivo de ancla de identidad v2 (.cosgallery-library-identity.json)",
       "submit": "Añadir volumen",
       "cancel": "Cancelar"
     },
@@ -1757,6 +1757,12 @@
       "commit": "Confirmar reasignación entre volúmenes",
       "sampleSummary": "Verificados {matched} / {sampled} archivos muestreados (total {total}; cambios mtime: {drift})",
       "cancel": "Cerrar"
+    },
+    "creatorRebindFeedback": {
+      "committedVerified": "Se reasignó «{folder}» entre volúmenes y se completó el escaneo de verificación posterior.",
+      "committed": "Se reasignó «{folder}» entre volúmenes.",
+      "committedWithWarnings": "Se reasignó «{folder}» entre volúmenes con avisos: {details}",
+      "verificationWarning": "Se confirmó la reasignación de «{folder}», pero el escaneo de verificación posterior terminó con estado {status}: {details}"
     },
     "diagnostics": {
       "volumesHeading": "Volúmenes registrados de la biblioteca",

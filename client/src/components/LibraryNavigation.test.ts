@@ -57,6 +57,7 @@ describe('gallery navigation and public reading state', () => {
     expect(wrapper.get('[aria-label="图库分类"] a[aria-current="page"]').text()).toBe('写真');
     expect(fetchCosGalleryCreators).toHaveBeenLastCalledWith(undefined, '', 1, 60, undefined, 'portrait');
     expect(wrapper.find('[aria-label="分级"]').exists()).toBe(false);
+    expect(wrapper.find('[aria-label="偏好"]').exists()).toBe(false);
     expect(wrapper.find('[data-test="creator-rating"]').exists()).toBe(false);
     expect(wrapper.find('[data-test="creator-gallery-labels"]').exists()).toBe(false);
     expect(wrapper.find('[data-test="edit-gallery-labels"]').exists()).toBe(false);
@@ -69,21 +70,30 @@ describe('gallery navigation and public reading state', () => {
     expect(wrapper.find('[aria-label="图库分类"]').exists()).toBe(false);
     expect(wrapper.get('h1').text()).toBe('全部图库');
     expect(wrapper.find('[aria-label="分级"]').exists()).toBe(true);
+    expect(wrapper.find('[aria-label="偏好"]').exists()).toBe(true);
     expect(wrapper.find('[data-test="creator-rating"]').exists()).toBe(true);
     expect(wrapper.get('[data-test="creator-gallery-labels"]').text()).toContain('Cosplay');
     expect(wrapper.get('[data-test="creator-gallery-labels"]').text()).toContain('写真');
     expect(wrapper.find('[data-test="edit-gallery-labels"]').exists()).toBe(true);
-    // Back restores the category rather than reviving its discarded rating.
+    // Back restores the category rather than reviving its discarded rating or preference.
     router.back();
     await flushPromises();
     expect(router.currentRoute.value.query).toEqual({ label: 'portrait' });
     expect(wrapper.find('[aria-label="分级"]').exists()).toBe(false);
+    expect(wrapper.find('[aria-label="偏好"]').exists()).toBe(false);
   });
 
-  it('removes a category deep link rating before requesting data and repeated all resets unsent search', async () => {
-    const { wrapper, router } = await setup('/library?label=cosplay&rating=R18');
+  it('removes category deep link rating and preference before requesting data even for admin and repeated all resets unsent search', async () => {
+    const { wrapper, router } = await setup('/library?label=cosplay&rating=R18&preference=liked');
     expect(router.currentRoute.value.query).toEqual({ label: 'cosplay' });
-    expect(vi.mocked(fetchCosGalleryCreators).mock.calls.every(call => call[0] === undefined)).toBe(true);
+    expect(wrapper.find('[aria-label="分级"]').exists()).toBe(false);
+    expect(wrapper.find('[aria-label="偏好"]').exists()).toBe(false);
+    expect(vi.mocked(fetchCosGalleryCreators).mock.calls.every(call => call[0] === undefined && call[4] === undefined)).toBe(true);
+    await wrapper.get('a[aria-label="图库"]').trigger('click'); await flushPromises();
+    expect(wrapper.find('[aria-label="偏好"]').exists()).toBe(true);
+    await wrapper.get('[aria-label="偏好"] button[value="liked"]').trigger('click'); await flushPromises();
+    expect(router.currentRoute.value.query).toEqual({ preference: 'liked' });
+    expect(fetchCosGalleryCreators).toHaveBeenLastCalledWith(undefined, '', 1, 60, 'liked', undefined);
     await wrapper.get('a[aria-label="图库"]').trigger('click'); await flushPromises();
     await wrapper.get('input[type="search"]').setValue('unsent draft');
     await wrapper.get('a[aria-label="图库"]').trigger('click'); await flushPromises();
@@ -111,6 +121,8 @@ describe('gallery navigation and public reading state', () => {
       expect(router.currentRoute.value.query).toEqual({ label: value });
       expect(toggle.attributes('aria-expanded')).toBe('true');
       expect(nav.get('[aria-current="page"]').text()).toBe(label);
+      expect(wrapper.find('[aria-label="分级"]').exists()).toBe(false);
+      expect(wrapper.find('[aria-label="偏好"]').exists()).toBe(false);
       expect(wrapper.find('[data-test="creator-gallery-labels"]').exists()).toBe(false);
       expect(wrapper.find('[data-test="edit-gallery-labels"]').exists()).toBe(false);
     }
@@ -138,6 +150,8 @@ describe('gallery navigation and public reading state', () => {
       await wrapper.get(`.library-nav__menu a[href="/library?label=${value}"]`).trigger('click');
       await flushPromises();
       expect(wrapper.findAll('[aria-label="博主目录"] article')).toHaveLength(2);
+      expect(wrapper.find('[aria-label="分级"]').exists()).toBe(false);
+      expect(wrapper.find('[aria-label="偏好"]').exists()).toBe(false);
       expect(wrapper.find('[data-test="creator-gallery-labels"]').exists()).toBe(false);
       expect(wrapper.find('[data-test="edit-gallery-labels"]').exists()).toBe(false);
       await wrapper.get('a[aria-label="图库"]').trigger('click');

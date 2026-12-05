@@ -17,12 +17,16 @@ export function sanitizedGalleryQuery(query: LocationQuery, allowPreference: boo
   const result = { ...query };
   const label = parseCreatorGalleryLabel(query.label);
   if (query.label !== undefined && !label) delete result.label;
-  if (label) delete result.rating;
+  if (label) {
+    delete result.rating;
+    delete result.preference;
+  }
   if (!allowPreference) delete result.preference;
   if (typeof result.returnTo === 'string' && /^\/library(?:\?|$)/u.test(result.returnTo)) {
     const legacy = new URL(result.returnTo, 'http://library.invalid');
-    if (!allowPreference) legacy.searchParams.delete('preference');
-    if (label || parseCreatorGalleryLabel(legacy.searchParams.get('label'))) legacy.searchParams.delete('rating');
+    const hasCategoryLabel = Boolean(label || parseCreatorGalleryLabel(legacy.searchParams.get('label')));
+    if (!allowPreference || hasCategoryLabel) legacy.searchParams.delete('preference');
+    if (hasCategoryLabel) legacy.searchParams.delete('rating');
     result.returnTo = legacy.pathname + legacy.search;
   }
   return result;

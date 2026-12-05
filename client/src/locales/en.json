@@ -1732,7 +1732,7 @@
       "readOnlyArchive": "Read-Only Archive",
       "waitingRootPath": "Same-Disk Waiting Root (optional, for direct web admission)",
       "processingRootPath": "Same-Disk Processing Root (optional, for archive ingest)",
-      "writeIdentityAnchor": "Write v2 identity anchor file (.cosgallery-volume.json)",
+      "writeIdentityAnchor": "Write v2 identity anchor file (.cosgallery-library-identity.json)",
       "submit": "Create Volume",
       "cancel": "Cancel"
     },
@@ -1757,6 +1757,12 @@
       "commit": "Confirm Cross-Volume Rebind",
       "sampleSummary": "Verified {matched} / {sampled} sampled files (total {total}; mtime drift: {drift})",
       "cancel": "Close"
+    },
+    "creatorRebindFeedback": {
+      "committedVerified": "Rebound “{folder}” across volumes and passed the post-commit verification scan.",
+      "committed": "Rebound “{folder}” across volumes.",
+      "committedWithWarnings": "Rebound “{folder}” across volumes with warnings: {details}",
+      "verificationWarning": "Rebind committed for “{folder}”, but the post-commit verification scan ended with status {status}: {details}"
     },
     "diagnostics": {
       "volumesHeading": "Registered Library Volumes",

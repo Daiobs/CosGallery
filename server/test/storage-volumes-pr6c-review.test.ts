@@ -1320,4 +1320,115 @@ describe.sequential('Wave 6 PR #23 Independent Deep Review Remediation (C6-01 ..
     expect(committed.ok).toBe(true);
     expect(committed.updatedCounts.images).toBe(0);
   });
+
+  it('Wave 6 P3-1: /api/status cross-volume conflict counts respect custom excluded folders from Settings', async () => {
+    const env = await initIsolatedEnv({ DERIVATIVE_MODE: 'lazy' });
+    await writeJpeg(env.dirs.GALLERY_ROOT, 'CustomExcludedDup/Set01/a1.jpg', tinyJpegA);
+    await env.scannerService.scanAllAndRefreshCatalog('manual', { repairUnchangedDerivatives: false });
+    await addSecondaryVolume(env);
+
+    // Duplicate top-level folder on Vol 2 triggers a cross-volume conflict initially
+    await writeJpeg(env.dirs.VOL2_ROOT, 'CustomExcludedDup/Set01/a1.jpg', tinyJpegA);
+    env.invalidateCrossVolumeStatusCache();
+
+    const { galleryService } = await import('../src/services/gallery-service.js');
+    galleryService.getStatus();
+    const beforeExclude = await env.awaitCrossVolumeStatusRefreshForTest();
+    expect(beforeExclude?.crossVolumeConflictsCount).toBe(1);
+    expect(galleryService.getStatus().crossVolumeConflictsCount).toBe(1);
+
+    // Saving a custom excluded folder rule in Settings immediately suppresses the conflict in /api/status
+    galleryService.setExcludedFolders(['CustomExcludedDup']);
+    galleryService.getStatus();
+    const afterExclude = await env.awaitCrossVolumeStatusRefreshForTest();
+    expect(afterExclude?.crossVolumeConflictsCount).toBe(0);
+    expect(galleryService.getStatus().crossVolumeConflictsCount).toBe(0);
+
+    // Clearing the custom rule restores conflict reporting immediately
+    galleryService.setExcludedFolders([]);
+    galleryService.getStatus();
+    const afterClear = await env.awaitCrossVolumeStatusRefreshForTest();
+    expect(afterClear?.crossVolumeConflictsCount).toBe(1);
+    expect(galleryService.getStatus().crossVolumeConflictsCount).toBe(1);
+  });
+
+  it('Wave 6 P3-4: offline source volume refreshVolumeAnchorMeta preserves anchors beyond alphabetical position 16 while dropping moved creator', async () => {
+    const env = await initIsolatedEnv({ DERIVATIVE_MODE: 'lazy' });
+    await writeJpeg(env.dirs.GALLERY_ROOT, 'MoveOutCreator/Set01/m1.jpg', tinyJpegA);
+    await env.scannerService.scanAllAndRefreshCatalog('manual', { repairUnchangedDerivatives: false });
+    const vol2Id = await addSecondaryVolume(env);
+
+    // Populate 20 additional normal top-level folders on Vol 1 (so AnchorAlpha_19 & AnchorAlpha_20 sort beyond LIMIT 16)
+    const nowIso = new Date().toISOString();
+    const insertFolder = env.db.prepare(
+      "INSERT INTO folders (folder_path, name, slug, role, volume_id, created_at, updated_at) VALUES (?, ?, ?, 'normal', 1, ?, ?)"
+    );
+    for (let i = 1; i <= 20; i += 1) {
+      const folderName = `AnchorAlpha_${String(i).padStart(2, '0')}`;
+      insertFolder.run(folderName, folderName, folderName.toLowerCase(), nowIso, nowIso);
+    }
+
+    // Seed Vol 1 identity_meta_json with MoveOutCreator (about to move out) plus two anchors past position 16
+    const vol1Row = env.db
+      .prepare('SELECT identity_meta_json FROM storage_volumes WHERE id = 1')
+      .get() as { identity_meta_json: string | null };
+    const seededMeta = vol1Row.identity_meta_json ? (JSON.parse(vol1Row.identity_meta_json) as Record<string, unknown>) : {};
+    seededMeta.anchorFolders = [
+      { folderPath: 'MoveOutCreator', dev: '1', ino: '100' },
+      { folderPath: 'AnchorAlpha_19', dev: '1', ino: '119' },
+      { folderPath: 'AnchorAlpha_20', dev: '1', ino: '120' }
+    ];
+    env.db
+      .prepare('UPDATE storage_volumes SET identity_meta_json = ? WHERE id = 1')
+      .run(JSON.stringify(seededMeta));
+
+    const movedRow = env.db
+      .prepare("SELECT id FROM folders WHERE folder_path = 'MoveOutCreator' AND role = 'normal'")
+      .get() as { id: number };
+
+    // Copy MoveOutCreator to Vol 2, then disconnect Vol 1 physically so fromVolumeInfo.online === false
+    await fs.cp(path.join(env.dirs.GALLERY_ROOT, 'MoveOutCreator'), path.join(env.dirs.VOL2_ROOT, 'MoveOutCreator'), {
+      recursive: true
+    });
+    const vol1OfflinePath = path.join(root, 'vol-1-detached-offline');
+    await fs.rename(env.dirs.GALLERY_ROOT, vol1OfflinePath);
+    env.volumeRegistryService.invalidateCache();
+
+    const pre = env.creatorVolumeRebindService.preflight(
+      { creatorFolderId: movedRow.id, toVolumeId: vol2Id },
+      env.db
+    );
+    expect(pre.canCommit).toBe(true);
+    expect(pre.fromVolumeOnline).toBe(false);
+    expect(pre.requiresSourceOfflineConfirmation).toBe(true);
+
+    const committed = await env.creatorVolumeRebindService.commit(
+      {
+        creatorFolderId: movedRow.id,
+        toVolumeId: vol2Id,
+        planDigest: pre.planDigest,
+        confirmSourceOffline: true
+      },
+      env.db
+    );
+    expect(committed.ok).toBe(true);
+
+    // Offline source Vol 1 must drop MoveOutCreator while preserving AnchorAlpha_19 & AnchorAlpha_20 (> 16)!
+    const vol1After = env.db
+      .prepare('SELECT identity_meta_json FROM storage_volumes WHERE id = 1')
+      .get() as { identity_meta_json: string | null };
+    const meta1After = JSON.parse(vol1After.identity_meta_json ?? '{}') as {
+      anchorFolders?: Array<{ folderPath: string }>;
+    };
+    expect(meta1After.anchorFolders?.map((a) => a.folderPath)).toEqual(['AnchorAlpha_19', 'AnchorAlpha_20']);
+
+    // Online target Vol 2 must record MoveOutCreator without duplicate top-level anchors
+    const vol2After = env.db
+      .prepare('SELECT identity_meta_json FROM storage_volumes WHERE id = ?')
+      .get(vol2Id) as { identity_meta_json: string | null };
+    const meta2After = JSON.parse(vol2After.identity_meta_json ?? '{}') as {
+      anchorFolders?: Array<{ folderPath: string }>;
+    };
+    expect(meta2After.anchorFolders?.map((a) => a.folderPath)).toEqual(['MoveOutCreator']);
+  });
 });

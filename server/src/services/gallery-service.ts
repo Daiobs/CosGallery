@@ -88,7 +88,7 @@ import { geodataService, placeResolutionService } from './place-service.js';
 import { permanentDeletionService } from './permanent-deletion-service.js';
 import { volumeRegistryService } from './volume-registry-service.js';
 import { buildVolumeAvailabilityError, VolumeAvailabilityError, volumeResolver } from './volume-resolver.js';
-import { getCachedCrossVolumeStatusCounts } from './cross-volume-conflict-service.js';
+import { getCachedCrossVolumeStatusCounts, invalidateCrossVolumeStatusCache } from './cross-volume-conflict-service.js';
 
 type FeedMode = 'recent' | 'rediscover' | 'random';
 type ReelsFeedMode = 'recommended' | 'recent' | 'random';
@@ -2914,7 +2914,7 @@ export const galleryService = {
           database: databaseManager.connection,
           dbGeneration: databaseManager.generation,
           volumes: volumeSnapshot.volumes,
-          excludedFolderRules: appConfig.galleryExcludedFolders
+          excludedFolderRules: getExcludedFolderSettings().effectiveExcludedFolders
         });
         pendingRebindCandidatesCount = counts.pendingRebindCandidatesCount;
         crossVolumeConflictsCount = counts.crossVolumeConflictsCount;
@@ -3151,6 +3151,7 @@ export const galleryService = {
     } else {
       appSettingsRepository.remove(EXCLUDED_FOLDERS_SETTING_KEY);
     }
+    invalidateCrossVolumeStatusCache();
 
     return {
       ...getExcludedFolderSettings(),
