@@ -436,7 +436,11 @@ class StorageService {
           (v) =>
             v.online ||
             v.offlinePreserved ||
-            (!v.uninitializedMissing && v.state !== 'overlap_blocked')
+            (
+              !v.uninitializedMissing
+              && v.state !== 'overlap_blocked'
+              && !(v.state === 'identity_mismatch_blocked' && v.identityState === 'unverified')
+            )
         );
         const canReadLibrary = !hasAllVolumesTopologyBlocked && hasAnyReadableVolume;
         const offlineReadOnlyMode = summary.online === 0 && summary.offlinePreserved > 0 && summary.blocked === 0;

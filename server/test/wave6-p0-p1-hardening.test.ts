@@ -1102,20 +1102,35 @@ describe.sequential('Wave 6 P0 + P1 Multi-Volume Reliability & Performance Harde
     try {
       const insertSnap = env.db.prepare('INSERT INTO test_chunk_snap (id, snap) VALUES (?, ?)');
       const ids: number[] = [];
-      for (let i = 1; i <= 650; i += 1) {
-        ids.push(i);
-        insertSnap.run(i, JSON.stringify({ path: path.join(env.dirs.GALLERY_ROOT, `Item${i}`), count: i }));
+      env.db.exec('BEGIN');
+      try {
+        for (let i = 1; i <= 650; i += 1) {
+          ids.push(i);
+          insertSnap.run(i, JSON.stringify({ path: path.join(env.dirs.GALLERY_ROOT, `Item${i}`), count: i }));
+        }
+        env.db.exec('COMMIT');
+      } catch (error) {
+        env.db.exec('ROLLBACK');
+        throw error;
       }
       const newRootMock = path.join(root, 'chunk-target-root');
-      const updatedSnapCount = env.rewriteSnapshotJsonPathColumn(
-        env.db,
-        'test_chunk_snap',
-        'id',
-        'snap',
-        [env.dirs.GALLERY_ROOT],
-        newRootMock,
-        { inColumn: 'id', inValues: ids }
-      );
+      env.db.exec('BEGIN');
+      let updatedSnapCount = 0;
+      try {
+        updatedSnapCount = env.rewriteSnapshotJsonPathColumn(
+          env.db,
+          'test_chunk_snap',
+          'id',
+          'snap',
+          [env.dirs.GALLERY_ROOT],
+          newRootMock,
+          { inColumn: 'id', inValues: ids }
+        );
+        env.db.exec('COMMIT');
+      } catch (error) {
+        env.db.exec('ROLLBACK');
+        throw error;
+      }
       expect(updatedSnapCount).toBe(650);
       const sampleLast = JSON.parse(
         (env.db.prepare('SELECT snap FROM test_chunk_snap WHERE id = 650').get() as { snap: string }).snap
