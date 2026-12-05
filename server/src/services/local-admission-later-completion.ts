@@ -4,8 +4,11 @@ import type { DatabaseSync } from 'node:sqlite';
 export type LaterCompletion = {status:'completed_later';batchId:string;collectionId:string|null;planId:string;itemKey:string;
   workId:number;localWorkId:number;postId:number|null;completedAt:string|null;completionTimeBasis:'batch_completed'|'unavailable';evidence:'exact_directory_scope'};
 export type CurrentAdmissionDisposition=LaterCompletion|{status:'unresolved'};
-type ScopeRow={batch_id:string;creator_id:number;input_root:string;created_at:string;item_key:string;relative:string;target:string;state:string|null};
+type ScopeRow={batch_id:string;creator_id:number;input_root:string;created_at:string;item_key:string;relative:string;target:string;state:string|null;target_volume_id:number|null;creator_dir:string|null};
 const normalized=(value:string)=>process.platform==='win32'?path.resolve(value).toLowerCase():path.resolve(value);
+const fold=(value:string)=>process.platform==='win32'?value.toLowerCase():value;
+const logicalTargetKey=(volumeId:number|null|undefined,creatorDir:string|null|undefined,relative:string|null|undefined)=>
+  volumeId&&creatorDir&&relative?`vol:${volumeId}:${fold(creatorDir)}/${fold(relative)}`:null;
 export const admissionItemIdentity=(batchId:string,itemKey:string)=>JSON.stringify([batchId,itemKey]);
 
 /** A read-only projection of completed execution facts, never a rewrite of old plans.
@@ -15,9 +18,24 @@ export const admissionItemIdentity=(batchId:string,itemKey:string)=>JSON.stringi
  */
 export function laterAdmissionCompletions(db:DatabaseSync,batchIds:string[]):Map<string,CurrentAdmissionDisposition> {
   const result=new Map<string,CurrentAdmissionDisposition>();if(!batchIds.length)return result;
-  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_admission_web_batches'").get())return result;
+  const schemaRows=db.prepare(
+    "SELECT name, sql FROM sqlite_master WHERE type='table' AND name IN ('local_admission_web_batches','archive_catalog_local_creator_folders','archive_catalog_local_works')"
+  ).all() as Array<{name:string;sql:string|null}>;
+  const schemaByName=new Map(schemaRows.map(r=>[r.name,String(r.sql??'')]));
+  const batchSchema=schemaByName.get('local_admission_web_batches');
+  if(!batchSchema)return result;
+  const folderSchema=schemaByName.get('archive_catalog_local_creator_folders')??'';
+  const localWorkSchema=schemaByName.get('archive_catalog_local_works')??'';
+  const hasBatchVol=/\btarget_volume_id\b/i.test(batchSchema);
+  const hasContextJson=/\bcontext_json\b/i.test(batchSchema);
+  const hasLocalFolders=Boolean(folderSchema)&&/\blocal_creator_folder_id\b/i.test(localWorkSchema);
+  const hasFolderVol=hasLocalFolders&&/\bvolume_id\b/i.test(folderSchema);
+  const hasLocalRel=/\brelative_path\b/i.test(localWorkSchema);
+  const creatorDirExpr=hasContextJson?"json_extract(b.context_json,'$.creatorDirectory')":'NULL';
   const scoped=db.prepare(`SELECT b.id batch_id,b.creator_id,b.input_root,b.created_at,x.item_key,
-    json_extract(x.summary_json,'$.sourceRelativePath') relative,json_extract(x.summary_json,'$.targetPath') target,a.state
+    json_extract(x.summary_json,'$.sourceRelativePath') relative,json_extract(x.summary_json,'$.targetPath') target,a.state,
+    ${hasBatchVol?'b.target_volume_id':'NULL'} target_volume_id,
+    ${creatorDirExpr} creator_dir
     FROM json_each(?) requested JOIN local_admission_web_batches b ON b.id=requested.value
     JOIN local_admission_web_items x ON x.batch_id=b.id
     LEFT JOIN archive_local_admission_items a ON a.plan_id=b.id AND a.item_key=x.item_key
@@ -29,11 +47,16 @@ export function laterAdmissionCompletions(db:DatabaseSync,batchIds:string[]):Map
       FROM json_each(?) GROUP BY creator_id,input_root)
     SELECT b.id batch_id,b.creator_id,b.input_root,b.created_at,
       x.item_key,json_extract(x.summary_json,'$.sourceRelativePath') relative,json_extract(x.summary_json,'$.targetPath') target,
-      a.work_id,a.local_work_id,l.post_id,l.absolute_path,CASE WHEN b.state='completed' THEN b.updated_at END completed_at,c.collection_id
+      ${hasBatchVol?'b.target_volume_id':'NULL'} target_volume_id,
+      ${creatorDirExpr} creator_dir,
+      a.work_id,a.local_work_id,l.post_id,l.absolute_path,${hasLocalRel?'l.relative_path':'NULL'} local_rel,
+      ${hasFolderVol?'lf.volume_id':'NULL'} local_volume_id,${hasLocalFolders?'lf.relative_path':'NULL'} local_creator_dir,
+      CASE WHEN b.state='completed' THEN b.updated_at END completed_at,c.collection_id
     FROM scope s CROSS JOIN local_admission_web_batches b INDEXED BY idx_admission_web_creator
     JOIN local_admission_web_items x ON x.batch_id=b.id
     JOIN archive_local_admission_items a ON a.plan_id=b.id AND a.item_key=x.item_key AND a.state='completed'
     JOIN archive_catalog_local_works l ON l.id=a.local_work_id AND l.work_id=a.work_id
+    ${hasLocalFolders?'LEFT JOIN archive_catalog_local_creator_folders lf ON lf.id=l.local_creator_folder_id':''}
     JOIN archive_catalog_works w ON w.id=a.work_id AND w.creator_id=b.creator_id
     LEFT JOIN local_admission_web_collection_batches c ON c.batch_id=b.id
     WHERE b.creator_id=s.creator_id AND b.created_at>s.created_at
@@ -50,9 +73,15 @@ export function laterAdmissionCompletions(db:DatabaseSync,batchIds:string[]):Map
   for(const old of scoped)if(old.created_at<(newestCompletedByRoot.get(scopeKey(old.creator_id,old.input_root,'.'))??''))
     result.set(admissionItemIdentity(old.batch_id,old.item_key),{status:'unresolved'});
   for(const row of candidates){
-    if(!row.target||!row.absolute_path||normalized(String(row.target))!==normalized(String(row.absolute_path)))continue;
+    const rowLogical=logicalTargetKey(row.target_volume_id==null?null:Number(row.target_volume_id),row.creator_dir==null?null:String(row.creator_dir),row.relative==null?null:String(row.relative));
+    const localLogical=logicalTargetKey(row.local_volume_id==null?null:Number(row.local_volume_id),row.local_creator_dir==null?null:String(row.local_creator_dir),row.local_rel==null?null:String(row.local_rel));
+    const exactMatch=Boolean(row.target&&row.absolute_path&&normalized(String(row.target))===normalized(String(row.absolute_path)));
+    const logicalMatch=Boolean(rowLogical&&localLogical&&rowLogical===localLogical);
+    if(!exactMatch&&!logicalMatch)continue;
     for(const old of oldScopes.get(scopeKey(Number(row.creator_id),String(row.input_root),String(row.relative)))??[]){
-    if(old.batch_id===row.batch_id||old.created_at>=String(row.created_at)||!old.target||normalized(String(row.target))!==normalized(old.target))continue;
+    const oldLogical=logicalTargetKey(old.target_volume_id,old.creator_dir,old.relative);
+    const sameTarget=(old.target&&row.target&&normalized(String(row.target))===normalized(old.target))||(oldLogical&&rowLogical&&oldLogical===rowLogical);
+    if(old.batch_id===row.batch_id||old.created_at>=String(row.created_at)||!sameTarget)continue;
     const key=admissionItemIdentity(old.batch_id,old.item_key);if(ambiguous.has(key))continue;
     const value:LaterCompletion={status:'completed_later',batchId:String(row.batch_id),collectionId:row.collection_id==null?null:String(row.collection_id),
       planId:String(row.batch_id),itemKey:String(row.item_key),workId:Number(row.work_id),localWorkId:Number(row.local_work_id),

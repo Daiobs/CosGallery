@@ -1,6 +1,8 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { LocalReviewError, LocalReviewWebService, localReviewTargetSchema } from '../services/local-review-web-service.js';
+import { VolumeAvailabilityError } from '../services/volume-resolver.js';
+import { AdmissionPlanVolumeMismatchError } from '../services/local-admission-plan-ownership.js';
 
 /** Mounted by the parent router behind canManageLibrary and the existing CSRF middleware. */
 export function createLocalReviewRouter(service?: LocalReviewWebService) {
@@ -30,6 +32,8 @@ export function createLocalReviewRouter(service?: LocalReviewWebService) {
   });
   router.use((error: unknown, _req: import('express').Request, res: import('express').Response, next: import('express').NextFunction) => {
     if (error instanceof z.ZodError) { res.status(400).json({ ok: false, code: 'INVALID_REQUEST', message: 'Invalid review input.' }); return; }
+    if (error instanceof VolumeAvailabilityError) { res.status(error.status).json(error.toResponseBody()); return; }
+    if (error instanceof AdmissionPlanVolumeMismatchError) { res.status(error.status).json({ ok: false, code: error.code, message: error.message }); return; }
     if (!(error instanceof LocalReviewError)) { next(error); return; }
     res.status(409).json({ ok: false, code: 'LOCAL_REVIEW_BLOCKED', message: error.message });
   });

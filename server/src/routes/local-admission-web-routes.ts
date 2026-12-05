@@ -1,6 +1,9 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { AdmissionWebError, LocalAdmissionWebService } from '../services/local-admission-web-service.js';
+import { VolumeAvailabilityError } from '../services/volume-resolver.js';
+import { AdmissionPlanVolumeMismatchError } from '../services/local-admission-plan-ownership.js';
+import { LocalIngestDestinationError } from '../services/local-ingest-destination-service.js';
 import { databaseManager } from '../db/database.js';
 import {
   SHUTDOWN_HOOK_PRIORITY,
@@ -67,7 +70,7 @@ export function createLocalAdmissionWebRouter(service?:LocalAdmissionWebService)
   registerLocalAdmissionWebDrainHook();
   const id=z.string().uuid(),number=z.coerce.number().int().positive();
   router.get('/settings',(_req,res)=>res.json(current().settings()));
-  router.get('/workspace',async(_req,res)=>res.json(await current().workspace()));
+  router.get('/workspace',async(req,res)=>res.json(await current().workspace(req.query.volumeId?number.parse(req.query.volumeId):undefined)));
   router.get('/creators',(req,res)=>res.json(current().creators(z.string().max(500).default('').parse(req.query.q),number.default(1).parse(req.query.page),number.max(50).default(20).parse(req.query.pageSize))));
   router.post('/collections/previews',async(req,res)=>res.status(201).json(await current().previewCollection(req.body)));
   router.get('/collections',(req,res)=>res.json(current().collections(number.default(1).parse(req.query.page))));
@@ -79,7 +82,7 @@ export function createLocalAdmissionWebRouter(service?:LocalAdmissionWebService)
   router.post('/collections/:id/execute',async(req,res)=>res.status(202).json(await current().executeCollection(id.parse(req.params.id),req.body)));
   router.post('/collections/:id/resume',(req,res)=>res.status(202).json(current().resumeCollection(id.parse(req.params.id),req.body)));
   router.put('/settings',async(req,res)=>res.json(await current().saveSettings(z.object({waitingRoot:z.string().min(1).max(4000)}).strict().parse(req.body).waitingRoot)));
-  router.get('/directories',async(req,res)=>res.json(await current().directories(number.parse(req.query.creatorId),z.string().optional().parse(req.query.parent))));
+  router.get('/directories',async(req,res)=>res.json(await current().directories(number.parse(req.query.creatorId),z.string().optional().parse(req.query.parent),req.query.volumeId?number.parse(req.query.volumeId):undefined)));
   router.get('/works',(req,res)=>res.json(current().works(number.parse(req.query.creatorId),z.string().max(500).default('').parse(req.query.q),number.default(1).parse(req.query.page),number.max(50).default(24).parse(req.query.pageSize))));
   router.post('/previews',async(req,res)=>res.status(201).json(await current().preview(req.body)));
   router.get('/batches',(req,res)=>res.json(current().list(number.optional().parse(req.query.creatorId),number.default(1).parse(req.query.page))));
@@ -90,6 +93,9 @@ export function createLocalAdmissionWebRouter(service?:LocalAdmissionWebService)
   router.post('/batches/:id/repreview',async(req,res)=>res.status(201).json(await current().repreview(id.parse(req.params.id),z.object({keys:z.array(z.string().min(1)).max(500).optional()}).strict().parse(req.body).keys)));
   router.use((error:unknown,_req:import('express').Request,res:import('express').Response,next:import('express').NextFunction)=>{
     if(error instanceof ServiceShuttingDownError)res.status(error.status).json({ok:false,code:error.code,message:error.message});
+    else if(error instanceof VolumeAvailabilityError)res.status(error.status).json(error.toResponseBody());
+    else if(error instanceof AdmissionPlanVolumeMismatchError)res.status(error.status).json({ok:false,code:error.code,message:error.message});
+    else if(error instanceof LocalIngestDestinationError)res.status(error.status).json({ok:false,code:error.code,message:error.message});
     else if(error instanceof AdmissionWebError)res.status(error.status).json({message:error.message});
     else next(error);
   });

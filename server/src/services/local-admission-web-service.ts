@@ -13,12 +13,21 @@ import { isAdmissionAdvertisementCandidate, isKnownAdvertisementImage } from '..
 import { recycleEmptyAdmissionParent, type AdmissionParentCleanupResult } from './local-admission-parent-cleanup.js';
 import { laterAdmissionCompletions, admissionItemIdentity, assertNoLaterAdmissionCompletion, type CurrentAdmissionDisposition } from './local-admission-later-completion.js';
 import { LocalAdmissionTitleCandidates, type AdmissionMatchEvidence, type AdmissionPeerCandidate } from './local-admission-title-candidates.js';
-import { assertNewAdmissionOwnership, ownershipErrorPlan, ownershipErrorText } from './local-admission-plan-ownership.js';
+import { assertNewAdmissionOwnership, ownershipErrorPlan, ownershipErrorText, AdmissionPlanVolumeMismatchError } from './local-admission-plan-ownership.js';
 import { decodeAdmissionIssue, admissionErrorDetail, admissionErrorMessage } from './local-admission-execution-issue.js';
 import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
+import { tableExists, tableHasColumn } from '../db/schema-compat.js';
+import {
+  hasSecondaryVolumeData,
+  PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER,
+  PRIMARY_VOLUME_ID
+} from '../db/storage-volume-bootstrap.js';
 import { storageService } from './storage-service.js';
 import { shutdownCoordinator } from './shutdown-coordinator.js';
 import { buildAppStorageTopologySnapshot, validateStorageTopology } from './storage-topology-validator.js';
+import { volumeRegistryService } from './volume-registry-service.js';
+import { assertVolumeWritable } from './volume-resolver.js';
+import { SECONDARY_VOLUME_WEB_INGEST_DISABLED_HINT } from './volume-management-service.js';
 import {
   formatOwnerTokenWithIdentity,
   getCurrentProcessIdentity,
@@ -36,7 +45,7 @@ const leaf = z.string().min(1).max(255).refine(v => !/[\\/:\x00]/u.test(v) && ![
   .refine(v => !reservedDirectory(v), '系统附件或审核隔离目录不能作为作品接纳');
 const positive = z.number().int().positive();
 export const webPreviewSchema = z.object({ creatorId:positive, parent:leaf, directories:z.array(leaf).min(1).max(500),
-  sourceEvidenceId:positive.optional(), acceptExistingVersion:z.boolean().optional() }).strict();
+  sourceEvidenceId:positive.optional(), acceptExistingVersion:z.boolean().optional(), targetVolumeId:positive.optional() }).strict();
 const actionSchema = z.object({ key:z.string().min(1), action:z.enum(['new','existing','same-as','skip','defer']),
   workId:positive.optional(), sameAsKey:z.string().optional(), primary:z.boolean().default(false), displayTitle:z.string().trim().min(1).max(1000).optional(),
   approvedAds:z.array(z.string().min(1)).max(2000).default([]), acceptSourceIds:z.array(positive).max(500).default([]), reason:z.string().trim().max(2000).optional() }).strict();
@@ -56,7 +65,7 @@ export type AdmissionWorkChoice = {workId:number;title:string;catalogNo:string|n
 type Batch = {id:string;creator_id:number;input_root:string;source_evidence_id:number|null;state:string;created_at:string;updated_at:string;
   error:string|null;context_json:string;confirmed_json:string|null;owner_pid:number|null;owner_token:string|null};
 type DirectoryRefresh = {added:{creatorId:number;parent:string;name:string}[];removed:{creatorId:number;parent:string;name:string}[];warnings:string[]};
-type Context = {galleryRoot:string;creatorDirectory:string;parent:string;waitingRoot:string;workFacts:Record<string,string>;sourceFacts:Record<string,string>;previousCollectionId?:string;remainingFromCollectionId?:string;remainingSourceSignature?:string;parentCleanup?:AdmissionParentCleanupResult;
+type Context = {galleryRoot:string;creatorDirectory:string;parent:string;waitingRoot:string;targetVolumeId?:number;targetVolumeUuid?:string;workFacts:Record<string,string>;sourceFacts:Record<string,string>;previousCollectionId?:string;remainingFromCollectionId?:string;remainingSourceSignature?:string;parentCleanup?:AdmissionParentCleanupResult;
   knownSiblingDirectories?:string[];directoryRefresh?:DirectoryRefresh};
 type NextAction = {nextAction:'review_files'|'resume_plan'|'prepare_preview'|'none';nextActionReason:string};
 type Summary = {key:string;sourceRelativePath:string;targetPath:string;displayTitle:string;group:'A'|'B'|'C'|'D';
@@ -121,25 +130,178 @@ export class LocalAdmissionWebService {
   private readonly tasks = new Map<string,Promise<void>>();
   constructor(private readonly db:DatabaseSync=databaseManager.connection,private readonly galleryRoot=appConfig.galleryRoot,
     private readonly admission=new LocalFolderAdmissionService(db,galleryRoot)) {}
-  settings() {return {waitingRoot:String(this.db.prepare('SELECT value FROM app_settings WHERE key=?').get(ROOT_KEY)?.value ?? path.join(path.dirname(this.galleryRoot),'cos等待入库')),
-    galleryRoot:this.galleryRoot,archiveInboxRoot:localIngestSettingsService.get().inboxRoot};}
+  private storedPrimaryWaitingRoot(): string {
+    return String(
+      this.db.prepare('SELECT value FROM app_settings WHERE key=?').get(ROOT_KEY)?.value
+        ?? path.join(path.dirname(this.galleryRoot), 'cos等待入库')
+    );
+  }
+
+  private volumeSummaries() {
+    if (!tableExists(this.db, 'storage_volumes')) {
+      return { defaultIngestVolumeId: PRIMARY_VOLUME_ID, volumes: [] as Array<{
+        id: number; displayName: string; isPrimary: boolean; isEnabled: boolean; isWritable: boolean;
+        isDefaultIngestTarget: boolean; accessMode: 'read_write' | 'read_only_archive'; state: string;
+        online: boolean; writable: boolean; stagingConfigured: boolean; canDirectWebIngest: boolean;
+        webIngestDisabledReason: string | null;
+      }> };
+    }
+    const snapshot = volumeRegistryService.probeSnapshot(this.db, {
+      fullIdentityPreflight: false,
+      requireVerifiedIdentity: true,
+      readOnlyProbe: true
+    });
+    if (!snapshot.hydrated) {
+      return { defaultIngestVolumeId: PRIMARY_VOLUME_ID, volumes: [] };
+    }
+    const defaultVol = snapshot.volumes.find((entry) => entry.volume.is_default_ingest_target === 1);
+    const volumes = snapshot.volumes.map((entry) => {
+      const isPrimary = entry.volume.is_primary === 1;
+      const stagingConfigured = isPrimary || Boolean(entry.volume.waiting_root_path);
+      const writableOnline = entry.online && entry.writable && entry.volume.is_enabled === 1 && entry.volume.access_mode === 'read_write';
+      const canDirectWebIngest = writableOnline && stagingConfigured;
+      let webIngestDisabledReason: string | null = null;
+      if (entry.volume.is_enabled === 0) {
+        webIngestDisabledReason = '暂停同步与写入（冻结只读）';
+      } else if (!entry.online) {
+        webIngestDisabledReason = '目标存储卷当前离线，暂不支持入库。';
+      } else if (entry.volume.access_mode !== 'read_write' || entry.volume.is_writable === 0) {
+        webIngestDisabledReason = '只读归档卷禁止写入与直连入库。';
+      } else if (!stagingConfigured) {
+        webIngestDisabledReason = SECONDARY_VOLUME_WEB_INGEST_DISABLED_HINT;
+      }
+      return {
+        id: entry.volume.id,
+        displayName: entry.volume.display_name,
+        isPrimary,
+        isEnabled: entry.volume.is_enabled === 1,
+        isWritable: entry.volume.is_writable === 1,
+        isDefaultIngestTarget: entry.volume.is_default_ingest_target === 1,
+        accessMode: entry.volume.access_mode,
+        state: entry.state,
+        online: entry.online,
+        writable: entry.writable,
+        stagingConfigured,
+        canDirectWebIngest,
+        webIngestDisabledReason
+      };
+    });
+    return {
+      defaultIngestVolumeId: defaultVol?.volume.id ?? PRIMARY_VOLUME_ID,
+      volumes
+    };
+  }
+
+  private creatorOwningVolumeId(creatorId: number): number | null {
+    if (!tableHasColumn(this.db, 'archive_catalog_local_creator_folders', 'volume_id')) {
+      return null;
+    }
+    const row = this.db
+      .prepare(
+        `SELECT volume_id FROM archive_catalog_local_creator_folders
+         WHERE creator_id = ? AND is_active = 1 AND volume_id IS NOT NULL
+         ORDER BY id ASC LIMIT 1`
+      )
+      .get(creatorId) as { volume_id: number } | undefined;
+    return row?.volume_id ?? null;
+  }
+
+  private resolveVolumeContext(options: { targetVolumeId?: number; creatorId?: number; requireWritable?: boolean } = {}): {
+    volumeId: number;
+    volumeUuid: string | undefined;
+    galleryRoot: string;
+    waitingRoot: string;
+  } {
+    const ownedVolumeId = options.creatorId !== undefined ? this.creatorOwningVolumeId(options.creatorId) : null;
+    if (ownedVolumeId !== null && options.targetVolumeId !== undefined && options.targetVolumeId !== ownedVolumeId) {
+      throw new AdmissionWebError(`该博主已归属存储卷 #${ownedVolumeId}，不能向其他存储卷入库。`, 409);
+    }
+    if (!tableExists(this.db, 'storage_volumes')) {
+      return {
+        volumeId: PRIMARY_VOLUME_ID,
+        volumeUuid: undefined,
+        galleryRoot: this.galleryRoot,
+        waitingRoot: this.storedPrimaryWaitingRoot()
+      };
+    }
+    const snapshot = volumeRegistryService.probeSnapshot(this.db, {
+      fullIdentityPreflight: false,
+      requireVerifiedIdentity: true,
+      readOnlyProbe: true
+    });
+    if (!snapshot.hydrated) {
+      return {
+        volumeId: PRIMARY_VOLUME_ID,
+        volumeUuid: undefined,
+        galleryRoot: this.galleryRoot,
+        waitingRoot: this.storedPrimaryWaitingRoot()
+      };
+    }
+    const defaultVol = snapshot.volumes.find((entry) => entry.volume.is_default_ingest_target === 1);
+    const chosenId = ownedVolumeId ?? options.targetVolumeId ?? defaultVol?.volume.id ?? PRIMARY_VOLUME_ID;
+    const info = snapshot.volumes.find((entry) => entry.volume.id === chosenId);
+    if (!info) {
+      throw new AdmissionWebError(`目标存储卷 #${chosenId} 不存在`, 404);
+    }
+    const isPlaceholder = info.volume.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER;
+    const isLegacyIsolatedTest =
+      info.volume.id === PRIMARY_VOLUME_ID
+      && !hasSecondaryVolumeData(this.db)
+      && (isPlaceholder || !same(info.volume.root_path, this.galleryRoot));
+    if (isLegacyIsolatedTest) {
+      return {
+        volumeId: info.volume.id,
+        volumeUuid: info.volume.volume_uuid,
+        galleryRoot: this.galleryRoot,
+        waitingRoot: info.volume.waiting_root_path ?? this.storedPrimaryWaitingRoot()
+      };
+    }
+    if (options.requireWritable !== false) {
+      assertVolumeWritable(info);
+    }
+    const effectiveGalleryRoot = isPlaceholder ? this.galleryRoot : info.volume.root_path;
+    const effectiveWaitingRoot =
+      info.volume.is_primary === 1
+        ? (info.volume.waiting_root_path ?? this.storedPrimaryWaitingRoot())
+        : info.volume.waiting_root_path;
+    if (!effectiveWaitingRoot) {
+      throw new AdmissionWebError(SECONDARY_VOLUME_WEB_INGEST_DISABLED_HINT, 409);
+    }
+    return {
+      volumeId: info.volume.id,
+      volumeUuid: info.volume.volume_uuid,
+      galleryRoot: effectiveGalleryRoot,
+      waitingRoot: effectiveWaitingRoot
+    };
+  }
+
+  settings() {
+    const volInfo = this.volumeSummaries();
+    return {
+      waitingRoot: this.storedPrimaryWaitingRoot(),
+      galleryRoot: this.galleryRoot,
+      archiveInboxRoot: localIngestSettingsService.get().inboxRoot,
+      defaultIngestVolumeId: volInfo.defaultIngestVolumeId,
+      volumes: volInfo.volumes
+    };
+  }
   async saveSettings(value:string) {
     shutdownCoordinator.assertNotDraining('local admission settings update');
     assertStoragePersistentWritable(storageService, 'local admission settings update');
-    this.assertIdle(); const waitingRoot=await strictDirectory(value); await this.validateRoot(waitingRoot);
+    this.assertIdle(); const waitingRoot=await strictDirectory(value); await this.validateRoot(waitingRoot, this.galleryRoot);
     this.assertIdle(); this.db.prepare('INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(ROOT_KEY,waitingRoot);
     return this.settings();
   }
   private creator(id:number) {const c=this.db.prepare('SELECT id,canonical_name name FROM archive_catalog_creators WHERE id=? AND is_active=1').get(id) as {id:number;name:string}|undefined;
     if(!c)throw new AdmissionWebError('规范博主不存在或已停用',404);return c;}
-  private async validateRoot(root=this.settings().waitingRoot) {
-    await strictDirectory(root);await strictDirectory(this.galleryRoot);
+  private async validateRoot(root=this.storedPrimaryWaitingRoot(), targetGalleryRoot=this.galleryRoot) {
+    await strictDirectory(root);await strictDirectory(targetGalleryRoot);
     const settings=localIngestSettingsService.get();
-    for(const other of [this.galleryRoot,settings.inboxRoot,settings.processingRoot]){
+    for(const other of [targetGalleryRoot,this.galleryRoot,settings.inboxRoot,settings.processingRoot]){
       if(isSameOrNestedPath(root,other)||isSameOrNestedPath(other,root))throw new AdmissionWebError('已解压等待区必须与正式图库、压缩包等待区和处理中目录独立');
     }
     const topology = validateStorageTopology(buildAppStorageTopologySnapshot({
-      galleryRoot: this.galleryRoot,
+      galleryRoot: targetGalleryRoot,
       inboxRoot: settings.inboxRoot,
       processingRoot: settings.processingRoot,
       waitingRoot: root
@@ -151,11 +313,25 @@ export class LocalAdmissionWebService {
         409
       );
     }
-    if((await fs.stat(root,{bigint:true})).dev!==(await fs.stat(this.galleryRoot,{bigint:true})).dev)throw new AdmissionWebError('本轮只支持同卷移动，请先准备到与图库同卷的等待区');
+    if((await fs.stat(root,{bigint:true})).dev!==(await fs.stat(targetGalleryRoot,{bigint:true})).dev)throw new AdmissionWebError('本轮只支持同卷移动，请先准备到与目标存储卷同盘的等待区');
     return root;
   }
-  async directories(creatorId:number,parent?:string) {
-    const creator=this.creator(creatorId),root=await this.validateRoot(); if(parent)leaf.parse(parent);
+  async directories(creatorId:number,parent?:string,targetVolumeId?:number) {
+    const baseCreator=this.creator(creatorId);
+    const owningVolumeId=this.creatorOwningVolumeId(creatorId);
+    const volSummaryById=new Map(this.volumeSummaries().volumes.map(v=>[v.id,v]));
+    const owningVol=owningVolumeId!==null?volSummaryById.get(owningVolumeId):undefined;
+    const creator={
+      ...baseCreator,
+      ...(owningVolumeId!==null?{
+        owningVolumeId,
+        owningVolumeName:owningVol?.displayName??null,
+        owningVolumeCanDirectWebIngest:owningVol?.canDirectWebIngest??null,
+        owningVolumeDisabledReason:owningVol?.webIngestDisabledReason??null
+      }:{})
+    };
+    const volCtx=this.resolveVolumeContext({creatorId,targetVolumeId});
+    const root=await this.validateRoot(volCtx.waitingRoot,volCtx.galleryRoot); if(parent)leaf.parse(parent);
     const current=parent?path.join(root,parent):root;
     await strictDirectory(current);await assertPathInsideLocalIngestRoot(root,current,{allowRoot:!parent,directChild:!!parent});
     const aliases=this.db.prepare(`SELECT id creatorId,canonical_name name FROM archive_catalog_creators WHERE is_active=1 UNION ALL
@@ -169,10 +345,19 @@ export class LocalAdmissionWebService {
       const matchedCreatorIds=[...new Set(aliases.filter(a=>normalize(a.name)===normalize(entry.name)).map(a=>a.creatorId))];
       items.push({name:entry.name,selectable:!reason,reason,matchedCreatorIds,matchesSelectedCreator:matchedCreatorIds.includes(creatorId)});
     }
-    return {root,parent:parent??null,creator,items};
+    return {root,parent:parent??null,creator,targetVolumeId:volCtx.volumeId,items};
   }
-  async workspace() {
-    const root=await this.validateRoot();
+  async workspace(targetVolumeId?:number) {
+    const baseSettings=this.settings();
+    if(targetVolumeId!==undefined){
+      const selectedSummary=baseSettings.volumes.find(v=>v.id===targetVolumeId);
+      if(selectedSummary&&!selectedSummary.canDirectWebIngest){
+        return {...baseSettings,waitingRoot:'',galleryRoot:'',activeVolumeId:selectedSummary.id,items:[]};
+      }
+    }
+    const volCtx=this.resolveVolumeContext({targetVolumeId});
+    const root=await this.validateRoot(volCtx.waitingRoot,volCtx.galleryRoot);
+    const volSummaryById=new Map(baseSettings.volumes.map(v=>[v.id,v]));
     const names=this.db.prepare(`SELECT id creatorId,canonical_name creatorName,canonical_name matchedName,'canonical' matchKind
       FROM archive_catalog_creators WHERE is_active=1 UNION ALL SELECT c.id,c.canonical_name,a.alias,'alias'
       FROM archive_catalog_creator_aliases a JOIN archive_catalog_creators c ON c.id=a.creator_id WHERE c.is_active=1`).all();
@@ -190,16 +375,39 @@ export class LocalAdmissionWebService {
         const children=await fs.readdir(parentPath,{withFileTypes:true});
         if(children.length===0||children.every(child=>child.isDirectory()&&!child.isSymbolicLink()&&reservedDirectory(child.name)))continue;
       }catch(e){reason=message(e);}
-      const matchesByCreator=new Map<number,{creatorId:number;creatorName:string;matchedName:string;matchKind:'canonical'|'alias'}>();
+      const matchesByCreator=new Map<number,{
+        creatorId:number;
+        creatorName:string;
+        matchedName:string;
+        matchKind:'canonical'|'alias';
+        owningVolumeId?:number|null;
+        owningVolumeName?:string|null;
+        owningVolumeCanDirectWebIngest?:boolean|null;
+        owningVolumeDisabledReason?:string|null;
+      }>();
       for(const row of names.filter(row=>normalize(String(row.matchedName))===normalize(entry.name))) {
         const creatorId=Number(row.creatorId),matchKind=String(row.matchKind) as 'canonical'|'alias';
-        if(!matchesByCreator.has(creatorId)||matchKind==='canonical')matchesByCreator.set(creatorId,{
-          creatorId,creatorName:String(row.creatorName),matchedName:String(row.matchedName),matchKind});
+        if(!matchesByCreator.has(creatorId)||matchKind==='canonical'){
+          const owningVolumeId=this.creatorOwningVolumeId(creatorId);
+          const owningVol=owningVolumeId!==null?volSummaryById.get(owningVolumeId):undefined;
+          matchesByCreator.set(creatorId,{
+            creatorId,
+            creatorName:String(row.creatorName),
+            matchedName:String(row.matchedName),
+            matchKind,
+            ...(owningVolumeId!==null?{
+              owningVolumeId,
+              owningVolumeName:owningVol?.displayName??null,
+              owningVolumeCanDirectWebIngest:owningVol?.canDirectWebIngest??null,
+              owningVolumeDisabledReason:owningVol?.webIngestDisabledReason??null
+            }:{})
+          });
+        }
       }
       const matches=[...matchesByCreator.values()];
       items.push({name:entry.name,selectable:!reason,reason,matches});
     }
-    return {...this.settings(),items};
+    return {...baseSettings,waitingRoot:root,galleryRoot:volCtx.galleryRoot,activeVolumeId:volCtx.volumeId,items};
   }
   creators(q='',page=1,pageSize=20) {
     page=Math.max(1,page);pageSize=Math.max(1,Math.min(50,pageSize));const query=q.trim().toLocaleLowerCase();
@@ -207,7 +415,25 @@ export class LocalAdmissionWebService {
       (SELECT 1 FROM archive_catalog_creator_aliases a WHERE a.creator_id=c.id AND instr(lower(a.alias),?)>0))`;
     const args=[query,query,query],total=Number(this.db.prepare(`SELECT COUNT(*) n FROM archive_catalog_creators c WHERE ${where}`).get(...args)!.n);
     const rows=this.db.prepare(`SELECT c.id,c.canonical_name name FROM archive_catalog_creators c WHERE ${where} ORDER BY c.canonical_name,c.id LIMIT ? OFFSET ?`).all(...args,pageSize,(page-1)*pageSize);
-    return {page,pageSize,total,items:rows.map(row=>({id:Number(row.id),name:String(row.name),aliases:this.db.prepare('SELECT alias FROM archive_catalog_creator_aliases WHERE creator_id=? ORDER BY alias').all(row.id).map(a=>String(a.alias))}))};
+    const volSummaryById=new Map(this.volumeSummaries().volumes.map(v=>[v.id,v]));
+    return {page,pageSize,total,items:rows.map(row=>{
+      const creatorId=Number(row.id);
+      const owningVolumeId=this.creatorOwningVolumeId(creatorId);
+      const owningVol=owningVolumeId!==null?volSummaryById.get(owningVolumeId):undefined;
+      return {
+        id:creatorId,
+        name:String(row.name),
+        aliases:this.db.prepare('SELECT alias FROM archive_catalog_creator_aliases WHERE creator_id=? ORDER BY alias').all(row.id).map(a=>String(a.alias)),
+        ...(owningVolumeId!==null?{
+          owningVolumeId,
+          owningVolumeName:owningVol?.displayName??null,
+          owningVolumeOnline:owningVol?.online??null,
+          owningVolumeWritable:owningVol?.writable??null,
+          owningVolumeCanDirectWebIngest:owningVol?.canDirectWebIngest??null,
+          owningVolumeDisabledReason:owningVol?.webIngestDisabledReason??null
+        }:{})
+      };
+    })};
   }
   private workFact(id:number) { return hash({work:this.db.prepare('SELECT id,creator_id,display_title,primary_local_work_id,title_policy FROM archive_catalog_works WHERE id=?').get(id),
     copies:this.db.prepare(`SELECT l.id,l.work_id,l.post_id,l.is_active,l.identity_policy,l.absolute_path,p.is_deleted,p.is_trashed
@@ -253,7 +479,9 @@ export class LocalAdmissionWebService {
     return row?this.choice(row,version):null;
   }
   private async preparePreview(raw:unknown):Promise<PreparedPreview> {
-    const scope=webPreviewSchema.parse(raw);this.creator(scope.creatorId);const root=await this.validateRoot();
+    const scope=webPreviewSchema.parse(raw);this.creator(scope.creatorId);
+    const volCtx=this.resolveVolumeContext({creatorId:scope.creatorId,targetVolumeId:scope.targetVolumeId});
+    const root=await this.validateRoot(volCtx.waitingRoot,volCtx.galleryRoot);
     const inputRoot=path.join(root,scope.parent);await strictDirectory(inputRoot);await assertPathInsideLocalIngestRoot(root,inputRoot,{directChild:true});
     const siblings=await this.siblingEntries(inputRoot);
     if(new Set(scope.directories.map(d=>process.platform==='win32'?d.toLowerCase():d)).size!==scope.directories.length)throw new AdmissionWebError('选择了重复目录',400);
@@ -263,7 +491,7 @@ export class LocalAdmissionWebService {
     const getChoice=(workId:number)=>{if(!choiceCache.has(workId))choiceCache.set(workId,this.workChoice(workId,scope.creatorId,version));return choiceCache.get(workId);};
     for(const name of scope.directories){
       try {
-        const preview=await this.admission.preview({...scope,inputRoot,directories:[name]});creatorDirectory=preview.creatorDirectory;
+        const preview=await this.admission.preview({...scope,targetVolumeId:volCtx.volumeId,inputRoot,directories:[name]});creatorDirectory=preview.creatorDirectory;
         const item=preview.items[0]!;
         const evidence=titleCandidates.find(name);
         for(const candidate of item.review.candidates as unknown as {workId:number;title:string}[]){
@@ -306,7 +534,7 @@ export class LocalAdmissionWebService {
         if(item.summary.group!=='D')item.summary.group='C';
       }
     }
-    const context:Context={galleryRoot:this.galleryRoot,creatorDirectory,parent:scope.parent,waitingRoot:root,workFacts:{},sourceFacts:{}};
+    const context:Context={galleryRoot:volCtx.galleryRoot,creatorDirectory,parent:scope.parent,waitingRoot:root,targetVolumeId:volCtx.volumeId,...(volCtx.volumeUuid?{targetVolumeUuid:volCtx.volumeUuid}:{}),workFacts:{},sourceFacts:{}};
     for(const w of this.db.prepare('SELECT id FROM archive_catalog_works WHERE creator_id=?').all(scope.creatorId))context.workFacts[String(w.id)]=this.workFact(Number(w.id));
     for(const s of this.db.prepare('SELECT s.id FROM archive_catalog_source_works s JOIN archive_catalog_works w ON w.id=s.work_id WHERE w.creator_id=?').all(scope.creatorId))context.sourceFacts[String(s.id)]=this.sourceFact(Number(s.id));
     // Keys are fresh on every draft. The review facts, including Works selected
@@ -335,8 +563,13 @@ export class LocalAdmissionWebService {
       // BEGIN IMMEDIATE already encloses every caller. Refuse stale recall
       // rather than saving a false A-group after an asynchronous inventory.
       if(!titleCandidates.unchanged())throw new AdmissionWebError('核对期间博主名称、别名或已有作品目录信息发生变化，请重新核对。');
-      this.db.prepare(`INSERT INTO local_admission_web_batches(id,creator_id,input_root,source_evidence_id,state,created_at,updated_at,context_json)
-        VALUES(?,?,?,?,'draft',?,?,?)`).run(id,scope.creatorId,inputRoot,scope.sourceEvidenceId??null,now(),now(),JSON.stringify(context));
+      if(tableHasColumn(this.db,'local_admission_web_batches','target_volume_id')){
+        this.db.prepare(`INSERT INTO local_admission_web_batches(id,creator_id,input_root,source_evidence_id,state,created_at,updated_at,context_json,target_volume_id,target_volume_uuid)
+          VALUES(?,?,?,?,'draft',?,?,?,?,?)`).run(id,scope.creatorId,inputRoot,scope.sourceEvidenceId??null,now(),now(),JSON.stringify(context),context.targetVolumeId??null,context.targetVolumeUuid??null);
+      }else{
+        this.db.prepare(`INSERT INTO local_admission_web_batches(id,creator_id,input_root,source_evidence_id,state,created_at,updated_at,context_json)
+          VALUES(?,?,?,?,'draft',?,?,?)`).run(id,scope.creatorId,inputRoot,scope.sourceEvidenceId??null,now(),now(),JSON.stringify(context));
+      }
       for(const [position,item] of items.entries())this.db.prepare('INSERT INTO local_admission_web_items(batch_id,item_key,position,summary_json,preview_json) VALUES(?,?,?,?,?)')
         .run(id,item.summary.key,position,JSON.stringify(item.summary),item.preview?JSON.stringify(item.preview):null);
   }
@@ -503,6 +736,7 @@ export class LocalAdmissionWebService {
     if(!selected.length||selected.some(r=>r.state))throw new AdmissionWebError('已开始移动的作品只能继续原计划；请选择尚未执行的项目重新预览');
     if(keys&&selected.length!==new Set(keys).size)throw new AdmissionWebError('选择项不属于本批次');
     const next=await this.preview({creatorId:batch.creator_id,parent:context.parent,directories:selected.map(r=>(JSON.parse(String(r.summary_json)) as Summary).sourceRelativePath),
+      ...(context.targetVolumeId?{targetVolumeId:context.targetVolumeId}:{}),
       ...(batch.source_evidence_id?{sourceEvidenceId:batch.source_evidence_id}:{})});
     const previous=batch.confirmed_json?admissionPlanSchema.safeParse(JSON.parse(batch.confirmed_json)):null;
     if(previous?.success){
@@ -574,13 +808,14 @@ export class LocalAdmissionWebService {
     this.collectionRow(id);
     // Saved scope only: reopening the range picker never inventories the disk
     // and does not silently include newly added or renamed directories.
-    const children=this.db.prepare(`SELECT b.id,b.creator_id,b.source_evidence_id,json_extract(b.context_json,'$.parent') parent
+    const children=this.db.prepare(`SELECT b.id,b.creator_id,b.source_evidence_id,json_extract(b.context_json,'$.parent') parent,json_extract(b.context_json,'$.targetVolumeId') target_volume_id
       FROM local_admission_web_collection_batches c JOIN local_admission_web_batches b ON b.id=c.batch_id
       WHERE c.collection_id=? ORDER BY c.position`).all(id);
+    const includeMultiVolume = hasSecondaryVolumeData(this.db);
     return {scopes:children.map(child=>({creatorId:Number(child.creator_id),parent:String(child.parent),
       directories:this.db.prepare('SELECT summary_json FROM local_admission_web_items WHERE batch_id=? ORDER BY position').all(child.id)
         .map(item=>(JSON.parse(String(item.summary_json)) as Summary).sourceRelativePath),
-      acceptExistingVersion:true,...(child.source_evidence_id==null?{}:{sourceEvidenceId:Number(child.source_evidence_id)})}))};
+      acceptExistingVersion:true,...(child.target_volume_id==null||(!includeMultiVolume&&Number(child.target_volume_id)===PRIMARY_VOLUME_ID)?{}:{targetVolumeId:Number(child.target_volume_id)}),...(child.source_evidence_id==null?{}:{sourceEvidenceId:Number(child.source_evidence_id)})}))};
   }
   private assertDraftCollection(id:string) {
     const record=this.collectionRow(id);
@@ -645,7 +880,7 @@ export class LocalAdmissionWebService {
     const report:DirectoryRefresh={added:[],removed:[],warnings:[]};
     const prepared:PreparedPreview[]=[];
     const empty:PreparedPreview[]=[];
-    const observations:{inputRoot:string;entries:Awaited<ReturnType<LocalAdmissionWebService['refreshEntries']>>}[]=[];
+    const observations:{inputRoot:string;waitingRoot:string;galleryRoot:string;entries:Awaited<ReturnType<LocalAdmissionWebService['refreshEntries']>>}[]=[];
     const normalize=(name:string)=>process.platform==='win32'?name.toLowerCase():name;
     for(const scope of this.collectionScope(id).scopes){
       this.assertCreatorIdle(scope.creatorId);
@@ -653,8 +888,9 @@ export class LocalAdmissionWebService {
         JOIN local_admission_web_batches b ON b.id=c.batch_id WHERE c.collection_id=? AND b.creator_id=?`).get(id,scope.creatorId)!;
       const context=JSON.parse(String(old.context_json)) as Context;
       const unresolvedScope=this.scopeReviewPaths(String(old.id));
-      const inputRoot=path.join(this.settings().waitingRoot,scope.parent);
-      if(!same(inputRoot,String(old.input_root))||!same(this.settings().waitingRoot,context.waitingRoot))
+      const volCtx=this.resolveVolumeContext({creatorId:scope.creatorId,targetVolumeId:context.targetVolumeId});
+      const inputRoot=path.join(volCtx.waitingRoot,scope.parent);
+      if(!same(inputRoot,String(old.input_root))||!same(volCtx.waitingRoot,context.waitingRoot))
         throw new AdmissionWebError('等待区设置已改变，请从选择范围核对原目录，不能自动改用新位置');
       const later=laterAdmissionCompletions(this.db,[String(old.id)]);
       const covered=new Set(this.db.prepare("SELECT item_key,json_extract(summary_json,'$.sourceRelativePath') relative FROM local_admission_web_items WHERE batch_id=?").all(old.id)
@@ -662,7 +898,7 @@ export class LocalAdmissionWebService {
       if(scope.directories.length&&scope.directories.every(name=>covered.has(normalize(name)))){
         report.warnings.push(`${scope.parent}：原范围已在后续批次完成，未重新读取或加入本次核对。`);continue;
       }
-      const observed=await this.refreshEntries(inputRoot);observations.push({inputRoot,entries:observed});
+      const observed=await this.refreshEntries(inputRoot,volCtx.waitingRoot,volCtx.galleryRoot);observations.push({inputRoot,waitingRoot:volCtx.waitingRoot,galleryRoot:volCtx.galleryRoot,entries:observed});
       const entries=observed??[],byName=new Map(entries.map(entry=>[normalize(entry.name),entry]));
       if(observed===null)report.warnings.push(`${scope.parent}：等待区父目录已不存在，原预览保留；本次没有移动或删除文件。`);
       const selected=new Set(scope.directories.map(normalize));
@@ -700,20 +936,20 @@ export class LocalAdmissionWebService {
     }
     if(!prepared.length)prepared.push(...empty);
     if(!prepared.length)throw new AdmissionWebError('本批博主下没有可核对的作品目录，原草稿保留；请先完成目录整理或调整导入范围');
-    for(const observation of observations)if(hash(observation.entries)!==hash(await this.refreshEntries(observation.inputRoot)))
+    for(const observation of observations)if(hash(observation.entries)!==hash(await this.refreshEntries(observation.inputRoot,observation.waitingRoot,observation.galleryRoot)))
       throw new AdmissionWebError('重新读取期间目录范围发生变化，请待整理结束后重试；原草稿保持');
     this.assertIdle();for(const child of prepared)this.assertCreatorIdle(child.scope.creatorId);
     prepared[0]!.context.directoryRefresh=report;
     return prepared;
   }
-  private async refreshEntries(inputRoot:string) {
-    const root=await this.validateRoot();
+  private async refreshEntries(inputRoot:string,waitingRoot=this.storedPrimaryWaitingRoot(),galleryRoot=this.galleryRoot) {
+    const root=await this.validateRoot(waitingRoot,galleryRoot);
     if(!same(path.dirname(inputRoot),root))throw new AdmissionWebError('等待区范围已改变，请重新选择目录');
     try{await fs.lstat(inputRoot);}catch(error){
       if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;
       // A missing child is a scope change, not proof that a disconnected root
       // or inaccessible drive is an empty waiting area.
-      await this.validateRoot();return null;
+      await this.validateRoot(waitingRoot,galleryRoot);return null;
     }
     await strictDirectory(inputRoot);await assertPathInsideLocalIngestRoot(root,inputRoot,{directChild:true});
     return this.siblingEntries(inputRoot);
@@ -786,8 +1022,10 @@ export class LocalAdmissionWebService {
     const scopes=new Map<string,z.infer<typeof webPreviewSchema>>();
     for(const item of remaining){
       this.assertCreatorIdle(item.creatorId);
-      if(!same(path.join(this.settings().waitingRoot,item.context.parent),item.inputRoot))throw new AdmissionWebError('等待区设置已改变，请从选择范围核对原目录，不能自动改用新位置');
-      if(!scopes.has(item.batchId))scopes.set(item.batchId,{creatorId:item.creatorId,parent:item.context.parent,directories:[],sourceEvidenceId:item.sourceEvidenceId,acceptExistingVersion:true});
+      const originCtx=JSON.parse(this.row(item.batchId).context_json) as Context;
+      const volCtx=this.resolveVolumeContext({creatorId:item.creatorId,targetVolumeId:originCtx.targetVolumeId});
+      if(!same(path.join(volCtx.waitingRoot,item.context.parent),item.inputRoot))throw new AdmissionWebError('等待区设置已改变，请从选择范围核对原目录，不能自动改用新位置');
+      if(!scopes.has(item.batchId))scopes.set(item.batchId,{creatorId:item.creatorId,parent:item.context.parent,directories:[],sourceEvidenceId:item.sourceEvidenceId,acceptExistingVersion:true,...(originCtx.targetVolumeId?{targetVolumeId:originCtx.targetVolumeId}:{})});
       scopes.get(item.batchId)!.directories.push(item.summary.sourceRelativePath);
     }
     const prepared=await this.prepareCollectionPreview({scopes:[...scopes.values()]});
@@ -922,7 +1160,7 @@ export class LocalAdmissionWebService {
             this.db.prepare("UPDATE local_admission_web_batches SET state='running',updated_at=? WHERE id=? AND owner_token=?").run(now(),childId,token);
             try{
               const plan=admissionPlanSchema.parse(JSON.parse(child.confirmed_json!));
-              await strictDirectory(plan.inputRoot);await strictDirectory(plan.galleryRoot);this.creator(plan.creatorId);this.assertCreatorIdle(plan.creatorId);
+              this.creator(plan.creatorId);this.assertCreatorIdle(plan.creatorId);
               const result=await this.admission.apply(plan,{continueReviewable:true});
               this.db.prepare('UPDATE local_admission_web_batches SET state=?,error=?,updated_at=? WHERE id=? AND owner_token=?')
                 .run(result.completed?'completed':'needs_review',result.completed?null:'部分图集需要核对；其余独立图集已按原计划执行',now(),childId,token);
@@ -972,14 +1210,15 @@ export class LocalAdmissionWebService {
   private async prepareExecution(id:string,request:z.infer<typeof webExecuteSchema>):Promise<PreparedExecution> {
     const batch=this.row(id);if(batch.confirmed_json||batch.state!=='draft')throw new AdmissionWebError('本批次已有不可变确认计划，请继续原计划');
     const context=JSON.parse(batch.context_json) as Context;
-    if(!same(context.waitingRoot,this.settings().waitingRoot)||!same(context.galleryRoot,this.galleryRoot))throw new AdmissionWebError('配置已改变，请重新预览');
+    const volCtx=this.resolveVolumeContext({creatorId:batch.creator_id,targetVolumeId:context.targetVolumeId});
+    if(!same(context.waitingRoot,volCtx.waitingRoot)||!same(context.galleryRoot,volCtx.galleryRoot))throw new AdmissionWebError('配置已改变，请重新预览');
     const saved=this.db.prepare('SELECT item_key,preview_json,summary_json FROM local_admission_web_items WHERE batch_id=? ORDER BY position').all(id);
     const actions=new Map(request.actions.map(a=>[a.key,a]));
     if(actions.size!==request.actions.length||actions.size!==saved.length||saved.some(s=>!actions.has(String(s.item_key))))throw new AdmissionWebError('确认必须覆盖本批准确项目；未处理项请选择跳过或暂缓',400);
     const items:AdmissionPlan['items']=[];
     const selected=saved.filter(s=>!['skip','defer'].includes(actions.get(String(s.item_key))!.action));
     this.assertNotCompletedLater(id,selected.map(row=>String(row.item_key)));
-    await this.validateRoot();await strictDirectory(batch.input_root);this.creator(batch.creator_id);
+    await this.validateRoot(volCtx.waitingRoot,volCtx.galleryRoot);await strictDirectory(batch.input_root);this.creator(batch.creator_id);
     const visited=new Set<string>();const visiting=new Set<string>();
     const add=(key:string)=>{
       if(visited.has(key))return;if(visiting.has(key))throw new AdmissionWebError('同套引用不能形成循环');visiting.add(key);
@@ -1017,17 +1256,19 @@ export class LocalAdmissionWebService {
     for(const row of selected)add(String(row.item_key));
     const group=(item:AdmissionPlan['items'][number]):string=>{const identity=item.identity;return identity.kind==='existing'?`work:${identity.workId}`:identity.kind==='same-as'?group(items.find(i=>i.key===identity.itemKey)!):item.key;};
     const primaries=new Set<string>();for(const item of items)if(item.primary){const g=group(item);if(primaries.has(g))throw new AdmissionWebError('同一作品只能选择一份主副本');primaries.add(g);}
-    const plan=items.length?admissionPlanSchema.parse({version:1,planId:id,confirmed:true,creatorId:batch.creator_id,inputRoot:batch.input_root,galleryRoot:this.galleryRoot,creatorDirectory:context.creatorDirectory,
+    const plan=items.length?admissionPlanSchema.parse({version:1,planId:id,confirmed:true,creatorId:batch.creator_id,inputRoot:batch.input_root,galleryRoot:volCtx.galleryRoot,creatorDirectory:context.creatorDirectory,
+      ...(volCtx.volumeId&&volCtx.volumeUuid?{targetVolumeId:volCtx.volumeId,targetVolumeUuid:volCtx.volumeUuid}:{}),
       ...(batch.source_evidence_id?{sourceEvidenceId:batch.source_evidence_id}:{}),...(request.advertisementDisposition?{advertisementDisposition:request.advertisementDisposition}:{}),items}):null;
     return {batch,request,plan,saved};
   }
   private assertPreparedCurrent(prepared:PreparedExecution) {
     const {batch,plan}=prepared,current=this.row(batch.id),context=JSON.parse(batch.context_json) as Context;
     if(current.confirmed_json||current.state!=='draft')throw new AdmissionWebError('该批次已被另一请求确认');
-    if(!same(context.waitingRoot,this.settings().waitingRoot)||!same(context.galleryRoot,this.galleryRoot))throw new AdmissionWebError('配置已改变，请重新预览');
+    const volCtx=this.resolveVolumeContext({creatorId:batch.creator_id,targetVolumeId:context.targetVolumeId});
+    if(!same(context.waitingRoot,volCtx.waitingRoot)||!same(context.galleryRoot,volCtx.galleryRoot))throw new AdmissionWebError('配置已改变，请重新预览');
     this.creator(batch.creator_id);this.assertCreatorIdle(batch.creator_id);
     this.assertNotCompletedLater(batch.id,plan?.items.map(item=>item.key)??[]);
-    if(plan){try{assertNewAdmissionOwnership(this.db,plan);}catch(error){throw confirmationOwnershipError(error);}}
+    if(plan){try{assertNewAdmissionOwnership(this.db,{...plan,targetVolumeId:volCtx.volumeId});}catch(error){throw confirmationOwnershipError(error);}}
     for(const item of plan?.items??[]) {
       if(item.identity.kind==='existing'&&context.workFacts[String(item.identity.workId)]!==this.workFact(item.identity.workId!))throw new AdmissionWebError('准备期间作品身份已变化，请重新预览');
       if(item.acceptVersions.some(a=>context.sourceFacts[String(a.sourceWorkId)]!==this.sourceFact(a.sourceWorkId)))throw new AdmissionWebError('准备期间来源或任务已变化，请重新预览');
@@ -1088,7 +1329,7 @@ export class LocalAdmissionWebService {
       },30_000);
       heartbeat.unref?.();
       this.db.prepare("UPDATE local_admission_web_batches SET state='running',updated_at=? WHERE id=? AND owner_token=?").run(now(),id,token);
-      try {await strictDirectory(plan.inputRoot);await strictDirectory(plan.galleryRoot);this.assertCreatorIdle(plan.creatorId);
+      try {this.assertCreatorIdle(plan.creatorId);
         const result=await this.admission.apply(plan,{continueReviewable:true});this.db.prepare('UPDATE local_admission_web_batches SET state=?,error=?,updated_at=? WHERE id=? AND owner_token=?')
           .run(result.completed?'completed':'needs_review',result.completed?null:'部分图集需要核对；其余独立图集已按原计划执行',now(),id,token);
         try{if(result.completed){this.assertIdle(id);await runAdmissionCollectionExclusive(this.db,()=>this.finalizeParent(id,()=>{this.assertIdle(id,undefined,true);this.assertCreatorIdle(plan.creatorId);}));}}

@@ -1659,6 +1659,8 @@
             />
           </section>
 
+          <StorageVolumesPanel @changed="refreshHealthAndStatus" />
+
           <ApplicationRecoveryPanel />
 
           <!-- Danger Zone -->
@@ -2157,6 +2159,76 @@
                     </div>
                   </div>
                 </div>
+
+                <div
+                  v-if="diagnostics.storageVolumes && diagnostics.storageVolumes.length > 0"
+                  class="rounded-[0.95rem] border border-border bg-surface-alt p-4 grid gap-2.5"
+                  data-test="diagnostics-storage-volumes"
+                >
+                  <h3 class="m-0 text-[0.82rem] font-bold tracking-[0.06em] uppercase text-muted">
+                    {{ t('storageVolumes.diagnostics.volumesHeading') }}
+                  </h3>
+                  <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div
+                      v-for="sv in diagnostics.storageVolumes"
+                      :key="sv.id"
+                      class="rounded-[0.8rem] border px-3.5 py-2.5 grid gap-1 bg-surface"
+                      :class="
+                        sv.blocked
+                          ? 'border-[var(--status-danger-border)]'
+                          : !sv.online || sv.state === 'disabled'
+                            ? 'border-[var(--status-warning-border)]'
+                            : 'border-border'
+                      "
+                      :data-test="`diagnostics-storage-volume-${sv.id}`"
+                    >
+                      <div class="flex items-center justify-between gap-2">
+                        <span class="text-[0.84rem] font-semibold text-text">
+                          {{ sv.displayName }}
+                        </span>
+                        <span class="inline-flex items-center rounded-full px-2 py-0.5 text-[0.7rem] font-bold border border-border bg-surface-alt text-muted">
+                          {{ t(`storageVolumes.states.${sv.state}`) }}
+                        </span>
+                      </div>
+                      <span class="text-[0.78rem] text-muted">
+                        {{ t('storageVolumes.stats.folders', { count: sv.indexedFolderCount }) }} ·
+                        {{ t('storageVolumes.stats.images', { count: sv.indexedImageCount }) }}
+                      </span>
+                      <span v-if="sv.sanitizedReason" class="text-[0.76rem] text-[var(--status-warning-strong)]">
+                        {{ sv.sanitizedReason }}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div
+                  v-if="diagnostics.backupStorage"
+                  class="rounded-[0.95rem] border border-border bg-surface-alt p-4 flex flex-wrap items-center justify-between gap-2"
+                  data-test="diagnostics-backup-storage"
+                >
+                  <span class="text-[0.82rem] font-bold tracking-[0.06em] uppercase text-muted">
+                    {{ t('storageVolumes.diagnostics.backupHeading') }}
+                  </span>
+                  <div class="flex items-center gap-2 text-[0.82rem]">
+                    <span
+                      class="inline-flex items-center rounded-full px-2.5 py-0.5 text-[0.72rem] font-bold border"
+                      :class="
+                        diagnostics.backupStorage.available
+                          ? 'border-[rgba(var(--accent-rgb),0.3)] bg-[rgba(var(--accent-rgb),0.08)] text-accent-strong'
+                          : 'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-strong)]'
+                      "
+                    >
+                      {{
+                        diagnostics.backupStorage.available
+                          ? t('storageVolumes.diagnostics.backupAvailable')
+                          : t('storageVolumes.diagnostics.backupUnavailable')
+                      }}
+                    </span>
+                    <span v-if="diagnostics.backupStorage.sanitizedReason" class="text-muted">
+                      {{ diagnostics.backupStorage.sanitizedReason }}
+                    </span>
+                  </div>
+                </div>
               </template>
             </div>
           </section>
@@ -2232,6 +2304,7 @@ import { useRoute } from 'vue-router';
 
 import ConfirmDialog from '../components/ConfirmDialog.vue';
 import ApplicationRecoveryPanel from '../components/ApplicationRecoveryPanel.vue';
+import StorageVolumesPanel from '../components/settings/StorageVolumesPanel.vue';
 import CompanionGrantPanel from '../components/CompanionGrantPanel.vue';
 import ScanActivityContent from '../components/ScanActivityContent.vue';
 import TechnicalErrorNotice from '../components/TechnicalErrorNotice.vue';
@@ -3149,6 +3222,7 @@ const rebuildActionDisabled = computed(
   () =>
     waitingForInitialStatus.value ||
     appStore.isLibraryUnavailable ||
+    appStore.hasOfflineVolumes ||
     isHealthBlockingRebuild.value ||
     appStore.isScanning ||
     requestingScan.value ||
@@ -3274,6 +3348,10 @@ const rebuildActionNote = computed(() => {
 
   if (appStore.isLibraryUnavailable || isHealthBlockingRebuild.value) {
     return effectiveUnavailableReason.value;
+  }
+
+  if (appStore.hasOfflineVolumes) {
+    return t('offlineUx.rebuildBlockedOfflineVolumes');
   }
 
   if (isLibraryRebuildActive.value) {

@@ -1678,5 +1678,103 @@
     "completedWithErrors": "Escaneo completado con errores.",
     "failed": "No se pudo completar el escaneo.",
     "cancelled": "Escaneo cancelado. Se conservó el trabajo completado."
+  },
+  "storageVolumes": {
+    "title": "Volúmenes de almacenamiento",
+    "description": "Administra unidades locales de la biblioteca, reasignación de letras de unidad y traslados de creadores entre volúmenes.",
+    "refresh": "Actualizar",
+    "addVolume": "Añadir volumen",
+    "batchRebind": "Intercambio masivo de rutas",
+    "loading": "Cargando volúmenes de almacenamiento…",
+    "empty": "No hay volúmenes registrados.",
+    "primaryBadge": "Principal",
+    "defaultIngestBadge": "Ingesta predeterminada",
+    "readOnlyBadge": "Archivo solo lectura",
+    "pausedBadge": "Sincronización y escritura pausadas (Solo lectura)",
+    "states": {
+      "online_verified": "En línea · Verificado",
+      "online_uninitialized": "En línea · Sin inicializar",
+      "offline_preserved": "Sin conexión (Caché disponible)",
+      "disabled": "Sincronización y escritura pausadas (Solo lectura)",
+      "identity_mismatch_blocked": "Conflicto de identidad (Bloqueado)",
+      "empty_review_blocked": "Volumen vacío (Requiere revisión)",
+      "overlap_blocked": "Ruta superpuesta (Bloqueado)",
+      "drive_letter_rebind_required": "Requiere reasignar unidad"
+    },
+    "stats": {
+      "folders": "{count} carpetas",
+      "images": "{count} archivos",
+      "root": "Ubicación",
+      "staging": "Zona temporal en el mismo disco",
+      "configured": "Configurada",
+      "notConfigured": "Sin configurar"
+    },
+    "actions": {
+      "scan": "Escanear volumen",
+      "rebind": "Reasignar ruta",
+      "setDefaultIngest": "Fijar como ingesta predeterminada",
+      "pause": "Pausar sincronización y escritura (Solo lectura)",
+      "resume": "Reanudar volumen",
+      "upgradeAnchor": "Escribir ancla de identidad v2",
+      "remove": "Quitar volumen"
+    },
+    "secondaryNoStagingHint": "Admite escaneo, navegación y traslado manual; la ingesta web directa requiere una carpeta temporal en el mismo disco.",
+    "envDriftTitle": "GALLERY_ROOT de inicio difiere del volumen principal activo",
+    "conflictsTitle": "Carpetas duplicadas de creador entre volúmenes ({count})",
+    "rebindCandidatesTitle": "Traslados de creador detectados entre volúmenes ({count})",
+    "rebindCreatorAction": "Verificar y reasignar creador",
+    "addForm": {
+      "title": "Añadir volumen de almacenamiento secundario",
+      "displayName": "Nombre visible",
+      "rootPath": "Ruta raíz absoluta de la biblioteca",
+      "accessMode": "Modo de acceso",
+      "readWrite": "Lectura / Escritura",
+      "readOnlyArchive": "Archivo solo lectura",
+      "waitingRootPath": "Carpeta de espera en el mismo disco (opcional, para admisión web)",
+      "processingRootPath": "Carpeta de procesamiento en el mismo disco (opcional, para ingesta)",
+      "writeIdentityAnchor": "Escribir archivo de ancla de identidad v2 (.cosgallery-volume.json)",
+      "submit": "Añadir volumen",
+      "cancel": "Cancelar"
+    },
+    "rebindModal": {
+      "title": "Reasignar ruta del volumen",
+      "batchTitle": "Reasignación masiva de letras de unidad",
+      "description": "Actualiza las rutas de montaje sin modificar la tabla de medios ni borrar las cachés.",
+      "nextRootPath": "Nueva ruta raíz absoluta",
+      "nextWaitingRootPath": "Nueva carpeta de espera (opcional)",
+      "nextProcessingRootPath": "Nueva carpeta de procesamiento (opcional)",
+      "preflight": "Ejecutar verificación previa",
+      "commit": "Confirmar reasignación",
+      "proofLevel": "Nivel de prueba de identidad",
+      "zeroImageWrites": "Filas de medios modificadas: 0 (metadatos y caché preservados)",
+      "cancel": "Cerrar"
+    },
+    "creatorRebindModal": {
+      "title": "Reasignar creador entre volúmenes",
+      "description": "Transfiere el índice del creador después de mover manualmente su carpeta a otro disco.",
+      "sourceOfflineConfirm": "Confirmo que el volumen origen está desconectado y la carpeta del creador se trasladó completa al destino.",
+      "preflight": "Verificar destino y muestrear archivos",
+      "commit": "Confirmar reasignación entre volúmenes",
+      "sampleSummary": "Verificados {matched} / {sampled} archivos muestreados (total {total}; cambios mtime: {drift})",
+      "cancel": "Cerrar"
+    },
+    "diagnostics": {
+      "volumesHeading": "Volúmenes registrados de la biblioteca",
+      "backupHeading": "Almacenamiento de copias de seguridad",
+      "backupAvailable": "Disponible",
+      "backupUnavailable": "No disponible"
+    }
+  },
+  "offlineUx": {
+    "volumeOfflineTooltip": "El volumen «{name}» está desconectado; la vista previa en caché sigue disponible.",
+    "volumeDisabledTooltip": "El volumen «{name}» tiene la sincronización y escritura pausadas (solo lectura).",
+    "volumeReadOnlyTooltip": "El volumen «{name}» es un volumen de archivo de solo lectura.",
+    "volumeBlockedTooltip": "El volumen «{name}» está bloqueado y requiere revisión.",
+    "originalUnavailable": "El archivo original no está disponible mientras el volumen esté desconectado",
+    "deleteUnavailable": "No se puede eliminar ni restaurar mientras el volumen esté desconectado o en solo lectura",
+    "mediaOfflineHint": "El volumen está desconectado y falta la caché local.",
+    "mediaDisabledHint": "El volumen tiene la sincronización y escritura pausadas.",
+    "mediaBlockedHint": "El acceso al volumen está bloqueado por conflicto de identidad.",
+    "rebuildBlockedOfflineVolumes": "Reconstruir todo el índice requiere que todos los volúmenes habilitados estén en línea."
   }
 }

@@ -1,10 +1,13 @@
 import { DatabaseSync } from 'node:sqlite';
 
 import { databaseManager, runInWriteTransaction } from '../db/database.js';
+import { tableExists, tableHasColumn } from '../db/schema-compat.js';
+import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER } from '../db/storage-volume-bootstrap.js';
 import { RequestInputError } from '../utils/request-input-error.js';
 import {directShareMetadata,currentBaiduDeliverySql} from './archive-baidu-delivery.js';
 import { preserveDownloadStagedAt, recordDownloadStagedAt } from './archive-download-activity.js';
 import { acquisitionHeldSql, fulfillmentValidSql, sourceNeedsAcquisitionSql } from './archive-local-fulfillment-service.js';
+import { volumeRegistryService } from './volume-registry-service.js';
 import { workRemovedSql } from './work-removal-guards.js';
 
 export type ArchiveDownloadTaskStatus =
@@ -517,9 +520,63 @@ export class ArchiveDownloadTaskService {
     const timestamp = nowIso();
 
     return this.withImmediateWrite('claim_download_tasks', () => {
+      const hasVolumeGuard =
+        tableExists(this.database, 'storage_volumes')
+        && tableHasColumn(this.database, 'archive_catalog_local_creator_folders', 'volume_id');
+      const runtimeBlockedVolumeIds: number[] = [];
+      if (hasVolumeGuard) {
+        // C6-05: Combine static DB flags with live O(1) verified-lease runtime state so tasks owned
+        // by offline_preserved, identity_mismatch_blocked, overlap_blocked, disabled, or read-only
+        // volumes are all consistently filtered in both auto-claim and seedTaskId paths.
+        const snapshot = volumeRegistryService.probeSnapshot(this.database, {
+          fullIdentityPreflight: false,
+          requireVerifiedIdentity: true,
+          readOnlyProbe: true
+        });
+        if (snapshot.hydrated) {
+          for (const info of snapshot.volumes) {
+            const staticBlocked =
+              info.volume.is_enabled === 0
+              || info.volume.is_writable === 0
+              || info.volume.access_mode !== 'read_write';
+            const isUninitializedSingleTestPlaceholder =
+              snapshot.volumes.length === 1
+              && info.volume.is_primary === 1
+              && info.volume.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER
+              && info.indexedFolderCount === 0
+              && !info.blocked;
+            const runtimeBlocked =
+              info.blocked
+              || (!isUninitializedSingleTestPlaceholder && (info.offlinePreserved || !info.online));
+            if (staticBlocked || runtimeBlocked) {
+              runtimeBlockedVolumeIds.push(Math.trunc(info.volume.id));
+            }
+          }
+        }
+      }
+      const runtimeBlockedSql =
+        runtimeBlockedVolumeIds.length > 0
+          ? ` OR lf.volume_id IN (${runtimeBlockedVolumeIds.join(',')})`
+          : '';
+      const creatorVolumeBlockedSql = hasVolumeGuard
+        ? `EXISTS (
+             SELECT 1
+             FROM archive_catalog_local_creator_folders lf
+             JOIN storage_volumes sv ON sv.id = lf.volume_id
+             WHERE lf.creator_id = works.creator_id
+               AND lf.is_active = 1
+               AND (
+                 sv.is_enabled = 0
+                 OR sv.is_writable = 0
+                 OR sv.access_mode <> 'read_write'${runtimeBlockedSql}
+               )
+           )`
+        : '0';
+
       if (options.seedTaskId !== undefined) {
         const target = this.database.prepare(`SELECT works.creator_id, tasks.provider,
             ${acquisitionHeldSql('source_works')} AS acquisition_held,
+            ${creatorVolumeBlockedSql} AS volume_blocked,
             creators.is_active AS creator_active, source_works.is_active AS source_active, collections.is_active AS collection_active,
             EXISTS (SELECT 1 FROM archive_catalog_deliveries deliveries WHERE deliveries.collection_id=collections.id
               AND deliveries.provider=tasks.provider AND ${currentBaiduDeliverySql('deliveries','tasks.target_filename')}) AS delivery_ready
@@ -528,9 +585,10 @@ export class ArchiveDownloadTaskService {
           JOIN archive_catalog_works works ON works.id=source_works.work_id
           JOIN archive_catalog_creators creators ON creators.id=works.creator_id
           JOIN archive_catalog_collections collections ON collections.id=source_works.collection_id
-          WHERE tasks.id=?`).get(options.seedTaskId) as {creator_id:number;provider:string;creator_active:number;source_active:number;collection_active:number;delivery_ready:number;acquisition_held:number}|undefined;
+          WHERE tasks.id=?`).get(options.seedTaskId) as {creator_id:number;provider:string;creator_active:number;source_active:number;collection_active:number;delivery_ready:number;acquisition_held:number;volume_blocked:number}|undefined;
         if (!target) throw new RequestInputError('指定暂存任务不存在。');
         if (target.acquisition_held) throw new RequestInputError('指定任务已有本地接受决定或待复核，不能再次领取。');
+        if (target.volume_blocked) throw new RequestInputError('该博主归属的存储卷当前离线、已停用（暂停同步与写入）、只读或身份异常，不能领取下载任务。');
         if (!target.creator_active || !target.source_active || !target.collection_active || !target.delivery_ready) {
           throw new RequestInputError('指定暂存任务的博主已停用或来源目录不可用，请先核验 Stage 1。');
         }
@@ -564,6 +622,7 @@ export class ArchiveDownloadTaskService {
            JOIN archive_catalog_creators creators ON creators.id = works.creator_id
            WHERE tasks.status IN ('pending', 'failed')
              AND NOT ${acquisitionHeldSql('source_works')}
+             AND NOT (${creatorVolumeBlockedSql})
              AND creators.is_active=1 AND source_works.is_active=1
              AND EXISTS (SELECT 1 FROM archive_catalog_collections c JOIN archive_catalog_deliveries d ON d.collection_id=c.id
                WHERE c.id=source_works.collection_id AND c.is_active=1 AND d.provider=tasks.provider

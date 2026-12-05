@@ -16,6 +16,11 @@ import { normalizeReviewPath } from './local-ingest-review-inventory.js';
 import { reviewPlanHash, type LocalIngestReviewPlan } from './local-ingest-review-plan.js';
 import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js';
 import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
+import { tableExists, tableHasColumn } from '../db/schema-compat.js';
+import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER, PRIMARY_VOLUME_ID, resolveVolumeIdByRootPath } from '../db/storage-volume-bootstrap.js';
+import { volumeRegistryService } from './volume-registry-service.js';
+import { assertVolumeWritable } from './volume-resolver.js';
+import { AdmissionPlanVolumeMismatchError } from './local-admission-plan-ownership.js';
 import { storageService } from './storage-service.js';
 import { shutdownCoordinator } from './shutdown-coordinator.js';
 import {
@@ -335,6 +340,55 @@ export class LocalReviewWebService {
     return file;
   }
 
+  private resolveAdmissionLiveRoots(plan: AdmissionPlan): { liveGalleryRoot: string; liveTargetPath: (item: AdmissionPlan['items'][number]) => string } {
+    const fold = (value: string) => (process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value));
+    if (!tableExists(this.db, 'storage_volumes')) {
+      if (fold(plan.galleryRoot) !== fold(this.galleryRoot)) throw new LocalReviewError('原计划正式图库配置已变化。');
+      return { liveGalleryRoot: path.resolve(this.galleryRoot), liveTargetPath: (item) => item.targetPath };
+    }
+    const snapshot = volumeRegistryService.probeSnapshot(this.db, {
+      fullIdentityPreflight: false,
+      requireVerifiedIdentity: true,
+      readOnlyProbe: true
+    });
+    if (!snapshot.hydrated) {
+      if (fold(plan.galleryRoot) !== fold(this.galleryRoot)) throw new LocalReviewError('原计划正式图库配置已变化。');
+      return { liveGalleryRoot: path.resolve(this.galleryRoot), liveTargetPath: (item) => item.targetPath };
+    }
+    let savedVolId: number | null = null;
+    let savedVolUuid: string | null = null;
+    if (tableHasColumn(this.db, 'archive_local_admission_plans', 'target_volume_id')) {
+      const saved = this.db
+        .prepare('SELECT target_volume_id, target_volume_uuid FROM archive_local_admission_plans WHERE plan_id=?')
+        .get(plan.planId) as { target_volume_id: number | null; target_volume_uuid: string | null } | undefined;
+      savedVolId = saved?.target_volume_id ?? null;
+      savedVolUuid = saved?.target_volume_uuid ?? null;
+    }
+    const byPath = resolveVolumeIdByRootPath(this.db, plan.galleryRoot);
+    const volumeId = plan.targetVolumeId ?? savedVolId ?? (byPath.matched ? byPath.volumeId : PRIMARY_VOLUME_ID);
+    const info = snapshot.volumes.find((entry) => entry.volume.id === volumeId);
+    if (!info) throw new AdmissionPlanVolumeMismatchError(`原计划指向的存储卷 #${volumeId} 不存在。`);
+    const expectedUuid = plan.targetVolumeUuid ?? savedVolUuid;
+    if (expectedUuid && info.volume.volume_uuid !== expectedUuid) {
+      throw new AdmissionPlanVolumeMismatchError('原计划的目标存储卷身份（UUID）与当前存储卷不一致。');
+    }
+    assertVolumeWritable(info);
+    const liveGalleryRoot = path.resolve(
+      info.volume.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER ? this.galleryRoot : info.volume.root_path
+    );
+    if (
+      fold(plan.galleryRoot) !== fold(liveGalleryRoot)
+      && !(expectedUuid && expectedUuid === info.volume.volume_uuid)
+      && !(info.volume.legacy_gallery_root && fold(plan.galleryRoot) === fold(info.volume.legacy_gallery_root))
+    ) {
+      throw new LocalReviewError('原计划正式图库配置已变化。');
+    }
+    return {
+      liveGalleryRoot,
+      liveTargetPath: (item) => path.join(liveGalleryRoot, plan.creatorDirectory, item.sourceRelativePath)
+    };
+  }
+
   private async inspect(sessionId: string) {
     const row = this.row(sessionId), target = localReviewTargetSchema.parse(JSON.parse(row.target_json));
     const overview = this.target(target, row.creator_id); if (!overview.eligible) throw new LocalReviewError(overview.reason!);
@@ -347,10 +401,11 @@ export class LocalReviewWebService {
       for (const file of plan.files) baseline.files.push(await this.classify(baseline.root, file.relativePath, file.size, true));
     } else {
       const data = this.folderState(target, row.creator_id);
-      if (path.resolve(data.plan.galleryRoot) !== path.resolve(this.galleryRoot)) throw new LocalReviewError('原计划正式图库配置已变化。');
-      await safePath(this.galleryRoot, data.item.targetPath);
-      const inventory = await inventoryAdmissionDirectory(data.item.targetPath);
-      baseline = { title: overview.title, root: data.item.targetPath,
+      const { liveGalleryRoot, liveTargetPath } = this.resolveAdmissionLiveRoots(data.plan);
+      const targetDir = liveTargetPath(data.item);
+      await safePath(liveGalleryRoot, targetDir);
+      const inventory = await inventoryAdmissionDirectory(targetDir);
+      baseline = { title: overview.title, root: targetDir,
         quarantineRoot: path.join(data.plan.inputRoot, '.local-review-attachments'), files: [], admission: data.plan,
         contentHash: data.contentHash, inventory };
       for (const file of inventory) if (file.kind !== 'directory') baseline.files.push(await this.classify(baseline.root, file.relativePath, file.size, false));
@@ -493,9 +548,11 @@ export class LocalReviewWebService {
       && !removed.has(entry.relativePath) && !data.item.approvedAds.includes(entry.relativePath));
     // The original engine verified the full manifest before completion. Check the precise
     // retained destinations here too: choices alone are not proof that a file was preserved.
+    const { liveTargetPath } = this.resolveAdmissionLiveRoots(data.plan);
+    const liveDir = liveTargetPath(data.item);
     for (const [entries, prefix] of [[retained, RETAINED_ORIGINALS_DIRECTORY], [attachments, '']] as const) {
       for (const entry of entries) {
-        const filename = await safePath(data.item.targetPath, path.join(data.item.targetPath, prefix, entry.relativePath));
+        const filename = await safePath(liveDir, path.join(liveDir, prefix, entry.relativePath));
         const actual = await fs.lstat(filename, { bigint: true });
         if (!actual.isFile() || actual.isSymbolicLink() || actual.nlink !== 1n || String(actual.dev) !== entry.dev
           || String(actual.ino) !== entry.ino || Number(actual.size) !== entry.size || String(actual.mtimeNs) !== entry.mtimeNs) throw new LocalReviewError('保留文件完成证据不匹配。');

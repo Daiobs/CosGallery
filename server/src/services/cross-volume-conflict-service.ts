@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
 
 import { appConfig } from '../config/env.js';
@@ -250,16 +251,8 @@ function loadActiveDbCreatorOwners(
   return owners;
 }
 
-/**
- * Phase 0 cross-volume duplicate creator and manual-move rebind candidate detection (RFC §5.3).
- * Pure read-only inspection across all online volumes vs DB active owners (both online and offline).
- */
-export function detectCrossVolumeCreatorConflicts(options: {
-  database: DatabaseSync;
-  volumes: VolumeRuntimeInfo[];
-  excludedFolderRules: string[];
-}): CrossVolumePreflightReport {
-  const empty: CrossVolumePreflightReport = {
+function createEmptyCrossVolumeReport(): CrossVolumePreflightReport {
+  return {
     conflicts: [],
     duplicateConflicts: [],
     rebindCandidates: [],
@@ -269,106 +262,103 @@ export function detectCrossVolumeCreatorConflicts(options: {
     enumerationStatusByVolumeId: new Map<number, VolumeEnumerationStatus>(),
     enumerationFailures: []
   };
+}
 
-  if (options.volumes.length <= 1) {
-    for (const info of options.volumes) {
-      empty.enumerationStatusByVolumeId.set(info.volume.id, info.online ? 'enumerated' : 'offline');
+function recordVolumeEnumerationError(
+  report: CrossVolumePreflightReport,
+  info: VolumeRuntimeInfo,
+  rootPath: string,
+  error: unknown
+): void {
+  const errno = error as NodeJS.ErrnoException | null | undefined;
+  const code = typeof errno?.code === 'string' && /^[A-Z0-9_]+$/i.test(errno.code)
+    ? errno.code.toUpperCase()
+    : null;
+  const sanitizedDetail = code
+    ? 'root directory could not be read.'
+    : sanitizeHostPathsInMessage(
+        error instanceof Error ? error.message : String(error),
+        {
+          knownRoots: [rootPath, appConfig.galleryRoot],
+          knownRootPlaceholder: '<storage-root>'
+        }
+      );
+  report.enumerationStatusByVolumeId.set(info.volume.id, 'read_error');
+  report.enumerationFailures.push({
+    volumeId: info.volume.id,
+    volumeUuid: info.volume.volume_uuid,
+    volumeSlug: info.volume.slug,
+    volumeDisplayName: info.volume.display_name,
+    code,
+    message: `Failed to enumerate storage volume "${info.volume.display_name}"${code ? ` (${code})` : ''}: ${sanitizedDetail}`
+  });
+}
+
+function recordVolumeDirents(
+  report: CrossVolumePreflightReport,
+  info: VolumeRuntimeInfo,
+  entries: fs.Dirent[],
+  excludedFolderRules: string[],
+  removedForVol: string[] | undefined,
+  diskPresenceByKey: Map<string, Array<{ info: VolumeRuntimeInfo; dirName: string }>>
+): void {
+  report.enumerationStatusByVolumeId.set(info.volume.id, 'enumerated');
+  const perVolumeTopLevel = new Map<string, string>();
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.isSymbolicLink()) {
+      continue;
     }
-    return empty;
+    const normalized = normalizePath(entry.name);
+    if (
+      !normalized
+      || isHiddenPath(normalized)
+      || matchesRelativeRoot(normalized, appConfig.managedGalleryRelativeIgnores)
+      || matchesExcludedFolder(normalized, excludedFolderRules)
+      || isPathRemovedForVolume(normalized, removedForVol)
+    ) {
+      continue;
+    }
+    const key = normalizeCreatorFolderOccupationKey(normalized);
+    if (!key) continue;
+    if (!perVolumeTopLevel.has(key)) {
+      perVolumeTopLevel.set(key, normalized);
+    }
+    const list = diskPresenceByKey.get(key);
+    if (list) {
+      if (!list.some((item) => item.info.volume.id === info.volume.id)) {
+        list.push({ info, dirName: normalized });
+      }
+    } else {
+      diskPresenceByKey.set(key, [{ info, dirName: normalized }]);
+    }
   }
+  report.diskTopLevelByVolumeId.set(info.volume.id, perVolumeTopLevel);
+}
 
+function finalizeCrossVolumeReport(
+  report: CrossVolumePreflightReport,
+  options: {
+    database: DatabaseSync;
+    volumes: VolumeRuntimeInfo[];
+    excludedFolderRules: string[];
+  },
+  removedByVolume: Map<number, string[]>,
+  diskPresenceByKey: Map<string, Array<{ info: VolumeRuntimeInfo; dirName: string }>>
+): CrossVolumePreflightReport {
   const volumeById = new Map<number, VolumeRuntimeInfo>();
   for (const info of options.volumes) {
     volumeById.set(info.volume.id, info);
-  }
-
-  const removedByVolume = loadRemovedPrefixesByVolume(options.database);
-  const diskPresenceByKey = new Map<string, Array<{ info: VolumeRuntimeInfo; dirName: string }>>();
-
-  for (const info of options.volumes) {
-    if (!info.online) {
-      empty.enumerationStatusByVolumeId.set(info.volume.id, 'offline');
-      continue;
-    }
-    const rootPath =
-      info.volume.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER
-        ? appConfig.galleryRoot
-        : info.volume.root_path;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(rootPath, { withFileTypes: true });
-    } catch (error) {
-      // Three-state evidence (R2-05) & host-path redaction (R3-02): an online volume whose
-      // root cannot be enumerated is UNKNOWN ('read_error'), NEVER treated as empty or
-      // CONFIRMED_ABSENT, and its diagnostic message must never expose raw host absolute paths.
-      const errno = error as NodeJS.ErrnoException | null | undefined;
-      const code = typeof errno?.code === 'string' && /^[A-Z0-9_]+$/i.test(errno.code)
-        ? errno.code.toUpperCase()
-        : null;
-      const sanitizedDetail = code
-        ? 'root directory could not be read.'
-        : sanitizeHostPathsInMessage(
-            error instanceof Error ? error.message : String(error),
-            {
-              knownRoots: [rootPath, appConfig.galleryRoot],
-              knownRootPlaceholder: '<storage-root>'
-            }
-          );
-      empty.enumerationStatusByVolumeId.set(info.volume.id, 'read_error');
-      empty.enumerationFailures.push({
-        volumeId: info.volume.id,
-        volumeUuid: info.volume.volume_uuid,
-        volumeSlug: info.volume.slug,
-        volumeDisplayName: info.volume.display_name,
-        code,
-        message: `Failed to enumerate storage volume "${info.volume.display_name}"${code ? ` (${code})` : ''}: ${sanitizedDetail}`
-      });
-      continue;
-    }
-
-    empty.enumerationStatusByVolumeId.set(info.volume.id, 'enumerated');
-    const perVolumeTopLevel = new Map<string, string>();
-    const removedForVol = removedByVolume.get(info.volume.id);
-    for (const entry of entries) {
-      if (!entry.isDirectory() || entry.isSymbolicLink()) {
-        continue;
-      }
-      const normalized = normalizePath(entry.name);
-      if (
-        !normalized
-        || isHiddenPath(normalized)
-        || matchesRelativeRoot(normalized, appConfig.managedGalleryRelativeIgnores)
-        || matchesExcludedFolder(normalized, options.excludedFolderRules)
-        || isPathRemovedForVolume(normalized, removedForVol)
-      ) {
-        continue;
-      }
-      const key = normalizeCreatorFolderOccupationKey(normalized);
-      if (!key) continue;
-      if (!perVolumeTopLevel.has(key)) {
-        perVolumeTopLevel.set(key, normalized);
-      }
-      const list = diskPresenceByKey.get(key);
-      if (list) {
-        if (!list.some((item) => item.info.volume.id === info.volume.id)) {
-          list.push({ info, dirName: normalized });
-        }
-      } else {
-        diskPresenceByKey.set(key, [{ info, dirName: normalized }]);
-      }
-    }
-    empty.diskTopLevelByVolumeId.set(info.volume.id, perVolumeTopLevel);
   }
 
   const activeOwners = loadActiveDbCreatorOwners(options.database, options.excludedFolderRules, removedByVolume);
 
   // Fail-closed: protect every active creator owned by a volume whose enumeration failed
   // so neither the unreadable owner nor any sibling volume can soft-delete or duplicate them.
-  if (empty.enumerationFailures.length > 0) {
-    const failedVolumeIds = new Set(empty.enumerationFailures.map((entry) => entry.volumeId));
+  if (report.enumerationFailures.length > 0) {
+    const failedVolumeIds = new Set(report.enumerationFailures.map((entry) => entry.volumeId));
     for (const [occupationKey, owner] of activeOwners.entries()) {
       if (failedVolumeIds.has(owner.volumeId)) {
-        empty.protectedOccupationKeys.add(occupationKey);
+        report.protectedOccupationKeys.add(occupationKey);
       }
     }
   }
@@ -380,7 +370,6 @@ export function detectCrossVolumeCreatorConflicts(options: {
     const ownerInfo = dbOwner ? (volumeById.get(dbOwner.volumeId) ?? null) : null;
 
     if (presenceList.length >= 2) {
-      // Scenario A: Same creator directory exists simultaneously on >= 2 online volumes.
       const sortedPresence = [...presenceList].sort(
         (a, b) => a.info.volume.sort_order - b.info.volume.sort_order || a.info.volume.id - b.info.volume.id
       );
@@ -400,10 +389,10 @@ export function detectCrossVolumeCreatorConflicts(options: {
         targetVolumeDisplayNames: targetNames,
         message: `Creator directory "${folderName}" exists simultaneously on multiple online storage volumes (${targetNames.join(', ')}); remove the duplicate copy before scanning.`
       };
-      empty.conflicts.push(entry);
-      empty.duplicateConflicts.push(entry);
-      empty.protectedOccupationKeys.add(occupationKey);
-      empty.duplicateOccupationKeys.add(occupationKey);
+      report.conflicts.push(entry);
+      report.duplicateConflicts.push(entry);
+      report.protectedOccupationKeys.add(occupationKey);
+      report.duplicateOccupationKeys.add(occupationKey);
       continue;
     }
 
@@ -413,13 +402,11 @@ export function detectCrossVolumeCreatorConflicts(options: {
         continue;
       }
 
-      const ownerEnumStatus = empty.enumerationStatusByVolumeId.get(dbOwner.volumeId) ?? 'offline';
+      const ownerEnumStatus = report.enumerationStatusByVolumeId.get(dbOwner.volumeId) ?? 'offline';
       const ownerLabel = ownerInfo?.volume.display_name ?? `Volume #${dbOwner.volumeId}`;
       const targetLabel = target.info.volume.display_name;
 
       if (ownerEnumStatus === 'read_error') {
-        // Owner volume is online in registry, but Phase-0 enumeration failed with I/O/permission error.
-        // Never classify as CONFIRMED_ABSENT; protect from both duplicate creation and soft-delete.
         const entry: CrossVolumeCreatorConflictEntry = {
           kind: 'CROSS_VOLUME_SOURCE_UNREADABLE',
           occupationKey,
@@ -434,9 +421,9 @@ export function detectCrossVolumeCreatorConflicts(options: {
           targetVolumeDisplayNames: [targetLabel],
           message: `Creator directory "${dbOwner.folderPath}" belongs to "${ownerLabel}" whose root could not be enumerated (I/O or permission error), while "${targetLabel}" contains a matching directory; protected fail-closed without claiming source absence.`
         };
-        empty.conflicts.push(entry);
-        empty.protectedOccupationKeys.add(occupationKey);
-        empty.duplicateOccupationKeys.add(occupationKey);
+        report.conflicts.push(entry);
+        report.protectedOccupationKeys.add(occupationKey);
+        report.duplicateOccupationKeys.add(occupationKey);
         continue;
       }
 
@@ -463,11 +450,227 @@ export function detectCrossVolumeCreatorConflicts(options: {
         targetVolumeDisplayNames: [targetLabel],
         message
       };
-      empty.conflicts.push(entry);
-      empty.rebindCandidates.push(entry);
-      empty.protectedOccupationKeys.add(occupationKey);
+      report.conflicts.push(entry);
+      report.rebindCandidates.push(entry);
+      report.protectedOccupationKeys.add(occupationKey);
     }
   }
 
-  return empty;
+  return report;
+}
+
+/**
+ * Phase 0 cross-volume duplicate creator and manual-move rebind candidate detection (RFC §5.3).
+ * Synchronous, uncached, fail-closed inspection used by formal scan gates & admin preflights.
+ */
+export function detectCrossVolumeCreatorConflicts(options: {
+  database: DatabaseSync;
+  volumes: VolumeRuntimeInfo[];
+  excludedFolderRules: string[];
+}): CrossVolumePreflightReport {
+  const report = createEmptyCrossVolumeReport();
+
+  if (options.volumes.length <= 1) {
+    for (const info of options.volumes) {
+      report.enumerationStatusByVolumeId.set(info.volume.id, info.online ? 'enumerated' : 'offline');
+    }
+    return report;
+  }
+
+  const removedByVolume = loadRemovedPrefixesByVolume(options.database);
+  const diskPresenceByKey = new Map<string, Array<{ info: VolumeRuntimeInfo; dirName: string }>>();
+
+  for (const info of options.volumes) {
+    if (!info.online) {
+      report.enumerationStatusByVolumeId.set(info.volume.id, 'offline');
+      continue;
+    }
+    const rootPath =
+      info.volume.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER
+        ? appConfig.galleryRoot
+        : info.volume.root_path;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(rootPath, { withFileTypes: true });
+    } catch (error) {
+      recordVolumeEnumerationError(report, info, rootPath, error);
+      continue;
+    }
+    recordVolumeDirents(
+      report,
+      info,
+      entries,
+      options.excludedFolderRules,
+      removedByVolume.get(info.volume.id),
+      diskPresenceByKey
+    );
+  }
+
+  return finalizeCrossVolumeReport(report, options, removedByVolume, diskPresenceByKey);
+}
+
+/**
+ * Non-blocking async cross-volume conflict detection using `fs.promises.readdir` (C6-07)
+ * so slow or sleeping USB drives never block the Node.js event loop during status polling.
+ */
+export async function detectCrossVolumeCreatorConflictsAsync(options: {
+  database: DatabaseSync;
+  volumes: VolumeRuntimeInfo[];
+  excludedFolderRules: string[];
+}): Promise<CrossVolumePreflightReport> {
+  const report = createEmptyCrossVolumeReport();
+
+  if (options.volumes.length <= 1) {
+    for (const info of options.volumes) {
+      report.enumerationStatusByVolumeId.set(info.volume.id, info.online ? 'enumerated' : 'offline');
+    }
+    return report;
+  }
+
+  const removedByVolume = loadRemovedPrefixesByVolume(options.database);
+  const diskPresenceByKey = new Map<string, Array<{ info: VolumeRuntimeInfo; dirName: string }>>();
+
+  await Promise.all(
+    options.volumes.map(async (info) => {
+      if (!info.online) {
+        report.enumerationStatusByVolumeId.set(info.volume.id, 'offline');
+        return;
+      }
+      const rootPath =
+        info.volume.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER
+          ? appConfig.galleryRoot
+          : info.volume.root_path;
+      let entries: fs.Dirent[];
+      try {
+        entries = await fsPromises.readdir(rootPath, { withFileTypes: true });
+      } catch (error) {
+        recordVolumeEnumerationError(report, info, rootPath, error);
+        return;
+      }
+      recordVolumeDirents(
+        report,
+        info,
+        entries,
+        options.excludedFolderRules,
+        removedByVolume.get(info.volume.id),
+        diskPresenceByKey
+      );
+    })
+  );
+
+  return finalizeCrossVolumeReport(report, options, removedByVolume, diskPresenceByKey);
+}
+
+export interface CrossVolumeStatusCounts {
+  pendingRebindCandidatesCount: number;
+  crossVolumeConflictsCount: number;
+}
+
+const CROSS_VOLUME_STATUS_CACHE_TTL_MS = 15_000;
+
+interface CrossVolumeStatusCacheEntry {
+  key: string;
+  counts: CrossVolumeStatusCounts;
+  updatedAt: number;
+  inFlight: Promise<CrossVolumeStatusCounts> | null;
+}
+
+let crossVolumeStatusCache: CrossVolumeStatusCacheEntry | null = null;
+
+function buildCrossVolumeStatusCacheKey(
+  dbGeneration: number,
+  volumes: readonly VolumeRuntimeInfo[]
+): string {
+  const volPart = volumes
+    .map((v) => `${v.volume.id}:${v.volume.is_enabled}:${v.state}:${v.volume.root_path}`)
+    .join('|');
+  return `${dbGeneration}#${volPart}`;
+}
+
+/**
+ * Non-blocking, single-flight TTL cached conflict summary for `GET /api/status` (C6-07).
+ * NEVER runs synchronous `fs.readdirSync` on the HTTP request thread; refreshes in the background
+ * via `fs.promises.readdir` at most once per TTL window per volume/DB generation fingerprint.
+ * Formal scans (`scanner-service.ts` Phase 0) do NOT use this cache and remain 100% real-time.
+ */
+export function getCachedCrossVolumeStatusCounts(options: {
+  database: DatabaseSync;
+  dbGeneration: number;
+  volumes: VolumeRuntimeInfo[];
+  excludedFolderRules: string[];
+  ttlMs?: number;
+}): CrossVolumeStatusCounts {
+  if (options.volumes.length <= 1) {
+    return { pendingRebindCandidatesCount: 0, crossVolumeConflictsCount: 0 };
+  }
+
+  const now = Date.now();
+  const ttlMs = options.ttlMs ?? CROSS_VOLUME_STATUS_CACHE_TTL_MS;
+  const key = buildCrossVolumeStatusCacheKey(options.dbGeneration, options.volumes);
+
+  if (
+    crossVolumeStatusCache
+    && crossVolumeStatusCache.key === key
+    && now - crossVolumeStatusCache.updatedAt < ttlMs
+  ) {
+    return crossVolumeStatusCache.counts;
+  }
+
+  const fallbackCounts: CrossVolumeStatusCounts =
+    crossVolumeStatusCache && crossVolumeStatusCache.key === key
+      ? crossVolumeStatusCache.counts
+      : { pendingRebindCandidatesCount: 0, crossVolumeConflictsCount: 0 };
+
+  if (!crossVolumeStatusCache || crossVolumeStatusCache.key !== key) {
+    crossVolumeStatusCache = {
+      key,
+      counts: fallbackCounts,
+      updatedAt: 0,
+      inFlight: null
+    };
+  }
+
+  const entry = crossVolumeStatusCache;
+  if (!entry.inFlight) {
+    const dbRef = options.database;
+    const volsCopy = [...options.volumes];
+    const rulesCopy = [...options.excludedFolderRules];
+    const refreshPromise = detectCrossVolumeCreatorConflictsAsync({
+      database: dbRef,
+      volumes: volsCopy,
+      excludedFolderRules: rulesCopy
+    })
+      .then((report) => {
+        const nextCounts: CrossVolumeStatusCounts = {
+          pendingRebindCandidatesCount: report.rebindCandidates.length,
+          crossVolumeConflictsCount: report.duplicateConflicts.length
+        };
+        if (crossVolumeStatusCache === entry) {
+          entry.counts = nextCounts;
+          entry.updatedAt = Date.now();
+        }
+        return nextCounts;
+      })
+      .catch(() => fallbackCounts)
+      .finally(() => {
+        if (crossVolumeStatusCache === entry) {
+          entry.inFlight = null;
+        }
+      });
+    entry.inFlight = refreshPromise;
+  }
+
+  return entry.counts;
+}
+
+export function invalidateCrossVolumeStatusCache(): void {
+  crossVolumeStatusCache = null;
+}
+
+export async function awaitCrossVolumeStatusRefreshForTest(): Promise<CrossVolumeStatusCounts | null> {
+  const inflight = crossVolumeStatusCache?.inFlight;
+  if (inflight) {
+    return inflight;
+  }
+  return crossVolumeStatusCache?.counts ?? null;
 }

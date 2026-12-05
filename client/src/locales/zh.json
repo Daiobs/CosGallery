@@ -1678,5 +1678,103 @@
     "completedWithErrors": "扫描完成，但有错误。",
     "failed": "未能完成扫描。",
     "cancelled": "扫描已取消，已完成的工作已保留。"
+  },
+  "storageVolumes": {
+    "title": "多卷存储管理",
+    "description": "管理本地多块图库磁盘卷、盘符漂移重绑与博主手工跨盘重绑。",
+    "refresh": "刷新",
+    "addVolume": "新增存储卷",
+    "batchRebind": "批量互换盘符",
+    "loading": "正在读取存储卷状态…",
+    "empty": "暂未登记存储卷。",
+    "primaryBadge": "主卷",
+    "defaultIngestBadge": "默认入库卷",
+    "readOnlyBadge": "只读归档",
+    "pausedBadge": "暂停同步与写入（冻结只读）",
+    "states": {
+      "online_verified": "在线 · 已核验",
+      "online_uninitialized": "在线 · 待初始化",
+      "offline_preserved": "离线（保留缓存浏览）",
+      "disabled": "暂停同步与写入（冻结只读）",
+      "identity_mismatch_blocked": "身份冲突（已阻断）",
+      "empty_review_blocked": "空盘待复核（已阻断）",
+      "overlap_blocked": "路径重叠（已阻断）",
+      "drive_letter_rebind_required": "需要重绑盘符"
+    },
+    "stats": {
+      "folders": "{count} 个目录",
+      "images": "{count} 条媒体",
+      "root": "位置标签",
+      "staging": "同盘暂存目录",
+      "configured": "已配置",
+      "notConfigured": "未配置"
+    },
+    "actions": {
+      "scan": "扫描此卷",
+      "rebind": "重绑路径",
+      "setDefaultIngest": "设为默认入库卷",
+      "pause": "暂停同步与写入（冻结只读）",
+      "resume": "恢复启用",
+      "upgradeAnchor": "写入 v2 卷锚点",
+      "remove": "安全移除"
+    },
+    "secondaryNoStagingHint": "当前支持扫描/浏览/手工搬盘，暂不支持网页直连入库（配置同盘暂存目录后启用）",
+    "envDriftTitle": "启动配置的 GALLERY_ROOT 与当前生效主卷不一致",
+    "conflictsTitle": "检测到跨卷同名博主冲突（{count} 处）",
+    "rebindCandidatesTitle": "检测到博主跨盘搬迁候选（{count} 位）",
+    "rebindCreatorAction": "核验并跨卷重绑",
+    "addForm": {
+      "title": "新增附加存储卷",
+      "displayName": "显示名称",
+      "rootPath": "图库根目录绝对路径",
+      "accessMode": "读写模式",
+      "readWrite": "可读写",
+      "readOnlyArchive": "只读归档",
+      "waitingRootPath": "同盘已解压等待区（可选，用于网页直连入库）",
+      "processingRootPath": "同盘处理中目录（可选，用于压缩包入库）",
+      "writeIdentityAnchor": "写入 v2 身份锚点文件（.cosgallery-volume.json）",
+      "submit": "添加存储卷",
+      "cancel": "取消"
+    },
+    "rebindModal": {
+      "title": "存储卷盘符 / 路径重绑",
+      "batchTitle": "批量盘符互换重绑",
+      "description": "仅更新存储卷挂载路径与账本前缀，不改写媒体表，不清空缩略图与预览缓存。",
+      "nextRootPath": "新根目录绝对路径",
+      "nextWaitingRootPath": "新等待区路径（可选）",
+      "nextProcessingRootPath": "新处理中路径（可选）",
+      "preflight": "执行安全预检",
+      "commit": "确认执行重绑",
+      "proofLevel": "身份证明级别",
+      "zeroImageWrites": "媒体主表改写行数：0（完整保留收藏、点赞与派生缓存）",
+      "cancel": "关闭"
+    },
+    "creatorRebindModal": {
+      "title": "博主跨卷搬盘重绑",
+      "description": "当您手工将整位博主目录移动到另一块存储卷后，原地更新索引归属并完整保留点赞、收藏与缓存。",
+      "sourceOfflineConfirm": "我确认来源卷当前离线且该博主目录已完整搬移至目标卷。",
+      "preflight": "抽样校验目标卷媒体",
+      "commit": "确认跨卷重绑",
+      "sampleSummary": "已抽样核验 {matched} / {sampled} 个文件（共 {total} 条媒体；mtime 漂移 {drift} 条）",
+      "cancel": "关闭"
+    },
+    "diagnostics": {
+      "volumesHeading": "已登记图库存储卷",
+      "backupHeading": "备份存储状态",
+      "backupAvailable": "可用",
+      "backupUnavailable": "不可用"
+    }
+  },
+  "offlineUx": {
+    "volumeOfflineTooltip": "存储卷“{name}”当前离线，仍可浏览本地缓存。",
+    "volumeDisabledTooltip": "存储卷“{name}”已暂停同步与写入（冻结只读）。",
+    "volumeReadOnlyTooltip": "存储卷“{name}”为只读归档卷。",
+    "volumeBlockedTooltip": "存储卷“{name}”存在阻断异常，请前往设置核查。",
+    "originalUnavailable": "原件所在磁盘离线或受限，暂无法访问原件",
+    "deleteUnavailable": "所在存储卷离线或只读，暂无法删除或恢复",
+    "mediaOfflineHint": "所在存储卷已离线，本地缓存缺失",
+    "mediaDisabledHint": "所在存储卷已暂停同步与写入（冻结只读）",
+    "mediaBlockedHint": "存储卷身份异常已阻断访问",
+    "rebuildBlockedOfflineVolumes": "重建全库索引要求所有已启用存储卷均在线。"
   }
 }

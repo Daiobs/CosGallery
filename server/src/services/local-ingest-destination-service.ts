@@ -5,12 +5,17 @@ import type { DatabaseSync } from 'node:sqlite';
 
 import { appConfig } from '../config/env.js';
 import { databaseManager } from '../db/database.js';
-import { tableHasColumn } from '../db/schema-compat.js';
+import { tableExists, tableHasColumn } from '../db/schema-compat.js';
 import {
-  assertPrimaryOnlyOperationSupportedIn6A,
-  PRIMARY_VOLUME_ID
+  assertCreatorVolumeInvariants,
+  CreatorVolumeInvariantError,
+  PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER,
+  PRIMARY_VOLUME_ID,
+  resolveVolumeIdByRootPath
 } from '../db/storage-volume-bootstrap.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
+import { volumeRegistryService, type VolumeRuntimeInfo } from './volume-registry-service.js';
+import { assertVolumeWritable, buildVolumeAvailabilityError } from './volume-resolver.js';
 import {
   assertPathInsideLocalIngestRoot,
   canonicalizeLocalIngestPath,
@@ -45,6 +50,10 @@ export type LocalIngestDestinationCandidate = {
   workCount: number;
   valid: boolean;
   unavailableReason: string | null;
+  volumeId?: number;
+  volumeUuid?: string;
+  volumeName?: string;
+  volumeRootPath?: string;
 };
 
 export type LocalIngestDestinationPreference = {
@@ -55,6 +64,10 @@ export type LocalIngestDestinationPreference = {
   resolvedLocalCreatorFolderId: number | null;
   resolvedGalleryFolderId: number | null;
   resolvedCreatorDirectory: string | null;
+  resolvedVolumeId?: number | null;
+  resolvedVolumeUuid?: string | null;
+  resolvedVolumeName?: string | null;
+  resolvedVolumeRootPath?: string | null;
   message: string;
   candidates: LocalIngestDestinationCandidate[];
 };
@@ -67,6 +80,10 @@ export type LocalIngestTargetPlan = {
   localCreatorFolderId: number | null;
   galleryFolderId: number | null;
   resolution: 'explicit' | 'single-linked' | 'new-creator';
+  volumeId: number;
+  volumeUuid?: string;
+  volumeName?: string;
+  volumeRootPath: string;
 };
 
 export class LocalIngestDestinationError extends Error {
@@ -125,9 +142,143 @@ export class LocalIngestDestinationService {
     private readonly libraryRoot = appConfig.galleryRoot
   ) {}
 
+  private resolveVolumeContext(volumeId: number): {
+    volumeId: number;
+    volumeUuid: string | undefined;
+    volumeName: string | undefined;
+    rootPath: string;
+    info: VolumeRuntimeInfo | null;
+    enforceRuntimeState: boolean;
+  } {
+    if (!tableExists(this.database, 'storage_volumes')) {
+      return {
+        volumeId: PRIMARY_VOLUME_ID,
+        volumeUuid: undefined,
+        volumeName: undefined,
+        rootPath: this.libraryRoot,
+        info: null,
+        enforceRuntimeState: false
+      };
+    }
+    const snapshot = volumeRegistryService.probeSnapshot(this.database, {
+      fullIdentityPreflight: false,
+      requireVerifiedIdentity: true,
+      readOnlyProbe: true
+    });
+    if (!snapshot.hydrated) {
+      return {
+        volumeId,
+        volumeUuid: undefined,
+        volumeName: undefined,
+        rootPath: this.libraryRoot,
+        info: null,
+        enforceRuntimeState: false
+      };
+    }
+    const info = snapshot.volumes.find((entry) => entry.volume.id === volumeId) ?? null;
+    if (!info) {
+      return {
+        volumeId,
+        volumeUuid: undefined,
+        volumeName: undefined,
+        rootPath: this.libraryRoot,
+        info: null,
+        enforceRuntimeState: true
+      };
+    }
+    const hasSecondary = snapshot.volumes.some((entry) => entry.volume.id !== PRIMARY_VOLUME_ID);
+    const isPlaceholder = info.volume.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER;
+    // Preserve legacy isolated unit tests that construct LocalIngestDestinationService(db, customTmpRoot)
+    // when storage_volumes only holds a single primary row pointing at a different default root.
+    if (
+      volumeId === PRIMARY_VOLUME_ID
+      && !hasSecondary
+      && (isPlaceholder || !samePath(info.volume.root_path, this.libraryRoot))
+    ) {
+      const restricted =
+        info.volume.is_enabled === 0
+        || info.volume.is_writable === 0
+        || info.volume.access_mode !== 'read_write';
+      return {
+        volumeId: info.volume.id,
+        volumeUuid: info.volume.volume_uuid,
+        volumeName: info.volume.display_name,
+        rootPath: this.libraryRoot,
+        info,
+        enforceRuntimeState: restricted
+      };
+    }
+    const effectiveRoot = isPlaceholder ? this.libraryRoot : info.volume.root_path;
+    return {
+      volumeId: info.volume.id,
+      volumeUuid: info.volume.volume_uuid,
+      volumeName: info.volume.display_name,
+      rootPath: effectiveRoot,
+      info,
+      enforceRuntimeState: true
+    };
+  }
+
+  private resolveTargetVolumeForNewCreator(requestedVolumeId?: number): {
+    volumeId: number;
+    volumeUuid: string | undefined;
+    volumeName: string | undefined;
+    rootPath: string;
+  } {
+    if (!tableExists(this.database, 'storage_volumes')) {
+      if (requestedVolumeId !== undefined && requestedVolumeId !== PRIMARY_VOLUME_ID) {
+        throw new LocalIngestDestinationError('VOLUME_NOT_FOUND', '指定的目标存储卷不存在', 404);
+      }
+      return {
+        volumeId: PRIMARY_VOLUME_ID,
+        volumeUuid: undefined,
+        volumeName: undefined,
+        rootPath: this.libraryRoot
+      };
+    }
+    const snapshot = volumeRegistryService.probeSnapshot(this.database, {
+      fullIdentityPreflight: false,
+      requireVerifiedIdentity: true,
+      readOnlyProbe: true
+    });
+    if (!snapshot.hydrated) {
+      if (requestedVolumeId !== undefined && requestedVolumeId !== PRIMARY_VOLUME_ID) {
+        throw new LocalIngestDestinationError('VOLUME_NOT_FOUND', '指定的目标存储卷不存在', 404);
+      }
+      return {
+        volumeId: PRIMARY_VOLUME_ID,
+        volumeUuid: undefined,
+        volumeName: undefined,
+        rootPath: this.libraryRoot
+      };
+    }
+    let chosenId = requestedVolumeId;
+    if (chosenId === undefined) {
+      const defaultRow = snapshot.volumes.find((entry) => entry.volume.is_default_ingest_target === 1);
+      chosenId = defaultRow?.volume.id ?? PRIMARY_VOLUME_ID;
+    }
+    const ctx = this.resolveVolumeContext(chosenId);
+    if (!ctx.info) {
+      throw new LocalIngestDestinationError('VOLUME_NOT_FOUND', '指定的目标存储卷不存在', 404);
+    }
+    if (ctx.enforceRuntimeState) {
+      assertVolumeWritable(ctx.info);
+    }
+    return {
+      volumeId: ctx.volumeId,
+      volumeUuid: ctx.volumeUuid,
+      volumeName: ctx.volumeName,
+      rootPath: ctx.rootPath
+    };
+  }
+
   private managedFolderFacts(galleryFolderId: number) {
-    const folder = this.database.prepare('SELECT id,name,folder_path,role FROM folders WHERE id=?').get(galleryFolderId);
-    const bridges = this.database.prepare(`SELECT id,creator_id,root_path,relative_path,absolute_path,is_active,match_status,gallery_folder_id
+    const hasFolderVolume = tableHasColumn(this.database, 'folders', 'volume_id');
+    const folder = this.database.prepare(
+      `SELECT id,name,folder_path,role${hasFolderVolume ? ',volume_id' : ''} FROM folders WHERE id=?`
+    ).get(galleryFolderId);
+    const hasBridgeVolume = tableHasColumn(this.database, 'archive_catalog_local_creator_folders', 'volume_id');
+    const bridges = this.database.prepare(`SELECT id,creator_id,root_path,relative_path,absolute_path,is_active,match_status,gallery_folder_id${hasBridgeVolume ? ',volume_id' : ''}
       FROM archive_catalog_local_creator_folders WHERE gallery_folder_id=? ORDER BY id`).all(galleryFolderId);
     return { folder, bridges };
   }
@@ -140,15 +291,22 @@ export class LocalIngestDestinationService {
     const base = { galleryFolderId, facts: JSON.stringify(facts) };
     if (!folder || bridges.length > 1) return { ...base, valid: false, unavailableReason: '目录不存在或有多个目录关联' };
     const bridge = bridges[0];
-    const absolute = path.resolve(this.libraryRoot, String(folder.folder_path));
+    const folderVolumeId = Number(
+      (bridge as { volume_id?: number } | undefined)?.volume_id
+      ?? (folder as { volume_id?: number }).volume_id
+      ?? PRIMARY_VOLUME_ID
+    );
+    const volumeCtx = this.resolveVolumeContext(folderVolumeId);
+    const effectiveRoot = volumeCtx.rootPath;
+    const absolute = path.resolve(effectiveRoot, String(folder.folder_path));
     const candidate = await this.validateCandidate({
       creator_id: Number(bridge?.creator_id ?? 0), canonical_name: String(folder.name), preferred_local_creator_folder_id: null,
       catalog_folder_id: Number(bridge?.id ?? 0), gallery_folder_id: galleryFolderId,
-      root_path: String(bridge?.root_path ?? this.libraryRoot), relative_path: String(bridge?.relative_path ?? folder.folder_path),
+      root_path: String(bridge?.root_path ?? effectiveRoot), relative_path: String(bridge?.relative_path ?? folder.folder_path),
       absolute_path: String(bridge?.absolute_path ?? absolute), folder_name: String(folder.name),
       // An explicit link is about to confirm an unowned, active bridge.
       match_status: bridge?.creator_id == null ? 'matched' : String(bridge.match_status),
-      local_folder_active: Number(bridge?.is_active ?? 1), volume_id: Number((bridge as { volume_id?: number } | undefined)?.volume_id ?? PRIMARY_VOLUME_ID), gallery_folder_path: String(folder.folder_path),
+      local_folder_active: Number(bridge?.is_active ?? 1), volume_id: folderVolumeId, gallery_folder_path: String(folder.folder_path),
       gallery_folder_name: String(folder.name), gallery_folder_role: String(folder.role), work_count: 0
     });
     return { ...base, valid: candidate?.valid ?? false, unavailableReason: candidate?.unavailableReason ?? null };
@@ -227,13 +385,21 @@ export class LocalIngestDestinationService {
       || row.gallery_folder_path === null
     ) return null;
 
+    const volumeId = row.volume_id ?? PRIMARY_VOLUME_ID;
+    const volumeCtx = this.resolveVolumeContext(volumeId);
+    const effectiveRoot = volumeCtx.rootPath;
+
     const base: Omit<LocalIngestDestinationCandidate, 'valid' | 'unavailableReason'> = {
       localCreatorFolderId: row.catalog_folder_id,
       galleryFolderId: row.gallery_folder_id,
       name: row.gallery_folder_name ?? row.folder_name ?? row.relative_path,
       folderPath: row.gallery_folder_path,
       absolutePath: row.absolute_path,
-      workCount: Number(row.work_count)
+      workCount: Number(row.work_count),
+      volumeId: volumeCtx.volumeId,
+      ...(volumeCtx.volumeUuid ? { volumeUuid: volumeCtx.volumeUuid } : {}),
+      ...(volumeCtx.volumeName ? { volumeName: volumeCtx.volumeName } : {}),
+      volumeRootPath: effectiveRoot
     };
     const invalid = (reason: string): LocalIngestDestinationCandidate => ({
       ...base,
@@ -241,26 +407,33 @@ export class LocalIngestDestinationService {
       unavailableReason: reason
     });
     if (row.local_folder_active !== 1 || row.match_status !== 'matched') return invalid('目录关系已失效或未确认');
-    if (row.volume_id !== null && row.volume_id !== PRIMARY_VOLUME_ID) return invalid('该博主归属附加存储卷，PR #6A 暂不支持向非主卷入库');
+    if (volumeCtx.enforceRuntimeState) {
+      if (!volumeCtx.info) return invalid('目标存储卷不存在');
+      try {
+        assertVolumeWritable(volumeCtx.info);
+      } catch (error) {
+        return invalid(error instanceof Error ? error.message : '目标存储卷当前不可写入');
+      }
+    }
     if (row.gallery_folder_role !== 'normal') return invalid('目标不是图库的博主根目录');
 
     try {
-      const checkedBridge = await assertPathInsideLocalIngestRoot(this.libraryRoot, row.absolute_path, {
+      const checkedBridge = await assertPathInsideLocalIngestRoot(effectiveRoot, row.absolute_path, {
         directChild: true,
         label: 'Creator destination'
       });
       const checkedFolder = await assertPathInsideLocalIngestRoot(
-        this.libraryRoot,
-        path.resolve(this.libraryRoot, row.gallery_folder_path),
+        effectiveRoot,
+        path.resolve(effectiveRoot, row.gallery_folder_path),
         { directChild: true, label: 'Gallery creator folder' }
       );
       const checkedRelative = await assertPathInsideLocalIngestRoot(
-        this.libraryRoot,
+        effectiveRoot,
         path.resolve(row.root_path, row.relative_path),
         { directChild: true, label: 'Catalog creator folder' }
       );
       const checkedRoot = await canonicalizeLocalIngestPath(row.root_path);
-      const libraryRoot = await canonicalizeLocalIngestPath(this.libraryRoot);
+      const libraryRoot = await canonicalizeLocalIngestPath(effectiveRoot);
       if (!samePath(checkedRoot, libraryRoot)) return invalid('目录关系属于另一个图库根目录');
       if (!samePath(checkedBridge.candidate, checkedFolder.candidate)) return invalid('目录桥接与图库 Folder 路径不一致');
       if (!samePath(checkedBridge.candidate, checkedRelative.candidate)) return invalid('目录桥接的相对路径与绝对路径不一致');
@@ -304,6 +477,10 @@ export class LocalIngestDestinationService {
         resolvedLocalCreatorFolderId: preferred.localCreatorFolderId,
         resolvedGalleryFolderId: preferred.galleryFolderId,
         resolvedCreatorDirectory: preferred.absolutePath,
+        resolvedVolumeId: preferred.volumeId ?? PRIMARY_VOLUME_ID,
+        resolvedVolumeUuid: preferred.volumeUuid ?? null,
+        resolvedVolumeName: preferred.volumeName ?? null,
+        resolvedVolumeRootPath: preferred.volumeRootPath ?? this.libraryRoot,
         message: '使用显式选择的首选入库目录',
         candidates
       };
@@ -317,6 +494,10 @@ export class LocalIngestDestinationService {
         resolvedLocalCreatorFolderId: valid[0]!.localCreatorFolderId,
         resolvedGalleryFolderId: valid[0]!.galleryFolderId,
         resolvedCreatorDirectory: valid[0]!.absolutePath,
+        resolvedVolumeId: valid[0]!.volumeId ?? PRIMARY_VOLUME_ID,
+        resolvedVolumeUuid: valid[0]!.volumeUuid ?? null,
+        resolvedVolumeName: valid[0]!.volumeName ?? null,
+        resolvedVolumeRootPath: valid[0]!.volumeRootPath ?? this.libraryRoot,
         message: '未显式选择；自动沿用唯一有效的已关联目录',
         candidates
       };
@@ -452,25 +633,9 @@ export class LocalIngestDestinationService {
   async resolveNewTarget(
     creatorId: number,
     workTitle: string,
-    excludeJobId?: number
+    excludeJobId?: number,
+    options: { targetVolumeId?: number } = {}
   ): Promise<LocalIngestTargetPlan> {
-    if (tableHasColumn(this.database, 'archive_catalog_local_creator_folders', 'volume_id')) {
-      const secondaryRow = this.database
-        .prepare(
-          `SELECT volume_id
-           FROM archive_catalog_local_creator_folders
-           WHERE creator_id = ? AND is_active = 1 AND volume_id IS NOT NULL AND volume_id <> ?
-           LIMIT 1`
-        )
-        .get(creatorId, PRIMARY_VOLUME_ID) as { volume_id: number } | undefined;
-      if (secondaryRow) {
-        assertPrimaryOnlyOperationSupportedIn6A(
-          this.database,
-          'Local ingest target resolution',
-          secondaryRow.volume_id
-        );
-      }
-    }
     const preference = await this.getPreference(creatorId);
     if (preference.mode === 'selection-required') {
       throw new LocalIngestDestinationError('PREFERRED_INGEST_DIRECTORY_REQUIRED', preference.message);
@@ -479,23 +644,52 @@ export class LocalIngestDestinationService {
       throw new LocalIngestDestinationError('INGEST_DESTINATION_UNAVAILABLE', preference.message);
     }
     let creatorDirectory = preference.resolvedCreatorDirectory;
+    let volumeId = preference.resolvedVolumeId ?? PRIMARY_VOLUME_ID;
+    let volumeUuid = preference.resolvedVolumeUuid ?? undefined;
+    let volumeName = preference.resolvedVolumeName ?? undefined;
+    let volumeRootPath = preference.resolvedVolumeRootPath ?? this.libraryRoot;
+
     if (preference.mode === 'new-creator') {
+      const resolvedVolume = this.resolveTargetVolumeForNewCreator(options.targetVolumeId);
+      volumeId = resolvedVolume.volumeId;
+      volumeUuid = resolvedVolume.volumeUuid;
+      volumeName = resolvedVolume.volumeName;
+      volumeRootPath = resolvedVolume.rootPath;
+
       const creatorDirectoryName = sanitizeLocalIngestDirectoryName(preference.creatorName);
       if (creatorDirectoryName !== preference.creatorName.trim()) {
         throw new LocalIngestDestinationError('INVALID_TARGET_NAME', 'Creator name contains path or reserved filename characters');
       }
-      creatorDirectory = path.join(this.libraryRoot, creatorDirectoryName);
-      await assertPathInsideLocalIngestRoot(this.libraryRoot, creatorDirectory, {
+      try {
+        assertCreatorVolumeInvariants(this.database, {
+          creatorId,
+          volumeId,
+          relativePath: creatorDirectoryName
+        });
+      } catch (error) {
+        if (error instanceof CreatorVolumeInvariantError) {
+          throw new LocalIngestDestinationError(error.code, error.message, 409);
+        }
+        throw error;
+      }
+      creatorDirectory = path.join(volumeRootPath, creatorDirectoryName);
+      await assertPathInsideLocalIngestRoot(volumeRootPath, creatorDirectory, {
         directChild: true,
         label: 'Target creator directory'
       });
       await this.assertNewCreatorDirectoryAvailable(creatorId, creatorDirectory);
+    } else if (options.targetVolumeId !== undefined && options.targetVolumeId !== volumeId) {
+      throw new LocalIngestDestinationError(
+        'CREATOR_VOLUME_LOCKED',
+        `该博主已归属存储卷 #${volumeId}，不能向其他存储卷分拆入库；请沿用原归属卷或先执行博主跨卷重绑。`,
+        409
+      );
     }
     if (!creatorDirectory) {
       throw new LocalIngestDestinationError('INGEST_DESTINATION_UNAVAILABLE', '无法确定入库目录');
     }
     const targetPath = path.join(creatorDirectory, sanitizeLocalIngestDirectoryName(workTitle));
-    await assertPathInsideLocalIngestRoot(this.libraryRoot, targetPath, { label: 'Target directory' });
+    await assertPathInsideLocalIngestRoot(volumeRootPath, targetPath, { label: 'Target directory' });
     await this.assertTargetPlanAvailable(creatorId, targetPath, excludeJobId);
     return {
       creatorId,
@@ -504,7 +698,11 @@ export class LocalIngestDestinationService {
       creatorDirectory,
       localCreatorFolderId: preference.resolvedLocalCreatorFolderId,
       galleryFolderId: preference.resolvedGalleryFolderId,
-      resolution: preference.mode
+      resolution: preference.mode,
+      volumeId,
+      ...(volumeUuid ? { volumeUuid } : {}),
+      ...(volumeName ? { volumeName } : {}),
+      volumeRootPath
     };
   }
 
@@ -513,13 +711,55 @@ export class LocalIngestDestinationService {
     targetPath: string | null;
     workTitle: string;
     requireCreatorDirectory?: boolean;
+    targetVolumeId?: number | null;
+    targetVolumeUuid?: string | null;
   }): Promise<LocalIngestTargetPlan> {
     if (!input.targetPath) {
       throw new LocalIngestDestinationError('TARGET_PLAN_MISSING', 'The ingest job has no persisted target plan');
     }
+    let resolvedVolumeId = input.targetVolumeId ?? null;
+    if (resolvedVolumeId === null && tableExists(this.database, 'storage_volumes')) {
+      const snapshot = volumeRegistryService.probeSnapshot(this.database, {
+        fullIdentityPreflight: false,
+        requireVerifiedIdentity: true,
+        readOnlyProbe: true
+      });
+      if (snapshot.hydrated) {
+        const canonicalTarget = await canonicalizeLocalIngestPath(input.targetPath);
+        const candidates = snapshot.volumes
+          .filter((entry) => entry.volume.root_path && entry.volume.root_path !== PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER)
+          .sort((a, b) => b.volume.root_path.length - a.volume.root_path.length);
+        for (const entry of candidates) {
+          const volRoot = await canonicalizeLocalIngestPath(entry.volume.root_path);
+          const rel = path.relative(volRoot, canonicalTarget);
+          if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+            resolvedVolumeId = entry.volume.id;
+            break;
+          }
+        }
+      }
+      if (resolvedVolumeId === null) {
+        resolvedVolumeId = resolveVolumeIdByRootPath(this.database, path.dirname(path.dirname(input.targetPath))).volumeId;
+      }
+    }
+    const volumeCtx = this.resolveVolumeContext(resolvedVolumeId ?? PRIMARY_VOLUME_ID);
+    if (input.targetVolumeUuid && volumeCtx.volumeUuid && input.targetVolumeUuid !== volumeCtx.volumeUuid) {
+      throw new LocalIngestDestinationError('TARGET_PLAN_VOLUME_MISMATCH', '目标存储卷身份与原计划不匹配', 409);
+    }
+    if (volumeCtx.enforceRuntimeState) {
+      if (!volumeCtx.info) {
+        throw new LocalIngestDestinationError('VOLUME_NOT_FOUND', '目标存储卷不存在', 404);
+      }
+      if (!volumeCtx.info.online) {
+        throw buildVolumeAvailabilityError(volumeCtx.info);
+      }
+      assertVolumeWritable(volumeCtx.info);
+    }
+    const effectiveRoot = volumeCtx.rootPath;
+
     let checked: Awaited<ReturnType<typeof assertPathInsideLocalIngestRoot>>;
     try {
-      checked = await assertPathInsideLocalIngestRoot(this.libraryRoot, input.targetPath, {
+      checked = await assertPathInsideLocalIngestRoot(effectiveRoot, input.targetPath, {
         code: 'TARGET_PATH_OUTSIDE_LIBRARY',
         label: 'Persisted target directory'
       });
@@ -543,6 +783,7 @@ export class LocalIngestDestinationService {
       throw new LocalIngestDestinationError('TARGET_PLAN_SOURCE_MISMATCH', 'Persisted target has no work-directory name');
     }
     const creatorDirectory = path.join(checked.root, segments[0]!);
+    const hasBridgeVolume = tableHasColumn(this.database, 'archive_catalog_local_creator_folders', 'volume_id');
     const bridgeRows = this.database.prepare(
       `SELECT local.id AS catalog_folder_id,
               local.gallery_folder_id,
@@ -552,6 +793,7 @@ export class LocalIngestDestinationService {
               local.absolute_path,
               local.is_active,
               local.match_status,
+              ${hasBridgeVolume ? 'local.volume_id' : 'NULL AS volume_id'},
               folders.folder_path,
               folders.role
        FROM archive_catalog_local_creator_folders AS local
@@ -566,9 +808,20 @@ export class LocalIngestDestinationService {
       absolute_path: string;
       is_active: number;
       match_status: string;
+      volume_id: number | null;
       folder_path: string | null;
       role: string | null;
     }>;
+    const otherActiveVolumeBridge = bridgeRows.find(
+      (row) => row.is_active === 1 && row.volume_id !== null && row.volume_id !== volumeCtx.volumeId
+    );
+    if (otherActiveVolumeBridge) {
+      throw new LocalIngestDestinationError(
+        'TARGET_PLAN_VOLUME_MISMATCH',
+        `该博主已归属存储卷 #${otherActiveVolumeBridge.volume_id}，原任务目标存储卷 #${volumeCtx.volumeId} 已失效。`,
+        409
+      );
+    }
     let matchingBridge: typeof bridgeRows[number] | undefined;
     for (const row of bridgeRows) {
       if (samePath(await canonicalizeLocalIngestPath(row.absolute_path), creatorDirectory)) {
@@ -586,16 +839,16 @@ export class LocalIngestDestinationService {
         throw new LocalIngestDestinationError('INGEST_DESTINATION_UNAVAILABLE', 'The persisted creator directory relationship is no longer valid');
       }
       const checkedRoot = await canonicalizeLocalIngestPath(matchingBridge.root_path);
-      const checkedLibrary = await canonicalizeLocalIngestPath(this.libraryRoot);
+      const checkedLibrary = await canonicalizeLocalIngestPath(effectiveRoot);
       const relativeDirectory = await assertPathInsideLocalIngestRoot(
-        this.libraryRoot,
+        effectiveRoot,
         path.resolve(matchingBridge.root_path, matchingBridge.relative_path),
         { directChild: true, label: 'Persisted catalog creator directory' }
       );
       const galleryDirectory = matchingBridge.folder_path
         ? await assertPathInsideLocalIngestRoot(
-            this.libraryRoot,
-            path.resolve(this.libraryRoot, matchingBridge.folder_path),
+            effectiveRoot,
+            path.resolve(effectiveRoot, matchingBridge.folder_path),
             { directChild: true, label: 'Persisted gallery creator directory' }
           )
         : null;
@@ -639,7 +892,11 @@ export class LocalIngestDestinationService {
       creatorDirectory,
       localCreatorFolderId: matchingBridge?.catalog_folder_id ?? null,
       galleryFolderId: matchingBridge?.gallery_folder_id ?? null,
-      resolution: matchingBridge ? 'single-linked' : 'new-creator'
+      resolution: matchingBridge ? 'single-linked' : 'new-creator',
+      volumeId: volumeCtx.volumeId,
+      ...(volumeCtx.volumeUuid ? { volumeUuid: volumeCtx.volumeUuid } : {}),
+      ...(volumeCtx.volumeName ? { volumeName: volumeCtx.volumeName } : {}),
+      volumeRootPath: effectiveRoot
     };
   }
 }

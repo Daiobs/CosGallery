@@ -88,6 +88,7 @@ import { geodataService, placeResolutionService } from './place-service.js';
 import { permanentDeletionService } from './permanent-deletion-service.js';
 import { volumeRegistryService } from './volume-registry-service.js';
 import { buildVolumeAvailabilityError, VolumeAvailabilityError, volumeResolver } from './volume-resolver.js';
+import { getCachedCrossVolumeStatusCounts } from './cross-volume-conflict-service.js';
 
 type FeedMode = 'recent' | 'rediscover' | 'random';
 type ReelsFeedMode = 'recommended' | 'recent' | 'random';
@@ -911,7 +912,8 @@ function mapImageDetail(image: IndexedImageDetail): ImageDetail {
             id: volumeInfo.volume.id,
             displayName: volumeInfo.volume.display_name,
             state: volumeInfo.state,
-            online: volumeInfo.online
+            online: volumeInfo.online,
+            writable: volumeInfo.writable
           }
         }
       : {}),
@@ -951,9 +953,21 @@ function mapSharedImageDetail(image: IndexedImageDetail): SharedImageDetail {
 
 function mapTrashImage(image: IndexedTrashImage): TrashImage {
   const mapped = mapFeedImage(image as IndexedFeedImage);
+  const volumeInfo = volumeResolver.getVolumeForFolder(mapped.folderId, undefined, { requireVerifiedIdentity: false });
   return {
     ...mapped,
-    trashedAt: image.trashedAt
+    trashedAt: image.trashedAt,
+    ...(volumeInfo
+      ? {
+          volume: {
+            id: volumeInfo.volume.id,
+            displayName: volumeInfo.volume.display_name,
+            state: volumeInfo.state,
+            online: volumeInfo.online,
+            writable: volumeInfo.writable
+          }
+        }
+      : {})
   };
 }
 
@@ -2890,6 +2904,25 @@ export const galleryService = {
       (volumeSnapshot?.summary.offlinePreserved ?? 0) > 0;
     const primaryOnline = !volumeSnapshot?.hydrated || Boolean(volumeSnapshot.volumes.find((v) => v.volume.is_primary === 1)?.online);
 
+    let pendingRebindCandidatesCount = 0;
+    let crossVolumeConflictsCount = 0;
+    if (volumeSnapshot?.hydrated && volumeSnapshot.volumes.length > 1) {
+      try {
+        // C6-07: Use non-blocking single-flight TTL cache (fs.promises.readdir) so /api/status
+        // NEVER runs synchronous fs.readdirSync on the Node.js event loop.
+        const counts = getCachedCrossVolumeStatusCounts({
+          database: databaseManager.connection,
+          dbGeneration: databaseManager.generation,
+          volumes: volumeSnapshot.volumes,
+          excludedFolderRules: appConfig.galleryExcludedFolders
+        });
+        pendingRebindCandidatesCount = counts.pendingRebindCandidatesCount;
+        crossVolumeConflictsCount = counts.crossVolumeConflictsCount;
+      } catch {
+        // Keep status lightweight and non-throwing
+      }
+    }
+
     return {
       folders: storageState.libraryAvailable ? folderRepository.count() : 0,
       indexedImages: indexedPosts,
@@ -2910,8 +2943,8 @@ export const galleryService = {
       offlineVolumeNames,
       hasWritableOnlineVolume,
       isReadOnlyOfflineMode,
-      pendingRebindCandidatesCount: 0,
-      crossVolumeConflictsCount: 0,
+      pendingRebindCandidatesCount,
+      crossVolumeConflictsCount,
       libraryIndex: {
         rebuildRequired,
         reason: rebuildRequired ? 'gallery_root_changed' : null,

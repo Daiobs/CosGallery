@@ -18,8 +18,17 @@ import { appConfig } from '../config/env.js';
 import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js';
 import { databaseManager } from '../db/database.js';
 import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
-import { assertPrimaryOnlyOperationSupportedIn6A } from '../db/storage-volume-bootstrap.js';
+import { tableExists, tableHasColumn } from '../db/schema-compat.js';
+import {
+  hasSecondaryVolumeData,
+  PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER,
+  PRIMARY_VOLUME_ID
+} from '../db/storage-volume-bootstrap.js';
 import { storageService } from './storage-service.js';
+import { volumeRegistryService } from './volume-registry-service.js';
+import { assertVolumeWritableForCommitSync, VolumeAvailabilityError } from './volume-resolver.js';
+import { maintenanceOperationLock } from './maintenance-operation-lock.js';
+import { SECONDARY_VOLUME_WEB_INGEST_DISABLED_HINT } from './volume-management-service.js';
 import { shutdownCoordinator } from './shutdown-coordinator.js';
 import {
   diskSpaceGuard,
@@ -122,6 +131,8 @@ type LocalIngestJobRow = {
   claim_token: string | null;
   claimed_at: string | null;
   claim_heartbeat_at: string | null;
+  target_volume_id?: number | null;
+  target_volume_uuid?: string | null;
 };
 
 type LocalIngestObservationRow = {
@@ -204,7 +215,8 @@ export async function runCreatorScopedLocalIngestReconciliation(
   creatorId: number,
   creatorFolderName: string,
   workFolderName?: string,
-  reviewDownloadTaskId?: number
+  reviewDownloadTaskId?: number,
+  volumeId?: number
 ): Promise<LocalIngestRescanResult> {
   // ScannerService reads the database when its singleton is constructed.
   // Load it only for a real reconciliation run so importing LocalIngest in
@@ -214,7 +226,12 @@ export async function runCreatorScopedLocalIngestReconciliation(
   const scan = await scannerService.scanCosCreators(
     [creatorFolderName],
     'local-ingest',
-    { repairUnchangedDerivatives: false, allowDerivativeMigration: false, ...(workFolderName ? { workFolderName } : {}) }
+    {
+      repairUnchangedDerivatives: false,
+      allowDerivativeMigration: false,
+      ...(workFolderName ? { workFolderName } : {}),
+      ...(volumeId !== undefined ? { volumeId } : {})
+    }
   );
   const galleryIndexMs = performance.now() - indexStarted;
   if (!scan) throw new LocalIngestFailure('COSGALLERY_SCAN_FAILED', 'CosGallery did not return a scan result');
@@ -266,6 +283,8 @@ export type LocalIngestJob = {
   cleanupStatus: LocalIngestCleanupStatus;
   processingPath: string | null;
   targetPath: string | null;
+  targetVolumeId?: number | null;
+  targetVolumeUuid?: string | null;
   attemptCount: number;
   errorCode: string | null;
   errorDetail: string | null;
@@ -831,6 +850,8 @@ function mapJob(row: LocalIngestJobRow & { creator_name?: string }): LocalIngest
     cleanupStatus: row.cleanup_status,
     processingPath: row.processing_path,
     targetPath: row.target_path,
+    ...(row.target_volume_id !== undefined ? { targetVolumeId: row.target_volume_id } : {}),
+    ...(row.target_volume_uuid !== undefined ? { targetVolumeUuid: row.target_volume_uuid } : {}),
     attemptCount: row.attempt_count,
     errorCode: row.error_code,
     errorDetail: row.error_detail,
@@ -868,7 +889,8 @@ export class LocalIngestService {
       creatorId: number,
       creatorFolderName: string,
       workFolderName?: string,
-      reviewDownloadTaskId?: number
+      reviewDownloadTaskId?: number,
+      volumeId?: number
     ) => Promise<LocalIngestRescanResult | void> = runCreatorScopedLocalIngestReconciliation,
     dependencies: LocalIngestRuntimeDependencies = {}
   ) {
@@ -1224,6 +1246,8 @@ export class LocalIngestService {
     cleanupStatus: LocalIngestCleanupStatus;
     processingPath: string | null;
     targetPath: string | null;
+    targetVolumeId: number | null;
+    targetVolumeUuid: string | null;
     errorCode: string | null;
     errorDetail: string | null;
     summaryJson: string | null;
@@ -1239,6 +1263,12 @@ export class LocalIngestService {
     if (patch.cleanupStatus !== undefined) add('cleanup_status', patch.cleanupStatus);
     if (patch.processingPath !== undefined) add('processing_path', patch.processingPath);
     if (patch.targetPath !== undefined) add('target_path', patch.targetPath);
+    if (patch.targetVolumeId !== undefined && tableHasColumn(this.database, 'local_ingest_jobs', 'target_volume_id')) {
+      add('target_volume_id', patch.targetVolumeId);
+    }
+    if (patch.targetVolumeUuid !== undefined && tableHasColumn(this.database, 'local_ingest_jobs', 'target_volume_uuid')) {
+      add('target_volume_uuid', patch.targetVolumeUuid);
+    }
     if (patch.errorCode !== undefined) add('error_code', patch.errorCode);
     if (patch.errorDetail !== undefined) add('error_detail', patch.errorDetail);
     if (patch.summaryJson !== undefined) add('summary_json', patch.summaryJson);
@@ -1519,7 +1549,48 @@ export class LocalIngestService {
     if (error instanceof LocalIngestDestinationError) {
       throw new LocalIngestFailure(error.code, error.message, true);
     }
+    if (error instanceof VolumeAvailabilityError) {
+      throw new LocalIngestFailure(error.code, error.message, true);
+    }
     throw error;
+  }
+
+  private async resolveProcessingRootForPlan(
+    targetPlan: LocalIngestTargetPlan,
+    settings: LocalIngestSettingsView,
+    options: { verifySameDevice?: boolean } = {}
+  ): Promise<string> {
+    let effectiveProcessingRoot = settings.processingRoot;
+    if (tableExists(this.database, 'storage_volumes')) {
+      const vol = volumeRegistryService.getRecordById(this.database, targetPlan.volumeId);
+      if (vol) {
+        if (vol.is_primary === 1) {
+          effectiveProcessingRoot = vol.processing_root_path || settings.processingRoot;
+        } else {
+          if (!vol.processing_root_path) {
+            throw new LocalIngestFailure(
+              'VOLUME_PROCESSING_ROOT_REQUIRED',
+              SECONDARY_VOLUME_WEB_INGEST_DISABLED_HINT,
+              true
+            );
+          }
+          effectiveProcessingRoot = vol.processing_root_path;
+        }
+      }
+    }
+    if (options.verifySameDevice) {
+      await fs.mkdir(effectiveProcessingRoot, { recursive: true });
+      const procStat = await fs.stat(effectiveProcessingRoot, { bigint: true });
+      const volStat = await fs.stat(targetPlan.volumeRootPath, { bigint: true });
+      if (procStat.dev !== volStat.dev) {
+        throw new LocalIngestFailure(
+          'PROCESSING_ROOT_CROSS_VOLUME',
+          '目标存储卷的处理中目录必须与该存储卷位于同一物理磁盘',
+          true
+        );
+      }
+    }
+    return effectiveProcessingRoot;
   }
 
   private async resolveNewTarget(
@@ -1528,11 +1599,13 @@ export class LocalIngestService {
     excludeJobId?: number
   ): Promise<LocalIngestTargetPlan> {
     try {
-      return await this.destinationService(settings).resolveNewTarget(
+      const plan = await this.destinationService(settings).resolveNewTarget(
         mapping.creator_id,
         this.mappedTargetTitle(mapping),
         excludeJobId
       );
+      await this.resolveProcessingRootForPlan(plan, settings, { verifySameDevice: false });
+      return plan;
     } catch (error) {
       return this.destinationFailure(error);
     }
@@ -1550,7 +1623,9 @@ export class LocalIngestService {
         creatorId: mapping.creator_id,
         targetPath: job.target_path,
         workTitle: this.mappedTargetTitle(mapping),
-        requireCreatorDirectory
+        requireCreatorDirectory,
+        targetVolumeId: job.target_volume_id ?? null,
+        targetVolumeUuid: job.target_volume_uuid ?? null
       });
       assertPathNotRemoved(this.database, plan.targetPath);
       return plan;
@@ -1670,7 +1745,11 @@ export class LocalIngestService {
     const blockedCodes = new Set([
       'PREFERRED_INGEST_DIRECTORY_REQUIRED',
       'INGEST_DESTINATION_UNAVAILABLE',
-      'TARGET_PLAN_MISSING'
+      'TARGET_PLAN_MISSING',
+      'VOLUME_OFFLINE',
+      'VOLUME_DISABLED',
+      'VOLUME_READ_ONLY',
+      'VOLUME_PROCESSING_ROOT_REQUIRED'
     ]);
     const job = this.getJobRow(jobId);
     if (
@@ -1694,7 +1773,7 @@ export class LocalIngestService {
         status: 'queued',
         phase: 'discovered',
         validationStatus: 'unknown',
-        ...(job.target_path ? {} : { targetPath: plan.targetPath }),
+        ...(job.target_path ? {} : { targetPath: plan.targetPath, targetVolumeId: plan.volumeId, targetVolumeUuid: plan.volumeUuid ?? null }),
         errorCode: null,
         errorDetail: null
       });
@@ -1886,6 +1965,8 @@ export class LocalIngestService {
         let errorDetail: string | null = null;
         let mapping: MappingRow | null = mappings.length === 1 ? mappings[0] : null;
         let targetPath: string | null = null;
+        let targetVolumeId: number | null = null;
+        let targetVolumeUuid: string | null = null;
         if (mappings.length !== 1) {
           status = 'awaiting_review';
           phase = 'mapping';
@@ -1900,6 +1981,8 @@ export class LocalIngestService {
           try {
             const targetPlan = await this.resolveNewTarget(mapping, settings);
             targetPath = targetPlan.targetPath;
+            targetVolumeId = targetPlan.volumeId;
+            targetVolumeUuid = targetPlan.volumeUuid ?? null;
             if (this.localWorkExists(mapping.source_work_id)) {
               status = 'awaiting_review';
               phase = 'mapping';
@@ -1927,33 +2010,63 @@ export class LocalIngestService {
         }
 
         const timestamp = nowIso();
+        const hasJobVolumeCols = tableHasColumn(this.database, 'local_ingest_jobs', 'target_volume_id');
         const persisted = this.inTransaction(() => {
-          const insert = this.database.prepare(
-            `INSERT OR IGNORE INTO local_ingest_jobs (
-               archive_download_task_id, source_work_id, creator_id,
-               source_archive_path, source_archive_name, source_archive_size,
-               source_archive_mtime, source_archive_sha256, status, phase,
-               validation_status, cleanup_status, target_path, error_code,
-               error_detail, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'not_ready', ?, ?, ?, ?, ?)`
-          ).run(
-            mapping?.archive_download_task_id ?? null,
-            mapping?.source_work_id ?? null,
-            creator.id,
-            sourcePath,
-            entry.name,
-            stats.size,
-            stats.mtimeMs,
-            hash,
-            status,
-            phase,
-            validationStatus,
-            targetPath,
-            errorCode,
-            errorDetail,
-            timestamp,
-            timestamp
-          );
+          const insert = hasJobVolumeCols
+            ? this.database.prepare(
+                `INSERT OR IGNORE INTO local_ingest_jobs (
+                   archive_download_task_id, source_work_id, creator_id,
+                   source_archive_path, source_archive_name, source_archive_size,
+                   source_archive_mtime, source_archive_sha256, status, phase,
+                   validation_status, cleanup_status, target_path, target_volume_id, target_volume_uuid, error_code,
+                   error_detail, created_at, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'not_ready', ?, ?, ?, ?, ?, ?, ?)`
+              ).run(
+                mapping?.archive_download_task_id ?? null,
+                mapping?.source_work_id ?? null,
+                creator.id,
+                sourcePath,
+                entry.name,
+                stats.size,
+                stats.mtimeMs,
+                hash,
+                status,
+                phase,
+                validationStatus,
+                targetPath,
+                targetVolumeId,
+                targetVolumeUuid,
+                errorCode,
+                errorDetail,
+                timestamp,
+                timestamp
+              )
+            : this.database.prepare(
+                `INSERT OR IGNORE INTO local_ingest_jobs (
+                   archive_download_task_id, source_work_id, creator_id,
+                   source_archive_path, source_archive_name, source_archive_size,
+                   source_archive_mtime, source_archive_sha256, status, phase,
+                   validation_status, cleanup_status, target_path, error_code,
+                   error_detail, created_at, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'not_ready', ?, ?, ?, ?, ?)`
+              ).run(
+                mapping?.archive_download_task_id ?? null,
+                mapping?.source_work_id ?? null,
+                creator.id,
+                sourcePath,
+                entry.name,
+                stats.size,
+                stats.mtimeMs,
+                hash,
+                status,
+                phase,
+                validationStatus,
+                targetPath,
+                errorCode,
+                errorDetail,
+                timestamp,
+                timestamp
+              );
           let id: number;
           if (insert.changes === 1) {
             id = Number(insert.lastInsertRowid);
@@ -1991,7 +2104,6 @@ export class LocalIngestService {
   async scanInbox(allowlistInput?: string[]): Promise<LocalIngestDiscoveryResult> {
     shutdownCoordinator.assertNotDraining('local ingest inbox scan');
     assertStoragePersistentWritable(storageService, 'local ingest inbox scan');
-    assertPrimaryOnlyOperationSupportedIn6A(this.database, 'Local ingest inbox scan');
     return this.trackOperation(async () => {
       const { waitingPaths: _waitingPaths, ...result } = await this.scanInboxPass(allowlistInput);
       return result;
@@ -2001,7 +2113,6 @@ export class LocalIngestService {
   async scanInboxWithStableRecheck(): Promise<LocalIngestDiscoveryResult> {
     shutdownCoordinator.assertNotDraining('local ingest inbox scan');
     assertStoragePersistentWritable(storageService, 'local ingest inbox scan');
-    assertPrimaryOnlyOperationSupportedIn6A(this.database, 'Local ingest inbox scan');
     return this.trackOperation(async () => {
       const first = await this.scanInboxPass();
       if (first.waitingPaths.length === 0) {
@@ -2118,15 +2229,16 @@ export class LocalIngestService {
     const fail = (message: string): never => { throw new LocalIngestFailure('REVIEW_RECOVERY_CHANGED', message, true); };
     const settings = await this.checkedSettings(), mapping = this.mappingForJob(job);
     if (!this.resolveAllowedCreatorIds(settings.allowlist).has(job.creator_id)) fail('Creator is not allowed');
-    await this.validatePersistedTarget(job, mapping, settings);
+    const targetPlan = await this.validatePersistedTarget(job, mapping, settings);
+    const effectiveProcessingRoot = await this.resolveProcessingRootForPlan(targetPlan, settings);
     if (job.target_path && await pathExists(job.target_path)) fail('Target already exists; no review plan may adopt it');
     await this.assertSourcePath(job, mapping, settings);
     const source = await fs.lstat(job.source_archive_path);
     if (!source.isFile() || source.isSymbolicLink() || source.size !== job.source_archive_size || source.mtimeMs !== job.source_archive_mtime
       || (await this.hashFile(job.source_archive_path)).toUpperCase() !== job.source_archive_sha256.toUpperCase()) fail('Source archive changed');
-    const processingPath = await canonicalizeLocalIngestPath(path.join(settings.processingRoot, String(job.id)));
+    const processingPath = await canonicalizeLocalIngestPath(path.join(effectiveProcessingRoot, String(job.id)));
     if (!job.processing_path || filesystemPathKey(await canonicalizeLocalIngestPath(job.processing_path)) !== filesystemPathKey(processingPath)) fail('Processing checkpoint does not belong to this job');
-    await this.assertInside(settings.processingRoot, processingPath, 'REVIEW_RECOVERY_CHANGED', 'Review processing directory', { directChild: true });
+    await this.assertInside(effectiveProcessingRoot, processingPath, 'REVIEW_RECOVERY_CHANGED', 'Review processing directory', { directChild: true });
     const markers = [];
     for (const name of ['.level-1-complete', '.level-2-complete']) {
       const file = path.join(processingPath, name), stat = await fs.lstat(file);
@@ -2186,7 +2298,6 @@ export class LocalIngestService {
       shutdownCoordinator.assertNotDraining('local ingest review resume');
     }
     assertStoragePersistentWritable(storageService, 'local ingest review resume');
-    assertPrimaryOnlyOperationSupportedIn6A(this.database, 'Local ingest review resume');
     return this.trackOperation(async () => {
     const plan = reviewPlanSchema.parse(input);
     if (!plan.confirmed) throw new LocalIngestFailure('REVIEW_RECOVERY_CONFIRMATION', 'Recovery requires this exact confirmed plan', true);
@@ -2335,9 +2446,10 @@ export class LocalIngestService {
     const stopValidation = this.startTiming(job.id, 'media_validation');
     this.updateJob(job.id, { phase: 'validating' });
     const settings = await this.checkedSettings();
-    await this.assertInside(settings.processingRoot, processingPath, 'PROCESSING_PATH_OUTSIDE_ALLOWED_ROOT', 'Job processing directory', { directChild: true });
-    await this.assertInside(processingPath, levelTwoRoot, 'PROCESSING_PATH_OUTSIDE_ALLOWED_ROOT', 'Second-level extraction directory');
     const targetPlan = await this.validatePersistedTarget(job, mapping, settings);
+    const effectiveProcessingRoot = await this.resolveProcessingRootForPlan(targetPlan, settings);
+    await this.assertInside(effectiveProcessingRoot, processingPath, 'PROCESSING_PATH_OUTSIDE_ALLOWED_ROOT', 'Job processing directory', { directChild: true });
+    await this.assertInside(processingPath, levelTwoRoot, 'PROCESSING_PATH_OUTSIDE_ALLOWED_ROOT', 'Second-level extraction directory');
     const targetPath = targetPlan.targetPath;
     if (await pathExists(targetPath)) throw new LocalIngestFailure('TARGET_EXISTS', 'The planned target directory already exists', true);
     const binding = {
@@ -2607,7 +2719,6 @@ export class LocalIngestService {
   async retainOriginals(input: LocalIngestManualPlacementInput): Promise<LocalIngestJob> {
     shutdownCoordinator.assertNotDraining('local ingest retain originals');
     assertStoragePersistentWritable(storageService, 'local ingest retain originals');
-    assertPrimaryOnlyOperationSupportedIn6A(this.database, 'Local ingest retain originals');
     const fail = (detail: string): never => { throw new LocalIngestFailure('RETAINED_ORIGINALS_INVALID', detail, true); };
     if (![input.jobId, input.expectedCreatorId, input.expectedSourceWorkId, input.expectedDownloadTaskId]
       .every((id) => Number.isSafeInteger(id) && id > 0)
@@ -2640,9 +2751,10 @@ export class LocalIngestService {
       for (const candidate of [job.target_path!, manual!.targetPath as string, plan.targetPath]) {
         if (!samePath(await canonicalizeLocalIngestPath(candidate), expectedTarget)) fail('Exact target path does not match');
       }
-      await this.assertInside(settings.libraryRoot, input.expectedTargetPath, 'TARGET_PATH_OUTSIDE_LIBRARY', 'Retention target');
-      if (!job.processing_path || !samePath(await canonicalizeLocalIngestPath(job.processing_path), await canonicalizeLocalIngestPath(path.join(settings.processingRoot, String(job.id))))) fail('Processing path does not match job');
-      await this.assertInside(settings.processingRoot, job.processing_path!, 'PROCESSING_PATH_OUTSIDE_ALLOWED_ROOT', 'Retention source', { directChild: true });
+      const effectiveProcessingRoot = await this.resolveProcessingRootForPlan(plan, settings);
+      await this.assertInside(plan.volumeRootPath, input.expectedTargetPath, 'TARGET_PATH_OUTSIDE_LIBRARY', 'Retention target');
+      if (!job.processing_path || !samePath(await canonicalizeLocalIngestPath(job.processing_path), await canonicalizeLocalIngestPath(path.join(effectiveProcessingRoot, String(job.id))))) fail('Processing path does not match job');
+      await this.assertInside(effectiveProcessingRoot, job.processing_path!, 'PROCESSING_PATH_OUTSIDE_ALLOWED_ROOT', 'Retention source', { directChild: true });
       // Explicit retention repairs a completed historical job; the current
       // new-ingest batch allowlist is not its authorization scope.
       await this.assertSourcePath(job, mapping, settings, false);
@@ -2718,7 +2830,6 @@ export class LocalIngestService {
   async adoptManualPlacement(input: LocalIngestManualPlacementInput): Promise<LocalIngestJob> {
     shutdownCoordinator.assertNotDraining('local ingest manual placement');
     assertStoragePersistentWritable(storageService, 'local ingest manual placement');
-    assertPrimaryOnlyOperationSupportedIn6A(this.database, 'Local ingest manual placement');
     if (!Number.isSafeInteger(input.jobId) || input.jobId <= 0) {
       throw new LocalIngestFailure('MANUAL_PLACEMENT_SCOPE_INVALID', 'A positive jobId is required', true);
     }
@@ -2840,8 +2951,9 @@ export class LocalIngestService {
     const settings = await this.checkedSettings();
     const mapping = this.mappingForJob(job);
     const persistedPlan = await this.validatePersistedTarget(job, mapping, settings, true);
+    const effectiveProcessingRoot = await this.resolveProcessingRootForPlan(persistedPlan, settings);
     const checkedTarget = await this.assertInside(
-      settings.libraryRoot,
+      persistedPlan.volumeRootPath,
       input.expectedTargetPath,
       'TARGET_PATH_OUTSIDE_LIBRARY',
       'Manually placed target directory'
@@ -2878,13 +2990,13 @@ export class LocalIngestService {
 
     if (job.processing_path) {
       const checkedProcessing = await this.assertInside(
-        settings.processingRoot,
+        effectiveProcessingRoot,
         job.processing_path,
         'PROCESSING_PATH_OUTSIDE_ALLOWED_ROOT',
         'Job processing directory',
         { directChild: true }
       );
-      const expectedProcessing = await canonicalizeLocalIngestPath(path.join(settings.processingRoot, String(job.id)));
+      const expectedProcessing = await canonicalizeLocalIngestPath(path.join(effectiveProcessingRoot, String(job.id)));
       if (!samePath(checkedProcessing.candidate, expectedProcessing)) {
         throw new LocalIngestFailure(
           'PROCESSING_PATH_OUTSIDE_ALLOWED_ROOT',
@@ -3100,14 +3212,16 @@ export class LocalIngestService {
     await this.verifyReviewCommit(job, reviewSummary);
     await this.verifyAutomaticOriginals(job.target_path, safeJsonParse(job.summary_json) ?? {});
     this.updateJob(jobId, { status: 'reconciling', phase: 'rescanning' });
+    const targetVolumeRoot = targetPlan.volumeRootPath;
     const creatorFolderName = path.basename(targetPlan.creatorDirectory);
     const rescanResult = await this.timed(jobId, 'index_ledger_reconciliation', () => this.rescanAndReconcile(
       this.database,
-      settings.libraryRoot,
+      targetVolumeRoot,
       mapping.creator_id,
       creatorFolderName,
-      ...(newlyCommitted || readReviewRecovery(reviewSummary) ? [path.basename(job.target_path!)] : []),
-      ...(readReviewRecovery(reviewSummary) ? [mapping.archive_download_task_id] : [])
+      newlyCommitted || readReviewRecovery(reviewSummary) ? path.basename(job.target_path!) : undefined,
+      readReviewRecovery(reviewSummary) ? mapping.archive_download_task_id : undefined,
+      targetPlan.volumeId
     ));
     if (readReviewRecovery(reviewSummary)) this.assertReviewIdle(this.getJobRow(jobId), true);
     if (rescanResult && Number.isFinite(rescanResult.galleryIndexMs) && Number.isFinite(rescanResult.ledgerReconciliationMs)) {
@@ -3121,7 +3235,7 @@ export class LocalIngestService {
     this.updateJob(jobId, { status: 'reconciling', phase: 'reconciling' });
     const summary = safeJsonParse(job.summary_json) ?? {};
     if (rescanResult) {
-      const targetRelativePath = path.relative(await canonicalizeLocalIngestPath(settings.libraryRoot), await canonicalizeLocalIngestPath(job.target_path)).replace(/\\/g, '/');
+      const targetRelativePath = path.relative(await canonicalizeLocalIngestPath(targetVolumeRoot), await canonicalizeLocalIngestPath(job.target_path)).replace(/\\/g, '/');
       if (!targetRelativePath || targetRelativePath.startsWith('../') || path.isAbsolute(targetRelativePath)) {
         throw new LocalIngestFailure('GALLERY_INDEX_INCOMPLETE', 'The committed target is outside the configured gallery root');
       }
@@ -3188,7 +3302,7 @@ export class LocalIngestService {
          AND local_folders.is_active = 1
          AND local_folders.root_path = ?
        LIMIT 1`
-    ).get(mapping.source_work_id, path.resolve(settings.libraryRoot)) as { id: number; relative_path: string } | undefined;
+    ).get(mapping.source_work_id, path.resolve(targetVolumeRoot)) as { id: number; relative_path: string } | undefined;
     if (!local) {
       this.updateJob(jobId, {
         status: 'reconciling',
@@ -3231,7 +3345,6 @@ export class LocalIngestService {
   async runJob(id: number): Promise<LocalIngestJob> {
     shutdownCoordinator.assertNotDraining('local ingest job execution');
     assertStoragePersistentWritable(storageService, 'local ingest job execution');
-    assertPrimaryOnlyOperationSupportedIn6A(this.database, 'Local ingest job execution');
     return this.trackOperation(async () => (await this.runJobWithOutcome(id)).job);
   }
 
@@ -3310,7 +3423,8 @@ export class LocalIngestService {
       // linked directory can go offline or its bridge can be changed after
       // discovery; that must fail closed before expensive archive work.
       this.updateJob(id, { phase: 'mapping' });
-      await this.validatePersistedTarget(job, mapping, settings);
+      const targetPlan = await this.validatePersistedTarget(job, mapping, settings);
+      const effectiveProcessingRoot = await this.resolveProcessingRootForPlan(targetPlan, settings, { verifySameDevice: true });
       await this.assertSourcePath(job, mapping, settings);
       const currentStats = await fs.stat(job.source_archive_path);
       if (currentStats.size !== job.source_archive_size || currentStats.mtimeMs !== job.source_archive_mtime) {
@@ -3322,10 +3436,10 @@ export class LocalIngestService {
         throw new LocalIngestFailure('SOURCE_ARCHIVE_CHANGED', 'The source archive changed while its checksum was being verified', true);
       }
       if (currentHash !== job.source_archive_sha256) throw new LocalIngestFailure('SOURCE_ARCHIVE_CHANGED', 'The source archive checksum changed after discovery', true);
-      const expectedProcessingPath = path.join(settings.processingRoot, String(job.id));
+      const expectedProcessingPath = path.join(effectiveProcessingRoot, String(job.id));
       const processingPath = job.processing_path ?? expectedProcessingPath;
       const checkedProcessing = await this.assertInside(
-        settings.processingRoot,
+        effectiveProcessingRoot,
         processingPath,
         'PROCESSING_PATH_OUTSIDE_ALLOWED_ROOT',
         'Job processing directory',
@@ -3363,7 +3477,7 @@ export class LocalIngestService {
         const levelOneRequiredBytes = Math.ceil(
           Math.max(outerSafety.totalUncompressedBytes, job.source_archive_size * 2) * 1.1
         );
-        await this.assertDiskSpaceForBytes(settings.processingRoot, levelOneRequiredBytes, 'processingRoot');
+        await this.assertDiskSpaceForBytes(effectiveProcessingRoot, levelOneRequiredBytes, 'processingRoot');
         await this.timed(id, 'outer_extract', () => this.runSevenZip(id, 'extract', job.source_archive_path, levelOneRoot));
         await fs.writeFile(levelOneCompleteMarker, nowIso(), { flag: 'w' });
       }
@@ -3412,7 +3526,7 @@ export class LocalIngestService {
         const levelTwoRequiredBytes = Math.ceil(
           Math.max(innerSafety.totalUncompressedBytes, innerArchiveSize * 2) * 1.1
         );
-        await this.assertDiskSpaceForBytes(settings.processingRoot, levelTwoRequiredBytes, 'processingRoot');
+        await this.assertDiskSpaceForBytes(effectiveProcessingRoot, levelTwoRequiredBytes, 'processingRoot');
         await this.timed(id, 'inner_extract', () => this.runSevenZip(id, 'extract', innerWorkingPath, levelTwoRoot));
         await fs.writeFile(levelTwoCompleteMarker, nowIso(), { flag: 'w' });
       }
@@ -3431,7 +3545,12 @@ export class LocalIngestService {
         : plannedCanonical === expectedCanonical;
       if (!sameTarget) throw new LocalIngestFailure('TARGET_PLAN_SOURCE_MISMATCH', 'The staged target no longer matches the persisted Job plan', true);
       if (await pathExists(summary.plannedTargetPath)) throw new LocalIngestFailure('TARGET_EXISTS', 'The planned target directory already exists', true);
-      await fs.mkdir(commitPlan.creatorDirectory, { recursive: true });
+      await maintenanceOperationLock.runExclusive(async () => {
+        assertVolumeWritableForCommitSync(this.database, commitPlan.volumeId, {
+          expectedLiveRoot: commitPlan.volumeRootPath
+        });
+        await fs.mkdir(commitPlan.creatorDirectory, { recursive: true });
+      });
       this.updateJob(id, { phase: 'committing' });
       await this.verifyAutomaticOriginals(summary.readyPath, summary);
       if (reviewed) {
@@ -3443,9 +3562,14 @@ export class LocalIngestService {
         summary.reviewCommit = { hash: reviewed.hash, dev: stat.dev.toString(), ino: stat.ino.toString() };
         this.updateJob(id, { summaryJson: JSON.stringify(summary) });
       }
-      this.assertJobNotRemoved(this.getJobRow(id));
-      assertPathNotRemoved(this.database, summary.plannedTargetPath);
-      await this.timed(id, 'final_commit', () => fs.rename(summary.readyPath, summary.plannedTargetPath));
+      await maintenanceOperationLock.runExclusive(async () => {
+        this.assertJobNotRemoved(this.getJobRow(id));
+        assertPathNotRemoved(this.database, summary.plannedTargetPath);
+        assertVolumeWritableForCommitSync(this.database, commitPlan.volumeId, {
+          expectedLiveRoot: commitPlan.volumeRootPath
+        });
+        await this.timed(id, 'final_commit', () => fs.rename(summary.readyPath, summary.plannedTargetPath));
+      });
       this.updateJob(id, { status: 'reconciling', phase: 'rescanning', targetPath: summary.plannedTargetPath });
       return await this.reconcile(id, true);
     } catch (error) {
@@ -3453,6 +3577,16 @@ export class LocalIngestService {
       try { secret = this.settingsService.getArchivePassword(); } catch { /* Configuration errors contain no secret. */ }
       const failure = error instanceof StagingMoveFailure
         ? new LocalIngestFailure(error.code, error.message, true)
+        : error instanceof VolumeAvailabilityError
+        ? new LocalIngestFailure(
+            error.code === 'VOLUME_DISABLED'
+              ? 'INGEST_TARGET_VOLUME_DISABLED'
+              : error.code === 'VOLUME_READ_ONLY'
+                ? 'INGEST_TARGET_VOLUME_READONLY'
+                : 'INGEST_TARGET_VOLUME_OFFLINE',
+            error.message,
+            true
+          )
         : error instanceof LocalIngestFailure
         ? error
         : new LocalIngestFailure('LOCAL_INGEST_FAILED', error instanceof Error ? error.message : 'Local ingest failed');
@@ -3474,7 +3608,6 @@ export class LocalIngestService {
   async retryCleanup(id: number): Promise<LocalIngestJob> {
     shutdownCoordinator.assertNotDraining('local ingest cleanup');
     assertStoragePersistentWritable(storageService, 'local ingest cleanup');
-    assertPrimaryOnlyOperationSupportedIn6A(this.database, 'Local ingest cleanup');
     return this.trackOperation(async () => {
       const job = this.getJobRow(id);
       if (job.status !== 'ingested') throw new Error('Cleanup is only available after ingest has been confirmed');
@@ -3495,6 +3628,23 @@ export class LocalIngestService {
     const summary = safeJsonParse(job.summary_json) ?? {};
     try {
       const settings = await this.checkedSettings();
+      let effectiveLibraryRoot = settings.libraryRoot;
+      let effectiveProcessingRoot = settings.processingRoot;
+      if (job.target_volume_id && tableExists(this.database, 'storage_volumes')) {
+        const vol = volumeRegistryService.getRecordById(this.database, job.target_volume_id);
+        if (vol) {
+          const isPlaceholder = !vol.root_path || vol.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER;
+          if (vol.is_primary === 1) {
+            effectiveLibraryRoot = isPlaceholder || !hasSecondaryVolumeData(this.database)
+              ? settings.libraryRoot
+              : vol.root_path;
+            effectiveProcessingRoot = vol.processing_root_path || settings.processingRoot;
+          } else {
+            effectiveLibraryRoot = isPlaceholder ? settings.libraryRoot : vol.root_path;
+            effectiveProcessingRoot = vol.processing_root_path || settings.processingRoot;
+          }
+        }
+      }
       const checkedSource = await this.assertInside(
         settings.inboxRoot,
         job.source_archive_path,
@@ -3514,13 +3664,13 @@ export class LocalIngestService {
       let checkedProcessing: Awaited<ReturnType<LocalIngestService['assertInside']>> | null = null;
       if (job.processing_path) {
         checkedProcessing = await this.assertInside(
-          settings.processingRoot,
+          effectiveProcessingRoot,
           job.processing_path,
           'RECYCLE_PATH_OUTSIDE_ALLOWED_ROOT',
           'Processing directory',
           { directChild: true }
         );
-        const expectedProcessing = await canonicalizeLocalIngestPath(path.join(settings.processingRoot, String(job.id)));
+        const expectedProcessing = await canonicalizeLocalIngestPath(path.join(effectiveProcessingRoot, String(job.id)));
         const sameProcessing = process.platform === 'win32'
           ? checkedProcessing.candidate.toLocaleLowerCase() === expectedProcessing.toLocaleLowerCase()
           : checkedProcessing.candidate === expectedProcessing;
@@ -3536,7 +3686,7 @@ export class LocalIngestService {
       }
       if (job.target_path) {
         const checkedTarget = await this.assertInside(
-          settings.libraryRoot,
+          effectiveLibraryRoot,
           job.target_path,
           'RECYCLE_PATH_OUTSIDE_ALLOWED_ROOT',
           'Committed target directory'
@@ -3604,7 +3754,6 @@ export class LocalIngestService {
   ): Promise<LocalIngestBatchResult> {
     shutdownCoordinator.assertNotDraining('local ingest batch execution');
     assertStoragePersistentWritable(storageService, 'local ingest batch execution');
-    assertPrimaryOnlyOperationSupportedIn6A(this.database, 'Local ingest batch execution');
     return this.trackOperation(async () => {
     if (options.jobIds && options.creatorIds) {
       throw new Error('Choose either jobIds or creatorIds for one explicit batch scope, not both');

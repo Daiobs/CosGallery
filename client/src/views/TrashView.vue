@@ -79,21 +79,29 @@
                 : 'border-border'
             ]"
           >
-            <label class="flex items-center justify-between gap-2 px-3 py-2 cursor-pointer select-none border-b border-border">
+            <label
+              class="flex items-center justify-between gap-2 px-3 py-2 select-none border-b border-border"
+              :class="isItemVolumeBlocked(item) ? 'cursor-not-allowed opacity-70' : 'cursor-pointer'"
+              :title="isItemVolumeBlocked(item) ? t('offlineUx.deleteUnavailable') : undefined"
+            >
               <span class="text-[0.8rem] font-semibold text-text truncate">
                 {{ formatDisplayFolderTitle(item) }}
               </span>
               <input
-                class="cursor-pointer"
+                class="cursor-pointer disabled:cursor-not-allowed"
                 type="checkbox"
                 :checked="isSelected(item.id)"
+                :disabled="isItemVolumeBlocked(item)"
                 @change="toggleSelected(item.id)"
               />
             </label>
 
             <button
-              class="relative block w-full aspect-square overflow-hidden border-0 p-0 text-left cursor-pointer bg-surface-alt"
+              class="relative block w-full aspect-square overflow-hidden border-0 p-0 text-left bg-surface-alt"
+              :class="isItemVolumeBlocked(item) ? 'cursor-not-allowed opacity-80' : 'cursor-pointer'"
               type="button"
+              :disabled="isItemVolumeBlocked(item)"
+              :title="isItemVolumeBlocked(item) ? t('offlineUx.deleteUnavailable') : undefined"
               :aria-pressed="isSelected(item.id)"
               :aria-label="itemSelectionAriaLabel(item.id, displayCaption(item))"
               @click="toggleSelected(item.id)"
@@ -138,6 +146,13 @@
             <div class="grid gap-[0.35rem] px-3 py-3">
               <p class="m-0 text-[0.84rem] truncate">{{ displayCaption(item) }}</p>
               <p class="m-0 text-[0.74rem] text-muted">{{ t('trashPage.trashedAt', { date: formatTrashedAt(item.trashedAt) }) }}</p>
+              <p
+                v-if="isItemVolumeBlocked(item)"
+                class="m-0 text-[0.72rem] text-[var(--status-warning-strong)]"
+                data-test="legacy-trash-volume-badge"
+              >
+                {{ itemVolumeBlockedLabel(item) }}
+              </p>
               <RouterLink class="text-[0.74rem] font-semibold text-accent-strong" :to="{ name: 'folder', params: { slug: item.folderSlug } }">
                 {{ t('trashPage.openFolder') }}
               </RouterLink>
@@ -200,6 +215,7 @@ import { useFoldersStore } from '../stores/folders';
 import { useLikesStore } from '../stores/likes';
 import { useMomentsStore } from '../stores/moments';
 import { useTrashStore } from '../stores/trash';
+import type { TrashItem } from '../types/api';
 import { resolveDisplayCaption } from '../utils/caption';
 import { formatFolderTitle } from '../utils/folder-titles';
 
@@ -242,11 +258,34 @@ const permanentDeleteDialogMessage = computed(() => {
     : t('trashPage.deleteDialog.messageOther', { count });
 });
 
+function isItemVolumeBlocked(item: TrashItem): boolean {
+  const vol = item.volume;
+  return Boolean(vol && (!vol.online || vol.writable === false || vol.state === 'disabled'));
+}
+
+function itemVolumeBlockedLabel(item: TrashItem): string {
+  const vol = item.volume;
+  if (!vol) {
+    return '';
+  }
+  if (vol.state === 'disabled') {
+    return t('offlineUx.volumeDisabledTooltip', { name: vol.displayName });
+  }
+  if (!vol.online) {
+    return t('offlineUx.volumeOfflineTooltip', { name: vol.displayName });
+  }
+  return t('offlineUx.volumeReadOnlyTooltip', { name: vol.displayName });
+}
+
 function isSelected(id: number): boolean {
   return selectedIds.value.includes(id);
 }
 
 function toggleSelected(id: number) {
+  const target = trashStore.items.find((entry) => entry.id === id);
+  if (target && isItemVolumeBlocked(target)) {
+    return;
+  }
   if (isSelected(id)) {
     selectedIds.value = selectedIds.value.filter((selectedId) => selectedId !== id);
     return;

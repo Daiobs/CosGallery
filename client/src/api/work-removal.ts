@@ -1,4 +1,5 @@
 import { requestJson } from './http';
+import type { ImageVolumeSummary } from '../types/api';
 export type WorkRemovalMode = 'trash' | 'restore' | 'permanent';
 export interface WorkRemovalPreview {
   previewToken: string;
@@ -36,6 +37,7 @@ export interface WorkRemovalResult {
 }
 export interface PendingWorkRemoval extends WorkRemovalResult {
   title: string;
+  volume?: ImageVolumeSummary;
 }
 export interface TrashedWork {
   workId: number;
@@ -43,6 +45,7 @@ export interface TrashedWork {
   creatorId: number;
   localCopyCount: number;
   trashedAt: string;
+  volume?: ImageVolumeSummary;
 }
 export const previewWorkRemoval = (
   workId: number,

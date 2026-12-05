@@ -24,7 +24,7 @@ function manualPlacementItems(value: unknown): LocalIngestManualPlacementInput[]
 async function main(): Promise<void> {
   const [command = 'jobs', ...args] = process.argv.slice(2);
   if (command === '--help' || command === 'help') {
-    process.stdout.write('Stage3 local ingest (Node24)\npreview-review <absolute-request.json> (read-only; confirmed:false)\nresume-review <absolute-confirmed-plan.json> (original job only; no re-extraction)\nOther existing commands: jobs, scan, run, batch, cleanup, adopt-manual, retain-originals, configure, validate.\nReview commands require explicit DATA_ROOT, DB_DIR, GALLERY_ROOT, THUMBNAILS_DIR, PREVIEWS_DIR.\n');
+    process.stdout.write('Stage3 local ingest (Node24)\npreview-review <absolute-request.json> (read-only; confirmed:false)\nresume-review <absolute-confirmed-plan.json> (original job only; no re-extraction)\nOther existing commands: jobs [--volume <volume-id>], scan, run, batch, cleanup, adopt-manual, retain-originals, configure, validate.\nReview commands require explicit DATA_ROOT, DB_DIR, GALLERY_ROOT, THUMBNAILS_DIR, PREVIEWS_DIR.\n');
     return;
   }
   if (command === 'preview-review' || command === 'resume-review') {
@@ -114,7 +114,16 @@ async function main(): Promise<void> {
     return;
   }
   if (command === 'jobs') {
-    print(localIngestService.listJobs({ limit: 500 }));
+    let volumeFilter: number | undefined;
+    if (args.length === 2 && args[0] === '--volume') {
+      const parsed = Number(args[1]);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) throw new Error('--volume requires a positive integer volume ID');
+      volumeFilter = parsed;
+    } else if (args.length > 0) {
+      throw new Error('Usage: local-ingest jobs [--volume <volume-id>]');
+    }
+    const jobs = localIngestService.listJobs({ limit: 500 });
+    print(volumeFilter !== undefined ? jobs.filter((job) => job.targetVolumeId === volumeFilter) : jobs);
     return;
   }
   throw new Error(`Unknown local ingest command: ${command}`);

@@ -1,26 +1,94 @@
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { tableHasColumn } from '../db/schema-compat.js';
 
-type Scope = {planId:string;creatorId:number;inputRoot:string;items:ReadonlyArray<{key:string;sourceRelativePath:string;targetPath:string}>};
-type Owner = {planId:string;itemKey:string;state:string;source:string;target:string};
-const normalized=(value:string)=>process.platform==='win32'?path.resolve(value).toLowerCase():path.resolve(value);
-const movedStates=['move_intent','files_verified','indexed'];
+export class AdmissionPlanVolumeMismatchError extends Error {
+  readonly status = 409;
+  readonly code = 'ADMISSION_PLAN_VOLUME_MISMATCH' as const;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'AdmissionPlanVolumeMismatchError';
+  }
+}
+
+type Scope = {
+  planId: string;
+  creatorId: number;
+  inputRoot: string;
+  targetVolumeId?: number;
+  creatorDirectory?: string;
+  items: ReadonlyArray<{ key: string; sourceRelativePath: string; targetPath: string }>;
+};
+type Owner = {
+  planId: string;
+  itemKey: string;
+  state: string;
+  source: string;
+  target: string;
+  logicalTarget: string | null;
+};
+const normalized = (value: string) =>
+  process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
+const foldSegment = (value: string) =>
+  process.platform === 'win32' ? value.toLowerCase() : value;
+const makeLogicalTarget = (
+  volumeId: number | null | undefined,
+  creatorDirectory: string | null | undefined,
+  sourceRelativePath: string
+): string | null => {
+  if (!volumeId || !creatorDirectory) return null;
+  return `vol:${volumeId}:${foldSegment(creatorDirectory)}/${foldSegment(sourceRelativePath)}`;
+};
+const movedStates = ['move_intent', 'files_verified', 'indexed'];
 
 /** Execution ownership comes from checkpoints, never titles or inferred Work identity. */
-function owners(db:DatabaseSync,scope:Scope):Owner[] {
-  return db.prepare(`SELECT p.plan_id planId,a.item_key itemKey,a.state,
+function owners(db: DatabaseSync, scope: Scope): Owner[] {
+  const hasVolumeCol = tableHasColumn(db, 'archive_local_admission_plans', 'target_volume_id');
+  const volSelect = hasVolumeCol
+    ? "COALESCE(p.target_volume_id, json_extract(p.payload_json,'$.targetVolumeId')) targetVolumeId,"
+    : "json_extract(p.payload_json,'$.targetVolumeId') targetVolumeId,";
+  return db
+    .prepare(
+      `SELECT p.plan_id planId,a.item_key itemKey,a.state,
+    ${volSelect}
+    json_extract(p.payload_json,'$.creatorDirectory') creatorDirectory,
     json_extract(p.payload_json,'$.inputRoot') inputRoot,
     json_extract(item.value,'$.sourceRelativePath') relative,
     json_extract(item.value,'$.targetPath') target
     FROM archive_local_admission_plans p JOIN archive_local_admission_items a ON a.plan_id=p.plan_id
     JOIN json_each(p.payload_json,'$.items') item ON json_extract(item.value,'$.key')=a.item_key
     WHERE p.plan_id<>? AND json_extract(p.payload_json,'$.creatorId')=?
-      AND a.state IN ('planned','move_intent','files_verified','indexed','completed')`).all(scope.planId,scope.creatorId)
-    .map(row=>({planId:String(row.planId),itemKey:String(row.itemKey),state:String(row.state),
-      source:normalized(path.join(String(row.inputRoot),String(row.relative))),target:normalized(String(row.target))}));
+      AND a.state IN ('planned','move_intent','files_verified','indexed','completed')`
+    )
+    .all(scope.planId, scope.creatorId)
+    .map((row) => ({
+      planId: String(row.planId),
+      itemKey: String(row.itemKey),
+      state: String(row.state),
+      source: normalized(path.join(String(row.inputRoot), String(row.relative))),
+      target: normalized(String(row.target)),
+      logicalTarget: makeLogicalTarget(
+        row.targetVolumeId == null ? null : Number(row.targetVolumeId),
+        row.creatorDirectory == null ? null : String(row.creatorDirectory),
+        String(row.relative)
+      )
+    }));
 }
-function overlaps(owner:Owner,scope:Scope,item:Scope['items'][number]) {
-  return (owner.state!=='completed'&&owner.source===normalized(path.join(scope.inputRoot,item.sourceRelativePath)))||owner.target===normalized(item.targetPath);
+function overlaps(owner: Owner, scope: Scope, item: Scope['items'][number]) {
+  const scopeLogicalTarget = makeLogicalTarget(
+    scope.targetVolumeId,
+    scope.creatorDirectory,
+    item.sourceRelativePath
+  );
+  return (
+    (owner.state !== 'completed' &&
+      owner.source === normalized(path.join(scope.inputRoot, item.sourceRelativePath))) ||
+    owner.target === normalized(item.targetPath) ||
+    (owner.logicalTarget !== null &&
+      scopeLogicalTarget !== null &&
+      owner.logicalTarget === scopeLogicalTarget)
+  );
 }
 export function planOwnershipError(planId:string,reason:string):Error {
   return new Error(`[ADMISSION_PLAN_CONFLICT:${planId}] ${reason} 请查看所属批次；不要移回文件或新建重复批次。`);

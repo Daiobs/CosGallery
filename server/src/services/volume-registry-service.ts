@@ -27,6 +27,7 @@ import {
   type LibraryIdentityState
 } from './library-identity-service.js';
 import { verifyBackupTargetMedium } from './backup-target-identity.js';
+import { invalidateCrossVolumeStatusCache } from './cross-volume-conflict-service.js';
 import {
   validateStorageTopologyV2,
   type StorageTopologyIssue,
@@ -454,14 +455,30 @@ class VolumeRegistryService {
     return this.lastSnapshot;
   }
 
-  resetForTest(database?: DatabaseSync): void {
+  /**
+   * Invalidates cached verification leases, monotonic runtime states, and indexed count caches
+   * after volume management, drive-letter rebind, or cross-volume creator rebind mutations.
+   */
+  invalidateCache(database?: DatabaseSync, volumeId?: number): void {
     this.lastSnapshot = null;
-    if (database) {
-      this.lastVerifiedStates.delete(database);
-      this.verifiedLeases.delete(database);
-      this.sessionHealedMeta.delete(database);
-      volumeIndexedCountsCache.delete(database);
+    invalidateCrossVolumeStatusCache();
+    if (!database) {
+      return;
     }
+    volumeIndexedCountsCache.delete(database);
+    if (volumeId !== undefined) {
+      this.lastVerifiedStates.get(database)?.delete(volumeId);
+      this.verifiedLeases.get(database)?.delete(volumeId);
+      this.sessionHealedMeta.get(database)?.delete(volumeId);
+      return;
+    }
+    this.lastVerifiedStates.delete(database);
+    this.verifiedLeases.delete(database);
+    this.sessionHealedMeta.delete(database);
+  }
+
+  resetForTest(database?: DatabaseSync): void {
+    this.invalidateCache(database);
   }
 
   /**
