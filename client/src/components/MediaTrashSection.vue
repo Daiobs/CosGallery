@@ -20,8 +20,21 @@
         <div class="min-w-0 flex-1 break-words">
           <strong>{{ item.filename }}</strong>
           <p>{{ item.postTitle }} · {{ item.trashedAt }}</p>
+          <p
+            v-if="isVolumeBlocked(item)"
+            class="m-0 mt-1 text-[0.78rem] text-[var(--status-warning-strong)]"
+            data-test="media-trash-volume-badge"
+          >
+            {{ volumeBlockedLabel(item) }}
+          </p>
         </div>
-        <button class="removal-button removal-neutral" type="button" :disabled="busy" @click="restore(item)">
+        <button
+          class="removal-button removal-neutral"
+          type="button"
+          :disabled="busy || isVolumeBlocked(item)"
+          :title="isVolumeBlocked(item) ? t('offlineUx.deleteUnavailable') : undefined"
+          @click="restore(item)"
+        >
           {{ t('mediaRemoval.restore') }}
         </button>
       </li>
@@ -44,6 +57,21 @@ const items = ref<TrashedMedia[]>([]),
   busy = ref(false),
   error = ref('');
 let generation = 0;
+function isVolumeBlocked(item: TrashedMedia): boolean {
+  const vol = item.volume;
+  return Boolean(vol && (!vol.online || vol.writable === false || vol.state === 'disabled'));
+}
+function volumeBlockedLabel(item: TrashedMedia): string {
+  const vol = item.volume;
+  if (!vol) return '';
+  if (vol.state === 'disabled') {
+    return t('offlineUx.volumeDisabledTooltip', { name: vol.displayName });
+  }
+  if (!vol.online) {
+    return t('offlineUx.volumeOfflineTooltip', { name: vol.displayName });
+  }
+  return t('offlineUx.volumeReadOnlyTooltip', { name: vol.displayName });
+}
 async function load() {
   const token = ++generation;
   loading.value = true;
@@ -60,7 +88,7 @@ async function load() {
   }
 }
 async function restore(item: TrashedMedia) {
-  if (busy.value) return;
+  if (busy.value || isVolumeBlocked(item)) return;
   busy.value = true;
   error.value = '';
   try {

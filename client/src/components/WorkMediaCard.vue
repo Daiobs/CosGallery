@@ -28,7 +28,7 @@
         <span class="work-media-card__duration">{{ duration }}</span>
       </span>
     </a>
-    <p v-if="sourceIssue" class="m-0 p-2 text-xs text-muted" role="status">{{ sourceIssue === 'SOURCE_INDEX_OUTDATED' ? '源文件变化，等待管理员更新索引' : '媒体地址已过期，请重新打开图集' }}</p>
+    <p v-if="sourceIssueMessage" class="m-0 p-2 text-xs text-muted" role="status" data-test="work-media-source-issue">{{ sourceIssueMessage }}</p>
     <button v-else-if="failed" type="button" class="work-media-card__retry" :aria-label="t('workGallery.retryThumbnail', { index: ordinal })" @click="retryThumbnail">
       {{ t('workGallery.retry') }}
     </button>
@@ -62,6 +62,22 @@ const failed = ref(!source.value);
 const triedPreview = ref(false);
 const retryCount = ref(0);
 const sourceIssue = ref<MediaLoadCode | null>(null);
+const sourceIssueMessage = computed(() => {
+  switch (sourceIssue.value) {
+    case 'SOURCE_INDEX_OUTDATED':
+      return '源文件变化，等待管理员更新索引';
+    case 'VOLUME_OFFLINE':
+      return t('offlineUx.mediaOfflineHint');
+    case 'VOLUME_DISABLED':
+      return t('offlineUx.mediaDisabledHint');
+    case 'VOLUME_IDENTITY_BLOCKED':
+      return t('offlineUx.mediaBlockedHint');
+    case 'DERIVATIVE_VERSION_CHANGED':
+      return '媒体地址已过期，请重新打开图集';
+    default:
+      return null;
+  }
+});
 let errorGeneration = 0;
 const routeTarget = computed(() =>
   workMediaRoute(props.postId, props.item.imageId, props.creatorId ?? undefined, props.creatorId ? props.backgroundPath : undefined)

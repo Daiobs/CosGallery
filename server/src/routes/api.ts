@@ -5,7 +5,9 @@ import { getAppearance, saveAppearance } from '../services/appearance-service.js
 
 import { AUTH_PASSWORD_MAX_LENGTH, AUTH_PASSWORD_MIN_LENGTH, authService } from '../services/auth-service.js';
 import { ARCHIVE_CATALOG_INBOX_ROOT_SETTING_KEY } from '../constants/app-setting-keys.js';
+import { databaseManager } from '../db/database.js';
 import { appSettingsRepository, maintenanceRepository, scanRunRepository } from '../db/repositories.js';
+import { volumeRegistryService } from '../services/volume-registry-service.js';
 import {
   ArchiveCatalogPipelineService,
   type ArchiveCatalogPipelineResult
@@ -59,7 +61,23 @@ import { serveReelMedia, serveReelPreview } from './reel-media.js';
 import { SourceIndexOutdatedError } from '../utils/derivative-version.js';
 import { applyDerivativeErrorHeaders, applyOriginalMediaHeaders } from '../utils/media-response.js';
 import { VolumeAvailabilityError } from '../services/volume-resolver.js';
+import {
+  VolumeManagementError,
+  volumeManagementService
+} from '../services/volume-management-service.js';
+import {
+  commitBatchVolumeRebind,
+  commitVolumeRebind,
+  preflightBatchVolumeRebind,
+  preflightVolumeRebind,
+  VolumeRebindError
+} from '../services/volume-rebind-core.js';
+import {
+  CreatorVolumeRebindError,
+  creatorVolumeRebindService
+} from '../services/creator-volume-rebind-service.js';
 import { CrossVolumeDuplicateCreatorError } from '../services/cross-volume-conflict-service.js';
+import { sanitizeHostPathsInMessage } from '../utils/path-sanitization.js';
 import {
   CreatorVolumeInvariantError,
   MultiVolumeOperationUnsupportedError
@@ -74,7 +92,7 @@ import {
 } from '../services/scanner-service.js';
 import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
 import { storageService } from '../services/storage-service.js';
-import { libraryIdentityService } from '../services/library-identity-service.js';
+import { libraryIdentityService, LibraryIdentityWriteError } from '../services/library-identity-service.js';
 import { evaluateSystemHealthSnapshot, getAdminDiagnostics, toDiagnosticStorageVolumes } from '../services/admin-diagnostics-service.js';
 import { watcherService } from '../services/watcher-service.js';
 import { serveDerivativeForImage } from './lazy-derivatives.js';
@@ -1765,15 +1783,52 @@ router.post(
   requireCapability('canManageLibrary', 'Admin access is required.'),
   (request, response) => {
     assertStoragePersistentWritable(storageService, 'plan missing archive download tasks');
-    const preflight = libraryIdentityService.preflight();
-    if (preflight.blocking) {
-      const status = preflight.state === 'missing_root' ? 503 : 409;
-      response.status(status).json({
-        code: preflight.reasonCode ?? 'LIBRARY_IDENTITY_MISMATCH',
-        message: preflight.sanitizedReason ?? 'Configured library root is unavailable or failed identity verification.',
-        libraryIdentityState: preflight.state
-      });
-      return;
+    const volumeSnapshot = volumeRegistryService.probeSnapshot(databaseManager.connection, {
+      fullIdentityPreflight: true,
+      readOnlyProbe: true
+    });
+    if (volumeSnapshot.hydrated) {
+      const blocked = volumeSnapshot.volumes.find(
+        (entry) =>
+          entry.volume.is_enabled === 1 &&
+          (entry.state === 'identity_mismatch_blocked'
+            || entry.state === 'empty_review_blocked'
+            || entry.state === 'overlap_blocked')
+      );
+      if (blocked) {
+        response.status(409).json({
+          code: blocked.state === 'overlap_blocked'
+            ? 'STORAGE_TOPOLOGY_INVALID'
+            : blocked.state === 'empty_review_blocked'
+              ? (blocked.volume.is_primary === 1 && volumeSnapshot.volumes.length === 1
+                ? 'EMPTY_LIBRARY_ROOT'
+                : 'VOLUME_EMPTY_REVIEW_REQUIRED')
+              : 'VOLUME_IDENTITY_BLOCKED',
+          message: blocked.sanitizedReason ?? 'A registered storage volume failed identity or topology verification.',
+          volumeId: blocked.volume.id,
+          volumeStatus: blocked.state
+        });
+        return;
+      }
+      if (volumeSnapshot.summary.online === 0) {
+        response.status(503).json({
+          code: 'VOLUME_OFFLINE',
+          message: 'All enabled storage volumes are currently offline.',
+          libraryIdentityState: 'missing_root'
+        });
+        return;
+      }
+    } else {
+      const preflight = libraryIdentityService.preflight();
+      if (preflight.blocking) {
+        const status = preflight.state === 'missing_root' ? 503 : 409;
+        response.status(status).json({
+          code: preflight.reasonCode ?? 'LIBRARY_IDENTITY_MISMATCH',
+          message: preflight.sanitizedReason ?? 'Configured library root is unavailable or failed identity verification.',
+          libraryIdentityState: preflight.state
+        });
+        return;
+      }
     }
     const body = archiveDownloadPlanBodySchema.parse(request.body);
     const service = new ArchiveDownloadTaskService();
@@ -2719,21 +2774,368 @@ router.get('/admin/diagnostics', requireCapability('canAccessSettings', 'Admin a
   }
 });
 
-// Read-only storage volume listing (#6A staging fence: write/rebind/remove endpoints open in #6C).
+// Storage volume management, drive-letter rebind (single + batch), and creator cross-volume rebind endpoints (#6C).
+const volumeIdParamSchema = z.object({
+  id: z.coerce.number().int().positive()
+});
+
+const createStorageVolumeBodySchema = z.object({
+  displayName: z.string().trim().min(1).max(80),
+  slug: z.string().trim().min(1).max(48).optional(),
+  rootPath: z.string().trim().min(1).max(1000),
+  accessMode: z.enum(['read_write', 'read_only_archive']).optional(),
+  isWritable: z.boolean().optional(),
+  isDefaultIngestTarget: z.boolean().optional(),
+  waitingRootPath: z.string().trim().max(1000).nullable().optional(),
+  processingRootPath: z.string().trim().max(1000).nullable().optional(),
+  sortOrder: z.number().int().min(0).max(10_000).optional(),
+  writeIdentityFile: z.boolean().optional()
+}).strict();
+
+const updateStorageVolumeBodySchema = z.object({
+  displayName: z.string().trim().min(1).max(80).optional(),
+  isEnabled: z.boolean().optional(),
+  isWritable: z.boolean().optional(),
+  accessMode: z.enum(['read_write', 'read_only_archive']).optional(),
+  isDefaultIngestTarget: z.boolean().optional(),
+  waitingRootPath: z.string().trim().max(1000).nullable().optional(),
+  processingRootPath: z.string().trim().max(1000).nullable().optional(),
+  sortOrder: z.number().int().min(0).max(10_000).optional()
+}).strict();
+
+const volumeRebindPreflightBodySchema = z.object({
+  newRootPath: z.string().trim().min(1).max(1000)
+}).strict();
+
+const volumeRebindCommitBodySchema = z.object({
+  newRootPath: z.string().trim().min(1).max(1000),
+  planDigest: z.string().trim().min(1).max(128),
+  updateLastAppliedEnvRoot: z.boolean().optional()
+}).strict();
+
+const batchVolumeRebindPreflightBodySchema = z.object({
+  mappings: z.array(
+    z.object({
+      volumeId: z.number().int().positive(),
+      newRootPath: z.string().trim().min(1).max(1000)
+    }).strict()
+  ).min(1).max(32)
+}).strict();
+
+const batchVolumeRebindCommitBodySchema = z.object({
+  mappings: z.array(
+    z.object({
+      volumeId: z.number().int().positive(),
+      newRootPath: z.string().trim().min(1).max(1000)
+    }).strict()
+  ).min(1).max(32),
+  batchPlanDigest: z.string().trim().min(1).max(128)
+}).strict();
+
+const creatorRebindPreflightBodySchema = z.object({
+  creatorFolderId: z.number().int().positive(),
+  toVolumeId: z.number().int().positive()
+}).strict();
+
+const creatorRebindCommitBodySchema = z.object({
+  creatorFolderId: z.number().int().positive(),
+  toVolumeId: z.number().int().positive(),
+  planDigest: z.string().trim().min(1).max(128),
+  confirmSourceOffline: z.boolean().optional()
+}).strict();
+
+function sanitizeRebindPreflightForHttp<T extends { oldRootPath: string; newRootPath: string }>(
+  result: T
+): Omit<T, 'oldRootPath' | 'newRootPath'> & { oldRootLabel: string; newRootLabel: string } {
+  const { oldRootPath, newRootPath, ...rest } = result;
+  const toLabel = (p: string) => {
+    const trimmed = p.trim();
+    const parts = trimmed.replaceAll('\\', '/').split('/').filter(Boolean);
+    const leaf = parts[parts.length - 1] ?? '<root>';
+    const drive = /^([A-Za-z]:)/.exec(trimmed);
+    return drive ? `${drive[1]}\\…\\${leaf}` : `…/${leaf}`;
+  };
+  return {
+    ...rest,
+    oldRootLabel: toLabel(oldRootPath),
+    newRootLabel: toLabel(newRootPath)
+  };
+}
+
+function handleStorageManagementError(response: express.Response, error: unknown): void {
+  if (
+    error instanceof VolumeManagementError
+    || error instanceof VolumeRebindError
+    || error instanceof CreatorVolumeRebindError
+  ) {
+    response.status(error.status).json({
+      ok: false,
+      code: error.code,
+      message: sanitizeHostPathsInMessage(error.message),
+      ...(error.details ? { details: error.details } : {})
+    });
+    return;
+  }
+  if (error instanceof VolumeAvailabilityError) {
+    response.status(error.status).json(error.toResponseBody());
+    return;
+  }
+  if (error instanceof LibraryIdentityWriteError) {
+    response.status(409).json({
+      ok: false,
+      code: error.code,
+      message: sanitizeHostPathsInMessage(error.message)
+    });
+    return;
+  }
+  if (error instanceof z.ZodError) {
+    response.status(400).json({
+      ok: false,
+      code: 'INVALID_REQUEST',
+      message: '请求参数格式不正确，请核对后重试。'
+    });
+    return;
+  }
+  sendUnexpectedError(response, error);
+}
+
 router.get('/admin/storage/volumes', requireCapability('canAccessSettings', 'Admin access is required.'), (_request, response) => {
   try {
-    const health = evaluateSystemHealthSnapshot();
-    response.json({
-      volumes: toDiagnosticStorageVolumes(health.volumeSnapshot),
-      summary: health.volumeSummary,
-      backupStorage: {
-        available: health.backupAvailable,
-        sanitizedReason: health.volumeSnapshot?.backupStorage.sanitizedReason ?? null
-      }
-    });
+    response.json(volumeManagementService.listVolumesForAdmin());
   } catch (error) {
-    sendUnexpectedError(response, error);
+    handleStorageManagementError(response, error);
   }
 });
+
+router.post(
+  '/admin/storage/volumes',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  adminMutationRateLimiter,
+  requireNoScanInProgress,
+  async (request, response) => {
+    try {
+      const body = createStorageVolumeBodySchema.parse(request.body);
+      const created = await volumeManagementService.createVolume(body);
+      response.status(201).json({ ok: true, ...created });
+    } catch (error) {
+      handleStorageManagementError(response, error);
+    }
+  }
+);
+
+router.patch(
+  '/admin/storage/volumes/:id',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  adminMutationRateLimiter,
+  requireNoScanInProgress,
+  async (request, response) => {
+    try {
+      const { id } = volumeIdParamSchema.parse(request.params);
+      const body = updateStorageVolumeBodySchema.parse(request.body);
+      const volume = await volumeManagementService.updateVolume(id, body);
+      response.json({ ok: true, volume });
+    } catch (error) {
+      handleStorageManagementError(response, error);
+    }
+  }
+);
+
+router.delete(
+  '/admin/storage/volumes/:id',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  adminMutationRateLimiter,
+  requireNoScanInProgress,
+  async (request, response) => {
+    try {
+      const { id } = volumeIdParamSchema.parse(request.params);
+      const result = await volumeManagementService.removeVolume(id);
+      response.json(result);
+    } catch (error) {
+      handleStorageManagementError(response, error);
+    }
+  }
+);
+
+router.post(
+  '/admin/storage/volumes/:id/upgrade-identity',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  adminMutationRateLimiter,
+  requireNoScanInProgress,
+  (request, response) => {
+    try {
+      const { id } = volumeIdParamSchema.parse(request.params);
+      const result = volumeManagementService.upgradeVolumeIdentityAnchor(id);
+      response.json({
+        ok: true,
+        written: result.written,
+        alreadyExisted: result.alreadyExisted,
+        libraryId: result.libraryId,
+        version: result.version
+      });
+    } catch (error) {
+      handleStorageManagementError(response, error);
+    }
+  }
+);
+
+router.post(
+  '/admin/storage/volumes/:id/scan',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  adminMutationRateLimiter,
+  requireNoScanInProgress,
+  async (request, response) => {
+    try {
+      const { id } = volumeIdParamSchema.parse(request.params);
+      const body = z
+        .object({
+          confirmMissingDigest: z.string().trim().min(1).max(128).optional(),
+          repairDerivatives: z.boolean().optional()
+        })
+        .strict()
+        .parse(request.body ?? {});
+      const outcome = await scannerService.scanAllAndRefreshCatalog('manual', {
+        volumeId: id,
+        confirmMissingDigest: body.confirmMissingDigest,
+        repairUnchangedDerivatives: body.repairDerivatives ?? true,
+        rejectIfBusy: true
+      });
+      if (outcome.lastScan?.safetyGuard?.blocked) {
+        const status = outcome.lastScan.safetyGuard.code === 'LIBRARY_ROOT_MISSING' ? 503 : 409;
+        response.status(status).json({
+          ok: false,
+          code: outcome.lastScan.safetyGuard.code,
+          message: outcome.lastScan.safetyGuard.message,
+          lastScan: outcome.lastScan,
+          safetyGuard: outcome.lastScan.safetyGuard
+        });
+        return;
+      }
+      response.json({
+        ok: true,
+        lastScan: outcome.lastScan,
+        archiveCatalog: outcome.archiveCatalog
+      });
+    } catch (error) {
+      if (error instanceof CrossVolumeDuplicateCreatorError) {
+        response.status(error.status).json(error.toResponseBody());
+        return;
+      }
+      if (error instanceof ScanBusyError || (error instanceof Error && error.name === 'ScanBusyError')) {
+        response.status(429).json({ ok: false, code: 'SCAN_BUSY', message: error.message });
+        return;
+      }
+      handleStorageManagementError(response, error);
+    }
+  }
+);
+
+router.post(
+  '/admin/storage/volumes/:id/rebind/preflight',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  requireNoScanInProgress,
+  (request, response) => {
+    try {
+      const { id } = volumeIdParamSchema.parse(request.params);
+      const body = volumeRebindPreflightBodySchema.parse(request.body);
+      const result = preflightVolumeRebind({ volumeId: id, newRootPath: body.newRootPath });
+      response.json(sanitizeRebindPreflightForHttp(result));
+    } catch (error) {
+      handleStorageManagementError(response, error);
+    }
+  }
+);
+
+router.post(
+  '/admin/storage/volumes/:id/rebind/commit',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  adminMutationRateLimiter,
+  requireNoScanInProgress,
+  async (request, response) => {
+    try {
+      const { id } = volumeIdParamSchema.parse(request.params);
+      const body = volumeRebindCommitBodySchema.parse(request.body);
+      const result = await commitVolumeRebind({
+        volumeId: id,
+        newRootPath: body.newRootPath,
+        planDigest: body.planDigest,
+        updateLastAppliedEnvRoot: body.updateLastAppliedEnvRoot
+      });
+      response.json(sanitizeRebindPreflightForHttp(result));
+    } catch (error) {
+      handleStorageManagementError(response, error);
+    }
+  }
+);
+
+router.post(
+  '/admin/storage/volumes/rebind-batch/preflight',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  requireNoScanInProgress,
+  (request, response) => {
+    try {
+      const body = batchVolumeRebindPreflightBodySchema.parse(request.body);
+      const result = preflightBatchVolumeRebind(body.mappings);
+      response.json({
+        ...result,
+        items: result.items.map((item) => sanitizeRebindPreflightForHttp(item))
+      });
+    } catch (error) {
+      handleStorageManagementError(response, error);
+    }
+  }
+);
+
+router.post(
+  '/admin/storage/volumes/rebind-batch/commit',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  adminMutationRateLimiter,
+  requireNoScanInProgress,
+  async (request, response) => {
+    try {
+      const body = batchVolumeRebindCommitBodySchema.parse(request.body);
+      const result = await commitBatchVolumeRebind({
+        mappings: body.mappings,
+        batchPlanDigest: body.batchPlanDigest
+      });
+      response.json({
+        ...result,
+        items: result.items.map((item) => sanitizeRebindPreflightForHttp(item))
+      });
+    } catch (error) {
+      handleStorageManagementError(response, error);
+    }
+  }
+);
+
+router.post(
+  '/admin/storage/rebind-creator/preflight',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  requireNoScanInProgress,
+  (request, response) => {
+    try {
+      const body = creatorRebindPreflightBodySchema.parse(request.body);
+      const result = creatorVolumeRebindService.preflight(body);
+      response.json(result);
+    } catch (error) {
+      handleStorageManagementError(response, error);
+    }
+  }
+);
+
+router.post(
+  '/admin/storage/rebind-creator/commit',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  adminMutationRateLimiter,
+  requireNoScanInProgress,
+  async (request, response) => {
+    try {
+      const body = creatorRebindCommitBodySchema.parse(request.body);
+      const result = await creatorVolumeRebindService.commit(body);
+      response.json(result);
+    } catch (error) {
+      handleStorageManagementError(response, error);
+    }
+  }
+);
 
 export { router as apiRouter };

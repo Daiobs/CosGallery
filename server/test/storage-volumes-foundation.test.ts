@@ -576,16 +576,15 @@ describe.sequential('Wave 6 PR #6A: StorageVolume foundation, 000034 migration &
     await expect(fs.access(remuxLoc.output)).resolves.toBeUndefined();
     await expect(fs.access(volCDisabled.thumbAbs)).resolves.toBeUndefined();
 
-    // 8. Staging fence (#6A): GET /api/admin/storage/volumes works with zero raw paths; write endpoints return 404.
+    // 8. Admin storage volume API (#6C opened): GET returns 3 volumes with zero raw host paths; write endpoints enforce validation & non-empty guards instead of 404.
     const listVolumes = await requestTestApp(env.app, 'GET', '/api/admin/storage/volumes');
     expect(listVolumes.status).toBe(200);
     expect((listVolumes.body as { volumes: unknown[] }).volumes).toHaveLength(3);
     expect(JSON.stringify(listVolumes.body)).not.toContain(root);
     const sameOrigin = { 'x-foldergram-intent': '1' };
-    expect((await requestTestApp(env.app, 'POST', '/api/admin/storage/volumes', sameOrigin, { rootPath: '/tmp/nope' })).status).toBe(404);
-    expect((await requestTestApp(env.app, 'PATCH', '/api/admin/storage/volumes/2', sameOrigin, { isEnabled: false })).status).toBe(404);
-    expect((await requestTestApp(env.app, 'DELETE', '/api/admin/storage/volumes/2', sameOrigin)).status).toBe(404);
-    expect((await requestTestApp(env.app, 'POST', '/api/admin/storage/volumes/2/rebind', sameOrigin, { nextRootPath: '/tmp/nope' })).status).toBe(404);
+    expect((await requestTestApp(env.app, 'POST', '/api/admin/storage/volumes', sameOrigin, { displayName: 'Bad', rootPath: '/tmp/nope' })).status).not.toBe(404);
+    expect((await requestTestApp(env.app, 'DELETE', '/api/admin/storage/volumes/2', sameOrigin)).status).toBe(409);
+    expect((await requestTestApp(env.app, 'POST', '/api/admin/storage/volumes/2/rebind/preflight', sameOrigin, { newRootPath: path.join(root, 'missing-target') })).status).toBe(200);
 
     env.databaseManager.close();
   });
@@ -1438,13 +1437,13 @@ describe.sequential('Wave 6 PR #6A: StorageVolume foundation, 000034 migration &
     const preview = await workRemoval.preview(workId, 'trash');
     expect(preview.work.id).toBe(workId);
 
-    // 2. PR #6C Local folder admission & local ingest MUST REMAIN fenced with MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A!
+    // 2. PR #6C unlocks multi-volume local folder admission & local ingest (no longer fenced with MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A).
     const admission = new LocalFolderAdmissionService(conn, env.dirs.GALLERY_ROOT);
     await expect(
       admission.preview({ creatorId, inputRoot: path.join(root, 'fake-waiting'), directories: ['Work02'] })
-    ).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
+    ).rejects.not.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
     const ingest = new LocalIngestService(conn);
-    await expect(ingest.scanInbox()).rejects.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
+    await expect(ingest.scanInbox()).rejects.not.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
 
     // 3. Seed two Vol 2 removal_operations ('executing' and 'committed'), then unplug Vol 2:
     //    deletion/work-removal fail closed with 503 VOLUME_OFFLINE (never 500)

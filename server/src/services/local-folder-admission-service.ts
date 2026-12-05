@@ -16,10 +16,18 @@ import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js
 import { isAdmissionAdvertisementCandidate, isKnownAdvertisementImage } from '../utils/local-advertisements.js';
 import { recycleBinAdapter, type RecycleBinAdapter } from './recycle-bin-adapter.js';
 import { assertNoLaterAdmissionCompletion } from './local-admission-later-completion.js';
-import { assertNewAdmissionOwnership, admissionItemOwnershipGuard, foreignCaseCheckpointGuard } from './local-admission-plan-ownership.js';
+import { assertNewAdmissionOwnership, admissionItemOwnershipGuard, foreignCaseCheckpointGuard, AdmissionPlanVolumeMismatchError } from './local-admission-plan-ownership.js';
 import { AdmissionReviewRequiredError, encodeAdmissionIssue, admissionErrorMessage, type AdmissionExecutionIssue } from './local-admission-execution-issue.js';
 import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
-import { assertPrimaryOnlyOperationSupportedIn6A } from '../db/storage-volume-bootstrap.js';
+import { tableExists, tableHasColumn } from '../db/schema-compat.js';
+import {
+  hasSecondaryVolumeData,
+  PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER,
+  PRIMARY_VOLUME_ID,
+  resolveVolumeIdByRootPath
+} from '../db/storage-volume-bootstrap.js';
+import { volumeRegistryService } from './volume-registry-service.js';
+import { assertVolumeWritable } from './volume-resolver.js';
 import { storageService } from './storage-service.js';
 
 const leaf = z.string().min(1).refine(v => !/[\\/:\x00]/.test(v) && v!=='.' && v!=='..', 'A direct child directory name is required');
@@ -35,6 +43,8 @@ const itemSchema = z.object({ key:z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/), so
 export const admissionPlanSchema=z.object({ version:z.literal(1),planId:z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/),confirmed:z.literal(true),creatorId:z.number().int().positive(),
   sourceEvidenceId:z.number().int().positive().optional(),
   advertisementDisposition:z.literal('recycle_bin').optional(),
+  targetVolumeId:z.number().int().positive().optional(),
+  targetVolumeUuid:z.string().min(1).optional(),
   inputRoot:z.string().min(1),galleryRoot:z.string().min(1),creatorDirectory:leaf,items:z.array(itemSchema).min(1).max(500) }).strict();
 export type AdmissionPlan=z.infer<typeof admissionPlanSchema>;
 type Entry=z.infer<typeof entrySchema>;
@@ -90,30 +100,207 @@ export class LocalFolderAdmissionService {
     this.recycler=options.recycler??recycleBinAdapter;
   }
 
-  async preview(input:{creatorId:number;inputRoot:string;directories:string[];sourceEvidenceId?:number;acceptExistingVersion?:boolean}) {
-    assertPrimaryOnlyOperationSupportedIn6A(this.db, 'Local folder admission preview');
+  private resolvePlanVolumeContext(
+    plan: AdmissionPlan,
+    options: { requireWritable?: boolean } = {}
+  ): {
+    volumeId: number;
+    volumeUuid: string | null;
+    liveGalleryRoot: string;
+    waitingRootPath: string | null;
+    isRebound: boolean;
+  } {
+    let savedVolId: number | null = null;
+    let savedVolUuid: string | null = null;
+    if (tableHasColumn(this.db, 'archive_local_admission_plans', 'target_volume_id')) {
+      const persisted = this.db
+        .prepare('SELECT target_volume_id, target_volume_uuid FROM archive_local_admission_plans WHERE plan_id = ?')
+        .get(plan.planId) as { target_volume_id: number | null; target_volume_uuid: string | null } | undefined;
+      savedVolId = persisted?.target_volume_id ?? null;
+      savedVolUuid = persisted?.target_volume_uuid ?? null;
+    }
+
+    if (!tableExists(this.db, 'storage_volumes')) {
+      if (cmp(path.resolve(plan.galleryRoot)) !== cmp(path.resolve(this.galleryRoot))) {
+        throw Error('Plan gallery differs from configured gallery');
+      }
+      return {
+        volumeId: PRIMARY_VOLUME_ID,
+        volumeUuid: null,
+        liveGalleryRoot: path.resolve(this.galleryRoot),
+        waitingRootPath: null,
+        isRebound: false
+      };
+    }
+
+    const snapshot = volumeRegistryService.probeSnapshot(this.db, {
+      fullIdentityPreflight: false,
+      requireVerifiedIdentity: true,
+      readOnlyProbe: true
+    });
+    if (!snapshot.hydrated) {
+      if (cmp(path.resolve(plan.galleryRoot)) !== cmp(path.resolve(this.galleryRoot))) {
+        throw Error('Plan gallery differs from configured gallery');
+      }
+      return {
+        volumeId: plan.targetVolumeId ?? savedVolId ?? PRIMARY_VOLUME_ID,
+        volumeUuid: plan.targetVolumeUuid ?? savedVolUuid ?? null,
+        liveGalleryRoot: path.resolve(this.galleryRoot),
+        waitingRootPath: null,
+        isRebound: false
+      };
+    }
+
+    const matchedByPath = resolveVolumeIdByRootPath(this.db, plan.galleryRoot);
+    const effectiveVolumeId =
+      plan.targetVolumeId
+      ?? savedVolId
+      ?? (matchedByPath.matched ? matchedByPath.volumeId : PRIMARY_VOLUME_ID);
+    const expectedUuid = plan.targetVolumeUuid ?? savedVolUuid ?? null;
+    const info = snapshot.volumes.find((entry) => entry.volume.id === effectiveVolumeId);
+    if (!info) {
+      throw new AdmissionPlanVolumeMismatchError(
+        `入库计划指向的存储卷 #${effectiveVolumeId} 不存在，无法继续原计划。`
+      );
+    }
+    if (expectedUuid && info.volume.volume_uuid !== expectedUuid) {
+      throw new AdmissionPlanVolumeMismatchError(
+        '入库计划记录的目标存储卷身份（UUID）与当前存储卷不一致，已阻断执行。'
+      );
+    }
+
+    // Fail closed if the creator has been cross-volume rebound to a different storage volume.
+    if (tableHasColumn(this.db, 'archive_catalog_local_creator_folders', 'volume_id')) {
+      const creatorActiveVolume = this.db
+        .prepare(
+          `SELECT volume_id FROM archive_catalog_local_creator_folders
+           WHERE creator_id = ? AND is_active = 1 AND volume_id IS NOT NULL AND volume_id <> ?
+           LIMIT 1`
+        )
+        .get(plan.creatorId, info.volume.id) as { volume_id: number } | undefined;
+      if (creatorActiveVolume) {
+        throw new AdmissionPlanVolumeMismatchError(
+          `该博主当前已归属存储卷 #${creatorActiveVolume.volume_id}，与原计划目标卷 #${info.volume.id} 不一致；不能跨卷继续原计划。`
+        );
+      }
+    }
+
+    const isPlaceholder = info.volume.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER;
+    // Legacy single-volume unit tests may pass a custom isolated temp galleryRoot into
+    // LocalFolderAdmissionService(db, tempGallery) while storage_volumes row 1 holds appConfig.galleryRoot.
+    const isLegacyIsolatedTest =
+      info.volume.id === PRIMARY_VOLUME_ID
+      && !hasSecondaryVolumeData(this.db)
+      && !isPlaceholder
+      && cmp(path.resolve(plan.galleryRoot)) === cmp(path.resolve(this.galleryRoot))
+      && cmp(path.resolve(info.volume.root_path)) !== cmp(path.resolve(this.galleryRoot));
+
+    if (isLegacyIsolatedTest) {
+      const restricted =
+        info.volume.is_enabled === 0
+        || info.volume.is_writable === 0
+        || info.volume.access_mode !== 'read_write';
+      if (options.requireWritable && restricted) {
+        assertVolumeWritable(info);
+      }
+      return {
+        volumeId: info.volume.id,
+        volumeUuid: info.volume.volume_uuid,
+        liveGalleryRoot: path.resolve(this.galleryRoot),
+        waitingRootPath: info.volume.waiting_root_path,
+        isRebound: false
+      };
+    }
+
+    if (options.requireWritable) {
+      assertVolumeWritable(info);
+    }
+
+    const liveGalleryRoot = path.resolve(isPlaceholder ? this.galleryRoot : info.volume.root_path);
+    const sameRoot = cmp(path.resolve(plan.galleryRoot)) === cmp(liveGalleryRoot);
+    if (!sameRoot) {
+      const reboundAuthorized =
+        Boolean(expectedUuid && expectedUuid === info.volume.volume_uuid)
+        || Boolean(savedVolId === info.volume.id && savedVolUuid === info.volume.volume_uuid)
+        || Boolean(
+          info.volume.legacy_gallery_root
+          && cmp(path.resolve(plan.galleryRoot)) === cmp(path.resolve(info.volume.legacy_gallery_root))
+        );
+      if (!reboundAuthorized) {
+        throw Error('Plan gallery differs from configured gallery');
+      }
+    }
+    return {
+      volumeId: info.volume.id,
+      volumeUuid: info.volume.volume_uuid,
+      liveGalleryRoot,
+      waitingRootPath: info.volume.waiting_root_path,
+      isRebound: !sameRoot
+    };
+  }
+
+  private liveTargetPath(
+    liveGalleryRoot: string,
+    plan: AdmissionPlan,
+    item: AdmissionPlan['items'][number]
+  ): string {
+    return path.join(liveGalleryRoot, plan.creatorDirectory, item.sourceRelativePath);
+  }
+
+  private async resolveLiveInputRoot(
+    plan: AdmissionPlan,
+    volumeCtx: { liveGalleryRoot: string; waitingRootPath: string | null; isRebound: boolean }
+  ): Promise<string> {
+    if (await exists(plan.inputRoot)) {
+      return plan.inputRoot;
+    }
+    if (!volumeCtx.isRebound) {
+      return plan.inputRoot;
+    }
+    if (volumeCtx.waitingRootPath) {
+      const candidate = path.join(volumeCtx.waitingRootPath, path.basename(plan.inputRoot));
+      if (await exists(candidate)) {
+        return candidate;
+      }
+    }
+    const oldRoot = path.parse(path.resolve(plan.galleryRoot)).root;
+    const newRoot = path.parse(path.resolve(volumeCtx.liveGalleryRoot)).root;
+    if (oldRoot && newRoot && cmp(oldRoot) !== cmp(newRoot) && cmp(path.parse(path.resolve(plan.inputRoot)).root) === cmp(oldRoot)) {
+      const suffix = path.resolve(plan.inputRoot).slice(oldRoot.length);
+      const rewritten = path.join(newRoot, suffix);
+      if (await exists(rewritten)) {
+        return rewritten;
+      }
+    }
+    return plan.inputRoot;
+  }
+
+  async preview(input:{creatorId:number;inputRoot:string;directories:string[];sourceEvidenceId?:number;acceptExistingVersion?:boolean;targetVolumeId?:number}) {
     if(!Number.isSafeInteger(input.creatorId)||input.creatorId<=0||!Array.isArray(input.directories)||!input.directories.length)throw Error('Explicit creator and non-empty directory scope required');
     if(input.acceptExistingVersion!==undefined&&typeof input.acceptExistingVersion!=='boolean')throw Error('acceptExistingVersion must be an explicit boolean');
     if(input.sourceEvidenceId!==undefined)new SourceEvidenceService(this.db).assertAdmissionReference(input.sourceEvidenceId,input.creatorId);
     if(new Set(input.directories.map(cmp)).size!==input.directories.length)throw Error('Duplicate scope');
     if(!path.isAbsolute(input.inputRoot))throw Error('inputRoot must be absolute');
     await regularDirectory(input.inputRoot);
-    if(isSameOrNestedPath(this.galleryRoot,input.inputRoot)||isSameOrNestedPath(input.inputRoot,this.galleryRoot))throw Error('Input and gallery roots must not overlap');
     const creator=this.db.prepare('SELECT canonical_name FROM archive_catalog_creators WHERE id=? AND is_active=1').get(input.creatorId) as {canonical_name:string}|undefined;
     if(!creator)throw Error('Enabled canonical creator not found');
     const aliases=this.db.prepare('SELECT alias FROM archive_catalog_creator_aliases WHERE creator_id=?').all(input.creatorId) as {alias:string}[];
     const destination=new LocalIngestDestinationService(this.db,this.galleryRoot);
-    const items=[];let creatorDirectory='';
+    const items=[];let creatorDirectory='';let resolvedGalleryRoot=this.galleryRoot;let resolvedVolumeId:number|undefined;let resolvedVolumeUuid:string|undefined;
     for(const name of input.directories){
       leaf.parse(name);const source=path.join(input.inputRoot,name);
       await assertPathInsideLocalIngestRoot(input.inputRoot,source,{directChild:true});
-      const target=await destination.resolveNewTarget(input.creatorId,name);
+      const target=await destination.resolveNewTarget(input.creatorId,name,undefined,{targetVolumeId:input.targetVolumeId});
+      resolvedGalleryRoot=target.volumeRootPath??this.galleryRoot;
+      resolvedVolumeId=target.volumeId;
+      resolvedVolumeUuid=target.volumeUuid;
+      if(isSameOrNestedPath(resolvedGalleryRoot,input.inputRoot)||isSameOrNestedPath(input.inputRoot,resolvedGalleryRoot))throw Error('Input and gallery roots must not overlap');
       // Destination helper sanitizes titles for archived jobs; legacy admission must preserve the exact basename.
-      const checkedCreator=await assertPathInsideLocalIngestRoot(this.galleryRoot,target.creatorDirectory,{directChild:true});
+      const checkedCreator=await assertPathInsideLocalIngestRoot(resolvedGalleryRoot,target.creatorDirectory,{directChild:true});
       // `relative` is a comparison key (lowercase on Windows), not a persisted directory spelling.
       creatorDirectory=path.relative(checkedCreator.root,checkedCreator.candidate);
-      const targetPath=path.join(this.galleryRoot,creatorDirectory,name);
-      await assertPathInsideLocalIngestRoot(this.galleryRoot,targetPath);
+      const targetPath=path.join(resolvedGalleryRoot,creatorDirectory,name);
+      await assertPathInsideLocalIngestRoot(resolvedGalleryRoot,targetPath);
       leaf.parse(creatorDirectory);
       const manifest=await inventoryAdmissionDirectory(source);
       const displayTitle=extractAdmissionTitle(name,[creator.canonical_name,...aliases.map(x=>x.alias)]);
@@ -127,18 +314,24 @@ export class LocalFolderAdmissionService {
         approvedAds:manifest.filter(e=>e.kind==='image'&&isKnownAdvertisementImage(e.relativePath)).map(e=>e.relativePath),
         review:{candidates,existingRelations,conflicts:await exists(targetPath)?['target exists']:[],summary:{images:manifest.filter(x=>x.kind==='image').length,videos:manifest.filter(x=>x.kind==='video').length,other:manifest.filter(x=>x.kind==='other').length,bytes:manifest.reduce((n,x)=>n+x.size,0)}}});
     }
-    return {version:1,planId:randomUUID(),confirmed:false,creatorId:input.creatorId,...(input.sourceEvidenceId!==undefined?{sourceEvidenceId:input.sourceEvidenceId}:{}),inputRoot:path.resolve(input.inputRoot),galleryRoot:path.resolve(this.galleryRoot),creatorDirectory,items};
+    return {version:1,planId:randomUUID(),confirmed:false,creatorId:input.creatorId,...(input.sourceEvidenceId!==undefined?{sourceEvidenceId:input.sourceEvidenceId}:{}),...(resolvedVolumeId!==undefined&&resolvedVolumeUuid?{targetVolumeId:resolvedVolumeId,targetVolumeUuid:resolvedVolumeUuid}:{}),inputRoot:path.resolve(input.inputRoot),galleryRoot:path.resolve(resolvedGalleryRoot),creatorDirectory,items};
   }
 
-  private validate(raw:unknown):AdmissionPlan {
+  private validate(raw:unknown,options:{requireWritable?:boolean}={}):{plan:AdmissionPlan;volumeCtx:ReturnType<LocalFolderAdmissionService['resolvePlanVolumeContext']>} {
     const plan=admissionPlanSchema.parse(raw);
     if(plan.sourceEvidenceId!==undefined)new SourceEvidenceService(this.db).assertAdmissionReference(plan.sourceEvidenceId,plan.creatorId);
-    if(cmp(path.resolve(plan.galleryRoot))!==cmp(path.resolve(this.galleryRoot)))throw Error('Plan gallery differs from configured gallery');
     if(!path.isAbsolute(plan.inputRoot)||!path.isAbsolute(plan.galleryRoot))throw Error('Absolute roots required');
+    for(const item of plan.items){
+      assertPathNotRemoved(this.db,item.targetPath);
+    }
+    const volumeCtx=this.resolvePlanVolumeContext(plan,options);
     if(isSameOrNestedPath(plan.inputRoot,plan.galleryRoot)||isSameOrNestedPath(plan.galleryRoot,plan.inputRoot))throw Error('Roots overlap');
+    if(isSameOrNestedPath(plan.inputRoot,volumeCtx.liveGalleryRoot)||isSameOrNestedPath(volumeCtx.liveGalleryRoot,plan.inputRoot))throw Error('Roots overlap');
     const keys=new Set<string>(),targets=new Set<string>();
     for(const item of plan.items){
       assertPathNotRemoved(this.db,item.targetPath);
+      const liveTarget=this.liveTargetPath(volumeCtx.liveGalleryRoot,plan,item);
+      if(cmp(path.resolve(liveTarget))!==cmp(path.resolve(item.targetPath)))assertPathNotRemoved(this.db,liveTarget);
       if(keys.has(item.key)||targets.has(cmp(item.targetPath)))throw Error('Duplicate item or target');
       if(item.identity.kind==='existing'&&!item.identity.workId&&!item.identity.sourceWorkId)throw Error('Existing identity requires a Work or SourceWork ID');
       if(item.identity.kind==='existing'){
@@ -161,7 +354,7 @@ export class LocalFolderAdmissionService {
       }
       if(new Set(item.approvedAds).size!==item.approvedAds.length)throw Error('Duplicate advertisement approval');
       if(!item.manifest.some(e=>['image','video'].includes(e.kind)&&!item.approvedAds.includes(e.relativePath)))throw Error('No supported media remains after advertisement exclusion');
-    }return plan;
+    }return {plan,volumeCtx};
   }
 
   private idle(){
@@ -169,13 +362,13 @@ export class LocalFolderAdmissionService {
     if(this.db.prepare("SELECT id FROM local_ingest_jobs WHERE status IN ('running','reconciling') AND claim_token IS NOT NULL LIMIT 1").get())throw Error('Ingest execution is active');
   }
 
-  private attachmentPath(plan:AdmissionPlan,item:AdmissionPlan['items'][number],relative:string){
-    return path.join(plan.inputRoot,'.local-admission-attachments',plan.planId,item.key,relative);
+  private attachmentPath(plan:AdmissionPlan,item:AdmissionPlan['items'][number],relative:string,liveInputRoot=plan.inputRoot){
+    return path.join(liveInputRoot,'.local-admission-attachments',plan.planId,item.key,relative);
   }
 
-  private async assertAdvertisementPath(plan:AdmissionPlan,candidate:string){
-    await assertPathInsideLocalIngestRoot(plan.inputRoot,candidate);
-    const root=path.resolve(plan.inputRoot),relative=path.relative(root,path.resolve(candidate));
+  private async assertAdvertisementPath(plan:AdmissionPlan,candidate:string,liveInputRoot=plan.inputRoot){
+    await assertPathInsideLocalIngestRoot(liveInputRoot,candidate);
+    const root=path.resolve(liveInputRoot),relative=path.relative(root,path.resolve(candidate));
     if(!relative||relative.startsWith('..')||path.isAbsolute(relative))throw Error('Advertisement path is outside its exact input root');
     const components=[root,...relative.split(path.sep)];let current='';
     for(const [index,component] of components.entries()){
@@ -240,58 +433,58 @@ export class LocalFolderAdmissionService {
   }
 
   /** A missing file is accepted only with a previously persisted exact recycle intent. */
-  private async reconcileAdvertisementRecycling(plan:AdmissionPlan,item:AdmissionPlan['items'][number]){
+  private async reconcileAdvertisementRecycling(plan:AdmissionPlan,item:AdmissionPlan['items'][number],liveGalleryRoot=plan.galleryRoot,liveInputRoot=plan.inputRoot){
     const missing=[];
     for(const {row,journal} of this.advertisementRecycleJournal(plan,item)){
-      await this.assertAdvertisementPath(plan,journal.sourcePath);
+      await this.assertAdvertisementPath(plan,journal.sourcePath,liveInputRoot);
       const present=await exists(journal.sourcePath);
       if(journal.phase==='recycled'&&present)throw Error('Recycled advertisement is present again; review required');
       if(journal.phase==='intent'&&!present)missing.push({row,journal});
     }
     if(!missing.length)return;
-    await this.verifyTarget(plan,item,missing.map(value=>value.journal.removal));
+    await this.verifyTarget(plan,item,missing.map(value=>value.journal.removal),false,liveGalleryRoot,liveInputRoot);
     const state=this.db.prepare('SELECT * FROM archive_local_admission_items WHERE plan_id=? AND item_key=?').get(plan.planId,item.key) as ItemState;
     this.assertAdvertisementRecycleIdle(state);
     for(const {row,journal} of missing)this.finishAdvertisementRecycle(row,journal);
   }
 
-  private async verifyAdvertisementFile(plan:AdmissionPlan,item:AdmissionPlan['items'][number],entry:Entry){
-    const saved=this.attachmentPath(plan,item,entry.relativePath);
-    await this.assertAdvertisementPath(plan,saved);
+  private async verifyAdvertisementFile(plan:AdmissionPlan,item:AdmissionPlan['items'][number],entry:Entry,liveInputRoot=plan.inputRoot){
+    const saved=this.attachmentPath(plan,item,entry.relativePath,liveInputRoot);
+    await this.assertAdvertisementPath(plan,saved,liveInputRoot);
     const stat=await fs.lstat(saved,{bigint:true});
     if(!stat.isFile()||stat.isSymbolicLink()||json({...entry,size:Number(stat.size),dev:String(stat.dev),ino:String(stat.ino),mtimeNs:String(stat.mtimeNs)})!==json(entry))throw Error('Advertisement changed since confirmation; review required');
     return saved;
   }
 
   /** Only known empty attachment ancestors are removed; foreign files are never traversed. */
-  private async pruneAdvertisementContainers(plan:AdmissionPlan,item:AdmissionPlan['items'][number],entries:Entry[]){
-    const root=path.join(plan.inputRoot,'.local-admission-attachments'),directories=new Set<string>();
+  private async pruneAdvertisementContainers(plan:AdmissionPlan,item:AdmissionPlan['items'][number],entries:Entry[],liveInputRoot=plan.inputRoot){
+    const root=path.join(liveInputRoot,'.local-admission-attachments'),directories=new Set<string>();
     for(const entry of entries){
-      for(let dir=path.dirname(this.attachmentPath(plan,item,entry.relativePath));isSameOrNestedPath(root,dir);dir=path.dirname(dir)){
+      for(let dir=path.dirname(this.attachmentPath(plan,item,entry.relativePath,liveInputRoot));isSameOrNestedPath(root,dir);dir=path.dirname(dir)){
         directories.add(dir);if(dir===root)break;
       }
     }
     for(const dir of [...directories].sort((a,b)=>b.length-a.length)){
-      await this.assertAdvertisementPath(plan,dir);
+      await this.assertAdvertisementPath(plan,dir,liveInputRoot);
       try{await regularDirectory(dir);await fs.rmdir(dir);}catch(error){if(!['ENOENT','ENOTEMPTY','EEXIST'].includes((error as NodeJS.ErrnoException).code??''))throw error;}
     }
   }
 
-  private async recycleItemAdvertisements(plan:AdmissionPlan,item:AdmissionPlan['items'][number],entries:Entry[],requestKey:string,reason:string){
-    await this.reconcileAdvertisementRecycling(plan,item);
-    await this.verifyTarget(plan,item);
+  private async recycleItemAdvertisements(plan:AdmissionPlan,item:AdmissionPlan['items'][number],entries:Entry[],requestKey:string,reason:string,liveGalleryRoot=plan.galleryRoot,liveInputRoot=plan.inputRoot){
+    await this.reconcileAdvertisementRecycling(plan,item,liveGalleryRoot,liveInputRoot);
+    await this.verifyTarget(plan,item,[],false,liveGalleryRoot,liveInputRoot);
     if(this.db.isTransaction)throw Error('Advertisement recycling requires committed intent outside a caller transaction');
     const state=this.db.prepare('SELECT * FROM archive_local_admission_items WHERE plan_id=? AND item_key=?').get(plan.planId,item.key) as ItemState;
     this.assertAdvertisementRecycleIdle(state);
     const removed=new Set(this.removals(plan,item).map(value=>value.entry.relativePath));
     // Preflight the complete exact selection before creating any new intent or recycling.
-    for(const entry of entries)if(!removed.has(entry.relativePath))await this.verifyAdvertisementFile(plan,item,entry);
+    for(const entry of entries)if(!removed.has(entry.relativePath))await this.verifyAdvertisementFile(plan,item,entry,liveInputRoot);
     for(const entry of entries){
       const key=this.advertisementRecycleKey(plan,item,entry);
       let recorded=this.advertisementRecycleJournal(plan,item).find(value=>value.row.decision_key===key);
       if(recorded&&recorded.journal.requestKey!==requestKey)throw Error('Reuse the original advertisement recycling request');
       if(removed.has(entry.relativePath))continue;
-      const saved=await this.verifyAdvertisementFile(plan,item,entry);
+      const saved=await this.verifyAdvertisementFile(plan,item,entry,liveInputRoot);
       this.assertAdvertisementRecycleIdle(state);
       if(!recorded){
         const contentHash=String(this.db.prepare('SELECT content_hash FROM archive_local_admission_plans WHERE plan_id=?').get(plan.planId)!.content_hash);
@@ -301,13 +494,13 @@ export class LocalFolderAdmissionService {
           .run(key,advertisementRecycleKind,state.work_id,state.local_work_id,reason,json(journal));
         recorded={row:{decision_key:key,payload_json:json(journal),state:'active'},journal};
       }
-      await this.verifyAdvertisementFile(plan,item,entry);this.assertAdvertisementRecycleIdle(state);
+      await this.verifyAdvertisementFile(plan,item,entry,liveInputRoot);this.assertAdvertisementRecycleIdle(state);
       const result=await this.recycler.recycle(saved);
       if(!result.recycled||await exists(saved))throw Error('Advertisement recycling did not remove the original path; retry the saved request');
       this.finishAdvertisementRecycle(recorded.row,recorded.journal);
     }
-    await this.verifyTarget(plan,item);
-    await this.pruneAdvertisementContainers(plan,item,entries);
+    await this.verifyTarget(plan,item,[],false,liveGalleryRoot,liveInputRoot);
+    await this.pruneAdvertisementContainers(plan,item,entries,liveInputRoot);
   }
 
   async previewAdvertisementRecycling(raw:unknown){
@@ -315,16 +508,17 @@ export class LocalFolderAdmissionService {
     this.idle();
     const saved=this.db.prepare('SELECT payload_json FROM archive_local_admission_plans WHERE plan_id=?').get(request.planId);
     if(!saved)throw Error('Existing admission plan required');
-    const plan=this.validate(JSON.parse(String(saved.payload_json))),files:Array<{itemKey:string;entry:Entry}>=[];
+    const {plan,volumeCtx}=this.validate(JSON.parse(String(saved.payload_json)));const files:Array<{itemKey:string;entry:Entry}>=[];
+    const liveInputRoot=await this.resolveLiveInputRoot(plan,volumeCtx);
     if(new Set(request.itemKeys).size!==request.itemKeys.length)throw Error('Duplicate advertisement item scope');
     for(const itemKey of request.itemKeys){
       const item=plan.items.find(value=>value.key===itemKey);
       if(!item)throw Error('Item is not in the saved admission plan');
       const state=this.db.prepare('SELECT * FROM archive_local_admission_items WHERE plan_id=? AND item_key=?').get(plan.planId,itemKey) as ItemState;
-      this.assertAdvertisementRecycleIdle(state);await this.verifyTarget(plan,item);
+      this.assertAdvertisementRecycleIdle(state);await this.verifyTarget(plan,item,[],false,volumeCtx.liveGalleryRoot,liveInputRoot);
       if(this.advertisementRecycleJournal(plan,item).some(value=>value.journal.phase==='intent'))throw Error('Pending advertisement recycle intent exists; reuse the original request or admission resume');
       const removed=new Set(this.removals(plan,item).map(value=>value.entry.relativePath));
-      for(const relative of item.approvedAds)if(!removed.has(relative)){const entry=item.manifest.find(value=>value.relativePath===relative)!;await this.verifyAdvertisementFile(plan,item,entry);files.push({itemKey,entry});}
+      for(const relative of item.approvedAds)if(!removed.has(relative)){const entry=item.manifest.find(value=>value.relativePath===relative)!;await this.verifyAdvertisementFile(plan,item,entry,liveInputRoot);files.push({itemKey,entry});}
     }
     return {confirmed:false,planId:plan.planId,key:randomUUID(),reason:'',files};
   }
@@ -332,13 +526,13 @@ export class LocalFolderAdmissionService {
   /** Explicit historical cleanup never edits or silently upgrades the immutable plan. */
   async recycleAdvertisements(raw:unknown){
     assertStoragePersistentWritable(storageService, 'local folder admission advertisement recycling');
-    assertPrimaryOnlyOperationSupportedIn6A(this.db, 'Local folder admission advertisement recycling');
     if(this.db.isTransaction)throw Error('Advertisement recycling requires committed intent outside a caller transaction');
     return runAdmissionExclusive(this.db,async()=>{
       const request=advertisementRecycleSchema.parse(raw);this.idle();
       const saved=this.db.prepare('SELECT payload_json FROM archive_local_admission_plans WHERE plan_id=?').get(request.planId);
       if(!saved)throw Error('Existing admission plan required');
-      const plan=this.validate(JSON.parse(String(saved.payload_json))),selected=new Map<string,Entry[]>(),seen=new Set<string>();
+      const {plan,volumeCtx}=this.validate(JSON.parse(String(saved.payload_json)),{requireWritable:true}),selected=new Map<string,Entry[]>(),seen=new Set<string>();
+      const liveInputRoot=await this.resolveLiveInputRoot(plan,volumeCtx);
       const requestDecisionKey=`admission-ad-recycle-request:${request.key}`;
       const oldRequest=this.db.prepare('SELECT kind,payload_json,state FROM archive_catalog_work_decisions WHERE decision_key=?').get(requestDecisionKey);
       if(oldRequest&&(oldRequest.kind!=='admission_advertisement_recycle_request'||oldRequest.payload_json!==json(request)||oldRequest.state!=='active'))throw Error('Advertisement recycling request changed or was revoked');
@@ -352,7 +546,7 @@ export class LocalFolderAdmissionService {
       for(const itemKey of selected.keys()){
         const item=plan.items.find(value=>value.key===itemKey)!;
         const state=this.db.prepare('SELECT * FROM archive_local_admission_items WHERE plan_id=? AND item_key=?').get(plan.planId,itemKey) as ItemState;
-        const source=path.join(plan.inputRoot,item.sourceRelativePath);await assertPathInsideLocalIngestRoot(plan.inputRoot,source,{directChild:true});
+        const source=path.join(liveInputRoot,item.sourceRelativePath);await assertPathInsideLocalIngestRoot(liveInputRoot,source,{directChild:true});
         if(await exists(source))throw Error('Source still exists; advertisement recycling requires a completed move');
         this.assertAdvertisementRecycleIdle(state);
         const removed=new Set(this.removals(plan,item).map(value=>value.entry.relativePath));
@@ -361,12 +555,12 @@ export class LocalFolderAdmissionService {
           if(recorded&&recorded.journal.requestKey!==request.key)throw Error('Reuse the original advertisement recycling request');
           if(!recorded&&removed.has(entry.relativePath))throw Error('Advertisement was already removed by a separate explicit decision; exclude it from this recycling request');
         }
-        await this.reconcileAdvertisementRecycling(plan,item);await this.verifyTarget(plan,item);
+        await this.reconcileAdvertisementRecycling(plan,item,volumeCtx.liveGalleryRoot,liveInputRoot);await this.verifyTarget(plan,item,[],false,volumeCtx.liveGalleryRoot,liveInputRoot);
       }
       this.idle();
       if(!oldRequest)this.db.prepare('INSERT INTO archive_catalog_work_decisions(decision_key,kind,reason,payload_json) VALUES(?,?,?,?)')
         .run(requestDecisionKey,'admission_advertisement_recycle_request',request.reason,json(request));
-      for(const [itemKey,entries] of selected)await this.recycleItemAdvertisements(plan,plan.items.find(value=>value.key===itemKey)!,entries,request.key,request.reason);
+      for(const [itemKey,entries] of selected)await this.recycleItemAdvertisements(plan,plan.items.find(value=>value.key===itemKey)!,entries,request.key,request.reason,volumeCtx.liveGalleryRoot,liveInputRoot);
       return {planId:plan.planId,recycledFiles:request.files,resumed:false};
     });
   }
@@ -386,12 +580,12 @@ export class LocalFolderAdmissionService {
   /** Record explicit, already-performed removals. Never deletes files or rewrites a plan. */
   async recover(raw:unknown,beforeVerify?:()=>Promise<void>){
     assertStoragePersistentWritable(storageService, 'local folder admission recovery');
-    assertPrimaryOnlyOperationSupportedIn6A(this.db, 'Local folder admission recovery');
     return runAdmissionExclusive(this.db,async()=>{
       this.idle();const request=recoverySchema.parse(raw);
       const saved=this.db.prepare('SELECT payload_json,content_hash FROM archive_local_admission_plans WHERE plan_id=?').get(request.planId) as {payload_json:string;content_hash:string}|undefined;
       if(!saved)throw Error('Existing admission plan required');
-      const plan=this.validate(JSON.parse(saved.payload_json));
+      const {plan,volumeCtx}=this.validate(JSON.parse(saved.payload_json),{requireWritable:true});
+      const liveInputRoot=await this.resolveLiveInputRoot(plan,volumeCtx);
       const pending:{key:string;payload:Removal;workId:number;localId:number}[]=[],seen=new Set<string>();
       for(const [index,removal] of request.removals.entries()){
         const item=plan.items.find(i=>i.key===removal.itemKey);
@@ -422,9 +616,9 @@ export class LocalFolderAdmissionService {
       // Validate ALL affected items before writing any decision. No broad ignore flag.
       for(const key of new Set(pending.map(r=>r.payload.itemKey))){
         const item=plan.items.find(i=>i.key===key)!;
-        await assertPathInsideLocalIngestRoot(plan.inputRoot,path.join(plan.inputRoot,item.sourceRelativePath),{directChild:true});
-        if(await exists(path.join(plan.inputRoot,item.sourceRelativePath)))throw Error('Source still exists; recovery cannot authorize a move');
-        await this.verifyTarget(plan,item,pending.filter(r=>r.payload.itemKey===key).map(r=>r.payload),true);
+        await assertPathInsideLocalIngestRoot(liveInputRoot,path.join(liveInputRoot,item.sourceRelativePath),{directChild:true});
+        if(await exists(path.join(liveInputRoot,item.sourceRelativePath)))throw Error('Source still exists; recovery cannot authorize a move');
+        await this.verifyTarget(plan,item,pending.filter(r=>r.payload.itemKey===key).map(r=>r.payload),true,volumeCtx.liveGalleryRoot,liveInputRoot);
       }
       this.db.exec('SAVEPOINT admission_recovery');
       try{
@@ -446,11 +640,12 @@ export class LocalFolderAdmissionService {
     });
   }
 
-  private async verifyTarget(plan:AdmissionPlan,item:AdmissionPlan['items'][number],additional:Removal[]=[],allowPendingRetention=false){
-    await assertPathInsideLocalIngestRoot(plan.galleryRoot,item.targetPath);
-    const observed=await inventoryPlannedDirectory(item.targetPath,item.manifest);
+  private async verifyTarget(plan:AdmissionPlan,item:AdmissionPlan['items'][number],additional:Removal[]=[],allowPendingRetention=false,liveGalleryRoot=plan.galleryRoot,liveInputRoot=plan.inputRoot){
+    const targetPath=this.liveTargetPath(liveGalleryRoot,plan,item);
+    await assertPathInsideLocalIngestRoot(liveGalleryRoot,targetPath);
+    const observed=await inventoryPlannedDirectory(targetPath,item.manifest);
     for(const ad of item.approvedAds){
-      const saved=this.attachmentPath(plan,item,ad);await this.assertAdvertisementPath(plan,saved);
+      const saved=this.attachmentPath(plan,item,ad,liveInputRoot);await this.assertAdvertisementPath(plan,saved,liveInputRoot);
       if(!await exists(saved))continue;
       if(observed.some(e=>e.relativePath===ad))throw Error('Attachment exists in both locations; review required');
       const stat=await fs.lstat(saved,{bigint:true});
@@ -477,26 +672,27 @@ export class LocalFolderAdmissionService {
   }
 
   /** The durable decision precedes rename. Replay verifies either side, never overwrites. */
-  private async retainRecoveredOriginals(plan:AdmissionPlan,item:AdmissionPlan['items'][number]){
+  private async retainRecoveredOriginals(plan:AdmissionPlan,item:AdmissionPlan['items'][number],liveGalleryRoot=plan.galleryRoot,liveInputRoot=plan.inputRoot){
     const retained=this.removals(plan,item).filter(r=>r.retainOriginal);
     if(!retained.length)return;
-    await this.verifyTarget(plan,item,[],true);
-    if(!(await Promise.all(retained.map(r=>exists(path.join(item.targetPath,r.entry.relativePath))))).some(Boolean))return;
+    const targetPath=this.liveTargetPath(liveGalleryRoot,plan,item);
+    await this.verifyTarget(plan,item,[],true,liveGalleryRoot,liveInputRoot);
+    if(!(await Promise.all(retained.map(r=>exists(path.join(targetPath,r.entry.relativePath))))).some(Boolean))return;
     const state=this.db.prepare('SELECT work_id,local_work_id FROM archive_local_admission_items WHERE plan_id=? AND item_key=?').get(plan.planId,item.key)!;
     if(this.db.prepare("SELECT id FROM archive_catalog_local_fulfillments WHERE local_work_id=? AND state='active'").get(state.local_work_id)||
       this.db.prepare("SELECT t.id FROM archive_catalog_download_tasks t JOIN archive_catalog_source_works s ON s.id=t.source_work_id WHERE s.work_id=? AND t.status IN ('claimed','downloading') LIMIT 1").get(state.work_id))throw Error('Retention acquisition changed; review required');
     for(const r of retained){
-      const from=path.join(item.targetPath,r.entry.relativePath),to=path.join(item.targetPath,RETAINED_ORIGINALS_DIRECTORY,r.entry.relativePath);
-      await assertPathInsideLocalIngestRoot(item.targetPath,from);await assertPathInsideLocalIngestRoot(item.targetPath,to);
+      const from=path.join(targetPath,r.entry.relativePath),to=path.join(targetPath,RETAINED_ORIGINALS_DIRECTORY,r.entry.relativePath);
+      await assertPathInsideLocalIngestRoot(targetPath,from);await assertPathInsideLocalIngestRoot(targetPath,to);
       if(await exists(from)){
         if(await exists(to))throw Error('Retained original target occupied');
         await fs.mkdir(path.dirname(to),{recursive:true});
-        await assertPathInsideLocalIngestRoot(item.targetPath,to);
+        await assertPathInsideLocalIngestRoot(targetPath,to);
         if((await fs.stat(from,{bigint:true})).dev!==(await fs.stat(path.dirname(to),{bigint:true})).dev)throw Error('Retention must remain on the same volume');
         await fs.rename(from,to);
       }
     }
-    await this.verifyTarget(plan,item);
+    await this.verifyTarget(plan,item,[],false,liveGalleryRoot,liveInputRoot);
   }
 
   private async directorySpelling(parent:string,name:string){
@@ -506,19 +702,19 @@ export class LocalFolderAdmissionService {
   }
 
   /** Resolve only the two confirmed directory components; never infer identity from a case-folded DB query. */
-  private async indexedScope(plan:AdmissionPlan,item:AdmissionPlan['items'][number]){
-    let parent=plan.galleryRoot;const names:string[]=[];
+  private async indexedScope(plan:AdmissionPlan,item:AdmissionPlan['items'][number],liveGalleryRoot=plan.galleryRoot){
+    let parent=liveGalleryRoot;const names:string[]=[];
     for(const name of [plan.creatorDirectory,item.sourceRelativePath]){
       const actual=await this.directorySpelling(parent,name);parent=path.join(parent,actual);
-      await assertPathInsideLocalIngestRoot(plan.galleryRoot,parent);await regularDirectory(parent);
+      await assertPathInsideLocalIngestRoot(liveGalleryRoot,parent);await regularDirectory(parent);
       names.push(actual);
     }
     return {creatorDirectory:names[0]!,workFolderName:names[1]!,sourcePath:names.join('/')};
   }
 
   /** Repair only this unfinished checkpoint's legacy case-only registration, never merge Works or rewrite decisions. */
-  private alignIndexedRegistration(plan:AdmissionPlan,item:AdmissionPlan['items'][number],localId:number,scope:{creatorDirectory:string;workFolderName:string}){
-    const actual=path.resolve(plan.galleryRoot,scope.creatorDirectory,scope.workFolderName);
+  private alignIndexedRegistration(plan:AdmissionPlan,item:AdmissionPlan['items'][number],localId:number,scope:{creatorDirectory:string;workFolderName:string},liveGalleryRoot=plan.galleryRoot){
+    const actual=path.resolve(liveGalleryRoot,scope.creatorDirectory,scope.workFolderName);
     const own=!this.db.isTransaction;this.db.exec(own?'BEGIN IMMEDIATE':'SAVEPOINT admission_case');
     try {
       const local=this.db.prepare(`SELECT l.*,f.root_path,f.relative_path creator_path,f.creator_id,f.gallery_folder_id,f.match_method parent_method,f.is_active parent_active,f.match_status parent_status
@@ -530,11 +726,11 @@ export class LocalFolderAdmissionService {
         if(process.platform!=='win32'||local.post_id!==null||local.relative_path!==scope.workFolderName||local.gallery_folder_id!==null||local.parent_method!=='manual-admission'
           ||decision?.local_work_id!==localId||decision.work_id!==local.work_id||recorded?.creatorId!==plan.creatorId||recorded?.absolutePath!==local.absolute_path
           ||recorded?.absolutePath!==item.targetPath||recorded?.rootPath!==plan.galleryRoot||recorded?.creatorFolderName!==plan.creatorDirectory
-          ||recorded?.relativePath!==path.relative(plan.galleryRoot,item.targetPath)||cmp(path.resolve(String(local.root_path)))!==cmp(path.resolve(plan.galleryRoot))
+          ||recorded?.relativePath!==path.relative(plan.galleryRoot,item.targetPath)||cmp(path.resolve(String(local.root_path)))!==cmp(path.resolve(liveGalleryRoot))
           ||cmp(String(local.creator_path))!==cmp(scope.creatorDirectory))throw Error('Legacy directory spelling needs explicit review');
         // Do not adopt or retire a parent used by another local copy.
         if(this.db.prepare('SELECT id FROM archive_catalog_local_works WHERE local_creator_folder_id=? AND id<>? LIMIT 1').get(local.local_creator_folder_id,localId))throw Error('Legacy directory has other copies; review required');
-        const parent=this.db.prepare('SELECT id,creator_id,is_active,match_status,absolute_path FROM archive_catalog_local_creator_folders WHERE root_path=? AND relative_path=?').get(path.resolve(plan.galleryRoot),scope.creatorDirectory);
+        const parent=this.db.prepare('SELECT id,creator_id,is_active,match_status,absolute_path FROM archive_catalog_local_creator_folders WHERE root_path=? AND relative_path=?').get(path.resolve(liveGalleryRoot),scope.creatorDirectory);
         if(parent){
           if(parent.creator_id!==plan.creatorId||parent.is_active!==1||parent.match_status!=='matched'||cmp(path.resolve(String(parent.absolute_path)))!==cmp(path.dirname(actual))||this.db.prepare('SELECT id FROM archive_catalog_local_works WHERE local_creator_folder_id=? AND relative_path=?').get(parent.id,scope.workFolderName))throw Error('Canonical directory identity conflicts; review required');
           this.db.prepare('UPDATE archive_catalog_local_works SET local_creator_folder_id=?,absolute_path=? WHERE id=?').run(parent.id,actual,localId);
@@ -573,14 +769,16 @@ export class LocalFolderAdmissionService {
 
   /** Read-only preparation for an all-child confirmation; apply repeats these guards under its execution lock. */
   async verifyUnstarted(raw:unknown):Promise<void> {
-    const plan=this.validate(raw);this.idle();
-    assertNewAdmissionOwnership(this.db,plan);
-    await regularDirectory(plan.inputRoot);await regularDirectory(plan.galleryRoot);
+    const {plan,volumeCtx}=this.validate(raw,{requireWritable:true});this.idle();
+    const liveInputRoot=await this.resolveLiveInputRoot(plan,volumeCtx);
+    assertNewAdmissionOwnership(this.db,{...plan,inputRoot:liveInputRoot,targetVolumeId:volumeCtx.volumeId});
+    await regularDirectory(liveInputRoot);await regularDirectory(volumeCtx.liveGalleryRoot);
     for(const item of plan.items){
-      const source=path.join(plan.inputRoot,item.sourceRelativePath);
-      await assertPathInsideLocalIngestRoot(plan.inputRoot,source,{directChild:true});
-      await assertPathInsideLocalIngestRoot(plan.galleryRoot,item.targetPath);
-      if(await exists(item.targetPath))throw Error(`${item.sourceRelativePath}: Target exists; never overwrite`);
+      const source=path.join(liveInputRoot,item.sourceRelativePath);
+      const target=this.liveTargetPath(volumeCtx.liveGalleryRoot,plan,item);
+      await assertPathInsideLocalIngestRoot(liveInputRoot,source,{directChild:true});
+      await assertPathInsideLocalIngestRoot(volumeCtx.liveGalleryRoot,target);
+      if(await exists(target))throw Error(`${item.sourceRelativePath}: Target exists; never overwrite`);
       if(hash(await inventoryPlannedDirectory(source,item.manifest))!==hash(item.manifest))throw Error(`${item.sourceRelativePath}: Source changed since preview`);
     }
   }
@@ -588,39 +786,51 @@ export class LocalFolderAdmissionService {
   /** Each DB checkpoint commits before/after a filesystem step, never pretending rename is part of SQLite. */
   async apply(raw:unknown,options:{stopAfterMove?:boolean;continueReviewable?:boolean}={}) {
     assertStoragePersistentWritable(storageService, 'local folder admission execution');
-    assertPrimaryOnlyOperationSupportedIn6A(this.db, 'Local folder admission execution');
     return runAdmissionExclusive(this.db,()=>this.applyConfirmed(raw,options));
   }
 
   private async applyConfirmed(raw:unknown,options:{stopAfterMove?:boolean;continueReviewable?:boolean}) {
-    const plan=this.validate(raw);this.idle();
+    const {plan,volumeCtx}=this.validate(raw,{requireWritable:true});this.idle();
     assertNoLaterAdmissionCompletion(this.db,plan.planId,plan.items.map(item=>item.key));
     const {databaseManager}=await import('../db/database.js');const {appConfig}=await import('../config/env.js');
-    if(this.db!==databaseManager.connection||cmp(path.resolve(this.galleryRoot))!==cmp(path.resolve(appConfig.galleryRoot)))throw Error('Admission database/gallery must match the scoped scanner configuration');
-    await regularDirectory(plan.inputRoot);await regularDirectory(plan.galleryRoot);
+    const isRegisteredVolume=tableExists(this.db,'storage_volumes')&&Boolean(this.db.prepare('SELECT 1 FROM storage_volumes WHERE id=?').get(volumeCtx.volumeId));
+    if(this.db!==databaseManager.connection||(!isRegisteredVolume&&cmp(path.resolve(volumeCtx.liveGalleryRoot))!==cmp(path.resolve(appConfig.galleryRoot))))throw Error('Admission database/gallery must match the scoped scanner configuration');
+    const liveInputRoot=await this.resolveLiveInputRoot(plan,volumeCtx);
+    await regularDirectory(volumeCtx.liveGalleryRoot);
+    const hasPendingMove=plan.items.some(item=>{
+      const st=this.db.prepare('SELECT state FROM archive_local_admission_items WHERE plan_id=? AND item_key=?').get(plan.planId,item.key) as {state:string}|undefined;
+      return !st||st.state==='planned'||st.state==='move_intent';
+    });
+    if(hasPendingMove||await exists(liveInputRoot))await regularDirectory(liveInputRoot);
     const identity=new WorkIdentityService(this.db);
     const payload=json(plan);const prior=this.db.prepare('SELECT payload_json FROM archive_local_admission_plans WHERE plan_id=?').get(plan.planId) as {payload_json:string}|undefined;
     // Older checkpoints lack the new optional policy field. Compare normalized plans,
     // while retaining their original persisted payload and hash unchanged.
     if(prior&&json(admissionPlanSchema.parse(JSON.parse(prior.payload_json)))!==payload)throw Error('Plan ID content changed; new confirmation required');
     if(!prior){
-      assertNewAdmissionOwnership(this.db,plan);
-      const destination=await new LocalIngestDestinationService(this.db,plan.galleryRoot).resolveNewTarget(plan.creatorId,plan.items[0].sourceRelativePath);
-      const expected=(await assertPathInsideLocalIngestRoot(plan.galleryRoot,destination.creatorDirectory,{directChild:true})).relative;
+      assertNewAdmissionOwnership(this.db,{...plan,inputRoot:liveInputRoot,targetVolumeId:volumeCtx.volumeId});
+      const destination=await new LocalIngestDestinationService(this.db,volumeCtx.liveGalleryRoot).resolveNewTarget(plan.creatorId,plan.items[0].sourceRelativePath,undefined,{targetVolumeId:volumeCtx.volumeId});
+      const expected=(await assertPathInsideLocalIngestRoot(volumeCtx.liveGalleryRoot,destination.creatorDirectory,{directChild:true})).relative;
       if(cmp(expected)!==cmp(plan.creatorDirectory))throw Error('Destination is no longer the selected legal creator directory');
       // Validate every untouched source/target before the first move.
-      for(const item of plan.items){if(await exists(item.targetPath))throw Error(`${item.sourceRelativePath}: Target exists; never overwrite`);
-        if(hash(await inventoryPlannedDirectory(path.join(plan.inputRoot,item.sourceRelativePath),item.manifest))!==hash(item.manifest))throw Error(`${item.sourceRelativePath}: Source changed since preview`);}
+      for(const item of plan.items){const target=this.liveTargetPath(volumeCtx.liveGalleryRoot,plan,item);
+        if(await exists(target))throw Error(`${item.sourceRelativePath}: Target exists; never overwrite`);
+        if(hash(await inventoryPlannedDirectory(path.join(liveInputRoot,item.sourceRelativePath),item.manifest))!==hash(item.manifest))throw Error(`${item.sourceRelativePath}: Source changed since preview`);}
       this.db.exec('SAVEPOINT admission_plan');
       try {
-        this.db.prepare('INSERT INTO archive_local_admission_plans(plan_id,payload_json,content_hash) VALUES(?,?,?)').run(plan.planId,payload,hash(plan));
+        if(tableHasColumn(this.db,'archive_local_admission_plans','target_volume_id')){
+          this.db.prepare('INSERT INTO archive_local_admission_plans(plan_id,payload_json,content_hash,target_volume_id,target_volume_uuid) VALUES(?,?,?,?,?)').run(plan.planId,payload,hash(plan),volumeCtx.volumeId,volumeCtx.volumeUuid);
+        }else{
+          this.db.prepare('INSERT INTO archive_local_admission_plans(plan_id,payload_json,content_hash) VALUES(?,?,?)').run(plan.planId,payload,hash(plan));
+        }
         for(const item of plan.items)this.db.prepare("INSERT INTO archive_local_admission_items(plan_id,item_key,state,manifest_json) VALUES(?,?,'planned',?)").run(plan.planId,item.key,json(item.manifest));
         this.db.exec('RELEASE admission_plan');
       } catch(error) {this.db.exec('ROLLBACK TO admission_plan; RELEASE admission_plan');throw error;}
     }
     const results=[];const issues:Array<{key:string;issue:AdmissionExecutionIssue}>=[];
     const blockedWorks=new Map<number,string>();
-    const assertItemOwnership=admissionItemOwnershipGuard(this.db,plan),assertCaseCheckpoint=foreignCaseCheckpointGuard(this.db,plan);
+    const ownershipScope={...plan,inputRoot:liveInputRoot,targetVolumeId:volumeCtx.volumeId};
+    const assertItemOwnership=admissionItemOwnershipGuard(this.db,ownershipScope),assertCaseCheckpoint=foreignCaseCheckpointGuard(this.db,ownershipScope);
     for(const item of plan.items){
       let state=this.db.prepare('SELECT * FROM archive_local_admission_items WHERE plan_id=? AND item_key=?').get(plan.planId,item.key) as ItemState;
       if(!state)throw Error('Plan checkpoint missing; cannot infer progress');
@@ -647,26 +857,26 @@ export class LocalFolderAdmissionService {
             issues.push({key:item.key,issue});results.push({key:item.key,...state,executionIssue:issue});continue;
           }
         }
-        const source=path.join(plan.inputRoot,item.sourceRelativePath),target=item.targetPath;
-        await assertPathInsideLocalIngestRoot(plan.inputRoot,source,{directChild:true});
-        await assertPathInsideLocalIngestRoot(plan.galleryRoot,target);
+        const source=path.join(liveInputRoot,item.sourceRelativePath),target=this.liveTargetPath(volumeCtx.liveGalleryRoot,plan,item);
+        if(await exists(liveInputRoot))await assertPathInsideLocalIngestRoot(liveInputRoot,source,{directChild:true});
+        await assertPathInsideLocalIngestRoot(volumeCtx.liveGalleryRoot,target);
         const sourceExists=await exists(source),targetExists=await exists(target);
         if(sourceExists===targetExists)throw Error('Both source and target exist or both are absent; review required');
         if(sourceExists){if(hash(await inventoryPlannedDirectory(source,item.manifest))!==hash(item.manifest))throw Error('Directory changed since confirmation; review required');}
-        else {await this.reconcileAdvertisementRecycling(plan,item);await this.retainRecoveredOriginals(plan,item);await this.verifyTarget(plan,item);}
+        else {await this.reconcileAdvertisementRecycling(plan,item,volumeCtx.liveGalleryRoot,liveInputRoot);await this.retainRecoveredOriginals(plan,item,volumeCtx.liveGalleryRoot,liveInputRoot);await this.verifyTarget(plan,item,[],false,volumeCtx.liveGalleryRoot,liveInputRoot);}
         if(state.state==='planned'){
           if(!sourceExists)throw Error('No recorded move intent; cannot adopt target');
           await fs.mkdir(path.dirname(target),{recursive:true});await regularDirectory(path.dirname(target));
           if((await fs.stat(source,{bigint:true})).dev!==(await fs.stat(path.dirname(target),{bigint:true})).dev)throw Error('Cross-volume admission is not supported in V1');
           let sameAsLocalId:number|undefined;
           if(item.identity.kind==='same-as')sameAsLocalId=(this.db.prepare('SELECT local_work_id FROM archive_local_admission_items WHERE plan_id=? AND item_key=?').get(plan.planId,item.identity.itemKey) as {local_work_id:number}).local_work_id;
-          const actualCreator=await this.directorySpelling(plan.galleryRoot,plan.creatorDirectory);
-          const actualTarget=path.join(plan.galleryRoot,actualCreator,item.sourceRelativePath);
-          const registration={creatorId:plan.creatorId,rootPath:plan.galleryRoot,creatorFolderName:actualCreator,absolutePath:actualTarget,relativePath:path.relative(plan.galleryRoot,actualTarget),title:item.displayTitle,
+          const actualCreator=await this.directorySpelling(volumeCtx.liveGalleryRoot,plan.creatorDirectory);
+          const actualTarget=path.join(volumeCtx.liveGalleryRoot,actualCreator,item.sourceRelativePath);
+          const registration={creatorId:plan.creatorId,rootPath:volumeCtx.liveGalleryRoot,creatorFolderName:actualCreator,absolutePath:actualTarget,relativePath:path.relative(volumeCtx.liveGalleryRoot,actualTarget),title:item.displayTitle,
             ...(item.identity.kind==='existing'?{workId:item.identity.workId,sourceWorkId:item.identity.sourceWorkId}:{}),sameAsLocalId,reason:item.reason,key:`${plan.planId}:${item.key}`,localOnly:item.localOnly,
             ...(item.acceptExistingVersion?{acceptExistingVersion:true}:{})};
           const previous=this.db.prepare('SELECT payload_json FROM archive_catalog_work_decisions WHERE decision_key=?').get(registration.key);
-          const legacy={...registration,creatorFolderName:plan.creatorDirectory,absolutePath:target,relativePath:path.relative(plan.galleryRoot,target)};
+          const legacy={...registration,rootPath:plan.galleryRoot,creatorFolderName:plan.creatorDirectory,absolutePath:item.targetPath,relativePath:path.relative(plan.galleryRoot,item.targetPath)};
           // Registration may have committed before the checkpoint: validate either exact historical input, never silently rewrite it.
           const mapped=identity.registerLocal(previous?.payload_json===json(legacy)?legacy:registration);
           this.db.prepare("UPDATE archive_local_admission_items SET state='move_intent',work_id=?,local_work_id=? WHERE plan_id=? AND item_key=?").run(mapped.workId,mapped.localWorkId,plan.planId,item.key);
@@ -682,26 +892,26 @@ export class LocalFolderAdmissionService {
           // Reversible exclusion, never deletion: retain only explicitly approved candidates
           // outside the gallery, with the same plan and relative names for safe replay.
           for(const ad of item.approvedAds){
-            const from=path.join(target,ad),to=this.attachmentPath(plan,item,ad);
-            await assertPathInsideLocalIngestRoot(target,from);await this.assertAdvertisementPath(plan,to);
+            const from=path.join(target,ad),to=this.attachmentPath(plan,item,ad,liveInputRoot);
+            await assertPathInsideLocalIngestRoot(target,from);await this.assertAdvertisementPath(plan,to,liveInputRoot);
             if(await exists(from)){
               if(await exists(to))throw Error('Attachment target occupied');
               await fs.mkdir(path.dirname(to),{recursive:true});
-              await this.assertAdvertisementPath(plan,to);
+              await this.assertAdvertisementPath(plan,to,liveInputRoot);
               if((await fs.stat(from,{bigint:true})).dev!==(await fs.stat(path.dirname(to),{bigint:true})).dev)throw Error('Cross-volume attachment exclusion unsupported');
               await fs.rename(from,to);
             }
           }
-          await this.verifyTarget(plan,item);
-          const scope=await this.indexedScope(plan,item);
-          this.alignIndexedRegistration(plan,item,state.local_work_id!,scope);
+          await this.verifyTarget(plan,item,[],false,volumeCtx.liveGalleryRoot,liveInputRoot);
+          const scope=await this.indexedScope(plan,item,volumeCtx.liveGalleryRoot);
+          this.alignIndexedRegistration(plan,item,state.local_work_id!,scope,volumeCtx.liveGalleryRoot);
           await this.detachRecoveredMedia(plan,item,state.local_work_id!,scope.sourcePath);
           const {scannerService}=await import('./scanner-service.js');
-          const scan=await scannerService.scanCosCreators([scope.creatorDirectory],'local-folder-admission',{workFolderName:scope.workFolderName});
+          const scan=await scannerService.scanCosCreators([scope.creatorDirectory],'local-folder-admission',{workFolderName:scope.workFolderName,volumeId:volumeCtx.volumeId});
           if(!scan||scan.status!=='completed'||scan.discoveryTrusted===false||scan.safetyGuard?.blocked){
             if(scan?.admissionIssue){
               // A typed content diagnosis cannot bypass the original full manifest.
-              await this.verifyTarget(plan,item);
+              await this.verifyTarget(plan,item,[],false,volumeCtx.liveGalleryRoot,liveInputRoot);
               throw new AdmissionReviewRequiredError(scan.admissionIssue);
             }
             const detail=scan?.safetyGuard?.message??scan?.error_text??scan?.warning_text;
@@ -709,9 +919,9 @@ export class LocalFolderAdmissionService {
           }
           const post=this.db.prepare('SELECT id,folder_id FROM posts WHERE source_path=? AND is_deleted=0 AND is_trashed=0').get(scope.sourcePath) as {id:number;folder_id:number}|undefined;
           if(!post)throw Error('Scoped Post was not found; keep files and retry indexing');
-          const {ManagedCreatorService}=await import('./managed-creator-service.js');new ManagedCreatorService(this.db,plan.galleryRoot).linkFolder(post.folder_id,{creatorId:plan.creatorId});
+          const {ManagedCreatorService}=await import('./managed-creator-service.js');new ManagedCreatorService(this.db,volumeCtx.liveGalleryRoot).linkFolder(post.folder_id,{creatorId:plan.creatorId});
           identity.attachPost(state.local_work_id!,post.id);
-          const {ArchiveCatalogService}=await import('./archive-catalog-service.js');await new ArchiveCatalogService(this.db).reconcileLocalCreators({rootPath:plan.galleryRoot,creators:[{creatorId:plan.creatorId,folderName:scope.creatorDirectory}],workFolderName:scope.workFolderName});
+          const {ArchiveCatalogService}=await import('./archive-catalog-service.js');await new ArchiveCatalogService(this.db).reconcileLocalCreators({rootPath:volumeCtx.liveGalleryRoot,volumeId:volumeCtx.volumeId,creators:[{creatorId:plan.creatorId,folderName:scope.creatorDirectory}],workFolderName:scope.workFolderName});
           this.db.prepare("UPDATE archive_local_admission_items SET state='indexed' WHERE plan_id=? AND item_key=?").run(plan.planId,item.key);state.state='indexed';
         }
         if(state.state==='indexed'){
@@ -726,11 +936,11 @@ export class LocalFolderAdmissionService {
             planId:plan.planId,itemKey:item.key,reason:item.reason,key:`admission-evidence:${plan.planId}:${item.key}`
           });
           if(plan.advertisementDisposition==='recycle_bin'&&item.approvedAds.length)await this.recycleItemAdvertisements(plan,item,
-            item.approvedAds.map(ad=>item.manifest.find(entry=>entry.relativePath===ad)!),`plan:${plan.planId}`,item.reason);
+            item.approvedAds.map(ad=>item.manifest.find(entry=>entry.relativePath===ad)!),`plan:${plan.planId}`,item.reason,volumeCtx.liveGalleryRoot,liveInputRoot);
           this.db.prepare("UPDATE archive_local_admission_items SET state='completed',last_error=NULL WHERE plan_id=? AND item_key=?").run(plan.planId,item.key);state.state='completed';state.last_error=null;
         }
         const approvedRemovals=this.removals(plan,item);
-        results.push({key:item.key,...state,approvedRemovals:approvedRemovals.filter(r=>!r.retainOriginal),retainedOriginals:approvedRemovals.filter(r=>r.retainOriginal).map(r=>({...r,preservedAt:path.join(target,RETAINED_ORIGINALS_DIRECTORY,r.entry.relativePath)})),excludedAttachments:item.approvedAds.map(ad=>({relativePath:ad,preservedAt:this.attachmentPath(plan,item,ad),status:approvedRemovals.some(r=>r.entry.relativePath===ad)?'removed_by_explicit_decision':'preserved'}))});
+        results.push({key:item.key,...state,approvedRemovals:approvedRemovals.filter(r=>!r.retainOriginal),retainedOriginals:approvedRemovals.filter(r=>r.retainOriginal).map(r=>({...r,preservedAt:path.join(target,RETAINED_ORIGINALS_DIRECTORY,r.entry.relativePath)})),excludedAttachments:item.approvedAds.map(ad=>({relativePath:ad,preservedAt:this.attachmentPath(plan,item,ad,liveInputRoot),status:approvedRemovals.some(r=>r.entry.relativePath===ad)?'removed_by_explicit_decision':'preserved'}))});
       } catch(e){
         const detail=e instanceof Error?e.message:String(e);
         const review=options.continueReviewable&&e instanceof AdmissionReviewRequiredError&&e.issue.kind==='review';

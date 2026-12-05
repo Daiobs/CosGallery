@@ -250,7 +250,8 @@ function mountSettingsView() {
     global: {
       stubs: {
         ConfirmDialog: true,
-        ApplicationRecoveryPanel: true
+        ApplicationRecoveryPanel: true,
+        StorageVolumesPanel: true
       }
     }
   });
@@ -288,13 +289,15 @@ describe('SettingsView', () => {
     vi.spyOn(galleryApi, 'fetchAdminDiagnostics').mockResolvedValue(createAdminDiagnosticsResponse());
   });
 
-  it('places recovery points in the default library controls rather than access settings', async () => {
+  it('places recovery points and storage volumes in the default library controls rather than access settings', async () => {
     useAppStore().$patch({ stats: createAppStatus() });
     const wrapper = mountSettingsView();
     await flushPromises();
     expect(wrapper.find('application-recovery-panel-stub').exists()).toBe(true);
+    expect(wrapper.find('storage-volumes-panel-stub').exists()).toBe(true);
     await openGeneralSettingsSidebarTab(wrapper);
     expect(wrapper.find('application-recovery-panel-stub').exists()).toBe(false);
+    expect(wrapper.find('storage-volumes-panel-stub').exists()).toBe(false);
     wrapper.unmount();
   });
 

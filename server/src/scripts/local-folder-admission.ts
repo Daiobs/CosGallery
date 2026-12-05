@@ -3,14 +3,14 @@ import path from 'node:path';
 import { openGuardedDatabase } from '../db/database-open-guard.js';
 
 const help=`Local folder admission (Node 24)
-  local-folder-admission preview <absolute-scope.json>
+  local-folder-admission preview <absolute-scope.json> [--volume <volume-id>]
   local-folder-admission apply <absolute-confirmed-plan.json>
   local-folder-admission resume <absolute-confirmed-plan.json>
   local-folder-admission recover <absolute-confirmed-removals.json>
   local-folder-admission preview-recycle-advertisements <absolute-scope.json>
   local-folder-admission recycle-advertisements <absolute-confirmed-advertisements.json>
   local-folder-admission decide <absolute-decision.json>
-Scope: {creatorId,inputRoot,directories:["original directory name"],sourceEvidenceId?,acceptExistingVersion?}
+Scope: {creatorId,inputRoot,directories:["original directory name"],targetVolumeId?,sourceEvidenceId?,acceptExistingVersion?}
 sourceEvidenceId records batch provenance only; it never satisfies acquisition.
 Advertisement preview scope: {planId,itemKeys:["exact completed item key"]}.
 Review the returned exact files, set confirmed:true and reason before recycle-advertisements.
@@ -26,7 +26,18 @@ async function main(){
   if(command==='help'||command==='--help'){process.stdout.write(help+'\n');return;}
   // Reserve stdout for a single machine-readable result, including real scanner runs.
   console.log=console.error;console.info=console.error;
-  if(!['preview','apply','resume','recover','decide','preview-recycle-advertisements','recycle-advertisements'].includes(command)||!filename||!path.isAbsolute(filename)||extra.length)throw Error(help);
+  let cliVolumeId:number|undefined;
+  const remainingExtra:string[]=[];
+  for(let i=0;i<extra.length;i+=1){
+    if(extra[i]==='--volume'&&i+1<extra.length){
+      const parsed=Number(extra[i+1]);
+      if(!Number.isSafeInteger(parsed)||parsed<=0)throw Error('--volume requires a positive integer volume ID');
+      cliVolumeId=parsed;i+=1;continue;
+    }
+    remainingExtra.push(extra[i]!);
+  }
+  if(!['preview','apply','resume','recover','decide','preview-recycle-advertisements','recycle-advertisements'].includes(command)||!filename||!path.isAbsolute(filename)||remainingExtra.length)throw Error(help);
+  if(cliVolumeId!==undefined&&command!=='preview')throw Error('--volume is only supported with the preview command');
   for(const key of ['DATA_ROOT','DB_DIR','GALLERY_ROOT','THUMBNAILS_DIR','PREVIEWS_DIR'])if(!process.env[key]||!path.isAbsolute(process.env[key]!))throw Error(`Explicit absolute ${key} is required`);
   const input=JSON.parse(await fs.readFile(filename,'utf8'));
   const {appConfig}=await import('../config/env.js');
@@ -38,7 +49,7 @@ async function main(){
   try {
     let result:unknown;
     const service=new LocalFolderAdmissionService(db,appConfig.galleryRoot);
-    if(command==='preview')result=await service.preview(input);
+    if(command==='preview')result=await service.preview(cliVolumeId!==undefined?{...input,targetVolumeId:cliVolumeId}:input);
     else if(command==='preview-recycle-advertisements')result=await service.previewAdvertisementRecycling(input);
     else if(command==='recycle-advertisements')result=await service.recycleAdvertisements(input);
     else if(command==='recover')result=await service.recover(input);

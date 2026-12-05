@@ -406,6 +406,14 @@
             <span class="viewer__sidebar-path-label">{{ t('post.viewer.folderPath') }}</span>
             <span class="viewer__sidebar-path-value">{{ activeMediaRelativePath }}</span>
           </p>
+          <p
+            v-if="volumeNoticeText"
+            class="m-0 mt-2 rounded-[0.7rem] border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-2.5 py-1.5 text-[0.78rem] text-[var(--status-warning-strong)]"
+            role="status"
+            data-test="post-viewer-volume-notice"
+          >
+            {{ volumeNoticeText }}
+          </p>
         </div>
 
         <!-- Quick stats -->
@@ -528,7 +536,32 @@
               <span :class="[isCurrentCover ? 'i-fluent-folder-add-20-filled text-accent' : 'i-fluent-folder-add-20-regular', 'w-[1.5rem] h-[1.5rem]']" aria-hidden="true" />
             </button>
             <!-- Download original -->
+            <button
+              v-if="isOriginalUnavailable"
+              class="viewer__sidebar-action inline-flex items-center justify-center p-0 border-0 bg-transparent text-text opacity-40 cursor-not-allowed"
+              type="button"
+              disabled
+              :aria-label="t('offlineUx.originalUnavailable')"
+              :title="t('offlineUx.originalUnavailable')"
+              data-test="post-viewer-download-disabled"
+            >
+              <svg
+                class="w-[1.55rem] h-[1.55rem]"
+                viewBox="0 0 24 24"
+                role="presentation"
+              >
+                <path
+                  d="M12 4.75v9.5m0 0 3.5-3.5M12 14.25l-3.5-3.5M5.75 16.75v1.5A1.75 1.75 0 0 0 7.5 20h9a1.75 1.75 0 0 0 1.75-1.75v-1.5"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="1.4"
+                />
+              </svg>
+            </button>
             <a
+              v-else
               class="viewer__sidebar-action inline-flex items-center justify-center p-0 border-0 bg-transparent cursor-pointer text-text transition-[opacity,transform] duration-180 hover:opacity-72 hover:-translate-y-px"
               :href="downloadOriginalMediaUrl"
               download
@@ -551,7 +584,48 @@
               </svg>
             </a>
             <!-- Open original -->
+            <button
+              v-if="isOriginalUnavailable"
+              class="viewer__sidebar-action inline-flex items-center justify-center p-0 border-0 bg-transparent text-text opacity-40 cursor-not-allowed"
+              type="button"
+              disabled
+              :aria-label="t('offlineUx.originalUnavailable')"
+              :title="t('offlineUx.originalUnavailable')"
+              data-test="post-viewer-open-original-disabled"
+            >
+              <svg
+                class="w-[1.55rem] h-[1.55rem]"
+                viewBox="0 0 24 24"
+                role="presentation"
+              >
+                <path
+                  d="M11 7H6a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2v-5"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="1"
+                />
+                <path
+                  d="M10 14L20 4"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="1"
+                />
+                <path
+                  d="M15 4h5v5"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="1"
+                />
+              </svg>
+            </button>
             <a
+              v-else
               class="viewer__sidebar-action inline-flex items-center justify-center p-0 border-0 bg-transparent cursor-pointer text-text transition-[opacity,transform] duration-180 hover:opacity-72 hover:-translate-y-px"
               :href="originalMediaUrl"
               target="_blank"
@@ -593,11 +667,13 @@
             <!-- Delete -->
             <button
               v-if="authStore.canDeleteMedia"
-              class="viewer__sidebar-action inline-flex items-center justify-center p-0 border-0 bg-transparent cursor-pointer text-[#d93025] transition-[opacity,transform] duration-180 hover:opacity-72 hover:-translate-y-px disabled:opacity-45 disabled:cursor-wait disabled:transform-none"
+              class="viewer__sidebar-action inline-flex items-center justify-center p-0 border-0 bg-transparent cursor-pointer text-[#d93025] transition-[opacity,transform] duration-180 hover:opacity-72 hover:-translate-y-px disabled:opacity-45 disabled:cursor-not-allowed disabled:transform-none"
               type="button"
-              :aria-label="t('mediaRemoval.action')"
-              :disabled="deleting"
-              @click="activeMediaImageId && $emit('delete', activeMediaImageId)"
+              :aria-label="isDeleteBlockedByVolume ? t('offlineUx.deleteUnavailable') : t('mediaRemoval.action')"
+              :title="isDeleteBlockedByVolume ? t('offlineUx.deleteUnavailable') : t('mediaRemoval.action')"
+              :disabled="deleting || isDeleteBlockedByVolume"
+              data-test="post-viewer-delete-button"
+              @click="activeMediaImageId && !isDeleteBlockedByVolume && $emit('delete', activeMediaImageId)"
             >
               <svg
                 class="w-[1.38rem] h-[1.38rem]"
@@ -733,6 +809,34 @@ import { folderReadingRoute, parsePositiveId } from '../utils/work-gallery';
     () => !usesMediaStage.value && props.image?.mediaType === 'video'
   )
   const activeMediaImageId = computed(() => activeMediaItem.value?.imageId ?? props.image?.id ?? null)
+  const imageVolume = computed(() => props.image?.volume ?? null)
+  const isOriginalUnavailable = computed(() => Boolean(imageVolume.value && !imageVolume.value.online))
+  const isDeleteBlockedByVolume = computed(() =>
+    Boolean(imageVolume.value && (!imageVolume.value.online || imageVolume.value.writable === false || imageVolume.value.state === 'disabled'))
+  )
+  const volumeNoticeText = computed(() => {
+    const vol = imageVolume.value
+    if (!vol) {
+      return null
+    }
+    if (vol.state === 'disabled') {
+      return t('offlineUx.volumeDisabledTooltip', { name: vol.displayName })
+    }
+    if (
+      vol.state === 'identity_mismatch_blocked' ||
+      vol.state === 'empty_review_blocked' ||
+      vol.state === 'overlap_blocked'
+    ) {
+      return t('offlineUx.volumeBlockedTooltip', { name: vol.displayName })
+    }
+    if (!vol.online) {
+      return t('offlineUx.volumeOfflineTooltip', { name: vol.displayName })
+    }
+    if (vol.writable === false) {
+      return t('offlineUx.volumeReadOnlyTooltip', { name: vol.displayName })
+    }
+    return null
+  })
   const activeMediaFilename = computed(() => activeMediaItem.value?.filename ?? props.image?.filename ?? '')
   const activeMediaRelativePath = computed(() => activeMediaItem.value?.relativePath ?? props.image?.relativePath ?? '')
   const activeMediaWidth = computed(() => activeMediaItem.value?.width ?? props.image?.width ?? 0)

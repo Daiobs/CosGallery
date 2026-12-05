@@ -378,11 +378,15 @@ export class ManagedCreatorService {
       if (folder.creatorId !== null && folder.creatorId !== creatorId) {
         throw new ManagedCreatorError(409, 'LOCAL_FOLDER_ALREADY_LINKED', '目录已关联其他博主，请先解除关联');
       }
-      const absolute = normalizedAbsoluteCreatorPath(folder.folderPath, this.galleryRoot);
+      const folderMeta = this.database.prepare('SELECT volume_id FROM folders WHERE id=?').get(folderId) as { volume_id?: number } | undefined;
+      const folderVolumeId = folderMeta?.volume_id ?? PRIMARY_VOLUME_ID;
+      const volumeRoots = listVolumeRootPathsById(this.database);
+      const effectiveFolderRoot = volumeRoots.get(folderVolumeId) ?? this.galleryRoot;
+      const absolute = normalizedAbsoluteCreatorPath(folder.folderPath, effectiveFolderRoot);
       if (!absolute) throw new ManagedCreatorError(409, 'LOCAL_FOLDER_PATH_INVALID', '目录路径无法精确解析');
-      const rootAbsolute = normalizedAbsoluteCreatorPath(this.galleryRoot);
+      const rootAbsolute = normalizedAbsoluteCreatorPath(effectiveFolderRoot);
       if (!rootAbsolute || !absolute.startsWith(`${rootAbsolute}/`)) {
-        throw new ManagedCreatorError(409, 'LOCAL_FOLDER_PATH_INVALID', '目录必须位于正式图库根目录内');
+        throw new ManagedCreatorError(409, 'LOCAL_FOLDER_PATH_INVALID', '目录必须位于所属存储卷的正式图库根目录内');
       }
       const rows = this.database.prepare(`SELECT id,volume_id,root_path,relative_path,absolute_path,gallery_folder_id,creator_id FROM archive_catalog_local_creator_folders
         WHERE is_active=1`).all() as Array<{id:number;volume_id:number;root_path:string;relative_path:string;absolute_path:string;gallery_folder_id:number|null;creator_id:number|null}>;
@@ -395,8 +399,7 @@ export class ManagedCreatorService {
       if (existing && existing.creator_id !== null && existing.creator_id !== creatorId) {
         throw new ManagedCreatorError(409, 'LOCAL_FOLDER_ALREADY_LINKED', '目录已有其他博主关系');
       }
-      const folderMeta = this.database.prepare('SELECT volume_id FROM folders WHERE id=?').get(folderId) as { volume_id?: number } | undefined;
-      const targetVolumeId = existing?.volume_id ?? folderMeta?.volume_id ?? PRIMARY_VOLUME_ID;
+      const targetVolumeId = existing?.volume_id ?? folderVolumeId;
       try {
         assertCreatorVolumeInvariants(this.database, {
           creatorId,

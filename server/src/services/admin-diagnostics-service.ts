@@ -23,6 +23,10 @@ import { scannerService } from './scanner-service.js';
 import { shutdownCoordinator } from './shutdown-coordinator.js';
 import { storageService, type StorageState } from './storage-service.js';
 import {
+  detectCrossVolumeCreatorConflicts,
+  type CrossVolumeCreatorConflictEntry
+} from './cross-volume-conflict-service.js';
+import {
   probeBackupStorageReadOnly,
   volumeRegistryService,
   type VolumeRegistrySnapshot,
@@ -171,8 +175,8 @@ export interface AdminDiagnosticsSnapshot {
   volumes: DiagnosticVolumeInfo[];
   storageVolumes: DiagnosticStorageVolumeInfo[];
   backupStorage: DiagnosticBackupStorageInfo;
-  crossVolumeConflicts: unknown[];
-  rebindCandidates: unknown[];
+  crossVolumeConflicts: CrossVolumeCreatorConflictEntry[];
+  rebindCandidates: CrossVolumeCreatorConflictEntry[];
 }
 
 export interface AdminDiagnosticsOptions {
@@ -790,6 +794,22 @@ export async function getAdminDiagnostics(
         : 'none'
   };
 
+  let crossVolumeConflicts: CrossVolumeCreatorConflictEntry[] = [];
+  let rebindCandidates: CrossVolumeCreatorConflictEntry[] = [];
+  if (health.volumeSnapshot?.hydrated && health.volumeSnapshot.volumes.length > 1) {
+    try {
+      const conflictReport = detectCrossVolumeCreatorConflicts({
+        database: databaseManager.connection,
+        volumes: health.volumeSnapshot.volumes,
+        excludedFolderRules: appConfig.galleryExcludedFolders
+      });
+      crossVolumeConflicts = conflictReport.duplicateConflicts;
+      rebindCandidates = conflictReport.rebindCandidates;
+    } catch {
+      // Keep diagnostics resilient if conflict inspection fails unexpectedly.
+    }
+  }
+
   return {
     generatedAt: new Date().toISOString(),
     readiness: health.readiness,
@@ -839,7 +859,7 @@ export async function getAdminDiagnostics(
     volumes,
     storageVolumes: toDiagnosticStorageVolumes(health.volumeSnapshot),
     backupStorage,
-    crossVolumeConflicts: [],
-    rebindCandidates: []
+    crossVolumeConflicts,
+    rebindCandidates
   };
 }

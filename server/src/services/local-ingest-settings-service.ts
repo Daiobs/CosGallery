@@ -22,9 +22,16 @@ import { LocalIngestPasswordStore, LOCAL_INGEST_PASSWORD_SETTING_KEY } from './l
 import {
   assertValidStorageTopology,
   buildAppStorageTopologySnapshot,
+  StorageTopologyError,
   validateStorageTopology,
-  type StorageTopologySnapshot
+  validateStorageTopologyV2,
+  type StorageTopologySnapshot,
+  type StorageTopologyVolumeInput
 } from './storage-topology-validator.js';
+import { databaseManager } from '../db/database.js';
+import { tableExists } from '../db/schema-compat.js';
+import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER } from '../db/storage-volume-bootstrap.js';
+import type { StorageVolumeRecord } from '../types/models.js';
 
 const LOCAL_ADMISSION_WAITING_ROOT_SETTING_KEY = 'local-admission.waiting-root.v1';
 
@@ -241,9 +248,90 @@ export class LocalIngestSettingsService {
     });
   }
 
+  private readRegisteredVolumesIfAvailable(): StorageTopologyVolumeInput[] | null {
+    // Only query the default database when using the default repository so isolated unit tests
+    // with in-memory fake repositories never touch the process's real SQLite database.
+    if (this.repository !== appSettingsRepository) return null;
+    try {
+      const db = databaseManager.connection;
+      if (!tableExists(db, 'storage_volumes')) return null;
+      const rows = db
+        .prepare('SELECT id, slug, display_name, root_path, is_enabled, waiting_root_path, processing_root_path FROM storage_volumes ORDER BY id ASC')
+        .all() as Array<Pick<StorageVolumeRecord, 'id' | 'slug' | 'display_name' | 'root_path' | 'is_enabled' | 'waiting_root_path' | 'processing_root_path'>>;
+      const hydrated = rows.filter((row) => row.root_path && row.root_path !== PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER);
+      if (hydrated.length <= 1) return null;
+      return hydrated.map((row) => ({
+        volumeId: row.id,
+        slug: row.slug,
+        label: row.display_name,
+        rootPath: row.root_path,
+        isEnabled: row.is_enabled === 1,
+        waitingRootPath: row.waiting_root_path,
+        processingRootPath: row.processing_root_path
+      }));
+    } catch {
+      return null;
+    }
+  }
+
+  private assertTopologyValid(
+    settings: Pick<LocalIngestSettings, 'libraryRoot' | 'inboxRoot' | 'processingRoot'>,
+    explicitWaitingRoot?: string
+  ): void {
+    const base = this.buildTopologySnapshot(settings, explicitWaitingRoot);
+    assertValidStorageTopology(base);
+    const volumes = this.readRegisteredVolumesIfAvailable();
+    if (volumes) {
+      const result = validateStorageTopologyV2({
+        volumes,
+        dataRoot: base.dataRoot,
+        dbDir: base.dbDir,
+        dbPath: appConfig.databasePath,
+        thumbnailsDir: base.thumbnailsDir,
+        previewsDir: base.previewsDir,
+        privateDir: base.privateDir,
+        catalogDir: base.catalogDir,
+        scanErrorReportDir: base.scanErrorReportDir,
+        backupRoot: base.backupRoot,
+        globalInboxRoot: base.inboxRoot,
+        globalProcessingRoot: base.processingRoot,
+        globalWaitingRoot: base.waitingRoot
+      });
+      if (!result.ok) {
+        throw new StorageTopologyError(result.issues);
+      }
+    }
+  }
+
+  private validateTopology(
+    settings: Pick<LocalIngestSettings, 'libraryRoot' | 'inboxRoot' | 'processingRoot'>,
+    explicitWaitingRoot?: string
+  ) {
+    const base = this.buildTopologySnapshot(settings, explicitWaitingRoot);
+    const volumes = this.readRegisteredVolumesIfAvailable();
+    if (volumes) {
+      return validateStorageTopologyV2({
+        volumes,
+        dataRoot: base.dataRoot,
+        dbDir: base.dbDir,
+        dbPath: appConfig.databasePath,
+        thumbnailsDir: base.thumbnailsDir,
+        previewsDir: base.previewsDir,
+        privateDir: base.privateDir,
+        catalogDir: base.catalogDir,
+        scanErrorReportDir: base.scanErrorReportDir,
+        backupRoot: base.backupRoot,
+        globalInboxRoot: base.inboxRoot,
+        globalProcessingRoot: base.processingRoot,
+        globalWaitingRoot: base.waitingRoot
+      });
+    }
+    return validateStorageTopology(base);
+  }
+
   assertValidWaitingRoot(waitingRoot: string): void {
     const current = this.get();
-    assertValidStorageTopology(this.buildTopologySnapshot(current, waitingRoot));
+    this.assertTopologyValid(current, waitingRoot);
   }
 
   private passwordState(): { password: string | null; source: 'environment' | 'local' | 'none'; override: 'inherit' | 'local' | 'cleared' } {
@@ -277,7 +365,7 @@ export class LocalIngestSettingsService {
 
   save(input: LocalIngestSettings & { allowlist?: string[]; quarantineRoot?: string; waitingRoot?: string; archivePassword?: string; clearArchivePassword?: boolean }): LocalIngestSettingsView {
     const settings = normalizeSettings(localIngestSettingsSchema.parse(input), this.expectedGalleryRoot);
-    assertValidStorageTopology(this.buildTopologySnapshot(settings, input.waitingRoot));
+    this.assertTopologyValid(settings, input.waitingRoot);
     assertLocalIngestRootPolicySync(settings, this.expectedGalleryRoot);
     const allowlist = [...new Set(allowlistSchema.parse(input.allowlist ?? parseStoredAllowlist(this.repository.get(LOCAL_INGEST_ALLOWLIST_SETTING_KEY))))];
     const legacyQuarantineRoot = input.quarantineRoot
@@ -320,7 +408,7 @@ export class LocalIngestSettingsService {
     } catch (error) {
       rootPolicyErrors.push(error instanceof Error ? error.message : 'Configured roots violate the local ingest path policy');
     }
-    const topology = validateStorageTopology(this.buildTopologySnapshot(settings, input?.waitingRoot));
+    const topology = this.validateTopology(settings, input?.waitingRoot);
     if (!topology.ok) {
       for (const issue of topology.issues) {
         if (!rootPolicyErrors.includes(issue.sanitizedMessage)) {

@@ -236,22 +236,61 @@ export class WorkRemovalService {
       info: targetInfo
     };
   }
-  listTrash() {
-    const pending = this
-      .rows(`SELECT o.operation_id,w.display_title title FROM removal_operations o JOIN archive_catalog_works w ON w.id=o.target_id
-      WHERE o.kind='work' AND o.state IN ('committed','cleanup_pending','recovery_pending') ORDER BY o.created_at,o.operation_id`);
+  private summarizeVolumeById(volumeId: number | null | undefined) {
+    const db = this.database();
+    const snapshot = volumeRegistryService.probeSnapshot(db, {
+      fullIdentityPreflight: false,
+      requireVerifiedIdentity: false,
+      readOnlyProbe: true
+    });
+    if (!snapshot.hydrated || snapshot.volumes.length === 0) return undefined;
+    const info = snapshot.volumes.find((entry) => entry.volume.id === (volumeId ?? PRIMARY_VOLUME_ID));
+    if (!info) return undefined;
     return {
-      pendingOperations: pending.map((row) => ({
-        ...this.status(row.operation_id),
-        title: row.title,
-      })),
-      items: this.database()
-        .prepare(
-          `SELECT w.id workId,w.display_title title,w.creator_id creatorId,r.created_at trashedAt,
-      (SELECT COUNT(*) FROM archive_catalog_local_works l WHERE l.work_id=w.id) localCopyCount
+      id: info.volume.id,
+      displayName: info.volume.display_name,
+      state: info.state,
+      online: info.online,
+      writable: info.writable
+    };
+  }
+
+  listTrash() {
+    const db = this.database();
+    const hasOpVolume = tableHasColumn(db, 'removal_operations', 'volume_id');
+    const pending = this.rows(
+      `SELECT o.operation_id, o.target_id, ${hasOpVolume ? 'o.volume_id' : `${PRIMARY_VOLUME_ID} AS volume_id`}, w.display_title title
+       FROM removal_operations o JOIN archive_catalog_works w ON w.id=o.target_id
+       WHERE o.kind='work' AND o.state IN ('committed','cleanup_pending','recovery_pending') ORDER BY o.created_at,o.operation_id`,
+    );
+    const items = db
+      .prepare(
+        `SELECT w.id workId,w.display_title title,w.creator_id creatorId,r.created_at trashedAt,
+      (SELECT COUNT(*) FROM archive_catalog_local_works l WHERE l.work_id=w.id) localCopyCount,
+      COALESCE(
+        (SELECT lf.volume_id FROM archive_catalog_local_works l JOIN archive_catalog_local_creator_folders lf ON lf.id=l.local_creator_folder_id WHERE l.work_id=w.id ORDER BY l.is_active DESC, l.id ASC LIMIT 1),
+        ${PRIMARY_VOLUME_ID}
+      ) AS volumeId
       FROM work_removals r JOIN archive_catalog_works w ON w.id=r.work_id WHERE r.state='trashed' ORDER BY r.created_at DESC,w.id`,
-        )
-        .all(),
+      )
+      .all() as Array<Record<string, unknown>>;
+    return {
+      pendingOperations: pending.map((row) => {
+        const volume = this.summarizeVolumeById(Number(row.volume_id ?? PRIMARY_VOLUME_ID));
+        return {
+          ...this.status(row.operation_id),
+          title: row.title,
+          ...(volume ? { volume } : {})
+        };
+      }),
+      items: items.map((row) => {
+        const { volumeId, ...rest } = row;
+        const volume = this.summarizeVolumeById(Number(volumeId ?? PRIMARY_VOLUME_ID));
+        return {
+          ...rest,
+          ...(volume ? { volume } : {})
+        };
+      }),
     };
   }
   private rows(sql: string, ...args: (string | number)[]): Row[] {

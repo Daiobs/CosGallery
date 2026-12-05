@@ -439,7 +439,7 @@ export class MediaTrashService {
   list() {
     const rows = this.db
       .prepare(
-        `SELECT m.image_id AS mediaId,m.post_id AS postId,
+        `SELECT m.image_id AS mediaId,m.post_id AS postId,i.folder_id AS folderId,
       (SELECT w.creator_id FROM archive_catalog_local_works l JOIN archive_catalog_works w ON w.id=l.work_id WHERE l.post_id=m.post_id LIMIT 1) AS creatorId,
       COALESCE((SELECT w.display_title FROM archive_catalog_local_works l JOIN archive_catalog_works w ON w.id=l.work_id WHERE l.post_id=m.post_id LIMIT 1),p.caption,p.source_path) AS postTitle,
       i.filename,i.media_type AS mediaType,m.trashed_at AS trashedAt FROM media_trash_entries m
@@ -447,12 +447,30 @@ export class MediaTrashService {
       AND NOT EXISTS(SELECT 1 FROM archive_catalog_local_works l JOIN work_removals r ON r.work_id=l.work_id WHERE l.post_id=m.post_id)
       ORDER BY m.trashed_at DESC,m.image_id DESC`,
       )
-      .all();
+      .all() as Array<Record<string, unknown>>;
     return {
-      items: rows.map((row) => ({
-        ...row,
-        thumbnailUrl: `/api/trash/media/${row.mediaId}/thumbnail`,
-      })),
+      items: rows.map((row) => {
+        const { folderId, ...rest } = row;
+        const volumeInfo =
+          typeof folderId === 'number'
+            ? volumeResolver.getVolumeForFolder(folderId, this.db, { requireVerifiedIdentity: false })
+            : undefined;
+        return {
+          ...rest,
+          thumbnailUrl: `/api/trash/media/${row.mediaId}/thumbnail`,
+          ...(volumeInfo
+            ? {
+                volume: {
+                  id: volumeInfo.volume.id,
+                  displayName: volumeInfo.volume.display_name,
+                  state: volumeInfo.state,
+                  online: volumeInfo.online,
+                  writable: volumeInfo.writable
+                }
+              }
+            : {})
+        };
+      }),
       total: rows.length,
     };
   }

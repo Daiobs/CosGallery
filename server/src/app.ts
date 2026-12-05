@@ -34,6 +34,9 @@ import { InsufficientDiskSpaceError } from './services/disk-space-guard.js';
 import { LibraryRelocationError } from './services/library-relocation-service.js';
 import { ScanControlError } from './services/scan-operation.js';
 import { VolumeAvailabilityError } from './services/volume-resolver.js';
+import { VolumeManagementError } from './services/volume-management-service.js';
+import { VolumeRebindError } from './services/volume-rebind-core.js';
+import { CreatorVolumeRebindError } from './services/creator-volume-rebind-service.js';
 import { CrossVolumeDuplicateCreatorError } from './services/cross-volume-conflict-service.js';
 import {
   CreatorVolumeInvariantError,
@@ -172,8 +175,14 @@ export function createApp() {
                 ? { status: error.status, code: error.code, message: error.message }
                 : error instanceof VolumeAvailabilityError
                   ? { status: error.status, code: error.code, message: error.message }
-                  : error instanceof CatalogReconcileSafetyError
-                    ? { status: 409, code: error.code, message: error.message }
+                  : error instanceof VolumeManagementError
+                    ? { status: error.status, code: error.code, message: error.message }
+                    : error instanceof VolumeRebindError
+                      ? { status: error.status, code: error.code, message: error.message }
+                      : error instanceof CreatorVolumeRebindError
+                        ? { status: error.status, code: error.code, message: error.message }
+                        : error instanceof CatalogReconcileSafetyError
+                          ? { status: 409, code: error.code, message: error.message }
                   : error instanceof CrossVolumeDuplicateCreatorError
                     ? { status: error.status, code: error.code, message: error.message }
                   : error instanceof MultiVolumeOperationUnsupportedError

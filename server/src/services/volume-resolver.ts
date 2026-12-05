@@ -15,6 +15,7 @@ import {
 export type VolumeAvailabilityErrorCode =
   | 'VOLUME_OFFLINE'
   | 'VOLUME_DISABLED'
+  | 'VOLUME_READ_ONLY'
   | 'VOLUME_IDENTITY_BLOCKED'
   | 'VOLUME_EMPTY_REVIEW_REQUIRED'
   | 'STORAGE_TOPOLOGY_INVALID'
@@ -203,6 +204,32 @@ export function buildVolumeAvailabilityError(info: VolumeRuntimeInfo): VolumeAva
         volumeName: info.volume.display_name,
         volumeStatus: info.state
       });
+  }
+}
+
+export function assertVolumeWritable(info: VolumeRuntimeInfo): void {
+  if (info.state === 'disabled' || info.volume.is_enabled === 0) {
+    throw new VolumeAvailabilityError({
+      status: 409,
+      code: 'VOLUME_DISABLED',
+      message: `存储卷“${info.volume.display_name}”已停用（暂停同步与写入），不允许执行写入操作。`,
+      volumeId: info.volume.id,
+      volumeName: info.volume.display_name,
+      volumeStatus: 'disabled'
+    });
+  }
+  if (!info.online) {
+    throw buildVolumeAvailabilityError(info);
+  }
+  if (!info.writable || info.volume.is_writable === 0 || info.volume.access_mode !== 'read_write') {
+    throw new VolumeAvailabilityError({
+      status: 409,
+      code: 'VOLUME_READ_ONLY',
+      message: `存储卷“${info.volume.display_name}”为只读归档卷，禁止写入操作。`,
+      volumeId: info.volume.id,
+      volumeName: info.volume.display_name,
+      volumeStatus: info.state
+    });
   }
 }
 

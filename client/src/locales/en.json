@@ -1678,5 +1678,103 @@
     "completedWithErrors": "Scan completed with errors.",
     "failed": "Scan could not finish.",
     "cancelled": "Scan cancelled. Completed work has been kept."
+  },
+  "storageVolumes": {
+    "title": "Storage Volumes",
+    "description": "Manage local library drives, drive-letter rebinding, and cross-volume creator relocations.",
+    "refresh": "Refresh",
+    "addVolume": "Add Storage Volume",
+    "batchRebind": "Batch Drive-Letter Swap",
+    "loading": "Loading storage volumes…",
+    "empty": "No storage volumes registered.",
+    "primaryBadge": "Primary",
+    "defaultIngestBadge": "Default Ingest",
+    "readOnlyBadge": "Read-Only Archive",
+    "pausedBadge": "Sync & Writes Paused (Frozen Read-Only)",
+    "states": {
+      "online_verified": "Online · Verified",
+      "online_uninitialized": "Online · Uninitialized",
+      "offline_preserved": "Offline (Cached Browse)",
+      "disabled": "Sync & Writes Paused (Frozen Read-Only)",
+      "identity_mismatch_blocked": "Identity Mismatch (Blocked)",
+      "empty_review_blocked": "Empty Volume (Review Required)",
+      "overlap_blocked": "Path Overlap (Blocked)",
+      "drive_letter_rebind_required": "Drive-Letter Rebind Required"
+    },
+    "stats": {
+      "folders": "{count} folders",
+      "images": "{count} media",
+      "root": "Root",
+      "staging": "Same-disk staging",
+      "configured": "Configured",
+      "notConfigured": "Not configured"
+    },
+    "actions": {
+      "scan": "Scan Volume",
+      "rebind": "Rebind Path",
+      "setDefaultIngest": "Set Default Ingest",
+      "pause": "Pause Sync & Writes (Freeze Read-Only)",
+      "resume": "Resume Volume",
+      "upgradeAnchor": "Write v2 Identity Anchor",
+      "remove": "Remove Volume"
+    },
+    "secondaryNoStagingHint": "Supports scan, browse, and manual disk move; direct web ingest requires a same-disk staging folder.",
+    "envDriftTitle": "Startup GALLERY_ROOT differs from active Primary Volume",
+    "conflictsTitle": "Cross-volume duplicate creator folders ({count})",
+    "rebindCandidatesTitle": "Detected cross-volume creator moves ({count})",
+    "rebindCreatorAction": "Review & Rebind Creator",
+    "addForm": {
+      "title": "Add Secondary Storage Volume",
+      "displayName": "Display Name",
+      "rootPath": "Library Root Path",
+      "accessMode": "Access Mode",
+      "readWrite": "Read / Write",
+      "readOnlyArchive": "Read-Only Archive",
+      "waitingRootPath": "Same-Disk Waiting Root (optional, for direct web admission)",
+      "processingRootPath": "Same-Disk Processing Root (optional, for archive ingest)",
+      "writeIdentityAnchor": "Write v2 identity anchor file (.cosgallery-volume.json)",
+      "submit": "Create Volume",
+      "cancel": "Cancel"
+    },
+    "rebindModal": {
+      "title": "Rebind Storage Volume Path",
+      "batchTitle": "Batch Drive-Letter Swap Rebind",
+      "description": "Updates volume mount paths without touching indexed image rows or clearing media cache.",
+      "nextRootPath": "New Root Path",
+      "nextWaitingRootPath": "New Waiting Root (optional)",
+      "nextProcessingRootPath": "New Processing Root (optional)",
+      "preflight": "Run Preflight",
+      "commit": "Confirm Rebind",
+      "proofLevel": "Identity Proof Level",
+      "zeroImageWrites": "Indexed media rows modified: 0 (metadata & cache preserved)",
+      "cancel": "Close"
+    },
+    "creatorRebindModal": {
+      "title": "Rebind Creator Across Volumes",
+      "description": "Transfers an existing creator's index ownership after you manually moved its directory to another drive.",
+      "sourceOfflineConfirm": "I confirm the source volume is offline and this creator's folder was moved completely to the target volume.",
+      "preflight": "Verify Target & Sample Media",
+      "commit": "Confirm Cross-Volume Rebind",
+      "sampleSummary": "Verified {matched} / {sampled} sampled files (total {total}; mtime drift: {drift})",
+      "cancel": "Close"
+    },
+    "diagnostics": {
+      "volumesHeading": "Registered Library Volumes",
+      "backupHeading": "Backup Storage",
+      "backupAvailable": "Available",
+      "backupUnavailable": "Unavailable"
+    }
+  },
+  "offlineUx": {
+    "volumeOfflineTooltip": "Storage volume “{name}” is offline; cached preview remains viewable.",
+    "volumeDisabledTooltip": "Storage volume “{name}” has sync and writes paused (frozen read-only).",
+    "volumeReadOnlyTooltip": "Storage volume “{name}” is a read-only archive volume.",
+    "volumeBlockedTooltip": "Storage volume “{name}” is blocked pending review.",
+    "originalUnavailable": "Original file unavailable while volume is offline",
+    "deleteUnavailable": "Cannot delete or restore while volume is offline or read-only",
+    "mediaOfflineHint": "Storage volume is offline; cached preview is missing.",
+    "mediaDisabledHint": "Storage volume is paused for sync and writes.",
+    "mediaBlockedHint": "Storage volume identity check blocked access.",
+    "rebuildBlockedOfflineVolumes": "Full library rebuild requires all enabled volumes to be online."
   }
 }

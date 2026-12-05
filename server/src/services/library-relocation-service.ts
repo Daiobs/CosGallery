@@ -39,6 +39,19 @@ import {
   buildAppStorageTopologySnapshot,
   validateStorageTopology
 } from './storage-topology-validator.js';
+import {
+  computeCanonicalRootKey,
+  normalizeVolumeRootPath,
+  PRIMARY_VOLUME_ID
+} from '../db/storage-volume-bootstrap.js';
+import { volumeRegistryService } from './volume-registry-service.js';
+import {
+  extractSuffixAfterRootPrefix,
+  foldPathKey,
+  normalizePrefixForMatch,
+  rewriteAbsolutePathPrefix,
+  rewriteSnapshotJsonPathColumn
+} from './volume-rebind-core.js';
 
 const LOCAL_ADMISSION_WAITING_ROOT_SETTING_KEY = 'local-admission.waiting-root.v1';
 const DEFAULT_MAX_PREVIEW_FILE_CHECKS = 10_000;
@@ -156,63 +169,6 @@ export class LibraryRelocationError extends Error {
     super(message);
     this.name = 'LibraryRelocationError';
   }
-}
-
-function foldPathKey(value: string): string {
-  const normalized = normalizePath(value);
-  return process.platform === 'win32' ? normalized.toLocaleLowerCase() : normalized;
-}
-
-function normalizePrefixForMatch(rootPath: string): string {
-  const normalized = normalizePath(path.normalize(rootPath));
-  if (normalized === '/') {
-    return '/';
-  }
-  return normalized.replace(/\/+$/, '');
-}
-
-function extractSuffixAfterRootPrefix(rawPath: string, rootPrefixes: readonly string[]): string | null {
-  const normalizedRaw = normalizePath(rawPath);
-  const foldedRaw = foldPathKey(normalizedRaw);
-
-  for (const prefix of rootPrefixes) {
-    const normalizedPrefix = normalizePrefixForMatch(prefix);
-    if (!normalizedPrefix) continue;
-    const foldedPrefix = foldPathKey(normalizedPrefix);
-
-    if (normalizedPrefix === '/') {
-      if (foldedRaw === '/') return '';
-      if (foldedRaw.startsWith('/')) return normalizedRaw.slice(1);
-      continue;
-    }
-
-    if (foldedRaw === foldedPrefix) {
-      return '';
-    }
-    if (foldedRaw.startsWith(`${foldedPrefix}/`)) {
-      return normalizedRaw.slice(normalizedPrefix.length + 1);
-    }
-  }
-
-  return null;
-}
-
-function rewriteAbsolutePathPrefix(
-  rawPath: string,
-  oldRootPrefixes: readonly string[],
-  newCanonicalRoot: string
-): string | null {
-  const suffix = extractSuffixAfterRootPrefix(rawPath, oldRootPrefixes);
-  if (suffix === null) {
-    return null;
-  }
-  if (suffix === '') {
-    return path.normalize(newCanonicalRoot);
-  }
-  const segments = suffix.split('/').filter(Boolean);
-  return segments.length > 0
-    ? path.join(newCanonicalRoot, ...segments)
-    : path.normalize(newCanonicalRoot);
 }
 
 function tableExists(database: DatabaseSync, tableName: string): boolean {
@@ -1235,41 +1191,6 @@ export function previewRelocation(
   };
 }
 
-function rewriteSnapshotJsonPathColumn(
-  database: DatabaseSync,
-  tableName: string,
-  idColumn: string,
-  jsonColumn: string,
-  oldRootPrefixes: readonly string[],
-  newCanonicalRoot: string
-): number {
-  if (!tableExists(database, tableName)) {
-    return 0;
-  }
-  const rows = database
-    .prepare(
-      `SELECT ${idColumn} AS id, json_extract(${jsonColumn}, '$.path') AS path_value
-       FROM ${tableName}
-       WHERE json_valid(${jsonColumn}) AND json_type(${jsonColumn}, '$.path') = 'text'`
-    )
-    .all() as Array<{ id: number; path_value: string }>;
-
-  const update = database.prepare(
-    `UPDATE ${tableName} SET ${jsonColumn} = json_set(${jsonColumn}, '$.path', ?) WHERE ${idColumn} = ?`
-  );
-  let updated = 0;
-
-  for (const row of rows) {
-    const rewritten = rewriteAbsolutePathPrefix(row.path_value, oldRootPrefixes, newCanonicalRoot);
-    if (rewritten !== null && rewritten !== row.path_value) {
-      const result = update.run(rewritten, row.id);
-      updated += Number(result.changes ?? 0);
-    }
-  }
-
-  return updated;
-}
-
 /**
  * Stage 2: Atomic non-destructive library relocation.
  * Re-validates preview + exact planDigest, rewrites only active/path metadata inside ONE BEGIN IMMEDIATE transaction,
@@ -1486,6 +1407,38 @@ export function applyRelocation(
       .prepare('DELETE FROM app_settings WHERE key IN (?, ?)')
       .run(LIBRARY_REBUILD_REQUIRED_SETTING_KEY, PREVIOUS_GALLERY_ROOT_SETTING_KEY);
 
+    // 7. Synchronize primary storage_volumes row (preserving legacy_gallery_root per frozen RFC #4=B).
+    if (tableExists(database, 'storage_volumes')) {
+      const normalizedVolRoot = normalizeVolumeRootPath(newCanonicalRoot);
+      const canonicalVolKey = computeCanonicalRootKey(normalizedVolRoot);
+      const nowIso = new Date().toISOString();
+      database
+        .prepare(
+          `UPDATE storage_volumes
+           SET root_path = ?,
+               canonical_root_key = ?,
+               last_applied_env_root = ?,
+               identity_meta_json = ?,
+               last_verified_at = ?,
+               last_seen_online_at = ?,
+               updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          normalizedVolRoot,
+          canonicalVolKey,
+          normalizedVolRoot,
+          JSON.stringify({
+            volumeHint: nextIdentity.volumeHint,
+            anchorFolders: nextIdentity.anchorFolders
+          }),
+          nowIso,
+          nowIso,
+          nowIso,
+          PRIMARY_VOLUME_ID
+        );
+    }
+
     if (options.__beforeCommitForTest) {
       options.__beforeCommitForTest(database);
     }
@@ -1506,6 +1459,7 @@ export function applyRelocation(
   });
 
   libraryIdentityService.resetSessionBaseline(database);
+  volumeRegistryService.invalidateCache(database);
   invalidateGalleryStatisticsCache();
 
   return {

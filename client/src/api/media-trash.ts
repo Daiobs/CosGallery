@@ -1,4 +1,5 @@
 import { requestJson } from './http';
+import type { ImageVolumeSummary } from '../types/api';
 
 export interface MediaTrashResult {
   ok: true;
@@ -16,6 +17,7 @@ export interface TrashedMedia {
   mediaType: 'image' | 'video';
   thumbnailUrl: string | null;
   trashedAt: string;
+  volume?: ImageVolumeSummary;
 }
 export const trashPostMedia = (
   postId: number,

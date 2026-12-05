@@ -1,10 +1,42 @@
 export interface AdmissionPage<T> { items: T[]; total: number; page: number; pageSize: number }
-export interface AdmissionSettings { waitingRoot: string; galleryRoot: string; archiveInboxRoot: string }
+export interface AdmissionVolumeOption {
+  id: number;
+  displayName: string;
+  isPrimary: boolean;
+  isEnabled: boolean;
+  isWritable: boolean;
+  isDefaultIngestTarget: boolean;
+  accessMode: 'read_write' | 'read_only_archive';
+  state: string;
+  online: boolean;
+  writable: boolean;
+  stagingConfigured: boolean;
+  canDirectWebIngest: boolean;
+  webIngestDisabledReason: string | null;
+}
+export interface AdmissionSettings {
+  waitingRoot: string;
+  galleryRoot: string;
+  archiveInboxRoot: string;
+  defaultIngestVolumeId?: number;
+  volumes?: AdmissionVolumeOption[];
+}
 export interface AdmissionDirectory {
   name: string; selectable: boolean; reason?: string; matchedCreatorIds: number[]; matchesSelectedCreator: boolean;
 }
 export interface AdmissionDirectories {
-  root: string; parent: string | null; creator: { id: number; name: string }; items: AdmissionDirectory[];
+  root: string;
+  parent: string | null;
+  creator: {
+    id: number;
+    name: string;
+    owningVolumeId?: number | null;
+    owningVolumeName?: string | null;
+    owningVolumeCanDirectWebIngest?: boolean | null;
+    owningVolumeDisabledReason?: string | null;
+  };
+  targetVolumeId?: number;
+  items: AdmissionDirectory[];
 }
 export interface AdmissionSource {
   sourceWorkId: number; title: string; sourceOrder: number | string | null; mediaSummary: string | null; taskIds: number[];
@@ -68,16 +100,41 @@ export interface AdmissionBatch {
   currentTotals?: AdmissionCurrentTotals;
 }
 export interface AdmissionPreviewInput {
-  creatorId: number; parent: string; directories: string[]; sourceEvidenceId?: number; acceptExistingVersion: boolean;
+  creatorId: number; parent: string; directories: string[]; sourceEvidenceId?: number; acceptExistingVersion: boolean; targetVolumeId?: number;
 }
 export interface AdmissionExecuteInput {
   requestKey: string; confirmed: true; acceptExistingVersion: boolean; actions: AdmissionAction[]; adsConfirmed?: true;
   advertisementDisposition?: 'recycle_bin';
 }
 export interface AdmissionResumeInput { requestKey: string; confirmed: true }
-export interface AdmissionCreator { id: number; name: string; aliases: string[] }
+export interface AdmissionCreator {
+  id: number;
+  name: string;
+  aliases: string[];
+  owningVolumeId?: number | null;
+  owningVolumeName?: string | null;
+  owningVolumeOnline?: boolean | null;
+  owningVolumeWritable?: boolean | null;
+  owningVolumeCanDirectWebIngest?: boolean | null;
+  owningVolumeDisabledReason?: string | null;
+}
 export interface AdmissionWorkspace extends AdmissionSettings {
-  items: Array<{name: string; selectable: boolean; reason?: string; matches: Array<{creatorId:number;creatorName:string;matchedName:string;matchKind:'canonical'|'alias'}>}>;
+  activeVolumeId?: number;
+  items: Array<{
+    name: string;
+    selectable: boolean;
+    reason?: string;
+    matches: Array<{
+      creatorId: number;
+      creatorName: string;
+      matchedName: string;
+      matchKind: 'canonical' | 'alias';
+      owningVolumeId?: number | null;
+      owningVolumeName?: string | null;
+      owningVolumeCanDirectWebIngest?: boolean | null;
+      owningVolumeDisabledReason?: string | null;
+    }>;
+  }>;
 }
 export interface AdmissionCollection {
   id:string; state:'draft'|'queued'|'running'|'completed'|'partial'|'interrupted'; createdAt:string;updatedAt:string;error:string|null;errorMessage?:string|null;

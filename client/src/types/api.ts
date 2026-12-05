@@ -527,6 +527,7 @@ export interface ImageVolumeSummary {
   displayName: string;
   state: VolumeRuntimeState;
   online: boolean;
+  writable?: boolean;
 }
 
 export interface ImageDetail extends FeedItem {
@@ -544,6 +545,7 @@ export interface ImageDetail extends FeedItem {
 
 export interface TrashItem extends FeedItem {
   trashedAt: string | null;
+  volume?: ImageVolumeSummary;
 }
 
 export interface TrashImagesPayload {

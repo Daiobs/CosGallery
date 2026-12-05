@@ -23,10 +23,18 @@
           <p>{{ t(workRemovalStatusKey(operation)) }}</p>
           <p>#{{ operation.operationId }}</p>
           <p v-if="operation.message">{{ operation.message }}</p>
+          <p
+            v-if="isVolumeBlocked(operation.volume)"
+            class="m-0 text-[0.78rem] text-[var(--status-warning-strong)]"
+            data-test="work-trash-pending-volume-badge"
+          >
+            {{ volumeBlockedLabel(operation.volume) }}
+          </p>
           <button
             class="removal-button removal-neutral"
             type="button"
-            :disabled="retrying !== null"
+            :disabled="retrying !== null || isVolumeBlocked(operation.volume)"
+            :title="isVolumeBlocked(operation.volume) ? t('offlineUx.deleteUnavailable') : undefined"
             @click="retry(operation)"
           >
             {{
@@ -52,11 +60,19 @@
             {{ item.localCopyCount }} {{ t('workRemoval.copies') }} ·
             {{ item.trashedAt }}
           </p>
+          <p
+            v-if="isVolumeBlocked(item.volume)"
+            class="m-0 text-[0.78rem] text-[var(--status-warning-strong)]"
+            data-test="work-trash-volume-badge"
+          >
+            {{ volumeBlockedLabel(item.volume) }}
+          </p>
         </div>
         <button
           class="removal-button removal-neutral"
           type="button"
-          :disabled="retrying !== null || hasPending(item.workId)"
+          :disabled="retrying !== null || hasPending(item.workId) || isVolumeBlocked(item.volume)"
+          :title="isVolumeBlocked(item.volume) ? t('offlineUx.deleteUnavailable') : undefined"
           @click="select(item, 'restore')"
         >
           {{ t('workRemoval.restoreAction') }}
@@ -64,7 +80,8 @@
         <button
           type="button"
           class="removal-button removal-danger-outline"
-          :disabled="retrying !== null || hasPending(item.workId)"
+          :disabled="retrying !== null || hasPending(item.workId) || isVolumeBlocked(item.volume)"
+          :title="isVolumeBlocked(item.volume) ? t('offlineUx.deleteUnavailable') : undefined"
           @click="select(item, 'permanent')"
         >
           {{ t('workRemoval.permanentAction') }}
@@ -92,6 +109,7 @@ import {
   type WorkRemovalMode,
   type WorkRemovalResult,
 } from '../api/work-removal';
+import type { ImageVolumeSummary } from '../types/api';
 import { refreshLibraryAfterRemoval } from '../utils/refresh-library';
 import { workRemovalStatusKey } from '../utils/work-removal-status';
 import WorkRemovalDialog from './WorkRemovalDialog.vue';
@@ -106,13 +124,26 @@ const loading = ref(false),
 const pendingOperations = ref<PendingWorkRemoval[]>([]),
   retrying = ref<string | number | null>(null);
 let generation = 0;
+function isVolumeBlocked(volume?: ImageVolumeSummary): boolean {
+  return Boolean(volume && (!volume.online || volume.writable === false || volume.state === 'disabled'));
+}
+function volumeBlockedLabel(volume?: ImageVolumeSummary): string {
+  if (!volume) return '';
+  if (volume.state === 'disabled') {
+    return t('offlineUx.volumeDisabledTooltip', { name: volume.displayName });
+  }
+  if (!volume.online) {
+    return t('offlineUx.volumeOfflineTooltip', { name: volume.displayName });
+  }
+  return t('offlineUx.volumeReadOnlyTooltip', { name: volume.displayName });
+}
 function hasPending(workId: number) {
   return pendingOperations.value.some(
     (operation) => operation.workId === workId,
   );
 }
 function select(item: TrashedWork, next: WorkRemovalMode) {
-  if (retrying.value !== null || hasPending(item.workId)) return;
+  if (retrying.value !== null || hasPending(item.workId) || isVolumeBlocked(item.volume)) return;
   target.value = item;
   mode.value = next;
 }
@@ -142,7 +173,7 @@ async function changed(result: WorkRemovalResult) {
   emit('changed');
 }
 async function retry(operation: PendingWorkRemoval) {
-  if (retrying.value !== null) return;
+  if (retrying.value !== null || isVolumeBlocked(operation.volume)) return;
   retrying.value = operation.operationId;
   error.value = '';
   notice.value = '';

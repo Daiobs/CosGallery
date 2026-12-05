@@ -419,6 +419,7 @@ export interface ImageVolumeSummary {
   displayName: string;
   state: VolumeRuntimeState;
   online: boolean;
+  writable?: boolean;
 }
 
 export interface ImageDetail extends FeedImage {
@@ -444,6 +445,7 @@ export interface PostDetail extends ImageDetail {
 
 export interface TrashImage extends FeedImage {
   trashedAt: string | null;
+  volume?: ImageVolumeSummary;
 }
 
 export interface TrashPost extends TrashImage {
