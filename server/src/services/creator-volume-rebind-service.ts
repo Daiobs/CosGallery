@@ -15,6 +15,7 @@ import {
 } from '../db/storage-volume-bootstrap.js';
 import type { StorageVolumeRecord } from '../types/models.js';
 import { normalizePath, safeJoin } from '../utils/path-utils.js';
+import { sanitizeHostPathsInMessage } from '../utils/path-sanitization.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import {
   libraryIdentityService,
@@ -46,6 +47,7 @@ export type CreatorVolumeRebindBlockerCode =
   | 'TARGET_DIRECTORY_MISSING'
   | 'CASE_MISMATCH_REQUIRED'
   | 'SOURCE_DIRECTORY_STILL_EXISTS'
+  | 'SOURCE_DIRECTORY_UNREADABLE'
   | 'TARGET_MEDIA_MISMATCH'
   | 'CREATOR_HAS_TRASHED_WORKS_OR_MEDIA'
   | 'CREATOR_HAS_ACTIVE_OPERATIONS'
@@ -89,6 +91,14 @@ export interface CreatorVolumeRebindPreflightResult {
   };
 }
 
+export interface CreatorRebindVerificationScanResult {
+  triggered: boolean;
+  status: 'completed' | 'completed_with_errors' | 'blocked' | 'failed' | 'skipped';
+  scanRunId: number | null;
+  discoveryTrusted: boolean | null;
+  message: string | null;
+}
+
 export interface CreatorVolumeRebindCommitResult {
   ok: true;
   eventId: number;
@@ -108,6 +118,7 @@ export interface CreatorVolumeRebindCommitResult {
     localFulfillments: number;
     mediaFulfillmentAdjustments: number;
   };
+  verificationScan: CreatorRebindVerificationScanResult;
   warnings: string[];
 }
 
@@ -370,25 +381,73 @@ function preflightInternal(
     }
   }
 
-  // Check source volume: if online, creator directory MUST be absent; if offline, require explicit confirmation.
-  const requiresSourceOfflineConfirmation = !fromVolumeInfo.online;
-  if (fromVolumeInfo.online) {
+  // Check source volume (C6-01 three-state evidence):
+  // - If a wrong disk occupies fromRoot (identity_mismatch_blocked), we CANNOT trust its directory listing
+  //   as proof of absence -> treat true source disk as offline (require explicit confirmSourceOffline).
+  // - Otherwise probe fromRoot physically:
+  //   * ENOENT -> truly unplugged/offline -> require explicit confirmSourceOffline.
+  //   * EACCES/EIO/other read error on lstatSync or readdirSync -> HARD BLOCKER SOURCE_DIRECTORY_UNREADABLE
+  //     (never equate read_error to absent, never allow confirmSourceOffline bypass).
+  //   * Readable directory: if creator dir still exists -> HARD BLOCKER SOURCE_DIRECTORY_STILL_EXISTS;
+  //     if absent -> positively proven absent (even when moving the last creator left Vol A empty).
+  let requiresSourceOfflineConfirmation = false;
+  if (fromVolumeInfo.state === 'identity_mismatch_blocked') {
+    requiresSourceOfflineConfirmation = true;
+    warnings.push(
+      `原存储卷“${fromVolumeInfo.volume.display_name}”路径当前挂载了身份不匹配的介质；提交重绑需您明确确认已完成原盘剪切移走。`
+    );
+  } else {
+    let sourceRootPresent = false;
+    let sourceProbeErrorCode: string | null = null;
     try {
-      const { exactMatch, caseMismatchEntry } = findDirectTopLevelEntry(fromRoot, topLevelDirName);
-      if (exactMatch || caseMismatchEntry) {
+      const st = fs.lstatSync(fromRoot);
+      if (st.isDirectory() && !st.isSymbolicLink()) {
+        sourceRootPresent = true;
+      } else {
+        sourceProbeErrorCode = 'ENOTDIR';
+      }
+    } catch (error) {
+      const rawCode = (error as NodeJS.ErrnoException | null | undefined)?.code;
+      const safeCode =
+        typeof rawCode === 'string' && /^[A-Z0-9_]+$/i.test(rawCode)
+          ? rawCode.toUpperCase()
+          : null;
+      if (safeCode === 'ENOENT') {
+        requiresSourceOfflineConfirmation = true;
+        warnings.push(
+          `原存储卷“${fromVolumeInfo.volume.display_name}”当前离线；提交重绑需您明确确认已完成剪切移走。若日后插回旧盘仍保留旧目录，扫描将自动拦截防脑裂。`
+        );
+      } else {
+        sourceProbeErrorCode = safeCode ?? 'EIO';
+      }
+    }
+
+    if (sourceProbeErrorCode !== null) {
+      blockers.push({
+        code: 'SOURCE_DIRECTORY_UNREADABLE',
+        message: `原存储卷“${fromVolumeInfo.volume.display_name}”无法读取其根目录（${sourceProbeErrorCode}），无法可靠证实旧副本已移走；请先修复权限/磁盘状态，或安全断开原盘后按离线重绑流程确认。`
+      });
+    } else if (sourceRootPresent) {
+      try {
+        const { exactMatch, caseMismatchEntry } = findDirectTopLevelEntry(fromRoot, topLevelDirName);
+        if (exactMatch || caseMismatchEntry) {
+          blockers.push({
+            code: 'SOURCE_DIRECTORY_STILL_EXISTS',
+            message: `原存储卷“${fromVolumeInfo.volume.display_name}”中仍存在目录 “${(exactMatch ?? caseMismatchEntry)!.name}”；为防双副本脑裂，请先确认已剪切移走并删除旧副本后再重绑。`
+          });
+        }
+      } catch (error) {
+        const rawCode = (error as NodeJS.ErrnoException | null | undefined)?.code;
+        const safeCode =
+          typeof rawCode === 'string' && /^[A-Z0-9_]+$/i.test(rawCode)
+            ? rawCode.toUpperCase()
+            : null;
         blockers.push({
-          code: 'SOURCE_DIRECTORY_STILL_EXISTS',
-          message: `原存储卷“${fromVolumeInfo.volume.display_name}”中仍存在目录 “${(exactMatch ?? caseMismatchEntry)!.name}”；为防双副本脑裂，请先确认已剪切移走并删除旧副本后再重绑。`
+          code: 'SOURCE_DIRECTORY_UNREADABLE',
+          message: `原存储卷“${fromVolumeInfo.volume.display_name}”在线但无法读取其根目录${safeCode ? `（${safeCode}）` : ''}，无法可靠证实旧副本已移走；请先修复权限/磁盘状态，或安全断开原盘后按离线重绑流程确认。`
         });
       }
-    } catch {
-      // Source unreadable treated conservatively
-      warnings.push('原存储卷当前无法读取，请确认已完成剪切移走后再提交。');
     }
-  } else {
-    warnings.push(
-      `原存储卷“${fromVolumeInfo.volume.display_name}”当前离线；提交重绑需您明确确认已完成剪切移走。若日后插回旧盘仍保留旧目录，扫描将自动拦截防脑裂。`
-    );
   }
 
   const affectedFolders = collectAffectedFolders(
@@ -771,8 +830,8 @@ export class CreatorVolumeRebindService {
       throw new CreatorVolumeRebindError('PLAN_DIGEST_REQUIRED', '提交博主跨盘重绑必须提供预检生成的 planDigest。');
     }
 
+    let watcherWasRunning = false;
     const committed = await maintenanceOperationLock.runExclusive(async () => {
-      let watcherWasRunning = false;
       try {
         const { watcherService } = await import('./watcher-service.js');
         watcherWasRunning = watcherService.getWatchedVolumeIds().length > 0;
@@ -1082,7 +1141,14 @@ export class CreatorVolumeRebindService {
               localFulfillments: updatedLocalFulfillments,
               mediaFulfillmentAdjustments: updatedMediaFulfillmentAdjustments
             },
-            warnings: preview.warnings
+            verificationScan: {
+              triggered: false,
+              status: 'skipped',
+              scanRunId: null,
+              discoveryTrusted: null,
+              message: null
+            },
+            warnings: [...preview.warnings]
           };
         } catch (error) {
           try {
@@ -1099,17 +1165,128 @@ export class CreatorVolumeRebindService {
         invalidateGalleryStatisticsCache();
 
         return resultPayload;
-      } finally {
+      } catch (error) {
         if (watcherWasRunning) {
           try {
             const { watcherService } = await import('./watcher-service.js');
             await watcherService.start();
           } catch {
-            // Ignore watcher restart noise
+            // Ignore watcher restart noise on rollback
           }
+          watcherWasRunning = false;
         }
+        throw error;
       }
     });
+
+    // RFC §6.3 step 7 (C6-02): After releasing maintenanceOperationLock, run a lightweight
+    // targeted verification scan on Volume B for the rebound creator (never forging .ver stamps;
+    // honestly reporting post-commit verification outcome without falsely claiming success).
+    try {
+      let isManagedDb = false;
+      try {
+        isManagedDb = database === databaseManager.connection;
+      } catch {
+        isManagedDb = false;
+      }
+      if (appConfig.cosGalleryMode && isManagedDb) {
+        try {
+          const { scannerService } = await import('./scanner-service.js');
+          const scan = await scannerService.scanCosCreators(
+            [committed.creatorFolderPath],
+            'creator-volume-rebind',
+            {
+              volumeId: committed.toVolumeId,
+              repairUnchangedDerivatives: false
+            }
+          );
+          if (!scan) {
+            const message = '定向验证扫描未返回有效结果，请在目标卷手动触发一次扫描以核验索引状态。';
+            committed.verificationScan = {
+              triggered: true,
+              status: 'failed',
+              scanRunId: null,
+              discoveryTrusted: false,
+              message
+            };
+            committed.warnings.push(`重绑事务已提交，但后置定向验证扫描未完成：${message}`);
+          } else if (scan.safetyGuard?.blocked) {
+            const message = sanitizeHostPathsInMessage(
+              scan.safetyGuard.message || '定向验证扫描被安全门禁拦截。'
+            );
+            committed.verificationScan = {
+              triggered: true,
+              status: 'blocked',
+              scanRunId: scan.id ?? null,
+              discoveryTrusted: scan.discoveryTrusted ?? false,
+              message
+            };
+            committed.warnings.push(`重绑事务已提交，但后置定向验证扫描被拦截：${message}`);
+          } else if (scan.status === 'completed' && scan.discoveryTrusted !== false) {
+            committed.verificationScan = {
+              triggered: true,
+              status: 'completed',
+              scanRunId: scan.id ?? null,
+              discoveryTrusted: true,
+              message: null
+            };
+          } else if (scan.status === 'completed_with_errors' || scan.discoveryTrusted === false) {
+            const message = sanitizeHostPathsInMessage(
+              scan.error_text ?? scan.warning_text ?? '定向验证扫描存在错误或未完全可信，请查看扫描日志。'
+            );
+            committed.verificationScan = {
+              triggered: true,
+              status: 'completed_with_errors',
+              scanRunId: scan.id ?? null,
+              discoveryTrusted: scan.discoveryTrusted ?? false,
+              message
+            };
+            committed.warnings.push(`重绑事务已提交，但后置定向验证扫描存在告警：${message}`);
+          } else {
+            const message = sanitizeHostPathsInMessage(
+              scan.error_text ?? scan.warning_text ?? `定向验证扫描结束状态为 ${scan.status}。`
+            );
+            committed.verificationScan = {
+              triggered: true,
+              status: 'failed',
+              scanRunId: scan.id ?? null,
+              discoveryTrusted: scan.discoveryTrusted ?? false,
+              message
+            };
+            committed.warnings.push(`重绑事务已提交，但后置定向验证扫描失败：${message}`);
+          }
+        } catch (error) {
+          const message = sanitizeHostPathsInMessage(
+            error instanceof Error ? error.message : '定向验证扫描执行失败。'
+          );
+          committed.verificationScan = {
+            triggered: true,
+            status: 'failed',
+            scanRunId: null,
+            discoveryTrusted: false,
+            message
+          };
+          committed.warnings.push(`重绑事务已提交，但后置定向验证扫描异常：${message}`);
+        }
+      } else {
+        committed.verificationScan = {
+          triggered: false,
+          status: 'skipped',
+          scanRunId: null,
+          discoveryTrusted: null,
+          message: '当前模式或隔离连接未触发后置定向验证扫描。'
+        };
+      }
+    } finally {
+      if (watcherWasRunning) {
+        try {
+          const { watcherService } = await import('./watcher-service.js');
+          await watcherService.start();
+        } catch {
+          // Ignore watcher restart noise
+        }
+      }
+    }
 
     return committed;
   }

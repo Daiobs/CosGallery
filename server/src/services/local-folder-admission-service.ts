@@ -27,7 +27,8 @@ import {
   resolveVolumeIdByRootPath
 } from '../db/storage-volume-bootstrap.js';
 import { volumeRegistryService } from './volume-registry-service.js';
-import { assertVolumeWritable } from './volume-resolver.js';
+import { assertVolumeWritable, assertVolumeWritableForCommitSync } from './volume-resolver.js';
+import { maintenanceOperationLock } from './maintenance-operation-lock.js';
 import { storageService } from './storage-service.js';
 
 const leaf = z.string().min(1).refine(v => !/[\\/:\x00]/.test(v) && v!=='.' && v!=='..', 'A direct child directory name is required');
@@ -866,7 +867,10 @@ export class LocalFolderAdmissionService {
         else {await this.reconcileAdvertisementRecycling(plan,item,volumeCtx.liveGalleryRoot,liveInputRoot);await this.retainRecoveredOriginals(plan,item,volumeCtx.liveGalleryRoot,liveInputRoot);await this.verifyTarget(plan,item,[],false,volumeCtx.liveGalleryRoot,liveInputRoot);}
         if(state.state==='planned'){
           if(!sourceExists)throw Error('No recorded move intent; cannot adopt target');
-          await fs.mkdir(path.dirname(target),{recursive:true});await regularDirectory(path.dirname(target));
+          await maintenanceOperationLock.runExclusive(async()=>{
+            assertVolumeWritableForCommitSync(this.db,volumeCtx.volumeId,{expectedLiveRoot:volumeCtx.liveGalleryRoot});
+            await fs.mkdir(path.dirname(target),{recursive:true});await regularDirectory(path.dirname(target));
+          });
           if((await fs.stat(source,{bigint:true})).dev!==(await fs.stat(path.dirname(target),{bigint:true})).dev)throw Error('Cross-volume admission is not supported in V1');
           let sameAsLocalId:number|undefined;
           if(item.identity.kind==='same-as')sameAsLocalId=(this.db.prepare('SELECT local_work_id FROM archive_local_admission_items WHERE plan_id=? AND item_key=?').get(plan.planId,item.identity.itemKey) as {local_work_id:number}).local_work_id;
@@ -883,7 +887,13 @@ export class LocalFolderAdmissionService {
           state={...state,state:'move_intent',work_id:mapped.workId,local_work_id:mapped.localWorkId};
         }
         if(state.state==='move_intent'){
-          if(sourceExists){if(await exists(target))throw Error('Target occupied');await fs.rename(source,target);}
+          if(sourceExists){
+            await maintenanceOperationLock.runExclusive(async()=>{
+              assertVolumeWritableForCommitSync(this.db,volumeCtx.volumeId,{expectedLiveRoot:volumeCtx.liveGalleryRoot});
+              if(await exists(target))throw Error('Target occupied');
+              await fs.rename(source,target);
+            });
+          }
           if(options.stopAfterMove)throw Error('Simulated interruption after move');
           if(hash(await inventoryPlannedDirectory(target,item.manifest))!==hash(item.manifest))throw Error('Moved directory manifest differs');
           this.db.prepare("UPDATE archive_local_admission_items SET state='files_verified' WHERE plan_id=? AND item_key=?").run(plan.planId,item.key);state.state='files_verified';
@@ -895,11 +905,14 @@ export class LocalFolderAdmissionService {
             const from=path.join(target,ad),to=this.attachmentPath(plan,item,ad,liveInputRoot);
             await assertPathInsideLocalIngestRoot(target,from);await this.assertAdvertisementPath(plan,to,liveInputRoot);
             if(await exists(from)){
-              if(await exists(to))throw Error('Attachment target occupied');
-              await fs.mkdir(path.dirname(to),{recursive:true});
-              await this.assertAdvertisementPath(plan,to,liveInputRoot);
-              if((await fs.stat(from,{bigint:true})).dev!==(await fs.stat(path.dirname(to),{bigint:true})).dev)throw Error('Cross-volume attachment exclusion unsupported');
-              await fs.rename(from,to);
+              await maintenanceOperationLock.runExclusive(async()=>{
+                assertVolumeWritableForCommitSync(this.db,volumeCtx.volumeId,{expectedLiveRoot:volumeCtx.liveGalleryRoot});
+                if(await exists(to))throw Error('Attachment target occupied');
+                await fs.mkdir(path.dirname(to),{recursive:true});
+                await this.assertAdvertisementPath(plan,to,liveInputRoot);
+                if((await fs.stat(from,{bigint:true})).dev!==(await fs.stat(path.dirname(to),{bigint:true})).dev)throw Error('Cross-volume attachment exclusion unsupported');
+                await fs.rename(from,to);
+              });
             }
           }
           await this.verifyTarget(plan,item,[],false,volumeCtx.liveGalleryRoot,liveInputRoot);

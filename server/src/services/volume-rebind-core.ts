@@ -50,6 +50,7 @@ export type VolumeRebindBlockerCode =
   | 'SAME_VOLUME_ROOT'
   | 'IDENTITY_FILE_MISMATCH'
   | 'DELETE_QUARANTINE_JOURNALS_PRESENT'
+  | 'DELETE_QUARANTINE_UNREADABLE'
   | 'PENDING_REMOVAL_OPERATIONS'
   | 'ACTIVE_LOCAL_INGEST_JOBS'
   | 'ACTIVE_ADMISSION_RUNNING'
@@ -315,22 +316,365 @@ function parseIdentityMeta(raw: string | null | undefined): StorageVolumeIdentit
   }
 }
 
-function hasDeleteQuarantineEntries(rootPath: string): boolean {
+type DeleteQuarantineInspectionResult =
+  | { state: 'clean' }
+  | { state: 'entries_present' }
+  | { state: 'read_error'; code: string | null };
+
+function normalizeErrnoCode(error: unknown): string | null {
+  const raw = (error as NodeJS.ErrnoException | null | undefined)?.code;
+  return typeof raw === 'string' && /^[A-Z0-9_]+$/i.test(raw) ? raw.toUpperCase() : null;
+}
+
+/**
+ * Three-state quarantine inspector (C6-04):
+ * Only ENOENT means absent/clean; EACCES/EIO/symlink/non-directory is an explicit read_error
+ * so rebind NEVER bypasses unreadable legacy v1 or v2 delete-quarantine journals.
+ */
+function inspectDeleteQuarantine(rootPath: string): DeleteQuarantineInspectionResult {
   const qRoot = path.join(rootPath, PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME);
+  try {
+    const qStat = fs.lstatSync(qRoot);
+    if (!qStat.isDirectory() || qStat.isSymbolicLink()) {
+      return { state: 'read_error', code: 'ENOTDIR' };
+    }
+  } catch (error) {
+    const code = normalizeErrnoCode(error);
+    if (code === 'ENOENT') {
+      return { state: 'clean' };
+    }
+    return { state: 'read_error', code };
+  }
+
   for (const sub of ['journals', 'files']) {
     const subPath = path.join(qRoot, sub);
     try {
       const stat = fs.lstatSync(subPath);
-      if (stat.isDirectory() && !stat.isSymbolicLink()) {
-        if (fs.readdirSync(subPath).length > 0) {
-          return true;
-        }
+      if (!stat.isDirectory() || stat.isSymbolicLink()) {
+        return { state: 'read_error', code: 'ENOTDIR' };
       }
-    } catch {
-      // Missing quarantine subdirectory is normal.
+      if (fs.readdirSync(subPath).length > 0) {
+        return { state: 'entries_present' };
+      }
+    } catch (error) {
+      const code = normalizeErrnoCode(error);
+      if (code === 'ENOENT') {
+        continue;
+      }
+      return { state: 'read_error', code };
     }
   }
-  return false;
+  return { state: 'clean' };
+}
+
+interface RebindToctouCapture {
+  rootDev: string | null;
+  rootIno: string | null;
+  volumeUpdatedAt: string;
+  volumeRootPath: string;
+  volumeCanonicalRootKey: string;
+  volumeIsEnabled: number;
+}
+
+function collectActiveDbBlockersForVolume(
+  database: DatabaseSync,
+  volumeId: number
+): VolumeRebindBlocker[] {
+  const blockers: VolumeRebindBlocker[] = [];
+
+  if (tableExists(database, 'removal_operations')) {
+    const hasVolumeCol = tableHasColumn(database, 'removal_operations', 'volume_id');
+    const pendingRemovals = Number(
+      (
+        (hasVolumeCol
+          ? database
+              .prepare(
+                `SELECT COUNT(*) AS cnt FROM removal_operations
+                 WHERE state NOT IN ('completed', 'failed', 'cancelled', 'previewed')
+                   AND COALESCE(volume_id, ?) = ?`
+              )
+              .get(PRIMARY_VOLUME_ID, volumeId)
+          : volumeId === PRIMARY_VOLUME_ID
+            ? database
+                .prepare("SELECT COUNT(*) AS cnt FROM removal_operations WHERE state NOT IN ('completed', 'failed', 'cancelled', 'previewed')")
+                .get()
+            : { cnt: 0 }) as { cnt: number } | undefined
+      )?.cnt ?? 0
+    );
+    if (pendingRemovals > 0) {
+      blockers.push({
+        code: 'PENDING_REMOVAL_OPERATIONS',
+        message: `该存储卷存在 ${pendingRemovals} 项未完成的永久删除恢复任务，请先完成恢复再重绑路径。`,
+        count: pendingRemovals
+      });
+    }
+  }
+
+  if (tableExists(database, 'local_ingest_jobs')) {
+    const hasVolCol = tableHasColumn(database, 'local_ingest_jobs', 'target_volume_id');
+    const activeJobs = Number(
+      (
+        (hasVolCol
+          ? database
+              .prepare(
+                `SELECT COUNT(*) AS cnt FROM local_ingest_jobs
+                 WHERE status IN ('running', 'reconciling')
+                   AND COALESCE(target_volume_id, ?) = ?`
+              )
+              .get(PRIMARY_VOLUME_ID, volumeId)
+          : volumeId === PRIMARY_VOLUME_ID
+            ? database
+                .prepare("SELECT COUNT(*) AS cnt FROM local_ingest_jobs WHERE status IN ('running', 'reconciling')")
+                .get()
+            : { cnt: 0 }) as { cnt: number } | undefined
+      )?.cnt ?? 0
+    );
+    if (activeJobs > 0) {
+      blockers.push({
+        code: 'ACTIVE_LOCAL_INGEST_JOBS',
+        message: `该存储卷有 ${activeJobs} 项运行中的入库任务，请等待其结束后再重绑。`,
+        count: activeJobs
+      });
+    }
+  }
+
+  if (tableExists(database, 'local_admission_web_batches')) {
+    const hasVolCol = tableHasColumn(database, 'local_admission_web_batches', 'target_volume_id');
+    const runningBatches = Number(
+      (
+        (hasVolCol
+          ? database
+              .prepare(
+                `SELECT COUNT(*) AS cnt FROM local_admission_web_batches
+                 WHERE state = 'running' AND COALESCE(target_volume_id, ?) = ?`
+              )
+              .get(PRIMARY_VOLUME_ID, volumeId)
+          : volumeId === PRIMARY_VOLUME_ID
+            ? database
+                .prepare("SELECT COUNT(*) AS cnt FROM local_admission_web_batches WHERE state = 'running'")
+                .get()
+            : { cnt: 0 }) as { cnt: number } | undefined
+      )?.cnt ?? 0
+    );
+    if (runningBatches > 0) {
+      blockers.push({
+        code: 'ACTIVE_ADMISSION_RUNNING',
+        message: `该存储卷有 ${runningBatches} 个执行中的本地入库批次，请等待执行完成后再重绑。`,
+        count: runningBatches
+      });
+    }
+  }
+
+  if (tableExists(database, 'local_review_web_sessions')) {
+    const activeReviews = Number(
+      (
+        database
+          .prepare("SELECT COUNT(*) AS cnt FROM local_review_web_sessions WHERE status IN ('running', 'submitted')")
+          .get() as { cnt: number } | undefined
+      )?.cnt ?? 0
+    );
+    if (activeReviews > 0) {
+      blockers.push({
+        code: 'ACTIVE_REVIEW_SESSIONS',
+        message: `存在 ${activeReviews} 个执行中的本地审核会话，请等待完成后再重绑。`,
+        count: activeReviews
+      });
+    }
+  }
+
+  return blockers;
+}
+
+function sampleActiveImagesForVolume(
+  database: DatabaseSync,
+  volumeId: number,
+  indexedImages: number,
+  limit: number
+): Array<{ relative_path: string; file_size: number; mtime_ms: number; extension: string }> {
+  if (indexedImages <= 0 || limit <= 0) {
+    return [];
+  }
+  if (indexedImages <= limit) {
+    return database
+      .prepare(
+        `SELECT i.relative_path, i.file_size, i.mtime_ms, i.extension
+         FROM folders f
+         JOIN images i ON i.folder_id = f.id
+         WHERE f.volume_id = ? AND i.is_deleted = 0 AND i.is_trashed = 0
+         ORDER BY i.folder_id ASC, i.id ASC
+         LIMIT ?`
+      )
+      .all(volumeId, limit) as Array<{
+      relative_path: string;
+      file_size: number;
+      mtime_ms: number;
+      extension: string;
+    }>;
+  }
+
+  // Indexed folder-strided sampling (C6-08): uses idx_images_folder_visible_sort directly
+  // in O(limit * log N) instead of a full-volume ROW_NUMBER() window sort across 603k+ rows.
+  const activeFolderIds = (
+    database
+      .prepare(
+        `SELECT f.id
+         FROM folders f
+         WHERE f.volume_id = ?
+           AND EXISTS (
+             SELECT 1 FROM images i
+             WHERE i.folder_id = f.id AND i.is_deleted = 0 AND i.is_trashed = 0
+           )
+         ORDER BY f.id ASC`
+      )
+      .all(volumeId) as Array<{ id: number }>
+  ).map((row) => row.id);
+
+  if (activeFolderIds.length === 0) {
+    return [];
+  }
+
+  const sampled: Array<{ relative_path: string; file_size: number; mtime_ms: number; extension: string }> = [];
+  const fetchFolderImages = database.prepare(
+    `SELECT relative_path, file_size, mtime_ms, extension
+     FROM images
+     WHERE folder_id = ? AND is_deleted = 0 AND is_trashed = 0
+     ORDER BY sort_timestamp DESC
+     LIMIT ?`
+  );
+
+  if (activeFolderIds.length >= limit) {
+    for (let k = 0; k < limit; k += 1) {
+      const folderIndex = Math.floor((k * activeFolderIds.length) / limit);
+      const folderId = activeFolderIds[folderIndex]!;
+      const rows = fetchFolderImages.all(folderId, 1) as Array<{
+        relative_path: string;
+        file_size: number;
+        mtime_ms: number;
+        extension: string;
+      }>;
+      if (rows[0]) {
+        sampled.push(rows[0]);
+      }
+    }
+  } else {
+    const perFolder = Math.max(1, Math.ceil(limit / activeFolderIds.length));
+    for (const folderId of activeFolderIds) {
+      const remaining = limit - sampled.length;
+      if (remaining <= 0) break;
+      const rows = fetchFolderImages.all(folderId, Math.min(perFolder, remaining)) as Array<{
+        relative_path: string;
+        file_size: number;
+        mtime_ms: number;
+        extension: string;
+      }>;
+      for (const row of rows) {
+        sampled.push(row);
+        if (sampled.length >= limit) break;
+      }
+    }
+  }
+  return sampled;
+}
+
+/**
+ * O(1) inside-BEGIN-IMMEDIATE TOCTOU verification (C6-08):
+ * Performs zero full-table images scans and zero 200-file media sampling while holding the SQLite
+ * write lock, verifying only live volume row state, active DB operation blockers, O(1) root stat
+ * dev/ino identity, O(1) anchor file identity, and three-state quarantine readiness.
+ */
+function verifySingleRebindToctouInsideTransaction(
+  database: DatabaseSync,
+  preview: VolumeRebindPreflightResult,
+  captured: RebindToctouCapture
+): StorageVolumeRecord {
+  const volume = volumeRegistryService.getRecordById(database, preview.volumeId);
+  if (!volume) {
+    throw new VolumeRebindError('VOLUME_NOT_FOUND', `存储卷 #${preview.volumeId} 不存在。`);
+  }
+  if (
+    volume.volume_uuid !== preview.volumeUuid
+    || volume.root_path !== captured.volumeRootPath
+    || volume.canonical_root_key !== captured.volumeCanonicalRootKey
+    || volume.is_enabled !== captured.volumeIsEnabled
+    || volume.updated_at !== captured.volumeUpdatedAt
+  ) {
+    throw new VolumeRebindError(
+      'PLAN_DIGEST_MISMATCH',
+      '存储卷配置在提交前已发生变化，请重新执行预检后再确认重绑。'
+    );
+  }
+
+  const liveBlockers = collectActiveDbBlockersForVolume(database, volume.id);
+  if (liveBlockers.length > 0) {
+    throw new VolumeRebindError(
+      'REBIND_BLOCKED',
+      `存储卷重绑被安全预检拦截：${liveBlockers.map((b) => b.message).join('；')}`,
+      { blockers: liveBlockers }
+    );
+  }
+
+  let liveStat: fs.BigIntStats;
+  try {
+    liveStat = fs.lstatSync(preview.newRootPath, { bigint: true });
+    if (!liveStat.isDirectory() || liveStat.isSymbolicLink()) {
+      throw new Error('NOT_DIRECT_DIRECTORY');
+    }
+    fs.accessSync(preview.newRootPath, fs.constants.R_OK);
+  } catch {
+    throw new VolumeRebindError(
+      'PLAN_DIGEST_MISMATCH',
+      '目标存储卷目录在提交前不可访问或类型变化，请重新执行预检。'
+    );
+  }
+
+  if (String(liveStat.dev) !== captured.rootDev || String(liveStat.ino) !== captured.rootIno) {
+    throw new VolumeRebindError(
+      'PLAN_DIGEST_MISMATCH',
+      '目标存储卷设备/目录身份在提交前发生变化，请重新执行预检后再确认重绑。'
+    );
+  }
+
+  if (preview.proofLevel === 'A_ANCHOR_EXACT') {
+    const expectedLibraryId = readPersistedLibraryId(database);
+    const idFile = readLibraryIdentityFile(preview.newRootPath);
+    const anchorValid =
+      idFile.present
+      && idFile.valid
+      && (!expectedLibraryId || idFile.payload.libraryId === expectedLibraryId)
+      && (
+        (idFile.payload.version === 2 && idFile.payload.volumeUuid === volume.volume_uuid)
+        || (idFile.payload.version === 1 && volume.is_primary === 1)
+      );
+    if (!anchorValid) {
+      throw new VolumeRebindError(
+        'PLAN_DIGEST_MISMATCH',
+        '目标存储卷身份锚点在提交前发生漂移，请重新执行预检。'
+      );
+    }
+  }
+
+  for (const [label, targetRoot] of [
+    ['目标', preview.newRootPath],
+    ['原', preview.oldRootPath]
+  ] as const) {
+    const qState = inspectDeleteQuarantine(targetRoot);
+    if (qState.state === 'entries_present') {
+      throw new VolumeRebindError(
+        'REBIND_BLOCKED',
+        `${label}存储卷隔离区存在未清理的删除恢复日志，请先完成恢复再重绑。`,
+        { blockers: [{ code: 'DELETE_QUARANTINE_JOURNALS_PRESENT', message: `${label}存储卷隔离区存在未清理的删除恢复日志。` }] }
+      );
+    }
+    if (qState.state === 'read_error') {
+      throw new VolumeRebindError(
+        'REBIND_BLOCKED',
+        `${label}存储卷删除隔离区无法读取${qState.code ? `（${qState.code}）` : ''}，无法确认不存在未恢复日志，拒绝重绑。`,
+        { blockers: [{ code: 'DELETE_QUARANTINE_UNREADABLE', message: `${label}存储卷删除隔离区无法读取。` }] }
+      );
+    }
+  }
+
+  return volume;
 }
 
 function readGlobalIngestAndWaitingRoots(database: DatabaseSync): {
@@ -495,7 +839,7 @@ function buildFreshVolumeIdentityMeta(
   };
 }
 
-function preflightSingleVolumeInternal(
+function preflightSingleVolumeWithMeta(
   database: DatabaseSync,
   input: {
     volumeId: number;
@@ -503,7 +847,7 @@ function preflightSingleVolumeInternal(
     maxFileChecks?: number;
     topologyOverrides?: ReadonlyMap<number, Partial<StorageTopologyVolumeInput>>;
   }
-): VolumeRebindPreflightResult {
+): { result: VolumeRebindPreflightResult; captured: RebindToctouCapture } {
   const volume = volumeRegistryService.getRecordById(database, input.volumeId);
   if (!volume) {
     throw new VolumeRebindError('VOLUME_NOT_FOUND', `存储卷 #${input.volumeId} 不存在。`);
@@ -645,109 +989,24 @@ function preflightSingleVolumeInternal(
         )
       : 0;
 
-  if (tableExists(database, 'removal_operations')) {
-    const hasVolumeCol = tableHasColumn(database, 'removal_operations', 'volume_id');
-    const pendingRemovals = Number(
-      (
-        (hasVolumeCol
-          ? database
-              .prepare(
-                `SELECT COUNT(*) AS cnt FROM removal_operations
-                 WHERE state NOT IN ('completed', 'failed', 'cancelled', 'previewed')
-                   AND COALESCE(volume_id, ?) = ?`
-              )
-              .get(PRIMARY_VOLUME_ID, volume.id)
-          : volume.id === PRIMARY_VOLUME_ID
-            ? database
-                .prepare("SELECT COUNT(*) AS cnt FROM removal_operations WHERE state NOT IN ('completed', 'failed', 'cancelled', 'previewed')")
-                .get()
-            : { cnt: 0 }) as { cnt: number } | undefined
-      )?.cnt ?? 0
-    );
-    if (pendingRemovals > 0) {
+  for (const dbBlocker of collectActiveDbBlockersForVolume(database, volume.id)) {
+    blockers.push(dbBlocker);
+  }
+
+  if (newRootStat) {
+    const newQ = inspectDeleteQuarantine(newRootPath);
+    const oldQ = inspectDeleteQuarantine(oldRootPath);
+    if (newQ.state === 'entries_present' || oldQ.state === 'entries_present') {
       blockers.push({
-        code: 'PENDING_REMOVAL_OPERATIONS',
-        message: `该存储卷存在 ${pendingRemovals} 项未完成的永久删除恢复任务，请先完成恢复再重绑路径。`,
-        count: pendingRemovals
+        code: 'DELETE_QUARANTINE_JOURNALS_PRESENT',
+        message: '目标或原存储卷隔离区存在未清理的删除恢复日志，请先完成恢复再重绑。'
       });
     }
-  }
-
-  if (newRootStat && (hasDeleteQuarantineEntries(newRootPath) || hasDeleteQuarantineEntries(oldRootPath))) {
-    blockers.push({
-      code: 'DELETE_QUARANTINE_JOURNALS_PRESENT',
-      message: '目标或原存储卷隔离区存在未清理的删除恢复日志，请先完成恢复再重绑。'
-    });
-  }
-
-  if (tableExists(database, 'local_ingest_jobs')) {
-    const hasVolCol = tableHasColumn(database, 'local_ingest_jobs', 'target_volume_id');
-    const activeJobs = Number(
-      (
-        (hasVolCol
-          ? database
-              .prepare(
-                `SELECT COUNT(*) AS cnt FROM local_ingest_jobs
-                 WHERE status IN ('running', 'reconciling')
-                   AND COALESCE(target_volume_id, ?) = ?`
-              )
-              .get(PRIMARY_VOLUME_ID, volume.id)
-          : volume.id === PRIMARY_VOLUME_ID
-            ? database
-                .prepare("SELECT COUNT(*) AS cnt FROM local_ingest_jobs WHERE status IN ('running', 'reconciling')")
-                .get()
-            : { cnt: 0 }) as { cnt: number } | undefined
-      )?.cnt ?? 0
-    );
-    if (activeJobs > 0) {
+    if (newQ.state === 'read_error' || oldQ.state === 'read_error') {
+      const errCode = newQ.state === 'read_error' ? newQ.code : (oldQ.state === 'read_error' ? oldQ.code : null);
       blockers.push({
-        code: 'ACTIVE_LOCAL_INGEST_JOBS',
-        message: `该存储卷有 ${activeJobs} 项运行中的入库任务，请等待其结束后再重绑。`,
-        count: activeJobs
-      });
-    }
-  }
-
-  if (tableExists(database, 'local_admission_web_batches')) {
-    const hasVolCol = tableHasColumn(database, 'local_admission_web_batches', 'target_volume_id');
-    const runningBatches = Number(
-      (
-        (hasVolCol
-          ? database
-              .prepare(
-                `SELECT COUNT(*) AS cnt FROM local_admission_web_batches
-                 WHERE state = 'running' AND COALESCE(target_volume_id, ?) = ?`
-              )
-              .get(PRIMARY_VOLUME_ID, volume.id)
-          : volume.id === PRIMARY_VOLUME_ID
-            ? database
-                .prepare("SELECT COUNT(*) AS cnt FROM local_admission_web_batches WHERE state = 'running'")
-                .get()
-            : { cnt: 0 }) as { cnt: number } | undefined
-      )?.cnt ?? 0
-    );
-    if (runningBatches > 0) {
-      blockers.push({
-        code: 'ACTIVE_ADMISSION_RUNNING',
-        message: `该存储卷有 ${runningBatches} 个执行中的本地入库批次，请等待执行完成后再重绑。`,
-        count: runningBatches
-      });
-    }
-  }
-
-  if (tableExists(database, 'local_review_web_sessions')) {
-    const activeReviews = Number(
-      (
-        database
-          .prepare("SELECT COUNT(*) AS cnt FROM local_review_web_sessions WHERE status IN ('running', 'submitted')")
-          .get() as { cnt: number } | undefined
-      )?.cnt ?? 0
-    );
-    if (activeReviews > 0) {
-      blockers.push({
-        code: 'ACTIVE_REVIEW_SESSIONS',
-        message: `存在 ${activeReviews} 个执行中的本地审核会话，请等待完成后再重绑。`,
-        count: activeReviews
+        code: 'DELETE_QUARANTINE_UNREADABLE',
+        message: `目标或原存储卷删除隔离区无法读取${errCode ? `（${errCode}）` : ''}，无法确认不存在未恢复删除日志，拒绝重绑。`
       });
     }
   }
@@ -850,27 +1109,7 @@ function preflightSingleVolumeInternal(
 
     if (indexedImages > 0) {
       const limit = Math.max(1, Math.min(input.maxFileChecks ?? DEFAULT_MAX_REBIND_FILE_CHECKS, 10_000));
-      const stride = Math.max(1, Math.floor(indexedImages / limit));
-      const sampledRows = database
-        .prepare(
-          `WITH ranked AS (
-             SELECT i.id, i.relative_path, i.file_size, i.mtime_ms, i.extension,
-                    ROW_NUMBER() OVER (ORDER BY i.folder_id ASC, i.id ASC) AS rn
-             FROM images i
-             JOIN folders f ON f.id = i.folder_id
-             WHERE f.volume_id = ? AND i.is_deleted = 0 AND i.is_trashed = 0
-           )
-           SELECT relative_path, file_size, mtime_ms, extension
-           FROM ranked
-           WHERE ((rn - 1) % ?) = 0
-           LIMIT ?`
-        )
-        .all(volume.id, stride, limit) as Array<{
-        relative_path: string;
-        file_size: number;
-        mtime_ms: number;
-        extension: string;
-      }>;
+      const sampledRows = sampleActiveImagesForVolume(database, volume.id, indexedImages, limit);
 
       for (const sample of sampledRows) {
         checkedImageCount += 1;
@@ -941,34 +1180,56 @@ function preflightSingleVolumeInternal(
   const planDigest = createHash('sha256').update(JSON.stringify(digestPayload)).digest('hex');
 
   return {
-    canCommit: blockers.length === 0,
-    volumeId: volume.id,
-    volumeUuid: volume.volume_uuid,
-    volumeSlug: volume.slug,
-    volumeDisplayName: volume.display_name,
-    isPrimary: volume.is_primary === 1,
-    oldRootPath,
-    newRootPath,
-    proofLevel,
-    planDigest,
-    blockers,
-    warnings,
-    summary: {
-      indexedFolders,
-      indexedImages,
-      checkedImageCount,
-      matchedImageCount,
-      mtimeDriftCount,
-      sizeMismatchCount,
-      missingFileCount,
-      anchorFolderTotal,
-      anchorFolderMatched,
-      affectedLocalCreatorFolders,
-      affectedLocalWorks,
-      affectedWorkRemovalPaths,
-      envGalleryRootDiffers
+    result: {
+      canCommit: blockers.length === 0,
+      volumeId: volume.id,
+      volumeUuid: volume.volume_uuid,
+      volumeSlug: volume.slug,
+      volumeDisplayName: volume.display_name,
+      isPrimary: volume.is_primary === 1,
+      oldRootPath,
+      newRootPath,
+      proofLevel,
+      planDigest,
+      blockers,
+      warnings,
+      summary: {
+        indexedFolders,
+        indexedImages,
+        checkedImageCount,
+        matchedImageCount,
+        mtimeDriftCount,
+        sizeMismatchCount,
+        missingFileCount,
+        anchorFolderTotal,
+        anchorFolderMatched,
+        affectedLocalCreatorFolders,
+        affectedLocalWorks,
+        affectedWorkRemovalPaths,
+        envGalleryRootDiffers
+      }
+    },
+    captured: {
+      rootDev: newRootStat ? String(newRootStat.dev) : null,
+      rootIno: newRootStat ? String(newRootStat.ino) : null,
+      volumeUpdatedAt: volume.updated_at,
+      volumeRootPath: volume.root_path,
+      volumeCanonicalRootKey: volume.canonical_root_key,
+      volumeIsEnabled: volume.is_enabled
     }
   };
+}
+
+function preflightSingleVolumeInternal(
+  database: DatabaseSync,
+  input: {
+    volumeId: number;
+    newRootPath: string;
+    maxFileChecks?: number;
+    topologyOverrides?: ReadonlyMap<number, Partial<StorageTopologyVolumeInput>>;
+  }
+): VolumeRebindPreflightResult {
+  return preflightSingleVolumeWithMeta(database, input).result;
 }
 
 function applySingleVolumeRebindInsideTransaction(
@@ -1231,29 +1492,29 @@ export async function commitVolumeRebind(
   }
 
   const result = await maintenanceOperationLock.runExclusive(async () => {
+    // C6-08: Perform full read-only preflight (including indexed media sampling + disk lstat I/O)
+    // OUTSIDE SQLite BEGIN IMMEDIATE so slow/spinning USB I/O never stalls the SQLite write lock.
+    const { result: preview, captured } = preflightSingleVolumeWithMeta(database, {
+      volumeId: input.volumeId,
+      newRootPath: input.newRootPath,
+      maxFileChecks: input.maxFileChecks
+    });
+    if (!preview.canCommit || preview.blockers.length > 0) {
+      throw new VolumeRebindError(
+        'REBIND_BLOCKED',
+        `存储卷重绑被安全预检拦截：${preview.blockers.map((b) => b.message).join('；')}`,
+        { blockers: preview.blockers }
+      );
+    }
+    if (preview.planDigest !== expectedDigest) {
+      throw new VolumeRebindError(
+        'PLAN_DIGEST_MISMATCH',
+        '存储卷状态或目录指纹在预检后发生变化，请重新执行预检后再确认重绑。'
+      );
+    }
+
     const applied = runImmediateTransaction(database, () => {
-      const volume = volumeRegistryService.getRecordById(database, input.volumeId);
-      if (!volume) {
-        throw new VolumeRebindError('VOLUME_NOT_FOUND', `存储卷 #${input.volumeId} 不存在。`);
-      }
-      const preview = preflightSingleVolumeInternal(database, {
-        volumeId: input.volumeId,
-        newRootPath: input.newRootPath,
-        maxFileChecks: input.maxFileChecks
-      });
-      if (!preview.canCommit || preview.blockers.length > 0) {
-        throw new VolumeRebindError(
-          'REBIND_BLOCKED',
-          `存储卷重绑被安全预检拦截：${preview.blockers.map((b) => b.message).join('；')}`,
-          { blockers: preview.blockers }
-        );
-      }
-      if (preview.planDigest !== expectedDigest) {
-        throw new VolumeRebindError(
-          'PLAN_DIGEST_MISMATCH',
-          '存储卷状态或目录指纹在预检后发生变化，请重新执行预检后再确认重绑。'
-        );
-      }
+      const volume = verifySingleRebindToctouInsideTransaction(database, preview, captured);
       return applySingleVolumeRebindInsideTransaction(database, volume, preview, {
         updateLastAppliedEnvRoot: input.updateLastAppliedEnvRoot
       });
@@ -1288,12 +1549,16 @@ export async function commitVolumeRebind(
   return result;
 }
 
-export function preflightBatchVolumeRebind(
+function preflightBatchVolumeRebindWithMeta(
   mappings: readonly BatchVolumeRebindMapping[],
   database: DatabaseSync = databaseManager.connection
-): BatchVolumeRebindPreflightResult {
+): {
+  result: BatchVolumeRebindPreflightResult;
+  capturedByVolumeId: Map<number, RebindToctouCapture>;
+} {
   const blockers: VolumeRebindBlocker[] = [];
   const warnings: string[] = [];
+  const capturedByVolumeId = new Map<number, RebindToctouCapture>();
 
   if (!Array.isArray(mappings) || mappings.length === 0) {
     blockers.push({
@@ -1334,12 +1599,13 @@ export function preflightBatchVolumeRebind(
   const items: VolumeRebindPreflightResult[] = [];
   for (const mapping of mappings) {
     try {
-      const item = preflightSingleVolumeInternal(database, {
+      const { result: item, captured } = preflightSingleVolumeWithMeta(database, {
         volumeId: mapping.volumeId,
         newRootPath: mapping.newRootPath,
         topologyOverrides: overrides
       });
       items.push(item);
+      capturedByVolumeId.set(item.volumeId, captured);
       for (const w of item.warnings) {
         warnings.push(`[${item.volumeDisplayName}] ${w}`);
       }
@@ -1366,12 +1632,22 @@ export function preflightBatchVolumeRebind(
     .digest('hex');
 
   return {
-    canCommit: blockers.length === 0 && allItemsCanCommit,
-    batchPlanDigest,
-    blockers,
-    warnings,
-    items
+    result: {
+      canCommit: blockers.length === 0 && allItemsCanCommit,
+      batchPlanDigest,
+      blockers,
+      warnings,
+      items
+    },
+    capturedByVolumeId
   };
+}
+
+export function preflightBatchVolumeRebind(
+  mappings: readonly BatchVolumeRebindMapping[],
+  database: DatabaseSync = databaseManager.connection
+): BatchVolumeRebindPreflightResult {
+  return preflightBatchVolumeRebindWithMeta(mappings, database).result;
 }
 
 export async function commitBatchVolumeRebind(
@@ -1388,34 +1664,36 @@ export async function commitBatchVolumeRebind(
   }
 
   const committed = await maintenanceOperationLock.runExclusive(async () => {
-    const appliedItems = runImmediateTransaction(database, () => {
-      const preview = preflightBatchVolumeRebind(input.mappings, database);
-      if (!preview.canCommit) {
-        const allBlockers = [
-          ...preview.blockers,
-          ...preview.items.flatMap((item) => item.blockers)
-        ];
-        throw new VolumeRebindError(
-          'REBIND_BLOCKED',
-          `批量存储卷重绑被安全预检拦截：${allBlockers.map((b) => b.message).join('；')}`,
-          { blockers: allBlockers }
-        );
-      }
-      if (preview.batchPlanDigest !== expectedDigest) {
-        throw new VolumeRebindError(
-          'PLAN_DIGEST_MISMATCH',
-          '批量重绑预检后卷状态发生变化，请重新预检后再确认提交。'
-        );
-      }
+    // C6-08: Perform batch read-only preflight OUTSIDE SQLite BEGIN IMMEDIATE.
+    const { result: preview, capturedByVolumeId } = preflightBatchVolumeRebindWithMeta(input.mappings, database);
+    if (!preview.canCommit) {
+      const allBlockers = [
+        ...preview.blockers,
+        ...preview.items.flatMap((item) => item.blockers)
+      ];
+      throw new VolumeRebindError(
+        'REBIND_BLOCKED',
+        `批量存储卷重绑被安全预检拦截：${allBlockers.map((b) => b.message).join('；')}`,
+        { blockers: allBlockers }
+      );
+    }
+    if (preview.batchPlanDigest !== expectedDigest) {
+      throw new VolumeRebindError(
+        'PLAN_DIGEST_MISMATCH',
+        '批量重绑预检后卷状态发生变化，请重新预检后再确认提交。'
+      );
+    }
 
-      // Phase 1: Assign temporary unique canonical_root_key values to avoid intermediate UNIQUE collisions
-      // during atomic drive-letter swaps (e.g. G:\LibraryA <-> Z:\LibraryB).
+    const appliedItems = runImmediateTransaction(database, () => {
+      // Phase 1: Verify O(1) TOCTOU for every volume and assign temporary unique canonical_root_key
+      // values to avoid intermediate UNIQUE collisions during atomic swaps (G:\ <-> Z:\).
       const volumeRecords = new Map<number, StorageVolumeRecord>();
       for (const item of preview.items) {
-        const vol = volumeRegistryService.getRecordById(database, item.volumeId);
-        if (!vol) {
-          throw new VolumeRebindError('VOLUME_NOT_FOUND', `存储卷 #${item.volumeId} 不存在。`);
+        const captured = capturedByVolumeId.get(item.volumeId);
+        if (!captured) {
+          throw new VolumeRebindError('PLAN_DIGEST_MISMATCH', '批量重绑缺少卷指纹快照，请重新预检。');
         }
+        const vol = verifySingleRebindToctouInsideTransaction(database, item, captured);
         volumeRecords.set(item.volumeId, vol);
         database
           .prepare('UPDATE storage_volumes SET canonical_root_key = ? WHERE id = ?')

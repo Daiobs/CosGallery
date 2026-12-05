@@ -227,6 +227,14 @@ export interface CreatorVolumeRebindPreflightResponse {
   };
 }
 
+export interface CreatorRebindVerificationScanResult {
+  triggered: boolean;
+  status: 'completed' | 'completed_with_errors' | 'blocked' | 'failed' | 'skipped';
+  scanRunId: number | null;
+  discoveryTrusted: boolean | null;
+  message: string | null;
+}
+
 export interface CreatorVolumeRebindCommitResponse {
   ok: true;
   eventId: number;
@@ -246,6 +254,7 @@ export interface CreatorVolumeRebindCommitResponse {
     localFulfillments: number;
     mediaFulfillmentAdjustments: number;
   };
+  verificationScan?: CreatorRebindVerificationScanResult;
   warnings: string[];
 }
 

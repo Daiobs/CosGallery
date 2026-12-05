@@ -26,7 +26,8 @@ import {
 } from '../db/storage-volume-bootstrap.js';
 import { storageService } from './storage-service.js';
 import { volumeRegistryService } from './volume-registry-service.js';
-import { VolumeAvailabilityError } from './volume-resolver.js';
+import { assertVolumeWritableForCommitSync, VolumeAvailabilityError } from './volume-resolver.js';
+import { maintenanceOperationLock } from './maintenance-operation-lock.js';
 import { SECONDARY_VOLUME_WEB_INGEST_DISABLED_HINT } from './volume-management-service.js';
 import { shutdownCoordinator } from './shutdown-coordinator.js';
 import {
@@ -3544,7 +3545,12 @@ export class LocalIngestService {
         : plannedCanonical === expectedCanonical;
       if (!sameTarget) throw new LocalIngestFailure('TARGET_PLAN_SOURCE_MISMATCH', 'The staged target no longer matches the persisted Job plan', true);
       if (await pathExists(summary.plannedTargetPath)) throw new LocalIngestFailure('TARGET_EXISTS', 'The planned target directory already exists', true);
-      await fs.mkdir(commitPlan.creatorDirectory, { recursive: true });
+      await maintenanceOperationLock.runExclusive(async () => {
+        assertVolumeWritableForCommitSync(this.database, commitPlan.volumeId, {
+          expectedLiveRoot: commitPlan.volumeRootPath
+        });
+        await fs.mkdir(commitPlan.creatorDirectory, { recursive: true });
+      });
       this.updateJob(id, { phase: 'committing' });
       await this.verifyAutomaticOriginals(summary.readyPath, summary);
       if (reviewed) {
@@ -3556,9 +3562,14 @@ export class LocalIngestService {
         summary.reviewCommit = { hash: reviewed.hash, dev: stat.dev.toString(), ino: stat.ino.toString() };
         this.updateJob(id, { summaryJson: JSON.stringify(summary) });
       }
-      this.assertJobNotRemoved(this.getJobRow(id));
-      assertPathNotRemoved(this.database, summary.plannedTargetPath);
-      await this.timed(id, 'final_commit', () => fs.rename(summary.readyPath, summary.plannedTargetPath));
+      await maintenanceOperationLock.runExclusive(async () => {
+        this.assertJobNotRemoved(this.getJobRow(id));
+        assertPathNotRemoved(this.database, summary.plannedTargetPath);
+        assertVolumeWritableForCommitSync(this.database, commitPlan.volumeId, {
+          expectedLiveRoot: commitPlan.volumeRootPath
+        });
+        await this.timed(id, 'final_commit', () => fs.rename(summary.readyPath, summary.plannedTargetPath));
+      });
       this.updateJob(id, { status: 'reconciling', phase: 'rescanning', targetPath: summary.plannedTargetPath });
       return await this.reconcile(id, true);
     } catch (error) {
@@ -3566,6 +3577,16 @@ export class LocalIngestService {
       try { secret = this.settingsService.getArchivePassword(); } catch { /* Configuration errors contain no secret. */ }
       const failure = error instanceof StagingMoveFailure
         ? new LocalIngestFailure(error.code, error.message, true)
+        : error instanceof VolumeAvailabilityError
+        ? new LocalIngestFailure(
+            error.code === 'VOLUME_DISABLED'
+              ? 'INGEST_TARGET_VOLUME_DISABLED'
+              : error.code === 'VOLUME_READ_ONLY'
+                ? 'INGEST_TARGET_VOLUME_READONLY'
+                : 'INGEST_TARGET_VOLUME_OFFLINE',
+            error.message,
+            true
+          )
         : error instanceof LocalIngestFailure
         ? error
         : new LocalIngestFailure('LOCAL_INGEST_FAILED', error instanceof Error ? error.message : 'Local ingest failed');

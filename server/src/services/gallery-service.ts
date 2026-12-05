@@ -88,7 +88,7 @@ import { geodataService, placeResolutionService } from './place-service.js';
 import { permanentDeletionService } from './permanent-deletion-service.js';
 import { volumeRegistryService } from './volume-registry-service.js';
 import { buildVolumeAvailabilityError, VolumeAvailabilityError, volumeResolver } from './volume-resolver.js';
-import { detectCrossVolumeCreatorConflicts } from './cross-volume-conflict-service.js';
+import { getCachedCrossVolumeStatusCounts } from './cross-volume-conflict-service.js';
 
 type FeedMode = 'recent' | 'rediscover' | 'random';
 type ReelsFeedMode = 'recommended' | 'recent' | 'random';
@@ -2908,13 +2908,16 @@ export const galleryService = {
     let crossVolumeConflictsCount = 0;
     if (volumeSnapshot?.hydrated && volumeSnapshot.volumes.length > 1) {
       try {
-        const conflicts = detectCrossVolumeCreatorConflicts({
+        // C6-07: Use non-blocking single-flight TTL cache (fs.promises.readdir) so /api/status
+        // NEVER runs synchronous fs.readdirSync on the Node.js event loop.
+        const counts = getCachedCrossVolumeStatusCounts({
           database: databaseManager.connection,
+          dbGeneration: databaseManager.generation,
           volumes: volumeSnapshot.volumes,
           excludedFolderRules: appConfig.galleryExcludedFolders
         });
-        pendingRebindCandidatesCount = conflicts.rebindCandidates.length;
-        crossVolumeConflictsCount = conflicts.duplicateConflicts.length;
+        pendingRebindCandidatesCount = counts.pendingRebindCandidatesCount;
+        crossVolumeConflictsCount = counts.crossVolumeConflictsCount;
       } catch {
         // Keep status lightweight and non-throwing
       }

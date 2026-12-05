@@ -252,8 +252,20 @@ export class LocalIngestSettingsService {
     // Only query the default database when using the default repository so isolated unit tests
     // with in-memory fake repositories never touch the process's real SQLite database.
     if (this.repository !== appSettingsRepository) return null;
+    let db: typeof databaseManager.connection;
     try {
-      const db = databaseManager.connection;
+      db = databaseManager.connection;
+    } catch {
+      throw new StorageTopologyError([
+        {
+          code: 'STORAGE_TOPOLOGY_UNVERIFIABLE',
+          severity: 'error',
+          roles: ['galleryRoot'],
+          sanitizedMessage: '无法连接数据库以读取已注册存储卷列表，已拒绝保存入库目录配置。'
+        }
+      ]);
+    }
+    try {
       if (!tableExists(db, 'storage_volumes')) return null;
       const rows = db
         .prepare('SELECT id, slug, display_name, root_path, is_enabled, waiting_root_path, processing_root_path FROM storage_volumes ORDER BY id ASC')
@@ -270,7 +282,16 @@ export class LocalIngestSettingsService {
         processingRootPath: row.processing_root_path
       }));
     } catch {
-      return null;
+      // C6-10 fail-closed: when real DB repository is active and storage_volumes inspection fails,
+      // NEVER silently fall back to single-volume topology validation (which could allow overlap with Vol 2+).
+      throw new StorageTopologyError([
+        {
+          code: 'STORAGE_TOPOLOGY_UNVERIFIABLE',
+          severity: 'error',
+          roles: ['galleryRoot'],
+          sanitizedMessage: '无法读取已注册存储卷配置以验证多卷拓扑边界，已阻止保存入库目录配置。'
+        }
+      ]);
     }
   }
 

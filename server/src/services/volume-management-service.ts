@@ -25,6 +25,7 @@ import {
   areGalleryRootsEquivalent,
   buildLibraryIdentityRecord,
   libraryIdentityService,
+  LibraryIdentityWriteError,
   readLibraryIdentityFile,
   writeLibraryIdentityFile,
   type WriteLibraryIdentityFileResult
@@ -55,6 +56,7 @@ export type VolumeManagementErrorCode =
   | 'PRIMARY_VOLUME_CANNOT_BE_REMOVED'
   | 'INVALID_DEFAULT_INGEST_TARGET'
   | 'VOLUME_NOT_EMPTY'
+  | 'IDENTITY_FILE_WRITE_FAILED'
   | 'DATABASE_NOT_PERSISTENT_WRITABLE';
 
 export class VolumeManagementError extends Error {
@@ -669,10 +671,32 @@ export class VolumeManagementService {
       );
     }
 
-    const createdId = await maintenanceOperationLock.runExclusive(async () => {
+    if (input.writeIdentityFile === true) {
+      try {
+        fs.accessSync(rootPath, fs.constants.W_OK);
+      } catch (error) {
+        const rawCode = (error as NodeJS.ErrnoException | null | undefined)?.code;
+        const safeCode =
+          typeof rawCode === 'string' && /^[A-Z0-9_]+$/i.test(rawCode)
+            ? rawCode.toUpperCase()
+            : null;
+        throw new VolumeManagementError(
+          'IDENTITY_FILE_WRITE_FAILED',
+          `目标存储卷目录不可写${safeCode ? `（${safeCode}）` : ''}，无法写入 v2 身份锚点文件，已取消注册存储卷。`
+        );
+      }
+    }
+
+    const { createdId, identityFile } = await maintenanceOperationLock.runExclusive(async () => {
+      let previousDefaultVolumeId: number | null = null;
       database.exec('BEGIN IMMEDIATE');
+      let newVolumeId: number;
       try {
         if (isDefaultIngestTarget) {
+          const prevDefault = database
+            .prepare('SELECT id FROM storage_volumes WHERE is_default_ingest_target = 1 LIMIT 1')
+            .get() as { id: number } | undefined;
+          previousDefaultVolumeId = prevDefault?.id ?? null;
           database
             .prepare('UPDATE storage_volumes SET is_default_ingest_target = 0, updated_at = CURRENT_TIMESTAMP WHERE is_default_ingest_target = 1')
             .run();
@@ -716,9 +740,8 @@ export class VolumeManagementService {
             now,
             now
           );
-        const newVolumeId = Number(insertResult.lastInsertRowid);
+        newVolumeId = Number(insertResult.lastInsertRowid);
         database.exec('COMMIT');
-        return newVolumeId;
       } catch (error) {
         try {
           database.exec('ROLLBACK');
@@ -727,25 +750,63 @@ export class VolumeManagementService {
         }
         throw error;
       }
+
+      // C6-06: Write identity anchor while still holding maintenanceOperationLock; if writing fails
+      // (EACCES/EIO/unplug), atomically compensate by deleting the uncommitted new volume row and
+      // restoring previous default target so retries never fail with VOLUME_ROOT_CONFLICT.
+      let sanitizedIdentity: AdminIdentityFileSummary | undefined;
+      if (input.writeIdentityFile === true) {
+        try {
+          ensurePrimaryLibraryIdentityExists(database);
+          const writtenIdentity = writeLibraryIdentityFile({
+            database,
+            volumeId: newVolumeId,
+            confirmWrite: true,
+            version: 2
+          });
+          const { filePath: _omittedHostFilePath, ...rest } = writtenIdentity;
+          sanitizedIdentity = rest;
+        } catch (writeError) {
+          try {
+            database.exec('BEGIN IMMEDIATE');
+            database.prepare('DELETE FROM storage_volumes WHERE id = ?').run(newVolumeId);
+            if (previousDefaultVolumeId !== null) {
+              database
+                .prepare('UPDATE storage_volumes SET is_default_ingest_target = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+                .run(previousDefaultVolumeId);
+            }
+            database.exec('COMMIT');
+          } catch {
+            try {
+              database.exec('ROLLBACK');
+            } catch {
+              // Ignore secondary rollback error
+            }
+          }
+          libraryIdentityService.resetSessionBaseline(database);
+          volumeRegistryService.invalidateCache(database);
+          storageService.refreshAvailability();
+          if (writeError instanceof VolumeManagementError || writeError instanceof LibraryIdentityWriteError) {
+            throw writeError;
+          }
+          const rawCode = (writeError as NodeJS.ErrnoException | null | undefined)?.code;
+          const safeCode =
+            typeof rawCode === 'string' && /^[A-Z0-9_]+$/i.test(rawCode)
+              ? rawCode.toUpperCase()
+              : null;
+          throw new VolumeManagementError(
+            'IDENTITY_FILE_WRITE_FAILED',
+            `写入存储卷身份锚点文件失败${safeCode ? `（${safeCode}）` : ''}，已自动回滚该存储卷注册，修复权限后可重试。`
+          );
+        }
+      }
+
+      libraryIdentityService.resetSessionBaseline(database);
+      volumeRegistryService.invalidateCache(database);
+      storageService.refreshAvailability();
+      invalidateGalleryStatisticsCache();
+      return { createdId: newVolumeId, identityFile: sanitizedIdentity };
     });
-
-    let identityFile: AdminIdentityFileSummary | undefined;
-    if (input.writeIdentityFile === true) {
-      ensurePrimaryLibraryIdentityExists(database);
-      const writtenIdentity = writeLibraryIdentityFile({
-        database,
-        volumeId: createdId,
-        confirmWrite: true,
-        version: 2
-      });
-      const { filePath: _omittedHostFilePath, ...sanitizedIdentity } = writtenIdentity;
-      identityFile = sanitizedIdentity;
-    }
-
-    libraryIdentityService.resetSessionBaseline(database);
-    volumeRegistryService.invalidateCache(database);
-    storageService.refreshAvailability();
-    invalidateGalleryStatisticsCache();
 
     try {
       const { watcherService } = await import('./watcher-service.js');
@@ -831,13 +892,20 @@ export class VolumeManagementService {
           ? null
           : assertAbsoluteNonDiskRootPath(patch.processingRootPath, '分卷处理暂存目录');
 
-    const effectiveRoot = resolveEffectiveRoot(existing);
-    const rootStat = checkDirectDirectoryIfPresent(effectiveRoot, '图库存储卷路径', false);
-    if (nextWaitingRoot !== null && nextWaitingRoot !== existing.waiting_root_path) {
-      checkSamePhysicalDevice(rootStat, nextWaitingRoot, '分卷等待入库目录');
-    }
-    if (nextProcessingRoot !== null && nextProcessingRoot !== existing.processing_root_path) {
-      checkSamePhysicalDevice(rootStat, nextProcessingRoot, '分卷处理暂存目录');
+    // C6-11: Only probe effectiveRoot on disk when staging paths are being newly set/changed so
+    // an emergency disable (isEnabled=false), read-only switch, rename, or staging clear NEVER
+    // fails when the faulty disk raises EACCES/EIO.
+    const waitingRootChanged = nextWaitingRoot !== null && nextWaitingRoot !== existing.waiting_root_path;
+    const processingRootChanged = nextProcessingRoot !== null && nextProcessingRoot !== existing.processing_root_path;
+    if (waitingRootChanged || processingRootChanged) {
+      const effectiveRoot = resolveEffectiveRoot(existing);
+      const rootStat = checkDirectDirectoryIfPresent(effectiveRoot, '图库存储卷路径', false);
+      if (waitingRootChanged) {
+        checkSamePhysicalDevice(rootStat, nextWaitingRoot!, '分卷等待入库目录');
+      }
+      if (processingRootChanged) {
+        checkSamePhysicalDevice(rootStat, nextProcessingRoot!, '分卷处理暂存目录');
+      }
     }
 
     const overrides = new Map([
@@ -922,11 +990,12 @@ export class VolumeManagementService {
         }
         throw error;
       }
+      // C6-03: Invalidate registry cache INSIDE maintenanceOperationLock right after COMMIT so
+      // any queued writer waking up on this lock immediately observes the updated enabled/accessMode.
+      volumeRegistryService.invalidateCache(database, volumeId);
+      storageService.refreshAvailability();
+      invalidateGalleryStatisticsCache();
     });
-
-    volumeRegistryService.invalidateCache(database, volumeId);
-    storageService.refreshAvailability();
-    invalidateGalleryStatisticsCache();
 
     try {
       const { watcherService } = await import('./watcher-service.js');

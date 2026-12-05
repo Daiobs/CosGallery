@@ -899,17 +899,45 @@ describe.sequential('Wave 6 PR #6C: multi-volume management, drive-letter rebind
         )
         .run(srcWorkId9, env.dirs.INBOX_PRIMARY, nowIso9, nowIso9).lastInsertRowid
     );
+    env.db
+      .prepare(
+        `INSERT INTO archive_catalog_deliveries
+           (collection_id, provider, delivery_key, delivery_type, status, source_folder_name, destination_path, first_seen_at, last_seen_at)
+         VALUES (?, 'baidu', 'mv09-del-1', 'owned-folder', 'saved', 'ReadOnlyVolCreator', '/cos/ReadOnlyVolCreator', ?, ?)`
+      )
+      .run(srcColId9, nowIso9, nowIso9);
 
-    // Switch Vol 2 to read_only_archive -> claim() must skip/not claim this task!
-    await requestTestApp(env.app, 'PATCH', `/api/admin/storage/volumes/${vol2Id}`, adminHeaders, {
+    // Positive control FIRST (C6-05): while Vol 2 is online + read_write, claim() MUST succeed!
+    const downloadTaskService = new env.ArchiveDownloadTaskService(env.db);
+    const positiveClaimed = downloadTaskService.claim({
+      workerId: 'test-worker-positive',
+      seedTaskId: dlTaskId,
+      limit: 5
+    });
+    expect(positiveClaimed.map((task) => task.id)).toEqual([dlTaskId]);
+    // Reset back to pending before testing non-writable gate
+    env.db
+      .prepare("UPDATE archive_catalog_download_tasks SET status = 'pending', claimed_by = NULL, claimed_at = NULL WHERE id = ?")
+      .run(dlTaskId);
+
+    // Switch Vol 2 to read_only_archive -> both auto-claim and seedTaskId claim MUST block!
+    const { volumeManagementService } = await import('../src/services/volume-management-service.js');
+    const updatedVol2 = await volumeManagementService.updateVolume(vol2Id, {
       accessMode: 'read_only_archive'
     });
-    const downloadTaskService = new env.ArchiveDownloadTaskService(env.db);
+    expect(updatedVol2.accessMode).toBe('read_only_archive');
+    expect(updatedVol2.isWritable).toBe(false);
     const claimedWhileReadOnly = downloadTaskService.claim({
       workerId: 'test-worker',
-      taskIds: [dlTaskId],
       limit: 5
     });
     expect(claimedWhileReadOnly).toHaveLength(0);
+    expect(() =>
+      downloadTaskService.claim({
+        workerId: 'test-worker',
+        seedTaskId: dlTaskId,
+        limit: 5
+      })
+    ).toThrow(/不能领取下载任务/);
   });
 });

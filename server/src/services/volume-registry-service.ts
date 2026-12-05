@@ -27,6 +27,7 @@ import {
   type LibraryIdentityState
 } from './library-identity-service.js';
 import { verifyBackupTargetMedium } from './backup-target-identity.js';
+import { invalidateCrossVolumeStatusCache } from './cross-volume-conflict-service.js';
 import {
   validateStorageTopologyV2,
   type StorageTopologyIssue,
@@ -460,6 +461,7 @@ class VolumeRegistryService {
    */
   invalidateCache(database?: DatabaseSync, volumeId?: number): void {
     this.lastSnapshot = null;
+    invalidateCrossVolumeStatusCache();
     if (!database) {
       return;
     }

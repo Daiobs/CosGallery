@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
 import { appConfig } from '../config/env.js';
@@ -230,6 +231,88 @@ export function assertVolumeWritable(info: VolumeRuntimeInfo): void {
       volumeName: info.volume.display_name,
       volumeStatus: info.state
     });
+  }
+}
+
+/**
+ * Synchronous zero-await pre-commit volume writability barrier (C6-03).
+ * Must be invoked inside `maintenanceOperationLock.runExclusive()` immediately before
+ * filesystem writes (`fs.mkdir` / `fs.rename`) so admin `isEnabled=false` or `read_only_archive`
+ * transitions strictly drain in-flight commits and block any paused writer before touching disk.
+ */
+export function assertVolumeWritableForCommitSync(
+  database: DatabaseSync,
+  volumeId: number,
+  options: { expectedLiveRoot?: string } = {}
+): void {
+  if (!tableExists(database, 'storage_volumes')) {
+    return;
+  }
+  const row = database
+    .prepare('SELECT * FROM storage_volumes WHERE id = ? LIMIT 1')
+    .get(volumeId) as StorageVolumeRecord | undefined;
+  if (!row) {
+    throw new VolumeAvailabilityError({
+      status: 404,
+      code: 'VOLUME_NOT_FOUND',
+      message: `存储卷 #${volumeId} 不存在。`,
+      volumeId,
+      volumeName: `#${volumeId}`,
+      volumeStatus: 'offline_preserved'
+    });
+  }
+  if (row.is_enabled === 0) {
+    throw new VolumeAvailabilityError({
+      status: 409,
+      code: 'VOLUME_DISABLED',
+      message: `存储卷“${row.display_name}”已停用（暂停同步与写入），不允许执行写入操作。`,
+      volumeId: row.id,
+      volumeName: row.display_name,
+      volumeStatus: 'disabled'
+    });
+  }
+  if (row.is_writable === 0 || row.access_mode !== 'read_write') {
+    throw new VolumeAvailabilityError({
+      status: 409,
+      code: 'VOLUME_READ_ONLY',
+      message: `存储卷“${row.display_name}”为只读归档卷，禁止写入操作。`,
+      volumeId: row.id,
+      volumeName: row.display_name,
+      volumeStatus: 'online_verified'
+    });
+  }
+
+  // Preserve single-volume isolated unit tests that construct admission/ingest against a custom
+  // temporary directory while storage_volumes only holds the single unhydrated/default primary row.
+  if (row.is_primary === 1) {
+    const countRow = database
+      .prepare('SELECT COUNT(*) AS cnt FROM storage_volumes')
+      .get() as { cnt: number } | undefined;
+    if (Number(countRow?.cnt ?? 1) <= 1) {
+      const isPlaceholder = row.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER;
+      const differsFromExpectedRoot =
+        Boolean(options.expectedLiveRoot)
+        && (() => {
+          const left = path.resolve(row.root_path);
+          const right = path.resolve(options.expectedLiveRoot!);
+          return process.platform === 'win32'
+            ? left.toLocaleLowerCase() !== right.toLocaleLowerCase()
+            : left !== right;
+        })();
+      if (isPlaceholder || differsFromExpectedRoot) {
+        return;
+      }
+    }
+  }
+
+  const snapshot = volumeRegistryService.probeSnapshot(database, {
+    fullIdentityPreflight: false,
+    requireVerifiedIdentity: true,
+    readOnlyProbe: true
+  });
+  const info = snapshot.volumes.find((entry) => entry.volume.id === volumeId);
+  if (info) {
+    assertVolumeWritable(info);
   }
 }
 

@@ -76,7 +76,8 @@ export type RelocationBlockerCode =
   | 'ACTIVE_REVIEW_SESSIONS'
   | 'ACTIVE_TRASH_RECORDS_EXIST'
   | 'LOCAL_CREATOR_FOLDER_CONFLICT'
-  | 'TARGET_MEDIA_MISMATCH';
+  | 'TARGET_MEDIA_MISMATCH'
+  | 'MULTI_VOLUME_RELOCATION_UNSUPPORTED';
 
 export interface RelocationBlocker {
   code: RelocationBlockerCode;
@@ -522,6 +523,40 @@ function evaluateRelocationBlockersInternal(
       message: 'Relocation requires a persistent writable SQLite database.',
       guidance: 'Ensure DB_DIR points to a reachable persistent SQLite database before previewing or applying relocation.'
     });
+  }
+
+  // C6-09: Reject legacy single-root relocation whenever multiple storage volumes (or non-primary
+  // volume data) exist so legacy full-table images/catalog rewrites can never corrupt Vol 2+.
+  if (database) {
+    const registeredVolumeCount = tableExists(database, 'storage_volumes')
+      ? countQuery(database, 'SELECT COUNT(*) AS count FROM storage_volumes')
+      : 0;
+    const secondaryFoldersCount =
+      tableExists(database, 'folders')
+      && (database.prepare("PRAGMA table_info(folders)").all() as Array<{ name: string }>).some((c) => c.name === 'volume_id')
+        ? countQuery(database, 'SELECT COUNT(*) AS count FROM folders WHERE volume_id <> ?', PRIMARY_VOLUME_ID)
+        : 0;
+    const secondaryCatalogCount =
+      tableExists(database, 'archive_catalog_local_creator_folders')
+      && (database.prepare("PRAGMA table_info(archive_catalog_local_creator_folders)").all() as Array<{ name: string }>).some((c) => c.name === 'volume_id')
+        ? countQuery(
+            database,
+            'SELECT COUNT(*) AS count FROM archive_catalog_local_creator_folders WHERE volume_id <> ?',
+            PRIMARY_VOLUME_ID
+          )
+        : 0;
+    if (registeredVolumeCount > 1 || secondaryFoldersCount > 0 || secondaryCatalogCount > 0) {
+      blockers.push({
+        code: 'MULTI_VOLUME_RELOCATION_UNSUPPORTED',
+        message: 'Legacy single-root library relocation cannot run on a multi-volume library.',
+        guidance: 'Use volume-scoped or batch rebind (Settings -> Storage Volumes or volume-rebind-core) instead of legacy relocate-library.',
+        details: {
+          registeredVolumeCount,
+          secondaryFoldersCount,
+          secondaryCatalogCount
+        }
+      });
+    }
   }
 
   const oldRootInfo = resolveOldCanonicalRoot(database, options.oldRoot);
