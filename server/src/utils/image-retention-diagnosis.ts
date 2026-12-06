@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { MovableImageSizeLimitError } from './movable-image-metadata.js';
 
 export type ImageRetentionReason = 'pixel_limit' | 'decode_failed';
 
@@ -9,6 +10,11 @@ const operationalFailure = /\b(?:EACCES|EPERM|ENOENT|EIO|EBUSY|ENOMEM|ENOSPC|EMF
 export function imageRetentionReason(error: unknown, filename: string): ImageRetentionReason | null {
   const extension = path.extname(filename).toLowerCase();
   if (!supportedImages.has(extension) || !(error instanceof Error) || error instanceof TypeError || error instanceof RangeError) return null;
+  // Oversized image (>64 MiB movable metadata read cap) is a content-size restriction,
+  // not an operational OS error; allow explicit original retention or quarantine during review.
+  if (error instanceof MovableImageSizeLimitError) {
+    return 'decode_failed';
+  }
   // Node filesystem failures carry code/errno; also inspect wrapped causes so a
   // decoder-looking message cannot turn an operational failure into approval.
   const visited = new Set<unknown>();

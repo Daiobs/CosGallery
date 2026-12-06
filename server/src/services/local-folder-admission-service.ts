@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { assertPathInsideLocalIngestRoot, isSameOrNestedPath } from '../utils/local-ingest-paths.js';
-import { isSupportedVideoFile } from '../utils/image-utils.js';
+import { isSupportedImageFile, isSupportedVideoFile } from '../utils/image-utils.js';
 import { LocalIngestDestinationService } from './local-ingest-destination-service.js';
 import { WorkIdentityService } from './work-identity-service.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
@@ -70,28 +70,43 @@ export function extractAdmissionTitle(name:string,creatorNames:string[]):string 
   return extractWorkDisplayTitle(name,creatorNames);
 }
 
-/** Metadata inventory only; no media decoding, file hashing or URL access. */
-export async function inventoryAdmissionDirectory(root:string):Promise<Entry[]> {
+async function walkAdmissionDirectory(root:string):Promise<Entry[]> {
   await regularDirectory(root);const rows:Entry[]=[];
   async function walk(dir:string){
     for(const ent of (await fs.readdir(dir,{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name,'en'))){
       const absolute=path.join(dir,ent.name);await assertPathInsideLocalIngestRoot(root,absolute);
       const s=await fs.lstat(absolute,{bigint:true});if(s.isSymbolicLink())throw Error('Linked entries are not supported');
       if(!s.isDirectory()&&!s.isFile())throw Error('Non-regular entry is not supported');
-      const ext=path.extname(ent.name).toLowerCase();
-      // Keep the legacy AVI inventory classification for immutable admission plans.
-      const kind=s.isDirectory()?'directory':/\.(jpe?g|png|webp|gif|bmp|avif)$/i.test(ext)?'image':isSupportedVideoFile(ent.name)||ext==='.avi'?'video':'other';
+      // Align new admission previews strictly with ScannerService / image-utils supported media.
+      const kind=s.isDirectory()?'directory':isSupportedImageFile(ent.name)?'image':isSupportedVideoFile(ent.name)?'video':'other';
       rows.push({relativePath:path.relative(root,absolute).split(path.sep).join('/'),kind,size:s.isDirectory()?0:Number(s.size),dev:String(s.dev),ino:String(s.ino),mtimeNs:s.isDirectory()?'0':String(s.mtimeNs)});
       if(s.isDirectory())await walk(absolute);
     }
   }
-  await walk(root);if(!rows.some(r=>r.kind==='image'||r.kind==='video'))throw Error('No supported media found; nothing admitted');return rows;
+  await walk(root);
+  return rows;
 }
 
-/** Compare legacy plans with their original TS classification; do not rewrite their evidence. */
+/** Metadata inventory only; no media decoding, file hashing or URL access. */
+export async function inventoryAdmissionDirectory(root:string):Promise<Entry[]> {
+  const rows=await walkAdmissionDirectory(root);
+  if(!rows.some(r=>r.kind==='image'||r.kind==='video'))throw Error('No supported media found; nothing admitted');
+  return rows;
+}
+
+/** Compare legacy immutable plans with their original TS/BMP/AVI classification; do not rewrite their evidence. */
 export async function inventoryPlannedDirectory(root:string,manifest:Entry[]):Promise<Entry[]> {
   const legacyTs=new Set(manifest.filter(entry=>entry.kind==='other'&&path.extname(entry.relativePath).toLowerCase()==='.ts').map(entry=>entry.relativePath));
-  return (await inventoryAdmissionDirectory(root)).map(entry=>entry.kind==='video'&&legacyTs.has(entry.relativePath)?{...entry,kind:'other' as const}:entry);
+  const legacyBmp=new Set(manifest.filter(entry=>entry.kind==='image'&&path.extname(entry.relativePath).toLowerCase()==='.bmp').map(entry=>entry.relativePath));
+  const legacyAvi=new Set(manifest.filter(entry=>entry.kind==='video'&&path.extname(entry.relativePath).toLowerCase()==='.avi').map(entry=>entry.relativePath));
+  const rows=(await walkAdmissionDirectory(root)).map(entry=>{
+    if(entry.kind==='video'&&legacyTs.has(entry.relativePath))return {...entry,kind:'other' as const};
+    if(entry.kind==='other'&&legacyBmp.has(entry.relativePath))return {...entry,kind:'image' as const};
+    if(entry.kind==='other'&&legacyAvi.has(entry.relativePath))return {...entry,kind:'video' as const};
+    return entry;
+  });
+  if(!rows.some(r=>r.kind==='image'||r.kind==='video'))throw Error('No supported media found; nothing admitted');
+  return rows;
 }
 
 type ItemState={state:string;local_work_id:number|null;work_id:number|null;manifest_json:string;last_error:string|null};
@@ -137,7 +152,9 @@ export class LocalFolderAdmissionService {
     const snapshot = volumeRegistryService.probeSnapshot(this.db, {
       fullIdentityPreflight: false,
       requireVerifiedIdentity: true,
-      readOnlyProbe: true
+      readOnlyProbe: true,
+      includeBackupProbe: false,
+      includeIndexedCounts: false
     });
     if (!snapshot.hydrated) {
       if (cmp(path.resolve(plan.galleryRoot)) !== cmp(path.resolve(this.galleryRoot))) {

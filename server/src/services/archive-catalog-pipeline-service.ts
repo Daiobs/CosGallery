@@ -66,6 +66,7 @@ export type ArchiveCatalogPipelineOptions = {
   expectedWorkRelativePathsByVolumeId?: Record<number, string[]>;
   onlineVolumeIds?: number[];
   verifyGalleryRootIdentity?: boolean;
+  preferIndexedGallery?: boolean;
 };
 
 type ArchiveCatalogCreatorPipelineOptions = {
@@ -433,7 +434,9 @@ export class ArchiveCatalogPipelineService {
         const snapshot = volumeRegistryService.probeSnapshot(this.database, {
           fullIdentityPreflight: true,
           requireVerifiedIdentity: true,
-          readOnlyProbe: true
+          readOnlyProbe: true,
+          includeBackupProbe: false,
+          includeIndexedCounts: false
         });
         const onlineIds = new Set(
           snapshot.volumes
@@ -460,6 +463,7 @@ export class ArchiveCatalogPipelineService {
         const safetyOptions: LocalRootReconciliationSafetyOptions = {
           volumeId: vol.id,
           verifyGalleryRootIdentity,
+          ...(options.preferIndexedGallery ? { preferIndexedGallery: true } : {}),
           ...(expectedTopLevelDirNames !== undefined ? { expectedTopLevelDirNames } : {}),
           ...(expectedWorkRelativePaths !== undefined ? { expectedWorkRelativePaths } : {})
         };
@@ -495,6 +499,7 @@ export class ArchiveCatalogPipelineService {
       const safetyOptions: LocalRootReconciliationSafetyOptions = {
         ...(volumeRow ? { volumeId: volumeRow.id } : {}),
         verifyGalleryRootIdentity,
+        ...(options.preferIndexedGallery ? { preferIndexedGallery: true } : {}),
         ...(options.expectedTopLevelDirNames !== undefined
           ? { expectedTopLevelDirNames: options.expectedTopLevelDirNames }
           : {}),

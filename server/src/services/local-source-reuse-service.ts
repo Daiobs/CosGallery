@@ -3,6 +3,7 @@ import { existsSync, lstatSync } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { tableExists } from '../db/schema-compat.js';
+import { chunkArray, SQLITE_IN_CHUNK_SIZE } from '../db/sql-chunk-utils.js';
 import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER, PRIMARY_VOLUME_ID } from '../db/storage-volume-bootstrap.js';
 import { normalizeWorkTitle } from '../utils/work-title.js';
 import { isWorkTitleCandidate } from '../utils/work-title-candidate.js';
@@ -17,13 +18,74 @@ export type SourceReuseResult={sourceOrder:string;rawTitle:string;normalizedTitl
  status:'reuse'|'missing'|'review'|'existing';reason:string;workId?:number;localWorkId?:number;candidateWorkIds?:number[];satisfied:boolean};
 type Local={id:number;work_id:number;absolute_path:string;post_id:number|null;is_active:number;identity_policy:string;
  provenance_json:string|null;folder_active:number;root_path:string;volume_id?:number;image_count:number;video_count:number};
-type LocalAvailability = 'online_usable' | 'offline_preserved' | 'blocked' | 'invalid';
+export type LocalAvailability = 'online_usable' | 'offline_preserved' | 'blocked' | 'invalid';
+export interface PrecomputedLocalAvailabilityEntry {
+ availability: LocalAvailability;
+ fingerprint: string;
+}
+export type PrecomputedLocalAvailabilityMap = Map<number, PrecomputedLocalAvailabilityEntry>;
 
 /** Complete-set, read-only resolution, shared by preparation and import. Titles
  * produce rule decisions, never a claim of byte/content equality. */
 export class LocalSourceReuseService {
  constructor(private readonly db:DatabaseSync){}
- evaluate(creatorId:number,postId:string,inputs:SourceInput[]):SourceReuseResult[]{
+
+ /**
+  * P1-1: Probe volume runtime state (with includeIndexedCounts: false & includeBackupProbe: false)
+  * and filesystem lstatSync availability OUTSIDE SQLite BEGIN IMMEDIATE write transactions,
+  * returning a DB-fingerprinted map so inside-tx evaluate() performs zero disk I/O and never
+  * evicts volumeIndexedCountsCache.
+  */
+ prepareLocalAvailabilityForCreator(creatorId:number):PrecomputedLocalAvailabilityMap{
+  return this.prepareLocalAvailabilityForCreators([creatorId]);
+ }
+
+ prepareLocalAvailabilityForCreators(creatorIds:Iterable<number>):PrecomputedLocalAvailabilityMap{
+  const result: PrecomputedLocalAvailabilityMap = new Map();
+  const uniqueIds = [...new Set([...creatorIds].filter((id) => Number.isSafeInteger(id) && id > 0))];
+  if (uniqueIds.length === 0) return result;
+  const localsById = new Map<number, Local>();
+  for (const chunk of chunkArray(uniqueIds, SQLITE_IN_CHUNK_SIZE)) {
+   const placeholders = chunk.map(() => '?').join(', ');
+   const byWorkRows = this.db.prepare(
+    `SELECT l.*, f.is_active AS folder_active, f.root_path, f.volume_id
+     FROM archive_catalog_local_works l
+     JOIN archive_catalog_local_creator_folders f ON f.id = l.local_creator_folder_id
+     JOIN archive_catalog_works w ON w.id = l.work_id
+     WHERE w.creator_id IN (${placeholders})`
+   ).all(...chunk) as Local[];
+   for (const row of byWorkRows) localsById.set(row.id, row);
+
+   const byFolderRows = this.db.prepare(
+    `SELECT l.*, f.is_active AS folder_active, f.root_path, f.volume_id
+     FROM archive_catalog_local_works l
+     JOIN archive_catalog_local_creator_folders f ON f.id = l.local_creator_folder_id
+     WHERE f.creator_id IN (${placeholders})`
+   ).all(...chunk) as Local[];
+   for (const row of byFolderRows) localsById.set(row.id, row);
+  }
+  const locals = [...localsById.values()];
+  if (locals.length === 0) return result;
+
+  const volumeSnapshot = this.probeVolumesReadOnly();
+  for (const local of locals) {
+   const dbCheck = this.readDbAvailabilityContext(local);
+   if (!dbCheck.ok) {
+    result.set(local.id, { availability: 'invalid', fingerprint: dbCheck.fingerprint });
+    continue;
+   }
+   const availability = this.probeLocalDiskAvailability(local, dbCheck, volumeSnapshot);
+   result.set(local.id, { availability, fingerprint: dbCheck.fingerprint });
+  }
+  return result;
+ }
+
+ evaluate(
+  creatorId:number,
+  postId:string,
+  inputs:SourceInput[],
+  precomputedAvailability?:PrecomputedLocalAvailabilityMap
+ ):SourceReuseResult[]{
   const creator=this.db.prepare('SELECT canonical_name FROM archive_catalog_creators WHERE id=?').get(creatorId) as {canonical_name:string}|undefined;
   if(!creator)throw Error('Canonical creator not found');
   const names=[creator.canonical_name,...(this.db.prepare('SELECT alias FROM archive_catalog_creator_aliases WHERE creator_id=?').all(creatorId) as {alias:string}[]).map(x=>x.alias)];
@@ -33,6 +95,13 @@ export class LocalSourceReuseService {
    EXISTS(SELECT 1 FROM archive_catalog_local_works l WHERE l.work_id=w.id) AS has_local
    FROM archive_catalog_works w WHERE w.creator_id=?`).all(creatorId) as {id:number;display_title:string;primary_local_work_id:number|null;has_local:number}[];
   const collection=this.db.prepare("SELECT id FROM archive_catalog_collections WHERE creator_id=? AND source='costuan' AND source_collection_id=?").get(creatorId,postId) as {id:number}|undefined;
+  let cachedVolumeSnapshot: ReturnType<typeof volumeRegistryService.probeSnapshot> | null | undefined;
+  const getVolumeSnapshot = () => {
+   if (cachedVolumeSnapshot === undefined) {
+    cachedVolumeSnapshot = this.probeVolumesReadOnly();
+   }
+   return cachedVolumeSnapshot;
+  };
   return inputs.map((i,index)=>{
    const base:SourceReuseResult={sourceOrder:i.sourceOrder,rawTitle:i.label,normalizedTitle:normalized[index],ruleVersion:REVIEW_RULE,status:'missing',satisfied:false,reason:'未发现可复用的同名本地作品'};
    const localCandidates=works.filter(w=>w.has_local && isWorkTitleCandidate(w.display_title,i.label,names));
@@ -49,7 +118,7 @@ export class LocalSourceReuseService {
     if(explicit && explicit.id>Math.max(revoked?.id??0,automatic?.id??0))return {...base,status:'existing',workId:existing.work_id,satisfied:!!existing.satisfied,reason:'复用后续人工确认的来源关系及版本决定'};
     if(automatic){
      const local=this.db.prepare('SELECT l.*,f.is_active AS folder_active,f.root_path,f.volume_id FROM archive_catalog_local_works l JOIN archive_catalog_local_creator_folders f ON f.id=l.local_creator_folder_id WHERE l.id=?').get(automatic.local_work_id) as Local|undefined;
-     const availability = local ? this.evaluateLocalAvailability(local) : 'invalid';
+     const availability = local ? this.evaluateLocalAvailability(local, precomputedAvailability, getVolumeSnapshot) : 'invalid';
      if (availability === 'offline_preserved') {
       if (!existing.satisfied) return {...base,status:'review',workId:existing.work_id,reason:'已有名称关联的本地版本变化或接受失效，待复核'};
       return {...base,status:'existing',workId:existing.work_id,localWorkId:local?.id,satisfied:true,reason:'所属存储卷当前离线，保留既有已接受本地版本'};
@@ -81,46 +150,96 @@ export class LocalSourceReuseService {
    if(!binding && (explicitBlock || locals.some(l=>l.identity_policy==='local_only')))return {...base,status:'review',workId:w.id,reason:'存在明确排除、禁止自动关联或撤销决定，名称规则不覆盖'};
    const local=locals.find(l=>l.id===w.primary_local_work_id) ?? (locals.length===1?locals[0]:undefined);
    if(!local)return {...base,status:'review',workId:w.id,reason:'同套多副本尚未明确主副本'};
-   if(!this.usable(local))return {...base,status:'review',workId:w.id,localWorkId:local.id,reason:'本地副本离线、变化、未完成接纳或媒体索引，待核查而非已满足'};
+   if(!this.usable(local, precomputedAvailability, getVolumeSnapshot))return {...base,status:'review',workId:w.id,localWorkId:local.id,reason:'本地副本离线、变化、未完成接纳或媒体索引，待核查而非已满足'};
    const policy=JSON.parse(local.provenance_json??'{}');
    if(policy.acceptExistingVersion!==true)return {...base,status:'review',workId:w.id,localWorkId:local.id,reason:'唯一同名候选，但尚未接受已有可用版本策略'};
    return {...base,status:'reuse',workId:w.id,localWorkId:local.id,satisfied:true,reason:binding?'按明确来源绑定复用本地已接受版本':'按唯一同名关联；本地已有，无需获取（非逐字节一致证明）'};
   });
  }
 
- private usable(l:Local):boolean{
-  return this.evaluateLocalAvailability(l)==='online_usable';
+ private usable(
+  l:Local,
+  precomputedAvailability?:PrecomputedLocalAvailabilityMap,
+  getVolumeSnapshot?:() => ReturnType<typeof volumeRegistryService.probeSnapshot> | null
+ ):boolean{
+  return this.evaluateLocalAvailability(l, precomputedAvailability, getVolumeSnapshot)==='online_usable';
  }
 
- private evaluateLocalAvailability(l:Local):LocalAvailability{
-  if(!l.is_active||!l.folder_active||!l.post_id||l.image_count+l.video_count===0)return 'invalid';
-  if(this.db.prepare("SELECT 1 FROM archive_local_admission_items WHERE local_work_id=? AND state<>'completed'").get(l.id))return 'invalid';
-  const post=this.db.prepare('SELECT source_path FROM posts WHERE id=? AND is_deleted=0 AND is_trashed=0').get(l.post_id) as {source_path:string}|undefined;
-  if(!post||path.resolve(l.root_path,post.source_path)!==path.resolve(l.absolute_path))return 'invalid';
-  const media=this.db.prepare('SELECT i.relative_path,i.file_size,i.mtime_ms FROM post_items p JOIN images i ON i.id=p.image_id WHERE p.post_id=? AND i.is_deleted=0 AND i.is_trashed=0').all(l.post_id) as {relative_path:string;file_size:number;mtime_ms:number}[];
-  if(media.length!==l.image_count+l.video_count)return 'invalid';
+ private probeVolumesReadOnly(): ReturnType<typeof volumeRegistryService.probeSnapshot> | null {
+  if (!tableExists(this.db, 'storage_volumes')) return null;
+  return volumeRegistryService.probeSnapshot(this.db, {
+   fullIdentityPreflight: false,
+   requireVerifiedIdentity: true,
+   readOnlyProbe: true,
+   includeBackupProbe: false,
+   includeIndexedCounts: false
+  });
+ }
 
+ private readDbAvailabilityContext(l: Local):
+  | {
+     ok: false;
+     fingerprint: string;
+    }
+  | {
+     ok: true;
+     fingerprint: string;
+     postSourcePath: string;
+     media: Array<{ relative_path: string; file_size: number; mtime_ms: number }>;
+     volId: number;
+     volumeRow: { id: number; root_path: string; is_enabled: number; canonical_root_key: string; identity_meta_json: string | null } | undefined;
+    } {
+  const volId = l.volume_id ?? PRIMARY_VOLUME_ID;
+  const volumeRow = tableExists(this.db, 'storage_volumes')
+   ? (this.db.prepare('SELECT id, root_path, is_enabled, canonical_root_key, identity_meta_json FROM storage_volumes WHERE id = ?').get(volId) as
+      | { id: number; root_path: string; is_enabled: number; canonical_root_key: string; identity_meta_json: string | null }
+      | undefined)
+   : undefined;
+  const baseFp = `${l.id}|${l.is_active}|${l.folder_active}|${l.post_id ?? ''}|${l.image_count}|${l.video_count}|${l.root_path}|${l.absolute_path}|${volId}|${volumeRow?.is_enabled ?? ''}|${volumeRow?.canonical_root_key ?? ''}|${volumeRow?.identity_meta_json ?? ''}`;
+  if (!l.is_active || !l.folder_active || !l.post_id || l.image_count + l.video_count === 0) {
+   return { ok: false, fingerprint: `${baseFp}|invalid-base` };
+  }
+  if (this.db.prepare("SELECT 1 FROM archive_local_admission_items WHERE local_work_id=? AND state<>'completed'").get(l.id)) {
+   return { ok: false, fingerprint: `${baseFp}|pending-admission` };
+  }
+  const post = this.db.prepare('SELECT source_path FROM posts WHERE id=? AND is_deleted=0 AND is_trashed=0').get(l.post_id) as { source_path: string } | undefined;
+  if (!post || path.resolve(l.root_path, post.source_path) !== path.resolve(l.absolute_path)) {
+   return { ok: false, fingerprint: `${baseFp}|invalid-post` };
+  }
+  const media = this.db.prepare('SELECT i.relative_path,i.file_size,i.mtime_ms FROM post_items p JOIN images i ON i.id=p.image_id WHERE p.post_id=? AND i.is_deleted=0 AND i.is_trashed=0 ORDER BY i.id ASC').all(l.post_id) as Array<{ relative_path: string; file_size: number; mtime_ms: number }>;
+  if (media.length !== l.image_count + l.video_count) {
+   return { ok: false, fingerprint: `${baseFp}|media-mismatch:${media.length}` };
+  }
+  const mediaDigest = createHash('sha256')
+   .update(media.map((m) => `${m.relative_path}:${m.file_size}:${m.mtime_ms}`).join('\n'))
+   .digest('hex');
+  return {
+   ok: true,
+   fingerprint: `${baseFp}|${post.source_path}|${media.length}|${mediaDigest}`,
+   postSourcePath: post.source_path,
+   media,
+   volId,
+   volumeRow
+  };
+ }
+
+ private probeLocalDiskAvailability(
+  l: Local,
+  dbCheck: Extract<ReturnType<LocalSourceReuseService['readDbAvailabilityContext']>, { ok: true }>,
+  volumeSnapshot: ReturnType<typeof volumeRegistryService.probeSnapshot> | null
+ ): LocalAvailability {
   let effectiveRoot = l.root_path;
   let effectiveAbsolutePath = l.absolute_path;
-  const volId = l.volume_id ?? PRIMARY_VOLUME_ID;
-  if (tableExists(this.db, 'storage_volumes')) {
-   const volumeRow = this.db.prepare('SELECT id, root_path FROM storage_volumes WHERE id = ?').get(volId) as
-    | { id: number; root_path: string }
-    | undefined;
+  const { volId, volumeRow, postSourcePath, media } = dbCheck;
+  if (volumeRow !== undefined) {
    const fold = (value: string) => (process.platform === 'win32' ? value.toLocaleLowerCase() : value);
    const isRegisteredRealVolume =
-    volumeRow !== undefined
-    && volumeRow.root_path !== PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER
+    volumeRow.root_path !== PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER
     && (volId !== PRIMARY_VOLUME_ID
       || fold(path.resolve(volumeRow.root_path)) === fold(path.resolve(l.root_path))
       || !existsSync(l.absolute_path));
    if (isRegisteredRealVolume) {
-    const snapshot = volumeRegistryService.probeSnapshot(this.db, {
-     fullIdentityPreflight: false,
-     requireVerifiedIdentity: true,
-     readOnlyProbe: true
-    });
-    const volInfo = snapshot.volumes.find((entry) => entry.volume.id === volId);
+    const volInfo = volumeSnapshot?.volumes.find((entry) => entry.volume.id === volId);
     if (!volInfo) return 'blocked';
     if (volInfo.state === 'offline_preserved' || volInfo.state === 'disabled') {
      return 'offline_preserved';
@@ -129,15 +248,50 @@ export class LocalSourceReuseService {
      return 'blocked';
     }
     effectiveRoot = volInfo.volume.root_path;
-    effectiveAbsolutePath = path.resolve(effectiveRoot, post.source_path);
+    effectiveAbsolutePath = path.resolve(effectiveRoot, postSourcePath);
    }
   }
 
-  try{
-   const dir=lstatSync(effectiveAbsolutePath);if(!dir.isDirectory()||dir.isSymbolicLink())return 'invalid';
-   for(const m of media){const file=path.resolve(effectiveRoot,m.relative_path),relative=path.relative(effectiveAbsolutePath,file);if(relative.startsWith('..')||path.isAbsolute(relative))return 'invalid';const s=lstatSync(file);if(!s.isFile()||s.isSymbolicLink()||s.size!==m.file_size||Math.abs(s.mtimeMs-m.mtime_ms)>1)return 'invalid';}
+  try {
+   const dir = lstatSync(effectiveAbsolutePath);
+   if (!dir.isDirectory() || dir.isSymbolicLink()) return 'invalid';
+   for (const m of media) {
+    const file = path.resolve(effectiveRoot, m.relative_path);
+    const relative = path.relative(effectiveAbsolutePath, file);
+    if (relative.startsWith('..') || path.isAbsolute(relative)) return 'invalid';
+    const s = lstatSync(file);
+    if (!s.isFile() || s.isSymbolicLink() || s.size !== m.file_size || Math.abs(s.mtimeMs - m.mtime_ms) > 1) return 'invalid';
+   }
    return 'online_usable';
-  }catch{return 'invalid';}
+  } catch {
+   return 'invalid';
+  }
+ }
+
+ private evaluateLocalAvailability(
+  l:Local,
+  precomputedAvailability?:PrecomputedLocalAvailabilityMap,
+  getVolumeSnapshot?:() => ReturnType<typeof volumeRegistryService.probeSnapshot> | null
+ ):LocalAvailability{
+  const dbCheck = this.readDbAvailabilityContext(l);
+  if (!dbCheck.ok) return 'invalid';
+
+  if (precomputedAvailability !== undefined) {
+   // Inside BEGIN IMMEDIATE: pure DB TOCTOU fingerprint match against outside-tx probe.
+   // Never run disk lstatSync or volumeRegistryService.probeSnapshot while holding write lock!
+   // Check frozen-disabled volume state BEFORE fingerprint comparison (baseFp includes is_enabled)
+   // so a volume disabled in the pre-tx window stays offline_preserved rather than failing into review.
+   if (dbCheck.volumeRow && dbCheck.volumeRow.is_enabled === 0) {
+    return 'offline_preserved';
+   }
+   const entry = precomputedAvailability.get(l.id);
+   if (!entry || entry.fingerprint !== dbCheck.fingerprint) {
+    return 'invalid';
+   }
+   return entry.availability;
+  }
+
+  return this.probeLocalDiskAvailability(l, dbCheck, getVolumeSnapshot ? getVolumeSnapshot() : this.probeVolumesReadOnly());
  }
 
  /** Called only after SourceWork insertion in the same import transaction. */

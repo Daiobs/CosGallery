@@ -2559,7 +2559,19 @@ router.post(
         });
         return;
       }
+      if (outcome.catalogError instanceof CreatorVolumeInvariantError) {
+        response.status(409).json({
+          ok: false,
+          code: outcome.catalogError.code,
+          message: sanitizeHostPathsInMessage(outcome.catalogError.message),
+          requestId: response.locals.requestId,
+          lastScan,
+          archiveCatalog: null
+        });
+        return;
+      }
       response.status(500).json({
+        ok: false,
         code: 'CATALOG_REFRESH_FAILED',
         message: '图库媒体扫描已完成，但账本核对或缺失任务刷新失败。',
         requestId: response.locals.requestId,
@@ -2935,9 +2947,9 @@ function handleStorageManagementError(response: express.Response, error: unknown
   sendUnexpectedError(response, error);
 }
 
-router.get('/admin/storage/volumes', requireCapability('canAccessSettings', 'Admin access is required.'), (_request, response) => {
+router.get('/admin/storage/volumes', requireCapability('canAccessSettings', 'Admin access is required.'), async (_request, response) => {
   try {
-    response.json(volumeManagementService.listVolumesForAdmin());
+    response.json(await volumeManagementService.listVolumesForAdminAsync());
   } catch (error) {
     handleStorageManagementError(response, error);
   }
@@ -3043,6 +3055,51 @@ router.post(
           message: outcome.lastScan.safetyGuard.message,
           lastScan: outcome.lastScan,
           safetyGuard: outcome.lastScan.safetyGuard
+        });
+        return;
+      }
+      if (outcome.catalogError) {
+        logRequestFailure(response, outcome.catalogError);
+        if (outcome.catalogError instanceof VolumeAvailabilityError) {
+          response.status(outcome.catalogError.status).json({
+            ok: false,
+            ...outcome.catalogError.toResponseBody(),
+            requestId: response.locals.requestId,
+            lastScan: outcome.lastScan,
+            archiveCatalog: null
+          });
+          return;
+        }
+        if (outcome.catalogError instanceof CatalogReconcileSafetyError) {
+          response.status(409).json({
+            ok: false,
+            code: outcome.catalogError.code,
+            message: outcome.catalogError.message,
+            requestId: response.locals.requestId,
+            lastScan: outcome.lastScan,
+            safetyGuard: outcome.safetyGuard,
+            archiveCatalog: null
+          });
+          return;
+        }
+        if (outcome.catalogError instanceof CreatorVolumeInvariantError) {
+          response.status(409).json({
+            ok: false,
+            code: outcome.catalogError.code,
+            message: sanitizeHostPathsInMessage(outcome.catalogError.message),
+            requestId: response.locals.requestId,
+            lastScan: outcome.lastScan,
+            archiveCatalog: null
+          });
+          return;
+        }
+        response.status(500).json({
+          ok: false,
+          code: 'CATALOG_REFRESH_FAILED',
+          message: '单卷媒体扫描已完成，但账本核对或缺失任务刷新失败。',
+          requestId: response.locals.requestId,
+          lastScan: outcome.lastScan,
+          archiveCatalog: null
         });
         return;
       }

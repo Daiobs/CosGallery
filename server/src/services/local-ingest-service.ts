@@ -56,8 +56,13 @@ import {
   canonicalizeLocalIngestPath,
   LocalIngestPathError
 } from '../utils/local-ingest-paths.js';
-import { ProcessTimeoutError, runProcessWithTimeout } from '../utils/run-process.js';
-import { trustedSevenZip } from '../utils/trusted-seven-zip.js';
+import {
+  ProcessOutputLimitError,
+  ProcessTimeoutError,
+  SEVEN_ZIP_LIST_MAX_STDOUT_BYTES,
+  runProcessWithTimeout
+} from '../utils/run-process.js';
+import { trustedSevenZip, type SevenZipRunOptions } from '../utils/trusted-seven-zip.js';
 import {
   LocalIngestDestinationError,
   LocalIngestDestinationService,
@@ -175,14 +180,14 @@ type InboxJobCounts = {
   awaitingReviewJobCount: number;
 };
 
-type SevenZipResult = { code: number | null; stdout: string; stderr: string };
+type SevenZipResult = { code: number | null; stdout: string; stderr: string; stdoutTruncated?: boolean; stderrTruncated?: boolean };
 
 export type LocalIngestRuntimeDependencies = {
   now?: () => Date;
   monotonicNow?: () => number;
   wait?: (milliseconds: number) => Promise<void>;
   hashFile?: (filePath: string) => Promise<string>;
-  runCommand?: (command: string, args: string[], timeoutMs: number) => Promise<SevenZipResult>;
+  runCommand?: (command: string, args: string[], timeoutMs: number, runOptions?: SevenZipRunOptions) => Promise<SevenZipResult>;
   extractionTimeoutMs?: number;
   claimLeaseMs?: number;
   expectedGalleryRoot?: string;
@@ -785,8 +790,8 @@ export function assertArchiveListingSafe(
   };
 }
 
-function runCommand(command: string, args: string[], timeoutMs: number): Promise<SevenZipResult> {
-  return trustedSevenZip.run(command, args, timeoutMs);
+function runCommand(command: string, args: string[], timeoutMs: number, runOptions?: SevenZipRunOptions): Promise<SevenZipResult> {
+  return trustedSevenZip.run(command, args, timeoutMs, runOptions);
 }
 
 function classifySevenZipFailure(output: string): LocalIngestFailure {
@@ -867,7 +872,7 @@ export class LocalIngestService {
   private readonly now: () => Date;
   private readonly wait: (milliseconds: number) => Promise<void>;
   private readonly hashFile: (filePath: string) => Promise<string>;
-  private readonly commandRunner: (command: string, args: string[], timeoutMs: number) => Promise<SevenZipResult>;
+  private readonly commandRunner: (command: string, args: string[], timeoutMs: number, runOptions?: SevenZipRunOptions) => Promise<SevenZipResult>;
   private readonly extractionTimeoutMs: number;
   private readonly claimLeaseMs: number;
   private readonly expectedGalleryRoot: string;
@@ -2270,7 +2275,9 @@ export class LocalIngestService {
       retained.add(key);
       const extension = path.extname(file!.relativePath).toLowerCase();
       if (item.reason === 'attachment') {
-        if (!['.pdf', '.txt', '.url'].includes(extension)) fail('Only an explicitly retained PDF/TXT/URL attachment is supported');
+        if (!['.pdf', '.txt', '.url'].includes(extension) && !NESTED_ARCHIVE_EXTENSIONS.has(extension)) {
+          fail('Only an explicitly retained PDF/TXT/URL or nested archive attachment is supported');
+        }
       } else {
         let diagnosed: ImageRetentionReason | null = null;
         try { await readMovableImageMetadata(path.join(levelTwo, file!.relativePath)); }
@@ -2380,18 +2387,38 @@ export class LocalIngestService {
     if (operation === 'list') args.push('-slt');
     if (operation === 'extract' && outputPath) args.push(`-o${outputPath}`, '-aoa');
     args.push(archivePath);
+    const runOptions: SevenZipRunOptions | undefined =
+      operation === 'list'
+        ? { maxStdoutBytes: SEVEN_ZIP_LIST_MAX_STDOUT_BYTES, overflowBehavior: 'abort' }
+        : undefined;
     let result: SevenZipResult;
     try {
-      result = await this.commandRunner(settings.sevenZipPath, args, this.extractionTimeoutMs);
+      result = runOptions !== undefined
+        ? await this.commandRunner(settings.sevenZipPath, args, this.extractionTimeoutMs, runOptions)
+        : await this.commandRunner(settings.sevenZipPath, args, this.extractionTimeoutMs);
     } catch (error) {
       if (error instanceof ProcessTimeoutError) {
         throw new LocalIngestFailure('EXTRACTION_TIMEOUT', `Archive operation for job ${jobId} timed out and was terminated`);
+      }
+      if (error instanceof ProcessOutputLimitError) {
+        throw new LocalIngestFailure(
+          'ARCHIVE_BOMB_DETECTED',
+          `Archive listing output for job ${jobId} exceeded safety limit (${error.limitBytes} bytes)`,
+          true
+        );
       }
       if (error instanceof LocalIngestFailure) throw error;
       throw new LocalIngestFailure('EXTRACTION_TOOL_MISSING', '7-Zip could not be started');
     }
     if (result.code !== 0) {
       throw classifySevenZipFailure(sanitizeSecret(`${result.stdout}\n${result.stderr}`, secret));
+    }
+    if (operation === 'list' && result.stdoutTruncated) {
+      throw new LocalIngestFailure(
+        'ARCHIVE_BOMB_DETECTED',
+        `Archive listing output for job ${jobId} was truncated and cannot be safely verified`,
+        true
+      );
     }
     return {
       ...result,
@@ -2703,7 +2730,8 @@ export class LocalIngestService {
         const approval = reviewed?.plan.request.retainedFiles.find(item => comparableRelativePath(item.relativePath) === comparableRelativePath(reviewedPath));
         const original = reviewed?.plan.files.find(item => comparableRelativePath(item.relativePath) === comparableRelativePath(reviewedPath));
         if (!approval || !original || original.sha256 !== file.sha256.toUpperCase() || original.size !== file.size || file.reason !== approval.reason
-          || (approval.reason === 'attachment' ? !['.pdf', '.txt', '.url'].includes(extension)
+          || (approval.reason === 'attachment'
+            ? (!['.pdf', '.txt', '.url'].includes(extension) && !NESTED_ARCHIVE_EXTENSIONS.has(extension))
             : approval.reason === 'pixel_limit' ? !['.jpg', '.jpeg'].includes(extension)
               : !IMAGE_EXTENSIONS.has(extension) && !['.bmp', '.avif'].includes(extension))) fail();
       }

@@ -1403,6 +1403,7 @@ class ScannerService {
             ...(scanSummary.verifiedWorkRelativePathsByVolumeId !== undefined
               ? { expectedWorkRelativePathsByVolumeId: scanSummary.verifiedWorkRelativePathsByVolumeId }
               : {}),
+            preferIndexedGallery: options.catalogOptions?.preferIndexedGallery ?? true,
             verifyGalleryRootIdentity: true
           });
         } catch (error) {

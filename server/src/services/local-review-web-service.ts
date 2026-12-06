@@ -4,7 +4,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { readMovableImageMetadata } from '../utils/movable-image-metadata.js';
-import { isSupportedVideoFile } from '../utils/image-utils.js';
+import { isSupportedImageFile, isSupportedVideoFile } from '../utils/image-utils.js';
 import { imageRetentionReason } from '../utils/image-retention-diagnosis.js';
 import { z } from 'zod';
 import { appConfig } from '../config/env.js';
@@ -19,6 +19,7 @@ import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
 import { tableExists, tableHasColumn } from '../db/schema-compat.js';
 import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER, PRIMARY_VOLUME_ID, resolveVolumeIdByRootPath } from '../db/storage-volume-bootstrap.js';
 import { volumeRegistryService } from './volume-registry-service.js';
+import { remapStagingPathForVolumeRebind } from './volume-rebind-core.js';
 import { assertVolumeWritable } from './volume-resolver.js';
 import { AdmissionPlanVolumeMismatchError } from './local-admission-plan-ownership.js';
 import { storageService } from './storage-service.js';
@@ -74,7 +75,8 @@ export async function waitForLocalReviewWebIdle(): Promise<void> {
     await Promise.allSettled([...active.values()]);
   }
 }
-const reviewRulesVersion = 2;
+const reviewRulesVersion = 3;
+const STAGE3_NESTED_ARCHIVE_EXTENSIONS = new Set(['.7z', '.7zz', '.zip', '.rar', '.tar', '.gz', '.bz2', '.xz']);
 const encoded = (value: unknown) => JSON.stringify(value);
 const same = (left: unknown, right: unknown) => encoded(left) === encoded(right);
 const targetKey = (target: LocalReviewTarget) => target.kind === 'stage3' ? `stage3:${target.jobId}` : `admission:${target.planId}:${target.itemKey}`;
@@ -303,8 +305,8 @@ export class LocalReviewWebService {
   private async classify(root: string, relativePath: string, size: number, stage3: boolean): Promise<LocalReviewFile> {
     const extension = path.extname(relativePath).toLowerCase();
     const file: LocalReviewFile = { relativePath, size, kind: 'other', issue: null, message: '原样保留', allowedActions: [], suggestedAction: null };
-    const image = /\.(jpe?g|png|webp|gif|bmp|avif)$/i.test(extension);
-    const video = isSupportedVideoFile(relativePath) || extension === '.avi';
+    const image = isSupportedImageFile(relativePath);
+    const video = isSupportedVideoFile(relativePath);
     if (image) {
       file.kind = 'image';
       const filename = await safePath(root, path.join(root, relativePath));
@@ -332,28 +334,89 @@ export class LocalReviewWebService {
       file.kind = 'attachment'; file.issue = 'advertisement_candidate'; file.message = '默认保留附件，不计图片；仅明确确认本文件为广告后可恢复移出';
       file.allowedActions = stage3 ? ['retain_attachment', 'quarantine'] : ['quarantine'];
       file.suggestedAction = stage3 ? 'retain_attachment' : null;
+    } else if (stage3 && STAGE3_NESTED_ARCHIVE_EXTENSIONS.has(extension)) {
+      file.kind = 'attachment';
+      file.issue = 'unsupported';
+      file.message = '超深层嵌套压缩包，需明确选择保留原件附件或可恢复移出';
+      file.allowedActions = ['retain_attachment', 'quarantine'];
+      file.suggestedAction = null;
     } else if (stage3 && !['.tif', '.tiff', '.heic', '.heif'].includes(extension)) {
       file.issue = 'unsupported'; file.message = '未知附件或剩余压缩包，不能自动放行';
-      // A still-present inner archive is not automatically damaged and receives no removal shortcut.
     }
     if (file.issue !== null && file.allowedActions.length) file.fingerprint = await fingerprint(root, relativePath);
     return file;
   }
 
-  private resolveAdmissionLiveRoots(plan: AdmissionPlan): { liveGalleryRoot: string; liveTargetPath: (item: AdmissionPlan['items'][number]) => string } {
+  private async resolveAdmissionLiveInputRoot(
+    plan: AdmissionPlan,
+    liveGalleryRoot: string,
+    waitingRootPath: string | null,
+    isRebound: boolean
+  ): Promise<string> {
+    const fold = (value: string) => (process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value));
+    if (!isRebound) {
+      if (await exists(plan.inputRoot)) return plan.inputRoot;
+      if (waitingRootPath) {
+        const candidateWithBase = path.join(waitingRootPath, path.basename(plan.inputRoot));
+        if (await exists(candidateWithBase)) return candidateWithBase;
+        if (await exists(waitingRootPath)) return waitingRootPath;
+      }
+      return plan.inputRoot;
+    }
+    // After a volume root or drive-letter/mount-prefix rebind, prefer the rebound volume's live
+    // waiting root or remapStagingPathForVolumeRebind() so quarantine stays on the same filesystem.
+    if (waitingRootPath) {
+      const remappedWaiting = remapStagingPathForVolumeRebind(waitingRootPath, plan.galleryRoot, liveGalleryRoot);
+      const effectiveWaiting = remappedWaiting && fold(remappedWaiting) !== fold(waitingRootPath)
+        ? remappedWaiting
+        : waitingRootPath;
+      const candidateWithBase = path.join(effectiveWaiting, path.basename(plan.inputRoot));
+      if (await exists(candidateWithBase)) return candidateWithBase;
+      if (await exists(effectiveWaiting)) return effectiveWaiting;
+      if (effectiveWaiting !== waitingRootPath) {
+        const rawCandidate = path.join(waitingRootPath, path.basename(plan.inputRoot));
+        if (await exists(rawCandidate)) return rawCandidate;
+        if (await exists(waitingRootPath)) return waitingRootPath;
+      }
+    }
+    const remappedInput = remapStagingPathForVolumeRebind(plan.inputRoot, plan.galleryRoot, liveGalleryRoot);
+    if (remappedInput && fold(remappedInput) !== fold(plan.inputRoot)) {
+      if (await exists(remappedInput) || await exists(path.dirname(remappedInput))) {
+        return remappedInput;
+      }
+    }
+    if (await exists(plan.inputRoot)) return plan.inputRoot;
+    return remappedInput ?? waitingRootPath ?? plan.inputRoot;
+  }
+
+  private async resolveAdmissionLiveRoots(plan: AdmissionPlan): Promise<{
+    liveGalleryRoot: string;
+    liveInputRoot: string;
+    liveTargetPath: (item: AdmissionPlan['items'][number]) => string;
+  }> {
     const fold = (value: string) => (process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value));
     if (!tableExists(this.db, 'storage_volumes')) {
       if (fold(plan.galleryRoot) !== fold(this.galleryRoot)) throw new LocalReviewError('原计划正式图库配置已变化。');
-      return { liveGalleryRoot: path.resolve(this.galleryRoot), liveTargetPath: (item) => item.targetPath };
+      return {
+        liveGalleryRoot: path.resolve(this.galleryRoot),
+        liveInputRoot: plan.inputRoot,
+        liveTargetPath: (item) => item.targetPath
+      };
     }
     const snapshot = volumeRegistryService.probeSnapshot(this.db, {
       fullIdentityPreflight: false,
       requireVerifiedIdentity: true,
-      readOnlyProbe: true
+      readOnlyProbe: true,
+      includeBackupProbe: false,
+      includeIndexedCounts: false
     });
     if (!snapshot.hydrated) {
       if (fold(plan.galleryRoot) !== fold(this.galleryRoot)) throw new LocalReviewError('原计划正式图库配置已变化。');
-      return { liveGalleryRoot: path.resolve(this.galleryRoot), liveTargetPath: (item) => item.targetPath };
+      return {
+        liveGalleryRoot: path.resolve(this.galleryRoot),
+        liveInputRoot: plan.inputRoot,
+        liveTargetPath: (item) => item.targetPath
+      };
     }
     let savedVolId: number | null = null;
     let savedVolUuid: string | null = null;
@@ -376,15 +439,32 @@ export class LocalReviewWebService {
     const liveGalleryRoot = path.resolve(
       info.volume.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER ? this.galleryRoot : info.volume.root_path
     );
+    const sameRoot = fold(plan.galleryRoot) === fold(liveGalleryRoot);
     if (
-      fold(plan.galleryRoot) !== fold(liveGalleryRoot)
+      !sameRoot
       && !(expectedUuid && expectedUuid === info.volume.volume_uuid)
       && !(info.volume.legacy_gallery_root && fold(plan.galleryRoot) === fold(info.volume.legacy_gallery_root))
     ) {
       throw new LocalReviewError('原计划正式图库配置已变化。');
     }
+    let effectiveWaitingRootPath: string | null = info.volume.waiting_root_path;
+    if (!effectiveWaitingRootPath && info.volume.is_primary === 1 && tableExists(this.db, 'app_settings')) {
+      const settingRow = this.db
+        .prepare("SELECT value FROM app_settings WHERE key = 'local-admission.waiting-root.v1'")
+        .get() as { value: string } | undefined;
+      if (settingRow?.value && settingRow.value.trim()) {
+        effectiveWaitingRootPath = path.resolve(settingRow.value.trim());
+      }
+    }
+    const liveInputRoot = await this.resolveAdmissionLiveInputRoot(
+      plan,
+      liveGalleryRoot,
+      effectiveWaitingRootPath,
+      !sameRoot
+    );
     return {
       liveGalleryRoot,
+      liveInputRoot,
       liveTargetPath: (item) => path.join(liveGalleryRoot, plan.creatorDirectory, item.sourceRelativePath)
     };
   }
@@ -401,12 +481,12 @@ export class LocalReviewWebService {
       for (const file of plan.files) baseline.files.push(await this.classify(baseline.root, file.relativePath, file.size, true));
     } else {
       const data = this.folderState(target, row.creator_id);
-      const { liveGalleryRoot, liveTargetPath } = this.resolveAdmissionLiveRoots(data.plan);
+      const { liveGalleryRoot, liveInputRoot, liveTargetPath } = await this.resolveAdmissionLiveRoots(data.plan);
       const targetDir = liveTargetPath(data.item);
       await safePath(liveGalleryRoot, targetDir);
-      const inventory = await inventoryAdmissionDirectory(targetDir);
+      const inventory = await inventoryPlannedDirectory(targetDir, data.item.manifest);
       baseline = { title: overview.title, root: targetDir,
-        quarantineRoot: path.join(data.plan.inputRoot, '.local-review-attachments'), files: [], admission: data.plan,
+        quarantineRoot: path.join(liveInputRoot, '.local-review-attachments'), files: [], admission: data.plan,
         contentHash: data.contentHash, inventory };
       for (const file of inventory) if (file.kind !== 'directory') baseline.files.push(await this.classify(baseline.root, file.relativePath, file.size, false));
     }
@@ -548,7 +628,7 @@ export class LocalReviewWebService {
       && !removed.has(entry.relativePath) && !data.item.approvedAds.includes(entry.relativePath));
     // The original engine verified the full manifest before completion. Check the precise
     // retained destinations here too: choices alone are not proof that a file was preserved.
-    const { liveTargetPath } = this.resolveAdmissionLiveRoots(data.plan);
+    const { liveTargetPath } = await this.resolveAdmissionLiveRoots(data.plan);
     const liveDir = liveTargetPath(data.item);
     for (const [entries, prefix] of [[retained, RETAINED_ORIGINALS_DIRECTORY], [attachments, '']] as const) {
       for (const entry of entries) {
