@@ -3,11 +3,13 @@ import { afterEach,beforeEach,describe,expect,it,vi } from 'vitest';
 import { createMemoryHistory,createRouter,RouterView } from 'vue-router';
 import LocalAdmissionWorkspace from './LocalAdmissionWorkspace.vue';
 import * as api from '../api/local-admission';
+import * as storageVolumesApi from '../api/storage-volumes';
 import { RequestError } from '../api/http';
 import { saveAdmissionDraft } from '../utils/admission-navigation';
 import { admissionScopeReviewReason } from '../utils/admission-ui';
-import type { AdmissionBatch,AdmissionCollection,AdmissionCurrentDisposition,AdmissionItem,AdmissionWorkspace } from '../types/local-admission';
+import type { AdmissionBatch,AdmissionCollection,AdmissionCurrentDisposition,AdmissionItem,AdmissionVolumeOption,AdmissionWorkspace } from '../types/local-admission';
 vi.mock('../api/local-admission');
+vi.mock('../api/storage-volumes',()=>({updateStorageVolume:vi.fn()}));
 vi.mock('../api/source-evidence',()=>({fetchSourceEvidence:vi.fn()}));
 const workspace:AdmissionWorkspace={waitingRoot:'R:/待入库',galleryRoot:'R:/图库',archiveInboxRoot:'R:/压缩包',items:[
   {name:'甲别名',selectable:true,matches:[{creatorId:17,creatorName:'博主甲',matchedName:'甲别名',matchKind:'alias'}]},
@@ -786,5 +788,121 @@ describe('independent multi-creator admission workspace',()=>{
     await button(wrapper,'查看已完成与跳过项目').trigger('click');
     expect(wrapper.findAll('.result li')).toHaveLength(4);
     expect(api.executeAdmissionCollection).not.toHaveBeenCalled();expect(api.cleanupAdmissionCollectionParents).not.toHaveBeenCalled();
+  });
+
+  it('saves secondary waitingRootPath via PATCH, disables offline/read-only secondary save, and keeps primary selectedVolumeId on primary save',async()=>{
+    const makeVols=(vol2Overrides:Partial<AdmissionVolumeOption>={}):AdmissionVolumeOption[]=>([
+      {id:1,displayName:'Primary A',isPrimary:true,isEnabled:true,isWritable:true,isDefaultIngestTarget:false,accessMode:'read_write',state:'online_verified',online:true,writable:true,localAdmissionReady:true,stage3ArchiveReady:true,stagingConfigured:true,canDirectWebIngest:true,webIngestDisabledReason:null},
+      {id:2,displayName:'Secondary B',isPrimary:false,isEnabled:true,isWritable:true,isDefaultIngestTarget:true,accessMode:'read_write',state:'online_verified',online:true,writable:true,localAdmissionReady:false,stage3ArchiveReady:false,stagingConfigured:false,canDirectWebIngest:false,webIngestDisabledReason:'当前支持扫描/浏览/手工搬盘，暂不支持网页直连入库（配置同盘暂存目录后启用）',...vol2Overrides},
+      {id:3,displayName:'ReadOnly C',isPrimary:false,isEnabled:true,isWritable:false,isDefaultIngestTarget:false,accessMode:'read_only_archive',state:'online_verified',online:true,writable:false,localAdmissionReady:false,stage3ArchiveReady:false,stagingConfigured:false,canDirectWebIngest:false,webIngestDisabledReason:'只读归档卷禁止写入与直连入库。'}
+    ]);
+    let vol2Configured=false;
+    vi.mocked(api.fetchAdmissionWorkspace).mockImplementation(async(volId?:number)=>{
+      const active=volId??2;
+      const vols=makeVols(vol2Configured?{localAdmissionReady:true,canDirectWebIngest:true,webIngestDisabledReason:null}:{});
+      return {waitingRoot:active===1?'G:\\WaitingA':active===2&&vol2Configured?'Z:\\WaitingB':'',galleryRoot:active===1?'G:\\LibraryA':'Z:\\LibraryB',archiveInboxRoot:'G:\\Inbox',defaultIngestVolumeId:2,activeVolumeId:active,volumes:vols,items:[]};
+    });
+    vi.mocked(storageVolumesApi.updateStorageVolume).mockImplementation(async()=>{vol2Configured=true;return {ok:true,volume:{} as storageVolumesApi.AdminStorageVolumeItem};});
+    vi.mocked(api.saveAdmissionSettings).mockResolvedValue({waitingRoot:'G:\\NewWaitingA',galleryRoot:'G:\\LibraryA',archiveInboxRoot:'G:\\Inbox',defaultIngestVolumeId:2,volumes:makeVols()});
+
+    const {wrapper}=await render('',false);
+    // Initial default volume is Vol 2 (online, writable, unconfigured) -> waiting root save MUST be enabled!
+    expect(wrapper.get('[data-test=admission-save-waiting-root]').attributes('disabled')).toBeUndefined();
+    await wrapper.get('[data-test=admission-waiting-root-input]').setValue('Z:\\WaitingB');
+    await wrapper.get('.settings form').trigger('submit');await flushPromises();
+    expect(storageVolumesApi.updateStorageVolume).toHaveBeenCalledWith(2,{waitingRootPath:'Z:\\WaitingB'});
+    expect(api.saveAdmissionSettings).not.toHaveBeenCalled();
+    expect(api.fetchAdmissionWorkspace).toHaveBeenLastCalledWith(2);
+
+    // Switch to read-only Vol 3 -> save waiting root must be disabled with reason
+    await wrapper.get('[data-test=admission-target-volume-select]').setValue('3');await flushPromises();
+    expect(wrapper.get('[data-test=admission-save-waiting-root]').attributes('disabled')).toBeDefined();
+    expect(wrapper.get('[data-test=admission-waiting-save-disabled]').text()).toContain('只读归档');
+
+    // Switch to primary Vol 1 (while Vol 2 is default ingest target) -> save calls PUT /settings and reloads Vol 1 (does NOT jump back to Vol 2)
+    await wrapper.get('[data-test=admission-target-volume-select]').setValue('1');await flushPromises();
+    await wrapper.get('[data-test=admission-waiting-root-input]').setValue('G:\\NewWaitingA');
+    await wrapper.get('.settings form').trigger('submit');await flushPromises();
+    expect(api.saveAdmissionSettings).toHaveBeenCalledWith('G:\\NewWaitingA');
+    expect(api.fetchAdmissionWorkspace).toHaveBeenLastCalledWith(1);
+  });
+
+  it('preserves owningVolume on candidate click, shows picker volume, blocks cross-volume creators, and skips them in selectMatchedCreators',async()=>{
+    const vols:AdmissionVolumeOption[]=[
+      {id:1,displayName:'Primary A',isPrimary:true,isEnabled:true,isWritable:true,isDefaultIngestTarget:true,accessMode:'read_write',state:'online_verified',online:true,writable:true,localAdmissionReady:true,stage3ArchiveReady:true,stagingConfigured:true,canDirectWebIngest:true,webIngestDisabledReason:null},
+      {id:2,displayName:'Archive Disk B',isPrimary:false,isEnabled:true,isWritable:true,isDefaultIngestTarget:false,accessMode:'read_write',state:'online_verified',online:true,writable:true,localAdmissionReady:true,stage3ArchiveReady:true,stagingConfigured:true,canDirectWebIngest:true,webIngestDisabledReason:null}
+    ];
+    vi.mocked(api.fetchAdmissionWorkspace).mockResolvedValue({
+      waitingRoot:'G:\\WaitingA',galleryRoot:'G:\\LibraryA',archiveInboxRoot:'G:\\Inbox',defaultIngestVolumeId:1,activeVolumeId:1,volumes:vols,
+      items:[
+        {name:'同卷博主',selectable:true,matches:[{creatorId:17,creatorName:'博主甲',matchedName:'同卷博主',matchKind:'canonical',owningVolumeId:1,owningVolumeName:'Primary A',owningVolumeCanDirectWebIngest:true,owningVolumeDisabledReason:null}]},
+        {name:'跨卷博主',selectable:true,matches:[{creatorId:88,creatorName:'博主乙',matchedName:'跨卷博主',matchKind:'canonical',owningVolumeId:2,owningVolumeName:'Archive Disk B',owningVolumeCanDirectWebIngest:true,owningVolumeDisabledReason:null}]},
+        {name:'多候选目录',selectable:true,matches:[
+          {creatorId:91,creatorName:'候选跨卷',matchedName:'多候选目录',matchKind:'alias',owningVolumeId:2,owningVolumeName:'Archive Disk B',owningVolumeCanDirectWebIngest:false,owningVolumeDisabledReason:'暂不支持网页直连入库'},
+          {creatorId:92,creatorName:'候选同卷',matchedName:'多候选目录',matchKind:'canonical',owningVolumeId:1,owningVolumeName:'Primary A',owningVolumeCanDirectWebIngest:true,owningVolumeDisabledReason:null}
+        ]}
+      ]
+    });
+    vi.mocked(api.searchAdmissionCreators).mockResolvedValue({
+      items:[{id:95,name:'搜索博主',aliases:['别名'],owningVolumeId:2,owningVolumeName:'Archive Disk B',owningVolumeCanDirectWebIngest:true,owningVolumeDisabledReason:null}],
+      page:1,pageSize:20,total:1
+    });
+
+    const {wrapper}=await render('',false);
+    // Cross-volume creator card shows explicit warning & disables unselected checkbox
+    const crossCard=wrapper.get('[data-folder="跨卷博主"]');
+    expect(crossCard.get('[data-test=admission-creator-cross-volume-hint]').text()).toBe('该博主已归属「Archive Disk B」，请切换目标存储卷后再入库');
+    expect(crossCard.get('input[type=checkbox]').attributes('disabled')).toBeDefined();
+
+    // selectMatchedCreators skips cross-volume creator and selects only same-volume creator
+    await wrapper.get('[data-test=select-matched-creators]').trigger('click');await flushPromises();
+    expect((wrapper.get('[data-folder="同卷博主"] input[type=checkbox]').element as HTMLInputElement).checked).toBe(true);
+    expect((crossCard.get('input[type=checkbox]').element as HTMLInputElement).checked).toBe(false);
+
+    // Clicking a candidate match button preserves full owningVolume metadata (no silent drop!)
+    const multiCard=wrapper.get('[data-folder="多候选目录"]');
+    const crossCandidateBtn=multiCard.findAll('.toolbar button').find(btn=>btn.text().includes('候选跨卷'))!;
+    await crossCandidateBtn.trigger('click');
+    expect(multiCard.get('.identity').text()).toContain('Archive Disk B');
+    expect(multiCard.get('[data-test=admission-creator-cross-volume-hint]').text()).toBe('该博主已归属「Archive Disk B」，请切换目标存储卷后再入库');
+    expect(multiCard.get('[data-test=admission-creator-volume-disabled]').text()).toContain('暂不支持网页直连入库');
+    expect(multiCard.get('input[type=checkbox]').attributes('disabled')).toBeDefined();
+
+    // AdmissionCreatorPicker displays owningVolumeName on searched results
+    await multiCard.get('.creator-picker form').trigger('submit');await flushPromises();
+    expect(multiCard.get('[data-test=picker-creator-volume]').text()).toContain('Archive Disk B');
+  });
+
+  it('blocks preview upfront when a single creator exceeds 500 selected directories and keeps targetVolumeId across restoreScope',async()=>{
+    const vols:AdmissionVolumeOption[]=[
+      {id:1,displayName:'Primary A',isPrimary:true,isEnabled:true,isWritable:true,isDefaultIngestTarget:true,accessMode:'read_write',state:'online_verified',online:true,writable:true,localAdmissionReady:true,stage3ArchiveReady:true,stagingConfigured:true,canDirectWebIngest:true,webIngestDisabledReason:null},
+      {id:2,displayName:'Archive Disk B',isPrimary:false,isEnabled:true,isWritable:true,isDefaultIngestTarget:false,accessMode:'read_write',state:'online_verified',online:true,writable:true,localAdmissionReady:true,stage3ArchiveReady:true,stagingConfigured:true,canDirectWebIngest:true,webIngestDisabledReason:null}
+    ];
+    vi.mocked(api.fetchAdmissionWorkspace).mockImplementation(async(volId?:number)=>({
+      waitingRoot:volId===2?'Z:\\WaitingB':'G:\\WaitingA',galleryRoot:volId===2?'Z:\\LibraryB':'G:\\LibraryA',archiveInboxRoot:'G:\\Inbox',defaultIngestVolumeId:1,activeVolumeId:volId??1,volumes:vols,
+      items:[{name:'大目录博主',selectable:true,matches:[{creatorId:17,creatorName:'博主甲',matchedName:'大目录博主',matchKind:'canonical',owningVolumeId:volId??1,owningVolumeName:(volId??1)===2?'Archive Disk B':'Primary A',owningVolumeCanDirectWebIngest:true,owningVolumeDisabledReason:null}]}]
+    }));
+    const manyDirs=Array.from({length:501},(_,idx)=>({name:`Set-${String(idx+1).padStart(3,'0')}`,selectable:true,matchedCreatorIds:[],matchesSelectedCreator:false}));
+    vi.mocked(api.fetchAdmissionDirectories).mockResolvedValue({creator:{id:17,name:'博主甲'},root:'Z:\\WaitingB',parent:'大目录博主',targetVolumeId:2,items:manyDirs});
+    vi.mocked(api.fetchAdmissionCollectionScope).mockResolvedValue({scopes:[{creatorId:17,parent:'大目录博主',directories:['Set-001'],acceptExistingVersion:true,targetVolumeId:2}]});
+
+    const {wrapper}=await render('',false);
+    // Switch to secondary Vol 2, select creator with 501 directories -> over-limit message blocks preview upfront
+    await wrapper.get('[data-test=admission-target-volume-select]').setValue('2');await flushPromises();
+    await wrapper.get('[data-folder="大目录博主"] input[type=checkbox]').setValue(true);await flushPromises();
+    expect(wrapper.get('#collection-preview-reason').text()).toContain('501');
+    expect(wrapper.get('#collection-preview-reason').text()).toContain('500');
+    expect(wrapper.get('[data-test=admission-folder-over-limit]').text()).toContain('500');
+    expect(wrapper.get('[data-test=collection-preview]').attributes('disabled')).toBeDefined();
+
+    // Refresh waiting area ("重新读取等待区") preserves secondary Vol 2 instead of jumping back to Vol 1
+    await button(wrapper,'重新读取等待区').trigger('click');await flushPromises();
+    expect(api.fetchAdmissionWorkspace).toHaveBeenLastCalledWith(2);
+
+    // Edit scope ("1 选择图集") on a draft collection with targetVolumeId=2 restores Vol 2
+    const draftRender=await render('?collection=collection-one',false);
+    await draftRender.wrapper.get('[data-test=admission-step-select]').trigger('click');await flushPromises();
+    expect(api.fetchAdmissionWorkspace).toHaveBeenLastCalledWith(2);
+    expect((draftRender.wrapper.get('[data-test=admission-target-volume-select]').element as HTMLSelectElement).value).toBe('2');
   });
 });

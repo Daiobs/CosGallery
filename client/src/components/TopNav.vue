@@ -168,7 +168,7 @@
               </a>
             </RouterLink>
 
-            <RouterLink v-if="authStore.canAccessSettings" class="mobile-nav__menu-item" :class="route.meta.admission ? menuItemActiveClass : ''" :aria-current="route.meta.admission ? 'page' : undefined" :to="{name:'creator-admission'}" @click="closeMoreMenu"><span class="mobile-nav__menu-icon i-fluent-folder-add-20-regular" aria-hidden="true" /><span>博主入库</span></RouterLink>
+            <RouterLink v-if="authStore.canAccessSettings" class="mobile-nav__menu-item" :class="route.meta.admission ? menuItemActiveClass : ''" :aria-current="route.meta.admission ? 'page' : undefined" :to="{name:'creator-admission'}" @click="closeMoreMenu"><span class="mobile-nav__menu-icon i-fluent-folder-add-20-regular" aria-hidden="true" /><span>{{ t('nav.creatorAdmission') }}</span></RouterLink>
 
             <RouterLink v-if="authStore.canAccessSettings" custom :to="{ name: 'settings' }" v-slot="{ href, navigate, isActive }">
               <a

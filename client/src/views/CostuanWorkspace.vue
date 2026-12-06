@@ -63,6 +63,7 @@
         <div class="flex gap-2"><button type="button" data-test="metadata-prev" :disabled="metadataLoading || metadataTasks.page <= 1" @click="loadMetadataTasks(metadataTasks.page - 1)">上一页</button><button type="button" data-test="metadata-next" :disabled="metadataLoading || !metadataTasks.hasMore" @click="loadMetadataTasks(metadataTasks.page + 1)">下一页</button></div>
       </div>
       <p v-if="metadataTasks && !metadataLoading && !metadataError && !metadataTasks.total" class="mt-3 text-sm text-muted">暂无有效 Costuan 来源或来源检查任务。</p>
+      <SourceReuseReview :active="stageActive('source')" />
     </section>
 
     <section v-if="visited.has('staging')" class="mb-6 rounded-2xl border border-border bg-surface p-4 shadow-sm sm:p-5" aria-label="缺失作品下载队列" v-show="workspace === 'staging'">
@@ -278,6 +279,7 @@
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import IngestPerformance from '../components/IngestPerformance.vue';
 import FirstCollectionSelector from '../components/FirstCollectionSelector.vue';
+import SourceReuseReview from '../components/SourceReuseReview.vue';
 import Stage2CreatorQueue from '../components/Stage2CreatorQueue.vue';
 import { computed, onActivated, onDeactivated, onBeforeUnmount, onMounted, nextTick, ref, watch } from 'vue';
 

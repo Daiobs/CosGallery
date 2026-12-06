@@ -263,9 +263,36 @@
               <span>{{ t('storageVolumes.stats.root') }}: <code class="font-mono">{{ vol.rootLabel }}</code></span>
               <span>{{ t('storageVolumes.stats.folders', { count: vol.indexedFolderCount }) }}</span>
               <span>{{ t('storageVolumes.stats.images', { count: vol.indexedImageCount }) }}</span>
-              <span>
-                {{ t('storageVolumes.stats.staging') }}:
-                {{ vol.stagingConfigured ? t('storageVolumes.stats.configured') : t('storageVolumes.stats.notConfigured') }}
+              <span class="inline-flex flex-wrap items-center gap-1.5" :data-test="`volume-capacity-${vol.id}`">
+                <span>{{ t('storageVolumes.stats.capacity') }}:</span>
+                <span>{{ formatVolumeCapacity(vol) }}</span>
+                <span
+                  v-if="isLowSpaceVolume(vol)"
+                  class="inline-flex items-center rounded-full border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-2 py-0.5 text-[0.72rem] font-semibold text-[var(--status-warning-strong)]"
+                  :data-test="`volume-low-space-${vol.id}`"
+                >
+                  {{ t('storageVolumes.stats.lowSpaceWarning') }}
+                </span>
+              </span>
+            </div>
+            <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-[0.78rem] text-muted">
+              <span :data-test="`volume-local-admission-ready-${vol.id}`">
+                {{ t('storageVolumes.stats.localAdmission') }}:
+                <strong :class="vol.localAdmissionReady ? 'text-accent-strong' : 'text-muted'">
+                  {{ vol.localAdmissionReady ? t('storageVolumes.stats.ready') : t('storageVolumes.stats.notReady') }}
+                </strong>
+                <template v-if="vol.waitingRootLabel">
+                  · {{ t('storageVolumes.stats.waitingRoot') }}: <code class="font-mono">{{ vol.waitingRootLabel }}</code>
+                </template>
+              </span>
+              <span :data-test="`volume-stage3-ready-${vol.id}`">
+                {{ t('storageVolumes.stats.stage3Archive') }}:
+                <strong :class="vol.stage3ArchiveReady ? 'text-accent-strong' : 'text-muted'">
+                  {{ vol.stage3ArchiveReady ? t('storageVolumes.stats.ready') : t('storageVolumes.stats.notReady') }}
+                </strong>
+                <template v-if="vol.processingRootLabel">
+                  · {{ t('storageVolumes.stats.processingRoot') }}: <code class="font-mono">{{ vol.processingRootLabel }}</code>
+                </template>
               </span>
             </div>
           </div>
@@ -275,13 +302,20 @@
           {{ vol.sanitizedReason }}
         </p>
 
-        <!-- #1=A Upfront secondary volume staging hint -->
+        <!-- #1=A Upfront secondary volume local-admission readiness hint -->
         <p
-          v-if="!vol.isPrimary && vol.isEnabled && vol.accessMode === 'read_write' && !vol.stagingConfigured"
+          v-if="!vol.isPrimary && vol.isEnabled && vol.accessMode === 'read_write' && !vol.localAdmissionReady && (!vol.sanitizedReason || vol.webIngestDisabledReason !== vol.sanitizedReason)"
           class="m-0 rounded-[0.75rem] border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-3 py-2 text-[0.8rem] text-[var(--status-warning-strong)]"
           :data-test="`storage-volume-no-staging-hint-${vol.id}`"
         >
           {{ vol.webIngestDisabledReason || t('storageVolumes.secondaryNoStagingHint') }}
+        </p>
+        <p
+          v-else-if="!vol.isPrimary && vol.isEnabled && vol.accessMode === 'read_write' && vol.localAdmissionReady && !vol.stage3ArchiveReady"
+          class="m-0 rounded-[0.75rem] border border-border bg-surface px-3 py-2 text-[0.78rem] text-muted"
+          :data-test="`storage-volume-stage3-hint-${vol.id}`"
+        >
+          {{ t('storageVolumes.secondaryStage3NotReadyHint') }}
         </p>
 
         <div class="flex flex-wrap items-center gap-2 pt-1">
@@ -302,6 +336,15 @@
             @click="activeRebindVolume = vol"
           >
             {{ t('storageVolumes.actions.rebind') }}
+          </button>
+          <button
+            type="button"
+            class="inline-flex min-h-8 items-center justify-center rounded-[0.7rem] border border-border bg-surface px-3 text-[0.8rem] font-semibold text-text cursor-pointer disabled:opacity-45"
+            :disabled="busy"
+            :data-test="`volume-edit-${vol.id}`"
+            @click="activeEditVolume = vol"
+          >
+            {{ t('storageVolumes.actions.edit') }}
           </button>
           <button
             v-if="!vol.isDefaultIngestTarget && vol.isEnabled && vol.accessMode === 'read_write'"
@@ -347,6 +390,12 @@
       </article>
     </div>
 
+    <VolumeEditModal
+      v-if="activeEditVolume"
+      :volume="activeEditVolume"
+      @close="activeEditVolume = null"
+      @saved="handleEditSaved"
+    />
     <VolumeRebindModal
       v-if="activeRebindVolume"
       mode="single"
@@ -387,8 +436,12 @@ import {
 } from '../../api/storage-volumes';
 import { useAppStore } from '../../stores/app';
 import { useAuthStore } from '../../stores/auth';
+import VolumeEditModal from './VolumeEditModal.vue';
 import VolumeRebindModal from './VolumeRebindModal.vue';
 import CreatorVolumeRebindModal from './CreatorVolumeRebindModal.vue';
+
+const LOW_SPACE_FREE_THRESHOLD_BYTES = 50 * 1024 ** 3;
+const LOW_SPACE_USED_PERCENT_THRESHOLD = 90;
 
 const emit = defineEmits<{ changed: [] }>();
 const { t } = useI18n();
@@ -401,6 +454,7 @@ const busy = ref(false);
 const error = ref('');
 const notice = ref('');
 const showAddForm = ref(false);
+const activeEditVolume = ref<AdminStorageVolumeItem | null>(null);
 const activeRebindVolume = ref<AdminStorageVolumeItem | null>(null);
 const batchRebindOpen = ref(false);
 const activeCreatorCandidate = ref<RebindCandidateItem | null>(null);
@@ -415,6 +469,63 @@ const addForm = reactive({
 });
 
 const volumes = computed(() => data.value?.volumes ?? []);
+
+function formatCapacityBytes(bytes: number): string {
+  if (bytes >= 1024 ** 4) {
+    return `${(bytes / 1024 ** 4).toFixed(2)} TiB`;
+  }
+  if (bytes >= 1024 ** 3) {
+    return `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+  }
+  if (bytes >= 1024 ** 2) {
+    return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(1)} KiB`;
+  }
+  return `${Math.round(bytes)} B`;
+}
+
+function resolveVolumeCapacity(vol: AdminStorageVolumeItem): {
+  freeBytes: number;
+  totalBytes: number;
+  usedPercent: number;
+} | null {
+  if (
+    typeof vol.freeBytes !== 'number'
+    || typeof vol.totalBytes !== 'number'
+    || !Number.isFinite(vol.freeBytes)
+    || !Number.isFinite(vol.totalBytes)
+    || vol.totalBytes <= 0
+    || vol.freeBytes < 0
+  ) {
+    return null;
+  }
+  const clampedFree = Math.min(vol.freeBytes, vol.totalBytes);
+  const usedBytes = Math.max(0, vol.totalBytes - clampedFree);
+  const usedPercent = Math.min(100, Math.max(0, Math.round((usedBytes / vol.totalBytes) * 100)));
+  return { freeBytes: clampedFree, totalBytes: vol.totalBytes, usedPercent };
+}
+
+function formatVolumeCapacity(vol: AdminStorageVolumeItem): string {
+  const cap = resolveVolumeCapacity(vol);
+  if (!cap) {
+    return t('storageVolumes.stats.capacityUnavailable');
+  }
+  return t('storageVolumes.stats.capacityValue', {
+    free: formatCapacityBytes(cap.freeBytes),
+    total: formatCapacityBytes(cap.totalBytes),
+    percent: cap.usedPercent
+  });
+}
+
+function isLowSpaceVolume(vol: AdminStorageVolumeItem): boolean {
+  const cap = resolveVolumeCapacity(vol);
+  if (!cap) {
+    return false;
+  }
+  return cap.freeBytes < LOW_SPACE_FREE_THRESHOLD_BYTES || cap.usedPercent >= LOW_SPACE_USED_PERCENT_THRESHOLD;
+}
 
 function stateBadgeClass(vol: AdminStorageVolumeItem): string {
   if (vol.blocked) {
@@ -553,6 +664,15 @@ async function removeSecondaryVolume(vol: AdminStorageVolumeItem) {
   } finally {
     busy.value = false;
   }
+}
+
+async function handleEditSaved(updated: AdminStorageVolumeItem) {
+  activeEditVolume.value = null;
+  error.value = '';
+  await loadVolumes();
+  await appStore.fetchStats({ background: true });
+  emit('changed');
+  notice.value = t('storageVolumes.editModal.savedNotice', { name: updated.displayName });
 }
 
 async function handleRebindCommitted() {

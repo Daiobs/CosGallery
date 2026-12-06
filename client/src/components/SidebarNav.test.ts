@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { nextTick } from 'vue';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import SidebarNav from './SidebarNav.vue';
+import TopNav from './TopNav.vue';
 import { usePlacesStore } from '../stores/places';
 import { useFoldersStore } from '../stores/folders';
 import { useAppStore } from '../stores/app';
@@ -437,5 +438,36 @@ describe('gallery statistics placement', () => {
     expect(badge.classes()).toContain('text-text');
     expect(badge.classes()).not.toContain('bg-white/12');
     expect(badge.classes()).not.toContain('text-white/86');
+  });
+
+  it('uses localized nav.creatorAdmission label across zh/en/es in both SidebarNav and TopNav', async () => {
+    const { sidebar, router } = await setup();
+    useAuthStore().$patch({
+      role: 'admin',
+      authenticated: true,
+      enabled: true,
+      capabilities: { canAccessSettings: true }
+    });
+    const topNav = mount(TopNav, { global: { plugins: [router] } });
+    await flushPromises();
+
+    await sidebar.get('button[aria-haspopup="menu"]').trigger('click');
+    await topNav.get('button[aria-haspopup="menu"]').trigger('click');
+
+    const expectedByLocale = [
+      ['zh', '博主入库'],
+      ['en', 'Creator admission'],
+      ['es', 'Admisión de creadores']
+    ] as const;
+
+    for (const [locale, expectedLabel] of expectedByLocale) {
+      i18n.global.locale.value = locale;
+      await nextTick();
+      expect(sidebar.get('a[href="/creator-admission"]').text()).toBe(expectedLabel);
+      expect(topNav.get('a[href="/creator-admission"]').text()).toBe(expectedLabel);
+    }
+
+    i18n.global.locale.value = 'zh';
+    topNav.unmount();
   });
 });

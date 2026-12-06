@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import CostuanWorkspace from './CostuanWorkspace.vue';
 import { fetchDownloadCreators, fetchDownloadTaskPage, fetchMetadataCreators } from '../api/creator-sync';
+import { fetchSourceReuse } from '../api/source-reuse';
 import {
   fetchArchiveBridgeStatus,
   fetchLocalIngestJobs,
@@ -22,6 +23,9 @@ vi.mock('../api/creator-sync', () => ({
   fetchDownloadCreators: vi.fn(),
   fetchDownloadTaskPage: vi.fn(),
   fetchMetadataCreators: vi.fn()
+}));
+vi.mock('../api/source-reuse', () => ({
+  fetchSourceReuse: vi.fn()
 }));
 vi.mock('../api/gallery', () => ({
   fetchArchiveBridgeStatus: vi.fn(),
@@ -216,5 +220,40 @@ describe('CostuanWorkspace UX quick-wins', () => {
     await link.trigger('click');
     await flushPromises();
     expect(router.currentRoute.value.fullPath).toBe('/creator-admission/review?kind=stage3&jobId=77&creatorId=19');
+  });
+
+  it('mounts read-only SourceReuseReview collapsed by default in Stage 1 with zero requests until expanded', async () => {
+    vi.mocked(fetchSourceReuse).mockResolvedValue({
+      items: [
+        {
+          collectionId: 10,
+          sourceOrder: '001',
+          creatorName: '测试博主',
+          rawTitle: '已满足作品',
+          status: 'existing',
+          reason: '本地已有可靠对应作品'
+        }
+      ],
+      total: 1,
+      page: 1,
+      limit: 20,
+      hasMore: false
+    });
+
+    const { wrapper } = await mountWorkspace('source');
+    await flushPromises();
+
+    const details = wrapper.findAll('details').find((el) => el.text().includes('本地作品与来源关联说明（只读）'));
+    expect(details).toBeDefined();
+    expect((details!.element as HTMLDetailsElement).open).toBe(false);
+    expect(fetchSourceReuse).not.toHaveBeenCalled();
+
+    (details!.element as HTMLDetailsElement).open = true;
+    await details!.trigger('toggle');
+    await flushPromises();
+
+    expect(fetchSourceReuse).toHaveBeenCalledExactlyOnceWith(1);
+    expect(details!.text()).toContain('测试博主 · 已满足作品');
+    expect(details!.text()).toContain('本地已有无需获取');
   });
 });

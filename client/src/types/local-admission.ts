@@ -10,6 +10,8 @@ export interface AdmissionVolumeOption {
   state: string;
   online: boolean;
   writable: boolean;
+  localAdmissionReady?: boolean;
+  stage3ArchiveReady?: boolean;
   stagingConfigured: boolean;
   canDirectWebIngest: boolean;
   webIngestDisabledReason: string | null;

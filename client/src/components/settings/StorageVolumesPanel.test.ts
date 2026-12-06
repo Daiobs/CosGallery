@@ -63,6 +63,10 @@ function makeVolume(
     lastVerifiedAt: '2026-12-05T00:00:00.000Z',
     lastSeenOnlineAt: '2026-12-05T00:00:00.000Z',
     lastOfflineDetectedAt: null,
+    freeBytes: 1_500 * 1024 ** 3,
+    totalBytes: 4_000 * 1024 ** 3,
+    localAdmissionReady: true,
+    stage3ArchiveReady: true,
     stagingConfigured: true,
     canDirectWebIngest: true,
     webIngestDisabledReason: null,
@@ -88,6 +92,10 @@ function makeVolumesResponse(
     isDefaultIngestTarget: false,
     indexedFolderCount: 40,
     indexedImageCount: 1200,
+    freeBytes: 800 * 1024 ** 3,
+    totalBytes: 2_000 * 1024 ** 3,
+    localAdmissionReady: false,
+    stage3ArchiveReady: false,
     stagingConfigured: false,
     canDirectWebIngest: false,
     webIngestDisabledReason: '当前支持扫描/浏览/手工搬盘，暂不支持网页直连入库（配置同盘暂存目录后启用）'
@@ -842,6 +850,151 @@ describe('Wave 6 #6C Frontend: StorageVolumesPanel, Multi-Volume Admission & Off
     const noticeText = wrapper.get('[data-test="storage-volumes-notice"]').text();
     expect(noticeText).toContain('MovedCreator');
     expect(noticeText).toContain('检测到 3/10 个抽样文件存在跨文件系统时间戳漂移');
+
+    wrapper.unmount();
+  });
+
+  it('renders formatted capacity, low-space warning, null fallback, and dual readiness split without false yellow warnings', async () => {
+    const volHealthy = makeVolume({
+      id: 1,
+      freeBytes: 1.5 * 1024 ** 4,
+      totalBytes: 4 * 1024 ** 4,
+      localAdmissionReady: true,
+      stage3ArchiveReady: true,
+      waitingRootLabel: 'G:\\…\\WaitingA',
+      processingRootLabel: 'G:\\…\\ProcessingA'
+    });
+    const volLocalOnlyLowSpace = makeVolume({
+      id: 2,
+      volumeUuid: 'vol-uuid-2',
+      slug: 'disk-b',
+      displayName: 'Secondary Local-Ready Disk',
+      rootLabel: 'Z:\\…\\LibraryB',
+      isPrimary: false,
+      isDefaultIngestTarget: false,
+      waitingRootConfigured: true,
+      waitingRootLabel: 'Z:\\…\\WaitingB',
+      processingRootConfigured: false,
+      processingRootLabel: null,
+      freeBytes: 40 * 1024 ** 3, // < 50 GiB -> low space warning
+      totalBytes: 2 * 1024 ** 4,
+      localAdmissionReady: true,
+      stage3ArchiveReady: false,
+      stagingConfigured: false,
+      canDirectWebIngest: true,
+      webIngestDisabledReason: null
+    });
+    const volOffline = makeVolume({
+      id: 3,
+      volumeUuid: 'vol-uuid-3',
+      slug: 'disk-c',
+      displayName: 'Offline Cold Disk',
+      rootLabel: 'Y:\\…\\LibraryC',
+      isPrimary: false,
+      isDefaultIngestTarget: false,
+      online: false,
+      offlinePreserved: true,
+      state: 'offline_preserved',
+      waitingRootConfigured: false,
+      waitingRootLabel: null,
+      processingRootConfigured: false,
+      processingRootLabel: null,
+      freeBytes: null,
+      totalBytes: null,
+      localAdmissionReady: false,
+      stage3ArchiveReady: false,
+      stagingConfigured: false,
+      canDirectWebIngest: false,
+      webIngestDisabledReason: '目标存储卷当前离线，暂不支持入库。'
+    });
+
+    vi.spyOn(storageVolumesApi, 'fetchAdminStorageVolumes').mockResolvedValue(
+      makeVolumesResponse({ volumes: [volHealthy, volLocalOnlyLowSpace, volOffline] })
+    );
+
+    const wrapper = mount(StorageVolumesPanel);
+    await flushPromises();
+
+    // Healthy primary volume: formatted TiB capacity, no low-space badge, dual ready + redacted labels
+    expect(wrapper.get('[data-test="volume-capacity-1"]').text()).toContain('可用 1.50 TiB / 共 4.00 TiB（已用 63%）');
+    expect(wrapper.find('[data-test="volume-low-space-1"]').exists()).toBe(false);
+    expect(wrapper.get('[data-test="volume-local-admission-ready-1"]').text()).toContain('就绪');
+    expect(wrapper.get('[data-test="volume-local-admission-ready-1"]').text()).toContain('G:\\…\\WaitingA');
+    expect(wrapper.get('[data-test="volume-stage3-ready-1"]').text()).toContain('就绪');
+    expect(wrapper.get('[data-test="volume-stage3-ready-1"]').text()).toContain('G:\\…\\ProcessingA');
+
+    // Secondary volume with waitingRootPath only (localAdmissionReady=true, stage3ArchiveReady=false):
+    // must NOT show the yellow no-staging warning; shows gentle low-space badge & lightweight stage3 hint
+    expect(wrapper.get('[data-test="volume-capacity-2"]').text()).toContain('可用 40.0 GiB / 共 2.00 TiB（已用 98%）');
+    expect(wrapper.find('[data-test="volume-low-space-2"]').exists()).toBe(true);
+    expect(wrapper.get('[data-test="volume-local-admission-ready-2"]').text()).toContain('就绪');
+    expect(wrapper.get('[data-test="volume-local-admission-ready-2"]').text()).toContain('Z:\\…\\WaitingB');
+    expect(wrapper.get('[data-test="volume-stage3-ready-2"]').text()).toContain('未就绪');
+    expect(wrapper.find('[data-test="storage-volume-no-staging-hint-2"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="storage-volume-stage3-hint-2"]').exists()).toBe(true);
+
+    // Offline volume with null capacity degrades safely to "—" and no low-space badge
+    expect(wrapper.get('[data-test="volume-capacity-3"]').text()).toContain('—');
+    expect(wrapper.find('[data-test="volume-low-space-3"]').exists()).toBe(false);
+
+    wrapper.unmount();
+  });
+
+  it('opens VolumeEditModal without prefilling redacted path labels, omits blank paths, and sends explicit null when cleared', async () => {
+    const overview = makeVolumesResponse();
+    const fetchSpy = vi.spyOn(storageVolumesApi, 'fetchAdminStorageVolumes').mockResolvedValue(overview);
+    const updateSpy = vi.spyOn(storageVolumesApi, 'updateStorageVolume').mockImplementation(async (id, patch) => ({
+      ok: true,
+      volume: makeVolume({ id, displayName: patch.displayName ?? 'Primary Disk A', accessMode: patch.accessMode ?? 'read_write' })
+    }));
+    const statsSpy = vi.spyOn(useAppStore(), 'fetchStats').mockResolvedValue();
+
+    const wrapper = mount(StorageVolumesPanel);
+    await flushPromises();
+
+    // Open Edit modal for Volume 1 (which has redacted waitingRootLabel & processingRootLabel)
+    await wrapper.get('[data-test="volume-edit-1"]').trigger('click');
+    const modal = wrapper.get('[data-test="volume-edit-modal"]');
+
+    // CRITICAL security invariant: redacted labels shown as read-only text, NEVER prefilled into inputs
+    expect(modal.get('[data-test="edit-volume-waiting-current"]').text()).toContain('G:\\…\\WaitingA');
+    expect(modal.get('[data-test="edit-volume-processing-current"]').text()).toContain('G:\\…\\ProcessingA');
+    expect((modal.get('[data-test="edit-volume-waiting-root"]').element as HTMLInputElement).value).toBe('');
+    expect((modal.get('[data-test="edit-volume-processing-root"]').element as HTMLInputElement).value).toBe('');
+    expect(modal.get('[data-test="edit-volume-submit"]').attributes('disabled')).toBeDefined();
+
+    // 1) Update only displayName & accessMode while leaving path inputs blank -> PATCH omits waitingRootPath/processingRootPath
+    await modal.get('[data-test="edit-volume-name"]').setValue('Renamed Primary');
+    await modal.get('[data-test="edit-volume-access-mode"]').setValue('read_only_archive');
+    expect(modal.get('[data-test="edit-volume-submit"]').attributes('disabled')).toBeUndefined();
+    await modal.get('form').trigger('submit');
+    await flushPromises();
+
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    expect(updateSpy).toHaveBeenCalledWith(1, {
+      displayName: 'Renamed Primary',
+      accessMode: 'read_only_archive'
+    });
+    expect(wrapper.find('[data-test="volume-edit-modal"]').exists()).toBe(false);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(statsSpy).toHaveBeenCalledWith({ background: true });
+    expect(wrapper.emitted('changed')).toHaveLength(1);
+    expect(wrapper.get('[data-test="storage-volumes-notice"]').text()).toContain('Renamed Primary');
+
+    // 2) Reopen Edit modal -> explicitly clear waitingRootPath & set new processingRootPath
+    await wrapper.get('[data-test="volume-edit-1"]').trigger('click');
+    const modal2 = wrapper.get('[data-test="volume-edit-modal"]');
+    await modal2.get('[data-test="edit-volume-clear-waiting"]').setValue(true);
+    expect(modal2.get('[data-test="edit-volume-waiting-root"]').attributes('disabled')).toBeDefined();
+    await modal2.get('[data-test="edit-volume-processing-root"]').setValue('G:\\NewProcessingA');
+    await modal2.get('form').trigger('submit');
+    await flushPromises();
+
+    expect(updateSpy).toHaveBeenLastCalledWith(1, {
+      waitingRootPath: null,
+      processingRootPath: 'G:\\NewProcessingA'
+    });
+    expect(wrapper.emitted('changed')).toHaveLength(2);
 
     wrapper.unmount();
   });

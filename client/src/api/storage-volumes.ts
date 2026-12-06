@@ -36,6 +36,10 @@ export interface AdminStorageVolumeItem {
   lastVerifiedAt: string | null;
   lastSeenOnlineAt: string | null;
   lastOfflineDetectedAt: string | null;
+  freeBytes: number | null;
+  totalBytes: number | null;
+  localAdmissionReady: boolean;
+  stage3ArchiveReady: boolean;
   stagingConfigured: boolean;
   canDirectWebIngest: boolean;
   webIngestDisabledReason: string | null;

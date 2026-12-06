@@ -15,14 +15,14 @@
         <label v-else>目标存储卷
           <select v-model.number="selectedVolumeId" :disabled="busy || directoryLoading" data-test="admission-target-volume-select" @change="onTargetVolumeChange">
             <option v-for="vol in availableVolumes" :key="vol.id" :value="vol.id">
-              {{ vol.displayName }}{{ !vol.online ? ' · 离线' : !vol.canDirectWebIngest ? ' · 仅扫描/浏览' : vol.isDefaultIngestTarget ? ' · 默认入库卷' : '' }}
+              {{ vol.displayName }}{{ !vol.online ? ' · 离线' : !(vol.localAdmissionReady ?? vol.canDirectWebIngest) ? ' · 仅扫描/浏览' : vol.isDefaultIngestTarget ? ' · 默认入库卷' : '' }}
             </option>
           </select>
         </label>
       </div>
       <p v-if="volumeDirectIngestDisabledReason" class="warning" role="status" data-test="admission-volume-disabled-hint">{{ volumeDirectIngestDisabledReason }}</p>
-      <p class="waiting-location">等待区：{{ settings ? (settings.waitingRoot || '未配置，请打开设置') : '尚未读取' }} <span v-if="directoryLoading"> · 正在读取…</span><span v-else-if="directoryError"> · 读取失败，保留上次资料</span><span v-else-if="directories"> · 已读取 {{ directories.items.length }} 个目录</span></p>
-      <details :open="!!settings&&!settings.waitingRoot"><summary>等待区设置与目录规则</summary><p v-if="settings" class="hint">正式图库：{{ settings.galleryRoot }}</p><form @submit.prevent="saveRoot"><label>已解压等待区根目录<input v-model="waitingRoot" required placeholder="本机服务允许的等待区" /></label><button :disabled="busy">保存等待区</button></form><p class="hint">这里只配置等待区，不开放任意磁盘浏览。源与正式图库必须支持既有同卷移动。</p></details>
+      <p class="waiting-location" data-test="admission-waiting-location">等待区：{{ displayedWaitingRoot }} <span v-if="directoryLoading"> · 正在读取…</span><span v-else-if="directoryError"> · 读取失败，保留上次资料</span><span v-else-if="directories"> · 已读取 {{ directories.items.length }} 个目录</span></p>
+      <details :open="waitingRootDetailsOpen"><summary>等待区设置与目录规则</summary><p v-if="settings && (!effectiveVolume || effectiveVolume.isPrimary)" class="hint">正式图库：{{ settings.galleryRoot }}</p><form @submit.prevent="saveRoot"><label>已解压等待区根目录<input v-model="waitingRoot" :disabled="busy || !!waitingRootSaveDisabledReason" required placeholder="本机服务允许的等待区" data-test="admission-waiting-root-input" /></label><button :disabled="busy || !!waitingRootSaveDisabledReason" data-test="admission-save-waiting-root">保存等待区</button></form><p v-if="waitingRootSaveDisabledReason" class="warning" role="status" data-test="admission-waiting-save-disabled">{{ waitingRootSaveDisabledReason }}</p><p class="hint">这里只配置等待区，不开放任意磁盘浏览。源与正式图库必须支持既有同卷移动。</p></details>
       <div class="actions"><button :disabled="busy" @click="browse()">返回等待区</button><strong>{{ parent || '选择本批博主文件夹' }}</strong><button :disabled="busy" @click="browse(parent || undefined)">刷新当前目录</button></div>
       <p v-if="directoryLoading" role="status">正在列出当前层级…</p>
       <template v-if="directories && !parent"><div class="directory-list"><button v-for="dir in directories.items" :key="dir.name" :disabled="busy || !dir.selectable" @click="browse(dir.name)"><strong>{{ dir.name }}</strong><small>{{ dir.matchesSelectedCreator ? '名称 / 已登记别名匹配当前博主' : dir.matchedCreatorIds.length ? '匹配其他规范身份，请核对；不会新建博主' : '名称未自动对应；将以本页规范博主预览' }}</small><small v-if="dir.reason">{{ dir.reason }}</small></button></div></template>
@@ -30,7 +30,7 @@
       <AdmissionErrorNotice v-if="directoryError" :error="directoryError" message="目录读取失败，当前未能确认目录范围，请重新读取。" /><p v-else-if="!directoryLoading&&directories&&!directories.items.length" class="empty-state">当前层级没有目录。请先在已配置等待区准备已解压的博主与作品目录，再刷新当前目录；只读取这一层，不递归扫描旧图库。</p>
       <details><summary>补充来源（可选）<span v-if="sourceEvidenceId"> · 已带入来源资料</span></summary><label>本批来源资料（可选）<select v-model="sourceEvidenceId" :disabled="busy"><option :value="null">无来源资料，本地先接纳</option><option v-for="source in sources" :key="source.id" :value="source.id">{{ source.pageTitle || source.platform }} · {{ time(source.observedAt) }}</option></select></label><div v-if="sourceHasMore" class="actions"><button :disabled="busy" @click="loadSources(sourcePage + 1)">更多本博主资料</button></div><p class="hint">批次来源只说明文件出处，不代表精确作品对应或下载需求已满足。</p></details>
       <p class="hint">复制 / 解压完成后再检查。下一步盘点所选文件并保存预览草稿，最终确认前不执行入库。</p>
-      <div v-if="directories?.items.length" class="stage-actions"><div><span>将检查 {{ selectedNames.length }} 个目录</span><p v-if="previewBlockReason" id="single-preview-reason" class="action-reason">{{ previewBlockReason }}</p></div><button class="primary" data-test="admission-preview" aria-describedby="single-preview-reason" :disabled="busy || directoryLoading || !!directoryError || !!volumeDirectIngestDisabledReason || !parent || !selectedNames.length" @click="preview">{{ busy ? '正在检查所选图集…' : '下一步：检查所选图集' }}</button></div>
+      <div v-if="directories?.items.length" class="stage-actions"><div><span>将检查 {{ selectedNames.length }} 个目录</span><p v-if="previewBlockReason" id="single-preview-reason" class="action-reason">{{ previewBlockReason }}</p></div><button class="primary" data-test="admission-preview" aria-describedby="single-preview-reason" :disabled="busy || directoryLoading || !!directoryError || !!volumeDirectIngestDisabledReason || !!tooManyDirectoriesReason || !parent || !selectedNames.length" @click="preview">{{ busy ? '正在检查所选图集…' : '下一步：检查所选图集' }}</button></div>
     </section>
     <template v-if="batch">
       <section class="panel" aria-label="批次状态"><div class="section-heading"><h2>{{ stateLabel(batch.state) }}</h2><button :disabled="busy" @click="refreshBatch()">读取最新状态</button></div><p v-if="batch.state!=='draft'" data-test="admission-execution-totals">{{ admissionExecutionSummary(batch.totals, items) }}</p><p v-else>{{ batch.totals.selected }} 确认接纳 · {{ batch.totals.skipped }} 跳过 · {{ batch.totals.deferred }} 暂缓</p><AdmissionCurrentTotals :totals="batch.currentTotals" /><p v-if="active" role="status">服务端正在执行。关闭页面不会取消；稍后通过“最近导入批次”继续查看。{{ pollFailures ? '暂时无法刷新，可手动读取最新状态。' : '' }}</p><p v-if="queueNotice" role="status" data-test="admission-queue-notice">{{ queueNotice }}</p><AdmissionErrorNotice :error="batch.error" :message="batch.errorMessage"><AdmissionBlockingBatchLink :batch="batch" /></AdmissionErrorNotice><details><summary>技术详情</summary><dl><dt>批次</dt><dd>{{ batch.id }}</dd><dt>原计划</dt><dd>{{ batch.planId || '尚未确认' }}</dd><dt>更新时间</dt><dd>{{ batch.updatedAt }}</dd><dt>输入根目录</dt><dd>{{ batch.inputRoot }}</dd></dl></details></section>
@@ -69,6 +69,7 @@ import { admissionExecutionSummary, admissionItemPhase, admissionQueueNotice } f
 
 import { admissionAction, admissionPayload, isAdmissionCompletedLater, isAdmissionSafeCandidate, validateAdmissionSelection } from '../utils/admission-ui';
 import * as api from '../api/local-admission';
+import { updateStorageVolume } from '../api/storage-volumes';
 import { fetchSourceEvidence } from '../api/source-evidence';
 import type { SourceEvidenceObservation } from '../api/source-evidence';
 import { RequestError } from '../api/http';
@@ -76,6 +77,7 @@ import type { AdmissionAction, AdmissionActionKind, AdmissionBatch, AdmissionDir
 const { route, current: routeCurrent, router } = useAdmissionRoute('local-admission', route => String(route.params.creatorId));
 const creatorId = computed(() => Number(route.params.creatorId));
 const creatorName = ref(''), settings = ref<AdmissionSettings | null>(null), directories = ref<AdmissionDirectories | null>(null), waitingRoot = ref(''), selectedVolumeId = ref<number | null>(null), parent = ref(''), selectedNames = ref<string[]>([]);
+const MAX_DIRECTORIES_PER_CREATOR = 500;
 const availableVolumes = computed(() => settings.value?.volumes ?? []);
 const creatorOwningVolumeId = computed(() => directories.value?.creator?.owningVolumeId ?? null);
 const effectiveVolume = computed(() => {
@@ -86,18 +88,53 @@ const volumeDirectIngestDisabledReason = computed(() => {
   if (directories.value?.creator?.owningVolumeCanDirectWebIngest === false) {
     return directories.value.creator.owningVolumeDisabledReason || '当前支持扫描/浏览/手工搬盘，暂不支持网页直连入库（配置同盘暂存目录后启用）';
   }
-  if (effectiveVolume.value && !effectiveVolume.value.canDirectWebIngest) {
+  if (effectiveVolume.value && !(effectiveVolume.value.localAdmissionReady ?? effectiveVolume.value.canDirectWebIngest)) {
     return effectiveVolume.value.webIngestDisabledReason || '当前支持扫描/浏览/手工搬盘，暂不支持网页直连入库（配置同盘暂存目录后启用）';
   }
   return '';
 });
+const waitingRootSaveDisabledReason = computed(() => {
+  const vol = effectiveVolume.value;
+  if (!vol || vol.isPrimary) return '';
+  if (!vol.isEnabled) return '该存储卷已停用（冻结只读），无法修改等待区路径。';
+  if (!vol.online) return '该存储卷当前离线或受阻，上线后方可配置等待区路径。';
+  if (vol.accessMode !== 'read_write' || !vol.isWritable || !vol.writable) return '该存储卷为只读归档或不可写，无法配置等待区路径。';
+  return '';
+});
+const displayedWaitingRoot = computed(() => {
+  if (!settings.value && !directories.value) return '尚未读取';
+  const vol = effectiveVolume.value;
+  const dirMatchesVolume = !!directories.value && (vol == null || directories.value.targetVolumeId == null || directories.value.targetVolumeId === vol.id);
+  if (dirMatchesVolume && directories.value!.root) {
+    return directories.value!.root;
+  }
+  if (vol && !vol.isPrimary) {
+    if (waitingRootSaveDisabledReason.value) return waitingRootSaveDisabledReason.value;
+    if (!(vol.localAdmissionReady ?? vol.canDirectWebIngest)) return '未配置，请在下方设置此卷的同盘等待区';
+    return '待读取';
+  }
+  return settings.value?.waitingRoot || '未配置，请打开设置';
+});
+const waitingRootDetailsOpen = computed(() => {
+  if (!settings.value) return false;
+  const vol = effectiveVolume.value;
+  if (vol && !vol.isPrimary) {
+    return !(vol.localAdmissionReady ?? vol.canDirectWebIngest) && !waitingRootSaveDisabledReason.value;
+  }
+  return !settings.value.waitingRoot;
+});
+const tooManyDirectoriesReason = computed(() =>
+  selectedNames.value.length > MAX_DIRECTORIES_PER_CREATOR
+    ? `当前已选 ${selectedNames.value.length} 个作品目录，超过单批上限（${MAX_DIRECTORIES_PER_CREATOR} 个），请分批选择后再检查。`
+    : ''
+);
 const sources = ref<SourceEvidenceObservation[]>([]), sourceEvidenceId = ref<number | null>(null), sourcePage = ref(1), sourceHasMore = ref(false);
 const batch = ref<AdmissionBatch | null>(null), items = ref<AdmissionItem[]>([]), recent = ref<AdmissionBatch[]>([]), actions = reactive<Record<string, AdmissionAction>>({}), selectedWorks = reactive<Record<string, AdmissionWork>>({});
 const busy = ref(false), directoryLoading = ref(false), itemsLoading = ref(false), error = ref(''), notice = ref(''), group = ref('all'), page = ref(1), pickerKey = ref<string | null>(null), acceptExistingVersion = computed(() => pending.value?.acceptExistingVersion ?? true), showConfirmation = ref(false), confirmChecked = ref(false), adsChecked = ref(false), showResume = ref(false);
 const repreviewKeys = ref<string[]>([]), showCompletedResults=ref(false), recentLoading=ref(false),recentRead=ref(false),recentError=ref(''),directoryError=ref('');
 let recentRequest=0;
 const attentionBatches=computed(()=>recent.value.filter(entry=>['queued','running','interrupted'].includes(entry.state)).slice(0,3));
-const previewBlockReason=computed(()=>volumeDirectIngestDisabledReason.value||(busy.value?'正在处理当前请求，请稍候。':directoryLoading.value?'正在读取目录，请稍候。':directoryError.value?'目录读取失败，请刷新当前目录后继续。':!parent.value?'先选择本博主的等待区文件夹。':!selectedNames.value.length?'尚未选择作品目录。':''));
+const previewBlockReason=computed(()=>volumeDirectIngestDisabledReason.value||tooManyDirectoriesReason.value||(busy.value?'正在处理当前请求，请稍候。':directoryLoading.value?'正在读取目录，请稍候。':directoryError.value?'目录读取失败，请刷新当前目录后继续。':!parent.value?'先选择本博主的等待区文件夹。':!selectedNames.value.length?'尚未选择作品目录。':''));
 const confirmationBlockReason=computed(()=>busy.value?'正在处理当前请求。':itemsLoading.value?'正在读取预览摘要。':hasLaterCompletion.value?'旧范围有后续完成项，请查看后续结果。':!items.value.length?'当前没有已读取的预览目录。':'');
 const executeBlockReason=computed(()=>busy.value?'正在提交，请勿重复操作。':selectionError.value||(!confirmChecked.value?'请核对并确认目录范围及作品选择。':adsCount.value&&!adsChecked.value?'请另行确认列出的具体广告处置。':''));
 const needsAttention=(item:AdmissionItem)=>!!item.currentDisposition||item.group!=='A'||actionFor(item).action==='defer';
@@ -165,15 +202,37 @@ async function loadItems(id: string, current = generation) {
   } finally {if(current===generation)itemsLoading.value=false;}
 }
 async function loadRecent() { const id=creatorId.value,request=++recentRequest;recentLoading.value=true;recentError.value='';try { const result=await api.fetchAdmissionBatches(id); if(!disposed&&request===recentRequest&&id===creatorId.value){recent.value=result.items;recentRead.value=true;} } catch(cause) { if(request===recentRequest&&!disposed)recentError.value=cause instanceof Error?cause.message:'入库记录读取失败'; } finally {if(request===recentRequest&&!disposed)recentLoading.value=false;} }
-async function browse(next?: string) { if(busy.value)return; directoryLoading.value=true; directoryError.value=''; error.value=''; const current=generation, request=++directoryRequest; try { const targetVolId = creatorOwningVolumeId.value ?? selectedVolumeId.value; const result=targetVolId != null ? await api.fetchAdmissionDirectories(creatorId.value,next,targetVolId) : await api.fetchAdmissionDirectories(creatorId.value,next); if(current!==generation||request!==directoryRequest||disposed)return; directories.value=result; creatorName.value=result.creator.name; if(result.targetVolumeId != null) selectedVolumeId.value = result.targetVolumeId; parent.value=next??''; selectedNames.value=[];  } catch(cause) { if(current===generation&&request===directoryRequest){directoryError.value=cause instanceof Error?cause.message:'目录读取失败';error.value=directoryError.value;} } finally { if(current===generation&&request===directoryRequest)directoryLoading.value=false; } }
-async function onTargetVolumeChange() { if(busy.value||directoryLoading.value)return; await browse(); }
+async function browse(next?: string) { if(busy.value)return; directoryLoading.value=true; directoryError.value=''; error.value=''; const current=generation, request=++directoryRequest; try { const targetVolId = creatorOwningVolumeId.value ?? selectedVolumeId.value; const result=targetVolId != null ? await api.fetchAdmissionDirectories(creatorId.value,next,targetVolId) : await api.fetchAdmissionDirectories(creatorId.value,next); if(current!==generation||request!==directoryRequest||disposed)return; directories.value=result; creatorName.value=result.creator.name; if(result.targetVolumeId != null) selectedVolumeId.value = result.targetVolumeId; if(result.root) waitingRoot.value = result.root; parent.value=next??''; selectedNames.value=[];  } catch(cause) { if(current===generation&&request===directoryRequest){directoryError.value=cause instanceof Error?cause.message:'目录读取失败';error.value=directoryError.value;} } finally { if(current===generation&&request===directoryRequest)directoryLoading.value=false; } }
+async function onTargetVolumeChange() { if(busy.value||directoryLoading.value)return; directories.value=null; parent.value=''; selectedNames.value=[]; waitingRoot.value=effectiveVolume.value&&!effectiveVolume.value.isPrimary?'':(settings.value?.waitingRoot??''); await browse(); }
 function selectAll() { selectedNames.value=directories.value?.items.filter(dir=>dir.selectable).map(dir=>dir.name)??[]; }
-async function saveRoot() { busy.value=true; error.value=''; try { settings.value=await api.saveAdmissionSettings(waitingRoot.value); } catch(cause) { error.value=cause instanceof Error?cause.message:'等待区设置失败'; } finally { busy.value=false; } if(!error.value)await browse(); }
+async function saveRoot() {
+  const nextRoot=waitingRoot.value.trim();
+  if(busy.value||!nextRoot||waitingRootSaveDisabledReason.value)return;
+  const current=generation;
+  busy.value=true; error.value='';
+  const targetVol=effectiveVolume.value;
+  try {
+    if(targetVol&&!targetVol.isPrimary) {
+      await updateStorageVolume(targetVol.id,{waitingRootPath:nextRoot});
+      if(current!==generation||disposed)return;
+      settings.value=await api.fetchAdmissionSettings();
+      if(current!==generation||disposed)return;
+      if(creatorOwningVolumeId.value==null) selectedVolumeId.value=targetVol.id;
+    } else {
+      const keepVolumeId=selectedVolumeId.value;
+      const updated=await api.saveAdmissionSettings(nextRoot);
+      if(current!==generation||disposed)return;
+      settings.value=updated;
+      if(keepVolumeId!=null&&updated.volumes?.some(vol=>vol.id===keepVolumeId)) selectedVolumeId.value=keepVolumeId;
+    }
+  } catch(cause) { if(current===generation&&!disposed)error.value=cause instanceof Error?cause.message:'等待区设置失败'; } finally { if(current===generation)busy.value=false; }
+  if(current===generation&&!disposed&&!error.value)await browse();
+}
 async function loadSources(next=1) { const current=generation,id=creatorId.value;try { const result=await fetchSourceEvidence(id,next);if(current!==generation||disposed)return; const confirmed=result.items.filter(source=>source.identityState==='confirmed'&&source.creatorId===creatorId.value); sources.value=next===1?confirmed:[...sources.value,...confirmed]; sourcePage.value=next; sourceHasMore.value=next*result.limit<result.total; } catch(cause) { if(current!==generation||disposed)return;notice.value=`可选来源资料暂时无法读取，可先本地接纳：${cause instanceof Error?cause.message:'网络错误'}`; } }
 async function openBatch(id: string) { showCompletedResults.value=false;error.value=''; stopPoll(); const current=++generation;batch.value=null;items.value=[];directories.value=null;pending.value=null;page.value=1;group.value='all';confirmChecked.value=false;adsChecked.value=false; try { const result=await api.fetchAdmissionBatch(id); if(current!==generation||disposed)return; if(result.creatorId!==creatorId.value)throw new Error('批次不属于当前博主'); if(result.collectionId){await router.replace({name:'local-admission-workspace',query:admissionScopeQuery(route.query,{collection:result.collectionId}),hash:route.hash});return;}batch.value=result;repreviewKeys.value=[]; creatorName.value=result.creatorName; for(const key of Object.keys(actions))delete actions[key]; for(const key of Object.keys(selectedWorks))delete selectedWorks[key]; await loadItems(id,current); if(current!==generation||disposed)return;restorePending(); if(result.state!=='draft')rememberPending(null); await router.replace({query:admissionScopeQuery(route.query,{batch:id}),hash:typeof route.query.batch==='string'&&route.query.batch!==id?'':route.hash}); pollFailures.value=0;schedulePoll(); } catch(cause) { if(current===generation)error.value=cause instanceof Error?cause.message:'批次读取失败'; } }
 async function refreshBatch(poll=false) { if(!batch.value)return; const id=batch.value.id,current=generation; try { const result=await api.fetchAdmissionBatch(id); if(current!==generation||disposed)return; const changed=batch.value.updatedAt!==result.updatedAt||batch.value.state!==result.state||JSON.stringify(batch.value.totals)!==JSON.stringify(result.totals)||JSON.stringify(batch.value.currentTotals)!==JSON.stringify(result.currentTotals);batch.value=result; pollFailures.value=0; if(result.state!=='draft')rememberPending(null); if(!poll||changed)await loadItems(id,current); schedulePoll(); } catch(cause) { if(current!==generation)return; pollFailures.value++; if(!poll||pollFailures.value>=3)error.value=cause instanceof Error?cause.message:'状态读取失败'; schedulePoll(); } }
 async function preview() {
-  if(busy.value)return; const token=++mutationToken; busy.value=true;error.value='';
+  if(busy.value||tooManyDirectoriesReason.value)return; const token=++mutationToken; busy.value=true;error.value='';
   try {
     const targetVolId = creatorOwningVolumeId.value ?? selectedVolumeId.value;
     const result=await api.createAdmissionPreview({creatorId:creatorId.value,parent:parent.value,directories:[...selectedNames.value],acceptExistingVersion:acceptExistingVersion.value,...(sourceEvidenceId.value?{sourceEvidenceId:sourceEvidenceId.value}:{}),...(targetVolId != null && availableVolumes.value.length > 0 ? {targetVolumeId:targetVolId}:{})});
@@ -236,8 +295,9 @@ watch(()=>route.params.creatorId,async()=>{
   sourceEvidenceId.value=Number(route.query.sourceEvidenceId)>0?Number(route.query.sourceEvidenceId):null;
   try {
     const result=await api.fetchAdmissionSettings();if(current!==generation||disposed)return;
-    settings.value=result;waitingRoot.value=result.waitingRoot;
+    settings.value=result;
     selectedVolumeId.value=result.volumes?.length?(result.defaultIngestVolumeId??result.volumes[0]!.id):null;
+    waitingRoot.value=effectiveVolume.value&&!effectiveVolume.value.isPrimary?'':result.waitingRoot;
     await Promise.all([loadRecent(),loadSources()]);if(current!==generation||disposed)return;
     const id=typeof route.query.batch==='string'?route.query.batch:'';
     if(id)await openBatch(id);else await browse();
