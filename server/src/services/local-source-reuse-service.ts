@@ -3,6 +3,7 @@ import { existsSync, lstatSync } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { tableExists } from '../db/schema-compat.js';
+import { chunkArray, SQLITE_IN_CHUNK_SIZE } from '../db/sql-chunk-utils.js';
 import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER, PRIMARY_VOLUME_ID } from '../db/storage-volume-bootstrap.js';
 import { normalizeWorkTitle } from '../utils/work-title.js';
 import { isWorkTitleCandidate } from '../utils/work-title-candidate.js';
@@ -43,14 +44,27 @@ export class LocalSourceReuseService {
   const result: PrecomputedLocalAvailabilityMap = new Map();
   const uniqueIds = [...new Set([...creatorIds].filter((id) => Number.isSafeInteger(id) && id > 0))];
   if (uniqueIds.length === 0) return result;
-  const placeholders = uniqueIds.map(() => '?').join(', ');
-  const locals = this.db.prepare(
-   `SELECT l.*, f.is_active AS folder_active, f.root_path, f.volume_id
-    FROM archive_catalog_local_works l
-    JOIN archive_catalog_local_creator_folders f ON f.id = l.local_creator_folder_id
-    LEFT JOIN archive_catalog_works w ON w.id = l.work_id
-    WHERE w.creator_id IN (${placeholders}) OR f.creator_id IN (${placeholders})`
-  ).all(...uniqueIds, ...uniqueIds) as Local[];
+  const localsById = new Map<number, Local>();
+  for (const chunk of chunkArray(uniqueIds, SQLITE_IN_CHUNK_SIZE)) {
+   const placeholders = chunk.map(() => '?').join(', ');
+   const byWorkRows = this.db.prepare(
+    `SELECT l.*, f.is_active AS folder_active, f.root_path, f.volume_id
+     FROM archive_catalog_local_works l
+     JOIN archive_catalog_local_creator_folders f ON f.id = l.local_creator_folder_id
+     JOIN archive_catalog_works w ON w.id = l.work_id
+     WHERE w.creator_id IN (${placeholders})`
+   ).all(...chunk) as Local[];
+   for (const row of byWorkRows) localsById.set(row.id, row);
+
+   const byFolderRows = this.db.prepare(
+    `SELECT l.*, f.is_active AS folder_active, f.root_path, f.volume_id
+     FROM archive_catalog_local_works l
+     JOIN archive_catalog_local_creator_folders f ON f.id = l.local_creator_folder_id
+     WHERE f.creator_id IN (${placeholders})`
+   ).all(...chunk) as Local[];
+   for (const row of byFolderRows) localsById.set(row.id, row);
+  }
+  const locals = [...localsById.values()];
   if (locals.length === 0) return result;
 
   const volumeSnapshot = this.probeVolumesReadOnly();
@@ -265,12 +279,14 @@ export class LocalSourceReuseService {
   if (precomputedAvailability !== undefined) {
    // Inside BEGIN IMMEDIATE: pure DB TOCTOU fingerprint match against outside-tx probe.
    // Never run disk lstatSync or volumeRegistryService.probeSnapshot while holding write lock!
+   // Check frozen-disabled volume state BEFORE fingerprint comparison (baseFp includes is_enabled)
+   // so a volume disabled in the pre-tx window stays offline_preserved rather than failing into review.
+   if (dbCheck.volumeRow && dbCheck.volumeRow.is_enabled === 0) {
+    return 'offline_preserved';
+   }
    const entry = precomputedAvailability.get(l.id);
    if (!entry || entry.fingerprint !== dbCheck.fingerprint) {
     return 'invalid';
-   }
-   if (dbCheck.volumeRow && dbCheck.volumeRow.is_enabled === 0) {
-    return 'offline_preserved';
    }
    return entry.availability;
   }

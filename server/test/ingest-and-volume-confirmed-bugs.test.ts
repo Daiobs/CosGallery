@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -1074,6 +1075,510 @@ describe.sequential('Confirmed Backend Ingest & Multi-Volume Bug Regressions', (
         stagingConfigured: true,
         canDirectWebIngest: true
       });
+    }, 30_000);
+  });
+
+  describe('Red-Team Round 2 Regressions (P1-1, P1-2, P2-1, P2-2, P3-1)', () => {
+    it('P1-1: fails closed on symlink stagingPath, file stagingPath, unmounted drive letter, and cross-device drive root', async () => {
+      const env = await initIsolatedEnv();
+      const { isStagingPathSameDevice, checkSamePhysicalDevice, VolumeManagementError } = await import(
+        '../src/services/volume-management-service.js'
+      );
+
+      const rootStat = fsSync.lstatSync(env.dirs.VOL2_ROOT, { bigint: true });
+
+      // 1) Existing symlink/junction stagingPath must fail closed (both isStagingPathSameDevice & checkSamePhysicalDevice).
+      const linkTarget = path.join(root, 'real-waiting-target');
+      const linkPath = path.join(root, 'symlink-waiting');
+      await fs.mkdir(linkTarget, { recursive: true });
+      await fs.symlink(linkTarget, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+      expect(isStagingPathSameDevice(rootStat, linkPath)).toBe(false);
+      expect(() => checkSamePhysicalDevice(rootStat, linkPath, '分卷等待入库目录')).toThrow(VolumeManagementError);
+      try {
+        checkSamePhysicalDevice(rootStat, linkPath, '分卷等待入库目录');
+      } catch (err) {
+        expect((err as { code?: string }).code).toBe('STORAGE_TOPOLOGY_INVALID');
+      }
+
+      // Symlink ancestor must also fail closed when target child does not exist yet.
+      const childUnderLink = path.join(linkPath, 'child-waiting');
+      expect(isStagingPathSameDevice(rootStat, childUnderLink)).toBe(false);
+      try {
+        checkSamePhysicalDevice(rootStat, childUnderLink, '分卷等待入库目录');
+        expect.unreachable('Expected symlink ancestor to throw');
+      } catch (err) {
+        expect((err as { code?: string }).code).toBe('STORAGE_TOPOLOGY_INVALID');
+      }
+
+      // Existing regular file at stagingPath must fail closed.
+      const regularFileStaging = path.join(root, 'file-not-dir');
+      await fs.writeFile(regularFileStaging, 'not-a-dir');
+      expect(isStagingPathSameDevice(rootStat, regularFileStaging)).toBe(false);
+      try {
+        checkSamePhysicalDevice(rootStat, regularFileStaging, '分卷等待入库目录');
+        expect.unreachable('Expected file stagingPath to throw');
+      } catch (err) {
+        expect((err as { code?: string }).code).toBe('STORAGE_TOPOLOGY_INVALID');
+      }
+
+      // Verify listVolumesForAdminAsync reflects symlink waiting_root_path as NOT ready.
+      env.db.prepare(
+        `INSERT INTO storage_volumes(id,volume_uuid,slug,display_name,driver_kind,root_path,canonical_root_key,is_primary,is_enabled,is_writable,is_default_ingest_target,access_mode,waiting_root_path,processing_root_path,sort_order)
+         VALUES(2,'vol2-symlink-uuid','vol-2-symlink','Vol 2 Symlink','local',?,?,0,1,1,0,'read_write',?,?,2)`
+      ).run(env.dirs.VOL2_ROOT, env.dirs.VOL2_ROOT.toLowerCase(), linkPath, env.dirs.PROCESSING_VOL2);
+      env.volumeRegistryService.invalidateCache(env.db);
+      const overview = await env.volumeManagementService.listVolumesForAdminAsync(env.db);
+      const vol2View = overview.volumes.find((v) => v.id === 2)!;
+      expect(vol2View.localAdmissionReady).toBe(false);
+      expect(vol2View.stagingConfigured).toBe(false);
+      expect(vol2View.canDirectWebIngest).toBe(false);
+
+      // 2) Synthetic Windows drive-root checks via lstatSync spy (deterministic across Windows & Linux CI).
+      const origLstatSync = fsSync.lstatSync.bind(fsSync);
+      const enoent = (target: string) => Object.assign(new Error(`ENOENT: ${target}`), { code: 'ENOENT' });
+      const lstatSpy = vi.spyOn(fsSync, 'lstatSync').mockImplementation(((target: fsSync.PathLike, opts?: unknown) => {
+        const key = String(target);
+        if (key === 'X:\\CosWaiting' || key === 'X:\\') {
+          throw enoent(key);
+        }
+        if (key === 'Z:\\CosWaiting') {
+          throw enoent(key);
+        }
+        if (key === 'Z:\\') {
+          return {
+            isDirectory: () => true,
+            isSymbolicLink: () => false,
+            dev: rootStat.dev + 99n
+          } as unknown as fsSync.BigIntStats;
+        }
+        if (key === 'Y:\\CosWaiting') {
+          throw enoent(key);
+        }
+        if (key === 'Y:\\') {
+          return {
+            isDirectory: () => true,
+            isSymbolicLink: () => false,
+            dev: rootStat.dev
+          } as unknown as fsSync.BigIntStats;
+        }
+        return origLstatSync(target, opts as never);
+      }) as typeof fsSync.lstatSync);
+
+      try {
+        // Non-existent / unmounted drive X:\ -> must fail closed (false / INVALID_INPUT).
+        expect(isStagingPathSameDevice(rootStat, 'X:\\CosWaiting')).toBe(false);
+        try {
+          checkSamePhysicalDevice(rootStat, 'X:\\CosWaiting', '分卷等待入库目录');
+          expect.unreachable('Expected unmounted drive X:\\ to throw INVALID_INPUT');
+        } catch (err) {
+          expect(err).toBeInstanceOf(VolumeManagementError);
+          expect((err as { code?: string }).code).toBe('INVALID_INPUT');
+        }
+
+        // Uncreated direct child under cross-device drive root Z:\ -> lstatSync('Z:\\') must be checked -> false / STAGING_CROSS_DEVICE.
+        expect(isStagingPathSameDevice(rootStat, 'Z:\\CosWaiting')).toBe(false);
+        expect(lstatSpy.mock.calls.some(([arg]) => String(arg) === 'Z:\\')).toBe(true);
+        try {
+          checkSamePhysicalDevice(rootStat, 'Z:\\CosWaiting', '分卷等待入库目录');
+          expect.unreachable('Expected cross-device drive root Z:\\ to throw STAGING_CROSS_DEVICE');
+        } catch (err) {
+          expect(err).toBeInstanceOf(VolumeManagementError);
+          expect((err as { code?: string }).code).toBe('STAGING_CROSS_DEVICE');
+        }
+
+        // Uncreated direct child under same-device drive root Y:\ -> passes cleanly.
+        expect(isStagingPathSameDevice(rootStat, 'Y:\\CosWaiting')).toBe(true);
+        expect(() => checkSamePhysicalDevice(rootStat, 'Y:\\CosWaiting', '分卷等待入库目录')).not.toThrow();
+      } finally {
+        lstatSpy.mockRestore();
+      }
+    }, 30_000);
+
+    it('P1-2: preferIndexedGallery preserves attachment/ad counts, keeps trashed disk media count for reuse integrity, and inspects new unregistered works', async () => {
+      const env = await initIsolatedEnv();
+      const [{ ArchiveCatalogService }, { LocalSourceReuseService }] = await Promise.all([
+        import('../src/services/archive-catalog-service.js'),
+        import('../src/services/local-source-reuse-service.js')
+      ]);
+
+      const gallery = env.dirs.GALLERY_ROOT;
+      const existingWorkDir = path.join(gallery, 'Preserved Creator', 'NO.001 Keep Counts');
+      const img1 = path.join(existingWorkDir, '01.jpg');
+      const img2 = path.join(existingWorkDir, '02.jpg');
+      await writeFileEnsuringDir(img1, tinyJpeg);
+      await writeFileEnsuringDir(img2, tinyJpeg);
+      await writeFileEnsuringDir(path.join(existingWorkDir, 'promo.txt'), 'ad text');
+      await writeFileEnsuringDir(path.join(existingWorkDir, 'bonus.bin'), 'other payload');
+
+      env.db.prepare(
+        `INSERT INTO archive_catalog_creators(id,canonical_name,normalized_name,preference,effective_rating,seed_source,seed_source_creator_id)
+         VALUES(1,'Preserved Creator','preservedcreator','liked','R15','test','p1-2-r2')`
+      ).run();
+
+      const catalog = new ArchiveCatalogService(env.db);
+      await catalog.reconcileLocalRoot(gallery);
+
+      const initialRow = env.db
+        .prepare('SELECT id, local_creator_folder_id, image_count, advertisement_file_count, other_file_count, total_bytes FROM archive_catalog_local_works WHERE is_active = 1')
+        .get() as {
+        id: number;
+        local_creator_folder_id: number;
+        image_count: number;
+        advertisement_file_count: number;
+        other_file_count: number;
+        total_bytes: number;
+      };
+      expect(initialRow).toMatchObject({
+        image_count: 2,
+        advertisement_file_count: 1,
+        other_file_count: 1
+      });
+
+      // Seed folders/images for the existing work, with 02.jpg in-app trashed (is_trashed=1, is_deleted=0).
+      const [stat1, stat2] = await Promise.all([fs.stat(img1), fs.stat(img2)]);
+      env.db.prepare(
+        `INSERT INTO folders(id,slug,name,folder_path,volume_id,role)
+         VALUES(10,'preserved-creator','Preserved Creator','Preserved Creator',1,'normal'),
+               (11,'keep-counts','NO.001 Keep Counts','Preserved Creator/NO.001 Keep Counts',1,'carousel_source')`
+      ).run();
+      env.db.prepare(
+        `INSERT INTO posts(id,folder_id,source_path,post_type,sort_timestamp)
+         VALUES(11,11,'Preserved Creator/NO.001 Keep Counts','carousel',1700000000000)`
+      ).run();
+      env.db.prepare(
+        `INSERT INTO images(id,folder_id,filename,extension,relative_path,absolute_path,file_size,width,height,media_type,mime_type,checksum_or_fingerprint,mtime_ms,first_seen_at,sort_timestamp,thumbnail_path,preview_path,is_deleted,is_trashed)
+         VALUES(101,11,'01.jpg','.jpg','Preserved Creator/NO.001 Keep Counts/01.jpg',?,?,16,16,'image','image/jpeg','fp1',?,'2026-01-01',1,'t1','p1',0,0),
+               (102,11,'02.jpg','.jpg','Preserved Creator/NO.001 Keep Counts/02.jpg',?,?,16,16,'image','image/jpeg','fp2',?,'2026-01-01',2,'t2','p2',0,1)`
+      ).run(img1, stat1.size, stat1.mtimeMs, img2, stat2.size, stat2.mtimeMs);
+      env.db.prepare('INSERT INTO post_items(post_id,image_id,position) VALUES(11,101,1),(11,102,2)').run();
+      env.db.prepare(
+        `INSERT INTO archive_catalog_works(id,creator_id,display_title,primary_local_work_id)
+         VALUES(1,1,'Keep Counts',?)`
+      ).run(initialRow.id);
+      env.db.prepare(
+        `UPDATE archive_catalog_local_works
+         SET work_id = 1, post_id = 11, match_status = 'matched', match_method = 'manual', provenance_json = ?
+         WHERE id = ?`
+      ).run(JSON.stringify({ acceptExistingVersion: true }), initialRow.id);
+      env.db.prepare(
+        `INSERT INTO archive_catalog_work_decisions(decision_key,kind,work_id,local_work_id,reason,payload_json,state,created_at)
+         VALUES('p1-2-r2-id','manual',1,?,'test','{}','active','2026-01-01')`
+      ).run(initialRow.id);
+
+      const genBefore = Number(
+        (env.db.prepare('SELECT generation FROM resource_catalog_state WHERE creator_id = 1').get() as { generation: number } | undefined)?.generation ?? 0
+      );
+
+      // Add a brand-new unregistered work directory on disk (already indexed in folders/images, not yet in archive_catalog_local_works).
+      const newWorkDir = path.join(gallery, 'Preserved Creator', 'NO.002 Brand New');
+      const newImg = path.join(newWorkDir, '01.jpg');
+      await writeFileEnsuringDir(newImg, tinyJpeg);
+      await writeFileEnsuringDir(path.join(newWorkDir, 'ad.url'), '[InternetShortcut]');
+      await writeFileEnsuringDir(path.join(newWorkDir, 'extra.bin'), 'other-new');
+      const newImgStat = await fs.stat(newImg);
+      env.db.prepare(
+        `INSERT INTO folders(id,slug,name,folder_path,volume_id,role)
+         VALUES(12,'brand-new','NO.002 Brand New','Preserved Creator/NO.002 Brand New',1,'carousel_source')`
+      ).run();
+      env.db.prepare(
+        `INSERT INTO images(id,folder_id,filename,extension,relative_path,absolute_path,file_size,width,height,media_type,mime_type,checksum_or_fingerprint,mtime_ms,first_seen_at,sort_timestamp,thumbnail_path,preview_path,is_deleted,is_trashed)
+         VALUES(103,12,'01.jpg','.jpg','Preserved Creator/NO.002 Brand New/01.jpg',?,?,16,16,'image','image/jpeg','fp3',?,'2026-01-01',3,'t3','p3',0,0)`
+      ).run(newImg, newImgStat.size, newImgStat.mtimeMs);
+
+      const statSpy = vi.spyOn(fs, 'stat');
+      await catalog.reconcileLocalRoot(gallery, undefined, {
+        volumeId: 1,
+        preferIndexedGallery: true
+      });
+
+      // Existing registered work must reuse indexed stats (0 per-file fs.stat), preserve ad/other counts & total_bytes, and keep image_count=2 (incl. trashed).
+      const existingStatCalls = statSpy.mock.calls.filter(([target]) => String(target).includes('NO.001 Keep Counts'));
+      expect(existingStatCalls).toHaveLength(0);
+
+      const updatedExisting = env.db
+        .prepare('SELECT image_count, advertisement_file_count, other_file_count, total_bytes FROM archive_catalog_local_works WHERE id = ?')
+        .get(initialRow.id) as { image_count: number; advertisement_file_count: number; other_file_count: number; total_bytes: number };
+      expect(updatedExisting).toEqual({
+        image_count: 2,
+        advertisement_file_count: 1,
+        other_file_count: 1,
+        total_bytes: initialRow.total_bytes
+      });
+
+      // Because image_count=2 while non-trashed post media=1, LocalSourceReuseService must still block auto-reuse into review.
+      const reuseResults = new LocalSourceReuseService(env.db).evaluate(1, 'post-trash-check', [
+        { sourceOrder: 'NO.001', label: 'Keep Counts' }
+      ]);
+      expect(reuseResults[0].status).toBe('review');
+
+      // Brand-new unregistered work must fall back to inspectWorkDirectory and capture real ad/other counts.
+      const newStatCalls = statSpy.mock.calls.filter(([target]) => String(target).includes('NO.002 Brand New'));
+      expect(newStatCalls.length).toBeGreaterThan(0);
+      const newWorkRow = env.db
+        .prepare("SELECT image_count, advertisement_file_count, other_file_count FROM archive_catalog_local_works WHERE folder_name = 'NO.002 Brand New' AND is_active = 1")
+        .get() as { image_count: number; advertisement_file_count: number; other_file_count: number };
+      expect(newWorkRow).toEqual({
+        image_count: 1,
+        advertisement_file_count: 1,
+        other_file_count: 1
+      });
+
+      // Verify a second fast scan with both works now registered does not spuriously bump resource_catalog_state.generation.
+      const genAfterFirst = Number(
+        (env.db.prepare('SELECT generation FROM resource_catalog_state WHERE creator_id = 1').get() as { generation: number } | undefined)?.generation ?? genBefore
+      );
+      statSpy.mockClear();
+      await catalog.reconcileLocalRoot(gallery, undefined, {
+        volumeId: 1,
+        preferIndexedGallery: true
+      });
+      expect(statSpy.mock.calls.filter(([target]) => String(target).includes('NO.001 Keep Counts') || String(target).includes('NO.002 Brand New'))).toHaveLength(0);
+      const genAfterSecond = Number(
+        (env.db.prepare('SELECT generation FROM resource_catalog_state WHERE creator_id = 1').get() as { generation: number } | undefined)?.generation ?? 0
+      );
+      expect(genAfterSecond).toBe(genAfterFirst);
+    }, 30_000);
+
+    it('P2-1 & P3-1: volume disabled between pre-tx probe and BEGIN IMMEDIATE stays offline_preserved for existing accepted reuse, and >500 creator IDs chunk safely', async () => {
+      const env = await initIsolatedEnv();
+      const { LocalSourceReuseService } = await import('../src/services/local-source-reuse-service.js');
+
+      const createdVol2 = await env.volumeManagementService.createVolume(
+        {
+          displayName: 'Vol 2 Freeze Window',
+          slug: 'vol-2-freeze',
+          rootPath: env.dirs.VOL2_ROOT,
+          writeIdentityFile: true
+        },
+        env.db
+      );
+      const vol2Id = createdVol2.volume.id;
+
+      const creatorDir = path.join(env.dirs.VOL2_ROOT, 'Freeze Creator');
+      const acceptedWorkDir = path.join(creatorDir, 'NO.001 Accepted Set');
+      const newWorkDir = path.join(creatorDir, 'NO.002 Fresh Set');
+      const imgA = path.join(acceptedWorkDir, '01.jpg');
+      const imgB = path.join(newWorkDir, '01.jpg');
+      await writeFileEnsuringDir(imgA, tinyJpeg);
+      await writeFileEnsuringDir(imgB, tinyJpeg);
+      const [statA, statB] = await Promise.all([fs.stat(imgA), fs.stat(imgB)]);
+
+      env.db.prepare(
+        `INSERT INTO archive_catalog_creators(id,canonical_name,normalized_name,preference,effective_rating,seed_source,seed_source_creator_id)
+         VALUES(1,'Freeze Creator','freezecreator','liked','R15','test','p2-1')`
+      ).run();
+      env.db.prepare(
+        `INSERT INTO folders(id,slug,name,folder_path,volume_id,role)
+         VALUES(21,'freeze-a','NO.001 Accepted Set','Freeze Creator/NO.001 Accepted Set',?,'carousel_source'),
+               (22,'freeze-b','NO.002 Fresh Set','Freeze Creator/NO.002 Fresh Set',?,'carousel_source')`
+      ).run(vol2Id, vol2Id);
+      env.db.prepare(
+        `INSERT INTO posts(id,folder_id,source_path,post_type,sort_timestamp)
+         VALUES(21,21,'Freeze Creator/NO.001 Accepted Set','carousel',1700000000000),
+               (22,22,'Freeze Creator/NO.002 Fresh Set','carousel',1700000000000)`
+      ).run();
+      env.db.prepare(
+        `INSERT INTO images(id,folder_id,filename,extension,relative_path,absolute_path,file_size,width,height,mime_type,checksum_or_fingerprint,mtime_ms,first_seen_at,sort_timestamp,thumbnail_path,preview_path)
+         VALUES(201,21,'01.jpg','.jpg','Freeze Creator/NO.001 Accepted Set/01.jpg',?,?,16,16,'image/jpeg','fpa',?,'2026-01-01',1,'ta','pa'),
+               (202,22,'01.jpg','.jpg','Freeze Creator/NO.002 Fresh Set/01.jpg',?,?,16,16,'image/jpeg','fpb',?,'2026-01-01',2,'tb','pb')`
+      ).run(imgA, statA.size, statA.mtimeMs, imgB, statB.size, statB.mtimeMs);
+      env.db.prepare('INSERT INTO post_items(post_id,image_id,position) VALUES(21,201,1),(22,202,1)').run();
+      env.db.prepare(
+        `INSERT INTO archive_catalog_local_creator_folders(id,volume_id,creator_id,root_path,relative_path,absolute_path,folder_name,match_status,match_method,is_active,scanned_at)
+         VALUES(1,?,1,?,'Freeze Creator',?,'Freeze Creator','matched','manual',1,'2026-01-01')`
+      ).run(vol2Id, env.dirs.VOL2_ROOT, creatorDir);
+      env.db.prepare(
+        `INSERT INTO archive_catalog_works(id,creator_id,display_title)
+         VALUES(1,1,'Accepted Set'),(2,1,'Fresh Set')`
+      ).run();
+      env.db.prepare(
+        `INSERT INTO archive_catalog_local_works(id,local_creator_folder_id,work_id,post_id,relative_path,absolute_path,folder_name,parsed_source_order,image_count,video_count,total_bytes,match_status,match_method,identity_policy,provenance_json,is_active,scanned_at)
+         VALUES(1,1,1,21,'NO.001 Accepted Set',?,'NO.001 Accepted Set',1,1,0,?,'matched','manual','auto',?,1,'2026-01-01'),
+               (2,1,2,22,'NO.002 Fresh Set',?,'NO.002 Fresh Set',2,1,0,?,'matched','manual','auto',?,1,'2026-01-01')`
+      ).run(
+        acceptedWorkDir,
+        statA.size,
+        JSON.stringify({ acceptExistingVersion: true }),
+        newWorkDir,
+        statB.size,
+        JSON.stringify({ acceptExistingVersion: true })
+      );
+      env.db.prepare('UPDATE archive_catalog_works SET primary_local_work_id=1 WHERE id=1').run();
+      env.db.prepare('UPDATE archive_catalog_works SET primary_local_work_id=2 WHERE id=2').run();
+      env.db.prepare(
+        `INSERT INTO archive_catalog_work_decisions(decision_key,kind,work_id,local_work_id,reason,payload_json,state,created_at)
+         VALUES('p2-1-id-1','manual',1,1,'test','{}','active','2026-01-01'),
+               ('p2-1-id-2','manual',2,2,'test','{}','active','2026-01-01')`
+      ).run();
+
+      // Establish existing accepted reuse for NO.001 while Vol 2 is online.
+      const reuseService = new LocalSourceReuseService(env.db);
+      env.db.prepare(
+        `INSERT INTO archive_catalog_collections(id,creator_id,source,source_collection_id,title,observed_at,is_active)
+         VALUES(1,1,'costuan','post-freeze','Freeze Collection','2026-01-01',1)`
+      ).run();
+      env.db.prepare(
+        `INSERT INTO archive_catalog_source_works(id,work_id,collection_id,source,source_work_id,source_order,source_order_label,source_title,is_active,first_seen_at,last_seen_at)
+         VALUES(1,1,1,'costuan','NO.001',1,'NO.001','Accepted Set',1,'2026-01-01','2026-01-01')`
+      ).run();
+      reuseService.accept(1, {
+        sourceOrder: 'NO.001',
+        rawTitle: 'Accepted Set',
+        normalizedTitle: 'acceptedset',
+        ruleVersion: 'unique-work-title-v2-review-candidates',
+        status: 'reuse',
+        reason: 'test',
+        workId: 1,
+        localWorkId: 1,
+        satisfied: true
+      });
+
+      // P3-1: Precompute with >500 creator IDs (651 total) to confirm SQLITE_IN_CHUNK_SIZE chunking works.
+      const largeCreatorIds = [1, ...Array.from({ length: 650 }, (_, idx) => idx + 10_000)];
+      const precomputed = reuseService.prepareLocalAvailabilityForCreators(largeCreatorIds);
+      expect(precomputed.get(1)?.availability).toBe('online_usable');
+      expect(precomputed.get(2)?.availability).toBe('online_usable');
+
+      // P2-1: Simulate Vol 2 disabled right before/inside BEGIN IMMEDIATE; 0 probeSnapshot calls allowed.
+      const probeSpy = vi.spyOn(env.volumeRegistryService, 'probeSnapshot');
+      env.db.exec('BEGIN IMMEDIATE');
+      try {
+        env.db.prepare('UPDATE storage_volumes SET is_enabled = 0 WHERE id = ?').run(vol2Id);
+        const results = reuseService.evaluate(
+          1,
+          'post-freeze',
+          [
+            { sourceOrder: 'NO.001', label: 'Accepted Set' },
+            { sourceOrder: 'NO.002', label: 'Fresh Set' }
+          ],
+          precomputed
+        );
+        expect(probeSpy).not.toHaveBeenCalled();
+        // Existing accepted reuse must stay satisfied under offline_preserved (NOT degraded to review).
+        expect(results[0]).toMatchObject({
+          status: 'existing',
+          satisfied: true,
+          localWorkId: 1
+        });
+        // Brand-new reuse on frozen volume still routes to review.
+        expect(results[1].status).toBe('review');
+      } finally {
+        env.db.exec('ROLLBACK');
+      }
+    }, 30_000);
+
+    it('P2-2: LocalReviewWebService resolves primary liveInputRoot via app_settings fallback and mount-prefix remap when waiting_root_path is NULL', async () => {
+      const env = await initIsolatedEnv();
+      const [{ LocalReviewWebService }, { admissionPlanSchema, inventoryAdmissionDirectory }] = await Promise.all([
+        import('../src/services/local-review-web-service.js'),
+        import('../src/services/local-folder-admission-service.js')
+      ]);
+
+      // Set up primary volume rebound from mount-old/gallery -> mount-new/gallery with storage_volumes.waiting_root_path = NULL.
+      const oldMount = path.join(root, 'mount-old-absent');
+      const newMount = path.join(root, 'mount-new-live');
+      const oldGallery = path.join(oldMount, 'gallery');
+      const newGallery = path.join(newMount, 'gallery');
+      const newAppSettingWaiting = path.join(newMount, 'custom-waiting');
+      const newRemappedSiblingWaiting = path.join(newMount, 'sibling-waiting', 'Primary Creator');
+      const liveWorkDir = path.join(newGallery, 'Primary Creator', 'Work Primary Rebound');
+
+      await fs.mkdir(newAppSettingWaiting, { recursive: true });
+      await fs.mkdir(newRemappedSiblingWaiting, { recursive: true });
+      await writeFileEnsuringDir(path.join(liveWorkDir, '01.jpg'), tinyJpeg);
+      await writeFileEnsuringDir(path.join(liveWorkDir, 'broken.jpg'), Buffer.alloc(0));
+
+      const primaryRow = env.db
+        .prepare('SELECT volume_uuid FROM storage_volumes WHERE id = 1')
+        .get() as { volume_uuid: string };
+      env.db.prepare(
+        `UPDATE storage_volumes
+         SET root_path = ?, canonical_root_key = ?, legacy_gallery_root = ?, waiting_root_path = NULL
+         WHERE id = 1`
+      ).run(newGallery, newGallery.toLowerCase(), oldGallery);
+      env.db.prepare(
+        `INSERT INTO archive_catalog_creators(id,canonical_name,normalized_name,preference,effective_rating,seed_source,seed_source_creator_id)
+         VALUES(1,'Primary Creator','primarycreator','liked','R15','test','p2-2')`
+      ).run();
+
+      const manifest = await inventoryAdmissionDirectory(liveWorkDir);
+      const createPlan = (planId: string, oldInputRoot: string) => {
+        const plan = admissionPlanSchema.parse({
+          version: 1,
+          planId,
+          confirmed: true,
+          creatorId: 1,
+          targetVolumeId: 1,
+          targetVolumeUuid: primaryRow.volume_uuid,
+          inputRoot: oldInputRoot,
+          galleryRoot: oldGallery,
+          creatorDirectory: 'Primary Creator',
+          items: [
+            {
+              key: 'item-1',
+              sourceRelativePath: 'Work Primary Rebound',
+              targetPath: path.join(oldGallery, 'Primary Creator', 'Work Primary Rebound'),
+              displayTitle: 'Work Primary Rebound',
+              manifest,
+              identity: { kind: 'new' },
+              reason: 'Synthetic primary rebound test'
+            }
+          ]
+        });
+        const payload = JSON.stringify(plan);
+        const contentHash = createHash('sha256').update(payload).digest('hex');
+        env.db.prepare(
+          `INSERT INTO archive_local_admission_plans(plan_id,payload_json,content_hash,target_volume_id,target_volume_uuid)
+           VALUES(?,?,?,?,?)`
+        ).run(plan.planId, payload, contentHash, 1, primaryRow.volume_uuid);
+        env.db.prepare(
+          `INSERT INTO archive_local_admission_items(plan_id,item_key,state,manifest_json,last_error)
+           VALUES(?,?,'files_verified',?,?)`
+        ).run(plan.planId, 'item-1', JSON.stringify(manifest), 'MEDIA_CONTENT_REVIEW_REQUIRED');
+        return plan;
+      };
+
+      // Subcase A: primary waiting_root_path=NULL -> resolves from app_settings['local-admission.waiting-root.v1'].
+      env.db.prepare(
+        `INSERT INTO app_settings(key, value) VALUES ('local-admission.waiting-root.v1', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+      ).run(newAppSettingWaiting);
+      env.volumeRegistryService.invalidateCache(env.db);
+
+      const planA = createPlan('plan-primary-app-setting', path.join(oldMount, 'custom-waiting', 'Primary Creator'));
+      const web = new LocalReviewWebService(env.db, { galleryRoot: newGallery });
+      const createdA = web.create({
+        target: { kind: 'admission', planId: planA.planId, itemKey: 'item-1' },
+        creatorId: 1,
+        requestKey: 'primary-rebind-a'
+      });
+      await web.wait(createdA.sessionId);
+      expect(web.get(createdA.sessionId).status, web.get(createdA.sessionId).error ?? '').toBe('ready');
+      const baselineA = JSON.parse(
+        (env.db.prepare('SELECT baseline_json FROM local_review_web_sessions WHERE id = ?').get(createdA.sessionId) as { baseline_json: string }).baseline_json
+      ) as { quarantineRoot: string };
+      expect(path.resolve(baselineA.quarantineRoot)).toBe(
+        path.resolve(path.join(newAppSettingWaiting, '.local-review-attachments'))
+      );
+
+      // Subcase B: primary waiting_root_path=NULL & app_settings absent -> mount-prefix remapStagingPathForVolumeRebind.
+      env.db.prepare("DELETE FROM app_settings WHERE key = 'local-admission.waiting-root.v1'").run();
+      env.volumeRegistryService.invalidateCache(env.db);
+
+      const planB = createPlan('plan-primary-mount-remap', path.join(oldMount, 'sibling-waiting', 'Primary Creator'));
+      const createdB = web.create({
+        target: { kind: 'admission', planId: planB.planId, itemKey: 'item-1' },
+        creatorId: 1,
+        requestKey: 'primary-rebind-b'
+      });
+      await web.wait(createdB.sessionId);
+      expect(web.get(createdB.sessionId).status, web.get(createdB.sessionId).error ?? '').toBe('ready');
+      const baselineB = JSON.parse(
+        (env.db.prepare('SELECT baseline_json FROM local_review_web_sessions WHERE id = ?').get(createdB.sessionId) as { baseline_json: string }).baseline_json
+      ) as { quarantineRoot: string };
+      expect(path.resolve(baselineB.quarantineRoot)).toBe(
+        path.resolve(path.join(newRemappedSiblingWaiting, '.local-review-attachments'))
+      );
     }, 30_000);
   });
 });

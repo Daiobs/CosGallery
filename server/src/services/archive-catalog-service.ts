@@ -112,6 +112,8 @@ const CATALOG_SYSTEM_DIRECTORY_NAMES = new Set([
 type IndexedWorkStats = {
   imageCount: number;
   videoCount: number;
+  advertisementFileCount: number;
+  otherFileCount: number;
   totalBytes: number;
 };
 
@@ -528,8 +530,8 @@ async function scanLocalCreatorDirectory(
         numberingKey: numbering?.key ?? null,
         imageCount: indexedStats.imageCount,
         videoCount: indexedStats.videoCount,
-        advertisementFileCount: 0,
-        otherFileCount: 0,
+        advertisementFileCount: indexedStats.advertisementFileCount,
+        otherFileCount: indexedStats.otherFileCount,
         totalBytes: indexedStats.totalBytes
       });
     } else {
@@ -1886,7 +1888,7 @@ export class ArchiveCatalogService {
     const isPrimaryConfiguredRoot = foldCatalogPath(resolvedRoot) === foldCatalogPath(path.resolve(appConfig.galleryRoot));
     const managedGalleryRelativeIgnores = isPrimaryConfiguredRoot ? appConfig.managedGalleryRelativeIgnores : [];
     const indexedWorkStatsByKey = preferIndexedGallery
-      ? this.loadIndexedWorkStatsByRelativePath(scopedVolumeId)
+      ? this.loadIndexedWorkStatsByRelativePath(resolvedRoot, scopedVolumeId)
       : undefined;
     return {
       excludedFolderRules,
@@ -1895,11 +1897,100 @@ export class ArchiveCatalogService {
     };
   }
 
-  private loadIndexedWorkStatsByRelativePath(volumeId?: number): Map<string, IndexedWorkStats> | undefined {
-    if (!tableExists(this.database, 'folders') || !tableExists(this.database, 'images')) {
+  private loadIndexedWorkStatsByRelativePath(
+    resolvedRoot: string,
+    volumeId?: number
+  ): Map<string, IndexedWorkStats> | undefined {
+    if (
+      !tableExists(this.database, 'folders')
+      || !tableExists(this.database, 'images')
+      || !tableExists(this.database, 'archive_catalog_local_works')
+      || !tableExists(this.database, 'archive_catalog_local_creator_folders')
+    ) {
       return undefined;
     }
+
+    // P1-2: Only reuse indexed gallery counts for works ALREADY registered in archive_catalog_local_works,
+    // preserving their existing advertisement_file_count / other_file_count so we never wipe attachment counts
+    // or spuriously fire resource_catalog dirty triggers; brand-new works fall back to inspectWorkDirectory.
+    const rootMatchClause = process.platform === 'win32' ? 'LOWER(cf.root_path) = LOWER(?)' : 'cf.root_path = ?';
+    const existingLocalRows = (
+      volumeId !== undefined && tableHasColumn(this.database, 'archive_catalog_local_creator_folders', 'volume_id')
+        ? this.database
+            .prepare(
+              `SELECT
+                 cf.relative_path AS creator_relative_path,
+                 lw.relative_path AS work_relative_path,
+                 lw.image_count AS image_count,
+                 lw.video_count AS video_count,
+                 lw.advertisement_file_count AS advertisement_file_count,
+                 lw.other_file_count AS other_file_count,
+                 lw.total_bytes AS total_bytes
+               FROM archive_catalog_local_works AS lw
+               JOIN archive_catalog_local_creator_folders AS cf
+                 ON cf.id = lw.local_creator_folder_id
+               WHERE cf.volume_id = ?
+                 AND cf.is_active = 1
+                 AND lw.is_active = 1`
+            )
+            .all(volumeId)
+        : this.database
+            .prepare(
+              `SELECT
+                 cf.relative_path AS creator_relative_path,
+                 lw.relative_path AS work_relative_path,
+                 lw.image_count AS image_count,
+                 lw.video_count AS video_count,
+                 lw.advertisement_file_count AS advertisement_file_count,
+                 lw.other_file_count AS other_file_count,
+                 lw.total_bytes AS total_bytes
+               FROM archive_catalog_local_works AS lw
+               JOIN archive_catalog_local_creator_folders AS cf
+                 ON cf.id = lw.local_creator_folder_id
+               WHERE ${rootMatchClause}
+                 AND cf.is_active = 1
+                 AND lw.is_active = 1`
+            )
+            .all(resolvedRoot)
+    ) as Array<{
+      creator_relative_path: string;
+      work_relative_path: string;
+      image_count: number;
+      video_count: number;
+      advertisement_file_count: number;
+      other_file_count: number;
+      total_bytes: number;
+    }>;
+
+    const existingByFullRelKey = new Map<
+      string,
+      {
+        imageCount: number;
+        videoCount: number;
+        advertisementFileCount: number;
+        otherFileCount: number;
+        totalBytes: number;
+      }
+    >();
+    for (const row of existingLocalRows) {
+      const fullRel = `${toPosixRelative(row.creator_relative_path)}/${toPosixRelative(row.work_relative_path)}`
+        .replace(/^\/+|\/+$/g, '');
+      if (!fullRel) continue;
+      existingByFullRelKey.set(foldCatalogPath(fullRel), {
+        imageCount: Number(row.image_count ?? 0),
+        videoCount: Number(row.video_count ?? 0),
+        advertisementFileCount: Number(row.advertisement_file_count ?? 0),
+        otherFileCount: Number(row.other_file_count ?? 0),
+        totalBytes: Number(row.total_bytes ?? 0)
+      });
+    }
+    if (existingByFullRelKey.size === 0) {
+      return new Map();
+    }
+
     const hasVolumeId = tableHasColumn(this.database, 'folders', 'volume_id');
+    // Intentionally filter ONLY `i.is_deleted = 0` (NOT `i.is_trashed = 0`) so image_count / video_count
+    // match actual on-disk media files and never bypass LocalSourceReuseService's trashed-media integrity gate.
     const rows = (
       volumeId !== undefined && hasVolumeId
         ? this.database
@@ -1913,7 +2004,6 @@ export class ArchiveCatalogService {
                JOIN images AS i
                  ON i.folder_id = f.id
                 AND i.is_deleted = 0
-                AND i.is_trashed = 0
                WHERE f.role = 'carousel_source'
                  AND f.volume_id = ?
                GROUP BY f.id, f.folder_path`
@@ -1930,7 +2020,6 @@ export class ArchiveCatalogService {
                JOIN images AS i
                  ON i.folder_id = f.id
                 AND i.is_deleted = 0
-                AND i.is_trashed = 0
                WHERE f.role = 'carousel_source'
                GROUP BY f.id, f.folder_path`
             )
@@ -1945,10 +2034,26 @@ export class ArchiveCatalogService {
     for (const row of rows) {
       const normalizedRel = toPosixRelative(row.folder_path).replace(/^\/+|\/+$/g, '');
       if (!normalizedRel) continue;
-      statsByKey.set(foldCatalogPath(normalizedRel), {
-        imageCount: Number(row.image_count ?? 0),
-        videoCount: Number(row.video_count ?? 0),
-        totalBytes: Number(row.total_bytes ?? 0)
+      const key = foldCatalogPath(normalizedRel);
+      const existing = existingByFullRelKey.get(key);
+      if (!existing) continue;
+      const imageCount = Number(row.image_count ?? 0);
+      const videoCount = Number(row.video_count ?? 0);
+      const indexedMediaBytes = Number(row.total_bytes ?? 0);
+      const hasNonMediaFiles = existing.advertisementFileCount > 0 || existing.otherFileCount > 0;
+      const totalBytes =
+        hasNonMediaFiles
+        && existing.imageCount === imageCount
+        && existing.videoCount === videoCount
+        && existing.totalBytes >= indexedMediaBytes
+          ? existing.totalBytes
+          : indexedMediaBytes;
+      statsByKey.set(key, {
+        imageCount,
+        videoCount,
+        advertisementFileCount: existing.advertisementFileCount,
+        otherFileCount: existing.otherFileCount,
+        totalBytes
       });
     }
     return statsByKey;

@@ -256,7 +256,7 @@ function checkDirectDirectoryIfPresent(targetPath: string, label: string, requir
   }
 }
 
-function checkSamePhysicalDevice(
+export function checkSamePhysicalDevice(
   rootStat: fs.BigIntStats | null,
   stagingPath: string,
   label: string
@@ -264,22 +264,46 @@ function checkSamePhysicalDevice(
   if (!rootStat) return;
   let stagingStat = checkDirectDirectoryIfPresent(stagingPath, label, false);
   if (!stagingStat) {
-    // Walk up to nearest existing parent directory to validate physical device without mutating disk.
-    let cursor = path.dirname(stagingPath);
-    while (cursor && cursor !== path.dirname(cursor)) {
+    // Walk up to nearest existing ancestor directory (including drive root Z:\ or POSIX /)
+    // to validate physical device without mutating disk.
+    const isWindowsStyle = process.platform === 'win32' || /^[A-Za-z]:[\\/]|^\\\\/.test(stagingPath);
+    const pathImpl = isWindowsStyle ? path.win32 : path.posix;
+    let cursor = pathImpl.dirname(stagingPath);
+    for (;;) {
       try {
         const st = fs.lstatSync(cursor, { bigint: true });
-        if (st.isDirectory() && !st.isSymbolicLink()) {
-          stagingStat = st;
-          break;
+        if (!st.isDirectory() || st.isSymbolicLink()) {
+          throw new VolumeManagementError(
+            'STORAGE_TOPOLOGY_INVALID',
+            `${label}的上级目录不是有效的直接目录（不允许符号链接或 NTFS 联接点）。`
+          );
         }
-      } catch {
-        // Keep walking up
+        stagingStat = st;
+        break;
+      } catch (error) {
+        if (error instanceof VolumeManagementError) throw error;
+        const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+        if (code !== 'ENOENT') {
+          throw new VolumeManagementError(
+            'INVALID_INPUT',
+            `${label}的上级目录不可访问${code ? `（${code}）` : ''}。`
+          );
+        }
       }
-      cursor = path.dirname(cursor);
+      const parent = pathImpl.dirname(cursor);
+      if (!parent || parent === cursor) {
+        break;
+      }
+      cursor = parent;
     }
   }
-  if (stagingStat && stagingStat.dev !== rootStat.dev) {
+  if (!stagingStat) {
+    throw new VolumeManagementError(
+      'INVALID_INPUT',
+      `${label}所在磁盘或上级目录不存在，无法校验物理盘归属。`
+    );
+  }
+  if (stagingStat.dev !== rootStat.dev) {
     throw new VolumeManagementError(
       'STAGING_CROSS_DEVICE',
       `${label}与目标存储卷不在同一物理磁盘分区上，无法保证零拷贝原子移动。`
@@ -388,29 +412,43 @@ function readPrimaryProcessingRoot(database: DatabaseSync, primaryRoot: string):
   return normalizeVolumeRootPath(defaultLocalIngestSettings(primaryRoot).processingRoot);
 }
 
-function isStagingPathSameDevice(rootStat: fs.BigIntStats, stagingPath: string): boolean {
-  let checkStat: fs.BigIntStats | null = null;
+export function isStagingPathSameDevice(rootStat: fs.BigIntStats, stagingPath: string): boolean {
   try {
     const wst = fs.lstatSync(stagingPath, { bigint: true });
-    if (wst.isDirectory() && !wst.isSymbolicLink()) {
-      checkStat = wst;
+    if (!wst.isDirectory() || wst.isSymbolicLink()) {
+      return false;
     }
-  } catch {
-    let cursor = path.dirname(stagingPath);
-    while (cursor && cursor !== path.dirname(cursor)) {
-      try {
-        const pst = fs.lstatSync(cursor, { bigint: true });
-        if (pst.isDirectory() && !pst.isSymbolicLink()) {
-          checkStat = pst;
-          break;
-        }
-      } catch {
-        // Keep walking up to nearest existing ancestor without mutating disk.
-      }
-      cursor = path.dirname(cursor);
+    return wst.dev === rootStat.dev;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+    if (code !== 'ENOENT') {
+      return false;
     }
   }
-  return !checkStat || checkStat.dev === rootStat.dev;
+
+  // stagingPath does not exist yet: walk up ancestors including drive root (Z:\) or POSIX root (/).
+  const isWindowsStyle = process.platform === 'win32' || /^[A-Za-z]:[\\/]|^\\\\/.test(stagingPath);
+  const pathImpl = isWindowsStyle ? path.win32 : path.posix;
+  let cursor = pathImpl.dirname(stagingPath);
+  for (;;) {
+    try {
+      const pst = fs.lstatSync(cursor, { bigint: true });
+      if (!pst.isDirectory() || pst.isSymbolicLink()) {
+        return false;
+      }
+      return pst.dev === rootStat.dev;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+      if (code !== 'ENOENT') {
+        return false;
+      }
+    }
+    const parent = pathImpl.dirname(cursor);
+    if (!parent || parent === cursor) {
+      return false;
+    }
+    cursor = parent;
+  }
 }
 
 function evaluateStagingCapability(
@@ -432,9 +470,12 @@ function evaluateStagingCapability(
     ?? (info.volume.is_primary === 1 ? readPrimaryProcessingRoot(database, effectiveRoot) : null);
 
   let rootStat: fs.BigIntStats | null = null;
-  if (info.online) {
+  if (info.online || (info.blocked && info.volume.is_enabled === 1 && !info.offlinePreserved)) {
     try {
-      rootStat = fs.lstatSync(effectiveRoot, { bigint: true });
+      const st = fs.lstatSync(effectiveRoot, { bigint: true });
+      if (st.isDirectory() && !st.isSymbolicLink()) {
+        rootStat = st;
+      }
     } catch {
       rootStat = null;
     }

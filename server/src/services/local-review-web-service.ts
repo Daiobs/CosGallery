@@ -19,6 +19,7 @@ import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
 import { tableExists, tableHasColumn } from '../db/schema-compat.js';
 import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER, PRIMARY_VOLUME_ID, resolveVolumeIdByRootPath } from '../db/storage-volume-bootstrap.js';
 import { volumeRegistryService } from './volume-registry-service.js';
+import { remapStagingPathForVolumeRebind } from './volume-rebind-core.js';
 import { assertVolumeWritable } from './volume-resolver.js';
 import { AdmissionPlanVolumeMismatchError } from './local-admission-plan-ownership.js';
 import { storageService } from './storage-service.js';
@@ -352,7 +353,7 @@ export class LocalReviewWebService {
     waitingRootPath: string | null,
     isRebound: boolean
   ): Promise<string> {
-    const fold = (value: string) => (process.platform === 'win32' ? value.toLowerCase() : value);
+    const fold = (value: string) => (process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value));
     if (!isRebound) {
       if (await exists(plan.inputRoot)) return plan.inputRoot;
       if (waitingRootPath) {
@@ -362,28 +363,30 @@ export class LocalReviewWebService {
       }
       return plan.inputRoot;
     }
-    // After a volume root or drive-letter rebind, prefer the rebound volume's live waiting root
-    // or drive-letter-remapped path so quarantine stays on the same physical filesystem as targetDir.
+    // After a volume root or drive-letter/mount-prefix rebind, prefer the rebound volume's live
+    // waiting root or remapStagingPathForVolumeRebind() so quarantine stays on the same filesystem.
     if (waitingRootPath) {
-      const candidateWithBase = path.join(waitingRootPath, path.basename(plan.inputRoot));
+      const remappedWaiting = remapStagingPathForVolumeRebind(waitingRootPath, plan.galleryRoot, liveGalleryRoot);
+      const effectiveWaiting = remappedWaiting && fold(remappedWaiting) !== fold(waitingRootPath)
+        ? remappedWaiting
+        : waitingRootPath;
+      const candidateWithBase = path.join(effectiveWaiting, path.basename(plan.inputRoot));
       if (await exists(candidateWithBase)) return candidateWithBase;
-      if (await exists(waitingRootPath)) return waitingRootPath;
+      if (await exists(effectiveWaiting)) return effectiveWaiting;
+      if (effectiveWaiting !== waitingRootPath) {
+        const rawCandidate = path.join(waitingRootPath, path.basename(plan.inputRoot));
+        if (await exists(rawCandidate)) return rawCandidate;
+        if (await exists(waitingRootPath)) return waitingRootPath;
+      }
     }
-    const oldRoot = path.parse(path.resolve(plan.galleryRoot)).root;
-    const newRoot = path.parse(path.resolve(liveGalleryRoot)).root;
-    if (
-      oldRoot
-      && newRoot
-      && fold(oldRoot) !== fold(newRoot)
-      && fold(path.parse(path.resolve(plan.inputRoot)).root) === fold(oldRoot)
-    ) {
-      const rewritten = path.join(newRoot, path.resolve(plan.inputRoot).slice(oldRoot.length));
-      if (await exists(rewritten) || await exists(path.dirname(rewritten))) {
-        return rewritten;
+    const remappedInput = remapStagingPathForVolumeRebind(plan.inputRoot, plan.galleryRoot, liveGalleryRoot);
+    if (remappedInput && fold(remappedInput) !== fold(plan.inputRoot)) {
+      if (await exists(remappedInput) || await exists(path.dirname(remappedInput))) {
+        return remappedInput;
       }
     }
     if (await exists(plan.inputRoot)) return plan.inputRoot;
-    return waitingRootPath ?? plan.inputRoot;
+    return remappedInput ?? waitingRootPath ?? plan.inputRoot;
   }
 
   private async resolveAdmissionLiveRoots(plan: AdmissionPlan): Promise<{
@@ -444,10 +447,19 @@ export class LocalReviewWebService {
     ) {
       throw new LocalReviewError('原计划正式图库配置已变化。');
     }
+    let effectiveWaitingRootPath: string | null = info.volume.waiting_root_path;
+    if (!effectiveWaitingRootPath && info.volume.is_primary === 1 && tableExists(this.db, 'app_settings')) {
+      const settingRow = this.db
+        .prepare("SELECT value FROM app_settings WHERE key = 'local-admission.waiting-root.v1'")
+        .get() as { value: string } | undefined;
+      if (settingRow?.value && settingRow.value.trim()) {
+        effectiveWaitingRootPath = path.resolve(settingRow.value.trim());
+      }
+    }
     const liveInputRoot = await this.resolveAdmissionLiveInputRoot(
       plan,
       liveGalleryRoot,
-      info.volume.waiting_root_path,
+      effectiveWaitingRootPath,
       !sameRoot
     );
     return {
