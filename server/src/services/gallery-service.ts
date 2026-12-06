@@ -27,7 +27,7 @@ import {
 import { derivativeVersion as buildDerivativeVersion, imageDerivativeVersion } from '../utils/derivative-version.js';
 import { isPublishedDerivativeFile } from '../utils/derivative-spec.js';
 import { appConfig } from '../config/env.js';
-import { databaseManager } from '../db/database.js';
+import { databaseManager, runInWriteTransaction } from '../db/database.js';
 import { PRIMARY_VOLUME_ID } from '../db/storage-volume-bootstrap.js';
 import { getGalleryStatistics } from '../db/gallery-statistics-repository.js';
 import { getCachedGalleryStatistics, invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
@@ -86,8 +86,16 @@ import { scannerService } from './scanner-service.js';
 import { storageService } from './storage-service.js';
 import { geodataService, placeResolutionService } from './place-service.js';
 import { permanentDeletionService } from './permanent-deletion-service.js';
-import { volumeRegistryService } from './volume-registry-service.js';
-import { buildVolumeAvailabilityError, VolumeAvailabilityError, volumeResolver } from './volume-resolver.js';
+import { maintenanceOperationLock } from './maintenance-operation-lock.js';
+import { runWithAdmissionBarrier } from './local-admission-lock.js';
+import { volumeRegistryService, type VolumeRuntimeInfo } from './volume-registry-service.js';
+import {
+  assertVolumeWritable,
+  assertVolumeWritableForCommitSync,
+  buildVolumeAvailabilityError,
+  VolumeAvailabilityError,
+  volumeResolver
+} from './volume-resolver.js';
 import { getCachedCrossVolumeStatusCounts, invalidateCrossVolumeStatusCache } from './cross-volume-conflict-service.js';
 
 type FeedMode = 'recent' | 'rediscover' | 'random';
@@ -881,9 +889,39 @@ function mapSharedFeedImage(image: IndexedFeedImage): SharedFeedItem {
   };
 }
 
-function mapImageDetail(image: IndexedImageDetail): ImageDetail {
+interface PreloadedVolumeLookup {
+  volumeById: Map<number, VolumeRuntimeInfo>;
+  folderVolumeIds: Map<number, number>;
+}
+
+function createPreloadedVolumeLookup(): PreloadedVolumeLookup {
+  return {
+    volumeById: volumeResolver.getVolumeRuntimeMap(undefined, { requireVerifiedIdentity: false }),
+    folderVolumeIds: new Map<number, number>()
+  };
+}
+
+function resolveFolderVolumeFromLookup(
+  folderId: number,
+  lookup?: PreloadedVolumeLookup
+): VolumeRuntimeInfo | undefined {
+  if (!lookup) {
+    return volumeResolver.getVolumeForFolder(folderId, undefined, { requireVerifiedIdentity: false });
+  }
+  if (lookup.volumeById.size === 0) {
+    return undefined;
+  }
+  let volumeId = lookup.folderVolumeIds.get(folderId);
+  if (volumeId === undefined) {
+    volumeId = volumeResolver.getVolumeIdForFolder(folderId);
+    lookup.folderVolumeIds.set(folderId, volumeId);
+  }
+  return lookup.volumeById.get(volumeId);
+}
+
+function mapImageDetail(image: IndexedImageDetail, volumeLookup?: PreloadedVolumeLookup): ImageDetail {
   const { derivativeSourceVersion, playbackStrategy, exifJson, placeId, placeSlug, placeName, placeKind, placeIsApproximate, isSaved, mediaItems, itemCount, ...rest } = image as any;
-  const volumeInfo = volumeResolver.getVolumeForFolder(rest.folderId, undefined, { requireVerifiedIdentity: false });
+  const volumeInfo = resolveFolderVolumeFromLookup(rest.folderId, volumeLookup);
   const isVolumeOnline = volumeInfo ? volumeInfo.online : true;
   // When IMAGE_DETAIL_SOURCE=original and the target volume is offline/disabled/blocked,
   // fall back to persistent cached WebP previews so offline lightbox browsing remains smooth.
@@ -951,9 +989,9 @@ function mapSharedImageDetail(image: IndexedImageDetail): SharedImageDetail {
   };
 }
 
-function mapTrashImage(image: IndexedTrashImage): TrashImage {
+function mapTrashImage(image: IndexedTrashImage, volumeLookup?: PreloadedVolumeLookup): TrashImage {
   const mapped = mapFeedImage(image as IndexedFeedImage);
-  const volumeInfo = volumeResolver.getVolumeForFolder(mapped.folderId, undefined, { requireVerifiedIdentity: false });
+  const volumeInfo = resolveFolderVolumeFromLookup(mapped.folderId, volumeLookup);
   return {
     ...mapped,
     trashedAt: image.trashedAt,
@@ -1157,7 +1195,8 @@ function mapFeedItems(items: IndexedFeedImage[]): FeedImage[] {
   return items.map((item) => mapFeedImage(item, parentNames));
 }
 
-function mapCollectionSummary(collection: CollectionSummaryRecord) {
+function mapCollectionSummary(collection: CollectionSummaryRecord, volumeLookup?: PreloadedVolumeLookup) {
+  const effectiveLookup = volumeLookup ?? createPreloadedVolumeLookup();
   const previewImages = collection.preview_image_ids
     ? collection.preview_image_ids
       .split(',')
@@ -1165,7 +1204,7 @@ function mapCollectionSummary(collection: CollectionSummaryRecord) {
       .filter((value, index, values) => Number.isInteger(value) && value > 0 && values.indexOf(value) === index)
       .map((id) => {
         const previewDetail = imageRepository.getImageDetail(id, undefined, false);
-        return previewDetail ? mapImageDetail(previewDetail) : null;
+        return previewDetail ? mapImageDetail(previewDetail, effectiveLookup) : null;
       })
       .filter((image): image is ImageDetail => image !== null)
     : [];
@@ -1173,7 +1212,7 @@ function mapCollectionSummary(collection: CollectionSummaryRecord) {
     ?? (collection.cover_image_id
       ? (() => {
           const coverDetail = imageRepository.getImageDetail(collection.cover_image_id, undefined, false);
-          return coverDetail ? mapImageDetail(coverDetail) : null;
+          return coverDetail ? mapImageDetail(coverDetail, effectiveLookup) : null;
         })()
       : null);
 
@@ -1190,9 +1229,9 @@ function mapCollectionSummary(collection: CollectionSummaryRecord) {
   };
 }
 
-function mapCollectionMembership(collection: CollectionMembershipRecord) {
+function mapCollectionMembership(collection: CollectionMembershipRecord, volumeLookup?: PreloadedVolumeLookup) {
   return {
-    ...mapCollectionSummary(collection),
+    ...mapCollectionSummary(collection, volumeLookup),
     containsImage: collection.contains_image === 1
   };
 }
@@ -2517,7 +2556,10 @@ export const galleryService = {
     }
 
     const total = imageRepository.countTrashed();
-    const items = imageRepository.listTrashed(page, limit).map((image) => mapTrashImage(image as IndexedTrashImage));
+    const volumeLookup = createPreloadedVolumeLookup();
+    const items = imageRepository
+      .listTrashed(page, limit)
+      .map((image) => mapTrashImage(image as IndexedTrashImage, volumeLookup));
 
     return buildTrashPaginatedPayload(items, page, limit, total);
   },
@@ -2528,8 +2570,11 @@ export const galleryService = {
         items: []
       };
     }
+    const volumeLookup = createPreloadedVolumeLookup();
     return {
-      items: collectionRepository.listSummaries().map((collection) => mapCollectionSummary(collection))
+      items: collectionRepository
+        .listSummaries()
+        .map((collection) => mapCollectionSummary(collection, volumeLookup))
     };
   },
 
@@ -2573,10 +2618,13 @@ export const galleryService = {
     if (!post || post.is_deleted || post.is_trashed) {
       return null;
     }
+    const volumeLookup = createPreloadedVolumeLookup();
     return {
       imageId: post.id,
       isSaved: collectionRepository.isImageSaved(post.id),
-      items: collectionRepository.listMembershipsForImage(post.id).map((collection) => mapCollectionMembership(collection))
+      items: collectionRepository
+        .listMembershipsForImage(post.id)
+        .map((collection) => mapCollectionMembership(collection, volumeLookup))
     };
   },
 
@@ -2773,7 +2821,8 @@ export const galleryService = {
   },
 
   trashImage(id: number, options: { isLegacyImageAlias?: boolean } = {}) {
-    if (!storageService.getState().libraryAvailable) {
+    const storageState = storageService.getState();
+    if (!storageState.libraryAvailable && !storageState.offlineReadOnlyMode) {
       return null;
     }
 
@@ -2789,9 +2838,17 @@ export const galleryService = {
       return null;
     }
 
+    // HIGH-1: Enforce live volume availability & writability barrier (blocks offline_preserved,
+    // disabled/frozen #3=A, read_only_archive, identity/topology blocked, and all-offline read-only).
+    const db = databaseManager.connection;
+    const volumeId = folder.volume_id ?? volumeResolver.getVolumeIdForFolder(folder.id, db);
+    assertVolumeWritableForCommitSync(db, volumeId);
+
     if (post.is_trashed === 0) {
-      imageRepository.moveToTrash(post.id);
-      folderRepository.syncAvatarSelection(post.folder_id);
+      runInWriteTransaction(db, 'legacy_trash_post', () => {
+        imageRepository.moveToTrash(post.id);
+        folderRepository.syncAvatarSelection(post.folder_id);
+      });
       invalidateGalleryStatisticsCache();
     }
 
@@ -2801,8 +2858,29 @@ export const galleryService = {
     };
   },
 
+  async trashImageLocked(id: number, options: { isLegacyImageAlias?: boolean } = {}) {
+    return maintenanceOperationLock.runExclusive(() =>
+      runWithAdmissionBarrier(databaseManager.connection, async () => {
+        const storageState = storageService.getState();
+        if (!storageState.libraryAvailable && !storageState.offlineReadOnlyMode) {
+          return null;
+        }
+        const post = resolvePostRecord(id, options.isLegacyImageAlias);
+        if (!post || post.is_deleted) {
+          return null;
+        }
+        const db = databaseManager.connection;
+        const volumeId = volumeResolver.getVolumeIdForFolder(post.folder_id, db);
+        assertVolumeWritableForCommitSync(db, volumeId);
+        await permanentDeletionService.ensureDeferredRecoveryForVolumeWhileLocked(volumeId);
+        return this.trashImage(id, options);
+      })
+    );
+  },
+
   restoreImage(id: number, options: { isLegacyImageAlias?: boolean } = {}) {
-    if (!storageService.getState().libraryAvailable) {
+    const storageState = storageService.getState();
+    if (!storageState.libraryAvailable && !storageState.offlineReadOnlyMode) {
       return null;
     }
 
@@ -2818,14 +2896,41 @@ export const galleryService = {
       return null;
     }
 
-    imageRepository.restoreFromTrash(post.id);
-    folderRepository.syncAvatarSelection(post.folder_id);
+    // HIGH-1: Enforce live volume availability & writability barrier before restoring trashed post.
+    const db = databaseManager.connection;
+    const volumeId = folder.volume_id ?? volumeResolver.getVolumeIdForFolder(folder.id, db);
+    assertVolumeWritableForCommitSync(db, volumeId);
+
+    runInWriteTransaction(db, 'legacy_restore_post', () => {
+      imageRepository.restoreFromTrash(post.id);
+      folderRepository.syncAvatarSelection(post.folder_id);
+    });
     invalidateGalleryStatisticsCache();
 
     return {
       id: post.id,
       folderSlug: folder.slug
     };
+  },
+
+  async restoreImageLocked(id: number, options: { isLegacyImageAlias?: boolean } = {}) {
+    return maintenanceOperationLock.runExclusive(() =>
+      runWithAdmissionBarrier(databaseManager.connection, async () => {
+        const storageState = storageService.getState();
+        if (!storageState.libraryAvailable && !storageState.offlineReadOnlyMode) {
+          return null;
+        }
+        const post = resolvePostRecord(id, options.isLegacyImageAlias);
+        if (!post || post.is_deleted || post.is_trashed === 0) {
+          return null;
+        }
+        const db = databaseManager.connection;
+        const volumeId = volumeResolver.getVolumeIdForFolder(post.folder_id, db);
+        assertVolumeWritableForCommitSync(db, volumeId);
+        await permanentDeletionService.ensureDeferredRecoveryForVolumeWhileLocked(volumeId);
+        return this.restoreImage(id, options);
+      })
+    );
   },
 
   getStatus() {
@@ -3178,11 +3283,8 @@ export const galleryService = {
     }
 
     const volumeInfo = volumeResolver.getVolumeForFolder(post.folder_id);
-    if (volumeInfo && !volumeInfo.online) {
-      throw buildVolumeAvailabilityError(volumeInfo);
-    }
-    if (volumeInfo && !volumeInfo.writable) {
-      throw new Error(`Storage volume "${volumeInfo.volume.display_name}" is read-only; permanent deletion is blocked.`);
+    if (volumeInfo) {
+      assertVolumeWritable(volumeInfo);
     }
 
     assertLegacyPostRemovalAllowed(post.id);

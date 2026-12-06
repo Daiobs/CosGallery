@@ -21,6 +21,7 @@ import {
 import { appConfig } from '../config/env.js';
 import { databaseManager, runInWriteTransaction, withImmediateTransaction } from '../db/database.js';
 import {
+  hasSecondaryVolumeData,
   normalizeCreatorFolderOccupationKey,
   PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER,
   PRIMARY_VOLUME_ID,
@@ -452,9 +453,33 @@ interface ImageProcessingContext {
   deferredAbsences?: DeferredAbsencePlan;
 }
 
+type RebuildDerivativeReuseCandidate = Pick<
+  ImageRecord,
+  | 'id'
+  | 'filename'
+  | 'relative_path'
+  | 'file_size'
+  | 'mtime_ms'
+  | 'extension'
+  | 'media_type'
+  | 'asset_key'
+  | 'thumbnail_path'
+  | 'preview_path'
+  | 'first_seen_at'
+  | 'sort_timestamp'
+  | 'taken_at'
+  | 'taken_at_source'
+  | 'width'
+  | 'height'
+  | 'duration_ms'
+  | 'display_orientation'
+  | 'playback_strategy'
+  | 'is_animated'
+> & { exif_json?: string | null };
+
 interface RebuildDerivativeReuseIndex {
-  byRelativePath: Map<string, ImageRecord>;
-  bySignature: Map<string, ImageRecord[]>;
+  byRelativePath: Map<string, RebuildDerivativeReuseCandidate>;
+  bySignature: Map<string, RebuildDerivativeReuseCandidate[]>;
   claimedImageIds: Set<number>;
 }
 
@@ -1023,12 +1048,56 @@ class ScannerService {
     const storedGalleryRoot = appSettingsRepository.get(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY);
     const normalizedStoredGalleryRoot = storedGalleryRoot ? normalizePath(storedGalleryRoot) : null;
     const hasStoredGalleryRoot = normalizedStoredGalleryRoot !== null;
-    const galleryRootChanged = normalizedStoredGalleryRoot !== null
-      ? !areGalleryRootsEquivalent(normalizedStoredGalleryRoot, currentGalleryRoot)
-      : true;
     const hasIndexedFolders = folderRepository.hasAny();
 
-    if (galleryRootChanged && normalizedStoredGalleryRoot && hasIndexedFolders) {
+    // R-01: Multi-volume aware startup root check.
+    // Once storage_volumes is hydrated, the persisted primary volume root_path is authoritative:
+    // 1. After a Web-UI primary rebind (without editing .env), primaryVolume.root_path matches
+    //    LAST_SUCCESSFUL_GALLERY_ROOT and .env matches last_applied_env_root -> NOT a relocation!
+    // 2. If .env GALLERY_ROOT later drifts from primaryVolume.last_applied_env_root & root_path,
+    //    volumeRegistryService ALREADY isolates ONLY Primary Volume into drive_letter_rebind_required
+    //    (keeping secondary volumes online and allowing Web-UI rebind) -> NEVER set global
+    //    LIBRARY_REBUILD_REQUIRED='1' which would break healthy secondary volumes and deadlock rebind!
+    const db = databaseManager.connection;
+    const volumeRecords = volumeRegistryService.listRecords(db);
+    const primaryVolume =
+      volumeRecords.find((v) => v.is_primary === 1) ?? volumeRecords.find((v) => v.id === PRIMARY_VOLUME_ID);
+    const hasHydratedPrimary = Boolean(
+      primaryVolume && primaryVolume.root_path !== PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER
+    );
+    const isMultiVolume = volumeRecords.length > 1 || hasSecondaryVolumeData(db);
+
+    let effectiveComparisonRoot = currentGalleryRoot;
+    let skipLegacyRelocationCheck = false;
+    if (hasHydratedPrimary && primaryVolume) {
+      const normalizedPrimaryRoot = normalizePath(primaryVolume.root_path);
+      if (
+        normalizedStoredGalleryRoot !== null
+        && areGalleryRootsEquivalent(normalizedStoredGalleryRoot, normalizedPrimaryRoot)
+      ) {
+        effectiveComparisonRoot = normalizedPrimaryRoot;
+        const envDiffersFromPrimary = !areGalleryRootsEquivalent(currentGalleryRoot, normalizedPrimaryRoot);
+        const envDiffersFromLastApplied = primaryVolume.last_applied_env_root
+          ? !areGalleryRootsEquivalent(currentGalleryRoot, normalizePath(primaryVolume.last_applied_env_root))
+          : false;
+        if (envDiffersFromPrimary && envDiffersFromLastApplied && hasIndexedFolders) {
+          log.info(
+            joinLogParts([
+              'Startup scan deferred to per-volume drive_letter_rebind_required flow',
+              formatStep('persisted-primary', normalizedPrimaryRoot),
+              formatStep('env-gallery-root', currentGalleryRoot)
+            ])
+          );
+          skipLegacyRelocationCheck = true;
+        }
+      }
+    }
+
+    const galleryRootChanged = normalizedStoredGalleryRoot !== null
+      ? !areGalleryRootsEquivalent(normalizedStoredGalleryRoot, effectiveComparisonRoot)
+      : true;
+
+    if (!skipLegacyRelocationCheck && galleryRootChanged && normalizedStoredGalleryRoot && hasIndexedFolders) {
       const relocationValidation = libraryRelocationService.validateCurrentGalleryRoot();
 
       if (relocationValidation.status === 'validated') {
@@ -1044,6 +1113,16 @@ class ScannerService {
             formatStep('refreshed', relocationValidation.refreshed)
           ])
         );
+      } else if (isMultiVolume) {
+        log.info(
+          joinLogParts([
+            'Startup multi-volume relocation mismatch deferred to per-volume rebind',
+            formatStep('previous', normalizedStoredGalleryRoot),
+            formatStep('current', currentGalleryRoot),
+            relocationValidation.status === 'failed' ? relocationValidation.reason : null
+          ])
+        );
+        return 'idle';
       } else {
         this.markLibraryRebuildRequired(normalizedStoredGalleryRoot);
         log.info(
@@ -4626,7 +4705,9 @@ class ScannerService {
     );
 
     const priorIdentity = libraryIdentityService.readStoredIdentity(databaseManager.connection);
-    const rebuildDerivativeReuseIndex = this.createRebuildDerivativeReuseIndex(imageRepository.listActive());
+    const rebuildDerivativeReuseIndex = this.createRebuildDerivativeReuseIndex(
+      imageRepository.iterateActiveForRebuildReuse()
+    );
     maintenanceRepository.resetLibraryIndex();
     appSettingsRepository.remove(LAST_SUCCESSFUL_GALLERY_ROOT_SETTING_KEY);
     appSettingsRepository.remove(LIBRARY_IDENTITY_SETTING_KEY);
@@ -4731,43 +4812,60 @@ class ScannerService {
     try {
       const onlineIds = onlineVolumes.map((entry) => entry.volume.id);
       const db = databaseManager.connection;
-      const indexedImages = (
+      const slimStmt =
         isMultiVolume && tableHasColumn(db, 'folders', 'volume_id')
-          ? db
-              .prepare(
-                `SELECT i.*, f.volume_id AS owner_volume_id
-                 FROM images AS i
-                 JOIN folders AS f ON f.id = i.folder_id
-                 WHERE i.is_deleted = 0 AND f.volume_id IN (${onlineIds.map(() => '?').join(', ')})
-                 ORDER BY i.id ASC`
-              )
-              .all(...onlineIds)
-          : imageRepository.listActive().map((img) => ({ ...img, owner_volume_id: PRIMARY_VOLUME_ID }))
-      ) as Array<ImageRecord & { owner_volume_id?: number }>;
+          ? db.prepare(
+              `SELECT i.id, i.relative_path, i.thumbnail_path, i.preview_path, f.volume_id AS owner_volume_id
+               FROM images AS i
+               JOIN folders AS f ON f.id = i.folder_id
+               WHERE i.is_deleted = 0 AND f.volume_id IN (${onlineIds.map(() => '?').join(', ')})
+               ORDER BY i.id ASC`
+            )
+          : db.prepare(
+              `SELECT id, relative_path, thumbnail_path, preview_path, ${PRIMARY_VOLUME_ID} AS owner_volume_id
+               FROM images
+               WHERE is_deleted = 0
+               ORDER BY id ASC`
+            );
+      const slimIterator = (
+        isMultiVolume && tableHasColumn(db, 'folders', 'volume_id')
+          ? slimStmt.iterate(...onlineIds)
+          : slimStmt.iterate()
+      ) as IterableIterator<{
+        id: number;
+        relative_path: string;
+        thumbnail_path: string;
+        preview_path: string;
+        owner_volume_id: number | null;
+      }>;
 
-      const indexedFolders = new Set(
-        indexedImages
-          .map((image) => getSourceFolderPathFromRelativePath(image.relative_path))
-          .filter((folderPath): folderPath is string => Boolean(folderPath))
-      );
-      const derivativeJobs: DerivativeJob[] = indexedImages.map((image) => {
-        const ownerRoot = volumeRootById.get(image.owner_volume_id ?? PRIMARY_VOLUME_ID) ?? appConfig.galleryRoot;
-        return {
+      const indexedFolders = new Set<string>();
+      const scannedCountByVolumeId = new Map<number, number>();
+      const derivativeJobs: DerivativeJob[] = [];
+      for (const image of slimIterator) {
+        const folderPath = getSourceFolderPathFromRelativePath(image.relative_path);
+        if (folderPath) {
+          indexedFolders.add(folderPath);
+        }
+        const ownerVolId = image.owner_volume_id ?? PRIMARY_VOLUME_ID;
+        scannedCountByVolumeId.set(ownerVolId, (scannedCountByVolumeId.get(ownerVolId) ?? 0) + 1);
+        const ownerRoot = volumeRootById.get(ownerVolId) ?? appConfig.galleryRoot;
+        derivativeJobs.push({
           absolutePath: safeJoin(ownerRoot, image.relative_path),
           relativePath: image.relative_path,
           thumbnailPath: image.thumbnail_path,
           previewPath: image.preview_path,
           force: true,
           kind: 'thumbnail'
-        };
-      });
+        });
+      }
 
-      summary.scanned_files = indexedImages.length;
+      summary.scanned_files = derivativeJobs.length;
       this.setProgress({
         discoveredFolders: indexedFolders.size,
         processedFolders: indexedFolders.size,
-        discoveredImages: indexedImages.length,
-        processedImages: indexedImages.length,
+        discoveredImages: derivativeJobs.length,
+        processedImages: derivativeJobs.length,
         queuedDerivativeJobs: 0,
         processedDerivativeJobs: 0,
         generatedThumbnails: 0,
@@ -4787,7 +4885,7 @@ class ScannerService {
       derivativeSummary = await this.processDerivativeJobs(derivativeJobs, errors);
 
       for (const entry of onlineVolumes) {
-        const count = indexedImages.filter((img) => (img.owner_volume_id ?? PRIMARY_VOLUME_ID) === entry.volume.id).length;
+        const count = scannedCountByVolumeId.get(entry.volume.id) ?? 0;
         volumeSummaries.push({
           volumeId: entry.volume.id,
           volumeUuid: entry.volume.volume_uuid,
@@ -4929,10 +5027,11 @@ class ScannerService {
     };
 
     // Prioritize completing deferred 2PC deletion recovery for this volume before scanning (RFC §7.1 #4 / R2-01).
+    // HIGH-2b: Pass deferIfReadOnly so read_only_archive scans never execute disk renames/unlinks.
     const { permanentDeletionService } = await import('./permanent-deletion-service.js');
     const recoveryReport =
       typeof permanentDeletionService.recoverPendingDeletionsForVolumeWhileLocked === 'function'
-        ? await permanentDeletionService.recoverPendingDeletionsForVolumeWhileLocked(volumeId)
+        ? await permanentDeletionService.recoverPendingDeletionsForVolumeWhileLocked(volumeId, { deferIfReadOnly: true })
         : null;
 
     if (recoveryReport?.hasUnresolvedRestoreWithMissingOriginals) {
@@ -6183,7 +6282,7 @@ class ScannerService {
         }
 
         if (!volInfo.online) {
-          if (volInfo.offlinePreserved || volInfo.state === 'offline_preserved') {
+          if (volInfo.offlinePreserved) {
             volumeSummaries.push({
               volumeId: volInfo.volume.id,
               volumeUuid: volInfo.volume.volume_uuid,
@@ -6544,11 +6643,12 @@ class ScannerService {
       throw dupeErr;
     }
 
-    // R2-01: Run prioritized per-volume 2PC recovery before incremental scanning too.
+    // R2-01 + HIGH-2b: Run prioritized per-volume 2PC recovery before incremental scanning too
+    // (deferring read-only archive volumes so zero disk writes occur on read_only_archive).
     const { permanentDeletionService } = await import('./permanent-deletion-service.js');
     const recoveryReport =
       typeof permanentDeletionService.recoverPendingDeletionsForVolumeWhileLocked === 'function'
-        ? await permanentDeletionService.recoverPendingDeletionsForVolumeWhileLocked(targetVolume.volume.id)
+        ? await permanentDeletionService.recoverPendingDeletionsForVolumeWhileLocked(targetVolume.volume.id, { deferIfReadOnly: true })
         : null;
     if (recoveryReport?.hasUnresolvedRestoreWithMissingOriginals) {
       const detail = recoveryReport.failureMessages.slice(0, 3).join('; ') || 'unresolved pending deletion recovery';
@@ -7297,9 +7397,11 @@ class ScannerService {
     }
   }
 
-  private createRebuildDerivativeReuseIndex(images: ImageRecord[]): RebuildDerivativeReuseIndex {
-    const byRelativePath = new Map<string, ImageRecord>();
-    const bySignature = new Map<string, ImageRecord[]>();
+  private createRebuildDerivativeReuseIndex(
+    images: Iterable<RebuildDerivativeReuseCandidate>
+  ): RebuildDerivativeReuseIndex {
+    const byRelativePath = new Map<string, RebuildDerivativeReuseCandidate>();
+    const bySignature = new Map<string, RebuildDerivativeReuseCandidate[]>();
 
     for (const image of images) {
       byRelativePath.set(normalizePath(image.relative_path), image);
@@ -7317,7 +7419,11 @@ class ScannerService {
     };
   }
 
-  private hasReusableDerivativeSignature(image: ImageRecord, file: IndexedFileCandidate, extension: string): boolean {
+  private hasReusableDerivativeSignature(
+    image: RebuildDerivativeReuseCandidate,
+    file: IndexedFileCandidate,
+    extension: string
+  ): boolean {
     return createReusableDerivativeSignature(image.file_size, image.mtime_ms, image.extension) ===
       createReusableDerivativeSignature(file.stats.size, file.stats.mtimeMs, extension);
   }
@@ -7326,7 +7432,7 @@ class ScannerService {
     file: IndexedFileCandidate,
     extension: string,
     context: ImageProcessingContext
-  ): ImageRecord | undefined {
+  ): RebuildDerivativeReuseCandidate | undefined {
     const index = context.rebuildDerivativeReuseIndex;
     if (!index) {
       return undefined;
@@ -7568,9 +7674,10 @@ class ScannerService {
         && metadataIsAnimated
         && metadataTakenAt !== existingByPath.taken_at;
 
+      const deferUnchangedDerivatives = appConfig.derivativeMode === 'lazy' || options.deferDerivativeGeneration === true;
       const summary: ProcessedFileSummary = {
         status: 'unchanged',
-        derivativeJob: !appConfig.derivativeMode || appConfig.derivativeMode === 'eager'
+        derivativeJob: !deferUnchangedDerivatives && (!appConfig.derivativeMode || appConfig.derivativeMode === 'eager')
           ? (shouldQueueDerivativeJobForStatus('unchanged', options) || needsPlaybackStrategyBackfill
             ? {
                 absolutePath: file.absolutePath,
@@ -7701,11 +7808,12 @@ class ScannerService {
       : null;
     const placeCandidate = placeResolutionService.resolvePlaceCandidate(exifJson);
 
+    const deferDerivatives = appConfig.derivativeMode === 'lazy' || options.deferDerivativeGeneration === true;
     // Invalidate outputs before committing the replacement fingerprint so a later
     // repair scan after cancellation cannot reuse outputs from the replaced file.
     // Always coordinate through withDerivativeOutputWrite (global lock order:
     // maintenanceOperationLock -> derivative-output-lock) and remove stamp sidecars.
-    if (existing && !canReuseDerivativeFiles && appConfig.derivativeMode !== 'lazy') {
+    if (existing && !canReuseDerivativeFiles && !deferDerivatives) {
       const stalePaths: string[] = [];
       try {
         stalePaths.push(safeJoin(appConfig.thumbnailsDir, thumbnailPath));
@@ -7727,7 +7835,7 @@ class ScannerService {
 
     const summary: ProcessedFileSummary = {
       status: existing ? 'updated' : 'new',
-      derivativeJob: appConfig.derivativeMode === 'lazy'
+      derivativeJob: deferDerivatives
         ? null
         : {
             absolutePath: file.absolutePath,

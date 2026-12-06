@@ -252,6 +252,8 @@ class WatcherService {
 
     log.info(`Gallery watcher detected offline volume "${entry.slug}"; dropped pending events and switched to offline_preserved`);
     try {
+      const openDb = databaseManager.getOpenConnectionOrNull() ?? undefined;
+      volumeRegistryService.invalidateCache(openDb, entry.volumeId);
       storageService.refreshAvailability();
     } catch {
       // Ignore probe error during unplug handling.

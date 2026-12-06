@@ -3549,6 +3549,8 @@ export class LocalIngestService {
         assertVolumeWritableForCommitSync(this.database, commitPlan.volumeId, {
           expectedLiveRoot: commitPlan.volumeRootPath
         });
+        const { permanentDeletionService } = await import('./permanent-deletion-service.js');
+        await permanentDeletionService.ensureDeferredRecoveryForVolumeWhileLocked(commitPlan.volumeId);
         await fs.mkdir(commitPlan.creatorDirectory, { recursive: true });
       });
       this.updateJob(id, { phase: 'committing' });

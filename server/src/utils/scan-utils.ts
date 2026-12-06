@@ -8,6 +8,12 @@ export interface FullScanOptions {
   repairUnchangedDerivatives: boolean;
   forceNewFileDerivatives: boolean;
   allowDerivativeMigration: boolean;
+  /**
+   * When true (e.g. post-commit verification scan after creator cross-volume rebind),
+   * updates DB metadata/fingerprints honestly without deleting or synchronously
+   * regenerating/transcoding derivatives during the scan (defers to lazy on-demand per #6=B).
+   */
+  deferDerivativeGeneration?: boolean;
 }
 
 export interface FolderScanFileFingerprint {

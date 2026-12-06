@@ -98,7 +98,9 @@ export async function resolveReelPlayback(id: number, inspectFallback = false, i
   }
   let source: string;
   try {
-    source = volumeResolver.assertOnlineLocalPathForImage(initial).absolutePath;
+    source = volumeInfo
+      ? volumeResolver.assertOnlineLocalPathWithInfo(volumeInfo, initial.relative_path).absolutePath
+      : volumeResolver.assertOnlineLocalPathForImage(initial).absolutePath;
   } catch (error) {
     if (error instanceof VolumeAvailabilityError) {
       if (previewReady || result.remuxReady) return result;

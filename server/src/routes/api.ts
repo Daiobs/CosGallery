@@ -2308,10 +2308,19 @@ router.delete(['/posts/:id/like', '/images/:id/like'], requireCapability('canUse
   });
 });
 
-router.post(['/posts/:id/trash', '/images/:id/trash'], requireCapability('canDeleteMedia', 'Admin access is required.'), (request, response) => {
+router.post(['/posts/:id/trash', '/images/:id/trash'], requireCapability('canDeleteMedia', 'Admin access is required.'), async (request, response) => {
   const params = imageIdSchema.parse(request.params);
   const isLegacyImageAlias = request.path.includes('/images/');
-  const payload = galleryService.trashImage(params.id, { isLegacyImageAlias });
+  let payload: Awaited<ReturnType<typeof galleryService.trashImageLocked>>;
+  try {
+    payload = await galleryService.trashImageLocked(params.id, { isLegacyImageAlias });
+  } catch (error) {
+    if (error instanceof VolumeAvailabilityError) {
+      response.status(error.status).json(error.toResponseBody());
+      return;
+    }
+    throw error;
+  }
 
   if (!payload) {
     response.status(404).json({ message: 'Post not found' });
@@ -2324,10 +2333,19 @@ router.post(['/posts/:id/trash', '/images/:id/trash'], requireCapability('canDel
   });
 });
 
-router.post(['/posts/:id/restore', '/images/:id/restore'], requireCapability('canDeleteMedia', 'Admin access is required.'), (request, response) => {
+router.post(['/posts/:id/restore', '/images/:id/restore'], requireCapability('canDeleteMedia', 'Admin access is required.'), async (request, response) => {
   const params = imageIdSchema.parse(request.params);
   const isLegacyImageAlias = request.path.includes('/images/');
-  const payload = galleryService.restoreImage(params.id, { isLegacyImageAlias });
+  let payload: Awaited<ReturnType<typeof galleryService.restoreImageLocked>>;
+  try {
+    payload = await galleryService.restoreImageLocked(params.id, { isLegacyImageAlias });
+  } catch (error) {
+    if (error instanceof VolumeAvailabilityError) {
+      response.status(error.status).json(error.toResponseBody());
+      return;
+    }
+    throw error;
+  }
 
   if (!payload) {
     response.status(404).json({ message: 'Post not found' });

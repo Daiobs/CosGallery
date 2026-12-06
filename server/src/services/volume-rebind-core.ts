@@ -11,6 +11,7 @@ import {
   PREVIOUS_GALLERY_ROOT_SETTING_KEY
 } from '../constants/app-setting-keys.js';
 import { databaseManager } from '../db/database.js';
+import { chunkArray, SQLITE_IN_CHUNK_SIZE } from '../db/sql-chunk-utils.js';
 import { tableExists, tableHasColumn } from '../db/schema-compat.js';
 import {
   computeCanonicalRootKey,
@@ -119,6 +120,8 @@ export interface VolumeRebindCommitResult {
 export interface BatchVolumeRebindMapping {
   volumeId: number;
   newRootPath: string;
+  waitingRootPath?: string | null;
+  processingRootPath?: string | null;
 }
 
 export interface BatchVolumeRebindPreflightResult {
@@ -225,9 +228,72 @@ export function rewriteAbsolutePathPrefix(
 }
 
 /**
+ * Remaps a staging/ingest path (`waiting_root_path`, `processing_root_path`, or primary ingest settings)
+ * when a storage volume's Windows drive letter or parent mount-point prefix changes (R-05).
+ * - Windows drive swap (e.g. G:\Library -> Z:\Library): remaps G:\Waiting -> Z:\Waiting.
+ * - Mount prefix swap (e.g. /mnt/disk-g/library -> /mnt/disk-z/library): when parent directories differ
+ *   and rawPath sits inside oldParent (and outside appConfig.dataRoot), remaps /mnt/disk-g/waiting -> /mnt/disk-z/waiting.
+ * Returns null if rawPath is null/empty; returns rawPath unchanged if it does not reside on the moved drive/mount.
+ */
+export function remapStagingPathForVolumeRebind(
+  rawPath: string | null | undefined,
+  oldVolumeRoot: string,
+  newVolumeRoot: string
+): string | null {
+  if (!rawPath || !rawPath.trim()) {
+    return null;
+  }
+  const trimmed = rawPath.trim();
+  // P2-3: Never remap paths located inside appConfig.dataRoot (applies uniformly to both Windows
+  // drive-letter swaps and POSIX mount-prefix sibling swaps).
+  if (appConfig.dataRoot && extractSuffixAfterRootPrefix(trimmed, [appConfig.dataRoot]) !== null) {
+    return trimmed;
+  }
+
+  const winDriveRe = /^([A-Za-z]):([\\/])/;
+  const oldWin = winDriveRe.exec(oldVolumeRoot.trim());
+  const newWin = winDriveRe.exec(newVolumeRoot.trim());
+  const rawWin = winDriveRe.exec(trimmed);
+
+  if (oldWin && newWin && rawWin) {
+    const oldDrive = oldWin[1]!.toUpperCase();
+    const newDrive = newWin[1]!.toUpperCase();
+    const rawDrive = rawWin[1]!.toUpperCase();
+    if (oldDrive !== newDrive && rawDrive === oldDrive) {
+      return `${newDrive}:${trimmed.slice(2)}`;
+    }
+  }
+
+  // POSIX / mount-prefix sibling remapping (e.g. /mnt/vol-g/library -> /mnt/vol-z/library)
+  const isWinStyle = process.platform === 'win32' || Boolean(oldWin || newWin || rawWin);
+  const pathImpl = isWinStyle ? path.win32 : path.posix;
+  const oldNorm = normalizeVolumeRootPath(oldVolumeRoot);
+  const newNorm = normalizeVolumeRootPath(newVolumeRoot);
+  const oldParent = pathImpl.dirname(oldNorm);
+  const newParent = pathImpl.dirname(newNorm);
+  const oldParsedRoot = pathImpl.parse(oldNorm).root;
+  const newParsedRoot = pathImpl.parse(newNorm).root;
+
+  if (
+    oldParent !== oldParsedRoot
+    && newParent !== newParsedRoot
+    && computeCanonicalRootKey(oldParent) !== computeCanonicalRootKey(newParent)
+  ) {
+    const siblingSuffix = extractSuffixAfterRootPrefix(trimmed, [oldParent]);
+    if (siblingSuffix !== null && siblingSuffix.length > 0) {
+      const segments = siblingSuffix.split('/').filter(Boolean);
+      return segments.length > 0 ? pathImpl.join(newParent, ...segments) : newParent;
+    }
+  }
+
+  return trimmed;
+}
+
+/**
  * Shared SQLite JSON snapshot path rewriter converged from library-relocation-service.ts.
  * Uses SQLite json_set() to preserve exact canonical JSON formatting while rewriting $.path.
- * Supports optional rowIdFilter so creator-level or volume-level rebinds touch ONLY affected rows.
+ * Supports chunked IN (...) filtering (`inColumn` + `inValues`) so volumes/creators with >32,766
+ * works never exceed SQLITE_MAX_VARIABLE_NUMBER (Track 1 #2).
  */
 export function rewriteSnapshotJsonPathColumn(
   database: DatabaseSync,
@@ -239,33 +305,51 @@ export function rewriteSnapshotJsonPathColumn(
   options: {
     whereClause?: string;
     whereParams?: readonly (string | number)[];
+    inColumn?: string;
+    inValues?: readonly (string | number)[];
   } = {}
 ): number {
   if (!tableExists(database, tableName)) {
     return 0;
   }
-  const extraWhere = options.whereClause ? ` AND (${options.whereClause})` : '';
-  const rows = database
-    .prepare(
-      `SELECT ${idColumn} AS id, json_extract(${jsonColumn}, '$.path') AS path_value
-       FROM ${tableName}
-       WHERE json_valid(${jsonColumn}) AND json_type(${jsonColumn}, '$.path') = 'text'${extraWhere}`
-    )
-    .all(...(options.whereParams ?? [])) as Array<{ id: number; path_value: string }>;
-
   const update = database.prepare(
     `UPDATE ${tableName} SET ${jsonColumn} = json_set(${jsonColumn}, '$.path', ?) WHERE ${idColumn} = ?`
   );
   let updated = 0;
 
-  for (const row of rows) {
-    const rewritten = rewriteAbsolutePathPrefix(row.path_value, oldRootPrefixes, newCanonicalRoot);
-    if (rewritten !== null && rewritten !== row.path_value) {
-      const result = update.run(rewritten, row.id);
-      updated += Number(result.changes ?? 0);
+  const processBatch = (extraWhereSql: string, params: readonly (string | number)[]) => {
+    const rows = database
+      .prepare(
+        `SELECT ${idColumn} AS id, json_extract(${jsonColumn}, '$.path') AS path_value
+         FROM ${tableName}
+         WHERE json_valid(${jsonColumn}) AND json_type(${jsonColumn}, '$.path') = 'text'${extraWhereSql}`
+      )
+      .all(...params) as Array<{ id: number; path_value: string }>;
+
+    for (const row of rows) {
+      const rewritten = rewriteAbsolutePathPrefix(row.path_value, oldRootPrefixes, newCanonicalRoot);
+      if (rewritten !== null && rewritten !== row.path_value) {
+        const result = update.run(rewritten, row.id);
+        updated += Number(result.changes ?? 0);
+      }
     }
+  };
+
+  if (options.inColumn && options.inValues !== undefined) {
+    if (options.inValues.length === 0) {
+      return 0;
+    }
+    const baseWhere = options.whereClause ? ` AND (${options.whereClause})` : '';
+    const baseParams = options.whereParams ?? [];
+    for (const chunk of chunkArray(options.inValues, SQLITE_IN_CHUNK_SIZE)) {
+      const placeholders = chunk.map(() => '?').join(',');
+      processBatch(`${baseWhere} AND ${options.inColumn} IN (${placeholders})`, [...baseParams, ...chunk]);
+    }
+    return updated;
   }
 
+  const extraWhere = options.whereClause ? ` AND (${options.whereClause})` : '';
+  processBatch(extraWhere, options.whereParams ?? []);
   return updated;
 }
 
@@ -744,7 +828,12 @@ function readGlobalIngestAndWaitingRoots(database: DatabaseSync): {
 export function buildSimulatedTopologyV2(
   database: DatabaseSync,
   overrides: ReadonlyMap<number, Partial<StorageTopologyVolumeInput>>,
-  extraVolume?: StorageTopologyVolumeInput
+  extraVolume?: StorageTopologyVolumeInput,
+  globalRootOverrides?: {
+    globalInboxRoot?: string | null;
+    globalProcessingRoot?: string | null;
+    globalWaitingRoot?: string | null;
+  }
 ): ReturnType<typeof validateStorageTopologyV2> {
   const records = volumeRegistryService.listRecords(database);
   const volumes: StorageTopologyVolumeInput[] = records.map((record) => {
@@ -775,9 +864,9 @@ export function buildSimulatedTopologyV2(
     catalogDir: path.join(appConfig.dataRoot, 'catalog'),
     scanErrorReportDir: appConfig.scanErrorReportDir,
     backupRoot: appConfig.backupRoot,
-    globalInboxRoot: extraRoots.globalInboxRoot,
-    globalProcessingRoot: extraRoots.globalProcessingRoot,
-    globalWaitingRoot: extraRoots.globalWaitingRoot,
+    globalInboxRoot: globalRootOverrides?.globalInboxRoot !== undefined ? globalRootOverrides.globalInboxRoot : extraRoots.globalInboxRoot,
+    globalProcessingRoot: globalRootOverrides?.globalProcessingRoot !== undefined ? globalRootOverrides.globalProcessingRoot : extraRoots.globalProcessingRoot,
+    globalWaitingRoot: globalRootOverrides?.globalWaitingRoot !== undefined ? globalRootOverrides.globalWaitingRoot : extraRoots.globalWaitingRoot,
     downloadTaskRoots: extraRoots.downloadTaskRoots
   });
 }
@@ -852,13 +941,37 @@ function buildFreshVolumeIdentityMeta(
   };
 }
 
+function resolveNextStagingRootsForRebind(
+  volume: StorageVolumeRecord,
+  oldRootPath: string,
+  newRootPath: string,
+  explicit?: { waitingRootPath?: string | null; processingRootPath?: string | null }
+): { nextWaitingRootPath: string | null; nextProcessingRootPath: string | null } {
+  const nextWaitingRootPath =
+    explicit?.waitingRootPath !== undefined
+      ? (explicit.waitingRootPath && explicit.waitingRootPath.trim() ? normalizeVolumeRootPath(explicit.waitingRootPath) : null)
+      : remapStagingPathForVolumeRebind(volume.waiting_root_path, oldRootPath, newRootPath);
+  const nextProcessingRootPath =
+    explicit?.processingRootPath !== undefined
+      ? (explicit.processingRootPath && explicit.processingRootPath.trim() ? normalizeVolumeRootPath(explicit.processingRootPath) : null)
+      : remapStagingPathForVolumeRebind(volume.processing_root_path, oldRootPath, newRootPath);
+  return { nextWaitingRootPath, nextProcessingRootPath };
+}
+
 function preflightSingleVolumeWithMeta(
   database: DatabaseSync,
   input: {
     volumeId: number;
     newRootPath: string;
+    waitingRootPath?: string | null;
+    processingRootPath?: string | null;
     maxFileChecks?: number;
     topologyOverrides?: ReadonlyMap<number, Partial<StorageTopologyVolumeInput>>;
+    globalRootOverrides?: {
+      globalInboxRoot?: string | null;
+      globalProcessingRoot?: string | null;
+      globalWaitingRoot?: string | null;
+    };
   }
 ): { result: VolumeRebindPreflightResult; captured: RebindToctouCapture } {
   const volume = volumeRegistryService.getRecordById(database, input.volumeId);
@@ -928,13 +1041,35 @@ function preflightSingleVolumeWithMeta(
     }
   }
 
-  // Topology V2 check with simulated override(s)
+  const { nextWaitingRootPath, nextProcessingRootPath } = isAbsoluteTarget
+    ? resolveNextStagingRootsForRebind(
+        volume,
+        oldRootPath,
+        newRootPath,
+        { waitingRootPath: input.waitingRootPath, processingRootPath: input.processingRootPath }
+      )
+    : { nextWaitingRootPath: null, nextProcessingRootPath: null };
+
+  // Topology V2 check with simulated override(s) (including R-05 remapped staging roots)
   if (isAbsoluteTarget && !blockers.some((b) => b.code === 'INVALID_TARGET_ROOT')) {
     const overrides = new Map<number, Partial<StorageTopologyVolumeInput>>(input.topologyOverrides ?? []);
     if (!overrides.has(volume.id)) {
-      overrides.set(volume.id, { rootPath: newRootPath });
+      overrides.set(volume.id, {
+        rootPath: newRootPath,
+        waitingRootPath: nextWaitingRootPath,
+        processingRootPath: nextProcessingRootPath
+      });
     }
-    const topo = buildSimulatedTopologyV2(database, overrides);
+    let effectiveGlobalOverrides = input.globalRootOverrides;
+    if (!effectiveGlobalOverrides && volume.is_primary === 1) {
+      const extraRoots = readGlobalIngestAndWaitingRoots(database);
+      effectiveGlobalOverrides = {
+        globalInboxRoot: remapStagingPathForVolumeRebind(extraRoots.globalInboxRoot, oldRootPath, newRootPath),
+        globalProcessingRoot: remapStagingPathForVolumeRebind(extraRoots.globalProcessingRoot, oldRootPath, newRootPath),
+        globalWaitingRoot: remapStagingPathForVolumeRebind(extraRoots.globalWaitingRoot, oldRootPath, newRootPath)
+      };
+    }
+    const topo = buildSimulatedTopologyV2(database, overrides, undefined, effectiveGlobalOverrides);
     const relevantIssues = topo.issues.filter(
       (issue) => !issue.volumeIds || issue.volumeIds.length === 0 || issue.volumeIds.includes(volume.id)
     );
@@ -1138,7 +1273,7 @@ function preflightSingleVolumeWithMeta(
             continue;
           }
           matchedImageCount += 1;
-          if (Math.abs(Math.round(st.mtimeMs) - Math.round(sample.mtime_ms)) > 2000) {
+          if (Math.round(st.mtimeMs) !== Math.round(sample.mtime_ms)) {
             mtimeDriftCount += 1;
           }
         } catch {
@@ -1179,6 +1314,8 @@ function preflightSingleVolumeWithMeta(
     volumeUuid: volume.volume_uuid,
     oldRootPath: computeCanonicalRootKey(oldRootPath),
     newRootPath: isAbsoluteTarget ? computeCanonicalRootKey(newRootPath) : newRootPath,
+    nextWaitingRootPath: nextWaitingRootPath ? computeCanonicalRootKey(nextWaitingRootPath) : null,
+    nextProcessingRootPath: nextProcessingRootPath ? computeCanonicalRootKey(nextProcessingRootPath) : null,
     newRootDev: newRootStat ? String(newRootStat.dev) : null,
     newRootIno: newRootStat ? String(newRootStat.ino) : null,
     proofLevel,
@@ -1249,12 +1386,22 @@ function applySingleVolumeRebindInsideTransaction(
   database: DatabaseSync,
   volume: StorageVolumeRecord,
   preview: VolumeRebindPreflightResult,
-  options: { updateLastAppliedEnvRoot?: boolean } = {}
+  options: {
+    updateLastAppliedEnvRoot?: boolean;
+    waitingRootPath?: string | null;
+    processingRootPath?: string | null;
+  } = {}
 ): VolumeRebindCommitResult {
   const now = new Date().toISOString();
   const newCanonicalRoot = normalizeVolumeRootPath(preview.newRootPath);
   const newCanonicalKey = computeCanonicalRootKey(newCanonicalRoot);
   const oldRootPrefixes = [...new Set([preview.oldRootPath, volume.root_path].filter((p) => Boolean(p) && p !== PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER))];
+  const { nextWaitingRootPath, nextProcessingRootPath } = resolveNextStagingRootsForRebind(
+    volume,
+    preview.oldRootPath,
+    newCanonicalRoot,
+    { waitingRootPath: options.waitingRootPath, processingRootPath: options.processingRootPath }
+  );
 
   const freshMeta = buildFreshVolumeIdentityMeta(database, volume, newCanonicalRoot);
   const shouldUpdateLastAppliedEnvRoot =
@@ -1262,12 +1409,14 @@ function applySingleVolumeRebindInsideTransaction(
     && (options.updateLastAppliedEnvRoot === true
       || computeCanonicalRootKey(appConfig.galleryRoot) === newCanonicalKey);
 
-  // 1. Update storage_volumes (NEVER touch legacy_gallery_root per frozen RFC #4=B!).
+  // 1. Update storage_volumes (NEVER touch legacy_gallery_root per frozen RFC #4=B; remap staging paths per R-05!).
   database
     .prepare(
       `UPDATE storage_volumes
        SET root_path = ?,
            canonical_root_key = ?,
+           waiting_root_path = ?,
+           processing_root_path = ?,
            last_applied_env_root = CASE WHEN ? = 1 THEN ? ELSE last_applied_env_root END,
            identity_meta_json = ?,
            last_verified_at = ?,
@@ -1278,6 +1427,8 @@ function applySingleVolumeRebindInsideTransaction(
     .run(
       newCanonicalRoot,
       newCanonicalKey,
+      nextWaitingRootPath,
+      nextProcessingRootPath,
       shouldUpdateLastAppliedEnvRoot ? 1 : 0,
       normalizeVolumeRootPath(appConfig.galleryRoot),
       JSON.stringify(freshMeta),
@@ -1326,8 +1477,10 @@ function applySingleVolumeRebindInsideTransaction(
       const combinedRel = `${normalizePath(row.creator_rel)}/${normalizePath(row.work_rel)}`;
       const segments = combinedRel.split('/').filter(Boolean);
       const nextAbsolute = segments.length > 0 ? path.join(newCanonicalRoot, ...segments) : newCanonicalRoot;
-      const result = updateWork.run(nextAbsolute, now, row.id);
-      updatedLocalWorks += Number(result.changes ?? 0);
+      if (nextAbsolute !== row.absolute_path) {
+        const result = updateWork.run(nextAbsolute, now, row.id);
+        updatedLocalWorks += Number(result.changes ?? 0);
+      }
     }
   }
 
@@ -1354,11 +1507,11 @@ function applySingleVolumeRebindInsideTransaction(
   }
 
   // 5. Rewrite embedded $.path in archive_catalog_local_fulfillments and media_fulfillment_adjustments
-  //    strictly for local_works belonging to this volume (ZERO touching of 603k images table!).
+  //    strictly for local_works belonging to this volume (chunked <= 500 vars per query per Track 1 #2;
+  //    ZERO touching of 603k images table!).
   let updatedFulfillments = 0;
   let updatedAdjustments = 0;
   if (affectedLocalWorkIds.length > 0) {
-    const placeholders = affectedLocalWorkIds.map(() => '?').join(',');
     updatedFulfillments = rewriteSnapshotJsonPathColumn(
       database,
       'archive_catalog_local_fulfillments',
@@ -1367,18 +1520,22 @@ function applySingleVolumeRebindInsideTransaction(
       oldRootPrefixes,
       newCanonicalRoot,
       {
-        whereClause: `local_work_id IN (${placeholders})`,
-        whereParams: affectedLocalWorkIds
+        inColumn: 'local_work_id',
+        inValues: affectedLocalWorkIds
       }
     );
     if (tableExists(database, 'archive_catalog_local_fulfillments')) {
-      const fulfillmentIds = (
-        database
+      const fulfillmentIds: number[] = [];
+      for (const chunk of chunkArray(affectedLocalWorkIds, SQLITE_IN_CHUNK_SIZE)) {
+        const placeholders = chunk.map(() => '?').join(',');
+        const rows = database
           .prepare(`SELECT id FROM archive_catalog_local_fulfillments WHERE local_work_id IN (${placeholders})`)
-          .all(...affectedLocalWorkIds) as Array<{ id: number }>
-      ).map((row) => row.id);
+          .all(...chunk) as Array<{ id: number }>;
+        for (const row of rows) {
+          fulfillmentIds.push(row.id);
+        }
+      }
       if (fulfillmentIds.length > 0) {
-        const fPlaceholders = fulfillmentIds.map(() => '?').join(',');
         const beforeUpdated = rewriteSnapshotJsonPathColumn(
           database,
           'media_fulfillment_adjustments',
@@ -1387,8 +1544,8 @@ function applySingleVolumeRebindInsideTransaction(
           oldRootPrefixes,
           newCanonicalRoot,
           {
-            whereClause: `fulfillment_id IN (${fPlaceholders})`,
-            whereParams: fulfillmentIds
+            inColumn: 'fulfillment_id',
+            inValues: fulfillmentIds
           }
         );
         const afterUpdated = rewriteSnapshotJsonPathColumn(
@@ -1399,8 +1556,8 @@ function applySingleVolumeRebindInsideTransaction(
           oldRootPrefixes,
           newCanonicalRoot,
           {
-            whereClause: `fulfillment_id IN (${fPlaceholders})`,
-            whereParams: fulfillmentIds
+            inColumn: 'fulfillment_id',
+            inValues: fulfillmentIds
           }
         );
         updatedAdjustments = beforeUpdated + afterUpdated;
@@ -1408,7 +1565,8 @@ function applySingleVolumeRebindInsideTransaction(
     }
   }
 
-  // 6. If primary volume, keep app_settings['library.identity.v1'] & scanner root metadata synchronized.
+  // 6. If primary volume, keep app_settings['library.identity.v1'], scanner root metadata,
+  //    and same-drive/same-mount global staging settings synchronized (R-05).
   if (volume.is_primary === 1 && tableExists(database, 'app_settings')) {
     const existingIdentityRow = database
       .prepare('SELECT value FROM app_settings WHERE key = ?')
@@ -1439,6 +1597,53 @@ function applySingleVolumeRebindInsideTransaction(
     database
       .prepare('DELETE FROM app_settings WHERE key IN (?, ?)')
       .run(LIBRARY_REBUILD_REQUIRED_SETTING_KEY, PREVIOUS_GALLERY_ROOT_SETTING_KEY);
+
+    // R-05: Remap primary global waiting root and local_ingest.settings if on the rebound drive/mount.
+    const rawWaitingRow = database
+      .prepare("SELECT value FROM app_settings WHERE key = 'local-admission.waiting-root.v1'")
+      .get() as { value: string } | undefined;
+    if (rawWaitingRow?.value && rawWaitingRow.value.trim()) {
+      const remappedWaiting = remapStagingPathForVolumeRebind(
+        rawWaitingRow.value.trim(),
+        preview.oldRootPath,
+        newCanonicalRoot
+      );
+      if (remappedWaiting && remappedWaiting !== rawWaitingRow.value.trim()) {
+        upsertSetting.run('local-admission.waiting-root.v1', remappedWaiting);
+      }
+    }
+    const rawIngestRow = database
+      .prepare("SELECT value FROM app_settings WHERE key = 'local_ingest.settings'")
+      .get() as { value: string } | undefined;
+    if (rawIngestRow?.value) {
+      try {
+        const parsed = JSON.parse(rawIngestRow.value) as Record<string, unknown>;
+        let changed = false;
+        if (typeof parsed.libraryRoot === 'string' && parsed.libraryRoot.trim() !== newCanonicalRoot) {
+          parsed.libraryRoot = newCanonicalRoot;
+          changed = true;
+        }
+        if (typeof parsed.inboxRoot === 'string' && parsed.inboxRoot.trim()) {
+          const nextInbox = remapStagingPathForVolumeRebind(parsed.inboxRoot, preview.oldRootPath, newCanonicalRoot);
+          if (nextInbox && nextInbox !== parsed.inboxRoot) {
+            parsed.inboxRoot = nextInbox;
+            changed = true;
+          }
+        }
+        if (typeof parsed.processingRoot === 'string' && parsed.processingRoot.trim()) {
+          const nextProc = remapStagingPathForVolumeRebind(parsed.processingRoot, preview.oldRootPath, newCanonicalRoot);
+          if (nextProc && nextProc !== parsed.processingRoot) {
+            parsed.processingRoot = nextProc;
+            changed = true;
+          }
+        }
+        if (changed) {
+          upsertSetting.run('local_ingest.settings', JSON.stringify(parsed));
+        }
+      } catch {
+        // Ignore malformed legacy settings JSON.
+      }
+    }
   }
 
   return {
@@ -1481,6 +1686,8 @@ export function preflightVolumeRebind(
   input: {
     volumeId: number;
     newRootPath: string;
+    waitingRootPath?: string | null;
+    processingRootPath?: string | null;
     maxFileChecks?: number;
   },
   database: DatabaseSync = databaseManager.connection
@@ -1493,6 +1700,8 @@ export async function commitVolumeRebind(
     volumeId: number;
     newRootPath: string;
     planDigest: string;
+    waitingRootPath?: string | null;
+    processingRootPath?: string | null;
     updateLastAppliedEnvRoot?: boolean;
     maxFileChecks?: number;
   },
@@ -1510,6 +1719,8 @@ export async function commitVolumeRebind(
     const { result: preview, captured } = preflightSingleVolumeWithMeta(database, {
       volumeId: input.volumeId,
       newRootPath: input.newRootPath,
+      waitingRootPath: input.waitingRootPath,
+      processingRootPath: input.processingRootPath,
       maxFileChecks: input.maxFileChecks
     });
     if (!preview.canCommit || preview.blockers.length > 0) {
@@ -1529,7 +1740,9 @@ export async function commitVolumeRebind(
     const applied = runImmediateTransaction(database, () => {
       const volume = verifySingleRebindToctouInsideTransaction(database, preview, captured);
       return applySingleVolumeRebindInsideTransaction(database, volume, preview, {
-        updateLastAppliedEnvRoot: input.updateLastAppliedEnvRoot
+        updateLastAppliedEnvRoot: input.updateLastAppliedEnvRoot,
+        waitingRootPath: input.waitingRootPath,
+        processingRootPath: input.processingRootPath
       });
     });
 
@@ -1583,6 +1796,14 @@ function preflightBatchVolumeRebindWithMeta(
   const seenVolumeIds = new Set<number>();
   const seenTargetKeys = new Set<string>();
   const overrides = new Map<number, Partial<StorageTopologyVolumeInput>>();
+  const existingRecordsById = new Map(
+    volumeRegistryService.listRecords(database).map((rec) => [rec.id, rec])
+  );
+  let batchGlobalOverrides: {
+    globalInboxRoot?: string | null;
+    globalProcessingRoot?: string | null;
+    globalWaitingRoot?: string | null;
+  } | undefined;
 
   for (const mapping of mappings) {
     if (seenVolumeIds.has(mapping.volumeId)) {
@@ -1605,7 +1826,28 @@ function preflightBatchVolumeRebindWithMeta(
         });
       }
       seenTargetKeys.add(key);
-      overrides.set(mapping.volumeId, { rootPath: normalizeVolumeRootPath(trimmed) });
+      const normalizedTarget = normalizeVolumeRootPath(trimmed);
+      const existingRec = existingRecordsById.get(mapping.volumeId);
+      const oldRoot = existingRec ? resolveEffectiveVolumeRoot(existingRec) : normalizedTarget;
+      const staging = existingRec
+        ? resolveNextStagingRootsForRebind(existingRec, oldRoot, normalizedTarget, {
+            waitingRootPath: mapping.waitingRootPath,
+            processingRootPath: mapping.processingRootPath
+          })
+        : { nextWaitingRootPath: mapping.waitingRootPath ?? null, nextProcessingRootPath: mapping.processingRootPath ?? null };
+      overrides.set(mapping.volumeId, {
+        rootPath: normalizedTarget,
+        waitingRootPath: staging.nextWaitingRootPath,
+        processingRootPath: staging.nextProcessingRootPath
+      });
+      if (existingRec?.is_primary === 1) {
+        const extraRoots = readGlobalIngestAndWaitingRoots(database);
+        batchGlobalOverrides = {
+          globalInboxRoot: remapStagingPathForVolumeRebind(extraRoots.globalInboxRoot, oldRoot, normalizedTarget),
+          globalProcessingRoot: remapStagingPathForVolumeRebind(extraRoots.globalProcessingRoot, oldRoot, normalizedTarget),
+          globalWaitingRoot: remapStagingPathForVolumeRebind(extraRoots.globalWaitingRoot, oldRoot, normalizedTarget)
+        };
+      }
     }
   }
 
@@ -1615,7 +1857,10 @@ function preflightBatchVolumeRebindWithMeta(
       const { result: item, captured } = preflightSingleVolumeWithMeta(database, {
         volumeId: mapping.volumeId,
         newRootPath: mapping.newRootPath,
-        topologyOverrides: overrides
+        waitingRootPath: mapping.waitingRootPath,
+        processingRootPath: mapping.processingRootPath,
+        topologyOverrides: overrides,
+        globalRootOverrides: batchGlobalOverrides
       });
       items.push(item);
       capturedByVolumeId.set(item.volumeId, captured);
@@ -1713,11 +1958,19 @@ export async function commitBatchVolumeRebind(
           .run(`__REBIND_SWAP_TMP_${vol.id}_${vol.volume_uuid}`, vol.id);
       }
 
-      // Phase 2: Apply final root_path, canonical_root_key, catalog, work_removal_paths, and JSON snapshots.
+      // Phase 2: Apply final root_path, canonical_root_key, staging roots, catalog, work_removal_paths, and JSON snapshots.
+      const mappingByVolumeId = new Map(input.mappings.map((m) => [m.volumeId, m]));
       const results: VolumeRebindCommitResult[] = [];
       for (const item of preview.items) {
         const vol = volumeRecords.get(item.volumeId)!;
-        results.push(applySingleVolumeRebindInsideTransaction(database, vol, item));
+        const mapping = mappingByVolumeId.get(item.volumeId);
+        results.push(
+          applySingleVolumeRebindInsideTransaction(database, vol, item, {
+            updateLastAppliedEnvRoot: vol.is_primary === 1,
+            waitingRootPath: mapping?.waitingRootPath,
+            processingRootPath: mapping?.processingRootPath
+          })
+        );
       }
 
       return { items: results, warnings: preview.warnings, batchPlanDigest: preview.batchPlanDigest };

@@ -425,55 +425,125 @@ export function computeIndexGeneration(database: DatabaseSync, volumeId?: number
             .get()
     ) as { max_id: number };
 
-    const countsRow = database
-      .prepare(
-        `SELECT
-           (SELECT COUNT(*) FROM folders WHERE volume_id = ?) AS folder_count,
-           (SELECT COALESCE(MAX(id), 0) FROM folders WHERE volume_id = ?) AS max_folder_id,
-           (SELECT COUNT(*) FROM posts AS p JOIN folders AS f ON f.id = p.folder_id WHERE f.volume_id = ? AND p.is_deleted = 0) AS active_post_count,
-           (SELECT COUNT(*) FROM posts AS p JOIN folders AS f ON f.id = p.folder_id WHERE f.volume_id = ? AND p.is_trashed = 1) AS trashed_post_count,
-           (SELECT COALESCE(MAX(p.id), 0) FROM posts AS p JOIN folders AS f ON f.id = p.folder_id WHERE f.volume_id = ?) AS max_post_id,
-           (SELECT COUNT(*) FROM images AS i JOIN folders AS f ON f.id = i.folder_id WHERE f.volume_id = ? AND i.is_deleted = 0) AS active_image_count,
-           (SELECT COUNT(*) FROM images AS i JOIN folders AS f ON f.id = i.folder_id WHERE f.volume_id = ? AND i.is_trashed = 1) AS trashed_image_count,
-           (SELECT COALESCE(MAX(i.id), 0) FROM images AS i JOIN folders AS f ON f.id = i.folder_id WHERE f.volume_id = ?) AS max_image_id,
-           (SELECT COALESCE(SUM(i.file_size), 0) FROM images AS i JOIN folders AS f ON f.id = i.folder_id WHERE f.volume_id = ? AND i.is_deleted = 0 AND i.is_trashed = 0) AS active_total_bytes`
-      )
-      .get(
-        volumeId,
-        volumeId,
-        volumeId,
-        volumeId,
-        volumeId,
-        volumeId,
-        volumeId,
-        volumeId,
-        volumeId
-      ) as {
-      folder_count: number;
-      max_folder_id: number;
-      active_post_count: number;
-      trashed_post_count: number;
-      max_post_id: number;
-      active_image_count: number;
-      trashed_image_count: number;
-      max_image_id: number;
-      active_total_bytes: number;
-    };
+    // Track 1 #4: Fast-path single-volume libraries to covering-index counts (idx_images_move_signature)
+    // and consolidate multi-volume counts into 3 single-pass aggregations instead of 9 separate JOIN scans.
+    const hasOtherVolumeFolders = Boolean(
+      database.prepare('SELECT 1 FROM folders WHERE volume_id <> ? LIMIT 1').get(volumeId)
+    );
+
+    let folderCount: number;
+    let maxFolderId: number;
+    let activePostCount: number;
+    let trashedPostCount: number;
+    let maxPostId: number;
+    let activeImageCount: number;
+    let trashedImageCount: number;
+    let maxImageId: number;
+    let activeTotalBytes: number;
+
+    if (!hasOtherVolumeFolders) {
+      const hasMoveSigIndex = Boolean(
+        database
+          .prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'index' AND name = 'idx_images_move_signature'")
+          .get()
+      );
+      const bytesSubquery = hasMoveSigIndex
+        ? '(SELECT COALESCE(SUM(file_size), 0) FROM images INDEXED BY idx_images_move_signature WHERE is_deleted = 0 AND is_trashed = 0)'
+        : '(SELECT COALESCE(SUM(file_size), 0) FROM images WHERE is_deleted = 0 AND is_trashed = 0)';
+      const countsRow = database
+        .prepare(
+          `SELECT
+             (SELECT COUNT(*) FROM folders) AS folder_count,
+             (SELECT COALESCE(MAX(id), 0) FROM folders) AS max_folder_id,
+             (SELECT COUNT(*) FROM posts WHERE is_deleted = 0) AS active_post_count,
+             (SELECT COUNT(*) FROM posts WHERE is_trashed = 1) AS trashed_post_count,
+             (SELECT COALESCE(MAX(id), 0) FROM posts) AS max_post_id,
+             (SELECT COUNT(*) FROM images WHERE is_deleted = 0) AS active_image_count,
+             (SELECT COUNT(*) FROM images WHERE is_trashed = 1) AS trashed_image_count,
+             (SELECT COALESCE(MAX(id), 0) FROM images) AS max_image_id,
+             ${bytesSubquery} AS active_total_bytes`
+        )
+        .get() as {
+        folder_count: number;
+        max_folder_id: number;
+        active_post_count: number;
+        trashed_post_count: number;
+        max_post_id: number;
+        active_image_count: number;
+        trashed_image_count: number;
+        max_image_id: number;
+        active_total_bytes: number;
+      };
+      folderCount = countsRow.folder_count;
+      maxFolderId = countsRow.max_folder_id;
+      activePostCount = countsRow.active_post_count;
+      trashedPostCount = countsRow.trashed_post_count;
+      maxPostId = countsRow.max_post_id;
+      activeImageCount = countsRow.active_image_count;
+      trashedImageCount = countsRow.trashed_image_count;
+      maxImageId = countsRow.max_image_id;
+      activeTotalBytes = countsRow.active_total_bytes;
+    } else {
+      const folderAgg = database
+        .prepare(
+          `SELECT COUNT(*) AS folder_count, COALESCE(MAX(id), 0) AS max_folder_id
+           FROM folders
+           WHERE volume_id = ?`
+        )
+        .get(volumeId) as { folder_count: number; max_folder_id: number };
+      const postAgg = database
+        .prepare(
+          `SELECT
+             COALESCE(SUM(CASE WHEN p.is_deleted = 0 THEN 1 ELSE 0 END), 0) AS active_post_count,
+             COALESCE(SUM(CASE WHEN p.is_trashed = 1 THEN 1 ELSE 0 END), 0) AS trashed_post_count,
+             COALESCE(MAX(p.id), 0) AS max_post_id
+           FROM posts AS p
+           JOIN folders AS f ON f.id = p.folder_id
+           WHERE f.volume_id = ?`
+        )
+        .get(volumeId) as { active_post_count: number; trashed_post_count: number; max_post_id: number };
+      const imageAgg = database
+        .prepare(
+          `SELECT
+             COALESCE(SUM(CASE WHEN i.is_deleted = 0 THEN 1 ELSE 0 END), 0) AS active_image_count,
+             COALESCE(SUM(CASE WHEN i.is_trashed = 1 THEN 1 ELSE 0 END), 0) AS trashed_image_count,
+             COALESCE(MAX(i.id), 0) AS max_image_id,
+             COALESCE(SUM(CASE WHEN i.is_deleted = 0 AND i.is_trashed = 0 THEN i.file_size ELSE 0 END), 0) AS active_total_bytes
+           FROM images AS i
+           JOIN folders AS f ON f.id = i.folder_id
+           WHERE f.volume_id = ?`
+        )
+        .get(volumeId) as {
+        active_image_count: number;
+        trashed_image_count: number;
+        max_image_id: number;
+        active_total_bytes: number;
+      };
+      folderCount = folderAgg.folder_count;
+      maxFolderId = folderAgg.max_folder_id;
+      activePostCount = postAgg.active_post_count;
+      trashedPostCount = postAgg.trashed_post_count;
+      maxPostId = postAgg.max_post_id;
+      activeImageCount = imageAgg.active_image_count;
+      trashedImageCount = imageAgg.trashed_image_count;
+      maxImageId = imageAgg.max_image_id;
+      activeTotalBytes = imageAgg.active_total_bytes;
+    }
 
     return createHash('sha256')
       .update(
         JSON.stringify({
           volumeId,
           latestScanId: latestScanRow.max_id,
-          folderCount: countsRow.folder_count,
-          maxFolderId: countsRow.max_folder_id,
-          activePostCount: countsRow.active_post_count,
-          trashedPostCount: countsRow.trashed_post_count,
-          maxPostId: countsRow.max_post_id,
-          activeImageCount: countsRow.active_image_count,
-          trashedImageCount: countsRow.trashed_image_count,
-          maxImageId: countsRow.max_image_id,
-          activeTotalBytes: countsRow.active_total_bytes
+          folderCount,
+          maxFolderId,
+          activePostCount,
+          trashedPostCount,
+          maxPostId,
+          activeImageCount,
+          trashedImageCount,
+          maxImageId,
+          activeTotalBytes
         })
       )
       .digest('hex');
