@@ -1029,16 +1029,22 @@ export class CreatorVolumeRebindService {
         try {
           // O(1) DB-only TOCTOU verification inside BEGIN IMMEDIATE (ZERO disk lstat/readdir inside write lock!).
           const liveFromVol = database
-            .prepare('SELECT updated_at, canonical_root_key, is_enabled FROM storage_volumes WHERE id = ? LIMIT 1')
-            .get(fromVolumeId) as { updated_at: string; canonical_root_key: string; is_enabled: number } | undefined;
+            .prepare('SELECT updated_at, canonical_root_key, is_enabled, identity_meta_json FROM storage_volumes WHERE id = ? LIMIT 1')
+            .get(fromVolumeId) as {
+              updated_at: string;
+              canonical_root_key: string;
+              is_enabled: number;
+              identity_meta_json: string | null;
+            } | undefined;
           const liveToVol = database
-            .prepare('SELECT updated_at, canonical_root_key, is_enabled, is_writable, access_mode FROM storage_volumes WHERE id = ? LIMIT 1')
+            .prepare('SELECT updated_at, canonical_root_key, is_enabled, is_writable, access_mode, identity_meta_json FROM storage_volumes WHERE id = ? LIMIT 1')
             .get(toVolumeId) as {
               updated_at: string;
               canonical_root_key: string;
               is_enabled: number;
               is_writable: number;
               access_mode: string;
+              identity_meta_json: string | null;
             } | undefined;
           const liveCreatorFolder = database
             .prepare('SELECT volume_id, folder_path FROM folders WHERE id = ? LIMIT 1')
@@ -1049,8 +1055,11 @@ export class CreatorVolumeRebindService {
             || !liveCreatorFolder
             || liveFromVol.updated_at !== fromVolumeInfo.volume.updated_at
             || liveFromVol.canonical_root_key !== fromVolumeInfo.volume.canonical_root_key
+            || liveFromVol.is_enabled !== fromVolumeInfo.volume.is_enabled
+            || (liveFromVol.identity_meta_json ?? null) !== (fromVolumeInfo.volume.identity_meta_json ?? null)
             || liveToVol.updated_at !== toVolumeInfo.volume.updated_at
             || liveToVol.canonical_root_key !== toVolumeInfo.volume.canonical_root_key
+            || (liveToVol.identity_meta_json ?? null) !== (toVolumeInfo.volume.identity_meta_json ?? null)
             || liveToVol.is_enabled !== 1
             || liveToVol.is_writable !== 1
             || liveToVol.access_mode !== 'read_write'
@@ -1060,6 +1069,29 @@ export class CreatorVolumeRebindService {
             throw new CreatorVolumeRebindError(
               'PLAN_DIGEST_MISMATCH',
               '预检后博主目录或存储卷状态已变化，请重新执行预检后再提交。'
+            );
+          }
+
+          // P2-2: Verify inside BEGIN IMMEDIATE that no concurrent folder on toVolumeId occupies the same top-level creator directory.
+          const foldedTopName = preview.topLevelDirName.toLocaleLowerCase();
+          const escapedFoldedTopName = escapeSqliteLikePattern(foldedTopName);
+          const concurrentTargetOccupation = database
+            .prepare(
+              `SELECT id
+               FROM folders
+               WHERE volume_id = ?
+                 AND id <> ?
+                 AND (
+                   LOWER(folder_path) = ?
+                   OR LOWER(folder_path) LIKE ? ESCAPE '\\'
+                 )
+               LIMIT 1`
+            )
+            .get(toVolumeId, preview.creatorFolderId, foldedTopName, `${escapedFoldedTopName}/%`);
+          if (concurrentTargetOccupation) {
+            throw new CreatorVolumeRebindError(
+              'PLAN_DIGEST_MISMATCH',
+              '目标存储卷已存在同名顶层目录占用，请重新执行预检后再提交。'
             );
           }
 

@@ -244,6 +244,12 @@ export function remapStagingPathForVolumeRebind(
     return null;
   }
   const trimmed = rawPath.trim();
+  // P2-3: Never remap paths located inside appConfig.dataRoot (applies uniformly to both Windows
+  // drive-letter swaps and POSIX mount-prefix sibling swaps).
+  if (appConfig.dataRoot && extractSuffixAfterRootPrefix(trimmed, [appConfig.dataRoot]) !== null) {
+    return trimmed;
+  }
+
   const winDriveRe = /^([A-Za-z]):([\\/])/;
   const oldWin = winDriveRe.exec(oldVolumeRoot.trim());
   const newWin = winDriveRe.exec(newVolumeRoot.trim());
@@ -273,14 +279,10 @@ export function remapStagingPathForVolumeRebind(
     && newParent !== newParsedRoot
     && computeCanonicalRootKey(oldParent) !== computeCanonicalRootKey(newParent)
   ) {
-    // Never remap paths located inside appConfig.dataRoot.
-    const dataRootSuffix = extractSuffixAfterRootPrefix(trimmed, [appConfig.dataRoot]);
-    if (dataRootSuffix === null) {
-      const siblingSuffix = extractSuffixAfterRootPrefix(trimmed, [oldParent]);
-      if (siblingSuffix !== null && siblingSuffix.length > 0) {
-        const segments = siblingSuffix.split('/').filter(Boolean);
-        return segments.length > 0 ? pathImpl.join(newParent, ...segments) : newParent;
-      }
+    const siblingSuffix = extractSuffixAfterRootPrefix(trimmed, [oldParent]);
+    if (siblingSuffix !== null && siblingSuffix.length > 0) {
+      const segments = siblingSuffix.split('/').filter(Boolean);
+      return segments.length > 0 ? pathImpl.join(newParent, ...segments) : newParent;
     }
   }
 
@@ -1039,15 +1041,18 @@ function preflightSingleVolumeWithMeta(
     }
   }
 
+  const { nextWaitingRootPath, nextProcessingRootPath } = isAbsoluteTarget
+    ? resolveNextStagingRootsForRebind(
+        volume,
+        oldRootPath,
+        newRootPath,
+        { waitingRootPath: input.waitingRootPath, processingRootPath: input.processingRootPath }
+      )
+    : { nextWaitingRootPath: null, nextProcessingRootPath: null };
+
   // Topology V2 check with simulated override(s) (including R-05 remapped staging roots)
   if (isAbsoluteTarget && !blockers.some((b) => b.code === 'INVALID_TARGET_ROOT')) {
     const overrides = new Map<number, Partial<StorageTopologyVolumeInput>>(input.topologyOverrides ?? []);
-    const { nextWaitingRootPath, nextProcessingRootPath } = resolveNextStagingRootsForRebind(
-      volume,
-      oldRootPath,
-      newRootPath,
-      { waitingRootPath: input.waitingRootPath, processingRootPath: input.processingRootPath }
-    );
     if (!overrides.has(volume.id)) {
       overrides.set(volume.id, {
         rootPath: newRootPath,
@@ -1309,6 +1314,8 @@ function preflightSingleVolumeWithMeta(
     volumeUuid: volume.volume_uuid,
     oldRootPath: computeCanonicalRootKey(oldRootPath),
     newRootPath: isAbsoluteTarget ? computeCanonicalRootKey(newRootPath) : newRootPath,
+    nextWaitingRootPath: nextWaitingRootPath ? computeCanonicalRootKey(nextWaitingRootPath) : null,
+    nextProcessingRootPath: nextProcessingRootPath ? computeCanonicalRootKey(nextProcessingRootPath) : null,
     newRootDev: newRootStat ? String(newRootStat.dev) : null,
     newRootIno: newRootStat ? String(newRootStat.ino) : null,
     proofLevel,

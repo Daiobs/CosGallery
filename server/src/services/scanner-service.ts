@@ -7674,9 +7674,10 @@ class ScannerService {
         && metadataIsAnimated
         && metadataTakenAt !== existingByPath.taken_at;
 
+      const deferUnchangedDerivatives = appConfig.derivativeMode === 'lazy' || options.deferDerivativeGeneration === true;
       const summary: ProcessedFileSummary = {
         status: 'unchanged',
-        derivativeJob: !appConfig.derivativeMode || appConfig.derivativeMode === 'eager'
+        derivativeJob: !deferUnchangedDerivatives && (!appConfig.derivativeMode || appConfig.derivativeMode === 'eager')
           ? (shouldQueueDerivativeJobForStatus('unchanged', options) || needsPlaybackStrategyBackfill
             ? {
                 absolutePath: file.absolutePath,

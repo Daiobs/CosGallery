@@ -145,8 +145,19 @@ function notifyVolumeOfflineTransition(volumeId?: number): void {
   }
 }
 
+interface CachedTopologyV2Entry {
+  generation: number;
+  key: string;
+  globalIngestKey: string;
+  inspectDerivativeChildren: boolean;
+  volumeFingerprints: Map<number, string>;
+  value: StorageTopologyValidationResultV2;
+  checkedAtMs: number;
+}
+
 let cachedBackupProbe: { key: string; value: BackupStorageProbe; checkedAtMs: number } | null = null;
-let cachedTopologyV2: { key: string; value: StorageTopologyValidationResultV2; checkedAtMs: number } | null = null;
+const cachedTopologyV2ByDb = new WeakMap<DatabaseSync, CachedTopologyV2Entry>();
+let topologyV2CacheGeneration = 0;
 let volumeCountsInvalidationGeneration = 0;
 
 function probeBackupStorageCached(
@@ -289,7 +300,6 @@ interface CachedVolumeIndexedCounts {
     folderCounts: Map<number, number>;
     imageCounts: Map<number, number>;
     pendingDeletionCounts: Map<number, number>;
-    globalIdentitySettingsKey: string;
   };
 }
 
@@ -423,7 +433,7 @@ function readGlobalIdentitySettingsKey(database: DatabaseSync): string {
   }
 }
 
-function readSingleVolumeFastFlags(
+export function readSingleVolumeFastFlags(
   database: DatabaseSync,
   volumeId: number
 ): {
@@ -466,12 +476,14 @@ function readSingleVolumeFastFlags(
         .get(volumeId)
     );
   }
+  // P1-3: Gate cached counts strictly on live O(1) EXISTS booleans so emptied folders or settled
+  // pending deletions immediately drop to 0 without waiting for explicit cache invalidation.
   return {
     hasIndexedData,
     hasPendingDeletions,
-    indexedFolderCount: cachedCounts?.folderCounts.get(volumeId) ?? (hasIndexedData ? 1 : 0),
-    indexedImageCount: cachedCounts?.imageCounts.get(volumeId) ?? 0,
-    pendingDeletionOpsCount: cachedCounts?.pendingDeletionCounts.get(volumeId) ?? (hasPendingDeletions ? 1 : 0),
+    indexedFolderCount: hasIndexedData ? Math.max(1, cachedCounts?.folderCounts.get(volumeId) ?? 1) : 0,
+    indexedImageCount: hasIndexedData ? (cachedCounts?.imageCounts.get(volumeId) ?? 0) : 0,
+    pendingDeletionOpsCount: hasPendingDeletions ? Math.max(1, cachedCounts?.pendingDeletionCounts.get(volumeId) ?? 1) : 0,
     globalIdentitySettingsKey: readGlobalIdentitySettingsKey(database)
   };
 }
@@ -536,7 +548,7 @@ function readVolumeCountsVersionKey(database: DatabaseSync): string | null {
   return `${row.changes}:${row.data_version}:${row.schema_version}`;
 }
 
-function listVolumeIndexedCounts(
+export function listVolumeIndexedCounts(
   database: DatabaseSync,
   volumeRecords?: readonly StorageVolumeRecord[]
 ): {
@@ -545,6 +557,8 @@ function listVolumeIndexedCounts(
   pendingDeletionCounts: Map<number, number>;
   globalIdentitySettingsKey: string;
 } {
+  // P1-3: Always compute globalIdentitySettingsKey live (3 O(1) PK point lookups in app_settings)
+  // so same-connection identity-setting mutations never serve a stale dbFingerprint for up to 15s.
   const versionKey = readVolumeCountsVersionKey(database);
   const nowMs = Date.now();
   if (versionKey !== null) {
@@ -552,7 +566,10 @@ function listVolumeIndexedCounts(
     const cacheFresh =
       appConfig.nodeEnv === 'test' || (cached !== undefined && (nowMs - cached.cachedAtMs) < VOLUME_COUNTS_CACHE_TTL_MS);
     if (cached && cached.versionKey === versionKey && cacheFresh) {
-      return cached.value;
+      return {
+        ...cached.value,
+        globalIdentitySettingsKey: readGlobalIdentitySettingsKey(database)
+      };
     }
   }
 
@@ -624,13 +641,18 @@ function listVolumeIndexedCounts(
     }
   }
 
-  const globalIdentitySettingsKey = readGlobalIdentitySettingsKey(database);
-
-  const value = { folderCounts, imageCounts, pendingDeletionCounts, globalIdentitySettingsKey };
+  const cachedValue = { folderCounts, imageCounts, pendingDeletionCounts };
   if (versionKey !== null) {
-    volumeIndexedCountsCache.set(database, { versionKey, cachedAtMs: nowMs, value });
+    volumeIndexedCountsCache.set(database, { versionKey, cachedAtMs: nowMs, value: cachedValue });
   }
-  return value;
+  return {
+    ...cachedValue,
+    globalIdentitySettingsKey: readGlobalIdentitySettingsKey(database)
+  };
+}
+
+export function hasVolumeIndexedCountsCacheEntryForTest(database: DatabaseSync): boolean {
+  return volumeIndexedCountsCache.has(database);
 }
 
 class VolumeRegistryService {
@@ -701,13 +723,14 @@ class VolumeRegistryService {
   invalidateCache(database?: DatabaseSync, volumeId?: number): void {
     this.lastSnapshot = null;
     cachedBackupProbe = null;
-    cachedTopologyV2 = null;
+    topologyV2CacheGeneration += 1;
     volumeCountsInvalidationGeneration += 1;
     invalidateCrossVolumeStatusCache();
     notifyVolumeOfflineTransition(volumeId);
     if (!database) {
       return;
     }
+    cachedTopologyV2ByDb.delete(database);
     volumeIndexedCountsCache.delete(database);
     if (volumeId !== undefined) {
       this.lastVerifiedStates.get(database)?.delete(volumeId);
@@ -776,18 +799,36 @@ class VolumeRegistryService {
       globalWaitingRoot: globalIngestRoots.waitingRoot
     };
     const ttlMs = appConfig.nodeEnv === 'test' ? 0 : TOPOLOGY_CACHE_TTL_MS;
+    const globalIngestKey = JSON.stringify(globalIngestRoots);
     const cacheKey = ttlMs > 0 ? JSON.stringify([topologySnapshot, inspectDerivativeChildren]) : '';
+    const existingCached = ttlMs > 0 ? cachedTopologyV2ByDb.get(database) : undefined;
     if (
       ttlMs > 0
-      && cachedTopologyV2
-      && cachedTopologyV2.key === cacheKey
-      && (Date.now() - cachedTopologyV2.checkedAtMs) < ttlMs
+      && existingCached
+      && existingCached.generation === topologyV2CacheGeneration
+      && existingCached.key === cacheKey
+      && (Date.now() - existingCached.checkedAtMs) < ttlMs
     ) {
-      return cachedTopologyV2.value;
+      return existingCached.value;
     }
     const result = validateStorageTopologyV2(topologySnapshot, { inspectDerivativeChildren });
     if (ttlMs > 0) {
-      cachedTopologyV2 = { key: cacheKey, value: result, checkedAtMs: Date.now() };
+      const volumeFingerprints = new Map<number, string>();
+      for (const rec of records) {
+        volumeFingerprints.set(
+          rec.id,
+          `${rec.root_path}|${rec.waiting_root_path ?? ''}|${rec.processing_root_path ?? ''}|${rec.is_enabled}`
+        );
+      }
+      cachedTopologyV2ByDb.set(database, {
+        generation: topologyV2CacheGeneration,
+        key: cacheKey,
+        globalIngestKey,
+        inspectDerivativeChildren,
+        volumeFingerprints,
+        value: result,
+        checkedAtMs: Date.now()
+      });
     }
     return result;
   }
@@ -814,6 +855,7 @@ class VolumeRegistryService {
         if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
           this.verifiedLeases.get(database)?.delete(volumeId);
           this.softRuntimeCache.get(database)?.delete(volumeId);
+          notifyVolumeOfflineTransition(volumeId);
           return;
         }
         await fsPromises.access(effectiveRootPath, fs.constants.R_OK);
@@ -946,12 +988,19 @@ class VolumeRegistryService {
 
     const inspectDerivativeChildren = options.inspectDerivativeChildren ?? false;
     let volumeTopologyIssues: StorageTopologyIssue[] = [];
-    if (
-      cachedTopologyV2
-      && (appConfig.nodeEnv !== 'test' && (Date.now() - cachedTopologyV2.checkedAtMs) < TOPOLOGY_CACHE_TTL_MS)
-    ) {
-      volumeTopologyIssues = cachedTopologyV2.value.issues.filter(
-        (issue) => issue.volumeIds?.includes(record.id)
+    const cachedTopo = appConfig.nodeEnv !== 'test' ? cachedTopologyV2ByDb.get(database) : undefined;
+    const currentRecordTopoFp =
+      `${record.root_path}|${record.waiting_root_path ?? ''}|${record.processing_root_path ?? ''}|${record.is_enabled}`;
+    const canReuseCachedTopo =
+      cachedTopo !== undefined
+      && cachedTopo.generation === topologyV2CacheGeneration
+      && (Date.now() - cachedTopo.checkedAtMs) < TOPOLOGY_CACHE_TTL_MS
+      && (!inspectDerivativeChildren || cachedTopo.inspectDerivativeChildren)
+      && cachedTopo.volumeFingerprints.get(record.id) === currentRecordTopoFp
+      && cachedTopo.globalIngestKey === JSON.stringify(readLocalIngestGlobalRoots(database));
+    if (canReuseCachedTopo) {
+      volumeTopologyIssues = cachedTopo.value.issues.filter(
+        (issue) => !issue.volumeIds || issue.volumeIds.includes(record.id)
       );
     } else if (record.root_path !== PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER) {
       // Validate ONLY target volume against core SSD roots (never touching sibling volumes or BACKUP_ROOT).

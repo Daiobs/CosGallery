@@ -1214,4 +1214,264 @@ describe.sequential('Wave 6 P0 + P1 Multi-Volume Reliability & Performance Harde
     expect(fsSync.existsSync(v1ThumbAbs)).toBe(true);
     expect(fsSync.existsSync(v2ThumbAbs)).toBe(true);
   });
+
+  // ---------------------------------------------------------------------------
+  // 10. PR #26 Review P1-1: Download claim()/update() zero lstat inside BEGIN IMMEDIATE & preserve counts cache
+  // ---------------------------------------------------------------------------
+  it('PR26 Review P1-1: ArchiveDownloadTaskService claim() and update() perform zero sync lstatSync inside BEGIN IMMEDIATE and do not evict volumeIndexedCountsCache', async () => {
+    const env = await initIsolatedEnv();
+    await writeJpeg(env.dirs.GALLERY_ROOT, 'CacheCreator/Work1/a1.jpg', tinyJpegA);
+    expect((await env.scannerService.scanAll('manual'))?.status).toBe('completed');
+
+    const {
+      listVolumeIndexedCounts,
+      hasVolumeIndexedCountsCacheEntryForTest
+    } = await import('../src/services/volume-registry-service.js');
+
+    const nowIso = new Date().toISOString();
+    const managed = new env.ManagedCreatorService(env.db);
+    const creatorId = managed.create({ name: 'DlPerfCreator', rating: 'R15', preference: 'liked' }).id;
+    const colId = Number(
+      env.db
+        .prepare(
+          `INSERT INTO archive_catalog_collections (creator_id, source, source_collection_id, title, observed_at, created_at, updated_at)
+           VALUES (?, 'synthetic', 'col-p1-1', 'Col', ?, ?, ?)`
+        )
+        .run(creatorId, nowIso, nowIso, nowIso).lastInsertRowid
+    );
+    const workId = Number(
+      env.db
+        .prepare(`INSERT INTO archive_catalog_works (creator_id, display_title, created_at, updated_at) VALUES (?, 'Work', ?, ?)`)
+        .run(creatorId, nowIso, nowIso).lastInsertRowid
+    );
+    const srcWorkId = Number(
+      env.db
+        .prepare(
+          `INSERT INTO archive_catalog_source_works (work_id, collection_id, source, source_work_id, source_order, source_title, is_active, first_seen_at, last_seen_at)
+           VALUES (?, ?, 'synthetic', 'sw-p1-1', 1, 'Work', 1, ?, ?)`
+        )
+        .run(workId, colId, nowIso, nowIso).lastInsertRowid
+    );
+    const taskId = Number(
+      env.db
+        .prepare(
+          `INSERT INTO archive_catalog_download_tasks (source_work_id, provider, target_root, target_relative_directory, target_filename, status, created_at, updated_at)
+           VALUES (?, 'baidu', ?, 'DlPerfCreator', '001.zip', 'pending', ?, ?)`
+        )
+        .run(srcWorkId, env.dirs.INBOX_PRIMARY, nowIso, nowIso).lastInsertRowid
+    );
+    env.db
+      .prepare(
+        `INSERT INTO archive_catalog_deliveries
+           (collection_id, provider, delivery_key, delivery_type, status, source_folder_name, destination_path, first_seen_at, last_seen_at)
+         VALUES (?, 'baidu', 'del-p1-1', 'owned-folder', 'saved', 'DlPerfCreator', '/cos/DlPerfCreator', ?, ?)`
+      )
+      .run(colId, nowIso, nowIso);
+
+    // Prime volumeIndexedCountsCache and verify entry is present
+    const warmed = listVolumeIndexedCounts(env.db);
+    expect(warmed.imageCounts.get(1)).toBe(1);
+    expect(hasVolumeIndexedCountsCacheEntryForTest(env.db)).toBe(true);
+
+    // Spy on BEGIN IMMEDIATE .. COMMIT/ROLLBACK window & fsSync.lstatSync
+    let inWriteTx = false;
+    let lstatInsideWriteTx = 0;
+    const realExec = env.db.exec.bind(env.db);
+    const execSpy = vi.spyOn(env.db, 'exec').mockImplementation((sql: string) => {
+      if (/^\s*BEGIN\s+IMMEDIATE/i.test(sql)) inWriteTx = true;
+      try {
+        return realExec(sql);
+      } finally {
+        if (/^\s*(COMMIT|ROLLBACK)/i.test(sql)) inWriteTx = false;
+      }
+    });
+    const realLstat = fsSync.lstatSync.bind(fsSync);
+    const lstatSpy = vi.spyOn(fsSync, 'lstatSync').mockImplementation(((p: fsSync.PathLike, opts?: unknown) => {
+      if (inWriteTx) lstatInsideWriteTx += 1;
+      return realLstat(p, opts as never);
+    }) as typeof fsSync.lstatSync);
+
+    const dlSvc = new env.ArchiveDownloadTaskService(env.db);
+    const claimed = dlSvc.claim({ workerId: 'w-p1-1', limit: 5 });
+    expect(claimed.map((t) => t.id)).toEqual([taskId]);
+    expect(lstatInsideWriteTx).toBe(0);
+    expect(hasVolumeIndexedCountsCacheEntryForTest(env.db)).toBe(true);
+
+    // Also verify update() transition failed -> pending (reactivation) keeps 0 lstatSync inside BEGIN IMMEDIATE & preserves cache
+    const failed = dlSvc.update(taskId, { status: 'failed', error: 'transient' });
+    expect(failed?.status).toBe('failed');
+    const reactivated = dlSvc.update(taskId, { status: 'pending' });
+    expect(reactivated?.status).toBe('pending');
+    const seedClaimed = dlSvc.claim({ workerId: 'w-p1-1-seed', seedTaskId: taskId, limit: 5 });
+    expect(seedClaimed.map((t) => t.id)).toEqual([taskId]);
+
+    execSpy.mockRestore();
+    lstatSpy.mockRestore();
+
+    expect(lstatInsideWriteTx).toBe(0);
+    expect(hasVolumeIndexedCountsCacheEntryForTest(env.db)).toBe(true);
+  });
+
+  // ---------------------------------------------------------------------------
+  // 11. PR #26 Review P1-2: Non-test single-volume uninitializedMissing blocks claim() & update()
+  // ---------------------------------------------------------------------------
+  it('PR26 Review P1-2: blocks claim() and update() in non-test environment when single uninitialized primary volume path is missing (ENOENT)', async () => {
+    const env = await initIsolatedEnv();
+    const { appConfig } = await import('../src/config/env.js');
+
+    const nowIso = new Date().toISOString();
+    const managed = new env.ManagedCreatorService(env.db);
+    const creatorId = managed.create({ name: 'ProdUninitCreator', rating: 'R15', preference: 'liked' }).id;
+    const colId = Number(
+      env.db
+        .prepare(
+          `INSERT INTO archive_catalog_collections (creator_id, source, source_collection_id, title, observed_at, created_at, updated_at)
+           VALUES (?, 'synthetic', 'col-p1-2', 'Col', ?, ?, ?)`
+        )
+        .run(creatorId, nowIso, nowIso, nowIso).lastInsertRowid
+    );
+    const workId = Number(
+      env.db
+        .prepare(`INSERT INTO archive_catalog_works (creator_id, display_title, created_at, updated_at) VALUES (?, 'Work', ?, ?)`)
+        .run(creatorId, nowIso, nowIso).lastInsertRowid
+    );
+    const srcWorkId = Number(
+      env.db
+        .prepare(
+          `INSERT INTO archive_catalog_source_works (work_id, collection_id, source, source_work_id, source_order, source_title, is_active, first_seen_at, last_seen_at)
+           VALUES (?, ?, 'synthetic', 'sw-p1-2', 1, 'Work', 1, ?, ?)`
+        )
+        .run(workId, colId, nowIso, nowIso).lastInsertRowid
+    );
+    const taskId = Number(
+      env.db
+        .prepare(
+          `INSERT INTO archive_catalog_download_tasks (source_work_id, provider, target_root, target_relative_directory, target_filename, status, created_at, updated_at)
+           VALUES (?, 'baidu', ?, 'ProdUninitCreator', '001.zip', 'pending', ?, ?)`
+        )
+        .run(srcWorkId, env.dirs.INBOX_PRIMARY, nowIso, nowIso).lastInsertRowid
+    );
+    env.db
+      .prepare(
+        `INSERT INTO archive_catalog_deliveries
+           (collection_id, provider, delivery_key, delivery_type, status, source_folder_name, destination_path, first_seen_at, last_seen_at)
+         VALUES (?, 'baidu', 'del-p1-2', 'owned-folder', 'saved', 'ProdUninitCreator', '/cos/ProdUninitCreator', ?, ?)`
+      )
+      .run(colId, nowIso, nowIso);
+
+    // Point primary volume to a genuinely missing path (ENOENT, uninitialized: 0 folders, never verified)
+    const missingRoot = path.join(root, 'missing-unmounted-external-drive');
+    env.db
+      .prepare("UPDATE storage_volumes SET root_path = ?, canonical_root_key = ?, last_verified_at = NULL, last_seen_online_at = NULL WHERE id = 1")
+      .run(missingRoot, missingRoot.toLowerCase());
+    env.volumeRegistryService.invalidateCache(env.db);
+
+    const prevNodeEnv = appConfig.nodeEnv;
+    const dlSvc = new env.ArchiveDownloadTaskService(env.db);
+    try {
+      // Simulate production runtime (non-test): single uninitialized missing volume MUST block claim() and update()!
+      (appConfig as { nodeEnv: string }).nodeEnv = 'production';
+      env.volumeRegistryService.invalidateCache(env.db);
+
+      expect(dlSvc.claim({ workerId: 'w-prod-auto', limit: 5 })).toEqual([]);
+      expect(() => dlSvc.claim({ workerId: 'w-prod-seed', seedTaskId: taskId, limit: 5 })).toThrow(/不能领取下载任务/);
+
+      env.db.prepare("UPDATE archive_catalog_download_tasks SET status = 'failed' WHERE id = ?").run(taskId);
+      expect(() => dlSvc.update(taskId, { status: 'pending' })).toThrow(/不能重新激活或领取下载任务/);
+
+      // Positive control: once the external drive mounts at missingRoot, reactivation & claim succeed cleanly
+      await fs.mkdir(missingRoot, { recursive: true });
+      env.volumeRegistryService.invalidateCache(env.db);
+      expect(dlSvc.update(taskId, { status: 'pending' })?.status).toBe('pending');
+      expect(dlSvc.claim({ workerId: 'w-prod-ok', seedTaskId: taskId, limit: 5 }).map((t) => t.id)).toEqual([taskId]);
+    } finally {
+      (appConfig as { nodeEnv: string }).nodeEnv = prevNodeEnv;
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 12. PR #26 Review P1-3 + P2-3: Fast-flags stale-zero gating, live identity key, and dataRoot/digest hardening
+  // ---------------------------------------------------------------------------
+  it('PR26 Review P1-3 + P2-3: readSingleVolumeFastFlags drops to 0 without invalidateCache, listVolumeIndexedCounts reads live globalIdentitySettingsKey, and rebind protects DATA_ROOT & staging digest', async () => {
+    const env = await initIsolatedEnv();
+    await writeJpeg(env.dirs.GALLERY_ROOT, 'FastFlagCreator/Work1/a1.jpg', tinyJpegA);
+    expect((await env.scannerService.scanAll('manual'))?.status).toBe('completed');
+
+    const { appConfig } = await import('../src/config/env.js');
+    const {
+      listVolumeIndexedCounts,
+      readSingleVolumeFastFlags
+    } = await import('../src/services/volume-registry-service.js');
+
+    // Insert a pending removal_operation on Vol 1
+    const opId = '11111111-2222-4333-8444-555555555555';
+    const nowIso = new Date().toISOString();
+    env.db
+      .prepare(
+        `INSERT INTO removal_operations (operation_id, kind, target_id, mode, state, payload_json, volume_id, created_at, updated_at)
+         VALUES (?, 'work', 999, 'permanent', 'executing', '{}', 1, ?, ?)`
+      )
+      .run(opId, nowIso, nowIso);
+
+    const prevNodeEnv = appConfig.nodeEnv;
+    try {
+      // Enable production 15s volumeIndexedCountsCache TTL so cache stays warm across mutations
+      (appConfig as { nodeEnv: string }).nodeEnv = 'production';
+      const warmed = listVolumeIndexedCounts(env.db);
+      expect(warmed.folderCounts.get(1)).toBeGreaterThanOrEqual(1);
+      expect(warmed.imageCounts.get(1)).toBeGreaterThanOrEqual(1);
+      expect(warmed.pendingDeletionCounts.get(1)).toBe(1);
+
+      // Mutate DB on SAME connection to empty folders/images AND complete pending removal_operation WITHOUT calling invalidateCache()!
+      env.db.exec('UPDATE folders SET avatar_image_id = NULL; DELETE FROM post_items; DELETE FROM posts; DELETE FROM images; DELETE FROM folders;');
+      env.db.prepare("UPDATE removal_operations SET state = 'completed' WHERE operation_id = ?").run(opId);
+
+      // P1-3a: readSingleVolumeFastFlags MUST immediately return 0 (never leak stale cached non-zero counts!)
+      const flagsAfterClear = readSingleVolumeFastFlags(env.db, 1);
+      expect(flagsAfterClear.hasIndexedData).toBe(false);
+      expect(flagsAfterClear.indexedFolderCount).toBe(0);
+      expect(flagsAfterClear.indexedImageCount).toBe(0);
+      expect(flagsAfterClear.hasPendingDeletions).toBe(false);
+      expect(flagsAfterClear.pendingDeletionOpsCount).toBe(0);
+
+      // P1-3b: Warm cache again, then mutate library.identity.v1 on SAME connection WITHOUT calling invalidateCache()!
+      const beforeIdentity = listVolumeIndexedCounts(env.db).globalIdentitySettingsKey;
+      const updatedIdentityVal = JSON.stringify({ version: 1, libraryId: 'updated-live-id-p1-3' });
+      env.db
+        .prepare("INSERT INTO app_settings(key, value) VALUES ('library.identity.v1', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        .run(updatedIdentityVal);
+      const afterIdentity = listVolumeIndexedCounts(env.db).globalIdentitySettingsKey;
+      expect(afterIdentity).not.toBe(beforeIdentity);
+      expect(afterIdentity).toContain('updated-live-id-p1-3');
+    } finally {
+      (appConfig as { nodeEnv: string }).nodeEnv = prevNodeEnv;
+    }
+
+    // P2-3a: Windows drive swap MUST NOT remap a staging path located inside appConfig.dataRoot
+    const prevDataRoot = appConfig.dataRoot;
+    try {
+      (appConfig as { dataRoot: string }).dataRoot = 'G:\\CosGalleryData';
+      expect(
+        env.remapStagingPathForVolumeRebind('G:\\CosGalleryData\\waiting', 'G:\\Library', 'Z:\\Library')
+      ).toBe('G:\\CosGalleryData\\waiting');
+      expect(
+        env.remapStagingPathForVolumeRebind('G:\\ExternalWaiting', 'G:\\Library', 'Z:\\Library')
+      ).toBe('Z:\\ExternalWaiting');
+    } finally {
+      (appConfig as { dataRoot: string }).dataRoot = prevDataRoot;
+    }
+
+    // P2-3b: preflightVolumeRebind includes nextWaitingRootPath / nextProcessingRootPath in planDigest
+    const targetRoot = path.join(root, 'vol-1-digest-target');
+    const waitOptA = path.join(root, 'wait-opt-a');
+    const waitOptB = path.join(root, 'wait-opt-b');
+    await fs.mkdir(targetRoot, { recursive: true });
+    await fs.mkdir(waitOptA, { recursive: true });
+    await fs.mkdir(waitOptB, { recursive: true });
+    const pfA = env.preflightVolumeRebind({ volumeId: 1, newRootPath: targetRoot, waitingRootPath: waitOptA }, env.db);
+    const pfB = env.preflightVolumeRebind({ volumeId: 1, newRootPath: targetRoot, waitingRootPath: waitOptB }, env.db);
+    expect(pfA.canCommit).toBe(true);
+    expect(pfB.canCommit).toBe(true);
+    expect(pfA.planDigest).not.toBe(pfB.planDigest);
+  });
 });

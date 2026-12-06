@@ -267,7 +267,16 @@ describe('archive download task concurrency and lease lifecycle', () => {
         }
         if (key === 'prepare') {
           return (sql: string) => {
-            if (sql.trimStart().startsWith('SELECT')) readsReserved.push(reserved);
+            if (sql.trimStart().startsWith('SELECT')) {
+              if (!reserved) {
+                // P1-1: Only read-only volume runtime pre-probe metadata may run outside
+                // BEGIN IMMEDIATE so synchronous disk lstatSync never holds the SQLite write lock.
+                expect(sql).not.toMatch(/archive_catalog_/i);
+                expect(sql).toMatch(/\b(sqlite_master|storage_volumes|folders|removal_operations|app_settings)\b/i);
+              } else {
+                readsReserved.push(true);
+              }
+            }
             return target.prepare(sql);
           };
         }
