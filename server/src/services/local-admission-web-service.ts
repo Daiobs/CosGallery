@@ -142,14 +142,17 @@ export class LocalAdmissionWebService {
       return { defaultIngestVolumeId: PRIMARY_VOLUME_ID, volumes: [] as Array<{
         id: number; displayName: string; isPrimary: boolean; isEnabled: boolean; isWritable: boolean;
         isDefaultIngestTarget: boolean; accessMode: 'read_write' | 'read_only_archive'; state: string;
-        online: boolean; writable: boolean; stagingConfigured: boolean; canDirectWebIngest: boolean;
+        online: boolean; writable: boolean; localAdmissionReady: boolean; stage3ArchiveReady: boolean;
+        stagingConfigured: boolean; canDirectWebIngest: boolean;
         webIngestDisabledReason: string | null;
       }> };
     }
     const snapshot = volumeRegistryService.probeSnapshot(this.db, {
       fullIdentityPreflight: false,
       requireVerifiedIdentity: true,
-      readOnlyProbe: true
+      readOnlyProbe: true,
+      includeBackupProbe: false,
+      includeIndexedCounts: false
     });
     if (!snapshot.hydrated) {
       return { defaultIngestVolumeId: PRIMARY_VOLUME_ID, volumes: [] };
@@ -157,17 +160,21 @@ export class LocalAdmissionWebService {
     const defaultVol = snapshot.volumes.find((entry) => entry.volume.is_default_ingest_target === 1);
     const volumes = snapshot.volumes.map((entry) => {
       const isPrimary = entry.volume.is_primary === 1;
-      const stagingConfigured = isPrimary || Boolean(entry.volume.waiting_root_path);
-      const writableOnline = entry.online && entry.writable && entry.volume.is_enabled === 1 && entry.volume.access_mode === 'read_write';
-      const canDirectWebIngest = writableOnline && stagingConfigured;
+      const waitingConfigured = isPrimary || Boolean(entry.volume.waiting_root_path);
+      const processingConfigured = isPrimary || Boolean(entry.volume.processing_root_path);
+      const stagingConfigured = waitingConfigured && processingConfigured;
+      const writableOnline = entry.online && !entry.blocked && entry.writable && entry.volume.is_enabled === 1 && entry.volume.access_mode === 'read_write';
+      const localAdmissionReady = writableOnline && waitingConfigured;
+      const stage3ArchiveReady = writableOnline && processingConfigured;
+      const canDirectWebIngest = localAdmissionReady;
       let webIngestDisabledReason: string | null = null;
       if (entry.volume.is_enabled === 0) {
         webIngestDisabledReason = '暂停同步与写入（冻结只读）';
-      } else if (!entry.online) {
+      } else if (!entry.online || entry.blocked) {
         webIngestDisabledReason = '目标存储卷当前离线，暂不支持入库。';
       } else if (entry.volume.access_mode !== 'read_write' || entry.volume.is_writable === 0) {
         webIngestDisabledReason = '只读归档卷禁止写入与直连入库。';
-      } else if (!stagingConfigured) {
+      } else if (!waitingConfigured) {
         webIngestDisabledReason = SECONDARY_VOLUME_WEB_INGEST_DISABLED_HINT;
       }
       return {
@@ -181,6 +188,8 @@ export class LocalAdmissionWebService {
         state: entry.state,
         online: entry.online,
         writable: entry.writable,
+        localAdmissionReady,
+        stage3ArchiveReady,
         stagingConfigured,
         canDirectWebIngest,
         webIngestDisabledReason

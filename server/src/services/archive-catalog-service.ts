@@ -6,6 +6,8 @@ import type { DatabaseSync } from 'node:sqlite';
 
 import { z } from 'zod';
 
+import { appConfig } from '../config/env.js';
+import { EXCLUDED_FOLDERS_SETTING_KEY } from '../constants/app-setting-keys.js';
 import { databaseManager } from '../db/database.js';
 import {
   assertCreatorVolumeInvariants,
@@ -16,12 +18,18 @@ import {
 import { tableExists, tableHasColumn } from '../db/schema-compat.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { libraryIdentityService } from './library-identity-service.js';
-import { LocalSourceReuseService } from './local-source-reuse-service.js';
+import { LocalSourceReuseService, type PrecomputedLocalAvailabilityMap } from './local-source-reuse-service.js';
 import { VolumeAvailabilityError } from './volume-resolver.js';
 import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js';
 import { LocalCreatorFolderBridgeService, normalizedAbsoluteCreatorPath } from './local-creator-folder-bridge-service.js';
 import { normalizeCreatorIdentity } from '../utils/creator-identity.js';
+import {
+  getEffectiveExcludedFolderRules,
+  matchesExcludedFolder,
+  parseExcludedFolderRulesFromSetting
+} from '../utils/excluded-folder-rules.js';
 import { SUPPORTED_VIDEO_EXTENSIONS } from '../utils/image-utils.js';
+import { isHiddenPath, matchesRelativeRoot } from '../utils/path-utils.js';
 import { RequestInputError } from '../utils/request-input-error.js';
 import { parseWorkTitle } from '../utils/work-title.js';
 import { isWorkTitleCandidate } from '../utils/work-title-candidate.js';
@@ -91,6 +99,63 @@ export type CostuanArchiveRecord = z.infer<typeof costuanRecordSchema>;
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif']);
 const VIDEO_EXTENSIONS = SUPPORTED_VIDEO_EXTENSIONS;
 const ADVERTISEMENT_EXTENSIONS = new Set(['.html', '.htm', '.txt', '.url']);
+const CATALOG_SYSTEM_DIRECTORY_NAMES = new Set([
+  '$recycle.bin',
+  'system volume information',
+  'recycler',
+  'lost+found',
+  '@eadir',
+  '#recycle',
+  '__macosx'
+]);
+
+type IndexedWorkStats = {
+  imageCount: number;
+  videoCount: number;
+  totalBytes: number;
+};
+
+type PersistentLocalFolderRow = {
+  id: number;
+  creator_id: number | null;
+  root_path: string;
+  absolute_path: string;
+  relative_path: string;
+  match_method: string | null;
+  gallery_folder_id: number | null;
+  folder_path: string | null;
+};
+
+interface CatalogDirectoryScanOptions {
+  excludedFolderRules?: string[];
+  managedGalleryRelativeIgnores?: string[];
+  indexedWorkStatsByKey?: Map<string, IndexedWorkStats>;
+}
+
+function foldCatalogPath(value: string): string {
+  return process.platform === 'win32' ? value.toLocaleLowerCase() : value;
+}
+
+function shouldIgnoreCatalogDirectory(
+  entryName: string,
+  relativePath: string,
+  options?: CatalogDirectoryScanOptions
+): boolean {
+  if (isHiddenPath(relativePath) || CATALOG_SYSTEM_DIRECTORY_NAMES.has(entryName.toLocaleLowerCase())) {
+    return true;
+  }
+  if (options?.excludedFolderRules && options.excludedFolderRules.length > 0) {
+    if (matchesExcludedFolder(relativePath, options.excludedFolderRules)) {
+      return true;
+    }
+  }
+  if (options?.managedGalleryRelativeIgnores && options.managedGalleryRelativeIgnores.length > 0) {
+    if (matchesRelativeRoot(relativePath, options.managedGalleryRelativeIgnores)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 type MatchStatus = 'matched' | 'unmatched' | 'ambiguous';
 
@@ -267,7 +332,11 @@ function remoteWorkNumberingKey(work: RemoteWorkRow): string | null {
   return parseCostuanNumbering(work.source_order_label ?? work.source_work_id)?.key ?? null;
 }
 
-async function inspectWorkDirectory(rootPath: string, workPath: string): Promise<LocalWorkSnapshot> {
+async function inspectWorkDirectory(
+  rootPath: string,
+  workPath: string,
+  scanOptions?: CatalogDirectoryScanOptions
+): Promise<LocalWorkSnapshot> {
   let imageCount = 0;
   let videoCount = 0;
   let advertisementFileCount = 0;
@@ -283,6 +352,8 @@ async function inspectWorkDirectory(rootPath: string, workPath: string): Promise
       const absolutePath = path.join(current, entry.name);
       if (entry.isDirectory()) {
         if (current === workPath && entry.name === RETAINED_ORIGINALS_DIRECTORY) continue;
+        const relativeSubdir = toPosixRelative(path.relative(rootPath, absolutePath));
+        if (shouldIgnoreCatalogDirectory(entry.name, relativeSubdir, scanOptions)) continue;
         pending.push(absolutePath);
         continue;
       }
@@ -327,11 +398,19 @@ export interface LocalRootReconciliationSafetyOptions {
   expectedTopLevelDirNames?: string[];
   expectedWorkRelativePaths?: string[];
   verifyGalleryRootIdentity?: boolean;
+  /**
+   * P1-2: When true (invoked right after a trusted ScannerService gallery scan),
+   * still verifies the lightweight 2-level directory skeleton on disk (preserving CG5-02),
+   * while reusing freshly indexed `folders`/`images` counts & byte totals instead of
+   * re-running recursive per-file `readdir` + `fs.stat` across 600k+ files.
+   */
+  preferIndexedGallery?: boolean;
 }
 
 async function scanLocalRoot(
   rootPath: string,
-  onProgress?: (message: string) => void
+  onProgress?: (message: string) => void,
+  scanOptions?: CatalogDirectoryScanOptions
 ): Promise<LocalCreatorSnapshot[]> {
   const resolvedRoot = path.resolve(rootPath);
   const rootStat = await fs.lstat(resolvedRoot);
@@ -340,13 +419,18 @@ async function scanLocalRoot(
   }
 
   const creatorEntries = (await fs.readdir(resolvedRoot, { withFileTypes: true }))
-    .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
+    .filter(
+      (entry) =>
+        entry.isDirectory()
+        && !entry.isSymbolicLink()
+        && !shouldIgnoreCatalogDirectory(entry.name, entry.name, scanOptions)
+    )
     .sort((left, right) => left.name.localeCompare(right.name, 'zh-CN', { numeric: true }));
   const snapshots: LocalCreatorSnapshot[] = [];
 
   for (const [index, creatorEntry] of creatorEntries.entries()) {
     onProgress?.(`[${index + 1}/${creatorEntries.length}] 只读扫描 ${creatorEntry.name}`);
-    snapshots.push(await scanLocalCreatorDirectory(resolvedRoot, creatorEntry.name));
+    snapshots.push(await scanLocalCreatorDirectory(resolvedRoot, creatorEntry.name, undefined, scanOptions));
   }
 
   return snapshots;
@@ -378,7 +462,12 @@ async function resolveDirectCreatorFolder(rootPath: string, folderName: string):
   return matches[0].name;
 }
 
-async function scanLocalCreatorDirectory(rootPath: string, folderName: string, workFolderName?: string): Promise<LocalCreatorSnapshot> {
+async function scanLocalCreatorDirectory(
+  rootPath: string,
+  folderName: string,
+  workFolderName?: string,
+  scanOptions?: CatalogDirectoryScanOptions
+): Promise<LocalCreatorSnapshot> {
   const resolvedRoot = path.resolve(rootPath);
   const creatorPath = path.join(resolvedRoot, folderName);
   const relativeCreatorPath = path.relative(resolvedRoot, creatorPath);
@@ -394,6 +483,7 @@ async function scanLocalCreatorDirectory(rootPath: string, folderName: string, w
   if (!creatorStat.isDirectory() || creatorStat.isSymbolicLink()) {
     throw new Error(`博主路径不是可扫描的直接文件夹：${folderName}`);
   }
+  const normalizedCreatorRel = toPosixRelative(relativeCreatorPath);
   let workNames: string[];
   if (workFolderName !== undefined) {
     if (!workFolderName.trim() || workFolderName !== workFolderName.trim()
@@ -414,16 +504,40 @@ async function scanLocalCreatorDirectory(rootPath: string, folderName: string, w
     workNames = [path.basename(realWork)];
   } else {
     workNames = (await fs.readdir(creatorPath, { withFileTypes: true }))
-      .filter((entry) => entry.isDirectory() && !entry.isSymbolicLink())
+      .filter(
+        (entry) =>
+          entry.isDirectory()
+          && !entry.isSymbolicLink()
+          && !shouldIgnoreCatalogDirectory(entry.name, `${normalizedCreatorRel}/${entry.name}`, scanOptions)
+      )
       .sort((left, right) => left.name.localeCompare(right.name, 'zh-CN', { numeric: true }))
       .map((entry) => entry.name);
   }
   const works: LocalWorkSnapshot[] = [];
   for (const workName of workNames) {
-    works.push(await inspectWorkDirectory(resolvedRoot, path.join(creatorPath, workName)));
+    const workPath = path.join(creatorPath, workName);
+    const workRelPath = `${normalizedCreatorRel}/${workName}`;
+    const indexedStats = scanOptions?.indexedWorkStatsByKey?.get(foldCatalogPath(workRelPath));
+    if (indexedStats) {
+      const numbering = parseCostuanNumbering(workName);
+      works.push({
+        relativePath: workRelPath,
+        absolutePath: workPath,
+        folderName: workName,
+        parsedSourceOrder: numbering?.order ?? null,
+        numberingKey: numbering?.key ?? null,
+        imageCount: indexedStats.imageCount,
+        videoCount: indexedStats.videoCount,
+        advertisementFileCount: 0,
+        otherFileCount: 0,
+        totalBytes: indexedStats.totalBytes
+      });
+    } else {
+      works.push(await inspectWorkDirectory(resolvedRoot, workPath, scanOptions));
+    }
   }
   return {
-    relativePath: toPosixRelative(relativeCreatorPath),
+    relativePath: normalizedCreatorRel,
     absolutePath: creatorPath,
     folderName,
     works
@@ -793,6 +907,37 @@ export class ArchiveCatalogService {
       deliveries: 0
     };
 
+    // P1-1: Probe storage volume runtime status and local work disk lstatSync OUTSIDE
+    // SQLite BEGIN IMMEDIATE so write locks never touch the filesystem or evict volumeIndexedCountsCache.
+    const reuseService = new LocalSourceReuseService(this.database);
+    let precomputedAvailability: PrecomputedLocalAvailabilityMap | undefined;
+    if (!this.database.isTransaction) {
+      const candidateCreatorIds = new Set<number>();
+      if (importMetadata.expectedCreatorId !== undefined) {
+        candidateCreatorIds.add(importMetadata.expectedCreatorId);
+      } else {
+        for (const record of records) {
+          const titleAlias = collectionCreatorAlias(record.costuan.title);
+          const candidateNames = [
+            record.creatorName,
+            record.creatorId ?? '',
+            ...record.aliases,
+            record.local?.folderName ?? '',
+            titleAlias ?? ''
+          ].filter(name => Boolean(name) && !isCollectionLabel(name));
+          const owners = this.database.prepare(`SELECT creator_id FROM archive_catalog_creator_sources
+            WHERE source='costuan' AND source_creator_id=? UNION
+            SELECT creator_id FROM archive_catalog_collections WHERE source='costuan' AND source_collection_id=?`)
+            .all(`collection:${record.costuan.postId}`, record.costuan.postId) as Array<{creator_id:number}>;
+          const creatorMatches = owners.length ? owners.map(owner => owner.creator_id) : this.findCreatorIdsByAliases(candidateNames);
+          if (creatorMatches.length === 1) {
+            candidateCreatorIds.add(creatorMatches[0]);
+          }
+        }
+      }
+      precomputedAvailability = reuseService.prepareLocalAvailabilityForCreators(candidateCreatorIds);
+    }
+
     withTransaction(this.database, () => {
       for (const record of records) {
         // Unvalidated/offline imports must not turn a range into one Work (or
@@ -861,8 +1006,7 @@ export class ArchiveCatalogService {
 
         // Resolve against the complete collection before changing any source row.
         // Pending facts remain in collection metadata, not duplicate placeholder Work IDs.
-        const reuseService=new LocalSourceReuseService(this.database);
-        const reuseResults=reuseService.evaluate(creatorId,record.costuan.postId,mergedCostuanWorks);
+        const reuseResults=reuseService.evaluate(creatorId,record.costuan.postId,mergedCostuanWorks,precomputedAvailability);
         this.database.prepare("UPDATE archive_catalog_collections SET metadata_json=json_set(metadata_json,'$.localSourceReuse',json(?)) WHERE id=?")
           .run(JSON.stringify(reuseResults),collectionId);
 
@@ -1072,7 +1216,12 @@ export class ArchiveCatalogService {
       throw new CatalogReconcileSafetyError('图库根目录不可用或无法读取，已中止账本对账。', { cause: error });
     }
 
-    const snapshots = await scanLocalRoot(resolvedRoot, onProgress);
+    const scanOptions = this.buildCatalogDirectoryScanOptions(
+      resolvedRoot,
+      safetyOptions.preferIndexedGallery ? scopedVolumeId : undefined,
+      Boolean(safetyOptions.preferIndexedGallery)
+    );
+    const snapshots = await scanLocalRoot(resolvedRoot, onProgress, scanOptions);
 
     // Re-verify root presence, physical identity (dev/ino), and snapshot completeness BEFORE writing
     // any LocalWork / LocalCreatorFolder deactivations.
@@ -1307,7 +1456,8 @@ export class ArchiveCatalogService {
         throw new Error(`博主 ID ${scope.creatorId} 与文件夹“${actualFolderName}”无法唯一对应。`);
       }
       options.onProgress?.(`[${index + 1}/${options.creators.length}] 只读扫描 ${actualFolderName}`);
-      const snapshot = await scanLocalCreatorDirectory(resolvedRoot, actualFolderName, options.workFolderName);
+      const scanOptions = this.buildCatalogDirectoryScanOptions(resolvedRoot, scopedVolumeId, false);
+      const snapshot = await scanLocalCreatorDirectory(resolvedRoot, actualFolderName, options.workFolderName, scanOptions);
       if (explicitCreatorIds.has(snapshot.relativePath)) {
         throw new Error(`博主定向对账中出现重复文件夹：${actualFolderName}`);
       }
@@ -1364,10 +1514,12 @@ export class ArchiveCatalogService {
 
     withTransaction(this.database, () => {
       const activeCreatorPaths = new Set<string>();
+      const upsertedLocalFolderIds: number[] = [];
+      const persistentLookup = this.buildPersistentLocalFolderLookup(input.resolvedRoot, input.volumeId);
       for (const creatorSnapshot of input.snapshots) {
         activeCreatorPaths.add(creatorSnapshot.relativePath);
         const explicitCreatorId = input.explicitCreatorIds?.get(creatorSnapshot.relativePath);
-        const persistent = this.findPersistentLocalFolder(creatorSnapshot.absolutePath, input.resolvedRoot, input.volumeId);
+        const persistent = persistentLookup.find(creatorSnapshot.absolutePath);
         if (persistent) activeCreatorPaths.add(persistent.relative_path);
         if (persistent && normalizedAbsoluteCreatorPath(persistent.absolute_path) !== normalizedAbsoluteCreatorPath(creatorSnapshot.absolutePath)) {
           result.bridgeReview.push({catalogFolderId:persistent.id,status:'path-changed',candidates:persistent.gallery_folder_id === null ? [] : [persistent.gallery_folder_id]});
@@ -1410,8 +1562,7 @@ export class ArchiveCatalogService {
           scannedAt,
           volumeId: input.volumeId
         });
-        result.bridgeReview.push(...new LocalCreatorFolderBridgeService(this.database).backfill(input.resolvedRoot, [localFolderId])
-          .filter(row => row.status !== 'exact'));
+        upsertedLocalFolderIds.push(localFolderId);
         const remoteWorks = creatorId === null ? [] : this.listRemoteWorks(creatorId);
         const creatorNames = creatorId === null
           ? []
@@ -1557,6 +1708,14 @@ export class ArchiveCatalogService {
 
       if (input.deactivateMissingCreatorFolders) {
         this.deactivateMissingLocalCreatorFolders(input.resolvedRoot, activeCreatorPaths, input.volumeId);
+      }
+
+      if (upsertedLocalFolderIds.length > 0) {
+        result.bridgeReview.push(
+          ...new LocalCreatorFolderBridgeService(this.database)
+            .backfill(input.resolvedRoot, upsertedLocalFolderIds)
+            .filter(row => row.status !== 'exact')
+        );
       }
     });
 
@@ -1708,8 +1867,96 @@ export class ArchiveCatalogService {
     };
   }
 
-  private findPersistentLocalFolder(absolutePath: string, galleryRoot: string, volumeId?: number) {
-    const normalized = normalizedAbsoluteCreatorPath(absolutePath);
+  private buildCatalogDirectoryScanOptions(
+    resolvedRoot: string,
+    scopedVolumeId: number | undefined,
+    preferIndexedGallery: boolean
+  ): CatalogDirectoryScanOptions {
+    let customExcludedSetting: string | null = null;
+    if (tableExists(this.database, 'app_settings')) {
+      const row = this.database
+        .prepare('SELECT value FROM app_settings WHERE key = ?')
+        .get(EXCLUDED_FOLDERS_SETTING_KEY) as { value: string } | undefined;
+      customExcludedSetting = row?.value ?? null;
+    }
+    const excludedFolderRules = getEffectiveExcludedFolderRules({
+      envRules: appConfig.galleryExcludedFolders,
+      customRules: parseExcludedFolderRulesFromSetting(customExcludedSetting)
+    });
+    const isPrimaryConfiguredRoot = foldCatalogPath(resolvedRoot) === foldCatalogPath(path.resolve(appConfig.galleryRoot));
+    const managedGalleryRelativeIgnores = isPrimaryConfiguredRoot ? appConfig.managedGalleryRelativeIgnores : [];
+    const indexedWorkStatsByKey = preferIndexedGallery
+      ? this.loadIndexedWorkStatsByRelativePath(scopedVolumeId)
+      : undefined;
+    return {
+      excludedFolderRules,
+      managedGalleryRelativeIgnores,
+      indexedWorkStatsByKey
+    };
+  }
+
+  private loadIndexedWorkStatsByRelativePath(volumeId?: number): Map<string, IndexedWorkStats> | undefined {
+    if (!tableExists(this.database, 'folders') || !tableExists(this.database, 'images')) {
+      return undefined;
+    }
+    const hasVolumeId = tableHasColumn(this.database, 'folders', 'volume_id');
+    const rows = (
+      volumeId !== undefined && hasVolumeId
+        ? this.database
+            .prepare(
+              `SELECT
+                 f.folder_path AS folder_path,
+                 SUM(CASE WHEN i.media_type = 'video' THEN 0 ELSE 1 END) AS image_count,
+                 SUM(CASE WHEN i.media_type = 'video' THEN 1 ELSE 0 END) AS video_count,
+                 COALESCE(SUM(i.file_size), 0) AS total_bytes
+               FROM folders AS f
+               JOIN images AS i
+                 ON i.folder_id = f.id
+                AND i.is_deleted = 0
+                AND i.is_trashed = 0
+               WHERE f.role = 'carousel_source'
+                 AND f.volume_id = ?
+               GROUP BY f.id, f.folder_path`
+            )
+            .all(volumeId)
+        : this.database
+            .prepare(
+              `SELECT
+                 f.folder_path AS folder_path,
+                 SUM(CASE WHEN i.media_type = 'video' THEN 0 ELSE 1 END) AS image_count,
+                 SUM(CASE WHEN i.media_type = 'video' THEN 1 ELSE 0 END) AS video_count,
+                 COALESCE(SUM(i.file_size), 0) AS total_bytes
+               FROM folders AS f
+               JOIN images AS i
+                 ON i.folder_id = f.id
+                AND i.is_deleted = 0
+                AND i.is_trashed = 0
+               WHERE f.role = 'carousel_source'
+               GROUP BY f.id, f.folder_path`
+            )
+            .all()
+    ) as Array<{
+      folder_path: string;
+      image_count: number;
+      video_count: number;
+      total_bytes: number;
+    }>;
+    const statsByKey = new Map<string, IndexedWorkStats>();
+    for (const row of rows) {
+      const normalizedRel = toPosixRelative(row.folder_path).replace(/^\/+|\/+$/g, '');
+      if (!normalizedRel) continue;
+      statsByKey.set(foldCatalogPath(normalizedRel), {
+        imageCount: Number(row.image_count ?? 0),
+        videoCount: Number(row.video_count ?? 0),
+        totalBytes: Number(row.total_bytes ?? 0)
+      });
+    }
+    return statsByKey;
+  }
+
+  private buildPersistentLocalFolderLookup(galleryRoot: string, volumeId?: number): {
+    find: (absolutePath: string) => PersistentLocalFolderRow | undefined;
+  } {
     const normalizedRoot = normalizedAbsoluteCreatorPath(galleryRoot);
     const rows = (
       volumeId !== undefined
@@ -1717,17 +1964,39 @@ export class ArchiveCatalogService {
             FROM archive_catalog_local_creator_folders local LEFT JOIN folders ON folders.id=local.gallery_folder_id WHERE local.is_active=1 AND local.volume_id=?`).all(volumeId)
         : this.database.prepare(`SELECT local.id,local.creator_id,local.root_path,local.absolute_path,local.relative_path,local.match_method,local.gallery_folder_id,folders.folder_path
             FROM archive_catalog_local_creator_folders local LEFT JOIN folders ON folders.id=local.gallery_folder_id WHERE local.is_active=1`).all()
-    ) as Array<{
-      id:number;creator_id:number|null;root_path:string;absolute_path:string;relative_path:string;match_method:string|null;gallery_folder_id:number|null;folder_path:string|null
-    }>;
-    const matches = rows.filter(row => normalized !== null && (
-      normalizedAbsoluteCreatorPath(row.absolute_path) === normalized
-      || (row.folder_path !== null
+    ) as PersistentLocalFolderRow[];
+    const byNormalizedPath = new Map<string, PersistentLocalFolderRow[]>();
+    const addKey = (key: string | null, row: PersistentLocalFolderRow) => {
+      if (key === null) return;
+      const list = byNormalizedPath.get(key);
+      if (!list) {
+        byNormalizedPath.set(key, [row]);
+      } else if (!list.some((existing) => existing.id === row.id)) {
+        list.push(row);
+      }
+    };
+    for (const row of rows) {
+      addKey(normalizedAbsoluteCreatorPath(row.absolute_path), row);
+      if (
+        row.folder_path !== null
         && (volumeId !== undefined || normalizedAbsoluteCreatorPath(row.root_path) === normalizedRoot)
-        && normalizedAbsoluteCreatorPath(row.folder_path, galleryRoot) === normalized)
-    ));
-    if (matches.length > 1) throw new Error('LOCAL_FOLDER_LINK_CONFLICT: multiple exact persistent paths');
-    return matches[0];
+      ) {
+        addKey(normalizedAbsoluteCreatorPath(row.folder_path, galleryRoot), row);
+      }
+    }
+    return {
+      find: (absolutePath: string) => {
+        const normalized = normalizedAbsoluteCreatorPath(absolutePath);
+        if (normalized === null) return undefined;
+        const matches = byNormalizedPath.get(normalized) ?? [];
+        if (matches.length > 1) throw new Error('LOCAL_FOLDER_LINK_CONFLICT: multiple exact persistent paths');
+        return matches[0];
+      }
+    };
+  }
+
+  private findPersistentLocalFolder(absolutePath: string, galleryRoot: string, volumeId?: number) {
+    return this.buildPersistentLocalFolderLookup(galleryRoot, volumeId).find(absolutePath);
   }
 
   private findCreatorIdsByAliases(names: string[]): number[] {

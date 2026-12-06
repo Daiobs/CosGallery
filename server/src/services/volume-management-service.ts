@@ -4,7 +4,10 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
 import { appConfig } from '../config/env.js';
-import { LIBRARY_IDENTITY_SETTING_KEY } from '../constants/app-setting-keys.js';
+import {
+  LIBRARY_IDENTITY_SETTING_KEY,
+  LOCAL_INGEST_SETTINGS_SETTING_KEY
+} from '../constants/app-setting-keys.js';
 import { databaseManager } from '../db/database.js';
 import { tableExists, tableHasColumn } from '../db/schema-compat.js';
 import {
@@ -15,6 +18,7 @@ import {
 } from '../db/storage-volume-bootstrap.js';
 import type { StorageVolumeRecord, VolumeAccessMode } from '../types/models.js';
 import { sanitizeHostPathsInMessage } from '../utils/path-sanitization.js';
+import { defaultLocalIngestSettings } from './local-ingest-settings-service.js';
 import {
   detectCrossVolumeCreatorConflicts,
   type CrossVolumeCreatorConflictEntry,
@@ -117,6 +121,10 @@ export interface AdminStorageVolumeView {
   lastVerifiedAt: string | null;
   lastSeenOnlineAt: string | null;
   lastOfflineDetectedAt: string | null;
+  freeBytes: number | null;
+  totalBytes: number | null;
+  localAdmissionReady: boolean;
+  stage3ArchiveReady: boolean;
   stagingConfigured: boolean;
   canDirectWebIngest: boolean;
   webIngestDisabledReason: string | null;
@@ -279,6 +287,76 @@ function checkSamePhysicalDevice(
   }
 }
 
+const VOLUME_CAPACITY_CACHE_TTL_MS = 15_000;
+
+interface CachedVolumeCapacity {
+  freeBytes: number | null;
+  totalBytes: number | null;
+  expiresAt: number;
+}
+
+const volumeCapacityCache = new Map<string, CachedVolumeCapacity>();
+
+function buildVolumeCapacityCacheKey(volumeId: number, effectiveRoot: string): string {
+  return `${volumeId}|${computeCanonicalRootKey(effectiveRoot)}`;
+}
+
+function canProbeVolumeCapacity(info: VolumeRuntimeInfo): boolean {
+  return info.online && !info.blocked && info.volume.is_enabled === 1 && info.state !== 'disabled';
+}
+
+function readCachedVolumeCapacity(volumeId: number, effectiveRoot: string): {
+  hit: boolean;
+  freeBytes: number | null;
+  totalBytes: number | null;
+} {
+  const key = buildVolumeCapacityCacheKey(volumeId, effectiveRoot);
+  const entry = volumeCapacityCache.get(key);
+  if (!entry) {
+    return { hit: false, freeBytes: null, totalBytes: null };
+  }
+  if (Date.now() >= entry.expiresAt) {
+    volumeCapacityCache.delete(key);
+    return { hit: false, freeBytes: null, totalBytes: null };
+  }
+  return { hit: true, freeBytes: entry.freeBytes, totalBytes: entry.totalBytes };
+}
+
+async function probeVolumeCapacityAsync(
+  volumeId: number,
+  effectiveRoot: string
+): Promise<{ freeBytes: number | null; totalBytes: number | null }> {
+  const cached = readCachedVolumeCapacity(volumeId, effectiveRoot);
+  if (cached.hit) {
+    return { freeBytes: cached.freeBytes, totalBytes: cached.totalBytes };
+  }
+  let freeBytes: number | null = null;
+  let totalBytes: number | null = null;
+  try {
+    const stat = await fs.promises.statfs(effectiveRoot);
+    const bsize = Number(stat.bsize);
+    const bavail = Number(stat.bavail);
+    const blocks = Number(stat.blocks);
+    if (Number.isFinite(bsize) && bsize > 0) {
+      if (Number.isFinite(bavail) && bavail >= 0) {
+        freeBytes = Math.floor(bavail * bsize);
+      }
+      if (Number.isFinite(blocks) && blocks >= 0) {
+        totalBytes = Math.floor(blocks * bsize);
+      }
+    }
+  } catch {
+    freeBytes = null;
+    totalBytes = null;
+  }
+  volumeCapacityCache.set(buildVolumeCapacityCacheKey(volumeId, effectiveRoot), {
+    freeBytes,
+    totalBytes,
+    expiresAt: Date.now() + VOLUME_CAPACITY_CACHE_TTL_MS
+  });
+  return { freeBytes, totalBytes };
+}
+
 function readPrimaryWaitingRoot(database: DatabaseSync, primaryRoot: string): string {
   if (tableExists(database, 'app_settings')) {
     const row = database
@@ -291,10 +369,56 @@ function readPrimaryWaitingRoot(database: DatabaseSync, primaryRoot: string): st
   return path.join(path.dirname(primaryRoot), 'cos等待入库');
 }
 
+function readPrimaryProcessingRoot(database: DatabaseSync, primaryRoot: string): string {
+  if (tableExists(database, 'app_settings')) {
+    const row = database
+      .prepare('SELECT value FROM app_settings WHERE key = ?')
+      .get(LOCAL_INGEST_SETTINGS_SETTING_KEY) as { value: string } | undefined;
+    if (row?.value && row.value.trim()) {
+      try {
+        const parsed = JSON.parse(row.value) as { processingRoot?: unknown };
+        if (typeof parsed.processingRoot === 'string' && parsed.processingRoot.trim()) {
+          return normalizeVolumeRootPath(parsed.processingRoot.trim());
+        }
+      } catch {
+        // Ignore malformed local ingest settings JSON; fall back to default sibling processing root.
+      }
+    }
+  }
+  return normalizeVolumeRootPath(defaultLocalIngestSettings(primaryRoot).processingRoot);
+}
+
+function isStagingPathSameDevice(rootStat: fs.BigIntStats, stagingPath: string): boolean {
+  let checkStat: fs.BigIntStats | null = null;
+  try {
+    const wst = fs.lstatSync(stagingPath, { bigint: true });
+    if (wst.isDirectory() && !wst.isSymbolicLink()) {
+      checkStat = wst;
+    }
+  } catch {
+    let cursor = path.dirname(stagingPath);
+    while (cursor && cursor !== path.dirname(cursor)) {
+      try {
+        const pst = fs.lstatSync(cursor, { bigint: true });
+        if (pst.isDirectory() && !pst.isSymbolicLink()) {
+          checkStat = pst;
+          break;
+        }
+      } catch {
+        // Keep walking up to nearest existing ancestor without mutating disk.
+      }
+      cursor = path.dirname(cursor);
+    }
+  }
+  return !checkStat || checkStat.dev === rootStat.dev;
+}
+
 function evaluateStagingCapability(
   database: DatabaseSync,
   info: VolumeRuntimeInfo
 ): {
+  localAdmissionReady: boolean;
+  stage3ArchiveReady: boolean;
   stagingConfigured: boolean;
   canDirectWebIngest: boolean;
   webIngestDisabledReason: string | null;
@@ -303,73 +427,78 @@ function evaluateStagingCapability(
   const effectiveWaitingRoot =
     info.volume.waiting_root_path
     ?? (info.volume.is_primary === 1 ? readPrimaryWaitingRoot(database, effectiveRoot) : null);
+  const effectiveProcessingRoot =
+    info.volume.processing_root_path
+    ?? (info.volume.is_primary === 1 ? readPrimaryProcessingRoot(database, effectiveRoot) : null);
+
+  let rootStat: fs.BigIntStats | null = null;
+  if (info.online) {
+    try {
+      rootStat = fs.lstatSync(effectiveRoot, { bigint: true });
+    } catch {
+      rootStat = null;
+    }
+  }
+
+  const waitingSameDevice = Boolean(effectiveWaitingRoot)
+    && (!rootStat || isStagingPathSameDevice(rootStat, effectiveWaitingRoot!));
+  const processingSameDevice = Boolean(effectiveProcessingRoot)
+    && (!rootStat || isStagingPathSameDevice(rootStat, effectiveProcessingRoot!));
+  const stagingConfigured = waitingSameDevice && processingSameDevice;
 
   if (info.volume.is_enabled === 0 || info.state === 'disabled') {
     return {
-      stagingConfigured: Boolean(effectiveWaitingRoot),
+      localAdmissionReady: false,
+      stage3ArchiveReady: false,
+      stagingConfigured,
       canDirectWebIngest: false,
       webIngestDisabledReason: '存储卷已停用：暂停同步与写入（冻结只读）。'
     };
   }
   if (!info.writable || info.volume.is_writable === 0 || info.volume.access_mode !== 'read_write') {
     return {
-      stagingConfigured: Boolean(effectiveWaitingRoot),
+      localAdmissionReady: false,
+      stage3ArchiveReady: false,
+      stagingConfigured,
       canDirectWebIngest: false,
       webIngestDisabledReason: '存储卷为只读归档模式，不支持入库写入。'
     };
   }
+  if (!info.online || info.blocked) {
+    return {
+      localAdmissionReady: false,
+      stage3ArchiveReady: false,
+      stagingConfigured,
+      canDirectWebIngest: false,
+      webIngestDisabledReason: info.sanitizedReason ?? '目标存储卷当前离线或受阻，暂不可入库。'
+    };
+  }
   if (!effectiveWaitingRoot) {
     return {
+      localAdmissionReady: false,
+      stage3ArchiveReady: processingSameDevice,
       stagingConfigured: false,
       canDirectWebIngest: false,
       webIngestDisabledReason: SECONDARY_VOLUME_WEB_INGEST_DISABLED_HINT
     };
   }
-
-  // If volume is online, verify waiting root (or its nearest existing ancestor) shares the same physical device.
-  if (info.online) {
-    try {
-      const rootStat = fs.lstatSync(effectiveRoot, { bigint: true });
-      let checkStat: fs.BigIntStats | null = null;
-      try {
-        const wst = fs.lstatSync(effectiveWaitingRoot, { bigint: true });
-        if (wst.isDirectory() && !wst.isSymbolicLink()) {
-          checkStat = wst;
-        }
-      } catch {
-        const parent = path.dirname(effectiveWaitingRoot);
-        try {
-          const pst = fs.lstatSync(parent, { bigint: true });
-          if (pst.isDirectory() && !pst.isSymbolicLink()) {
-            checkStat = pst;
-          }
-        } catch {
-          // Unreachable waiting root
-        }
-      }
-      if (checkStat && checkStat.dev !== rootStat.dev) {
-        return {
-          stagingConfigured: false,
-          canDirectWebIngest: false,
-          webIngestDisabledReason:
-            info.volume.is_primary === 1
-              ? '暂存等待目录与主图库不在同一物理盘，请调整为同盘目录后启用网页直连入库。'
-              : SECONDARY_VOLUME_WEB_INGEST_DISABLED_HINT
-        };
-      }
-    } catch {
-      // Ignore stat race; runtime online state handles availability
-    }
-  } else {
+  if (!waitingSameDevice) {
     return {
-      stagingConfigured: true,
+      localAdmissionReady: false,
+      stage3ArchiveReady: processingSameDevice,
+      stagingConfigured: false,
       canDirectWebIngest: false,
-      webIngestDisabledReason: info.sanitizedReason ?? '目标存储卷当前离线或受阻，暂不可入库。'
+      webIngestDisabledReason:
+        info.volume.is_primary === 1
+          ? '暂存等待目录与主图库不在同一物理盘，请调整为同盘目录后启用网页直连入库。'
+          : SECONDARY_VOLUME_WEB_INGEST_DISABLED_HINT
     };
   }
 
   return {
-    stagingConfigured: true,
+    localAdmissionReady: true,
+    stage3ArchiveReady: processingSameDevice,
+    stagingConfigured,
     canDirectWebIngest: true,
     webIngestDisabledReason: null
   };
@@ -482,12 +611,24 @@ export function buildAdminEnvDriftInfo(database: DatabaseSync, volumes: readonly
 }
 
 export class VolumeManagementService {
-  listVolumesForAdmin(database: DatabaseSync = databaseManager.connection): AdminStorageVolumesOverview {
-    const snapshot = volumeRegistryService.probeSnapshot(database, {
-      fullIdentityPreflight: true,
-      requireVerifiedIdentity: false,
-      readOnlyProbe: true
-    });
+  invalidateCapacityCache(volumeId?: number): void {
+    if (volumeId === undefined) {
+      volumeCapacityCache.clear();
+      return;
+    }
+    const prefix = `${volumeId}|`;
+    for (const key of volumeCapacityCache.keys()) {
+      if (key.startsWith(prefix)) {
+        volumeCapacityCache.delete(key);
+      }
+    }
+  }
+
+  private buildAdminOverviewFromSnapshot(
+    database: DatabaseSync,
+    snapshot: ReturnType<typeof volumeRegistryService.probeSnapshot>,
+    capacitiesByVolumeId?: Map<number, { freeBytes: number | null; totalBytes: number | null }>
+  ): AdminStorageVolumesOverview {
     const conflictReport = detectCrossVolumeCreatorConflicts({
       database,
       volumes: snapshot.volumes,
@@ -496,13 +637,29 @@ export class VolumeManagementService {
 
     const volumes: AdminStorageVolumeView[] = snapshot.volumes.map((info) => {
       const staging = evaluateStagingCapability(database, info);
+      const effectiveRoot = resolveEffectiveRoot(info.volume);
+      let freeBytes: number | null = null;
+      let totalBytes: number | null = null;
+      if (canProbeVolumeCapacity(info)) {
+        const provided = capacitiesByVolumeId?.get(info.volume.id);
+        if (provided) {
+          freeBytes = provided.freeBytes;
+          totalBytes = provided.totalBytes;
+        } else {
+          const cached = readCachedVolumeCapacity(info.volume.id, effectiveRoot);
+          if (cached.hit) {
+            freeBytes = cached.freeBytes;
+            totalBytes = cached.totalBytes;
+          }
+        }
+      }
       return {
         id: info.volume.id,
         volumeUuid: info.volume.volume_uuid,
         slug: info.volume.slug,
         displayName: info.volume.display_name,
         driverKind: info.volume.driver_kind,
-        rootLabel: formatSanitizedRootLabel(resolveEffectiveRoot(info.volume)),
+        rootLabel: formatSanitizedRootLabel(effectiveRoot),
         waitingRootConfigured: Boolean(info.volume.waiting_root_path),
         waitingRootLabel: info.volume.waiting_root_path ? formatSanitizedRootLabel(info.volume.waiting_root_path) : null,
         processingRootConfigured: Boolean(info.volume.processing_root_path),
@@ -534,6 +691,10 @@ export class VolumeManagementService {
         lastVerifiedAt: info.volume.last_verified_at,
         lastSeenOnlineAt: info.volume.last_seen_online_at,
         lastOfflineDetectedAt: info.volume.last_offline_detected_at,
+        freeBytes,
+        totalBytes,
+        localAdmissionReady: staging.localAdmissionReady,
+        stage3ArchiveReady: staging.stage3ArchiveReady,
         stagingConfigured: staging.stagingConfigured,
         canDirectWebIngest: staging.canDirectWebIngest,
         webIngestDisabledReason: staging.webIngestDisabledReason
@@ -554,6 +715,38 @@ export class VolumeManagementService {
       rebindCandidates: conflictReport.rebindCandidates,
       enumerationFailures: conflictReport.enumerationFailures
     };
+  }
+
+  listVolumesForAdmin(database: DatabaseSync = databaseManager.connection): AdminStorageVolumesOverview {
+    const snapshot = volumeRegistryService.probeSnapshot(database, {
+      fullIdentityPreflight: true,
+      requireVerifiedIdentity: false,
+      readOnlyProbe: true
+    });
+    return this.buildAdminOverviewFromSnapshot(database, snapshot);
+  }
+
+  async listVolumesForAdminAsync(
+    database: DatabaseSync = databaseManager.connection
+  ): Promise<AdminStorageVolumesOverview> {
+    const snapshot = volumeRegistryService.probeSnapshot(database, {
+      fullIdentityPreflight: true,
+      requireVerifiedIdentity: false,
+      readOnlyProbe: true
+    });
+    const capacitiesByVolumeId = new Map<number, { freeBytes: number | null; totalBytes: number | null }>();
+    await Promise.all(
+      snapshot.volumes.map(async (info) => {
+        if (!canProbeVolumeCapacity(info)) {
+          capacitiesByVolumeId.set(info.volume.id, { freeBytes: null, totalBytes: null });
+          return;
+        }
+        const effectiveRoot = resolveEffectiveRoot(info.volume);
+        const cap = await probeVolumeCapacityAsync(info.volume.id, effectiveRoot);
+        capacitiesByVolumeId.set(info.volume.id, cap);
+      })
+    );
+    return this.buildAdminOverviewFromSnapshot(database, snapshot, capacitiesByVolumeId);
   }
 
   async createVolume(
@@ -817,7 +1010,8 @@ export class VolumeManagementService {
       // Ignore watcher noise
     }
 
-    const overview = this.listVolumesForAdmin(database);
+    this.invalidateCapacityCache(createdId);
+    const overview = await this.listVolumesForAdminAsync(database);
     const createdView = overview.volumes.find((v) => v.id === createdId);
     if (!createdView) {
       throw new VolumeManagementError('VOLUME_NOT_FOUND', `新创建的存储卷 #${createdId} 未能加载。`);
@@ -1008,7 +1202,8 @@ export class VolumeManagementService {
       // Ignore watcher noise
     }
 
-    const overview = this.listVolumesForAdmin(database);
+    this.invalidateCapacityCache(volumeId);
+    const overview = await this.listVolumesForAdminAsync(database);
     const updated = overview.volumes.find((v) => v.id === volumeId);
     if (!updated) {
       throw new VolumeManagementError('VOLUME_NOT_FOUND', `存储卷 #${volumeId} 不存在。`);
@@ -1145,6 +1340,7 @@ export class VolumeManagementService {
       // Ignore watcher noise
     }
 
+    this.invalidateCapacityCache(volumeId);
     libraryIdentityService.resetSessionBaseline(database);
     volumeRegistryService.invalidateCache(database);
     storageService.refreshAvailability();
@@ -1170,6 +1366,7 @@ export class VolumeManagementService {
       confirmWrite: true,
       version: 2
     });
+    this.invalidateCapacityCache(volumeId);
     libraryIdentityService.resetSessionBaseline(database);
     volumeRegistryService.invalidateCache(database, volumeId);
     storageService.refreshAvailability();

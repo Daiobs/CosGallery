@@ -52,34 +52,53 @@ export class LocalCreatorFolderBridgeService {
         relative_path: string;
       }>;
 
-    const results = locals.map((local) => {
+    // P1-2: Build O(G) lookup map by (volume, normalizedAbsolutePath) and O(C) claim-count map
+    // so preview() runs in O(C + G) instead of O(C * G + C^2).
+    const galleryByKey = new Map<string, number[]>();
+    for (const folder of gallery) {
+      const registeredRoot = volumeRoots.get(folder.volume_id);
+      const folderRoot =
+        registeredRoot && registeredRoot !== '__PENDING_PRIMARY_BOOTSTRAP__'
+          ? registeredRoot
+          : folder.volume_id === PRIMARY_VOLUME_ID
+            ? galleryRoot
+            : '';
+      const normalizedFolderPath = normalizedAbsoluteCreatorPath(folder.folder_path, folderRoot);
+      if (normalizedFolderPath === null) continue;
+      const key = `${hasMultipleVolumes ? folder.volume_id : '*'}|${normalizedFolderPath}`;
+      const list = galleryByKey.get(key);
+      if (list) list.push(folder.id);
+      else galleryByKey.set(key, [folder.id]);
+    }
+
+    const results: FolderBridgeResult[] = locals.map((local) => {
       const absolute = normalizedAbsoluteCreatorPath(local.absolute_path);
-      const candidates = absolute === null
-        ? []
-        : gallery
-            .filter((folder) => {
-              if (hasMultipleVolumes && folder.volume_id !== local.volume_id) {
-                return false;
-              }
-              const registeredRoot = volumeRoots.get(folder.volume_id);
-              const folderRoot =
-                registeredRoot && registeredRoot !== '__PENDING_PRIMARY_BOOTSTRAP__'
-                  ? registeredRoot
-                  : folder.volume_id === PRIMARY_VOLUME_ID
-                    ? galleryRoot
-                    : '';
-              return normalizedAbsoluteCreatorPath(folder.folder_path, folderRoot) === absolute;
-            })
-            .map((folder) => folder.id);
+      const key = absolute === null ? null : `${hasMultipleVolumes ? local.volume_id : '*'}|${absolute}`;
+      const candidates = key === null ? [] : [...(galleryByKey.get(key) ?? [])];
       let status: FolderBridgeResult['status'] = candidates.length === 1 ? 'exact' : candidates.length ? 'ambiguous' : 'missing';
       if (local.gallery_folder_id !== null && (candidates.length !== 1 || candidates[0] !== local.gallery_folder_id)) status = 'conflict';
       return { catalogFolderId: local.id, galleryFolderId: local.gallery_folder_id, status, candidates };
     });
+
+    // Track distinct catalogFolderIds claiming each gallery folder id (via persisted link or candidate match).
+    const claimantsByGalleryId = new Map<number, number>();
+    for (const result of results) {
+      const claimedIds = new Set<number>();
+      if (result.galleryFolderId !== null) claimedIds.add(result.galleryFolderId);
+      for (const candidateId of result.candidates) claimedIds.add(candidateId);
+      for (const gid of claimedIds) {
+        claimantsByGalleryId.set(gid, (claimantsByGalleryId.get(gid) ?? 0) + 1);
+      }
+    }
     for (const result of results) {
       if (result.status !== 'exact') continue;
-      if (results.some(other => other.catalogFolderId !== result.catalogFolderId && (other.galleryFolderId === result.candidates[0] || other.candidates.includes(result.candidates[0])))) result.status = 'conflict';
+      if ((claimantsByGalleryId.get(result.candidates[0]) ?? 0) > 1) {
+        result.status = 'conflict';
+      }
     }
-    return results.filter(result => catalogFolderIds === undefined || catalogFolderIds.includes(result.catalogFolderId));
+    if (catalogFolderIds === undefined) return results;
+    const requestedSet = new Set(catalogFolderIds);
+    return results.filter((result) => requestedSet.has(result.catalogFolderId));
   }
 
   backfill(galleryRoot: string, catalogFolderIds?: number[]): FolderBridgeResult[] {

@@ -2,6 +2,7 @@ import * as childProcess from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 
 export const DEFAULT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+export const SEVEN_ZIP_LIST_MAX_STDOUT_BYTES = 64 * 1024 * 1024;
 export const TASKKILL_TIMEOUT_MS = 10_000;
 const POST_KILL_CLOSE_GRACE_MS = 2_000;
 

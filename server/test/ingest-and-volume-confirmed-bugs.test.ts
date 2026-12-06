@@ -1,0 +1,1079 @@
+import { createHash } from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { crc32 } from 'node:zlib';
+
+import express from 'express';
+import sharp from 'sharp';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { requestTestApp } from './http-test-utils.js';
+
+let tinyJpeg!: Buffer;
+
+function sha256Hex(bytes: Buffer): string {
+  return createHash('sha256').update(bytes).digest('hex').toUpperCase();
+}
+
+function buildSltListing(files: Record<string, Buffer>): string {
+  return (
+    'Path = sample.7z\nType = 7z\n\n----------\n'
+    + Object.entries(files)
+      .map(
+        ([name, bytes]) =>
+          `Path = ${name}\nSize = ${bytes.length}\nCRC = ${crc32(bytes).toString(16).padStart(8, '0').toUpperCase()}\nAttributes = A\n\n`
+      )
+      .join('')
+  );
+}
+
+async function writeFileEnsuringDir(targetPath: string, content: Buffer | string): Promise<void> {
+  await fs.mkdir(path.dirname(targetPath), { recursive: true });
+  await fs.writeFile(targetPath, content);
+}
+
+describe.sequential('Confirmed Backend Ingest & Multi-Volume Bug Regressions', () => {
+  let tempRoot = '';
+  let root = '';
+  const closers: Array<() => Promise<void> | void> = [];
+  const adminHeaders = { 'x-foldergram-intent': '1' };
+
+  beforeAll(async () => {
+    tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-ingest-bugs-'));
+    tinyJpeg = await sharp({
+      create: { width: 16, height: 16, channels: 3, background: { r: 72, g: 130, b: 196 } }
+    })
+      .jpeg({ quality: 82 })
+      .toBuffer();
+  });
+
+  beforeEach(async () => {
+    root = path.join(tempRoot, `case-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`);
+    await fs.mkdir(root, { recursive: true });
+    vi.resetModules();
+    vi.stubEnv('NODE_ENV', 'test');
+  });
+
+  afterEach(async () => {
+    vi.doUnmock('../src/utils/movable-image-metadata.js');
+    vi.restoreAllMocks();
+    while (closers.length > 0) {
+      try {
+        await closers.pop()!();
+      } catch {
+        // Ignore teardown noise
+      }
+    }
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
+
+  afterAll(async () => {
+    vi.restoreAllMocks();
+    if (tempRoot) {
+      await fs.rm(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }).catch(() => {
+        // Ignore transient handle release
+      });
+    }
+  });
+
+  async function initIsolatedEnv(extraEnv: Record<string, string> = {}) {
+    const dirs = {
+      DATA_ROOT: path.join(root, 'data'),
+      GALLERY_ROOT: path.join(root, 'vol-1'),
+      VOL2_ROOT: path.join(root, 'vol-2'),
+      VOL3_ROOT: path.join(root, 'vol-3-offline'),
+      DB_DIR: path.join(root, 'db'),
+      THUMBNAILS_DIR: path.join(root, 'thumbnails'),
+      PREVIEWS_DIR: path.join(root, 'previews'),
+      BACKUP_ROOT: path.join(root, 'backups'),
+      WAITING_PRIMARY: path.join(root, 'waiting-1'),
+      INBOX_PRIMARY: path.join(root, 'inbox-1'),
+      PROCESSING_PRIMARY: path.join(root, 'processing-1'),
+      WAITING_VOL2: path.join(root, 'waiting-2'),
+      PROCESSING_VOL2: path.join(root, 'processing-2')
+    };
+    for (const [key, dir] of Object.entries(dirs)) {
+      if (key === 'VOL3_ROOT') continue;
+      await fs.mkdir(dir, { recursive: true });
+    }
+
+    const envVars: Record<string, string> = {
+      DATA_ROOT: dirs.DATA_ROOT,
+      GALLERY_ROOT: dirs.GALLERY_ROOT,
+      DB_DIR: dirs.DB_DIR,
+      THUMBNAILS_DIR: dirs.THUMBNAILS_DIR,
+      PREVIEWS_DIR: dirs.PREVIEWS_DIR,
+      BACKUP_ROOT: dirs.BACKUP_ROOT,
+      LOCAL_INGEST_INBOX_ROOT: dirs.INBOX_PRIMARY,
+      LOCAL_INGEST_PROCESSING_ROOT: dirs.PROCESSING_PRIMARY,
+      COS_GALLERY_MODE: '1',
+      DERIVATIVE_MODE: 'lazy',
+      LOCAL_INGEST_STARTUP_SCAN: 'false',
+      BACKUP_AUTO_ENABLED: 'false',
+      SCAN_MEDIA_ERROR_MODE: 'skip',
+      APP_ENV_FILE: path.join(root, 'absent.env'),
+      APP_RUN_CONFIG_FILE: path.join(root, 'absent.run.xml'),
+      ...extraEnv
+    };
+    for (const [key, value] of Object.entries(envVars)) {
+      vi.stubEnv(key, value);
+    }
+
+    const { initializePersistentDatabase } = await import('../src/db/init-database.js');
+    initializePersistentDatabase();
+    const { databaseManager } = await import('../src/db/database.js');
+    const { storageService } = await import('../src/services/storage-service.js');
+    const { volumeRegistryService } = await import('../src/services/volume-registry-service.js');
+    const { volumeManagementService } = await import('../src/services/volume-management-service.js');
+    const { createApp } = await import('../src/app.js');
+
+    const db = databaseManager.connection;
+    db.prepare(
+      'INSERT INTO app_settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+    ).run('local-admission.waiting-root.v1', dirs.WAITING_PRIMARY);
+    storageService.refreshAvailability();
+    volumeRegistryService.invalidateCache(db);
+    volumeManagementService.invalidateCapacityCache();
+
+    closers.push(() => {
+      volumeManagementService.invalidateCapacityCache();
+      databaseManager.close();
+    });
+
+    return { dirs, db, app: createApp(), storageService, volumeRegistryService, volumeManagementService };
+  }
+
+  async function createStage3Fixture(extraMembers: Record<string, Buffer>) {
+    const fixtureRoot = path.join(root, `stage3-${Math.random().toString(16).slice(2, 8)}`);
+    const gallery = path.join(fixtureRoot, 'gallery');
+    const inbox = path.join(fixtureRoot, 'inbox');
+    const processing = path.join(fixtureRoot, 'processing');
+    await Promise.all([
+      fs.mkdir(gallery, { recursive: true }),
+      fs.mkdir(path.join(inbox, 'Sample Creator'), { recursive: true }),
+      fs.mkdir(processing, { recursive: true })
+    ]);
+
+    const source = path.join(inbox, 'Sample Creator', '007.7z');
+    const outerBytes = Buffer.from('outer synthetic archive');
+    const innerBytes = Buffer.from('inner synthetic archive');
+    await fs.writeFile(source, outerBytes);
+
+    const db = new DatabaseSync(path.join(fixtureRoot, 'db.sqlite'));
+    closers.push(() => db.close());
+
+    const [{ schemaSql }, { localReviewWebSchemaSql }, { LocalIngestService }, { LocalReviewWebService }, { createLocalReviewRouter }] =
+      await Promise.all([
+        import('../src/db/schema.js'),
+        import('../src/db/local-review-web-schema.js'),
+        import('../src/services/local-ingest-service.js'),
+        import('../src/services/local-review-web-service.js'),
+        import('../src/routes/local-review-routes.js')
+      ]);
+
+    db.exec(schemaSql);
+    db.exec(localReviewWebSchemaSql);
+    db.exec(`
+      INSERT INTO archive_catalog_creators(id,canonical_name,normalized_name,preference,effective_rating,seed_source,seed_source_creator_id)
+      VALUES(1,'Sample Creator','samplecreator','liked','R15','test','s3-test');
+      INSERT INTO archive_catalog_collections(id,creator_id,source,source_collection_id,title,observed_at,is_active)
+      VALUES(1,1,'costuan','post-7','Sample Creator Collection','2026-01-01',1);
+      INSERT INTO archive_catalog_works(id,creator_id,display_title)
+      VALUES(1,1,'Sample Work');
+      INSERT INTO archive_catalog_source_works(id,work_id,collection_id,source,source_work_id,source_order,source_order_label,source_title,raw_title,media_summary,is_active,first_seen_at,last_seen_at)
+      VALUES(1,1,1,'costuan','NO.007',7,'NO.007','Sample Work','NO.007 Sample Work','2P',1,'2026-01-01','2026-01-01');
+      INSERT INTO archive_catalog_download_tasks(id,source_work_id,provider,target_root,target_relative_directory,target_filename,status,claimed_by,attempt_count)
+      VALUES(1,1,'baidu','inbox','Sample Creator','007.7z','staged','worker',1);
+    `);
+
+    const members: Record<string, Buffer> = { '01-valid.jpg': tinyJpeg, ...extraMembers };
+    const settings = {
+      get: () => ({
+        libraryRoot: gallery,
+        inboxRoot: inbox,
+        processingRoot: processing,
+        sevenZipPath: 'synthetic-7z',
+        fileStableSeconds: 1,
+        recycleAfterIngest: false,
+        maxExtractionDepth: 2 as const,
+        allowlist: ['Sample Creator'],
+        archivePasswordConfigured: true
+      }),
+      getArchivePassword: () => 'synthetic-pass'
+    } as unknown as import('../src/services/local-ingest-settings-service.js').LocalIngestSettingsService;
+
+    let clock = Date.now();
+    const listCallOptions: Array<unknown> = [];
+    const command: NonNullable<import('../src/services/local-ingest-service.js').LocalIngestRuntimeDependencies['runCommand']> = async (
+      _exe,
+      args,
+      _timeoutMs,
+      runOptions
+    ) => {
+      if (args[0] === 'l') {
+        listCallOptions.push(runOptions);
+        return {
+          code: 0,
+          stdout: buildSltListing(args.at(-1) === source ? { '007.7zz': innerBytes } : members),
+          stderr: ''
+        };
+      }
+      if (args[0] === 't') return { code: 0, stdout: '', stderr: '' };
+      const output = args.find((arg) => arg.startsWith('-o'))!.slice(2);
+      await fs.mkdir(output, { recursive: true });
+      const payload = path.basename(output) === 'level-1' ? { '007.7zz': innerBytes } : members;
+      for (const [name, bytes] of Object.entries(payload)) {
+        await writeFileEnsuringDir(path.join(output, name), bytes);
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    };
+
+    const scan = async () => {
+      const row = db.prepare('SELECT target_path,summary_json FROM local_ingest_jobs WHERE id=1').get()!;
+      const target = String(row.target_path);
+      const summary = JSON.parse(String(row.summary_json));
+      const relative = path.relative(await fs.realpath(gallery), await fs.realpath(target)).split(path.sep).join('/');
+      db.prepare("INSERT OR IGNORE INTO folders(id,slug,name,folder_path,role) VALUES(10,'sample','sample',?,'carousel_source')").run(
+        relative
+      );
+      db.prepare("INSERT OR IGNORE INTO posts(id,folder_id,source_path,post_type,sort_timestamp) VALUES(11,10,?,'carousel',1700000000000)").run(
+        relative
+      );
+      const files = (await fs.readdir(target)).filter((name) => /\.(jpg|jpeg|webp)$/i.test(name));
+      for (const [index, name] of files.sort().entries()) {
+        const filename = path.join(target, name);
+        const bytes = await fs.readFile(filename);
+        const stat = await fs.stat(filename);
+        const meta = await sharp(filename).metadata();
+        db.prepare(
+          `INSERT OR IGNORE INTO images(id,folder_id,filename,extension,relative_path,absolute_path,file_size,width,height,mime_type,checksum_or_fingerprint,mtime_ms,first_seen_at,sort_timestamp,thumbnail_path,preview_path)
+           VALUES(?,10,?,?,?,?,?,?,?,'image/jpeg',?,?,'2026-01-01',1700000000000,?,?)`
+        ).run(
+          20 + index,
+          name,
+          path.extname(name),
+          `${relative}/${name}`,
+          filename,
+          bytes.length,
+          meta.width!,
+          meta.height!,
+          sha256Hex(bytes),
+          stat.mtimeMs,
+          `t${index}`,
+          `p${index}`
+        );
+        db.prepare('INSERT OR IGNORE INTO post_items(post_id,image_id,position) VALUES(11,?,?)').run(20 + index, index + 1);
+      }
+      db.prepare(
+        `INSERT OR IGNORE INTO archive_catalog_local_creator_folders(id,creator_id,root_path,relative_path,absolute_path,folder_name,match_status,match_method,is_active,scanned_at)
+         VALUES(30,1,?,'Sample Creator',?,'Sample Creator','matched','test',1,'2026-01-01')`
+      ).run(gallery, path.join(gallery, 'Sample Creator'));
+      db.prepare(
+        `INSERT OR IGNORE INTO archive_catalog_local_works(id,local_creator_folder_id,work_id,post_id,relative_path,absolute_path,folder_name,parsed_source_order,image_count,video_count,total_bytes,match_status,match_method,is_active,scanned_at)
+         VALUES(31,30,1,11,?,?,?,7,?,0,?,'matched','test',1,'2026-01-01')`
+      ).run(relative, target, path.basename(target), summary.imageCount, summary.totalBytes);
+      db.exec("UPDATE archive_catalog_works SET primary_local_work_id=31 WHERE id=1; UPDATE archive_catalog_download_tasks SET status='ingested' WHERE id=1;");
+      return { scanRunId: 1, scanStatus: 'completed', scanError: null };
+    };
+
+    const ingest = new LocalIngestService(db, settings, undefined, scan, {
+      now: () => new Date(clock),
+      expectedGalleryRoot: gallery,
+      runCommand: command
+    });
+    await ingest.scanInbox();
+    clock += 1100;
+    await ingest.scanInbox();
+    const outcome = await ingest.runJob(1);
+    const web = new LocalReviewWebService(db, { galleryRoot: gallery, ingest });
+    const app = express();
+    app.use(express.json());
+    app.use('/review', createLocalReviewRouter(web));
+
+    return { fixtureRoot, db, gallery, inbox, processing, source, ingest, web, app, outcome, listCallOptions };
+  }
+
+  describe('P0-4: POST /api/admin/storage/volumes/:id/scan surfaces catalogError explicitly', () => {
+    it('returns HTTP 409/500 with ok=false instead of silent HTTP 200 when catalog reconciliation fails', async () => {
+      const env = await initIsolatedEnv();
+      const [{ scannerService }, { CreatorVolumeInvariantError }, { CatalogReconcileSafetyError }] = await Promise.all([
+        import('../src/services/scanner-service.js'),
+        import('../src/db/storage-volume-bootstrap.js'),
+        import('../src/services/archive-catalog-service.js')
+      ]);
+
+      const mockScan = vi.spyOn(scannerService, 'scanAllAndRefreshCatalog');
+
+      mockScan.mockResolvedValueOnce({
+        lastScan: { id: 1, status: 'completed' } as never,
+        archiveCatalog: null,
+        discoveryTrusted: true,
+        safetyGuard: null,
+        catalogError: new CreatorVolumeInvariantError(
+          'CREATOR_MULTI_VOLUME_CONFLICT',
+          'Canonical creator already belongs to another volume'
+        )
+      });
+      const conflictRes = await requestTestApp(env.app, 'POST', '/api/admin/storage/volumes/1/scan', adminHeaders, {});
+      expect(conflictRes.status).toBe(409);
+      expect(conflictRes.body).toMatchObject({
+        ok: false,
+        code: 'CREATOR_MULTI_VOLUME_CONFLICT',
+        archiveCatalog: null
+      });
+
+      mockScan.mockResolvedValueOnce({
+        lastScan: { id: 2, status: 'completed' } as never,
+        archiveCatalog: null,
+        discoveryTrusted: true,
+        safetyGuard: null,
+        catalogError: new CatalogReconcileSafetyError('Root reverification blocked')
+      });
+      const safetyRes = await requestTestApp(env.app, 'POST', '/api/admin/storage/volumes/1/scan', adminHeaders, {});
+      expect(safetyRes.status).toBe(409);
+      expect(safetyRes.body).toMatchObject({
+        ok: false,
+        code: 'CATALOG_ROOT_REVERIFY_FAILED',
+        archiveCatalog: null
+      });
+
+      mockScan.mockResolvedValueOnce({
+        lastScan: { id: 3, status: 'completed' } as never,
+        archiveCatalog: null,
+        discoveryTrusted: true,
+        safetyGuard: null,
+        catalogError: new Error('Synthetic catalog refresh failure')
+      });
+      const errorRes = await requestTestApp(env.app, 'POST', '/api/admin/storage/volumes/1/scan', adminHeaders, {});
+      expect(errorRes.status).toBe(500);
+      expect(errorRes.body).toMatchObject({
+        ok: false,
+        code: 'CATALOG_REFRESH_FAILED',
+        archiveCatalog: null
+      });
+
+      mockScan.mockResolvedValueOnce({
+        lastScan: { id: 4, status: 'completed' } as never,
+        archiveCatalog: { refreshedAt: '2026-01-01T00:00:00.000Z' } as never,
+        discoveryTrusted: true,
+        safetyGuard: null,
+        catalogError: null
+      });
+      const okRes = await requestTestApp(env.app, 'POST', '/api/admin/storage/volumes/1/scan', adminHeaders, {});
+      expect(okRes.status).toBe(200);
+      expect(okRes.body).toMatchObject({ ok: true });
+    }, 30_000);
+  });
+
+  describe('P1-1: LocalSourceReuseService runs zero volume probes / lstatSync inside BEGIN IMMEDIATE', () => {
+    it('precomputes local availability outside BEGIN IMMEDIATE with includeIndexedCounts=false and fails closed on concurrent DB drift', async () => {
+      const env = await initIsolatedEnv();
+      const [{ ArchiveCatalogService }, { LocalSourceReuseService }] = await Promise.all([
+        import('../src/services/archive-catalog-service.js'),
+        import('../src/services/local-source-reuse-service.js')
+      ]);
+
+      const creatorDir = path.join(env.dirs.GALLERY_ROOT, 'Reuse Creator');
+      const workDir = path.join(creatorDir, 'NO.001 Moonlit Set');
+      const imgFile = path.join(workDir, '01.jpg');
+      await writeFileEnsuringDir(imgFile, tinyJpeg);
+      const imgStat = await fs.stat(imgFile);
+
+      env.db.prepare(
+        `INSERT INTO archive_catalog_creators(id,canonical_name,normalized_name,preference,effective_rating,seed_source,seed_source_creator_id)
+         VALUES(1,'Reuse Creator','reusecreator','liked','R15','test','p1-1')`
+      ).run();
+      env.db.prepare(
+        `INSERT INTO folders(id,slug,name,folder_path,volume_id,role)
+         VALUES(1,'reuse-work','NO.001 Moonlit Set','Reuse Creator/NO.001 Moonlit Set',1,'carousel_source')`
+      ).run();
+      env.db.prepare(
+        `INSERT INTO posts(id,folder_id,source_path,post_type,sort_timestamp)
+         VALUES(1,1,'Reuse Creator/NO.001 Moonlit Set','carousel',1700000000000)`
+      ).run();
+      env.db.prepare(
+        `INSERT INTO images(id,folder_id,filename,extension,relative_path,absolute_path,file_size,width,height,mime_type,checksum_or_fingerprint,mtime_ms,first_seen_at,sort_timestamp,thumbnail_path,preview_path)
+         VALUES(1,1,'01.jpg','.jpg','Reuse Creator/NO.001 Moonlit Set/01.jpg',?,?,16,16,'image/jpeg','fp-1',?,'2026-01-01',1700000000000,'t1','p1')`
+      ).run(imgFile, imgStat.size, imgStat.mtimeMs);
+      env.db.prepare('INSERT INTO post_items(post_id,image_id,position) VALUES(1,1,1)').run();
+      env.db.prepare(
+        `INSERT INTO archive_catalog_local_creator_folders(id,volume_id,creator_id,root_path,relative_path,absolute_path,folder_name,match_status,match_method,is_active,scanned_at)
+         VALUES(1,1,1,?,'Reuse Creator',?,'Reuse Creator','matched','manual',1,'2026-01-01')`
+      ).run(env.dirs.GALLERY_ROOT, creatorDir);
+      env.db.prepare(
+        `INSERT INTO archive_catalog_works(id,creator_id,display_title,primary_local_work_id)
+         VALUES(1,1,'Moonlit Set',NULL)`
+      ).run();
+      env.db.prepare(
+        `INSERT INTO archive_catalog_local_works(id,local_creator_folder_id,work_id,post_id,relative_path,absolute_path,folder_name,parsed_source_order,image_count,video_count,total_bytes,match_status,match_method,identity_policy,provenance_json,is_active,scanned_at)
+         VALUES(1,1,1,1,'NO.001 Moonlit Set',?,'NO.001 Moonlit Set',1,1,0,?,'matched','manual','auto',?,1,'2026-01-01')`
+      ).run(workDir, imgStat.size, JSON.stringify({ acceptExistingVersion: true }));
+      env.db.prepare('UPDATE archive_catalog_works SET primary_local_work_id=1 WHERE id=1').run();
+      env.db.prepare(
+        `INSERT INTO archive_catalog_work_decisions(decision_key,kind,work_id,local_work_id,reason,payload_json,state,created_at)
+         VALUES('p1-1-identity','manual',1,1,'Synthetic local work identity','{}','active','2026-01-01')`
+      ).run();
+
+      // Warm volumeIndexedCountsCache first so we can prove import does not evict it via tx-time probes.
+      env.volumeRegistryService.probeSnapshot(env.db, { includeIndexedCounts: true });
+
+      const probeCalls: Array<{ inTx: boolean; options: unknown }> = [];
+      const origProbe = env.volumeRegistryService.probeSnapshot.bind(env.volumeRegistryService);
+      vi.spyOn(env.volumeRegistryService, 'probeSnapshot').mockImplementation((dbArg, opts) => {
+        probeCalls.push({ inTx: (dbArg ?? env.db).isTransaction, options: opts });
+        return origProbe(dbArg, opts);
+      });
+
+      const catalog = new ArchiveCatalogService(env.db);
+      const importOutcome = catalog.importCostuanRecord({
+        creatorName: 'Reuse Creator',
+        aliases: [],
+        costuan: {
+          postId: 'costuan-p1-1',
+          title: 'Reuse Creator 合集[1套]',
+          works: [{ sourceOrder: 'NO.001', label: 'Moonlit Set' }]
+        }
+      });
+
+      expect(importOutcome.matchedCreators).toBe(1);
+      expect(importOutcome.importedWorks).toBe(1);
+      expect(probeCalls.length).toBeGreaterThan(0);
+      expect(probeCalls.every((call) => call.inTx === false)).toBe(true);
+      expect(
+        probeCalls.every(
+          (call) =>
+            (call.options as { includeIndexedCounts?: boolean; includeBackupProbe?: boolean })?.includeIndexedCounts === false
+            && (call.options as { includeIndexedCounts?: boolean; includeBackupProbe?: boolean })?.includeBackupProbe === false
+        )
+      ).toBe(true);
+
+      // Verify TOCTOU drift fail-closed inside a write transaction without calling probeSnapshot.
+      const reuseService = new LocalSourceReuseService(env.db);
+      const precomputed = reuseService.prepareLocalAvailabilityForCreator(1);
+      expect(precomputed.get(1)?.availability).toBe('online_usable');
+
+      probeCalls.length = 0;
+      env.db.exec('BEGIN IMMEDIATE');
+      try {
+        env.db.prepare('UPDATE archive_catalog_local_works SET image_count = 99 WHERE id = 1').run();
+        const drifted = reuseService.evaluate(
+          1,
+          'costuan-p1-1-drift',
+          [{ sourceOrder: 'NO.001', label: 'Moonlit Set' }],
+          precomputed
+        );
+        expect(drifted[0].status).toBe('review');
+        expect(probeCalls).toHaveLength(0);
+      } finally {
+        env.db.exec('ROLLBACK');
+      }
+    }, 30_000);
+  });
+
+  describe('P1-2: Catalog reconciliation filters OS/hidden/excluded dirs, reuses indexed gallery stats, and batches bridge', () => {
+    it('ignores system, hidden, and configured excluded folders while preserving CG5-02 under preferIndexedGallery', async () => {
+      const env = await initIsolatedEnv();
+      const [{ ArchiveCatalogService, CatalogReconcileSafetyError }, { EXCLUDED_FOLDERS_SETTING_KEY }] = await Promise.all([
+        import('../src/services/archive-catalog-service.js'),
+        import('../src/constants/app-setting-keys.js')
+      ]);
+
+      const gallery = env.dirs.GALLERY_ROOT;
+      await writeFileEnsuringDir(path.join(gallery, 'Real Creator', 'NO.001 Good Work', '01.jpg'), tinyJpeg);
+      await writeFileEnsuringDir(path.join(gallery, 'Real Creator', 'NO.001 Good Work', '02.jpg'), tinyJpeg);
+      await writeFileEnsuringDir(path.join(gallery, 'Real Creator', 'ExcludedWork', 'skip.jpg'), tinyJpeg);
+      await writeFileEnsuringDir(path.join(gallery, '$RECYCLE.BIN', 'S-1-5-21', 'junk.jpg'), tinyJpeg);
+      await writeFileEnsuringDir(path.join(gallery, 'System Volume Information', 'meta.dat'), 'meta');
+      await writeFileEnsuringDir(path.join(gallery, '__MACOSX', 'junk', '01.jpg'), tinyJpeg);
+      await writeFileEnsuringDir(path.join(gallery, '.cosgallery-delete-quarantine', 'q', '01.jpg'), tinyJpeg);
+      await writeFileEnsuringDir(path.join(gallery, '.hidden-scratch', '01.jpg'), tinyJpeg);
+      await writeFileEnsuringDir(path.join(gallery, 'CustomExcludedRoot', 'WorkX', '01.jpg'), tinyJpeg);
+
+      env.db.prepare('INSERT INTO app_settings(key, value) VALUES(?, ?)').run(
+        EXCLUDED_FOLDERS_SETTING_KEY,
+        'CustomExcludedRoot\nReal Creator/ExcludedWork'
+      );
+      env.db.prepare(
+        `INSERT INTO archive_catalog_creators(id,canonical_name,normalized_name,preference,effective_rating,seed_source,seed_source_creator_id)
+         VALUES(1,'Real Creator','realcreator','liked','R15','test','p1-2')`
+      ).run();
+
+      const catalog = new ArchiveCatalogService(env.db);
+      const first = await catalog.reconcileLocalRoot(gallery);
+      expect(first.creatorFolders).toBe(1);
+      expect(first.unmatchedCreatorFolders).toEqual([]);
+      expect(first.localWorks).toBe(1);
+
+      const recordedWorks = env.db
+        .prepare('SELECT folder_name, image_count, total_bytes FROM archive_catalog_local_works WHERE is_active = 1')
+        .all() as Array<{ folder_name: string; image_count: number; total_bytes: number }>;
+      expect(recordedWorks).toEqual([
+        { folder_name: 'NO.001 Good Work', image_count: 2, total_bytes: tinyJpeg.length * 2 }
+      ]);
+
+      // Seed freshly indexed folders/images and verify preferIndexedGallery avoids per-file fs.stat calls.
+      env.db.prepare(
+        `INSERT INTO folders(id,slug,name,folder_path,volume_id,role)
+         VALUES(10,'real-creator','Real Creator','Real Creator',1,'normal'),
+               (11,'good-work','NO.001 Good Work','Real Creator/NO.001 Good Work',1,'carousel_source')`
+      ).run();
+      env.db.prepare(
+        `INSERT INTO images(id,folder_id,filename,extension,relative_path,absolute_path,file_size,width,height,media_type,mime_type,checksum_or_fingerprint,mtime_ms,first_seen_at,sort_timestamp,thumbnail_path,preview_path)
+         VALUES(101,11,'01.jpg','.jpg','Real Creator/NO.001 Good Work/01.jpg',?,111,16,16,'image','image/jpeg','fp1',1,'2026-01-01',1,'t1','p1'),
+               (102,11,'02.jpg','.jpg','Real Creator/NO.001 Good Work/02.jpg',?,222,16,16,'image','image/jpeg','fp2',1,'2026-01-01',2,'t2','p2')`
+      ).run(
+        path.join(gallery, 'Real Creator', 'NO.001 Good Work', '01.jpg'),
+        path.join(gallery, 'Real Creator', 'NO.001 Good Work', '02.jpg')
+      );
+
+      const statSpy = vi.spyOn(fs, 'stat');
+      await catalog.reconcileLocalRoot(gallery, undefined, {
+        volumeId: 1,
+        preferIndexedGallery: true,
+        expectedWorkRelativePaths: ['Real Creator/NO.001 Good Work']
+      });
+      const perFileStats = statSpy.mock.calls.filter(([target]) => String(target).includes('NO.001 Good Work'));
+      expect(perFileStats).toHaveLength(0);
+
+      const indexedRow = env.db
+        .prepare('SELECT image_count, video_count, total_bytes FROM archive_catalog_local_works WHERE is_active = 1')
+        .get() as { image_count: number; video_count: number; total_bytes: number };
+      expect(indexedRow).toEqual({ image_count: 2, video_count: 0, total_bytes: 333 });
+
+      // Negative CG5-02 check: removing the work dir must still trigger CATALOG_ROOT_REVERIFY_FAILED under preferIndexedGallery.
+      await fs.rm(path.join(gallery, 'Real Creator', 'NO.001 Good Work'), { recursive: true, force: true });
+      await expect(
+        catalog.reconcileLocalRoot(gallery, undefined, {
+          volumeId: 1,
+          preferIndexedGallery: true,
+          expectedWorkRelativePaths: ['Real Creator/NO.001 Good Work']
+        })
+      ).rejects.toBeInstanceOf(CatalogReconcileSafetyError);
+    }, 30_000);
+
+    it('preserves exact, missing, and conflict semantics in O(C+G) LocalCreatorFolderBridgeService.preview()', async () => {
+      const env = await initIsolatedEnv();
+      const { LocalCreatorFolderBridgeService } = await import('../src/services/local-creator-folder-bridge-service.js');
+
+      const gallery = env.dirs.GALLERY_ROOT;
+      env.db.prepare(
+        `INSERT INTO folders(id,slug,name,folder_path,volume_id,role)
+         VALUES(10,'alpha','Alpha','Alpha',1,'normal'),
+               (11,'shared','Shared','Shared',1,'normal')`
+      ).run();
+      env.db.prepare(
+        `INSERT INTO archive_catalog_local_creator_folders(id,volume_id,creator_id,root_path,relative_path,absolute_path,folder_name,match_status,is_active,scanned_at)
+         VALUES(1,1,NULL,?,'Alpha',?,'Alpha','unmatched',1,'2026-01-01'),
+               (2,1,NULL,?,'MissingDir',?,'MissingDir','unmatched',1,'2026-01-01'),
+               (3,1,NULL,?,'Shared',?,'Shared','unmatched',1,'2026-01-01'),
+               (4,1,NULL,?,'SharedCopy',?,'Shared','unmatched',1,'2026-01-01')`
+      ).run(
+        gallery,
+        path.join(gallery, 'Alpha'),
+        gallery,
+        path.join(gallery, 'MissingDir'),
+        gallery,
+        path.join(gallery, 'Shared'),
+        gallery,
+        path.join(gallery, 'Shared')
+      );
+
+      const bridge = new LocalCreatorFolderBridgeService(env.db);
+      const preview = bridge.preview(gallery);
+      const byId = new Map(preview.map((row) => [row.catalogFolderId, row]));
+      expect(byId.get(1)).toMatchObject({ status: 'exact', candidates: [10] });
+      expect(byId.get(2)).toMatchObject({ status: 'missing', candidates: [] });
+      expect(byId.get(3)).toMatchObject({ status: 'conflict', candidates: [11] });
+      expect(byId.get(4)).toMatchObject({ status: 'conflict', candidates: [11] });
+    }, 30_000);
+  });
+
+  describe('P1-3: LocalFolderAdmission & LocalReviewWebService 4 confirmed bugs', () => {
+    it('aligns inventoryAdmissionDirectory against .bmp/.avi while keeping inventoryPlannedDirectory compatible with legacy plans', async () => {
+      const { inventoryAdmissionDirectory, inventoryPlannedDirectory } = await import(
+        '../src/services/local-folder-admission-service.js'
+      );
+
+      const pureBmpDir = path.join(root, 'pure-bmp');
+      await writeFileEnsuringDir(path.join(pureBmpDir, '01.bmp'), 'BM-synthetic');
+      await expect(inventoryAdmissionDirectory(pureBmpDir)).rejects.toThrow('No supported media found; nothing admitted');
+
+      const pureAviDir = path.join(root, 'pure-avi');
+      await writeFileEnsuringDir(path.join(pureAviDir, 'clip.avi'), 'RIFF-synthetic');
+      await expect(inventoryAdmissionDirectory(pureAviDir)).rejects.toThrow('No supported media found; nothing admitted');
+
+      const mixedDir = path.join(root, 'mixed-media');
+      await writeFileEnsuringDir(path.join(mixedDir, '01.jpg'), tinyJpeg);
+      await writeFileEnsuringDir(path.join(mixedDir, '02.bmp'), 'BM-synthetic');
+      await writeFileEnsuringDir(path.join(mixedDir, '03.avi'), 'RIFF-synthetic');
+      await writeFileEnsuringDir(path.join(mixedDir, '04.ts'), 'TS-synthetic');
+
+      const current = await inventoryAdmissionDirectory(mixedDir);
+      expect(Object.fromEntries(current.map((e) => [e.relativePath, e.kind]))).toEqual({
+        '01.jpg': 'image',
+        '02.bmp': 'other',
+        '03.avi': 'other',
+        '04.ts': 'video'
+      });
+
+      const legacyManifest = current.map((entry) => {
+        if (entry.relativePath === '02.bmp') return { ...entry, kind: 'image' as const };
+        if (entry.relativePath === '03.avi') return { ...entry, kind: 'video' as const };
+        if (entry.relativePath === '04.ts') return { ...entry, kind: 'other' as const };
+        return entry;
+      });
+      const legacyCompat = await inventoryPlannedDirectory(mixedDir, legacyManifest);
+      expect(Object.fromEntries(legacyCompat.map((e) => [e.relativePath, e.kind]))).toEqual({
+        '01.jpg': 'image',
+        '02.bmp': 'image',
+        '03.avi': 'video',
+        '04.ts': 'other'
+      });
+    });
+
+    it('classifies >64 MiB MovableImageSizeLimitError as decode_failed in LocalReviewWebService instead of crashing the session', async () => {
+      const [{ imageRetentionReason }, { MovableImageSizeLimitError, MAX_MOVABLE_IMAGE_BYTES }] = await Promise.all([
+        import('../src/utils/image-retention-diagnosis.js'),
+        import('../src/utils/movable-image-metadata.js')
+      ]);
+
+      expect(
+        imageRetentionReason(new MovableImageSizeLimitError(70 * 1024 * 1024, MAX_MOVABLE_IMAGE_BYTES), 'oversized-65mb.jpg')
+      ).toBe('decode_failed');
+      expect(
+        imageRetentionReason(Object.assign(new Error('Permission denied'), { code: 'EACCES' }), 'oversized-65mb.jpg')
+      ).toBeNull();
+
+      vi.resetModules();
+      vi.doMock('../src/utils/movable-image-metadata.js', async (importOriginal) => {
+        const actual = await importOriginal<typeof import('../src/utils/movable-image-metadata.js')>();
+        return {
+          ...actual,
+          readMovableImageMetadata: async (filename: string, options?: { maxBytes?: number }) => {
+            if (path.basename(filename) === 'oversized-65mb.jpg') {
+              throw new actual.MovableImageSizeLimitError(68 * 1024 * 1024, actual.MAX_MOVABLE_IMAGE_BYTES);
+            }
+            return actual.readMovableImageMetadata(filename, options);
+          }
+        };
+      });
+
+      const fixture = await createStage3Fixture({ 'oversized-65mb.jpg': tinyJpeg });
+      expect(fixture.outcome.status).toBe('awaiting_review');
+      expect(fixture.outcome.errorCode).toBe('MEDIA_UNREADABLE');
+
+      const openRes = await requestTestApp(fixture.app, 'POST', '/review/sessions', {}, {
+        target: { kind: 'stage3', jobId: 1 },
+        creatorId: 1,
+        requestKey: 'open-oversized'
+      });
+      expect(openRes.status).toBe(202);
+      const sessionId = openRes.body.sessionId as string;
+      await fixture.web.wait(sessionId);
+
+      const session = fixture.web.get(sessionId);
+      expect(session.status, session.error ?? '').toBe('ready');
+      const issues = fixture.web.files(sessionId, { issuesOnly: true }).items;
+      expect(issues).toMatchObject([
+        {
+          relativePath: 'oversized-65mb.jpg',
+          issue: 'decode_failed',
+          allowedActions: ['retain_original', 'quarantine'],
+          suggestedAction: 'retain_original'
+        }
+      ]);
+
+      const execRes = await requestTestApp(fixture.app, 'POST', `/review/sessions/${sessionId}/execute`, {}, {
+        requestKey: 'exec-oversized',
+        confirmed: true,
+        note: 'Retain oversized original safely',
+        choices: [{ relativePath: 'oversized-65mb.jpg', action: 'retain_original', reason: 'decode_failed' }]
+      });
+      expect(execRes.status).toBe(202);
+      await fixture.web.wait(sessionId);
+      expect(fixture.web.get(sessionId).status, fixture.web.get(sessionId).error ?? '').toBe('completed');
+    });
+
+    it('resolves live quarantineRoot under rebound volume waiting_root_path instead of stale plan.inputRoot', async () => {
+      const env = await initIsolatedEnv();
+      const [{ LocalReviewWebService }, { admissionPlanSchema, inventoryAdmissionDirectory }] = await Promise.all([
+        import('../src/services/local-review-web-service.js'),
+        import('../src/services/local-folder-admission-service.js')
+      ]);
+
+      // Simulate volume #2 rebound from oldVolRoot -> newVolRoot (same UUID, legacy_gallery_root preserved).
+      const oldGallery = path.join(root, 'old-vol2-absent', 'gallery');
+      const oldInput = path.join(root, 'old-vol2-absent', 'waiting', 'Rebound Creator');
+      const newGallery = path.join(root, 'new-vol2-live', 'gallery');
+      const newWaiting = path.join(root, 'new-vol2-live', 'waiting');
+      const liveWorkDir = path.join(newGallery, 'Rebound Creator', 'Work Rebound');
+      await fs.mkdir(newWaiting, { recursive: true });
+      await writeFileEnsuringDir(path.join(liveWorkDir, '01.jpg'), tinyJpeg);
+      await writeFileEnsuringDir(path.join(liveWorkDir, 'broken.jpg'), Buffer.alloc(0));
+
+      const volUuid = 'vol2-rebind-uuid-test';
+      env.db.prepare(
+        `INSERT INTO storage_volumes(id,volume_uuid,slug,display_name,driver_kind,root_path,canonical_root_key,is_primary,is_enabled,is_writable,is_default_ingest_target,access_mode,waiting_root_path,processing_root_path,legacy_gallery_root,sort_order)
+         VALUES(2,?,'vol-2-rebound','Volume 2','local',?,?,0,1,1,0,'read_write',?,NULL,?,2)`
+      ).run(volUuid, newGallery, newGallery.toLowerCase(), newWaiting, oldGallery);
+      env.volumeRegistryService.invalidateCache(env.db);
+
+      env.db.prepare(
+        `INSERT INTO archive_catalog_creators(id,canonical_name,normalized_name,preference,effective_rating,seed_source,seed_source_creator_id)
+         VALUES(1,'Rebound Creator','reboundcreator','liked','R15','test','rebind-test')`
+      ).run();
+      const manifest = await inventoryAdmissionDirectory(liveWorkDir);
+      const plan = admissionPlanSchema.parse({
+        version: 1,
+        planId: 'plan-rebound-1',
+        confirmed: true,
+        creatorId: 1,
+        targetVolumeId: 2,
+        targetVolumeUuid: volUuid,
+        inputRoot: oldInput,
+        galleryRoot: oldGallery,
+        creatorDirectory: 'Rebound Creator',
+        items: [
+          {
+            key: 'item-1',
+            sourceRelativePath: 'Work Rebound',
+            targetPath: path.join(oldGallery, 'Rebound Creator', 'Work Rebound'),
+            displayTitle: 'Work Rebound',
+            manifest,
+            identity: { kind: 'new' },
+            reason: 'Synthetic rebound test'
+          }
+        ]
+      });
+      const payloadJson = JSON.stringify(plan);
+      const contentHash = createHash('sha256').update(payloadJson).digest('hex');
+      env.db.prepare(
+        `INSERT INTO archive_local_admission_plans(plan_id,payload_json,content_hash,target_volume_id,target_volume_uuid)
+         VALUES(?,?,?,?,?)`
+      ).run(plan.planId, payloadJson, contentHash, 2, volUuid);
+      env.db.prepare(
+        `INSERT INTO archive_local_admission_items(plan_id,item_key,state,manifest_json,last_error)
+         VALUES(?,?,'files_verified',?,?)`
+      ).run(plan.planId, 'item-1', JSON.stringify(manifest), 'MEDIA_CONTENT_REVIEW_REQUIRED');
+
+      const web = new LocalReviewWebService(env.db, { galleryRoot: env.dirs.GALLERY_ROOT });
+      const created = web.create({
+        target: { kind: 'admission', planId: plan.planId, itemKey: 'item-1' },
+        creatorId: 1,
+        requestKey: 'rebound-open'
+      });
+      await web.wait(created.sessionId);
+
+      const session = web.get(created.sessionId);
+      expect(session.status, session.error ?? '').toBe('ready');
+      const row = env.db
+        .prepare('SELECT baseline_json FROM local_review_web_sessions WHERE id = ?')
+        .get(created.sessionId) as { baseline_json: string };
+      const baseline = JSON.parse(row.baseline_json) as { root: string; quarantineRoot: string };
+      expect(path.resolve(baseline.root)).toBe(path.resolve(liveWorkDir));
+      expect(path.resolve(baseline.quarantineRoot)).toBe(path.resolve(path.join(newWaiting, '.local-review-attachments')));
+      expect(baseline.quarantineRoot).not.toContain('old-vol2-absent');
+    }, 30_000);
+
+    it('unblocks NESTED_DEPTH_EXCEEDED residual inner archives via both retain_attachment and quarantine choices', async () => {
+      const { RETAINED_ORIGINALS_DIRECTORY } = await import('../src/constants/retained-originals.js');
+
+      // Path A: retain_attachment
+      const retainFixture = await createStage3Fixture({ 'bonus-inner.zip': Buffer.from('PK-synthetic-nested-archive') });
+      expect(retainFixture.outcome.status).toBe('awaiting_review');
+      expect(retainFixture.outcome.errorCode).toBe('NESTED_DEPTH_EXCEEDED');
+
+      const openA = await requestTestApp(retainFixture.app, 'POST', '/review/sessions', {}, {
+        target: { kind: 'stage3', jobId: 1 },
+        creatorId: 1,
+        requestKey: 'open-nested-retain'
+      });
+      expect(openA.status).toBe(202);
+      const sessionA = openA.body.sessionId as string;
+      await retainFixture.web.wait(sessionA);
+      expect(retainFixture.web.get(sessionA).status).toBe('ready');
+      expect(retainFixture.web.files(sessionA, { issuesOnly: true }).items).toMatchObject([
+        {
+          relativePath: 'bonus-inner.zip',
+          kind: 'attachment',
+          issue: 'unsupported',
+          allowedActions: ['retain_attachment', 'quarantine'],
+          suggestedAction: null
+        }
+      ]);
+
+      const execA = await requestTestApp(retainFixture.app, 'POST', `/review/sessions/${sessionA}/execute`, {}, {
+        requestKey: 'exec-nested-retain',
+        confirmed: true,
+        note: 'Keep residual inner archive as attachment',
+        choices: [{ relativePath: 'bonus-inner.zip', action: 'retain_attachment', reason: 'attachment' }]
+      });
+      expect(execA.status).toBe(202);
+      await retainFixture.web.wait(sessionA);
+      expect(retainFixture.web.get(sessionA).status, retainFixture.web.get(sessionA).error ?? '').toBe('completed');
+      const retainedTarget = path.join(
+        retainFixture.ingest.getJob(1).targetPath!,
+        RETAINED_ORIGINALS_DIRECTORY,
+        'bonus-inner.zip'
+      );
+      expect(await fs.readFile(retainedTarget, 'utf8')).toBe('PK-synthetic-nested-archive');
+
+      // Path B: quarantine (matches untouched LocalReviewView.vue sending reason='damaged' for issue='unsupported')
+      const quarantineFixture = await createStage3Fixture({ 'extra-inner.7z': Buffer.from('7z-synthetic-nested') });
+      expect(quarantineFixture.outcome.errorCode).toBe('NESTED_DEPTH_EXCEEDED');
+
+      const openB = await requestTestApp(quarantineFixture.app, 'POST', '/review/sessions', {}, {
+        target: { kind: 'stage3', jobId: 1 },
+        creatorId: 1,
+        requestKey: 'open-nested-quarantine'
+      });
+      expect(openB.status).toBe(202);
+      const sessionB = openB.body.sessionId as string;
+      await quarantineFixture.web.wait(sessionB);
+
+      const execB = await requestTestApp(quarantineFixture.app, 'POST', `/review/sessions/${sessionB}/execute`, {}, {
+        requestKey: 'exec-nested-quarantine',
+        confirmed: true,
+        quarantineConfirmed: true,
+        note: 'Recoverably move residual archive out',
+        choices: [{ relativePath: 'extra-inner.7z', action: 'quarantine', reason: 'damaged' }]
+      });
+      expect(execB.status).toBe(202);
+      await quarantineFixture.web.wait(sessionB);
+      expect(quarantineFixture.web.get(sessionB).status, quarantineFixture.web.get(sessionB).error ?? '').toBe('completed');
+      const movedRow = quarantineFixture.db
+        .prepare('SELECT state, quarantine_path FROM local_review_web_file_actions WHERE relative_path = ?')
+        .get('extra-inner.7z') as { state: string; quarantine_path: string };
+      expect(movedRow.state).toBe('moved');
+      expect(await fs.readFile(movedRow.quarantine_path, 'utf8')).toBe('7z-synthetic-nested');
+    });
+  });
+
+  describe('P1-4: 7-Zip list enforces 64 MiB abort cap and fails closed on overflow/truncation', () => {
+    it('passes SEVEN_ZIP_LIST_MAX_STDOUT_BYTES + abort and fails closed with ARCHIVE_BOMB_DETECTED', async () => {
+      const [
+        { schemaSql },
+        { LocalIngestService },
+        { ProcessOutputLimitError, SEVEN_ZIP_LIST_MAX_STDOUT_BYTES }
+      ] = await Promise.all([
+        import('../src/db/schema.js'),
+        import('../src/services/local-ingest-service.js'),
+        import('../src/utils/run-process.js')
+      ]);
+
+      async function runListScenario(mode: 'abort-error' | 'truncated-flag') {
+        const caseDir = path.join(root, `p1-4-${mode}`);
+        const gallery = path.join(caseDir, 'gallery');
+        const inbox = path.join(caseDir, 'inbox');
+        const processing = path.join(caseDir, 'processing');
+        await Promise.all([
+          fs.mkdir(gallery, { recursive: true }),
+          fs.mkdir(path.join(inbox, 'Zip Creator'), { recursive: true }),
+          fs.mkdir(processing, { recursive: true })
+        ]);
+        await fs.writeFile(path.join(inbox, 'Zip Creator', '001.7z'), Buffer.from('synthetic-archive'));
+
+        const db = new DatabaseSync(path.join(caseDir, 'db.sqlite'));
+        closers.push(() => db.close());
+        db.exec(schemaSql);
+        db.exec(`
+          INSERT INTO archive_catalog_creators(id,canonical_name,normalized_name,preference,effective_rating,seed_source,seed_source_creator_id)
+          VALUES(1,'Zip Creator','zipcreator','liked','R15','test','p1-4');
+          INSERT INTO archive_catalog_collections(id,creator_id,source,source_collection_id,title,observed_at,is_active)
+          VALUES(1,1,'costuan','post-1','Zip Creator','2026-01-01',1);
+          INSERT INTO archive_catalog_works(id,creator_id,display_title) VALUES(1,1,'Work 1');
+          INSERT INTO archive_catalog_source_works(id,work_id,collection_id,source,source_work_id,source_order,source_order_label,source_title,raw_title,media_summary,is_active,first_seen_at,last_seen_at)
+          VALUES(1,1,1,'costuan','NO.001',1,'NO.001','Work 1','NO.001 Work 1','1P',1,'2026-01-01','2026-01-01');
+          INSERT INTO archive_catalog_download_tasks(id,source_work_id,provider,target_root,target_relative_directory,target_filename,status)
+          VALUES(1,1,'baidu','inbox','Zip Creator','001.7z','staged');
+        `);
+
+        const settings = {
+          get: () => ({
+            libraryRoot: gallery,
+            inboxRoot: inbox,
+            processingRoot: processing,
+            sevenZipPath: 'synthetic-7z',
+            fileStableSeconds: 1,
+            recycleAfterIngest: false,
+            maxExtractionDepth: 2 as const,
+            allowlist: ['Zip Creator'],
+            archivePasswordConfigured: true
+          }),
+          getArchivePassword: () => 'synthetic-pass'
+        } as unknown as import('../src/services/local-ingest-settings-service.js').LocalIngestSettingsService;
+
+        let capturedRunOptions: unknown;
+        let clock = Date.now();
+        const ingest = new LocalIngestService(db, settings, undefined, async () => undefined, {
+          now: () => new Date(clock),
+          expectedGalleryRoot: gallery,
+          runCommand: async (_exe, args, _timeoutMs, runOptions) => {
+            if (args[0] === 'l') {
+              capturedRunOptions = runOptions;
+              if (mode === 'abort-error') {
+                throw new ProcessOutputLimitError('stdout', SEVEN_ZIP_LIST_MAX_STDOUT_BYTES);
+              }
+              return {
+                code: 0,
+                stdout: buildSltListing({ '001.7zz': Buffer.from('truncated') }),
+                stderr: '',
+                stdoutTruncated: true
+              };
+            }
+            return { code: 0, stdout: '', stderr: '' };
+          }
+        });
+
+        await ingest.scanInbox();
+        clock += 1100;
+        await ingest.scanInbox();
+        const job = await ingest.runJob(1);
+        return { capturedRunOptions, job };
+      }
+
+      const abortResult = await runListScenario('abort-error');
+      expect(abortResult.capturedRunOptions).toEqual({
+        maxStdoutBytes: SEVEN_ZIP_LIST_MAX_STDOUT_BYTES,
+        overflowBehavior: 'abort'
+      });
+      expect(abortResult.job.status).toBe('awaiting_review');
+      expect(abortResult.job.errorCode).toBe('ARCHIVE_BOMB_DETECTED');
+
+      const truncatedResult = await runListScenario('truncated-flag');
+      expect(truncatedResult.capturedRunOptions).toEqual({
+        maxStdoutBytes: SEVEN_ZIP_LIST_MAX_STDOUT_BYTES,
+        overflowBehavior: 'abort'
+      });
+      expect(truncatedResult.job.status).toBe('awaiting_review');
+      expect(truncatedResult.job.errorCode).toBe('ARCHIVE_BOMB_DETECTED');
+    });
+  });
+
+  describe('P0-3 & P1-5: Per-volume capacity probe (short-TTL async, skips offline/disabled) & split staging readiness', () => {
+    it('returns freeBytes/totalBytes for online volumes, skips statfs for offline/disabled volumes, and splits localAdmissionReady vs stage3ArchiveReady', async () => {
+      const env = await initIsolatedEnv();
+
+      // Add Vol 2 online with ONLY waitingRootPath (no processingRootPath yet).
+      const createdVol2 = await env.volumeManagementService.createVolume(
+        {
+          displayName: 'Vol 2 Partial Staging',
+          slug: 'vol-2-partial',
+          rootPath: env.dirs.VOL2_ROOT,
+          waitingRootPath: env.dirs.WAITING_VOL2,
+          processingRootPath: null,
+          writeIdentityFile: true
+        },
+        env.db
+      );
+      expect(createdVol2.volume.localAdmissionReady).toBe(true);
+      expect(createdVol2.volume.stage3ArchiveReady).toBe(false);
+      expect(createdVol2.volume.stagingConfigured).toBe(false);
+      expect(createdVol2.volume.canDirectWebIngest).toBe(true);
+      expect(typeof createdVol2.volume.freeBytes).toBe('number');
+      expect(typeof createdVol2.volume.totalBytes).toBe('number');
+      expect((createdVol2.volume.totalBytes ?? 0) > 0).toBe(true);
+
+      // Register Vol 3 pointing to a missing offline root and Vol 4 disabled.
+      const disabledRoot = path.join(root, 'vol-4-disabled');
+      await fs.mkdir(disabledRoot, { recursive: true });
+      const createdVol4 = await env.volumeManagementService.createVolume(
+        {
+          displayName: 'Vol 4 Disabled',
+          slug: 'vol-4-disabled',
+          rootPath: disabledRoot,
+          writeIdentityFile: true
+        },
+        env.db
+      );
+      await env.volumeManagementService.updateVolume(createdVol4.volume.id, { isEnabled: false }, env.db);
+
+      env.db.prepare(
+        `INSERT INTO storage_volumes(volume_uuid,slug,display_name,driver_kind,root_path,canonical_root_key,is_primary,is_enabled,is_writable,is_default_ingest_target,access_mode,sort_order)
+         VALUES('vol3-offline-uuid','vol-3-offline','Vol 3 Offline','local',?,?,0,1,1,0,'read_write',3)`
+      ).run(env.dirs.VOL3_ROOT, env.dirs.VOL3_ROOT.toLowerCase());
+      env.volumeRegistryService.invalidateCache(env.db);
+      env.volumeManagementService.invalidateCapacityCache();
+
+      const statfsSpy = vi.spyOn(fs, 'statfs');
+      const res = await requestTestApp(env.app, 'GET', '/api/admin/storage/volumes', adminHeaders);
+      expect(res.status).toBe(200);
+      const volumes = res.body.volumes as Array<{
+        id: number;
+        slug: string;
+        freeBytes: number | null;
+        totalBytes: number | null;
+        localAdmissionReady: boolean;
+        stage3ArchiveReady: boolean;
+        stagingConfigured: boolean;
+        canDirectWebIngest: boolean;
+      }>;
+
+      const vol1 = volumes.find((v) => v.id === 1)!;
+      const vol2 = volumes.find((v) => v.slug === 'vol-2-partial')!;
+      const vol3 = volumes.find((v) => v.slug === 'vol-3-offline')!;
+      const vol4 = volumes.find((v) => v.slug === 'vol-4-disabled')!;
+
+      expect(vol1).toMatchObject({
+        localAdmissionReady: true,
+        stage3ArchiveReady: true,
+        stagingConfigured: true,
+        canDirectWebIngest: true
+      });
+      expect(vol1.freeBytes).not.toBeNull();
+      expect(vol1.totalBytes).not.toBeNull();
+
+      expect(vol2).toMatchObject({
+        localAdmissionReady: true,
+        stage3ArchiveReady: false,
+        stagingConfigured: false,
+        canDirectWebIngest: true
+      });
+      expect(vol2.freeBytes).not.toBeNull();
+      expect(vol2.totalBytes).not.toBeNull();
+
+      expect(vol3).toMatchObject({
+        freeBytes: null,
+        totalBytes: null,
+        localAdmissionReady: false,
+        stage3ArchiveReady: false,
+        canDirectWebIngest: false
+      });
+      expect(vol4).toMatchObject({
+        freeBytes: null,
+        totalBytes: null,
+        localAdmissionReady: false,
+        stage3ArchiveReady: false,
+        canDirectWebIngest: false
+      });
+
+      // Verify offline and disabled volumes were NEVER probed via fs.promises.statfs.
+      const probedPaths = statfsSpy.mock.calls.map(([target]) => path.resolve(String(target)));
+      expect(probedPaths).not.toContain(path.resolve(env.dirs.VOL3_ROOT));
+      expect(probedPaths).not.toContain(path.resolve(disabledRoot));
+      expect(probedPaths.length).toBe(2);
+
+      // Second read within 15s TTL reuses short-TTL capacity cache with 0 additional statfs calls.
+      statfsSpy.mockClear();
+      const cachedRes = await requestTestApp(env.app, 'GET', '/api/admin/storage/volumes', adminHeaders);
+      expect(cachedRes.status).toBe(200);
+      expect(statfsSpy).not.toHaveBeenCalled();
+
+      // Configuring processingRootPath on Vol 2 completes full staging readiness.
+      const updatedVol2 = await env.volumeManagementService.updateVolume(
+        vol2.id,
+        { processingRootPath: env.dirs.PROCESSING_VOL2 },
+        env.db
+      );
+      expect(updatedVol2).toMatchObject({
+        localAdmissionReady: true,
+        stage3ArchiveReady: true,
+        stagingConfigured: true,
+        canDirectWebIngest: true
+      });
+    }, 30_000);
+  });
+});

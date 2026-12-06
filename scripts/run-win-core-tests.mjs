@@ -167,6 +167,7 @@ const OPTIONAL_WAVE1_SUITES = [
   'test/storage-volumes-pr6c.test.ts',
   'test/storage-volumes-pr6c-review.test.ts',
   'test/wave6-p0-p1-hardening.test.ts',
+  'test/ingest-and-volume-confirmed-bugs.test.ts',
 ];
 
 const VIDEO_TEST_CASES = [
