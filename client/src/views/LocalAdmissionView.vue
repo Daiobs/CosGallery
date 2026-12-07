@@ -26,7 +26,32 @@
       <div class="actions"><button :disabled="busy" @click="browse()">返回等待区</button><strong>{{ parent || '选择本批博主文件夹' }}</strong><button :disabled="busy" @click="browse(parent || undefined)">刷新当前目录</button></div>
       <p v-if="directoryLoading" role="status">正在列出当前层级…</p>
       <template v-if="directories && !parent"><div class="directory-list"><button v-for="dir in directories.items" :key="dir.name" :disabled="busy || !dir.selectable" @click="browse(dir.name)"><strong>{{ dir.name }}</strong><small>{{ dir.matchesSelectedCreator ? '名称 / 已登记别名匹配当前博主' : dir.matchedCreatorIds.length ? '匹配其他规范身份，请核对；不会新建博主' : '名称未自动对应；将以本页规范博主预览' }}</small><small v-if="dir.reason">{{ dir.reason }}</small></button></div></template>
-      <template v-else-if="directories&&directories.items.length"><div class="actions"><button :disabled="busy" @click="selectAll">全选当前可接纳目录</button><button :disabled="busy" @click="selectedNames = []">取消选择</button><span>已选 {{ selectedNames.length }} / {{ directories.items.length }} 个目录</span></div><div class="directory-list"><label v-for="dir in directories.items" :key="dir.name" class="directory-row"><input v-model="selectedNames" type="checkbox" :value="dir.name" :disabled="busy || !dir.selectable" /><span>{{ dir.name }}<small v-if="dir.reason">{{ dir.reason }}</small></span></label></div></template>
+      <template v-else-if="directories&&directories.items.length">
+        <div v-if="directories.galleryCounts" class="folder-gallery-summary" data-test="single-gallery-counts">
+          <span>共 {{ directories.galleryCounts.total }} 个目录</span>
+          <span class="pill-new" :class="{empty:directories.galleryCounts.newCount===0}">未见 {{ directories.galleryCounts.newCount }}</span>
+          <span v-if="directories.galleryCounts.inGalleryCount>0" class="pill-existing">图库已有 {{ directories.galleryCounts.inGalleryCount }}</span>
+          <span v-if="directories.galleryCounts.titleExactCount>0" class="pill-title">标题精确命中 {{ directories.galleryCounts.titleExactCount }}</span>
+          <span v-if="directories.galleryCounts.titleSimilarCount>0" class="pill-similar">标题相近 {{ directories.galleryCounts.titleSimilarCount }}</span>
+        </div>
+        <div class="actions">
+          <button :disabled="busy" @click="selectAll">全选当前可接纳目录</button>
+          <button v-if="hasSingleInGallery" type="button" data-test="single-select-not-in-gallery" :disabled="busy" @click="selectNotInGallery">仅选不在图库目录</button>
+          <button v-if="hasSingleGalleryMatches" type="button" data-test="single-select-strict-new" :disabled="busy" @click="selectStrictNew">仅选纯未见目录</button>
+          <button :disabled="busy" @click="selectedNames = []">取消选择</button>
+          <span>已选 {{ selectedNames.length }} / {{ directories.items.length }} 个目录</span>
+        </div>
+        <div v-if="hasSingleGalleryStatus||directories.items.length>8" class="actions dir-filter-bar">
+          <div v-if="hasSingleGalleryStatus" class="dir-status-pills" role="group" aria-label="按图库状态筛选作品目录">
+            <button type="button" :aria-pressed="dirStatusFilter==='all'" @click="dirStatusFilter='all'">全部 ({{ directories.items.length }})</button>
+            <button type="button" data-test="single-dir-filter-new" :aria-pressed="dirStatusFilter==='new'" @click="dirStatusFilter='new'">未见 ({{ countSingleDirStatus('new') }})</button>
+            <button type="button" data-test="single-dir-filter-in_gallery_disk" :aria-pressed="dirStatusFilter==='in_gallery_disk'" @click="dirStatusFilter='in_gallery_disk'">图库已有 ({{ countSingleDirStatus('in_gallery_disk') }})</button>
+            <button type="button" data-test="single-dir-filter-title_match" :aria-pressed="dirStatusFilter==='title_match'" @click="dirStatusFilter='title_match'">标题命中/相近 ({{ countSingleDirStatus('title_match') }})</button>
+          </div>
+          <input v-model="dirSearch" type="search" class="dir-search" aria-label="筛选作品目录" placeholder="筛选目录名" />
+        </div>
+        <div class="directory-list"><label v-for="dir in filteredDirectories" :key="dir.name" class="directory-row"><input v-model="selectedNames" type="checkbox" :value="dir.name" :disabled="busy || !dir.selectable" /><span>{{ dir.name }}<span v-if="dir.galleryStatus" class="dir-status" :class="`dir-status-${dir.galleryStatus}`" :data-test="`dir-status-${dir.galleryStatus}`" :title="dir.galleryHint">{{ admissionDirectoryStatusLabels[dir.galleryStatus] }}</span><small v-if="dir.reason">{{ dir.reason }}</small><small v-else-if="dir.galleryHint" class="dir-hint">{{ dir.galleryHint }}</small></span></label></div>
+      </template>
       <AdmissionErrorNotice v-if="directoryError" :error="directoryError" message="目录读取失败，当前未能确认目录范围，请重新读取。" /><p v-else-if="!directoryLoading&&directories&&!directories.items.length" class="empty-state">当前层级没有目录。请先在已配置等待区准备已解压的博主与作品目录，再刷新当前目录；只读取这一层，不递归扫描旧图库。</p>
       <details><summary>补充来源（可选）<span v-if="sourceEvidenceId"> · 已带入来源资料</span></summary><label>本批来源资料（可选）<select v-model="sourceEvidenceId" :disabled="busy"><option :value="null">无来源资料，本地先接纳</option><option v-for="source in sources" :key="source.id" :value="source.id">{{ source.pageTitle || source.platform }} · {{ time(source.observedAt) }}</option></select></label><div v-if="sourceHasMore" class="actions"><button :disabled="busy" @click="loadSources(sourcePage + 1)">更多本博主资料</button></div><p class="hint">批次来源只说明文件出处，不代表精确作品对应或下载需求已满足。</p></details>
       <p class="hint">复制 / 解压完成后再检查。下一步盘点所选文件并保存预览草稿，最终确认前不执行入库。</p>
@@ -37,10 +62,20 @@
       <section v-if="batch.state === 'draft'" class="panel" aria-label="预览与确认">
         <h2>先处理需要判断的图集，再查看入库确认</h2><p class="selection-summary">{{ selectedCount }} 个选择入库 · {{ deferredCount }} 个本次暂缓 · {{ skippedCount }} 个本次跳过</p><details class="hint"><summary>如何核对作品边界和对应关系</summary><p>候选不是已批准关系。单博主旧入口默认暂缓，可集中选择未发现候选的作品。复杂目录只按选中目录作为一套，不自动拆合；已有人工选择不会被自动更改。</p></details>
         <p v-if="items.some(item => item.suggestedAction)" class="hint">已保留未变化项目的上次选择，仍需本次确认。发生变化或无法复用的项目暂缓，不会自动执行。</p>
-        <div class="actions"><button :disabled="draftLocked" @click="confirmNewGroup">选择未发现候选的作品</button><label>分组<select v-model="group"><option value="all">全部目录</option><option v-for="(label, key) in groups" :key="key" :value="key">{{ key }} · {{ label }}</option></select></label></div>
+        <div class="actions"><button :disabled="draftLocked" @click="confirmNewGroup">选择未发现候选的作品</button><label>分组<select v-model="group"><option value="all">全部目录</option><option v-for="(label, key) in groups" :key="key" :value="key">{{ key }} · {{ label }}</option></select></label><label>核对原因<select v-model="issueFilter" data-test="single-issue-filter"><option v-for="(label, key) in admissionReviewIssueFilterLabels" :key="key" :value="key">{{ label }}</option></select></label><label>排序<select v-model="sortMode" data-test="single-sort-mode"><option v-for="(label, key) in admissionReviewSortLabels" :key="key" :value="key">{{ label }}</option></select></label></div>
+        <div v-if="!draftLocked&&showBatchTriageBar" class="batch-triage-bar" data-test="single-batch-triage-bar" aria-label="人工批量草稿处置">
+          <div class="actions">
+            <button v-if="skipConflictCount>0" type="button" data-test="single-batch-skip-conflicts" @click="runBatchSkipConflicts">跳过目标路径冲突 ({{ skipConflictCount }})</button>
+            <button v-if="skipExactCount>0" type="button" data-test="single-batch-skip-exact" @click="runBatchSkipExact">跳过精确命中候选 ({{ skipExactCount }})</button>
+            <button v-if="resolveDuplicateClusterCount>0" type="button" data-test="single-batch-resolve-duplicates" @click="runBatchResolveDuplicates">同数重复保留首项 ({{ resolveDuplicateClusterCount }} 组)</button>
+            <button v-if="acceptCleanStructureCount>0" type="button" data-test="single-batch-accept-structure" @click="runBatchAcceptStructure">整套接纳纯结构提示 ({{ acceptCleanStructureCount }})</button>
+            <button v-if="undoStack.length>0" type="button" class="undo-btn" data-test="single-undo-batch-op" @click="undoLastBatchOp">撤销：{{ undoStack[undoStack.length-1]?.label }}</button>
+          </div>
+          <small class="hint">批量操作仅更新未提交草稿，不删除文件、不覆盖冲突、不自动合并作品；确认入库前可随时撤销或逐项修改。</small>
+        </div>
         <AdmissionAdsPicker :entries="entries" :locked="draftLocked" :recycle-ads="recycleAds" @change="adsChecked=false" />
         <p v-if="itemsLoading">正在读取预览摘要…</p>
-        <details v-for="item in visibleItems" :key="item.key" class="review-row" :open="needsAttention(item)"><summary><strong>{{ item.sourceRelativePath }}</strong><span>{{ groups[item.group] }} · {{ actionLabels[actionFor(item).action] }}</span></summary><AdmissionItemEditor v-model="actions[item.key]" :item="item" :creator-id="creatorId" :peers="entries" :locked="draftLocked" :accept-existing-version="acceptExistingVersion" :recycle-ads="recycleAds" :selected-work="selectedWorks[item.key]" @select-work="selectedWorks[item.key]=$event" @change="adsChecked=false" /></details>
+        <details v-for="item in visibleItems" :key="item.key" class="review-row" :class="{'focused-peer':focusedItemKey===item.key}" :open="needsAttention(item)||focusedItemKey===item.key"><summary><strong>{{ item.sourceRelativePath }}</strong><span>{{ groups[item.group] }} · {{ actionLabels[actionFor(item).action] }}</span></summary><AdmissionItemEditor v-model="actions[item.key]" :item="item" :creator-id="creatorId" :peers="entries" :locked="draftLocked" :accept-existing-version="acceptExistingVersion" :recycle-ads="recycleAds" :selected-work="selectedWorks[item.key]" @select-work="selectedWorks[item.key]=$event" @change="adsChecked=false" @keep-skip-peers="handleKeepSkipPeers(item)" @focus-peer="handleFocusPeer($event)" /></details>
         <div class="actions"><button :disabled="page <= 1" @click="page--">上一页目录</button><span>共 {{ filteredItems.length }} 目录 · 第 {{ page }} / {{ Math.max(1, Math.ceil(filteredItems.length / pageSize)) }} 页</span><button :disabled="page * pageSize >= filteredItems.length" @click="page++">下一页目录</button></div>
         <AdmissionAcquisitionPolicy :retry="!!pending" />
 
@@ -68,6 +103,28 @@ import AdmissionErrorNotice from '../components/AdmissionErrorNotice.vue';
 import { admissionExecutionSummary, admissionItemPhase, admissionQueueNotice } from '../utils/admission-execution-display';
 
 import { admissionAction, admissionPayload, isAdmissionCompletedLater, isAdmissionSafeCandidate, validateAdmissionSelection } from '../utils/admission-ui';
+import {
+  admissionDirectoryStatusLabels,
+  admissionReviewIssueFilterLabels,
+  admissionReviewSortLabels,
+  applyBatchUndo,
+  batchAcceptCleanStructuralItems,
+  batchResolveCleanDuplicateClusters,
+  batchSkipExactExistingMatches,
+  batchSkipTargetConflicts,
+  countAcceptCleanStructuralEligible,
+  countCleanDuplicateClustersEligible,
+  countSkipExactExistingMatchesEligible,
+  countSkipTargetConflictsEligible,
+  keepItemAndSkipPeers,
+  matchesIssueFilter,
+  sortTriageItems,
+  triagePriority,
+  type AdmissionReviewIssueFilter,
+  type AdmissionReviewSortMode,
+  type BatchDraftSnapshot,
+  type TriageRowRef
+} from '../utils/admission-triage';
 import * as api from '../api/local-admission';
 import { updateStorageVolume } from '../api/storage-volumes';
 import { fetchSourceEvidence } from '../api/source-evidence';
@@ -132,7 +189,29 @@ const tooManyDirectoriesReason = computed(() =>
 );
 const sources = ref<SourceEvidenceObservation[]>([]), sourceEvidenceId = ref<number | null>(null), sourcePage = ref(1), sourceHasMore = ref(false);
 const batch = ref<AdmissionBatch | null>(null), items = ref<AdmissionItem[]>([]), recent = ref<AdmissionBatch[]>([]), actions = reactive<Record<string, AdmissionAction>>({}), selectedWorks = reactive<Record<string, AdmissionWork>>({});
-const busy = ref(false), directoryLoading = ref(false), itemsLoading = ref(false), error = ref(''), notice = ref(''), group = ref('all'), page = ref(1), pickerKey = ref<string | null>(null), acceptExistingVersion = computed(() => pending.value?.acceptExistingVersion ?? true), showConfirmation = ref(false), confirmChecked = ref(false), adsChecked = ref(false), showResume = ref(false);
+const busy = ref(false), directoryLoading = ref(false), itemsLoading = ref(false), error = ref(''), notice = ref(''), group = ref('all'), issueFilter = ref<AdmissionReviewIssueFilter>('all'), sortMode = ref<AdmissionReviewSortMode>('triage'), focusedItemKey = ref(''), dirSearch = ref(''), dirStatusFilter = ref<'all'|'new'|'in_gallery_disk'|'title_match'>('all'), page = ref(1), pickerKey = ref<string | null>(null), acceptExistingVersion = computed(() => pending.value?.acceptExistingVersion ?? true), showConfirmation = ref(false), confirmChecked = ref(false), adsChecked = ref(false), showResume = ref(false);
+const undoStack = ref<Array<{ label: string; snapshots: BatchDraftSnapshot[] }>>([]);
+const hasSingleGalleryStatus = computed(() => directories.value?.items.some(dir => !!dir.galleryStatus) ?? false);
+const hasSingleInGallery = computed(() => directories.value?.items.some(dir => dir.galleryStatus === 'in_gallery_disk') ?? false);
+const hasSingleGalleryMatches = computed(() => directories.value?.items.some(dir => dir.galleryStatus === 'in_gallery_disk' || dir.galleryStatus === 'title_exact') ?? false);
+function countSingleDirStatus(key: 'all'|'new'|'in_gallery_disk'|'title_match') {
+  const list = directories.value?.items ?? [];
+  if (key === 'all') return list.length;
+  if (key === 'new') return list.filter(d => d.galleryStatus === 'new' || !d.galleryStatus).length;
+  if (key === 'in_gallery_disk') return list.filter(d => d.galleryStatus === 'in_gallery_disk').length;
+  return list.filter(d => d.galleryStatus === 'title_exact' || d.galleryStatus === 'title_similar').length;
+}
+const filteredDirectories = computed(() => {
+  const list = directories.value?.items ?? [];
+  const q = dirSearch.value.trim().toLocaleLowerCase();
+  return list.filter(dir => {
+    if (dirStatusFilter.value === 'new' && dir.galleryStatus && dir.galleryStatus !== 'new') return false;
+    if (dirStatusFilter.value === 'in_gallery_disk' && dir.galleryStatus !== 'in_gallery_disk') return false;
+    if (dirStatusFilter.value === 'title_match' && dir.galleryStatus !== 'title_exact' && dir.galleryStatus !== 'title_similar') return false;
+    if (q && !dir.name.toLocaleLowerCase().includes(q)) return false;
+    return true;
+  });
+});
 const repreviewKeys = ref<string[]>([]), showCompletedResults=ref(false), recentLoading=ref(false),recentRead=ref(false),recentError=ref(''),directoryError=ref('');
 let recentRequest=0;
 const attentionBatches=computed(()=>recent.value.filter(entry=>['queued','running','interrupted'].includes(entry.state)).slice(0,3));
@@ -152,26 +231,112 @@ const time = (value: string) => new Date(value).toLocaleString('zh-CN', { hour12
 const active = computed(() => batch.value ? ['queued','running'].includes(batch.value.state) : false);
 const queueNotice = computed(() => batch.value?.state!=='draft'&&batch.value ? admissionQueueNotice(active.value, items.value, [{...batch.value,items:items.value}]) : '');
 const draftLocked = computed(() => busy.value || itemsLoading.value || !!pending.value || batch.value?.state !== 'draft');
-const filteredItems = computed(() => items.value.filter(item => group.value === 'all' || item.group === group.value).sort((a,b)=>Number(needsAttention(b))-Number(needsAttention(a))));
+const filteredItems = computed(() => {
+  const matched = items.value.filter(item => (group.value === 'all' || item.group === group.value) && matchesIssueFilter(item, issueFilter.value));
+  if (sortMode.value !== 'triage') {
+    return sortTriageItems(matched, item => item, sortMode.value);
+  }
+  const indexed = matched.map((item, idx) => ({ item, idx }));
+  indexed.sort((a, b) => {
+    const attnDiff = Number(needsAttention(b.item)) - Number(needsAttention(a.item));
+    if (attnDiff !== 0) return attnDiff;
+    const prioDiff = triagePriority(a.item) - triagePriority(b.item);
+    if (prioDiff !== 0) return prioDiff;
+    return a.idx - b.idx;
+  });
+  return indexed.map(x => x.item);
+});
 const visibleItems = computed(() => filteredItems.value.slice((page.value-1)*pageSize,page.value*pageSize));
+function toSingleRowRef(item: AdmissionItem): TriageRowRef {
+  return {
+    batchId: batch.value?.id ?? 'single',
+    item,
+    getAction: () => actionFor(item),
+    setAction: next => { actions[item.key] = next; },
+    getWork: () => selectedWorks[item.key],
+    setWork: next => { if (next) selectedWorks[item.key] = next; else delete selectedWorks[item.key]; }
+  };
+}
+const singleTriageRows = computed<TriageRowRef[]>(() => items.value.map(toSingleRowRef));
+const skipConflictCount = computed(() => countSkipTargetConflictsEligible(singleTriageRows.value));
+const skipExactCount = computed(() => countSkipExactExistingMatchesEligible(singleTriageRows.value));
+const resolveDuplicateClusterCount = computed(() => countCleanDuplicateClustersEligible(singleTriageRows.value));
+const acceptCleanStructureCount = computed(() => countAcceptCleanStructuralEligible(singleTriageRows.value));
+const showBatchTriageBar = computed(() => skipConflictCount.value > 0 || skipExactCount.value > 0 || resolveDuplicateClusterCount.value > 0 || acceptCleanStructureCount.value > 0 || undoStack.value.length > 0);
+function pushUndo(label: string, snapshots: BatchDraftSnapshot[]) {
+  if (!snapshots.length) return;
+  undoStack.value = [...undoStack.value.slice(-9), { label, snapshots }];
+}
+function runBatchSkipConflicts() {
+  if (draftLocked.value) return;
+  const result = batchSkipTargetConflicts(singleTriageRows.value);
+  pushUndo(`跳过冲突 ${result.changed} 项`, result.snapshots);
+  if (result.changed) { confirmChecked.value = false; adsChecked.value = false; }
+  notice.value = result.message;
+}
+function runBatchSkipExact() {
+  if (draftLocked.value) return;
+  const result = batchSkipExactExistingMatches(singleTriageRows.value);
+  pushUndo(`跳过精确命中 ${result.changed} 项`, result.snapshots);
+  if (result.changed) { confirmChecked.value = false; adsChecked.value = false; }
+  notice.value = result.message;
+}
+function runBatchResolveDuplicates() {
+  if (draftLocked.value) return;
+  const result = batchResolveCleanDuplicateClusters(singleTriageRows.value);
+  pushUndo(`处理同数重复 ${result.changed} 项`, result.snapshots);
+  if (result.changed) { confirmChecked.value = false; adsChecked.value = false; }
+  notice.value = result.message;
+}
+function runBatchAcceptStructure() {
+  if (draftLocked.value) return;
+  const result = batchAcceptCleanStructuralItems(singleTriageRows.value);
+  pushUndo(`接纳纯结构 ${result.changed} 项`, result.snapshots);
+  if (result.changed) { confirmChecked.value = false; adsChecked.value = false; }
+  notice.value = result.message;
+}
+function handleKeepSkipPeers(item: AdmissionItem) {
+  if (draftLocked.value) return;
+  const result = keepItemAndSkipPeers(toSingleRowRef(item), singleTriageRows.value);
+  pushUndo(`保留单套并跳过同组 ${result.changed} 项`, result.snapshots);
+  if (result.changed) { confirmChecked.value = false; adsChecked.value = false; }
+  notice.value = result.message;
+}
+let suppressNextPageReset = false;
+function handleFocusPeer(peerKey: string) {
+  let idx = filteredItems.value.findIndex(item => item.key === peerKey);
+  if (idx < 0) {
+    if (group.value !== 'all' || issueFilter.value !== 'all') suppressNextPageReset = true;
+    group.value = 'all';
+    issueFilter.value = 'all';
+    idx = filteredItems.value.findIndex(item => item.key === peerKey);
+  }
+  if (idx >= 0) {
+    page.value = Math.floor(idx / pageSize) + 1;
+    focusedItemKey.value = peerKey;
+  }
+}
+function undoLastBatchOp() {
+  if (draftLocked.value || !undoStack.value.length) return;
+  const last = undoStack.value[undoStack.value.length - 1]!;
+  undoStack.value = undoStack.value.slice(0, -1);
+  const restored = applyBatchUndo(last.snapshots, singleTriageRows.value);
+  if (restored) { confirmChecked.value = false; adsChecked.value = false; }
+  notice.value = `已撤销“${last.label}”，恢复 ${restored} 项草稿选择。`;
+}
 function actionFor(item: AdmissionItem): AdmissionAction { return actions[item.key] ?? { key:item.key,action:'defer',approvedAds:[],acceptSourceIds:[] }; }
 const isSelected = (item: AdmissionItem) => !isAdmissionCompletedLater(item)&&['new','existing','same-as'].includes(actionFor(item).action);
 const hasLaterCompletion = computed(()=>!!batch.value?.currentTotals?.completedLater||items.value.some(isAdmissionCompletedLater));
 const actionableItems = computed(()=>items.value.filter(item=>!isAdmissionCompletedLater(item)));
 const selectedCount = computed(() => items.value.filter(isSelected).length), skippedCount = computed(() => actionableItems.value.filter(item => actionFor(item).action==='skip').length), deferredCount = computed(() => actionableItems.value.filter(item => actionFor(item).action==='defer').length);
 const adsCount = computed(() => items.value.reduce((sum,item) => sum+(isSelected(item) ? actionFor(item).approvedAds?.length ?? 0 : 0),0));
-function initialAds(item: AdmissionItem): string[] {
-  // Re-reading a draft, a historical suggestion or a retry never grants new approval.
-  // Apply the shared web defaults only to a new admission selection; retain cancellations thereafter.
-  return admissionAction(item,'new',actionFor(item)).approvedAds ?? [];
-}
 const entries = computed(()=>items.value.map(item=>({item,action:actionFor(item)})));
 const selectionError = computed(()=>hasLaterCompletion.value?'本历史范围已有后续完成项目，不能执行原确认计划；请查看后续结果，其余范围重新核对。':validateAdmissionSelection(entries.value));
 const recycleAds = computed(() => pending.value ? pending.value.advertisementDisposition === 'recycle_bin' : true);
 const storageKey = (id: string) => `cosgallery:admission:pending:${id}`;
 function rememberPending(value: AdmissionExecuteInput | null) { pending.value=value; if(!batch.value) return; try { if(value) localStorage.setItem(storageKey(batch.value.id),JSON.stringify(value)); else localStorage.removeItem(storageKey(batch.value.id)); } catch { notice.value='浏览器不能保存重试凭据，请保留本页直到确认服务端已接收；服务端批次和检查点仍会持久保留。'; } }
 function restorePending() { pending.value=null; if(!batch.value) return; try { const raw=localStorage.getItem(storageKey(batch.value.id)); if(!raw) return; const parsed: unknown=JSON.parse(raw); if(!parsed||typeof parsed!=='object'||!('requestKey' in parsed)||typeof parsed.requestKey!=='string'||!('confirmed' in parsed)||parsed.confirmed!==true||!('actions' in parsed)||!Array.isArray(parsed.actions)||!('acceptExistingVersion' in parsed)||typeof parsed.acceptExistingVersion!=='boolean') return; const safeActions: AdmissionAction[]=[]; for(const value of parsed.actions) { if(!value||typeof value!=='object'||typeof value.key!=='string'||!['new','existing','same-as','skip','defer'].includes(value.action)) return; safeActions.push(value as AdmissionAction); } pending.value={requestKey:parsed.requestKey,confirmed:true,actions:safeActions,acceptExistingVersion:parsed.acceptExistingVersion,...('adsConfirmed' in parsed&&parsed.adsConfirmed===true?{adsConfirmed:true}:{}),...('advertisementDisposition' in parsed&&parsed.advertisementDisposition==='recycle_bin'?{advertisementDisposition:'recycle_bin'}:{})}; for(const action of safeActions) actions[action.key]=action; } catch { /* A malformed local retry copy cannot authorize execution. */ } }
-function confirmNewGroup() { if(draftLocked.value)return; for(const item of items.value.filter(item=>isAdmissionSafeCandidate(item)&&actions[item.key]?.action==='defer')) actions[item.key]={key:item.key,action:'new',displayTitle:item.displayTitle,approvedAds:initialAds(item),acceptSourceIds:[],reason:'用户在确认页选择新独立作品'}; adsChecked.value=false; }
+function confirmNewGroup() { if(draftLocked.value)return; for(const item of items.value.filter(item=>isAdmissionSafeCandidate(item)&&actions[item.key]?.action==='defer')) actions[item.key]={...admissionAction(item,'new',actions[item.key]),reason:'用户在确认页选择新独立作品'}; adsChecked.value=false; }
 function stopPoll() { if(timer)clearTimeout(timer); timer=undefined; }
 function schedulePoll() { stopPoll(); if(!active.value||disposed||!pageActive||!routeCurrent.value||pollFailures.value>=3)return; timer=setTimeout(()=>void refreshBatch(true),2500); }
 async function loadItems(id: string, current = generation) {
@@ -204,9 +369,11 @@ async function loadItems(id: string, current = generation) {
   } finally {if(current===generation)itemsLoading.value=false;}
 }
 async function loadRecent() { const id=creatorId.value,request=++recentRequest;recentLoading.value=true;recentError.value='';try { const result=await api.fetchAdmissionBatches(id); if(!disposed&&request===recentRequest&&id===creatorId.value){recent.value=result.items;recentRead.value=true;} } catch(cause) { if(request===recentRequest&&!disposed)recentError.value=cause instanceof Error?cause.message:'入库记录读取失败'; } finally {if(request===recentRequest&&!disposed)recentLoading.value=false;} }
-async function browse(next?: string, options?: { omitVolumeId?: boolean }) { if(busy.value)return; directoryLoading.value=true; directoryError.value=''; error.value=''; const current=generation, request=++directoryRequest; try { const targetVolId = options?.omitVolumeId ? null : (creatorOwningVolumeId.value ?? selectedVolumeId.value); const result=targetVolId != null ? await api.fetchAdmissionDirectories(creatorId.value,next,targetVolId) : await api.fetchAdmissionDirectories(creatorId.value,next); if(current!==generation||request!==directoryRequest||disposed)return; directories.value=result; creatorName.value=result.creator.name; if(result.targetVolumeId != null) selectedVolumeId.value = result.targetVolumeId; if(result.root) waitingRoot.value = result.root; parent.value=next??''; selectedNames.value=[];  } catch(cause) { if(current===generation&&request===directoryRequest){directoryError.value=cause instanceof Error?cause.message:'目录读取失败';error.value=directoryError.value;} } finally { if(current===generation&&request===directoryRequest)directoryLoading.value=false; } }
-async function onTargetVolumeChange() { if(busy.value)return; userSelectedVolume.value=true; ++directoryRequest; directoryLoading.value=false; directories.value=null; directoryError.value=''; error.value=''; parent.value=''; selectedNames.value=[]; waitingRoot.value=effectiveVolume.value&&!effectiveVolume.value.isPrimary?'':(settings.value?.waitingRoot??''); if(effectiveVolume.value&&!(effectiveVolume.value.localAdmissionReady??effectiveVolume.value.canDirectWebIngest))return; await browse(); }
+async function browse(next?: string, options?: { omitVolumeId?: boolean }) { if(busy.value)return; directoryLoading.value=true; directoryError.value=''; error.value=''; dirSearch.value=''; dirStatusFilter.value='all'; const current=generation, request=++directoryRequest; try { const targetVolId = options?.omitVolumeId ? null : (creatorOwningVolumeId.value ?? selectedVolumeId.value); const result=targetVolId != null ? await api.fetchAdmissionDirectories(creatorId.value,next,targetVolId) : await api.fetchAdmissionDirectories(creatorId.value,next); if(current!==generation||request!==directoryRequest||disposed)return; directories.value=result; creatorName.value=result.creator.name; if(result.targetVolumeId != null) selectedVolumeId.value = result.targetVolumeId; if(result.root) waitingRoot.value = result.root; parent.value=next??''; selectedNames.value=[];  } catch(cause) { if(current===generation&&request===directoryRequest){directoryError.value=cause instanceof Error?cause.message:'目录读取失败';error.value=directoryError.value;} } finally { if(current===generation&&request===directoryRequest)directoryLoading.value=false; } }
+async function onTargetVolumeChange() { if(busy.value)return; userSelectedVolume.value=true; ++directoryRequest; directoryLoading.value=false; directories.value=null; directoryError.value=''; error.value=''; parent.value=''; selectedNames.value=[]; dirSearch.value=''; dirStatusFilter.value='all'; waitingRoot.value=effectiveVolume.value&&!effectiveVolume.value.isPrimary?'':(settings.value?.waitingRoot??''); if(effectiveVolume.value&&!(effectiveVolume.value.localAdmissionReady??effectiveVolume.value.canDirectWebIngest))return; await browse(); }
 function selectAll() { selectedNames.value=directories.value?.items.filter(dir=>dir.selectable).map(dir=>dir.name)??[]; }
+function selectNotInGallery() { selectedNames.value=directories.value?.items.filter(dir=>dir.selectable&&dir.galleryStatus!=='in_gallery_disk').map(dir=>dir.name)??[]; }
+function selectStrictNew() { selectedNames.value=directories.value?.items.filter(dir=>dir.selectable&&dir.galleryStatus!=='in_gallery_disk'&&dir.galleryStatus!=='title_exact').map(dir=>dir.name)??[]; }
 async function saveRoot() {
   const nextRoot=waitingRoot.value.trim();
   if(busy.value||!nextRoot||waitingRootSaveDisabledReason.value)return;
@@ -232,7 +399,7 @@ async function saveRoot() {
   if(current===generation&&!disposed&&!error.value)await browse();
 }
 async function loadSources(next=1) { const current=generation,id=creatorId.value;try { const result=await fetchSourceEvidence(id,next);if(current!==generation||disposed)return; const confirmed=result.items.filter(source=>source.identityState==='confirmed'&&source.creatorId===creatorId.value); sources.value=next===1?confirmed:[...sources.value,...confirmed]; sourcePage.value=next; sourceHasMore.value=next*result.limit<result.total; } catch(cause) { if(current!==generation||disposed)return;notice.value=`可选来源资料暂时无法读取，可先本地接纳：${cause instanceof Error?cause.message:'网络错误'}`; } }
-async function openBatch(id: string) { showCompletedResults.value=false;error.value=''; stopPoll(); const current=++generation;batch.value=null;items.value=[];directories.value=null;pending.value=null;page.value=1;group.value='all';confirmChecked.value=false;adsChecked.value=false; try { const result=await api.fetchAdmissionBatch(id); if(current!==generation||disposed)return; if(result.creatorId!==creatorId.value)throw new Error('批次不属于当前博主'); if(result.collectionId){await router.replace({name:'local-admission-workspace',query:admissionScopeQuery(route.query,{collection:result.collectionId}),hash:route.hash});return;}batch.value=result;repreviewKeys.value=[]; creatorName.value=result.creatorName; for(const key of Object.keys(actions))delete actions[key]; for(const key of Object.keys(selectedWorks))delete selectedWorks[key]; await loadItems(id,current); if(current!==generation||disposed)return;restorePending(); if(result.state!=='draft')rememberPending(null); await router.replace({query:admissionScopeQuery(route.query,{batch:id}),hash:typeof route.query.batch==='string'&&route.query.batch!==id?'':route.hash}); pollFailures.value=0;schedulePoll(); } catch(cause) { if(current===generation)error.value=cause instanceof Error?cause.message:'批次读取失败'; } }
+async function openBatch(id: string) { showCompletedResults.value=false;error.value=''; stopPoll(); const current=++generation;batch.value=null;items.value=[];directories.value=null;pending.value=null;undoStack.value=[];focusedItemKey.value='';page.value=1;group.value='all';issueFilter.value='all';sortMode.value='triage';confirmChecked.value=false;adsChecked.value=false; try { const result=await api.fetchAdmissionBatch(id); if(current!==generation||disposed)return; if(result.creatorId!==creatorId.value)throw new Error('批次不属于当前博主'); if(result.collectionId){await router.replace({name:'local-admission-workspace',query:admissionScopeQuery(route.query,{collection:result.collectionId}),hash:route.hash});return;}batch.value=result;repreviewKeys.value=[]; creatorName.value=result.creatorName; for(const key of Object.keys(actions))delete actions[key]; for(const key of Object.keys(selectedWorks))delete selectedWorks[key]; await loadItems(id,current); if(current!==generation||disposed)return;restorePending(); if(result.state!=='draft')rememberPending(null); await router.replace({query:admissionScopeQuery(route.query,{batch:id}),hash:typeof route.query.batch==='string'&&route.query.batch!==id?'':route.hash}); pollFailures.value=0;schedulePoll(); } catch(cause) { if(current===generation)error.value=cause instanceof Error?cause.message:'批次读取失败'; } }
 async function refreshBatch(poll=false) { if(!batch.value)return; const id=batch.value.id,current=generation; try { const result=await api.fetchAdmissionBatch(id); if(current!==generation||disposed)return; const changed=batch.value.updatedAt!==result.updatedAt||batch.value.state!==result.state||JSON.stringify(batch.value.totals)!==JSON.stringify(result.totals)||JSON.stringify(batch.value.currentTotals)!==JSON.stringify(result.currentTotals);batch.value=result; pollFailures.value=0; if(result.state!=='draft')rememberPending(null); if(!poll||changed)await loadItems(id,current); schedulePoll(); } catch(cause) { if(current!==generation)return; pollFailures.value++; if(!poll||pollFailures.value>=3)error.value=cause instanceof Error?cause.message:'状态读取失败'; schedulePoll(); } }
 async function preview() {
   if(busy.value||tooManyDirectoriesReason.value)return; const token=++mutationToken; busy.value=true;error.value='';
@@ -282,8 +449,8 @@ async function repreview() {
   }catch(cause){if(!disposed&&token===mutationToken)error.value=cause instanceof Error?cause.message:'重新预览失败';}
   finally{if(!disposed&&token===mutationToken)busy.value=false;}
 }
-async function startNew() { stopPoll();generation++;batch.value=null;items.value=[];pending.value=null;confirmChecked.value=false;adsChecked.value=false;showConfirmation.value=false;await router.replace({query:admissionScopeQuery(route.query),hash:''});await browse(); }
-watch(group,()=>{page.value=1;});
+async function startNew() { stopPoll();generation++;batch.value=null;items.value=[];pending.value=null;undoStack.value=[];focusedItemKey.value='';confirmChecked.value=false;adsChecked.value=false;showConfirmation.value=false;await router.replace({query:admissionScopeQuery(route.query),hash:''});await browse(); }
+watch([group,issueFilter,sortMode],()=>{if(suppressNextPageReset){suppressNextPageReset=false;return;}page.value=1;});
 onDeactivated(()=>{pageActive=false;wasDeactivated=true;stopPoll();});
 onActivated(()=>{pageActive=true;if(wasDeactivated&&routeCurrent.value&&batch.value?.state!=='draft'&&!busy.value)void refreshBatch(true);});
 watch(()=>route.query.batch,id=>{if(typeof id==='string'&&id!==batch.value?.id){mutationToken++;busy.value=false;void openBatch(id);}else if(id===undefined&&batch.value){mutationToken++;busy.value=false;void startNew();}});
@@ -338,4 +505,9 @@ onBeforeUnmount(()=>{disposed=true;mutationToken++;generation++;stopPoll();});
 </style>
 <style scoped>
 .steps{display:flex;list-style:none;padding:0;gap:1.5rem;flex-wrap:wrap;margin:0 0 1rem}.steps li{padding:.45rem 0;border-bottom:2px solid transparent;font-size:.9rem;color:var(--muted,#667085)}.steps .current{border-bottom-color:var(--accent,#7764b0);color:var(--text,inherit);font-weight:650}.stage-actions{position:sticky;bottom:.6rem;z-index:5;display:flex;justify-content:space-between;align-items:center;gap:.7rem;background:var(--surface,#fff);border:1px solid #8883;box-shadow:0 .3rem 1.5rem #0001;padding:.8rem 1rem;border-radius:.8rem;margin-top:1.2rem}.stage-actions span{font-size:.8rem}.recent{font-size:.88rem;margin:.5rem 0 1rem}.recent>summary{font-weight:600;width:fit-content;padding:.35rem 0}.recent[open]{padding:1rem;background:var(--surface,#fff);border:1px solid var(--border,#ddd);border-radius:.85rem}.recent ul{max-height:12rem;overflow:auto}
+.folder-gallery-summary{display:flex;flex-wrap:wrap;gap:.45rem;align-items:center;margin:.45rem 0;font-size:.8rem}.folder-gallery-summary span{padding:.18rem .5rem;border-radius:1rem;border:1px solid #8883;background:#8881}.folder-gallery-summary .pill-new{border-color:#2c8a4b55;background:#2c8a4b14;color:#216b3a}.folder-gallery-summary .pill-new.empty{border-color:#8883;background:#8881;color:inherit;opacity:.75}.folder-gallery-summary .pill-existing{opacity:.78}.folder-gallery-summary .pill-title{border-color:#aa773355;background:#eeaa1114;color:#996211}.folder-gallery-summary .pill-similar{border-color:#5b7fb855;background:#5b7fb814;color:#395a8f}
+.dir-filter-bar{justify-content:space-between;align-items:center}.dir-status-pills{display:flex;flex-wrap:wrap;gap:.4rem}.dir-status-pills button{font-size:.8rem;padding:.35rem .65rem;border-color:#8883;background:transparent}.dir-status-pills button[aria-pressed=true]{background:#7764b018;border-color:var(--accent,#7764b0);color:var(--accent,#7764b0)}.dir-search{min-width:10rem;flex:1;max-width:18rem;font-size:.82rem;padding:.4rem .65rem}
+.dir-status{display:inline-block;margin-left:.45rem;font-size:.72rem;padding:.1rem .4rem;border-radius:.3rem;border:1px solid #8883;vertical-align:middle}.dir-status-new{border-color:#2c8a4b55;background:#2c8a4b14;color:#216b3a}.dir-status-in_gallery_disk{border-color:#8884;background:#8882;opacity:.8}.dir-status-title_exact{border-color:#aa773355;background:#eeaa1116;color:#996211}.dir-status-title_similar{border-color:#5b7fb855;background:#5b7fb814;color:#395a8f}.dir-hint{font-size:.72rem;opacity:.7}
+.batch-triage-bar{margin:.65rem 0;padding:.65rem .8rem;border:1px solid #8883;border-radius:.65rem;background:rgba(119,100,176,.05)}.batch-triage-bar .actions{margin:0 0 .3rem}.batch-triage-bar button{font-size:.82rem;padding:.4rem .7rem}.batch-triage-bar .undo-btn{border-color:#aa773355;color:#996211}
+.review-row.focused-peer{border-left:3px solid var(--accent,#7764b0);padding-left:.75rem;background:rgba(119,100,176,.04)}
 </style>

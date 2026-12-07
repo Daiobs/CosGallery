@@ -34,24 +34,78 @@ export interface AdmissionSettings {
   volumes?: AdmissionVolumeOption[];
   creator?: AdmissionCreatorOwnershipSummary;
 }
+export type AdmissionDirectoryGalleryStatus = 'new' | 'in_gallery_disk' | 'title_exact' | 'title_similar';
+export interface AdmissionDirectoryGalleryCounts {
+  total: number;
+  selectable: number;
+  newCount: number;
+  inGalleryCount: number;
+  titleExactCount: number;
+  titleSimilarCount: number;
+}
+export interface AdmissionWorkspaceGallerySummary {
+  totalSubdirs: number;
+  likelyNewCount: number;
+  existingDirCount: number;
+  titleMatchCount: number;
+}
 export interface AdmissionDirectory {
   name: string; selectable: boolean; reason?: string; matchedCreatorIds: number[]; matchesSelectedCreator: boolean;
+  galleryStatus?: AdmissionDirectoryGalleryStatus;
+  galleryHint?: string;
 }
 export interface AdmissionDirectories {
   root: string;
   parent: string | null;
   creator: AdmissionCreatorOwnershipSummary;
   targetVolumeId?: number;
+  galleryCounts?: AdmissionDirectoryGalleryCounts;
   items: AdmissionDirectory[];
 }
 export interface AdmissionSource {
   sourceWorkId: number; title: string; sourceOrder: number | string | null; mediaSummary: string | null; taskIds: number[];
 }
 export interface AdmissionWork {
-  workId: number; title: string; catalogNo: number | string | null; images: number; videos: number;
+  workId: number; title: string; catalogNo: number | string | null; images: number; videos: number; bytes?: number | null;
   thumbnailUrl: string | null; primaryLocalWorkId: number | null; localState: string;
   originalDirectories: string[]; sources: AdmissionSource[];
   matchEvidence?: { level: 'exact' | 'similar' | 'path'; reasons: string[] };
+}
+export interface AdmissionStructureBranch {
+  name: string;
+  images: number;
+  adImages: number;
+  videos: number;
+  other: number;
+  archives: number;
+  bytes: number;
+  maxDepth: number;
+  nestedSubdirs: number;
+}
+export type AdmissionStructureLayout =
+  | 'flat'
+  | 'root_images_single_video_dir'
+  | 'single_media_subdir'
+  | 'multi_branch'
+  | 'deep_nested'
+  | 'mixed_levels'
+  | 'nested_archives'
+  | 'ads_only';
+export interface AdmissionStructureSummary {
+  layout: AdmissionStructureLayout;
+  root: {
+    images: number;
+    adImages: number;
+    videos: number;
+    other: number;
+    archives: number;
+    bytes: number;
+  };
+  branches: AdmissionStructureBranch[];
+  totalBranches: number;
+  branchesTruncated?: boolean;
+  maxDepth: number;
+  nestedArchiveCount: number;
 }
 export type AdmissionReviewIssue = 'title_exact' | 'title_similar' | 'multiple_candidates' | 'existing_path' | 'target_conflict' | 'structure' | 'read_error' | 'batch_candidate';
 export type AdmissionActionKind = 'new' | 'existing' | 'same-as' | 'skip' | 'defer';
@@ -75,18 +129,20 @@ export interface AdmissionExecutionTotals {
 }
 export interface AdmissionItem {
   key: string; sourceRelativePath: string; targetPath: string; displayTitle: string; group: 'A' | 'B' | 'C' | 'D';
-  summary: { images: number; videos: number; other: number; bytes: number }; candidates: AdmissionWork[];
+  summary: { images: number; videos: number; other: number; bytes: number; netImages?: number; adImages?: number; adOther?: number; netBytes?: number }; candidates: AdmissionWork[];
   conflicts: string[]; ads: Array<{ relativePath: string; size: number; automatic?: boolean }>; state: string; lastError?: string | null;
   workId?: number | null; localWorkId?: number | null; postId?: number | null;
   suggestedAction?: AdmissionAction;
   scopeReviewRequired?: true;
   structureWarnings?: string[];
+  structureSummary?: AdmissionStructureSummary;
   needsBoundaryReview?: boolean;
   reviewFingerprint?: string;
   reviewIssues?: AdmissionReviewIssue[];
   candidatesTruncated?: boolean;
   peerCandidates?: Array<{ sourceRelativePath: string; reasons: string[] }>;
   peerCandidatesTruncated?: boolean;
+  peerClusterId?: string;
   nextAction?: 'review_files' | 'resume_plan' | 'prepare_preview' | 'none';
   nextActionReason?: string;
   executionState?: string | null;
@@ -130,6 +186,8 @@ export interface AdmissionWorkspace extends AdmissionSettings {
     name: string;
     selectable: boolean;
     reason?: string;
+    subdirCount?: number;
+    gallerySummary?: AdmissionWorkspaceGallerySummary;
     matches: Array<{
       creatorId: number;
       creatorName: string;
