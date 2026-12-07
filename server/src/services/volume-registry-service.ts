@@ -612,11 +612,14 @@ export function listVolumeIndexedCounts(
         imageCounts.set(singleVolumeId, cnt);
       }
     } else {
+      // Multi-volume covering-index path: drive from folders via idx_folders_volume_role (ordered by
+      // volume_id, zero temp B-tree) and count images via covering idx_images_folder_visible_sort
+      // (zero table heap fetches into the multi-GB images table).
       const imageRows = database
         .prepare(
           `SELECT f.volume_id, COUNT(*) AS cnt
-           FROM images i
-           JOIN folders f ON f.id = i.folder_id
+           FROM folders f
+           CROSS JOIN images i ON i.folder_id = f.id
            WHERE i.is_deleted = 0 AND i.is_trashed = 0
            GROUP BY f.volume_id`
         )
@@ -682,6 +685,12 @@ class VolumeRegistryService {
    */
   private readonly softRuntimeCache = new WeakMap<DatabaseSync, Map<number, SoftRuntimeCacheEntry>>();
   private readonly inFlightAsyncRefreshes = new WeakMap<DatabaseSync, Set<number>>();
+  /**
+   * Volumes whose background async physical refresh detected a root/identity fingerprint change
+   * or I/O error (R28-06). Forces the next probe (even with requireVerifiedIdentity: false) to run
+   * Step 6 full identity preflight rather than falling into unverified Fast path 2.
+   */
+  private readonly reverifyRequiredVolumes = new WeakMap<DatabaseSync, Set<number>>();
   private lastSnapshot: VolumeRegistrySnapshot | null = null;
 
   listRecords(database: DatabaseSync): StorageVolumeRecord[] {
@@ -737,12 +746,14 @@ class VolumeRegistryService {
       this.verifiedLeases.get(database)?.delete(volumeId);
       this.sessionHealedMeta.get(database)?.delete(volumeId);
       this.softRuntimeCache.get(database)?.delete(volumeId);
+      this.reverifyRequiredVolumes.get(database)?.delete(volumeId);
       return;
     }
     this.lastVerifiedStates.delete(database);
     this.verifiedLeases.delete(database);
     this.sessionHealedMeta.delete(database);
     this.softRuntimeCache.delete(database);
+    this.reverifyRequiredVolumes.delete(database);
   }
 
   resetForTest(database?: DatabaseSync): void {
@@ -768,10 +779,20 @@ class VolumeRegistryService {
     ].join('#');
   }
 
+  private markReverifyRequired(database: DatabaseSync, volumeId: number): void {
+    let set = this.reverifyRequiredVolumes.get(database);
+    if (!set) {
+      set = new Set();
+      this.reverifyRequiredVolumes.set(database, set);
+    }
+    set.add(volumeId);
+  }
+
   private evaluateTopologyV2Cached(
     database: DatabaseSync,
     records: readonly StorageVolumeRecord[],
-    inspectDerivativeChildren: boolean
+    inspectDerivativeChildren: boolean,
+    includeBackupProbe = true
   ): StorageTopologyValidationResultV2 {
     const globalIngestRoots = readLocalIngestGlobalRoots(database);
     const topologySnapshot: StorageTopologySnapshotV2 = {
@@ -793,7 +814,7 @@ class VolumeRegistryService {
       privateDir: path.join(appConfig.dataRoot, 'private'),
       catalogDir: path.join(appConfig.dataRoot, 'catalog'),
       scanErrorReportDir: appConfig.scanErrorReportDir,
-      backupRoot: appConfig.backupRoot,
+      backupRoot: includeBackupProbe ? appConfig.backupRoot : null,
       globalInboxRoot: globalIngestRoots.inboxRoot,
       globalProcessingRoot: globalIngestRoots.processingRoot,
       globalWaitingRoot: globalIngestRoots.waitingRoot
@@ -855,6 +876,7 @@ class VolumeRegistryService {
         if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
           this.verifiedLeases.get(database)?.delete(volumeId);
           this.softRuntimeCache.get(database)?.delete(volumeId);
+          this.markReverifyRequired(database, volumeId);
           notifyVolumeOfflineTransition(volumeId);
           return;
         }
@@ -880,13 +902,16 @@ class VolumeRegistryService {
           }
           return;
         }
-        // Physical fingerprint changed or no prior verified lease: clear soft cache so next check re-verifies.
+        // Physical fingerprint changed or no prior verified lease: clear soft cache and require full
+        // Step 6 identity preflight on next probe so a hot-swapped wrong disk cannot slip through Fast path 2.
         this.verifiedLeases.get(database)?.delete(volumeId);
         this.softRuntimeCache.get(database)?.delete(volumeId);
+        this.markReverifyRequired(database, volumeId);
       } catch {
-        // Drive went offline or errored: clear cached state so next probe reflects offline/blocked cleanly.
+        // Drive went offline or errored: clear cached state and require full re-verification when it returns.
         this.verifiedLeases.get(database)?.delete(volumeId);
         this.softRuntimeCache.get(database)?.delete(volumeId);
+        this.markReverifyRequired(database, volumeId);
         notifyVolumeOfflineTransition(volumeId);
       } finally {
         this.inFlightAsyncRefreshes.get(database)?.delete(volumeId);
@@ -918,7 +943,7 @@ class VolumeRegistryService {
     let globalIdentitySettingsKey: string;
 
     if (useCounts) {
-      const counts = listVolumeIndexedCounts(database);
+      const counts = listVolumeIndexedCounts(database, this.listRecords(database));
       indexedFolderCount = counts.folderCounts.get(record.id) ?? 0;
       indexedImageCount = counts.imageCounts.get(record.id) ?? 0;
       pendingDeletionOpsCount = counts.pendingDeletionCounts.get(record.id) ?? 0;
@@ -1070,6 +1095,7 @@ class VolumeRegistryService {
       existingSoftCache: softMap.get(record.id) ?? null,
       dbFingerprint,
       wasPreviouslyOffline: prevVerifiedState === 'offline_preserved',
+      reverifyRequired: this.reverifyRequiredVolumes.get(database)?.has(record.id) === true,
       allowV2ReconnectPersist: options.allowV2ReconnectPersist ?? !options.readOnlyProbe,
       readOnlyProbe: options.readOnlyProbe ?? true,
       fullIdentityPreflight,
@@ -1079,6 +1105,7 @@ class VolumeRegistryService {
 
     if (probeOutcome.newLease) {
       leaseMap.set(record.id, probeOutcome.newLease);
+      this.reverifyRequiredVolumes.get(database)?.delete(record.id);
     } else if (probeOutcome.clearLease) {
       leaseMap.delete(record.id);
     }
@@ -1087,6 +1114,7 @@ class VolumeRegistryService {
     }
     if (probeOutcome.commitVerifiedState) {
       verifiedStateMap.set(record.id, probeOutcome.info.state);
+      this.reverifyRequiredVolumes.get(database)?.delete(record.id);
     }
     if (!probeOutcome.info.online) {
       notifyVolumeOfflineTransition(record.id);
@@ -1166,7 +1194,8 @@ class VolumeRegistryService {
     const topology = this.evaluateTopologyV2Cached(
       database,
       records,
-      options.inspectDerivativeChildren ?? false
+      options.inspectDerivativeChildren ?? false,
+      shouldProbeBackup
     );
     const issuesByVolumeId = new Map<number, StorageTopologyIssue[]>();
     for (const issue of topology.issues) {
@@ -1253,6 +1282,7 @@ class VolumeRegistryService {
         existingSoftCache: softMap.get(record.id) ?? null,
         dbFingerprint,
         wasPreviouslyOffline: prevVerifiedState === 'offline_preserved',
+        reverifyRequired: this.reverifyRequiredVolumes.get(database)?.has(record.id) === true,
         allowV2ReconnectPersist: options.allowV2ReconnectPersist ?? !options.readOnlyProbe,
         readOnlyProbe: options.readOnlyProbe ?? true,
         fullIdentityPreflight: options.fullIdentityPreflight ?? true,
@@ -1261,6 +1291,7 @@ class VolumeRegistryService {
       });
       if (probeOutcome.newLease) {
         leaseMap.set(record.id, probeOutcome.newLease);
+        this.reverifyRequiredVolumes.get(database)?.delete(record.id);
       } else if (probeOutcome.clearLease) {
         leaseMap.delete(record.id);
       }
@@ -1269,6 +1300,7 @@ class VolumeRegistryService {
       }
       if (probeOutcome.commitVerifiedState) {
         verifiedStateMap.set(record.id, probeOutcome.info.state);
+        this.reverifyRequiredVolumes.get(database)?.delete(record.id);
       }
       if (!probeOutcome.info.online) {
         notifyVolumeOfflineTransition(record.id);
@@ -1319,6 +1351,7 @@ class VolumeRegistryService {
     existingSoftCache: SoftRuntimeCacheEntry | null;
     dbFingerprint: string;
     wasPreviouslyOffline: boolean;
+    reverifyRequired?: boolean;
     allowV2ReconnectPersist: boolean;
     readOnlyProbe: boolean;
     fullIdentityPreflight: boolean;
@@ -1346,6 +1379,7 @@ class VolumeRegistryService {
       existingSoftCache,
       dbFingerprint,
       wasPreviouslyOffline,
+      reverifyRequired = false,
       allowV2ReconnectPersist,
       readOnlyProbe,
       fullIdentityPreflight,
@@ -1651,9 +1685,10 @@ class VolumeRegistryService {
     // Fast path 2 (non-security status/stats/URL-hint only, when NO verified lease exists yet):
     // Never runs fs.readdirSync, NEVER claims online_verified, NEVER writes a verified lease, and
     // NEVER overwrites lastVerifiedStates (so offline_preserved preserves wasPreviouslyOffline for W6-21-02).
-    // Note: if an existing lease WAS present and its physical fingerprint CHANGED, we intentionally
-    // fall through to Step 6 full identity preflight to catch runtime disk swaps immediately!
-    if (!fullIdentityPreflight && !requireVerifiedIdentity && existingLease === null) {
+    // Note: if an existing lease WAS present and its physical fingerprint CHANGED (either synchronously
+    // above OR asynchronously via scheduleAsyncVolumeRefresh setting reverifyRequired=true), we
+    // intentionally fall through to Step 6 full identity preflight to catch runtime disk swaps immediately!
+    if (!fullIdentityPreflight && !requireVerifiedIdentity && existingLease === null && !reverifyRequired) {
       if (wasPreviouslyOffline) {
         return {
           info: {

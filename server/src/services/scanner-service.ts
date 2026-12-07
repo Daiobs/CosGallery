@@ -1344,14 +1344,16 @@ class ScannerService {
     const lastScan = await this.scanAll(reason, {
       ...options,
       __afterTrustedScanLocked: async (scanSummary) => {
+        let failedVolumePreflight: LibraryIdentityPreflightResult | null = null;
+        const completedIds = scanSummary.completedOnlineVolumeIds;
+        const db = databaseManager.connection;
+        let volumeById: Map<number, VolumeRuntimeInfo> | null = null;
         try {
-          const completedIds = scanSummary.completedOnlineVolumeIds;
-          const db = databaseManager.connection;
           if (completedIds && completedIds.length > 0) {
             const { volumes } = this.resolveVolumeTargetList();
-            const byId = new Map(volumes.map((entry) => [entry.volume.id, entry]));
+            volumeById = new Map(volumes.map((entry) => [entry.volume.id, entry]));
             for (const volId of completedIds) {
-              const info = byId.get(volId);
+              const info = volumeById.get(volId);
               if (!info) continue;
               const volRoot = this.resolveVolumeRootPath(info);
               const postPreflight = libraryIdentityService.preflight({
@@ -1369,6 +1371,7 @@ class ScannerService {
                   && postPreflight.anchorFingerprint
                   && postPreflight.anchorFingerprint !== expectedAnchor)
               ) {
+                failedVolumePreflight = postPreflight;
                 throw new CatalogReconcileSafetyError(
                   `账本刷新前存储卷 #${volId} 图库根复核失败（${postPreflight.reasonCode ?? postPreflight.state}），已中止 LocalWork 停用与缺失任务规划。`
                 );
@@ -1382,6 +1385,7 @@ class ScannerService {
                 && postPreflight.anchorFingerprint
                 && postPreflight.anchorFingerprint !== scanSummary.verifiedAnchorFingerprint)
             ) {
+              failedVolumePreflight = postPreflight;
               throw new CatalogReconcileSafetyError(
                 `账本刷新前图库根复核失败（${postPreflight.reasonCode ?? postPreflight.state}），已中止 LocalWork 停用与缺失任务规划。`
               );
@@ -1409,7 +1413,23 @@ class ScannerService {
         } catch (error) {
           catalogError = error instanceof Error ? error : new Error(String(error));
           if (error instanceof CatalogReconcileSafetyError) {
-            const currentPreflight = libraryIdentityService.preflight();
+            let currentPreflight = failedVolumePreflight;
+            if (!currentPreflight && completedIds && completedIds.length === 1 && volumeById) {
+              const singleInfo = volumeById.get(completedIds[0]!);
+              if (singleInfo) {
+                currentPreflight = libraryIdentityService.preflight({
+                  database: db,
+                  galleryRoot: this.resolveVolumeRootPath(singleInfo),
+                  volumeId: singleInfo.volume.id,
+                  volumeUuid: singleInfo.volume.volume_uuid,
+                  isPrimary: singleInfo.volume.is_primary === 1,
+                  storedVolumeMeta: this.parseVolumeIdentityMeta(singleInfo.volume.identity_meta_json)
+                });
+              }
+            }
+            if (!currentPreflight) {
+              currentPreflight = libraryIdentityService.preflight();
+            }
             catalogSafetyGuard = {
               blocked: true,
               code: 'CATALOG_ROOT_REVERIFY_FAILED',

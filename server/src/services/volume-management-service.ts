@@ -21,6 +21,7 @@ import { sanitizeHostPathsInMessage } from '../utils/path-sanitization.js';
 import { defaultLocalIngestSettings } from './local-ingest-settings-service.js';
 import {
   detectCrossVolumeCreatorConflicts,
+  detectCrossVolumeCreatorConflictsAsync,
   type CrossVolumeCreatorConflictEntry,
   type CrossVolumeEnumerationFailure
 } from './cross-volume-conflict-service.js';
@@ -60,6 +61,8 @@ export type VolumeManagementErrorCode =
   | 'PRIMARY_VOLUME_CANNOT_BE_REMOVED'
   | 'INVALID_DEFAULT_INGEST_TARGET'
   | 'VOLUME_NOT_EMPTY'
+  | 'VOLUME_DISABLED'
+  | 'VOLUME_READ_ONLY'
   | 'IDENTITY_FILE_WRITE_FAILED'
   | 'DATABASE_NOT_PERSISTENT_WRITABLE';
 
@@ -128,6 +131,7 @@ export interface AdminStorageVolumeView {
   stagingConfigured: boolean;
   canDirectWebIngest: boolean;
   webIngestDisabledReason: string | null;
+  stage3DisabledReason: string | null;
 }
 
 export interface AdminEnvGalleryRootDriftInfo {
@@ -320,6 +324,7 @@ interface CachedVolumeCapacity {
 }
 
 const volumeCapacityCache = new Map<string, CachedVolumeCapacity>();
+let volumeCapacityCacheGeneration = 0;
 
 function buildVolumeCapacityCacheKey(volumeId: number, effectiveRoot: string): string {
   return `${volumeId}|${computeCanonicalRootKey(effectiveRoot)}`;
@@ -354,6 +359,7 @@ async function probeVolumeCapacityAsync(
   if (cached.hit) {
     return { freeBytes: cached.freeBytes, totalBytes: cached.totalBytes };
   }
+  const generationBefore = volumeCapacityCacheGeneration;
   let freeBytes: number | null = null;
   let totalBytes: number | null = null;
   try {
@@ -373,11 +379,14 @@ async function probeVolumeCapacityAsync(
     freeBytes = null;
     totalBytes = null;
   }
-  volumeCapacityCache.set(buildVolumeCapacityCacheKey(volumeId, effectiveRoot), {
-    freeBytes,
-    totalBytes,
-    expiresAt: Date.now() + VOLUME_CAPACITY_CACHE_TTL_MS
-  });
+  // CONC-06: Never repopulate cache if an invalidation occurred while statfs was in flight.
+  if (volumeCapacityCacheGeneration === generationBefore) {
+    volumeCapacityCache.set(buildVolumeCapacityCacheKey(volumeId, effectiveRoot), {
+      freeBytes,
+      totalBytes,
+      expiresAt: Date.now() + VOLUME_CAPACITY_CACHE_TTL_MS
+    });
+  }
   return { freeBytes, totalBytes };
 }
 
@@ -451,16 +460,159 @@ export function isStagingPathSameDevice(rootStat: fs.BigIntStats, stagingPath: s
   }
 }
 
-function evaluateStagingCapability(
-  database: DatabaseSync,
-  info: VolumeRuntimeInfo
-): {
+type StagingPathInspectionIssue =
+  | 'ok'
+  | 'missing_directory'
+  | 'symlink_or_non_dir'
+  | 'inaccessible'
+  | 'cross_device';
+
+function hasValidDirectAncestors(targetPath: string, pathImpl: typeof path.win32 | typeof path.posix): boolean {
+  let cursor = pathImpl.dirname(targetPath);
+  for (;;) {
+    try {
+      const st = fs.lstatSync(cursor, { bigint: true });
+      if (!st.isDirectory() || st.isSymbolicLink()) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+    const parent = pathImpl.dirname(cursor);
+    if (!parent || parent === cursor) {
+      return true;
+    }
+    cursor = parent;
+  }
+}
+
+function inspectStagingPathForReadiness(
+  rootStat: fs.BigIntStats,
+  stagingPath: string,
+  options: { requireExists: boolean; requireWrite: boolean }
+): StagingPathInspectionIssue {
+  const isWindowsStyle = process.platform === 'win32' || /^[A-Za-z]:[\\/]|^\\\\/.test(stagingPath);
+  const pathImpl = isWindowsStyle ? path.win32 : path.posix;
+
+  try {
+    const wst = fs.lstatSync(stagingPath, { bigint: true });
+    if (!wst.isDirectory() || wst.isSymbolicLink()) {
+      return 'symlink_or_non_dir';
+    }
+    if (!hasValidDirectAncestors(stagingPath, pathImpl)) {
+      return 'symlink_or_non_dir';
+    }
+    try {
+      fs.accessSync(
+        stagingPath,
+        options.requireWrite ? fs.constants.R_OK | fs.constants.W_OK : fs.constants.R_OK
+      );
+    } catch {
+      return 'inaccessible';
+    }
+    return wst.dev === rootStat.dev ? 'ok' : 'cross_device';
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+    if (code !== 'ENOENT') {
+      return 'inaccessible';
+    }
+  }
+
+  // stagingPath does not exist on disk: walk up to nearest existing ancestor.
+  let cursor = pathImpl.dirname(stagingPath);
+  for (;;) {
+    try {
+      const pst = fs.lstatSync(cursor, { bigint: true });
+      if (!pst.isDirectory() || pst.isSymbolicLink()) {
+        return 'symlink_or_non_dir';
+      }
+      if (!hasValidDirectAncestors(cursor, pathImpl)) {
+        return 'symlink_or_non_dir';
+      }
+      if (pst.dev !== rootStat.dev) {
+        return 'cross_device';
+      }
+      if (options.requireExists) {
+        return 'missing_directory';
+      }
+      if (options.requireWrite) {
+        try {
+          fs.accessSync(cursor, fs.constants.W_OK);
+        } catch {
+          return 'inaccessible';
+        }
+      }
+      return 'ok';
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+      if (code !== 'ENOENT') {
+        return 'inaccessible';
+      }
+    }
+    const parent = pathImpl.dirname(cursor);
+    if (!parent || parent === cursor) {
+      return options.requireExists ? 'missing_directory' : 'inaccessible';
+    }
+    cursor = parent;
+  }
+}
+
+export interface VolumeStagingCapability {
   localAdmissionReady: boolean;
   stage3ArchiveReady: boolean;
   stagingConfigured: boolean;
   canDirectWebIngest: boolean;
   webIngestDisabledReason: string | null;
-} {
+  stage3DisabledReason: string | null;
+}
+
+export function evaluateStagingCapability(
+  database: DatabaseSync,
+  info: VolumeRuntimeInfo
+): VolumeStagingCapability {
+  // 1. Disabled (frozen read-only) takes highest precedence.
+  if (info.volume.is_enabled === 0 || info.state === 'disabled') {
+    const reason = '存储卷已停用：暂停同步与写入（冻结只读）。';
+    return {
+      localAdmissionReady: false,
+      stage3ArchiveReady: false,
+      stagingConfigured: false,
+      canDirectWebIngest: false,
+      webIngestDisabledReason: reason,
+      stage3DisabledReason: reason
+    };
+  }
+
+  // 2. Offline or blocked (wrong disk / topology overlap / rebind required / I/O error)
+  // MUST be evaluated BEFORE !info.writable so offline/blocked read_write volumes are never
+  // misreported as read_only_archive!
+  if (!info.online || info.blocked) {
+    const reason = info.sanitizedReason
+      ? sanitizeHostPathsInMessage(info.sanitizedReason)
+      : '目标存储卷当前离线或受阻，暂不可入库。';
+    return {
+      localAdmissionReady: false,
+      stage3ArchiveReady: false,
+      stagingConfigured: false,
+      canDirectWebIngest: false,
+      webIngestDisabledReason: reason,
+      stage3DisabledReason: reason
+    };
+  }
+
+  // 3. Explicit read-only archive mode or non-writable volume.
+  if (!info.writable || info.volume.is_writable === 0 || info.volume.access_mode !== 'read_write') {
+    return {
+      localAdmissionReady: false,
+      stage3ArchiveReady: false,
+      stagingConfigured: false,
+      canDirectWebIngest: false,
+      webIngestDisabledReason: '存储卷为只读归档模式，不支持入库写入。',
+      stage3DisabledReason: '存储卷为只读归档模式，不支持压缩包入库写入。'
+    };
+  }
+
+  // 4. Online & writable: verify effectiveRoot and both staging paths with strict fail-closed semantics.
   const effectiveRoot = resolveEffectiveRoot(info.volume);
   const effectiveWaitingRoot =
     info.volume.waiting_root_path
@@ -470,78 +622,81 @@ function evaluateStagingCapability(
     ?? (info.volume.is_primary === 1 ? readPrimaryProcessingRoot(database, effectiveRoot) : null);
 
   let rootStat: fs.BigIntStats | null = null;
-  if (info.online || (info.blocked && info.volume.is_enabled === 1 && !info.offlinePreserved)) {
-    try {
-      const st = fs.lstatSync(effectiveRoot, { bigint: true });
-      if (st.isDirectory() && !st.isSymbolicLink()) {
-        rootStat = st;
-      }
-    } catch {
-      rootStat = null;
+  try {
+    const st = fs.lstatSync(effectiveRoot, { bigint: true });
+    if (st.isDirectory() && !st.isSymbolicLink()) {
+      rootStat = st;
+    }
+  } catch {
+    rootStat = null;
+  }
+
+  if (!rootStat) {
+    const reason = '目标存储卷根目录当前不可访问，暂不可入库。';
+    return {
+      localAdmissionReady: false,
+      stage3ArchiveReady: false,
+      stagingConfigured: false,
+      canDirectWebIngest: false,
+      webIngestDisabledReason: reason,
+      stage3DisabledReason: reason
+    };
+  }
+
+  // Local admission NEVER auto-creates waitingRoot (strictDirectory requires existing readable direct dir + same device).
+  let localAdmissionReady = false;
+  let webIngestDisabledReason: string | null = null;
+  if (!effectiveWaitingRoot) {
+    webIngestDisabledReason = SECONDARY_VOLUME_WEB_INGEST_DISABLED_HINT;
+  } else {
+    const waitIssue = inspectStagingPathForReadiness(rootStat, effectiveWaitingRoot, {
+      requireExists: true,
+      requireWrite: false
+    });
+    if (waitIssue === 'ok') {
+      localAdmissionReady = true;
+    } else if (waitIssue === 'missing_directory') {
+      webIngestDisabledReason = '分卷等待入库目录不存在，请先创建目录或重新配置等待区后再入库。';
+    } else if (waitIssue === 'symlink_or_non_dir') {
+      webIngestDisabledReason = '分卷等待入库目录或其上级目录包含符号链接或非目录，暂不可用于网页入库。';
+    } else if (waitIssue === 'inaccessible') {
+      webIngestDisabledReason = '分卷等待入库目录不可读取，请检查目录权限后重试。';
+    } else {
+      webIngestDisabledReason =
+        info.volume.is_primary === 1
+          ? '暂存等待目录与主图库不在同一物理盘，请调整为同盘目录后启用网页直连入库。'
+          : '分卷等待入库目录与目标存储卷不在同一物理盘，请调整为同盘目录后启用网页直连入库。';
     }
   }
 
-  const waitingSameDevice = Boolean(effectiveWaitingRoot)
-    && (!rootStat || isStagingPathSameDevice(rootStat, effectiveWaitingRoot!));
-  const processingSameDevice = Boolean(effectiveProcessingRoot)
-    && (!rootStat || isStagingPathSameDevice(rootStat, effectiveProcessingRoot!));
-  const stagingConfigured = waitingSameDevice && processingSameDevice;
-
-  if (info.volume.is_enabled === 0 || info.state === 'disabled') {
-    return {
-      localAdmissionReady: false,
-      stage3ArchiveReady: false,
-      stagingConfigured,
-      canDirectWebIngest: false,
-      webIngestDisabledReason: '存储卷已停用：暂停同步与写入（冻结只读）。'
-    };
-  }
-  if (!info.writable || info.volume.is_writable === 0 || info.volume.access_mode !== 'read_write') {
-    return {
-      localAdmissionReady: false,
-      stage3ArchiveReady: false,
-      stagingConfigured,
-      canDirectWebIngest: false,
-      webIngestDisabledReason: '存储卷为只读归档模式，不支持入库写入。'
-    };
-  }
-  if (!info.online || info.blocked) {
-    return {
-      localAdmissionReady: false,
-      stage3ArchiveReady: false,
-      stagingConfigured,
-      canDirectWebIngest: false,
-      webIngestDisabledReason: info.sanitizedReason ?? '目标存储卷当前离线或受阻，暂不可入库。'
-    };
-  }
-  if (!effectiveWaitingRoot) {
-    return {
-      localAdmissionReady: false,
-      stage3ArchiveReady: processingSameDevice,
-      stagingConfigured: false,
-      canDirectWebIngest: false,
-      webIngestDisabledReason: SECONDARY_VOLUME_WEB_INGEST_DISABLED_HINT
-    };
-  }
-  if (!waitingSameDevice) {
-    return {
-      localAdmissionReady: false,
-      stage3ArchiveReady: processingSameDevice,
-      stagingConfigured: false,
-      canDirectWebIngest: false,
-      webIngestDisabledReason:
-        info.volume.is_primary === 1
-          ? '暂存等待目录与主图库不在同一物理盘，请调整为同盘目录后启用网页直连入库。'
-          : SECONDARY_VOLUME_WEB_INGEST_DISABLED_HINT
-    };
+  // Stage 3 auto-creates processingRoot via mkdir({ recursive: true }), so require writable existing dir or ancestor + same device.
+  let stage3ArchiveReady = false;
+  let stage3DisabledReason: string | null = null;
+  if (!effectiveProcessingRoot) {
+    stage3DisabledReason = '尚未配置同盘处理中目录，暂不支持 Costuan 压缩包入库。';
+  } else {
+    const procIssue = inspectStagingPathForReadiness(rootStat, effectiveProcessingRoot, {
+      requireExists: false,
+      requireWrite: true
+    });
+    if (procIssue === 'ok') {
+      stage3ArchiveReady = true;
+    } else if (procIssue === 'symlink_or_non_dir') {
+      stage3DisabledReason = '分卷处理中目录或其上级目录包含符号链接或非目录，暂不可用于压缩包入库。';
+    } else if (procIssue === 'inaccessible') {
+      stage3DisabledReason = '分卷处理中目录或其上级目录不可写入，请检查目录权限后重试。';
+    } else {
+      stage3DisabledReason = '分卷处理中目录与目标存储卷不在同一物理盘，无法用于压缩包入库。';
+    }
   }
 
   return {
-    localAdmissionReady: true,
-    stage3ArchiveReady: processingSameDevice,
-    stagingConfigured,
-    canDirectWebIngest: true,
-    webIngestDisabledReason: null
+    localAdmissionReady,
+    stage3ArchiveReady,
+    stagingConfigured: localAdmissionReady && stage3ArchiveReady,
+    canDirectWebIngest: localAdmissionReady,
+    webIngestDisabledReason,
+    stage3DisabledReason
   };
 }
 
@@ -653,6 +808,7 @@ export function buildAdminEnvDriftInfo(database: DatabaseSync, volumes: readonly
 
 export class VolumeManagementService {
   invalidateCapacityCache(volumeId?: number): void {
+    volumeCapacityCacheGeneration += 1;
     if (volumeId === undefined) {
       volumeCapacityCache.clear();
       return;
@@ -668,13 +824,16 @@ export class VolumeManagementService {
   private buildAdminOverviewFromSnapshot(
     database: DatabaseSync,
     snapshot: ReturnType<typeof volumeRegistryService.probeSnapshot>,
-    capacitiesByVolumeId?: Map<number, { freeBytes: number | null; totalBytes: number | null }>
+    capacitiesByVolumeId?: Map<number, { freeBytes: number | null; totalBytes: number | null }>,
+    conflictReportOverride?: ReturnType<typeof detectCrossVolumeCreatorConflicts>
   ): AdminStorageVolumesOverview {
-    const conflictReport = detectCrossVolumeCreatorConflicts({
-      database,
-      volumes: snapshot.volumes,
-      excludedFolderRules: readExcludedFolderRules(database)
-    });
+    const conflictReport =
+      conflictReportOverride
+      ?? detectCrossVolumeCreatorConflicts({
+        database,
+        volumes: snapshot.volumes,
+        excludedFolderRules: readExcludedFolderRules(database)
+      });
 
     const volumes: AdminStorageVolumeView[] = snapshot.volumes.map((info) => {
       const staging = evaluateStagingCapability(database, info);
@@ -738,7 +897,8 @@ export class VolumeManagementService {
         stage3ArchiveReady: staging.stage3ArchiveReady,
         stagingConfigured: staging.stagingConfigured,
         canDirectWebIngest: staging.canDirectWebIngest,
-        webIngestDisabledReason: staging.webIngestDisabledReason
+        webIngestDisabledReason: staging.webIngestDisabledReason,
+        stage3DisabledReason: staging.stage3DisabledReason
       };
     });
 
@@ -776,18 +936,25 @@ export class VolumeManagementService {
       readOnlyProbe: true
     });
     const capacitiesByVolumeId = new Map<number, { freeBytes: number | null; totalBytes: number | null }>();
-    await Promise.all(
-      snapshot.volumes.map(async (info) => {
-        if (!canProbeVolumeCapacity(info)) {
-          capacitiesByVolumeId.set(info.volume.id, { freeBytes: null, totalBytes: null });
-          return;
-        }
-        const effectiveRoot = resolveEffectiveRoot(info.volume);
-        const cap = await probeVolumeCapacityAsync(info.volume.id, effectiveRoot);
-        capacitiesByVolumeId.set(info.volume.id, cap);
-      })
-    );
-    return this.buildAdminOverviewFromSnapshot(database, snapshot, capacitiesByVolumeId);
+    const [conflictReport] = await Promise.all([
+      detectCrossVolumeCreatorConflictsAsync({
+        database,
+        volumes: snapshot.volumes,
+        excludedFolderRules: readExcludedFolderRules(database)
+      }),
+      Promise.all(
+        snapshot.volumes.map(async (info) => {
+          if (!canProbeVolumeCapacity(info)) {
+            capacitiesByVolumeId.set(info.volume.id, { freeBytes: null, totalBytes: null });
+            return;
+          }
+          const effectiveRoot = resolveEffectiveRoot(info.volume);
+          const cap = await probeVolumeCapacityAsync(info.volume.id, effectiveRoot);
+          capacitiesByVolumeId.set(info.volume.id, cap);
+        })
+      )
+    ]);
+    return this.buildAdminOverviewFromSnapshot(database, snapshot, capacitiesByVolumeId, conflictReport);
   }
 
   async createVolume(
@@ -824,122 +991,128 @@ export class VolumeManagementService {
         ? assertAbsoluteNonDiskRootPath(input.processingRootPath, '分卷处理暂存目录')
         : null;
 
-    const rootStat = checkDirectDirectoryIfPresent(rootPath, '图库存储卷路径', true);
-    if (waitingRootPath) {
-      checkSamePhysicalDevice(rootStat, waitingRootPath, '分卷等待入库目录');
-    }
-    if (processingRootPath) {
-      checkSamePhysicalDevice(rootStat, processingRootPath, '分卷处理暂存目录');
-    }
-
-    // Check existing identity anchor on disk to prevent attaching foreign libraries or duplicate volume UUIDs.
-    const existingLibraryId = readPersistedLibraryId(database);
-    const idFile = readLibraryIdentityFile(rootPath);
-    if (idFile.present && !idFile.valid) {
-      throw new VolumeManagementError(
-        'FOREIGN_LIBRARY_VOLUME_REJECTED',
-        '目标目录的身份锚点文件格式损坏，拒绝添加为附加存储卷。'
-      );
-    }
-    let resolvedVolumeUuid: string = randomUUID();
-    if (idFile.present && idFile.valid) {
-      if (existingLibraryId && idFile.payload.libraryId !== existingLibraryId) {
-        throw new VolumeManagementError(
-          'FOREIGN_LIBRARY_VOLUME_REJECTED',
-          '目标目录属于其他 CosGallery 图库实例（libraryId 不匹配），严禁附加。'
-        );
-      }
-      if (idFile.payload.version === 1) {
-        throw new VolumeManagementError(
-          'FOREIGN_LIBRARY_VOLUME_REJECTED',
-          '目标目录持有主卷 v1 身份锚点，不能作为附加存储卷重复注册。'
-        );
-      }
-      const existingUuidRow = database
-        .prepare('SELECT id FROM storage_volumes WHERE volume_uuid = ? LIMIT 1')
-        .get(idFile.payload.volumeUuid) as { id: number } | undefined;
-      if (existingUuidRow) {
-        throw new VolumeManagementError(
-          'VOLUME_ROOT_CONFLICT',
-          `该磁盘锚点已绑定至存储卷 #${existingUuidRow.id}，请使用盘符重绑而非重复添加。`
-        );
-      }
-      resolvedVolumeUuid = idFile.payload.volumeUuid;
-    }
-
-    const baseSlug = sanitizeSlug(input.slug?.trim() || displayName);
-    let slug = baseSlug;
-    let suffix = 2;
-    while (
-      database.prepare('SELECT 1 FROM storage_volumes WHERE LOWER(slug) = LOWER(?) LIMIT 1').get(slug)
-    ) {
-      if (input.slug?.trim()) {
-        throw new VolumeManagementError('VOLUME_SLUG_CONFLICT', `存储卷标识 “${slug}” 已存在，请更换。`);
-      }
-      slug = `${baseSlug.slice(0, 42)}-${suffix++}`;
-    }
-
-    const existingRootRow = database
-      .prepare('SELECT id FROM storage_volumes WHERE canonical_root_key = ? LIMIT 1')
-      .get(canonicalRootKey) as { id: number } | undefined;
-    if (existingRootRow) {
-      throw new VolumeManagementError('VOLUME_ROOT_CONFLICT', '该存储卷路径已注册，不能重复添加。');
-    }
-
-    const simulatedTopology = buildSimulatedTopologyV2(database, new Map(), {
-      volumeId: -1,
-      slug,
-      label: displayName,
-      rootPath,
-      isEnabled: true,
-      waitingRootPath,
-      processingRootPath
-    });
-    const newVolIssues = simulatedTopology.issues.filter(
-      (issue) => !issue.volumeIds || issue.volumeIds.length === 0 || issue.volumeIds.includes(-1)
-    );
-    if (newVolIssues.length > 0) {
-      throw new VolumeManagementError(
-        'STORAGE_TOPOLOGY_INVALID',
-        `存储拓扑校验未通过：${newVolIssues.map((i) => sanitizeHostPathsInMessage(i.sanitizedMessage)).join('；')}`
-      );
-    }
-
-    if (input.writeIdentityFile === true) {
-      try {
-        fs.accessSync(rootPath, fs.constants.W_OK);
-      } catch (error) {
-        const rawCode = (error as NodeJS.ErrnoException | null | undefined)?.code;
-        const safeCode =
-          typeof rawCode === 'string' && /^[A-Z0-9_]+$/i.test(rawCode)
-            ? rawCode.toUpperCase()
-            : null;
-        throw new VolumeManagementError(
-          'IDENTITY_FILE_WRITE_FAILED',
-          `目标存储卷目录不可写${safeCode ? `（${safeCode}）` : ''}，无法写入 v2 身份锚点文件，已取消注册存储卷。`
-        );
-      }
-    }
-
+    // R28-01B: Serialize all DB uniqueness checks, device/topology checks, and insertion inside
+    // maintenanceOperationLock so concurrent createVolume/updateVolume/rebind calls cannot bypass
+    // topology validation or collide on UNIQUE constraints.
     const { createdId, identityFile } = await maintenanceOperationLock.runExclusive(async () => {
+      shutdownCoordinator.assertNotDraining('create storage volume');
+      assertWritableDb(database);
+
+      const rootStat = checkDirectDirectoryIfPresent(rootPath, '图库存储卷路径', true);
+      if (waitingRootPath) {
+        checkSamePhysicalDevice(rootStat, waitingRootPath, '分卷等待入库目录');
+      }
+      if (processingRootPath) {
+        checkSamePhysicalDevice(rootStat, processingRootPath, '分卷处理暂存目录');
+      }
+
+      // Check existing identity anchor on disk to prevent attaching foreign libraries or duplicate volume UUIDs.
+      const existingLibraryId = readPersistedLibraryId(database);
+      const idFile = readLibraryIdentityFile(rootPath);
+      if (idFile.present && !idFile.valid) {
+        throw new VolumeManagementError(
+          'FOREIGN_LIBRARY_VOLUME_REJECTED',
+          '目标目录的身份锚点文件格式损坏，拒绝添加为附加存储卷。'
+        );
+      }
+      let resolvedVolumeUuid: string = randomUUID();
+      if (idFile.present && idFile.valid) {
+        if (existingLibraryId && idFile.payload.libraryId !== existingLibraryId) {
+          throw new VolumeManagementError(
+            'FOREIGN_LIBRARY_VOLUME_REJECTED',
+            '目标目录属于其他 CosGallery 图库实例（libraryId 不匹配），严禁附加。'
+          );
+        }
+        if (idFile.payload.version === 1) {
+          throw new VolumeManagementError(
+            'FOREIGN_LIBRARY_VOLUME_REJECTED',
+            '目标目录持有主卷 v1 身份锚点，不能作为附加存储卷重复注册。'
+          );
+        }
+        const existingUuidRow = database
+          .prepare('SELECT id FROM storage_volumes WHERE volume_uuid = ? LIMIT 1')
+          .get(idFile.payload.volumeUuid) as { id: number } | undefined;
+        if (existingUuidRow) {
+          throw new VolumeManagementError(
+            'VOLUME_ROOT_CONFLICT',
+            `该磁盘锚点已绑定至存储卷 #${existingUuidRow.id}，请使用盘符重绑而非重复添加。`
+          );
+        }
+        resolvedVolumeUuid = idFile.payload.volumeUuid;
+      }
+
+      const baseSlug = sanitizeSlug(input.slug?.trim() || displayName);
+      let slug = baseSlug;
+      let suffix = 2;
+      while (
+        database.prepare('SELECT 1 FROM storage_volumes WHERE LOWER(slug) = LOWER(?) LIMIT 1').get(slug)
+      ) {
+        if (input.slug?.trim()) {
+          throw new VolumeManagementError('VOLUME_SLUG_CONFLICT', `存储卷标识 “${slug}” 已存在，请更换。`);
+        }
+        slug = `${baseSlug.slice(0, 42)}-${suffix++}`;
+      }
+
+      const existingRootRow = database
+        .prepare('SELECT id FROM storage_volumes WHERE canonical_root_key = ? LIMIT 1')
+        .get(canonicalRootKey) as { id: number } | undefined;
+      if (existingRootRow) {
+        throw new VolumeManagementError('VOLUME_ROOT_CONFLICT', '该存储卷路径已注册，不能重复添加。');
+      }
+
+      const simulatedTopology = buildSimulatedTopologyV2(database, new Map(), {
+        volumeId: -1,
+        slug,
+        label: displayName,
+        rootPath,
+        isEnabled: true,
+        waitingRootPath,
+        processingRootPath
+      });
+      const newVolIssues = simulatedTopology.issues.filter(
+        (issue) => !issue.volumeIds || issue.volumeIds.length === 0 || issue.volumeIds.includes(-1)
+      );
+      if (newVolIssues.length > 0) {
+        throw new VolumeManagementError(
+          'STORAGE_TOPOLOGY_INVALID',
+          `存储拓扑校验未通过：${newVolIssues.map((i) => sanitizeHostPathsInMessage(i.sanitizedMessage)).join('；')}`
+        );
+      }
+
+      if (input.writeIdentityFile === true) {
+        try {
+          fs.accessSync(rootPath, fs.constants.W_OK);
+        } catch (error) {
+          const rawCode = (error as NodeJS.ErrnoException | null | undefined)?.code;
+          const safeCode =
+            typeof rawCode === 'string' && /^[A-Z0-9_]+$/i.test(rawCode)
+              ? rawCode.toUpperCase()
+              : null;
+          throw new VolumeManagementError(
+            'IDENTITY_FILE_WRITE_FAILED',
+            `目标存储卷目录不可写${safeCode ? `（${safeCode}）` : ''}，无法写入 v2 身份锚点文件，已取消注册存储卷。`
+          );
+        }
+      }
+
       let previousDefaultVolumeId: number | null = null;
       database.exec('BEGIN IMMEDIATE');
       let newVolumeId: number;
       try {
+        const now = new Date().toISOString();
         if (isDefaultIngestTarget) {
           const prevDefault = database
             .prepare('SELECT id FROM storage_volumes WHERE is_default_ingest_target = 1 LIMIT 1')
             .get() as { id: number } | undefined;
           previousDefaultVolumeId = prevDefault?.id ?? null;
           database
-            .prepare('UPDATE storage_volumes SET is_default_ingest_target = 0, updated_at = CURRENT_TIMESTAMP WHERE is_default_ingest_target = 1')
-            .run();
+            .prepare('UPDATE storage_volumes SET is_default_ingest_target = 0, updated_at = ? WHERE is_default_ingest_target = 1')
+            .run(now);
         }
         const maxSortRow = database
           .prepare('SELECT COALESCE(MAX(sort_order), 0) AS max_sort FROM storage_volumes')
           .get() as { max_sort: number };
         const sortOrder = input.sortOrder ?? Number(maxSortRow.max_sort) + 1;
-        const now = new Date().toISOString();
         const initialMeta = rootStat
           ? JSON.stringify({
               ...(idFile.present && idFile.valid ? { anchorVersion: idFile.payload.version } : {}),
@@ -1006,8 +1179,8 @@ export class VolumeManagementService {
             database.prepare('DELETE FROM storage_volumes WHERE id = ?').run(newVolumeId);
             if (previousDefaultVolumeId !== null) {
               database
-                .prepare('UPDATE storage_volumes SET is_default_ingest_target = 1, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-                .run(previousDefaultVolumeId);
+                .prepare('UPDATE storage_volumes SET is_default_ingest_target = 1, updated_at = ? WHERE id = ?')
+                .run(new Date().toISOString(), previousDefaultVolumeId);
             }
             database.exec('COMMIT');
           } catch {
@@ -1017,6 +1190,7 @@ export class VolumeManagementService {
               // Ignore secondary rollback error
             }
           }
+          this.invalidateCapacityCache(newVolumeId);
           libraryIdentityService.resetSessionBaseline(database);
           volumeRegistryService.invalidateCache(database);
           storageService.refreshAvailability();
@@ -1035,6 +1209,7 @@ export class VolumeManagementService {
         }
       }
 
+      this.invalidateCapacityCache(newVolumeId);
       libraryIdentityService.resetSessionBaseline(database);
       volumeRegistryService.invalidateCache(database);
       storageService.refreshAvailability();
@@ -1051,7 +1226,6 @@ export class VolumeManagementService {
       // Ignore watcher noise
     }
 
-    this.invalidateCapacityCache(createdId);
     const overview = await this.listVolumesForAdminAsync(database);
     const createdView = overview.volumes.find((v) => v.id === createdId);
     if (!createdView) {
@@ -1068,114 +1242,135 @@ export class VolumeManagementService {
     shutdownCoordinator.assertNotDraining('update storage volume');
     assertWritableDb(database);
 
-    const existing = volumeRegistryService.getRecordById(database, volumeId);
-    if (!existing) {
-      throw new VolumeManagementError('VOLUME_NOT_FOUND', `存储卷 #${volumeId} 不存在。`);
-    }
-
-    const nextDisplayName =
-      patch.displayName !== undefined ? patch.displayName.trim() : existing.display_name;
-    if (!nextDisplayName || nextDisplayName.length > 80) {
+    // Pure stateless input syntax validation before entering lock.
+    const trimmedPatchDisplayName = patch.displayName !== undefined ? patch.displayName.trim() : undefined;
+    if (trimmedPatchDisplayName !== undefined && (!trimmedPatchDisplayName || trimmedPatchDisplayName.length > 80)) {
       throw new VolumeManagementError('INVALID_INPUT', '存储卷名称不能为空且长度不得超过 80 字符。');
     }
-
-    const nextIsEnabled = patch.isEnabled !== undefined ? (patch.isEnabled ? 1 : 0) : existing.is_enabled;
-    if (existing.is_primary === 1 && nextIsEnabled === 0) {
-      throw new VolumeManagementError(
-        'PRIMARY_VOLUME_CANNOT_BE_DISABLED',
-        '主图库存储卷不可停用；仅附加存储卷可设为「暂停同步与写入（冻结只读）」。'
-      );
-    }
-
-    const nextAccessMode: VolumeAccessMode =
-      patch.accessMode !== undefined ? patch.accessMode : existing.access_mode;
-    const nextIsWritable =
-      nextAccessMode === 'read_only_archive'
-        ? 0
-        : patch.isWritable !== undefined
-          ? (patch.isWritable ? 1 : 0)
-          : patch.accessMode === 'read_write'
-            ? 1
-            : existing.is_writable;
-
-    let nextIsDefaultIngest =
-      patch.isDefaultIngestTarget !== undefined
-        ? (patch.isDefaultIngestTarget ? 1 : 0)
-        : existing.is_default_ingest_target;
-
-    if (nextIsDefaultIngest === 1 && (nextIsEnabled === 0 || nextIsWritable === 0 || nextAccessMode !== 'read_write')) {
-      if (patch.isDefaultIngestTarget === true) {
-        throw new VolumeManagementError(
-          'INVALID_DEFAULT_INGEST_TARGET',
-          '已停用或只读归档的存储卷不能设为默认入库目标卷。'
-        );
-      }
-      // Disabling or marking read-only automatically yields default ingest target cleanly.
-      nextIsDefaultIngest = 0;
-    }
-
-    const nextWaitingRoot =
+    const normalizedPatchWaitingRoot =
       patch.waitingRootPath === undefined
-        ? existing.waiting_root_path
+        ? undefined
         : patch.waitingRootPath === null || patch.waitingRootPath.trim() === ''
           ? null
           : assertAbsoluteNonDiskRootPath(patch.waitingRootPath, '分卷等待入库目录');
-    const nextProcessingRoot =
+    const normalizedPatchProcessingRoot =
       patch.processingRootPath === undefined
-        ? existing.processing_root_path
+        ? undefined
         : patch.processingRootPath === null || patch.processingRootPath.trim() === ''
           ? null
           : assertAbsoluteNonDiskRootPath(patch.processingRootPath, '分卷处理暂存目录');
 
-    // C6-11: Only probe effectiveRoot on disk when staging paths are being newly set/changed so
-    // an emergency disable (isEnabled=false), read-only switch, rename, or staging clear NEVER
-    // fails when the faulty disk raises EACCES/EIO.
-    const waitingRootChanged = nextWaitingRoot !== null && nextWaitingRoot !== existing.waiting_root_path;
-    const processingRootChanged = nextProcessingRoot !== null && nextProcessingRoot !== existing.processing_root_path;
-    if (waitingRootChanged || processingRootChanged) {
-      const effectiveRoot = resolveEffectiveRoot(existing);
-      const rootStat = checkDirectDirectoryIfPresent(effectiveRoot, '图库存储卷路径', false);
-      if (waitingRootChanged) {
-        checkSamePhysicalDevice(rootStat, nextWaitingRoot!, '分卷等待入库目录');
-      }
-      if (processingRootChanged) {
-        checkSamePhysicalDevice(rootStat, nextProcessingRoot!, '分卷处理暂存目录');
-      }
-    }
-
-    const overrides = new Map([
-      [
-        volumeId,
-        {
-          label: nextDisplayName,
-          isEnabled: nextIsEnabled === 1,
-          waitingRootPath: nextWaitingRoot,
-          processingRootPath: nextProcessingRoot
-        }
-      ]
-    ]);
-    const topo = buildSimulatedTopologyV2(database, overrides);
-    const relevantIssues = topo.issues.filter(
-      (issue) => !issue.volumeIds || issue.volumeIds.length === 0 || issue.volumeIds.includes(volumeId)
-    );
-    if (relevantIssues.length > 0) {
-      throw new VolumeManagementError(
-        'STORAGE_TOPOLOGY_INVALID',
-        `存储拓扑校验未通过：${relevantIssues.map((i) => sanitizeHostPathsInMessage(i.sanitizedMessage)).join('；')}`
-      );
-    }
-
-    const nextSortOrder = patch.sortOrder !== undefined ? patch.sortOrder : existing.sort_order;
-
+    // R28-01A: Perform live DB read, patch overlay, device validation, topology simulation,
+    // transactional commit, and cache invalidation atomically inside maintenanceOperationLock
+    // so concurrent PATCH / remove / rebind calls never clobber committed state.
     await maintenanceOperationLock.runExclusive(async () => {
+      shutdownCoordinator.assertNotDraining('update storage volume');
+      assertWritableDb(database);
+
+      const existing = volumeRegistryService.getRecordById(database, volumeId);
+      if (!existing) {
+        throw new VolumeManagementError('VOLUME_NOT_FOUND', `存储卷 #${volumeId} 不存在。`);
+      }
+
+      const nextDisplayName = trimmedPatchDisplayName !== undefined ? trimmedPatchDisplayName : existing.display_name;
+      const nextIsEnabled = patch.isEnabled !== undefined ? (patch.isEnabled ? 1 : 0) : existing.is_enabled;
+      if (existing.is_primary === 1 && nextIsEnabled === 0) {
+        throw new VolumeManagementError(
+          'PRIMARY_VOLUME_CANNOT_BE_DISABLED',
+          '主图库存储卷不可停用；仅附加存储卷可设为「暂停同步与写入（冻结只读）」。'
+        );
+      }
+
+      const nextAccessMode: VolumeAccessMode =
+        patch.accessMode !== undefined ? patch.accessMode : existing.access_mode;
+      const nextIsWritable =
+        nextAccessMode === 'read_only_archive'
+          ? 0
+          : patch.isWritable !== undefined
+            ? (patch.isWritable ? 1 : 0)
+            : patch.accessMode === 'read_write'
+              ? 1
+              : existing.is_writable;
+
+      let nextIsDefaultIngest =
+        patch.isDefaultIngestTarget !== undefined
+          ? (patch.isDefaultIngestTarget ? 1 : 0)
+          : existing.is_default_ingest_target;
+
+      if (nextIsDefaultIngest === 1 && (nextIsEnabled === 0 || nextIsWritable === 0 || nextAccessMode !== 'read_write')) {
+        if (patch.isDefaultIngestTarget === true) {
+          throw new VolumeManagementError(
+            'INVALID_DEFAULT_INGEST_TARGET',
+            '已停用或只读归档的存储卷不能设为默认入库目标卷。'
+          );
+        }
+        // Disabling or marking read-only automatically yields default ingest target cleanly.
+        nextIsDefaultIngest = 0;
+      }
+
+      const nextWaitingRoot =
+        normalizedPatchWaitingRoot !== undefined ? normalizedPatchWaitingRoot : existing.waiting_root_path;
+      const nextProcessingRoot =
+        normalizedPatchProcessingRoot !== undefined ? normalizedPatchProcessingRoot : existing.processing_root_path;
+
+      // C6-11: Only probe effectiveRoot on disk when staging paths are being newly set/changed so
+      // an emergency disable (isEnabled=false), read-only switch, rename, or staging clear NEVER
+      // fails when the faulty disk raises EACCES/EIO.
+      const waitingRootChanged = nextWaitingRoot !== null && nextWaitingRoot !== existing.waiting_root_path;
+      const processingRootChanged = nextProcessingRoot !== null && nextProcessingRoot !== existing.processing_root_path;
+      if (waitingRootChanged || processingRootChanged) {
+        const effectiveRoot = resolveEffectiveRoot(existing);
+        const rootStat = checkDirectDirectoryIfPresent(effectiveRoot, '图库存储卷路径', false);
+        if (waitingRootChanged) {
+          checkSamePhysicalDevice(rootStat, nextWaitingRoot!, '分卷等待入库目录');
+        }
+        if (processingRootChanged) {
+          checkSamePhysicalDevice(rootStat, nextProcessingRoot!, '分卷处理暂存目录');
+        }
+      }
+
+      const reEnabling = existing.is_enabled === 0 && nextIsEnabled === 1;
+      if (waitingRootChanged || processingRootChanged || reEnabling) {
+        const overrides = new Map([
+          [
+            volumeId,
+            {
+              label: nextDisplayName,
+              isEnabled: nextIsEnabled === 1,
+              waitingRootPath: nextWaitingRoot,
+              processingRootPath: nextProcessingRoot
+            }
+          ]
+        ]);
+        const topo = buildSimulatedTopologyV2(database, overrides);
+        const relevantIssues = topo.issues.filter(
+          (issue) => !issue.volumeIds || issue.volumeIds.length === 0 || issue.volumeIds.includes(volumeId)
+        );
+        if (relevantIssues.length > 0) {
+          throw new VolumeManagementError(
+            'STORAGE_TOPOLOGY_INVALID',
+            `存储拓扑校验未通过：${relevantIssues.map((i) => sanitizeHostPathsInMessage(i.sanitizedMessage)).join('；')}`
+          );
+        }
+      }
+
+      const nextSortOrder = patch.sortOrder !== undefined ? patch.sortOrder : existing.sort_order;
+      let defaultChangedOtherVolume = false;
+
       database.exec('BEGIN IMMEDIATE');
       try {
-        if (nextIsDefaultIngest === 1 && existing.is_default_ingest_target !== 1) {
-          database
-            .prepare('UPDATE storage_volumes SET is_default_ingest_target = 0, updated_at = CURRENT_TIMESTAMP WHERE is_default_ingest_target = 1')
-            .run();
+        const now = new Date().toISOString();
+        if (nextIsDefaultIngest === 1) {
+          const cleared = database
+            .prepare(
+              'UPDATE storage_volumes SET is_default_ingest_target = 0, updated_at = ? WHERE is_default_ingest_target = 1 AND id <> ?'
+            )
+            .run(now, volumeId);
+          if (cleared.changes > 0) {
+            defaultChangedOtherVolume = true;
+          }
         }
-        database
+        const updateRes = database
           .prepare(
             `UPDATE storage_volumes
              SET display_name = ?,
@@ -1186,7 +1381,7 @@ export class VolumeManagementService {
                  waiting_root_path = ?,
                  processing_root_path = ?,
                  sort_order = ?,
-                 updated_at = CURRENT_TIMESTAMP
+                 updated_at = ?
              WHERE id = ?`
           )
           .run(
@@ -1198,8 +1393,12 @@ export class VolumeManagementService {
             nextWaitingRoot,
             nextProcessingRoot,
             nextSortOrder,
+            now,
             volumeId
           );
+        if (updateRes.changes === 0) {
+          throw new VolumeManagementError('VOLUME_NOT_FOUND', `存储卷 #${volumeId} 不存在。`);
+        }
 
         // If this volume yielded default ingest target, fall back to primary when primary is writable & enabled.
         if (existing.is_default_ingest_target === 1 && nextIsDefaultIngest === 0) {
@@ -1207,13 +1406,16 @@ export class VolumeManagementService {
             .prepare('SELECT id FROM storage_volumes WHERE is_default_ingest_target = 1 LIMIT 1')
             .get();
           if (!anyDefault) {
-            database
+            const promoted = database
               .prepare(
                 `UPDATE storage_volumes
-                 SET is_default_ingest_target = 1, updated_at = CURRENT_TIMESTAMP
+                 SET is_default_ingest_target = 1, updated_at = ?
                  WHERE is_primary = 1 AND is_enabled = 1 AND is_writable = 1 AND access_mode = 'read_write'`
               )
-              .run();
+              .run(now);
+            if (promoted.changes > 0) {
+              defaultChangedOtherVolume = true;
+            }
           }
         }
         database.exec('COMMIT');
@@ -1225,25 +1427,29 @@ export class VolumeManagementService {
         }
         throw error;
       }
-      // C6-03: Invalidate registry cache INSIDE maintenanceOperationLock right after COMMIT so
-      // any queued writer waking up on this lock immediately observes the updated enabled/accessMode.
-      volumeRegistryService.invalidateCache(database, volumeId);
+
+      // C6-03 & CONC-06: Invalidate registry + capacity caches INSIDE maintenanceOperationLock
+      // right after COMMIT; invalidate full DB cache whenever a sibling volume's default flag changed.
+      this.invalidateCapacityCache(volumeId);
+      volumeRegistryService.invalidateCache(database, defaultChangedOtherVolume ? undefined : volumeId);
       storageService.refreshAvailability();
       invalidateGalleryStatisticsCache();
     });
 
+    // Reconcile watcher OUTSIDE maintenanceOperationLock against live DB state to avoid
+    // both AB-BA deadlocks and stale post-lock toggles.
     try {
+      const liveAfter = volumeRegistryService.getRecordById(database, volumeId);
       const { watcherService } = await import('./watcher-service.js');
-      if (nextIsEnabled === 0) {
+      if (liveAfter?.is_enabled === 0) {
         await watcherService.stopVolume(volumeId);
-      } else if (watcherService.getWatchedVolumeIds().length > 0) {
+      } else if (liveAfter?.is_enabled === 1 && watcherService.getWatchedVolumeIds().length > 0) {
         await watcherService.start();
       }
     } catch {
       // Ignore watcher noise
     }
 
-    this.invalidateCapacityCache(volumeId);
     const overview = await this.listVolumesForAdminAsync(database);
     const updated = overview.volumes.find((v) => v.id === volumeId);
     if (!updated) {
@@ -1259,109 +1465,122 @@ export class VolumeManagementService {
     shutdownCoordinator.assertNotDraining('remove storage volume');
     assertWritableDb(database);
 
-    const existing = volumeRegistryService.getRecordById(database, volumeId);
-    if (!existing) {
-      throw new VolumeManagementError('VOLUME_NOT_FOUND', `存储卷 #${volumeId} 不存在。`);
-    }
-    if (existing.is_primary === 1) {
-      throw new VolumeManagementError('PRIMARY_VOLUME_CANNOT_BE_REMOVED', '主图库存储卷不可移除。');
-    }
-
+    // R28-01C: Re-read existing row, check blockers, delete, promote fallback default, AND
+    // invalidate caches atomically inside maintenanceOperationLock.
     await maintenanceOperationLock.runExclusive(async () => {
-      const blockers: Record<string, number> = {};
-      const checkCount = (key: string, sql: string, ...params: Array<string | number>) => {
-        const count = Number((database.prepare(sql).get(...params) as { cnt: number } | undefined)?.cnt ?? 0);
-        if (count > 0) blockers[key] = count;
-      };
-
-      if (tableExists(database, 'folders')) {
-        checkCount('folders', 'SELECT COUNT(*) AS cnt FROM folders WHERE volume_id = ?', volumeId);
-      }
-      if (tableExists(database, 'archive_catalog_local_creator_folders')) {
-        checkCount(
-          'catalogCreatorFolders',
-          'SELECT COUNT(*) AS cnt FROM archive_catalog_local_creator_folders WHERE volume_id = ?',
-          volumeId
-        );
-      }
-      if (tableExists(database, 'removal_operations') && tableHasColumn(database, 'removal_operations', 'volume_id')) {
-        checkCount(
-          'removalOperations',
-          'SELECT COUNT(*) AS cnt FROM removal_operations WHERE volume_id = ?',
-          volumeId
-        );
-      }
-      if (tableExists(database, 'work_removal_paths') && tableHasColumn(database, 'work_removal_paths', 'volume_id')) {
-        checkCount(
-          'workRemovalPaths',
-          'SELECT COUNT(*) AS cnt FROM work_removal_paths WHERE volume_id = ?',
-          volumeId
-        );
-      }
-      if (tableExists(database, 'local_ingest_jobs') && tableHasColumn(database, 'local_ingest_jobs', 'target_volume_id')) {
-        checkCount(
-          'localIngestJobs',
-          'SELECT COUNT(*) AS cnt FROM local_ingest_jobs WHERE target_volume_id = ?',
-          volumeId
-        );
-      }
-      if (
-        tableExists(database, 'archive_local_admission_plans')
-        && tableHasColumn(database, 'archive_local_admission_plans', 'target_volume_id')
-      ) {
-        checkCount(
-          'admissionPlans',
-          'SELECT COUNT(*) AS cnt FROM archive_local_admission_plans WHERE target_volume_id = ?',
-          volumeId
-        );
-      }
-      if (
-        tableExists(database, 'local_admission_web_batches')
-        && tableHasColumn(database, 'local_admission_web_batches', 'target_volume_id')
-      ) {
-        checkCount(
-          'admissionBatches',
-          'SELECT COUNT(*) AS cnt FROM local_admission_web_batches WHERE target_volume_id = ?',
-          volumeId
-        );
-      }
-      if (tableExists(database, 'creator_volume_rebind_events')) {
-        checkCount(
-          'rebindEvents',
-          'SELECT COUNT(*) AS cnt FROM creator_volume_rebind_events WHERE from_volume_id = ? OR to_volume_id = ?',
-          volumeId,
-          volumeId
-        );
-      }
-
-      if (Object.keys(blockers).length > 0) {
-        const detailSummary = Object.entries(blockers)
-          .map(([k, v]) => `${k}=${v}`)
-          .join(', ');
-        throw new VolumeManagementError(
-          'VOLUME_NOT_EMPTY',
-          `存储卷“${existing.display_name}”仍存在已索引记录或历史关联（${detailSummary}），禁止直接移除；若仅需冻结请改用「暂停同步与写入（冻结只读）」。`,
-          { blockers }
-        );
-      }
+      shutdownCoordinator.assertNotDraining('remove storage volume');
+      assertWritableDb(database);
 
       database.exec('BEGIN IMMEDIATE');
       try {
+        const existing = volumeRegistryService.getRecordById(database, volumeId);
+        if (!existing) {
+          throw new VolumeManagementError('VOLUME_NOT_FOUND', `存储卷 #${volumeId} 不存在。`);
+        }
+        if (existing.is_primary === 1) {
+          throw new VolumeManagementError('PRIMARY_VOLUME_CANNOT_BE_REMOVED', '主图库存储卷不可移除。');
+        }
+
+        const blockers: Record<string, number> = {};
+        const checkCount = (key: string, sql: string, ...params: Array<string | number>) => {
+          const count = Number((database.prepare(sql).get(...params) as { cnt: number } | undefined)?.cnt ?? 0);
+          if (count > 0) blockers[key] = count;
+        };
+
+        if (tableExists(database, 'folders')) {
+          checkCount('folders', 'SELECT COUNT(*) AS cnt FROM folders WHERE volume_id = ?', volumeId);
+        }
+        if (tableExists(database, 'archive_catalog_local_creator_folders')) {
+          checkCount(
+            'catalogCreatorFolders',
+            'SELECT COUNT(*) AS cnt FROM archive_catalog_local_creator_folders WHERE volume_id = ?',
+            volumeId
+          );
+        }
+        if (tableExists(database, 'removal_operations') && tableHasColumn(database, 'removal_operations', 'volume_id')) {
+          checkCount(
+            'removalOperations',
+            'SELECT COUNT(*) AS cnt FROM removal_operations WHERE volume_id = ?',
+            volumeId
+          );
+        }
+        if (tableExists(database, 'work_removal_paths') && tableHasColumn(database, 'work_removal_paths', 'volume_id')) {
+          checkCount(
+            'workRemovalPaths',
+            'SELECT COUNT(*) AS cnt FROM work_removal_paths WHERE volume_id = ?',
+            volumeId
+          );
+        }
+        if (tableExists(database, 'local_ingest_jobs') && tableHasColumn(database, 'local_ingest_jobs', 'target_volume_id')) {
+          checkCount(
+            'localIngestJobs',
+            'SELECT COUNT(*) AS cnt FROM local_ingest_jobs WHERE target_volume_id = ?',
+            volumeId
+          );
+        }
+        if (
+          tableExists(database, 'archive_local_admission_plans')
+          && tableHasColumn(database, 'archive_local_admission_plans', 'target_volume_id')
+        ) {
+          checkCount(
+            'admissionPlans',
+            'SELECT COUNT(*) AS cnt FROM archive_local_admission_plans WHERE target_volume_id = ?',
+            volumeId
+          );
+        }
+        if (
+          tableExists(database, 'local_admission_web_batches')
+          && tableHasColumn(database, 'local_admission_web_batches', 'target_volume_id')
+        ) {
+          checkCount(
+            'admissionBatches',
+            'SELECT COUNT(*) AS cnt FROM local_admission_web_batches WHERE target_volume_id = ?',
+            volumeId
+          );
+        }
+        if (tableExists(database, 'creator_volume_rebind_events')) {
+          checkCount(
+            'rebindEvents',
+            'SELECT COUNT(*) AS cnt FROM creator_volume_rebind_events WHERE from_volume_id = ? OR to_volume_id = ?',
+            volumeId,
+            volumeId
+          );
+        }
+
+        if (Object.keys(blockers).length > 0) {
+          const detailSummary = Object.entries(blockers)
+            .map(([k, v]) => `${k}=${v}`)
+            .join(', ');
+          throw new VolumeManagementError(
+            'VOLUME_NOT_EMPTY',
+            `存储卷“${existing.display_name}”仍存在已索引记录或历史关联（${detailSummary}），禁止直接移除；若仅需冻结请改用「暂停同步与写入（冻结只读）」。`,
+            { blockers }
+          );
+        }
+
         if (tableExists(database, 'folder_scan_state') && tableHasColumn(database, 'folder_scan_state', 'volume_id')) {
           database.prepare('DELETE FROM folder_scan_state WHERE volume_id = ?').run(volumeId);
         }
         if (tableExists(database, 'scan_runs') && tableHasColumn(database, 'scan_runs', 'volume_id')) {
           database.prepare('UPDATE scan_runs SET volume_id = NULL WHERE volume_id = ?').run(volumeId);
         }
-        database.prepare('DELETE FROM storage_volumes WHERE id = ?').run(volumeId);
+        const delRes = database.prepare('DELETE FROM storage_volumes WHERE id = ?').run(volumeId);
+        if (delRes.changes === 0) {
+          throw new VolumeManagementError('VOLUME_NOT_FOUND', `存储卷 #${volumeId} 不存在。`);
+        }
         if (existing.is_default_ingest_target === 1) {
-          database
-            .prepare(
-              `UPDATE storage_volumes
-               SET is_default_ingest_target = 1, updated_at = CURRENT_TIMESTAMP
-               WHERE is_primary = 1 AND is_enabled = 1 AND is_writable = 1 AND access_mode = 'read_write'`
-            )
-            .run();
+          const anyDefault = database
+            .prepare('SELECT id FROM storage_volumes WHERE is_default_ingest_target = 1 LIMIT 1')
+            .get();
+          if (!anyDefault) {
+            database
+              .prepare(
+                `UPDATE storage_volumes
+                 SET is_default_ingest_target = 1, updated_at = ?
+                 WHERE is_primary = 1 AND is_enabled = 1 AND is_writable = 1 AND access_mode = 'read_write'`
+              )
+              .run(new Date().toISOString());
+          }
         }
         database.exec('COMMIT');
       } catch (error) {
@@ -1372,8 +1591,16 @@ export class VolumeManagementService {
         }
         throw error;
       }
+
+      // C6-03 / R28-01C: Invalidate all caches INSIDE maintenanceOperationLock right after COMMIT.
+      this.invalidateCapacityCache(volumeId);
+      libraryIdentityService.resetSessionBaseline(database);
+      volumeRegistryService.invalidateCache(database);
+      storageService.refreshAvailability();
+      invalidateGalleryStatisticsCache();
     });
 
+    // Stop watcher outside maintenanceOperationLock to avoid AB-BA deadlocks with watcher-triggered scans.
     try {
       const { watcherService } = await import('./watcher-service.js');
       await watcherService.stopVolume(volumeId);
@@ -1381,37 +1608,50 @@ export class VolumeManagementService {
       // Ignore watcher noise
     }
 
-    this.invalidateCapacityCache(volumeId);
-    libraryIdentityService.resetSessionBaseline(database);
-    volumeRegistryService.invalidateCache(database);
-    storageService.refreshAvailability();
-    invalidateGalleryStatisticsCache();
-
     return { ok: true, removedVolumeId: volumeId };
   }
 
-  upgradeVolumeIdentityAnchor(
+  async upgradeVolumeIdentityAnchor(
     volumeId: number,
     database: DatabaseSync = databaseManager.connection
-  ): WriteLibraryIdentityFileResult {
+  ): Promise<WriteLibraryIdentityFileResult> {
     shutdownCoordinator.assertNotDraining('upgrade volume identity anchor');
     assertWritableDb(database);
-    const existing = volumeRegistryService.getRecordById(database, volumeId);
-    if (!existing) {
-      throw new VolumeManagementError('VOLUME_NOT_FOUND', `存储卷 #${volumeId} 不存在。`);
-    }
-    ensurePrimaryLibraryIdentityExists(database);
-    const result = writeLibraryIdentityFile({
-      database,
-      volumeId,
-      confirmWrite: true,
-      version: 2
+
+    // R28-01D & R28-06: Serialize disk anchor write + DB metadata update under maintenanceOperationLock
+    // and enforce zero-write on disabled and read_only_archive volumes.
+    return maintenanceOperationLock.runExclusive(async () => {
+      shutdownCoordinator.assertNotDraining('upgrade volume identity anchor');
+      assertWritableDb(database);
+      const existing = volumeRegistryService.getRecordById(database, volumeId);
+      if (!existing) {
+        throw new VolumeManagementError('VOLUME_NOT_FOUND', `存储卷 #${volumeId} 不存在。`);
+      }
+      if (existing.is_enabled === 0) {
+        throw new VolumeManagementError(
+          'VOLUME_DISABLED',
+          '存储卷已停用（冻结只读），禁止写入身份锚点文件。'
+        );
+      }
+      if (existing.access_mode === 'read_only_archive' || existing.is_writable === 0) {
+        throw new VolumeManagementError(
+          'VOLUME_READ_ONLY',
+          '只读归档存储卷禁止写入身份锚点文件。'
+        );
+      }
+      ensurePrimaryLibraryIdentityExists(database);
+      const result = writeLibraryIdentityFile({
+        database,
+        volumeId,
+        confirmWrite: true,
+        version: 2
+      });
+      this.invalidateCapacityCache(volumeId);
+      libraryIdentityService.resetSessionBaseline(database);
+      volumeRegistryService.invalidateCache(database, volumeId);
+      storageService.refreshAvailability();
+      return result;
     });
-    this.invalidateCapacityCache(volumeId);
-    libraryIdentityService.resetSessionBaseline(database);
-    volumeRegistryService.invalidateCache(database, volumeId);
-    storageService.refreshAvailability();
-    return result;
   }
 }
 

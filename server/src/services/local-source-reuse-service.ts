@@ -5,8 +5,7 @@ import { createHash } from 'node:crypto';
 import { tableExists } from '../db/schema-compat.js';
 import { chunkArray, SQLITE_IN_CHUNK_SIZE } from '../db/sql-chunk-utils.js';
 import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER, PRIMARY_VOLUME_ID } from '../db/storage-volume-bootstrap.js';
-import { normalizeWorkTitle } from '../utils/work-title.js';
-import { isWorkTitleCandidate } from '../utils/work-title-candidate.js';
+import { createWorkTitleParser } from '../utils/work-title.js';
 import { ArchiveLocalFulfillmentService, fulfillmentValidSql, localVersionSql } from './archive-local-fulfillment-service.js';
 import { volumeRegistryService } from './volume-registry-service.js';
 
@@ -89,12 +88,84 @@ export class LocalSourceReuseService {
   const creator=this.db.prepare('SELECT canonical_name FROM archive_catalog_creators WHERE id=?').get(creatorId) as {canonical_name:string}|undefined;
   if(!creator)throw Error('Canonical creator not found');
   const names=[creator.canonical_name,...(this.db.prepare('SELECT alias FROM archive_catalog_creator_aliases WHERE creator_id=?').all(creatorId) as {alias:string}[]).map(x=>x.alias)];
-  const normalized=inputs.map(i=>normalizeWorkTitle(i.label,names));
-  const counts=new Map<string,number>();for(const n of normalized)counts.set(n,(counts.get(n)??0)+1);
-  const works=this.db.prepare(`SELECT w.id,w.display_title,w.primary_local_work_id,
+  const parseTitle = createWorkTitleParser(names);
+  const digitsKeyOf = (value: string) => (value.match(/\d+/g) ?? []).join();
+  const strippedKeyOf = (value: string) => value.replace(/[\s\p{P}]/gu, '');
+
+  const parsedInputs = inputs.map((i) => {
+   const parsed = parseTitle(i.label);
+   return {
+    exactKey: parsed.exactKey,
+    candidateKey: parsed.candidateKey,
+    digitsKey: digitsKeyOf(parsed.exactKey),
+    strippedKey: strippedKeyOf(parsed.exactKey)
+   };
+  });
+  const counts=new Map<string,number>();for(const p of parsedInputs)counts.set(p.exactKey,(counts.get(p.exactKey)??0)+1);
+  type WorkRow = {id:number;display_title:string;primary_local_work_id:number|null;has_local:number};
+  type IndexedWork = WorkRow & { orderIdx: number; exactKey: string; candidateKey: string; digitsKey: string; strippedKey: string };
+  const rawWorks=this.db.prepare(`SELECT w.id,w.display_title,w.primary_local_work_id,
    EXISTS(SELECT 1 FROM archive_catalog_local_works l WHERE l.work_id=w.id) AS has_local
-   FROM archive_catalog_works w WHERE w.creator_id=?`).all(creatorId) as {id:number;display_title:string;primary_local_work_id:number|null;has_local:number}[];
+   FROM archive_catalog_works w WHERE w.creator_id=?`).all(creatorId) as WorkRow[];
+  const worksById = new Map<number, IndexedWork>();
+  const worksByExactKey = new Map<string, IndexedWork[]>();
+  const allWorksByDigitsKey = new Map<string, IndexedWork[]>();
+  const localWorksByCandidateKey = new Map<string, IndexedWork[]>();
+  const localWorksByDigitsKey = new Map<string, IndexedWork[]>();
+  for (let idx = 0; idx < rawWorks.length; idx++) {
+   const w = rawWorks[idx]!;
+   const parsed = parseTitle(w.display_title);
+   const indexed: IndexedWork = {
+    ...w,
+    orderIdx: idx,
+    exactKey: parsed.exactKey,
+    candidateKey: parsed.candidateKey,
+    digitsKey: digitsKeyOf(parsed.exactKey),
+    strippedKey: strippedKeyOf(parsed.exactKey)
+   };
+   worksById.set(indexed.id, indexed);
+   const exactBucket = worksByExactKey.get(indexed.exactKey);
+   if (exactBucket) exactBucket.push(indexed); else worksByExactKey.set(indexed.exactKey, [indexed]);
+   const allDigitsBucket = allWorksByDigitsKey.get(indexed.digitsKey);
+   if (allDigitsBucket) allDigitsBucket.push(indexed); else allWorksByDigitsKey.set(indexed.digitsKey, [indexed]);
+   if (indexed.has_local) {
+    if (indexed.candidateKey) {
+     const candBucket = localWorksByCandidateKey.get(indexed.candidateKey);
+     if (candBucket) candBucket.push(indexed); else localWorksByCandidateKey.set(indexed.candidateKey, [indexed]);
+    }
+    const localDigitsBucket = localWorksByDigitsKey.get(indexed.digitsKey);
+    if (localDigitsBucket) localDigitsBucket.push(indexed); else localWorksByDigitsKey.set(indexed.digitsKey, [indexed]);
+   }
+  }
+  const matchesVariant = (first: IndexedWork, second: { exactKey: string; strippedKey: string }) => {
+   if (first.strippedKey === second.strippedKey) return true;
+   const minLen = Math.min(first.exactKey.length, second.exactKey.length);
+   if (minLen < 4) return false;
+   const maxLen = Math.max(first.exactKey.length, second.exactKey.length);
+   return (minLen / maxLen >= 0.7) && (first.exactKey.includes(second.exactKey) || second.exactKey.includes(first.exactKey));
+  };
+
   const collection=this.db.prepare("SELECT id FROM archive_catalog_collections WHERE creator_id=? AND source='costuan' AND source_collection_id=?").get(creatorId,postId) as {id:number}|undefined;
+  const existingBySourceOrder = new Map<string, {id:number;work_id:number;satisfied:number}>();
+  const bindingBySourceOrder = new Map<string, {work_id:number;state:string}>();
+  if (collection) {
+   const existingRows = this.db.prepare(
+    `SELECT s.id, s.source_work_id, s.work_id, ${fulfillmentValidSql('s')} AS satisfied
+     FROM archive_catalog_source_works s WHERE s.collection_id = ?`
+   ).all(collection.id) as Array<{ id: number; source_work_id: string; work_id: number; satisfied: number }>;
+   for (const row of existingRows) {
+    existingBySourceOrder.set(String(row.source_work_id), { id: row.id, work_id: row.work_id, satisfied: row.satisfied });
+   }
+   const bindingRows = this.db.prepare(
+    `SELECT b.source_work_id, b.work_id, d.state
+     FROM archive_catalog_source_bindings b
+     JOIN archive_catalog_work_decisions d ON d.id = b.decision_id
+     WHERE b.collection_id = ?`
+   ).all(collection.id) as Array<{ source_work_id: string; work_id: number; state: string }>;
+   for (const row of bindingRows) {
+    bindingBySourceOrder.set(String(row.source_work_id), { work_id: row.work_id, state: row.state });
+   }
+  }
   let cachedVolumeSnapshot: ReturnType<typeof volumeRegistryService.probeSnapshot> | null | undefined;
   const getVolumeSnapshot = () => {
    if (cachedVolumeSnapshot === undefined) {
@@ -103,9 +174,25 @@ export class LocalSourceReuseService {
    return cachedVolumeSnapshot;
   };
   return inputs.map((i,index)=>{
-   const base:SourceReuseResult={sourceOrder:i.sourceOrder,rawTitle:i.label,normalizedTitle:normalized[index],ruleVersion:REVIEW_RULE,status:'missing',satisfied:false,reason:'未发现可复用的同名本地作品'};
-   const localCandidates=works.filter(w=>w.has_local && isWorkTitleCandidate(w.display_title,i.label,names));
-   const existing=collection?this.db.prepare(`SELECT s.id,s.work_id,${fulfillmentValidSql('s')} AS satisfied FROM archive_catalog_source_works s WHERE collection_id=? AND source_work_id=?`).get(collection.id,i.sourceOrder) as {id:number;work_id:number;satisfied:number}|undefined:undefined;
+   const parsedInput = parsedInputs[index]!;
+   const base:SourceReuseResult={sourceOrder:i.sourceOrder,rawTitle:i.label,normalizedTitle:parsedInput.exactKey,ruleVersion:REVIEW_RULE,status:'missing',satisfied:false,reason:'未发现可复用的同名本地作品'};
+   // Equivalent to works.filter(w => w.has_local && isWorkTitleCandidate(w.display_title, i.label, names))
+   const localCandidateMap = new Map<number, IndexedWork>();
+   if (parsedInput.candidateKey) {
+    for (const w of localWorksByCandidateKey.get(parsedInput.candidateKey) ?? []) {
+     localCandidateMap.set(w.orderIdx, w);
+    }
+   }
+   for (const w of localWorksByDigitsKey.get(parsedInput.digitsKey) ?? []) {
+    if (!localCandidateMap.has(w.orderIdx) && matchesVariant(w, parsedInput)) {
+     localCandidateMap.set(w.orderIdx, w);
+    }
+   }
+   const localCandidates = localCandidateMap.size <= 1
+    ? [...localCandidateMap.values()]
+    : [...localCandidateMap.values()].sort((a, b) => a.orderIdx - b.orderIdx);
+
+   const existing = existingBySourceOrder.get(String(i.sourceOrder));
    // Existing identity is never replaced by a name rule. A revoked rule is held,
    // not silently recreated, even after restart or a source refresh.
    if(existing){
@@ -127,20 +214,16 @@ export class LocalSourceReuseService {
     }
     return {...base,status:revoked?'review':'existing',workId:existing.work_id,satisfied:!revoked&&!!existing.satisfied,reason:revoked?'名称关联已撤销，待人工纠正':automatic?'按唯一同名关联；本地已有，无需获取':'复用既有来源身份'};
    }
-   const binding=collection?this.db.prepare(`SELECT b.work_id,d.state FROM archive_catalog_source_bindings b JOIN archive_catalog_work_decisions d ON d.id=b.decision_id WHERE b.collection_id=? AND b.source_work_id=?`).get(collection.id,i.sourceOrder) as {work_id:number;state:string}|undefined:undefined;
+   const binding = bindingBySourceOrder.get(String(i.sourceOrder));
    if(binding?.state==='revoked')return {...base,status:'review',reason:'明确来源绑定已撤销，禁止自动重新关联'};
-   const candidates=binding?works.filter(w=>w.id===binding.work_id):works.filter(w=>normalizeWorkTitle(w.display_title,names)===base.normalizedTitle);
+   const boundWork = binding ? worksById.get(binding.work_id) : undefined;
+   const candidates = binding ? (boundWork ? [boundWork] : []) : (worksByExactKey.get(base.normalizedTitle) ?? []);
    if(!binding && localCandidates.some(w=>!candidates.some(exact=>exact.id===w.id)))
     return {...base,status:'review',candidateWorkIds:localCandidates.map(w=>w.id),reason:'发现格式或前缀不同的本地作品候选；待确认，不代表缺失或内容相同'};
    if(!binding && (counts.get(base.normalizedTitle)!==1 || candidates.length>1))return {...base,status:'review',reason:'同名冲突，完整来源清单或Work集合不唯一，待确认'};
    if(!candidates.length){
     // Suggestions only: never strip meaningful punctuation/numbers for identity.
-    const variant=works.some(w=>{
-     const other=normalizeWorkTitle(w.display_title,names),title=base.normalizedTitle;
-     if((other.match(/\d+/g)??[]).join()!==(title.match(/\d+/g)??[]).join())return false;
-     return other.replace(/[\s\p{P}]/gu,'')===title.replace(/[\s\p{P}]/gu,'') ||
-       (Math.min(other.length,title.length)>=4 && Math.min(other.length,title.length)/Math.max(other.length,title.length)>=0.7 && (other.includes(title)||title.includes(other)));
-    });
+    const variant = (allWorksByDigitsKey.get(parsedInput.digitsKey) ?? []).some((w) => matchesVariant(w, parsedInput));
     return variant?{...base,status:'review',reason:'标题可能是变体，非完全同名；仅作为候选，待确认'}:base;
    }
    const w=candidates[0];
@@ -297,8 +380,10 @@ export class LocalSourceReuseService {
  /** Called only after SourceWork insertion in the same import transaction. */
  accept(sourceId:number,result:SourceReuseResult):void{
   if(result.status==='review'){
+   const prefix = `${RULE}:source:${sourceId}:accept:`;
+   const upper = `${RULE}:source:${sourceId}:accept;`;
    this.db.prepare(`UPDATE archive_catalog_local_fulfillments SET state='stale' WHERE source_work_id=? AND state='active' AND decision_id IN
-    (SELECT id FROM archive_catalog_work_decisions WHERE decision_key LIKE ? AND kind='accept_version')`).run(sourceId,`${RULE}:source:${sourceId}:accept:%`);
+    (SELECT id FROM archive_catalog_work_decisions WHERE decision_key >= ? AND decision_key < ? AND kind='accept_version')`).run(sourceId, prefix, upper);
    return;
   }
   if(result.status!=='reuse'||!result.satisfied||!result.localWorkId||!result.workId)return;

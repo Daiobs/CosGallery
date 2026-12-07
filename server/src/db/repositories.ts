@@ -4405,11 +4405,14 @@ export const imageRepository = {
         .all(afterId, limit) as unknown as ImageRecord[];
     }
     const placeholders = volumeIds.map(() => '?').join(', ');
+    // CROSS JOIN pins images as outer table so SQLite streams strictly along images PRIMARY KEY
+    // (id > ? ORDER BY images.id ASC) with ZERO temp B-tree even when querying 1 online volume
+    // in a multi-volume database (R28-06).
     return database
       .prepare(
         `SELECT images.*
          FROM images
-         JOIN folders ON folders.id = images.folder_id
+         CROSS JOIN folders ON folders.id = images.folder_id
          WHERE images.is_deleted = 0
            AND images.id > ?
            AND folders.volume_id IN (${placeholders})
@@ -4492,7 +4495,7 @@ export const imageRepository = {
         .prepare(
           `SELECT images.relative_path, images.file_size, images.mtime_ms, images.extension
            FROM images
-           JOIN folders ON folders.id = images.folder_id
+           CROSS JOIN folders ON folders.id = images.folder_id
            WHERE images.is_deleted = 0 AND folders.volume_id = ?
            ORDER BY images.id ASC`
         )
@@ -4511,7 +4514,7 @@ export const imageRepository = {
       ? database.prepare(
           `SELECT images.id, images.relative_path, images.absolute_path
            FROM images
-           JOIN folders ON folders.id = images.folder_id
+           CROSS JOIN folders ON folders.id = images.folder_id
            WHERE images.is_deleted = 0 AND folders.volume_id = ?
            ORDER BY images.id ASC`
         )

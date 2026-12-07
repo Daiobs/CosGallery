@@ -14,7 +14,11 @@ import {
   resolveVolumeIdByRootPath
 } from '../db/storage-volume-bootstrap.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
-import { volumeRegistryService, type VolumeRuntimeInfo } from './volume-registry-service.js';
+import {
+  volumeRegistryService,
+  type VolumeRegistrySnapshot,
+  type VolumeRuntimeInfo
+} from './volume-registry-service.js';
 import { assertVolumeWritable, buildVolumeAvailabilityError } from './volume-resolver.js';
 import {
   assertPathInsideLocalIngestRoot,
@@ -142,7 +146,10 @@ export class LocalIngestDestinationService {
     private readonly libraryRoot = appConfig.galleryRoot
   ) {}
 
-  private resolveVolumeContext(volumeId: number): {
+  private resolveVolumeContext(
+    volumeId: number,
+    existingSnapshot?: VolumeRegistrySnapshot
+  ): {
     volumeId: number;
     volumeUuid: string | undefined;
     volumeName: string | undefined;
@@ -160,10 +167,12 @@ export class LocalIngestDestinationService {
         enforceRuntimeState: false
       };
     }
-    const snapshot = volumeRegistryService.probeSnapshot(this.database, {
+    const snapshot = existingSnapshot ?? volumeRegistryService.probeSnapshot(this.database, {
       fullIdentityPreflight: false,
       requireVerifiedIdentity: true,
-      readOnlyProbe: true
+      readOnlyProbe: true,
+      includeBackupProbe: false,
+      includeIndexedCounts: false
     });
     if (!snapshot.hydrated) {
       return {
@@ -239,7 +248,9 @@ export class LocalIngestDestinationService {
     const snapshot = volumeRegistryService.probeSnapshot(this.database, {
       fullIdentityPreflight: false,
       requireVerifiedIdentity: true,
-      readOnlyProbe: true
+      readOnlyProbe: true,
+      includeBackupProbe: false,
+      includeIndexedCounts: false
     });
     if (!snapshot.hydrated) {
       if (requestedVolumeId !== undefined && requestedVolumeId !== PRIMARY_VOLUME_ID) {
@@ -257,7 +268,7 @@ export class LocalIngestDestinationService {
       const defaultRow = snapshot.volumes.find((entry) => entry.volume.is_default_ingest_target === 1);
       chosenId = defaultRow?.volume.id ?? PRIMARY_VOLUME_ID;
     }
-    const ctx = this.resolveVolumeContext(chosenId);
+    const ctx = this.resolveVolumeContext(chosenId, snapshot);
     if (!ctx.info) {
       throw new LocalIngestDestinationError('VOLUME_NOT_FOUND', '指定的目标存储卷不存在', 404);
     }
@@ -718,15 +729,18 @@ export class LocalIngestDestinationService {
       throw new LocalIngestDestinationError('TARGET_PLAN_MISSING', 'The ingest job has no persisted target plan');
     }
     let resolvedVolumeId = input.targetVolumeId ?? null;
+    let cachedSnapshot: VolumeRegistrySnapshot | undefined;
     if (resolvedVolumeId === null && tableExists(this.database, 'storage_volumes')) {
-      const snapshot = volumeRegistryService.probeSnapshot(this.database, {
+      cachedSnapshot = volumeRegistryService.probeSnapshot(this.database, {
         fullIdentityPreflight: false,
         requireVerifiedIdentity: true,
-        readOnlyProbe: true
+        readOnlyProbe: true,
+        includeBackupProbe: false,
+        includeIndexedCounts: false
       });
-      if (snapshot.hydrated) {
+      if (cachedSnapshot.hydrated) {
         const canonicalTarget = await canonicalizeLocalIngestPath(input.targetPath);
-        const candidates = snapshot.volumes
+        const candidates = cachedSnapshot.volumes
           .filter((entry) => entry.volume.root_path && entry.volume.root_path !== PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER)
           .sort((a, b) => b.volume.root_path.length - a.volume.root_path.length);
         for (const entry of candidates) {
@@ -742,7 +756,7 @@ export class LocalIngestDestinationService {
         resolvedVolumeId = resolveVolumeIdByRootPath(this.database, path.dirname(path.dirname(input.targetPath))).volumeId;
       }
     }
-    const volumeCtx = this.resolveVolumeContext(resolvedVolumeId ?? PRIMARY_VOLUME_ID);
+    const volumeCtx = this.resolveVolumeContext(resolvedVolumeId ?? PRIMARY_VOLUME_ID, cachedSnapshot);
     if (input.targetVolumeUuid && volumeCtx.volumeUuid && input.targetVolumeUuid !== volumeCtx.volumeUuid) {
       throw new LocalIngestDestinationError('TARGET_PLAN_VOLUME_MISMATCH', '目标存储卷身份与原计划不匹配', 409);
     }

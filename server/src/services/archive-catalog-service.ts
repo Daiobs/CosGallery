@@ -1989,8 +1989,14 @@ export class ArchiveCatalogService {
     }
 
     const hasVolumeId = tableHasColumn(this.database, 'folders', 'volume_id');
-    // Intentionally filter ONLY `i.is_deleted = 0` (NOT `i.is_trashed = 0`) so image_count / video_count
-    // match actual on-disk media files and never bypass LocalSourceReuseService's trashed-media integrity gate.
+    const hasMediaTrashEntries = tableExists(this.database, 'media_trash_entries');
+    // Count active images PLUS actively trashed single-media items whose original files remain on disk
+    // (MediaTrashService.trash() sets BOTH is_deleted=1 AND is_trashed=1 with media_trash_entries.active=1).
+    // Including them keeps image_count / video_count equal to actual on-disk media files and preserves
+    // LocalSourceReuseService's trashed-media integrity gate.
+    const activeOrTrashedPredicate = hasMediaTrashEntries
+      ? `(i.is_deleted = 0 OR (i.is_trashed = 1 AND EXISTS (SELECT 1 FROM media_trash_entries m WHERE m.image_id = i.id AND m.active = 1)))`
+      : `i.is_deleted = 0`;
     const rows = (
       volumeId !== undefined && hasVolumeId
         ? this.database
@@ -2003,7 +2009,7 @@ export class ArchiveCatalogService {
                FROM folders AS f
                JOIN images AS i
                  ON i.folder_id = f.id
-                AND i.is_deleted = 0
+                AND ${activeOrTrashedPredicate}
                WHERE f.role = 'carousel_source'
                  AND f.volume_id = ?
                GROUP BY f.id, f.folder_path`
@@ -2019,7 +2025,7 @@ export class ArchiveCatalogService {
                FROM folders AS f
                JOIN images AS i
                  ON i.folder_id = f.id
-                AND i.is_deleted = 0
+                AND ${activeOrTrashedPredicate}
                WHERE f.role = 'carousel_source'
                GROUP BY f.id, f.folder_path`
             )

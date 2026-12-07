@@ -20,7 +20,8 @@ import { tableExists, tableHasColumn } from '../db/schema-compat.js';
 import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER, PRIMARY_VOLUME_ID, resolveVolumeIdByRootPath } from '../db/storage-volume-bootstrap.js';
 import { volumeRegistryService } from './volume-registry-service.js';
 import { remapStagingPathForVolumeRebind } from './volume-rebind-core.js';
-import { assertVolumeWritable } from './volume-resolver.js';
+import { assertVolumeWritable, assertVolumeWritableForCommitSync } from './volume-resolver.js';
+import { maintenanceOperationLock } from './maintenance-operation-lock.js';
 import { AdmissionPlanVolumeMismatchError } from './local-admission-plan-ownership.js';
 import { storageService } from './storage-service.js';
 import { shutdownCoordinator } from './shutdown-coordinator.js';
@@ -390,6 +391,7 @@ export class LocalReviewWebService {
   }
 
   private async resolveAdmissionLiveRoots(plan: AdmissionPlan): Promise<{
+    volumeId: number;
     liveGalleryRoot: string;
     liveInputRoot: string;
     liveTargetPath: (item: AdmissionPlan['items'][number]) => string;
@@ -398,6 +400,7 @@ export class LocalReviewWebService {
     if (!tableExists(this.db, 'storage_volumes')) {
       if (fold(plan.galleryRoot) !== fold(this.galleryRoot)) throw new LocalReviewError('原计划正式图库配置已变化。');
       return {
+        volumeId: plan.targetVolumeId ?? PRIMARY_VOLUME_ID,
         liveGalleryRoot: path.resolve(this.galleryRoot),
         liveInputRoot: plan.inputRoot,
         liveTargetPath: (item) => item.targetPath
@@ -413,6 +416,7 @@ export class LocalReviewWebService {
     if (!snapshot.hydrated) {
       if (fold(plan.galleryRoot) !== fold(this.galleryRoot)) throw new LocalReviewError('原计划正式图库配置已变化。');
       return {
+        volumeId: plan.targetVolumeId ?? PRIMARY_VOLUME_ID,
         liveGalleryRoot: path.resolve(this.galleryRoot),
         liveInputRoot: plan.inputRoot,
         liveTargetPath: (item) => item.targetPath
@@ -463,6 +467,7 @@ export class LocalReviewWebService {
       !sameRoot
     );
     return {
+      volumeId,
       liveGalleryRoot,
       liveInputRoot,
       liveTargetPath: (item) => path.join(liveGalleryRoot, plan.creatorDirectory, item.sourceRelativePath)
@@ -551,7 +556,12 @@ export class LocalReviewWebService {
       AND id<>? LIMIT 1`).get(creatorId, target.kind === 'stage3' ? target.jobId : -1)) throw new LocalReviewError('同博主仍有活动入库，未处理文件。');
   }
 
-  private async moveSelected(row: Row, baseline: Baseline, confirmation: Confirmation) {
+  private async moveSelected(
+    row: Row,
+    baseline: Baseline,
+    confirmation: Confirmation,
+    liveGalleryGuard?: { volumeId: number; expectedLiveRoot: string }
+  ) {
     const target = localReviewTargetSchema.parse(JSON.parse(row.target_json));
     for (const choice of confirmation.choices.filter(value => value.action === 'quarantine')) {
       this.assertIdle(target, row.creator_id);
@@ -573,12 +583,24 @@ export class LocalReviewWebService {
       if (from) {
         if (action.state === 'moved') throw new LocalReviewError('已移出的文件重新出现；不能重复处理。');
         if (!same(await fingerprint(baseline.root, choice.relativePath), file.fingerprint)) throw new LocalReviewError('文件在操作前被替换。');
-        await fs.mkdir(path.dirname(destination), { recursive: true });
-        await safePath(baseline.quarantineRoot, destination);
-        if ((await fs.stat(path.dirname(destination), { bigint: true })).dev.toString() !== file.fingerprint.dev) throw new LocalReviewError('可恢复移出必须同卷，不执行复制后删除。');
-        this.assertIdle(target, row.creator_id);
-        if (await exists(destination)) throw new LocalReviewError('可恢复附件目标已被占用，不覆盖。');
-        await fs.rename(source, destination);
+        const performRename = async () => {
+          if (liveGalleryGuard) {
+            assertVolumeWritableForCommitSync(this.db, liveGalleryGuard.volumeId, {
+              expectedLiveRoot: liveGalleryGuard.expectedLiveRoot
+            });
+          }
+          await fs.mkdir(path.dirname(destination), { recursive: true });
+          await safePath(baseline.quarantineRoot, destination);
+          if ((await fs.stat(path.dirname(destination), { bigint: true })).dev.toString() !== file.fingerprint!.dev) throw new LocalReviewError('可恢复移出必须同卷，不执行复制后删除。');
+          this.assertIdle(target, row.creator_id);
+          if (await exists(destination)) throw new LocalReviewError('可恢复附件目标已被占用，不覆盖。');
+          await fs.rename(source, destination);
+        };
+        if (liveGalleryGuard) {
+          await maintenanceOperationLock.runExclusive(performRename);
+        } else {
+          await performRename();
+        }
       }
       if (!same(await fingerprint(baseline.quarantineRoot, path.relative(baseline.quarantineRoot, destination).split(path.sep).join('/')), file.fingerprint)) throw new LocalReviewError('可恢复位置文件证据不匹配；未登记成功。');
       this.db.prepare("UPDATE local_review_web_file_actions SET state='moved',moved_at=COALESCE(moved_at,?) WHERE session_id=? AND relative_path=?")
@@ -713,7 +735,11 @@ export class LocalReviewWebService {
               if (!same(check.fingerprint, baseline.files.find(file => file.relativePath === choice.relativePath)!.fingerprint)) throw new LocalReviewError('原件内容自审核预览后变化，未批准保留。');
             }
             this.update(sessionId, { phase: 'preserving_files' });
-            await this.moveSelected(row, baseline, confirmation);
+            const liveRoots = await this.resolveAdmissionLiveRoots(data.plan);
+            await this.moveSelected(row, baseline, confirmation, {
+              volumeId: liveRoots.volumeId,
+              expectedLiveRoot: liveRoots.liveGalleryRoot
+            });
           });
           this.update(sessionId, { recovery_json: encoded(recover) });
         }

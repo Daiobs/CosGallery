@@ -2099,6 +2099,9 @@ export class PermanentDeletionService {
         }
         if (this.countPendingRemovalOpsForVolume(volumeId) === 0) {
           this.deferredOfflineVolumes.delete(volumeId);
+          if (!report.hasUnresolvedFailures) {
+            this.verifiedCleanVolumes.add(volumeId);
+          }
         }
         return { seenJournals: [], report };
       }
