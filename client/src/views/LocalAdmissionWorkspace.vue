@@ -60,7 +60,7 @@
             <div class="toolbar">
               <label class="check"><input type="checkbox" :checked="allSelected(folder.name)" :disabled="busy||choices[folder.name].loading" @change="selectFolderDirectories(folder.name,($event.target as HTMLInputElement).checked)" />选择全部可用作品目录</label>
               <button v-if="hasInGalleryDirectories(folder.name)" type="button" data-test="select-not-in-gallery" :disabled="busy||choices[folder.name].loading" @click="selectFolderNotInGallery(folder.name)">仅选不在图库目录</button>
-              <button v-if="hasGalleryMatchDirectories(folder.name)" type="button" data-test="select-strict-new" :disabled="busy||choices[folder.name].loading" @click="selectFolderStrictNew(folder.name)">仅选纯未见目录</button>
+              <button v-if="hasGalleryMatchDirectories(folder.name)" type="button" data-test="select-strict-new" title="跳过正式图库已有目录与标题精确命中项；保留未见与标题相近目录供下一步人工比对，避免漏收新作" :disabled="busy||choices[folder.name].loading" @click="selectFolderStrictNew(folder.name)">跳过图库已有与精确命中</button>
               <span>{{ choices[folder.name].directories.length }} 个已选</span>
             </div>
             <div v-if="hasDirectoryGalleryStatus(folder.name)||choices[folder.name].available.length>8" class="toolbar dir-filter-bar">
@@ -123,7 +123,7 @@
           <p v-if="!itemsLoading&&!filteredReviewEntries.length" role="status">{{ reviewFilter==='pending'?(hasLaterCompletion?'当前筛选没有待处理项；后续已完成项目可通过上方入口查看，原历史不会再次执行。':'当前范围没有待处理项，可查看已选入库作品后统一确认。'):'没有符合筛选的目录。' }}</p>
           <article v-for="row in visibleReviewEntries" :key="`${row.context.batch.id}:${row.item.key}`" class="review-row" :class="{'focused-peer':focusedItemKey===`${row.context.batch.id}:${row.item.key}`}" :data-item-key="row.item.key">
             <div class="heading"><strong>{{ row.context.batch.creatorName }}</strong><span class="hint">{{ isAdmissionCompletedLater(row.item)?'后续已完成':admissionActionLabels[row.context.actions[row.item.key].action] }}</span></div>
-            <AdmissionItemEditor v-model="row.context.actions[row.item.key]" :item="row.item" :creator-id="row.context.batch.creatorId" :peers="entriesFor(row.context)" :selected-work="row.context.works[row.item.key]" :locked="locked" :accept-existing-version="acceptsExistingVersion(row.context.batch.id)" :recycle-ads="recyclesAds(row.context.batch.id)" @select-work="row.context.works[row.item.key]=$event" @change="changeReviewItem(row)" @keep-skip-peers="handleKeepSkipPeers(row)" @focus-peer="handleFocusPeer(row.context.batch.id,$event)" />
+            <AdmissionItemEditor v-model="row.context.actions[row.item.key]" :item="row.item" :creator-id="row.context.batch.creatorId" :batch-id="row.context.batch.id" :peers="entriesFor(row.context)" :selected-work="row.context.works[row.item.key]" :locked="locked" :accept-existing-version="acceptsExistingVersion(row.context.batch.id)" :recycle-ads="recyclesAds(row.context.batch.id)" @select-work="row.context.works[row.item.key]=$event" @change="changeReviewItem(row)" @keep-skip-peers="handleKeepSkipPeers(row)" @focus-peer="handleFocusPeer(row.context.batch.id,$event)" />
           </article>
           <div class="pagination"><button :disabled="page<=1" @click="page--">上一页目录</button><span>第 {{ page }} / {{ Math.max(1,Math.ceil(filteredReviewEntries.length/pageSize)) }} 页 · {{ filteredReviewEntries.length }} 目录</span><button :disabled="page*pageSize>=filteredReviewEntries.length" @click="page++">下一页目录</button></div>
         </div>
@@ -164,7 +164,7 @@
 
     <div v-if="reviewPanel&&collection" class="overlay"><section class="dialog" role="dialog" v-admission-dialog="{ close: closeReviewPanel, locked: busy }" aria-modal="true" :aria-label="reviewPanel==='ads'?'广告附件':reviewPanel==='help'?'核对说明':'批次详情'" :data-test="reviewPanel==='details'?'collection-details-dialog':`review-${reviewPanel}-dialog`">
       <div class="heading"><h2>{{ reviewPanel==='ads'?'广告附件':reviewPanel==='help'?'核对说明':'批次详情' }}</h2><button :disabled="busy" @click="closeReviewPanel">关闭</button></div>
-      <AdmissionAdsPicker v-if="reviewPanel==='ads'" expanded :entries="allEntries" :locked="locked" :recycle-ads="!pending" @change="invalidateConfirmation" />
+      <AdmissionAdsPicker v-if="reviewPanel==='ads'" expanded :entries="allEntries" :locked="locked" :recycle-ads="!pending" :collection-id="collection.state==='draft'?collection.id:undefined" @change="invalidateConfirmation" @rules-changed="handleAdRulesChanged" />
       <template v-else-if="reviewPanel==='help'"><h3>文件整理与选择</h3><p>未发现候选且无目录问题的作品已预选，不代表内容已查重；人工暂缓、跳过及广告取消保持。可切到“已选入库”逐项检查。</p><p>在本批已选博主父目录内新增、改名或拆分作品目录后，使用“重新读取并核对”。会盘点并保存新预览；新增范围仍须明确核对。更换博主或父目录时，关闭说明后点击步骤条“1 选择图集”，调整后点击“下一步：检查所选图集”。原草稿和已确认计划保留。</p><p>边界提示不代表文件损坏。确认整组属于一套，可逐项选择整套接纳；确为多套时先在等待区整理。不覆盖已有作品，也不用改名掩盖冲突。</p><p>未提交选择仅保存在当前浏览器标签页；后台确认与执行记录由服务端保存。</p><AdmissionAcquisitionPolicy expanded :retry="!!pending" /></template>
       <template v-else><dl><dt>批次</dt><dd>{{ collection.id }}</dd><dt>更新时间</dt><dd>{{ time(collection.updatedAt) }}</dd><dt>历史状态</dt><dd>{{ stateLabel(collection.state) }}</dd></dl><p>查看记录不会重新执行入库，原确认计划与历史状态保留。</p><button v-if="collection.state==='draft'" :disabled="busy" @click="refreshCollection()">读取已保存状态</button></template>
     </section></div>
@@ -385,6 +385,7 @@ function undoLastBatchOp(){
   notice.value=`已撤销“${last.label}”，恢复 ${restored} 项草稿选择。`;
 }
 function invalidateConfirmation(){confirmed.value=false;adsConfirmed.value=false;saveDraft();}
+async function handleAdRulesChanged(msg:string){invalidateConfirmation();await refreshCollection(false);notice.value=msg;}
 const selectionError=computed(()=>{if(hasLaterCompletion.value)return '本历史范围已有后续完成项目，不能执行原确认计划；请查看后续结果，其余范围重新核对。';for(const entry of collection.value?.batches??[]){const context=contexts[entry.id];if(!context)return '目录摘要尚未读取完成。';const message=validateAdmissionSelection(entriesFor(context));if(message)return `${entry.creatorName}：${message}`;}return '';});
 const confirmationBlockReason=computed(()=>busy.value?'正在处理当前请求。':itemsLoading.value?'正在读取目录摘要，请等待。':hasLaterCompletion.value?'历史范围已有后续完成项目，请查看后续结果，不再执行原计划。':!allEntries.value.length?'当前预览还没有可核对的目录。':'');
 const executeBlockReason=computed(()=>busy.value?'正在提交原请求，请等待回执。':selectionError.value||(!confirmed.value?'请先确认本批目录范围与作品选择。':adsCount.value&&!adsConfirmed.value?'请确认上述具体广告文件的处理方式。':''));

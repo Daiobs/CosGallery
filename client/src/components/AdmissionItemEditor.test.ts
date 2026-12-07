@@ -152,4 +152,62 @@ describe('admission candidate review evidence',()=>{
     expect(existingModel.selectionOrigin).toBe('manual');
     wrapper2.unmount();
   });
+
+  it('PR-B B2: renders waiting-area cover, side-by-side comparison, strictly lazy sampled drawer, branch preview, and ad image preview',async()=>{
+    const previewItem:AdmissionItem={
+      ...item,
+      key:'pr-b-preview',
+      group:'D',
+      ads:[{relativePath:'site_promo.jpg',size:12345,automatic:true},{relativePath:'readme.txt',size:200}],
+      structureSummary:{
+        layout:'multi_branch',
+        root:{images:2,adImages:1,videos:0,other:1,archives:0,bytes:2000},
+        branches:[{name:'Part1',images:5,adImages:0,videos:0,other:0,archives:0,bytes:5000,maxDepth:1,nestedSubdirs:0}],
+        totalBranches:1,
+        maxDepth:1,
+        nestedArchiveCount:0
+      },
+      previewSamples:{
+        cover:{relativePath:'001.jpg',branch:null,size:1000,url:'/api/admin/local-admission/batches/b1/items/pr-b-preview/preview-image?path=001.jpg&w=320'},
+        rootSamples:[
+          {relativePath:'001.jpg',branch:null,size:1000,url:'/api/admin/local-admission/batches/b1/items/pr-b-preview/preview-image?path=001.jpg&w=320'},
+          {relativePath:'002.jpg',branch:null,size:1000,url:'/api/admin/local-admission/batches/b1/items/pr-b-preview/preview-image?path=002.jpg&w=320'}
+        ],
+        branchSamples:{
+          Part1:[{relativePath:'Part1/01.jpg',branch:'Part1',size:1000,url:'/api/admin/local-admission/batches/b1/items/pr-b-preview/preview-image?path=Part1%2F01.jpg&w=320'}]
+        },
+        totalSampled:3
+      }
+    };
+    const model=admissionAction(previewItem,'new');
+    const wrapper=mount(AdmissionItemEditor,{props:{item:previewItem,creatorId:1,batchId:'b1',peers:[],locked:false,acceptExistingVersion:true,modelValue:model}});
+
+    // Waiting cover + side-by-side comparison bar rendered; drawer samples NOT mounted until clicked
+    expect(wrapper.get('[data-test=waiting-cover]').attributes('src')).toContain('path=001.jpg');
+    expect(wrapper.find('[data-test=waiting-vs-candidate-strip]').exists()).toBe(true);
+    expect(wrapper.find('[data-test=waiting-samples-drawer]').exists()).toBe(false);
+    expect(wrapper.find('[data-test=branch-preview-strip]').exists()).toBe(false);
+
+    // Click toggle -> lazily mounts root & branch samples
+    await wrapper.get('[data-test=waiting-samples-toggle]').trigger('click');
+    expect(wrapper.find('[data-test=waiting-samples-drawer]').exists()).toBe(true);
+    expect(wrapper.findAll('[data-test=waiting-samples-drawer] [data-sample-path]')).toHaveLength(3);
+
+    // Click branch preview button -> lazily mounts branch strip
+    await wrapper.get('[data-test=preview-branch-Part1]').trigger('click');
+    expect(wrapper.find('[data-test=branch-preview-strip]').exists()).toBe(true);
+    expect(wrapper.findAll('[data-branch-sample]')).toHaveLength(1);
+
+    // Per-ad image preview button inside .item-ads (no extra inputs!)
+    expect(wrapper.findAll('.item-ads input[type=checkbox]')).toHaveLength(2);
+    expect(wrapper.findAll('[data-test=preview-ad-image]')).toHaveLength(1);
+    await wrapper.get('[data-test=preview-ad-image]').trigger('click');
+    expect(wrapper.get('.item-ads img.ad-preview-thumb').attributes('src')).toContain('site_promo.jpg');
+
+    // Error fallback on waiting cover
+    await wrapper.get('[data-test=waiting-cover]').trigger('error');
+    expect(wrapper.find('[data-test=waiting-cover]').exists()).toBe(false);
+    expect(wrapper.find('[data-test=waiting-cover-fallback]').exists()).toBe(true);
+    wrapper.unmount();
+  });
 });

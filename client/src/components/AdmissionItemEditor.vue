@@ -1,10 +1,23 @@
 <template>
   <article class="item-card" :data-test="'admission-item-'+item.key">
     <div class="item-heading">
-      <div>
-        <small>{{ item.group }} · {{ admissionGroups[item.group] }}</small>
-        <h3>{{ item.displayTitle }}</h3>
-        <p class="path">{{ item.sourceRelativePath }}</p>
+      <div class="item-title-block">
+        <img
+          v-if="waitingCover&&!failedWaitingPaths.has(waitingCover.relativePath)"
+          class="waiting-cover"
+          data-test="waiting-cover"
+          :src="waitingCover.url"
+          :alt="`${item.displayTitle} 等待区封面`"
+          loading="lazy"
+          decoding="async"
+          @error="failedWaitingPaths.add(waitingCover.relativePath)"
+        />
+        <div v-else-if="waitingCover" class="waiting-cover waiting-cover-fallback" data-test="waiting-cover-fallback" aria-hidden="true">无法预览</div>
+        <div class="item-title-meta">
+          <small>{{ item.group }} · {{ admissionGroups[item.group] }}</small>
+          <h3>{{ item.displayTitle }}</h3>
+          <p class="path">{{ item.sourceRelativePath }}</p>
+        </div>
       </div>
       <span class="item-metrics" data-test="item-media-summary">
         {{ net.netImages }} 图 · {{ net.videos }} 视频
@@ -12,6 +25,48 @@
         <small>{{ mediaSize(net.adImages>0&&net.netBytes>0?net.netBytes:net.bytes) }}<template v-if="net.adImages>0">（总 {{ mediaSize(net.bytes) }}）</template> · {{ net.other }} 附件 / 其他</small>
       </span>
     </div>
+    <div v-if="hasWaitingSamples" class="waiting-samples-bar" data-test="waiting-samples-bar">
+      <button type="button" class="samples-toggle-btn" data-test="waiting-samples-toggle" @click="showWaitingSamples=!showWaitingSamples">
+        {{ showWaitingSamples ? '收起等待区抽样图' : `抽样查看等待区图片 (${item.previewSamples!.totalSampled})` }}
+      </button>
+      <small class="hint">仅只读内存缩略图，不写入等待区或图库缓存</small>
+    </div>
+    <section v-if="showWaitingSamples&&hasWaitingSamples" class="waiting-samples-drawer" data-test="waiting-samples-drawer" aria-label="等待区只读抽样图">
+      <div v-if="item.previewSamples!.rootSamples.length" class="sample-group">
+        <strong>根目录抽样 ({{ item.previewSamples!.rootSamples.length }})</strong>
+        <div class="sample-grid">
+          <figure v-for="sample in item.previewSamples!.rootSamples" :key="sample.relativePath" class="sample-tile" :data-sample-path="sample.relativePath">
+            <img
+              v-if="!failedWaitingPaths.has(sample.relativePath)"
+              :src="sample.url"
+              :alt="sample.relativePath"
+              loading="lazy"
+              decoding="async"
+              @error="failedWaitingPaths.add(sample.relativePath)"
+            />
+            <div v-else class="sample-fallback" aria-hidden="true">无法预览</div>
+            <figcaption>{{ sample.relativePath }}</figcaption>
+          </figure>
+        </div>
+      </div>
+      <div v-for="[branchName, branchList] in waitingBranchSampleEntries" :key="branchName" class="sample-group">
+        <strong>📁 {{ branchName }} ({{ branchList.length }})</strong>
+        <div class="sample-grid">
+          <figure v-for="sample in branchList" :key="sample.relativePath" class="sample-tile" :data-sample-path="sample.relativePath">
+            <img
+              v-if="!failedWaitingPaths.has(sample.relativePath)"
+              :src="sample.url"
+              :alt="sample.relativePath"
+              loading="lazy"
+              decoding="async"
+              @error="failedWaitingPaths.add(sample.relativePath)"
+            />
+            <div v-else class="sample-fallback" aria-hidden="true">无法预览</div>
+            <figcaption>{{ sample.relativePath }}</figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
     <p v-if="item.group==='A'" class="hint">目前未找到已有作品候选，不等于已证明从未收录。可查找已有作品；确认独立时仍可选择新作品。</p>
     <p v-if="item.ads.length&&!isAdmissionSelected(model)&&!isAdmissionCompletedLater(item)" class="hint ad-readonly-note" data-test="item-ads-readonly">检测到 {{ item.ads.length }} 个广告 / 附件候选{{ net.adImages>0?`（其中 ${net.adImages} 张为自动广告图，已从正片张数扣除）`:'' }}；选择接纳后可逐项核对或取消。</p>
     <ul v-if="item.reviewIssues?.length" class="review-issues" aria-label="本项核对原因"><li v-for="issue in item.reviewIssues" :key="issue">{{ admissionReviewIssueLabels[issue] }}</li></ul>
@@ -24,7 +79,26 @@
       </div>
       <div class="structure-chips">
         <span class="structure-chip structure-root" data-test="structure-root-chip">根目录：{{ item.structureSummary.root.images }} 图 · {{ item.structureSummary.root.videos }} 视频<template v-if="item.structureSummary.root.adImages>0">（+{{ item.structureSummary.root.adImages }} 广告）</template><template v-if="item.structureSummary.root.archives>0"> · {{ item.structureSummary.root.archives }} 压缩包</template></span>
-        <span v-for="branch in visibleBranches" :key="branch.name" class="structure-chip" :data-test="`structure-branch-${branch.name}`">📁 {{ branch.name }}：{{ branch.images }} 图 · {{ branch.videos }} 视频<template v-if="branch.adImages>0">（+{{ branch.adImages }} 广告）</template><template v-if="branch.archives>0"> · {{ branch.archives }} 压缩包</template><template v-if="branch.nestedSubdirs>0"> · 含 {{ branch.nestedSubdirs }} 子目录</template><small>{{ mediaSize(branch.bytes) }}</small></span>
+        <span v-for="branch in visibleBranches" :key="branch.name" class="structure-chip" :data-test="`structure-branch-${branch.name}`">📁 {{ branch.name }}：{{ branch.images }} 图 · {{ branch.videos }} 视频<template v-if="branch.adImages>0">（+{{ branch.adImages }} 广告）</template><template v-if="branch.archives>0"> · {{ branch.archives }} 压缩包</template><template v-if="branch.nestedSubdirs>0"> · 含 {{ branch.nestedSubdirs }} 子目录</template><small>{{ mediaSize(branch.bytes) }}</small><button v-if="branchSamplesFor(branch.name).length" type="button" class="branch-preview-btn" :data-test="`preview-branch-${branch.name}`" @click="toggleBranchPreview(branch.name)">{{ expandedBranches.has(branch.name) ? '收起' : '看图' }}</button></span>
+      </div>
+      <div v-if="expandedBranchPreviewList.length" class="branch-preview-strip" data-test="branch-preview-strip">
+        <div v-for="entry in expandedBranchPreviewList" :key="entry.branch" class="sample-group">
+          <strong>📁 {{ entry.branch }} 抽样</strong>
+          <div class="sample-grid">
+            <figure v-for="sample in entry.samples" :key="sample.relativePath" class="sample-tile" :data-branch-sample="sample.relativePath">
+              <img
+                v-if="!failedWaitingPaths.has(sample.relativePath)"
+                :src="sample.url"
+                :alt="sample.relativePath"
+                loading="lazy"
+                decoding="async"
+                @error="failedWaitingPaths.add(sample.relativePath)"
+              />
+              <div v-else class="sample-fallback" aria-hidden="true">无法预览</div>
+              <figcaption>{{ sample.relativePath }}</figcaption>
+            </figure>
+          </div>
+        </div>
       </div>
       <details v-if="overflowBranches.length||item.structureSummary.branchesTruncated" class="structure-more" data-test="structure-more">
         <summary>展开其余 {{ overflowBranches.length }} 个子目录分支{{ item.structureSummary.branchesTruncated?`（共 ${item.structureSummary.totalBranches} 个分支，仅展示前 ${item.structureSummary.branches.length} 个）`:'' }}</summary>
@@ -37,6 +111,22 @@
       <button v-if="model.selectionOrigin==='scope-review'&&model.action==='defer'" type="button" data-test="scope-review-keep-deferred" @click="keepDeferred">本项保留暂缓</button>
       <section v-if="item.candidates.length||item.candidatesTruncated" class="candidate-review" aria-label="已有作品候选及依据">
         <strong>已有作品候选 · {{ item.candidates.length }} 项{{ item.candidatesTruncated?'（仅展示部分）':'' }}</strong>
+        <div v-if="waitingCover&&item.candidates.length" class="waiting-vs-candidate" data-test="waiting-vs-candidate-strip">
+          <img
+            v-if="!failedWaitingPaths.has(waitingCover.relativePath)"
+            class="candidate-cover"
+            :src="waitingCover.url"
+            :alt="`${item.displayTitle} 等待区对照图`"
+            loading="lazy"
+            decoding="async"
+            @error="failedWaitingPaths.add(waitingCover.relativePath)"
+          />
+          <div v-else class="candidate-cover candidate-cover-fallback" aria-hidden="true">无预览</div>
+          <div class="candidate-body">
+            <strong>等待区待入库：{{ item.sourceRelativePath }}</strong>
+            <small>{{ net.netImages }} 正片图 · {{ net.videos }} 视频 · {{ mediaSize(net.adImages>0&&net.netBytes>0?net.netBytes:net.bytes) }}（与下方已有库内作品封面并排对照）</small>
+          </div>
+        </div>
         <p class="hint">标题、原目录名及文件数量只能辅助核对，未比较媒体内容；精确命中也不代表同一套。版本、副标题或内部编号不同需人工判断，外站 NO 不作为作品身份。</p>
         <p v-if="item.candidatesTruncated" class="warning">候选超过展示上限，请使用“查找已有作品”缩小范围，不自动确认。</p>
         <ul class="candidate-list"><li v-for="candidate in item.candidates" :key="candidate.workId" :data-work-candidate="candidate.workId" class="candidate-row">
@@ -89,7 +179,7 @@
       </template>
       <template v-if="model.action==='same-as'"><label>同套的本博主目录<select v-model="model.sameAsKey" @change="markManual"><option :value="undefined">选择目录，不以同名自动确认</option><option v-for="peer in selectableSameAsPeers" :key="peer.item.key" :value="peer.item.key">{{ peerCandidatePaths.has(peer.item.sourceRelativePath)?'★ 候选 · ':'' }}{{ peer.item.sourceRelativePath }}</option></select></label><label class="check"><input v-model="model.primary" type="checkbox" @change="markManual" />使用本目录作为这一套的主副本，另一份保留</label></template>
       <details v-if="!['new','defer'].includes(model.action)"><summary>选择依据 / 备注</summary><label>备注<input v-model="model.reason" maxlength="2000" placeholder="记录本次依据，不默认声称逐字节相同" @input="markManual" /></label></details>
-      <details class="item-ads" v-if="item.ads.length&&isAdmissionSelected(model)"><summary>附件候选 · {{ item.ads.length }} 项（已选 {{ model.approvedAds?.length||0 }} 项）</summary><p class="hint">首次选择接纳时默认勾选全部候选；需要保留的文件请取消，重新核对后仍保留取消选择。最终确认后，勾选的具体文件{{ recycleAds?'完成索引后送入Windows回收站':'按原确认方式移至可恢复附件区' }}，不永久删除，不打开链接。</p><label v-for="ad in item.ads" :key="ad.relativePath" class="check"><input v-model="model.approvedAds" type="checkbox" :value="ad.relativePath" @change="changeAds" />{{ ad.relativePath }} · {{ mediaSize(ad.size) }}<small v-if="ad.automatic">全局已确认广告（可取消）</small></label></details>
+      <details class="item-ads" v-if="item.ads.length&&isAdmissionSelected(model)"><summary>附件候选 · {{ item.ads.length }} 项（已选 {{ model.approvedAds?.length||0 }} 项）</summary><p class="hint">首次选择接纳时默认勾选全部候选；需要保留的文件请取消，重新核对后仍保留取消选择。最终确认后，勾选的具体文件{{ recycleAds?'完成索引后送入Windows回收站':'按原确认方式移至可恢复附件区' }}，不永久删除，不打开链接。</p><div v-for="ad in item.ads" :key="ad.relativePath" class="item-ad-entry"><label class="check"><input v-model="model.approvedAds" type="checkbox" :value="ad.relativePath" @change="changeAds" /><span>{{ ad.relativePath }} · {{ mediaSize(ad.size) }}<small v-if="ad.automatic">全局已确认广告（可取消）</small></span></label><button v-if="batchId&&isImagePath(ad.relativePath)" type="button" class="ad-preview-btn" data-test="preview-ad-image" @click="toggleAdPreview(ad.relativePath)">{{ expandedAdPreviews.has(ad.relativePath) ? '收起图' : '看图' }}</button><img v-if="batchId&&expandedAdPreviews.has(ad.relativePath)&&!failedWaitingPaths.has(ad.relativePath)" class="ad-preview-thumb" :src="adPreviewUrl(ad.relativePath)" :alt="ad.relativePath" loading="lazy" decoding="async" @error="failedWaitingPaths.add(ad.relativePath)" /></div></details>
     </fieldset><p v-if="!isAdmissionCompletedLater(item)&&isAdmissionSelected(model)" class="path">实际目标：{{ item.targetPath }}</p>
   </article>
 </template>
@@ -100,10 +190,24 @@ import AdmissionCurrentDisposition from './AdmissionCurrentDisposition.vue';
 import AdmissionErrorNotice from './AdmissionErrorNotice.vue';
 import { admissionAction,admissionActionLabels,admissionGroups,admissionMatchLabels,admissionReviewIssueLabels,admissionScopeReviewReason,isAdmissionCompletedLater,isAdmissionSelected,mediaSize,rememberAdmissionAdCancellations,type AdmissionEntry } from '../utils/admission-ui';
 import { admissionStructureLayoutLabels,compareAdmissionCounts,comparePeerCounts,netAdmissionSummary } from '../utils/admission-triage';
-import type { AdmissionAction,AdmissionActionKind,AdmissionItem,AdmissionWork } from '../types/local-admission';
-const props=defineProps<{item:AdmissionItem;creatorId:number;peers:AdmissionEntry[];locked:boolean;acceptExistingVersion:boolean;selectedWork?:AdmissionWork;recycleAds?:boolean}>();
+import { waitingPreviewImageUrl } from '../api/local-admission';
+import type { AdmissionAction,AdmissionActionKind,AdmissionItem,AdmissionPreviewSample,AdmissionWork } from '../types/local-admission';
+const props=defineProps<{item:AdmissionItem;creatorId:number;batchId?:string;peers:AdmissionEntry[];locked:boolean;acceptExistingVersion:boolean;selectedWork?:AdmissionWork;recycleAds?:boolean}>();
 const model=defineModel<AdmissionAction>({required:true}),emit=defineEmits<{'select-work':[work:AdmissionWork];change:[];'keep-skip-peers':[key:string];'focus-peer':[key:string]}>(),showPicker=ref(false);
 const failedCovers=reactive(new Set<number>());
+const failedWaitingPaths=reactive(new Set<string>());
+const showWaitingSamples=ref(false);
+const expandedBranches=reactive(new Set<string>());
+const expandedAdPreviews=reactive(new Set<string>());
+const waitingCover=computed<AdmissionPreviewSample|null>(()=>props.item.previewSamples?.cover??null);
+const hasWaitingSamples=computed(()=>Boolean(props.item.previewSamples&&props.item.previewSamples.totalSampled>0));
+const waitingBranchSampleEntries=computed(()=>Object.entries(props.item.previewSamples?.branchSamples??{}).filter(([,list])=>list.length>0));
+function branchSamplesFor(branchName:string):AdmissionPreviewSample[]{return props.item.previewSamples?.branchSamples?.[branchName]??[];}
+function toggleBranchPreview(branchName:string){if(expandedBranches.has(branchName))expandedBranches.delete(branchName);else expandedBranches.add(branchName);}
+const expandedBranchPreviewList=computed(()=>[...expandedBranches].map(branch=>({branch,samples:branchSamplesFor(branch)})).filter(entry=>entry.samples.length>0));
+function isImagePath(relativePath:string):boolean{return /\.(?:jpe?g|png|webp|gif|bmp|avif|heic|heif|jfif)$/i.test(relativePath);}
+function toggleAdPreview(relativePath:string){if(expandedAdPreviews.has(relativePath))expandedAdPreviews.delete(relativePath);else expandedAdPreviews.add(relativePath);}
+function adPreviewUrl(relativePath:string):string{return props.batchId?waitingPreviewImageUrl(props.batchId,props.item.key,relativePath,240):'';}
 const net=computed(()=>netAdmissionSummary(props.item));
 const showStructureBreakdown=computed(()=>{
   const summary=props.item.structureSummary;
@@ -143,6 +247,6 @@ function selectWork(work:AdmissionWork){if(props.locked)return;model.value={...a
 .item-metrics{text-align:right;font-size:.85rem}.ad-count-note{color:#996211;opacity:.92}.ad-readonly-note{margin:.35rem 0}
 .candidate-review{margin:.7rem 0;padding:.8rem;background:#8881;border-radius:.5rem}.candidate-list{list-style:none;margin:.6rem 0 0;padding:0;max-height:26rem;overflow:auto}.candidate-list li{padding:.7rem 0;border-top:1px solid #8883;overflow-wrap:anywhere}.candidate-list p{margin:.35rem 0}
 .candidate-row{display:flex;gap:.8rem;align-items:flex-start}.candidate-cover{width:3.5rem;flex:none;aspect-ratio:2/3;object-fit:cover;border-radius:.35rem}.candidate-cover-fallback{display:grid;place-items:center;font-size:.7rem;opacity:.65;border:1px dashed #8885;background:#8881;text-align:center}.candidate-body{flex:1;min-width:0}.candidate-title-line,.peer-title-line,.peer-header{display:flex;align-items:center;flex-wrap:wrap;gap:.45rem}.peer-header{justify-content:space-between}.peer-keep-btn,.peer-actions button{font-size:.8rem;padding:.35rem .6rem}.peer-metrics{font-size:.8rem;opacity:.88}
-.item-card{padding:1rem;border:1px solid #8883;border-radius:.85rem;margin:1rem 0;min-width:0}.item-heading{display:flex;justify-content:space-between;gap:1rem;flex-wrap:wrap}h3{font-size:1rem;margin:.4rem 0}small,.hint{font-size:.78rem;line-height:1.6;opacity:.76}span small{display:block}.path{font-size:.82rem;overflow-wrap:anywhere;opacity:.8}.warning{color:#996211;background:#eeaa1110;padding:.65rem;border-radius:.5rem}.actions{display:flex;gap:.6rem;flex-wrap:wrap;align-items:center}label{display:grid;gap:.4rem;margin:.7rem 0}.check{display:flex;gap:.6rem;align-items:flex-start}fieldset{border:0;padding:0;min-width:0}button,input,select{font:inherit;border:1px solid #8884;border-radius:.5rem;padding:.55rem .75rem;background:var(--bg,#fafafa);color:inherit;max-width:100%}button{cursor:pointer}button:disabled{opacity:.4}summary{cursor:pointer}details{margin:.7rem 0}.work-selection{display:flex;gap:.8rem;margin:.8rem 0;align-items:flex-start}.work-selection div{min-width:0;overflow-wrap:anywhere}.work-selection img{width:3.5rem;aspect-ratio:2/3;object-fit:cover;border-radius:.3rem}
+.item-card{padding:1rem;border:1px solid #8883;border-radius:.85rem;margin:1rem 0;min-width:0}.item-heading{display:flex;justify-content:space-between;gap:1rem;flex-wrap:wrap}.item-title-block{display:flex;gap:.75rem;align-items:flex-start;min-width:0;flex:1}.item-title-meta{min-width:0;flex:1}.waiting-cover{width:3.4rem;flex:none;aspect-ratio:2/3;object-fit:cover;border-radius:.35rem;border:1px solid #8883}.waiting-cover-fallback{display:grid;place-items:center;font-size:.68rem;opacity:.65;border:1px dashed #8885;background:#8881;text-align:center}.waiting-samples-bar{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;margin:.45rem 0}.samples-toggle-btn,.branch-preview-btn,.ad-preview-btn{font-size:.76rem;padding:.25rem .55rem}.branch-preview-btn{margin-left:.4rem}.waiting-samples-drawer,.branch-preview-strip{margin:.5rem 0;padding:.65rem .75rem;border:1px solid #8883;border-radius:.55rem;background:rgba(136,136,136,.04);display:grid;gap:.65rem}.sample-group strong{display:block;font-size:.78rem;margin-bottom:.35rem}.sample-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(6.5rem,1fr));gap:.5rem}.sample-tile{margin:0;display:grid;gap:.25rem}.sample-tile img{width:100%;aspect-ratio:3/4;object-fit:cover;border-radius:.35rem;border:1px solid #8883;background:#8881}.sample-fallback{aspect-ratio:3/4;display:grid;place-items:center;font-size:.7rem;opacity:.65;border:1px dashed #8885;border-radius:.35rem;background:#8881}.sample-tile figcaption{font-size:.7rem;opacity:.76;overflow-wrap:anywhere}.waiting-vs-candidate{display:flex;gap:.75rem;align-items:center;padding:.55rem .65rem;margin:.5rem 0;border:1px dashed #8884;border-radius:.45rem;background:var(--bg,#fafafa)}.item-ad-entry{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;margin:.4rem 0}.item-ad-entry .check{margin:0;flex:1}.ad-preview-thumb{width:3.5rem;height:4.5rem;object-fit:cover;border-radius:.3rem;border:1px solid #8883}h3{font-size:1rem;margin:.4rem 0}small,.hint{font-size:.78rem;line-height:1.6;opacity:.76}span small{display:block}.path{font-size:.82rem;overflow-wrap:anywhere;opacity:.8}.warning{color:#996211;background:#eeaa1110;padding:.65rem;border-radius:.5rem}.actions{display:flex;gap:.6rem;flex-wrap:wrap;align-items:center}label{display:grid;gap:.4rem;margin:.7rem 0}.check{display:flex;gap:.6rem;align-items:flex-start}fieldset{border:0;padding:0;min-width:0}button,input,select{font:inherit;border:1px solid #8884;border-radius:.5rem;padding:.55rem .75rem;background:var(--bg,#fafafa);color:inherit;max-width:100%}button{cursor:pointer}button:disabled{opacity:.4}summary{cursor:pointer}details{margin:.7rem 0}.work-selection{display:flex;gap:.8rem;margin:.8rem 0;align-items:flex-start}.work-selection div{min-width:0;overflow-wrap:anywhere}.work-selection img{width:3.5rem;aspect-ratio:2/3;object-fit:cover;border-radius:.3rem}
 @media(max-width:600px){.item-metrics{text-align:left}.candidate-cover{width:3rem}}
 </style>

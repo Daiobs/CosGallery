@@ -506,4 +506,103 @@ describe('web local admission without CLI or raw identity inputs',()=>{
     expect(draftWrapper.get('[data-test=admission-item-conflict-set] select').element.value).toBe('defer');
     expect(api.executeAdmission).not.toHaveBeenCalled();
   });
+
+  it('PR-B polish #2 & B1 inline suspected ads: clusters peerClusterId adjacent in triage sort and auto-selects newly added ad rules on selected items', async () => {
+    const peerA1: AdmissionItem = {
+      ...item('peer-a1', 'C'),
+      sourceRelativePath: 'A1',
+      reviewIssues: ['batch_candidate'],
+      peerClusterId: 'cluster-alpha',
+      peerCandidates: [{ sourceRelativePath: 'A2', reasons: ['标题相近'] }]
+    };
+    const peerB1: AdmissionItem = {
+      ...item('peer-b1', 'C'),
+      sourceRelativePath: 'B1',
+      reviewIssues: ['batch_candidate'],
+      peerClusterId: 'cluster-beta',
+      peerCandidates: [{ sourceRelativePath: 'B2', reasons: ['标题相近'] }]
+    };
+    const peerA2: AdmissionItem = {
+      ...item('peer-a2', 'C'),
+      sourceRelativePath: 'A2',
+      reviewIssues: ['batch_candidate'],
+      peerClusterId: 'cluster-alpha',
+      peerCandidates: [{ sourceRelativePath: 'A1', reasons: ['标题相近'] }]
+    };
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({
+      items: [peerB1, peerA1, peerA2],
+      total: 3,
+      page: 1,
+      pageSize: 100
+    });
+    vi.mocked(api.fetchBatchSuspectedAds)
+      .mockResolvedValueOnce({
+        rulesVersion: 'sig-1',
+        scannedDirectories: 3,
+        items: [
+          {
+            filename: 'promo_single.jpg',
+            normalizedFilename: 'promo_single.jpg',
+            fileSize: 2048,
+            directoryCount: 3,
+            fileCount: 3,
+            isRiskyGenericName: false,
+            existingDisabledRuleId: 19,
+            sample: {
+              batchId: 'batch-synthetic',
+              itemKey: 'peer-a1',
+              sourceRelativePath: 'A1',
+              relativePath: 'promo_single.jpg',
+              previewUrl: '/api/admin/local-admission/batches/batch-synthetic/items/peer-a1/preview-image?path=promo_single.jpg&w=240'
+            }
+          }
+        ]
+      })
+      .mockResolvedValueOnce({ rulesVersion: 'sig-2', scannedDirectories: 3, items: [] });
+    vi.mocked(api.updateAdvertisementRule).mockResolvedValue({
+      rule: {
+        id: 19,
+        filename: 'promo_single.jpg',
+        normalizedFilename: 'promo_single.jpg',
+        matchMode: 'filename_size',
+        fileSize: 2048,
+        sha256: null,
+        isBuiltin: false,
+        isEnabled: true,
+        isRiskyGenericName: false,
+        note: '',
+        createdAt: '2026-12-07T00:00:00Z',
+        updatedAt: '2026-12-07T00:00:00Z',
+        disabledAt: null
+      },
+      rulesVersion: 'sig-2'
+    });
+
+    const { wrapper } = await render('?batch=batch-synthetic');
+    // Polish #2: cluster-alpha (A1, A2) sorted adjacent before cluster-beta (B1)
+    expect(wrapper.findAll('.review-row summary strong').map((el) => el.text())).toEqual(['A1', 'A2', 'B1']);
+
+    // Select A1 as 'new', then scan & re-enable disabled ad rule -> auto-checks promo_single.jpg on A1!
+    await wrapper.get('[data-test=admission-item-peer-a1] select').setValue('new');
+    await wrapper.get('[data-test=scan-suspected-ads]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-suspected-ad="promo_single.jpg"]').text()).toContain('重新启用规则并刷新草稿');
+
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({
+      items: [
+        { ...peerB1, ads: [{ relativePath: 'promo_single.jpg', size: 2048, automatic: true }] },
+        { ...peerA1, ads: [{ relativePath: 'promo_single.jpg', size: 2048, automatic: true }] },
+        { ...peerA2, ads: [{ relativePath: 'promo_single.jpg', size: 2048, automatic: true }] }
+      ],
+      total: 3,
+      page: 1,
+      pageSize: 100
+    });
+    await wrapper.get('[data-test=add-suspected-ad-rule]').trigger('click');
+    await flushPromises();
+
+    expect(api.updateAdvertisementRule).toHaveBeenCalledWith(19, { isEnabled: true });
+    expect((wrapper.get('[data-ad-filename="promo_single.jpg"] input').element as HTMLInputElement).checked).toBe(true);
+    expect(api.executeAdmission).not.toHaveBeenCalled();
+  });
 });

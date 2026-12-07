@@ -37,7 +37,7 @@
         <div class="actions">
           <button :disabled="busy" @click="selectAll">全选当前可接纳目录</button>
           <button v-if="hasSingleInGallery" type="button" data-test="single-select-not-in-gallery" :disabled="busy" @click="selectNotInGallery">仅选不在图库目录</button>
-          <button v-if="hasSingleGalleryMatches" type="button" data-test="single-select-strict-new" :disabled="busy" @click="selectStrictNew">仅选纯未见目录</button>
+          <button v-if="hasSingleGalleryMatches" type="button" data-test="single-select-strict-new" title="跳过正式图库已有目录与标题精确命中项；保留未见与标题相近目录供下一步人工比对，避免漏收新作" :disabled="busy" @click="selectStrictNew">跳过图库已有与精确命中</button>
           <button :disabled="busy" @click="selectedNames = []">取消选择</button>
           <span>已选 {{ selectedNames.length }} / {{ directories.items.length }} 个目录</span>
         </div>
@@ -73,9 +73,9 @@
           </div>
           <small class="hint">批量操作仅更新未提交草稿，不删除文件、不覆盖冲突、不自动合并作品；确认入库前可随时撤销或逐项修改。</small>
         </div>
-        <AdmissionAdsPicker :entries="entries" :locked="draftLocked" :recycle-ads="recycleAds" @change="adsChecked=false" />
+        <AdmissionAdsPicker :entries="entries" :locked="draftLocked" :recycle-ads="recycleAds" :batch-id="batch.state==='draft'?batch.id:undefined" @change="adsChecked=false" @rules-changed="handleAdRulesChanged" />
         <p v-if="itemsLoading">正在读取预览摘要…</p>
-        <details v-for="item in visibleItems" :key="item.key" class="review-row" :class="{'focused-peer':focusedItemKey===item.key}" :open="needsAttention(item)||focusedItemKey===item.key"><summary><strong>{{ item.sourceRelativePath }}</strong><span>{{ groups[item.group] }} · {{ actionLabels[actionFor(item).action] }}</span></summary><AdmissionItemEditor v-model="actions[item.key]" :item="item" :creator-id="creatorId" :peers="entries" :locked="draftLocked" :accept-existing-version="acceptExistingVersion" :recycle-ads="recycleAds" :selected-work="selectedWorks[item.key]" @select-work="selectedWorks[item.key]=$event" @change="adsChecked=false" @keep-skip-peers="handleKeepSkipPeers(item)" @focus-peer="handleFocusPeer($event)" /></details>
+        <details v-for="item in visibleItems" :key="item.key" class="review-row" :class="{'focused-peer':focusedItemKey===item.key}" :open="needsAttention(item)||focusedItemKey===item.key"><summary><strong>{{ item.sourceRelativePath }}</strong><span>{{ groups[item.group] }} · {{ actionLabels[actionFor(item).action] }}</span></summary><AdmissionItemEditor v-model="actions[item.key]" :item="item" :creator-id="creatorId" :batch-id="batch.id" :peers="entries" :locked="draftLocked" :accept-existing-version="acceptExistingVersion" :recycle-ads="recycleAds" :selected-work="selectedWorks[item.key]" @select-work="selectedWorks[item.key]=$event" @change="adsChecked=false" @keep-skip-peers="handleKeepSkipPeers(item)" @focus-peer="handleFocusPeer($event)" /></details>
         <div class="actions"><button :disabled="page <= 1" @click="page--">上一页目录</button><span>共 {{ filteredItems.length }} 目录 · 第 {{ page }} / {{ Math.max(1, Math.ceil(filteredItems.length / pageSize)) }} 页</span><button :disabled="page * pageSize >= filteredItems.length" @click="page++">下一页目录</button></div>
         <AdmissionAcquisitionPolicy :retry="!!pending" />
 
@@ -240,8 +240,13 @@ const filteredItems = computed(() => {
   indexed.sort((a, b) => {
     const attnDiff = Number(needsAttention(b.item)) - Number(needsAttention(a.item));
     if (attnDiff !== 0) return attnDiff;
-    const prioDiff = triagePriority(a.item) - triagePriority(b.item);
-    if (prioDiff !== 0) return prioDiff;
+    const pa = triagePriority(a.item), pb = triagePriority(b.item);
+    if (pa !== pb) return pa - pb;
+    if (pa === 2) {
+      const ca = a.item.peerClusterId ?? '';
+      const cb = b.item.peerClusterId ?? '';
+      if (ca !== cb) return ca.localeCompare(cb);
+    }
     return a.idx - b.idx;
   });
   return indexed.map(x => x.item);
@@ -340,6 +345,7 @@ function confirmNewGroup() { if(draftLocked.value)return; for(const item of item
 function stopPoll() { if(timer)clearTimeout(timer); timer=undefined; }
 function schedulePoll() { stopPoll(); if(!active.value||disposed||!pageActive||!routeCurrent.value||pollFailures.value>=3)return; timer=setTimeout(()=>void refreshBatch(true),2500); }
 async function loadItems(id: string, current = generation) {
+  const previousAdsByKey = new Map(items.value.map(item => [item.key, new Set(item.ads.map(ad => ad.relativePath))]));
   itemsLoading.value=true;
   try {
     const all: AdmissionItem[]=[];let next=1,total=Infinity;
@@ -354,7 +360,19 @@ async function loadItems(id: string, current = generation) {
       if(actions[item.key]) {
         if(batch.value?.state==='draft'&&!pending.value) {
           const allowed=new Set(item.ads.map(ad=>ad.relativePath));
-          actions[item.key].approvedAds=(actions[item.key].approvedAds??[]).filter(relativePath=>allowed.has(relativePath));
+          const retained=(actions[item.key].approvedAds??[]).filter(relativePath=>allowed.has(relativePath));
+          if(['new','existing','same-as'].includes(actions[item.key].action)) {
+            const prevAds=previousAdsByKey.get(item.key);
+            const cancelled=new Set(actions[item.key].cancelledAds??[]);
+            if(prevAds) {
+              for(const ad of item.ads) {
+                if(!prevAds.has(ad.relativePath)&&!cancelled.has(ad.relativePath)&&!retained.includes(ad.relativePath)) {
+                  retained.push(ad.relativePath);
+                }
+              }
+            }
+          }
+          actions[item.key].approvedAds=retained;
         }
         continue;
       }
@@ -401,6 +419,7 @@ async function saveRoot() {
 async function loadSources(next=1) { const current=generation,id=creatorId.value;try { const result=await fetchSourceEvidence(id,next);if(current!==generation||disposed)return; const confirmed=result.items.filter(source=>source.identityState==='confirmed'&&source.creatorId===creatorId.value); sources.value=next===1?confirmed:[...sources.value,...confirmed]; sourcePage.value=next; sourceHasMore.value=next*result.limit<result.total; } catch(cause) { if(current!==generation||disposed)return;notice.value=`可选来源资料暂时无法读取，可先本地接纳：${cause instanceof Error?cause.message:'网络错误'}`; } }
 async function openBatch(id: string) { showCompletedResults.value=false;error.value=''; stopPoll(); const current=++generation;batch.value=null;items.value=[];directories.value=null;pending.value=null;undoStack.value=[];focusedItemKey.value='';page.value=1;group.value='all';issueFilter.value='all';sortMode.value='triage';confirmChecked.value=false;adsChecked.value=false; try { const result=await api.fetchAdmissionBatch(id); if(current!==generation||disposed)return; if(result.creatorId!==creatorId.value)throw new Error('批次不属于当前博主'); if(result.collectionId){await router.replace({name:'local-admission-workspace',query:admissionScopeQuery(route.query,{collection:result.collectionId}),hash:route.hash});return;}batch.value=result;repreviewKeys.value=[]; creatorName.value=result.creatorName; for(const key of Object.keys(actions))delete actions[key]; for(const key of Object.keys(selectedWorks))delete selectedWorks[key]; await loadItems(id,current); if(current!==generation||disposed)return;restorePending(); if(result.state!=='draft')rememberPending(null); await router.replace({query:admissionScopeQuery(route.query,{batch:id}),hash:typeof route.query.batch==='string'&&route.query.batch!==id?'':route.hash}); pollFailures.value=0;schedulePoll(); } catch(cause) { if(current===generation)error.value=cause instanceof Error?cause.message:'批次读取失败'; } }
 async function refreshBatch(poll=false) { if(!batch.value)return; const id=batch.value.id,current=generation; try { const result=await api.fetchAdmissionBatch(id); if(current!==generation||disposed)return; const changed=batch.value.updatedAt!==result.updatedAt||batch.value.state!==result.state||JSON.stringify(batch.value.totals)!==JSON.stringify(result.totals)||JSON.stringify(batch.value.currentTotals)!==JSON.stringify(result.currentTotals);batch.value=result; pollFailures.value=0; if(result.state!=='draft')rememberPending(null); if(!poll||changed)await loadItems(id,current); schedulePoll(); } catch(cause) { if(current!==generation)return; pollFailures.value++; if(!poll||pollFailures.value>=3)error.value=cause instanceof Error?cause.message:'状态读取失败'; schedulePoll(); } }
+async function handleAdRulesChanged(msg:string) { adsChecked.value=false; confirmChecked.value=false; await refreshBatch(false); notice.value=msg; }
 async function preview() {
   if(busy.value||tooManyDirectoriesReason.value)return; const token=++mutationToken; busy.value=true;error.value='';
   try {

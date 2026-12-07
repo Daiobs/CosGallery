@@ -14,6 +14,7 @@ import { runAdmissionExclusive } from './local-admission-lock.js';
 import { extractWorkDisplayTitle } from '../utils/work-title.js';
 import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js';
 import { isAdmissionAdvertisementCandidate, isKnownAdvertisementImage } from '../utils/local-advertisements.js';
+import { loadAdvertisementRulesSnapshot } from './local-advertisement-rules-service.js';
 import { recycleBinAdapter, type RecycleBinAdapter } from './recycle-bin-adapter.js';
 import { assertNoLaterAdmissionCompletion } from './local-admission-later-completion.js';
 import { assertNewAdmissionOwnership, admissionItemOwnershipGuard, foreignCaseCheckpointGuard, AdmissionPlanVolumeMismatchError } from './local-admission-plan-ownership.js';
@@ -305,6 +306,7 @@ export class LocalFolderAdmissionService {
     const aliases=this.db.prepare('SELECT alias FROM archive_catalog_creator_aliases WHERE creator_id=?').all(input.creatorId) as {alias:string}[];
     const destination=new LocalIngestDestinationService(this.db,this.galleryRoot);
     const items=[];let creatorDirectory='';let resolvedGalleryRoot=this.galleryRoot;let resolvedVolumeId:number|undefined;let resolvedVolumeUuid:string|undefined;
+    const adMatcher=loadAdvertisementRulesSnapshot(this.db);
     for(const name of input.directories){
       leaf.parse(name);const source=path.join(input.inputRoot,name);
       await assertPathInsideLocalIngestRoot(input.inputRoot,source,{directChild:true});
@@ -329,7 +331,7 @@ export class LocalFolderAdmissionService {
       const existingRelations=this.db.prepare(`SELECT l.id localWorkId,l.work_id workId,l.post_id postId,l.identity_policy identityPolicy,w.display_title canonicalTitle
         FROM archive_catalog_local_works l LEFT JOIN archive_catalog_works w ON w.id=l.work_id WHERE l.absolute_path=?`).all(targetPath);
       items.push({key:randomUUID(),sourceRelativePath:name,targetPath,displayTitle,manifest,identity:{kind:'new'},reason:'',localOnly:false,acceptExistingVersion:input.acceptExistingVersion??false,excludeSourceIds:[],primary:false,
-        approvedAds:manifest.filter(e=>e.kind==='image'&&isKnownAdvertisementImage(e.relativePath)).map(e=>e.relativePath),
+        approvedAds:manifest.filter(e=>e.kind==='image'&&isKnownAdvertisementImage(e.relativePath,{fileSize:e.size,matcher:adMatcher})).map(e=>e.relativePath),
         review:{candidates,existingRelations,conflicts:await exists(targetPath)?['target exists']:[],summary:{images:manifest.filter(x=>x.kind==='image').length,videos:manifest.filter(x=>x.kind==='video').length,other:manifest.filter(x=>x.kind==='other').length,bytes:manifest.reduce((n,x)=>n+x.size,0)}}});
     }
     return {version:1,planId:randomUUID(),confirmed:false,creatorId:input.creatorId,...(input.sourceEvidenceId!==undefined?{sourceEvidenceId:input.sourceEvidenceId}:{}),...(resolvedVolumeId!==undefined&&resolvedVolumeUuid?{targetVolumeId:resolvedVolumeId,targetVolumeUuid:resolvedVolumeUuid}:{}),inputRoot:path.resolve(input.inputRoot),galleryRoot:path.resolve(resolvedGalleryRoot),creatorDirectory,items};
@@ -346,6 +348,7 @@ export class LocalFolderAdmissionService {
     if(isSameOrNestedPath(plan.inputRoot,plan.galleryRoot)||isSameOrNestedPath(plan.galleryRoot,plan.inputRoot))throw Error('Roots overlap');
     if(isSameOrNestedPath(plan.inputRoot,volumeCtx.liveGalleryRoot)||isSameOrNestedPath(volumeCtx.liveGalleryRoot,plan.inputRoot))throw Error('Roots overlap');
     const keys=new Set<string>(),targets=new Set<string>();
+    const adMatcher=loadAdvertisementRulesSnapshot(this.db);
     for(const item of plan.items){
       assertPathNotRemoved(this.db,item.targetPath);
       const liveTarget=this.liveTargetPath(volumeCtx.liveGalleryRoot,plan,item);
@@ -368,7 +371,7 @@ export class LocalFolderAdmissionService {
       if(cmp(path.resolve(item.targetPath))!==cmp(expected))throw Error('Target must preserve original directory name');
       for(const ad of item.approvedAds){
         const entry=item.manifest.find(e=>e.relativePath===ad);
-        if(!entry||!isAdmissionAdvertisementCandidate(entry))throw Error('Advertisement exclusion must be an explicit existing TXT/URL or known advertisement image entry');
+        if(!entry||!isAdmissionAdvertisementCandidate(entry,adMatcher,{includeHistorical:true}))throw Error('Advertisement exclusion must be an explicit existing TXT/URL or known advertisement image entry');
       }
       if(new Set(item.approvedAds).size!==item.approvedAds.length)throw Error('Duplicate advertisement approval');
       if(!item.manifest.some(e=>['image','video'].includes(e.kind)&&!item.approvedAds.includes(e.relativePath)))throw Error('No supported media remains after advertisement exclusion');

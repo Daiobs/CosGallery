@@ -251,7 +251,8 @@ function mountSettingsView() {
       stubs: {
         ConfirmDialog: true,
         ApplicationRecoveryPanel: true,
-        StorageVolumesPanel: true
+        StorageVolumesPanel: true,
+        AdvertisementRulesPanel: true
       }
     }
   });

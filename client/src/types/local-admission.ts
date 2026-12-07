@@ -127,10 +127,78 @@ export interface AdmissionExecutionTotals {
   total: number; selected: number; completed: number; skipped: number; deferred: number;
   review?: number; dependency?: number; unstarted?: number;
 }
+export interface AdmissionPreviewSample {
+  relativePath: string;
+  branch: string | null;
+  size: number;
+  url: string;
+}
+export interface AdmissionPreviewSamples {
+  cover: AdmissionPreviewSample | null;
+  rootSamples: AdmissionPreviewSample[];
+  branchSamples: Record<string, AdmissionPreviewSample[]>;
+  totalSampled: number;
+}
+export type AdvertisementRuleMatchMode = 'filename_size' | 'filename_only';
+export interface LocalAdvertisementRule {
+  id: number;
+  filename: string;
+  normalizedFilename: string;
+  matchMode: AdvertisementRuleMatchMode;
+  fileSize: number | null;
+  sha256: string | null;
+  isBuiltin: boolean;
+  isEnabled: boolean;
+  isRiskyGenericName: boolean;
+  note: string;
+  createdAt: string;
+  updatedAt: string;
+  disabledAt: string | null;
+}
+export interface LocalAdvertisementRulesResponse {
+  rulesVersion: string;
+  items: LocalAdvertisementRule[];
+}
+export interface CreateAdvertisementRuleInput {
+  filename: string;
+  matchMode?: AdvertisementRuleMatchMode;
+  fileSize?: number | null;
+  sha256?: string | null;
+  note?: string;
+  acknowledgeNumericRisk?: boolean;
+}
+export interface UpdateAdvertisementRuleInput {
+  isEnabled?: boolean;
+  note?: string;
+}
+export interface SuspectedAdvertisementCandidate {
+  filename: string;
+  normalizedFilename: string;
+  fileSize: number;
+  directoryCount: number;
+  fileCount: number;
+  isRiskyGenericName: boolean;
+  existingDisabledRuleId: number | null;
+  sample: {
+    batchId: string;
+    itemKey: string;
+    sourceRelativePath: string;
+    relativePath: string;
+    previewUrl: string;
+  };
+}
+export interface SuspectedAdvertisementResponse {
+  rulesVersion: string;
+  scannedDirectories: number;
+  items: SuspectedAdvertisementCandidate[];
+}
 export interface AdmissionItem {
   key: string; sourceRelativePath: string; targetPath: string; displayTitle: string; group: 'A' | 'B' | 'C' | 'D';
   summary: { images: number; videos: number; other: number; bytes: number; netImages?: number; adImages?: number; adOther?: number; netBytes?: number }; candidates: AdmissionWork[];
   conflicts: string[]; ads: Array<{ relativePath: string; size: number; automatic?: boolean }>; state: string; lastError?: string | null;
+  advertisementRulesVersion?: number;
+  advertisementRulesSignature?: string;
+  previewSamples?: AdmissionPreviewSamples;
   workId?: number | null; localWorkId?: number | null; postId?: number | null;
   suggestedAction?: AdmissionAction;
   scopeReviewRequired?: true;
