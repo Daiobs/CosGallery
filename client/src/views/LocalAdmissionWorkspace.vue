@@ -385,7 +385,7 @@ function undoLastBatchOp(){
   notice.value=`已撤销“${last.label}”，恢复 ${restored} 项草稿选择。`;
 }
 function invalidateConfirmation(){confirmed.value=false;adsConfirmed.value=false;saveDraft();}
-async function handleAdRulesChanged(msg:string){invalidateConfirmation();await refreshCollection(false);notice.value=msg;}
+async function handleAdRulesChanged(msg:string){undoStack.value=[];invalidateConfirmation();await refreshCollection(false);notice.value=msg;}
 const selectionError=computed(()=>{if(hasLaterCompletion.value)return '本历史范围已有后续完成项目，不能执行原确认计划；请查看后续结果，其余范围重新核对。';for(const entry of collection.value?.batches??[]){const context=contexts[entry.id];if(!context)return '目录摘要尚未读取完成。';const message=validateAdmissionSelection(entriesFor(context));if(message)return `${entry.creatorName}：${message}`;}return '';});
 const confirmationBlockReason=computed(()=>busy.value?'正在处理当前请求。':itemsLoading.value?'正在读取目录摘要，请等待。':hasLaterCompletion.value?'历史范围已有后续完成项目，请查看后续结果，不再执行原计划。':!allEntries.value.length?'当前预览还没有可核对的目录。':'');
 const executeBlockReason=computed(()=>busy.value?'正在提交原请求，请等待回执。':selectionError.value||(!confirmed.value?'请先确认本批目录范围与作品选择。':adsCount.value&&!adsConfirmed.value?'请确认上述具体广告文件的处理方式。':''));

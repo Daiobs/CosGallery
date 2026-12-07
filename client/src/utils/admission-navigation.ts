@@ -12,6 +12,9 @@ const evidence = (item:AdmissionItem) => JSON.stringify([item.key,item.sourceRel
   ...(item.reviewIssues?.length||item.candidatesTruncated?[item.reviewIssues??[],!!item.candidatesTruncated]:[]),
   ...(item.peerCandidates?.length||item.peerCandidatesTruncated?[{peerCandidates:item.peerCandidates??[],peerCandidatesTruncated:!!item.peerCandidatesTruncated}]:[]),
   ...(item.structureSummary||item.peerClusterId?[{...(item.structureSummary?{structureSummary:item.structureSummary}:{}),...(item.peerClusterId?{peerClusterId:item.peerClusterId}:{})}]:[])]);
+const isAdsOnlyItem = (item:AdmissionItem) =>
+  item.structureSummary?.layout === 'ads_only'
+  || (item.summary.netImages === 0 && item.summary.videos === 0);
 const nonAdCoreEvidence = (item:AdmissionItem) => JSON.stringify([
   item.key,
   item.sourceRelativePath,
@@ -28,7 +31,8 @@ const nonAdCoreEvidence = (item:AdmissionItem) => JSON.stringify([
   !!item.candidatesTruncated,
   item.peerCandidates ?? [],
   !!item.peerCandidatesTruncated,
-  item.peerClusterId ?? ''
+  item.peerClusterId ?? '',
+  isAdsOnlyItem(item)
 ]);
 const savedEntry = ({batchId,creatorId,item,action,work}:DraftEntry):SavedEntry => ({batchId,creatorId,key:item.key,evidence:evidence(item),coreEvidence:nonAdCoreEvidence(item),sourceRelativePath:item.sourceRelativePath,ads:item.ads,action,work});
 export function lastAdmissionCollection():string|null {
@@ -71,9 +75,9 @@ function carrySavedChoices(saved:SavedEntry[],entries:DraftEntry[],validateStore
         const sameSource=(value.sourceRelativePath??(Array.isArray(previousEvidence)?previousEvidence[1]:undefined))===entry.item.sourceRelativePath;
         const previousAds=Array.isArray(value.ads)?value.ads:(Array.isArray(previousEvidence)&&Array.isArray(previousEvidence[9])?previousEvidence[9]:[]);
         const nextCore=nonAdCoreEvidence(entry.item);
-        // If ONLY ad candidates / derived ad metrics changed (no group, candidate, conflict, or boundary warning change),
+        // If ONLY ad candidates / derived ad metrics changed (no group, candidate, conflict, ads_only, or boundary warning change),
         // preserve the user's explicit selection while reconciling approvedAds and preserving manual cancellations.
-        if(sameSource&&value.coreEvidence&&value.coreEvidence===nextCore){
+        if(sameSource&&value.coreEvidence&&value.coreEvidence===nextCore&&!isAdsOnlyItem(entry.item)){
           if(validateStored){
             if(value.action.action==='existing'&&(!Number.isSafeInteger(value.action.workId)||value.work?.workId!==value.action.workId))return [];
             if(!Array.isArray(value.action.acceptSourceIds)||!value.action.acceptSourceIds.every((sourceId:unknown)=>Number.isSafeInteger(sourceId)&&value.work?.sources?.some((source:{sourceWorkId:number})=>source.sourceWorkId===sourceId)))return [];

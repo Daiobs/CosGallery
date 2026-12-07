@@ -1291,21 +1291,16 @@ export class LocalAdmissionWebService {
       return {rulesVersion:adMatcher.signature,scannedDirectories:0,items:[]};
     }
     const disabledBySizeKey=new Map<string,number>();
-    const disabledByNameKey=new Map<string,number>();
     if(tableExists(this.db,'local_advertisement_rules')){
       const disabledRows=this.db.prepare(
-        `SELECT id, normalized_filename, match_mode, file_size
+        `SELECT id, normalized_filename, file_size
          FROM local_advertisement_rules
-         WHERE is_enabled = 0
+         WHERE is_enabled = 0 AND match_mode = 'filename_size' AND file_size IS NOT NULL
          ORDER BY id ASC`
-      ).all() as Array<{id:number;normalized_filename:string;match_mode:string;file_size:number|null}>;
+      ).all() as Array<{id:number;normalized_filename:string;file_size:number}>;
       for(const row of disabledRows){
-        if(row.match_mode==='filename_size'&&row.file_size!=null){
-          const key=`${row.normalized_filename}\0${Number(row.file_size)}`;
-          if(!disabledBySizeKey.has(key))disabledBySizeKey.set(key,Number(row.id));
-        }else if(row.match_mode==='filename_only'){
-          if(!disabledByNameKey.has(row.normalized_filename))disabledByNameKey.set(row.normalized_filename,Number(row.id));
-        }
+        const key=`${row.normalized_filename}\0${Number(row.file_size)}`;
+        if(!disabledBySizeKey.has(key))disabledBySizeKey.set(key,Number(row.id));
       }
     }
 
@@ -1383,7 +1378,7 @@ export class LocalAdmissionWebService {
           directoryCount:bucket.directories.size,
           fileCount:bucket.fileCount,
           isRiskyGenericName:isRiskyGenericImageFilename(bucket.filename),
-          existingDisabledRuleId:disabledBySizeKey.get(sizeKey)??disabledByNameKey.get(bucket.normalizedFilename)??null,
+          existingDisabledRuleId:disabledBySizeKey.get(sizeKey)??null,
           sample:bucket.sample
         };
       });

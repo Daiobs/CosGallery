@@ -103,6 +103,7 @@ import AdmissionErrorNotice from '../components/AdmissionErrorNotice.vue';
 import { admissionExecutionSummary, admissionItemPhase, admissionQueueNotice } from '../utils/admission-execution-display';
 
 import { admissionAction, admissionPayload, isAdmissionCompletedLater, isAdmissionSafeCandidate, validateAdmissionSelection } from '../utils/admission-ui';
+import { carryRefreshedChoices, type DraftEntry } from '../utils/admission-navigation';
 import {
   admissionDirectoryStatusLabels,
   admissionReviewIssueFilterLabels,
@@ -345,7 +346,10 @@ function confirmNewGroup() { if(draftLocked.value)return; for(const item of item
 function stopPoll() { if(timer)clearTimeout(timer); timer=undefined; }
 function schedulePoll() { stopPoll(); if(!active.value||disposed||!pageActive||!routeCurrent.value||pollFailures.value>=3)return; timer=setTimeout(()=>void refreshBatch(true),2500); }
 async function loadItems(id: string, current = generation) {
-  const previousAdsByKey = new Map(items.value.map(item => [item.key, new Set(item.ads.map(ad => ad.relativePath))]));
+  const scopeCreatorId = batch.value?.creatorId ?? creatorId.value;
+  const previousEntries: DraftEntry[] = items.value
+    .filter(item => !!actions[item.key])
+    .map(item => ({ batchId: id, creatorId: scopeCreatorId, item, action: actions[item.key]!, work: selectedWorks[item.key] }));
   itemsLoading.value=true;
   try {
     const all: AdmissionItem[]=[];let next=1,total=Infinity;
@@ -356,26 +360,21 @@ async function loadItems(id: string, current = generation) {
     }
     if(current!==generation||disposed)return;
     items.value=all;
+    const carriedByKey = batch.value?.state==='draft'&&!pending.value&&previousEntries.length
+      ? new Map(carryRefreshedChoices(
+          previousEntries,
+          all.map(item => ({ batchId: id, creatorId: scopeCreatorId, item, action: actionFor(item), work: selectedWorks[item.key] }))
+        ).map(entry => [entry.key, entry]))
+      : null;
     for(const item of all) {
-      if(actions[item.key]) {
-        if(batch.value?.state==='draft'&&!pending.value) {
-          const allowed=new Set(item.ads.map(ad=>ad.relativePath));
-          const retained=(actions[item.key].approvedAds??[]).filter(relativePath=>allowed.has(relativePath));
-          if(['new','existing','same-as'].includes(actions[item.key].action)) {
-            const prevAds=previousAdsByKey.get(item.key);
-            const cancelled=new Set(actions[item.key].cancelledAds??[]);
-            if(prevAds) {
-              for(const ad of item.ads) {
-                if(!prevAds.has(ad.relativePath)&&!cancelled.has(ad.relativePath)&&!retained.includes(ad.relativePath)) {
-                  retained.push(ad.relativePath);
-                }
-              }
-            }
-          }
-          actions[item.key].approvedAds=retained;
-        }
+      const carried=carriedByKey?.get(item.key);
+      if(carried) {
+        actions[item.key]=carried.action;
+        delete selectedWorks[item.key];
+        if(carried.work)selectedWorks[item.key]=carried.work;
         continue;
       }
+      if(actions[item.key]) continue;
       const suggestion=batch.value?.state==='draft'?item.suggestedAction:undefined;
       const suggestedWork=suggestion?.action==='existing'?item.candidates.find(work=>work.workId===suggestion.workId):undefined;
       if(suggestion&&(suggestion.action!=='existing'||suggestedWork)) {
@@ -419,7 +418,7 @@ async function saveRoot() {
 async function loadSources(next=1) { const current=generation,id=creatorId.value;try { const result=await fetchSourceEvidence(id,next);if(current!==generation||disposed)return; const confirmed=result.items.filter(source=>source.identityState==='confirmed'&&source.creatorId===creatorId.value); sources.value=next===1?confirmed:[...sources.value,...confirmed]; sourcePage.value=next; sourceHasMore.value=next*result.limit<result.total; } catch(cause) { if(current!==generation||disposed)return;notice.value=`可选来源资料暂时无法读取，可先本地接纳：${cause instanceof Error?cause.message:'网络错误'}`; } }
 async function openBatch(id: string) { showCompletedResults.value=false;error.value=''; stopPoll(); const current=++generation;batch.value=null;items.value=[];directories.value=null;pending.value=null;undoStack.value=[];focusedItemKey.value='';page.value=1;group.value='all';issueFilter.value='all';sortMode.value='triage';confirmChecked.value=false;adsChecked.value=false; try { const result=await api.fetchAdmissionBatch(id); if(current!==generation||disposed)return; if(result.creatorId!==creatorId.value)throw new Error('批次不属于当前博主'); if(result.collectionId){await router.replace({name:'local-admission-workspace',query:admissionScopeQuery(route.query,{collection:result.collectionId}),hash:route.hash});return;}batch.value=result;repreviewKeys.value=[]; creatorName.value=result.creatorName; for(const key of Object.keys(actions))delete actions[key]; for(const key of Object.keys(selectedWorks))delete selectedWorks[key]; await loadItems(id,current); if(current!==generation||disposed)return;restorePending(); if(result.state!=='draft')rememberPending(null); await router.replace({query:admissionScopeQuery(route.query,{batch:id}),hash:typeof route.query.batch==='string'&&route.query.batch!==id?'':route.hash}); pollFailures.value=0;schedulePoll(); } catch(cause) { if(current===generation)error.value=cause instanceof Error?cause.message:'批次读取失败'; } }
 async function refreshBatch(poll=false) { if(!batch.value)return; const id=batch.value.id,current=generation; try { const result=await api.fetchAdmissionBatch(id); if(current!==generation||disposed)return; const changed=batch.value.updatedAt!==result.updatedAt||batch.value.state!==result.state||JSON.stringify(batch.value.totals)!==JSON.stringify(result.totals)||JSON.stringify(batch.value.currentTotals)!==JSON.stringify(result.currentTotals);batch.value=result; pollFailures.value=0; if(result.state!=='draft')rememberPending(null); if(!poll||changed)await loadItems(id,current); schedulePoll(); } catch(cause) { if(current!==generation)return; pollFailures.value++; if(!poll||pollFailures.value>=3)error.value=cause instanceof Error?cause.message:'状态读取失败'; schedulePoll(); } }
-async function handleAdRulesChanged(msg:string) { adsChecked.value=false; confirmChecked.value=false; await refreshBatch(false); notice.value=msg; }
+async function handleAdRulesChanged(msg:string) { undoStack.value=[]; adsChecked.value=false; confirmChecked.value=false; await refreshBatch(false); notice.value=msg; }
 async function preview() {
   if(busy.value||tooManyDirectoriesReason.value)return; const token=++mutationToken; busy.value=true;error.value='';
   try {

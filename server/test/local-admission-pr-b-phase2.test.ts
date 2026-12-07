@@ -430,6 +430,131 @@ describe.sequential('PR-B local admission phase 2 (B1 dynamic ad rules, B2 waiti
     expect(reEnableRes.status).toBe(200);
   });
 
+  it('B1 R2 (P1-1): suspected-ads never falls back to disabled filename_only rules and isolates exact filename_size rules from same-name feature photos', async () => {
+    const listBefore = (await (
+      await fetch(`${baseUrl}/api/admin/local-admission/ad-rules`, { headers: { cookie: adminCookie } })
+    ).json()) as {
+      items: Array<{ id: number; filename: string; matchMode: string; fileSize: number | null; isBuiltin: boolean; isEnabled: boolean }>;
+    };
+    const builtin492 = listBefore.items.find((r) => r.filename === '492.jpg' && r.matchMode === 'filename_only' && r.isBuiltin);
+    expect(builtin492).toBeDefined();
+
+    let createdSizeRuleId: number | null = null;
+    try {
+      // 1. User intentionally soft-disables built-in 492.jpg (filename_only) to protect genuine 492.jpg feature photos
+      const disableBuiltinRes = await fetch(`${baseUrl}/api/admin/local-admission/ad-rules/${builtin492!.id}`, {
+        method: 'PATCH',
+        headers: { cookie: adminCookie, 'content-type': 'application/json', 'x-foldergram-intent': '1' },
+        body: JSON.stringify({ isEnabled: false, note: '保护同名正片 492.jpg' })
+      });
+      expect(disableBuiltinRes.status).toBe(200);
+
+      // 2. Prepare two sets containing:
+      //    - exact repeated ad 492.jpg (size S)
+      //    - same-named feature photo extra/492.jpg (size S2 != S) in both sets
+      const parent = creatorName;
+      const setA = 'NO.301 精确广告回归A';
+      const setB = 'NO.302 精确广告回归B';
+      const setADir = path.join(waiting, parent, setA);
+      const setBDir = path.join(waiting, parent, setB);
+      await makeJpeg(path.join(setADir, '001.jpg'), { width: 72, height: 96, color: '#223344' });
+      await makeJpeg(path.join(setBDir, '001.jpg'), { width: 72, height: 96, color: '#443322' });
+      const adSizeS = await makeJpeg(path.join(setADir, '492.jpg'), { width: 40, height: 40, color: '#cc2222' });
+      await fs.copyFile(path.join(setADir, '492.jpg'), path.join(setBDir, '492.jpg'));
+      const featureSizeS2 = await makeJpeg(path.join(setADir, 'extra', '492.jpg'), { width: 128, height: 160, color: '#229955' });
+      await fs.mkdir(path.join(setBDir, 'extra'), { recursive: true });
+      await fs.copyFile(path.join(setADir, 'extra', '492.jpg'), path.join(setBDir, 'extra', '492.jpg'));
+      expect(featureSizeS2).not.toBe(adSizeS);
+
+      const draft = await service.preview({ creatorId, parent, directories: [setA, setB] });
+      expect(draft.items.every((i) => i.ads.length === 0)).toBe(true);
+
+      // 3. Suspected-ads MUST report existingDisabledRuleId: null (MUST NOT match disabled filename_only rule!)
+      const suspected1 = (await (
+        await fetch(`${baseUrl}/api/admin/local-admission/batches/${draft.id}/suspected-ads`, {
+          headers: { cookie: adminCookie }
+        })
+      ).json()) as {
+        items: Array<{ filename: string; fileSize: number; existingDisabledRuleId: number | null }>;
+      };
+      const candidateS = suspected1.items.find((i) => i.filename === '492.jpg' && i.fileSize === adSizeS);
+      const candidateS2 = suspected1.items.find((i) => i.filename === '492.jpg' && i.fileSize === featureSizeS2);
+      expect(candidateS).toBeDefined();
+      expect(candidateS!.existingDisabledRuleId).toBeNull();
+      expect(candidateS2).toBeDefined();
+      expect(candidateS2!.existingDisabledRuleId).toBeNull();
+
+      // 4. Create exact filename_size rule for 492.jpg + adSizeS (coexists cleanly with disabled filename_only)
+      const createSizeRes = await fetch(`${baseUrl}/api/admin/local-admission/ad-rules`, {
+        method: 'POST',
+        headers: { cookie: adminCookie, 'content-type': 'application/json', 'x-foldergram-intent': '1' },
+        body: JSON.stringify({
+          filename: '492.jpg',
+          matchMode: 'filename_size',
+          fileSize: adSizeS,
+          note: '仅匹配精确字节大小广告图'
+        })
+      });
+      expect(createSizeRes.status).toBe(201);
+      const createdSizeRule = (await createSizeRes.json()).rule as { id: number; matchMode: string; fileSize: number; isEnabled: boolean };
+      createdSizeRuleId = createdSizeRule.id;
+      expect(createdSizeRule.matchMode).toBe('filename_size');
+      expect(createdSizeRule.fileSize).toBe(adSizeS);
+      expect(createdSizeRule.isEnabled).toBe(true);
+
+      // Verify original built-in filename_only rule stays disabled
+      const listAfterCreate = (await (
+        await fetch(`${baseUrl}/api/admin/local-admission/ad-rules`, { headers: { cookie: adminCookie } })
+      ).json()) as {
+        items: Array<{ id: number; isEnabled: boolean }>;
+      };
+      expect(listAfterCreate.items.find((r) => r.id === builtin492!.id)?.isEnabled).toBe(false);
+
+      // Verify dynamic draft refresh matches ONLY 492.jpg (adSizeS) and leaves extra/492.jpg (featureSizeS2) untouched!
+      const refreshed = service.items(draft.id).items;
+      for (const rel of [setA, setB]) {
+        const refreshedItem = refreshed.find((i) => i.sourceRelativePath === rel)!;
+        expect(refreshedItem.ads.map((a) => a.relativePath)).toEqual(['492.jpg']);
+        expect(refreshedItem.summary.adImages).toBe(1);
+        expect(refreshedItem.summary.netImages).toBe(2);
+      }
+
+      // 5. Soft-disable the exact filename_size rule -> suspected-ads matches ONLY exact (filename, adSizeS), NOT featureSizeS2!
+      const disableSizeRes = await fetch(`${baseUrl}/api/admin/local-admission/ad-rules/${createdSizeRuleId}`, {
+        method: 'PATCH',
+        headers: { cookie: adminCookie, 'content-type': 'application/json', 'x-foldergram-intent': '1' },
+        body: JSON.stringify({ isEnabled: false })
+      });
+      expect(disableSizeRes.status).toBe(200);
+
+      const suspected2 = (await (
+        await fetch(`${baseUrl}/api/admin/local-admission/batches/${draft.id}/suspected-ads`, {
+          headers: { cookie: adminCookie }
+        })
+      ).json()) as {
+        items: Array<{ filename: string; fileSize: number; existingDisabledRuleId: number | null }>;
+      };
+      expect(suspected2.items.find((i) => i.filename === '492.jpg' && i.fileSize === adSizeS)?.existingDisabledRuleId).toBe(
+        createdSizeRuleId
+      );
+      expect(suspected2.items.find((i) => i.filename === '492.jpg' && i.fileSize === featureSizeS2)?.existingDisabledRuleId).toBeNull();
+    } finally {
+      // Restore built-in rule state so subsequent tests see the baseline
+      await fetch(`${baseUrl}/api/admin/local-admission/ad-rules/${builtin492!.id}`, {
+        method: 'PATCH',
+        headers: { cookie: adminCookie, 'content-type': 'application/json', 'x-foldergram-intent': '1' },
+        body: JSON.stringify({ isEnabled: true })
+      });
+      if (createdSizeRuleId != null) {
+        await fetch(`${baseUrl}/api/admin/local-admission/ad-rules/${createdSizeRuleId}`, {
+          method: 'PATCH',
+          headers: { cookie: adminCookie, 'content-type': 'application/json', 'x-foldergram-intent': '1' },
+          body: JSON.stringify({ isEnabled: false })
+        });
+      }
+    }
+  });
+
   it('B2: serves strictly read-only manifest-allowlisted WebP previews, blocks traversal/symlink/IDOR/non-draft, leaves 0 disk writes, and never locks Windows moves', async () => {
     const parent = creatorName;
     const workA = 'NO.201 预览安全正向';

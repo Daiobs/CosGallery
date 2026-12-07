@@ -117,4 +117,27 @@ describe('in-memory saved-state refresh choices',()=>{
       expect(carryRefreshedChoices([previous],[{...row,batchId:'other'},{...row,creatorId:18}])).toEqual([]);
     }
   });
+  it('downgrades selected new item to defer when refreshed item degrades to ads_only while keeping unaffected ad-only updates',()=>{
+    const prevSafe:DraftEntry={
+      ...row,
+      item:{...row.item,summary:{images:2,videos:0,other:0,bytes:200,netImages:2,adImages:0,netBytes:200}},
+      action:{...row.action,action:'new',selectionOrigin:'manual',approvedAds:[]}
+    };
+    const nextStillSafe:DraftEntry={
+      ...prevSafe,
+      item:{...prevSafe.item,ads:[{relativePath:'promo.jpg',size:50,automatic:true}],summary:{images:2,videos:0,other:0,bytes:200,netImages:1,adImages:1,netBytes:150}}
+    };
+    expect(carryRefreshedChoices([prevSafe],[nextStillSafe])[0]?.action).toMatchObject({action:'new',approvedAds:['promo.jpg']});
+
+    const nextAdsOnly:DraftEntry={
+      ...prevSafe,
+      item:{
+        ...prevSafe.item,
+        ads:[{relativePath:'promo.jpg',size:200,automatic:true}],
+        summary:{images:2,videos:0,other:0,bytes:200,netImages:0,adImages:2,netBytes:0},
+        structureSummary:{layout:'ads_only',root:{images:0,adImages:2,videos:0,other:0,archives:0,bytes:200},branches:[],totalBranches:0,maxDepth:1,nestedArchiveCount:0}
+      }
+    };
+    expect(carryRefreshedChoices([prevSafe],[nextAdsOnly])[0]?.action).toMatchObject({action:'defer',approvedAds:[]});
+  });
 });

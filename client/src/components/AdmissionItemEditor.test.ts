@@ -210,4 +210,36 @@ describe('admission candidate review evidence',()=>{
     expect(wrapper.find('[data-test=waiting-cover-fallback]').exists()).toBe(true);
     wrapper.unmount();
   });
+
+  it('PR-B R2 (P2-1): renders ad preview button only for backend-supported image extensions (.jpg/.jpeg/.png/.webp/.gif/.avif)', () => {
+    const extItem: AdmissionItem = {
+      ...item,
+      key: 'pr-b-ext',
+      ads: [
+        { relativePath: 'a.jpg', size: 100, automatic: true },
+        { relativePath: 'b.jpeg', size: 100, automatic: true },
+        { relativePath: 'c.png', size: 100, automatic: true },
+        { relativePath: 'd.webp', size: 100, automatic: true },
+        { relativePath: 'e.gif', size: 100, automatic: true },
+        { relativePath: 'f.avif', size: 100, automatic: true },
+        { relativePath: 'unsupported.bmp', size: 100 },
+        { relativePath: 'unsupported.heic', size: 100 },
+        { relativePath: 'unsupported.heif', size: 100 },
+        { relativePath: 'unsupported.jfif', size: 100 },
+        { relativePath: 'readme.txt', size: 100 }
+      ]
+    };
+    const model = admissionAction(extItem, 'new');
+    const wrapper = mount(AdmissionItemEditor, {
+      props: { item: extItem, creatorId: 1, batchId: 'b1', peers: [], locked: false, acceptExistingVersion: true, modelValue: model }
+    });
+
+    const entries = wrapper.findAll('.item-ad-entry');
+    expect(entries).toHaveLength(11);
+    const previewableNames = entries
+      .filter((entry) => entry.find('[data-test=preview-ad-image]').exists())
+      .map((entry) => entry.get('input[type=checkbox]').attributes('value'));
+    expect(previewableNames).toEqual(['a.jpg', 'b.jpeg', 'c.png', 'd.webp', 'e.gif', 'f.avif']);
+    wrapper.unmount();
+  });
 });

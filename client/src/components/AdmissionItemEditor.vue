@@ -205,7 +205,7 @@ const waitingBranchSampleEntries=computed(()=>Object.entries(props.item.previewS
 function branchSamplesFor(branchName:string):AdmissionPreviewSample[]{return props.item.previewSamples?.branchSamples?.[branchName]??[];}
 function toggleBranchPreview(branchName:string){if(expandedBranches.has(branchName))expandedBranches.delete(branchName);else expandedBranches.add(branchName);}
 const expandedBranchPreviewList=computed(()=>[...expandedBranches].map(branch=>({branch,samples:branchSamplesFor(branch)})).filter(entry=>entry.samples.length>0));
-function isImagePath(relativePath:string):boolean{return /\.(?:jpe?g|png|webp|gif|bmp|avif|heic|heif|jfif)$/i.test(relativePath);}
+function isImagePath(relativePath:string):boolean{return /\.(?:jpe?g|png|webp|gif|avif)$/i.test(relativePath);}
 function toggleAdPreview(relativePath:string){if(expandedAdPreviews.has(relativePath))expandedAdPreviews.delete(relativePath);else expandedAdPreviews.add(relativePath);}
 function adPreviewUrl(relativePath:string):string{return props.batchId?waitingPreviewImageUrl(props.batchId,props.item.key,relativePath,240):'';}
 const net=computed(()=>netAdmissionSummary(props.item));
