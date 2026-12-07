@@ -1661,6 +1661,8 @@
 
           <StorageVolumesPanel @changed="refreshHealthAndStatus" />
 
+          <AdvertisementRulesPanel />
+
           <ApplicationRecoveryPanel />
 
           <!-- Danger Zone -->
@@ -2305,6 +2307,7 @@ import { useRoute } from 'vue-router';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
 import ApplicationRecoveryPanel from '../components/ApplicationRecoveryPanel.vue';
 import StorageVolumesPanel from '../components/settings/StorageVolumesPanel.vue';
+import AdvertisementRulesPanel from '../components/settings/AdvertisementRulesPanel.vue';
 import CompanionGrantPanel from '../components/CompanionGrantPanel.vue';
 import ScanActivityContent from '../components/ScanActivityContent.vue';
 import TechnicalErrorNotice from '../components/TechnicalErrorNotice.vue';

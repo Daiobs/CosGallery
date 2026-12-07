@@ -9,6 +9,7 @@ import { readMovableImageMetadata } from '../utils/movable-image-metadata.js';
 import { assertTransportStreamVideoProbe } from '../utils/transport-stream.js';
 import { imageRetentionReason, type ImageRetentionReason } from '../utils/image-retention-diagnosis.js';
 import { isKnownAdvertisementImage } from '../utils/local-advertisements.js';
+import { loadAdvertisementRulesSnapshot } from './local-advertisement-rules-service.js';
 import { inspectReviewFiles, matchReviewInventory, normalizeReviewPath, parseReviewArchiveInventory } from './local-ingest-review-inventory.js';
 import { readReviewRecovery, reviewHash, reviewPlanHash, reviewPlanSchema, reviewRequestSchema, type LocalIngestReviewPlan, type LocalIngestReviewRequest } from './local-ingest-review-plan.js';
 import { runWithAdmissionBarrier } from './local-admission-lock.js';
@@ -2479,9 +2480,10 @@ export class LocalIngestService {
     await this.assertInside(processingPath, levelTwoRoot, 'PROCESSING_PATH_OUTSIDE_ALLOWED_ROOT', 'Second-level extraction directory');
     const targetPath = targetPlan.targetPath;
     if (await pathExists(targetPath)) throw new LocalIngestFailure('TARGET_EXISTS', 'The planned target directory already exists', true);
+    const adMatcher = loadAdvertisementRulesSnapshot(this.database);
     const binding = {
       jobId: job.id, sourceWorkId: mapping.source_work_id, archiveDownloadTaskId: mapping.archive_download_task_id,
-      sourceArchiveSha256: job.source_archive_sha256, targetPath, processingPath, levelTwoRoot
+      sourceArchiveSha256: job.source_archive_sha256, targetPath, processingPath, levelTwoRoot, adMatcher
     };
     const recovery = await readStagingMoveManifest(binding);
     if (recovery) {
@@ -2537,7 +2539,7 @@ export class LocalIngestService {
       const approval = retainedApprovals.get(comparableRelativePath(path.relative(levelTwoRoot, entry.absolutePath)));
       if (approval) {
         originals.push(entry);
-      } else if (imageAdvertisementPolicy && isKnownAdvertisementImage(entry.relativePath)) {
+      } else if (imageAdvertisementPolicy && isKnownAdvertisementImage(entry.relativePath, { fileSize: entry.size, matcher: adMatcher })) {
         ads.push(entry);
       } else if (IMAGE_EXTENSIONS.has(extension)) {
         await validateImage(entry.absolutePath);

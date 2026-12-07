@@ -1,4 +1,9 @@
-import { isAdmissionAdvertisementCandidate, isKnownAdvertisementImage } from './local-advertisements.js';
+import {
+  baselineAdvertisementRuleMatcher,
+  isAdmissionAdvertisementCandidate,
+  isKnownAdvertisementImage,
+  type AdvertisementRuleMatcher
+} from './local-advertisements.js';
 
 export interface AdmissionManifestEntry {
   relativePath: string;
@@ -79,7 +84,10 @@ export function isNestedArchiveEntry(entry: Pick<AdmissionManifestEntry, 'relati
  * Zero-I/O structural & ad-vs-feature analysis over an already-inventoried manifest.
  * Preserves original directory hierarchy semantics: never splits or merges directories.
  */
-export function analyzeAdmissionStructure(manifest: readonly AdmissionManifestEntry[]): AdmissionStructureAnalysis {
+export function analyzeAdmissionStructure(
+  manifest: readonly AdmissionManifestEntry[],
+  adMatcher: AdvertisementRuleMatcher = baselineAdvertisementRuleMatcher
+): AdmissionStructureAnalysis {
   const root = { images: 0, adImages: 0, videos: 0, other: 0, archives: 0, bytes: 0 };
   const branchMap = new Map<string, AdmissionStructureBranch>();
   const mediaDepthByBranch = new Map<string, number>();
@@ -127,8 +135,9 @@ export function analyzeAdmissionStructure(manifest: readonly AdmissionManifestEn
 
     const size = Number.isFinite(entry.size) ? Math.max(0, entry.size) : 0;
     totalBytes += size;
-    const isAdImage = entry.kind === 'image' && isKnownAdvertisementImage(normalizedPath);
-    const isAdCandidate = isAdmissionAdvertisementCandidate(entry);
+    const isAdImage =
+      entry.kind === 'image' && isKnownAdvertisementImage(normalizedPath, { fileSize: size, matcher: adMatcher });
+    const isAdCandidate = isAdmissionAdvertisementCandidate({ ...entry, size }, adMatcher);
     const isArchive = isNestedArchiveEntry(entry);
 
     if (isAdImage) {

@@ -1,5 +1,20 @@
 import { requestJson } from './http';
-import type { AdmissionBatch, AdmissionDirectories, AdmissionExecuteInput, AdmissionItem, AdmissionPage, AdmissionPreviewInput, AdmissionResumeInput, AdmissionSettings, AdmissionWork } from '../types/local-admission';
+import type {
+  AdmissionBatch,
+  AdmissionDirectories,
+  AdmissionExecuteInput,
+  AdmissionItem,
+  AdmissionPage,
+  AdmissionPreviewInput,
+  AdmissionResumeInput,
+  AdmissionSettings,
+  AdmissionWork,
+  CreateAdvertisementRuleInput,
+  LocalAdvertisementRule,
+  LocalAdvertisementRulesResponse,
+  SuspectedAdvertisementResponse,
+  UpdateAdvertisementRuleInput
+} from '../types/local-admission';
 import type { AdmissionWorkspace, AdmissionCreator, AdmissionCollection, AdmissionCollectionExecuteInput } from '../types/local-admission';
 
 const root = '/api/admin/local-admission';
@@ -28,3 +43,10 @@ export const executeAdmissionCollection = (collectionId:string,input:AdmissionCo
 export const resumeAdmissionCollection = (collectionId:string,input:AdmissionResumeInput) => send<AdmissionCollection>(`/collections/${id(collectionId)}/resume`,input);
 export const previewRemainingAdmissionCollection = (collectionId:string) => send<AdmissionCollection>(`/collections/${id(collectionId)}/remaining-preview`,{});
 export const cleanupAdmissionCollectionParents = (collectionId:string) => send<AdmissionCollection>(`/collections/${id(collectionId)}/cleanup-empty-parents`,{});
+export const fetchAdvertisementRules = () => requestJson<LocalAdvertisementRulesResponse>(`${root}/ad-rules`);
+export const createAdvertisementRule = (input: CreateAdvertisementRuleInput) => send<{ rule: LocalAdvertisementRule; rulesVersion: string }>('/ad-rules', input, 'POST');
+export const updateAdvertisementRule = (ruleId: number, input: UpdateAdvertisementRuleInput) => send<{ rule: LocalAdvertisementRule; rulesVersion: string }>(`/ad-rules/${ruleId}`, input, 'PATCH');
+export const fetchCollectionSuspectedAds = (collectionId: string) => requestJson<SuspectedAdvertisementResponse>(`${root}/collections/${id(collectionId)}/suspected-ads`);
+export const fetchBatchSuspectedAds = (batchId: string) => requestJson<SuspectedAdvertisementResponse>(`${root}/batches/${id(batchId)}/suspected-ads`);
+export const waitingPreviewImageUrl = (batchId: string, itemKey: string, relativePath: string, width = 320) =>
+  `${root}/batches/${id(batchId)}/items/${id(itemKey)}/preview-image?path=${encodeURIComponent(relativePath.replaceAll('\\', '/'))}&w=${Math.max(120, Math.min(480, Math.round(width)))}`;

@@ -1104,4 +1104,145 @@ describe('independent multi-creator admission workspace',()=>{
     expect(wrapper.get('[data-item-key="dup-p1"]').classes()).toContain('focused-peer');
     expect(wrapper.get('.pagination').text()).toContain('第 2 / 2 页');
   });
+
+  it('PR-B B1 + RSI #2: discovers suspected ads in-flow, adds rule, refreshes draft without rescan, preserves manual choices on unchanged items, and resets ads-only item to defer', async () => {
+    const manualItem: AdmissionItem = {
+      ...item('manual-keep', 'C'),
+      sourceRelativePath: '001 手工保留作品',
+      summary: { images: 5, videos: 0, other: 0, bytes: 5000, netImages: 5, adImages: 0, netBytes: 5000 },
+      ads: []
+    };
+    const adsOnlyTurnedItem: AdmissionItem = {
+      ...item('turns-ads-only', 'A'),
+      sourceRelativePath: '002 变成纯广告目录',
+      summary: { images: 1, videos: 0, other: 0, bytes: 1000, netImages: 1, adImages: 0, netBytes: 1000 },
+      ads: []
+    };
+    vi.mocked(api.fetchAdmissionCollection).mockResolvedValue({
+      ...collection(),
+      batches: [batch('a', 17)],
+      totals: { creators: 1, total: 2, selected: 0, completed: 0, skipped: 0, deferred: 2, failedCreators: 0 }
+    });
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({
+      items: [manualItem, adsOnlyTurnedItem],
+      total: 2,
+      page: 1,
+      pageSize: 100
+    });
+    vi.mocked(api.fetchCollectionSuspectedAds).mockResolvedValue({
+      rulesVersion: 'sig-1',
+      scannedDirectories: 2,
+      items: [
+        {
+          filename: 'site_banner_new.jpg',
+          normalizedFilename: 'site_banner_new.jpg',
+          fileSize: 1000,
+          directoryCount: 2,
+          fileCount: 2,
+          isRiskyGenericName: false,
+          existingDisabledRuleId: null,
+          sample: {
+            batchId: 'a',
+            itemKey: 'manual-keep',
+            sourceRelativePath: '001 手工保留作品',
+            relativePath: 'site_banner_new.jpg',
+            previewUrl: '/api/admin/local-admission/batches/a/items/manual-keep/preview-image?path=site_banner_new.jpg&w=240'
+          }
+        }
+      ]
+    });
+    vi.mocked(api.createAdvertisementRule).mockResolvedValue({
+      rule: {
+        id: 21,
+        filename: 'site_banner_new.jpg',
+        normalizedFilename: 'site_banner_new.jpg',
+        matchMode: 'filename_size',
+        fileSize: 1000,
+        sha256: null,
+        isBuiltin: false,
+        isEnabled: true,
+        isRiskyGenericName: false,
+        note: '入库核对现场发现（高频重复）',
+        createdAt: '2026-12-07T00:00:00Z',
+        updatedAt: '2026-12-07T00:00:00Z',
+        disabledAt: null
+      },
+      rulesVersion: 'sig-2'
+    });
+
+    const { wrapper } = await render('?collection=collection-one', true);
+    // User manually selects manual-keep as 'new'
+    await wrapper.get('[data-test=admission-item-manual-keep] select').setValue('new');
+    // adsOnlyTurnedItem was auto-selected as 'new'
+    expect((wrapper.get('[data-test=admission-item-turns-ads-only] select').element as HTMLSelectElement).value).toBe('new');
+
+    // Prepare refreshed backend items after rule creation:
+    // manual-keep only gains the new ad (group/warnings unchanged), whereas turns-ads-only becomes group D + ads_only warning!
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({
+      items: [
+        {
+          ...manualItem,
+          summary: { images: 5, videos: 0, other: 0, bytes: 5000, netImages: 4, adImages: 1, netBytes: 4000 },
+          ads: [{ relativePath: 'site_banner_new.jpg', size: 1000, automatic: true }]
+        },
+        {
+          ...adsOnlyTurnedItem,
+          group: 'D',
+          summary: { images: 1, videos: 0, other: 0, bytes: 1000, netImages: 0, adImages: 1, netBytes: 0 },
+          ads: [{ relativePath: 'site_banner_new.jpg', size: 1000, automatic: true }],
+          structureWarnings: ['目录中移除常见广告图后没有剩余正片'],
+          needsBoundaryReview: true,
+          reviewIssues: ['structure']
+        }
+      ],
+      total: 2,
+      page: 1,
+      pageSize: 100
+    });
+    vi.mocked(api.fetchCollectionSuspectedAds).mockResolvedValueOnce({
+      rulesVersion: 'sig-1',
+      scannedDirectories: 2,
+      items: [
+        {
+          filename: 'site_banner_new.jpg',
+          normalizedFilename: 'site_banner_new.jpg',
+          fileSize: 1000,
+          directoryCount: 2,
+          fileCount: 2,
+          isRiskyGenericName: false,
+          existingDisabledRuleId: null,
+          sample: {
+            batchId: 'a',
+            itemKey: 'manual-keep',
+            sourceRelativePath: '001 手工保留作品',
+            relativePath: 'site_banner_new.jpg',
+            previewUrl: '/api/admin/local-admission/batches/a/items/manual-keep/preview-image?path=site_banner_new.jpg&w=240'
+          }
+        }
+      ]
+    }).mockResolvedValueOnce({ rulesVersion: 'sig-2', scannedDirectories: 2, items: [] });
+
+    const adsDialog = await openAds(wrapper);
+    await flushPromises();
+    expect(adsDialog.get('[data-suspected-ad="site_banner_new.jpg"]').text()).toContain('2 套作品目录');
+    await adsDialog.get('[data-test=add-suspected-ad-rule]').trigger('click');
+    await flushPromises();
+
+    expect(api.createAdvertisementRule).toHaveBeenCalledWith({
+      filename: 'site_banner_new.jpg',
+      matchMode: 'filename_size',
+      fileSize: 1000,
+      note: '入库核对现场发现（高频重复）'
+    });
+    // Refreshed without re-scanning disk!
+    expect(api.repreviewAdmissionCollection).not.toHaveBeenCalled();
+    expect(api.executeAdmissionCollection).not.toHaveBeenCalled();
+    // Newly recognized ad is automatically checked on manual-keep
+    expect((adsDialog.get('[data-ad-filename="site_banner_new.jpg"] input').element as HTMLInputElement).checked).toBe(true);
+
+    await closeReviewDialog(wrapper);
+    // RSI #2 check: manual-keep STILL keeps user's manual 'new', while turns-ads-only safely reset to 'defer'!
+    expect((wrapper.get('[data-test=admission-item-manual-keep] select').element as HTMLSelectElement).value).toBe('new');
+    expect((wrapper.get('[data-test=admission-item-turns-ads-only] select').element as HTMLSelectElement).value).toBe('defer');
+  });
 });

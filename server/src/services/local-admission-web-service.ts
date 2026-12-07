@@ -9,7 +9,23 @@ import { LocalFolderAdmissionService, admissionPlanSchema, type AdmissionPlan } 
 import { localIngestSettingsService } from './local-ingest-settings-service.js';
 import { assertPathInsideLocalIngestRoot, isSameOrNestedPath } from '../utils/local-ingest-paths.js';
 import { LOCAL_ADMISSION_LOCK_KEY, runAdmissionCollectionExclusive } from './local-admission-lock.js';
-import { isAdmissionAdvertisementCandidate, isKnownAdvertisementImage } from '../utils/local-advertisements.js';
+import {
+  baselineAdvertisementRuleMatcher,
+  normalizeAdvertisementFilename,
+  isRiskyGenericImageFilename,
+  type AdvertisementRuleMatcher
+} from '../utils/local-advertisements.js';
+import {
+  LocalAdvertisementRulesService,
+  loadAdvertisementRulesSnapshot
+} from './local-advertisement-rules-service.js';
+import {
+  buildAdmissionPreviewSamples,
+  buildWaitingPreviewImageUrl,
+  renderWaitingPreviewImage,
+  WaitingPreviewImageError,
+  type AdmissionPreviewSamples
+} from './local-admission-preview-image-service.js';
 import { analyzeAdmissionStructure, type AdmissionStructureSummary } from '../utils/admission-structure.js';
 import { imageDerivativeVersion } from '../utils/derivative-version.js';
 import { parseWorkTitle } from '../utils/work-title.js';
@@ -87,19 +103,86 @@ type Context = {galleryRoot:string;creatorDirectory:string;parent:string;waiting
 type NextAction = {nextAction:'review_files'|'resume_plan'|'prepare_preview'|'none';nextActionReason:string};
 type Summary = {key:string;sourceRelativePath:string;targetPath:string;displayTitle:string;group:'A'|'B'|'C'|'D';
   summary:{images:number;videos:number;other:number;bytes:number;netImages?:number;adImages?:number;adOther?:number;netBytes?:number};candidates:AdmissionWorkChoice[];conflicts:string[];
-  ads:{relativePath:string;size:number;automatic?:boolean}[];advertisementRulesVersion?:number;suggestedAction?:z.input<typeof actionSchema>;
+  ads:{relativePath:string;size:number;automatic?:boolean}[];advertisementRulesVersion?:number;advertisementRulesSignature?:string;suggestedAction?:z.input<typeof actionSchema>;
   scopeReviewRequired?:boolean;
   reviewIssues?:('title_exact'|'title_similar'|'multiple_candidates'|'existing_path'|'target_conflict'|'structure'|'read_error'|'batch_candidate')[];candidatesTruncated?:boolean;
   peerCandidates?:AdmissionPeerCandidate[];peerCandidatesTruncated?:boolean;peerClusterId?:string;
-  structureWarnings?:string[];structureSummary?:AdmissionStructureSummary;needsBoundaryReview?:boolean;reviewFingerprint?:string};
+  structureWarnings?:string[];structureSummary?:AdmissionStructureSummary;needsBoundaryReview?:boolean;previewSamples?:AdmissionPreviewSamples;reviewFingerprint?:string};
+export interface SuspectedAdvertisementCandidate {
+  filename: string;
+  normalizedFilename: string;
+  fileSize: number;
+  directoryCount: number;
+  fileCount: number;
+  isRiskyGenericName: boolean;
+  existingDisabledRuleId: number | null;
+  sample: {
+    batchId: string;
+    itemKey: string;
+    sourceRelativePath: string;
+    relativePath: string;
+    previewUrl: string;
+  };
+}
 type PreparedPreview={id:string;scope:z.infer<typeof webPreviewSchema>;inputRoot:string;context:Context;items:{summary:Summary;preview:PreviewItem|null}[];titleCandidates:LocalAdmissionTitleCandidates};
-type PreparedExecution={batch:Batch;request:z.infer<typeof webExecuteSchema>;plan:AdmissionPlan|null;saved:Record<string,unknown>[]};
+type PreparedExecution={batch:Batch;request:z.infer<typeof webExecuteSchema>;plan:AdmissionPlan|null;saved:Record<string,unknown>[];adMatcher:AdvertisementRuleMatcher};
 type Collection={id:string;state:string;created_at:string;updated_at:string;confirmed_json:string|null;error:string|null;owner_pid:number|null;owner_token:string|null};
-const advertisementRulesVersion=5;
+const advertisementRulesVersion=6;
 const legacyScopeReviewReason='旧预览未记录父目录完整范围，请核对新发现目录是否属于本批作品';
-function advertisementCandidates(manifest:PreviewItem['manifest']):Summary['ads'] {
-  return manifest.filter(isAdmissionAdvertisementCandidate).map(e=>({relativePath:e.relativePath,size:e.size,
-    ...(e.kind==='image'&&isKnownAdvertisementImage(e.relativePath)?{automatic:true}:{})}));
+function advertisementCandidates(
+  manifest:PreviewItem['manifest'],
+  adMatcher:AdvertisementRuleMatcher=baselineAdvertisementRuleMatcher
+):Summary['ads'] {
+  return manifest
+    .filter(entry=>adMatcher.isActiveAdvertisementCandidate(entry))
+    .map(e=>({
+      relativePath:e.relativePath,
+      size:e.size,
+      ...(e.kind==='image'&&adMatcher.isActiveAdvertisementImage(e.relativePath,e.size)?{automatic:true}:{})
+    }));
+}
+function recomputeDraftSummaryWithAdRules(
+  summary:Summary,
+  manifest:PreviewItem['manifest'],
+  adMatcher:AdvertisementRuleMatcher
+):void {
+  const ads=advertisementCandidates(manifest,adMatcher);
+  const structure=analyzeAdmissionStructure(manifest,adMatcher);
+  summary.ads=ads;
+  summary.advertisementRulesVersion=advertisementRulesVersion;
+  summary.advertisementRulesSignature=adMatcher.signature;
+  summary.structureSummary=structure.structureSummary;
+  summary.summary={
+    ...summary.summary,
+    netImages:structure.netImages,
+    adImages:structure.adImages,
+    adOther:structure.adOther,
+    netBytes:structure.netBytes
+  };
+  const issues=new Set(summary.reviewIssues??[]);
+  if(structure.warnings.length){
+    summary.structureWarnings=structure.warnings;
+    summary.needsBoundaryReview=true;
+    issues.add('structure');
+  }else{
+    delete summary.structureWarnings;
+    delete summary.needsBoundaryReview;
+    issues.delete('structure');
+  }
+  summary.reviewIssues=[...issues];
+  const hasConflict=summary.conflicts.length>0||issues.has('target_conflict')||issues.has('read_error');
+  const hasMulti=summary.candidates.length>1||Boolean(summary.candidatesTruncated)||issues.has('multiple_candidates');
+  const hasExistingPath=issues.has('existing_path');
+  const hasBatchPeer=Boolean(summary.peerCandidates?.length||summary.peerCandidatesTruncated||issues.has('batch_candidate'));
+  let nextGroup:Summary['group']=structure.warnings.length||hasConflict||hasMulti
+    ?'D'
+    :hasExistingPath
+      ?'C'
+      :summary.candidates.length===1
+        ?(summary.candidates[0]?.matchEvidence?.level==='exact'?'B':'C')
+        :'A';
+  if(hasBatchPeer&&nextGroup!=='D')nextGroup='C';
+  summary.group=nextGroup;
 }
 function dirLookupKey(name:string):string {
   return process.platform==='win32'?name.toLocaleLowerCase():name;
@@ -925,11 +1008,11 @@ export class LocalAdmissionWebService {
   private buildCoverThumbnailUrl(coverImageId:unknown):string|null {
     if(coverImageId==null)return null;
     const cover=this.db.prepare('SELECT thumbnail_path,file_size,mtime_ms,media_type FROM images WHERE id=?').get(Number(coverImageId)) as
-      {thumbnail_path:string|null;file_size:number;mtime_ms:number;media_type:string}|undefined;
+      {thumbnail_path:string|null;file_size:number|null;mtime_ms:number|null;media_type:string|null}|undefined;
     if(!cover?.thumbnail_path)return null;
     const encoded=String(cover.thumbnail_path).replaceAll('\\','/').split('/').map(encodeURIComponent).join('/');
-    // A4: Match lazy-derivatives.ts imageDerivativeVersion() contract so /thumbnails/* serves 200 instead of 409 DERIVATIVE_VERSION_CHANGED.
-    const version=Number.isFinite(Number(cover.file_size))&&Number.isFinite(Number(cover.mtime_ms))
+    // A4 + PR-B polish: Match lazy-derivatives.ts imageDerivativeVersion() contract and guard nullable numeric columns.
+    const version=cover.file_size!=null&&cover.mtime_ms!=null&&Number.isFinite(Number(cover.file_size))&&Number.isFinite(Number(cover.mtime_ms))
       ? imageDerivativeVersion({file_size:Number(cover.file_size),mtime_ms:Number(cover.mtime_ms),media_type:String(cover.media_type||'image')},'thumbnail')
       : null;
     return `/thumbnails/${encoded}${version?`?v=${encodeURIComponent(version)}`:''}`;
@@ -965,6 +1048,7 @@ export class LocalAdmissionWebService {
     const siblings=await this.siblingEntries(inputRoot);
     if(new Set(scope.directories.map(d=>process.platform==='win32'?d.toLowerCase():d)).size!==scope.directories.length)throw new AdmissionWebError('选择了重复目录',400);
     const id=randomUUID(),items:{summary:Summary;preview:PreviewItem|null}[]=[];let creatorDirectory='';
+    const adMatcher=loadAdvertisementRulesSnapshot(this.db);
     const titleCandidates=new LocalAdmissionTitleCandidates(this.db,scope.creatorId);
     const choiceCache=new Map<number,AdmissionWorkChoice|null>();
     const getChoice=(workId:number)=>{if(!choiceCache.has(workId))choiceCache.set(workId,this.workChoice(workId,scope.creatorId));return choiceCache.get(workId);};
@@ -988,7 +1072,7 @@ export class LocalAdmissionWebService {
           if(matching.length===51)break;
         }
         const candidates=matching.slice(0,50),candidatesTruncated=matching.length>50;
-        const structure=analyzeAdmissionStructure(item.manifest);
+        const structure=analyzeAdmissionStructure(item.manifest,adMatcher);
         const warnings=structure.warnings;
         const reviewIssues:NonNullable<Summary['reviewIssues']>=[];
         if(matching.some(c=>c.matchEvidence.level==='exact'))reviewIssues.push('title_exact');
@@ -1001,7 +1085,8 @@ export class LocalAdmissionWebService {
           candidates.length===1?(candidates[0]!.matchEvidence.level==='exact'?'B':'C'):'A';
         items.push({preview:item,summary:{key:item.key,sourceRelativePath:name,targetPath:item.targetPath,displayTitle:item.displayTitle,group,
           summary:{...item.review.summary,netImages:structure.netImages,adImages:structure.adImages,adOther:structure.adOther,netBytes:structure.netBytes},
-          candidates,candidatesTruncated,reviewIssues,conflicts:item.review.conflicts,ads:advertisementCandidates(item.manifest),advertisementRulesVersion,
+          candidates,candidatesTruncated,reviewIssues,conflicts:item.review.conflicts,ads:advertisementCandidates(item.manifest,adMatcher),
+          advertisementRulesVersion,advertisementRulesSignature:adMatcher.signature,
           structureSummary:structure.structureSummary,
           ...(warnings.length?{structureWarnings:warnings,needsBoundaryReview:true}:{})}});
       } catch(e) {items.push({preview:null,summary:{key:randomUUID(),sourceRelativePath:name,targetPath:'',displayTitle:name,group:'D',
@@ -1036,7 +1121,7 @@ export class LocalAdmissionWebService {
         peerCandidates:item.summary.peerCandidates?.map(p=>({sourceRelativePath:p.sourceRelativePath,reasons:p.reasons}))??[],
         peerCandidatesTruncated:item.summary.peerCandidatesTruncated
       }:{}),
-      ads:item.summary.ads,advertisementRulesVersion,structureWarnings:item.summary.structureWarnings??[]
+      ads:item.summary.ads,advertisementRulesVersion,advertisementRulesSignature:adMatcher.signature,structureWarnings:item.summary.structureWarnings??[]
     });
     // Operational scope metadata must not invalidate unchanged per-work review facts.
     context.knownSiblingDirectories=siblings.filter(entry=>entry.directory).map(entry=>entry.name);
@@ -1149,7 +1234,9 @@ export class LocalAdmissionWebService {
   items(id:string,page=1,pageSize=24) {
     const later=laterAdmissionCompletions(this.db,[id]);
     const batch=this.get(id,later);page=Math.max(1,page);pageSize=Math.min(100,Math.max(1,pageSize));
-    const scopeReview=batch.state==='draft'?this.scopeReviewPaths(id):new Set<string>();
+    const isDraft=batch.state==='draft';
+    const adMatcher=isDraft?loadAdvertisementRulesSnapshot(this.db):null;
+    const scopeReview=isDraft?this.scopeReviewPaths(id):new Set<string>();
     let blocked:string|null=null;
     try{this.assertIdle();this.creator(batch.creatorId);this.assertCreatorIdle(batch.creatorId);}catch(error){blocked=message(error);}
     const rows=this.db.prepare(`SELECT x.item_key,x.summary_json,x.action,i.state,i.last_error,i.work_id,i.local_work_id,l.id existing_local_id,l.post_id,
@@ -1158,16 +1245,26 @@ export class LocalAdmissionWebService {
         WHERE p.plan_id=x.batch_id AND json_extract(p.payload_json,'$.creatorId')=? AND json_extract(item.value,'$.key')=x.item_key) saved_plan_item,
       EXISTS(SELECT 1 FROM local_admission_web_batches b,json_each(b.confirmed_json,'$.items') item
         WHERE b.id=x.batch_id AND json_extract(b.confirmed_json,'$.creatorId')=? AND json_extract(item.value,'$.key')=x.item_key) confirmed_plan_item,
-      CASE WHEN ?='draft' AND COALESCE(json_extract(x.summary_json,'$.advertisementRulesVersion'),0)<>? THEN x.preview_json ELSE NULL END legacy_preview_json
+      CASE WHEN ?='draft' THEN x.preview_json ELSE NULL END draft_preview_json
       FROM local_admission_web_items x LEFT JOIN archive_local_admission_items i ON i.plan_id=x.batch_id AND i.item_key=x.item_key
-      LEFT JOIN archive_catalog_local_works l ON l.id=i.local_work_id AND l.work_id=i.work_id WHERE x.batch_id=? ORDER BY x.position LIMIT ? OFFSET ?`).all(batch.creatorId,batch.creatorId,batch.state,advertisementRulesVersion,id,pageSize,(page-1)*pageSize);
+      LEFT JOIN archive_catalog_local_works l ON l.id=i.local_work_id AND l.work_id=i.work_id WHERE x.batch_id=? ORDER BY x.position LIMIT ? OFFSET ?`).all(batch.creatorId,batch.creatorId,batch.state,id,pageSize,(page-1)*pageSize);
     return {page,pageSize,total:batch.totals.total,items:rows.map(r=>{
       const summary=JSON.parse(String(r.summary_json)) as Summary;
       if(scopeReview.has(summary.sourceRelativePath))summary.scopeReviewRequired=true;else delete summary.scopeReviewRequired;
-      // Old unsubmitted drafts use their saved inventory; no disk reads or changes
-      // to the manifest, choices, confirmed payload or execution checkpoints.
-      if(r.legacy_preview_json){summary.ads=advertisementCandidates((JSON.parse(String(r.legacy_preview_json)) as PreviewItem).manifest);summary.advertisementRulesVersion=advertisementRulesVersion;}
-      summary.summary=withDerivedAdSummary(summary.summary,summary.ads,Boolean(r.legacy_preview_json));
+      // Unsubmitted drafts dynamically re-evaluate active ad rules & attach lazy waiting-area preview samples
+      // directly from their saved inventory: zero disk reads and zero mutations to DB / confirmed plans.
+      let reevaluated=false;
+      if(isDraft&&adMatcher&&r.draft_preview_json){
+        const preview=JSON.parse(String(r.draft_preview_json)) as PreviewItem;
+        if(summary.advertisementRulesVersion!==advertisementRulesVersion||summary.advertisementRulesSignature!==adMatcher.signature){
+          recomputeDraftSummaryWithAdRules(summary,preview.manifest,adMatcher);
+          reevaluated=true;
+        }
+        summary.previewSamples=buildAdmissionPreviewSamples(id,summary.key,preview.manifest,adMatcher);
+      }
+      if(!reevaluated){
+        summary.summary=withDerivedAdSummary(summary.summary,summary.ads,false);
+      }
       const state=r.state??(batch.state==='draft'?'preview':['skip','defer'].includes(String(r.action))?r.action:'not_started');
       const currentDisposition=later.get(admissionItemIdentity(id,String(r.item_key)));
       const issue=decodeAdmissionIssue(r.last_error);
@@ -1178,6 +1275,168 @@ export class LocalAdmissionWebService {
         ...(currentDisposition?.status==='completed_later'?{nextAction:'none' as const,nextActionReason:'历史批次未完成；本项已在后续批次完成，请查看后续结果。'}:{}),
         ...(currentDisposition?.status!=='completed_later'&&ownershipErrorPlan(detail)?{nextAction:'none' as const,nextActionReason:'请查看上方提示中的所属批次；这不是文件损坏审核，不要移动或删除文件。'}:{}),
         lastError:ownershipErrorText(detail),workId:r.work_id??null,localWorkId:r.local_work_id??null,postId:r.post_id??null};})};
+  }
+  listAdvertisementRules() {
+    return new LocalAdvertisementRulesService(this.db).list();
+  }
+  createAdvertisementRule(raw:unknown) {
+    return new LocalAdvertisementRulesService(this.db).create(raw);
+  }
+  updateAdvertisementRule(ruleId:number,raw:unknown) {
+    return new LocalAdvertisementRulesService(this.db).update(ruleId,raw);
+  }
+  private collectSuspectedAds(batchIds:readonly string[]):{rulesVersion:string;scannedDirectories:number;items:SuspectedAdvertisementCandidate[]} {
+    const adMatcher=loadAdvertisementRulesSnapshot(this.db);
+    if(batchIds.length===0){
+      return {rulesVersion:adMatcher.signature,scannedDirectories:0,items:[]};
+    }
+    const disabledBySizeKey=new Map<string,number>();
+    if(tableExists(this.db,'local_advertisement_rules')){
+      const disabledRows=this.db.prepare(
+        `SELECT id, normalized_filename, file_size
+         FROM local_advertisement_rules
+         WHERE is_enabled = 0 AND match_mode = 'filename_size' AND file_size IS NOT NULL
+         ORDER BY id ASC`
+      ).all() as Array<{id:number;normalized_filename:string;file_size:number}>;
+      for(const row of disabledRows){
+        const key=`${row.normalized_filename}\0${Number(row.file_size)}`;
+        if(!disabledBySizeKey.has(key))disabledBySizeKey.set(key,Number(row.id));
+      }
+    }
+
+    type Bucket={
+      filename:string;
+      normalizedFilename:string;
+      fileSize:number;
+      directories:Set<string>;
+      fileCount:number;
+      sample:SuspectedAdvertisementCandidate['sample'];
+    };
+    const buckets=new Map<string,Bucket>();
+    let scannedDirectories=0;
+
+    for(const batchId of batchIds){
+      const rows=this.db.prepare(
+        `SELECT item_key, preview_json
+         FROM local_admission_web_items
+         WHERE batch_id = ? AND preview_json IS NOT NULL
+         ORDER BY position ASC`
+      ).all(batchId) as Array<{item_key:string;preview_json:string}>;
+      for(const row of rows){
+        let preview:PreviewItem;
+        try{preview=JSON.parse(String(row.preview_json)) as PreviewItem;}catch{continue;}
+        if(!Array.isArray(preview.manifest))continue;
+        scannedDirectories+=1;
+        const dirId=`${batchId}\0${String(row.item_key)}`;
+        for(const entry of preview.manifest){
+          if(entry.kind!=='image'||!Number.isFinite(entry.size)||entry.size<=0)continue;
+          const normalizedRel=entry.relativePath.replaceAll('\\','/');
+          if(adMatcher.isActiveAdvertisementImage(normalizedRel,entry.size))continue;
+          const filename=path.posix.basename(normalizedRel);
+          if(!filename)continue;
+          const normalizedFilename=normalizeAdvertisementFilename(filename);
+          const key=`${normalizedFilename}\0${entry.size}`;
+          let bucket=buckets.get(key);
+          if(!bucket){
+            bucket={
+              filename,
+              normalizedFilename,
+              fileSize:entry.size,
+              directories:new Set<string>(),
+              fileCount:0,
+              sample:{
+                batchId,
+                itemKey:String(row.item_key),
+                sourceRelativePath:preview.sourceRelativePath,
+                relativePath:normalizedRel,
+                previewUrl:buildWaitingPreviewImageUrl(batchId,String(row.item_key),normalizedRel,240)
+              }
+            };
+            buckets.set(key,bucket);
+          }
+          bucket.directories.add(dirId);
+          bucket.fileCount+=1;
+        }
+      }
+    }
+
+    const items:SuspectedAdvertisementCandidate[]=[...buckets.values()]
+      .filter(bucket=>bucket.directories.size>=2)
+      .sort((a,b)=>
+        (b.directories.size-a.directories.size)
+        ||(b.fileCount-a.fileCount)
+        ||a.filename.localeCompare(b.filename,'zh-Hans-CN')
+        ||(a.fileSize-b.fileSize)
+      )
+      .slice(0,50)
+      .map(bucket=>{
+        const sizeKey=`${bucket.normalizedFilename}\0${bucket.fileSize}`;
+        return {
+          filename:bucket.filename,
+          normalizedFilename:bucket.normalizedFilename,
+          fileSize:bucket.fileSize,
+          directoryCount:bucket.directories.size,
+          fileCount:bucket.fileCount,
+          isRiskyGenericName:isRiskyGenericImageFilename(bucket.filename),
+          existingDisabledRuleId:disabledBySizeKey.get(sizeKey)??null,
+          sample:bucket.sample
+        };
+      });
+
+    return {rulesVersion:adMatcher.signature,scannedDirectories,items};
+  }
+  suspectedAdsForBatch(batchId:string) {
+    const batch=this.row(batchId);
+    if(batch.state!=='draft'||batch.confirmed_json){
+      return {rulesVersion:loadAdvertisementRulesSnapshot(this.db).signature,scannedDirectories:0,items:[] as SuspectedAdvertisementCandidate[]};
+    }
+    return this.collectSuspectedAds([batchId]);
+  }
+  suspectedAdsForCollection(collectionId:string) {
+    const record=this.collectionRow(collectionId);
+    if(record.state!=='draft'||record.has_confirmation){
+      return {rulesVersion:loadAdvertisementRulesSnapshot(this.db).signature,scannedDirectories:0,items:[] as SuspectedAdvertisementCandidate[]};
+    }
+    const batchIds=this.db.prepare(
+      `SELECT b.id
+       FROM local_admission_web_collection_batches c
+       JOIN local_admission_web_batches b ON b.id = c.batch_id
+       WHERE c.collection_id = ? AND b.state = 'draft' AND b.confirmed_json IS NULL
+       ORDER BY c.position ASC`
+    ).all(collectionId).map(row=>String(row.id));
+    return this.collectSuspectedAds(batchIds);
+  }
+  async previewWaitingImage(batchId:string,itemKey:string,relativePath:string,width?:number):Promise<Buffer> {
+    const batch=this.row(batchId);
+    if(batch.state!=='draft'||batch.confirmed_json){
+      throw new WaitingPreviewImageError('仅未确认草稿支持等待区图片只读预览',409);
+    }
+    const row=this.db.prepare(
+      'SELECT preview_json FROM local_admission_web_items WHERE batch_id = ? AND item_key = ?'
+    ).get(batchId,itemKey) as {preview_json:string|null}|undefined;
+    if(!row?.preview_json){
+      throw new WaitingPreviewImageError('草稿项目不存在或缺少有效文件清单',404);
+    }
+    const preview=JSON.parse(String(row.preview_json)) as PreviewItem;
+    const context=JSON.parse(batch.context_json) as Context;
+    const volCtx=this.resolveVolumeContext({
+      creatorId:batch.creator_id,
+      targetVolumeId:context.targetVolumeId,
+      requireWritable:false
+    });
+    if(!same(context.waitingRoot,volCtx.waitingRoot)){
+      throw new WaitingPreviewImageError('等待区配置已改变，请重新核对后再查看预览',409);
+    }
+    return renderWaitingPreviewImage({
+      batchId,
+      itemKey,
+      waitingRoot:volCtx.waitingRoot,
+      inputRoot:batch.input_root,
+      sourceRelativePath:preview.sourceRelativePath,
+      manifest:preview.manifest,
+      relativePath,
+      width
+    });
   }
   private itemNextAction(batch:ReturnType<LocalAdmissionWebService['get']>,item:Record<string,unknown>,blocked:string|null):NextAction {
     const none=(nextActionReason:string):NextAction=>({nextAction:'none',nextActionReason});
@@ -1720,6 +1979,7 @@ export class LocalAdmissionWebService {
     const actions=new Map(request.actions.map(a=>[a.key,a]));
     if(actions.size!==request.actions.length||actions.size!==saved.length||saved.some(s=>!actions.has(String(s.item_key))))throw new AdmissionWebError('确认必须覆盖本批准确项目；未处理项请选择跳过或暂缓',400);
     const items:AdmissionPlan['items']=[];
+    const adMatcher=loadAdvertisementRulesSnapshot(this.db);
     const selected=saved.filter(s=>!['skip','defer'].includes(actions.get(String(s.item_key))!.action));
     this.assertNotCompletedLater(id,selected.map(row=>String(row.item_key)));
     await this.validateRoot(volCtx.waitingRoot,volCtx.galleryRoot);await strictDirectory(batch.input_root);this.creator(batch.creator_id);
@@ -1741,7 +2001,7 @@ export class LocalAdmissionWebService {
         title=items.find(i=>i.key===action.sameAsKey)!.displayTitle;identity={kind:'same-as',itemKey:action.sameAsKey};
       }
       if(action.approvedAds.length&&!request.adsConfirmed)throw new AdmissionWebError('广告处置必须单独确认具体清单');
-      const allowedAds=new Set(advertisementCandidates(preview.manifest).map(e=>e.relativePath));
+      const allowedAds=new Set(advertisementCandidates(preview.manifest,adMatcher).map(e=>e.relativePath));
       if(new Set(action.approvedAds).size!==action.approvedAds.length||action.approvedAds.some(ad=>!allowedAds.has(ad)))throw new AdmissionWebError('广告选择必须是本项预览中的具体候选文件');
       if(!preview.manifest.some(e=>['image','video'].includes(e.kind)&&!action.approvedAds.includes(e.relativePath)))throw new AdmissionWebError('移出广告后没有可展示媒体，请暂缓此目录');
       const reason=`用户在网页确认页选择：${{new:'新独立作品',existing:'复用所选作品','same-as':'与本批所选目录同套',skip:'跳过',defer:'暂缓'}[action.action]}${action.reason?'；'+action.reason:''}`;
@@ -1763,7 +2023,7 @@ export class LocalAdmissionWebService {
     const plan=items.length?admissionPlanSchema.parse({version:1,planId:id,confirmed:true,creatorId:batch.creator_id,inputRoot:batch.input_root,galleryRoot:volCtx.galleryRoot,creatorDirectory:context.creatorDirectory,
       ...(volCtx.volumeId&&volCtx.volumeUuid?{targetVolumeId:volCtx.volumeId,targetVolumeUuid:volCtx.volumeUuid}:{}),
       ...(batch.source_evidence_id?{sourceEvidenceId:batch.source_evidence_id}:{}),...(request.advertisementDisposition?{advertisementDisposition:request.advertisementDisposition}:{}),items}):null;
-    return {batch,request,plan,saved};
+    return {batch,request,plan,saved,adMatcher};
   }
   private assertPreparedCurrent(prepared:PreparedExecution) {
     const {batch,plan}=prepared,current=this.row(batch.id),context=JSON.parse(batch.context_json) as Context;
@@ -1778,7 +2038,7 @@ export class LocalAdmissionWebService {
       if(item.acceptVersions.some(a=>context.sourceFacts[String(a.sourceWorkId)]!==this.sourceFact(a.sourceWorkId)))throw new AdmissionWebError('准备期间来源或任务已变化，请重新预览');
     }
   }
-  private saveExecution({batch,request,plan,saved}:PreparedExecution,token:string) {
+  private saveExecution({batch,request,plan,saved,adMatcher}:PreparedExecution,token:string) {
       const id=batch.id,items=plan?.items??[];
       const changed=this.db.prepare("UPDATE local_admission_web_batches SET confirmed_json=?,state=?,owner_pid=?,owner_token=?,updated_at=?,error=NULL WHERE id=? AND state='draft' AND confirmed_json IS NULL")
         .run(JSON.stringify(plan??{skippedAll:true}),plan?'queued':'completed',plan?process.pid:null,plan?token:null,now(),id);
@@ -1786,7 +2046,10 @@ export class LocalAdmissionWebService {
       for(const a of request.actions){
         const summary=JSON.parse(String(saved.find(s=>s.item_key===a.key)!.summary_json)) as Summary;
         const confirmed=items.find(i=>i.key===a.key);
-        if(confirmed){summary.displayTitle=confirmed.displayTitle;summary.ads=advertisementCandidates(confirmed.manifest);summary.advertisementRulesVersion=advertisementRulesVersion;}
+        if(confirmed){
+          summary.displayTitle=confirmed.displayTitle;
+          recomputeDraftSummaryWithAdRules(summary,confirmed.manifest,adMatcher);
+        }
         this.db.prepare('UPDATE local_admission_web_items SET action=?,summary_json=? WHERE batch_id=? AND item_key=?').run(a.action,JSON.stringify(summary),id,a.key);
       }
       this.db.prepare('INSERT INTO local_admission_web_requests VALUES(?,?,?,?,?)').run(request.requestKey,id,'execute',hash(request),now());

@@ -1064,7 +1064,13 @@ describe.sequential('Wave 6 P0 + P1 Multi-Volume Reliability & Performance Harde
     await fs.copyFile(path.join(env.dirs.DB_DIR, 'gallery.sqlite'), rollbackDbCopy);
     const dbmateUrl = `sqlite:${pathToFileURL(rollbackDbCopy).pathname.replace(/^\/([A-Za-z]:)/, '$1')}`;
     const dbmateBin = resolveBinary();
-    // Roll back 000036 then 000035 via dbmate down, then re-apply both via dbmate up
+    // Roll back 000037, 000036, then 000035 via dbmate down, then re-apply all via dbmate up
+    const down37Res = spawnSync(
+      dbmateBin,
+      ['--url', dbmateUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'],
+      { encoding: 'utf8' }
+    );
+    expect(down37Res.status).toBe(0);
     const down36Res = spawnSync(
       dbmateBin,
       ['--url', dbmateUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'],

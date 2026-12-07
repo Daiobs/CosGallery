@@ -506,4 +506,279 @@ describe('web local admission without CLI or raw identity inputs',()=>{
     expect(draftWrapper.get('[data-test=admission-item-conflict-set] select').element.value).toBe('defer');
     expect(api.executeAdmission).not.toHaveBeenCalled();
   });
+
+  it('PR-B polish #2 & B1 inline suspected ads: clusters peerClusterId adjacent in triage sort and auto-selects newly added ad rules on selected items', async () => {
+    const peerA1: AdmissionItem = {
+      ...item('peer-a1', 'C'),
+      sourceRelativePath: 'A1',
+      reviewIssues: ['batch_candidate'],
+      peerClusterId: 'cluster-alpha',
+      peerCandidates: [{ sourceRelativePath: 'A2', reasons: ['标题相近'] }]
+    };
+    const peerB1: AdmissionItem = {
+      ...item('peer-b1', 'C'),
+      sourceRelativePath: 'B1',
+      reviewIssues: ['batch_candidate'],
+      peerClusterId: 'cluster-beta',
+      peerCandidates: [{ sourceRelativePath: 'B2', reasons: ['标题相近'] }]
+    };
+    const peerA2: AdmissionItem = {
+      ...item('peer-a2', 'C'),
+      sourceRelativePath: 'A2',
+      reviewIssues: ['batch_candidate'],
+      peerClusterId: 'cluster-alpha',
+      peerCandidates: [{ sourceRelativePath: 'A1', reasons: ['标题相近'] }]
+    };
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({
+      items: [peerB1, peerA1, peerA2],
+      total: 3,
+      page: 1,
+      pageSize: 100
+    });
+    vi.mocked(api.fetchBatchSuspectedAds)
+      .mockResolvedValueOnce({
+        rulesVersion: 'sig-1',
+        scannedDirectories: 3,
+        items: [
+          {
+            filename: 'promo_single.jpg',
+            normalizedFilename: 'promo_single.jpg',
+            fileSize: 2048,
+            directoryCount: 3,
+            fileCount: 3,
+            isRiskyGenericName: false,
+            existingDisabledRuleId: 19,
+            sample: {
+              batchId: 'batch-synthetic',
+              itemKey: 'peer-a1',
+              sourceRelativePath: 'A1',
+              relativePath: 'promo_single.jpg',
+              previewUrl: '/api/admin/local-admission/batches/batch-synthetic/items/peer-a1/preview-image?path=promo_single.jpg&w=240'
+            }
+          }
+        ]
+      })
+      .mockResolvedValueOnce({ rulesVersion: 'sig-2', scannedDirectories: 3, items: [] });
+    vi.mocked(api.updateAdvertisementRule).mockResolvedValue({
+      rule: {
+        id: 19,
+        filename: 'promo_single.jpg',
+        normalizedFilename: 'promo_single.jpg',
+        matchMode: 'filename_size',
+        fileSize: 2048,
+        sha256: null,
+        isBuiltin: false,
+        isEnabled: true,
+        isRiskyGenericName: false,
+        note: '',
+        createdAt: '2026-12-07T00:00:00Z',
+        updatedAt: '2026-12-07T00:00:00Z',
+        disabledAt: null
+      },
+      rulesVersion: 'sig-2'
+    });
+
+    const { wrapper } = await render('?batch=batch-synthetic');
+    // Polish #2: cluster-alpha (A1, A2) sorted adjacent before cluster-beta (B1)
+    expect(wrapper.findAll('.review-row summary strong').map((el) => el.text())).toEqual(['A1', 'A2', 'B1']);
+
+    // Select A1 as 'new', then scan & re-enable disabled ad rule -> auto-checks promo_single.jpg on A1!
+    await wrapper.get('[data-test=admission-item-peer-a1] select').setValue('new');
+    await wrapper.get('[data-test=scan-suspected-ads]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-suspected-ad="promo_single.jpg"]').text()).toContain('重新启用规则并刷新草稿');
+
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({
+      items: [
+        { ...peerB1, ads: [{ relativePath: 'promo_single.jpg', size: 2048, automatic: true }] },
+        { ...peerA1, ads: [{ relativePath: 'promo_single.jpg', size: 2048, automatic: true }] },
+        { ...peerA2, ads: [{ relativePath: 'promo_single.jpg', size: 2048, automatic: true }] }
+      ],
+      total: 3,
+      page: 1,
+      pageSize: 100
+    });
+    await wrapper.get('[data-test=add-suspected-ad-rule]').trigger('click');
+    await flushPromises();
+
+    expect(api.updateAdvertisementRule).toHaveBeenCalledWith(19, { isEnabled: true });
+    expect((wrapper.get('[data-ad-filename="promo_single.jpg"] input').element as HTMLInputElement).checked).toBe(true);
+    expect(api.executeAdmission).not.toHaveBeenCalled();
+  });
+
+  it('PR-B R2 (P1-2): downgrades selected items turning ads_only or gaining warnings/losing peers on dynamic ad-rule refresh while keeping unaffected new items and cancelledAds', async () => {
+    const keepNew: AdmissionItem = {
+      ...item('keep-new', 'A'),
+      ads: [{ relativePath: 'old_keep.txt', size: 120 }],
+      summary: { images: 10, videos: 0, other: 1, bytes: 10000, netImages: 10, adImages: 0, netBytes: 9880 },
+      structureSummary: {
+        layout: 'flat',
+        root: { images: 10, adImages: 0, videos: 0, other: 1, archives: 0, bytes: 10000 },
+        branches: [],
+        totalBranches: 0,
+        maxDepth: 1,
+        nestedArchiveCount: 0
+      }
+    };
+    const turnsAdsOnly: AdmissionItem = {
+      ...item('turns-ads-only', 'A'),
+      summary: { images: 1, videos: 0, other: 0, bytes: 2048, netImages: 1, adImages: 0, netBytes: 2048 },
+      structureSummary: {
+        layout: 'flat',
+        root: { images: 1, adImages: 0, videos: 0, other: 0, archives: 0, bytes: 2048 },
+        branches: [],
+        totalBranches: 0,
+        maxDepth: 1,
+        nestedArchiveCount: 0
+      }
+    };
+    const existingWarn: AdmissionItem = {
+      ...item('existing-warn', 'B'),
+      candidates: [work],
+      summary: { images: 8, videos: 0, other: 0, bytes: 8000, netImages: 8, adImages: 0, netBytes: 8000 }
+    };
+    const sameAsVictim: AdmissionItem = {
+      ...item('same-as-victim', 'A'),
+      summary: { images: 4, videos: 0, other: 0, bytes: 4000, netImages: 4, adImages: 0, netBytes: 4000 }
+    };
+
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValueOnce({
+      items: [keepNew, turnsAdsOnly, existingWarn, sameAsVictim],
+      total: 4,
+      page: 1,
+      pageSize: 100
+    });
+    vi.mocked(api.fetchBatchSuspectedAds)
+      .mockResolvedValueOnce({
+        rulesVersion: 'sig-r2-1',
+        scannedDirectories: 4,
+        items: [
+          {
+            filename: 'site_banner_r2.jpg',
+            normalizedFilename: 'site_banner_r2.jpg',
+            fileSize: 2048,
+            directoryCount: 2,
+            fileCount: 2,
+            isRiskyGenericName: false,
+            existingDisabledRuleId: null,
+            sample: {
+              batchId: 'batch-synthetic',
+              itemKey: 'keep-new',
+              sourceRelativePath: 'keep-new',
+              relativePath: 'site_banner_r2.jpg',
+              previewUrl: '/api/admin/local-admission/batches/batch-synthetic/items/keep-new/preview-image?path=site_banner_r2.jpg&w=240'
+            }
+          }
+        ]
+      })
+      .mockResolvedValueOnce({ rulesVersion: 'sig-r2-2', scannedDirectories: 4, items: [] });
+    vi.mocked(api.createAdvertisementRule).mockResolvedValue({
+      rule: {
+        id: 27,
+        filename: 'site_banner_r2.jpg',
+        normalizedFilename: 'site_banner_r2.jpg',
+        matchMode: 'filename_size',
+        fileSize: 2048,
+        sha256: null,
+        isBuiltin: false,
+        isEnabled: true,
+        isRiskyGenericName: false,
+        note: '入库核对现场发现（高频重复）',
+        createdAt: '2026-12-07T00:00:00Z',
+        updatedAt: '2026-12-07T00:00:00Z',
+        disabledAt: null
+      },
+      rulesVersion: 'sig-r2-2'
+    });
+
+    const { wrapper } = await render('?batch=batch-synthetic');
+
+    // Select safe A items as 'new', cancel old_keep.txt on keep-new, map existing-warn to existing work, and set same-as-victim -> turns-ads-only
+    await button(wrapper, '选择未发现候选的作品').trigger('click');
+    await wrapper.get('[data-test=admission-item-keep-new] .item-ads input[value="old_keep.txt"]').setValue(false);
+    await wrapper.get('[data-test=admission-item-existing-warn] select').setValue('existing');
+    await wrapper.get('[data-test=admission-item-existing-warn]').findAll('button').find((b) => b.text() === '选择此已有作品')!.trigger('click');
+    await wrapper.get('[data-test=admission-item-same-as-victim] select').setValue('same-as');
+    await wrapper.get('[data-test=admission-item-same-as-victim]').findAll('select')[1]!.setValue('turns-ads-only');
+
+    expect(wrapper.get('[data-test=admission-item-keep-new] select').element.value).toBe('new');
+    expect(wrapper.get('[data-test=admission-item-turns-ads-only] select').element.value).toBe('new');
+    expect(wrapper.get('[data-test=admission-item-existing-warn] select').element.value).toBe('existing');
+    expect(wrapper.get('[data-test=admission-item-existing-warn]').text()).toContain('对应：已有具体作品');
+    expect(wrapper.get('[data-test=admission-item-same-as-victim] select').element.value).toBe('same-as');
+
+    // Trigger suspected ad scan and add new rule; refreshed batch degrades turns-ads-only to ads_only/D and adds warning to existing-warn
+    await wrapper.get('[data-test=scan-suspected-ads]').trigger('click');
+    await flushPromises();
+
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValueOnce({
+      items: [
+        {
+          ...keepNew,
+          ads: [
+            { relativePath: 'old_keep.txt', size: 120 },
+            { relativePath: 'site_banner_r2.jpg', size: 2048, automatic: true }
+          ],
+          summary: { images: 10, videos: 0, other: 1, bytes: 10000, netImages: 9, adImages: 1, netBytes: 7832 },
+          structureSummary: {
+            layout: 'flat',
+            root: { images: 9, adImages: 1, videos: 0, other: 1, archives: 0, bytes: 10000 },
+            branches: [],
+            totalBranches: 0,
+            maxDepth: 1,
+            nestedArchiveCount: 0
+          }
+        },
+        {
+          ...turnsAdsOnly,
+          group: 'D',
+          ads: [{ relativePath: 'site_banner_r2.jpg', size: 2048, automatic: true }],
+          summary: { images: 1, videos: 0, other: 0, bytes: 2048, netImages: 0, adImages: 1, netBytes: 0 },
+          structureWarnings: ['移出广告后没有可展示媒体，请暂缓此目录'],
+          needsBoundaryReview: true,
+          reviewIssues: ['structure'],
+          structureSummary: {
+            layout: 'ads_only',
+            root: { images: 0, adImages: 1, videos: 0, other: 0, archives: 0, bytes: 2048 },
+            branches: [],
+            totalBranches: 0,
+            maxDepth: 1,
+            nestedArchiveCount: 0
+          }
+        },
+        {
+          ...existingWarn,
+          ads: [{ relativePath: 'site_banner_r2.jpg', size: 2048, automatic: true }],
+          structureWarnings: ['移出广告后发现需要人工确认的子目录边界'],
+          needsBoundaryReview: true,
+          reviewIssues: ['structure']
+        },
+        sameAsVictim
+      ],
+      total: 4,
+      page: 1,
+      pageSize: 100
+    });
+
+    await wrapper.get('[data-test=add-suspected-ad-rule]').trigger('click');
+    await flushPromises();
+
+    // 1. Unaffected keep-new stays 'new', auto-checks new ad, and still respects cancelled old_keep.txt!
+    expect(wrapper.get('[data-test=admission-item-keep-new] select').element.value).toBe('new');
+    expect((wrapper.get('[data-test=admission-item-keep-new] .item-ads input[value="site_banner_r2.jpg"]').element as HTMLInputElement).checked).toBe(true);
+    expect((wrapper.get('[data-test=admission-item-keep-new] .item-ads input[value="old_keep.txt"]').element as HTMLInputElement).checked).toBe(false);
+
+    // 2. turns-ads-only degraded to ads_only -> safely downgraded to 'defer'
+    expect(wrapper.get('[data-test=admission-item-turns-ads-only] select').element.value).toBe('defer');
+
+    // 3. existing-warn gained new structure warning -> safely downgraded to 'defer' and cleared selected work
+    expect(wrapper.get('[data-test=admission-item-existing-warn] select').element.value).toBe('defer');
+    expect(wrapper.get('[data-test=admission-item-existing-warn]').text()).not.toContain('对应：已有具体作品');
+
+    // 4. same-as-victim whose peer degraded -> safely downgraded to 'defer'
+    expect(wrapper.get('[data-test=admission-item-same-as-victim] select').element.value).toBe('defer');
+
+    expect(wrapper.get('.selection-summary').text()).toContain('1 个选择入库 · 3 个本次暂缓');
+    expect(api.executeAdmission).not.toHaveBeenCalled();
+  });
 });

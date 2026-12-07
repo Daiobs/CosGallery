@@ -1,7 +1,11 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { canonicalizeLocalIngestPath } from '../utils/local-ingest-paths.js';
-import { isKnownAdvertisementImage } from '../utils/local-advertisements.js';
+import {
+  baselineAdvertisementRuleMatcher,
+  isKnownAdvertisementImage,
+  type AdvertisementRuleMatcher
+} from '../utils/local-advertisements.js';
 
 export const STAGING_MOVE_MANIFEST = '.staging-move.json';
 const BUILD_DIRECTORY = 'ready-building-move';
@@ -14,6 +18,7 @@ export type StagingMoveBinding = {
   targetPath: string;
   processingPath: string;
   levelTwoRoot: string;
+  adMatcher?: AdvertisementRuleMatcher;
 };
 
 export type StagingMoveFile = {
@@ -103,7 +108,11 @@ async function checkedManifest(binding: StagingMoveBinding, value: unknown): Pro
     if ((file.kind === 'image' && !['.jpg', '.jpeg', '.png', '.gif', '.webp'].includes(extension))
       || (file.kind === 'video' && !['.mp4', '.mov', '.mkv', '.ts'].includes(extension))
       || (file.kind === 'advertisement' && !['.txt', '.html', '.htm', '.url'].includes(extension)
-        && !isKnownAdvertisementImage(file.relativePath))
+        && !isKnownAdvertisementImage(file.relativePath, {
+          fileSize: file.size,
+          matcher: binding.adMatcher ?? baselineAdvertisementRuleMatcher,
+          includeHistorical: true
+        }))
       || (file.kind === 'ignored' && file.relativePath !== '.DS_Store')) fail('Staging file classification changed');
   }
   if (!manifest.files.some(isMedia)) fail('Staging manifest has no media');
