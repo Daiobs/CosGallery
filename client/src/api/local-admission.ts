@@ -5,7 +5,7 @@ import type { AdmissionWorkspace, AdmissionCreator, AdmissionCollection, Admissi
 const root = '/api/admin/local-admission';
 const id = (value: string) => encodeURIComponent(value);
 const send = <T>(path: string, input: unknown, method = 'POST') => requestJson<T>(`${root}${path}`, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) });
-export const fetchAdmissionSettings = () => requestJson<AdmissionSettings>(`${root}/settings`);
+export const fetchAdmissionSettings = (creatorId?: number) => requestJson<AdmissionSettings>(`${root}/settings${creatorId != null && Number.isSafeInteger(creatorId) && creatorId > 0 ? `?creatorId=${creatorId}` : ''}`);
 export const saveAdmissionSettings = (waitingRoot: string) => send<AdmissionSettings>('/settings', { waitingRoot }, 'PUT');
 export const fetchAdmissionDirectories = (creatorId: number, parent?: string, volumeId?: number) => requestJson<AdmissionDirectories>(`${root}/directories?${new URLSearchParams({ creatorId: String(creatorId), ...(parent ? { parent } : {}), ...(volumeId ? { volumeId: String(volumeId) } : {}) })}`);
 export const createAdmissionPreview = (input: AdmissionPreviewInput) => send<AdmissionBatch>('/previews', input);

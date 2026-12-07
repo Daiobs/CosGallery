@@ -3,10 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRouter, createMemoryHistory, RouterView } from 'vue-router';
 import LocalAdmissionView from './LocalAdmissionView.vue';
 import * as api from '../api/local-admission';
+import * as storageVolumesApi from '../api/storage-volumes';
 import { RequestError } from '../api/http';
 import * as evidence from '../api/source-evidence';
-import type { AdmissionBatch, AdmissionCurrentDisposition, AdmissionDirectories, AdmissionItem, AdmissionWork } from '../types/local-admission';
+import type { AdmissionBatch, AdmissionCurrentDisposition, AdmissionDirectories, AdmissionItem, AdmissionVolumeOption, AdmissionWork } from '../types/local-admission';
 vi.mock('../api/local-admission');
+vi.mock('../api/storage-volumes',()=>({updateStorageVolume:vi.fn()}));
 vi.mock('../api/source-evidence',()=>({fetchSourceEvidence:vi.fn()}));
 const dir=(parent:string|null=null):AdmissionDirectories=>({root:'R:/等待区',parent,creator:{id:17,name:'测试博主'},items:parent?[{name:'001 中文 & 空格',selectable:true,matchedCreatorIds:[],matchesSelectedCreator:false},{name:'002 第二套',selectable:true,matchedCreatorIds:[],matchesSelectedCreator:false},{name:'bad-link',selectable:false,reason:'目录链接不可用',matchedCreatorIds:[],matchesSelectedCreator:false}]:[{name:'别名目录',selectable:true,matchedCreatorIds:[17],matchesSelectedCreator:true}]});
 const item=(key='first',group:AdmissionItem['group']='A'):AdmissionItem=>({key,sourceRelativePath:key==='first'?'001 中文 & 空格':key,targetPath:`R:/正式/测试博主/${key}`,displayTitle:key,group,summary:{images:12,videos:1,other:1,bytes:12345},candidates:[],conflicts:[],ads:[],state:'planned'});
@@ -292,5 +294,166 @@ describe('web local admission without CLI or raw identity inputs',()=>{
     expect(api.executeAdmission).not.toHaveBeenCalled();
     await button(wrapper,'返回修改').trigger('click');
     expect(wrapper.get('[data-test=admission-item-first] select').element.value).toBe('new');
+  });
+
+  it('saves secondary waitingRootPath via PATCH without showing primary waitingRoot and disables save for offline/read-only volumes',async()=>{
+    let vol2Ready=false;
+    const makeVolumes=():AdmissionVolumeOption[]=>([
+      {id:1,displayName:'Primary A',isPrimary:true,isEnabled:true,isWritable:true,isDefaultIngestTarget:true,accessMode:'read_write',state:'online_verified',online:true,writable:true,localAdmissionReady:true,stage3ArchiveReady:true,stagingConfigured:true,canDirectWebIngest:true,webIngestDisabledReason:null},
+      {id:2,displayName:'Secondary B',isPrimary:false,isEnabled:true,isWritable:true,isDefaultIngestTarget:false,accessMode:'read_write',state:'online_verified',online:true,writable:true,localAdmissionReady:vol2Ready,stage3ArchiveReady:false,stagingConfigured:false,canDirectWebIngest:vol2Ready,webIngestDisabledReason:vol2Ready?null:'当前支持扫描/浏览/手工搬盘，暂不支持网页直连入库（配置同盘暂存目录后启用）'},
+      {id:3,displayName:'Offline C',isPrimary:false,isEnabled:true,isWritable:true,isDefaultIngestTarget:false,accessMode:'read_write',state:'offline_preserved',online:false,writable:false,localAdmissionReady:false,stage3ArchiveReady:false,stagingConfigured:false,canDirectWebIngest:false,webIngestDisabledReason:'目标存储卷当前离线，暂不支持入库。'}
+    ]);
+    vi.mocked(api.fetchAdmissionSettings).mockImplementation(async()=>({waitingRoot:'G:\\PrimaryWaiting',galleryRoot:'G:\\PrimaryLib',archiveInboxRoot:'G:\\Inbox',defaultIngestVolumeId:1,volumes:makeVolumes()}));
+    vi.mocked(api.fetchAdmissionDirectories).mockImplementation(async(_id,parent,volumeId)=>{
+      if(volumeId===2){
+        if(!vol2Ready)throw new Error('当前支持扫描/浏览/手工搬盘，暂不支持网页直连入库（配置同盘暂存目录后启用）');
+        return {root:'Z:\\SecondaryWaiting',parent:parent??null,creator:{id:17,name:'测试博主'},targetVolumeId:2,items:[{name:'Vol2Folder',selectable:true,matchedCreatorIds:[17],matchesSelectedCreator:true}]};
+      }
+      if(volumeId===3)throw new Error('目标存储卷当前离线，暂不支持入库。');
+      return {root:'G:\\PrimaryWaiting',parent:parent??null,creator:{id:17,name:'测试博主'},targetVolumeId:1,items:[{name:'Vol1Folder',selectable:true,matchedCreatorIds:[17],matchesSelectedCreator:true}]};
+    });
+    vi.mocked(storageVolumesApi.updateStorageVolume).mockImplementation(async()=>{vol2Ready=true;return {ok:true,volume:{} as storageVolumesApi.AdminStorageVolumeItem};});
+
+    const {wrapper}=await render();
+    expect(wrapper.get('[data-test=admission-waiting-location]').text()).toContain('G:\\PrimaryWaiting');
+
+    // Switch to secondary Vol 2 (unconfigured) -> does NOT misdisplay primary G:\PrimaryWaiting
+    await wrapper.get('[data-test=admission-target-volume-select]').setValue('2');await flushPromises();
+    expect(wrapper.get('[data-test=admission-waiting-location]').text()).not.toContain('G:\\PrimaryWaiting');
+    expect(wrapper.get('[data-test=admission-save-waiting-root]').attributes('disabled')).toBeUndefined();
+
+    // Save secondary waiting root -> PATCH /api/admin/storage/volumes/2, reloads settings & browses Vol 2
+    await wrapper.get('[data-test=admission-waiting-root-input]').setValue('Z:\\SecondaryWaiting');
+    await wrapper.get('details form').trigger('submit');await flushPromises();
+    expect(storageVolumesApi.updateStorageVolume).toHaveBeenCalledWith(2,{waitingRootPath:'Z:\\SecondaryWaiting'});
+    expect(api.saveAdmissionSettings).not.toHaveBeenCalled();
+    expect(api.fetchAdmissionDirectories).toHaveBeenLastCalledWith(17,undefined,2);
+    expect(wrapper.get('[data-test=admission-waiting-location]').text()).toContain('Z:\\SecondaryWaiting');
+
+    // Switch to offline Vol 3 -> save button disabled with explicit reason
+    await wrapper.get('[data-test=admission-target-volume-select]').setValue('3');await flushPromises();
+    expect(wrapper.get('[data-test=admission-save-waiting-root]').attributes('disabled')).toBeDefined();
+    expect(wrapper.get('[data-test=admission-waiting-save-disabled]').text()).toContain('离线');
+  });
+
+  it('blocks single-creator preview upfront when more than 500 directories are selected',async()=>{
+    const manyItems=Array.from({length:501},(_,idx)=>({name:`Album-${String(idx+1).padStart(3,'0')}`,selectable:true,matchedCreatorIds:[],matchesSelectedCreator:false}));
+    vi.mocked(api.fetchAdmissionDirectories).mockImplementation(async(_id,parent)=>({
+      root:'R:/等待区',parent:parent??null,creator:{id:17,name:'测试博主'},
+      items:parent?manyItems:[{name:'大博主目录',selectable:true,matchedCreatorIds:[17],matchesSelectedCreator:true}]
+    }));
+    const {wrapper}=await render();
+    await wrapper.get('.directory-list button').trigger('click');await flushPromises();
+    await button(wrapper,'全选当前可接纳目录').trigger('click');
+    expect(wrapper.get('#single-preview-reason').text()).toContain('501');
+    expect(wrapper.get('#single-preview-reason').text()).toContain('500');
+    expect(wrapper.get('[data-test=admission-preview]').attributes('disabled')).toBeDefined();
+    expect(api.createAdmissionPreview).not.toHaveBeenCalled();
+  });
+
+  it('R28-02: discovers creator owningVolumeId on Volume B when Volume A is default, avoiding initial 409 and locking to Volume B even when unready', async () => {
+    const vols: AdmissionVolumeOption[] = [
+      { id: 1, displayName: 'Primary A', isPrimary: true, isEnabled: true, isWritable: true, isDefaultIngestTarget: true, accessMode: 'read_write', state: 'online_verified', online: true, writable: true, localAdmissionReady: true, stage3ArchiveReady: true, stagingConfigured: true, canDirectWebIngest: true, webIngestDisabledReason: null },
+      { id: 2, displayName: 'Archive Disk B', isPrimary: false, isEnabled: true, isWritable: true, isDefaultIngestTarget: false, accessMode: 'read_write', state: 'online_verified', online: true, writable: true, localAdmissionReady: true, stage3ArchiveReady: true, stagingConfigured: true, canDirectWebIngest: true, webIngestDisabledReason: null }
+    ];
+    vi.mocked(api.fetchAdmissionSettings).mockResolvedValue({
+      waitingRoot: 'G:\\PrimaryWaiting',
+      galleryRoot: 'G:\\PrimaryLib',
+      archiveInboxRoot: 'G:\\Inbox',
+      defaultIngestVolumeId: 1,
+      volumes: vols,
+      creator: {
+        id: 17,
+        name: '测试博主',
+        owningVolumeId: 2,
+        owningVolumeName: 'Archive Disk B',
+        owningVolumeCanDirectWebIngest: true,
+        owningVolumeDisabledReason: null
+      }
+    });
+    vi.mocked(api.fetchAdmissionDirectories).mockImplementation(async (_id, parent, volumeId) => {
+      if (volumeId === 1) {
+        throw new RequestError('该博主已归属存储卷 #2，不能向其他存储卷入库。', 409);
+      }
+      return {
+        root: 'Z:\\SecondaryWaiting',
+        parent: parent ?? null,
+        creator: {
+          id: 17,
+          name: '测试博主',
+          owningVolumeId: 2,
+          owningVolumeName: 'Archive Disk B',
+          owningVolumeCanDirectWebIngest: true,
+          owningVolumeDisabledReason: null
+        },
+        targetVolumeId: 2,
+        items: [{ name: '测试博主', selectable: true, matchedCreatorIds: [17], matchesSelectedCreator: true }]
+      };
+    });
+
+    const { wrapper } = await render();
+    // MUST NOT have passed default volumeId=1 and triggered 409!
+    expect(wrapper.text()).not.toContain('不能向其他存储卷入库');
+    expect(wrapper.get('[data-test=admission-locked-volume]').text()).toContain('Archive Disk B');
+    expect(wrapper.get('[data-test=admission-waiting-location]').text()).toContain('Z:\\SecondaryWaiting');
+  });
+
+  it('R28-02: locks immediately to unready owning Volume B without triggering 409 browse and opens waiting-root setup', async () => {
+    const vols: AdmissionVolumeOption[] = [
+      { id: 1, displayName: 'Primary A', isPrimary: true, isEnabled: true, isWritable: true, isDefaultIngestTarget: true, accessMode: 'read_write', state: 'online_verified', online: true, writable: true, localAdmissionReady: true, stage3ArchiveReady: true, stagingConfigured: true, canDirectWebIngest: true, webIngestDisabledReason: null },
+      { id: 2, displayName: 'Archive Disk B', isPrimary: false, isEnabled: true, isWritable: true, isDefaultIngestTarget: false, accessMode: 'read_write', state: 'online_verified', online: true, writable: true, localAdmissionReady: false, stage3ArchiveReady: false, stagingConfigured: false, canDirectWebIngest: false, webIngestDisabledReason: '存储卷尚未配置同盘等待区目录' }
+    ];
+    vi.mocked(api.fetchAdmissionSettings).mockResolvedValue({
+      waitingRoot: 'G:\\PrimaryWaiting',
+      galleryRoot: 'G:\\PrimaryLib',
+      archiveInboxRoot: 'G:\\Inbox',
+      defaultIngestVolumeId: 1,
+      volumes: vols,
+      creator: {
+        id: 17,
+        name: '副卷未就绪博主',
+        owningVolumeId: 2,
+        owningVolumeName: 'Archive Disk B',
+        owningVolumeCanDirectWebIngest: false,
+        owningVolumeDisabledReason: '存储卷尚未配置同盘等待区目录'
+      }
+    });
+
+    const { wrapper } = await render();
+    expect(api.fetchAdmissionSettings).toHaveBeenCalledWith(17);
+    expect(api.fetchAdmissionDirectories).not.toHaveBeenCalled();
+    expect(wrapper.get('[data-test=admission-locked-volume]').text()).toContain('Archive Disk B');
+    expect(wrapper.get('[data-test=admission-volume-disabled-hint]').text()).toContain('存储卷尚未配置同盘等待区目录');
+    expect(wrapper.get('[data-test=admission-save-waiting-root]').attributes('disabled')).toBeUndefined();
+    expect(wrapper.text()).not.toContain('不能向其他存储卷入库');
+  });
+
+  it('R28-02: stays backward-compatible with backends omitting settings.creator by omitting volumeId on initial browse', async () => {
+    const vols: AdmissionVolumeOption[] = [
+      { id: 1, displayName: 'Primary A', isPrimary: true, isEnabled: true, isWritable: true, isDefaultIngestTarget: true, accessMode: 'read_write', state: 'online_verified', online: true, writable: true, localAdmissionReady: true, stage3ArchiveReady: true, stagingConfigured: true, canDirectWebIngest: true, webIngestDisabledReason: null },
+      { id: 2, displayName: 'Archive Disk B', isPrimary: false, isEnabled: true, isWritable: true, isDefaultIngestTarget: false, accessMode: 'read_write', state: 'online_verified', online: true, writable: true, localAdmissionReady: true, stage3ArchiveReady: true, stagingConfigured: true, canDirectWebIngest: true, webIngestDisabledReason: null }
+    ];
+    vi.mocked(api.fetchAdmissionSettings).mockResolvedValue({
+      waitingRoot: 'G:\\PrimaryWaiting',
+      galleryRoot: 'G:\\PrimaryLib',
+      archiveInboxRoot: 'G:\\Inbox',
+      defaultIngestVolumeId: 1,
+      volumes: vols
+    });
+    vi.mocked(api.fetchAdmissionDirectories).mockImplementation(async (_id, parent, volumeId) => {
+      if (volumeId === 1) throw new RequestError('该博主已归属存储卷 #2，不能向其他存储卷入库。', 409);
+      return {
+        root: 'Z:\\SecondaryWaiting',
+        parent: parent ?? null,
+        creator: { id: 17, name: '旧后端副卷博主', owningVolumeId: 2, owningVolumeName: 'Archive Disk B', owningVolumeCanDirectWebIngest: true, owningVolumeDisabledReason: null },
+        targetVolumeId: 2,
+        items: [{ name: '旧后端副卷博主', selectable: true, matchedCreatorIds: [17], matchesSelectedCreator: true }]
+      };
+    });
+
+    const { wrapper } = await render();
+    expect(api.fetchAdmissionDirectories).toHaveBeenCalledExactlyOnceWith(17, undefined);
+    expect(wrapper.get('[data-test=admission-locked-volume]').text()).toContain('Archive Disk B');
+    expect(wrapper.get('[data-test=admission-waiting-location]').text()).toContain('Z:\\SecondaryWaiting');
   });
 });

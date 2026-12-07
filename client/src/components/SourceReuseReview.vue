@@ -28,19 +28,86 @@ import { fetchSourceReuse, type SourceReusePage } from '../api/source-reuse';
 const result = ref<SourceReusePage | null>(null);
 const loading = ref(false);
 const error = ref('');
+const isOpen = ref(false);
 const props = withDefaults(defineProps<{ active?: boolean }>(), { active: true });
 let generation = 0;
+let activeController: AbortController | null = null;
+let pendingPage: number | null = null;
+
+function abortActive() {
+  if (activeController) {
+    activeController.abort();
+    activeController = null;
+  }
+}
+
 async function load(page: number) {
-  if (!props.active || loading.value) return;
+  if (!props.active) {
+    pendingPage = page;
+    return;
+  }
+  abortActive();
+  const controller = new AbortController();
+  activeController = controller;
   const request = ++generation;
-  loading.value = true; error.value = '';
-  try { const payload = await fetchSourceReuse(page); if (request === generation) result.value = payload; }
-  catch { if (request === generation) error.value = '关联说明读取失败，请重试；未执行任何关联操作。'; }
-  finally { if (request === generation) loading.value = false; }
+  pendingPage = page;
+  loading.value = true;
+  error.value = '';
+  try {
+    const payload = await fetchSourceReuse(page, { signal: controller.signal });
+    if (request === generation && !controller.signal.aborted) {
+      result.value = payload;
+      pendingPage = null;
+    }
+  } catch (cause) {
+    if (controller.signal.aborted || (cause instanceof Error && cause.name === 'AbortError')) {
+      return;
+    }
+    if (request === generation) {
+      error.value = '关联说明读取失败，请重试；未执行任何关联操作。';
+    }
+  } finally {
+    if (activeController === controller) {
+      activeController = null;
+    }
+    if (request === generation) {
+      loading.value = false;
+    }
+  }
 }
+
 function onToggle(event: Event) {
-  if ((event.target as HTMLDetailsElement).open && !result.value) void load(1);
+  const open = (event.target as HTMLDetailsElement).open;
+  isOpen.value = open;
+  if (open && !result.value && !loading.value) {
+    void load(pendingPage ?? 1);
+  } else if (!open) {
+    abortActive();
+    ++generation;
+    loading.value = false;
+  }
 }
-watch(() => props.active, active => { if (!active) { ++generation; loading.value = false; } });
-onBeforeUnmount(() => { ++generation; });
+
+watch(
+  () => props.active,
+  (active) => {
+    if (!active) {
+      if (loading.value && pendingPage == null) {
+        pendingPage = result.value?.page ?? 1;
+      }
+      abortActive();
+      ++generation;
+      loading.value = false;
+      return;
+    }
+    if (isOpen.value && (pendingPage !== null || (!result.value && !error.value))) {
+      void load(pendingPage ?? 1);
+    }
+  }
+);
+
+onBeforeUnmount(() => {
+  abortActive();
+  ++generation;
+});
 </script>

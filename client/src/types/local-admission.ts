@@ -10,9 +10,21 @@ export interface AdmissionVolumeOption {
   state: string;
   online: boolean;
   writable: boolean;
+  localAdmissionReady?: boolean;
+  stage3ArchiveReady?: boolean;
+  stage3DisabledReason?: string | null;
+  sanitizedReason?: string | null;
   stagingConfigured: boolean;
   canDirectWebIngest: boolean;
   webIngestDisabledReason: string | null;
+}
+export interface AdmissionCreatorOwnershipSummary {
+  id: number;
+  name: string;
+  owningVolumeId?: number | null;
+  owningVolumeName?: string | null;
+  owningVolumeCanDirectWebIngest?: boolean | null;
+  owningVolumeDisabledReason?: string | null;
 }
 export interface AdmissionSettings {
   waitingRoot: string;
@@ -20,6 +32,7 @@ export interface AdmissionSettings {
   archiveInboxRoot: string;
   defaultIngestVolumeId?: number;
   volumes?: AdmissionVolumeOption[];
+  creator?: AdmissionCreatorOwnershipSummary;
 }
 export interface AdmissionDirectory {
   name: string; selectable: boolean; reason?: string; matchedCreatorIds: number[]; matchesSelectedCreator: boolean;
@@ -27,14 +40,7 @@ export interface AdmissionDirectory {
 export interface AdmissionDirectories {
   root: string;
   parent: string | null;
-  creator: {
-    id: number;
-    name: string;
-    owningVolumeId?: number | null;
-    owningVolumeName?: string | null;
-    owningVolumeCanDirectWebIngest?: boolean | null;
-    owningVolumeDisabledReason?: string | null;
-  };
+  creator: AdmissionCreatorOwnershipSummary;
   targetVolumeId?: number;
   items: AdmissionDirectory[];
 }
