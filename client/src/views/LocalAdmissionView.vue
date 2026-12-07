@@ -10,10 +10,10 @@
       <h2>选择这次要入库的图集</h2>
       <div v-if="availableVolumes.length" class="actions" data-test="admission-volume-selector">
         <p v-if="creatorOwningVolumeId != null" class="hint" data-test="admission-locked-volume">
-          归属存储卷：<strong>{{ directories?.creator?.owningVolumeName || effectiveVolume?.displayName || `#${creatorOwningVolumeId}` }}</strong>（已有博主固定入库至原卷）
+          归属存储卷：<strong>{{ creatorOwnership?.owningVolumeName || effectiveVolume?.displayName || `#${creatorOwningVolumeId}` }}</strong>（已有博主固定入库至原卷）
         </p>
         <label v-else>目标存储卷
-          <select v-model.number="selectedVolumeId" :disabled="busy || directoryLoading" data-test="admission-target-volume-select" @change="onTargetVolumeChange">
+          <select v-model.number="selectedVolumeId" :disabled="busy" data-test="admission-target-volume-select" @change="onTargetVolumeChange">
             <option v-for="vol in availableVolumes" :key="vol.id" :value="vol.id">
               {{ vol.displayName }}{{ !vol.online ? ' · 离线' : !(vol.localAdmissionReady ?? vol.canDirectWebIngest) ? ' · 仅扫描/浏览' : vol.isDefaultIngestTarget ? ' · 默认入库卷' : '' }}
             </option>
@@ -79,14 +79,16 @@ const creatorId = computed(() => Number(route.params.creatorId));
 const creatorName = ref(''), settings = ref<AdmissionSettings | null>(null), directories = ref<AdmissionDirectories | null>(null), waitingRoot = ref(''), selectedVolumeId = ref<number | null>(null), parent = ref(''), selectedNames = ref<string[]>([]);
 const MAX_DIRECTORIES_PER_CREATOR = 500;
 const availableVolumes = computed(() => settings.value?.volumes ?? []);
-const creatorOwningVolumeId = computed(() => directories.value?.creator?.owningVolumeId ?? null);
+const creatorOwnership = computed(() => directories.value?.creator ?? settings.value?.creator ?? null);
+const creatorOwningVolumeId = computed(() => creatorOwnership.value?.owningVolumeId ?? null);
+const userSelectedVolume = ref(false);
 const effectiveVolume = computed(() => {
   const id = creatorOwningVolumeId.value ?? selectedVolumeId.value ?? settings.value?.defaultIngestVolumeId;
   return availableVolumes.value.find(v => v.id === id) ?? availableVolumes.value[0] ?? null;
 });
 const volumeDirectIngestDisabledReason = computed(() => {
-  if (directories.value?.creator?.owningVolumeCanDirectWebIngest === false) {
-    return directories.value.creator.owningVolumeDisabledReason || '当前支持扫描/浏览/手工搬盘，暂不支持网页直连入库（配置同盘暂存目录后启用）';
+  if (creatorOwnership.value?.owningVolumeCanDirectWebIngest === false) {
+    return creatorOwnership.value.owningVolumeDisabledReason || '当前支持扫描/浏览/手工搬盘，暂不支持网页直连入库（配置同盘暂存目录后启用）';
   }
   if (effectiveVolume.value && !(effectiveVolume.value.localAdmissionReady ?? effectiveVolume.value.canDirectWebIngest)) {
     return effectiveVolume.value.webIngestDisabledReason || '当前支持扫描/浏览/手工搬盘，暂不支持网页直连入库（配置同盘暂存目录后启用）';
@@ -202,8 +204,8 @@ async function loadItems(id: string, current = generation) {
   } finally {if(current===generation)itemsLoading.value=false;}
 }
 async function loadRecent() { const id=creatorId.value,request=++recentRequest;recentLoading.value=true;recentError.value='';try { const result=await api.fetchAdmissionBatches(id); if(!disposed&&request===recentRequest&&id===creatorId.value){recent.value=result.items;recentRead.value=true;} } catch(cause) { if(request===recentRequest&&!disposed)recentError.value=cause instanceof Error?cause.message:'入库记录读取失败'; } finally {if(request===recentRequest&&!disposed)recentLoading.value=false;} }
-async function browse(next?: string) { if(busy.value)return; directoryLoading.value=true; directoryError.value=''; error.value=''; const current=generation, request=++directoryRequest; try { const targetVolId = creatorOwningVolumeId.value ?? selectedVolumeId.value; const result=targetVolId != null ? await api.fetchAdmissionDirectories(creatorId.value,next,targetVolId) : await api.fetchAdmissionDirectories(creatorId.value,next); if(current!==generation||request!==directoryRequest||disposed)return; directories.value=result; creatorName.value=result.creator.name; if(result.targetVolumeId != null) selectedVolumeId.value = result.targetVolumeId; if(result.root) waitingRoot.value = result.root; parent.value=next??''; selectedNames.value=[];  } catch(cause) { if(current===generation&&request===directoryRequest){directoryError.value=cause instanceof Error?cause.message:'目录读取失败';error.value=directoryError.value;} } finally { if(current===generation&&request===directoryRequest)directoryLoading.value=false; } }
-async function onTargetVolumeChange() { if(busy.value||directoryLoading.value)return; directories.value=null; parent.value=''; selectedNames.value=[]; waitingRoot.value=effectiveVolume.value&&!effectiveVolume.value.isPrimary?'':(settings.value?.waitingRoot??''); await browse(); }
+async function browse(next?: string, options?: { omitVolumeId?: boolean }) { if(busy.value)return; directoryLoading.value=true; directoryError.value=''; error.value=''; const current=generation, request=++directoryRequest; try { const targetVolId = options?.omitVolumeId ? null : (creatorOwningVolumeId.value ?? selectedVolumeId.value); const result=targetVolId != null ? await api.fetchAdmissionDirectories(creatorId.value,next,targetVolId) : await api.fetchAdmissionDirectories(creatorId.value,next); if(current!==generation||request!==directoryRequest||disposed)return; directories.value=result; creatorName.value=result.creator.name; if(result.targetVolumeId != null) selectedVolumeId.value = result.targetVolumeId; if(result.root) waitingRoot.value = result.root; parent.value=next??''; selectedNames.value=[];  } catch(cause) { if(current===generation&&request===directoryRequest){directoryError.value=cause instanceof Error?cause.message:'目录读取失败';error.value=directoryError.value;} } finally { if(current===generation&&request===directoryRequest)directoryLoading.value=false; } }
+async function onTargetVolumeChange() { if(busy.value)return; userSelectedVolume.value=true; ++directoryRequest; directoryLoading.value=false; directories.value=null; directoryError.value=''; error.value=''; parent.value=''; selectedNames.value=[]; waitingRoot.value=effectiveVolume.value&&!effectiveVolume.value.isPrimary?'':(settings.value?.waitingRoot??''); if(effectiveVolume.value&&!(effectiveVolume.value.localAdmissionReady??effectiveVolume.value.canDirectWebIngest))return; await browse(); }
 function selectAll() { selectedNames.value=directories.value?.items.filter(dir=>dir.selectable).map(dir=>dir.name)??[]; }
 async function saveRoot() {
   const nextRoot=waitingRoot.value.trim();
@@ -215,9 +217,10 @@ async function saveRoot() {
     if(targetVol&&!targetVol.isPrimary) {
       await updateStorageVolume(targetVol.id,{waitingRootPath:nextRoot});
       if(current!==generation||disposed)return;
-      settings.value=await api.fetchAdmissionSettings();
+      settings.value=await api.fetchAdmissionSettings(creatorId.value);
       if(current!==generation||disposed)return;
-      if(creatorOwningVolumeId.value==null) selectedVolumeId.value=targetVol.id;
+      if(creatorOwningVolumeId.value!=null) selectedVolumeId.value=creatorOwningVolumeId.value;
+      else selectedVolumeId.value=targetVol.id;
     } else {
       const keepVolumeId=selectedVolumeId.value;
       const updated=await api.saveAdmissionSettings(nextRoot);
@@ -285,7 +288,7 @@ onDeactivated(()=>{pageActive=false;wasDeactivated=true;stopPoll();});
 onActivated(()=>{pageActive=true;if(wasDeactivated&&routeCurrent.value&&batch.value?.state!=='draft'&&!busy.value)void refreshBatch(true);});
 watch(()=>route.query.batch,id=>{if(typeof id==='string'&&id!==batch.value?.id){mutationToken++;busy.value=false;void openBatch(id);}else if(id===undefined&&batch.value){mutationToken++;busy.value=false;void startNew();}});
 watch(()=>route.params.creatorId,async()=>{
-  const current=++generation;mutationToken++;stopPoll();busy.value=false;showConfirmation.value=false;showResume.value=false;
+  const current=++generation;mutationToken++;stopPoll();busy.value=false;showConfirmation.value=false;showResume.value=false;userSelectedVolume.value=false;
   batch.value=null;items.value=[];creatorName.value='';directories.value=null;parent.value='';selectedNames.value=[];
   recent.value=[];recentRead.value=false;recentError.value='';directoryError.value='';sources.value=[];sourcePage.value=1;sourceHasMore.value=false;pending.value=null;pickerKey.value=null;
   confirmChecked.value=false;adsChecked.value=false;error.value='';notice.value='';
@@ -294,13 +297,31 @@ watch(()=>route.params.creatorId,async()=>{
   if(!Number.isSafeInteger(creatorId.value)||creatorId.value<=0){error.value='当前链接缺少有效的博主，请进入“博主入库 → 本地图集”重新选择博主与目录';return;}
   sourceEvidenceId.value=Number(route.query.sourceEvidenceId)>0?Number(route.query.sourceEvidenceId):null;
   try {
-    const result=await api.fetchAdmissionSettings();if(current!==generation||disposed)return;
+    const result=await api.fetchAdmissionSettings(creatorId.value);if(current!==generation||disposed)return;
     settings.value=result;
-    selectedVolumeId.value=result.volumes?.length?(result.defaultIngestVolumeId??result.volumes[0]!.id):null;
+    if(result.creator?.name) creatorName.value=result.creator.name;
+    if(result.creator?.owningVolumeId!=null) {
+      selectedVolumeId.value=result.creator.owningVolumeId;
+    } else if(result.volumes?.length) {
+      selectedVolumeId.value=result.defaultIngestVolumeId??result.volumes[0]!.id;
+    } else {
+      selectedVolumeId.value=null;
+    }
     waitingRoot.value=effectiveVolume.value&&!effectiveVolume.value.isPrimary?'':result.waitingRoot;
     await Promise.all([loadRecent(),loadSources()]);if(current!==generation||disposed)return;
     const id=typeof route.query.batch==='string'?route.query.batch:'';
-    if(id)await openBatch(id);else await browse();
+    if(id) {
+      await openBatch(id);
+    } else {
+      const initialVol = effectiveVolume.value;
+      const owningUnready =
+        result.creator?.owningVolumeId != null
+        && (result.creator.owningVolumeCanDirectWebIngest === false
+          || (initialVol != null && !(initialVol.localAdmissionReady ?? initialVol.canDirectWebIngest)));
+      if (!owningUnready) {
+        await browse(undefined, { omitVolumeId: result.creator?.owningVolumeId == null && !userSelectedVolume.value });
+      }
+    }
   }catch(cause){if(current===generation&&!disposed)error.value=cause instanceof Error?cause.message:'初始化失败';}
 },{immediate:true});
 onBeforeUnmount(()=>{disposed=true;mutationToken++;generation++;stopPoll();});

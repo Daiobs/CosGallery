@@ -998,4 +998,53 @@ describe('Wave 6 #6C Frontend: StorageVolumesPanel, Multi-Volume Admission & Off
 
     wrapper.unmount();
   });
+
+  it('R28-03: shows primary unready local-admission warning, suppresses duplicate warning on offline/blocked volumes, and renders stage3DisabledReason', async () => {
+    const volPrimaryDeletedWaiting = makeVolume({
+      id: 1,
+      isPrimary: true,
+      online: true,
+      blocked: false,
+      localAdmissionReady: false,
+      stage3ArchiveReady: false,
+      canDirectWebIngest: false,
+      webIngestDisabledReason: '等待区目录不存在或无法访问',
+      stage3DisabledReason: '暂存处理区目录不在同一物理磁盘'
+    });
+    const volOfflineNoDup = makeVolume({
+      id: 2,
+      volumeUuid: 'vol-uuid-2',
+      slug: 'offline-b',
+      displayName: 'Offline Disk B',
+      isPrimary: false,
+      isDefaultIngestTarget: false,
+      online: false,
+      offlinePreserved: true,
+      state: 'offline_preserved',
+      sanitizedReason: 'Volume root is offline.',
+      localAdmissionReady: false,
+      stage3ArchiveReady: false,
+      canDirectWebIngest: false,
+      webIngestDisabledReason: '目标存储卷当前离线，暂不支持入库。',
+      stage3DisabledReason: '目标存储卷当前离线，暂不支持入库。'
+    });
+
+    vi.spyOn(storageVolumesApi, 'fetchAdminStorageVolumes').mockResolvedValue(
+      makeVolumesResponse({ volumes: [volPrimaryDeletedWaiting, volOfflineNoDup] })
+    );
+
+    const wrapper = mount(StorageVolumesPanel);
+    await flushPromises();
+
+    // Primary volume unready hints MUST appear (no longer skipped by !vol.isPrimary!)
+    expect(wrapper.get('[data-test="storage-volume-no-staging-hint-1"]').text()).toContain('等待区目录不存在或无法访问');
+    expect(wrapper.get('[data-test="storage-volume-stage3-hint-1"]').text()).toContain('暂存处理区目录不在同一物理磁盘');
+
+    // Offline secondary volume shows sanitizedReason only, NOT duplicate yellow no-staging/stage3 banners
+    expect(wrapper.find('[data-test="storage-volume-no-staging-hint-2"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="storage-volume-stage3-hint-2"]').exists()).toBe(false);
+    expect(wrapper.get('[data-test="storage-volume-card-2"]').text()).toContain('Volume root is offline.');
+
+    wrapper.unmount();
+  });
 });

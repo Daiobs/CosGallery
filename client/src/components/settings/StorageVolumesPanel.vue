@@ -302,20 +302,20 @@
           {{ vol.sanitizedReason }}
         </p>
 
-        <!-- #1=A Upfront secondary volume local-admission readiness hint -->
+        <!-- Upfront online writable volume local-admission & Stage 3 readiness hints -->
         <p
-          v-if="!vol.isPrimary && vol.isEnabled && vol.accessMode === 'read_write' && !vol.localAdmissionReady && (!vol.sanitizedReason || vol.webIngestDisabledReason !== vol.sanitizedReason)"
+          v-if="vol.online && !vol.blocked && vol.isEnabled && vol.accessMode === 'read_write' && !vol.localAdmissionReady && (!vol.sanitizedReason || vol.webIngestDisabledReason !== vol.sanitizedReason)"
           class="m-0 rounded-[0.75rem] border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-3 py-2 text-[0.8rem] text-[var(--status-warning-strong)]"
           :data-test="`storage-volume-no-staging-hint-${vol.id}`"
         >
           {{ vol.webIngestDisabledReason || t('storageVolumes.secondaryNoStagingHint') }}
         </p>
         <p
-          v-else-if="!vol.isPrimary && vol.isEnabled && vol.accessMode === 'read_write' && vol.localAdmissionReady && !vol.stage3ArchiveReady"
+          v-if="vol.online && !vol.blocked && vol.isEnabled && vol.accessMode === 'read_write' && !vol.stage3ArchiveReady && (vol.localAdmissionReady || (vol.stage3DisabledReason && vol.stage3DisabledReason !== vol.webIngestDisabledReason))"
           class="m-0 rounded-[0.75rem] border border-border bg-surface px-3 py-2 text-[0.78rem] text-muted"
           :data-test="`storage-volume-stage3-hint-${vol.id}`"
         >
-          {{ t('storageVolumes.secondaryStage3NotReadyHint') }}
+          {{ vol.stage3DisabledReason || t('storageVolumes.secondaryStage3NotReadyHint') }}
         </p>
 
         <div class="flex flex-wrap items-center gap-2 pt-1">
@@ -367,7 +367,7 @@
             {{ vol.isEnabled ? t('storageVolumes.actions.pause') : t('storageVolumes.actions.resume') }}
           </button>
           <button
-            v-if="vol.online && vol.anchorVersion !== 2"
+            v-if="vol.online && vol.isEnabled && vol.isWritable && vol.accessMode === 'read_write' && vol.anchorVersion !== 2"
             type="button"
             class="inline-flex min-h-8 items-center justify-center rounded-[0.7rem] border border-border bg-surface px-3 text-[0.8rem] font-semibold text-text cursor-pointer disabled:opacity-45"
             :disabled="busy"

@@ -40,6 +40,7 @@ export interface AdminStorageVolumeItem {
   totalBytes: number | null;
   localAdmissionReady: boolean;
   stage3ArchiveReady: boolean;
+  stage3DisabledReason?: string | null;
   stagingConfigured: boolean;
   canDirectWebIngest: boolean;
   webIngestDisabledReason: string | null;

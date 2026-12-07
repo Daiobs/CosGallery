@@ -350,4 +350,110 @@ describe('web local admission without CLI or raw identity inputs',()=>{
     expect(wrapper.get('[data-test=admission-preview]').attributes('disabled')).toBeDefined();
     expect(api.createAdmissionPreview).not.toHaveBeenCalled();
   });
+
+  it('R28-02: discovers creator owningVolumeId on Volume B when Volume A is default, avoiding initial 409 and locking to Volume B even when unready', async () => {
+    const vols: AdmissionVolumeOption[] = [
+      { id: 1, displayName: 'Primary A', isPrimary: true, isEnabled: true, isWritable: true, isDefaultIngestTarget: true, accessMode: 'read_write', state: 'online_verified', online: true, writable: true, localAdmissionReady: true, stage3ArchiveReady: true, stagingConfigured: true, canDirectWebIngest: true, webIngestDisabledReason: null },
+      { id: 2, displayName: 'Archive Disk B', isPrimary: false, isEnabled: true, isWritable: true, isDefaultIngestTarget: false, accessMode: 'read_write', state: 'online_verified', online: true, writable: true, localAdmissionReady: true, stage3ArchiveReady: true, stagingConfigured: true, canDirectWebIngest: true, webIngestDisabledReason: null }
+    ];
+    vi.mocked(api.fetchAdmissionSettings).mockResolvedValue({
+      waitingRoot: 'G:\\PrimaryWaiting',
+      galleryRoot: 'G:\\PrimaryLib',
+      archiveInboxRoot: 'G:\\Inbox',
+      defaultIngestVolumeId: 1,
+      volumes: vols,
+      creator: {
+        id: 17,
+        name: '测试博主',
+        owningVolumeId: 2,
+        owningVolumeName: 'Archive Disk B',
+        owningVolumeCanDirectWebIngest: true,
+        owningVolumeDisabledReason: null
+      }
+    });
+    vi.mocked(api.fetchAdmissionDirectories).mockImplementation(async (_id, parent, volumeId) => {
+      if (volumeId === 1) {
+        throw new RequestError('该博主已归属存储卷 #2，不能向其他存储卷入库。', 409);
+      }
+      return {
+        root: 'Z:\\SecondaryWaiting',
+        parent: parent ?? null,
+        creator: {
+          id: 17,
+          name: '测试博主',
+          owningVolumeId: 2,
+          owningVolumeName: 'Archive Disk B',
+          owningVolumeCanDirectWebIngest: true,
+          owningVolumeDisabledReason: null
+        },
+        targetVolumeId: 2,
+        items: [{ name: '测试博主', selectable: true, matchedCreatorIds: [17], matchesSelectedCreator: true }]
+      };
+    });
+
+    const { wrapper } = await render();
+    // MUST NOT have passed default volumeId=1 and triggered 409!
+    expect(wrapper.text()).not.toContain('不能向其他存储卷入库');
+    expect(wrapper.get('[data-test=admission-locked-volume]').text()).toContain('Archive Disk B');
+    expect(wrapper.get('[data-test=admission-waiting-location]').text()).toContain('Z:\\SecondaryWaiting');
+  });
+
+  it('R28-02: locks immediately to unready owning Volume B without triggering 409 browse and opens waiting-root setup', async () => {
+    const vols: AdmissionVolumeOption[] = [
+      { id: 1, displayName: 'Primary A', isPrimary: true, isEnabled: true, isWritable: true, isDefaultIngestTarget: true, accessMode: 'read_write', state: 'online_verified', online: true, writable: true, localAdmissionReady: true, stage3ArchiveReady: true, stagingConfigured: true, canDirectWebIngest: true, webIngestDisabledReason: null },
+      { id: 2, displayName: 'Archive Disk B', isPrimary: false, isEnabled: true, isWritable: true, isDefaultIngestTarget: false, accessMode: 'read_write', state: 'online_verified', online: true, writable: true, localAdmissionReady: false, stage3ArchiveReady: false, stagingConfigured: false, canDirectWebIngest: false, webIngestDisabledReason: '存储卷尚未配置同盘等待区目录' }
+    ];
+    vi.mocked(api.fetchAdmissionSettings).mockResolvedValue({
+      waitingRoot: 'G:\\PrimaryWaiting',
+      galleryRoot: 'G:\\PrimaryLib',
+      archiveInboxRoot: 'G:\\Inbox',
+      defaultIngestVolumeId: 1,
+      volumes: vols,
+      creator: {
+        id: 17,
+        name: '副卷未就绪博主',
+        owningVolumeId: 2,
+        owningVolumeName: 'Archive Disk B',
+        owningVolumeCanDirectWebIngest: false,
+        owningVolumeDisabledReason: '存储卷尚未配置同盘等待区目录'
+      }
+    });
+
+    const { wrapper } = await render();
+    expect(api.fetchAdmissionSettings).toHaveBeenCalledWith(17);
+    expect(api.fetchAdmissionDirectories).not.toHaveBeenCalled();
+    expect(wrapper.get('[data-test=admission-locked-volume]').text()).toContain('Archive Disk B');
+    expect(wrapper.get('[data-test=admission-volume-disabled-hint]').text()).toContain('存储卷尚未配置同盘等待区目录');
+    expect(wrapper.get('[data-test=admission-save-waiting-root]').attributes('disabled')).toBeUndefined();
+    expect(wrapper.text()).not.toContain('不能向其他存储卷入库');
+  });
+
+  it('R28-02: stays backward-compatible with backends omitting settings.creator by omitting volumeId on initial browse', async () => {
+    const vols: AdmissionVolumeOption[] = [
+      { id: 1, displayName: 'Primary A', isPrimary: true, isEnabled: true, isWritable: true, isDefaultIngestTarget: true, accessMode: 'read_write', state: 'online_verified', online: true, writable: true, localAdmissionReady: true, stage3ArchiveReady: true, stagingConfigured: true, canDirectWebIngest: true, webIngestDisabledReason: null },
+      { id: 2, displayName: 'Archive Disk B', isPrimary: false, isEnabled: true, isWritable: true, isDefaultIngestTarget: false, accessMode: 'read_write', state: 'online_verified', online: true, writable: true, localAdmissionReady: true, stage3ArchiveReady: true, stagingConfigured: true, canDirectWebIngest: true, webIngestDisabledReason: null }
+    ];
+    vi.mocked(api.fetchAdmissionSettings).mockResolvedValue({
+      waitingRoot: 'G:\\PrimaryWaiting',
+      galleryRoot: 'G:\\PrimaryLib',
+      archiveInboxRoot: 'G:\\Inbox',
+      defaultIngestVolumeId: 1,
+      volumes: vols
+    });
+    vi.mocked(api.fetchAdmissionDirectories).mockImplementation(async (_id, parent, volumeId) => {
+      if (volumeId === 1) throw new RequestError('该博主已归属存储卷 #2，不能向其他存储卷入库。', 409);
+      return {
+        root: 'Z:\\SecondaryWaiting',
+        parent: parent ?? null,
+        creator: { id: 17, name: '旧后端副卷博主', owningVolumeId: 2, owningVolumeName: 'Archive Disk B', owningVolumeCanDirectWebIngest: true, owningVolumeDisabledReason: null },
+        targetVolumeId: 2,
+        items: [{ name: '旧后端副卷博主', selectable: true, matchedCreatorIds: [17], matchesSelectedCreator: true }]
+      };
+    });
+
+    const { wrapper } = await render();
+    expect(api.fetchAdmissionDirectories).toHaveBeenCalledExactlyOnceWith(17, undefined);
+    expect(wrapper.get('[data-test=admission-locked-volume]').text()).toContain('Archive Disk B');
+    expect(wrapper.get('[data-test=admission-waiting-location]').text()).toContain('Z:\\SecondaryWaiting');
+  });
 });

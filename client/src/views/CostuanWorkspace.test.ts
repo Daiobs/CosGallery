@@ -252,7 +252,7 @@ describe('CostuanWorkspace UX quick-wins', () => {
     await details!.trigger('toggle');
     await flushPromises();
 
-    expect(fetchSourceReuse).toHaveBeenCalledExactlyOnceWith(1);
+    expect(fetchSourceReuse).toHaveBeenCalledExactlyOnceWith(1, { signal: expect.any(AbortSignal) });
     expect(details!.text()).toContain('测试博主 · 已满足作品');
     expect(details!.text()).toContain('本地已有无需获取');
   });

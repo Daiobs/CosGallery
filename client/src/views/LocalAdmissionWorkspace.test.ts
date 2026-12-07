@@ -905,4 +905,46 @@ describe('independent multi-creator admission workspace',()=>{
     expect(api.fetchAdmissionWorkspace).toHaveBeenLastCalledWith(2);
     expect((draftRender.wrapper.get('[data-test=admission-target-volume-select]').element as HTMLSelectElement).value).toBe('2');
   });
+
+  it('R28-02: clears stale items immediately on volume switch and drops out-of-order workspace responses', async () => {
+    const vols: AdmissionVolumeOption[] = [
+      { id: 1, displayName: 'Primary A', isPrimary: true, isEnabled: true, isWritable: true, isDefaultIngestTarget: true, accessMode: 'read_write', state: 'online_verified', online: true, writable: true, localAdmissionReady: true, stage3ArchiveReady: true, stagingConfigured: true, canDirectWebIngest: true, webIngestDisabledReason: null },
+      { id: 2, displayName: 'Archive Disk B', isPrimary: false, isEnabled: true, isWritable: true, isDefaultIngestTarget: false, accessMode: 'read_write', state: 'online_verified', online: true, writable: true, localAdmissionReady: true, stage3ArchiveReady: true, stagingConfigured: true, canDirectWebIngest: true, webIngestDisabledReason: null }
+    ];
+    let resolveVol2!: (value: AdmissionWorkspace) => void;
+    let resolveVol1Slow!: (value: AdmissionWorkspace) => void;
+    vi.mocked(api.fetchAdmissionWorkspace)
+      .mockResolvedValueOnce({
+        waitingRoot: 'G:\\WaitingA', galleryRoot: 'G:\\LibraryA', archiveInboxRoot: 'G:\\Inbox', defaultIngestVolumeId: 1, activeVolumeId: 1, volumes: vols,
+        items: [{ name: '卷A旧目录', selectable: true, matches: [] }]
+      })
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveVol2 = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveVol1Slow = resolve; }));
+
+    const { wrapper } = await render('', false);
+    expect(wrapper.text()).toContain('卷A旧目录');
+
+    // Switch to Vol 2 -> Vol A stale directory disappears immediately while Vol 2 is loading
+    await wrapper.get('[data-test=admission-target-volume-select]').setValue('2');
+    expect(wrapper.text()).not.toContain('卷A旧目录');
+    expect(wrapper.find('[data-test=admission-target-volume-select]').exists()).toBe(true);
+
+    // Rapidly switch back to Vol 1 before Vol 2 resolves -> then resolve Vol 2 FIRST (out of order!)
+    await wrapper.get('[data-test=admission-target-volume-select]').setValue('1');
+    resolveVol2({
+      waitingRoot: 'Z:\\WaitingB', galleryRoot: 'Z:\\LibraryB', archiveInboxRoot: 'G:\\Inbox', defaultIngestVolumeId: 1, activeVolumeId: 2, volumes: vols,
+      items: [{ name: '过期卷B目录', selectable: true, matches: [] }]
+    });
+    await flushPromises();
+    expect(wrapper.text()).not.toContain('过期卷B目录');
+
+    // Latest Vol 1 response resolves -> rendered cleanly
+    resolveVol1Slow({
+      waitingRoot: 'G:\\WaitingA', galleryRoot: 'G:\\LibraryA', archiveInboxRoot: 'G:\\Inbox', defaultIngestVolumeId: 1, activeVolumeId: 1, volumes: vols,
+      items: [{ name: '最新卷A目录', selectable: true, matches: [] }]
+    });
+    await flushPromises();
+    expect(wrapper.text()).toContain('最新卷A目录');
+    expect(wrapper.text()).not.toContain('过期卷B目录');
+  });
 });
