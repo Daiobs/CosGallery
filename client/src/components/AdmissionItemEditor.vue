@@ -2,17 +2,22 @@
   <article class="item-card" :data-test="'admission-item-'+item.key">
     <div class="item-heading">
       <div class="item-title-block">
-        <img
-          v-if="waitingCover&&!failedWaitingPaths.has(waitingCover.relativePath)"
-          class="waiting-cover"
-          data-test="waiting-cover"
-          :src="waitingCover.url"
-          :alt="`${item.displayTitle} 等待区封面`"
-          loading="lazy"
-          decoding="async"
-          @error="failedWaitingPaths.add(waitingCover.relativePath)"
-        />
-        <div v-else-if="waitingCover" class="waiting-cover waiting-cover-fallback" data-test="waiting-cover-fallback" aria-hidden="true">无法预览</div>
+        <div v-if="waitingCover" class="preview-img-frame waiting-cover-frame" :class="{'is-loading':!loadedWaitingPaths.has(waitingCover.relativePath)&&!failedWaitingPaths.has(waitingCover.relativePath)}">
+          <span v-if="!loadedWaitingPaths.has(waitingCover.relativePath)&&!failedWaitingPaths.has(waitingCover.relativePath)" class="preview-loading-hint" data-test="preview-loading-hint" aria-hidden="true">加载中</span>
+          <img
+            v-if="!failedWaitingPaths.has(waitingCover.relativePath)"
+            class="waiting-cover"
+            data-test="waiting-cover"
+            :src="waitingCover.url"
+            :alt="`${item.displayTitle} 等待区封面`"
+            loading="lazy"
+            decoding="async"
+            @load="loadedWaitingPaths.add(waitingCover.relativePath)"
+            @error="failedWaitingPaths.add(waitingCover.relativePath)"
+            @click="openSampleLightbox(waitingCover.relativePath, waitingCover.url)"
+          />
+          <div v-else class="waiting-cover waiting-cover-fallback" data-test="waiting-cover-fallback" aria-hidden="true">无法预览</div>
+        </div>
         <div class="item-title-meta">
           <small>{{ item.group }} · {{ admissionGroups[item.group] }}</small>
           <h3>{{ item.displayTitle }}</h3>
@@ -36,15 +41,20 @@
         <strong>根目录抽样 ({{ item.previewSamples!.rootSamples.length }})</strong>
         <div class="sample-grid">
           <figure v-for="sample in item.previewSamples!.rootSamples" :key="sample.relativePath" class="sample-tile" :data-sample-path="sample.relativePath">
-            <img
-              v-if="!failedWaitingPaths.has(sample.relativePath)"
-              :src="sample.url"
-              :alt="sample.relativePath"
-              loading="lazy"
-              decoding="async"
-              @error="failedWaitingPaths.add(sample.relativePath)"
-            />
-            <div v-else class="sample-fallback" aria-hidden="true">无法预览</div>
+            <div class="preview-img-frame sample-img-frame" :class="{'is-loading':!loadedWaitingPaths.has(sample.relativePath)&&!failedWaitingPaths.has(sample.relativePath)}">
+              <span v-if="!loadedWaitingPaths.has(sample.relativePath)&&!failedWaitingPaths.has(sample.relativePath)" class="preview-loading-hint" data-test="preview-loading-hint" aria-hidden="true">加载中…</span>
+              <img
+                v-if="!failedWaitingPaths.has(sample.relativePath)"
+                :src="sample.url"
+                :alt="sample.relativePath"
+                loading="lazy"
+                decoding="async"
+                @load="loadedWaitingPaths.add(sample.relativePath)"
+                @error="failedWaitingPaths.add(sample.relativePath)"
+                @click="openSampleLightbox(sample.relativePath, sample.url)"
+              />
+              <div v-else class="sample-fallback" aria-hidden="true">无法预览</div>
+            </div>
             <figcaption>{{ sample.relativePath }}</figcaption>
           </figure>
         </div>
@@ -53,15 +63,20 @@
         <strong>📁 {{ branchName }} ({{ branchList.length }})</strong>
         <div class="sample-grid">
           <figure v-for="sample in branchList" :key="sample.relativePath" class="sample-tile" :data-sample-path="sample.relativePath">
-            <img
-              v-if="!failedWaitingPaths.has(sample.relativePath)"
-              :src="sample.url"
-              :alt="sample.relativePath"
-              loading="lazy"
-              decoding="async"
-              @error="failedWaitingPaths.add(sample.relativePath)"
-            />
-            <div v-else class="sample-fallback" aria-hidden="true">无法预览</div>
+            <div class="preview-img-frame sample-img-frame" :class="{'is-loading':!loadedWaitingPaths.has(sample.relativePath)&&!failedWaitingPaths.has(sample.relativePath)}">
+              <span v-if="!loadedWaitingPaths.has(sample.relativePath)&&!failedWaitingPaths.has(sample.relativePath)" class="preview-loading-hint" data-test="preview-loading-hint" aria-hidden="true">加载中…</span>
+              <img
+                v-if="!failedWaitingPaths.has(sample.relativePath)"
+                :src="sample.url"
+                :alt="sample.relativePath"
+                loading="lazy"
+                decoding="async"
+                @load="loadedWaitingPaths.add(sample.relativePath)"
+                @error="failedWaitingPaths.add(sample.relativePath)"
+                @click="openSampleLightbox(sample.relativePath, sample.url)"
+              />
+              <div v-else class="sample-fallback" aria-hidden="true">无法预览</div>
+            </div>
             <figcaption>{{ sample.relativePath }}</figcaption>
           </figure>
         </div>
@@ -86,15 +101,20 @@
           <strong>📁 {{ entry.branch }} 抽样</strong>
           <div class="sample-grid">
             <figure v-for="sample in entry.samples" :key="sample.relativePath" class="sample-tile" :data-branch-sample="sample.relativePath">
-              <img
-                v-if="!failedWaitingPaths.has(sample.relativePath)"
-                :src="sample.url"
-                :alt="sample.relativePath"
-                loading="lazy"
-                decoding="async"
-                @error="failedWaitingPaths.add(sample.relativePath)"
-              />
-              <div v-else class="sample-fallback" aria-hidden="true">无法预览</div>
+              <div class="preview-img-frame sample-img-frame" :class="{'is-loading':!loadedWaitingPaths.has(sample.relativePath)&&!failedWaitingPaths.has(sample.relativePath)}">
+                <span v-if="!loadedWaitingPaths.has(sample.relativePath)&&!failedWaitingPaths.has(sample.relativePath)" class="preview-loading-hint" data-test="preview-loading-hint" aria-hidden="true">加载中…</span>
+                <img
+                  v-if="!failedWaitingPaths.has(sample.relativePath)"
+                  :src="sample.url"
+                  :alt="sample.relativePath"
+                  loading="lazy"
+                  decoding="async"
+                  @load="loadedWaitingPaths.add(sample.relativePath)"
+                  @error="failedWaitingPaths.add(sample.relativePath)"
+                  @click="openSampleLightbox(sample.relativePath, sample.url)"
+                />
+                <div v-else class="sample-fallback" aria-hidden="true">无法预览</div>
+              </div>
               <figcaption>{{ sample.relativePath }}</figcaption>
             </figure>
           </div>
@@ -112,19 +132,23 @@
       <section v-if="item.candidates.length||item.candidatesTruncated" class="candidate-review" aria-label="已有作品候选及依据">
         <strong>已有作品候选 · {{ item.candidates.length }} 项{{ item.candidatesTruncated?'（仅展示部分）':'' }}</strong>
         <div v-if="waitingCover&&item.candidates.length" class="waiting-vs-candidate" data-test="waiting-vs-candidate-strip">
-          <img
-            v-if="!failedWaitingPaths.has(waitingCover.relativePath)"
-            class="candidate-cover"
-            :src="waitingCover.url"
-            :alt="`${item.displayTitle} 等待区对照图`"
-            loading="lazy"
-            decoding="async"
-            @error="failedWaitingPaths.add(waitingCover.relativePath)"
-          />
-          <div v-else class="candidate-cover candidate-cover-fallback" aria-hidden="true">无预览</div>
-          <div class="candidate-body">
-            <strong>等待区待入库：{{ item.sourceRelativePath }}</strong>
-            <small>{{ net.netImages }} 正片图 · {{ net.videos }} 视频 · {{ mediaSize(net.adImages>0&&net.netBytes>0?net.netBytes:net.bytes) }}（与下方已有库内作品封面并排对照）</small>
+          <div class="preview-img-frame candidate-cover-frame" :class="{'is-loading':!loadedWaitingPaths.has(waitingCover.relativePath)&&!failedWaitingPaths.has(waitingCover.relativePath)}">
+            <span v-if="!loadedWaitingPaths.has(waitingCover.relativePath)&&!failedWaitingPaths.has(waitingCover.relativePath)" class="preview-loading-hint" aria-hidden="true">加载中</span>
+            <img
+              v-if="!failedWaitingPaths.has(waitingCover.relativePath)"
+              class="candidate-cover"
+              :src="waitingCover.url"
+              :alt="`${item.displayTitle} 等待区对照图`"
+              loading="lazy"
+              decoding="async"
+              @load="loadedWaitingPaths.add(waitingCover.relativePath)"
+              @error="failedWaitingPaths.add(waitingCover.relativePath)"
+              @click="openSampleLightbox(waitingCover.relativePath, waitingCover.url)"
+            />
+            <div v-else class="candidate-cover candidate-cover-fallback" aria-hidden="true">无预览</div>
+          </div>
+          <div class="candidate-body waiting-vs-body">
+            <strong>等待区待入库：{{ item.sourceRelativePath }}</strong>{{ ' ' }}<small>{{ net.netImages }} 正片图 · {{ net.videos }} 视频 · {{ mediaSize(net.adImages>0&&net.netBytes>0?net.netBytes:net.bytes) }}（与下方已有库内作品封面并排对照）</small>
           </div>
         </div>
         <p class="hint">标题、原目录名及文件数量只能辅助核对，未比较媒体内容；精确命中也不代表同一套。版本、副标题或内部编号不同需人工判断，外站 NO 不作为作品身份。</p>
@@ -179,16 +203,27 @@
       </template>
       <template v-if="model.action==='same-as'"><label>同套的本博主目录<select v-model="model.sameAsKey" @change="markManual"><option :value="undefined">选择目录，不以同名自动确认</option><option v-for="peer in selectableSameAsPeers" :key="peer.item.key" :value="peer.item.key">{{ peerCandidatePaths.has(peer.item.sourceRelativePath)?'★ 候选 · ':'' }}{{ peer.item.sourceRelativePath }}</option></select></label><label class="check"><input v-model="model.primary" type="checkbox" @change="markManual" />使用本目录作为这一套的主副本，另一份保留</label></template>
       <details v-if="!['new','defer'].includes(model.action)"><summary>选择依据 / 备注</summary><label>备注<input v-model="model.reason" maxlength="2000" placeholder="记录本次依据，不默认声称逐字节相同" @input="markManual" /></label></details>
-      <details class="item-ads" v-if="item.ads.length&&isAdmissionSelected(model)"><summary>附件候选 · {{ item.ads.length }} 项（已选 {{ model.approvedAds?.length||0 }} 项）</summary><p class="hint">首次选择接纳时默认勾选全部候选；需要保留的文件请取消，重新核对后仍保留取消选择。最终确认后，勾选的具体文件{{ recycleAds?'完成索引后送入Windows回收站':'按原确认方式移至可恢复附件区' }}，不永久删除，不打开链接。</p><div v-for="ad in item.ads" :key="ad.relativePath" class="item-ad-entry"><label class="check"><input v-model="model.approvedAds" type="checkbox" :value="ad.relativePath" @change="changeAds" /><span>{{ ad.relativePath }} · {{ mediaSize(ad.size) }}<small v-if="ad.automatic">全局已确认广告（可取消）</small></span></label><button v-if="batchId&&isImagePath(ad.relativePath)" type="button" class="ad-preview-btn" data-test="preview-ad-image" @click="toggleAdPreview(ad.relativePath)">{{ expandedAdPreviews.has(ad.relativePath) ? '收起图' : '看图' }}</button><img v-if="batchId&&expandedAdPreviews.has(ad.relativePath)&&!failedWaitingPaths.has(ad.relativePath)" class="ad-preview-thumb" :src="adPreviewUrl(ad.relativePath)" :alt="ad.relativePath" loading="lazy" decoding="async" @error="failedWaitingPaths.add(ad.relativePath)" /></div></details>
+      <details class="item-ads" v-if="item.ads.length&&isAdmissionSelected(model)"><summary>附件候选 · {{ item.ads.length }} 项（已选 {{ model.approvedAds?.length||0 }} 项）</summary><p class="hint">首次选择接纳时默认勾选全部候选；需要保留的文件请取消，重新核对后仍保留取消选择。最终确认后，勾选的具体文件{{ recycleAds?'完成索引后送入Windows回收站':'按原确认方式移至可恢复附件区' }}，不永久删除，不打开链接。</p><div v-for="ad in item.ads" :key="ad.relativePath" class="item-ad-entry"><label class="check"><input v-model="model.approvedAds" type="checkbox" :value="ad.relativePath" @change="changeAds" /><span>{{ ad.relativePath }} · {{ mediaSize(ad.size) }}<small v-if="ad.automatic">全局已确认广告（可取消）</small></span></label><button v-if="batchId&&isImagePath(ad.relativePath)" type="button" class="ad-preview-btn" data-test="preview-ad-image" @click="toggleAdPreview(ad.relativePath)">{{ expandedAdPreviews.has(ad.relativePath) ? '收起图' : '看图' }}</button><div v-if="batchId&&expandedAdPreviews.has(ad.relativePath)" class="item-ad-preview-row"><div class="preview-img-frame ad-preview-frame" :class="{'is-loading':!loadedWaitingPaths.has(ad.relativePath)&&!failedWaitingPaths.has(ad.relativePath)}"><span v-if="!loadedWaitingPaths.has(ad.relativePath)&&!failedWaitingPaths.has(ad.relativePath)" class="preview-loading-hint" data-test="preview-loading-hint" aria-hidden="true">加载中…</span><img v-if="!failedWaitingPaths.has(ad.relativePath)" class="ad-preview-thumb" :src="adPreviewUrl(ad.relativePath)" :alt="ad.relativePath" loading="lazy" decoding="async" @load="loadedWaitingPaths.add(ad.relativePath)" @error="failedWaitingPaths.add(ad.relativePath)" @click="openSampleLightbox(ad.relativePath, adPreviewUrl(ad.relativePath))" /><div v-else class="ad-preview-fallback" aria-hidden="true">无法预览</div></div><small class="hint">点击图片放大查看，仅只读内存缩略图</small></div></div></details>
     </fieldset><p v-if="!isAdmissionCompletedLater(item)&&isAdmissionSelected(model)" class="path">实际目标：{{ item.targetPath }}</p>
+    <div v-if="lightbox" class="preview-lightbox-overlay" data-test="item-preview-lightbox" @click.self="closeLightbox">
+      <div class="preview-lightbox-card" role="dialog" aria-modal="true" :aria-label="`${lightbox.title} 放大预览`" v-admission-dialog="{ close: closeLightbox, locked: false }">
+        <div class="preview-lightbox-head">
+          <strong>{{ lightbox.title }}</strong>
+          <button type="button" data-test="close-item-preview-lightbox" @click="closeLightbox">关闭</button>
+        </div>
+        <img :src="lightbox.url" :alt="lightbox.title" class="preview-lightbox-img" decoding="async" />
+        <small>{{ item.sourceRelativePath }} / {{ lightbox.title }}</small>
+      </div>
+    </div>
   </article>
 </template>
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue';
+import { computed, onBeforeUnmount, reactive, ref } from 'vue';
 import AdmissionWorkPicker from './AdmissionWorkPicker.vue';
 import AdmissionCurrentDisposition from './AdmissionCurrentDisposition.vue';
 import AdmissionErrorNotice from './AdmissionErrorNotice.vue';
-import { admissionAction,admissionActionLabels,admissionGroups,admissionMatchLabels,admissionReviewIssueLabels,admissionScopeReviewReason,isAdmissionCompletedLater,isAdmissionSelected,mediaSize,rememberAdmissionAdCancellations,type AdmissionEntry } from '../utils/admission-ui';
+import { vAdmissionDialog } from '../utils/admission-dialog';
+import { admissionAction,admissionActionLabels,admissionGroups,admissionMatchLabels,admissionReviewIssueLabels,admissionScopeReviewReason,isAdmissionCompletedLater,isAdmissionSelected,isPreviewableAdmissionImage,mediaSize,rememberAdmissionAdCancellations,type AdmissionEntry } from '../utils/admission-ui';
 import { admissionStructureLayoutLabels,compareAdmissionCounts,comparePeerCounts,netAdmissionSummary } from '../utils/admission-triage';
 import { waitingPreviewImageUrl } from '../api/local-admission';
 import type { AdmissionAction,AdmissionActionKind,AdmissionItem,AdmissionPreviewSample,AdmissionWork } from '../types/local-admission';
@@ -196,18 +231,23 @@ const props=defineProps<{item:AdmissionItem;creatorId:number;batchId?:string;pee
 const model=defineModel<AdmissionAction>({required:true}),emit=defineEmits<{'select-work':[work:AdmissionWork];change:[];'keep-skip-peers':[key:string];'focus-peer':[key:string]}>(),showPicker=ref(false);
 const failedCovers=reactive(new Set<number>());
 const failedWaitingPaths=reactive(new Set<string>());
+const loadedWaitingPaths=reactive(new Set<string>());
 const showWaitingSamples=ref(false);
 const expandedBranches=reactive(new Set<string>());
 const expandedAdPreviews=reactive(new Set<string>());
+const lightbox=ref<{url:string;title:string}|null>(null);
 const waitingCover=computed<AdmissionPreviewSample|null>(()=>props.item.previewSamples?.cover??null);
 const hasWaitingSamples=computed(()=>Boolean(props.item.previewSamples&&props.item.previewSamples.totalSampled>0));
 const waitingBranchSampleEntries=computed(()=>Object.entries(props.item.previewSamples?.branchSamples??{}).filter(([,list])=>list.length>0));
 function branchSamplesFor(branchName:string):AdmissionPreviewSample[]{return props.item.previewSamples?.branchSamples?.[branchName]??[];}
 function toggleBranchPreview(branchName:string){if(expandedBranches.has(branchName))expandedBranches.delete(branchName);else expandedBranches.add(branchName);}
 const expandedBranchPreviewList=computed(()=>[...expandedBranches].map(branch=>({branch,samples:branchSamplesFor(branch)})).filter(entry=>entry.samples.length>0));
-function isImagePath(relativePath:string):boolean{return /\.(?:jpe?g|png|webp|gif|avif)$/i.test(relativePath);}
+function isImagePath(relativePath:string):boolean{return isPreviewableAdmissionImage(relativePath);}
 function toggleAdPreview(relativePath:string){if(expandedAdPreviews.has(relativePath))expandedAdPreviews.delete(relativePath);else expandedAdPreviews.add(relativePath);}
-function adPreviewUrl(relativePath:string):string{return props.batchId?waitingPreviewImageUrl(props.batchId,props.item.key,relativePath,240):'';}
+function adPreviewUrl(relativePath:string):string{return props.batchId?waitingPreviewImageUrl(props.batchId,props.item.key,relativePath,480):'';}
+function openSampleLightbox(relativePath:string,fallbackUrl:string){const largeUrl=props.batchId?waitingPreviewImageUrl(props.batchId,props.item.key,relativePath,480):fallbackUrl;if(!largeUrl)return;lightbox.value={url:largeUrl,title:relativePath};}
+function closeLightbox(){lightbox.value=null;}
+onBeforeUnmount(()=>{closeLightbox();});
 const net=computed(()=>netAdmissionSummary(props.item));
 const showStructureBreakdown=computed(()=>{
   const summary=props.item.structureSummary;
@@ -247,6 +287,6 @@ function selectWork(work:AdmissionWork){if(props.locked)return;model.value={...a
 .item-metrics{text-align:right;font-size:.85rem}.ad-count-note{color:#996211;opacity:.92}.ad-readonly-note{margin:.35rem 0}
 .candidate-review{margin:.7rem 0;padding:.8rem;background:#8881;border-radius:.5rem}.candidate-list{list-style:none;margin:.6rem 0 0;padding:0;max-height:26rem;overflow:auto}.candidate-list li{padding:.7rem 0;border-top:1px solid #8883;overflow-wrap:anywhere}.candidate-list p{margin:.35rem 0}
 .candidate-row{display:flex;gap:.8rem;align-items:flex-start}.candidate-cover{width:3.5rem;flex:none;aspect-ratio:2/3;object-fit:cover;border-radius:.35rem}.candidate-cover-fallback{display:grid;place-items:center;font-size:.7rem;opacity:.65;border:1px dashed #8885;background:#8881;text-align:center}.candidate-body{flex:1;min-width:0}.candidate-title-line,.peer-title-line,.peer-header{display:flex;align-items:center;flex-wrap:wrap;gap:.45rem}.peer-header{justify-content:space-between}.peer-keep-btn,.peer-actions button{font-size:.8rem;padding:.35rem .6rem}.peer-metrics{font-size:.8rem;opacity:.88}
-.item-card{padding:1rem;border:1px solid #8883;border-radius:.85rem;margin:1rem 0;min-width:0}.item-heading{display:flex;justify-content:space-between;gap:1rem;flex-wrap:wrap}.item-title-block{display:flex;gap:.75rem;align-items:flex-start;min-width:0;flex:1}.item-title-meta{min-width:0;flex:1}.waiting-cover{width:3.4rem;flex:none;aspect-ratio:2/3;object-fit:cover;border-radius:.35rem;border:1px solid #8883}.waiting-cover-fallback{display:grid;place-items:center;font-size:.68rem;opacity:.65;border:1px dashed #8885;background:#8881;text-align:center}.waiting-samples-bar{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;margin:.45rem 0}.samples-toggle-btn,.branch-preview-btn,.ad-preview-btn{font-size:.76rem;padding:.25rem .55rem}.branch-preview-btn{margin-left:.4rem}.waiting-samples-drawer,.branch-preview-strip{margin:.5rem 0;padding:.65rem .75rem;border:1px solid #8883;border-radius:.55rem;background:rgba(136,136,136,.04);display:grid;gap:.65rem}.sample-group strong{display:block;font-size:.78rem;margin-bottom:.35rem}.sample-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(6.5rem,1fr));gap:.5rem}.sample-tile{margin:0;display:grid;gap:.25rem}.sample-tile img{width:100%;aspect-ratio:3/4;object-fit:cover;border-radius:.35rem;border:1px solid #8883;background:#8881}.sample-fallback{aspect-ratio:3/4;display:grid;place-items:center;font-size:.7rem;opacity:.65;border:1px dashed #8885;border-radius:.35rem;background:#8881}.sample-tile figcaption{font-size:.7rem;opacity:.76;overflow-wrap:anywhere}.waiting-vs-candidate{display:flex;gap:.75rem;align-items:center;padding:.55rem .65rem;margin:.5rem 0;border:1px dashed #8884;border-radius:.45rem;background:var(--bg,#fafafa)}.item-ad-entry{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;margin:.4rem 0}.item-ad-entry .check{margin:0;flex:1}.ad-preview-thumb{width:3.5rem;height:4.5rem;object-fit:cover;border-radius:.3rem;border:1px solid #8883}h3{font-size:1rem;margin:.4rem 0}small,.hint{font-size:.78rem;line-height:1.6;opacity:.76}span small{display:block}.path{font-size:.82rem;overflow-wrap:anywhere;opacity:.8}.warning{color:#996211;background:#eeaa1110;padding:.65rem;border-radius:.5rem}.actions{display:flex;gap:.6rem;flex-wrap:wrap;align-items:center}label{display:grid;gap:.4rem;margin:.7rem 0}.check{display:flex;gap:.6rem;align-items:flex-start}fieldset{border:0;padding:0;min-width:0}button,input,select{font:inherit;border:1px solid #8884;border-radius:.5rem;padding:.55rem .75rem;background:var(--bg,#fafafa);color:inherit;max-width:100%}button{cursor:pointer}button:disabled{opacity:.4}summary{cursor:pointer}details{margin:.7rem 0}.work-selection{display:flex;gap:.8rem;margin:.8rem 0;align-items:flex-start}.work-selection div{min-width:0;overflow-wrap:anywhere}.work-selection img{width:3.5rem;aspect-ratio:2/3;object-fit:cover;border-radius:.3rem}
-@media(max-width:600px){.item-metrics{text-align:left}.candidate-cover{width:3rem}}
+.item-card{padding:1rem;border:1px solid #8883;border-radius:.85rem;margin:1rem 0;min-width:0}.item-heading{display:flex;justify-content:space-between;gap:1rem;flex-wrap:wrap}.item-title-block{display:flex;gap:.75rem;align-items:flex-start;min-width:0;flex:1}.item-title-meta{min-width:0;flex:1}.preview-img-frame{position:relative;display:grid;place-items:center;overflow:hidden;border-radius:.35rem;border:1px solid #8883;background:rgba(136,136,136,.08)}.preview-img-frame.is-loading{background:linear-gradient(90deg,rgba(136,136,136,.08) 25%,rgba(136,136,136,.18) 50%,rgba(136,136,136,.08) 75%);background-size:200% 100%;animation:item-preview-shimmer 1.25s ease-in-out infinite}@keyframes item-preview-shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}.preview-loading-hint{position:absolute;font-size:.66rem;opacity:.68;pointer-events:none}.waiting-cover-frame{width:3.4rem;flex:none;aspect-ratio:2/3}.candidate-cover-frame{width:3.5rem;flex:none;aspect-ratio:2/3}.waiting-cover{position:relative;z-index:1;width:100%;height:100%;object-fit:cover;cursor:zoom-in;display:block}.waiting-cover-fallback{display:grid;place-items:center;font-size:.68rem;opacity:.65;text-align:center;cursor:default}.waiting-samples-bar{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;margin:.45rem 0}.samples-toggle-btn,.branch-preview-btn,.ad-preview-btn{font-size:.76rem;padding:.25rem .55rem}.branch-preview-btn{margin-left:.4rem}.waiting-samples-drawer,.branch-preview-strip{margin:.5rem 0;padding:.65rem .75rem;border:1px solid #8883;border-radius:.55rem;background:rgba(136,136,136,.04);display:grid;gap:.65rem}.sample-group strong{display:block;font-size:.78rem;margin-bottom:.35rem}.sample-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(6.5rem,1fr));gap:.5rem}.sample-tile{margin:0;display:grid;gap:.25rem}.sample-img-frame{width:100%;aspect-ratio:3/4}.sample-tile img{position:relative;z-index:1;width:100%;height:100%;object-fit:cover;cursor:zoom-in;display:block}.sample-fallback{width:100%;height:100%;display:grid;place-items:center;font-size:.7rem;opacity:.65}.sample-tile figcaption{font-size:.7rem;opacity:.76;overflow-wrap:anywhere}.waiting-vs-candidate{display:flex;gap:.75rem;align-items:center;padding:.55rem .65rem;margin:.5rem 0;border:1px dashed #8884;border-radius:.45rem;background:var(--bg,#fafafa)}.waiting-vs-body{display:grid;gap:.2rem}.waiting-vs-candidate .candidate-cover{position:relative;z-index:1;width:100%;height:100%;cursor:zoom-in;display:block}.item-ad-entry{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;margin:.45rem 0}.item-ad-entry .check{margin:0;flex:1}.item-ad-preview-row{flex-basis:100%;display:grid;gap:.3rem;padding:.45rem 0 .2rem 1.6rem}.ad-preview-frame{min-width:8rem;min-height:5.5rem;max-width:min(100%,22rem);justify-self:start}.ad-preview-thumb{position:relative;z-index:1;display:block;max-width:min(100%,22rem);max-height:14rem;width:auto;height:auto;object-fit:contain;cursor:zoom-in}.ad-preview-fallback{padding:1rem;font-size:.74rem;opacity:.68}.preview-lightbox-overlay{position:fixed;inset:0;z-index:150;background:rgba(15,23,42,.82);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:1.2rem}.preview-lightbox-card{background:var(--surface,#fff);color:var(--text,inherit);border:1px solid var(--border,#8884);border-radius:.9rem;padding:1rem;max-width:min(94vw,36rem);max-height:90vh;overflow:auto;display:grid;gap:.65rem;box-shadow:0 24px 64px rgba(0,0,0,.4)}.preview-lightbox-head{display:flex;align-items:center;justify-content:space-between;gap:.75rem}.preview-lightbox-img{display:block;max-width:100%;max-height:72vh;width:auto;height:auto;margin:0 auto;object-fit:contain;border-radius:.4rem;border:1px solid #8883;background:rgba(136,136,136,.06)}h3{font-size:1rem;margin:.4rem 0}small,.hint{font-size:.78rem;line-height:1.6;opacity:.76}span small{display:block}.path{font-size:.82rem;overflow-wrap:anywhere;opacity:.8}.warning{color:#996211;background:#eeaa1110;padding:.65rem;border-radius:.5rem}.actions{display:flex;gap:.6rem;flex-wrap:wrap;align-items:center}label{display:grid;gap:.4rem;margin:.7rem 0}.check{display:flex;gap:.6rem;align-items:flex-start}fieldset{border:0;padding:0;min-width:0}button,input,select{font:inherit;border:1px solid #8884;border-radius:.5rem;padding:.55rem .75rem;background:var(--bg,#fafafa);color:inherit;max-width:100%}button{cursor:pointer}button:disabled{opacity:.4}summary{cursor:pointer}details{margin:.7rem 0}.work-selection{display:flex;gap:.8rem;margin:.8rem 0;align-items:flex-start}.work-selection div{min-width:0;overflow-wrap:anywhere}.work-selection img{width:3.5rem;aspect-ratio:2/3;object-fit:cover;border-radius:.3rem}
+@media(max-width:600px){.item-metrics{text-align:left}.candidate-cover,.candidate-cover-frame{width:3rem}}
 </style>

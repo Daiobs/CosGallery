@@ -70,12 +70,40 @@ export const admissionStructureLayoutLabels: Record<AdmissionStructureLayout, st
   ads_only: '仅广告图片（无正片媒体）'
 };
 
+export type AdmissionDirStatusFilter = 'attention' | 'all' | 'new' | 'title_match' | 'in_gallery_disk';
+
 export const admissionDirectoryStatusLabels: Record<NonNullable<AdmissionDirectory['galleryStatus']>, string> = {
   new: '未见',
   in_gallery_disk: '图库已有目录',
   title_exact: '标题命中',
   title_similar: '标题相近'
 };
+
+export function isAttentionAdmissionDirectory(dir: Pick<AdmissionDirectory, 'galleryStatus'>): boolean {
+  return dir.galleryStatus !== 'in_gallery_disk';
+}
+
+export function defaultAdmissionDirSelection(directories: readonly AdmissionDirectory[]): string[] {
+  return directories
+    .filter((dir) => dir.selectable && isAttentionAdmissionDirectory(dir))
+    .map((dir) => dir.name);
+}
+
+export function defaultAdmissionDirStatusFilter(
+  directories: readonly AdmissionDirectory[],
+  preservedSelectedNames?: readonly string[]
+): AdmissionDirStatusFilter {
+  if (preservedSelectedNames && preservedSelectedNames.length > 0) {
+    const selectedSet = new Set(preservedSelectedNames);
+    const preservesInGallery = directories.some(
+      (dir) => selectedSet.has(dir.name) && dir.galleryStatus === 'in_gallery_disk'
+    );
+    if (preservesInGallery) return 'all';
+  }
+  const hasInGallery = directories.some((dir) => dir.galleryStatus === 'in_gallery_disk');
+  const hasAttention = directories.some((dir) => isAttentionAdmissionDirectory(dir));
+  return hasInGallery && hasAttention ? 'attention' : 'all';
+}
 
 export const admissionReviewIssueFilterLabels: Record<AdmissionReviewIssueFilter, string> = {
   all: '全部原因',

@@ -242,4 +242,48 @@ describe('admission candidate review evidence',()=>{
     expect(previewableNames).toEqual(['a.jpg', 'b.jpeg', 'c.png', 'd.webp', 'e.gif', 'f.avif']);
     wrapper.unmount();
   });
+
+  it('PR-C C3: shows waiting preview loading placeholder until load, separates comparison header text, uses w=480 ad preview, and opens click-to-zoom lightbox', async () => {
+    const previewItem: AdmissionItem = {
+      ...item,
+      key: 'pr-c-preview',
+      sourceRelativePath: 'NO.088 样本目录',
+      ads: [{ relativePath: 'promo_banner.jpg', size: 18432, automatic: true }],
+      previewSamples: {
+        cover: {
+          relativePath: '001.jpg',
+          branch: null,
+          size: 2048,
+          url: '/api/admin/local-admission/batches/b1/items/pr-c-preview/preview-image?path=001.jpg&w=320'
+        },
+        rootSamples: [],
+        branchSamples: {},
+        totalSampled: 1
+      }
+    };
+    const model = admissionAction(previewItem, 'new');
+    const wrapper = mount(AdmissionItemEditor, {
+      props: { item: previewItem, creatorId: 1, batchId: 'b1', peers: [], locked: false, acceptExistingVersion: true, modelValue: model }
+    });
+
+    // Comparison header separates directory name and net media count with whitespace
+    const vsText = wrapper.get('[data-test=waiting-vs-candidate-strip]').text();
+    expect(vsText).toContain('等待区待入库：NO.088 样本目录 ');
+    expect(vsText).not.toContain('样本目录10');
+
+    // Waiting cover shows loading placeholder until @load fires
+    expect(wrapper.find('[data-test=preview-loading-hint]').exists()).toBe(true);
+    await wrapper.get('[data-test=waiting-cover]').trigger('load');
+    expect(wrapper.find('[data-test=preview-loading-hint]').exists()).toBe(false);
+
+    // Per-ad image preview requests w=480 and opens zoom lightbox on click
+    await wrapper.get('[data-test=preview-ad-image]').trigger('click');
+    const adImg = wrapper.get('.item-ads img.ad-preview-thumb');
+    expect(adImg.attributes('src')).toContain('w=480');
+    await adImg.trigger('click');
+    expect(wrapper.find('[data-test=item-preview-lightbox]').exists()).toBe(true);
+    await wrapper.get('[data-test=close-item-preview-lightbox]').trigger('click');
+    expect(wrapper.find('[data-test=item-preview-lightbox]').exists()).toBe(false);
+    wrapper.unmount();
+  });
 });

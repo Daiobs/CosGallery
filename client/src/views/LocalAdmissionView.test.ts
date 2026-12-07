@@ -781,4 +781,70 @@ describe('web local admission without CLI or raw identity inputs',()=>{
     expect(wrapper.get('.selection-summary').text()).toContain('1 个选择入库 · 3 个本次暂缓');
     expect(api.executeAdmission).not.toHaveBeenCalled();
   });
+
+  it('PR-C C1/C2: single-creator view defaults to non-gallery & attention view, shows loading state cleanly, and handles all-in-gallery folders', async () => {
+    const delayedSubdirs = deferred<AdmissionDirectories>();
+    vi.mocked(api.fetchAdmissionDirectories).mockImplementation((_id, parent) => {
+      if (!parent) {
+        return Promise.resolve({
+          root: 'R:/等待区',
+          parent: null,
+          creator: { id: 17, name: '测试博主' },
+          items: [
+            { name: '混合目录', selectable: true, matchedCreatorIds: [17], matchesSelectedCreator: true },
+            { name: '全旧目录', selectable: true, matchedCreatorIds: [17], matchesSelectedCreator: true }
+          ]
+        });
+      }
+      if (parent === '混合目录') return delayedSubdirs.promise;
+      return Promise.resolve({
+        root: 'R:/等待区',
+        parent,
+        creator: { id: 17, name: '测试博主' },
+        galleryCounts: { total: 2, selectable: 2, newCount: 0, inGalleryCount: 2, titleExactCount: 0, titleSimilarCount: 0 },
+        items: [
+          { name: '001 已收录', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'in_gallery_disk' },
+          { name: '002 已收录', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'in_gallery_disk' }
+        ]
+      });
+    });
+
+    const { wrapper } = await render();
+    // Click 混合目录 -> immediate loading banner, stale buttons hidden
+    await wrapper.findAll('.directory-list button')[0]!.trigger('click');
+    expect(wrapper.find('[data-test=single-dirs-loading]').exists()).toBe(true);
+    expect(wrapper.find('[data-test=admission-preview]').exists()).toBe(false);
+
+    delayedSubdirs.resolve({
+      root: 'R:/等待区',
+      parent: '混合目录',
+      creator: { id: 17, name: '测试博主' },
+      galleryCounts: { total: 3, selectable: 3, newCount: 1, inGalleryCount: 1, titleExactCount: 1, titleSimilarCount: 0 },
+      items: [
+        { name: '001 图库已有', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'in_gallery_disk', galleryHint: '正式图库已有同名目录' },
+        { name: '002 标题命中', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'title_exact', galleryHint: '命中已有作品标题' },
+        { name: '003 全新新作', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'new' }
+      ]
+    });
+    await flushPromises();
+
+    // Auto-selected non-gallery (2/3), focused on 'attention' (2 rows), no redundant .dir-hint
+    expect(wrapper.text()).toContain('已选 2 / 3 个目录');
+    expect(wrapper.get('[data-test=single-dir-filter-attention]').attributes('aria-pressed')).toBe('true');
+    expect(wrapper.findAll('[data-test=single-directory-list] label')).toHaveLength(2);
+    expect(wrapper.find('.dir-hint').exists()).toBe(false);
+
+    // Navigate back and enter 全旧目录 -> friendly notice + 1-click force select all
+    await button(wrapper, '返回等待区').trigger('click');
+    await flushPromises();
+    await wrapper.findAll('.directory-list button')[1]!.trigger('click');
+    await flushPromises();
+
+    expect(wrapper.get('[data-test=single-all-in-gallery-notice]').text()).toContain('均已在正式图库存在同名目录');
+    expect(wrapper.text()).toContain('已选 0 / 2 个目录');
+    expect(wrapper.get('[data-test=single-dir-filter-all]').attributes('aria-pressed')).toBe('true');
+    await wrapper.get('[data-test=single-force-select-all]').trigger('click');
+    expect(wrapper.text()).toContain('已选 2 / 2 个目录');
+    expect(wrapper.find('[data-test=single-all-in-gallery-notice]').exists()).toBe(false);
+  });
 });

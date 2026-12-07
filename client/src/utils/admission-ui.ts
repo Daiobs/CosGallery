@@ -1,6 +1,26 @@
 import type { AdmissionAction, AdmissionActionKind, AdmissionItem } from '../types/local-admission';
 
-export interface AdmissionEntry { item:AdmissionItem; action:AdmissionAction }
+export interface AdmissionEntry { item:AdmissionItem; action:AdmissionAction; batchId?:string }
+export interface AdmissionAdSummarySample {
+  batchId?:string;
+  itemKey:string;
+  sourceRelativePath:string;
+  relativePath:string;
+  size:number;
+}
+export interface AdmissionAdSummaryRow {
+  filename:string;
+  type:string;
+  directories:number;
+  files:number;
+  selected:number;
+  automatic:boolean;
+  isImage:boolean;
+  sample?:AdmissionAdSummarySample;
+}
+export function isPreviewableAdmissionImage(relativePath:string):boolean {
+  return /\.(?:jpe?g|png|webp|gif|avif)$/i.test(relativePath);
+}
 export const admissionGroups = {A:'未找到已有作品候选',B:'已有作品候选，需确认',C:'相似标题 / 本批候选 / 已有目录关系',D:'多候选 / 路径或结构需核对'};
 export const admissionReviewIssueLabels = {title_exact:'标题精确命中，不代表内容相同',title_similar:'标题相似，仅供人工比对',multiple_candidates:'存在多个已有作品候选',existing_path:'目标目录已有作品关系',target_conflict:'目标路径已占用，不会覆盖',structure:'目录结构需要核对',read_error:'目录读取或预览失败',batch_candidate:'本批还有相关目录，需人工核对'};
 export const admissionMatchLabels = {exact:'标题精确命中',similar:'标题相似候选',path:'已有目录关系'};
@@ -66,11 +86,25 @@ export function validateAdmissionSelection(entries:AdmissionEntry[]):string {
 export function admissionPayload(entries:AdmissionEntry[],accept:boolean):AdmissionAction[]{
   return entries.map(({action})=>{const {selectionOrigin:_origin,scopeConfirmed:_scopeConfirmed,cancelledAds:_cancelledAds,...payload}=action;return {...payload,approvedAds:isAdmissionSelected(action)?[...(action.approvedAds??[])]:[],acceptSourceIds:accept&&action.action==='existing'?[...(action.acceptSourceIds??[])]:[],reason:action.reason||`用户在网页确认页选择：${admissionActionLabels[action.action]}`};});
 }
-export function admissionAdSummary(entries:AdmissionEntry[]){
-  const rows=new Map<string,{filename:string;type:string;directories:number;files:number;selected:number;automatic:boolean}>();
-  for(const {item,action} of entries.filter(entry=>!isAdmissionCompletedLater(entry.item)&&isAdmissionSelected(entry.action))){
+export function admissionAdSummary(entries:AdmissionEntry[]):AdmissionAdSummaryRow[]{
+  const rows=new Map<string,AdmissionAdSummaryRow>();
+  for(const {item,action,batchId} of entries.filter(entry=>!isAdmissionCompletedLater(entry.item)&&isAdmissionSelected(entry.action))){
     const approved=new Set(action.approvedAds??[]),names=new Set<string>();
-    for(const ad of item.ads){const filename=ad.relativePath.split(/[\\/]/).at(-1)??ad.relativePath,row=rows.get(filename)??{filename,type:filename.split('.').at(-1)?.toUpperCase()??'附件',directories:0,files:0,selected:0,automatic:false};row.files++;if(!names.has(filename))row.directories++;row.selected+=Number(approved.has(ad.relativePath));row.automatic ||=ad.automatic===true;names.add(filename);rows.set(filename,row);}
+    for(const ad of item.ads){
+      const filename=ad.relativePath.split(/[\\/]/).at(-1)??ad.relativePath;
+      const isImage=isPreviewableAdmissionImage(ad.relativePath);
+      const row=rows.get(filename)??{filename,type:filename.split('.').at(-1)?.toUpperCase()??'附件',directories:0,files:0,selected:0,automatic:false,isImage};
+      row.files++;
+      if(!names.has(filename))row.directories++;
+      row.selected+=Number(approved.has(ad.relativePath));
+      row.automatic ||=ad.automatic===true;
+      row.isImage ||=isImage;
+      if(!row.sample||(batchId&&!row.sample.batchId)){
+        row.sample={batchId,itemKey:item.key,sourceRelativePath:item.sourceRelativePath,relativePath:ad.relativePath,size:ad.size};
+      }
+      names.add(filename);
+      rows.set(filename,row);
+    }
   }
   return [...rows.values()].sort((a,b)=>a.filename.localeCompare(b.filename,'zh-CN'));
 }

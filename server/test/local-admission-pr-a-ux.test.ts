@@ -405,7 +405,7 @@ describe.sequential('PR-A local admission efficiency & review experience (A1-A4)
       bytes: 987654,
       thumbnailUrl: `/thumbnails/aa/cover-001.webp?v=${expectedVersion}`
     });
-    expect(item.candidates[0]!.thumbnailUrl).not.toContain('?v=42');
+    expect(new URL(item.candidates[0]!.thumbnailUrl!, 'http://localhost').searchParams.get('v')).not.toBe('42');
 
     // Real Express GET /thumbnails/... must succeed with HTTP 200 (not 409 DERIVATIVE_VERSION_CHANGED!)
     const { createApp } = await import('../src/app.js');

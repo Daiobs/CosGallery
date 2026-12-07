@@ -7,7 +7,12 @@ import { appConfig } from '../config/env.js';
 import { databaseManager } from '../db/database.js';
 import { LocalFolderAdmissionService, admissionPlanSchema, type AdmissionPlan } from './local-folder-admission-service.js';
 import { localIngestSettingsService } from './local-ingest-settings-service.js';
-import { assertPathInsideLocalIngestRoot, isSameOrNestedPath } from '../utils/local-ingest-paths.js';
+import {
+  assertPathInsideCanonicalLocalIngestRoot,
+  assertPathInsideLocalIngestRoot,
+  canonicalizeLocalIngestPath,
+  isSameOrNestedPath
+} from '../utils/local-ingest-paths.js';
 import { LOCAL_ADMISSION_LOCK_KEY, runAdmissionCollectionExclusive } from './local-admission-lock.js';
 import {
   baselineAdvertisementRuleMatcher,
@@ -219,6 +224,27 @@ function ownerAlive(pid: number | null | undefined, ownerToken?: string | null, 
     heartbeatAt: updatedAt
   });
 }
+const STEP1_DIR_VALIDATION_CONCURRENCY = 8;
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  let nextIndex = 0;
+  const runWorker = async () => {
+    for (;;) {
+      const idx = nextIndex++;
+      if (idx >= items.length) return;
+      results[idx] = await worker(items[idx]!, idx);
+    }
+  };
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  return results;
+}
+
 async function strictDirectory(value:string) {
   if (!path.isAbsolute(value)) throw new AdmissionWebError('等待区必须是绝对路径',400);
   // Reject linked ancestors as well as a linked final component; do not treat a junction as permission.
@@ -692,7 +718,9 @@ export class LocalAdmissionWebService {
     const volCtx=this.resolveVolumeContext({creatorId,targetVolumeId,snapshot:volInfo.snapshot});
     const root=await this.validateRoot(volCtx.waitingRoot,volCtx.galleryRoot); if(parent)leaf.parse(parent);
     const current=parent?path.join(root,parent):root;
-    if(parent){await strictDirectory(current);await assertPathInsideLocalIngestRoot(root,current,{allowRoot:false,directChild:true});}
+    const canonicalCurrent=parent
+      ? (await strictDirectory(current),(await assertPathInsideLocalIngestRoot(root,current,{allowRoot:false,directChild:true})).candidate)
+      : await canonicalizeLocalIngestPath(current);
     // R28-05B: O(C + A) normalized lookup map instead of O(D * (C + A)) repeated filter+normalize.
     const normalize=(name:string)=>name.normalize('NFKC').replace(/\s+/g,'').toLocaleLowerCase();
     const creatorIdsByNormalizedName=new Map<string,number[]>();
@@ -708,36 +736,50 @@ export class LocalAdmissionWebService {
     let indexedDirKeys=new Set<string>();
     const liveDiskDirKeys=new Set<string>();
     let titleCandidates:LocalAdmissionTitleCandidates|null=null;
+    let liveCreatorDirToRead:string|null=null;
     if(parent){
       const preAwareness=this.loadCreatorGalleryPreAwareness([creatorId],volCtx.volumeId);
       indexedDirKeys=preAwareness.existingDirKeysByCreator.get(creatorId)??new Set<string>();
       const liveRel=preAwareness.liveCreatorRelativePathByCreator.get(creatorId)??baseCreator.name;
       const liveCreatorDir=path.resolve(volCtx.galleryRoot,liveRel);
       if(isSameOrNestedPath(volCtx.galleryRoot,liveCreatorDir)&&!same(volCtx.galleryRoot,liveCreatorDir)){
-        try{
-          const liveEntries=await fs.readdir(liveCreatorDir,{withFileTypes:true});
-          for(const liveEntry of liveEntries){
-            if((liveEntry.isDirectory()||liveEntry.isSymbolicLink())&&!reservedDirectory(liveEntry.name)){
-              liveDiskDirKeys.add(dirLookupKey(liveEntry.name));
-            }
-          }
-        }catch{
-          // Non-existent or unreadable live creator folder does not block Step 1 listing.
-        }
+        liveCreatorDirToRead=liveCreatorDir;
       }
       titleCandidates=new LocalAdmissionTitleCandidates(this.db,creatorId);
     }
+    const [rawCurrentEntries, liveEntries] = await Promise.all([
+      fs.readdir(current,{withFileTypes:true}),
+      liveCreatorDirToRead
+        ? fs.readdir(liveCreatorDirToRead,{withFileTypes:true}).catch(()=>null)
+        : Promise.resolve(null)
+    ]);
+    if(liveEntries){
+      for(const liveEntry of liveEntries){
+        if((liveEntry.isDirectory()||liveEntry.isSymbolicLink())&&!reservedDirectory(liveEntry.name)){
+          liveDiskDirKeys.add(dirLookupKey(liveEntry.name));
+        }
+      }
+    }
+    const candidateEntries=rawCurrentEntries
+      .filter(entry=>(entry.isDirectory()||entry.isSymbolicLink())&&!reservedDirectory(entry.name))
+      .sort((a,b)=>a.name.localeCompare(b.name,'zh-Hans-CN'));
+    const validatedEntries=await mapWithConcurrency(
+      candidateEntries,
+      STEP1_DIR_VALIDATION_CONCURRENCY,
+      async(entry)=>{
+        let reason:string|undefined;
+        try {
+          const childPath=path.join(current,entry.name);
+          const childStat=await fs.lstat(childPath);
+          if(!childStat.isDirectory()||childStat.isSymbolicLink())throw new AdmissionWebError('目录链接或重解析点不能作为导入路径');
+          await assertPathInsideCanonicalLocalIngestRoot(canonicalCurrent,childPath,{directChild:true});
+        }catch(e){reason=message(e);}
+        return {entry,reason};
+      }
+    );
     const items=[];
     let selectableCount=0,newCount=0,inGalleryCount=0,titleExactCount=0,titleSimilarCount=0;
-    for(const entry of (await fs.readdir(current,{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name,'zh-Hans-CN'))){
-      if((!entry.isDirectory()&&!entry.isSymbolicLink())||reservedDirectory(entry.name))continue;
-      let reason:string|undefined;
-      try {
-        const childPath=path.join(current,entry.name);
-        const childStat=await fs.lstat(childPath);
-        if(!childStat.isDirectory()||childStat.isSymbolicLink())throw new AdmissionWebError('目录链接或重解析点不能作为导入路径');
-        await assertPathInsideLocalIngestRoot(current,childPath,{directChild:true});
-      }catch(e){reason=message(e);}
+    for(const {entry,reason} of validatedEntries){
       const matchedCreatorIds=creatorIdsByNormalizedName.get(normalize(entry.name))??[];
       const selectable=!reason;
       let galleryStatus:AdmissionDirectoryGalleryStatus|undefined;
@@ -854,24 +896,39 @@ export class LocalAdmissionWebService {
     const items:WorkspaceEntry[]=[];
     const pendingSubdirsByParent=new Map<string,string[]>();
     const unambiguousSameVolumeCreatorIds:number[]=[];
-    for(const entry of (await fs.readdir(root,{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name,'zh-Hans-CN'))){
-      if((!entry.isDirectory()&&!entry.isSymbolicLink())||reservedDirectory(entry.name))continue;
-      let reason:string|undefined;
-      let pendingSubdirs:string[]|null=null;
-      try{
-        const parentPath=path.join(root,entry.name);
-        const childStat=await fs.lstat(parentPath);
-        if(!childStat.isDirectory()||childStat.isSymbolicLink())throw new AdmissionWebError('目录链接或重解析点不能作为导入路径');
-        await assertPathInsideLocalIngestRoot(root,parentPath,{directChild:true});
-        // Completed imports may leave internal attachment/review containers. Do
-        // not offer these parents as pending creators; never traverse or delete
-        // the containers, or hide ordinary files, links and unreadable content.
-        const children=await fs.readdir(parentPath,{withFileTypes:true});
-        if(children.length===0||children.every(child=>child.isDirectory()&&!child.isSymbolicLink()&&reservedDirectory(child.name)))continue;
-        pendingSubdirs=children
-          .filter(child=>(child.isDirectory()||child.isSymbolicLink())&&!reservedDirectory(child.name))
-          .map(child=>child.name);
-      }catch(e){reason=message(e);}
+    const [canonicalRoot, rawRootEntries]=await Promise.all([
+      canonicalizeLocalIngestPath(root),
+      fs.readdir(root,{withFileTypes:true})
+    ]);
+    const candidateParentEntries=rawRootEntries
+      .filter(entry=>(entry.isDirectory()||entry.isSymbolicLink())&&!reservedDirectory(entry.name))
+      .sort((a,b)=>a.name.localeCompare(b.name,'zh-Hans-CN'));
+    const inspectedParents=await mapWithConcurrency(
+      candidateParentEntries,
+      STEP1_DIR_VALIDATION_CONCURRENCY,
+      async(entry)=>{
+        let reason:string|undefined;
+        let pendingSubdirs:string[]|null=null;
+        try{
+          const parentPath=path.join(root,entry.name);
+          const childStat=await fs.lstat(parentPath);
+          if(!childStat.isDirectory()||childStat.isSymbolicLink())throw new AdmissionWebError('目录链接或重解析点不能作为导入路径');
+          await assertPathInsideCanonicalLocalIngestRoot(canonicalRoot,parentPath,{directChild:true});
+          // Completed imports may leave internal attachment/review containers. Do
+          // not offer these parents as pending creators; never traverse or delete
+          // the containers, or hide ordinary files, links and unreadable content.
+          const children=await fs.readdir(parentPath,{withFileTypes:true});
+          if(children.length===0||children.every(child=>child.isDirectory()&&!child.isSymbolicLink()&&reservedDirectory(child.name)))return null;
+          pendingSubdirs=children
+            .filter(child=>(child.isDirectory()||child.isSymbolicLink())&&!reservedDirectory(child.name))
+            .map(child=>child.name);
+        }catch(e){reason=message(e);}
+        return {entry,reason,pendingSubdirs};
+      }
+    );
+    for(const inspected of inspectedParents){
+      if(!inspected)continue;
+      const {entry,reason,pendingSubdirs}=inspected;
       const matchesByCreator=new Map<number,WorkspaceEntry['matches'][number]>();
       const matchedRows=namesByNormalized.get(normalize(entry.name))??[];
       for(const row of matchedRows) {
