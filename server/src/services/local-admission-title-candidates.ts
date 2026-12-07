@@ -4,6 +4,59 @@ import { parseWorkTitle } from '../utils/work-title.js';
 
 export type AdmissionMatchEvidence = { level: 'exact' | 'similar' | 'path'; reasons: string[] };
 export type AdmissionPeerCandidate = { sourceRelativePath: string; reasons: string[] };
+
+/**
+ * Computes deterministic connected-component cluster IDs across peer candidate relations.
+ * Only groups with >= 2 items receive a clusterId. Purely an aid for UI side-by-side review.
+ */
+export function assignPeerClusterIds(
+  peerMap: ReadonlyMap<string, { items: readonly Pick<AdmissionPeerCandidate, 'sourceRelativePath'>[]; truncated: boolean }>
+): Map<string, string> {
+  const adj = new Map<string, Set<string>>();
+  for (const [source, { items }] of peerMap) {
+    if (items.length === 0) continue;
+    let set = adj.get(source);
+    if (!set) {
+      set = new Set<string>();
+      adj.set(source, set);
+    }
+    for (const peer of items) {
+      set.add(peer.sourceRelativePath);
+      let rev = adj.get(peer.sourceRelativePath);
+      if (!rev) {
+        rev = new Set<string>();
+        adj.set(peer.sourceRelativePath, rev);
+      }
+      rev.add(source);
+    }
+  }
+  const visited = new Set<string>();
+  const clusterByPath = new Map<string, string>();
+  const nodes = [...adj.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const start of nodes) {
+    if (visited.has(start)) continue;
+    const component: string[] = [];
+    const queue = [start];
+    visited.add(start);
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      component.push(current);
+      for (const next of adj.get(current) ?? []) {
+        if (!visited.has(next)) {
+          visited.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    if (component.length < 2) continue;
+    component.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const clusterId = fingerprint(component).slice(0, 12);
+    for (const member of component) {
+      clusterByPath.set(member, clusterId);
+    }
+  }
+  return clusterByPath;
+}
 type IndexedTitle = { workId: number; kind: 'title' | 'directory'; volumeSignature?: string };
 const volumeSignature=(title:string)=>[...title.normalize('NFKC').matchAll(/\bvol\.?\s*(\d+)/giu)].map(match=>String(Number(match[1]))).join(',');
 const fingerprint=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');

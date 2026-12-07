@@ -10,9 +10,13 @@ import { localIngestSettingsService } from './local-ingest-settings-service.js';
 import { assertPathInsideLocalIngestRoot, isSameOrNestedPath } from '../utils/local-ingest-paths.js';
 import { LOCAL_ADMISSION_LOCK_KEY, runAdmissionCollectionExclusive } from './local-admission-lock.js';
 import { isAdmissionAdvertisementCandidate, isKnownAdvertisementImage } from '../utils/local-advertisements.js';
+import { analyzeAdmissionStructure, type AdmissionStructureSummary } from '../utils/admission-structure.js';
+import { imageDerivativeVersion } from '../utils/derivative-version.js';
+import { parseWorkTitle } from '../utils/work-title.js';
+import { chunkArray, SQLITE_IN_CHUNK_SIZE } from '../db/sql-chunk-utils.js';
 import { recycleEmptyAdmissionParent, type AdmissionParentCleanupResult } from './local-admission-parent-cleanup.js';
 import { laterAdmissionCompletions, admissionItemIdentity, assertNoLaterAdmissionCompletion, type CurrentAdmissionDisposition } from './local-admission-later-completion.js';
-import { LocalAdmissionTitleCandidates, type AdmissionMatchEvidence, type AdmissionPeerCandidate } from './local-admission-title-candidates.js';
+import { LocalAdmissionTitleCandidates, assignPeerClusterIds, type AdmissionMatchEvidence, type AdmissionPeerCandidate } from './local-admission-title-candidates.js';
 import { assertNewAdmissionOwnership, ownershipErrorPlan, ownershipErrorText, AdmissionPlanVolumeMismatchError } from './local-admission-plan-ownership.js';
 import { decodeAdmissionIssue, admissionErrorDetail, admissionErrorMessage } from './local-admission-execution-issue.js';
 import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
@@ -66,7 +70,14 @@ export const collectionExecuteSchema=z.object({requestKey:z.string().min(1).max(
 type Preview = Awaited<ReturnType<LocalFolderAdmissionService['preview']>>;
 type PreviewItem = Preview['items'][number];
 type Source = {sourceWorkId:number;title:string;sourceOrder:number|null;mediaSummary:string|null;taskIds:number[]};
-export type AdmissionWorkChoice = {workId:number;title:string;catalogNo:string|null;images:number;videos:number;
+export type AdmissionDirectoryGalleryStatus = 'new' | 'in_gallery_disk' | 'title_exact' | 'title_similar';
+export type AdmissionWorkspaceGallerySummary = {
+  totalSubdirs: number;
+  likelyNewCount: number;
+  existingDirCount: number;
+  titleMatchCount: number;
+};
+export type AdmissionWorkChoice = {workId:number;title:string;catalogNo:string|null;images:number;videos:number;bytes?:number|null;
   thumbnailUrl:string|null;primaryLocalWorkId:number|null;localState:string;originalDirectories:string[];sources:Source[];matchEvidence?:AdmissionMatchEvidence};
 type Batch = {id:string;creator_id:number;input_root:string;source_evidence_id:number|null;state:string;created_at:string;updated_at:string;
   error:string|null;context_json:string;confirmed_json:string|null;owner_pid:number|null;owner_token:string|null};
@@ -75,12 +86,12 @@ type Context = {galleryRoot:string;creatorDirectory:string;parent:string;waiting
   knownSiblingDirectories?:string[];directoryRefresh?:DirectoryRefresh};
 type NextAction = {nextAction:'review_files'|'resume_plan'|'prepare_preview'|'none';nextActionReason:string};
 type Summary = {key:string;sourceRelativePath:string;targetPath:string;displayTitle:string;group:'A'|'B'|'C'|'D';
-  summary:{images:number;videos:number;other:number;bytes:number};candidates:AdmissionWorkChoice[];conflicts:string[];
+  summary:{images:number;videos:number;other:number;bytes:number;netImages?:number;adImages?:number;adOther?:number;netBytes?:number};candidates:AdmissionWorkChoice[];conflicts:string[];
   ads:{relativePath:string;size:number;automatic?:boolean}[];advertisementRulesVersion?:number;suggestedAction?:z.input<typeof actionSchema>;
   scopeReviewRequired?:boolean;
   reviewIssues?:('title_exact'|'title_similar'|'multiple_candidates'|'existing_path'|'target_conflict'|'structure'|'read_error'|'batch_candidate')[];candidatesTruncated?:boolean;
-  peerCandidates?:AdmissionPeerCandidate[];peerCandidatesTruncated?:boolean;
-  structureWarnings?:string[];needsBoundaryReview?:boolean;reviewFingerprint?:string};
+  peerCandidates?:AdmissionPeerCandidate[];peerCandidatesTruncated?:boolean;peerClusterId?:string;
+  structureWarnings?:string[];structureSummary?:AdmissionStructureSummary;needsBoundaryReview?:boolean;reviewFingerprint?:string};
 type PreparedPreview={id:string;scope:z.infer<typeof webPreviewSchema>;inputRoot:string;context:Context;items:{summary:Summary;preview:PreviewItem|null}[];titleCandidates:LocalAdmissionTitleCandidates};
 type PreparedExecution={batch:Batch;request:z.infer<typeof webExecuteSchema>;plan:AdmissionPlan|null;saved:Record<string,unknown>[]};
 type Collection={id:string;state:string;created_at:string;updated_at:string;confirmed_json:string|null;error:string|null;owner_pid:number|null;owner_token:string|null};
@@ -90,15 +101,21 @@ function advertisementCandidates(manifest:PreviewItem['manifest']):Summary['ads'
   return manifest.filter(isAdmissionAdvertisementCandidate).map(e=>({relativePath:e.relativePath,size:e.size,
     ...(e.kind==='image'&&isKnownAdvertisementImage(e.relativePath)?{automatic:true}:{})}));
 }
-function structureWarnings(manifest:PreviewItem['manifest']):string[] {
-  const media=manifest.filter(e=>['image','video'].includes(e.kind)&&!isKnownAdvertisementImage(e.relativePath));
-  const branches=new Set(media.filter(e=>e.relativePath.includes('/')).map(e=>e.relativePath.split('/')[0]));
-  const warnings:string[]=[];
-  if(branches.size>1)warnings.push(`包含 ${branches.size} 个有媒体的一级分支，可能是多套合集；请确认作品边界后再选择整套接纳。`);
-  if(media.some(e=>e.relativePath.split('/').length>2))warnings.push('存在多层媒体子目录；这里只保留结构，不会自动按子目录拆分作品。');
-  const rootKinds=new Set(media.filter(e=>!e.relativePath.includes('/')).map(e=>e.kind));
-  if(media.some(e=>e.relativePath.includes('/')&&rootKinds.size>0&&!rootKinds.has(e.kind)))warnings.push('图片和视频分布在不同层级，请确认是否属于同一套。');
-  return warnings;
+function dirLookupKey(name:string):string {
+  return process.platform==='win32'?name.toLocaleLowerCase():name;
+}
+function withDerivedAdSummary(summary:Summary['summary'],ads:Summary['ads'],force=false):Summary['summary'] {
+  if(!force&&summary.netImages!==undefined&&summary.adImages!==undefined)return summary;
+  const adImages=ads.filter(ad=>ad.automatic===true).length;
+  const adOther=Math.max(0,ads.length-adImages);
+  const adBytes=ads.reduce((total,ad)=>total+(Number.isFinite(ad.size)?Math.max(0,ad.size):0),0);
+  return {
+    ...summary,
+    netImages:Math.max(0,summary.images-adImages),
+    adImages,
+    adOther,
+    netBytes:Math.max(0,summary.bytes-adBytes)
+  };
 }
 const now = () => new Date().toISOString();
 const hash = (value:unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -454,6 +471,126 @@ export class LocalAdmissionWebService {
     if((await fs.stat(root,{bigint:true})).dev!==(await fs.stat(targetGalleryRoot,{bigint:true})).dev)throw new AdmissionWebError('本轮只支持同卷移动，请先准备到与目标存储卷同盘的等待区');
     return root;
   }
+  private loadCreatorGalleryPreAwareness(creatorIds:readonly number[],volumeId:number,options:{includeExactTitles?:boolean}={}) {
+    const existingDirKeysByCreator=new Map<number,Set<string>>();
+    const liveCreatorRelativePathByCreator=new Map<number,string>();
+    const exactTitleKeysByCreator=new Map<number,Set<string>>();
+    const creatorNamesByCreator=new Map<number,string[]>();
+    const uniqueIds=[...new Set(creatorIds.filter(id=>Number.isSafeInteger(id)&&id>0))];
+    if(uniqueIds.length===0){
+      return {existingDirKeysByCreator,liveCreatorRelativePathByCreator,exactTitleKeysByCreator,creatorNamesByCreator};
+    }
+    const cfHasVolume=tableHasColumn(this.db,'archive_catalog_local_creator_folders','volume_id');
+    const foldersHasVolume=tableHasColumn(this.db,'folders','volume_id');
+    const hasPreferredCol=tableHasColumn(this.db,'archive_catalog_creators','preferred_local_creator_folder_id');
+    const addDirKey=(creatorId:number,rawName:string)=>{
+      const leafName=rawName.replaceAll('\\','/').split('/').filter(Boolean).at(-1);
+      if(!leafName)return;
+      let set=existingDirKeysByCreator.get(creatorId);
+      if(!set){set=new Set<string>();existingDirKeysByCreator.set(creatorId,set);}
+      set.add(dirLookupKey(leafName));
+    };
+
+    for(const chunk of chunkArray(uniqueIds,SQLITE_IN_CHUNK_SIZE)){
+      const placeholders=chunk.map(()=>'?').join(', ');
+      const cfVolumeClause=cfHasVolume?' AND cf.volume_id = ?':'';
+      const cfParams=cfHasVolume?[...chunk,volumeId]:chunk;
+
+      // 1. Resolve creator live gallery folder relative path on target volume
+      const folderSql=hasPreferredCol
+        ? `SELECT cf.creator_id, cf.relative_path, CASE WHEN c.preferred_local_creator_folder_id = cf.id THEN 0 ELSE 1 END AS pref_rank
+           FROM archive_catalog_local_creator_folders cf
+           JOIN archive_catalog_creators c ON c.id = cf.creator_id
+           WHERE cf.creator_id IN (${placeholders}) AND cf.is_active = 1${cfVolumeClause}
+           ORDER BY pref_rank ASC, cf.id ASC`
+        : `SELECT cf.creator_id, cf.relative_path
+           FROM archive_catalog_local_creator_folders cf
+           WHERE cf.creator_id IN (${placeholders}) AND cf.is_active = 1${cfVolumeClause}
+           ORDER BY cf.id ASC`;
+      for(const row of this.db.prepare(folderSql).all(...cfParams) as Array<{creator_id:number;relative_path:string}>){
+        const cid=Number(row.creator_id);
+        if(!liveCreatorRelativePathByCreator.has(cid)&&row.relative_path){
+          liveCreatorRelativePathByCreator.set(cid,String(row.relative_path));
+        }
+      }
+
+      // 2. Indexed active local works on target volume
+      const lwRows=this.db.prepare(
+        `SELECT cf.creator_id, lw.folder_name, lw.relative_path
+         FROM archive_catalog_local_works lw
+         JOIN archive_catalog_local_creator_folders cf ON cf.id = lw.local_creator_folder_id
+         WHERE cf.creator_id IN (${placeholders}) AND cf.is_active = 1 AND lw.is_active = 1${cfVolumeClause}`
+      ).all(...cfParams) as Array<{creator_id:number;folder_name:string;relative_path:string}>;
+      for(const row of lwRows){
+        const cid=Number(row.creator_id);
+        if(row.folder_name)addDirKey(cid,String(row.folder_name));
+        if(row.relative_path)addDirKey(cid,String(row.relative_path));
+      }
+
+      // 3. Indexed active gallery posts under creator folders on target volume (catches scanned-but-not-yet-reconciled works)
+      const postVolClause=foldersHasVolume?' AND f.volume_id = ?':'';
+      const postParams=[...chunk,...(cfHasVolume?[volumeId]:[]),...(foldersHasVolume?[volumeId]:[])];
+      const postRows=this.db.prepare(
+        `SELECT cf.creator_id, cf.relative_path AS creator_rel_path, p.source_path, p.post_type
+         FROM archive_catalog_local_creator_folders cf
+         JOIN folders f ON f.id = cf.gallery_folder_id
+         JOIN posts p ON p.folder_id = f.id
+         WHERE cf.creator_id IN (${placeholders}) AND cf.is_active = 1${cfVolumeClause}${postVolClause}
+           AND p.is_deleted = 0 AND p.is_trashed = 0`
+      ).all(...postParams) as Array<{creator_id:number;creator_rel_path:string;source_path:string;post_type:string}>;
+      for(const row of postRows){
+        const parts=String(row.source_path).replaceAll('\\','/').split('/').filter(Boolean);
+        const creatorParts=String(row.creator_rel_path??'').replaceAll('\\','/').split('/').filter(Boolean);
+        let remainder=parts;
+        if(
+          creatorParts.length>0
+          && parts.length>=creatorParts.length
+          && creatorParts.every((seg,idx)=>dirLookupKey(parts[idx]!)===dirLookupKey(seg))
+        ){
+          remainder=parts.slice(creatorParts.length);
+        }else if(parts.length>1){
+          remainder=parts.slice(1);
+        }else{
+          continue;
+        }
+        // Work folder is always the direct segment under the creator folder (for carousel or nested single media)
+        if(remainder.length>1||(remainder.length===1&&row.post_type==='carousel')){
+          addDirKey(Number(row.creator_id),remainder[0]!);
+        }
+      }
+
+      if(options.includeExactTitles){
+        const nameRows=this.db.prepare(
+          `SELECT id AS creator_id, canonical_name AS name FROM archive_catalog_creators WHERE id IN (${placeholders})
+           UNION ALL
+           SELECT creator_id, alias AS name FROM archive_catalog_creator_aliases WHERE creator_id IN (${placeholders})`
+        ).all(...chunk,...chunk) as Array<{creator_id:number;name:string}>;
+        for(const row of nameRows){
+          const cid=Number(row.creator_id);
+          const list=creatorNamesByCreator.get(cid);
+          if(list)list.push(String(row.name));
+          else creatorNamesByCreator.set(cid,[String(row.name)]);
+        }
+        const workRows=this.db.prepare(
+          `SELECT creator_id, display_title AS title FROM archive_catalog_works WHERE creator_id IN (${placeholders})
+           UNION ALL
+           SELECT w.creator_id, lw.folder_name AS title
+           FROM archive_catalog_local_works lw
+           JOIN archive_catalog_works w ON w.id = lw.work_id
+           WHERE w.creator_id IN (${placeholders})`
+        ).all(...chunk,...chunk) as Array<{creator_id:number;title:string}>;
+        for(const row of workRows){
+          const cid=Number(row.creator_id);
+          const parsed=parseWorkTitle(String(row.title),creatorNamesByCreator.get(cid)??[]);
+          if(!parsed.exactKey)continue;
+          let set=exactTitleKeysByCreator.get(cid);
+          if(!set){set=new Set<string>();exactTitleKeysByCreator.set(cid,set);}
+          set.add(parsed.exactKey);
+        }
+      }
+    }
+    return {existingDirKeysByCreator,liveCreatorRelativePathByCreator,exactTitleKeysByCreator,creatorNamesByCreator};
+  }
   async directories(creatorId:number,parent?:string,targetVolumeId?:number) {
     const baseCreator=this.creator(creatorId);
     const owningVolumeId=this.creatorOwningVolumeId(creatorId);
@@ -484,7 +621,31 @@ export class LocalAdmissionWebService {
       if(list){if(!list.includes(row.creatorId))list.push(row.creatorId);}
       else creatorIdsByNormalizedName.set(key,[row.creatorId]);
     }
+    // A1: Zero-recursion gallery pre-awareness when browsing work subdirectories under a creator parent.
+    let indexedDirKeys=new Set<string>();
+    const liveDiskDirKeys=new Set<string>();
+    let titleCandidates:LocalAdmissionTitleCandidates|null=null;
+    if(parent){
+      const preAwareness=this.loadCreatorGalleryPreAwareness([creatorId],volCtx.volumeId);
+      indexedDirKeys=preAwareness.existingDirKeysByCreator.get(creatorId)??new Set<string>();
+      const liveRel=preAwareness.liveCreatorRelativePathByCreator.get(creatorId)??baseCreator.name;
+      const liveCreatorDir=path.resolve(volCtx.galleryRoot,liveRel);
+      if(isSameOrNestedPath(volCtx.galleryRoot,liveCreatorDir)&&!same(volCtx.galleryRoot,liveCreatorDir)){
+        try{
+          const liveEntries=await fs.readdir(liveCreatorDir,{withFileTypes:true});
+          for(const liveEntry of liveEntries){
+            if((liveEntry.isDirectory()||liveEntry.isSymbolicLink())&&!reservedDirectory(liveEntry.name)){
+              liveDiskDirKeys.add(dirLookupKey(liveEntry.name));
+            }
+          }
+        }catch{
+          // Non-existent or unreadable live creator folder does not block Step 1 listing.
+        }
+      }
+      titleCandidates=new LocalAdmissionTitleCandidates(this.db,creatorId);
+    }
     const items=[];
+    let selectableCount=0,newCount=0,inGalleryCount=0,titleExactCount=0,titleSimilarCount=0;
     for(const entry of (await fs.readdir(current,{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name,'zh-Hans-CN'))){
       if((!entry.isDirectory()&&!entry.isSymbolicLink())||reservedDirectory(entry.name))continue;
       let reason:string|undefined;
@@ -495,9 +656,58 @@ export class LocalAdmissionWebService {
         await assertPathInsideLocalIngestRoot(current,childPath,{directChild:true});
       }catch(e){reason=message(e);}
       const matchedCreatorIds=creatorIdsByNormalizedName.get(normalize(entry.name))??[];
-      items.push({name:entry.name,selectable:!reason,reason,matchedCreatorIds,matchesSelectedCreator:matchedCreatorIds.includes(creatorId)});
+      const selectable=!reason;
+      let galleryStatus:AdmissionDirectoryGalleryStatus|undefined;
+      let galleryHint:string|undefined;
+      if(parent&&selectable){
+        selectableCount++;
+        const lookup=dirLookupKey(entry.name);
+        if(liveDiskDirKeys.has(lookup)||indexedDirKeys.has(lookup)){
+          galleryStatus='in_gallery_disk';
+          galleryHint='正式图库已有同名目录';
+          inGalleryCount++;
+        }else if(titleCandidates){
+          const found=titleCandidates.find(entry.name);
+          let hasExact=false,hasSimilar=false;
+          for(const ev of found.values()){
+            if(ev.level==='exact')hasExact=true;
+            else if(ev.level==='similar')hasSimilar=true;
+          }
+          if(hasExact){
+            galleryStatus='title_exact';
+            galleryHint='命中已有作品标题（待核对）';
+            titleExactCount++;
+          }else if(hasSimilar){
+            galleryStatus='title_similar';
+            galleryHint='与已有作品标题相近';
+            titleSimilarCount++;
+          }else{
+            galleryStatus='new';
+            newCount++;
+          }
+        }else{
+          galleryStatus='new';
+          newCount++;
+        }
+      }
+      items.push({
+        name:entry.name,
+        selectable,
+        reason,
+        matchedCreatorIds,
+        matchesSelectedCreator:matchedCreatorIds.includes(creatorId),
+        ...(galleryStatus?{galleryStatus}:{}),
+        ...(galleryHint?{galleryHint}:{})
+      });
     }
-    return {root,parent:parent??null,creator,targetVolumeId:volCtx.volumeId,items};
+    return {
+      root,
+      parent:parent??null,
+      creator,
+      targetVolumeId:volCtx.volumeId,
+      ...(parent?{galleryCounts:{total:items.length,selectable:selectableCount,newCount,inGalleryCount,titleExactCount,titleSimilarCount}}:{}),
+      items
+    };
   }
   async workspace(targetVolumeId?:number) {
     const volInfo=this.volumeSummaries();
@@ -541,10 +751,30 @@ export class LocalAdmissionWebService {
       if(bucket)bucket.push(row);
       else namesByNormalized.set(key,[row]);
     }
-    const items=[];
+    type WorkspaceEntry={
+      name:string;
+      selectable:boolean;
+      reason:string|undefined;
+      subdirCount?:number;
+      gallerySummary?:AdmissionWorkspaceGallerySummary;
+      matches:Array<{
+        creatorId:number;
+        creatorName:string;
+        matchedName:string;
+        matchKind:'canonical'|'alias';
+        owningVolumeId?:number|null;
+        owningVolumeName?:string|null;
+        owningVolumeCanDirectWebIngest?:boolean|null;
+        owningVolumeDisabledReason?:string|null;
+      }>;
+    };
+    const items:WorkspaceEntry[]=[];
+    const pendingSubdirsByParent=new Map<string,string[]>();
+    const unambiguousSameVolumeCreatorIds:number[]=[];
     for(const entry of (await fs.readdir(root,{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name,'zh-Hans-CN'))){
       if((!entry.isDirectory()&&!entry.isSymbolicLink())||reservedDirectory(entry.name))continue;
       let reason:string|undefined;
+      let pendingSubdirs:string[]|null=null;
       try{
         const parentPath=path.join(root,entry.name);
         const childStat=await fs.lstat(parentPath);
@@ -555,17 +785,11 @@ export class LocalAdmissionWebService {
         // the containers, or hide ordinary files, links and unreadable content.
         const children=await fs.readdir(parentPath,{withFileTypes:true});
         if(children.length===0||children.every(child=>child.isDirectory()&&!child.isSymbolicLink()&&reservedDirectory(child.name)))continue;
+        pendingSubdirs=children
+          .filter(child=>(child.isDirectory()||child.isSymbolicLink())&&!reservedDirectory(child.name))
+          .map(child=>child.name);
       }catch(e){reason=message(e);}
-      const matchesByCreator=new Map<number,{
-        creatorId:number;
-        creatorName:string;
-        matchedName:string;
-        matchKind:'canonical'|'alias';
-        owningVolumeId?:number|null;
-        owningVolumeName?:string|null;
-        owningVolumeCanDirectWebIngest?:boolean|null;
-        owningVolumeDisabledReason?:string|null;
-      }>();
+      const matchesByCreator=new Map<number,WorkspaceEntry['matches'][number]>();
       const matchedRows=namesByNormalized.get(normalize(entry.name))??[];
       for(const row of matchedRows) {
         const creatorId=Number(row.creatorId),matchKind=String(row.matchKind) as 'canonical'|'alias';
@@ -587,7 +811,54 @@ export class LocalAdmissionWebService {
         }
       }
       const matches=[...matchesByCreator.values()];
-      items.push({name:entry.name,selectable:!reason,reason,matches});
+      if(!reason&&pendingSubdirs){
+        pendingSubdirsByParent.set(entry.name,pendingSubdirs);
+        if(matches.length===1){
+          const m=matches[0]!;
+          if(m.owningVolumeId==null||m.owningVolumeId===volCtx.volumeId){
+            unambiguousSameVolumeCreatorIds.push(m.creatorId);
+          }
+        }
+      }
+      items.push({
+        name:entry.name,
+        selectable:!reason,
+        reason,
+        ...(pendingSubdirs?{subdirCount:pendingSubdirs.length}:{}),
+        matches
+      });
+    }
+    // A1: Batched zero-disk SQLite pre-awareness using already-read direct children (zero extra fs.readdir).
+    if(unambiguousSameVolumeCreatorIds.length>0){
+      const preAwareness=this.loadCreatorGalleryPreAwareness(unambiguousSameVolumeCreatorIds,volCtx.volumeId,{includeExactTitles:true});
+      for(const item of items){
+        if(!item.selectable||item.matches.length!==1)continue;
+        const m=item.matches[0]!;
+        if(m.owningVolumeId!=null&&m.owningVolumeId!==volCtx.volumeId)continue;
+        const subdirs=pendingSubdirsByParent.get(item.name);
+        if(!subdirs)continue;
+        const existingKeys=preAwareness.existingDirKeysByCreator.get(m.creatorId);
+        const exactTitleKeys=preAwareness.exactTitleKeysByCreator.get(m.creatorId);
+        const creatorNames=preAwareness.creatorNamesByCreator.get(m.creatorId)??[m.creatorName];
+        let existingDirCount=0,titleMatchCount=0,likelyNewCount=0;
+        for(const dirName of subdirs){
+          if(existingKeys?.has(dirLookupKey(dirName))){
+            existingDirCount++;
+          }else if(exactTitleKeys&&exactTitleKeys.size>0){
+            const exactKey=parseWorkTitle(dirName,creatorNames).exactKey;
+            if(exactKey&&exactTitleKeys.has(exactKey))titleMatchCount++;
+            else likelyNewCount++;
+          }else{
+            likelyNewCount++;
+          }
+        }
+        item.gallerySummary={
+          totalSubdirs:subdirs.length,
+          likelyNewCount,
+          existingDirCount,
+          titleMatchCount
+        };
+      }
     }
     return {...baseSettings,waitingRoot:root,galleryRoot:volCtx.galleryRoot,activeVolumeId:volCtx.volumeId,items};
   }
@@ -642,35 +913,49 @@ export class LocalAdmissionWebService {
       AND (p.id IS NULL OR (p.is_deleted=0 AND p.is_trashed=0))`;
     const args=[creatorId,query,query,no?Number(no):-1,query];
     const from=`FROM archive_catalog_works w LEFT JOIN resource_catalog_rows r ON r.work_id=w.id AND r.creator_id=w.creator_id
-      LEFT JOIN archive_catalog_local_works l ON l.id=w.primary_local_work_id LEFT JOIN posts p ON p.id=l.post_id`;
+      LEFT JOIN archive_catalog_local_works l ON l.id=COALESCE(w.primary_local_work_id,(SELECT l2.id FROM archive_catalog_local_works l2 WHERE l2.work_id=w.id AND l2.is_active=1 ORDER BY l2.post_id IS NULL,l2.id ASC LIMIT 1))
+      LEFT JOIN posts p ON p.id=l.post_id`;
     const total=Number(this.db.prepare(`SELECT COUNT(*) n ${from} WHERE ${where}`).get(...args)!.n);
-    const rows=this.db.prepare(`SELECT w.id,w.display_title,w.primary_local_work_id,l.image_count,l.video_count,l.is_active,p.id post_id,
-      r.no_number,r.local_state,(SELECT i.thumbnail_path FROM post_items pi JOIN images i ON i.id=pi.image_id
-      WHERE pi.post_id=p.id AND i.is_deleted=0 AND i.is_trashed=0 ORDER BY pi.position LIMIT 1) thumbnail_path ${from} WHERE ${where}
+    const rows=this.db.prepare(`SELECT w.id,w.display_title,w.primary_local_work_id,l.image_count,l.video_count,l.total_bytes,l.is_active,p.id post_id,
+      r.no_number,r.local_state,(SELECT i.id FROM post_items pi JOIN images i ON i.id=pi.image_id
+      WHERE pi.post_id=p.id AND i.is_deleted=0 AND i.is_trashed=0 AND i.thumbnail_path IS NOT NULL ORDER BY pi.position LIMIT 1) cover_image_id ${from} WHERE ${where}
       ORDER BY w.id DESC LIMIT ? OFFSET ?`).all(...args,pageSize,(page-1)*pageSize);
-    const version=this.thumbnailVersion();
-    return {page,pageSize,total,items:rows.map(row=>this.choice(row,version))};
+    return {page,pageSize,total,items:rows.map(row=>this.choice(row))};
   }
-  private thumbnailVersion(){const scan=this.db.prepare('SELECT id FROM scan_runs WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1').get();return scan?String(scan.id):null;}
-  private choice(row:Record<string,unknown>,version:string|null):AdmissionWorkChoice {
+  private buildCoverThumbnailUrl(coverImageId:unknown):string|null {
+    if(coverImageId==null)return null;
+    const cover=this.db.prepare('SELECT thumbnail_path,file_size,mtime_ms,media_type FROM images WHERE id=?').get(Number(coverImageId)) as
+      {thumbnail_path:string|null;file_size:number;mtime_ms:number;media_type:string}|undefined;
+    if(!cover?.thumbnail_path)return null;
+    const encoded=String(cover.thumbnail_path).replaceAll('\\','/').split('/').map(encodeURIComponent).join('/');
+    // A4: Match lazy-derivatives.ts imageDerivativeVersion() contract so /thumbnails/* serves 200 instead of 409 DERIVATIVE_VERSION_CHANGED.
+    const version=Number.isFinite(Number(cover.file_size))&&Number.isFinite(Number(cover.mtime_ms))
+      ? imageDerivativeVersion({file_size:Number(cover.file_size),mtime_ms:Number(cover.mtime_ms),media_type:String(cover.media_type||'image')},'thumbnail')
+      : null;
+    return `/thumbnails/${encoded}${version?`?v=${encodeURIComponent(version)}`:''}`;
+  }
+  private choice(row:Record<string,unknown>):AdmissionWorkChoice {
     const workId=Number(row.id);
     return {workId,title:String(row.display_title),catalogNo:row.no_number==null?null:String(row.no_number).padStart(3,'0'),
-      images:Number(row.image_count??0),videos:Number(row.video_count??0),primaryLocalWorkId:row.primary_local_work_id==null?null:Number(row.primary_local_work_id),
+      images:Number(row.image_count??0),videos:Number(row.video_count??0),
+      ...(row.total_bytes!=null?{bytes:Number(row.total_bytes)}:{}),
+      primaryLocalWorkId:row.primary_local_work_id==null?null:Number(row.primary_local_work_id),
       localState:row.local_state?String(row.local_state):row.post_id&&row.is_active?'indexed':'unavailable',
-      // Match gallery public URL escaping/versioning without reading media or changing cache policy.
-      thumbnailUrl:row.thumbnail_path?'/thumbnails/'+String(row.thumbnail_path).replaceAll('\\','/').split('/').map(encodeURIComponent).join('/')+(version?'?v='+encodeURIComponent(version):''):null,
+      thumbnailUrl:this.buildCoverThumbnailUrl(row.cover_image_id),
       originalDirectories:this.db.prepare('SELECT folder_name FROM archive_catalog_local_works WHERE work_id=? ORDER BY id').all(workId).map(r=>String(r.folder_name)),
       sources:this.db.prepare('SELECT id,source_title,source_order,media_summary FROM archive_catalog_source_works WHERE work_id=? AND is_active=1 ORDER BY id').all(workId).map(s=>({
         sourceWorkId:Number(s.id),title:String(s.source_title),sourceOrder:s.source_order==null?null:Number(s.source_order),mediaSummary:s.media_summary==null?null:String(s.media_summary),
         taskIds:this.db.prepare('SELECT id FROM archive_catalog_download_tasks WHERE source_work_id=? ORDER BY id').all(s.id).map(t=>Number(t.id))}))};
   }
-  private workChoice(workId:number,creatorId:number,version:string|null){
-    const row=this.db.prepare(`SELECT w.id,w.display_title,w.primary_local_work_id,l.image_count,l.video_count,l.is_active,l.post_id,r.no_number,r.local_state,
-      (SELECT i.thumbnail_path FROM post_items pi JOIN images i ON i.id=pi.image_id WHERE pi.post_id=p.id AND i.is_deleted=0 AND i.is_trashed=0 ORDER BY pi.position LIMIT 1) thumbnail_path
-      FROM archive_catalog_works w LEFT JOIN archive_catalog_local_works l ON l.id=w.primary_local_work_id LEFT JOIN posts p ON p.id=l.post_id
+  private workChoice(workId:number,creatorId:number){
+    const row=this.db.prepare(`SELECT w.id,w.display_title,w.primary_local_work_id,l.image_count,l.video_count,l.total_bytes,l.is_active,l.post_id,r.no_number,r.local_state,
+      (SELECT i.id FROM post_items pi JOIN images i ON i.id=pi.image_id WHERE pi.post_id=p.id AND i.is_deleted=0 AND i.is_trashed=0 AND i.thumbnail_path IS NOT NULL ORDER BY pi.position LIMIT 1) cover_image_id
+      FROM archive_catalog_works w
+      LEFT JOIN archive_catalog_local_works l ON l.id=COALESCE(w.primary_local_work_id,(SELECT l2.id FROM archive_catalog_local_works l2 WHERE l2.work_id=w.id AND l2.is_active=1 ORDER BY l2.post_id IS NULL,l2.id ASC LIMIT 1))
+      LEFT JOIN posts p ON p.id=l.post_id
       LEFT JOIN resource_catalog_rows r ON r.work_id=w.id AND r.creator_id=w.creator_id
       WHERE w.id=? AND w.creator_id=? AND (p.id IS NULL OR (p.is_deleted=0 AND p.is_trashed=0))`).get(workId,creatorId);
-    return row?this.choice(row,version):null;
+    return row?this.choice(row):null;
   }
   private async preparePreview(raw:unknown):Promise<PreparedPreview> {
     const scope=webPreviewSchema.parse(raw);this.creator(scope.creatorId);
@@ -679,10 +964,10 @@ export class LocalAdmissionWebService {
     const inputRoot=path.join(root,scope.parent);await strictDirectory(inputRoot);await assertPathInsideLocalIngestRoot(root,inputRoot,{directChild:true});
     const siblings=await this.siblingEntries(inputRoot);
     if(new Set(scope.directories.map(d=>process.platform==='win32'?d.toLowerCase():d)).size!==scope.directories.length)throw new AdmissionWebError('选择了重复目录',400);
-    const id=randomUUID(),items:{summary:Summary;preview:PreviewItem|null}[]=[];let creatorDirectory='';const version=this.thumbnailVersion();
+    const id=randomUUID(),items:{summary:Summary;preview:PreviewItem|null}[]=[];let creatorDirectory='';
     const titleCandidates=new LocalAdmissionTitleCandidates(this.db,scope.creatorId);
     const choiceCache=new Map<number,AdmissionWorkChoice|null>();
-    const getChoice=(workId:number)=>{if(!choiceCache.has(workId))choiceCache.set(workId,this.workChoice(workId,scope.creatorId,version));return choiceCache.get(workId);};
+    const getChoice=(workId:number)=>{if(!choiceCache.has(workId))choiceCache.set(workId,this.workChoice(workId,scope.creatorId));return choiceCache.get(workId);};
     for(const name of scope.directories){
       try {
         const preview=await this.admission.preview({...scope,targetVolumeId:volCtx.volumeId,inputRoot,directories:[name]});creatorDirectory=preview.creatorDirectory;
@@ -703,7 +988,8 @@ export class LocalAdmissionWebService {
           if(matching.length===51)break;
         }
         const candidates=matching.slice(0,50),candidatesTruncated=matching.length>50;
-        const warnings=structureWarnings(item.manifest);
+        const structure=analyzeAdmissionStructure(item.manifest);
+        const warnings=structure.warnings;
         const reviewIssues:NonNullable<Summary['reviewIssues']>=[];
         if(matching.some(c=>c.matchEvidence.level==='exact'))reviewIssues.push('title_exact');
         if(matching.some(c=>c.matchEvidence.level==='similar'))reviewIssues.push('title_similar');
@@ -714,15 +1000,21 @@ export class LocalAdmissionWebService {
         const group:Summary['group']=warnings.length||item.review.conflicts.length||matching.length>1?'D':item.review.existingRelations.length?'C':
           candidates.length===1?(candidates[0]!.matchEvidence.level==='exact'?'B':'C'):'A';
         items.push({preview:item,summary:{key:item.key,sourceRelativePath:name,targetPath:item.targetPath,displayTitle:item.displayTitle,group,
-          summary:item.review.summary,candidates,candidatesTruncated,reviewIssues,conflicts:item.review.conflicts,ads:advertisementCandidates(item.manifest),advertisementRulesVersion,
+          summary:{...item.review.summary,netImages:structure.netImages,adImages:structure.adImages,adOther:structure.adOther,netBytes:structure.netBytes},
+          candidates,candidatesTruncated,reviewIssues,conflicts:item.review.conflicts,ads:advertisementCandidates(item.manifest),advertisementRulesVersion,
+          structureSummary:structure.structureSummary,
           ...(warnings.length?{structureWarnings:warnings,needsBoundaryReview:true}:{})}});
       } catch(e) {items.push({preview:null,summary:{key:randomUUID(),sourceRelativePath:name,targetPath:'',displayTitle:name,group:'D',
-        summary:{images:0,videos:0,other:0,bytes:0},candidates:[],reviewIssues:['read_error'],candidatesTruncated:false,conflicts:[message(e)],ads:[]}});}
+        summary:{images:0,videos:0,other:0,bytes:0,netImages:0,adImages:0,adOther:0,netBytes:0},candidates:[],reviewIssues:['read_error'],candidatesTruncated:false,conflicts:[message(e)],ads:[]}});}
     }
     const peerCandidates=titleCandidates.peers(items.filter(item=>item.preview).map(item=>item.summary.sourceRelativePath));
+    const peerClusters=assignPeerClusterIds(peerCandidates);
     for(const item of items){
       const peers=peerCandidates.get(item.summary.sourceRelativePath);
-      item.summary.peerCandidates=peers?.items??[];item.summary.peerCandidatesTruncated=peers?.truncated??false;
+      const clusterId=peerClusters.get(item.summary.sourceRelativePath);
+      item.summary.peerCandidates=peers?.items??[];
+      item.summary.peerCandidatesTruncated=peers?.truncated??false;
+      if(clusterId)item.summary.peerClusterId=clusterId;
       if(peers?.items.length||peers?.truncated){
         item.summary.reviewIssues=[...(item.summary.reviewIssues??[]),'batch_candidate'];
         if(item.summary.group!=='D')item.summary.group='C';
@@ -740,7 +1032,10 @@ export class LocalAdmissionWebService {
       displayTitle:item.summary.displayTitle,group:item.summary.group,conflicts:item.summary.conflicts,
       candidates:item.summary.candidates.map(c=>({workId:c.workId,matchEvidence:c.matchEvidence})),
       reviewIssues:item.summary.reviewIssues,candidatesTruncated:item.summary.candidatesTruncated,
-      ...(item.summary.peerCandidates?.length||item.summary.peerCandidatesTruncated?{peerCandidates:item.summary.peerCandidates,peerCandidatesTruncated:item.summary.peerCandidatesTruncated}:{}),
+      ...(item.summary.peerCandidates?.length||item.summary.peerCandidatesTruncated?{
+        peerCandidates:item.summary.peerCandidates?.map(p=>({sourceRelativePath:p.sourceRelativePath,reasons:p.reasons}))??[],
+        peerCandidatesTruncated:item.summary.peerCandidatesTruncated
+      }:{}),
       ads:item.summary.ads,advertisementRulesVersion,structureWarnings:item.summary.structureWarnings??[]
     });
     // Operational scope metadata must not invalidate unchanged per-work review facts.
@@ -872,6 +1167,7 @@ export class LocalAdmissionWebService {
       // Old unsubmitted drafts use their saved inventory; no disk reads or changes
       // to the manifest, choices, confirmed payload or execution checkpoints.
       if(r.legacy_preview_json){summary.ads=advertisementCandidates((JSON.parse(String(r.legacy_preview_json)) as PreviewItem).manifest);summary.advertisementRulesVersion=advertisementRulesVersion;}
+      summary.summary=withDerivedAdSummary(summary.summary,summary.ads,Boolean(r.legacy_preview_json));
       const state=r.state??(batch.state==='draft'?'preview':['skip','defer'].includes(String(r.action))?r.action:'not_started');
       const currentDisposition=later.get(admissionItemIdentity(id,String(r.item_key)));
       const issue=decodeAdmissionIssue(r.last_error);
@@ -950,7 +1246,7 @@ export class LocalAdmissionWebService {
       for(const old of previous.data.items)if(eligible(old)){
         const {item,summary}=matching.get(old.key)!;const identity=old.identity;
         if(identity.kind==='existing'){
-          const candidate=this.workChoice(identity.workId!,batch.creator_id,this.thumbnailVersion());
+          const candidate=this.workChoice(identity.workId!,batch.creator_id);
           if(!candidate)continue;
           if(!summary.candidates.some(c=>c.workId===candidate.workId))summary.candidates.push(candidate);
         }

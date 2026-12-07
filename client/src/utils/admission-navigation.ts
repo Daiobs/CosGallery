@@ -10,7 +10,8 @@ interface SavedEntry { batchId:string; creatorId:number; key:string; evidence:st
 const evidence = (item:AdmissionItem) => JSON.stringify([item.key,item.sourceRelativePath,item.targetPath,item.group,item.summary,item.candidates,item.conflicts,item.structureWarnings,item.needsBoundaryReview,item.ads,item.reviewFingerprint,item.displayTitle,
   // Keep old tab evidence identical when these new optional risk fields are absent/empty.
   ...(item.reviewIssues?.length||item.candidatesTruncated?[item.reviewIssues??[],!!item.candidatesTruncated]:[]),
-  ...(item.peerCandidates?.length||item.peerCandidatesTruncated?[{peerCandidates:item.peerCandidates??[],peerCandidatesTruncated:!!item.peerCandidatesTruncated}]:[])]);
+  ...(item.peerCandidates?.length||item.peerCandidatesTruncated?[{peerCandidates:item.peerCandidates??[],peerCandidatesTruncated:!!item.peerCandidatesTruncated}]:[]),
+  ...(item.structureSummary||item.peerClusterId?[{...(item.structureSummary?{structureSummary:item.structureSummary}:{}),...(item.peerClusterId?{peerClusterId:item.peerClusterId}:{})}]:[])]);
 const savedEntry = ({batchId,creatorId,item,action,work}:DraftEntry):SavedEntry => ({batchId,creatorId,key:item.key,evidence:evidence(item),sourceRelativePath:item.sourceRelativePath,ads:item.ads,action,work});
 export function lastAdmissionCollection():string|null {
   try { const id=sessionStorage.getItem(lastKey);return id&&/^[\w-]{1,150}$/.test(id)?id:null; } catch { return null; }

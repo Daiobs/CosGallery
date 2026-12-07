@@ -71,4 +71,85 @@ describe('admission candidate review evidence',()=>{
     const unmatched=render({...item,group:'A',candidates:[],reviewIssues:[]});
     expect(unmatched.text()).toContain('不等于已证明从未收录');unmatched.unmount();
   });
+
+  it('PR-A A2/A4: renders net ad-excluded counts, candidate cover with error fallback, count delta, and structure breakdown without .warning class',async()=>{
+    const candidateWithCover:AdmissionWork={...work,workId:19,catalogNo:12,images:20,videos:1,bytes:2048*1024,thumbnailUrl:'/thumbnails/sample-cover.webp?v=0123456789abcdef01234567'};
+    const structuredItem:AdmissionItem={
+      ...item,
+      key:'pr-a-struct',
+      group:'D',
+      summary:{images:23,videos:1,other:1,bytes:3072*1024,netImages:20,adImages:3,adOther:1,netBytes:2900*1024},
+      ads:[
+        {relativePath:'ad-1.jpg',size:60*1024,automatic:true},
+        {relativePath:'ad-2.jpg',size:60*1024,automatic:true},
+        {relativePath:'ad-3.jpg',size:52*1024,automatic:true},
+        {relativePath:'note.txt',size:100}
+      ],
+      candidates:[candidateWithCover],
+      structureSummary:{
+        layout:'multi_branch',
+        root:{images:2,adImages:1,videos:0,other:0,archives:0,bytes:200*1024},
+        branches:[
+          {name:'Part1',images:10,adImages:1,videos:0,other:0,archives:0,bytes:1000*1024,maxDepth:1,nestedSubdirs:0},
+          {name:'Part2',images:8,adImages:1,videos:0,other:0,archives:0,bytes:800*1024,maxDepth:1,nestedSubdirs:0},
+          {name:'V',images:0,adImages:0,videos:1,other:0,archives:0,bytes:500*1024,maxDepth:1,nestedSubdirs:0},
+          {name:'Bonus',images:0,adImages:0,videos:0,other:1,archives:0,bytes:100*1024,maxDepth:1,nestedSubdirs:0},
+          {name:'Extra5',images:0,adImages:0,videos:0,other:0,archives:1,bytes:400*1024,maxDepth:1,nestedSubdirs:0}
+        ],
+        totalBranches:5,
+        maxDepth:1,
+        nestedArchiveCount:1
+      }
+    };
+    const wrapper=render(structuredItem);
+    expect(wrapper.get('[data-test=item-media-summary]').text()).toContain('20 图 · 1 视频');
+    expect(wrapper.get('[data-test=item-ad-count-note]').text()).toContain('已扣除 3 张广告图（总 23 图）');
+    expect(wrapper.get('[data-test=item-ads-readonly]').text()).toContain('检测到 4 个广告 / 附件候选');
+
+    const breakdown=wrapper.get('[data-test=structure-breakdown]');
+    expect(breakdown.classes()).not.toContain('warning');
+    expect(breakdown.text()).toContain('多分支媒体子目录');
+    expect(breakdown.text()).toContain('含 1 个未解压压缩包');
+    expect(wrapper.find('[data-test=structure-branch-Part1]').exists()).toBe(true);
+    expect(wrapper.find('[data-test=structure-branch-Extra5]').exists()).toBe(false);
+    expect(wrapper.get('[data-test=structure-more]').text()).toContain('Extra5');
+    expect(wrapper.get('[data-test=structure-more]').findAll('input')).toHaveLength(0);
+
+    const candRow=wrapper.get('[data-work-candidate="19"]');
+    expect(candRow.text()).toContain('NO.012');
+    expect(candRow.get('[data-test=candidate-count-compare]').text()).toBe('正片数量一致');
+    const coverImg=candRow.get('img.candidate-cover');
+    expect(coverImg.attributes('src')).toBe('/thumbnails/sample-cover.webp?v=0123456789abcdef01234567');
+    await coverImg.trigger('error');
+    expect(candRow.find('img.candidate-cover').exists()).toBe(false);
+    expect(candRow.get('.candidate-cover-fallback').text()).toBe('无封面');
+    wrapper.unmount();
+  });
+
+  it('PR-A A3: renders live peer metrics, emits keep-skip-peers / focus-peer, and emits change on primary/reason edits',async()=>{
+    const peerItem:AdmissionItem={...item,key:'peer-2',sourceRelativePath:'002 Sample Duplicate',summary:{images:20,videos:1,other:0,bytes:200_000,netImages:20,adImages:0,netBytes:200_000},candidates:[]};
+    const mainItem:AdmissionItem={...item,key:'peer-1',sourceRelativePath:'001 Sample',summary:{images:20,videos:1,other:0,bytes:200_000,netImages:20,adImages:0,netBytes:200_000},candidates:[],reviewIssues:['batch_candidate'],peerCandidates:[{sourceRelativePath:'002 Sample Duplicate',reasons:['核心标题一致']}]};
+    const peerAction=admissionAction(peerItem,'new');
+    const model=admissionAction(mainItem,'defer');
+    const wrapper=mount(AdmissionItemEditor,{props:{item:mainItem,creatorId:1,peers:[{item:mainItem,action:model},{item:peerItem,action:peerAction}],locked:false,acceptExistingVersion:true,modelValue:model}});
+
+    expect(wrapper.get('[data-test=peer-live-status]').text()).toBe('新独立作品');
+    expect(wrapper.get('[data-test=peer-metrics]').text()).toContain('净媒体数与体积一致');
+    await wrapper.get('[data-test=keep-this-skip-peers]').trigger('click');
+    expect(wrapper.emitted('keep-skip-peers')?.[0]).toEqual(['peer-1']);
+    await wrapper.get('[data-test=jump-peer]').trigger('click');
+    expect(wrapper.emitted('focus-peer')?.[0]).toEqual(['peer-2']);
+
+    await wrapper.get('[data-test=set-same-as-peer]').trigger('click');
+    expect(wrapper.emitted('update:modelValue')?.[0]?.[0]).toMatchObject({action:'same-as',sameAsKey:'peer-2',selectionOrigin:'manual'});
+    wrapper.unmount();
+
+    // Verify manual edit on primary checkbox emits change
+    const existingModel={...admissionAction(item,'existing'),workId:7,selectionOrigin:'automatic' as const};
+    const wrapper2=mount(AdmissionItemEditor,{props:{item,creatorId:1,peers:[],locked:false,acceptExistingVersion:true,selectedWork:work,modelValue:existingModel}});
+    await wrapper2.get('input[type=checkbox]').setValue(true);
+    expect(wrapper2.emitted('change')).toHaveLength(1);
+    expect(existingModel.selectionOrigin).toBe('manual');
+    wrapper2.unmount();
+  });
 });

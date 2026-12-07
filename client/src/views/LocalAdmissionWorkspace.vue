@@ -31,11 +31,23 @@
       </section>
       <template v-if="workspace?.items.length">
         <input v-model="filter" class="filter" type="search" placeholder="筛选等待区名称或已匹配博主" aria-label="筛选等待区博主" />
-        <div class="toolbar"><button data-test="select-matched-creators" :disabled="busy||loading" @click="selectMatchedCreators">选择筛选中身份已明确的博主</button><span class="hint">筛选不改变已选范围；此按钮仅补选当前筛选中的明确身份，不替换已有选择。</span></div>
+        <div v-if="hasWorkspaceGallerySummary||unmatchedCreatorCount>0" class="creator-filter-pills" role="group" aria-label="按图库状态筛选等待区博主">
+          <button type="button" data-test="creator-filter-all" :aria-pressed="creatorFilter==='all'" @click="creatorFilter='all'">全部 <span>{{ workspace.items.length }}</span></button>
+          <button v-if="hasWorkspaceGallerySummary" type="button" data-test="creator-filter-has_new" :aria-pressed="creatorFilter==='has_new'" @click="creatorFilter='has_new'">有未在图库目录 <span>{{ hasNewCreatorCount }}</span></button>
+          <button v-if="unmatchedCreatorCount>0" type="button" data-test="creator-filter-unmatched" :aria-pressed="creatorFilter==='unmatched'" @click="creatorFilter='unmatched'">未匹配身份 <span>{{ unmatchedCreatorCount }}</span></button>
+        </div>
+        <div class="toolbar"><button data-test="select-matched-creators" :disabled="busy||loading" @click="selectMatchedCreators">选择筛选中身份已明确的博主</button><button v-if="hasWorkspaceGallerySummary" type="button" data-test="select-new-only-creators" :disabled="busy||loading" @click="selectNewOnlyCreators">仅选未在图库的新目录</button><span class="hint">筛选不改变已选范围；“选择身份明确博主”默认全选供跨平台判重，“仅选未在图库的新目录”会跳过图库同名目录，适合同站增量追更。</span></div>
       </template>
       <p v-if="loading" role="status">读取等待区…</p><p v-else-if="workspaceReadError" class="error">等待区读取失败，不能按空目录处理。请核对路径设置后重新读取。</p><p v-else-if="workspace&&!workspace.items.length" class="empty-state">等待区目前没有可列出的博主目录。请先在上述目录中按“博主 / 每套图集”放好并解压文件，再点击“重新读取等待区”。</p><p v-else-if="workspace&&!visibleFolders.length">没有符合当前筛选的目录；清空筛选可查看全部等待区。</p>
       <article v-for="folder in visibleFolders" :key="folder.name" class="folder" :data-folder="folder.name">
         <div class="heading"><label class="check folder-name"><input type="checkbox" :checked="choices[folder.name]?.selected" :disabled="busy||!folder.selectable||!choices[folder.name]?.creator||(!choices[folder.name]?.selected&&!!creatorVolumeMismatchReason(choices[folder.name]?.creator))" @change="toggleFolder(folder.name,($event.target as HTMLInputElement).checked)" /><strong>{{ folder.name }}</strong></label><span class="identity">{{ choices[folder.name]?.creator?.name||'需选择规范博主' }}<template v-if="choices[folder.name]?.creator?.owningVolumeName"> · 归属卷：{{ choices[folder.name].creator!.owningVolumeName }}</template></span></div>
+        <div v-if="folder.gallerySummary" class="folder-gallery-summary" data-test="folder-gallery-summary">
+          <span>共 {{ folder.gallerySummary.totalSubdirs }} 套目录</span>
+          <span class="pill-new" :class="{empty:folder.gallerySummary.likelyNewCount===0}">未见约 {{ folder.gallerySummary.likelyNewCount }}</span>
+          <span v-if="folder.gallerySummary.existingDirCount>0" class="pill-existing">图库已有 {{ folder.gallerySummary.existingDirCount }}</span>
+          <span v-if="folder.gallerySummary.titleMatchCount>0" class="pill-title">标题命中 {{ folder.gallerySummary.titleMatchCount }}</span>
+        </div>
+        <p v-else-if="folder.subdirCount!=null" class="hint" data-test="folder-subdir-count">等待区共 {{ folder.subdirCount }} 个直接子目录（确认博主后可感知图库状态）</p>
         <p v-if="creatorVolumeMismatchReason(choices[folder.name]?.creator)" class="warning" data-test="admission-creator-cross-volume-hint">{{ creatorVolumeMismatchReason(choices[folder.name]?.creator) }}</p>
         <p v-if="choices[folder.name]?.creator?.owningVolumeCanDirectWebIngest===false" class="warning" data-test="admission-creator-volume-disabled">{{ choices[folder.name].creator!.owningVolumeDisabledReason||'当前支持扫描/浏览/手工搬盘，暂不支持网页直连入库（配置同盘暂存目录后启用）' }}</p>
         <p v-if="folder.reason" class="warning">{{ folder.reason }}</p>
@@ -44,8 +56,23 @@
         <p v-if="!choices[folder.name]?.selected" class="hint">作品范围尚未读取；勾选本行后按需列出目录。</p>
         <template v-if="choices[folder.name]?.selected"><p v-if="choices[folder.name].loading" role="status">读取本博主作品目录…</p><AdmissionErrorNotice :error="choices[folder.name].error" />
           <p v-if="choices[folder.name].directories.length>MAX_DIRECTORIES_PER_CREATOR" class="warning" data-test="admission-folder-over-limit">已选 {{ choices[folder.name].directories.length }} 个作品目录，超过单博主单批上限（{{ MAX_DIRECTORIES_PER_CREATOR }} 个），请分批勾选。</p>
-          <details :open="editingScope||!!choices[folder.name].error"><summary>作品范围 · {{ choices[folder.name].directories.length }} 个目录已选（展开调整）</summary><div class="toolbar"><label class="check"><input type="checkbox" :checked="allSelected(folder.name)" :disabled="busy||choices[folder.name].loading" @change="selectFolderDirectories(folder.name,($event.target as HTMLInputElement).checked)" />选择全部可用作品目录</label><span>{{ choices[folder.name].directories.length }} 个已选</span></div>
-          <div class="directory-grid"><label v-for="directory in choices[folder.name].available" :key="directory.name" class="check"><input v-model="choices[folder.name].directories" type="checkbox" :value="directory.name" :disabled="busy||(!directory.selectable&&!choices[folder.name].directories.includes(directory.name))" /><span>{{ directory.name }}<small v-if="directory.reason">{{ directory.reason }}</small></span></label></div>
+          <details :open="editingScope||!!choices[folder.name].error||choices[folder.name].directories.length>MAX_DIRECTORIES_PER_CREATOR"><summary>作品范围 · {{ choices[folder.name].directories.length }} / {{ choices[folder.name].available.length }} 个目录已选（展开调整）</summary>
+            <div class="toolbar">
+              <label class="check"><input type="checkbox" :checked="allSelected(folder.name)" :disabled="busy||choices[folder.name].loading" @change="selectFolderDirectories(folder.name,($event.target as HTMLInputElement).checked)" />选择全部可用作品目录</label>
+              <button v-if="hasInGalleryDirectories(folder.name)" type="button" data-test="select-not-in-gallery" :disabled="busy||choices[folder.name].loading" @click="selectFolderNotInGallery(folder.name)">仅选不在图库目录</button>
+              <button v-if="hasGalleryMatchDirectories(folder.name)" type="button" data-test="select-strict-new" :disabled="busy||choices[folder.name].loading" @click="selectFolderStrictNew(folder.name)">仅选纯未见目录</button>
+              <span>{{ choices[folder.name].directories.length }} 个已选</span>
+            </div>
+            <div v-if="hasDirectoryGalleryStatus(folder.name)||choices[folder.name].available.length>8" class="toolbar dir-filter-bar">
+              <div v-if="hasDirectoryGalleryStatus(folder.name)" class="dir-status-pills" role="group" aria-label="按图库状态筛选作品目录">
+                <button type="button" :aria-pressed="choices[folder.name].dirStatusFilter==='all'" @click="choices[folder.name].dirStatusFilter='all'">全部 ({{ choices[folder.name].available.length }})</button>
+                <button type="button" data-test="dir-filter-new" :aria-pressed="choices[folder.name].dirStatusFilter==='new'" @click="choices[folder.name].dirStatusFilter='new'">未见 ({{ countDirStatus(folder.name,'new') }})</button>
+                <button type="button" data-test="dir-filter-in_gallery_disk" :aria-pressed="choices[folder.name].dirStatusFilter==='in_gallery_disk'" @click="choices[folder.name].dirStatusFilter='in_gallery_disk'">图库已有 ({{ countDirStatus(folder.name,'in_gallery_disk') }})</button>
+                <button type="button" data-test="dir-filter-title_match" :aria-pressed="choices[folder.name].dirStatusFilter==='title_match'" @click="choices[folder.name].dirStatusFilter='title_match'">标题命中/相近 ({{ countDirStatus(folder.name,'title_match') }})</button>
+              </div>
+              <input v-model="choices[folder.name].dirSearch" type="search" class="dir-search" aria-label="筛选本博主作品目录" placeholder="筛选本博主目录名" />
+            </div>
+            <div class="directory-grid"><label v-for="directory in filteredFolderDirectories(folder.name)" :key="directory.name" class="check"><input v-model="choices[folder.name].directories" type="checkbox" :value="directory.name" :disabled="busy||(!directory.selectable&&!choices[folder.name].directories.includes(directory.name))" /><span>{{ directory.name }}<span v-if="directory.galleryStatus" class="dir-status" :class="`dir-status-${directory.galleryStatus}`" :data-test="`dir-status-${directory.galleryStatus}`" :title="directory.galleryHint">{{ admissionDirectoryStatusLabels[directory.galleryStatus] }}</span><small v-if="directory.reason">{{ directory.reason }}</small><small v-else-if="directory.galleryHint" class="dir-hint">{{ directory.galleryHint }}</small></span></label></div>
           </details><AdmissionSourcePicker v-if="choices[folder.name].creator" v-model="choices[folder.name].sourceEvidenceId" :creator-id="choices[folder.name].creator!.id" />
         </template>
       </article>
@@ -81,13 +108,24 @@
         <div class="review-statuses" role="group" aria-label="按处理状态筛选">
           <button v-for="status in reviewStatuses" :key="status.value" :data-test="`review-status-${status.value}`" :aria-pressed="reviewFilter===status.value" @click="reviewFilter=status.value">{{ status.label }} <span>{{ itemsLoading?'…':status.count }}</span></button>
         </div>
-        <div><div class="toolbar review-filters"><label>博主<select v-model="activeBatchId" data-test="review-creator"><option value="all">全部博主</option><option v-for="entry in collection.batches" :key="entry.id" :value="entry.id">{{ entry.creatorName }} · {{ pendingFor(entry.id) }} 待处理</option></select></label><label>目录类型<select v-model="group"><option value="all">全部目录</option><option v-for="(name,key) in admissionGroups" :key="key" :value="key">{{ name }}</option></select></label><input v-model="reviewSearch" type="search" aria-label="搜索本批作品或博主" placeholder="搜索作品、原目录或博主" /></div><p v-if="itemsLoading" role="status">读取目录摘要…</p>
+        <div><div class="toolbar review-filters"><label>博主<select v-model="activeBatchId" data-test="review-creator"><option value="all">全部博主</option><option v-for="entry in collection.batches" :key="entry.id" :value="entry.id">{{ entry.creatorName }} · {{ pendingFor(entry.id) }} 待处理</option></select></label><label>目录类型<select v-model="group"><option value="all">全部目录</option><option v-for="(name,key) in admissionGroups" :key="key" :value="key">{{ name }}</option></select></label><label>核对原因<select v-model="issueFilter" data-test="review-issue-filter"><option v-for="(label,key) in admissionReviewIssueFilterLabels" :key="key" :value="key">{{ label }}</option></select></label><label>排序<select v-model="sortMode" data-test="review-sort-mode"><option v-for="(label,key) in admissionReviewSortLabels" :key="key" :value="key">{{ label }}</option></select></label><label>每页<select v-model.number="pageSize" data-test="review-page-size"><option :value="20">20 项</option><option :value="50">50 项</option><option :value="100">100 项</option></select></label><input v-model="reviewSearch" type="search" aria-label="搜索本批作品或博主" placeholder="搜索作品、原目录或博主" /></div>
+          <div v-if="!locked&&showBatchTriageBar" class="batch-triage-bar" data-test="batch-triage-bar" aria-label="人工批量草稿处置">
+            <div class="toolbar">
+              <button v-if="skipConflictCount>0" type="button" data-test="batch-skip-conflicts" @click="runBatchSkipConflicts">跳过目标路径冲突 ({{ skipConflictCount }})</button>
+              <button v-if="skipExactCount>0" type="button" data-test="batch-skip-exact" @click="runBatchSkipExact">跳过精确命中候选 ({{ skipExactCount }})</button>
+              <button v-if="resolveDuplicateClusterCount>0" type="button" data-test="batch-resolve-duplicates" @click="runBatchResolveDuplicates">同数重复保留首项 ({{ resolveDuplicateClusterCount }} 组)</button>
+              <button v-if="acceptCleanStructureCount>0" type="button" data-test="batch-accept-structure" @click="runBatchAcceptStructure">整套接纳纯结构提示 ({{ acceptCleanStructureCount }})</button>
+              <button v-if="undoStack.length>0" type="button" class="undo-btn" data-test="undo-batch-op" @click="undoLastBatchOp">撤销：{{ undoStack[undoStack.length-1]?.label }}</button>
+            </div>
+            <small class="hint">批量操作仅更新未提交草稿，不删除文件、不覆盖冲突、不自动合并作品；确认入库前可随时撤销或逐项修改。</small>
+          </div>
+          <p v-if="itemsLoading" role="status">读取目录摘要…</p>
           <p v-if="!itemsLoading&&!filteredReviewEntries.length" role="status">{{ reviewFilter==='pending'?(hasLaterCompletion?'当前筛选没有待处理项；后续已完成项目可通过上方入口查看，原历史不会再次执行。':'当前范围没有待处理项，可查看已选入库作品后统一确认。'):'没有符合筛选的目录。' }}</p>
-          <article v-for="row in visibleReviewEntries" :key="`${row.context.batch.id}:${row.item.key}`" class="review-row" :data-item-key="row.item.key">
+          <article v-for="row in visibleReviewEntries" :key="`${row.context.batch.id}:${row.item.key}`" class="review-row" :class="{'focused-peer':focusedItemKey===`${row.context.batch.id}:${row.item.key}`}" :data-item-key="row.item.key">
             <div class="heading"><strong>{{ row.context.batch.creatorName }}</strong><span class="hint">{{ isAdmissionCompletedLater(row.item)?'后续已完成':admissionActionLabels[row.context.actions[row.item.key].action] }}</span></div>
-            <AdmissionItemEditor v-model="row.context.actions[row.item.key]" :item="row.item" :creator-id="row.context.batch.creatorId" :peers="entriesFor(row.context)" :selected-work="row.context.works[row.item.key]" :locked="locked" :accept-existing-version="acceptsExistingVersion(row.context.batch.id)" :recycle-ads="recyclesAds(row.context.batch.id)" @select-work="row.context.works[row.item.key]=$event" @change="changeReviewItem(row)" />
+            <AdmissionItemEditor v-model="row.context.actions[row.item.key]" :item="row.item" :creator-id="row.context.batch.creatorId" :peers="entriesFor(row.context)" :selected-work="row.context.works[row.item.key]" :locked="locked" :accept-existing-version="acceptsExistingVersion(row.context.batch.id)" :recycle-ads="recyclesAds(row.context.batch.id)" @select-work="row.context.works[row.item.key]=$event" @change="changeReviewItem(row)" @keep-skip-peers="handleKeepSkipPeers(row)" @focus-peer="handleFocusPeer(row.context.batch.id,$event)" />
           </article>
-          <div class="pagination"><button :disabled="page<=1" @click="page--">上一页目录</button><span>第 {{ page }} / {{ Math.max(1,Math.ceil(filteredReviewEntries.length/20)) }} 页 · {{ filteredReviewEntries.length }} 目录</span><button :disabled="page*20>=filteredReviewEntries.length" @click="page++">下一页目录</button></div>
+          <div class="pagination"><button :disabled="page<=1" @click="page--">上一页目录</button><span>第 {{ page }} / {{ Math.max(1,Math.ceil(filteredReviewEntries.length/pageSize)) }} 页 · {{ filteredReviewEntries.length }} 目录</span><button :disabled="page*pageSize>=filteredReviewEntries.length" @click="page++">下一页目录</button></div>
         </div>
 
         <div class="stage-actions"><div><strong>{{ itemsLoading?'读取中':selectedCount }} 接纳 · {{ itemsLoading?'读取中':skippedCount }} 跳过 · {{ itemsLoading?'读取中':deferredCount }} 暂缓</strong><p v-if="confirmationBlockReason" id="collection-confirm-reason" class="action-reason" role="status">{{ confirmationBlockReason }}</p></div><button class="primary" data-test="collection-confirm" :disabled="busy||itemsLoading||!allEntries.length||hasLaterCompletion" aria-describedby="collection-confirm-reason" @click="showConfirm=true">{{ pending?'核对并重试原提交':'确认入库…' }}</button></div>
@@ -157,19 +195,42 @@ import { RequestError } from '../api/http';
 import { carryRefreshedChoices,clearAdmissionDraft,lastAdmissionCollection,rememberAdmissionCollection,restoreAdmissionDraft,saveAdmissionDraft } from '../utils/admission-navigation';
 import { carryRepreviewChoices,type RepreviewEntry } from '../utils/admission-repreview';
 import { admissionAction,admissionActionLabels,admissionGroups,admissionPayload,confirmAdmissionScope,isAdmissionCompletedLater,isAdmissionSelected,isAdmissionSafeCandidate,normalizeAdmissionScopeAction,validateAdmissionSelection,type AdmissionEntry } from '../utils/admission-ui';
+import {
+  admissionDirectoryStatusLabels,
+  admissionReviewIssueFilterLabels,
+  admissionReviewSortLabels,
+  applyBatchUndo,
+  batchAcceptCleanStructuralItems,
+  batchResolveCleanDuplicateClusters,
+  batchSkipExactExistingMatches,
+  batchSkipTargetConflicts,
+  countAcceptCleanStructuralEligible,
+  countCleanDuplicateClustersEligible,
+  countSkipExactExistingMatchesEligible,
+  countSkipTargetConflictsEligible,
+  keepItemAndSkipPeers,
+  matchesIssueFilter,
+  sortTriageItems,
+  type AdmissionReviewIssueFilter,
+  type AdmissionReviewSortMode,
+  type BatchDraftSnapshot,
+  type TriageRowRef
+} from '../utils/admission-triage';
 import type { AdmissionAction,AdmissionBatch,AdmissionCollection,AdmissionCollectionExecuteInput,AdmissionCreator,AdmissionDirectory,AdmissionItem,AdmissionPage,AdmissionPreviewInput,AdmissionWork,AdmissionWorkspace } from '../types/local-admission';
 
-interface FolderChoice {selected:boolean;creator:AdmissionCreator|null;available:AdmissionDirectory[];directories:string[];sourceEvidenceId:number|null;loading:boolean;error:string;request:number}
+type DirStatusFilter='all'|'new'|'in_gallery_disk'|'title_match';
+interface FolderChoice {selected:boolean;creator:AdmissionCreator|null;available:AdmissionDirectory[];directories:string[];sourceEvidenceId:number|null;loading:boolean;error:string;request:number;dirSearch:string;dirStatusFilter:DirStatusFilter}
 interface BatchContext {batch:AdmissionCollection['batches'][number];items:AdmissionItem[];actions:Record<string,AdmissionAction>;works:Record<string,AdmissionWork>}
 const {route,current:routeCurrent,router}=useAdmissionRoute('local-admission-workspace');
-const workspace=ref<AdmissionWorkspace|null>(null),waitingRoot=ref(''),selectedVolumeId=ref<number|null>(null),choices=reactive<Record<string,FolderChoice>>({}),filter=ref(''),loading=ref(false),busy=ref(false),itemsLoading=ref(false),error=ref(''),notice=ref('');
+const workspace=ref<AdmissionWorkspace|null>(null),waitingRoot=ref(''),selectedVolumeId=ref<number|null>(null),choices=reactive<Record<string,FolderChoice>>({}),filter=ref(''),creatorFilter=ref<'all'|'has_new'|'unmatched'>('all'),loading=ref(false),busy=ref(false),itemsLoading=ref(false),error=ref(''),notice=ref('');
 const MAX_DIRECTORIES_PER_CREATOR=500;
 const availableVolumes=computed(()=>workspace.value?.volumes??[]);
 const activeVolume=computed(()=>availableVolumes.value.find(v=>v.id===(selectedVolumeId.value??workspace.value?.activeVolumeId))??availableVolumes.value[0]??null);
 const activeVolumeDisabledReason=computed(()=>activeVolume.value&&!(activeVolume.value.localAdmissionReady??activeVolume.value.canDirectWebIngest)?(activeVolume.value.webIngestDisabledReason||'当前支持扫描/浏览/手工搬盘，暂不支持网页直连入库（配置同盘暂存目录后启用）'):'');
 const waitingRootSaveDisabledReason=computed(()=>{const vol=activeVolume.value;if(!vol||vol.isPrimary)return '';if(!vol.isEnabled)return '该存储卷已停用（冻结只读），无法修改等待区路径。';if(!vol.online)return '该存储卷当前离线或受阻，上线后方可配置等待区路径。';if(vol.accessMode!=='read_write'||!vol.isWritable||!vol.writable)return '该存储卷为只读归档或不可写，无法配置等待区路径。';return '';});
 function creatorVolumeMismatchReason(creator:AdmissionCreator|null|undefined):string{if(selectedVolumeId.value==null||creator?.owningVolumeId==null||creator.owningVolumeId===selectedVolumeId.value)return '';return `该博主已归属「${creator.owningVolumeName||`#${creator.owningVolumeId}`}」，请切换目标存储卷后再入库`;}
-const collection=ref<AdmissionCollection|null>(null),contexts=reactive<Record<string,BatchContext>>({}),recent=ref<AdmissionPage<AdmissionCollection>|null>(null),activeBatchId=ref(''),page=ref(1),group=ref('all'),showConfirm=ref(false),confirmed=ref(false),adsConfirmed=ref(false),showResume=ref(false),pending=ref<AdmissionCollectionExecuteInput|null>(null);
+const collection=ref<AdmissionCollection|null>(null),contexts=reactive<Record<string,BatchContext>>({}),recent=ref<AdmissionPage<AdmissionCollection>|null>(null),activeBatchId=ref(''),page=ref(1),pageSize=ref(20),group=ref('all'),issueFilter=ref<AdmissionReviewIssueFilter>('all'),sortMode=ref<AdmissionReviewSortMode>('triage'),focusedItemKey=ref(''),showConfirm=ref(false),confirmed=ref(false),adsConfirmed=ref(false),showResume=ref(false),pending=ref<AdmissionCollectionExecuteInput|null>(null);
+const undoStack=ref<Array<{label:string;snapshots:BatchDraftSnapshot[]}>>([]);
 const editingScope=ref(false);
 const showCompletedResults=ref(false);
 const showHistory=ref(false);
@@ -182,7 +243,19 @@ const reviewFilter=ref('pending'),reviewSearch=ref('');
 let generation=0,disposed=false,startingNew=false,timer:ReturnType<typeof setTimeout>|undefined,pollFailures=0,pageActive=true,wasDeactivated=false;
 const active=computed(()=>!!collection.value&&['queued','running'].includes(collection.value.state));
 const locked=computed(()=>busy.value||itemsLoading.value||!!pending.value||collection.value?.state!=='draft');
-const visibleFolders=computed(()=>workspace.value?.items.filter(folder=>`${folder.name} ${folder.matches.map(match=>match.creatorName).join(' ')}`.toLowerCase().includes(filter.value.trim().toLowerCase()))??[]);
+const hasWorkspaceGallerySummary=computed(()=>Boolean(workspace.value?.items.some(folder=>folder.gallerySummary)));
+const hasNewCreatorCount=computed(()=>workspace.value?.items.filter(folder=>folder.gallerySummary&&folder.gallerySummary.totalSubdirs>folder.gallerySummary.existingDirCount).length??0);
+const unmatchedCreatorCount=computed(()=>workspace.value?.items.filter(folder=>!choices[folder.name]?.creator).length??0);
+const visibleFolders=computed(()=>{
+  const query=filter.value.trim().toLowerCase();
+  return workspace.value?.items.filter(folder=>{
+    if(creatorFilter.value==='has_new'&&!(folder.gallerySummary&&folder.gallerySummary.totalSubdirs>folder.gallerySummary.existingDirCount))return false;
+    if(creatorFilter.value==='unmatched'&&choices[folder.name]?.creator)return false;
+    if(!query)return true;
+    const pickedName=choices[folder.name]?.creator?.name??'';
+    return `${folder.name} ${pickedName} ${folder.matches.map(match=>match.creatorName).join(' ')}`.toLowerCase().includes(query);
+  })??[];
+});
 const chosenFolders=computed(()=>Object.entries(choices).filter(([,value])=>value.selected));
 const directoryCount=computed(()=>chosenFolders.value.reduce((sum,[,value])=>sum+value.directories.length,0));
 const scopeError=computed(()=>{if(activeVolumeDisabledReason.value)return activeVolumeDisabledReason.value;if(chosenFolders.value.length>100)return '每批最多选择100位博主，请分批处理。';const ids=new Set<number>();for(const [name,value] of chosenFolders.value){if(!value.creator)return '请先明确每个目录的规范博主。';const mismatch=creatorVolumeMismatchReason(value.creator);if(mismatch)return `“${value.creator.name}”：${mismatch}`;if(value.creator.owningVolumeId!=null&&value.creator.owningVolumeCanDirectWebIngest===false)return value.creator.owningVolumeDisabledReason||'当前支持扫描/浏览/手工搬盘，暂不支持网页直连入库（配置同盘暂存目录后启用）';if(ids.has(value.creator.id))return `“${value.creator.name}”对应多个等待区父目录，请分批核对；不会自动混合。`;ids.add(value.creator.id);if(value.loading)return '正在读取所选博主的目录。';if(value.error)return '部分目录读取失败，请重新读取或取消该博主。';if(!value.directories.length)return `“${name}”没有选择作品目录，请选择目录或取消勾选该博主。`;if(value.directories.length>MAX_DIRECTORIES_PER_CREATOR)return `“${value.creator.name}”已选 ${value.directories.length} 个作品目录，超过单博主单批上限（${MAX_DIRECTORIES_PER_CREATOR} 个），请分批勾选后再检查。`;if(value.directories.some(directory=>!value.available.some(item=>item.name===directory&&item.selectable)))return `“${name}”仍选有不存在或不可用的目录，请取消后选择整理后的目录。`;}return '';});
@@ -215,13 +288,102 @@ function confirmScopeReview(){
 }
 const reviewStatuses=computed(()=>[{value:'pending',label:'需处理',count:reviewEntries.value.filter(needsAttention).length},{value:'selected',label:'已选入库',count:selectedCount.value},{value:'defer',label:'暂缓',count:deferredCount.value},{value:'skip',label:'跳过',count:skippedCount.value},{value:'all',label:'全部',count:allEntries.value.length},...(hasLaterCompletion.value?[{value:'completed_later',label:'后续已完成',count:allEntries.value.filter(entry=>isAdmissionCompletedLater(entry.item)).length}]:[])]);
 function pendingFor(id:string){return reviewEntries.value.filter(row=>row.context.batch.id===id&&needsAttention(row)).length;}
-const filteredReviewEntries=computed(()=>reviewEntries.value.filter(row=>{
-  const action=row.context.actions[row.item.key],query=reviewSearch.value.trim().toLocaleLowerCase();
-  return (activeBatchId.value==='all'||row.context.batch.id===activeBatchId.value)&&(group.value==='all'||row.item.group===group.value)
-    &&(reviewFilter.value==='all'||reviewFilter.value==='pending'&&needsAttention(row)||reviewFilter.value==='selected'&&!isAdmissionCompletedLater(row.item)&&isAdmissionSelected(action)||reviewFilter.value==='defer'&&!isAdmissionCompletedLater(row.item)&&action.action==='defer'||reviewFilter.value==='skip'&&!isAdmissionCompletedLater(row.item)&&action.action==='skip'||reviewFilter.value==='completed_later'&&isAdmissionCompletedLater(row.item))
-    &&(!query||`${row.context.batch.creatorName} ${row.item.displayTitle} ${row.item.sourceRelativePath}`.toLocaleLowerCase().includes(query));
-}));
-const visibleReviewEntries=computed(()=>filteredReviewEntries.value.slice((page.value-1)*20,page.value*20));
+const filteredReviewEntries=computed(()=>{
+  const query=reviewSearch.value.trim().toLocaleLowerCase();
+  const filtered=reviewEntries.value.filter(row=>{
+    const action=row.context.actions[row.item.key];
+    return (activeBatchId.value==='all'||row.context.batch.id===activeBatchId.value)&&(group.value==='all'||row.item.group===group.value)
+      &&matchesIssueFilter(row.item,issueFilter.value)
+      &&(reviewFilter.value==='all'||reviewFilter.value==='pending'&&needsAttention(row)||reviewFilter.value==='selected'&&!isAdmissionCompletedLater(row.item)&&isAdmissionSelected(action)||reviewFilter.value==='defer'&&!isAdmissionCompletedLater(row.item)&&action.action==='defer'||reviewFilter.value==='skip'&&!isAdmissionCompletedLater(row.item)&&action.action==='skip'||reviewFilter.value==='completed_later'&&isAdmissionCompletedLater(row.item))
+      &&(!query||`${row.context.batch.creatorName} ${row.item.displayTitle} ${row.item.sourceRelativePath}`.toLocaleLowerCase().includes(query));
+  });
+  return sortTriageItems(filtered,row=>row.item,sortMode.value);
+});
+const visibleReviewEntries=computed(()=>filteredReviewEntries.value.slice((page.value-1)*pageSize.value,page.value*pageSize.value));
+function toTriageRowRef(row:ReviewRow):TriageRowRef{
+  return {
+    batchId:row.context.batch.id,
+    item:row.item,
+    getAction:()=>row.context.actions[row.item.key],
+    setAction:next=>{row.context.actions[row.item.key]=next;},
+    getWork:()=>row.context.works[row.item.key],
+    setWork:next=>{if(next)row.context.works[row.item.key]=next;else delete row.context.works[row.item.key];}
+  };
+}
+const creatorScopedTriageRows=computed<TriageRowRef[]>(()=>reviewEntries.value.filter(row=>activeBatchId.value==='all'||row.context.batch.id===activeBatchId.value).map(toTriageRowRef));
+const allTriageRows=computed<TriageRowRef[]>(()=>reviewEntries.value.map(toTriageRowRef));
+const skipConflictCount=computed(()=>countSkipTargetConflictsEligible(creatorScopedTriageRows.value));
+const skipExactCount=computed(()=>countSkipExactExistingMatchesEligible(creatorScopedTriageRows.value));
+const resolveDuplicateClusterCount=computed(()=>countCleanDuplicateClustersEligible(creatorScopedTriageRows.value));
+const acceptCleanStructureCount=computed(()=>countAcceptCleanStructuralEligible(creatorScopedTriageRows.value));
+const showBatchTriageBar=computed(()=>skipConflictCount.value>0||skipExactCount.value>0||resolveDuplicateClusterCount.value>0||acceptCleanStructureCount.value>0||undoStack.value.length>0);
+function pushUndo(label:string,snapshots:BatchDraftSnapshot[]){
+  if(!snapshots.length)return;
+  undoStack.value=[...undoStack.value.slice(-9),{label,snapshots}];
+}
+function runBatchSkipConflicts(){
+  if(locked.value)return;
+  const result=batchSkipTargetConflicts(creatorScopedTriageRows.value);
+  pushUndo(`跳过冲突 ${result.changed} 项`,result.snapshots);
+  if(result.changed)invalidateConfirmation();
+  notice.value=result.message;
+}
+function runBatchSkipExact(){
+  if(locked.value)return;
+  const result=batchSkipExactExistingMatches(creatorScopedTriageRows.value);
+  pushUndo(`跳过精确命中 ${result.changed} 项`,result.snapshots);
+  if(result.changed)invalidateConfirmation();
+  notice.value=result.message;
+}
+function runBatchResolveDuplicates(){
+  if(locked.value)return;
+  const result=batchResolveCleanDuplicateClusters(creatorScopedTriageRows.value);
+  pushUndo(`处理同数重复 ${result.changed} 项`,result.snapshots);
+  if(result.changed)invalidateConfirmation();
+  notice.value=result.message;
+}
+function runBatchAcceptStructure(){
+  if(locked.value)return;
+  const result=batchAcceptCleanStructuralItems(creatorScopedTriageRows.value);
+  pushUndo(`接纳纯结构 ${result.changed} 项`,result.snapshots);
+  if(result.changed)invalidateConfirmation();
+  notice.value=result.message;
+}
+function handleKeepSkipPeers(row:ReviewRow){
+  if(locked.value)return;
+  const batchRefs=row.context.items.map(item=>toTriageRowRef({context:row.context,item}));
+  const result=keepItemAndSkipPeers(toTriageRowRef(row),batchRefs);
+  pushUndo(`保留单套并跳过同组 ${result.changed} 项`,result.snapshots);
+  if(result.changed)invalidateConfirmation();
+  notice.value=result.message;
+}
+let suppressNextPageReset=false;
+function handleFocusPeer(batchId:string,peerKey:string){
+  const findIdx=()=>filteredReviewEntries.value.findIndex(r=>r.context.batch.id===batchId&&r.item.key===peerKey);
+  if(findIdx()<0){
+    const needBatchChange=activeBatchId.value!=='all'&&activeBatchId.value!==batchId;
+    const willMutateFilter=needBatchChange||reviewFilter.value!=='all'||group.value!=='all'||issueFilter.value!=='all'||reviewSearch.value!=='';
+    if(willMutateFilter)suppressNextPageReset=true;
+    if(needBatchChange)activeBatchId.value=batchId;
+    reviewFilter.value='all';
+    group.value='all';
+    issueFilter.value='all';
+    reviewSearch.value='';
+  }
+  const idx=findIdx();
+  if(idx>=0){
+    page.value=Math.floor(idx/pageSize.value)+1;
+    focusedItemKey.value=`${batchId}:${peerKey}`;
+  }
+}
+function undoLastBatchOp(){
+  if(locked.value||!undoStack.value.length)return;
+  const last=undoStack.value[undoStack.value.length-1]!;
+  undoStack.value=undoStack.value.slice(0,-1);
+  const restored=applyBatchUndo(last.snapshots,allTriageRows.value);
+  if(restored)invalidateConfirmation();
+  notice.value=`已撤销“${last.label}”，恢复 ${restored} 项草稿选择。`;
+}
 function invalidateConfirmation(){confirmed.value=false;adsConfirmed.value=false;saveDraft();}
 const selectionError=computed(()=>{if(hasLaterCompletion.value)return '本历史范围已有后续完成项目，不能执行原确认计划；请查看后续结果，其余范围重新核对。';for(const entry of collection.value?.batches??[]){const context=contexts[entry.id];if(!context)return '目录摘要尚未读取完成。';const message=validateAdmissionSelection(entriesFor(context));if(message)return `${entry.creatorName}：${message}`;}return '';});
 const confirmationBlockReason=computed(()=>busy.value?'正在处理当前请求。':itemsLoading.value?'正在读取目录摘要，请等待。':hasLaterCompletion.value?'历史范围已有后续完成项目，请查看后续结果，不再执行原计划。':!allEntries.value.length?'当前预览还没有可核对的目录。':'');
@@ -235,10 +397,10 @@ function recyclesAds(batchId:string){return pending.value?pending.value.batches.
 function acceptsExistingVersion(batchId:string){return pending.value?.batches.find(entry=>entry.batchId===batchId)?.acceptExistingVersion??true;}
 function setPending(value:AdmissionCollectionExecuteInput|null){pending.value=value;if(!collection.value)return;try{if(value)localStorage.setItem(storageKey(collection.value.id),JSON.stringify(value));else localStorage.removeItem(storageKey(collection.value.id));}catch{notice.value='浏览器无法保存重试凭据，请保留此页直至确认回执；服务端批次仍会保存。';}}
 function restorePending(){if(!collection.value)return;try{const value:unknown=JSON.parse(localStorage.getItem(storageKey(collection.value.id))||'null');if(!value||typeof value!=='object'||!('requestKey'in value)||typeof value.requestKey!=='string'||!('confirmed'in value)||value.confirmed!==true||!('batches'in value)||!Array.isArray(value.batches))return;for(const entry of value.batches){if(!entry||typeof entry!=='object'||typeof entry.batchId!=='string'||!contexts[entry.batchId]||typeof entry.acceptExistingVersion!=='boolean'||!Array.isArray(entry.actions))return;for(const action of entry.actions)if(!action||typeof action!=='object'||typeof action.key!=='string'||!contexts[entry.batchId].actions[action.key]||!['new','existing','same-as','skip','defer'].includes(action.action))return;}const restored=value as AdmissionCollectionExecuteInput;pending.value=restored;for(const entry of restored.batches)for(const action of entry.actions){const context=contexts[entry.batchId];context.actions[action.key]=action;const old=context.works[action.key];delete context.works[action.key];if(action.action==='existing'){const match=old?.workId===action.workId?old:context.items.find(item=>item.key===action.key)?.candidates.find(work=>work.workId===action.workId);if(match)context.works[action.key]=match;}}}catch{/* Local retry data does not authorize server writes. */}}
-async function loadWorkspace(volumeId?:number){const current=generation,request=++workspaceRequest;loading.value=true;error.value='';workspaceReadError.value='';try{const result=volumeId!==undefined?await api.fetchAdmissionWorkspace(volumeId):await api.fetchAdmissionWorkspace();if(current!==generation||request!==workspaceRequest||disposed)return;workspace.value=result;waitingRoot.value=result.waitingRoot;if(result.volumes&&result.volumes.length>0){selectedVolumeId.value=result.activeVolumeId??result.volumes.find(v=>v.isDefaultIngestTarget)?.id??result.volumes[0]!.id;}else{selectedVolumeId.value=null;}for(const key of Object.keys(choices))delete choices[key];for(const folder of result.items){const match=folder.matches.length===1?folder.matches[0]:null;choices[folder.name]={selected:false,creator:match?{id:match.creatorId,name:match.creatorName,aliases:[],...(match.owningVolumeId!=null?{owningVolumeId:match.owningVolumeId,owningVolumeName:match.owningVolumeName??null,owningVolumeCanDirectWebIngest:match.owningVolumeCanDirectWebIngest??null,owningVolumeDisabledReason:match.owningVolumeDisabledReason??null}:{})}:null,available:[],directories:[],sourceEvidenceId:null,loading:false,error:'',request:0};}}catch(cause){if(current===generation&&request===workspaceRequest&&!disposed){workspaceReadError.value=cause instanceof Error?cause.message:'等待区读取失败';error.value=workspaceReadError.value;}}finally{if(current===generation&&request===workspaceRequest)loading.value=false;}}
+async function loadWorkspace(volumeId?:number){const current=generation,request=++workspaceRequest;loading.value=true;error.value='';workspaceReadError.value='';creatorFilter.value='all';try{const result=volumeId!==undefined?await api.fetchAdmissionWorkspace(volumeId):await api.fetchAdmissionWorkspace();if(current!==generation||request!==workspaceRequest||disposed)return;workspace.value=result;waitingRoot.value=result.waitingRoot;if(result.volumes&&result.volumes.length>0){selectedVolumeId.value=result.activeVolumeId??result.volumes.find(v=>v.isDefaultIngestTarget)?.id??result.volumes[0]!.id;}else{selectedVolumeId.value=null;}for(const key of Object.keys(choices))delete choices[key];for(const folder of result.items){const match=folder.matches.length===1?folder.matches[0]:null;choices[folder.name]={selected:false,creator:match?{id:match.creatorId,name:match.creatorName,aliases:[],...(match.owningVolumeId!=null?{owningVolumeId:match.owningVolumeId,owningVolumeName:match.owningVolumeName??null,owningVolumeCanDirectWebIngest:match.owningVolumeCanDirectWebIngest??null,owningVolumeDisabledReason:match.owningVolumeDisabledReason??null}:{})}:null,available:[],directories:[],sourceEvidenceId:null,loading:false,error:'',request:0,dirSearch:'',dirStatusFilter:'all'};}}catch(cause){if(current===generation&&request===workspaceRequest&&!disposed){workspaceReadError.value=cause instanceof Error?cause.message:'等待区读取失败';error.value=workspaceReadError.value;}}finally{if(current===generation&&request===workspaceRequest)loading.value=false;}}
 async function onTargetVolumeChange(){if(busy.value||selectedVolumeId.value==null)return;const nextVolId=selectedVolumeId.value;if(workspace.value){workspace.value={...workspace.value,activeVolumeId:nextVolId,items:[],waitingRoot:''};}for(const key of Object.keys(choices))delete choices[key];waitingRoot.value='';workspaceReadError.value='';error.value='';await loadWorkspace(nextVolId);}
 function selectMatchedCreator(folderName:string,match:AdmissionWorkspace['items'][number]['matches'][number]){setCreator(folderName,{id:match.creatorId,name:match.creatorName,aliases:[],...(match.owningVolumeId!=null?{owningVolumeId:match.owningVolumeId,owningVolumeName:match.owningVolumeName??null,owningVolumeCanDirectWebIngest:match.owningVolumeCanDirectWebIngest??null,owningVolumeDisabledReason:match.owningVolumeDisabledReason??null}:{})});}
-function setCreator(name:string,creator:AdmissionCreator){if(busy.value)return;const choice=choices[name];if(!choice)return;choice.request++;choice.creator=creator;choice.selected=false;choice.directories=[];choice.available=[];choice.sourceEvidenceId=null;choice.loading=false;choice.error='';}
+function setCreator(name:string,creator:AdmissionCreator){if(busy.value)return;const choice=choices[name];if(!choice)return;choice.request++;choice.creator=creator;choice.selected=false;choice.directories=[];choice.available=[];choice.sourceEvidenceId=null;choice.loading=false;choice.error='';choice.dirSearch='';choice.dirStatusFilter='all';}
 async function selectMatchedCreators(){
   if(busy.value||loading.value)return;
   const current=generation,counts=new Map<number,number>();
@@ -249,9 +411,45 @@ async function selectMatchedCreators(){
   try{for(const folder of candidates.slice(0,room)){if(current!==generation||disposed)return;await toggleFolder(folder.name,true,true);}if(current===generation)notice.value=`已补选 ${Math.min(room,candidates.length)} 位身份明确的博主；歧义目录、跨卷博主和已有选择未改动。${candidates.length>room?'已达每批100位上限，其余请分批。':''}`;}
   finally{if(current===generation)busy.value=false;}
 }
-async function toggleFolder(name:string,selected:boolean,restoring=false){if(busy.value&&!restoring)return;const choice=choices[name];if(!choice?.creator)return;if(selected&&!restoring&&creatorVolumeMismatchReason(choice.creator))return;choice.selected=selected;const request=++choice.request,current=generation;if(!selected){choice.loading=false;return;}choice.loading=true;choice.error='';try{const result=selectedVolumeId.value!=null?await api.fetchAdmissionDirectories(choice.creator.id,name,selectedVolumeId.value):await api.fetchAdmissionDirectories(choice.creator.id,name);if(current!==generation||request!==choice.request||disposed)return;choice.available=result.items;choice.directories=result.items.filter(item=>item.selectable).map(item=>item.name);}catch(cause){if(current===generation&&request===choice.request)choice.error=cause instanceof Error?cause.message:'目录读取失败';}finally{if(current===generation&&request===choice.request)choice.loading=false;}}
+async function selectNewOnlyCreators(){
+  if(busy.value||loading.value)return;
+  const current=generation,counts=new Map<number,number>();
+  for(const folder of workspace.value?.items??[]){const id=choices[folder.name]?.creator?.id;if(folder.selectable&&id)counts.set(id,(counts.get(id)??0)+1);}
+  const selected=new Set(chosenFolders.value.map(([,choice])=>choice.creator!.id));
+  const candidates=visibleFolders.value.filter(folder=>{
+    const choice=choices[folder.name];
+    const hasNonGallery=folder.gallerySummary?folder.gallerySummary.totalSubdirs>folder.gallerySummary.existingDirCount:true;
+    return folder.selectable&&hasNonGallery&&choice?.creator&&!choice.selected&&!creatorVolumeMismatchReason(choice.creator)&&choice.creator.owningVolumeCanDirectWebIngest!==false&&counts.get(choice.creator.id)===1&&!selected.has(choice.creator.id);
+  });
+  const room=Math.max(0,100-chosenFolders.value.length);busy.value=true;
+  let pickedCreators=0,pickedDirs=0,skippedAllInGallery=0;
+  try{
+    for(const folder of candidates.slice(0,room)){
+      if(current!==generation||disposed)return;
+      await toggleFolder(folder.name,true,true,'not_in_gallery');
+      if(current!==generation||disposed)return;
+      const choice=choices[folder.name];
+      if(!choice.error&&choice.directories.length===0){
+        choice.selected=false;
+        skippedAllInGallery++;
+      }else if(!choice.error){
+        pickedCreators++;
+        pickedDirs+=choice.directories.length;
+      }
+    }
+    if(current===generation)notice.value=`已按增量模式选中 ${pickedCreators} 位博主的 ${pickedDirs} 个未在图库目录（跳过图库已有同名目录${skippedAllInGallery?`，另有 ${skippedAllInGallery} 位博主均已在图库故未勾选`:''}）；已有选择未改动。${candidates.length>room?'已达每批100位上限，其余请分批。':''}`;
+  }finally{if(current===generation)busy.value=false;}
+}
+async function toggleFolder(name:string,selected:boolean,restoring=false,selectionMode:'all'|'not_in_gallery'='all'){if(busy.value&&!restoring)return;const choice=choices[name];if(!choice?.creator)return;if(selected&&!restoring&&creatorVolumeMismatchReason(choice.creator))return;choice.selected=selected;const request=++choice.request,current=generation;if(!selected){choice.loading=false;return;}choice.loading=true;choice.error='';try{const result=selectedVolumeId.value!=null?await api.fetchAdmissionDirectories(choice.creator.id,name,selectedVolumeId.value):await api.fetchAdmissionDirectories(choice.creator.id,name);if(current!==generation||request!==choice.request||disposed)return;choice.available=result.items;choice.directories=result.items.filter(item=>item.selectable&&(selectionMode==='all'||item.galleryStatus!=='in_gallery_disk')).map(item=>item.name);}catch(cause){if(current===generation&&request===choice.request)choice.error=cause instanceof Error?cause.message:'目录读取失败';}finally{if(current===generation&&request===choice.request)choice.loading=false;}}
 function allSelected(name:string){const value=choices[name],available=value?.available.filter(item=>item.selectable)??[];return !!available.length&&available.every(item=>value.directories.includes(item.name));}
 function selectFolderDirectories(name:string,selected:boolean){if(busy.value)return;const choice=choices[name];choice.directories=selected?choice.available.filter(item=>item.selectable).map(item=>item.name):[];}
+function selectFolderNotInGallery(name:string){if(busy.value)return;const choice=choices[name];choice.directories=choice.available.filter(item=>item.selectable&&item.galleryStatus!=='in_gallery_disk').map(item=>item.name);}
+function selectFolderStrictNew(name:string){if(busy.value)return;const choice=choices[name];choice.directories=choice.available.filter(item=>item.selectable&&item.galleryStatus!=='in_gallery_disk'&&item.galleryStatus!=='title_exact').map(item=>item.name);}
+function hasDirectoryGalleryStatus(name:string){return choices[name]?.available.some(item=>!!item.galleryStatus)??false;}
+function hasInGalleryDirectories(name:string){return choices[name]?.available.some(item=>item.galleryStatus==='in_gallery_disk')??false;}
+function hasGalleryMatchDirectories(name:string){return choices[name]?.available.some(item=>item.galleryStatus==='in_gallery_disk'||item.galleryStatus==='title_exact')??false;}
+function countDirStatus(name:string,filterKey:DirStatusFilter){const list=choices[name]?.available??[];if(filterKey==='all')return list.length;if(filterKey==='new')return list.filter(d=>d.galleryStatus==='new'||!d.galleryStatus).length;if(filterKey==='in_gallery_disk')return list.filter(d=>d.galleryStatus==='in_gallery_disk').length;return list.filter(d=>d.galleryStatus==='title_exact'||d.galleryStatus==='title_similar').length;}
+function filteredFolderDirectories(name:string){const choice=choices[name];if(!choice)return [];const q=choice.dirSearch.trim().toLocaleLowerCase();return choice.available.filter(dir=>{if(choice.dirStatusFilter==='new'&&dir.galleryStatus&&dir.galleryStatus!=='new')return false;if(choice.dirStatusFilter==='in_gallery_disk'&&dir.galleryStatus!=='in_gallery_disk')return false;if(choice.dirStatusFilter==='title_match'&&dir.galleryStatus!=='title_exact'&&dir.galleryStatus!=='title_similar')return false;if(q&&!dir.name.toLocaleLowerCase().includes(q))return false;return true;});}
 async function saveSettings(){const nextRoot=waitingRoot.value.trim();if(busy.value||!nextRoot||waitingRootSaveDisabledReason.value)return;const current=generation;const targetVol=activeVolume.value;const reloadVolumeId=targetVol&&!targetVol.isPrimary?targetVol.id:(selectedVolumeId.value??undefined);busy.value=true;error.value='';try{if(targetVol&&!targetVol.isPrimary){await updateStorageVolume(targetVol.id,{waitingRootPath:nextRoot});}else{await api.saveAdmissionSettings(nextRoot);}if(current===generation&&!disposed)await loadWorkspace(reloadVolumeId);}catch(cause){if(current===generation)error.value=cause instanceof Error?cause.message:'设置保存失败';}finally{if(current===generation)busy.value=false;}}
 async function loadRecent(page=1){const request=++recentRequest;recentLoading.value=true;recentError.value='';try{const result=await api.fetchAdmissionCollections(page);if(request===recentRequest&&!disposed)recent.value=result;}catch(cause){if(request===recentRequest&&!disposed)recentError.value=cause instanceof Error?cause.message:'入库记录读取失败';}finally{if(request===recentRequest&&!disposed)recentLoading.value=false;}}
 async function readItems(batch:AdmissionCollection['batches'][number],current:number){const items:AdmissionItem[]=[];let page=1,total=Infinity;while(items.length<total){const result=await api.fetchAdmissionItems(batch.id,page++,100);if(current!==generation||disposed)return;items.push(...result.items);total=result.total;if(!result.items.length)break;}if(current!==generation||disposed)return;const previous=contexts[batch.id];const context:BatchContext={batch,items,actions:previous?.actions??{},works:previous?.works??{}};for(const item of items){if(context.actions[item.key])continue;const suggested=batch.state==='draft'?item.suggestedAction:undefined,work=suggested?.action==='existing'?item.candidates.find(work=>work.workId===suggested.workId):undefined;context.actions[item.key]=normalizeAdmissionScopeAction(item,suggested&&(suggested.action!=='existing'||work)?{...suggested,key:item.key,selectionOrigin:'manual',approvedAds:[...(suggested.approvedAds??[])],acceptSourceIds:[...(suggested.acceptSourceIds??[])]}:{...admissionAction(item,'defer'),selectionOrigin:'automatic'});if(work)context.works[item.key]=work;}contexts[batch.id]=context;}
@@ -259,8 +457,8 @@ async function readAllItems(batches:AdmissionCollection['batches'],current:numbe
 function stopPoll(){if(timer)clearTimeout(timer);timer=undefined;}
 function schedulePoll(){stopPoll();if(active.value&&!disposed&&pageActive&&routeCurrent.value&&pollFailures<3&&!document.hidden)timer=setTimeout(()=>void refreshCollection(true),2500);}
 async function openCollection(id:string,previous?:RepreviewEntry[]){
-  showCompletedResults.value=false;showHistory.value=false;reviewPanel.value=null;
-  saveDraft();const current=++generation;busy.value=false;stopPoll();collection.value=null;editingScope.value=false;pending.value=null;showConfirm.value=false;showResume.value=false;confirmed.value=false;adsConfirmed.value=false;error.value='';notice.value='';page.value=1;group.value='all';reviewFilter.value='pending';reviewSearch.value='';for(const key of Object.keys(contexts))delete contexts[key];
+  showCompletedResults.value=false;showHistory.value=false;reviewPanel.value=null;undoStack.value=[];focusedItemKey.value='';
+  saveDraft();const current=++generation;busy.value=false;stopPoll();collection.value=null;editingScope.value=false;pending.value=null;showConfirm.value=false;showResume.value=false;confirmed.value=false;adsConfirmed.value=false;error.value='';notice.value='';page.value=1;group.value='all';issueFilter.value='all';sortMode.value='triage';reviewFilter.value='pending';reviewSearch.value='';for(const key of Object.keys(contexts))delete contexts[key];
   try {
     const result=await api.fetchAdmissionCollection(id);if(current!==generation||disposed)return;
     collection.value=result;activeBatchId.value='all';
@@ -288,7 +486,7 @@ async function restoreScope(scopes:AdmissionPreviewInput[],current:number){
     const entry=collection.value?.batches.find(row=>row.creatorId===scope.creatorId&&row.parent===scope.parent);
     if(!choices[scope.parent]){
       workspace.value?.items.push({name:scope.parent,selectable:true,reason:'原等待区目录已不存在，可取消后选择其他目录。',matches:[]});
-      choices[scope.parent]={selected:false,creator:null,available:[],directories:[],sourceEvidenceId:null,loading:false,error:'',request:0};
+      choices[scope.parent]={selected:false,creator:null,available:[],directories:[],sourceEvidenceId:null,loading:false,error:'',request:0,dirSearch:'',dirStatusFilter:'all'};
     }
     const choice=choices[scope.parent];
     const matched=choice.creator?.id===scope.creatorId?choice.creator:null;
@@ -348,18 +546,18 @@ function selectSafe(restored?:Set<string>){
   }
   adsConfirmed.value=false;saveDraft();
 }
-async function execute(){if(!collection.value||busy.value||selectionError.value)return;saveDraft();const current=generation,id=collection.value.id;busy.value=true;error.value='';try{const input:AdmissionCollectionExecuteInput=pending.value??{requestKey:crypto.randomUUID(),confirmed:true,batches:collection.value.batches.map(batch=>{const entries=entriesFor(contexts[batch.id]);return {batchId:batch.id,acceptExistingVersion:true,advertisementDisposition:'recycle_bin' as const,actions:admissionPayload(entries,true),...(entries.some(entry=>isAdmissionSelected(entry.action)&&entry.action.approvedAds?.length)?{adsConfirmed:true as const}:{})};})};setPending(input);const result=await api.executeAdmissionCollection(id,input);if(current!==generation||disposed)return;collection.value=result;setPending(null);showConfirm.value=false;await readAllItems(result.batches,current);schedulePoll();await loadRecent();}catch(cause){if(current!==generation||disposed)return;error.value=cause instanceof RequestError&&cause.status===413?'本批确认内容超过上限，请分小批；服务端未接受本次执行。':cause instanceof Error?cause.message:'回执未确认';if(definitive(cause))setPending(null);}finally{if(current===generation&&!disposed)busy.value=false;}}
+async function execute(){if(!collection.value||busy.value||selectionError.value)return;saveDraft();const current=generation,id=collection.value.id;busy.value=true;error.value='';try{const input:AdmissionCollectionExecuteInput=pending.value??{requestKey:crypto.randomUUID(),confirmed:true,batches:collection.value.batches.map(batch=>{const entries=entriesFor(contexts[batch.id]);return {batchId:batch.id,acceptExistingVersion:true,advertisementDisposition:'recycle_bin' as const,actions:admissionPayload(entries,true),...(entries.some(entry=>isAdmissionSelected(entry.action)&&entry.action.approvedAds?.length)?{adsConfirmed:true as const}:{})};})};setPending(input);const result=await api.executeAdmissionCollection(id,input);if(current!==generation||disposed)return;collection.value=result;undoStack.value=[];setPending(null);showConfirm.value=false;await readAllItems(result.batches,current);schedulePoll();await loadRecent();}catch(cause){if(current!==generation||disposed)return;error.value=cause instanceof RequestError&&cause.status===413?'本批确认内容超过上限，请分小批；服务端未接受本次执行。':cause instanceof Error?cause.message:'回执未确认';if(definitive(cause))setPending(null);}finally{if(current===generation&&!disposed)busy.value=false;}}
 async function resume(){if(!collection.value||busy.value||hasLaterCompletion.value)return;const current=generation,id=collection.value.id,key=`${storageKey(id)}:resume`;busy.value=true;error.value='';let requestKey:string;try{requestKey=localStorage.getItem(key)||crypto.randomUUID();localStorage.setItem(key,requestKey);}catch{requestKey=crypto.randomUUID();}try{const result=await api.resumeAdmissionCollection(id,{requestKey,confirmed:true});try{localStorage.removeItem(key);}catch{/* Server receipt persists. */}if(current!==generation||disposed)return;collection.value=result;showResume.value=false;pollFailures=0;schedulePoll();}catch(cause){if(definitive(cause))try{localStorage.removeItem(key);}catch{/* Rejected receipt is not pending. */}if(current===generation)error.value=cause instanceof Error?cause.message:'继续失败';}finally{if(current===generation&&!disposed)busy.value=false;}}
 async function startNew(){
-  saveDraft();generation++;stopPoll();rememberAdmissionCollection(null);collection.value=null;editingScope.value=false;pending.value=null;showConfirm.value=false;showResume.value=false;confirmed.value=false;adsConfirmed.value=false;error.value='';startingNew=true;
+  saveDraft();generation++;stopPoll();rememberAdmissionCollection(null);collection.value=null;editingScope.value=false;pending.value=null;undoStack.value=[];focusedItemKey.value='';showConfirm.value=false;showResume.value=false;confirmed.value=false;adsConfirmed.value=false;error.value='';startingNew=true;
   for(const key of Object.keys(contexts))delete contexts[key];
   try {await router.replace({query:admissionScopeQuery(route.query),hash:''});await loadWorkspace();}finally{startingNew=false;}
 }
 function visible(){if(document.hidden)stopPoll();else schedulePoll();}
 onDeactivated(()=>{showHistory.value=false;reviewPanel.value=null;pageActive=false;wasDeactivated=true;saveDraft();stopPoll();});
 onActivated(()=>{pageActive=true;if(wasDeactivated&&routeCurrent.value&&collection.value?.state!=='draft'&&!busy.value)void refreshCollection(true);});
-watch([group,reviewFilter,reviewSearch,activeBatchId],()=>{page.value=1;});
-watch(()=>filteredReviewEntries.value.length,()=>{page.value=Math.min(page.value,Math.max(1,Math.ceil(filteredReviewEntries.value.length/20)));});
+watch([group,issueFilter,sortMode,pageSize,reviewFilter,reviewSearch,activeBatchId],()=>{if(suppressNextPageReset){suppressNextPageReset=false;return;}page.value=1;});
+watch([()=>filteredReviewEntries.value.length,pageSize],()=>{page.value=Math.min(page.value,Math.max(1,Math.ceil(filteredReviewEntries.value.length/pageSize.value)));});
 watch(()=>route.query.collection,async id=>{
   if(typeof id==='string'){if(id!==collection.value?.id)await openCollection(id);}
   else if(id===undefined){
@@ -385,4 +583,10 @@ onBeforeUnmount(()=>{saveDraft();disposed=true;generation++;stopPoll();document.
 .admission-workspace{width:100%;min-width:0;padding:0 0 2rem;color:var(--text)}header,.heading{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap}header{margin-bottom:1.5rem}h1{font-size:1.9rem;margin:.3rem 0}h2{font-size:1.1rem;margin:.3rem 0}h3{font-size:1rem}.eyebrow{font-size:.7rem;letter-spacing:.18em;opacity:.6}header p,.hint{font-size:.83rem;line-height:1.6;opacity:.76}.steps{display:flex;list-style:none;padding:0;gap:1.5rem;flex-wrap:wrap;margin:0 0 1rem}.steps li{padding:.45rem 0;border-bottom:2px solid transparent;font-size:.9rem;color:var(--muted,#667085)}.steps .current{border-bottom-color:var(--accent,#7764b0);color:var(--text,inherit);font-weight:650}.panel{background:var(--surface,#fff);border:1px solid #8883;border-radius:1rem;padding:1.25rem;margin:1rem 0;min-width:0}.history{margin:.5rem 0 1rem;font-size:.88rem}.history>summary{font-weight:600;display:list-item;width:fit-content;padding:.35rem 0}.history[open]{padding:1rem;background:var(--surface,#fff);border:1px solid var(--border,#ddd);border-radius:.85rem}.history ul{max-height:13rem;overflow:auto}.history li{margin:.5rem 0}.settings{margin:1rem 0}.folder,.result{border-top:1px solid #8883;padding:1rem 0}.folder-name{margin:0;font-size:1rem}.identity{font-size:.8rem;border-radius:2rem;background:#8877aa14;padding:.35rem .7rem}.toolbar,.pagination,form{display:flex;gap:.6rem;align-items:center;flex-wrap:wrap;margin:.8rem 0}.filter{width:100%;box-sizing:border-box}button,input,select{font:inherit;padding:.55rem .8rem;border:1px solid #8884;border-radius:.55rem;background:var(--bg,#fafafa);color:inherit;max-width:100%}button{cursor:pointer}button:disabled{opacity:.4;cursor:default}.primary{background:var(--accent-fill,var(--accent,#7764b0));color:white;border-color:transparent}label{display:grid;gap:.4rem}.check{display:flex;gap:.6rem;align-items:flex-start;line-height:1.55}.check input{margin-top:.3rem}.directory-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(15rem,1fr));gap:.6rem;padding:.6rem 0}.directory-grid label{font-size:.82rem;overflow-wrap:anywhere}small{font-size:.76rem;opacity:.76;display:block}summary{cursor:pointer}.creator-tabs{display:flex;gap:.5rem;overflow-x:auto;padding:.65rem 0}.creator-tabs button{white-space:nowrap}.creator-tabs button[aria-selected=true]{border-color:var(--accent);background:#8877aa14}.stage-actions{position:sticky;bottom:.6rem;z-index:5;display:flex;justify-content:space-between;align-items:center;gap:1rem;background:var(--surface,#fff);border:1px solid #8883;box-shadow:0 .3rem 1.5rem #0001;padding:.9rem 1rem;border-radius:.8rem;margin-top:1.25rem}.stage-actions strong{font-size:.88rem}.stage-actions label,.stage-actions p{font-size:.78rem;margin:.4rem 0 0}.error{color:#bb2938;white-space:pre-wrap;overflow-wrap:anywhere}.warning{color:#996211;background:#eeaa1110;padding:.6rem;border-radius:.5rem}.result ul,.confirmation-list ul{list-style:none;padding:0}.result li,.confirmation-list li{display:grid;gap:.4rem;padding:.7rem 0;border-top:1px solid #8882;overflow-wrap:anywhere}.result li span{font-size:.8rem}a{color:var(--accent,#7764b0)}.overlay{position:fixed;inset:0;z-index:100;background:#0007;display:flex;align-items:center;justify-content:center;padding:1rem}.dialog{background:var(--surface,#fff);padding:1.5rem;border-radius:1rem;max-width:60rem;width:100%;max-height:90vh;overflow:auto}.confirmation-list{max-height:45vh;overflow:auto}.dialog-actions{display:flex;justify-content:flex-end;gap:.7rem;margin-top:1rem}dl{display:grid;grid-template-columns:6rem 1fr;gap:.4rem;font-size:.8rem}dd{margin:0;overflow-wrap:anywhere}@media(max-width:600px){.admission-workspace{padding:0 0 2rem}.panel{padding:1rem}.stage-actions{align-items:stretch;flex-direction:column}.directory-grid{grid-template-columns:1fr}.steps{gap:.3rem}.steps li{font-size:.75rem;padding:.5rem}.dialog{padding:1rem}}
 @media(max-width:767.98px){.stage-actions{bottom:calc(var(--mobile-bottom-nav-height,3.55rem) + .6rem)}}
 @media(max-width:600px){.review-panel>.stage-actions{display:grid;grid-template-columns:1fr;gap:.45rem;padding:.65rem}.review-panel>.stage-actions>div{font-size:.75rem;text-align:center}.review-panel>.stage-actions>button{padding:.55rem .4rem;font-size:.8rem}}
+.creator-filter-pills,.dir-status-pills{display:flex;flex-wrap:wrap;gap:.4rem;margin:.55rem 0}.creator-filter-pills button,.dir-status-pills button{font-size:.8rem;padding:.35rem .65rem;border-color:#8883;background:transparent}.creator-filter-pills button[aria-pressed=true],.dir-status-pills button[aria-pressed=true]{background:#7764b018;border-color:var(--accent,#7764b0);color:var(--accent,#7764b0)}.creator-filter-pills span{font-size:.76rem;margin-left:.25rem;opacity:.85}
+.folder-gallery-summary{display:flex;flex-wrap:wrap;gap:.45rem;align-items:center;margin:.4rem 0;font-size:.78rem}.folder-gallery-summary span{padding:.18rem .5rem;border-radius:1rem;border:1px solid #8883;background:#8881}.folder-gallery-summary .pill-new{border-color:#2c8a4b55;background:#2c8a4b14;color:#216b3a}.folder-gallery-summary .pill-new.empty{border-color:#8883;background:#8881;color:inherit;opacity:.75}.folder-gallery-summary .pill-existing{opacity:.78}.folder-gallery-summary .pill-title{border-color:#aa773355;background:#eeaa1114;color:#996211}
+.dir-filter-bar{justify-content:space-between;margin:.4rem 0}.dir-search{min-width:10rem;flex:1;max-width:18rem;font-size:.82rem;padding:.35rem .65rem}
+.dir-status{display:inline-block;margin-left:.45rem;font-size:.72rem;padding:.1rem .4rem;border-radius:.3rem;border:1px solid #8883;vertical-align:middle}.dir-status-new{border-color:#2c8a4b55;background:#2c8a4b14;color:#216b3a}.dir-status-in_gallery_disk{border-color:#8884;background:#8882;opacity:.8}.dir-status-title_exact{border-color:#aa773355;background:#eeaa1116;color:#996211}.dir-status-title_similar{border-color:#5b7fb855;background:#5b7fb814;color:#395a8f}.dir-hint{font-size:.72rem;opacity:.7}
+.batch-triage-bar{margin:.65rem 0;padding:.65rem .8rem;border:1px solid #8883;border-radius:.65rem;background:rgba(119,100,176,.05)}.batch-triage-bar .toolbar{margin:0 0 .3rem}.batch-triage-bar button{font-size:.82rem;padding:.4rem .7rem}.batch-triage-bar .undo-btn{border-color:#aa773355;color:#996211}
+.review-row.focused-peer{border-left:3px solid var(--accent,#7764b0);padding-left:.75rem;background:rgba(119,100,176,.04)}
 </style>

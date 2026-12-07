@@ -456,4 +456,54 @@ describe('web local admission without CLI or raw identity inputs',()=>{
     expect(wrapper.get('[data-test=admission-locked-volume]').text()).toContain('Archive Disk B');
     expect(wrapper.get('[data-test=admission-waiting-location]').text()).toContain('Z:\\SecondaryWaiting');
   });
+
+  it('PR-A A1/A3: single-creator view supports gallery status quick selection, triage sorting, and guarded batch skip with undo', async () => {
+    vi.mocked(api.fetchAdmissionDirectories).mockImplementation(async (_id, parent) => ({
+      root: 'R:/等待区',
+      parent: parent ?? null,
+      creator: { id: 17, name: '测试博主' },
+      ...(parent
+        ? {
+            galleryCounts: { total: 3, selectable: 3, newCount: 1, inGalleryCount: 1, titleExactCount: 1, titleSimilarCount: 0 },
+            items: [
+              { name: '001 已在图库', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'in_gallery_disk' as const, galleryHint: '正式图库已存在同名目录' },
+              { name: '002 标题命中', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'title_exact' as const, galleryHint: '命中已有作品标题' },
+              { name: '003 全新套图', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'new' as const }
+            ]
+          }
+        : { items: [{ name: '别名目录', selectable: true, matchedCreatorIds: [17], matchesSelectedCreator: true }] })
+    }));
+
+    const { wrapper } = await render();
+    await wrapper.get('.directory-list button').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test=single-gallery-counts]').text()).toContain('未见 1');
+    await wrapper.get('[data-test=single-select-not-in-gallery]').trigger('click');
+    expect(wrapper.text()).toContain('已选 2 / 3 个目录');
+    await wrapper.get('[data-test=single-select-strict-new]').trigger('click');
+    expect(wrapper.text()).toContain('已选 1 / 3 个目录');
+
+    // Step 2: triage sorting pushes conflict to bottom + batch skip conflict + undo
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({
+      items: [
+        { ...item('conflict-set', 'D'), conflicts: ['target exists'], reviewIssues: ['target_conflict'] },
+        { ...item('candidate-set', 'B'), candidates: [work], reviewIssues: ['title_exact'] },
+        item('clean-set', 'A')
+      ],
+      total: 3,
+      page: 1,
+      pageSize: 100
+    });
+    const { wrapper: draftWrapper } = await render('?batch=batch-synthetic');
+    expect(draftWrapper.findAll('.review-row summary strong').map((el) => el.text())).toEqual([
+      'clean-set',
+      'candidate-set',
+      'conflict-set'
+    ]);
+    await draftWrapper.get('[data-test=single-batch-skip-conflicts]').trigger('click');
+    expect(draftWrapper.get('[data-test=admission-item-conflict-set] select').element.value).toBe('skip');
+    await draftWrapper.get('[data-test=single-undo-batch-op]').trigger('click');
+    expect(draftWrapper.get('[data-test=admission-item-conflict-set] select').element.value).toBe('defer');
+    expect(api.executeAdmission).not.toHaveBeenCalled();
+  });
 });

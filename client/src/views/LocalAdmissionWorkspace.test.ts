@@ -947,4 +947,161 @@ describe('independent multi-creator admission workspace',()=>{
     expect(wrapper.text()).toContain('最新卷A目录');
     expect(wrapper.text()).not.toContain('过期卷B目录');
   });
+
+  it('PR-A A1: supports Step 1 gallery pre-awareness, creator filter pills, incremental new-only selection, and subdir filters', async () => {
+    vi.mocked(api.fetchAdmissionWorkspace).mockResolvedValue({
+      waitingRoot: 'R:/待入库',
+      galleryRoot: 'R:/图库',
+      archiveInboxRoot: 'R:/压缩包',
+      items: [
+        {
+          name: '样本甲目录',
+          selectable: true,
+          subdirCount: 3,
+          gallerySummary: { totalSubdirs: 3, likelyNewCount: 1, existingDirCount: 1, titleMatchCount: 1 },
+          matches: [{ creatorId: 17, creatorName: '博主甲', matchedName: '样本甲目录', matchKind: 'canonical' }]
+        },
+        {
+          name: '样本乙全旧目录',
+          selectable: true,
+          subdirCount: 2,
+          gallerySummary: { totalSubdirs: 2, likelyNewCount: 0, existingDirCount: 2, titleMatchCount: 0 },
+          matches: [{ creatorId: 88, creatorName: '博主乙', matchedName: '样本乙全旧目录', matchKind: 'canonical' }]
+        },
+        { name: '未匹配目录', selectable: true, subdirCount: 1, matches: [] }
+      ]
+    });
+    vi.mocked(api.fetchAdmissionDirectories).mockImplementation(async (creatorId, parent) => ({
+      creator: { id: creatorId, name: creatorId === 17 ? '博主甲' : '博主乙' },
+      root: 'R:/待入库',
+      parent: parent ?? null,
+      galleryCounts: { total: 3, selectable: 3, newCount: 1, inGalleryCount: 1, titleExactCount: 1, titleSimilarCount: 0 },
+      items: [
+        { name: '001 已在图库', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'in_gallery_disk', galleryHint: '正式图库已存在同名目录' },
+        { name: '002 标题命中旧作', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'title_exact', galleryHint: '命中已有作品标题' },
+        { name: '003 全新新作', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'new' }
+      ]
+    }));
+
+    const { wrapper } = await render('', false);
+    expect(wrapper.get('[data-folder="样本甲目录"] [data-test=folder-gallery-summary]').text()).toContain('未见约 1');
+    expect(wrapper.get('[data-folder="样本甲目录"] [data-test=folder-gallery-summary]').text()).toContain('图库已有 1');
+
+    // Filter to creators with likely new dirs
+    await wrapper.get('[data-test=creator-filter-has_new]').trigger('click');
+    expect(wrapper.find('[data-folder="样本甲目录"]').exists()).toBe(true);
+    expect(wrapper.find('[data-folder="样本乙全旧目录"]').exists()).toBe(false);
+    expect(wrapper.find('[data-folder="未匹配目录"]').exists()).toBe(false);
+
+    // Click incremental "仅选未在图库的新目录": selects creator 17 excluding '001 已在图库'
+    await wrapper.get('[data-test=select-new-only-creators]').trigger('click');
+    await flushPromises();
+    expect(api.fetchAdmissionDirectories).toHaveBeenCalledExactlyOnceWith(17, '样本甲目录');
+    const folderA = wrapper.get('[data-folder="样本甲目录"]');
+    expect((folderA.get('input[type=checkbox]').element as HTMLInputElement).checked).toBe(true);
+    expect(folderA.text()).toContain('2 / 3 个目录已选');
+    expect(folderA.find('[data-test=dir-status-in_gallery_disk]').text()).toBe('图库已有目录');
+    expect(folderA.find('[data-test=dir-status-new]').text()).toBe('未见');
+
+    // Click strict-new button inside folder -> keeps only '003 全新新作'
+    await folderA.get('[data-test=select-strict-new]').trigger('click');
+    expect(folderA.text()).toContain('1 / 3 个目录已选');
+
+    // Subdir filter pill narrows displayed checkboxes without dropping selection
+    await folderA.get('[data-test=dir-filter-new]').trigger('click');
+    expect(folderA.findAll('.directory-grid label')).toHaveLength(1);
+    expect(api.previewAdmissionCollection).not.toHaveBeenCalled();
+  });
+
+  it('PR-A A3: triage-sorts conflicts to bottom, runs guarded batch draft ops + undo, and jumps to duplicate peer', async () => {
+    const workCand = { workId: 401, title: 'Exact Title', catalogNo: 1, images: 10, videos: 0, thumbnailUrl: null, primaryLocalWorkId: 9, localState: 'available', originalDirectories: ['001 Exact Title'], sources: [], matchEvidence: { level: 'exact' as const, reasons: ['标题精确一致'] } };
+    const rowsA: AdmissionItem[] = [
+      { ...item('conflict-1', 'D'), conflicts: ['target exists'], reviewIssues: ['target_conflict'] },
+      { ...item('exact-1', 'B'), candidates: [workCand], reviewIssues: ['title_exact'] },
+      { ...item('dup-b', 'C'), sourceRelativePath: '002 Same Set', reviewIssues: ['batch_candidate'], peerClusterId: 'cl-1', peerCandidates: [{ sourceRelativePath: '001 Same Set', reasons: ['同系列'] }], summary: { images: 10, videos: 0, other: 0, bytes: 1000, netImages: 10, adImages: 0, netBytes: 1000 } },
+      { ...item('dup-a', 'C'), sourceRelativePath: '001 Same Set', reviewIssues: ['batch_candidate'], peerClusterId: 'cl-1', peerCandidates: [{ sourceRelativePath: '002 Same Set', reasons: ['同系列'] }], summary: { images: 10, videos: 0, other: 0, bytes: 1000, netImages: 10, adImages: 0, netBytes: 1000 } },
+      { ...item('struct-clean', 'D'), structureWarnings: ['多分支子目录'], needsBoundaryReview: true, reviewIssues: ['structure'] }
+    ];
+    vi.mocked(api.fetchAdmissionCollection).mockResolvedValue({ ...collection(), batches: [batch('a', 17)], totals: { creators: 1, total: 5, selected: 0, completed: 0, skipped: 0, deferred: 5, failedCreators: 0 } });
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({ items: rowsA, total: rowsA.length, page: 1, pageSize: 100 });
+
+    const { wrapper } = await render('?collection=collection-one', false);
+    // Triage default order: candidate -> duplicate pair -> clean structure -> target conflict at bottom!
+    expect(wrapper.findAll('.review-row').map((el) => el.attributes('data-item-key'))).toEqual([
+      'exact-1',
+      'dup-b',
+      'dup-a',
+      'struct-clean',
+      'conflict-1'
+    ]);
+
+    // Guarded batch bar shows exact eligible counts
+    expect(wrapper.get('[data-test=batch-skip-conflicts]').text()).toContain('(1)');
+    expect(wrapper.get('[data-test=batch-skip-exact]').text()).toContain('(1)');
+    expect(wrapper.get('[data-test=batch-resolve-duplicates]').text()).toContain('(1 组)');
+    expect(wrapper.get('[data-test=batch-accept-structure]').text()).toContain('(1)');
+
+    // Batch skip target conflicts -> moves out of pending, undo restores it
+    await wrapper.get('[data-test=batch-skip-conflicts]').trigger('click');
+    expect(wrapper.find('[data-item-key="conflict-1"]').exists()).toBe(false);
+    expect(wrapper.get('[data-test=review-status-skip]').text()).toContain('1');
+    await wrapper.get('[data-test=undo-batch-op]').trigger('click');
+    expect(wrapper.find('[data-item-key="conflict-1"]').exists()).toBe(true);
+
+    // Resolve clean identical-count duplicate cluster -> dup-a kept new, dup-b skipped
+    await wrapper.get('[data-test=batch-resolve-duplicates]').trigger('click');
+    expect(wrapper.get('[data-test=review-status-selected]').text()).toContain('1');
+    expect(wrapper.get('[data-test=review-status-skip]').text()).toContain('1');
+
+    // Accept pure structural item
+    await wrapper.get('[data-test=batch-accept-structure]').trigger('click');
+    expect(wrapper.get('[data-test=review-status-selected]').text()).toContain('2');
+
+    // Jump to peer across tabs via focus-peer
+    await wrapper.get('[data-test=review-status-selected]').trigger('click');
+    await wrapper.get('[data-item-key="dup-a"] [data-test=jump-peer]').trigger('click');
+    expect(wrapper.get('[data-item-key="dup-b"]').classes()).toContain('focused-peer');
+
+    expect(api.executeAdmissionCollection).not.toHaveBeenCalled();
+  });
+
+  it('RSI-A3: keeps focus-peer landing on page 2+ after watcher flush when switching tabs', async () => {
+    const filler = Array.from({ length: 22 }, (_, i) => ({
+      ...item(`fill-${String(i).padStart(2, '0')}`, 'A'),
+      sourceRelativePath: `fill-${String(i).padStart(2, '0')}`
+    }));
+    const dupA: AdmissionItem = {
+      ...item('dup-p1', 'C'),
+      sourceRelativePath: '001 Dup First',
+      reviewIssues: ['batch_candidate'],
+      peerClusterId: 'cl-page',
+      peerCandidates: [{ sourceRelativePath: '002 Dup Second', reasons: ['同系列'] }]
+    };
+    const dupB: AdmissionItem = {
+      ...item('dup-p2', 'C'),
+      sourceRelativePath: '002 Dup Second',
+      reviewIssues: ['batch_candidate'],
+      peerClusterId: 'cl-page',
+      peerCandidates: [{ sourceRelativePath: '001 Dup First', reasons: ['同系列'] }]
+    };
+    // 22 Group-A items (priority 0) precede dupA & dupB (priority 2), so in 'all' tab dupB sits on Page 2!
+    const allItems = [...filler, dupA, dupB];
+    vi.mocked(api.fetchAdmissionCollection).mockResolvedValue({
+      ...collection(),
+      batches: [batch('a', 17)],
+      totals: { creators: 1, total: allItems.length, selected: 0, completed: 0, skipped: 0, deferred: allItems.length, failedCreators: 0 }
+    });
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({ items: allItems, total: allItems.length, page: 1, pageSize: 100 });
+
+    const { wrapper } = await render('?collection=collection-one', false);
+    // Mark dup-p1 new so it moves out of 'pending' (where dup-p2 stays on Page 1),
+    // and in the 'all' tab dup-p1 sits at index 22 -> Page 2!
+    await wrapper.get('[data-test=admission-item-dup-p1] select').setValue('new');
+    // Jump from Page 1 of 'pending' tab to dup-p1 (Page 2 of 'all' tab)
+    await wrapper.get('[data-item-key="dup-p2"] [data-test=jump-peer]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-item-key="dup-p1"]').exists()).toBe(true);
+    expect(wrapper.get('[data-item-key="dup-p1"]').classes()).toContain('focused-peer');
+    expect(wrapper.get('.pagination').text()).toContain('第 2 / 2 页');
+  });
 });
