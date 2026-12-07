@@ -1,14 +1,14 @@
 <template>
   <section v-if="authStore.canAccessSettings" class="card grid gap-[1.15rem] p-8" data-test="storage-volumes-panel">
-    <div class="flex items-start justify-between gap-4 max-sm:flex-col max-sm:items-start">
-      <div>
+    <div class="flex flex-wrap items-start justify-between gap-x-4 gap-y-3" data-test="storage-volumes-header">
+      <div class="min-w-[min(100%,18rem)] flex-1">
         <h2 class="m-0 text-[1.18rem]">{{ t('storageVolumes.title') }}</h2>
         <p class="m-0 mt-[0.35rem] text-muted">{{ t('storageVolumes.description') }}</p>
       </div>
-      <div class="flex flex-wrap items-center gap-2">
+      <div class="flex shrink-0 flex-wrap items-center gap-2" data-test="storage-volumes-header-actions">
         <button
           type="button"
-          class="inline-flex min-h-9 items-center justify-center rounded-[0.8rem] border border-border bg-surface-alt px-3.5 text-[0.84rem] font-semibold text-text cursor-pointer disabled:opacity-50"
+          class="inline-flex min-h-9 shrink-0 items-center justify-center whitespace-nowrap rounded-[0.8rem] border border-border bg-surface-alt px-3.5 text-[0.84rem] font-semibold text-text cursor-pointer disabled:opacity-50"
           :disabled="loading || busy"
           data-test="storage-volumes-refresh"
           @click="loadVolumes"
@@ -18,7 +18,7 @@
         <button
           v-if="volumes.length >= 2"
           type="button"
-          class="inline-flex min-h-9 items-center justify-center rounded-[0.8rem] border border-border bg-surface-alt px-3.5 text-[0.84rem] font-semibold text-text cursor-pointer disabled:opacity-50"
+          class="inline-flex min-h-9 shrink-0 items-center justify-center whitespace-nowrap rounded-[0.8rem] border border-border bg-surface-alt px-3.5 text-[0.84rem] font-semibold text-text cursor-pointer disabled:opacity-50"
           :disabled="loading || busy"
           data-test="storage-volumes-batch-rebind"
           @click="batchRebindOpen = true"
@@ -27,7 +27,7 @@
         </button>
         <button
           type="button"
-          class="btn-primary min-h-9 px-3.5 text-[0.84rem]"
+          class="btn-primary min-h-9 shrink-0 whitespace-nowrap px-3.5 text-[0.84rem]"
           :disabled="loading || busy"
           data-test="storage-volumes-add-toggle"
           @click="showAddForm = !showAddForm"

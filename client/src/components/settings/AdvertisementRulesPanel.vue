@@ -4,17 +4,17 @@
     class="card grid gap-[1.15rem] p-8"
     data-test="advertisement-rules-panel"
   >
-    <div class="flex items-start justify-between gap-4 max-sm:flex-col max-sm:items-start">
-      <div>
+    <div class="flex flex-wrap items-start justify-between gap-x-4 gap-y-3" data-test="ad-rules-header">
+      <div class="min-w-[min(100%,18rem)] flex-1">
         <h2 class="m-0 text-[1.18rem]">广告图规则管理</h2>
         <p class="m-0 mt-[0.35rem] text-muted text-[0.9rem]">
           统一服务本地入库与 Stage 3 压缩包入库。规则仅用于入库前识别候选广告图供确认后移入回收站，绝不修改已入库正式图库或永久删除；停用仅做软停用，不影响历史确认计划恢复。
         </p>
       </div>
-      <div class="flex flex-wrap items-center gap-2">
+      <div class="flex shrink-0 flex-wrap items-center gap-2" data-test="ad-rules-header-actions">
         <button
           type="button"
-          class="inline-flex min-h-9 items-center justify-center rounded-[0.8rem] border border-border bg-surface-alt px-3.5 text-[0.84rem] font-semibold text-text cursor-pointer disabled:opacity-50"
+          class="inline-flex min-h-9 shrink-0 items-center justify-center whitespace-nowrap rounded-[0.8rem] border border-border bg-surface-alt px-3.5 text-[0.84rem] font-semibold text-text cursor-pointer disabled:opacity-50"
           :disabled="loading || busy"
           data-test="ad-rules-refresh"
           @click="loadRules"
@@ -23,7 +23,7 @@
         </button>
         <button
           type="button"
-          class="btn-primary min-h-9 px-3.5 text-[0.84rem]"
+          class="btn-primary min-h-9 shrink-0 whitespace-nowrap px-3.5 text-[0.84rem]"
           :disabled="loading || busy"
           data-test="ad-rules-add-toggle"
           @click="toggleAddForm"
@@ -284,7 +284,7 @@
           <button
             v-if="editingNoteId !== rule.id"
             type="button"
-            class="inline-flex min-h-8 items-center rounded-[0.65rem] border border-border bg-surface px-2.5 text-[0.78rem] text-text cursor-pointer disabled:opacity-50"
+            class="inline-flex min-h-8 shrink-0 items-center whitespace-nowrap rounded-[0.65rem] border border-border bg-surface px-2.5 text-[0.78rem] text-text cursor-pointer disabled:opacity-50"
             :disabled="busy"
             :data-test="`ad-rule-edit-note-${rule.id}`"
             @click="startEditNote(rule)"
@@ -293,7 +293,7 @@
           </button>
           <button
             type="button"
-            class="inline-flex min-h-8 items-center rounded-[0.65rem] border px-3 text-[0.78rem] font-semibold cursor-pointer disabled:opacity-50"
+            class="inline-flex min-h-8 shrink-0 items-center whitespace-nowrap rounded-[0.65rem] border px-3 text-[0.78rem] font-semibold cursor-pointer disabled:opacity-50"
             :class="rule.isEnabled ? 'border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] text-[var(--status-warning-strong)]' : 'border-[#2c8a4b55] bg-[#2c8a4b14] text-[#216b3a]'"
             :disabled="busy"
             :data-test="`ad-rule-toggle-${rule.id}`"

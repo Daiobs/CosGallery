@@ -1000,8 +1000,14 @@ describe('independent multi-creator admission workspace',()=>{
     const folderA = wrapper.get('[data-folder="样本甲目录"]');
     expect((folderA.get('input[type=checkbox]').element as HTMLInputElement).checked).toBe(true);
     expect(folderA.text()).toContain('2 / 3 个目录已选');
-    expect(folderA.find('[data-test=dir-status-in_gallery_disk]').text()).toBe('图库已有目录');
+    // PR-C C2: defaults to 'attention' view hiding 'in_gallery_disk' when both exist
+    expect(folderA.get('[data-test=dir-filter-attention]').attributes('aria-pressed')).toBe('true');
+    expect(folderA.find('[data-test=dir-status-in_gallery_disk]').exists()).toBe(false);
     expect(folderA.find('[data-test=dir-status-new]').text()).toBe('未见');
+    // Switching to 'in_gallery_disk' reveals the gallery-existing badge cleanly
+    await folderA.get('[data-test=dir-filter-in_gallery_disk]').trigger('click');
+    expect(folderA.find('[data-test=dir-status-in_gallery_disk]').text()).toBe('图库已有目录');
+    await folderA.get('[data-test=dir-filter-all]').trigger('click');
 
     // Click strict-new button inside folder -> keeps only '003 全新新作'
     await folderA.get('[data-test=select-strict-new]').trigger('click');
@@ -1244,5 +1250,158 @@ describe('independent multi-creator admission workspace',()=>{
     // RSI #2 check: manual-keep STILL keeps user's manual 'new', while turns-ads-only safely reset to 'defer'!
     expect((wrapper.get('[data-test=admission-item-manual-keep] select').element as HTMLSelectElement).value).toBe('new');
     expect((wrapper.get('[data-test=admission-item-turns-ads-only] select').element as HTMLSelectElement).value).toBe('defer');
+  });
+
+  it('PR-C C1/C2: shows clean loading feedback without 0/0, defaults to non-gallery & attention view, handles all-in-gallery gracefully, and preserves editScope/refreshScope choices', async () => {
+    vi.mocked(api.fetchAdmissionWorkspace).mockResolvedValue({
+      waitingRoot: 'R:/待入库',
+      galleryRoot: 'R:/图库',
+      archiveInboxRoot: 'R:/压缩包',
+      items: [
+        {
+          name: '混合增量目录',
+          selectable: true,
+          subdirCount: 4,
+          gallerySummary: { totalSubdirs: 4, likelyNewCount: 1, existingDirCount: 2, titleMatchCount: 1 },
+          matches: [{ creatorId: 17, creatorName: '博主甲', matchedName: '混合增量目录', matchKind: 'canonical' }]
+        },
+        {
+          name: '全部已在图库目录',
+          selectable: true,
+          subdirCount: 2,
+          gallerySummary: { totalSubdirs: 2, likelyNewCount: 0, existingDirCount: 2, titleMatchCount: 0 },
+          matches: [{ creatorId: 88, creatorName: '博主乙', matchedName: '全部已在图库目录', matchKind: 'canonical' }]
+        }
+      ]
+    });
+
+    let resolveMixedDirs!: (val: Awaited<ReturnType<typeof api.fetchAdmissionDirectories>>) => void;
+    vi.mocked(api.fetchAdmissionDirectories).mockImplementation((creatorId, parent) => {
+      if (parent === '混合增量目录') {
+        return new Promise((resolve) => {
+          resolveMixedDirs = resolve;
+        });
+      }
+      return Promise.resolve({
+        creator: { id: creatorId, name: '博主乙' },
+        root: 'R:/待入库',
+        parent: parent ?? null,
+        galleryCounts: { total: 2, selectable: 2, newCount: 0, inGalleryCount: 2, titleExactCount: 0, titleSimilarCount: 0 },
+        items: [
+          { name: '001 已收录A', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'in_gallery_disk', galleryHint: '正式图库已有同名目录' },
+          { name: '002 已收录B', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'in_gallery_disk', galleryHint: '正式图库已有同名目录' }
+        ]
+      });
+    });
+
+    const { wrapper } = await render('', false);
+    const mixedCard = wrapper.get('[data-folder="混合增量目录"]');
+
+    // 1. C1 loading state: checking creator shows dedicated loading box and NEVER shows misleading 0 / 0!
+    await mixedCard.get('input[type=checkbox]').setValue(true);
+    expect(mixedCard.find('[data-test=folder-dirs-loading]').exists()).toBe(true);
+    expect(mixedCard.find('[data-test=folder-scope-bar]').exists()).toBe(false);
+    expect(mixedCard.text()).not.toContain('0 / 0');
+    expect(wrapper.get('[data-test=stage-loading-folders]').text()).toContain('正在读取 1 位博主');
+
+    // Resolve mixed creator dirs
+    resolveMixedDirs({
+      creator: { id: 17, name: '博主甲' },
+      root: 'R:/待入库',
+      parent: '混合增量目录',
+      galleryCounts: { total: 4, selectable: 4, newCount: 1, inGalleryCount: 2, titleExactCount: 1, titleSimilarCount: 0 },
+      items: [
+        { name: '001 旧套A', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'in_gallery_disk', galleryHint: '正式图库已有同名目录' },
+        { name: '002 旧套B', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'in_gallery_disk', galleryHint: '正式图库已有同名目录' },
+        { name: '003 标题命中', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'title_exact', galleryHint: '命中已有作品标题（待核对）' },
+        { name: '004 新发布', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'new' }
+      ]
+    });
+    await flushPromises();
+
+    // 2. C2 default selection = non-gallery (2/4: title_exact + new), default filter = 'attention' (2 cards visible, no redundant .dir-hint)
+    expect(mixedCard.find('[data-test=folder-dirs-loading]').exists()).toBe(false);
+    expect(mixedCard.get('[data-test=folder-scope-bar]').text()).toContain('2 / 4 个目录已选');
+    expect(mixedCard.get('[data-test=dir-filter-attention]').attributes('aria-pressed')).toBe('true');
+    expect(mixedCard.findAll('[data-test=folder-directory-grid] label')).toHaveLength(2);
+    expect(mixedCard.find('.dir-hint').exists()).toBe(false);
+
+    // Collapsed summary row quick toggle switches between 全选全部 and 仅选未见/命中 without expanding
+    expect(mixedCard.get('[data-test=folder-scope-summary]').text()).toBe('展开调整作品目录');
+    await mixedCard.get('[data-test=quick-select-all]').trigger('click');
+    expect(mixedCard.get('[data-test=folder-scope-bar]').text()).toContain('4 / 4 个目录已选');
+    await mixedCard.get('[data-test=quick-select-non-gallery]').trigger('click');
+    expect(mixedCard.get('[data-test=folder-scope-bar]').text()).toContain('2 / 4 个目录已选');
+
+    // Expand/collapse summary label switches accurately with open state
+    await mixedCard.get('[data-test=folder-scope-summary]').trigger('click');
+    expect(mixedCard.get('[data-test=folder-scope-summary]').text()).toBe('收起作品目录列表');
+    await mixedCard.get('[data-test=folder-scope-summary]').trigger('click');
+    expect(mixedCard.get('[data-test=folder-scope-summary]').text()).toBe('展开调整作品目录');
+
+    // 3. C2 all-in-gallery creator: selects 0 dirs, defaults filter to 'all' (not blank), shows friendly notice with 1-click force-select & uncheck
+    const oldCard = wrapper.get('[data-folder="全部已在图库目录"]');
+    await oldCard.get('input[type=checkbox]').setValue(true);
+    await flushPromises();
+    expect(oldCard.get('[data-test=folder-all-in-gallery-notice]').text()).toContain('均已在正式图库存在同名目录');
+    expect(oldCard.get('[data-test=dir-filter-all]').attributes('aria-pressed')).toBe('true');
+    expect(oldCard.findAll('[data-test=folder-directory-grid] label')).toHaveLength(2);
+    expect(wrapper.get('[data-test=collection-preview]').attributes('disabled')).toBeDefined();
+
+    await oldCard.get('[data-test=folder-uncheck-creator]').trigger('click');
+    expect((oldCard.get('input[type=checkbox]').element as HTMLInputElement).checked).toBe(false);
+
+    // Re-check all-in-gallery creator and click force-select-all -> selects 2/2 and dismisses notice
+    await oldCard.get('input[type=checkbox]').setValue(true);
+    await flushPromises();
+    await oldCard.get('[data-test=folder-force-select-all]').trigger('click');
+    expect(oldCard.get('[data-test=folder-scope-bar]').text()).toContain('2 / 2 个目录已选');
+    expect(oldCard.find('[data-test=folder-all-in-gallery-notice]').exists()).toBe(false);
+    await oldCard.get('input[type=checkbox]').setValue(false);
+
+    // 4. C2 refreshScope preserves explicit user choice including an in_gallery_disk directory!
+    await mixedCard.get('[data-test=quick-select-all]').trigger('click');
+    vi.mocked(api.fetchAdmissionDirectories).mockResolvedValue({
+      creator: { id: 17, name: '博主甲' },
+      root: 'R:/待入库',
+      parent: '混合增量目录',
+      galleryCounts: { total: 4, selectable: 4, newCount: 1, inGalleryCount: 2, titleExactCount: 1, titleSimilarCount: 0 },
+      items: [
+        { name: '001 旧套A', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'in_gallery_disk' },
+        { name: '002 旧套B', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'in_gallery_disk' },
+        { name: '003 标题命中', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'title_exact' },
+        { name: '004 新发布', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'new' }
+      ]
+    });
+    await button(wrapper, '重新读取等待区').trigger('click');
+    await flushPromises();
+    const refreshedCard = wrapper.get('[data-folder="混合增量目录"]');
+    expect(refreshedCard.get('[data-test=folder-scope-bar]').text()).toContain('4 / 4 个目录已选');
+    expect(refreshedCard.get('[data-test=dir-filter-all]').attributes('aria-pressed')).toBe('true');
+
+    // 5. C1 previewing state shown while preview request is in flight
+    let resolvePreview!: (val: AdmissionCollection) => void;
+    vi.mocked(api.previewAdmissionCollection).mockReturnValueOnce(new Promise((resolve) => { resolvePreview = resolve; }));
+    await wrapper.get('[data-test=collection-preview]').trigger('click');
+    expect(wrapper.find('[data-test=stage-previewing-hint]').exists()).toBe(true);
+    resolvePreview(collection());
+    await flushPromises();
+    expect(wrapper.find('[data-test=stage-previewing-hint]').exists()).toBe(false);
+
+    // 6. C2 editScope preserves explicit selection (including in_gallery_disk) and sets filter to 'all'
+    vi.mocked(api.fetchAdmissionCollectionScope).mockResolvedValue({
+      scopes: [{ creatorId: 17, parent: '混合增量目录', directories: ['001 旧套A', '004 新发布'], acceptExistingVersion: true }]
+    });
+    const draft = await render('?collection=collection-one', false);
+    await draft.wrapper.get('[data-test=admission-step-select]').trigger('click');
+    await flushPromises();
+    const editedCard = draft.wrapper.get('[data-folder="混合增量目录"]');
+    expect(editedCard.get('[data-test=folder-scope-bar]').text()).toContain('2 / 4 个目录已选');
+    expect(editedCard.get('[data-test=dir-filter-all]').attributes('aria-pressed')).toBe('true');
+    const checkedValues = editedCard
+      .findAll('[data-test=folder-directory-grid] input[type=checkbox]')
+      .filter((el) => (el.element as HTMLInputElement).checked)
+      .map((el) => (el.element as HTMLInputElement).value);
+    expect(checkedValues).toEqual(['001 旧套A', '004 新发布']);
   });
 });

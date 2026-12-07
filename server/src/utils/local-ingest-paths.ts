@@ -111,14 +111,14 @@ export function assertLocalIngestRootPolicySync(
   return normalized;
 }
 
-export async function assertPathInsideLocalIngestRoot(
-  root: string,
+export async function assertPathInsideCanonicalLocalIngestRoot(
+  canonicalRoot: string,
   candidate: string,
   options: { allowRoot?: boolean; directChild?: boolean; code?: string; label?: string } = {}
 ): Promise<{ root: string; candidate: string; relative: string }> {
-  const canonicalRoot = await canonicalizeLocalIngestPath(root);
+  const normalizedRoot = normalizeAbsoluteLocalIngestPath(canonicalRoot, 'canonicalRoot');
   const canonicalCandidate = await canonicalizeLocalIngestPath(candidate);
-  const relative = path.relative(comparisonPath(canonicalRoot), comparisonPath(canonicalCandidate));
+  const relative = path.relative(comparisonPath(normalizedRoot), comparisonPath(canonicalCandidate));
   const inside = relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
   const allowedRoot = options.allowRoot === true || relative !== '';
   const direct = !options.directChild || (relative !== '' && !relative.includes(path.sep));
@@ -128,7 +128,16 @@ export async function assertPathInsideLocalIngestRoot(
       `${options.label ?? 'Path'} is outside its allowed root`
     );
   }
-  return { root: canonicalRoot, candidate: canonicalCandidate, relative };
+  return { root: normalizedRoot, candidate: canonicalCandidate, relative };
+}
+
+export async function assertPathInsideLocalIngestRoot(
+  root: string,
+  candidate: string,
+  options: { allowRoot?: boolean; directChild?: boolean; code?: string; label?: string } = {}
+): Promise<{ root: string; candidate: string; relative: string }> {
+  const canonicalRoot = await canonicalizeLocalIngestPath(root);
+  return assertPathInsideCanonicalLocalIngestRoot(canonicalRoot, candidate, options);
 }
 
 export async function assertLocalIngestRootPolicy(

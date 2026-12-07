@@ -158,4 +158,20 @@ describe('AdvertisementRulesPanel', () => {
     expect(wrapper.get('[data-test="ad-rules-notice"]').text()).toContain('重新启用');
     wrapper.unmount();
   });
+
+  it('PR-C C4: protects header action buttons from medium-viewport vertical squeezing via wrap/shrink-0/whitespace-nowrap', async () => {
+    const wrapper = mount(AdvertisementRulesPanel);
+    await flushPromises();
+
+    const header = wrapper.get('[data-test="ad-rules-header"]');
+    expect(header.classes()).toContain('flex-wrap');
+    const actions = wrapper.get('[data-test="ad-rules-header-actions"]');
+    expect(actions.classes()).toContain('shrink-0');
+    for (const selector of ['[data-test="ad-rules-refresh"]', '[data-test="ad-rules-add-toggle"]']) {
+      const btn = wrapper.get(selector);
+      expect(btn.classes()).toContain('shrink-0');
+      expect(btn.classes()).toContain('whitespace-nowrap');
+    }
+    wrapper.unmount();
+  });
 });
