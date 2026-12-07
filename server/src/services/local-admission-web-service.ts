@@ -24,10 +24,16 @@ import {
 } from '../db/storage-volume-bootstrap.js';
 import { storageService } from './storage-service.js';
 import { shutdownCoordinator } from './shutdown-coordinator.js';
+import { maintenanceOperationLock } from './maintenance-operation-lock.js';
 import { buildAppStorageTopologySnapshot, validateStorageTopology } from './storage-topology-validator.js';
-import { volumeRegistryService } from './volume-registry-service.js';
+import { volumeRegistryService, type VolumeRegistrySnapshot } from './volume-registry-service.js';
 import { assertVolumeWritable } from './volume-resolver.js';
-import { SECONDARY_VOLUME_WEB_INGEST_DISABLED_HINT } from './volume-management-service.js';
+import {
+  evaluateStagingCapability,
+  SECONDARY_VOLUME_WEB_INGEST_DISABLED_HINT
+} from './volume-management-service.js';
+import { buildSimulatedTopologyV2 } from './volume-rebind-core.js';
+import { sanitizeHostPathsInMessage } from '../utils/path-sanitization.js';
 import {
   formatOwnerTokenWithIdentity,
   getCurrentProcessIdentity,
@@ -137,17 +143,22 @@ export class LocalAdmissionWebService {
     );
   }
 
-  private volumeSummaries() {
+  private volumeSummaries(existingSnapshot?: VolumeRegistrySnapshot) {
     if (!tableExists(this.db, 'storage_volumes')) {
-      return { defaultIngestVolumeId: PRIMARY_VOLUME_ID, volumes: [] as Array<{
-        id: number; displayName: string; isPrimary: boolean; isEnabled: boolean; isWritable: boolean;
-        isDefaultIngestTarget: boolean; accessMode: 'read_write' | 'read_only_archive'; state: string;
-        online: boolean; writable: boolean; localAdmissionReady: boolean; stage3ArchiveReady: boolean;
-        stagingConfigured: boolean; canDirectWebIngest: boolean;
-        webIngestDisabledReason: string | null;
-      }> };
+      return {
+        defaultIngestVolumeId: PRIMARY_VOLUME_ID,
+        snapshot: null as VolumeRegistrySnapshot | null,
+        volumes: [] as Array<{
+          id: number; displayName: string; isPrimary: boolean; isEnabled: boolean; isWritable: boolean;
+          isDefaultIngestTarget: boolean; accessMode: 'read_write' | 'read_only_archive'; state: string;
+          online: boolean; writable: boolean; localAdmissionReady: boolean; stage3ArchiveReady: boolean;
+          stagingConfigured: boolean; canDirectWebIngest: boolean;
+          webIngestDisabledReason: string | null; stage3DisabledReason: string | null;
+          sanitizedReason: string | null;
+        }>
+      };
     }
-    const snapshot = volumeRegistryService.probeSnapshot(this.db, {
+    const snapshot = existingSnapshot ?? volumeRegistryService.probeSnapshot(this.db, {
       fullIdentityPreflight: false,
       requireVerifiedIdentity: true,
       readOnlyProbe: true,
@@ -155,28 +166,12 @@ export class LocalAdmissionWebService {
       includeIndexedCounts: false
     });
     if (!snapshot.hydrated) {
-      return { defaultIngestVolumeId: PRIMARY_VOLUME_ID, volumes: [] };
+      return { defaultIngestVolumeId: PRIMARY_VOLUME_ID, snapshot, volumes: [] };
     }
     const defaultVol = snapshot.volumes.find((entry) => entry.volume.is_default_ingest_target === 1);
     const volumes = snapshot.volumes.map((entry) => {
       const isPrimary = entry.volume.is_primary === 1;
-      const waitingConfigured = isPrimary || Boolean(entry.volume.waiting_root_path);
-      const processingConfigured = isPrimary || Boolean(entry.volume.processing_root_path);
-      const stagingConfigured = waitingConfigured && processingConfigured;
-      const writableOnline = entry.online && !entry.blocked && entry.writable && entry.volume.is_enabled === 1 && entry.volume.access_mode === 'read_write';
-      const localAdmissionReady = writableOnline && waitingConfigured;
-      const stage3ArchiveReady = writableOnline && processingConfigured;
-      const canDirectWebIngest = localAdmissionReady;
-      let webIngestDisabledReason: string | null = null;
-      if (entry.volume.is_enabled === 0) {
-        webIngestDisabledReason = '暂停同步与写入（冻结只读）';
-      } else if (!entry.online || entry.blocked) {
-        webIngestDisabledReason = '目标存储卷当前离线，暂不支持入库。';
-      } else if (entry.volume.access_mode !== 'read_write' || entry.volume.is_writable === 0) {
-        webIngestDisabledReason = '只读归档卷禁止写入与直连入库。';
-      } else if (!waitingConfigured) {
-        webIngestDisabledReason = SECONDARY_VOLUME_WEB_INGEST_DISABLED_HINT;
-      }
+      const staging = evaluateStagingCapability(this.db, entry);
       return {
         id: entry.volume.id,
         displayName: entry.volume.display_name,
@@ -188,15 +183,18 @@ export class LocalAdmissionWebService {
         state: entry.state,
         online: entry.online,
         writable: entry.writable,
-        localAdmissionReady,
-        stage3ArchiveReady,
-        stagingConfigured,
-        canDirectWebIngest,
-        webIngestDisabledReason
+        localAdmissionReady: staging.localAdmissionReady,
+        stage3ArchiveReady: staging.stage3ArchiveReady,
+        stagingConfigured: staging.stagingConfigured,
+        canDirectWebIngest: staging.canDirectWebIngest,
+        webIngestDisabledReason: staging.webIngestDisabledReason,
+        stage3DisabledReason: staging.stage3DisabledReason,
+        sanitizedReason: entry.sanitizedReason ? sanitizeHostPathsInMessage(entry.sanitizedReason) : null
       };
     });
     return {
       defaultIngestVolumeId: defaultVol?.volume.id ?? PRIMARY_VOLUME_ID,
+      snapshot,
       volumes
     };
   }
@@ -215,7 +213,50 @@ export class LocalAdmissionWebService {
     return row?.volume_id ?? null;
   }
 
-  private resolveVolumeContext(options: { targetVolumeId?: number; creatorId?: number; requireWritable?: boolean } = {}): {
+  private batchCreatorOwningVolumeIds(creatorIds?: readonly number[]): Map<number, number> {
+    const map = new Map<number, number>();
+    if (!tableHasColumn(this.db, 'archive_catalog_local_creator_folders', 'volume_id')) {
+      return map;
+    }
+    if (creatorIds !== undefined) {
+      const unique = [...new Set(creatorIds)];
+      if (unique.length === 0) return map;
+      const CHUNK_SIZE = 500;
+      for (let i = 0; i < unique.length; i += CHUNK_SIZE) {
+        const chunk = unique.slice(i, i + CHUNK_SIZE);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const rows = this.db
+          .prepare(
+            `SELECT creator_id, volume_id FROM archive_catalog_local_creator_folders
+             WHERE creator_id IN (${placeholders}) AND is_active = 1 AND volume_id IS NOT NULL
+             ORDER BY id ASC`
+          )
+          .all(...chunk) as Array<{ creator_id: number; volume_id: number }>;
+        for (const row of rows) {
+          if (!map.has(row.creator_id)) map.set(row.creator_id, row.volume_id);
+        }
+      }
+      return map;
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT creator_id, volume_id FROM archive_catalog_local_creator_folders
+         WHERE is_active = 1 AND volume_id IS NOT NULL
+         ORDER BY id ASC`
+      )
+      .all() as Array<{ creator_id: number; volume_id: number }>;
+    for (const row of rows) {
+      if (!map.has(row.creator_id)) map.set(row.creator_id, row.volume_id);
+    }
+    return map;
+  }
+
+  private resolveVolumeContext(options: {
+    targetVolumeId?: number;
+    creatorId?: number;
+    requireWritable?: boolean;
+    snapshot?: VolumeRegistrySnapshot | null;
+  } = {}): {
     volumeId: number;
     volumeUuid: string | undefined;
     galleryRoot: string;
@@ -233,10 +274,12 @@ export class LocalAdmissionWebService {
         waitingRoot: this.storedPrimaryWaitingRoot()
       };
     }
-    const snapshot = volumeRegistryService.probeSnapshot(this.db, {
+    const snapshot = options.snapshot ?? volumeRegistryService.probeSnapshot(this.db, {
       fullIdentityPreflight: false,
       requireVerifiedIdentity: true,
-      readOnlyProbe: true
+      readOnlyProbe: true,
+      includeBackupProbe: false,
+      includeIndexedCounts: false
     });
     if (!snapshot.hydrated) {
       return {
@@ -256,7 +299,7 @@ export class LocalAdmissionWebService {
     const isLegacyIsolatedTest =
       info.volume.id === PRIMARY_VOLUME_ID
       && !hasSecondaryVolumeData(this.db)
-      && (isPlaceholder || !same(info.volume.root_path, this.galleryRoot));
+      && (isPlaceholder || (appConfig.nodeEnv === 'test' && !same(info.volume.root_path, this.galleryRoot)));
     if (isLegacyIsolatedTest) {
       return {
         volumeId: info.volume.id,
@@ -284,22 +327,104 @@ export class LocalAdmissionWebService {
     };
   }
 
-  settings() {
+  settings(creatorId?: number) {
     const volInfo = this.volumeSummaries();
+    const primaryVol = volInfo.snapshot?.volumes.find((v) => v.volume.is_primary === 1);
+    const effectivePrimaryWaitingRoot = primaryVol?.volume.waiting_root_path ?? this.storedPrimaryWaitingRoot();
+    const effectivePrimaryGalleryRoot =
+      primaryVol && primaryVol.volume.root_path !== PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER && (appConfig.nodeEnv !== 'test' || same(primaryVol.volume.root_path, this.galleryRoot))
+        ? primaryVol.volume.root_path
+        : this.galleryRoot;
+    let creatorPayload: {
+      id: number;
+      name: string;
+      owningVolumeId: number | null;
+      owningVolumeName: string | null;
+      owningVolumeOnline: boolean | null;
+      owningVolumeWritable: boolean | null;
+      owningVolumeCanDirectWebIngest: boolean | null;
+      owningVolumeDisabledReason: string | null;
+    } | undefined;
+    if (creatorId !== undefined) {
+      const baseCreator = this.creator(creatorId);
+      const owningVolumeId = this.creatorOwningVolumeId(creatorId);
+      const owningVol = owningVolumeId !== null ? volInfo.volumes.find((v) => v.id === owningVolumeId) : undefined;
+      creatorPayload = {
+        id: baseCreator.id,
+        name: baseCreator.name,
+        owningVolumeId,
+        owningVolumeName: owningVol?.displayName ?? null,
+        owningVolumeOnline: owningVol?.online ?? null,
+        owningVolumeWritable: owningVol?.writable ?? null,
+        owningVolumeCanDirectWebIngest: owningVol?.canDirectWebIngest ?? null,
+        owningVolumeDisabledReason: owningVol?.webIngestDisabledReason ?? null
+      };
+    }
     return {
-      waitingRoot: this.storedPrimaryWaitingRoot(),
-      galleryRoot: this.galleryRoot,
+      waitingRoot: effectivePrimaryWaitingRoot,
+      galleryRoot: effectivePrimaryGalleryRoot,
       archiveInboxRoot: localIngestSettingsService.get().inboxRoot,
       defaultIngestVolumeId: volInfo.defaultIngestVolumeId,
-      volumes: volInfo.volumes
+      volumes: volInfo.volumes,
+      ...(creatorPayload ? { creator: creatorPayload } : {})
     };
   }
   async saveSettings(value:string) {
     shutdownCoordinator.assertNotDraining('local admission settings update');
     assertStoragePersistentWritable(storageService, 'local admission settings update');
-    this.assertIdle(); const waitingRoot=await strictDirectory(value); await this.validateRoot(waitingRoot, this.galleryRoot);
-    this.assertIdle(); this.db.prepare('INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(ROOT_KEY,waitingRoot);
-    return this.settings();
+    return maintenanceOperationLock.runExclusive(async () => {
+      shutdownCoordinator.assertNotDraining('local admission settings update');
+      assertStoragePersistentWritable(storageService, 'local admission settings update');
+      this.assertIdle();
+      const primaryRecord = tableExists(this.db, 'storage_volumes')
+        ? volumeRegistryService.getRecordById(this.db, PRIMARY_VOLUME_ID)
+        : undefined;
+      const effectiveGalleryRoot =
+        primaryRecord
+        && primaryRecord.root_path !== PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER
+        && (appConfig.nodeEnv !== 'test' || same(primaryRecord.root_path, this.galleryRoot))
+          ? primaryRecord.root_path
+          : this.galleryRoot;
+      const waitingRoot = await strictDirectory(value);
+      await this.validateRoot(waitingRoot, effectiveGalleryRoot);
+      // CONC-03: Also validate V2 multi-volume topology so primary waitingRoot never overlaps Vol 2+.
+      if (primaryRecord && hasSecondaryVolumeData(this.db)) {
+        const topo = buildSimulatedTopologyV2(
+          this.db,
+          new Map([[PRIMARY_VOLUME_ID, { waitingRootPath: waitingRoot }]])
+        );
+        const waitingIssues = topo.issues.filter((issue) => issue.roles.includes('waitingRoot'));
+        if (waitingIssues.length > 0) {
+          throw new AdmissionWebError(
+            `已解压等待区路径与存储卷目录冲突：${waitingIssues.map((issue) => sanitizeHostPathsInMessage(issue.sanitizedMessage)).join('; ')}`,
+            409
+          );
+        }
+      }
+      this.assertIdle();
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.db.prepare('INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(ROOT_KEY, waitingRoot);
+        // Keep storage_volumes primary row in sync when it already explicitly configured waiting_root_path
+        // so PUT /local-admission/settings is never silently shadowed by storage_volumes.waiting_root_path.
+        if (primaryRecord?.waiting_root_path) {
+          this.db
+            .prepare('UPDATE storage_volumes SET waiting_root_path = ?, updated_at = ? WHERE id = ?')
+            .run(waitingRoot, new Date().toISOString(), PRIMARY_VOLUME_ID);
+        }
+        this.db.exec('COMMIT');
+      } catch (error) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {
+          // Ignore rollback error
+        }
+        throw error;
+      }
+      volumeRegistryService.invalidateCache(this.db, PRIMARY_VOLUME_ID);
+      storageService.refreshAvailability();
+      return this.settings();
+    });
   }
   private creator(id:number) {const c=this.db.prepare('SELECT id,canonical_name name FROM archive_catalog_creators WHERE id=? AND is_active=1').get(id) as {id:number;name:string}|undefined;
     if(!c)throw new AdmissionWebError('规范博主不存在或已停用',404);return c;}
@@ -309,12 +434,16 @@ export class LocalAdmissionWebService {
     for(const other of [targetGalleryRoot,this.galleryRoot,settings.inboxRoot,settings.processingRoot]){
       if(isSameOrNestedPath(root,other)||isSameOrNestedPath(other,root))throw new AdmissionWebError('已解压等待区必须与正式图库、压缩包等待区和处理中目录独立');
     }
-    const topology = validateStorageTopology(buildAppStorageTopologySnapshot({
-      galleryRoot: targetGalleryRoot,
-      inboxRoot: settings.inboxRoot,
-      processingRoot: settings.processingRoot,
-      waitingRoot: root
-    }));
+    // R28-05B: inspectDerivativeChildren: false prevents synchronous readdirSync over thumbnails/previews on every browse/workspace call.
+    const topology = validateStorageTopology(
+      buildAppStorageTopologySnapshot({
+        galleryRoot: targetGalleryRoot,
+        inboxRoot: settings.inboxRoot,
+        processingRoot: settings.processingRoot,
+        waitingRoot: root
+      }),
+      { inspectDerivativeChildren: false }
+    );
     const waitingIssues = topology.issues.filter((issue) => issue.roles.includes('waitingRoot'));
     if (waitingIssues.length > 0) {
       throw new AdmissionWebError(
@@ -328,7 +457,8 @@ export class LocalAdmissionWebService {
   async directories(creatorId:number,parent?:string,targetVolumeId?:number) {
     const baseCreator=this.creator(creatorId);
     const owningVolumeId=this.creatorOwningVolumeId(creatorId);
-    const volSummaryById=new Map(this.volumeSummaries().volumes.map(v=>[v.id,v]));
+    const volInfo=this.volumeSummaries();
+    const volSummaryById=new Map(volInfo.volumes.map(v=>[v.id,v]));
     const owningVol=owningVolumeId!==null?volSummaryById.get(owningVolumeId):undefined;
     const creator={
       ...baseCreator,
@@ -339,45 +469,87 @@ export class LocalAdmissionWebService {
         owningVolumeDisabledReason:owningVol?.webIngestDisabledReason??null
       }:{})
     };
-    const volCtx=this.resolveVolumeContext({creatorId,targetVolumeId});
+    const volCtx=this.resolveVolumeContext({creatorId,targetVolumeId,snapshot:volInfo.snapshot});
     const root=await this.validateRoot(volCtx.waitingRoot,volCtx.galleryRoot); if(parent)leaf.parse(parent);
     const current=parent?path.join(root,parent):root;
-    await strictDirectory(current);await assertPathInsideLocalIngestRoot(root,current,{allowRoot:!parent,directChild:!!parent});
+    if(parent){await strictDirectory(current);await assertPathInsideLocalIngestRoot(root,current,{allowRoot:false,directChild:true});}
+    // R28-05B: O(C + A) normalized lookup map instead of O(D * (C + A)) repeated filter+normalize.
+    const normalize=(name:string)=>name.normalize('NFKC').replace(/\s+/g,'').toLocaleLowerCase();
+    const creatorIdsByNormalizedName=new Map<string,number[]>();
     const aliases=this.db.prepare(`SELECT id creatorId,canonical_name name FROM archive_catalog_creators WHERE is_active=1 UNION ALL
       SELECT c.id,a.alias FROM archive_catalog_creator_aliases a JOIN archive_catalog_creators c ON c.id=a.creator_id WHERE c.is_active=1`).all() as {creatorId:number;name:string}[];
-    const normalize=(name:string)=>name.normalize('NFKC').replace(/\s+/g,'').toLocaleLowerCase();
+    for(const row of aliases){
+      const key=normalize(row.name);
+      const list=creatorIdsByNormalizedName.get(key);
+      if(list){if(!list.includes(row.creatorId))list.push(row.creatorId);}
+      else creatorIdsByNormalizedName.set(key,[row.creatorId]);
+    }
     const items=[];
     for(const entry of (await fs.readdir(current,{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name,'zh-Hans-CN'))){
       if((!entry.isDirectory()&&!entry.isSymbolicLink())||reservedDirectory(entry.name))continue;
       let reason:string|undefined;
-      try {await strictDirectory(path.join(current,entry.name));await assertPathInsideLocalIngestRoot(current,path.join(current,entry.name),{directChild:true});}catch(e){reason=message(e);}
-      const matchedCreatorIds=[...new Set(aliases.filter(a=>normalize(a.name)===normalize(entry.name)).map(a=>a.creatorId))];
+      try {
+        const childPath=path.join(current,entry.name);
+        const childStat=await fs.lstat(childPath);
+        if(!childStat.isDirectory()||childStat.isSymbolicLink())throw new AdmissionWebError('目录链接或重解析点不能作为导入路径');
+        await assertPathInsideLocalIngestRoot(current,childPath,{directChild:true});
+      }catch(e){reason=message(e);}
+      const matchedCreatorIds=creatorIdsByNormalizedName.get(normalize(entry.name))??[];
       items.push({name:entry.name,selectable:!reason,reason,matchedCreatorIds,matchesSelectedCreator:matchedCreatorIds.includes(creatorId)});
     }
     return {root,parent:parent??null,creator,targetVolumeId:volCtx.volumeId,items};
   }
   async workspace(targetVolumeId?:number) {
-    const baseSettings=this.settings();
-    if(targetVolumeId!==undefined){
-      const selectedSummary=baseSettings.volumes.find(v=>v.id===targetVolumeId);
-      if(selectedSummary&&!selectedSummary.canDirectWebIngest){
-        return {...baseSettings,waitingRoot:'',galleryRoot:'',activeVolumeId:selectedSummary.id,items:[]};
-      }
+    const volInfo=this.volumeSummaries();
+    const primaryVol=volInfo.snapshot?.volumes.find((v)=>v.volume.is_primary===1);
+    const effectivePrimaryWaitingRoot=primaryVol?.volume.waiting_root_path??this.storedPrimaryWaitingRoot();
+    const effectivePrimaryGalleryRoot=
+      primaryVol&&primaryVol.volume.root_path!==PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER&&(appConfig.nodeEnv!=='test'||same(primaryVol.volume.root_path,this.galleryRoot))
+        ?primaryVol.volume.root_path
+        :this.galleryRoot;
+    const baseSettings={
+      waitingRoot:effectivePrimaryWaitingRoot,
+      galleryRoot:effectivePrimaryGalleryRoot,
+      archiveInboxRoot:localIngestSettingsService.get().inboxRoot,
+      defaultIngestVolumeId:volInfo.defaultIngestVolumeId,
+      volumes:volInfo.volumes
+    };
+    const requestedVolumeId=targetVolumeId??volInfo.defaultIngestVolumeId;
+    const selectedSummary=baseSettings.volumes.find(v=>v.id===requestedVolumeId);
+    const isLegacyTestPrimary =
+      selectedSummary?.isPrimary === true
+      && !hasSecondaryVolumeData(this.db)
+      && (primaryVol?.volume.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER
+        || (appConfig.nodeEnv === 'test' && primaryVol != null && !same(primaryVol.volume.root_path, this.galleryRoot)));
+    if(selectedSummary&&!selectedSummary.canDirectWebIngest&&!isLegacyTestPrimary){
+      return {...baseSettings,waitingRoot:'',galleryRoot:'',activeVolumeId:selectedSummary.id,items:[]};
     }
-    const volCtx=this.resolveVolumeContext({targetVolumeId});
+    const volCtx=this.resolveVolumeContext({targetVolumeId,snapshot:volInfo.snapshot});
     const root=await this.validateRoot(volCtx.waitingRoot,volCtx.galleryRoot);
     const volSummaryById=new Map(baseSettings.volumes.map(v=>[v.id,v]));
+    const owningVolumeByCreatorId=this.batchCreatorOwningVolumeIds();
+    const normalize=(name:string)=>name.normalize('NFKC').replace(/\s+/g,'').toLocaleLowerCase();
+    type NameRow={creatorId:number;creatorName:string;matchedName:string;matchKind:'canonical'|'alias'};
     const names=this.db.prepare(`SELECT id creatorId,canonical_name creatorName,canonical_name matchedName,'canonical' matchKind
       FROM archive_catalog_creators WHERE is_active=1 UNION ALL SELECT c.id,c.canonical_name,a.alias,'alias'
-      FROM archive_catalog_creator_aliases a JOIN archive_catalog_creators c ON c.id=a.creator_id WHERE c.is_active=1`).all();
-    const normalize=(name:string)=>name.normalize('NFKC').replace(/\s+/g,'').toLocaleLowerCase();
+      FROM archive_catalog_creator_aliases a JOIN archive_catalog_creators c ON c.id=a.creator_id WHERE c.is_active=1`).all() as NameRow[];
+    // R28-05B: Pre-index normalized creator/alias map once (O(C+A)) instead of O(D*(C+A)).
+    const namesByNormalized=new Map<string,NameRow[]>();
+    for(const row of names){
+      const key=normalize(String(row.matchedName));
+      const bucket=namesByNormalized.get(key);
+      if(bucket)bucket.push(row);
+      else namesByNormalized.set(key,[row]);
+    }
     const items=[];
     for(const entry of (await fs.readdir(root,{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name,'zh-Hans-CN'))){
       if((!entry.isDirectory()&&!entry.isSymbolicLink())||reservedDirectory(entry.name))continue;
       let reason:string|undefined;
       try{
         const parentPath=path.join(root,entry.name);
-        await strictDirectory(parentPath);await assertPathInsideLocalIngestRoot(root,parentPath,{directChild:true});
+        const childStat=await fs.lstat(parentPath);
+        if(!childStat.isDirectory()||childStat.isSymbolicLink())throw new AdmissionWebError('目录链接或重解析点不能作为导入路径');
+        await assertPathInsideLocalIngestRoot(root,parentPath,{directChild:true});
         // Completed imports may leave internal attachment/review containers. Do
         // not offer these parents as pending creators; never traverse or delete
         // the containers, or hide ordinary files, links and unreadable content.
@@ -394,10 +566,11 @@ export class LocalAdmissionWebService {
         owningVolumeCanDirectWebIngest?:boolean|null;
         owningVolumeDisabledReason?:string|null;
       }>();
-      for(const row of names.filter(row=>normalize(String(row.matchedName))===normalize(entry.name))) {
+      const matchedRows=namesByNormalized.get(normalize(entry.name))??[];
+      for(const row of matchedRows) {
         const creatorId=Number(row.creatorId),matchKind=String(row.matchKind) as 'canonical'|'alias';
         if(!matchesByCreator.has(creatorId)||matchKind==='canonical'){
-          const owningVolumeId=this.creatorOwningVolumeId(creatorId);
+          const owningVolumeId=owningVolumeByCreatorId.get(creatorId)??null;
           const owningVol=owningVolumeId!==null?volSummaryById.get(owningVolumeId):undefined;
           matchesByCreator.set(creatorId,{
             creatorId,
@@ -425,14 +598,26 @@ export class LocalAdmissionWebService {
     const args=[query,query,query],total=Number(this.db.prepare(`SELECT COUNT(*) n FROM archive_catalog_creators c WHERE ${where}`).get(...args)!.n);
     const rows=this.db.prepare(`SELECT c.id,c.canonical_name name FROM archive_catalog_creators c WHERE ${where} ORDER BY c.canonical_name,c.id LIMIT ? OFFSET ?`).all(...args,pageSize,(page-1)*pageSize);
     const volSummaryById=new Map(this.volumeSummaries().volumes.map(v=>[v.id,v]));
+    const pageCreatorIds=rows.map(row=>Number(row.id));
+    const owningVolumeByCreatorId=this.batchCreatorOwningVolumeIds(pageCreatorIds);
+    const aliasesByCreatorId=new Map<number,string[]>();
+    if(pageCreatorIds.length>0){
+      const placeholders=pageCreatorIds.map(()=>'?').join(', ');
+      const aliasRows=this.db.prepare(`SELECT creator_id,alias FROM archive_catalog_creator_aliases WHERE creator_id IN (${placeholders}) ORDER BY alias`).all(...pageCreatorIds) as Array<{creator_id:number;alias:string}>;
+      for(const a of aliasRows){
+        const list=aliasesByCreatorId.get(a.creator_id);
+        if(list)list.push(String(a.alias));
+        else aliasesByCreatorId.set(a.creator_id,[String(a.alias)]);
+      }
+    }
     return {page,pageSize,total,items:rows.map(row=>{
       const creatorId=Number(row.id);
-      const owningVolumeId=this.creatorOwningVolumeId(creatorId);
+      const owningVolumeId=owningVolumeByCreatorId.get(creatorId)??null;
       const owningVol=owningVolumeId!==null?volSummaryById.get(owningVolumeId):undefined;
       return {
         id:creatorId,
         name:String(row.name),
-        aliases:this.db.prepare('SELECT alias FROM archive_catalog_creator_aliases WHERE creator_id=? ORDER BY alias').all(row.id).map(a=>String(a.alias)),
+        aliases:aliasesByCreatorId.get(creatorId)??[],
         ...(owningVolumeId!==null?{
           owningVolumeId,
           owningVolumeName:owningVol?.displayName??null,
@@ -821,9 +1006,23 @@ export class LocalAdmissionWebService {
       FROM local_admission_web_collection_batches c JOIN local_admission_web_batches b ON b.id=c.batch_id
       WHERE c.collection_id=? ORDER BY c.position`).all(id);
     const includeMultiVolume = hasSecondaryVolumeData(this.db);
+    const dirsByBatchId = new Map<string, string[]>();
+    if (children.length > 0) {
+      const itemRows = this.db.prepare(
+        `SELECT i.batch_id, json_extract(i.summary_json, '$.sourceRelativePath') AS source_relative_path
+         FROM local_admission_web_collection_batches c
+         JOIN local_admission_web_items i ON i.batch_id = c.batch_id
+         WHERE c.collection_id = ?
+         ORDER BY c.position, i.position`
+      ).all(id) as Array<{ batch_id: string; source_relative_path: string }>;
+      for (const row of itemRows) {
+        const list = dirsByBatchId.get(row.batch_id);
+        if (list) list.push(String(row.source_relative_path));
+        else dirsByBatchId.set(row.batch_id, [String(row.source_relative_path)]);
+      }
+    }
     return {scopes:children.map(child=>({creatorId:Number(child.creator_id),parent:String(child.parent),
-      directories:this.db.prepare('SELECT summary_json FROM local_admission_web_items WHERE batch_id=? ORDER BY position').all(child.id)
-        .map(item=>(JSON.parse(String(item.summary_json)) as Summary).sourceRelativePath),
+      directories:dirsByBatchId.get(String(child.id)) ?? [],
       acceptExistingVersion:true,...(child.target_volume_id==null||(!includeMultiVolume&&Number(child.target_volume_id)===PRIMARY_VOLUME_ID)?{}:{targetVolumeId:Number(child.target_volume_id)}),...(child.source_evidence_id==null?{}:{sourceEvidenceId:Number(child.source_evidence_id)})}))};
   }
   private assertDraftCollection(id:string) {

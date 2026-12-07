@@ -690,7 +690,7 @@ export class LocalFolderAdmissionService {
   }
 
   /** The durable decision precedes rename. Replay verifies either side, never overwrites. */
-  private async retainRecoveredOriginals(plan:AdmissionPlan,item:AdmissionPlan['items'][number],liveGalleryRoot=plan.galleryRoot,liveInputRoot=plan.inputRoot){
+  private async retainRecoveredOriginals(plan:AdmissionPlan,item:AdmissionPlan['items'][number],liveGalleryRoot=plan.galleryRoot,liveInputRoot=plan.inputRoot,volumeId=plan.targetVolumeId??PRIMARY_VOLUME_ID){
     const retained=this.removals(plan,item).filter(r=>r.retainOriginal);
     if(!retained.length)return;
     const targetPath=this.liveTargetPath(liveGalleryRoot,plan,item);
@@ -703,11 +703,14 @@ export class LocalFolderAdmissionService {
       const from=path.join(targetPath,r.entry.relativePath),to=path.join(targetPath,RETAINED_ORIGINALS_DIRECTORY,r.entry.relativePath);
       await assertPathInsideLocalIngestRoot(targetPath,from);await assertPathInsideLocalIngestRoot(targetPath,to);
       if(await exists(from)){
-        if(await exists(to))throw Error('Retained original target occupied');
-        await fs.mkdir(path.dirname(to),{recursive:true});
-        await assertPathInsideLocalIngestRoot(targetPath,to);
-        if((await fs.stat(from,{bigint:true})).dev!==(await fs.stat(path.dirname(to),{bigint:true})).dev)throw Error('Retention must remain on the same volume');
-        await fs.rename(from,to);
+        await maintenanceOperationLock.runExclusive(async()=>{
+          assertVolumeWritableForCommitSync(this.db,volumeId,{expectedLiveRoot:liveGalleryRoot});
+          if(await exists(to))throw Error('Retained original target occupied');
+          await fs.mkdir(path.dirname(to),{recursive:true});
+          await assertPathInsideLocalIngestRoot(targetPath,to);
+          if((await fs.stat(from,{bigint:true})).dev!==(await fs.stat(path.dirname(to),{bigint:true})).dev)throw Error('Retention must remain on the same volume');
+          await fs.rename(from,to);
+        });
       }
     }
     await this.verifyTarget(plan,item,[],false,liveGalleryRoot,liveInputRoot);
@@ -881,7 +884,7 @@ export class LocalFolderAdmissionService {
         const sourceExists=await exists(source),targetExists=await exists(target);
         if(sourceExists===targetExists)throw Error('Both source and target exist or both are absent; review required');
         if(sourceExists){if(hash(await inventoryPlannedDirectory(source,item.manifest))!==hash(item.manifest))throw Error('Directory changed since confirmation; review required');}
-        else {await this.reconcileAdvertisementRecycling(plan,item,volumeCtx.liveGalleryRoot,liveInputRoot);await this.retainRecoveredOriginals(plan,item,volumeCtx.liveGalleryRoot,liveInputRoot);await this.verifyTarget(plan,item,[],false,volumeCtx.liveGalleryRoot,liveInputRoot);}
+        else {await this.reconcileAdvertisementRecycling(plan,item,volumeCtx.liveGalleryRoot,liveInputRoot);await this.retainRecoveredOriginals(plan,item,volumeCtx.liveGalleryRoot,liveInputRoot,volumeCtx.volumeId);await this.verifyTarget(plan,item,[],false,volumeCtx.liveGalleryRoot,liveInputRoot);}
         if(state.state==='planned'){
           if(!sourceExists)throw Error('No recorded move intent; cannot adopt target');
           await maintenanceOperationLock.runExclusive(async()=>{

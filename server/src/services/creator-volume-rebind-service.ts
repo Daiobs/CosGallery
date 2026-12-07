@@ -964,10 +964,12 @@ export class CreatorVolumeRebindService {
                 .prepare('SELECT volume_id FROM folders WHERE id = ? LIMIT 1')
                 .get(input.creatorFolderId) as { volume_id: number | null } | undefined)
             : undefined;
+          // Pass waitForIdle: false while holding maintenanceOperationLock to prevent AB-BA deadlock
+          // when an in-flight watcher scan batch is waiting on maintenanceOperationLock (CONC-01).
           if (folderVolRow?.volume_id) {
-            await watcherService.stopVolume(folderVolRow.volume_id);
+            await watcherService.stopVolume(folderVolRow.volume_id, { waitForIdle: false });
           }
-          await watcherService.stopVolume(input.toVolumeId);
+          await watcherService.stopVolume(input.toVolumeId, { waitForIdle: false });
         }
       } catch (error) {
         if (error instanceof CreatorVolumeRebindError) throw error;

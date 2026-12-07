@@ -69,7 +69,7 @@ export function createLocalAdmissionWebRouter(service?:LocalAdmissionWebService)
   mountedIdleWaiters.add(waiter);
   registerLocalAdmissionWebDrainHook();
   const id=z.string().uuid(),number=z.coerce.number().int().positive();
-  router.get('/settings',(_req,res)=>res.json(current().settings()));
+  router.get('/settings',(req,res)=>res.json(current().settings(req.query.creatorId?number.parse(req.query.creatorId):undefined)));
   router.get('/workspace',async(req,res)=>res.json(await current().workspace(req.query.volumeId?number.parse(req.query.volumeId):undefined)));
   router.get('/creators',(req,res)=>res.json(current().creators(z.string().max(500).default('').parse(req.query.q),number.default(1).parse(req.query.page),number.max(50).default(20).parse(req.query.pageSize))));
   router.post('/collections/previews',async(req,res)=>res.status(201).json(await current().previewCollection(req.body)));

@@ -3009,10 +3009,10 @@ router.post(
   requireCapability('canManageLibrary', 'Admin access is required.'),
   adminMutationRateLimiter,
   requireNoScanInProgress,
-  (request, response) => {
+  async (request, response) => {
     try {
       const { id } = volumeIdParamSchema.parse(request.params);
-      const result = volumeManagementService.upgradeVolumeIdentityAnchor(id);
+      const result = await volumeManagementService.upgradeVolumeIdentityAnchor(id);
       response.json({
         ok: true,
         written: result.written,

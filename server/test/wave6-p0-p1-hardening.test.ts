@@ -1064,6 +1064,13 @@ describe.sequential('Wave 6 P0 + P1 Multi-Volume Reliability & Performance Harde
     await fs.copyFile(path.join(env.dirs.DB_DIR, 'gallery.sqlite'), rollbackDbCopy);
     const dbmateUrl = `sqlite:${pathToFileURL(rollbackDbCopy).pathname.replace(/^\/([A-Za-z]:)/, '$1')}`;
     const dbmateBin = resolveBinary();
+    // Roll back 000036 then 000035 via dbmate down, then re-apply both via dbmate up
+    const down36Res = spawnSync(
+      dbmateBin,
+      ['--url', dbmateUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'],
+      { encoding: 'utf8' }
+    );
+    expect(down36Res.status).toBe(0);
     const downRes = spawnSync(
       dbmateBin,
       ['--url', dbmateUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'],
@@ -1072,6 +1079,11 @@ describe.sequential('Wave 6 P0 + P1 Multi-Volume Reliability & Performance Harde
     expect(downRes.status).toBe(0);
     const checkDownDb = new DatabaseSync(rollbackDbCopy);
     try {
+      expect(
+        checkDownDb
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'archive_catalog_source_reuse_entries'")
+          .get()
+      ).toBeUndefined();
       expect(
         checkDownDb
           .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_archive_fulfillments_local_work'")
@@ -1091,6 +1103,11 @@ describe.sequential('Wave 6 P0 + P1 Multi-Volume Reliability & Performance Harde
       expect(
         checkUpDb
           .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_archive_fulfillments_local_work'")
+          .get()
+      ).toBeDefined();
+      expect(
+        checkUpDb
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'archive_catalog_source_reuse_entries'")
           .get()
       ).toBeDefined();
     } finally {

@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { appConfig } from '../config/env.js';
 import { databaseManager } from '../db/database.js';
+import { tableExists } from '../db/schema-compat.js';
 import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER } from '../db/storage-volume-bootstrap.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { safeJoin } from '../utils/path-utils.js';
@@ -133,16 +134,19 @@ export class MediaTrashService {
   ) {}
 
   private resolveImageVolumeRoot(folderId: number): string {
-    const volumeId = volumeResolver.getVolumeIdForFolder(folderId, this.db);
-    const snapshot = volumeRegistryService.probeSnapshot(this.db, {
-      fullIdentityPreflight: false,
-      requireVerifiedIdentity: true,
-      readOnlyProbe: true
-    });
-    if (!snapshot.hydrated || snapshot.volumes.length === 0) {
+    if (!tableExists(this.db, 'storage_volumes')) {
       return this.galleryRoot;
     }
-    const volInfo = snapshot.volumes.find((entry) => entry.volume.id === volumeId);
+    const volumeId = volumeResolver.getVolumeIdForFolder(folderId, this.db);
+    // Targeted single-volume probe (R28-06 / CONC-05): inspects ONLY the target volume without
+    // touching sibling volumes, BACKUP_ROOT, or multi-volume indexed counts.
+    const volInfo = volumeRegistryService.probeVolumeById(this.db, volumeId, {
+      fullIdentityPreflight: false,
+      requireVerifiedIdentity: true,
+      readOnlyProbe: true,
+      includeBackupProbe: false,
+      includeIndexedCounts: false
+    });
     if (!volInfo) {
       return this.galleryRoot;
     }
@@ -254,6 +258,60 @@ export class MediaTrashService {
     return maintenanceOperationLock.runExclusive(() =>
       runWithAdmissionBarrier(this.db, async () => {
         await this.ensureVolumeRecoveryForImage(mediaId);
+        // Perform read-only prechecks, targeted volume probe, and filesystem lstatSync OUTSIDE
+        // SQLite BEGIN IMMEDIATE so slow USB disk I/O never blocks concurrent readers/writers (CONC-05).
+        this.assertWorkAvailable(postId);
+        const preEntry = this.db
+          .prepare('SELECT * FROM media_trash_entries WHERE image_id=?')
+          .get(mediaId) as unknown as Entry | undefined;
+        if (preEntry?.active && preEntry.post_id === postId) {
+          return this.result(postId, mediaId);
+        }
+        const prePost = this.db
+          .prepare('SELECT * FROM posts WHERE id=?')
+          .get(postId) as unknown as PostRow | undefined;
+        const preImage = this.db
+          .prepare('SELECT * FROM images WHERE id=?')
+          .get(mediaId) as unknown as MediaRow | undefined;
+        const preIds = this.members(postId);
+        if (
+          !prePost ||
+          prePost.is_deleted ||
+          prePost.is_trashed ||
+          !preImage ||
+          preImage.is_deleted ||
+          preImage.is_trashed ||
+          !preIds.includes(mediaId)
+        ) {
+          throw new MediaTrashError(
+            'MEDIA_NOT_IN_GALLERY',
+            '当前媒体已不可用或不属于此图集，请刷新。',
+            404,
+          );
+        }
+        if (preIds.length === 1 && !confirmLastMedia) {
+          throw new MediaTrashError(
+            'LAST_MEDIA_CONFIRMATION_REQUIRED',
+            '这是图集最后一个媒体，回收后图集将暂时不可浏览，请确认。',
+          );
+        }
+        const volumeRoot = this.resolveImageVolumeRoot(preImage.folder_id);
+        let originalIdentity: string;
+        try {
+          const { stat } = checkedFile(volumeRoot, preImage.relative_path);
+          if (
+            stat.size !== preImage.file_size ||
+            Math.round(stat.mtimeMs) !== Math.round(preImage.mtime_ms)
+          )
+            throw new Error('changed');
+          originalIdentity = fileIdentity(stat);
+        } catch {
+          throw new MediaTrashError(
+            'MEDIA_ORIGINAL_CHANGED',
+            '原件缺失或已变化，请刷新核对后再移入回收站。',
+          );
+        }
+
         return this.transaction(() => {
           this.assertWorkAvailable(postId);
           const entry = this.db
@@ -288,17 +346,12 @@ export class MediaTrashService {
               'LAST_MEDIA_CONFIRMATION_REQUIRED',
               '这是图集最后一个媒体，回收后图集将暂时不可浏览，请确认。',
             );
-          const volumeRoot = this.resolveImageVolumeRoot(image.folder_id);
-          let originalIdentity: string;
-          try {
-            const { stat } = checkedFile(volumeRoot, image.relative_path);
-            if (
-              stat.size !== image.file_size ||
-              Math.round(stat.mtimeMs) !== Math.round(image.mtime_ms)
-            )
-              throw new Error('changed');
-            originalIdentity = fileIdentity(stat);
-          } catch {
+          if (
+            image.folder_id !== preImage.folder_id ||
+            image.relative_path !== preImage.relative_path ||
+            image.file_size !== preImage.file_size ||
+            Math.round(image.mtime_ms) !== Math.round(preImage.mtime_ms)
+          ) {
             throw new MediaTrashError(
               'MEDIA_ORIGINAL_CHANGED',
               '原件缺失或已变化，请刷新核对后再移入回收站。',
@@ -362,6 +415,63 @@ export class MediaTrashService {
     return maintenanceOperationLock.runExclusive(() =>
       runWithAdmissionBarrier(this.db, async () => {
         await this.ensureVolumeRecoveryForImage(mediaId);
+        // Perform read-only prechecks, targeted volume probe, and filesystem lstatSync OUTSIDE
+        // SQLite BEGIN IMMEDIATE so slow USB disk I/O never blocks concurrent readers/writers (CONC-05).
+        this.assertWorkAvailable(postId);
+        const preEntry = this.db
+          .prepare(
+            'SELECT * FROM media_trash_entries WHERE image_id=? AND post_id=?',
+          )
+          .get(mediaId, postId) as unknown as Entry | undefined;
+        if (!preEntry) {
+          throw new MediaTrashError(
+            'MEDIA_TRASH_NOT_FOUND',
+            '没有找到该媒体的回收记录。',
+            404,
+          );
+        }
+        if (!preEntry.active) {
+          if (this.members(postId).includes(mediaId))
+            return this.result(postId, mediaId);
+          throw new MediaTrashError(
+            'MEDIA_STATE_CHANGED',
+            '媒体归属已变化，请重新核对。',
+          );
+        }
+        const prePost = this.db
+          .prepare('SELECT * FROM posts WHERE id=?')
+          .get(postId) as unknown as PostRow | undefined;
+        const preImage = this.db
+          .prepare('SELECT * FROM images WHERE id=?')
+          .get(mediaId) as unknown as MediaRow | undefined;
+        if (!prePost || !preImage || !preImage.is_trashed) {
+          throw new MediaTrashError(
+            'MEDIA_STATE_CHANGED',
+            '媒体或图集状态已变化，不能使用旧回收记录。',
+          );
+        }
+        const preMembers = this.members(postId);
+        if (prePost.is_trashed && preMembers.length) {
+          throw new MediaTrashError(
+            'POST_IN_TRASH',
+            '所属图集已整体回收，请先恢复图集。',
+          );
+        }
+        const volumeRoot = this.resolveImageVolumeRoot(preImage.folder_id);
+        try {
+          const { stat } = checkedFile(volumeRoot, preImage.relative_path);
+          if (
+            !preEntry.original_file_identity ||
+            fileIdentity(stat) !== preEntry.original_file_identity
+          )
+            throw new Error('changed');
+        } catch {
+          throw new MediaTrashError(
+            'MEDIA_ORIGINAL_CHANGED',
+            '原件缺失、被替换或路径已变化，暂不能恢复；回收记录已保留。',
+          );
+        }
+
         return this.transaction(() => {
           this.assertWorkAvailable(postId);
           const entry = this.db
@@ -400,15 +510,11 @@ export class MediaTrashService {
               'POST_IN_TRASH',
               '所属图集已整体回收，请先恢复图集。',
             );
-          const volumeRoot = this.resolveImageVolumeRoot(image.folder_id);
-          try {
-            const { stat } = checkedFile(volumeRoot, image.relative_path);
-            if (
-              !entry.original_file_identity ||
-              fileIdentity(stat) !== entry.original_file_identity
-            )
-              throw new Error('changed');
-          } catch {
+          if (
+            image.folder_id !== preImage.folder_id ||
+            image.relative_path !== preImage.relative_path ||
+            entry.original_file_identity !== preEntry.original_file_identity
+          ) {
             throw new MediaTrashError(
               'MEDIA_ORIGINAL_CHANGED',
               '原件缺失、被替换或路径已变化，暂不能恢复；回收记录已保留。',
