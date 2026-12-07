@@ -292,6 +292,7 @@ export interface CollectionSummaryRecord extends CollectionRecord {
   cover_thumbnail_path: string | null;
   preview_image_ids: string | null;
   cover_post_id?: number | null;
+  preview_post_ids?: string | null;
 }
 
 export interface CollectionMembershipRecord extends CollectionSummaryRecord {

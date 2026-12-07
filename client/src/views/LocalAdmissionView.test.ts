@@ -847,4 +847,15 @@ describe('web local admission without CLI or raw identity inputs',()=>{
     expect(wrapper.text()).toContain('已选 2 / 2 个目录');
     expect(wrapper.find('[data-test=single-all-in-gallery-notice]').exists()).toBe(false);
   });
+
+  it('orders mobile sticky stage-actions bottom offset after the base bottom:0 rule', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const sfc = fs.readFileSync(path.resolve(__dirname, 'LocalAdmissionView.vue'), 'utf8');
+    const baseRuleIndex = sfc.indexOf('.stage-actions{position:sticky;bottom:0;');
+    const mobileOffsetIndex = sfc.indexOf('@media(max-width:767.98px){.stage-actions{bottom:var(--mobile-bottom-nav-height,3.55rem)}}');
+
+    expect(baseRuleIndex).toBeGreaterThan(-1);
+    expect(mobileOffsetIndex).toBeGreaterThan(baseRuleIndex);
+  });
 });
