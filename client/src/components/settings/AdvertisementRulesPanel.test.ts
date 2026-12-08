@@ -5,6 +5,7 @@ import AdvertisementRulesPanel from './AdvertisementRulesPanel.vue';
 import * as api from '../../api/local-admission';
 import { RequestError } from '../../api/http';
 import { useAuthStore } from '../../stores/auth';
+import { getAdvertisementRulesMutationStamp } from '../../utils/advertisement-rules-sync';
 import type { LocalAdvertisementRule } from '../../types/local-admission';
 
 vi.mock('../../api/local-admission', () => ({
@@ -92,6 +93,22 @@ describe('AdvertisementRulesPanel', () => {
     expect(wrapper.find('[data-test="ad-rule-row-1"]').exists()).toBe(false);
     expect(wrapper.find('[data-test="ad-rule-row-8"]').exists()).toBe(true);
     expect(wrapper.get('[data-test="ad-rule-toggle-8"]').text()).toContain('重新启用');
+    wrapper.unmount();
+  });
+
+  it('RSI Clue E2/E3: accurately distinguishes Stage 3 auto-exclusion vs local admission review and broadcasts rule mutations', async () => {
+    vi.mocked(api.updateAdvertisementRule).mockResolvedValue({
+      rule: { ...customRule, isEnabled: false, disabledAt: '2026-12-08T00:00:00Z' },
+      rulesVersion: 'sig-stage3-test'
+    });
+    const stampBefore = getAdvertisementRulesMutationStamp();
+    const wrapper = mount(AdvertisementRulesPanel);
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('Stage 3 压缩包入库按已启用规则自动排除匹配广告图');
+    await wrapper.get('[data-test="ad-rule-toggle-8"]').trigger('click');
+    await flushPromises();
+    expect(getAdvertisementRulesMutationStamp()).not.toBe(stampBefore);
     wrapper.unmount();
   });
 

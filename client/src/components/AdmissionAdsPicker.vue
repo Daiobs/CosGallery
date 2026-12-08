@@ -191,6 +191,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import * as api from '../api/local-admission';
 import { vAdmissionDialog } from '../utils/admission-dialog';
+import { notifyAdvertisementRulesMutated } from '../utils/advertisement-rules-sync';
 import { admissionAdSummary, mediaSize, selectAdmissionAds, type AdmissionAdSummaryRow, type AdmissionEntry } from '../utils/admission-ui';
 import type { SuspectedAdvertisementCandidate } from '../types/local-admission';
 
@@ -279,16 +280,20 @@ async function addSuspectedRule(item: SuspectedAdvertisementCandidate) {
   suspectedError.value = '';
   suspectedNotice.value = '';
   try {
+    let rulesVersion: string | undefined;
     if (item.existingDisabledRuleId != null) {
-      await api.updateAdvertisementRule(item.existingDisabledRuleId, { isEnabled: true });
+      const res = await api.updateAdvertisementRule(item.existingDisabledRuleId, { isEnabled: true });
+      rulesVersion = res?.rulesVersion;
     } else {
-      await api.createAdvertisementRule({
+      const res = await api.createAdvertisementRule({
         filename: item.filename,
         matchMode: 'filename_size',
         fileSize: item.fileSize,
         note: '入库核对现场发现（高频重复）'
       });
+      rulesVersion = res?.rulesVersion;
     }
+    notifyAdvertisementRulesMutated(rulesVersion);
     const msg = `已将「${item.filename}」（${item.fileSize} B）加入广告规则并免重扫刷新草稿。`;
     suspectedNotice.value = msg;
     await loadSuspectedAds();

@@ -111,7 +111,7 @@ type Summary = {key:string;sourceRelativePath:string;targetPath:string;displayTi
   ads:{relativePath:string;size:number;automatic?:boolean}[];advertisementRulesVersion?:number;advertisementRulesSignature?:string;suggestedAction?:z.input<typeof actionSchema>;
   scopeReviewRequired?:boolean;
   reviewIssues?:('title_exact'|'title_similar'|'multiple_candidates'|'existing_path'|'target_conflict'|'structure'|'read_error'|'batch_candidate')[];candidatesTruncated?:boolean;
-  peerCandidates?:AdmissionPeerCandidate[];peerCandidatesTruncated?:boolean;peerClusterId?:string;
+  peerCandidates?:AdmissionPeerCandidate[];peerCandidatesTruncated?:boolean;peerClusterId?:string;mediaManifestSignature?:string|null;
   structureWarnings?:string[];structureSummary?:AdmissionStructureSummary;needsBoundaryReview?:boolean;previewSamples?:AdmissionPreviewSamples;reviewFingerprint?:string};
 export interface SuspectedAdvertisementCandidate {
   filename: string;
@@ -146,6 +146,21 @@ function advertisementCandidates(
       ...(e.kind==='image'&&adMatcher.isActiveAdvertisementImage(e.relativePath,e.size)?{automatic:true}:{})
     }));
 }
+function computeMediaManifestSignature(
+  manifest: PreviewItem['manifest'],
+  adMatcher: AdvertisementRuleMatcher = baselineAdvertisementRuleMatcher
+): string | null {
+  const entries = manifest
+    .filter((entry) => (entry.kind === 'image' || entry.kind === 'video') && !adMatcher.isActiveAdvertisementCandidate(entry))
+    .map((entry) => {
+      const normalizedRel = entry.relativePath.replaceAll('\\', '/');
+      const base = path.posix.basename(normalizedRel).normalize('NFKC').toLowerCase();
+      return `${entry.kind}:${base}:${entry.size}`;
+    })
+    .sort();
+  if (entries.length === 0) return null;
+  return createHash('sha256').update(entries.join('\n')).digest('hex');
+}
 function recomputeDraftSummaryWithAdRules(
   summary:Summary,
   manifest:PreviewItem['manifest'],
@@ -154,8 +169,16 @@ function recomputeDraftSummaryWithAdRules(
   const ads=advertisementCandidates(manifest,adMatcher);
   const structure=analyzeAdmissionStructure(manifest,adMatcher);
   summary.ads=ads;
+  if(summary.suggestedAction?.approvedAds?.length){
+    const activeAdPaths=new Set(ads.map(ad=>ad.relativePath));
+    summary.suggestedAction={
+      ...summary.suggestedAction,
+      approvedAds:summary.suggestedAction.approvedAds.filter(relPath=>activeAdPaths.has(relPath))
+    };
+  }
   summary.advertisementRulesVersion=advertisementRulesVersion;
   summary.advertisementRulesSignature=adMatcher.signature;
+  summary.mediaManifestSignature=computeMediaManifestSignature(manifest,adMatcher);
   summary.structureSummary=structure.structureSummary;
   summary.summary={
     ...summary.summary,
@@ -1144,6 +1167,7 @@ export class LocalAdmissionWebService {
           summary:{...item.review.summary,netImages:structure.netImages,adImages:structure.adImages,adOther:structure.adOther,netBytes:structure.netBytes},
           candidates,candidatesTruncated,reviewIssues,conflicts:item.review.conflicts,ads:advertisementCandidates(item.manifest,adMatcher),
           advertisementRulesVersion,advertisementRulesSignature:adMatcher.signature,
+          mediaManifestSignature:computeMediaManifestSignature(item.manifest,adMatcher),
           structureSummary:structure.structureSummary,
           ...(warnings.length?{structureWarnings:warnings,needsBoundaryReview:true}:{})}});
       } catch(e) {items.push({preview:null,summary:{key:randomUUID(),sourceRelativePath:name,targetPath:'',displayTitle:name,group:'D',
@@ -1316,6 +1340,8 @@ export class LocalAdmissionWebService {
         if(summary.advertisementRulesVersion!==advertisementRulesVersion||summary.advertisementRulesSignature!==adMatcher.signature){
           recomputeDraftSummaryWithAdRules(summary,preview.manifest,adMatcher);
           reevaluated=true;
+        }else if(summary.mediaManifestSignature===undefined){
+          summary.mediaManifestSignature=computeMediaManifestSignature(preview.manifest,adMatcher);
         }
         summary.previewSamples=buildAdmissionPreviewSamples(id,summary.key,preview.manifest,adMatcher);
       }
@@ -1566,7 +1592,9 @@ export class LocalAdmissionWebService {
           if(!candidate)continue;
           if(!summary.candidates.some(c=>c.workId===candidate.workId))summary.candidates.push(candidate);
         }
-        summary.suggestedAction={key:item.key,action:identity.kind,displayTitle:old.displayTitle,primary:old.primary,approvedAds:old.approvedAds,
+        const activeAdPaths=new Set(summary.ads.map(ad=>ad.relativePath));
+        const carriedApprovedAds=old.approvedAds.filter(relPath=>activeAdPaths.has(relPath));
+        summary.suggestedAction={key:item.key,action:identity.kind,displayTitle:old.displayTitle,primary:old.primary,approvedAds:carriedApprovedAds,
           acceptSourceIds:old.acceptVersions.map(a=>a.sourceWorkId),reason:old.reason,
           ...(identity.kind==='existing'?{workId:identity.workId}:identity.kind==='same-as'?{sameAsKey:matching.get(identity.itemKey)!.item.key}:{})};
         this.db.prepare('UPDATE local_admission_web_items SET summary_json=? WHERE batch_id=? AND item_key=?').run(JSON.stringify(summary),next.id,item.key);

@@ -304,7 +304,7 @@ describe.sequential('PR-A local admission efficiency & review experience (A1-A4)
     expect(b1a.peerClusterId).toBe(b1b.peerClusterId);
     expect(b1c.peerClusterId).toBeUndefined();
     expect(b1a.peerCandidates).toEqual([
-      { sourceRelativePath: 'NO.021 月影礼服 (RED.Ver)', reasons: [expect.any(String)] }
+      { sourceRelativePath: 'NO.021 月影礼服 (RED.Ver)', reasons: [expect.any(String)], matchKind: 'version' }
     ]);
 
     const batch2 = await service.preview({

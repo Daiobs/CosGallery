@@ -6,6 +6,7 @@ import * as api from '../api/local-admission';
 import * as storageVolumesApi from '../api/storage-volumes';
 import { RequestError } from '../api/http';
 import { saveAdmissionDraft } from '../utils/admission-navigation';
+import { notifyAdvertisementRulesMutated } from '../utils/advertisement-rules-sync';
 import { admissionScopeReviewReason } from '../utils/admission-ui';
 import type { AdmissionBatch,AdmissionCollection,AdmissionCurrentDisposition,AdmissionItem,AdmissionVolumeOption,AdmissionWorkspace } from '../types/local-admission';
 vi.mock('../api/local-admission');
@@ -1024,8 +1025,8 @@ describe('independent multi-creator admission workspace',()=>{
     const rowsA: AdmissionItem[] = [
       { ...item('conflict-1', 'D'), conflicts: ['target exists'], reviewIssues: ['target_conflict'] },
       { ...item('exact-1', 'B'), candidates: [workCand], reviewIssues: ['title_exact'] },
-      { ...item('dup-b', 'C'), sourceRelativePath: '002 Same Set', reviewIssues: ['batch_candidate'], peerClusterId: 'cl-1', peerCandidates: [{ sourceRelativePath: '001 Same Set', reasons: ['同系列'] }], summary: { images: 10, videos: 0, other: 0, bytes: 1000, netImages: 10, adImages: 0, netBytes: 1000 } },
-      { ...item('dup-a', 'C'), sourceRelativePath: '001 Same Set', reviewIssues: ['batch_candidate'], peerClusterId: 'cl-1', peerCandidates: [{ sourceRelativePath: '002 Same Set', reasons: ['同系列'] }], summary: { images: 10, videos: 0, other: 0, bytes: 1000, netImages: 10, adImages: 0, netBytes: 1000 } },
+      { ...item('dup-b', 'C'), sourceRelativePath: '002 Same Set', reviewIssues: ['batch_candidate'], peerClusterId: 'cl-1', mediaManifestSignature: 'sig-same-set', peerCandidates: [{ sourceRelativePath: '001 Same Set', reasons: ['同系列'], matchKind: 'exact' }], summary: { images: 10, videos: 0, other: 0, bytes: 1000, netImages: 10, adImages: 0, netBytes: 1000 } },
+      { ...item('dup-a', 'C'), sourceRelativePath: '001 Same Set', reviewIssues: ['batch_candidate'], peerClusterId: 'cl-1', mediaManifestSignature: 'sig-same-set', peerCandidates: [{ sourceRelativePath: '002 Same Set', reasons: ['同系列'], matchKind: 'exact' }], summary: { images: 10, videos: 0, other: 0, bytes: 1000, netImages: 10, adImages: 0, netBytes: 1000 } },
       { ...item('struct-clean', 'D'), structureWarnings: ['多分支子目录'], needsBoundaryReview: true, reviewIssues: ['structure'] }
     ];
     vi.mocked(api.fetchAdmissionCollection).mockResolvedValue({ ...collection(), batches: [batch('a', 17)], totals: { creators: 1, total: 5, selected: 0, completed: 0, skipped: 0, deferred: 5, failedCreators: 0 } });
@@ -1054,8 +1055,19 @@ describe('independent multi-creator admission workspace',()=>{
     await wrapper.get('[data-test=undo-batch-op]').trigger('click');
     expect(wrapper.find('[data-item-key="conflict-1"]').exists()).toBe(true);
 
-    // Resolve clean identical-count duplicate cluster -> dup-a kept new, dup-b skipped
+    // Resolve clean identical-manifest duplicate cluster -> opens preview confirmation modal first!
     await wrapper.get('[data-test=batch-resolve-duplicates]').trigger('click');
+    const dupDialog = wrapper.get('[data-test=duplicate-batch-confirm-dialog]');
+    expect(dupDialog.text()).toContain('保留：001 Same Set');
+    expect(dupDialog.text()).toContain('跳过：002 Same Set');
+    // Cancelling leaves draft untouched
+    expect(wrapper.get('[data-test=review-status-selected]').text()).toContain('0');
+    await dupDialog.get('[data-test=duplicate-batch-cancel]').trigger('click');
+    expect(wrapper.find('[data-test=duplicate-batch-confirm-dialog]').exists()).toBe(false);
+    expect(wrapper.get('[data-test=review-status-selected]').text()).toContain('0');
+    // Re-open and confirm -> dup-a kept new, dup-b skipped
+    await wrapper.get('[data-test=batch-resolve-duplicates]').trigger('click');
+    await wrapper.get('[data-test=duplicate-batch-confirm]').trigger('click');
     expect(wrapper.get('[data-test=review-status-selected]').text()).toContain('1');
     expect(wrapper.get('[data-test=review-status-skip]').text()).toContain('1');
 
@@ -1403,5 +1415,64 @@ describe('independent multi-creator admission workspace',()=>{
       .filter((el) => (el.element as HTMLInputElement).checked)
       .map((el) => (el.element as HTMLInputElement).value);
     expect(checkedValues).toEqual(['001 旧套A', '004 新发布']);
+  });
+
+  it('RSI Clue E3: refreshes unlocked kept-alive draft on activation after global ad-rule mutation while preserving manual choices', async () => {
+    const baseItem: AdmissionItem = {
+      ...item('a-first', 'A'),
+      reviewFingerprint: 'fp-1',
+      summary: { images: 10, videos: 0, other: 0, bytes: 10_000, netImages: 10, adImages: 0, netBytes: 10_000 },
+      ads: []
+    };
+    vi.mocked(api.fetchAdmissionCollection).mockResolvedValue({ ...collection(), batches: [batch('a', 17)] });
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({ items: [baseItem], total: 1, page: 1, pageSize: 100 });
+
+    const { wrapper, router } = await renderKept('?collection=collection-one');
+    await showAllReview(wrapper);
+    await (await editItem(wrapper, 'a-first')).get('select').setValue('defer');
+    const readsBefore = vi.mocked(api.fetchAdmissionCollection).mock.calls.length;
+
+    // Navigate away, mutate global ad rules (as Settings panel does), and return
+    await router.push('/creator-admission/costuan');
+    await flushPromises();
+    notifyAdvertisementRulesMutated('sig-settings-updated');
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({
+      items: [
+        {
+          ...baseItem,
+          summary: { images: 10, videos: 0, other: 0, bytes: 10_000, netImages: 9, adImages: 1, netBytes: 9_000 },
+          ads: [{ relativePath: 'new_promo.jpg', size: 1000, automatic: true }]
+        }
+      ],
+      total: 1,
+      page: 1,
+      pageSize: 100
+    });
+
+    await router.push('/creator-admission/local?collection=collection-one');
+    await flushPromises();
+
+    // Draft automatically refreshed on activation, preserving manual deferral and loading the new ad
+    expect(api.fetchAdmissionCollection).toHaveBeenCalledTimes(readsBefore + 1);
+    expect((await editItem(wrapper, 'a-first')).get('select').element.value).toBe('defer');
+    expect(wrapper.text()).toContain('已扣除 1 张广告图');
+    // Selecting 'new' exposes the newly recognized ad candidate filename immediately
+    await (await editItem(wrapper, 'a-first')).get('select').setValue('new');
+    expect(wrapper.text()).toContain('new_promo.jpg');
+    expect(api.executeAdmissionCollection).not.toHaveBeenCalled();
+
+    // Red-Team P1-2: cross-tab storage event refreshes an ALREADY-OPEN draft tab even without deactivation
+    const readsAfterActivation = vi.mocked(api.fetchAdmissionCollection).mock.calls.length;
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({
+      items: [{ ...baseItem, ads: [] }],
+      total: 1,
+      page: 1,
+      pageSize: 100
+    });
+    localStorage.setItem('cosgallery:admission:ad-rules-mutation', `${Date.now()}:99:sig-other-tab`);
+    window.dispatchEvent(new StorageEvent('storage', { key: 'cosgallery:admission:ad-rules-mutation' }));
+    await flushPromises();
+    expect(api.fetchAdmissionCollection).toHaveBeenCalledTimes(readsAfterActivation + 1);
+    expect(wrapper.text()).not.toContain('new_promo.jpg');
   });
 });

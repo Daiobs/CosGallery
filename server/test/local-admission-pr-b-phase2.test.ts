@@ -814,4 +814,177 @@ describe.sequential('PR-B local admission phase 2 (B1 dynamic ad rules, B2 waiti
       memDb.close();
     }
   });
+
+  it('RSI Clue E: rejects non-empty sha256 on POST /ad-rules fail-closed with 400 ADVERTISEMENT_RULE_SHA256_UNSUPPORTED', async () => {
+    const beforeCount = (
+      manager.connection.prepare('SELECT COUNT(*) AS c FROM local_advertisement_rules').get() as { c: number }
+    ).c;
+
+    for (const badSha of ['a'.repeat(64), 'not-a-hash', '  deadbeef  ']) {
+      const res = await fetch(`${baseUrl}/api/admin/local-admission/ad-rules`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-foldergram-intent': '1',
+          cookie: adminCookie
+        },
+        body: JSON.stringify({
+          filename: 'sha_rejected_banner.jpg',
+          matchMode: 'filename_size',
+          fileSize: 4096,
+          sha256: badSha
+        })
+      });
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { code?: string; message?: string; error?: string };
+      expect(body.code).toBe('ADVERTISEMENT_RULE_SHA256_UNSUPPORTED');
+      expect(body.message ?? body.error).toContain('SHA-256');
+    }
+
+    const afterRejectCount = (
+      manager.connection.prepare('SELECT COUNT(*) AS c FROM local_advertisement_rules').get() as { c: number }
+    ).c;
+    expect(afterRejectCount).toBe(beforeCount);
+
+    // Null or blank sha256 remains accepted and stores null
+    const okRes = await fetch(`${baseUrl}/api/admin/local-admission/ad-rules`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-foldergram-intent': '1',
+        cookie: adminCookie
+      },
+      body: JSON.stringify({
+        filename: 'sha_null_ok_banner.jpg',
+        matchMode: 'filename_size',
+        fileSize: 4096,
+        sha256: null
+      })
+    });
+    expect(okRes.status).toBe(201);
+    const okBody = (await okRes.json()) as { rule: { id: number; sha256: string | null } };
+    expect(okBody.rule.sha256).toBeNull();
+    // Clean up custom rule so later tests stay isolated
+    manager.connection.prepare('DELETE FROM local_advertisement_rules WHERE id = ?').run(okBody.rule.id);
+  });
+
+  it('RSI Clue B + E1: emits mediaManifestSignature + peer matchKind, recomputes signature on ad-rule change, and strips disabled ads from repreview suggestedAction', async () => {
+    const parentName = 'rsi-clue-b-e1-parent';
+    const parentDir = path.join(waiting, parentName);
+    const dirA = path.join(parentDir, '001 Mirror Set');
+    const dirB = path.join(parentDir, '002 Mirror Set');
+    const dirDiff = path.join(parentDir, '003 Mirror Set HD');
+    const dirSplit = path.join(parentDir, '004 Mirror Set Part A');
+
+    // dirA & dirB share exact non-ad image (01.jpg), while dirB also has an extra custom ad image!
+    await makeJpeg(path.join(dirA, '01.jpg'), { width: 64, height: 64, color: '#112233' });
+    await fs.mkdir(dirB, { recursive: true });
+    await fs.copyFile(path.join(dirA, '01.jpg'), path.join(dirB, '01.jpg'));
+    const adSize = await makeJpeg(path.join(dirB, 'rsi_temp_promo.jpg'), { width: 32, height: 32, color: '#ff0000' });
+
+    // dirDiff has same filename 01.jpg but different resolution/size -> different mediaManifestSignature!
+    await makeJpeg(path.join(dirDiff, '01.jpg'), { width: 128, height: 128, color: '#224466' });
+    await fs.mkdir(dirSplit, { recursive: true });
+    await fs.copyFile(path.join(dirA, '01.jpg'), path.join(dirSplit, '01.jpg'));
+
+    // Before adding ad rule for rsi_temp_promo.jpg: dirA and dirB have DIFFERENT manifest signatures
+    const draft = await service.preview({
+      creatorId,
+      parent: parentName,
+      directories: ['001 Mirror Set', '002 Mirror Set', '003 Mirror Set HD', '004 Mirror Set Part A'],
+      acceptExistingVersion: true
+    });
+    const beforeItems = service.items(draft.id, 1, 20).items;
+    const itemA0 = beforeItems.find((i) => i.sourceRelativePath === '001 Mirror Set')!;
+    const itemB0 = beforeItems.find((i) => i.sourceRelativePath === '002 Mirror Set')!;
+    const itemDiff0 = beforeItems.find((i) => i.sourceRelativePath === '003 Mirror Set HD')!;
+    const itemSplit0 = beforeItems.find((i) => i.sourceRelativePath === '004 Mirror Set Part A')!;
+
+    expect(itemA0.mediaManifestSignature).toMatch(/^[a-f0-9]{64}$/);
+    expect(itemB0.mediaManifestSignature).not.toBe(itemA0.mediaManifestSignature);
+    expect(itemDiff0.mediaManifestSignature).not.toBe(itemA0.mediaManifestSignature);
+    // Peer matchKind is explicitly populated ('candidate' between 001 and 002 with same core title, 'weak' for Part A)
+    const peerAB = itemA0.peerCandidates?.find((p) => p.sourceRelativePath === '002 Mirror Set');
+    expect(peerAB?.matchKind).toBe('candidate');
+    const peerASplit = itemA0.peerCandidates?.find((p) => p.sourceRelativePath === '004 Mirror Set Part A');
+    expect(peerASplit?.matchKind).toBe('weak');
+    expect(itemSplit0.peerCandidates?.some((p) => p.sourceRelativePath === '001 Mirror Set')).toBe(true);
+
+    // Add ad rule for rsi_temp_promo.jpg -> live items() recomputation updates dirB's mediaManifestSignature to MATCH dirA!
+    const { LocalAdvertisementRulesService } = await import('../src/services/local-advertisement-rules-service.js');
+    const adRulesSvc = new LocalAdvertisementRulesService(manager.connection);
+    const createdRule = adRulesSvc.create({
+      filename: 'rsi_temp_promo.jpg',
+      matchMode: 'filename_size',
+      fileSize: adSize,
+      note: 'RSI temp rule'
+    });
+    try {
+      const afterAddItems = service.items(draft.id, 1, 20).items;
+      const itemA1 = afterAddItems.find((i) => i.sourceRelativePath === '001 Mirror Set')!;
+      const itemB1 = afterAddItems.find((i) => i.sourceRelativePath === '002 Mirror Set')!;
+      expect(itemB1.ads.map((a) => a.relativePath)).toContain('rsi_temp_promo.jpg');
+      expect(itemB1.mediaManifestSignature).toBe(itemA1.mediaManifestSignature);
+
+      // Nit 1: sha256 on risky numeric filename must return ADVERTISEMENT_RULE_SHA256_UNSUPPORTED before numeric-risk prompt
+      expect(() =>
+        adRulesSvc.create({
+          filename: '001.jpg',
+          matchMode: 'filename_only',
+          sha256: 'deadbeef'
+        })
+      ).toThrow(/SHA-256/i);
+
+      // E1 (Red-Team P1-1): build a REAL confirmed AdmissionPlan with action='new' + approvedAds=['rsi_temp_promo.jpg']
+      // where dirA changes on disk before execute() so batch enters needs_review with dirB unstarted!
+      await fs.writeFile(path.join(dirA, '01.jpg'), 'mutated-before-execute');
+      const executed = await service.execute(draft.id, {
+        requestKey: `req-rsi-e1-${Date.now()}`,
+        confirmed: true,
+        acceptExistingVersion: true,
+        adsConfirmed: true,
+        advertisementDisposition: 'recycle_bin',
+        actions: beforeItems.map((it) => {
+          if (it.key === itemA1.key) return { key: it.key, action: 'new', approvedAds: [] };
+          if (it.key === itemB1.key) return { key: it.key, action: 'new', approvedAds: ['rsi_temp_promo.jpg'] };
+          return { key: it.key, action: 'defer', approvedAds: [] };
+        })
+      });
+      await service.waitForIdle();
+      expect(executed.id).toBe(draft.id);
+      expect(service.get(draft.id).state).toBe('needs_review');
+
+      // Case A: repreview while rule is STILL enabled -> suggestedAction carries approvedAds=['rsi_temp_promo.jpg'],
+      // then soft-disable rule -> live items() recomputation MUST prune suggestedAction.approvedAds to []!
+      const repreviewWhileEnabled = await service.repreview(draft.id, [itemB1.key]);
+      const itemsWhileEnabled = service.items(repreviewWhileEnabled.id, 1, 20).items;
+      expect(itemsWhileEnabled).toHaveLength(1);
+      expect(itemsWhileEnabled[0]!.suggestedAction).toMatchObject({
+        action: 'new',
+        approvedAds: ['rsi_temp_promo.jpg']
+      });
+
+      // Soft-disable the rule AFTER repreview -> live items() must prune suggestedAction.approvedAds (no 409 deadlock!)
+      adRulesSvc.update(createdRule.rule.id, { isEnabled: false });
+      const itemsAfterDisable = service.items(repreviewWhileEnabled.id, 1, 20).items;
+      expect(itemsAfterDisable[0]!.ads.map((a) => a.relativePath)).not.toContain('rsi_temp_promo.jpg');
+      expect(itemsAfterDisable[0]!.suggestedAction).toMatchObject({
+        action: 'new',
+        approvedAds: []
+      });
+
+      // Case B: repreview AFTER rule is already soft-disabled -> repreview() itself prunes suggestedAction.approvedAds!
+      const repreviewAfterDisable = await service.repreview(draft.id, [itemB1.key]);
+      const repreviewItems = service.items(repreviewAfterDisable.id, 1, 20).items;
+      expect(repreviewItems).toHaveLength(1);
+      expect(repreviewItems[0]!.ads.map((a) => a.relativePath)).not.toContain('rsi_temp_promo.jpg');
+      expect(repreviewItems[0]!.suggestedAction).toMatchObject({
+        action: 'new',
+        approvedAds: []
+      });
+    } finally {
+      manager.connection.prepare('DELETE FROM local_advertisement_rules WHERE id = ?').run(createdRule.rule.id);
+      await fs.rm(parentDir, { recursive: true, force: true });
+    }
+  });
 });
