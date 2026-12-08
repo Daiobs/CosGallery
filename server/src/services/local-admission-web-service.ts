@@ -33,7 +33,7 @@ import {
 } from './local-admission-preview-image-service.js';
 import { analyzeAdmissionStructure, type AdmissionStructureSummary } from '../utils/admission-structure.js';
 import { imageDerivativeVersion } from '../utils/derivative-version.js';
-import { parseWorkTitle } from '../utils/work-title.js';
+import { parseWorkTitle, createWorkTitleParser } from '../utils/work-title.js';
 import { chunkArray, SQLITE_IN_CHUNK_SIZE } from '../db/sql-chunk-utils.js';
 import { recycleEmptyAdmissionParent, type AdmissionParentCleanupResult } from './local-admission-parent-cleanup.js';
 import { laterAdmissionCompletions, admissionItemIdentity, assertNoLaterAdmissionCompletion, type CurrentAdmissionDisposition } from './local-admission-later-completion.js';
@@ -55,6 +55,7 @@ import { volumeRegistryService, type VolumeRegistrySnapshot } from './volume-reg
 import { assertVolumeWritable } from './volume-resolver.js';
 import {
   evaluateStagingCapability,
+  evaluateStagingCapabilityAsync,
   SECONDARY_VOLUME_WEB_INGEST_DISABLED_HINT
 } from './volume-management-service.js';
 import { buildSimulatedTopologyV2 } from './volume-rebind-core.js';
@@ -348,6 +349,53 @@ export class LocalAdmissionWebService {
     };
   }
 
+  private async volumeSummariesAsync(existingSnapshot?: VolumeRegistrySnapshot) {
+    if (!tableExists(this.db, 'storage_volumes')) {
+      return this.volumeSummaries(existingSnapshot);
+    }
+    const snapshot = existingSnapshot ?? volumeRegistryService.probeSnapshot(this.db, {
+      fullIdentityPreflight: false,
+      requireVerifiedIdentity: true,
+      readOnlyProbe: true,
+      includeBackupProbe: false,
+      includeIndexedCounts: false
+    });
+    if (!snapshot.hydrated) {
+      return { defaultIngestVolumeId: PRIMARY_VOLUME_ID, snapshot, volumes: [] };
+    }
+    const defaultVol = snapshot.volumes.find((entry) => entry.volume.is_default_ingest_target === 1);
+    const volumes = await Promise.all(
+      snapshot.volumes.map(async (entry) => {
+        const isPrimary = entry.volume.is_primary === 1;
+        const staging = await evaluateStagingCapabilityAsync(this.db, entry);
+        return {
+          id: entry.volume.id,
+          displayName: entry.volume.display_name,
+          isPrimary,
+          isEnabled: entry.volume.is_enabled === 1,
+          isWritable: entry.volume.is_writable === 1,
+          isDefaultIngestTarget: entry.volume.is_default_ingest_target === 1,
+          accessMode: entry.volume.access_mode,
+          state: entry.state,
+          online: entry.online,
+          writable: entry.writable,
+          localAdmissionReady: staging.localAdmissionReady,
+          stage3ArchiveReady: staging.stage3ArchiveReady,
+          stagingConfigured: staging.stagingConfigured,
+          canDirectWebIngest: staging.canDirectWebIngest,
+          webIngestDisabledReason: staging.webIngestDisabledReason,
+          stage3DisabledReason: staging.stage3DisabledReason,
+          sanitizedReason: entry.sanitizedReason ? sanitizeHostPathsInMessage(entry.sanitizedReason) : null
+        };
+      })
+    );
+    return {
+      defaultIngestVolumeId: defaultVol?.volume.id ?? PRIMARY_VOLUME_ID,
+      snapshot,
+      volumes
+    };
+  }
+
   private creatorOwningVolumeId(creatorId: number): number | null {
     if (!tableHasColumn(this.db, 'archive_catalog_local_creator_folders', 'volume_id')) {
       return null;
@@ -423,24 +471,51 @@ export class LocalAdmissionWebService {
         waitingRoot: this.storedPrimaryWaitingRoot()
       };
     }
-    const snapshot = options.snapshot ?? volumeRegistryService.probeSnapshot(this.db, {
-      fullIdentityPreflight: false,
-      requireVerifiedIdentity: true,
-      readOnlyProbe: true,
-      includeBackupProbe: false,
-      includeIndexedCounts: false
-    });
-    if (!snapshot.hydrated) {
-      return {
-        volumeId: PRIMARY_VOLUME_ID,
-        volumeUuid: undefined,
-        galleryRoot: this.galleryRoot,
-        waitingRoot: this.storedPrimaryWaitingRoot()
-      };
+    let chosenId: number;
+    let info: ReturnType<typeof volumeRegistryService.probeVolumeById>;
+    if (options.snapshot) {
+      if (!options.snapshot.hydrated) {
+        return {
+          volumeId: PRIMARY_VOLUME_ID,
+          volumeUuid: undefined,
+          galleryRoot: this.galleryRoot,
+          waitingRoot: this.storedPrimaryWaitingRoot()
+        };
+      }
+      const defaultVol = options.snapshot.volumes.find((entry) => entry.volume.is_default_ingest_target === 1);
+      chosenId = ownedVolumeId ?? options.targetVolumeId ?? defaultVol?.volume.id ?? PRIMARY_VOLUME_ID;
+      info = options.snapshot.volumes.find((entry) => entry.volume.id === chosenId);
+      if (info && info.identityState === 'unverified') {
+        info = volumeRegistryService.probeVolumeById(this.db, chosenId, {
+          fullIdentityPreflight: false,
+          requireVerifiedIdentity: true,
+          readOnlyProbe: true,
+          includeBackupProbe: false,
+          includeIndexedCounts: false
+        });
+      }
+    } else {
+      const volumeRows = this.db
+        .prepare('SELECT id, is_default_ingest_target FROM storage_volumes')
+        .all() as Array<{ id: number; is_default_ingest_target: number }>;
+      if (volumeRows.length === 0) {
+        return {
+          volumeId: PRIMARY_VOLUME_ID,
+          volumeUuid: undefined,
+          galleryRoot: this.galleryRoot,
+          waitingRoot: this.storedPrimaryWaitingRoot()
+        };
+      }
+      const defaultRow = volumeRows.find((entry) => Number(entry.is_default_ingest_target) === 1);
+      chosenId = ownedVolumeId ?? options.targetVolumeId ?? (defaultRow ? Number(defaultRow.id) : PRIMARY_VOLUME_ID);
+      info = volumeRegistryService.probeVolumeById(this.db, chosenId, {
+        fullIdentityPreflight: false,
+        requireVerifiedIdentity: true,
+        readOnlyProbe: true,
+        includeBackupProbe: false,
+        includeIndexedCounts: false
+      });
     }
-    const defaultVol = snapshot.volumes.find((entry) => entry.volume.is_default_ingest_target === 1);
-    const chosenId = ownedVolumeId ?? options.targetVolumeId ?? defaultVol?.volume.id ?? PRIMARY_VOLUME_ID;
-    const info = snapshot.volumes.find((entry) => entry.volume.id === chosenId);
     if (!info) {
       throw new AdmissionWebError(`目标存储卷 #${chosenId} 不存在`, 404);
     }
@@ -583,13 +658,21 @@ export class LocalAdmissionWebService {
     for(const other of [targetGalleryRoot,this.galleryRoot,settings.inboxRoot,settings.processingRoot]){
       if(isSameOrNestedPath(root,other)||isSameOrNestedPath(other,root))throw new AdmissionWebError('已解压等待区必须与正式图库、压缩包等待区和处理中目录独立');
     }
-    // R28-05B: inspectDerivativeChildren: false prevents synchronous readdirSync over thumbnails/previews on every browse/workspace call.
+    if (
+      appConfig.backupRoot &&
+      (isSameOrNestedPath(root, appConfig.backupRoot) || isSameOrNestedPath(appConfig.backupRoot, root))
+    ) {
+      throw new AdmissionWebError('已解压等待区不能与备份目录重叠', 409);
+    }
+    // R28-05B + Clue D: inspectDerivativeChildren: false and backupRoot: null avoid synchronous
+    // derivative readdirSync and waking a sleeping BACKUP_ROOT USB drive on waiting-room browse/preview.
     const topology = validateStorageTopology(
       buildAppStorageTopologySnapshot({
         galleryRoot: targetGalleryRoot,
         inboxRoot: settings.inboxRoot,
         processingRoot: settings.processingRoot,
-        waitingRoot: root
+        waitingRoot: root,
+        backupRoot: null
       }),
       { inspectDerivativeChildren: false }
     );
@@ -711,9 +794,18 @@ export class LocalAdmissionWebService {
            JOIN archive_catalog_works w ON w.id = lw.work_id
            WHERE w.creator_id IN (${placeholders})`
         ).all(...chunk,...chunk) as Array<{creator_id:number;title:string}>;
+        const parserByCreator=new Map<number,ReturnType<typeof createWorkTitleParser>>();
+        const getParser=(cid:number)=>{
+          let parser=parserByCreator.get(cid);
+          if(!parser){
+            parser=createWorkTitleParser(creatorNamesByCreator.get(cid)??[]);
+            parserByCreator.set(cid,parser);
+          }
+          return parser;
+        };
         for(const row of workRows){
           const cid=Number(row.creator_id);
-          const parsed=parseWorkTitle(String(row.title),creatorNamesByCreator.get(cid)??[]);
+          const parsed=getParser(cid)(String(row.title));
           if(!parsed.exactKey)continue;
           let set=exactTitleKeysByCreator.get(cid);
           if(!set){set=new Set<string>();exactTitleKeysByCreator.set(cid,set);}
@@ -726,7 +818,7 @@ export class LocalAdmissionWebService {
   async directories(creatorId:number,parent?:string,targetVolumeId?:number) {
     const baseCreator=this.creator(creatorId);
     const owningVolumeId=this.creatorOwningVolumeId(creatorId);
-    const volInfo=this.volumeSummaries();
+    const volInfo=await this.volumeSummariesAsync();
     const volSummaryById=new Map(volInfo.volumes.map(v=>[v.id,v]));
     const owningVol=owningVolumeId!==null?volSummaryById.get(owningVolumeId):undefined;
     const creator={
@@ -858,7 +950,7 @@ export class LocalAdmissionWebService {
     };
   }
   async workspace(targetVolumeId?:number) {
-    const volInfo=this.volumeSummaries();
+    const volInfo=await this.volumeSummariesAsync();
     const primaryVol=volInfo.snapshot?.volumes.find((v)=>v.volume.is_primary===1);
     const effectivePrimaryWaitingRoot=primaryVol?.volume.waiting_root_path??this.storedPrimaryWaitingRoot();
     const effectivePrimaryGalleryRoot=
@@ -1003,12 +1095,13 @@ export class LocalAdmissionWebService {
         const existingKeys=preAwareness.existingDirKeysByCreator.get(m.creatorId);
         const exactTitleKeys=preAwareness.exactTitleKeysByCreator.get(m.creatorId);
         const creatorNames=preAwareness.creatorNamesByCreator.get(m.creatorId)??[m.creatorName];
+        const parseCreatorTitle=exactTitleKeys&&exactTitleKeys.size>0?createWorkTitleParser(creatorNames):null;
         let existingDirCount=0,titleMatchCount=0,likelyNewCount=0;
         for(const dirName of subdirs){
           if(existingKeys?.has(dirLookupKey(dirName))){
             existingDirCount++;
-          }else if(exactTitleKeys&&exactTitleKeys.size>0){
-            const exactKey=parseWorkTitle(dirName,creatorNames).exactKey;
+          }else if(parseCreatorTitle&&exactTitleKeys){
+            const exactKey=parseCreatorTitle(dirName).exactKey;
             if(exactKey&&exactTitleKeys.has(exactKey))titleMatchCount++;
             else likelyNewCount++;
           }else{
@@ -1192,8 +1285,9 @@ export class LocalAdmissionWebService {
     // Keys are fresh on every draft. The review facts, including Works selected
     // through search rather than suggestions, decide whether an unsent choice
     // can safely carry forward. Invalid inventories never inherit a choice.
+    const contextHash=hash(context);
     for(const item of items)if(item.preview)item.summary.reviewFingerprint=hash({
-      creatorId:scope.creatorId,parent:scope.parent,sourceEvidenceId:scope.sourceEvidenceId??null,inputRoot,context,
+      creatorId:scope.creatorId,parent:scope.parent,sourceEvidenceId:scope.sourceEvidenceId??null,inputRoot,contextHash,
       manifest:item.preview.manifest,sourceRelativePath:item.summary.sourceRelativePath,targetPath:item.summary.targetPath,
       displayTitle:item.summary.displayTitle,group:item.summary.group,conflicts:item.summary.conflicts,
       candidates:item.summary.candidates.map(c=>({workId:c.workId,matchEvidence:c.matchEvidence})),
@@ -1320,16 +1414,37 @@ export class LocalAdmissionWebService {
     const scopeReview=isDraft?this.scopeReviewPaths(id):new Set<string>();
     let blocked:string|null=null;
     try{this.assertIdle();this.creator(batch.creatorId);this.assertCreatorIdle(batch.creatorId);}catch(error){blocked=message(error);}
+    // Pre-parse saved & confirmed plan item keys ONCE per batch (O(items) instead of O(items^2) correlated json_each).
+    const extractPlanKeys=(rawJson:unknown):Set<string>=>{
+      const keys=new Set<string>();
+      if(typeof rawJson!=='string'||!rawJson)return keys;
+      try{
+        const parsed=JSON.parse(rawJson) as {creatorId?:unknown;items?:unknown};
+        if(Number(parsed?.creatorId)!==batch.creatorId||!Array.isArray(parsed.items))return keys;
+        for(const entry of parsed.items){
+          if(entry&&typeof entry==='object'&&typeof (entry as {key?:unknown}).key==='string'){
+            keys.add(String((entry as {key:string}).key));
+          }
+        }
+      }catch{/* Malformed JSON yields empty key set. */}
+      return keys;
+    };
+    const savedPlanRow=isDraft?undefined:(this.db.prepare('SELECT payload_json FROM archive_local_admission_plans WHERE plan_id=?').get(id) as {payload_json:string|null}|undefined);
+    const confirmedBatchRow=isDraft?undefined:(this.db.prepare('SELECT confirmed_json FROM local_admission_web_batches WHERE id=?').get(id) as {confirmed_json:string|null}|undefined);
+    const savedPlanKeys=extractPlanKeys(savedPlanRow?.payload_json);
+    const confirmedPlanKeys=extractPlanKeys(confirmedBatchRow?.confirmed_json);
     const rows=this.db.prepare(`SELECT x.item_key,x.summary_json,x.action,i.state,i.last_error,i.work_id,i.local_work_id,l.id existing_local_id,l.post_id,
       EXISTS(SELECT 1 FROM archive_catalog_local_fulfillments f WHERE f.local_work_id=l.id AND f.state='active') fulfilled,
-      EXISTS(SELECT 1 FROM archive_local_admission_plans p,json_each(p.payload_json,'$.items') item
-        WHERE p.plan_id=x.batch_id AND json_extract(p.payload_json,'$.creatorId')=? AND json_extract(item.value,'$.key')=x.item_key) saved_plan_item,
-      EXISTS(SELECT 1 FROM local_admission_web_batches b,json_each(b.confirmed_json,'$.items') item
-        WHERE b.id=x.batch_id AND json_extract(b.confirmed_json,'$.creatorId')=? AND json_extract(item.value,'$.key')=x.item_key) confirmed_plan_item,
       CASE WHEN ?='draft' THEN x.preview_json ELSE NULL END draft_preview_json
       FROM local_admission_web_items x LEFT JOIN archive_local_admission_items i ON i.plan_id=x.batch_id AND i.item_key=x.item_key
-      LEFT JOIN archive_catalog_local_works l ON l.id=i.local_work_id AND l.work_id=i.work_id WHERE x.batch_id=? ORDER BY x.position LIMIT ? OFFSET ?`).all(batch.creatorId,batch.creatorId,batch.state,id,pageSize,(page-1)*pageSize);
+      LEFT JOIN archive_catalog_local_works l ON l.id=i.local_work_id AND l.work_id=i.work_id WHERE x.batch_id=? ORDER BY x.position LIMIT ? OFFSET ?`).all(batch.state,id,pageSize,(page-1)*pageSize);
     return {page,pageSize,total:batch.totals.total,items:rows.map(r=>{
+      const itemKey=String(r.item_key);
+      const rowWithPlanFlags={
+        ...r,
+        saved_plan_item:savedPlanKeys.has(itemKey)?1:0,
+        confirmed_plan_item:confirmedPlanKeys.has(itemKey)?1:0
+      };
       const summary=JSON.parse(String(r.summary_json)) as Summary;
       if(scopeReview.has(summary.sourceRelativePath))summary.scopeReviewRequired=true;else delete summary.scopeReviewRequired;
       // Unsubmitted drafts dynamically re-evaluate active ad rules & attach lazy waiting-area preview samples
@@ -1349,10 +1464,10 @@ export class LocalAdmissionWebService {
         summary.summary=withDerivedAdSummary(summary.summary,summary.ads,false);
       }
       const state=r.state??(batch.state==='draft'?'preview':['skip','defer'].includes(String(r.action))?r.action:'not_started');
-      const currentDisposition=later.get(admissionItemIdentity(id,String(r.item_key)));
+      const currentDisposition=later.get(admissionItemIdentity(id,itemKey));
       const issue=decodeAdmissionIssue(r.last_error);
       const detail=admissionErrorDetail(r.last_error==null?null:String(r.last_error));
-      return {...summary,action:String(r.action),state,executionState:r.state??null,...this.itemNextAction(batch,r,blocked),
+      return {...summary,action:String(r.action),state,executionState:r.state??null,...this.itemNextAction(batch,rowWithPlanFlags,blocked),
         ...(issue?{executionIssue:issue}:{}),errorMessage:issue?.message??admissionErrorMessage(ownershipErrorText(detail)),
         ...(currentDisposition?{currentDisposition}:{}),
         ...(currentDisposition?.status==='completed_later'?{nextAction:'none' as const,nextActionReason:'历史批次未完成；本项已在后续批次完成，请查看后续结果。'}:{}),
@@ -1623,7 +1738,7 @@ export class LocalAdmissionWebService {
       FROM local_admission_web_collection_batches c JOIN local_admission_web_batches b ON b.id=c.batch_id
       WHERE c.collection_id=? AND json_extract(b.context_json,'$.previousCollectionId') IS NOT NULL LIMIT 1`).get(id);
     const next=this.db.prepare(`SELECT DISTINCT c.collection_id FROM local_admission_web_collection_batches c
-      JOIN local_admission_web_batches b ON b.id=c.batch_id WHERE json_extract(b.context_json,'$.previousCollectionId')=? ORDER BY c.collection_id`).all(id);
+      JOIN local_admission_web_batches b ON b.id=c.batch_id WHERE json_valid(b.context_json) AND json_extract(b.context_json,'$.previousCollectionId')=? ORDER BY c.collection_id`).all(id);
     const refresh=this.db.prepare(`SELECT json_extract(b.context_json,'$.directoryRefresh') report
       FROM local_admission_web_collection_batches c JOIN local_admission_web_batches b ON b.id=c.batch_id
       WHERE c.collection_id=? AND json_extract(b.context_json,'$.directoryRefresh') IS NOT NULL LIMIT 1`).get(id);
@@ -1757,7 +1872,8 @@ export class LocalAdmissionWebService {
         FROM local_admission_web_batches b JOIN local_admission_web_items i ON i.batch_id=b.id
         WHERE b.confirmed_json IS NOT NULL AND i.action<>'defer' AND lower(b.input_root)=lower(?)`).all(inputRoot))reserved.add(normalize(String(row.relative)));
       for(const row of this.db.prepare(`SELECT json_extract(j.value,'$.sourceRelativePath') relative FROM archive_local_admission_plans p,json_each(p.payload_json,'$.items') j
-        WHERE NOT EXISTS(SELECT 1 FROM local_admission_web_batches b WHERE b.id=p.plan_id)
+        WHERE json_valid(p.payload_json)
+          AND NOT EXISTS(SELECT 1 FROM local_admission_web_batches b WHERE b.id=p.plan_id)
           AND lower(json_extract(p.payload_json,'$.inputRoot'))=lower(?)`).all(inputRoot))reserved.add(normalize(String(row.relative)));
       const discovered=entries.filter(entry=>entry.directory&&!selected.has(normalize(entry.name))&&!known.has(normalize(entry.name)));
       const added=discovered.filter(entry=>!reserved.has(normalize(entry.name)));
@@ -1832,7 +1948,8 @@ export class LocalAdmissionWebService {
       // CLI plans may exist without any web batch. Only project exact paths from the saved plan.
       for(const other of this.db.prepare(`SELECT json_extract(p.payload_json,'$.inputRoot') input_root,json_extract(j.value,'$.sourceRelativePath') relative
         FROM archive_local_admission_plans p,json_each(p.payload_json,'$.items') j
-        WHERE NOT EXISTS(SELECT 1 FROM local_admission_web_batches b WHERE b.id=p.plan_id)
+        WHERE json_valid(p.payload_json)
+          AND NOT EXISTS(SELECT 1 FROM local_admission_web_batches b WHERE b.id=p.plan_id)
           AND lower(json_extract(p.payload_json,'$.inputRoot'))=lower(?)`).all(root))reserved.add(key(String(other.input_root),String(other.relative)));
     }
     return rows.map(row=>({batchId:String(row.batch_id),creatorId:Number(row.creator_id),inputRoot:String(row.input_root),sourceEvidenceId:row.source_evidence_id==null?undefined:Number(row.source_evidence_id),
@@ -1854,7 +1971,7 @@ export class LocalAdmissionWebService {
       JOIN local_admission_web_collection_batches cb ON cb.collection_id=c.id JOIN local_admission_web_batches b ON b.id=cb.batch_id
       WHERE c.state='draft' AND c.confirmed_json IS NULL AND c.owner_pid IS NULL
         AND json_extract(b.context_json,'$.remainingFromCollectionId')=? AND json_extract(b.context_json,'$.remainingSourceSignature')=?
-        AND NOT EXISTS(SELECT 1 FROM local_admission_web_batches next WHERE json_extract(next.context_json,'$.previousCollectionId')=c.id)
+        AND NOT EXISTS(SELECT 1 FROM local_admission_web_batches next WHERE json_valid(next.context_json) AND json_extract(next.context_json,'$.previousCollectionId')=c.id)
       ORDER BY c.created_at DESC,c.id DESC`).all(id,signature);
     for(const candidate of candidates){try{this.assertDraftCollection(String(candidate.id));return String(candidate.id);}catch{/* a child has already been confirmed */}}
     return null;
@@ -1949,16 +2066,20 @@ export class LocalAdmissionWebService {
     // under one fresh write transaction; no child can run before the last validates.
     if(this.collectionRequest(request.requestKey,id,'execute',request))return this.collection(id);
     const token=formatOwnerTokenWithIdentity(randomUUID(),getCurrentProcessIdentity());this.db.exec('BEGIN IMMEDIATE');
+    let deduplicated=false;
     try{
-      this.assertIdle();for(const child of prepared)this.assertPreparedCurrent(child);
-      const changed=this.db.prepare("UPDATE local_admission_web_collections SET state='queued',confirmed_json=?,owner_pid=?,owner_token=?,updated_at=?,error=NULL WHERE id=? AND state='draft' AND confirmed_json IS NULL")
-        .run(JSON.stringify(request),process.pid,token,now(),id);
-      if(changed.changes!==1)throw new AdmissionWebError('集中批次已被另一请求确认');
-      for(const child of prepared)this.saveExecution(child,token);
-      this.db.prepare('INSERT INTO local_admission_web_collection_requests VALUES(?,?,?,?,?)').run(request.requestKey,id,'execute',hash(request),now());
-      this.db.exec('COMMIT');
+      if(this.collectionRequest(request.requestKey,id,'execute',request)){deduplicated=true;this.db.exec('COMMIT');}
+      else{
+        this.assertIdle();for(const child of prepared)this.assertPreparedCurrent(child);
+        const changed=this.db.prepare("UPDATE local_admission_web_collections SET state='queued',confirmed_json=?,owner_pid=?,owner_token=?,updated_at=?,error=NULL WHERE id=? AND state='draft' AND confirmed_json IS NULL")
+          .run(JSON.stringify(request),process.pid,token,now(),id);
+        if(changed.changes!==1)throw new AdmissionWebError('集中批次已被另一请求确认');
+        for(const child of prepared)this.saveExecution(child,token);
+        this.db.prepare('INSERT INTO local_admission_web_collection_requests VALUES(?,?,?,?,?)').run(request.requestKey,id,'execute',hash(request),now());
+        this.db.exec('COMMIT');
+      }
     }catch(e){this.db.exec('ROLLBACK');throw e;}
-    this.scheduleCollection(id,token);return this.collection(id);
+    if(!deduplicated)this.scheduleCollection(id,token);return this.collection(id);
   }
   resumeCollection(id:string,raw:unknown) {
     shutdownCoordinator.assertNotDraining('local admission collection resume');
@@ -1969,21 +2090,25 @@ export class LocalAdmissionWebService {
     if(['queued','running'].includes(this.effectiveState(row)))throw new AdmissionWebError('集中队列仍在执行');
     this.assertIdle(undefined,id);const token=formatOwnerTokenWithIdentity(randomUUID(),getCurrentProcessIdentity());
     this.db.exec('BEGIN IMMEDIATE');
+    let deduplicated=false;
     try{
-      const current=this.collectionRow(id);if(['queued','running'].includes(this.effectiveState(current)))throw new AdmissionWebError('集中队列已被另一请求继续');
-      this.assertIdle(undefined,id);
-      this.db.prepare("UPDATE local_admission_web_collections SET state='queued',owner_pid=?,owner_token=?,updated_at=?,error=NULL WHERE id=?").run(process.pid,token,now(),id);
-      for(const row of this.db.prepare('SELECT batch_id FROM local_admission_web_collection_batches WHERE collection_id=? ORDER BY position').all(id)){
-        const batchId=String(row.batch_id);if(this.get(batchId).state==='completed')continue;
-        this.assertNotCompletedLater(batchId);
-        const child=this.row(batchId);if(!child.confirmed_json)throw new AdmissionWebError('子批确认记录缺失，不能推断执行');
-        admissionPlanSchema.parse(JSON.parse(child.confirmed_json));
-        this.db.prepare("UPDATE local_admission_web_batches SET state='queued',owner_pid=?,owner_token=?,updated_at=?,error=NULL WHERE id=?").run(process.pid,token,now(),batchId);
+      if(this.collectionRequest(request.requestKey,id,'resume',request)){deduplicated=true;this.db.exec('COMMIT');}
+      else{
+        const current=this.collectionRow(id);if(['queued','running'].includes(this.effectiveState(current)))throw new AdmissionWebError('集中队列已被另一请求继续');
+        this.assertIdle(undefined,id);
+        this.db.prepare("UPDATE local_admission_web_collections SET state='queued',owner_pid=?,owner_token=?,updated_at=?,error=NULL WHERE id=?").run(process.pid,token,now(),id);
+        for(const row of this.db.prepare('SELECT batch_id FROM local_admission_web_collection_batches WHERE collection_id=? ORDER BY position').all(id)){
+          const batchId=String(row.batch_id);if(this.get(batchId).state==='completed')continue;
+          this.assertNotCompletedLater(batchId);
+          const child=this.row(batchId);if(!child.confirmed_json)throw new AdmissionWebError('子批确认记录缺失，不能推断执行');
+          admissionPlanSchema.parse(JSON.parse(child.confirmed_json));
+          this.db.prepare("UPDATE local_admission_web_batches SET state='queued',owner_pid=?,owner_token=?,updated_at=?,error=NULL WHERE id=?").run(process.pid,token,now(),batchId);
+        }
+        this.db.prepare('INSERT INTO local_admission_web_collection_requests VALUES(?,?,?,?,?)').run(request.requestKey,id,'resume',hash(request),now());
+        this.db.exec('COMMIT');
       }
-      this.db.prepare('INSERT INTO local_admission_web_collection_requests VALUES(?,?,?,?,?)').run(request.requestKey,id,'resume',hash(request),now());
-      this.db.exec('COMMIT');
     }catch(e){this.db.exec('ROLLBACK');throw e;}
-    this.scheduleCollection(id,token);return this.collection(id);
+    if(!deduplicated)this.scheduleCollection(id,token);return this.collection(id);
   }
   private scheduleCollection(id:string,token:string) {
     const key=`collection:${id}`;
@@ -2026,11 +2151,14 @@ export class LocalAdmissionWebService {
           this.db.prepare('UPDATE local_admission_web_collections SET state=?,error=?,updated_at=? WHERE id=? AND owner_token=?')
             .run(complete?'completed':'partial',complete?null:'独立图集已执行完毕；待核对和依赖等待项保留在原计划中',now(),id,token);
         });
-      }catch(e){this.db.prepare("UPDATE local_admission_web_collections SET state='partial',error=?,updated_at=? WHERE id=? AND owner_token=?").run(message(e),now(),id,token);}
+      }catch(e){try{this.db.prepare("UPDATE local_admission_web_collections SET state='partial',error=?,updated_at=? WHERE id=? AND owner_token=?").run(message(e),now(),id,token);}catch(err){console.error('[local-admission-web] failed to record collection error:',message(err));}}
       finally{
         clearInterval(heartbeat);
-        this.db.prepare('UPDATE local_admission_web_batches SET owner_pid=NULL,owner_token=NULL WHERE owner_token=? AND id IN (SELECT batch_id FROM local_admission_web_collection_batches WHERE collection_id=?)').run(token,id);
-        this.db.prepare('UPDATE local_admission_web_collections SET owner_pid=NULL,owner_token=NULL WHERE id=? AND owner_token=?').run(id,token);this.tasks.delete(key);activeAdmissionTasks.delete(task);
+        try{
+          this.db.prepare('UPDATE local_admission_web_batches SET owner_pid=NULL,owner_token=NULL WHERE owner_token=? AND id IN (SELECT batch_id FROM local_admission_web_collection_batches WHERE collection_id=?)').run(token,id);
+          this.db.prepare('UPDATE local_admission_web_collections SET owner_pid=NULL,owner_token=NULL WHERE id=? AND owner_token=?').run(id,token);
+        }catch(err){console.error('[local-admission-web] failed to clear collection owner lock:',message(err));}
+        this.tasks.delete(key);activeAdmissionTasks.delete(task);
       }
     });
     this.tasks.set(key,task);activeAdmissionTasks.add(task);void task.catch(error=>console.error('[local-admission-web] collection dispatch record failed:',message(error)));
@@ -2144,12 +2272,23 @@ export class LocalAdmissionWebService {
     assertStoragePersistentWritable(storageService, 'local admission execution');
     this.assertStandalone(id);
     const request=webExecuteSchema.parse(raw);if(this.request(request.requestKey,id,'execute',request))return this.get(id);
-    this.assertIdle();const prepared=await this.prepareExecution(id,request);
+    this.assertIdle();
+    let prepared:PreparedExecution;
+    try{
+      prepared=await this.prepareExecution(id,request);
+    }catch(e){
+      if(this.request(request.requestKey,id,'execute',request))return this.get(id);
+      throw confirmationOwnershipError(e);
+    }
     if(this.request(request.requestKey,id,'execute',request))return this.get(id);
     const token=formatOwnerTokenWithIdentity(randomUUID(),getCurrentProcessIdentity()),plan=prepared.plan;this.db.exec('BEGIN IMMEDIATE');
-    try{this.assertIdle();this.assertPreparedCurrent(prepared);this.saveExecution(prepared,token);this.db.exec('COMMIT');}
+    let deduplicated=false;
+    try{
+      if(this.request(request.requestKey,id,'execute',request)){deduplicated=true;this.db.exec('COMMIT');}
+      else{this.assertIdle();this.assertPreparedCurrent(prepared);this.saveExecution(prepared,token);this.db.exec('COMMIT');}
+    }
     catch(e){this.db.exec('ROLLBACK');throw e;}
-    if(plan)this.schedule(id,token,plan);
+    if(!deduplicated&&plan)this.schedule(id,token,plan);
     return this.get(id);
   }
   resume(id:string,raw:unknown) {
@@ -2161,14 +2300,19 @@ export class LocalAdmissionWebService {
     if(row.state==='completed')return this.get(id);
     if(['running','queued'].includes(this.effectiveState(row)))throw new AdmissionWebError('原任务仍在执行，不重复提交');
     this.assertIdle(id);const plan=admissionPlanSchema.parse(JSON.parse(row.confirmed_json));const token=formatOwnerTokenWithIdentity(randomUUID(),getCurrentProcessIdentity());
-    this.db.exec('BEGIN IMMEDIATE');try{
-      this.assertIdle(id);
-      this.assertNotCompletedLater(id,plan.items.map(item=>item.key));
-      this.db.prepare("UPDATE local_admission_web_batches SET state='queued',owner_pid=?,owner_token=?,updated_at=?,error=NULL WHERE id=?").run(process.pid,token,now(),id);
-      this.db.prepare('INSERT INTO local_admission_web_requests VALUES(?,?,?,?,?)').run(request.requestKey,id,'resume',hash(request),now());
-      this.db.exec('COMMIT');
+    this.db.exec('BEGIN IMMEDIATE');
+    let deduplicated=false;
+    try{
+      if(this.request(request.requestKey,id,'resume',request)){deduplicated=true;this.db.exec('COMMIT');}
+      else{
+        this.assertIdle(id);
+        this.assertNotCompletedLater(id,plan.items.map(item=>item.key));
+        this.db.prepare("UPDATE local_admission_web_batches SET state='queued',owner_pid=?,owner_token=?,updated_at=?,error=NULL WHERE id=?").run(process.pid,token,now(),id);
+        this.db.prepare('INSERT INTO local_admission_web_requests VALUES(?,?,?,?,?)').run(request.requestKey,id,'resume',hash(request),now());
+        this.db.exec('COMMIT');
+      }
     }catch(e){this.db.exec('ROLLBACK');throw e;}
-    this.schedule(id,token,plan);return this.get(id);
+    if(!deduplicated)this.schedule(id,token,plan);return this.get(id);
   }
   private schedule(id:string,token:string,plan:AdmissionPlan) {
     // Dispatch is ephemeral, but the immutable payload, receipt and existing checkpoints are durable.
@@ -2180,20 +2324,28 @@ export class LocalAdmissionWebService {
         catch{/* Best-effort owner heartbeat. */}
       },30_000);
       heartbeat.unref?.();
-      this.db.prepare("UPDATE local_admission_web_batches SET state='running',updated_at=? WHERE id=? AND owner_token=?").run(now(),id,token);
-      try {this.assertCreatorIdle(plan.creatorId);
+      try {
+        this.db.prepare("UPDATE local_admission_web_batches SET state='running',updated_at=? WHERE id=? AND owner_token=?").run(now(),id,token);
+        this.assertCreatorIdle(plan.creatorId);
         const result=await this.admission.apply(plan,{continueReviewable:true});this.db.prepare('UPDATE local_admission_web_batches SET state=?,error=?,updated_at=? WHERE id=? AND owner_token=?')
           .run(result.completed?'completed':'needs_review',result.completed?null:'部分图集需要核对；其余独立图集已按原计划执行',now(),id,token);
         try{if(result.completed){this.assertIdle(id);await runAdmissionCollectionExclusive(this.db,()=>this.finalizeParent(id,()=>{this.assertIdle(id,undefined,true);this.assertCreatorIdle(plan.creatorId);}));}}
         catch(error){console.error('[local-admission-web] empty parent finalization deferred; admission remains completed:',message(error));}}
       catch(e){
-        const checkpoint=this.db.prepare("SELECT state FROM archive_local_admission_items WHERE plan_id=? AND last_error IS NOT NULL ORDER BY rowid LIMIT 1").get(id);
-        // File/preview uncertainty needs review; a post-index failure can continue
-        // the original plan without asking the user to reapprove media exceptions.
-        const state=checkpoint?.state==='indexed'?'failed':'needs_review';
-        this.db.prepare('UPDATE local_admission_web_batches SET state=?,error=?,updated_at=? WHERE id=? AND owner_token=?').run(state,message(e),now(),id,token);
+        try{
+          const checkpoint=this.db.prepare("SELECT state FROM archive_local_admission_items WHERE plan_id=? AND last_error IS NOT NULL ORDER BY rowid LIMIT 1").get(id);
+          // File/preview uncertainty needs review; a post-index failure can continue
+          // the original plan without asking the user to reapprove media exceptions.
+          const state=checkpoint?.state==='indexed'?'failed':'needs_review';
+          this.db.prepare('UPDATE local_admission_web_batches SET state=?,error=?,updated_at=? WHERE id=? AND owner_token=?').run(state,message(e),now(),id,token);
+        }catch(err){console.error('[local-admission-web] failed to record batch error:',message(err));}
       }
-      finally {clearInterval(heartbeat);this.db.prepare('UPDATE local_admission_web_batches SET owner_pid=NULL,owner_token=NULL WHERE id=? AND owner_token=?').run(id,token);this.tasks.delete(id);activeAdmissionTasks.delete(task);}
+      finally {
+        clearInterval(heartbeat);
+        try{this.db.prepare('UPDATE local_admission_web_batches SET owner_pid=NULL,owner_token=NULL WHERE id=? AND owner_token=?').run(id,token);}
+        catch(err){console.error('[local-admission-web] failed to clear batch owner lock:',message(err));}
+        this.tasks.delete(id);activeAdmissionTasks.delete(task);
+      }
     });
     this.tasks.set(id,task);activeAdmissionTasks.add(task);void task.catch(error=>console.error('[local-admission-web] dispatch record failed:',message(error)));
   }

@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { appConfig } from '../config/env.js';
 import { databaseManager } from '../db/database.js';
-import { tableHasColumn } from '../db/schema-compat.js';
+import { tableExists, tableHasColumn } from '../db/schema-compat.js';
 import {
   PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER,
   PRIMARY_VOLUME_ID
@@ -170,13 +170,9 @@ export class WorkRemovalService {
         'STORAGE_UNAVAILABLE',
         '图库或持久数据库当前不可用，无法修改作品。',
       );
-    const snapshot = volumeRegistryService.probeSnapshot(this.database(), {
-      fullIdentityPreflight: false,
-      requireVerifiedIdentity: true,
-      readOnlyProbe: true,
-    });
+    const db = this.database();
     const effectiveVolumeId = targetVolumeId ?? PRIMARY_VOLUME_ID;
-    if (!snapshot.hydrated || snapshot.volumes.length === 0) {
+    if (!tableExists(db, 'storage_volumes') || !db.prepare('SELECT 1 FROM storage_volumes LIMIT 1').get()) {
       return {
         volumeId: effectiveVolumeId,
         volumeUuid: null,
@@ -184,7 +180,13 @@ export class WorkRemovalService {
         info: null
       };
     }
-    const targetInfo = snapshot.volumes.find((item) => item.volume.id === effectiveVolumeId);
+    const targetInfo = volumeRegistryService.probeVolumeById(db, effectiveVolumeId, {
+      fullIdentityPreflight: false,
+      requireVerifiedIdentity: true,
+      readOnlyProbe: true,
+      includeBackupProbe: false,
+      includeIndexedCounts: false
+    });
     if (!targetInfo) {
       if (targetVolumeId !== undefined) {
         throw new WorkRemovalError(
@@ -236,23 +238,32 @@ export class WorkRemovalService {
       info: targetInfo
     };
   }
-  private summarizeVolumeById(volumeId: number | null | undefined) {
+  private summarizeVolumeById(
+    volumeId: number | null | undefined,
+    cache?: Map<number, { id: number; displayName: string; state: string; online: boolean; writable: boolean } | undefined>
+  ) {
     const db = this.database();
-    const snapshot = volumeRegistryService.probeSnapshot(db, {
+    if (!tableExists(db, 'storage_volumes')) return undefined;
+    const effectiveId = volumeId ?? PRIMARY_VOLUME_ID;
+    if (cache?.has(effectiveId)) return cache.get(effectiveId);
+    const info = volumeRegistryService.probeVolumeById(db, effectiveId, {
       fullIdentityPreflight: false,
       requireVerifiedIdentity: false,
-      readOnlyProbe: true
+      readOnlyProbe: true,
+      includeBackupProbe: false,
+      includeIndexedCounts: false
     });
-    if (!snapshot.hydrated || snapshot.volumes.length === 0) return undefined;
-    const info = snapshot.volumes.find((entry) => entry.volume.id === (volumeId ?? PRIMARY_VOLUME_ID));
-    if (!info) return undefined;
-    return {
-      id: info.volume.id,
-      displayName: info.volume.display_name,
-      state: info.state,
-      online: info.online,
-      writable: info.writable
-    };
+    const summary = info
+      ? {
+          id: info.volume.id,
+          displayName: info.volume.display_name,
+          state: info.state,
+          online: info.online,
+          writable: info.writable
+        }
+      : undefined;
+    cache?.set(effectiveId, summary);
+    return summary;
   }
 
   listTrash() {
@@ -274,9 +285,13 @@ export class WorkRemovalService {
       FROM work_removals r JOIN archive_catalog_works w ON w.id=r.work_id WHERE r.state='trashed' ORDER BY r.created_at DESC,w.id`,
       )
       .all() as Array<Record<string, unknown>>;
+    const volumeSummaryCache = new Map<
+      number,
+      { id: number; displayName: string; state: string; online: boolean; writable: boolean } | undefined
+    >();
     return {
       pendingOperations: pending.map((row) => {
-        const volume = this.summarizeVolumeById(Number(row.volume_id ?? PRIMARY_VOLUME_ID));
+        const volume = this.summarizeVolumeById(Number(row.volume_id ?? PRIMARY_VOLUME_ID), volumeSummaryCache);
         return {
           ...this.status(row.operation_id),
           title: row.title,
@@ -285,7 +300,7 @@ export class WorkRemovalService {
       }),
       items: items.map((row) => {
         const { volumeId, ...rest } = row;
-        const volume = this.summarizeVolumeById(Number(volumeId ?? PRIMARY_VOLUME_ID));
+        const volume = this.summarizeVolumeById(Number(volumeId ?? PRIMARY_VOLUME_ID), volumeSummaryCache);
         return {
           ...rest,
           ...(volume ? { volume } : {})

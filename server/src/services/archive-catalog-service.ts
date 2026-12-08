@@ -1049,7 +1049,7 @@ export class ArchiveCatalogService {
               observedAt,
               existing.id
             );
-            reuseService.accept(existing.id,reuse);
+            reuseService.accept(existing.id,reuse,precomputedAvailability);
             result.updatedWorks += 1;
           } else {
             const binding = this.database.prepare(`SELECT bindings.work_id FROM archive_catalog_source_bindings bindings
@@ -1083,7 +1083,7 @@ export class ArchiveCatalogService {
               observedAt,
               observedAt
             );
-            reuseService.accept(Number(insertedSource.lastInsertRowid),reuse);
+            reuseService.accept(Number(insertedSource.lastInsertRowid),reuse,precomputedAvailability);
             result.addedWorks += 1;
           }
           result.importedWorks += 1;

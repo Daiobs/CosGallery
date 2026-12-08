@@ -969,10 +969,7 @@ class ScannerService {
   }
 
   stopActiveOperationForShutdown(): void {
-    const operation = this.activeOperation;
-    if (operation?.controls.includes('cancel')) {
-      operation.control('cancel');
-    }
+    this.activeOperation?.forceCancelForShutdown();
   }
 
   private markDerivativeRepairPending(): void {
@@ -2324,9 +2321,9 @@ class ScannerService {
       return this.clearIndexedFolder(sourceFolderPath, existingFolders, context.deferredAbsences);
     }
 
-    const imageFiles = entries.filter(
-      (entry) => entry.isFile() && isSupportedMediaFile(entry.name) && !entry.name.startsWith('.')
-    );
+    const imageFiles = entries
+      .filter((entry) => entry.isFile() && isSupportedMediaFile(entry.name) && !entry.name.startsWith('.'))
+      .sort((a, b) => compareNaturalFilename(a.name, b.name));
 
     if (imageFiles.length === 0) {
       return this.clearIndexedFolder(sourceFolderPath, existingFolders, context.deferredAbsences);
@@ -2388,8 +2385,8 @@ class ScannerService {
     captureIdentity = false,
     volumeId?: number
   ): Promise<StatIndexedFilesResult> {
-    const activeRelativePaths: string[] = [];
-    const discoveredFiles: IndexedFileCandidate[] = [];
+    const activeSlots = new Array<string | undefined>(files.length);
+    const discoveredSlots = new Array<IndexedFileCandidate | undefined>(files.length);
     let folderHadErrors = false;
     const isWin32 = process.platform === 'win32';
     const db = databaseManager.connection;
@@ -2415,9 +2412,10 @@ class ScannerService {
       })
     );
 
-    const statFile = async (file: IndexedFileReference) => {
+    const indexedFiles = files.map((file, index) => ({ file, index }));
+    const statFile = async ({ file, index }: { file: IndexedFileReference; index: number }) => {
       const normalizedRelativePath = normalizePath(file.relativePath);
-      activeRelativePaths.push(normalizedRelativePath);
+      activeSlots[index] = normalizedRelativePath;
       // A user-recycled media original remains on disk but must not be indexed
       // back into the Post, including when it was the final visible member.
       if (
@@ -2436,12 +2434,12 @@ class ScannerService {
           || !identityBefore || !sameMediaSourceIdentity(identityBefore, sourceIdentity))) {
           throw new Error('Media source identity changed during discovery or is not a regular single-link file');
         }
-        discoveredFiles.push({
+        discoveredSlots[index] = {
           absolutePath: file.absolutePath,
           relativePath: normalizedRelativePath,
           stats,
           ...(sourceIdentity ? { sourceIdentity } : {})
-        });
+        };
       } catch (error) {
         if (error instanceof ScanCancelledError) {
           throw error;
@@ -2463,7 +2461,10 @@ class ScannerService {
       }
     };
 
-    await this.runDiscoveryTasks(files, statFile);
+    await this.runDiscoveryTasks(indexedFiles, statFile);
+
+    const activeRelativePaths = activeSlots.filter((value): value is string => value !== undefined);
+    const discoveredFiles = discoveredSlots.filter((value): value is IndexedFileCandidate => value !== undefined);
 
     return {
       activeRelativePaths,
@@ -4931,9 +4932,15 @@ class ScannerService {
         this.finishProgress();
         throw error;
       }
-      summary.status = 'failed';
-      summary.error_text = error instanceof Error ? error.message : String(error);
-      log.error('Thumbnail rebuild failed', summary.error_text);
+      if (error instanceof ScanCancelledError || this.activeOperation?.isCancelling) {
+        summary.status = 'cancelled';
+        summary.error_text = null;
+        log.info('Thumbnail rebuild cancelled');
+      } else {
+        summary.status = 'failed';
+        summary.error_text = error instanceof Error ? error.message : String(error);
+        log.error('Thumbnail rebuild failed', summary.error_text);
+      }
     }
 
     await this.applyScanErrors(summary, errors);
@@ -6350,11 +6357,14 @@ class ScannerService {
           continue;
         }
 
-        // Re-enable cancel control between volumes so Wave 5C cancel works on volume 2..N too!
-        if (operation && isControllableFullScan) {
-          operation.controllable = true;
+        // Re-open shutdown cancellation (and Wave 5C user cancel for controllable scans) between volumes.
+        if (operation) {
+          operation.unsealForNextStage();
+          if (isControllableFullScan) {
+            operation.controllable = true;
+          }
           if (shutdownCoordinator.isDraining()) {
-            operation.control('cancel');
+            operation.forceCancelForShutdown();
           }
           await operation.checkpoint();
         }

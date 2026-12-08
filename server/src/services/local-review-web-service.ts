@@ -406,14 +406,8 @@ export class LocalReviewWebService {
         liveTargetPath: (item) => item.targetPath
       };
     }
-    const snapshot = volumeRegistryService.probeSnapshot(this.db, {
-      fullIdentityPreflight: false,
-      requireVerifiedIdentity: true,
-      readOnlyProbe: true,
-      includeBackupProbe: false,
-      includeIndexedCounts: false
-    });
-    if (!snapshot.hydrated) {
+    const hasAnyVolumeRows = Boolean(this.db.prepare('SELECT 1 FROM storage_volumes LIMIT 1').get());
+    if (!hasAnyVolumeRows) {
       if (fold(plan.galleryRoot) !== fold(this.galleryRoot)) throw new LocalReviewError('原计划正式图库配置已变化。');
       return {
         volumeId: plan.targetVolumeId ?? PRIMARY_VOLUME_ID,
@@ -433,7 +427,13 @@ export class LocalReviewWebService {
     }
     const byPath = resolveVolumeIdByRootPath(this.db, plan.galleryRoot);
     const volumeId = plan.targetVolumeId ?? savedVolId ?? (byPath.matched ? byPath.volumeId : PRIMARY_VOLUME_ID);
-    const info = snapshot.volumes.find((entry) => entry.volume.id === volumeId);
+    const info = volumeRegistryService.probeVolumeById(this.db, volumeId, {
+      fullIdentityPreflight: false,
+      requireVerifiedIdentity: true,
+      readOnlyProbe: true,
+      includeBackupProbe: false,
+      includeIndexedCounts: false
+    });
     if (!info) throw new AdmissionPlanVolumeMismatchError(`原计划指向的存储卷 #${volumeId} 不存在。`);
     const expectedUuid = plan.targetVolumeUuid ?? savedVolUuid;
     if (expectedUuid && info.volume.volume_uuid !== expectedUuid) {

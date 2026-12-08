@@ -35,23 +35,28 @@ BEGIN
   INSERT OR REPLACE INTO archive_catalog_source_reuse_entries(collection_id, entry_index, creator_id, entry_json)
   SELECT NEW.id, CAST(je.key AS INTEGER), NEW.creator_id, je.value
   FROM json_each(NEW.metadata_json, '$.localSourceReuse') AS je
-  WHERE json_type(je.value) = 'object'
-    AND json_type(je.value, '$.sourceOrder') IN ('text', 'integer', 'real')
-    AND json_type(je.value, '$.rawTitle') = 'text'
-    AND json_type(je.value, '$.normalizedTitle') = 'text'
-    AND json_type(je.value, '$.reason') = 'text'
-    AND json_type(je.value, '$.satisfied') IN ('true', 'false')
-    AND json_type(je.value, '$.ruleVersion') IN ('text', 'integer', 'real')
-    AND (json_type(je.value, '$.workId') IS NULL OR json_type(je.value, '$.workId') IN ('integer', 'real'))
-    AND (json_type(je.value, '$.localWorkId') IS NULL OR json_type(je.value, '$.localWorkId') IN ('integer', 'real'))
-    AND json_type(je.value, '$.status') = 'text'
-    AND (
-      json_extract(je.value, '$.status') = 'review'
-      OR (
-        json_extract(je.value, '$.status') IN ('reuse', 'existing')
-        AND json_type(je.value, '$.satisfied') = 'true'
+  WHERE je.type = 'object'
+    AND CASE
+      WHEN je.type = 'object' AND json_valid(je.value) THEN (
+        json_type(je.value, '$.sourceOrder') IN ('text', 'integer', 'real')
+        AND json_type(je.value, '$.rawTitle') = 'text'
+        AND json_type(je.value, '$.normalizedTitle') = 'text'
+        AND json_type(je.value, '$.reason') = 'text'
+        AND json_type(je.value, '$.satisfied') IN ('true', 'false')
+        AND json_type(je.value, '$.ruleVersion') IN ('text', 'integer', 'real')
+        AND (json_type(je.value, '$.workId') IS NULL OR json_type(je.value, '$.workId') IN ('integer', 'real'))
+        AND (json_type(je.value, '$.localWorkId') IS NULL OR json_type(je.value, '$.localWorkId') IN ('integer', 'real'))
+        AND json_type(je.value, '$.status') = 'text'
+        AND (
+          json_extract(je.value, '$.status') = 'review'
+          OR (
+            json_extract(je.value, '$.status') IN ('reuse', 'existing')
+            AND json_type(je.value, '$.satisfied') = 'true'
+          )
+        )
       )
-    );
+      ELSE 0
+    END = 1;
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_source_reuse_entries_au
@@ -70,23 +75,28 @@ BEGIN
       ELSE '[]'
     END
   ) AS je
-  WHERE json_type(je.value) = 'object'
-    AND json_type(je.value, '$.sourceOrder') IN ('text', 'integer', 'real')
-    AND json_type(je.value, '$.rawTitle') = 'text'
-    AND json_type(je.value, '$.normalizedTitle') = 'text'
-    AND json_type(je.value, '$.reason') = 'text'
-    AND json_type(je.value, '$.satisfied') IN ('true', 'false')
-    AND json_type(je.value, '$.ruleVersion') IN ('text', 'integer', 'real')
-    AND (json_type(je.value, '$.workId') IS NULL OR json_type(je.value, '$.workId') IN ('integer', 'real'))
-    AND (json_type(je.value, '$.localWorkId') IS NULL OR json_type(je.value, '$.localWorkId') IN ('integer', 'real'))
-    AND json_type(je.value, '$.status') = 'text'
-    AND (
-      json_extract(je.value, '$.status') = 'review'
-      OR (
-        json_extract(je.value, '$.status') IN ('reuse', 'existing')
-        AND json_type(je.value, '$.satisfied') = 'true'
+  WHERE je.type = 'object'
+    AND CASE
+      WHEN je.type = 'object' AND json_valid(je.value) THEN (
+        json_type(je.value, '$.sourceOrder') IN ('text', 'integer', 'real')
+        AND json_type(je.value, '$.rawTitle') = 'text'
+        AND json_type(je.value, '$.normalizedTitle') = 'text'
+        AND json_type(je.value, '$.reason') = 'text'
+        AND json_type(je.value, '$.satisfied') IN ('true', 'false')
+        AND json_type(je.value, '$.ruleVersion') IN ('text', 'integer', 'real')
+        AND (json_type(je.value, '$.workId') IS NULL OR json_type(je.value, '$.workId') IN ('integer', 'real'))
+        AND (json_type(je.value, '$.localWorkId') IS NULL OR json_type(je.value, '$.localWorkId') IN ('integer', 'real'))
+        AND json_type(je.value, '$.status') = 'text'
+        AND (
+          json_extract(je.value, '$.status') = 'review'
+          OR (
+            json_extract(je.value, '$.status') IN ('reuse', 'existing')
+            AND json_type(je.value, '$.satisfied') = 'true'
+          )
+        )
       )
-    );
+      ELSE 0
+    END = 1;
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_source_reuse_entries_ad
@@ -111,23 +121,28 @@ JOIN json_each(
 ) AS je
 WHERE c.metadata_json IS NOT NULL
   AND instr(c.metadata_json, '"localSourceReuse"') > 0
-  AND json_type(je.value) = 'object'
-  AND json_type(je.value, '$.sourceOrder') IN ('text', 'integer', 'real')
-  AND json_type(je.value, '$.rawTitle') = 'text'
-  AND json_type(je.value, '$.normalizedTitle') = 'text'
-  AND json_type(je.value, '$.reason') = 'text'
-  AND json_type(je.value, '$.satisfied') IN ('true', 'false')
-  AND json_type(je.value, '$.ruleVersion') IN ('text', 'integer', 'real')
-  AND (json_type(je.value, '$.workId') IS NULL OR json_type(je.value, '$.workId') IN ('integer', 'real'))
-  AND (json_type(je.value, '$.localWorkId') IS NULL OR json_type(je.value, '$.localWorkId') IN ('integer', 'real'))
-  AND json_type(je.value, '$.status') = 'text'
-  AND (
-    json_extract(je.value, '$.status') = 'review'
-    OR (
-      json_extract(je.value, '$.status') IN ('reuse', 'existing')
-      AND json_type(je.value, '$.satisfied') = 'true'
+  AND je.type = 'object'
+  AND CASE
+    WHEN je.type = 'object' AND json_valid(je.value) THEN (
+      json_type(je.value, '$.sourceOrder') IN ('text', 'integer', 'real')
+      AND json_type(je.value, '$.rawTitle') = 'text'
+      AND json_type(je.value, '$.normalizedTitle') = 'text'
+      AND json_type(je.value, '$.reason') = 'text'
+      AND json_type(je.value, '$.satisfied') IN ('true', 'false')
+      AND json_type(je.value, '$.ruleVersion') IN ('text', 'integer', 'real')
+      AND (json_type(je.value, '$.workId') IS NULL OR json_type(je.value, '$.workId') IN ('integer', 'real'))
+      AND (json_type(je.value, '$.localWorkId') IS NULL OR json_type(je.value, '$.localWorkId') IN ('integer', 'real'))
+      AND json_type(je.value, '$.status') = 'text'
+      AND (
+        json_extract(je.value, '$.status') = 'review'
+        OR (
+          json_extract(je.value, '$.status') IN ('reuse', 'existing')
+          AND json_type(je.value, '$.satisfied') = 'true'
+        )
+      )
     )
-  );
+    ELSE 0
+  END = 1;
 
 -- migrate:down
 DROP TRIGGER IF EXISTS trg_source_reuse_entries_ad;

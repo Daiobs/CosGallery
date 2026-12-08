@@ -65,12 +65,13 @@ export const fulfillmentValidSql = (s: string) => `EXISTS (SELECT 1 FROM archive
 /** A revoked/changed acceptance is a review hold, never an automatic re-download. */
 export const acquisitionHeldSql = (s: string) => `(${workRemovedSql(`${s}.work_id`)} OR EXISTS (SELECT 1 FROM archive_catalog_local_fulfillments held WHERE held.source_work_id=${s}.id)
  OR EXISTS (SELECT 1 FROM archive_catalog_collections reuse_collection,
- json_each(COALESCE(json_extract(reuse_collection.metadata_json,'$.localSourceReuse'),'[]')) reuse_entry
- WHERE reuse_collection.id=${s}.collection_id AND json_extract(reuse_entry.value,'$.sourceOrder')=${s}.source_work_id
- AND json_extract(reuse_entry.value,'$.status')='review')
+ json_each(CASE WHEN reuse_collection.metadata_json IS NOT NULL AND json_valid(reuse_collection.metadata_json) AND json_type(reuse_collection.metadata_json,'$.localSourceReuse')='array' THEN json_extract(reuse_collection.metadata_json,'$.localSourceReuse') ELSE '[]' END) reuse_entry
+ WHERE reuse_collection.id=${s}.collection_id
+ AND reuse_entry.type='object'
+ AND CASE WHEN reuse_entry.type='object' AND json_valid(reuse_entry.value) THEN (json_extract(reuse_entry.value,'$.sourceOrder')=${s}.source_work_id AND json_extract(reuse_entry.value,'$.status')='review') ELSE 0 END = 1)
  OR EXISTS (SELECT 1 FROM archive_catalog_local_creator_folders title_folder
  JOIN archive_catalog_local_works title_local ON title_local.local_creator_folder_id=title_folder.id,
- json_each(COALESCE(json_extract(title_local.provenance_json,'$.sourceTitleReview.candidateWorkIds'),'[]')) title_candidate
+ json_each(CASE WHEN title_local.provenance_json IS NOT NULL AND json_valid(title_local.provenance_json) AND json_type(title_local.provenance_json,'$.sourceTitleReview.candidateWorkIds')='array' THEN json_extract(title_local.provenance_json,'$.sourceTitleReview.candidateWorkIds') ELSE '[]' END) title_candidate
  WHERE title_folder.creator_id=(SELECT creator_id FROM archive_catalog_works WHERE id=${s}.work_id)
  AND title_folder.is_active=1 AND title_local.is_active=1 AND title_local.work_id IS NULL
  AND title_local.match_status='ambiguous' AND title_candidate.value=${s}.work_id))`;
@@ -117,7 +118,15 @@ export function recordMediaAdjustment(db: DatabaseSync, captured: MediaAdjustmen
 
 export class ArchiveLocalFulfillmentService {
  constructor(private readonly database: DatabaseSync = databaseManager.connection) {}
- accept(options: { decisionKey: string; sourceWorkId: number; localWorkId: number; taskIds: number[]; reason: string }) {
+ accept(options: {
+  decisionKey: string;
+  sourceWorkId: number;
+  localWorkId: number;
+  taskIds: number[];
+  reason: string;
+  /** Internal fast-path: caller already ran outside-tx probeVolumeById + lstatSync and verified the DB TOCTOU fingerprint inside the same transaction. */
+  preverifiedOnlineLocalWorkId?: number;
+ }) {
   if (!options.decisionKey.trim() || !options.reason.trim() || !Array.isArray(options.taskIds)
    || options.taskIds.some(id => !Number.isSafeInteger(id) || id <= 0)) throw new Error('明确版本接受需要决定键、理由及精确任务集合。');
   this.database.exec('SAVEPOINT accept_local_version');
@@ -126,8 +135,10 @@ export class ArchiveLocalFulfillmentService {
    const local=this.database.prepare(`SELECT l.*,f.creator_id, f.volume_id, f.root_path AS folder_root_path, f.is_active AS folder_active,${localVersionSql('l')} AS snapshot FROM archive_catalog_local_works l JOIN archive_catalog_local_creator_folders f ON f.id=l.local_creator_folder_id WHERE l.id=?`).get(options.localWorkId) as any;
    if(!source || !local || !source.is_active || !local.is_active || !local.folder_active || local.work_id!==source.work_id) throw new Error('接受版本必须是同一 Work 的有效来源和本地副本。');
    assertWorkNotRemoved(this.database,source.work_id);
-   const resolvedLocalDir = this.resolveVerifiedLocalDirectoryPath(local);
-   if(!existsSync(resolvedLocalDir) || lstatSync(resolvedLocalDir).isSymbolicLink() || !statSync(resolvedLocalDir).isDirectory()) throw new Error('接受版本的本地目录不可用。');
+   if (options.preverifiedOnlineLocalWorkId !== local.id) {
+    const resolvedLocalDir = this.resolveVerifiedLocalDirectoryPath(local);
+    if(!existsSync(resolvedLocalDir) || lstatSync(resolvedLocalDir).isSymbolicLink() || !statSync(resolvedLocalDir).isDirectory()) throw new Error('接受版本的本地目录不可用。');
+   }
    if(!local.post_id || !this.database.prepare('SELECT 1 FROM posts p JOIN post_items pi ON pi.post_id=p.id JOIN images i ON i.id=pi.image_id WHERE p.id=? AND p.is_deleted=0 AND p.is_trashed=0 AND i.is_deleted=0 AND i.is_trashed=0 LIMIT 1').get(local.post_id)) throw new Error('本地副本尚未完成真实媒体索引，不能接受为空作品。');
    const identity=this.database.prepare(`SELECT id FROM archive_catalog_work_decisions WHERE work_id=? AND local_work_id=? AND state='active' AND kind IN ('same_work','manual','local_only','source_mapping')`).get(local.work_id,local.id);
    if(!identity) throw new Error('需要未撤销的明确作品身份决定。');

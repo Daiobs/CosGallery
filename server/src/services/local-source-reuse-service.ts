@@ -66,14 +66,14 @@ export class LocalSourceReuseService {
   const locals = [...localsById.values()];
   if (locals.length === 0) return result;
 
-  const volumeSnapshot = this.probeVolumesReadOnly();
+  const getVolumeById = this.createLazyVolumeProber();
   for (const local of locals) {
    const dbCheck = this.readDbAvailabilityContext(local);
    if (!dbCheck.ok) {
     result.set(local.id, { availability: 'invalid', fingerprint: dbCheck.fingerprint });
     continue;
    }
-   const availability = this.probeLocalDiskAvailability(local, dbCheck, volumeSnapshot);
+   const availability = this.probeLocalDiskAvailability(local, dbCheck, getVolumeById);
    result.set(local.id, { availability, fingerprint: dbCheck.fingerprint });
   }
   return result;
@@ -166,13 +166,7 @@ export class LocalSourceReuseService {
     bindingBySourceOrder.set(String(row.source_work_id), { work_id: row.work_id, state: row.state });
    }
   }
-  let cachedVolumeSnapshot: ReturnType<typeof volumeRegistryService.probeSnapshot> | null | undefined;
-  const getVolumeSnapshot = () => {
-   if (cachedVolumeSnapshot === undefined) {
-    cachedVolumeSnapshot = this.probeVolumesReadOnly();
-   }
-   return cachedVolumeSnapshot;
-  };
+  const getVolumeById = this.createLazyVolumeProber();
   return inputs.map((i,index)=>{
    const parsedInput = parsedInputs[index]!;
    const base:SourceReuseResult={sourceOrder:i.sourceOrder,rawTitle:i.label,normalizedTitle:parsedInput.exactKey,ruleVersion:REVIEW_RULE,status:'missing',satisfied:false,reason:'未发现可复用的同名本地作品'};
@@ -205,7 +199,7 @@ export class LocalSourceReuseService {
     if(explicit && explicit.id>Math.max(revoked?.id??0,automatic?.id??0))return {...base,status:'existing',workId:existing.work_id,satisfied:!!existing.satisfied,reason:'复用后续人工确认的来源关系及版本决定'};
     if(automatic){
      const local=this.db.prepare('SELECT l.*,f.is_active AS folder_active,f.root_path,f.volume_id FROM archive_catalog_local_works l JOIN archive_catalog_local_creator_folders f ON f.id=l.local_creator_folder_id WHERE l.id=?').get(automatic.local_work_id) as Local|undefined;
-     const availability = local ? this.evaluateLocalAvailability(local, precomputedAvailability, getVolumeSnapshot) : 'invalid';
+     const availability = local ? this.evaluateLocalAvailability(local, precomputedAvailability, getVolumeById) : 'invalid';
      if (availability === 'offline_preserved') {
       if (!existing.satisfied) return {...base,status:'review',workId:existing.work_id,reason:'已有名称关联的本地版本变化或接受失效，待复核'};
       return {...base,status:'existing',workId:existing.work_id,localWorkId:local?.id,satisfied:true,reason:'所属存储卷当前离线，保留既有已接受本地版本'};
@@ -233,7 +227,7 @@ export class LocalSourceReuseService {
    if(!binding && (explicitBlock || locals.some(l=>l.identity_policy==='local_only')))return {...base,status:'review',workId:w.id,reason:'存在明确排除、禁止自动关联或撤销决定，名称规则不覆盖'};
    const local=locals.find(l=>l.id===w.primary_local_work_id) ?? (locals.length===1?locals[0]:undefined);
    if(!local)return {...base,status:'review',workId:w.id,reason:'同套多副本尚未明确主副本'};
-   if(!this.usable(local, precomputedAvailability, getVolumeSnapshot))return {...base,status:'review',workId:w.id,localWorkId:local.id,reason:'本地副本离线、变化、未完成接纳或媒体索引，待核查而非已满足'};
+   if(!this.usable(local, precomputedAvailability, getVolumeById))return {...base,status:'review',workId:w.id,localWorkId:local.id,reason:'本地副本离线、变化、未完成接纳或媒体索引，待核查而非已满足'};
    const policy=JSON.parse(local.provenance_json??'{}');
    if(policy.acceptExistingVersion!==true)return {...base,status:'review',workId:w.id,localWorkId:local.id,reason:'唯一同名候选，但尚未接受已有可用版本策略'};
    return {...base,status:'reuse',workId:w.id,localWorkId:local.id,satisfied:true,reason:binding?'按明确来源绑定复用本地已接受版本':'按唯一同名关联；本地已有，无需获取（非逐字节一致证明）'};
@@ -243,20 +237,27 @@ export class LocalSourceReuseService {
  private usable(
   l:Local,
   precomputedAvailability?:PrecomputedLocalAvailabilityMap,
-  getVolumeSnapshot?:() => ReturnType<typeof volumeRegistryService.probeSnapshot> | null
+  getVolumeById?:(volumeId: number) => ReturnType<typeof volumeRegistryService.probeVolumeById>
  ):boolean{
-  return this.evaluateLocalAvailability(l, precomputedAvailability, getVolumeSnapshot)==='online_usable';
+  return this.evaluateLocalAvailability(l, precomputedAvailability, getVolumeById)==='online_usable';
  }
 
- private probeVolumesReadOnly(): ReturnType<typeof volumeRegistryService.probeSnapshot> | null {
-  if (!tableExists(this.db, 'storage_volumes')) return null;
-  return volumeRegistryService.probeSnapshot(this.db, {
-   fullIdentityPreflight: false,
-   requireVerifiedIdentity: true,
-   readOnlyProbe: true,
-   includeBackupProbe: false,
-   includeIndexedCounts: false
-  });
+ private createLazyVolumeProber(): (volumeId: number) => ReturnType<typeof volumeRegistryService.probeVolumeById> {
+  const hasVolumesTable = tableExists(this.db, 'storage_volumes');
+  const cache = new Map<number, ReturnType<typeof volumeRegistryService.probeVolumeById>>();
+  return (volumeId: number) => {
+   if (!hasVolumesTable) return undefined;
+   if (cache.has(volumeId)) return cache.get(volumeId);
+   const probed = volumeRegistryService.probeVolumeById(this.db, volumeId, {
+    fullIdentityPreflight: false,
+    requireVerifiedIdentity: true,
+    readOnlyProbe: true,
+    includeBackupProbe: false,
+    includeIndexedCounts: false
+   });
+   cache.set(volumeId, probed);
+   return probed;
+  };
  }
 
  private readDbAvailabilityContext(l: Local):
@@ -286,7 +287,8 @@ export class LocalSourceReuseService {
    return { ok: false, fingerprint: `${baseFp}|pending-admission` };
   }
   const post = this.db.prepare('SELECT source_path FROM posts WHERE id=? AND is_deleted=0 AND is_trashed=0').get(l.post_id) as { source_path: string } | undefined;
-  if (!post || path.resolve(l.root_path, post.source_path) !== path.resolve(l.absolute_path)) {
+  const foldComparePath = (value: string) => (process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value));
+  if (!post || foldComparePath(path.resolve(l.root_path, post.source_path)) !== foldComparePath(l.absolute_path)) {
    return { ok: false, fingerprint: `${baseFp}|invalid-post` };
   }
   const media = this.db.prepare('SELECT i.relative_path,i.file_size,i.mtime_ms FROM post_items p JOIN images i ON i.id=p.image_id WHERE p.post_id=? AND i.is_deleted=0 AND i.is_trashed=0 ORDER BY i.id ASC').all(l.post_id) as Array<{ relative_path: string; file_size: number; mtime_ms: number }>;
@@ -309,7 +311,7 @@ export class LocalSourceReuseService {
  private probeLocalDiskAvailability(
   l: Local,
   dbCheck: Extract<ReturnType<LocalSourceReuseService['readDbAvailabilityContext']>, { ok: true }>,
-  volumeSnapshot: ReturnType<typeof volumeRegistryService.probeSnapshot> | null
+  getVolumeById: (volumeId: number) => ReturnType<typeof volumeRegistryService.probeVolumeById>
  ): LocalAvailability {
   let effectiveRoot = l.root_path;
   let effectiveAbsolutePath = l.absolute_path;
@@ -322,7 +324,7 @@ export class LocalSourceReuseService {
       || fold(path.resolve(volumeRow.root_path)) === fold(path.resolve(l.root_path))
       || !existsSync(l.absolute_path));
    if (isRegisteredRealVolume) {
-    const volInfo = volumeSnapshot?.volumes.find((entry) => entry.volume.id === volId);
+    const volInfo = getVolumeById(volId);
     if (!volInfo) return 'blocked';
     if (volInfo.state === 'offline_preserved' || volInfo.state === 'disabled') {
      return 'offline_preserved';
@@ -354,14 +356,14 @@ export class LocalSourceReuseService {
  private evaluateLocalAvailability(
   l:Local,
   precomputedAvailability?:PrecomputedLocalAvailabilityMap,
-  getVolumeSnapshot?:() => ReturnType<typeof volumeRegistryService.probeSnapshot> | null
+  getVolumeById?:(volumeId: number) => ReturnType<typeof volumeRegistryService.probeVolumeById>
  ):LocalAvailability{
   const dbCheck = this.readDbAvailabilityContext(l);
   if (!dbCheck.ok) return 'invalid';
 
   if (precomputedAvailability !== undefined) {
    // Inside BEGIN IMMEDIATE: pure DB TOCTOU fingerprint match against outside-tx probe.
-   // Never run disk lstatSync or volumeRegistryService.probeSnapshot while holding write lock!
+   // Never run disk lstatSync or volumeRegistryService.probeVolumeById while holding write lock!
    // Check frozen-disabled volume state BEFORE fingerprint comparison (baseFp includes is_enabled)
    // so a volume disabled in the pre-tx window stays offline_preserved rather than failing into review.
    if (dbCheck.volumeRow && dbCheck.volumeRow.is_enabled === 0) {
@@ -374,11 +376,11 @@ export class LocalSourceReuseService {
    return entry.availability;
   }
 
-  return this.probeLocalDiskAvailability(l, dbCheck, getVolumeSnapshot ? getVolumeSnapshot() : this.probeVolumesReadOnly());
+  return this.probeLocalDiskAvailability(l, dbCheck, getVolumeById ?? this.createLazyVolumeProber());
  }
 
  /** Called only after SourceWork insertion in the same import transaction. */
- accept(sourceId:number,result:SourceReuseResult):void{
+ accept(sourceId:number,result:SourceReuseResult,precomputedAvailability?:PrecomputedLocalAvailabilityMap):void{
   if(result.status==='review'){
    const prefix = `${RULE}:source:${sourceId}:accept:`;
    const upper = `${RULE}:source:${sourceId}:accept;`;
@@ -387,6 +389,19 @@ export class LocalSourceReuseService {
    return;
   }
   if(result.status!=='reuse'||!result.satisfied||!result.localWorkId||!result.workId)return;
+  let preverifiedOnlineLocalWorkId: number | undefined;
+  if (precomputedAvailability !== undefined) {
+   const localRow = this.db.prepare(
+    `SELECT l.*, f.is_active AS folder_active, f.root_path, f.volume_id
+     FROM archive_catalog_local_works l
+     JOIN archive_catalog_local_creator_folders f ON f.id = l.local_creator_folder_id
+     WHERE l.id = ?`
+   ).get(result.localWorkId) as Local | undefined;
+   if (!localRow || this.evaluateLocalAvailability(localRow, precomputedAvailability) !== 'online_usable') {
+    throw new Error('接受版本的本地目录在事务期间已失效，已中止自动复用接受。');
+   }
+   preverifiedOnlineLocalWorkId = result.localWorkId;
+  }
   const key=`${RULE}:source:${sourceId}`;
   const evidence=JSON.stringify(result);
   this.db.prepare(`INSERT INTO archive_catalog_work_decisions(decision_key,kind,work_id,local_work_id,source_work_id,reason,payload_json)
@@ -396,6 +411,13 @@ export class LocalSourceReuseService {
   if(tasks.some(t=>['claimed','downloading'].includes(t.status)))return;
   const snapshot=this.db.prepare(`SELECT ${localVersionSql('l')} AS snapshot FROM archive_catalog_local_works l WHERE l.id=?`).get(result.localWorkId) as {snapshot:string};
   const fingerprint=createHash('sha256').update(snapshot.snapshot).digest('hex');
-  new ArchiveLocalFulfillmentService(this.db).accept({decisionKey:`${key}:accept:${fingerprint}`,sourceWorkId:sourceId,localWorkId:result.localWorkId,taskIds:tasks.map(t=>t.id),reason:result.reason});
+  new ArchiveLocalFulfillmentService(this.db).accept({
+   decisionKey:`${key}:accept:${fingerprint}`,
+   sourceWorkId:sourceId,
+   localWorkId:result.localWorkId,
+   taskIds:tasks.map(t=>t.id),
+   reason:result.reason,
+   preverifiedOnlineLocalWorkId
+  });
  }
 }

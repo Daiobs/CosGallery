@@ -19,9 +19,16 @@ import { imageGenerationLimit, videoGenerationLimit } from '../services/media-ge
 import { isStoragePersistentWritable } from '../db/database-open-guard.js';
 import { storageService } from '../services/storage-service.js';
 import { VolumeAvailabilityError, volumeResolver } from '../services/volume-resolver.js';
+import { ServiceShuttingDownError, shutdownCoordinator } from '../services/shutdown-coordinator.js';
 
 // Singleflight is per actual output, independent of the URL used to request it.
 const inflightGenerations = new Map<string, Promise<void>>();
+
+export async function waitForInflightLazyGenerations(): Promise<void> {
+  while (inflightGenerations.size > 0) {
+    await Promise.allSettled([...inflightGenerations.values()]);
+  }
+}
 type SendDerivativeResult = 'sent' | 'aborted';
 class DerivativeRecordNotFoundError extends Error {}
 class DerivativeVersionChangedError extends Error {}
@@ -64,34 +71,48 @@ function sendError(response: express.Response, status: number, message: string, 
 }
 
 function queueLazyGeneration(output: string, requestedPath: string, kind: DerivativeKind, mediaType: MediaType, expectedId: number, expectedVersion: string, validateScope?:()=>void): Promise<void> {
+  if (shutdownCoordinator.isDraining()) {
+    return Promise.reject(new ServiceShuttingDownError('Server is shutting down; derivative generation cancelled.'));
+  }
   const pending = inflightGenerations.get(output);
   if (pending) return pending;
   const queueLimit = mediaType === 'video' ? videoGenerationLimit : imageGenerationLimit;
-  const work = queueLimit(() => maintenanceOperationLock.runGeneration(async () => {
-    const record = findCurrentImageRecord(requestedPath, kind, expectedId);
-    if (!record) throw new DerivativeRecordNotFoundError();
-    const validate = () => {
-      validateScope?.();
-      const current = findCurrentImageRecord(requestedPath, kind, expectedId);
-      if (!current) throw new DerivativeRecordNotFoundError();
-      if (imageDerivativeVersion(current, kind) !== expectedVersion || current.relative_path !== record.relative_path) throw new DerivativeVersionChangedError();
-    };
-    validate();
-    if (await hasCurrentDerivative(output, imageDerivativeVersion(record, kind))) return;
-    const { absolutePath: source } = volumeResolver.assertOnlineLocalPathForImage(record);
-    // Before AVIF inspection / codec work; the writer checks again after taking
-    // the output lease and before publication. Hot reliable A never stats B.
-    const sourceStat = await fs.stat(source);
-    validate();
-    if (derivativeSourceVersion(sourceStat.size, sourceStat.mtimeMs) !== derivativeSourceVersion(record.file_size, record.mtime_ms)) throw new SourceIndexOutdatedError();
-    log.info('Lazy derivative generate', { kind, file: requestedPath, source: record.relative_path });
-    const expectation = { expectedVersion, validate };
-    if (kind === 'thumbnail') {
-      await generateThumbnailDerivative(source, record.relative_path, false, { thumbnailPath: record.thumbnail_path }, expectation);
-    } else {
-      await generatePreviewDerivative(source, record.relative_path, false, { previewPath: record.preview_path }, expectation);
+  const work = queueLimit(() => {
+    if (shutdownCoordinator.isDraining()) {
+      throw new ServiceShuttingDownError('Server is shutting down; queued derivative generation cancelled.');
     }
-  }));
+    return maintenanceOperationLock.runGeneration(async () => {
+      if (shutdownCoordinator.isDraining()) {
+        throw new ServiceShuttingDownError('Server is shutting down; derivative generation cancelled.');
+      }
+      const record = findCurrentImageRecord(requestedPath, kind, expectedId);
+      if (!record) throw new DerivativeRecordNotFoundError();
+      const validate = () => {
+        if (shutdownCoordinator.isDraining()) {
+          throw new ServiceShuttingDownError('Server is shutting down; derivative generation cancelled.');
+        }
+        validateScope?.();
+        const current = findCurrentImageRecord(requestedPath, kind, expectedId);
+        if (!current) throw new DerivativeRecordNotFoundError();
+        if (imageDerivativeVersion(current, kind) !== expectedVersion || current.relative_path !== record.relative_path) throw new DerivativeVersionChangedError();
+      };
+      validate();
+      if (await hasCurrentDerivative(output, imageDerivativeVersion(record, kind))) return;
+      const { absolutePath: source } = volumeResolver.assertOnlineLocalPathForImage(record);
+      // Before AVIF inspection / codec work; the writer checks again after taking
+      // the output lease and before publication. Hot reliable A never stats B.
+      const sourceStat = await fs.stat(source);
+      validate();
+      if (derivativeSourceVersion(sourceStat.size, sourceStat.mtimeMs) !== derivativeSourceVersion(record.file_size, record.mtime_ms)) throw new SourceIndexOutdatedError();
+      log.info('Lazy derivative generate', { kind, file: requestedPath, source: record.relative_path });
+      const expectation = { expectedVersion, validate };
+      if (kind === 'thumbnail') {
+        await generateThumbnailDerivative(source, record.relative_path, false, { thumbnailPath: record.thumbnail_path }, expectation);
+      } else {
+        await generatePreviewDerivative(source, record.relative_path, false, { previewPath: record.preview_path }, expectation);
+      }
+    });
+  });
   let tracked: Promise<void>;
   tracked = work.finally(() => {
     if (inflightGenerations.get(output) === tracked) inflightGenerations.delete(output);
@@ -167,7 +188,8 @@ async function serveKnownDerivative(
   } catch (error) {
     if (response.headersSent || response.destroyed || response.writableEnded || request.aborted || isConnectionTerminationError(error)) return;
     if (error instanceof DerivativeScopeError) throw error.cause;
-    if (error instanceof VolumeAvailabilityError) {
+    if (error instanceof ServiceShuttingDownError) sendError(response, error.status, error.message, error.code);
+    else if (error instanceof VolumeAvailabilityError) {
       applyDerivativeErrorHeaders(response);
       response.status(error.status).json(error.toResponseBody({ redactVolumeDetails: options?.redactVolumeDetails }));
     } else if (error instanceof DerivativeRecordNotFoundError) sendError(response, 404, 'Derivative not found.');

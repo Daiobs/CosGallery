@@ -249,6 +249,7 @@ describe.sequential('Wave 6 PR #6A: StorageVolume foundation, 000034 migration &
     await fs.rm(path.join(through033Dir, '000035_archive_fulfillments_local_work_index.sql'));
     await fs.rm(path.join(through033Dir, '000036_post_wave6_rsi_indexes_and_source_reuse.sql'));
     await fs.rm(path.join(through033Dir, '000037_local_advertisement_rules.sql'));
+    await fs.rm(path.join(through033Dir, '000038_post_pr34_rsi_json_safety_and_indexes.sql'));
 
     const dbPath = path.join(dbDir, 'gallery.sqlite');
     runStartupMigrations({ databasePath: dbPath, migrationsDirectory: through033Dir });

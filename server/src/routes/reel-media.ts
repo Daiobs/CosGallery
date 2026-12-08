@@ -13,10 +13,17 @@ import { scannerService } from '../services/scanner-service.js';
 import { isStoragePersistentWritable } from '../db/database-open-guard.js';
 import { storageService } from '../services/storage-service.js';
 import { VolumeAvailabilityError, volumeResolver } from '../services/volume-resolver.js';
+import { ServiceShuttingDownError, shutdownCoordinator } from '../services/shutdown-coordinator.js';
 import { sendUnexpectedError } from '../middleware/http-errors.js';
 import { serveDerivativeForImage } from './lazy-derivatives.js';
 
 const remuxes = new Map<string, Promise<void>>();
+
+export async function waitForInflightReelRemuxes(): Promise<void> {
+  while (remuxes.size > 0) {
+    await Promise.allSettled([...remuxes.values()]);
+  }
+}
 
 export async function serveReelPreview(request:express.Request,response:express.Response,mediaId:number,identity: Exclude<VideoPlaybackIdentity, 'post'> = 'media'):Promise<void>{
   try {
@@ -95,14 +102,31 @@ export async function serveReelMedia(request: express.Request, response: express
 
       let pending = remuxes.get(primaryRemux.output);
       if (!pending) {
-        const work = videoGenerationLimit(() => maintenanceOperationLock.runGeneration(async () => {
-          validate();
-          const { absolutePath: source } = volumeResolver.assertOnlineLocalPathForImage(initial);
-          const stat = await fs.stat(source);
-          validate();
-          if (derivativeSourceVersion(stat.size, stat.mtimeMs) !== derivativeSourceVersion(initial.file_size, initial.mtime_ms)) throw new SourceIndexOutdatedError();
-          await writeVersionedDerivative(source, primaryRemux.output, 'preview', primaryRemux.mediaType, false, temporary => writeReelRemux(source, temporary), { expectedVersion: primaryRemux.version, validate });
-        }));
+        if (shutdownCoordinator.isDraining()) {
+          throw new ServiceShuttingDownError('Server is shutting down; video remux cancelled.');
+        }
+        const work = videoGenerationLimit(() => {
+          if (shutdownCoordinator.isDraining()) {
+            throw new ServiceShuttingDownError('Server is shutting down; queued video remux cancelled.');
+          }
+          return maintenanceOperationLock.runGeneration(async () => {
+            if (shutdownCoordinator.isDraining()) {
+              throw new ServiceShuttingDownError('Server is shutting down; video remux cancelled.');
+            }
+            const validateDuringRemux = () => {
+              if (shutdownCoordinator.isDraining()) {
+                throw new ServiceShuttingDownError('Server is shutting down; video remux cancelled.');
+              }
+              validate();
+            };
+            validateDuringRemux();
+            const { absolutePath: source } = volumeResolver.assertOnlineLocalPathForImage(initial);
+            const stat = await fs.stat(source);
+            validateDuringRemux();
+            if (derivativeSourceVersion(stat.size, stat.mtimeMs) !== derivativeSourceVersion(initial.file_size, initial.mtime_ms)) throw new SourceIndexOutdatedError();
+            await writeVersionedDerivative(source, primaryRemux.output, 'preview', primaryRemux.mediaType, false, temporary => writeReelRemux(source, temporary), { expectedVersion: primaryRemux.version, validate: validateDuringRemux });
+          });
+        });
         pending = work.finally(() => { if (remuxes.get(primaryRemux.output) === pending) remuxes.delete(primaryRemux.output); });
         remuxes.set(primaryRemux.output, pending);
       }
@@ -122,7 +146,8 @@ export async function serveReelMedia(request: express.Request, response: express
   } catch (error) {
     if (response.headersSent || response.destroyed || response.writableEnded || request.aborted || terminated(error)) return;
     applyDerivativeErrorHeaders(response);
-    if (error instanceof VolumeAvailabilityError) response.status(error.status).json(error.toResponseBody());
+    if (error instanceof ServiceShuttingDownError) response.status(error.status).json({ code: error.code, message: error.message });
+    else if (error instanceof VolumeAvailabilityError) response.status(error.status).json(error.toResponseBody());
     else if (error instanceof ReelPlaybackError) response.status(error.status).json({ code: error.code, message: error.message });
     else if (error instanceof SourceIndexOutdatedError) response.status(409).json({ code: error.code, message: error.message });
     else if (error && typeof error === 'object' && 'status' in error && error.status === 416) response.status(416).json({ code: 'INVALID_RANGE', message: 'Requested media range is not satisfiable.' });

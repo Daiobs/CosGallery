@@ -700,6 +700,227 @@ export function evaluateStagingCapability(
   };
 }
 
+async function hasValidDirectAncestorsAsync(
+  targetPath: string,
+  pathImpl: typeof path.win32 | typeof path.posix
+): Promise<boolean> {
+  let cursor = pathImpl.dirname(targetPath);
+  for (;;) {
+    try {
+      const st = await fs.promises.lstat(cursor, { bigint: true });
+      if (!st.isDirectory() || st.isSymbolicLink()) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+    const parent = pathImpl.dirname(cursor);
+    if (!parent || parent === cursor) {
+      return true;
+    }
+    cursor = parent;
+  }
+}
+
+async function inspectStagingPathForReadinessAsync(
+  rootStat: fs.BigIntStats,
+  stagingPath: string,
+  options: { requireExists: boolean; requireWrite: boolean }
+): Promise<StagingPathInspectionIssue> {
+  const isWindowsStyle = process.platform === 'win32' || /^[A-Za-z]:[\\/]|^\\\\/.test(stagingPath);
+  const pathImpl = isWindowsStyle ? path.win32 : path.posix;
+
+  try {
+    const wst = await fs.promises.lstat(stagingPath, { bigint: true });
+    if (!wst.isDirectory() || wst.isSymbolicLink()) {
+      return 'symlink_or_non_dir';
+    }
+    if (!(await hasValidDirectAncestorsAsync(stagingPath, pathImpl))) {
+      return 'symlink_or_non_dir';
+    }
+    try {
+      await fs.promises.access(
+        stagingPath,
+        options.requireWrite ? fs.constants.R_OK | fs.constants.W_OK : fs.constants.R_OK
+      );
+    } catch {
+      return 'inaccessible';
+    }
+    return wst.dev === rootStat.dev ? 'ok' : 'cross_device';
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+    if (code !== 'ENOENT') {
+      return 'inaccessible';
+    }
+  }
+
+  let cursor = pathImpl.dirname(stagingPath);
+  for (;;) {
+    try {
+      const pst = await fs.promises.lstat(cursor, { bigint: true });
+      if (!pst.isDirectory() || pst.isSymbolicLink()) {
+        return 'symlink_or_non_dir';
+      }
+      if (!(await hasValidDirectAncestorsAsync(cursor, pathImpl))) {
+        return 'symlink_or_non_dir';
+      }
+      if (pst.dev !== rootStat.dev) {
+        return 'cross_device';
+      }
+      if (options.requireExists) {
+        return 'missing_directory';
+      }
+      if (options.requireWrite) {
+        try {
+          await fs.promises.access(cursor, fs.constants.W_OK);
+        } catch {
+          return 'inaccessible';
+        }
+      }
+      return 'ok';
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+      if (code !== 'ENOENT') {
+        return 'inaccessible';
+      }
+    }
+    const parent = pathImpl.dirname(cursor);
+    if (!parent || parent === cursor) {
+      return options.requireExists ? 'missing_directory' : 'inaccessible';
+    }
+    cursor = parent;
+  }
+}
+
+export async function evaluateStagingCapabilityAsync(
+  database: DatabaseSync,
+  info: VolumeRuntimeInfo
+): Promise<VolumeStagingCapability> {
+  if (info.volume.is_enabled === 0 || info.state === 'disabled') {
+    const reason = '存储卷已停用：暂停同步与写入（冻结只读）。';
+    return {
+      localAdmissionReady: false,
+      stage3ArchiveReady: false,
+      stagingConfigured: false,
+      canDirectWebIngest: false,
+      webIngestDisabledReason: reason,
+      stage3DisabledReason: reason
+    };
+  }
+
+  if (!info.online || info.blocked) {
+    const reason = info.sanitizedReason
+      ? sanitizeHostPathsInMessage(info.sanitizedReason)
+      : '目标存储卷当前离线或受阻，暂不可入库。';
+    return {
+      localAdmissionReady: false,
+      stage3ArchiveReady: false,
+      stagingConfigured: false,
+      canDirectWebIngest: false,
+      webIngestDisabledReason: reason,
+      stage3DisabledReason: reason
+    };
+  }
+
+  if (!info.writable || info.volume.is_writable === 0 || info.volume.access_mode !== 'read_write') {
+    return {
+      localAdmissionReady: false,
+      stage3ArchiveReady: false,
+      stagingConfigured: false,
+      canDirectWebIngest: false,
+      webIngestDisabledReason: '存储卷为只读归档模式，不支持入库写入。',
+      stage3DisabledReason: '存储卷为只读归档模式，不支持压缩包入库写入。'
+    };
+  }
+
+  const effectiveRoot = resolveEffectiveRoot(info.volume);
+  const effectiveWaitingRoot =
+    info.volume.waiting_root_path
+    ?? (info.volume.is_primary === 1 ? readPrimaryWaitingRoot(database, effectiveRoot) : null);
+  const effectiveProcessingRoot =
+    info.volume.processing_root_path
+    ?? (info.volume.is_primary === 1 ? readPrimaryProcessingRoot(database, effectiveRoot) : null);
+
+  let rootStat: fs.BigIntStats | null = null;
+  try {
+    const st = await fs.promises.lstat(effectiveRoot, { bigint: true });
+    if (st.isDirectory() && !st.isSymbolicLink()) {
+      rootStat = st;
+    }
+  } catch {
+    rootStat = null;
+  }
+
+  if (!rootStat) {
+    const reason = '目标存储卷根目录当前不可访问，暂不可入库。';
+    return {
+      localAdmissionReady: false,
+      stage3ArchiveReady: false,
+      stagingConfigured: false,
+      canDirectWebIngest: false,
+      webIngestDisabledReason: reason,
+      stage3DisabledReason: reason
+    };
+  }
+
+  const [waitIssue, procIssue] = await Promise.all([
+    effectiveWaitingRoot
+      ? inspectStagingPathForReadinessAsync(rootStat, effectiveWaitingRoot, {
+          requireExists: true,
+          requireWrite: false
+        })
+      : Promise.resolve(null),
+    effectiveProcessingRoot
+      ? inspectStagingPathForReadinessAsync(rootStat, effectiveProcessingRoot, {
+          requireExists: false,
+          requireWrite: true
+        })
+      : Promise.resolve(null)
+  ]);
+
+  let localAdmissionReady = false;
+  let webIngestDisabledReason: string | null = null;
+  if (!effectiveWaitingRoot) {
+    webIngestDisabledReason = SECONDARY_VOLUME_WEB_INGEST_DISABLED_HINT;
+  } else if (waitIssue === 'ok') {
+    localAdmissionReady = true;
+  } else if (waitIssue === 'missing_directory') {
+    webIngestDisabledReason = '分卷等待入库目录不存在，请先创建目录或重新配置等待区后再入库。';
+  } else if (waitIssue === 'symlink_or_non_dir') {
+    webIngestDisabledReason = '分卷等待入库目录或其上级目录包含符号链接或非目录，暂不可用于网页入库。';
+  } else if (waitIssue === 'inaccessible') {
+    webIngestDisabledReason = '分卷等待入库目录不可读取，请检查目录权限后重试。';
+  } else {
+    webIngestDisabledReason =
+      info.volume.is_primary === 1
+        ? '暂存等待目录与主图库不在同一物理盘，请调整为同盘目录后启用网页直连入库。'
+        : '分卷等待入库目录与目标存储卷不在同一物理盘，请调整为同盘目录后启用网页直连入库。';
+  }
+
+  let stage3ArchiveReady = false;
+  let stage3DisabledReason: string | null = null;
+  if (!effectiveProcessingRoot) {
+    stage3DisabledReason = '尚未配置同盘处理中目录，暂不支持 Costuan 压缩包入库。';
+  } else if (procIssue === 'ok') {
+    stage3ArchiveReady = true;
+  } else if (procIssue === 'symlink_or_non_dir') {
+    stage3DisabledReason = '分卷处理中目录或其上级目录包含符号链接或非目录，暂不可用于压缩包入库。';
+  } else if (procIssue === 'inaccessible') {
+    stage3DisabledReason = '分卷处理中目录或其上级目录不可写入，请检查目录权限后重试。';
+  } else {
+    stage3DisabledReason = '分卷处理中目录与目标存储卷不在同一物理盘，无法用于压缩包入库。';
+  }
+
+  return {
+    localAdmissionReady,
+    stage3ArchiveReady,
+    stagingConfigured: localAdmissionReady && stage3ArchiveReady,
+    canDirectWebIngest: localAdmissionReady,
+    webIngestDisabledReason,
+    stage3DisabledReason
+  };
+}
+
 function readPersistedLibraryId(database: DatabaseSync): string | null {
   if (!tableExists(database, 'app_settings')) return null;
   const row = database
@@ -825,7 +1046,8 @@ export class VolumeManagementService {
     database: DatabaseSync,
     snapshot: ReturnType<typeof volumeRegistryService.probeSnapshot>,
     capacitiesByVolumeId?: Map<number, { freeBytes: number | null; totalBytes: number | null }>,
-    conflictReportOverride?: ReturnType<typeof detectCrossVolumeCreatorConflicts>
+    conflictReportOverride?: ReturnType<typeof detectCrossVolumeCreatorConflicts>,
+    stagingByVolumeId?: Map<number, VolumeStagingCapability>
   ): AdminStorageVolumesOverview {
     const conflictReport =
       conflictReportOverride
@@ -836,7 +1058,7 @@ export class VolumeManagementService {
       });
 
     const volumes: AdminStorageVolumeView[] = snapshot.volumes.map((info) => {
-      const staging = evaluateStagingCapability(database, info);
+      const staging = stagingByVolumeId?.get(info.volume.id) ?? evaluateStagingCapability(database, info);
       const effectiveRoot = resolveEffectiveRoot(info.volume);
       let freeBytes: number | null = null;
       let totalBytes: number | null = null;
@@ -936,6 +1158,7 @@ export class VolumeManagementService {
       readOnlyProbe: true
     });
     const capacitiesByVolumeId = new Map<number, { freeBytes: number | null; totalBytes: number | null }>();
+    const stagingByVolumeId = new Map<number, VolumeStagingCapability>();
     const [conflictReport] = await Promise.all([
       detectCrossVolumeCreatorConflictsAsync({
         database,
@@ -944,17 +1167,18 @@ export class VolumeManagementService {
       }),
       Promise.all(
         snapshot.volumes.map(async (info) => {
-          if (!canProbeVolumeCapacity(info)) {
-            capacitiesByVolumeId.set(info.volume.id, { freeBytes: null, totalBytes: null });
-            return;
-          }
-          const effectiveRoot = resolveEffectiveRoot(info.volume);
-          const cap = await probeVolumeCapacityAsync(info.volume.id, effectiveRoot);
+          const [staging, cap] = await Promise.all([
+            evaluateStagingCapabilityAsync(database, info),
+            canProbeVolumeCapacity(info)
+              ? probeVolumeCapacityAsync(info.volume.id, resolveEffectiveRoot(info.volume))
+              : Promise.resolve({ freeBytes: null, totalBytes: null })
+          ]);
+          stagingByVolumeId.set(info.volume.id, staging);
           capacitiesByVolumeId.set(info.volume.id, cap);
         })
       )
     ]);
-    return this.buildAdminOverviewFromSnapshot(database, snapshot, capacitiesByVolumeId, conflictReport);
+    return this.buildAdminOverviewFromSnapshot(database, snapshot, capacitiesByVolumeId, conflictReport, stagingByVolumeId);
   }
 
   async createVolume(
