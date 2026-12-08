@@ -150,33 +150,32 @@ export class LocalFolderAdmissionService {
       };
     }
 
-    const snapshot = volumeRegistryService.probeSnapshot(this.db, {
-      fullIdentityPreflight: false,
-      requireVerifiedIdentity: true,
-      readOnlyProbe: true,
-      includeBackupProbe: false,
-      includeIndexedCounts: false
-    });
-    if (!snapshot.hydrated) {
-      if (cmp(path.resolve(plan.galleryRoot)) !== cmp(path.resolve(this.galleryRoot))) {
-        throw Error('Plan gallery differs from configured gallery');
-      }
-      return {
-        volumeId: plan.targetVolumeId ?? savedVolId ?? PRIMARY_VOLUME_ID,
-        volumeUuid: plan.targetVolumeUuid ?? savedVolUuid ?? null,
-        liveGalleryRoot: path.resolve(this.galleryRoot),
-        waitingRootPath: null,
-        isRebound: false
-      };
-    }
-
     const matchedByPath = resolveVolumeIdByRootPath(this.db, plan.galleryRoot);
     const effectiveVolumeId =
       plan.targetVolumeId
       ?? savedVolId
       ?? (matchedByPath.matched ? matchedByPath.volumeId : PRIMARY_VOLUME_ID);
     const expectedUuid = plan.targetVolumeUuid ?? savedVolUuid ?? null;
-    const info = snapshot.volumes.find((entry) => entry.volume.id === effectiveVolumeId);
+    const hasAnyVolumeRows = Boolean(this.db.prepare('SELECT 1 FROM storage_volumes LIMIT 1').get());
+    if (!hasAnyVolumeRows) {
+      if (cmp(path.resolve(plan.galleryRoot)) !== cmp(path.resolve(this.galleryRoot))) {
+        throw Error('Plan gallery differs from configured gallery');
+      }
+      return {
+        volumeId: effectiveVolumeId,
+        volumeUuid: expectedUuid,
+        liveGalleryRoot: path.resolve(this.galleryRoot),
+        waitingRootPath: null,
+        isRebound: false
+      };
+    }
+    const info = volumeRegistryService.probeVolumeById(this.db, effectiveVolumeId, {
+      fullIdentityPreflight: false,
+      requireVerifiedIdentity: true,
+      readOnlyProbe: true,
+      includeBackupProbe: false,
+      includeIndexedCounts: false
+    });
     if (!info) {
       throw new AdmissionPlanVolumeMismatchError(
         `入库计划指向的存储卷 #${effectiveVolumeId} 不存在，无法继续原计划。`

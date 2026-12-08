@@ -821,6 +821,29 @@ CREATE TABLE IF NOT EXISTS archive_catalog_source_reuse_entries (
 );
 CREATE INDEX IF NOT EXISTS idx_source_reuse_entries_order
   ON archive_catalog_source_reuse_entries(collection_id DESC, entry_index ASC);
+CREATE INDEX IF NOT EXISTS idx_source_reuse_entries_order_creator
+  ON archive_catalog_source_reuse_entries(collection_id DESC, entry_index ASC, creator_id);
+
+CREATE INDEX IF NOT EXISTS idx_admission_web_batches_active_state
+  ON local_admission_web_batches(state)
+  WHERE state IN ('queued', 'running');
+CREATE INDEX IF NOT EXISTS idx_admission_web_collections_active_state
+  ON local_admission_web_collections(state)
+  WHERE state IN ('queued', 'running');
+CREATE INDEX IF NOT EXISTS idx_admission_web_batches_created_order
+  ON local_admission_web_batches(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_admission_web_batches_lower_input_root
+  ON local_admission_web_batches(lower(input_root))
+  WHERE confirmed_json IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_admission_web_batches_prev_collection
+  ON local_admission_web_batches(json_extract(context_json, '$.previousCollectionId'))
+  WHERE json_valid(context_json);
+CREATE INDEX IF NOT EXISTS idx_admission_plans_creator_id
+  ON archive_local_admission_plans(json_extract(payload_json, '$.creatorId'))
+  WHERE json_valid(payload_json);
+CREATE INDEX IF NOT EXISTS idx_admission_plans_lower_input_root
+  ON archive_local_admission_plans(lower(json_extract(payload_json, '$.inputRoot')))
+  WHERE json_valid(payload_json);
 
 CREATE TRIGGER IF NOT EXISTS trg_source_reuse_entries_ai
 AFTER INSERT ON archive_catalog_collections
@@ -831,23 +854,28 @@ BEGIN
   INSERT OR REPLACE INTO archive_catalog_source_reuse_entries(collection_id, entry_index, creator_id, entry_json)
   SELECT NEW.id, CAST(je.key AS INTEGER), NEW.creator_id, je.value
   FROM json_each(NEW.metadata_json, '$.localSourceReuse') AS je
-  WHERE json_type(je.value) = 'object'
-    AND json_type(je.value, '$.sourceOrder') IN ('text', 'integer', 'real')
-    AND json_type(je.value, '$.rawTitle') = 'text'
-    AND json_type(je.value, '$.normalizedTitle') = 'text'
-    AND json_type(je.value, '$.reason') = 'text'
-    AND json_type(je.value, '$.satisfied') IN ('true', 'false')
-    AND json_type(je.value, '$.ruleVersion') IN ('text', 'integer', 'real')
-    AND (json_type(je.value, '$.workId') IS NULL OR json_type(je.value, '$.workId') IN ('integer', 'real'))
-    AND (json_type(je.value, '$.localWorkId') IS NULL OR json_type(je.value, '$.localWorkId') IN ('integer', 'real'))
-    AND json_type(je.value, '$.status') = 'text'
-    AND (
-      json_extract(je.value, '$.status') = 'review'
-      OR (
-        json_extract(je.value, '$.status') IN ('reuse', 'existing')
-        AND json_type(je.value, '$.satisfied') = 'true'
+  WHERE je.type = 'object'
+    AND CASE
+      WHEN je.type = 'object' AND json_valid(je.value) THEN (
+        json_type(je.value, '$.sourceOrder') IN ('text', 'integer', 'real')
+        AND json_type(je.value, '$.rawTitle') = 'text'
+        AND json_type(je.value, '$.normalizedTitle') = 'text'
+        AND json_type(je.value, '$.reason') = 'text'
+        AND json_type(je.value, '$.satisfied') IN ('true', 'false')
+        AND json_type(je.value, '$.ruleVersion') IN ('text', 'integer', 'real')
+        AND (json_type(je.value, '$.workId') IS NULL OR json_type(je.value, '$.workId') IN ('integer', 'real'))
+        AND (json_type(je.value, '$.localWorkId') IS NULL OR json_type(je.value, '$.localWorkId') IN ('integer', 'real'))
+        AND json_type(je.value, '$.status') = 'text'
+        AND (
+          json_extract(je.value, '$.status') = 'review'
+          OR (
+            json_extract(je.value, '$.status') IN ('reuse', 'existing')
+            AND json_type(je.value, '$.satisfied') = 'true'
+          )
+        )
       )
-    );
+      ELSE 0
+    END = 1;
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_source_reuse_entries_au
@@ -866,23 +894,28 @@ BEGIN
       ELSE '[]'
     END
   ) AS je
-  WHERE json_type(je.value) = 'object'
-    AND json_type(je.value, '$.sourceOrder') IN ('text', 'integer', 'real')
-    AND json_type(je.value, '$.rawTitle') = 'text'
-    AND json_type(je.value, '$.normalizedTitle') = 'text'
-    AND json_type(je.value, '$.reason') = 'text'
-    AND json_type(je.value, '$.satisfied') IN ('true', 'false')
-    AND json_type(je.value, '$.ruleVersion') IN ('text', 'integer', 'real')
-    AND (json_type(je.value, '$.workId') IS NULL OR json_type(je.value, '$.workId') IN ('integer', 'real'))
-    AND (json_type(je.value, '$.localWorkId') IS NULL OR json_type(je.value, '$.localWorkId') IN ('integer', 'real'))
-    AND json_type(je.value, '$.status') = 'text'
-    AND (
-      json_extract(je.value, '$.status') = 'review'
-      OR (
-        json_extract(je.value, '$.status') IN ('reuse', 'existing')
-        AND json_type(je.value, '$.satisfied') = 'true'
+  WHERE je.type = 'object'
+    AND CASE
+      WHEN je.type = 'object' AND json_valid(je.value) THEN (
+        json_type(je.value, '$.sourceOrder') IN ('text', 'integer', 'real')
+        AND json_type(je.value, '$.rawTitle') = 'text'
+        AND json_type(je.value, '$.normalizedTitle') = 'text'
+        AND json_type(je.value, '$.reason') = 'text'
+        AND json_type(je.value, '$.satisfied') IN ('true', 'false')
+        AND json_type(je.value, '$.ruleVersion') IN ('text', 'integer', 'real')
+        AND (json_type(je.value, '$.workId') IS NULL OR json_type(je.value, '$.workId') IN ('integer', 'real'))
+        AND (json_type(je.value, '$.localWorkId') IS NULL OR json_type(je.value, '$.localWorkId') IN ('integer', 'real'))
+        AND json_type(je.value, '$.status') = 'text'
+        AND (
+          json_extract(je.value, '$.status') = 'review'
+          OR (
+            json_extract(je.value, '$.status') IN ('reuse', 'existing')
+            AND json_type(je.value, '$.satisfied') = 'true'
+          )
+        )
       )
-    );
+      ELSE 0
+    END = 1;
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_source_reuse_entries_ad

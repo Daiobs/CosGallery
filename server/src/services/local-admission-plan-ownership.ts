@@ -58,7 +58,7 @@ function owners(db: DatabaseSync, scope: Scope): Owner[] {
     json_extract(item.value,'$.targetPath') target
     FROM archive_local_admission_plans p JOIN archive_local_admission_items a ON a.plan_id=p.plan_id
     JOIN json_each(p.payload_json,'$.items') item ON json_extract(item.value,'$.key')=a.item_key
-    WHERE p.plan_id<>? AND json_extract(p.payload_json,'$.creatorId')=?
+    WHERE p.plan_id<>? AND json_valid(p.payload_json) AND json_extract(p.payload_json,'$.creatorId')=?
       AND a.state IN ('planned','move_intent','files_verified','indexed','completed')`
     )
     .all(scope.planId, scope.creatorId)

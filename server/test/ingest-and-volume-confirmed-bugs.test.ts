@@ -422,10 +422,11 @@ describe.sequential('Confirmed Backend Ingest & Multi-Volume Bug Regressions', (
       env.volumeRegistryService.probeSnapshot(env.db, { includeIndexedCounts: true });
 
       const probeCalls: Array<{ inTx: boolean; options: unknown }> = [];
-      const origProbe = env.volumeRegistryService.probeSnapshot.bind(env.volumeRegistryService);
-      vi.spyOn(env.volumeRegistryService, 'probeSnapshot').mockImplementation((dbArg, opts) => {
+      const fullSnapshotSpy = vi.spyOn(env.volumeRegistryService, 'probeSnapshot');
+      const origProbeById = env.volumeRegistryService.probeVolumeById.bind(env.volumeRegistryService);
+      vi.spyOn(env.volumeRegistryService, 'probeVolumeById').mockImplementation((dbArg, volumeId, opts) => {
         probeCalls.push({ inTx: (dbArg ?? env.db).isTransaction, options: opts });
-        return origProbe(dbArg, opts);
+        return origProbeById(dbArg, volumeId, opts);
       });
 
       const catalog = new ArchiveCatalogService(env.db);
@@ -441,6 +442,7 @@ describe.sequential('Confirmed Backend Ingest & Multi-Volume Bug Regressions', (
 
       expect(importOutcome.matchedCreators).toBe(1);
       expect(importOutcome.importedWorks).toBe(1);
+      expect(fullSnapshotSpy).not.toHaveBeenCalled();
       expect(probeCalls.length).toBeGreaterThan(0);
       expect(probeCalls.every((call) => call.inTx === false)).toBe(true);
       expect(

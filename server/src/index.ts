@@ -25,6 +25,8 @@ import { isStoragePersistentWritable } from "./db/database-open-guard.js";
 import { armRecentValidationStampHandoff } from "./db/migration.js";
 import { collectionRepository, scanRunRepository } from "./db/repositories.js";
 import { registerLocalAdmissionWebDrainHook } from "./routes/local-admission-web-routes.js";
+import { waitForInflightLazyGenerations } from "./routes/lazy-derivatives.js";
+import { waitForInflightReelRemuxes } from "./routes/reel-media.js";
 import { log } from "./services/log-service.js";
 import { localIngestService } from "./services/local-ingest-service.js";
 import { localIngestSettingsService } from "./services/local-ingest-settings-service.js";
@@ -156,6 +158,12 @@ async function bootstrap(): Promise<void> {
     priority: SHUTDOWN_HOOK_PRIORITY.DRAIN_WORK
   });
   shutdownCoordinator.registerDrainHook("local-ingest", () => localIngestService.waitForIdle(), {
+    priority: SHUTDOWN_HOOK_PRIORITY.DRAIN_WORK
+  });
+  shutdownCoordinator.registerDrainHook("lazy-derivatives", () => waitForInflightLazyGenerations(), {
+    priority: SHUTDOWN_HOOK_PRIORITY.DRAIN_WORK
+  });
+  shutdownCoordinator.registerDrainHook("reel-media-remux", () => waitForInflightReelRemuxes(), {
     priority: SHUTDOWN_HOOK_PRIORITY.DRAIN_WORK
   });
   shutdownCoordinator.registerDrainHook(

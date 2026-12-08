@@ -1088,12 +1088,16 @@ function buildFolderSummary(
     };
   }
 
-  const preferredAvatarImageId = folder.avatar_image_id ?? imageRepository.getLatestFolderImageId(folder.id);
-  let avatar = preferredAvatarImageId ? imageRepository.getImageDetail(preferredAvatarImageId, undefined, true) : undefined;
+  const readUsableAvatarImage = (imageId: number | null | undefined): ImageRecord | undefined => {
+    if (!imageId) return undefined;
+    const candidate = imageRepository.getById(imageId);
+    if (!candidate || candidate.is_deleted || candidate.is_trashed) return undefined;
+    return candidate;
+  };
 
+  let avatar = readUsableAvatarImage(folder.avatar_image_id);
   if (!avatar) {
-    const fallbackAvatarImageId = imageRepository.getLatestFolderImageId(folder.id);
-    avatar = fallbackAvatarImageId ? imageRepository.getImageDetail(fallbackAvatarImageId, undefined, true) : undefined;
+    avatar = readUsableAvatarImage(imageRepository.getLatestFolderImageId(folder.id));
   }
 
   return {
@@ -1115,7 +1119,9 @@ function buildFolderSummary(
     latestImageMtimeMs: folder.latest_image_mtime_ms,
     hasAvatarStory: Boolean(folder.has_avatar_story),
     avatarImageId: avatar?.id ?? null,
-    avatarUrl: avatar ? mapImageDetail(avatar).thumbnailUrl : null
+    avatarUrl: avatar?.thumbnail_path
+      ? toPublicMediaUrl('/thumbnails', avatar.thumbnail_path, imageDerivativeVersion(avatar, 'thumbnail'))
+      : null
   };
 }
 
@@ -2480,7 +2486,12 @@ export const galleryService = {
     let detail = imageRepository.getImageDetail(post.id, mediaType, false, defaultFolderImageOrder);
     if (!detail) {
       const avatarDetail = imageRepository.getImageDetail(post.id, mediaType, true, defaultFolderImageOrder);
-      if (avatarDetail && avatarDetail.folderAvatarImageId === avatarDetail.id) {
+      const matchesFolderAvatar = Boolean(
+        avatarDetail &&
+          avatarDetail.folderAvatarImageId != null &&
+          avatarDetail.mediaItems?.some((item) => item.imageId === avatarDetail.folderAvatarImageId)
+      );
+      if (avatarDetail && matchesFolderAvatar) {
         detail = avatarDetail;
       }
     }

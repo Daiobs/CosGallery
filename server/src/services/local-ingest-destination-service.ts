@@ -167,24 +167,44 @@ export class LocalIngestDestinationService {
         enforceRuntimeState: false
       };
     }
-    const snapshot = existingSnapshot ?? volumeRegistryService.probeSnapshot(this.database, {
-      fullIdentityPreflight: false,
-      requireVerifiedIdentity: true,
-      readOnlyProbe: true,
-      includeBackupProbe: false,
-      includeIndexedCounts: false
-    });
-    if (!snapshot.hydrated) {
-      return {
-        volumeId,
-        volumeUuid: undefined,
-        volumeName: undefined,
-        rootPath: this.libraryRoot,
-        info: null,
-        enforceRuntimeState: false
-      };
+    let info: VolumeRuntimeInfo | null = null;
+    let hasSecondary = false;
+    if (existingSnapshot) {
+      if (!existingSnapshot.hydrated) {
+        return {
+          volumeId,
+          volumeUuid: undefined,
+          volumeName: undefined,
+          rootPath: this.libraryRoot,
+          info: null,
+          enforceRuntimeState: false
+        };
+      }
+      info = existingSnapshot.volumes.find((entry) => entry.volume.id === volumeId) ?? null;
+      hasSecondary = existingSnapshot.volumes.some((entry) => entry.volume.id !== PRIMARY_VOLUME_ID);
+    } else {
+      const volumeRows = this.database
+        .prepare('SELECT id FROM storage_volumes')
+        .all() as Array<{ id: number }>;
+      if (volumeRows.length === 0) {
+        return {
+          volumeId,
+          volumeUuid: undefined,
+          volumeName: undefined,
+          rootPath: this.libraryRoot,
+          info: null,
+          enforceRuntimeState: false
+        };
+      }
+      hasSecondary = volumeRows.some((row) => Number(row.id) !== PRIMARY_VOLUME_ID);
+      info = volumeRegistryService.probeVolumeById(this.database, volumeId, {
+        fullIdentityPreflight: false,
+        requireVerifiedIdentity: true,
+        readOnlyProbe: true,
+        includeBackupProbe: false,
+        includeIndexedCounts: false
+      }) ?? null;
     }
-    const info = snapshot.volumes.find((entry) => entry.volume.id === volumeId) ?? null;
     if (!info) {
       return {
         volumeId,
@@ -195,7 +215,6 @@ export class LocalIngestDestinationService {
         enforceRuntimeState: true
       };
     }
-    const hasSecondary = snapshot.volumes.some((entry) => entry.volume.id !== PRIMARY_VOLUME_ID);
     const isPlaceholder = info.volume.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER;
     // Preserve legacy isolated unit tests that construct LocalIngestDestinationService(db, customTmpRoot)
     // when storage_volumes only holds a single primary row pointing at a different default root.
@@ -245,14 +264,10 @@ export class LocalIngestDestinationService {
         rootPath: this.libraryRoot
       };
     }
-    const snapshot = volumeRegistryService.probeSnapshot(this.database, {
-      fullIdentityPreflight: false,
-      requireVerifiedIdentity: true,
-      readOnlyProbe: true,
-      includeBackupProbe: false,
-      includeIndexedCounts: false
-    });
-    if (!snapshot.hydrated) {
+    const volumeRows = this.database
+      .prepare('SELECT id, is_default_ingest_target FROM storage_volumes')
+      .all() as Array<{ id: number; is_default_ingest_target: number }>;
+    if (volumeRows.length === 0) {
       if (requestedVolumeId !== undefined && requestedVolumeId !== PRIMARY_VOLUME_ID) {
         throw new LocalIngestDestinationError('VOLUME_NOT_FOUND', '指定的目标存储卷不存在', 404);
       }
@@ -265,10 +280,10 @@ export class LocalIngestDestinationService {
     }
     let chosenId = requestedVolumeId;
     if (chosenId === undefined) {
-      const defaultRow = snapshot.volumes.find((entry) => entry.volume.is_default_ingest_target === 1);
-      chosenId = defaultRow?.volume.id ?? PRIMARY_VOLUME_ID;
+      const defaultRow = volumeRows.find((entry) => Number(entry.is_default_ingest_target) === 1);
+      chosenId = defaultRow ? Number(defaultRow.id) : PRIMARY_VOLUME_ID;
     }
-    const ctx = this.resolveVolumeContext(chosenId, snapshot);
+    const ctx = this.resolveVolumeContext(chosenId);
     if (!ctx.info) {
       throw new LocalIngestDestinationError('VOLUME_NOT_FOUND', '指定的目标存储卷不存在', 404);
     }
@@ -729,25 +744,20 @@ export class LocalIngestDestinationService {
       throw new LocalIngestDestinationError('TARGET_PLAN_MISSING', 'The ingest job has no persisted target plan');
     }
     let resolvedVolumeId = input.targetVolumeId ?? null;
-    let cachedSnapshot: VolumeRegistrySnapshot | undefined;
     if (resolvedVolumeId === null && tableExists(this.database, 'storage_volumes')) {
-      cachedSnapshot = volumeRegistryService.probeSnapshot(this.database, {
-        fullIdentityPreflight: false,
-        requireVerifiedIdentity: true,
-        readOnlyProbe: true,
-        includeBackupProbe: false,
-        includeIndexedCounts: false
-      });
-      if (cachedSnapshot.hydrated) {
+      const dbVolumes = this.database
+        .prepare('SELECT id, root_path FROM storage_volumes')
+        .all() as Array<{ id: number; root_path: string }>;
+      if (dbVolumes.length > 0) {
         const canonicalTarget = await canonicalizeLocalIngestPath(input.targetPath);
-        const candidates = cachedSnapshot.volumes
-          .filter((entry) => entry.volume.root_path && entry.volume.root_path !== PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER)
-          .sort((a, b) => b.volume.root_path.length - a.volume.root_path.length);
+        const candidates = dbVolumes
+          .filter((entry) => entry.root_path && entry.root_path !== PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER)
+          .sort((a, b) => b.root_path.length - a.root_path.length);
         for (const entry of candidates) {
-          const volRoot = await canonicalizeLocalIngestPath(entry.volume.root_path);
+          const volRoot = await canonicalizeLocalIngestPath(entry.root_path);
           const rel = path.relative(volRoot, canonicalTarget);
           if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
-            resolvedVolumeId = entry.volume.id;
+            resolvedVolumeId = Number(entry.id);
             break;
           }
         }
@@ -756,7 +766,7 @@ export class LocalIngestDestinationService {
         resolvedVolumeId = resolveVolumeIdByRootPath(this.database, path.dirname(path.dirname(input.targetPath))).volumeId;
       }
     }
-    const volumeCtx = this.resolveVolumeContext(resolvedVolumeId ?? PRIMARY_VOLUME_ID, cachedSnapshot);
+    const volumeCtx = this.resolveVolumeContext(resolvedVolumeId ?? PRIMARY_VOLUME_ID);
     if (input.targetVolumeUuid && volumeCtx.volumeUuid && input.targetVolumeUuid !== volumeCtx.volumeUuid) {
       throw new LocalIngestDestinationError('TARGET_PLAN_VOLUME_MISMATCH', '目标存储卷身份与原计划不匹配', 409);
     }

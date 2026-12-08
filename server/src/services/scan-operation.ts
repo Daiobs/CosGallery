@@ -31,6 +31,7 @@ export class LocalScanOperation {
   readonly startedAt = new Date().toISOString();
   state: ScanOperationState = 'queued';
   controllable = false;
+  private sealed = false;
 
   constructor(readonly reason: string) {}
 
@@ -66,6 +67,20 @@ export class LocalScanOperation {
     this.state = 'cancelling';
   }
 
+  /**
+   * Process-shutdown override (Clue C2): requests cooperative cancellation at the next
+   * safe checkpoint even for non-user-controllable scans (rebuild-thumbnails, rebuild,
+   * work-scoped scans) so SIGTERM drains cleanly instead of stalling until hard timeout.
+   */
+  forceCancelForShutdown(): void {
+    if (this.sealed) {
+      return;
+    }
+    if (this.state === 'running' || this.state === 'queued') {
+      this.state = 'cancelling';
+    }
+  }
+
   finish(state: 'completed' | 'cancelled' | 'failed'): void {
     this.state = state;
     this.controllable = false;
@@ -84,6 +99,15 @@ export class LocalScanOperation {
 
   async sealControls(): Promise<void> {
     await this.checkpoint();
+    this.sealed = true;
     this.controllable = false;
+  }
+
+  /**
+   * Re-opens shutdown cancellation between independent stages (e.g. before advancing
+   * to the next volume in a multi-volume scan) after the prior stage's atomic commit finishes.
+   */
+  unsealForNextStage(): void {
+    this.sealed = false;
   }
 }
