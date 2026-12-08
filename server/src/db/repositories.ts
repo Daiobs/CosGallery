@@ -5157,7 +5157,21 @@ export const collectionRepository = {
             WHERE collection_items.collection_id = collections.id AND ${VISIBLE_POST_WHERE_SQL}
             ORDER BY collection_items.created_at DESC, collection_items.post_id DESC
             LIMIT 1
-          ) AS cover_post_id
+          ) AS cover_post_id,
+          (
+            SELECT GROUP_CONCAT(preview_posts.post_id)
+            FROM (
+              SELECT collection_items.post_id
+              FROM collection_items
+              INNER JOIN posts ON posts.id = collection_items.post_id
+              JOIN post_items pi ON pi.post_id = posts.id AND pi.position = 1
+              JOIN images ON images.id = pi.image_id
+              INNER JOIN folders ON folders.id = posts.folder_id
+              WHERE collection_items.collection_id = collections.id AND ${VISIBLE_POST_WHERE_SQL}
+              ORDER BY collection_items.created_at DESC, collection_items.post_id DESC
+              LIMIT 4
+            ) AS preview_posts
+          ) AS preview_post_ids
         FROM collections
         ORDER BY collections.is_default DESC, collections.updated_at DESC, collections.id DESC
         `
@@ -5217,6 +5231,31 @@ export const collectionRepository = {
               LIMIT 4
             ) AS preview_images
           ) AS preview_image_ids,
+          (
+            SELECT collection_items.post_id
+            FROM collection_items
+            INNER JOIN posts ON posts.id = collection_items.post_id
+            JOIN post_items pi ON pi.post_id = posts.id AND pi.position = 1
+            JOIN images ON images.id = pi.image_id
+            INNER JOIN folders ON folders.id = posts.folder_id
+            WHERE collection_items.collection_id = collections.id AND ${VISIBLE_POST_WHERE_SQL}
+            ORDER BY collection_items.created_at DESC, collection_items.post_id DESC
+            LIMIT 1
+          ) AS cover_post_id,
+          (
+            SELECT GROUP_CONCAT(preview_posts.post_id)
+            FROM (
+              SELECT collection_items.post_id
+              FROM collection_items
+              INNER JOIN posts ON posts.id = collection_items.post_id
+              JOIN post_items pi ON pi.post_id = posts.id AND pi.position = 1
+              JOIN images ON images.id = pi.image_id
+              INNER JOIN folders ON folders.id = posts.folder_id
+              WHERE collection_items.collection_id = collections.id AND ${VISIBLE_POST_WHERE_SQL}
+              ORDER BY collection_items.created_at DESC, collection_items.post_id DESC
+              LIMIT 4
+            ) AS preview_posts
+          ) AS preview_post_ids,
           (
             CASE WHEN EXISTS (
               SELECT 1

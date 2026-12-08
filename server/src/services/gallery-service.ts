@@ -1197,21 +1197,22 @@ function mapFeedItems(items: IndexedFeedImage[]): FeedImage[] {
 
 function mapCollectionSummary(collection: CollectionSummaryRecord, volumeLookup?: PreloadedVolumeLookup) {
   const effectiveLookup = volumeLookup ?? createPreloadedVolumeLookup();
-  const previewImages = collection.preview_image_ids
-    ? collection.preview_image_ids
+  const previewPostIds = collection.preview_post_ids
+    ? collection.preview_post_ids
       .split(',')
       .map((value) => Number.parseInt(value, 10))
       .filter((value, index, values) => Number.isInteger(value) && value > 0 && values.indexOf(value) === index)
-      .map((id) => {
-        const previewDetail = imageRepository.getImageDetail(id, undefined, false);
-        return previewDetail ? mapImageDetail(previewDetail, effectiveLookup) : null;
-      })
-      .filter((image): image is ImageDetail => image !== null)
     : [];
+  const previewImages = previewPostIds
+    .map((postId) => {
+      const previewDetail = postRepository.getPostDetail(postId);
+      return previewDetail ? mapImageDetail(previewDetail, effectiveLookup) : null;
+    })
+    .filter((image): image is ImageDetail => image !== null);
   const coverImage = previewImages[0]
-    ?? (collection.cover_image_id
+    ?? (collection.cover_post_id
       ? (() => {
-          const coverDetail = imageRepository.getImageDetail(collection.cover_image_id, undefined, false);
+          const coverDetail = postRepository.getPostDetail(collection.cover_post_id);
           return coverDetail ? mapImageDetail(coverDetail, effectiveLookup) : null;
         })()
       : null);
@@ -2597,7 +2598,9 @@ export const galleryService = {
           item_count: total,
           cover_image_id: null,
           cover_thumbnail_path: null,
-          preview_image_ids: null
+          preview_image_ids: null,
+          cover_post_id: null,
+          preview_post_ids: null
         }
       ),
       ...buildPaginatedPayload(
