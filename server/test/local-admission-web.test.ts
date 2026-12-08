@@ -376,7 +376,7 @@ describe.sequential('web directory admission delegates to original plans',()=>{
     const names=['NO.090 PeerGarden_RED','NO.091 PeerGarden (RED.Ver)'];
     const batch=await preview(names),first=batch.items[0],second=batch.items[1];
     expect(batch.items.map(item=>item.group)).toEqual(['C','C']);
-    expect(first.peerCandidates).toEqual([{sourceRelativePath:names[1],reasons:[expect.stringContaining('版本')]}]);
+    expect(first.peerCandidates).toEqual([{sourceRelativePath:names[1],reasons:[expect.stringContaining('版本')],matchKind:'version'}]);
     expect(second.peerCandidates?.[0]?.sourceRelativePath).toBe(names[0]);
     expect(first.reviewIssues).toContain('batch_candidate');
     expect(batch.items.every(item=>item.suggestedAction===undefined)).toBe(true);

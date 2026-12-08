@@ -8,7 +8,7 @@
       <div class="min-w-[min(100%,18rem)] flex-1">
         <h2 class="m-0 text-[1.18rem]">广告图规则管理</h2>
         <p class="m-0 mt-[0.35rem] text-muted text-[0.9rem]">
-          统一服务本地入库与 Stage 3 压缩包入库。规则仅用于入库前识别候选广告图供确认后移入回收站，绝不修改已入库正式图库或永久删除；停用仅做软停用，不影响历史确认计划恢复。
+          统一服务本地入库与 Stage 3 压缩包入库：本地入库在确认页列出候选广告供核对后移入回收站，Stage 3 压缩包入库按已启用规则自动排除匹配广告图；绝不修改已入库正式图库或永久删除，停用仅做软停用，不影响历史确认计划恢复。
         </p>
       </div>
       <div class="flex shrink-0 flex-wrap items-center gap-2" data-test="ad-rules-header-actions">
@@ -149,7 +149,7 @@
             :disabled="busy"
             data-test="ad-rule-numeric-risk-ack"
           />
-          <span>我已了解风险，仍确认仅按该精确文件名识别为候选广告图</span>
+          <span>我已了解风险，仍确认仅按该精确文件名匹配广告图（本地入库供核对、压缩包 Stage 3 将自动剔除）</span>
         </label>
       </div>
 
@@ -316,6 +316,7 @@ import {
 } from '../../api/local-admission';
 import { RequestError } from '../../api/http';
 import { useAuthStore } from '../../stores/auth';
+import { notifyAdvertisementRulesMutated } from '../../utils/advertisement-rules-sync';
 import type { AdvertisementRuleMatchMode, LocalAdvertisementRule } from '../../types/local-admission';
 
 const authStore = useAuthStore();
@@ -432,7 +433,8 @@ async function submitCreateRule() {
       note: formNote.value.trim(),
       ...(showNumericRiskGate.value ? { acknowledgeNumericRisk: formAckNumericRisk.value } : {})
     });
-    notice.value = `已新增广告规则「${res.rule.filename}」；未确认的入库草稿刷新后将自动生效，无需重扫磁盘。`;
+    notifyAdvertisementRulesMutated(res.rulesVersion);
+    notice.value = `已新增广告规则「${res.rule.filename}」；未确认的入库草稿返回或刷新后将自动生效，无需重扫磁盘。`;
     resetForm();
     showAddForm.value = false;
     await loadRules();
@@ -457,7 +459,8 @@ async function toggleRuleEnabled(rule: LocalAdvertisementRule) {
   duplicateDisabledRuleId.value = null;
   try {
     const nextEnabled = !rule.isEnabled;
-    await updateAdvertisementRule(rule.id, { isEnabled: nextEnabled });
+    const res = await updateAdvertisementRule(rule.id, { isEnabled: nextEnabled });
+    notifyAdvertisementRulesMutated(res.rulesVersion);
     notice.value = nextEnabled
       ? `已重新启用广告规则「${rule.filename}」。`
       : `已软停用广告规则「${rule.filename}」（历史已确认计划与恢复链路不受影响）。`;
@@ -477,6 +480,7 @@ async function reenableById(ruleId: number) {
   duplicateDisabledRuleId.value = null;
   try {
     const res = await updateAdvertisementRule(ruleId, { isEnabled: true });
+    notifyAdvertisementRulesMutated(res.rulesVersion);
     notice.value = `已重新启用广告规则「${res.rule.filename}」。`;
     resetForm();
     showAddForm.value = false;

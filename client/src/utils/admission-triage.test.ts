@@ -11,10 +11,12 @@ import {
   countCleanDuplicateClustersEligible,
   countSkipExactExistingMatchesEligible,
   countSkipTargetConflictsEligible,
+  extractVariantDifferentiatorSignature,
   isCleanStructuralItem,
   keepItemAndSkipPeers,
   matchesIssueFilter,
   netAdmissionSummary,
+  planCleanDuplicateClusterResolutions,
   sortTriageItems,
   triagePriority,
   type TriageRowRef
@@ -333,14 +335,15 @@ describe('admission-triage helpers & safety guardrails', () => {
     expect(actions['batch-1:st1']?.cancelledAds).toEqual(['keep.txt']);
   });
 
-  it('resolves clean identical-count duplicate clusters by keeping lowest order and strictly refuses heterogeneous or risky clusters', () => {
+  it('resolves clean identical-manifest duplicate clusters by keeping lowest order and strictly refuses heterogeneous or risky clusters', () => {
     const clean2 = makeItem({
       key: 'dup2',
       sourceRelativePath: '002 Summer Set (Mirror)',
       group: 'C',
       reviewIssues: ['batch_candidate'],
       peerClusterId: 'c-clean',
-      peerCandidates: [{ sourceRelativePath: '001 Summer Set', reasons: ['核心标题一致'] }],
+      mediaManifestSignature: 'manifest-summer-identical-001',
+      peerCandidates: [{ sourceRelativePath: '001 Summer Set', reasons: ['核心标题一致'], matchKind: 'exact' }],
       summary: { images: 22, videos: 1, other: 0, bytes: 100_000, netImages: 20, adImages: 2, netBytes: 98_000 }
     });
     const clean1 = makeItem({
@@ -349,7 +352,8 @@ describe('admission-triage helpers & safety guardrails', () => {
       group: 'C',
       reviewIssues: ['batch_candidate'],
       peerClusterId: 'c-clean',
-      peerCandidates: [{ sourceRelativePath: '002 Summer Set (Mirror)', reasons: ['核心标题一致'] }],
+      mediaManifestSignature: 'manifest-summer-identical-001',
+      peerCandidates: [{ sourceRelativePath: '002 Summer Set (Mirror)', reasons: ['核心标题一致'], matchKind: 'exact' }],
       summary: { images: 20, videos: 1, other: 0, bytes: 98_000, netImages: 20, adImages: 0, netBytes: 98_000 }
     });
 
@@ -359,8 +363,9 @@ describe('admission-triage helpers & safety guardrails', () => {
       group: 'C',
       reviewIssues: ['batch_candidate'],
       peerClusterId: 'c-diff',
-      peerCandidates: [{ sourceRelativePath: '004 Winter Set HD', reasons: ['核心标题一致'] }],
-      summary: { images: 20, videos: 0, other: 0, bytes: 100_000, netImages: 20, adImages: 0 }
+      mediaManifestSignature: 'manifest-winter-a',
+      peerCandidates: [{ sourceRelativePath: '004 Winter Set HD', reasons: ['核心标题一致'], matchKind: 'exact' }],
+      summary: { images: 20, videos: 0, other: 0, bytes: 100_000, netImages: 20, adImages: 0, netBytes: 100_000 }
     });
     const diffB = makeItem({
       key: 'diff2',
@@ -368,8 +373,9 @@ describe('admission-triage helpers & safety guardrails', () => {
       group: 'C',
       reviewIssues: ['batch_candidate'],
       peerClusterId: 'c-diff',
-      peerCandidates: [{ sourceRelativePath: '003 Winter Set', reasons: ['核心标题一致'] }],
-      summary: { images: 25, videos: 0, other: 0, bytes: 130_000, netImages: 25, adImages: 0 }
+      mediaManifestSignature: 'manifest-winter-b',
+      peerCandidates: [{ sourceRelativePath: '003 Winter Set', reasons: ['核心标题一致'], matchKind: 'exact' }],
+      summary: { images: 25, videos: 0, other: 0, bytes: 130_000, netImages: 25, adImages: 0, netBytes: 130_000 }
     });
 
     const riskyA = makeItem({
@@ -379,7 +385,8 @@ describe('admission-triage helpers & safety guardrails', () => {
       conflicts: ['target exists'],
       reviewIssues: ['batch_candidate', 'target_conflict'],
       peerClusterId: 'c-risky',
-      peerCandidates: [{ sourceRelativePath: '006 Autumn Set', reasons: ['核心标题一致'] }]
+      mediaManifestSignature: 'manifest-autumn',
+      peerCandidates: [{ sourceRelativePath: '006 Autumn Set', reasons: ['核心标题一致'], matchKind: 'exact' }]
     });
     const riskyB = makeItem({
       key: 'risky2',
@@ -387,7 +394,8 @@ describe('admission-triage helpers & safety guardrails', () => {
       group: 'C',
       reviewIssues: ['batch_candidate'],
       peerClusterId: 'c-risky',
-      peerCandidates: [{ sourceRelativePath: '005 Autumn Set', reasons: ['核心标题一致'] }]
+      mediaManifestSignature: 'manifest-autumn',
+      peerCandidates: [{ sourceRelativePath: '005 Autumn Set', reasons: ['核心标题一致'], matchKind: 'exact' }]
     });
 
     const { rows, actions } = makeRows([
@@ -400,11 +408,18 @@ describe('admission-triage helpers & safety guardrails', () => {
     ]);
 
     expect(countCleanDuplicateClustersEligible(rows)).toBe(1);
+    const plans = planCleanDuplicateClusterResolutions(rows);
+    expect(plans).toHaveLength(1);
+    expect(plans[0]!.keeper.item.key).toBe('dup1');
+    expect(plans[0]!.toSkip.map((r) => r.item.key)).toEqual(['dup2']);
+
     const res = batchResolveCleanDuplicateClusters(rows);
     expect(res.changed).toBe(2);
     expect(res.skippedClusters).toBe(1);
     expect(actions['batch-1:dup1']?.action).toBe('new');
+    expect(actions['batch-1:dup1']?.reason).toContain('同清单重复');
     expect(actions['batch-1:dup2']?.action).toBe('skip');
+    expect(actions['batch-1:dup2']?.reason).toContain('001 Summer Set');
     expect(actions['batch-1:diff1']?.action).toBe('defer');
     expect(actions['batch-1:diff2']?.action).toBe('defer');
     expect(actions['batch-1:risky1']?.action).toBe('defer');
@@ -413,6 +428,163 @@ describe('admission-triage helpers & safety guardrails', () => {
     applyBatchUndo(res.snapshots, rows);
     expect(actions['batch-1:dup1']?.action).toBe('defer');
     expect(actions['batch-1:dup2']?.action).toBe('defer');
+  });
+
+  it('RSI Clue B: refuses false-positive duplicate batch skip on part/edition/version/date splits, differing bytes/manifest, weak/series/transitive edges, and legacy drafts', () => {
+    // 1. Differentiator extraction sanity
+    expect(extractVariantDifferentiatorSignature('Set Alpha Part A')).not.toBe(
+      extractVariantDifferentiatorSignature('Set Alpha Part B')
+    );
+    expect(extractVariantDifferentiatorSignature('春日写真 (上)')).not.toBe(
+      extractVariantDifferentiatorSignature('春日写真 (下)')
+    );
+    expect(extractVariantDifferentiatorSignature('Bunny RED.Ver')).not.toBe(
+      extractVariantDifferentiatorSignature('Bunny BLUE.Ver')
+    );
+    expect(extractVariantDifferentiatorSignature('School Set V1')).not.toBe(
+      extractVariantDifferentiatorSignature('School Set V2')
+    );
+    expect(extractVariantDifferentiatorSignature('2024年03月 樱花')).not.toBe(
+      extractVariantDifferentiatorSignature('2025年03月 樱花')
+    );
+    expect(extractVariantDifferentiatorSignature('限定主题 完整版')).not.toBe(
+      extractVariantDifferentiatorSignature('限定主题')
+    );
+
+    const makePair = (
+      id: string,
+      pathA: string,
+      pathB: string,
+      overridesA: Partial<AdmissionItem> = {},
+      overridesB: Partial<AdmissionItem> = {},
+      matchKind: 'exact' | 'candidate' | 'version' | 'weak' | 'series' | undefined = 'exact'
+    ) => {
+      const a = makeItem({
+        key: `${id}-a`,
+        sourceRelativePath: pathA,
+        group: 'C',
+        reviewIssues: ['batch_candidate'],
+        peerClusterId: `cl-${id}`,
+        mediaManifestSignature: `sig-${id}`,
+        summary: { images: 40, videos: 0, other: 0, bytes: 80_000_000, netImages: 40, adImages: 0, netBytes: 80_000_000 },
+        peerCandidates: [{ sourceRelativePath: pathB, reasons: ['候选'], ...(matchKind ? { matchKind } : {}) }],
+        ...overridesA
+      });
+      const b = makeItem({
+        key: `${id}-b`,
+        sourceRelativePath: pathB,
+        group: 'C',
+        reviewIssues: ['batch_candidate'],
+        peerClusterId: `cl-${id}`,
+        mediaManifestSignature: `sig-${id}`,
+        summary: { images: 40, videos: 0, other: 0, bytes: 80_000_000, netImages: 40, adImages: 0, netBytes: 80_000_000 },
+        peerCandidates: [{ sourceRelativePath: pathA, reasons: ['候选'], ...(matchKind ? { matchKind } : {}) }],
+        ...overridesB
+      });
+      return makeRows([{ item: a }, { item: b }]).rows;
+    };
+
+    // Part A vs Part B — refused even if manifest signature somehow collided
+    expect(countCleanDuplicateClustersEligible(makePair('part', '010 Maid Part A', '011 Maid Part B'))).toBe(0);
+    // (上) vs (下)
+    expect(countCleanDuplicateClustersEligible(makePair('split', '020 温泉 (上)', '021 温泉 (下)'))).toBe(0);
+    // RED.Ver vs BLUE.Ver
+    expect(countCleanDuplicateClustersEligible(makePair('color', 'Bunny RED.Ver', 'Bunny BLUE.Ver'))).toBe(0);
+    // V1 vs V2
+    expect(countCleanDuplicateClustersEligible(makePair('ver', 'Uniform V1', 'Uniform V2'))).toBe(0);
+    // Different release year/month
+    expect(countCleanDuplicateClustersEligible(makePair('date', '2024年03月 校园', '2025年03月 校园'))).toBe(0);
+    // Same counts (40P) but different bytes (80MB compressed vs 850MB HD)
+    expect(
+      countCleanDuplicateClustersEligible(
+        makePair(
+          'bytes',
+          '001 LowRes Set',
+          '002 HD Set',
+          { summary: { images: 40, videos: 0, other: 0, bytes: 80_000_000, netImages: 40, adImages: 0, netBytes: 80_000_000 } },
+          { summary: { images: 40, videos: 0, other: 0, bytes: 850_000_000, netImages: 40, adImages: 0, netBytes: 850_000_000 } }
+        )
+      )
+    ).toBe(0);
+    // Same counts & same total bytes, but different file manifest signatures
+    expect(
+      countCleanDuplicateClustersEligible(
+        makePair('sig', '001 Set X', '002 Set X Mirror', { mediaManifestSignature: 'sig-1' }, { mediaManifestSignature: 'sig-2' })
+      )
+    ).toBe(0);
+    // Legacy draft lacking mediaManifestSignature -> fail closed
+    expect(
+      countCleanDuplicateClustersEligible(
+        makePair('legacy', '001 Legacy', '002 Legacy Copy', { mediaManifestSignature: undefined }, { mediaManifestSignature: undefined })
+      )
+    ).toBe(0);
+    // Weak / version / series / omitted matchKind -> refused
+    expect(countCleanDuplicateClustersEligible(makePair('weak', 'Set A', 'Set A Copy', {}, {}, 'weak'))).toBe(0);
+    expect(countCleanDuplicateClustersEligible(makePair('version', 'Set A', 'Set A Copy', {}, {}, 'version'))).toBe(0);
+    expect(countCleanDuplicateClustersEligible(makePair('series', 'Set A', 'Set A Copy', {}, {}, 'series'))).toBe(0);
+    expect(
+      countCleanDuplicateClustersEligible(
+        makePair(
+          'nokind',
+          'Set A',
+          'Set A Copy',
+          { peerCandidates: [{ sourceRelativePath: 'Set A Copy', reasons: ['候选'] }] },
+          { peerCandidates: [{ sourceRelativePath: 'Set A', reasons: ['候选'] }] }
+        )
+      )
+    ).toBe(0);
+
+    // Transitive-only chain A <-> B <-> C (A has NO direct edge to C) -> refused even when bridge B is sorted first as keeper!
+    const chainA = makeItem({
+      key: 'ch-a',
+      sourceRelativePath: '005 02 Cat',
+      group: 'C',
+      reviewIssues: ['batch_candidate'],
+      peerClusterId: 'cl-chain',
+      mediaManifestSignature: 'sig-chain',
+      summary: { images: 20, videos: 0, other: 0, bytes: 50_000, netImages: 20, adImages: 0, netBytes: 50_000 },
+      peerCandidates: [{ sourceRelativePath: '002 Cat', reasons: ['精确'], matchKind: 'exact' }]
+    });
+    const chainB = makeItem({
+      key: 'ch-b',
+      sourceRelativePath: '002 Cat',
+      group: 'C',
+      reviewIssues: ['batch_candidate'],
+      peerClusterId: 'cl-chain',
+      mediaManifestSignature: 'sig-chain',
+      summary: { images: 20, videos: 0, other: 0, bytes: 50_000, netImages: 20, adImages: 0, netBytes: 50_000 },
+      peerCandidates: [
+        { sourceRelativePath: '005 02 Cat', reasons: ['精确'], matchKind: 'exact' },
+        { sourceRelativePath: 'Cat', reasons: ['候选'], matchKind: 'candidate' }
+      ]
+    });
+    const chainC = makeItem({
+      key: 'ch-c',
+      sourceRelativePath: 'Cat',
+      group: 'C',
+      reviewIssues: ['batch_candidate'],
+      peerClusterId: 'cl-chain',
+      mediaManifestSignature: 'sig-chain',
+      summary: { images: 20, videos: 0, other: 0, bytes: 50_000, netImages: 20, adImages: 0, netBytes: 50_000 },
+      peerCandidates: [{ sourceRelativePath: '002 Cat', reasons: ['候选'], matchKind: 'candidate' }]
+    });
+    expect(countCleanDuplicateClustersEligible(makeRows([{ item: chainA }, { item: chainB }, { item: chainC }]).rows)).toBe(0);
+
+    // Red-Team P2-2: bare years, CJK-adjacent tokens, hyphenated splits, single-letter/suffix Ver, and cosplay edition markers
+    expect(extractVariantDifferentiatorSignature('2024 樱花')).not.toBe(extractVariantDifferentiatorSignature('2025 樱花'));
+    expect(extractVariantDifferentiatorSignature('樱花Part1')).not.toBe(extractVariantDifferentiatorSignature('樱花Part2'));
+    expect(extractVariantDifferentiatorSignature('女仆V1')).not.toBe(extractVariantDifferentiatorSignature('女仆V2'));
+    expect(extractVariantDifferentiatorSignature('温泉-上')).not.toBe(extractVariantDifferentiatorSignature('温泉-下'));
+    expect(extractVariantDifferentiatorSignature('Bunny Ver.A')).not.toBe(extractVariantDifferentiatorSignature('Bunny Ver.B'));
+    expect(extractVariantDifferentiatorSignature('Bunny A.Ver')).not.toBe(extractVariantDifferentiatorSignature('Bunny B.Ver'));
+    expect(extractVariantDifferentiatorSignature('Bunny RED-Ver')).not.toBe(extractVariantDifferentiatorSignature('Bunny BLUE-Ver'));
+    expect(extractVariantDifferentiatorSignature('樱花 未修')).not.toBe(extractVariantDifferentiatorSignature('樱花 精修'));
+    expect(extractVariantDifferentiatorSignature('樱花 4K')).not.toBe(extractVariantDifferentiatorSignature('樱花 RAW'));
+    // Ordinary words ending in 'ver' must NOT falsely match named_ver
+    expect(extractVariantDifferentiatorSignature('Silver Cover')).toBe('');
+    expect(countCleanDuplicateClustersEligible(makePair('bare-year', '2024 樱花', '2025 樱花', {}, {}, 'candidate'))).toBe(0);
+    expect(countCleanDuplicateClustersEligible(makePair('cjk-part', '樱花Part1', '樱花Part2', {}, {}, 'candidate'))).toBe(0);
+    expect(countCleanDuplicateClustersEligible(makePair('hyphen-split', '温泉-上', '温泉-下', {}, {}, 'candidate'))).toBe(0);
   });
 
   it('keepItemAndSkipPeers promotes clean target to new, but never auto-promotes target with conflicts/candidates/structure', () => {

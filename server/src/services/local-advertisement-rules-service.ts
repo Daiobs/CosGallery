@@ -49,12 +49,9 @@ export const createAdvertisementRuleSchema = z
     filename: z.string().trim().min(1).max(255),
     matchMode: z.enum(['filename_size', 'filename_only']).default('filename_size'),
     fileSize: z.number().int().positive().max(1024 * 1024 * 1024).nullable().optional(),
-    sha256: z
-      .string()
-      .trim()
-      .regex(/^[0-9a-fA-F]{64}$/, 'SHA-256 必须为 64 位十六进制字符串')
-      .nullable()
-      .optional(),
+    // Kept as optional nullable input so callers supplying a non-empty sha256 receive
+    // an explicit fail-closed 400 error instead of silent ignore or opaque schema failure.
+    sha256: z.string().trim().nullable().optional(),
     note: z.string().trim().max(500).default(''),
     acknowledgeNumericRisk: z.boolean().optional()
   })
@@ -177,6 +174,14 @@ export class LocalAdvertisementRulesService {
       throw new AdvertisementRuleError('广告规则表尚未迁移就绪', 503);
     }
     const parsed = createAdvertisementRuleSchema.parse(raw);
+    if (typeof parsed.sha256 === 'string' && parsed.sha256.length > 0) {
+      throw new AdvertisementRuleError(
+        '当前版本仅支持“文件名 + 精确字节大小”或“仅按文件名”匹配，暂不支持按 SHA-256 精确匹配；请勿传递 sha256 字段以免产生误判预期。',
+        400,
+        { code: 'ADVERTISEMENT_RULE_SHA256_UNSUPPORTED' }
+      );
+    }
+
     let validated: { filename: string; normalizedFilename: string };
     try {
       validated = validateAdvertisementRuleFilename(parsed.filename);
@@ -197,7 +202,7 @@ export class LocalAdvertisementRulesService {
       );
     }
 
-    const sha256 = parsed.sha256 ? parsed.sha256.toUpperCase() : null;
+    const sha256: string | null = null;
     const nowIso = new Date().toISOString();
 
     this.db.exec('BEGIN IMMEDIATE');

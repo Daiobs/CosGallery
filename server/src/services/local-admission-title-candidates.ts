@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto';
 import { parseWorkTitle } from '../utils/work-title.js';
 
 export type AdmissionMatchEvidence = { level: 'exact' | 'similar' | 'path'; reasons: string[] };
-export type AdmissionPeerCandidate = { sourceRelativePath: string; reasons: string[] };
+export type AdmissionPeerMatchKind = 'exact' | 'candidate' | 'version' | 'weak' | 'series';
+export type AdmissionPeerCandidate = { sourceRelativePath: string; matchKind?: AdmissionPeerMatchKind; reasons: string[] };
 
 /**
  * Computes deterministic connected-component cluster IDs across peer candidate relations.
@@ -476,25 +477,27 @@ export class LocalAdmissionTitleCandidates {
       const series=studioSeriesKey(sourceRelativePath,this.names);
       const weak=extractWeakTitleSignals(sourceRelativePath,this.names);
       const numberedOnly=/^(?:(?:NO\.?|VOL\.?)\s*)?\d+$/iu.test(reviewTitle(sourceRelativePath,this.names));
-      const keys=[
-        ['exact',parsed.exactKey,'本批目录标题规范化后相同；是否同一作品仍需人工确认'],
-        ['candidate',parsed.candidateKey,'本批目录标题忽略大小写、间距或标点后相似；仅供核对'],
-        ['version',versionSuggestionKey(sourceRelativePath,this.names),'本批目录标题主体相似，可能有颜色、版本或视频内容差异；仅供核对'],
-        ['weak',weak.weakBaseKey,'本批目录去除日期、畸形尾标或拆包/合集标记后标题主体相近；仅供核对'],
-        ['series',series,'本批目录具有相同明确厂牌及系列编号；标题可能不同，不能仅凭编号认同作品'],
-      ].filter(([,key])=>!!key&&!numberedOnly).map(([kind,key,reason])=>({key:JSON.stringify([kind,key,volume]),reason:reason!}));
-      return {sourceRelativePath,keys};
+      const keys: Array<{ kind: AdmissionPeerMatchKind; key: string; reason: string }> = ([
+        ['exact', parsed.exactKey, '本批目录标题规范化后相同；是否同一作品仍需人工确认'],
+        ['candidate', parsed.candidateKey, '本批目录标题忽略大小写、间距或标点后相似；仅供核对'],
+        ['version', versionSuggestionKey(sourceRelativePath, this.names), '本批目录标题主体相似，可能有颜色、版本或视频内容差异；仅供核对'],
+        ['weak', weak.weakBaseKey, '本批目录去除日期、畸形尾标或拆包/合集标记后标题主体相近；仅供核对'],
+        ['series', series, '本批目录具有相同明确厂牌及系列编号；标题可能不同，不能仅凭编号认同作品']
+      ] as Array<[AdmissionPeerMatchKind, string | null | undefined, string]>)
+        .filter(([, key]) => !!key && !numberedOnly)
+        .map(([kind, key, reason]) => ({ kind, key: JSON.stringify([kind, key, volume]), reason }));
+      return { sourceRelativePath, keys };
     });
     const buckets=new Map<string,string[]>();
     for(const row of rows)for(const {key} of row.keys){const entries=buckets.get(key)??[];entries.push(row.sourceRelativePath);buckets.set(key,entries);}
     const result=new Map<string,{items:AdmissionPeerCandidate[];truncated:boolean}>();
     for(const row of rows){
       const matches=new Map<string,AdmissionPeerCandidate>();let truncated=false;
-      for(const {key,reason} of row.keys){const bucket=buckets.get(key)!;
+      for(const {kind,key,reason} of row.keys){const bucket=buckets.get(key)!;
         if(bucket.length>51)truncated=true;
         // The extra slot covers self exclusion. Multiple keys add at most 4×51
         // candidates, independent of dense bucket size.
-        for(const peer of bucket.slice(0,52))if(peer!==row.sourceRelativePath&&!matches.has(peer))matches.set(peer,{sourceRelativePath:peer,reasons:[reason]});
+        for(const peer of bucket.slice(0,52))if(peer!==row.sourceRelativePath&&!matches.has(peer))matches.set(peer,{sourceRelativePath:peer,matchKind:kind,reasons:[reason]});
       }
       const items=[...matches.values()].sort((a,b)=>a.sourceRelativePath<b.sourceRelativePath?-1:a.sourceRelativePath>b.sourceRelativePath?1:0);
       result.set(row.sourceRelativePath,{items:items.slice(0,50),truncated:truncated||items.length>50});

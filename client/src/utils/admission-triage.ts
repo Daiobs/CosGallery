@@ -59,6 +59,17 @@ export interface BatchDraftOpResult {
   message: string;
 }
 
+export interface CleanDuplicateClusterPlan {
+  batchId: string;
+  clusterId: string;
+  keeper: TriageRowRef;
+  toSkip: TriageRowRef[];
+  netImages: number;
+  videos: number;
+  netBytes: number;
+  mediaManifestSignature: string;
+}
+
 export const admissionStructureLayoutLabels: Record<AdmissionStructureLayout, string> = {
   flat: '单层平铺目录',
   root_images_single_video_dir: '常规单套（根图 + 视频子目录，保留原结构）',
@@ -303,8 +314,86 @@ function cloneAction(action: AdmissionAction): AdmissionAction {
 }
 
 function extractLeadingOrderNumber(name: string): number {
-  const match = /(?:^|[\s._\-[\]()【】])(?:no\.?\s*)?0*(\d{1,6})(?=$|[\s._\-[\]()【】])/iu.exec(name.normalize('NFKC'));
+  const match = /^(?:\[[^\]]{1,24}\]\s*|【[^】]{1,24}】\s*)?(?:no\.?\s*)?0*(\d{1,6})(?=$|[\s._\-[\]()【】])/iu.exec(
+    name.normalize('NFKC').trim()
+  );
   return match ? Number(match[1]) : Number.POSITIVE_INFINITY;
+}
+
+const STRONG_PEER_MATCH_KINDS = new Set(['exact', 'candidate']);
+
+/**
+ * Extracts explicit split/part, version/edition, and release-date differentiator tokens from a folder name.
+ * Two directories whose differentiator signatures disagree (e.g. Part A vs Part B, 上 vs 下,
+ * RED.Ver vs BLUE.Ver, V1 vs V2, 2024-03 vs 2025-03) are treated as distinct sets/editions and
+ * MUST NEVER be silently collapsed by batch duplicate resolution.
+ */
+export function extractVariantDifferentiatorSignature(name: string): string {
+  const text = name.normalize('NFKC').toLowerCase();
+  const tokens = new Set<string>();
+
+  for (const m of text.matchAll(/(?:^|[^a-z0-9])(?:part|pt)\.?\s*0*([a-z]|\d{1,3})(?=$|[^a-z0-9])/giu)) {
+    tokens.add(`part:${m[1]}`);
+  }
+  for (const m of text.matchAll(/(?:^|[^a-z0-9])(?:vol(?:ume)?|ep(?:isode)?|disc|cd)\.?\s*0*(\d{1,3}|[a-z])(?=$|[^a-z0-9])/giu)) {
+    tokens.add(`vol:${m[1]}`);
+  }
+  for (const m of text.matchAll(/第\s*0*(\d{1,3}|[一二三四五六七八九十]+)\s*[部季卷集期篇弹册]/gu)) {
+    tokens.add(`zh_ord:${m[1]}`);
+  }
+  for (const m of text.matchAll(/([上中下前后])(?:篇|集|部|册|卷)/gu)) {
+    tokens.add(`zh_split:${m[1]}`);
+  }
+  for (const m of text.matchAll(/(?:^|[\s._\-[\]()【】（）/—])([上中下])(?=$|[\s._\-[\]()【】（）/—])/gu)) {
+    tokens.add(`zh_split:${m[1]}`);
+  }
+  for (const m of text.matchAll(/(?:^|[^a-z0-9])v(?:er(?:sion)?)?\.?\s*0*(\d+(?:\.\d+)?)(?=$|[^a-z0-9])/giu)) {
+    tokens.add(`ver:${m[1]}`);
+  }
+  for (const m of text.matchAll(/(?:^|[^a-z0-9])ver(?:sion)?\s*[._-]?\s*([a-z]|[a-z]\d+)(?=$|[^a-z0-9])/giu)) {
+    tokens.add(`named_ver:${m[1]}`);
+  }
+  for (const m of text.matchAll(
+    /(?:^|[^a-z0-9])([a-z0-9]{1,16})(?:\s*[._-]\s*|\s+)ver(?:sion)?(?=$|[^a-z0-9])/giu
+  )) {
+    tokens.add(`named_ver:${m[1]}`);
+  }
+  for (const m of text.matchAll(
+    /(完整版|精修版|精修|未修版|未修|原图版|原图|无水印版|无水印|未删减版|未删减|限定版|特典版|特别版|重制版|重置版|高清版|修图版|自摄|差分|无圣光|圣光版|番外|特典|花絮|合集|打包)/gu
+  )) {
+    tokens.add(`zh_ed:${m[1]}`);
+  }
+  for (const m of text.matchAll(
+    /(?:^|[^a-z0-9])(4k|8k|raw|r18|nsfw|sfw|uncensored|censored|bonus|extra|making|bts)(?=$|[^a-z0-9])/giu
+  )) {
+    tokens.add(`en_ed:${m[1]}`);
+  }
+  for (const m of text.matchAll(
+    /(?:^|[^\d])((?:19|20)\d{2})\s*[年.\-/]\s*(0?[1-9]|1[0-2])(?:\s*[月.\-/]\s*(0?[1-9]|[12]\d|3[01])日?)?(?!\d)/gu
+  )) {
+    const day = m[3] ? `-${m[3].padStart(2, '0')}` : '';
+    tokens.add(`date:${m[1]}-${m[2]!.padStart(2, '0')}${day}`);
+  }
+  for (const m of text.matchAll(/(?:^|[^\d])((?:19|20)\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])?(?!\d)/gu)) {
+    const day = m[3] ? `-${m[3]}` : '';
+    tokens.add(`date:${m[1]}-${m[2]}${day}`);
+  }
+  for (const m of text.matchAll(/(?:^|[^\d])((?:19|20)\d{2})(?:年)?(?=$|[^\d])/gu)) {
+    tokens.add(`year:${m[1]}`);
+  }
+
+  return [...tokens].sort().join('|');
+}
+
+function hasDirectStrongPeerEdge(a: AdmissionItem, b: AdmissionItem): boolean {
+  const forward = a.peerCandidates?.find((p) => p.sourceRelativePath === b.sourceRelativePath);
+  const reverse = b.peerCandidates?.find((p) => p.sourceRelativePath === a.sourceRelativePath);
+  return Boolean(
+    forward?.matchKind &&
+      STRONG_PEER_MATCH_KINDS.has(forward.matchKind) &&
+      reverse?.matchKind &&
+      STRONG_PEER_MATCH_KINDS.has(reverse.matchKind)
+  );
 }
 
 /**
@@ -495,6 +584,10 @@ function isCleanIdenticalCountDuplicateCluster(cluster: readonly TriageRowRef[])
   keeper?: TriageRowRef;
   toSkip?: TriageRowRef[];
   heterogeneous?: boolean;
+  netImages?: number;
+  videos?: number;
+  netBytes?: number;
+  mediaManifestSignature?: string;
 } {
   if (cluster.length < 2) return { eligible: false };
   for (const row of cluster) {
@@ -516,13 +609,33 @@ function isCleanIdenticalCountDuplicateCluster(cluster: readonly TriageRowRef[])
     }
   }
 
-  // Must have identical net media counts across the whole cluster so we NEVER drop a more complete set
+  // Require exact identical net media counts, positive netBytes, AND exact non-ad media manifest signature.
+  // Equal image/video counts alone NEVER prove content identity (fail closed for legacy drafts too).
   const firstNet = netAdmissionSummary(cluster[0]!.item);
-  const allSameCounts = cluster.every((row) => {
+  const firstSig = cluster[0]!.item.mediaManifestSignature?.trim() ?? '';
+  if (!firstSig || firstNet.netBytes <= 0) {
+    return { eligible: false, heterogeneous: true };
+  }
+  const allSameManifestAndBytes = cluster.every((row) => {
     const net = netAdmissionSummary(row.item);
-    return net.netImages === firstNet.netImages && net.videos === firstNet.videos;
+    const sig = row.item.mediaManifestSignature?.trim() ?? '';
+    return (
+      net.netImages === firstNet.netImages &&
+      net.videos === firstNet.videos &&
+      net.netBytes === firstNet.netBytes &&
+      sig === firstSig
+    );
   });
-  if (!allSameCounts) {
+  if (!allSameManifestAndBytes) {
+    return { eligible: false, heterogeneous: true };
+  }
+
+  // Refuse clusters with conflicting split/part/edition/version/date markers (e.g. Part A vs Part B, RED vs BLUE Ver)
+  const firstVariant = extractVariantDifferentiatorSignature(cluster[0]!.item.sourceRelativePath);
+  const allSameVariant = cluster.every(
+    (row) => extractVariantDifferentiatorSignature(row.item.sourceRelativePath) === firstVariant
+  );
+  if (!allSameVariant) {
     return { eligible: false, heterogeneous: true };
   }
 
@@ -539,39 +652,81 @@ function isCleanIdenticalCountDuplicateCluster(cluster: readonly TriageRowRef[])
     return { eligible: false };
   }
 
+  let keeper: TriageRowRef;
+  let toSkip: TriageRowRef[];
+
   if (manualSelected.length === 1) {
-    const keeper = manualSelected[0]!;
-    const deferredPeers = cluster.filter((r) => r !== keeper && r.getAction().action === 'defer');
-    if (deferredPeers.length === 0) return { eligible: false };
-    return { eligible: true, keeper, toSkip: deferredPeers };
+    keeper = manualSelected[0]!;
+    toSkip = cluster.filter((r) => r !== keeper && r.getAction().action === 'defer');
+    if (toSkip.length === 0) return { eligible: false };
+  } else {
+    // All deferred: prefer larger netBytes first (defense-in-depth), then start-anchored order number, then path
+    const allDeferred = cluster.every((r) => r.getAction().action === 'defer');
+    if (!allDeferred) return { eligible: false };
+    const sorted = [...cluster].sort((a, b) => {
+      const bytesDiff = netAdmissionSummary(b.item).netBytes - netAdmissionSummary(a.item).netBytes;
+      if (bytesDiff !== 0) return bytesDiff;
+      const numA = extractLeadingOrderNumber(a.item.sourceRelativePath);
+      const numB = extractLeadingOrderNumber(b.item.sourceRelativePath);
+      if (numA !== numB) return numA - numB;
+      return a.item.sourceRelativePath.localeCompare(b.item.sourceRelativePath, 'zh-Hans-CN');
+    });
+    keeper = sorted[0]!;
+    toSkip = sorted.slice(1);
   }
 
-  // All deferred: pick lowest leading numeric prefix, tie-break larger netBytes, then lexicographical path
-  const allDeferred = cluster.every((r) => r.getAction().action === 'defer');
-  if (!allDeferred) return { eligible: false };
-  const sorted = [...cluster].sort((a, b) => {
-    const numA = extractLeadingOrderNumber(a.item.sourceRelativePath);
-    const numB = extractLeadingOrderNumber(b.item.sourceRelativePath);
-    if (numA !== numB) return numA - numB;
-    const bytesDiff = netAdmissionSummary(b.item).netBytes - netAdmissionSummary(a.item).netBytes;
-    if (bytesDiff !== 0) return bytesDiff;
-    return a.item.sourceRelativePath.localeCompare(b.item.sourceRelativePath, 'zh-Hans-CN');
-  });
-  return { eligible: true, keeper: sorted[0]!, toSkip: sorted.slice(1) };
+  // Require full pairwise strong ('exact' or 'candidate') bidirectional peer edges across every pair in the cluster.
+  // Blocks transitive-only chains (A<->B<->C even when B is chosen as keeper) as well as weak/version/series candidates.
+  for (let i = 0; i < cluster.length; i++) {
+    for (let j = i + 1; j < cluster.length; j++) {
+      if (!hasDirectStrongPeerEdge(cluster[i]!.item, cluster[j]!.item)) {
+        return { eligible: false, heterogeneous: true };
+      }
+    }
+  }
+
+  return {
+    eligible: true,
+    keeper,
+    toSkip,
+    netImages: firstNet.netImages,
+    videos: firstNet.videos,
+    netBytes: firstNet.netBytes,
+    mediaManifestSignature: firstSig
+  };
+}
+
+export function planCleanDuplicateClusterResolutions(rows: readonly TriageRowRef[]): CleanDuplicateClusterPlan[] {
+  const plans: CleanDuplicateClusterPlan[] = [];
+  for (const cluster of buildDuplicateClusters(rows)) {
+    const evaluation = isCleanIdenticalCountDuplicateCluster(cluster);
+    if (!evaluation.eligible || !evaluation.keeper || !evaluation.toSkip?.length || !evaluation.mediaManifestSignature) {
+      continue;
+    }
+    plans.push({
+      batchId: evaluation.keeper.batchId,
+      clusterId: evaluation.keeper.item.peerClusterId ?? evaluation.keeper.item.key,
+      keeper: evaluation.keeper,
+      toSkip: evaluation.toSkip,
+      netImages: evaluation.netImages ?? 0,
+      videos: evaluation.videos ?? 0,
+      netBytes: evaluation.netBytes ?? 0,
+      mediaManifestSignature: evaluation.mediaManifestSignature
+    });
+  }
+  return plans;
 }
 
 export function countCleanDuplicateClustersEligible(rows: readonly TriageRowRef[]): number {
-  let count = 0;
-  for (const cluster of buildDuplicateClusters(rows)) {
-    if (isCleanIdenticalCountDuplicateCluster(cluster).eligible) count++;
-  }
-  return count;
+  return planCleanDuplicateClusterResolutions(rows).length;
 }
 
 /**
- * Guarded manual batch op 4: For clean within-batch duplicate clusters with identical net media counts,
- * keep the first item (lowest number / existing manual keeper) and mark remaining peers as `skip`.
- * Heterogeneous-count or risky clusters are strictly left `defer` for manual review.
+ * Guarded manual batch op 4: For clean within-batch duplicate clusters whose net media counts,
+ * net byte totals, and non-ad file manifest signatures are strictly identical (with direct
+ * exact/candidate peer match and zero variant/part/date differentiators), keep the selected/first
+ * item and mark remaining peers as `skip`. Should only be invoked after explicit user confirmation
+ * of the previewed keep/skip list.
  */
 export function batchResolveCleanDuplicateClusters(rows: readonly TriageRowRef[]): BatchDraftOpResult {
   const snapshots: BatchDraftSnapshot[] = [];
@@ -596,7 +751,7 @@ export function batchResolveCleanDuplicateClusters(rows: readonly TriageRowRef[]
       keeper.setAction({
         ...admissionAction(keeper.item, 'new', prevKeeper),
         selectionOrigin: 'manual',
-        reason: '人工核对本批重复：同媒体数保留首项为新独立作品'
+        reason: '人工确认批量处理同清单重复：文件清单与净体积一致，保留本项为新独立作品'
       });
     }
     for (const peer of evaluation.toSkip) {
@@ -610,7 +765,7 @@ export function batchResolveCleanDuplicateClusters(rows: readonly TriageRowRef[]
       peer.setAction({
         ...admissionAction(peer.item, 'skip', prevPeer),
         selectionOrigin: 'manual',
-        reason: `人工核对本批重复：同组已保留“${keeper.item.sourceRelativePath}”`
+        reason: `人工确认批量处理同清单重复：与保留项“${keeper.item.sourceRelativePath}”文件清单与净体积一致，本次跳过`
       });
       peer.setWork?.(undefined);
     }
@@ -621,12 +776,12 @@ export function batchResolveCleanDuplicateClusters(rows: readonly TriageRowRef[]
     snapshots,
     message:
       resolvedClusters > 0
-        ? `已处理 ${resolvedClusters} 组净媒体数一致的本批重复（共更新 ${snapshots.length} 项；等待区文件未删除）。${
-            skippedClusters > 0 ? `另有 ${skippedClusters} 组媒体数不一致的重复项已保留暂缓，请并排人工核对。` : ''
+        ? `已按确认清单处理 ${resolvedClusters} 组文件清单与净体积完全一致的本批重复（共更新 ${snapshots.length} 项；等待区文件未删除）。${
+            skippedClusters > 0 ? `另有 ${skippedClusters} 组存在清单/体积/版本差异或弱匹配的重复候选已保留暂缓，请并排人工核对。` : ''
           }`
         : skippedClusters > 0
-          ? `本批 ${skippedClusters} 组重复项的媒体数不一致，未自动取舍；请展开逐项并排对比后选择。`
-          : '当前范围没有可一键处理的无冲突同媒体数重复组。'
+          ? `本批 ${skippedClusters} 组重复候选存在文件清单、体积、版本差异或仅弱匹配，未纳入一键处理；请展开逐项并排对比后选择。`
+          : '当前范围没有满足严格同清单门槛的无冲突重复组。'
   };
 }
 

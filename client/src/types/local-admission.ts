@@ -163,7 +163,6 @@ export interface CreateAdvertisementRuleInput {
   filename: string;
   matchMode?: AdvertisementRuleMatchMode;
   fileSize?: number | null;
-  sha256?: string | null;
   note?: string;
   acknowledgeNumericRisk?: boolean;
 }
@@ -192,12 +191,14 @@ export interface SuspectedAdvertisementResponse {
   scannedDirectories: number;
   items: SuspectedAdvertisementCandidate[];
 }
+export type AdmissionPeerMatchKind = 'exact' | 'candidate' | 'version' | 'weak' | 'series';
 export interface AdmissionItem {
   key: string; sourceRelativePath: string; targetPath: string; displayTitle: string; group: 'A' | 'B' | 'C' | 'D';
   summary: { images: number; videos: number; other: number; bytes: number; netImages?: number; adImages?: number; adOther?: number; netBytes?: number }; candidates: AdmissionWork[];
   conflicts: string[]; ads: Array<{ relativePath: string; size: number; automatic?: boolean }>; state: string; lastError?: string | null;
   advertisementRulesVersion?: number;
   advertisementRulesSignature?: string;
+  mediaManifestSignature?: string | null;
   previewSamples?: AdmissionPreviewSamples;
   workId?: number | null; localWorkId?: number | null; postId?: number | null;
   suggestedAction?: AdmissionAction;
@@ -208,7 +209,7 @@ export interface AdmissionItem {
   reviewFingerprint?: string;
   reviewIssues?: AdmissionReviewIssue[];
   candidatesTruncated?: boolean;
-  peerCandidates?: Array<{ sourceRelativePath: string; reasons: string[] }>;
+  peerCandidates?: Array<{ sourceRelativePath: string; reasons: string[]; matchKind?: AdmissionPeerMatchKind }>;
   peerCandidatesTruncated?: boolean;
   peerClusterId?: string;
   nextAction?: 'review_files' | 'resume_plan' | 'prepare_preview' | 'none';

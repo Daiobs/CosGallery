@@ -6,6 +6,7 @@ import * as api from '../api/local-admission';
 import * as storageVolumesApi from '../api/storage-volumes';
 import { RequestError } from '../api/http';
 import * as evidence from '../api/source-evidence';
+import { notifyAdvertisementRulesMutated } from '../utils/advertisement-rules-sync';
 import type { AdmissionBatch, AdmissionCurrentDisposition, AdmissionDirectories, AdmissionItem, AdmissionVolumeOption, AdmissionWork } from '../types/local-admission';
 vi.mock('../api/local-admission');
 vi.mock('../api/storage-volumes',()=>({updateStorageVolume:vi.fn()}));
@@ -857,5 +858,64 @@ describe('web local admission without CLI or raw identity inputs',()=>{
 
     expect(baseRuleIndex).toBeGreaterThan(-1);
     expect(mobileOffsetIndex).toBeGreaterThan(baseRuleIndex);
+  });
+
+  it('RSI Clue B + E3: requires preview confirmation before batch duplicate resolution and refreshes kept-alive single-creator draft after ad-rule mutation', async () => {
+    const dupA: AdmissionItem = {
+      ...item('dup-a', 'C'),
+      sourceRelativePath: '001 Mirror Set',
+      reviewIssues: ['batch_candidate'],
+      peerClusterId: 'cl-single',
+      mediaManifestSignature: 'sig-single-mirror',
+      peerCandidates: [{ sourceRelativePath: '002 Mirror Set', reasons: ['核心标题一致'], matchKind: 'exact' }],
+      summary: { images: 10, videos: 0, other: 0, bytes: 10_000, netImages: 10, adImages: 0, netBytes: 10_000 },
+      ads: []
+    };
+    const dupB: AdmissionItem = {
+      ...item('dup-b', 'C'),
+      sourceRelativePath: '002 Mirror Set',
+      reviewIssues: ['batch_candidate'],
+      peerClusterId: 'cl-single',
+      mediaManifestSignature: 'sig-single-mirror',
+      peerCandidates: [{ sourceRelativePath: '001 Mirror Set', reasons: ['核心标题一致'], matchKind: 'exact' }],
+      summary: { images: 10, videos: 0, other: 0, bytes: 10_000, netImages: 10, adImages: 0, netBytes: 10_000 },
+      ads: []
+    };
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({ items: [dupA, dupB], total: 2, page: 1, pageSize: 100 });
+
+    const { wrapper, router } = await render('?batch=batch-synthetic');
+    await wrapper.get('[data-test=single-batch-resolve-duplicates]').trigger('click');
+    const dialog = wrapper.get('[data-test=duplicate-batch-confirm-dialog]');
+    expect(dialog.text()).toContain('保留：001 Mirror Set');
+    expect(dialog.text()).toContain('跳过：002 Mirror Set');
+    await dialog.get('[data-test=duplicate-batch-cancel]').trigger('click');
+    expect(wrapper.get('[data-test=admission-item-dup-a] select').element.value).toBe('defer');
+
+    await wrapper.get('[data-test=single-batch-resolve-duplicates]').trigger('click');
+    await wrapper.get('[data-test=duplicate-batch-confirm]').trigger('click');
+    expect(wrapper.get('[data-test=admission-item-dup-a] select').element.value).toBe('new');
+    expect(wrapper.get('[data-test=admission-item-dup-b] select').element.value).toBe('skip');
+
+    // Leave kept-alive view, mutate global ad rules, return -> auto-refreshes draft while preserving selections
+    const readsBefore = vi.mocked(api.fetchAdmissionBatch).mock.calls.length;
+    await router.push('/local-admission');
+    await flushPromises();
+    notifyAdvertisementRulesMutated('sig-single-updated');
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({
+      items: [
+        { ...dupA, summary: { ...dupA.summary, netImages: 9, adImages: 1, netBytes: 9_000 }, ads: [{ relativePath: 'promo_new.jpg', size: 1000, automatic: true }] },
+        dupB
+      ],
+      total: 2,
+      page: 1,
+      pageSize: 100
+    });
+    await router.push('/local-admission/17?batch=batch-synthetic');
+    await flushPromises();
+
+    expect(api.fetchAdmissionBatch).toHaveBeenCalledTimes(readsBefore + 1);
+    expect(wrapper.get('[data-test=admission-item-dup-a] select').element.value).toBe('new');
+    expect(wrapper.text()).toContain('promo_new.jpg');
+    expect(api.executeAdmission).not.toHaveBeenCalled();
   });
 });
