@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { schemaSql } from '../src/db/schema.js';
 import { createUpstreamRadarRouter } from '../src/routes/upstream-radar-routes.js';
 import { authService } from '../src/services/auth-service.js';
+import { ShutdownCoordinator } from '../src/services/shutdown-coordinator.js';
 import { UpstreamRadarService } from '../src/services/upstream/upstream-radar-service.js';
 
 async function startServer(app: express.Express): Promise<{ server: http.Server; baseUrl: string }> {
@@ -87,6 +88,87 @@ describe('upstream-radar HTTP routes: validation, error mapping & summary/config
           body: JSON.stringify({ source: 'ecytt', requestKey: 'k', items: [], extra: true })
         });
         expect(badConfirm.status).toBe(400);
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('R2 P1-3: blocks all mutating endpoints with 503 during shutdown draining or non-writable storage while keeping reads available', async () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(schemaSql);
+    const service = new UpstreamRadarService(db, {
+      dnsLookupImpl: async () => [{ address: '93.184.216.34', family: 4 }]
+    });
+
+    const writeEndpoints: Array<{ method: string; path: string; body?: Record<string, unknown> }> = [
+      { method: 'PUT', path: '/api/admin/upstream-radar/sources/ecytt', body: { enabled: false } },
+      { method: 'POST', path: '/api/admin/upstream-radar/sources/ecytt/cold-start-preview', body: {} },
+      { method: 'POST', path: '/api/admin/upstream-radar/sources/ecytt/bindings', body: { bindings: [] } },
+      { method: 'POST', path: '/api/admin/upstream-radar/sources/ecytt/sync', body: {} },
+      { method: 'DELETE', path: '/api/admin/upstream-radar/subscriptions/1' },
+      {
+        method: 'POST',
+        path: '/api/admin/upstream-radar/creators/1/confirm-legacy-coverage',
+        body: { source: 'ecytt', requestKey: 'k', items: [] }
+      }
+    ];
+
+    try {
+      if (authService.isEnabled()) return;
+
+      // Case 1: Shutdown draining -> 503 SERVICE_SHUTTING_DOWN on all writes, 200 on reads
+      const drainingCoordinator = new ShutdownCoordinator();
+      await drainingCoordinator.shutdown('test-drain');
+      const drainingApp = express();
+      drainingApp.use(express.json());
+      drainingApp.use(
+        '/api/admin/upstream-radar',
+        createUpstreamRadarRouter(service, {
+          shutdownCoordinator: drainingCoordinator,
+          storage: { isPersistentDatabaseWritable: () => true }
+        })
+      );
+      const drainSrv = await startServer(drainingApp);
+      servers.push(drainSrv.server);
+
+      expect((await fetch(`${drainSrv.baseUrl}/api/admin/upstream-radar/summary`)).status).toBe(200);
+      expect((await fetch(`${drainSrv.baseUrl}/api/admin/upstream-radar/overview`)).status).toBe(200);
+      for (const ep of writeEndpoints) {
+        const res = await fetch(`${drainSrv.baseUrl}${ep.path}`, {
+          method: ep.method,
+          headers: { 'Content-Type': 'application/json' },
+          body: ep.body ? JSON.stringify(ep.body) : undefined
+        });
+        expect(res.status, `${ep.method} ${ep.path}`).toBe(503);
+        const json = (await res.json()) as { code: string };
+        expect(json.code, `${ep.method} ${ep.path}`).toBe('SERVICE_SHUTTING_DOWN');
+      }
+
+      // Case 2: Non-writable / read-only storage -> 503 DATABASE_UNAVAILABLE on all writes, 200 on reads
+      const roApp = express();
+      roApp.use(express.json());
+      roApp.use(
+        '/api/admin/upstream-radar',
+        createUpstreamRadarRouter(service, {
+          shutdownCoordinator: new ShutdownCoordinator(),
+          storage: { isPersistentDatabaseWritable: () => false }
+        })
+      );
+      const roSrv = await startServer(roApp);
+      servers.push(roSrv.server);
+
+      expect((await fetch(`${roSrv.baseUrl}/api/admin/upstream-radar/summary`)).status).toBe(200);
+      expect((await fetch(`${roSrv.baseUrl}/api/admin/upstream-radar/sources`)).status).toBe(200);
+      for (const ep of writeEndpoints) {
+        const res = await fetch(`${roSrv.baseUrl}${ep.path}`, {
+          method: ep.method,
+          headers: { 'Content-Type': 'application/json' },
+          body: ep.body ? JSON.stringify(ep.body) : undefined
+        });
+        expect(res.status, `${ep.method} ${ep.path}`).toBe(503);
+        const json = (await res.json()) as { code: string };
+        expect(json.code, `${ep.method} ${ep.path}`).toBe('DATABASE_UNAVAILABLE');
       }
     } finally {
       db.close();

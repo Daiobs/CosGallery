@@ -381,37 +381,54 @@ export function parseEcyttCollectionHtml(
     const bodyNoCreator = stripOptionalLeadingCreator(withoutTail, creatorNames);
     const nfkcBody = bodyNoCreator.normalize('NFKC').trim();
 
-    // Case A: Explicit NO.<n> (supports NO.000, optional leading creator prefix not in creatorNames)
-    // Match either at start or after a short creator prefix separated by whitespace (e.g. "CoserA NO.001 Title")
-    const noStartMatch = /^NO\.?\s*(\d{1,6})(?:\s+|$)(.*)$/iu.exec(nfkcBody);
+    // Case A: Explicit NO.<n> (supports NO.000, optional leading creator prefix not in creatorNames,
+    // and no-space delimiters such as "NO.001-标题", "NO.001_标题", "NO.001标题" while still blocking
+    // range headers like "NO.001-100" / "NO.001~050" when no media tail is present).
+    const noStartMatch = /^NO\.?\s*(\d{1,6})(?!\d)(.*)$/iu.exec(nfkcBody);
     const noAfterPrefixMatch = !noStartMatch
-      ? /^([^\s].{0,40}?)\s+NO\.?\s*(\d{1,6})(?:\s+|$)(.*)$/iu.exec(nfkcBody)
+      ? /^([^\s].{0,40}?)\s+NO\.?\s*(\d{1,6})(?!\d)(.*)$/iu.exec(nfkcBody)
       : null;
 
-    if (noStartMatch || noAfterPrefixMatch) {
-      const orderStr = (noStartMatch ? noStartMatch[1] : noAfterPrefixMatch![2])!;
-      const restRaw = (noStartMatch ? noStartMatch[2] : noAfterPrefixMatch![3])!.trim();
-      const sourceOrder = Number(orderStr);
-      // Detect range right after NO.<n> like "NO.001-100 历史目录"
-      if (/^[-~～—–]\s*\d+/.test(restRaw) && !media) {
+    const noCandidate = noStartMatch
+      ? { orderStr: noStartMatch[1]!, rawTail: noStartMatch[2]! }
+      : noAfterPrefixMatch
+        ? { orderStr: noAfterPrefixMatch[2]!, rawTail: noAfterPrefixMatch[3]! }
+        : null;
+
+    if (noCandidate) {
+      const { orderStr, rawTail } = noCandidate;
+      // Detect range right after NO.<n> BEFORE stripping punctuation (e.g. "NO.001-100 历史目录", "NO.001~NO.050")
+      if (/^\s*[-~～—–至]\s*(?:(?:NO\.?|VOL\.?)\s*)?\d+(?:\s|$|[^\d])/iu.test(rawTail) && !media) {
         rangeLinesSkipped += 1;
         continue;
       }
-      const embeddedVolMatch = /\b(VOL\.?\s*\d{1,6})\b/iu.exec(restRaw);
-      const cleanTitle = restRaw || `NO.${orderStr}`;
-      seenNormalizedRaw.add(normalizedRaw);
-      intermediates.push({
-        sourceOrder,
-        sourceOrderLabel: `NO.${orderStr}`,
-        prefixKind: 'NO',
-        embeddedVol: embeddedVolMatch ? embeddedVolMatch[1]!.replace(/\s+/g, '').toUpperCase() : null,
-        rawTitle: rawLine,
-        cleanTitle,
-        media,
-        normalizedRaw,
-        contentHash: shortHash8(normalizedRaw)
-      });
-      continue;
+      // Accept valid title boundaries right after NO.<n>:
+      // empty, whitespace, explicit separator (-, _, –, —, :, ：, ., 、, /, |), or direct CJK/non-ASCII/opening bracket
+      const hasValidBoundary =
+        rawTail === '' ||
+        /^\s/.test(rawTail) ||
+        /^[-_–—:：.、/|]/.test(rawTail) ||
+        /^[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF【\[（(《「『]/u.test(rawTail);
+
+      if (hasValidBoundary) {
+        const restRaw = rawTail.replace(/^[\s\-_–—:：.、/|]+/u, '').trim();
+        const sourceOrder = Number(orderStr);
+        const embeddedVolMatch = /\b(VOL\.?\s*\d{1,6})\b/iu.exec(restRaw);
+        const cleanTitle = restRaw || `NO.${orderStr}`;
+        seenNormalizedRaw.add(normalizedRaw);
+        intermediates.push({
+          sourceOrder,
+          sourceOrderLabel: `NO.${orderStr}`,
+          prefixKind: 'NO',
+          embeddedVol: embeddedVolMatch ? embeddedVolMatch[1]!.replace(/\s+/g, '').toUpperCase() : null,
+          rawTitle: rawLine,
+          cleanTitle,
+          media,
+          normalizedRaw,
+          contentHash: shortHash8(normalizedRaw)
+        });
+        continue;
+      }
     }
 
     // Case B: Leading bare numeric prefix BARE_NUM (e.g. "001 校园风 [40P 200MB]" — 11.0% of cosplay-gallery)

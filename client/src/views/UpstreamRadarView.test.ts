@@ -239,10 +239,12 @@ describe('UpstreamRadarView', () => {
     apiMocks.commitUpstreamBindings.mockResolvedValue({ boundCount: 1, subscriptionIds: [2] });
   });
 
-  it('renders 3-tier reconciliation, transparent Costuan co-migration disclosure, and executes 1-click legacy confirm', async () => {
+  it('renders 3-tier reconciliation derived without duplicate summary fetch, shows Costuan co-migration disclosure, and executes 1-click legacy confirm', async () => {
     const wrapper = mount(UpstreamRadarView);
     await flushPromises();
 
+    // P1-1: UpstreamRadarView must derive top metrics from sources + overview without calling /summary!
+    expect(apiMocks.fetchUpstreamRadarSummary).not.toHaveBeenCalled();
     expect(wrapper.get('[data-test="active-domain-pill"]').text()).toContain('upstream-wp.example');
     expect(wrapper.get('[data-test="metric-net-missing"]').text()).toContain('2');
     expect(wrapper.get('[data-test="open-upstream-post-link"]').attributes('href')).toBe('https://upstream-wp.example/7001.html');
@@ -257,6 +259,42 @@ describe('UpstreamRadarView', () => {
     expect(apiMocks.confirmLegacyLocalCoverage.mock.calls[0]![0]).toBe(11);
     expect(wrapper.get('[data-test="radar-notice"]').text()).toContain('协同迁移 1 条');
     wrapper.unmount();
+  });
+
+  it('P2-3: requires explicit two-step confirmation before deleting a subscription and emits numeric badge update', async () => {
+    apiMocks.deleteUpstreamSubscription.mockResolvedValue({ deleted: true, cleanedEmptyCollection: true });
+    const events: Array<{ totalNetMissing?: number }> = [];
+    const onUpdated = (event: Event) => {
+      events.push((event as CustomEvent<{ totalNetMissing?: number }>).detail ?? {});
+    };
+    window.addEventListener('cosgallery:upstream-radar-updated', onUpdated);
+    try {
+      const wrapper = mount(UpstreamRadarView);
+      await flushPromises();
+
+      // First click opens inline confirmation gate without calling delete API
+      await wrapper.get('[data-test="remove-subscription-btn"]').trigger('click');
+      expect(apiMocks.deleteUpstreamSubscription).not.toHaveBeenCalled();
+      expect(wrapper.find('[data-test="confirm-remove-subscription-btn"]').exists()).toBe(true);
+
+      // Clicking cancel dismisses confirmation without deleting
+      await wrapper.get('[data-test="cancel-remove-subscription-btn"]').trigger('click');
+      expect(apiMocks.deleteUpstreamSubscription).not.toHaveBeenCalled();
+      expect(wrapper.find('[data-test="remove-subscription-btn"]').exists()).toBe(true);
+
+      // Re-open and explicitly confirm removal
+      await wrapper.get('[data-test="remove-subscription-btn"]').trigger('click');
+      apiMocks.fetchUpstreamOverview.mockResolvedValueOnce({ items: [] });
+      await wrapper.get('[data-test="confirm-remove-subscription-btn"]').trigger('click');
+      await flushPromises();
+
+      expect(apiMocks.deleteUpstreamSubscription).toHaveBeenCalledTimes(1);
+      expect(apiMocks.deleteUpstreamSubscription).toHaveBeenCalledWith(1);
+      expect(events.at(-1)).toEqual({ totalNetMissing: 0 });
+      wrapper.unmount();
+    } finally {
+      window.removeEventListener('cosgallery:upstream-radar-updated', onUpdated);
+    }
   });
 
   it('runs cold-start batch binding wizard with exact 1:1 pre-checked and ambiguous unchecked', async () => {

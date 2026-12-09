@@ -179,6 +179,7 @@ export class EcyttUpstreamAdapter implements UpstreamSourceAdapter {
     options: {
       cursorModifiedGmt: string | null;
       includePostIds?: readonly number[];
+      subscribedPostModifiedMap?: ReadonlyMap<number, string | null>;
     }
   ): Promise<UpstreamFetchPostsResult> {
     const excludedCatSet = new Set(ctx.config.excludedCategoryIds);
@@ -191,14 +192,18 @@ export class EcyttUpstreamAdapter implements UpstreamSourceAdapter {
         let maxModifiedGmt: string | null = null;
         let pagesFetched = 0;
 
+        const updateMaxModified = (modifiedGmt: string) => {
+          if (modifiedGmt && (!maxModifiedGmt || compareGmtStrings(modifiedGmt, maxModifiedGmt) > 0)) {
+            maxModifiedGmt = modifiedGmt;
+          }
+        };
+
         const recordPost = (raw: WpPostListItem) => {
           if (!Number.isSafeInteger(raw.id) || raw.id <= 0) return;
           const cats = Array.isArray(raw.categories) ? raw.categories.filter((n) => Number.isInteger(n)) : [];
           if (cats.some((c) => excludedCatSet.has(c))) return;
           const modifiedGmt = normalizeGmtTimestamp(raw.modified_gmt ?? '');
-          if (modifiedGmt && (!maxModifiedGmt || compareGmtStrings(modifiedGmt, maxModifiedGmt) > 0)) {
-            maxModifiedGmt = modifiedGmt;
-          }
+          updateMaxModified(modifiedGmt);
           postsById.set(raw.id, {
             wpPostId: raw.id,
             sourceCollectionId: formatCanonicalPostCollectionId(raw.id),
@@ -209,10 +214,54 @@ export class EcyttUpstreamAdapter implements UpstreamSourceAdapter {
           });
         };
 
-        // 1. Targeted include batch fetch (for newly subscribed posts with no prior snapshot)
-        const includeIds = [...new Set((options.includePostIds ?? []).filter((n) => Number.isSafeInteger(n) && n > 0))];
-        for (let i = 0; i < includeIds.length; i += INCLUDE_BATCH_SIZE) {
-          const chunk = includeIds.slice(i, i + INCLUDE_BATCH_SIZE);
+        // Collect all wp_post_ids that require full HTML content fetching
+        const fullFetchIdSet = new Set<number>(
+          (options.includePostIds ?? []).filter((n) => Number.isSafeInteger(n) && n > 0)
+        );
+
+        // 1. Two-stage incremental modified_after poll (P2-1):
+        //    Stage A fetches lightweight metadata ONLY (_fields=id,modified_gmt,categories) so giant
+        //    unsubscribed collections never inflate responses past the 5 MB limit;
+        //    Stage B merges changed subscribed post IDs into the bounded INCLUDE_BATCH_SIZE=20 content fetch.
+        if (options.cursorModifiedGmt) {
+          const safeAfterIso = buildSafeModifiedAfterIso(options.cursorModifiedGmt, 60);
+          for (let page = 1; page <= MAX_MODIFIED_PAGES; page += 1) {
+            const res = await this.fetchWpJson<WpPostListItem>(
+              ctx,
+              candidateDomain,
+              `/wp-json/wp/v2/posts?modified_after=${encodeURIComponent(safeAfterIso)}&orderby=modified&order=desc&per_page=100&page=${page}&_fields=id,modified_gmt,categories`,
+              2 * 1024 * 1024,
+              `modified-headers-page-${page}`
+            );
+            pagesFetched += 1;
+            for (const raw of res.items) {
+              if (!Number.isSafeInteger(raw.id) || raw.id <= 0) continue;
+              const cats = Array.isArray(raw.categories) ? raw.categories.filter((n) => Number.isInteger(n)) : [];
+              if (cats.some((c) => excludedCatSet.has(c))) continue;
+              const modifiedGmt = normalizeGmtTimestamp(raw.modified_gmt ?? '');
+              updateMaxModified(modifiedGmt);
+
+              if (options.subscribedPostModifiedMap) {
+                if (!options.subscribedPostModifiedMap.has(raw.id)) {
+                  continue;
+                }
+                const knownModified = options.subscribedPostModifiedMap.get(raw.id);
+                if (knownModified && modifiedGmt && knownModified === modifiedGmt) {
+                  continue;
+                }
+              }
+              fullFetchIdSet.add(raw.id);
+            }
+            if (page >= res.totalPages || res.items.length < 100) {
+              break;
+            }
+          }
+        }
+
+        // 2. Bounded batched full-content fetch (INCLUDE_BATCH_SIZE = 20) for targeted + changed subscribed posts
+        const fullFetchIds = [...fullFetchIdSet];
+        for (let i = 0; i < fullFetchIds.length; i += INCLUDE_BATCH_SIZE) {
+          const chunk = fullFetchIds.slice(i, i + INCLUDE_BATCH_SIZE);
           const res = await this.fetchWpJson<WpPostListItem>(
             ctx,
             candidateDomain,
@@ -222,25 +271,6 @@ export class EcyttUpstreamAdapter implements UpstreamSourceAdapter {
           );
           pagesFetched += 1;
           for (const raw of res.items) recordPost(raw);
-        }
-
-        // 2. Incremental modified_after poll with explicit UTC 'Z' and 60-second overlap window
-        if (options.cursorModifiedGmt) {
-          const safeAfterIso = buildSafeModifiedAfterIso(options.cursorModifiedGmt, 60);
-          for (let page = 1; page <= MAX_MODIFIED_PAGES; page += 1) {
-            const res = await this.fetchWpJson<WpPostListItem>(
-              ctx,
-              candidateDomain,
-              `/wp-json/wp/v2/posts?modified_after=${encodeURIComponent(safeAfterIso)}&orderby=modified&order=desc&per_page=100&page=${page}&_fields=id,modified_gmt,categories,title,content`,
-              5 * 1024 * 1024,
-              `modified-page-${page}`
-            );
-            pagesFetched += 1;
-            for (const raw of res.items) recordPost(raw);
-            if (page >= res.totalPages || res.items.length < 100) {
-              break;
-            }
-          }
         }
 
         return {

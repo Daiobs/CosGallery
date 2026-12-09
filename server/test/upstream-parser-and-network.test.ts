@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import { EcyttUpstreamAdapter } from '../src/services/upstream/ecytt-adapter.js';
 import {
   buildSafeModifiedAfterIso,
   evaluateParseCircuitBreaker,
@@ -143,6 +144,32 @@ describe('ecytt-parser: empirical 9-class edge cases & circuit breaker', () => {
       cleanTitle: '奇特手误尾标C',
       declaredVideos: 12
     });
+  });
+
+  it('parses NO.<n> without trailing space (NO.001-标题, NO.001_标题, NO.001标题) while still blocking range headers like NO.001-100', () => {
+    const html = `
+      <p>NO.001-校园风 [40P 200MB]<br/>
+      NO.002_暗黑女仆 [50P 300MB]<br/>
+      NO.003白丝修女 [35P 180MB]<br/>
+      SynthCoserA NO.004-夜色写真 [20P 100MB]<br/>
+      NO.005：樱花和服 [30P 150MB]<br/>
+      NO.001-100 历史目录<br/>
+      NO.001-100<br/>
+      NO.101~200 往期合集<br/>
+      NO.001-NO.050 汇总分段</p>
+    `;
+
+    const parsed = parseEcyttCollectionHtml(html, { creatorNames: ['SynthCoserA'] });
+    expect(parsed.unparsedLines).toEqual([]);
+    expect(parsed.rangeLinesSkipped).toBe(4);
+    expect(parsed.entries).toHaveLength(5);
+    expect(parsed.entries.map((e) => ({ order: e.sourceOrder, kind: e.prefixKind, clean: e.cleanTitle }))).toEqual([
+      { order: 1, kind: 'NO', clean: '校园风' },
+      { order: 2, kind: 'NO', clean: '暗黑女仆' },
+      { order: 3, kind: 'NO', clean: '白丝修女' },
+      { order: 4, kind: 'NO', clean: '夜色写真' },
+      { order: 5, kind: 'NO', clean: '樱花和服' }
+    ]);
   });
 
   it('does not strip non-media trailing brackets like [2024] or [Part 2]', () => {
@@ -292,5 +319,82 @@ describe('upstream-network: SSRF hardening, bounded streaming, zero-cookie, and 
     expect(outcome.domain).toBe('mirror2-wp.example');
     expect(outcome.attemptedDomains).toEqual(['upstream-wp.example', 'mirror2-wp.example']);
     expect(outcome.result.bodyText).toBe('[]');
+  });
+
+  it('P2-1: two-stage modified_after polls lightweight headers only and fetches full content exclusively for changed subscribed posts', async () => {
+    const publicDns = async () => [{ address: '93.184.216.34', family: 4 }];
+    const adapter = new EcyttUpstreamAdapter();
+    const requestedUrls: string[] = [];
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes('modified_after=')) {
+        // Stage A must NEVER request content or title!
+        expect(url).toContain('_fields=id,modified_gmt,categories');
+        expect(url).not.toContain(',content');
+        expect(url).not.toContain(',title');
+        return new Response(
+          JSON.stringify([
+            // Giant unsubscribed post -> must be ignored without fetching content!
+            { id: 99999, modified_gmt: '2026-12-09T11:00:00', categories: [3] },
+            // Subscribed post 7001 with unchanged modified_gmt -> must be skipped!
+            { id: 7001, modified_gmt: '2026-12-08T10:00:00', categories: [2] },
+            // Subscribed post 7002 with newer modified_gmt -> must be fetched in Stage B!
+            { id: 7002, modified_gmt: '2026-12-09T10:30:00', categories: [2] }
+          ]),
+          { status: 200, headers: { 'x-wp-totalpages': '1' } }
+        );
+      }
+      if (url.includes('include=')) {
+        expect(url).toContain('include=7002');
+        expect(url).not.toContain('99999');
+        expect(url).not.toContain('7001');
+        return new Response(
+          JSON.stringify([
+            {
+              id: 7002,
+              modified_gmt: '2026-12-09T10:30:00',
+              categories: [2],
+              title: { rendered: 'SynthB Cosplay写真合集 2套' },
+              content: { rendered: '<p>NO.001 更新套 [30P 100MB]</p>' }
+            }
+          ]),
+          { status: 200, headers: { 'x-wp-totalpages': '1' } }
+        );
+      }
+      return new Response('[]', { status: 200 });
+    });
+
+    const result = await adapter.fetchModifiedPosts(
+      {
+        config: {
+          source: 'ecytt',
+          adapterKind: 'wordpress-zibll',
+          displayName: 'ecytt',
+          enabled: true,
+          mirrorDomains: ['upstream-wp.example'],
+          activeDomain: 'upstream-wp.example',
+          categorySlugs: ['cosplay-gallery', 'foreign-photos'],
+          excludedCategoryIds: [10],
+          syncIntervalMinutes: 720,
+          cursorModifiedGmt: '2026-12-08T10:00:00'
+        },
+        fetchImpl: mockFetch as unknown as typeof fetch,
+        dnsLookupImpl: publicDns
+      },
+      {
+        cursorModifiedGmt: '2026-12-08T10:00:00',
+        subscribedPostModifiedMap: new Map([
+          [7001, '2026-12-08T10:00:00'],
+          [7002, '2026-12-07T08:00:00']
+        ])
+      }
+    );
+
+    expect(requestedUrls).toHaveLength(2);
+    expect(result.posts.map((p) => p.wpPostId)).toEqual([7002]);
+    // Cursor still advances to the site-wide max modified_gmt observed in Stage A
+    expect(result.maxModifiedGmt).toBe('2026-12-09T11:00:00');
   });
 });

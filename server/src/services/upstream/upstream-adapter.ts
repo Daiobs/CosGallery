@@ -72,6 +72,8 @@ export interface UpstreamSourceAdapter {
     options: {
       cursorModifiedGmt: string | null;
       includePostIds?: readonly number[];
+      /** Optional map of subscribed wpPostId -> lastKnownModifiedGmt for two-stage modified_after header filtering. */
+      subscribedPostModifiedMap?: ReadonlyMap<number, string | null>;
     }
   ): Promise<UpstreamFetchPostsResult>;
 

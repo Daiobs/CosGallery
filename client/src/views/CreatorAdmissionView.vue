@@ -50,7 +50,12 @@ async function refreshRadarBadge() {
   }
 }
 
-const handleRadarUpdated = () => {
+const handleRadarUpdated = (event: Event) => {
+  const detail = (event as CustomEvent<{ totalNetMissing?: unknown }>).detail;
+  if (detail && typeof detail.totalNetMissing === 'number' && Number.isFinite(detail.totalNetMissing)) {
+    radarNetMissing.value = detail.totalNetMissing;
+    return;
+  }
   void refreshRadarBadge();
 };
 

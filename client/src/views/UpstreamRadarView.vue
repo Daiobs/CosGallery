@@ -331,12 +331,36 @@
               >
                 仅刷新此博主
               </button>
+              <template v-if="confirmingRemoveSubId === reconciliation.subscriptionId">
+                <span class="inline-flex items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/10 px-2.5 py-1 text-xs">
+                  <span class="text-red-700 dark:text-red-300">确认移除此订阅与快照？</span>
+                  <button
+                    type="button"
+                    class="rounded bg-red-600 px-2 py-0.5 font-semibold text-white hover:bg-red-700"
+                    :disabled="busy"
+                    data-test="confirm-remove-subscription-btn"
+                    @click="removeCurrentSubscription"
+                  >
+                    确认移除
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-ghost px-1.5 py-0.5 text-xs"
+                    :disabled="busy"
+                    data-test="cancel-remove-subscription-btn"
+                    @click="confirmingRemoveSubId = null"
+                  >
+                    取消
+                  </button>
+                </span>
+              </template>
               <button
+                v-else
                 type="button"
                 class="btn-ghost text-xs text-red-600 dark:text-red-400"
                 :disabled="busy"
                 data-test="remove-subscription-btn"
-                @click="removeCurrentSubscription"
+                @click="requestRemoveSubscription"
               >
                 移除订阅
               </button>
@@ -513,7 +537,6 @@ import {
   deleteUpstreamSubscription,
   fetchCreatorReconciliation,
   fetchUpstreamOverview,
-  fetchUpstreamRadarSummary,
   fetchUpstreamSources,
   previewUpstreamColdStart,
   triggerUpstreamSync,
@@ -526,19 +549,57 @@ import {
 } from '../api/upstream-radar';
 
 const UPSTREAM_RADAR_UPDATED_EVENT = 'cosgallery:upstream-radar-updated';
-function emitRadarUpdated() {
+function emitRadarUpdated(totalNetMissing?: number) {
   if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent(UPSTREAM_RADAR_UPDATED_EVENT));
+    window.dispatchEvent(
+      new CustomEvent(UPSTREAM_RADAR_UPDATED_EVENT, {
+        detail: typeof totalNetMissing === 'number' ? { totalNetMissing } : undefined
+      })
+    );
   }
 }
 
 const selectedSource = ref('ecytt');
 const sources = ref<UpstreamSourceSummary[]>([]);
-const summary = ref<UpstreamRadarSummary | null>(null);
 const overview = ref<UpstreamRadarOverviewItem[]>([]);
+const hasLoadedOnce = ref(false);
 const selectedCreatorId = ref<number | null>(null);
 const reconciliation = ref<CreatorReconciliationResult | null>(null);
 const activeBucketTab = ref<'netMissing' | 'likelyOwned' | 'confirmed'>('netMissing');
+const confirmingRemoveSubId = ref<number | null>(null);
+
+const summary = computed<UpstreamRadarSummary | null>(() => {
+  if (!hasLoadedOnce.value) return null;
+  let totalNetMissing = 0;
+  let creatorsWithNetMissing = 0;
+  let totalLikelyOwned = 0;
+  let totalLikelyOwnedConfirmable = 0;
+  let circuitOpenCount = 0;
+  let lastSyncedAt: string | null = null;
+
+  for (const s of sources.value) {
+    if (s.lastSyncedAt && (!lastSyncedAt || s.lastSyncedAt > lastSyncedAt)) {
+      lastSyncedAt = s.lastSyncedAt;
+    }
+  }
+  for (const item of overview.value) {
+    totalNetMissing += item.counts.netMissing;
+    if (item.counts.netMissing > 0) creatorsWithNetMissing += 1;
+    totalLikelyOwned += item.counts.likelyOwnedUnaccepted;
+    totalLikelyOwnedConfirmable += item.counts.likelyOwnedConfirmable;
+    if (item.circuitBreakerTripped) circuitOpenCount += 1;
+  }
+  return {
+    enabledSources: sources.value.filter((s) => s.enabled).length,
+    subscribedCreators: overview.value.length,
+    totalNetMissing,
+    creatorsWithNetMissing,
+    totalLikelyOwned,
+    totalLikelyOwnedConfirmable,
+    circuitOpenCount,
+    lastSyncedAt
+  };
+});
 
 const loading = ref(false);
 const syncing = ref(false);
@@ -587,15 +648,15 @@ function hydrateConfigForm() {
 async function loadAll() {
   loading.value = true;
   error.value = '';
+  confirmingRemoveSubId.value = null;
   try {
-    const [srcRes, sumRes, ovRes] = await Promise.all([
+    const [srcRes, ovRes] = await Promise.all([
       fetchUpstreamSources(),
-      fetchUpstreamRadarSummary(),
       fetchUpstreamOverview(selectedSource.value)
     ]);
     sources.value = srcRes.sources;
-    summary.value = sumRes;
     overview.value = ovRes.items;
+    hasLoadedOnce.value = true;
     hydrateConfigForm();
 
     if (ovRes.items.length > 0) {
@@ -617,6 +678,7 @@ async function loadAll() {
 
 async function selectCreator(creatorId: number) {
   selectedCreatorId.value = creatorId;
+  confirmingRemoveSubId.value = null;
   error.value = '';
   try {
     reconciliation.value = await fetchCreatorReconciliation(creatorId, selectedSource.value);
@@ -647,7 +709,7 @@ async function saveConfig() {
     showConfig.value = false;
     notice.value = '上游源镜像池与巡检配置已保存。';
     await loadAll();
-    emitRadarUpdated();
+    emitRadarUpdated(summary.value?.totalNetMissing);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '保存配置失败';
   } finally {
@@ -715,7 +777,7 @@ async function commitColdStartSelections() {
     showColdStart.value = false;
     coldStartPreview.value = null;
     await loadAll();
-    emitRadarUpdated();
+    emitRadarUpdated(summary.value?.totalNetMissing);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '批量绑定失败';
   } finally {
@@ -733,7 +795,7 @@ async function runSync(options: { creatorId?: number; force?: boolean } = {}) {
       (result.circuitOpenCount > 0 ? `、熔断保护 ${result.circuitOpenCount} 篇` : '') +
       (result.errorCount > 0 ? `、失败 ${result.errorCount} 篇` : '') + '。';
     await loadAll();
-    emitRadarUpdated();
+    emitRadarUpdated(summary.value?.totalNetMissing);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '增量检查失败';
   } finally {
@@ -769,7 +831,7 @@ async function confirmAllLegacyOwned() {
         ? `，并同步协同迁移 ${receipt.coMigratedSiblingCount} 条既有来源旧覆盖（零回退）`
         : '') + '。';
     await loadAll();
-    emitRadarUpdated();
+    emitRadarUpdated(summary.value?.totalNetMissing);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '批量签认失败';
   } finally {
@@ -777,18 +839,30 @@ async function confirmAllLegacyOwned() {
   }
 }
 
+function requestRemoveSubscription() {
+  if (!reconciliation.value) return;
+  confirmingRemoveSubId.value = reconciliation.value.subscriptionId;
+}
+
 async function removeCurrentSubscription() {
   if (!reconciliation.value) return;
+  if (confirmingRemoveSubId.value !== reconciliation.value.subscriptionId) {
+    confirmingRemoveSubId.value = reconciliation.value.subscriptionId;
+    return;
+  }
+  const targetSubId = reconciliation.value.subscriptionId;
+  const targetCreatorName = reconciliation.value.creatorName;
   loading.value = true;
   error.value = '';
   notice.value = '';
   try {
-    await deleteUpstreamSubscription(reconciliation.value.subscriptionId);
-    notice.value = `已移除 ${reconciliation.value.creatorName} 的上游订阅（不触碰任何已入库权威作品）。`;
+    await deleteUpstreamSubscription(targetSubId);
+    confirmingRemoveSubId.value = null;
+    notice.value = `已移除 ${targetCreatorName} 的上游订阅（不触碰任何已入库权威作品）。`;
     selectedCreatorId.value = null;
     reconciliation.value = null;
     await loadAll();
-    emitRadarUpdated();
+    emitRadarUpdated(summary.value?.totalNetMissing);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '移除订阅失败';
   } finally {

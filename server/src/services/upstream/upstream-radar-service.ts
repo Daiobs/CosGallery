@@ -1,8 +1,12 @@
+import { existsSync, lstatSync, statSync } from 'node:fs';
+import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 
 import { databaseManager, runInWriteTransaction } from '../../db/database.js';
 import { tableExists } from '../../db/schema-compat.js';
+import { chunkArray, SQLITE_IN_CHUNK_SIZE } from '../../db/sql-chunk-utils.js';
+import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER, PRIMARY_VOLUME_ID } from '../../db/storage-volume-bootstrap.js';
 import { normalizeCreatorIdentity } from '../../utils/creator-identity.js';
 import { createWorkTitleParser } from '../../utils/work-title.js';
 import {
@@ -10,7 +14,12 @@ import {
   fulfillmentValidSql,
   legacyLocalCoverageSql
 } from '../archive-local-fulfillment-service.js';
-import { invalidateGalleryStatisticsCache } from '../gallery-statistics-cache.js';
+import {
+  getGalleryStatisticsInvalidationVersion,
+  invalidateGalleryStatisticsCache
+} from '../gallery-statistics-cache.js';
+import { volumeRegistryService, type VolumeRuntimeInfo } from '../volume-registry-service.js';
+import { VolumeAvailabilityError, volumeResolver } from '../volume-resolver.js';
 import { WorkIdentityService } from '../work-identity-service.js';
 import { assertWorkNotRemoved } from '../work-removal-guards.js';
 import { getUpstreamAdapter, listRegisteredUpstreamAdapters } from './ecytt-adapter.js';
@@ -383,6 +392,92 @@ export function loadUpstreamSourceDomainMap(
   return result;
 }
 
+export const DEFAULT_UPSTREAM_SUMMARY_CACHE_TTL_MS = 15_000;
+
+interface CachedUpstreamEntry<T> {
+  radarWriteVersion: number;
+  galleryStatsVersion: number;
+  dataVersion: number;
+  totalChanges: number;
+  expiresAt: number;
+  value: T;
+}
+
+interface UpstreamDbReadCache {
+  summary?: CachedUpstreamEntry<UpstreamRadarSummary>;
+  overviewBySource: Map<string, CachedUpstreamEntry<UpstreamRadarOverviewItem[]>>;
+}
+
+let upstreamRadarWriteVersion = 0;
+const readCacheByDb = new WeakMap<DatabaseSync, UpstreamDbReadCache>();
+
+export function invalidateUpstreamRadarCache(): void {
+  upstreamRadarWriteVersion += 1;
+}
+
+function getOrCreateDbReadCache(db: DatabaseSync): UpstreamDbReadCache {
+  let entry = readCacheByDb.get(db);
+  if (!entry) {
+    entry = { overviewBySource: new Map() };
+    readCacheByDb.set(db, entry);
+  }
+  return entry;
+}
+
+function isDatabaseQueryOnly(db: DatabaseSync): boolean {
+  try {
+    const row = db.prepare('PRAGMA query_only').get() as { query_only?: number } | undefined;
+    return Number(row?.query_only ?? 0) === 1;
+  } catch {
+    return false;
+  }
+}
+
+function readSqliteChangeMarkers(db: DatabaseSync): { dataVersion: number; totalChanges: number } {
+  const dvRow = db.prepare('PRAGMA data_version').get() as { data_version?: number } | undefined;
+  const tcRow = db.prepare('SELECT total_changes() AS n').get() as { n?: number } | undefined;
+  return {
+    dataVersion: Number(dvRow?.data_version ?? 0),
+    totalChanges: Number(tcRow?.n ?? 0)
+  };
+}
+
+interface StorageVolumeMetaRow {
+  id: number;
+  root_path: string;
+  is_enabled: number;
+  canonical_root_key: string;
+  identity_meta_json: string | null;
+}
+
+function computeLocalDirectoryFingerprint(
+  local: {
+    id: number;
+    work_id: number | null;
+    is_active: number;
+    folder_active: number;
+    absolute_path: string;
+    folder_root_path: string | null;
+    volume_id?: number | null;
+  },
+  volRow: StorageVolumeMetaRow | undefined
+): string {
+  const volId = local.volume_id ?? PRIMARY_VOLUME_ID;
+  return [
+    local.id,
+    local.work_id ?? '',
+    local.is_active,
+    local.folder_active,
+    volId,
+    local.folder_root_path ?? '',
+    local.absolute_path,
+    volRow?.root_path ?? '',
+    volRow?.is_enabled ?? '',
+    volRow?.canonical_root_key ?? '',
+    volRow?.identity_meta_json ?? ''
+  ].join('|');
+}
+
 export class UpstreamRadarService {
   private static readonly activeSyncs = new Map<string, Promise<UpstreamSyncResult>>();
 
@@ -404,19 +499,15 @@ export class UpstreamRadarService {
     return adapter;
   }
 
-  private mapSourceRow(adapter: UpstreamSourceAdapter, row: UpstreamSourceRow | undefined): UpstreamSourceSummaryView {
+  private mapSourceRow(
+    adapter: UpstreamSourceAdapter,
+    row: UpstreamSourceRow | undefined,
+    subStats: { total: number; circuitOpen: number }
+  ): UpstreamSourceSummaryView {
     const mirrorDomains = parseJsonStringArray(row?.mirror_domains_json, []);
     const activeDomain = row?.active_domain && mirrorDomains.includes(row.active_domain)
       ? row.active_domain
       : (mirrorDomains[0] ?? null);
-    const subStats = tableExists(this.db, 'upstream_subscriptions')
-      ? (this.db
-          .prepare(
-            `SELECT COUNT(*) AS total, SUM(CASE WHEN circuit_breaker_tripped=1 THEN 1 ELSE 0 END) AS circuitOpen
-             FROM upstream_subscriptions WHERE source=? AND is_active=1`
-          )
-          .get(adapter.source) as { total: number; circuitOpen: number | null })
-      : { total: 0, circuitOpen: 0 };
 
     return {
       source: adapter.source,
@@ -442,7 +533,22 @@ export class UpstreamRadarService {
       ? (this.db.prepare('SELECT * FROM upstream_sources').all() as unknown as UpstreamSourceRow[])
       : [];
     const bySource = new Map(rows.map((r) => [r.source, r]));
-    return listRegisteredUpstreamAdapters().map((adapter) => this.mapSourceRow(adapter, bySource.get(adapter.source)));
+    const statsBySource = new Map<string, { total: number; circuitOpen: number }>();
+    if (tableExists(this.db, 'upstream_subscriptions')) {
+      const statRows = this.db
+        .prepare(
+          `SELECT source, COUNT(*) AS total, SUM(CASE WHEN circuit_breaker_tripped=1 THEN 1 ELSE 0 END) AS circuitOpen
+           FROM upstream_subscriptions WHERE is_active=1
+           GROUP BY source`
+        )
+        .all() as Array<{ source: string; total: number; circuitOpen: number | null }>;
+      for (const s of statRows) {
+        statsBySource.set(s.source, { total: Number(s.total ?? 0), circuitOpen: Number(s.circuitOpen ?? 0) });
+      }
+    }
+    return listRegisteredUpstreamAdapters().map((adapter) =>
+      this.mapSourceRow(adapter, bySource.get(adapter.source), statsBySource.get(adapter.source) ?? { total: 0, circuitOpen: 0 })
+    );
   }
 
   getSourceConfig(source: string): UpstreamSourceSummaryView {
@@ -450,7 +556,18 @@ export class UpstreamRadarService {
     const row = tableExists(this.db, 'upstream_sources')
       ? (this.db.prepare('SELECT * FROM upstream_sources WHERE source=?').get(adapter.source) as UpstreamSourceRow | undefined)
       : undefined;
-    return this.mapSourceRow(adapter, row);
+    const subStats = tableExists(this.db, 'upstream_subscriptions')
+      ? (this.db
+          .prepare(
+            `SELECT COUNT(*) AS total, SUM(CASE WHEN circuit_breaker_tripped=1 THEN 1 ELSE 0 END) AS circuitOpen
+             FROM upstream_subscriptions WHERE source=? AND is_active=1`
+          )
+          .get(adapter.source) as { total: number; circuitOpen: number | null })
+      : { total: 0, circuitOpen: 0 };
+    return this.mapSourceRow(adapter, row, {
+      total: Number(subStats.total ?? 0),
+      circuitOpen: Number(subStats.circuitOpen ?? 0)
+    });
   }
 
   private markResourceCatalogDirtyForSource(source: string): void {
@@ -464,6 +581,13 @@ export class UpstreamRadarService {
          )`
       )
       .run(source);
+  }
+
+  private markResourceCatalogDirtyForCreator(creatorId: number): void {
+    if (!tableExists(this.db, 'resource_catalog_state')) return;
+    this.db
+      .prepare('UPDATE resource_catalog_state SET generation = generation + 1 WHERE creator_id = ?')
+      .run(creatorId);
   }
 
   private ensureSourceRowExistsInTx(adapter: UpstreamSourceAdapter): void {
@@ -546,6 +670,7 @@ export class UpstreamRadarService {
       }
     });
 
+    invalidateUpstreamRadarCache();
     return this.getSourceConfig(adapter.source);
   }
 
@@ -562,8 +687,15 @@ export class UpstreamRadarService {
    * 5-minute Cold-Start Batch Binding Wizard preview:
    * Fetches index posts via lightweight _fields GETs (default cosplay-gallery + foreign-photos),
    * extracts primary creator + parenthesized aliases, and matches against canonical creators & aliases.
+   * Never writes to DB when persistActiveDomain=false or when the SQLite connection is read-only.
    */
-  async previewColdStartBindings(source: string, signal?: AbortSignal): Promise<ColdStartPreviewResult> {
+  async previewColdStartBindings(
+    source: string,
+    optionsOrSignal?: AbortSignal | { signal?: AbortSignal; persistActiveDomain?: boolean }
+  ): Promise<ColdStartPreviewResult> {
+    const signal = optionsOrSignal instanceof AbortSignal ? optionsOrSignal : optionsOrSignal?.signal;
+    const persistActiveDomain =
+      optionsOrSignal instanceof AbortSignal ? true : (optionsOrSignal?.persistActiveDomain ?? true);
     const adapter = this.requireAdapter(source);
     const config = this.getSourceConfig(adapter.source);
     if (!config.mirrorDomains.length) {
@@ -572,7 +704,12 @@ export class UpstreamRadarService {
 
     const fetched = await adapter.fetchIndex(this.buildAdapterContext(config, signal));
 
-    if (fetched.resolvedDomain && fetched.resolvedDomain !== config.activeDomain) {
+    if (
+      persistActiveDomain &&
+      fetched.resolvedDomain &&
+      fetched.resolvedDomain !== config.activeDomain &&
+      !isDatabaseQueryOnly(this.db)
+    ) {
       runInWriteTransaction(this.db, 'upstream_persist_resolved_domain', () => {
         this.ensureSourceRowExistsInTx(adapter);
         this.db
@@ -580,6 +717,7 @@ export class UpstreamRadarService {
           .run(fetched.resolvedDomain, new Date().toISOString(), adapter.source);
         this.markResourceCatalogDirtyForSource(adapter.source);
       });
+      invalidateUpstreamRadarCache();
     }
 
     const creators = this.db
@@ -875,14 +1013,15 @@ export class UpstreamRadarService {
     });
 
     invalidateGalleryStatisticsCache();
+    invalidateUpstreamRadarCache();
     return { boundCount: subscriptionIds.length, subscriptionIds };
   }
 
   deleteSubscription(subscriptionId: number): { deleted: boolean; cleanedEmptyCollection: boolean } {
     const existing = this.db
-      .prepare('SELECT id, source, source_collection_id, wp_post_id FROM upstream_subscriptions WHERE id=?')
+      .prepare('SELECT id, creator_id, source, source_collection_id, wp_post_id FROM upstream_subscriptions WHERE id=?')
       .get(subscriptionId) as
-      | { id: number; source: string; source_collection_id: string; wp_post_id: number }
+      | { id: number; creator_id: number; source: string; source_collection_id: string; wp_post_id: number }
       | undefined;
     if (!existing) {
       throw new UpstreamRadarError('上游订阅记录不存在。', 'SUBSCRIPTION_NOT_FOUND', 404);
@@ -920,8 +1059,12 @@ export class UpstreamRadarService {
           cleanedEmptyCollection = true;
         }
       }
+
+      // P2-3: Mark resource_catalog_state dirty for this creator so cached outbound links refresh immediately.
+      this.markResourceCatalogDirtyForCreator(existing.creator_id);
     });
     invalidateGalleryStatisticsCache();
+    invalidateUpstreamRadarCache();
     return { deleted: true, cleanedEmptyCollection };
   }
 
@@ -998,11 +1141,18 @@ export class UpstreamRadarService {
       .map((sub) => sub.wp_post_id);
 
     const useCursor = !isTargeted && !options.force ? config.cursorModifiedGmt : null;
+    const subscribedPostModifiedMap = new Map<number, string | null>(
+      subscriptions.map((sub) => [
+        sub.wp_post_id,
+        options.force || sub.circuit_breaker_tripped === 1 ? null : sub.last_modified_gmt
+      ])
+    );
     let fetched;
     try {
       fetched = await adapter.fetchModifiedPosts(this.buildAdapterContext(config, options.signal), {
         cursorModifiedGmt: useCursor,
-        includePostIds
+        includePostIds,
+        subscribedPostModifiedMap
       });
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
@@ -1012,6 +1162,7 @@ export class UpstreamRadarService {
           .prepare('UPDATE upstream_sources SET last_synced_at=?, last_sync_status=?, last_sync_error=?, updated_at=? WHERE source=?')
           .run(new Date().toISOString(), 'error', msg.slice(0, 500), new Date().toISOString(), adapter.source);
       });
+      invalidateUpstreamRadarCache();
       throw error;
     }
 
@@ -1274,6 +1425,7 @@ export class UpstreamRadarService {
       }
     });
 
+    invalidateUpstreamRadarCache();
     const refreshedConfig = this.getSourceConfig(adapter.source);
     return {
       source: adapter.source,
@@ -1309,178 +1461,345 @@ export class UpstreamRadarService {
     if (!sub) {
       throw new UpstreamRadarError(`博主 #${creatorId} 尚未订阅上游源 ${adapter.source}。`, 'SUBSCRIPTION_NOT_FOUND', 404);
     }
-    return this.reconcileSubscriptionRow(adapter, config, sub);
+    const configMap = new Map<string, UpstreamSourceSummaryView>([[adapter.source, config]]);
+    const batch = this.reconcileSubscriptionsBatch([sub], configMap, { includeBuckets: true });
+    const result = batch.get(sub.id)!;
+    return {
+      source: adapter.source,
+      subscriptionId: sub.id,
+      creatorId: sub.creator_id,
+      creatorName: sub.creator_name,
+      sourceCollectionId: sub.source_collection_id,
+      wpPostId: sub.wp_post_id,
+      collectionTitle: sub.collection_title,
+      declaredWorkCount: sub.declared_work_count,
+      collectionUrl: result.collectionUrl,
+      lastModifiedGmt: sub.last_modified_gmt,
+      lastUpdateNote: sub.last_update_note,
+      lastSyncedAt: sub.last_synced_at,
+      circuitBreakerTripped: sub.circuit_breaker_tripped === 1,
+      circuitBreakerReason: sub.circuit_breaker_reason,
+      counts: result.counts,
+      buckets: result.buckets!
+    };
   }
 
-  private reconcileSubscriptionRow(
-    adapter: UpstreamSourceAdapter,
-    config: UpstreamSourceSummaryView,
-    sub: SubscriptionRow
-  ): CreatorReconciliationResult {
-    const collectionUrl = adapter.buildCollectionUrl(config.activeDomain, sub.source_collection_id);
-
-    const aliasRows = this.db
-      .prepare('SELECT alias FROM archive_catalog_creator_aliases WHERE creator_id=?')
-      .all(sub.creator_id) as Array<{ alias: string }>;
-    const creatorNames = [sub.creator_name, ...aliasRows.map((a) => a.alias)];
-    const parseTitle = createWorkTitleParser(creatorNames);
-
-    const entries = this.db
-      .prepare(
-        `SELECT * FROM upstream_catalog_entries
-         WHERE subscription_id=? AND is_active=1
-         ORDER BY CASE WHEN source_order IS NULL THEN 1 ELSE 0 END, source_order DESC, id DESC`
-      )
-      .all(sub.id) as unknown as SnapshotEntryRow[];
-
-    // Authoritative Works for this creator
-    const works = this.db
-      .prepare(
-        `SELECT w.id, w.display_title, w.primary_local_work_id
-         FROM archive_catalog_works w
-         WHERE w.creator_id=?
-           AND NOT EXISTS (SELECT 1 FROM work_removals wr WHERE wr.work_id = w.id AND wr.state IN ('trashed', 'deleted'))
-         ORDER BY w.id`
-      )
-      .all(sub.creator_id) as Array<{ id: number; display_title: string; primary_local_work_id: number | null }>;
-
-    // Active matched local copies for this creator
-    const localRows = this.db
-      .prepare(
-        `SELECT l.id, l.work_id, l.post_id, l.folder_name, l.relative_path, l.absolute_path,
-                l.image_count, l.video_count, l.identity_policy, l.provenance_json,
-                f.gallery_folder_id, f.relative_path AS folder_rel
-         FROM archive_catalog_local_works l
-         JOIN archive_catalog_local_creator_folders f ON f.id = l.local_creator_folder_id
-         WHERE f.creator_id=? AND f.is_active=1 AND l.is_active=1 AND l.match_status='matched' AND l.work_id IS NOT NULL`
-      )
-      .all(sub.creator_id) as Array<{
-        id: number;
-        work_id: number;
-        post_id: number | null;
-        folder_name: string;
-        relative_path: string;
-        absolute_path: string;
-        image_count: number;
-        video_count: number;
-        identity_policy: string;
-        provenance_json: string | null;
-        gallery_folder_id: number | null;
-        folder_rel: string;
-      }>;
-
-    // Resolve live posts for creator folders once (O(N), zero N+1)
-    const folderIds = [...new Set(localRows.map((l) => l.gallery_folder_id).filter((id): id is number => id !== null))];
-    const livePostByPathKey = new Map<string, { postId: number; hasMedia: boolean }>();
-    const livePostById = new Map<number, { hasMedia: boolean }>();
-    if (folderIds.length) {
-      const ph = folderIds.map(() => '?').join(',');
-      const postRows = this.db
-        .prepare(
-          `SELECT p.id, p.folder_id, p.source_path,
-             EXISTS (
-               SELECT 1 FROM post_items pi
-               JOIN images i ON i.id = pi.image_id
-               WHERE pi.post_id = p.id AND i.is_deleted = 0 AND i.is_trashed = 0
-             ) AS hasMedia
-           FROM posts p
-           WHERE p.folder_id IN (${ph}) AND p.is_deleted = 0 AND p.is_trashed = 0`
-        )
-        .all(...folderIds) as Array<{ id: number; folder_id: number; source_path: string; hasMedia: number }>;
-      for (const p of postRows) {
-        const normPath = p.source_path.replaceAll('\\', '/');
-        livePostByPathKey.set(`${p.folder_id}::${normPath}`, { postId: p.id, hasMedia: p.hasMedia === 1 });
-        livePostById.set(p.id, { hasMedia: p.hasMedia === 1 });
-      }
+  /**
+   * P1-1: O(1) fixed-query-count batch reconciliation across all subscriptions (zero per-creator N+1 SQL).
+   * Loads aliases, snapshot entries, works, local copies, decisions, source works, active fulfillments,
+   * active download tasks, source bindings, and light live posts in chunked batch queries, computes
+   * legacyLocalCoverage equivalence in memory, and runs a single batched CROSS JOIN hasMedia check
+   * strictly for the matched candidate post IDs that require it.
+   */
+  private reconcileSubscriptionsBatch(
+    subscriptions: SubscriptionRow[],
+    configBySource: ReadonlyMap<string, UpstreamSourceSummaryView>,
+    options: { includeBuckets: boolean }
+  ): Map<
+    number,
+    {
+      collectionUrl: string | null;
+      counts: CreatorReconciliationResult['counts'];
+      buckets?: CreatorReconciliationResult['buckets'];
     }
+  > {
+    const results = new Map<
+      number,
+      {
+        collectionUrl: string | null;
+        counts: CreatorReconciliationResult['counts'];
+        buckets?: CreatorReconciliationResult['buckets'];
+      }
+    >();
+    if (subscriptions.length === 0) return results;
 
-    // Load all active source_works for this creator with fulfillment + legacy coverage flags
-    const allSourceWorks = this.db
-      .prepare(
-        `SELECT s.id, s.work_id, s.collection_id, s.source, s.source_work_id,
-                ${fulfillmentValidSql('s')} AS fulfilled,
-                ${legacyLocalCoverageSql('s')} AS legacyCovered,
-                EXISTS (
-                  SELECT 1 FROM archive_catalog_download_tasks t
-                  WHERE t.source_work_id = s.id AND t.status IN ('claimed', 'downloading')
-                ) AS hasActiveTask
-         FROM archive_catalog_source_works s
-         JOIN archive_catalog_works w ON w.id = s.work_id
-         WHERE w.creator_id=? AND s.is_active=1`
-      )
-      .all(sub.creator_id) as Array<{
-        id: number;
-        work_id: number;
-        collection_id: number;
-        source: string;
-        source_work_id: string;
-        fulfilled: number;
-        legacyCovered: number;
-        hasActiveTask: number;
-      }>;
+    const creatorIds = [...new Set(subscriptions.map((s) => s.creator_id))];
+    const subscriptionIds = subscriptions.map((s) => s.id);
 
-    // Collection row for this source (if materialized)
-    const collectionRow = this.db
-      .prepare('SELECT id FROM archive_catalog_collections WHERE source=? AND source_collection_id=?')
-      .get(adapter.source, sub.source_collection_id) as { id: number } | undefined;
+    type WorkRow = { id: number; creator_id: number; display_title: string; primary_local_work_id: number | null };
+    type LocalRow = {
+      id: number;
+      work_id: number;
+      post_id: number | null;
+      folder_name: string;
+      relative_path: string;
+      absolute_path: string;
+      image_count: number;
+      video_count: number;
+      identity_policy: string;
+      provenance_json: string | null;
+      creator_id: number;
+      gallery_folder_id: number | null;
+      folder_rel: string;
+    };
+    type SourceWorkRow = {
+      id: number;
+      work_id: number;
+      collection_id: number;
+      source: string;
+      source_work_id: string;
+      creator_id: number;
+    };
 
-    const sameSourceWorkByKey = new Map<string, (typeof allSourceWorks)[number]>();
-    const otherSourcesByWorkId = new Map<number, Array<(typeof allSourceWorks)[number]>>();
-    for (const sw of allSourceWorks) {
-      if (collectionRow && sw.collection_id === collectionRow.id && sw.source === adapter.source) {
-        sameSourceWorkByKey.set(sw.source_work_id, sw);
-      } else if (sw.source !== adapter.source) {
-        let list = otherSourcesByWorkId.get(sw.work_id);
-        if (!list) {
-          list = [];
-          otherSourcesByWorkId.set(sw.work_id, list);
+    // 1. Batch load aliases for all subscribed creators
+    const aliasesByCreatorId = new Map<number, string[]>();
+    for (const chunk of chunkArray(creatorIds, SQLITE_IN_CHUNK_SIZE)) {
+      const ph = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(`SELECT creator_id, alias FROM archive_catalog_creator_aliases WHERE creator_id IN (${ph})`)
+        .all(...chunk) as Array<{ creator_id: number; alias: string }>;
+      for (const row of rows) {
+        let arr = aliasesByCreatorId.get(row.creator_id);
+        if (!arr) {
+          arr = [];
+          aliasesByCreatorId.set(row.creator_id, arr);
         }
-        list.push(sw);
+        arr.push(row.alias);
       }
     }
 
-    // Explicit source bindings for this collection
-    const bindingByKey = new Map<string, { work_id: number; state: string }>();
-    if (collectionRow) {
-      const bindRows = this.db
+    // 2. Batch load active snapshot entries for all subscriptions (trim heavy columns in overview mode)
+    const entriesBySubId = new Map<number, SnapshotEntryRow[]>();
+    const entrySelectCols = options.includeBuckets
+      ? '*'
+      : 'id, subscription_id, source, entry_key, source_order, source_order_label, clean_title, order_collision';
+    for (const chunk of chunkArray(subscriptionIds, SQLITE_IN_CHUNK_SIZE)) {
+      const ph = chunk.map(() => '?').join(',');
+      const rows = this.db
         .prepare(
-          `SELECT b.source_work_id, b.work_id, d.state
+          `SELECT ${entrySelectCols} FROM upstream_catalog_entries
+           WHERE subscription_id IN (${ph}) AND is_active=1
+           ORDER BY subscription_id, CASE WHEN source_order IS NULL THEN 1 ELSE 0 END, source_order DESC, id DESC`
+        )
+        .all(...chunk) as unknown as SnapshotEntryRow[];
+      for (const row of rows) {
+        let arr = entriesBySubId.get(row.subscription_id);
+        if (!arr) {
+          arr = [];
+          entriesBySubId.set(row.subscription_id, arr);
+        }
+        arr.push(row);
+      }
+    }
+
+    // 3. Batch load active non-removed authoritative Works for all subscribed creators
+    const worksByCreatorId = new Map<number, WorkRow[]>();
+    const workCreatorById = new Map<number, number>();
+    for (const chunk of chunkArray(creatorIds, SQLITE_IN_CHUNK_SIZE)) {
+      const ph = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT w.id, w.creator_id, w.display_title, w.primary_local_work_id
+           FROM archive_catalog_works w
+           WHERE w.creator_id IN (${ph})
+             AND NOT EXISTS (SELECT 1 FROM work_removals wr WHERE wr.work_id = w.id AND wr.state IN ('trashed', 'deleted'))
+           ORDER BY w.id`
+        )
+        .all(...chunk) as WorkRow[];
+      for (const w of rows) {
+        workCreatorById.set(w.id, w.creator_id);
+        let arr = worksByCreatorId.get(w.creator_id);
+        if (!arr) {
+          arr = [];
+          worksByCreatorId.set(w.creator_id, arr);
+        }
+        arr.push(w);
+      }
+    }
+
+    // 4. Batch load active matched local copies for all subscribed creators
+    const localsByWorkId = new Map<number, LocalRow[]>();
+    const allLocals: LocalRow[] = [];
+    const folderIdSet = new Set<number>();
+    const localSelectCols = options.includeBuckets
+      ? `l.id, l.work_id, l.post_id, l.folder_name, l.relative_path, l.absolute_path,
+         l.image_count, l.video_count, l.identity_policy, l.provenance_json,
+         f.creator_id, f.gallery_folder_id, f.relative_path AS folder_rel`
+      : `l.id, l.work_id, l.post_id, l.folder_name, l.relative_path, l.identity_policy,
+         f.creator_id, f.gallery_folder_id, f.relative_path AS folder_rel`;
+    for (const chunk of chunkArray(creatorIds, SQLITE_IN_CHUNK_SIZE)) {
+      const ph = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT ${localSelectCols}
+           FROM archive_catalog_local_works l
+           JOIN archive_catalog_local_creator_folders f ON f.id = l.local_creator_folder_id
+           WHERE f.creator_id IN (${ph}) AND f.is_active=1 AND l.is_active=1 AND l.match_status='matched' AND l.work_id IS NOT NULL`
+        )
+        .all(...chunk) as LocalRow[];
+      for (const l of rows) {
+        allLocals.push(l);
+        if (l.gallery_folder_id !== null) folderIdSet.add(l.gallery_folder_id);
+        let arr = localsByWorkId.get(l.work_id);
+        if (!arr) {
+          arr = [];
+          localsByWorkId.set(l.work_id, arr);
+        }
+        arr.push(l);
+      }
+    }
+
+    // 5. Batch load local_work_ids referenced by any work decision (in-memory exact legacyLocalCoverageSql equivalence)
+    const decisionLocalWorkIds = new Set<number>();
+    for (const chunk of chunkArray(creatorIds, SQLITE_IN_CHUNK_SIZE)) {
+      const ph = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT DISTINCT d.local_work_id
+           FROM archive_catalog_work_decisions d
+           JOIN archive_catalog_local_works l ON l.id = d.local_work_id
+           JOIN archive_catalog_local_creator_folders f ON f.id = l.local_creator_folder_id
+           WHERE f.creator_id IN (${ph}) AND d.local_work_id IS NOT NULL`
+        )
+        .all(...chunk) as Array<{ local_work_id: number }>;
+      for (const r of rows) decisionLocalWorkIds.add(r.local_work_id);
+    }
+
+    const legacyCoveredWorkIds = new Set<number>();
+    for (const l of allLocals) {
+      if (!decisionLocalWorkIds.has(l.id) && workCreatorById.get(l.work_id) === l.creator_id) {
+        legacyCoveredWorkIds.add(l.work_id);
+      }
+    }
+
+    // 6. Batch load blocked work IDs (explicit different_work or revoked same_work/unique_name)
+    const blockedWorkIds = new Set<number>();
+    for (const chunk of chunkArray(creatorIds, SQLITE_IN_CHUNK_SIZE)) {
+      const ph = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT DISTINCT d.work_id
+           FROM archive_catalog_work_decisions d
+           JOIN archive_catalog_works w ON w.id = d.work_id
+           WHERE w.creator_id IN (${ph})
+             AND d.work_id IS NOT NULL
+             AND ((d.kind='different_work' AND d.state='active') OR (d.kind IN ('same_work','unique_name') AND d.state='revoked'))`
+        )
+        .all(...chunk) as Array<{ work_id: number }>;
+      for (const r of rows) blockedWorkIds.add(r.work_id);
+    }
+
+    // 7. Batch load collection rows for subscribed creators
+    const collectionIdByKey = new Map<string, number>();
+    const subscribedCollectionIds = new Set<number>();
+    for (const chunk of chunkArray(creatorIds, SQLITE_IN_CHUNK_SIZE)) {
+      const ph = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT id, source, source_collection_id
+           FROM archive_catalog_collections
+           WHERE creator_id IN (${ph})`
+        )
+        .all(...chunk) as Array<{ id: number; source: string; source_collection_id: string }>;
+      for (const r of rows) {
+        collectionIdByKey.set(`${r.source}::${r.source_collection_id}`, r.id);
+      }
+    }
+    for (const sub of subscriptions) {
+      const colId = collectionIdByKey.get(`${sub.source}::${sub.source_collection_id}`);
+      if (colId !== undefined) subscribedCollectionIds.add(colId);
+    }
+
+    // 8. Batch load active source_works (zero correlated SQL subqueries)
+    const sourceWorksByCreatorId = new Map<number, SourceWorkRow[]>();
+    for (const chunk of chunkArray(creatorIds, SQLITE_IN_CHUNK_SIZE)) {
+      const ph = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT s.id, s.work_id, s.collection_id, s.source, s.source_work_id, w.creator_id
+           FROM archive_catalog_source_works s
+           JOIN archive_catalog_works w ON w.id = s.work_id
+           WHERE w.creator_id IN (${ph}) AND s.is_active=1`
+        )
+        .all(...chunk) as SourceWorkRow[];
+      for (const sw of rows) {
+        let arr = sourceWorksByCreatorId.get(sw.creator_id);
+        if (!arr) {
+          arr = [];
+          sourceWorksByCreatorId.set(sw.creator_id, arr);
+        }
+        arr.push(sw);
+      }
+    }
+
+    // 9. Batch load validly fulfilled source_work IDs (scans ONLY active archive_catalog_local_fulfillments!)
+    const fulfilledSourceWorkIds = new Set<number>();
+    for (const chunk of chunkArray(creatorIds, SQLITE_IN_CHUNK_SIZE)) {
+      const ph = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT DISTINCT s.id
+           FROM archive_catalog_local_fulfillments f
+           JOIN archive_catalog_source_works s ON s.id = f.source_work_id
+           JOIN archive_catalog_works w ON w.id = s.work_id
+           WHERE w.creator_id IN (${ph})
+             AND s.is_active=1
+             AND f.state='active'
+             AND ${fulfillmentValidSql('s')}`
+        )
+        .all(...chunk) as Array<{ id: number }>;
+      for (const r of rows) fulfilledSourceWorkIds.add(r.id);
+    }
+
+    // 10. Batch load active download task source_work IDs
+    const activeTaskSourceWorkIds = new Set<number>();
+    for (const chunk of chunkArray(creatorIds, SQLITE_IN_CHUNK_SIZE)) {
+      const ph = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT DISTINCT t.source_work_id
+           FROM archive_catalog_download_tasks t
+           JOIN archive_catalog_source_works s ON s.id = t.source_work_id
+           JOIN archive_catalog_works w ON w.id = s.work_id
+           WHERE w.creator_id IN (${ph})
+             AND s.is_active=1
+             AND t.status IN ('claimed', 'downloading')`
+        )
+        .all(...chunk) as Array<{ source_work_id: number }>;
+      for (const r of rows) activeTaskSourceWorkIds.add(r.source_work_id);
+    }
+
+    // 11. Batch load explicit source bindings for matched subscription collections
+    const bindingByCollectionAndKey = new Map<number, Map<string, { work_id: number; state: string }>>();
+    const subscribedColIdList = [...subscribedCollectionIds];
+    for (const chunk of chunkArray(subscribedColIdList, SQLITE_IN_CHUNK_SIZE)) {
+      const ph = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT b.collection_id, b.source_work_id, b.work_id, d.state
            FROM archive_catalog_source_bindings b
            JOIN archive_catalog_work_decisions d ON d.id = b.decision_id
-           WHERE b.collection_id=?`
+           WHERE b.collection_id IN (${ph})`
         )
-        .all(collectionRow.id) as Array<{ source_work_id: string; work_id: number; state: string }>;
-      for (const b of bindRows) bindingByKey.set(b.source_work_id, b);
-    }
-
-    // Blocked works (explicit different_work or revoked same_work/unique_name)
-    const blockedWorkIds = new Set(
-      (
-        this.db
-          .prepare(
-            `SELECT DISTINCT d.work_id
-             FROM archive_catalog_work_decisions d
-             JOIN archive_catalog_works w ON w.id = d.work_id
-             WHERE w.creator_id=?
-               AND d.work_id IS NOT NULL
-               AND ((d.kind='different_work' AND d.state='active') OR (d.kind IN ('same_work','unique_name') AND d.state='revoked'))`
-          )
-          .all(sub.creator_id) as Array<{ work_id: number }>
-      ).map((r) => r.work_id)
-    );
-
-    // Group local copies by work_id
-    const localsByWorkId = new Map<number, typeof localRows>();
-    for (const l of localRows) {
-      let arr = localsByWorkId.get(l.work_id);
-      if (!arr) {
-        arr = [];
-        localsByWorkId.set(l.work_id, arr);
+        .all(...chunk) as Array<{ collection_id: number; source_work_id: string; work_id: number; state: string }>;
+      for (const b of rows) {
+        let map = bindingByCollectionAndKey.get(b.collection_id);
+        if (!map) {
+          map = new Map();
+          bindingByCollectionAndKey.set(b.collection_id, map);
+        }
+        map.set(b.source_work_id, { work_id: b.work_id, state: b.state });
       }
-      arr.push(l);
     }
 
-    // Build title lookup indices over authoritative Works
+    // 12. Batch load light live posts (NO images subquery!) keyed by folder_id::source_path
+    const livePostIdByPathKey = new Map<string, number>();
+    const folderIdList = [...folderIdSet];
+    for (const chunk of chunkArray(folderIdList, SQLITE_IN_CHUNK_SIZE)) {
+      const ph = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT p.id, p.folder_id, p.source_path
+           FROM posts p
+           WHERE p.folder_id IN (${ph}) AND p.is_deleted=0 AND p.is_trashed=0`
+        )
+        .all(...chunk) as Array<{ id: number; folder_id: number; source_path: string }>;
+      for (const p of rows) {
+        livePostIdByPathKey.set(`${p.folder_id}::${p.source_path.replaceAll('\\', '/')}`, p.id);
+      }
+    }
+
+    // Helper types for Pass 1 -> minimal batched hasMedia -> Pass 2
     interface IndexedAuthoritativeWork {
       workId: number;
       displayTitle: string;
@@ -1488,13 +1807,51 @@ export class UpstreamRadarService {
       exactKeys: Set<string>;
       strippedKeys: Set<string>;
       candidateKeys: Set<string>;
-      locals: typeof localRows;
-      otherSources: Array<(typeof allSourceWorks)[number]>;
+      locals: LocalRow[];
+      otherSources: SourceWorkRow[];
+      chosenLocal: LocalRow | undefined;
+      resolvablePostId: number | null;
+      legacySiblingCount: number;
+      hasActiveSiblingDownload: boolean;
+      otherSourceNames: string[];
     }
 
-    const worksByExactKey = new Map<string, IndexedAuthoritativeWork[]>();
-    const worksByStrippedKey = new Map<string, IndexedAuthoritativeWork[]>();
-    const indexedWorks: IndexedAuthoritativeWork[] = [];
+    type PendingExactDecision = {
+      kind: 'exact_local';
+      entry: SnapshotEntryRow;
+      work: IndexedAuthoritativeWork;
+      isBlocked: boolean;
+    };
+    type PendingDetailDecision =
+      | { kind: 'confirmed'; entry: SnapshotEntryRow }
+      | { kind: 'revoked_binding'; entry: SnapshotEntryRow }
+      | PendingExactDecision
+      | {
+          kind: 'ambiguous_local';
+          entry: SnapshotEntryRow;
+          reason: string;
+          matchedWorks: IndexedAuthoritativeWork[];
+        }
+      | {
+          kind: 'other_source_only';
+          entry: SnapshotEntryRow;
+          sourceNames: string[];
+          matchedSourceOnly: IndexedAuthoritativeWork[];
+        }
+      | { kind: 'net_missing'; entry: SnapshotEntryRow };
+
+    interface SubIntermediateState {
+      sub: SubscriptionRow;
+      collectionUrl: string | null;
+      totalActiveEntries: number;
+      confirmedSatisfiedCount: number;
+      likelyOwnedOtherSourceOnlyCount: number;
+      likelyOwnedAmbiguousCount: number;
+      netMissingCount: number;
+      pendingExactDecisions: PendingExactDecision[];
+      detailDecisions?: PendingDetailDecision[];
+    }
+
     const strippedKeyOf = (value: string) => value.replace(/[\s\p{P}]/gu, '');
     const addWorkToMap = (map: Map<string, IndexedAuthoritativeWork[]>, key: string, item: IndexedAuthoritativeWork) => {
       if (!key) return;
@@ -1506,288 +1863,490 @@ export class UpstreamRadarService {
       if (!arr.includes(item)) arr.push(item);
     };
 
-    for (const w of works) {
-      const locals = localsByWorkId.get(w.id) ?? [];
-      const otherSources = otherSourcesByWorkId.get(w.id) ?? [];
-      const exactKeys = new Set<string>();
-      const strippedKeys = new Set<string>();
-      const candidateKeys = new Set<string>();
-
-      const indexTitle = (raw: string) => {
-        const p = parseTitle(raw);
-        const stripped = strippedKeyOf(p.exactKey);
-        if (p.exactKey) exactKeys.add(p.exactKey);
-        if (stripped) strippedKeys.add(stripped);
-        if (p.candidateKey) candidateKeys.add(p.candidateKey);
-      };
-      indexTitle(w.display_title);
-      for (const l of locals) indexTitle(l.folder_name);
-
-      const indexed: IndexedAuthoritativeWork = {
-        workId: w.id,
-        displayTitle: w.display_title,
-        primaryLocalWorkId: w.primary_local_work_id,
-        exactKeys,
-        strippedKeys,
-        candidateKeys,
-        locals,
-        otherSources
-      };
-      indexedWorks.push(indexed);
-      for (const k of exactKeys) addWorkToMap(worksByExactKey, k, indexed);
-      for (const k of strippedKeys) addWorkToMap(worksByStrippedKey, k, indexed);
-    }
-
-    const toCandidateView = (w: IndexedAuthoritativeWork): ReconciledLocalCandidate => {
-      const chosenLocal =
-        w.locals.find((l) => l.id === w.primaryLocalWorkId) ?? (w.locals.length === 1 ? w.locals[0] : undefined);
-      let resolvablePostId: number | null = chosenLocal?.post_id ?? null;
-      let hasLiveMedia = false;
-
-      if (chosenLocal) {
-        if (chosenLocal.post_id !== null) {
-          hasLiveMedia = livePostById.get(chosenLocal.post_id)?.hasMedia ?? false;
-        } else if (chosenLocal.gallery_folder_id !== null) {
-          const fRel = chosenLocal.folder_rel.replaceAll('\\', '/').replace(/\/+$/u, '');
-          const wRel = chosenLocal.relative_path.replaceAll('\\', '/').replace(/^\/+/u, '');
-          const hit = livePostByPathKey.get(`${chosenLocal.gallery_folder_id}::${fRel}/${wRel}`);
-          if (hit) {
-            resolvablePostId = hit.postId;
-            hasLiveMedia = hit.hasMedia;
-          }
-        }
+    const resolvePostIdForLocal = (chosenLocal: LocalRow | undefined): number | null => {
+      if (!chosenLocal) return null;
+      if (chosenLocal.post_id !== null) return chosenLocal.post_id;
+      if (chosenLocal.gallery_folder_id !== null) {
+        const fRel = chosenLocal.folder_rel.replaceAll('\\', '/').replace(/\/+$/u, '');
+        const wRel = chosenLocal.relative_path.replaceAll('\\', '/').replace(/^\/+/u, '');
+        return livePostIdByPathKey.get(`${chosenLocal.gallery_folder_id}::${fRel}/${wRel}`) ?? null;
       }
-
-      const legacySiblingCount = w.otherSources.filter((s) => s.legacyCovered === 1 && s.fulfilled === 0).length;
-      const hasActiveSiblingDownload = w.otherSources.some((s) => s.hasActiveTask === 1);
-
-      return {
-        workId: w.workId,
-        workTitle: w.displayTitle,
-        localWorkId: chosenLocal?.id ?? null,
-        folderName: chosenLocal?.folder_name ?? null,
-        postId: chosenLocal?.post_id ?? null,
-        resolvablePostId,
-        hasLiveMedia,
-        legacyCostuanCoMigrationCount: legacySiblingCount,
-        hasActiveSiblingDownload,
-        otherSourceNames: [...new Set(w.otherSources.map((s) => s.source))]
-      };
+      return null;
     };
 
-    const netMissing: ReconciledUpstreamEntry[] = [];
-    const likelyOwnedUnaccepted: ReconciledUpstreamEntry[] = [];
-    const confirmedSatisfied: ReconciledUpstreamEntry[] = [];
-    let likelyOwnedConfirmable = 0;
-    let likelyOwnedOtherSourceOnly = 0;
-    let likelyOwnedAmbiguous = 0;
-    let totalLegacyCostuanCoMigrations = 0;
+    const postIdsNeedingMediaCheck = new Set<number>();
+    const intermediates: SubIntermediateState[] = [];
 
-    // Count clean title collisions inside the upstream snapshot itself
-    const entryExactKeyCounts = new Map<string, number>();
-    const parsedEntryTitles = entries.map((e) => {
-      const p = parseTitle(e.clean_title);
-      if (p.exactKey) {
-        entryExactKeyCounts.set(p.exactKey, (entryExactKeyCounts.get(p.exactKey) ?? 0) + 1);
-      }
-      return p;
-    });
+    // Pass 1: Pure in-memory title matching & bucketing across all subscriptions
+    for (const sub of subscriptions) {
+      const adapter = getUpstreamAdapter(sub.source);
+      const cfg = configBySource.get(sub.source);
+      const collectionUrl = adapter && cfg ? adapter.buildCollectionUrl(cfg.activeDomain, sub.source_collection_id) : null;
 
-    for (let idx = 0; idx < entries.length; idx += 1) {
-      const entry = entries[idx]!;
-      const parsedTitle = parsedEntryTitles[idx]!;
-      const base = {
-        entryId: entry.id,
-        entryKey: entry.entry_key,
-        sourceOrder: entry.source_order,
-        sourceOrderLabel: entry.source_order_label,
-        rawTitle: entry.raw_title,
-        cleanTitle: entry.clean_title,
-        mediaSummary: entry.media_summary,
-        declaredImages: entry.declared_images,
-        declaredVideos: entry.declared_videos,
-        declaredBytes: entry.declared_bytes,
-        orderCollision: entry.order_collision === 1,
-        firstSeenAt: entry.first_seen_at,
-        lastSeenAt: entry.last_seen_at,
-        collectionUrl
-      };
-
-      const existingSw = sameSourceWorkByKey.get(entry.entry_key);
-      if (existingSw && existingSw.fulfilled === 1) {
-        confirmedSatisfied.push({
-          ...base,
-          bucket: 'confirmed_satisfied',
-          subKind: null,
-          canOneClickConfirm: false,
-          reason: '已签认并满足本地版本覆盖',
-          recommendedLocalWorkId: null,
-          legacyCostuanCoMigrationCount: 0,
-          candidates: []
+      const entries = entriesBySubId.get(sub.id) ?? [];
+      if (entries.length === 0) {
+        intermediates.push({
+          sub,
+          collectionUrl,
+          totalActiveEntries: 0,
+          confirmedSatisfiedCount: 0,
+          likelyOwnedOtherSourceOnlyCount: 0,
+          likelyOwnedAmbiguousCount: 0,
+          netMissingCount: 0,
+          pendingExactDecisions: [],
+          ...(options.includeBuckets ? { detailDecisions: [] } : {})
         });
         continue;
       }
 
-      const binding = bindingByKey.get(entry.entry_key);
-      if (binding?.state === 'revoked') {
-        likelyOwnedAmbiguous += 1;
-        likelyOwnedUnaccepted.push({
-          ...base,
-          bucket: 'likely_owned_unaccepted',
-          subKind: 'ambiguous_local_candidate',
-          canOneClickConfirm: false,
-          reason: '此前来源绑定已撤销，需人工核对，禁止自动预选',
-          recommendedLocalWorkId: null,
-          legacyCostuanCoMigrationCount: 0,
-          candidates: []
-        });
-        continue;
+      const creatorNames = [sub.creator_name, ...(aliasesByCreatorId.get(sub.creator_id) ?? [])];
+      const parseTitle = createWorkTitleParser(creatorNames);
+      const works = worksByCreatorId.get(sub.creator_id) ?? [];
+      const creatorSourceWorks = sourceWorksByCreatorId.get(sub.creator_id) ?? [];
+      const collectionId = collectionIdByKey.get(`${sub.source}::${sub.source_collection_id}`);
+
+      const sameSourceWorkByKey = new Map<string, SourceWorkRow>();
+      const otherSourcesByWorkId = new Map<number, SourceWorkRow[]>();
+      for (const sw of creatorSourceWorks) {
+        if (collectionId !== undefined && sw.collection_id === collectionId && sw.source === sub.source) {
+          sameSourceWorkByKey.set(sw.source_work_id, sw);
+        } else if (sw.source !== sub.source) {
+          let list = otherSourcesByWorkId.get(sw.work_id);
+          if (!list) {
+            list = [];
+            otherSourcesByWorkId.set(sw.work_id, list);
+          }
+          list.push(sw);
+        }
       }
 
-      const exactMatches = parsedTitle.exactKey ? (worksByExactKey.get(parsedTitle.exactKey) ?? []) : [];
-      const exactLocalWorks = exactMatches.filter((w) => w.locals.length > 0);
-      const exactSourceOnlyWorks = exactMatches.filter((w) => w.locals.length === 0 && w.otherSources.length > 0);
+      const bindingByKey = collectionId !== undefined ? bindingByCollectionAndKey.get(collectionId) : undefined;
 
-      // Variant / stripped matches (when exact match didn't find a unique local copy)
-      const entryStrippedKey = strippedKeyOf(parsedTitle.exactKey);
-      const variantLocalWorks =
-        exactLocalWorks.length === 0 && entryStrippedKey
-          ? (worksByStrippedKey.get(entryStrippedKey) ?? []).filter((w) => w.locals.length > 0)
-          : [];
-      const variantSourceOnlyWorks =
-        exactSourceOnlyWorks.length === 0 && exactLocalWorks.length === 0 && entryStrippedKey
-          ? (worksByStrippedKey.get(entryStrippedKey) ?? []).filter(
-              (w) => w.locals.length === 0 && w.otherSources.length > 0
-            )
-          : [];
+      const worksByExactKey = new Map<string, IndexedAuthoritativeWork[]>();
+      const worksByStrippedKey = new Map<string, IndexedAuthoritativeWork[]>();
 
-      const upstreamTitleUnique = !parsedTitle.exactKey || (entryExactKeyCounts.get(parsedTitle.exactKey) ?? 0) === 1;
+      for (const w of works) {
+        const locals = localsByWorkId.get(w.id) ?? [];
+        const otherSources = otherSourcesByWorkId.get(w.id) ?? [];
+        const exactKeys = new Set<string>();
+        const strippedKeys = new Set<string>();
+        const candidateKeys = new Set<string>();
 
-      if (exactLocalWorks.length === 1 && upstreamTitleUnique) {
-        const w = exactLocalWorks[0]!;
-        const cand = toCandidateView(w);
-        const isBlocked = blockedWorkIds.has(w.workId) || w.locals.some((l) => l.identity_policy === 'local_only');
-        const confirmable =
-          !isBlocked &&
-          cand.localWorkId !== null &&
-          cand.resolvablePostId !== null &&
-          cand.hasLiveMedia &&
-          !cand.hasActiveSiblingDownload;
-
-        if (confirmable) {
-          likelyOwnedConfirmable += 1;
-          totalLegacyCostuanCoMigrations += cand.legacyCostuanCoMigrationCount;
-        } else {
-          likelyOwnedAmbiguous += 1;
+        const indexTitle = (raw: string) => {
+          const p = parseTitle(raw);
+          const stripped = strippedKeyOf(p.exactKey);
+          if (p.exactKey) exactKeys.add(p.exactKey);
+          if (stripped) strippedKeys.add(stripped);
+          if (options.includeBuckets && p.candidateKey) candidateKeys.add(p.candidateKey);
+        };
+        indexTitle(w.display_title);
+        for (const l of locals) {
+          if (l.folder_name !== w.display_title) {
+            indexTitle(l.folder_name);
+          }
         }
 
-        likelyOwnedUnaccepted.push({
-          ...base,
-          bucket: 'likely_owned_unaccepted',
-          subKind: confirmable ? 'local_exact_match' : 'ambiguous_local_candidate',
-          canOneClickConfirm: confirmable,
-          reason: confirmable
-            ? cand.legacyCostuanCoMigrationCount > 0
-              ? `精确命中本地已有作品；签认时将自动协同迁移 ${cand.legacyCostuanCoMigrationCount} 条既有来源旧覆盖（零回退）`
-              : '精确命中唯一在线本地作品，待一键签认覆盖'
-            : isBlocked
-              ? '命中的本地作品存在排除/撤销或 local_only 策略，需人工确认'
-              : cand.hasActiveSiblingDownload
-                ? '同作品其他来源存在活动下载任务，暂不可签认'
-                : '命中本地同名作品，但缺少唯一主副本或可用媒体索引，需人工核查',
-          recommendedLocalWorkId: confirmable ? cand.localWorkId : null,
-          legacyCostuanCoMigrationCount: cand.legacyCostuanCoMigrationCount,
-          candidates: [cand]
-        });
-        continue;
+        const chosenLocal =
+          locals.find((l) => l.id === w.primary_local_work_id) ?? (locals.length === 1 ? locals[0] : undefined);
+        const resolvablePostId = resolvePostIdForLocal(chosenLocal);
+        const workIsLegacyCovered = legacyCoveredWorkIds.has(w.id);
+        const legacySiblingCount = workIsLegacyCovered
+          ? otherSources.filter((s) => !fulfilledSourceWorkIds.has(s.id)).length
+          : 0;
+        const hasActiveSiblingDownload = otherSources.some((s) => activeTaskSourceWorkIds.has(s.id));
+
+        const indexed: IndexedAuthoritativeWork = {
+          workId: w.id,
+          displayTitle: w.display_title,
+          primaryLocalWorkId: w.primary_local_work_id,
+          exactKeys,
+          strippedKeys,
+          candidateKeys,
+          locals,
+          otherSources,
+          chosenLocal,
+          resolvablePostId,
+          legacySiblingCount,
+          hasActiveSiblingDownload,
+          otherSourceNames: [...new Set(otherSources.map((s) => s.source))]
+        };
+        for (const k of exactKeys) addWorkToMap(worksByExactKey, k, indexed);
+        for (const k of strippedKeys) addWorkToMap(worksByStrippedKey, k, indexed);
       }
 
-      if (exactLocalWorks.length > 1 || variantLocalWorks.length > 0 || (exactLocalWorks.length === 1 && !upstreamTitleUnique)) {
-        const matchedWorks = exactLocalWorks.length > 0 ? exactLocalWorks : variantLocalWorks;
-        likelyOwnedAmbiguous += 1;
-        likelyOwnedUnaccepted.push({
-          ...base,
-          bucket: 'likely_owned_unaccepted',
-          subKind: 'ambiguous_local_candidate',
-          canOneClickConfirm: false,
-          reason: !upstreamTitleUnique
-            ? '上游目录内存在重复标题，需人工逐条核对归属'
-            : exactLocalWorks.length > 1
-              ? `命中 ${exactLocalWorks.length} 个同名本地候选作品，禁止自动猜测`
-              : '命中本地标题变体候选（非精确同名），需人工核对',
-          recommendedLocalWorkId: null,
-          legacyCostuanCoMigrationCount: 0,
-          candidates: matchedWorks.slice(0, 10).map(toCandidateView)
-        });
-        continue;
+      const entryExactKeyCounts = new Map<string, number>();
+      const parsedEntryTitles = entries.map((e) => {
+        const p = parseTitle(e.clean_title);
+        if (p.exactKey) {
+          entryExactKeyCounts.set(p.exactKey, (entryExactKeyCounts.get(p.exactKey) ?? 0) + 1);
+        }
+        return p;
+      });
+
+      let confirmedSatisfiedCount = 0;
+      let likelyOwnedOtherSourceOnlyCount = 0;
+      let likelyOwnedAmbiguousCount = 0;
+      let netMissingCount = 0;
+      const pendingExactDecisions: PendingExactDecision[] = [];
+      const detailDecisions: PendingDetailDecision[] | undefined = options.includeBuckets ? [] : undefined;
+
+      for (let idx = 0; idx < entries.length; idx += 1) {
+        const entry = entries[idx]!;
+        const parsedTitle = parsedEntryTitles[idx]!;
+
+        const existingSw = sameSourceWorkByKey.get(entry.entry_key);
+        if (existingSw && fulfilledSourceWorkIds.has(existingSw.id)) {
+          confirmedSatisfiedCount += 1;
+          detailDecisions?.push({ kind: 'confirmed', entry });
+          continue;
+        }
+
+        const binding = bindingByKey?.get(entry.entry_key);
+        if (binding?.state === 'revoked') {
+          likelyOwnedAmbiguousCount += 1;
+          detailDecisions?.push({ kind: 'revoked_binding', entry });
+          continue;
+        }
+
+        const exactMatches = parsedTitle.exactKey ? (worksByExactKey.get(parsedTitle.exactKey) ?? []) : [];
+        const exactLocalWorks = exactMatches.filter((w) => w.locals.length > 0);
+        const exactSourceOnlyWorks = exactMatches.filter((w) => w.locals.length === 0 && w.otherSources.length > 0);
+
+        const entryStrippedKey = strippedKeyOf(parsedTitle.exactKey);
+        const variantLocalWorks =
+          exactLocalWorks.length === 0 && entryStrippedKey
+            ? (worksByStrippedKey.get(entryStrippedKey) ?? []).filter((w) => w.locals.length > 0)
+            : [];
+        const variantSourceOnlyWorks =
+          exactSourceOnlyWorks.length === 0 && exactLocalWorks.length === 0 && entryStrippedKey
+            ? (worksByStrippedKey.get(entryStrippedKey) ?? []).filter(
+                (w) => w.locals.length === 0 && w.otherSources.length > 0
+              )
+            : [];
+
+        const upstreamTitleUnique = !parsedTitle.exactKey || (entryExactKeyCounts.get(parsedTitle.exactKey) ?? 0) === 1;
+
+        if (exactLocalWorks.length === 1 && upstreamTitleUnique) {
+          const w = exactLocalWorks[0]!;
+          const isBlocked = blockedWorkIds.has(w.workId) || w.locals.some((l) => l.identity_policy === 'local_only');
+          const needsMedia =
+            w.resolvablePostId !== null &&
+            (options.includeBuckets || (!isBlocked && w.chosenLocal !== undefined && !w.hasActiveSiblingDownload));
+          if (needsMedia && w.resolvablePostId !== null) {
+            postIdsNeedingMediaCheck.add(w.resolvablePostId);
+          }
+          const pending: PendingExactDecision = { kind: 'exact_local', entry, work: w, isBlocked };
+          pendingExactDecisions.push(pending);
+          detailDecisions?.push(pending);
+          continue;
+        }
+
+        if (exactLocalWorks.length > 1 || variantLocalWorks.length > 0 || (exactLocalWorks.length === 1 && !upstreamTitleUnique)) {
+          const matchedWorks = exactLocalWorks.length > 0 ? exactLocalWorks : variantLocalWorks;
+          likelyOwnedAmbiguousCount += 1;
+          if (detailDecisions) {
+            const limited = matchedWorks.slice(0, 10);
+            for (const mw of limited) {
+              if (mw.resolvablePostId !== null) postIdsNeedingMediaCheck.add(mw.resolvablePostId);
+            }
+            detailDecisions.push({
+              kind: 'ambiguous_local',
+              entry,
+              reason: !upstreamTitleUnique
+                ? '上游目录内存在重复标题，需人工逐条核对归属'
+                : exactLocalWorks.length > 1
+                  ? `命中 ${exactLocalWorks.length} 个同名本地候选作品，禁止自动猜测`
+                  : '命中本地标题变体候选（非精确同名），需人工核对',
+              matchedWorks: limited
+            });
+          }
+          continue;
+        }
+
+        if (exactSourceOnlyWorks.length > 0 || variantSourceOnlyWorks.length > 0) {
+          const matchedSourceOnly = exactSourceOnlyWorks.length > 0 ? exactSourceOnlyWorks : variantSourceOnlyWorks;
+          likelyOwnedOtherSourceOnlyCount += 1;
+          if (detailDecisions) {
+            const limited = matchedSourceOnly.slice(0, 5);
+            for (const mw of limited) {
+              if (mw.resolvablePostId !== null) postIdsNeedingMediaCheck.add(mw.resolvablePostId);
+            }
+            detailDecisions.push({
+              kind: 'other_source_only',
+              entry,
+              sourceNames: [...new Set(matchedSourceOnly.flatMap((w) => w.otherSourceNames))],
+              matchedSourceOnly: limited
+            });
+          }
+          continue;
+        }
+
+        netMissingCount += 1;
+        detailDecisions?.push({ kind: 'net_missing', entry });
       }
 
-      if (exactSourceOnlyWorks.length > 0 || variantSourceOnlyWorks.length > 0) {
-        const matchedSourceOnly = exactSourceOnlyWorks.length > 0 ? exactSourceOnlyWorks : variantSourceOnlyWorks;
-        likelyOwnedOtherSourceOnly += 1;
-        const sourceNames = [...new Set(matchedSourceOnly.flatMap((w) => w.otherSources.map((s) => s.source)))];
-        likelyOwnedUnaccepted.push({
-          ...base,
-          bucket: 'likely_owned_unaccepted',
-          subKind: 'other_source_only_match',
-          canOneClickConfirm: false,
-          reason: `已在其他来源（${sourceNames.join(' / ')}）登记但尚未下载到本地；待任一站下载入库时统一绑定，避免重复建 Work`,
-          recommendedLocalWorkId: null,
-          legacyCostuanCoMigrationCount: 0,
-          candidates: matchedSourceOnly.slice(0, 5).map(toCandidateView)
-        });
-        continue;
-      }
-
-      // Bucket 3: genuine net-missing work!
-      netMissing.push({
-        ...base,
-        bucket: 'net_missing',
-        subKind: null,
-        canOneClickConfirm: false,
-        reason: '本地与其他来源均未收录的新增待补作品',
-        recommendedLocalWorkId: null,
-        legacyCostuanCoMigrationCount: 0,
-        candidates: []
+      intermediates.push({
+        sub,
+        collectionUrl,
+        totalActiveEntries: entries.length,
+        confirmedSatisfiedCount,
+        likelyOwnedOtherSourceOnlyCount,
+        likelyOwnedAmbiguousCount,
+        netMissingCount,
+        pendingExactDecisions,
+        detailDecisions
       });
     }
 
-    return {
-      source: adapter.source,
-      subscriptionId: sub.id,
-      creatorId: sub.creator_id,
-      creatorName: sub.creator_name,
-      sourceCollectionId: sub.source_collection_id,
-      wpPostId: sub.wp_post_id,
-      collectionTitle: sub.collection_title,
-      declaredWorkCount: sub.declared_work_count,
-      collectionUrl,
-      lastModifiedGmt: sub.last_modified_gmt,
-      lastUpdateNote: sub.last_update_note,
-      lastSyncedAt: sub.last_synced_at,
-      circuitBreakerTripped: sub.circuit_breaker_tripped === 1,
-      circuitBreakerReason: sub.circuit_breaker_reason,
-      counts: {
-        totalActiveEntries: entries.length,
-        confirmedSatisfied: confirmedSatisfied.length,
-        likelyOwnedUnaccepted: likelyOwnedUnaccepted.length,
-        likelyOwnedConfirmable,
-        likelyOwnedOtherSourceOnly,
-        likelyOwnedAmbiguous,
-        netMissing: netMissing.length,
-        totalLegacyCostuanCoMigrations
-      },
-      buckets: {
-        netMissing,
-        likelyOwnedUnaccepted,
-        confirmedSatisfied
+    // 13. Single batched PK-seek + CROSS JOIN hasMedia check over ONLY the post IDs that require verification.
+    //     Unary '+' on p.is_deleted / p.is_trashed prevents SQLite from choosing idx_posts_visible_effective_time
+    //     full visibility scan and forces O(1) INTEGER PRIMARY KEY (rowid=?) lookups per post ID!
+    const liveMediaPostIds = new Set<number>();
+    const postIdsToCheck = [...postIdsNeedingMediaCheck];
+    for (const chunk of chunkArray(postIdsToCheck, SQLITE_IN_CHUNK_SIZE)) {
+      const ph = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT p.id
+           FROM posts p
+           WHERE p.id IN (${ph})
+             AND +p.is_deleted = 0
+             AND +p.is_trashed = 0
+             AND EXISTS (
+               SELECT 1
+               FROM post_items pi
+               CROSS JOIN images i ON i.id = pi.image_id
+               WHERE pi.post_id = p.id
+                 AND i.is_deleted = 0
+                 AND i.is_trashed = 0
+             )`
+        )
+        .all(...chunk) as Array<{ id: number }>;
+      for (const r of rows) liveMediaPostIds.add(r.id);
+    }
+
+    const toCandidateView = (w: IndexedAuthoritativeWork): ReconciledLocalCandidate => ({
+      workId: w.workId,
+      workTitle: w.displayTitle,
+      localWorkId: w.chosenLocal?.id ?? null,
+      folderName: w.chosenLocal?.folder_name ?? null,
+      postId: w.chosenLocal?.post_id ?? null,
+      resolvablePostId: w.resolvablePostId,
+      hasLiveMedia: w.resolvablePostId !== null && liveMediaPostIds.has(w.resolvablePostId),
+      legacyCostuanCoMigrationCount: w.legacySiblingCount,
+      hasActiveSiblingDownload: w.hasActiveSiblingDownload,
+      otherSourceNames: w.otherSourceNames
+    });
+
+    const toBaseEntry = (entry: SnapshotEntryRow, collectionUrl: string | null) => ({
+      entryId: entry.id,
+      entryKey: entry.entry_key,
+      sourceOrder: entry.source_order,
+      sourceOrderLabel: entry.source_order_label,
+      rawTitle: entry.raw_title,
+      cleanTitle: entry.clean_title,
+      mediaSummary: entry.media_summary,
+      declaredImages: entry.declared_images,
+      declaredVideos: entry.declared_videos,
+      declaredBytes: entry.declared_bytes,
+      orderCollision: entry.order_collision === 1,
+      firstSeenAt: entry.first_seen_at,
+      lastSeenAt: entry.last_seen_at,
+      collectionUrl
+    });
+
+    // Pass 2: Finalize counts (and detailed buckets when includeBuckets=true)
+    for (const state of intermediates) {
+      let likelyOwnedConfirmable = 0;
+      let likelyOwnedAmbiguous = state.likelyOwnedAmbiguousCount;
+      let totalLegacyCostuanCoMigrations = 0;
+
+      for (const pending of state.pendingExactDecisions) {
+        const w = pending.work;
+        const hasLiveMedia = w.resolvablePostId !== null && liveMediaPostIds.has(w.resolvablePostId);
+        const confirmable =
+          !pending.isBlocked &&
+          w.chosenLocal !== undefined &&
+          w.resolvablePostId !== null &&
+          hasLiveMedia &&
+          !w.hasActiveSiblingDownload;
+        if (confirmable) {
+          likelyOwnedConfirmable += 1;
+          totalLegacyCostuanCoMigrations += w.legacySiblingCount;
+        } else {
+          likelyOwnedAmbiguous += 1;
+        }
       }
-    };
+
+      const likelyOwnedUnacceptedTotal =
+        likelyOwnedConfirmable + likelyOwnedAmbiguous + state.likelyOwnedOtherSourceOnlyCount;
+
+      let buckets: CreatorReconciliationResult['buckets'] | undefined;
+      if (options.includeBuckets && state.detailDecisions) {
+        const netMissing: ReconciledUpstreamEntry[] = [];
+        const likelyOwnedUnaccepted: ReconciledUpstreamEntry[] = [];
+        const confirmedSatisfied: ReconciledUpstreamEntry[] = [];
+
+        for (const decision of state.detailDecisions) {
+          const base = toBaseEntry(decision.entry, state.collectionUrl);
+          switch (decision.kind) {
+            case 'confirmed':
+              confirmedSatisfied.push({
+                ...base,
+                bucket: 'confirmed_satisfied',
+                subKind: null,
+                canOneClickConfirm: false,
+                reason: '已签认并满足本地版本覆盖',
+                recommendedLocalWorkId: null,
+                legacyCostuanCoMigrationCount: 0,
+                candidates: []
+              });
+              break;
+            case 'revoked_binding':
+              likelyOwnedUnaccepted.push({
+                ...base,
+                bucket: 'likely_owned_unaccepted',
+                subKind: 'ambiguous_local_candidate',
+                canOneClickConfirm: false,
+                reason: '此前来源绑定已撤销，需人工核对，禁止自动预选',
+                recommendedLocalWorkId: null,
+                legacyCostuanCoMigrationCount: 0,
+                candidates: []
+              });
+              break;
+            case 'exact_local': {
+              const cand = toCandidateView(decision.work);
+              const confirmable =
+                !decision.isBlocked &&
+                cand.localWorkId !== null &&
+                cand.resolvablePostId !== null &&
+                cand.hasLiveMedia &&
+                !cand.hasActiveSiblingDownload;
+              likelyOwnedUnaccepted.push({
+                ...base,
+                bucket: 'likely_owned_unaccepted',
+                subKind: confirmable ? 'local_exact_match' : 'ambiguous_local_candidate',
+                canOneClickConfirm: confirmable,
+                reason: confirmable
+                  ? cand.legacyCostuanCoMigrationCount > 0
+                    ? `精确命中本地已有作品；签认时将自动协同迁移 ${cand.legacyCostuanCoMigrationCount} 条既有来源旧覆盖（零回退）`
+                    : '精确命中唯一在线本地作品，待一键签认覆盖'
+                  : decision.isBlocked
+                    ? '命中的本地作品存在排除/撤销或 local_only 策略，需人工确认'
+                    : cand.hasActiveSiblingDownload
+                      ? '同作品其他来源存在活动下载任务，暂不可签认'
+                      : '命中本地同名作品，但缺少唯一主副本或可用媒体索引，需人工核查',
+                recommendedLocalWorkId: confirmable ? cand.localWorkId : null,
+                legacyCostuanCoMigrationCount: cand.legacyCostuanCoMigrationCount,
+                candidates: [cand]
+              });
+              break;
+            }
+            case 'ambiguous_local':
+              likelyOwnedUnaccepted.push({
+                ...base,
+                bucket: 'likely_owned_unaccepted',
+                subKind: 'ambiguous_local_candidate',
+                canOneClickConfirm: false,
+                reason: decision.reason,
+                recommendedLocalWorkId: null,
+                legacyCostuanCoMigrationCount: 0,
+                candidates: decision.matchedWorks.map(toCandidateView)
+              });
+              break;
+            case 'other_source_only':
+              likelyOwnedUnaccepted.push({
+                ...base,
+                bucket: 'likely_owned_unaccepted',
+                subKind: 'other_source_only_match',
+                canOneClickConfirm: false,
+                reason: `已在其他来源（${decision.sourceNames.join(' / ')}）登记但尚未下载到本地；待任一站下载入库时统一绑定，避免重复建 Work`,
+                recommendedLocalWorkId: null,
+                legacyCostuanCoMigrationCount: 0,
+                candidates: decision.matchedSourceOnly.map(toCandidateView)
+              });
+              break;
+            case 'net_missing':
+              netMissing.push({
+                ...base,
+                bucket: 'net_missing',
+                subKind: null,
+                canOneClickConfirm: false,
+                reason: '本地与其他来源均未收录的新增待补作品',
+                recommendedLocalWorkId: null,
+                legacyCostuanCoMigrationCount: 0,
+                candidates: []
+              });
+              break;
+          }
+        }
+        buckets = { netMissing, likelyOwnedUnaccepted, confirmedSatisfied };
+      }
+
+      results.set(state.sub.id, {
+        collectionUrl: state.collectionUrl,
+        counts: {
+          totalActiveEntries: state.totalActiveEntries,
+          confirmedSatisfied: state.confirmedSatisfiedCount,
+          likelyOwnedUnaccepted: likelyOwnedUnacceptedTotal,
+          likelyOwnedConfirmable,
+          likelyOwnedOtherSourceOnly: state.likelyOwnedOtherSourceOnlyCount,
+          likelyOwnedAmbiguous,
+          netMissing: state.netMissingCount,
+          totalLegacyCostuanCoMigrations
+        },
+        ...(buckets ? { buckets } : {})
+      });
+    }
+
+    return results;
   }
 
-  getOverview(source?: string): UpstreamRadarOverviewItem[] {
+  getOverview(source?: string, ttlMs = DEFAULT_UPSTREAM_SUMMARY_CACHE_TTL_MS): UpstreamRadarOverviewItem[] {
     if (!tableExists(this.db, 'upstream_subscriptions')) return [];
     const filterSource = source ? this.requireAdapter(source).source : undefined;
+    const cacheKey = filterSource ?? '*';
+    const inTransaction = (this.db as DatabaseSync & { isTransaction?: boolean }).isTransaction !== false;
+    const galleryStatsVersion = getGalleryStatisticsInvalidationVersion();
+    const now = Date.now();
+
+    if (inTransaction) {
+      readCacheByDb.delete(this.db);
+    } else if (ttlMs > 0) {
+      const dbCache = readCacheByDb.get(this.db);
+      const cached = dbCache?.overviewBySource.get(cacheKey);
+      if (
+        cached &&
+        cached.radarWriteVersion === upstreamRadarWriteVersion &&
+        cached.galleryStatsVersion === galleryStatsVersion &&
+        now < cached.expiresAt
+      ) {
+        const markers = readSqliteChangeMarkers(this.db);
+        if (markers.dataVersion === cached.dataVersion && markers.totalChanges === cached.totalChanges) {
+          return cached.value.map((item) => ({ ...item, counts: { ...item.counts } }));
+        }
+      }
+      // If unfiltered overview '*' is already warmly cached, filter in memory with zero SQL!
+      if (filterSource && dbCache) {
+        const allCached = dbCache.overviewBySource.get('*');
+        if (
+          allCached &&
+          allCached.radarWriteVersion === upstreamRadarWriteVersion &&
+          allCached.galleryStatsVersion === galleryStatsVersion &&
+          now < allCached.expiresAt
+        ) {
+          const markers = readSqliteChangeMarkers(this.db);
+          if (markers.dataVersion === allCached.dataVersion && markers.totalChanges === allCached.totalChanges) {
+            return allCached.value
+              .filter((item) => item.source === filterSource)
+              .map((item) => ({ ...item, counts: { ...item.counts } }));
+          }
+        }
+      }
+    }
+
+    const sources = this.listSources();
+    const configBySource = new Map(sources.map((s) => [s.source, s]));
     const rows = (
       filterSource
         ? this.db
@@ -1810,19 +2369,12 @@ export class UpstreamRadarService {
             .all()
     ) as unknown as SubscriptionRow[];
 
-    const configCache = new Map<string, UpstreamSourceSummaryView>();
-    const items: UpstreamRadarOverviewItem[] = [];
+    const activeSubs = rows.filter((sub) => Boolean(getUpstreamAdapter(sub.source)));
+    const batchResults = this.reconcileSubscriptionsBatch(activeSubs, configBySource, { includeBuckets: false });
 
-    for (const sub of rows) {
-      const adapter = getUpstreamAdapter(sub.source);
-      if (!adapter) continue;
-      let cfg = configCache.get(sub.source);
-      if (!cfg) {
-        cfg = this.getSourceConfig(sub.source);
-        configCache.set(sub.source, cfg);
-      }
-      const reconciled = this.reconcileSubscriptionRow(adapter, cfg, sub);
-      items.push({
+    const items: UpstreamRadarOverviewItem[] = activeSubs.map((sub) => {
+      const reconciled = batchResults.get(sub.id)!;
+      return {
         subscriptionId: sub.id,
         source: sub.source,
         creatorId: sub.creator_id,
@@ -1839,10 +2391,10 @@ export class UpstreamRadarService {
         circuitBreakerTripped: sub.circuit_breaker_tripped === 1,
         circuitBreakerReason: sub.circuit_breaker_reason,
         counts: reconciled.counts
-      });
-    }
+      };
+    });
 
-    // Sort: circuit open & netMissing descending, then liked preference, then creator name
+    // Sort: netMissing descending, then circuit open, then liked preference, then creator name
     items.sort((a, b) => {
       if (b.counts.netMissing !== a.counts.netMissing) return b.counts.netMissing - a.counts.netMissing;
       if (Number(b.circuitBreakerTripped) !== Number(a.circuitBreakerTripped)) {
@@ -1853,12 +2405,46 @@ export class UpstreamRadarService {
       return a.creatorName.localeCompare(b.creatorName, 'zh-Hans-CN');
     });
 
+    if (!inTransaction && ttlMs > 0) {
+      const markers = readSqliteChangeMarkers(this.db);
+      const dbCache = getOrCreateDbReadCache(this.db);
+      dbCache.overviewBySource.set(cacheKey, {
+        radarWriteVersion: upstreamRadarWriteVersion,
+        galleryStatsVersion,
+        dataVersion: markers.dataVersion,
+        totalChanges: markers.totalChanges,
+        expiresAt: now + ttlMs,
+        value: items.map((item) => ({ ...item, counts: { ...item.counts } }))
+      });
+    }
+
     return items;
   }
 
-  getSummary(): UpstreamRadarSummary {
+  getSummary(ttlMs = DEFAULT_UPSTREAM_SUMMARY_CACHE_TTL_MS): UpstreamRadarSummary {
+    const inTransaction = (this.db as DatabaseSync & { isTransaction?: boolean }).isTransaction !== false;
+    const galleryStatsVersion = getGalleryStatisticsInvalidationVersion();
+    const now = Date.now();
+
+    if (inTransaction) {
+      readCacheByDb.delete(this.db);
+    } else if (ttlMs > 0) {
+      const cached = readCacheByDb.get(this.db)?.summary;
+      if (
+        cached &&
+        cached.radarWriteVersion === upstreamRadarWriteVersion &&
+        cached.galleryStatsVersion === galleryStatsVersion &&
+        now < cached.expiresAt
+      ) {
+        const markers = readSqliteChangeMarkers(this.db);
+        if (markers.dataVersion === cached.dataVersion && markers.totalChanges === cached.totalChanges) {
+          return { ...cached.value };
+        }
+      }
+    }
+
     const sources = this.listSources();
-    const overview = this.getOverview();
+    const overview = this.getOverview(undefined, ttlMs);
     let totalNetMissing = 0;
     let creatorsWithNetMissing = 0;
     let totalLikelyOwned = 0;
@@ -1879,7 +2465,7 @@ export class UpstreamRadarService {
       if (item.circuitBreakerTripped) circuitOpenCount += 1;
     }
 
-    return {
+    const value: UpstreamRadarSummary = {
       enabledSources: sources.filter((s) => s.enabled).length,
       subscribedCreators: overview.length,
       totalNetMissing,
@@ -1889,16 +2475,159 @@ export class UpstreamRadarService {
       circuitOpenCount,
       lastSyncedAt
     };
+
+    if (!inTransaction && ttlMs > 0) {
+      const markers = readSqliteChangeMarkers(this.db);
+      const dbCache = getOrCreateDbReadCache(this.db);
+      dbCache.summary = {
+        radarWriteVersion: upstreamRadarWriteVersion,
+        galleryStatsVersion,
+        dataVersion: markers.dataVersion,
+        totalChanges: markers.totalChanges,
+        expiresAt: now + ttlMs,
+        value: { ...value }
+      };
+    }
+
+    return value;
+  }
+
+  /**
+   * P1-2 (PR #36 D-tx pattern): Pre-verifies volume online state (deduplicated once per volume)
+   * and local directory existence/type OUTSIDE SQLite BEGIN IMMEDIATE write transactions,
+   * returning DB-fingerprinted verification tokens so inside-tx accept() runs with ZERO disk I/O.
+   */
+  private preverifyLocalDirectoriesOutsideTx(
+    creatorId: number,
+    localWorkIds: readonly number[]
+  ): Map<number, string> {
+    const fingerprints = new Map<number, string>();
+    if (localWorkIds.length === 0) return fingerprints;
+
+    const hasVolumesTable = tableExists(this.db, 'storage_volumes');
+    const volumeRowsById = new Map<number, StorageVolumeMetaRow>();
+    if (hasVolumesTable) {
+      const volRows = this.db
+        .prepare('SELECT id, root_path, is_enabled, canonical_root_key, identity_meta_json FROM storage_volumes')
+        .all() as unknown as StorageVolumeMetaRow[];
+      for (const v of volRows) volumeRowsById.set(v.id, v);
+    }
+
+    type PrecheckLocalRow = {
+      id: number;
+      work_id: number | null;
+      is_active: number;
+      match_status: string;
+      identity_policy: string;
+      absolute_path: string;
+      creator_id: number | null;
+      folder_active: number;
+      folder_root_path: string | null;
+      volume_id: number | null;
+    };
+
+    const localsById = new Map<number, PrecheckLocalRow>();
+    for (const chunk of chunkArray([...localWorkIds], SQLITE_IN_CHUNK_SIZE)) {
+      const ph = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT l.id, l.work_id, l.is_active, l.match_status, l.identity_policy, l.absolute_path,
+                  f.creator_id, f.is_active AS folder_active, f.root_path AS folder_root_path, f.volume_id
+           FROM archive_catalog_local_works l
+           JOIN archive_catalog_local_creator_folders f ON f.id = l.local_creator_folder_id
+           WHERE l.id IN (${ph})`
+        )
+        .all(...chunk) as PrecheckLocalRow[];
+      for (const row of rows) localsById.set(row.id, row);
+    }
+
+    const probedVolumeCache = new Map<number, VolumeRuntimeInfo | undefined>();
+    const probeVolumeOnce = (volId: number): VolumeRuntimeInfo | undefined => {
+      if (!hasVolumesTable) return undefined;
+      if (probedVolumeCache.has(volId)) return probedVolumeCache.get(volId);
+      const probed = volumeRegistryService.probeVolumeById(this.db, volId, {
+        fullIdentityPreflight: false,
+        requireVerifiedIdentity: true,
+        readOnlyProbe: true,
+        includeBackupProbe: false,
+        includeIndexedCounts: false
+      });
+      probedVolumeCache.set(volId, probed);
+      return probed;
+    };
+
+    const fold = (value: string) => (process.platform === 'win32' ? value.toLocaleLowerCase() : value);
+
+    for (const localWorkId of localWorkIds) {
+      const local = localsById.get(localWorkId);
+      if (
+        !local ||
+        local.is_active !== 1 ||
+        local.folder_active !== 1 ||
+        local.match_status !== 'matched' ||
+        local.creator_id !== creatorId ||
+        local.work_id === null
+      ) {
+        // Defer exact invalid-local error reporting to inside-tx checks (after creator/subscription validation)
+        continue;
+      }
+      if (local.identity_policy === 'local_only') {
+        continue;
+      }
+
+      const volId = local.volume_id ?? PRIMARY_VOLUME_ID;
+      const volRow = hasVolumesTable ? volumeRowsById.get(volId) : undefined;
+      let resolvedLocalDir = local.absolute_path;
+
+      if (volRow && volRow.root_path !== PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER) {
+        const folderRoot = local.folder_root_path ? path.resolve(local.folder_root_path) : null;
+        const rootMatchesVolume = folderRoot !== null && fold(path.resolve(volRow.root_path)) === fold(folderRoot);
+        if (volId !== PRIMARY_VOLUME_ID || rootMatchesVolume || !existsSync(local.absolute_path)) {
+          const info = probeVolumeOnce(volId);
+          if (!info) {
+            throw new VolumeAvailabilityError({
+              status: 404,
+              code: 'VOLUME_NOT_FOUND',
+              message: 'Target storage volume was not found.',
+              volumeId: volId,
+              volumeName: `Volume #${volId}`,
+              volumeStatus: 'offline_preserved'
+            });
+          }
+          const relativePath = folderRoot
+            ? path.relative(folderRoot, local.absolute_path).split(path.sep).join('/')
+            : '';
+          resolvedLocalDir = volumeResolver.assertOnlineLocalPathWithInfo(info, relativePath).absolutePath;
+        }
+      }
+
+      if (
+        !existsSync(resolvedLocalDir) ||
+        lstatSync(resolvedLocalDir).isSymbolicLink() ||
+        !statSync(resolvedLocalDir).isDirectory()
+      ) {
+        throw new UpstreamRadarError(
+          `接受版本的本地目录不可用（副本 #${local.id}）。`,
+          'LOCAL_DIRECTORY_UNAVAILABLE',
+          409
+        );
+      }
+
+      fingerprints.set(local.id, computeLocalDirectoryFingerprint(local, volRow));
+    }
+
+    return fingerprints;
   }
 
   /**
    * Atomic collaborative legacy coverage confirmation transaction.
+   * 0) Pre-verifies volume health (deduplicated per volume) & local directories OUTSIDE the write lock (P1-2);
    * 1) Resolves & attaches live `posts.id` when `local_work.post_id IS NULL`;
    * 2) BEFORE writing any decision on `local_work`, captures ALL sibling active source_works
    *    on the same Work that currently rely solely on `legacyLocalCoverageSql` (e.g. Costuan);
    * 3) Ensures explicit `same_work` decision on `(work_id, local_work_id)`;
-   * 4) Materializes authoritative `source_works` + `bindSource()` + `accept()` for the new upstream entry;
-   * 5) Atomically co-migrates EVERY captured sibling legacy source via `accept()` in the same transaction
+   * 4) Materializes or reactivates authoritative `source_works` + idempotent `bindSource()` + zero-disk-IO `accept()`;
+   * 5) Atomically co-migrates EVERY captured sibling legacy source via zero-disk-IO `accept()` in the same transaction
    *    so existing Costuan coverage suffers ZERO regression!
    */
   confirmLegacyLocalCoverageBatch(
@@ -1926,6 +2655,13 @@ export class UpstreamRadarService {
       seenEntries.add(pair.entryId);
       seenLocals.add(pair.localWorkId);
     }
+
+    // P1-2: Run all volume probes (deduplicated per volume) & filesystem stat checks OUTSIDE BEGIN IMMEDIATE!
+    const preverifiedLocalFingerprints = this.preverifyLocalDirectoriesOutsideTx(
+      creatorId,
+      parsed.items.map((pair) => pair.localWorkId)
+    );
+    const hasVolumesTable = tableExists(this.db, 'storage_volumes');
 
     let confirmedCount = 0;
     let attachedPostCount = 0;
@@ -1990,7 +2726,8 @@ export class UpstreamRadarService {
         const local = this.db
           .prepare(
             `SELECT l.id, l.work_id, l.post_id, l.relative_path, l.absolute_path, l.is_active, l.match_status, l.identity_policy,
-                    f.creator_id, f.gallery_folder_id, f.relative_path AS folder_rel, f.is_active AS folder_active
+                    f.creator_id, f.gallery_folder_id, f.relative_path AS folder_rel, f.is_active AS folder_active,
+                    f.root_path AS folder_root_path, f.volume_id
              FROM archive_catalog_local_works l
              JOIN archive_catalog_local_creator_folders f ON f.id = l.local_creator_folder_id
              WHERE l.id=?`
@@ -2009,6 +2746,8 @@ export class UpstreamRadarService {
               gallery_folder_id: number | null;
               folder_rel: string;
               folder_active: number;
+              folder_root_path: string | null;
+              volume_id: number | null;
             }
           | undefined;
 
@@ -2036,6 +2775,26 @@ export class UpstreamRadarService {
           );
         }
 
+        // P1-2: Pure DB TOCTOU fingerprint verification inside BEGIN IMMEDIATE (zero disk I/O!)
+        const volId = local.volume_id ?? PRIMARY_VOLUME_ID;
+        const volRow = hasVolumesTable
+          ? (this.db
+              .prepare('SELECT id, root_path, is_enabled, canonical_root_key, identity_meta_json FROM storage_volumes WHERE id = ?')
+              .get(volId) as StorageVolumeMetaRow | undefined)
+          : undefined;
+        if (volRow && volRow.is_enabled === 0) {
+          throw new UpstreamRadarError('所属存储卷已停用，已中止批量签认。', 'VOLUME_DISABLED', 409);
+        }
+        const expectedFingerprint = preverifiedLocalFingerprints.get(local.id);
+        const currentFingerprint = computeLocalDirectoryFingerprint(local, volRow);
+        if (!expectedFingerprint || expectedFingerprint !== currentFingerprint) {
+          throw new UpstreamRadarError(
+            `本地副本 #${local.id} 的目录或存储卷状态在事务期间已变化，请刷新后重试。`,
+            'LOCAL_STATE_DRIFTED',
+            409
+          );
+        }
+
         const workId = local.work_id;
         assertWorkNotRemoved(this.db, workId);
 
@@ -2054,20 +2813,30 @@ export class UpstreamRadarService {
           );
         }
 
-        const revokedBinding = this.db
+        // P1-3: Check existing source_binding state once (handle revoked, work mismatch, or already-active replay!)
+        const existingBinding = this.db
           .prepare(
-            `SELECT b.work_id FROM archive_catalog_source_bindings b
+            `SELECT b.work_id, d.state
+             FROM archive_catalog_source_bindings b
              JOIN archive_catalog_work_decisions d ON d.id = b.decision_id
-             WHERE b.collection_id=? AND b.source_work_id=? AND d.state='revoked'
-             LIMIT 1`
+             WHERE b.collection_id=? AND b.source_work_id=?`
           )
-          .get(collection.id, entry.entry_key);
-        if (revokedBinding) {
-          throw new UpstreamRadarError(
-            `上游条目 ${entry.entry_key} 此前绑定已被撤销，禁止批量重建。`,
-            'SOURCE_BINDING_REVOKED',
-            409
-          );
+          .get(collection.id, entry.entry_key) as { work_id: number; state: string } | undefined;
+        if (existingBinding) {
+          if (existingBinding.state !== 'active') {
+            throw new UpstreamRadarError(
+              `上游条目 ${entry.entry_key} 此前绑定已被撤销，禁止批量重建。`,
+              'SOURCE_BINDING_REVOKED',
+              409
+            );
+          }
+          if (existingBinding.work_id !== workId) {
+            throw new UpstreamRadarError(
+              `上游条目 ${entry.entry_key} 已明确绑定到其他权威作品 #${existingBinding.work_id}，禁止合并 Work。`,
+              'EXISTING_WORK_MERGE_UNSUPPORTED',
+              409
+            );
+          }
         }
 
         // 1. Resolve and attach live post_id when NULL (4,720/4,721 real legacy rows)
@@ -2090,7 +2859,7 @@ export class UpstreamRadarService {
                WHERE p.folder_id=? AND p.source_path=? AND p.is_deleted=0 AND p.is_trashed=0
                  AND EXISTS (
                    SELECT 1 FROM post_items pi
-                   JOIN images i ON i.id = pi.image_id
+                   CROSS JOIN images i ON i.id = pi.image_id
                    WHERE pi.post_id = p.id AND i.is_deleted = 0 AND i.is_trashed = 0
                  )`
             )
@@ -2178,14 +2947,16 @@ export class UpstreamRadarService {
           }
         }
 
-        // 4. Materialize authoritative source_work for this upstream entry attached directly to workId
+        // 4. Materialize or reactivate (P1-3) authoritative source_work for this upstream entry attached directly to workId
         let existingSw = this.db
           .prepare(
-            `SELECT id, work_id, ${fulfillmentValidSql('s')} AS fulfilled
+            `SELECT id, work_id, is_active, ${fulfillmentValidSql('s')} AS fulfilled
              FROM archive_catalog_source_works s
              WHERE s.collection_id=? AND s.source_work_id=?`
           )
-          .get(collection.id, entry.entry_key) as { id: number; work_id: number; fulfilled: number } | undefined;
+          .get(collection.id, entry.entry_key) as
+          | { id: number; work_id: number; is_active: number; fulfilled: number }
+          | undefined;
 
         if (existingSw && existingSw.work_id !== workId) {
           throw new UpstreamRadarError(
@@ -2198,6 +2969,15 @@ export class UpstreamRadarService {
         let sourceWorkId: number;
         if (existingSw) {
           sourceWorkId = existingSw.id;
+          if (existingSw.is_active !== 1) {
+            this.db
+              .prepare('UPDATE archive_catalog_source_works SET is_active = 1, last_seen_at = ? WHERE id = ?')
+              .run(now, sourceWorkId);
+            const refreshed = this.db
+              .prepare(`SELECT ${fulfillmentValidSql('s')} AS fulfilled FROM archive_catalog_source_works s WHERE s.id = ?`)
+              .get(sourceWorkId) as { fulfilled: number };
+            existingSw = { ...existingSw, is_active: 1, fulfilled: refreshed.fulfilled };
+          }
         } else {
           const insertedSw = this.db
             .prepare(
@@ -2224,19 +3004,22 @@ export class UpstreamRadarService {
               now
             );
           sourceWorkId = Number(insertedSw.lastInsertRowid);
-          existingSw = { id: sourceWorkId, work_id: workId, fulfilled: 0 };
+          existingSw = { id: sourceWorkId, work_id: workId, is_active: 1, fulfilled: 0 };
         }
 
-        // Bind source explicitly to workId (idempotent key)
-        identityService.bindSource({
-          workId,
-          collectionId: collection.id,
-          sourceWorkId: entry.entry_key,
-          reason,
-          key: `upstream:bind:${adapter.source}:${collection.id}:${entry.entry_key}`
-        });
+        // P1-3: Bind source explicitly to workId only when not already actively bound to workId;
+        // request-scoped key prevents dynamic-reason payload mismatch conflicts on replays.
+        if (!existingBinding) {
+          identityService.bindSource({
+            workId,
+            collectionId: collection.id,
+            sourceWorkId: entry.entry_key,
+            reason,
+            key: `upstream:bind:${parsed.requestKey}:${adapter.source}:${collection.id}:${entry.entry_key}`
+          });
+        }
 
-        // 5. Accept version for this upstream source_work
+        // 5. Accept version for this upstream source_work (zero disk I/O via preverifiedOnlineLocalWorkId)
         if (existingSw.fulfilled === 1) {
           skippedAlreadyFulfilled += 1;
         } else {
@@ -2251,12 +3034,13 @@ export class UpstreamRadarService {
             sourceWorkId,
             localWorkId: local.id,
             taskIds: swTasks.map((t) => Number(t.id)),
-            reason
+            reason,
+            preverifiedOnlineLocalWorkId: local.id
           });
           confirmedCount += 1;
         }
 
-        // 6. Co-migrate EVERY sibling legacy-covered source (e.g. Costuan) in the SAME transaction!
+        // 6. Co-migrate EVERY sibling legacy-covered source (e.g. Costuan) in the SAME transaction (zero disk I/O)!
         for (const sib of siblingLegacySources) {
           if (sib.id === sourceWorkId) continue;
           const sibTasks = siblingTaskMap.get(sib.id) ?? [];
@@ -2265,7 +3049,8 @@ export class UpstreamRadarService {
             sourceWorkId: sib.id,
             localWorkId: local.id,
             taskIds: sibTasks,
-            reason: `协同迁移：确认跨源本地副本满足 ${adapter.source} 条目，同步保持既有 ${sib.source} 来源覆盖连续性`
+            reason: `协同迁移：确认跨源本地副本满足 ${adapter.source} 条目，同步保持既有 ${sib.source} 来源覆盖连续性`,
+            preverifiedOnlineLocalWorkId: local.id
           });
           coMigratedSourceWorkIds.push(sib.id);
         }
@@ -2273,6 +3058,7 @@ export class UpstreamRadarService {
     });
 
     invalidateGalleryStatisticsCache();
+    invalidateUpstreamRadarCache();
     return {
       source: adapter.source,
       creatorId,
