@@ -37,6 +37,7 @@ const LocalAdmissionWorkspace = () => import('../views/LocalAdmissionWorkspace.v
 const LocalReviewView = () => import('../views/LocalReviewView.vue');
 const CreatorAdmissionView = () => import('../views/CreatorAdmissionView.vue');
 const CostuanWorkspace = () => import('../views/CostuanWorkspace.vue');
+const UpstreamRadarView = () => import('../views/UpstreamRadarView.vue');
 
 function shouldPreserveModalScroll(to: RouteLocationNormalized, from: RouteLocationNormalized) {
   const appStore = useAppStore(pinia);
@@ -157,6 +158,7 @@ export const router = createRouter({
         { path: 'local', name: 'local-admission-workspace', component: LocalAdmissionWorkspace },
         { path: 'local/:creatorId', name: 'local-admission', component: LocalAdmissionView },
         { path: 'costuan', name: 'costuan-admission', component: CostuanWorkspace },
+        { path: 'radar', name: 'upstream-radar', component: UpstreamRadarView },
         { path: 'review', name: 'local-review', component: LocalReviewView }
       ]
     },

@@ -2,21 +2,28 @@ import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { normalizeCreatorIdentity } from '../utils/creator-identity.js';
+import { tableExists } from '../db/schema-compat.js';
 import { RESOURCE_CATALOG_RULE_VERSION } from './resource-catalog-read-model.js';
+import { loadUpstreamSourceDomainMap } from './upstream/upstream-radar-service.js';
+import { extractPostIdFromHtmlPath, formatCanonicalPostCollectionId, formatCanonicalPostCreatorSourceId } from './upstream/upstream-network.js';
 
 export const COUNT_POLICY_VERSION = 'independent-work-available-copy-v1';
 const idSchema = z.number().int().positive().safe();
 const nameSchema = z.string().trim().min(1).max(120).refine(value => !/[\u0000-\u001f]/u.test(value));
-export const companionResolveItemSchema = z.object({
+const STATIC_COMPANION_SITES = ['costuan.com', 'www.costuan.com', 'ecytt02.com', 'sndiary02.com'] as const;
+const companionResolveItemBaseSchema = z.object({
   requestKey: z.string().min(1).max(80).regex(/^[\w.:-]+$/u),
-  site: z.enum(['costuan.com', 'www.costuan.com', 'ecytt02.com', 'sndiary02.com']),
+  site: z.string().trim().min(1).max(253).transform(v => v.toLowerCase()),
   pageType: z.enum(['creator', 'resource', 'publisher', 'organization', 'multi_person', 'unknown']),
   pageIdentifier: z.string().min(1).max(300).refine(value => value.startsWith('/') && !value.startsWith('//')
     && !/[?#\\\u0000-\u0020]/u.test(value) && !/%(?:2f|5c|00)/iu.test(value)
     && !value.split('/').some(part => part === '..' || part === '.'), '页面标识必须是规范相对路径。'),
   candidateNames: z.array(nameSchema).max(8),
 }).strict();
-export type CompanionResolveItem = z.infer<typeof companionResolveItemSchema>;
+export const companionResolveItemSchema = companionResolveItemBaseSchema.extend({
+  site: z.enum(STATIC_COMPANION_SITES),
+}).strict();
+export type CompanionResolveItem = z.infer<typeof companionResolveItemBaseSchema>;
 export class CompanionReadError extends Error {
   constructor(public readonly status: number, public readonly code: string, message: string) { super(message); }
 }
@@ -47,9 +54,13 @@ export class CompanionReadService {
       .get(id) as CompanionIdentity | undefined;
   }
   private identityVersion(id: number) {
+    const subs = tableExists(this.db, 'upstream_subscriptions')
+      ? this.db.prepare('SELECT source,source_collection_id,is_active FROM upstream_subscriptions WHERE creator_id=? ORDER BY source,source_collection_id').all(id)
+      : [];
     return [this.identity(id), this.db.prepare('SELECT source,normalized_alias,alias FROM archive_catalog_creator_aliases WHERE creator_id=? ORDER BY source,normalized_alias').all(id),
       this.db.prepare('SELECT source,source_creator_id,source_url FROM archive_catalog_creator_sources WHERE creator_id=? ORDER BY source,source_creator_id').all(id),
-      this.db.prepare('SELECT source,source_collection_id,source_url,is_active FROM archive_catalog_collections WHERE creator_id=? ORDER BY source,source_collection_id').all(id)];
+      this.db.prepare('SELECT source,source_collection_id,source_url,is_active FROM archive_catalog_collections WHERE creator_id=? ORDER BY source,source_collection_id').all(id),
+      subs];
   }
   summary(id: number): CompanionSummary {
     if (!idSchema.safeParse(id).success) throw new CompanionReadError(400, 'INVALID_CREATOR_ID', '博主编号无效。');
@@ -120,23 +131,50 @@ export class CompanionReadService {
       WHERE c.is_active=1 AND (c.normalized_name IN (${marks}) OR EXISTS (SELECT 1 FROM archive_catalog_creator_aliases a
         WHERE a.creator_id=c.id AND a.normalized_alias IN (${marks}))) ORDER BY c.id LIMIT 31`).all(...normalized, ...normalized) as unknown as CompanionIdentity[];
   }
-  private sourceMatches(item: CompanionResolveItem): CompanionIdentity[] {
+  private loadEcyttMirrorHosts(): Set<string> {
+    const map = loadUpstreamSourceDomainMap(this.db);
+    const ecytt = map.get('ecytt');
+    const hosts = new Set<string>(['ecytt02.com']);
+    if (ecytt) {
+      for (const domain of ecytt.mirrorDomains) hosts.add(domain.toLowerCase());
+      if (ecytt.activeDomain) hosts.add(ecytt.activeDomain.toLowerCase());
+    }
+    return hosts;
+  }
+  private sourceMatches(item: CompanionResolveItem, ecyttHosts: ReadonlySet<string>): CompanionIdentity[] {
     // These are persisted creator/page ownership records, not raw evidence,
     // proposed evidence attachments or source-work title suggestions. Existing
     // imports establish a unique creator before writing them; conflicts with
     // another recorded owner or with current names remain explicit below.
     const site = item.site === 'www.costuan.com' ? 'costuan.com' : item.site;
     const page = item.pageIdentifier.replace(/\/$/u, '') || '/';
-    const hosts = site === 'costuan.com' ? ['costuan.com', 'www.costuan.com'] : [site];
+    const isEcyttSite = ecyttHosts.has(site);
+    const hosts = site === 'costuan.com' ? ['costuan.com', 'www.costuan.com'] : isEcyttSite ? [...ecyttHosts] : [site];
     const urls = hosts.flatMap(host => ['https:', 'http:'].flatMap(protocol => [`${protocol}//${host}${page}`, `${protocol}//${host}${page}/`]));
     const marks = urls.map(() => '?').join(',');
-    const postId = site === 'costuan.com' && item.pageType === 'resource' ? /^\/(\d+)(?:\.html)?$/u.exec(page)?.[1] ?? null : null;
+    const costuanPostId = site === 'costuan.com' && item.pageType === 'resource' ? /^\/(\d+)(?:\.html)?$/u.exec(page)?.[1] ?? null : null;
+    const ecyttPostNum = isEcyttSite && item.pageType === 'resource' ? extractPostIdFromHtmlPath(page) : null;
+    const ecyttCollectionId = ecyttPostNum ? formatCanonicalPostCollectionId(ecyttPostNum) : null;
+    const ecyttCreatorSourceId = ecyttPostNum ? formatCanonicalPostCreatorSourceId(ecyttPostNum) : null;
+    const hasSubscriptionsTable = tableExists(this.db, 'upstream_subscriptions');
+    const subClause = hasSubscriptionsTable
+      ? ` OR EXISTS (SELECT 1 FROM upstream_subscriptions us WHERE us.creator_id=c.id AND us.is_active=1 AND ? IS NOT NULL AND us.source='ecytt' AND us.source_collection_id=?)`
+      : '';
+    const subParams = hasSubscriptionsTable ? [ecyttCollectionId, ecyttCollectionId] : [];
     return this.db.prepare(`SELECT c.id AS creatorId,c.canonical_name AS canonicalName FROM archive_catalog_creators c
       WHERE c.is_active=1 AND (EXISTS (SELECT 1 FROM archive_catalog_creator_sources s WHERE s.creator_id=c.id
-        AND (s.source_url IN (${marks}) OR (? IS NOT NULL AND s.source='costuan' AND s.source_creator_id='collection:' || ?)))
+        AND (s.source_url IN (${marks})
+          OR (? IS NOT NULL AND s.source='costuan' AND s.source_creator_id='collection:' || ?)
+          OR (? IS NOT NULL AND s.source='ecytt' AND s.source_creator_id=?)))
       OR EXISTS (SELECT 1 FROM archive_catalog_collections s WHERE s.creator_id=c.id AND s.is_active=1
-        AND (s.source_url IN (${marks}) OR (? IS NOT NULL AND s.source='costuan' AND s.source_collection_id=?))))
-      ORDER BY c.id LIMIT 31`).all(...urls, postId, postId, ...urls, postId, postId) as unknown as CompanionIdentity[];
+        AND (s.source_url IN (${marks})
+          OR (? IS NOT NULL AND s.source='costuan' AND s.source_collection_id=?)
+          OR (? IS NOT NULL AND s.source='ecytt' AND s.source_collection_id=?)))${subClause})
+      ORDER BY c.id LIMIT 31`).all(
+        ...urls, costuanPostId, costuanPostId, ecyttCreatorSourceId, ecyttCreatorSourceId,
+        ...urls, costuanPostId, costuanPostId, ecyttCollectionId, ecyttCollectionId,
+        ...subParams
+      ) as unknown as CompanionIdentity[];
   }
   resolveBatch(items: unknown, options: { includeSummary?: boolean } = {}) {
     if (!Array.isArray(items) || items.length < 1 || items.length > 50)
@@ -147,32 +185,36 @@ export class CompanionReadService {
     // Only share within this synchronous read snapshot; never cache across requests,
     // grants or database changes. A card batch may repeat the same creator many times.
     const summaries = new Map<number, CompanionSummary>();
-    return this.read(() => items.map((raw, index) => {
-      const parsed = companionResolveItemSchema.safeParse(raw);
-      const key = typeof raw === 'object' && raw !== null ? (raw as {requestKey?:unknown}).requestKey : null;
-      if (!parsed.success) return { index, requestKey: typeof key === 'string' && /^[\w.:-]{1,80}$/u.test(key) ? key : null,
-        error: { code: 'INVALID_RESOLVE_ITEM', status: 400, message: '查询项格式无效。' }, collectedWorkCount: null };
-      const item = parsed.data;
-      const names = this.nameMatches(item.candidateNames);
-      const sources = ['creator', 'resource'].includes(item.pageType) ? this.sourceMatches(item) : [];
-      const candidates = [...new Map([...sources, ...names].map(row => [row.creatorId, row])).values()];
-      const needsConfirmation = !['creator', 'resource'].includes(item.pageType);
-      const conflict = sources.length > 1 || sources.length === 1 && names.some(row => row.creatorId !== sources[0]!.creatorId);
-      const matchStatus = needsConfirmation ? 'needs_confirmation' : conflict ? 'conflict' : sources.length === 1 ? 'matched'
-        : names.length > 1 ? 'ambiguous' : names.length === 1 ? 'matched' : 'unresolved';
-      const match = matchStatus === 'matched' ? (sources[0] ?? names[0])! : null;
-      let summary: CompanionSummary | null = null;
-      if (match && options.includeSummary !== false) {
-        summary = summaries.get(match.creatorId) ?? this.summary(match.creatorId);
-        summaries.set(match.creatorId, summary);
-      }
-      return { index, requestKey: item.requestKey, matchStatus,
-        matchedBy: match ? sources.length ? 'source_relation' : 'canonical_or_registered_alias' : null,
-        creator: match, candidates: candidates.slice(0, 30), candidatesTruncated: candidates.length > 30,
-        collectedWorkCount: summary?.collectedWorkCount ?? null, countPolicyVersion: COUNT_POLICY_VERSION,
-        readModel: summary?.readModel ?? { status: options.includeSummary === false ? 'permission_denied' : 'unresolved', complete: false },
-        dataVersion: fingerprint([item, candidates.map(row => this.identityVersion(row.creatorId)), summary?.dataVersion ?? null]),
-        dataUpdatedAt: summary?.dataUpdatedAt ?? null, queriedAt: new Date().toISOString() };
-    }));
+    return this.read(() => {
+      const ecyttHosts = this.loadEcyttMirrorHosts();
+      const allowedSites = new Set<string>([...STATIC_COMPANION_SITES, ...ecyttHosts]);
+      return items.map((raw, index) => {
+        const parsed = companionResolveItemBaseSchema.safeParse(raw);
+        const key = typeof raw === 'object' && raw !== null ? (raw as {requestKey?:unknown}).requestKey : null;
+        if (!parsed.success || !allowedSites.has(parsed.data.site)) return { index, requestKey: typeof key === 'string' && /^[\w.:-]{1,80}$/u.test(key) ? key : null,
+          error: { code: 'INVALID_RESOLVE_ITEM', status: 400, message: '查询项格式无效。' }, collectedWorkCount: null };
+        const item = parsed.data;
+        const names = this.nameMatches(item.candidateNames);
+        const sources = ['creator', 'resource'].includes(item.pageType) ? this.sourceMatches(item, ecyttHosts) : [];
+        const candidates = [...new Map([...sources, ...names].map(row => [row.creatorId, row])).values()];
+        const needsConfirmation = !['creator', 'resource'].includes(item.pageType);
+        const conflict = sources.length > 1 || sources.length === 1 && names.some(row => row.creatorId !== sources[0]!.creatorId);
+        const matchStatus = needsConfirmation ? 'needs_confirmation' : conflict ? 'conflict' : sources.length === 1 ? 'matched'
+          : names.length > 1 ? 'ambiguous' : names.length === 1 ? 'matched' : 'unresolved';
+        const match = matchStatus === 'matched' ? (sources[0] ?? names[0])! : null;
+        let summary: CompanionSummary | null = null;
+        if (match && options.includeSummary !== false) {
+          summary = summaries.get(match.creatorId) ?? this.summary(match.creatorId);
+          summaries.set(match.creatorId, summary);
+        }
+        return { index, requestKey: item.requestKey, matchStatus,
+          matchedBy: match ? sources.length ? 'source_relation' : 'canonical_or_registered_alias' : null,
+          creator: match, candidates: candidates.slice(0, 30), candidatesTruncated: candidates.length > 30,
+          collectedWorkCount: summary?.collectedWorkCount ?? null, countPolicyVersion: COUNT_POLICY_VERSION,
+          readModel: summary?.readModel ?? { status: options.includeSummary === false ? 'permission_denied' : 'unresolved', complete: false },
+          dataVersion: fingerprint([item, candidates.map(row => this.identityVersion(row.creatorId)), summary?.dataVersion ?? null]),
+          dataUpdatedAt: summary?.dataUpdatedAt ?? null, queriedAt: new Date().toISOString() };
+      });
+    });
   }
 }

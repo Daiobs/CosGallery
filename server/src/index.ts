@@ -44,6 +44,7 @@ import { watcherService } from "./services/watcher-service.js";
 import { storageService } from "./services/storage-service.js";
 import { startResourceCatalogUpdater, stopResourceCatalogUpdater } from "./services/resource-catalog-updater.js";
 import { startAutomaticRecoveryPoints, stopAutomaticRecoveryPoints } from "./services/application-recovery-service.js";
+import { startUpstreamRadarScheduler, stopUpstreamRadarScheduler, waitForUpstreamRadarIdle } from "./services/upstream/upstream-scheduler.js";
 
 function logServerReady(): void {
   if (!appConfig.isDevelopment) {
@@ -143,6 +144,9 @@ async function bootstrap(): Promise<void> {
   shutdownCoordinator.registerDrainHook("resource-catalog-updater", () => stopResourceCatalogUpdater(), {
     priority: SHUTDOWN_HOOK_PRIORITY.STOP_TRIGGERS
   });
+  shutdownCoordinator.registerDrainHook("upstream-radar-scheduler", () => stopUpstreamRadarScheduler(), {
+    priority: SHUTDOWN_HOOK_PRIORITY.STOP_TRIGGERS
+  });
   shutdownCoordinator.registerDrainHook("watcher-batch", () => watcherService.waitForIdle(), {
     priority: SHUTDOWN_HOOK_PRIORITY.DRAIN_WORK
   });
@@ -164,6 +168,9 @@ async function bootstrap(): Promise<void> {
     priority: SHUTDOWN_HOOK_PRIORITY.DRAIN_WORK
   });
   shutdownCoordinator.registerDrainHook("reel-media-remux", () => waitForInflightReelRemuxes(), {
+    priority: SHUTDOWN_HOOK_PRIORITY.DRAIN_WORK
+  });
+  shutdownCoordinator.registerDrainHook("upstream-radar", () => waitForUpstreamRadarIdle(), {
     priority: SHUTDOWN_HOOK_PRIORITY.DRAIN_WORK
   });
   shutdownCoordinator.registerDrainHook(
@@ -267,6 +274,7 @@ async function bootstrap(): Promise<void> {
 
     logServerReady();
     startAutomaticRecoveryPoints();
+    startUpstreamRadarScheduler();
     if (startupAction === "blocked") {
       log.info("Gallery watcher deferred until the library rebuild completes");
       startCatalogUpdates();

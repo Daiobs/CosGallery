@@ -25,6 +25,7 @@ export function admissionDefaultDestination(route: Pick<RouteLocationNormalized,
   return { name: 'local-admission-workspace', ...context };
 }
 
-export function admissionModule(route: Pick<RouteLocationNormalized, 'name' | 'query'>): 'local' | 'costuan' {
+export function admissionModule(route: Pick<RouteLocationNormalized, 'name' | 'query'>): 'local' | 'costuan' | 'radar' {
+  if (route.name === 'upstream-radar') return 'radar';
   return route.name === 'costuan-admission' || (route.name === 'local-review' && route.query.kind === 'stage3') ? 'costuan' : 'local';
 }
