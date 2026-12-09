@@ -127,6 +127,15 @@ export function createUpstreamRadarRouter(
     }
   );
 
+  router.post(
+    '/subscriptions/batch-delete',
+    libraryManage,
+    guardPersistentWrite('batch delete upstream subscriptions'),
+    (req, res) => {
+      res.json(current().batchDeleteSubscriptions(req.body));
+    }
+  );
+
   router.get('/overview', settingsRead, (req, res) => {
     const src = typeof req.query.source === 'string' && req.query.source.trim()
       ? sourceParam.parse(req.query.source)
@@ -149,6 +158,26 @@ export function createUpstreamRadarRouter(
     (req, res) => {
       const creatorId = positiveId.parse(req.params.creatorId);
       res.json(current().confirmLegacyLocalCoverageBatch(creatorId, req.body));
+    }
+  );
+
+  router.post(
+    '/creators/:creatorId/ignore-entries',
+    libraryManage,
+    guardPersistentWrite('ignore upstream snapshot entries'),
+    (req, res) => {
+      const creatorId = positiveId.parse(req.params.creatorId);
+      res.json(current().ignoreEntries(creatorId, req.body));
+    }
+  );
+
+  router.post(
+    '/creators/:creatorId/unignore-entries',
+    libraryManage,
+    guardPersistentWrite('restore ignored upstream snapshot entries'),
+    (req, res) => {
+      const creatorId = positiveId.parse(req.params.creatorId);
+      res.json(current().unignoreEntries(creatorId, req.body));
     }
   );
 

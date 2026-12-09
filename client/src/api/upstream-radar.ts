@@ -21,10 +21,19 @@ export interface UpstreamSourceSummary {
 export interface UpstreamRadarSummary {
   enabledSources: number;
   subscribedCreators: number;
+  ownedSubscribedCreators?: number;
+  rosterOnlySubscribedCreators?: number;
   totalNetMissing: number;
   creatorsWithNetMissing: number;
+  ownedNetMissing?: number;
+  ownedCreatorsWithNetMissing?: number;
+  rosterOnlyNetMissing?: number;
+  rosterOnlyCreatorsWithNetMissing?: number;
+  actionableBadgeCount?: number;
   totalLikelyOwned: number;
   totalLikelyOwnedConfirmable: number;
+  ownedLikelyOwnedConfirmable?: number;
+  totalIgnored?: number;
   circuitOpenCount: number;
   lastSyncedAt: string | null;
 }
@@ -52,7 +61,32 @@ export interface ColdStartBindingCandidate {
   confidence: 'already_bound' | 'exact_unique' | 'ambiguous' | 'unmatched';
   defaultSelected: boolean;
   recommendedCreatorId: number | null;
+  recommendedLocalWorkCount?: number;
+  isRosterOnly?: boolean;
   candidates: ColdStartCandidateCreator[];
+}
+
+export interface UnboundOwnedCreatorSuggestion {
+  wpPostId: number;
+  sourceCollectionId: string;
+  title: string;
+  primaryName: string;
+  aliases: string[];
+  declaredWorkCount: number | null;
+  categories: number[];
+  collectionUrl: string | null;
+  score: number;
+  matchKind: 'exact_unique' | 'compact_exact' | 'substring' | 'bigram_similarity';
+  reason: string;
+}
+
+export interface UnboundOwnedCreatorItem {
+  creatorId: number;
+  canonicalName: string;
+  aliases: string[];
+  preference: string | null;
+  localWorkCount: number;
+  suggestions: UnboundOwnedCreatorSuggestion[];
 }
 
 export interface ColdStartPreviewResult {
@@ -61,10 +95,17 @@ export interface ColdStartPreviewResult {
   pagesFetched: number;
   totalIndexPosts: number;
   exactUniqueCount: number;
+  exactUniqueOwnedCount?: number;
+  exactUniqueRosterOnlyCount?: number;
   ambiguousCount: number;
   unmatchedCount: number;
   alreadyBoundCount: number;
+  totalOwnedCreators?: number;
+  boundOwnedCreatorsCount?: number;
+  unboundOwnedCreatorsCount?: number;
+  unboundOwnedWithSuggestionsCount?: number;
   items: ColdStartBindingCandidate[];
+  unboundOwnedCreators?: UnboundOwnedCreatorItem[];
 }
 
 export interface ReconciledLocalCandidate {
@@ -75,6 +116,7 @@ export interface ReconciledLocalCandidate {
   postId: number | null;
   resolvablePostId: number | null;
   hasLiveMedia: boolean;
+  canAssignDirectly?: boolean;
   legacyCostuanCoMigrationCount: number;
   hasActiveSiblingDownload: boolean;
   otherSourceNames: string[];
@@ -94,7 +136,9 @@ export interface ReconciledUpstreamEntry {
   orderCollision: boolean;
   firstSeenAt: string;
   lastSeenAt: string;
-  bucket: 'confirmed_satisfied' | 'likely_owned_unaccepted' | 'net_missing';
+  ignoredAt?: string | null;
+  ignoredReason?: string | null;
+  bucket: 'confirmed_satisfied' | 'likely_owned_unaccepted' | 'net_missing' | 'ignored';
   subKind: 'local_exact_match' | 'other_source_only_match' | 'ambiguous_local_candidate' | null;
   canOneClickConfirm: boolean;
   reason: string;
@@ -112,6 +156,7 @@ export interface CreatorReconciliationCounts {
   likelyOwnedOtherSourceOnly: number;
   likelyOwnedAmbiguous: number;
   netMissing: number;
+  ignored?: number;
   totalLegacyCostuanCoMigrations: number;
 }
 
@@ -120,6 +165,8 @@ export interface CreatorReconciliationResult {
   subscriptionId: number;
   creatorId: number;
   creatorName: string;
+  localWorkCount?: number;
+  trackingGroup?: 'owned' | 'roster_only';
   sourceCollectionId: string;
   wpPostId: number;
   collectionTitle: string;
@@ -135,6 +182,7 @@ export interface CreatorReconciliationResult {
     netMissing: ReconciledUpstreamEntry[];
     likelyOwnedUnaccepted: ReconciledUpstreamEntry[];
     confirmedSatisfied: ReconciledUpstreamEntry[];
+    ignored?: ReconciledUpstreamEntry[];
   };
 }
 
@@ -144,6 +192,8 @@ export interface UpstreamRadarOverviewItem {
   creatorId: number;
   creatorName: string;
   preference: string | null;
+  localWorkCount?: number;
+  trackingGroup?: 'owned' | 'roster_only';
   sourceCollectionId: string;
   wpPostId: number;
   collectionTitle: string;
@@ -249,6 +299,56 @@ export async function deleteUpstreamSubscription(subscriptionId: number): Promis
   return requestJson<{ deleted: boolean }>(`/api/admin/upstream-radar/subscriptions/${subscriptionId}`, {
     method: 'DELETE'
   });
+}
+
+export async function batchDeleteUpstreamSubscriptions(
+  subscriptionIds: number[]
+): Promise<{ deletedCount: number; cleanedEmptyCollectionCount: number }> {
+  return requestJson<{ deletedCount: number; cleanedEmptyCollectionCount: number }>(
+    '/api/admin/upstream-radar/subscriptions/batch-delete',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ subscriptionIds })
+    }
+  );
+}
+
+export async function ignoreUpstreamEntries(
+  creatorId: number,
+  payload: {
+    source: string;
+    entryIds?: number[];
+    ignoreAllCurrentNetMissing?: boolean;
+    reason?: string;
+  }
+): Promise<{ ignoredCount: number }> {
+  return requestJson<{ ignoredCount: number }>(
+    `/api/admin/upstream-radar/creators/${creatorId}/ignore-entries`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }
+  );
+}
+
+export async function unignoreUpstreamEntries(
+  creatorId: number,
+  payload: {
+    source: string;
+    entryIds?: number[];
+    unignoreAll?: boolean;
+  }
+): Promise<{ restoredCount: number }> {
+  return requestJson<{ restoredCount: number }>(
+    `/api/admin/upstream-radar/creators/${creatorId}/unignore-entries`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }
+  );
 }
 
 export async function fetchUpstreamOverview(source?: string): Promise<{ items: UpstreamRadarOverviewItem[] }> {

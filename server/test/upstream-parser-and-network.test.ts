@@ -172,6 +172,22 @@ describe('ecytt-parser: empirical 9-class edge cases & circuit breaker', () => {
     ]);
   });
 
+  it('strips duplicate order tokens matching sourceOrder and creator prefixes after NO./BARE_NUM without harming dates', () => {
+    const html = [
+      '<p>NO.012 012 樱花和服 [30P 100MB]</p>',
+      '<p>NO.013 SynthA - 校园夏日 [40P 200MB]</p>',
+      '<p>NO.014 2024夏日限定 [25P 120MB]</p>',
+      '<p>015 SynthA - 森林物语 [35P 180MB]</p>'
+    ].join('\n');
+    const parsed = parseEcyttCollectionHtml(html, { creatorNames: ['SynthA'] });
+    expect(parsed.entries.map((e) => ({ order: e.sourceOrder, clean: e.cleanTitle }))).toEqual([
+      { order: 12, clean: '樱花和服' },
+      { order: 13, clean: '校园夏日' },
+      { order: 14, clean: '2024夏日限定' },
+      { order: 15, clean: '森林物语' }
+    ]);
+  });
+
   it('does not strip non-media trailing brackets like [2024] or [Part 2]', () => {
     expect(extractMediaTailBracket('夏日特辑 [2024]').media).toBeNull();
     expect(extractMediaTailBracket('夏日特辑 [Part 2]').media).toBeNull();
