@@ -1399,7 +1399,8 @@ const entryTotalPages = computed(() => {
 
 const pagedBucketEntries = computed(() => {
   if (entryPageSize.value <= 0) return filteredBucketEntries.value;
-  const start = (entryPage.value - 1) * entryPageSize.value;
+  const clampedPage = Math.min(Math.max(1, entryPage.value), entryTotalPages.value);
+  const start = (clampedPage - 1) * entryPageSize.value;
   return filteredBucketEntries.value.slice(start, start + entryPageSize.value);
 });
 
@@ -1450,7 +1451,8 @@ const filteredColdStartItems = computed<ColdStartBindingCandidate[]>(() => {
 
 const coldStartTotalPages = computed(() => Math.max(1, Math.ceil(filteredColdStartItems.value.length / coldStartPageSize)));
 const pagedColdStartItems = computed(() => {
-  const start = (coldStartPage.value - 1) * coldStartPageSize;
+  const clampedPage = Math.min(Math.max(1, coldStartPage.value), coldStartTotalPages.value);
+  const start = (clampedPage - 1) * coldStartPageSize;
   return filteredColdStartItems.value.slice(start, start + coldStartPageSize);
 });
 
@@ -1521,8 +1523,20 @@ watch([selectedCreatorId, activeBucketTab, entrySearch, entrySort, entryOnlyWith
   entryPage.value = 1;
 });
 
+watch(entryTotalPages, (total) => {
+  if (entryPage.value > total) {
+    entryPage.value = total;
+  }
+});
+
 watch([coldStartFilter, coldStartSearch], () => {
   coldStartPage.value = 1;
+});
+
+watch(coldStartTotalPages, (total) => {
+  if (coldStartPage.value > total) {
+    coldStartPage.value = total;
+  }
 });
 
 watch(activeCreatorGroup, () => {

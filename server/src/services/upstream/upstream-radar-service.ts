@@ -471,7 +471,7 @@ function parseIgnoredEntryMetadata(rawJson: string | null | undefined): {
 }
 
 const EMBEDDED_ORDER_MARKER_RE =
-  /(?:NO\.?|VOL\.?)\s*\d{1,6}(?!\d)(?:[\s\-_–—:：.、/|]+|(?=[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF【\[（(《「『]))(.+)$/iu;
+  /(?<![A-Za-z0-9])(?:NO\.?|VOL\.?)\s*\d{1,6}(?!\d)(?:[\s\-_–—:：.、/|]+|(?=[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF【\[（(《「『]))(.+)$/iu;
 
 function extractEmbeddedOrderTail(raw: string): string | null {
   const normalized = raw.normalize('NFKC').trim();
@@ -1507,7 +1507,7 @@ export class UpstreamRadarService {
              '$.ignoredAt',
              '$.ignoredReason'
            )
-           WHERE id=? AND subscription_id=? AND is_active=1`
+           WHERE id=? AND subscription_id=? AND is_active=1 AND metadata_json LIKE '%ignoredAt%'`
         );
         for (const entryId of uniqueIds) {
           const res = stmt.run(entryId, sub.id);

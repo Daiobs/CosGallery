@@ -352,13 +352,13 @@ describe('UpstreamRadarView', () => {
       collectionUrl: 'https://upstream-wp.example/7001.html'
     }));
 
-    apiMocks.fetchCreatorReconciliation.mockResolvedValueOnce({
+    const fortyFiveRec = {
       source: 'ecytt',
       subscriptionId: 1,
       creatorId: 11,
       creatorName: 'SynthAlpha',
       localWorkCount: 10,
-      trackingGroup: 'owned',
+      trackingGroup: 'owned' as const,
       sourceCollectionId: 'post:7001',
       wpPostId: 7001,
       collectionTitle: 'SynthAlpha 合集',
@@ -397,8 +397,8 @@ describe('UpstreamRadarView', () => {
             orderCollision: false,
             firstSeenAt: '2026-12-09T08:00:00.000Z',
             lastSeenAt: '2026-12-09T08:00:00.000Z',
-            bucket: 'likely_owned_unaccepted',
-            subKind: 'ambiguous_local_candidate',
+            bucket: 'likely_owned_unaccepted' as const,
+            subKind: 'ambiguous_local_candidate' as const,
             canOneClickConfirm: false,
             reason: '命中本地去前缀/去编号变体候选',
             recommendedLocalWorkId: null,
@@ -424,7 +424,8 @@ describe('UpstreamRadarView', () => {
         confirmedSatisfied: [],
         ignored: []
       }
-    });
+    };
+    apiMocks.fetchCreatorReconciliation.mockResolvedValue(fortyFiveRec);
 
     apiMocks.ignoreUpstreamEntries.mockResolvedValue({ ignoredCount: 1 });
     const wrapper = mount(UpstreamRadarView);
@@ -446,15 +447,103 @@ describe('UpstreamRadarView', () => {
     await flushPromises();
     expect(apiMocks.ignoreUpstreamEntries).toHaveBeenCalledWith(11, { source: 'ecytt', entryIds: [1041] });
 
-    // Switch to Likely Owned -> manual candidate direct assignment calls confirmLegacyLocalCoverage
+    // Switch to Likely Owned -> P2-2 strict assertion: manual candidate direct assignment MUST exist & submit exact pair
     await wrapper.get('[data-test="entry-search-input"]').setValue('');
     await wrapper.get('[data-test="tab-likely-owned"]').trigger('click');
-    const assignBtn = wrapper.find('[data-test="assign-candidate-2001-501"]');
-    if (assignBtn.exists()) {
-      await assignBtn.trigger('click');
-      await flushPromises();
-      expect(apiMocks.confirmLegacyLocalCoverage).toHaveBeenCalledTimes(1);
-    }
+    const assignBtn = wrapper.get('[data-test="assign-candidate-2001-501"]');
+    await assignBtn.trigger('click');
+    await flushPromises();
+    expect(apiMocks.confirmLegacyLocalCoverage).toHaveBeenCalledTimes(1);
+    expect(apiMocks.confirmLegacyLocalCoverage.mock.calls[0]![0]).toBe(11);
+    expect(apiMocks.confirmLegacyLocalCoverage.mock.calls[0]![1]).toMatchObject({
+      source: 'ecytt',
+      items: [{ entryId: 2001, localWorkId: 501 }]
+    });
+    wrapper.unmount();
+  });
+
+  it('P2-1: clamps entryPage back to page 1 when last-page mutation shrinks total items from 31 to 30', async () => {
+    const makeEntries = (count: number) =>
+      Array.from({ length: count }, (_, idx) => ({
+        entryId: 3000 + idx,
+        entryKey: `ord:${count - idx}`,
+        sourceOrder: count - idx,
+        sourceOrderLabel: `NO.${String(count - idx).padStart(3, '0')}`,
+        rawTitle: `NO.${String(count - idx).padStart(3, '0')} 作品${idx + 1} [20P]`,
+        cleanTitle: `作品${idx + 1}`,
+        mediaSummary: '20P',
+        declaredImages: 20,
+        declaredVideos: null,
+        declaredBytes: null,
+        orderCollision: false,
+        firstSeenAt: '2026-12-09T08:00:00.000Z',
+        lastSeenAt: '2026-12-09T08:00:00.000Z',
+        ignoredAt: null,
+        ignoredReason: null,
+        bucket: 'net_missing' as const,
+        subKind: null,
+        canOneClickConfirm: false,
+        reason: '新增待补',
+        recommendedLocalWorkId: null,
+        legacyCostuanCoMigrationCount: 0,
+        candidates: [],
+        collectionUrl: 'https://upstream-wp.example/7001.html'
+      }));
+
+    const buildRec = (count: number) => ({
+      source: 'ecytt',
+      subscriptionId: 1,
+      creatorId: 11,
+      creatorName: 'SynthAlpha',
+      localWorkCount: 10,
+      trackingGroup: 'owned' as const,
+      sourceCollectionId: 'post:7001',
+      wpPostId: 7001,
+      collectionTitle: 'SynthAlpha 合集',
+      declaredWorkCount: count,
+      collectionUrl: 'https://upstream-wp.example/7001.html',
+      lastModifiedGmt: '2026-12-08T10:00:00',
+      lastUpdateNote: null,
+      lastSyncedAt: '2026-12-09T08:00:00.000Z',
+      circuitBreakerTripped: false,
+      circuitBreakerReason: null,
+      counts: {
+        totalActiveEntries: count,
+        confirmedSatisfied: 0,
+        likelyOwnedUnaccepted: 0,
+        likelyOwnedConfirmable: 0,
+        likelyOwnedOtherSourceOnly: 0,
+        likelyOwnedAmbiguous: 0,
+        netMissing: count,
+        ignored: 0,
+        totalLegacyCostuanCoMigrations: 0
+      },
+      buckets: {
+        netMissing: makeEntries(count),
+        likelyOwnedUnaccepted: [],
+        confirmedSatisfied: [],
+        ignored: []
+      }
+    });
+
+    apiMocks.fetchCreatorReconciliation
+      .mockResolvedValueOnce(buildRec(31))
+      .mockResolvedValueOnce(buildRec(30));
+    apiMocks.ignoreUpstreamEntries.mockResolvedValue({ ignoredCount: 1 });
+
+    const wrapper = mount(UpstreamRadarView);
+    await flushPromises();
+
+    // Navigate to page 2 (contains only the 31st entry: entryId 3030)
+    expect(wrapper.get('[data-test="entry-pagination"]').text()).toContain('第 1 / 2 页');
+    await wrapper.get('[data-test="entry-next-page"]').trigger('click');
+    expect(wrapper.findAll('[data-test="net-missing-row"]')).toHaveLength(1);
+
+    // Ignore the single row on page 2 -> total shrinks 31 -> 30 -> MUST clamp back to page 1 and render all 30 rows!
+    await wrapper.get('[data-test="ignore-entry-3030"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="entry-pagination"]').exists()).toBe(false);
+    expect(wrapper.findAll('[data-test="net-missing-row"]')).toHaveLength(30);
     wrapper.unmount();
   });
 

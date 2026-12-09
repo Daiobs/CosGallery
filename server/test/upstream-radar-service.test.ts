@@ -1072,10 +1072,36 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
       expect(recAfterSync.buckets.netMissing[0]?.entryKey).toBe('ord:4');
       expect(recAfterSync.counts.confirmedSatisfied).toBe(1);
 
-      // Unignore restores NO.003 cleanly
+      // Unignore restores NO.003 cleanly; calling unignoreEntries on an already non-ignored entry returns restoredCount=0 (P3-1)
+      const nonIgnoredEntryId = recAfterSync.buckets.netMissing[0]!.entryId;
+      expect(service.unignoreEntries(1, { source: 'ecytt', entryIds: [nonIgnoredEntryId] }).restoredCount).toBe(0);
       const restored = service.unignoreEntries(1, { source: 'ecytt', unignoreAll: true });
       expect(restored.restoredCount).toBe(1);
       expect(service.getCreatorReconciliation(1, 'ecytt').counts.netMissing).toBe(2);
+
+      // P3-1: EMBEDDED_ORDER_MARKER_RE word boundary must NOT strip "no 01" inside "Kimono 01 Garden" to match unrelated "Garden"
+      const workDirKimono = path.join(galleryRoot, 'SynthOwned', 'Kimono 01 Garden');
+      await fs.mkdir(workDirKimono, { recursive: true });
+      await fs.writeFile(path.join(workDirKimono, 'k.jpg'), 'imgk');
+      db.prepare(`INSERT INTO posts(id, folder_id, source_path, sort_timestamp) VALUES(103, 10, 'SynthOwned/Kimono 01 Garden', 4)`).run();
+      db.prepare(
+        `INSERT INTO images(id, folder_id, filename, extension, relative_path, absolute_path, file_size, width, height, mime_type, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp, thumbnail_path, preview_path)
+         VALUES(1003, 10, 'k.jpg', '.jpg', 'SynthOwned/Kimono 01 Garden/k.jpg', ?, 4, 10, 10, 'image/jpeg', 'pfpk', 4, ?, 4, 'tk', 'pk')`
+      ).run(path.join(workDirKimono, 'k.jpg'), now);
+      db.prepare(`INSERT INTO post_items(post_id, image_id, position) VALUES(103, 1003, 1)`).run();
+      db.prepare(`INSERT INTO archive_catalog_works(id, creator_id, display_title) VALUES(13, 1, 'Kimono 01 Garden')`).run();
+      db.prepare(
+        `INSERT INTO archive_catalog_local_works(id, local_creator_folder_id, work_id, post_id, relative_path, absolute_path, folder_name, image_count, video_count, match_status, scanned_at, is_active)
+         VALUES(203, 10, 13, 103, 'Kimono 01 Garden', ?, 'Kimono 01 Garden', 1, 0, 'matched', ?, 1)`
+      ).run(workDirKimono, now);
+      const sub1Id = committed.subscriptionIds[0]!;
+      db.prepare(
+        `INSERT INTO upstream_catalog_entries(subscription_id, source, entry_key, source_order, source_order_label, raw_title, clean_title, content_hash)
+         VALUES(?, 'ecytt', 'ord:5', 5, 'NO.005', 'NO.005 Garden [10P]', 'Garden', '5555eeee')`
+      ).run(sub1Id);
+      const recAfterKimono = service.getCreatorReconciliation(1, 'ecytt');
+      expect(recAfterKimono.buckets.netMissing.some((e) => e.entryKey === 'ord:5')).toBe(true);
+      expect(recAfterKimono.buckets.likelyOwnedUnaccepted.some((e) => e.entryKey === 'ord:5')).toBe(false);
 
       // 7. Batch delete roster-only subscription leaves owned subscription untouched
       const rosterSubId = committed.subscriptionIds[1]!;
