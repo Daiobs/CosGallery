@@ -12,6 +12,9 @@ const apiMocks = vi.hoisted(() => ({
   previewUpstreamColdStart: vi.fn(),
   commitUpstreamBindings: vi.fn(),
   deleteUpstreamSubscription: vi.fn(),
+  batchDeleteUpstreamSubscriptions: vi.fn(),
+  ignoreUpstreamEntries: vi.fn(),
+  unignoreUpstreamEntries: vi.fn(),
   triggerUpstreamSync: vi.fn(),
   confirmLegacyLocalCoverage: vi.fn()
 }));
@@ -316,6 +319,307 @@ describe('UpstreamRadarView', () => {
         creatorId: 22,
         collectionTitle: 'SynthBeta Cosplay写真合集 20套',
         declaredWorkCount: 20,
+        categories: [2]
+      }
+    ]);
+    wrapper.unmount();
+  });
+
+  it('paginates large netMissing lists (45 -> 30 per page), supports ignore/restore & manual candidate assignment', async () => {
+    const fortyFiveMissing = Array.from({ length: 45 }, (_, idx) => ({
+      entryId: 1000 + idx,
+      entryKey: `ord:${45 - idx}`,
+      sourceOrder: 45 - idx,
+      sourceOrderLabel: `NO.${String(45 - idx).padStart(3, '0')}`,
+      rawTitle: `NO.${String(45 - idx).padStart(3, '0')} 缺失作品${idx + 1} [20P]`,
+      cleanTitle: `缺失作品${idx + 1}`,
+      mediaSummary: '20P',
+      declaredImages: 20,
+      declaredVideos: null,
+      declaredBytes: null,
+      orderCollision: false,
+      firstSeenAt: '2026-12-09T08:00:00.000Z',
+      lastSeenAt: '2026-12-09T08:00:00.000Z',
+      ignoredAt: null,
+      ignoredReason: null,
+      bucket: 'net_missing' as const,
+      subKind: null,
+      canOneClickConfirm: false,
+      reason: '新增待补',
+      recommendedLocalWorkId: null,
+      legacyCostuanCoMigrationCount: 0,
+      candidates: [],
+      collectionUrl: 'https://upstream-wp.example/7001.html'
+    }));
+
+    apiMocks.fetchCreatorReconciliation.mockResolvedValueOnce({
+      source: 'ecytt',
+      subscriptionId: 1,
+      creatorId: 11,
+      creatorName: 'SynthAlpha',
+      localWorkCount: 10,
+      trackingGroup: 'owned',
+      sourceCollectionId: 'post:7001',
+      wpPostId: 7001,
+      collectionTitle: 'SynthAlpha 合集',
+      declaredWorkCount: 46,
+      collectionUrl: 'https://upstream-wp.example/7001.html',
+      lastModifiedGmt: '2026-12-08T10:00:00',
+      lastUpdateNote: null,
+      lastSyncedAt: '2026-12-09T08:00:00.000Z',
+      circuitBreakerTripped: false,
+      circuitBreakerReason: null,
+      counts: {
+        totalActiveEntries: 46,
+        confirmedSatisfied: 0,
+        likelyOwnedUnaccepted: 1,
+        likelyOwnedConfirmable: 0,
+        likelyOwnedOtherSourceOnly: 0,
+        likelyOwnedAmbiguous: 1,
+        netMissing: 45,
+        ignored: 0,
+        totalLegacyCostuanCoMigrations: 0
+      },
+      buckets: {
+        netMissing: fortyFiveMissing,
+        likelyOwnedUnaccepted: [
+          {
+            entryId: 2001,
+            entryKey: 'ord:99',
+            sourceOrder: 99,
+            sourceOrderLabel: 'NO.099',
+            rawTitle: 'NO.099 变体标题',
+            cleanTitle: '变体标题',
+            mediaSummary: '20P',
+            declaredImages: 20,
+            declaredVideos: null,
+            declaredBytes: null,
+            orderCollision: false,
+            firstSeenAt: '2026-12-09T08:00:00.000Z',
+            lastSeenAt: '2026-12-09T08:00:00.000Z',
+            bucket: 'likely_owned_unaccepted',
+            subKind: 'ambiguous_local_candidate',
+            canOneClickConfirm: false,
+            reason: '命中本地去前缀/去编号变体候选',
+            recommendedLocalWorkId: null,
+            legacyCostuanCoMigrationCount: 0,
+            candidates: [
+              {
+                workId: 50,
+                workTitle: 'Prefix NO.099 变体标题',
+                localWorkId: 501,
+                folderName: 'Prefix NO.099 变体标题',
+                postId: 500,
+                resolvablePostId: 500,
+                hasLiveMedia: true,
+                canAssignDirectly: true,
+                legacyCostuanCoMigrationCount: 0,
+                hasActiveSiblingDownload: false,
+                otherSourceNames: []
+              }
+            ],
+            collectionUrl: 'https://upstream-wp.example/7001.html'
+          }
+        ],
+        confirmedSatisfied: [],
+        ignored: []
+      }
+    });
+
+    apiMocks.ignoreUpstreamEntries.mockResolvedValue({ ignoredCount: 1 });
+    const wrapper = mount(UpstreamRadarView);
+    await flushPromises();
+
+    // Default page size 30 -> only 30 rows rendered on page 1 instead of flooding 45 rows
+    expect(wrapper.findAll('[data-test="net-missing-row"]')).toHaveLength(30);
+    expect(wrapper.get('[data-test="entry-pagination"]').text()).toContain('第 1 / 2 页');
+
+    await wrapper.get('[data-test="entry-next-page"]').trigger('click');
+    expect(wrapper.findAll('[data-test="net-missing-row"]')).toHaveLength(15);
+
+    // Search filters across all 45 entries cleanly
+    await wrapper.get('[data-test="entry-search-input"]').setValue('缺失作品42');
+    expect(wrapper.findAll('[data-test="net-missing-row"]')).toHaveLength(1);
+
+    // Ignore single entry invokes ignoreUpstreamEntries
+    await wrapper.get('[data-test="ignore-entry-1041"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.ignoreUpstreamEntries).toHaveBeenCalledWith(11, { source: 'ecytt', entryIds: [1041] });
+
+    // Switch to Likely Owned -> manual candidate direct assignment calls confirmLegacyLocalCoverage
+    await wrapper.get('[data-test="entry-search-input"]').setValue('');
+    await wrapper.get('[data-test="tab-likely-owned"]').trigger('click');
+    const assignBtn = wrapper.find('[data-test="assign-candidate-2001-501"]');
+    if (assignBtn.exists()) {
+      await assignBtn.trigger('click');
+      await flushPromises();
+      expect(apiMocks.confirmLegacyLocalCoverage).toHaveBeenCalledTimes(1);
+    }
+    wrapper.unmount();
+  });
+
+  it('separates owned vs 0-work roster tabs, batch-deletes roster subscriptions, and binds from reverse-lookup fuzzy suggestions', async () => {
+    apiMocks.fetchUpstreamOverview.mockResolvedValueOnce({
+      items: [
+        {
+          subscriptionId: 1,
+          source: 'ecytt',
+          creatorId: 11,
+          creatorName: 'SynthOwned',
+          preference: 'liked',
+          localWorkCount: 20,
+          trackingGroup: 'owned',
+          sourceCollectionId: 'post:7001',
+          wpPostId: 7001,
+          collectionTitle: 'SynthOwned 合集',
+          declaredWorkCount: 22,
+          collectionUrl: 'https://upstream-wp.example/7001.html',
+          lastModifiedGmt: '2026-12-09T09:00:00',
+          lastUpdateNote: null,
+          lastSyncedAt: '2026-12-09T09:00:00.000Z',
+          circuitBreakerTripped: false,
+          circuitBreakerReason: null,
+          counts: {
+            totalActiveEntries: 22,
+            confirmedSatisfied: 20,
+            likelyOwnedUnaccepted: 0,
+            likelyOwnedConfirmable: 0,
+            likelyOwnedOtherSourceOnly: 0,
+            likelyOwnedAmbiguous: 0,
+            netMissing: 2,
+            ignored: 0,
+            totalLegacyCostuanCoMigrations: 0
+          }
+        },
+        {
+          subscriptionId: 2,
+          source: 'ecytt',
+          creatorId: 12,
+          creatorName: 'SynthRosterZero',
+          preference: 'kept',
+          localWorkCount: 0,
+          trackingGroup: 'roster_only',
+          sourceCollectionId: 'post:7002',
+          wpPostId: 7002,
+          collectionTitle: 'SynthRosterZero 合集',
+          declaredWorkCount: 400,
+          collectionUrl: 'https://upstream-wp.example/7002.html',
+          lastModifiedGmt: '2025-12-01T00:00:00',
+          lastUpdateNote: null,
+          lastSyncedAt: '2026-12-09T09:00:00.000Z',
+          circuitBreakerTripped: false,
+          circuitBreakerReason: null,
+          counts: {
+            totalActiveEntries: 400,
+            confirmedSatisfied: 0,
+            likelyOwnedUnaccepted: 0,
+            likelyOwnedConfirmable: 0,
+            likelyOwnedOtherSourceOnly: 0,
+            likelyOwnedAmbiguous: 0,
+            netMissing: 400,
+            ignored: 0,
+            totalLegacyCostuanCoMigrations: 0
+          }
+        }
+      ]
+    });
+    apiMocks.batchDeleteUpstreamSubscriptions.mockResolvedValue({ deletedCount: 1, cleanedEmptyCollectionCount: 1 });
+    apiMocks.previewUpstreamColdStart.mockResolvedValueOnce({
+      source: 'ecytt',
+      resolvedDomain: 'upstream-wp.example',
+      pagesFetched: 2,
+      totalIndexPosts: 1,
+      exactUniqueCount: 0,
+      exactUniqueOwnedCount: 0,
+      exactUniqueRosterOnlyCount: 0,
+      ambiguousCount: 0,
+      unmatchedCount: 1,
+      alreadyBoundCount: 0,
+      totalOwnedCreators: 2,
+      boundOwnedCreatorsCount: 1,
+      unboundOwnedCreatorsCount: 1,
+      unboundOwnedWithSuggestionsCount: 1,
+      items: [
+        {
+          wpPostId: 7099,
+          sourceCollectionId: 'post:7099',
+          title: 'SynthFuzzyStar Cosplay写真合集 10套',
+          modifiedGmt: '2026-12-08T10:00:00',
+          categories: [2],
+          primaryName: 'SynthFuzzyStar',
+          aliases: [],
+          declaredWorkCount: 10,
+          collectionUrl: 'https://upstream-wp.example/7099.html',
+          alreadyBound: false,
+          boundCreatorId: null,
+          boundCreatorName: null,
+          confidence: 'unmatched',
+          defaultSelected: false,
+          recommendedCreatorId: null,
+          recommendedLocalWorkCount: 0,
+          isRosterOnly: false,
+          candidates: []
+        }
+      ],
+      unboundOwnedCreators: [
+        {
+          creatorId: 33,
+          canonicalName: 'SynthFuzzy',
+          aliases: [],
+          preference: 'liked',
+          localWorkCount: 12,
+          suggestions: [
+            {
+              wpPostId: 7099,
+              sourceCollectionId: 'post:7099',
+              title: 'SynthFuzzyStar Cosplay写真合集 10套',
+              primaryName: 'SynthFuzzyStar',
+              aliases: [],
+              declaredWorkCount: 10,
+              categories: [2],
+              collectionUrl: 'https://upstream-wp.example/7099.html',
+              score: 0.88,
+              matchKind: 'substring',
+              reason: '名称/别名包含命中（待人工核对）'
+            }
+          ]
+        }
+      ]
+    });
+
+    const wrapper = mount(UpstreamRadarView);
+    await flushPromises();
+
+    // Owned tab active by default; net-missing card excludes the 400 roster-only noise!
+    expect(wrapper.get('[data-test="metric-net-missing"]').text()).toContain('2');
+    expect(wrapper.find('[data-test="creator-row-11"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="creator-row-12"]').exists()).toBe(false);
+
+    // Switch to 0-work roster tab & batch remove with 2-step confirmation
+    await wrapper.get('[data-test="group-tab-roster"]').trigger('click');
+    expect(wrapper.find('[data-test="creator-row-12"]').exists()).toBe(true);
+    await wrapper.get('[data-test="batch-remove-roster-btn"]').trigger('click');
+    await wrapper.get('[data-test="confirm-batch-remove-roster-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.batchDeleteUpstreamSubscriptions).toHaveBeenCalledWith([2]);
+
+    // Open cold-start wizard -> switch to Local Reverse-Lookup tab -> fuzzy suggestion is UNCHECKED by default
+    await wrapper.get('[data-test="open-cold-start-btn"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-test="cold-start-tab-reverse"]').trigger('click');
+    const revCheck = wrapper.get('[data-test="reverse-check-33"]');
+    expect((revCheck.element as HTMLInputElement).checked).toBe(false);
+
+    // Manually check & commit fuzzy reverse-lookup binding
+    await revCheck.setValue(true);
+    await wrapper.get('[data-test="commit-cold-start-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.commitUpstreamBindings).toHaveBeenCalledWith('ecytt', [
+      {
+        wpPostId: 7099,
+        creatorId: 33,
+        collectionTitle: 'SynthFuzzyStar Cosplay写真合集 10套',
+        declaredWorkCount: 10,
         categories: [2]
       }
     ]);

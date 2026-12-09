@@ -413,8 +413,15 @@ export function parseEcyttCollectionHtml(
       if (hasValidBoundary) {
         const restRaw = rawTail.replace(/^[\s\-_–—:：.、/|]+/u, '').trim();
         const sourceOrder = Number(orderStr);
-        const embeddedVolMatch = /\b(VOL\.?\s*\d{1,6})\b/iu.exec(restRaw);
-        const cleanTitle = restRaw || `NO.${orderStr}`;
+        // Strip duplicate leading numeric order token matching sourceOrder (e.g. "NO.012 012 标题" -> "标题")
+        const dupOrderMatch = /^(\d{1,6})[\s\-_–—:：.、/|]+(.+)$/u.exec(restRaw);
+        const afterDupOrder =
+          dupOrderMatch && Number(dupOrderMatch[1]) === sourceOrder && dupOrderMatch[2]!.trim().length > 0
+            ? dupOrderMatch[2]!.trim()
+            : restRaw;
+        const afterCreator = stripOptionalLeadingCreator(afterDupOrder, creatorNames);
+        const embeddedVolMatch = /\b(VOL\.?\s*\d{1,6})\b/iu.exec(afterCreator);
+        const cleanTitle = afterCreator || restRaw || `NO.${orderStr}`;
         seenNormalizedRaw.add(normalizedRaw);
         intermediates.push({
           sourceOrder,
@@ -444,7 +451,8 @@ export function parseEcyttCollectionHtml(
       const sourceOrder = Number(orderStr);
       // Require either media tail or non-trivial title (prevent stray numbered instructions like "1. 请先下载")
       if (media || (orderStr.length >= 2 && restRaw.length >= 2 && !/^(?:下载|解压|点击|复制|保存|安装|注意)/u.test(restRaw))) {
-        const embeddedVolMatch = /\b(VOL\.?\s*\d{1,6})\b/iu.exec(restRaw);
+        const afterCreator = stripOptionalLeadingCreator(restRaw, creatorNames) || restRaw;
+        const embeddedVolMatch = /\b(VOL\.?\s*\d{1,6})\b/iu.exec(afterCreator);
         seenNormalizedRaw.add(normalizedRaw);
         intermediates.push({
           sourceOrder,
@@ -452,7 +460,7 @@ export function parseEcyttCollectionHtml(
           prefixKind: 'BARE_NUM',
           embeddedVol: embeddedVolMatch ? embeddedVolMatch[1]!.replace(/\s+/g, '').toUpperCase() : null,
           rawTitle: rawLine,
-          cleanTitle: restRaw,
+          cleanTitle: afterCreator,
           media,
           normalizedRaw,
           contentHash: shortHash8(normalizedRaw)

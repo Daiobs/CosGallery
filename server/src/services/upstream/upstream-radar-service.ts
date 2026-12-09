@@ -76,7 +76,32 @@ export interface ColdStartBindingCandidate {
   confidence: 'already_bound' | 'exact_unique' | 'ambiguous' | 'unmatched';
   defaultSelected: boolean;
   recommendedCreatorId: number | null;
+  recommendedLocalWorkCount: number;
+  isRosterOnly: boolean;
   candidates: ColdStartCandidateCreator[];
+}
+
+export interface UnboundOwnedCreatorSuggestion {
+  wpPostId: number;
+  sourceCollectionId: string;
+  title: string;
+  primaryName: string;
+  aliases: string[];
+  declaredWorkCount: number | null;
+  categories: number[];
+  collectionUrl: string | null;
+  score: number;
+  matchKind: 'exact_unique' | 'compact_exact' | 'substring' | 'bigram_similarity';
+  reason: string;
+}
+
+export interface UnboundOwnedCreatorItem {
+  creatorId: number;
+  canonicalName: string;
+  aliases: string[];
+  preference: string | null;
+  localWorkCount: number;
+  suggestions: UnboundOwnedCreatorSuggestion[];
 }
 
 export interface ColdStartPreviewResult {
@@ -85,10 +110,17 @@ export interface ColdStartPreviewResult {
   pagesFetched: number;
   totalIndexPosts: number;
   exactUniqueCount: number;
+  exactUniqueOwnedCount: number;
+  exactUniqueRosterOnlyCount: number;
   ambiguousCount: number;
   unmatchedCount: number;
   alreadyBoundCount: number;
+  totalOwnedCreators: number;
+  boundOwnedCreatorsCount: number;
+  unboundOwnedCreatorsCount: number;
+  unboundOwnedWithSuggestionsCount: number;
   items: ColdStartBindingCandidate[];
+  unboundOwnedCreators: UnboundOwnedCreatorItem[];
 }
 
 export interface UpstreamSyncSubscriptionOutcome {
@@ -115,7 +147,7 @@ export interface UpstreamSyncResult {
   outcomes: UpstreamSyncSubscriptionOutcome[];
 }
 
-export type ReconciliationBucket = 'confirmed_satisfied' | 'likely_owned_unaccepted' | 'net_missing';
+export type ReconciliationBucket = 'confirmed_satisfied' | 'likely_owned_unaccepted' | 'net_missing' | 'ignored';
 
 export type LikelyOwnedSubKind = 'local_exact_match' | 'other_source_only_match' | 'ambiguous_local_candidate';
 
@@ -127,6 +159,7 @@ export interface ReconciledLocalCandidate {
   postId: number | null;
   resolvablePostId: number | null;
   hasLiveMedia: boolean;
+  canAssignDirectly: boolean;
   legacyCostuanCoMigrationCount: number;
   hasActiveSiblingDownload: boolean;
   otherSourceNames: string[];
@@ -146,6 +179,8 @@ export interface ReconciledUpstreamEntry {
   orderCollision: boolean;
   firstSeenAt: string;
   lastSeenAt: string;
+  ignoredAt: string | null;
+  ignoredReason: string | null;
   bucket: ReconciliationBucket;
   subKind: LikelyOwnedSubKind | null;
   canOneClickConfirm: boolean;
@@ -161,6 +196,8 @@ export interface CreatorReconciliationResult {
   subscriptionId: number;
   creatorId: number;
   creatorName: string;
+  localWorkCount: number;
+  trackingGroup: 'owned' | 'roster_only';
   sourceCollectionId: string;
   wpPostId: number;
   collectionTitle: string;
@@ -179,12 +216,14 @@ export interface CreatorReconciliationResult {
     likelyOwnedOtherSourceOnly: number;
     likelyOwnedAmbiguous: number;
     netMissing: number;
+    ignored: number;
     totalLegacyCostuanCoMigrations: number;
   };
   buckets: {
     netMissing: ReconciledUpstreamEntry[];
     likelyOwnedUnaccepted: ReconciledUpstreamEntry[];
     confirmedSatisfied: ReconciledUpstreamEntry[];
+    ignored: ReconciledUpstreamEntry[];
   };
 }
 
@@ -194,6 +233,8 @@ export interface UpstreamRadarOverviewItem {
   creatorId: number;
   creatorName: string;
   preference: string | null;
+  localWorkCount: number;
+  trackingGroup: 'owned' | 'roster_only';
   sourceCollectionId: string;
   wpPostId: number;
   collectionTitle: string;
@@ -210,10 +251,19 @@ export interface UpstreamRadarOverviewItem {
 export interface UpstreamRadarSummary {
   enabledSources: number;
   subscribedCreators: number;
+  ownedSubscribedCreators: number;
+  rosterOnlySubscribedCreators: number;
   totalNetMissing: number;
   creatorsWithNetMissing: number;
+  ownedNetMissing: number;
+  ownedCreatorsWithNetMissing: number;
+  rosterOnlyNetMissing: number;
+  rosterOnlyCreatorsWithNetMissing: number;
+  actionableBadgeCount: number;
   totalLikelyOwned: number;
   totalLikelyOwnedConfirmable: number;
+  ownedLikelyOwnedConfirmable: number;
+  totalIgnored: number;
   circuitOpenCount: number;
   lastSyncedAt: string | null;
 }
@@ -259,6 +309,35 @@ export const commitBatchBindingsSchema = z
       .max(500)
   })
   .strict();
+
+export const batchDeleteSubscriptionsSchema = z
+  .object({
+    subscriptionIds: z.array(z.number().int().positive()).min(1).max(500)
+  })
+  .strict();
+
+export const ignoreUpstreamEntriesSchema = z
+  .object({
+    source: z.string().trim().min(1).max(60).default('ecytt'),
+    entryIds: z.array(z.number().int().positive()).min(1).max(2000).optional(),
+    ignoreAllCurrentNetMissing: z.boolean().optional(),
+    reason: z.string().trim().min(1).max(300).optional()
+  })
+  .strict()
+  .refine((v) => Boolean(v.ignoreAllCurrentNetMissing) || (Array.isArray(v.entryIds) && v.entryIds.length > 0), {
+    message: '必须提供 entryIds 或设置 ignoreAllCurrentNetMissing=true。'
+  });
+
+export const unignoreUpstreamEntriesSchema = z
+  .object({
+    source: z.string().trim().min(1).max(60).default('ecytt'),
+    entryIds: z.array(z.number().int().positive()).min(1).max(2000).optional(),
+    unignoreAll: z.boolean().optional()
+  })
+  .strict()
+  .refine((v) => Boolean(v.unignoreAll) || (Array.isArray(v.entryIds) && v.entryIds.length > 0), {
+    message: '必须提供 entryIds 或设置 unignoreAll=true。'
+  });
 
 export const confirmLegacyCoverageSchema = z
   .object({
@@ -337,6 +416,71 @@ interface SnapshotEntryRow {
   last_seen_at: string;
   last_seen_revision: string | null;
   content_hash: string;
+  metadata_json: string;
+}
+
+function compactIdentityKey(raw: string): string {
+  return raw
+    .normalize('NFKC')
+    .toLocaleLowerCase('en-US')
+    .replace(/[\s\p{P}\p{S}]+/gu, '');
+}
+
+function buildBigrams(text: string): Map<string, number> {
+  const counts = new Map<string, number>();
+  const chars = [...text];
+  for (let i = 0; i < chars.length - 1; i += 1) {
+    const bg = `${chars[i]}${chars[i + 1]}`;
+    counts.set(bg, (counts.get(bg) ?? 0) + 1);
+  }
+  return counts;
+}
+
+function diceBigramSimilarity(a: string, b: string): number {
+  const ca = [...a];
+  const cb = [...b];
+  if (ca.length < 2 || cb.length < 2) return 0;
+  const mapA = buildBigrams(a);
+  const mapB = buildBigrams(b);
+  let overlap = 0;
+  for (const [bg, countA] of mapA.entries()) {
+    const countB = mapB.get(bg);
+    if (countB) overlap += Math.min(countA, countB);
+  }
+  return (2 * overlap) / (ca.length - 1 + (cb.length - 1));
+}
+
+function parseIgnoredEntryMetadata(rawJson: string | null | undefined): {
+  ignoredAt: string | null;
+  ignoredReason: string | null;
+} {
+  if (!rawJson || !rawJson.includes('ignoredAt')) {
+    return { ignoredAt: null, ignoredReason: null };
+  }
+  try {
+    const parsed = JSON.parse(rawJson) as { ignoredAt?: unknown; ignoredReason?: unknown };
+    const ignoredAt = typeof parsed.ignoredAt === 'string' && parsed.ignoredAt.trim().length > 0 ? parsed.ignoredAt : null;
+    const ignoredReason =
+      ignoredAt && typeof parsed.ignoredReason === 'string' && parsed.ignoredReason.trim().length > 0
+        ? parsed.ignoredReason
+        : null;
+    return { ignoredAt, ignoredReason };
+  } catch {
+    return { ignoredAt: null, ignoredReason: null };
+  }
+}
+
+const EMBEDDED_ORDER_MARKER_RE =
+  /(?:NO\.?|VOL\.?)\s*\d{1,6}(?!\d)(?:[\s\-_–—:：.、/|]+|(?=[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF【\[（(《「『]))(.+)$/iu;
+
+function extractEmbeddedOrderTail(raw: string): string | null {
+  const normalized = raw.normalize('NFKC').trim();
+  const m = EMBEDDED_ORDER_MARKER_RE.exec(normalized);
+  if (!m || m.index === 0) return null;
+  const prefix = normalized.slice(0, m.index).trim();
+  if (!prefix || prefix.length > 60) return null;
+  const tail = m[1]!.trim();
+  return tail.length >= 2 ? tail : null;
 }
 
 function parseJsonStringArray(raw: string | null | undefined, fallback: readonly string[]): string[] {
@@ -722,7 +866,7 @@ export class UpstreamRadarService {
 
     const creators = this.db
       .prepare(
-        `SELECT c.id, c.canonical_name, c.normalized_name,
+        `SELECT c.id, c.canonical_name, c.normalized_name, c.preference,
            (SELECT COUNT(DISTINCT lw.work_id)
             FROM archive_catalog_local_works lw
             JOIN archive_catalog_local_creator_folders lf ON lf.id = lw.local_creator_folder_id
@@ -731,16 +875,32 @@ export class UpstreamRadarService {
          WHERE c.is_active = 1
          ORDER BY c.id`
       )
-      .all() as Array<{ id: number; canonical_name: string; normalized_name: string; localWorkCount: number }>;
+      .all() as Array<{
+      id: number;
+      canonical_name: string;
+      normalized_name: string;
+      preference: string | null;
+      localWorkCount: number;
+    }>;
 
     const aliases = this.db
       .prepare(
-        `SELECT a.creator_id, a.normalized_alias
+        `SELECT a.creator_id, a.alias, a.normalized_alias
          FROM archive_catalog_creator_aliases a
          JOIN archive_catalog_creators c ON c.id = a.creator_id
          WHERE c.is_active = 1`
       )
-      .all() as Array<{ creator_id: number; normalized_alias: string }>;
+      .all() as Array<{ creator_id: number; alias: string; normalized_alias: string }>;
+
+    const aliasesByCreatorId = new Map<number, string[]>();
+    for (const a of aliases) {
+      let arr = aliasesByCreatorId.get(a.creator_id);
+      if (!arr) {
+        arr = [];
+        aliasesByCreatorId.set(a.creator_id, arr);
+      }
+      arr.push(a.alias);
+    }
 
     const creatorById = new Map(creators.map((c) => [c.id, c]));
     const byNormalizedName = new Map<string, Array<{ creatorId: number; matchedBy: 'canonical_name' | 'alias' }>>();
@@ -767,17 +927,23 @@ export class UpstreamRadarService {
       )
       .all(adapter.source) as Array<{ wp_post_id: number; creator_id: number; canonical_name: string }>;
     const existingSubByPostId = new Map(existingSubs.map((r) => [r.wp_post_id, r]));
+    const boundCreatorIds = new Set(existingSubs.map((r) => r.creator_id));
 
     let exactUniqueCount = 0;
+    let exactUniqueOwnedCount = 0;
+    let exactUniqueRosterOnlyCount = 0;
     let ambiguousCount = 0;
     let unmatchedCount = 0;
     let alreadyBoundCount = 0;
+    const exactPostByCreatorId = new Map<number, ColdStartBindingCandidate>();
 
     const items: ColdStartBindingCandidate[] = fetched.items.map((post) => {
       const bound = existingSubByPostId.get(post.wpPostId);
       const collectionUrl = adapter.buildCollectionUrl(fetched.resolvedDomain, post.sourceCollectionId);
       if (bound) {
         alreadyBoundCount += 1;
+        const boundCreator = creatorById.get(bound.creator_id);
+        const boundLocalWorkCount = Number(boundCreator?.localWorkCount ?? 0);
         return {
           wpPostId: post.wpPostId,
           sourceCollectionId: post.sourceCollectionId,
@@ -794,6 +960,8 @@ export class UpstreamRadarService {
           confidence: 'already_bound',
           defaultSelected: false,
           recommendedCreatorId: bound.creator_id,
+          recommendedLocalWorkCount: boundLocalWorkCount,
+          isRosterOnly: boundLocalWorkCount === 0,
           candidates: []
         };
       }
@@ -826,12 +994,22 @@ export class UpstreamRadarService {
       let confidence: ColdStartBindingCandidate['confidence'];
       let defaultSelected = false;
       let recommendedCreatorId: number | null = null;
+      let recommendedLocalWorkCount = 0;
+      let isRosterOnly = false;
 
       if (candidates.length === 1) {
         confidence = 'exact_unique';
-        defaultSelected = true;
         recommendedCreatorId = candidates[0]!.creatorId;
+        recommendedLocalWorkCount = candidates[0]!.localWorkCount;
+        isRosterOnly = recommendedLocalWorkCount === 0;
+        // Only auto-select locally owned creators (>0 works) so roster-only watchlist entries do not flood the radar.
+        defaultSelected = recommendedLocalWorkCount > 0;
         exactUniqueCount += 1;
+        if (recommendedLocalWorkCount > 0) {
+          exactUniqueOwnedCount += 1;
+        } else {
+          exactUniqueRosterOnlyCount += 1;
+        }
       } else if (candidates.length > 1) {
         confidence = 'ambiguous';
         ambiguousCount += 1;
@@ -840,7 +1018,7 @@ export class UpstreamRadarService {
         unmatchedCount += 1;
       }
 
-      return {
+      const row: ColdStartBindingCandidate = {
         wpPostId: post.wpPostId,
         sourceCollectionId: post.sourceCollectionId,
         title: post.title,
@@ -856,18 +1034,142 @@ export class UpstreamRadarService {
         confidence,
         defaultSelected,
         recommendedCreatorId,
+        recommendedLocalWorkCount,
+        isRosterOnly,
         candidates
       };
+      if (confidence === 'exact_unique' && recommendedCreatorId !== null && !exactPostByCreatorId.has(recommendedCreatorId)) {
+        exactPostByCreatorId.set(recommendedCreatorId, row);
+      }
+      return row;
     });
 
-    // Sort so exact_unique recommendations appear first, then ambiguous, then unmatched, then already_bound
-    const rank: Record<ColdStartBindingCandidate['confidence'], number> = {
-      exact_unique: 0,
-      ambiguous: 1,
-      unmatched: 2,
-      already_bound: 3
+    // Sort: owned exact_unique first, then roster-only exact_unique, ambiguous, unmatched, already_bound
+    const rank = (item: ColdStartBindingCandidate): number => {
+      if (item.confidence === 'exact_unique') return item.isRosterOnly ? 1 : 0;
+      if (item.confidence === 'ambiguous') return 2;
+      if (item.confidence === 'unmatched') return 3;
+      return 4;
     };
-    items.sort((a, b) => rank[a.confidence] - rank[b.confidence] || b.wpPostId - a.wpPostId);
+    items.sort((a, b) => rank(a) - rank(b) || b.recommendedLocalWorkCount - a.recommendedLocalWorkCount || b.wpPostId - a.wpPostId);
+
+    // Reverse lookup for ALL locally owned creators (>0 local works) with fuzzy suggestions against unbound upstream posts
+    const unboundPostsForFuzzy = items
+      .filter((item) => !item.alreadyBound)
+      .map((item) => {
+        const rawTerms = [item.primaryName, ...item.aliases].filter(Boolean);
+        const compactTerms = [...new Set(rawTerms.map((t) => compactIdentityKey(t)).filter((t) => t.length >= 2))];
+        return { item, compactTerms };
+      });
+
+    const ownedCreators = creators.filter((c) => Number(c.localWorkCount ?? 0) > 0);
+    const totalOwnedCreators = ownedCreators.length;
+    let boundOwnedCreatorsCount = 0;
+    const unboundOwnedCreators: UnboundOwnedCreatorItem[] = [];
+    let unboundOwnedWithSuggestionsCount = 0;
+
+    for (const creator of ownedCreators) {
+      if (boundCreatorIds.has(creator.id)) {
+        boundOwnedCreatorsCount += 1;
+        continue;
+      }
+      const creatorAliases = aliasesByCreatorId.get(creator.id) ?? [];
+      const creatorTerms = [...new Set([creator.canonical_name, ...creatorAliases].map((t) => compactIdentityKey(t)).filter((t) => t.length >= 2))];
+      const exactHit = exactPostByCreatorId.get(creator.id) ?? null;
+
+      const suggestions: UnboundOwnedCreatorSuggestion[] = [];
+      for (const { item, compactTerms } of unboundPostsForFuzzy) {
+        if (exactHit && item.wpPostId === exactHit.wpPostId) {
+          suggestions.push({
+            wpPostId: item.wpPostId,
+            sourceCollectionId: item.sourceCollectionId,
+            title: item.title,
+            primaryName: item.primaryName,
+            aliases: item.aliases,
+            declaredWorkCount: item.declaredWorkCount,
+            categories: item.categories,
+            collectionUrl: item.collectionUrl,
+            score: 1.0,
+            matchKind: 'exact_unique',
+            reason: '精确 1:1 命中规范名或别名'
+          });
+          continue;
+        }
+
+        let bestScore = 0;
+        let bestKind: UnboundOwnedCreatorSuggestion['matchKind'] | null = null;
+        let bestReason = '';
+
+        for (const ct of creatorTerms) {
+          for (const ut of compactTerms) {
+            if (ct === ut) {
+              if (0.95 > bestScore) {
+                bestScore = 0.95;
+                bestKind = 'compact_exact';
+                bestReason = '去符号/大小写后名称一致';
+              }
+            } else if (ct.length >= 2 && ut.length >= 2 && (ct.includes(ut) || ut.includes(ct))) {
+              const ratio = Math.min(ct.length, ut.length) / Math.max(ct.length, ut.length);
+              const subScore = Number((0.78 + ratio * 0.14).toFixed(3));
+              if (subScore > bestScore) {
+                bestScore = subScore;
+                bestKind = 'substring';
+                bestReason = '名称/别名包含命中（待人工核对）';
+              }
+            } else {
+              const sim = diceBigramSimilarity(ct, ut);
+              if (sim >= 0.45 && sim > bestScore) {
+                bestScore = Number(sim.toFixed(3));
+                bestKind = 'bigram_similarity';
+                bestReason = `名称相似度 ${Math.round(sim * 100)}%（待人工核对）`;
+              }
+            }
+          }
+        }
+
+        if (bestKind !== null) {
+          suggestions.push({
+            wpPostId: item.wpPostId,
+            sourceCollectionId: item.sourceCollectionId,
+            title: item.title,
+            primaryName: item.primaryName,
+            aliases: item.aliases,
+            declaredWorkCount: item.declaredWorkCount,
+            categories: item.categories,
+            collectionUrl: item.collectionUrl,
+            score: bestScore,
+            matchKind: bestKind,
+            reason: bestReason
+          });
+        }
+      }
+
+      suggestions.sort((a, b) => b.score - a.score || b.wpPostId - a.wpPostId);
+      const topSuggestions = suggestions.slice(0, 5);
+      if (topSuggestions.length > 0) {
+        unboundOwnedWithSuggestionsCount += 1;
+      }
+
+      unboundOwnedCreators.push({
+        creatorId: creator.id,
+        canonicalName: creator.canonical_name,
+        aliases: creatorAliases,
+        preference: creator.preference,
+        localWorkCount: Number(creator.localWorkCount ?? 0),
+        suggestions: topSuggestions
+      });
+    }
+
+    // Sort unbound owned creators: those with highest fuzzy suggestion score first, then liked preference, then localWorkCount DESC
+    unboundOwnedCreators.sort((a, b) => {
+      const sa = a.suggestions[0]?.score ?? -1;
+      const sb = b.suggestions[0]?.score ?? -1;
+      if (sb !== sa) return sb - sa;
+      const prefRank = (p: string | null) => (p === 'liked' ? 0 : p === 'kept' ? 1 : 2);
+      if (prefRank(a.preference) !== prefRank(b.preference)) return prefRank(a.preference) - prefRank(b.preference);
+      if (b.localWorkCount !== a.localWorkCount) return b.localWorkCount - a.localWorkCount;
+      return a.canonicalName.localeCompare(b.canonicalName, 'zh-Hans-CN');
+    });
 
     return {
       source: adapter.source,
@@ -875,10 +1177,17 @@ export class UpstreamRadarService {
       pagesFetched: fetched.pagesFetched,
       totalIndexPosts: items.length,
       exactUniqueCount,
+      exactUniqueOwnedCount,
+      exactUniqueRosterOnlyCount,
       ambiguousCount,
       unmatchedCount,
       alreadyBoundCount,
-      items
+      totalOwnedCreators,
+      boundOwnedCreatorsCount,
+      unboundOwnedCreatorsCount: unboundOwnedCreators.length,
+      unboundOwnedWithSuggestionsCount,
+      items,
+      unboundOwnedCreators
     };
   }
 
@@ -1017,6 +1326,51 @@ export class UpstreamRadarService {
     return { boundCount: subscriptionIds.length, subscriptionIds };
   }
 
+  private deleteSubscriptionInTx(existing: {
+    id: number;
+    creator_id: number;
+    source: string;
+    source_collection_id: string;
+    wp_post_id: number;
+  }): boolean {
+    let cleanedEmptyCollection = false;
+    // Deleting the subscription cascades only to upstream_catalog_entries (snapshot table).
+    this.db.prepare('DELETE FROM upstream_subscriptions WHERE id=?').run(existing.id);
+
+    // P1 Red-Team Fix: If this subscription had never materialized any authoritative
+    // source_works, deliveries, bindings, or metadata tasks, clean up the empty collection
+    // and creator_source metadata so a mistaken binding can be cleanly rebound to another creator.
+    const col = this.db
+      .prepare('SELECT id FROM archive_catalog_collections WHERE source=? AND source_collection_id=?')
+      .get(existing.source, existing.source_collection_id) as { id: number } | undefined;
+    if (col) {
+      const refCount = Number(
+        (
+          this.db
+            .prepare(
+              `SELECT
+                 (SELECT COUNT(*) FROM archive_catalog_source_works WHERE collection_id=?) +
+                 (SELECT COUNT(*) FROM archive_catalog_deliveries WHERE collection_id=?) +
+                 (SELECT COUNT(*) FROM archive_catalog_source_bindings WHERE collection_id=?) AS n`
+            )
+            .get(col.id, col.id, col.id) as { n: number }
+        ).n
+      );
+      if (refCount === 0) {
+        this.db.prepare('DELETE FROM archive_catalog_collections WHERE id=?').run(col.id);
+        const sourceCreatorId = formatCanonicalPostCreatorSourceId(existing.wp_post_id);
+        this.db
+          .prepare('DELETE FROM archive_catalog_creator_sources WHERE source=? AND source_creator_id=?')
+          .run(existing.source, sourceCreatorId);
+        cleanedEmptyCollection = true;
+      }
+    }
+
+    // P2-3: Mark resource_catalog_state dirty for this creator so cached outbound links refresh immediately.
+    this.markResourceCatalogDirtyForCreator(existing.creator_id);
+    return cleanedEmptyCollection;
+  }
+
   deleteSubscription(subscriptionId: number): { deleted: boolean; cleanedEmptyCollection: boolean } {
     const existing = this.db
       .prepare('SELECT id, creator_id, source, source_collection_id, wp_post_id FROM upstream_subscriptions WHERE id=?')
@@ -1028,44 +1382,144 @@ export class UpstreamRadarService {
     }
     let cleanedEmptyCollection = false;
     runInWriteTransaction(this.db, 'upstream_delete_subscription', () => {
-      // Deleting the subscription cascades only to upstream_catalog_entries (snapshot table).
-      this.db.prepare('DELETE FROM upstream_subscriptions WHERE id=?').run(subscriptionId);
-
-      // P1 Red-Team Fix: If this subscription had never materialized any authoritative
-      // source_works, deliveries, bindings, or metadata tasks, clean up the empty collection
-      // and creator_source metadata so a mistaken binding can be cleanly rebound to another creator.
-      const col = this.db
-        .prepare('SELECT id FROM archive_catalog_collections WHERE source=? AND source_collection_id=?')
-        .get(existing.source, existing.source_collection_id) as { id: number } | undefined;
-      if (col) {
-        const refCount = Number(
-          (
-            this.db
-              .prepare(
-                `SELECT
-                   (SELECT COUNT(*) FROM archive_catalog_source_works WHERE collection_id=?) +
-                   (SELECT COUNT(*) FROM archive_catalog_deliveries WHERE collection_id=?) +
-                   (SELECT COUNT(*) FROM archive_catalog_source_bindings WHERE collection_id=?) AS n`
-              )
-              .get(col.id, col.id, col.id) as { n: number }
-          ).n
-        );
-        if (refCount === 0) {
-          this.db.prepare('DELETE FROM archive_catalog_collections WHERE id=?').run(col.id);
-          const sourceCreatorId = formatCanonicalPostCreatorSourceId(existing.wp_post_id);
-          this.db
-            .prepare('DELETE FROM archive_catalog_creator_sources WHERE source=? AND source_creator_id=?')
-            .run(existing.source, sourceCreatorId);
-          cleanedEmptyCollection = true;
-        }
-      }
-
-      // P2-3: Mark resource_catalog_state dirty for this creator so cached outbound links refresh immediately.
-      this.markResourceCatalogDirtyForCreator(existing.creator_id);
+      cleanedEmptyCollection = this.deleteSubscriptionInTx(existing);
     });
     invalidateGalleryStatisticsCache();
     invalidateUpstreamRadarCache();
     return { deleted: true, cleanedEmptyCollection };
+  }
+
+  batchDeleteSubscriptions(rawInput: unknown): { deletedCount: number; cleanedEmptyCollectionCount: number } {
+    const { subscriptionIds } = batchDeleteSubscriptionsSchema.parse(rawInput);
+    const uniqueIds = [...new Set(subscriptionIds)];
+    let deletedCount = 0;
+    let cleanedEmptyCollectionCount = 0;
+
+    runInWriteTransaction(this.db, 'upstream_batch_delete_subscriptions', () => {
+      for (const chunk of chunkArray(uniqueIds, SQLITE_IN_CHUNK_SIZE)) {
+        const ph = chunk.map(() => '?').join(',');
+        const rows = this.db
+          .prepare(
+            `SELECT id, creator_id, source, source_collection_id, wp_post_id
+             FROM upstream_subscriptions
+             WHERE id IN (${ph})`
+          )
+          .all(...chunk) as Array<{
+          id: number;
+          creator_id: number;
+          source: string;
+          source_collection_id: string;
+          wp_post_id: number;
+        }>;
+        for (const row of rows) {
+          const cleaned = this.deleteSubscriptionInTx(row);
+          deletedCount += 1;
+          if (cleaned) cleanedEmptyCollectionCount += 1;
+        }
+      }
+    });
+
+    if (deletedCount > 0) {
+      invalidateGalleryStatisticsCache();
+      invalidateUpstreamRadarCache();
+    }
+    return { deletedCount, cleanedEmptyCollectionCount };
+  }
+
+  ignoreEntries(creatorId: number, rawInput: unknown): { ignoredCount: number } {
+    const parsed = ignoreUpstreamEntriesSchema.parse(rawInput);
+    const adapter = this.requireAdapter(parsed.source);
+    const now = new Date().toISOString();
+    const reason = parsed.reason ?? (parsed.ignoreAllCurrentNetMissing ? '设为追更基线（忽略当前历史存量缺口）' : '用户手动跳过');
+
+    let targetEntryIds: number[] = [];
+    if (parsed.ignoreAllCurrentNetMissing) {
+      const rec = this.getCreatorReconciliation(creatorId, adapter.source);
+      targetEntryIds = rec.buckets.netMissing.map((e) => e.entryId);
+    } else {
+      targetEntryIds = [...new Set(parsed.entryIds ?? [])];
+    }
+
+    if (targetEntryIds.length === 0) {
+      return { ignoredCount: 0 };
+    }
+
+    let ignoredCount = 0;
+    runInWriteTransaction(this.db, 'upstream_ignore_entries', () => {
+      const sub = this.db
+        .prepare('SELECT id FROM upstream_subscriptions WHERE source=? AND creator_id=? AND is_active=1 ORDER BY id LIMIT 1')
+        .get(adapter.source, creatorId) as { id: number } | undefined;
+      if (!sub) {
+        throw new UpstreamRadarError(`博主 #${creatorId} 尚未订阅上游源 ${adapter.source}。`, 'SUBSCRIPTION_NOT_FOUND', 404);
+      }
+      const patchJson = JSON.stringify({ ignoredAt: now, ignoredReason: reason });
+      const stmt = this.db.prepare(
+        `UPDATE upstream_catalog_entries
+         SET metadata_json = json_patch(
+           CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END,
+           ?
+         )
+         WHERE id=? AND subscription_id=? AND is_active=1`
+      );
+      for (const entryId of targetEntryIds) {
+        const res = stmt.run(patchJson, entryId, sub.id);
+        ignoredCount += Number(res.changes ?? 0);
+      }
+    });
+
+    if (ignoredCount > 0) {
+      invalidateUpstreamRadarCache();
+    }
+    return { ignoredCount };
+  }
+
+  unignoreEntries(creatorId: number, rawInput: unknown): { restoredCount: number } {
+    const parsed = unignoreUpstreamEntriesSchema.parse(rawInput);
+    const adapter = this.requireAdapter(parsed.source);
+    const uniqueIds = [...new Set(parsed.entryIds ?? [])];
+
+    let restoredCount = 0;
+    runInWriteTransaction(this.db, 'upstream_unignore_entries', () => {
+      const sub = this.db
+        .prepare('SELECT id FROM upstream_subscriptions WHERE source=? AND creator_id=? AND is_active=1 ORDER BY id LIMIT 1')
+        .get(adapter.source, creatorId) as { id: number } | undefined;
+      if (!sub) {
+        throw new UpstreamRadarError(`博主 #${creatorId} 尚未订阅上游源 ${adapter.source}。`, 'SUBSCRIPTION_NOT_FOUND', 404);
+      }
+      if (parsed.unignoreAll) {
+        const res = this.db
+          .prepare(
+            `UPDATE upstream_catalog_entries
+             SET metadata_json = json_remove(
+               CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END,
+               '$.ignoredAt',
+               '$.ignoredReason'
+             )
+             WHERE subscription_id=? AND is_active=1 AND metadata_json LIKE '%ignoredAt%'`
+          )
+          .run(sub.id);
+        restoredCount = Number(res.changes ?? 0);
+      } else {
+        const stmt = this.db.prepare(
+          `UPDATE upstream_catalog_entries
+           SET metadata_json = json_remove(
+             CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END,
+             '$.ignoredAt',
+             '$.ignoredReason'
+           )
+           WHERE id=? AND subscription_id=? AND is_active=1`
+        );
+        for (const entryId of uniqueIds) {
+          const res = stmt.run(entryId, sub.id);
+          restoredCount += Number(res.changes ?? 0);
+        }
+      }
+    });
+
+    if (restoredCount > 0) {
+      invalidateUpstreamRadarCache();
+    }
+    return { restoredCount };
   }
 
   /**
@@ -1302,7 +1756,10 @@ export class UpstreamRadarService {
              last_seen_at = excluded.last_seen_at,
              last_seen_revision = excluded.last_seen_revision,
              content_hash = excluded.content_hash,
-             metadata_json = excluded.metadata_json`
+             metadata_json = json_patch(
+               CASE WHEN json_valid(upstream_catalog_entries.metadata_json) THEN upstream_catalog_entries.metadata_json ELSE '{}' END,
+               excluded.metadata_json
+             )`
         );
 
         for (const entry of parsed.entries) {
@@ -1469,6 +1926,8 @@ export class UpstreamRadarService {
       subscriptionId: sub.id,
       creatorId: sub.creator_id,
       creatorName: sub.creator_name,
+      localWorkCount: result.localWorkCount,
+      trackingGroup: result.localWorkCount > 0 ? 'owned' : 'roster_only',
       sourceCollectionId: sub.source_collection_id,
       wpPostId: sub.wp_post_id,
       collectionTitle: sub.collection_title,
@@ -1499,6 +1958,7 @@ export class UpstreamRadarService {
     number,
     {
       collectionUrl: string | null;
+      localWorkCount: number;
       counts: CreatorReconciliationResult['counts'];
       buckets?: CreatorReconciliationResult['buckets'];
     }
@@ -1507,6 +1967,7 @@ export class UpstreamRadarService {
       number,
       {
         collectionUrl: string | null;
+        localWorkCount: number;
         counts: CreatorReconciliationResult['counts'];
         buckets?: CreatorReconciliationResult['buckets'];
       }
@@ -1562,7 +2023,7 @@ export class UpstreamRadarService {
     const entriesBySubId = new Map<number, SnapshotEntryRow[]>();
     const entrySelectCols = options.includeBuckets
       ? '*'
-      : 'id, subscription_id, source, entry_key, source_order, source_order_label, clean_title, order_collision';
+      : 'id, subscription_id, source, entry_key, source_order, source_order_label, clean_title, order_collision, metadata_json';
     for (const chunk of chunkArray(subscriptionIds, SQLITE_IN_CHUNK_SIZE)) {
       const ph = chunk.map(() => '?').join(',');
       const rows = this.db
@@ -1609,6 +2070,7 @@ export class UpstreamRadarService {
 
     // 4. Batch load active matched local copies for all subscribed creators
     const localsByWorkId = new Map<number, LocalRow[]>();
+    const localWorkIdsByCreatorId = new Map<number, Set<number>>();
     const allLocals: LocalRow[] = [];
     const folderIdSet = new Set<number>();
     const localSelectCols = options.includeBuckets
@@ -1629,6 +2091,12 @@ export class UpstreamRadarService {
         .all(...chunk) as LocalRow[];
       for (const l of rows) {
         allLocals.push(l);
+        let creatorWorkSet = localWorkIdsByCreatorId.get(l.creator_id);
+        if (!creatorWorkSet) {
+          creatorWorkSet = new Set<number>();
+          localWorkIdsByCreatorId.set(l.creator_id, creatorWorkSet);
+        }
+        creatorWorkSet.add(l.work_id);
         if (l.gallery_folder_id !== null) folderIdSet.add(l.gallery_folder_id);
         let arr = localsByWorkId.get(l.work_id);
         if (!arr) {
@@ -1811,6 +2279,7 @@ export class UpstreamRadarService {
       otherSources: SourceWorkRow[];
       chosenLocal: LocalRow | undefined;
       resolvablePostId: number | null;
+      isBlocked: boolean;
       legacySiblingCount: number;
       hasActiveSiblingDownload: boolean;
       otherSourceNames: string[];
@@ -1838,21 +2307,24 @@ export class UpstreamRadarService {
           sourceNames: string[];
           matchedSourceOnly: IndexedAuthoritativeWork[];
         }
+      | { kind: 'ignored'; entry: SnapshotEntryRow; ignoredAt: string; ignoredReason: string | null }
       | { kind: 'net_missing'; entry: SnapshotEntryRow };
 
     interface SubIntermediateState {
       sub: SubscriptionRow;
       collectionUrl: string | null;
+      localWorkCount: number;
       totalActiveEntries: number;
       confirmedSatisfiedCount: number;
       likelyOwnedOtherSourceOnlyCount: number;
       likelyOwnedAmbiguousCount: number;
       netMissingCount: number;
+      ignoredCount: number;
       pendingExactDecisions: PendingExactDecision[];
       detailDecisions?: PendingDetailDecision[];
     }
 
-    const strippedKeyOf = (value: string) => value.replace(/[\s\p{P}]/gu, '');
+    const strippedKeyOf = (value: string) => value.replace(/[\s\p{P}]/gu, '').toLocaleLowerCase('en-US');
     const addWorkToMap = (map: Map<string, IndexedAuthoritativeWork[]>, key: string, item: IndexedAuthoritativeWork) => {
       if (!key) return;
       let arr = map.get(key);
@@ -1882,17 +2354,20 @@ export class UpstreamRadarService {
       const adapter = getUpstreamAdapter(sub.source);
       const cfg = configBySource.get(sub.source);
       const collectionUrl = adapter && cfg ? adapter.buildCollectionUrl(cfg.activeDomain, sub.source_collection_id) : null;
+      const localWorkCount = localWorkIdsByCreatorId.get(sub.creator_id)?.size ?? 0;
 
       const entries = entriesBySubId.get(sub.id) ?? [];
       if (entries.length === 0) {
         intermediates.push({
           sub,
           collectionUrl,
+          localWorkCount,
           totalActiveEntries: 0,
           confirmedSatisfiedCount: 0,
           likelyOwnedOtherSourceOnlyCount: 0,
           likelyOwnedAmbiguousCount: 0,
           netMissingCount: 0,
+          ignoredCount: 0,
           pendingExactDecisions: [],
           ...(options.includeBuckets ? { detailDecisions: [] } : {})
         });
@@ -1924,6 +2399,7 @@ export class UpstreamRadarService {
 
       const worksByExactKey = new Map<string, IndexedAuthoritativeWork[]>();
       const worksByStrippedKey = new Map<string, IndexedAuthoritativeWork[]>();
+      const worksByCandidateKey = new Map<string, IndexedAuthoritativeWork[]>();
 
       for (const w of works) {
         const locals = localsByWorkId.get(w.id) ?? [];
@@ -1937,7 +2413,18 @@ export class UpstreamRadarService {
           const stripped = strippedKeyOf(p.exactKey);
           if (p.exactKey) exactKeys.add(p.exactKey);
           if (stripped) strippedKeys.add(stripped);
-          if (options.includeBuckets && p.candidateKey) candidateKeys.add(p.candidateKey);
+          if (p.candidateKey && p.candidateKey.length >= 2) {
+            candidateKeys.add(p.candidateKey);
+          }
+          // Recall local works shaped like "<prefix> NO.001 <title>" or "<unlisted-alias>-VOL.02 <title>"
+          // Strictly feeds manual-review candidates only (never authorizes 1-click auto-confirm).
+          const embeddedTail = extractEmbeddedOrderTail(raw);
+          if (embeddedTail) {
+            const ep = parseTitle(embeddedTail);
+            if (ep.candidateKey && ep.candidateKey.length >= 2) candidateKeys.add(ep.candidateKey);
+            const es = strippedKeyOf(ep.exactKey);
+            if (es.length >= 2) candidateKeys.add(es);
+          }
         };
         indexTitle(w.display_title);
         for (const l of locals) {
@@ -1949,6 +2436,7 @@ export class UpstreamRadarService {
         const chosenLocal =
           locals.find((l) => l.id === w.primary_local_work_id) ?? (locals.length === 1 ? locals[0] : undefined);
         const resolvablePostId = resolvePostIdForLocal(chosenLocal);
+        const isBlocked = blockedWorkIds.has(w.id) || locals.some((l) => l.identity_policy === 'local_only');
         const workIsLegacyCovered = legacyCoveredWorkIds.has(w.id);
         const legacySiblingCount = workIsLegacyCovered
           ? otherSources.filter((s) => !fulfilledSourceWorkIds.has(s.id)).length
@@ -1966,12 +2454,14 @@ export class UpstreamRadarService {
           otherSources,
           chosenLocal,
           resolvablePostId,
+          isBlocked,
           legacySiblingCount,
           hasActiveSiblingDownload,
           otherSourceNames: [...new Set(otherSources.map((s) => s.source))]
         };
         for (const k of exactKeys) addWorkToMap(worksByExactKey, k, indexed);
         for (const k of strippedKeys) addWorkToMap(worksByStrippedKey, k, indexed);
+        for (const k of candidateKeys) addWorkToMap(worksByCandidateKey, k, indexed);
       }
 
       const entryExactKeyCounts = new Map<string, number>();
@@ -1987,6 +2477,7 @@ export class UpstreamRadarService {
       let likelyOwnedOtherSourceOnlyCount = 0;
       let likelyOwnedAmbiguousCount = 0;
       let netMissingCount = 0;
+      let ignoredCount = 0;
       const pendingExactDecisions: PendingExactDecision[] = [];
       const detailDecisions: PendingDetailDecision[] | undefined = options.includeBuckets ? [] : undefined;
 
@@ -2013,29 +2504,47 @@ export class UpstreamRadarService {
         const exactSourceOnlyWorks = exactMatches.filter((w) => w.locals.length === 0 && w.otherSources.length > 0);
 
         const entryStrippedKey = strippedKeyOf(parsedTitle.exactKey);
-        const variantLocalWorks =
-          exactLocalWorks.length === 0 && entryStrippedKey
-            ? (worksByStrippedKey.get(entryStrippedKey) ?? []).filter((w) => w.locals.length > 0)
-            : [];
+        const looseCandidatesSet = new Set<IndexedAuthoritativeWork>();
+        let matchedByLooseCandidateKey = false;
+        if (exactLocalWorks.length === 0) {
+          if (entryStrippedKey) {
+            for (const w of worksByStrippedKey.get(entryStrippedKey) ?? []) looseCandidatesSet.add(w);
+          }
+          if (parsedTitle.candidateKey && parsedTitle.candidateKey.length >= 2) {
+            for (const w of worksByCandidateKey.get(parsedTitle.candidateKey) ?? []) {
+              if (!looseCandidatesSet.has(w)) matchedByLooseCandidateKey = true;
+              looseCandidatesSet.add(w);
+            }
+          }
+          const entryEmbeddedTail = extractEmbeddedOrderTail(entry.clean_title);
+          if (entryEmbeddedTail) {
+            const ep = parseTitle(entryEmbeddedTail);
+            if (ep.candidateKey && ep.candidateKey.length >= 2) {
+              for (const w of worksByCandidateKey.get(ep.candidateKey) ?? []) {
+                if (!looseCandidatesSet.has(w)) matchedByLooseCandidateKey = true;
+                looseCandidatesSet.add(w);
+              }
+            }
+          }
+        }
+        const looseCandidates = [...looseCandidatesSet];
+        const variantLocalWorks = exactLocalWorks.length === 0 ? looseCandidates.filter((w) => w.locals.length > 0) : [];
         const variantSourceOnlyWorks =
-          exactSourceOnlyWorks.length === 0 && exactLocalWorks.length === 0 && entryStrippedKey
-            ? (worksByStrippedKey.get(entryStrippedKey) ?? []).filter(
-                (w) => w.locals.length === 0 && w.otherSources.length > 0
-              )
+          exactSourceOnlyWorks.length === 0 && exactLocalWorks.length === 0
+            ? looseCandidates.filter((w) => w.locals.length === 0 && w.otherSources.length > 0)
             : [];
 
         const upstreamTitleUnique = !parsedTitle.exactKey || (entryExactKeyCounts.get(parsedTitle.exactKey) ?? 0) === 1;
 
         if (exactLocalWorks.length === 1 && upstreamTitleUnique) {
           const w = exactLocalWorks[0]!;
-          const isBlocked = blockedWorkIds.has(w.workId) || w.locals.some((l) => l.identity_policy === 'local_only');
           const needsMedia =
             w.resolvablePostId !== null &&
-            (options.includeBuckets || (!isBlocked && w.chosenLocal !== undefined && !w.hasActiveSiblingDownload));
+            (options.includeBuckets || (!w.isBlocked && w.chosenLocal !== undefined && !w.hasActiveSiblingDownload));
           if (needsMedia && w.resolvablePostId !== null) {
             postIdsNeedingMediaCheck.add(w.resolvablePostId);
           }
-          const pending: PendingExactDecision = { kind: 'exact_local', entry, work: w, isBlocked };
+          const pending: PendingExactDecision = { kind: 'exact_local', entry, work: w, isBlocked: w.isBlocked };
           pendingExactDecisions.push(pending);
           detailDecisions?.push(pending);
           continue;
@@ -2056,7 +2565,9 @@ export class UpstreamRadarService {
                 ? '上游目录内存在重复标题，需人工逐条核对归属'
                 : exactLocalWorks.length > 1
                   ? `命中 ${exactLocalWorks.length} 个同名本地候选作品，禁止自动猜测`
-                  : '命中本地标题变体候选（非精确同名），需人工核对',
+                  : matchedByLooseCandidateKey
+                    ? '命中本地去前缀/去编号变体候选（非严格同名），请人工核对后按需点选归属'
+                    : '命中本地标题变体候选（大小写/符号差异），需人工核对',
               matchedWorks: limited
             });
           }
@@ -2081,6 +2592,18 @@ export class UpstreamRadarService {
           continue;
         }
 
+        const ignoredMeta = parseIgnoredEntryMetadata(entry.metadata_json);
+        if (ignoredMeta.ignoredAt) {
+          ignoredCount += 1;
+          detailDecisions?.push({
+            kind: 'ignored',
+            entry,
+            ignoredAt: ignoredMeta.ignoredAt,
+            ignoredReason: ignoredMeta.ignoredReason
+          });
+          continue;
+        }
+
         netMissingCount += 1;
         detailDecisions?.push({ kind: 'net_missing', entry });
       }
@@ -2088,11 +2611,13 @@ export class UpstreamRadarService {
       intermediates.push({
         sub,
         collectionUrl,
+        localWorkCount,
         totalActiveEntries: entries.length,
         confirmedSatisfiedCount,
         likelyOwnedOtherSourceOnlyCount,
         likelyOwnedAmbiguousCount,
         netMissingCount,
+        ignoredCount,
         pendingExactDecisions,
         detailDecisions
       });
@@ -2125,35 +2650,50 @@ export class UpstreamRadarService {
       for (const r of rows) liveMediaPostIds.add(r.id);
     }
 
-    const toCandidateView = (w: IndexedAuthoritativeWork): ReconciledLocalCandidate => ({
-      workId: w.workId,
-      workTitle: w.displayTitle,
-      localWorkId: w.chosenLocal?.id ?? null,
-      folderName: w.chosenLocal?.folder_name ?? null,
-      postId: w.chosenLocal?.post_id ?? null,
-      resolvablePostId: w.resolvablePostId,
-      hasLiveMedia: w.resolvablePostId !== null && liveMediaPostIds.has(w.resolvablePostId),
-      legacyCostuanCoMigrationCount: w.legacySiblingCount,
-      hasActiveSiblingDownload: w.hasActiveSiblingDownload,
-      otherSourceNames: w.otherSourceNames
-    });
+    const toCandidateView = (w: IndexedAuthoritativeWork): ReconciledLocalCandidate => {
+      const hasLiveMedia = w.resolvablePostId !== null && liveMediaPostIds.has(w.resolvablePostId);
+      const canAssignDirectly =
+        !w.isBlocked &&
+        w.chosenLocal !== undefined &&
+        w.resolvablePostId !== null &&
+        hasLiveMedia &&
+        !w.hasActiveSiblingDownload;
+      return {
+        workId: w.workId,
+        workTitle: w.displayTitle,
+        localWorkId: w.chosenLocal?.id ?? null,
+        folderName: w.chosenLocal?.folder_name ?? null,
+        postId: w.chosenLocal?.post_id ?? null,
+        resolvablePostId: w.resolvablePostId,
+        hasLiveMedia,
+        canAssignDirectly,
+        legacyCostuanCoMigrationCount: w.legacySiblingCount,
+        hasActiveSiblingDownload: w.hasActiveSiblingDownload,
+        otherSourceNames: w.otherSourceNames
+      };
+    };
 
-    const toBaseEntry = (entry: SnapshotEntryRow, collectionUrl: string | null) => ({
-      entryId: entry.id,
-      entryKey: entry.entry_key,
-      sourceOrder: entry.source_order,
-      sourceOrderLabel: entry.source_order_label,
-      rawTitle: entry.raw_title,
-      cleanTitle: entry.clean_title,
-      mediaSummary: entry.media_summary,
-      declaredImages: entry.declared_images,
-      declaredVideos: entry.declared_videos,
-      declaredBytes: entry.declared_bytes,
-      orderCollision: entry.order_collision === 1,
-      firstSeenAt: entry.first_seen_at,
-      lastSeenAt: entry.last_seen_at,
-      collectionUrl
-    });
+    const toBaseEntry = (entry: SnapshotEntryRow, collectionUrl: string | null) => {
+      const ignoredMeta = parseIgnoredEntryMetadata(entry.metadata_json);
+      return {
+        entryId: entry.id,
+        entryKey: entry.entry_key,
+        sourceOrder: entry.source_order,
+        sourceOrderLabel: entry.source_order_label,
+        rawTitle: entry.raw_title,
+        cleanTitle: entry.clean_title,
+        mediaSummary: entry.media_summary,
+        declaredImages: entry.declared_images,
+        declaredVideos: entry.declared_videos,
+        declaredBytes: entry.declared_bytes,
+        orderCollision: entry.order_collision === 1,
+        firstSeenAt: entry.first_seen_at,
+        lastSeenAt: entry.last_seen_at,
+        ignoredAt: ignoredMeta.ignoredAt,
+        ignoredReason: ignoredMeta.ignoredReason,
+        collectionUrl
+      };
+    };
 
     // Pass 2: Finalize counts (and detailed buckets when includeBuckets=true)
     for (const state of intermediates) {
@@ -2186,6 +2726,7 @@ export class UpstreamRadarService {
         const netMissing: ReconciledUpstreamEntry[] = [];
         const likelyOwnedUnaccepted: ReconciledUpstreamEntry[] = [];
         const confirmedSatisfied: ReconciledUpstreamEntry[] = [];
+        const ignored: ReconciledUpstreamEntry[] = [];
 
         for (const decision of state.detailDecisions) {
           const base = toBaseEntry(decision.entry, state.collectionUrl);
@@ -2266,6 +2807,20 @@ export class UpstreamRadarService {
                 candidates: decision.matchedSourceOnly.map(toCandidateView)
               });
               break;
+            case 'ignored':
+              ignored.push({
+                ...base,
+                ignoredAt: decision.ignoredAt,
+                ignoredReason: decision.ignoredReason,
+                bucket: 'ignored',
+                subKind: null,
+                canOneClickConfirm: false,
+                reason: decision.ignoredReason ?? '已忽略此条目，不计入净缺失红点',
+                recommendedLocalWorkId: null,
+                legacyCostuanCoMigrationCount: 0,
+                candidates: []
+              });
+              break;
             case 'net_missing':
               netMissing.push({
                 ...base,
@@ -2280,11 +2835,12 @@ export class UpstreamRadarService {
               break;
           }
         }
-        buckets = { netMissing, likelyOwnedUnaccepted, confirmedSatisfied };
+        buckets = { netMissing, likelyOwnedUnaccepted, confirmedSatisfied, ignored };
       }
 
       results.set(state.sub.id, {
         collectionUrl: state.collectionUrl,
+        localWorkCount: state.localWorkCount,
         counts: {
           totalActiveEntries: state.totalActiveEntries,
           confirmedSatisfied: state.confirmedSatisfiedCount,
@@ -2293,6 +2849,7 @@ export class UpstreamRadarService {
           likelyOwnedOtherSourceOnly: state.likelyOwnedOtherSourceOnlyCount,
           likelyOwnedAmbiguous,
           netMissing: state.netMissingCount,
+          ignored: state.ignoredCount,
           totalLegacyCostuanCoMigrations
         },
         ...(buckets ? { buckets } : {})
@@ -2380,6 +2937,8 @@ export class UpstreamRadarService {
         creatorId: sub.creator_id,
         creatorName: sub.creator_name,
         preference: sub.preference,
+        localWorkCount: reconciled.localWorkCount,
+        trackingGroup: reconciled.localWorkCount > 0 ? 'owned' : 'roster_only',
         sourceCollectionId: sub.source_collection_id,
         wpPostId: sub.wp_post_id,
         collectionTitle: sub.collection_title,
@@ -2394,8 +2953,16 @@ export class UpstreamRadarService {
       };
     });
 
-    // Sort: netMissing descending, then circuit open, then liked preference, then creator name
+    // Sort: owned creators first, then newest upstream modification time descending, then netMissing, circuit open, liked, name
     items.sort((a, b) => {
+      const groupA = a.trackingGroup === 'owned' ? 0 : 1;
+      const groupB = b.trackingGroup === 'owned' ? 0 : 1;
+      if (groupA !== groupB) return groupA - groupB;
+      if (a.lastModifiedGmt && b.lastModifiedGmt && a.lastModifiedGmt !== b.lastModifiedGmt) {
+        return compareGmtTimestamps(b.lastModifiedGmt, a.lastModifiedGmt);
+      }
+      if (a.lastModifiedGmt && !b.lastModifiedGmt) return -1;
+      if (!a.lastModifiedGmt && b.lastModifiedGmt) return 1;
       if (b.counts.netMissing !== a.counts.netMissing) return b.counts.netMissing - a.counts.netMissing;
       if (Number(b.circuitBreakerTripped) !== Number(a.circuitBreakerTripped)) {
         return Number(b.circuitBreakerTripped) - Number(a.circuitBreakerTripped);
@@ -2445,10 +3012,18 @@ export class UpstreamRadarService {
 
     const sources = this.listSources();
     const overview = this.getOverview(undefined, ttlMs);
+    let ownedSubscribedCreators = 0;
+    let rosterOnlySubscribedCreators = 0;
     let totalNetMissing = 0;
     let creatorsWithNetMissing = 0;
+    let ownedNetMissing = 0;
+    let ownedCreatorsWithNetMissing = 0;
+    let rosterOnlyNetMissing = 0;
+    let rosterOnlyCreatorsWithNetMissing = 0;
     let totalLikelyOwned = 0;
     let totalLikelyOwnedConfirmable = 0;
+    let ownedLikelyOwnedConfirmable = 0;
+    let totalIgnored = 0;
     let circuitOpenCount = 0;
     let lastSyncedAt: string | null = null;
 
@@ -2460,18 +3035,38 @@ export class UpstreamRadarService {
     for (const item of overview) {
       totalNetMissing += item.counts.netMissing;
       if (item.counts.netMissing > 0) creatorsWithNetMissing += 1;
+      if (item.trackingGroup === 'owned') {
+        ownedSubscribedCreators += 1;
+        ownedNetMissing += item.counts.netMissing;
+        if (item.counts.netMissing > 0) ownedCreatorsWithNetMissing += 1;
+        ownedLikelyOwnedConfirmable += item.counts.likelyOwnedConfirmable;
+      } else {
+        rosterOnlySubscribedCreators += 1;
+        rosterOnlyNetMissing += item.counts.netMissing;
+        if (item.counts.netMissing > 0) rosterOnlyCreatorsWithNetMissing += 1;
+      }
       totalLikelyOwned += item.counts.likelyOwnedUnaccepted;
       totalLikelyOwnedConfirmable += item.counts.likelyOwnedConfirmable;
+      totalIgnored += item.counts.ignored;
       if (item.circuitBreakerTripped) circuitOpenCount += 1;
     }
 
     const value: UpstreamRadarSummary = {
       enabledSources: sources.filter((s) => s.enabled).length,
       subscribedCreators: overview.length,
+      ownedSubscribedCreators,
+      rosterOnlySubscribedCreators,
       totalNetMissing,
       creatorsWithNetMissing,
+      ownedNetMissing,
+      ownedCreatorsWithNetMissing,
+      rosterOnlyNetMissing,
+      rosterOnlyCreatorsWithNetMissing,
+      actionableBadgeCount: ownedNetMissing,
       totalLikelyOwned,
       totalLikelyOwnedConfirmable,
+      ownedLikelyOwnedConfirmable,
+      totalIgnored,
       circuitOpenCount,
       lastSyncedAt
     };

@@ -111,6 +111,21 @@ describe('upstream-radar HTTP routes: validation, error mapping & summary/config
         method: 'POST',
         path: '/api/admin/upstream-radar/creators/1/confirm-legacy-coverage',
         body: { source: 'ecytt', requestKey: 'k', items: [] }
+      },
+      {
+        method: 'POST',
+        path: '/api/admin/upstream-radar/subscriptions/batch-delete',
+        body: { subscriptionIds: [1] }
+      },
+      {
+        method: 'POST',
+        path: '/api/admin/upstream-radar/creators/1/ignore-entries',
+        body: { source: 'ecytt', ignoreAllCurrentNetMissing: true }
+      },
+      {
+        method: 'POST',
+        path: '/api/admin/upstream-radar/creators/1/unignore-entries',
+        body: { source: 'ecytt', unignoreAll: true }
       }
     ];
 

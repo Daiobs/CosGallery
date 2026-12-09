@@ -15,7 +15,7 @@
           v-if="radarNetMissing > 0"
           class="inline-flex min-w-[1.15rem] items-center justify-center rounded-full bg-red-500 px-1.5 py-0.5 text-[0.7rem] font-bold leading-none text-white"
           data-test="radar-net-missing-badge"
-          :title="`当前有 ${radarNetMissing} 套净缺失待补`"
+          :title="`当前已收录追更博主有 ${radarNetMissing} 套净缺失待补（不含未开坑名单与已忽略项）`"
         >{{ radarNetMissing > 99 ? '99+' : radarNetMissing }}</span>
       </RouterLink>
     </nav>
@@ -44,14 +44,18 @@ const radarNetMissing = ref(0);
 async function refreshRadarBadge() {
   try {
     const summary = await fetchUpstreamRadarSummary();
-    radarNetMissing.value = summary.totalNetMissing;
+    radarNetMissing.value = summary.actionableBadgeCount ?? summary.ownedNetMissing ?? summary.totalNetMissing;
   } catch {
     // Non-blocking badge fetch; never interrupts local or Costuan admission flows.
   }
 }
 
 const handleRadarUpdated = (event: Event) => {
-  const detail = (event as CustomEvent<{ totalNetMissing?: unknown }>).detail;
+  const detail = (event as CustomEvent<{ actionableBadgeCount?: unknown; totalNetMissing?: unknown }>).detail;
+  if (detail && typeof detail.actionableBadgeCount === 'number' && Number.isFinite(detail.actionableBadgeCount)) {
+    radarNetMissing.value = detail.actionableBadgeCount;
+    return;
+  }
   if (detail && typeof detail.totalNetMissing === 'number' && Number.isFinite(detail.totalNetMissing)) {
     radarNetMissing.value = detail.totalNetMissing;
     return;

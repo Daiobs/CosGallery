@@ -871,4 +871,220 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
       db.close();
     }
   });
+
+  it('MVP-1A+ polish: owned vs roster-only separation, reverse-lookup fuzzy suggestions, loose title recall, ignore/baseline sync survival & batch delete', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-radar-polish-'));
+    tempRoots.push(tempDir);
+    const db = new DatabaseSync(':memory:');
+    db.exec(schemaSql);
+    const now = '2026-12-09T10:00:00.000Z';
+
+    const workDir1 = path.join(tempDir, 'gallery', 'SynthOwned', 'Prefix NO.001 樱花和服');
+    const workDir2 = path.join(tempDir, 'gallery', 'SynthOwned', 'Summer Beach');
+    await fs.mkdir(workDir1, { recursive: true });
+    await fs.mkdir(workDir2, { recursive: true });
+
+    try {
+      // Seed 3 canonical creators:
+      // #1 SynthOwned (owned, 2 local works -> bound later)
+      // #2 SynthRoster (roster-only, 0 local works -> must NOT be auto-selected in cold start!)
+      // #3 SynthFuzzy (owned, 1 local work -> unbound, matched via reverse-lookup fuzzy suggestion against "SynthFuzzyStar")
+      db.prepare(
+        `INSERT INTO archive_catalog_creators(id, canonical_name, normalized_name, seed_source, seed_source_creator_id, preference, is_active) VALUES
+           (1, 'SynthOwned', 'synthowned', 'local', 'c1', 'liked', 1),
+           (2, 'SynthRoster', 'synthroster', 'local', 'c2', 'kept', 1),
+           (3, 'SynthFuzzy', 'synthfuzzy', 'local', 'c3', 'liked', 1)`
+      ).run();
+
+      const galleryRoot = path.join(tempDir, 'gallery');
+      const workDir3 = path.join(galleryRoot, 'SynthFuzzy', 'Forest Walk');
+      await fs.mkdir(workDir3, { recursive: true });
+      await fs.writeFile(path.join(workDir1, 'a.jpg'), 'img1');
+      await fs.writeFile(path.join(workDir2, 'b.jpg'), 'img2');
+      await fs.writeFile(path.join(workDir3, 'c.jpg'), 'img3');
+
+      db.prepare(
+        `INSERT INTO folders(id, slug, name, folder_path, role) VALUES
+           (10, 'synthowned', 'SynthOwned', 'SynthOwned', 'normal'),
+           (30, 'synthfuzzy', 'SynthFuzzy', 'SynthFuzzy', 'normal')`
+      ).run();
+      db.prepare(
+        `INSERT INTO posts(id, folder_id, source_path, sort_timestamp) VALUES
+           (101, 10, 'SynthOwned/Prefix NO.001 樱花和服', 1),
+           (102, 10, 'SynthOwned/Summer Beach', 2),
+           (301, 30, 'SynthFuzzy/Forest Walk', 3)`
+      ).run();
+      db.prepare(
+        `INSERT INTO images(id, folder_id, filename, extension, relative_path, absolute_path, file_size, width, height, mime_type, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp, thumbnail_path, preview_path) VALUES
+           (1001, 10, 'a.jpg', '.jpg', 'SynthOwned/Prefix NO.001 樱花和服/a.jpg', ?, 4, 10, 10, 'image/jpeg', 'pfp1', 1, ?, 1, 't1', 'p1'),
+           (1002, 10, 'b.jpg', '.jpg', 'SynthOwned/Summer Beach/b.jpg', ?, 4, 10, 10, 'image/jpeg', 'pfp2', 2, ?, 2, 't2', 'p2'),
+           (3001, 30, 'c.jpg', '.jpg', 'SynthFuzzy/Forest Walk/c.jpg', ?, 4, 10, 10, 'image/jpeg', 'pfp3', 3, ?, 3, 't3', 'p3')`
+      ).run(path.join(workDir1, 'a.jpg'), now, path.join(workDir2, 'b.jpg'), now, path.join(workDir3, 'c.jpg'), now);
+      db.prepare(
+        `INSERT INTO post_items(post_id, image_id, position) VALUES
+           (101, 1001, 1), (102, 1002, 1), (301, 3001, 1)`
+      ).run();
+
+      db.prepare(
+        `INSERT INTO archive_catalog_local_creator_folders(id, volume_id, creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, scanned_at, is_active) VALUES
+           (10, 1, 1, 10, ?, 'SynthOwned', ?, 'SynthOwned', 'matched', ?, 1),
+           (30, 1, 3, 30, ?, 'SynthFuzzy', ?, 'SynthFuzzy', 'matched', ?, 1)`
+      ).run(galleryRoot, path.join(galleryRoot, 'SynthOwned'), now, galleryRoot, path.join(galleryRoot, 'SynthFuzzy'), now);
+
+      db.prepare(
+        `INSERT INTO archive_catalog_works(id, creator_id, display_title) VALUES
+           (11, 1, 'Prefix NO.001 樱花和服'),
+           (12, 1, 'Summer Beach'),
+           (31, 3, 'Forest Walk')`
+      ).run();
+
+      db.prepare(
+        `INSERT INTO archive_catalog_local_works(id, local_creator_folder_id, work_id, post_id, relative_path, absolute_path, folder_name, image_count, video_count, match_status, scanned_at, is_active) VALUES
+           (201, 10, 11, 101, 'Prefix NO.001 樱花和服', ?, 'Prefix NO.001 樱花和服', 1, 0, 'matched', ?, 1),
+           (202, 10, 12, 102, 'Summer Beach', ?, 'Summer Beach', 1, 0, 'matched', ?, 1),
+           (301, 30, 31, 301, 'Forest Walk', ?, 'Forest Walk', 1, 0, 'matched', ?, 1)`
+      ).run(workDir1, now, workDir2, now, workDir3, now);
+
+      let syncPhase = 1;
+      const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/categories')) {
+          return new Response(JSON.stringify([{ id: 2, slug: 'cosplay-gallery' }]), { status: 200 });
+        }
+        if (url.includes('include=')) {
+          const ownedHtml =
+            syncPhase === 1
+              ? '<p>NO.001 樱花和服 [20P]</p><p>NO.002 summer beach [20P]</p><p>NO.003 真正缺失老套 [30P]</p>'
+              : '<p>NO.001 樱花和服 [20P]</p><p>NO.002 summer beach [20P]</p><p>NO.003 真正缺失老套 [30P]</p><p>NO.004 今日全新发布 [40P 1V]</p>';
+          return new Response(
+            JSON.stringify([
+              {
+                id: 8101,
+                modified_gmt: syncPhase === 1 ? '2026-12-09T09:00:00' : '2026-12-09T11:00:00',
+                categories: [2],
+                title: { rendered: 'SynthOwned Cosplay写真合集' },
+                content: { rendered: ownedHtml }
+              },
+              {
+                id: 8102,
+                modified_gmt: '2026-12-09T08:00:00',
+                categories: [2],
+                title: { rendered: 'SynthRoster Cosplay写真合集' },
+                content: { rendered: '<p>NO.001 名单套一 [20P]</p><p>NO.002 名单套二 [20P]</p>' }
+              }
+            ]),
+            { status: 200, headers: { 'x-wp-totalpages': '1' } }
+          );
+        }
+        if (url.includes('_fields=id,modified_gmt,categories,title')) {
+          return new Response(
+            JSON.stringify([
+              { id: 8101, modified_gmt: '2026-12-09T09:00:00', categories: [2], title: { rendered: 'SynthOwned Cosplay写真合集 3套' } },
+              { id: 8102, modified_gmt: '2026-12-09T08:00:00', categories: [2], title: { rendered: 'SynthRoster Cosplay写真合集 2套' } },
+              { id: 8103, modified_gmt: '2026-12-09T07:00:00', categories: [2], title: { rendered: 'SynthFuzzyStar Cosplay写真合集 5套' } }
+            ]),
+            { status: 200, headers: { 'x-wp-totalpages': '1' } }
+          );
+        }
+        return new Response(JSON.stringify([]), { status: 200, headers: { 'x-wp-totalpages': '1' } });
+      });
+
+      const service = new UpstreamRadarService(db, {
+        dnsLookupImpl: publicDns,
+        fetchImpl: mockFetch as unknown as typeof fetch
+      });
+      service.updateSourceConfig('ecytt', { mirrorDomains: ['upstream-wp.example'], enabled: false });
+
+      // 1. Cold-start preview: owned exact_unique is auto-checked, roster-only (0 works) is NOT auto-checked,
+      //    and unboundOwnedCreators returns SynthFuzzy with fuzzy substring suggestion for SynthFuzzyStar!
+      const preview = await service.previewColdStartBindings('ecytt');
+      expect(preview.exactUniqueOwnedCount).toBe(1);
+      expect(preview.exactUniqueRosterOnlyCount).toBe(1);
+      expect(preview.totalOwnedCreators).toBe(2);
+      expect(preview.unboundOwnedCreatorsCount).toBe(2);
+      expect(preview.unboundOwnedWithSuggestionsCount).toBe(2);
+
+      const ownedPost = preview.items.find((i) => i.wpPostId === 8101)!;
+      const rosterPost = preview.items.find((i) => i.wpPostId === 8102)!;
+      expect(ownedPost.defaultSelected).toBe(true);
+      expect(ownedPost.isRosterOnly).toBe(false);
+      expect(rosterPost.defaultSelected).toBe(false);
+      expect(rosterPost.isRosterOnly).toBe(true);
+
+      const fuzzyCreator = preview.unboundOwnedCreators.find((c) => c.creatorId === 3)!;
+      expect(fuzzyCreator.suggestions[0]).toMatchObject({
+        wpPostId: 8103,
+        matchKind: 'substring'
+      });
+
+      // 2. Bind both SynthOwned (owned) and SynthRoster (0-work roster) and sync
+      const committed = service.commitBatchBindings('ecytt', {
+        bindings: [
+          { wpPostId: 8101, creatorId: 1, collectionTitle: 'SynthOwned Cosplay写真合集 3套' },
+          { wpPostId: 8102, creatorId: 2, collectionTitle: 'SynthRoster Cosplay写真合集 2套' }
+        ]
+      });
+      await service.syncSource('ecytt');
+
+      // 3. Loose title recall moves embedded-NO ("Prefix NO.001 樱花和服") & case-variant ("Summer Beach" vs "summer beach")
+      //    out of netMissing into likelyOwnedUnaccepted (manual review, canOneClickConfirm=false, canAssignDirectly=true)!
+      const rec = service.getCreatorReconciliation(1, 'ecytt');
+      expect(rec.localWorkCount).toBe(2);
+      expect(rec.trackingGroup).toBe('owned');
+      expect(rec.counts.netMissing).toBe(1); // ONLY NO.003!
+      expect(rec.counts.likelyOwnedAmbiguous).toBe(2); // NO.001 + NO.002!
+      expect(rec.counts.likelyOwnedConfirmable).toBe(0); // Never auto-confirm loose matches!
+      for (const item of rec.buckets.likelyOwnedUnaccepted) {
+        expect(item.canOneClickConfirm).toBe(false);
+        expect(item.candidates[0]?.canAssignDirectly).toBe(true);
+      }
+
+      // 4. Summary separates owned vs roster-only & actionableBadgeCount excludes roster-only missing (2)
+      const sumBeforeIgnore = service.getSummary(0);
+      expect(sumBeforeIgnore.ownedSubscribedCreators).toBe(1);
+      expect(sumBeforeIgnore.rosterOnlySubscribedCreators).toBe(1);
+      expect(sumBeforeIgnore.ownedNetMissing).toBe(1);
+      expect(sumBeforeIgnore.rosterOnlyNetMissing).toBe(2);
+      expect(sumBeforeIgnore.actionableBadgeCount).toBe(1);
+
+      // 5. Manual single-item assignment on loose candidate NO.001 -> confirmedSatisfied!
+      const looseEntry1 = rec.buckets.likelyOwnedUnaccepted.find((e) => e.entryKey === 'ord:1')!;
+      const manualReceipt = service.confirmLegacyLocalCoverageBatch(1, {
+        source: 'ecytt',
+        requestKey: 'manual-assign-1',
+        items: [{ entryId: looseEntry1.entryId, localWorkId: looseEntry1.candidates[0]!.localWorkId! }]
+      });
+      expect(manualReceipt.confirmedCount).toBe(1);
+
+      // 6. Ignore current netMissing baseline -> actionableBadgeCount drops to 0, survives next sync with 1 new entry!
+      const ignored = service.ignoreEntries(1, { source: 'ecytt', ignoreAllCurrentNetMissing: true });
+      expect(ignored.ignoredCount).toBe(1);
+      expect(service.getSummary(0).actionableBadgeCount).toBe(0);
+      expect(service.getSummary(0).totalIgnored).toBe(1);
+
+      syncPhase = 2;
+      await service.syncSource('ecytt', { creatorId: 1, force: true });
+      const recAfterSync = service.getCreatorReconciliation(1, 'ecytt');
+      // Old ignored NO.003 stays ignored; ONLY brand-new NO.004 is netMissing!
+      expect(recAfterSync.counts.ignored).toBe(1);
+      expect(recAfterSync.buckets.ignored[0]?.entryKey).toBe('ord:3');
+      expect(recAfterSync.counts.netMissing).toBe(1);
+      expect(recAfterSync.buckets.netMissing[0]?.entryKey).toBe('ord:4');
+      expect(recAfterSync.counts.confirmedSatisfied).toBe(1);
+
+      // Unignore restores NO.003 cleanly
+      const restored = service.unignoreEntries(1, { source: 'ecytt', unignoreAll: true });
+      expect(restored.restoredCount).toBe(1);
+      expect(service.getCreatorReconciliation(1, 'ecytt').counts.netMissing).toBe(2);
+
+      // 7. Batch delete roster-only subscription leaves owned subscription untouched
+      const rosterSubId = committed.subscriptionIds[1]!;
+      const delRes = service.batchDeleteSubscriptions({ subscriptionIds: [rosterSubId] });
+      expect(delRes.deletedCount).toBe(1);
+      expect(delRes.cleanedEmptyCollectionCount).toBe(1);
+      expect(service.getOverview('ecytt', 0).map((i) => i.creatorId)).toEqual([1]);
+    } finally {
+      db.close();
+    }
+  });
 });
