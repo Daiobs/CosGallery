@@ -23,6 +23,7 @@ const LONG_RUNNING_MUTATION_PATTERNS: readonly RegExp[] = [
   /^\/api\/admin\/local-admission\/(?:previews|batches\/[^/]+\/(?:execute|resume|repreview)|collections\/(?:previews|[^/]+\/(?:repreview|execute|resume|remaining-preview|cleanup-empty-parents)))$/,
   /^\/api\/admin\/local-review\//,
   /^\/api\/admin\/archive-catalog\/(?:download-tasks|metadata-tasks)\/plan$/,
+  /^\/api\/admin\/upstream-radar\/(?:sources\/[^/]+\/(?:cold-start-preview|sync)|creators\/[^/]+\/confirm-legacy-coverage)$/,
   /^\/api\/works\/[^/]+\/removal$/,
   /^\/api\/work-removal-operations\/[^/]+\/retry$/
 ];

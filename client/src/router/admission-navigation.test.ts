@@ -49,7 +49,7 @@ describe('creator admission routing compatibility', () => {
   it('retains admin protection for children and all compatibility links', async () => {
     const auth = useAuthStore(pinia);
     auth.$patch({ capabilities: { ...auth.capabilities, canAccessSettings: false } });
-    for (const url of ['/archive-catalog', '/local-admission', '/local-admission/17', '/local-review', '/creator-admission', '/creator-admission/local', '/creator-admission/local/17', '/creator-admission/review', '/creator-admission/costuan']) {
+    for (const url of ['/archive-catalog', '/local-admission', '/local-admission/17', '/local-review', '/creator-admission', '/creator-admission/local', '/creator-admission/local/17', '/creator-admission/review', '/creator-admission/costuan', '/creator-admission/radar']) {
       expect(canAccessRoute(router.resolve(url)), url).toBe(false);
       await router.push(url);
       expect(router.currentRoute.value.name, url).toBe('home');

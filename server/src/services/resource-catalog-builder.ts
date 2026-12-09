@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { effectiveWorkSortSql } from '../db/work-sort-sql.js';
 import { publicSortEstimate } from './work-sort-estimate.js';
 import type { DatabaseSync } from 'node:sqlite';
+import { buildMirrorPostUrl } from './upstream/upstream-network.js';
 import { FOLDER_IMAGE_DEFAULT_ORDER_SETTING_KEY } from '../constants/app-setting-keys.js';
 import type {
   ResourceCatalogCopy,
@@ -166,12 +167,19 @@ export class ResourceCatalogBuilder {
       const sourceRows = db
         .prepare(
           `SELECT s.work_id AS workId,s.id AS sourceWorkId,s.source AS platform,s.source_order AS sourceOrder,
-        s.source_order_label AS sourceOrderLabel,s.source_title AS title,s.media_summary AS mediaSummary,c.source_url AS url,s.is_active AS active
+        s.source_order_label AS sourceOrderLabel,s.source_title AS title,s.media_summary AS mediaSummary,
+        c.source_collection_id AS sourceCollectionId,c.source_url AS url,s.is_active AS active,
+        us.active_domain AS activeMirrorDomain,us.mirror_domains_json AS mirrorDomainsJson
         FROM archive_catalog_works w JOIN archive_catalog_source_works s ON s.work_id=w.id
-        JOIN archive_catalog_collections c ON c.id=s.collection_id WHERE w.creator_id=? ORDER BY s.id`,
+        JOIN archive_catalog_collections c ON c.id=s.collection_id
+        LEFT JOIN upstream_sources us ON us.source=s.source
+        WHERE w.creator_id=? ORDER BY s.id`,
         )
         .all(creatorId) as unknown as (ResourceCatalogSource & {
         workId: number;
+        sourceCollectionId: string;
+        activeMirrorDomain: string | null;
+        mirrorDomainsJson: string | null;
       })[];
       const candidatePosts = db
         .prepare(
@@ -307,6 +315,16 @@ export class ResourceCatalogBuilder {
       const sourcesByWork = new Map<number, ResourceCatalogSource[]>();
       for (const source of sourceRows) {
         const list = sourcesByWork.get(source.workId) ?? [];
+        let resolvedMirrorDomain = source.activeMirrorDomain;
+        if (!resolvedMirrorDomain && source.mirrorDomainsJson) {
+          try {
+            const parsed = JSON.parse(source.mirrorDomainsJson);
+            if (Array.isArray(parsed) && typeof parsed[0] === 'string') resolvedMirrorDomain = parsed[0];
+          } catch {
+            // ignore malformed mirror list
+          }
+        }
+        const dynamicMirrorUrl = buildMirrorPostUrl(resolvedMirrorDomain, source.sourceCollectionId);
         list.push({
           sourceWorkId: source.sourceWorkId,
           platform: source.platform,
@@ -314,7 +332,7 @@ export class ResourceCatalogBuilder {
           sourceOrderLabel: source.sourceOrderLabel,
           title: source.title,
           mediaSummary: source.mediaSummary,
-          url: safeResourceSourceUrl(source.url),
+          url: safeResourceSourceUrl(dynamicMirrorUrl ?? source.url),
           active: Boolean(source.active),
         });
         sourcesByWork.set(source.workId, list);

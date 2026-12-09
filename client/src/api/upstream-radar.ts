@@ -1,0 +1,285 @@
+import { requestJson } from './http';
+
+export interface UpstreamSourceSummary {
+  source: string;
+  adapterKind: string;
+  displayName: string;
+  enabled: boolean;
+  mirrorDomains: string[];
+  activeDomain: string | null;
+  categorySlugs: string[];
+  excludedCategoryIds: number[];
+  syncIntervalMinutes: number;
+  cursorModifiedGmt: string | null;
+  lastSyncedAt: string | null;
+  lastSyncStatus: string | null;
+  lastSyncError: string | null;
+  subscriptionCount: number;
+  circuitOpenCount: number;
+}
+
+export interface UpstreamRadarSummary {
+  enabledSources: number;
+  subscribedCreators: number;
+  totalNetMissing: number;
+  creatorsWithNetMissing: number;
+  totalLikelyOwned: number;
+  totalLikelyOwnedConfirmable: number;
+  circuitOpenCount: number;
+  lastSyncedAt: string | null;
+}
+
+export interface ColdStartCandidateCreator {
+  creatorId: number;
+  canonicalName: string;
+  localWorkCount: number;
+  matchedBy: 'canonical_name' | 'alias';
+}
+
+export interface ColdStartBindingCandidate {
+  wpPostId: number;
+  sourceCollectionId: string;
+  title: string;
+  modifiedGmt: string;
+  categories: number[];
+  primaryName: string;
+  aliases: string[];
+  declaredWorkCount: number | null;
+  collectionUrl: string | null;
+  alreadyBound: boolean;
+  boundCreatorId: number | null;
+  boundCreatorName: string | null;
+  confidence: 'already_bound' | 'exact_unique' | 'ambiguous' | 'unmatched';
+  defaultSelected: boolean;
+  recommendedCreatorId: number | null;
+  candidates: ColdStartCandidateCreator[];
+}
+
+export interface ColdStartPreviewResult {
+  source: string;
+  resolvedDomain: string;
+  pagesFetched: number;
+  totalIndexPosts: number;
+  exactUniqueCount: number;
+  ambiguousCount: number;
+  unmatchedCount: number;
+  alreadyBoundCount: number;
+  items: ColdStartBindingCandidate[];
+}
+
+export interface ReconciledLocalCandidate {
+  workId: number;
+  workTitle: string;
+  localWorkId: number | null;
+  folderName: string | null;
+  postId: number | null;
+  resolvablePostId: number | null;
+  hasLiveMedia: boolean;
+  legacyCostuanCoMigrationCount: number;
+  hasActiveSiblingDownload: boolean;
+  otherSourceNames: string[];
+}
+
+export interface ReconciledUpstreamEntry {
+  entryId: number;
+  entryKey: string;
+  sourceOrder: number | null;
+  sourceOrderLabel: string | null;
+  rawTitle: string;
+  cleanTitle: string;
+  mediaSummary: string | null;
+  declaredImages: number | null;
+  declaredVideos: number | null;
+  declaredBytes: number | null;
+  orderCollision: boolean;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  bucket: 'confirmed_satisfied' | 'likely_owned_unaccepted' | 'net_missing';
+  subKind: 'local_exact_match' | 'other_source_only_match' | 'ambiguous_local_candidate' | null;
+  canOneClickConfirm: boolean;
+  reason: string;
+  recommendedLocalWorkId: number | null;
+  legacyCostuanCoMigrationCount: number;
+  candidates: ReconciledLocalCandidate[];
+  collectionUrl: string | null;
+}
+
+export interface CreatorReconciliationCounts {
+  totalActiveEntries: number;
+  confirmedSatisfied: number;
+  likelyOwnedUnaccepted: number;
+  likelyOwnedConfirmable: number;
+  likelyOwnedOtherSourceOnly: number;
+  likelyOwnedAmbiguous: number;
+  netMissing: number;
+  totalLegacyCostuanCoMigrations: number;
+}
+
+export interface CreatorReconciliationResult {
+  source: string;
+  subscriptionId: number;
+  creatorId: number;
+  creatorName: string;
+  sourceCollectionId: string;
+  wpPostId: number;
+  collectionTitle: string;
+  declaredWorkCount: number | null;
+  collectionUrl: string | null;
+  lastModifiedGmt: string | null;
+  lastUpdateNote: string | null;
+  lastSyncedAt: string | null;
+  circuitBreakerTripped: boolean;
+  circuitBreakerReason: string | null;
+  counts: CreatorReconciliationCounts;
+  buckets: {
+    netMissing: ReconciledUpstreamEntry[];
+    likelyOwnedUnaccepted: ReconciledUpstreamEntry[];
+    confirmedSatisfied: ReconciledUpstreamEntry[];
+  };
+}
+
+export interface UpstreamRadarOverviewItem {
+  subscriptionId: number;
+  source: string;
+  creatorId: number;
+  creatorName: string;
+  preference: string | null;
+  sourceCollectionId: string;
+  wpPostId: number;
+  collectionTitle: string;
+  declaredWorkCount: number | null;
+  collectionUrl: string | null;
+  lastModifiedGmt: string | null;
+  lastUpdateNote: string | null;
+  lastSyncedAt: string | null;
+  circuitBreakerTripped: boolean;
+  circuitBreakerReason: string | null;
+  counts: CreatorReconciliationCounts;
+}
+
+export interface UpstreamSyncResult {
+  source: string;
+  resolvedDomain: string | null;
+  pagesFetched: number;
+  subscriptionsChecked: number;
+  updatedCount: number;
+  unchangedCount: number;
+  circuitOpenCount: number;
+  errorCount: number;
+  cursorModifiedGmt: string | null;
+}
+
+export interface ConfirmLegacyCoverageReceipt {
+  source: string;
+  creatorId: number;
+  requestKey: string;
+  confirmedCount: number;
+  attachedPostCount: number;
+  coMigratedSiblingCount: number;
+  coMigratedSourceWorkIds: number[];
+  skippedAlreadyFulfilled: number;
+}
+
+export async function fetchUpstreamRadarSummary(): Promise<UpstreamRadarSummary> {
+  return requestJson<UpstreamRadarSummary>('/api/admin/upstream-radar/summary');
+}
+
+export async function fetchUpstreamSources(): Promise<{ sources: UpstreamSourceSummary[] }> {
+  return requestJson<{ sources: UpstreamSourceSummary[] }>('/api/admin/upstream-radar/sources');
+}
+
+export async function updateUpstreamSource(
+  source: string,
+  payload: {
+    enabled?: boolean;
+    displayName?: string;
+    mirrorDomains?: string[];
+    activeDomain?: string | null;
+    categorySlugs?: string[];
+    excludedCategoryIds?: number[];
+    syncIntervalMinutes?: number;
+  }
+): Promise<UpstreamSourceSummary> {
+  return requestJson<UpstreamSourceSummary>(`/api/admin/upstream-radar/sources/${encodeURIComponent(source)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+}
+
+export async function previewUpstreamColdStart(source: string): Promise<ColdStartPreviewResult> {
+  return requestJson<ColdStartPreviewResult>(
+    `/api/admin/upstream-radar/sources/${encodeURIComponent(source)}/cold-start-preview`,
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }
+  );
+}
+
+export async function commitUpstreamBindings(
+  source: string,
+  bindings: Array<{
+    wpPostId: number;
+    creatorId: number;
+    collectionTitle: string;
+    declaredWorkCount?: number | null;
+    categories?: number[];
+  }>
+): Promise<{ boundCount: number; subscriptionIds: number[] }> {
+  return requestJson<{ boundCount: number; subscriptionIds: number[] }>(
+    `/api/admin/upstream-radar/sources/${encodeURIComponent(source)}/bindings`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bindings })
+    }
+  );
+}
+
+export async function triggerUpstreamSync(
+  source: string,
+  options: { creatorId?: number; subscriptionId?: number; force?: boolean } = {}
+): Promise<UpstreamSyncResult> {
+  return requestJson<UpstreamSyncResult>(`/api/admin/upstream-radar/sources/${encodeURIComponent(source)}/sync`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(options)
+  });
+}
+
+export async function deleteUpstreamSubscription(subscriptionId: number): Promise<{ deleted: boolean }> {
+  return requestJson<{ deleted: boolean }>(`/api/admin/upstream-radar/subscriptions/${subscriptionId}`, {
+    method: 'DELETE'
+  });
+}
+
+export async function fetchUpstreamOverview(source?: string): Promise<{ items: UpstreamRadarOverviewItem[] }> {
+  const qs = source ? `?source=${encodeURIComponent(source)}` : '';
+  return requestJson<{ items: UpstreamRadarOverviewItem[] }>(`/api/admin/upstream-radar/overview${qs}`);
+}
+
+export async function fetchCreatorReconciliation(
+  creatorId: number,
+  source = 'ecytt'
+): Promise<CreatorReconciliationResult> {
+  return requestJson<CreatorReconciliationResult>(
+    `/api/admin/upstream-radar/creators/${creatorId}/reconciliation?source=${encodeURIComponent(source)}`
+  );
+}
+
+export async function confirmLegacyLocalCoverage(
+  creatorId: number,
+  payload: {
+    source: string;
+    requestKey: string;
+    reason?: string;
+    items: Array<{ entryId: number; localWorkId: number }>;
+  }
+): Promise<ConfirmLegacyCoverageReceipt> {
+  return requestJson<ConfirmLegacyCoverageReceipt>(
+    `/api/admin/upstream-radar/creators/${creatorId}/confirm-legacy-coverage`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }
+  );
+}

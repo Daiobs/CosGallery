@@ -23,7 +23,8 @@ const labels: Record<string, string> = {
   archive_catalog_work_decisions: '作品决定/恢复历史', local_admission_web_batches: '网页入库批次',
   local_admission_web_collections: '集中入库记录', local_review_web_sessions: '网页审核记录',
   source_evidence_pages: '来源资料页面', source_evidence_observations: '来源资料观察记录',
-  source_evidence_identity_decisions: '来源归属决定', source_evidence_admission_links: '来源接纳关联'
+  source_evidence_identity_decisions: '来源归属决定', source_evidence_admission_links: '来源接纳关联',
+  upstream_subscriptions: '上游更新订阅', upstream_catalog_entries: '上游更新快照条目'
 };
 const normalizedKey = (key: string) => key.replaceAll('_', '').toLowerCase();
 

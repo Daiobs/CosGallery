@@ -83,7 +83,8 @@ export class LocalSourceReuseService {
   creatorId:number,
   postId:string,
   inputs:SourceInput[],
-  precomputedAvailability?:PrecomputedLocalAvailabilityMap
+  precomputedAvailability?:PrecomputedLocalAvailabilityMap,
+  source = 'costuan'
  ):SourceReuseResult[]{
   const creator=this.db.prepare('SELECT canonical_name FROM archive_catalog_creators WHERE id=?').get(creatorId) as {canonical_name:string}|undefined;
   if(!creator)throw Error('Canonical creator not found');
@@ -145,7 +146,7 @@ export class LocalSourceReuseService {
    return (minLen / maxLen >= 0.7) && (first.exactKey.includes(second.exactKey) || second.exactKey.includes(first.exactKey));
   };
 
-  const collection=this.db.prepare("SELECT id FROM archive_catalog_collections WHERE creator_id=? AND source='costuan' AND source_collection_id=?").get(creatorId,postId) as {id:number}|undefined;
+  const collection=this.db.prepare("SELECT id FROM archive_catalog_collections WHERE creator_id=? AND source=? AND source_collection_id=?").get(creatorId,source,postId) as {id:number}|undefined;
   const existingBySourceOrder = new Map<string, {id:number;work_id:number;satisfied:number}>();
   const bindingBySourceOrder = new Map<string, {work_id:number;state:string}>();
   if (collection) {

@@ -11,6 +11,7 @@ describe('creator admission container', () => {
     const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/creator-admission', name: 'creator-admission', component: CreatorAdmissionView, children: [
       { path: 'local', name: 'local-admission-workspace', component: lazy ? () => Promise.resolve(Local) : Local },
       { path: 'costuan', name: 'costuan-admission', component: lazy ? () => Promise.resolve(Costuan) : Costuan },
+      { path: 'radar', name: 'upstream-radar', component: lazy ? () => Promise.resolve(Costuan) : Costuan },
       { path: 'review', name: 'local-review', component: Costuan }
     ] }, { path: '/archive-catalog', name: 'archive-catalog', component: Local }] });
     await router.push('/creator-admission/local?collection=confirmed#results');

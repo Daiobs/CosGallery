@@ -47,6 +47,7 @@ describe.sequential('Post-PR34 Autonomous RSI regressions (Clues A, C, D, F + Ho
     const through037 = path.join(root, 'mig-037');
     await fs.cp(migrationsDir, through037, { recursive: true });
     await fs.rm(path.join(through037, '000038_post_pr34_rsi_json_safety_and_indexes.sql'));
+    await fs.rm(path.join(through037, '000039_upstream_update_radar.sql'));
     const up37 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through037, '--no-dump-schema', 'up'], {
       encoding: 'utf8'
     });
@@ -200,6 +201,10 @@ describe.sequential('Post-PR34 Autonomous RSI regressions (Clues A, C, D, F + Ho
       db.close();
     }
 
+    const down39 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'], {
+      encoding: 'utf8'
+    });
+    expect(down39.status).toBe(0);
     const down38 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'], {
       encoding: 'utf8'
     });

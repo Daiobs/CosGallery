@@ -6,6 +6,9 @@ import { normalizeCreatorIdentity } from '../utils/creator-identity.js';
 import { parseCostuanCollectionCreator, parseCostuanNumbering } from './costuan-numbering-service.js';
 import { costuanIdentityEvidenceSchema, checkedIdentityEvidence } from './costuan-identity-evidence.js';
 import { WorkIdentityService } from './work-identity-service.js';
+import { parseEcyttCollectionTitle } from './upstream/ecytt-parser.js';
+import { extractPostIdFromHtmlPath, formatCanonicalPostCollectionId } from './upstream/upstream-network.js';
+import { loadUpstreamSourceDomainMap } from './upstream/upstream-radar-service.js';
 
 const id = z.number().int().positive();
 const key = z.string().trim().min(1).max(240);
@@ -139,6 +142,10 @@ export class SourceEvidenceService {
         try { names.push(...checkedIdentityEvidence(record.identityEvidence,pageKey).creatorTags.map(tag=>tag.name)); }
         catch {return {state:'conflict' as const,reason:'本篇身份标签证据与来源页面不一致。'};}
       }
+    } else if (record.platform === 'ecytt' && record.pageTitle) {
+      const parsed = parseEcyttCollectionTitle(record.pageTitle);
+      if (parsed.primaryName) names.push(parsed.primaryName);
+      for (const alias of parsed.aliases) names.push(alias);
     }
     const matches=(name:string)=>{
       const normalized=normalizeCreatorIdentity(name);
@@ -171,9 +178,21 @@ export class SourceEvidenceService {
         creatorTags:original.identityEvidence.creatorTags.map(tag=>({name:safeText(tag.name),url:publicUrl(tag.url)}))}}:{})};
     if(JSON.stringify(original)!==JSON.stringify(record)) record.diagnostics.push('资料中的明确凭据或URL认证参数已移除；分享密码仍须使用既有受保护存储。');
     const url=new URL(record.pageUrl);
-    const pageKey=record.platform==='costuan'
-      ? (['costuan.com','www.costuan.com'].includes(url.hostname) && /^\/(\d+)\.html$/.exec(url.pathname)?.[1]) : record.pageUrl;
-    if(!pageKey) throw new SourceEvidenceError('Costuan 页面必须为该平台的具体合集 URL。');
+    let pageKey: string | undefined;
+    if (record.platform === 'costuan') {
+      pageKey = (['costuan.com','www.costuan.com'].includes(url.hostname) && /^\/(\d+)\.html$/.exec(url.pathname)?.[1]) || undefined;
+      if (!pageKey) throw new SourceEvidenceError('Costuan 页面必须为该平台的具体合集 URL。');
+    } else if (record.platform === 'ecytt') {
+      const configuredMirrors = loadUpstreamSourceDomainMap(this.database).get('ecytt')?.mirrorDomains ?? [];
+      const postId = extractPostIdFromHtmlPath(url.pathname);
+      const hostAllowed =
+        configuredMirrors.length === 0 ||
+        configuredMirrors.includes(url.hostname.toLowerCase()) ||
+        url.hostname.toLowerCase() === 'ecytt02.com';
+      pageKey = postId && hostAllowed ? formatCanonicalPostCollectionId(postId) : record.pageUrl;
+    } else {
+      pageKey = record.pageUrl;
+    }
     const requestKey=`${requestScope}:${input.requestId}`;
     const payloadHash=hash({creatorId:input.creatorId,record});
     return this.atomic(()=>{

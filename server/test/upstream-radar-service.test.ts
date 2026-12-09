@@ -1,0 +1,555 @@
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { resolveBinary } from 'dbmate';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { schemaSql } from '../src/db/schema.js';
+import {
+  fulfillmentValidSql,
+  legacyLocalCoverageSql,
+  sourceNeedsAcquisitionSql
+} from '../src/services/archive-local-fulfillment-service.js';
+import { CompanionReadService } from '../src/services/companion-read-service.js';
+import { LocalSourceReuseService } from '../src/services/local-source-reuse-service.js';
+import { inspectCreatorDeletion } from '../src/services/managed-creator-deletion.js';
+import { ResourceCatalogBuilder } from '../src/services/resource-catalog-builder.js';
+import { ResourceCatalogReadModel } from '../src/services/resource-catalog-read-model.js';
+import { SourceEvidenceService } from '../src/services/source-evidence-service.js';
+import { UpstreamRadarService } from '../src/services/upstream/upstream-radar-service.js';
+
+const testDir = path.dirname(fileURLToPath(import.meta.url));
+const migrationsDir = path.resolve(testDir, '../db/migrations');
+
+function toDbmateUrl(dbPath: string): string {
+  return `sqlite:${pathToFileURL(dbPath).pathname.replace(/^\/([A-Za-z]:)/, '$1')}`;
+}
+
+const publicDns = async () => [{ address: '93.184.216.34', family: 4 }];
+
+describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legacy Costuan zero-regression & base compatibility', () => {
+  const tempRoots: string[] = [];
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    while (tempRoots.length > 0) {
+      const dir = tempRoots.pop()!;
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('000039 migration passes real dbmate up -> down -> up with integrity_check & foreign_key_check', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-mig039-'));
+    tempRoots.push(root);
+    const dbPath = path.join(root, 'mig039.sqlite');
+    const dbUrl = toDbmateUrl(dbPath);
+    const dbmateBin = resolveBinary();
+
+    const up1 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'up'], {
+      encoding: 'utf8'
+    });
+    expect(up1.status, up1.stderr).toBe(0);
+
+    let db = new DatabaseSync(dbPath);
+    try {
+      const tables = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'upstream_%' ORDER BY name")
+        .all()
+        .map((r) => String(r.name));
+      expect(tables).toEqual(['upstream_catalog_entries', 'upstream_sources', 'upstream_subscriptions']);
+      expect(db.prepare('PRAGMA integrity_check').all()).toEqual([{ integrity_check: 'ok' }]);
+      expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    } finally {
+      db.close();
+    }
+
+    const down = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'], {
+      encoding: 'utf8'
+    });
+    expect(down.status, down.stderr).toBe(0);
+
+    db = new DatabaseSync(dbPath);
+    try {
+      const remaining = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'upstream_%'")
+        .all();
+      expect(remaining).toHaveLength(0);
+    } finally {
+      db.close();
+    }
+
+    const up2 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'up'], {
+      encoding: 'utf8'
+    });
+    expect(up2.status, up2.stderr).toBe(0);
+
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      expect(db.prepare('PRAGMA integrity_check').all()).toEqual([{ integrity_check: 'ok' }]);
+      expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('cold-start binding, delayed authoritative Work sync, circuit breaker, 3-tier reconciliation, and Costuan zero-regression co-migration', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-mvp1a-e2e-'));
+    tempRoots.push(root);
+    const galleryRoot = path.join(root, 'gallery');
+    const work1Dir = path.join(galleryRoot, 'SynthAlpha', 'NO.001 朝凪');
+    await fs.mkdir(work1Dir, { recursive: true });
+    await fs.writeFile(path.join(work1Dir, '001.jpg'), 'synthetic-img');
+
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      const now = '2026-12-01T00:00:00.000Z';
+
+      // Seed creators (Alpha unique, Beta+Gamma share ambiguous alias "SharedAlias")
+      db.prepare(`INSERT INTO archive_catalog_creators(id, canonical_name, normalized_name, preference, seed_source, seed_source_creator_id, is_active)
+        VALUES(1, 'SynthAlpha', 'synthalpha', 'liked', 'fixture', 'c1', 1),
+              (2, 'SynthBeta', 'synthbeta', 'kept', 'fixture', 'c2', 1),
+              (3, 'SynthGamma', 'synthgamma', NULL, 'fixture', 'c3', 1)`).run();
+      db.prepare(`INSERT INTO archive_catalog_creator_aliases(creator_id, alias, normalized_alias, source)
+        VALUES(1, 'AlphaAlias', 'alphaalias', 'manual'),
+              (2, 'SharedAlias', 'sharedalias', 'manual'),
+              (3, 'SharedAlias', 'sharedalias', 'manual')`).run();
+
+      // Seed gallery folder + live Post + live Image for Work #10 (legacy scanned copy: post_id = NULL, NO work_decisions!)
+      db.prepare(`INSERT INTO folders(id, slug, name, folder_path, role) VALUES(1, 'synthalpha', 'SynthAlpha', 'SynthAlpha', 'normal')`).run();
+      db.prepare(`INSERT INTO posts(id, folder_id, source_path, sort_timestamp, is_deleted, is_trashed)
+        VALUES(100, 1, 'SynthAlpha/NO.001 朝凪', 1000, 0, 0)`).run();
+      db.prepare(`INSERT INTO images(id, folder_id, filename, extension, relative_path, absolute_path, file_size, width, height, mime_type, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp, thumbnail_path, preview_path, is_deleted, is_trashed)
+        VALUES(1000, 1, '001.jpg', '.jpg', 'SynthAlpha/NO.001 朝凪/001.jpg', ?, 13, 10, 10, 'image/jpeg', 'fp1', 1, ?, 1, 't', 'p', 0, 0)`).run(
+        path.join(work1Dir, '001.jpg'),
+        now
+      );
+      db.prepare(`INSERT INTO post_items(post_id, image_id, position) VALUES(100, 1000, 1)`).run();
+
+      db.prepare(`INSERT INTO archive_catalog_local_creator_folders(id, volume_id, creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, scanned_at, is_active)
+        VALUES(1, 1, 1, 1, ?, 'SynthAlpha', ?, 'SynthAlpha', 'matched', ?, 1)`).run(
+        galleryRoot,
+        path.join(galleryRoot, 'SynthAlpha'),
+        now
+      );
+
+      // Work #10: local legacy copy (post_id IS NULL, NO decisions) + existing Costuan source covered ONLY by legacyLocalCoverageSql!
+      db.prepare(`INSERT INTO archive_catalog_works(id, creator_id, display_title) VALUES(10, 1, 'NO.001 朝凪')`).run();
+      db.prepare(`INSERT INTO archive_catalog_local_works(id, local_creator_folder_id, work_id, post_id, relative_path, absolute_path, folder_name, image_count, video_count, match_status, scanned_at, is_active)
+        VALUES(101, 1, 10, NULL, 'NO.001 朝凪', ?, 'NO.001 朝凪', 1, 0, 'matched', ?, 1)`).run(work1Dir, now);
+      db.prepare(`INSERT INTO archive_catalog_collections(id, creator_id, source, source_collection_id, title, source_url, observed_at, is_active)
+        VALUES(50, 1, 'costuan', '9001', 'Costuan Alpha', 'https://costuan.com/9001.html', ?, 1)`).run(now);
+      db.prepare(`INSERT INTO archive_catalog_source_works(id, work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, is_active, first_seen_at, last_seen_at)
+        VALUES(501, 10, 50, 'costuan', '1', 1, 'NO.001', '朝凪', 1, ?, '2026-11-01T00:00:00.000Z')`).run(now);
+
+      // Work #11: undownloaded Costuan source-only Work (0 local copies) -> must NOT split when syncing ecytt!
+      db.prepare(`INSERT INTO archive_catalog_works(id, creator_id, display_title) VALUES(11, 1, 'NO.002 云端未下套')`).run();
+      db.prepare(`INSERT INTO archive_catalog_source_works(id, work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, is_active, first_seen_at, last_seen_at)
+        VALUES(502, 11, 50, 'costuan', '2', 2, 'NO.002', '云端未下套', 1, ?, '2026-11-01T00:00:00.000Z')`).run(now);
+
+      // Verify Costuan #501 starts covered ONLY by legacyLocalCoverageSql (not fulfillmentValidSql)
+      const beforeCostuan = db
+        .prepare(
+          `SELECT ${legacyLocalCoverageSql('s')} AS legacy, ${fulfillmentValidSql('s')} AS fulfilled, ${sourceNeedsAcquisitionSql('s')} AS needsAcq
+           FROM archive_catalog_source_works s WHERE s.id = 501`
+        )
+        .get() as { legacy: number; fulfilled: number; needsAcq: number };
+      expect(beforeCostuan).toEqual({ legacy: 1, fulfilled: 0, needsAcq: 0 });
+
+      // Mock WP REST API (zero real network)
+      let currentPostHtml = `
+        <div class="wp-block-zibllblock-quote"><div class="quote_q"><p>2026-12-08 更新1期作品</p><p>NO.003 新增待补套 [40P2V 500MB]</p></div></div>
+        <div data-toggle="collapse" data-target="#c1">分段 001-003</div>
+        <div id="c1">
+          <p>001 朝凪 [66P8V 874MB]<br/>
+          NO.002 云端未下套 [35P 400MB]<br/>
+          NO.003 新增待补套 [40P2V 500MB]<br/>
+          NO.263 圣诞红裙 [45P 310MB]<br/>
+          NO.263 温泉浴衣 [52P 420MB]</p>
+        </div>
+      `;
+      let currentModifiedGmt = '2026-12-08T10:00:00';
+      const fetchedUrls: string[] = [];
+
+      const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        fetchedUrls.push(url);
+        if (url.includes('/wp-json/wp/v2/categories')) {
+          return new Response(
+            JSON.stringify([
+              { id: 2, slug: 'cosplay-gallery', count: 325 },
+              { id: 3, slug: 'foreign-photos', count: 65 },
+              { id: 10, slug: 'site-help', count: 1 }
+            ]),
+            { status: 200, headers: { 'x-wp-totalpages': '1' } }
+          );
+        }
+        if (url.includes('_fields=id,modified_gmt,categories,title') && !url.includes(',content')) {
+          return new Response(
+            JSON.stringify([
+              { id: 7001, modified_gmt: currentModifiedGmt, categories: [2], title: { rendered: 'AlphaAlias Cosplay写真合集 5套' } },
+              { id: 7002, modified_gmt: currentModifiedGmt, categories: [3], title: { rendered: 'SharedAlias 韩国美女写真合集 10套' } },
+              { id: 7003, modified_gmt: currentModifiedGmt, categories: [2], title: { rendered: 'UnknownPerson Cosplay写真合集 8套' } },
+              { id: 623, modified_gmt: currentModifiedGmt, categories: [10], title: { rendered: '解压教程' } }
+            ]),
+            { status: 200, headers: { 'x-wp-totalpages': '1' } }
+          );
+        }
+        if (url.includes(',content')) {
+          return new Response(
+            JSON.stringify([
+              {
+                id: 7001,
+                modified_gmt: currentModifiedGmt,
+                categories: [2],
+                title: { rendered: 'AlphaAlias Cosplay写真合集 5套' },
+                content: { rendered: currentPostHtml }
+              }
+            ]),
+            { status: 200, headers: { 'x-wp-totalpages': '1' } }
+          );
+        }
+        return new Response('[]', { status: 200 });
+      });
+
+      const service = new UpstreamRadarService(db, {
+        fetchImpl: mockFetch as unknown as typeof fetch,
+        dnsLookupImpl: publicDns
+      });
+
+      // 1. Configure mirror pool & verify SSRF validation
+      const cfg = service.updateSourceConfig('ecytt', {
+        enabled: true,
+        mirrorDomains: ['upstream-wp.example', 'mirror2-wp.example'],
+        categorySlugs: ['cosplay-gallery', 'foreign-photos']
+      });
+      expect(cfg.activeDomain).toBe('upstream-wp.example');
+
+      // 2. Cold-start preview: filters cat 10, pre-checks exact 1:1 alias match, leaves ambiguous/unmatched unchecked
+      const preview = await service.previewColdStartBindings('ecytt');
+      expect(preview.totalIndexPosts).toBe(3);
+      expect(preview.exactUniqueCount).toBe(1);
+      expect(preview.ambiguousCount).toBe(1);
+      expect(preview.unmatchedCount).toBe(1);
+      const exactItem = preview.items.find((i) => i.wpPostId === 7001)!;
+      expect(exactItem.defaultSelected).toBe(true);
+      expect(exactItem.recommendedCreatorId).toBe(1);
+      expect(preview.items.find((i) => i.wpPostId === 7002)!.defaultSelected).toBe(false);
+
+      // 3. Commit batch binding -> MUST NOT write any archive_catalog_works or archive_catalog_source_works
+      const workCountBefore = (db.prepare('SELECT COUNT(*) AS n FROM archive_catalog_works').get() as { n: number }).n;
+      const swCountBefore = (db.prepare('SELECT COUNT(*) AS n FROM archive_catalog_source_works').get() as { n: number }).n;
+
+      const bound = service.commitBatchBindings('ecytt', {
+        bindings: [{ wpPostId: 7001, creatorId: 1, collectionTitle: exactItem.title, declaredWorkCount: 5, categories: [2] }]
+      });
+      expect(bound.boundCount).toBe(1);
+
+      // Ownership conflict guard: another creator cannot steal post:7001
+      expect(() =>
+        service.commitBatchBindings('ecytt', {
+          bindings: [{ wpPostId: 7001, creatorId: 2, collectionTitle: exactItem.title }]
+        })
+      ).toThrow(/已绑定到其他博主/);
+
+      // 4. Initial sync -> writes ONLY to upstream_catalog_entries, ZERO writes to authoritative works / source_works!
+      const sync1 = await service.syncSource('ecytt');
+      expect(sync1.updatedCount).toBe(1);
+      expect(sync1.cursorModifiedGmt).toBe('2026-12-08T10:00:00');
+      expect((db.prepare('SELECT COUNT(*) AS n FROM archive_catalog_works').get() as { n: number }).n).toBe(workCountBefore);
+      expect((db.prepare('SELECT COUNT(*) AS n FROM archive_catalog_source_works').get() as { n: number }).n).toBe(swCountBefore);
+      // Costuan last_seen_at untouched!
+      expect(
+        (db.prepare('SELECT last_seen_at FROM archive_catalog_source_works WHERE id = 501').get() as { last_seen_at: string })
+          .last_seen_at
+      ).toBe('2026-11-01T00:00:00.000Z');
+
+      // 5. Incremental sync uses UTC Z + 60s overlap window and is idempotent when modified_gmt unchanged
+      const sync2 = await service.syncSource('ecytt');
+      expect(sync2.unchangedCount).toBe(1);
+      expect(fetchedUrls.some((u) => u.includes('modified_after=2026-12-08T09%3A59%3A00.000Z'))).toBe(true);
+
+      // 6. Circuit breaker: sudden HTML break (>30% drop) preserves all 5 snapshot entries intact!
+      currentModifiedGmt = '2026-12-09T10:00:00';
+      currentPostHtml = '<p>NO.001 仅剩1条 [10P 10MB]</p>';
+      const syncBroken = await service.syncSource('ecytt');
+      expect(syncBroken.circuitOpenCount).toBe(1);
+      const snapshotCountAfterCircuit = (
+        db.prepare('SELECT COUNT(*) AS n FROM upstream_catalog_entries WHERE is_active=1').get() as { n: number }
+      ).n;
+      expect(snapshotCountAfterCircuit).toBe(5);
+
+      // 7. 3-Tier Cross-Source Reconciliation check
+      const recon = service.getCreatorReconciliation(1, 'ecytt');
+      expect(recon.circuitBreakerTripped).toBe(true);
+      expect(recon.collectionUrl).toBe('https://upstream-wp.example/7001.html');
+      expect(recon.counts.totalActiveEntries).toBe(5);
+      // NO.001 -> likelyOwned confirmable (with 1 legacy Costuan co-migration!)
+      // NO.002 -> likelyOwned other_source_only_match (Costuan undownloaded Work #11, zero duplicate Work!)
+      // NO.003 + NO.263(x2) -> 3 net_missing
+      expect(recon.counts.netMissing).toBe(3);
+      expect(recon.counts.likelyOwnedConfirmable).toBe(1);
+      expect(recon.counts.likelyOwnedOtherSourceOnly).toBe(1);
+      expect(recon.counts.totalLegacyCostuanCoMigrations).toBe(1);
+
+      const entry001 = recon.buckets.likelyOwnedUnaccepted.find((e) => e.sourceOrder === 1)!;
+      expect(entry001.canOneClickConfirm).toBe(true);
+      expect(entry001.recommendedLocalWorkId).toBe(101);
+      expect(entry001.legacyCostuanCoMigrationCount).toBe(1);
+
+      // 8. CRITICAL: confirmLegacyLocalCoverageBatch() attaches post_id, fulfills ecytt, AND co-migrates Costuan #501 with ZERO regression!
+      const receipt = service.confirmLegacyLocalCoverageBatch(1, {
+        source: 'ecytt',
+        requestKey: 'req-legacy-001',
+        items: [{ entryId: entry001.entryId, localWorkId: 101 }]
+      });
+      expect(receipt).toMatchObject({
+        confirmedCount: 1,
+        attachedPostCount: 1,
+        coMigratedSiblingCount: 1,
+        coMigratedSourceWorkIds: [501],
+        skippedAlreadyFulfilled: 0
+      });
+
+      // Verify Work count STILL equals initial workCountBefore (NO duplicate Work created!)
+      expect((db.prepare('SELECT COUNT(*) AS n FROM archive_catalog_works').get() as { n: number }).n).toBe(workCountBefore);
+      // Verify local_works.post_id was attached to live post 100
+      expect(
+        (db.prepare('SELECT post_id FROM archive_catalog_local_works WHERE id = 101').get() as { post_id: number }).post_id
+      ).toBe(100);
+      // Verify Costuan #501 is now fulfilled via explicit accept_version and needsAcquisition = 0 (ZERO REGRESSION!)
+      const afterCostuan = db
+        .prepare(
+          `SELECT ${legacyLocalCoverageSql('s')} AS legacy, ${fulfillmentValidSql('s')} AS fulfilled, ${sourceNeedsAcquisitionSql('s')} AS needsAcq
+           FROM archive_catalog_source_works s WHERE s.id = 501`
+        )
+        .get() as { legacy: number; fulfilled: number; needsAcq: number };
+      expect(afterCostuan).toEqual({ legacy: 0, fulfilled: 1, needsAcq: 0 });
+
+      // Verify ecytt entry #001 moved to confirmed_satisfied
+      const reconAfter = service.getCreatorReconciliation(1, 'ecytt');
+      expect(reconAfter.counts.confirmedSatisfied).toBe(1);
+      expect(reconAfter.counts.likelyOwnedConfirmable).toBe(0);
+      expect(reconAfter.counts.netMissing).toBe(3);
+
+      // Idempotent replay with same requestKey succeeds cleanly without duplicating fulfillments
+      const replay = service.confirmLegacyLocalCoverageBatch(1, {
+        source: 'ecytt',
+        requestKey: 'req-legacy-001',
+        items: [{ entryId: entry001.entryId, localWorkId: 101 }]
+      });
+      expect(replay.skippedAlreadyFulfilled).toBe(1);
+
+      // 9. Mirror domain rotation -> Companion, ResourceCatalog, SourceEvidence, ManagedCreatorDeletion, LocalSourceReuse!
+      service.updateSourceConfig('ecytt', { activeDomain: 'mirror2-wp.example' });
+
+      // 9a. ResourceCatalogBuilder resolves dynamic active mirror URL for de-domained ecytt source_work
+      const catalogSnapshot = new ResourceCatalogBuilder(db).generate(1);
+      const work10Item = catalogSnapshot.page.items.find((i) => i.workId === 10)!;
+      const ecyttSrc = work10Item.sources.find((s) => s.platform === 'ecytt')!;
+      expect(ecyttSrc.url).toBe('https://mirror2-wp.example/7001.html');
+
+      // 9b. CompanionReadService recognizes rotated mirror domain + post:7001 under PRAGMA query_only=ON
+      new ResourceCatalogReadModel(db).rebuildCreator(1);
+      const companion = new CompanionReadService(db);
+      db.exec('PRAGMA query_only = ON');
+      try {
+        const resolved = companion.resolveBatch([
+          {
+            requestKey: 'ecytt-rotated',
+            site: 'mirror2-wp.example',
+            pageType: 'resource',
+            pageIdentifier: '/7001.html',
+            candidateNames: []
+          }
+        ]);
+        expect(resolved[0]).toMatchObject({
+          matchStatus: 'matched',
+          matchedBy: 'source_relation',
+          creator: { creatorId: 1, canonicalName: 'SynthAlpha' },
+          collectedWorkCount: 1
+        });
+      } finally {
+        db.exec('PRAGMA query_only = OFF');
+      }
+
+      // 9c. SourceEvidenceService normalizes mirror URLs to canonical post:<id> (zero split across domain changes)
+      const evidenceService = new SourceEvidenceService(db);
+      const obs1 = evidenceService.save({
+        creatorId: 1,
+        requestId: 'ev-mirror-1',
+        record: {
+          platform: 'ecytt',
+          pageUrl: 'https://upstream-wp.example/7001.html',
+          pageTitle: 'AlphaAlias Cosplay写真合集 5套',
+          method: 'manual',
+          rawDirectoryText: 'NO.001 朝凪 [66P8V 874MB]'
+        }
+      });
+      const obs2 = evidenceService.save({
+        creatorId: 1,
+        requestId: 'ev-mirror-2',
+        record: {
+          platform: 'ecytt',
+          pageUrl: 'https://mirror2-wp.example/7001.html',
+          pageTitle: 'AlphaAlias Cosplay写真合集 5套',
+          method: 'manual',
+          rawDirectoryText: 'NO.001 朝凪 [66P8V 874MB]'
+        }
+      });
+      expect(obs1.pageKey).toBe('post:7001');
+      expect(obs2.pageKey).toBe('post:7001');
+      expect(obs1.identityState).toBe('confirmed');
+
+      // 9d. LocalSourceReuseService supports parameterized source = 'ecytt'
+      const reuseResults = new LocalSourceReuseService(db).evaluate(
+        1,
+        'post:7001',
+        [{ sourceOrder: 'ord:1', label: '朝凪' }],
+        undefined,
+        'ecytt'
+      );
+      expect(reuseResults[0]).toMatchObject({ status: 'existing', workId: 10, satisfied: true });
+
+      // 9e. ManagedCreatorDeletion guard blocks deletion when upstream_subscriptions exists
+      db.prepare('UPDATE archive_catalog_creators SET is_active=0 WHERE id=1').run();
+      const delPreview = inspectCreatorDeletion(db, 1)!;
+      expect(delPreview.eligible).toBe(false);
+      expect(delPreview.blockers.some((b) => b.code === 'REFERENCE:upstream_subscriptions')).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('confirmLegacyLocalCoverageBatch fails closed and rolls back atomically when a sibling Costuan download is active', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-mvp1a-active-dl-'));
+    tempRoots.push(root);
+    const galleryRoot = path.join(root, 'gallery');
+    const workDir = path.join(galleryRoot, 'SynthD', 'NO.001 活动下载中');
+    await fs.mkdir(workDir, { recursive: true });
+    await fs.writeFile(path.join(workDir, '1.jpg'), 'img');
+
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      const now = '2026-12-01T00:00:00.000Z';
+      db.prepare(`INSERT INTO archive_catalog_creators(id, canonical_name, normalized_name, seed_source, seed_source_creator_id, is_active)
+        VALUES(1, 'SynthD', 'synthd', 'fixture', 'd1', 1)`).run();
+      db.prepare(`INSERT INTO folders(id, slug, name, folder_path, role) VALUES(1, 'synthd', 'SynthD', 'SynthD', 'normal')`).run();
+      db.prepare(`INSERT INTO posts(id, folder_id, source_path, sort_timestamp) VALUES(10, 1, 'SynthD/NO.001 活动下载中', 1)`).run();
+      db.prepare(`INSERT INTO images(id, folder_id, filename, extension, relative_path, absolute_path, file_size, width, height, mime_type, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp, thumbnail_path, preview_path)
+        VALUES(10, 1, '1.jpg', '.jpg', 'SynthD/NO.001 活动下载中/1.jpg', ?, 3, 1, 1, 'image/jpeg', 'f', 1, ?, 1, 't', 'p')`).run(
+        path.join(workDir, '1.jpg'),
+        now
+      );
+      db.prepare(`INSERT INTO post_items(post_id, image_id, position) VALUES(10, 10, 1)`).run();
+      db.prepare(`INSERT INTO archive_catalog_local_creator_folders(id, volume_id, creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, scanned_at, is_active)
+        VALUES(1, 1, 1, 1, ?, 'SynthD', ?, 'SynthD', 'matched', ?, 1)`).run(galleryRoot, path.join(galleryRoot, 'SynthD'), now);
+      db.prepare(`INSERT INTO archive_catalog_works(id, creator_id, display_title) VALUES(10, 1, 'NO.001 活动下载中')`).run();
+      db.prepare(`INSERT INTO archive_catalog_local_works(id, local_creator_folder_id, work_id, post_id, relative_path, absolute_path, folder_name, image_count, video_count, match_status, scanned_at, is_active)
+        VALUES(10, 1, 10, NULL, 'NO.001 活动下载中', ?, 'NO.001 活动下载中', 1, 0, 'matched', ?, 1)`).run(workDir, now);
+      db.prepare(`INSERT INTO archive_catalog_collections(id, creator_id, source, source_collection_id, title, observed_at, is_active)
+        VALUES(1, 1, 'costuan', '888', 'Costuan D', ?, 1)`).run(now);
+      db.prepare(`INSERT INTO archive_catalog_source_works(id, work_id, collection_id, source, source_work_id, source_order, source_title, is_active, first_seen_at, last_seen_at)
+        VALUES(88, 10, 1, 'costuan', '1', 1, '活动下载中', 1, ?, ?)`).run(now, now);
+      db.prepare(`INSERT INTO archive_catalog_download_tasks(id, source_work_id, provider, target_root, target_relative_directory, target_filename, status)
+        VALUES(1, 88, 'baidu', ?, 'SynthD', '001.7z', 'downloading')`).run(galleryRoot);
+
+      const service = new UpstreamRadarService(db, { dnsLookupImpl: publicDns });
+      service.updateSourceConfig('ecytt', { mirrorDomains: ['upstream-wp.example'] });
+      service.commitBatchBindings('ecytt', {
+        bindings: [{ wpPostId: 8001, creatorId: 1, collectionTitle: 'SynthD Cosplay写真合集 1套' }]
+      });
+      const subId = (db.prepare('SELECT id FROM upstream_subscriptions WHERE wp_post_id=8001').get() as { id: number }).id;
+      const entryId = Number(
+        db
+          .prepare(
+            `INSERT INTO upstream_catalog_entries(subscription_id, source, entry_key, source_order, source_order_label, raw_title, clean_title, content_hash)
+             VALUES(?, 'ecytt', 'ord:1', 1, 'NO.001', 'NO.001 活动下载中', '活动下载中', 'abcd1234')`
+          )
+          .run(subId).lastInsertRowid
+      );
+
+      expect(() =>
+        service.confirmLegacyLocalCoverageBatch(1, {
+          source: 'ecytt',
+          requestKey: 'req-blocked',
+          items: [{ entryId, localWorkId: 10 }]
+        })
+      ).toThrow(/活动下载任务/);
+
+      // Transaction rolled back completely: post_id stays NULL and no decisions written!
+      expect((db.prepare('SELECT post_id FROM archive_catalog_local_works WHERE id=10').get() as { post_id: number | null }).post_id).toBeNull();
+      expect((db.prepare('SELECT COUNT(*) AS n FROM archive_catalog_work_decisions').get() as { n: number }).n).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('Red-Team P1 regressions: cleans empty un-materialized binding on deleteSubscription, rejects duplicate localWorkId/entryId, and blocks local_only bypass', () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      const now = '2026-12-01T00:00:00.000Z';
+      db.prepare(`INSERT INTO archive_catalog_creators(id, canonical_name, normalized_name, seed_source, seed_source_creator_id, is_active)
+        VALUES(1, 'SynthE1', 'synthe1', 'fixture', 'e1', 1),
+              (2, 'SynthE2', 'synthe2', 'fixture', 'e2', 1)`).run();
+
+      const service = new UpstreamRadarService(db, { dnsLookupImpl: publicDns });
+      service.updateSourceConfig('ecytt', { mirrorDomains: ['upstream-wp.example'] });
+
+      // P1-1: Bind post:9100 mistakenly to creator #1 -> delete -> rebind cleanly to creator #2!
+      const b1 = service.commitBatchBindings('ecytt', {
+        bindings: [{ wpPostId: 9100, creatorId: 1, collectionTitle: 'SynthE2 Cosplay写真合集 3套' }]
+      });
+      const del = service.deleteSubscription(b1.subscriptionIds[0]!);
+      expect(del).toEqual({ deleted: true, cleanedEmptyCollection: true });
+      const b2 = service.commitBatchBindings('ecytt', {
+        bindings: [{ wpPostId: 9100, creatorId: 2, collectionTitle: 'SynthE2 Cosplay写真合集 3套' }]
+      });
+      expect(b2.boundCount).toBe(1);
+
+      // P1-2: Reject duplicate localWorkId or entryId in confirmLegacyLocalCoverageBatch
+      expect(() =>
+        service.confirmLegacyLocalCoverageBatch(2, {
+          source: 'ecytt',
+          requestKey: 'dup-local',
+          items: [
+            { entryId: 1, localWorkId: 50 },
+            { entryId: 2, localWorkId: 50 }
+          ]
+        })
+      ).toThrow(/重复的本地副本/);
+
+      // P1-3: Block direct API bypass on local_only local copy
+      db.prepare(`INSERT INTO folders(id, slug, name, folder_path, role) VALUES(1, 'synthe2', 'SynthE2', 'SynthE2', 'normal')`).run();
+      db.prepare(`INSERT INTO archive_catalog_local_creator_folders(id, volume_id, creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, scanned_at, is_active)
+        VALUES(1, 1, 2, 1, '/tmp/g', 'SynthE2', '/tmp/g/SynthE2', 'SynthE2', 'matched', ?, 1)`).run(now);
+      db.prepare(`INSERT INTO archive_catalog_works(id, creator_id, display_title) VALUES(20, 2, 'NO.001 仅本地')`).run();
+      db.prepare(`INSERT INTO archive_catalog_local_works(id, local_creator_folder_id, work_id, post_id, relative_path, absolute_path, folder_name, image_count, video_count, match_status, identity_policy, scanned_at, is_active)
+        VALUES(201, 1, 20, NULL, 'NO.001 仅本地', '/tmp/g/SynthE2/NO.001 仅本地', 'NO.001 仅本地', 1, 0, 'matched', 'local_only', ?, 1)`).run(now);
+      const subId = b2.subscriptionIds[0]!;
+      const entryId = Number(
+        db
+          .prepare(
+            `INSERT INTO upstream_catalog_entries(subscription_id, source, entry_key, source_order, source_order_label, raw_title, clean_title, content_hash)
+             VALUES(?, 'ecytt', 'ord:1', 1, 'NO.001', 'NO.001 仅本地', '仅本地', '11223344')`
+          )
+          .run(subId).lastInsertRowid
+      );
+
+      expect(() =>
+        service.confirmLegacyLocalCoverageBatch(2, {
+          source: 'ecytt',
+          requestKey: 'local-only-bypass',
+          items: [{ entryId, localWorkId: 201 }]
+        })
+      ).toThrow(/local_only/);
+    } finally {
+      db.close();
+    }
+  });
+});
