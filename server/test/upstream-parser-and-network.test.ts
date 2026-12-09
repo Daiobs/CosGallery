@@ -267,6 +267,35 @@ describe('upstream-network: SSRF hardening, bounded streaming, zero-cookie, and 
     ).rejects.toMatchObject({ code: 'SSRF_BLOCKED' });
   });
 
+  it('allows desktop TUN Fake-IP (198.18.0.0/15) DNS resolutions for allowlisted HTTPS domains while still blocking raw IPs and mixed private records', async () => {
+    expect(isBlockedIpAddress('198.18.0.181')).toBe(false);
+    expect(isBlockedIpAddress('198.19.255.254')).toBe(false);
+    expect(isBlockedIpAddress('198.51.100.1')).toBe(true);
+
+    const parsed = await assertSafeUpstreamUrl('https://upstream-wp.example/wp-json/wp/v2/posts', {
+      allowedHostnames: new Set(['upstream-wp.example']),
+      dnsLookupImpl: async () => [{ address: '198.18.0.181', family: 4 }]
+    });
+    expect(parsed.hostname).toBe('upstream-wp.example');
+
+    // Raw Fake-IP literals must still be rejected before DNS lookup
+    expect(() => normalizeMirrorDomain('198.18.0.181')).toThrow(UpstreamNetworkError);
+    await expect(
+      assertSafeUpstreamUrl('https://198.18.0.181/wp-json/wp/v2/posts')
+    ).rejects.toMatchObject({ code: 'SSRF_BLOCKED' });
+
+    // Mixed DNS response with Fake-IP + loopback/private IP must still be rejected
+    await expect(
+      assertSafeUpstreamUrl('https://upstream-wp.example/wp-json/wp/v2/posts', {
+        allowedHostnames: new Set(['upstream-wp.example']),
+        dnsLookupImpl: async () => [
+          { address: '198.18.0.181', family: 4 },
+          { address: '127.0.0.1', family: 4 }
+        ]
+      })
+    ).rejects.toMatchObject({ code: 'SSRF_BLOCKED' });
+  });
+
   it('blocks redirects to private/disallowed hosts, enforces maxBytes, sends credentials:omit, and fails over mirrors', async () => {
     const publicDns = async () => [{ address: '93.184.216.34', family: 4 }];
     const allowed = new Set(['upstream-wp.example', 'mirror2-wp.example']);

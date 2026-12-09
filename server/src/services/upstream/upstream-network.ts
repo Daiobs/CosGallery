@@ -176,7 +176,11 @@ function isBlockedIpv4(ip: string): boolean {
   if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 IETF protocol
   if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 TEST-NET-1
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 private
-  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmark
+  // Note: 198.18.0.0/15 (RFC 2544) is intentionally permitted after DNS lookup of
+  // an allowlisted public HTTPS hostname because desktop TUN proxies (Clash / Mihomo /
+  // Sing-box / Surge) allocate Fake-IP addresses from 198.18.0.0/15 while enforcing
+  // outbound HTTPS TLS verification for the real remote host. Raw IP literals remain
+  // rejected before DNS lookup by net.isIP(hostname) !== 0.
   if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2
   if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 TEST-NET-3
   if (a >= 224) return true; // multicast / reserved / broadcast
