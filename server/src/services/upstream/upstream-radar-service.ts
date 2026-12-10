@@ -217,6 +217,11 @@ export interface ReconciledUpstreamEntry {
   legacyCostuanCoMigrationCount: number;
   candidates: ReconciledLocalCandidate[];
   collectionUrl: string | null;
+  stagingTaskId?: number | null;
+  stagingBatchId?: string | null;
+  stagingStatus?: string | null;
+  unpackJobId?: number | null;
+  unpackStatus?: string | null;
 }
 
 export const HWM_BACKLOG_REASON_PREFIX = 'HWM_BACKLOG:';
@@ -1468,6 +1473,38 @@ export class UpstreamRadarService {
     source_collection_id: string;
     wp_post_id: number;
   }): boolean {
+    if (tableExists(this.db, 'upstream_staging_tasks')) {
+      const activeStaging = this.db
+        .prepare(
+          `SELECT id FROM upstream_staging_tasks
+           WHERE subscription_id=? AND status IN ('pending','claimed','staged','downloaded','unpacking','unpacked')
+           LIMIT 1`
+        )
+        .get(existing.id) as { id: number } | undefined;
+      if (activeStaging) {
+        throw new UpstreamRadarError(
+          '该订阅存在进行中的暂存任务，请先完成或取消相关批次后再移除订阅。',
+          'ACTIVE_STAGING_TASK',
+          409
+        );
+      }
+    }
+    if (tableExists(this.db, 'upstream_unpack_jobs')) {
+      const activeUnpack = this.db
+        .prepare(
+          `SELECT id FROM upstream_unpack_jobs
+           WHERE subscription_id=? AND status IN ('queued','unpacking','unpacked')
+           LIMIT 1`
+        )
+        .get(existing.id) as { id: number } | undefined;
+      if (activeUnpack) {
+        throw new UpstreamRadarError(
+          '该订阅存在进行中或待入库的解包记录，请先处理后再移除订阅。',
+          'ACTIVE_UNPACK_JOB',
+          409
+        );
+      }
+    }
     let cleanedEmptyCollection = false;
     // Deleting the subscription cascades only to upstream_catalog_entries (snapshot table).
     this.db.prepare('DELETE FROM upstream_subscriptions WHERE id=?').run(existing.id);
@@ -2426,6 +2463,48 @@ export class UpstreamRadarService {
         .all(...chunk) as Array<{ id: number; folder_id: number; source_path: string }>;
       for (const p of rows) {
         livePostIdByPathKey.set(`${p.folder_id}::${p.source_path.replaceAll('\\', '/')}`, p.id);
+      }
+    }
+
+    // 13. Batch load active multi-source staging tasks & unpack jobs for subscribed entries (O(1) queries)
+    const activeStagingByEntryId = new Map<number, { id: number; batchId: string; status: string }>();
+    const activeUnpackByEntryId = new Map<number, { id: number; status: string }>();
+    if (options.includeBuckets && subscriptionIds.length > 0) {
+      if (tableExists(this.db, 'upstream_staging_tasks')) {
+        for (const chunk of chunkArray(subscriptionIds, SQLITE_IN_CHUNK_SIZE)) {
+          const ph = chunk.map(() => '?').join(',');
+          const rows = this.db
+            .prepare(
+              `SELECT id, entry_id, batch_id, status
+               FROM upstream_staging_tasks
+               WHERE subscription_id IN (${ph})
+                 AND status IN ('pending','claimed','staged','downloaded','unpacking','unpacked')`
+            )
+            .all(...chunk) as Array<{ id: number; entry_id: number; batch_id: string; status: string }>;
+          for (const row of rows) {
+            activeStagingByEntryId.set(row.entry_id, { id: row.id, batchId: row.batch_id, status: row.status });
+          }
+        }
+      }
+      if (tableExists(this.db, 'upstream_unpack_jobs')) {
+        for (const chunk of chunkArray(subscriptionIds, SQLITE_IN_CHUNK_SIZE)) {
+          const ph = chunk.map(() => '?').join(',');
+          const rows = this.db
+            .prepare(
+              `SELECT id, entry_id, status
+               FROM upstream_unpack_jobs
+               WHERE subscription_id IN (${ph})
+                 AND entry_id IS NOT NULL
+                 AND status IN ('queued','unpacking','unpacked')
+               ORDER BY id DESC`
+            )
+            .all(...chunk) as Array<{ id: number; entry_id: number; status: string }>;
+          for (const row of rows) {
+            if (!activeUnpackByEntryId.has(row.entry_id)) {
+              activeUnpackByEntryId.set(row.entry_id, { id: row.id, status: row.status });
+            }
+          }
+        }
       }
     }
 
@@ -3391,6 +3470,8 @@ export class UpstreamRadarService {
       fallbackMedia: ParsedMediaTail | null
     ) => {
       const ignoredMeta = parseIgnoredEntryMetadata(entry.metadata_json);
+      const staging = activeStagingByEntryId.get(entry.id);
+      const unpack = activeUnpackByEntryId.get(entry.id);
       return {
         entryId: entry.id,
         entryKey: entry.entry_key,
@@ -3407,7 +3488,20 @@ export class UpstreamRadarService {
         lastSeenAt: entry.last_seen_at,
         ignoredAt: ignoredMeta.ignoredAt,
         ignoredReason: ignoredMeta.ignoredReason,
-        collectionUrl
+        collectionUrl,
+        ...(staging
+          ? {
+              stagingTaskId: staging.id,
+              stagingBatchId: staging.batchId,
+              stagingStatus: staging.status
+            }
+          : {}),
+        ...(unpack
+          ? {
+              unpackJobId: unpack.id,
+              unpackStatus: unpack.status
+            }
+          : {})
       };
     };
 

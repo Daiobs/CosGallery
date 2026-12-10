@@ -152,6 +152,55 @@ describe('upstream-radar HTTP routes: validation, error mapping & summary/config
         method: 'POST',
         path: '/api/admin/upstream-radar/sources/ecytt/restore-historical-backlog',
         body: {}
+      },
+      {
+        method: 'POST',
+        path: '/api/admin/upstream-radar/staging/batches',
+        body: { entryIds: [1] }
+      },
+      {
+        method: 'POST',
+        path: '/api/admin/upstream-radar/staging/batches/2026-12-10-b01/cancel',
+        body: {}
+      },
+      {
+        method: 'POST',
+        path: '/api/admin/upstream-radar/staging/tasks/retry',
+        body: { batchId: '2026-12-10-b01' }
+      },
+      {
+        method: 'POST',
+        path: '/api/admin/upstream-radar/staging/deliveries/1/invalidate',
+        body: {}
+      },
+      {
+        method: 'PUT',
+        path: '/api/admin/upstream-radar/unpack/settings',
+        body: { unpackInboxRoot: '/tmp/unpack' }
+      },
+      {
+        method: 'POST',
+        path: '/api/admin/upstream-radar/unpack/passwords',
+        body: { source: 'ecytt', label: 'test', password: 'synthetic-password' }
+      },
+      {
+        method: 'DELETE',
+        path: '/api/admin/upstream-radar/unpack/passwords/pw-1'
+      },
+      {
+        method: 'POST',
+        path: '/api/admin/upstream-radar/unpack/execute',
+        body: { mode: 'staging', stagingTaskId: 1, archivePath: '/tmp/291' }
+      },
+      {
+        method: 'POST',
+        path: '/api/admin/upstream-radar/unpack/execute-batch',
+        body: { items: [{ mode: 'staging', stagingTaskId: 1, archivePath: '/tmp/291' }] }
+      },
+      {
+        method: 'POST',
+        path: '/api/admin/upstream-radar/unpack/jobs/1/retry-cleanup',
+        body: {}
       }
     ];
 

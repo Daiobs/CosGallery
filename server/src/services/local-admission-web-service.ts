@@ -4,8 +4,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { appConfig } from '../config/env.js';
+import { UPSTREAM_UNPACK_SETTINGS_SETTING_KEY } from '../constants/app-setting-keys.js';
 import { databaseManager } from '../db/database.js';
-import { LocalFolderAdmissionService, admissionPlanSchema, type AdmissionPlan } from './local-folder-admission-service.js';
+import { LocalFolderAdmissionService, admissionPlanSchema, type AdmissionPlan, type AdmissionUpstreamOrigin } from './local-folder-admission-service.js';
 import { localIngestSettingsService } from './local-ingest-settings-service.js';
 import {
   assertPathInsideCanonicalLocalIngestRoot,
@@ -113,7 +114,8 @@ type Summary = {key:string;sourceRelativePath:string;targetPath:string;displayTi
   scopeReviewRequired?:boolean;
   reviewIssues?:('title_exact'|'title_similar'|'multiple_candidates'|'existing_path'|'target_conflict'|'structure'|'read_error'|'batch_candidate')[];candidatesTruncated?:boolean;
   peerCandidates?:AdmissionPeerCandidate[];peerCandidatesTruncated?:boolean;peerClusterId?:string;mediaManifestSignature?:string|null;
-  structureWarnings?:string[];structureSummary?:AdmissionStructureSummary;needsBoundaryReview?:boolean;previewSamples?:AdmissionPreviewSamples;reviewFingerprint?:string};
+  structureWarnings?:string[];structureSummary?:AdmissionStructureSummary;needsBoundaryReview?:boolean;previewSamples?:AdmissionPreviewSamples;reviewFingerprint?:string;
+  upstreamOrigin?:AdmissionUpstreamOrigin};
 export interface SuspectedAdvertisementCandidate {
   filename: string;
   normalizedFilename: string;
@@ -652,11 +654,27 @@ export class LocalAdmissionWebService {
   }
   private creator(id:number) {const c=this.db.prepare('SELECT id,canonical_name name FROM archive_catalog_creators WHERE id=? AND is_active=1').get(id) as {id:number;name:string}|undefined;
     if(!c)throw new AdmissionWebError('规范博主不存在或已停用',404);return c;}
+  private storedUnpackInboxRoot(): string | undefined {
+    try {
+      const row = this.db.prepare('SELECT value FROM app_settings WHERE key=?').get(UPSTREAM_UNPACK_SETTINGS_SETTING_KEY) as { value?: string } | undefined;
+      if (row?.value) {
+        const parsed = JSON.parse(row.value) as { unpackInboxRoot?: unknown };
+        if (typeof parsed.unpackInboxRoot === 'string' && parsed.unpackInboxRoot.trim().length > 0) {
+          return parsed.unpackInboxRoot.trim();
+        }
+      }
+    } catch {
+      // Ignore malformed optional unpack setting.
+    }
+    return undefined;
+  }
+
   private async validateRoot(root=this.storedPrimaryWaitingRoot(), targetGalleryRoot=this.galleryRoot) {
     await strictDirectory(root);await strictDirectory(targetGalleryRoot);
     const settings=localIngestSettingsService.get();
-    for(const other of [targetGalleryRoot,this.galleryRoot,settings.inboxRoot,settings.processingRoot]){
-      if(isSameOrNestedPath(root,other)||isSameOrNestedPath(other,root))throw new AdmissionWebError('已解压等待区必须与正式图库、压缩包等待区和处理中目录独立');
+    const unpackInboxRoot=this.storedUnpackInboxRoot();
+    for(const other of [targetGalleryRoot,this.galleryRoot,settings.inboxRoot,settings.processingRoot,...(unpackInboxRoot?[unpackInboxRoot]:[])]){
+      if(isSameOrNestedPath(root,other)||isSameOrNestedPath(other,root))throw new AdmissionWebError('已解压等待区必须与正式图库、压缩包等待区、原始压缩包区和处理中目录独立');
     }
     if (
       appConfig.backupRoot &&
@@ -670,6 +688,7 @@ export class LocalAdmissionWebService {
       buildAppStorageTopologySnapshot({
         galleryRoot: targetGalleryRoot,
         inboxRoot: settings.inboxRoot,
+        unpackInboxRoot,
         processingRoot: settings.processingRoot,
         waitingRoot: root,
         backupRoot: null
@@ -1223,6 +1242,37 @@ export class LocalAdmissionWebService {
     const id=randomUUID(),items:{summary:Summary;preview:PreviewItem|null}[]=[];let creatorDirectory='';
     const adMatcher=loadAdvertisementRulesSnapshot(this.db);
     const titleCandidates=new LocalAdmissionTitleCandidates(this.db,scope.creatorId);
+    const upstreamOriginsByWorkDir=new Map<string,AdmissionUpstreamOrigin>();
+    if(tableExists(this.db,'upstream_unpack_jobs')){
+      const unpackRows=this.db.prepare(
+        `SELECT j.id, j.staging_task_id, j.subscription_id, j.entry_id, j.source,
+                j.waiting_parent_name, j.waiting_work_dir_name,
+                e.source_order, e.clean_title AS entry_title
+         FROM upstream_unpack_jobs j
+         LEFT JOIN upstream_catalog_entries e ON e.id = j.entry_id
+         WHERE j.creator_id = ? AND j.status = 'unpacked'
+           AND j.waiting_parent_name IS NOT NULL AND j.waiting_work_dir_name IS NOT NULL
+         ORDER BY j.id DESC`
+      ).all(scope.creatorId) as Array<{
+        id:number;staging_task_id:number|null;subscription_id:number|null;entry_id:number|null;source:string;
+        waiting_parent_name:string;waiting_work_dir_name:string;source_order:number|null;entry_title:string|null;
+      }>;
+      for(const row of unpackRows){
+        if(dirLookupKey(row.waiting_parent_name)!==dirLookupKey(scope.parent))continue;
+        const workKey=dirLookupKey(row.waiting_work_dir_name);
+        if(!upstreamOriginsByWorkDir.has(workKey)){
+          upstreamOriginsByWorkDir.set(workKey,{
+            unpackJobId:Number(row.id),
+            stagingTaskId:row.staging_task_id==null?null:Number(row.staging_task_id),
+            subscriptionId:row.subscription_id==null?null:Number(row.subscription_id),
+            entryId:row.entry_id==null?null:Number(row.entry_id),
+            source:row.source,
+            sourceOrder:row.source_order==null?null:Number(row.source_order),
+            entryTitle:row.entry_title??null
+          });
+        }
+      }
+    }
     const choiceCache=new Map<number,AdmissionWorkChoice|null>();
     const getChoice=(workId:number)=>{if(!choiceCache.has(workId))choiceCache.set(workId,this.workChoice(workId,scope.creatorId));return choiceCache.get(workId);};
     for(const name of scope.directories){
@@ -1256,12 +1306,14 @@ export class LocalAdmissionWebService {
         if(warnings.length)reviewIssues.push('structure');
         const group:Summary['group']=warnings.length||item.review.conflicts.length||matching.length>1?'D':item.review.existingRelations.length?'C':
           candidates.length===1?(candidates[0]!.matchEvidence.level==='exact'?'B':'C'):'A';
+        const upstreamOrigin=upstreamOriginsByWorkDir.get(dirLookupKey(name));
         items.push({preview:item,summary:{key:item.key,sourceRelativePath:name,targetPath:item.targetPath,displayTitle:item.displayTitle,group,
           summary:{...item.review.summary,netImages:structure.netImages,adImages:structure.adImages,adOther:structure.adOther,netBytes:structure.netBytes},
           candidates,candidatesTruncated,reviewIssues,conflicts:item.review.conflicts,ads:advertisementCandidates(item.manifest,adMatcher),
           advertisementRulesVersion,advertisementRulesSignature:adMatcher.signature,
           mediaManifestSignature:computeMediaManifestSignature(item.manifest,adMatcher),
           structureSummary:structure.structureSummary,
+          ...(upstreamOrigin?{upstreamOrigin}:{}),
           ...(warnings.length?{structureWarnings:warnings,needsBoundaryReview:true}:{})}});
       } catch(e) {items.push({preview:null,summary:{key:randomUUID(),sourceRelativePath:name,targetPath:'',displayTitle:name,group:'D',
         summary:{images:0,videos:0,other:0,bytes:0,netImages:0,adImages:0,adOther:0,netBytes:0},candidates:[],reviewIssues:['read_error'],candidatesTruncated:false,conflicts:[message(e)],ads:[]}});}
@@ -2227,7 +2279,9 @@ export class LocalAdmissionWebService {
         return {sourceWorkId,taskIds:tasks.map(t=>Number(t.id)),reason:'用户在网页确认该具体来源与所选作品对应，并接受现有本地版本'};
       });
       const {review,...base}=preview;
-      items.push({...base,identity,displayTitle:title,reason,localOnly:false,acceptExistingVersion:request.acceptExistingVersion,primary:action.primary,approvedAds:action.approvedAds,acceptVersions});
+      const savedSummary=row.summary_json?(JSON.parse(String(row.summary_json)) as Summary):null;
+      const upstreamOrigin=savedSummary?.upstreamOrigin;
+      items.push({...base,identity,displayTitle:title,reason,localOnly:false,acceptExistingVersion:request.acceptExistingVersion,primary:action.primary,approvedAds:action.approvedAds,acceptVersions,...(upstreamOrigin?{upstreamOrigin}:{})});
       visiting.delete(key);visited.add(key);
     };
     for(const row of selected)add(String(row.item_key));
@@ -2358,5 +2412,11 @@ export class LocalAdmissionWebService {
   private assertCreatorIdle(creatorId:number) {
     if(this.db.prepare(`SELECT t.id FROM archive_catalog_download_tasks t JOIN archive_catalog_source_works s ON s.id=t.source_work_id
       JOIN archive_catalog_works w ON w.id=s.work_id WHERE w.creator_id=? AND t.status IN ('claimed','downloading') LIMIT 1`).get(creatorId))throw new AdmissionWebError('当前博主有活动领取或下载任务，请等待完成');
+    if(tableExists(this.db,'upstream_staging_tasks')&&this.db.prepare(
+      `SELECT id FROM upstream_staging_tasks WHERE creator_id=? AND status IN ('claimed','unpacking') LIMIT 1`
+    ).get(creatorId))throw new AdmissionWebError('当前博主有活动上游转存或解包任务，请等待完成');
+    if(tableExists(this.db,'upstream_unpack_jobs')&&this.db.prepare(
+      `SELECT id FROM upstream_unpack_jobs WHERE creator_id=? AND status='unpacking' LIMIT 1`
+    ).get(creatorId))throw new AdmissionWebError('当前博主有正在执行的解包任务，请等待完成');
   }
 }

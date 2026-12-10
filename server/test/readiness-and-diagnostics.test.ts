@@ -113,7 +113,7 @@ describe.sequential('W2-S2B & NEW-11 startup handoff, readiness probe, and admin
         schemaSignature: string;
       };
       expect(stamp.version).toBe(1);
-      expect(stamp.latestMigrationVersion).toBe('000039');
+      expect(stamp.latestMigrationVersion).toBe('000040');
       expect(stamp.schemaSignature).toMatch(/^[a-f0-9]{64}$/);
 
       // 2. Armed server startup (simulating index.ts -> databaseManager.connection) skips duplicate integrity_check

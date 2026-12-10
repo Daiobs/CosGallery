@@ -11,8 +11,13 @@ import {
   readRecoveryPoints,
   type RecoveryStorageSummary
 } from './application-recovery-core.js';
+import {
+  UPSTREAM_UNPACK_PASSWORDS_SETTING_KEY,
+  UPSTREAM_UNPACK_SETTINGS_SETTING_KEY
+} from '../constants/app-setting-keys.js';
 import { diskSpaceGuard, estimateSqliteTotalBytesSync, InsufficientDiskSpaceError } from './disk-space-guard.js';
 import { LocalIngestPasswordStore } from './local-ingest-password-store.js';
+import { verifyUpstreamPasswordVaultSnapshot } from './upstream/upstream-password-crypto.js';
 import { hardenPrivateDirectory } from '../utils/private-fs-acl.js';
 import { getCurrentProcessIdentity, isLockOwnerAlive, type LockOwnerDescriptor, type ProcessIdentity } from '../utils/process-identity.js';
 import {
@@ -226,6 +231,11 @@ function validateSnapshotConfiguration(
       try { new LocalIngestPasswordStore(path.join(partial, 'private')).decrypt(password); }
       catch { return fail('RECOVERY_KEY_MISMATCH', '副本中的加密配置缺少匹配密钥，恢复点未发布。'); }
     }
+    const upstreamPasswords = get(UPSTREAM_UNPACK_PASSWORDS_SETTING_KEY);
+    if (typeof upstreamPasswords === 'string') {
+      try { verifyUpstreamPasswordVaultSnapshot(upstreamPasswords, path.join(partial, 'private')); }
+      catch { return fail('RECOVERY_KEY_MISMATCH', '副本中的多源解包密码本缺少匹配密钥，恢复点未发布。'); }
+    }
     const setting = get('local_ingest.settings');
     if (typeof setting === 'string') {
       let parsed: Record<string, unknown>;
@@ -234,6 +244,14 @@ function validateSnapshotConfiguration(
     }
     const waiting = get('local-admission.waiting-root.v1');
     if (typeof waiting === 'string' && waiting) roots.push(waiting);
+    const upstreamUnpackSettings = get(UPSTREAM_UNPACK_SETTINGS_SETTING_KEY);
+    if (typeof upstreamUnpackSettings === 'string') {
+      let parsed: Record<string, unknown>;
+      try { parsed = JSON.parse(upstreamUnpackSettings); } catch { return fail('RECOVERY_CONFIGURATION_INVALID', '副本配置无法验证，恢复点未发布。'); }
+      if (typeof parsed.unpackInboxRoot === 'string' && parsed.unpackInboxRoot.trim()) {
+        roots.push(parsed.unpackInboxRoot.trim());
+      }
+    }
     validateRecoveryRoot({ ...config, forbiddenRoots: [...config.forbiddenRoots, ...roots] });
     // A validated stored password or explicit disabled decision takes precedence
     // over the environment, exactly as LocalIngestSettingsService.passwordState.

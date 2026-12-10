@@ -20,6 +20,9 @@
         </div>
         <div class="item-title-meta">
           <small>{{ item.group }} · {{ admissionGroups[item.group] }}</small>
+          <div v-if="item.upstreamOrigin" class="upstream-origin-badge" data-test="admission-upstream-origin-badge">
+            {{ item.upstreamOrigin.source }} · {{ item.upstreamOrigin.sourceOrder != null ? `NO.${String(item.upstreamOrigin.sourceOrder).padStart(3, '0')}` : '上游解包' }} · 入库后自动核销雷达
+          </div>
           <h3>{{ item.displayTitle }}</h3>
           <p class="path">{{ item.sourceRelativePath }}</p>
         </div>
@@ -281,7 +284,8 @@ function changeKind(event:Event){if(props.locked)return;const value=(event.targe
 function selectWork(work:AdmissionWork){if(props.locked)return;model.value={...admissionAction(props.item,'existing',model.value),workId:work.workId,reason:'用户在确认页选择对应已有作品'};showPicker.value=false;emit('select-work',work);emit('change');}
 </script>
 <style scoped>
-.review-issues{display:flex;flex-wrap:wrap;gap:.4rem;list-style:none;padding:0}.review-issues li,.match-label,.count-compare,.peer-status-badge,.archive-badge{font-size:.76rem;border:1px solid #aa773344;padding:.18rem .45rem;border-radius:.3rem;display:inline-block}
+.review-issues{display:flex;flex-wrap:wrap;gap:.4rem;list-style:none;padding:0}.review-issues li,.match-label,.count-compare,.peer-status-badge,.archive-badge,.upstream-origin-badge{font-size:.76rem;border:1px solid #aa773344;padding:.18rem .45rem;border-radius:.3rem;display:inline-block}
+.upstream-origin-badge{margin:.2rem 0;border-color:#2c8a4b55;background:#2c8a4b14;color:#216b3a;font-weight:600}
 .count-compare{border-color:#5b7fb844;background:#5b7fb810}.count-compare.exact{border-color:#2c8a4b55;background:#2c8a4b14;color:#216b3a}.peer-status-badge{border-color:#7764b044;background:#7764b012}.archive-badge{border-color:#bb443355;background:#bb443314;color:#992e22}
 .structure-breakdown{margin:.65rem 0;padding:.7rem .8rem;border:1px solid #8883;border-radius:.55rem;background:rgba(136,136,136,.06)}.structure-breakdown.layout-root_images_single_video_dir{border-color:#2c8a4b44;background:#2c8a4b0a}.structure-header{display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap;font-size:.82rem}.structure-chips{display:flex;flex-wrap:wrap;gap:.45rem;margin-top:.5rem}.structure-chip{font-size:.78rem;padding:.25rem .55rem;border:1px solid #8883;border-radius:.4rem;background:var(--bg,#fafafa)}.structure-chip small{display:inline;margin-left:.35rem;opacity:.7}.structure-more{margin:.45rem 0 0;font-size:.8rem}.structure-more-list{list-style:none;padding:.35rem 0 0;margin:0;display:grid;gap:.25rem}
 .item-metrics{text-align:right;font-size:.85rem}.ad-count-note{color:#996211;opacity:.92}.ad-readonly-note{margin:.35rem 0}

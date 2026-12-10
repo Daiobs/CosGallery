@@ -5,7 +5,8 @@ import { z } from 'zod';
 
 import {
   LOCAL_INGEST_ALLOWLIST_SETTING_KEY,
-  LOCAL_INGEST_SETTINGS_SETTING_KEY
+  LOCAL_INGEST_SETTINGS_SETTING_KEY,
+  UPSTREAM_UNPACK_SETTINGS_SETTING_KEY
 } from '../constants/app-setting-keys.js';
 import { appConfig } from '../config/env.js';
 import { appSettingsRepository } from '../db/repositories.js';
@@ -232,17 +233,33 @@ export class LocalIngestSettingsService {
 
   private buildTopologySnapshot(
     settings: Pick<LocalIngestSettings, 'libraryRoot' | 'inboxRoot' | 'processingRoot'>,
-    explicitWaitingRoot?: string
+    explicitWaitingRoot?: string,
+    explicitUnpackInboxRoot?: string
   ): StorageTopologySnapshot {
     const storedWaitingRoot = this.repository.get(LOCAL_ADMISSION_WAITING_ROOT_SETTING_KEY);
     const waitingRoot =
       explicitWaitingRoot !== undefined
         ? explicitWaitingRoot
         : (typeof storedWaitingRoot === 'string' && storedWaitingRoot.trim().length > 0 ? storedWaitingRoot : undefined);
+    let unpackInboxRoot = explicitUnpackInboxRoot;
+    if (unpackInboxRoot === undefined) {
+      const storedUnpackRaw = this.repository.get(UPSTREAM_UNPACK_SETTINGS_SETTING_KEY);
+      if (typeof storedUnpackRaw === 'string' && storedUnpackRaw.trim().length > 0) {
+        try {
+          const parsed = JSON.parse(storedUnpackRaw) as { unpackInboxRoot?: unknown };
+          if (typeof parsed.unpackInboxRoot === 'string' && parsed.unpackInboxRoot.trim().length > 0) {
+            unpackInboxRoot = parsed.unpackInboxRoot.trim();
+          }
+        } catch {
+          // Ignore malformed optional unpack setting.
+        }
+      }
+    }
     return buildAppStorageTopologySnapshot({
       ...this.topologyContext,
       galleryRoot: this.expectedGalleryRoot,
       inboxRoot: settings.inboxRoot,
+      unpackInboxRoot,
       processingRoot: settings.processingRoot,
       waitingRoot
     });
@@ -315,6 +332,7 @@ export class LocalIngestSettingsService {
         scanErrorReportDir: base.scanErrorReportDir,
         backupRoot: base.backupRoot,
         globalInboxRoot: base.inboxRoot,
+        globalUnpackInboxRoot: base.unpackInboxRoot,
         globalProcessingRoot: base.processingRoot,
         globalWaitingRoot: base.waitingRoot
       });
@@ -343,6 +361,7 @@ export class LocalIngestSettingsService {
         scanErrorReportDir: base.scanErrorReportDir,
         backupRoot: base.backupRoot,
         globalInboxRoot: base.inboxRoot,
+        globalUnpackInboxRoot: base.unpackInboxRoot,
         globalProcessingRoot: base.processingRoot,
         globalWaitingRoot: base.waitingRoot
       });

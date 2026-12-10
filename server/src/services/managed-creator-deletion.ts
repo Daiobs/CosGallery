@@ -24,7 +24,9 @@ const labels: Record<string, string> = {
   local_admission_web_collections: '集中入库记录', local_review_web_sessions: '网页审核记录',
   source_evidence_pages: '来源资料页面', source_evidence_observations: '来源资料观察记录',
   source_evidence_identity_decisions: '来源归属决定', source_evidence_admission_links: '来源接纳关联',
-  upstream_subscriptions: '上游更新订阅', upstream_catalog_entries: '上游更新快照条目'
+  upstream_subscriptions: '上游更新订阅', upstream_catalog_entries: '上游更新快照条目',
+  upstream_collection_deliveries: '上游合集分享档案缓存', upstream_staging_batches: '上游多源暂存批次',
+  upstream_staging_tasks: '上游多源暂存任务', upstream_unpack_jobs: '上游安全解包记录'
 };
 const normalizedKey = (key: string) => key.replaceAll('_', '').toLowerCase();
 

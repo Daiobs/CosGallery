@@ -35,3 +35,6 @@ export const ARCHIVE_CATALOG_INBOX_ROOT_SETTING_KEY = 'archive_catalog.inbox_roo
 export const ARCHIVE_CATALOG_LAST_REFRESH_AT_SETTING_KEY = 'archive_catalog.last_refresh_at';
 export const LOCAL_INGEST_SETTINGS_SETTING_KEY = 'local_ingest.settings';
 export const LOCAL_INGEST_ALLOWLIST_SETTING_KEY = 'local_ingest.allowlist';
+export const UPSTREAM_UNPACK_SETTINGS_SETTING_KEY = 'upstream_unpack.settings.v1';
+export const UPSTREAM_UNPACK_PASSWORDS_SETTING_KEY = 'upstream_unpack.passwords.v1';
+export const UPSTREAM_STAGING_CLOUD_ROOT_SETTING_KEY = 'upstream_staging.cloud_root.v1';

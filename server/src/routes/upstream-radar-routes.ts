@@ -14,8 +14,23 @@ import {
   type ShutdownCoordinator
 } from '../services/shutdown-coordinator.js';
 import { storageService } from '../services/storage-service.js';
+import { StorageTopologyError } from '../services/storage-topology-validator.js';
+import { InsufficientDiskSpaceError } from '../services/disk-space-guard.js';
+import { ArchiveSafetyError } from '../utils/archive-safety.js';
+import {
+  SafeArchiveUnpacker,
+  SafeArchiveUnpackError,
+  type SafeArchiveUnpackerOptions,
+  type UpstreamUnpackJobStatus
+} from '../services/upstream/safe-archive-unpacker.js';
 import { UpstreamNetworkError } from '../services/upstream/upstream-network.js';
+import { UpstreamPasswordVault, UpstreamPasswordVaultError } from '../services/upstream/upstream-password-vault.js';
 import { UpstreamRadarError, UpstreamRadarService } from '../services/upstream/upstream-radar-service.js';
+import {
+  UpstreamStagingError,
+  UpstreamStagingService,
+  type UpstreamBatchStatus
+} from '../services/upstream/upstream-staging-service.js';
 import { VolumeAvailabilityError } from '../services/volume-resolver.js';
 
 const positiveId = z.coerce.number().int().positive();
@@ -31,6 +46,9 @@ const syncRequestSchema = z
 export interface UpstreamRadarRouterOptions {
   shutdownCoordinator?: Pick<ShutdownCoordinator, 'assertNotDraining' | 'signal'>;
   storage?: Parameters<typeof assertStoragePersistentWritable>[0];
+  db?: import('node:sqlite').DatabaseSync;
+  unpackerOptions?: Omit<SafeArchiveUnpackerOptions, 'db'>;
+  passwordVaultPrivateRoot?: string;
 }
 
 export function createUpstreamRadarRouter(
@@ -43,15 +61,27 @@ export function createUpstreamRadarRouter(
   let instance = service;
   let connection: import('node:sqlite').DatabaseSync | undefined;
 
+  const resolveDb = () =>
+    options.db ?? (service as unknown as { db?: import('node:sqlite').DatabaseSync } | undefined)?.db ?? databaseManager.connection;
+
   const current = () => {
     if (service) return service;
-    const db = databaseManager.connection;
+    const db = resolveDb();
     if (db !== connection) {
       connection = db;
       instance = new UpstreamRadarService(db);
     }
     return instance!;
   };
+
+  const currentStaging = () => new UpstreamStagingService(resolveDb());
+  const currentPasswordVault = () => new UpstreamPasswordVault(resolveDb(), options.passwordVaultPrivateRoot);
+  const currentUnpacker = () =>
+    new SafeArchiveUnpacker({
+      ...options.unpackerOptions,
+      db: resolveDb(),
+      passwordVault: options.unpackerOptions?.passwordVault ?? currentPasswordVault()
+    });
 
   const settingsRead = requireCapability('canAccessSettings', 'Admin access is required.');
   const libraryManage = requireCapability('canManageLibrary', 'Admin access is required.');
@@ -208,6 +238,193 @@ export function createUpstreamRadarRouter(
     }
   );
 
+  // Multi-source upstream staging batch & delivery cache admin routes
+  const batchStatusFilter = z.enum(['open', 'staging', 'staged', 'downloaded', 'completed', 'cancelled']);
+  const batchIdParam = z.string().trim().min(1).max(80);
+
+  router.get('/staging/batches', settingsRead, (req, res) => {
+    const status =
+      typeof req.query.status === 'string' && req.query.status.trim()
+        ? (batchStatusFilter.parse(req.query.status.trim()) as UpstreamBatchStatus)
+        : undefined;
+    const limit =
+      typeof req.query.limit === 'string' && req.query.limit.trim()
+        ? z.coerce.number().int().min(1).max(100).parse(req.query.limit)
+        : 30;
+    res.json({ batches: currentStaging().listBatches({ status, limit }) });
+  });
+
+  router.post(
+    '/staging/batches',
+    libraryManage,
+    guardPersistentWrite('create upstream staging batch'),
+    (req, res) => {
+      res.status(201).json(currentStaging().createOrAppendBatch(req.body));
+    }
+  );
+
+  router.post(
+    '/staging/batches/:id/cancel',
+    libraryManage,
+    guardPersistentWrite('cancel upstream staging batch'),
+    (req, res) => {
+      const batchId = batchIdParam.parse(req.params.id);
+      res.json(currentStaging().cancelBatch(batchId));
+    }
+  );
+
+  router.post(
+    '/staging/tasks/retry',
+    libraryManage,
+    guardPersistentWrite('retry upstream staging tasks'),
+    (req, res) => {
+      res.json(currentStaging().retryTasks(req.body));
+    }
+  );
+
+  router.get('/staging/deliveries', settingsRead, (req, res) => {
+    const source =
+      typeof req.query.source === 'string' && req.query.source.trim()
+        ? sourceParam.parse(req.query.source.trim())
+        : undefined;
+    const creatorId =
+      typeof req.query.creatorId === 'string' && req.query.creatorId.trim()
+        ? positiveId.parse(req.query.creatorId)
+        : undefined;
+    res.json({ deliveries: currentStaging().listDeliveries({ source, creatorId }) });
+  });
+
+  router.post(
+    '/staging/deliveries/:subscriptionId/invalidate',
+    libraryManage,
+    guardPersistentWrite('invalidate upstream delivery cache'),
+    (req, res) => {
+      const subId = positiveId.parse(req.params.subscriptionId);
+      res.json({ delivery: currentStaging().invalidateDelivery(subId, req.body) });
+    }
+  );
+
+  // Safe multi-source archive unpack console & write-only password vault routes
+  const unpackJobStatusFilter = z.enum(['queued', 'unpacking', 'unpacked', 'ingested', 'failed', 'cancelled']);
+
+  router.get('/unpack/settings', settingsRead, (_req, res) => {
+    res.json(currentUnpacker().getSettings());
+  });
+
+  router.put(
+    '/unpack/settings',
+    libraryManage,
+    guardPersistentWrite('update upstream unpack settings'),
+    (req, res) => {
+      res.json(currentUnpacker().saveSettings(req.body));
+    }
+  );
+
+  router.get('/unpack/validate', settingsRead, async (_req, res) => {
+    res.json(await currentUnpacker().validateEnvironment());
+  });
+
+  router.get('/unpack/passwords', settingsRead, (req, res) => {
+    const source =
+      typeof req.query.source === 'string' && req.query.source.trim()
+        ? sourceParam.parse(req.query.source.trim())
+        : undefined;
+    res.json({ items: currentPasswordVault().listEntries(source) });
+  });
+
+  router.post(
+    '/unpack/passwords',
+    libraryManage,
+    guardPersistentWrite('add upstream unpack password'),
+    (req, res) => {
+      res.status(201).json({ item: currentPasswordVault().addEntry(req.body) });
+    }
+  );
+
+  router.delete(
+    '/unpack/passwords/:id',
+    libraryManage,
+    guardPersistentWrite('remove upstream unpack password'),
+    (req, res) => {
+      const id = z.string().trim().min(1).max(120).parse(req.params.id);
+      res.json(currentPasswordVault().removeEntry(id));
+    }
+  );
+
+  router.post('/unpack/scan', settingsRead, async (_req, res) => {
+    res.json(await currentUnpacker().scanInbox());
+  });
+
+  router.post(
+    '/unpack/execute',
+    libraryManage,
+    guardPersistentWrite('unpack upstream archive'),
+    async (req, res) => {
+      const job = await currentUnpacker().unpackItem(req.body);
+      res.status(201).json({ job });
+    }
+  );
+
+  router.post(
+    '/unpack/execute-batch',
+    libraryManage,
+    guardPersistentWrite('batch unpack upstream archives'),
+    async (req, res) => {
+      const body = z.object({ items: z.array(z.unknown()).min(1).max(100) }).strict().parse(req.body);
+      const unpacker = currentUnpacker();
+      const results: Array<{ ok: true; job: unknown } | { ok: false; code: string; message: string; index: number }> = [];
+      for (const [index, item] of body.items.entries()) {
+        try {
+          const job = await unpacker.unpackItem(item);
+          results.push({ ok: true, job });
+        } catch (error) {
+          const code =
+            error instanceof SafeArchiveUnpackError || error instanceof ArchiveSafetyError
+              ? error.code
+              : 'UNPACK_FAILED';
+          results.push({
+            ok: false,
+            code,
+            message: error instanceof Error ? error.message : String(error),
+            index
+          });
+        }
+      }
+      res.json({
+        results,
+        succeededCount: results.filter((r) => r.ok).length,
+        failedCount: results.filter((r) => !r.ok).length
+      });
+    }
+  );
+
+  router.get('/unpack/jobs', settingsRead, (req, res) => {
+    const status =
+      typeof req.query.status === 'string' && req.query.status.trim()
+        ? (unpackJobStatusFilter.parse(req.query.status.trim()) as UpstreamUnpackJobStatus)
+        : undefined;
+    const creatorId =
+      typeof req.query.creatorId === 'string' && req.query.creatorId.trim()
+        ? positiveId.parse(req.query.creatorId)
+        : undefined;
+    const limit =
+      typeof req.query.limit === 'string' && req.query.limit.trim()
+        ? z.coerce.number().int().min(1).max(200).parse(req.query.limit)
+        : 50;
+    res.json({ jobs: currentUnpacker().listJobs({ status, creatorId, limit }) });
+  });
+
+  router.post(
+    '/unpack/jobs/:id/retry-cleanup',
+    libraryManage,
+    guardPersistentWrite('retry upstream unpack source cleanup'),
+    async (req, res) => {
+      const jobId = positiveId.parse(req.params.id);
+      const job = await currentUnpacker().recycleCompletedJobSource(jobId);
+      res.json({ job });
+    }
+  );
+
   router.use((error: unknown, _req: Request, res: Response, next: NextFunction) => {
     if (error instanceof ServiceShuttingDownError) {
       res.status(error.status).json({
@@ -236,7 +453,35 @@ export function createUpstreamRadarRouter(
       });
       return;
     }
-    if (error instanceof UpstreamRadarError || error instanceof UpstreamNetworkError) {
+    if (
+      error instanceof UpstreamRadarError ||
+      error instanceof UpstreamNetworkError ||
+      error instanceof UpstreamStagingError ||
+      error instanceof SafeArchiveUnpackError ||
+      error instanceof UpstreamPasswordVaultError
+    ) {
+      res.status(error.status).json({
+        code: error.code,
+        message: error.message
+      });
+      return;
+    }
+    if (error instanceof ArchiveSafetyError) {
+      res.status(422).json({
+        code: error.code,
+        message: error.message
+      });
+      return;
+    }
+    if (error instanceof StorageTopologyError) {
+      res.status(error.status).json({
+        code: error.code,
+        message: error.message,
+        issues: error.issues
+      });
+      return;
+    }
+    if (error instanceof InsufficientDiskSpaceError) {
       res.status(error.status).json({
         code: error.code,
         message: error.message

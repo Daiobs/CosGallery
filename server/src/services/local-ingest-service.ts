@@ -65,10 +65,30 @@ import {
 } from '../utils/run-process.js';
 import { trustedSevenZip, type SevenZipRunOptions } from '../utils/trusted-seven-zip.js';
 import {
+  ArchiveSafetyError,
+  assertArchiveListingSafe,
+  assertSafeArchiveEntry,
+  DEFAULT_ARCHIVE_SAFETY_LIMITS,
+  discoverContentRoot,
+  isSymlinkOrReparseEntry,
+  parseSevenZipListingEntries,
+  sanitizeSecret,
+  type ArchiveSafetyLimits,
+  type ArchiveSafetySummary
+} from '../utils/archive-safety.js';
+import {
   LocalIngestDestinationError,
   LocalIngestDestinationService,
   type LocalIngestTargetPlan
 } from './local-ingest-destination-service.js';
+
+export {
+  assertArchiveListingSafe,
+  assertSafeArchiveEntry,
+  DEFAULT_ARCHIVE_SAFETY_LIMITS,
+  type ArchiveSafetyLimits,
+  type ArchiveSafetySummary
+};
 
 const SOURCE_ARCHIVE_EXTENSIONS = new Set(['.7z', '.7zz', '.zip']);
 const NESTED_ARCHIVE_EXTENSIONS = new Set(['.7z', '.7zz', '.zip', '.rar', '.tar', '.gz', '.bz2', '.xz']);
@@ -77,30 +97,6 @@ const VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv', '.ts']);
 const ADVERTISEMENT_EXTENSIONS = new Set(['.txt', '.html', '.htm', '.url']);
 const TEMPORARY_SUFFIXES = ['.crdownload', '.tmp', '.downloading', '.part'];
 const EXTRACTION_TIMEOUT_MS = 30 * 60 * 1000;
-const WINDOWS_RESERVED_DEVICE_NAME_PATTERN = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
-
-export interface ArchiveSafetyLimits {
-  maxTotalUncompressedBytes: number;
-  maxEntries: number;
-  maxSingleEntryBytes: number;
-  maxCompressionRatio: number;
-  compressionRatioThresholdBytes: number;
-}
-
-export const DEFAULT_ARCHIVE_SAFETY_LIMITS: Readonly<ArchiveSafetyLimits> = {
-  maxTotalUncompressedBytes: 32 * 1024 * 1024 * 1024, // 32 GiB
-  maxEntries: 50_000,
-  maxSingleEntryBytes: 8 * 1024 * 1024 * 1024, // 8 GiB
-  maxCompressionRatio: 200,
-  compressionRatioThresholdBytes: 256 * 1024 * 1024 // 256 MiB
-};
-
-export interface ArchiveSafetySummary {
-  entryCount: number;
-  totalUncompressedBytes: number;
-  maxEntryBytes: number;
-  compressionRatio: number;
-}
 
 export type LocalIngestStatus = 'queued' | 'running' | 'awaiting_review' | 'reconciling' | 'ingested' | 'failed';
 export type LocalIngestPhase =
@@ -489,23 +485,15 @@ type ValidationSummary = {
   };
 };
 
-class LocalIngestFailure extends Error {
-  constructor(
-    readonly code: string,
-    message: string,
-    readonly review = false
-  ) {
-    super(message);
+class LocalIngestFailure extends ArchiveSafetyError {
+  constructor(code: string, message: string, review = false) {
+    super(code, message, review);
     this.name = 'LocalIngestFailure';
   }
 }
 
 function nowIso(): string {
   return new Date().toISOString();
-}
-
-function sanitizeSecret(value: string, secret: string): string {
-  return secret.length > 0 ? value.split(secret).join('[REDACTED]') : value;
 }
 
 function safeJsonParse(value: string | null): Record<string, unknown> | null {
@@ -612,183 +600,6 @@ async function listTree(root: string): Promise<Array<{ absolutePath: string; rel
   }
   if (await pathExists(root)) await visit(root);
   return result;
-}
-
-async function discoverContentRoot(levelTwoRoot: string): Promise<string> {
-  let current = levelTwoRoot;
-  for (;;) {
-    const entries = await fs.readdir(current, { withFileTypes: true });
-    const visible = entries.filter((entry) => entry.name !== '__MACOSX' && entry.name !== '.DS_Store');
-    const files = visible.filter((entry) => !entry.isDirectory());
-    const directories = visible.filter((entry) => entry.isDirectory());
-    if (files.length === 0 && directories.length === 1) {
-      current = path.join(current, directories[0].name);
-      continue;
-    }
-    return current;
-  }
-}
-
-type SevenZipListingEntry = {
-  path: string;
-  fields: Map<string, string>;
-};
-
-function parseSevenZipListingEntries(stdout: string): SevenZipListingEntry[] {
-  const cleaned = stdout.replace(/^\uFEFF/, '');
-  const lines = cleaned.split(/\r?\n/);
-  const separatorIndex = lines.findIndex((line) => line.trim() === '----------');
-  const bodyLines = separatorIndex >= 0 ? lines.slice(separatorIndex + 1) : lines;
-
-  const entries: SevenZipListingEntry[] = [];
-  let fields = new Map<string, string>();
-  const flush = (): void => {
-    if (fields.size === 0) return;
-    const entryPath = fields.get('Path')?.trim() ?? '';
-    if (entryPath) {
-      entries.push({ path: entryPath, fields });
-    }
-    fields = new Map();
-  };
-
-  for (const line of bodyLines) {
-    if (!line.trim()) {
-      flush();
-      continue;
-    }
-    const delimiter = line.indexOf(' = ');
-    if (delimiter <= 0) continue;
-    const key = line.slice(0, delimiter).trim();
-    const value = line.slice(delimiter + 3).trim();
-    if (key === 'Path' && fields.has('Path')) {
-      flush();
-    }
-    fields.set(key, value);
-  }
-  flush();
-  return entries;
-}
-
-function isSymlinkOrReparseEntry(fields: Map<string, string>): boolean {
-  for (const key of fields.keys()) {
-    if (/(?:symbolic|hard)\s*link|reparse/i.test(key)) return true;
-  }
-  const attributes = fields.get('Attributes') ?? '';
-  const mode = fields.get('Mode') ?? '';
-  if (/reparse|\bsymlink\b|\blink\b/i.test(attributes)) return true;
-  // 7-Zip Windows/NTFS attribute tokens use uppercase L for symlink/reparse points (e.g. "L", "D L", "D...L", "....L").
-  if (/(?:^|\s)[A-Z_.-]*L[A-Z_.-]*(?:\s|$)/.test(attributes)) return true;
-  for (const field of [attributes, mode]) {
-    if (/(?:^|\s)l[rwxStTs-]{9}(?:\s|$)/.test(field)) return true;
-  }
-  if (mode && /^0?[0-7]{5,6}$/.test(mode)) {
-    const fileType = Number.parseInt(mode, 8) & 0o170000;
-    if (fileType === 0o120000) return true;
-  }
-  return false;
-}
-
-export function assertSafeArchiveEntry(entryPath: string): void {
-  const normalized = entryPath.replace(/\\/g, '/');
-  const parts = normalized.split('/');
-  if (
-    !normalized ||
-    /[\x00-\x1f\x7f]/.test(normalized) ||
-    normalized.startsWith('/') ||
-    /^[a-zA-Z]:/.test(normalized) ||
-    normalized.includes(':') ||
-    parts.some((part) => part === '..' || WINDOWS_RESERVED_DEVICE_NAME_PATTERN.test(part))
-  ) {
-    throw new LocalIngestFailure('UNSAFE_ARCHIVE_PATH', `Archive entry uses an unsafe path: ${entryPath}`, true);
-  }
-}
-
-export function assertArchiveListingSafe(
-  stdout: string,
-  archiveSizeBytes: number,
-  limits: Partial<ArchiveSafetyLimits> = {}
-): ArchiveSafetySummary {
-  const effective: ArchiveSafetyLimits = {
-    maxTotalUncompressedBytes: limits.maxTotalUncompressedBytes ?? DEFAULT_ARCHIVE_SAFETY_LIMITS.maxTotalUncompressedBytes,
-    maxEntries: limits.maxEntries ?? DEFAULT_ARCHIVE_SAFETY_LIMITS.maxEntries,
-    maxSingleEntryBytes: limits.maxSingleEntryBytes ?? DEFAULT_ARCHIVE_SAFETY_LIMITS.maxSingleEntryBytes,
-    maxCompressionRatio: limits.maxCompressionRatio ?? DEFAULT_ARCHIVE_SAFETY_LIMITS.maxCompressionRatio,
-    compressionRatioThresholdBytes:
-      limits.compressionRatioThresholdBytes ?? DEFAULT_ARCHIVE_SAFETY_LIMITS.compressionRatioThresholdBytes
-  };
-
-  const entries = parseSevenZipListingEntries(stdout);
-  let entryCount = 0;
-  let totalUncompressedBytes = 0;
-  let maxEntryBytes = 0;
-
-  for (const entry of entries) {
-    assertSafeArchiveEntry(entry.path);
-    if (isSymlinkOrReparseEntry(entry.fields)) {
-      throw new LocalIngestFailure(
-        'UNSAFE_ARCHIVE_PATH',
-        `Archive entry uses a symlink or reparse point: ${entry.path}`,
-        true
-      );
-    }
-
-    entryCount += 1;
-    if (entryCount > effective.maxEntries) {
-      throw new LocalIngestFailure(
-        'ARCHIVE_BOMB_DETECTED',
-        `Archive exceeds maximum allowed entry count (${effective.maxEntries})`,
-        true
-      );
-    }
-
-    const rawSize = entry.fields.get('Size');
-    if (rawSize !== undefined && rawSize.length > 0) {
-      if (!/^\d+$/.test(rawSize)) {
-        throw new LocalIngestFailure(
-          'ARCHIVE_BOMB_DETECTED',
-          `Archive entry reports an invalid uncompressed size: ${entry.path}`,
-          true
-        );
-      }
-      const size = Number(rawSize);
-      if (!Number.isSafeInteger(size) || size < 0 || size > effective.maxSingleEntryBytes) {
-        throw new LocalIngestFailure(
-          'ARCHIVE_BOMB_DETECTED',
-          `Archive entry exceeds maximum single-entry uncompressed size (${effective.maxSingleEntryBytes} bytes): ${entry.path}`,
-          true
-        );
-      }
-      if (size > maxEntryBytes) maxEntryBytes = size;
-      totalUncompressedBytes += size;
-      if (!Number.isSafeInteger(totalUncompressedBytes) || totalUncompressedBytes > effective.maxTotalUncompressedBytes) {
-        throw new LocalIngestFailure(
-          'ARCHIVE_BOMB_DETECTED',
-          `Archive exceeds maximum total uncompressed size (${effective.maxTotalUncompressedBytes} bytes)`,
-          true
-        );
-      }
-    }
-  }
-
-  const denominator = Math.max(Number.isFinite(archiveSizeBytes) && archiveSizeBytes > 0 ? archiveSizeBytes : 1, 1);
-  const compressionRatio = totalUncompressedBytes / denominator;
-  if (
-    totalUncompressedBytes > effective.compressionRatioThresholdBytes &&
-    compressionRatio > effective.maxCompressionRatio
-  ) {
-    throw new LocalIngestFailure(
-      'ARCHIVE_BOMB_DETECTED',
-      `Archive compression ratio (${compressionRatio.toFixed(1)}x) exceeds safety limit (${effective.maxCompressionRatio}x)`,
-      true
-    );
-  }
-
-  return {
-    entryCount,
-    totalUncompressedBytes,
-    maxEntryBytes,
-    compressionRatio
-  };
 }
 
 function runCommand(command: string, args: string[], timeoutMs: number, runOptions?: SevenZipRunOptions): Promise<SevenZipResult> {
@@ -3619,7 +3430,7 @@ export class LocalIngestService {
             error.message,
             true
           )
-        : error instanceof LocalIngestFailure
+        : error instanceof ArchiveSafetyError
         ? error
         : new LocalIngestFailure('LOCAL_INGEST_FAILED', error instanceof Error ? error.message : 'Local ingest failed');
       const latestJob = this.getJobRow(id);

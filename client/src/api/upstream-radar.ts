@@ -151,6 +151,11 @@ export interface ReconciledUpstreamEntry {
   legacyCostuanCoMigrationCount: number;
   candidates: ReconciledLocalCandidate[];
   collectionUrl: string | null;
+  stagingTaskId?: number | null;
+  stagingBatchId?: string | null;
+  stagingStatus?: string | null;
+  unpackJobId?: number | null;
+  unpackStatus?: string | null;
 }
 
 export interface CreatorReconciliationCounts {
@@ -508,4 +513,350 @@ export async function confirmLegacyLocalCoverage(
       body: JSON.stringify(payload)
     }
   );
+}
+
+// --- M1 Multi-Source Staging & Safe Unpack APIs ---
+
+export interface UpstreamStagingBatchCounts {
+  total: number;
+  pending: number;
+  claimed: number;
+  staged: number;
+  downloaded: number;
+  unpacking: number;
+  unpacked: number;
+  ingested: number;
+  failed: number;
+  cancelled: number;
+}
+
+export interface UpstreamStagingBatchView {
+  id: string;
+  cloudRootPath: string;
+  topologyMode: 'batch_flat_source' | 'batch_nested_source' | 'flat_per_source';
+  localUnpackInboxRoot: string;
+  maxCreators: number;
+  status: 'open' | 'staging' | 'staged' | 'downloaded' | 'completed' | 'cancelled';
+  creatorCount: number;
+  creators: Array<{
+    creatorId: number;
+    creatorName: string;
+    source: string;
+    cloudTargetRelativeDir: string;
+    totalTasks: number;
+    stagedOrBeyond: number;
+    failedTasks: number;
+  }>;
+  counts: UpstreamStagingBatchCounts;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UpstreamDeliveryCacheView {
+  id: number;
+  subscriptionId: number;
+  creatorId: number;
+  creatorName?: string;
+  collectionTitle?: string;
+  sourceCollectionId?: string;
+  source: string;
+  provider: string;
+  shareUrl: string;
+  rootFolderName: string | null;
+  folderDepth: 0 | 1;
+  fileNamingProfile: string;
+  lastVerifiedAt: string | null;
+  lastFileCount: number | null;
+  status: 'active' | 'stale' | 'invalidated';
+  invalidatedReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UpstreamUnpackSettingsView {
+  unpackInboxRoot: string;
+  processingRoot: string;
+  waitingRoot: string;
+  galleryRoot: string;
+  fileStableSeconds: number;
+  sevenZipPath: string;
+}
+
+export interface UpstreamUnpackPathCheck {
+  path: string;
+  exists: boolean;
+  readable: boolean;
+  writable: boolean;
+  freeBytes: number | null;
+  volume: string;
+  error: string | null;
+}
+
+export interface UpstreamUnpackValidationView {
+  valid: boolean;
+  sameVolume: boolean;
+  sevenZip: { valid: boolean; version: string | null; error: string | null };
+  paths: Record<'unpackInboxRoot' | 'processingRoot' | 'waitingRoot', UpstreamUnpackPathCheck>;
+  passwordCountsBySource: Record<string, number>;
+  errors: string[];
+}
+
+export interface UpstreamPasswordEntryView {
+  id: string;
+  source: string;
+  label: string;
+  updatedAt: string;
+}
+
+export interface ScannedStagingArchiveItem {
+  kind: 'staging';
+  archivePath: string;
+  relativePath: string;
+  archiveName: string;
+  size: number;
+  mtimeMs: number;
+  magicFormat: '7z' | 'zip' | 'rar';
+  batchId: string;
+  source: string;
+  creatorDirName: string;
+  creatorId: number;
+  creatorName: string;
+  stagingTaskId: number;
+  subscriptionId: number;
+  entryId: number;
+  sourceOrder: number | null;
+  entryTitle: string;
+  stagingStatus: string;
+  alreadyProcessed: boolean;
+  existingJobId: number | null;
+  existingJobStatus: string | null;
+}
+
+export interface ScannedManualArchiveItem {
+  kind: 'manual';
+  archivePath: string;
+  relativePath: string;
+  archiveName: string;
+  size: number;
+  mtimeMs: number;
+  magicFormat: '7z' | 'zip' | 'rar';
+  inferredSource: string | null;
+  inferredCreatorDirName: string | null;
+  inferredCreatorId: number | null;
+  inferredCreatorName: string | null;
+  alreadyProcessed: boolean;
+  existingJobId: number | null;
+  existingJobStatus: string | null;
+}
+
+export interface UpstreamUnpackScanResult {
+  unpackInboxRoot: string;
+  exists: boolean;
+  stagingItems: ScannedStagingArchiveItem[];
+  manualItems: ScannedManualArchiveItem[];
+  ignoredItems: Array<{ relativePath: string; reason: string }>;
+}
+
+export interface UpstreamUnpackJobView {
+  id: number;
+  stagingTaskId: number | null;
+  subscriptionId: number | null;
+  entryId: number | null;
+  creatorId: number;
+  creatorName?: string;
+  source: string;
+  sourceOrder?: number | null;
+  entryTitle?: string | null;
+  sourceArchivePath: string;
+  sourceArchiveName: string;
+  sourceArchiveSize: number;
+  sourceArchiveMtime: number;
+  sourceArchiveSha256: string;
+  waitingParentName: string | null;
+  waitingWorkDirName: string | null;
+  status: 'queued' | 'unpacking' | 'unpacked' | 'ingested' | 'failed' | 'cancelled';
+  cleanupStatus: 'not_ready' | 'pending' | 'recycled' | 'failed';
+  errorCode: string | null;
+  errorDetail: string | null;
+  cleanupError: string | null;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+}
+
+export async function fetchUpstreamStagingBatches(status?: string): Promise<{ batches: UpstreamStagingBatchView[] }> {
+  const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+  return requestJson<{ batches: UpstreamStagingBatchView[] }>(`/api/admin/upstream-radar/staging/batches${qs}`);
+}
+
+export async function createOrAppendUpstreamStagingBatch(payload: {
+  batchId?: string;
+  entryIds?: number[];
+  subscriptionIds?: number[];
+  source?: string;
+  cloudRootPath?: string;
+  topologyMode?: 'batch_flat_source' | 'batch_nested_source' | 'flat_per_source';
+  maxCreators?: number;
+}): Promise<{
+  batch: UpstreamStagingBatchView;
+  createdCount: number;
+  skippedActiveCount: number;
+  creatorCount: number;
+}> {
+  return requestJson('/api/admin/upstream-radar/staging/batches', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+}
+
+export async function cancelUpstreamStagingBatch(
+  batchId: string
+): Promise<{ batch: UpstreamStagingBatchView; cancelledTaskCount: number }> {
+  return requestJson(`/api/admin/upstream-radar/staging/batches/${encodeURIComponent(batchId)}/cancel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
+  });
+}
+
+export async function retryUpstreamStagingTasks(payload: {
+  batchId?: string;
+  taskIds?: number[];
+}): Promise<{ retriedCount: number; batchIds: string[] }> {
+  return requestJson('/api/admin/upstream-radar/staging/tasks/retry', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+}
+
+export async function fetchUpstreamDeliveries(source?: string): Promise<{ deliveries: UpstreamDeliveryCacheView[] }> {
+  const qs = source ? `?source=${encodeURIComponent(source)}` : '';
+  return requestJson<{ deliveries: UpstreamDeliveryCacheView[] }>(`/api/admin/upstream-radar/staging/deliveries${qs}`);
+}
+
+export async function invalidateUpstreamDelivery(
+  subscriptionId: number,
+  reason?: string
+): Promise<{ delivery: UpstreamDeliveryCacheView }> {
+  return requestJson(`/api/admin/upstream-radar/staging/deliveries/${subscriptionId}/invalidate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(reason ? { reason } : {})
+  });
+}
+
+export async function fetchUpstreamUnpackSettings(): Promise<UpstreamUnpackSettingsView> {
+  return requestJson<UpstreamUnpackSettingsView>('/api/admin/upstream-radar/unpack/settings');
+}
+
+export async function saveUpstreamUnpackSettings(payload: {
+  unpackInboxRoot: string;
+  fileStableSeconds?: number;
+}): Promise<UpstreamUnpackSettingsView> {
+  return requestJson<UpstreamUnpackSettingsView>('/api/admin/upstream-radar/unpack/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+}
+
+export async function validateUpstreamUnpackEnv(): Promise<UpstreamUnpackValidationView> {
+  return requestJson<UpstreamUnpackValidationView>('/api/admin/upstream-radar/unpack/validate');
+}
+
+export async function fetchUpstreamUnpackPasswords(source?: string): Promise<{ items: UpstreamPasswordEntryView[] }> {
+  const qs = source ? `?source=${encodeURIComponent(source)}` : '';
+  return requestJson<{ items: UpstreamPasswordEntryView[] }>(`/api/admin/upstream-radar/unpack/passwords${qs}`);
+}
+
+export async function addUpstreamUnpackPassword(payload: {
+  source: string;
+  label: string;
+  password: string;
+}): Promise<{ item: UpstreamPasswordEntryView }> {
+  return requestJson('/api/admin/upstream-radar/unpack/passwords', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+}
+
+export async function removeUpstreamUnpackPassword(id: string): Promise<{ deleted: boolean }> {
+  return requestJson(`/api/admin/upstream-radar/unpack/passwords/${encodeURIComponent(id)}`, {
+    method: 'DELETE'
+  });
+}
+
+export async function scanUpstreamUnpackInbox(): Promise<UpstreamUnpackScanResult> {
+  return requestJson<UpstreamUnpackScanResult>('/api/admin/upstream-radar/unpack/scan', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
+  });
+}
+
+export async function executeUpstreamUnpackItem(
+  payload:
+    | { mode: 'staging'; stagingTaskId: number; archivePath: string }
+    | {
+        mode: 'manual';
+        archivePath: string;
+        source: string;
+        creatorId: number;
+        entryId?: number | null;
+        subscriptionId?: number | null;
+      }
+): Promise<{ job: UpstreamUnpackJobView }> {
+  return requestJson('/api/admin/upstream-radar/unpack/execute', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+}
+
+export async function executeUpstreamUnpackBatch(
+  items: Array<
+    | { mode: 'staging'; stagingTaskId: number; archivePath: string }
+    | {
+        mode: 'manual';
+        archivePath: string;
+        source: string;
+        creatorId: number;
+        entryId?: number | null;
+        subscriptionId?: number | null;
+      }
+  >
+): Promise<{
+  results: Array<{ ok: true; job: UpstreamUnpackJobView } | { ok: false; code: string; message: string; index: number }>;
+  succeededCount: number;
+  failedCount: number;
+}> {
+  return requestJson('/api/admin/upstream-radar/unpack/execute-batch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items })
+  });
+}
+
+export async function fetchUpstreamUnpackJobs(options?: {
+  status?: string;
+  creatorId?: number;
+  limit?: number;
+}): Promise<{ jobs: UpstreamUnpackJobView[] }> {
+  const params = new URLSearchParams();
+  if (options?.status) params.set('status', options.status);
+  if (options?.creatorId) params.set('creatorId', String(options.creatorId));
+  if (options?.limit) params.set('limit', String(options.limit));
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  return requestJson<{ jobs: UpstreamUnpackJobView[] }>(`/api/admin/upstream-radar/unpack/jobs${qs}`);
+}
+
+export async function retryUpstreamUnpackCleanup(jobId: number): Promise<{ job: UpstreamUnpackJobView }> {
+  return requestJson(`/api/admin/upstream-radar/unpack/jobs/${jobId}/retry-cleanup`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
+  });
 }

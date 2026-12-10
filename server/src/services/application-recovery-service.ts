@@ -11,6 +11,11 @@ import {
   DatabaseOpenGuardError,
   isStoragePersistentWritable
 } from '../db/database-open-guard.js';
+import {
+  UPSTREAM_UNPACK_PASSWORDS_SETTING_KEY,
+  UPSTREAM_UNPACK_SETTINGS_SETTING_KEY
+} from '../constants/app-setting-keys.js';
+import { UPSTREAM_PASSWORD_KEY_FILENAME } from './upstream/upstream-password-crypto.js';
 import { storageService } from './storage-service.js';
 import { buildInfo } from '../build-info.js';
 
@@ -18,7 +23,7 @@ import { buildInfo } from '../build-info.js';
 // migration protection must observe the original schema before any app writes.
 function readRecoveryFacts(databasePath: string) {
   const forbiddenRoots = [appConfig.galleryRoot, appConfig.thumbnailsDir, appConfig.previewsDir,
-    ...['cos待入库', 'cos处理中', 'cos等待入库'].map(name => path.join(path.dirname(appConfig.galleryRoot), name)),
+    ...['cos待入库', 'cos处理中', 'cos等待入库', 'cos待入库-原始'].map(name => path.join(path.dirname(appConfig.galleryRoot), name)),
     path.join(repositoryRoot, 'client', 'public'), path.join(repositoryRoot, 'client', 'dist')];
   const requiredPrivateFiles: string[] = [];
   if (fs.existsSync(databasePath) && fs.statSync(databasePath).size > 0) {
@@ -37,6 +42,20 @@ function readRecoveryFacts(databasePath: string) {
         if (password && JSON.parse(password).disabled !== true) requiredPrivateFiles.push('local-ingest-archive-password.key');
         const waitingRoot = get('local-admission.waiting-root.v1');
         if (waitingRoot) forbiddenRoots.push(waitingRoot);
+        const unpackSettings = get(UPSTREAM_UNPACK_SETTINGS_SETTING_KEY);
+        if (unpackSettings) {
+          const parsedUnpack = JSON.parse(unpackSettings) as Record<string, unknown>;
+          if (typeof parsedUnpack.unpackInboxRoot === 'string' && parsedUnpack.unpackInboxRoot.trim()) {
+            forbiddenRoots.push(parsedUnpack.unpackInboxRoot.trim());
+          }
+        }
+        const upstreamPasswords = get(UPSTREAM_UNPACK_PASSWORDS_SETTING_KEY);
+        if (upstreamPasswords) {
+          const parsedVault = JSON.parse(upstreamPasswords) as { entries?: unknown };
+          if (Array.isArray(parsedVault.entries) && parsedVault.entries.length > 0) {
+            requiredPrivateFiles.push(UPSTREAM_PASSWORD_KEY_FILENAME);
+          }
+        }
       }
       if (database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_volumes'").get()) {
         const volumes = database

@@ -12,6 +12,7 @@ import {
   type ArchiveMetadataTaskStatus
 } from '../services/archive-metadata-task-service.js';
 import { ArchiveCatalogPipelineService } from '../services/archive-catalog-pipeline-service.js';
+import { UpstreamStagingError, UpstreamStagingService } from '../services/upstream/upstream-staging-service.js';
 import { createCreatorSyncReadRouter } from './creator-sync-read-routes.js';
 import { costuanIdentityEvidenceSchema } from '../services/costuan-identity-evidence.js';
 import { sourceEvidenceRecordSchema, SourceEvidenceError } from '../services/source-evidence-service.js';
@@ -247,10 +248,11 @@ export function createArchiveBridgeRouter(options: ArchiveBridgeRouterOptions = 
   // 3. Route-scoped JSON body parsers (only reached after full auth & rate-limit checks).
   router.use('/metadata-tasks/:id/source-evidence', express.json({ limit: '1mb' }));
   router.use('/metadata-tasks/:id/validate-source', express.json({ limit: '4mb' }));
+  router.use('/upstream-staging/tasks/batch-status', express.json({ limit: '512kb' }));
   router.use(express.json({ limit: '256kb' }));
 
   router.get('/ping', (_request, response) => {
-    response.json({ ok: true, service: 'cosgallery-archive-bridge', version: 4, capabilities:{rosterFirstCollectionV1:true, unifiedCreatorSyncV1:true, baiduDirectStageV1:true, sourceEvidenceV1:true} });
+    response.json({ ok: true, service: 'cosgallery-archive-bridge', version: 4, capabilities:{rosterFirstCollectionV1:true, unifiedCreatorSyncV1:true, baiduDirectStageV1:true, sourceEvidenceV1:true, upstreamStagingV1:true} });
   });
 
   router.use(createCreatorSyncReadRouter());
@@ -376,6 +378,65 @@ export function createArchiveBridgeRouter(options: ArchiveBridgeRouterOptions = 
       return;
     }
     response.json({ ok: true, task });
+  });
+
+  // Multi-source upstream staging bridge protocol (M1, purely additive to legacy Costuan endpoints).
+  const sendStagingResponse = (response: express.Response, action: () => unknown) => {
+    try {
+      response.json(action());
+    } catch (error) {
+      if (error instanceof z.ZodError) {
+        response.status(400).json({
+          ok: false,
+          code: 'INVALID_STAGING_INPUT',
+          message: error.errors.map((issue) => issue.message).join('; ')
+        });
+        return;
+      }
+      if (error instanceof UpstreamStagingError) {
+        response.status(error.status).json({
+          ok: false,
+          code: error.code,
+          message: error.message
+        });
+        return;
+      }
+      throw error;
+    }
+  };
+
+  router.get('/upstream-staging/summary', (_request, response) => {
+    sendStagingResponse(response, () => new UpstreamStagingService().getBridgeSummary());
+  });
+
+  router.post('/upstream-staging/claim', (request, response) => {
+    sendStagingResponse(response, () => {
+      const claim = new UpstreamStagingService().claimForBridge(request.body);
+      return { ok: true, claim };
+    });
+  });
+
+  router.post('/upstream-staging/subscriptions/:subscriptionId/delivery-cache', (request, response) => {
+    sendStagingResponse(response, () => {
+      const subscriptionId = z.coerce.number().int().positive().parse(request.params.subscriptionId);
+      const delivery = new UpstreamStagingService().upsertDeliveryCacheFromBridge(subscriptionId, request.body);
+      return { ok: true, delivery };
+    });
+  });
+
+  router.post('/upstream-staging/batches/:batchId/intent', (request, response) => {
+    sendStagingResponse(response, () => {
+      const batchId = z.string().trim().min(1).max(80).parse(request.params.batchId);
+      const intent = new UpstreamStagingService().recordSaveIntent(batchId, request.body);
+      return { ok: true, ...intent };
+    });
+  });
+
+  router.patch('/upstream-staging/tasks/batch-status', (request, response) => {
+    sendStagingResponse(response, () => {
+      const result = new UpstreamStagingService().batchUpdateTaskStatus(request.body);
+      return { ok: true, ...result };
+    });
   });
 
   router.use((_request, response) => {

@@ -1,0 +1,1715 @@
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { z } from 'zod';
+
+import { appConfig } from '../../config/env.js';
+import {
+  UPSTREAM_STAGING_CLOUD_ROOT_SETTING_KEY,
+  UPSTREAM_UNPACK_SETTINGS_SETTING_KEY
+} from '../../constants/app-setting-keys.js';
+import { databaseManager, runInWriteTransaction } from '../../db/database.js';
+import { tableExists, tableHasColumn } from '../../db/schema-compat.js';
+import { chunkArray, SQLITE_IN_CHUNK_SIZE } from '../../db/sql-chunk-utils.js';
+import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER } from '../../db/storage-volume-bootstrap.js';
+import { volumeRegistryService } from '../volume-registry-service.js';
+import { buildMirrorPostUrl } from './upstream-network.js';
+import { invalidateUpstreamRadarCache, UpstreamRadarService } from './upstream-radar-service.js';
+
+export const DEFAULT_CLOUD_STAGING_ROOT = '我的网盘/cos待入库总汇';
+export const DEFAULT_BATCH_MAX_CREATORS = 50;
+export const MAX_BRIDGE_BATCH_ITEMS = 500;
+
+export type UpstreamTopologyMode = 'batch_flat_source' | 'batch_nested_source' | 'flat_per_source';
+export type UpstreamBatchStatus = 'open' | 'staging' | 'staged' | 'downloaded' | 'completed' | 'cancelled';
+export type UpstreamStagingTaskStatus =
+  | 'pending'
+  | 'claimed'
+  | 'staged'
+  | 'downloaded'
+  | 'unpacking'
+  | 'unpacked'
+  | 'ingested'
+  | 'failed'
+  | 'cancelled';
+export type UpstreamDeliveryStatus = 'active' | 'stale' | 'invalidated';
+
+export class UpstreamStagingError extends Error {
+  constructor(
+    message: string,
+    readonly code: string,
+    readonly status = 400
+  ) {
+    super(message);
+    this.name = 'UpstreamStagingError';
+  }
+}
+
+export interface UpstreamSiteProfile {
+  source: string;
+  fileNamingProfile: 'pad3_no_ext' | 'pad3_7z' | 'custom';
+  allowedFolderDepths: Array<0 | 1>;
+  filenamePattern: string;
+  throttleMs: {
+    cachedMin: number;
+    cachedMax: number;
+    refreshMin: number;
+    refreshMax: number;
+  };
+}
+
+export interface UpstreamDeliveryCacheView {
+  id: number;
+  subscriptionId: number;
+  creatorId: number;
+  creatorName?: string;
+  collectionTitle?: string;
+  sourceCollectionId?: string;
+  source: string;
+  provider: string;
+  shareUrl: string;
+  rootFolderName: string | null;
+  folderDepth: 0 | 1;
+  fileNamingProfile: string;
+  lastVerifiedAt: string | null;
+  lastFileCount: number | null;
+  status: UpstreamDeliveryStatus;
+  invalidatedReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UpstreamStagingBatchCounts {
+  total: number;
+  pending: number;
+  claimed: number;
+  staged: number;
+  downloaded: number;
+  unpacking: number;
+  unpacked: number;
+  ingested: number;
+  failed: number;
+  cancelled: number;
+}
+
+export interface UpstreamStagingBatchView {
+  id: string;
+  cloudRootPath: string;
+  topologyMode: UpstreamTopologyMode;
+  localUnpackInboxRoot: string;
+  maxCreators: number;
+  status: UpstreamBatchStatus;
+  creatorCount: number;
+  creators: Array<{
+    creatorId: number;
+    creatorName: string;
+    source: string;
+    cloudTargetRelativeDir: string;
+    totalTasks: number;
+    stagedOrBeyond: number;
+    failedTasks: number;
+  }>;
+  counts: UpstreamStagingBatchCounts;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UpstreamBridgeClaimResult {
+  batch: {
+    id: string;
+    cloudRootPath: string;
+    topologyMode: UpstreamTopologyMode;
+    localUnpackInboxRoot: string;
+    status: UpstreamBatchStatus;
+  };
+  subscription: {
+    id: number;
+    creatorId: number;
+    creatorName: string;
+    source: string;
+    sourceCollectionId: string;
+    wpPostId: number;
+    collectionTitle: string;
+    collectionUrl: string | null;
+  };
+  siteProfile: UpstreamSiteProfile;
+  cachedDelivery: UpstreamDeliveryCacheView | null;
+  cloudTargetRelativeDir: string;
+  items: Array<{
+    taskId: number;
+    entryId: number;
+    entryKey: string;
+    sourceOrder: number | null;
+    expectedRemoteFilename: string;
+    title: string;
+    declaredBytes: number | null;
+    attemptCount: number;
+  }>;
+}
+
+/**
+ * Strictly validates a Baidu share URL and rejects query strings (such as ?pwd=)
+ * and URL fragments (#...) so credentials can NEVER be stored in SQLite.
+ */
+export function assertCleanBaiduShareUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new UpstreamStagingError('百度分享链接格式无效。', 'INVALID_SHARE_URL', 400);
+  }
+  if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'pan.baidu.com') {
+    throw new UpstreamStagingError('仅允许 https://pan.baidu.com/s/<token> 格式的百度分享链接。', 'INVALID_SHARE_URL', 400);
+  }
+  if (parsed.username || parsed.password || (parsed.port && parsed.port !== '443')) {
+    throw new UpstreamStagingError('分享链接不允许包含凭据或非默认端口。', 'INVALID_SHARE_URL', 400);
+  }
+  if (parsed.search || parsed.hash) {
+    throw new UpstreamStagingError(
+      '分享链接禁止携带 query（如 ?pwd=）或 hash，提取码必须仅存于扩展本地。',
+      'SHARE_URL_CONTAINS_QUERY_OR_HASH',
+      400
+    );
+  }
+  if (!/^\/s\/[A-Za-z0-9_-]{4,128}\/?$/u.test(parsed.pathname)) {
+    throw new UpstreamStagingError('分享链接路径必须为 /s/<token>。', 'INVALID_SHARE_URL', 400);
+  }
+  const normalizedPath = parsed.pathname.replace(/\/+$/u, '');
+  return `https://pan.baidu.com${normalizedPath}`;
+}
+
+export function sanitizeCloudSegment(name: string): string {
+  const cleaned = name
+    .replace(/[\x00-\x1f\x7f<>:"/\\|?*]/gu, '_')
+    .replace(/\s+/gu, ' ')
+    .trim()
+    .replace(/[. ]+$/gu, '');
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    throw new UpstreamStagingError('无法生成合法的网盘目录名称。', 'INVALID_CLOUD_PATH', 400);
+  }
+  return cleaned;
+}
+
+export function normalizeCloudRootPath(raw: string): string {
+  const normalized = raw
+    .trim()
+    .replaceAll('\\', '/')
+    .replace(/\/{2,}/gu, '/')
+    .replace(/^\/+|\/+$/gu, '');
+  if (!normalized || normalized.split('/').some((seg) => !seg || seg === '.' || seg === '..' || /[\x00-\x1f\x7f]/.test(seg))) {
+    throw new UpstreamStagingError('云端根目录路径无效。', 'INVALID_CLOUD_PATH', 400);
+  }
+  return normalized;
+}
+
+export function buildCloudTargetRelativeDir(
+  batchId: string,
+  source: string,
+  creatorName: string,
+  topologyMode: UpstreamTopologyMode
+): string {
+  const safeCreator = sanitizeCloudSegment(creatorName);
+  const safeSource = source.trim().toLowerCase();
+  if (topologyMode === 'batch_flat_source') {
+    return `${batchId}/${safeSource}__${safeCreator}`;
+  }
+  if (topologyMode === 'batch_nested_source') {
+    return `${batchId}/${safeSource}/${safeCreator}`;
+  }
+  return `${safeSource}/${safeCreator}`;
+}
+
+/**
+ * Splits `<source>__<creatorName>` strictly by the first `__` ONLY when `<source>`
+ * is in the registered source whitelist, so creator names containing `__` are preserved intact.
+ */
+export function parseSourcePrefixedCreatorDir(
+  dirName: string,
+  registeredSources: readonly string[]
+): { source: string; creatorName: string } | null {
+  const idx = dirName.indexOf('__');
+  if (idx <= 0) return null;
+  const candidateSource = dirName.slice(0, idx).toLowerCase();
+  const creatorName = dirName.slice(idx + 2).trim();
+  if (!creatorName) return null;
+  const matched = registeredSources.find((src) => src.toLowerCase() === candidateSource);
+  if (!matched) return null;
+  return { source: matched.toLowerCase(), creatorName };
+}
+
+export function getUpstreamSiteProfile(source: string): UpstreamSiteProfile {
+  const normalized = source.trim().toLowerCase();
+  if (normalized === 'costuan') {
+    return {
+      source: 'costuan',
+      fileNamingProfile: 'pad3_7z',
+      allowedFolderDepths: [1],
+      filenamePattern: '^\\d{3,4}\\.7z$',
+      throttleMs: { cachedMin: 2000, cachedMax: 5000, refreshMin: 5000, refreshMax: 10000 }
+    };
+  }
+  if (normalized === 'ecytt') {
+    return {
+      source: 'ecytt',
+      fileNamingProfile: 'pad3_no_ext',
+      allowedFolderDepths: [0, 1],
+      filenamePattern: '^\\d{3,5}$',
+      throttleMs: { cachedMin: 3000, cachedMax: 6000, refreshMin: 10000, refreshMax: 20000 }
+    };
+  }
+  return {
+    source: normalized,
+    fileNamingProfile: 'custom',
+    allowedFolderDepths: [0, 1],
+    filenamePattern: '^.+$',
+    throttleMs: { cachedMin: 3000, cachedMax: 6000, refreshMin: 8000, refreshMax: 15000 }
+  };
+}
+
+export function deriveExpectedRemoteFilename(source: string, sourceOrder: number | null, entryKey: string): string {
+  const normalized = source.trim().toLowerCase();
+  if (sourceOrder !== null && Number.isSafeInteger(sourceOrder) && sourceOrder >= 0) {
+    const padded = String(sourceOrder).padStart(3, '0');
+    if (normalized === 'costuan') {
+      return `${padded}.7z`;
+    }
+    return padded;
+  }
+  const fallback = entryKey.replace(/[^a-zA-Z0-9._-]/gu, '_').slice(0, 120);
+  return fallback || 'item';
+}
+
+function deriveDefaultUnpackInboxRoot(galleryRoot = appConfig.galleryRoot): string {
+  const parsed = path.parse(galleryRoot);
+  if (parsed.root && galleryRoot !== parsed.root) {
+    return path.join(path.dirname(galleryRoot), 'cos待入库-原始');
+  }
+  return path.join(parsed.root || galleryRoot, 'cos待入库-原始');
+}
+
+const batchIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{1,79}$/;
+
+export const createBatchSchema = z
+  .object({
+    batchId: z.string().trim().regex(batchIdPattern, '批次 ID 格式无效').optional(),
+    entryIds: z.array(z.number().int().positive()).min(1).max(2000).optional(),
+    subscriptionIds: z.array(z.number().int().positive()).min(1).max(200).optional(),
+    source: z.string().trim().min(1).max(60).optional(),
+    cloudRootPath: z.string().trim().min(1).max(400).optional(),
+    topologyMode: z.enum(['batch_flat_source', 'batch_nested_source', 'flat_per_source']).optional(),
+    maxCreators: z.number().int().min(1).max(500).optional()
+  })
+  .strict()
+  .refine((v) => (Array.isArray(v.entryIds) && v.entryIds.length > 0) || (Array.isArray(v.subscriptionIds) && v.subscriptionIds.length > 0), {
+    message: '必须提供 entryIds 或 subscriptionIds。'
+  });
+
+export const bridgeClaimSchema = z
+  .object({
+    workerId: z.string().trim().min(1).max(120),
+    batchId: z.string().trim().regex(batchIdPattern).optional(),
+    source: z.string().trim().min(1).max(60).optional(),
+    limit: z.coerce.number().int().min(1).max(MAX_BRIDGE_BATCH_ITEMS).default(MAX_BRIDGE_BATCH_ITEMS)
+  })
+  .strict();
+
+export const bridgeDeliveryCacheSchema = z
+  .object({
+    workerId: z.string().trim().min(1).max(120),
+    provider: z.literal('baidu').default('baidu'),
+    shareUrl: z.string().trim().min(1).max(500),
+    rootFolderName: z
+      .string()
+      .trim()
+      .max(255)
+      .refine((v) => !/[\\/:\x00]/u.test(v) && v !== '.' && v !== '..', '根文件夹名不允许路径分隔符')
+      .nullable()
+      .optional(),
+    folderDepth: z.union([z.literal(0), z.literal(1)]).default(1),
+    fileNamingProfile: z.enum(['pad3_no_ext', 'pad3_7z', 'custom']).default('pad3_no_ext'),
+    lastFileCount: z.number().int().nonnegative().nullable().optional(),
+    status: z.enum(['active', 'stale', 'invalidated']).default('active'),
+    invalidatedReason: z.string().trim().max(500).nullable().optional()
+  })
+  .strict();
+
+export const bridgeSaveIntentSchema = z
+  .object({
+    workerId: z.string().trim().min(1).max(120),
+    taskIds: z.array(z.number().int().positive()).min(1).max(MAX_BRIDGE_BATCH_ITEMS),
+    expectedAttempts: z.record(z.string().regex(/^\d+$/), z.number().int().positive()).optional(),
+    intentToken: z.string().trim().min(1).max(120).optional()
+  })
+  .strict();
+
+export const bridgeBatchStatusSchema = z
+  .object({
+    workerId: z.string().trim().min(1).max(120),
+    updates: z
+      .array(
+        z
+          .object({
+            taskId: z.number().int().positive(),
+            status: z.enum(['staged', 'failed', 'pending', 'cancelled']),
+            expectedAttempt: z.number().int().positive().optional(),
+            error: z.string().trim().max(1000).nullable().optional()
+          })
+          .strict()
+      )
+      .min(1)
+      .max(MAX_BRIDGE_BATCH_ITEMS)
+  })
+  .strict();
+
+export const retryStagingTasksSchema = z
+  .object({
+    taskIds: z.array(z.number().int().positive()).min(1).max(1000).optional(),
+    batchId: z.string().trim().regex(batchIdPattern).optional()
+  })
+  .strict()
+  .refine((v) => Boolean(v.batchId) || (Array.isArray(v.taskIds) && v.taskIds.length > 0), {
+    message: '必须提供 taskIds 或 batchId。'
+  });
+
+export const invalidateDeliverySchema = z
+  .object({
+    reason: z.string().trim().max(500).optional()
+  })
+  .strict();
+
+type DeliveryRow = {
+  id: number;
+  subscription_id: number;
+  creator_id: number;
+  creator_name?: string;
+  collection_title?: string;
+  source_collection_id?: string;
+  source: string;
+  provider: string;
+  share_url: string;
+  root_folder_name: string | null;
+  folder_depth: number;
+  file_naming_profile: string;
+  last_verified_at: string | null;
+  last_file_count: number | null;
+  status: UpstreamDeliveryStatus;
+  invalidated_reason: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+function mapDeliveryRow(row: DeliveryRow): UpstreamDeliveryCacheView {
+  return {
+    id: Number(row.id),
+    subscriptionId: Number(row.subscription_id),
+    creatorId: Number(row.creator_id),
+    ...(row.creator_name !== undefined ? { creatorName: row.creator_name } : {}),
+    ...(row.collection_title !== undefined ? { collectionTitle: row.collection_title } : {}),
+    ...(row.source_collection_id !== undefined ? { sourceCollectionId: row.source_collection_id } : {}),
+    source: row.source,
+    provider: row.provider,
+    shareUrl: row.share_url,
+    rootFolderName: row.root_folder_name,
+    folderDepth: row.folder_depth === 0 ? 0 : 1,
+    fileNamingProfile: row.file_naming_profile,
+    lastVerifiedAt: row.last_verified_at,
+    lastFileCount: row.last_file_count == null ? null : Number(row.last_file_count),
+    status: row.status,
+    invalidatedReason: row.invalidated_reason,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
+}
+
+export function refreshUpstreamStagingBatchStatusInTx(db: DatabaseSync, batchId: string, now: string): void {
+  const batch = db
+    .prepare('SELECT status FROM upstream_staging_batches WHERE id=?')
+    .get(batchId) as { status: UpstreamBatchStatus } | undefined;
+  if (!batch || batch.status === 'cancelled') return;
+
+  const counts = db
+    .prepare(
+      `SELECT
+         SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
+         SUM(CASE WHEN status = 'claimed' THEN 1 ELSE 0 END) AS claimed_count,
+         SUM(CASE WHEN status = 'staged' THEN 1 ELSE 0 END) AS staged_count,
+         SUM(CASE WHEN status IN ('downloaded','unpacking','unpacked') THEN 1 ELSE 0 END) AS local_progress_count,
+         SUM(CASE WHEN status = 'ingested' THEN 1 ELSE 0 END) AS ingested_count,
+         SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_count,
+         SUM(CASE WHEN status <> 'cancelled' THEN 1 ELSE 0 END) AS non_cancelled_count
+       FROM upstream_staging_tasks
+       WHERE batch_id=?`
+    )
+    .get(batchId) as {
+    pending_count: number | null;
+    claimed_count: number | null;
+    staged_count: number | null;
+    local_progress_count: number | null;
+    ingested_count: number | null;
+    failed_count: number | null;
+    non_cancelled_count: number | null;
+  };
+
+  const pending = Number(counts.pending_count ?? 0);
+  const claimed = Number(counts.claimed_count ?? 0);
+  const staged = Number(counts.staged_count ?? 0);
+  const localProgress = Number(counts.local_progress_count ?? 0);
+  const ingested = Number(counts.ingested_count ?? 0);
+  const failed = Number(counts.failed_count ?? 0);
+  const nonCancelled = Number(counts.non_cancelled_count ?? 0);
+
+  let nextStatus: UpstreamBatchStatus = batch.status;
+  if (nonCancelled === 0) {
+    nextStatus = 'cancelled';
+  } else if (ingested === nonCancelled) {
+    nextStatus = 'completed';
+  } else if (pending === 0 && claimed === 0 && failed === 0 && staged === 0 && localProgress > 0) {
+    nextStatus = 'downloaded';
+  } else if (pending === 0 && claimed === 0 && failed === 0 && staged + localProgress + ingested === nonCancelled) {
+    nextStatus = 'staged';
+  } else if (claimed > 0 || staged > 0 || localProgress > 0 || ingested > 0) {
+    nextStatus = 'staging';
+  } else {
+    nextStatus = 'open';
+  }
+
+  if (nextStatus !== batch.status) {
+    db.prepare('UPDATE upstream_staging_batches SET status=?, updated_at=? WHERE id=?').run(nextStatus, now, batchId);
+  }
+}
+
+export class UpstreamStagingService {
+  constructor(
+    private readonly db: DatabaseSync = databaseManager.connection,
+    private readonly defaultGalleryRoot: string = appConfig.galleryRoot
+  ) {}
+
+  private readConfiguredUnpackInboxRoot(): string {
+    try {
+      const row = this.db
+        .prepare('SELECT value FROM app_settings WHERE key=?')
+        .get(UPSTREAM_UNPACK_SETTINGS_SETTING_KEY) as { value?: string } | undefined;
+      if (row?.value) {
+        const parsed = JSON.parse(row.value) as { unpackInboxRoot?: unknown };
+        if (typeof parsed.unpackInboxRoot === 'string' && parsed.unpackInboxRoot.trim().length > 0) {
+          return path.normalize(parsed.unpackInboxRoot.trim());
+        }
+      }
+    } catch {
+      // Fallback to sibling default when setting is missing or malformed.
+    }
+    return deriveDefaultUnpackInboxRoot(this.defaultGalleryRoot);
+  }
+
+  private readConfiguredCloudRootPath(): string {
+    try {
+      const row = this.db
+        .prepare('SELECT value FROM app_settings WHERE key=?')
+        .get(UPSTREAM_STAGING_CLOUD_ROOT_SETTING_KEY) as { value?: string } | undefined;
+      if (row?.value && row.value.trim().length > 0) {
+        return normalizeCloudRootPath(row.value);
+      }
+    } catch {
+      // Fallback to default cloud staging root.
+    }
+    return DEFAULT_CLOUD_STAGING_ROOT;
+  }
+
+  private generateBatchId(nowDate = new Date()): string {
+    const year = nowDate.getFullYear();
+    const month = String(nowDate.getMonth() + 1).padStart(2, '0');
+    const day = String(nowDate.getDate()).padStart(2, '0');
+    const prefix = `${year}-${month}-${day}-b`;
+    const rows = this.db
+      .prepare('SELECT id FROM upstream_staging_batches WHERE id LIKE ?')
+      .all(`${prefix}%`) as Array<{ id: string }>;
+    let maxNum = 0;
+    for (const row of rows) {
+      const suffix = row.id.slice(prefix.length);
+      if (/^\d+$/u.test(suffix)) {
+        const parsed = Number(suffix);
+        if (Number.isSafeInteger(parsed) && parsed > maxNum) maxNum = parsed;
+      }
+    }
+    return `${prefix}${maxNum + 1}`;
+  }
+
+  /**
+   * Probes volume health OUTSIDE any SQLite write transaction, matching the
+   * archive-download-task-service.ts paradigm so write locks never block on disk I/O.
+   */
+  private evaluateVolumeGuardState(): {
+    hasVolumeGuard: boolean;
+    runtimeBlockedVolumeIds: number[];
+    defaultIngestVolumeBlocked: boolean;
+    creatorVolumeBlockedSql: string;
+  } {
+    const hasVolumeGuard =
+      tableExists(this.db, 'storage_volumes') &&
+      tableHasColumn(this.db, 'archive_catalog_local_creator_folders', 'volume_id');
+    const runtimeBlockedVolumeIds: number[] = [];
+    let defaultIngestVolumeBlocked = false;
+
+    if (hasVolumeGuard) {
+      const snapshot = volumeRegistryService.probeSnapshot(this.db, {
+        fullIdentityPreflight: false,
+        requireVerifiedIdentity: true,
+        readOnlyProbe: true,
+        includeBackupProbe: false,
+        includeIndexedCounts: false
+      });
+      if (snapshot.hydrated) {
+        const blockedSet = new Set<number>();
+        for (const info of snapshot.volumes) {
+          const staticBlocked =
+            info.volume.is_enabled === 0 ||
+            info.volume.is_writable === 0 ||
+            info.volume.access_mode !== 'read_write';
+          const isUninitializedSingleTestPlaceholder =
+            snapshot.volumes.length === 1 &&
+            info.volume.is_primary === 1 &&
+            (info.volume.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER ||
+              (appConfig.nodeEnv === 'test' && info.uninitializedMissing)) &&
+            info.indexedFolderCount === 0 &&
+            !info.offlinePreserved &&
+            !info.blocked;
+          const runtimeBlocked =
+            info.blocked || (!isUninitializedSingleTestPlaceholder && (info.offlinePreserved || !info.online));
+          if (staticBlocked || runtimeBlocked) {
+            const vid = Math.trunc(info.volume.id);
+            runtimeBlockedVolumeIds.push(vid);
+            blockedSet.add(vid);
+          }
+        }
+
+        const defaultVol =
+          snapshot.volumes.find((v) => v.volume.is_default_ingest_target === 1) ??
+          snapshot.volumes.find((v) => v.volume.is_primary === 1) ??
+          snapshot.volumes[0] ??
+          null;
+        defaultIngestVolumeBlocked = !defaultVol || blockedSet.has(Math.trunc(defaultVol.volume.id));
+      }
+    }
+
+    const runtimeBlockedSql =
+      runtimeBlockedVolumeIds.length > 0 ? ` OR lf.volume_id IN (${runtimeBlockedVolumeIds.join(',')})` : '';
+    const unmappedDefaultBlockedSql = ` OR (
+      EXISTS (SELECT 1 FROM storage_volumes)
+      AND NOT EXISTS (
+        SELECT 1
+        FROM archive_catalog_local_creator_folders lf_any
+        WHERE lf_any.creator_id = t.creator_id
+          AND lf_any.is_active = 1
+      )
+      AND (
+        ${defaultIngestVolumeBlocked ? '1' : '0'} = 1
+        OR NOT EXISTS (
+          SELECT 1
+          FROM storage_volumes sv_def
+          WHERE (
+            sv_def.is_default_ingest_target = 1
+            OR (
+              NOT EXISTS (SELECT 1 FROM storage_volumes WHERE is_default_ingest_target = 1)
+              AND sv_def.is_primary = 1
+            )
+          )
+            AND sv_def.is_enabled = 1
+            AND sv_def.is_writable = 1
+            AND sv_def.access_mode = 'read_write'
+        )
+      )
+    )`;
+    const creatorVolumeBlockedSql = hasVolumeGuard
+      ? `(EXISTS (
+          SELECT 1
+          FROM archive_catalog_local_creator_folders lf
+          JOIN storage_volumes sv ON sv.id = lf.volume_id
+          WHERE lf.creator_id = t.creator_id
+            AND lf.is_active = 1
+            AND (
+              sv.is_enabled = 0
+              OR sv.is_writable = 0
+              OR sv.access_mode <> 'read_write'${runtimeBlockedSql}
+            )
+        )${unmappedDefaultBlockedSql})`
+      : '0';
+
+    return {
+      hasVolumeGuard,
+      runtimeBlockedVolumeIds,
+      defaultIngestVolumeBlocked,
+      creatorVolumeBlockedSql
+    };
+  }
+
+  private resolveActiveDomainForSource(source: string): string | null {
+    const row = this.db
+      .prepare('SELECT active_domain, mirror_domains_json FROM upstream_sources WHERE source=?')
+      .get(source) as { active_domain: string | null; mirror_domains_json: string } | undefined;
+    if (!row) return null;
+    if (row.active_domain) return row.active_domain;
+    try {
+      const parsed = JSON.parse(row.mirror_domains_json) as unknown;
+      if (Array.isArray(parsed) && typeof parsed[0] === 'string' && parsed[0].trim()) {
+        return parsed[0].trim();
+      }
+    } catch {
+      // Ignore malformed mirror json.
+    }
+    return null;
+  }
+
+  private refreshBatchStatusInTx(batchId: string, now: string): void {
+    refreshUpstreamStagingBatchStatusInTx(this.db, batchId, now);
+  }
+
+  getBridgeSummary() {
+    if (!tableExists(this.db, 'upstream_staging_batches')) {
+      return { activeBatches: [], bySource: [], byCreator: [], totals: { pending: 0, claimed: 0, staged: 0, failed: 0 } };
+    }
+    const activeBatches = this.db
+      .prepare(
+        `SELECT b.id, b.cloud_root_path, b.topology_mode, b.local_unpack_inbox_root, b.max_creators, b.status,
+                b.created_at, b.updated_at,
+                COUNT(DISTINCT t.creator_id) AS creator_count,
+                SUM(CASE WHEN t.status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
+                SUM(CASE WHEN t.status = 'claimed' THEN 1 ELSE 0 END) AS claimed_count,
+                SUM(CASE WHEN t.status = 'staged' THEN 1 ELSE 0 END) AS staged_count,
+                SUM(CASE WHEN t.status = 'failed' THEN 1 ELSE 0 END) AS failed_count
+         FROM upstream_staging_batches b
+         LEFT JOIN upstream_staging_tasks t ON t.batch_id = b.id
+         WHERE b.status IN ('open', 'staging', 'staged')
+         GROUP BY b.id
+         ORDER BY b.created_at ASC, b.id ASC`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const bySource = this.db
+      .prepare(
+        `SELECT t.source,
+                SUM(CASE WHEN t.status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
+                SUM(CASE WHEN t.status = 'claimed' THEN 1 ELSE 0 END) AS claimed_count,
+                SUM(CASE WHEN t.status = 'staged' THEN 1 ELSE 0 END) AS staged_count,
+                SUM(CASE WHEN t.status = 'failed' THEN 1 ELSE 0 END) AS failed_count
+         FROM upstream_staging_tasks t
+         JOIN upstream_staging_batches b ON b.id = t.batch_id
+         WHERE b.status IN ('open', 'staging', 'staged')
+           AND t.status IN ('pending', 'claimed', 'staged', 'failed')
+         GROUP BY t.source
+         ORDER BY t.source ASC`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const byCreator = this.db
+      .prepare(
+        `SELECT t.creator_id, c.canonical_name AS creator_name, t.source, t.batch_id,
+                SUM(CASE WHEN t.status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
+                SUM(CASE WHEN t.status = 'claimed' THEN 1 ELSE 0 END) AS claimed_count,
+                SUM(CASE WHEN t.status = 'staged' THEN 1 ELSE 0 END) AS staged_count,
+                SUM(CASE WHEN t.status = 'failed' THEN 1 ELSE 0 END) AS failed_count
+         FROM upstream_staging_tasks t
+         JOIN upstream_staging_batches b ON b.id = t.batch_id
+         JOIN archive_catalog_creators c ON c.id = t.creator_id
+         WHERE b.status IN ('open', 'staging', 'staged')
+           AND t.status IN ('pending', 'claimed', 'staged', 'failed')
+         GROUP BY t.batch_id, t.creator_id, t.source
+         ORDER BY b.created_at ASC, t.creator_id ASC`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const totals = { pending: 0, claimed: 0, staged: 0, failed: 0 };
+    for (const row of bySource) {
+      totals.pending += Number(row.pending_count ?? 0);
+      totals.claimed += Number(row.claimed_count ?? 0);
+      totals.staged += Number(row.staged_count ?? 0);
+      totals.failed += Number(row.failed_count ?? 0);
+    }
+
+    return {
+      activeBatches: activeBatches.map((b) => ({
+        id: String(b.id),
+        cloudRootPath: String(b.cloud_root_path),
+        topologyMode: String(b.topology_mode) as UpstreamTopologyMode,
+        localUnpackInboxRoot: String(b.local_unpack_inbox_root),
+        maxCreators: Number(b.max_creators),
+        status: String(b.status) as UpstreamBatchStatus,
+        creatorCount: Number(b.creator_count ?? 0),
+        pendingCount: Number(b.pending_count ?? 0),
+        claimedCount: Number(b.claimed_count ?? 0),
+        stagedCount: Number(b.staged_count ?? 0),
+        failedCount: Number(b.failed_count ?? 0),
+        createdAt: String(b.created_at),
+        updatedAt: String(b.updated_at)
+      })),
+      bySource: bySource.map((row) => ({
+        source: String(row.source),
+        pending: Number(row.pending_count ?? 0),
+        claimed: Number(row.claimed_count ?? 0),
+        staged: Number(row.staged_count ?? 0),
+        failed: Number(row.failed_count ?? 0)
+      })),
+      byCreator: byCreator.map((row) => ({
+        creatorId: Number(row.creator_id),
+        creatorName: String(row.creator_name),
+        source: String(row.source),
+        batchId: String(row.batch_id),
+        pending: Number(row.pending_count ?? 0),
+        claimed: Number(row.claimed_count ?? 0),
+        staged: Number(row.staged_count ?? 0),
+        failed: Number(row.failed_count ?? 0)
+      })),
+      totals
+    };
+  }
+
+  claimForBridge(rawInput: unknown): UpstreamBridgeClaimResult | null {
+    const input = bridgeClaimSchema.parse(rawInput);
+    // Probe storage volume health strictly OUTSIDE the SQLite write transaction.
+    const volumeGuard = this.evaluateVolumeGuardState();
+    const now = new Date().toISOString();
+
+    return runInWriteTransaction(this.db, 'upstream_staging_bridge_claim', () => {
+      const filters: string[] = ["t.status = 'pending'", "b.status IN ('open', 'staging')"];
+      const params: Array<string | number> = [];
+      if (input.batchId) {
+        filters.push('t.batch_id = ?');
+        params.push(input.batchId);
+      }
+      if (input.source) {
+        filters.push('t.source = ?');
+        params.push(input.source.toLowerCase());
+      }
+      filters.push(`NOT (${volumeGuard.creatorVolumeBlockedSql})`);
+
+      const seed = this.db
+        .prepare(
+          `SELECT t.batch_id, t.subscription_id
+           FROM upstream_staging_tasks t
+           JOIN upstream_staging_batches b ON b.id = t.batch_id
+           WHERE ${filters.join(' AND ')}
+           ORDER BY b.created_at ASC, t.id ASC
+           LIMIT 1`
+        )
+        .get(...params) as { batch_id: string; subscription_id: number } | undefined;
+
+      if (!seed) return null;
+
+      const taskRows = this.db
+        .prepare(
+          `SELECT t.id, t.entry_id, t.source_order, t.expected_remote_filename,
+                  t.cloud_target_relative_dir, t.attempt_count,
+                  e.entry_key, e.clean_title, e.declared_bytes
+           FROM upstream_staging_tasks t
+           JOIN upstream_catalog_entries e ON e.id = t.entry_id
+           WHERE t.batch_id = ?
+             AND t.subscription_id = ?
+             AND t.status = 'pending'
+             AND NOT (${volumeGuard.creatorVolumeBlockedSql})
+           ORDER BY COALESCE(t.source_order, 2147483647) ASC, t.id ASC
+           LIMIT ?`
+        )
+        .all(seed.batch_id, seed.subscription_id, input.limit) as Array<{
+        id: number;
+        entry_id: number;
+        source_order: number | null;
+        expected_remote_filename: string;
+        cloud_target_relative_dir: string;
+        attempt_count: number;
+        entry_key: string;
+        clean_title: string;
+        declared_bytes: number | null;
+      }>;
+
+      if (taskRows.length === 0) return null;
+
+      const taskIds = taskRows.map((row) => row.id);
+      for (const chunk of chunkArray(taskIds, SQLITE_IN_CHUNK_SIZE)) {
+        const ph = chunk.map(() => '?').join(',');
+        this.db
+          .prepare(
+            `UPDATE upstream_staging_tasks
+             SET status = 'claimed',
+                 claimed_by = ?,
+                 claimed_at = ?,
+                 attempt_count = attempt_count + 1,
+                 intent_token = NULL,
+                 intent_at = NULL,
+                 last_error = NULL,
+                 updated_at = ?
+             WHERE id IN (${ph})`
+          )
+          .run(input.workerId, now, now, ...chunk);
+      }
+
+      this.db
+        .prepare(
+          `UPDATE upstream_staging_batches
+           SET status = CASE WHEN status = 'open' THEN 'staging' ELSE status END,
+               updated_at = ?
+           WHERE id = ?`
+        )
+        .run(now, seed.batch_id);
+
+      const batchRow = this.db
+        .prepare(
+          `SELECT id, cloud_root_path, topology_mode, local_unpack_inbox_root, status
+           FROM upstream_staging_batches
+           WHERE id = ?`
+        )
+        .get(seed.batch_id) as {
+        id: string;
+        cloud_root_path: string;
+        topology_mode: UpstreamTopologyMode;
+        local_unpack_inbox_root: string;
+        status: UpstreamBatchStatus;
+      };
+
+      const subRow = this.db
+        .prepare(
+          `SELECT s.id, s.creator_id, c.canonical_name AS creator_name, s.source,
+                  s.source_collection_id, s.wp_post_id, s.collection_title
+           FROM upstream_subscriptions s
+           JOIN archive_catalog_creators c ON c.id = s.creator_id
+           WHERE s.id = ?`
+        )
+        .get(seed.subscription_id) as {
+        id: number;
+        creator_id: number;
+        creator_name: string;
+        source: string;
+        source_collection_id: string;
+        wp_post_id: number;
+        collection_title: string;
+      };
+
+      const deliveryRow = this.db
+        .prepare('SELECT * FROM upstream_collection_deliveries WHERE subscription_id = ?')
+        .get(seed.subscription_id) as DeliveryRow | undefined;
+
+      const activeDomain = this.resolveActiveDomainForSource(subRow.source);
+      const collectionUrl = buildMirrorPostUrl(activeDomain, subRow.source_collection_id);
+
+      invalidateUpstreamRadarCache();
+
+      return {
+        batch: {
+          id: batchRow.id,
+          cloudRootPath: batchRow.cloud_root_path,
+          topologyMode: batchRow.topology_mode,
+          localUnpackInboxRoot: batchRow.local_unpack_inbox_root,
+          status: batchRow.status
+        },
+        subscription: {
+          id: subRow.id,
+          creatorId: subRow.creator_id,
+          creatorName: subRow.creator_name,
+          source: subRow.source,
+          sourceCollectionId: subRow.source_collection_id,
+          wpPostId: subRow.wp_post_id,
+          collectionTitle: subRow.collection_title,
+          collectionUrl
+        },
+        siteProfile: getUpstreamSiteProfile(subRow.source),
+        cachedDelivery: deliveryRow ? mapDeliveryRow(deliveryRow) : null,
+        cloudTargetRelativeDir: taskRows[0]!.cloud_target_relative_dir,
+        items: taskRows.map((row) => ({
+          taskId: Number(row.id),
+          entryId: Number(row.entry_id),
+          entryKey: row.entry_key,
+          sourceOrder: row.source_order == null ? null : Number(row.source_order),
+          expectedRemoteFilename: row.expected_remote_filename,
+          title: row.clean_title,
+          declaredBytes: row.declared_bytes == null ? null : Number(row.declared_bytes),
+          attemptCount: Number(row.attempt_count) + 1
+        }))
+      };
+    });
+  }
+
+  upsertDeliveryCacheFromBridge(subscriptionId: number, rawInput: unknown): UpstreamDeliveryCacheView {
+    const input = bridgeDeliveryCacheSchema.parse(rawInput);
+    const cleanShareUrl = assertCleanBaiduShareUrl(input.shareUrl);
+    const now = new Date().toISOString();
+
+    return runInWriteTransaction(this.db, 'upstream_staging_upsert_delivery', () => {
+      const sub = this.db
+        .prepare('SELECT id, creator_id, source FROM upstream_subscriptions WHERE id = ?')
+        .get(subscriptionId) as { id: number; creator_id: number; source: string } | undefined;
+      if (!sub) {
+        throw new UpstreamStagingError('上游订阅不存在。', 'SUBSCRIPTION_NOT_FOUND', 404);
+      }
+
+      const activeClaim = this.db
+        .prepare(
+          `SELECT id FROM upstream_staging_tasks
+           WHERE subscription_id = ? AND status = 'claimed' AND claimed_by = ?
+           LIMIT 1`
+        )
+        .get(subscriptionId, input.workerId) as { id: number } | undefined;
+      if (!activeClaim) {
+        throw new UpstreamStagingError(
+          '当前执行器未持有该订阅的活动领取租约，不能写入分享档案缓存。',
+          'DELIVERY_LEASE_REQUIRED',
+          409
+        );
+      }
+
+      const verifiedAt = input.status === 'active' ? now : null;
+      this.db
+        .prepare(
+          `INSERT INTO upstream_collection_deliveries (
+             subscription_id, creator_id, source, provider, share_url, root_folder_name,
+             folder_depth, file_naming_profile, last_verified_at, last_file_count,
+             status, invalidated_reason, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(subscription_id) DO UPDATE SET
+             share_url = excluded.share_url,
+             root_folder_name = COALESCE(excluded.root_folder_name, upstream_collection_deliveries.root_folder_name),
+             folder_depth = excluded.folder_depth,
+             file_naming_profile = excluded.file_naming_profile,
+             last_verified_at = COALESCE(excluded.last_verified_at, upstream_collection_deliveries.last_verified_at),
+             last_file_count = COALESCE(excluded.last_file_count, upstream_collection_deliveries.last_file_count),
+             status = excluded.status,
+             invalidated_reason = excluded.invalidated_reason,
+             updated_at = excluded.updated_at`
+        )
+        .run(
+          sub.id,
+          sub.creator_id,
+          sub.source,
+          input.provider,
+          cleanShareUrl,
+          input.rootFolderName ?? null,
+          input.folderDepth,
+          input.fileNamingProfile,
+          verifiedAt,
+          input.lastFileCount ?? null,
+          input.status,
+          input.status === 'active' ? null : (input.invalidatedReason ?? null),
+          now,
+          now
+        );
+
+      const saved = this.db
+        .prepare('SELECT * FROM upstream_collection_deliveries WHERE subscription_id = ?')
+        .get(subscriptionId) as DeliveryRow;
+      return mapDeliveryRow(saved);
+    });
+  }
+
+  recordSaveIntent(batchId: string, rawInput: unknown): { batchId: string; intentToken: string; intentAt: string; updatedCount: number } {
+    const input = bridgeSaveIntentSchema.parse(rawInput);
+    const uniqueTaskIds = [...new Set(input.taskIds)];
+    const intentToken = input.intentToken ?? randomUUID();
+    const now = new Date().toISOString();
+
+    return runInWriteTransaction(this.db, 'upstream_staging_save_intent', () => {
+      const batch = this.db
+        .prepare('SELECT id, status FROM upstream_staging_batches WHERE id = ?')
+        .get(batchId) as { id: string; status: UpstreamBatchStatus } | undefined;
+      if (!batch) {
+        throw new UpstreamStagingError('暂存批次不存在。', 'BATCH_NOT_FOUND', 404);
+      }
+      if (batch.status === 'cancelled' || batch.status === 'completed') {
+        throw new UpstreamStagingError('该暂存批次已结束，无法登记转存意图。', 'BATCH_CLOSED', 409);
+      }
+
+      const ph = uniqueTaskIds.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT id, batch_id, status, claimed_by, attempt_count
+           FROM upstream_staging_tasks
+           WHERE id IN (${ph})`
+        )
+        .all(...uniqueTaskIds) as Array<{
+        id: number;
+        batch_id: string;
+        status: string;
+        claimed_by: string | null;
+        attempt_count: number;
+      }>;
+
+      if (rows.length !== uniqueTaskIds.length) {
+        throw new UpstreamStagingError('部分暂存任务不存在，已拒绝登记转存意图。', 'TASK_NOT_FOUND', 404);
+      }
+
+      for (const row of rows) {
+        if (row.batch_id !== batchId) {
+          throw new UpstreamStagingError(`任务 #${row.id} 不属于批次 ${batchId}。`, 'BATCH_MISMATCH', 409);
+        }
+        if (row.status !== 'claimed' || row.claimed_by !== input.workerId) {
+          throw new UpstreamStagingError(`任务 #${row.id} 领取租约已失效，请勿点击保存。`, 'LEASE_MISMATCH', 409);
+        }
+        const expectedAttempt = input.expectedAttempts?.[String(row.id)];
+        if (expectedAttempt !== undefined && Number(row.attempt_count) !== expectedAttempt) {
+          throw new UpstreamStagingError(`任务 #${row.id} 尝试次数已变化，请重新领取核对。`, 'ATTEMPT_MISMATCH', 409);
+        }
+      }
+
+      this.db
+        .prepare(
+          `UPDATE upstream_staging_tasks
+           SET intent_token = ?, intent_at = ?, updated_at = ?
+           WHERE id IN (${ph})`
+        )
+        .run(intentToken, now, now, ...uniqueTaskIds);
+
+      return { batchId, intentToken, intentAt: now, updatedCount: uniqueTaskIds.length };
+    });
+  }
+
+  batchUpdateTaskStatus(rawInput: unknown): { updatedCount: number; batchIds: string[] } {
+    const input = bridgeBatchStatusSchema.parse(rawInput);
+    const seen = new Set<number>();
+    for (const item of input.updates) {
+      if (seen.has(item.taskId)) {
+        throw new UpstreamStagingError(`批量更新中存在重复任务 ID #${item.taskId}。`, 'DUPLICATE_TASK_ID', 400);
+      }
+      seen.add(item.taskId);
+    }
+
+    const now = new Date().toISOString();
+    const touchedBatchIds = new Set<string>();
+
+    const result = runInWriteTransaction(this.db, 'upstream_staging_batch_status', () => {
+      const taskIds = input.updates.map((u) => u.taskId);
+      const existingById = new Map<
+        number,
+        { id: number; batch_id: string; status: UpstreamStagingTaskStatus; claimed_by: string | null; attempt_count: number }
+      >();
+
+      for (const chunk of chunkArray(taskIds, SQLITE_IN_CHUNK_SIZE)) {
+        const ph = chunk.map(() => '?').join(',');
+        const rows = this.db
+          .prepare(`SELECT id, batch_id, status, claimed_by, attempt_count FROM upstream_staging_tasks WHERE id IN (${ph})`)
+          .all(...chunk) as Array<{
+          id: number;
+          batch_id: string;
+          status: UpstreamStagingTaskStatus;
+          claimed_by: string | null;
+          attempt_count: number;
+        }>;
+        for (const row of rows) existingById.set(Number(row.id), row);
+      }
+
+      for (const update of input.updates) {
+        const existing = existingById.get(update.taskId);
+        if (!existing) {
+          throw new UpstreamStagingError(`暂存任务 #${update.taskId} 不存在。`, 'TASK_NOT_FOUND', 404);
+        }
+        if (existing.status !== 'claimed' || existing.claimed_by !== input.workerId) {
+          throw new UpstreamStagingError(
+            `暂存任务 #${update.taskId} 未由当前执行器持有（当前状态：${existing.status}）。`,
+            'LEASE_MISMATCH',
+            409
+          );
+        }
+        if (update.expectedAttempt !== undefined && Number(existing.attempt_count) !== update.expectedAttempt) {
+          throw new UpstreamStagingError(`暂存任务 #${update.taskId} 尝试次数不匹配。`, 'ATTEMPT_MISMATCH', 409);
+        }
+      }
+
+      const stmtStaged = this.db.prepare(
+        `UPDATE upstream_staging_tasks
+         SET status = 'staged', staged_at = ?, last_error = NULL, updated_at = ?
+         WHERE id = ?`
+      );
+      const stmtPending = this.db.prepare(
+        `UPDATE upstream_staging_tasks
+         SET status = 'pending', claimed_by = NULL, claimed_at = NULL, intent_token = NULL, intent_at = NULL,
+             last_error = ?, updated_at = ?
+         WHERE id = ?`
+      );
+      const stmtFailed = this.db.prepare(
+        `UPDATE upstream_staging_tasks
+         SET status = 'failed', last_error = ?, updated_at = ?
+         WHERE id = ?`
+      );
+      const stmtCancelled = this.db.prepare(
+        `UPDATE upstream_staging_tasks
+         SET status = 'cancelled', last_error = ?, completed_at = ?, updated_at = ?
+         WHERE id = ?`
+      );
+
+      for (const update of input.updates) {
+        const existing = existingById.get(update.taskId)!;
+        touchedBatchIds.add(existing.batch_id);
+        if (update.status === 'staged') {
+          stmtStaged.run(now, now, update.taskId);
+        } else if (update.status === 'pending') {
+          stmtPending.run(update.error ?? null, now, update.taskId);
+        } else if (update.status === 'failed') {
+          stmtFailed.run(update.error ?? '转存失败', now, update.taskId);
+        } else {
+          stmtCancelled.run(update.error ?? null, now, now, update.taskId);
+        }
+      }
+
+      for (const batchId of touchedBatchIds) {
+        this.refreshBatchStatusInTx(batchId, now);
+      }
+
+      return { updatedCount: input.updates.length, batchIds: [...touchedBatchIds] };
+    });
+
+    invalidateUpstreamRadarCache();
+    return result;
+  }
+
+  listBatches(options: { status?: UpstreamBatchStatus; limit?: number } = {}): UpstreamStagingBatchView[] {
+    if (!tableExists(this.db, 'upstream_staging_batches')) return [];
+    const limit = Math.min(100, Math.max(1, options.limit ?? 30));
+    const batches = (
+      options.status
+        ? this.db
+            .prepare(
+              `SELECT id, cloud_root_path, topology_mode, local_unpack_inbox_root, max_creators, status, created_at, updated_at
+               FROM upstream_staging_batches
+               WHERE status = ?
+               ORDER BY created_at DESC, id DESC
+               LIMIT ?`
+            )
+            .all(options.status, limit)
+        : this.db
+            .prepare(
+              `SELECT id, cloud_root_path, topology_mode, local_unpack_inbox_root, max_creators, status, created_at, updated_at
+               FROM upstream_staging_batches
+               ORDER BY created_at DESC, id DESC
+               LIMIT ?`
+            )
+            .all(limit)
+    ) as Array<{
+      id: string;
+      cloud_root_path: string;
+      topology_mode: UpstreamTopologyMode;
+      local_unpack_inbox_root: string;
+      max_creators: number;
+      status: UpstreamBatchStatus;
+      created_at: string;
+      updated_at: string;
+    }>;
+
+    return this.hydrateBatches(batches);
+  }
+
+  private hydrateBatches(
+    batches: Array<{
+      id: string;
+      cloud_root_path: string;
+      topology_mode: UpstreamTopologyMode;
+      local_unpack_inbox_root: string;
+      max_creators: number;
+      status: UpstreamBatchStatus;
+      created_at: string;
+      updated_at: string;
+    }>
+  ): UpstreamStagingBatchView[] {
+    if (batches.length === 0) return [];
+
+    const batchIds = batches.map((b) => b.id);
+    const ph = batchIds.map(() => '?').join(',');
+    const taskRows = this.db
+      .prepare(
+        `SELECT t.batch_id, t.creator_id, c.canonical_name AS creator_name, t.source,
+                t.cloud_target_relative_dir, t.status
+         FROM upstream_staging_tasks t
+         JOIN archive_catalog_creators c ON c.id = t.creator_id
+         WHERE t.batch_id IN (${ph})
+         ORDER BY t.id ASC`
+      )
+      .all(...batchIds) as Array<{
+      batch_id: string;
+      creator_id: number;
+      creator_name: string;
+      source: string;
+      cloud_target_relative_dir: string;
+      status: UpstreamStagingTaskStatus;
+    }>;
+
+    const countsByBatch = new Map<string, UpstreamStagingBatchCounts>();
+    const creatorsByBatch = new Map<
+      string,
+      Map<
+        string,
+        {
+          creatorId: number;
+          creatorName: string;
+          source: string;
+          cloudTargetRelativeDir: string;
+          totalTasks: number;
+          stagedOrBeyond: number;
+          failedTasks: number;
+        }
+      >
+    >();
+
+    for (const row of taskRows) {
+      let counts = countsByBatch.get(row.batch_id);
+      if (!counts) {
+        counts = {
+          total: 0,
+          pending: 0,
+          claimed: 0,
+          staged: 0,
+          downloaded: 0,
+          unpacking: 0,
+          unpacked: 0,
+          ingested: 0,
+          failed: 0,
+          cancelled: 0
+        };
+        countsByBatch.set(row.batch_id, counts);
+      }
+      counts.total += 1;
+      counts[row.status] += 1;
+
+      let cmap = creatorsByBatch.get(row.batch_id);
+      if (!cmap) {
+        cmap = new Map();
+        creatorsByBatch.set(row.batch_id, cmap);
+      }
+      const key = `${row.source}::${row.creator_id}`;
+      let entry = cmap.get(key);
+      if (!entry) {
+        entry = {
+          creatorId: Number(row.creator_id),
+          creatorName: row.creator_name,
+          source: row.source,
+          cloudTargetRelativeDir: row.cloud_target_relative_dir,
+          totalTasks: 0,
+          stagedOrBeyond: 0,
+          failedTasks: 0
+        };
+        cmap.set(key, entry);
+      }
+      if (row.status !== 'cancelled') {
+        entry.totalTasks += 1;
+        if (['staged', 'downloaded', 'unpacking', 'unpacked', 'ingested'].includes(row.status)) {
+          entry.stagedOrBeyond += 1;
+        }
+        if (row.status === 'failed') {
+          entry.failedTasks += 1;
+        }
+      }
+    }
+
+    return batches.map((b) => {
+      const counts = countsByBatch.get(b.id) ?? {
+        total: 0,
+        pending: 0,
+        claimed: 0,
+        staged: 0,
+        downloaded: 0,
+        unpacking: 0,
+        unpacked: 0,
+        ingested: 0,
+        failed: 0,
+        cancelled: 0
+      };
+      const creators = [...(creatorsByBatch.get(b.id)?.values() ?? [])];
+      const activeCreatorIds = new Set(creators.filter((c) => c.totalTasks > 0).map((c) => c.creatorId));
+      return {
+        id: b.id,
+        cloudRootPath: b.cloud_root_path,
+        topologyMode: b.topology_mode,
+        localUnpackInboxRoot: b.local_unpack_inbox_root,
+        maxCreators: Number(b.max_creators),
+        status: b.status,
+        creatorCount: activeCreatorIds.size,
+        creators,
+        counts,
+        createdAt: b.created_at,
+        updatedAt: b.updated_at
+      };
+    });
+  }
+
+  getBatch(batchId: string): UpstreamStagingBatchView | null {
+    if (!tableExists(this.db, 'upstream_staging_batches')) return null;
+    const row = this.db
+      .prepare(
+        `SELECT id, cloud_root_path, topology_mode, local_unpack_inbox_root, max_creators, status, created_at, updated_at
+         FROM upstream_staging_batches
+         WHERE id = ?`
+      )
+      .get(batchId) as
+      | {
+          id: string;
+          cloud_root_path: string;
+          topology_mode: UpstreamTopologyMode;
+          local_unpack_inbox_root: string;
+          max_creators: number;
+          status: UpstreamBatchStatus;
+          created_at: string;
+          updated_at: string;
+        }
+      | undefined;
+    if (!row) return null;
+    return this.hydrateBatches([row])[0] ?? null;
+  }
+
+  createOrAppendBatch(rawInput: unknown): {
+    batch: UpstreamStagingBatchView;
+    createdCount: number;
+    skippedActiveCount: number;
+    creatorCount: number;
+  } {
+    const input = createBatchSchema.parse(rawInput);
+    const now = new Date().toISOString();
+    const defaultCloudRoot = this.readConfiguredCloudRootPath();
+    const unpackInboxRoot = this.readConfiguredUnpackInboxRoot();
+
+    // If subscriptionIds are supplied without explicit entryIds, resolve net-missing entries via UpstreamRadarService
+    // strictly outside the write transaction.
+    let resolvedEntryIds: number[] = [...new Set(input.entryIds ?? [])];
+    if (resolvedEntryIds.length === 0 && input.subscriptionIds && input.subscriptionIds.length > 0) {
+      const radar = new UpstreamRadarService(this.db);
+      const subRows = this.db
+        .prepare(
+          `SELECT id, creator_id, source FROM upstream_subscriptions WHERE id IN (${input.subscriptionIds.map(() => '?').join(',')}) AND is_active = 1`
+        )
+        .all(...input.subscriptionIds) as Array<{ id: number; creator_id: number; source: string }>;
+      const collected: number[] = [];
+      for (const sub of subRows) {
+        const rec = radar.getCreatorReconciliation(sub.creator_id, sub.source);
+        for (const item of rec.buckets.netMissing) {
+          if (!item.stagingStatus) {
+            collected.push(item.entryId);
+          }
+        }
+      }
+      resolvedEntryIds = [...new Set(collected)];
+    }
+
+    if (resolvedEntryIds.length === 0) {
+      throw new UpstreamStagingError('所选范围内没有可加入暂存批次的新增净缺失条目。', 'NO_ELIGIBLE_ENTRIES', 400);
+    }
+
+    const txResult = runInWriteTransaction(this.db, 'upstream_staging_create_batch', () => {
+      type CandidateEntry = {
+        entry_id: number;
+        subscription_id: number;
+        creator_id: number;
+        creator_name: string;
+        source: string;
+        source_collection_id: string;
+        source_order: number | null;
+        entry_key: string;
+      };
+
+      const candidateEntries: CandidateEntry[] = [];
+      for (const chunk of chunkArray(resolvedEntryIds, SQLITE_IN_CHUNK_SIZE)) {
+        const ph = chunk.map(() => '?').join(',');
+        const rows = this.db
+          .prepare(
+            `SELECT e.id AS entry_id, e.subscription_id, s.creator_id, c.canonical_name AS creator_name,
+                    s.source, s.source_collection_id, e.source_order, e.entry_key
+             FROM upstream_catalog_entries e
+             JOIN upstream_subscriptions s ON s.id = e.subscription_id
+             JOIN archive_catalog_creators c ON c.id = s.creator_id
+             WHERE e.id IN (${ph}) AND e.is_active = 1 AND s.is_active = 1 AND c.is_active = 1`
+          )
+          .all(...chunk) as CandidateEntry[];
+        candidateEntries.push(...rows);
+      }
+
+      if (candidateEntries.length === 0) {
+        throw new UpstreamStagingError('未找到有效的上游快照条目。', 'ENTRIES_NOT_FOUND', 404);
+      }
+
+      if (input.source) {
+        const expectedSource = input.source.toLowerCase();
+        if (candidateEntries.some((row) => row.source.toLowerCase() !== expectedSource)) {
+          throw new UpstreamStagingError(`所选条目与指定上游来源 ${expectedSource} 不一致。`, 'SOURCE_MISMATCH', 400);
+        }
+      }
+
+      // Check existing active staging tasks for these entries
+      const activeEntryIds = new Set<number>();
+      for (const chunk of chunkArray(
+        candidateEntries.map((c) => c.entry_id),
+        SQLITE_IN_CHUNK_SIZE
+      )) {
+        const ph = chunk.map(() => '?').join(',');
+        const rows = this.db
+          .prepare(
+            `SELECT entry_id FROM upstream_staging_tasks
+             WHERE entry_id IN (${ph})
+               AND status IN ('pending','claimed','staged','downloaded','unpacking','unpacked')`
+          )
+          .all(...chunk) as Array<{ entry_id: number }>;
+        for (const r of rows) activeEntryIds.add(Number(r.entry_id));
+      }
+
+      const toInsert = candidateEntries.filter((c) => !activeEntryIds.has(c.entry_id));
+      const skippedActiveCount = candidateEntries.length - toInsert.length;
+
+      let targetBatchId = input.batchId ?? this.generateBatchId();
+      let topologyMode: UpstreamTopologyMode = input.topologyMode ?? 'batch_flat_source';
+      let maxCreators = input.maxCreators ?? DEFAULT_BATCH_MAX_CREATORS;
+      const cloudRootPath = input.cloudRootPath ? normalizeCloudRootPath(input.cloudRootPath) : defaultCloudRoot;
+
+      const existingBatch = this.db
+        .prepare(
+          `SELECT id, cloud_root_path, topology_mode, local_unpack_inbox_root, max_creators, status
+           FROM upstream_staging_batches WHERE id = ?`
+        )
+        .get(targetBatchId) as
+        | {
+            id: string;
+            cloud_root_path: string;
+            topology_mode: UpstreamTopologyMode;
+            local_unpack_inbox_root: string;
+            max_creators: number;
+            status: UpstreamBatchStatus;
+          }
+        | undefined;
+
+      const existingCreatorIds = new Set<number>();
+      if (existingBatch) {
+        if (existingBatch.status === 'cancelled' || existingBatch.status === 'completed') {
+          throw new UpstreamStagingError(`批次 ${targetBatchId} 已关闭，不能继续追加。`, 'BATCH_CLOSED', 409);
+        }
+        topologyMode = existingBatch.topology_mode;
+        maxCreators = Number(existingBatch.max_creators);
+        const creatorRows = this.db
+          .prepare(
+            `SELECT DISTINCT creator_id FROM upstream_staging_tasks
+             WHERE batch_id = ? AND status <> 'cancelled'`
+          )
+          .all(targetBatchId) as Array<{ creator_id: number }>;
+        for (const r of creatorRows) existingCreatorIds.add(Number(r.creator_id));
+      }
+
+      const projectedCreators = new Set<number>(existingCreatorIds);
+      for (const entry of toInsert) projectedCreators.add(Number(entry.creator_id));
+      if (projectedCreators.size > maxCreators) {
+        throw new UpstreamStagingError(
+          `单批博主数将达到 ${projectedCreators.size} 位，超过当前上限（${maxCreators} 位），请新建下一批次。`,
+          'BATCH_CREATOR_LIMIT_EXCEEDED',
+          409
+        );
+      }
+
+      if (!existingBatch && toInsert.length === 0) {
+        throw new UpstreamStagingError(
+          '所选条目均已在活跃暂存批次中，未创建空批次。',
+          'NO_ELIGIBLE_ENTRIES',
+          400
+        );
+      }
+
+      if (!existingBatch) {
+        this.db
+          .prepare(
+            `INSERT INTO upstream_staging_batches (
+               id, cloud_root_path, topology_mode, local_unpack_inbox_root, max_creators, status, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, 'open', ?, ?)`
+          )
+          .run(targetBatchId, cloudRootPath, topologyMode, unpackInboxRoot, maxCreators, now, now);
+      }
+
+      const insertTask = this.db.prepare(
+        `INSERT INTO upstream_staging_tasks (
+           batch_id, subscription_id, entry_id, creator_id, source, source_collection_id,
+           source_order, expected_remote_filename, cloud_target_relative_dir, status, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+      );
+
+      for (const entry of toInsert) {
+        const expectedFilename = deriveExpectedRemoteFilename(entry.source, entry.source_order, entry.entry_key);
+        const targetRelDir = buildCloudTargetRelativeDir(targetBatchId, entry.source, entry.creator_name, topologyMode);
+        insertTask.run(
+          targetBatchId,
+          entry.subscription_id,
+          entry.entry_id,
+          entry.creator_id,
+          entry.source,
+          entry.source_collection_id,
+          entry.source_order,
+          expectedFilename,
+          targetRelDir,
+          now,
+          now
+        );
+      }
+
+      if (toInsert.length > 0 && existingBatch && existingBatch.status === 'staged') {
+        this.db
+          .prepare("UPDATE upstream_staging_batches SET status = 'staging', updated_at = ? WHERE id = ?")
+          .run(now, targetBatchId);
+      }
+
+      return {
+        batchId: targetBatchId,
+        createdCount: toInsert.length,
+        skippedActiveCount,
+        creatorCount: projectedCreators.size
+      };
+    });
+
+    invalidateUpstreamRadarCache();
+    const batch = this.getBatch(txResult.batchId)!;
+    return {
+      batch,
+      createdCount: txResult.createdCount,
+      skippedActiveCount: txResult.skippedActiveCount,
+      creatorCount: txResult.creatorCount
+    };
+  }
+
+  cancelBatch(batchId: string): { batch: UpstreamStagingBatchView; cancelledTaskCount: number } {
+    const now = new Date().toISOString();
+    const cancelledTaskCount = runInWriteTransaction(this.db, 'upstream_staging_cancel_batch', () => {
+      const batch = this.db
+        .prepare('SELECT id, status FROM upstream_staging_batches WHERE id = ?')
+        .get(batchId) as { id: string; status: UpstreamBatchStatus } | undefined;
+      if (!batch) {
+        throw new UpstreamStagingError('暂存批次不存在。', 'BATCH_NOT_FOUND', 404);
+      }
+      const unpacking = this.db
+        .prepare("SELECT id FROM upstream_staging_tasks WHERE batch_id = ? AND status = 'unpacking' LIMIT 1")
+        .get(batchId) as { id: number } | undefined;
+      if (unpacking) {
+        throw new UpstreamStagingError('该批次存在正在解包的任务，请等待解包完成后再取消。', 'BATCH_UNPACKING_ACTIVE', 409);
+      }
+      const changes = this.db
+        .prepare(
+          `UPDATE upstream_staging_tasks
+           SET status = 'cancelled', claimed_by = NULL, claimed_at = NULL, intent_token = NULL, intent_at = NULL,
+               completed_at = ?, updated_at = ?
+           WHERE batch_id = ? AND status IN ('pending', 'claimed', 'staged', 'downloaded', 'failed')`
+        )
+        .run(now, now, batchId);
+      // Recompute batch status accurately so batches with already unpacked/ingested tasks
+      // transition to 'downloaded' or 'completed' instead of 'cancelled' with active unpacked items.
+      this.refreshBatchStatusInTx(batchId, now);
+      return Number(changes.changes);
+    });
+
+    invalidateUpstreamRadarCache();
+    return { batch: this.getBatch(batchId)!, cancelledTaskCount };
+  }
+
+  retryTasks(rawInput: unknown): { retriedCount: number; batchIds: string[] } {
+    const input = retryStagingTasksSchema.parse(rawInput);
+    const now = new Date().toISOString();
+    const touchedBatchIds = new Set<string>();
+
+    const retriedCount = runInWriteTransaction(this.db, 'upstream_staging_retry_tasks', () => {
+      const rows = (
+        input.taskIds
+          ? this.db
+              .prepare(
+                `SELECT id, batch_id, entry_id, status FROM upstream_staging_tasks
+                 WHERE id IN (${input.taskIds.map(() => '?').join(',')}) AND status IN ('failed', 'claimed')`
+              )
+              .all(...input.taskIds)
+          : this.db
+              .prepare(
+                `SELECT id, batch_id, entry_id, status FROM upstream_staging_tasks
+                 WHERE batch_id = ? AND status IN ('failed', 'claimed')`
+              )
+              .all(input.batchId!)
+      ) as Array<{ id: number; batch_id: string; entry_id: number; status: UpstreamStagingTaskStatus }>;
+
+      let count = 0;
+      const updateStmt = this.db.prepare(
+        `UPDATE upstream_staging_tasks
+         SET status = 'pending', claimed_by = NULL, claimed_at = NULL, intent_token = NULL, intent_at = NULL,
+             last_error = NULL, updated_at = ?
+         WHERE id = ?`
+      );
+      for (const row of rows) {
+        if (row.status === 'failed') {
+          const conflicting = this.db
+            .prepare(
+              `SELECT id FROM upstream_staging_tasks
+               WHERE entry_id = ? AND id <> ?
+                 AND status IN ('pending','claimed','staged','downloaded','unpacking','unpacked')
+               LIMIT 1`
+            )
+            .get(row.entry_id, row.id) as { id: number } | undefined;
+          if (conflicting) continue;
+        }
+        updateStmt.run(now, row.id);
+        touchedBatchIds.add(row.batch_id);
+        count += 1;
+      }
+
+      for (const batchId of touchedBatchIds) {
+        this.db
+          .prepare(
+            `UPDATE upstream_staging_batches
+             SET status = CASE WHEN status IN ('cancelled','staged','completed') THEN 'open' ELSE status END,
+                 updated_at = ?
+             WHERE id = ?`
+          )
+          .run(now, batchId);
+        this.refreshBatchStatusInTx(batchId, now);
+      }
+
+      return count;
+    });
+
+    invalidateUpstreamRadarCache();
+    return { retriedCount, batchIds: [...touchedBatchIds] };
+  }
+
+  listDeliveries(options: { source?: string; creatorId?: number } = {}): UpstreamDeliveryCacheView[] {
+    if (!tableExists(this.db, 'upstream_collection_deliveries')) return [];
+    const conditions: string[] = [];
+    const params: Array<string | number> = [];
+    if (options.source) {
+      conditions.push('d.source = ?');
+      params.push(options.source.toLowerCase());
+    }
+    if (options.creatorId) {
+      conditions.push('d.creator_id = ?');
+      params.push(options.creatorId);
+    }
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(
+        `SELECT d.*, c.canonical_name AS creator_name, s.collection_title, s.source_collection_id
+         FROM upstream_collection_deliveries d
+         JOIN archive_catalog_creators c ON c.id = d.creator_id
+         JOIN upstream_subscriptions s ON s.id = d.subscription_id
+         ${where}
+         ORDER BY d.updated_at DESC, d.id DESC`
+      )
+      .all(...params) as DeliveryRow[];
+    return rows.map(mapDeliveryRow);
+  }
+
+  invalidateDelivery(subscriptionId: number, rawInput: unknown = {}): UpstreamDeliveryCacheView {
+    const input = invalidateDeliverySchema.parse(rawInput ?? {});
+    const now = new Date().toISOString();
+    const updated = runInWriteTransaction(this.db, 'upstream_staging_invalidate_delivery', () => {
+      const existing = this.db
+        .prepare('SELECT id FROM upstream_collection_deliveries WHERE subscription_id = ?')
+        .get(subscriptionId) as { id: number } | undefined;
+      if (!existing) {
+        throw new UpstreamStagingError('该订阅尚无已缓存的分享档案。', 'DELIVERY_NOT_FOUND', 404);
+      }
+      this.db
+        .prepare(
+          `UPDATE upstream_collection_deliveries
+           SET status = 'invalidated', invalidated_reason = ?, updated_at = ?
+           WHERE subscription_id = ?`
+        )
+        .run(input.reason ?? '管理员手动失效分享缓存', now, subscriptionId);
+      return this.db
+        .prepare(
+          `SELECT d.*, c.canonical_name AS creator_name, s.collection_title, s.source_collection_id
+           FROM upstream_collection_deliveries d
+           JOIN archive_catalog_creators c ON c.id = d.creator_id
+           JOIN upstream_subscriptions s ON s.id = d.subscription_id
+           WHERE d.subscription_id = ?`
+        )
+        .get(subscriptionId) as DeliveryRow;
+    });
+    return mapDeliveryRow(updated);
+  }
+}

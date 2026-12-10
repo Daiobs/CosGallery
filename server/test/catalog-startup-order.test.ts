@@ -9,6 +9,7 @@ const deps = vi.hoisted(() => ({
   info: vi.fn(),
   error: vi.fn(),
   recoverDeletion: vi.fn(),
+  recoverInterruptedUnpacks: vi.fn(),
 }));
 
 vi.mock('node:http', () => ({ createServer: () => ({
@@ -44,6 +45,11 @@ vi.mock('../src/services/local-ingest-startup.js', () => ({ runLocalIngestStartu
 vi.mock('../src/services/permanent-deletion-service.js', () => ({
   permanentDeletionService: { recoverPendingDeletions: deps.recoverDeletion },
 }));
+vi.mock('../src/services/upstream/safe-archive-unpacker.js', () => ({
+  SafeArchiveUnpacker: class {
+    recoverInterruptedJobs = deps.recoverInterruptedUnpacks;
+  },
+}));
 vi.mock('../src/services/scanner-service.js', () => ({
   scannerService: { handleStartup: deps.handleStartup, stopActiveOperationForShutdown: vi.fn() },
 }));
@@ -63,6 +69,12 @@ beforeEach(() => {
   vi.spyOn(process, 'on').mockImplementation(() => process);
   deps.events.length = 0;
   deps.recoverDeletion.mockResolvedValue(undefined);
+  deps.recoverInterruptedUnpacks.mockResolvedValue({
+    recoveredJobCount: 0,
+    revertedTaskCount: 0,
+    cleanedDirCount: 0,
+    recoveredJobIds: [],
+  });
   deps.handleStartup.mockImplementation(() => { deps.events.push('scanner'); return 'idle'; });
   deps.listen.mockImplementation((_port, _host, ready: () => void) => {
     deps.events.push('listen'); ready();
@@ -116,6 +128,7 @@ describe('actual HTTP entry catalog startup ordering', () => {
       'Local ingest startup recovery or compensation scan could not complete', 'local recovery failed',
     );
     expect(deps.startWorker).toHaveBeenCalledOnce();
+    expect(deps.recoverInterruptedUnpacks).toHaveBeenCalledOnce();
     expect(deps.error).not.toHaveBeenCalled();
   });
 
