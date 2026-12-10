@@ -55,6 +55,15 @@
           </button>
           <button
             type="button"
+            class="btn-ghost text-xs"
+            :disabled="busy"
+            data-test="open-staging-unpack-btn"
+            @click="toggleStagingDrawer"
+          >
+            {{ showStagingDrawer ? '收起转存与解包台' : '转存批次与解包台' }}
+          </button>
+          <button
+            type="button"
             class="btn-primary text-xs"
             :disabled="busy || !hasConfiguredDomain || overview.length === 0"
             data-test="sync-now-btn"
@@ -113,6 +122,13 @@
     </div>
 
     <!-- Collapsible Source Config Panel -->
+    <UpstreamStagingUnpackDrawer
+      v-if="showStagingDrawer"
+      :creator-options="stagingCreatorOptions"
+      @close="showStagingDrawer = false"
+      @changed="onStagingOrUnpackChanged"
+    />
+
     <div v-if="showConfig" class="card p-4 sm:p-5" data-test="source-config-panel">
       <h3 class="m-0 text-base font-semibold">上游源镜像池与巡检策略（{{ selectedSource }}）</h3>
       <p class="mt-1 mb-4 text-xs text-muted">
@@ -1287,6 +1303,58 @@
           <div v-if="activeBucketTab === 'netMissing'" class="mt-4 space-y-2.5" data-test="bucket-net-missing">
             <div
               v-if="reconciliation.buckets.netMissing.length > 0"
+              class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/30 bg-accent/5 px-3 py-2 text-xs"
+              data-test="net-missing-staging-bar"
+            >
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-semibold">
+                  多源转存批次（已选 {{ selectedStagingEntryIds.length }} / 可选 {{ eligibleNetMissingEntries.length }} 条）
+                </span>
+                <select
+                  v-model="targetStagingBatchId"
+                  class="rounded border border-border bg-bg px-2 py-0.5 text-xs"
+                  aria-label="选择目标 A-Slim 批次"
+                  data-test="target-staging-batch-select"
+                >
+                  <option value="">自动新建 A-Slim 批次（≤50 博主）</option>
+                  <option v-for="b in openStagingBatches" :key="b.id" :value="b.id">
+                    追加到 {{ b.id }}（{{ b.creatorCount }}/{{ b.maxCreators }} 博主）
+                  </option>
+                </select>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  class="btn-ghost px-2 py-0.5 text-xs"
+                  :disabled="busy || eligibleNetMissingEntries.length === 0"
+                  data-test="select-all-staging-entries-btn"
+                  @click="toggleAllStagingEntries"
+                >
+                  {{ selectedStagingEntryIds.length === eligibleNetMissingEntries.length && eligibleNetMissingEntries.length > 0 ? '取消全选' : '全选未在途净缺失' }}
+                </button>
+                <button
+                  type="button"
+                  class="btn-primary px-2.5 py-1 text-xs"
+                  :disabled="busy || selectedStagingEntryIds.length === 0"
+                  data-test="enqueue-selected-staging-btn"
+                  @click="enqueueSelectedToStaging"
+                >
+                  加入转存批次（{{ selectedStagingEntryIds.length }}）
+                </button>
+                <button
+                  type="button"
+                  class="btn-ghost px-2 py-0.5 text-xs"
+                  :disabled="busy || eligibleNetMissingEntries.length === 0"
+                  data-test="enqueue-creator-staging-btn"
+                  @click="enqueueWholeCreatorToStaging"
+                >
+                  整位博主加入批次
+                </button>
+              </div>
+            </div>
+
+            <div
+              v-if="reconciliation.buckets.netMissing.length > 0"
               class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-bg/60 px-3 py-2 text-xs"
             >
               <span class="text-muted">
@@ -1343,30 +1411,54 @@
               class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-bg/40 px-3 py-2.5 text-xs"
               data-test="net-missing-row"
             >
-              <div class="min-w-0 flex-1">
-                <div class="flex flex-wrap items-center gap-2">
-                  <span v-if="entry.sourceOrderLabel" class="rounded bg-surface-hover px-1.5 py-0.5 font-mono font-semibold">
-                    {{ entry.sourceOrderLabel }}
-                  </span>
-                  <span
-                    v-if="reconciliation.counts.reliableHighWaterMark != null && isHistoricalNetMissingEntry(entry, reconciliation.counts.reliableHighWaterMark)"
-                    class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[0.68rem] text-amber-700 dark:text-amber-300"
-                    :data-test="`entry-hwm-badge-historical-${entry.entryId}`"
-                  >
-                    历史旧账 (&lt;= NO.{{ reconciliation.counts.reliableHighWaterMark }})
-                  </span>
-                  <span
-                    v-else-if="reconciliation.counts.reliableHighWaterMark != null"
-                    class="rounded bg-red-500/15 px-1.5 py-0.5 text-[0.68rem] font-semibold text-red-700 dark:text-red-300"
-                    :data-test="`entry-hwm-badge-new-${entry.entryId}`"
-                  >
-                    真新更
-                  </span>
-                  <span class="font-medium">{{ entry.cleanTitle }}</span>
-                  <span v-if="formatUpstreamMediaBadge(entry)" class="text-muted">[{{ formatUpstreamMediaBadge(entry) }}]</span>
-                  <span v-if="entry.orderCollision" class="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">
-                    同号双作碰撞
-                  </span>
+              <div class="flex min-w-0 flex-1 items-start gap-2">
+                <input
+                  type="checkbox"
+                  class="mt-0.5"
+                  :checked="Boolean(stagingSelectedIds[entry.entryId])"
+                  :disabled="busy || Boolean(entry.stagingStatus)"
+                  :data-test="`staging-check-${entry.entryId}`"
+                  @change="stagingSelectedIds[entry.entryId] = ($event.target as HTMLInputElement).checked"
+                />
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span v-if="entry.sourceOrderLabel" class="rounded bg-surface-hover px-1.5 py-0.5 font-mono font-semibold">
+                      {{ entry.sourceOrderLabel }}
+                    </span>
+                    <span
+                      v-if="entry.stagingStatus"
+                      class="rounded bg-sky-500/15 px-1.5 py-0.5 text-[0.68rem] font-semibold text-sky-700 dark:text-sky-300"
+                      :data-test="`entry-staging-badge-${entry.entryId}`"
+                    >
+                      在途：{{ stagingStatusText(entry.stagingStatus) }}<template v-if="entry.stagingBatchId"> ({{ entry.stagingBatchId }})</template>
+                    </span>
+                    <span
+                      v-if="entry.unpackStatus && entry.unpackStatus !== 'ingested'"
+                      class="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[0.68rem] font-semibold text-emerald-700 dark:text-emerald-300"
+                      :data-test="`entry-unpack-badge-${entry.entryId}`"
+                    >
+                      解包：{{ entry.unpackStatus }}
+                    </span>
+                    <span
+                      v-if="reconciliation.counts.reliableHighWaterMark != null && isHistoricalNetMissingEntry(entry, reconciliation.counts.reliableHighWaterMark)"
+                      class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[0.68rem] text-amber-700 dark:text-amber-300"
+                      :data-test="`entry-hwm-badge-historical-${entry.entryId}`"
+                    >
+                      历史旧账 (&lt;= NO.{{ reconciliation.counts.reliableHighWaterMark }})
+                    </span>
+                    <span
+                      v-else-if="reconciliation.counts.reliableHighWaterMark != null"
+                      class="rounded bg-red-500/15 px-1.5 py-0.5 text-[0.68rem] font-semibold text-red-700 dark:text-red-300"
+                      :data-test="`entry-hwm-badge-new-${entry.entryId}`"
+                    >
+                      真新更
+                    </span>
+                    <span class="font-medium">{{ entry.cleanTitle }}</span>
+                    <span v-if="formatUpstreamMediaBadge(entry)" class="text-muted">[{{ formatUpstreamMediaBadge(entry) }}]</span>
+                    <span v-if="entry.orderCollision" class="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">
+                      同号双作碰撞
+                    </span>
+                  </div>
                 </div>
               </div>
               <div class="flex shrink-0 items-center gap-2">
@@ -1657,15 +1749,18 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue';
+import UpstreamStagingUnpackDrawer from '../components/UpstreamStagingUnpackDrawer.vue';
 import {
   batchDeleteUpstreamSubscriptions,
   commitUpstreamBindings,
   confirmLegacyLocalCoverage,
+  createOrAppendUpstreamStagingBatch,
   deleteUpstreamSubscription,
   fetchCreatorReconciliation,
   fetchUpstreamBacklogPreview,
   fetchUpstreamOverview,
   fetchUpstreamSources,
+  fetchUpstreamStagingBatches,
   ignoreUpstreamEntries,
   ignoreUpstreamHistoricalBacklog,
   previewUpstreamColdStart,
@@ -1682,7 +1777,8 @@ import {
   type UpstreamBacklogPreviewResult,
   type UpstreamRadarOverviewItem,
   type UpstreamRadarSummary,
-  type UpstreamSourceSummary
+  type UpstreamSourceSummary,
+  type UpstreamStagingBatchView
 } from '../api/upstream-radar';
 
 const UPSTREAM_RADAR_UPDATED_EVENT = 'cosgallery:upstream-radar-updated';
@@ -1734,6 +1830,110 @@ const entryPage = ref(1);
 const confirmSelectedIds = reactive<Record<number, boolean>>({});
 // Manual review batch selection (ALWAYS empty / unchecked by default!)
 const manualSelectedIds = reactive<Record<number, boolean>>({});
+// Multi-source staging batch selection & drawer state
+const showStagingDrawer = ref(false);
+const stagingSelectedIds = reactive<Record<number, boolean>>({});
+const stagingBatches = ref<UpstreamStagingBatchView[]>([]);
+const targetStagingBatchId = ref('');
+
+const stagingCreatorOptions = computed(() =>
+  overview.value.map((item) => ({ creatorId: item.creatorId, creatorName: item.creatorName }))
+);
+const openStagingBatches = computed(() =>
+  stagingBatches.value.filter((b) => ['open', 'staging', 'staged'].includes(b.status))
+);
+const eligibleNetMissingEntries = computed(() =>
+  (reconciliation.value?.buckets.netMissing ?? []).filter((entry) => !entry.stagingStatus)
+);
+const selectedStagingEntryIds = computed(() =>
+  eligibleNetMissingEntries.value.filter((entry) => Boolean(stagingSelectedIds[entry.entryId])).map((e) => e.entryId)
+);
+
+function stagingStatusText(status: string): string {
+  return (
+    {
+      pending: '待转存',
+      claimed: '领取中',
+      staged: '已暂存网盘',
+      downloaded: '待解包',
+      unpacking: '解包中',
+      unpacked: '已解包待入库'
+    }[status] ?? status
+  );
+}
+
+async function loadStagingBatchesQuiet() {
+  try {
+    const res = await fetchUpstreamStagingBatches();
+    stagingBatches.value = res.batches;
+  } catch {
+    // Best-effort refresh for batch selector.
+  }
+}
+
+function toggleStagingDrawer() {
+  showStagingDrawer.value = !showStagingDrawer.value;
+  if (showStagingDrawer.value) {
+    void loadStagingBatchesQuiet();
+  }
+}
+
+function toggleAllStagingEntries() {
+  const eligible = eligibleNetMissingEntries.value;
+  const allSelected = eligible.length > 0 && selectedStagingEntryIds.value.length === eligible.length;
+  for (const entry of eligible) {
+    stagingSelectedIds[entry.entryId] = !allSelected;
+  }
+}
+
+async function enqueueSelectedToStaging() {
+  const entryIds = selectedStagingEntryIds.value;
+  if (!reconciliation.value || entryIds.length === 0) return;
+  loading.value = true;
+  error.value = '';
+  notice.value = '';
+  try {
+    const res = await createOrAppendUpstreamStagingBatch({
+      ...(targetStagingBatchId.value ? { batchId: targetStagingBatchId.value } : {}),
+      entryIds,
+      source: reconciliation.value.source
+    });
+    for (const id of entryIds) delete stagingSelectedIds[id];
+    targetStagingBatchId.value = res.batch.id;
+    notice.value = `已将 ${res.createdCount} 条净缺失加入 A-Slim 批次 ${res.batch.id}（当前 ${res.creatorCount}/${res.batch.maxCreators} 位博主${res.skippedActiveCount > 0 ? `，跳过已在途 ${res.skippedActiveCount} 条` : ''}）。`;
+    await Promise.all([loadAll(), loadStagingBatchesQuiet()]);
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : '加入转存批次失败';
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function enqueueWholeCreatorToStaging() {
+  if (!reconciliation.value) return;
+  loading.value = true;
+  error.value = '';
+  notice.value = '';
+  try {
+    const res = await createOrAppendUpstreamStagingBatch({
+      ...(targetStagingBatchId.value ? { batchId: targetStagingBatchId.value } : {}),
+      subscriptionIds: [reconciliation.value.subscriptionId],
+      source: reconciliation.value.source
+    });
+    targetStagingBatchId.value = res.batch.id;
+    notice.value = `已将 ${reconciliation.value.creatorName} 的 ${res.createdCount} 条净缺失加入批次 ${res.batch.id}（当前 ${res.creatorCount}/${res.batch.maxCreators} 位博主）。`;
+    await Promise.all([loadAll(), loadStagingBatchesQuiet()]);
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : '整位博主加入转存批次失败';
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function onStagingOrUnpackChanged() {
+  await Promise.all([loadAll(), loadStagingBatchesQuiet()]);
+  emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
+}
 
 const MAX_CONFIRM_BATCH_SIZE = 500;
 

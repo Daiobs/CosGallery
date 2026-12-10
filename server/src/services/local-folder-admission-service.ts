@@ -8,6 +8,10 @@ import { isSupportedImageFile, isSupportedVideoFile } from '../utils/image-utils
 import { LocalIngestDestinationService } from './local-ingest-destination-service.js';
 import { WorkIdentityService } from './work-identity-service.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
+import { ArchiveLocalFulfillmentService, fulfillmentValidSql } from './archive-local-fulfillment-service.js';
+import { invalidateUpstreamRadarCache } from './upstream/upstream-radar-service.js';
+import { SafeArchiveUnpacker } from './upstream/safe-archive-unpacker.js';
+import { runInWriteTransaction } from '../db/database.js';
 import { assertPathNotRemoved, assertWorkNotRemoved } from './work-removal-guards.js';
 import { SourceEvidenceService } from './source-evidence-service.js';
 import { runAdmissionExclusive } from './local-admission-lock.js';
@@ -34,13 +38,24 @@ import { storageService } from './storage-service.js';
 
 const leaf = z.string().min(1).refine(v => !/[\\/:\x00]/.test(v) && v!=='.' && v!=='..', 'A direct child directory name is required');
 const entrySchema = z.object({ relativePath:z.string().min(1), kind:z.enum(['directory','image','video','other']), size:z.number().int().nonnegative(), dev:z.string(), ino:z.string(), mtimeNs:z.string() }).strict();
+const upstreamOriginSchema = z.object({
+  unpackJobId: z.number().int().positive(),
+  stagingTaskId: z.number().int().positive().nullable().optional(),
+  subscriptionId: z.number().int().positive().nullable().optional(),
+  entryId: z.number().int().positive().nullable().optional(),
+  source: z.string().trim().min(1).max(60),
+  sourceOrder: z.number().int().nonnegative().nullable().optional(),
+  entryTitle: z.string().trim().max(1000).nullable().optional()
+}).strict();
+export type AdmissionUpstreamOrigin = z.infer<typeof upstreamOriginSchema>;
 const itemSchema = z.object({ key:z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/), sourceRelativePath:leaf, targetPath:z.string().min(1), displayTitle:z.string().trim().min(1),
   manifest:z.array(entrySchema).min(1), identity:z.discriminatedUnion('kind',[
     z.object({kind:z.literal('new')}),z.object({kind:z.literal('existing'),workId:z.number().int().positive().optional(),sourceWorkId:z.number().int().positive().optional()}),
     z.object({kind:z.literal('same-as'),itemKey:z.string().min(1)})
   ]), reason:z.string().trim().min(1), localOnly:z.boolean().default(true), excludeSourceIds:z.array(z.number().int().positive()).default([]),
   acceptExistingVersion:z.boolean().default(false), primary:z.boolean().default(false), approvedAds:z.array(z.string().min(1)).default([]),
-  acceptVersions:z.array(z.object({sourceWorkId:z.number().int().positive(),taskIds:z.array(z.number().int().positive()),reason:z.string().trim().min(1)}).strict()).default([])
+  acceptVersions:z.array(z.object({sourceWorkId:z.number().int().positive(),taskIds:z.array(z.number().int().positive()),reason:z.string().trim().min(1)}).strict()).default([]),
+  upstreamOrigin:upstreamOriginSchema.optional()
 });
 export const admissionPlanSchema=z.object({ version:z.literal(1),planId:z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/),confirmed:z.literal(true),creatorId:z.number().int().positive(),
   sourceEvidenceId:z.number().int().positive().optional(),
@@ -255,6 +270,262 @@ export class LocalFolderAdmissionService {
       waitingRootPath: info.volume.waiting_root_path,
       isRebound: !sameRoot
     };
+  }
+
+  private fulfillUpstreamOrigin(
+    plan: AdmissionPlan,
+    item: AdmissionPlan['items'][number],
+    identity: WorkIdentityService,
+    workId: number,
+    localWorkId: number
+  ): void {
+    const origin = item.upstreamOrigin;
+    if (!origin) return;
+    if (!tableExists(this.db, 'upstream_unpack_jobs')) return;
+
+    const now = new Date().toISOString();
+    const reason = `本地解包入库主键核销（${origin.source}${origin.sourceOrder != null ? ` NO.${String(origin.sourceOrder).padStart(3, '0')}` : ''}）`;
+
+    runInWriteTransaction(this.db, 'admission_upstream_fulfill', () => {
+      const unpackJob = this.db
+        .prepare('SELECT id, staging_task_id, subscription_id, entry_id, creator_id, source FROM upstream_unpack_jobs WHERE id = ?')
+        .get(origin.unpackJobId) as
+        | {
+            id: number;
+            staging_task_id: number | null;
+            subscription_id: number | null;
+            entry_id: number | null;
+            creator_id: number;
+            source: string;
+          }
+        | undefined;
+
+      const effectiveSubId = origin.subscriptionId ?? unpackJob?.subscription_id ?? null;
+      const effectiveEntryId = origin.entryId ?? unpackJob?.entry_id ?? null;
+      const effectiveStagingTaskId = origin.stagingTaskId ?? unpackJob?.staging_task_id ?? null;
+
+      if (effectiveSubId !== null && effectiveEntryId !== null && !item.localOnly && tableExists(this.db, 'upstream_catalog_entries')) {
+        const sub = this.db
+          .prepare('SELECT id, creator_id, source, source_collection_id, collection_title, declared_work_count FROM upstream_subscriptions WHERE id = ?')
+          .get(effectiveSubId) as
+          | {
+              id: number;
+              creator_id: number;
+              source: string;
+              source_collection_id: string;
+              collection_title: string;
+              declared_work_count: number | null;
+            }
+          | undefined;
+        const entry = this.db
+          .prepare(
+            `SELECT id, subscription_id, source, entry_key, source_order, source_order_label,
+                    raw_title, clean_title, media_summary, order_collision, first_seen_at
+             FROM upstream_catalog_entries
+             WHERE id = ? AND subscription_id = ?`
+          )
+          .get(effectiveEntryId, effectiveSubId) as
+          | {
+              id: number;
+              subscription_id: number;
+              source: string;
+              entry_key: string;
+              source_order: number | null;
+              source_order_label: string | null;
+              raw_title: string;
+              clean_title: string;
+              media_summary: string | null;
+              order_collision: number;
+              first_seen_at: string;
+            }
+          | undefined;
+
+        if (sub && entry && Number(sub.creator_id) === plan.creatorId) {
+          let collection = this.db
+            .prepare('SELECT id FROM archive_catalog_collections WHERE source = ? AND source_collection_id = ?')
+            .get(sub.source, sub.source_collection_id) as { id: number } | undefined;
+          if (!collection) {
+            const insertedCol = this.db
+              .prepare(
+                `INSERT INTO archive_catalog_collections (
+                   creator_id, source, source_collection_id, title, source_url,
+                   declared_work_count, observed_at, is_active, created_at, updated_at
+                 ) VALUES (?, ?, ?, ?, NULL, ?, ?, 1, ?, ?)`
+              )
+              .run(
+                plan.creatorId,
+                sub.source,
+                sub.source_collection_id,
+                sub.collection_title,
+                sub.declared_work_count ?? null,
+                now,
+                now,
+                now
+              );
+            collection = { id: Number(insertedCol.lastInsertRowid) };
+          }
+
+          let existingSw = this.db
+            .prepare(
+              `SELECT id, work_id, is_active, ${fulfillmentValidSql('s')} AS fulfilled
+               FROM archive_catalog_source_works s
+               WHERE s.collection_id = ? AND s.source_work_id = ?`
+            )
+            .get(collection.id, entry.entry_key) as
+            | { id: number; work_id: number; is_active: number; fulfilled: number }
+            | undefined;
+
+          if (existingSw && Number(existingSw.work_id) !== workId) {
+            throw Error(`上游条目 ${entry.entry_key} 已绑定到其他权威作品 #${existingSw.work_id}，禁止合并 Work`);
+          }
+
+          let sourceWorkId: number;
+          if (existingSw) {
+            sourceWorkId = Number(existingSw.id);
+            if (existingSw.is_active !== 1) {
+              this.db
+                .prepare('UPDATE archive_catalog_source_works SET is_active = 1, last_seen_at = ? WHERE id = ?')
+                .run(now, sourceWorkId);
+              const refreshed = this.db
+                .prepare(`SELECT ${fulfillmentValidSql('s')} AS fulfilled FROM archive_catalog_source_works s WHERE s.id = ?`)
+                .get(sourceWorkId) as { fulfilled: number };
+              existingSw = { ...existingSw, is_active: 1, fulfilled: refreshed.fulfilled };
+            }
+          } else {
+            const insertedSw = this.db
+              .prepare(
+                `INSERT INTO archive_catalog_source_works (
+                   work_id, collection_id, source, source_work_id, source_order, source_order_label,
+                   source_title, raw_title, media_summary, metadata_json, is_active, first_seen_at, last_seen_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+              )
+              .run(
+                workId,
+                collection.id,
+                sub.source,
+                entry.entry_key,
+                entry.source_order,
+                entry.source_order_label,
+                entry.clean_title,
+                entry.raw_title,
+                entry.media_summary,
+                JSON.stringify({
+                  orderCollision: entry.order_collision === 1,
+                  fromSnapshotEntryId: entry.id,
+                  fromUnpackJobId: origin.unpackJobId
+                }),
+                entry.first_seen_at,
+                now
+              );
+            sourceWorkId = Number(insertedSw.lastInsertRowid);
+            existingSw = { id: sourceWorkId, work_id: workId, is_active: 1, fulfilled: 0 };
+          }
+
+          const existingBinding = this.db
+            .prepare(
+              `SELECT b.work_id
+               FROM archive_catalog_source_bindings b
+               JOIN archive_catalog_work_decisions d ON d.id = b.decision_id
+               WHERE b.collection_id = ? AND b.source_work_id = ? AND d.state = 'active'
+               LIMIT 1`
+            )
+            .get(collection.id, entry.entry_key) as { work_id: number } | undefined;
+
+          if (existingBinding && Number(existingBinding.work_id) !== workId) {
+            throw Error(`上游条目 ${entry.entry_key} 已有指向作品 #${existingBinding.work_id} 的活动来源绑定`);
+          }
+          if (!existingBinding) {
+            identity.bindSource({
+              workId,
+              collectionId: collection.id,
+              sourceWorkId: entry.entry_key,
+              reason,
+              key: `${plan.planId}:${item.key}:upstream-bind`
+            });
+          }
+
+          if (existingSw.fulfilled !== 1) {
+            new ArchiveLocalFulfillmentService(this.db).accept({
+              decisionKey: `${plan.planId}:${item.key}:upstream-fulfill`,
+              sourceWorkId,
+              localWorkId,
+              taskIds: [],
+              reason,
+              preverifiedOnlineLocalWorkId: localWorkId
+            });
+          }
+        }
+      }
+
+      if (unpackJob) {
+        this.db
+          .prepare(
+            `UPDATE upstream_unpack_jobs
+             SET status = 'ingested',
+                 cleanup_status = CASE WHEN cleanup_status = 'not_ready' THEN 'pending' ELSE cleanup_status END,
+                 completed_at = COALESCE(completed_at, ?),
+                 updated_at = ?
+             WHERE id = ?`
+          )
+          .run(now, now, unpackJob.id);
+      }
+
+      if (effectiveStagingTaskId !== null && tableExists(this.db, 'upstream_staging_tasks')) {
+        const taskRow = this.db
+          .prepare('SELECT id, batch_id FROM upstream_staging_tasks WHERE id = ?')
+          .get(effectiveStagingTaskId) as { id: number; batch_id: string } | undefined;
+        if (taskRow) {
+          this.db
+            .prepare(
+              `UPDATE upstream_staging_tasks
+               SET status = 'ingested', completed_at = COALESCE(completed_at, ?), updated_at = ?
+               WHERE id = ?`
+            )
+            .run(now, now, taskRow.id);
+          const remaining = this.db
+            .prepare(
+              `SELECT COUNT(*) AS n FROM upstream_staging_tasks
+               WHERE batch_id = ? AND status NOT IN ('ingested', 'cancelled')`
+            )
+            .get(taskRow.batch_id) as { n: number };
+          if (Number(remaining.n) === 0) {
+            this.db
+              .prepare(
+                "UPDATE upstream_staging_batches SET status = 'completed', updated_at = ? WHERE id = ? AND status <> 'cancelled'"
+              )
+              .run(now, taskRow.batch_id);
+          }
+        }
+      }
+    });
+  }
+
+  private async recycleUpstreamOriginAfterCompletion(
+    item: AdmissionPlan['items'][number],
+    liveGalleryRoot: string
+  ): Promise<void> {
+    const origin = item.upstreamOrigin;
+    if (!origin || !tableExists(this.db, 'upstream_unpack_jobs')) return;
+    try {
+      const unpacker = new SafeArchiveUnpacker({
+        db: this.db,
+        galleryRoot: liveGalleryRoot,
+        recycler: this.recycler
+      });
+      await unpacker.recycleCompletedJobSource(origin.unpackJobId);
+    } catch (error) {
+      // Independent post-completion cleanup must NEVER revert or fail a completed admission.
+      try {
+        const detail = (error instanceof Error ? error.message : String(error)).slice(0, 1000);
+        this.db
+          .prepare("UPDATE upstream_unpack_jobs SET cleanup_status = 'failed', cleanup_error = ?, updated_at = ? WHERE id = ?")
+          .run(detail, new Date().toISOString(), origin.unpackJobId);
+      } catch {
+        // Ignore secondary failure while recording cleanup error.
+      }
+    }
+    invalidateUpstreamRadarCache();
+    invalidateGalleryStatisticsCache();
   }
 
   private liveTargetPath(
@@ -964,8 +1235,8 @@ export class LocalFolderAdmissionService {
         if(state.state==='indexed'){
           for(const id of item.excludeSourceIds)identity.excludeSource(state.local_work_id!,id,item.reason,`${plan.planId}:${item.key}:exclude:${id}`);
           if(item.primary)identity.choosePrimary(state.local_work_id!,item.reason);
-          const {ArchiveLocalFulfillmentService}=await import('./archive-local-fulfillment-service.js');
           for(const acceptance of item.acceptVersions)new ArchiveLocalFulfillmentService(this.db).accept({decisionKey:`${plan.planId}:${item.key}:accept:${acceptance.sourceWorkId}`,localWorkId:state.local_work_id!,...acceptance});
+          if(item.upstreamOrigin)this.fulfillUpstreamOrigin(plan,item,identity,state.work_id!,state.local_work_id!);
           // Provenance is not a source binding or a fulfillment. If this step fails,
           // leave the indexed checkpoint intact; replay links it without moving again.
           if(plan.sourceEvidenceId!==undefined)new SourceEvidenceService(this.db).linkAdmission({
@@ -975,6 +1246,7 @@ export class LocalFolderAdmissionService {
           if(plan.advertisementDisposition==='recycle_bin'&&item.approvedAds.length)await this.recycleItemAdvertisements(plan,item,
             item.approvedAds.map(ad=>item.manifest.find(entry=>entry.relativePath===ad)!),`plan:${plan.planId}`,item.reason,volumeCtx.liveGalleryRoot,liveInputRoot);
           this.db.prepare("UPDATE archive_local_admission_items SET state='completed',last_error=NULL WHERE plan_id=? AND item_key=?").run(plan.planId,item.key);state.state='completed';state.last_error=null;
+          if(item.upstreamOrigin)await this.recycleUpstreamOriginAfterCompletion(item,volumeCtx.liveGalleryRoot);
         }
         const approvedRemovals=this.removals(plan,item);
         results.push({key:item.key,...state,approvedRemovals:approvedRemovals.filter(r=>!r.retainOriginal),retainedOriginals:approvedRemovals.filter(r=>r.retainOriginal).map(r=>({...r,preservedAt:path.join(target,RETAINED_ORIGINALS_DIRECTORY,r.entry.relativePath)})),excludedAttachments:item.approvedAds.map(ad=>({relativePath:ad,preservedAt:this.attachmentPath(plan,item,ad,liveInputRoot),status:approvedRemovals.some(r=>r.entry.relativePath===ad)?'removed_by_explicit_decision':'preserved'}))});

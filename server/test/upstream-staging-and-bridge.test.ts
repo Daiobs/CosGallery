@@ -1,0 +1,396 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { requestTestApp } from './http-test-utils.js';
+
+describe.sequential('M1: upstream staging service, bridge protocol, deletion guard & radar integration', () => {
+  let root = '';
+  let bridgeToken = '';
+  let app: ReturnType<typeof import('../src/app.js')['createApp']>;
+  let databaseManager: typeof import('../src/db/database.js')['databaseManager'];
+  let UpstreamStagingService: typeof import('../src/services/upstream/upstream-staging-service.js')['UpstreamStagingService'];
+  let UpstreamRadarService: typeof import('../src/services/upstream/upstream-radar-service.js')['UpstreamRadarService'];
+  let inspectCreatorDeletion: typeof import('../src/services/managed-creator-deletion.js')['inspectCreatorDeletion'];
+  let parseSourcePrefixedCreatorDir: typeof import('../src/services/upstream/upstream-staging-service.js')['parseSourcePrefixedCreatorDir'];
+  let assertCleanBaiduShareUrl: typeof import('../src/services/upstream/upstream-staging-service.js')['assertCleanBaiduShareUrl'];
+  let volumeRegistryService: typeof import('../src/services/volume-registry-service.js')['volumeRegistryService'];
+
+  const EXTENSION_ORIGIN = 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+  beforeAll(async () => {
+    root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-m1-staging-'));
+    vi.stubEnv('NODE_ENV', 'test');
+    vi.stubEnv('COS_GALLERY_MODE', '1');
+    for (const [key, dir] of Object.entries({
+      DATA_ROOT: path.join(root, 'data'),
+      GALLERY_ROOT: path.join(root, 'gallery'),
+      DB_DIR: path.join(root, 'db'),
+      THUMBNAILS_DIR: path.join(root, 'thumbs'),
+      PREVIEWS_DIR: path.join(root, 'previews')
+    })) {
+      vi.stubEnv(key, dir);
+      await fs.mkdir(dir, { recursive: true });
+    }
+    vi.resetModules();
+
+    ({ databaseManager } = await import('../src/db/database.js'));
+    ({ UpstreamStagingService, parseSourcePrefixedCreatorDir, assertCleanBaiduShareUrl } = await import(
+      '../src/services/upstream/upstream-staging-service.js'
+    ));
+    ({ UpstreamRadarService } = await import('../src/services/upstream/upstream-radar-service.js'));
+    ({ inspectCreatorDeletion } = await import('../src/services/managed-creator-deletion.js'));
+    ({ volumeRegistryService } = await import('../src/services/volume-registry-service.js'));
+    const { ArchiveBridgeService } = await import('../src/services/archive-bridge-service.js');
+    const { createApp } = await import('../src/app.js');
+
+    const db = databaseManager.connection;
+    expect(db).toBeTruthy();
+    bridgeToken = new ArchiveBridgeService().rotateToken();
+    app = createApp();
+  });
+
+  afterAll(async () => {
+    databaseManager.close();
+    vi.unstubAllEnvs();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  function seedCreatorWithEntries(name: string, wpPostId: number, entryOrders: number[]): {
+    creatorId: number;
+    subscriptionId: number;
+    entryIds: number[];
+  } {
+    const db = databaseManager.connection;
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT OR IGNORE INTO upstream_sources (
+         source, adapter_kind, display_name, enabled, mirror_domains_json, active_domain,
+         category_slugs_json, excluded_category_ids_json, created_at, updated_at
+       ) VALUES ('ecytt', 'wordpress-zibll', 'Synth Ecytt', 1, '["upstream-wp.example"]', 'upstream-wp.example', '["cosplay-gallery"]', '[]', ?, ?)`
+    ).run(now, now);
+
+    const creatorRes = db
+      .prepare(
+        `INSERT INTO archive_catalog_creators (
+           canonical_name, normalized_name, seed_source, seed_source_creator_id, is_active, created_at, updated_at
+         ) VALUES (?, ?, 'manual', ?, 1, ?, ?)`
+      )
+      .run(name, name.toLowerCase(), `seed:${wpPostId}`, now, now);
+    const creatorId = Number(creatorRes.lastInsertRowid);
+
+    const subRes = db
+      .prepare(
+        `INSERT INTO upstream_subscriptions (
+           source, creator_id, source_collection_id, wp_post_id, collection_title, is_active, created_at, updated_at
+         ) VALUES ('ecytt', ?, ?, ?, ?, 1, ?, ?)`
+      )
+      .run(creatorId, `post:${wpPostId}`, wpPostId, `${name} Synthetic Collection`, now, now);
+    const subscriptionId = Number(subRes.lastInsertRowid);
+
+    const entryIds: number[] = [];
+    const insertEntry = db.prepare(
+      `INSERT INTO upstream_catalog_entries (
+         subscription_id, source, entry_key, source_order, source_order_label, raw_title, clean_title,
+         media_summary, declared_bytes, is_active, first_seen_at, last_seen_at, content_hash
+       ) VALUES (?, 'ecytt', ?, ?, ?, ?, ?, '10P 100MB', 104857600, 1, ?, ?, ?)`
+    );
+    for (const order of entryOrders) {
+      const padded = String(order).padStart(3, '0');
+      const res = insertEntry.run(
+        subscriptionId,
+        `ord:${order}`,
+        order,
+        `NO.${padded}`,
+        `NO.${padded} Synthetic Title ${order}`,
+        `Synthetic Title ${order}`,
+        now,
+        now,
+        `hash-${wpPostId}-${order}`
+      );
+      entryIds.push(Number(res.lastInsertRowid));
+    }
+
+    return { creatorId, subscriptionId, entryIds };
+  }
+
+  beforeEach(() => {
+    const db = databaseManager.connection;
+    db.exec(`
+      DELETE FROM upstream_unpack_jobs;
+      DELETE FROM upstream_staging_tasks;
+      DELETE FROM upstream_staging_batches;
+      DELETE FROM upstream_collection_deliveries;
+      DELETE FROM upstream_catalog_entries;
+      DELETE FROM upstream_subscriptions;
+      DELETE FROM archive_catalog_creators;
+    `);
+  });
+
+  it('parses A-Slim source prefix strictly by whitelist without breaking creator names containing __', () => {
+    expect(parseSourcePrefixedCreatorDir('ecytt__Synth__Creator', ['ecytt', 'costuan'])).toEqual({
+      source: 'ecytt',
+      creatorName: 'Synth__Creator'
+    });
+    expect(parseSourcePrefixedCreatorDir('unknown__SynthCreator', ['ecytt', 'costuan'])).toBeNull();
+    expect(parseSourcePrefixedCreatorDir('NoPrefixName', ['ecytt', 'costuan'])).toBeNull();
+  });
+
+  it('rejects Baidu share URLs containing ?pwd= or #hash and normalizes clean URLs', () => {
+    expect(assertCleanBaiduShareUrl('https://pan.baidu.com/s/1SynthToken0001/')).toBe(
+      'https://pan.baidu.com/s/1SynthToken0001'
+    );
+    expect(() => assertCleanBaiduShareUrl('https://pan.baidu.com/s/1SynthToken0001?pwd=abcd')).toThrow(
+      'query'
+    );
+    expect(() => assertCleanBaiduShareUrl('https://pan.baidu.com/s/1SynthToken0001#list/path=%2F')).toThrow(
+      'hash'
+    );
+    expect(() => assertCleanBaiduShareUrl('https://evil.example/s/1SynthToken0001')).toThrow();
+  });
+
+  it('advertises capabilities.upstreamStagingV1 on /api/archive-bridge/ping and enforces auth/Origin', async () => {
+    const unauth = await requestTestApp(app, 'GET', '/api/archive-bridge/ping', {
+      Origin: EXTENSION_ORIGIN
+    });
+    expect(unauth.status).toBe(401);
+
+    const badOrigin = await requestTestApp(app, 'GET', '/api/archive-bridge/ping', {
+      Origin: 'https://evil.example',
+      'x-cosgallery-bridge-token': bridgeToken
+    });
+    expect(badOrigin.status).toBe(403);
+
+    const ok = await requestTestApp(app, 'GET', '/api/archive-bridge/ping', {
+      Origin: EXTENSION_ORIGIN,
+      'x-cosgallery-bridge-token': bridgeToken
+    });
+    expect(ok.status).toBe(200);
+    expect(ok.body.capabilities.upstreamStagingV1).toBe(true);
+  });
+
+  it('enforces maxCreators soft limit, active-entry partial unique index, deletion guards, and radar in-flight status', () => {
+    const c1 = seedCreatorWithEntries('SynthCreatorA', 1001, [10, 291]);
+    const c2 = seedCreatorWithEntries('SynthCreator__B', 1002, [5]);
+    const c3 = seedCreatorWithEntries('SynthCreatorC', 1003, [7]);
+
+    const staging = new UpstreamStagingService(databaseManager.connection);
+    const created = staging.createOrAppendBatch({
+      entryIds: [...c1.entryIds, ...c2.entryIds],
+      maxCreators: 2
+    });
+    expect(created.createdCount).toBe(3);
+    expect(created.creatorCount).toBe(2);
+    expect(created.batch.topologyMode).toBe('batch_flat_source');
+
+    // Re-enqueuing same entries skips them cleanly (zero duplicates).
+    const dup = staging.createOrAppendBatch({
+      batchId: created.batch.id,
+      entryIds: c1.entryIds
+    });
+    expect(dup.createdCount).toBe(0);
+    expect(dup.skippedActiveCount).toBe(2);
+
+    // Direct SQLite insert violates idx_upstream_staging_active_entry partial unique index.
+    const now = new Date().toISOString();
+    expect(() =>
+      databaseManager.connection
+        .prepare(
+          `INSERT INTO upstream_staging_tasks (
+             batch_id, subscription_id, entry_id, creator_id, source, source_collection_id,
+             expected_remote_filename, cloud_target_relative_dir, status, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, 'ecytt', 'post:1001', '291', 'dir', 'pending', ?, ?)`
+        )
+        .run(created.batch.id, c1.subscriptionId, c1.entryIds[1], c1.creatorId, now, now)
+    ).toThrow(/UNIQUE/i);
+
+    // Appending a 3rd creator exceeds maxCreators=2.
+    expect(() =>
+      staging.createOrAppendBatch({
+        batchId: created.batch.id,
+        entryIds: c3.entryIds
+      })
+    ).toThrow(/上限/);
+
+    // Radar reconciliation surfaces in-flight stagingStatus on net_missing entries.
+    const radar = new UpstreamRadarService(databaseManager.connection);
+    const rec = radar.getCreatorReconciliation(c1.creatorId, 'ecytt');
+    expect(rec.buckets.netMissing).toHaveLength(2);
+    expect(rec.buckets.netMissing[0]!.stagingStatus).toBe('pending');
+    expect(rec.buckets.netMissing[0]!.stagingBatchId).toBe(created.batch.id);
+
+    // Deleting subscription is blocked while active staging tasks exist.
+    expect(() => radar.deleteSubscription(c1.subscriptionId)).toThrow(/暂存任务/);
+
+    // managed-creator-deletion detects upstream_staging_tasks & upstream_collection_deliveries & upstream_unpack_jobs with Chinese labels.
+    databaseManager.connection
+      .prepare(
+        `INSERT INTO upstream_collection_deliveries (
+           subscription_id, creator_id, source, provider, share_url, status, created_at, updated_at
+         ) VALUES (?, ?, 'ecytt', 'baidu', 'https://pan.baidu.com/s/1SynthToken0001', 'active', ?, ?)`
+      )
+      .run(c1.subscriptionId, c1.creatorId, now, now);
+    databaseManager.connection
+      .prepare(
+        `INSERT INTO upstream_unpack_jobs (
+           creator_id, source, source_archive_path, source_archive_name, source_archive_size,
+           source_archive_mtime, source_archive_sha256, status, cleanup_status, created_at, updated_at
+         ) VALUES (?, 'ecytt', '/tmp/291', '291', 100, 100, 'ABC', 'unpacked', 'not_ready', ?, ?)`
+      )
+      .run(c1.creatorId, now, now);
+
+    const preview = inspectCreatorDeletion(databaseManager.connection, c1.creatorId);
+    expect(preview?.eligible).toBe(false);
+    const blockerLabels = preview?.blockers.map((b) => b.label) ?? [];
+    expect(blockerLabels).toContain('上游合集分享档案缓存');
+    expect(blockerLabels).toContain('上游多源暂存任务');
+    expect(blockerLabels).toContain('上游安全解包记录');
+  });
+
+  it('probes volumes OUTSIDE write tx on claim, rejects ?pwd= delivery cache, validates intent, and batch-updates 500 tasks in 1 PATCH', async () => {
+    const orders = Array.from({ length: 500 }, (_, i) => i + 1);
+    const c1 = seedCreatorWithEntries('SynthBigBatch', 2001, orders);
+
+    const staging = new UpstreamStagingService(databaseManager.connection);
+    const created = staging.createOrAppendBatch({ entryIds: c1.entryIds });
+    expect(created.createdCount).toBe(500);
+
+    // Spy on volumeRegistryService.probeSnapshot to assert db.isTransaction === false during disk probe!
+    let probeCalled = 0;
+    let sawTransactionDuringProbe = false;
+    const origProbe = volumeRegistryService.probeSnapshot.bind(volumeRegistryService);
+    const probeSpy = vi.spyOn(volumeRegistryService, 'probeSnapshot').mockImplementation((db, opts) => {
+      probeCalled += 1;
+      if ((db as DatabaseSync).isTransaction) {
+        sawTransactionDuringProbe = true;
+      }
+      return origProbe(db, opts);
+    });
+
+    const headers = {
+      Origin: EXTENSION_ORIGIN,
+      'x-cosgallery-bridge-token': bridgeToken,
+      'content-type': 'application/json'
+    };
+
+    try {
+      const claimRes = await requestTestApp(
+        app,
+        'POST',
+        '/api/archive-bridge/upstream-staging/claim',
+        headers,
+        { workerId: 'worker-m1-test', limit: 500 }
+      );
+      expect(claimRes.status).toBe(200);
+      expect(probeCalled).toBeGreaterThanOrEqual(1);
+      expect(sawTransactionDuringProbe).toBe(false);
+
+      const claim = claimRes.body.claim;
+      expect(claim.batch.id).toBe(created.batch.id);
+      expect(claim.subscription.collectionUrl).toBe('https://upstream-wp.example/2001.html');
+      expect(claim.cloudTargetRelativeDir).toBe(`${created.batch.id}/ecytt__SynthBigBatch`);
+      expect(claim.items).toHaveLength(500);
+      expect(claim.items[0].expectedRemoteFilename).toBe('001');
+      expect(claim.items[499].expectedRemoteFilename).toBe('500');
+
+      // Delivery cache MUST reject ?pwd= query and #hash
+      const badPwdRes = await requestTestApp(
+        app,
+        'POST',
+        `/api/archive-bridge/upstream-staging/subscriptions/${c1.subscriptionId}/delivery-cache`,
+        headers,
+        {
+          workerId: 'worker-m1-test',
+          shareUrl: 'https://pan.baidu.com/s/1SynthToken0001?pwd=9999',
+          rootFolderName: '0002SynthBigBatch',
+          folderDepth: 1
+        }
+      );
+      expect(badPwdRes.status).toBe(400);
+      expect(badPwdRes.body.code).toBe('SHARE_URL_CONTAINS_QUERY_OR_HASH');
+
+      // Unauthorized worker cannot write delivery cache
+      const wrongWorkerRes = await requestTestApp(
+        app,
+        'POST',
+        `/api/archive-bridge/upstream-staging/subscriptions/${c1.subscriptionId}/delivery-cache`,
+        headers,
+        {
+          workerId: 'other-worker',
+          shareUrl: 'https://pan.baidu.com/s/1SynthToken0001',
+          rootFolderName: '0002SynthBigBatch',
+          folderDepth: 1
+        }
+      );
+      expect(wrongWorkerRes.status).toBe(409);
+
+      // Valid clean share URL succeeds
+      const goodCacheRes = await requestTestApp(
+        app,
+        'POST',
+        `/api/archive-bridge/upstream-staging/subscriptions/${c1.subscriptionId}/delivery-cache`,
+        headers,
+        {
+          workerId: 'worker-m1-test',
+          shareUrl: 'https://pan.baidu.com/s/1SynthToken0001',
+          rootFolderName: '0002SynthBigBatch',
+          folderDepth: 1,
+          lastFileCount: 500,
+          status: 'active'
+        }
+      );
+      expect(goodCacheRes.status).toBe(200);
+      expect(goodCacheRes.body.delivery.shareUrl).toBe('https://pan.baidu.com/s/1SynthToken0001');
+      expect(goodCacheRes.body.delivery.rootFolderName).toBe('0002SynthBigBatch');
+
+      // Intent validation checks worker lease & attempt
+      const taskIds = claim.items.map((item: { taskId: number }) => item.taskId);
+      const badIntent = await requestTestApp(
+        app,
+        'POST',
+        `/api/archive-bridge/upstream-staging/batches/${created.batch.id}/intent`,
+        headers,
+        { workerId: 'wrong-worker', taskIds: taskIds.slice(0, 5) }
+      );
+      expect(badIntent.status).toBe(409);
+
+      const goodIntent = await requestTestApp(
+        app,
+        'POST',
+        `/api/archive-bridge/upstream-staging/batches/${created.batch.id}/intent`,
+        headers,
+        {
+          workerId: 'worker-m1-test',
+          taskIds,
+          expectedAttempts: { [String(taskIds[0])]: 1 }
+        }
+      );
+      expect(goodIntent.status).toBe(200);
+      expect(goodIntent.body.updatedCount).toBe(500);
+      expect(goodIntent.body.intentToken).toBeTruthy();
+
+      // Single PATCH batch-status updates all 500 tasks atomically without hitting 300 req/min rate limit!
+      const batchPatchRes = await requestTestApp(
+        app,
+        'PATCH',
+        '/api/archive-bridge/upstream-staging/tasks/batch-status',
+        headers,
+        {
+          workerId: 'worker-m1-test',
+          updates: taskIds.map((taskId: number) => ({ taskId, status: 'staged', expectedAttempt: 1 }))
+        }
+      );
+      expect(batchPatchRes.status).toBe(200);
+      expect(batchPatchRes.body.updatedCount).toBe(500);
+
+      const updatedBatch = staging.getBatch(created.batch.id)!;
+      expect(updatedBatch.status).toBe('staged');
+      expect(updatedBatch.counts.staged).toBe(500);
+    } finally {
+      probeSpy.mockRestore();
+    }
+  });
+});

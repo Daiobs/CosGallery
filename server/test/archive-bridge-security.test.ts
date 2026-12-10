@@ -212,7 +212,8 @@ describe.sequential('Archive bridge security alignment & token lifecycle', () =>
           rosterFirstCollectionV1: true,
           unifiedCreatorSyncV1: true,
           baiduDirectStageV1: true,
-          sourceEvidenceV1: true
+          sourceEvidenceV1: true,
+          upstreamStagingV1: true
         }
       });
       expect(response.headers.get('access-control-allow-origin')).toBe(origin);

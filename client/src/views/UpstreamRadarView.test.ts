@@ -19,7 +19,24 @@ const apiMocks = vi.hoisted(() => ({
   ignoreUpstreamHistoricalBacklog: vi.fn(),
   restoreUpstreamHistoricalBacklog: vi.fn(),
   triggerUpstreamSync: vi.fn(),
-  confirmLegacyLocalCoverage: vi.fn()
+  confirmLegacyLocalCoverage: vi.fn(),
+  fetchUpstreamStagingBatches: vi.fn(),
+  createOrAppendUpstreamStagingBatch: vi.fn(),
+  cancelUpstreamStagingBatch: vi.fn(),
+  retryUpstreamStagingTasks: vi.fn(),
+  fetchUpstreamDeliveries: vi.fn(),
+  invalidateUpstreamDelivery: vi.fn(),
+  fetchUpstreamUnpackSettings: vi.fn(),
+  saveUpstreamUnpackSettings: vi.fn(),
+  validateUpstreamUnpackEnv: vi.fn(),
+  fetchUpstreamUnpackPasswords: vi.fn(),
+  addUpstreamUnpackPassword: vi.fn(),
+  removeUpstreamUnpackPassword: vi.fn(),
+  scanUpstreamUnpackInbox: vi.fn(),
+  executeUpstreamUnpackItem: vi.fn(),
+  executeUpstreamUnpackBatch: vi.fn(),
+  fetchUpstreamUnpackJobs: vi.fn(),
+  retryUpstreamUnpackCleanup: vi.fn()
 }));
 
 vi.mock('../api/upstream-radar', () => apiMocks);
@@ -243,6 +260,35 @@ describe('UpstreamRadarView', () => {
       ]
     });
     apiMocks.commitUpstreamBindings.mockResolvedValue({ boundCount: 1, subscriptionIds: [2] });
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({ batches: [] });
+    apiMocks.createOrAppendUpstreamStagingBatch.mockResolvedValue({
+      batch: {
+        id: '2026-12-10-b01',
+        cloudRootPath: '/cos待入库总汇',
+        topologyMode: 'batch_flat_source',
+        maxCreators: 50,
+        creatorCount: 1,
+        status: 'open',
+        notes: null,
+        createdAt: '2026-12-10T10:00:00.000Z',
+        updatedAt: '2026-12-10T10:00:00.000Z',
+        completedAt: null,
+        counts: { total: 1, pending: 1, claimed: 0, staged: 0, downloaded: 0, unpacking: 0, unpacked: 0, ingested: 0, failed: 0, cancelled: 0 }
+      },
+      createdCount: 1,
+      skippedActiveCount: 0,
+      creatorCount: 1
+    });
+    apiMocks.fetchUpstreamDeliveries.mockResolvedValue({ deliveries: [] });
+    apiMocks.fetchUpstreamUnpackSettings.mockResolvedValue({
+      unpackInboxRoot: 'R:\\cos原始压缩包',
+      fileStableSeconds: 5,
+      waitingRoot: 'R:\\cos等待入库',
+      processingRoot: 'R:\\cos处理中',
+      galleryRoot: 'R:\\gallery'
+    });
+    apiMocks.fetchUpstreamUnpackPasswords.mockResolvedValue({ items: [] });
+    apiMocks.fetchUpstreamUnpackJobs.mockResolvedValue({ jobs: [] });
   });
 
   it('renders 3-tier reconciliation derived without duplicate summary fetch, shows Costuan co-migration disclosure, and executes 1-click legacy confirm', async () => {
@@ -1485,5 +1531,130 @@ describe('UpstreamRadarView', () => {
       ignoreBeforeOrder: 20
     });
     wrapper2.unmount();
+  });
+
+  it('enqueues selected net-missing entries into an A-Slim staging batch, disables in-flight rows, and opens the staging/unpack drawer', async () => {
+    apiMocks.fetchCreatorReconciliation.mockResolvedValueOnce({
+      source: 'ecytt',
+      subscriptionId: 1,
+      creatorId: 11,
+      creatorName: 'SynthAlpha',
+      localWorkCount: 10,
+      trackingGroup: 'owned',
+      sourceCollectionId: 'post:7001',
+      wpPostId: 7001,
+      collectionTitle: 'SynthAlpha 合集',
+      declaredWorkCount: 12,
+      collectionUrl: 'https://upstream-wp.example/7001.html',
+      lastModifiedGmt: '2026-12-10T08:00:00',
+      lastUpdateNote: null,
+      lastSyncedAt: '2026-12-10T08:00:00.000Z',
+      circuitBreakerTripped: false,
+      circuitBreakerReason: null,
+      counts: {
+        totalActiveEntries: 2,
+        confirmedSatisfied: 0,
+        likelyOwnedUnaccepted: 0,
+        likelyOwnedConfirmable: 0,
+        likelyOwnedOtherSourceOnly: 0,
+        likelyOwnedAmbiguous: 0,
+        netMissing: 2,
+        ignored: 0,
+        totalLegacyCostuanCoMigrations: 0
+      },
+      buckets: {
+        netMissing: [
+          {
+            entryId: 7001,
+            entryKey: 'ord:291',
+            sourceOrder: 291,
+            sourceOrderLabel: 'NO.291',
+            rawTitle: 'NO.291 新增作品',
+            cleanTitle: '新增作品',
+            mediaSummary: '30P',
+            declaredImages: 30,
+            declaredVideos: null,
+            declaredBytes: null,
+            orderCollision: false,
+            firstSeenAt: '2026-12-10T08:00:00.000Z',
+            lastSeenAt: '2026-12-10T08:00:00.000Z',
+            ignoredAt: null,
+            ignoredReason: null,
+            bucket: 'net_missing',
+            subKind: null,
+            canOneClickConfirm: false,
+            reason: '新增待补',
+            recommendedLocalWorkId: null,
+            legacyCostuanCoMigrationCount: 0,
+            candidates: [],
+            collectionUrl: 'https://upstream-wp.example/7001.html',
+            stagingTaskId: null,
+            stagingBatchId: null,
+            stagingStatus: null,
+            unpackJobId: null,
+            unpackStatus: null
+          },
+          {
+            entryId: 7002,
+            entryKey: 'ord:292',
+            sourceOrder: 292,
+            sourceOrderLabel: 'NO.292',
+            rawTitle: 'NO.292 已在途作品',
+            cleanTitle: '已在途作品',
+            mediaSummary: '25P',
+            declaredImages: 25,
+            declaredVideos: null,
+            declaredBytes: null,
+            orderCollision: false,
+            firstSeenAt: '2026-12-10T08:00:00.000Z',
+            lastSeenAt: '2026-12-10T08:00:00.000Z',
+            ignoredAt: null,
+            ignoredReason: null,
+            bucket: 'net_missing',
+            subKind: null,
+            canOneClickConfirm: false,
+            reason: '新增待补',
+            recommendedLocalWorkId: null,
+            legacyCostuanCoMigrationCount: 0,
+            candidates: [],
+            collectionUrl: 'https://upstream-wp.example/7001.html',
+            stagingTaskId: 801,
+            stagingBatchId: '2026-12-10-b01',
+            stagingStatus: 'staged',
+            unpackJobId: null,
+            unpackStatus: null
+          }
+        ],
+        likelyOwnedUnaccepted: [],
+        confirmedSatisfied: [],
+        ignored: []
+      }
+    });
+
+    const wrapper = mount(UpstreamRadarView, {
+      global: {
+        stubs: { RouterLink: { props: ['to'], template: '<a><slot /></a>' } }
+      }
+    });
+    await flushPromises();
+
+    // Entry 7002 is already in-flight ('staged'), so its checkbox must be disabled
+    expect((wrapper.get('[data-test="staging-check-7002"]').element as HTMLInputElement).disabled).toBe(true);
+    expect((wrapper.get('[data-test="staging-check-7001"]').element as HTMLInputElement).disabled).toBe(false);
+
+    await wrapper.get('[data-test="staging-check-7001"]').setValue(true);
+    await wrapper.get('[data-test="enqueue-selected-staging-btn"]').trigger('click');
+    await flushPromises();
+
+    expect(apiMocks.createOrAppendUpstreamStagingBatch).toHaveBeenCalledWith({
+      entryIds: [7001],
+      source: 'ecytt'
+    });
+
+    // Toggle staging/unpack drawer
+    await wrapper.get('[data-test="open-staging-unpack-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="staging-unpack-drawer"]').exists()).toBe(true);
+    wrapper.unmount();
   });
 });

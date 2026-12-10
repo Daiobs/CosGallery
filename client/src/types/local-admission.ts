@@ -192,10 +192,20 @@ export interface SuspectedAdvertisementResponse {
   items: SuspectedAdvertisementCandidate[];
 }
 export type AdmissionPeerMatchKind = 'exact' | 'candidate' | 'version' | 'weak' | 'series';
+export interface AdmissionUpstreamOrigin {
+  unpackJobId: number;
+  stagingTaskId?: number | null;
+  subscriptionId?: number | null;
+  entryId?: number | null;
+  source: string;
+  sourceOrder?: number | null;
+  entryTitle?: string | null;
+}
 export interface AdmissionItem {
   key: string; sourceRelativePath: string; targetPath: string; displayTitle: string; group: 'A' | 'B' | 'C' | 'D';
   summary: { images: number; videos: number; other: number; bytes: number; netImages?: number; adImages?: number; adOther?: number; netBytes?: number }; candidates: AdmissionWork[];
   conflicts: string[]; ads: Array<{ relativePath: string; size: number; automatic?: boolean }>; state: string; lastError?: string | null;
+  upstreamOrigin?: AdmissionUpstreamOrigin;
   advertisementRulesVersion?: number;
   advertisementRulesSignature?: string;
   mediaManifestSignature?: string | null;

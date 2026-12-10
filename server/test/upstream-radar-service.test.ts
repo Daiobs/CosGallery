@@ -49,7 +49,7 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
     }
   });
 
-  it('000039 migration passes real dbmate up -> down -> up with integrity_check & foreign_key_check', async () => {
+  it('000039 and 000040 migrations pass real dbmate up -> down -> down -> up with integrity_check & foreign_key_check', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-mig039-'));
     tempRoots.push(root);
     const dbPath = path.join(root, 'mig039.sqlite');
@@ -67,17 +67,42 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
         .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'upstream_%' ORDER BY name")
         .all()
         .map((r) => String(r.name));
-      expect(tables).toEqual(['upstream_catalog_entries', 'upstream_sources', 'upstream_subscriptions']);
+      expect(tables).toEqual([
+        'upstream_catalog_entries',
+        'upstream_collection_deliveries',
+        'upstream_sources',
+        'upstream_staging_batches',
+        'upstream_staging_tasks',
+        'upstream_subscriptions',
+        'upstream_unpack_jobs'
+      ]);
       expect(db.prepare('PRAGMA integrity_check').all()).toEqual([{ integrity_check: 'ok' }]);
       expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
     } finally {
       db.close();
     }
 
-    const down = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'], {
+    const down040 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'], {
       encoding: 'utf8'
     });
-    expect(down.status, down.stderr).toBe(0);
+    expect(down040.status, down040.stderr).toBe(0);
+
+    db = new DatabaseSync(dbPath);
+    try {
+      const remainingAfter040 = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'upstream_%' ORDER BY name")
+        .all()
+        .map((r) => String(r.name));
+      expect(remainingAfter040).toEqual(['upstream_catalog_entries', 'upstream_sources', 'upstream_subscriptions']);
+      expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    } finally {
+      db.close();
+    }
+
+    const down039 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'], {
+      encoding: 'utf8'
+    });
+    expect(down039.status, down039.stderr).toBe(0);
 
     db = new DatabaseSync(dbPath);
     try {
@@ -96,6 +121,19 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
 
     db = new DatabaseSync(dbPath, { readOnly: true });
     try {
+      const restored = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'upstream_%' ORDER BY name")
+        .all()
+        .map((r) => String(r.name));
+      expect(restored).toEqual([
+        'upstream_catalog_entries',
+        'upstream_collection_deliveries',
+        'upstream_sources',
+        'upstream_staging_batches',
+        'upstream_staging_tasks',
+        'upstream_subscriptions',
+        'upstream_unpack_jobs'
+      ]);
       expect(db.prepare('PRAGMA integrity_check').all()).toEqual([{ integrity_check: 'ok' }]);
       expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
     } finally {

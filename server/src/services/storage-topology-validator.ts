@@ -16,6 +16,7 @@ export type StorageTopologyRole =
   | 'quarantineDir'
   | 'backupRoot'
   | 'inboxRoot'
+  | 'unpackInboxRoot'
   | 'processingRoot'
   | 'waitingRoot'
   | 'scanErrorReportDir'
@@ -73,6 +74,7 @@ export interface StorageTopologySnapshotV2 {
   quarantineDir?: string | readonly string[] | null;
   backupRoot?: string | null;
   globalInboxRoot?: string | null;
+  globalUnpackInboxRoot?: string | null;
   globalProcessingRoot?: string | null;
   globalWaitingRoot?: string | null;
   downloadTaskRoots?: readonly string[] | null;
@@ -93,6 +95,7 @@ export interface StorageTopologySnapshot {
   quarantineDir?: string | readonly string[] | null;
   backupRoot?: string | null;
   inboxRoot?: string | null;
+  unpackInboxRoot?: string | null;
   processingRoot?: string | null;
   waitingRoot?: string | null;
   scanErrorReportDir?: string | null;
@@ -125,6 +128,7 @@ const PEER_OPERATIONAL_ROLES = new Set<StorageTopologyRole>([
   'previewsDir',
   'backupRoot',
   'inboxRoot',
+  'unpackInboxRoot',
   'processingRoot',
   'waitingRoot',
   'scanErrorReportDir',
@@ -276,6 +280,7 @@ function collectRawEntries(snapshot: StorageTopologySnapshot): Array<{ role: Sto
     'previewsDir',
     'backupRoot',
     'inboxRoot',
+    'unpackInboxRoot',
     'processingRoot',
     'waitingRoot',
     'scanErrorReportDir',
@@ -705,6 +710,7 @@ export function buildAppStorageTopologySnapshot(
     quarantineDir: overrides.quarantineDir,
     backupRoot: overrides.backupRoot !== undefined ? overrides.backupRoot : appConfig.backupRoot,
     inboxRoot: overrides.inboxRoot,
+    unpackInboxRoot: overrides.unpackInboxRoot,
     processingRoot: overrides.processingRoot,
     waitingRoot: overrides.waitingRoot,
     scanErrorReportDir:
@@ -909,6 +915,7 @@ export function validateStorageTopologyV2(
     quarantineDir: snapshot.quarantineDir,
     backupRoot: snapshot.backupRoot,
     inboxRoot: snapshot.globalInboxRoot,
+    unpackInboxRoot: snapshot.globalUnpackInboxRoot,
     processingRoot: effectiveGlobalProcessingRoot,
     waitingRoot: effectiveGlobalWaitingRoot,
     scanErrorReportDir: snapshot.scanErrorReportDir,
