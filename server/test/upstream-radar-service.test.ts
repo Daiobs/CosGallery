@@ -1772,4 +1772,288 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
       db.close();
     }
   });
+
+  it('Global backlog resolution: reliableHighWaterMark bounds, backlog-preview dedup, reversible HWM cleanup & ignoreBeforeOrder', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-global-backlog-'));
+    tempRoots.push(root);
+    const galleryRoot = path.join(root, 'gallery');
+    const MiB = 1024 * 1024;
+    const now = '2026-12-10T08:00:00.000Z';
+
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      // 3 synthetic creators: 1=owned with mixed tiers, 2=owned with 0 matches, 3=0-work roster-only
+      db.prepare(
+        `INSERT INTO archive_catalog_creators(id, canonical_name, normalized_name, preference, seed_source, seed_source_creator_id, is_active)
+         VALUES
+           (1, 'SynthHwmAlpha', 'synthhwmalpha', 'liked', 'costuan', 'c1', 1),
+           (2, 'SynthZeroMatch', 'synthzeromatch', 'kept', 'costuan', 'c2', 1),
+           (3, 'SynthRosterOnly', 'synthrosteronly', NULL, 'costuan', 'c3', 1)`
+      ).run();
+
+      db.prepare(`INSERT INTO folders(id, slug, name, folder_path, role) VALUES(1, 'synthhwmalpha', 'SynthHwmAlpha', 'SynthHwmAlpha', 'normal')`).run();
+      db.prepare(`INSERT INTO folders(id, slug, name, folder_path, role) VALUES(2, 'synthzeromatch', 'SynthZeroMatch', 'SynthZeroMatch', 'normal')`).run();
+      db.prepare(
+        `INSERT INTO archive_catalog_local_creator_folders(id, volume_id, creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, scanned_at, is_active)
+         VALUES
+           (1, 1, 1, 1, ?, 'SynthHwmAlpha', ?, 'SynthHwmAlpha', 'matched', ?, 1),
+           (2, 1, 2, 2, ?, 'SynthZeroMatch', ?, 'SynthZeroMatch', 'matched', ?, 1)`
+      ).run(
+        galleryRoot,
+        path.join(galleryRoot, 'SynthHwmAlpha'),
+        now,
+        galleryRoot,
+        path.join(galleryRoot, 'SynthZeroMatch'),
+        now
+      );
+
+      const seedLocalWork = async (spec: {
+        creatorId: number;
+        folderId: number;
+        folderName: string;
+        workId: number;
+        title: string;
+        img: number;
+        vid: number;
+        bytes: number;
+      }) => {
+        const dir = path.join(galleryRoot, spec.folderName, spec.title);
+        await fs.mkdir(dir, { recursive: true });
+        const imgPath = path.join(dir, '1.jpg');
+        await fs.writeFile(imgPath, 'img');
+        db.prepare(`INSERT INTO posts(id, folder_id, source_path, sort_timestamp) VALUES(?, ?, ?, ?)`).run(
+          spec.workId,
+          spec.folderId,
+          `${spec.folderName}/${spec.title}`,
+          spec.workId
+        );
+        db.prepare(
+          `INSERT INTO images(id, folder_id, filename, extension, relative_path, absolute_path, file_size, width, height, mime_type, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp, thumbnail_path, preview_path)
+           VALUES(?, ?, '1.jpg', '.jpg', ?, ?, 3, 10, 10, 'image/jpeg', ?, 1, ?, 1, 't', 'p')`
+        ).run(
+          spec.workId * 10,
+          spec.folderId,
+          `${spec.folderName}/${spec.title}/1.jpg`,
+          imgPath,
+          `fp-hwm-${spec.workId}`,
+          now
+        );
+        db.prepare(`INSERT INTO post_items(post_id, image_id, position) VALUES(?, ?, 1)`).run(spec.workId, spec.workId * 10);
+        db.prepare(`INSERT INTO archive_catalog_works(id, creator_id, display_title) VALUES(?, ?, ?)`).run(
+          spec.workId,
+          spec.creatorId,
+          spec.title
+        );
+        db.prepare(
+          `INSERT INTO archive_catalog_local_works(id, local_creator_folder_id, work_id, post_id, relative_path, absolute_path, folder_name, image_count, video_count, total_bytes, match_status, scanned_at, is_active)
+           VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'matched', ?, 1)`
+        ).run(
+          spec.workId + 1000,
+          spec.folderId,
+          spec.workId,
+          spec.workId,
+          spec.title,
+          dir,
+          spec.title,
+          spec.img,
+          spec.vid,
+          spec.bytes,
+          now
+        );
+      };
+
+      // Alpha local works
+      await seedLocalWork({ creatorId: 1, folderId: 1, folderName: 'SynthHwmAlpha', workId: 401, title: '已确认旧作', img: 30, vid: 0, bytes: 150 * MiB });
+      await seedLocalWork({ creatorId: 1, folderId: 1, folderName: 'SynthHwmAlpha', workId: 402, title: '精确直命中套图', img: 45, vid: 1, bytes: 280 * MiB });
+      await seedLocalWork({ creatorId: 1, folderId: 1, folderName: 'SynthHwmAlpha', workId: 403, title: '星穹秘境！', img: 40, vid: 0, bytes: 200 * MiB });
+      await seedLocalWork({ creatorId: 1, folderId: 1, folderName: 'SynthHwmAlpha', workId: 404, title: '无印证弱匹配作！', img: 20, vid: 0, bytes: 90 * MiB });
+      await seedLocalWork({ creatorId: 1, folderId: 1, folderName: 'SynthHwmAlpha', workId: 405, title: '异常大号作品', img: 50, vid: 0, bytes: 250 * MiB });
+      await seedLocalWork({ creatorId: 1, folderId: 1, folderName: 'SynthHwmAlpha', workId: 406, title: '双射冲突本地副本！', img: 60, vid: 0, bytes: 300 * MiB });
+      // ZeroMatch local work (does not match any upstream entry)
+      await seedLocalWork({ creatorId: 2, folderId: 2, folderName: 'SynthZeroMatch', workId: 501, title: '完全无关的本地作品', img: 25, vid: 0, bytes: 120 * MiB });
+
+      // Legacy Costuan source_work on workId=402 (so Tier 0 confirm discloses coMigrationCount=1)
+      db.prepare(
+        `INSERT INTO archive_catalog_collections(id, creator_id, source, source_collection_id, title, observed_at, is_active, created_at, updated_at)
+         VALUES(90, 1, 'costuan', 'costuan:alpha', 'SynthHwmAlpha Costuan', ?, 1, ?, ?)`
+      ).run(now, now, now);
+      db.prepare(
+        `INSERT INTO archive_catalog_source_works(id, work_id, collection_id, source, source_work_id, source_title, raw_title, is_active, first_seen_at, last_seen_at)
+         VALUES(901, 402, 90, 'costuan', 'cs:402', '精确直命中套图', '精确直命中套图', 1, ?, ?)`
+      ).run(now, now);
+
+      const service = new UpstreamRadarService(db, { dnsLookupImpl: publicDns });
+      service.updateSourceConfig('ecytt', { mirrorDomains: ['upstream-wp.example'], enabled: false });
+      const bound = service.commitBatchBindings('ecytt', {
+        bindings: [
+          { wpPostId: 9901, creatorId: 1, collectionTitle: 'SynthHwmAlpha 写真合集 12套' },
+          { wpPostId: 9902, creatorId: 2, collectionTitle: 'SynthZeroMatch 写真合集 2套' },
+          { wpPostId: 9903, creatorId: 3, collectionTitle: 'SynthRosterOnly 写真合集 2套' }
+        ]
+      });
+      const [sub1, sub2, sub3] = bound.subscriptionIds as [number, number, number];
+
+      const insertEntry = db.prepare(
+        `INSERT INTO upstream_catalog_entries(
+           subscription_id, source, entry_key, source_order, source_order_label,
+           raw_title, clean_title, media_summary, declared_images, declared_videos, declared_bytes, content_hash, metadata_json
+         ) VALUES (?, 'ecytt', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+
+      // Alpha entries:
+      // NO.005: pre-existing manually ignored entry (MUST NEVER be restored by HWM restore!)
+      insertEntry.run(
+        sub1, 'ord:5', 5, 'NO.005', 'NO.005 手工忽略旧作', '手工忽略旧作', '30P', 30, null, 150 * MiB, 'h5',
+        JSON.stringify({ ignoredAt: now, ignoredReason: '用户手动跳过' })
+      );
+      // NO.010 & NO.060: historical netMissing (<= HWM 80)
+      insertEntry.run(sub1, 'ord:10', 10, 'NO.010', 'NO.010 早期缺失旧账甲', '早期缺失旧账甲', '35P', 35, null, 180 * MiB, 'h10', '{}');
+      insertEntry.run(sub1, 'ord:60', 60, 'NO.060', 'NO.060 中期缺失旧账乙', '中期缺失旧账乙', '42P', 42, null, 210 * MiB, 'h60', '{}');
+      // NO.020: confirmed_satisfied -> HWM >= 20
+      const ord20Insert = insertEntry.run(sub1, 'ord:20', 20, 'NO.020', 'NO.020 已确认旧作', '已确认旧作', '30P', 30, null, 150 * MiB, 'h20', '{}');
+      const ord20EntryId = Number(ord20Insert.lastInsertRowid);
+      service.confirmLegacyLocalCoverageBatch(1, {
+        source: 'ecytt',
+        requestKey: 'seed-confirm-ord20',
+        items: [{ entryId: ord20EntryId, localWorkId: 1401 }]
+      });
+      // NO.050: Tier 0 exact_local (confirmable, with Costuan sibling) -> HWM >= 50
+      insertEntry.run(sub1, 'ord:50', 50, 'NO.050', 'NO.050 精确直命中套图', '精确直命中套图', '45P1V', 45, 1, 280 * MiB, 'h50', '{}');
+      // NO.080: ambiguous_local single candidate WITH P/V+bytes double corroboration -> raises HWM to 80 & enters highConfidenceManual
+      insertEntry.run(sub1, 'ord:80', 80, 'NO.080', 'NO.080 星穹秘境', '星穹秘境', '40P 200MB', 40, null, 200 * MiB, 'h80', '{}');
+      // NO.041 & NO.042: two double-corroborated entries mapping to SAME localWorkId (1406) -> conflict filtered out of highConfidenceManual!
+      insertEntry.run(sub1, 'ord:41', 41, 'NO.041', 'NO.041 双射冲突本地副本', '双射冲突本地副本', '60P 300MB', 60, null, 300 * MiB, 'h41', '{}');
+      insertEntry.run(sub1, 'ord:42', 42, 'NO.042', 'NO.042 双射冲突本地副本 ', '双射冲突本地副本 ', '60P 300MB', 60, null, 300 * MiB, 'h42', '{}');
+      // NO.120: ambiguous_local single candidate WITHOUT media/bytes corroboration (120P 900MB vs 20P 90MB) -> MUST NOT raise HWM!
+      insertEntry.run(sub1, 'ord:120', 120, 'NO.120', 'NO.120 无印证弱匹配作', '无印证弱匹配作', '120P 900MB', 120, null, 900 * MiB, 'h120', '{}');
+      // NO.9999: outlier order (> outlierCap=2000) exact_local -> MUST NOT raise HWM above 80!
+      insertEntry.run(sub1, 'ord:9999', 9999, 'NO.9999', 'NO.9999 异常大号作品', '异常大号作品', '50P 250MB', 50, null, 250 * MiB, 'h9999', '{}');
+      // NO.085, NO.090, and null-order: true new updates (> HWM 80 or null order)
+      insertEntry.run(sub1, 'ord:85', 85, 'NO.085', 'NO.085 真新更套图甲', '真新更套图甲', '55P', 55, null, 260 * MiB, 'h85', '{}');
+      insertEntry.run(sub1, 'ord:90', 90, 'NO.090', 'NO.090 真新更套图乙', '真新更套图乙', '65P', 65, null, 310 * MiB, 'h90', '{}');
+      insertEntry.run(sub1, 'hash:unord1', null, null, '无编号新更番外', '无编号新更番外', '20P', 20, null, 100 * MiB, 'hu1', '{}');
+
+      // ZeroMatch (owned, 0 matches) entries
+      insertEntry.run(sub2, 'ord:1', 1, 'NO.001', 'NO.001 零匹配待补甲', '零匹配待补甲', '30P', 30, null, 150 * MiB, 'z1', '{}');
+      insertEntry.run(sub2, 'ord:2', 2, 'NO.002', 'NO.002 零匹配待补乙', '零匹配待补乙', '32P', 32, null, 160 * MiB, 'z2', '{}');
+
+      // RosterOnly (0 local works) entries
+      insertEntry.run(sub3, 'ord:1', 1, 'NO.001', 'NO.001 名单观察甲', '名单观察甲', '40P', 40, null, 200 * MiB, 'r1', '{}');
+      insertEntry.run(sub3, 'ord:2', 2, 'NO.002', 'NO.002 名单观察乙', '名单观察乙', '40P', 40, null, 200 * MiB, 'r2', '{}');
+
+      // 1. Assert reliableHighWaterMark & overview === detail parity across all 3 creators
+      const overview = service.getOverview('ecytt', 0);
+      const rec1 = service.getCreatorReconciliation(1, 'ecytt');
+      const rec2 = service.getCreatorReconciliation(2, 'ecytt');
+      const rec3 = service.getCreatorReconciliation(3, 'ecytt');
+
+      expect(overview.find((o) => o.creatorId === 1)!.counts).toEqual(rec1.counts);
+      expect(overview.find((o) => o.creatorId === 2)!.counts).toEqual(rec2.counts);
+      expect(overview.find((o) => o.creatorId === 3)!.counts).toEqual(rec3.counts);
+
+      // Alpha HWM MUST be 80 (NO.120 uncorroborated and NO.9999 outlier rejected!)
+      expect(rec1.counts.reliableHighWaterMark).toBe(80);
+      expect(rec1.counts.netMissing).toBe(5);
+      expect(rec1.counts.netMissingHistoricalCount).toBe(2); // NO.010, NO.060
+      expect(rec1.counts.netMissingNewCount).toBe(3); // NO.085, NO.090, null-order
+      expect(rec1.counts.ignored).toBe(1); // NO.005 manual ignore
+      expect(rec1.counts.hwmIgnoredCount).toBe(0);
+      // Tier 0 confirmable: NO.050 + NO.9999 = 2 (zero drift!)
+      expect(rec1.counts.likelyOwnedConfirmable).toBe(2);
+
+      // ZeroMatch & RosterOnly HWM MUST be null
+      expect(rec2.counts.reliableHighWaterMark).toBeNull();
+      expect(rec2.counts.netMissingHistoricalCount).toBe(0);
+      expect(rec2.counts.netMissingNewCount).toBe(2);
+      expect(rec3.counts.reliableHighWaterMark).toBeNull();
+      expect(rec3.counts.netMissingHistoricalCount).toBe(0);
+      expect(rec3.counts.netMissingNewCount).toBe(2);
+
+      // 2. Assert backlog-preview 3 sections + conflict filtering
+      const preview = service.getBacklogPreview('ecytt');
+      expect(preview.hwmCleanup.totalHistoricalEntries).toBe(2);
+      expect(preview.hwmCleanup.totalPreservedNewEntries).toBe(5); // 3 Alpha + 2 ZeroMatch (RosterOnly excluded)
+      expect(preview.hwmCleanup.creatorsCount).toBe(1);
+      expect(preview.hwmCleanup.hwmAlreadyIgnoredCount).toBe(0);
+      expect(preview.hwmCleanup.creators).toHaveLength(1);
+      expect(preview.hwmCleanup.creators[0]).toMatchObject({
+        creatorId: 1,
+        reliableHighWaterMark: 80,
+        historicalCount: 2,
+        preservedNewCount: 3
+      });
+      expect(preview.hwmCleanup.creators[0]!.sampleHistoricalTitles).toHaveLength(2);
+
+      expect(preview.tier0Confirm.creatorsCount).toBe(1);
+      expect(preview.tier0Confirm.totalConfirmableEntries).toBe(2);
+      expect(preview.tier0Confirm.totalCoMigrationCount).toBe(1);
+
+      // Only NO.080 enters highConfidenceManual (NO.120 uncorroborated excluded; NO.041/NO.042 duplicate localWorkId excluded!)
+      expect(preview.highConfidenceManual.creatorsCount).toBe(1);
+      expect(preview.highConfidenceManual.totalEntries).toBe(1);
+      expect(preview.highConfidenceManual.creators[0]!.entries[0]!.cleanTitle).toBe('星穹秘境');
+      expect(preview.highConfidenceManual.creators[0]!.entries[0]!.localWorkId).toBe(1403);
+
+      // 3. Client cutoff clamp below server HWM (cutoff=30 < 80 -> ignores ONLY NO.010)
+      const clampLow = service.ignoreHistoricalBacklog('ecytt', {
+        creatorIds: [1, 2],
+        maxOrderByCreatorId: { '1': 30 }
+      });
+      expect(clampLow).toEqual({ affectedCreators: 1, ignoredCount: 1, preservedNewCount: 6 });
+
+      // 4. Client cutoff above server HWM (cutoff=999 > 80 -> clamped to 80, ignores ONLY NO.060, preserves NO.085/NO.090/null)
+      const clampHigh = service.ignoreHistoricalBacklog('ecytt', {
+        maxOrderByCreatorId: { '1': 999 }
+      });
+      expect(clampHigh).toEqual({ affectedCreators: 1, ignoredCount: 1, preservedNewCount: 5 });
+
+      const afterCleanup = service.getCreatorReconciliation(1, 'ecytt');
+      expect(afterCleanup.counts.netMissing).toBe(3);
+      expect(afterCleanup.counts.netMissingHistoricalCount).toBe(0);
+      expect(afterCleanup.counts.netMissingNewCount).toBe(3);
+      expect(afterCleanup.counts.ignored).toBe(3); // NO.005 manual + NO.010 + NO.060 HWM
+      expect(afterCleanup.counts.hwmIgnoredCount).toBe(2);
+      expect(afterCleanup.counts.likelyOwnedConfirmable).toBe(2); // Tier 0 zero drift!
+      expect(service.getOverview('ecytt', 0).find((o) => o.creatorId === 1)!.counts).toEqual(afterCleanup.counts);
+
+      // 5. One-click restore ONLY restores HWM_BACKLOG: entries and preserves manual ignore NO.005!
+      const restored = service.restoreHistoricalBacklog('ecytt', {});
+      expect(restored).toEqual({ affectedCreators: 1, restoredCount: 2 });
+
+      const afterRestore = service.getCreatorReconciliation(1, 'ecytt');
+      expect(afterRestore.counts.netMissing).toBe(5);
+      expect(afterRestore.counts.netMissingHistoricalCount).toBe(2);
+      expect(afterRestore.counts.ignored).toBe(1);
+      expect(afterRestore.counts.hwmIgnoredCount).toBe(0);
+      expect(afterRestore.buckets.ignored[0]!.entryKey).toBe('ord:5');
+      expect(afterRestore.buckets.ignored[0]!.ignoredReason).toBe('用户手动跳过');
+
+      // 6. Single-creator ignoreBeforeOrder cutoff + reversible restore
+      const singleCutoff = service.ignoreEntries(1, { source: 'ecytt', ignoreBeforeOrder: 60 });
+      expect(singleCutoff.ignoredCount).toBe(2);
+      const afterSingle = service.getCreatorReconciliation(1, 'ecytt');
+      expect(afterSingle.counts.netMissing).toBe(3);
+      expect(afterSingle.counts.hwmIgnoredCount).toBe(2);
+      expect(
+        afterSingle.buckets.ignored
+          .filter((e) => e.entryKey === 'ord:10' || e.entryKey === 'ord:60')
+          .every((e) => e.ignoredReason === 'HWM_BACKLOG:按编号截止忽略历史旧缺口 (<= NO.60)')
+      ).toBe(true);
+
+      const restoredSingle = service.restoreHistoricalBacklog('ecytt', { creatorIds: [1] });
+      expect(restoredSingle).toEqual({ affectedCreators: 1, restoredCount: 2 });
+      expect(service.getCreatorReconciliation(1, 'ecytt').counts.ignored).toBe(1);
+
+      // 7. Reject mutually exclusive ignore modes or non-positive ignoreBeforeOrder
+      expect(() =>
+        service.ignoreEntries(1, { source: 'ecytt', ignoreBeforeOrder: 0 })
+      ).toThrow();
+      expect(() =>
+        service.ignoreEntries(1, { source: 'ecytt', ignoreBeforeOrder: 50, ignoreAllCurrentNetMissing: true })
+      ).toThrow();
+    } finally {
+      db.close();
+    }
+  });
 });

@@ -219,6 +219,85 @@ export interface ReconciledUpstreamEntry {
   collectionUrl: string | null;
 }
 
+export const HWM_BACKLOG_REASON_PREFIX = 'HWM_BACKLOG:';
+
+export interface BacklogPreviewHwmCreator {
+  creatorId: number;
+  creatorName: string;
+  localWorkCount: number;
+  reliableHighWaterMark: number | null;
+  historicalCount: number;
+  preservedNewCount: number;
+  hwmAlreadyIgnoredCount: number;
+  sampleHistoricalTitles: string[];
+}
+
+export interface BacklogPreviewTier0Creator {
+  creatorId: number;
+  creatorName: string;
+  confirmableCount: number;
+  coMigrationCount: number;
+  items: Array<{ entryId: number; localWorkId: number }>;
+}
+
+export interface BacklogPreviewHighConfidenceEntry {
+  entryId: number;
+  sourceOrderLabel: string | null;
+  cleanTitle: string;
+  mediaSummary: string | null;
+  declaredImages: number | null;
+  declaredVideos: number | null;
+  declaredBytes: number | null;
+  localWorkId: number;
+  workId: number;
+  workTitle: string;
+  localImageCount: number | null;
+  localVideoCount: number | null;
+  localTotalBytes: number | null;
+  legacyCostuanCoMigrationCount: number;
+  reason: string;
+}
+
+export interface BacklogPreviewHighConfidenceCreator {
+  creatorId: number;
+  creatorName: string;
+  entries: BacklogPreviewHighConfidenceEntry[];
+}
+
+export interface UpstreamBacklogPreviewResult {
+  source: string;
+  hwmCleanup: {
+    totalHistoricalEntries: number;
+    totalPreservedNewEntries: number;
+    creatorsCount: number;
+    hwmAlreadyIgnoredCount: number;
+    creators: BacklogPreviewHwmCreator[];
+  };
+  tier0Confirm: {
+    totalConfirmableEntries: number;
+    totalCoMigrationCount: number;
+    creatorsCount: number;
+    creators: BacklogPreviewTier0Creator[];
+  };
+  highConfidenceManual: {
+    totalEntries: number;
+    totalCoMigrationCount: number;
+    creatorsCount: number;
+    creators: BacklogPreviewHighConfidenceCreator[];
+  };
+}
+
+export interface IgnoreHistoricalBacklogResult {
+  affectedCreators: number;
+  ignoredCount: number;
+  preservedNewCount: number;
+}
+
+export interface RestoreHistoricalBacklogResult {
+  affectedCreators: number;
+  restoredCount: number;
+}
+
 export interface CreatorReconciliationResult {
   source: string;
   subscriptionId: number;
@@ -246,6 +325,10 @@ export interface CreatorReconciliationResult {
     netMissing: number;
     ignored: number;
     totalLegacyCostuanCoMigrations: number;
+    reliableHighWaterMark: number | null;
+    netMissingNewCount: number;
+    netMissingHistoricalCount: number;
+    hwmIgnoredCount: number;
   };
   buckets: {
     netMissing: ReconciledUpstreamEntry[];
@@ -349,12 +432,36 @@ export const ignoreUpstreamEntriesSchema = z
     source: z.string().trim().min(1).max(60).default('ecytt'),
     entryIds: z.array(z.number().int().positive()).min(1).max(2000).optional(),
     ignoreAllCurrentNetMissing: z.boolean().optional(),
+    ignoreBeforeOrder: z.number().int().positive().optional(),
     reason: z.string().trim().min(1).max(300).optional()
   })
   .strict()
-  .refine((v) => Boolean(v.ignoreAllCurrentNetMissing) || (Array.isArray(v.entryIds) && v.entryIds.length > 0), {
-    message: '必须提供 entryIds 或设置 ignoreAllCurrentNetMissing=true。'
-  });
+  .refine(
+    (v) => {
+      const modes = [
+        Array.isArray(v.entryIds) && v.entryIds.length > 0,
+        Boolean(v.ignoreAllCurrentNetMissing),
+        v.ignoreBeforeOrder !== undefined
+      ].filter(Boolean).length;
+      return modes === 1;
+    },
+    {
+      message: '必须且仅能选择一种忽略方式：entryIds、ignoreAllCurrentNetMissing=true 或 ignoreBeforeOrder。'
+    }
+  );
+
+export const ignoreHistoricalBacklogSchema = z
+  .object({
+    creatorIds: z.array(z.number().int().positive()).min(1).max(2000).optional(),
+    maxOrderByCreatorId: z.record(z.string().regex(/^\d+$/), z.number().int().nonnegative()).optional()
+  })
+  .strict();
+
+export const restoreHistoricalBacklogSchema = z
+  .object({
+    creatorIds: z.array(z.number().int().positive()).min(1).max(2000).optional()
+  })
+  .strict();
 
 export const unignoreUpstreamEntriesSchema = z
   .object({
@@ -1458,10 +1565,24 @@ export class UpstreamRadarService {
     const parsed = ignoreUpstreamEntriesSchema.parse(rawInput);
     const adapter = this.requireAdapter(parsed.source);
     const now = new Date().toISOString();
-    const reason = parsed.reason ?? (parsed.ignoreAllCurrentNetMissing ? '设为追更基线（忽略当前历史存量缺口）' : '用户手动跳过');
+    const isOrderCutoff = parsed.ignoreBeforeOrder !== undefined;
+    const reason = isOrderCutoff
+      ? parsed.reason
+        ? parsed.reason.startsWith(HWM_BACKLOG_REASON_PREFIX)
+          ? parsed.reason
+          : `${HWM_BACKLOG_REASON_PREFIX}${parsed.reason}`
+        : `${HWM_BACKLOG_REASON_PREFIX}按编号截止忽略历史旧缺口 (<= NO.${parsed.ignoreBeforeOrder})`
+      : (parsed.reason ??
+        (parsed.ignoreAllCurrentNetMissing ? '设为追更基线（忽略当前历史存量缺口）' : '用户手动跳过'));
 
     let targetEntryIds: number[] = [];
-    if (parsed.ignoreAllCurrentNetMissing) {
+    if (isOrderCutoff) {
+      const rec = this.getCreatorReconciliation(creatorId, adapter.source);
+      const cutoff = parsed.ignoreBeforeOrder!;
+      targetEntryIds = rec.buckets.netMissing
+        .filter((e) => e.sourceOrder !== null && e.sourceOrder <= cutoff)
+        .map((e) => e.entryId);
+    } else if (parsed.ignoreAllCurrentNetMissing) {
       const rec = this.getCreatorReconciliation(creatorId, adapter.source);
       targetEntryIds = rec.buckets.netMissing.map((e) => e.entryId);
     } else {
@@ -1481,14 +1602,25 @@ export class UpstreamRadarService {
         throw new UpstreamRadarError(`博主 #${creatorId} 尚未订阅上游源 ${adapter.source}。`, 'SUBSCRIPTION_NOT_FOUND', 404);
       }
       const patchJson = JSON.stringify({ ignoredAt: now, ignoredReason: reason });
-      const stmt = this.db.prepare(
-        `UPDATE upstream_catalog_entries
-         SET metadata_json = json_patch(
-           CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END,
-           ?
-         )
-         WHERE id=? AND subscription_id=? AND is_active=1`
-      );
+      const stmt =
+        isOrderCutoff || parsed.ignoreAllCurrentNetMissing
+          ? this.db.prepare(
+              `UPDATE upstream_catalog_entries
+               SET metadata_json = json_patch(
+                 CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END,
+                 ?
+               )
+               WHERE id=? AND subscription_id=? AND is_active=1
+                 AND (metadata_json IS NULL OR NOT json_valid(metadata_json) OR json_extract(metadata_json, '$.ignoredAt') IS NULL)`
+            )
+          : this.db.prepare(
+              `UPDATE upstream_catalog_entries
+               SET metadata_json = json_patch(
+                 CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END,
+                 ?
+               )
+               WHERE id=? AND subscription_id=? AND is_active=1`
+            );
       for (const entryId of targetEntryIds) {
         const res = stmt.run(patchJson, entryId, sub.id);
         ignoredCount += Number(res.changes ?? 0);
@@ -2360,12 +2492,16 @@ export class UpstreamRadarService {
       sub: SubscriptionRow;
       collectionUrl: string | null;
       localWorkCount: number;
+      outlierCap: number;
+      maxPass1HwmOrder: number | null;
       totalActiveEntries: number;
       confirmedSatisfiedCount: number;
       likelyOwnedOtherSourceOnlyCount: number;
       likelyOwnedAmbiguousCount: number;
       netMissingCount: number;
+      netMissingOrders: Array<number | null>;
       ignoredCount: number;
+      hwmIgnoredCount: number;
       pendingExactDecisions: PendingExactDecision[];
       detailDecisions?: PendingDetailDecision[];
     }
@@ -2428,17 +2564,22 @@ export class UpstreamRadarService {
       const localWorkCount = localWorkIdsByCreatorId.get(sub.creator_id)?.size ?? 0;
 
       const entries = entriesBySubId.get(sub.id) ?? [];
+      const outlierCap = Math.max(2000, entries.length * 5);
       if (entries.length === 0) {
         intermediates.push({
           sub,
           collectionUrl,
           localWorkCount,
+          outlierCap,
+          maxPass1HwmOrder: null,
           totalActiveEntries: 0,
           confirmedSatisfiedCount: 0,
           likelyOwnedOtherSourceOnlyCount: 0,
           likelyOwnedAmbiguousCount: 0,
           netMissingCount: 0,
+          netMissingOrders: [],
           ignoredCount: 0,
+          hwmIgnoredCount: 0,
           pendingExactDecisions: [],
           ...(options.includeBuckets ? { detailDecisions: [] } : {})
         });
@@ -2451,7 +2592,9 @@ export class UpstreamRadarService {
       if (works.length === 0 && !bindingByKey) {
         // Fast path for 0-work roster-only subscriptions: zero title parsing/profile building needed!
         let netMissingCount = 0;
+        const netMissingOrders: Array<number | null> = [];
         let ignoredCount = 0;
+        let hwmIgnoredCount = 0;
         const detailDecisions: PendingDetailDecision[] | undefined = options.includeBuckets ? [] : undefined;
         for (const entry of entries) {
           const fallbackMedia =
@@ -2461,6 +2604,9 @@ export class UpstreamRadarService {
           const ignoredMeta = parseIgnoredEntryMetadata(entry.metadata_json);
           if (ignoredMeta.ignoredAt) {
             ignoredCount += 1;
+            if (ignoredMeta.ignoredReason?.startsWith(HWM_BACKLOG_REASON_PREFIX)) {
+              hwmIgnoredCount += 1;
+            }
             detailDecisions?.push({
               kind: 'ignored',
               entry,
@@ -2470,6 +2616,7 @@ export class UpstreamRadarService {
             });
           } else {
             netMissingCount += 1;
+            netMissingOrders.push(entry.source_order);
             detailDecisions?.push({ kind: 'net_missing', entry, fallbackMedia });
           }
         }
@@ -2477,12 +2624,16 @@ export class UpstreamRadarService {
           sub,
           collectionUrl,
           localWorkCount,
+          outlierCap,
+          maxPass1HwmOrder: null,
           totalActiveEntries: entries.length,
           confirmedSatisfiedCount: 0,
           likelyOwnedOtherSourceOnlyCount: 0,
           likelyOwnedAmbiguousCount: 0,
           netMissingCount,
+          netMissingOrders,
           ignoredCount,
+          hwmIgnoredCount,
           pendingExactDecisions: [],
           detailDecisions
         });
@@ -2621,7 +2772,16 @@ export class UpstreamRadarService {
       let likelyOwnedOtherSourceOnlyCount = 0;
       let likelyOwnedAmbiguousCount = 0;
       let netMissingCount = 0;
+      const netMissingOrders: Array<number | null> = [];
       let ignoredCount = 0;
+      let hwmIgnoredCount = 0;
+      let maxPass1HwmOrder: number | null = null;
+      const recordPass1HwmOrder = (ord: number | null) => {
+        if (localWorkCount <= 0 || ord === null || ord > outlierCap) return;
+        if (maxPass1HwmOrder === null || ord > maxPass1HwmOrder) {
+          maxPass1HwmOrder = ord;
+        }
+      };
       const pendingExactDecisions: PendingExactDecision[] = [];
       const detailDecisionsByIdx: Array<PendingDetailDecision | null> | undefined = options.includeBuckets
         ? new Array<PendingDetailDecision | null>(entries.length).fill(null)
@@ -2650,6 +2810,15 @@ export class UpstreamRadarService {
         likelyOwnedAmbiguousCount += 1;
         for (const mw of matchedWorks) {
           occupiedForTier6.add(mw.workId);
+        }
+        if (matchedWorks.length === 1) {
+          const sole = matchedWorks[0]!;
+          const corroborated =
+            workIsMediaCorroborated(entryMedia, sole, 'standard') ||
+            isBytesWithinTolerance(entryMedia.bytes ?? null, sole.localMedia.bytes ?? null, 0.06);
+          if (corroborated) {
+            recordPass1HwmOrder(entry.source_order);
+          }
         }
         if (detailDecisionsByIdx) {
           const prioritized =
@@ -2688,6 +2857,7 @@ export class UpstreamRadarService {
         const existingSw = sameSourceWorkByKey.get(entry.entry_key);
         if (existingSw && fulfilledSourceWorkIds.has(existingSw.id)) {
           confirmedSatisfiedCount += 1;
+          recordPass1HwmOrder(entry.source_order);
           occupiedByConfirmedOrTier0.add(existingSw.work_id);
           occupiedForTier6.add(existingSw.work_id);
           if (detailDecisionsByIdx) {
@@ -3111,6 +3281,9 @@ export class UpstreamRadarService {
         const ignoredMeta = parseIgnoredEntryMetadata(u.entry.metadata_json);
         if (ignoredMeta.ignoredAt) {
           ignoredCount += 1;
+          if (ignoredMeta.ignoredReason?.startsWith(HWM_BACKLOG_REASON_PREFIX)) {
+            hwmIgnoredCount += 1;
+          }
           if (detailDecisionsByIdx) {
             detailDecisionsByIdx[u.idx] = {
               kind: 'ignored',
@@ -3124,6 +3297,7 @@ export class UpstreamRadarService {
         }
 
         netMissingCount += 1;
+        netMissingOrders.push(u.entry.source_order);
         if (detailDecisionsByIdx) {
           detailDecisionsByIdx[u.idx] = {
             kind: 'net_missing',
@@ -3141,12 +3315,16 @@ export class UpstreamRadarService {
         sub,
         collectionUrl,
         localWorkCount,
+        outlierCap,
+        maxPass1HwmOrder,
         totalActiveEntries: entries.length,
         confirmedSatisfiedCount,
         likelyOwnedOtherSourceOnlyCount,
         likelyOwnedAmbiguousCount,
         netMissingCount,
+        netMissingOrders,
         ignoredCount,
+        hwmIgnoredCount,
         pendingExactDecisions,
         detailDecisions
       });
@@ -3238,6 +3416,7 @@ export class UpstreamRadarService {
       let likelyOwnedConfirmable = 0;
       let likelyOwnedAmbiguous = state.likelyOwnedAmbiguousCount;
       let totalLegacyCostuanCoMigrations = 0;
+      let reliableHighWaterMark: number | null = state.localWorkCount > 0 ? state.maxPass1HwmOrder : null;
 
       for (const pending of state.pendingExactDecisions) {
         const w = pending.work;
@@ -3251,8 +3430,30 @@ export class UpstreamRadarService {
         if (confirmable) {
           likelyOwnedConfirmable += 1;
           totalLegacyCostuanCoMigrations += w.legacySiblingCount;
+          if (
+            state.localWorkCount > 0 &&
+            pending.entry.source_order !== null &&
+            pending.entry.source_order <= state.outlierCap &&
+            (reliableHighWaterMark === null || pending.entry.source_order > reliableHighWaterMark)
+          ) {
+            reliableHighWaterMark = pending.entry.source_order;
+          }
         } else {
           likelyOwnedAmbiguous += 1;
+        }
+      }
+
+      let netMissingHistoricalCount = 0;
+      let netMissingNewCount = 0;
+      if (reliableHighWaterMark === null) {
+        netMissingNewCount = state.netMissingCount;
+      } else {
+        for (const ord of state.netMissingOrders) {
+          if (ord !== null && ord <= reliableHighWaterMark) {
+            netMissingHistoricalCount += 1;
+          } else {
+            netMissingNewCount += 1;
+          }
         }
       }
 
@@ -3388,7 +3589,11 @@ export class UpstreamRadarService {
           likelyOwnedAmbiguous,
           netMissing: state.netMissingCount,
           ignored: state.ignoredCount,
-          totalLegacyCostuanCoMigrations
+          totalLegacyCostuanCoMigrations,
+          reliableHighWaterMark,
+          netMissingNewCount,
+          netMissingHistoricalCount,
+          hwmIgnoredCount: state.hwmIgnoredCount
         },
         ...(buckets ? { buckets } : {})
       });
@@ -3623,6 +3828,372 @@ export class UpstreamRadarService {
     }
 
     return value;
+  }
+
+  /**
+   * Single O(1) batch read-only preview for global backlog resolution across owned creators:
+   * 1) Reliable High-Water Mark historical net-missing cleanup (preserving all true new updates)
+   * 2) Global Tier 0 exact confirmable entries (conflict-free per creator, 100% ready for batch confirm)
+   * 3) High-confidence double-corroborated (media count + bytes) single-candidate manual review entries
+   */
+  getBacklogPreview(source: string): UpstreamBacklogPreviewResult {
+    const adapter = this.requireAdapter(source);
+    if (!tableExists(this.db, 'upstream_subscriptions')) {
+      return {
+        source: adapter.source,
+        hwmCleanup: {
+          totalHistoricalEntries: 0,
+          totalPreservedNewEntries: 0,
+          creatorsCount: 0,
+          hwmAlreadyIgnoredCount: 0,
+          creators: []
+        },
+        tier0Confirm: {
+          totalConfirmableEntries: 0,
+          totalCoMigrationCount: 0,
+          creatorsCount: 0,
+          creators: []
+        },
+        highConfidenceManual: {
+          totalEntries: 0,
+          totalCoMigrationCount: 0,
+          creatorsCount: 0,
+          creators: []
+        }
+      };
+    }
+
+    const config = this.getSourceConfig(adapter.source);
+    const configBySource = new Map<string, UpstreamSourceSummaryView>([[adapter.source, config]]);
+    const subs = this.db
+      .prepare(
+        `SELECT s.*, c.canonical_name AS creator_name, c.preference
+         FROM upstream_subscriptions s
+         JOIN archive_catalog_creators c ON c.id = s.creator_id
+         WHERE s.source=? AND s.is_active=1 AND c.is_active=1
+         ORDER BY s.id`
+      )
+      .all(adapter.source) as unknown as SubscriptionRow[];
+
+    const batchResults = this.reconcileSubscriptionsBatch(subs, configBySource, { includeBuckets: true });
+
+    let totalHistoricalEntries = 0;
+    let totalPreservedNewEntries = 0;
+    let hwmCreatorsCount = 0;
+    let hwmAlreadyIgnoredCount = 0;
+    const hwmCreators: BacklogPreviewHwmCreator[] = [];
+
+    let totalConfirmableEntries = 0;
+    let tier0TotalCoMigrationCount = 0;
+    const tier0Creators: BacklogPreviewTier0Creator[] = [];
+
+    let highConfTotalEntries = 0;
+    let highConfTotalCoMigrationCount = 0;
+    const highConfCreators: BacklogPreviewHighConfidenceCreator[] = [];
+
+    for (const sub of subs) {
+      const reconciled = batchResults.get(sub.id);
+      if (!reconciled || reconciled.localWorkCount <= 0 || !reconciled.buckets) {
+        continue;
+      }
+
+      const { counts, buckets } = reconciled;
+
+      // 1. Reliable HWM historical backlog cleanup preview
+      const hwm = counts.reliableHighWaterMark;
+      const historicalCount = counts.netMissingHistoricalCount;
+      const preservedNewCount = counts.netMissingNewCount;
+      const creatorHwmIgnored = counts.hwmIgnoredCount;
+      totalHistoricalEntries += historicalCount;
+      totalPreservedNewEntries += preservedNewCount;
+      hwmAlreadyIgnoredCount += creatorHwmIgnored;
+
+      if (historicalCount > 0 || creatorHwmIgnored > 0) {
+        if (historicalCount > 0) {
+          hwmCreatorsCount += 1;
+        }
+        const sampleHistoricalTitles =
+          hwm !== null
+            ? buckets.netMissing
+                .filter((e) => e.sourceOrder !== null && e.sourceOrder <= hwm)
+                .slice(0, 3)
+                .map((e) => (e.sourceOrderLabel ? `${e.sourceOrderLabel} ${e.cleanTitle}` : e.cleanTitle))
+            : [];
+        hwmCreators.push({
+          creatorId: sub.creator_id,
+          creatorName: sub.creator_name,
+          localWorkCount: reconciled.localWorkCount,
+          reliableHighWaterMark: hwm,
+          historicalCount,
+          preservedNewCount,
+          hwmAlreadyIgnoredCount: creatorHwmIgnored,
+          sampleHistoricalTitles
+        });
+      }
+
+      // 2. Tier 0 exact confirmable preview (filter out any same-creator duplicate localWorkId conflict)
+      const rawTier0 = buckets.likelyOwnedUnaccepted.filter(
+        (e) => e.canOneClickConfirm && e.recommendedLocalWorkId !== null
+      );
+      const tier0LocalIdCounts = new Map<number, number>();
+      for (const e of rawTier0) {
+        const lid = e.recommendedLocalWorkId!;
+        tier0LocalIdCounts.set(lid, (tier0LocalIdCounts.get(lid) ?? 0) + 1);
+      }
+      const keptTier0 = rawTier0.filter((e) => tier0LocalIdCounts.get(e.recommendedLocalWorkId!) === 1);
+      if (keptTier0.length > 0) {
+        const coMigrationCount = keptTier0.reduce((acc, e) => acc + e.legacyCostuanCoMigrationCount, 0);
+        totalConfirmableEntries += keptTier0.length;
+        tier0TotalCoMigrationCount += coMigrationCount;
+        tier0Creators.push({
+          creatorId: sub.creator_id,
+          creatorName: sub.creator_name,
+          confirmableCount: keptTier0.length,
+          coMigrationCount,
+          items: keptTier0.map((e) => ({ entryId: e.entryId, localWorkId: e.recommendedLocalWorkId! }))
+        });
+      }
+
+      // 3. High-confidence double-corroborated (media count + bytes) unique local candidate preview
+      const rawManual = buckets.likelyOwnedUnaccepted.filter((e) => {
+        if (e.canOneClickConfirm || e.subKind !== 'ambiguous_local_candidate') return false;
+        if (e.candidates.length !== 1) return false;
+        const cand = e.candidates[0]!;
+        return (
+          cand.canAssignDirectly &&
+          cand.localWorkId !== null &&
+          cand.mediaCountCorroborated &&
+          cand.mediaBytesCorroborated
+        );
+      });
+      const manualLocalIdCounts = new Map<number, number>();
+      for (const e of rawManual) {
+        const lid = e.candidates[0]!.localWorkId!;
+        manualLocalIdCounts.set(lid, (manualLocalIdCounts.get(lid) ?? 0) + 1);
+      }
+      const keptManual: BacklogPreviewHighConfidenceEntry[] = [];
+      for (const e of rawManual) {
+        const cand = e.candidates[0]!;
+        const lid = cand.localWorkId!;
+        if (manualLocalIdCounts.get(lid) !== 1 || tier0LocalIdCounts.has(lid)) continue;
+        keptManual.push({
+          entryId: e.entryId,
+          sourceOrderLabel: e.sourceOrderLabel,
+          cleanTitle: e.cleanTitle,
+          mediaSummary: e.mediaSummary,
+          declaredImages: e.declaredImages,
+          declaredVideos: e.declaredVideos,
+          declaredBytes: e.declaredBytes,
+          localWorkId: lid,
+          workId: cand.workId,
+          workTitle: cand.workTitle,
+          localImageCount: cand.localImageCount,
+          localVideoCount: cand.localVideoCount,
+          localTotalBytes: cand.localTotalBytes,
+          legacyCostuanCoMigrationCount: cand.legacyCostuanCoMigrationCount,
+          reason: e.reason
+        });
+      }
+      if (keptManual.length > 0) {
+        highConfTotalEntries += keptManual.length;
+        highConfTotalCoMigrationCount += keptManual.reduce((acc, e) => acc + e.legacyCostuanCoMigrationCount, 0);
+        highConfCreators.push({
+          creatorId: sub.creator_id,
+          creatorName: sub.creator_name,
+          entries: keptManual
+        });
+      }
+    }
+
+    hwmCreators.sort(
+      (a, b) =>
+        b.historicalCount - a.historicalCount ||
+        b.hwmAlreadyIgnoredCount - a.hwmAlreadyIgnoredCount ||
+        a.creatorName.localeCompare(b.creatorName, 'zh-Hans-CN')
+    );
+    tier0Creators.sort(
+      (a, b) => b.confirmableCount - a.confirmableCount || a.creatorName.localeCompare(b.creatorName, 'zh-Hans-CN')
+    );
+    highConfCreators.sort(
+      (a, b) => b.entries.length - a.entries.length || a.creatorName.localeCompare(b.creatorName, 'zh-Hans-CN')
+    );
+
+    return {
+      source: adapter.source,
+      hwmCleanup: {
+        totalHistoricalEntries,
+        totalPreservedNewEntries,
+        creatorsCount: hwmCreatorsCount,
+        hwmAlreadyIgnoredCount,
+        creators: hwmCreators
+      },
+      tier0Confirm: {
+        totalConfirmableEntries,
+        totalCoMigrationCount: tier0TotalCoMigrationCount,
+        creatorsCount: tier0Creators.length,
+        creators: tier0Creators
+      },
+      highConfidenceManual: {
+        totalEntries: highConfTotalEntries,
+        totalCoMigrationCount: highConfTotalCoMigrationCount,
+        creatorsCount: highConfCreators.length,
+        creators: highConfCreators
+      }
+    };
+  }
+
+  /**
+   * Atomically marks historical net-missing entries (<= reliableHighWaterMark, clamped by optional client cutoff)
+   * with HWM_BACKLOG: prefix in metadata_json so they are 100% one-click reversible without ever touching
+   * confirmed, likely-owned, manually ignored, or true new updates.
+   */
+  ignoreHistoricalBacklog(source: string, rawInput: unknown = {}): IgnoreHistoricalBacklogResult {
+    const adapter = this.requireAdapter(source);
+    const parsed = ignoreHistoricalBacklogSchema.parse(rawInput ?? {});
+    const targetCreatorSet = parsed.creatorIds ? new Set(parsed.creatorIds) : null;
+
+    const config = this.getSourceConfig(adapter.source);
+    const configBySource = new Map<string, UpstreamSourceSummaryView>([[adapter.source, config]]);
+    const allSubs = this.db
+      .prepare(
+        `SELECT s.*, c.canonical_name AS creator_name, c.preference
+         FROM upstream_subscriptions s
+         JOIN archive_catalog_creators c ON c.id = s.creator_id
+         WHERE s.source=? AND s.is_active=1 AND c.is_active=1
+         ORDER BY s.id`
+      )
+      .all(adapter.source) as unknown as SubscriptionRow[];
+    const targetSubs = targetCreatorSet
+      ? allSubs.filter((s) => targetCreatorSet.has(s.creator_id))
+      : allSubs;
+
+    if (targetSubs.length === 0) {
+      return { affectedCreators: 0, ignoredCount: 0, preservedNewCount: 0 };
+    }
+
+    // Reconcile OUTSIDE write transaction (zero lock hold during read/reconciliation)
+    const batchResults = this.reconcileSubscriptionsBatch(targetSubs, configBySource, { includeBuckets: true });
+    let preservedNewCount = 0;
+    const plans: Array<{ subscriptionId: number; effectiveCutoff: number; entryIds: number[] }> = [];
+
+    for (const sub of targetSubs) {
+      const reconciled = batchResults.get(sub.id);
+      if (!reconciled || reconciled.localWorkCount <= 0 || !reconciled.buckets) {
+        continue;
+      }
+      const serverHwm = reconciled.counts.reliableHighWaterMark;
+      const netMissing = reconciled.buckets.netMissing;
+      if (serverHwm === null) {
+        preservedNewCount += netMissing.length;
+        continue;
+      }
+      const clientCutoff = parsed.maxOrderByCreatorId?.[String(sub.creator_id)];
+      const effectiveCutoff = clientCutoff !== undefined ? Math.min(serverHwm, clientCutoff) : serverHwm;
+      const toIgnore = netMissing.filter((e) => e.sourceOrder !== null && e.sourceOrder <= effectiveCutoff);
+      preservedNewCount += netMissing.length - toIgnore.length;
+      if (toIgnore.length > 0) {
+        plans.push({
+          subscriptionId: sub.id,
+          effectiveCutoff,
+          entryIds: toIgnore.map((e) => e.entryId)
+        });
+      }
+    }
+
+    if (plans.length === 0) {
+      return { affectedCreators: 0, ignoredCount: 0, preservedNewCount };
+    }
+
+    const now = new Date().toISOString();
+    let affectedCreators = 0;
+    let ignoredCount = 0;
+
+    runInWriteTransaction(this.db, 'upstream_ignore_historical_backlog', () => {
+      const stmt = this.db.prepare(
+        `UPDATE upstream_catalog_entries
+         SET metadata_json = json_patch(
+           CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END,
+           ?
+         )
+         WHERE id=? AND subscription_id=? AND is_active=1
+           AND (metadata_json IS NULL OR NOT json_valid(metadata_json) OR json_extract(metadata_json, '$.ignoredAt') IS NULL)`
+      );
+      for (const plan of plans) {
+        const patchJson = JSON.stringify({
+          ignoredAt: now,
+          ignoredReason: `${HWM_BACKLOG_REASON_PREFIX}高水位线历史旧账一键清噪 (<= NO.${plan.effectiveCutoff})`
+        });
+        let creatorChanges = 0;
+        for (const entryId of plan.entryIds) {
+          const res = stmt.run(patchJson, entryId, plan.subscriptionId);
+          creatorChanges += Number(res.changes ?? 0);
+        }
+        if (creatorChanges > 0) {
+          affectedCreators += 1;
+          ignoredCount += creatorChanges;
+        }
+      }
+    });
+
+    if (ignoredCount > 0) {
+      invalidateUpstreamRadarCache();
+    }
+    return { affectedCreators, ignoredCount, preservedNewCount };
+  }
+
+  /**
+   * Atomically restores ONLY entries previously ignored via HWM_BACKLOG: prefix;
+   * strictly preserves all manually ignored entries untouched.
+   */
+  restoreHistoricalBacklog(source: string, rawInput: unknown = {}): RestoreHistoricalBacklogResult {
+    const adapter = this.requireAdapter(source);
+    const parsed = restoreHistoricalBacklogSchema.parse(rawInput ?? {});
+    const targetCreatorSet = parsed.creatorIds ? new Set(parsed.creatorIds) : null;
+
+    let affectedCreators = 0;
+    let restoredCount = 0;
+
+    runInWriteTransaction(this.db, 'upstream_restore_historical_backlog', () => {
+      const subs = this.db
+        .prepare(
+          `SELECT s.id, s.creator_id
+           FROM upstream_subscriptions s
+           JOIN archive_catalog_creators c ON c.id = s.creator_id
+           WHERE s.source=? AND s.is_active=1 AND c.is_active=1
+           ORDER BY s.id`
+        )
+        .all(adapter.source) as Array<{ id: number; creator_id: number }>;
+      const targetSubs = targetCreatorSet ? subs.filter((s) => targetCreatorSet.has(s.creator_id)) : subs;
+      if (targetSubs.length === 0) return;
+
+      const stmt = this.db.prepare(
+        `UPDATE upstream_catalog_entries
+         SET metadata_json = json_remove(
+           CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END,
+           '$.ignoredAt',
+           '$.ignoredReason'
+         )
+         WHERE subscription_id=?
+           AND is_active=1
+           AND json_valid(metadata_json)
+           AND json_extract(metadata_json, '$.ignoredAt') IS NOT NULL
+           AND substr(COALESCE(json_extract(metadata_json, '$.ignoredReason'), ''), 1, ?) = ?`
+      );
+
+      for (const sub of targetSubs) {
+        const res = stmt.run(sub.id, HWM_BACKLOG_REASON_PREFIX.length, HWM_BACKLOG_REASON_PREFIX);
+        const changes = Number(res.changes ?? 0);
+        if (changes > 0) {
+          affectedCreators += 1;
+          restoredCount += changes;
+        }
+      }
+    });
+
+    if (restoredCount > 0) {
+      invalidateUpstreamRadarCache();
+    }
+    return { affectedCreators, restoredCount };
   }
 
   /**

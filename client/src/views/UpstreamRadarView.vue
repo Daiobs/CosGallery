@@ -46,6 +46,15 @@
           </button>
           <button
             type="button"
+            class="btn-ghost text-xs"
+            :disabled="busy || ownedOverviewItems.length === 0"
+            data-test="open-global-backlog-btn"
+            @click="openGlobalBacklogDrawer"
+          >
+            全库旧账一键收口
+          </button>
+          <button
+            type="button"
             class="btn-primary text-xs"
             :disabled="busy || !hasConfiguredDomain || overview.length === 0"
             data-test="sync-now-btn"
@@ -469,6 +478,408 @@
       </div>
     </div>
 
+    <!-- Global Backlog Resolution & Reliable High-Water Mark Cleanup Drawer -->
+    <div v-if="showGlobalBacklog" class="card p-4 sm:p-5" data-test="global-backlog-panel">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h3 class="m-0 text-base font-semibold">全库旧账一键收口与高水位线清噪</h3>
+          <p class="mt-1 mb-0 text-xs text-muted">
+            仅作用于本地已收录（&gt;0套）追更博主：支持高水位线历史清噪（100% 可一键撤销，绝不误伤手工忽略与真新更）、全库 Tier 0 精确签认与 P/V+体积双印证人工核对。
+          </p>
+        </div>
+        <div class="flex items-center gap-2">
+          <button
+            type="button"
+            class="btn-ghost text-xs"
+            :disabled="backlogLoading || backlogWorking"
+            data-test="refresh-backlog-preview-btn"
+            @click="loadGlobalBacklogPreview"
+          >
+            {{ backlogLoading ? '重新测算中...' : '刷新全库预览' }}
+          </button>
+          <button
+            type="button"
+            class="btn-ghost text-xs"
+            :disabled="backlogWorking"
+            data-test="close-global-backlog-btn"
+            @click="showGlobalBacklog = false"
+          >
+            关闭
+          </button>
+        </div>
+      </div>
+
+      <div
+        v-if="backlogProgressText"
+        class="mt-3 rounded-lg border border-accent/30 bg-accent/10 px-3 py-2 text-xs font-medium text-accent"
+        role="status"
+        data-test="backlog-progress-banner"
+      >
+        {{ backlogProgressText }}
+      </div>
+
+      <div v-if="backlogLoading && !backlogPreview" class="py-8 text-center text-xs text-muted">
+        正在汇总全库已收博主的高水位线旧账、Tier 0 精确命中与双印证人工核对候选...
+      </div>
+
+      <div v-else-if="backlogPreview" class="mt-4 space-y-4">
+        <!-- 3-Tab Header -->
+        <div class="flex flex-wrap items-center gap-2 border-b border-border pb-3" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="globalBacklogTab === 'hwm'"
+            class="rounded-lg px-3 py-1.5 text-xs font-semibold"
+            :class="globalBacklogTab === 'hwm' ? 'bg-accent/15 text-accent' : 'text-muted hover:bg-surface-hover'"
+            data-test="backlog-tab-hwm"
+            @click="globalBacklogTab = 'hwm'"
+          >
+            高水位线历史清噪（{{ backlogPreview.hwmCleanup.totalHistoricalEntries }}）
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="globalBacklogTab === 'tier0'"
+            class="rounded-lg px-3 py-1.5 text-xs font-semibold"
+            :class="globalBacklogTab === 'tier0' ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300' : 'text-muted hover:bg-surface-hover'"
+            data-test="backlog-tab-tier0"
+            @click="globalBacklogTab = 'tier0'"
+          >
+            全库精确签认 (Tier 0)（{{ backlogPreview.tier0Confirm.totalConfirmableEntries }}）
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="globalBacklogTab === 'manual'"
+            class="rounded-lg px-3 py-1.5 text-xs font-semibold"
+            :class="globalBacklogTab === 'manual' ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'text-muted hover:bg-surface-hover'"
+            data-test="backlog-tab-manual"
+            @click="globalBacklogTab = 'manual'"
+          >
+            全库双印证人工核对（{{ backlogPreview.highConfidenceManual.totalEntries }}）
+          </button>
+        </div>
+
+        <!-- Tab 1: HWM Historical Cleanup -->
+        <div v-if="globalBacklogTab === 'hwm'" class="space-y-3" data-test="backlog-panel-hwm">
+          <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-bg/60 px-3 py-2.5 text-xs">
+            <div class="space-y-1">
+              <div>
+                将忽略历史旧账 <strong>{{ selectedHwmHistoricalCount }}</strong> / {{ backlogPreview.hwmCleanup.totalHistoricalEntries }} 条（涉及 {{ selectedHwmCreatorIds.length }} / {{ backlogPreview.hwmCleanup.creatorsCount }} 位博主），
+                安全保留 <strong class="text-emerald-700 dark:text-emerald-300">{{ backlogPreview.hwmCleanup.totalPreservedNewEntries }}</strong> 条真新更。
+              </div>
+              <div v-if="backlogPreview.hwmCleanup.hwmAlreadyIgnoredCount > 0" class="text-muted">
+                当前已有 {{ backlogPreview.hwmCleanup.hwmAlreadyIgnoredCount }} 条历史旧账处于高水位线清噪状态，可随时一键撤销（不影响您的手工忽略条目）。
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                v-if="backlogPreview.hwmCleanup.hwmAlreadyIgnoredCount > 0"
+                type="button"
+                class="btn-ghost text-xs"
+                :disabled="backlogWorking"
+                data-test="backlog-hwm-restore-btn"
+                @click="executeGlobalHwmRestore"
+              >
+                撤销全部高水位线清噪（{{ backlogPreview.hwmCleanup.hwmAlreadyIgnoredCount }}）
+              </button>
+              <button
+                type="button"
+                class="btn-primary text-xs"
+                :disabled="backlogWorking || selectedHwmCreatorIds.length === 0"
+                data-test="backlog-hwm-execute-btn"
+                @click="executeGlobalHwmCleanup"
+              >
+                一键清噪所选历史旧账（{{ selectedHwmHistoricalCount }}）
+              </button>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <input
+              v-model="backlogHwmSearch"
+              type="search"
+              placeholder="搜索博主名或历史样例标题..."
+              class="w-60 rounded-lg border border-border bg-bg px-2.5 py-1 text-xs"
+              data-test="backlog-hwm-search"
+            />
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                class="btn-ghost px-2 py-1 text-xs"
+                :disabled="backlogWorking"
+                @click="setAllHwmSelection(true)"
+              >
+                全选待清博主
+              </button>
+              <button
+                type="button"
+                class="btn-ghost px-2 py-1 text-xs"
+                :disabled="backlogWorking"
+                @click="setAllHwmSelection(false)"
+              >
+                全部取消
+              </button>
+            </div>
+          </div>
+
+          <div class="max-h-96 overflow-auto rounded-lg border border-border">
+            <table class="w-full border-collapse text-left text-xs">
+              <thead class="sticky top-0 bg-surface text-muted">
+                <tr class="border-b border-border">
+                  <th class="px-3 py-2">选</th>
+                  <th class="px-3 py-2">博主</th>
+                  <th class="px-3 py-2">可靠高水位线</th>
+                  <th class="px-3 py-2">待清历史旧账</th>
+                  <th class="px-3 py-2">保留真新更</th>
+                  <th class="px-3 py-2">历史样例（最多3条）</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-if="filteredBacklogHwmCreators.length === 0">
+                  <td colspan="6" class="px-3 py-6 text-center text-muted">
+                    当前没有可高水位线清噪的历史旧账博主。
+                  </td>
+                </tr>
+                <tr
+                  v-for="creator in filteredBacklogHwmCreators"
+                  :key="creator.creatorId"
+                  class="border-b border-border/60 last:border-b-0"
+                  :data-test="`backlog-hwm-row-${creator.creatorId}`"
+                >
+                  <td class="px-3 py-2">
+                    <input
+                      type="checkbox"
+                      :checked="Boolean(globalHwmChecked[creator.creatorId])"
+                      :disabled="backlogWorking || creator.historicalCount === 0"
+                      :data-test="`backlog-hwm-check-${creator.creatorId}`"
+                      @change="globalHwmChecked[creator.creatorId] = ($event.target as HTMLInputElement).checked"
+                    />
+                  </td>
+                  <td class="px-3 py-2 whitespace-nowrap">
+                    <div class="font-medium">{{ creator.creatorName }}</div>
+                    <div class="text-[0.68rem] text-muted">本地 {{ creator.localWorkCount }} 套</div>
+                  </td>
+                  <td class="px-3 py-2 font-mono whitespace-nowrap">
+                    {{ creator.reliableHighWaterMark !== null ? `NO.${creator.reliableHighWaterMark}` : '—' }}
+                  </td>
+                  <td class="px-3 py-2 whitespace-nowrap">
+                    <span class="font-semibold text-amber-700 dark:text-amber-300">{{ creator.historicalCount }}</span>
+                    <span v-if="(creator.hwmAlreadyIgnoredCount ?? 0) > 0" class="ml-1 text-[0.68rem] text-muted">
+                      （已清 {{ creator.hwmAlreadyIgnoredCount }}）
+                    </span>
+                  </td>
+                  <td class="px-3 py-2 font-semibold text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
+                    {{ creator.preservedNewCount }}
+                  </td>
+                  <td class="px-3 py-2 text-[0.7rem] text-muted">
+                    <div v-if="creator.sampleHistoricalTitles.length === 0">—</div>
+                    <div v-for="(sample, sIdx) in creator.sampleHistoricalTitles" :key="sIdx" class="truncate max-w-md">
+                      {{ sample }}
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Tab 2: Global Tier 0 Exact Confirmation -->
+        <div v-else-if="globalBacklogTab === 'tier0'" class="space-y-3" data-test="backlog-panel-tier0">
+          <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs">
+            <div class="space-y-1">
+              <div class="font-semibold text-amber-800 dark:text-amber-200">
+                涉及 {{ selectedTier0Creators.length }} / {{ backlogPreview.tier0Confirm.creatorsCount }} 位博主，
+                共精确命中 {{ selectedTier0TotalEntries }} / {{ backlogPreview.tier0Confirm.totalConfirmableEntries }} 条本地唯一在线作品
+              </div>
+              <div class="text-amber-700 dark:text-amber-300">
+                透明保护：按博主顺序原子提交（每博主自动按 500 条分批、独立 requestKey），同步协同迁移 {{ selectedTier0CoMigrationCount }} 条既有来源（如 Costuan）旧覆盖，确保零回退。
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                class="btn-ghost px-2 py-1 text-xs"
+                :disabled="backlogWorking"
+                @click="setAllTier0Selection(true)"
+              >
+                全选
+              </button>
+              <button
+                type="button"
+                class="btn-ghost px-2 py-1 text-xs"
+                :disabled="backlogWorking"
+                @click="setAllTier0Selection(false)"
+              >
+                全不选
+              </button>
+              <button
+                type="button"
+                class="btn-primary text-xs"
+                :disabled="backlogWorking || selectedTier0Creators.length === 0"
+                data-test="backlog-tier0-execute-btn"
+                @click="executeGlobalTier0Confirm"
+              >
+                分批精确签认所选（{{ selectedTier0TotalEntries }}）
+              </button>
+            </div>
+          </div>
+
+          <div class="max-h-96 overflow-auto rounded-lg border border-border">
+            <table class="w-full border-collapse text-left text-xs">
+              <thead class="sticky top-0 bg-surface text-muted">
+                <tr class="border-b border-border">
+                  <th class="px-3 py-2">选</th>
+                  <th class="px-3 py-2">博主</th>
+                  <th class="px-3 py-2">精确命中可签认</th>
+                  <th class="px-3 py-2">协同迁移既有来源旧覆盖</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-if="backlogPreview.tier0Confirm.creators.length === 0">
+                  <td colspan="4" class="px-3 py-6 text-center text-muted">当前没有待签认的全库 Tier 0 精确命中条目。</td>
+                </tr>
+                <tr
+                  v-for="creator in backlogPreview.tier0Confirm.creators"
+                  :key="creator.creatorId"
+                  class="border-b border-border/60 last:border-b-0"
+                  :data-test="`backlog-tier0-row-${creator.creatorId}`"
+                >
+                  <td class="px-3 py-2">
+                    <input
+                      type="checkbox"
+                      :checked="Boolean(globalTier0Checked[creator.creatorId])"
+                      :disabled="backlogWorking"
+                      :data-test="`backlog-tier0-check-${creator.creatorId}`"
+                      @change="globalTier0Checked[creator.creatorId] = ($event.target as HTMLInputElement).checked"
+                    />
+                  </td>
+                  <td class="px-3 py-2 font-medium">{{ creator.creatorName }}</td>
+                  <td class="px-3 py-2 font-semibold text-emerald-700 dark:text-emerald-300">{{ creator.confirmableCount }} 条</td>
+                  <td class="px-3 py-2 text-muted">
+                    {{ creator.coMigrationCount > 0 ? `${creator.coMigrationCount} 条` : '0' }}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Tab 3: Global Double-Corroborated High-Confidence Manual Review -->
+        <div v-else class="space-y-3" data-test="backlog-panel-manual">
+          <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-bg/60 px-3 py-2.5 text-xs">
+            <div class="space-y-1">
+              <div class="font-semibold">
+                涉及 {{ backlogPreview.highConfidenceManual.creatorsCount }} 位博主，共 {{ backlogPreview.highConfidenceManual.totalEntries }} 条 P/V+体积双吻合无冲突唯一候选（严格默认全不勾选，已手动勾选 {{ selectedGlobalManualCount }} 条）
+              </div>
+              <div v-if="selectedGlobalManualCoMigrationCount > 0" class="text-amber-700 dark:text-amber-300">
+                透明保护：本次已选归属将同步协同迁移 {{ selectedGlobalManualCoMigrationCount }} 条既有来源旧覆盖（零回退）。
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                class="btn-ghost px-2 py-1 text-xs"
+                :disabled="backlogWorking || filteredGlobalManualEntryIds.length === 0"
+                data-test="backlog-manual-select-filtered-btn"
+                @click="selectFilteredGlobalManual"
+              >
+                勾选当前筛选全部（{{ filteredGlobalManualEntryIds.length }}）
+              </button>
+              <button
+                type="button"
+                class="btn-ghost px-2 py-1 text-xs"
+                :disabled="backlogWorking || selectedGlobalManualCount === 0"
+                data-test="backlog-manual-clear-btn"
+                @click="clearGlobalManualSelection"
+              >
+                取消勾选
+              </button>
+              <button
+                type="button"
+                class="btn-primary text-xs"
+                :disabled="backlogWorking || selectedGlobalManualCount === 0"
+                data-test="backlog-manual-execute-btn"
+                @click="executeGlobalManualConfirm"
+              >
+                分批确认已选（{{ selectedGlobalManualCount }}）
+              </button>
+            </div>
+          </div>
+
+          <div class="flex items-center gap-2">
+            <input
+              v-model="backlogManualSearch"
+              type="search"
+              placeholder="搜索博主名 / 上游标题 / 本地作品标题..."
+              class="w-72 rounded-lg border border-border bg-bg px-2.5 py-1 text-xs"
+              data-test="backlog-manual-search"
+            />
+          </div>
+
+          <div class="max-h-96 space-y-3 overflow-auto rounded-lg border border-border p-3">
+            <div v-if="filteredGlobalManualCreators.length === 0" class="py-6 text-center text-xs text-muted">
+              当前筛选条件下没有 P/V+体积双吻合的唯一人工核对候选。
+            </div>
+            <div
+              v-for="group in filteredGlobalManualCreators"
+              :key="group.creatorId"
+              class="space-y-1.5 rounded-lg border border-border/80 bg-bg/40 p-2.5"
+              :data-test="`backlog-manual-group-${group.creatorId}`"
+            >
+              <div class="flex items-center justify-between text-xs font-semibold">
+                <span>{{ group.creatorName }}</span>
+                <span class="text-muted">{{ group.entries.length }} 条</span>
+              </div>
+              <div
+                v-for="entry in group.entries"
+                :key="entry.entryId"
+                class="flex flex-wrap items-start justify-between gap-2 rounded border border-border/60 bg-bg/60 px-2.5 py-2 text-xs"
+                :data-test="`backlog-manual-row-${entry.entryId}`"
+              >
+                <div class="flex min-w-0 flex-1 items-start gap-2">
+                  <input
+                    type="checkbox"
+                    class="mt-0.5"
+                    :checked="Boolean(globalManualChecked[entry.entryId])"
+                    :disabled="backlogWorking"
+                    :data-test="`backlog-manual-check-${entry.entryId}`"
+                    @change="globalManualChecked[entry.entryId] = ($event.target as HTMLInputElement).checked"
+                  />
+                  <div class="min-w-0 flex-1 space-y-1">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span v-if="entry.sourceOrderLabel" class="rounded bg-surface-hover px-1.5 py-0.5 font-mono font-semibold">
+                        {{ entry.sourceOrderLabel }}
+                      </span>
+                      <span class="font-medium">{{ entry.cleanTitle }}</span>
+                      <span v-if="formatUpstreamMediaBadge(entry)" class="text-muted">
+                        [{{ formatUpstreamMediaBadge(entry) }}]
+                      </span>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-1.5 text-[0.7rem] text-muted">
+                      <span>→ Work #{{ entry.workId }}：{{ entry.workTitle }}</span>
+                      <span class="rounded bg-surface-hover px-1.5 py-0.5 font-mono text-foreground/80">
+                        本地 {{ formatLocalMediaBadge(entry) }}
+                      </span>
+                      <span class="rounded bg-emerald-500/15 px-1.5 py-0.5 font-semibold text-emerald-700 dark:text-emerald-300">
+                        媒体数+体积双吻合
+                      </span>
+                      <span
+                        v-if="entry.legacyCostuanCoMigrationCount > 0"
+                        class="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 dark:text-amber-300"
+                      >
+                        协同迁移 {{ entry.legacyCostuanCoMigrationCount }} 条旧覆盖
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- Main Reconciliation Workspace -->
     <div class="grid gap-5 lg:grid-cols-[22rem_minmax(0,1fr)]">
       <!-- Left: Subscribed Creators Sidebar with Owned vs Roster Grouping, Search & Sort -->
@@ -879,9 +1290,23 @@
               class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-bg/60 px-3 py-2 text-xs"
             >
               <span class="text-muted">
-                不想补历史旧图？可将当前 {{ reconciliation.buckets.netMissing.length }} 条历史缺口设为忽略基线，此后仅提醒上游新发布的套图。
+                不想补历史旧图？可按高水位线精准清理旧账，或将当前 {{ reconciliation.buckets.netMissing.length }} 条缺口全部设为忽略基线。
               </span>
-              <div class="flex items-center gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  v-if="
+                    reconciliation.counts.reliableHighWaterMark != null &&
+                    reconciliation.counts.reliableHighWaterMark > 0 &&
+                    (reconciliation.counts.netMissingHistoricalCount ?? 0) > 0
+                  "
+                  type="button"
+                  class="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-xs font-semibold text-amber-800 hover:bg-amber-500/20 dark:text-amber-200"
+                  :disabled="busy"
+                  data-test="ignore-before-hwm-btn"
+                  @click="ignoreBeforeOrderCutoff(reconciliation.counts.reliableHighWaterMark!)"
+                >
+                  仅忽略早于 NO.{{ reconciliation.counts.reliableHighWaterMark }} 的历史旧账 ({{ reconciliation.counts.netMissingHistoricalCount }} 条)，保留 {{ reconciliation.counts.netMissingNewCount ?? 0 }} 条真新更
+                </button>
                 <template v-if="confirmingIgnoreAllMissing">
                   <button
                     type="button"
@@ -923,6 +1348,20 @@
                   <span v-if="entry.sourceOrderLabel" class="rounded bg-surface-hover px-1.5 py-0.5 font-mono font-semibold">
                     {{ entry.sourceOrderLabel }}
                   </span>
+                  <span
+                    v-if="reconciliation.counts.reliableHighWaterMark != null && isHistoricalNetMissingEntry(entry, reconciliation.counts.reliableHighWaterMark)"
+                    class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[0.68rem] text-amber-700 dark:text-amber-300"
+                    :data-test="`entry-hwm-badge-historical-${entry.entryId}`"
+                  >
+                    历史旧账 (&lt;= NO.{{ reconciliation.counts.reliableHighWaterMark }})
+                  </span>
+                  <span
+                    v-else-if="reconciliation.counts.reliableHighWaterMark != null"
+                    class="rounded bg-red-500/15 px-1.5 py-0.5 text-[0.68rem] font-semibold text-red-700 dark:text-red-300"
+                    :data-test="`entry-hwm-badge-new-${entry.entryId}`"
+                  >
+                    真新更
+                  </span>
                   <span class="font-medium">{{ entry.cleanTitle }}</span>
                   <span v-if="formatUpstreamMediaBadge(entry)" class="text-muted">[{{ formatUpstreamMediaBadge(entry) }}]</span>
                   <span v-if="entry.orderCollision" class="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">
@@ -932,6 +1371,16 @@
               </div>
               <div class="flex shrink-0 items-center gap-2">
                 <span class="font-mono text-[0.7rem] text-muted">{{ entry.entryKey }}</span>
+                <button
+                  v-if="entry.sourceOrder !== null && entry.sourceOrder > 0"
+                  type="button"
+                  class="btn-ghost px-2 py-0.5 text-[0.72rem] text-muted hover:text-foreground"
+                  :disabled="busy"
+                  :data-test="`ignore-before-entry-${entry.entryId}`"
+                  @click="ignoreBeforeOrderCutoff(entry.sourceOrder)"
+                >
+                  忽略此条及更早
+                </button>
                 <button
                   type="button"
                   class="btn-ghost px-2 py-0.5 text-[0.72rem] text-muted hover:text-foreground"
@@ -1214,10 +1663,13 @@ import {
   confirmLegacyLocalCoverage,
   deleteUpstreamSubscription,
   fetchCreatorReconciliation,
+  fetchUpstreamBacklogPreview,
   fetchUpstreamOverview,
   fetchUpstreamSources,
   ignoreUpstreamEntries,
+  ignoreUpstreamHistoricalBacklog,
   previewUpstreamColdStart,
+  restoreUpstreamHistoricalBacklog,
   triggerUpstreamSync,
   unignoreUpstreamEntries,
   updateUpstreamSource,
@@ -1227,6 +1679,7 @@ import {
   type ReconciledLocalCandidate,
   type ReconciledUpstreamEntry,
   type UnboundOwnedCreatorItem,
+  type UpstreamBacklogPreviewResult,
   type UpstreamRadarOverviewItem,
   type UpstreamRadarSummary,
   type UpstreamSourceSummary
@@ -1348,6 +1801,20 @@ const coldStartCreatorSelection = reactive<Record<number, number | null>>({});
 const reverseChecked = reactive<Record<number, boolean>>({});
 const reversePostSelection = reactive<Record<number, number | null>>({});
 
+// Global backlog resolution drawer state (3 tabs: HWM cleanup / Tier 0 confirm / Double-corroborated manual)
+const showGlobalBacklog = ref(false);
+const globalBacklogTab = ref<'hwm' | 'tier0' | 'manual'>('hwm');
+const backlogLoading = ref(false);
+const backlogWorking = ref(false);
+const backlogProgressText = ref('');
+const backlogPreview = ref<UpstreamBacklogPreviewResult | null>(null);
+const backlogHwmSearch = ref('');
+const backlogManualSearch = ref('');
+const globalHwmChecked = reactive<Record<number, boolean>>({});
+const globalTier0Checked = reactive<Record<number, boolean>>({});
+// Strictly empty / unchecked by default for all double-corroborated manual candidates!
+const globalManualChecked = reactive<Record<number, boolean>>({});
+
 const configForm = reactive({
   enabled: false,
   mirrorDomainsText: '',
@@ -1364,7 +1831,13 @@ const error = ref('');
 
 const activeSource = computed(() => sources.value.find((s) => s.source === selectedSource.value) ?? sources.value[0] ?? null);
 const hasConfiguredDomain = computed(() => Boolean(activeSource.value && activeSource.value.mirrorDomains.length > 0));
-const busy = computed(() => loading.value || syncing.value || scanningIndex.value || confirming.value);
+const busy = computed(
+  () => loading.value || syncing.value || scanningIndex.value || confirming.value || backlogLoading.value || backlogWorking.value
+);
+
+function isHistoricalNetMissingEntry(entry: Pick<ReconciledUpstreamEntry, 'sourceOrder'>, hwm: number | null | undefined): boolean {
+  return hwm != null && entry.sourceOrder !== null && entry.sourceOrder <= hwm;
+}
 
 const ownedOverviewItems = computed(() => overview.value.filter((item) => isOwnedItem(item)));
 const rosterOnlyOverviewItems = computed(() => overview.value.filter((item) => !isOwnedItem(item)));
@@ -1705,6 +2178,95 @@ const mergedColdStartBindings = computed(() => {
 
 const selectedColdStartCount = computed(() => mergedColdStartBindings.value.length);
 
+// Global backlog drawer computed helpers
+const filteredBacklogHwmCreators = computed(() => {
+  const list = backlogPreview.value?.hwmCleanup.creators ?? [];
+  const query = backlogHwmSearch.value.trim().toLowerCase();
+  if (!query) return list;
+  return list.filter((c) => {
+    const hay = `${c.creatorName} ${c.sampleHistoricalTitles.join(' ')}`.toLowerCase();
+    return hay.includes(query);
+  });
+});
+
+const selectedHwmCreators = computed(() =>
+  (backlogPreview.value?.hwmCleanup.creators ?? []).filter(
+    (c) => c.historicalCount > 0 && Boolean(globalHwmChecked[c.creatorId])
+  )
+);
+
+const selectedHwmCreatorIds = computed(() => selectedHwmCreators.value.map((c) => c.creatorId));
+const selectedHwmHistoricalCount = computed(() =>
+  selectedHwmCreators.value.reduce((acc, c) => acc + c.historicalCount, 0)
+);
+
+const selectedTier0Creators = computed(() =>
+  (backlogPreview.value?.tier0Confirm.creators ?? []).filter((c) => Boolean(globalTier0Checked[c.creatorId]))
+);
+const selectedTier0TotalEntries = computed(() =>
+  selectedTier0Creators.value.reduce((acc, c) => acc + c.confirmableCount, 0)
+);
+const selectedTier0CoMigrationCount = computed(() =>
+  selectedTier0Creators.value.reduce((acc, c) => acc + c.coMigrationCount, 0)
+);
+
+const filteredGlobalManualCreators = computed(() => {
+  const groups = backlogPreview.value?.highConfidenceManual.creators ?? [];
+  const query = backlogManualSearch.value.trim().toLowerCase();
+  if (!query) return groups;
+  const matched: typeof groups = [];
+  for (const group of groups) {
+    if (group.creatorName.toLowerCase().includes(query)) {
+      matched.push(group);
+      continue;
+    }
+    const entries = group.entries.filter((e) =>
+      `${e.sourceOrderLabel ?? ''} ${e.cleanTitle} ${e.workTitle}`.toLowerCase().includes(query)
+    );
+    if (entries.length > 0) {
+      matched.push({ ...group, entries });
+    }
+  }
+  return matched;
+});
+
+const filteredGlobalManualEntryIds = computed(() =>
+  filteredGlobalManualCreators.value.flatMap((g) => g.entries.map((e) => e.entryId))
+);
+
+const selectedGlobalManualByCreator = computed(() => {
+  const groups = backlogPreview.value?.highConfidenceManual.creators ?? [];
+  const result: Array<{
+    creatorId: number;
+    creatorName: string;
+    entries: Array<{ entryId: number; localWorkId: number; coMigrationCount: number }>;
+  }> = [];
+  for (const g of groups) {
+    const picked = g.entries
+      .filter((e) => Boolean(globalManualChecked[e.entryId]))
+      .map((e) => ({
+        entryId: e.entryId,
+        localWorkId: e.localWorkId,
+        coMigrationCount: e.legacyCostuanCoMigrationCount
+      }));
+    if (picked.length > 0) {
+      result.push({ creatorId: g.creatorId, creatorName: g.creatorName, entries: picked });
+    }
+  }
+  return result;
+});
+
+const selectedGlobalManualCount = computed(() =>
+  selectedGlobalManualByCreator.value.reduce((acc, g) => acc + g.entries.length, 0)
+);
+
+const selectedGlobalManualCoMigrationCount = computed(() =>
+  selectedGlobalManualByCreator.value.reduce(
+    (acc, g) => acc + g.entries.reduce((sum, e) => sum + e.coMigrationCount, 0),
+    0
+  )
+);
+
 watch(
   [selectedCreatorId, activeBucketTab, entrySearch, entrySort, entryOnlyWithVideo, entryOnlyMediaCorroborated, likelyOwnedSubFilter, entryPageSize],
   () => {
@@ -1974,7 +2536,7 @@ function findDuplicateLocalWorkIds(items: ReadonlyArray<{ entryId: number; local
 async function submitCoverageInChunks(
   creatorId: number,
   items: Array<{ entryId: number; localWorkId: number }>,
-  options: { prefix: string; reason?: string }
+  options: { prefix: string; reason?: string; skipRefreshOnError?: boolean }
 ): Promise<{
   confirmedCount: number;
   attachedPostCount: number;
@@ -2023,12 +2585,220 @@ async function submitCoverageInChunks(
     };
   } catch (cause) {
     if (completedBatches > 0) {
-      await loadAll();
-      emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
+      if (!options.skipRefreshOnError) {
+        await loadAll();
+        emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
+      }
       const detail = cause instanceof Error ? cause.message : '未知错误';
       throw new Error(`已完成前 ${completedBatches} 批（共签认 ${confirmedCount} 条），后续批次失败：${detail}`);
     }
     throw cause;
+  }
+}
+
+function hydrateBacklogSelections(preview: UpstreamBacklogPreviewResult | null) {
+  for (const k of Object.keys(globalHwmChecked)) delete globalHwmChecked[Number(k)];
+  for (const k of Object.keys(globalTier0Checked)) delete globalTier0Checked[Number(k)];
+  for (const k of Object.keys(globalManualChecked)) delete globalManualChecked[Number(k)];
+  if (!preview) return;
+  for (const c of preview.hwmCleanup.creators) {
+    if (c.historicalCount > 0) {
+      globalHwmChecked[c.creatorId] = true;
+    }
+  }
+  for (const c of preview.tier0Confirm.creators) {
+    globalTier0Checked[c.creatorId] = true;
+  }
+  // Tab 3 (highConfidenceManual): strictly leave ALL checkboxes unchecked by default!
+}
+
+async function openGlobalBacklogDrawer() {
+  showGlobalBacklog.value = true;
+  await loadGlobalBacklogPreview();
+}
+
+async function loadGlobalBacklogPreview() {
+  backlogLoading.value = true;
+  error.value = '';
+  try {
+    const preview = await fetchUpstreamBacklogPreview(selectedSource.value);
+    backlogPreview.value = preview;
+    hydrateBacklogSelections(preview);
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : '加载全库旧账预览失败';
+  } finally {
+    backlogLoading.value = false;
+  }
+}
+
+function setAllHwmSelection(checked: boolean) {
+  for (const c of backlogPreview.value?.hwmCleanup.creators ?? []) {
+    if (c.historicalCount > 0) {
+      globalHwmChecked[c.creatorId] = checked;
+    }
+  }
+}
+
+function setAllTier0Selection(checked: boolean) {
+  for (const c of backlogPreview.value?.tier0Confirm.creators ?? []) {
+    globalTier0Checked[c.creatorId] = checked;
+  }
+}
+
+function selectFilteredGlobalManual() {
+  for (const entryId of filteredGlobalManualEntryIds.value) {
+    globalManualChecked[entryId] = true;
+  }
+}
+
+function clearGlobalManualSelection() {
+  for (const k of Object.keys(globalManualChecked)) delete globalManualChecked[Number(k)];
+}
+
+async function executeGlobalHwmCleanup() {
+  const creators = selectedHwmCreators.value;
+  if (!creators.length) return;
+  backlogWorking.value = true;
+  backlogProgressText.value = '';
+  error.value = '';
+  notice.value = '';
+  try {
+    const maxOrderByCreatorId: Record<string, number> = {};
+    for (const c of creators) {
+      if (c.reliableHighWaterMark !== null) {
+        maxOrderByCreatorId[String(c.creatorId)] = c.reliableHighWaterMark;
+      }
+    }
+    const res = await ignoreUpstreamHistoricalBacklog(selectedSource.value, {
+      creatorIds: creators.map((c) => c.creatorId),
+      maxOrderByCreatorId
+    });
+    notice.value = `高水位线清噪完成：已忽略 ${res.affectedCreators} 位博主的 ${res.ignoredCount} 条历史旧账，保留 ${res.preservedNewCount} 条真新更（可随时一键撤销）。`;
+    await loadAll();
+    await loadGlobalBacklogPreview();
+    emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : '高水位线清噪失败';
+  } finally {
+    backlogWorking.value = false;
+  }
+}
+
+async function executeGlobalHwmRestore() {
+  backlogWorking.value = true;
+  backlogProgressText.value = '';
+  error.value = '';
+  notice.value = '';
+  try {
+    const res = await restoreUpstreamHistoricalBacklog(selectedSource.value, {});
+    notice.value = `已撤销 ${res.affectedCreators} 位博主的 ${res.restoredCount} 条高水位线历史清噪记录（手工忽略条目保持不变）。`;
+    await loadAll();
+    await loadGlobalBacklogPreview();
+    emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : '撤销高水位线清噪失败';
+  } finally {
+    backlogWorking.value = false;
+  }
+}
+
+async function executeGlobalTier0Confirm() {
+  const creators = selectedTier0Creators.value;
+  if (!creators.length) return;
+  backlogWorking.value = true;
+  error.value = '';
+  notice.value = '';
+
+  const totalCreators = creators.length;
+  let completedCreators = 0;
+  let totalConfirmed = 0;
+  let totalCoMigrated = 0;
+  backlogProgressText.value = `已完成 0 / ${totalCreators} 位博主，累计签认 0 条`;
+
+  try {
+    for (const creator of creators) {
+      try {
+        const receipt = await submitCoverageInChunks(creator.creatorId, creator.items, {
+          prefix: `global-tier0-${creator.creatorId}`,
+          skipRefreshOnError: true
+        });
+        if (!receipt) {
+          throw new Error(error.value || '存在重复 localWorkId 冲突');
+        }
+        completedCreators += 1;
+        totalConfirmed += receipt.confirmedCount;
+        totalCoMigrated += receipt.coMigratedSiblingCount;
+        backlogProgressText.value = `已完成 ${completedCreators} / ${totalCreators} 位博主，累计签认 ${totalConfirmed} 条`;
+      } catch (cause) {
+        const detail = cause instanceof Error ? cause.message : '未知错误';
+        const failureMsg = `全库精确签认中途停止：已完成 ${completedCreators} / ${totalCreators} 位博主（累计签认 ${totalConfirmed} 条），在「${creator.creatorName}」失败：${detail}`;
+        await loadAll();
+        await loadGlobalBacklogPreview();
+        emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
+        error.value = failureMsg;
+        return;
+      }
+    }
+
+    notice.value =
+      `全库 Tier 0 精确签认完成：已完成 ${completedCreators} / ${totalCreators} 位博主，累计签认 ${totalConfirmed} 条` +
+      (totalCoMigrated > 0 ? `，并同步协同迁移 ${totalCoMigrated} 条既有来源旧覆盖（零回退）` : '') + '。';
+    await loadAll();
+    await loadGlobalBacklogPreview();
+    emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
+  } finally {
+    backlogWorking.value = false;
+  }
+}
+
+async function executeGlobalManualConfirm() {
+  const groups = selectedGlobalManualByCreator.value;
+  if (!groups.length) return;
+  backlogWorking.value = true;
+  error.value = '';
+  notice.value = '';
+
+  const totalCreators = groups.length;
+  let completedCreators = 0;
+  let totalConfirmed = 0;
+  let totalCoMigrated = 0;
+  backlogProgressText.value = `已完成 0 / ${totalCreators} 位博主，累计签认 0 条`;
+
+  try {
+    for (const group of groups) {
+      try {
+        const items = group.entries.map((e) => ({ entryId: e.entryId, localWorkId: e.localWorkId }));
+        const receipt = await submitCoverageInChunks(group.creatorId, items, {
+          prefix: `global-manual-${group.creatorId}`,
+          reason: '用户在更新雷达全库双印证抽屉人工核对后批量确认本地作品归属',
+          skipRefreshOnError: true
+        });
+        if (!receipt) {
+          throw new Error(error.value || '存在重复 localWorkId 冲突');
+        }
+        completedCreators += 1;
+        totalConfirmed += receipt.confirmedCount;
+        totalCoMigrated += receipt.coMigratedSiblingCount;
+        backlogProgressText.value = `已完成 ${completedCreators} / ${totalCreators} 位博主，累计签认 ${totalConfirmed} 条`;
+      } catch (cause) {
+        const detail = cause instanceof Error ? cause.message : '未知错误';
+        const failureMsg = `全库双印证人工确认中途停止：已完成 ${completedCreators} / ${totalCreators} 位博主（累计签认 ${totalConfirmed} 条），在「${group.creatorName}」失败：${detail}`;
+        await loadAll();
+        await loadGlobalBacklogPreview();
+        emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
+        error.value = failureMsg;
+        return;
+      }
+    }
+
+    notice.value =
+      `全库双印证人工核对确认完成：已完成 ${completedCreators} / ${totalCreators} 位博主，累计签认 ${totalConfirmed} 条` +
+      (totalCoMigrated > 0 ? `，并同步协同迁移 ${totalCoMigrated} 条既有来源旧覆盖（零回退）` : '') + '。';
+    await loadAll();
+    await loadGlobalBacklogPreview();
+    emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
+  } finally {
+    backlogWorking.value = false;
   }
 }
 
@@ -2134,6 +2904,26 @@ async function ignoreSingleEntry(entryId: number) {
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '忽略条目失败';
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function ignoreBeforeOrderCutoff(cutoffOrder: number) {
+  if (!reconciliation.value || cutoffOrder <= 0) return;
+  loading.value = true;
+  error.value = '';
+  notice.value = '';
+  try {
+    const res = await ignoreUpstreamEntries(reconciliation.value.creatorId, {
+      source: selectedSource.value,
+      ignoreBeforeOrder: cutoffOrder
+    });
+    notice.value = `已忽略 NO.${cutoffOrder} 及更早的 ${res.ignoredCount} 条历史旧缺口，保留更新条目（可在「已忽略」或高水位线清噪中一键撤销）。`;
+    await loadAll();
+    emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : '按编号截止忽略历史旧缺口失败';
   } finally {
     loading.value = false;
   }
