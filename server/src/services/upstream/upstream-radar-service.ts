@@ -35,16 +35,26 @@ import {
 } from './upstream-network.js';
 import {
   buildNormalizedTitleProfile,
+  buildTier5Tokens,
   createCreatorNameMatcher,
+  detectFrequentSubscriptionAliasPrefixes,
   hasDateConflict,
   hasPartVersionConflict,
   hasSameMonthCorroboration,
+  hasSameYearAndMonth,
+  isBytesWithinTolerance,
+  isExactMediaCountMatch,
   isMediaCountCorroborated,
   matchesCorroboratedContainment,
+  matchesTier3BProfile,
+  matchesTier5Tokens,
+  passesTier5MediaBytesGate,
   strippedKeyOf,
   stripRuntimeTitleNoise,
+  type DateSignature,
   type EffectiveMediaCounts,
-  type NormalizedTitleProfile
+  type NormalizedTitleProfile,
+  type Tier5TokenProfile
 } from './upstream-title-normalizer.js';
 
 export class UpstreamRadarError extends Error {
@@ -175,7 +185,9 @@ export interface ReconciledLocalCandidate {
   canAssignDirectly: boolean;
   localImageCount: number | null;
   localVideoCount: number | null;
+  localTotalBytes: number | null;
   mediaCountCorroborated: boolean;
+  mediaBytesCorroborated: boolean;
   legacyCostuanCoMigrationCount: number;
   hasActiveSiblingDownload: boolean;
   otherSourceNames: string[];
@@ -2003,6 +2015,7 @@ export class UpstreamRadarService {
       absolute_path: string;
       image_count: number;
       video_count: number;
+      total_bytes: number;
       identity_policy: string;
       provenance_json: string | null;
       creator_id: number;
@@ -2039,7 +2052,7 @@ export class UpstreamRadarService {
     const entriesBySubId = new Map<number, SnapshotEntryRow[]>();
     const entrySelectCols = options.includeBuckets
       ? '*'
-      : 'id, subscription_id, source, entry_key, source_order, source_order_label, clean_title, declared_images, declared_videos, order_collision, metadata_json';
+      : 'id, subscription_id, source, entry_key, source_order, source_order_label, clean_title, declared_images, declared_videos, declared_bytes, order_collision, metadata_json';
     for (const chunk of chunkArray(subscriptionIds, SQLITE_IN_CHUNK_SIZE)) {
       const ph = chunk.map(() => '?').join(',');
       const rows = this.db
@@ -2091,10 +2104,10 @@ export class UpstreamRadarService {
     const folderIdSet = new Set<number>();
     const localSelectCols = options.includeBuckets
       ? `l.id, l.work_id, l.post_id, l.folder_name, l.relative_path, l.absolute_path,
-         l.image_count, l.video_count, l.identity_policy, l.provenance_json,
+         l.image_count, l.video_count, l.total_bytes, l.identity_policy, l.provenance_json,
          f.creator_id, f.gallery_folder_id, f.relative_path AS folder_rel`
       : `l.id, l.work_id, l.post_id, l.folder_name, l.relative_path,
-         l.image_count, l.video_count, l.identity_policy,
+         l.image_count, l.video_count, l.total_bytes, l.identity_policy,
          f.creator_id, f.gallery_folder_id, f.relative_path AS folder_rel`;
     for (const chunk of chunkArray(creatorIds, SQLITE_IN_CHUNK_SIZE)) {
       const ph = chunk.map(() => '?').join(',');
@@ -2293,6 +2306,8 @@ export class UpstreamRadarService {
       strippedKeys: Set<string>;
       candidateKeys: Set<string>;
       profiles: NormalizedTitleProfile[];
+      dates: DateSignature[];
+      tier5Tokens?: Tier5TokenProfile[];
       localMedia: EffectiveMediaCounts;
       locals: LocalRow[];
       otherSources: SourceWorkRow[];
@@ -2476,7 +2491,13 @@ export class UpstreamRadarService {
 
       const creatorNames = [sub.creator_name, ...(aliasesByCreatorId.get(sub.creator_id) ?? [])];
       const parseTitle = createWorkTitleParser(creatorNames);
-      const creatorMatcher = createCreatorNameMatcher(creatorNames);
+      const dynamicAliasPrefixes = detectFrequentSubscriptionAliasPrefixes(
+        entries.map((e) => e.clean_title),
+        creatorNames
+      );
+      const creatorMatcher = createCreatorNameMatcher(
+        dynamicAliasPrefixes.length > 0 ? [...creatorNames, ...dynamicAliasPrefixes] : creatorNames
+      );
       const creatorSourceWorks = sourceWorksByCreatorId.get(sub.creator_id) ?? [];
 
       const sameSourceWorkByKey = new Map<string, SourceWorkRow>();
@@ -2501,6 +2522,7 @@ export class UpstreamRadarService {
       const worksByVolNumber = new Map<number, IndexedAuthoritativeWork[]>();
       const worksByCoreKey = new Map<string, IndexedAuthoritativeWork[]>();
       const localWorksForTier4: IndexedAuthoritativeWork[] = [];
+      const allLocalWorks: IndexedAuthoritativeWork[] = [];
 
       for (const w of works) {
         const locals = localsByWorkId.get(w.id) ?? [];
@@ -2547,7 +2569,8 @@ export class UpstreamRadarService {
         const hasActiveSiblingDownload = otherSources.some((s) => activeTaskSourceWorkIds.has(s.id));
         const localMedia: EffectiveMediaCounts = {
           images: chosenLocal ? chosenLocal.image_count : null,
-          videos: chosenLocal ? chosenLocal.video_count : null
+          videos: chosenLocal ? chosenLocal.video_count : null,
+          bytes: chosenLocal && chosenLocal.total_bytes > 0 ? chosenLocal.total_bytes : null
         };
 
         const indexed: IndexedAuthoritativeWork = {
@@ -2558,6 +2581,7 @@ export class UpstreamRadarService {
           strippedKeys,
           candidateKeys,
           profiles,
+          dates: profiles.map((p) => p.date),
           localMedia,
           locals,
           otherSources,
@@ -2576,8 +2600,11 @@ export class UpstreamRadarService {
           if (prof.volNumber !== null) addWorkToMap(worksByVolNumber, prof.volNumber, indexed);
           for (const core of prof.tier3Cores) addWorkToMap(worksByCoreKey, core, indexed);
         }
-        if (locals.length > 0 && chosenLocal !== undefined && profiles.some((p) => p.tier4Core.length >= 3)) {
-          localWorksForTier4.push(indexed);
+        if (locals.length > 0) {
+          allLocalWorks.push(indexed);
+          if (chosenLocal !== undefined && profiles.some((p) => p.tier4Core.length >= 3)) {
+            localWorksForTier4.push(indexed);
+          }
         }
       }
 
@@ -2596,8 +2623,64 @@ export class UpstreamRadarService {
       let netMissingCount = 0;
       let ignoredCount = 0;
       const pendingExactDecisions: PendingExactDecision[] = [];
-      const detailDecisions: PendingDetailDecision[] | undefined = options.includeBuckets ? [] : undefined;
+      const detailDecisionsByIdx: Array<PendingDetailDecision | null> | undefined = options.includeBuckets
+        ? new Array<PendingDetailDecision | null>(entries.length).fill(null)
+        : undefined;
+      const occupiedByConfirmedOrTier0 = new Set<number>();
+      const occupiedForTier6 = new Set<number>();
 
+      interface UnresolvedEntryState {
+        idx: number;
+        entry: SnapshotEntryRow;
+        entryProfile: NormalizedTitleProfile;
+        entryMedia: EffectiveMediaCounts;
+        fallbackSourceOnlyWorks: IndexedAuthoritativeWork[];
+        resolved: boolean;
+      }
+      const unresolvedEntries: UnresolvedEntryState[] = [];
+
+      const recordAmbiguousLocal = (
+        idx: number,
+        entry: SnapshotEntryRow,
+        entryMedia: EffectiveMediaCounts,
+        fallbackMedia: ParsedMediaTail | null,
+        reason: string,
+        matchedWorks: IndexedAuthoritativeWork[]
+      ) => {
+        likelyOwnedAmbiguousCount += 1;
+        for (const mw of matchedWorks) {
+          occupiedForTier6.add(mw.workId);
+        }
+        if (detailDecisionsByIdx) {
+          const prioritized =
+            matchedWorks.length > 1
+              ? [...matchedWorks].sort((a, b) => {
+                  const ma =
+                    Number(workIsMediaCorroborated(entryMedia, a, 'standard')) * 2 +
+                    Number(isBytesWithinTolerance(entryMedia.bytes ?? null, a.localMedia.bytes ?? null, 0.06));
+                  const mb =
+                    Number(workIsMediaCorroborated(entryMedia, b, 'standard')) * 2 +
+                    Number(isBytesWithinTolerance(entryMedia.bytes ?? null, b.localMedia.bytes ?? null, 0.06));
+                  if (mb !== ma) return mb - ma;
+                  return a.workId - b.workId;
+                })
+              : matchedWorks;
+          const limited = prioritized.slice(0, 10);
+          for (const mw of limited) {
+            if (mw.resolvablePostId !== null) postIdsNeedingMediaCheck.add(mw.resolvablePostId);
+          }
+          detailDecisionsByIdx[idx] = {
+            kind: 'ambiguous_local',
+            entry,
+            entryMedia,
+            fallbackMedia,
+            reason,
+            matchedWorks: limited
+          };
+        }
+      };
+
+      // Phase A: Confirmed, Revoked, Tier 0 (100% invariant), and Tier 1..4
       for (let idx = 0; idx < entries.length; idx += 1) {
         const entry = entries[idx]!;
         const parsedTitle = parsedEntryTitles[idx]!;
@@ -2605,14 +2688,14 @@ export class UpstreamRadarService {
         const existingSw = sameSourceWorkByKey.get(entry.entry_key);
         if (existingSw && fulfilledSourceWorkIds.has(existingSw.id)) {
           confirmedSatisfiedCount += 1;
-          if (detailDecisions) {
+          occupiedByConfirmedOrTier0.add(existingSw.work_id);
+          occupiedForTier6.add(existingSw.work_id);
+          if (detailDecisionsByIdx) {
             const fallbackMedia =
-              entry.declared_images === null && entry.declared_videos === null
-                ? buildNormalizedTitleProfile(entry.clean_title, creatorMatcher, {
-                    sourceOrderLabel: entry.source_order_label
-                  }).fallbackMedia
+              entry.declared_images === null && entry.declared_videos === null && entry.declared_bytes === null
+                ? stripRuntimeTitleNoise(entry.clean_title).fallbackMedia
                 : null;
-            detailDecisions.push({ kind: 'confirmed', entry, fallbackMedia });
+            detailDecisionsByIdx[idx] = { kind: 'confirmed', entry, fallbackMedia };
           }
           continue;
         }
@@ -2620,14 +2703,12 @@ export class UpstreamRadarService {
         const binding = bindingByKey?.get(entry.entry_key);
         if (binding?.state === 'revoked') {
           likelyOwnedAmbiguousCount += 1;
-          if (detailDecisions) {
+          if (detailDecisionsByIdx) {
             const fallbackMedia =
-              entry.declared_images === null && entry.declared_videos === null
-                ? buildNormalizedTitleProfile(entry.clean_title, creatorMatcher, {
-                    sourceOrderLabel: entry.source_order_label
-                  }).fallbackMedia
+              entry.declared_images === null && entry.declared_videos === null && entry.declared_bytes === null
+                ? stripRuntimeTitleNoise(entry.clean_title).fallbackMedia
                 : null;
-            detailDecisions.push({ kind: 'revoked_binding', entry, fallbackMedia });
+            detailDecisionsByIdx[idx] = { kind: 'revoked_binding', entry, fallbackMedia };
           }
           continue;
         }
@@ -2640,6 +2721,8 @@ export class UpstreamRadarService {
         // Tier 0 (exact_local): 100% unchanged, SOLE path permitted to set canOneClickConfirm=true
         if (exactLocalWorks.length === 1 && upstreamTitleUnique) {
           const w = exactLocalWorks[0]!;
+          occupiedByConfirmedOrTier0.add(w.workId);
+          occupiedForTier6.add(w.workId);
           const needsMedia =
             w.resolvablePostId !== null &&
             (options.includeBuckets || (!w.isBlocked && w.chosenLocal !== undefined && !w.hasActiveSiblingDownload));
@@ -2647,14 +2730,16 @@ export class UpstreamRadarService {
             postIdsNeedingMediaCheck.add(w.resolvablePostId);
           }
           const fallbackMedia =
-            options.includeBuckets && entry.declared_images === null && entry.declared_videos === null
-              ? buildNormalizedTitleProfile(entry.clean_title, creatorMatcher, {
-                  sourceOrderLabel: entry.source_order_label
-                }).fallbackMedia
+            options.includeBuckets &&
+            entry.declared_images === null &&
+            entry.declared_videos === null &&
+            entry.declared_bytes === null
+              ? stripRuntimeTitleNoise(entry.clean_title).fallbackMedia
               : null;
           const entryMedia: EffectiveMediaCounts = {
             images: entry.declared_images ?? fallbackMedia?.declaredImages ?? null,
-            videos: entry.declared_videos ?? fallbackMedia?.declaredVideos ?? null
+            videos: entry.declared_videos ?? fallbackMedia?.declaredVideos ?? null,
+            bytes: entry.declared_bytes ?? fallbackMedia?.declaredBytes ?? null
           };
           const pending: PendingExactDecision = {
             kind: 'exact_local',
@@ -2665,7 +2750,7 @@ export class UpstreamRadarService {
             isBlocked: w.isBlocked
           };
           pendingExactDecisions.push(pending);
-          detailDecisions?.push(pending);
+          if (detailDecisionsByIdx) detailDecisionsByIdx[idx] = pending;
           continue;
         }
 
@@ -2674,7 +2759,8 @@ export class UpstreamRadarService {
         });
         const entryMedia: EffectiveMediaCounts = {
           images: entry.declared_images ?? entryProfile.fallbackMedia?.declaredImages ?? null,
-          videos: entry.declared_videos ?? entryProfile.fallbackMedia?.declaredVideos ?? null
+          videos: entry.declared_videos ?? entryProfile.fallbackMedia?.declaredVideos ?? null,
+          bytes: entry.declared_bytes ?? entryProfile.fallbackMedia?.declaredBytes ?? null
         };
 
         // Progressive v2 Loose Recall (Tier 1..4): ALL strictly routed to ambiguous_local (canOneClickConfirm=false)
@@ -2816,73 +2902,240 @@ export class UpstreamRadarService {
 
         if (exactLocalWorks.length > 1 || variantLocalWorks.length > 0 || (exactLocalWorks.length === 1 && !upstreamTitleUnique)) {
           const matchedWorks = exactLocalWorks.length > 0 ? exactLocalWorks : variantLocalWorks;
-          likelyOwnedAmbiguousCount += 1;
-          if (detailDecisions) {
-            const prioritized =
-              matchedWorks.length > 1
-                ? [...matchedWorks].sort((a, b) => {
-                    const ma = Number(workIsMediaCorroborated(entryMedia, a, 'standard'));
-                    const mb = Number(workIsMediaCorroborated(entryMedia, b, 'standard'));
-                    if (mb !== ma) return mb - ma;
-                    return a.workId - b.workId;
-                  })
-                : matchedWorks;
-            const limited = prioritized.slice(0, 10);
-            for (const mw of limited) {
-              if (mw.resolvablePostId !== null) postIdsNeedingMediaCheck.add(mw.resolvablePostId);
-            }
-            detailDecisions.push({
-              kind: 'ambiguous_local',
-              entry,
-              entryMedia,
-              fallbackMedia: entryProfile.fallbackMedia,
-              reason: !upstreamTitleUnique
-                ? '上游目录内存在重复标题，需人工逐条核对归属'
-                : exactLocalWorks.length > 1
-                  ? `命中 ${exactLocalWorks.length} 个同名本地候选作品，禁止自动猜测`
-                  : variantReason,
-              matchedWorks: limited
-            });
-          }
+          const reason = !upstreamTitleUnique
+            ? '上游目录内存在重复标题，需人工逐条核对归属'
+            : exactLocalWorks.length > 1
+              ? `命中 ${exactLocalWorks.length} 个同名本地候选作品，禁止自动猜测`
+              : variantReason;
+          recordAmbiguousLocal(idx, entry, entryMedia, entryProfile.fallbackMedia, reason, matchedWorks);
           continue;
         }
 
-        if (exactSourceOnlyWorks.length > 0 || variantSourceOnlyWorks.length > 0) {
-          const matchedSourceOnly = exactSourceOnlyWorks.length > 0 ? exactSourceOnlyWorks : variantSourceOnlyWorks;
+        unresolvedEntries.push({
+          idx,
+          entry,
+          entryProfile,
+          entryMedia,
+          fallbackSourceOnlyWorks: exactSourceOnlyWorks.length > 0 ? exactSourceOnlyWorks : variantSourceOnlyWorks,
+          resolved: false
+        });
+      }
+
+      // Phase B (v2.2): Progressive high-precision recall (Tier 3B -> Tier 5 -> Tier 6)
+      // Strictly runs ONLY on unresolved entries against unoccupied local works; 100% routed to ambiguous_local.
+      if (unresolvedEntries.length > 0 && allLocalWorks.length > 0) {
+        const eligibleLocalWorks = allLocalWorks.filter((w) => !occupiedByConfirmedOrTier0.has(w.workId));
+
+        // Step B1: Tier 3B — High-specificity proper core (explicit book-bracket core or undated/same-YM proper core, cap <= 2)
+        if (eligibleLocalWorks.length > 0) {
+          for (const u of unresolvedEntries) {
+            if (u.resolved) continue;
+            if (u.entryProfile.quotedCores.length === 0 && u.entryProfile.plainCoreEntries.length === 0) continue;
+            const tier3BMatches: IndexedAuthoritativeWork[] = [];
+            for (const w of eligibleLocalWorks) {
+              if (workHasDateConflict(u.entryProfile, w)) continue;
+              if (workHasPartVersionConflict(u.entryProfile, w, true)) continue;
+              if (w.profiles.some((p) => matchesTier3BProfile(u.entryProfile, p))) {
+                tier3BMatches.push(w);
+                if (tier3BMatches.length > 2) break;
+              }
+            }
+            if (tier3BMatches.length >= 1 && tier3BMatches.length <= 2) {
+              u.resolved = true;
+              recordAmbiguousLocal(
+                u.idx,
+                u.entry,
+                u.entryMedia,
+                u.entryProfile.fallbackMedia,
+                '命中高特异性专有核心标题候选，请人工核对后确认归属',
+                tier3BMatches
+              );
+            }
+          }
+        }
+
+        // Step B2: Tier 5 — Hardened non-contiguous semantic token overlap + media/bytes/same-YM gate (cap <= 2)
+        const eligibleLocalWorksWithChosen = eligibleLocalWorks.filter((w) => w.chosenLocal !== undefined);
+        if (eligibleLocalWorksWithChosen.length > 0) {
+          const getWorkTokens = (w: IndexedAuthoritativeWork): Tier5TokenProfile[] => {
+            if (!w.tier5Tokens) {
+              w.tier5Tokens = w.profiles.map((p) => buildTier5Tokens(p));
+            }
+            return w.tier5Tokens;
+          };
+
+          for (const u of unresolvedEntries) {
+            if (u.resolved) continue;
+            const hasEntryMedia =
+              (u.entryMedia.images !== null && u.entryMedia.images > 0) ||
+              (u.entryMedia.images === null && u.entryMedia.videos !== null && u.entryMedia.videos > 0);
+            if (!hasEntryMedia) continue;
+
+            let entryTokens: Tier5TokenProfile | null = null;
+            const tier5Matches: IndexedAuthoritativeWork[] = [];
+            for (const w of eligibleLocalWorksWithChosen) {
+              // Pure-integer media & bytes gate FIRST before any tokenization or string comparison!
+              if (!passesTier5MediaBytesGate(u.entryProfile.date, u.entryMedia, w.dates, w.localMedia)) continue;
+              if (workHasDateConflict(u.entryProfile, w)) continue;
+              if (workHasPartVersionConflict(u.entryProfile, w, true)) continue;
+
+              if (!entryTokens) {
+                entryTokens = buildTier5Tokens(u.entryProfile);
+              }
+              const workTokens = getWorkTokens(w);
+              if (workTokens.some((wt) => matchesTier5Tokens(entryTokens!, wt, u.entryMedia, w.localMedia))) {
+                tier5Matches.push(w);
+                if (tier5Matches.length > 2) break;
+              }
+            }
+
+            if (tier5Matches.length >= 1 && tier5Matches.length <= 2) {
+              u.resolved = true;
+              recordAmbiguousLocal(
+                u.idx,
+                u.entry,
+                u.entryMedia,
+                u.entryProfile.fallbackMedia,
+                '命中语义词元交集且媒体/体积印证候选，请人工核对后确认归属',
+                tier5Matches
+              );
+            }
+          }
+        }
+
+        // Step B3: Tier 6 — Ultra-strict 1:1 bijective exact media + bytes fingerprint (for untitled / cross-language sets)
+        const TIER6_MIN_BYTES = 30 * 1024 * 1024;
+        const tier6Works = allLocalWorks.filter(
+          (w) => !occupiedForTier6.has(w.workId) && w.chosenLocal !== undefined && (w.localMedia.bytes ?? 0) >= TIER6_MIN_BYTES
+        );
+        const remainingForTier6 = unresolvedEntries.filter(
+          (u) => !u.resolved && (u.entryMedia.bytes ?? 0) >= TIER6_MIN_BYTES
+        );
+
+        if (remainingForTier6.length > 0 && tier6Works.length > 0) {
+          const worksByExactPV = new Map<string, IndexedAuthoritativeWork[]>();
+          const worksByPureVideo = new Map<number, IndexedAuthoritativeWork[]>();
+          for (const w of tier6Works) {
+            const lp = w.localMedia.images ?? 0;
+            const lv = w.localMedia.videos ?? 0;
+            if (lp > 0) {
+              addWorkToMap(worksByExactPV, `${lp}:${lv}`, w);
+            }
+            if (lp <= 2 && lv > 0) {
+              addWorkToMap(worksByPureVideo, lv, w);
+            }
+          }
+
+          const worksByEntryState = new Map<UnresolvedEntryState, IndexedAuthoritativeWork[]>();
+          const entryStatesByWorkId = new Map<number, UnresolvedEntryState[]>();
+
+          for (const u of remainingForTier6) {
+            const upP = u.entryMedia.images;
+            const upV = u.entryMedia.videos ?? 0;
+            const upBytes = u.entryMedia.bytes!;
+            const candidatePool =
+              upP !== null && upP > 0
+                ? worksByExactPV.get(`${upP}:${upV}`)
+                : upV > 0
+                  ? worksByPureVideo.get(upV)
+                  : undefined;
+            if (!candidatePool || candidatePool.length === 0) continue;
+
+            const isUntitledEntry =
+              u.entryProfile.quotedCores.length === 0 && u.entryProfile.plainCoreEntries.length === 0;
+            for (const w of candidatePool) {
+              if (!isExactMediaCountMatch(upP, u.entryMedia.videos, w.localMedia.images, w.localMedia.videos)) continue;
+              if (workHasDateConflict(u.entryProfile, w)) continue;
+              if (workHasPartVersionConflict(u.entryProfile, w, !isUntitledEntry)) continue;
+              const isMonthlySameYM =
+                w.dates.some((d) => hasSameYearAndMonth(u.entryProfile.date, d)) && ((upP ?? 0) >= 30 || upV >= 1);
+              const maxRelDiff = isMonthlySameYM ? 0.01 : 0.0025;
+              if (!isBytesWithinTolerance(upBytes, w.localMedia.bytes, maxRelDiff)) continue;
+
+              let wList = worksByEntryState.get(u);
+              if (!wList) {
+                wList = [];
+                worksByEntryState.set(u, wList);
+              }
+              wList.push(w);
+
+              let eList = entryStatesByWorkId.get(w.workId);
+              if (!eList) {
+                eList = [];
+                entryStatesByWorkId.set(w.workId, eList);
+              }
+              eList.push(u);
+            }
+          }
+
+          // Accept strictly 1:1 bijective pairs ONLY
+          for (const [u, matchedWorks] of worksByEntryState.entries()) {
+            if (matchedWorks.length !== 1) continue;
+            const soleWork = matchedWorks[0]!;
+            if ((entryStatesByWorkId.get(soleWork.workId)?.length ?? 0) !== 1) continue;
+            u.resolved = true;
+            recordAmbiguousLocal(
+              u.idx,
+              u.entry,
+              u.entryMedia,
+              u.entryProfile.fallbackMedia,
+              '命中同博主精确媒体与体积指纹（跨站同包异名/无标题），请人工核对后确认归属',
+              [soleWork]
+            );
+          }
+        }
+      }
+
+      // Step B4: Finalize remaining unresolved entries (other_source_only / ignored / net_missing)
+      for (const u of unresolvedEntries) {
+        if (u.resolved) continue;
+        if (u.fallbackSourceOnlyWorks.length > 0) {
           likelyOwnedOtherSourceOnlyCount += 1;
-          if (detailDecisions) {
-            const limited = matchedSourceOnly.slice(0, 5);
+          if (detailDecisionsByIdx) {
+            const limited = u.fallbackSourceOnlyWorks.slice(0, 5);
             for (const mw of limited) {
               if (mw.resolvablePostId !== null) postIdsNeedingMediaCheck.add(mw.resolvablePostId);
             }
-            detailDecisions.push({
+            detailDecisionsByIdx[u.idx] = {
               kind: 'other_source_only',
-              entry,
-              entryMedia,
-              fallbackMedia: entryProfile.fallbackMedia,
-              sourceNames: [...new Set(matchedSourceOnly.flatMap((w) => w.otherSourceNames))],
+              entry: u.entry,
+              entryMedia: u.entryMedia,
+              fallbackMedia: u.entryProfile.fallbackMedia,
+              sourceNames: [...new Set(u.fallbackSourceOnlyWorks.flatMap((w) => w.otherSourceNames))],
               matchedSourceOnly: limited
-            });
+            };
           }
           continue;
         }
 
-        const ignoredMeta = parseIgnoredEntryMetadata(entry.metadata_json);
+        const ignoredMeta = parseIgnoredEntryMetadata(u.entry.metadata_json);
         if (ignoredMeta.ignoredAt) {
           ignoredCount += 1;
-          detailDecisions?.push({
-            kind: 'ignored',
-            entry,
-            fallbackMedia: entryProfile.fallbackMedia,
-            ignoredAt: ignoredMeta.ignoredAt,
-            ignoredReason: ignoredMeta.ignoredReason
-          });
+          if (detailDecisionsByIdx) {
+            detailDecisionsByIdx[u.idx] = {
+              kind: 'ignored',
+              entry: u.entry,
+              fallbackMedia: u.entryProfile.fallbackMedia,
+              ignoredAt: ignoredMeta.ignoredAt,
+              ignoredReason: ignoredMeta.ignoredReason
+            };
+          }
           continue;
         }
 
         netMissingCount += 1;
-        detailDecisions?.push({ kind: 'net_missing', entry, fallbackMedia: entryProfile.fallbackMedia });
+        if (detailDecisionsByIdx) {
+          detailDecisionsByIdx[u.idx] = {
+            kind: 'net_missing',
+            entry: u.entry,
+            fallbackMedia: u.entryProfile.fallbackMedia
+          };
+        }
       }
+
+      const detailDecisions = detailDecisionsByIdx
+        ? detailDecisionsByIdx.filter((d): d is PendingDetailDecision => d !== null)
+        : undefined;
 
       intermediates.push({
         sub,
@@ -2945,7 +3198,9 @@ export class UpstreamRadarService {
         canAssignDirectly,
         localImageCount: w.chosenLocal ? w.chosenLocal.image_count : null,
         localVideoCount: w.chosenLocal ? w.chosenLocal.video_count : null,
+        localTotalBytes: w.chosenLocal && w.chosenLocal.total_bytes > 0 ? w.chosenLocal.total_bytes : null,
         mediaCountCorroborated: workIsMediaCorroborated(entryMedia, w, 'standard'),
+        mediaBytesCorroborated: isBytesWithinTolerance(entryMedia.bytes ?? null, w.localMedia.bytes ?? null, 0.06),
         legacyCostuanCoMigrationCount: w.legacySiblingCount,
         hasActiveSiblingDownload: w.hasActiveSiblingDownload,
         otherSourceNames: w.otherSourceNames

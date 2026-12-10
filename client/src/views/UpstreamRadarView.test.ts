@@ -939,4 +939,102 @@ describe('UpstreamRadarView', () => {
     expect(wrapperBig.get('[data-test="radar-notice"]').text()).toContain('分 2 批');
     wrapperBig.unmount();
   });
+
+  it('Matching v2.2 UX: displays formatted local bytes and upstream byte fallback alongside media badges for Tier 6 fingerprint entries', async () => {
+    const MiB = 1024 * 1024;
+    apiMocks.fetchCreatorReconciliation.mockResolvedValueOnce({
+      source: 'ecytt',
+      subscriptionId: 1,
+      creatorId: 11,
+      creatorName: 'SynthAlpha',
+      localWorkCount: 10,
+      trackingGroup: 'owned',
+      sourceCollectionId: 'post:7001',
+      wpPostId: 7001,
+      collectionTitle: 'SynthAlpha 合集',
+      declaredWorkCount: 1,
+      collectionUrl: 'https://upstream-wp.example/7001.html',
+      lastModifiedGmt: '2026-12-10T08:00:00',
+      lastUpdateNote: null,
+      lastSyncedAt: '2026-12-10T08:00:00.000Z',
+      circuitBreakerTripped: false,
+      circuitBreakerReason: null,
+      counts: {
+        totalActiveEntries: 1,
+        confirmedSatisfied: 0,
+        likelyOwnedUnaccepted: 1,
+        likelyOwnedConfirmable: 0,
+        likelyOwnedOtherSourceOnly: 0,
+        likelyOwnedAmbiguous: 1,
+        netMissing: 0,
+        ignored: 0,
+        totalLegacyCostuanCoMigrations: 0
+      },
+      buckets: {
+        netMissing: [],
+        likelyOwnedUnaccepted: [
+          {
+            entryId: 5001,
+            entryKey: 'ord:1',
+            sourceOrder: 1,
+            sourceOrderLabel: 'NO.001',
+            rawTitle: 'NO.001 来源未提供标题 [30P 138MB]',
+            cleanTitle: '来源未提供标题',
+            mediaSummary: null,
+            declaredImages: 30,
+            declaredVideos: null,
+            declaredBytes: 138 * MiB,
+            orderCollision: false,
+            firstSeenAt: '2026-12-10T08:00:00.000Z',
+            lastSeenAt: '2026-12-10T08:00:00.000Z',
+            ignoredAt: null,
+            ignoredReason: null,
+            bucket: 'likely_owned_unaccepted',
+            subKind: 'ambiguous_local_candidate',
+            canOneClickConfirm: false,
+            reason: '命中同博主精确媒体与体积指纹（跨站同包异名/无标题），请人工核对后确认归属',
+            recommendedLocalWorkId: null,
+            legacyCostuanCoMigrationCount: 0,
+            candidates: [
+              {
+                workId: 901,
+                workTitle: '本地原名作品',
+                localWorkId: 9901,
+                folderName: '本地原名作品',
+                postId: 901,
+                resolvablePostId: 901,
+                hasLiveMedia: true,
+                canAssignDirectly: true,
+                localImageCount: 30,
+                localVideoCount: 0,
+                localTotalBytes: 138 * MiB,
+                mediaCountCorroborated: true,
+                mediaBytesCorroborated: true,
+                legacyCostuanCoMigrationCount: 0,
+                hasActiveSiblingDownload: false,
+                otherSourceNames: []
+              }
+            ],
+            collectionUrl: 'https://upstream-wp.example/7001.html'
+          }
+        ],
+        confirmedSatisfied: [],
+        ignored: []
+      }
+    });
+
+    const wrapper = mount(UpstreamRadarView);
+    await flushPromises();
+    await wrapper.get('[data-test="tab-likely-owned"]').trigger('click');
+
+    // Upstream side falls back to P + formatted bytes when mediaSummary is null
+    expect(wrapper.get('[data-test="entry-media-5001"]').text()).toContain('30P · 138MB');
+    // Local candidate side renders formatted bytes alongside P count and green bytes-corroborated badge
+    expect(wrapper.get('[data-test="candidate-local-media-5001-901"]').text()).toContain('本地 30P · 138MB');
+    expect(wrapper.find('[data-test="candidate-media-corroborated-5001-901"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="candidate-bytes-corroborated-5001-901"]').exists()).toBe(true);
+    // Tier 6 manual-review checkbox stays unchecked by default
+    expect((wrapper.get('[data-test="manual-select-5001"]').element as HTMLInputElement).checked).toBe(false);
+    wrapper.unmount();
+  });
 });

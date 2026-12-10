@@ -77,7 +77,11 @@ const STRUCTURAL_CORE_STOPWORDS = new Set([
   '纯享版',
   '完整版',
   '高清',
-  '高清版'
+  '高清版',
+  '来源未提供标题',
+  '未提供标题',
+  '无标题',
+  'untitled'
 ]);
 
 /**
@@ -213,8 +217,10 @@ export function foldCjkAndHomophones(text: string): string {
     }
   }
   let out = folded ?? nfkc;
+  if (out.includes('の')) out = out.replace(/の/gu, '的');
   if (out.includes('私访')) out = out.replace(/私访/gu, '私房');
   if (out.includes('诱或')) out = out.replace(/诱或/gu, '诱惑');
+  if (out.includes('自怕') || out.includes('自摄')) out = out.replace(/自[怕摄]/gu, '自拍');
   if (out.includes('咝')) {
     out = out
       .replace(/咝袜/gu, '丝袜')
@@ -222,6 +228,21 @@ export function foldCjkAndHomophones(text: string): string {
       .replace(/([白黑肉灰红粉紫蓝绿透网油亮浅深])咝/gu, '$1丝');
   }
   return out;
+}
+
+/**
+ * Strips inline media-count addenda (+1V, +2P) and "&舞蹈" suffixes from titles
+ * without disturbing "+猫猫耳" or version markers like "V2".
+ */
+function stripInlineMediaModifiers(text: string): string {
+  let out = text;
+  if (out.includes('+')) {
+    out = out.replace(/(?<!\d)\s*\+\s*\d{1,4}\s*[PV](?![A-Za-z0-9])/giu, '');
+  }
+  if (out.includes('&') && out.includes('舞蹈')) {
+    out = out.replace(/\s*&\s*舞蹈/gu, '');
+  }
+  return out.replace(/\s+/gu, ' ').trim();
 }
 
 /**
@@ -289,6 +310,8 @@ export function stripRuntimeTitleNoise(text: string): { text: string; fallbackMe
     lastCode === 0x6d /* m */ ||
     lastCode === 0x47 /* G */ ||
     lastCode === 0x67 /* g */ ||
+    lastCode === 0x46 /* F (GIF/PDF) */ ||
+    lastCode === 0x66 /* f */ ||
     (lastCode >= 0x31 && lastCode <= 0x39); /* 1-9 for ~1 or MP4 */
   if (
     !endsWithMediaOrParen &&
@@ -335,9 +358,15 @@ export interface DateSignature {
 export interface PartVersionSignature {
   partKey: string | null;
   isNonFirstPart: boolean;
+  seasonKey: string | null;
   versionKey: string | null;
   isNonFirstVersion: boolean;
   editionLetter: string | null;
+}
+
+export interface PlainCoreEntry {
+  key: string;
+  text: string;
 }
 
 export interface NormalizedTitleProfile {
@@ -348,15 +377,24 @@ export interface NormalizedTitleProfile {
   partVersion: PartVersionSignature;
   /** Tier 1 key: noise + CJK folded + creator/dual-alias stripped + date normalized + symbol-stripped */
   tier1Key: string;
-  /** Tier 3 keys: quoted cores (『...』/「...」/《...》) and date/bonus-stripped core */
+  /** Tier 3 cores: quoted cores (『...』/「...」/《...》 and orphan ...』) and date/bonus-stripped core */
   tier3Cores: string[];
+  /** Tier 3B explicit book/corner-bracket cores */
+  quotedCores: string[];
+  /** Tier 3B non-quoted plain cores with corresponding spaced text for Latin whole-word counting */
+  plainCoreEntries: PlainCoreEntry[];
+  /** Comiket event tags (e.g. c102, c103) for Tier 3B asymmetry blocking */
+  comiketTags: string[];
   /** Tier 4 containment core (length >= 3, non-stopword, non-numeric) */
   tier4Core: string;
+  /** Spaced wrapper-stripped text for lazy Tier 5 tokenization */
+  tier5SpacedText: string;
 }
 
 export interface EffectiveMediaCounts {
   images: number | null;
   videos: number | null;
+  bytes?: number | null;
 }
 
 export function extractVolNumber(text: string, sourceOrderLabel?: string | null): number | null {
@@ -377,7 +415,7 @@ export function extractVolNumber(text: string, sourceOrderLabel?: string | null)
 }
 
 const DATE_LIKE_START_RE =
-  /^(?:20[1-3]\d(?:[-./年]|(?:0[1-9]|1[0-2])(?:月|\s|[-_./]|[\u3400-\u9FFF]|$))|(?:1[5-9]|2\d|3[0-5])(?:年|(?:\s*(?:十二|十一|[一二三四五六七八九十])\s*月)|(?:0[1-9]|1[0-2])\s*月|[./-](?:0?[1-9]|1[0-2])(?:\s*月|\s|[\u3400-\u9FFF]|$)))/u;
+  /^(?:20[1-3]\d(?:[-./年]|(?:0[1-9]|1[0-2])(?:月|\s|[-_./]|[\u3400-\u9FFF]|$))|(?:1[5-9]|2\d|3[0-5])(?:年|(?:\s*(?:十二|十一|[一二三四五六七八九十])\s*月)|(?:0[1-9]|1[0-2])\s*月|[./-](?:0?[1-9]|1[0-2])(?:[./-](?:0?[1-9]|[12]\d|3[01])(?:\s|[-_./]|[\u3400-\u9FFF]|$)|\s*月|\s|[\u3400-\u9FFF]|$)))/u;
 
 const EMBEDDED_NO_RE =
   /(?<![A-Za-z0-9])NO\.?\s*\d{1,6}(?!\d)(?:[\s\-_–—:：.、/|]+|(?=[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF【\[（(《「『]))(.+)$/iu;
@@ -412,7 +450,7 @@ export function createCreatorNameMatcher(creatorNames: readonly string[]): Prepa
   const trailingCreatorRe =
     foldedNames.length > 0
       ? new RegExp(
-          `(?:[\\s\\-–—_:|：/]+(?:by\\s+)?)(?:${foldedNames.map((n) => escapeRegExp(n)).join('|')})\\s*$`,
+          `(?:[\\s\\-–—_:|：/]+(?:by\\s+)?)(?:${foldedNames.map((n) => escapeRegExp(n)).join('|')})(?:[\\s_-]*(?:ovo|qwq|qaq|owo))?\\s*$`,
           'iu'
         )
       : null;
@@ -457,7 +495,13 @@ function stripCreatorAndOrderTokens(folded: string, matcher: PreparedCreatorMatc
         const name = matcher.foldedNames[ni]!;
         const lowerName = matcher.lowerFoldedNames[ni]!;
         if (!lowerCurrent.startsWith(lowerName)) continue;
-        const rest = current.slice(name.length);
+        let rest = current.slice(name.length);
+        let strippedKaomoji = false;
+        const kaomojiTail = /^[\s_-]*(?:ovo|qwq|qaq|owo)(?![A-Za-z0-9])/iu.exec(rest);
+        if (kaomojiTail) {
+          rest = rest.slice(kaomojiTail[0].length);
+          strippedKaomoji = true;
+        }
         // 3a. Followed immediately by parenthesized dual alias: Name(Alias) ...
         if (rest.includes('(') || rest.includes('（')) {
           const dualParen = /^\s*[（(][^()（）]{1,50}[）)][\s\-–—_:|：/.]*(.*)$/u.exec(rest);
@@ -472,11 +516,14 @@ function stripCreatorAndOrderTokens(folded: string, matcher: PreparedCreatorMatc
           current = sepRest[1]!.trim();
           break;
         }
-        // 3c. CJK creator name immediately followed by date, NO., VOL., or bracketed title
+        // 3c. Creator name immediately followed by bracketed title, or CJK/kaomoji creator immediately followed by date/NO./VOL./CJK
         if (
-          matcher.hasCjkByIndex[ni] &&
           rest.trim().length >= 2 &&
-          (DATE_LIKE_START_RE.test(rest) || /^(?:NO\.?|VOL\.?|[『「《【\[（(])/iu.test(rest))
+          (/^[『「《【\[]/u.test(rest) ||
+            ((matcher.hasCjkByIndex[ni] || strippedKaomoji) &&
+              (DATE_LIKE_START_RE.test(rest) ||
+                /^(?:NO\.?|VOL\.?|[『「《【\[（(])/iu.test(rest) ||
+                (strippedKaomoji && /^[\u3400-\u9FFF]/u.test(rest)))))
         ) {
           current = rest.trim();
           break;
@@ -641,11 +688,18 @@ function normalizeDatesAndExtract(text: string): { normalizedText: string; date:
   }
 
   if (hasDateSep) {
-    // 6. Full YYYY[-./]MM[-./]DD: record year/month without erasing day from tier1Key
+    // 6. Full YYYY[-./]MM[-./]DD: normalize day without erasing it from tier1Key
     if (has20) {
-      for (const m of out.matchAll(/(?<!\d)(20[1-3]\d)[-./](0?[1-9]|1[0-2])[-./](0?[1-9]|[12]\d|3[01])(?!\d)/gu)) {
-        recordDate(Number(m[1]), Number(m[2]));
-      }
+      out = out.replace(
+        /(?<!\d)(20[1-3]\d)([-./])(0?[1-9]|1[0-2])\2(0?[1-9]|[12]\d|3[01])(?!\d)/gu,
+        (_full, yStr: string, _sep: string, mStr: string, dStr: string) => {
+          const y = Number(yStr);
+          const m = Number(mStr);
+          const d = Number(dStr);
+          recordDate(y, m);
+          return ` ${y}年${m}月${d}日 `;
+        }
+      );
 
       // 7. Full YYYY[-./]MM (not followed by -DD) (+ optional 月/作品)
       out = out.replace(
@@ -658,6 +712,18 @@ function normalizeDatesAndExtract(text: string): { normalizedText: string; date:
         }
       );
     }
+
+    // 6b. 2-digit YY[-./]MM[-./]DD (e.g. "23.02.06" -> year 2023, month 2)
+    out = out.replace(
+      /(?<![A-Za-z0-9.])(1[5-9]|2\d|3[0-5])([-./])(0?[1-9]|1[0-2])\2(0?[1-9]|[12]\d|3[01])(?![A-Za-z0-9.])/gu,
+      (_full, yyStr: string, _sep: string, mStr: string, dStr: string) => {
+        const y = 2000 + Number(yyStr);
+        const m = Number(mStr);
+        const d = Number(dStr);
+        recordDate(y, m);
+        return ` ${y}年${m}月${d}日 `;
+      }
+    );
 
     // 9. Bounded 2-digit YY.MM / YY-MM (two-digit month without 月, e.g. "24.04 主题")
     out = out.replace(
@@ -706,40 +772,406 @@ function normalizeDatesAndExtract(text: string): { normalizedText: string; date:
   };
 }
 
+export function extractDateSignature(text: string): DateSignature {
+  return normalizeDatesAndExtract(foldCjkAndHomophones(text)).date;
+}
+
+const ENGLISH_MONTH_TOKENS = new Set([
+  'jan',
+  'january',
+  'feb',
+  'february',
+  'mar',
+  'march',
+  'apr',
+  'april',
+  'may',
+  'jun',
+  'june',
+  'jul',
+  'july',
+  'aug',
+  'august',
+  'sep',
+  'sept',
+  'september',
+  'oct',
+  'october',
+  'nov',
+  'november',
+  'dec',
+  'december'
+]);
+
+const LATIN_FUNCTION_AND_GENERIC_STOPWORDS = new Set([
+  ...ENGLISH_MONTH_TOKENS,
+  'the',
+  'and',
+  'for',
+  'with',
+  'from',
+  'into',
+  'onto',
+  'this',
+  'that',
+  'your',
+  'her',
+  'his',
+  'our',
+  'its',
+  'you',
+  'are',
+  'was',
+  'not',
+  'but',
+  'out',
+  'all',
+  'new',
+  'old',
+  'day',
+  'night',
+  'set',
+  'vol',
+  'part',
+  'ver',
+  'cos',
+  'cosplay',
+  'photo',
+  'photos',
+  'gallery',
+  'collection',
+  'video',
+  'movie',
+  'bonus',
+  'special',
+  'extra',
+  'selfie',
+  'fantia',
+  'patreon',
+  'gumroad',
+  'onlyfans',
+  'candfans',
+  'herovia',
+  'afdian',
+  'unifans',
+  'fanbox',
+  'pixiv',
+  'twitter',
+  'weibo',
+  'bilibili',
+  'douyin',
+  'maid',
+  'bunny',
+  'nurse',
+  'school',
+  'office',
+  'swimsuit',
+  'bikini',
+  'lingerie',
+  'cute',
+  'sexy',
+  'hot',
+  'girl',
+  'girls',
+  'cat',
+  'fox',
+  'wolf',
+  'black',
+  'white',
+  'red',
+  'blue',
+  'pink',
+  'dark',
+  'light',
+  'summer',
+  'winter',
+  'spring',
+  'autumn',
+  'fall',
+  'christmas',
+  'halloween',
+  'valentine',
+  'daily',
+  'monthly',
+  'weekly',
+  'happy',
+  'love',
+  'sweet',
+  'full',
+  'edition',
+  'version',
+  'pack',
+  'bundle',
+  'vip',
+  'free',
+  'fan',
+  'fans',
+  'club',
+  'box',
+  'mini',
+  'plus',
+  'pro',
+  'max',
+  'raw',
+  'jpg',
+  'png',
+  'gif',
+  'mp4',
+  'mov',
+  'pdf',
+  'zip',
+  'rar',
+  'untitled'
+]);
+
+const ALIAS_PREFIX_STOPWORDS = new Set([
+  ...TIER4_CONTAINMENT_STOPWORDS,
+  ...LATIN_FUNCTION_AND_GENERIC_STOPWORDS,
+  '盒岛',
+  '爱发电',
+  '微博',
+  'b站',
+  '小红书',
+  '抖音',
+  'xhs',
+  '微密',
+  '微密圈',
+  '秀人',
+  '秀人网',
+  '语画界',
+  '美媛馆',
+  '花漾',
+  '星颜社',
+  '魅妍社',
+  '尤果',
+  '尤物馆',
+  '碧蓝',
+  '方舟',
+  '崩铁',
+  '铁道',
+  '星铁',
+  '原皮',
+  '赛马娘',
+  '东方',
+  '舰娘',
+  '少女前线',
+  '少前',
+  '重返未来',
+  '鸣潮',
+  '尘白禁区',
+  '棕色尘埃',
+  '阴阳师',
+  '鬼灭之刃',
+  '电锯人',
+  '咒术回战',
+  '海贼王',
+  '火影忍者',
+  '死神',
+  '间谍过家家',
+  '葬送的芙莉莲',
+  '芙莉莲',
+  '孤独摇滚',
+  '约会大作战',
+  '刀剑神域',
+  '命运石之门',
+  '新世纪福音战士',
+  'eva',
+  're0',
+  'fate',
+  'genshin',
+  'azur',
+  'arknights',
+  'honkai',
+  'bluearchive',
+  'zzz',
+  'wuthering',
+  'hololive',
+  'nijisanji',
+  'vtuber',
+  'vocaloid',
+  'miku',
+  '初音未来',
+  '东方project',
+  'touhou',
+  'pokemon',
+  '宝可梦',
+  'ff7',
+  'nier',
+  '尼尔',
+  'lolita',
+  '洛丽塔',
+  '汉元素',
+  '纯欲',
+  '御姐',
+  '少女',
+  '学院',
+  '秋日',
+  '春日',
+  '冬日',
+  '限定',
+  '特别',
+  '番外',
+  '精选',
+  '会员',
+  '粉丝',
+  '里程',
+  '里程碑',
+  '目标',
+  '奖励',
+  '月票',
+  '小剧场',
+  '舞蹈',
+  '圣诞',
+  '万圣',
+  '情人节'
+]);
+
+const PLATFORM_GOAL_REWARD_TEST_RE =
+  /(?:(?:盒岛|爱发电|afdian|fantia|patreon|舰长|粉丝)\s*)?(?:(?:20[1-3]\d|1[5-9]|2\d|3[0-5])\s*年\s*)?\d{2,6}\s*(?:里程)?目标(?:奖励)?/iu;
+const PLATFORM_GOAL_REWARD_REPLACE_RE =
+  /(?:(?:盒岛|爱发电|afdian|fantia|patreon|舰长|粉丝)\s*)?(?:(?:20[1-3]\d|1[5-9]|2\d|3[0-5])\s*年\s*)?\d{2,6}\s*(?:里程)?目标(?:奖励)?/giu;
+
+const STANDALONE_REWARD_WRAPPER_TEST_RE =
+  /(?:月票专属特典|票专属特典|月票特典|专属特典|T\d+\s*专属(?:特典|舞蹈)|T\d+\s*特典|专属舞蹈|里程目标奖励|目标奖励|里程碑(?:\d+奖励)?|小剧场|粉丝福利|订阅专属|(?:\d+\s*日[圆円])?订阅内容|会员订阅合集|会员订阅|序号\s*\d+|第[一二三四五六七八九十\d]{1,2}季)/iu;
+const STANDALONE_REWARD_WRAPPER_REPLACE_RE =
+  /(?:月票专属特典|票专属特典|月票特典|专属特典|T\d+\s*专属(?:特典|舞蹈)|T\d+\s*特典|专属舞蹈|里程目标奖励|目标奖励|里程碑(?:\d+奖励)?|小剧场|粉丝福利|订阅专属|(?:\d+\s*日[圆円])?订阅内容|会员订阅合集|会员订阅|序号\s*\d+|第[一二三四五六七八九十\d]{1,2}季)/giu;
+
+const ALIAS_CONTEXTUAL_FOLLOW_RE =
+  /^(?:(?:0?[1-9]|1[0-2]|十二|十一|[一二三四五六七八九十])\s*月|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?![a-z])|月票|票专属|专属|T\d+|里程|目标|粉丝福利|订阅|会员订阅|舰长|特典|小剧场|盒岛|爱发电|序号|第[一二三四五六七八九十\d]{1,2}季|\d+\s*日[圆円]|[『「])/iu;
+
+/**
+ * Dynamically detects unlisted high-frequency creator alias prefixes within a single subscription's
+ * snapshot titles (pure in-memory, zero hardcoding).
+ * Triggers only when a leading token (length 2..18, excluding digits/dates/months/stopwords/known names)
+ * appears >= 3 times and is immediately followed by date/month/reward/『/「 at least 2 times.
+ */
+export function detectFrequentSubscriptionAliasPrefixes(
+  cleanTitles: readonly string[],
+  creatorNames: readonly string[]
+): string[] {
+  if (cleanTitles.length < 3) return [];
+  const knownCompact = new Set<string>();
+  for (const name of creatorNames) {
+    const compact = strippedKeyOf(foldCjkAndHomophones(name));
+    if (compact.length >= 2) knownCompact.add(compact);
+  }
+
+  const stats = new Map<string, { sample: string; total: number; contextual: number }>();
+
+  for (const raw of cleanTitles) {
+    const denoised = stripRuntimeTitleNoise(raw).text;
+    let current = foldCjkAndHomophones(denoised).replace(/\s+/gu, ' ').trim();
+    if (!current) continue;
+
+    // Strip leading NO.<n> or non-date bare number before inspecting leading token
+    const noLead =
+      /^NO\.?\s*\d{1,6}(?!\d)(?:[\s\-_–—:：.、/|]+|(?=[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF【\[（(《「『]))(.+)$/iu.exec(
+        current
+      );
+    if (noLead && noLead[1]!.trim().length > 0) {
+      current = noLead[1]!.trim();
+    } else if (!DATE_LIKE_START_RE.test(current)) {
+      const bareLead = /^\d{1,5}[\s._、：:]+(.+)$/u.exec(current);
+      if (bareLead && bareLead[1]!.trim().length >= 2 && !/^[-~～—–]\s*\d+/.test(bareLead[1]!.trim())) {
+        current = bareLead[1]!.trim();
+      }
+    }
+
+    const leadMatch =
+      /^([^\s\-–—_:|：/『「《【\[（(]{2,18})(?:[\s\-–—_:|：/]+|(?=[『「]))(.+)$/u.exec(current) ??
+      /^([\u3400-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]{2,10})((?:20[1-3]\d|(?:1[5-9]|2\d|3[0-5])(?:年|0[1-9]|1[0-2]|十二|十一|[一二三四五六七八九十]))月.*)$/u.exec(
+        current
+      );
+    if (!leadMatch) continue;
+
+    const tok = leadMatch[1]!.trim();
+    const rem = leadMatch[2]!.trim();
+    const tokLen = [...tok].length;
+    if (tokLen < 2 || tokLen > 18 || rem.length < 2) continue;
+
+    const tokLower = tok.toLowerCase();
+    const tokCompact = strippedKeyAlreadyNfkc(tok);
+    if (tokCompact.length < 2 || knownCompact.has(tokCompact)) continue;
+    if (/^\d+$/u.test(tokCompact)) continue;
+    if (/^(?:no\.?|vol\.?|ep\.?|part|pt\.?|ver\.?|v\d*|c\d{2,3}|t\d+|#\d+)$/iu.test(tok)) continue;
+    if (DATE_LIKE_START_RE.test(tok)) continue;
+    if (ENGLISH_MONTH_TOKENS.has(tokLower) || ALIAS_PREFIX_STOPWORDS.has(tokLower) || ALIAS_PREFIX_STOPWORDS.has(tokCompact)) {
+      continue;
+    }
+    if (PLATFORM_GOAL_REWARD_TEST_RE.test(tok) || STANDALONE_REWARD_WRAPPER_TEST_RE.test(tok)) continue;
+    if (/[\d月]/u.test(tok)) {
+      const tokDate = normalizeDatesAndExtract(tok).date;
+      if (tokDate.years.length > 0 || tokDate.months.length > 0) continue;
+    }
+
+    const isContextual = DATE_LIKE_START_RE.test(rem) || ALIAS_CONTEXTUAL_FOLLOW_RE.test(rem);
+    let rec = stats.get(tokLower);
+    if (!rec) {
+      rec = { sample: tok, total: 0, contextual: 0 };
+      stats.set(tokLower, rec);
+    }
+    rec.total += 1;
+    if (isContextual) rec.contextual += 1;
+  }
+
+  const detected: string[] = [];
+  for (const rec of stats.values()) {
+    if (rec.total >= 3 && rec.contextual >= 2) {
+      detected.push(rec.sample);
+    }
+  }
+  return detected;
+}
+
 export function extractPartVersionSignature(foldedText: string): PartVersionSignature {
   let partKey: string | null = null;
   let isNonFirstPart = false;
+  let seasonKey: string | null = null;
   let versionKey: string | null = null;
   let isNonFirstVersion = false;
   let editionLetter: string | null = null;
 
+  // Strip catalog serial wrappers like "序号 12" so their digits are never mistaken for trailing part ordinals
+  const partInspectText = foldedText.includes('序号')
+    ? foldedText.replace(/序号\s*\d+/gu, ' ').replace(/\s+/gu, ' ').trim()
+    : foldedText;
+
+  // Season markers (第N季): tracked separately from partKey so single-sided season packaging does not falsely veto
+  const seasonMatch = /第([一二三四五六七八九十]|\d{1,2})季/u.exec(partInspectText);
+  if (seasonMatch) {
+    const n = parseOrdinalToken(seasonMatch[1]!);
+    if (n !== null) {
+      seasonKey = `season:${n}`;
+    }
+  }
+
   // Part markers: 上/中/下/前/后
-  if (/(?:上篇|上集|上部|上卷|[（(]\s*上\s*[)）]|\s+上$)/u.test(foldedText)) {
+  if (/(?:上篇|上集|上部|上卷|[（(]\s*上\s*[)）]|\s+上$)/u.test(partInspectText)) {
     partKey = 'half:upper';
     isNonFirstPart = false;
-  } else if (/(?:中篇|中集|中部|中卷|[（(]\s*中\s*[)）]|\s+中$)/u.test(foldedText)) {
+  } else if (/(?:中篇|中集|中部|中卷|[（(]\s*中\s*[)）]|\s+中$)/u.test(partInspectText)) {
     partKey = 'half:middle';
     isNonFirstPart = true;
-  } else if (/(?:下篇|下集|下部|下卷|[（(]\s*下\s*[)）]|\s+下$)/u.test(foldedText)) {
+  } else if (/(?:下篇|下集|下部|下卷|[（(]\s*下\s*[)）]|\s+下$)/u.test(partInspectText)) {
     partKey = 'half:lower';
     isNonFirstPart = true;
-  } else if (/(?:前篇|前编)/u.test(foldedText)) {
+  } else if (/(?:前篇|前编)/u.test(partInspectText)) {
     partKey = 'half:front';
     isNonFirstPart = false;
-  } else if (/(?:后篇|后编)/u.test(foldedText)) {
+  } else if (/(?:后篇|后编)/u.test(partInspectText)) {
     partKey = 'half:back';
     isNonFirstPart = true;
   }
 
   // Part N / Pt.N
-  const partNumMatch = /(?<![A-Za-z0-9])(?:Part|Pt)\.?\s*0*([1-9]\d?)(?![A-Za-z0-9])/iu.exec(foldedText);
+  const partNumMatch = /(?<![A-Za-z0-9])(?:Part|Pt)\.?\s*0*([1-9]\d?)(?![A-Za-z0-9])/iu.exec(partInspectText);
   if (partNumMatch) {
     const n = Number(partNumMatch[1]);
     partKey = `part:${n}`;
     isNonFirstPart = n > 1;
   } else if (!partKey) {
-    // 第一弹 / 第二弹 / 第2部 / 第2篇 / 第2集
-    const ordMatch = /第([一二三四五六七八九十]|\d{1,2})[弹部篇集期季卷]/u.exec(foldedText);
+    // 第一弹 / 第二弹 / 第2部 / 第2篇 / 第2集 / 第2期 / 第2卷 (excluding 第N季!)
+    const ordMatch = /第([一二三四五六七八九十]|\d{1,2})[弹部篇集期卷]/u.exec(partInspectText);
     if (ordMatch) {
       const n = parseOrdinalToken(ordMatch[1]!);
       if (n !== null) {
@@ -749,14 +1181,25 @@ export function extractPartVersionSignature(foldedText: string): PartVersionSign
     }
   }
 
+  // Trailing bare ordinal [1-9] right after CJK / Kana / Hangul (e.g. "制服4" vs "制服", "订阅3" vs "订阅")
+  if (!partKey) {
+    const tailNumMatch =
+      /(?<=[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF])\s*([1-9])(?:\s*[』」》])?\s*$/u.exec(partInspectText);
+    if (tailNumMatch) {
+      const n = Number(tailNumMatch[1]);
+      partKey = `tailnum:${n}`;
+      isNonFirstPart = n > 1;
+    }
+  }
+
   // Version markers: V1/V2/V3, Ver.1/Ver.2, 第2版 (strictly never matches VOL.<n> or 1V)
-  const verMatch = /(?<![A-Za-z0-9])(?:VER\.?|V)\s*0*([1-9]\d?(?:\.\d+)?)(?![A-Za-z0-9])/iu.exec(foldedText);
+  const verMatch = /(?<![A-Za-z0-9])(?:VER\.?|V)\s*0*([1-9]\d?(?:\.\d+)?)(?![A-Za-z0-9])/iu.exec(partInspectText);
   if (verMatch) {
     const rawNum = verMatch[1]!;
     versionKey = `v:${rawNum}`;
     isNonFirstVersion = Number.parseFloat(rawNum) > 1;
   } else {
-    const cnVerMatch = /第([一二三四五六七八九十]|\d{1,2})版/u.exec(foldedText);
+    const cnVerMatch = /第([一二三四五六七八九十]|\d{1,2})版/u.exec(partInspectText);
     if (cnVerMatch) {
       const n = parseOrdinalToken(cnVerMatch[1]!);
       if (n !== null) {
@@ -766,18 +1209,21 @@ export function extractPartVersionSignature(foldedText: string): PartVersionSign
     }
   }
 
-  // Trailing edition letter A/B/C/D (e.g. "主题 A", "主题-B", "主题(C)", "女仆A", never "2B")
-  const sepLetter = /(?:[\s\-_–—/(（])([A-D])(?:[)）])?\s*$/u.exec(foldedText);
+  // Trailing edition letter A/B/C/D (e.g. "主题 A", "主题-B", "主题(C)", "女仆A", never "2B" or "B WITH B")
+  const sepLetter = /(?:[\s\-_–—/(（])([A-D])(?:[)）])?\s*$/u.exec(partInspectText);
   if (sepLetter) {
-    editionLetter = sepLetter[1]!.toUpperCase();
+    const beforeSep = partInspectText.slice(0, sepLetter.index).trimEnd();
+    if (!/(?:^|[\s\-_–—/(（])(?:with|and|of|to|in|my|for|the)$/iu.test(beforeSep)) {
+      editionLetter = sepLetter[1]!.toUpperCase();
+    }
   } else {
-    const cjkLetter = /(?<=[\u3400-\u9FFF])([A-D])\s*$/u.exec(foldedText);
+    const cjkLetter = /(?<=[\u3400-\u9FFF])([A-D])\s*$/u.exec(partInspectText);
     if (cjkLetter) {
       editionLetter = cjkLetter[1]!.toUpperCase();
     }
   }
 
-  return { partKey, isNonFirstPart, versionKey, isNonFirstVersion, editionLetter };
+  return { partKey, isNonFirstPart, seasonKey, versionKey, isNonFirstVersion, editionLetter };
 }
 
 function stripLeadingUnlistedAliasParen(text: string): string {
@@ -787,19 +1233,44 @@ function stripLeadingUnlistedAliasParen(text: string): string {
   const rest = m[2]!.trim();
   if (rest.length < 2) return text;
   // Never strip if the parenthesized tag holds a date, part, version, or VOL marker
-  if (
-    /(?:20\d{2}|[01]?\d月|上|中|下|前|后|Part|Pt\.?|Ver\.?|V\d|VOL\.?)/iu.test(inner)
-  ) {
+  if (/(?:20\d{2}|[01]?\d月|上|中|下|前|后|Part|Pt\.?|Ver\.?|V\d|VOL\.?)/iu.test(inner)) {
     return text;
   }
   return rest;
 }
 
 const BONUS_MODIFIER_RE =
-  /(?:^|[\s\-–—_+/|])(?:(?:附赠|含|附带|附)?特典|未公开|无圣光|纯享版?|完整版?|高清版?|花絮|自拍|合集|写真|套图|图集|月度订阅|月度|订阅|作品)(?=$|[\s\-–—_+/|])/gu;
+  /(?<=^|[\s\-–—_+/|『』「」《》【】()（）])(?:(?:附赠|含|附带|附)?特典|未公开|无圣光|纯享版?|完整版?|高清版?|花絮|自拍|合集|写真|套图|图集|月度订阅|月度|订阅|作品)(?=$|[\s\-–—_+/|『』「」《》【】()（）])/gu;
 
 const LEADING_OR_TRAILING_MODIFIER_RE =
-  /^(?:月度订阅|月度|订阅|作品|特典|附特典|含特典|花絮)+|(?:附赠特典|含特典|附特典|特典|未公开|无圣光|纯享版?|完整版?|高清版?|花絮|自拍|作品)+$/gu;
+  /^(?:月票专属特典|票专属特典|月票特典|专属特典|t\d+专属(?:特典|舞蹈)|t\d+特典|专属舞蹈|里程目标奖励|目标奖励|里程碑(?:\d+奖励)?|小剧场|粉丝福利|订阅专属|(?:\d+日[圆円])?订阅内容|会员订阅合集|会员订阅|序号\d+|第[一二三四五六七八九十\d]{1,2}季|月度订阅|月度|订阅|作品|特典|附特典|含特典|花絮)+|(?:月票专属特典|票专属特典|月票特典|专属特典|t\d+专属(?:特典|舞蹈)|t\d+特典|专属舞蹈|里程目标奖励|目标奖励|里程碑(?:\d+奖励)?|小剧场|粉丝福利|订阅专属|(?:\d+日[圆円])?订阅内容|会员订阅合集|会员订阅|序号\d+|第[一二三四五六七八九十\d]{1,2}季|附赠特典|含特典|附特典|特典|未公开|无圣光|纯享版?|完整版?|高清版?|花絮|自拍|作品)+$/gu;
+
+function stripCoreWrappers(text: string): string {
+  return text
+    .replace(PLATFORM_GOAL_REWARD_REPLACE_RE, ' ')
+    .replace(STANDALONE_REWARD_WRAPPER_REPLACE_RE, ' ')
+    .replace(BONUS_MODIFIER_RE, ' ')
+    .replace(/\s+/gu, ' ')
+    .trim();
+}
+
+function stripNormalizedDateTokens(text: string): string {
+  return text
+    .replace(/(?<!\d)20[1-3]\d年(?:[1-9]|1[0-2])月(?:(?:[1-9]|[12]\d|3[01])日)?(?:作品|期|套)?/gu, ' ')
+    .replace(/(?<![\d年])(?:[1-9]|1[0-2])月(?:作品|期|套)?/gu, ' ')
+    .replace(/(?<!\d)20[1-3]\d年(?:作品)?/gu, ' ')
+    .replace(/\s+/gu, ' ')
+    .trim();
+}
+
+function extractComiketTags(text: string): string[] {
+  if (!text.includes('C') && !text.includes('c')) return [];
+  const tags = new Set<string>();
+  for (const m of text.matchAll(/(?<![A-Za-z0-9])C(\d{2,3})(?![A-Za-z0-9])/giu)) {
+    tags.add(`c${m[1]!}`);
+  }
+  return [...tags];
+}
 
 function isValidTier3CoreKey(key: string): boolean {
   if ([...key].length < 2) return false;
@@ -815,8 +1286,57 @@ function isValidTier4CoreKey(key: string): boolean {
   return true;
 }
 
+const GENERIC_PLATFORM_COLLECTION_STRIP_RE =
+  /(?:fantia|patreon|gumroad|onlyfans|candfans|herovia|afdian|unifans|fanbox|盒岛|爱发电|来源未提供标题|未提供标题|无标题|untitled|月票专属特典|票专属特典|月票特典|专属特典|专属舞蹈|里程目标奖励|目标奖励|里程碑|小剧场|粉丝福利|订阅专属|订阅内容|会员订阅|月度订阅|月度|会员|舰长|粉丝|订阅|合集|作品|写真|套图|图集|私房|自拍|福利|特典|视频|花絮|完整版?|纯享版?|高清版?|未公开|无圣光|目标|奖励|月票|专属|内容|舞蹈|\d+日[圆円]|t\d+)/giu;
+
+function isGenericTier3BCore(key: string): boolean {
+  if (!key || [...key].length < 2) return true;
+  if (/^\d+$/u.test(key)) return true;
+  if (TIER4_CONTAINMENT_STOPWORDS.has(key) || ALIAS_PREFIX_STOPWORDS.has(key)) return true;
+  const residual = key.replace(GENERIC_PLATFORM_COLLECTION_STRIP_RE, '');
+  if ([...residual].length < 2 || /^\d+$/u.test(residual)) return true;
+  return false;
+}
+
+export function countHanzi(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if ((code >= 0x3400 && code <= 0x9fff) || (code >= 0xf900 && code <= 0xfaff)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function countKanaHangul(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if ((code >= 0x3040 && code <= 0x30ff) || (code >= 0xac00 && code <= 0xd7af)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function extractQualifyingLatinWords(spacedText: string): string[] {
+  const words: string[] = [];
+  for (const m of spacedText.matchAll(/(?<![A-Za-z0-9])[A-Za-z]{3,}(?![A-Za-z0-9])/gu)) {
+    const w = m[0]!.toLowerCase();
+    if (!LATIN_FUNCTION_AND_GENERIC_STOPWORDS.has(w)) {
+      words.push(w);
+    }
+  }
+  return words;
+}
+
+function countQualifyingLatinWords(spacedText: string): number {
+  return new Set(extractQualifyingLatinWords(spacedText)).size;
+}
+
 /**
- * Builds a complete v2 normalized title profile for either an upstream snapshot entry or a local Work title.
+ * Builds a complete v2.2 normalized title profile for either an upstream snapshot entry or a local Work title.
  */
 export function buildNormalizedTitleProfile(
   raw: string,
@@ -824,53 +1344,75 @@ export function buildNormalizedTitleProfile(
   options: { sourceOrderLabel?: string | null } = {}
 ): NormalizedTitleProfile {
   const { text: denoised, fallbackMedia } = stripRuntimeTitleNoise(raw);
-  const folded = foldCjkAndHomophones(denoised);
+  const folded = stripInlineMediaModifiers(foldCjkAndHomophones(denoised));
   const volNumber = extractVolNumber(folded, options.sourceOrderLabel);
   const strippedCreator = stripCreatorAndOrderTokens(folded, creatorMatcher);
   const { normalizedText, date } = normalizeDatesAndExtract(strippedCreator);
   const partVersion = extractPartVersionSignature(strippedCreator);
+  const comiketTags = extractComiketTags(strippedCreator);
 
   const tier1Key = strippedKeyAlreadyNfkc(normalizedText);
 
-  // Tier 3 cores:
-  // (a) Quoted book/corner-bracket titles 『...』 / 「...」 / 《...》
+  // Tier 3 & Tier 3B(a) quoted cores:
+  // Paired 『...』 / 「...」 / 《...》 AND orphan missing-left-quote "...』"
   const tier3CoreSet = new Set<string>();
+  const quotedCoreSet = new Set<string>();
+
+  const addQuotedSegment = (segment: string, isOrphanCloseQuote: boolean) => {
+    if (!isOrphanCloseQuote) {
+      const rawKey = strippedKeyAlreadyNfkc(segment);
+      if (isValidTier3CoreKey(rawKey)) {
+        tier3CoreSet.add(rawKey);
+        quotedCoreSet.add(rawKey);
+      }
+    }
+    const strippedSeg = stripCoreWrappers(stripNormalizedDateTokens(normalizeDatesAndExtract(segment).normalizedText));
+    const cleanedKey = strippedKeyAlreadyNfkc(strippedSeg).replace(LEADING_OR_TRAILING_MODIFIER_RE, '');
+    if (isValidTier3CoreKey(cleanedKey)) {
+      tier3CoreSet.add(cleanedKey);
+      quotedCoreSet.add(cleanedKey);
+    }
+  };
+
+  let hadPairedCornerQuote = false;
   if (strippedCreator.includes('『') || strippedCreator.includes('「') || strippedCreator.includes('《')) {
     for (const m of strippedCreator.matchAll(/[『「《]([^』」》]{2,60})[』」》]/gu)) {
-      const qKey = strippedKeyAlreadyNfkc(m[1]!);
-      if (isValidTier3CoreKey(qKey)) {
-        tier3CoreSet.add(qKey);
+      hadPairedCornerQuote = true;
+      addQuotedSegment(m[1]!, false);
+    }
+  }
+  // Missing-left-quote "...』" (e.g. "24年3月 星河幻梦物语』附特典")
+  if (!hadPairedCornerQuote && strippedCreator.includes('』') && !strippedCreator.includes('『')) {
+    const closeIdx = strippedCreator.indexOf('』');
+    if (closeIdx >= 2) {
+      const prefixSeg = strippedCreator.slice(0, closeIdx).trim();
+      if (prefixSeg.length >= 2) {
+        addQuotedSegment(prefixSeg, true);
       }
     }
   }
 
-  // (b) Date / optional unlisted leading paren / bonus-modifier stripped core
+  // Tier 3 & Tier 3B(b) non-quoted core: date / optional unlisted leading paren / reward & bonus wrapper stripped
   let coreCandidate =
     normalizedText.startsWith('(') || normalizedText.startsWith('（')
       ? stripLeadingUnlistedAliasParen(normalizedText)
       : normalizedText;
-  // Remove normalized date tokens (YYYY年M月, M月, YYYY年) and optional trailing 作品/期/套
   if (date.years.length > 0 || date.months.length > 0) {
-    coreCandidate = coreCandidate
-      .replace(/(?<!\d)20[1-3]\d年(?:[1-9]|1[0-2])月(?:作品|期|套)?/gu, ' ')
-      .replace(/(?<![\d年])(?:[1-9]|1[0-2])月(?:作品|期|套)?/gu, ' ')
-      .replace(/(?<!\d)20[1-3]\d年(?:作品)?/gu, ' ')
-      .replace(/\s+/gu, ' ')
-      .trim();
+    coreCandidate = stripNormalizedDateTokens(coreCandidate);
   }
 
+  const plainCoreMap = new Map<string, string>();
   const beforeBonus = strippedKeyAlreadyNfkc(coreCandidate);
   if (isValidTier3CoreKey(beforeBonus)) {
     tier3CoreSet.add(beforeBonus);
+    plainCoreMap.set(beforeBonus, coreCandidate);
   }
 
-  const afterBonusText = coreCandidate
-    .replace(BONUS_MODIFIER_RE, ' ')
-    .replace(/\s+/gu, ' ')
-    .trim();
+  const afterBonusText = stripCoreWrappers(coreCandidate);
   const afterBonusKey = strippedKeyAlreadyNfkc(afterBonusText).replace(LEADING_OR_TRAILING_MODIFIER_RE, '');
   if (isValidTier3CoreKey(afterBonusKey)) {
     tier3CoreSet.add(afterBonusKey);
+    plainCoreMap.set(afterBonusKey, afterBonusText);
   }
 
   const preferredCore = isValidTier4CoreKey(afterBonusKey)
@@ -878,6 +1420,8 @@ export function buildNormalizedTitleProfile(
     : isValidTier4CoreKey(beforeBonus)
       ? beforeBonus
       : '';
+
+  const plainCoreEntries: PlainCoreEntry[] = [...plainCoreMap.entries()].map(([key, text]) => ({ key, text }));
 
   return {
     raw,
@@ -887,7 +1431,11 @@ export function buildNormalizedTitleProfile(
     partVersion,
     tier1Key,
     tier3Cores: [...tier3CoreSet],
-    tier4Core: preferredCore
+    quotedCores: [...quotedCoreSet],
+    plainCoreEntries,
+    comiketTags,
+    tier4Core: preferredCore,
+    tier5SpacedText: afterBonusText || coreCandidate
   };
 }
 
@@ -913,11 +1461,20 @@ export function hasSameMonthCorroboration(a: DateSignature, b: DateSignature): b
   return a.months.some((m) => b.months.includes(m));
 }
 
+export function hasSameYearAndMonth(a: DateSignature, b: DateSignature): boolean {
+  if (hasDateConflict(a, b)) return false;
+  if (a.years.length === 0 || b.years.length === 0) return false;
+  if (a.months.length === 0 || b.months.length === 0) return false;
+  return a.years.some((y) => b.years.includes(y)) && a.months.some((m) => b.months.includes(m));
+}
+
 /**
  * Hard Part/Version Conflict Veto:
- * Vetoes conflicting 上篇/下篇, Part 1/2, V1/V2/V3, Ver.1/2, 第一弹/第二弹, trailing edition A/B/C/D.
- * When strictAsymmetric=true (used for Tier 2/3/4), also vetoes when one side explicitly carries a non-first
- * part/version/edition (e.g. 下篇, Part 2, V2, B) while the other side carries none.
+ * Vetoes conflicting 上篇/下篇, Part 1/2, V1/V2/V3, Ver.1/2, 第一弹/第二弹, CJK trailing bare ordinals (制服4),
+ * trailing edition A/B/C/D, and mutually conflicting seasons (第1季 vs 第2季).
+ * When strictAsymmetric=true (used for Tier 2/3/3B/4/5/6), also vetoes when one side explicitly carries
+ * a non-first part/version/edition (e.g. 下篇, Part 2, V2, B, 制服4) while the other side carries none
+ * (season packaging 第N季 is intentionally excluded from asymmetric veto).
  */
 export function hasPartVersionConflict(
   a: PartVersionSignature,
@@ -925,6 +1482,7 @@ export function hasPartVersionConflict(
   options: { strictAsymmetric?: boolean } = {}
 ): boolean {
   if (a.partKey && b.partKey && a.partKey !== b.partKey) return true;
+  if (a.seasonKey && b.seasonKey && a.seasonKey !== b.seasonKey) return true;
   if (a.versionKey && b.versionKey && a.versionKey !== b.versionKey) return true;
   if (a.editionLetter && b.editionLetter && a.editionLetter !== b.editionLetter) return true;
 
@@ -947,9 +1505,60 @@ export function hasPartVersionConflict(
 }
 
 /**
- * Pure-integer Media Count Corroboration Guard (zero string allocation; used for Tier 3, Tier 4 pre-pruning, and UI badge).
- * - 'standard' (Tier 3 & UI badge): |upP - locP| <= max(5, 12%)
- * - 'strict' (Tier 4):              |upP - locP| <= max(4, 9%)
+ * Pure-integer byte tolerance check.
+ */
+export function isBytesWithinTolerance(
+  upBytes: number | null | undefined,
+  locBytes: number | null | undefined,
+  maxRelDiff: number,
+  smallPackAbsBytes = 0,
+  smallPackThresholdBytes = 0
+): boolean {
+  if (
+    typeof upBytes !== 'number' ||
+    typeof locBytes !== 'number' ||
+    !Number.isFinite(upBytes) ||
+    !Number.isFinite(locBytes) ||
+    upBytes <= 0 ||
+    locBytes <= 0
+  ) {
+    return false;
+  }
+  const absDiff = Math.abs(upBytes - locBytes);
+  const maxBytes = Math.max(upBytes, locBytes);
+  if (smallPackAbsBytes > 0 && smallPackThresholdBytes > 0 && maxBytes < smallPackThresholdBytes && absDiff <= smallPackAbsBytes) {
+    return true;
+  }
+  return absDiff / maxBytes <= maxRelDiff;
+}
+
+/**
+ * Zero-tolerance exact P/V equality (used by Tier 5 short-title rule and Tier 6 bijective fingerprint).
+ * Image/mixed pack requires exact upP === locP && upV === locV; pure video allows locP <= 2 && upV === locV.
+ */
+export function isExactMediaCountMatch(
+  upImages: number | null,
+  upVideos: number | null,
+  locImages: number | null,
+  locVideos: number | null
+): boolean {
+  if (locImages === null && locVideos === null) return false;
+  const lp = locImages ?? 0;
+  const lv = locVideos ?? 0;
+  const uv = upVideos ?? 0;
+  if (upImages !== null && upImages > 0) {
+    return upImages === lp && uv === lv;
+  }
+  if ((upImages === null || upImages === 0) && uv > 0) {
+    return lp <= 2 && uv === lv;
+  }
+  return false;
+}
+
+/**
+ * Pure-integer Media Count Corroboration Guard (zero string allocation; used for Tier 3, Tier 4/5 pre-pruning, and UI badge).
+ * - 'standard' (Tier 3, Tier 5 Path B & UI badge): |upP - locP| <= max(5, 12%)
+ * - 'strict' (Tier 4 & Tier 5 Path A):             |upP - locP| <= max(4, 9%)
  * Also handles mixed-pack counts (upP ~= locP + locV) and pure video sets (upP == null && upV > 0 && locP <= 5 && |upV - locV| <= 1).
  */
 export function isMediaCountCorroborated(
@@ -1017,4 +1626,273 @@ export function matchesCorroboratedContainment(coreA: string, coreB: string): bo
   if (shorterLen / longerLen < 0.4) return false;
   if (!isValidTier4CoreKey(shorter)) return false;
   return longer.includes(shorter);
+}
+
+function hasComiketAsymmetry(aTags: readonly string[], bTags: readonly string[]): boolean {
+  if (aTags.length === 0 && bTags.length === 0) return false;
+  if (aTags.length === 0 || bTags.length === 0) return true;
+  return !aTags.some((t) => bTags.includes(t));
+}
+
+/**
+ * Tier 3B: High-specificity proper core matching (resolves same-set edit count deltas without false cross-year matches).
+ * MUST be called ONLY AFTER date conflict veto and strictAsymmetric part/version conflict veto!
+ * (a) Explicit book/corner-bracket core (『...』/「...」/《...》 and orphan ...』): >= 4 Hanzi (or >= 2 Hanzi when same month & non-stopword)
+ * (b) Non-quoted proper core (excluding generic platform/collection words & Comiket C\d{2,3} asymmetry):
+ *     ONLY when both share same year+month OR neither declares a year (strictly blocks dated new set vs undated old set!).
+ *     Allows >= 4 Hanzi / >= 5 Kana+Hangul exact match, or >= 5 Hanzi / >= 6 Kana+Hangul / >= 3 independent Latin whole words containment.
+ */
+export function matchesTier3BProfile(a: NormalizedTitleProfile, b: NormalizedTitleProfile): boolean {
+  if (hasComiketAsymmetry(a.comiketTags, b.comiketTags)) return false;
+
+  // (a) Explicit quoted core path
+  if (a.quotedCores.length > 0 || b.quotedCores.length > 0) {
+    const sameMonth = hasSameMonthCorroboration(a.date, b.date);
+    const allACores = new Set<string>([...a.quotedCores, ...a.plainCoreEntries.map((e) => e.key)]);
+    const allBCores = new Set<string>([...b.quotedCores, ...b.plainCoreEntries.map((e) => e.key)]);
+
+    const matchesQuoted = (q: string, target: string): boolean => {
+      if (!q || !target) return false;
+      if (q === target) {
+        if (isGenericTier3BCore(q)) return false;
+        const hz = countHanzi(q);
+        return hz >= 4 || (sameMonth && hz >= 2);
+      }
+      if (target.includes(q) || q.includes(target)) {
+        const shorter = q.length <= target.length ? q : target;
+        if (isGenericTier3BCore(shorter)) return false;
+        const hz = countHanzi(shorter);
+        return hz >= 4 || (sameMonth && hz >= 2);
+      }
+      return false;
+    };
+
+    for (const q of a.quotedCores) {
+      for (const t of allBCores) {
+        if (matchesQuoted(q, t)) return true;
+      }
+    }
+    for (const q of b.quotedCores) {
+      for (const t of allACores) {
+        if (matchesQuoted(q, t)) return true;
+      }
+    }
+  }
+
+  // (b) Non-quoted high-specificity core path
+  const sameYMOrBothUndated =
+    hasSameYearAndMonth(a.date, b.date) || (a.date.years.length === 0 && b.date.years.length === 0);
+  if (!sameYMOrBothUndated) return false;
+
+  for (const ea of a.plainCoreEntries) {
+    for (const eb of b.plainCoreEntries) {
+      if (ea.key === eb.key) {
+        if (!isGenericTier3BCore(ea.key) && (countHanzi(ea.key) >= 4 || countKanaHangul(ea.key) >= 5)) {
+          return true;
+        }
+        continue;
+      }
+      if (ea.key.includes(eb.key) || eb.key.includes(ea.key)) {
+        const shorter = ea.key.length <= eb.key.length ? ea : eb;
+        if (isGenericTier3BCore(shorter.key)) continue;
+        if (
+          countHanzi(shorter.key) >= 5 ||
+          countKanaHangul(shorter.key) >= 6 ||
+          countQualifyingLatinWords(shorter.text) >= 3
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+const CJK_STOPWORD_PHRASES_SORTED = [...TIER4_CONTAINMENT_STOPWORDS, ...ALIAS_PREFIX_STOPWORDS]
+  .filter((w) => countHanzi(w) >= 2)
+  .sort((a, b) => b.length - a.length);
+
+const CJK_STOPWORD_PHRASE_RE = new RegExp(CJK_STOPWORD_PHRASES_SORTED.map((w) => escapeRegExp(w)).join('|'), 'gu');
+const CJK_SINGLE_FILLER_CHARS = new Set(['的', '之', '了', '与', '和', '及', '第', '版']);
+const KANA_STOPWORDS = new Set(['コスプレ', 'セット', 'フォト', 'ギャラリー', 'ボーナス', 'スペシャル']);
+
+export interface Tier5TokenProfile {
+  cjkNonStopChars: Set<string>;
+  cjkNonStopSeq: string;
+  wholeWords: Set<string>;
+  short2HanziCores: string[];
+  allCores: string[];
+}
+
+export function buildTier5Tokens(profile: NormalizedTitleProfile): Tier5TokenProfile {
+  const spaced = profile.tier5SpacedText;
+  const cleanedForCjk = spaced.replace(CJK_STOPWORD_PHRASE_RE, ' ');
+  const cjkCharsArr: string[] = [];
+  const cjkNonStopChars = new Set<string>();
+  for (let i = 0; i < cleanedForCjk.length; i += 1) {
+    const code = cleanedForCjk.charCodeAt(i);
+    if ((code >= 0x3400 && code <= 0x9fff) || (code >= 0xf900 && code <= 0xfaff)) {
+      const ch = cleanedForCjk[i]!;
+      if (!CJK_SINGLE_FILLER_CHARS.has(ch)) {
+        cjkCharsArr.push(ch);
+        cjkNonStopChars.add(ch);
+      }
+    }
+  }
+
+  const wholeWords = new Set<string>();
+  for (const w of extractQualifyingLatinWords(spaced)) {
+    wholeWords.add(w);
+  }
+  for (const m of spaced.matchAll(/[\u3040-\u30FF]{2,}|[\uAC00-\uD7AF]{2,}/gu)) {
+    const w = m[0]!;
+    if (!KANA_STOPWORDS.has(w)) {
+      wholeWords.add(w);
+    }
+  }
+
+  const allCoresSet = new Set<string>([
+    ...profile.quotedCores,
+    ...profile.plainCoreEntries.map((e) => e.key)
+  ]);
+  const allCores = [...allCoresSet];
+  const short2HanziCores = allCores.filter(
+    (c) => [...c].length === 2 && countHanzi(c) === 2 && !isGenericTier3BCore(c)
+  );
+
+  return {
+    cjkNonStopChars,
+    cjkNonStopSeq: cjkCharsArr.join(''),
+    wholeWords,
+    short2HanziCores,
+    allCores
+  };
+}
+
+function hasSharedContiguous2Gram(seqA: string, seqB: string): boolean {
+  if (seqA.length < 2 || seqB.length < 2) return false;
+  const shorter = seqA.length <= seqB.length ? seqA : seqB;
+  const longer = seqA.length <= seqB.length ? seqB : seqA;
+  for (let i = 0; i + 1 < shorter.length; i += 1) {
+    if (longer.includes(shorter.slice(i, i + 2))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Tier 5 media & bytes gate (pure integer check, run BEFORE tokenization/string work!).
+ * Passes when EITHER:
+ * - Path A: strict P/V corroborated AND (when both have valid bytes: diff <= 6%, or < 120MB pack diff <= 5MB)
+ * - Path B: same year+month AND standard P/V corroborated AND (when both have valid bytes: diff <= 12%)
+ */
+export function passesTier5MediaBytesGate(
+  entryDate: DateSignature,
+  entryMedia: EffectiveMediaCounts,
+  workDates: readonly DateSignature[],
+  workMedia: EffectiveMediaCounts
+): boolean {
+  const upP = entryMedia.images;
+  const upV = entryMedia.videos;
+  const locP = workMedia.images;
+  const locV = workMedia.videos;
+  const upBytes = entryMedia.bytes ?? null;
+  const locBytes = workMedia.bytes ?? null;
+  const hasBothBytes = upBytes !== null && upBytes > 0 && locBytes !== null && locBytes > 0;
+
+  const strictPvOk = isMediaCountCorroborated(upP, upV, locP, locV, 'strict');
+  if (
+    strictPvOk &&
+    (!hasBothBytes || isBytesWithinTolerance(upBytes, locBytes, 0.06, 5 * 1024 * 1024, 120 * 1024 * 1024))
+  ) {
+    return true;
+  }
+
+  const sameYM = workDates.some((d) => hasSameYearAndMonth(entryDate, d));
+  if (sameYM) {
+    const standardPvOk = strictPvOk || isMediaCountCorroborated(upP, upV, locP, locV, 'standard');
+    if (standardPvOk && (!hasBothBytes || isBytesWithinTolerance(upBytes, locBytes, 0.12))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Tier 5 hardened semantic token overlap check (MUST be called ONLY AFTER passesTier5MediaBytesGate & date/part vetoes!).
+ * Strictly forbids single-letter Latin overlap. Allows ONLY:
+ * 1) Non-stop CJK char overlap (minLen >= 3: >= 3 chars & >= 50% coverage, OR 2 chars & >= 50% coverage & (contiguous 2-gram OR bytes <= 3%))
+ * 2) Independent whole-word overlap (Latin >= 3 non-stopword, Kana/Hangul >= 2: coverage >= 50% & (maxSharedLen >= 4 OR >= 2 words))
+ * 3) 2-Hanzi non-generic short title exact containment (requires strict exact P/V AND both bytes <= 1.5%)
+ */
+export function matchesTier5Tokens(
+  aTok: Tier5TokenProfile,
+  bTok: Tier5TokenProfile,
+  entryMedia: EffectiveMediaCounts,
+  workMedia: EffectiveMediaCounts
+): boolean {
+  const upBytes = entryMedia.bytes ?? null;
+  const locBytes = workMedia.bytes ?? null;
+  const hasBothBytes = upBytes !== null && upBytes > 0 && locBytes !== null && locBytes > 0;
+
+  // Rule 1: Non-stop CJK character overlap
+  const minCjk = Math.min(aTok.cjkNonStopChars.size, bTok.cjkNonStopChars.size);
+  if (minCjk >= 3) {
+    const smaller = aTok.cjkNonStopChars.size <= bTok.cjkNonStopChars.size ? aTok.cjkNonStopChars : bTok.cjkNonStopChars;
+    const larger = aTok.cjkNonStopChars.size <= bTok.cjkNonStopChars.size ? bTok.cjkNonStopChars : aTok.cjkNonStopChars;
+    let overlap = 0;
+    for (const ch of smaller) {
+      if (larger.has(ch)) overlap += 1;
+    }
+    const coverage = overlap / minCjk;
+    if (overlap >= 3 && coverage >= 0.5) {
+      return true;
+    }
+    if (
+      overlap === 2 &&
+      coverage >= 0.5 &&
+      (hasSharedContiguous2Gram(aTok.cjkNonStopSeq, bTok.cjkNonStopSeq) ||
+        (hasBothBytes && isBytesWithinTolerance(upBytes, locBytes, 0.03)))
+    ) {
+      return true;
+    }
+  }
+
+  // Rule 2: Independent whole-word overlap (Latin >= 3 non-stopword, Kana/Hangul >= 2)
+  const minWords = Math.min(aTok.wholeWords.size, bTok.wholeWords.size);
+  if (minWords >= 1) {
+    const smallerW = aTok.wholeWords.size <= bTok.wholeWords.size ? aTok.wholeWords : bTok.wholeWords;
+    const largerW = aTok.wholeWords.size <= bTok.wholeWords.size ? bTok.wholeWords : aTok.wholeWords;
+    let sharedCount = 0;
+    let maxSharedLen = 0;
+    for (const w of smallerW) {
+      if (largerW.has(w)) {
+        sharedCount += 1;
+        const wLen = [...w].length;
+        if (wLen > maxSharedLen) maxSharedLen = wLen;
+      }
+    }
+    if (sharedCount >= 1 && sharedCount / minWords >= 0.5 && (maxSharedLen >= 4 || sharedCount >= 2)) {
+      return true;
+    }
+  }
+
+  // Rule 3: 2-Hanzi non-generic short title exact containment (strict exact P/V + byte diff <= 1.5%)
+  if (
+    hasBothBytes &&
+    isBytesWithinTolerance(upBytes, locBytes, 0.015) &&
+    isExactMediaCountMatch(entryMedia.images, entryMedia.videos, workMedia.images, workMedia.videos)
+  ) {
+    for (const s of aTok.short2HanziCores) {
+      if (bTok.allCores.some((t) => t.length > s.length && t.includes(s))) return true;
+    }
+    for (const s of bTok.short2HanziCores) {
+      if (aTok.allCores.some((t) => t.length > s.length && t.includes(s))) return true;
+    }
+  }
+
+  return false;
 }

@@ -119,7 +119,9 @@ export interface ReconciledLocalCandidate {
   canAssignDirectly?: boolean;
   localImageCount?: number | null;
   localVideoCount?: number | null;
+  localTotalBytes?: number | null;
   mediaCountCorroborated?: boolean;
+  mediaBytesCorroborated?: boolean;
   legacyCostuanCoMigrationCount: number;
   hasActiveSiblingDownload: boolean;
   otherSourceNames: string[];

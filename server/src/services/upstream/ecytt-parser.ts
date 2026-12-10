@@ -182,19 +182,20 @@ function parseByteSize(numStr: string, unitRaw: string): number | null {
 /**
  * Strict + typo-tolerant media tail parser.
  * Covers 99.85%+ empirical ecytt formats including:
- * - Closed brackets: [66P8V 874MB], [71+1P180M], [59P3V/397MB], [ 4.6GB], [29P-3V 2.63 GB],
- *   [130P28V 3.06G], [142P–1.94GB], [142P—1.94GB], [142P／1.94GB]
+ * - Closed brackets (including accidental double closing brackets): [66P8V 874MB], [27P1V-947MB]],
+ *   [71+1P180M], [59P3V/397MB], [ 4.6GB], [29P-3V 2.63 GB], [130P28V 3.06G], [142P–1.94GB],
+ *   [142P—1.94GB], [142P／1.94GB], [140P1PDF 1.6GB], [172P40GIF13V 3.36G]
  * - Typo fallback inside brackets: [42PP 300MB], [12V V1.2GB], [30P 2MOV 500M], [20MP4 1.5GB]
  * - Unclosed trailing bracket: Maid Marin [62P 171MB
- * - Unbracketed trailing media sequence: 主题B 57P 1V 2.34GB, 主题B 84P1V, 主题B 62P 171MB
+ * - Unbracketed trailing media sequence: 主题B 57P 1V 2.34GB, 主题B 84P1V, 『主题B』38P-642M
  */
-const TRAILING_BRACKET_RE = /\s*[\[【]([^\]】]{1,80})[\]】]\s*$/u;
+const TRAILING_BRACKET_RE = /\s*[\[【]([^\]】]{1,80})[\]】]{1,2}\s*$/u;
 const TRAILING_UNCLOSED_BRACKET_RE = /\s*[\[【]([^\]】[\[【]{1,80})$/u;
 const TRAILING_UNBRACKETED_MEDIA_RE =
-  /(?:\s+|(?<=[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF)）】\]]))((?:(?:\d{1,5}(?:\s*\+\s*\d{1,5}){0,3})\s*(?:PP|P|MP4|MOV|V)|\d{1,5}(?:\.\d{1,3})?\s*(?:TB|GB|MB|KB|[MG]))(?:[\s/+,\-–—]{0,3}(?:(?:\d{1,5}(?:\s*\+\s*\d{1,5}){0,3})\s*(?:PP|P|MP4|MOV|V)|\d{1,5}(?:\.\d{1,3})?\s*(?:TB|GB|MB|KB|[MG]))){0,6})\s*$/iu;
+  /(?:\s+|(?<=[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF)）】\]』」「》]))((?:(?:\d{1,5}(?:\s*\+\s*\d{1,5}){0,3})\s*(?:PP|MP4|MOV|GIF|JPG|PNG|PDF|P|V)|\d{1,5}(?:\.\d{1,3})?\s*(?:TB|GB|MB|KB|[MG]))(?:[\s/+,\-–—]{0,3}(?:(?:\d{1,5}(?:\s*\+\s*\d{1,5}){0,3})\s*(?:PP|MP4|MOV|GIF|JPG|PNG|PDF|P|V)|\d{1,5}(?:\.\d{1,3})?\s*(?:TB|GB|MB|KB|[MG]))){0,6})\s*$/iu;
 
 const MEDIA_STRICT_TOKEN_GRAMMAR =
-  '(?:(?:\\d{1,5}(?:\\s*\\+\\s*\\d{1,5}){0,3})\\s*(?:P|PP|V|MP4|MOV|JPG|PNG|GIF|KB|MB|GB|TB|K|M|G|T|B)|\\d{1,5}(?:\\.\\d{1,3})?\\s*(?:KB|MB|GB|TB|K|M|G|T|B)|V\\s*\\d{1,5}(?:\\.\\d{1,3})?\\s*(?:KB|MB|GB|TB|K|M|G|T|B))';
+  '(?:(?:\\d{1,5}(?:\\s*\\+\\s*\\d{1,5}){0,3})\\s*(?:PP|MP4|MOV|JPG|PNG|GIF|PDF|P|V|KB|MB|GB|TB|K|M|G|T|B)|\\d{1,5}(?:\\.\\d{1,3})?\\s*(?:KB|MB|GB|TB|K|M|G|T|B)|V\\s*\\d{1,5}(?:\\.\\d{1,3})?\\s*(?:KB|MB|GB|TB|K|M|G|T|B))';
 const STRICT_MEDIA_BODY_RE = new RegExp(
   `^${MEDIA_STRICT_TOKEN_GRAMMAR}(?:\\s*[\\s/+,\\-–—]\\s*${MEDIA_STRICT_TOKEN_GRAMMAR}){0,8}$`,
   'i'
@@ -208,9 +209,9 @@ function parseMediaTokenBody(
     return null;
   }
 
-  // Handle concatenated and separated tokens like "71+1P180M", "66P10V1.18GB", "59P3V/397MB", "142P–1.94GB", "10V V2GB"
+  // Handle concatenated and separated tokens like "71+1P180M", "66P10V1.18GB", "140P1PDF 1.6GB", "172P40GIF13V 3.36G"
   const tokenRe =
-    /(\d+(?:\s*\+\s*\d+)*)\s*(PP|P|MP4|MOV|V|TB|GB|MB|KB|T|G|M|K|B)|(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|T|G|M|K|B)/gi;
+    /(\d+(?:\s*\+\s*\d+)*)\s*(PP|MP4|MOV|GIF|JPG|PNG|PDF|TB|GB|MB|KB|P|V|T|G|M|K|B)|(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|T|G|M|K|B)/gi;
   const compactCheck = innerRaw
     .replace(tokenRe, '')
     .replace(/[\s/+,\-–—]+/g, '')
@@ -245,7 +246,7 @@ function parseMediaTokenBody(
     if (hasUnsafeSingleLetterSize) {
       return null;
     }
-    const hasCountToken = tokens.some((t) => ['P', 'PP', 'V', 'MOV', 'MP4'].includes(t.unit));
+    const hasCountToken = tokens.some((t) => ['P', 'PP', 'JPG', 'PNG', 'GIF', 'V', 'MOV', 'MP4'].includes(t.unit));
     const hasExplicitTwoLetterSize = tokens.some((t) => ['TB', 'GB', 'MB'].includes(t.unit));
     const validMulti = tokens.length >= 2 && hasCountToken;
     const validSingleSize = tokens.length === 1 && hasExplicitTwoLetterSize;
@@ -260,7 +261,7 @@ function parseMediaTokenBody(
 
   for (const item of tokens) {
     const unit = item.unit;
-    if (unit === 'P' || unit === 'PP') {
+    if (unit === 'P' || unit === 'PP' || unit === 'JPG' || unit === 'PNG' || unit === 'GIF') {
       const sum = item.value
         .split('+')
         .map((part) => Number(part.trim()))
@@ -272,6 +273,8 @@ function parseMediaTokenBody(
         .map((part) => Number(part.trim()))
         .reduce((acc, n) => acc + (Number.isFinite(n) ? n : 0), 0);
       declaredVideos = (declaredVideos ?? 0) + sum;
+    } else if (unit === 'PDF') {
+      // Recognized non-media attachment (e.g. photobook PDF); ignore without breaking P/V/bytes parsing.
     } else if (['TB', 'GB', 'MB', 'KB', 'T', 'G', 'M', 'K', 'B'].includes(unit)) {
       const bytes = parseByteSize(item.value, unit);
       if (bytes !== null) {

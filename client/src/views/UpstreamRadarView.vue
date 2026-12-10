@@ -1090,11 +1090,11 @@
                     <template v-if="cand.legacyCostuanCoMigrationCount > 0"> · 协同迁移 {{ cand.legacyCostuanCoMigrationCount }} 条旧覆盖</template>
                   </span>
                   <span
-                    v-if="cand.localImageCount != null || cand.localVideoCount != null"
+                    v-if="cand.localImageCount != null || cand.localVideoCount != null || (cand.localTotalBytes ?? 0) > 0"
                     class="rounded bg-surface-hover px-1.5 py-0.5 font-mono text-[0.68rem] text-foreground/80"
                     :data-test="`candidate-local-media-${entry.entryId}-${cand.workId}`"
                   >
-                    本地 {{ formatMediaCounts(cand.localImageCount, cand.localVideoCount) }}
+                    本地 {{ formatLocalMediaBadge(cand) }}
                   </span>
                   <span
                     v-if="cand.mediaCountCorroborated"
@@ -1102,6 +1102,13 @@
                     :data-test="`candidate-media-corroborated-${entry.entryId}-${cand.workId}`"
                   >
                     媒体数吻合
+                  </span>
+                  <span
+                    v-if="cand.mediaBytesCorroborated"
+                    class="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[0.68rem] font-semibold text-emerald-700 dark:text-emerald-300"
+                    :data-test="`candidate-bytes-corroborated-${entry.entryId}-${cand.workId}`"
+                  >
+                    体积吻合
                   </span>
                   <button
                     v-if="!entry.canOneClickConfirm && cand.canAssignDirectly && cand.localWorkId !== null"
@@ -1217,6 +1224,7 @@ import {
   type ColdStartBindingCandidate,
   type ColdStartPreviewResult,
   type CreatorReconciliationResult,
+  type ReconciledLocalCandidate,
   type ReconciledUpstreamEntry,
   type UnboundOwnedCreatorItem,
   type UpstreamRadarOverviewItem,
@@ -1284,11 +1292,36 @@ function formatMediaCounts(images: number | null | undefined, videos: number | n
   return parts.join(' ');
 }
 
-function formatUpstreamMediaBadge(entry: Pick<ReconciledUpstreamEntry, 'mediaSummary' | 'declaredImages' | 'declaredVideos'>): string {
+function formatBytes(bytes: number | null | undefined): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '';
+  const GiB = 1024 * 1024 * 1024;
+  const MiB = 1024 * 1024;
+  const KiB = 1024;
+  if (bytes >= GiB) return `${(bytes / GiB).toFixed(2)}GB`;
+  if (bytes >= MiB) return `${Math.round(bytes / MiB)}MB`;
+  if (bytes >= KiB) return `${Math.round(bytes / KiB)}KB`;
+  return `${Math.round(bytes)}B`;
+}
+
+function formatLocalMediaBadge(
+  cand: Pick<ReconciledLocalCandidate, 'localImageCount' | 'localVideoCount' | 'localTotalBytes'>
+): string {
+  const counts = formatMediaCounts(cand.localImageCount, cand.localVideoCount);
+  const size = formatBytes(cand.localTotalBytes);
+  if (counts && size) return `${counts} · ${size}`;
+  return counts || size;
+}
+
+function formatUpstreamMediaBadge(
+  entry: Pick<ReconciledUpstreamEntry, 'mediaSummary' | 'declaredImages' | 'declaredVideos' | 'declaredBytes'>
+): string {
   if (entry.mediaSummary && entry.mediaSummary.trim().length > 0) {
     return entry.mediaSummary.trim();
   }
-  return formatMediaCounts(entry.declaredImages, entry.declaredVideos);
+  const counts = formatMediaCounts(entry.declaredImages, entry.declaredVideos);
+  const size = formatBytes(entry.declaredBytes);
+  if (counts && size) return `${counts} · ${size}`;
+  return counts || size;
 }
 
 function getUniqueManualLocalWorkId(entry: ReconciledUpstreamEntry): number | null {

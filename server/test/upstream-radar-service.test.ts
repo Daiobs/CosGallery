@@ -21,6 +21,12 @@ import { ResourceCatalogBuilder } from '../src/services/resource-catalog-builder
 import { ResourceCatalogReadModel } from '../src/services/resource-catalog-read-model.js';
 import { SourceEvidenceService } from '../src/services/source-evidence-service.js';
 import { UpstreamRadarService } from '../src/services/upstream/upstream-radar-service.js';
+import {
+  detectFrequentSubscriptionAliasPrefixes,
+  extractDateSignature,
+  extractPartVersionSignature,
+  hasPartVersionConflict
+} from '../src/services/upstream/upstream-title-normalizer.js';
 import { volumeRegistryService } from '../src/services/volume-registry-service.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -1328,6 +1334,305 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
       expect(rec.buckets.likelyOwnedUnaccepted.find((e) => e.entryKey === 'ord:14')).toMatchObject({
         declaredImages: 57,
         declaredVideos: 1
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('Matching v2.2 precision: unit guards for YY.MM.DD, B WITH B, 第N季, 制服4, and dynamic alias prefix exclusions', () => {
+    // 2-digit YY.MM.DD date extraction
+    expect(extractDateSignature('23.02.06 合成冬季外拍')).toMatchObject({
+      year: 2023,
+      month: 2,
+      years: [2023],
+      months: [2]
+    });
+
+    // B WITH B must NOT be misclassified as editionLetter 'B'
+    const bWithB = extractPartVersionSignature('B WITH B');
+    expect(bWithB.editionLetter).toBeNull();
+    expect(hasPartVersionConflict(bWithB, extractPartVersionSignature('B WITH B 完整版'), { strictAsymmetric: true })).toBe(
+      false
+    );
+
+    // 第N季: single-sided allowed, differing seasons mutually vetoed
+    const s2 = extractPartVersionSignature('第2季 星海幻想');
+    const s3 = extractPartVersionSignature('第3季 星海幻想');
+    const plain = extractPartVersionSignature('星海幻想');
+    expect(s2.seasonKey).toBe('season:2');
+    expect(s2.partKey).toBeNull();
+    expect(hasPartVersionConflict(s2, plain, { strictAsymmetric: true })).toBe(false);
+    expect(hasPartVersionConflict(s2, s3, { strictAsymmetric: false })).toBe(true);
+
+    // CJK trailing bare ordinals (制服4 vs 制服, 订阅3 vs 订阅) must trigger strictAsymmetric veto
+    const zf4 = extractPartVersionSignature('制服4');
+    const zf = extractPartVersionSignature('制服');
+    expect(zf4.partKey).toBe('tailnum:4');
+    expect(zf4.isNonFirstPart).toBe(true);
+    expect(hasPartVersionConflict(zf4, zf, { strictAsymmetric: true })).toBe(true);
+
+    const sub3 = extractPartVersionSignature('订阅3');
+    const subPlain = extractPartVersionSignature('订阅');
+    expect(hasPartVersionConflict(sub3, subPlain, { strictAsymmetric: true })).toBe(true);
+
+    // 序号 4 must NOT falsely trigger tailnum:4
+    expect(extractPartVersionSignature('主题甲 序号4').partKey).toBeNull();
+
+    // Dynamic per-subscription alias prefix detection: detects unlisted frequent alias, excludes English months & 23十二月作品
+    const detected = detectFrequentSubscriptionAliasPrefixes(
+      [
+        'SynthAliasX 2403月作品 主题A',
+        'SynthAliasX 『主题B』',
+        'SynthAliasX 盒岛900目标奖励 主题C',
+        'August 『ThemeOne』',
+        'August 2025-08 ThemeTwo',
+        'August 盒岛900目标奖励 ThemeThree',
+        '23十二月作品 『主题D』',
+        '23十二月作品 盒岛900目标奖励 主题E',
+        '23十二月作品 主题F',
+        '原神 『角色甲』',
+        '原神 2404月 角色乙',
+        '原神 角色丙'
+      ],
+      ['SynthMain']
+    );
+    expect(detected).toEqual(['SynthAliasX']);
+  });
+
+  it('Matching v2.2 E2E: Layer A fixes, dynamic alias prefix, Tier 3B, Tier 5, Tier 6 bijection, hard vetoes, and overview===detail parity', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-matching-v22-'));
+    tempRoots.push(tempDir);
+    const galleryRoot = path.join(tempDir, 'gallery');
+    const db = new DatabaseSync(':memory:');
+    db.exec(schemaSql);
+    const now = '2026-12-10T00:00:00.000Z';
+    const MiB = 1024 * 1024;
+    const GiB = 1024 * 1024 * 1024;
+
+    try {
+      db.prepare(
+        `INSERT INTO archive_catalog_creators(id, canonical_name, normalized_name, seed_source, seed_source_creator_id, preference, is_active)
+         VALUES(1, 'SynthV22', 'synthv22', 'local', 'v22-1', 'liked', 1)`
+      ).run();
+      db.prepare(`INSERT INTO folders(id, slug, name, folder_path, role) VALUES(1, 'synthv22', 'SynthV22', 'SynthV22', 'normal')`).run();
+      db.prepare(
+        `INSERT INTO archive_catalog_local_creator_folders(id, volume_id, creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, scanned_at, is_active)
+         VALUES(1, 1, 1, 1, ?, 'SynthV22', ?, 'SynthV22', 'matched', ?, 1)`
+      ).run(galleryRoot, path.join(galleryRoot, 'SynthV22'), now);
+
+      const localSpecs: Array<{ id: number; title: string; img: number; vid: number; bytes: number }> = [
+        // Tier 0 invariant target
+        { id: 101, title: 'NO.001 严格精确不变量', img: 40, vid: 0, bytes: 120 * MiB },
+        // Layer A fixes
+        { id: 102, title: '双闭括号主题', img: 27, vid: 1, bytes: 947 * MiB },
+        { id: 103, title: '『书名号无括号尾标』38P-642M', img: 38, vid: 0, bytes: 642 * MiB },
+        { id: 104, title: '带文档附件主题', img: 140, vid: 0, bytes: Math.round(1.6 * GiB) },
+        { id: 105, title: '动图混合套图', img: 212, vid: 13, bytes: Math.round(3.36 * GiB) },
+        { id: 106, title: '星空下的自拍', img: 45, vid: 0, bytes: 200 * MiB },
+        { id: 107, title: '主题内联剪辑', img: 50, vid: 1, bytes: 300 * MiB },
+        { id: 108, title: '目标奖励核心', img: 60, vid: 0, bytes: 250 * MiB },
+        { id: 109, title: '2023.02.06 冬日留影', img: 35, vid: 0, bytes: 180 * MiB },
+        { id: 110, title: '颜文字前缀作品', img: 42, vid: 0, bytes: 190 * MiB },
+        { id: 111, title: 'B WITH B', img: 36, vid: 0, bytes: 160 * MiB },
+        { id: 112, title: '季号包装测试', img: 48, vid: 0, bytes: 210 * MiB },
+        // Dynamic frequent alias targets
+        { id: 113, title: '24年03月 马甲作品甲', img: 44, vid: 0, bytes: 150 * MiB },
+        { id: 114, title: '『马甲作品乙』', img: 46, vid: 0, bytes: 155 * MiB },
+        { id: 115, title: '马甲作品丙', img: 49, vid: 0, bytes: 165 * MiB },
+        // Tier 3B targets (edit-count delta so Tier 3/4 do NOT match!)
+        { id: 116, title: '星河幻梦物语完整收藏', img: 95, vid: 0, bytes: 500 * MiB },
+        { id: 117, title: '缺左引号星海传说', img: 90, vid: 0, bytes: 480 * MiB },
+        { id: 118, title: '2025年06月 碧海星辰夜话特别收录', img: 120, vid: 0, bytes: 600 * MiB },
+        { id: 119, title: 'Cyber Angel Valkyrie', img: 110, vid: 0, bytes: 520 * MiB },
+        { id: 125, title: '星穹轨迹外传', img: 125, vid: 0, bytes: 610 * MiB },
+        // Tier 5 targets (non-contiguous CJK, whole-word English, 2-char short title with exact P/V + <=1.5% bytes)
+        { id: 120, title: '暗夜绯红花园梦境', img: 66, vid: 1, bytes: 320 * MiB },
+        { id: 121, title: 'Moonlight Velvet Symphony', img: 72, vid: 0, bytes: 380 * MiB },
+        { id: 122, title: '蕾姆', img: 58, vid: 0, bytes: 240 * MiB },
+        // Tier 6 targets (strict 1:1 bijective P/V + bytes fingerprint)
+        { id: 123, title: '本地跨语种原名作品', img: 30, vid: 0, bytes: 138 * MiB },
+        { id: 124, title: '2025年04月 月度原名套图', img: 64, vid: 1, bytes: 400 * MiB },
+        // Veto guard targets (MUST NOT be matched!)
+        { id: 201, title: '制服', img: 50, vid: 0, bytes: 200 * MiB },
+        { id: 202, title: '苍蓝星辰角色名', img: 100, vid: 0, bytes: 450 * MiB },
+        { id: 203, title: 'C103 幻境魔女物语', img: 99, vid: 0, bytes: 440 * MiB },
+        { id: 204, title: 'A B C', img: 55, vid: 0, bytes: 260 * MiB },
+        { id: 205, title: '体积超限拒配本地作', img: 81, vid: 0, bytes: 500 * MiB },
+        { id: 206, title: '体积不足30M本地作', img: 25, vid: 0, bytes: 20 * MiB },
+        { id: 207, title: '双射冲突本地作A', img: 77, vid: 0, bytes: 350 * MiB },
+        { id: 208, title: '双射冲突本地作B', img: 77, vid: 0, bytes: 350 * MiB }
+      ];
+
+      for (const spec of localSpecs) {
+        const dir = path.join(galleryRoot, 'SynthV22', spec.title);
+        await fs.mkdir(dir, { recursive: true });
+        const imgPath = path.join(dir, '1.jpg');
+        await fs.writeFile(imgPath, 'img');
+        db.prepare(`INSERT INTO posts(id, folder_id, source_path, sort_timestamp) VALUES(?, 1, ?, ?)`).run(
+          spec.id,
+          `SynthV22/${spec.title}`,
+          spec.id
+        );
+        db.prepare(
+          `INSERT INTO images(id, folder_id, filename, extension, relative_path, absolute_path, file_size, width, height, mime_type, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp, thumbnail_path, preview_path)
+           VALUES(?, 1, '1.jpg', '.jpg', ?, ?, 3, 10, 10, 'image/jpeg', ?, 1, ?, 1, 't', 'p')`
+        ).run(spec.id * 10, `SynthV22/${spec.title}/1.jpg`, imgPath, `fp-v22-${spec.id}`, now);
+        db.prepare(`INSERT INTO post_items(post_id, image_id, position) VALUES(?, ?, 1)`).run(spec.id, spec.id * 10);
+        db.prepare(`INSERT INTO archive_catalog_works(id, creator_id, display_title) VALUES(?, 1, ?)`).run(spec.id, spec.title);
+        db.prepare(
+          `INSERT INTO archive_catalog_local_works(id, local_creator_folder_id, work_id, post_id, relative_path, absolute_path, folder_name, image_count, video_count, total_bytes, match_status, scanned_at, is_active)
+           VALUES(?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 'matched', ?, 1)`
+        ).run(spec.id + 1000, spec.id, spec.id, spec.title, dir, spec.title, spec.img, spec.vid, spec.bytes, now);
+      }
+
+      const service = new UpstreamRadarService(db, { dnsLookupImpl: publicDns });
+      service.updateSourceConfig('ecytt', { mirrorDomains: ['upstream-wp.example'], enabled: false });
+      const bound = service.commitBatchBindings('ecytt', {
+        bindings: [{ wpPostId: 9700, creatorId: 1, collectionTitle: 'SynthV22 Cosplay写真合集 35套' }]
+      });
+      const subId = bound.subscriptionIds[0]!;
+
+      const insertEntry = db.prepare(
+        `INSERT INTO upstream_catalog_entries(
+           subscription_id, source, entry_key, source_order, source_order_label,
+           raw_title, clean_title, media_summary, declared_images, declared_videos, declared_bytes, content_hash
+         ) VALUES (?, 'ecytt', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+
+      const entryRows: Array<{
+        ord: number;
+        clean: string;
+        img: number | null;
+        vid: number | null;
+        bytes: number | null;
+        expectBucket: 'exact' | 'manual' | 'missing';
+        expectWorkId?: number;
+        expectReasonPart?: string;
+        expectBytesCorroborated?: boolean;
+      }> = [
+        // Tier 0 invariant
+        { ord: 1, clean: '严格精确不变量', img: 40, vid: null, bytes: 120 * MiB, expectBucket: 'exact', expectWorkId: 101, expectBytesCorroborated: true },
+        // Layer A legacy un-refetched backfill + normalizer fixes
+        { ord: 2, clean: '双闭括号主题 [27P1V-947MB]]', img: null, vid: null, bytes: null, expectBucket: 'manual', expectWorkId: 102, expectBytesCorroborated: true },
+        { ord: 3, clean: '『书名号无括号尾标』', img: 38, vid: null, bytes: 642 * MiB, expectBucket: 'manual', expectWorkId: 103, expectBytesCorroborated: true },
+        { ord: 4, clean: '带文档附件主题 [140P1PDF 1.6GB]', img: null, vid: null, bytes: null, expectBucket: 'manual', expectWorkId: 104, expectBytesCorroborated: true },
+        { ord: 5, clean: '动图混合套图 [172P40GIF13V 3.36G]', img: null, vid: null, bytes: null, expectBucket: 'manual', expectWorkId: 105, expectBytesCorroborated: true },
+        { ord: 6, clean: '星空下の自怕', img: 45, vid: null, bytes: 200 * MiB, expectBucket: 'manual', expectWorkId: 106 },
+        { ord: 7, clean: '『主题内联剪辑+1V 小剧场』&舞蹈', img: 50, vid: 1, bytes: 300 * MiB, expectBucket: 'manual', expectWorkId: 107 },
+        { ord: 8, clean: '盒岛900目标奖励 八月T3专属特典 目标奖励核心 序号03', img: 60, vid: null, bytes: 250 * MiB, expectBucket: 'manual', expectWorkId: 108 },
+        { ord: 9, clean: '23.02.06 冬日留影', img: 35, vid: null, bytes: 180 * MiB, expectBucket: 'manual', expectWorkId: 109 },
+        { ord: 10, clean: 'SynthV22ovo 颜文字前缀作品', img: 42, vid: null, bytes: 190 * MiB, expectBucket: 'manual', expectWorkId: 110 },
+        { ord: 11, clean: 'B WITH B 完整版', img: 36, vid: null, bytes: 160 * MiB, expectBucket: 'manual', expectWorkId: 111 },
+        { ord: 12, clean: '第2季 季号包装测试', img: 48, vid: null, bytes: 210 * MiB, expectBucket: 'manual', expectWorkId: 112 },
+        // Dynamic frequent alias prefix (appears 3 times, >= 2 followed by date/『/reward)
+        { ord: 13, clean: 'SynthAltTag 2403月作品 马甲作品甲', img: 44, vid: null, bytes: 150 * MiB, expectBucket: 'manual', expectWorkId: 113 },
+        { ord: 14, clean: 'SynthAltTag 『马甲作品乙』', img: 46, vid: null, bytes: 155 * MiB, expectBucket: 'manual', expectWorkId: 114 },
+        { ord: 15, clean: 'SynthAltTag 24年800目标奖励 马甲作品丙', img: 49, vid: null, bytes: 165 * MiB, expectBucket: 'manual', expectWorkId: 115 },
+        // Tier 3B: quoted core, orphan ...』, same-YM non-quoted, >=3 Latin whole-word containment (all have big P delta so Tier 3/4 skip them!)
+        { ord: 16, clean: '『星河幻梦物语』', img: 50, vid: null, bytes: 260 * MiB, expectBucket: 'manual', expectWorkId: 116, expectReasonPart: '高特异性专有核心' },
+        { ord: 17, clean: '24年3月 缺左引号星海传说』附特典', img: 40, vid: null, bytes: 200 * MiB, expectBucket: 'manual', expectWorkId: 117, expectReasonPart: '高特异性专有核心' },
+        { ord: 18, clean: '2025年06月 碧海星辰夜话', img: 60, vid: null, bytes: 280 * MiB, expectBucket: 'manual', expectWorkId: 118, expectReasonPart: '高特异性专有核心' },
+        { ord: 19, clean: 'Archive Series Cyber Angel Valkyrie Extra', img: 55, vid: null, bytes: 250 * MiB, expectBucket: 'manual', expectWorkId: 119, expectReasonPart: '高特异性专有核心' },
+        { ord: 25, clean: '星穹轨迹外传 盒岛1200目标', img: 60, vid: null, bytes: 290 * MiB, expectBucket: 'manual', expectWorkId: 125, expectReasonPart: '高特异性专有核心' },
+        // Tier 5: non-contiguous CJK overlap, English whole-word overlap, 2-char short title exact containment + <=1.5% bytes
+        { ord: 20, clean: '梦境花园绯红特别版', img: 65, vid: 1, bytes: 325 * MiB, expectBucket: 'manual', expectWorkId: 120, expectReasonPart: '语义词元交集' },
+        { ord: 21, clean: 'Symphony of Velvet Moonlight', img: 71, vid: null, bytes: 385 * MiB, expectBucket: 'manual', expectWorkId: 121, expectReasonPart: '语义词元交集' },
+        { ord: 22, clean: '某异世界超长标题前缀 蕾姆', img: 58, vid: null, bytes: 242 * MiB, expectBucket: 'manual', expectWorkId: 122, expectReasonPart: '语义词元交集' },
+        // Tier 6: strict 1:1 bijective P/V + bytes fingerprint (untitled <=0.25% & same-YM monthly pack <=1.0%)
+        { ord: 23, clean: '来源未提供标题', img: 30, vid: null, bytes: Math.round(138.2 * MiB), expectBucket: 'manual', expectWorkId: 123, expectReasonPart: '精确媒体与体积指纹', expectBytesCorroborated: true },
+        { ord: 24, clean: '2025年04月 English Renamed Monthly', img: 64, vid: 1, bytes: Math.round(403.2 * MiB), expectBucket: 'manual', expectWorkId: 124, expectReasonPart: '精确媒体与体积指纹', expectBytesCorroborated: true },
+        // Hard Veto Guards: ALL MUST STAY IN netMissing!
+        { ord: 31, clean: '制服4', img: 50, vid: null, bytes: 200 * MiB, expectBucket: 'missing' },
+        // Tier 3B cross-year hard veto: 2026年11月 角色 vs undated 角色 (big P diff so Tier 3/4/5/6 don't match)
+        { ord: 32, clean: '2026年11月 苍蓝星辰角色名', img: 45, vid: null, bytes: 190 * MiB, expectBucket: 'missing' },
+        // Tier 3B Comiket C103 asymmetry veto
+        { ord: 33, clean: '幻境魔女物语', img: 45, vid: null, bytes: 190 * MiB, expectBucket: 'missing' },
+        // Tier 5 single-letter Latin anti-false-match: "A B D" vs "A B C" with identical P/bytes MUST NOT match!
+        { ord: 34, clean: 'A B D', img: 55, vid: null, bytes: 270 * MiB, expectBucket: 'missing' },
+        // Tier 6 0.3% byte-error rejection (> 0.25% without same-YM monthly pack)
+        { ord: 35, clean: '来源未提供标题', img: 81, vid: null, bytes: Math.round(501.6 * MiB), expectBucket: 'missing' },
+        // Tier 6 < 30MB rejection
+        { ord: 36, clean: '来源未提供标题', img: 25, vid: null, bytes: 20 * MiB, expectBucket: 'missing' },
+        // Tier 6 non-unique bijection rejection (matches 2 local works 207 & 208)
+        { ord: 37, clean: '来源未提供标题', img: 77, vid: null, bytes: 350 * MiB, expectBucket: 'missing' }
+      ];
+
+      for (const row of entryRows) {
+        insertEntry.run(
+          subId,
+          `ord:${row.ord}`,
+          row.ord,
+          `NO.${String(row.ord).padStart(3, '0')}`,
+          `NO.${String(row.ord).padStart(3, '0')} ${row.clean}`,
+          row.clean,
+          row.img !== null ? `${row.img}P` : null,
+          row.img,
+          row.vid,
+          row.bytes,
+          `h22_${String(row.ord).padStart(3, '0')}`
+        );
+      }
+
+      const rec = service.getCreatorReconciliation(1, 'ecytt');
+
+      // Verify every single row expectation first for clear diagnostics
+      for (const row of entryRows) {
+        const key = `ord:${row.ord}`;
+        if (row.expectBucket === 'exact') {
+          const item = rec.buckets.likelyOwnedUnaccepted.find((e) => e.entryKey === key)!;
+          expect(item, key).toBeDefined();
+          expect(item.canOneClickConfirm).toBe(true);
+          expect(item.candidates[0]!.workId).toBe(row.expectWorkId);
+          expect(item.candidates[0]!.localTotalBytes).toBe(120 * MiB);
+          expect(item.candidates[0]!.mediaBytesCorroborated).toBe(true);
+        } else if (row.expectBucket === 'manual') {
+          const item = rec.buckets.likelyOwnedUnaccepted.find((e) => e.entryKey === key)!;
+          expect(item, `${key} (${row.clean}) should recall into likelyOwnedUnaccepted`).toBeDefined();
+          expect(item.canOneClickConfirm, `${key} MUST NOT auto-confirm`).toBe(false);
+          expect(item.subKind).toBe('ambiguous_local_candidate');
+          expect(item.candidates).toHaveLength(1);
+          expect(item.candidates[0]!.workId).toBe(row.expectWorkId);
+          if (row.expectReasonPart) {
+            expect(item.reason, key).toContain(row.expectReasonPart);
+          }
+          if (row.expectBytesCorroborated) {
+            expect(item.candidates[0]!.mediaBytesCorroborated, `${key} bytes corroborated`).toBe(true);
+          }
+        } else {
+          const leaked = rec.buckets.likelyOwnedUnaccepted.find((e) => e.entryKey === key);
+          expect(
+            leaked,
+            `${key} (${row.clean}) MUST stay in netMissing, but matched: ${leaked?.reason} -> ${leaked?.candidates.map((c) => `${c.workId}:${c.workTitle}`).join(',')}`
+          ).toBeUndefined();
+          const inMissing = rec.buckets.netMissing.some((e) => e.entryKey === key);
+          expect(inMissing, `${key} (${row.clean}) MUST stay in netMissing`).toBe(true);
+        }
+      }
+
+      // Tier 0 invariant: ONLY ord:1 is confirmable; ALL 24 v2.2 recalled entries MUST stay canOneClickConfirm=false!
+      expect(rec.counts.likelyOwnedConfirmable).toBe(1);
+      expect(rec.counts.likelyOwnedAmbiguous).toBe(24);
+      expect(rec.counts.netMissing).toBe(7);
+
+      // Overview counts MUST match detail reconciliation counts 100% (declared_bytes + l.total_bytes present in both!)
+      const ov = service.getOverview('ecytt', 0);
+      expect(ov[0]!.counts).toEqual(rec.counts);
+
+      // Verify legacy backfill for PDF / GIF / double-bracket entries recovered declaredImages/Videos/Bytes
+      expect(rec.buckets.likelyOwnedUnaccepted.find((e) => e.entryKey === 'ord:2')).toMatchObject({
+        declaredImages: 27,
+        declaredVideos: 1,
+        declaredBytes: 947 * MiB
+      });
+      expect(rec.buckets.likelyOwnedUnaccepted.find((e) => e.entryKey === 'ord:4')).toMatchObject({
+        declaredImages: 140,
+        declaredBytes: Math.round(1.6 * GiB)
+      });
+      expect(rec.buckets.likelyOwnedUnaccepted.find((e) => e.entryKey === 'ord:5')).toMatchObject({
+        declaredImages: 212,
+        declaredVideos: 13,
+        declaredBytes: Math.round(3.36 * GiB)
       });
     } finally {
       db.close();
