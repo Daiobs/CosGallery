@@ -1,3 +1,4 @@
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,7 +17,56 @@ import { UpstreamStagingService } from '../src/services/upstream/upstream-stagin
 import { discoverAllTestBinaries } from './helpers/binary-discovery.js';
 
 const discovered = discoverAllTestBinaries();
-const sevenZipPath = discovered.sevenZip.path;
+
+function isNativeTrustedSevenZipPath(candidate: string): boolean {
+  try {
+    const stat = fsSync.lstatSync(candidate);
+    if (!stat.isFile() || stat.isSymbolicLink()) return false;
+    const fd = fsSync.openSync(candidate, 'r');
+    try {
+      const header = Buffer.alloc(4);
+      const bytesRead = fsSync.readSync(fd, header, 0, 4, 0);
+      if (bytesRead < 4) return false;
+      if (process.platform === 'win32') {
+        return path.extname(candidate).toLowerCase() === '.exe' && header[0] === 0x4d && header[1] === 0x5a;
+      }
+      fsSync.accessSync(candidate, fsSync.constants.X_OK);
+      const magic = header.toString('hex');
+      if (process.platform === 'darwin') {
+        return ['feedface', 'feedfacf', 'cefaedfe', 'cffaedfe', 'cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca'].includes(magic);
+      }
+      return magic === '7f454c46';
+    } finally {
+      fsSync.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function resolveNativeSevenZipPath(): string | null {
+  const candidates: string[] = [];
+  if (discovered.sevenZip.path) {
+    candidates.push(discovered.sevenZip.path);
+    try {
+      const real = fsSync.realpathSync(discovered.sevenZip.path);
+      if (real !== discovered.sevenZip.path) candidates.push(real);
+    } catch {
+      // ignore
+    }
+  }
+  if (process.platform !== 'win32') {
+    candidates.push('/usr/lib/7zip/7zz', '/usr/lib/p7zip/7z', '/usr/lib/p7zip/7za', '/usr/bin/7zz');
+  }
+  for (const candidate of candidates) {
+    if (isNativeTrustedSevenZipPath(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+const sevenZipPath = resolveNativeSevenZipPath();
 const hasSevenZip = sevenZipPath !== null;
 const SYNTH_WRONG_SECRET = 'synth-wrong-pass-00';
 const SYNTH_RIGHT_SECRET = 'synth-right-mhe-pass-291';
