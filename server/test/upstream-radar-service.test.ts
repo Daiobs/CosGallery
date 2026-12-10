@@ -1638,4 +1638,138 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
       db.close();
     }
   });
+
+  it('Matching v2.2 red-team fixes (P1 + P2): Tier 3B asymmetric year & DL format guard, Tier 5 2-Hanzi minCjk, and partial whole-word strict byte guard', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-matching-v22-rt-'));
+    tempRoots.push(tempDir);
+    const galleryRoot = path.join(tempDir, 'gallery');
+    const db = new DatabaseSync(':memory:');
+    db.exec(schemaSql);
+    const now = '2026-12-10T00:00:00.000Z';
+    const MiB = 1024 * 1024;
+
+    try {
+      db.prepare(
+        `INSERT INTO archive_catalog_creators(id, canonical_name, normalized_name, seed_source, seed_source_creator_id, preference, is_active)
+         VALUES(1, 'SynthRT', 'synthrt', 'local', 'rt-1', 'liked', 1)`
+      ).run();
+      db.prepare(`INSERT INTO folders(id, slug, name, folder_path, role) VALUES(1, 'synthrt', 'SynthRT', 'SynthRT', 'normal')`).run();
+      db.prepare(
+        `INSERT INTO archive_catalog_local_creator_folders(id, volume_id, creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, scanned_at, is_active)
+         VALUES(1, 1, 1, 1, ?, 'SynthRT', ?, 'SynthRT', 'matched', ?, 1)`
+      ).run(galleryRoot, path.join(galleryRoot, 'SynthRT'), now);
+
+      const localSpecs: Array<{ id: number; title: string; img: number; vid: number; bytes: number }> = [
+        // Case 1 (P1): undated local with 『...』 MUST NOT swallow dated upstream entry
+        { id: 301, title: '『角色甲乙』 旧副标题', img: 74, vid: 1, bytes: 320 * MiB },
+        // Case 2 (P1): generic format bracket 「DL版写真集」 MUST NOT match unrelated work
+        { id: 302, title: '「DL版写真集」主题乙', img: 40, vid: 0, bytes: 180 * MiB },
+        // Case 3 (P2-1): 2-Hanzi core vs 2-Hanzi + costume stopword recalled via Tier 5 Rule 1
+        { id: 303, title: '苍蓝睡衣', img: 30, vid: 0, bytes: 201 * MiB },
+        // Case 4 (P2-2): English studio partial word overlap MUST be rejected
+        { id: 304, title: 'ModelC - Bloomers', img: 106, vid: 0, bytes: 1051 * MiB },
+        { id: 305, title: 'ModelB - After School', img: 108, vid: 0, bytes: 1103 * MiB },
+        // Case 5 (P2-2): English studio high word coverage (>=0.75) still recalled via Tier 5
+        { id: 306, title: 'Ignis Girl - ModelE Variant', img: 77, vid: 0, bytes: 1123 * MiB }
+      ];
+
+      for (const spec of localSpecs) {
+        const dir = path.join(galleryRoot, 'SynthRT', spec.title);
+        await fs.mkdir(dir, { recursive: true });
+        const imgPath = path.join(dir, '1.jpg');
+        await fs.writeFile(imgPath, 'img');
+        db.prepare(`INSERT INTO posts(id, folder_id, source_path, sort_timestamp) VALUES(?, 1, ?, ?)`).run(
+          spec.id,
+          `SynthRT/${spec.title}`,
+          spec.id
+        );
+        db.prepare(
+          `INSERT INTO images(id, folder_id, filename, extension, relative_path, absolute_path, file_size, width, height, mime_type, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp, thumbnail_path, preview_path)
+           VALUES(?, 1, '1.jpg', '.jpg', ?, ?, 3, 10, 10, 'image/jpeg', ?, 1, ?, 1, 't', 'p')`
+        ).run(spec.id * 10, `SynthRT/${spec.title}/1.jpg`, imgPath, `fp-rt-${spec.id}`, now);
+        db.prepare(`INSERT INTO post_items(post_id, image_id, position) VALUES(?, ?, 1)`).run(spec.id, spec.id * 10);
+        db.prepare(`INSERT INTO archive_catalog_works(id, creator_id, display_title) VALUES(?, 1, ?)`).run(spec.id, spec.title);
+        db.prepare(
+          `INSERT INTO archive_catalog_local_works(id, local_creator_folder_id, work_id, post_id, relative_path, absolute_path, folder_name, image_count, video_count, total_bytes, match_status, scanned_at, is_active)
+           VALUES(?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 'matched', ?, 1)`
+        ).run(spec.id + 1000, spec.id, spec.id, spec.title, dir, spec.title, spec.img, spec.vid, spec.bytes, now);
+      }
+
+      const service = new UpstreamRadarService(db, { dnsLookupImpl: publicDns });
+      service.updateSourceConfig('ecytt', { mirrorDomains: ['upstream-wp.example'], enabled: false });
+      const bound = service.commitBatchBindings('ecytt', {
+        bindings: [{ wpPostId: 9800, creatorId: 1, collectionTitle: 'SynthRT Cosplay写真合集 6套' }]
+      });
+      const subId = bound.subscriptionIds[0]!;
+
+      const insertEntry = db.prepare(
+        `INSERT INTO upstream_catalog_entries(
+           subscription_id, source, entry_key, source_order, source_order_label,
+           raw_title, clean_title, media_summary, declared_images, declared_videos, declared_bytes, content_hash
+         ) VALUES (?, 'ecytt', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+
+      const cases: Array<{
+        ord: number;
+        clean: string;
+        img: number;
+        vid: number | null;
+        bytes: number;
+        expectBucket: 'missing' | 'manual';
+        expectWorkId?: number;
+      }> = [
+        // 1. Dated upstream vs undated local 『...』 -> MUST stay in netMissing
+        { ord: 1, clean: '2026年11月订阅 角色甲乙', img: 118, vid: 2, bytes: 650 * MiB, expectBucket: 'missing' },
+        // 2. DL版写真集 generic format tag -> MUST stay in netMissing
+        { ord: 2, clean: 'DL版写真集 主题甲', img: 80, vid: null, bytes: 420 * MiB, expectBucket: 'missing' },
+        // 3. 2-Hanzi core vs 2-Hanzi+costume stopword (30P 200MB vs 30P 201MB) -> recalled via Tier 5
+        { ord: 3, clean: '苍蓝', img: 30, vid: null, bytes: 200 * MiB, expectBucket: 'manual', expectWorkId: 303 },
+        // 4a. English studio partial overlap (ModelC only, 114P 1003MB vs 106P 1051MB) -> MUST stay in netMissing
+        { ord: 4, clean: 'ModelC - Cream', img: 114, vid: null, bytes: 1003 * MiB, expectBucket: 'missing' },
+        // 4b. English studio partial overlap (After School only, 104P 1126MB vs 108P 1103MB) -> MUST stay in netMissing
+        { ord: 5, clean: 'ModelA - After School', img: 104, vid: null, bytes: 1126 * MiB, expectBucket: 'missing' },
+        // 5. English studio high coverage (ModelE + Ignis, 77P 1126MB vs 77P 1123MB) -> recalled via Tier 5
+        { ord: 6, clean: 'ModelE - Ignis Girl', img: 77, vid: null, bytes: 1126 * MiB, expectBucket: 'manual', expectWorkId: 306 }
+      ];
+
+      for (const c of cases) {
+        insertEntry.run(
+          subId,
+          `ord:${c.ord}`,
+          c.ord,
+          `NO.${String(c.ord).padStart(3, '0')}`,
+          `NO.${String(c.ord).padStart(3, '0')} ${c.clean}`,
+          c.clean,
+          `${c.img}P`,
+          c.img,
+          c.vid,
+          c.bytes,
+          `rt_${String(c.ord).padStart(3, '0')}`
+        );
+      }
+
+      const rec = service.getCreatorReconciliation(1, 'ecytt');
+      expect(rec.counts.likelyOwnedConfirmable).toBe(0);
+      expect(rec.counts.likelyOwnedAmbiguous).toBe(2);
+      expect(rec.counts.netMissing).toBe(4);
+      expect(service.getOverview('ecytt', 0)[0]!.counts).toEqual(rec.counts);
+
+      for (const c of cases) {
+        const key = `ord:${c.ord}`;
+        if (c.expectBucket === 'manual') {
+          const item = rec.buckets.likelyOwnedUnaccepted.find((e) => e.entryKey === key)!;
+          expect(item, key).toBeDefined();
+          expect(item.canOneClickConfirm).toBe(false);
+          expect(item.subKind).toBe('ambiguous_local_candidate');
+          expect(item.reason).toContain('语义词元交集');
+          expect(item.candidates).toHaveLength(1);
+          expect(item.candidates[0]!.workId).toBe(c.expectWorkId);
+        } else {
+          expect(rec.buckets.netMissing.some((e) => e.entryKey === key), `${key} MUST stay in netMissing`).toBe(true);
+        }
+      }
+    } finally {
+      db.close();
+    }
+  });
 });

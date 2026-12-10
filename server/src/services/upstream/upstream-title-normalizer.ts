@@ -78,6 +78,11 @@ const STRUCTURAL_CORE_STOPWORDS = new Set([
   '完整版',
   '高清',
   '高清版',
+  'dl版写真集',
+  'dl写真集',
+  '电子写真集',
+  '数字写真集',
+  '写真集',
   '来源未提供标题',
   '未提供标题',
   '无标题',
@@ -1287,7 +1292,7 @@ function isValidTier4CoreKey(key: string): boolean {
 }
 
 const GENERIC_PLATFORM_COLLECTION_STRIP_RE =
-  /(?:fantia|patreon|gumroad|onlyfans|candfans|herovia|afdian|unifans|fanbox|盒岛|爱发电|来源未提供标题|未提供标题|无标题|untitled|月票专属特典|票专属特典|月票特典|专属特典|专属舞蹈|里程目标奖励|目标奖励|里程碑|小剧场|粉丝福利|订阅专属|订阅内容|会员订阅|月度订阅|月度|会员|舰长|粉丝|订阅|合集|作品|写真|套图|图集|私房|自拍|福利|特典|视频|花絮|完整版?|纯享版?|高清版?|未公开|无圣光|目标|奖励|月票|专属|内容|舞蹈|\d+日[圆円]|t\d+)/giu;
+  /(?:fantia|patreon|gumroad|onlyfans|candfans|herovia|afdian|unifans|fanbox|盒岛|爱发电|来源未提供标题|未提供标题|无标题|untitled|dl版?写真集|电子写真集|数字写真集|写真集|月票专属特典|票专属特典|月票特典|专属特典|专属舞蹈|里程目标奖励|目标奖励|里程碑|小剧场|粉丝福利|订阅专属|订阅内容|会员订阅|月度订阅|月度|会员|舰长|粉丝|订阅|合集|作品|写真|套图|图集|私房|自拍|福利|特典|视频|花絮|完整版?|纯享版?|高清版?|未公开|无圣光|目标|奖励|月票|专属|内容|舞蹈|\d+日[圆円]|t\d+)/giu;
 
 function isGenericTier3BCore(key: string): boolean {
   if (!key || [...key].length < 2) return true;
@@ -1645,7 +1650,11 @@ function hasComiketAsymmetry(aTags: readonly string[], bTags: readonly string[])
 export function matchesTier3BProfile(a: NormalizedTitleProfile, b: NormalizedTitleProfile): boolean {
   if (hasComiketAsymmetry(a.comiketTags, b.comiketTags)) return false;
 
-  // (a) Explicit quoted core path
+  // (a) Explicit quoted core path (with strict asymmetric cross-year protection)
+  const aHasYear = a.date.years.length > 0;
+  const bHasYear = b.date.years.length > 0;
+  const sameYMOrBothUndated = hasSameYearAndMonth(a.date, b.date) || (!aHasYear && !bHasYear);
+
   if (a.quotedCores.length > 0 || b.quotedCores.length > 0) {
     const sameMonth = hasSameMonthCorroboration(a.date, b.date);
     const allACores = new Set<string>([...a.quotedCores, ...a.plainCoreEntries.map((e) => e.key)]);
@@ -1667,21 +1676,27 @@ export function matchesTier3BProfile(a: NormalizedTitleProfile, b: NormalizedTit
       return false;
     };
 
-    for (const q of a.quotedCores) {
-      for (const t of allBCores) {
-        if (matchesQuoted(q, t)) return true;
+    // Never allow an undated side's quoted core to bypass a dated side's cross-year protection!
+    const allowAQuoted = sameYMOrBothUndated || (aHasYear && !bHasYear);
+    const allowBQuoted = sameYMOrBothUndated || (bHasYear && !aHasYear);
+
+    if (allowAQuoted) {
+      for (const q of a.quotedCores) {
+        for (const t of allBCores) {
+          if (matchesQuoted(q, t)) return true;
+        }
       }
     }
-    for (const q of b.quotedCores) {
-      for (const t of allACores) {
-        if (matchesQuoted(q, t)) return true;
+    if (allowBQuoted) {
+      for (const q of b.quotedCores) {
+        for (const t of allACores) {
+          if (matchesQuoted(q, t)) return true;
+        }
       }
     }
   }
 
   // (b) Non-quoted high-specificity core path
-  const sameYMOrBothUndated =
-    hasSameYearAndMonth(a.date, b.date) || (a.date.years.length === 0 && b.date.years.length === 0);
   if (!sameYMOrBothUndated) return false;
 
   for (const ea of a.plainCoreEntries) {
@@ -1840,9 +1855,12 @@ export function matchesTier5Tokens(
 
   // Rule 1: Non-stop CJK character overlap
   const minCjk = Math.min(aTok.cjkNonStopChars.size, bTok.cjkNonStopChars.size);
-  if (minCjk >= 3) {
-    const smaller = aTok.cjkNonStopChars.size <= bTok.cjkNonStopChars.size ? aTok.cjkNonStopChars : bTok.cjkNonStopChars;
-    const larger = aTok.cjkNonStopChars.size <= bTok.cjkNonStopChars.size ? bTok.cjkNonStopChars : aTok.cjkNonStopChars;
+  const maxCjk = Math.max(aTok.cjkNonStopChars.size, bTok.cjkNonStopChars.size);
+  if (minCjk >= 2) {
+    const aIsSmaller = aTok.cjkNonStopChars.size <= bTok.cjkNonStopChars.size;
+    const smaller = aIsSmaller ? aTok.cjkNonStopChars : bTok.cjkNonStopChars;
+    const larger = aIsSmaller ? bTok.cjkNonStopChars : aTok.cjkNonStopChars;
+    const smallerSeq = aIsSmaller ? aTok.cjkNonStopSeq : bTok.cjkNonStopSeq;
     let overlap = 0;
     for (const ch of smaller) {
       if (larger.has(ch)) overlap += 1;
@@ -1854,6 +1872,9 @@ export function matchesTier5Tokens(
     if (
       overlap === 2 &&
       coverage >= 0.5 &&
+      (minCjk > 2 ||
+        (!isGenericTier3BCore(smallerSeq) &&
+          (maxCjk <= 5 || (hasBothBytes && isBytesWithinTolerance(upBytes, locBytes, 0.03))))) &&
       (hasSharedContiguous2Gram(aTok.cjkNonStopSeq, bTok.cjkNonStopSeq) ||
         (hasBothBytes && isBytesWithinTolerance(upBytes, locBytes, 0.03)))
     ) {
@@ -1875,8 +1896,20 @@ export function matchesTier5Tokens(
         if (wLen > maxSharedLen) maxSharedLen = wLen;
       }
     }
-    if (sharedCount >= 1 && sharedCount / minWords >= 0.5 && (maxSharedLen >= 4 || sharedCount >= 2)) {
-      return true;
+    const wordCoverage = sharedCount / minWords;
+    if (sharedCount >= 1 && wordCoverage >= 0.5 && (maxSharedLen >= 4 || sharedCount >= 2)) {
+      if (wordCoverage >= 0.75) {
+        return true;
+      }
+      const nearExactMedia =
+        (entryMedia.images !== null &&
+          workMedia.images !== null &&
+          Math.abs(entryMedia.images - workMedia.images) <= 1 &&
+          (entryMedia.videos ?? 0) === (workMedia.videos ?? 0)) ||
+        isExactMediaCountMatch(entryMedia.images, entryMedia.videos, workMedia.images, workMedia.videos);
+      if (nearExactMedia && hasBothBytes && isBytesWithinTolerance(upBytes, locBytes, 0.015)) {
+        return true;
+      }
     }
   }
 
