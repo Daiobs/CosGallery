@@ -180,33 +180,41 @@ function parseByteSize(numStr: string, unitRaw: string): number | null {
 }
 
 /**
- * Strict + typo-tolerant media tail bracket parser.
+ * Strict + typo-tolerant media tail parser.
  * Covers 99.85%+ empirical ecytt formats including:
- * - [66P8V 874MB], [71+1P180M], [59P3V/397MB], [ 4.6GB], [29P-3V 2.63 GB], [130P28V 3.06G]
- * - Typo fallback: [42PP 300MB], [12V V1.2GB], [30P 2MOV 500M], [20MP4 1.5GB]
+ * - Closed brackets (including accidental double closing brackets): [66P8V 874MB], [27P1V-947MB]],
+ *   [71+1P180M], [59P3V/397MB], [ 4.6GB], [29P-3V 2.63 GB], [130P28V 3.06G], [142P–1.94GB],
+ *   [142P—1.94GB], [142P／1.94GB], [140P1PDF 1.6GB], [172P40GIF13V 3.36G]
+ * - Typo fallback inside brackets: [42PP 300MB], [12V V1.2GB], [30P 2MOV 500M], [20MP4 1.5GB]
+ * - Unclosed trailing bracket: Maid Marin [62P 171MB
+ * - Unbracketed trailing media sequence: 主题B 57P 1V 2.34GB, 主题B 84P1V, 『主题B』38P-642M
  */
-const TRAILING_BRACKET_RE = /\s*[\[【]([^\]】]{1,80})[\]】]\s*$/u;
+const TRAILING_BRACKET_RE = /\s*[\[【]([^\]】]{1,80})[\]】]{1,2}\s*$/u;
+const TRAILING_UNCLOSED_BRACKET_RE = /\s*[\[【]([^\]】[\[【]{1,80})$/u;
+const TRAILING_UNBRACKETED_MEDIA_RE =
+  /(?:\s+|(?<=[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF)）】\]』」「》]))((?:(?:\d{1,5}(?:\s*\+\s*\d{1,5}){0,3})\s*(?:PP|MP4|MOV|GIF|JPG|PNG|PDF|P|V)|\d{1,5}(?:\.\d{1,3})?\s*(?:TB|GB|MB|KB|[MG]))(?:[\s/+,\-–—]{0,3}(?:(?:\d{1,5}(?:\s*\+\s*\d{1,5}){0,3})\s*(?:PP|MP4|MOV|GIF|JPG|PNG|PDF|P|V)|\d{1,5}(?:\.\d{1,3})?\s*(?:TB|GB|MB|KB|[MG]))){0,6})\s*$/iu;
 
-export function extractMediaTailBracket(text: string): { strippedText: string; media: ParsedMediaTail | null } {
-  const match = TRAILING_BRACKET_RE.exec(text);
-  if (!match) {
-    return { strippedText: text.trim(), media: null };
-  }
-  const innerRaw = match[1]!.normalize('NFKC').trim();
+const MEDIA_STRICT_TOKEN_GRAMMAR =
+  '(?:(?:\\d{1,5}(?:\\s*\\+\\s*\\d{1,5}){0,3})\\s*(?:PP|MP4|MOV|JPG|PNG|GIF|PDF|P|V|KB|MB|GB|TB|K|M|G|T|B)|\\d{1,5}(?:\\.\\d{1,3})?\\s*(?:KB|MB|GB|TB|K|M|G|T|B)|V\\s*\\d{1,5}(?:\\.\\d{1,3})?\\s*(?:KB|MB|GB|TB|K|M|G|T|B))';
+const STRICT_MEDIA_BODY_RE = new RegExp(
+  `^${MEDIA_STRICT_TOKEN_GRAMMAR}(?:\\s*[\\s/+,\\-–—]\\s*${MEDIA_STRICT_TOKEN_GRAMMAR}){0,8}$`,
+  'i'
+);
+
+function parseMediaTokenBody(
+  innerRaw: string,
+  options: { allowTypoFallback: boolean; requireMultiOrExplicitSize?: boolean }
+): Omit<ParsedMediaTail, 'rawBracket'> | null {
   if (!innerRaw || !/\d/.test(innerRaw)) {
-    return { strippedText: text.trim(), media: null };
+    return null;
   }
 
-  // Must look strictly like media counts / sizes (not an arbitrary tag like [2024] or [Part 2]).
-  // Check strict media token grammar first, then typo-tolerant media token grammar.
-  const strictBodyRe = /^(?:(?:\d+(?:\s*\+\s*\d+)*)\s*(?:P|PP|V|MP4|MOV|JPG|PNG|GIF|KB|MB|GB|TB|K|M|G|T|B)|\d+(?:\.\d+)?\s*(?:KB|MB|GB|TB|K|M|G|T|B)|V\s*\d+(?:\.\d+)?\s*(?:KB|MB|GB|TB|K|M|G|T|B))(?:\s*[\s/+-]\s*(?:(?:\d+(?:\s*\+\s*\d+)*)\s*(?:P|PP|V|MP4|MOV|JPG|PNG|GIF|KB|MB|GB|TB|K|M|G|T|B)|\d+(?:\.\d+)?\s*(?:KB|MB|GB|TB|K|M|G|T|B)|V\s*\d+(?:\.\d+)?\s*(?:KB|MB|GB|TB|K|M|G|T|B)))*$/i;
-
-  // Also handle concatenated tokens with no separator like "71+1P180M", "66P10V1.18GB", "59P3V/397MB", "40P 1V 300MB", "10V V2GB"
-  const tokenRe = /(\d+(?:\s*\+\s*\d+)*)\s*(PP|P|MP4|MOV|V|TB|GB|MB|KB|T|G|M|K|B)|(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|T|G|M|K|B)/gi;
+  // Handle concatenated and separated tokens like "71+1P180M", "66P10V1.18GB", "140P1PDF 1.6GB", "172P40GIF13V 3.36G"
+  const tokenRe =
+    /(\d+(?:\s*\+\s*\d+)*)\s*(PP|MP4|MOV|GIF|JPG|PNG|PDF|TB|GB|MB|KB|P|V|T|G|M|K|B)|(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|T|G|M|K|B)/gi;
   const compactCheck = innerRaw
     .replace(tokenRe, '')
-    .replace(/[\s/+,-]+/g, '')
-    // tolerate minor typo stray single V/P/M/N next to matched media tokens when at least 2 valid media tokens exist
+    .replace(/[\s/+,\-–—]+/g, '')
     .trim();
 
   const tokens: Array<{ value: string; unit: string }> = [];
@@ -220,15 +228,31 @@ export function extractMediaTailBracket(text: string): { strippedText: string; m
     }
   }
 
-  const hasStrictMatch = strictBodyRe.test(innerRaw) || (tokens.length > 0 && compactCheck.length === 0);
+  const hasStrictMatch = STRICT_MEDIA_BODY_RE.test(innerRaw) || (tokens.length > 0 && compactCheck.length === 0);
   const hasTypoFallback =
+    options.allowTypoFallback &&
     !hasStrictMatch &&
     tokens.length >= 2 &&
     compactCheck.length <= 2 &&
     /^[PVMN]+$/i.test(compactCheck);
 
   if (!hasStrictMatch && !hasTypoFallback) {
-    return { strippedText: text.trim(), media: null };
+    return null;
+  }
+
+  if (options.requireMultiOrExplicitSize) {
+    // Guard against unbracketed title tokens like "2B", "4K", "1080P", "Part 2", "V2"
+    const hasUnsafeSingleLetterSize = tokens.some((t) => t.unit === 'B' || t.unit === 'K' || t.unit === 'T');
+    if (hasUnsafeSingleLetterSize) {
+      return null;
+    }
+    const hasCountToken = tokens.some((t) => ['P', 'PP', 'JPG', 'PNG', 'GIF', 'V', 'MOV', 'MP4'].includes(t.unit));
+    const hasExplicitTwoLetterSize = tokens.some((t) => ['TB', 'GB', 'MB'].includes(t.unit));
+    const validMulti = tokens.length >= 2 && hasCountToken;
+    const validSingleSize = tokens.length === 1 && hasExplicitTwoLetterSize;
+    if (!validMulti && !validSingleSize) {
+      return null;
+    }
   }
 
   let declaredImages: number | null = null;
@@ -237,7 +261,7 @@ export function extractMediaTailBracket(text: string): { strippedText: string; m
 
   for (const item of tokens) {
     const unit = item.unit;
-    if (unit === 'P' || unit === 'PP') {
+    if (unit === 'P' || unit === 'PP' || unit === 'JPG' || unit === 'PNG' || unit === 'GIF') {
       const sum = item.value
         .split('+')
         .map((part) => Number(part.trim()))
@@ -249,6 +273,8 @@ export function extractMediaTailBracket(text: string): { strippedText: string; m
         .map((part) => Number(part.trim()))
         .reduce((acc, n) => acc + (Number.isFinite(n) ? n : 0), 0);
       declaredVideos = (declaredVideos ?? 0) + sum;
+    } else if (unit === 'PDF') {
+      // Recognized non-media attachment (e.g. photobook PDF); ignore without breaking P/V/bytes parsing.
     } else if (['TB', 'GB', 'MB', 'KB', 'T', 'G', 'M', 'K', 'B'].includes(unit)) {
       const bytes = parseByteSize(item.value, unit);
       if (bytes !== null) {
@@ -257,17 +283,71 @@ export function extractMediaTailBracket(text: string): { strippedText: string; m
     }
   }
 
-  const strippedText = text.slice(0, match.index).trim();
   return {
-    strippedText,
-    media: {
-      rawBracket: match[0].trim(),
-      mediaSummary: innerRaw.replace(/\s+/g, ' '),
-      declaredImages,
-      declaredVideos,
-      declaredBytes
-    }
+    mediaSummary: innerRaw.replace(/\s+/g, ' '),
+    declaredImages,
+    declaredVideos,
+    declaredBytes
   };
+}
+
+export function extractMediaTailBracket(text: string): { strippedText: string; media: ParsedMediaTail | null } {
+  const closedMatch = TRAILING_BRACKET_RE.exec(text);
+  if (closedMatch) {
+    const innerRaw = closedMatch[1]!.normalize('NFKC').trim();
+    const parsed = parseMediaTokenBody(innerRaw, { allowTypoFallback: true });
+    if (parsed) {
+      return {
+        strippedText: text.slice(0, closedMatch.index).trim(),
+        media: {
+          rawBracket: closedMatch[0].trim(),
+          ...parsed
+        }
+      };
+    }
+    return { strippedText: text.trim(), media: null };
+  }
+
+  const unclosedMatch = TRAILING_UNCLOSED_BRACKET_RE.exec(text);
+  if (unclosedMatch) {
+    const innerRaw = unclosedMatch[1]!.normalize('NFKC').trim();
+    const parsed = parseMediaTokenBody(innerRaw, { allowTypoFallback: true });
+    if (parsed) {
+      return {
+        strippedText: text.slice(0, unclosedMatch.index).trim(),
+        media: {
+          rawBracket: unclosedMatch[0].trim(),
+          ...parsed
+        }
+      };
+    }
+  }
+
+  const tailWindowOffset = Math.max(0, text.length - 96);
+  const tailWindow = text.slice(tailWindowOffset);
+  const unbracketedMatch = TRAILING_UNBRACKETED_MEDIA_RE.exec(tailWindow);
+  if (unbracketedMatch) {
+    const absoluteIndex = tailWindowOffset + unbracketedMatch.index;
+    const strippedText = text.slice(0, absoluteIndex).trim();
+    if (strippedText.length > 0) {
+      const innerRaw = unbracketedMatch[1]!.normalize('NFKC').trim();
+      const parsed = parseMediaTokenBody(innerRaw, {
+        allowTypoFallback: false,
+        requireMultiOrExplicitSize: true
+      });
+      if (parsed) {
+        return {
+          strippedText,
+          media: {
+            rawBracket: unbracketedMatch[1]!.trim(),
+            ...parsed
+          }
+        };
+      }
+    }
+  }
+
+  return { strippedText: text.trim(), media: null };
 }
 
 function stripOptionalLeadingCreator(text: string, creatorNames: readonly string[]): string {

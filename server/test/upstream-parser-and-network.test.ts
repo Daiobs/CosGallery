@@ -193,6 +193,150 @@ describe('ecytt-parser: empirical 9-class edge cases & circuit breaker', () => {
     expect(extractMediaTailBracket('夏日特辑 [Part 2]').media).toBeNull();
   });
 
+  it('Matching v2 parser: supports en-dash/em-dash/fullwidth-slash, unclosed trailing brackets, and unbracketed media tails while protecting 2B/4K/1080P/V2/Part 2', () => {
+    const html = [
+      '<p>NO.001 主题A [142P–1.94GB]</p>',
+      '<p>NO.002 主题B [80P—1.2GB]</p>',
+      '<p>NO.003 主题C [50P／600MB]</p>',
+      '<p>NO.004 Maid Marin [62P 171MB</p>',
+      '<p>NO.005 主题D 57P 1V 2.34GB</p>',
+      '<p>NO.006 主题E 84P1V</p>',
+      '<p>NO.007 机甲 2B [30P 100MB]</p>',
+      '<p>NO.008 纪念 4K</p>',
+      '<p>NO.009 录像 1080P</p>',
+      '<p>NO.010 番外 V2</p>',
+      '<p>NO.011 章节 Part 2</p>',
+      '<p>NO.012 标题 [2024</p>'
+    ].join('\n');
+
+    const parsed = parseEcyttCollectionHtml(html);
+    expect(parsed.unparsedLines).toEqual([]);
+    expect(parsed.entries).toHaveLength(12);
+
+    expect(parsed.entries.find((e) => e.sourceOrder === 1)).toMatchObject({
+      cleanTitle: '主题A',
+      declaredImages: 142,
+      declaredBytes: Math.round(1.94 * 1024 * 1024 * 1024)
+    });
+    expect(parsed.entries.find((e) => e.sourceOrder === 2)).toMatchObject({
+      cleanTitle: '主题B',
+      declaredImages: 80
+    });
+    expect(parsed.entries.find((e) => e.sourceOrder === 3)).toMatchObject({
+      cleanTitle: '主题C',
+      declaredImages: 50
+    });
+    expect(parsed.entries.find((e) => e.sourceOrder === 4)).toMatchObject({
+      cleanTitle: 'Maid Marin',
+      declaredImages: 62,
+      declaredBytes: 171 * 1024 * 1024
+    });
+    expect(parsed.entries.find((e) => e.sourceOrder === 5)).toMatchObject({
+      cleanTitle: '主题D',
+      declaredImages: 57,
+      declaredVideos: 1,
+      declaredBytes: Math.round(2.34 * 1024 * 1024 * 1024)
+    });
+    expect(parsed.entries.find((e) => e.sourceOrder === 6)).toMatchObject({
+      cleanTitle: '主题E',
+      declaredImages: 84,
+      declaredVideos: 1
+    });
+    expect(parsed.entries.find((e) => e.sourceOrder === 7)).toMatchObject({
+      cleanTitle: '机甲 2B',
+      declaredImages: 30
+    });
+    expect(parsed.entries.find((e) => e.sourceOrder === 8)).toMatchObject({
+      cleanTitle: '纪念 4K',
+      declaredImages: null,
+      declaredBytes: null
+    });
+    expect(parsed.entries.find((e) => e.sourceOrder === 9)).toMatchObject({
+      cleanTitle: '录像 1080P',
+      declaredImages: null
+    });
+    expect(parsed.entries.find((e) => e.sourceOrder === 10)).toMatchObject({
+      cleanTitle: '番外 V2',
+      declaredVideos: null
+    });
+    expect(parsed.entries.find((e) => e.sourceOrder === 11)).toMatchObject({
+      cleanTitle: '章节 Part 2',
+      declaredImages: null
+    });
+    expect(parsed.entries.find((e) => e.sourceOrder === 12)).toMatchObject({
+      cleanTitle: '标题 [2024',
+      declaredImages: null
+    });
+
+    // Direct negative checks on extractMediaTailBracket
+    expect(extractMediaTailBracket('机甲 2B').media).toBeNull();
+    expect(extractMediaTailBracket('高清 1080P').media).toBeNull();
+    expect(extractMediaTailBracket('纪念 4K').media).toBeNull();
+    expect(extractMediaTailBracket('标题 [Part 2').media).toBeNull();
+  });
+
+  it('Matching v2.2 parser: supports double closing brackets, post-』 unbracketed tails, and GIF/JPG/PNG/PDF tokens', () => {
+    const html = [
+      '<p>NO.001 主题A [27P1V-947MB]]</p>',
+      '<p>NO.002 『主题B』38P-642M</p>',
+      '<p>NO.003 『主题C』53P1V-815M</p>',
+      '<p>NO.004 主题D [140P1PDF 1.6GB]</p>',
+      '<p>NO.005 主题E [172P40GIF13V 3.36G]</p>',
+      '<p>NO.006 主题F [30JPG 10PNG 420MB]</p>'
+    ].join('\n');
+
+    const parsed = parseEcyttCollectionHtml(html);
+    expect(parsed.unparsedLines).toEqual([]);
+    expect(parsed.entries).toHaveLength(6);
+
+    expect(parsed.entries.find((e) => e.sourceOrder === 1)).toMatchObject({
+      cleanTitle: '主题A',
+      declaredImages: 27,
+      declaredVideos: 1,
+      declaredBytes: 947 * 1024 * 1024
+    });
+    expect(parsed.entries.find((e) => e.sourceOrder === 2)).toMatchObject({
+      cleanTitle: '『主题B』',
+      declaredImages: 38,
+      declaredVideos: null,
+      declaredBytes: 642 * 1024 * 1024
+    });
+    expect(parsed.entries.find((e) => e.sourceOrder === 3)).toMatchObject({
+      cleanTitle: '『主题C』',
+      declaredImages: 53,
+      declaredVideos: 1,
+      declaredBytes: 815 * 1024 * 1024
+    });
+    expect(parsed.entries.find((e) => e.sourceOrder === 4)).toMatchObject({
+      cleanTitle: '主题D',
+      declaredImages: 140,
+      declaredVideos: null,
+      declaredBytes: Math.round(1.6 * 1024 * 1024 * 1024)
+    });
+    expect(parsed.entries.find((e) => e.sourceOrder === 5)).toMatchObject({
+      cleanTitle: '主题E',
+      declaredImages: 212,
+      declaredVideos: 13,
+      declaredBytes: Math.round(3.36 * 1024 * 1024 * 1024)
+    });
+    expect(parsed.entries.find((e) => e.sourceOrder === 6)).toMatchObject({
+      cleanTitle: '主题F',
+      declaredImages: 40,
+      declaredVideos: null,
+      declaredBytes: 420 * 1024 * 1024
+    });
+
+    // Direct local title extraction after 』/」/》
+    expect(extractMediaTailBracket('『主题B』38P-642M')).toMatchObject({
+      strippedText: '『主题B』',
+      media: { declaredImages: 38, declaredVideos: null, declaredBytes: 642 * 1024 * 1024 }
+    });
+    expect(extractMediaTailBracket('《主题G》42P2V-512M')).toMatchObject({
+      strippedText: '《主题G》',
+      media: { declaredImages: 42, declaredVideos: 2, declaredBytes: 512 * 1024 * 1024 }
+    });
+  });
+
   it('parses cold-start collection titles with primary names, parenthesized aliases, and counts', () => {
     expect(parseEcyttCollectionTitle('SynthA Cosplay写真合集 280套')).toEqual({
       primaryName: 'SynthA',

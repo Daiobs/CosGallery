@@ -714,4 +714,327 @@ describe('UpstreamRadarView', () => {
     ]);
     wrapper.unmount();
   });
+
+  it('Matching v2 UX: displays side-by-side P/V and corroborated badge, keeps manual checkboxes unchecked by default, blocks duplicate localWorkId, and batches manual confirmation (>500 chunked)', async () => {
+    const buildManualRec = (entries: Array<{ entryId: number; ord: number; title: string; localWorkId: number; workId: number; corroborated: boolean }>) => ({
+      source: 'ecytt',
+      subscriptionId: 1,
+      creatorId: 11,
+      creatorName: 'SynthAlpha',
+      localWorkCount: 520,
+      trackingGroup: 'owned' as const,
+      sourceCollectionId: 'post:7001',
+      wpPostId: 7001,
+      collectionTitle: 'SynthAlpha 合集',
+      declaredWorkCount: entries.length,
+      collectionUrl: 'https://upstream-wp.example/7001.html',
+      lastModifiedGmt: '2026-12-10T08:00:00',
+      lastUpdateNote: null,
+      lastSyncedAt: '2026-12-10T08:00:00.000Z',
+      circuitBreakerTripped: false,
+      circuitBreakerReason: null,
+      counts: {
+        totalActiveEntries: entries.length,
+        confirmedSatisfied: 0,
+        likelyOwnedUnaccepted: entries.length,
+        likelyOwnedConfirmable: 0,
+        likelyOwnedOtherSourceOnly: 0,
+        likelyOwnedAmbiguous: entries.length,
+        netMissing: 0,
+        ignored: 0,
+        totalLegacyCostuanCoMigrations: 0
+      },
+      buckets: {
+        netMissing: [],
+        likelyOwnedUnaccepted: entries.map((e) => ({
+          entryId: e.entryId,
+          entryKey: `ord:${e.ord}`,
+          sourceOrder: e.ord,
+          sourceOrderLabel: `NO.${String(e.ord).padStart(3, '0')}`,
+          rawTitle: `NO.${String(e.ord).padStart(3, '0')} ${e.title} [119P 1V]`,
+          cleanTitle: e.title,
+          mediaSummary: '119P 1V',
+          declaredImages: 119,
+          declaredVideos: 1,
+          declaredBytes: null,
+          orderCollision: false,
+          firstSeenAt: '2026-12-10T08:00:00.000Z',
+          lastSeenAt: '2026-12-10T08:00:00.000Z',
+          ignoredAt: null,
+          ignoredReason: null,
+          bucket: 'likely_owned_unaccepted' as const,
+          subKind: 'ambiguous_local_candidate' as const,
+          canOneClickConfirm: false,
+          reason: '命中规范化标题变体（年月/简繁/符号/尾标归一），请人工核对后按需确认归属',
+          recommendedLocalWorkId: null,
+          legacyCostuanCoMigrationCount: 0,
+          candidates: [
+            {
+              workId: e.workId,
+              workTitle: e.title,
+              localWorkId: e.localWorkId,
+              folderName: e.title,
+              postId: e.workId,
+              resolvablePostId: e.workId,
+              hasLiveMedia: true,
+              canAssignDirectly: true,
+              localImageCount: 119,
+              localVideoCount: 1,
+              mediaCountCorroborated: e.corroborated,
+              legacyCostuanCoMigrationCount: 0,
+              hasActiveSiblingDownload: false,
+              otherSourceNames: []
+            }
+          ],
+          collectionUrl: 'https://upstream-wp.example/7001.html'
+        })),
+        confirmedSatisfied: [],
+        ignored: []
+      }
+    });
+
+    // Scenario A: 3 manual entries where #4001 & #4002 point to duplicate localWorkId 9001, and #4003 points to 9002
+    apiMocks.fetchCreatorReconciliation.mockResolvedValue(
+      buildManualRec([
+        { entryId: 4001, ord: 1, title: '主题甲', localWorkId: 9001, workId: 801, corroborated: true },
+        { entryId: 4002, ord: 2, title: '主题甲重映', localWorkId: 9001, workId: 801, corroborated: true },
+        { entryId: 4003, ord: 3, title: '主题乙', localWorkId: 9002, workId: 802, corroborated: false }
+      ])
+    );
+
+    const wrapper = mount(UpstreamRadarView);
+    await flushPromises();
+    await wrapper.get('[data-test="tab-likely-owned"]').trigger('click');
+
+    // Side-by-side P/V and corroborated green badge rendered
+    expect(wrapper.get('[data-test="entry-media-4001"]').text()).toContain('119P 1V');
+    expect(wrapper.get('[data-test="candidate-local-media-4001-801"]').text()).toContain('本地 119P 1V');
+    expect(wrapper.find('[data-test="candidate-media-corroborated-4001-801"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="candidate-media-corroborated-4003-802"]').exists()).toBe(false);
+
+    // ALL manual checkboxes MUST be UNCHECKED by default!
+    expect((wrapper.get('[data-test="manual-select-4001"]').element as HTMLInputElement).checked).toBe(false);
+    expect((wrapper.get('[data-test="manual-select-4002"]').element as HTMLInputElement).checked).toBe(false);
+    expect((wrapper.get('[data-test="manual-select-4003"]').element as HTMLInputElement).checked).toBe(false);
+    expect((wrapper.get('[data-test="confirm-manual-batch-btn"]').element as HTMLButtonElement).disabled).toBe(true);
+
+    // Click "勾选当前筛选中的唯一候选" -> selects all 3, immediately flags duplicate localWorkId #9001 conflict!
+    await wrapper.get('[data-test="select-filtered-manual-btn"]').trigger('click');
+    expect(wrapper.get('[data-test="manual-duplicate-conflict-warning"]').text()).toContain('#9001');
+
+    // Submitting while duplicate localWorkId is selected MUST block request and show error!
+    await wrapper.get('[data-test="confirm-manual-batch-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.confirmLegacyLocalCoverage).not.toHaveBeenCalled();
+    expect(wrapper.get('[data-test="radar-error"]').text()).toContain('#9001');
+
+    // Uncheck duplicate #4002 -> conflict clears -> batch submit sends exact {4001->9001, 4003->9002}!
+    await wrapper.get('[data-test="manual-select-4002"]').setValue(false);
+    expect(wrapper.find('[data-test="manual-duplicate-conflict-warning"]').exists()).toBe(false);
+    await wrapper.get('[data-test="confirm-manual-batch-btn"]').trigger('click');
+    await flushPromises();
+
+    expect(apiMocks.confirmLegacyLocalCoverage).toHaveBeenCalledTimes(1);
+    expect(apiMocks.confirmLegacyLocalCoverage.mock.calls[0]![0]).toBe(11);
+    expect(apiMocks.confirmLegacyLocalCoverage.mock.calls[0]![1]).toMatchObject({
+      source: 'ecytt',
+      items: [
+        { entryId: 4001, localWorkId: 9001 },
+        { entryId: 4003, localWorkId: 9002 }
+      ]
+    });
+    wrapper.unmount();
+
+    // Scenario B: >500 unique manual candidates auto-chunks into 500 + 5 calls with distinct requestKeys
+    vi.clearAllMocks();
+    apiMocks.fetchUpstreamSources.mockResolvedValue({
+      sources: [
+        {
+          source: 'ecytt',
+          adapterKind: 'wordpress-zibll',
+          displayName: 'ecytt',
+          enabled: true,
+          mirrorDomains: ['upstream-wp.example'],
+          activeDomain: 'upstream-wp.example',
+          categorySlugs: ['cosplay-gallery'],
+          excludedCategoryIds: [10],
+          syncIntervalMinutes: 720,
+          cursorModifiedGmt: null,
+          lastSyncedAt: null,
+          lastSyncStatus: 'ok',
+          lastSyncError: null,
+          subscriptionCount: 1,
+          circuitOpenCount: 0
+        }
+      ]
+    });
+    apiMocks.fetchUpstreamOverview.mockResolvedValue({
+      items: [
+        {
+          subscriptionId: 1,
+          source: 'ecytt',
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          preference: 'liked',
+          localWorkCount: 520,
+          trackingGroup: 'owned',
+          sourceCollectionId: 'post:7001',
+          wpPostId: 7001,
+          collectionTitle: 'SynthAlpha 合集',
+          declaredWorkCount: 505,
+          collectionUrl: 'https://upstream-wp.example/7001.html',
+          lastModifiedGmt: '2026-12-10T08:00:00',
+          lastUpdateNote: null,
+          lastSyncedAt: '2026-12-10T08:00:00.000Z',
+          circuitBreakerTripped: false,
+          circuitBreakerReason: null,
+          counts: {
+            totalActiveEntries: 505,
+            confirmedSatisfied: 0,
+            likelyOwnedUnaccepted: 505,
+            likelyOwnedConfirmable: 0,
+            likelyOwnedOtherSourceOnly: 0,
+            likelyOwnedAmbiguous: 505,
+            netMissing: 0,
+            ignored: 0,
+            totalLegacyCostuanCoMigrations: 0
+          }
+        }
+      ]
+    });
+    const bigEntries = Array.from({ length: 505 }, (_, i) => ({
+      entryId: 6000 + i,
+      ord: i + 1,
+      title: `大批量作品${i + 1}`,
+      localWorkId: 10000 + i,
+      workId: 20000 + i,
+      corroborated: true
+    }));
+    apiMocks.fetchCreatorReconciliation.mockResolvedValue(buildManualRec(bigEntries));
+    apiMocks.confirmLegacyLocalCoverage.mockImplementation(async (_cid, payload) => ({
+      source: 'ecytt',
+      creatorId: 11,
+      requestKey: payload.requestKey,
+      confirmedCount: payload.items.length,
+      attachedPostCount: 0,
+      coMigratedSiblingCount: 0,
+      coMigratedSourceWorkIds: [],
+      skippedAlreadyFulfilled: 0
+    }));
+
+    const wrapperBig = mount(UpstreamRadarView);
+    await flushPromises();
+    await wrapperBig.get('[data-test="tab-likely-owned"]').trigger('click');
+    await wrapperBig.get('[data-test="select-filtered-manual-btn"]').trigger('click');
+    await wrapperBig.get('[data-test="confirm-manual-batch-btn"]').trigger('click');
+    await flushPromises();
+
+    expect(apiMocks.confirmLegacyLocalCoverage).toHaveBeenCalledTimes(2);
+    expect(apiMocks.confirmLegacyLocalCoverage.mock.calls[0]![1].items).toHaveLength(500);
+    expect(apiMocks.confirmLegacyLocalCoverage.mock.calls[1]![1].items).toHaveLength(5);
+    expect(apiMocks.confirmLegacyLocalCoverage.mock.calls[0]![1].requestKey).not.toBe(
+      apiMocks.confirmLegacyLocalCoverage.mock.calls[1]![1].requestKey
+    );
+    expect(wrapperBig.get('[data-test="radar-notice"]').text()).toContain('505 条');
+    expect(wrapperBig.get('[data-test="radar-notice"]').text()).toContain('分 2 批');
+    wrapperBig.unmount();
+  });
+
+  it('Matching v2.2 UX: displays formatted local bytes and upstream byte fallback alongside media badges for Tier 6 fingerprint entries', async () => {
+    const MiB = 1024 * 1024;
+    apiMocks.fetchCreatorReconciliation.mockResolvedValueOnce({
+      source: 'ecytt',
+      subscriptionId: 1,
+      creatorId: 11,
+      creatorName: 'SynthAlpha',
+      localWorkCount: 10,
+      trackingGroup: 'owned',
+      sourceCollectionId: 'post:7001',
+      wpPostId: 7001,
+      collectionTitle: 'SynthAlpha 合集',
+      declaredWorkCount: 1,
+      collectionUrl: 'https://upstream-wp.example/7001.html',
+      lastModifiedGmt: '2026-12-10T08:00:00',
+      lastUpdateNote: null,
+      lastSyncedAt: '2026-12-10T08:00:00.000Z',
+      circuitBreakerTripped: false,
+      circuitBreakerReason: null,
+      counts: {
+        totalActiveEntries: 1,
+        confirmedSatisfied: 0,
+        likelyOwnedUnaccepted: 1,
+        likelyOwnedConfirmable: 0,
+        likelyOwnedOtherSourceOnly: 0,
+        likelyOwnedAmbiguous: 1,
+        netMissing: 0,
+        ignored: 0,
+        totalLegacyCostuanCoMigrations: 0
+      },
+      buckets: {
+        netMissing: [],
+        likelyOwnedUnaccepted: [
+          {
+            entryId: 5001,
+            entryKey: 'ord:1',
+            sourceOrder: 1,
+            sourceOrderLabel: 'NO.001',
+            rawTitle: 'NO.001 来源未提供标题 [30P 138MB]',
+            cleanTitle: '来源未提供标题',
+            mediaSummary: null,
+            declaredImages: 30,
+            declaredVideos: null,
+            declaredBytes: 138 * MiB,
+            orderCollision: false,
+            firstSeenAt: '2026-12-10T08:00:00.000Z',
+            lastSeenAt: '2026-12-10T08:00:00.000Z',
+            ignoredAt: null,
+            ignoredReason: null,
+            bucket: 'likely_owned_unaccepted',
+            subKind: 'ambiguous_local_candidate',
+            canOneClickConfirm: false,
+            reason: '命中同博主精确媒体与体积指纹（跨站同包异名/无标题），请人工核对后确认归属',
+            recommendedLocalWorkId: null,
+            legacyCostuanCoMigrationCount: 0,
+            candidates: [
+              {
+                workId: 901,
+                workTitle: '本地原名作品',
+                localWorkId: 9901,
+                folderName: '本地原名作品',
+                postId: 901,
+                resolvablePostId: 901,
+                hasLiveMedia: true,
+                canAssignDirectly: true,
+                localImageCount: 30,
+                localVideoCount: 0,
+                localTotalBytes: 138 * MiB,
+                mediaCountCorroborated: true,
+                mediaBytesCorroborated: true,
+                legacyCostuanCoMigrationCount: 0,
+                hasActiveSiblingDownload: false,
+                otherSourceNames: []
+              }
+            ],
+            collectionUrl: 'https://upstream-wp.example/7001.html'
+          }
+        ],
+        confirmedSatisfied: [],
+        ignored: []
+      }
+    });
+
+    const wrapper = mount(UpstreamRadarView);
+    await flushPromises();
+    await wrapper.get('[data-test="tab-likely-owned"]').trigger('click');
+
+    // Upstream side falls back to P + formatted bytes when mediaSummary is null
+    expect(wrapper.get('[data-test="entry-media-5001"]').text()).toContain('30P · 138MB');
+    // Local candidate side renders formatted bytes alongside P count and green bytes-corroborated badge
+    expect(wrapper.get('[data-test="candidate-local-media-5001-901"]').text()).toContain('本地 30P · 138MB');
+    expect(wrapper.find('[data-test="candidate-media-corroborated-5001-901"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="candidate-bytes-corroborated-5001-901"]').exists()).toBe(true);
+    // Tier 6 manual-review checkbox stays unchecked by default
+    expect((wrapper.get('[data-test="manual-select-5001"]').element as HTMLInputElement).checked).toBe(false);
+    wrapper.unmount();
+  });
 });
