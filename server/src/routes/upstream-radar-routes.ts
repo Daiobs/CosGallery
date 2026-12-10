@@ -117,6 +117,33 @@ export function createUpstreamRadarRouter(
     }
   );
 
+  router.get('/sources/:source/backlog-preview', settingsRead, (req, res) => {
+    const src = sourceParam.parse(req.params.source);
+    res.json(current().getBacklogPreview(src));
+  });
+
+  router.post(
+    '/sources/:source/ignore-historical-backlog',
+    libraryManage,
+    guardPersistentWrite('ignore upstream historical backlog'),
+    (req, res) => {
+      const src = sourceParam.parse(req.params.source);
+      const body = req.body && Object.keys(req.body).length > 0 ? req.body : {};
+      res.json(current().ignoreHistoricalBacklog(src, body));
+    }
+  );
+
+  router.post(
+    '/sources/:source/restore-historical-backlog',
+    libraryManage,
+    guardPersistentWrite('restore upstream historical backlog'),
+    (req, res) => {
+      const src = sourceParam.parse(req.params.source);
+      const body = req.body && Object.keys(req.body).length > 0 ? req.body : {};
+      res.json(current().restoreHistoricalBacklog(src, body));
+    }
+  );
+
   router.delete(
     '/subscriptions/:subscriptionId',
     libraryManage,

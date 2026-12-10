@@ -15,6 +15,9 @@ const apiMocks = vi.hoisted(() => ({
   batchDeleteUpstreamSubscriptions: vi.fn(),
   ignoreUpstreamEntries: vi.fn(),
   unignoreUpstreamEntries: vi.fn(),
+  fetchUpstreamBacklogPreview: vi.fn(),
+  ignoreUpstreamHistoricalBacklog: vi.fn(),
+  restoreUpstreamHistoricalBacklog: vi.fn(),
   triggerUpstreamSync: vi.fn(),
   confirmLegacyLocalCoverage: vi.fn()
 }));
@@ -1036,5 +1039,451 @@ describe('UpstreamRadarView', () => {
     // Tier 6 manual-review checkbox stays unchecked by default
     expect((wrapper.get('[data-test="manual-select-5001"]').element as HTMLInputElement).checked).toBe(false);
     wrapper.unmount();
+  });
+
+  it('Global backlog drawer: Tab 1 HWM preview/uncheck/cleanup/restore, Tab 2 Tier 0 progress & partial failure, Tab 3 unchecked-by-default manual batch confirm', async () => {
+    const MiB = 1024 * 1024;
+    const basePreview = {
+      source: 'ecytt',
+      hwmCleanup: {
+        totalHistoricalEntries: 15,
+        totalPreservedNewEntries: 4,
+        creatorsCount: 2,
+        hwmAlreadyIgnoredCount: 6,
+        creators: [
+          {
+            creatorId: 11,
+            creatorName: 'SynthAlpha',
+            localWorkCount: 40,
+            reliableHighWaterMark: 80,
+            historicalCount: 10,
+            preservedNewCount: 2,
+            hwmAlreadyIgnoredCount: 6,
+            sampleHistoricalTitles: ['NO.010 早期旧账甲', 'NO.060 中期旧账乙']
+          },
+          {
+            creatorId: 12,
+            creatorName: 'SynthBeta',
+            localWorkCount: 25,
+            reliableHighWaterMark: 45,
+            historicalCount: 5,
+            preservedNewCount: 2,
+            hwmAlreadyIgnoredCount: 0,
+            sampleHistoricalTitles: ['NO.009 贝塔旧账']
+          }
+        ]
+      },
+      tier0Confirm: {
+        totalConfirmableEntries: 3,
+        totalCoMigrationCount: 1,
+        creatorsCount: 2,
+        creators: [
+          {
+            creatorId: 11,
+            creatorName: 'SynthAlpha',
+            confirmableCount: 2,
+            coMigrationCount: 1,
+            items: [
+              { entryId: 101, localWorkId: 501 },
+              { entryId: 102, localWorkId: 502 }
+            ]
+          },
+          {
+            creatorId: 12,
+            creatorName: 'SynthBeta',
+            confirmableCount: 1,
+            coMigrationCount: 0,
+            items: [{ entryId: 201, localWorkId: 601 }]
+          }
+        ]
+      },
+      highConfidenceManual: {
+        totalEntries: 2,
+        totalCoMigrationCount: 1,
+        creatorsCount: 2,
+        creators: [
+          {
+            creatorId: 11,
+            creatorName: 'SynthAlpha',
+            entries: [
+              {
+                entryId: 301,
+                sourceOrderLabel: 'NO.080',
+                cleanTitle: '星穹秘境',
+                mediaSummary: '40P 200MB',
+                declaredImages: 40,
+                declaredVideos: null,
+                declaredBytes: 200 * MiB,
+                localWorkId: 701,
+                workId: 801,
+                workTitle: '星穹秘境！',
+                localImageCount: 40,
+                localVideoCount: 0,
+                localTotalBytes: 200 * MiB,
+                legacyCostuanCoMigrationCount: 1,
+                reason: '命中规范化标题变体'
+              }
+            ]
+          },
+          {
+            creatorId: 12,
+            creatorName: 'SynthBeta',
+            entries: [
+              {
+                entryId: 302,
+                sourceOrderLabel: 'NO.033',
+                cleanTitle: '月色回廊',
+                mediaSummary: '30P 150MB',
+                declaredImages: 30,
+                declaredVideos: null,
+                declaredBytes: 150 * MiB,
+                localWorkId: 702,
+                workId: 802,
+                workTitle: '月色回廊 精选',
+                localImageCount: 30,
+                localVideoCount: 0,
+                localTotalBytes: 150 * MiB,
+                legacyCostuanCoMigrationCount: 0,
+                reason: '命中语义词元交集'
+              }
+            ]
+          }
+        ]
+      }
+    };
+
+    apiMocks.fetchUpstreamBacklogPreview.mockResolvedValue(basePreview);
+    apiMocks.ignoreUpstreamHistoricalBacklog.mockResolvedValue({
+      affectedCreators: 1,
+      ignoredCount: 10,
+      preservedNewCount: 2
+    });
+    apiMocks.restoreUpstreamHistoricalBacklog.mockResolvedValue({
+      affectedCreators: 1,
+      restoredCount: 6
+    });
+    apiMocks.confirmLegacyLocalCoverage
+      .mockResolvedValueOnce({
+        source: 'ecytt',
+        creatorId: 11,
+        requestKey: 'k1',
+        confirmedCount: 2,
+        attachedPostCount: 1,
+        coMigratedSiblingCount: 1,
+        coMigratedSourceWorkIds: [901],
+        skippedAlreadyFulfilled: 0
+      })
+      .mockResolvedValueOnce({
+        source: 'ecytt',
+        creatorId: 12,
+        requestKey: 'k2',
+        confirmedCount: 1,
+        attachedPostCount: 0,
+        coMigratedSiblingCount: 0,
+        coMigratedSourceWorkIds: [],
+        skippedAlreadyFulfilled: 0
+      })
+      .mockResolvedValueOnce({
+        source: 'ecytt',
+        creatorId: 11,
+        requestKey: 'k3',
+        confirmedCount: 1,
+        attachedPostCount: 0,
+        coMigratedSiblingCount: 1,
+        coMigratedSourceWorkIds: [902],
+        skippedAlreadyFulfilled: 0
+      })
+      .mockResolvedValueOnce({
+        source: 'ecytt',
+        creatorId: 12,
+        requestKey: 'k4',
+        confirmedCount: 1,
+        attachedPostCount: 0,
+        coMigratedSiblingCount: 0,
+        coMigratedSourceWorkIds: [],
+        skippedAlreadyFulfilled: 0
+      });
+
+    const wrapper = mount(UpstreamRadarView);
+    await flushPromises();
+
+    // Open global backlog drawer -> Tab 1 HWM cleanup
+    await wrapper.get('[data-test="open-global-backlog-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.fetchUpstreamBacklogPreview).toHaveBeenCalledWith('ecytt');
+    expect(wrapper.find('[data-test="global-backlog-panel"]').exists()).toBe(true);
+
+    // Both creators with historicalCount > 0 are checked by default; uncheck creator 12
+    const chk11 = wrapper.get('[data-test="backlog-hwm-check-11"]').element as HTMLInputElement;
+    const chk12 = wrapper.get('[data-test="backlog-hwm-check-12"]').element as HTMLInputElement;
+    expect(chk11.checked).toBe(true);
+    expect(chk12.checked).toBe(true);
+    await wrapper.get('[data-test="backlog-hwm-check-12"]').setValue(false);
+
+    // Execute HWM cleanup -> only creator 11 sent with maxOrderByCreatorId clamp
+    await wrapper.get('[data-test="backlog-hwm-execute-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.ignoreUpstreamHistoricalBacklog).toHaveBeenCalledWith('ecytt', {
+      creatorIds: [11],
+      maxOrderByCreatorId: { '11': 80 }
+    });
+    expect(wrapper.get('[data-test="radar-notice"]').text()).toContain('已忽略 1 位博主的 10 条历史旧账');
+
+    // One-click restore button is visible (hwmAlreadyIgnoredCount > 0) and calls restore API
+    await wrapper.get('[data-test="backlog-hwm-restore-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.restoreUpstreamHistoricalBacklog).toHaveBeenCalledWith('ecytt', {});
+    expect(wrapper.get('[data-test="radar-notice"]').text()).toContain('已撤销 1 位博主的 6 条高水位线历史清噪记录');
+
+    // Tab 2: Global Tier 0 batch confirm with sequential per-creator progress
+    await wrapper.get('[data-test="backlog-tab-tier0"]').trigger('click');
+    expect((wrapper.get('[data-test="backlog-tier0-check-11"]').element as HTMLInputElement).checked).toBe(true);
+    expect((wrapper.get('[data-test="backlog-tier0-check-12"]').element as HTMLInputElement).checked).toBe(true);
+    await wrapper.get('[data-test="backlog-tier0-execute-btn"]').trigger('click');
+    await flushPromises();
+
+    expect(apiMocks.confirmLegacyLocalCoverage).toHaveBeenCalledTimes(2);
+    expect(apiMocks.confirmLegacyLocalCoverage.mock.calls[0]![0]).toBe(11);
+    expect(apiMocks.confirmLegacyLocalCoverage.mock.calls[0]![1].items).toEqual([
+      { entryId: 101, localWorkId: 501 },
+      { entryId: 102, localWorkId: 502 }
+    ]);
+    expect(apiMocks.confirmLegacyLocalCoverage.mock.calls[1]![0]).toBe(12);
+    expect(apiMocks.confirmLegacyLocalCoverage.mock.calls[1]![1].items).toEqual([{ entryId: 201, localWorkId: 601 }]);
+    expect(wrapper.get('[data-test="backlog-progress-banner"]').text()).toContain('已完成 2 / 2 位博主，累计签认 3 条');
+
+    // Tab 3: Double-corroborated manual review — STRICTLY unchecked by default!
+    await wrapper.get('[data-test="backlog-tab-manual"]').trigger('click');
+    expect((wrapper.get('[data-test="backlog-manual-check-301"]').element as HTMLInputElement).checked).toBe(false);
+    expect((wrapper.get('[data-test="backlog-manual-check-302"]').element as HTMLInputElement).checked).toBe(false);
+    expect((wrapper.get('[data-test="backlog-manual-execute-btn"]').element as HTMLButtonElement).disabled).toBe(true);
+
+    // Select filtered entries -> confirm sequentially per creator
+    await wrapper.get('[data-test="backlog-manual-select-filtered-btn"]').trigger('click');
+    expect((wrapper.get('[data-test="backlog-manual-check-301"]').element as HTMLInputElement).checked).toBe(true);
+    expect((wrapper.get('[data-test="backlog-manual-check-302"]').element as HTMLInputElement).checked).toBe(true);
+    await wrapper.get('[data-test="backlog-manual-execute-btn"]').trigger('click');
+    await flushPromises();
+
+    expect(apiMocks.confirmLegacyLocalCoverage).toHaveBeenCalledTimes(4);
+    expect(apiMocks.confirmLegacyLocalCoverage.mock.calls[2]![0]).toBe(11);
+    expect(apiMocks.confirmLegacyLocalCoverage.mock.calls[2]![1].items).toEqual([{ entryId: 301, localWorkId: 701 }]);
+    expect(apiMocks.confirmLegacyLocalCoverage.mock.calls[3]![0]).toBe(12);
+    expect(apiMocks.confirmLegacyLocalCoverage.mock.calls[3]![1].items).toEqual([{ entryId: 302, localWorkId: 702 }]);
+
+    // Partial failure test on Tab 2: creator 11 succeeds, creator 12 fails -> error preserved after refresh!
+    apiMocks.confirmLegacyLocalCoverage.mockReset();
+    apiMocks.confirmLegacyLocalCoverage
+      .mockResolvedValueOnce({
+        source: 'ecytt',
+        creatorId: 11,
+        requestKey: 'pf1',
+        confirmedCount: 2,
+        attachedPostCount: 0,
+        coMigratedSiblingCount: 0,
+        coMigratedSourceWorkIds: [],
+        skippedAlreadyFulfilled: 0
+      })
+      .mockRejectedValueOnce(new Error('目标存储卷暂时离线'));
+
+    await wrapper.get('[data-test="backlog-tab-tier0"]').trigger('click');
+    await wrapper.get('[data-test="backlog-tier0-execute-btn"]').trigger('click');
+    await flushPromises();
+    const errText = wrapper.get('[data-test="radar-error"]').text();
+    expect(errText).toContain('已完成 1 / 2 位博主');
+    expect(errText).toContain('SynthBeta');
+    expect(errText).toContain('目标存储卷暂时离线');
+
+    wrapper.unmount();
+  });
+
+  it('Single-creator net-missing HWM badges and ignoreBeforeOrder shortcut actions', async () => {
+    apiMocks.fetchCreatorReconciliation.mockResolvedValueOnce({
+      source: 'ecytt',
+      subscriptionId: 1,
+      creatorId: 11,
+      creatorName: 'SynthAlpha',
+      localWorkCount: 30,
+      trackingGroup: 'owned',
+      sourceCollectionId: 'post:7001',
+      wpPostId: 7001,
+      collectionTitle: 'SynthAlpha 合集',
+      declaredWorkCount: 60,
+      collectionUrl: 'https://upstream-wp.example/7001.html',
+      lastModifiedGmt: '2026-12-10T08:00:00',
+      lastUpdateNote: null,
+      lastSyncedAt: '2026-12-10T08:00:00.000Z',
+      circuitBreakerTripped: false,
+      circuitBreakerReason: null,
+      counts: {
+        totalActiveEntries: 2,
+        confirmedSatisfied: 0,
+        likelyOwnedUnaccepted: 0,
+        likelyOwnedConfirmable: 0,
+        likelyOwnedOtherSourceOnly: 0,
+        likelyOwnedAmbiguous: 0,
+        netMissing: 2,
+        ignored: 0,
+        totalLegacyCostuanCoMigrations: 0,
+        reliableHighWaterMark: 50,
+        netMissingHistoricalCount: 1,
+        netMissingNewCount: 1,
+        hwmIgnoredCount: 0
+      },
+      buckets: {
+        netMissing: [
+          {
+            entryId: 6001,
+            entryKey: 'ord:55',
+            sourceOrder: 55,
+            sourceOrderLabel: 'NO.055',
+            rawTitle: 'NO.055 最新套图',
+            cleanTitle: '最新套图',
+            mediaSummary: '40P',
+            declaredImages: 40,
+            declaredVideos: null,
+            declaredBytes: null,
+            orderCollision: false,
+            firstSeenAt: '2026-12-10T08:00:00.000Z',
+            lastSeenAt: '2026-12-10T08:00:00.000Z',
+            ignoredAt: null,
+            ignoredReason: null,
+            bucket: 'net_missing',
+            subKind: null,
+            canOneClickConfirm: false,
+            reason: '新增待补',
+            recommendedLocalWorkId: null,
+            legacyCostuanCoMigrationCount: 0,
+            candidates: [],
+            collectionUrl: 'https://upstream-wp.example/7001.html'
+          },
+          {
+            entryId: 6002,
+            entryKey: 'ord:20',
+            sourceOrder: 20,
+            sourceOrderLabel: 'NO.020',
+            rawTitle: 'NO.020 早期旧缺口',
+            cleanTitle: '早期旧缺口',
+            mediaSummary: '30P',
+            declaredImages: 30,
+            declaredVideos: null,
+            declaredBytes: null,
+            orderCollision: false,
+            firstSeenAt: '2026-12-10T08:00:00.000Z',
+            lastSeenAt: '2026-12-10T08:00:00.000Z',
+            ignoredAt: null,
+            ignoredReason: null,
+            bucket: 'net_missing',
+            subKind: null,
+            canOneClickConfirm: false,
+            reason: '新增待补',
+            recommendedLocalWorkId: null,
+            legacyCostuanCoMigrationCount: 0,
+            candidates: [],
+            collectionUrl: 'https://upstream-wp.example/7001.html'
+          }
+        ],
+        likelyOwnedUnaccepted: [],
+        confirmedSatisfied: [],
+        ignored: []
+      }
+    });
+    apiMocks.ignoreUpstreamEntries.mockResolvedValue({ ignoredCount: 1 });
+
+    const wrapper = mount(UpstreamRadarView);
+    await flushPromises();
+
+    // New vs Historical badges rendered accurately against HWM=50
+    expect(wrapper.get('[data-test="entry-hwm-badge-new-6001"]').text()).toContain('真新更');
+    expect(wrapper.get('[data-test="entry-hwm-badge-historical-6002"]').text()).toContain('历史旧账 (<= NO.50)');
+
+    // Baseline bar shortcut calls ignoreBeforeOrder=50
+    const hwmBtn = wrapper.get('[data-test="ignore-before-hwm-btn"]');
+    expect(hwmBtn.text()).toContain('仅忽略早于 NO.50 的历史旧账 (1 条)，保留 1 条真新更');
+    await hwmBtn.trigger('click');
+    await flushPromises();
+    expect(apiMocks.ignoreUpstreamEntries).toHaveBeenCalledWith(11, {
+      source: 'ecytt',
+      ignoreBeforeOrder: 50
+    });
+
+    // Re-mount cleanly to test row-level "忽略此条及更早" button
+    wrapper.unmount();
+    apiMocks.ignoreUpstreamEntries.mockClear();
+    apiMocks.fetchCreatorReconciliation.mockResolvedValueOnce({
+      source: 'ecytt',
+      subscriptionId: 1,
+      creatorId: 11,
+      creatorName: 'SynthAlpha',
+      localWorkCount: 30,
+      trackingGroup: 'owned',
+      sourceCollectionId: 'post:7001',
+      wpPostId: 7001,
+      collectionTitle: 'SynthAlpha 合集',
+      declaredWorkCount: 60,
+      collectionUrl: 'https://upstream-wp.example/7001.html',
+      lastModifiedGmt: '2026-12-10T08:00:00',
+      lastUpdateNote: null,
+      lastSyncedAt: '2026-12-10T08:00:00.000Z',
+      circuitBreakerTripped: false,
+      circuitBreakerReason: null,
+      counts: {
+        totalActiveEntries: 1,
+        confirmedSatisfied: 0,
+        likelyOwnedUnaccepted: 0,
+        likelyOwnedConfirmable: 0,
+        likelyOwnedOtherSourceOnly: 0,
+        likelyOwnedAmbiguous: 0,
+        netMissing: 1,
+        ignored: 0,
+        totalLegacyCostuanCoMigrations: 0,
+        reliableHighWaterMark: 50,
+        netMissingHistoricalCount: 1,
+        netMissingNewCount: 0,
+        hwmIgnoredCount: 0
+      },
+      buckets: {
+        netMissing: [
+          {
+            entryId: 6002,
+            entryKey: 'ord:20',
+            sourceOrder: 20,
+            sourceOrderLabel: 'NO.020',
+            rawTitle: 'NO.020 早期旧缺口',
+            cleanTitle: '早期旧缺口',
+            mediaSummary: '30P',
+            declaredImages: 30,
+            declaredVideos: null,
+            declaredBytes: null,
+            orderCollision: false,
+            firstSeenAt: '2026-12-10T08:00:00.000Z',
+            lastSeenAt: '2026-12-10T08:00:00.000Z',
+            ignoredAt: null,
+            ignoredReason: null,
+            bucket: 'net_missing',
+            subKind: null,
+            canOneClickConfirm: false,
+            reason: '新增待补',
+            recommendedLocalWorkId: null,
+            legacyCostuanCoMigrationCount: 0,
+            candidates: [],
+            collectionUrl: 'https://upstream-wp.example/7001.html'
+          }
+        ],
+        likelyOwnedUnaccepted: [],
+        confirmedSatisfied: [],
+        ignored: []
+      }
+    });
+
+    const wrapper2 = mount(UpstreamRadarView);
+    await flushPromises();
+    await wrapper2.get('[data-test="ignore-before-entry-6002"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.ignoreUpstreamEntries).toHaveBeenCalledWith(11, {
+      source: 'ecytt',
+      ignoreBeforeOrder: 20
+    });
+    wrapper2.unmount();
   });
 });

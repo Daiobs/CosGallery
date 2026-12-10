@@ -163,6 +163,87 @@ export interface CreatorReconciliationCounts {
   netMissing: number;
   ignored?: number;
   totalLegacyCostuanCoMigrations: number;
+  reliableHighWaterMark?: number | null;
+  netMissingNewCount?: number;
+  netMissingHistoricalCount?: number;
+  hwmIgnoredCount?: number;
+}
+
+export interface BacklogPreviewHwmCreator {
+  creatorId: number;
+  creatorName: string;
+  localWorkCount: number;
+  reliableHighWaterMark: number | null;
+  historicalCount: number;
+  preservedNewCount: number;
+  hwmAlreadyIgnoredCount?: number;
+  sampleHistoricalTitles: string[];
+}
+
+export interface BacklogPreviewTier0Creator {
+  creatorId: number;
+  creatorName: string;
+  confirmableCount: number;
+  coMigrationCount: number;
+  items: Array<{ entryId: number; localWorkId: number }>;
+}
+
+export interface BacklogPreviewHighConfidenceEntry {
+  entryId: number;
+  sourceOrderLabel: string | null;
+  cleanTitle: string;
+  mediaSummary: string | null;
+  declaredImages: number | null;
+  declaredVideos: number | null;
+  declaredBytes: number | null;
+  localWorkId: number;
+  workId: number;
+  workTitle: string;
+  localImageCount: number | null;
+  localVideoCount: number | null;
+  localTotalBytes: number | null;
+  legacyCostuanCoMigrationCount: number;
+  reason: string;
+}
+
+export interface BacklogPreviewHighConfidenceCreator {
+  creatorId: number;
+  creatorName: string;
+  entries: BacklogPreviewHighConfidenceEntry[];
+}
+
+export interface UpstreamBacklogPreviewResult {
+  source: string;
+  hwmCleanup: {
+    totalHistoricalEntries: number;
+    totalPreservedNewEntries: number;
+    creatorsCount: number;
+    hwmAlreadyIgnoredCount: number;
+    creators: BacklogPreviewHwmCreator[];
+  };
+  tier0Confirm: {
+    totalConfirmableEntries: number;
+    totalCoMigrationCount: number;
+    creatorsCount: number;
+    creators: BacklogPreviewTier0Creator[];
+  };
+  highConfidenceManual: {
+    totalEntries: number;
+    totalCoMigrationCount: number;
+    creatorsCount: number;
+    creators: BacklogPreviewHighConfidenceCreator[];
+  };
+}
+
+export interface IgnoreHistoricalBacklogResult {
+  affectedCreators: number;
+  ignoredCount: number;
+  preservedNewCount: number;
+}
+
+export interface RestoreHistoricalBacklogResult {
+  affectedCreators: number;
+  restoredCount: number;
 }
 
 export interface CreatorReconciliationResult {
@@ -325,11 +406,51 @@ export async function ignoreUpstreamEntries(
     source: string;
     entryIds?: number[];
     ignoreAllCurrentNetMissing?: boolean;
+    ignoreBeforeOrder?: number;
     reason?: string;
   }
 ): Promise<{ ignoredCount: number }> {
   return requestJson<{ ignoredCount: number }>(
     `/api/admin/upstream-radar/creators/${creatorId}/ignore-entries`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }
+  );
+}
+
+export async function fetchUpstreamBacklogPreview(source: string): Promise<UpstreamBacklogPreviewResult> {
+  return requestJson<UpstreamBacklogPreviewResult>(
+    `/api/admin/upstream-radar/sources/${encodeURIComponent(source)}/backlog-preview`
+  );
+}
+
+export async function ignoreUpstreamHistoricalBacklog(
+  source: string,
+  payload: {
+    creatorIds?: number[];
+    maxOrderByCreatorId?: Record<string, number>;
+  } = {}
+): Promise<IgnoreHistoricalBacklogResult> {
+  return requestJson<IgnoreHistoricalBacklogResult>(
+    `/api/admin/upstream-radar/sources/${encodeURIComponent(source)}/ignore-historical-backlog`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }
+  );
+}
+
+export async function restoreUpstreamHistoricalBacklog(
+  source: string,
+  payload: {
+    creatorIds?: number[];
+  } = {}
+): Promise<RestoreHistoricalBacklogResult> {
+  return requestJson<RestoreHistoricalBacklogResult>(
+    `/api/admin/upstream-radar/sources/${encodeURIComponent(source)}/restore-historical-backlog`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

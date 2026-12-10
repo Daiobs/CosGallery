@@ -88,6 +88,22 @@ describe('upstream-radar HTTP routes: validation, error mapping & summary/config
           body: JSON.stringify({ source: 'ecytt', requestKey: 'k', items: [], extra: true })
         });
         expect(badConfirm.status).toBe(400);
+
+        // Backlog preview read succeeds on empty DB; strict extra keys on backlog write endpoints rejected with 400
+        const previewRes = await fetch(`${baseUrl}/api/admin/upstream-radar/sources/ecytt/backlog-preview`);
+        expect(previewRes.status).toBe(200);
+        const badIgnoreBacklog = await fetch(`${baseUrl}/api/admin/upstream-radar/sources/ecytt/ignore-historical-backlog`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ extraField: true })
+        });
+        expect(badIgnoreBacklog.status).toBe(400);
+        const badRestoreBacklog = await fetch(`${baseUrl}/api/admin/upstream-radar/sources/ecytt/restore-historical-backlog`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ extraField: true })
+        });
+        expect(badRestoreBacklog.status).toBe(400);
       }
     } finally {
       db.close();
@@ -126,6 +142,16 @@ describe('upstream-radar HTTP routes: validation, error mapping & summary/config
         method: 'POST',
         path: '/api/admin/upstream-radar/creators/1/unignore-entries',
         body: { source: 'ecytt', unignoreAll: true }
+      },
+      {
+        method: 'POST',
+        path: '/api/admin/upstream-radar/sources/ecytt/ignore-historical-backlog',
+        body: {}
+      },
+      {
+        method: 'POST',
+        path: '/api/admin/upstream-radar/sources/ecytt/restore-historical-backlog',
+        body: {}
       }
     ];
 
@@ -149,6 +175,7 @@ describe('upstream-radar HTTP routes: validation, error mapping & summary/config
 
       expect((await fetch(`${drainSrv.baseUrl}/api/admin/upstream-radar/summary`)).status).toBe(200);
       expect((await fetch(`${drainSrv.baseUrl}/api/admin/upstream-radar/overview`)).status).toBe(200);
+      expect((await fetch(`${drainSrv.baseUrl}/api/admin/upstream-radar/sources/ecytt/backlog-preview`)).status).toBe(200);
       for (const ep of writeEndpoints) {
         const res = await fetch(`${drainSrv.baseUrl}${ep.path}`, {
           method: ep.method,
@@ -175,6 +202,7 @@ describe('upstream-radar HTTP routes: validation, error mapping & summary/config
 
       expect((await fetch(`${roSrv.baseUrl}/api/admin/upstream-radar/summary`)).status).toBe(200);
       expect((await fetch(`${roSrv.baseUrl}/api/admin/upstream-radar/sources`)).status).toBe(200);
+      expect((await fetch(`${roSrv.baseUrl}/api/admin/upstream-radar/sources/ecytt/backlog-preview`)).status).toBe(200);
       for (const ep of writeEndpoints) {
         const res = await fetch(`${roSrv.baseUrl}${ep.path}`, {
           method: ep.method,
