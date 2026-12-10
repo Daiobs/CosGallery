@@ -851,6 +851,10 @@
                 <input v-model="entryOnlyWithVideo" type="checkbox" />
                 含视频
               </label>
+              <label v-if="activeBucketTab === 'likelyOwned'" class="inline-flex items-center gap-1 text-muted">
+                <input v-model="entryOnlyMediaCorroborated" type="checkbox" data-test="entry-filter-media-corroborated" />
+                媒体数吻合
+              </label>
             </div>
             <div class="flex items-center gap-2 text-muted">
               <span>显示 {{ pagedBucketEntries.length }} / {{ filteredBucketEntries.length }} 条</span>
@@ -920,7 +924,7 @@
                     {{ entry.sourceOrderLabel }}
                   </span>
                   <span class="font-medium">{{ entry.cleanTitle }}</span>
-                  <span v-if="entry.mediaSummary" class="text-muted">[{{ entry.mediaSummary }}]</span>
+                  <span v-if="formatUpstreamMediaBadge(entry)" class="text-muted">[{{ formatUpstreamMediaBadge(entry) }}]</span>
                   <span v-if="entry.orderCollision" class="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">
                     同号双作碰撞
                   </span>
@@ -971,6 +975,58 @@
               </div>
             </div>
 
+            <div
+              v-if="allUniqueManualEntries.length > 0"
+              class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-bg/60 px-3 py-2.5 text-xs"
+              data-test="manual-batch-bar"
+            >
+              <div class="space-y-1">
+                <div class="font-semibold">
+                  人工核对批量归属：当前共 {{ allUniqueManualEntries.length }} 条仅命中 1 个可直接归属本地作品（默认全不勾选，已手动勾选 {{ selectedManualItems.length }} 条）
+                </div>
+                <div v-if="selectedManualCoMigrationCount > 0" class="text-amber-700 dark:text-amber-300" data-test="manual-co-migration-disclosure">
+                  透明保护：已选人工核对归属将在同一原子事务中同步协同迁移 {{ selectedManualCoMigrationCount }} 条既有来源旧覆盖（零回退）。
+                </div>
+                <div
+                  v-if="manualDuplicateLocalWorkConflicts.length > 0"
+                  class="font-medium text-red-600 dark:text-red-400"
+                  role="alert"
+                  data-test="manual-duplicate-conflict-warning"
+                >
+                  冲突提示：{{ manualDuplicateLocalWorkConflicts.length }} 个本地副本被多条上游条目重复勾选（{{ manualDuplicateLocalWorkConflicts.map((c) => `#${c.localWorkId}`).join('、') }}），请取消重复勾选后再提交。
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  class="btn-ghost px-2 py-1 text-xs"
+                  :disabled="busy || filteredUniqueManualEntries.length === 0"
+                  data-test="select-filtered-manual-btn"
+                  @click="selectFilteredUniqueManualEntries"
+                >
+                  勾选当前筛选中的唯一候选 ({{ filteredUniqueManualEntries.length }})
+                </button>
+                <button
+                  type="button"
+                  class="btn-ghost px-2 py-1 text-xs"
+                  :disabled="busy || selectedManualItems.length === 0"
+                  data-test="clear-manual-selection-btn"
+                  @click="clearManualSelection"
+                >
+                  取消勾选
+                </button>
+                <button
+                  type="button"
+                  class="btn-primary shrink-0 text-xs"
+                  :disabled="busy || selectedManualItems.length === 0"
+                  data-test="confirm-manual-batch-btn"
+                  @click="confirmManualSelectedBatch"
+                >
+                  批量确认已选人工核对归属 ({{ selectedManualItems.length }})
+                </button>
+              </div>
+            </div>
+
             <p v-if="filteredBucketEntries.length === 0" class="py-6 text-center text-xs text-muted">
               {{ reconciliation.buckets.likelyOwnedUnaccepted.length === 0 ? '当前没有待签认的疑似已有条目。' : '当前筛选条件下没有匹配的疑似已有条目。' }}
             </p>
@@ -990,11 +1046,20 @@
                     :data-test="`confirm-select-${entry.entryId}`"
                     @change="confirmSelectedIds[entry.entryId] = ($event.target as HTMLInputElement).checked"
                   />
+                  <input
+                    v-else-if="getUniqueManualLocalWorkId(entry) !== null"
+                    type="checkbox"
+                    :checked="Boolean(manualSelectedIds[entry.entryId])"
+                    :data-test="`manual-select-${entry.entryId}`"
+                    @change="manualSelectedIds[entry.entryId] = ($event.target as HTMLInputElement).checked"
+                  />
                   <span v-if="entry.sourceOrderLabel" class="rounded bg-surface-hover px-1.5 py-0.5 font-mono font-semibold">
                     {{ entry.sourceOrderLabel }}
                   </span>
                   <span class="font-medium">{{ entry.cleanTitle }}</span>
-                  <span v-if="entry.mediaSummary" class="text-muted">[{{ entry.mediaSummary }}]</span>
+                  <span v-if="formatUpstreamMediaBadge(entry)" class="text-muted" :data-test="`entry-media-${entry.entryId}`">
+                    [{{ formatUpstreamMediaBadge(entry) }}]
+                  </span>
                 </div>
                 <div class="flex items-center gap-2">
                   <span
@@ -1023,6 +1088,20 @@
                     Work #{{ cand.workId }}：{{ cand.workTitle }}
                     <template v-if="cand.folderName && cand.folderName !== cand.workTitle">（目录：{{ cand.folderName }}）</template>
                     <template v-if="cand.legacyCostuanCoMigrationCount > 0"> · 协同迁移 {{ cand.legacyCostuanCoMigrationCount }} 条旧覆盖</template>
+                  </span>
+                  <span
+                    v-if="cand.localImageCount != null || cand.localVideoCount != null"
+                    class="rounded bg-surface-hover px-1.5 py-0.5 font-mono text-[0.68rem] text-foreground/80"
+                    :data-test="`candidate-local-media-${entry.entryId}-${cand.workId}`"
+                  >
+                    本地 {{ formatMediaCounts(cand.localImageCount, cand.localVideoCount) }}
+                  </span>
+                  <span
+                    v-if="cand.mediaCountCorroborated"
+                    class="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[0.68rem] font-semibold text-emerald-700 dark:text-emerald-300"
+                    :data-test="`candidate-media-corroborated-${entry.entryId}-${cand.workId}`"
+                  >
+                    媒体数吻合
                   </span>
                   <button
                     v-if="!entry.canOneClickConfirm && cand.canAssignDirectly && cand.localWorkId !== null"
@@ -1185,12 +1264,40 @@ const creatorOnlyConfirmable = ref(false);
 const entrySearch = ref('');
 const entrySort = ref<'order_desc' | 'order_asc' | 'first_seen_desc'>('order_desc');
 const entryOnlyWithVideo = ref(false);
+const entryOnlyMediaCorroborated = ref(false);
 const likelyOwnedSubFilter = ref<'all' | 'confirmable' | 'ambiguous' | 'other_source'>('all');
 const entryPageSize = ref(30);
 const entryPage = ref(1);
 
 // Subset selection for 1-click legacy confirm
 const confirmSelectedIds = reactive<Record<number, boolean>>({});
+// Manual review batch selection (ALWAYS empty / unchecked by default!)
+const manualSelectedIds = reactive<Record<number, boolean>>({});
+
+const MAX_CONFIRM_BATCH_SIZE = 500;
+
+function formatMediaCounts(images: number | null | undefined, videos: number | null | undefined): string {
+  const parts: string[] = [];
+  if (typeof images === 'number' && images > 0) parts.push(`${images}P`);
+  if (typeof videos === 'number' && videos > 0) parts.push(`${videos}V`);
+  if (parts.length === 0 && (images === 0 || videos === 0)) return '0P';
+  return parts.join(' ');
+}
+
+function formatUpstreamMediaBadge(entry: Pick<ReconciledUpstreamEntry, 'mediaSummary' | 'declaredImages' | 'declaredVideos'>): string {
+  if (entry.mediaSummary && entry.mediaSummary.trim().length > 0) {
+    return entry.mediaSummary.trim();
+  }
+  return formatMediaCounts(entry.declaredImages, entry.declaredVideos);
+}
+
+function getUniqueManualLocalWorkId(entry: ReconciledUpstreamEntry): number | null {
+  if (entry.canOneClickConfirm || entry.subKind === 'other_source_only_match') return null;
+  if (entry.candidates.length !== 1) return null;
+  const sole = entry.candidates[0]!;
+  if (!sole.canAssignDirectly || sole.localWorkId === null) return null;
+  return sole.localWorkId;
+}
 
 // Cold-start wizard state (2 tabs: upstream & local reverse-lookup)
 const showConfig = ref(false);
@@ -1368,6 +1475,7 @@ const filteredBucketEntries = computed<ReconciledUpstreamEntry[]>(() => {
       if (likelyOwnedSubFilter.value === 'confirmable' && !entry.canOneClickConfirm) return false;
       if (likelyOwnedSubFilter.value === 'ambiguous' && (entry.canOneClickConfirm || entry.subKind === 'other_source_only_match')) return false;
       if (likelyOwnedSubFilter.value === 'other_source' && entry.subKind !== 'other_source_only_match') return false;
+      if (entryOnlyMediaCorroborated.value && !entry.candidates.some((c) => Boolean(c.mediaCountCorroborated))) return false;
     }
     return true;
   });
@@ -1409,6 +1517,51 @@ const selectedConfirmableItems = computed(() => {
   return reconciliation.value.buckets.likelyOwnedUnaccepted
     .filter((item) => item.canOneClickConfirm && item.recommendedLocalWorkId !== null && confirmSelectedIds[item.entryId])
     .map((item) => ({ entryId: item.entryId, localWorkId: item.recommendedLocalWorkId! }));
+});
+
+const allUniqueManualEntries = computed(() => {
+  if (!reconciliation.value) return [];
+  return reconciliation.value.buckets.likelyOwnedUnaccepted.filter((item) => getUniqueManualLocalWorkId(item) !== null);
+});
+
+const filteredUniqueManualEntries = computed(() =>
+  filteredBucketEntries.value.filter((item) => getUniqueManualLocalWorkId(item) !== null)
+);
+
+const selectedManualEntries = computed(() =>
+  allUniqueManualEntries.value.filter((item) => Boolean(manualSelectedIds[item.entryId]))
+);
+
+const selectedManualItems = computed(() =>
+  selectedManualEntries.value.map((item) => ({
+    entryId: item.entryId,
+    localWorkId: getUniqueManualLocalWorkId(item)!
+  }))
+);
+
+const selectedManualCoMigrationCount = computed(() =>
+  selectedManualEntries.value.reduce((acc, item) => acc + (item.candidates[0]?.legacyCostuanCoMigrationCount ?? 0), 0)
+);
+
+const manualDuplicateLocalWorkConflicts = computed(() => {
+  const byLocalId = new Map<number, ReconciledUpstreamEntry[]>();
+  for (const item of selectedManualEntries.value) {
+    const localId = getUniqueManualLocalWorkId(item);
+    if (localId === null) continue;
+    let list = byLocalId.get(localId);
+    if (!list) {
+      list = [];
+      byLocalId.set(localId, list);
+    }
+    list.push(item);
+  }
+  const conflicts: Array<{ localWorkId: number; entries: ReconciledUpstreamEntry[] }> = [];
+  for (const [localWorkId, entries] of byLocalId.entries()) {
+    if (entries.length >= 2) {
+      conflicts.push({ localWorkId, entries });
+    }
+  }
+  return conflicts;
 });
 
 // Cold-start wizard computed helpers
@@ -1519,9 +1672,12 @@ const mergedColdStartBindings = computed(() => {
 
 const selectedColdStartCount = computed(() => mergedColdStartBindings.value.length);
 
-watch([selectedCreatorId, activeBucketTab, entrySearch, entrySort, entryOnlyWithVideo, likelyOwnedSubFilter, entryPageSize], () => {
-  entryPage.value = 1;
-});
+watch(
+  [selectedCreatorId, activeBucketTab, entrySearch, entrySort, entryOnlyWithVideo, entryOnlyMediaCorroborated, likelyOwnedSubFilter, entryPageSize],
+  () => {
+    entryPage.value = 1;
+  }
+);
 
 watch(entryTotalPages, (total) => {
   if (entryPage.value > total) {
@@ -1567,12 +1723,23 @@ function hydrateConfigForm() {
 
 function hydrateConfirmSelection(rec: CreatorReconciliationResult | null) {
   for (const k of Object.keys(confirmSelectedIds)) delete confirmSelectedIds[Number(k)];
+  for (const k of Object.keys(manualSelectedIds)) delete manualSelectedIds[Number(k)];
   if (!rec) return;
   for (const item of rec.buckets.likelyOwnedUnaccepted) {
     if (item.canOneClickConfirm && item.recommendedLocalWorkId !== null) {
       confirmSelectedIds[item.entryId] = true;
     }
   }
+}
+
+function selectFilteredUniqueManualEntries() {
+  for (const item of filteredUniqueManualEntries.value) {
+    manualSelectedIds[item.entryId] = true;
+  }
+}
+
+function clearManualSelection() {
+  for (const k of Object.keys(manualSelectedIds)) delete manualSelectedIds[Number(k)];
 }
 
 function toggleAllConfirmableSelection() {
@@ -1763,6 +1930,75 @@ async function runSync(options: { creatorId?: number; force?: boolean } = {}) {
   }
 }
 
+function findDuplicateLocalWorkIds(items: ReadonlyArray<{ entryId: number; localWorkId: number }>): number[] {
+  const counts = new Map<number, number>();
+  for (const item of items) {
+    counts.set(item.localWorkId, (counts.get(item.localWorkId) ?? 0) + 1);
+  }
+  return [...counts.entries()].filter(([, c]) => c >= 2).map(([id]) => id);
+}
+
+async function submitCoverageInChunks(
+  creatorId: number,
+  items: Array<{ entryId: number; localWorkId: number }>,
+  options: { prefix: string; reason?: string }
+): Promise<{
+  confirmedCount: number;
+  attachedPostCount: number;
+  coMigratedSiblingCount: number;
+  skippedAlreadyFulfilled: number;
+  batchCount: number;
+} | null> {
+  const duplicateLocalIds = findDuplicateLocalWorkIds(items);
+  if (duplicateLocalIds.length > 0) {
+    error.value = `提交已取消：存在 ${duplicateLocalIds.length} 个重复映射的本地副本（localWorkId: ${duplicateLocalIds.map((id) => `#${id}`).join('、')}），请取消重复勾选后再试。`;
+    return null;
+  }
+
+  let confirmedCount = 0;
+  let attachedPostCount = 0;
+  let coMigratedSiblingCount = 0;
+  let skippedAlreadyFulfilled = 0;
+  let completedBatches = 0;
+
+  try {
+    for (let offset = 0; offset < items.length; offset += MAX_CONFIRM_BATCH_SIZE) {
+      const chunk = items.slice(offset, offset + MAX_CONFIRM_BATCH_SIZE);
+      const batchIndex = Math.floor(offset / MAX_CONFIRM_BATCH_SIZE) + 1;
+      const requestKey =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `${options.prefix}-${Date.now()}-${batchIndex}`;
+      const receipt = await confirmLegacyLocalCoverage(creatorId, {
+        source: selectedSource.value,
+        requestKey,
+        ...(options.reason ? { reason: options.reason } : {}),
+        items: chunk
+      });
+      confirmedCount += receipt.confirmedCount;
+      attachedPostCount += receipt.attachedPostCount;
+      coMigratedSiblingCount += receipt.coMigratedSiblingCount;
+      skippedAlreadyFulfilled += receipt.skippedAlreadyFulfilled;
+      completedBatches += 1;
+    }
+    return {
+      confirmedCount,
+      attachedPostCount,
+      coMigratedSiblingCount,
+      skippedAlreadyFulfilled,
+      batchCount: completedBatches
+    };
+  } catch (cause) {
+    if (completedBatches > 0) {
+      await loadAll();
+      emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
+      const detail = cause instanceof Error ? cause.message : '未知错误';
+      throw new Error(`已完成前 ${completedBatches} 批（共签认 ${confirmedCount} 条），后续批次失败：${detail}`);
+    }
+    throw cause;
+  }
+}
+
 async function confirmAllLegacyOwned() {
   if (!reconciliation.value) return;
   const confirmableItems = selectedConfirmableItems.value;
@@ -1772,15 +2008,13 @@ async function confirmAllLegacyOwned() {
   error.value = '';
   notice.value = '';
   try {
-    const receipt = await confirmLegacyLocalCoverage(reconciliation.value.creatorId, {
-      source: selectedSource.value,
-      requestKey: typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-        ? crypto.randomUUID()
-        : `legacy-${Date.now()}`,
-      items: confirmableItems
+    const receipt = await submitCoverageInChunks(reconciliation.value.creatorId, confirmableItems, {
+      prefix: 'legacy'
     });
+    if (!receipt) return;
     notice.value =
       `已签认 ${receipt.confirmedCount} 条本地已有作品` +
+      (receipt.batchCount > 1 ? `（自动分 ${receipt.batchCount} 批提交）` : '') +
       (receipt.attachedPostCount > 0 ? `（补挂 ${receipt.attachedPostCount} 条在线 Post 索引）` : '') +
       (receipt.coMigratedSiblingCount > 0
         ? `，并同步协同迁移 ${receipt.coMigratedSiblingCount} 条既有来源旧覆盖（零回退）`
@@ -1789,6 +2023,36 @@ async function confirmAllLegacyOwned() {
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '批量签认失败';
+  } finally {
+    confirming.value = false;
+  }
+}
+
+async function confirmManualSelectedBatch() {
+  if (!reconciliation.value) return;
+  const manualItems = selectedManualItems.value;
+  if (!manualItems.length) return;
+
+  confirming.value = true;
+  error.value = '';
+  notice.value = '';
+  try {
+    const receipt = await submitCoverageInChunks(reconciliation.value.creatorId, manualItems, {
+      prefix: 'manual-batch',
+      reason: '用户在更新雷达人工核对后批量确认唯一候选本地作品归属'
+    });
+    if (!receipt) return;
+    notice.value =
+      `已批量确认 ${receipt.confirmedCount} 条人工核对归属` +
+      (receipt.batchCount > 1 ? `（自动分 ${receipt.batchCount} 批提交）` : '') +
+      (receipt.attachedPostCount > 0 ? `（补挂 ${receipt.attachedPostCount} 条在线 Post 索引）` : '') +
+      (receipt.coMigratedSiblingCount > 0
+        ? `，并同步协同迁移 ${receipt.coMigratedSiblingCount} 条既有来源旧覆盖（零回退）`
+        : '') + '。';
+    await loadAll();
+    emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : '人工核对批量确认失败';
   } finally {
     confirming.value = false;
   }

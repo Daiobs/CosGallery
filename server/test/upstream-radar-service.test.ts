@@ -1113,4 +1113,224 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
       db.close();
     }
   });
+
+  it('Matching Precision v2: 4-tier loose recall, 3 hard veto guards, legacy media backfill, zero auto-confirm weakening & O(1) SQL invariance', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-matching-v2-'));
+    tempRoots.push(tempDir);
+    const galleryRoot = path.join(tempDir, 'gallery');
+    const db = new DatabaseSync(':memory:');
+    db.exec(schemaSql);
+    const now = '2026-12-10T00:00:00.000Z';
+
+    try {
+      db.prepare(
+        `INSERT INTO archive_catalog_creators(id, canonical_name, normalized_name, seed_source, seed_source_creator_id, preference, is_active)
+         VALUES(1, 'SynthV2', 'synthv2', 'local', 'v2-1', 'liked', 1)`
+      ).run();
+      db.prepare(
+        `INSERT INTO archive_catalog_creator_aliases(creator_id, alias, normalized_alias, source)
+         VALUES(1, 'AliasOne', 'aliasone', 'manual'),
+               (1, '楽園Alias', '楽園alias', 'manual')`
+      ).run();
+      db.prepare(`INSERT INTO folders(id, slug, name, folder_path, role) VALUES(1, 'synthv2', 'SynthV2', 'SynthV2', 'normal')`).run();
+      db.prepare(
+        `INSERT INTO archive_catalog_local_creator_folders(id, volume_id, creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, scanned_at, is_active)
+         VALUES(1, 1, 1, 1, ?, 'SynthV2', ?, 'SynthV2', 'matched', ?, 1)`
+      ).run(galleryRoot, path.join(galleryRoot, 'SynthV2'), now);
+
+      const localSpecs: Array<{ id: number; title: string; img: number; vid: number }> = [
+        { id: 101, title: 'NO.001 严格精确作品', img: 40, vid: 0 },
+        { id: 102, title: '2026年8月作品 主题甲', img: 50, vid: 1 },
+        { id: 103, title: '24.4月作品 主题乙', img: 55, vid: 0 },
+        { id: 104, title: '2023年12月 主题丙', img: 48, vid: 0 },
+        { id: 105, title: '花绽精灵', img: 60, vid: 0 },
+        { id: 106, title: '乐园 绝景', img: 35, vid: 0 },
+        { id: 107, title: '私房小僵尸', img: 44, vid: 0 },
+        { id: 108, title: '黑丝胡桃', img: 52, vid: 0 },
+        { id: 109, title: '粉色诱惑', img: 38, vid: 0 },
+        { id: 110, title: '主题 in secret', img: 42, vid: 0 },
+        { id: 111, title: '日奈原皮猫猫耳', img: 64, vid: 1 },
+        { id: 112, title: 'Maid Marin', img: 62, vid: 0 },
+        { id: 113, title: '尾标短横主题', img: 142, vid: 0 },
+        { id: 114, title: '无括号媒体主题', img: 57, vid: 1 },
+        { id: 115, title: '副本后缀主题', img: 33, vid: 0 },
+        { id: 116, title: '2024年3月 主题丁', img: 45, vid: 0 },
+        { id: 117, title: '主题戊', img: 46, vid: 0 },
+        { id: 118, title: 'SERIES_VOL559', img: 70, vid: 0 },
+        { id: 119, title: '系列 VOL.412 特别版', img: 60, vid: 0 },
+        { id: 120, title: '8月作品 星河幻梦', img: 80, vid: 1 },
+        { id: 121, title: '月下独舞', img: 61, vid: 0 },
+        { id: 122, title: '苍蓝魔女套装', img: 92, vid: 1 },
+        { id: 123, title: '暗夜舞曲纯视频', img: 0, vid: 3 },
+        // Veto guard targets (must NOT be falsely matched!)
+        { id: 201, title: '2026-02 跨月角色甲', img: 60, vid: 0 },
+        { id: 202, title: '2025年11月 跨年角色乙', img: 60, vid: 0 },
+        { id: 203, title: '学院物语 下篇', img: 50, vid: 0 },
+        { id: 204, title: '深海幻想 Part 2', img: 50, vid: 0 },
+        { id: 205, title: '星空主题 V2', img: 50, vid: 0 },
+        { id: 206, title: '圣诞特典 Ver.2', img: 50, vid: 0 },
+        { id: 207, title: '花嫁系列 第二弹', img: 50, vid: 0 },
+        { id: 208, title: '双版本系列 B', img: 50, vid: 0 },
+        { id: 209, title: '老作品角色丙', img: 74, vid: 1 },
+        { id: 210, title: '女仆', img: 50, vid: 0 },
+        { id: 211, title: '苍蓝', img: 50, vid: 0 },
+        { id: 212, title: '苍蓝星辰', img: 90, vid: 0 }
+      ];
+
+      for (const spec of localSpecs) {
+        const dir = path.join(galleryRoot, 'SynthV2', spec.title);
+        await fs.mkdir(dir, { recursive: true });
+        const imgPath = path.join(dir, '1.jpg');
+        await fs.writeFile(imgPath, 'img');
+        db.prepare(`INSERT INTO posts(id, folder_id, source_path, sort_timestamp) VALUES(?, 1, ?, ?)`).run(
+          spec.id,
+          `SynthV2/${spec.title}`,
+          spec.id
+        );
+        db.prepare(
+          `INSERT INTO images(id, folder_id, filename, extension, relative_path, absolute_path, file_size, width, height, mime_type, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp, thumbnail_path, preview_path)
+           VALUES(?, 1, '1.jpg', '.jpg', ?, ?, 3, 10, 10, 'image/jpeg', ?, 1, ?, 1, 't', 'p')`
+        ).run(spec.id * 10, `SynthV2/${spec.title}/1.jpg`, imgPath, `fp-${spec.id}`, now);
+        db.prepare(`INSERT INTO post_items(post_id, image_id, position) VALUES(?, ?, 1)`).run(spec.id, spec.id * 10);
+        db.prepare(`INSERT INTO archive_catalog_works(id, creator_id, display_title) VALUES(?, 1, ?)`).run(spec.id, spec.title);
+        db.prepare(
+          `INSERT INTO archive_catalog_local_works(id, local_creator_folder_id, work_id, post_id, relative_path, absolute_path, folder_name, image_count, video_count, match_status, scanned_at, is_active)
+           VALUES(?, 1, ?, ?, ?, ?, ?, ?, ?, 'matched', ?, 1)`
+        ).run(spec.id + 1000, spec.id, spec.id, spec.title, dir, spec.title, spec.img, spec.vid, now);
+      }
+
+      const service = new UpstreamRadarService(db, { dnsLookupImpl: publicDns });
+      service.updateSourceConfig('ecytt', { mirrorDomains: ['upstream-wp.example'], enabled: false });
+      const bound = service.commitBatchBindings('ecytt', {
+        bindings: [{ wpPostId: 9600, creatorId: 1, collectionTitle: 'SynthV2 Cosplay写真合集 35套' }]
+      });
+      const subId = bound.subscriptionIds[0]!;
+
+      const insertEntry = db.prepare(
+        `INSERT INTO upstream_catalog_entries(
+           subscription_id, source, entry_key, source_order, source_order_label,
+           raw_title, clean_title, media_summary, declared_images, declared_videos, content_hash
+         ) VALUES (?, 'ecytt', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+
+      const entryRows: Array<{
+        ord: number;
+        clean: string;
+        img: number | null;
+        vid: number | null;
+        expectBucket: 'exact' | 'manual' | 'missing';
+        expectWorkId?: number;
+        expectCorroborated?: boolean;
+      }> = [
+        // Tier 0: sole 1-click confirmable entry
+        { ord: 1, clean: '严格精确作品', img: 40, vid: null, expectBucket: 'exact', expectWorkId: 101, expectCorroborated: true },
+        // Tier 1: normalized_exact (dates, CJK/homophones, symbols, legacy residual media tails, dual aliases)
+        { ord: 2, clean: '2026年08月作品 主题甲', img: 50, vid: 1, expectBucket: 'manual', expectWorkId: 102, expectCorroborated: true },
+        { ord: 3, clean: '2404月作品 主题乙', img: 55, vid: null, expectBucket: 'manual', expectWorkId: 103, expectCorroborated: true },
+        { ord: 4, clean: '23十二月作品 主题丙', img: 48, vid: null, expectBucket: 'manual', expectWorkId: 104, expectCorroborated: true },
+        { ord: 5, clean: '花綻精靈', img: 60, vid: null, expectBucket: 'manual', expectWorkId: 105, expectCorroborated: true },
+        { ord: 6, clean: '楽園 絶景', img: 35, vid: null, expectBucket: 'manual', expectWorkId: 106, expectCorroborated: true },
+        { ord: 7, clean: '私訪小僵尸', img: 44, vid: null, expectBucket: 'manual', expectWorkId: 107, expectCorroborated: true },
+        { ord: 8, clean: '黑咝胡桃', img: 52, vid: null, expectBucket: 'manual', expectWorkId: 108, expectCorroborated: true },
+        { ord: 9, clean: '粉色诱或', img: 38, vid: null, expectBucket: 'manual', expectWorkId: 109, expectCorroborated: true },
+        { ord: 10, clean: '主题🧪 in secret', img: 42, vid: null, expectBucket: 'manual', expectWorkId: 110, expectCorroborated: true },
+        { ord: 11, clean: '日奈原皮+猫猫耳', img: 64, vid: 1, expectBucket: 'manual', expectWorkId: 111, expectCorroborated: true },
+        // Legacy snapshot rows with NULL DB declared_images/videos -> runtime backfill + noise strip!
+        { ord: 12, clean: 'Maid Marin [62P 171MB', img: null, vid: null, expectBucket: 'manual', expectWorkId: 112, expectCorroborated: true },
+        { ord: 13, clean: '尾标短横主题 [142P–1.94GB]', img: null, vid: null, expectBucket: 'manual', expectWorkId: 113, expectCorroborated: true },
+        { ord: 14, clean: '无括号媒体主题 57P 1V 2.34GB', img: null, vid: null, expectBucket: 'manual', expectWorkId: 114, expectCorroborated: true },
+        { ord: 15, clean: '副本后缀主题~1', img: 33, vid: null, expectBucket: 'manual', expectWorkId: 115, expectCorroborated: true },
+        { ord: 16, clean: 'AliasOne(SynthV2) 2403月作品 主题丁', img: 45, vid: null, expectBucket: 'manual', expectWorkId: 116, expectCorroborated: true },
+        { ord: 17, clean: '(AliasOne) 主题戊', img: 46, vid: null, expectBucket: 'manual', expectWorkId: 117, expectCorroborated: true },
+        // Tier 2: same VOL.<n> anchor
+        { ord: 18, clean: 'Series Vol.559 SynthV2', img: 70, vid: null, expectBucket: 'manual', expectWorkId: 118, expectCorroborated: true },
+        { ord: 19, clean: 'VOL.412 夏日海滩', img: 60, vid: null, expectBucket: 'manual', expectWorkId: 119, expectCorroborated: true },
+        // Tier 3: quoted core / unlisted paren core + same-month or standard media corroboration
+        { ord: 20, clean: '25年08月作品『星河幻梦』附赠舞曲', img: 80, vid: 1, expectBucket: 'manual', expectWorkId: 120, expectCorroborated: true },
+        { ord: 21, clean: '(外文未登记别名) 月下独舞', img: 60, vid: null, expectBucket: 'manual', expectWorkId: 121, expectCorroborated: true },
+        // Tier 4: corroborated containment (image set + pure video set)
+        { ord: 22, clean: '某热门作品 苍蓝魔女套装', img: 90, vid: 1, expectBucket: 'manual', expectWorkId: 122, expectCorroborated: true },
+        { ord: 23, clean: '某热门作品 暗夜舞曲纯视频', img: null, vid: 3, expectBucket: 'manual', expectWorkId: 123, expectCorroborated: true },
+        // Hard Veto Guards: ALL MUST STAY IN netMissing!
+        { ord: 31, clean: '2026-10 跨月角色甲', img: 60, vid: null, expectBucket: 'missing' },
+        { ord: 32, clean: '2026年11月 跨年角色乙', img: 60, vid: null, expectBucket: 'missing' },
+        { ord: 33, clean: '学院物语 上篇', img: 50, vid: null, expectBucket: 'missing' },
+        { ord: 34, clean: '深海幻想 Part 1', img: 50, vid: null, expectBucket: 'missing' },
+        { ord: 35, clean: '星空主题 V1', img: 50, vid: null, expectBucket: 'missing' },
+        { ord: 36, clean: '圣诞特典 Ver.1', img: 50, vid: null, expectBucket: 'missing' },
+        { ord: 37, clean: '花嫁系列 第一弹', img: 50, vid: null, expectBucket: 'missing' },
+        { ord: 38, clean: '双版本系列 A', img: 50, vid: null, expectBucket: 'missing' },
+        { ord: 39, clean: '2026年11月 老作品角色丙', img: 118, vid: 2, expectBucket: 'missing' },
+        { ord: 40, clean: '厂牌大合集前缀 女仆', img: 50, vid: null, expectBucket: 'missing' },
+        { ord: 41, clean: '超长前缀作品名称 苍蓝', img: 50, vid: null, expectBucket: 'missing' },
+        { ord: 42, clean: '某热门作品 苍蓝星辰', img: 50, vid: null, expectBucket: 'missing' }
+      ];
+
+      for (const row of entryRows) {
+        insertEntry.run(
+          subId,
+          `ord:${row.ord}`,
+          row.ord,
+          `NO.${String(row.ord).padStart(3, '0')}`,
+          `NO.${String(row.ord).padStart(3, '0')} ${row.clean}`,
+          row.clean,
+          row.img !== null ? `${row.img}P` : null,
+          row.img,
+          row.vid,
+          `hash${String(row.ord).padStart(4, '0')}`
+        );
+      }
+
+      const rec = service.getCreatorReconciliation(1, 'ecytt');
+
+      // Tier 0 invariant: ONLY ord:1 is confirmable; ALL 22 v2-recalled entries MUST stay canOneClickConfirm=false!
+      expect(rec.counts.likelyOwnedConfirmable).toBe(1);
+      expect(rec.counts.likelyOwnedAmbiguous).toBe(22);
+      expect(rec.counts.netMissing).toBe(12);
+
+      // Overview counts MUST match detail reconciliation counts 100% (identical declared_images/videos & local image/video columns)
+      const ov = service.getOverview('ecytt', 0);
+      expect(ov[0]!.counts).toEqual(rec.counts);
+
+      for (const row of entryRows) {
+        const key = `ord:${row.ord}`;
+        if (row.expectBucket === 'exact') {
+          const item = rec.buckets.likelyOwnedUnaccepted.find((e) => e.entryKey === key)!;
+          expect(item, key).toBeDefined();
+          expect(item.canOneClickConfirm).toBe(true);
+          expect(item.subKind).toBe('local_exact_match');
+          expect(item.candidates[0]).toMatchObject({
+            workId: row.expectWorkId,
+            localImageCount: 40,
+            localVideoCount: 0,
+            mediaCountCorroborated: true
+          });
+        } else if (row.expectBucket === 'manual') {
+          const item = rec.buckets.likelyOwnedUnaccepted.find((e) => e.entryKey === key)!;
+          expect(item, `${key} (${row.clean}) should recall into likelyOwnedUnaccepted`).toBeDefined();
+          expect(item.canOneClickConfirm, `${key} MUST NOT auto-confirm`).toBe(false);
+          expect(item.subKind).toBe('ambiguous_local_candidate');
+          expect(item.candidates).toHaveLength(1);
+          expect(item.candidates[0]!.workId).toBe(row.expectWorkId);
+          expect(item.candidates[0]!.canAssignDirectly).toBe(true);
+          if (row.expectCorroborated) {
+            expect(item.candidates[0]!.mediaCountCorroborated, `${key} media corroborated`).toBe(true);
+          }
+        } else {
+          const inMissing = rec.buckets.netMissing.some((e) => e.entryKey === key);
+          expect(inMissing, `${key} (${row.clean}) MUST be vetoed into netMissing`).toBe(true);
+        }
+      }
+
+      // Verify runtime backfill on legacy NULL-media snapshot entries (ord:12, ord:13, ord:14)
+      expect(rec.buckets.likelyOwnedUnaccepted.find((e) => e.entryKey === 'ord:12')!.declaredImages).toBe(62);
+      expect(rec.buckets.likelyOwnedUnaccepted.find((e) => e.entryKey === 'ord:13')!.declaredImages).toBe(142);
+      expect(rec.buckets.likelyOwnedUnaccepted.find((e) => e.entryKey === 'ord:14')).toMatchObject({
+        declaredImages: 57,
+        declaredVideos: 1
+      });
+    } finally {
+      db.close();
+    }
+  });
 });
