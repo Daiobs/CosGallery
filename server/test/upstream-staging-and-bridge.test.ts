@@ -393,4 +393,59 @@ describe.sequential('M1: upstream staging service, bridge protocol, deletion gua
       probeSpy.mockRestore();
     }
   });
+
+  it('P2-1 & P2-4: forbids creating empty ghost batches, retrieves batches beyond 100 history rows, and preserves active unpacked/ingested state on cancelBatch', () => {
+    const c1 = seedCreatorWithEntries('SynthEdgeCreator', 3001, [1, 2, 3, 4]);
+    const staging = new UpstreamStagingService(databaseManager.connection);
+
+    const b1 = staging.createOrAppendBatch({ entryIds: [c1.entryIds[0]!, c1.entryIds[1]!] });
+    expect(b1.createdCount).toBe(2);
+
+    // P2-1a: Creating a NEW batch (no batchId) when all entryIds are already active MUST throw NO_ELIGIBLE_ENTRIES and create 0 ghost batches.
+    const countBefore = Number(
+      (databaseManager.connection.prepare('SELECT COUNT(*) AS n FROM upstream_staging_batches').get() as { n: number }).n
+    );
+    expect(() => staging.createOrAppendBatch({ entryIds: [c1.entryIds[0]!] })).toThrow(/空批次/);
+    const countAfter = Number(
+      (databaseManager.connection.prepare('SELECT COUNT(*) AS n FROM upstream_staging_batches').get() as { n: number }).n
+    );
+    expect(countAfter).toBe(countBefore);
+
+    // P2-4: cancelBatch with an already-unpacked task transitions batch to 'downloaded' (NOT 'cancelled') while cancelling pending siblings.
+    const tRows = databaseManager.connection
+      .prepare('SELECT id FROM upstream_staging_tasks WHERE batch_id = ? ORDER BY id ASC')
+      .all(b1.batch.id) as Array<{ id: number }>;
+    databaseManager.connection.prepare("UPDATE upstream_staging_tasks SET status = 'unpacked' WHERE id = ?").run(tRows[0]!.id);
+    const cancelledWithUnpacked = staging.cancelBatch(b1.batch.id);
+    expect(cancelledWithUnpacked.cancelledTaskCount).toBe(1);
+    expect(cancelledWithUnpacked.batch.status).toBe('downloaded');
+    expect(cancelledWithUnpacked.batch.counts.unpacked).toBe(1);
+    expect(cancelledWithUnpacked.batch.counts.cancelled).toBe(1);
+
+    // cancelBatch with an already-ingested task transitions batch to 'completed' (NOT 'cancelled').
+    const b2 = staging.createOrAppendBatch({ entryIds: [c1.entryIds[2]!, c1.entryIds[3]!] });
+    const b2Tasks = databaseManager.connection
+      .prepare('SELECT id FROM upstream_staging_tasks WHERE batch_id = ? ORDER BY id ASC')
+      .all(b2.batch.id) as Array<{ id: number }>;
+    databaseManager.connection.prepare("UPDATE upstream_staging_tasks SET status = 'ingested' WHERE id = ?").run(b2Tasks[0]!.id);
+    const cancelledWithIngested = staging.cancelBatch(b2.batch.id);
+    expect(cancelledWithIngested.cancelledTaskCount).toBe(1);
+    expect(cancelledWithIngested.batch.status).toBe('completed');
+
+    // P2-1b: getBatch(batchId) still works cleanly when more than 100 historical batches exist!
+    const now = new Date().toISOString();
+    const insertOldBatch = databaseManager.connection.prepare(
+      `INSERT INTO upstream_staging_batches (
+         id, cloud_root_path, topology_mode, local_unpack_inbox_root, max_creators, status, created_at, updated_at
+       ) VALUES (?, '/cos待入库总汇', 'batch_flat_source', '/tmp/unpack', 50, 'completed', ?, ?)`
+    );
+    for (let i = 1; i <= 105; i += 1) {
+      const id = `2026-12-99-b${String(i).padStart(3, '0')}`;
+      insertOldBatch.run(id, `2027-01-01T00:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}.000Z`, now);
+    }
+    const fetchedBeyond100 = staging.getBatch(b1.batch.id);
+    expect(fetchedBeyond100).not.toBeNull();
+    expect(fetchedBeyond100?.id).toBe(b1.batch.id);
+    expect(fetchedBeyond100?.status).toBe('downloaded');
+  });
 });

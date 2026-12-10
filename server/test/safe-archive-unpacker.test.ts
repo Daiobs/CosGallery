@@ -420,4 +420,129 @@ describe('M1: SafeArchiveUnpacker, UpstreamPasswordVault, archive-safety & four-
     },
     60_000
   );
+
+  it('P1-2: recoverInterruptedJobs clears stuck unpacking jobs/tasks, cleans residual processing dirs, is idempotent, and unlocks unpackItem & cancelBatch', async () => {
+    const staging = new UpstreamStagingService(db);
+    const created = staging.createOrAppendBatch({ entryIds: [entry291Id] });
+    const stagingTask = db
+      .prepare('SELECT id FROM upstream_staging_tasks WHERE batch_id = ?')
+      .get(created.batch.id) as { id: number };
+
+    const archive291 = path.join(unpackInboxRoot, created.batch.id, 'ecytt__SynthCreator__Sub', '291');
+    await fs.mkdir(path.dirname(archive291), { recursive: true });
+    // Valid 7z magic header so unpackItem reaches the DB lock check cleanly
+    await fs.writeFile(archive291, Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0, 0]));
+
+    const now = new Date().toISOString();
+    db.prepare("UPDATE upstream_staging_tasks SET status = 'unpacking', updated_at = ? WHERE id = ?").run(now, stagingTask.id);
+    const jobRes = db
+      .prepare(
+        `INSERT INTO upstream_unpack_jobs (
+           staging_task_id, subscription_id, entry_id, creator_id, source,
+           source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256,
+           status, cleanup_status, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, 'ecytt', ?, '291', 16, 1000, 'abc', 'unpacking', 'not_ready', ?, ?)`
+      )
+      .run(stagingTask.id, subscriptionId, entry291Id, creatorId, archive291, now, now);
+    const stuckJobId = Number(jobRes.lastInsertRowid);
+
+    const residualDir = path.join(processingRoot, `unpack-${stuckJobId}`);
+    await fs.mkdir(path.join(residualDir, 'l1'), { recursive: true });
+    await fs.writeFile(path.join(residualDir, 'l1', 'partial.tmp'), 'leftover');
+
+    const unpacker = new SafeArchiveUnpacker({
+      db,
+      galleryRoot,
+      processingRoot,
+      waitingRoot,
+      inboxRoot: legacyInboxRoot,
+      passwordVault: new UpstreamPasswordVault(db, privateRoot),
+      sleepFn: async () => {},
+      skipMultiVolumeTopologyCheck: true
+    });
+    unpacker.saveSettings({ unpackInboxRoot, fileStableSeconds: 0 });
+
+    // Before recovery: BOTH unpackItem and cancelBatch are locked by 'unpacking'!
+    await expect(
+      unpacker.unpackItem({ mode: 'staging', stagingTaskId: stagingTask.id, archivePath: archive291 })
+    ).rejects.toMatchObject({ code: 'UNPACK_ALREADY_RUNNING' });
+    expect(() => staging.cancelBatch(created.batch.id)).toThrow(/正在解包/);
+
+    // Execute startup crash recovery
+    const summary = await unpacker.recoverInterruptedJobs();
+    expect(summary).toEqual({
+      recoveredJobCount: 1,
+      revertedTaskCount: 1,
+      cleanedDirCount: 1,
+      recoveredJobIds: [stuckJobId]
+    });
+
+    // Residual work dir deleted; job marked failed(UNPACK_INTERRUPTED); staging task reverted to 'downloaded'
+    await expect(fs.stat(residualDir)).rejects.toThrow();
+    const jobAfter = unpacker.getJob(stuckJobId)!;
+    expect(jobAfter.status).toBe('failed');
+    expect(jobAfter.errorCode).toBe('UNPACK_INTERRUPTED');
+    const taskAfter = db.prepare('SELECT status FROM upstream_staging_tasks WHERE id = ?').get(stagingTask.id) as {
+      status: string;
+    };
+    expect(taskAfter.status).toBe('downloaded');
+    expect(staging.getBatch(created.batch.id)?.status).toBe('downloaded');
+
+    // scanInbox sees it as retryable (alreadyProcessed = false)
+    const scanAfter = await unpacker.scanInbox();
+    expect(scanAfter.stagingItems).toHaveLength(1);
+    expect(scanAfter.stagingItems[0]!.alreadyProcessed).toBe(false);
+
+    // Idempotent second run changes nothing
+    const secondRun = await unpacker.recoverInterruptedJobs();
+    expect(secondRun).toEqual({
+      recoveredJobCount: 0,
+      revertedTaskCount: 0,
+      cleanedDirCount: 0,
+      recoveredJobIds: []
+    });
+
+    // After recovery: cancelBatch is unblocked!
+    const cancelled = staging.cancelBatch(created.batch.id);
+    expect(cancelled.cancelledTaskCount).toBe(1);
+    expect(cancelled.batch.status).toBe('cancelled');
+  });
+
+  it('P2-3: uses 300ms short debounce for already-settled archives and waits remaining stability window for freshly modified files', async () => {
+    const manualFile = path.join(unpackInboxRoot, 'manual', 'settled-check.7z');
+    await fs.mkdir(path.dirname(manualFile), { recursive: true });
+    // Write non-archive bytes so unpackItem fails cleanly right after the stability check (zero 7z dependency)
+    await fs.writeFile(manualFile, Buffer.from('not-an-archive-bytes'));
+    const stat = await fs.lstat(manualFile);
+
+    const sleepCalls: number[] = [];
+    let currentNow = stat.mtimeMs + 60_000; // 60 seconds older than mtime -> already settled!
+    const unpacker = new SafeArchiveUnpacker({
+      db,
+      galleryRoot,
+      processingRoot,
+      waitingRoot,
+      inboxRoot: legacyInboxRoot,
+      passwordVault: new UpstreamPasswordVault(db, privateRoot),
+      sleepFn: async (ms) => {
+        sleepCalls.push(ms);
+      },
+      nowFn: () => currentNow,
+      skipMultiVolumeTopologyCheck: true
+    });
+    unpacker.saveSettings({ unpackInboxRoot, fileStableSeconds: 5 });
+
+    await expect(
+      unpacker.unpackItem({ mode: 'manual', archivePath: manualFile, source: 'ecytt', creatorId })
+    ).rejects.toMatchObject({ code: 'UNSUPPORTED_ARCHIVE' });
+    expect(sleepCalls).toEqual([300]);
+
+    // Fresh file (modified 1.2s ago with 5s stability window) waits remaining ~3800ms
+    sleepCalls.length = 0;
+    currentNow = stat.mtimeMs + 1_200;
+    await expect(
+      unpacker.unpackItem({ mode: 'manual', archivePath: manualFile, source: 'ecytt', creatorId })
+    ).rejects.toMatchObject({ code: 'UNSUPPORTED_ARCHIVE' });
+    expect(sleepCalls).toEqual([3800]);
+  });
 });

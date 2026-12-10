@@ -44,6 +44,7 @@ import { watcherService } from "./services/watcher-service.js";
 import { storageService } from "./services/storage-service.js";
 import { startResourceCatalogUpdater, stopResourceCatalogUpdater } from "./services/resource-catalog-updater.js";
 import { startAutomaticRecoveryPoints, stopAutomaticRecoveryPoints } from "./services/application-recovery-service.js";
+import { SafeArchiveUnpacker } from "./services/upstream/safe-archive-unpacker.js";
 import { startUpstreamRadarScheduler, stopUpstreamRadarScheduler, waitForUpstreamRadarIdle } from "./services/upstream/upstream-scheduler.js";
 
 function logServerReady(): void {
@@ -101,6 +102,18 @@ async function bootstrap(): Promise<void> {
     }
   } catch (error) {
     log.error("Interrupted scan run recovery failed; server startup will continue", error);
+  }
+  try {
+    if (isStoragePersistentWritable(storageService)) {
+      const recoveredUnpacks = await new SafeArchiveUnpacker().recoverInterruptedJobs();
+      if (recoveredUnpacks.recoveredJobCount > 0 || recoveredUnpacks.revertedTaskCount > 0) {
+        log.info(
+          `Recovered ${recoveredUnpacks.recoveredJobCount} interrupted upstream unpack job(s) and reverted ${recoveredUnpacks.revertedTaskCount} staging task(s) from previous server session`
+        );
+      }
+    }
+  } catch (error) {
+    log.error("Interrupted upstream unpack recovery failed; server startup will continue", error);
   }
   const app = createApp();
   const server = createServer(app);

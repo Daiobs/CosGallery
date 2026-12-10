@@ -498,6 +498,7 @@ export class LocalFolderAdmissionService {
         }
       }
     });
+    invalidateUpstreamRadarCache();
   }
 
   private async recycleUpstreamOriginAfterCompletion(

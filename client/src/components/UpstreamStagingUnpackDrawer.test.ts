@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import UpstreamStagingUnpackDrawer from './UpstreamStagingUnpackDrawer.vue';
 
 const apiMocks = vi.hoisted(() => ({
+  fetchCreatorReconciliation: vi.fn(),
   fetchUpstreamStagingBatches: vi.fn(),
   cancelUpstreamStagingBatch: vi.fn(),
   retryUpstreamStagingTasks: vi.fn(),
@@ -32,6 +33,69 @@ const RouterLinkStub = {
 describe('UpstreamStagingUnpackDrawer', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    apiMocks.fetchCreatorReconciliation.mockImplementation(async (creatorId: number, source: string) => {
+      if (creatorId === 11 && source === 'ecytt') {
+        return {
+          source: 'ecytt',
+          subscriptionId: 101,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          buckets: {
+            netMissing: [
+              {
+                entryId: 9291,
+                entryKey: 'ord:291',
+                sourceOrder: 291,
+                sourceOrderLabel: 'NO.291',
+                rawTitle: 'NO.291 Synthetic Set 291 [30P 200MB]',
+                cleanTitle: 'Synthetic Set 291',
+                mediaSummary: '30P 200MB',
+                stagingStatus: null
+              },
+              {
+                entryId: 9290,
+                entryKey: 'ord:290',
+                sourceOrder: 290,
+                sourceOrderLabel: 'NO.290',
+                rawTitle: 'NO.290 Synthetic Older [20P 100MB]',
+                cleanTitle: 'Synthetic Older',
+                mediaSummary: '20P 100MB',
+                stagingStatus: 'staged'
+              }
+            ],
+            likelyOwnedUnaccepted: [],
+            confirmedSatisfied: [],
+            ignored: []
+          }
+        };
+      }
+      if (creatorId === 12 && source === 'ecytt') {
+        return {
+          source: 'ecytt',
+          subscriptionId: 102,
+          creatorId: 12,
+          creatorName: 'SynthBeta',
+          buckets: {
+            netMissing: [
+              {
+                entryId: 8010,
+                entryKey: 'ord:10',
+                sourceOrder: 10,
+                sourceOrderLabel: 'NO.010',
+                rawTitle: 'NO.010 Synthetic Beta Set [45P 350MB]',
+                cleanTitle: 'Synthetic Beta Set',
+                mediaSummary: '45P 350MB',
+                stagingStatus: null
+              }
+            ],
+            likelyOwnedUnaccepted: [],
+            confirmedSatisfied: [],
+            ignored: []
+          }
+        };
+      }
+      throw new Error('No subscription for creator/source');
+    });
     apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({
       batches: [
         {
@@ -240,7 +304,14 @@ describe('UpstreamStagingUnpackDrawer', () => {
       archivePath: 'R:\\cos原始压缩包\\2026-12-10-b01\\ecytt__SynthAlpha\\292'
     });
 
-    await wrapper.get('[data-test="manual-entry-input"]').setValue('291');
+    expect(wrapper.find('[data-test="manual-entry-input"]').exists()).toBe(false);
+    expect(apiMocks.fetchCreatorReconciliation).toHaveBeenCalledWith(11, 'ecytt');
+    const manualSelect = wrapper.get('[data-test="manual-entry-select"]');
+    expect(manualSelect.text()).toContain('不绑定雷达条目（仅入库）');
+    expect(manualSelect.text()).toContain('NO.291 · Synthetic Set 291 [30P 200MB]');
+    expect((manualSelect.element as HTMLSelectElement).value).toBe('9291');
+    expect(wrapper.get('[data-test="manual-entry-auto-match-hint"]').text()).toContain('自动匹配唯一净缺失');
+
     await wrapper.get('[data-test="unpack-manual-btn"]').trigger('click');
     await flushPromises();
     expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenLastCalledWith({
@@ -248,7 +319,7 @@ describe('UpstreamStagingUnpackDrawer', () => {
       archivePath: 'R:\\cos原始压缩包\\manual\\291',
       source: 'ecytt',
       creatorId: 11,
-      entryId: 291
+      entryId: 9291
     });
 
     await wrapper.get('[data-test="retry-cleanup-job-501"]').trigger('click');
@@ -280,5 +351,86 @@ describe('UpstreamStagingUnpackDrawer', () => {
     // Plaintext password input cleared immediately & never echoed into DOM
     expect((wrapper.get('[data-test="vault-password-input"]').element as HTMLInputElement).value).toBe('');
     expect(wrapper.text()).not.toContain(secret);
+  });
+
+  it('loads net-missing candidates when creator is selected manually, auto-preselects 010.7z, and keeps unmatched files unbound', async () => {
+    apiMocks.scanUpstreamUnpackInbox.mockResolvedValueOnce({
+      unpackInboxRoot: 'R:\\cos原始压缩包',
+      exists: true,
+      stagingItems: [],
+      manualItems: [
+        {
+          mode: 'manual',
+          archivePath: 'R:\\cos原始压缩包\\manual\\010.7z',
+          relativePath: 'manual/010.7z',
+          archiveName: '010.7z',
+          size: 256000,
+          mtimeMs: 1700000000000,
+          magicFormat: '7z',
+          inferredSource: null,
+          inferredCreatorId: null,
+          inferredCreatorName: null,
+          alreadyProcessed: false,
+          existingJobStatus: null
+        },
+        {
+          mode: 'manual',
+          archivePath: 'R:\\cos原始压缩包\\manual\\unnumbered-pack.7z',
+          relativePath: 'manual/unnumbered-pack.7z',
+          archiveName: 'unnumbered-pack.7z',
+          size: 128000,
+          mtimeMs: 1700000000000,
+          magicFormat: '7z',
+          inferredSource: null,
+          inferredCreatorId: null,
+          inferredCreatorName: null,
+          alreadyProcessed: false,
+          existingJobStatus: null
+        }
+      ],
+      ignoredItems: []
+    });
+
+    const wrapper = mount(UpstreamStagingUnpackDrawer, {
+      props: {
+        creatorOptions: [
+          { creatorId: 11, creatorName: 'SynthAlpha' },
+          { creatorId: 12, creatorName: 'SynthBeta' }
+        ]
+      },
+      global: {
+        stubs: { RouterLink: RouterLinkStub }
+      }
+    });
+    await flushPromises();
+
+    await wrapper.get('[data-test="staging-tab-unpack"]').trigger('click');
+    await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
+    await flushPromises();
+
+    const rows = wrapper.findAll('[data-test="scan-manual-row"]');
+    expect(rows).toHaveLength(2);
+
+    // Row 0: select SynthBeta (#12) -> auto-fetches reconciliation and preselects NO.010 (entryId 8010)
+    await rows[0]!.get('[data-test="manual-creator-select"]').setValue('12');
+    await flushPromises();
+    expect(apiMocks.fetchCreatorReconciliation).toHaveBeenCalledWith(12, 'ecytt');
+    expect((rows[0]!.get('[data-test="manual-entry-select"]').element as HTMLSelectElement).value).toBe('8010');
+    expect(rows[0]!.find('[data-test="manual-entry-auto-match-hint"]').exists()).toBe(true);
+
+    // Row 1: select SynthBeta (#12) -> unnumbered filename stays at 0 (no auto-match) and omits entryId on unpack
+    await rows[1]!.get('[data-test="manual-creator-select"]').setValue('12');
+    await flushPromises();
+    expect((rows[1]!.get('[data-test="manual-entry-select"]').element as HTMLSelectElement).value).toBe('0');
+    expect(rows[1]!.find('[data-test="manual-entry-auto-match-hint"]').exists()).toBe(false);
+
+    await rows[1]!.get('[data-test="unpack-manual-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledWith({
+      mode: 'manual',
+      archivePath: 'R:\\cos原始压缩包\\manual\\unnumbered-pack.7z',
+      source: 'ecytt',
+      creatorId: 12
+    });
   });
 });

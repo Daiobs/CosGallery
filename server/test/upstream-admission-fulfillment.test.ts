@@ -206,8 +206,16 @@ describe.sequential('M1: zero-sidecar admission fulfillment, assertCreatorIdle i
       })
     ).rejects.toThrow(/转存或解包任务/);
 
-    // Once unpacked, admission proceeds cleanly!
-    manager.connection.prepare("UPDATE upstream_staging_tasks SET status = 'unpacked' WHERE id = ?").run(seeded.stagingTaskId);
+    // Once recovered via startup recoverInterruptedJobs(), assertCreatorIdle unlocks immediately!
+    const recoveryUnpacker = new SafeArchiveUnpacker({
+      db: manager.connection,
+      galleryRoot,
+      processingRoot,
+      waitingRoot
+    });
+    const recovered = await recoveryUnpacker.recoverInterruptedJobs();
+    expect(recovered.revertedTaskCount).toBe(1);
+
     await web.execute(previewDraft.id, {
       requestKey: 'req-ok-291',
       confirmed: true,

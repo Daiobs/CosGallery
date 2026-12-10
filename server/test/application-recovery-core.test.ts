@@ -6,6 +6,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApplicationRecoveryService, type ApplicationRecoveryConfig, readRecoveryPoints } from '../src/services/application-recovery-core.js';
 import { generateRecoveryPoint, validateRecoveryRoot, applyRecoveryRetention } from '../src/services/application-recovery-worker.js';
 import { LocalIngestPasswordStore } from '../src/services/local-ingest-password-store.js';
+import {
+  encryptUpstreamPasswordSecret,
+  UPSTREAM_PASSWORD_KEY_FILENAME,
+  verifyUpstreamPasswordVaultSnapshot
+} from '../src/services/upstream/upstream-password-crypto.js';
 import { schemaSql } from '../src/db/schema.js';
 
 const roots: string[] = [];
@@ -178,6 +183,53 @@ describe('application recovery engine', () => {
     config.requiredPrivateFiles = []; fs.unlinkSync(path.join(config.privateRoot!, 'local-ingest-archive-password.key'));
     await expect(generateRecoveryPoint(config, 'manual')).rejects.toMatchObject({ code: 'RECOVERY_KEY_MISMATCH' });
     expect(JSON.stringify(point)).not.toContain('test-password-not-metadata');
+  });
+  it('P2-2: validates upstream multi-source password vault decryption and rejects backupRoot inside unpackInboxRoot', async () => {
+    const config = fixture();
+    const encrypted = encryptUpstreamPasswordSecret(config.privateRoot!, 'synthetic-upstream-secret-vault');
+    const vaultRaw = JSON.stringify({
+      version: 1,
+      entries: [
+        {
+          id: 'pw-synth-1',
+          source: 'ecytt',
+          label: 'Synthetic Default',
+          updatedAt: '2026-12-10T00:00:00.000Z',
+          ...encrypted
+        }
+      ]
+    });
+    const unpackInboxRoot = path.join(path.dirname(config.backupRoot), 'upstream-raw');
+    const db = new DatabaseSync(config.sourceDbPath);
+    db.exec('CREATE TABLE app_settings(key TEXT PRIMARY KEY,value TEXT)');
+    db.prepare('INSERT INTO app_settings VALUES(?,?)').run('upstream_unpack.passwords.v1', vaultRaw);
+    db.prepare('INSERT INTO app_settings VALUES(?,?)').run(
+      'upstream_unpack.settings.v1',
+      JSON.stringify({ unpackInboxRoot, fileStableSeconds: 5 })
+    );
+    db.close();
+
+    // Valid key publishes recovery point and copied private/ decrypts cleanly without leaking plaintext
+    config.requiredPrivateFiles = [UPSTREAM_PASSWORD_KEY_FILENAME];
+    const point = await generateRecoveryPoint(config, 'manual');
+    expect(() =>
+      verifyUpstreamPasswordVaultSnapshot(vaultRaw, path.join(config.backupRoot, point.id, 'private'))
+    ).not.toThrow();
+    expect(JSON.stringify(point)).not.toContain('synthetic-upstream-secret-vault');
+
+    // Backup root placed inside unpackInboxRoot from DB snapshot is rejected
+    await expect(
+      generateRecoveryPoint({ ...config, backupRoot: path.join(unpackInboxRoot, 'nested-backup') }, 'manual')
+    ).rejects.toMatchObject({ code: 'RECOVERY_UNSAFE_PATH' });
+
+    // Corrupted key rejects with RECOVERY_KEY_MISMATCH
+    fs.writeFileSync(path.join(config.privateRoot!, UPSTREAM_PASSWORD_KEY_FILENAME), Buffer.alloc(32, 9));
+    await expect(generateRecoveryPoint(config, 'manual')).rejects.toMatchObject({ code: 'RECOVERY_KEY_MISMATCH' });
+
+    // Missing key rejects with RECOVERY_KEY_MISMATCH even when caller hint requiredPrivateFiles is empty
+    config.requiredPrivateFiles = [];
+    fs.unlinkSync(path.join(config.privateRoot!, UPSTREAM_PASSWORD_KEY_FILENAME));
+    await expect(generateRecoveryPoint(config, 'manual')).rejects.toMatchObject({ code: 'RECOVERY_KEY_MISMATCH' });
   });
   it.each(['encrypted', 'disabled', 'absent'] as const)('derives the password environment gap from the %s snapshot, not caller hints', async mode => {
     const config = fixture();

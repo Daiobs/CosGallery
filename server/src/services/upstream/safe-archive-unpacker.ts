@@ -45,11 +45,16 @@ import {
 } from '../storage-topology-validator.js';
 import { UpstreamPasswordVault } from './upstream-password-vault.js';
 import { invalidateUpstreamRadarCache } from './upstream-radar-service.js';
-import { parseSourcePrefixedCreatorDir, sanitizeCloudSegment } from './upstream-staging-service.js';
+import {
+  parseSourcePrefixedCreatorDir,
+  refreshUpstreamStagingBatchStatusInTx,
+  sanitizeCloudSegment
+} from './upstream-staging-service.js';
 
 const LOCAL_ADMISSION_WAITING_ROOT_SETTING_KEY = 'local-admission.waiting-root.v1';
 const EXTRACTION_TIMEOUT_MS = 30 * 60 * 1000;
 const LIST_TIMEOUT_MS = 2 * 60 * 1000;
+const SETTLED_ARCHIVE_RECHECK_MS = 300;
 const TEMPORARY_DOWNLOAD_SUFFIXES = [
   '.crdownload',
   '.tmp',
@@ -184,6 +189,13 @@ export interface UpstreamUnpackJobView {
   completedAt: string | null;
 }
 
+export interface UpstreamUnpackRecoverySummary {
+  recoveredJobCount: number;
+  revertedTaskCount: number;
+  cleanedDirCount: number;
+  recoveredJobIds: number[];
+}
+
 export interface SafeArchiveUnpackerOptions {
   db?: DatabaseSync;
   galleryRoot?: string;
@@ -202,6 +214,7 @@ export interface SafeArchiveUnpackerOptions {
   passwordVault?: UpstreamPasswordVault;
   safetyLimits?: Partial<ArchiveSafetyLimits>;
   sleepFn?: (ms: number) => Promise<void>;
+  nowFn?: () => number;
   skipMultiVolumeTopologyCheck?: boolean;
 }
 
@@ -445,6 +458,7 @@ export class SafeArchiveUnpacker {
   private readonly passwordVault: UpstreamPasswordVault;
   private readonly safetyLimits: Partial<ArchiveSafetyLimits>;
   private readonly sleepFn: (ms: number) => Promise<void>;
+  private readonly nowFn: () => number;
   private readonly skipMultiVolumeTopologyCheck: boolean;
 
   constructor(options: SafeArchiveUnpackerOptions = {}) {
@@ -461,6 +475,7 @@ export class SafeArchiveUnpacker {
     this.passwordVault = options.passwordVault ?? new UpstreamPasswordVault(this.db);
     this.safetyLimits = options.safetyLimits ?? {};
     this.sleepFn = options.sleepFn ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.nowFn = options.nowFn ?? (() => Date.now());
     this.skipMultiVolumeTopologyCheck = options.skipMultiVolumeTopologyCheck ?? false;
   }
 
@@ -1103,9 +1118,16 @@ export class SafeArchiveUnpacker {
       throw new SafeArchiveUnpackError('该文件属于未完成的下载临时文件，已跳过。', 'TEMPORARY_DOWNLOAD', 409);
     }
 
-    // Wait fileStableSeconds to guarantee Baidu client has finished flushing bytes.
+    // Adaptive stability window: already-settled archives only need a short debounce recheck
+    // to prevent 50-item batch timeouts, while freshly written archives wait the remaining window.
     if (settings.fileStableSeconds > 0) {
-      await this.sleepFn(settings.fileStableSeconds * 1000);
+      const stableWindowMs = settings.fileStableSeconds * 1000;
+      const ageMs = Math.max(0, this.nowFn() - stat1.mtimeMs);
+      const waitMs =
+        ageMs >= stableWindowMs
+          ? Math.min(SETTLED_ARCHIVE_RECHECK_MS, stableWindowMs)
+          : Math.max(SETTLED_ARCHIVE_RECHECK_MS, Math.ceil(stableWindowMs - ageMs));
+      await this.sleepFn(waitMs);
       const stat2 = await fs.lstat(resolvedArchive);
       if (stat2.size !== stat1.size || stat2.mtimeMs !== stat1.mtimeMs || stat2.ino !== stat1.ino) {
         throw new SafeArchiveUnpackError('原始压缩包仍在写入中，请等待下载完全结束后重试。', 'ARCHIVE_NOT_STABLE', 409);
@@ -1540,5 +1562,97 @@ export class SafeArchiveUnpacker {
     }
 
     return this.getJob(jobId)!;
+  }
+
+  /**
+   * Idempotent startup recovery for unpack jobs/tasks left in `'unpacking'` after a server crash or restart.
+   * Marks interrupted unpack jobs as `'failed'` (`UNPACK_INTERRUPTED`), reverts associated/orphaned `'unpacking'`
+   * staging tasks back to `'downloaded'`, refreshes batch statuses, and cleans residual `<processingRoot>/unpack-<jobId>`.
+   */
+  async recoverInterruptedJobs(): Promise<UpstreamUnpackRecoverySummary> {
+    if (!tableExists(this.db, 'upstream_unpack_jobs')) {
+      return { recoveredJobCount: 0, revertedTaskCount: 0, cleanedDirCount: 0, recoveredJobIds: [] };
+    }
+
+    const now = new Date().toISOString();
+    const processingRoot = this.resolveProcessingRoot();
+    const hasStagingTables =
+      tableExists(this.db, 'upstream_staging_tasks') && tableExists(this.db, 'upstream_staging_batches');
+
+    const txSummary = runInWriteTransaction(this.db, 'upstream_unpack_recover_interrupted', () => {
+      const interruptedJobs = this.db
+        .prepare("SELECT id, staging_task_id FROM upstream_unpack_jobs WHERE status = 'unpacking' ORDER BY id ASC")
+        .all() as Array<{ id: number; staging_task_id: number | null }>;
+
+      const recoveredJobIds = interruptedJobs.map((row) => Number(row.id));
+      const updateJob = this.db.prepare(
+        `UPDATE upstream_unpack_jobs
+         SET status = 'failed',
+             error_code = 'UNPACK_INTERRUPTED',
+             error_detail = '服务重启导致上次解包中断，请重新扫描或重跑解包',
+             updated_at = ?
+         WHERE id = ? AND status = 'unpacking'`
+      );
+      for (const jobId of recoveredJobIds) {
+        updateJob.run(now, jobId);
+      }
+
+      let revertedTaskCount = 0;
+      const touchedBatchIds = new Set<string>();
+      if (hasStagingTables) {
+        const stuckTasks = this.db
+          .prepare("SELECT id, batch_id FROM upstream_staging_tasks WHERE status = 'unpacking' ORDER BY id ASC")
+          .all() as Array<{ id: number; batch_id: string }>;
+        const revertTask = this.db.prepare(
+          `UPDATE upstream_staging_tasks
+           SET status = 'downloaded',
+               last_error = '服务重启导致上次解包中断，可重新扫描并解包',
+               updated_at = ?
+           WHERE id = ? AND status = 'unpacking'`
+        );
+        for (const task of stuckTasks) {
+          const res = revertTask.run(now, Number(task.id));
+          revertedTaskCount += Number(res.changes);
+          touchedBatchIds.add(task.batch_id);
+        }
+        for (const batchId of touchedBatchIds) {
+          refreshUpstreamStagingBatchStatusInTx(this.db, batchId, now);
+        }
+      }
+
+      return {
+        recoveredJobCount: recoveredJobIds.length,
+        revertedTaskCount,
+        recoveredJobIds
+      };
+    });
+
+    let cleanedDirCount = 0;
+    for (const jobId of txSummary.recoveredJobIds) {
+      const workDir = path.join(processingRoot, `unpack-${jobId}`);
+      try {
+        const stat = await fs.lstat(workDir).catch((err: NodeJS.ErrnoException) => {
+          if (err.code === 'ENOENT') return null;
+          throw err;
+        });
+        if (!stat || stat.isSymbolicLink()) continue;
+        await assertPathInsideLocalIngestRoot(processingRoot, workDir, { directChild: true });
+        await fs.rm(workDir, { recursive: true, force: true });
+        cleanedDirCount += 1;
+      } catch {
+        // Best-effort residual workspace cleanup; never block startup recovery.
+      }
+    }
+
+    if (txSummary.recoveredJobCount > 0 || txSummary.revertedTaskCount > 0) {
+      invalidateUpstreamRadarCache();
+    }
+
+    return {
+      recoveredJobCount: txSummary.recoveredJobCount,
+      revertedTaskCount: txSummary.revertedTaskCount,
+      cleanedDirCount,
+      recoveredJobIds: txSummary.recoveredJobIds
+    };
   }
 }

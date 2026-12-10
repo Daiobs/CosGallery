@@ -422,6 +422,63 @@ function mapDeliveryRow(row: DeliveryRow): UpstreamDeliveryCacheView {
   };
 }
 
+export function refreshUpstreamStagingBatchStatusInTx(db: DatabaseSync, batchId: string, now: string): void {
+  const batch = db
+    .prepare('SELECT status FROM upstream_staging_batches WHERE id=?')
+    .get(batchId) as { status: UpstreamBatchStatus } | undefined;
+  if (!batch || batch.status === 'cancelled') return;
+
+  const counts = db
+    .prepare(
+      `SELECT
+         SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
+         SUM(CASE WHEN status = 'claimed' THEN 1 ELSE 0 END) AS claimed_count,
+         SUM(CASE WHEN status = 'staged' THEN 1 ELSE 0 END) AS staged_count,
+         SUM(CASE WHEN status IN ('downloaded','unpacking','unpacked') THEN 1 ELSE 0 END) AS local_progress_count,
+         SUM(CASE WHEN status = 'ingested' THEN 1 ELSE 0 END) AS ingested_count,
+         SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_count,
+         SUM(CASE WHEN status <> 'cancelled' THEN 1 ELSE 0 END) AS non_cancelled_count
+       FROM upstream_staging_tasks
+       WHERE batch_id=?`
+    )
+    .get(batchId) as {
+    pending_count: number | null;
+    claimed_count: number | null;
+    staged_count: number | null;
+    local_progress_count: number | null;
+    ingested_count: number | null;
+    failed_count: number | null;
+    non_cancelled_count: number | null;
+  };
+
+  const pending = Number(counts.pending_count ?? 0);
+  const claimed = Number(counts.claimed_count ?? 0);
+  const staged = Number(counts.staged_count ?? 0);
+  const localProgress = Number(counts.local_progress_count ?? 0);
+  const ingested = Number(counts.ingested_count ?? 0);
+  const failed = Number(counts.failed_count ?? 0);
+  const nonCancelled = Number(counts.non_cancelled_count ?? 0);
+
+  let nextStatus: UpstreamBatchStatus = batch.status;
+  if (nonCancelled === 0) {
+    nextStatus = 'cancelled';
+  } else if (ingested === nonCancelled) {
+    nextStatus = 'completed';
+  } else if (pending === 0 && claimed === 0 && failed === 0 && staged === 0 && localProgress > 0) {
+    nextStatus = 'downloaded';
+  } else if (pending === 0 && claimed === 0 && failed === 0 && staged + localProgress + ingested === nonCancelled) {
+    nextStatus = 'staged';
+  } else if (claimed > 0 || staged > 0 || localProgress > 0 || ingested > 0) {
+    nextStatus = 'staging';
+  } else {
+    nextStatus = 'open';
+  }
+
+  if (nextStatus !== batch.status) {
+    db.prepare('UPDATE upstream_staging_batches SET status=?, updated_at=? WHERE id=?').run(nextStatus, now, batchId);
+  }
+}
+
 export class UpstreamStagingService {
   constructor(
     private readonly db: DatabaseSync = databaseManager.connection,
@@ -604,62 +661,7 @@ export class UpstreamStagingService {
   }
 
   private refreshBatchStatusInTx(batchId: string, now: string): void {
-    const batch = this.db
-      .prepare('SELECT status FROM upstream_staging_batches WHERE id=?')
-      .get(batchId) as { status: UpstreamBatchStatus } | undefined;
-    if (!batch || batch.status === 'cancelled') return;
-
-    const counts = this.db
-      .prepare(
-        `SELECT
-           SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
-           SUM(CASE WHEN status = 'claimed' THEN 1 ELSE 0 END) AS claimed_count,
-           SUM(CASE WHEN status = 'staged' THEN 1 ELSE 0 END) AS staged_count,
-           SUM(CASE WHEN status IN ('downloaded','unpacking','unpacked') THEN 1 ELSE 0 END) AS local_progress_count,
-           SUM(CASE WHEN status = 'ingested' THEN 1 ELSE 0 END) AS ingested_count,
-           SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_count,
-           SUM(CASE WHEN status <> 'cancelled' THEN 1 ELSE 0 END) AS non_cancelled_count
-         FROM upstream_staging_tasks
-         WHERE batch_id=?`
-      )
-      .get(batchId) as {
-      pending_count: number | null;
-      claimed_count: number | null;
-      staged_count: number | null;
-      local_progress_count: number | null;
-      ingested_count: number | null;
-      failed_count: number | null;
-      non_cancelled_count: number | null;
-    };
-
-    const pending = Number(counts.pending_count ?? 0);
-    const claimed = Number(counts.claimed_count ?? 0);
-    const staged = Number(counts.staged_count ?? 0);
-    const localProgress = Number(counts.local_progress_count ?? 0);
-    const ingested = Number(counts.ingested_count ?? 0);
-    const failed = Number(counts.failed_count ?? 0);
-    const nonCancelled = Number(counts.non_cancelled_count ?? 0);
-
-    let nextStatus: UpstreamBatchStatus = batch.status;
-    if (nonCancelled === 0) {
-      nextStatus = 'cancelled';
-    } else if (ingested === nonCancelled) {
-      nextStatus = 'completed';
-    } else if (pending === 0 && claimed === 0 && failed === 0 && staged === 0 && localProgress > 0) {
-      nextStatus = 'downloaded';
-    } else if (pending === 0 && claimed === 0 && failed === 0 && staged + localProgress + ingested === nonCancelled) {
-      nextStatus = 'staged';
-    } else if (claimed > 0 || staged > 0 || localProgress > 0 || ingested > 0) {
-      nextStatus = 'staging';
-    } else {
-      nextStatus = 'open';
-    }
-
-    if (nextStatus !== batch.status) {
-      this.db
-        .prepare('UPDATE upstream_staging_batches SET status=?, updated_at=? WHERE id=?')
-        .run(nextStatus, now, batchId);
-    }
+    refreshUpstreamStagingBatchStatusInTx(this.db, batchId, now);
   }
 
   getBridgeSummary() {
@@ -1188,6 +1190,21 @@ export class UpstreamStagingService {
       updated_at: string;
     }>;
 
+    return this.hydrateBatches(batches);
+  }
+
+  private hydrateBatches(
+    batches: Array<{
+      id: string;
+      cloud_root_path: string;
+      topology_mode: UpstreamTopologyMode;
+      local_unpack_inbox_root: string;
+      max_creators: number;
+      status: UpstreamBatchStatus;
+      created_at: string;
+      updated_at: string;
+    }>
+  ): UpstreamStagingBatchView[] {
     if (batches.length === 0) return [];
 
     const batchIds = batches.map((b) => b.id);
@@ -1309,12 +1326,27 @@ export class UpstreamStagingService {
   }
 
   getBatch(batchId: string): UpstreamStagingBatchView | null {
+    if (!tableExists(this.db, 'upstream_staging_batches')) return null;
     const row = this.db
-      .prepare('SELECT id FROM upstream_staging_batches WHERE id = ?')
-      .get(batchId) as { id: string } | undefined;
+      .prepare(
+        `SELECT id, cloud_root_path, topology_mode, local_unpack_inbox_root, max_creators, status, created_at, updated_at
+         FROM upstream_staging_batches
+         WHERE id = ?`
+      )
+      .get(batchId) as
+      | {
+          id: string;
+          cloud_root_path: string;
+          topology_mode: UpstreamTopologyMode;
+          local_unpack_inbox_root: string;
+          max_creators: number;
+          status: UpstreamBatchStatus;
+          created_at: string;
+          updated_at: string;
+        }
+      | undefined;
     if (!row) return null;
-    const list = this.listBatches({ limit: 100 });
-    return list.find((b) => b.id === batchId) ?? null;
+    return this.hydrateBatches([row])[0] ?? null;
   }
 
   createOrAppendBatch(rawInput: unknown): {
@@ -1460,6 +1492,14 @@ export class UpstreamStagingService {
         );
       }
 
+      if (!existingBatch && toInsert.length === 0) {
+        throw new UpstreamStagingError(
+          '所选条目均已在活跃暂存批次中，未创建空批次。',
+          'NO_ELIGIBLE_ENTRIES',
+          400
+        );
+      }
+
       if (!existingBatch) {
         this.db
           .prepare(
@@ -1542,9 +1582,9 @@ export class UpstreamStagingService {
            WHERE batch_id = ? AND status IN ('pending', 'claimed', 'staged', 'downloaded', 'failed')`
         )
         .run(now, now, batchId);
-      this.db
-        .prepare("UPDATE upstream_staging_batches SET status = 'cancelled', updated_at = ? WHERE id = ?")
-        .run(now, batchId);
+      // Recompute batch status accurately so batches with already unpacked/ingested tasks
+      // transition to 'downloaded' or 'completed' instead of 'cancelled' with active unpacked items.
+      this.refreshBatchStatusInTx(batchId, now);
       return Number(changes.changes);
     });
 

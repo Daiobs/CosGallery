@@ -274,6 +274,7 @@
                 class="rounded border border-border bg-bg px-2 py-1 text-xs"
                 aria-label="来源"
                 data-test="manual-source-select"
+                @change="handleManualTargetChange(item)"
               >
                 <option value="ecytt">ecytt</option>
                 <option value="costuan">costuan</option>
@@ -284,20 +285,32 @@
                 class="rounded border border-border bg-bg px-2 py-1 text-xs"
                 aria-label="规范博主"
                 data-test="manual-creator-select"
+                @change="handleManualTargetChange(item)"
               >
                 <option :value="0">选择规范博主...</option>
                 <option v-for="c in creatorOptions" :key="c.creatorId" :value="c.creatorId">
-                  {{ c.creatorName }} (#{{ c.creatorId }})
+                  {{ c.creatorName }}
                 </option>
               </select>
-              <input
+              <select
                 v-model.number="manualBinding(item).entryId"
-                type="number"
-                min="1"
-                placeholder="可选：绑定 entryId（入库消红点）"
-                class="w-48 rounded border border-border bg-bg px-2 py-1 text-xs"
-                data-test="manual-entry-input"
-              />
+                class="min-w-[14rem] max-w-md rounded border border-border bg-bg px-2 py-1 text-xs"
+                aria-label="关联雷达净缺失条目"
+                :disabled="!manualBinding(item).creatorId || manualCandidateState(item).loading"
+                data-test="manual-entry-select"
+                @change="manualBinding(item).autoMatched = false"
+              >
+                <option :value="0">
+                  {{ manualCandidateState(item).loading ? '加载净缺失条目中...' : '不绑定雷达条目（仅入库）' }}
+                </option>
+                <option
+                  v-for="entry in manualCandidateState(item).entries"
+                  :key="entry.entryId"
+                  :value="entry.entryId"
+                >
+                  {{ formatManualEntryOption(entry) }}
+                </option>
+              </select>
               <button
                 type="button"
                 class="btn-primary px-2.5 py-1 text-xs"
@@ -307,6 +320,20 @@
               >
                 绑定并安全解包
               </button>
+              <span
+                v-if="manualBinding(item).autoMatched && manualBinding(item).entryId > 0"
+                class="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[0.7rem] text-emerald-700 dark:text-emerald-300"
+                data-test="manual-entry-auto-match-hint"
+              >
+                已按文件名编号自动匹配唯一净缺失条目
+              </span>
+              <span
+                v-else-if="manualBinding(item).creatorId > 0 && !manualCandidateState(item).loading && manualCandidateState(item).loaded && manualCandidateState(item).entries.length === 0"
+                class="text-[0.7rem] text-muted"
+                data-test="manual-entry-empty-hint"
+              >
+                {{ manualCandidateState(item).error || '该博主在此来源暂无待补净缺失，可直接仅入库' }}
+              </span>
             </div>
           </div>
         </div>
@@ -492,6 +519,7 @@ import {
   cancelUpstreamStagingBatch,
   executeUpstreamUnpackBatch,
   executeUpstreamUnpackItem,
+  fetchCreatorReconciliation,
   fetchUpstreamDeliveries,
   fetchUpstreamStagingBatches,
   fetchUpstreamUnpackJobs,
@@ -504,6 +532,7 @@ import {
   saveUpstreamUnpackSettings,
   scanUpstreamUnpackInbox,
   validateUpstreamUnpackEnv,
+  type ReconciledUpstreamEntry,
   type ScannedManualArchiveItem,
   type ScannedStagingArchiveItem,
   type UpstreamDeliveryCacheView,
@@ -550,7 +579,26 @@ const passwordForm = reactive({
   password: ''
 });
 
-const manualBindings = reactive<Record<string, { source: string; creatorId: number; entryId?: number }>>({});
+const manualBindings = reactive<
+  Record<string, { source: string; creatorId: number; entryId: number; autoMatched: boolean }>
+>({});
+
+interface ManualReconciliationCacheEntry {
+  loading: boolean;
+  loaded: boolean;
+  error: string;
+  entries: ReconciledUpstreamEntry[];
+}
+
+const manualReconciliations = reactive<Record<string, ManualReconciliationCacheEntry>>({});
+const inflightReconciliationRequests = new Map<string, Promise<void>>();
+
+const EMPTY_MANUAL_CANDIDATES: ManualReconciliationCacheEntry = {
+  loading: false,
+  loaded: false,
+  error: '',
+  entries: []
+};
 
 const unprocessedStagingItems = computed(() =>
   (scanResult.value?.stagingItems ?? []).filter((item) => !item.alreadyProcessed)
@@ -567,10 +615,138 @@ function manualBinding(item: ScannedManualArchiveItem) {
     manualBindings[item.archivePath] = {
       source: item.inferredSource || 'ecytt',
       creatorId: item.inferredCreatorId ?? 0,
-      entryId: undefined
+      entryId: 0,
+      autoMatched: false
     };
   }
   return manualBindings[item.archivePath]!;
+}
+
+function reconciliationCacheKey(source: string, creatorId: number): string {
+  return `${source.trim().toLowerCase()}:${creatorId}`;
+}
+
+function manualCandidateState(item: ScannedManualArchiveItem): ManualReconciliationCacheEntry {
+  const binding = manualBinding(item);
+  if (!binding.creatorId || !binding.source) return EMPTY_MANUAL_CANDIDATES;
+  return manualReconciliations[reconciliationCacheKey(binding.source, binding.creatorId)] ?? EMPTY_MANUAL_CANDIDATES;
+}
+
+function extractArchiveOrderNumber(archiveName: string): number | null {
+  const stem = archiveName.trim().replace(/\.(?:7z|zip|rar)$/iu, '').trim();
+  if (!stem) return null;
+  const pureDigits = /^0*(\d{1,6})$/u.exec(stem);
+  if (pureDigits) {
+    const parsed = Number(pureDigits[1]);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+  const prefixed = /^(?:NO|VOL|EP)\.?\s*0*(\d{1,6})(?:\b|[^0-9]|$)/iu.exec(stem);
+  if (prefixed) {
+    const parsed = Number(prefixed[1]);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+function formatManualEntryOption(entry: ReconciledUpstreamEntry): string {
+  const orderText =
+    entry.sourceOrderLabel ||
+    (entry.sourceOrder != null ? `NO.${String(entry.sourceOrder).padStart(3, '0')}` : '未编号');
+  const titleText = entry.cleanTitle || entry.rawTitle;
+  const mediaText = entry.mediaSummary ? ` [${entry.mediaSummary}]` : '';
+  const statusText = entry.stagingStatus ? `（已在途：${entry.stagingStatus}）` : '';
+  return `${orderText} · ${titleText}${mediaText}${statusText}`;
+}
+
+async function ensureManualCandidatesLoaded(source: string, creatorId: number): Promise<ReconciledUpstreamEntry[]> {
+  if (!creatorId || !source) return [];
+  const key = reconciliationCacheKey(source, creatorId);
+  const existing = manualReconciliations[key];
+  if (existing?.loaded && !existing.loading) {
+    return existing.entries;
+  }
+  const inflight = inflightReconciliationRequests.get(key);
+  if (inflight) {
+    await inflight;
+    return manualReconciliations[key]?.entries ?? [];
+  }
+  manualReconciliations[key] = {
+    loading: true,
+    loaded: false,
+    error: '',
+    entries: []
+  };
+  const promise = (async () => {
+    try {
+      const rec = await fetchCreatorReconciliation(creatorId, source);
+      manualReconciliations[key] = {
+        loading: false,
+        loaded: true,
+        error: '',
+        entries: rec.buckets?.netMissing ?? []
+      };
+    } catch {
+      manualReconciliations[key] = {
+        loading: false,
+        loaded: true,
+        error: '该博主在此来源暂无雷达订阅，可直接仅入库',
+        entries: []
+      };
+    } finally {
+      inflightReconciliationRequests.delete(key);
+    }
+  })();
+  inflightReconciliationRequests.set(key, promise);
+  await promise;
+  return manualReconciliations[key]?.entries ?? [];
+}
+
+async function loadManualCandidatesAndAutoSelect(item: ScannedManualArchiveItem): Promise<void> {
+  if (item.alreadyProcessed) return;
+  const binding = manualBinding(item);
+  const targetSource = binding.source;
+  const targetCreatorId = binding.creatorId;
+  if (!targetCreatorId || !targetSource) return;
+
+  const entries = await ensureManualCandidatesLoaded(targetSource, targetCreatorId);
+  // Ensure user has not switched creator/source or already manually chosen an entry while awaiting.
+  if (binding.source !== targetSource || binding.creatorId !== targetCreatorId || binding.entryId > 0) {
+    return;
+  }
+  const orderNumber = extractArchiveOrderNumber(item.archiveName);
+  if (orderNumber === null) return;
+  const uniqueMatches = entries.filter((entry) => entry.sourceOrder === orderNumber && !entry.stagingStatus);
+  if (uniqueMatches.length === 1) {
+    binding.entryId = uniqueMatches[0]!.entryId;
+    binding.autoMatched = true;
+  }
+}
+
+function handleManualTargetChange(item: ScannedManualArchiveItem): void {
+  const binding = manualBinding(item);
+  binding.entryId = 0;
+  binding.autoMatched = false;
+  if (binding.creatorId > 0) {
+    void loadManualCandidatesAndAutoSelect(item);
+  }
+}
+
+function resetManualReconciliationCache(): void {
+  for (const key of Object.keys(manualReconciliations)) {
+    delete manualReconciliations[key];
+  }
+  inflightReconciliationRequests.clear();
+}
+
+function hydrateInferredManualCandidates(result: UpstreamUnpackScanResult | null): void {
+  if (!result) return;
+  for (const item of result.manualItems) {
+    if (item.alreadyProcessed) continue;
+    const binding = manualBinding(item);
+    if (binding.creatorId > 0) {
+      void loadManualCandidatesAndAutoSelect(item);
+    }
+  }
 }
 
 function batchStatusLabel(status: UpstreamStagingBatchView['status']): string {
@@ -676,7 +852,9 @@ async function handleScanInbox() {
   error.value = '';
   notice.value = '';
   try {
+    resetManualReconciliationCache();
     scanResult.value = await scanUpstreamUnpackInbox();
+    hydrateInferredManualCandidates(scanResult.value);
     notice.value = `扫描完成：匹配批次包 ${scanResult.value.stagingItems.length} 个，人工直放包 ${scanResult.value.manualItems.length} 个。`;
   } catch (err) {
     error.value = formatError(err);
@@ -756,7 +934,9 @@ async function handleUnpackManual(item: ScannedManualArchiveItem) {
 
 async function handleScanInboxQuiet() {
   try {
+    resetManualReconciliationCache();
     scanResult.value = await scanUpstreamUnpackInbox();
+    hydrateInferredManualCandidates(scanResult.value);
   } catch {
     // Ignore secondary scan failure after unpack.
   }

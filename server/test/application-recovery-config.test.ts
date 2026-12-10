@@ -178,6 +178,54 @@ it('protects unpacked and archive waiting roots and requires the local decryptio
   expect(service.config.instanceId).not.toContain(root);
 });
 
+it('P2-2: protects upstream unpackInboxRoot, default raw-inbox root, and requires upstream-unpack-passwords.key when non-empty vault entries exist', async () => {
+  fs.mkdirSync(path.join(root, 'db'));
+  const db = new DatabaseSync(path.join(root, 'db', 'gallery.sqlite'));
+  db.exec('CREATE TABLE app_settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)');
+  const customUnpackRoot = path.join(root, 'upstream-raw-inbox');
+  db.prepare('INSERT INTO app_settings VALUES(?,?)').run(
+    'upstream_unpack.settings.v1',
+    JSON.stringify({ unpackInboxRoot: customUnpackRoot, fileStableSeconds: 5 })
+  );
+  db.prepare('INSERT INTO app_settings VALUES(?,?)').run(
+    'upstream_unpack.passwords.v1',
+    JSON.stringify({ version: 1, entries: [] })
+  );
+  db.close();
+
+  const { createApplicationRecoveryService } = await import('../src/services/application-recovery-service.js');
+  const emptyVaultService = createApplicationRecoveryService();
+  expect(emptyVaultService.config.forbiddenRoots).toEqual(
+    expect.arrayContaining([customUnpackRoot, path.join(path.dirname(path.join(root, 'gallery')), 'cos待入库-原始')])
+  );
+  expect(emptyVaultService.config.requiredPrivateFiles).toEqual([]);
+
+  const db2 = new DatabaseSync(path.join(root, 'db', 'gallery.sqlite'));
+  db2
+    .prepare('UPDATE app_settings SET value = ? WHERE key = ?')
+    .run(
+      JSON.stringify({
+        version: 1,
+        entries: [
+          {
+            id: 'pw-1',
+            source: 'ecytt',
+            label: 'Synthetic',
+            updatedAt: '2026-12-10T00:00:00.000Z',
+            iv: 'a',
+            tag: 'b',
+            data: 'c'
+          }
+        ]
+      }),
+      'upstream_unpack.passwords.v1'
+    );
+  db2.close();
+
+  const populatedService = createApplicationRecoveryService();
+  expect(populatedService.config.requiredPrivateFiles).toContain('upstream-unpack-passwords.key');
+});
+
 it('reports necessary non-default process-only settings and missing explicit materials without their values', async () => {
   vi.stubEnv('NODE_ENV', 'production');
   vi.stubEnv('SERVER_HOST', '127.0.0.7');
