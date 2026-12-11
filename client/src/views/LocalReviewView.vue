@@ -37,6 +37,7 @@ import { RouterLink } from 'vue-router';
 import AdmissionErrorNotice from '../components/AdmissionErrorNotice.vue';
 import { vAdmissionDialog } from '../utils/admission-dialog';
 import { admissionReviewActionState, admissionReviewMessage } from '../utils/admission-execution-display';
+import { notifyAdmissionPipelineUpdated } from '../utils/admission-pipeline-events';
 import { useAdmissionRoute } from '../utils/admission-route';
 import * as api from '../api/local-review';
 import { RequestError } from '../api/http';
@@ -86,7 +87,7 @@ async function inspect(){
   catch(cause){if(current===generation&&!disposed)error.value=cause instanceof Error?cause.message:'检查提交失败';}
   finally{if(current===generation&&!disposed)busy.value=false;}
 }
-async function refresh(poll=false){if(!session.value)return;const current=generation,old=session.value.status;try{const result=await api.fetchLocalReviewSession(session.value.sessionId);if(current!==generation||disposed)return;reconcileRefreshedPreview(result);session.value=result;failures=0;if(result.confirmed)savePending(null);if((old!==result.status||!files.value)&&result.status!=='preparing')await loadFiles();schedule();}catch(cause){failures++;if(!poll||failures>=3)error.value=cause instanceof Error?cause.message:'状态读取失败';schedule();}}
+async function refresh(poll=false){if(!session.value)return;const current=generation,old=session.value.status;try{const result=await api.fetchLocalReviewSession(session.value.sessionId);if(current!==generation||disposed)return;reconcileRefreshedPreview(result);session.value=result;failures=0;if(result.confirmed)savePending(null);if(old!=='completed'&&result.status==='completed')notifyAdmissionPipelineUpdated({sourceTab:'local',reason:'local_review_completed'});if((old!==result.status||!files.value)&&result.status!=='preparing')await loadFiles();schedule();}catch(cause){failures++;if(!poll||failures>=3)error.value=cause instanceof Error?cause.message:'状态读取失败';schedule();}}
 async function refreshPreview(){
   if(!session.value||busy.value||filesLoading.value||session.value.confirmed||session.value.status!=='ready'||!previewNeedsRefresh.value)return;
   const current=generation,id=session.value.sessionId,refreshKey=key('refresh');busy.value=true;error.value='';showConfirm.value=false;stopPoll();

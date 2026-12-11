@@ -19,7 +19,7 @@
           v-if="radarNetMissing > 0"
           class="inline-flex min-w-[1.15rem] items-center justify-center rounded-full bg-red-500 px-1.5 py-0.5 text-[0.7rem] font-bold leading-none text-white"
           data-test="radar-net-missing-badge"
-          :title="`当前已收录追更博主有 ${radarNetMissing} 套净缺失待补（不含未开坑名单与已忽略项）`"
+          :title="radarBadgeTitle"
         >{{ radarNetMissing > 99 ? '99+' : radarNetMissing }}</span>
       </RouterLink>
       <RouterLink
@@ -30,6 +30,19 @@
         data-test="nav-tab-staging"
       >
         <span>转存与解包</span>
+        <span
+          v-if="stagingInFlightCount > 0"
+          class="inline-flex min-w-[1.15rem] items-center justify-center rounded-full bg-sky-600 px-1.5 py-0.5 text-[0.7rem] font-bold leading-none text-white"
+          data-test="staging-in-flight-badge"
+          :title="`当前有 ${stagingInFlightCount} 套正在转存或待解包`"
+        >{{ stagingInFlightCount > 99 ? '99+' : stagingInFlightCount }}</span>
+        <span
+          v-if="hasStagingAlert"
+          class="inline-block h-2 w-2 rounded-full bg-amber-500 ring-2 ring-amber-500/30"
+          data-test="staging-alert-dot"
+          :aria-label="stagingAlertTitle"
+          :title="stagingAlertTitle"
+        />
       </RouterLink>
       <RouterLink
         :to="localLocation"
@@ -39,6 +52,12 @@
         data-test="nav-tab-local"
       >
         <span>本地入库</span>
+        <span
+          v-if="unpackedReadyCount > 0"
+          class="inline-flex min-w-[1.15rem] items-center justify-center rounded-full bg-emerald-600 px-1.5 py-0.5 text-[0.7rem] font-bold leading-none text-white"
+          data-test="local-unpacked-ready-badge"
+          :title="`当前有 ${unpackedReadyCount} 套刚解包完成待确认本地入库`"
+        >{{ unpackedReadyCount > 99 ? '99+' : unpackedReadyCount }}</span>
       </RouterLink>
       <span class="h-4 w-px shrink-0 bg-border sm:ml-auto" aria-hidden="true" />
       <RouterLink
@@ -63,9 +82,14 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, RouterView, useRoute, type RouteLocationNormalizedLoaded } from 'vue-router';
 import { fetchUpstreamRadarSummary } from '../api/upstream-radar';
+import {
+  ADMISSION_PIPELINE_UPDATED_EVENT,
+  isInternalLegacyRadarEcho,
+  UPSTREAM_RADAR_UPDATED_EVENT,
+  updateSharedAdmissionPipelineState
+} from '../utils/admission-pipeline-events';
 import { admissionModule } from '../utils/creator-admission-navigation';
 
-const UPSTREAM_RADAR_UPDATED_EVENT = 'cosgallery:upstream-radar-updated';
 const route = useRoute();
 const module = computed(() => admissionModule(route));
 const radarLocation = ref('/creator-admission/radar');
@@ -73,36 +97,79 @@ const stagingLocation = ref('/creator-admission/staging');
 const localLocation = ref('/creator-admission/local');
 const costuanLocation = ref('/creator-admission/costuan?workspace=source');
 const radarNetMissing = ref(0);
+const radarOwnedTotalMissing = ref(0);
+const stagingInFlightCount = ref(0);
+const stagingFailedCount = ref(0);
+const recycleFailedCount = ref(0);
+const unpackedReadyCount = ref(0);
+let badgeRequestSeq = 0;
 
-async function refreshRadarBadge() {
+const hasStagingAlert = computed(() => stagingFailedCount.value > 0 || recycleFailedCount.value > 0);
+const radarBadgeTitle = computed(() => {
+  const totalMissing = Math.max(radarNetMissing.value, radarOwnedTotalMissing.value);
+  const inFlightDelta = Math.max(0, totalMissing - radarNetMissing.value);
+  if (inFlightDelta > 0) {
+    return `当前已收录追更博主有 ${radarNetMissing.value} 套待安排新图（另有 ${inFlightDelta} 套已在转存/解包中，总未入库 ${totalMissing} 套；不含未开坑名单与已忽略项）`;
+  }
+  return `当前已收录追更博主有 ${radarNetMissing.value} 套净缺失待补（不含未开坑名单与已忽略项）`;
+});
+const stagingAlertTitle = computed(() => {
+  const parts: string[] = [];
+  if (stagingFailedCount.value > 0) parts.push(`转存失败 ${stagingFailedCount.value} 项`);
+  if (recycleFailedCount.value > 0) parts.push(`原包回收失败 ${recycleFailedCount.value} 项`);
+  return parts.join(' · ') || '转存与解包异常提醒';
+});
+
+async function refreshPipelineBadges() {
+  const seq = ++badgeRequestSeq;
   try {
     const summary = await fetchUpstreamRadarSummary();
-    radarNetMissing.value = summary.actionableBadgeCount ?? summary.ownedNetMissing ?? summary.totalNetMissing;
+    if (seq !== badgeRequestSeq) return;
+    const totalOwned = summary.actionableBadgeCount ?? summary.ownedNetMissing ?? summary.totalNetMissing;
+    const unscheduled = summary.pipeline?.unscheduledOwnedNetMissing ?? totalOwned;
+    const inFlight = summary.pipeline?.stagingInFlightCount ?? 0;
+    const failedStaging = summary.pipeline?.stagingFailedCount ?? 0;
+    const failedRecycle = summary.pipeline?.recycleFailedCount ?? 0;
+    const unpackedReady = summary.pipeline?.unpackedReadyCount ?? 0;
+
+    radarNetMissing.value = unscheduled;
+    radarOwnedTotalMissing.value = totalOwned;
+    stagingInFlightCount.value = inFlight;
+    stagingFailedCount.value = failedStaging;
+    recycleFailedCount.value = failedRecycle;
+    unpackedReadyCount.value = unpackedReady;
+
+    updateSharedAdmissionPipelineState({
+      unscheduledOwnedNetMissing: unscheduled,
+      stagingInFlightCount: inFlight,
+      stagingFailedCount: failedStaging,
+      recycleFailedCount: failedRecycle,
+      unpackedReadyCount: unpackedReady
+    });
   } catch {
     // Non-blocking badge fetch; never interrupts local or Costuan admission flows.
   }
 }
 
-const handleRadarUpdated = (event: Event) => {
-  const detail = (event as CustomEvent<{ actionableBadgeCount?: unknown; totalNetMissing?: unknown }>).detail;
-  if (detail && typeof detail.actionableBadgeCount === 'number' && Number.isFinite(detail.actionableBadgeCount)) {
-    radarNetMissing.value = detail.actionableBadgeCount;
-    return;
-  }
-  if (detail && typeof detail.totalNetMissing === 'number' && Number.isFinite(detail.totalNetMissing)) {
-    radarNetMissing.value = detail.totalNetMissing;
-    return;
-  }
-  void refreshRadarBadge();
+const handlePipelineUpdated = () => {
+  void refreshPipelineBadges();
+};
+
+const handleLegacyRadarUpdated = () => {
+  if (isInternalLegacyRadarEcho()) return;
+  void refreshPipelineBadges();
 };
 
 onMounted(() => {
-  void refreshRadarBadge();
-  window.addEventListener(UPSTREAM_RADAR_UPDATED_EVENT, handleRadarUpdated);
+  void refreshPipelineBadges();
+  window.addEventListener(ADMISSION_PIPELINE_UPDATED_EVENT, handlePipelineUpdated);
+  window.addEventListener(UPSTREAM_RADAR_UPDATED_EVENT, handleLegacyRadarUpdated);
 });
 
 onUnmounted(() => {
-  window.removeEventListener(UPSTREAM_RADAR_UPDATED_EVENT, handleRadarUpdated);
+  badgeRequestSeq += 1;
+  window.removeEventListener(ADMISSION_PIPELINE_UPDATED_EVENT, handlePipelineUpdated);
+  window.removeEventListener(UPSTREAM_RADAR_UPDATED_EVENT, handleLegacyRadarUpdated);
 });
 
 // Only this mounted container's tab state; explicit links always take precedence.

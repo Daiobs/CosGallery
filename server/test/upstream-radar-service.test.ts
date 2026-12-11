@@ -20,7 +20,7 @@ import { inspectCreatorDeletion } from '../src/services/managed-creator-deletion
 import { ResourceCatalogBuilder } from '../src/services/resource-catalog-builder.js';
 import { ResourceCatalogReadModel } from '../src/services/resource-catalog-read-model.js';
 import { SourceEvidenceService } from '../src/services/source-evidence-service.js';
-import { UpstreamRadarService } from '../src/services/upstream/upstream-radar-service.js';
+import { invalidateUpstreamRadarCache, UpstreamRadarService } from '../src/services/upstream/upstream-radar-service.js';
 import {
   detectFrequentSubscriptionAliasPrefixes,
   extractDateSignature,
@@ -2090,6 +2090,140 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
       expect(() =>
         service.ignoreEntries(1, { source: 'ecytt', ignoreBeforeOrder: 50, ignoreAllCurrentNetMissing: true })
       ).toThrow();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('Phase 2: getSummary().pipeline computes strict mutually exclusive partition (Guardrail 2), handles 0-work/ignored/cancel/deep-copy/missing-000040', () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      const now = '2026-12-11T00:00:00.000Z';
+
+      // Creator 1: owned (has local work)
+      // Creator 2: roster_only (0 local works)
+      db.prepare(
+        `INSERT INTO archive_catalog_creators(id, canonical_name, normalized_name, seed_source, seed_source_creator_id, is_active)
+         VALUES(1, 'SynthOwnedP2', 'synthownedp2', 'fixture', 'p2-1', 1),
+               (2, 'SynthRosterP2', 'synthrosterp2', 'fixture', 'p2-2', 1)`
+      ).run();
+      db.prepare(`INSERT INTO folders(id, slug, name, folder_path, role) VALUES(1, 'synthownedp2', 'SynthOwnedP2', 'SynthOwnedP2', 'normal')`).run();
+      db.prepare(
+        `INSERT INTO archive_catalog_local_creator_folders(id, volume_id, creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, scanned_at, is_active)
+         VALUES(1, 1, 1, 1, 'R:/gallery', 'SynthOwnedP2', 'R:/gallery/SynthOwnedP2', 'SynthOwnedP2', 'matched', ?, 1)`
+      ).run(now);
+      db.prepare(`INSERT INTO archive_catalog_works(id, creator_id, display_title) VALUES(101, 1, 'NO.001 已有作品')`).run();
+      db.prepare(
+        `INSERT INTO archive_catalog_local_works(id, local_creator_folder_id, work_id, relative_path, absolute_path, folder_name, image_count, video_count, match_status, scanned_at, is_active)
+         VALUES(1001, 1, 101, 'NO.001 已有作品', 'R:/gallery/SynthOwnedP2/NO.001 已有作品', 'NO.001 已有作品', 10, 0, 'matched', ?, 1)`
+      ).run(now);
+
+      const service = new UpstreamRadarService(db, { dnsLookupImpl: publicDns });
+      service.updateSourceConfig('ecytt', { mirrorDomains: ['upstream-wp.example'] });
+      const bound = service.commitBatchBindings('ecytt', {
+        bindings: [
+          { wpPostId: 9601, creatorId: 1, collectionTitle: 'SynthOwnedP2 合集' },
+          { wpPostId: 9602, creatorId: 2, collectionTitle: 'SynthRosterP2 合集' }
+        ]
+      });
+      const subOwned = bound.subscriptionIds[0]!;
+      const subRoster = bound.subscriptionIds[1]!;
+
+      const insertEntry = db.prepare(
+        `INSERT INTO upstream_catalog_entries(subscription_id, source, entry_key, source_order, source_order_label, raw_title, clean_title, content_hash, metadata_json)
+         VALUES(?, 'ecytt', ?, ?, ?, ?, ?, ?, ?)`
+      );
+      // Owned creator: 4 netMissing entries + 1 ignored entry
+      const eUnscheduled = Number(insertEntry.run(subOwned, 'ord:10', 10, 'NO.010', 'NO.010 未建批新更', '未建批新更', 'p2-h10', '{}').lastInsertRowid);
+      const eStaged = Number(insertEntry.run(subOwned, 'ord:11', 11, 'NO.011', 'NO.011 已转存新更', '已转存新更', 'p2-h11', '{}').lastInsertRowid);
+      const eFailed = Number(insertEntry.run(subOwned, 'ord:12', 12, 'NO.012', 'NO.012 转存失败新更', '转存失败新更', 'p2-h12', '{}').lastInsertRowid);
+      const eUnpacked = Number(insertEntry.run(subOwned, 'ord:13', 13, 'NO.013', 'NO.013 已解包待入库', '已解包待入库', 'p2-h13', '{}').lastInsertRowid);
+      const eIgnored = Number(
+        insertEntry.run(subOwned, 'ord:14', 14, 'NO.014', 'NO.014 已忽略条目', '已忽略条目', 'p2-h14', JSON.stringify({ ignoredAt: now, ignoredReason: '手动跳过' })).lastInsertRowid
+      );
+      // Roster-only (0-work) creator: 2 netMissing entries, BOTH scheduled into staging
+      const eRoster1 = Number(insertEntry.run(subRoster, 'ord:1', 1, 'NO.001', 'NO.001 名单甲', '名单甲', 'p2-r1', '{}').lastInsertRowid);
+      const eRoster2 = Number(insertEntry.run(subRoster, 'ord:2', 2, 'NO.002', 'NO.002 名单乙', '名单乙', 'p2-r2', '{}').lastInsertRowid);
+      expect(eUnscheduled).toBeGreaterThan(0);
+
+      // Active staging batch with mixed task statuses + roster_only tasks + ignored entry task
+      db.prepare(
+        `INSERT INTO upstream_staging_batches(id, cloud_root_path, local_unpack_inbox_root, status, created_at, updated_at)
+         VALUES('batch-p2-active', '/cos待入库总汇', 'R:/inbox', 'staging', ?, ?)`
+      ).run(now, now);
+      const insertTask = db.prepare(
+        `INSERT INTO upstream_staging_tasks(batch_id, subscription_id, entry_id, creator_id, source, source_collection_id, source_order, expected_remote_filename, cloud_target_relative_dir, status, created_at, updated_at)
+         VALUES('batch-p2-active', ?, ?, ?, 'ecytt', 'post:9601', ?, ?, 'ecytt__Synth', ?, ?, ?)`
+      );
+      const tStaged = Number(insertTask.run(subOwned, eStaged, 1, 11, '011', 'staged', now, now).lastInsertRowid);
+      insertTask.run(subOwned, eFailed, 1, 12, '012', 'failed', now, now);
+      const tUnpacked = Number(insertTask.run(subOwned, eUnpacked, 1, 13, '013', 'unpacked', now, now).lastInsertRowid);
+      // Task pointing at ignored owned entry + 2 tasks for 0-work roster_only creator (must NOT make unscheduledOwnedNetMissing negative or double-subtract!)
+      insertTask.run(subOwned, eIgnored, 1, 14, '014', 'pending', now, now);
+      insertTask.run(subRoster, eRoster1, 2, 1, '001', 'pending', now, now);
+      insertTask.run(subRoster, eRoster2, 2, 2, '002', 'claimed', now, now);
+      expect(tStaged).toBeGreaterThan(0);
+
+      // Unpack jobs: 1 staging-linked 'unpacked' + 1 manual direct-drop 'unpacked' + 1 ingested with recycle 'failed'
+      const insertJob = db.prepare(
+        `INSERT INTO upstream_unpack_jobs(staging_task_id, subscription_id, entry_id, creator_id, source, source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256, waiting_parent_name, waiting_work_dir_name, status, cleanup_status, created_at, updated_at)
+         VALUES(?, ?, ?, 1, 'ecytt', ?, ?, 1024, 1700000000000, 'sha-synth', 'SynthOwnedP2', ?, ?, ?, ?, ?)`
+      );
+      insertJob.run(tUnpacked, subOwned, eUnpacked, 'R:/inbox/013.7z', '013.7z', 'NO.013 已解包待入库', 'unpacked', 'not_ready', now, now);
+      insertJob.run(null, null, null, 'R:/inbox/manual-extra.7z', 'manual-extra.7z', '手工直放新套', 'unpacked', 'not_ready', now, now);
+      insertJob.run(null, null, null, 'R:/inbox/old-ingested.7z', 'old-ingested.7z', '历史已入库套', 'ingested', 'failed', now, now);
+
+      const summary = service.getSummary();
+      expect(summary.actionableBadgeCount).toBe(4); // all 4 owned netMissing (backward-compatible)
+      expect(summary.pipeline).toEqual({
+        // Strictly only eUnscheduled (eStaged, eFailed, eUnpacked excluded; eIgnored & eRoster1/2 do NOT over-subtract!)
+        unscheduledOwnedNetMissing: 1,
+        // staged + failed + pending(ignored) + pending(roster1) + claimed(roster2) = 5 (unpacked excluded!)
+        stagingInFlightCount: 5,
+        stagingFailedCount: 1,
+        recycleFailedCount: 1,
+        // 1 staging unpacked + 1 manual unpacked = 2
+        unpackedReadyCount: 2
+      });
+
+      // Cache deep-copy protection: caller mutating returned pipeline must NOT pollute cached snapshot
+      summary.pipeline!.unscheduledOwnedNetMissing = 999;
+      summary.pipeline!.unpackedReadyCount = 888;
+      const cached = service.getSummary();
+      expect(cached.pipeline).toEqual({
+        unscheduledOwnedNetMissing: 1,
+        stagingInFlightCount: 5,
+        stagingFailedCount: 1,
+        recycleFailedCount: 1,
+        unpackedReadyCount: 2
+      });
+
+      // Cancelling the batch immediately returns all scheduled owned entries back to Tab 1!
+      db.prepare(`UPDATE upstream_staging_batches SET status = 'cancelled', updated_at = ? WHERE id = 'batch-p2-active'`).run(now);
+      db.prepare(`UPDATE upstream_staging_tasks SET status = 'cancelled', updated_at = ? WHERE batch_id = 'batch-p2-active'`).run(now);
+      invalidateUpstreamRadarCache();
+
+      const afterCancel = service.getSummary();
+      expect(afterCancel.pipeline).toEqual({
+        unscheduledOwnedNetMissing: 4,
+        stagingInFlightCount: 0,
+        stagingFailedCount: 0,
+        recycleFailedCount: 1,
+        unpackedReadyCount: 2
+      });
+
+      // Minimal DB compatibility: gracefully works even when 000040 staging/unpack tables do not exist
+      db.exec('DROP TABLE upstream_unpack_jobs; DROP TABLE upstream_staging_tasks; DROP TABLE upstream_staging_batches;');
+      invalidateUpstreamRadarCache();
+      const withoutTables = service.getSummary();
+      expect(withoutTables.pipeline).toEqual({
+        unscheduledOwnedNetMissing: 4,
+        stagingInFlightCount: 0,
+        stagingFailedCount: 0,
+        recycleFailedCount: 0,
+        unpackedReadyCount: 0
+      });
     } finally {
       db.close();
     }

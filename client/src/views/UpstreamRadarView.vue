@@ -271,7 +271,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 
 import {
@@ -310,6 +310,10 @@ import RadarSourceConfigModal from '../components/upstream/RadarSourceConfigModa
 import UpstreamModalShell from '../components/upstream/UpstreamModalShell.vue';
 import { useAdmissionRoute } from '../utils/admission-route';
 import {
+  getAdmissionPipelineDirtyVersion,
+  notifyAdmissionPipelineUpdated
+} from '../utils/admission-pipeline-events';
+import {
   findDuplicateLocalWorkIds,
   formatTime,
   isOwnedItem,
@@ -317,20 +321,17 @@ import {
   parseTimestampMs
 } from '../utils/upstream-radar-formatters';
 
-const UPSTREAM_RADAR_UPDATED_EVENT = 'cosgallery:upstream-radar-updated';
 const MAX_CONFIRM_BATCH_SIZE = 500;
 
 // Guardrail 3: KeepAlive route scope isolation
 useAdmissionRoute('upstream-radar');
+let seenPipelineDirtyVersion = getAdmissionPipelineDirtyVersion('radar');
 
 function emitRadarUpdated(actionableBadgeCount?: number) {
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(
-      new CustomEvent(UPSTREAM_RADAR_UPDATED_EVENT, {
-        detail: typeof actionableBadgeCount === 'number' ? { totalNetMissing: actionableBadgeCount } : undefined
-      })
-    );
-  }
+  notifyAdmissionPipelineUpdated({
+    sourceTab: 'radar',
+    legacyRadarDetail: typeof actionableBadgeCount === 'number' ? { totalNetMissing: actionableBadgeCount } : undefined
+  });
 }
 
 const selectedSource = ref('ecytt');
@@ -535,6 +536,7 @@ async function loadAll() {
     sources.value = srcRes.sources;
     overview.value = ovRes.items;
     hasLoadedOnce.value = true;
+    seenPipelineDirtyVersion = getAdmissionPipelineDirtyVersion('radar');
 
     if (activeCreatorGroup.value === 'owned' && ownedOverviewItems.value.length === 0 && rosterOnlyOverviewItems.value.length > 0) {
       activeCreatorGroup.value = 'roster_only';
@@ -1214,6 +1216,14 @@ onMounted(() => {
     document.addEventListener('keydown', handleDocumentKeydown);
   }
   void Promise.all([loadAll(), loadStagingBatchesQuiet()]);
+});
+
+onActivated(() => {
+  const nextDirty = getAdmissionPipelineDirtyVersion('radar');
+  if (nextDirty !== seenPipelineDirtyVersion && !busy.value) {
+    seenPipelineDirtyVersion = nextDirty;
+    void Promise.all([loadAll(), loadStagingBatchesQuiet()]);
+  }
 });
 
 onDeactivated(() => {

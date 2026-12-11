@@ -119,7 +119,7 @@
           </button>
           <RouterLink
             v-else-if="nextStepHint(batch).action === 'local-admission'"
-            :to="{ name: 'local-admission-workspace' }"
+            :to="{ name: 'local-admission-workspace', query: { from: 'unpack' } }"
             class="btn-primary px-2.5 py-1 text-xs no-underline"
             :data-test="`batch-card-local-link-${batch.id}`"
           >

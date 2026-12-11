@@ -364,6 +364,14 @@ export interface UpstreamRadarOverviewItem {
   counts: CreatorReconciliationResult['counts'];
 }
 
+export interface UpstreamRadarPipelineSummary {
+  unscheduledOwnedNetMissing: number;
+  stagingInFlightCount: number;
+  stagingFailedCount: number;
+  recycleFailedCount: number;
+  unpackedReadyCount: number;
+}
+
 export interface UpstreamRadarSummary {
   enabledSources: number;
   subscribedCreators: number;
@@ -382,6 +390,7 @@ export interface UpstreamRadarSummary {
   totalIgnored: number;
   circuitOpenCount: number;
   lastSyncedAt: string | null;
+  pipeline?: UpstreamRadarPipelineSummary;
 }
 
 export interface ConfirmLegacyCoverageReceipt {
@@ -687,9 +696,14 @@ interface CachedUpstreamEntry<T> {
   value: T;
 }
 
+interface CachedOverviewPayload {
+  items: UpstreamRadarOverviewItem[];
+  ownedNetMissingEntryIds: number[];
+}
+
 interface UpstreamDbReadCache {
   summary?: CachedUpstreamEntry<UpstreamRadarSummary>;
-  overviewBySource: Map<string, CachedUpstreamEntry<UpstreamRadarOverviewItem[]>>;
+  overviewBySource: Map<string, CachedUpstreamEntry<CachedOverviewPayload>>;
 }
 
 let upstreamRadarWriteVersion = 0;
@@ -764,6 +778,7 @@ function computeLocalDirectoryFingerprint(
 
 export class UpstreamRadarService {
   private static readonly activeSyncs = new Map<string, Promise<UpstreamSyncResult>>();
+  private lastOwnedNetMissingEntryIds: number[] = [];
 
   constructor(
     private readonly db: DatabaseSync = databaseManager.connection,
@@ -2157,6 +2172,7 @@ export class UpstreamRadarService {
       collectionUrl: string | null;
       localWorkCount: number;
       counts: CreatorReconciliationResult['counts'];
+      netMissingEntryIds: number[];
       buckets?: CreatorReconciliationResult['buckets'];
     }
   > {
@@ -2166,6 +2182,7 @@ export class UpstreamRadarService {
         collectionUrl: string | null;
         localWorkCount: number;
         counts: CreatorReconciliationResult['counts'];
+        netMissingEntryIds: number[];
         buckets?: CreatorReconciliationResult['buckets'];
       }
     >();
@@ -2578,6 +2595,7 @@ export class UpstreamRadarService {
       likelyOwnedOtherSourceOnlyCount: number;
       likelyOwnedAmbiguousCount: number;
       netMissingCount: number;
+      netMissingEntryIds: number[];
       netMissingOrders: Array<number | null>;
       ignoredCount: number;
       hwmIgnoredCount: number;
@@ -2657,6 +2675,7 @@ export class UpstreamRadarService {
           likelyOwnedAmbiguousCount: 0,
           netMissingCount: 0,
           netMissingOrders: [],
+          netMissingEntryIds: [],
           ignoredCount: 0,
           hwmIgnoredCount: 0,
           pendingExactDecisions: [],
@@ -2672,6 +2691,7 @@ export class UpstreamRadarService {
         // Fast path for 0-work roster-only subscriptions: zero title parsing/profile building needed!
         let netMissingCount = 0;
         const netMissingOrders: Array<number | null> = [];
+        const netMissingEntryIds: number[] = [];
         let ignoredCount = 0;
         let hwmIgnoredCount = 0;
         const detailDecisions: PendingDetailDecision[] | undefined = options.includeBuckets ? [] : undefined;
@@ -2696,6 +2716,7 @@ export class UpstreamRadarService {
           } else {
             netMissingCount += 1;
             netMissingOrders.push(entry.source_order);
+            netMissingEntryIds.push(entry.id);
             detailDecisions?.push({ kind: 'net_missing', entry, fallbackMedia });
           }
         }
@@ -2711,6 +2732,7 @@ export class UpstreamRadarService {
           likelyOwnedAmbiguousCount: 0,
           netMissingCount,
           netMissingOrders,
+          netMissingEntryIds,
           ignoredCount,
           hwmIgnoredCount,
           pendingExactDecisions: [],
@@ -2851,6 +2873,7 @@ export class UpstreamRadarService {
       let likelyOwnedOtherSourceOnlyCount = 0;
       let likelyOwnedAmbiguousCount = 0;
       let netMissingCount = 0;
+      const netMissingEntryIds: number[] = [];
       const netMissingOrders: Array<number | null> = [];
       let ignoredCount = 0;
       let hwmIgnoredCount = 0;
@@ -3376,6 +3399,7 @@ export class UpstreamRadarService {
         }
 
         netMissingCount += 1;
+        netMissingEntryIds.push(u.entry.id);
         netMissingOrders.push(u.entry.source_order);
         if (detailDecisionsByIdx) {
           detailDecisionsByIdx[u.idx] = {
@@ -3401,6 +3425,7 @@ export class UpstreamRadarService {
         likelyOwnedOtherSourceOnlyCount,
         likelyOwnedAmbiguousCount,
         netMissingCount,
+        netMissingEntryIds,
         netMissingOrders,
         ignoredCount,
         hwmIgnoredCount,
@@ -3689,6 +3714,7 @@ export class UpstreamRadarService {
           netMissingHistoricalCount,
           hwmIgnoredCount: state.hwmIgnoredCount
         },
+        netMissingEntryIds: state.netMissingEntryIds,
         ...(buckets ? { buckets } : {})
       });
     }
@@ -3697,7 +3723,18 @@ export class UpstreamRadarService {
   }
 
   getOverview(source?: string, ttlMs = DEFAULT_UPSTREAM_SUMMARY_CACHE_TTL_MS): UpstreamRadarOverviewItem[] {
-    if (!tableExists(this.db, 'upstream_subscriptions')) return [];
+    const snapshot = this.getOverviewInternal(source, ttlMs);
+    if (!source) {
+      this.lastOwnedNetMissingEntryIds = snapshot.ownedNetMissingEntryIds;
+    }
+    return snapshot.items;
+  }
+
+  private getOverviewInternal(
+    source?: string,
+    ttlMs = DEFAULT_UPSTREAM_SUMMARY_CACHE_TTL_MS
+  ): CachedOverviewPayload {
+    if (!tableExists(this.db, 'upstream_subscriptions')) return { items: [], ownedNetMissingEntryIds: [] };
     const filterSource = source ? this.requireAdapter(source).source : undefined;
     const cacheKey = filterSource ?? '*';
     const inTransaction = (this.db as DatabaseSync & { isTransaction?: boolean }).isTransaction !== false;
@@ -3717,7 +3754,10 @@ export class UpstreamRadarService {
       ) {
         const markers = readSqliteChangeMarkers(this.db);
         if (markers.dataVersion === cached.dataVersion && markers.totalChanges === cached.totalChanges) {
-          return cached.value.map((item) => ({ ...item, counts: { ...item.counts } }));
+          return {
+            items: cached.value.items.map((item) => ({ ...item, counts: { ...item.counts } })),
+            ownedNetMissingEntryIds: [...cached.value.ownedNetMissingEntryIds]
+          };
         }
       }
       // If unfiltered overview '*' is already warmly cached, filter in memory with zero SQL!
@@ -3731,9 +3771,12 @@ export class UpstreamRadarService {
         ) {
           const markers = readSqliteChangeMarkers(this.db);
           if (markers.dataVersion === allCached.dataVersion && markers.totalChanges === allCached.totalChanges) {
-            return allCached.value
-              .filter((item) => item.source === filterSource)
-              .map((item) => ({ ...item, counts: { ...item.counts } }));
+            return {
+              items: allCached.value.items
+                .filter((item) => item.source === filterSource)
+                .map((item) => ({ ...item, counts: { ...item.counts } })),
+              ownedNetMissingEntryIds: []
+            };
           }
         }
       }
@@ -3766,8 +3809,15 @@ export class UpstreamRadarService {
     const activeSubs = rows.filter((sub) => Boolean(getUpstreamAdapter(sub.source)));
     const batchResults = this.reconcileSubscriptionsBatch(activeSubs, configBySource, { includeBuckets: false });
 
+    const ownedNetMissingEntryIds: number[] = [];
     const items: UpstreamRadarOverviewItem[] = activeSubs.map((sub) => {
       const reconciled = batchResults.get(sub.id)!;
+      const trackingGroup = reconciled.localWorkCount > 0 ? 'owned' : 'roster_only';
+      if (trackingGroup === 'owned' && reconciled.netMissingEntryIds.length > 0) {
+        for (const entryId of reconciled.netMissingEntryIds) {
+          ownedNetMissingEntryIds.push(entryId);
+        }
+      }
       return {
         subscriptionId: sub.id,
         source: sub.source,
@@ -3775,7 +3825,7 @@ export class UpstreamRadarService {
         creatorName: sub.creator_name,
         preference: sub.preference,
         localWorkCount: reconciled.localWorkCount,
-        trackingGroup: reconciled.localWorkCount > 0 ? 'owned' : 'roster_only',
+        trackingGroup,
         sourceCollectionId: sub.source_collection_id,
         wpPostId: sub.wp_post_id,
         collectionTitle: sub.collection_title,
@@ -3818,11 +3868,79 @@ export class UpstreamRadarService {
         dataVersion: markers.dataVersion,
         totalChanges: markers.totalChanges,
         expiresAt: now + ttlMs,
-        value: items.map((item) => ({ ...item, counts: { ...item.counts } }))
+        value: {
+          items: items.map((item) => ({ ...item, counts: { ...item.counts } })),
+          ownedNetMissingEntryIds: [...ownedNetMissingEntryIds]
+        }
       });
     }
 
-    return items;
+    return { items, ownedNetMissingEntryIds };
+  }
+
+  private computePipelineSummary(ownedNetMissingEntryIds: readonly number[]): UpstreamRadarPipelineSummary {
+    let unscheduledOwnedNetMissing = ownedNetMissingEntryIds.length;
+    let stagingInFlightCount = 0;
+    let stagingFailedCount = 0;
+    let recycleFailedCount = 0;
+    let unpackedReadyCount = 0;
+
+    if (tableExists(this.db, 'upstream_staging_tasks') && tableExists(this.db, 'upstream_staging_batches')) {
+      // Guardrail 2: strictly mutually exclusive entry-by-entry partition (never simple subtraction).
+      if (ownedNetMissingEntryIds.length > 0) {
+        const scheduledRows = this.db
+          .prepare(
+            `SELECT DISTINCT t.entry_id
+             FROM upstream_staging_tasks t
+             JOIN upstream_staging_batches b ON b.id = t.batch_id
+             WHERE b.status != 'cancelled'
+               AND t.status IN ('pending', 'claimed', 'staged', 'downloaded', 'unpacking', 'unpacked', 'failed')`
+          )
+          .all() as Array<{ entry_id: number }>;
+        const scheduledEntryIds = new Set(scheduledRows.map((row) => Number(row.entry_id)));
+        unscheduledOwnedNetMissing = 0;
+        for (const entryId of ownedNetMissingEntryIds) {
+          if (!scheduledEntryIds.has(entryId)) {
+            unscheduledOwnedNetMissing += 1;
+          }
+        }
+      }
+
+      const stagingRow = this.db
+        .prepare(
+          `SELECT
+             COUNT(*) AS inFlightCount,
+             COALESCE(SUM(CASE WHEN t.status = 'failed' THEN 1 ELSE 0 END), 0) AS failedCount
+           FROM upstream_staging_tasks t
+           JOIN upstream_staging_batches b ON b.id = t.batch_id
+           WHERE b.status NOT IN ('cancelled', 'completed')
+             AND t.status IN ('pending', 'claimed', 'staged', 'downloaded', 'unpacking', 'failed')`
+        )
+        .get() as { inFlightCount?: number; failedCount?: number } | undefined;
+      stagingInFlightCount = Number(stagingRow?.inFlightCount ?? 0);
+      stagingFailedCount = Number(stagingRow?.failedCount ?? 0);
+    }
+
+    if (tableExists(this.db, 'upstream_unpack_jobs')) {
+      const unpackRow = this.db
+        .prepare(
+          `SELECT
+             COALESCE(SUM(CASE WHEN status = 'unpacked' THEN 1 ELSE 0 END), 0) AS unpackedReadyCount,
+             COALESCE(SUM(CASE WHEN status = 'ingested' AND cleanup_status = 'failed' THEN 1 ELSE 0 END), 0) AS recycleFailedCount
+           FROM upstream_unpack_jobs`
+        )
+        .get() as { unpackedReadyCount?: number; recycleFailedCount?: number } | undefined;
+      unpackedReadyCount = Number(unpackRow?.unpackedReadyCount ?? 0);
+      recycleFailedCount = Number(unpackRow?.recycleFailedCount ?? 0);
+    }
+
+    return {
+      unscheduledOwnedNetMissing,
+      stagingInFlightCount,
+      stagingFailedCount,
+      recycleFailedCount,
+      unpackedReadyCount
+    };
   }
 
   getSummary(ttlMs = DEFAULT_UPSTREAM_SUMMARY_CACHE_TTL_MS): UpstreamRadarSummary {
@@ -3842,13 +3960,18 @@ export class UpstreamRadarService {
       ) {
         const markers = readSqliteChangeMarkers(this.db);
         if (markers.dataVersion === cached.dataVersion && markers.totalChanges === cached.totalChanges) {
-          return { ...cached.value };
+          return {
+            ...cached.value,
+            ...(cached.value.pipeline ? { pipeline: { ...cached.value.pipeline } } : {})
+          };
         }
       }
     }
 
     const sources = this.listSources();
+    this.lastOwnedNetMissingEntryIds = [];
     const overview = this.getOverview(undefined, ttlMs);
+    const ownedNetMissingEntryIds = this.lastOwnedNetMissingEntryIds;
     let ownedSubscribedCreators = 0;
     let rosterOnlySubscribedCreators = 0;
     let totalNetMissing = 0;
@@ -3888,6 +4011,8 @@ export class UpstreamRadarService {
       if (item.circuitBreakerTripped) circuitOpenCount += 1;
     }
 
+    const pipeline = this.computePipelineSummary(ownedNetMissingEntryIds);
+
     const value: UpstreamRadarSummary = {
       enabledSources: sources.filter((s) => s.enabled).length,
       subscribedCreators: overview.length,
@@ -3905,7 +4030,8 @@ export class UpstreamRadarService {
       ownedLikelyOwnedConfirmable,
       totalIgnored,
       circuitOpenCount,
-      lastSyncedAt
+      lastSyncedAt,
+      pipeline
     };
 
     if (!inTransaction && ttlMs > 0) {
@@ -3917,7 +4043,10 @@ export class UpstreamRadarService {
         dataVersion: markers.dataVersion,
         totalChanges: markers.totalChanges,
         expiresAt: now + ttlMs,
-        value: { ...value }
+        value: {
+          ...value,
+          ...(value.pipeline ? { pipeline: { ...value.pipeline } } : {})
+        }
       };
     }
 
