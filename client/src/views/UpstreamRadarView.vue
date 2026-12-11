@@ -207,6 +207,7 @@
     <RadarPendingFeedView
       v-if="viewMode === 'feed'"
       :feed="pendingFeed"
+      :feed-error="pendingFeedError"
       :loading="pendingFeedLoading || loading"
       :busy="busy"
       :has-configured-domain="hasConfiguredDomain"
@@ -441,9 +442,11 @@ const sources = ref<UpstreamSourceSummary[]>([]);
 const overview = ref<UpstreamRadarOverviewItem[]>([]);
 const pendingFeed = ref<UpstreamPendingFeedResult | null>(null);
 const pendingFeedLoading = ref(false);
+const pendingFeedError = ref('');
 const hasLoadedOnce = ref(false);
 const selectedCreatorId = ref<number | null>(null);
 const reconciliation = ref<CreatorReconciliationResult | null>(null);
+let selectCreatorSeq = 0;
 const confirmingRemoveSubId = ref<number | null>(null);
 const confirmingBatchRemoveRoster = ref(false);
 const confirmingIgnoreAllMissing = ref(false);
@@ -517,7 +520,7 @@ const cartHasOtherCreators = computed(
     [...cartSelection.value.values()].some((item) => item.creatorId !== selectedCreatorId.value)
 );
 
-function setViewMode(mode: RadarViewMode) {
+function setViewMode(mode: RadarViewMode, options?: { skipAutoSelect?: boolean }) {
   viewMode.value = mode;
   try {
     if (typeof localStorage !== 'undefined') {
@@ -526,7 +529,7 @@ function setViewMode(mode: RadarViewMode) {
   } catch {
     // Ignore storage write failures.
   }
-  if (mode === 'creators' && !reconciliation.value && filteredOverview.value.length > 0) {
+  if (mode === 'creators' && !options?.skipAutoSelect && !reconciliation.value && filteredOverview.value.length > 0) {
     const targetId =
       selectedCreatorId.value && filteredOverview.value.some((i) => i.creatorId === selectedCreatorId.value)
         ? selectedCreatorId.value
@@ -605,8 +608,9 @@ function pruneCartAgainstPendingFeed(feedResult: UpstreamPendingFeedResult | nul
 }
 
 function inspectCreatorFromFeed(creatorId: number) {
+  selectedCreatorId.value = creatorId;
   activeCreatorGroup.value = 'owned';
-  setViewMode('creators');
+  setViewMode('creators', { skipAutoSelect: true });
   void selectCreator(creatorId);
 }
 
@@ -723,6 +727,7 @@ const filteredOverview = computed(() => {
 
 watch(activeCreatorGroup, () => {
   confirmingBatchRemoveRoster.value = false;
+  if (viewMode.value !== 'creators') return;
   if (filteredOverview.value.length > 0 && !filteredOverview.value.some((i) => i.creatorId === selectedCreatorId.value)) {
     void selectCreator(filteredOverview.value[0]!.creatorId);
   }
@@ -745,6 +750,7 @@ async function loadStagingBatchesQuiet() {
 
 async function loadPendingFeedQuiet(): Promise<UpstreamPendingFeedResult | null> {
   pendingFeedLoading.value = true;
+  pendingFeedError.value = '';
   try {
     const res = await fetchUpstreamPendingFeed({
       source: selectedSource.value,
@@ -752,11 +758,13 @@ async function loadPendingFeedQuiet(): Promise<UpstreamPendingFeedResult | null>
     });
     if (res && Array.isArray(res.creators)) {
       pendingFeed.value = res;
+      pendingFeedError.value = '';
       pruneCartAgainstPendingFeed(res);
       return res;
     }
     return null;
-  } catch {
+  } catch (cause) {
+    pendingFeedError.value = cause instanceof Error ? cause.message : '加载待补新更总览失败';
     return null;
   } finally {
     pendingFeedLoading.value = false;
@@ -793,9 +801,11 @@ async function loadAll() {
             : candidates[0]!.creatorId;
         await selectCreator(targetId);
       } else {
+        selectCreatorSeq += 1;
         reconciliation.value = null;
       }
     } else {
+      selectCreatorSeq += 1;
       selectedCreatorId.value = null;
       reconciliation.value = null;
     }
@@ -807,12 +817,14 @@ async function loadAll() {
 }
 
 async function selectCreator(creatorId: number) {
+  const seq = ++selectCreatorSeq;
   selectedCreatorId.value = creatorId;
   confirmingRemoveSubId.value = null;
   confirmingIgnoreAllMissing.value = false;
   error.value = '';
   try {
     const nextRec = await fetchCreatorReconciliation(creatorId, selectedSource.value);
+    if (seq !== selectCreatorSeq) return;
     reconciliation.value = nextRec ? { ...nextRec } : null;
     if (nextRec && cartSelection.value.size > 0) {
       const validIds = new Set(
@@ -829,6 +841,7 @@ async function selectCreator(creatorId: number) {
       }
     }
   } catch (cause) {
+    if (seq !== selectCreatorSeq) return;
     error.value = cause instanceof Error ? cause.message : '读取博主对账详情失败';
   }
 }

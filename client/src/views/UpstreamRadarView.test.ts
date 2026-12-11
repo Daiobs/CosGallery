@@ -2277,4 +2277,255 @@ describe('UpstreamRadarView', () => {
 
     wrapper.unmount();
   });
+
+  it('Phase 3 Round 2 P1-1: inspecting non-first creator from feed issues exactly 1 reconciliation call and discards stale out-of-order responses', async () => {
+    localStorage.removeItem('cosgallery:radar-view-mode');
+
+    apiMocks.fetchUpstreamOverview.mockResolvedValue({
+      items: [
+        {
+          subscriptionId: 1,
+          source: 'ecytt',
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          preference: 'liked',
+          localWorkCount: 5,
+          trackingGroup: 'owned',
+          sourceCollectionId: 'post:7001',
+          wpPostId: 7001,
+          collectionTitle: 'SynthAlpha 合集',
+          declaredWorkCount: 2,
+          collectionUrl: 'https://upstream-wp.example/7001.html',
+          lastModifiedGmt: '2026-12-11T10:00:00',
+          lastUpdateNote: null,
+          lastSyncedAt: '2026-12-11T10:00:00.000Z',
+          circuitBreakerTripped: false,
+          circuitBreakerReason: null,
+          counts: { totalActiveEntries: 2, confirmedSatisfied: 0, likelyOwnedUnaccepted: 0, likelyOwnedConfirmable: 0, likelyOwnedOtherSourceOnly: 0, likelyOwnedAmbiguous: 0, netMissing: 1, totalLegacyCostuanCoMigrations: 0 }
+        },
+        {
+          subscriptionId: 2,
+          source: 'ecytt',
+          creatorId: 12,
+          creatorName: 'SynthBeta',
+          preference: null,
+          localWorkCount: 3,
+          trackingGroup: 'owned',
+          sourceCollectionId: 'post:7002',
+          wpPostId: 7002,
+          collectionTitle: 'SynthBeta 合集',
+          declaredWorkCount: 2,
+          collectionUrl: 'https://upstream-wp.example/7002.html',
+          lastModifiedGmt: '2026-12-11T09:00:00',
+          lastUpdateNote: null,
+          lastSyncedAt: '2026-12-11T09:00:00.000Z',
+          circuitBreakerTripped: false,
+          circuitBreakerReason: null,
+          counts: { totalActiveEntries: 2, confirmedSatisfied: 0, likelyOwnedUnaccepted: 0, likelyOwnedConfirmable: 0, likelyOwnedOtherSourceOnly: 0, likelyOwnedAmbiguous: 0, netMissing: 1, totalLegacyCostuanCoMigrations: 0 }
+        }
+      ]
+    });
+
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({
+      creators: [
+        {
+          subscriptionId: 1,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          localWorkCount: 5,
+          lastModifiedGmt: '2026-12-11T10:00:00',
+          lastUpdateNote: null,
+          reliableHighWaterMark: 10,
+          isUnbaselined: false,
+          totalNetMissing: 1,
+          unscheduledNetMissing: 1,
+          newNetMissingCount: 1,
+          historicalNetMissingCount: 0,
+          entries: [
+            {
+              entryId: 9501,
+              sourceOrder: 11,
+              sourceOrderLabel: 'NO.011',
+              cleanTitle: 'Alpha 新套',
+              mediaSummary: '30P 200MB',
+              declaredImages: 30,
+              declaredVideos: null,
+              declaredBytes: 209715200,
+              firstSeenAt: '2026-12-11T10:00:00.000Z',
+              isHistorical: false,
+              stagingStatus: null,
+              stagingBatchId: null,
+              isUpstreamPlaceholder: false
+            }
+          ]
+        },
+        {
+          subscriptionId: 2,
+          creatorId: 12,
+          creatorName: 'SynthBeta',
+          source: 'ecytt',
+          localWorkCount: 3,
+          lastModifiedGmt: '2026-12-11T09:00:00',
+          lastUpdateNote: null,
+          reliableHighWaterMark: 20,
+          isUnbaselined: false,
+          totalNetMissing: 1,
+          unscheduledNetMissing: 1,
+          newNetMissingCount: 1,
+          historicalNetMissingCount: 0,
+          entries: [
+            {
+              entryId: 9502,
+              sourceOrder: 21,
+              sourceOrderLabel: 'NO.021',
+              cleanTitle: 'Beta 新套',
+              mediaSummary: '25P 150MB',
+              declaredImages: 25,
+              declaredVideos: null,
+              declaredBytes: 157286400,
+              firstSeenAt: '2026-12-11T09:00:00.000Z',
+              isHistorical: false,
+              stagingStatus: null,
+              stagingBatchId: null,
+              isUpstreamPlaceholder: false
+            }
+          ]
+        }
+      ],
+      totalCreators: 2,
+      totalEntries: 2,
+      totalNewEntries: 2,
+      totalPlaceholderEntries: 0,
+      inFlightExcludedCount: 0
+    });
+
+    const buildRec = (creatorId: number, creatorName: string) => ({
+      source: 'ecytt',
+      subscriptionId: creatorId === 12 ? 2 : 1,
+      creatorId,
+      creatorName,
+      localWorkCount: creatorId === 12 ? 3 : 5,
+      trackingGroup: 'owned' as const,
+      sourceCollectionId: creatorId === 12 ? 'post:7002' : 'post:7001',
+      wpPostId: creatorId === 12 ? 7002 : 7001,
+      collectionTitle: `${creatorName} 合集`,
+      declaredWorkCount: 2,
+      collectionUrl: null,
+      lastModifiedGmt: '2026-12-11T09:00:00',
+      lastUpdateNote: null,
+      lastSyncedAt: '2026-12-11T09:00:00.000Z',
+      circuitBreakerTripped: false,
+      circuitBreakerReason: null,
+      counts: { totalActiveEntries: 1, confirmedSatisfied: 0, likelyOwnedUnaccepted: 0, likelyOwnedConfirmable: 0, likelyOwnedOtherSourceOnly: 0, likelyOwnedAmbiguous: 0, netMissing: 0, totalLegacyCostuanCoMigrations: 0 },
+      buckets: { netMissing: [], likelyOwnedUnaccepted: [], confirmedSatisfied: [], ignored: [] }
+    });
+
+    apiMocks.fetchCreatorReconciliation.mockImplementation(async (creatorId: number) =>
+      buildRec(creatorId, creatorId === 12 ? 'SynthBeta' : 'SynthAlpha')
+    );
+
+    const { wrapper } = await mountRadar();
+
+    // Feed mode mount must NOT pre-fetch creator reconciliation
+    expect(apiMocks.fetchCreatorReconciliation).toHaveBeenCalledTimes(0);
+
+    // 1. Clicking '按博主查看 ▸' on non-first creator 12 must issue ONLY 1 call for creator 12 (never creator 11!)
+    await wrapper.get('[data-test="feed-inspect-creator-12"]').trigger('click');
+    await flushPromises();
+
+    expect(apiMocks.fetchCreatorReconciliation).toHaveBeenCalledTimes(1);
+    expect(apiMocks.fetchCreatorReconciliation).toHaveBeenCalledWith(12, 'ecytt');
+    expect(wrapper.text()).toContain('SynthBeta 合集');
+
+    // 2. Out-of-order response protection: slow response for creator 11 MUST NOT overwrite newer fast response for creator 12
+    let resolveSlowCreator11!: (val: unknown) => void;
+    apiMocks.fetchCreatorReconciliation
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSlowCreator11 = resolve;
+          })
+      )
+      .mockResolvedValueOnce(buildRec(12, 'SynthBeta'));
+
+    // Click creator 11 (slow), then immediately click creator 12 (fast)
+    await wrapper.get('[data-test="creator-row-11"]').trigger('click');
+    await wrapper.get('[data-test="creator-row-12"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).toContain('SynthBeta 合集');
+
+    // Now resolve the stale slow request for creator 11 -> MUST be discarded!
+    resolveSlowCreator11(buildRec(11, 'SynthAlpha'));
+    await flushPromises();
+    expect(wrapper.text()).toContain('SynthBeta 合集');
+    expect(wrapper.text()).not.toContain('SynthAlpha 合集');
+
+    wrapper.unmount();
+  });
+
+  it('Phase 3 Round 2 P2-1: surfaces pending-feed load error with role="alert" and retry button instead of empty filter state', async () => {
+    localStorage.removeItem('cosgallery:radar-view-mode');
+
+    apiMocks.fetchUpstreamPendingFeed
+      .mockRejectedValueOnce(new Error('待补新更接口暂时不可用'))
+      .mockResolvedValueOnce({
+        creators: [
+          {
+            subscriptionId: 1,
+            creatorId: 11,
+            creatorName: 'SynthAlpha',
+            source: 'ecytt',
+            localWorkCount: 5,
+            lastModifiedGmt: '2026-12-11T10:00:00',
+            lastUpdateNote: null,
+            reliableHighWaterMark: 10,
+            isUnbaselined: false,
+            totalNetMissing: 1,
+            unscheduledNetMissing: 1,
+            newNetMissingCount: 1,
+            historicalNetMissingCount: 0,
+            entries: [
+              {
+                entryId: 9601,
+                sourceOrder: 11,
+                sourceOrderLabel: 'NO.011',
+                cleanTitle: '恢复后新套',
+                mediaSummary: '30P 200MB',
+                declaredImages: 30,
+                declaredVideos: null,
+                declaredBytes: 209715200,
+                firstSeenAt: '2026-12-11T10:00:00.000Z',
+                isHistorical: false,
+                stagingStatus: null,
+                stagingBatchId: null,
+                isUpstreamPlaceholder: false
+              }
+            ]
+          }
+        ],
+        totalCreators: 1,
+        totalEntries: 1,
+        totalNewEntries: 1,
+        totalPlaceholderEntries: 0,
+        inFlightExcludedCount: 0
+      });
+
+    const { wrapper } = await mountRadar();
+
+    // Must show explicit error card with role="alert" + retry button, NOT fake empty filter state!
+    const errCard = wrapper.get('[data-test="feed-error-state"]');
+    expect(errCard.attributes('role')).toBe('alert');
+    expect(errCard.text()).toContain('待补新更接口暂时不可用');
+    expect(wrapper.find('[data-test="feed-empty-filtered"]').exists()).toBe(false);
+
+    // Clicking '重试加载' recovers the pending feed cleanly
+    await wrapper.get('[data-test="feed-retry-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="feed-error-state"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="feed-creator-card-11"]').exists()).toBe(true);
+    expect(wrapper.text()).toContain('恢复后新套');
+
+    wrapper.unmount();
+  });
 });

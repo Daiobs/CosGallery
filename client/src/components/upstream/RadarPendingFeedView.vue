@@ -70,9 +70,45 @@
       </div>
     </div>
 
-    <!-- Loading / Empty States -->
+    <div
+      v-if="feed && feedError"
+      class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300"
+      role="alert"
+      data-test="feed-refresh-error-banner"
+    >
+      <span>刷新待补新更总览失败：{{ feedError }}</span>
+      <button
+        type="button"
+        class="btn-ghost px-2 py-0.5 text-xs font-semibold"
+        :disabled="busy || loading"
+        data-test="feed-refresh-retry-btn"
+        @click="$emit('refresh')"
+      >
+        重试加载
+      </button>
+    </div>
+
+    <!-- Loading / Error / Empty States -->
     <div v-if="loading && !feed" class="card p-8 text-center text-xs text-muted" data-test="feed-loading-state">
       正在加载跨博主待补新更总览...
+    </div>
+
+    <div
+      v-else-if="!feed && feedError"
+      class="card space-y-2.5 border-red-500/35 bg-red-500/5 p-6 text-center text-xs text-red-700 dark:text-red-300"
+      role="alert"
+      data-test="feed-error-state"
+    >
+      <p class="m-0 font-medium">加载待补新更总览失败：{{ feedError }}</p>
+      <button
+        type="button"
+        class="btn-primary text-xs"
+        :disabled="busy || loading"
+        data-test="feed-retry-btn"
+        @click="$emit('refresh')"
+      >
+        重试加载
+      </button>
     </div>
 
     <div
@@ -342,6 +378,7 @@ const DEFAULT_VISIBLE_LIMIT = 5;
 const props = withDefaults(
   defineProps<{
     feed: UpstreamPendingFeedResult | null;
+    feedError?: string;
     loading: boolean;
     busy: boolean;
     hasConfiguredDomain: boolean;
@@ -355,6 +392,7 @@ const props = withDefaults(
     showCartBar?: boolean;
   }>(),
   {
+    feedError: '',
     inFlightCount: 0,
     showCartBar: true
   }
