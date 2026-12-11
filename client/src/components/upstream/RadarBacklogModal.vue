@@ -3,6 +3,8 @@
     :open="open"
     title="清理历史旧账与批量核销"
     subtitle="仅作用于本地已收录（>0 套）追更博主：支持按已收最新期号批量忽略历史旧图（100% 可一键撤销，绝不误伤手工忽略与真新更）、一键核销精确命中旧图，以及人工核对图数+体积双吻合候选。"
+    :error="error"
+    :notice="notice"
     :locked="working"
     max-width-class="max-w-6xl"
     panel-test-id="global-backlog-panel"
@@ -370,6 +372,21 @@
         </div>
       </div>
     </div>
+
+    <div v-else class="space-y-3 py-8 text-center text-xs text-muted" data-test="backlog-empty-state">
+      <p class="m-0">
+        {{ error ? '全库旧账预览加载失败，请查看上方错误提示后重试。' : '暂未加载全库旧账预览，可点击下方按钮刷新。' }}
+      </p>
+      <button
+        type="button"
+        class="btn-primary text-xs"
+        :disabled="loading || working"
+        data-test="backlog-retry-preview-btn"
+        @click="$emit('refresh')"
+      >
+        重新加载预览
+      </button>
+    </div>
   </UpstreamModalShell>
 </template>
 
@@ -395,6 +412,8 @@ const props = defineProps<{
   loading: boolean;
   working: boolean;
   progressText: string;
+  error?: string;
+  notice?: string;
 }>();
 
 defineEmits<{

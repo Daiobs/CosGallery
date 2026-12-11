@@ -3,6 +3,8 @@
     :open="open"
     :title="`上游网站与巡检设置（${selectedSource}）`"
     subtitle="镜像域名仅接受纯 HTTPS 主机名（每行一个，按优先级顺序自动容灾切换）；账本按内容编号持久化，换域零断链。"
+    :error="error"
+    :notice="notice"
     :locked="busy"
     max-width-class="max-w-3xl"
     panel-test-id="source-config-panel"
@@ -68,6 +70,8 @@ const props = defineProps<{
   selectedSource: string;
   activeSource: UpstreamSourceSummary | null;
   busy: boolean;
+  error?: string;
+  notice?: string;
 }>();
 
 const emit = defineEmits<{

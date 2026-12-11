@@ -10,6 +10,7 @@ import type {
 
 export interface BatchUnpackProgressState {
   active: boolean;
+  batchId?: string | null;
   currentIndex: number;
   total: number;
   currentCreatorName: string;

@@ -3,6 +3,8 @@
     :open="open"
     title="原始包目录与解压密码本"
     subtitle="配置下载后原始压缩包目录并管理加密解压密码（密码仅用于自动解压，页面绝不回显明文）。"
+    :error="error"
+    :notice="notice"
     :locked="working"
     panel-test-id="staging-panel-env"
     close-test-id="close-staging-env-btn"
@@ -136,6 +138,8 @@ const props = defineProps<{
   validation: UpstreamUnpackValidationView | null;
   passwords: UpstreamPasswordEntryView[];
   working: boolean;
+  error?: string;
+  notice?: string;
 }>();
 
 const emit = defineEmits<{

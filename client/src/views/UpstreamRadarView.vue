@@ -1,5 +1,5 @@
 <template>
-  <section class="upstream-radar space-y-5" data-test="upstream-radar-view">
+  <section class="upstream-radar space-y-5" data-test="upstream-radar-view" @click="handleDocumentClick">
     <!-- Top Compact Summary & Toolbar -->
     <div class="card space-y-3 p-4 sm:p-5">
       <div class="flex flex-wrap items-start justify-between gap-3">
@@ -77,7 +77,7 @@
           >
             转存与解包 →
           </RouterLink>
-          <div class="relative">
+          <div ref="maintenanceMenuContainerRef" class="relative">
             <button
               type="button"
               class="btn-ghost text-xs"
@@ -92,6 +92,7 @@
             <div
               v-if="showMaintenanceMenu"
               role="menu"
+              data-test="radar-maintenance-menu"
               class="absolute right-0 z-30 mt-1.5 w-60 rounded-lg border border-border bg-surface p-1.5 text-xs shadow-lg"
             >
               <button
@@ -218,6 +219,8 @@
       :selected-source="selectedSource"
       :active-source="activeSource"
       :busy="busy"
+      :error="error"
+      :notice="notice"
       @close="showConfig = false"
       @save="saveConfig"
     />
@@ -227,6 +230,8 @@
       :preview="coldStartPreview"
       :scanning-index="scanningIndex"
       :busy="busy"
+      :error="error"
+      :notice="notice"
       @close="showColdStart = false"
       @scan="scanColdStartIndex"
       @commit="commitColdStartSelections"
@@ -238,6 +243,8 @@
       :loading="backlogLoading"
       :working="backlogWorking"
       :progress-text="backlogProgressText"
+      :error="error"
+      :notice="notice"
       @close="showGlobalBacklog = false"
       @refresh="loadGlobalBacklogPreview"
       @execute-hwm="executeGlobalHwmCleanup"
@@ -264,7 +271,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 
 import {
@@ -352,6 +359,7 @@ const lastEnqueuedBatchId = ref<string | null>(null);
 
 // Progressive disclosure modals & menus
 const showMaintenanceMenu = ref(false);
+const maintenanceMenuContainerRef = ref<HTMLElement | null>(null);
 const showHelpModal = ref(false);
 const showConfig = ref(false);
 const showColdStart = ref(false);
@@ -556,14 +564,36 @@ async function selectCreator(creatorId: number) {
   confirmingIgnoreAllMissing.value = false;
   error.value = '';
   try {
-    reconciliation.value = await fetchCreatorReconciliation(creatorId, selectedSource.value);
+    const nextRec = await fetchCreatorReconciliation(creatorId, selectedSource.value);
+    reconciliation.value = nextRec ? { ...nextRec } : null;
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '读取博主对账详情失败';
   }
 }
 
+function handleDocumentClick(event: MouseEvent) {
+  if (!showMaintenanceMenu.value) return;
+  const target = event.target;
+  if (!(target instanceof Node) || !maintenanceMenuContainerRef.value?.contains(target)) {
+    showMaintenanceMenu.value = false;
+  }
+}
+
+function handleDocumentKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && showMaintenanceMenu.value) {
+    showMaintenanceMenu.value = false;
+  }
+}
+
+function clearFeedbackMessages() {
+  error.value = '';
+  notice.value = '';
+  lastEnqueuedBatchId.value = null;
+}
+
 function openConfigModal() {
   showMaintenanceMenu.value = false;
+  clearFeedbackMessages();
   showConfig.value = true;
 }
 
@@ -592,6 +622,7 @@ async function saveConfig(payload: {
 
 async function openColdStartWizard() {
   showMaintenanceMenu.value = false;
+  clearFeedbackMessages();
   showColdStart.value = true;
   if (!coldStartPreview.value) {
     await scanColdStartIndex();
@@ -760,6 +791,8 @@ async function submitCoverageInChunks(
 
 async function openGlobalBacklogModal() {
   showMaintenanceMenu.value = false;
+  clearFeedbackMessages();
+  backlogProgressText.value = '';
   showGlobalBacklog.value = true;
   await loadGlobalBacklogPreview();
 }
@@ -1176,6 +1209,21 @@ async function removeCurrentSubscription() {
 }
 
 onMounted(() => {
+  if (typeof document !== 'undefined') {
+    document.addEventListener('click', handleDocumentClick);
+    document.addEventListener('keydown', handleDocumentKeydown);
+  }
   void Promise.all([loadAll(), loadStagingBatchesQuiet()]);
+});
+
+onDeactivated(() => {
+  showMaintenanceMenu.value = false;
+});
+
+onBeforeUnmount(() => {
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('click', handleDocumentClick);
+    document.removeEventListener('keydown', handleDocumentKeydown);
+  }
 });
 </script>

@@ -85,6 +85,7 @@
             type="button"
             class="btn-ghost px-2.5 py-1 text-xs font-semibold text-amber-800 dark:text-amber-200"
             :disabled="Boolean(batchUnpackProgress?.stopRequested)"
+            :data-test="`batch-card-stop-btn-${batch.id}`"
             @click="$emit('stop-batch-unpack')"
           >
             {{ batchUnpackProgress?.stopRequested ? '当前完成后停止...' : '停止后续解包' }}
@@ -112,7 +113,7 @@
             class="btn-primary px-2.5 py-1 text-xs"
             :disabled="working"
             :data-test="`batch-card-unpack-btn-${batch.id}`"
-            @click="$emit('unpack-all')"
+            @click="$emit('unpack-all', batch.id)"
           >
             一键解包本批全部（{{ batchUnprocessedCount(batch.id) }}）
           </button>
@@ -186,7 +187,7 @@ defineEmits<{
   (e: 'retry-batch', batchId: string): void;
   (e: 'cancel-batch', batchId: string): void;
   (e: 'scan-inbox'): void;
-  (e: 'unpack-all'): void;
+  (e: 'unpack-all', batchId: string): void;
   (e: 'stop-batch-unpack'): void;
 }>();
 
@@ -259,7 +260,10 @@ function nextStepHint(batch: UpstreamStagingBatchView): {
   message: string;
   action: 'stop' | 'bridge-settings' | 'scan' | 'unpack' | 'local-admission';
 } {
-  if (props.batchUnpackProgress?.active) {
+  const isBatchActiveUnpacking =
+    Boolean(props.batchUnpackProgress?.active) &&
+    (props.batchUnpackProgress?.batchId == null || props.batchUnpackProgress.batchId === batch.id);
+  if (isBatchActiveUnpacking && props.batchUnpackProgress) {
     return {
       message: `正在解包第 ${props.batchUnpackProgress.currentIndex} / ${props.batchUnpackProgress.total} 个：${props.batchUnpackProgress.currentCreatorName} ${props.batchUnpackProgress.currentArchiveName}`,
       action: 'stop'

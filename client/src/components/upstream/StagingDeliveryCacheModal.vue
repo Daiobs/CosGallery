@@ -3,6 +3,8 @@
     :open="open"
     title="网盘分享链接缓存"
     subtitle="不存提取码，仅缓存已核验的分享地址与目录层级；换链时可手动重置，下次转存自动刷新。"
+    :error="error"
+    :notice="notice"
     :locked="working"
     panel-test-id="staging-panel-deliveries"
     close-test-id="close-delivery-cache-btn"
@@ -63,6 +65,8 @@ defineProps<{
   open: boolean;
   deliveries: UpstreamDeliveryCacheView[];
   working: boolean;
+  error?: string;
+  notice?: string;
 }>();
 
 defineEmits<{

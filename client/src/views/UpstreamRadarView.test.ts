@@ -1298,6 +1298,9 @@ describe('UpstreamRadarView', () => {
       maxOrderByCreatorId: { '11': 80 }
     });
     expect(wrapper.get('[data-test="radar-notice"]').text()).toContain('已忽略 1 位博主的 10 条历史旧账');
+    expect(wrapper.get('[data-test="global-backlog-panel"] [data-test="modal-shell-notice"]').text()).toContain(
+      '已忽略 1 位博主的 10 条历史旧账'
+    );
 
     // One-click restore button is visible (hwmAlreadyIgnoredCount > 0) and calls restore API
     await wrapper.get('[data-test="backlog-hwm-restore-btn"]').trigger('click');
@@ -1363,6 +1366,9 @@ describe('UpstreamRadarView', () => {
     expect(errText).toContain('已完成 1 / 2 位博主');
     expect(errText).toContain('SynthBeta');
     expect(errText).toContain('目标存储卷暂时离线');
+    expect(wrapper.get('[data-test="global-backlog-panel"] [data-test="modal-shell-error"]').text()).toContain(
+      '目标存储卷暂时离线'
+    );
 
     wrapper.unmount();
   });
@@ -1711,6 +1717,140 @@ describe('UpstreamRadarView', () => {
     await wrapper.get('[data-test="open-staging-unpack-btn"]').trigger('click');
     await flushPromises();
     expect(router.currentRoute.value.name).toBe('upstream-staging');
+    wrapper.unmount();
+  });
+
+  it('Round 1 P1-1: displays errors inside source-config and cold-start modals, clears stale feedback on open, and renders cold-start failure empty state with retry', async () => {
+    apiMocks.updateUpstreamSource.mockRejectedValueOnce(new Error('镜像域名格式非法'));
+    apiMocks.previewUpstreamColdStart
+      .mockRejectedValueOnce(new Error('上游镜像连接超时'))
+      .mockResolvedValueOnce({
+        source: 'ecytt',
+        resolvedDomain: 'upstream-wp.example',
+        pagesFetched: 1,
+        totalIndexPosts: 1,
+        exactUniqueCount: 1,
+        ambiguousCount: 0,
+        unmatchedCount: 0,
+        alreadyBoundCount: 0,
+        items: [
+          {
+            wpPostId: 7020,
+            sourceCollectionId: 'post:7020',
+            title: 'SynthRecovered 合集 5套',
+            modifiedGmt: '2026-12-10T10:00:00',
+            categories: [2],
+            primaryName: 'SynthRecovered',
+            aliases: [],
+            declaredWorkCount: 5,
+            collectionUrl: 'https://upstream-wp.example/7020.html',
+            alreadyBound: false,
+            boundCreatorId: null,
+            boundCreatorName: null,
+            confidence: 'exact_unique',
+            defaultSelected: true,
+            recommendedCreatorId: 28,
+            candidates: [{ creatorId: 28, canonicalName: 'SynthRecovered', localWorkCount: 5, matchedBy: 'canonical_name' }]
+          }
+        ]
+      });
+
+    const { wrapper } = await mountRadar();
+
+    // Source config modal shows validation error inside modal body (role="alert")
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
+    await wrapper.get('[data-test="toggle-config-btn"]').trigger('click');
+    await wrapper.get('[data-test="save-config-btn"]').trigger('click');
+    await flushPromises();
+
+    const cfgError = wrapper.get('[data-test="source-config-panel"] [data-test="modal-shell-error"]');
+    expect(cfgError.attributes('role')).toBe('alert');
+    expect(cfgError.text()).toContain('镜像域名格式非法');
+
+    // Closing config modal and opening cold-start clears stale config error first, then shows cold-start failure + retry empty state
+    await wrapper.get('[data-test="close-source-config-btn"]').trigger('click');
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
+    await wrapper.get('[data-test="open-cold-start-btn"]').trigger('click');
+    await flushPromises();
+
+    const coldErr = wrapper.get('[data-test="cold-start-panel"] [data-test="modal-shell-error"]');
+    expect(coldErr.text()).toContain('上游镜像连接超时');
+    expect(coldErr.text()).not.toContain('镜像域名格式非法');
+    expect(wrapper.find('[data-test="cold-start-empty-state"]').exists()).toBe(true);
+
+    // Clicking retry recovers the preview cleanly and clears error
+    await wrapper.get('[data-test="cold-start-retry-scan-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="cold-start-empty-state"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="cold-start-panel"] [data-test="modal-shell-error"]').exists()).toBe(false);
+    expect(wrapper.get('[data-test="commit-cold-start-btn"]').text()).toContain('1 位博主');
+    wrapper.unmount();
+  });
+
+  it('Round 1 P2-2: retains checked net-missing entries when enqueue fails and clears them after subsequent success refresh', async () => {
+    apiMocks.createOrAppendUpstreamStagingBatch.mockRejectedValueOnce(new Error('当前批次博主数量已达上限'));
+
+    const { wrapper } = await mountRadar();
+    const chk = wrapper.get('[data-test="staging-check-2"]');
+    await chk.setValue(true);
+    expect((chk.element as HTMLInputElement).checked).toBe(true);
+
+    // First attempt fails -> checkbox MUST remain checked so user can switch target batch and retry
+    await wrapper.get('[data-test="enqueue-selected-staging-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="radar-error"]').text()).toContain('当前批次博主数量已达上限');
+    expect((wrapper.get('[data-test="staging-check-2"]').element as HTMLInputElement).checked).toBe(true);
+
+    // Second attempt succeeds without re-checking -> reconciliation refresh clears selection automatically
+    await wrapper.get('[data-test="enqueue-selected-staging-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.createOrAppendUpstreamStagingBatch).toHaveBeenCalledTimes(2);
+    expect(apiMocks.createOrAppendUpstreamStagingBatch).toHaveBeenLastCalledWith({
+      entryIds: [2],
+      source: 'ecytt'
+    });
+    expect((wrapper.get('[data-test="staging-check-2"]').element as HTMLInputElement).checked).toBe(false);
+    wrapper.unmount();
+  });
+
+  it('Round 1 P2-3: dismisses maintenance and detail-panel dropdown menus on Escape/outside click and enforces mutual exclusion across detail menus', async () => {
+    const { wrapper } = await mountRadar();
+
+    // 1. Top maintenance menu: Escape closes it, outside click closes it
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
+    expect(wrapper.find('[data-test="radar-maintenance-menu"]').exists()).toBe(true);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    await flushPromises();
+    expect(wrapper.find('[data-test="radar-maintenance-menu"]').exists()).toBe(false);
+
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
+    expect(wrapper.find('[data-test="radar-maintenance-menu"]').exists()).toBe(true);
+    document.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await flushPromises();
+    expect(wrapper.find('[data-test="radar-maintenance-menu"]').exists()).toBe(false);
+
+    // 2. Detail panel 3 menus: mutually exclusive + Escape + outside click
+    await wrapper.get('[data-test="creator-actions-menu-btn"]').trigger('click');
+    expect(wrapper.find('[data-test="creator-actions-menu"]').exists()).toBe(true);
+
+    await wrapper.get('[data-test="net-missing-more-btn"]').trigger('click');
+    expect(wrapper.find('[data-test="creator-actions-menu"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="net-missing-more-menu"]').exists()).toBe(true);
+
+    await wrapper.get('[data-test="entry-more-btn-2"]').trigger('click');
+    expect(wrapper.find('[data-test="net-missing-more-menu"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="entry-more-menu-2"]').exists()).toBe(true);
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    await flushPromises();
+    expect(wrapper.find('[data-test="entry-more-menu-2"]').exists()).toBe(false);
+
+    await wrapper.get('[data-test="creator-actions-menu-btn"]').trigger('click');
+    expect(wrapper.find('[data-test="creator-actions-menu"]').exists()).toBe(true);
+    document.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await flushPromises();
+    expect(wrapper.find('[data-test="creator-actions-menu"]').exists()).toBe(false);
+
     wrapper.unmount();
   });
 });

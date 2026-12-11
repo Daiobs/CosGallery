@@ -3,6 +3,8 @@
     :open="open"
     title="绑定追更博主"
     subtitle="默认仅自动勾选本地已收录（>0 套）的 1:1 唯一精确命中；0 套名单、多候选歧义及反查模糊建议均保持未勾选，须由您手动确认。"
+    :error="error"
+    :notice="notice"
     :locked="busy"
     max-width-class="max-w-6xl"
     panel-test-id="cold-start-panel"
@@ -313,6 +315,21 @@
         </div>
       </template>
     </div>
+
+    <div v-else class="space-y-3 py-10 text-center text-xs text-muted" data-test="cold-start-empty-state">
+      <p class="m-0">
+        {{ error ? '上游合集目录索引加载失败，请根据上方错误提示检查镜像配置后重试。' : '尚未拉取上游合集目录索引，请点击下方按钮开始扫描。' }}
+      </p>
+      <button
+        type="button"
+        class="btn-primary text-xs"
+        :disabled="busy"
+        data-test="cold-start-retry-scan-btn"
+        @click="$emit('scan')"
+      >
+        重新扫描索引
+      </button>
+    </div>
   </UpstreamModalShell>
 </template>
 
@@ -338,6 +355,8 @@ const props = defineProps<{
   preview: ColdStartPreviewResult | null;
   scanningIndex: boolean;
   busy: boolean;
+  error?: string;
+  notice?: string;
 }>();
 
 const emit = defineEmits<{

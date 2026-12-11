@@ -889,4 +889,248 @@ describe('UpstreamStagingView', () => {
     expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('待解 2 · 已解 1');
     wrapper.unmount();
   });
+
+  it('Round 1 P1-1 & P2-3: shows modal errors/notices inside env and delivery-cache modals, clears stale feedback on open, and closes more-menu on Escape/outside click', async () => {
+    apiMocks.saveUpstreamUnpackSettings.mockRejectedValueOnce(new Error('原始包目录不能与图库根目录重叠'));
+    apiMocks.invalidateUpstreamDelivery.mockRejectedValueOnce(new Error('分享缓存标记失效失败'));
+
+    const { wrapper } = await mountStagingView();
+
+    // P2-3: "更多 ▾" menu closes on Escape and outside click
+    await wrapper.get('[data-test="staging-more-menu-btn"]').trigger('click');
+    expect(wrapper.find('[data-test="staging-more-menu"]').exists()).toBe(true);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    await flushPromises();
+    expect(wrapper.find('[data-test="staging-more-menu"]').exists()).toBe(false);
+
+    await wrapper.get('[data-test="staging-more-menu-btn"]').trigger('click');
+    expect(wrapper.find('[data-test="staging-more-menu"]').exists()).toBe(true);
+    document.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await flushPromises();
+    expect(wrapper.find('[data-test="staging-more-menu"]').exists()).toBe(false);
+
+    // P1-1: Env modal shows error on save failure and notice on password add
+    await wrapper.get('[data-test="open-staging-env-btn"]').trigger('click');
+    await wrapper.get('[data-test="save-unpack-settings-btn"]').trigger('click');
+    await flushPromises();
+    const envError = wrapper.get('[data-test="staging-panel-env"] [data-test="modal-shell-error"]');
+    expect(envError.attributes('role')).toBe('alert');
+    expect(envError.text()).toContain('原始包目录不能与图库根目录重叠');
+
+    await wrapper.get('[data-test="vault-label-input"]').setValue('Synth Modal Pw');
+    await wrapper.get('[data-test="vault-password-input"]').setValue('synthetic-pw-999');
+    await wrapper.get('[data-test="vault-add-btn"]').trigger('click');
+    await flushPromises();
+    const envNotice = wrapper.get('[data-test="staging-panel-env"] [data-test="modal-shell-notice"]');
+    expect(envNotice.attributes('role')).toBe('status');
+    expect(envNotice.text()).toContain('解压密码已加密写入密码本');
+    await wrapper.get('[data-test="close-staging-env-btn"]').trigger('click');
+
+    // Opening delivery cache modal clears stale env notice first, then shows delivery invalidate error inside modal
+    await wrapper.get('[data-test="staging-more-menu-btn"]').trigger('click');
+    await wrapper.get('[data-test="open-delivery-cache-btn"]').trigger('click');
+    expect(wrapper.find('[data-test="staging-panel-deliveries"] [data-test="modal-shell-notice"]').exists()).toBe(false);
+
+    await wrapper.get('[data-test="invalidate-delivery-101"]').trigger('click');
+    await flushPromises();
+    const deliveryErr = wrapper.get('[data-test="staging-panel-deliveries"] [data-test="modal-shell-error"]');
+    expect(deliveryErr.attributes('role')).toBe('alert');
+    expect(deliveryErr.text()).toContain('分享缓存标记失效失败');
+    wrapper.unmount();
+  });
+
+  it('Round 1 P2-1: unpacks only the targeted batch from a batch card and scopes live progress/stop controls to that batch card alone', async () => {
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({
+      batches: [
+        {
+          id: '2026-12-11-bA',
+          cloudRootPath: '/cos待入库总汇',
+          topologyMode: 'batch_flat_source',
+          maxCreators: 50,
+          creatorCount: 1,
+          status: 'staged',
+          notes: null,
+          createdAt: '2026-12-11T10:00:00.000Z',
+          updatedAt: '2026-12-11T10:00:00.000Z',
+          completedAt: null,
+          counts: { total: 2, pending: 0, claimed: 0, staged: 2, downloaded: 0, unpacking: 0, unpacked: 0, ingested: 0, failed: 0, cancelled: 0 }
+        },
+        {
+          id: '2026-12-11-bB',
+          cloudRootPath: '/cos待入库总汇',
+          topologyMode: 'batch_flat_source',
+          maxCreators: 50,
+          creatorCount: 1,
+          status: 'staged',
+          notes: null,
+          createdAt: '2026-12-11T11:00:00.000Z',
+          updatedAt: '2026-12-11T11:00:00.000Z',
+          completedAt: null,
+          counts: { total: 1, pending: 0, claimed: 0, staged: 1, downloaded: 0, unpacking: 0, unpacked: 0, ingested: 0, failed: 0, cancelled: 0 }
+        }
+      ]
+    });
+
+    const multiBatchScan = {
+      unpackInboxRoot: 'R:\\cos原始压缩包',
+      exists: true,
+      stagingItems: [
+        {
+          kind: 'staging',
+          stagingTaskId: 941,
+          batchId: '2026-12-11-bA',
+          subscriptionId: 101,
+          entryId: 401,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          sourceOrder: 401,
+          entryTitle: 'Batch A Set 1',
+          archivePath: 'R:\\cos原始压缩包\\2026-12-11-bA\\ecytt__SynthAlpha\\401',
+          relativePath: '2026-12-11-bA/ecytt__SynthAlpha/401',
+          archiveName: '401',
+          size: 1024,
+          mtimeMs: 1700000000000,
+          magicFormat: '7z',
+          alreadyProcessed: false,
+          existingJobId: null,
+          existingJobStatus: null
+        },
+        {
+          kind: 'staging',
+          stagingTaskId: 942,
+          batchId: '2026-12-11-bA',
+          subscriptionId: 101,
+          entryId: 402,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          sourceOrder: 402,
+          entryTitle: 'Batch A Set 2',
+          archivePath: 'R:\\cos原始压缩包\\2026-12-11-bA\\ecytt__SynthAlpha\\402',
+          relativePath: '2026-12-11-bA/ecytt__SynthAlpha/402',
+          archiveName: '402',
+          size: 2048,
+          mtimeMs: 1700000000000,
+          magicFormat: '7z',
+          alreadyProcessed: false,
+          existingJobId: null,
+          existingJobStatus: null
+        },
+        {
+          kind: 'staging',
+          stagingTaskId: 951,
+          batchId: '2026-12-11-bB',
+          subscriptionId: 102,
+          entryId: 501,
+          creatorId: 12,
+          creatorName: 'SynthBeta',
+          source: 'ecytt',
+          sourceOrder: 501,
+          entryTitle: 'Batch B Set 1',
+          archivePath: 'R:\\cos原始压缩包\\2026-12-11-bB\\ecytt__SynthBeta\\501',
+          relativePath: '2026-12-11-bB/ecytt__SynthBeta/501',
+          archiveName: '501',
+          size: 3072,
+          mtimeMs: 1700000000000,
+          magicFormat: '7z',
+          alreadyProcessed: false,
+          existingJobId: null,
+          existingJobStatus: null
+        }
+      ],
+      manualItems: [],
+      ignoredItems: []
+    };
+
+    const liveJobs: Array<Record<string, unknown>> = [];
+    apiMocks.scanUpstreamUnpackInbox.mockResolvedValue(multiBatchScan);
+    apiMocks.fetchUpstreamUnpackJobs.mockImplementation(async () => ({ jobs: [...liveJobs] }));
+
+    let resolveA1!: (v: unknown) => void;
+    apiMocks.executeUpstreamUnpackItem
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveA1 = resolve;
+          })
+      )
+      .mockImplementationOnce(async () => {
+        liveJobs.unshift({
+          id: 802,
+          stagingTaskId: 942,
+          creatorId: 11,
+          source: 'ecytt',
+          sourceArchivePath: 'R:\\cos原始压缩包\\2026-12-11-bA\\ecytt__SynthAlpha\\402',
+          sourceArchiveName: '402',
+          status: 'unpacked',
+          cleanupStatus: 'not_ready',
+          errorCode: null,
+          errorDetail: null
+        });
+        return { job: { id: 802, status: 'unpacked', waitingParentName: 'SynthAlpha', waitingWorkDirName: 'NO.402' } };
+      })
+      .mockImplementationOnce(async () => {
+        liveJobs.unshift({
+          id: 803,
+          stagingTaskId: 951,
+          creatorId: 12,
+          source: 'ecytt',
+          sourceArchivePath: 'R:\\cos原始压缩包\\2026-12-11-bB\\ecytt__SynthBeta\\501',
+          sourceArchiveName: '501',
+          status: 'unpacked',
+          cleanupStatus: 'not_ready',
+          errorCode: null,
+          errorDetail: null
+        });
+        return { job: { id: 803, status: 'unpacked', waitingParentName: 'SynthBeta', waitingWorkDirName: 'NO.501' } };
+      });
+
+    const { wrapper } = await mountStagingView();
+    await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
+    await flushPromises();
+
+    // Queue top button counts all 3; batch A card counts 2; batch B card counts 1
+    expect(wrapper.get('[data-test="unpack-all-staging-btn"]').text()).toContain('（3）');
+    expect(wrapper.get('[data-test="batch-card-unpack-btn-2026-12-11-bA"]').text()).toContain('（2）');
+    expect(wrapper.get('[data-test="batch-card-unpack-btn-2026-12-11-bB"]').text()).toContain('（1）');
+
+    // Trigger unpack specifically from batch A card
+    const runBatchA = wrapper.get('[data-test="batch-card-unpack-btn-2026-12-11-bA"]').trigger('click');
+    await flushPromises();
+
+    // Only batch A card shows progress + stop button; batch B card stays scoped to batch B
+    expect(wrapper.find('[data-test="batch-card-stop-btn-2026-12-11-bA"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="batch-card-stop-btn-2026-12-11-bB"]').exists()).toBe(false);
+    expect(wrapper.get('[data-test="batch-card-unpack-btn-2026-12-11-bB"]').attributes('disabled')).toBeDefined();
+
+    liveJobs.unshift({
+      id: 801,
+      stagingTaskId: 941,
+      creatorId: 11,
+      source: 'ecytt',
+      sourceArchivePath: 'R:\\cos原始压缩包\\2026-12-11-bA\\ecytt__SynthAlpha\\401',
+      sourceArchiveName: '401',
+      status: 'unpacked',
+      cleanupStatus: 'not_ready',
+      errorCode: null,
+      errorDetail: null
+    });
+    resolveA1({ job: { id: 801, status: 'unpacked', waitingParentName: 'SynthAlpha', waitingWorkDirName: 'NO.401' } });
+    await runBatchA;
+    await flushPromises();
+
+    // Only batch A's 2 items were unpacked; batch B's task 951 was untouched!
+    expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledTimes(2);
+    expect(apiMocks.executeUpstreamUnpackItem.mock.calls.map((c) => c[0].stagingTaskId)).toEqual([941, 942]);
+    expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('待解 1 · 已解 2');
+
+    // Queue top bar button (no batchId arg) unpacks the remaining batch B item
+    await wrapper.get('[data-test="unpack-all-staging-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledTimes(3);
+    expect(apiMocks.executeUpstreamUnpackItem.mock.calls[2]![0].stagingTaskId).toBe(951);
+    expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('待解 0 · 已解 3');
+    wrapper.unmount();
+  });
 });

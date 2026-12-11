@@ -1,5 +1,5 @@
 <template>
-  <section class="upstream-staging space-y-5" data-test="upstream-staging-view">
+  <section class="upstream-staging space-y-5" data-test="upstream-staging-view" @click="handleDocumentClick">
     <!-- Top Header & Action Bar -->
     <div class="card space-y-3 p-4 sm:p-5">
       <div class="flex flex-wrap items-start justify-between gap-3">
@@ -24,7 +24,7 @@
             class="btn-ghost text-xs"
             :disabled="working"
             data-test="open-staging-env-btn"
-            @click="showEnvModal = true"
+            @click="openEnvModal"
           >
             设置与密码本（{{ passwords.length }}）
           </button>
@@ -42,7 +42,7 @@
           >
             前往本地入库 ↗
           </RouterLink>
-          <div class="relative">
+          <div ref="moreMenuContainerRef" class="relative">
             <button
               type="button"
               class="btn-ghost text-xs"
@@ -56,6 +56,7 @@
             <div
               v-if="showMoreMenu"
               role="menu"
+              data-test="staging-more-menu"
               class="absolute right-0 z-30 mt-1.5 w-52 rounded-lg border border-border bg-surface p-1.5 text-xs shadow-lg"
             >
               <button
@@ -113,7 +114,7 @@
         data-test="staging-first-run-hint"
       >
         <span>首次解包前请确认原始包目录并录入常用解压密码（加密保存，后续自动匹配）。</span>
-        <button type="button" class="btn-ghost px-2 py-0.5 text-xs font-semibold" @click="showEnvModal = true">
+        <button type="button" class="btn-ghost px-2 py-0.5 text-xs font-semibold" @click="openEnvModal">
           立即配置 →
         </button>
       </div>
@@ -180,7 +181,7 @@
         :working="working"
         :scanning="scanning"
         @scan-inbox="handleScanInbox"
-        @unpack-all="handleUnpackAllStaging"
+        @unpack-all="() => handleUnpackAllStaging()"
         @unpack-single="handleUnpackSingleStaging"
         @unpack-manual="handleUnpackManual"
         @retry-cleanup="handleRetryCleanup"
@@ -194,6 +195,8 @@
       :validation="validation"
       :passwords="passwords"
       :working="working"
+      :error="error"
+      :notice="notice"
       @close="showEnvModal = false"
       @save-settings="handleSaveSettings"
       @validate-env="handleValidateEnv"
@@ -205,6 +208,8 @@
       :open="showDeliveryCacheModal"
       :deliveries="deliveries"
       :working="working"
+      :error="error"
+      :notice="notice"
       @close="showDeliveryCacheModal = false"
       @invalidate="handleInvalidateDelivery"
     />
@@ -212,7 +217,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
 import { onBeforeRouteLeave, RouterLink } from 'vue-router';
 
 import {
@@ -270,6 +275,7 @@ const error = ref('');
 const showEnvModal = ref(false);
 const showDeliveryCacheModal = ref(false);
 const showMoreMenu = ref(false);
+const moreMenuContainerRef = ref<HTMLElement | null>(null);
 
 const batches = ref<UpstreamStagingBatchView[]>([]);
 const deliveries = ref<UpstreamDeliveryCacheView[]>([]);
@@ -316,9 +322,36 @@ function requestStopBatchUnpack(): void {
   notice.value = formatBatchProgressMessage(batchUnpackProgress.value);
 }
 
+function openEnvModal() {
+  showMoreMenu.value = false;
+  error.value = '';
+  if (!batchUnpackProgress.value?.active) {
+    notice.value = '';
+  }
+  showEnvModal.value = true;
+}
+
 function openDeliveryCacheModal() {
   showMoreMenu.value = false;
+  error.value = '';
+  if (!batchUnpackProgress.value?.active) {
+    notice.value = '';
+  }
   showDeliveryCacheModal.value = true;
+}
+
+function handleDocumentClick(event: MouseEvent) {
+  if (!showMoreMenu.value) return;
+  const target = event.target;
+  if (!(target instanceof Node) || !moreMenuContainerRef.value?.contains(target)) {
+    showMoreMenu.value = false;
+  }
+}
+
+function handleDocumentKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && showMoreMenu.value) {
+    showMoreMenu.value = false;
+  }
 }
 
 const failedCleanupJobs = computed(() =>
@@ -635,8 +668,11 @@ async function handleUnpackSingleStaging(item: LiveStagingArchiveItem) {
   }
 }
 
-async function handleUnpackAllStaging() {
-  const targets = [...unprocessedStagingItems.value];
+async function handleUnpackAllStaging(batchId?: string) {
+  const normalizedBatchId = typeof batchId === 'string' && batchId.trim().length > 0 ? batchId.trim() : null;
+  const targets = normalizedBatchId
+    ? unprocessedStagingItems.value.filter((item) => item.batchId === normalizedBatchId)
+    : [...unprocessedStagingItems.value];
   if (targets.length === 0 || working.value) return;
 
   working.value = true;
@@ -650,6 +686,7 @@ async function handleUnpackAllStaging() {
 
   batchUnpackProgress.value = {
     active: true,
+    batchId: normalizedBatchId,
     currentIndex: 0,
     total: targets.length,
     currentCreatorName: '',
@@ -668,6 +705,7 @@ async function handleUnpackAllStaging() {
       const item = targets[i]!;
       batchUnpackProgress.value = {
         active: true,
+        batchId: normalizedBatchId ?? item.batchId,
         currentIndex: i + 1,
         total: targets.length,
         currentCreatorName: item.creatorName,
@@ -812,6 +850,7 @@ async function handleSaveSettings(payload: { unpackInboxRoot: string; fileStable
 async function handleValidateEnv() {
   working.value = true;
   error.value = '';
+  notice.value = '';
   try {
     validation.value = await validateUpstreamUnpackEnv();
   } catch (err) {
@@ -865,11 +904,23 @@ onBeforeRouteLeave((to) => {
 });
 
 onMounted(() => {
+  if (typeof document !== 'undefined') {
+    document.addEventListener('click', handleDocumentClick);
+    document.addEventListener('keydown', handleDocumentKeydown);
+  }
   void refreshAll();
+});
+
+onDeactivated(() => {
+  showMoreMenu.value = false;
 });
 
 onBeforeUnmount(() => {
   unmounted = true;
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('click', handleDocumentClick);
+    document.removeEventListener('keydown', handleDocumentKeydown);
+  }
   if (batchUnpackProgress.value?.active) {
     batchUnpackProgress.value = {
       ...batchUnpackProgress.value,

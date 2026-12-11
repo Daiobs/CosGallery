@@ -32,6 +32,22 @@
         </div>
       </header>
       <div class="flex-1 overflow-y-auto px-4 py-4 sm:px-5">
+        <p
+          v-if="error"
+          class="mt-0 mb-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300"
+          role="alert"
+          data-test="modal-shell-error"
+        >
+          {{ error }}
+        </p>
+        <div
+          v-if="notice"
+          class="mb-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+          role="status"
+          data-test="modal-shell-notice"
+        >
+          {{ notice }}
+        </div>
         <slot />
       </div>
       <footer v-if="$slots.footer" class="flex flex-wrap items-center justify-end gap-2 border-t border-border px-4 py-3 sm:px-5">
@@ -49,6 +65,8 @@ const props = withDefaults(
     open: boolean;
     title: string;
     subtitle?: string;
+    error?: string;
+    notice?: string;
     locked?: boolean;
     maxWidthClass?: string;
     panelTestId?: string;
@@ -56,6 +74,8 @@ const props = withDefaults(
   }>(),
   {
     subtitle: '',
+    error: '',
+    notice: '',
     locked: false,
     maxWidthClass: 'max-w-5xl',
     panelTestId: '',

@@ -1,5 +1,5 @@
 <template>
-  <div class="card p-4 sm:p-5">
+  <div class="card p-4 sm:p-5" @click="handleDocumentClick">
     <div v-if="!reconciliation" class="py-10 text-center text-sm text-muted">
       请选择左侧追更博主查看更新清单与本地收录对照。
     </div>
@@ -68,7 +68,7 @@
               </button>
             </span>
           </template>
-          <div v-else class="relative">
+          <div v-else ref="creatorActionsMenuRef" class="relative">
             <button
               type="button"
               class="btn-ghost px-2 py-1 text-xs"
@@ -77,13 +77,14 @@
               :aria-expanded="showCreatorActionsMenu"
               :disabled="busy"
               data-test="creator-actions-menu-btn"
-              @click="showCreatorActionsMenu = !showCreatorActionsMenu"
+              @click="toggleCreatorActionsMenu"
             >
               ···
             </button>
             <div
               v-if="showCreatorActionsMenu"
               role="menu"
+              data-test="creator-actions-menu"
               class="absolute right-0 z-20 mt-1 w-36 rounded-lg border border-border bg-surface p-1 text-xs shadow-lg"
             >
               <button
@@ -288,7 +289,7 @@
                 取消
               </button>
             </template>
-            <div v-else class="relative">
+            <div v-else ref="netMissingMoreMenuRef" class="relative">
               <button
                 type="button"
                 class="btn-ghost px-2 py-0.5 text-xs"
@@ -297,13 +298,14 @@
                 :aria-expanded="showNetMissingMoreMenu"
                 :disabled="busy"
                 data-test="net-missing-more-btn"
-                @click="showNetMissingMoreMenu = !showNetMissingMoreMenu"
+                @click="toggleNetMissingMoreMenu"
               >
                 ···
               </button>
               <div
                 v-if="showNetMissingMoreMenu"
                 role="menu"
+                data-test="net-missing-more-menu"
                 class="absolute right-0 z-20 mt-1 w-48 rounded-lg border border-border bg-surface p-1 text-xs shadow-lg"
               >
                 <button
@@ -413,7 +415,11 @@
             >
               忽略
             </button>
-            <div v-if="entry.sourceOrder !== null && entry.sourceOrder > 0" class="relative">
+            <div
+              v-if="entry.sourceOrder !== null && entry.sourceOrder > 0"
+              class="relative"
+              :data-entry-menu-id="entry.entryId"
+            >
               <button
                 type="button"
                 class="btn-ghost px-1.5 py-0.5 text-[0.72rem] text-muted hover:text-foreground"
@@ -429,6 +435,7 @@
               <div
                 v-if="openEntryMenuId === entry.entryId"
                 role="menu"
+                :data-test="`entry-more-menu-${entry.entryId}`"
                 class="absolute right-0 z-20 mt-1 w-36 rounded-lg border border-border bg-surface p-1 text-xs shadow-lg"
               >
                 <button
@@ -707,7 +714,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import type {
   CreatorReconciliationResult,
   ReconciledUpstreamEntry,
@@ -763,6 +770,8 @@ const entryPage = ref(1);
 const showCreatorActionsMenu = ref(false);
 const showNetMissingMoreMenu = ref(false);
 const openEntryMenuId = ref<number | null>(null);
+const creatorActionsMenuRef = ref<HTMLElement | null>(null);
+const netMissingMoreMenuRef = ref<HTMLElement | null>(null);
 
 const confirmSelectedIds = reactive<Record<number, boolean>>({});
 // Guardrail: ALWAYS empty / unchecked by default for manual review candidates
@@ -934,6 +943,67 @@ watch(entryTotalPages, (total) => {
   }
 });
 
+function closeAllMenus() {
+  showCreatorActionsMenu.value = false;
+  showNetMissingMoreMenu.value = false;
+  openEntryMenuId.value = null;
+}
+
+function toggleCreatorActionsMenu() {
+  const next = !showCreatorActionsMenu.value;
+  closeAllMenus();
+  showCreatorActionsMenu.value = next;
+}
+
+function toggleNetMissingMoreMenu() {
+  const next = !showNetMissingMoreMenu.value;
+  closeAllMenus();
+  showNetMissingMoreMenu.value = next;
+}
+
+function handleDocumentClick(event: MouseEvent) {
+  if (!showCreatorActionsMenu.value && !showNetMissingMoreMenu.value && openEntryMenuId.value === null) {
+    return;
+  }
+  const target = event.target;
+  if (!(target instanceof Node)) {
+    closeAllMenus();
+    return;
+  }
+  if (showCreatorActionsMenu.value && !creatorActionsMenuRef.value?.contains(target)) {
+    showCreatorActionsMenu.value = false;
+  }
+  if (showNetMissingMoreMenu.value && !netMissingMoreMenuRef.value?.contains(target)) {
+    showNetMissingMoreMenu.value = false;
+  }
+  if (openEntryMenuId.value !== null) {
+    const targetEl = target instanceof Element ? target : target.parentElement;
+    if (!targetEl?.closest(`[data-entry-menu-id="${openEntryMenuId.value}"]`)) {
+      openEntryMenuId.value = null;
+    }
+  }
+}
+
+function handleDocumentKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && (showCreatorActionsMenu.value || showNetMissingMoreMenu.value || openEntryMenuId.value !== null)) {
+    closeAllMenus();
+  }
+}
+
+onMounted(() => {
+  if (typeof document !== 'undefined') {
+    document.addEventListener('click', handleDocumentClick);
+    document.addEventListener('keydown', handleDocumentKeydown);
+  }
+});
+
+onBeforeUnmount(() => {
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('click', handleDocumentClick);
+    document.removeEventListener('keydown', handleDocumentKeydown);
+  }
+});
+
 function handleRequestRemoveSubscription() {
   showCreatorActionsMenu.value = false;
   emit('request-remove-subscription');
@@ -945,7 +1015,9 @@ function handleRequestIgnoreAll() {
 }
 
 function toggleEntryMenu(entryId: number) {
-  openEntryMenuId.value = openEntryMenuId.value === entryId ? null : entryId;
+  const next = openEntryMenuId.value === entryId ? null : entryId;
+  closeAllMenus();
+  openEntryMenuId.value = next;
 }
 
 function handleIgnoreBeforeEntry(cutoffOrder: number) {
@@ -962,9 +1034,8 @@ function toggleAllStagingEntries() {
 }
 
 function submitSelectedStaging() {
-  const ids = selectedStagingEntryIds.value;
+  const ids = [...selectedStagingEntryIds.value];
   if (ids.length === 0) return;
-  for (const id of ids) delete stagingSelectedIds[id];
   emit('enqueue-selected', ids);
 }
 
