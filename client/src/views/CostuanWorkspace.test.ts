@@ -12,6 +12,7 @@ import {
   fetchLocalIngestOperation,
   fetchLocalIngestSettings,
   planArchiveDownloadTasks,
+  rotateArchiveBridgeToken,
   smokeTestLocalIngestRecycleBin
 } from '../api/gallery';
 import type { LocalIngestJob, LocalIngestOperation, LocalIngestSettings } from '../types/api';
@@ -255,5 +256,19 @@ describe('CostuanWorkspace UX quick-wins', () => {
     expect(fetchSourceReuse).toHaveBeenCalledExactlyOnceWith(1, { signal: expect.any(AbortSignal) });
     expect(details!.text()).toContain('测试博主 · 已满足作品');
     expect(details!.text()).toContain('本地已有无需获取');
+  });
+
+  it('displays neutral shared bridge token notice when rotating the archive bridge token in Stage 2', async () => {
+    vi.mocked(rotateArchiveBridgeToken).mockResolvedValue({ token: 'synthetic-shared-bridge-token' });
+    const { wrapper } = await mountWorkspace('staging');
+    await flushPromises();
+
+    const rotateBtn = wrapper.findAll('button').find((b) => b.text().includes('生成插件连接密钥'));
+    expect(rotateBtn).toBeDefined();
+    await rotateBtn!.trigger('click');
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('请立即复制到转存插件配置（多源转存助手与 Costuan 助手共用此密钥）；页面刷新后不再显示');
+    expect(wrapper.text()).not.toContain('请立即复制到 CostuanArchiveManager');
   });
 });

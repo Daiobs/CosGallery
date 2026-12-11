@@ -153,12 +153,22 @@ describe('requestJson', () => {
       '/api/admin/rebuild-thumbnails',
       '/api/admin/recovery-points',
       '/api/admin/local-ingest/run',
-      '/api/admin/local-admission/batches/b1/execute'
+      '/api/admin/local-admission/batches/b1/execute',
+      '/api/admin/upstream-radar/unpack/scan',
+      '/api/admin/upstream-radar/unpack/execute',
+      '/api/admin/upstream-radar/unpack/execute-batch',
+      '/api/admin/upstream-radar/unpack/jobs/42/retry-cleanup',
+      '/api/admin/upstream-radar/unpack/jobs/42/cleanup'
     ]) {
       fetchMock.mockClear();
       await requestJson(endpoint, { method: 'POST' });
       expect(fetchMock.mock.calls[0]?.[1]?.signal, endpoint).toBeUndefined();
     }
+
+    // Non-exempt upstream unpack mutations keep the default timeout signal.
+    fetchMock.mockClear();
+    await requestJson('/api/admin/upstream-radar/unpack/passwords', { method: 'POST' });
+    expect(fetchMock.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
 
     // Explicit timeoutMs still overrides long-running exemption.
     fetchMock.mockClear();

@@ -9,22 +9,44 @@
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <RouterLink
+          :to="{ name: 'settings', hash: '#archive-bridge-token' }"
+          class="btn-ghost text-xs no-underline"
+          data-test="goto-bridge-token-settings-link"
+        >
+          插件密钥设置 ↗
+        </RouterLink>
+        <RouterLink
           :to="{ name: 'local-admission-workspace' }"
           class="btn-ghost text-xs no-underline"
           data-test="goto-local-admission-link"
         >
           前往本地入库 ↗
         </RouterLink>
-        <button type="button" class="btn-ghost text-xs" :disabled="loading" @click="refreshAll">
+        <button type="button" class="btn-ghost text-xs" :disabled="loading" data-test="staging-refresh-btn" @click="() => refreshAll()">
           {{ loading ? '刷新中...' : '刷新状态' }}
         </button>
         <button type="button" class="btn-ghost text-xs" @click="$emit('close')">收起</button>
       </div>
     </div>
 
-    <p v-if="notice" class="m-0 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300" role="status" data-test="staging-drawer-notice">
-      {{ notice }}
-    </p>
+    <div
+      v-if="notice"
+      class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+      role="status"
+      data-test="staging-drawer-notice"
+    >
+      <span>{{ notice }}</span>
+      <button
+        v-if="batchUnpackProgress?.active"
+        type="button"
+        class="btn-ghost px-2 py-0.5 text-xs font-semibold text-amber-800 dark:text-amber-200"
+        :disabled="batchUnpackProgress.stopRequested"
+        data-test="stop-batch-unpack-btn"
+        @click="requestStopBatchUnpack"
+      >
+        {{ batchUnpackProgress.stopRequested ? '当前完成后停止...' : '停止后续解包' }}
+      </button>
+    </div>
     <p v-if="error" class="m-0 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300" role="alert" data-test="staging-drawer-error">
       {{ error }}
     </p>
@@ -204,13 +226,13 @@
       <div v-if="scanResult" class="space-y-3">
         <div class="space-y-1.5">
           <div class="text-xs font-semibold">
-            A-Slim 批次自动匹配包（{{ scanResult.stagingItems.length }}）
+            A-Slim 批次自动匹配包（{{ liveStagingItems.length }}）
           </div>
-          <div v-if="scanResult.stagingItems.length === 0" class="rounded border border-border bg-bg/30 p-3 text-xs text-muted">
+          <div v-if="liveStagingItems.length === 0" class="rounded border border-border bg-bg/30 p-3 text-xs text-muted">
             未扫描到匹配的批次原始包。将百度客户端批次目录下载到原始包区后点击「扫描原始包区」。
           </div>
           <div
-            v-for="item in scanResult.stagingItems"
+            v-for="item in liveStagingItems"
             :key="item.archivePath"
             class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-bg/40 px-3 py-2 text-xs"
             :data-test="`scan-staging-row-${item.stagingTaskId}`"
@@ -225,20 +247,31 @@
               <div class="text-[0.72rem] text-muted truncate">
                 批次 {{ item.batchId }} · {{ item.sourceOrder != null ? `NO.${String(item.sourceOrder).padStart(3, '0')} ` : '' }}{{ item.entryTitle }}
               </div>
+              <div
+                v-if="item.lastErrorCode || item.lastErrorDetail"
+                class="text-[0.72rem] text-red-600 dark:text-red-400 break-words"
+                :data-test="`scan-staging-error-${item.stagingTaskId}`"
+              >
+                上次失败：{{ formatJobFailureReason(item.lastErrorCode, item.lastErrorDetail) }}
+              </div>
             </div>
             <div class="flex items-center gap-2">
-              <span v-if="item.alreadyProcessed" class="text-emerald-700 dark:text-emerald-300">
-                已处理 ({{ item.existingJobStatus }})
+              <span
+                v-if="item.isProcessed"
+                class="text-emerald-700 dark:text-emerald-300"
+                :data-test="`scan-staging-status-${item.stagingTaskId}`"
+              >
+                已处理 ({{ item.liveStatus || 'unpacked' }})
               </span>
               <button
                 v-else
                 type="button"
                 class="btn-primary px-2.5 py-1 text-xs"
-                :disabled="working"
+                :disabled="working || item.isUnpacking"
                 :data-test="`unpack-staging-btn-${item.stagingTaskId}`"
                 @click="handleUnpackSingleStaging(item)"
               >
-                安全解包
+                {{ item.isUnpacking ? '解包中...' : '安全解包' }}
               </button>
             </div>
           </div>
@@ -247,13 +280,13 @@
         <!-- Manual Drop Archives (Supports immediate real 291 acceptance!) -->
         <div class="space-y-1.5">
           <div class="text-xs font-semibold">
-            人工直放原始包（显式绑定来源 / 博主 / 条目，{{ scanResult.manualItems.length }}）
+            人工直放原始包（显式绑定来源 / 博主 / 条目，{{ liveManualItems.length }}）
           </div>
-          <div v-if="scanResult.manualItems.length === 0" class="rounded border border-border bg-bg/30 p-3 text-xs text-muted">
+          <div v-if="liveManualItems.length === 0" class="rounded border border-border bg-bg/30 p-3 text-xs text-muted">
             暂无待绑定的人工直放压缩包。可将无后缀压缩包放入 <code>{{ scanResult.unpackInboxRoot }}</code> 或 <code>manual/</code> 下后扫描。
           </div>
           <div
-            v-for="item in scanResult.manualItems"
+            v-for="item in liveManualItems"
             :key="item.archivePath"
             class="space-y-2 rounded-lg border border-border bg-bg/40 p-3 text-xs"
             data-test="scan-manual-row"
@@ -264,15 +297,26 @@
                 <span class="ml-2 rounded bg-surface-hover px-1.5 py-0.5 text-[0.68rem]">{{ item.magicFormat }}</span>
                 <span class="ml-2 text-muted">{{ formatBytes(item.size) }}</span>
               </div>
-              <span v-if="item.alreadyProcessed" class="text-emerald-700 dark:text-emerald-300">
-                已处理 ({{ item.existingJobStatus }})
+              <span v-if="item.isProcessed" class="text-emerald-700 dark:text-emerald-300" data-test="scan-manual-status">
+                已处理 ({{ item.liveStatus || 'unpacked' }})
+              </span>
+              <span v-else-if="item.isUnpacking" class="text-amber-700 dark:text-amber-300" data-test="scan-manual-unpacking">
+                解包中...
               </span>
             </div>
-            <div v-if="!item.alreadyProcessed" class="flex flex-wrap items-center gap-2">
+            <div
+              v-if="item.lastErrorCode || item.lastErrorDetail"
+              class="text-[0.72rem] text-red-600 dark:text-red-400 break-words"
+              data-test="scan-manual-error"
+            >
+              上次失败：{{ formatJobFailureReason(item.lastErrorCode, item.lastErrorDetail) }}
+            </div>
+            <div v-if="!item.isProcessed" class="flex flex-wrap items-center gap-2">
               <select
                 v-model="manualBinding(item).source"
                 class="rounded border border-border bg-bg px-2 py-1 text-xs"
                 aria-label="来源"
+                :disabled="working || item.isUnpacking"
                 data-test="manual-source-select"
                 @change="handleManualTargetChange(item)"
               >
@@ -284,6 +328,7 @@
                 v-model.number="manualBinding(item).creatorId"
                 class="rounded border border-border bg-bg px-2 py-1 text-xs"
                 aria-label="规范博主"
+                :disabled="working || item.isUnpacking"
                 data-test="manual-creator-select"
                 @change="handleManualTargetChange(item)"
               >
@@ -296,7 +341,7 @@
                 v-model.number="manualBinding(item).entryId"
                 class="min-w-[14rem] max-w-md rounded border border-border bg-bg px-2 py-1 text-xs"
                 aria-label="关联雷达净缺失条目"
-                :disabled="!manualBinding(item).creatorId || manualCandidateState(item).loading"
+                :disabled="working || item.isUnpacking || !manualBinding(item).creatorId || manualCandidateState(item).loading"
                 data-test="manual-entry-select"
                 @change="manualBinding(item).autoMatched = false"
               >
@@ -314,11 +359,11 @@
               <button
                 type="button"
                 class="btn-primary px-2.5 py-1 text-xs"
-                :disabled="working || !manualBinding(item).creatorId"
+                :disabled="working || item.isUnpacking || !manualBinding(item).creatorId"
                 data-test="unpack-manual-btn"
                 @click="handleUnpackManual(item)"
               >
-                绑定并安全解包
+                {{ item.isUnpacking ? '解包中...' : '绑定并安全解包' }}
               </button>
               <span
                 v-if="manualBinding(item).autoMatched && manualBinding(item).entryId > 0"
@@ -511,13 +556,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
 import { RouterLink } from 'vue-router';
 
 import {
   addUpstreamUnpackPassword,
   cancelUpstreamStagingBatch,
-  executeUpstreamUnpackBatch,
   executeUpstreamUnpackItem,
   fetchCreatorReconciliation,
   fetchUpstreamDeliveries,
@@ -600,14 +644,151 @@ const EMPTY_MANUAL_CANDIDATES: ManualReconciliationCacheEntry = {
   entries: []
 };
 
+interface BatchUnpackProgressState {
+  active: boolean;
+  currentIndex: number;
+  total: number;
+  currentCreatorName: string;
+  currentArchiveName: string;
+  succeededCount: number;
+  failedCount: number;
+  stopRequested: boolean;
+}
+
+interface LiveUnpackItemOverlay {
+  liveJob: UpstreamUnpackJobView | null;
+  liveStatus: string | null;
+  isUnpacking: boolean;
+  isProcessed: boolean;
+  lastErrorCode: string | null;
+  lastErrorDetail: string | null;
+}
+
+type LiveStagingArchiveItem = ScannedStagingArchiveItem & LiveUnpackItemOverlay;
+type LiveManualArchiveItem = ScannedManualArchiveItem & LiveUnpackItemOverlay;
+
+const batchUnpackProgress = ref<BatchUnpackProgressState | null>(null);
+const activeUnpackingTaskId = ref<number | null>(null);
+const activeUnpackingArchivePath = ref<string | null>(null);
+let unmounted = false;
+
+function normalizeArchivePathKey(value: string): string {
+  return value.trim().replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/$/, '').toLocaleLowerCase();
+}
+
+function formatJobFailureReason(errorCode: string | null, errorDetail: string | null): string {
+  const parts = [errorCode, errorDetail].filter((part): part is string => Boolean(part && part.trim()));
+  return parts.length > 0 ? parts.join(': ') : '解包失败，请查看下方解包记录';
+}
+
+function formatBatchProgressMessage(progress: BatchUnpackProgressState): string {
+  const base = `正在安全解包第 ${progress.currentIndex} / ${progress.total} 个：${progress.currentCreatorName} ${progress.currentArchiveName}（成功 ${progress.succeededCount} · 失败 ${progress.failedCount}）`;
+  return progress.stopRequested ? `${base} — 将在当前文件完成后停止` : base;
+}
+
+function requestStopBatchUnpack(): void {
+  if (!batchUnpackProgress.value || !batchUnpackProgress.value.active || batchUnpackProgress.value.stopRequested) {
+    return;
+  }
+  batchUnpackProgress.value = {
+    ...batchUnpackProgress.value,
+    stopRequested: true
+  };
+  notice.value = formatBatchProgressMessage(batchUnpackProgress.value);
+}
+
+const latestJobByStagingTaskId = computed(() => {
+  const map = new Map<number, UpstreamUnpackJobView>();
+  for (const job of jobs.value) {
+    if (job.stagingTaskId == null) continue;
+    const prev = map.get(job.stagingTaskId);
+    if (!prev || job.id > prev.id) {
+      map.set(job.stagingTaskId, job);
+    }
+  }
+  return map;
+});
+
+const latestJobByArchivePath = computed(() => {
+  const map = new Map<string, UpstreamUnpackJobView>();
+  for (const job of jobs.value) {
+    if (!job.sourceArchivePath) continue;
+    const key = normalizeArchivePathKey(job.sourceArchivePath);
+    const prev = map.get(key);
+    if (!prev || job.id > prev.id) {
+      map.set(key, job);
+    }
+  }
+  return map;
+});
+
+function findLatestJobForStagingItem(item: ScannedStagingArchiveItem): UpstreamUnpackJobView | null {
+  const byTask = latestJobByStagingTaskId.value.get(item.stagingTaskId) ?? null;
+  const byPath = latestJobByArchivePath.value.get(normalizeArchivePathKey(item.archivePath)) ?? null;
+  if (byTask && byPath) return byTask.id >= byPath.id ? byTask : byPath;
+  return byTask ?? byPath;
+}
+
+function findLatestJobForManualItem(item: ScannedManualArchiveItem): UpstreamUnpackJobView | null {
+  return latestJobByArchivePath.value.get(normalizeArchivePathKey(item.archivePath)) ?? null;
+}
+
+const liveStagingItems = computed<LiveStagingArchiveItem[]>(() => {
+  const activePathKey = activeUnpackingArchivePath.value ? normalizeArchivePathKey(activeUnpackingArchivePath.value) : null;
+  return (scanResult.value?.stagingItems ?? []).map((item) => {
+    const liveJob = findLatestJobForStagingItem(item);
+    const liveStatus = liveJob?.status ?? item.existingJobStatus ?? null;
+    const isLocallyActive =
+      activeUnpackingTaskId.value === item.stagingTaskId ||
+      (activePathKey !== null && activePathKey === normalizeArchivePathKey(item.archivePath));
+    const isUnpacking = isLocallyActive || liveStatus === 'unpacking';
+    const isProcessed =
+      !isUnpacking && (liveStatus === 'unpacked' || liveStatus === 'ingested' || (!liveJob && item.alreadyProcessed));
+    const lastErrorCode = !isUnpacking && !isProcessed && liveJob?.status === 'failed' ? liveJob.errorCode : null;
+    const lastErrorDetail = !isUnpacking && !isProcessed && liveJob?.status === 'failed' ? liveJob.errorDetail : null;
+    return {
+      ...item,
+      liveJob,
+      liveStatus,
+      isUnpacking,
+      isProcessed,
+      lastErrorCode,
+      lastErrorDetail
+    };
+  });
+});
+
+const liveManualItems = computed<LiveManualArchiveItem[]>(() => {
+  const activePathKey = activeUnpackingArchivePath.value ? normalizeArchivePathKey(activeUnpackingArchivePath.value) : null;
+  return (scanResult.value?.manualItems ?? []).map((item) => {
+    const liveJob = findLatestJobForManualItem(item);
+    const liveStatus = liveJob?.status ?? item.existingJobStatus ?? null;
+    const isLocallyActive = activePathKey !== null && activePathKey === normalizeArchivePathKey(item.archivePath);
+    const isUnpacking = isLocallyActive || liveStatus === 'unpacking';
+    const isProcessed =
+      !isUnpacking && (liveStatus === 'unpacked' || liveStatus === 'ingested' || (!liveJob && item.alreadyProcessed));
+    const lastErrorCode = !isUnpacking && !isProcessed && liveJob?.status === 'failed' ? liveJob.errorCode : null;
+    const lastErrorDetail = !isUnpacking && !isProcessed && liveJob?.status === 'failed' ? liveJob.errorDetail : null;
+    return {
+      ...item,
+      liveJob,
+      liveStatus,
+      isUnpacking,
+      isProcessed,
+      lastErrorCode,
+      lastErrorDetail
+    };
+  });
+});
+
 const unprocessedStagingItems = computed(() =>
-  (scanResult.value?.stagingItems ?? []).filter((item) => !item.alreadyProcessed)
+  liveStagingItems.value.filter((item) => !item.isProcessed && !item.isUnpacking)
 );
 
 const pendingScanCount = computed(
   () =>
-    unprocessedStagingItems.value.length +
-    (scanResult.value?.manualItems ?? []).filter((item) => !item.alreadyProcessed).length
+    liveStagingItems.value.filter((item) => !item.isProcessed).length +
+    liveManualItems.value.filter((item) => !item.isProcessed).length
 );
 
 function manualBinding(item: ScannedManualArchiveItem) {
@@ -774,17 +955,28 @@ function formatError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-async function refreshAll() {
+async function refreshAll(options?: { preserveMessages?: boolean; skipManualCandidateReset?: boolean }) {
+  const preserveMessages = Boolean(
+    options && typeof options === 'object' && 'preserveMessages' in options && options.preserveMessages
+  );
+  const skipManualCandidateReset = Boolean(
+    options && typeof options === 'object' && 'skipManualCandidateReset' in options && options.skipManualCandidateReset
+  );
+  const shouldRefreshScan = scanResult.value !== null;
   loading.value = true;
-  error.value = '';
+  if (!preserveMessages) {
+    error.value = '';
+  }
   try {
     const [batchRes, deliveryRes, settingsRes, passwordRes, jobsRes] = await Promise.all([
       fetchUpstreamStagingBatches(),
       fetchUpstreamDeliveries(),
       fetchUpstreamUnpackSettings(),
       fetchUpstreamUnpackPasswords(),
-      fetchUpstreamUnpackJobs({ limit: 50 })
+      fetchUpstreamUnpackJobs({ limit: 200 }),
+      ...(shouldRefreshScan ? [handleScanInboxQuiet({ skipManualCandidateReset })] : [])
     ]);
+    if (unmounted) return;
     batches.value = batchRes.batches;
     deliveries.value = deliveryRes.deliveries;
     settings.value = settingsRes;
@@ -793,9 +985,13 @@ async function refreshAll() {
     passwords.value = passwordRes.items;
     jobs.value = jobsRes.jobs;
   } catch (err) {
-    error.value = formatError(err);
+    if (!preserveMessages && !unmounted) {
+      error.value = formatError(err);
+    }
   } finally {
-    loading.value = false;
+    if (!unmounted) {
+      loading.value = false;
+    }
   }
 }
 
@@ -853,19 +1049,34 @@ async function handleScanInbox() {
   notice.value = '';
   try {
     resetManualReconciliationCache();
-    scanResult.value = await scanUpstreamUnpackInbox();
+    const [scanned, jobsRes] = await Promise.all([
+      scanUpstreamUnpackInbox(),
+      fetchUpstreamUnpackJobs({ limit: 200 }).catch(() => null)
+    ]);
+    if (unmounted) return;
+    scanResult.value = scanned;
+    if (jobsRes) {
+      jobs.value = jobsRes.jobs;
+    }
     hydrateInferredManualCandidates(scanResult.value);
     notice.value = `扫描完成：匹配批次包 ${scanResult.value.stagingItems.length} 个，人工直放包 ${scanResult.value.manualItems.length} 个。`;
   } catch (err) {
-    error.value = formatError(err);
+    if (!unmounted) {
+      error.value = formatError(err);
+    }
   } finally {
-    scanning.value = false;
-    working.value = false;
+    if (!unmounted) {
+      scanning.value = false;
+      working.value = false;
+    }
   }
 }
 
-async function handleUnpackSingleStaging(item: ScannedStagingArchiveItem) {
+async function handleUnpackSingleStaging(item: LiveStagingArchiveItem) {
+  if (working.value || item.isUnpacking || item.isProcessed) return;
   working.value = true;
+  activeUnpackingTaskId.value = item.stagingTaskId;
+  activeUnpackingArchivePath.value = item.archivePath;
   error.value = '';
   notice.value = '';
   try {
@@ -874,43 +1085,132 @@ async function handleUnpackSingleStaging(item: ScannedStagingArchiveItem) {
       stagingTaskId: item.stagingTaskId,
       archivePath: item.archivePath
     });
+    if (unmounted) return;
     notice.value = `解包完成：已安全移入等待区 ${res.job.waitingParentName}/${res.job.waitingWorkDirName}`;
-    await Promise.all([refreshAll(), handleScanInboxQuiet()]);
+    await refreshAll({ preserveMessages: true });
     emit('changed');
   } catch (err) {
-    error.value = formatError(err);
-    await refreshAll();
+    if (!unmounted) {
+      error.value = formatError(err);
+      await refreshAll({ preserveMessages: true });
+    }
   } finally {
+    activeUnpackingTaskId.value = null;
+    activeUnpackingArchivePath.value = null;
     working.value = false;
   }
 }
 
 async function handleUnpackAllStaging() {
-  const targets = unprocessedStagingItems.value.map((item) => ({
-    mode: 'staging' as const,
-    stagingTaskId: item.stagingTaskId,
-    archivePath: item.archivePath
-  }));
-  if (targets.length === 0) return;
+  const targets = [...unprocessedStagingItems.value];
+  if (targets.length === 0 || working.value) return;
+
   working.value = true;
   error.value = '';
   notice.value = '';
+
+  let succeededCount = 0;
+  let failedCount = 0;
+  let stoppedEarly = false;
+  const failedDetails: string[] = [];
+
+  batchUnpackProgress.value = {
+    active: true,
+    currentIndex: 0,
+    total: targets.length,
+    currentCreatorName: '',
+    currentArchiveName: '',
+    succeededCount: 0,
+    failedCount: 0,
+    stopRequested: false
+  };
+
   try {
-    const res = await executeUpstreamUnpackBatch(targets);
-    notice.value = `批量解包结束：成功 ${res.succeededCount} 个，失败 ${res.failedCount} 个。`;
-    await Promise.all([refreshAll(), handleScanInboxQuiet()]);
-    emit('changed');
-  } catch (err) {
-    error.value = formatError(err);
+    for (let i = 0; i < targets.length; i += 1) {
+      if (batchUnpackProgress.value?.stopRequested || unmounted) {
+        stoppedEarly = true;
+        break;
+      }
+      const item = targets[i]!;
+      batchUnpackProgress.value = {
+        active: true,
+        currentIndex: i + 1,
+        total: targets.length,
+        currentCreatorName: item.creatorName,
+        currentArchiveName: item.archiveName,
+        succeededCount,
+        failedCount,
+        stopRequested: batchUnpackProgress.value?.stopRequested ?? false
+      };
+      activeUnpackingTaskId.value = item.stagingTaskId;
+      activeUnpackingArchivePath.value = item.archivePath;
+      notice.value = formatBatchProgressMessage(batchUnpackProgress.value);
+
+      try {
+        const res = await executeUpstreamUnpackItem({
+          mode: 'staging',
+          stagingTaskId: item.stagingTaskId,
+          archivePath: item.archivePath
+        });
+        if (res.job?.status === 'failed') {
+          failedCount += 1;
+          failedDetails.push(
+            `${item.creatorName} ${item.archiveName}: ${formatJobFailureReason(res.job.errorCode, res.job.errorDetail)}`
+          );
+        } else {
+          succeededCount += 1;
+        }
+      } catch (err) {
+        failedCount += 1;
+        failedDetails.push(`${item.creatorName} ${item.archiveName}: ${formatError(err)}`);
+      } finally {
+        activeUnpackingTaskId.value = null;
+        activeUnpackingArchivePath.value = null;
+      }
+
+      if (unmounted) break;
+
+      if (batchUnpackProgress.value) {
+        batchUnpackProgress.value = {
+          ...batchUnpackProgress.value,
+          succeededCount,
+          failedCount
+        };
+        notice.value = formatBatchProgressMessage(batchUnpackProgress.value);
+      }
+
+      await refreshAll({ preserveMessages: true, skipManualCandidateReset: true });
+      emit('changed');
+
+      if (batchUnpackProgress.value?.stopRequested) {
+        stoppedEarly = true;
+        break;
+      }
+    }
+
+    if (!unmounted) {
+      const processed = succeededCount + failedCount;
+      notice.value = stoppedEarly
+        ? `已停止后续解包：已处理 ${processed} / ${targets.length} 个（成功 ${succeededCount} · 失败 ${failedCount}）。`
+        : `批量解包结束：共处理 ${targets.length} 个（成功 ${succeededCount} · 失败 ${failedCount}）。`;
+      if (failedDetails.length > 0) {
+        const preview = failedDetails.slice(0, 3).join('；');
+        error.value = `部分解包失败（${failedDetails.length} 个）：${preview}${failedDetails.length > 3 ? '…' : ''}`;
+      }
+    }
   } finally {
+    activeUnpackingTaskId.value = null;
+    activeUnpackingArchivePath.value = null;
+    batchUnpackProgress.value = null;
     working.value = false;
   }
 }
 
-async function handleUnpackManual(item: ScannedManualArchiveItem) {
+async function handleUnpackManual(item: LiveManualArchiveItem) {
   const binding = manualBinding(item);
-  if (!binding.creatorId) return;
+  if (!binding.creatorId || working.value || item.isUnpacking || item.isProcessed) return;
   working.value = true;
+  activeUnpackingArchivePath.value = item.archivePath;
   error.value = '';
   notice.value = '';
   try {
@@ -921,24 +1221,34 @@ async function handleUnpackManual(item: ScannedManualArchiveItem) {
       creatorId: binding.creatorId,
       ...(binding.entryId && Number.isFinite(binding.entryId) && binding.entryId > 0 ? { entryId: binding.entryId } : {})
     });
+    if (unmounted) return;
     notice.value = `人工绑定解包完成：已移入等待区 ${res.job.waitingParentName}/${res.job.waitingWorkDirName}`;
-    await Promise.all([refreshAll(), handleScanInboxQuiet()]);
+    await refreshAll({ preserveMessages: true });
     emit('changed');
   } catch (err) {
-    error.value = formatError(err);
-    await refreshAll();
+    if (!unmounted) {
+      error.value = formatError(err);
+      await refreshAll({ preserveMessages: true });
+    }
   } finally {
+    activeUnpackingArchivePath.value = null;
     working.value = false;
   }
 }
 
-async function handleScanInboxQuiet() {
+async function handleScanInboxQuiet(options: { skipManualCandidateReset?: boolean } = {}) {
   try {
-    resetManualReconciliationCache();
-    scanResult.value = await scanUpstreamUnpackInbox();
-    hydrateInferredManualCandidates(scanResult.value);
+    const scanned = await scanUpstreamUnpackInbox();
+    if (unmounted) return;
+    if (!options.skipManualCandidateReset) {
+      resetManualReconciliationCache();
+    }
+    scanResult.value = scanned;
+    if (!options.skipManualCandidateReset) {
+      hydrateInferredManualCandidates(scanResult.value);
+    }
   } catch {
-    // Ignore secondary scan failure after unpack.
+    // Ignore secondary scan failure after unpack/refresh.
   }
 }
 
@@ -1028,6 +1338,10 @@ async function handleRemovePassword(id: string) {
 
 onMounted(() => {
   void refreshAll();
+});
+
+onBeforeUnmount(() => {
+  unmounted = true;
 });
 
 defineExpose({ refreshAll });

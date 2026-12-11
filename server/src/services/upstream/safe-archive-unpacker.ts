@@ -13,6 +13,7 @@ import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER } from '../../db/storage-volume-bo
 import {
   ArchiveSafetyError,
   assertArchiveListingSafe,
+  DEFAULT_ARCHIVE_SAFETY_LIMITS,
   detectArchiveMagicFile,
   sanitizeSecrets,
   type ArchiveSafetyLimits,
@@ -65,6 +66,12 @@ const TEMPORARY_DOWNLOAD_SUFFIXES = [
 ];
 const BAIDUYUN_TEMP_PATTERN = /(?:^|\.)baiduyun(?:\.|$)/i;
 const DEFAULT_REGISTERED_SOURCES = ['ecytt', 'costuan', 'sndiary'] as const;
+
+export const UPSTREAM_UNPACK_SAFETY_LIMITS: Readonly<ArchiveSafetyLimits> = {
+  ...DEFAULT_ARCHIVE_SAFETY_LIMITS,
+  maxSingleEntryBytes: 32 * 1024 * 1024 * 1024, // 32 GiB
+  maxTotalUncompressedBytes: 64 * 1024 * 1024 * 1024 // 64 GiB
+};
 
 export type UpstreamUnpackJobStatus = 'queued' | 'unpacking' | 'unpacked' | 'ingested' | 'failed' | 'cancelled';
 export type UpstreamUnpackCleanupStatus = 'not_ready' | 'pending' | 'recycled' | 'failed';
@@ -473,7 +480,10 @@ export class SafeArchiveUnpacker {
     this.recycler = options.recycler ?? recycleBinAdapter;
     this.diskGuard = options.diskGuard ?? diskSpaceGuard;
     this.passwordVault = options.passwordVault ?? new UpstreamPasswordVault(this.db);
-    this.safetyLimits = options.safetyLimits ?? {};
+    this.safetyLimits = {
+      ...UPSTREAM_UNPACK_SAFETY_LIMITS,
+      ...(options.safetyLimits ?? {})
+    };
     this.sleepFn = options.sleepFn ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.nowFn = options.nowFn ?? (() => Date.now());
     this.skipMultiVolumeTopologyCheck = options.skipMultiVolumeTopologyCheck ?? false;
