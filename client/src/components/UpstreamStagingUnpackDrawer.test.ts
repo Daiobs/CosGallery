@@ -433,4 +433,453 @@ describe('UpstreamStagingUnpackDrawer', () => {
       creatorId: 12
     });
   });
+
+  it('provides direct header link to Archive Bridge token settings and refreshes scanInbox silently on refreshAll only after a scan', async () => {
+    const wrapper = mount(UpstreamStagingUnpackDrawer, {
+      props: {
+        creatorOptions: [{ creatorId: 11, creatorName: 'SynthAlpha' }]
+      },
+      global: {
+        stubs: { RouterLink: RouterLinkStub }
+      }
+    });
+    await flushPromises();
+
+    // Header direct link to settings#archive-bridge-token
+    const bridgeLink = wrapper.get('[data-test="goto-bridge-token-settings-link"]');
+    expect(bridgeLink.text()).toContain('插件密钥设置');
+    const routerLinks = wrapper.findAllComponents(RouterLinkStub);
+    const settingsLinkComponent = routerLinks.find((c) => c.attributes('data-test') === 'goto-bridge-token-settings-link');
+    expect(settingsLinkComponent?.props('to')).toEqual({ name: 'settings', hash: '#archive-bridge-token' });
+
+    // Before first scan: refreshAll does NOT trigger scanUpstreamUnpackInbox
+    await wrapper.get('[data-test="staging-refresh-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.scanUpstreamUnpackInbox).not.toHaveBeenCalled();
+
+    // After scan: refreshAll silently refreshes scanUpstreamUnpackInbox as well
+    await wrapper.get('[data-test="staging-tab-unpack"]').trigger('click');
+    await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.scanUpstreamUnpackInbox).toHaveBeenCalledTimes(1);
+
+    await wrapper.get('[data-test="staging-refresh-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.scanUpstreamUnpackInbox).toHaveBeenCalledTimes(2);
+  });
+
+  it('merges live jobs state onto scanned rows: disables unpacking row, deducts unpacked/ingested from pending count, and renders inline red failure details', async () => {
+    const baseScan = {
+      unpackInboxRoot: 'R:\\cos原始压缩包',
+      exists: true,
+      stagingItems: [
+        {
+          kind: 'staging',
+          stagingTaskId: 910,
+          batchId: '2026-12-11-b01',
+          subscriptionId: 101,
+          entryId: 310,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          sourceOrder: 310,
+          entryTitle: 'Set 310 Unpacking',
+          archivePath: 'R:\\cos原始压缩包\\2026-12-11-b01\\ecytt__SynthAlpha\\310',
+          relativePath: '2026-12-11-b01/ecytt__SynthAlpha/310',
+          archiveName: '310',
+          size: 1024,
+          mtimeMs: 1700000000000,
+          magicFormat: '7z',
+          alreadyProcessed: false,
+          existingJobId: null,
+          existingJobStatus: null
+        },
+        {
+          kind: 'staging',
+          stagingTaskId: 911,
+          batchId: '2026-12-11-b01',
+          subscriptionId: 101,
+          entryId: 311,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          sourceOrder: 311,
+          entryTitle: 'Set 311 Unpacked',
+          archivePath: 'R:\\cos原始压缩包\\2026-12-11-b01\\ecytt__SynthAlpha\\311',
+          relativePath: '2026-12-11-b01/ecytt__SynthAlpha/311',
+          archiveName: '311',
+          size: 2048,
+          mtimeMs: 1700000000000,
+          magicFormat: '7z',
+          alreadyProcessed: false,
+          existingJobId: null,
+          existingJobStatus: null
+        },
+        {
+          kind: 'staging',
+          stagingTaskId: 912,
+          batchId: '2026-12-11-b01',
+          subscriptionId: 101,
+          entryId: 312,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          sourceOrder: 312,
+          entryTitle: 'Set 312 Failed',
+          archivePath: 'R:\\cos原始压缩包\\2026-12-11-b01\\ecytt__SynthAlpha\\312',
+          relativePath: '2026-12-11-b01/ecytt__SynthAlpha/312',
+          archiveName: '312',
+          size: 4096,
+          mtimeMs: 1700000000000,
+          magicFormat: '7z',
+          alreadyProcessed: false,
+          existingJobId: null,
+          existingJobStatus: null
+        }
+      ],
+      manualItems: [],
+      ignoredItems: []
+    };
+
+    // Even if scanInbox still reports alreadyProcessed: false, live jobs immediately synchronize UI & counts!
+    apiMocks.scanUpstreamUnpackInbox.mockResolvedValue(baseScan);
+    apiMocks.fetchUpstreamUnpackJobs.mockResolvedValue({
+      jobs: [
+        {
+          id: 601,
+          stagingTaskId: 910,
+          subscriptionId: 101,
+          entryId: 310,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          sourceArchivePath: 'R:\\cos原始压缩包\\2026-12-11-b01\\ecytt__SynthAlpha\\310',
+          sourceArchiveName: '310',
+          sourceArchiveSize: 1024,
+          sourceArchiveMtime: 1700000000000,
+          sourceArchiveSha256: 'a',
+          waitingParentName: null,
+          waitingWorkDirName: null,
+          status: 'unpacking',
+          cleanupStatus: 'not_ready',
+          errorCode: null,
+          errorDetail: null,
+          cleanupError: null,
+          createdAt: '2026-12-11T00:00:00Z',
+          updatedAt: '2026-12-11T00:00:00Z',
+          completedAt: null
+        },
+        {
+          id: 602,
+          stagingTaskId: 911,
+          subscriptionId: 101,
+          entryId: 311,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          sourceArchivePath: 'R:\\cos原始压缩包\\2026-12-11-b01\\ecytt__SynthAlpha\\311',
+          sourceArchiveName: '311',
+          sourceArchiveSize: 2048,
+          sourceArchiveMtime: 1700000000000,
+          sourceArchiveSha256: 'b',
+          waitingParentName: 'SynthAlpha',
+          waitingWorkDirName: 'NO.311 Set',
+          status: 'unpacked',
+          cleanupStatus: 'not_ready',
+          errorCode: null,
+          errorDetail: null,
+          cleanupError: null,
+          createdAt: '2026-12-11T00:00:00Z',
+          updatedAt: '2026-12-11T00:00:00Z',
+          completedAt: null
+        },
+        {
+          id: 603,
+          stagingTaskId: 912,
+          subscriptionId: 101,
+          entryId: 312,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          sourceArchivePath: 'R:\\cos原始压缩包\\2026-12-11-b01\\ecytt__SynthAlpha\\312',
+          sourceArchiveName: '312',
+          sourceArchiveSize: 4096,
+          sourceArchiveMtime: 1700000000000,
+          sourceArchiveSha256: 'c',
+          waitingParentName: null,
+          waitingWorkDirName: null,
+          status: 'failed',
+          cleanupStatus: 'not_ready',
+          errorCode: 'ARCHIVE_BOMB_DETECTED',
+          errorDetail: 'Archive entry exceeds maximum single-entry size',
+          cleanupError: null,
+          createdAt: '2026-12-11T00:00:00Z',
+          updatedAt: '2026-12-11T00:00:00Z',
+          completedAt: null
+        },
+        {
+          id: 604,
+          stagingTaskId: 912,
+          subscriptionId: 101,
+          entryId: 312,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          sourceArchivePath: 'R:\\cos原始压缩包\\2026-12-11-b01\\ecytt__SynthAlpha\\312',
+          sourceArchiveName: '312',
+          sourceArchiveSize: 4096,
+          sourceArchiveMtime: 1700000000000,
+          sourceArchiveSha256: 'c',
+          waitingParentName: null,
+          waitingWorkDirName: null,
+          status: 'failed',
+          cleanupStatus: 'not_ready',
+          errorCode: 'ARCHIVE_BOMB_DETECTED',
+          errorDetail: 'Retry still exceeded limit',
+          cleanupError: null,
+          createdAt: '2026-12-11T00:01:00Z',
+          updatedAt: '2026-12-11T00:01:00Z',
+          completedAt: null
+        }
+      ]
+    });
+
+    const wrapper = mount(UpstreamStagingUnpackDrawer, {
+      props: { creatorOptions: [{ creatorId: 11, creatorName: 'SynthAlpha' }] },
+      global: { stubs: { RouterLink: RouterLinkStub } }
+    });
+    await flushPromises();
+
+    // Before scan: deduplicated unpacked/ingested count is 1 (failed retries do not inflate the primary tab badge)
+    expect(wrapper.get('[data-test="staging-tab-unpack"]').text()).toContain('待解 0 · 已解 1');
+
+    await wrapper.get('[data-test="staging-tab-unpack"]').trigger('click');
+    await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
+    await flushPromises();
+
+    // 311 (unpacked) immediately deducted -> 待解 2 · 已解 1 (310 unpacking + 312 failed; total 3 packages, never inflated by 4 history rows)
+    expect(wrapper.get('[data-test="staging-tab-unpack"]').text()).toContain('待解 2 · 已解 1');
+    expect(wrapper.text()).toContain('共 4 条执行记录');
+    // Batch unpack button excludes both unpacked (311) AND currently unpacking (310) -> only 1 runnable (312)
+    expect(wrapper.get('[data-test="unpack-all-staging-btn"]').text()).toContain('一键解包本批全部（1）');
+
+    // 310 shows '解包中...' and disabled button
+    const unpackingBtn = wrapper.get('[data-test="unpack-staging-btn-910"]');
+    expect(unpackingBtn.text()).toContain('解包中...');
+    expect(unpackingBtn.attributes('disabled')).toBeDefined();
+
+    // 311 shows processed status instead of action button
+    expect(wrapper.get('[data-test="scan-staging-status-911"]').text()).toContain('已处理 (unpacked)');
+    expect(wrapper.find('[data-test="unpack-staging-btn-911"]').exists()).toBe(false);
+
+    // 312 shows latest inline red error (from job #604) directly inside its row and remains retryable
+    const inlineError = wrapper.get('[data-test="scan-staging-error-912"]');
+    expect(inlineError.text()).toContain('ARCHIVE_BOMB_DETECTED');
+    expect(inlineError.text()).toContain('Retry still exceeded limit');
+    expect(wrapper.get('[data-test="unpack-staging-btn-912"]').attributes('disabled')).toBeUndefined();
+  });
+
+  it('executes batch unpack sequentially via executeUpstreamUnpackItem with live progress, continues past single failures, and stops after current item on stop request', async () => {
+    const threeItemsScan = {
+      unpackInboxRoot: 'R:\\cos原始压缩包',
+      exists: true,
+      stagingItems: [
+        {
+          kind: 'staging',
+          stagingTaskId: 921,
+          batchId: '2026-12-11-b02',
+          subscriptionId: 101,
+          entryId: 321,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          sourceOrder: 321,
+          entryTitle: 'Set 321',
+          archivePath: 'R:\\cos原始压缩包\\2026-12-11-b02\\ecytt__SynthAlpha\\321',
+          relativePath: '2026-12-11-b02/ecytt__SynthAlpha/321',
+          archiveName: '321',
+          size: 1000,
+          mtimeMs: 1700000000000,
+          magicFormat: '7z',
+          alreadyProcessed: false,
+          existingJobId: null,
+          existingJobStatus: null
+        },
+        {
+          kind: 'staging',
+          stagingTaskId: 922,
+          batchId: '2026-12-11-b02',
+          subscriptionId: 101,
+          entryId: 322,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          sourceOrder: 322,
+          entryTitle: 'Set 322',
+          archivePath: 'R:\\cos原始压缩包\\2026-12-11-b02\\ecytt__SynthAlpha\\322',
+          relativePath: '2026-12-11-b02/ecytt__SynthAlpha/322',
+          archiveName: '322',
+          size: 2000,
+          mtimeMs: 1700000000000,
+          magicFormat: '7z',
+          alreadyProcessed: false,
+          existingJobId: null,
+          existingJobStatus: null
+        },
+        {
+          kind: 'staging',
+          stagingTaskId: 923,
+          batchId: '2026-12-11-b02',
+          subscriptionId: 101,
+          entryId: 323,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          sourceOrder: 323,
+          entryTitle: 'Set 323',
+          archivePath: 'R:\\cos原始压缩包\\2026-12-11-b02\\ecytt__SynthAlpha\\323',
+          relativePath: '2026-12-11-b02/ecytt__SynthAlpha/323',
+          archiveName: '323',
+          size: 3000,
+          mtimeMs: 1700000000000,
+          magicFormat: '7z',
+          alreadyProcessed: false,
+          existingJobId: null,
+          existingJobStatus: null
+        }
+      ],
+      manualItems: [],
+      ignoredItems: []
+    };
+
+    const liveJobs: Array<Record<string, unknown>> = [];
+    apiMocks.scanUpstreamUnpackInbox.mockResolvedValue(threeItemsScan);
+    apiMocks.fetchUpstreamUnpackJobs.mockImplementation(async () => ({ jobs: [...liveJobs] }));
+
+    // Case 1: Full run with item 2 failing -> continues to item 3, refreshes after each item, never calls executeUpstreamUnpackBatch
+    let resolveFirst!: (v: unknown) => void;
+    apiMocks.executeUpstreamUnpackItem
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve;
+          })
+      )
+      .mockImplementationOnce(async () => {
+        liveJobs.unshift({
+          id: 702,
+          stagingTaskId: 922,
+          creatorId: 11,
+          source: 'ecytt',
+          sourceArchivePath: 'R:\\cos原始压缩包\\2026-12-11-b02\\ecytt__SynthAlpha\\322',
+          sourceArchiveName: '322',
+          status: 'failed',
+          cleanupStatus: 'not_ready',
+          errorCode: 'PASSWORD_INVALID',
+          errorDetail: '密码校验失败'
+        });
+        throw new Error('密码校验失败');
+      })
+      .mockImplementationOnce(async () => {
+        liveJobs.unshift({
+          id: 703,
+          stagingTaskId: 923,
+          creatorId: 11,
+          source: 'ecytt',
+          sourceArchivePath: 'R:\\cos原始压缩包\\2026-12-11-b02\\ecytt__SynthAlpha\\323',
+          sourceArchiveName: '323',
+          status: 'unpacked',
+          cleanupStatus: 'not_ready',
+          errorCode: null,
+          errorDetail: null
+        });
+        return { job: { id: 703, status: 'unpacked', waitingParentName: 'SynthAlpha', waitingWorkDirName: 'NO.323' } };
+      });
+
+    const wrapper = mount(UpstreamStagingUnpackDrawer, {
+      props: { creatorOptions: [{ creatorId: 11, creatorName: 'SynthAlpha' }] },
+      global: { stubs: { RouterLink: RouterLinkStub } }
+    });
+    await flushPromises();
+    await wrapper.get('[data-test="staging-tab-unpack"]').trigger('click');
+    await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
+    await flushPromises();
+
+    // Start batch unpack; while item 1 is in flight, verify live progress text + stop button + active row '解包中...'
+    const batchClickPromise = wrapper.get('[data-test="unpack-all-staging-btn"]').trigger('click');
+    await flushPromises();
+
+    expect(apiMocks.executeUpstreamUnpackBatch).not.toHaveBeenCalled();
+    expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledTimes(1);
+    expect(wrapper.get('[data-test="staging-drawer-notice"]').text()).toContain(
+      '正在安全解包第 1 / 3 个：SynthAlpha 321（成功 0 · 失败 0）'
+    );
+    expect(wrapper.find('[data-test="stop-batch-unpack-btn"]').exists()).toBe(true);
+    expect(wrapper.get('[data-test="unpack-staging-btn-921"]').text()).toContain('解包中...');
+
+    liveJobs.unshift({
+      id: 701,
+      stagingTaskId: 921,
+      creatorId: 11,
+      source: 'ecytt',
+      sourceArchivePath: 'R:\\cos原始压缩包\\2026-12-11-b02\\ecytt__SynthAlpha\\321',
+      sourceArchiveName: '321',
+      status: 'unpacked',
+      cleanupStatus: 'not_ready',
+      errorCode: null,
+      errorDetail: null
+    });
+    resolveFirst({ job: { id: 701, status: 'unpacked', waitingParentName: 'SynthAlpha', waitingWorkDirName: 'NO.321' } });
+    await batchClickPromise;
+    await flushPromises();
+
+    // All 3 items ran sequentially (1 succeeded, 2 failed, 3 succeeded)
+    expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledTimes(3);
+    expect(wrapper.get('[data-test="staging-drawer-notice"]').text()).toContain('共处理 3 个（成功 2 · 失败 1）');
+    expect(wrapper.get('[data-test="staging-drawer-error"]').text()).toContain('部分解包失败（1 个）');
+    expect(wrapper.get('[data-test="scan-staging-error-922"]').text()).toContain('PASSWORD_INVALID');
+    expect(wrapper.get('[data-test="staging-tab-unpack"]').text()).toContain('待解 1 · 已解 2');
+
+    // Case 2: Reset liveJobs and test "停止后续解包" stops cleanly after item 1 completes without calling item 2 or 3
+    liveJobs.length = 0;
+    apiMocks.executeUpstreamUnpackItem.mockReset();
+    let resolveStopItem1!: (v: unknown) => void;
+    apiMocks.executeUpstreamUnpackItem.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveStopItem1 = resolve;
+        })
+    );
+    await wrapper.get('[data-test="staging-refresh-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="unpack-all-staging-btn"]').text()).toContain('一键解包本批全部（3）');
+
+    const stopRunPromise = wrapper.get('[data-test="unpack-all-staging-btn"]').trigger('click');
+    await flushPromises();
+
+    // User clicks "停止后续解包" while item 1 is still unpacking
+    await wrapper.get('[data-test="stop-batch-unpack-btn"]').trigger('click');
+    expect(wrapper.get('[data-test="staging-drawer-notice"]').text()).toContain('将在当前文件完成后停止');
+
+    // Finish item 1 -> loop stops immediately without starting item 2
+    liveJobs.unshift({
+      id: 711,
+      stagingTaskId: 921,
+      creatorId: 11,
+      source: 'ecytt',
+      sourceArchivePath: 'R:\\cos原始压缩包\\2026-12-11-b02\\ecytt__SynthAlpha\\321',
+      sourceArchiveName: '321',
+      status: 'unpacked',
+      cleanupStatus: 'not_ready',
+      errorCode: null,
+      errorDetail: null
+    });
+    resolveStopItem1({ job: { id: 711, status: 'unpacked', waitingParentName: 'SynthAlpha', waitingWorkDirName: 'NO.321' } });
+    await stopRunPromise;
+    await flushPromises();
+
+    expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledTimes(1);
+    expect(wrapper.get('[data-test="staging-drawer-notice"]').text()).toContain('已停止后续解包：已处理 1 / 3 个（成功 1 · 失败 0）');
+    expect(wrapper.get('[data-test="staging-tab-unpack"]').text()).toContain('待解 2 · 已解 1');
+  });
 });

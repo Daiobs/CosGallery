@@ -681,6 +681,7 @@
         </template>
 
         <CompanionGrantPanel v-if="currentCategory === 'access'" />
+        <ArchiveBridgeTokenPanel v-if="currentCategory === 'access'" />
 
         <!-- CATEGORY: GENERAL -->
         <template v-if="currentCategory === 'general'">
@@ -2309,6 +2310,7 @@ import ApplicationRecoveryPanel from '../components/ApplicationRecoveryPanel.vue
 import StorageVolumesPanel from '../components/settings/StorageVolumesPanel.vue';
 import AdvertisementRulesPanel from '../components/settings/AdvertisementRulesPanel.vue';
 import CompanionGrantPanel from '../components/CompanionGrantPanel.vue';
+import ArchiveBridgeTokenPanel from '../components/ArchiveBridgeTokenPanel.vue';
 import ScanActivityContent from '../components/ScanActivityContent.vue';
 import TechnicalErrorNotice from '../components/TechnicalErrorNotice.vue';
 import {
@@ -4675,6 +4677,11 @@ watch(
     const category = (hash ?? '').replace(/^#/, '');
     if (category === 'library' || category === 'general' || category === 'places' || category === 'access' || category === 'status') {
       currentCategory.value = category;
+    } else if (category === 'archive-bridge-token') {
+      currentCategory.value = 'access';
+      void nextTick(() => {
+        document.getElementById('archive-bridge-token')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+      });
     }
   },
   { immediate: true }

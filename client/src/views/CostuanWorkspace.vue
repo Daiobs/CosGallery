@@ -98,7 +98,7 @@
 
       </section>
       <div v-if="bridgeToken" class="mt-3 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-sm text-amber-900">
-        <strong>请立即复制到 CostuanArchiveManager；页面刷新后不再显示。</strong>
+        <strong>请立即复制到转存插件配置（多源转存助手与 Costuan 助手共用此密钥）；页面刷新后不再显示。</strong>
         <div class="mt-2 flex gap-2">
           <input :value="bridgeToken" readonly class="h-10 min-w-0 flex-1 rounded-lg border border-amber-300 bg-white px-3 font-mono text-xs" />
           <button type="button" class="rounded-lg border border-amber-300 bg-white px-4 text-xs font-semibold" @click="copyBridgeToken">复制</button>

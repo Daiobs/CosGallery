@@ -2250,4 +2250,36 @@ describe('SettingsView', () => {
     });
   });
 
+  it('renders ArchiveBridgeTokenPanel alongside CompanionGrantPanel in the access section', async () => {
+    useAppStore().$patch({ stats: createAppStatus() });
+    const bridgeStatusSpy = vi.spyOn(galleryApi, 'fetchArchiveBridgeStatus').mockResolvedValue({ configured: true });
+    const wrapper = mount(SettingsView, {
+      global: {
+        stubs: {
+          ConfirmDialog: true,
+          ApplicationRecoveryPanel: true,
+          StorageVolumesPanel: true,
+          AdvertisementRulesPanel: true,
+          CompanionGrantPanel: true
+        }
+      }
+    });
+    await flushPromises();
+
+    expect(wrapper.find('[data-test="archive-bridge-token-panel"]').exists()).toBe(false);
+
+    const accessButton = wrapper
+      .findAll('button')
+      .find((button) => ['Access', '安全与访问', 'Security & Access', 'Acceso'].some((label) => button.text().includes(label)));
+    expect(accessButton).toBeDefined();
+    await accessButton!.trigger('click');
+    await flushPromises();
+
+    expect(wrapper.find('companion-grant-panel-stub').exists()).toBe(true);
+    expect(wrapper.find('[data-test="archive-bridge-token-panel"]').exists()).toBe(true);
+    expect(wrapper.get('[data-test="archive-bridge-token-panel"]').text()).toContain('转存助手桥接密钥（Archive Bridge）');
+    expect(bridgeStatusSpy).toHaveBeenCalledTimes(1);
+    wrapper.unmount();
+  });
+
 });

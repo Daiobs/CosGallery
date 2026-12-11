@@ -5,14 +5,23 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import sharp from 'sharp';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { schemaSql } from '../src/db/schema.js';
-import { assertArchiveListingSafe, assertSafeArchiveEntry, detectArchiveMagicFromBuffer } from '../src/utils/archive-safety.js';
+import {
+  assertArchiveListingSafe,
+  assertSafeArchiveEntry,
+  DEFAULT_ARCHIVE_SAFETY_LIMITS,
+  detectArchiveMagicFromBuffer
+} from '../src/utils/archive-safety.js';
 import { TrustedSevenZip } from '../src/utils/trusted-seven-zip.js';
 import { validateStorageTopology } from '../src/services/storage-topology-validator.js';
 import { UpstreamPasswordVault } from '../src/services/upstream/upstream-password-vault.js';
-import { isTemporaryDownloadFilename, SafeArchiveUnpacker } from '../src/services/upstream/safe-archive-unpacker.js';
+import {
+  isTemporaryDownloadFilename,
+  SafeArchiveUnpacker,
+  UPSTREAM_UNPACK_SAFETY_LIMITS
+} from '../src/services/upstream/safe-archive-unpacker.js';
 import { UpstreamStagingService } from '../src/services/upstream/upstream-staging-service.js';
 import { discoverAllTestBinaries } from './helpers/binary-discovery.js';
 
@@ -271,6 +280,123 @@ describe('M1: SafeArchiveUnpacker, UpstreamPasswordVault, archive-safety & four-
 
     const bombListing = `----------\nPath = bomb.bin\nSize = 400000000\n`;
     expect(() => assertArchiveListingSafe(bombListing, 1024)).toThrow(/compression ratio/i);
+  });
+
+  it('allows 12.66 GiB 1.0x uncompressed archives under UPSTREAM_UNPACK_SAFETY_LIMITS while preserving legacy defaults and blocking >200x compression bombs', async () => {
+    // Legacy archive-safety.ts defaults remain strictly 8 GiB / 32 GiB for local-ingest zero regression.
+    expect(DEFAULT_ARCHIVE_SAFETY_LIMITS.maxSingleEntryBytes).toBe(8 * 1024 * 1024 * 1024);
+    expect(DEFAULT_ARCHIVE_SAFETY_LIMITS.maxTotalUncompressedBytes).toBe(32 * 1024 * 1024 * 1024);
+
+    // Upstream unpacker limits allow large double-layer video sets up to 32 GiB single / 64 GiB total while keeping ratio/entry guards strict.
+    expect(UPSTREAM_UNPACK_SAFETY_LIMITS).toEqual({
+      maxSingleEntryBytes: 32 * 1024 * 1024 * 1024,
+      maxTotalUncompressedBytes: 64 * 1024 * 1024 * 1024,
+      maxEntries: 50_000,
+      maxCompressionRatio: 200,
+      compressionRatioThresholdBytes: 256 * 1024 * 1024
+    });
+
+    const largeVideoSetBytes = Math.round(12.66 * 1024 * 1024 * 1024); // ~13,593,571,491 bytes
+    const tenMiBBytes = 10 * 1024 * 1024;
+    const largeListing = `----------\nPath = 291\nSize = ${largeVideoSetBytes}\n`;
+
+    // Legacy defaults still reject >8 GiB single entry
+    expect(() => assertArchiveListingSafe(largeListing, largeVideoSetBytes)).toThrow(/maximum single-entry/i);
+
+    // UPSTREAM_UNPACK_SAFETY_LIMITS allows 12.66 GiB 1.0x uncompressed single entry
+    const safeSummary = assertArchiveListingSafe(largeListing, largeVideoSetBytes, UPSTREAM_UNPACK_SAFETY_LIMITS);
+    expect(safeSummary.entryCount).toBe(1);
+    expect(safeSummary.totalUncompressedBytes).toBe(largeVideoSetBytes);
+    expect(safeSummary.maxEntryBytes).toBe(largeVideoSetBytes);
+    expect(safeSummary.compressionRatio).toBeCloseTo(1.0, 5);
+
+    // Real compression bomb: 10 MiB archive inflating to 12.66 GiB (~1296x > 200x) is STILL blocked with ARCHIVE_BOMB_DETECTED
+    let bombError: unknown;
+    try {
+      assertArchiveListingSafe(largeListing, tenMiBBytes, UPSTREAM_UNPACK_SAFETY_LIMITS);
+    } catch (err) {
+      bombError = err;
+    }
+    expect(bombError).toMatchObject({
+      code: 'ARCHIVE_BOMB_DETECTED'
+    });
+    expect(bombError instanceof Error ? bombError.message : '').toMatch(/compression ratio/i);
+
+    // Over-limit single entry (>32 GiB) is still rejected
+    const over32GiB = 33 * 1024 * 1024 * 1024;
+    expect(() =>
+      assertArchiveListingSafe(`----------\nPath = huge.bin\nSize = ${over32GiB}\n`, over32GiB, UPSTREAM_UNPACK_SAFETY_LIMITS)
+    ).toThrow(/maximum single-entry/i);
+
+    // Verify SafeArchiveUnpacker.probeAndExtractLayer passes UPSTREAM_UNPACK_SAFETY_LIMITS by default
+    const largeArchivePath = path.join(unpackInboxRoot, 'manual', '291-large');
+    await fs.mkdir(path.dirname(largeArchivePath), { recursive: true });
+    await fs.writeFile(largeArchivePath, Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0, 0]));
+
+    const resolvedLargeArchive = path.resolve(largeArchivePath);
+    const realLstat = fs.lstat.bind(fs);
+    let simulatedArchiveSize = largeVideoSetBytes;
+    const lstatSpy = vi.spyOn(fs, 'lstat').mockImplementation(async (targetPath, options) => {
+      const stat = await realLstat(targetPath, options as never);
+      if (path.resolve(String(targetPath)) === resolvedLargeArchive) {
+        return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { size: simulatedArchiveSize });
+      }
+      return stat;
+    });
+
+    try {
+      const unpacker = new SafeArchiveUnpacker({
+        db,
+        galleryRoot,
+        inboxRoot: legacyInboxRoot,
+        processingRoot,
+        waitingRoot,
+        passwordVault: new UpstreamPasswordVault(db, privateRoot),
+        diskGuard: { assertSufficientSpace: async () => undefined },
+        sleepFn: async () => undefined,
+        skipMultiVolumeTopologyCheck: true,
+        sevenZipRunner: async (_req, args) => {
+          if (args[0] === 'l') {
+            return { code: 0, stdout: `----------\nPath = NO.291 Video Set/clip.mp4\nSize = ${largeVideoSetBytes}\n`, stderr: '' };
+          }
+          if (args[0] === 'x') {
+            const outArg = args.find((a) => a.startsWith('-o')) ?? '';
+            const outDir = outArg.slice(2);
+            const workDir = path.join(outDir, 'NO.291 Video Set');
+            await fs.mkdir(workDir, { recursive: true });
+            await fs.writeFile(path.join(workDir, 'clip.mp4'), 'synthetic-video');
+            return { code: 0, stdout: 'Everything is Ok', stderr: '' };
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        }
+      });
+      unpacker.saveSettings({ unpackInboxRoot, fileStableSeconds: 0 });
+
+      // 1.0x 12.66 GiB unpack succeeds through probeAndExtractLayer
+      const okJob = await unpacker.unpackItem({
+        mode: 'manual',
+        archivePath: largeArchivePath,
+        source: 'ecytt',
+        creatorId,
+        entryId: entry291Id
+      });
+      expect(okJob.status).toBe('unpacked');
+      expect(okJob.waitingWorkDirName).toBe('NO.291 Video Set');
+
+      // 10 MiB -> 12.66 GiB bomb is blocked with ARCHIVE_BOMB_DETECTED through probeAndExtractLayer
+      simulatedArchiveSize = tenMiBBytes;
+      await expect(
+        unpacker.unpackItem({
+          mode: 'manual',
+          archivePath: largeArchivePath,
+          source: 'ecytt',
+          creatorId,
+          entryId: entry292Id
+        })
+      ).rejects.toMatchObject({ code: 'ARCHIVE_BOMB_DETECTED' });
+    } finally {
+      lstatSpy.mockRestore();
+    }
   });
 
   it('stores multi-source passwords encrypted via AES-256-GCM (write-only view, never exposes plaintext)', () => {
