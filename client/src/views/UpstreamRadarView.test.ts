@@ -1,7 +1,36 @@
+import { defineComponent } from 'vue';
+import { createMemoryHistory, createRouter, RouterView } from 'vue-router';
 import { flushPromises, mount } from '@vue/test-utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import UpstreamRadarView from './UpstreamRadarView.vue';
+
+async function mountRadar() {
+  const StagingStub = defineComponent({ template: '<div data-test="staging-route-stub">Staging</div>' });
+  const Shell = defineComponent({
+    components: { RouterView },
+    template: '<div><RouterView /></div>'
+  });
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      {
+        path: '/creator-admission',
+        name: 'creator-admission',
+        component: Shell,
+        children: [
+          { path: 'radar', name: 'upstream-radar', component: UpstreamRadarView },
+          { path: 'staging', name: 'upstream-staging', component: StagingStub }
+        ]
+      }
+    ]
+  });
+  await router.push('/creator-admission/radar');
+  await router.isReady();
+  const wrapper = mount(RouterView, { global: { plugins: [router] } });
+  await flushPromises();
+  return { wrapper, router };
+}
 
 const apiMocks = vi.hoisted(() => ({
   fetchUpstreamSources: vi.fn(),
@@ -292,8 +321,7 @@ describe('UpstreamRadarView', () => {
   });
 
   it('renders 3-tier reconciliation derived without duplicate summary fetch, shows Costuan co-migration disclosure, and executes 1-click legacy confirm', async () => {
-    const wrapper = mount(UpstreamRadarView);
-    await flushPromises();
+    const { wrapper } = await mountRadar();
 
     // P1-1: UpstreamRadarView must derive top metrics from sources + overview without calling /summary!
     expect(apiMocks.fetchUpstreamRadarSummary).not.toHaveBeenCalled();
@@ -321,10 +349,10 @@ describe('UpstreamRadarView', () => {
     };
     window.addEventListener('cosgallery:upstream-radar-updated', onUpdated);
     try {
-      const wrapper = mount(UpstreamRadarView);
-      await flushPromises();
+      const { wrapper } = await mountRadar();
 
-      // First click opens inline confirmation gate without calling delete API
+      // First click opens overflow menu -> remove opens inline confirmation gate without calling delete API
+      await wrapper.get('[data-test="creator-actions-menu-btn"]').trigger('click');
       await wrapper.get('[data-test="remove-subscription-btn"]').trigger('click');
       expect(apiMocks.deleteUpstreamSubscription).not.toHaveBeenCalled();
       expect(wrapper.find('[data-test="confirm-remove-subscription-btn"]').exists()).toBe(true);
@@ -332,9 +360,10 @@ describe('UpstreamRadarView', () => {
       // Clicking cancel dismisses confirmation without deleting
       await wrapper.get('[data-test="cancel-remove-subscription-btn"]').trigger('click');
       expect(apiMocks.deleteUpstreamSubscription).not.toHaveBeenCalled();
-      expect(wrapper.find('[data-test="remove-subscription-btn"]').exists()).toBe(true);
+      expect(wrapper.find('[data-test="creator-actions-menu-btn"]').exists()).toBe(true);
 
-      // Re-open and explicitly confirm removal
+      // Re-open menu and explicitly confirm removal
+      await wrapper.get('[data-test="creator-actions-menu-btn"]').trigger('click');
       await wrapper.get('[data-test="remove-subscription-btn"]').trigger('click');
       apiMocks.fetchUpstreamOverview.mockResolvedValueOnce({ items: [] });
       await wrapper.get('[data-test="confirm-remove-subscription-btn"]').trigger('click');
@@ -350,9 +379,9 @@ describe('UpstreamRadarView', () => {
   });
 
   it('runs cold-start batch binding wizard with exact 1:1 pre-checked and ambiguous unchecked', async () => {
-    const wrapper = mount(UpstreamRadarView);
-    await flushPromises();
+    const { wrapper } = await mountRadar();
 
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
     await wrapper.get('[data-test="open-cold-start-btn"]').trigger('click');
     await flushPromises();
     expect(apiMocks.previewUpstreamColdStart).toHaveBeenCalledWith('ecytt');
@@ -477,8 +506,7 @@ describe('UpstreamRadarView', () => {
     apiMocks.fetchCreatorReconciliation.mockResolvedValue(fortyFiveRec);
 
     apiMocks.ignoreUpstreamEntries.mockResolvedValue({ ignoredCount: 1 });
-    const wrapper = mount(UpstreamRadarView);
-    await flushPromises();
+    const { wrapper } = await mountRadar();
 
     // Default page size 30 -> only 30 rows rendered on page 1 instead of flooding 45 rows
     expect(wrapper.findAll('[data-test="net-missing-row"]')).toHaveLength(30);
@@ -580,8 +608,7 @@ describe('UpstreamRadarView', () => {
       .mockResolvedValueOnce(buildRec(30));
     apiMocks.ignoreUpstreamEntries.mockResolvedValue({ ignoredCount: 1 });
 
-    const wrapper = mount(UpstreamRadarView);
-    await flushPromises();
+    const { wrapper } = await mountRadar();
 
     // Navigate to page 2 (contains only the 31st entry: entryId 3030)
     expect(wrapper.get('[data-test="entry-pagination"]').text()).toContain('第 1 / 2 页');
@@ -725,8 +752,7 @@ describe('UpstreamRadarView', () => {
       ]
     });
 
-    const wrapper = mount(UpstreamRadarView);
-    await flushPromises();
+    const { wrapper } = await mountRadar();
 
     // Owned tab active by default; net-missing card excludes the 400 roster-only noise!
     expect(wrapper.get('[data-test="metric-net-missing"]').text()).toContain('2');
@@ -742,6 +768,7 @@ describe('UpstreamRadarView', () => {
     expect(apiMocks.batchDeleteUpstreamSubscriptions).toHaveBeenCalledWith([2]);
 
     // Open cold-start wizard -> switch to Local Reverse-Lookup tab -> fuzzy suggestion is UNCHECKED by default
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
     await wrapper.get('[data-test="open-cold-start-btn"]').trigger('click');
     await flushPromises();
     await wrapper.get('[data-test="cold-start-tab-reverse"]').trigger('click');
@@ -851,8 +878,7 @@ describe('UpstreamRadarView', () => {
       ])
     );
 
-    const wrapper = mount(UpstreamRadarView);
-    await flushPromises();
+    const { wrapper } = await mountRadar();
     await wrapper.get('[data-test="tab-likely-owned"]').trigger('click');
 
     // Side-by-side P/V and corroborated green badge rendered
@@ -971,8 +997,7 @@ describe('UpstreamRadarView', () => {
       skippedAlreadyFulfilled: 0
     }));
 
-    const wrapperBig = mount(UpstreamRadarView);
-    await flushPromises();
+    const { wrapper: wrapperBig } = await mountRadar();
     await wrapperBig.get('[data-test="tab-likely-owned"]').trigger('click');
     await wrapperBig.get('[data-test="select-filtered-manual-btn"]').trigger('click');
     await wrapperBig.get('[data-test="confirm-manual-batch-btn"]').trigger('click');
@@ -1072,8 +1097,7 @@ describe('UpstreamRadarView', () => {
       }
     });
 
-    const wrapper = mount(UpstreamRadarView);
-    await flushPromises();
+    const { wrapper } = await mountRadar();
     await wrapper.get('[data-test="tab-likely-owned"]').trigger('click');
 
     // Upstream side falls back to P + formatted bytes when mediaSummary is null
@@ -1250,10 +1274,10 @@ describe('UpstreamRadarView', () => {
         skippedAlreadyFulfilled: 0
       });
 
-    const wrapper = mount(UpstreamRadarView);
-    await flushPromises();
+    const { wrapper } = await mountRadar();
 
-    // Open global backlog drawer -> Tab 1 HWM cleanup
+    // Open global backlog modal via maintenance menu -> Tab 1 HWM cleanup
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
     await wrapper.get('[data-test="open-global-backlog-btn"]').trigger('click');
     await flushPromises();
     expect(apiMocks.fetchUpstreamBacklogPreview).toHaveBeenCalledWith('ecytt');
@@ -1274,12 +1298,15 @@ describe('UpstreamRadarView', () => {
       maxOrderByCreatorId: { '11': 80 }
     });
     expect(wrapper.get('[data-test="radar-notice"]').text()).toContain('已忽略 1 位博主的 10 条历史旧账');
+    expect(wrapper.get('[data-test="global-backlog-panel"] [data-test="modal-shell-notice"]').text()).toContain(
+      '已忽略 1 位博主的 10 条历史旧账'
+    );
 
     // One-click restore button is visible (hwmAlreadyIgnoredCount > 0) and calls restore API
     await wrapper.get('[data-test="backlog-hwm-restore-btn"]').trigger('click');
     await flushPromises();
     expect(apiMocks.restoreUpstreamHistoricalBacklog).toHaveBeenCalledWith('ecytt', {});
-    expect(wrapper.get('[data-test="radar-notice"]').text()).toContain('已撤销 1 位博主的 6 条高水位线历史清噪记录');
+    expect(wrapper.get('[data-test="radar-notice"]').text()).toContain('已撤销 1 位博主的 6 条历史旧账清理记录');
 
     // Tab 2: Global Tier 0 batch confirm with sequential per-creator progress
     await wrapper.get('[data-test="backlog-tab-tier0"]').trigger('click');
@@ -1339,6 +1366,9 @@ describe('UpstreamRadarView', () => {
     expect(errText).toContain('已完成 1 / 2 位博主');
     expect(errText).toContain('SynthBeta');
     expect(errText).toContain('目标存储卷暂时离线');
+    expect(wrapper.get('[data-test="global-backlog-panel"] [data-test="modal-shell-error"]').text()).toContain(
+      '目标存储卷暂时离线'
+    );
 
     wrapper.unmount();
   });
@@ -1436,8 +1466,7 @@ describe('UpstreamRadarView', () => {
     });
     apiMocks.ignoreUpstreamEntries.mockResolvedValue({ ignoredCount: 1 });
 
-    const wrapper = mount(UpstreamRadarView);
-    await flushPromises();
+    const { wrapper } = await mountRadar();
 
     // New vs Historical badges rendered accurately against HWM=50
     expect(wrapper.get('[data-test="entry-hwm-badge-new-6001"]').text()).toContain('真新更');
@@ -1522,8 +1551,8 @@ describe('UpstreamRadarView', () => {
       }
     });
 
-    const wrapper2 = mount(UpstreamRadarView);
-    await flushPromises();
+    const { wrapper: wrapper2 } = await mountRadar();
+    await wrapper2.get('[data-test="entry-more-btn-6002"]').trigger('click');
     await wrapper2.get('[data-test="ignore-before-entry-6002"]').trigger('click');
     await flushPromises();
     expect(apiMocks.ignoreUpstreamEntries).toHaveBeenCalledWith(11, {
@@ -1631,12 +1660,44 @@ describe('UpstreamRadarView', () => {
       }
     });
 
-    const wrapper = mount(UpstreamRadarView, {
-      global: {
-        stubs: { RouterLink: { props: ['to'], template: '<a><slot /></a>' } }
-      }
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({
+      batches: [
+        {
+          id: '2026-12-11-active',
+          cloudRootPath: '/cos待入库总汇',
+          topologyMode: 'batch_flat_source',
+          maxCreators: 50,
+          creatorCount: 2,
+          status: 'staged',
+          notes: null,
+          createdAt: '2026-12-11T09:00:00.000Z',
+          updatedAt: '2026-12-11T09:00:00.000Z',
+          completedAt: null,
+          counts: { total: 5, pending: 0, claimed: 0, staged: 3, downloaded: 0, unpacking: 0, unpacked: 2, ingested: 0, failed: 0, cancelled: 0 }
+        },
+        {
+          id: '2026-12-11-fully-unpacked',
+          cloudRootPath: '/cos待入库总汇',
+          topologyMode: 'batch_flat_source',
+          maxCreators: 50,
+          creatorCount: 2,
+          status: 'staged',
+          notes: null,
+          createdAt: '2026-12-11T08:00:00.000Z',
+          updatedAt: '2026-12-11T08:00:00.000Z',
+          completedAt: null,
+          counts: { total: 21, pending: 0, claimed: 0, staged: 0, downloaded: 0, unpacking: 0, unpacked: 21, ingested: 0, failed: 0, cancelled: 0 }
+        }
+      ]
     });
-    await flushPromises();
+
+    const { wrapper, router } = await mountRadar();
+
+    // Fully unpacked batch (pending+claimed+staged === 0) MUST be excluded from target batch selector
+    const batchSelectText = wrapper.get('[data-test="target-staging-batch-select"]').text();
+    expect(batchSelectText).toContain('2026-12-11-active');
+    expect(batchSelectText).not.toContain('2026-12-11-fully-unpacked');
+    expect(wrapper.find('[data-test="historical-backlog-banner"]').exists()).toBe(false);
 
     // Entry 7002 is already in-flight ('staged'), so its checkbox must be disabled
     expect((wrapper.get('[data-test="staging-check-7002"]').element as HTMLInputElement).disabled).toBe(true);
@@ -1651,10 +1712,145 @@ describe('UpstreamRadarView', () => {
       source: 'ecytt'
     });
 
-    // Toggle staging/unpack drawer
+    // Top button navigates directly to first-class /creator-admission/staging route (no inline drawer)
+    expect(wrapper.find('[data-test="staging-unpack-drawer"]').exists()).toBe(false);
     await wrapper.get('[data-test="open-staging-unpack-btn"]').trigger('click');
     await flushPromises();
-    expect(wrapper.find('[data-test="staging-unpack-drawer"]').exists()).toBe(true);
+    expect(router.currentRoute.value.name).toBe('upstream-staging');
+    wrapper.unmount();
+  });
+
+  it('Round 1 P1-1: displays errors inside source-config and cold-start modals, clears stale feedback on open, and renders cold-start failure empty state with retry', async () => {
+    apiMocks.updateUpstreamSource.mockRejectedValueOnce(new Error('镜像域名格式非法'));
+    apiMocks.previewUpstreamColdStart
+      .mockRejectedValueOnce(new Error('上游镜像连接超时'))
+      .mockResolvedValueOnce({
+        source: 'ecytt',
+        resolvedDomain: 'upstream-wp.example',
+        pagesFetched: 1,
+        totalIndexPosts: 1,
+        exactUniqueCount: 1,
+        ambiguousCount: 0,
+        unmatchedCount: 0,
+        alreadyBoundCount: 0,
+        items: [
+          {
+            wpPostId: 7020,
+            sourceCollectionId: 'post:7020',
+            title: 'SynthRecovered 合集 5套',
+            modifiedGmt: '2026-12-10T10:00:00',
+            categories: [2],
+            primaryName: 'SynthRecovered',
+            aliases: [],
+            declaredWorkCount: 5,
+            collectionUrl: 'https://upstream-wp.example/7020.html',
+            alreadyBound: false,
+            boundCreatorId: null,
+            boundCreatorName: null,
+            confidence: 'exact_unique',
+            defaultSelected: true,
+            recommendedCreatorId: 28,
+            candidates: [{ creatorId: 28, canonicalName: 'SynthRecovered', localWorkCount: 5, matchedBy: 'canonical_name' }]
+          }
+        ]
+      });
+
+    const { wrapper } = await mountRadar();
+
+    // Source config modal shows validation error inside modal body (role="alert")
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
+    await wrapper.get('[data-test="toggle-config-btn"]').trigger('click');
+    await wrapper.get('[data-test="save-config-btn"]').trigger('click');
+    await flushPromises();
+
+    const cfgError = wrapper.get('[data-test="source-config-panel"] [data-test="modal-shell-error"]');
+    expect(cfgError.attributes('role')).toBe('alert');
+    expect(cfgError.text()).toContain('镜像域名格式非法');
+
+    // Closing config modal and opening cold-start clears stale config error first, then shows cold-start failure + retry empty state
+    await wrapper.get('[data-test="close-source-config-btn"]').trigger('click');
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
+    await wrapper.get('[data-test="open-cold-start-btn"]').trigger('click');
+    await flushPromises();
+
+    const coldErr = wrapper.get('[data-test="cold-start-panel"] [data-test="modal-shell-error"]');
+    expect(coldErr.text()).toContain('上游镜像连接超时');
+    expect(coldErr.text()).not.toContain('镜像域名格式非法');
+    expect(wrapper.find('[data-test="cold-start-empty-state"]').exists()).toBe(true);
+
+    // Clicking retry recovers the preview cleanly and clears error
+    await wrapper.get('[data-test="cold-start-retry-scan-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="cold-start-empty-state"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="cold-start-panel"] [data-test="modal-shell-error"]').exists()).toBe(false);
+    expect(wrapper.get('[data-test="commit-cold-start-btn"]').text()).toContain('1 位博主');
+    wrapper.unmount();
+  });
+
+  it('Round 1 P2-2: retains checked net-missing entries when enqueue fails and clears them after subsequent success refresh', async () => {
+    apiMocks.createOrAppendUpstreamStagingBatch.mockRejectedValueOnce(new Error('当前批次博主数量已达上限'));
+
+    const { wrapper } = await mountRadar();
+    const chk = wrapper.get('[data-test="staging-check-2"]');
+    await chk.setValue(true);
+    expect((chk.element as HTMLInputElement).checked).toBe(true);
+
+    // First attempt fails -> checkbox MUST remain checked so user can switch target batch and retry
+    await wrapper.get('[data-test="enqueue-selected-staging-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="radar-error"]').text()).toContain('当前批次博主数量已达上限');
+    expect((wrapper.get('[data-test="staging-check-2"]').element as HTMLInputElement).checked).toBe(true);
+
+    // Second attempt succeeds without re-checking -> reconciliation refresh clears selection automatically
+    await wrapper.get('[data-test="enqueue-selected-staging-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.createOrAppendUpstreamStagingBatch).toHaveBeenCalledTimes(2);
+    expect(apiMocks.createOrAppendUpstreamStagingBatch).toHaveBeenLastCalledWith({
+      entryIds: [2],
+      source: 'ecytt'
+    });
+    expect((wrapper.get('[data-test="staging-check-2"]').element as HTMLInputElement).checked).toBe(false);
+    wrapper.unmount();
+  });
+
+  it('Round 1 P2-3: dismisses maintenance and detail-panel dropdown menus on Escape/outside click and enforces mutual exclusion across detail menus', async () => {
+    const { wrapper } = await mountRadar();
+
+    // 1. Top maintenance menu: Escape closes it, outside click closes it
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
+    expect(wrapper.find('[data-test="radar-maintenance-menu"]').exists()).toBe(true);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    await flushPromises();
+    expect(wrapper.find('[data-test="radar-maintenance-menu"]').exists()).toBe(false);
+
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
+    expect(wrapper.find('[data-test="radar-maintenance-menu"]').exists()).toBe(true);
+    document.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await flushPromises();
+    expect(wrapper.find('[data-test="radar-maintenance-menu"]').exists()).toBe(false);
+
+    // 2. Detail panel 3 menus: mutually exclusive + Escape + outside click
+    await wrapper.get('[data-test="creator-actions-menu-btn"]').trigger('click');
+    expect(wrapper.find('[data-test="creator-actions-menu"]').exists()).toBe(true);
+
+    await wrapper.get('[data-test="net-missing-more-btn"]').trigger('click');
+    expect(wrapper.find('[data-test="creator-actions-menu"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="net-missing-more-menu"]').exists()).toBe(true);
+
+    await wrapper.get('[data-test="entry-more-btn-2"]').trigger('click');
+    expect(wrapper.find('[data-test="net-missing-more-menu"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="entry-more-menu-2"]').exists()).toBe(true);
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    await flushPromises();
+    expect(wrapper.find('[data-test="entry-more-menu-2"]').exists()).toBe(false);
+
+    await wrapper.get('[data-test="creator-actions-menu-btn"]').trigger('click');
+    expect(wrapper.find('[data-test="creator-actions-menu"]').exists()).toBe(true);
+    document.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await flushPromises();
+    expect(wrapper.find('[data-test="creator-actions-menu"]').exists()).toBe(false);
+
     wrapper.unmount();
   });
 });

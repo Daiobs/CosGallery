@@ -1180,6 +1180,41 @@ export class LocalAdmissionWebService {
       FROM archive_catalog_local_works l LEFT JOIN posts p ON p.id=l.post_id WHERE l.work_id=? ORDER BY l.id`).all(id)}); }
   private sourceFact(id:number) {return hash({source:this.db.prepare('SELECT * FROM archive_catalog_source_works WHERE id=?').get(id),
     tasks:this.db.prepare('SELECT id,status,attempt_count FROM archive_catalog_download_tasks WHERE source_work_id=? ORDER BY id').all(id)});}
+  private canFallbackLegacyLocalPost(): boolean {
+    return (
+      tableExists(this.db, 'archive_catalog_local_creator_folders') &&
+      tableHasColumn(this.db, 'archive_catalog_local_creator_folders', 'gallery_folder_id') &&
+      tableHasColumn(this.db, 'archive_catalog_local_creator_folders', 'relative_path') &&
+      tableHasColumn(this.db, 'archive_catalog_local_creator_folders', 'is_active') &&
+      tableHasColumn(this.db, 'archive_catalog_local_creator_folders', 'match_status') &&
+      tableHasColumn(this.db, 'archive_catalog_local_creator_folders', 'creator_id') &&
+      tableHasColumn(this.db, 'archive_catalog_local_works', 'local_creator_folder_id') &&
+      tableHasColumn(this.db, 'archive_catalog_local_works', 'relative_path') &&
+      tableHasColumn(this.db, 'archive_catalog_local_works', 'match_status') &&
+      tableHasColumn(this.db, 'posts', 'folder_id') &&
+      tableHasColumn(this.db, 'posts', 'source_path')
+    );
+  }
+  private localPostJoinSql(): string {
+    if (!this.canFallbackLegacyLocalPost()) {
+      return 'LEFT JOIN posts p ON p.id=l.post_id';
+    }
+    return `LEFT JOIN archive_catalog_local_creator_folders f
+        ON f.id=l.local_creator_folder_id
+        AND f.is_active=1
+        AND f.match_status='matched'
+        AND f.creator_id=w.creator_id
+      LEFT JOIN posts p ON p.id=COALESCE(
+        l.post_id,
+        (SELECT legacy.id FROM posts legacy
+         WHERE l.is_active=1
+           AND l.match_status='matched'
+           AND f.gallery_folder_id IS NOT NULL
+           AND legacy.folder_id=f.gallery_folder_id
+           AND legacy.source_path=rtrim(replace(f.relative_path,char(92),'/'),'/') || '/' || ltrim(replace(l.relative_path,char(92),'/'),'/')
+         LIMIT 1)
+      )`;
+  }
   works(creatorId:number,q='',page=1,pageSize=24) {
     this.creator(creatorId);page=Math.max(1,page);pageSize=Math.min(50,Math.max(1,pageSize));
     const query=q.trim().toLocaleLowerCase(),no=/^(?:no\.?\s*)?0*(\d+)$/i.exec(query)?.[1];
@@ -1189,7 +1224,7 @@ export class LocalAdmissionWebService {
     const args=[creatorId,query,query,no?Number(no):-1,query];
     const from=`FROM archive_catalog_works w LEFT JOIN resource_catalog_rows r ON r.work_id=w.id AND r.creator_id=w.creator_id
       LEFT JOIN archive_catalog_local_works l ON l.id=COALESCE(w.primary_local_work_id,(SELECT l2.id FROM archive_catalog_local_works l2 WHERE l2.work_id=w.id AND l2.is_active=1 ORDER BY l2.post_id IS NULL,l2.id ASC LIMIT 1))
-      LEFT JOIN posts p ON p.id=l.post_id`;
+      ${this.localPostJoinSql()}`;
     const total=Number(this.db.prepare(`SELECT COUNT(*) n ${from} WHERE ${where}`).get(...args)!.n);
     const rows=this.db.prepare(`SELECT w.id,w.display_title,w.primary_local_work_id,l.image_count,l.video_count,l.total_bytes,l.is_active,p.id post_id,
       r.no_number,r.local_state,(SELECT i.id FROM post_items pi JOIN images i ON i.id=pi.image_id
@@ -1223,11 +1258,11 @@ export class LocalAdmissionWebService {
         taskIds:this.db.prepare('SELECT id FROM archive_catalog_download_tasks WHERE source_work_id=? ORDER BY id').all(s.id).map(t=>Number(t.id))}))};
   }
   private workChoice(workId:number,creatorId:number){
-    const row=this.db.prepare(`SELECT w.id,w.display_title,w.primary_local_work_id,l.image_count,l.video_count,l.total_bytes,l.is_active,l.post_id,r.no_number,r.local_state,
+    const row=this.db.prepare(`SELECT w.id,w.display_title,w.primary_local_work_id,l.image_count,l.video_count,l.total_bytes,l.is_active,p.id post_id,r.no_number,r.local_state,
       (SELECT i.id FROM post_items pi JOIN images i ON i.id=pi.image_id WHERE pi.post_id=p.id AND i.is_deleted=0 AND i.is_trashed=0 AND i.thumbnail_path IS NOT NULL ORDER BY pi.position LIMIT 1) cover_image_id
       FROM archive_catalog_works w
       LEFT JOIN archive_catalog_local_works l ON l.id=COALESCE(w.primary_local_work_id,(SELECT l2.id FROM archive_catalog_local_works l2 WHERE l2.work_id=w.id AND l2.is_active=1 ORDER BY l2.post_id IS NULL,l2.id ASC LIMIT 1))
-      LEFT JOIN posts p ON p.id=l.post_id
+      ${this.localPostJoinSql()}
       LEFT JOIN resource_catalog_rows r ON r.work_id=w.id AND r.creator_id=w.creator_id
       WHERE w.id=? AND w.creator_id=? AND (p.id IS NULL OR (p.is_deleted=0 AND p.is_trashed=0))`).get(workId,creatorId);
     return row?this.choice(row):null;

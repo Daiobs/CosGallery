@@ -1153,6 +1153,7 @@ export class SafeArchiveUnpacker {
 
     // Resolve binding metadata (staging task OR manual binding)
     let stagingTaskId: number | null = null;
+    let stagingBatchId: string | null = null;
     let subscriptionId: number | null = null;
     let entryId: number | null = null;
     let creatorId: number;
@@ -1164,7 +1165,7 @@ export class SafeArchiveUnpacker {
     if (input.mode === 'staging') {
       const taskRow = this.db
         .prepare(
-          `SELECT t.id, t.subscription_id, t.entry_id, t.creator_id, t.source, t.source_order,
+          `SELECT t.id, t.batch_id, t.subscription_id, t.entry_id, t.creator_id, t.source, t.source_order,
                   c.canonical_name AS creator_name, e.clean_title
            FROM upstream_staging_tasks t
            JOIN archive_catalog_creators c ON c.id = t.creator_id
@@ -1174,6 +1175,7 @@ export class SafeArchiveUnpacker {
         .get(input.stagingTaskId) as
         | {
             id: number;
+            batch_id: string;
             subscription_id: number;
             entry_id: number;
             creator_id: number;
@@ -1187,6 +1189,7 @@ export class SafeArchiveUnpacker {
         throw new SafeArchiveUnpackError('关联的上游暂存任务不存在。', 'STAGING_TASK_NOT_FOUND', 404);
       }
       stagingTaskId = Number(taskRow.id);
+      stagingBatchId = taskRow.batch_id;
       subscriptionId = Number(taskRow.subscription_id);
       entryId = Number(taskRow.entry_id);
       creatorId = Number(taskRow.creator_id);
@@ -1271,6 +1274,9 @@ export class SafeArchiveUnpacker {
         this.db
           .prepare("UPDATE upstream_staging_tasks SET status = 'unpacking', updated_at = ? WHERE id = ?")
           .run(now, stagingTaskId);
+        if (stagingBatchId) {
+          refreshUpstreamStagingBatchStatusInTx(this.db, stagingBatchId, now);
+        }
       }
 
       const inserted = this.db
@@ -1436,6 +1442,9 @@ export class SafeArchiveUnpacker {
           this.db
             .prepare("UPDATE upstream_staging_tasks SET status = 'unpacked', last_error = NULL, updated_at = ? WHERE id = ?")
             .run(doneAt, stagingTaskId);
+          if (stagingBatchId) {
+            refreshUpstreamStagingBatchStatusInTx(this.db, stagingBatchId, doneAt);
+          }
         }
       });
 
@@ -1465,6 +1474,9 @@ export class SafeArchiveUnpacker {
           this.db
             .prepare("UPDATE upstream_staging_tasks SET status = 'downloaded', last_error = ?, updated_at = ? WHERE id = ?")
             .run(safeDetail, failAt, stagingTaskId);
+          if (stagingBatchId) {
+            refreshUpstreamStagingBatchStatusInTx(this.db, stagingBatchId, failAt);
+          }
         }
       });
 
@@ -1553,6 +1565,7 @@ export class SafeArchiveUnpacker {
             "UPDATE upstream_unpack_jobs SET cleanup_status = 'recycled', cleanup_error = '原压缩包已不存在', updated_at = ? WHERE id = ?"
           )
           .run(now, jobId);
+        invalidateUpstreamRadarCache();
         return this.getJob(jobId)!;
       }
 
@@ -1564,11 +1577,13 @@ export class SafeArchiveUnpacker {
       this.db
         .prepare("UPDATE upstream_unpack_jobs SET cleanup_status = 'recycled', cleanup_error = NULL, updated_at = ? WHERE id = ?")
         .run(now, jobId);
+      invalidateUpstreamRadarCache();
     } catch (error) {
       const detail = (error instanceof Error ? error.message : String(error)).slice(0, 1000);
       this.db
         .prepare("UPDATE upstream_unpack_jobs SET cleanup_status = 'failed', cleanup_error = ?, updated_at = ? WHERE id = ?")
         .run(detail, now, jobId);
+      invalidateUpstreamRadarCache();
     }
 
     return this.getJob(jobId)!;

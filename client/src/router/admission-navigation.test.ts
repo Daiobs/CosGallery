@@ -36,20 +36,42 @@ describe('creator admission routing compatibility', () => {
     expect(router.currentRoute.value.meta.admission).toBe(true);
   });
 
-  it('defaults to local but does not override explicit context', async () => {
+  it('defaults to radar (D1-a) while preserving explicit context and legacy ?collection / ?from=unpack deep links', async () => {
     await router.push('/creator-admission');
+    expect(router.currentRoute.value.name).toBe('upstream-radar');
+    await router.push('/creator-admission?collection=existing#results');
     expect(router.currentRoute.value.name).toBe('local-admission-workspace');
+    expect(router.currentRoute.value.query).toEqual({ collection: 'existing' });
+    expect(router.currentRoute.value.hash).toBe('#results');
+    await router.push('/creator-admission?from=unpack');
+    expect(router.currentRoute.value.name).toBe('local-admission-workspace');
+    expect(router.currentRoute.value.query).toEqual({ from: 'unpack' });
     await router.push('/creator-admission?creatorId=17&sourceEvidenceId=9');
     expect(router.currentRoute.value.name).toBe('local-admission');
     expect(router.currentRoute.value.params.creatorId).toBe('17');
     await router.push('/creator-admission?kind=stage3&jobId=42');
     expect(router.currentRoute.value.name).toBe('local-review');
+    await router.push('/creator-admission/staging');
+    expect(router.currentRoute.value.name).toBe('upstream-staging');
+    expect(router.currentRoute.value.meta.admission).toBe(true);
   });
 
   it('retains admin protection for children and all compatibility links', async () => {
     const auth = useAuthStore(pinia);
     auth.$patch({ capabilities: { ...auth.capabilities, canAccessSettings: false } });
-    for (const url of ['/archive-catalog', '/local-admission', '/local-admission/17', '/local-review', '/creator-admission', '/creator-admission/local', '/creator-admission/local/17', '/creator-admission/review', '/creator-admission/costuan', '/creator-admission/radar']) {
+    for (const url of [
+      '/archive-catalog',
+      '/local-admission',
+      '/local-admission/17',
+      '/local-review',
+      '/creator-admission',
+      '/creator-admission/radar',
+      '/creator-admission/staging',
+      '/creator-admission/local',
+      '/creator-admission/local/17',
+      '/creator-admission/review',
+      '/creator-admission/costuan'
+    ]) {
       expect(canAccessRoute(router.resolve(url)), url).toBe(false);
       await router.push(url);
       expect(router.currentRoute.value.name, url).toBe('home');
