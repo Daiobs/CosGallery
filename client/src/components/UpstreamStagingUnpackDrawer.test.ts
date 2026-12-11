@@ -616,6 +616,30 @@ describe('UpstreamStagingUnpackDrawer', () => {
           createdAt: '2026-12-11T00:00:00Z',
           updatedAt: '2026-12-11T00:00:00Z',
           completedAt: null
+        },
+        {
+          id: 604,
+          stagingTaskId: 912,
+          subscriptionId: 101,
+          entryId: 312,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          sourceArchivePath: 'R:\\cos原始压缩包\\2026-12-11-b01\\ecytt__SynthAlpha\\312',
+          sourceArchiveName: '312',
+          sourceArchiveSize: 4096,
+          sourceArchiveMtime: 1700000000000,
+          sourceArchiveSha256: 'c',
+          waitingParentName: null,
+          waitingWorkDirName: null,
+          status: 'failed',
+          cleanupStatus: 'not_ready',
+          errorCode: 'ARCHIVE_BOMB_DETECTED',
+          errorDetail: 'Retry still exceeded limit',
+          cleanupError: null,
+          createdAt: '2026-12-11T00:01:00Z',
+          updatedAt: '2026-12-11T00:01:00Z',
+          completedAt: null
         }
       ]
     });
@@ -626,12 +650,16 @@ describe('UpstreamStagingUnpackDrawer', () => {
     });
     await flushPromises();
 
+    // Before scan: deduplicated unpacked/ingested count is 1 (failed retries do not inflate the primary tab badge)
+    expect(wrapper.get('[data-test="staging-tab-unpack"]').text()).toContain('待解 0 · 已解 1');
+
     await wrapper.get('[data-test="staging-tab-unpack"]').trigger('click');
     await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
     await flushPromises();
 
-    // 311 (unpacked) immediately deducted -> 待解 2 · 记录 3 (310 unpacking + 312 failed)
-    expect(wrapper.get('[data-test="staging-tab-unpack"]').text()).toContain('待解 2 · 记录 3');
+    // 311 (unpacked) immediately deducted -> 待解 2 · 已解 1 (310 unpacking + 312 failed; total 3 packages, never inflated by 4 history rows)
+    expect(wrapper.get('[data-test="staging-tab-unpack"]').text()).toContain('待解 2 · 已解 1');
+    expect(wrapper.text()).toContain('共 4 条执行记录');
     // Batch unpack button excludes both unpacked (311) AND currently unpacking (310) -> only 1 runnable (312)
     expect(wrapper.get('[data-test="unpack-all-staging-btn"]').text()).toContain('一键解包本批全部（1）');
 
@@ -644,10 +672,10 @@ describe('UpstreamStagingUnpackDrawer', () => {
     expect(wrapper.get('[data-test="scan-staging-status-911"]').text()).toContain('已处理 (unpacked)');
     expect(wrapper.find('[data-test="unpack-staging-btn-911"]').exists()).toBe(false);
 
-    // 312 shows inline red error directly inside its row and remains retryable
+    // 312 shows latest inline red error (from job #604) directly inside its row and remains retryable
     const inlineError = wrapper.get('[data-test="scan-staging-error-912"]');
     expect(inlineError.text()).toContain('ARCHIVE_BOMB_DETECTED');
-    expect(inlineError.text()).toContain('Archive entry exceeds maximum single-entry size');
+    expect(inlineError.text()).toContain('Retry still exceeded limit');
     expect(wrapper.get('[data-test="unpack-staging-btn-912"]').attributes('disabled')).toBeUndefined();
   });
 
@@ -810,7 +838,7 @@ describe('UpstreamStagingUnpackDrawer', () => {
     expect(wrapper.get('[data-test="staging-drawer-notice"]').text()).toContain('共处理 3 个（成功 2 · 失败 1）');
     expect(wrapper.get('[data-test="staging-drawer-error"]').text()).toContain('部分解包失败（1 个）');
     expect(wrapper.get('[data-test="scan-staging-error-922"]').text()).toContain('PASSWORD_INVALID');
-    expect(wrapper.get('[data-test="staging-tab-unpack"]').text()).toContain('待解 1 · 记录 3');
+    expect(wrapper.get('[data-test="staging-tab-unpack"]').text()).toContain('待解 1 · 已解 2');
 
     // Case 2: Reset liveJobs and test "停止后续解包" stops cleanly after item 1 completes without calling item 2 or 3
     liveJobs.length = 0;
@@ -852,6 +880,6 @@ describe('UpstreamStagingUnpackDrawer', () => {
 
     expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledTimes(1);
     expect(wrapper.get('[data-test="staging-drawer-notice"]').text()).toContain('已停止后续解包：已处理 1 / 3 个（成功 1 · 失败 0）');
-    expect(wrapper.get('[data-test="staging-tab-unpack"]').text()).toContain('待解 2 · 记录 1');
+    expect(wrapper.get('[data-test="staging-tab-unpack"]').text()).toContain('待解 2 · 已解 1');
   });
 });

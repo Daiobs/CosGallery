@@ -73,7 +73,7 @@
         data-test="staging-tab-unpack"
         @click="activeTab = 'unpack'"
       >
-        安全解包台（待解 {{ pendingScanCount }} · 记录 {{ jobs.length }}）
+        安全解包台（待解 {{ pendingScanCount }} · 已解 {{ unpackedCount }}）
       </button>
       <button
         type="button"
@@ -390,7 +390,7 @@
 
       <!-- Recent Unpack Jobs & Independent Recycle Retry -->
       <div class="space-y-1.5">
-        <div class="text-xs font-semibold">近期解包任务与原包回收状态（{{ jobs.length }}）</div>
+        <div class="text-xs font-semibold">近期解包记录与原包回收状态（共 {{ jobs.length }} 条执行记录）</div>
         <div v-if="jobs.length === 0" class="rounded border border-border bg-bg/30 p-3 text-xs text-muted">
           尚无解包记录。
         </div>
@@ -790,6 +790,33 @@ const pendingScanCount = computed(
     liveStagingItems.value.filter((item) => !item.isProcessed).length +
     liveManualItems.value.filter((item) => !item.isProcessed).length
 );
+
+const unpackedCount = computed(() => {
+  if (scanResult.value) {
+    return (
+      liveStagingItems.value.filter((item) => item.isProcessed).length +
+      liveManualItems.value.filter((item) => item.isProcessed).length
+    );
+  }
+  const latestByKey = new Map<string, UpstreamUnpackJobView>();
+  for (const job of jobs.value) {
+    const key =
+      job.stagingTaskId != null
+        ? `task:${job.stagingTaskId}`
+        : `path:${normalizeArchivePathKey(job.sourceArchivePath)}`;
+    const prev = latestByKey.get(key);
+    if (!prev || job.id > prev.id) {
+      latestByKey.set(key, job);
+    }
+  }
+  let count = 0;
+  for (const job of latestByKey.values()) {
+    if (job.status === 'unpacked' || job.status === 'ingested') {
+      count += 1;
+    }
+  }
+  return count;
+});
 
 function manualBinding(item: ScannedManualArchiveItem) {
   if (!manualBindings[item.archivePath]) {
