@@ -136,6 +136,47 @@
         </div>
       </div>
 
+      <!-- Dual View Mode Switcher (Default: Pending Feed per D3-a) -->
+      <div class="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-3">
+        <div
+          class="inline-flex rounded-lg border border-border bg-bg/60 p-0.5 text-xs"
+          role="tablist"
+          aria-label="追更雷达视图切换"
+          data-test="radar-view-mode-switcher"
+        >
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="viewMode === 'feed'"
+            class="rounded-md px-3 py-1 font-medium transition-colors"
+            :class="viewMode === 'feed' ? 'bg-accent text-white shadow-xs' : 'text-muted hover:text-foreground'"
+            data-test="radar-view-mode-feed"
+            @click="setViewMode('feed')"
+          >
+            待补新更总览<template v-if="pendingFeed">（{{ pendingFeed.totalEntries }}）</template>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="viewMode === 'creators'"
+            class="rounded-md px-3 py-1 font-medium transition-colors"
+            :class="viewMode === 'creators' ? 'bg-accent text-white shadow-xs' : 'text-muted hover:text-foreground'"
+            data-test="radar-view-mode-creators"
+            @click="setViewMode('creators')"
+          >
+            按博主浏览（{{ ownedOverviewItems.length }}）
+          </button>
+        </div>
+
+        <span
+          v-if="cartItems.length > 0"
+          class="rounded-full bg-accent/15 px-2.5 py-0.5 text-xs font-semibold text-accent"
+          data-test="radar-cart-pill"
+        >
+          购物车已选 {{ cartCreatorCount }} 位博主 · {{ cartItems.length }} 套
+        </span>
+      </div>
+
       <div
         v-if="notice"
         class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
@@ -162,56 +203,99 @@
       </p>
     </div>
 
-    <!-- Main 2-Column Reconciliation Workspace -->
-    <div class="grid gap-5 lg:grid-cols-[22rem_minmax(0,1fr)]">
-      <RadarCreatorSidebar
-        :overview="overview"
-        :filtered-overview="filteredOverview"
-        :owned-count="ownedOverviewItems.length"
-        :roster-only-count="rosterOnlyOverviewItems.length"
-        :selected-creator-id="selectedCreatorId"
-        :has-configured-domain="hasConfiguredDomain"
-        :loading="loading"
-        :busy="busy"
-        v-model:active-creator-group="activeCreatorGroup"
-        v-model:creator-search="creatorSearch"
-        v-model:creator-sort="creatorSort"
-        v-model:creator-only-with-missing="creatorOnlyWithMissing"
-        v-model:creator-only-recent-7d="creatorOnlyRecent7d"
-        v-model:creator-only-liked="creatorOnlyLiked"
-        v-model:creator-only-confirmable="creatorOnlyConfirmable"
-        v-model:confirming-batch-remove-roster="confirmingBatchRemoveRoster"
-        @refresh="loadAll"
-        @select-creator="selectCreator"
-        @batch-remove-roster="batchRemoveRosterSubscriptions"
-        @open-config="openConfigModal"
-        @open-cold-start="openColdStartWizard"
-      />
+    <!-- View A (Default): Cross-Creator Pending New Releases Feed + Shared Cart -->
+    <RadarPendingFeedView
+      v-if="viewMode === 'feed'"
+      :feed="pendingFeed"
+      :loading="pendingFeedLoading || loading"
+      :busy="busy"
+      :has-configured-domain="hasConfiguredDomain"
+      :has-subscriptions="overview.length > 0"
+      :in-flight-count="activeStagingInFlightCount"
+      :cart-entry-ids="cartEntryIdSet"
+      :cart-items="cartItems"
+      :open-staging-batches="openStagingBatches"
+      v-model:target-staging-batch-id="targetStagingBatchId"
+      :any-modal-open="anyModalOpen"
+      @refresh="loadAll"
+      @open-config="openConfigModal"
+      @open-cold-start="openColdStartWizard"
+      @open-backlog="openGlobalBacklogModal"
+      @inspect-creator="inspectCreatorFromFeed"
+      @ignore-entry="ignoreEntryFromFeed"
+      @toggle-cart-entry="handleToggleCartEntry"
+      @set-cart-entries="handleSetCartEntries"
+      @clear-cart="clearCartSelection"
+      @submit-cart="enqueueCartToStaging"
+    />
 
-      <RadarCreatorDetailPanel
-        :reconciliation="reconciliation"
-        :has-configured-domain="hasConfiguredDomain"
-        :busy="busy"
+    <!-- View B: Classic 2-Column Per-Creator Reconciliation Workspace -->
+    <template v-else>
+      <div class="grid gap-5 lg:grid-cols-[22rem_minmax(0,1fr)]">
+        <RadarCreatorSidebar
+          :overview="overview"
+          :filtered-overview="filteredOverview"
+          :owned-count="ownedOverviewItems.length"
+          :roster-only-count="rosterOnlyOverviewItems.length"
+          :selected-creator-id="selectedCreatorId"
+          :has-configured-domain="hasConfiguredDomain"
+          :loading="loading"
+          :busy="busy"
+          v-model:active-creator-group="activeCreatorGroup"
+          v-model:creator-search="creatorSearch"
+          v-model:creator-sort="creatorSort"
+          v-model:creator-only-with-missing="creatorOnlyWithMissing"
+          v-model:creator-only-recent-7d="creatorOnlyRecent7d"
+          v-model:creator-only-liked="creatorOnlyLiked"
+          v-model:creator-only-confirmable="creatorOnlyConfirmable"
+          v-model:confirming-batch-remove-roster="confirmingBatchRemoveRoster"
+          @refresh="loadAll"
+          @select-creator="selectCreator"
+          @batch-remove-roster="batchRemoveRosterSubscriptions"
+          @open-config="openConfigModal"
+          @open-cold-start="openColdStartWizard"
+        />
+
+        <RadarCreatorDetailPanel
+          :reconciliation="reconciliation"
+          :has-configured-domain="hasConfiguredDomain"
+          :busy="busy"
+          :open-staging-batches="openStagingBatches"
+          v-model:target-staging-batch-id="targetStagingBatchId"
+          :confirming-remove-sub-id="confirmingRemoveSubId"
+          v-model:confirming-ignore-all-missing="confirmingIgnoreAllMissing"
+          :cart-entry-ids="cartEntryIdSet"
+          @toggle-cart-entry="handleToggleCartEntry"
+          @set-cart-entries="handleSetCartEntries"
+          @sync-creator="(creatorId) => runSync({ creatorId, force: true })"
+          @request-remove-subscription="requestRemoveSubscription"
+          @confirm-remove-subscription="removeCurrentSubscription"
+          @cancel-remove-subscription="confirmingRemoveSubId = null"
+          @enqueue-selected="enqueueSelectedToStaging"
+          @enqueue-creator="enqueueWholeCreatorToStaging"
+          @ignore-before-order="ignoreBeforeOrderCutoff"
+          @ignore-all-missing="ignoreAllCurrentMissing"
+          @ignore-single="ignoreSingleEntry"
+          @unignore-single="unignoreSingleEntry"
+          @unignore-all="unignoreAllEntries"
+          @confirm-legacy="confirmAllLegacyOwned"
+          @confirm-manual-batch="confirmManualSelectedBatch"
+          @assign-single="({ entryId, localWorkId }) => assignSingleCandidate(entryId, localWorkId)"
+        />
+      </div>
+
+      <!-- Cross-Creator Shared Cart Bar stays accessible when cart holds items from other creators -->
+      <RadarStagingCartBar
+        v-if="cartHasOtherCreators"
+        :cart-items="cartItems"
         :open-staging-batches="openStagingBatches"
         v-model:target-staging-batch-id="targetStagingBatchId"
-        :confirming-remove-sub-id="confirmingRemoveSubId"
-        v-model:confirming-ignore-all-missing="confirmingIgnoreAllMissing"
-        @sync-creator="(creatorId) => runSync({ creatorId, force: true })"
-        @request-remove-subscription="requestRemoveSubscription"
-        @confirm-remove-subscription="removeCurrentSubscription"
-        @cancel-remove-subscription="confirmingRemoveSubId = null"
-        @enqueue-selected="enqueueSelectedToStaging"
-        @enqueue-creator="enqueueWholeCreatorToStaging"
-        @ignore-before-order="ignoreBeforeOrderCutoff"
-        @ignore-all-missing="ignoreAllCurrentMissing"
-        @ignore-single="ignoreSingleEntry"
-        @unignore-single="unignoreSingleEntry"
-        @unignore-all="unignoreAllEntries"
-        @confirm-legacy="confirmAllLegacyOwned"
-        @confirm-manual-batch="confirmManualSelectedBatch"
-        @assign-single="({ entryId, localWorkId }) => assignSingleCandidate(entryId, localWorkId)"
+        :busy="busy"
+        :any-modal-open="anyModalOpen"
+        @clear="clearCartSelection"
+        @submit="enqueueCartToStaging"
       />
-    </div>
+    </template>
 
     <!-- Progressive Disclosure Modals via Shared UpstreamModalShell -->
     <RadarSourceConfigModal
@@ -283,6 +367,7 @@ import {
   fetchCreatorReconciliation,
   fetchUpstreamBacklogPreview,
   fetchUpstreamOverview,
+  fetchUpstreamPendingFeed,
   fetchUpstreamSources,
   fetchUpstreamStagingBatches,
   ignoreUpstreamEntries,
@@ -297,6 +382,7 @@ import {
   type ColdStartPreviewResult,
   type CreatorReconciliationResult,
   type UpstreamBacklogPreviewResult,
+  type UpstreamPendingFeedResult,
   type UpstreamRadarOverviewItem,
   type UpstreamRadarSummary,
   type UpstreamSourceSummary,
@@ -306,7 +392,9 @@ import RadarBacklogModal, { type SelectedGlobalManualGroup } from '../components
 import RadarColdStartModal, { type ColdStartBindingSubmission } from '../components/upstream/RadarColdStartModal.vue';
 import RadarCreatorDetailPanel from '../components/upstream/RadarCreatorDetailPanel.vue';
 import RadarCreatorSidebar, { type CreatorGroupMode, type CreatorSortMode } from '../components/upstream/RadarCreatorSidebar.vue';
+import RadarPendingFeedView from '../components/upstream/RadarPendingFeedView.vue';
 import RadarSourceConfigModal from '../components/upstream/RadarSourceConfigModal.vue';
+import RadarStagingCartBar from '../components/upstream/RadarStagingCartBar.vue';
 import UpstreamModalShell from '../components/upstream/UpstreamModalShell.vue';
 import { useAdmissionRoute } from '../utils/admission-route';
 import {
@@ -318,10 +406,23 @@ import {
   formatTime,
   isOwnedItem,
   isStagingBatchAppendable,
-  parseTimestampMs
+  parseTimestampMs,
+  type RadarCartItem
 } from '../utils/upstream-radar-formatters';
 
 const MAX_CONFIRM_BATCH_SIZE = 500;
+const RADAR_VIEW_MODE_STORAGE_KEY = 'cosgallery:radar-view-mode';
+type RadarViewMode = 'feed' | 'creators';
+
+function readStoredRadarViewMode(): RadarViewMode {
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(RADAR_VIEW_MODE_STORAGE_KEY) : null;
+    if (raw === 'creators' || raw === 'feed') return raw;
+  } catch {
+    // Ignore storage read errors in restricted contexts.
+  }
+  return 'feed';
+}
 
 // Guardrail 3: KeepAlive route scope isolation
 useAdmissionRoute('upstream-radar');
@@ -334,15 +435,21 @@ function emitRadarUpdated(actionableBadgeCount?: number) {
   });
 }
 
+const viewMode = ref<RadarViewMode>(readStoredRadarViewMode());
 const selectedSource = ref('ecytt');
 const sources = ref<UpstreamSourceSummary[]>([]);
 const overview = ref<UpstreamRadarOverviewItem[]>([]);
+const pendingFeed = ref<UpstreamPendingFeedResult | null>(null);
+const pendingFeedLoading = ref(false);
 const hasLoadedOnce = ref(false);
 const selectedCreatorId = ref<number | null>(null);
 const reconciliation = ref<CreatorReconciliationResult | null>(null);
 const confirmingRemoveSubId = ref<number | null>(null);
 const confirmingBatchRemoveRoster = ref(false);
 const confirmingIgnoreAllMissing = ref(false);
+
+// Cross-view shared staging cart (held in parent so switching feed <-> creators never loses selection)
+const cartSelection = ref<Map<number, RadarCartItem>>(new Map());
 
 // Sidebar filters
 const activeCreatorGroup = ref<CreatorGroupMode>('owned');
@@ -388,6 +495,120 @@ const ownedOverviewItems = computed(() => overview.value.filter((item) => isOwne
 const rosterOnlyOverviewItems = computed(() => overview.value.filter((item) => !isOwnedItem(item)));
 
 const openStagingBatches = computed(() => stagingBatches.value.filter((b) => isStagingBatchAppendable(b)));
+const activeStagingInFlightCount = computed(() =>
+  stagingBatches.value.reduce((acc, b) => {
+    if (b.status === 'cancelled' || b.status === 'completed') return acc;
+    return acc + b.counts.pending + b.counts.claimed + b.counts.staged + b.counts.downloaded + b.counts.unpacking + b.counts.failed;
+  }, 0)
+);
+const anyModalOpen = computed(
+  () => showConfig.value || showColdStart.value || showGlobalBacklog.value || showHelpModal.value
+);
+const cartItems = computed<RadarCartItem[]>(() => [...cartSelection.value.values()]);
+const cartEntryIdSet = computed<ReadonlySet<number>>(() => new Set(cartSelection.value.keys()));
+const cartCreatorCount = computed(() => {
+  const ids = new Set<number>();
+  for (const item of cartSelection.value.values()) ids.add(item.creatorId);
+  return ids.size;
+});
+const cartHasOtherCreators = computed(
+  () =>
+    cartSelection.value.size > 0 &&
+    [...cartSelection.value.values()].some((item) => item.creatorId !== selectedCreatorId.value)
+);
+
+function setViewMode(mode: RadarViewMode) {
+  viewMode.value = mode;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(RADAR_VIEW_MODE_STORAGE_KEY, mode);
+    }
+  } catch {
+    // Ignore storage write failures.
+  }
+  if (mode === 'creators' && !reconciliation.value && filteredOverview.value.length > 0) {
+    const targetId =
+      selectedCreatorId.value && filteredOverview.value.some((i) => i.creatorId === selectedCreatorId.value)
+        ? selectedCreatorId.value
+        : filteredOverview.value[0]!.creatorId;
+    void selectCreator(targetId);
+  }
+}
+
+function handleToggleCartEntry(payload: { item: RadarCartItem; checked: boolean }) {
+  const next = new Map(cartSelection.value);
+  if (payload.checked) {
+    next.set(payload.item.entryId, payload.item);
+  } else {
+    next.delete(payload.item.entryId);
+  }
+  cartSelection.value = next;
+}
+
+function handleSetCartEntries(payload: { items: RadarCartItem[]; checked: boolean }) {
+  const next = new Map(cartSelection.value);
+  for (const item of payload.items) {
+    if (payload.checked) {
+      next.set(item.entryId, item);
+    } else {
+      next.delete(item.entryId);
+    }
+  }
+  cartSelection.value = next;
+}
+
+function clearCartSelection() {
+  if (cartSelection.value.size === 0) return;
+  cartSelection.value = new Map();
+}
+
+function removeEntryIdsFromCart(entryIds: readonly number[]) {
+  if (entryIds.length === 0 || cartSelection.value.size === 0) return;
+  const next = new Map(cartSelection.value);
+  let changed = false;
+  for (const id of entryIds) {
+    if (next.delete(id)) changed = true;
+  }
+  if (changed) {
+    cartSelection.value = next;
+  }
+}
+
+function pruneCartAgainstPendingFeed(feedResult: UpstreamPendingFeedResult | null) {
+  if (!feedResult || cartSelection.value.size === 0) return;
+  const eligibleIds = new Set<number>();
+  for (const group of feedResult.creators) {
+    for (const entry of group.entries) {
+      if (!entry.stagingStatus) {
+        eligibleIds.add(entry.entryId);
+      }
+    }
+  }
+  // Only prune entries belonging to sources covered by this feed when they are no longer eligible
+  const next = new Map(cartSelection.value);
+  let changed = false;
+  for (const [entryId, item] of next.entries()) {
+    if (item.source === selectedSource.value && !eligibleIds.has(entryId)) {
+      // Keep items from roster_only creators when currently viewing them in creators mode
+      const isCurrentlyVisibleUnstagedInRec =
+        reconciliation.value?.creatorId === item.creatorId &&
+        reconciliation.value.buckets.netMissing.some((e) => e.entryId === entryId && !e.stagingStatus);
+      if (!isCurrentlyVisibleUnstagedInRec) {
+        next.delete(entryId);
+        changed = true;
+      }
+    }
+  }
+  if (changed) {
+    cartSelection.value = next;
+  }
+}
+
+function inspectCreatorFromFeed(creatorId: number) {
+  activeCreatorGroup.value = 'owned';
+  setViewMode('creators');
+  void selectCreator(creatorId);
+}
 
 const summary = computed<UpstreamRadarSummary | null>(() => {
   if (!hasLoadedOnce.value) return null;
@@ -522,6 +743,26 @@ async function loadStagingBatchesQuiet() {
   }
 }
 
+async function loadPendingFeedQuiet(): Promise<UpstreamPendingFeedResult | null> {
+  pendingFeedLoading.value = true;
+  try {
+    const res = await fetchUpstreamPendingFeed({
+      source: selectedSource.value,
+      excludeInFlight: true
+    });
+    if (res && Array.isArray(res.creators)) {
+      pendingFeed.value = res;
+      pruneCartAgainstPendingFeed(res);
+      return res;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    pendingFeedLoading.value = false;
+  }
+}
+
 async function loadAll() {
   loading.value = true;
   error.value = '';
@@ -529,7 +770,8 @@ async function loadAll() {
   confirmingBatchRemoveRoster.value = false;
   confirmingIgnoreAllMissing.value = false;
   try {
-    const [srcRes, ovRes] = await Promise.all([
+    const [, srcRes, ovRes] = await Promise.all([
+      loadPendingFeedQuiet(),
       fetchUpstreamSources(),
       fetchUpstreamOverview(selectedSource.value)
     ]);
@@ -544,11 +786,15 @@ async function loadAll() {
 
     const candidates = filteredOverview.value.length > 0 ? filteredOverview.value : ovRes.items;
     if (candidates.length > 0) {
-      const targetId =
-        selectedCreatorId.value && candidates.some((i) => i.creatorId === selectedCreatorId.value)
-          ? selectedCreatorId.value
-          : candidates[0]!.creatorId;
-      await selectCreator(targetId);
+      if (viewMode.value === 'creators') {
+        const targetId =
+          selectedCreatorId.value && candidates.some((i) => i.creatorId === selectedCreatorId.value)
+            ? selectedCreatorId.value
+            : candidates[0]!.creatorId;
+        await selectCreator(targetId);
+      } else {
+        reconciliation.value = null;
+      }
     } else {
       selectedCreatorId.value = null;
       reconciliation.value = null;
@@ -568,6 +814,20 @@ async function selectCreator(creatorId: number) {
   try {
     const nextRec = await fetchCreatorReconciliation(creatorId, selectedSource.value);
     reconciliation.value = nextRec ? { ...nextRec } : null;
+    if (nextRec && cartSelection.value.size > 0) {
+      const validIds = new Set(
+        nextRec.buckets.netMissing.filter((entry) => !entry.stagingStatus).map((entry) => entry.entryId)
+      );
+      const staleIds: number[] = [];
+      for (const [entryId, item] of cartSelection.value.entries()) {
+        if (item.creatorId === nextRec.creatorId && item.source === nextRec.source && !validIds.has(entryId)) {
+          staleIds.push(entryId);
+        }
+      }
+      if (staleIds.length > 0) {
+        removeEntryIdsFromCart(staleIds);
+      }
+    }
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '读取博主对账详情失败';
   }
@@ -686,8 +946,9 @@ async function runSync(options: { creatorId?: number; force?: boolean } = {}) {
   }
 }
 
-async function enqueueSelectedToStaging(entryIds: number[]) {
-  if (!reconciliation.value || entryIds.length === 0) return;
+async function enqueueSelectedToStaging(entryIds: number[], explicitSource?: string) {
+  if (entryIds.length === 0) return;
+  const resolvedSource = explicitSource ?? reconciliation.value?.source;
   loading.value = true;
   error.value = '';
   notice.value = '';
@@ -696,8 +957,10 @@ async function enqueueSelectedToStaging(entryIds: number[]) {
     const res = await createOrAppendUpstreamStagingBatch({
       ...(targetStagingBatchId.value ? { batchId: targetStagingBatchId.value } : {}),
       entryIds,
-      source: reconciliation.value.source
+      ...(resolvedSource ? { source: resolvedSource } : {})
     });
+    // Round 1 P2-2 guardrail: clear submitted items ONLY after enqueue succeeds!
+    removeEntryIdsFromCart(entryIds);
     targetStagingBatchId.value = res.batch.id;
     lastEnqueuedBatchId.value = res.batch.id;
     notice.value = `已将 ${res.createdCount} 条待补新图加入批次 ${res.batch.id}（当前 ${res.creatorCount}/${res.batch.maxCreators} 位博主${res.skippedActiveCount > 0 ? `，跳过已在途 ${res.skippedActiveCount} 条` : ''}）。`;
@@ -710,18 +973,36 @@ async function enqueueSelectedToStaging(entryIds: number[]) {
   }
 }
 
-async function enqueueWholeCreatorToStaging() {
+async function enqueueCartToStaging() {
+  const items = cartItems.value;
+  if (items.length === 0) return;
+  const uniqueSources = new Set(items.map((item) => item.source));
+  const singleSource = uniqueSources.size === 1 ? [...uniqueSources][0] : undefined;
+  await enqueueSelectedToStaging(
+    items.map((item) => item.entryId),
+    singleSource
+  );
+}
+
+async function enqueueWholeCreatorToStaging(explicitNonPlaceholderEntryIds?: number[]) {
   if (!reconciliation.value) return;
   loading.value = true;
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
   try {
+    const entryIds =
+      Array.isArray(explicitNonPlaceholderEntryIds) && explicitNonPlaceholderEntryIds.length > 0
+        ? explicitNonPlaceholderEntryIds
+        : undefined;
     const res = await createOrAppendUpstreamStagingBatch({
       ...(targetStagingBatchId.value ? { batchId: targetStagingBatchId.value } : {}),
-      subscriptionIds: [reconciliation.value.subscriptionId],
+      ...(entryIds ? { entryIds } : { subscriptionIds: [reconciliation.value.subscriptionId] }),
       source: reconciliation.value.source
     });
+    if (entryIds) {
+      removeEntryIdsFromCart(entryIds);
+    }
     targetStagingBatchId.value = res.batch.id;
     lastEnqueuedBatchId.value = res.batch.id;
     notice.value = `已将 ${reconciliation.value.creatorName} 的 ${res.createdCount} 条待补新图加入批次 ${res.batch.id}（当前 ${res.creatorCount}/${res.batch.maxCreators} 位博主）。`;
@@ -729,6 +1010,27 @@ async function enqueueWholeCreatorToStaging() {
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '整位博主加入转存批次失败';
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function ignoreEntryFromFeed(payload: { creatorId: number; source: string; entryId: number }) {
+  loading.value = true;
+  error.value = '';
+  notice.value = '';
+  lastEnqueuedBatchId.value = null;
+  try {
+    const res = await ignoreUpstreamEntries(payload.creatorId, {
+      source: payload.source,
+      entryIds: [payload.entryId]
+    });
+    removeEntryIdsFromCart([payload.entryId]);
+    notice.value = `已忽略 ${res.ignoredCount} 条条目（可在「按博主浏览 → 已忽略」随时恢复）。`;
+    await loadAll();
+    emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : '忽略条目失败';
   } finally {
     loading.value = false;
   }
@@ -1060,6 +1362,7 @@ async function ignoreSingleEntry(entryId: number) {
       source: selectedSource.value,
       entryIds: [entryId]
     });
+    removeEntryIdsFromCart([entryId]);
     notice.value = `已忽略 ${res.ignoredCount} 条条目（可在「已忽略」标签随时恢复）。`;
     await loadAll();
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);

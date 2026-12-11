@@ -1,0 +1,113 @@
+<template>
+  <div
+    v-if="cartItems.length > 0 && !anyModalOpen"
+    class="radar-cart-bar rounded-xl border border-accent/40 bg-surface/95 px-4 py-3 text-xs shadow-xl backdrop-blur-md"
+    role="region"
+    aria-label="追更购物车"
+    data-test="radar-cart-bar"
+  >
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="min-w-0 flex-1 space-y-1">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="font-semibold text-foreground" data-test="cart-summary-text">
+            已选 {{ selectedCreatorCount }} 位博主 · {{ cartItems.length }} 套新图
+          </span>
+          <select
+            :value="targetStagingBatchId"
+            class="max-w-full rounded border border-border bg-bg px-2 py-1 text-xs"
+            aria-label="选择目标转存批次"
+            data-test="cart-target-batch-select"
+            @change="$emit('update:targetStagingBatchId', ($event.target as HTMLSelectElement).value)"
+          >
+            <option value="">自动新建今日批次（每批最多 50 位博主）</option>
+            <option v-for="b in openStagingBatches" :key="b.id" :value="b.id">
+              追加到 {{ b.id }}（{{ b.creatorCount }}/{{ b.maxCreators }} 博主）
+            </option>
+          </select>
+        </div>
+        <p
+          v-if="projection.exceedsLimit"
+          class="m-0 font-semibold text-red-600 dark:text-red-400"
+          role="alert"
+          data-test="cart-creator-limit-warning"
+        >
+          超出单批博主上限：合并后将达到 {{ projection.projectedCreatorCount }} 位博主（上限 {{ projection.limit }} 位），请改选新建批次或减少勾选。
+        </p>
+      </div>
+
+      <div class="flex shrink-0 flex-wrap items-center gap-2">
+        <button
+          type="button"
+          class="btn-ghost px-2.5 py-1 text-xs"
+          :disabled="busy"
+          data-test="cart-clear-btn"
+          @click="$emit('clear')"
+        >
+          清空
+        </button>
+        <button
+          type="button"
+          class="btn-primary px-3 py-1.5 text-xs font-semibold"
+          :disabled="busy || cartItems.length === 0 || projection.exceedsLimit"
+          data-test="cart-submit-btn"
+          @click="$emit('submit')"
+        >
+          加入转存批次（{{ cartItems.length }} 套）→
+        </button>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed } from 'vue';
+import type { UpstreamStagingBatchView } from '../../api/upstream-radar';
+import {
+  computeProjectedBatchCreatorCount,
+  type RadarCartItem
+} from '../../utils/upstream-radar-formatters';
+
+const props = defineProps<{
+  cartItems: readonly RadarCartItem[];
+  openStagingBatches: readonly UpstreamStagingBatchView[];
+  targetStagingBatchId: string;
+  busy: boolean;
+  anyModalOpen: boolean;
+}>();
+
+defineEmits<{
+  (e: 'update:targetStagingBatchId', batchId: string): void;
+  (e: 'clear'): void;
+  (e: 'submit'): void;
+}>();
+
+const selectedCreatorCount = computed(() => {
+  const ids = new Set<number>();
+  for (const item of props.cartItems) {
+    ids.add(item.creatorId);
+  }
+  return ids.size;
+});
+
+const selectedTargetBatch = computed(
+  () => props.openStagingBatches.find((b) => b.id === props.targetStagingBatchId) ?? null
+);
+
+const projection = computed(() =>
+  computeProjectedBatchCreatorCount(selectedTargetBatch.value, props.cartItems, 50)
+);
+</script>
+
+<style scoped>
+.radar-cart-bar {
+  position: sticky;
+  bottom: 0.75rem;
+  z-index: 40;
+}
+
+@media (max-width: 767.98px) {
+  .radar-cart-bar {
+    bottom: calc(var(--mobile-bottom-nav-height, 0px) + 0.5rem);
+  }
+}
+</style>

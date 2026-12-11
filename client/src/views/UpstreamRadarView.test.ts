@@ -36,6 +36,7 @@ const apiMocks = vi.hoisted(() => ({
   fetchUpstreamSources: vi.fn(),
   fetchUpstreamRadarSummary: vi.fn(),
   fetchUpstreamOverview: vi.fn(),
+  fetchUpstreamPendingFeed: vi.fn(),
   fetchCreatorReconciliation: vi.fn(),
   updateUpstreamSource: vi.fn(),
   previewUpstreamColdStart: vi.fn(),
@@ -53,6 +54,7 @@ const apiMocks = vi.hoisted(() => ({
   createOrAppendUpstreamStagingBatch: vi.fn(),
   cancelUpstreamStagingBatch: vi.fn(),
   retryUpstreamStagingTasks: vi.fn(),
+  cancelUpstreamStagingTasks: vi.fn(),
   fetchUpstreamDeliveries: vi.fn(),
   invalidateUpstreamDelivery: vi.fn(),
   fetchUpstreamUnpackSettings: vi.fn(),
@@ -73,6 +75,16 @@ vi.mock('../api/upstream-radar', () => apiMocks);
 describe('UpstreamRadarView', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    // Preserve legacy single-creator test suite view mode; Phase 3 tests explicitly clear localStorage to test default 'feed' mode.
+    localStorage.setItem('cosgallery:radar-view-mode', 'creators');
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({
+      creators: [],
+      totalCreators: 0,
+      totalEntries: 0,
+      totalNewEntries: 0,
+      totalPlaceholderEntries: 0,
+      inFlightExcludedCount: 0
+    });
     apiMocks.fetchUpstreamSources.mockResolvedValue({
       sources: [
         {
@@ -1850,6 +1862,418 @@ describe('UpstreamRadarView', () => {
     document.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     await flushPromises();
     expect(wrapper.find('[data-test="creator-actions-menu"]').exists()).toBe(false);
+
+    wrapper.unmount();
+  });
+
+  it('Phase 3 (D3-a): defaults to pending feed view, caps each creator at 5 entries with expand toggle, highlights unbaselined >10, and skips placeholders on bulk select', async () => {
+    localStorage.removeItem('cosgallery:radar-view-mode');
+
+    const creatorAEntries = Array.from({ length: 8 }, (_, idx) => ({
+      entryId: 9101 + idx,
+      sourceOrder: 30 - idx,
+      sourceOrderLabel: `NO.${String(30 - idx).padStart(3, '0')}`,
+      cleanTitle: idx === 1 ? '已删除后续补' : `合成新更套图 ${30 - idx}`,
+      mediaSummary: idx === 1 ? null : '40P 300MB',
+      declaredImages: idx === 1 ? null : 40,
+      declaredVideos: idx === 0 ? 1 : null,
+      declaredBytes: idx === 1 ? null : 314572800,
+      firstSeenAt: '2026-12-11T08:00:00.000Z',
+      isHistorical: idx >= 6,
+      stagingStatus: null,
+      stagingBatchId: null,
+      isUpstreamPlaceholder: idx === 1
+    }));
+
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({
+      creators: [
+        {
+          subscriptionId: 1,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          localWorkCount: 12,
+          lastModifiedGmt: '2026-12-11T08:00:00',
+          lastUpdateNote: '2026-12-11 新增',
+          reliableHighWaterMark: 24,
+          isUnbaselined: false,
+          totalNetMissing: 8,
+          unscheduledNetMissing: 8,
+          newNetMissingCount: 6,
+          historicalNetMissingCount: 2,
+          entries: creatorAEntries
+        },
+        {
+          subscriptionId: 2,
+          creatorId: 12,
+          creatorName: 'SynthUnbaselined',
+          source: 'ecytt',
+          localWorkCount: 5,
+          lastModifiedGmt: '2026-12-10T08:00:00',
+          lastUpdateNote: null,
+          reliableHighWaterMark: null,
+          isUnbaselined: true,
+          totalNetMissing: 15,
+          unscheduledNetMissing: 15,
+          newNetMissingCount: 15,
+          historicalNetMissingCount: 0,
+          entries: [
+            {
+              entryId: 9201,
+              sourceOrder: 50,
+              sourceOrderLabel: 'NO.050',
+              cleanTitle: '未设基线新图',
+              mediaSummary: '30P 200MB',
+              declaredImages: 30,
+              declaredVideos: null,
+              declaredBytes: 209715200,
+              firstSeenAt: '2026-12-10T08:00:00.000Z',
+              isHistorical: false,
+              stagingStatus: null,
+              stagingBatchId: null,
+              isUpstreamPlaceholder: false
+            }
+          ]
+        }
+      ],
+      totalCreators: 2,
+      totalEntries: 9,
+      totalNewEntries: 7,
+      totalPlaceholderEntries: 1,
+      inFlightExcludedCount: 0
+    });
+
+    const { wrapper } = await mountRadar();
+
+    // Default view mode is 'feed'
+    expect(wrapper.find('[data-test="radar-pending-feed-view"]').exists()).toBe(true);
+    expect(wrapper.get('[data-test="radar-view-mode-feed"]').attributes('aria-selected')).toBe('true');
+
+    // Creator 11 has 8 entries -> capped to 5 initially with expand toggle
+    const creator11Card = wrapper.get('[data-test="feed-creator-card-11"]');
+    expect(creator11Card.findAll('[data-test^="feed-entry-row-"]')).toHaveLength(5);
+    expect(wrapper.get('[data-test="feed-expand-creator-11"]').text()).toContain('展开全部（共 8 条）');
+
+    await wrapper.get('[data-test="feed-expand-creator-11"]').trigger('click');
+    await flushPromises();
+    expect(creator11Card.findAll('[data-test^="feed-entry-row-"]')).toHaveLength(8);
+    expect(wrapper.get('[data-test="feed-expand-creator-11"]').text()).toContain('收起至最新 5 条');
+
+    // Unbaselined creator with totalNetMissing > 10 shows gentle badge
+    expect(wrapper.find('[data-test="feed-unbaselined-badge-12"]').exists()).toBe(true);
+
+    // Placeholder entry 9102 shows grey badge and is strictly skipped by Select All Visible
+    expect(wrapper.get('[data-test="entry-placeholder-badge-9102"]').text()).toContain('上游缺档占位');
+    await wrapper.get('[data-test="feed-select-all-visible-btn"]').trigger('click');
+    await flushPromises();
+
+    // 9 total entries - 1 placeholder = 8 selected across 2 creators!
+    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 2 位博主 · 8 套新图');
+    expect((wrapper.get('[data-test="feed-entry-check-9102"]').element as HTMLInputElement).checked).toBe(false);
+    expect((wrapper.get('[data-test="feed-entry-check-9101"]').element as HTMLInputElement).checked).toBe(true);
+
+    // Hide placeholder filter removes placeholder row from feed
+    await wrapper.get('[data-test="feed-filter-hide-placeholders"]').setValue(true);
+    await flushPromises();
+    expect(wrapper.find('[data-test="feed-entry-row-9102"]').exists()).toBe(false);
+
+    // Switching to creators view persists preference in localStorage
+    await wrapper.get('[data-test="radar-view-mode-creators"]').trigger('click');
+    await flushPromises();
+    expect(localStorage.getItem('cosgallery:radar-view-mode')).toBe('creators');
+    expect(wrapper.find('[data-test="radar-pending-feed-view"]').exists()).toBe(false);
+
+    wrapper.unmount();
+  });
+
+  it('Phase 3: enforces 50-creator batch pre-check, shares cart across feed <-> creators, retains cart on enqueue error, and hides sticky cart bar when modals open', async () => {
+    localStorage.removeItem('cosgallery:radar-view-mode');
+
+    apiMocks.fetchUpstreamOverview.mockResolvedValue({
+      items: [
+        {
+          subscriptionId: 1,
+          source: 'ecytt',
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          preference: 'liked',
+          localWorkCount: 5,
+          trackingGroup: 'owned',
+          sourceCollectionId: 'post:7001',
+          wpPostId: 7001,
+          collectionTitle: 'SynthAlpha 合集',
+          declaredWorkCount: 2,
+          collectionUrl: 'https://upstream-wp.example/7001.html',
+          lastModifiedGmt: '2026-12-11T10:00:00',
+          lastUpdateNote: null,
+          lastSyncedAt: '2026-12-11T10:00:00.000Z',
+          circuitBreakerTripped: false,
+          circuitBreakerReason: null,
+          counts: { totalActiveEntries: 2, confirmedSatisfied: 0, likelyOwnedUnaccepted: 0, likelyOwnedConfirmable: 0, likelyOwnedOtherSourceOnly: 0, likelyOwnedAmbiguous: 0, netMissing: 1, totalLegacyCostuanCoMigrations: 0 }
+        },
+        {
+          subscriptionId: 2,
+          source: 'ecytt',
+          creatorId: 12,
+          creatorName: 'SynthBeta',
+          preference: null,
+          localWorkCount: 3,
+          trackingGroup: 'owned',
+          sourceCollectionId: 'post:7002',
+          wpPostId: 7002,
+          collectionTitle: 'SynthBeta 合集',
+          declaredWorkCount: 2,
+          collectionUrl: 'https://upstream-wp.example/7002.html',
+          lastModifiedGmt: '2026-12-11T09:00:00',
+          lastUpdateNote: null,
+          lastSyncedAt: '2026-12-11T10:00:00.000Z',
+          circuitBreakerTripped: false,
+          circuitBreakerReason: null,
+          counts: { totalActiveEntries: 2, confirmedSatisfied: 0, likelyOwnedUnaccepted: 0, likelyOwnedConfirmable: 0, likelyOwnedOtherSourceOnly: 0, likelyOwnedAmbiguous: 0, netMissing: 2, totalLegacyCostuanCoMigrations: 0 }
+        }
+      ]
+    });
+
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({
+      creators: [
+        {
+          subscriptionId: 1,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          localWorkCount: 5,
+          lastModifiedGmt: '2026-12-11T10:00:00',
+          lastUpdateNote: null,
+          reliableHighWaterMark: 10,
+          isUnbaselined: false,
+          totalNetMissing: 1,
+          unscheduledNetMissing: 1,
+          newNetMissingCount: 1,
+          historicalNetMissingCount: 0,
+          entries: [
+            {
+              entryId: 9301,
+              sourceOrder: 11,
+              sourceOrderLabel: 'NO.011',
+              cleanTitle: 'Alpha 新套',
+              mediaSummary: '30P 200MB',
+              declaredImages: 30,
+              declaredVideos: null,
+              declaredBytes: 209715200,
+              firstSeenAt: '2026-12-11T10:00:00.000Z',
+              isHistorical: false,
+              stagingStatus: null,
+              stagingBatchId: null,
+              isUpstreamPlaceholder: false
+            }
+          ]
+        }
+      ],
+      totalCreators: 1,
+      totalEntries: 1,
+      totalNewEntries: 1,
+      totalPlaceholderEntries: 0,
+      inFlightExcludedCount: 0
+    });
+
+    apiMocks.fetchCreatorReconciliation.mockImplementation(async (creatorId: number) => ({
+      source: 'ecytt',
+      subscriptionId: creatorId === 12 ? 2 : 1,
+      creatorId,
+      creatorName: creatorId === 12 ? 'SynthBeta' : 'SynthAlpha',
+      localWorkCount: 3,
+      trackingGroup: 'owned',
+      sourceCollectionId: creatorId === 12 ? 'post:7002' : 'post:7001',
+      wpPostId: creatorId === 12 ? 7002 : 7001,
+      collectionTitle: creatorId === 12 ? 'SynthBeta 合集' : 'SynthAlpha 合集',
+      declaredWorkCount: 2,
+      collectionUrl: 'https://upstream-wp.example/7002.html',
+      lastModifiedGmt: '2026-12-11T09:00:00',
+      lastUpdateNote: null,
+      lastSyncedAt: '2026-12-11T10:00:00.000Z',
+      circuitBreakerTripped: false,
+      circuitBreakerReason: null,
+      counts: { totalActiveEntries: 2, confirmedSatisfied: 0, likelyOwnedUnaccepted: 0, likelyOwnedConfirmable: 0, likelyOwnedOtherSourceOnly: 0, likelyOwnedAmbiguous: 0, netMissing: 2, totalLegacyCostuanCoMigrations: 0 },
+      buckets: {
+        netMissing:
+          creatorId === 12
+            ? [
+                {
+                  entryId: 9401,
+                  entryKey: 'ord:21',
+                  sourceOrder: 21,
+                  sourceOrderLabel: 'NO.021',
+                  rawTitle: 'NO.021 Beta 新套 [25P 150MB]',
+                  cleanTitle: 'Beta 新套',
+                  mediaSummary: '25P 150MB',
+                  declaredImages: 25,
+                  declaredVideos: null,
+                  declaredBytes: 157286400,
+                  orderCollision: false,
+                  firstSeenAt: '2026-12-11T09:00:00.000Z',
+                  lastSeenAt: '2026-12-11T09:00:00.000Z',
+                  bucket: 'net_missing',
+                  subKind: null,
+                  canOneClickConfirm: false,
+                  reason: '新增待补',
+                  recommendedLocalWorkId: null,
+                  legacyCostuanCoMigrationCount: 0,
+                  candidates: [],
+                  collectionUrl: null,
+                  isUpstreamPlaceholder: false
+                },
+                {
+                  entryId: 9402,
+                  entryKey: 'ord:22',
+                  sourceOrder: 22,
+                  sourceOrderLabel: 'NO.022',
+                  rawTitle: 'NO.022 暂缺待补档',
+                  cleanTitle: '暂缺待补档',
+                  mediaSummary: null,
+                  declaredImages: null,
+                  declaredVideos: null,
+                  declaredBytes: null,
+                  orderCollision: false,
+                  firstSeenAt: '2026-12-11T09:00:00.000Z',
+                  lastSeenAt: '2026-12-11T09:00:00.000Z',
+                  bucket: 'net_missing',
+                  subKind: null,
+                  canOneClickConfirm: false,
+                  reason: '新增待补',
+                  recommendedLocalWorkId: null,
+                  legacyCostuanCoMigrationCount: 0,
+                  candidates: [],
+                  collectionUrl: null,
+                  isUpstreamPlaceholder: true
+                }
+              ]
+            : [
+                {
+                  entryId: 9301,
+                  entryKey: 'ord:11',
+                  sourceOrder: 11,
+                  sourceOrderLabel: 'NO.011',
+                  rawTitle: 'NO.011 Alpha 新套 [30P 200MB]',
+                  cleanTitle: 'Alpha 新套',
+                  mediaSummary: '30P 200MB',
+                  declaredImages: 30,
+                  declaredVideos: null,
+                  declaredBytes: 209715200,
+                  orderCollision: false,
+                  firstSeenAt: '2026-12-11T10:00:00.000Z',
+                  lastSeenAt: '2026-12-11T10:00:00.000Z',
+                  bucket: 'net_missing',
+                  subKind: null,
+                  canOneClickConfirm: false,
+                  reason: '新增待补',
+                  recommendedLocalWorkId: null,
+                  legacyCostuanCoMigrationCount: 0,
+                  candidates: [],
+                  collectionUrl: null,
+                  isUpstreamPlaceholder: false
+                }
+              ],
+        likelyOwnedUnaccepted: [],
+        confirmedSatisfied: [],
+        ignored: []
+      }
+    }));
+
+    // Existing open batch already has 49 distinct creators (IDs 1001..1049) -> adding 2 new creators (11, 12) hits 51 > 50!
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({
+      batches: [
+        {
+          id: '2026-12-11-nearly-full',
+          cloudRootPath: '/cos待入库总汇',
+          topologyMode: 'batch_flat_source',
+          localUnpackInboxRoot: 'R:\\cos原始压缩包',
+          maxCreators: 50,
+          creatorCount: 49,
+          creators: Array.from({ length: 49 }, (_, i) => ({
+            creatorId: 1001 + i,
+            creatorName: `Existing${i}`,
+            source: 'ecytt',
+            cloudTargetRelativeDir: `2026-12-11-nearly-full/ecytt__Existing${i}`,
+            totalTasks: 1,
+            stagedOrBeyond: 0,
+            failedTasks: 0
+          })),
+          status: 'open',
+          counts: { total: 49, pending: 49, claimed: 0, staged: 0, downloaded: 0, unpacking: 0, unpacked: 0, ingested: 0, failed: 0, cancelled: 0 },
+          createdAt: '2026-12-11T08:00:00.000Z',
+          updatedAt: '2026-12-11T08:00:00.000Z'
+        }
+      ]
+    });
+
+    // (Removed initial mockRejectedValueOnce here; queued right before step 5 cart failure test.)
+
+    const { wrapper } = await mountRadar();
+
+    // 1. Check creator 11 entry 9301 in feed view
+    await wrapper.get('[data-test="feed-entry-check-9301"]').setValue(true);
+    await flushPromises();
+    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 1 位博主 · 1 套新图');
+
+    // 2. Modal avoidance: opening Help modal hides sticky cart bar; closing restores it
+    await wrapper.get('[data-test="radar-help-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="radar-cart-bar"]').exists()).toBe(false);
+    await wrapper.get('[data-test="radar-help-modal"] button').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="radar-cart-bar"]').exists()).toBe(true);
+
+    // 3. Switch to creators view -> creator 11's 9301 is ALREADY checked; switch to creator 12, verify placeholder badge & skips placeholder 9402
+    await wrapper.get('[data-test="radar-view-mode-creators"]').trigger('click');
+    await flushPromises();
+    expect((wrapper.get('[data-test="staging-check-9301"]').element as HTMLInputElement).checked).toBe(true);
+    await wrapper.get('[data-test="creator-row-12"]').trigger('click');
+    await flushPromises();
+
+    expect(wrapper.get('[data-test="entry-placeholder-badge-9402"]').text()).toContain('上游缺档占位');
+    // Whole-creator button strictly skips placeholder 9402 (only sends [9401])
+    await wrapper.get('[data-test="enqueue-creator-staging-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.createOrAppendUpstreamStagingBatch).toHaveBeenCalledWith({
+      entryIds: [9401],
+      source: 'ecytt'
+    });
+    // Re-queue mock rejection for step 5 cart failure test
+    apiMocks.createOrAppendUpstreamStagingBatch.mockRejectedValueOnce(new Error('服务暂时繁忙'));
+
+    await wrapper.get('[data-test="select-all-staging-entries-btn"]').trigger('click');
+    await flushPromises();
+
+    // 9401 is checked, placeholder 9402 is NOT auto-checked; shared cart now holds BOTH creators (9301 + 9401)!
+    expect((wrapper.get('[data-test="staging-check-9401"]').element as HTMLInputElement).checked).toBe(true);
+    expect((wrapper.get('[data-test="staging-check-9402"]').element as HTMLInputElement).checked).toBe(false);
+    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 2 位博主 · 2 套新图');
+
+    // 4. 50-creator batch pre-check: selecting the 49-creator batch shows red alert & disables submit
+    await wrapper.get('[data-test="cart-target-batch-select"]').setValue('2026-12-11-nearly-full');
+    await flushPromises();
+    expect(wrapper.get('[data-test="cart-creator-limit-warning"]').text()).toContain('51 位博主');
+    expect((wrapper.get('[data-test="cart-submit-btn"]').element as HTMLButtonElement).disabled).toBe(true);
+
+    // Switching back to auto-new batch re-enables submit
+    await wrapper.get('[data-test="cart-target-batch-select"]').setValue('');
+    await flushPromises();
+    expect(wrapper.find('[data-test="cart-creator-limit-warning"]').exists()).toBe(false);
+    expect((wrapper.get('[data-test="cart-submit-btn"]').element as HTMLButtonElement).disabled).toBe(false);
+
+    // 5. Round 1 P2-2 guardrail: failed enqueue keeps BOTH entries in cart; retry submits both and clears cart
+    await wrapper.get('[data-test="cart-submit-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="radar-error"]').text()).toContain('服务暂时繁忙');
+    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 2 位博主 · 2 套新图');
+
+    await wrapper.get('[data-test="cart-submit-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.createOrAppendUpstreamStagingBatch).toHaveBeenLastCalledWith({
+      entryIds: [9301, 9401],
+      source: 'ecytt'
+    });
+    expect(wrapper.find('[data-test="radar-cart-bar"]').exists()).toBe(false);
 
     wrapper.unmount();
   });

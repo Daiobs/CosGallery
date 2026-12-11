@@ -158,6 +158,7 @@
         :batch-unpack-progress="batchUnpackProgress"
         @retry-batch="handleRetryBatch"
         @cancel-batch="handleCancelBatch"
+        @cancel-task="handleCancelTask"
         @scan-inbox="handleScanInbox"
         @unpack-all="handleUnpackAllStaging"
         @stop-batch-unpack="requestStopBatchUnpack"
@@ -223,6 +224,7 @@ import { onBeforeRouteLeave, RouterLink } from 'vue-router';
 import {
   addUpstreamUnpackPassword,
   cancelUpstreamStagingBatch,
+  cancelUpstreamStagingTasks,
   executeUpstreamUnpackItem,
   fetchUpstreamDeliveries,
   fetchUpstreamOverview,
@@ -554,6 +556,20 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
     jobs.value = jobsRes.jobs;
     initialLoaded.value = true;
     seenPipelineDirtyVersion = getAdmissionPipelineDirtyVersion('staging');
+
+    // b2 polish #1: auto-scan inbox silently when active batches have staged/downloaded packages ready
+    if (!shouldRefreshScan) {
+      const hasStagedOrDownloadedActiveBatch = batchRes.batches.some(
+        (b) =>
+          b.status !== 'completed' &&
+          b.status !== 'cancelled' &&
+          b.counts.staged + b.counts.downloaded > 0
+      );
+      const hasInboxRoot = Boolean(settingsRes?.unpackInboxRoot && settingsRes.unpackInboxRoot.trim().length > 0);
+      if (hasStagedOrDownloadedActiveBatch && hasInboxRoot) {
+        await handleScanInboxQuiet({ skipManualCandidateReset });
+      }
+    }
   } catch (err) {
     if (!preserveMessages && !unmounted) {
       error.value = formatError(err);
@@ -590,6 +606,22 @@ async function handleCancelBatch(batchId: string) {
     notice.value = `已取消批次 ${batchId}（共取消 ${res.cancelledTaskCount} 条未完成任务）。`;
     await refreshAll({ preserveMessages: true });
     emitRadarChanged();
+  } catch (err) {
+    error.value = formatError(err);
+  } finally {
+    working.value = false;
+  }
+}
+
+async function handleCancelTask(taskId: number) {
+  working.value = true;
+  error.value = '';
+  notice.value = '';
+  try {
+    const res = await cancelUpstreamStagingTasks({ taskIds: [taskId] });
+    notice.value = `已移出 ${res.cancelledCount} 条任务，批次状态与追更红点已同步更新。`;
+    await refreshAll({ preserveMessages: true });
+    emitRadarChanged('staging-task-cancelled');
   } catch (err) {
     error.value = formatError(err);
   } finally {

@@ -1,0 +1,523 @@
+<template>
+  <div class="space-y-4" data-test="radar-pending-feed-view">
+    <!-- Top Filter & Quick Select Toolbar -->
+    <div class="card space-y-2.5 p-3.5 sm:p-4" data-test="pending-feed-toolbar">
+      <div class="flex flex-wrap items-center justify-between gap-2.5">
+        <div class="flex flex-wrap items-center gap-2">
+          <input
+            v-model="searchQuery"
+            type="search"
+            placeholder="搜索博主名 / 作品标题 / 编号..."
+            class="w-56 max-w-full rounded-lg border border-border bg-bg px-2.5 py-1.5 text-xs"
+            data-test="feed-search-input"
+          />
+          <label class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border/80 bg-bg/50 px-2.5 py-1 text-xs">
+            <input v-model="onlyNew" type="checkbox" data-test="feed-filter-only-new" />
+            <span>仅真新更</span>
+          </label>
+          <label class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border/80 bg-bg/50 px-2.5 py-1 text-xs">
+            <input v-model="onlyRecent7d" type="checkbox" data-test="feed-filter-recent-7d" />
+            <span>近7天更新</span>
+          </label>
+          <label class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border/80 bg-bg/50 px-2.5 py-1 text-xs">
+            <input v-model="onlyWithVideo" type="checkbox" data-test="feed-filter-with-video" />
+            <span>含视频</span>
+          </label>
+          <label class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border/80 bg-bg/50 px-2.5 py-1 text-xs text-muted">
+            <input v-model="hidePlaceholders" type="checkbox" data-test="feed-filter-hide-placeholders" />
+            <span>
+              隐藏缺档占位<template v-if="totalPlaceholderCount > 0">（{{ totalPlaceholderCount }}）</template>
+            </span>
+          </label>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            class="btn-ghost px-2.5 py-1 text-xs font-medium"
+            :disabled="busy || visibleAutoSelectableItems.length === 0"
+            data-test="feed-select-all-visible-btn"
+            @click="toggleSelectAllVisible"
+          >
+            {{
+              allVisibleAutoSelected
+                ? `取消全选当前可见（${visibleAutoSelectableItems.length}）`
+                : `全选当前可见新更（${visibleAutoSelectableItems.length}）`
+            }}
+          </button>
+          <button
+            type="button"
+            class="btn-ghost px-2.5 py-1 text-xs"
+            :disabled="busy || loading"
+            data-test="feed-refresh-btn"
+            @click="$emit('refresh')"
+          >
+            刷新
+          </button>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-2 text-[0.72rem] text-muted">
+        <span>
+          当前展示 {{ visibleGroups.length }} 位博主 · {{ visibleEntryTotal }} 条待补新图
+          <template v-if="totalPlaceholderCount > 0 && !hidePlaceholders">
+            （含 {{ totalPlaceholderCount }} 条上游缺档占位，已灰显且批量勾选自动跳过）
+          </template>
+        </span>
+        <span v-if="inFlightBannerCount > 0">
+          另有 {{ inFlightBannerCount }} 条已在转存/解包流程中
+        </span>
+      </div>
+    </div>
+
+    <!-- Loading / Empty States -->
+    <div v-if="loading && !feed" class="card p-8 text-center text-xs text-muted" data-test="feed-loading-state">
+      正在加载跨博主待补新更总览...
+    </div>
+
+    <div
+      v-else-if="!hasConfiguredDomain"
+      class="card space-y-2.5 p-6 text-center text-xs text-muted"
+      data-test="feed-empty-no-domain"
+    >
+      <p class="m-0">尚未配置上游镜像域名，请先配置后拉取追更更新。</p>
+      <button type="button" class="btn-primary text-xs" @click="$emit('open-config')">配置上游网站</button>
+    </div>
+
+    <div
+      v-else-if="!hasSubscriptions"
+      class="card space-y-2.5 p-6 text-center text-xs text-muted"
+      data-test="feed-empty-no-subs"
+    >
+      <p class="m-0">尚未绑定任何追更博主，请先扫描并绑定本地已收博主。</p>
+      <button type="button" class="btn-primary text-xs" @click="$emit('open-cold-start')">绑定追更博主</button>
+    </div>
+
+    <div
+      v-else-if="feed && feed.totalEntries === 0"
+      class="card space-y-2.5 p-6 text-center text-xs text-muted"
+      :data-test="inFlightBannerCount > 0 ? 'feed-all-inflight-empty' : 'feed-empty-caught-up'"
+    >
+      <template v-if="inFlightBannerCount > 0">
+        <p class="m-0 font-medium text-foreground">
+          全部待补新图均已在转存/解包流程中（当前在途 {{ inFlightBannerCount }} 条）。
+        </p>
+        <RouterLink :to="{ name: 'upstream-staging' }" class="btn-primary inline-block text-xs no-underline">
+          前往转存与解包 →
+        </RouterLink>
+      </template>
+      <template v-else>
+        <p class="m-0">当前所有追更博主均已齐平，暂无待补新图。</p>
+      </template>
+    </div>
+
+    <div
+      v-else-if="visibleGroups.length === 0"
+      class="card space-y-2.5 p-6 text-center text-xs text-muted"
+      data-test="feed-empty-filtered"
+    >
+      <p class="m-0">当前筛选条件下没有匹配的待补新图。</p>
+      <button
+        type="button"
+        class="btn-ghost text-xs"
+        data-test="feed-reset-filters-btn"
+        @click="resetFilters"
+      >
+        清除筛选条件
+      </button>
+    </div>
+
+    <!-- Creator Grouped Feed Cards (Ordered by lastModifiedGmt DESC) -->
+    <div v-else class="space-y-3" data-test="feed-creator-list">
+      <article
+        v-for="group in visibleGroups"
+        :key="group.subscriptionId"
+        class="card space-y-2.5 p-3.5 sm:p-4"
+        :data-test="`feed-creator-card-${group.creatorId}`"
+      >
+        <!-- Creator Card Header -->
+        <div class="flex flex-wrap items-start justify-between gap-2 border-b border-border/70 pb-2.5">
+          <div class="min-w-0 flex-1 space-y-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <h3 class="m-0 text-sm font-semibold">{{ group.creatorName }}</h3>
+              <span class="rounded border border-border px-1.5 py-0.5 font-mono text-[0.68rem] text-muted">{{ group.source }}</span>
+              <span class="rounded bg-surface-hover px-1.5 py-0.5 text-[0.7rem] text-muted">
+                本地 {{ group.localWorkCount }} 套
+              </span>
+              <span class="rounded bg-red-500/15 px-1.5 py-0.5 text-[0.7rem] font-semibold text-red-700 dark:text-red-300">
+                待补 {{ group.entries.length }} 套
+              </span>
+              <span v-if="group.lastModifiedGmt" class="text-[0.72rem] text-muted">
+                更新于 {{ formatDateShort(group.lastModifiedGmt) }}
+              </span>
+              <span
+                v-if="group.isUnbaselined && group.totalNetMissing > 10"
+                class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[0.7rem] font-semibold text-amber-800 dark:text-amber-200"
+                :data-test="`feed-unbaselined-badge-${group.creatorId}`"
+              >
+                未设基线
+              </span>
+            </div>
+            <p v-if="group.lastUpdateNote" class="m-0 text-[0.72rem] text-muted">
+              {{ group.lastUpdateNote }}
+            </p>
+            <div
+              v-if="group.isUnbaselined && group.totalNetMissing > 10"
+              class="flex flex-wrap items-center gap-2 pt-0.5 text-[0.72rem] text-amber-800 dark:text-amber-200"
+            >
+              <span>该博主尚未匹配编号基线（共 {{ group.totalNetMissing }} 条未入库），建议先清理历史旧账或按博主核对。</span>
+              <button
+                type="button"
+                class="font-semibold underline hover:opacity-80"
+                :data-test="`feed-open-backlog-${group.creatorId}`"
+                @click="$emit('open-backlog')"
+              >
+                清理历史旧账
+              </button>
+              <button
+                type="button"
+                class="font-semibold underline hover:opacity-80"
+                :data-test="`feed-unbaselined-inspect-${group.creatorId}`"
+                @click="$emit('inspect-creator', group.creatorId)"
+              >
+                按博主查看
+              </button>
+            </div>
+          </div>
+
+          <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              class="btn-ghost px-2 py-1 text-xs"
+              :disabled="busy || creatorAutoSelectableEntries(group).length === 0"
+              :data-test="`feed-select-creator-${group.creatorId}`"
+              @click="toggleSelectCreator(group)"
+            >
+              {{
+                isCreatorAllAutoSelected(group)
+                  ? `取消本博主（${creatorAutoSelectableEntries(group).length}）`
+                  : `全选本博主（${creatorAutoSelectableEntries(group).length}）`
+              }}
+            </button>
+            <button
+              type="button"
+              class="btn-ghost px-2 py-1 text-xs text-muted hover:text-foreground"
+              :data-test="`feed-inspect-creator-${group.creatorId}`"
+              @click="$emit('inspect-creator', group.creatorId)"
+            >
+              按博主查看 ▸
+            </button>
+          </div>
+        </div>
+
+        <!-- Entry Rows (Default capped at 5 newest entries per creator) -->
+        <div class="space-y-1.5">
+          <div
+            v-for="entry in displayedEntries(group)"
+            :key="entry.entryId"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-xs transition-opacity"
+            :class="
+              isEntryPlaceholder(entry)
+                ? 'border-border/60 bg-bg/20 opacity-65'
+                : 'border-border bg-bg/45'
+            "
+            :data-test="`feed-entry-row-${entry.entryId}`"
+          >
+            <label class="flex min-w-0 flex-1 cursor-pointer items-start gap-2">
+              <input
+                type="checkbox"
+                class="mt-0.5"
+                :checked="cartEntryIds.has(entry.entryId)"
+                :disabled="busy || Boolean(entry.stagingStatus)"
+                :data-test="`feed-entry-check-${entry.entryId}`"
+                @change="handleToggleEntry(group, entry, ($event.target as HTMLInputElement).checked)"
+              />
+              <span class="min-w-0 flex-1">
+                <span class="flex flex-wrap items-center gap-1.5">
+                  <span
+                    v-if="entry.sourceOrderLabel"
+                    class="rounded bg-surface-hover px-1.5 py-0.5 font-mono text-[0.7rem] font-semibold"
+                  >
+                    {{ entry.sourceOrderLabel }}
+                  </span>
+                  <span
+                    v-if="isEntryPlaceholder(entry)"
+                    class="rounded bg-slate-500/15 px-1.5 py-0.5 text-[0.68rem] font-medium text-muted"
+                    :data-test="`entry-placeholder-badge-${entry.entryId}`"
+                  >
+                    上游缺档占位
+                  </span>
+                  <span
+                    v-else-if="entry.stagingStatus"
+                    class="rounded bg-sky-500/15 px-1.5 py-0.5 text-[0.68rem] font-semibold text-sky-700 dark:text-sky-300"
+                  >
+                    在途：{{ stagingStatusText(entry.stagingStatus) }}
+                  </span>
+                  <span
+                    v-else-if="group.reliableHighWaterMark != null && entry.isHistorical"
+                    class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[0.68rem] text-amber-700 dark:text-amber-300"
+                  >
+                    历史旧账
+                  </span>
+                  <span
+                    v-else-if="group.reliableHighWaterMark != null"
+                    class="rounded bg-red-500/15 px-1.5 py-0.5 text-[0.68rem] font-semibold text-red-700 dark:text-red-300"
+                  >
+                    真新更
+                  </span>
+                  <span class="font-medium text-foreground">{{ entry.cleanTitle }}</span>
+                  <span v-if="formatUpstreamMediaBadge(entry)" class="text-muted">
+                    [{{ formatUpstreamMediaBadge(entry) }}]
+                  </span>
+                </span>
+              </span>
+            </label>
+
+            <button
+              type="button"
+              class="btn-ghost shrink-0 px-2 py-0.5 text-[0.7rem] text-muted hover:text-foreground"
+              :disabled="busy"
+              :data-test="`feed-ignore-entry-${entry.entryId}`"
+              @click="$emit('ignore-entry', { creatorId: group.creatorId, source: group.source, entryId: entry.entryId })"
+            >
+              忽略
+            </button>
+          </div>
+        </div>
+
+        <!-- Expand / Collapse Toggle when > 5 entries -->
+        <div v-if="group.entries.length > DEFAULT_VISIBLE_LIMIT" class="pt-0.5">
+          <button
+            type="button"
+            class="btn-ghost w-full py-1 text-xs text-muted hover:text-foreground"
+            :data-test="`feed-expand-creator-${group.creatorId}`"
+            @click="toggleExpandCreator(group.subscriptionId)"
+          >
+            {{
+              expandedSubscriptions[group.subscriptionId]
+                ? `收起至最新 ${DEFAULT_VISIBLE_LIMIT} 条`
+                : `展开全部（共 ${group.entries.length} 条）`
+            }}
+          </button>
+        </div>
+      </article>
+    </div>
+
+    <!-- Sticky Bottom Cross-Creator Follow Cart Bar -->
+    <RadarStagingCartBar
+      v-if="showCartBar"
+      :cart-items="cartItems"
+      :open-staging-batches="openStagingBatches"
+      :target-staging-batch-id="targetStagingBatchId"
+      :busy="busy"
+      :any-modal-open="anyModalOpen"
+      @update:target-staging-batch-id="$emit('update:targetStagingBatchId', $event)"
+      @clear="$emit('clear-cart')"
+      @submit="$emit('submit-cart')"
+    />
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, reactive, ref } from 'vue';
+import { RouterLink } from 'vue-router';
+import type {
+  UpstreamPendingFeedCreatorGroup,
+  UpstreamPendingFeedEntry,
+  UpstreamPendingFeedResult,
+  UpstreamStagingBatchView
+} from '../../api/upstream-radar';
+import {
+  formatDateShort,
+  formatUpstreamMediaBadge,
+  isUpstreamMissingPlaceholder,
+  parseTimestampMs,
+  stagingStatusText,
+  type RadarCartItem
+} from '../../utils/upstream-radar-formatters';
+import RadarStagingCartBar from './RadarStagingCartBar.vue';
+
+const DEFAULT_VISIBLE_LIMIT = 5;
+
+const props = withDefaults(
+  defineProps<{
+    feed: UpstreamPendingFeedResult | null;
+    loading: boolean;
+    busy: boolean;
+    hasConfiguredDomain: boolean;
+    hasSubscriptions: boolean;
+    inFlightCount?: number;
+    cartEntryIds: ReadonlySet<number>;
+    cartItems: readonly RadarCartItem[];
+    openStagingBatches: readonly UpstreamStagingBatchView[];
+    targetStagingBatchId: string;
+    anyModalOpen: boolean;
+    showCartBar?: boolean;
+  }>(),
+  {
+    inFlightCount: 0,
+    showCartBar: true
+  }
+);
+
+const emit = defineEmits<{
+  (e: 'refresh'): void;
+  (e: 'open-config'): void;
+  (e: 'open-cold-start'): void;
+  (e: 'open-backlog'): void;
+  (e: 'inspect-creator', creatorId: number): void;
+  (e: 'ignore-entry', payload: { creatorId: number; source: string; entryId: number }): void;
+  (e: 'toggle-cart-entry', payload: { item: RadarCartItem; checked: boolean }): void;
+  (e: 'set-cart-entries', payload: { items: RadarCartItem[]; checked: boolean }): void;
+  (e: 'update:targetStagingBatchId', batchId: string): void;
+  (e: 'clear-cart'): void;
+  (e: 'submit-cart'): void;
+}>();
+
+const searchQuery = ref('');
+const onlyNew = ref(false);
+const onlyRecent7d = ref(false);
+const onlyWithVideo = ref(false);
+const hidePlaceholders = ref(false);
+const expandedSubscriptions = reactive<Record<number, boolean>>({});
+
+function isEntryPlaceholder(entry: UpstreamPendingFeedEntry): boolean {
+  return isUpstreamMissingPlaceholder(entry);
+}
+
+function entryHasVideo(entry: UpstreamPendingFeedEntry): boolean {
+  if (typeof entry.declaredVideos === 'number' && entry.declaredVideos > 0) return true;
+  return Boolean(entry.mediaSummary && /\d+\s*V\b/i.test(entry.mediaSummary));
+}
+
+function toCartItem(group: UpstreamPendingFeedCreatorGroup, entry: UpstreamPendingFeedEntry): RadarCartItem {
+  return {
+    entryId: entry.entryId,
+    creatorId: group.creatorId,
+    creatorName: group.creatorName,
+    source: group.source,
+    sourceOrderLabel: entry.sourceOrderLabel,
+    cleanTitle: entry.cleanTitle
+  };
+}
+
+const totalPlaceholderCount = computed(() => {
+  if (!props.feed) return 0;
+  let count = 0;
+  for (const group of props.feed.creators) {
+    for (const entry of group.entries) {
+      if (isEntryPlaceholder(entry)) count += 1;
+    }
+  }
+  return count;
+});
+
+const inFlightBannerCount = computed(() =>
+  Math.max(props.feed?.inFlightExcludedCount ?? 0, props.inFlightCount ?? 0)
+);
+
+const visibleGroups = computed<UpstreamPendingFeedCreatorGroup[]>(() => {
+  if (!props.feed) return [];
+  const query = searchQuery.value.trim().toLowerCase();
+  const sevenDaysAgoMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  const result: UpstreamPendingFeedCreatorGroup[] = [];
+
+  for (const group of props.feed.creators) {
+    if (onlyRecent7d.value) {
+      const ts = group.lastModifiedGmt
+        ? parseTimestampMs(group.lastModifiedGmt)
+        : Math.max(0, ...group.entries.map((e) => parseTimestampMs(e.firstSeenAt)));
+      if (ts < sevenDaysAgoMs) continue;
+    }
+
+    const creatorMatchesQuery = query.length > 0 && group.creatorName.toLowerCase().includes(query);
+    const filteredEntries = group.entries.filter((entry) => {
+      if (onlyNew.value && entry.isHistorical) return false;
+      if (onlyWithVideo.value && !entryHasVideo(entry)) return false;
+      if (hidePlaceholders.value && isEntryPlaceholder(entry)) return false;
+      if (query && !creatorMatchesQuery) {
+        const hay = `${entry.sourceOrderLabel ?? ''} ${entry.sourceOrder ?? ''} ${entry.cleanTitle} ${entry.mediaSummary ?? ''}`.toLowerCase();
+        if (!hay.includes(query)) return false;
+      }
+      return true;
+    });
+
+    if (filteredEntries.length === 0) continue;
+
+    result.push({
+      ...group,
+      entries: filteredEntries
+    });
+  }
+
+  return result;
+});
+
+const visibleEntryTotal = computed(() => visibleGroups.value.reduce((acc, g) => acc + g.entries.length, 0));
+
+function displayedEntries(group: UpstreamPendingFeedCreatorGroup): UpstreamPendingFeedEntry[] {
+  if (expandedSubscriptions[group.subscriptionId] || group.entries.length <= DEFAULT_VISIBLE_LIMIT) {
+    return group.entries;
+  }
+  return group.entries.slice(0, DEFAULT_VISIBLE_LIMIT);
+}
+
+function creatorAutoSelectableEntries(group: UpstreamPendingFeedCreatorGroup): UpstreamPendingFeedEntry[] {
+  return group.entries.filter((entry) => !entry.stagingStatus && !isEntryPlaceholder(entry));
+}
+
+const visibleAutoSelectableItems = computed<RadarCartItem[]>(() => {
+  const items: RadarCartItem[] = [];
+  for (const group of visibleGroups.value) {
+    for (const entry of creatorAutoSelectableEntries(group)) {
+      items.push(toCartItem(group, entry));
+    }
+  }
+  return items;
+});
+
+const allVisibleAutoSelected = computed(() => {
+  const items = visibleAutoSelectableItems.value;
+  return items.length > 0 && items.every((item) => props.cartEntryIds.has(item.entryId));
+});
+
+function isCreatorAllAutoSelected(group: UpstreamPendingFeedCreatorGroup): boolean {
+  const eligible = creatorAutoSelectableEntries(group);
+  return eligible.length > 0 && eligible.every((entry) => props.cartEntryIds.has(entry.entryId));
+}
+
+function handleToggleEntry(group: UpstreamPendingFeedCreatorGroup, entry: UpstreamPendingFeedEntry, checked: boolean) {
+  emit('toggle-cart-entry', { item: toCartItem(group, entry), checked });
+}
+
+function toggleSelectCreator(group: UpstreamPendingFeedCreatorGroup) {
+  const eligible = creatorAutoSelectableEntries(group);
+  if (eligible.length === 0) return;
+  const shouldSelect = !isCreatorAllAutoSelected(group);
+  emit('set-cart-entries', {
+    items: eligible.map((entry) => toCartItem(group, entry)),
+    checked: shouldSelect
+  });
+}
+
+function toggleSelectAllVisible() {
+  const items = visibleAutoSelectableItems.value;
+  if (items.length === 0) return;
+  emit('set-cart-entries', {
+    items,
+    checked: !allVisibleAutoSelected.value
+  });
+}
+
+function toggleExpandCreator(subscriptionId: number) {
+  expandedSubscriptions[subscriptionId] = !expandedSubscriptions[subscriptionId];
+}
+
+function resetFilters() {
+  searchQuery.value = '';
+  onlyNew.value = false;
+  onlyRecent7d.value = false;
+  onlyWithVideo.value = false;
+  hidePlaceholders.value = false;
+}
+</script>

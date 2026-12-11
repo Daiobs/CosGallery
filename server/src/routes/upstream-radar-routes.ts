@@ -35,6 +35,10 @@ import { VolumeAvailabilityError } from '../services/volume-resolver.js';
 
 const positiveId = z.coerce.number().int().positive();
 const sourceParam = z.string().trim().min(1).max(60).regex(/^[a-z0-9][a-z0-9_-]*$/i);
+const booleanQueryParam = z
+  .enum(['true', 'false', '1', '0', 'yes', 'no'])
+  .transform((value) => value === 'true' || value === '1' || value === 'yes');
+const recentDaysParam = z.coerce.number().int().min(1).max(3650);
 const syncRequestSchema = z
   .object({
     creatorId: z.number().int().positive().optional(),
@@ -200,6 +204,33 @@ export function createUpstreamRadarRouter(
     res.json({ items: current().getOverview(src) });
   });
 
+  router.get('/pending-feed', settingsRead, (req, res) => {
+    const src =
+      typeof req.query.source === 'string' && req.query.source.trim()
+        ? sourceParam.parse(req.query.source.trim())
+        : undefined;
+    const onlyNew =
+      typeof req.query.onlyNew === 'string' && req.query.onlyNew.trim()
+        ? booleanQueryParam.parse(req.query.onlyNew.trim().toLowerCase())
+        : false;
+    const excludeInFlight =
+      typeof req.query.excludeInFlight === 'string' && req.query.excludeInFlight.trim()
+        ? booleanQueryParam.parse(req.query.excludeInFlight.trim().toLowerCase())
+        : true;
+    const recentDays =
+      typeof req.query.recentDays === 'string' && req.query.recentDays.trim()
+        ? recentDaysParam.parse(req.query.recentDays.trim())
+        : undefined;
+    res.json(
+      current().getPendingFeed({
+        source: src,
+        onlyNew,
+        recentDays,
+        excludeInFlight
+      })
+    );
+  });
+
   router.get('/creators/:creatorId/reconciliation', settingsRead, (req, res) => {
     const creatorId = positiveId.parse(req.params.creatorId);
     const src = typeof req.query.source === 'string' && req.query.source.trim()
@@ -279,6 +310,15 @@ export function createUpstreamRadarRouter(
     guardPersistentWrite('retry upstream staging tasks'),
     (req, res) => {
       res.json(currentStaging().retryTasks(req.body));
+    }
+  );
+
+  router.post(
+    '/staging/tasks/cancel',
+    libraryManage,
+    guardPersistentWrite('cancel upstream staging tasks'),
+    (req, res) => {
+      res.json(currentStaging().cancelTasks(req.body));
     }
   );
 

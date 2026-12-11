@@ -195,3 +195,84 @@ export function formatManualEntryOption(entry: ReconciledUpstreamEntry): string 
   const statusText = entry.stagingStatus ? `（已在途：${stagingStatusText(entry.stagingStatus)}）` : '';
   return `${orderText} · ${titleText}${mediaText}${statusText}`;
 }
+
+export interface RadarCartItem {
+  entryId: number;
+  creatorId: number;
+  creatorName: string;
+  source: string;
+  sourceOrderLabel: string | null;
+  cleanTitle: string;
+}
+
+const UPSTREAM_MISSING_PLACEHOLDER_TITLE_RE =
+  /(?:已删除|后续补|待补档|补档中|暂缺|待补充|资源失效|链接失效|已失效)/u;
+
+/**
+ * Shared client-side predicate matching server `isUpstreamMissingPlaceholder`:
+ * requires BOTH empty media metadata AND an explicit missing/removed placeholder keyword in title.
+ */
+export function isUpstreamMissingPlaceholder(entry: {
+  isUpstreamPlaceholder?: boolean;
+  cleanTitle?: string | null;
+  rawTitle?: string | null;
+  mediaSummary?: string | null;
+  declaredImages?: number | null;
+  declaredVideos?: number | null;
+  declaredBytes?: number | null;
+}): boolean {
+  if (typeof entry.isUpstreamPlaceholder === 'boolean') {
+    return entry.isUpstreamPlaceholder;
+  }
+  const hasMediaSummary = typeof entry.mediaSummary === 'string' && entry.mediaSummary.trim().length > 0;
+  const hasImages =
+    typeof entry.declaredImages === 'number' && Number.isFinite(entry.declaredImages) && entry.declaredImages > 0;
+  const hasVideos =
+    typeof entry.declaredVideos === 'number' && Number.isFinite(entry.declaredVideos) && entry.declaredVideos > 0;
+  const hasBytes =
+    typeof entry.declaredBytes === 'number' && Number.isFinite(entry.declaredBytes) && entry.declaredBytes > 0;
+  if (hasMediaSummary || hasImages || hasVideos || hasBytes) {
+    return false;
+  }
+  const title = `${entry.cleanTitle ?? ''} ${entry.rawTitle ?? ''}`.trim();
+  if (!title) return false;
+  return UPSTREAM_MISSING_PLACEHOLDER_TITLE_RE.test(title);
+}
+
+export function computeProjectedBatchCreatorCount(
+  targetBatch: UpstreamStagingBatchView | null | undefined,
+  cartItems: readonly Pick<RadarCartItem, 'creatorId'>[],
+  defaultLimit = 50
+): { projectedCreatorCount: number; limit: number; exceedsLimit: boolean } {
+  const cartCreatorIds = new Set<number>();
+  for (const item of cartItems) {
+    cartCreatorIds.add(item.creatorId);
+  }
+  if (!targetBatch) {
+    return {
+      projectedCreatorCount: cartCreatorIds.size,
+      limit: defaultLimit,
+      exceedsLimit: cartCreatorIds.size > defaultLimit
+    };
+  }
+  const limit = targetBatch.maxCreators > 0 ? targetBatch.maxCreators : defaultLimit;
+  const activeExistingCreators = Array.isArray(targetBatch.creators)
+    ? targetBatch.creators.filter((c) => c.totalTasks > 0)
+    : [];
+  if (activeExistingCreators.length > 0) {
+    const union = new Set<number>(activeExistingCreators.map((c) => c.creatorId));
+    for (const id of cartCreatorIds) union.add(id);
+    const projectedCreatorCount = Math.max(union.size, targetBatch.creatorCount);
+    return {
+      projectedCreatorCount,
+      limit,
+      exceedsLimit: projectedCreatorCount > limit
+    };
+  }
+  const projectedCreatorCount = targetBatch.creatorCount + cartCreatorIds.size;
+  return {
+    projectedCreatorCount,
+    limit,
+    exceedsLimit: projectedCreatorCount > limit
+  };
+}

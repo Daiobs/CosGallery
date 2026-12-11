@@ -92,6 +92,21 @@ export interface UpstreamStagingBatchCounts {
   cancelled: number;
 }
 
+export interface UpstreamStagingAttentionTask {
+  taskId: number;
+  entryId: number;
+  creatorId: number;
+  creatorName: string;
+  source: string;
+  sourceOrder: number | null;
+  expectedRemoteFilename: string;
+  title: string;
+  status: 'failed' | 'pending' | 'claimed';
+  attemptCount: number;
+  lastError: string | null;
+  updatedAt: string;
+}
+
 export interface UpstreamStagingBatchView {
   id: string;
   cloudRootPath: string;
@@ -110,6 +125,7 @@ export interface UpstreamStagingBatchView {
     failedTasks: number;
   }>;
   counts: UpstreamStagingBatchCounts;
+  attentionTasks?: UpstreamStagingAttentionTask[];
   createdAt: string;
   updatedAt: string;
 }
@@ -371,6 +387,12 @@ export const retryStagingTasksSchema = z
   .refine((v) => Boolean(v.batchId) || (Array.isArray(v.taskIds) && v.taskIds.length > 0), {
     message: '必须提供 taskIds 或 batchId。'
   });
+
+export const cancelStagingTasksSchema = z
+  .object({
+    taskIds: z.array(z.number().int().positive()).min(1).max(200)
+  })
+  .strict();
 
 export const invalidateDeliverySchema = z
   .object({
@@ -1294,6 +1316,69 @@ export class UpstreamStagingService {
       }
     }
 
+    const activeBatchIds = batches
+      .filter((b) => b.status !== 'completed' && b.status !== 'cancelled')
+      .map((b) => b.id);
+    const attentionByBatch = new Map<string, UpstreamStagingAttentionTask[]>();
+
+    if (activeBatchIds.length > 0) {
+      const activePh = activeBatchIds.map(() => '?').join(',');
+      const attentionRows = this.db
+        .prepare(
+          `SELECT t.id AS task_id, t.batch_id, t.entry_id, t.creator_id, c.canonical_name AS creator_name,
+                  t.source, t.source_order, t.expected_remote_filename,
+                  COALESCE(e.clean_title, e.raw_title, t.expected_remote_filename) AS title,
+                  t.status, t.attempt_count, t.last_error, t.updated_at
+           FROM upstream_staging_tasks t
+           JOIN archive_catalog_creators c ON c.id = t.creator_id
+           LEFT JOIN upstream_catalog_entries e ON e.id = t.entry_id
+           WHERE t.batch_id IN (${activePh})
+             AND t.status IN ('failed', 'pending', 'claimed')
+           ORDER BY
+             CASE t.status WHEN 'failed' THEN 0 WHEN 'claimed' THEN 1 ELSE 2 END ASC,
+             t.updated_at DESC,
+             t.id ASC`
+        )
+        .all(...activeBatchIds) as Array<{
+        task_id: number;
+        batch_id: string;
+        entry_id: number;
+        creator_id: number;
+        creator_name: string;
+        source: string;
+        source_order: number | null;
+        expected_remote_filename: string;
+        title: string;
+        status: 'failed' | 'pending' | 'claimed';
+        attempt_count: number;
+        last_error: string | null;
+        updated_at: string;
+      }>;
+
+      for (const row of attentionRows) {
+        let list = attentionByBatch.get(row.batch_id);
+        if (!list) {
+          list = [];
+          attentionByBatch.set(row.batch_id, list);
+        }
+        if (list.length >= 50) continue;
+        list.push({
+          taskId: Number(row.task_id),
+          entryId: Number(row.entry_id),
+          creatorId: Number(row.creator_id),
+          creatorName: row.creator_name,
+          source: row.source,
+          sourceOrder: row.source_order == null ? null : Number(row.source_order),
+          expectedRemoteFilename: row.expected_remote_filename,
+          title: row.title,
+          status: row.status,
+          attemptCount: Number(row.attempt_count ?? 0),
+          lastError: row.last_error,
+          updatedAt: row.updated_at
+        });
+      }
+    }
+
     return batches.map((b) => {
       const counts = countsByBatch.get(b.id) ?? {
         total: 0,
@@ -1309,6 +1394,7 @@ export class UpstreamStagingService {
       };
       const creators = [...(creatorsByBatch.get(b.id)?.values() ?? [])];
       const activeCreatorIds = new Set(creators.filter((c) => c.totalTasks > 0).map((c) => c.creatorId));
+      const isActiveBatch = b.status !== 'completed' && b.status !== 'cancelled';
       return {
         id: b.id,
         cloudRootPath: b.cloud_root_path,
@@ -1319,6 +1405,7 @@ export class UpstreamStagingService {
         creatorCount: activeCreatorIds.size,
         creators,
         counts,
+        ...(isActiveBatch ? { attentionTasks: attentionByBatch.get(b.id) ?? [] } : {}),
         createdAt: b.created_at,
         updatedAt: b.updated_at
       };
@@ -1374,7 +1461,7 @@ export class UpstreamStagingService {
       for (const sub of subRows) {
         const rec = radar.getCreatorReconciliation(sub.creator_id, sub.source);
         for (const item of rec.buckets.netMissing) {
-          if (!item.stagingStatus) {
+          if (!item.stagingStatus && !item.isUpstreamPlaceholder) {
             collected.push(item.entryId);
           }
         }
@@ -1655,6 +1742,70 @@ export class UpstreamStagingService {
 
     invalidateUpstreamRadarCache();
     return { retriedCount, batchIds: [...touchedBatchIds] };
+  }
+
+  cancelTasks(rawInput: unknown): { cancelledCount: number; batchIds: string[] } {
+    const input = cancelStagingTasksSchema.parse(rawInput);
+    const uniqueTaskIds = [...new Set(input.taskIds)];
+    const now = new Date().toISOString();
+    const touchedBatchIds = new Set<string>();
+
+    const cancelledCount = runInWriteTransaction(this.db, 'upstream_staging_cancel_tasks', () => {
+      const ph = uniqueTaskIds.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(`SELECT id, batch_id, status FROM upstream_staging_tasks WHERE id IN (${ph})`)
+        .all(...uniqueTaskIds) as Array<{ id: number; batch_id: string; status: UpstreamStagingTaskStatus }>;
+
+      if (rows.length === 0) {
+        throw new UpstreamStagingError('指定的暂存任务不存在。', 'TASK_NOT_FOUND', 404);
+      }
+
+      for (const row of rows) {
+        if (row.status === 'unpacking' || row.status === 'unpacked' || row.status === 'ingested') {
+          throw new UpstreamStagingError(
+            `任务 #${row.id} 当前状态为 ${row.status}，已进入解包/入库阶段，不能移出。`,
+            'TASK_NOT_CANCELLABLE',
+            409
+          );
+        }
+      }
+
+      const cancelStmt = this.db.prepare(
+        `UPDATE upstream_staging_tasks
+         SET status = 'cancelled',
+             claimed_by = NULL,
+             claimed_at = NULL,
+             intent_token = NULL,
+             intent_at = NULL,
+             completed_at = ?,
+             updated_at = ?
+         WHERE id = ?`
+      );
+
+      let count = 0;
+      for (const row of rows) {
+        if (
+          row.status === 'pending' ||
+          row.status === 'claimed' ||
+          row.status === 'staged' ||
+          row.status === 'downloaded' ||
+          row.status === 'failed'
+        ) {
+          cancelStmt.run(now, now, row.id);
+          touchedBatchIds.add(row.batch_id);
+          count += 1;
+        }
+      }
+
+      for (const batchId of touchedBatchIds) {
+        this.refreshBatchStatusInTx(batchId, now);
+      }
+
+      return count;
+    });
+
+    invalidateUpstreamRadarCache();
+    return { cancelledCount, batchIds: [...touchedBatchIds] };
   }
 
   listDeliveries(options: { source?: string; creatorId?: number } = {}): UpstreamDeliveryCacheView[] {
