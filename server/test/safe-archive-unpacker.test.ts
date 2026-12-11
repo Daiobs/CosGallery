@@ -17,6 +17,7 @@ import {
 import { TrustedSevenZip } from '../src/utils/trusted-seven-zip.js';
 import { validateStorageTopology } from '../src/services/storage-topology-validator.js';
 import { UpstreamPasswordVault } from '../src/services/upstream/upstream-password-vault.js';
+import { UpstreamRadarService } from '../src/services/upstream/upstream-radar-service.js';
 import {
   isTemporaryDownloadFilename,
   SafeArchiveUnpacker,
@@ -670,5 +671,104 @@ describe('M1: SafeArchiveUnpacker, UpstreamPasswordVault, archive-safety & four-
       unpacker.unpackItem({ mode: 'manual', archivePath: manualFile, source: 'ecytt', creatorId })
     ).rejects.toMatchObject({ code: 'UNSUPPORTED_ARCHIVE' });
     expect(sleepCalls).toEqual([3800]);
+  });
+
+  it('Phase 1 Guardrail 4: refreshes staging batch status on unpack start/complete/fail (staged -> downloaded) and invalidates upstream radar cache on recycleCompletedJobSource', async () => {
+    const staging = new UpstreamStagingService(db);
+    const created = staging.createOrAppendBatch({
+      entryIds: [entry291Id],
+      batchId: '2026-12-11-g4'
+    });
+    const stagingTask = db
+      .prepare('SELECT id FROM upstream_staging_tasks WHERE batch_id = ?')
+      .get(created.batch.id) as { id: number };
+    expect(created.batch.status).toBe('open');
+
+    // Simulate extension completing cloud staging -> batch reaches 'staged'
+    db.prepare("UPDATE upstream_staging_tasks SET status = 'staged' WHERE id = ?").run(stagingTask.id);
+    db.prepare("UPDATE upstream_staging_batches SET status = 'staged' WHERE id = ?").run(created.batch.id);
+    expect(staging.getBatch(created.batch.id)?.status).toBe('staged');
+
+    const batchDir = path.join(unpackInboxRoot, created.batch.id, 'ecytt__SynthCreator__Sub');
+    await fs.mkdir(batchDir, { recursive: true });
+    const archive291 = path.join(batchDir, '291');
+    // Write 7z magic header bytes so detectArchiveMagicFile recognizes it as 7z without needing real 7-Zip binary
+    await fs.writeFile(archive291, Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x04, 0x00, 0x00]));
+
+    let shouldFailExtract = true;
+    let statusDuringUnpack: string | null = null;
+    const recycledPaths: string[] = [];
+
+    const unpacker = new SafeArchiveUnpacker({
+      db,
+      galleryRoot,
+      processingRoot,
+      waitingRoot,
+      inboxRoot: legacyInboxRoot,
+      passwordVault: new UpstreamPasswordVault(db, privateRoot),
+      diskGuard: { assertSufficientSpace: async () => undefined },
+      sleepFn: async () => undefined,
+      recycler: {
+        recycle: async (targetPath: string) => {
+          recycledPaths.push(targetPath);
+        }
+      },
+      skipMultiVolumeTopologyCheck: true,
+      sevenZipRunner: async (_req, args) => {
+        statusDuringUnpack = staging.getBatch(created.batch.id)?.status ?? null;
+        if (args[0] === 'l') {
+          return { code: 0, stdout: '----------\nPath = NO.291 Synth Set/001.jpg\nSize = 1024\n', stderr: '' };
+        }
+        if (args[0] === 'x') {
+          if (shouldFailExtract) {
+            return { code: 2, stdout: '', stderr: 'Cannot open encrypted archive. Wrong password?' };
+          }
+          const outArg = args.find((a) => a.startsWith('-o')) ?? '';
+          const workDir = path.join(outArg.slice(2), 'NO.291 Synth Set');
+          await fs.mkdir(workDir, { recursive: true });
+          await fs.writeFile(path.join(workDir, '001.jpg'), 'synthetic-jpg');
+          return { code: 0, stdout: 'Everything is Ok', stderr: '' };
+        }
+        return { code: 0, stdout: '', stderr: '' };
+      }
+    });
+    unpacker.saveSettings({ unpackInboxRoot, fileStableSeconds: 0 });
+
+    // 1) Failure path: start refreshes batch 'staged' -> 'downloaded' (all tasks unpacking -> localProgress > 0), fail keeps 'downloaded'
+    await expect(
+      unpacker.unpackItem({ mode: 'staging', stagingTaskId: stagingTask.id, archivePath: archive291 })
+    ).rejects.toMatchObject({ code: 'PASSWORD_INVALID' });
+    expect(statusDuringUnpack).toBe('downloaded');
+    expect(staging.getBatch(created.batch.id)?.status).toBe('downloaded');
+
+    // Reset back to 'staged' to prove complete path ALSO independently transitions 'staged' -> 'downloaded'
+    db.prepare("UPDATE upstream_staging_tasks SET status = 'staged' WHERE id = ?").run(stagingTask.id);
+    db.prepare("UPDATE upstream_staging_batches SET status = 'staged' WHERE id = ?").run(created.batch.id);
+    shouldFailExtract = false;
+    statusDuringUnpack = null;
+
+    const okJob = await unpacker.unpackItem({ mode: 'staging', stagingTaskId: stagingTask.id, archivePath: archive291 });
+    expect(okJob.status).toBe('unpacked');
+    expect(statusDuringUnpack).toBe('downloaded');
+    expect(staging.getBatch(created.batch.id)?.status).toBe('downloaded');
+
+    // 2) Recycle path: mark job ingested, warm UpstreamRadarService.getSummary cache, then verify recycle invalidates cache
+    db.prepare("UPDATE upstream_unpack_jobs SET status = 'ingested', cleanup_status = 'pending' WHERE id = ?").run(okJob.id);
+    const radar = new UpstreamRadarService(db);
+    const overviewSpy = vi.spyOn(radar, 'getOverview');
+    radar.getSummary(60_000);
+    expect(overviewSpy).toHaveBeenCalledTimes(1);
+    // Warm cache hit does not re-call getOverview
+    radar.getSummary(60_000);
+    expect(overviewSpy).toHaveBeenCalledTimes(1);
+
+    const recycledJob = await unpacker.recycleCompletedJobSource(okJob.id);
+    expect(recycledJob.cleanupStatus).toBe('recycled');
+    expect(recycledPaths).toEqual([archive291]);
+
+    // After recycleCompletedJobSource(), cache must be invalidated so getSummary re-evaluates
+    radar.getSummary(60_000);
+    expect(overviewSpy).toHaveBeenCalledTimes(2);
+    overviewSpy.mockRestore();
   });
 });

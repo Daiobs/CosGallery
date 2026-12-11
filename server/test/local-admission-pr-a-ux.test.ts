@@ -588,4 +588,196 @@ describe.sequential('PR-A local admission efficiency & review experience (A1-A4)
     expect(byName2.get('NO.002 副卷磁盘目录')?.galleryStatus).toBe('in_gallery_disk');
     expect(byName2.get('NO.003 副卷新作')?.galleryStatus).toBe('new');
   });
+
+  it('Phase 1 UX fix: resolves cover thumbnail and indexed state for legacy post_id IS NULL local works with creator isolation and deleted-post exclusion', async () => {
+    const db = manager.connection;
+    const { ManagedCreatorService } = await import('../src/services/managed-creator-service.js');
+    const managed = new ManagedCreatorService(db, gallery);
+    const legacyCreatorName = '合成遗留封面博主L1';
+    const otherLegacyCreatorName = '合成隔离对照博主L2';
+    const legacyCreatorId = managed.create({ name: legacyCreatorName, rating: 'R15', preference: 'liked' }).id;
+    const otherLegacyCreatorId = managed.create({ name: otherLegacyCreatorName, rating: 'R15', preference: 'liked' }).id;
+
+    const legacyCreatorDir = path.join(gallery, legacyCreatorName);
+    await fs.mkdir(legacyCreatorDir, { recursive: true });
+    const workFolderName = 'NO.151 合成申鹤旧套';
+    const deletedWorkFolderName = 'NO.152 合成已删旧套';
+    const otherWorkFolderName = 'NO.153 跨博主隔离套';
+
+    const gFolderId = Number(
+      db
+        .prepare(`INSERT INTO folders(folder_path, name, slug, role, volume_id) VALUES(?, ?, ?, 'normal', 1)`)
+        .run(legacyCreatorName, legacyCreatorName, 'synthetic-legacy-cover-folder').lastInsertRowid
+    );
+    const otherGFolderId = Number(
+      db
+        .prepare(`INSERT INTO folders(folder_path, name, slug, role, volume_id) VALUES(?, ?, ?, 'normal', 1)`)
+        .run(otherLegacyCreatorName, otherLegacyCreatorName, 'synthetic-other-legacy-cover-folder').lastInsertRowid
+    );
+    const localFolderId = Number(
+      db
+        .prepare(
+          `INSERT INTO archive_catalog_local_creator_folders(creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, volume_id, is_active, scanned_at)
+           VALUES(?, ?, ?, ?, ?, ?, 'matched', 1, 1, '2026-12-01T00:00:00Z')`
+        )
+        .run(legacyCreatorId, gFolderId, gallery, legacyCreatorName, legacyCreatorDir, legacyCreatorName).lastInsertRowid
+    );
+    const otherLocalFolderId = Number(
+      db
+        .prepare(
+          `INSERT INTO archive_catalog_local_creator_folders(creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, volume_id, is_active, scanned_at)
+           VALUES(?, ?, ?, ?, ?, ?, 'matched', 1, 1, '2026-12-01T00:00:00Z')`
+        )
+        .run(
+          otherLegacyCreatorId,
+          otherGFolderId,
+          gallery,
+          otherLegacyCreatorName,
+          path.join(gallery, otherLegacyCreatorName),
+          otherLegacyCreatorName
+        ).lastInsertRowid
+    );
+
+    // 1) Active legacy post matched by source_path while archive_catalog_local_works.post_id IS NULL
+    const legacyPostId = Number(
+      db
+        .prepare(
+          `INSERT INTO posts(folder_id, source_path, post_type, sort_timestamp, is_deleted, is_trashed)
+           VALUES(?, ?, 'carousel', 1700000100, 0, 0)`
+        )
+        .run(gFolderId, `${legacyCreatorName}/${workFolderName}`).lastInsertRowid
+    );
+    const legacyImgId = Number(
+      db
+        .prepare(
+          `INSERT INTO images(folder_id, filename, extension, relative_path, absolute_path, file_size, width, height, media_type, mime_type, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp, thumbnail_path, preview_path)
+           VALUES(?, '001.jpg', '.jpg', ?, ?, 2048, 16, 24, 'image', 'image/jpeg', 'fp-legacy-151', 1700000100000, '2026-12-01T00:00:00Z', 1700000100, 'legacy/151-cover.webp', 'legacy/151-preview.webp')`
+        )
+        .run(gFolderId, `${legacyCreatorName}/${workFolderName}/001.jpg`, path.join(legacyCreatorDir, workFolderName, '001.jpg'))
+        .lastInsertRowid
+    );
+    db.prepare(`INSERT INTO post_items(post_id, image_id, position) VALUES(?, ?, 1)`).run(legacyPostId, legacyImgId);
+
+    const legacyWorkId = Number(
+      db
+        .prepare(`INSERT INTO archive_catalog_works(creator_id, display_title) VALUES(?, ?)`)
+        .run(legacyCreatorId, '合成申鹤旧套').lastInsertRowid
+    );
+    const legacyLocalWorkId = Number(
+      db
+        .prepare(
+          `INSERT INTO archive_catalog_local_works(work_id, local_creator_folder_id, post_id, relative_path, absolute_path, folder_name, image_count, video_count, total_bytes, match_status, is_active, scanned_at)
+           VALUES(?, ?, NULL, ?, ?, ?, 74, 1, 926000000, 'matched', 1, '2026-12-01T00:00:00Z')`
+        )
+        .run(legacyWorkId, localFolderId, workFolderName, path.join(legacyCreatorDir, workFolderName), workFolderName).lastInsertRowid
+    );
+    db.prepare(`UPDATE archive_catalog_works SET primary_local_work_id = ? WHERE id = ?`).run(legacyLocalWorkId, legacyWorkId);
+
+    // 2) Deleted legacy post (post_id IS NULL) must still be excluded by outer WHERE, matching explicit post_id semantics
+    const deletedPostId = Number(
+      db
+        .prepare(
+          `INSERT INTO posts(folder_id, source_path, post_type, sort_timestamp, is_deleted, is_trashed)
+           VALUES(?, ?, 'carousel', 1700000200, 1, 0)`
+        )
+        .run(gFolderId, `${legacyCreatorName}/${deletedWorkFolderName}`).lastInsertRowid
+    );
+    const deletedImgId = Number(
+      db
+        .prepare(
+          `INSERT INTO images(folder_id, filename, extension, relative_path, absolute_path, file_size, width, height, media_type, mime_type, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp, thumbnail_path, preview_path)
+           VALUES(?, '001.jpg', '.jpg', ?, ?, 2048, 16, 24, 'image', 'image/jpeg', 'fp-legacy-152', 1700000200000, '2026-12-01T00:00:00Z', 1700000200, 'legacy/152-cover.webp', 'legacy/152-preview.webp')`
+        )
+        .run(gFolderId, `${legacyCreatorName}/${deletedWorkFolderName}/001.jpg`, path.join(legacyCreatorDir, deletedWorkFolderName, '001.jpg'))
+        .lastInsertRowid
+    );
+    db.prepare(`INSERT INTO post_items(post_id, image_id, position) VALUES(?, ?, 1)`).run(deletedPostId, deletedImgId);
+    const deletedWorkId = Number(
+      db
+        .prepare(`INSERT INTO archive_catalog_works(creator_id, display_title) VALUES(?, ?)`)
+        .run(legacyCreatorId, '合成已删旧套').lastInsertRowid
+    );
+    const deletedLocalWorkId = Number(
+      db
+        .prepare(
+          `INSERT INTO archive_catalog_local_works(work_id, local_creator_folder_id, post_id, relative_path, absolute_path, folder_name, image_count, video_count, total_bytes, match_status, is_active, scanned_at)
+           VALUES(?, ?, NULL, ?, ?, ?, 10, 0, 100000, 'matched', 1, '2026-12-01T00:00:00Z')`
+        )
+        .run(deletedWorkId, localFolderId, deletedWorkFolderName, path.join(legacyCreatorDir, deletedWorkFolderName), deletedWorkFolderName)
+        .lastInsertRowid
+    );
+    db.prepare(`UPDATE archive_catalog_works SET primary_local_work_id = ? WHERE id = ?`).run(deletedLocalWorkId, deletedWorkId);
+
+    // 3) Cross-creator folder guard: local_work pointing to another creator's folder must NOT leak that creator's cover
+    const otherPostId = Number(
+      db
+        .prepare(
+          `INSERT INTO posts(folder_id, source_path, post_type, sort_timestamp, is_deleted, is_trashed)
+           VALUES(?, ?, 'carousel', 1700000300, 0, 0)`
+        )
+        .run(otherGFolderId, `${otherLegacyCreatorName}/${otherWorkFolderName}`).lastInsertRowid
+    );
+    const otherImgId = Number(
+      db
+        .prepare(
+          `INSERT INTO images(folder_id, filename, extension, relative_path, absolute_path, file_size, width, height, media_type, mime_type, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp, thumbnail_path, preview_path)
+           VALUES(?, '001.jpg', '.jpg', ?, ?, 2048, 16, 24, 'image', 'image/jpeg', 'fp-legacy-153', 1700000300000, '2026-12-01T00:00:00Z', 1700000300, 'legacy/153-other.webp', 'legacy/153-other-prev.webp')`
+        )
+        .run(
+          otherGFolderId,
+          `${otherLegacyCreatorName}/${otherWorkFolderName}/001.jpg`,
+          path.join(gallery, otherLegacyCreatorName, otherWorkFolderName, '001.jpg')
+        ).lastInsertRowid
+    );
+    db.prepare(`INSERT INTO post_items(post_id, image_id, position) VALUES(?, ?, 1)`).run(otherPostId, otherImgId);
+    const crossWorkId = Number(
+      db
+        .prepare(`INSERT INTO archive_catalog_works(creator_id, display_title) VALUES(?, ?)`)
+        .run(legacyCreatorId, '跨博主隔离测试套').lastInsertRowid
+    );
+    const crossLocalWorkId = Number(
+      db
+        .prepare(
+          `INSERT INTO archive_catalog_local_works(work_id, local_creator_folder_id, post_id, relative_path, absolute_path, folder_name, image_count, video_count, total_bytes, match_status, is_active, scanned_at)
+           VALUES(?, ?, NULL, ?, ?, ?, 12, 0, 200000, 'matched', 1, '2026-12-01T00:00:00Z')`
+        )
+        .run(
+          crossWorkId,
+          otherLocalFolderId,
+          otherWorkFolderName,
+          path.join(gallery, otherLegacyCreatorName, otherWorkFolderName),
+          otherWorkFolderName
+        ).lastInsertRowid
+    );
+    db.prepare(`UPDATE archive_catalog_works SET primary_local_work_id = ? WHERE id = ?`).run(crossLocalWorkId, crossWorkId);
+
+    const expectedVersion = imageDerivativeVersion({ file_size: 2048, mtime_ms: 1700000100000, media_type: 'image' }, 'thumbnail');
+    const expectedThumbUrl = `/thumbnails/legacy/151-cover.webp?v=${encodeURIComponent(expectedVersion)}`;
+
+    // Verify works() picker resolves legacy cover + indexed state, excludes deleted legacy post, and blocks cross-creator folder leak
+    const pickerRes = service.works(legacyCreatorId, '');
+    const legacyChoice = pickerRes.items.find((item) => item.workId === legacyWorkId);
+    expect(legacyChoice?.thumbnailUrl).toBe(expectedThumbUrl);
+    expect(legacyChoice?.localState).toBe('indexed');
+    expect(pickerRes.items.find((item) => item.workId === deletedWorkId)).toBeUndefined();
+    const crossChoice = pickerRes.items.find((item) => item.workId === crossWorkId);
+    expect(crossChoice?.thumbnailUrl).toBeNull();
+    expect(crossChoice?.localState).toBe('unavailable');
+
+    // Verify preview candidate workChoice() also resolves legacy cover + indexed state (fixing "无封面" in AdmissionItemEditor)
+    const waitingCandidateDir = path.join(waiting, legacyCreatorName, 'NO.296 合成申鹤旧套');
+    await makeJpeg(path.join(waitingCandidateDir, '001.jpg'));
+    const previewBatch = await service.preview({
+      creatorId: legacyCreatorId,
+      parent: legacyCreatorName,
+      directories: ['NO.296 合成申鹤旧套']
+    });
+    const previewItems = service.items(previewBatch.id).items;
+    expect(previewItems).toHaveLength(1);
+    expect(previewItems[0]!.conflicts).toEqual([]);
+    const matchedCandidate = previewItems[0]!.candidates.find((c) => c.workId === legacyWorkId);
+    expect(matchedCandidate).toBeDefined();
+    expect(matchedCandidate?.thumbnailUrl).toBe(expectedThumbUrl);
+    expect(matchedCandidate?.localState).toBe('indexed');
+  });
 });

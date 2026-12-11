@@ -1,0 +1,485 @@
+<template>
+  <section class="space-y-4" data-test="staging-panel-unpack">
+    <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-bg/50 px-3 py-2.5 text-xs">
+      <div class="space-y-0.5">
+        <div class="font-semibold" data-test="unpack-queue-summary">
+          安全解包队列（待解 {{ pendingScanCount }} · 已解 {{ unpackedCount }}）
+        </div>
+        <div class="text-muted">
+          原始包区：<code>{{ settings?.unpackInboxRoot || '未配置' }}</code>
+          <span v-if="scanResult && !scanResult.exists" class="ml-2 text-amber-700 dark:text-amber-300">（目录尚未创建）</span>
+        </div>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          class="btn-primary text-xs"
+          :disabled="working"
+          data-test="unpack-scan-btn"
+          @click="$emit('scan-inbox')"
+        >
+          {{ scanning ? '扫描原始包区中...' : '扫描原始包区' }}
+        </button>
+        <button
+          v-if="unprocessedStagingItems.length > 0"
+          type="button"
+          class="btn-ghost text-xs font-semibold text-emerald-700 dark:text-emerald-300"
+          :disabled="working"
+          data-test="unpack-all-staging-btn"
+          @click="$emit('unpack-all')"
+        >
+          一键解包本批全部（{{ unprocessedStagingItems.length }}）
+        </button>
+      </div>
+    </div>
+
+    <!-- Scanned Staging Archives -->
+    <div v-if="scanResult" class="space-y-3">
+      <div class="space-y-1.5">
+        <div class="text-xs font-semibold">
+          待解包压缩包（批次自动匹配，{{ liveStagingItems.length }}）
+        </div>
+        <div v-if="liveStagingItems.length === 0" class="rounded border border-border bg-bg/30 p-3 text-xs text-muted">
+          未扫描到匹配的批次原始包。将网盘客户端批次目录下载到原始包区后点击「扫描原始包区」。
+        </div>
+        <div
+          v-for="item in liveStagingItems"
+          :key="item.archivePath"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-bg/40 px-3 py-2 text-xs"
+          :data-test="`scan-staging-row-${item.stagingTaskId}`"
+        >
+          <div class="min-w-0 flex-1 space-y-0.5">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="rounded bg-surface-hover px-1.5 py-0.5 font-mono text-[0.68rem]">{{ item.source }}</span>
+              <span class="font-medium">{{ item.creatorName }}</span>
+              <span class="font-mono text-muted">{{ item.archiveName }} ({{ item.magicFormat }})</span>
+              <span class="text-muted">{{ formatArchiveBytes(item.size) }}</span>
+            </div>
+            <div class="truncate text-[0.72rem] text-muted">
+              批次 {{ item.batchId }} · {{ item.sourceOrder != null ? `NO.${String(item.sourceOrder).padStart(3, '0')} ` : '' }}{{ item.entryTitle }}
+            </div>
+            <div
+              v-if="item.lastErrorCode || item.lastErrorDetail"
+              class="break-words text-[0.72rem] text-red-600 dark:text-red-400"
+              :data-test="`scan-staging-error-${item.stagingTaskId}`"
+            >
+              上次失败：{{ formatJobFailureReason(item.lastErrorCode, item.lastErrorDetail) }}
+            </div>
+          </div>
+          <div class="flex items-center gap-2">
+            <span
+              v-if="item.isProcessed"
+              class="text-emerald-700 dark:text-emerald-300"
+              :data-test="`scan-staging-status-${item.stagingTaskId}`"
+            >
+              已处理 ({{ item.liveStatus || 'unpacked' }})
+            </span>
+            <button
+              v-else
+              type="button"
+              class="btn-primary px-2.5 py-1 text-xs"
+              :disabled="working || item.isUnpacking"
+              :data-test="`unpack-staging-btn-${item.stagingTaskId}`"
+              @click="$emit('unpack-single', item)"
+            >
+              {{ item.isUnpacking ? '解包中...' : '安全解包' }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Manual Drop Archives: Auto-expands ONLY when manual items are present -->
+      <div v-if="liveManualItems.length > 0" class="space-y-1.5" data-test="manual-archives-section">
+        <div class="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold">
+          <span>手工放入的压缩包（按需绑定博主与作品，{{ liveManualItems.length }}）</span>
+          <span v-if="loadingCreatorOptions" class="font-normal text-muted">加载博主列表中...</span>
+        </div>
+        <div
+          v-for="item in liveManualItems"
+          :key="item.archivePath"
+          class="space-y-2 rounded-lg border border-border bg-bg/40 p-3 text-xs"
+          data-test="scan-manual-row"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <span class="font-mono font-semibold">{{ item.relativePath }}</span>
+              <span class="ml-2 rounded bg-surface-hover px-1.5 py-0.5 text-[0.68rem]">{{ item.magicFormat }}</span>
+              <span class="ml-2 text-muted">{{ formatArchiveBytes(item.size) }}</span>
+            </div>
+            <span v-if="item.isProcessed" class="text-emerald-700 dark:text-emerald-300" data-test="scan-manual-status">
+              已处理 ({{ item.liveStatus || 'unpacked' }})
+            </span>
+            <span v-else-if="item.isUnpacking" class="text-amber-700 dark:text-amber-300" data-test="scan-manual-unpacking">
+              解包中...
+            </span>
+          </div>
+          <div
+            v-if="item.lastErrorCode || item.lastErrorDetail"
+            class="break-words text-[0.72rem] text-red-600 dark:text-red-400"
+            data-test="scan-manual-error"
+          >
+            上次失败：{{ formatJobFailureReason(item.lastErrorCode, item.lastErrorDetail) }}
+          </div>
+          <div v-if="!item.isProcessed" class="flex flex-wrap items-center gap-2">
+            <select
+              v-model="manualBinding(item).source"
+              class="rounded border border-border bg-bg px-2 py-1 text-xs"
+              aria-label="来源"
+              :disabled="working || item.isUnpacking"
+              data-test="manual-source-select"
+              @change="handleManualTargetChange(item)"
+            >
+              <option value="ecytt">ecytt</option>
+              <option value="costuan">costuan</option>
+              <option value="sndiary">sndiary</option>
+            </select>
+            <select
+              v-model.number="manualBinding(item).creatorId"
+              class="rounded border border-border bg-bg px-2 py-1 text-xs"
+              aria-label="规范博主"
+              :disabled="working || item.isUnpacking"
+              data-test="manual-creator-select"
+              @change="handleManualTargetChange(item)"
+            >
+              <option :value="0">选择规范博主...</option>
+              <option v-for="c in mergedCreatorOptions" :key="c.creatorId" :value="c.creatorId">
+                {{ c.creatorName }}
+              </option>
+            </select>
+            <select
+              v-model.number="manualBinding(item).entryId"
+              class="min-w-[14rem] max-w-md rounded border border-border bg-bg px-2 py-1 text-xs"
+              aria-label="关联雷达待补条目"
+              :disabled="working || item.isUnpacking || !manualBinding(item).creatorId || manualCandidateState(item).loading"
+              data-test="manual-entry-select"
+              @change="manualBinding(item).autoMatched = false"
+            >
+              <option :value="0">
+                {{ manualCandidateState(item).loading ? '加载待补条目中...' : '不绑定雷达条目（仅入库）' }}
+              </option>
+              <option
+                v-for="entry in manualCandidateState(item).entries"
+                :key="entry.entryId"
+                :value="entry.entryId"
+              >
+                {{ formatManualEntryOption(entry) }}
+              </option>
+            </select>
+            <button
+              type="button"
+              class="btn-primary px-2.5 py-1 text-xs"
+              :disabled="working || item.isUnpacking || !manualBinding(item).creatorId"
+              data-test="unpack-manual-btn"
+              @click="submitManualUnpack(item)"
+            >
+              {{ item.isUnpacking ? '解包中...' : '绑定并安全解包' }}
+            </button>
+            <span
+              v-if="manualBinding(item).autoMatched && manualBinding(item).entryId > 0"
+              class="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[0.7rem] text-emerald-700 dark:text-emerald-300"
+              data-test="manual-entry-auto-match-hint"
+            >
+              已按文件名编号自动匹配唯一待补条目
+            </span>
+            <span
+              v-else-if="manualBinding(item).creatorId > 0 && !manualCandidateState(item).loading && manualCandidateState(item).loaded && manualCandidateState(item).entries.length === 0"
+              class="text-[0.7rem] text-muted"
+              data-test="manual-entry-empty-hint"
+            >
+              {{ manualCandidateState(item).error || '该博主在此来源暂无待补新图，可直接仅入库' }}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="scanResult.ignoredItems.length > 0" class="text-[0.72rem] text-muted">
+        已自动忽略 {{ scanResult.ignoredItems.length }} 个临时下载/非归档文件（含 <code>*.baiduyun*</code> 下载中文件）。
+      </div>
+    </div>
+
+    <!-- Collapsible Unpack History & Independent Recycle Table -->
+    <details class="rounded-lg border border-border bg-bg/30 p-3 text-xs" data-test="unpack-history-details">
+      <summary class="cursor-pointer font-semibold text-muted">
+        解包历史与原包回收记录（共 {{ jobs.length }} 条执行记录）
+      </summary>
+      <div class="mt-2.5">
+        <div v-if="jobs.length === 0" class="rounded border border-border bg-bg/30 p-3 text-xs text-muted">
+          尚无解包记录。
+        </div>
+        <div v-else class="max-h-64 overflow-auto rounded-lg border border-border">
+          <table class="w-full border-collapse text-left text-xs">
+            <thead class="sticky top-0 bg-surface text-muted">
+              <tr class="border-b border-border">
+                <th class="px-2.5 py-1.5">ID / 来源</th>
+                <th class="px-2.5 py-1.5">博主 / 等待区目录</th>
+                <th class="px-2.5 py-1.5">解包状态</th>
+                <th class="px-2.5 py-1.5">原包回收</th>
+                <th class="px-2.5 py-1.5 text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="job in jobs" :key="job.id" class="border-b border-border/60 last:border-b-0" :data-test="`unpack-job-row-${job.id}`">
+                <td class="px-2.5 py-1.5 font-mono">
+                  #{{ job.id }} · {{ job.source }}
+                  <div class="text-[0.68rem] text-muted">{{ job.sourceArchiveName }}</div>
+                </td>
+                <td class="px-2.5 py-1.5">
+                  <div class="font-medium">{{ job.creatorName || `#${job.creatorId}` }}</div>
+                  <div v-if="job.waitingWorkDirName" class="max-w-xs truncate text-[0.7rem] text-muted">
+                    {{ job.waitingParentName }}/{{ job.waitingWorkDirName }}
+                  </div>
+                  <div v-if="job.errorDetail" class="text-[0.7rem] text-red-600 dark:text-red-400">
+                    {{ job.errorCode }}: {{ job.errorDetail }}
+                  </div>
+                </td>
+                <td class="px-2.5 py-1.5">{{ job.status }}</td>
+                <td class="px-2.5 py-1.5">
+                  <span :class="job.cleanupStatus === 'failed' ? 'font-semibold text-red-600 dark:text-red-400' : 'text-muted'">
+                    {{ job.cleanupStatus }}
+                  </span>
+                  <div v-if="job.cleanupError" class="text-[0.68rem] text-red-600 dark:text-red-400">{{ job.cleanupError }}</div>
+                </td>
+                <td class="px-2.5 py-1.5 text-right">
+                  <RouterLink
+                    v-if="job.status === 'unpacked'"
+                    :to="{ name: 'local-admission', params: { creatorId: job.creatorId } }"
+                    class="btn-ghost px-2 py-0.5 text-xs no-underline"
+                  >
+                    去入库 ↗
+                  </RouterLink>
+                  <button
+                    v-if="job.status === 'ingested' && (job.cleanupStatus === 'failed' || job.cleanupStatus === 'pending')"
+                    type="button"
+                    class="btn-ghost px-2 py-0.5 text-xs text-amber-700 dark:text-amber-300"
+                    :disabled="working"
+                    :data-test="`retry-cleanup-job-${job.id}`"
+                    @click="$emit('retry-cleanup', job.id)"
+                  >
+                    重试回收原包
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </details>
+  </section>
+</template>
+
+<script setup lang="ts">
+import { computed, reactive, watch } from 'vue';
+import { RouterLink } from 'vue-router';
+import {
+  fetchCreatorReconciliation,
+  type ReconciledUpstreamEntry,
+  type ScannedManualArchiveItem,
+  type UpstreamUnpackJobView,
+  type UpstreamUnpackScanResult,
+  type UpstreamUnpackSettingsView
+} from '../../api/upstream-radar';
+import {
+  extractArchiveOrderNumber,
+  formatArchiveBytes,
+  formatJobFailureReason,
+  formatManualEntryOption,
+  type LiveManualArchiveItem,
+  type LiveStagingArchiveItem
+} from '../../utils/upstream-radar-formatters';
+
+interface ManualReconciliationCacheEntry {
+  loading: boolean;
+  loaded: boolean;
+  error: string;
+  entries: ReconciledUpstreamEntry[];
+}
+
+const EMPTY_MANUAL_CANDIDATES: ManualReconciliationCacheEntry = {
+  loading: false,
+  loaded: false,
+  error: '',
+  entries: []
+};
+
+const props = defineProps<{
+  settings: UpstreamUnpackSettingsView | null;
+  scanResult: UpstreamUnpackScanResult | null;
+  liveStagingItems: LiveStagingArchiveItem[];
+  liveManualItems: LiveManualArchiveItem[];
+  unprocessedStagingItems: LiveStagingArchiveItem[];
+  pendingScanCount: number;
+  unpackedCount: number;
+  jobs: UpstreamUnpackJobView[];
+  creatorOptions: Array<{ creatorId: number; creatorName: string }>;
+  loadingCreatorOptions: boolean;
+  manualCacheResetToken: number;
+  working: boolean;
+  scanning: boolean;
+}>();
+
+const emit = defineEmits<{
+  (e: 'scan-inbox'): void;
+  (e: 'unpack-all'): void;
+  (e: 'unpack-single', item: LiveStagingArchiveItem): void;
+  (e: 'unpack-manual', payload: { item: LiveManualArchiveItem; source: string; creatorId: number; entryId?: number }): void;
+  (e: 'retry-cleanup', jobId: number): void;
+}>();
+
+const manualBindings = reactive<
+  Record<string, { source: string; creatorId: number; entryId: number; autoMatched: boolean }>
+>({});
+const manualReconciliations = reactive<Record<string, ManualReconciliationCacheEntry>>({});
+const inflightReconciliationRequests = new Map<string, Promise<void>>();
+
+const mergedCreatorOptions = computed(() => {
+  const map = new Map<number, string>();
+  for (const opt of props.creatorOptions) {
+    map.set(opt.creatorId, opt.creatorName);
+  }
+  for (const item of props.liveManualItems) {
+    if (item.inferredCreatorId && item.inferredCreatorName && !map.has(item.inferredCreatorId)) {
+      map.set(item.inferredCreatorId, item.inferredCreatorName);
+    }
+  }
+  return [...map.entries()].map(([creatorId, creatorName]) => ({ creatorId, creatorName }));
+});
+
+function manualBinding(item: ScannedManualArchiveItem) {
+  if (!manualBindings[item.archivePath]) {
+    manualBindings[item.archivePath] = {
+      source: item.inferredSource || 'ecytt',
+      creatorId: item.inferredCreatorId ?? 0,
+      entryId: 0,
+      autoMatched: false
+    };
+  }
+  return manualBindings[item.archivePath]!;
+}
+
+function reconciliationCacheKey(source: string, creatorId: number): string {
+  return `${source.trim().toLowerCase()}:${creatorId}`;
+}
+
+function manualCandidateState(item: ScannedManualArchiveItem): ManualReconciliationCacheEntry {
+  const binding = manualBinding(item);
+  if (!binding.creatorId || !binding.source) return EMPTY_MANUAL_CANDIDATES;
+  return manualReconciliations[reconciliationCacheKey(binding.source, binding.creatorId)] ?? EMPTY_MANUAL_CANDIDATES;
+}
+
+async function ensureManualCandidatesLoaded(source: string, creatorId: number): Promise<ReconciledUpstreamEntry[]> {
+  if (!creatorId || !source) return [];
+  const key = reconciliationCacheKey(source, creatorId);
+  const existing = manualReconciliations[key];
+  if (existing?.loaded && !existing.loading) {
+    return existing.entries;
+  }
+  const inflight = inflightReconciliationRequests.get(key);
+  if (inflight) {
+    await inflight;
+    return manualReconciliations[key]?.entries ?? [];
+  }
+  manualReconciliations[key] = {
+    loading: true,
+    loaded: false,
+    error: '',
+    entries: []
+  };
+  const promise = (async () => {
+    try {
+      const rec = await fetchCreatorReconciliation(creatorId, source);
+      manualReconciliations[key] = {
+        loading: false,
+        loaded: true,
+        error: '',
+        entries: rec.buckets?.netMissing ?? []
+      };
+    } catch {
+      manualReconciliations[key] = {
+        loading: false,
+        loaded: true,
+        error: '该博主在此来源暂无雷达订阅，可直接仅入库',
+        entries: []
+      };
+    } finally {
+      inflightReconciliationRequests.delete(key);
+    }
+  })();
+  inflightReconciliationRequests.set(key, promise);
+  await promise;
+  return manualReconciliations[key]?.entries ?? [];
+}
+
+async function loadManualCandidatesAndAutoSelect(item: ScannedManualArchiveItem): Promise<void> {
+  if (item.alreadyProcessed) return;
+  const binding = manualBinding(item);
+  const targetSource = binding.source;
+  const targetCreatorId = binding.creatorId;
+  if (!targetCreatorId || !targetSource) return;
+
+  const entries = await ensureManualCandidatesLoaded(targetSource, targetCreatorId);
+  if (binding.source !== targetSource || binding.creatorId !== targetCreatorId || binding.entryId > 0) {
+    return;
+  }
+  const orderNumber = extractArchiveOrderNumber(item.archiveName);
+  if (orderNumber === null) return;
+  const uniqueMatches = entries.filter((entry) => entry.sourceOrder === orderNumber && !entry.stagingStatus);
+  if (uniqueMatches.length === 1) {
+    binding.entryId = uniqueMatches[0]!.entryId;
+    binding.autoMatched = true;
+  }
+}
+
+function handleManualTargetChange(item: ScannedManualArchiveItem): void {
+  const binding = manualBinding(item);
+  binding.entryId = 0;
+  binding.autoMatched = false;
+  if (binding.creatorId > 0) {
+    void loadManualCandidatesAndAutoSelect(item);
+  }
+}
+
+function resetManualReconciliationCache(): void {
+  for (const key of Object.keys(manualReconciliations)) {
+    delete manualReconciliations[key];
+  }
+  inflightReconciliationRequests.clear();
+}
+
+function hydrateInferredManualCandidates(result: UpstreamUnpackScanResult | null): void {
+  if (!result) return;
+  for (const item of result.manualItems) {
+    if (item.alreadyProcessed) continue;
+    const binding = manualBinding(item);
+    if (binding.creatorId > 0) {
+      void loadManualCandidatesAndAutoSelect(item);
+    }
+  }
+}
+
+watch(
+  () => props.manualCacheResetToken,
+  () => {
+    resetManualReconciliationCache();
+    hydrateInferredManualCandidates(props.scanResult);
+  }
+);
+
+watch(
+  () => props.scanResult,
+  (next) => {
+    hydrateInferredManualCandidates(next);
+  },
+  { immediate: true }
+);
+
+function submitManualUnpack(item: LiveManualArchiveItem) {
+  const binding = manualBinding(item);
+  if (!binding.creatorId || props.working || item.isUnpacking || item.isProcessed) return;
+  emit('unpack-manual', {
+    item,
+    source: binding.source,
+    creatorId: binding.creatorId,
+    ...(binding.entryId && Number.isFinite(binding.entryId) && binding.entryId > 0 ? { entryId: binding.entryId } : {})
+  });
+}
+</script>

@@ -1,0 +1,262 @@
+<template>
+  <aside class="card flex flex-col p-3 sm:p-4">
+    <div class="mb-2.5 flex items-center justify-between gap-2">
+      <h3 class="m-0 text-sm font-semibold">追更博主（{{ filteredOverview.length }} / {{ overview.length }}）</h3>
+      <button type="button" class="btn-ghost px-2 py-1 text-xs" :disabled="loading" @click="$emit('refresh')">刷新</button>
+    </div>
+
+    <!-- Owned vs Roster-Only Segmented Switch -->
+    <div class="mb-2.5 grid grid-cols-3 gap-1 rounded-lg border border-border bg-bg/60 p-1 text-[0.72rem]">
+      <button
+        type="button"
+        class="rounded-md px-2 py-1 font-semibold transition-colors"
+        :class="activeCreatorGroup === 'owned' ? 'bg-accent text-white' : 'text-muted hover:bg-surface-hover'"
+        data-test="group-tab-owned"
+        @click="$emit('update:activeCreatorGroup', 'owned')"
+      >
+        已收追更 ({{ ownedCount }})
+      </button>
+      <button
+        type="button"
+        class="rounded-md px-2 py-1 font-semibold transition-colors"
+        :class="activeCreatorGroup === 'roster_only' ? 'bg-accent text-white' : 'text-muted hover:bg-surface-hover'"
+        data-test="group-tab-roster"
+        @click="$emit('update:activeCreatorGroup', 'roster_only')"
+      >
+        0套名单 ({{ rosterOnlyCount }})
+      </button>
+      <button
+        type="button"
+        class="rounded-md px-2 py-1 font-semibold transition-colors"
+        :class="activeCreatorGroup === 'all' ? 'bg-accent text-white' : 'text-muted hover:bg-surface-hover'"
+        data-test="group-tab-all"
+        @click="$emit('update:activeCreatorGroup', 'all')"
+      >
+        全部 ({{ overview.length }})
+      </button>
+    </div>
+
+    <!-- Batch Cleanup Banner inside Roster-Only Group -->
+    <div
+      v-if="activeCreatorGroup === 'roster_only' && rosterOnlyCount > 0"
+      class="mb-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-[0.72rem]"
+      data-test="roster-cleanup-banner"
+    >
+      <div class="text-amber-800 dark:text-amber-200">
+        这 {{ rosterOnlyCount }} 位博主本地为 0 套，仅作观察名单（不计入顶部追更红点）。
+      </div>
+      <div class="mt-2 flex flex-wrap items-center gap-2">
+        <template v-if="confirmingBatchRemoveRoster">
+          <button
+            type="button"
+            class="rounded bg-red-600 px-2 py-1 font-semibold text-white hover:bg-red-700"
+            :disabled="busy"
+            data-test="confirm-batch-remove-roster-btn"
+            @click="$emit('batch-remove-roster')"
+          >
+            确认移出全部 {{ rosterOnlyCount }} 个 0 套订阅
+          </button>
+          <button
+            type="button"
+            class="btn-ghost px-2 py-1 text-xs"
+            :disabled="busy"
+            @click="$emit('update:confirmingBatchRemoveRoster', false)"
+          >
+            取消
+          </button>
+        </template>
+        <button
+          v-else
+          type="button"
+          class="btn-ghost px-2 py-1 text-xs text-red-600 dark:text-red-400"
+          :disabled="busy"
+          data-test="batch-remove-roster-btn"
+          @click="$emit('update:confirmingBatchRemoveRoster', true)"
+        >
+          批量移出全部 0 套名单订阅
+        </button>
+      </div>
+    </div>
+
+    <!-- Search, Sort & Quick Filter Controls -->
+    <div class="mb-3 space-y-2">
+      <div class="flex gap-1.5">
+        <input
+          :value="creatorSearch"
+          type="search"
+          placeholder="搜博主名..."
+          class="min-w-0 flex-1 rounded-lg border border-border bg-bg px-2.5 py-1 text-xs"
+          data-test="creator-search-input"
+          @input="$emit('update:creatorSearch', ($event.target as HTMLInputElement).value)"
+        />
+        <select
+          :value="creatorSort"
+          class="rounded-lg border border-border bg-bg px-2 py-1 text-xs"
+          aria-label="博主排序方式"
+          data-test="creator-sort-select"
+          @change="$emit('update:creatorSort', ($event.target as HTMLSelectElement).value as CreatorSortMode)"
+        >
+          <option value="recent_modified">最近上游更新</option>
+          <option value="net_missing_desc">待补最多</option>
+          <option value="confirmable_desc">待核销最多</option>
+          <option value="liked_first">喜欢优先</option>
+          <option value="name_asc">名称排序</option>
+        </select>
+      </div>
+      <div class="flex flex-wrap gap-1.5 text-[0.7rem]">
+        <button
+          type="button"
+          class="rounded-full border px-2 py-0.5"
+          :class="creatorOnlyWithMissing ? 'border-red-500/50 bg-red-500/10 font-semibold text-red-700 dark:text-red-300' : 'border-border text-muted'"
+          data-test="creator-filter-missing"
+          @click="$emit('update:creatorOnlyWithMissing', !creatorOnlyWithMissing)"
+        >
+          有待补新图
+        </button>
+        <button
+          type="button"
+          class="rounded-full border px-2 py-0.5"
+          :class="creatorOnlyRecent7d ? 'border-accent bg-accent/10 font-semibold text-accent' : 'border-border text-muted'"
+          data-test="creator-filter-7d"
+          @click="$emit('update:creatorOnlyRecent7d', !creatorOnlyRecent7d)"
+        >
+          近7天更新
+        </button>
+        <button
+          type="button"
+          class="rounded-full border px-2 py-0.5"
+          :class="creatorOnlyLiked ? 'border-accent bg-accent/10 font-semibold text-accent' : 'border-border text-muted'"
+          data-test="creator-filter-liked"
+          @click="$emit('update:creatorOnlyLiked', !creatorOnlyLiked)"
+        >
+          喜欢
+        </button>
+        <button
+          type="button"
+          class="rounded-full border px-2 py-0.5"
+          :class="creatorOnlyConfirmable ? 'border-amber-500/50 bg-amber-500/10 font-semibold text-amber-700 dark:text-amber-300' : 'border-border text-muted'"
+          data-test="creator-filter-confirmable"
+          @click="$emit('update:creatorOnlyConfirmable', !creatorOnlyConfirmable)"
+        >
+          有待核销
+        </button>
+      </div>
+    </div>
+
+    <div
+      v-if="!hasConfiguredDomain"
+      class="space-y-2 rounded-lg border border-dashed border-border p-4 text-center text-xs text-muted"
+      data-test="empty-no-domain-card"
+    >
+      <p class="m-0">尚未配置上游网站域名。</p>
+      <button type="button" class="btn-primary text-xs" :disabled="busy" @click="$emit('open-config')">
+        配置上游网站
+      </button>
+    </div>
+    <div
+      v-else-if="overview.length === 0"
+      class="space-y-2 rounded-lg border border-dashed border-border p-4 text-center text-xs text-muted"
+      data-test="empty-no-subscriptions-card"
+    >
+      <p class="m-0">尚未绑定任何追更博主。</p>
+      <button type="button" class="btn-primary text-xs" :disabled="busy" @click="$emit('open-cold-start')">
+        扫描并绑定追更博主
+      </button>
+    </div>
+    <div v-else-if="filteredOverview.length === 0" class="rounded-lg border border-dashed border-border p-4 text-center text-xs text-muted">
+      当前分组或筛选条件下暂无匹配博主。
+    </div>
+
+    <ul
+      v-else
+      class="m-0 max-h-[68vh] list-none space-y-2 overflow-y-auto p-0 pr-1"
+      data-test="subscribed-creator-list"
+    >
+      <li v-for="item in filteredOverview" :key="item.subscriptionId">
+        <button
+          type="button"
+          class="w-full rounded-lg border px-3 py-2.5 text-left transition-colors"
+          :class="selectedCreatorId === item.creatorId ? 'border-accent bg-accent/10' : 'border-border bg-bg/40 hover:bg-surface-hover'"
+          :data-test="`creator-row-${item.creatorId}`"
+          @click="$emit('select-creator', item.creatorId)"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span class="truncate text-sm font-medium">{{ item.creatorName }}</span>
+            <span
+              v-if="item.counts.netMissing > 0"
+              class="shrink-0 rounded-full px-2 py-0.5 text-[0.7rem] font-semibold"
+              :class="isOwnedItem(item) ? 'bg-red-500 text-white' : 'bg-surface-hover text-muted'"
+            >
+              缺 {{ item.counts.netMissing }}
+            </span>
+            <span v-else class="shrink-0 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[0.7rem] text-emerald-700 dark:text-emerald-300">
+              已齐
+            </span>
+          </div>
+          <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[0.7rem] text-muted">
+            <span>{{ isOwnedItem(item) ? `本地 ${item.localWorkCount ?? '?'} 套` : '0套名单' }}</span>
+            <span>· 清单 {{ item.counts.totalActiveEntries }}</span>
+            <span v-if="item.counts.likelyOwnedConfirmable > 0" class="text-amber-600 dark:text-amber-400">
+              待核销 {{ item.counts.likelyOwnedConfirmable }}
+            </span>
+            <span v-if="item.counts.likelyOwnedAmbiguous > 0" class="text-amber-600/80 dark:text-amber-300/80">
+              待核对 {{ item.counts.likelyOwnedAmbiguous }}
+            </span>
+            <span v-if="(item.counts.ignored ?? 0) > 0">
+              忽略 {{ item.counts.ignored }}
+            </span>
+            <span v-if="item.circuitBreakerTripped" class="font-semibold text-amber-700 dark:text-amber-300">
+              熔断保护
+            </span>
+          </div>
+          <div v-if="item.lastUpdateNote || item.lastModifiedGmt" class="mt-1 truncate text-[0.68rem] text-muted">
+            {{ item.lastUpdateNote || `上游更新：${formatDateShort(item.lastModifiedGmt)}` }}
+          </div>
+        </button>
+      </li>
+    </ul>
+  </aside>
+</template>
+
+<script setup lang="ts">
+import type { UpstreamRadarOverviewItem } from '../../api/upstream-radar';
+import { formatDateShort, isOwnedItem } from '../../utils/upstream-radar-formatters';
+
+export type CreatorGroupMode = 'owned' | 'roster_only' | 'all';
+export type CreatorSortMode = 'recent_modified' | 'net_missing_desc' | 'confirmable_desc' | 'liked_first' | 'name_asc';
+
+defineProps<{
+  overview: UpstreamRadarOverviewItem[];
+  filteredOverview: UpstreamRadarOverviewItem[];
+  ownedCount: number;
+  rosterOnlyCount: number;
+  selectedCreatorId: number | null;
+  hasConfiguredDomain: boolean;
+  loading: boolean;
+  busy: boolean;
+  activeCreatorGroup: CreatorGroupMode;
+  creatorSearch: string;
+  creatorSort: CreatorSortMode;
+  creatorOnlyWithMissing: boolean;
+  creatorOnlyRecent7d: boolean;
+  creatorOnlyLiked: boolean;
+  creatorOnlyConfirmable: boolean;
+  confirmingBatchRemoveRoster: boolean;
+}>();
+
+defineEmits<{
+  (e: 'refresh'): void;
+  (e: 'select-creator', creatorId: number): void;
+  (e: 'batch-remove-roster'): void;
+  (e: 'open-config'): void;
+  (e: 'open-cold-start'): void;
+  (e: 'update:activeCreatorGroup', value: CreatorGroupMode): void;
+  (e: 'update:creatorSearch', value: string): void;
+  (e: 'update:creatorSort', value: CreatorSortMode): void;
+  (e: 'update:creatorOnlyWithMissing', value: boolean): void;
+  (e: 'update:creatorOnlyRecent7d', value: boolean): void;
+  (e: 'update:creatorOnlyLiked', value: boolean): void;
+  (e: 'update:creatorOnlyConfirmable', value: boolean): void;
+  (e: 'update:confirmingBatchRemoveRoster', value: boolean): void;
+}>();
+</script>

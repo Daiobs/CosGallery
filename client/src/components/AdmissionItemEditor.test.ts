@@ -243,11 +243,17 @@ describe('admission candidate review evidence',()=>{
     wrapper.unmount();
   });
 
-  it('PR-C C3: shows waiting preview loading placeholder until load, separates comparison header text, uses w=480 ad preview, and opens click-to-zoom lightbox', async () => {
+  it('PR-C C3: shows sticky waiting comparison strip for >=3 candidates, separates comparison header text, uses w=480 ad preview, and opens click-to-zoom lightbox', async () => {
+    const baseCandidate = item.candidates[0]!;
     const previewItem: AdmissionItem = {
       ...item,
       key: 'pr-c-preview',
       sourceRelativePath: 'NO.088 样本目录',
+      candidates: [
+        baseCandidate,
+        { ...baseCandidate, workId: 11, title: '候选二', catalogNo: '002' },
+        { ...baseCandidate, workId: 12, title: '候选三', catalogNo: '003' }
+      ],
       ads: [{ relativePath: 'promo_banner.jpg', size: 18432, automatic: true }],
       previewSamples: {
         cover: {
@@ -285,5 +291,67 @@ describe('admission candidate review evidence',()=>{
     await wrapper.get('[data-test=close-item-preview-lightbox]').trigger('click');
     expect(wrapper.find('[data-test=item-preview-lightbox]').exists()).toBe(false);
     wrapper.unmount();
+  });
+
+  it('Phase 1 E1-Plus: omits redundant waiting-vs-candidate strip for single-candidate flat and root_images_single_video_dir items until samples expand', async () => {
+    const coverSample = {
+      relativePath: '001.jpg',
+      branch: null,
+      size: 2048,
+      url: '/api/admin/local-admission/batches/b1/items/e1-plus/preview-image?path=001.jpg&w=320'
+    };
+
+    // Case 1: Single candidate + flat layout -> redundant strip hidden
+    const flatSingleItem: AdmissionItem = {
+      ...item,
+      key: 'e1-flat',
+      structureSummary: {
+        layout: 'flat',
+        root: { images: 10, adImages: 0, videos: 0, other: 0, archives: 0, bytes: 2048 },
+        branches: [],
+        totalBranches: 0,
+        maxDepth: 0,
+        nestedArchiveCount: 0
+      },
+      previewSamples: {
+        cover: coverSample,
+        rootSamples: [coverSample],
+        branchSamples: {},
+        totalSampled: 1
+      }
+    };
+    const flatWrapper = mount(AdmissionItemEditor, {
+      props: { item: flatSingleItem, creatorId: 1, batchId: 'b1', peers: [], locked: false, acceptExistingVersion: true, modelValue: admissionAction(flatSingleItem, 'defer') }
+    });
+    expect(flatWrapper.find('[data-test=waiting-vs-candidate-strip]').exists()).toBe(false);
+    // Expanding waiting samples reveals sticky comparison strip dynamically
+    await flatWrapper.get('[data-test=waiting-samples-toggle]').trigger('click');
+    expect(flatWrapper.find('[data-test=waiting-vs-candidate-strip]').exists()).toBe(true);
+    flatWrapper.unmount();
+
+    // Case 2: Single candidate + common root_images_single_video_dir layout -> redundant strip still hidden
+    const singleVideoDirItem: AdmissionItem = {
+      ...item,
+      key: 'e1-video-dir',
+      structureSummary: {
+        layout: 'root_images_single_video_dir',
+        root: { images: 94, adImages: 1, videos: 0, other: 0, archives: 0, bytes: 500_000_000 },
+        branches: [{ name: '自拍 [24P]', images: 24, adImages: 0, videos: 2, other: 0, archives: 0, bytes: 100_000_000, maxDepth: 1, nestedSubdirs: 0 }],
+        totalBranches: 1,
+        maxDepth: 1,
+        nestedArchiveCount: 0
+      },
+      previewSamples: {
+        cover: coverSample,
+        rootSamples: [coverSample],
+        branchSamples: {},
+        totalSampled: 1
+      }
+    };
+    const videoWrapper = mount(AdmissionItemEditor, {
+      props: { item: singleVideoDirItem, creatorId: 1, batchId: 'b1', peers: [], locked: false, acceptExistingVersion: true, modelValue: admissionAction(singleVideoDirItem, 'defer') }
+    });
+    expect(videoWrapper.find('[data-test=waiting-vs-candidate-strip]').exists()).toBe(false);
+    videoWrapper.unmount();
   });
 });
