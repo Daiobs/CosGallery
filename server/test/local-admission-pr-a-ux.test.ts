@@ -827,8 +827,10 @@ describe.sequential('PR-A local admission efficiency & review experience (A1-A4)
       `INSERT INTO upstream_unpack_jobs(staging_task_id, subscription_id, entry_id, creator_id, source, source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256, waiting_parent_name, waiting_work_dir_name, status, cleanup_status, created_at, updated_at)
        VALUES(NULL, NULL, NULL, ?, ?, ?, ?, 2048, 1700000000000, 'sha-p2', ?, ?, ?, 'not_ready', ?, ?)`
     );
-    // 1) Duplicate normalized dir rows (different casing) -> must dedupe to single actual disk name 'NO.101 AlphaSet'
-    insertJob.run(pCreatorId, 'ecytt', 'R:/inbox/101-a.7z', '101-a.7z', pCreatorName, 'no.101 alphaset', 'unpacked', now, now);
+    // 1) Duplicate normalized dir rows -> must dedupe to single actual disk name 'NO.101 AlphaSet'
+    //    (case-insensitive on win32, trimmed exact on case-sensitive POSIX filesystems)
+    const duplicateDirVariant = process.platform === 'win32' ? 'no.101 alphaset' : ' NO.101 AlphaSet ';
+    insertJob.run(pCreatorId, 'ecytt', 'R:/inbox/101-a.7z', '101-a.7z', pCreatorName, duplicateDirVariant, 'unpacked', now, now);
     insertJob.run(pCreatorId, 'ecytt', 'R:/inbox/101-b.7z', '101-b.7z', pCreatorName, 'NO.101 AlphaSet', 'unpacked', now, now);
     // 2) Second distinct dir for same creator
     insertJob.run(pCreatorId, 'ecytt', 'R:/inbox/102.7z', '102.7z', pCreatorName, 'NO.102 BetaSet', 'unpacked', now, now);
