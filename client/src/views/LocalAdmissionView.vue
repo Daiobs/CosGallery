@@ -113,6 +113,7 @@ import { admissionExecutionSummary, admissionItemPhase, admissionQueueNotice } f
 
 import { admissionAction, admissionPayload, isAdmissionCompletedLater, isAdmissionSafeCandidate, validateAdmissionSelection } from '../utils/admission-ui';
 import { carryRefreshedChoices, type DraftEntry } from '../utils/admission-navigation';
+import { notifyAdmissionPipelineUpdated } from '../utils/admission-pipeline-events';
 import { getAdvertisementRulesMutationStamp, subscribeAdvertisementRulesMutation } from '../utils/advertisement-rules-sync';
 import {
   admissionDirectoryStatusLabels,
@@ -452,7 +453,16 @@ async function saveRoot() {
 }
 async function loadSources(next=1) { const current=generation,id=creatorId.value;try { const result=await fetchSourceEvidence(id,next);if(current!==generation||disposed)return; const confirmed=result.items.filter(source=>source.identityState==='confirmed'&&source.creatorId===creatorId.value); sources.value=next===1?confirmed:[...sources.value,...confirmed]; sourcePage.value=next; sourceHasMore.value=next*result.limit<result.total; } catch(cause) { if(current!==generation||disposed)return;notice.value=`可选来源资料暂时无法读取，可先本地接纳：${cause instanceof Error?cause.message:'网络错误'}`; } }
 async function openBatch(id: string) { showCompletedResults.value=false;showDuplicateBatchConfirm.value=false;previewing.value=false;error.value=''; stopPoll(); const current=++generation;batch.value=null;items.value=[];directories.value=null;pending.value=null;undoStack.value=[];focusedItemKey.value='';page.value=1;group.value='all';issueFilter.value='all';sortMode.value='triage';confirmChecked.value=false;adsChecked.value=false; try { const result=await api.fetchAdmissionBatch(id); if(current!==generation||disposed)return; if(result.creatorId!==creatorId.value)throw new Error('批次不属于当前博主'); if(result.collectionId){await router.replace({name:'local-admission-workspace',query:admissionScopeQuery(route.query,{collection:result.collectionId}),hash:route.hash});return;}batch.value=result;repreviewKeys.value=[]; creatorName.value=result.creatorName; for(const key of Object.keys(actions))delete actions[key]; for(const key of Object.keys(selectedWorks))delete selectedWorks[key]; await loadItems(id,current); if(current!==generation||disposed)return;restorePending(); if(result.state!=='draft')rememberPending(null); await router.replace({query:admissionScopeQuery(route.query,{batch:id}),hash:typeof route.query.batch==='string'&&route.query.batch!==id?'':route.hash}); pollFailures.value=0;schedulePoll(); } catch(cause) { if(current===generation)error.value=cause instanceof Error?cause.message:'批次读取失败'; } }
-async function refreshBatch(poll=false) { if(!batch.value)return; const id=batch.value.id,current=generation; try { const result=await api.fetchAdmissionBatch(id); if(current!==generation||disposed)return; const changed=batch.value.updatedAt!==result.updatedAt||batch.value.state!==result.state||JSON.stringify(batch.value.totals)!==JSON.stringify(result.totals)||JSON.stringify(batch.value.currentTotals)!==JSON.stringify(result.currentTotals);batch.value=result; pollFailures.value=0; if(result.state!=='draft')rememberPending(null); if(!poll||changed)await loadItems(id,current); schedulePoll(); } catch(cause) { if(current!==generation)return; pollFailures.value++; if(!poll||pollFailures.value>=3)error.value=cause instanceof Error?cause.message:'状态读取失败'; schedulePoll(); } }
+function notifyIfBatchCompleted(prevState: AdmissionState, prevCompleted: number, result: AdmissionBatch) {
+  const newlyCompleted =
+    result.totals.completed > prevCompleted
+    || (prevState !== 'completed' && result.state === 'completed')
+    || (prevState !== result.state && ['needs_review', 'interrupted', 'failed'].includes(result.state) && result.totals.completed > 0);
+  if (newlyCompleted) {
+    notifyAdmissionPipelineUpdated({ sourceTab: 'local', reason: 'local_batch_completed' });
+  }
+}
+async function refreshBatch(poll=false) { if(!batch.value)return; const id=batch.value.id,current=generation,prevState=batch.value.state,prevCompleted=batch.value.totals.completed; try { const result=await api.fetchAdmissionBatch(id); if(current!==generation||disposed)return; const changed=batch.value.updatedAt!==result.updatedAt||batch.value.state!==result.state||JSON.stringify(batch.value.totals)!==JSON.stringify(result.totals)||JSON.stringify(batch.value.currentTotals)!==JSON.stringify(result.currentTotals);batch.value=result; pollFailures.value=0; if(result.state!=='draft')rememberPending(null); notifyIfBatchCompleted(prevState,prevCompleted,result); if(!poll||changed)await loadItems(id,current); schedulePoll(); } catch(cause) { if(current!==generation)return; pollFailures.value++; if(!poll||pollFailures.value>=3)error.value=cause instanceof Error?cause.message:'状态读取失败'; schedulePoll(); } }
 async function handleAdRulesChanged(msg:string) { showDuplicateBatchConfirm.value=false; undoStack.value=[]; adsChecked.value=false; confirmChecked.value=false; await refreshBatch(false); notice.value=msg; }
 async function preview() {
   if(busy.value||tooManyDirectoriesReason.value)return; const token=++mutationToken; busy.value=true;previewing.value=true;error.value='';
@@ -465,12 +475,12 @@ async function preview() {
   finally{if(!disposed&&token===mutationToken){busy.value=false;previewing.value=false;}}
 }
 async function execute() {
-  if(!batch.value||busy.value||hasLaterCompletion.value)return; const token=++mutationToken,id=batch.value.id;busy.value=true;error.value='';
+  if(!batch.value||busy.value||hasLaterCompletion.value)return; const token=++mutationToken,id=batch.value.id,prevState=batch.value.state,prevCompleted=batch.value.totals.completed;busy.value=true;error.value='';
   try {
     const input=pending.value??{requestKey:crypto.randomUUID(),confirmed:true as const,advertisementDisposition:'recycle_bin' as const,acceptExistingVersion:acceptExistingVersion.value,actions:admissionPayload(items.value.map(item=>({item,action:actionFor(item)})),acceptExistingVersion.value),...(adsCount.value?{adsConfirmed:true as const}:{})};
     rememberPending(input);const result=await api.executeAdmission(id,input);
     if(disposed||token!==mutationToken)return;
-    batch.value=result;rememberPending(null);showConfirmation.value=false;await loadItems(id);schedulePoll();await loadRecent();
+    batch.value=result;rememberPending(null);showConfirmation.value=false;notifyIfBatchCompleted(prevState,prevCompleted,result);await loadItems(id);schedulePoll();await loadRecent();
   }catch(cause){
     if(disposed||token!==mutationToken)return;
     error.value=cause instanceof RequestError&&cause.status===413?'本批确认内容超过上限，请分小批；服务端未接受本次执行。':cause instanceof Error?cause.message:'执行回执未确认';
@@ -478,14 +488,14 @@ async function execute() {
   }finally{if(!disposed&&token===mutationToken)busy.value=false;}
 }
 async function resume() {
-  if(!batch.value||busy.value||hasLaterCompletion.value)return;const token=++mutationToken,id=batch.value.id,key=`${storageKey(id)}:resume`;busy.value=true;error.value='';
+  if(!batch.value||busy.value||hasLaterCompletion.value)return;const token=++mutationToken,id=batch.value.id,prevState=batch.value.state,prevCompleted=batch.value.totals.completed,key=`${storageKey(id)}:resume`;busy.value=true;error.value='';
   let requestKey:string;
   try {requestKey=localStorage.getItem(key)||crypto.randomUUID();localStorage.setItem(key,requestKey);}catch{requestKey=crypto.randomUUID();}
   try {
     const result=await api.resumeAdmission(id,{requestKey,confirmed:true});
     try{localStorage.removeItem(key);}catch{/* The acknowledged receipt is also persisted server-side. */}
     if(disposed||token!==mutationToken)return;
-    batch.value=result;showResume.value=false;pollFailures.value=0;schedulePoll();
+    batch.value=result;showResume.value=false;notifyIfBatchCompleted(prevState,prevCompleted,result);pollFailures.value=0;schedulePoll();
   }catch(cause){
     if(cause instanceof RequestError&&[400,403,404,409,413,422].includes(cause.status)){try{localStorage.removeItem(key);}catch{/* No business write was accepted. */}}
     if(!disposed&&token===mutationToken)error.value=cause instanceof Error?cause.message:'继续失败';

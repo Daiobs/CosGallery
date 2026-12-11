@@ -7,6 +7,7 @@ import * as storageVolumesApi from '../api/storage-volumes';
 import { RequestError } from '../api/http';
 import * as evidence from '../api/source-evidence';
 import { notifyAdvertisementRulesMutated } from '../utils/advertisement-rules-sync';
+import { ADMISSION_PIPELINE_UPDATED_EVENT, UPSTREAM_RADAR_UPDATED_EVENT } from '../utils/admission-pipeline-events';
 import type { AdmissionBatch, AdmissionCurrentDisposition, AdmissionDirectories, AdmissionItem, AdmissionVolumeOption, AdmissionWork } from '../types/local-admission';
 vi.mock('../api/local-admission');
 vi.mock('../api/storage-volumes',()=>({updateStorageVolume:vi.fn()}));
@@ -917,5 +918,31 @@ describe('web local admission without CLI or raw identity inputs',()=>{
     expect(wrapper.get('[data-test=admission-item-dup-a] select').element.value).toBe('new');
     expect(wrapper.text()).toContain('promo_new.jpg');
     expect(api.executeAdmission).not.toHaveBeenCalled();
+  });
+
+  it('Phase 2: broadcasts admission pipeline and legacy radar events when single-creator batch finishes', async () => {
+    vi.useFakeTimers();
+    const pipelineSpy = vi.fn();
+    const legacyRadarSpy = vi.fn();
+    window.addEventListener(ADMISSION_PIPELINE_UPDATED_EVENT, pipelineSpy);
+    window.addEventListener(UPSTREAM_RADAR_UPDATED_EVENT, legacyRadarSpy);
+    try {
+      vi.mocked(api.fetchAdmissionBatch)
+        .mockResolvedValueOnce({ ...batch('running'), totals: { total: 1, selected: 1, completed: 0, skipped: 0, deferred: 0 } })
+        .mockResolvedValueOnce({ ...batch('completed'), totals: { total: 1, selected: 1, completed: 1, skipped: 0, deferred: 0 } });
+      vi.mocked(api.fetchAdmissionItems).mockResolvedValue({ items: [{ ...item('one'), state: 'completed' }], total: 1, page: 1, pageSize: 100 });
+
+      const { wrapper } = await render('?batch=batch-synthetic');
+      await vi.advanceTimersByTimeAsync(2500);
+      await flushPromises();
+
+      expect(pipelineSpy).toHaveBeenCalledTimes(1);
+      expect(legacyRadarSpy).toHaveBeenCalledTimes(1);
+      wrapper.unmount();
+    } finally {
+      window.removeEventListener(ADMISSION_PIPELINE_UPDATED_EVENT, pipelineSpy);
+      window.removeEventListener(UPSTREAM_RADAR_UPDATED_EVENT, legacyRadarSpy);
+      vi.useRealTimers();
+    }
   });
 });

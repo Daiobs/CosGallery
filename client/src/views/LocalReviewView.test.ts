@@ -4,6 +4,7 @@ import { createMemoryHistory, createRouter, RouterView } from 'vue-router';
 import LocalReviewView from './LocalReviewView.vue';
 import * as api from '../api/local-review';
 import { RequestError } from '../api/http';
+import { ADMISSION_PIPELINE_UPDATED_EVENT, UPSTREAM_RADAR_UPDATED_EVENT } from '../utils/admission-pipeline-events';
 import type { LocalReviewFile, LocalReviewSession } from '../api/local-review';
 vi.mock('../api/local-review');
 const files:LocalReviewFile[]=[
@@ -212,5 +213,25 @@ describe('scoped review UI invokes original task instead of asking for JSON',()=
     await wrapper.get('[data-test=review-confirm]').trigger('click');const dialog=wrapper.get('[role=dialog]');
     expect(dialog.text()).toContain('文件处置只针对本项所选文件');expect(dialog.text()).toContain('继续整个原计划的待完成项');
     expect(dialog.text()).toContain('已完成 7 项，待继续 12 项（包含当前项）');expect(api.executeLocalReview).not.toHaveBeenCalled();
+  });
+
+  it('Phase 2: broadcasts admission pipeline and legacy radar events when review session transitions to completed', async () => {
+    const pipelineSpy = vi.fn();
+    const legacyRadarSpy = vi.fn();
+    window.addEventListener(ADMISSION_PIPELINE_UPDATED_EVENT, pipelineSpy);
+    window.addEventListener(UPSTREAM_RADAR_UPDATED_EVENT, legacyRadarSpy);
+    try {
+      vi.mocked(api.fetchLocalReviewSession)
+        .mockResolvedValueOnce(session('running'))
+        .mockResolvedValueOnce(session('completed'));
+      const { wrapper } = await render();
+      await button(wrapper, '读取最新状态').trigger('click');
+      await flushPromises();
+      expect(pipelineSpy).toHaveBeenCalledTimes(1);
+      expect(legacyRadarSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener(ADMISSION_PIPELINE_UPDATED_EVENT, pipelineSpy);
+      window.removeEventListener(UPSTREAM_RADAR_UPDATED_EVENT, legacyRadarSpy);
+    }
   });
 });

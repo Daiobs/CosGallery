@@ -4,7 +4,7 @@ import { useRoute, useRouter, type LocationQuery, type LocationQueryRaw, type Ro
 /** Choose one local scope, without carrying a previous plan/review/job identity. */
 export function admissionScopeQuery(query: LocationQuery, scope: { batch?: string; collection?: string } = {}): LocationQueryRaw {
   const next: LocationQueryRaw = { ...query };
-  for (const key of ['batch', 'collection', 'session', 'planId', 'itemKey', 'jobId', 'kind', 'creatorId']) delete next[key];
+  for (const key of ['batch', 'collection', 'session', 'planId', 'itemKey', 'jobId', 'kind', 'creatorId', 'from']) delete next[key];
   return { ...next, ...scope };
 }
 

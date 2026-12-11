@@ -643,7 +643,7 @@ describe.sequential('PR-A local admission efficiency & review experience (A1-A4)
       db
         .prepare(
           `INSERT INTO posts(folder_id, source_path, post_type, sort_timestamp, is_deleted, is_trashed)
-           VALUES(?, ?, 'carousel', 1700000100, 0, 0)`
+           VALUES(?, ?, 'single', 1700000100, 0, 0)`
         )
         .run(gFolderId, `${legacyCreatorName}/${workFolderName}`).lastInsertRowid
     );
@@ -678,7 +678,7 @@ describe.sequential('PR-A local admission efficiency & review experience (A1-A4)
       db
         .prepare(
           `INSERT INTO posts(folder_id, source_path, post_type, sort_timestamp, is_deleted, is_trashed)
-           VALUES(?, ?, 'carousel', 1700000200, 1, 0)`
+           VALUES(?, ?, 'single', 1700000200, 1, 0)`
         )
         .run(gFolderId, `${legacyCreatorName}/${deletedWorkFolderName}`).lastInsertRowid
     );
@@ -713,7 +713,7 @@ describe.sequential('PR-A local admission efficiency & review experience (A1-A4)
       db
         .prepare(
           `INSERT INTO posts(folder_id, source_path, post_type, sort_timestamp, is_deleted, is_trashed)
-           VALUES(?, ?, 'carousel', 1700000300, 0, 0)`
+           VALUES(?, ?, 'single', 1700000300, 0, 0)`
         )
         .run(otherGFolderId, `${otherLegacyCreatorName}/${otherWorkFolderName}`).lastInsertRowid
     );
@@ -779,5 +779,136 @@ describe.sequential('PR-A local admission efficiency & review experience (A1-A4)
     expect(matchedCandidate).toBeDefined();
     expect(matchedCandidate?.thumbnailUrl).toBe(expectedThumbUrl);
     expect(matchedCandidate?.localState).toBe('indexed');
+  });
+
+  it('Phase 2: workspace().unpackedReadySummary intersects primary disk with 0 extra readdir, dedupes/blocks cross-volume, handles secondary onOtherVolume, and tolerates missing table', async () => {
+    const db = manager.connection;
+    const { ManagedCreatorService } = await import('../src/services/managed-creator-service.js');
+    const managed = new ManagedCreatorService(db, gallery);
+    const now = '2026-12-11T00:00:00.000Z';
+
+    const pCreatorName = '合成主卷解包博主P1';
+    const v2CreatorName = '合成副卷跨卷博主P2';
+    const pCreatorId = managed.create({ name: pCreatorName, rating: 'R15', preference: 'liked' }).id;
+    const v2CreatorId = managed.create({ name: v2CreatorName, rating: 'R15', preference: 'liked' }).id;
+
+    // Create secondary volume Vol 2 and bind v2CreatorId to Vol 2
+    const vol2Root = path.join(root, 'gallery-p2-vol2');
+    const vol2Waiting = path.join(root, 'waiting-p2-vol2');
+    await fs.mkdir(vol2Root, { recursive: true });
+    await fs.mkdir(vol2Waiting, { recursive: true });
+    const { volumeManagementService } = await import('../src/services/volume-management-service.js');
+    const { volumeRegistryService } = await import('../src/services/volume-registry-service.js');
+    const createdVol = await volumeManagementService.createVolume(
+      { displayName: '副卷P2盘', rootPath: vol2Root, accessMode: 'read_write', waitingRootPath: vol2Waiting },
+      db
+    );
+    const vol2Id = createdVol.volume.id;
+    volumeRegistryService.invalidateCache(db);
+
+    const v2FolderId = Number(
+      db
+        .prepare(`INSERT INTO folders(folder_path, name, slug, role, volume_id) VALUES(?, ?, 'synth-p2-v2', 'normal', ?)`)
+        .run(v2CreatorName, v2CreatorName, vol2Id).lastInsertRowid
+    );
+    db.prepare(
+      `INSERT INTO archive_catalog_local_creator_folders(creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, volume_id, is_active, scanned_at)
+       VALUES(?, ?, ?, ?, ?, ?, 'matched', ?, 1, ?)`
+    ).run(v2CreatorId, v2FolderId, vol2Root, v2CreatorName, path.join(vol2Root, v2CreatorName), v2CreatorName, vol2Id, now);
+
+    // Prepare real unpacked directories on Primary waiting root (including mixed-case actual dir name)
+    await makeJpeg(path.join(waiting, pCreatorName, 'NO.101 AlphaSet', '001.jpg'));
+    await makeJpeg(path.join(waiting, pCreatorName, 'NO.102 BetaSet', '001.jpg'));
+    await makeJpeg(path.join(waiting, v2CreatorName, 'NO.201 CrossVolSet', '001.jpg'));
+    // Also place a same-named directory on Vol 2 waiting root (secondary workspace MUST NOT intersect against it!)
+    await makeJpeg(path.join(vol2Waiting, v2CreatorName, 'NO.201 CrossVolSet', '001.jpg'));
+
+    const insertJob = db.prepare(
+      `INSERT INTO upstream_unpack_jobs(staging_task_id, subscription_id, entry_id, creator_id, source, source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256, waiting_parent_name, waiting_work_dir_name, status, cleanup_status, created_at, updated_at)
+       VALUES(NULL, NULL, NULL, ?, ?, ?, ?, 2048, 1700000000000, 'sha-p2', ?, ?, ?, 'not_ready', ?, ?)`
+    );
+    // 1) Duplicate normalized dir rows -> must dedupe to single actual disk name 'NO.101 AlphaSet'
+    //    (case-insensitive on win32, trimmed exact on case-sensitive POSIX filesystems)
+    const duplicateDirVariant = process.platform === 'win32' ? 'no.101 alphaset' : ' NO.101 AlphaSet ';
+    insertJob.run(pCreatorId, 'ecytt', 'R:/inbox/101-a.7z', '101-a.7z', pCreatorName, duplicateDirVariant, 'unpacked', now, now);
+    insertJob.run(pCreatorId, 'ecytt', 'R:/inbox/101-b.7z', '101-b.7z', pCreatorName, 'NO.101 AlphaSet', 'unpacked', now, now);
+    // 2) Second distinct dir for same creator
+    insertJob.run(pCreatorId, 'ecytt', 'R:/inbox/102.7z', '102.7z', pCreatorName, 'NO.102 BetaSet', 'unpacked', now, now);
+    // 3) Stale unpacked job whose dir no longer exists on disk
+    insertJob.run(pCreatorId, 'ecytt', 'R:/inbox/999-missing.7z', '999-missing.7z', pCreatorName, 'NO.999 GhostMissing', 'unpacked', now, now);
+    // 4) Cross-volume creator unpacked on primary waiting root
+    insertJob.run(v2CreatorId, 'ecytt', 'R:/inbox/201.7z', '201.7z', v2CreatorName, 'NO.201 CrossVolSet', 'unpacked', now, now);
+    // 5) Already ingested job must be ignored
+    insertJob.run(pCreatorId, 'ecytt', 'R:/inbox/100-done.7z', '100-done.7z', pCreatorName, 'NO.101 AlphaSet', 'ingested', now, now);
+
+    // Primary volume workspace: assert zero extra fs.readdir calls beyond waiting root + parent dirs
+    const readdirSpy = vi.spyOn(fs, 'readdir');
+    const wsPrimary = await service.workspace(1);
+    const waitingReaddirCalls = readdirSpy.mock.calls.filter((call) => String(call[0]).startsWith(waiting));
+    // 1 for waiting root + 1 per parent dir in waiting (never per-job or per-work-dir)
+    const rootChildren = (await fs.readdir(waiting, { withFileTypes: true })).filter((d) => d.isDirectory());
+    expect(waitingReaddirCalls.length).toBe(1 + rootChildren.length);
+    readdirSpy.mockRestore();
+
+    expect(wsPrimary.unpackedReadySummary).toEqual({
+      targetVolumeId: 1,
+      onOtherVolume: false,
+      pendingJobCount: 5,
+      creatorCount: 2,
+      dirCount: 3,
+      staleJobCount: 1,
+      groups: [
+        {
+          creatorId: v2CreatorId,
+          creatorName: v2CreatorName,
+          parent: v2CreatorName,
+          directories: ['NO.201 CrossVolSet'],
+          sources: ['ecytt'],
+          crossVolumeBlocked: true,
+          owningVolumeId: vol2Id,
+          owningVolumeName: '副卷P2盘'
+        },
+        {
+          creatorId: pCreatorId,
+          creatorName: pCreatorName,
+          parent: pCreatorName,
+          directories: ['NO.101 AlphaSet', 'NO.102 BetaSet'],
+          sources: ['ecytt']
+        }
+      ]
+    });
+
+    // Secondary volume workspace: returns lightweight onOtherVolume summary without intersecting Vol 2 waiting dirs
+    const wsSecondary = await service.workspace(vol2Id);
+    expect(wsSecondary.unpackedReadySummary).toEqual({
+      targetVolumeId: 1,
+      onOtherVolume: true,
+      pendingJobCount: 5,
+      creatorCount: 2,
+      dirCount: 0,
+      staleJobCount: 0,
+      groups: []
+    });
+
+    // Minimal DB without upstream_unpack_jobs table: workspace() works cleanly without crashing
+    const { DatabaseSync } = await import('node:sqlite');
+    const { LocalAdmissionWebService } = await import('../src/services/local-admission-web-service.js');
+    const minDb = new DatabaseSync(':memory:');
+    try {
+      minDb.exec(`
+        CREATE TABLE app_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE archive_catalog_creators(id INTEGER PRIMARY KEY, canonical_name TEXT NOT NULL, is_active INTEGER NOT NULL DEFAULT 1);
+        CREATE TABLE archive_catalog_creator_aliases(id INTEGER PRIMARY KEY, creator_id INTEGER NOT NULL, alias TEXT NOT NULL);
+      `);
+      minDb
+        .prepare(`INSERT INTO app_settings(key, value) VALUES('local-admission.waiting-root.v1', ?)`)
+        .run(waiting);
+      const minService = new LocalAdmissionWebService(minDb, gallery);
+      const minWs = await minService.workspace();
+      expect(minWs.unpackedReadySummary).toBeUndefined();
+      expect(minWs.waitingRoot).toBe(waiting);
+    } finally {
+      minDb.close();
+    }
   });
 });

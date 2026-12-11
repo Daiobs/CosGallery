@@ -259,8 +259,28 @@ export interface AdmissionCreator {
   owningVolumeCanDirectWebIngest?: boolean | null;
   owningVolumeDisabledReason?: string | null;
 }
+export interface AdmissionUnpackedReadyGroup {
+  creatorId: number;
+  creatorName: string;
+  parent: string;
+  directories: string[];
+  sources: string[];
+  crossVolumeBlocked?: boolean;
+  owningVolumeId?: number | null;
+  owningVolumeName?: string | null;
+}
+export interface AdmissionUnpackedReadySummary {
+  targetVolumeId: number;
+  onOtherVolume: boolean;
+  pendingJobCount: number;
+  creatorCount: number;
+  dirCount: number;
+  staleJobCount: number;
+  groups: AdmissionUnpackedReadyGroup[];
+}
 export interface AdmissionWorkspace extends AdmissionSettings {
   activeVolumeId?: number;
+  unpackedReadySummary?: AdmissionUnpackedReadySummary;
   items: Array<{
     name: string;
     selectable: boolean;

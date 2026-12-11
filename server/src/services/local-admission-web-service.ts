@@ -235,6 +235,27 @@ const now = () => new Date().toISOString();
 const hash = (value:unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const same = (a:string,b:string) => process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b);
 const message = (e:unknown) => e instanceof Error ? e.message : String(e);
+export interface AdmissionUnpackedReadyGroup {
+  creatorId: number;
+  creatorName: string;
+  parent: string;
+  directories: string[];
+  sources: string[];
+  crossVolumeBlocked?: boolean;
+  owningVolumeId?: number | null;
+  owningVolumeName?: string | null;
+}
+
+export interface AdmissionUnpackedReadySummary {
+  targetVolumeId: number;
+  onOtherVolume: boolean;
+  pendingJobCount: number;
+  creatorCount: number;
+  dirCount: number;
+  staleJobCount: number;
+  groups: AdmissionUnpackedReadyGroup[];
+}
+
 export class AdmissionWebError extends Error { constructor(text:string,readonly status=409){super(text);} }
 function confirmationOwnershipError(error:unknown):unknown {
   const planId=ownershipErrorPlan(message(error));
@@ -968,6 +989,163 @@ export class LocalAdmissionWebService {
       items
     };
   }
+  private buildUnpackedReadySummary(options: {
+    volumeId: number;
+    pendingSubdirsByParent?: ReadonlyMap<string, string[]>;
+    owningVolumeByCreatorId?: ReadonlyMap<number, number>;
+    volSummaryById?: ReadonlyMap<number, { displayName: string }>;
+  }): AdmissionUnpackedReadySummary | undefined {
+    if (!tableExists(this.db, 'upstream_unpack_jobs')) {
+      return undefined;
+    }
+
+    if (options.volumeId !== PRIMARY_VOLUME_ID) {
+      const row = this.db
+        .prepare(
+          `SELECT
+             COUNT(*) AS pendingJobCount,
+             COUNT(DISTINCT j.creator_id) AS creatorCount
+           FROM upstream_unpack_jobs j
+           JOIN archive_catalog_creators c ON c.id = j.creator_id AND c.is_active = 1
+           WHERE j.status = 'unpacked'
+             AND j.waiting_parent_name IS NOT NULL AND trim(j.waiting_parent_name) != ''
+             AND j.waiting_work_dir_name IS NOT NULL AND trim(j.waiting_work_dir_name) != ''`
+        )
+        .get() as { pendingJobCount?: number; creatorCount?: number } | undefined;
+      return {
+        targetVolumeId: PRIMARY_VOLUME_ID,
+        onOtherVolume: true,
+        pendingJobCount: Number(row?.pendingJobCount ?? 0),
+        creatorCount: Number(row?.creatorCount ?? 0),
+        dirCount: 0,
+        staleJobCount: 0,
+        groups: []
+      };
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT j.id, j.creator_id, c.canonical_name AS creator_name, j.source,
+                j.waiting_parent_name, j.waiting_work_dir_name
+         FROM upstream_unpack_jobs j
+         JOIN archive_catalog_creators c ON c.id = j.creator_id AND c.is_active = 1
+         WHERE j.status = 'unpacked'
+           AND j.waiting_parent_name IS NOT NULL AND trim(j.waiting_parent_name) != ''
+           AND j.waiting_work_dir_name IS NOT NULL AND trim(j.waiting_work_dir_name) != ''
+         ORDER BY j.id ASC`
+      )
+      .all() as Array<{
+      id: number;
+      creator_id: number;
+      creator_name: string;
+      source: string;
+      waiting_parent_name: string;
+      waiting_work_dir_name: string;
+    }>;
+
+    // Reuse already-read pendingSubdirsByParent (zero extra fs.readdir).
+    const parentActualByKey = new Map<string, string>();
+    const subdirActualByParentKey = new Map<string, Map<string, string>>();
+    if (options.pendingSubdirsByParent) {
+      for (const [parentName, subdirs] of options.pendingSubdirsByParent.entries()) {
+        const pKey = dirLookupKey(parentName);
+        if (!parentActualByKey.has(pKey)) parentActualByKey.set(pKey, parentName);
+        let subMap = subdirActualByParentKey.get(pKey);
+        if (!subMap) {
+          subMap = new Map<string, string>();
+          subdirActualByParentKey.set(pKey, subMap);
+        }
+        for (const subName of subdirs) {
+          const dKey = dirLookupKey(subName);
+          if (!subMap.has(dKey)) subMap.set(dKey, subName);
+        }
+      }
+    }
+
+    const seenNormalizedDirs = new Set<string>();
+    const groupMap = new Map<
+      string,
+      {
+        creatorId: number;
+        creatorName: string;
+        parent: string;
+        directories: string[];
+        sources: Set<string>;
+      }
+    >();
+    let staleJobCount = 0;
+
+    for (const row of rows) {
+      const pKey = dirLookupKey(row.waiting_parent_name.trim());
+      const dKey = dirLookupKey(row.waiting_work_dir_name.trim());
+      const actualParent = parentActualByKey.get(pKey);
+      const actualDir = actualParent ? subdirActualByParentKey.get(pKey)?.get(dKey) : undefined;
+      if (!actualParent || !actualDir) {
+        staleJobCount += 1;
+        continue;
+      }
+
+      const groupKey = `${row.creator_id}::${pKey}`;
+      let group = groupMap.get(groupKey);
+      if (!group) {
+        group = {
+          creatorId: Number(row.creator_id),
+          creatorName: String(row.creator_name),
+          parent: actualParent,
+          directories: [],
+          sources: new Set<string>()
+        };
+        groupMap.set(groupKey, group);
+      }
+      if (row.source && row.source.trim()) {
+        group.sources.add(row.source.trim());
+      }
+
+      const dedupeKey = `${row.creator_id}::${pKey}::${dKey}`;
+      if (!seenNormalizedDirs.has(dedupeKey)) {
+        seenNormalizedDirs.add(dedupeKey);
+        group.directories.push(actualDir);
+      }
+    }
+
+    const groups: AdmissionUnpackedReadyGroup[] = [...groupMap.values()]
+      .map((g) => {
+        const owningVolumeId = options.owningVolumeByCreatorId?.get(g.creatorId) ?? null;
+        const crossVolumeBlocked = owningVolumeId !== null && owningVolumeId !== options.volumeId;
+        const owningVolumeName =
+          owningVolumeId !== null ? (options.volSummaryById?.get(owningVolumeId)?.displayName ?? null) : null;
+        g.directories.sort((a, b) => a.localeCompare(b, 'zh-Hans-CN'));
+        return {
+          creatorId: g.creatorId,
+          creatorName: g.creatorName,
+          parent: g.parent,
+          directories: g.directories,
+          sources: [...g.sources].sort(),
+          ...(crossVolumeBlocked
+            ? {
+                crossVolumeBlocked: true,
+                owningVolumeId,
+                owningVolumeName
+              }
+            : {})
+        };
+      })
+      .sort((a, b) => a.creatorName.localeCompare(b.creatorName, 'zh-Hans-CN') || a.parent.localeCompare(b.parent, 'zh-Hans-CN'));
+
+    const creatorCount = new Set(groups.map((g) => g.creatorId)).size;
+    const dirCount = groups.reduce((sum, g) => sum + g.directories.length, 0);
+
+    return {
+      targetVolumeId: PRIMARY_VOLUME_ID,
+      onOtherVolume: false,
+      pendingJobCount: rows.length,
+      creatorCount,
+      dirCount,
+      staleJobCount,
+      groups
+    };
+  }
+
   async workspace(targetVolumeId?:number) {
     const volInfo=await this.volumeSummariesAsync();
     const primaryVol=volInfo.snapshot?.volumes.find((v)=>v.volume.is_primary===1);
@@ -991,7 +1169,17 @@ export class LocalAdmissionWebService {
       && (primaryVol?.volume.root_path === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER
         || (appConfig.nodeEnv === 'test' && primaryVol != null && !same(primaryVol.volume.root_path, this.galleryRoot)));
     if(selectedSummary&&!selectedSummary.canDirectWebIngest&&!isLegacyTestPrimary){
-      return {...baseSettings,waitingRoot:'',galleryRoot:'',activeVolumeId:selectedSummary.id,items:[]};
+      const unpackedReadySummary=selectedSummary.id!==PRIMARY_VOLUME_ID
+        ? this.buildUnpackedReadySummary({volumeId:selectedSummary.id})
+        : undefined;
+      return {
+        ...baseSettings,
+        waitingRoot:'',
+        galleryRoot:'',
+        activeVolumeId:selectedSummary.id,
+        items:[],
+        ...(unpackedReadySummary?{unpackedReadySummary}:{})
+      };
     }
     const volCtx=this.resolveVolumeContext({targetVolumeId,snapshot:volInfo.snapshot});
     const root=await this.validateRoot(volCtx.waitingRoot,volCtx.galleryRoot);
@@ -1135,7 +1323,20 @@ export class LocalAdmissionWebService {
         };
       }
     }
-    return {...baseSettings,waitingRoot:root,galleryRoot:volCtx.galleryRoot,activeVolumeId:volCtx.volumeId,items};
+    const unpackedReadySummary=this.buildUnpackedReadySummary({
+      volumeId:volCtx.volumeId,
+      pendingSubdirsByParent,
+      owningVolumeByCreatorId,
+      volSummaryById
+    });
+    return {
+      ...baseSettings,
+      waitingRoot:root,
+      galleryRoot:volCtx.galleryRoot,
+      activeVolumeId:volCtx.volumeId,
+      items,
+      ...(unpackedReadySummary?{unpackedReadySummary}:{})
+    };
   }
   creators(q='',page=1,pageSize=20) {
     page=Math.max(1,page);pageSize=Math.max(1,Math.min(50,pageSize));const query=q.trim().toLocaleLowerCase();

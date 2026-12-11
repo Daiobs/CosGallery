@@ -18,6 +18,14 @@ export interface UpstreamSourceSummary {
   circuitOpenCount: number;
 }
 
+export interface UpstreamRadarPipelineSummary {
+  unscheduledOwnedNetMissing: number;
+  stagingInFlightCount: number;
+  stagingFailedCount: number;
+  recycleFailedCount: number;
+  unpackedReadyCount: number;
+}
+
 export interface UpstreamRadarSummary {
   enabledSources: number;
   subscribedCreators: number;
@@ -36,6 +44,7 @@ export interface UpstreamRadarSummary {
   totalIgnored?: number;
   circuitOpenCount: number;
   lastSyncedAt: string | null;
+  pipeline?: UpstreamRadarPipelineSummary;
 }
 
 export interface ColdStartCandidateCreator {

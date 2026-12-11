@@ -1133,4 +1133,52 @@ describe('UpstreamStagingView', () => {
     expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('待解 0 · 已解 3');
     wrapper.unmount();
   });
+
+  it('Phase 2: links local admission CTAs with ?from=unpack and dispatches pipeline events on unpack', async () => {
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValueOnce({
+      batches: [
+        {
+          id: '2026-12-11-ready',
+          cloudRootPath: '/cos待入库总汇',
+          topologyMode: 'batch_flat_source',
+          maxCreators: 50,
+          creatorCount: 1,
+          status: 'downloaded',
+          notes: null,
+          createdAt: '2026-12-11T10:00:00.000Z',
+          updatedAt: '2026-12-11T10:00:00.000Z',
+          completedAt: null,
+          counts: {
+            total: 1,
+            pending: 0,
+            claimed: 0,
+            staged: 0,
+            downloaded: 0,
+            unpacking: 0,
+            unpacked: 1,
+            ingested: 0,
+            failed: 0,
+            cancelled: 0
+          }
+        }
+      ]
+    });
+
+    const pipelineSpy = vi.fn();
+    window.addEventListener('cosgallery:admission-pipeline-updated', pipelineSpy);
+    try {
+      const { wrapper } = await mountStagingView();
+      expect(wrapper.get('[data-test="goto-local-admission-link"]').attributes('href')).toBe('/creator-admission/local?from=unpack');
+      expect(wrapper.get('[data-test="batch-card-local-link-2026-12-11-ready"]').attributes('href')).toBe('/creator-admission/local?from=unpack');
+
+      await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
+      await flushPromises();
+      await wrapper.get('[data-test="unpack-staging-btn-902"]').trigger('click');
+      await flushPromises();
+      expect(pipelineSpy).toHaveBeenCalled();
+      wrapper.unmount();
+    } finally {
+      window.removeEventListener('cosgallery:admission-pipeline-updated', pipelineSpy);
+    }
+  });
 });

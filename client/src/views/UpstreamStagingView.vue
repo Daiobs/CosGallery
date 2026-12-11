@@ -36,7 +36,7 @@
             插件密钥设置 ↗
           </RouterLink>
           <RouterLink
-            :to="{ name: 'local-admission-workspace' }"
+            :to="{ name: 'local-admission-workspace', query: { from: 'unpack' } }"
             class="btn-ghost text-xs no-underline"
             data-test="goto-local-admission-link"
           >
@@ -217,7 +217,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
 import { onBeforeRouteLeave, RouterLink } from 'vue-router';
 
 import {
@@ -253,6 +253,10 @@ import StagingUnpackEnvModal from '../components/upstream/StagingUnpackEnvModal.
 import StagingUnpackQueuePanel from '../components/upstream/StagingUnpackQueuePanel.vue';
 import { useAdmissionRoute } from '../utils/admission-route';
 import {
+  getAdmissionPipelineDirtyVersion,
+  notifyAdmissionPipelineUpdated
+} from '../utils/admission-pipeline-events';
+import {
   formatJobFailureReason,
   normalizeArchivePathKey,
   type BatchUnpackProgressState,
@@ -260,10 +264,9 @@ import {
   type LiveStagingArchiveItem
 } from '../utils/upstream-radar-formatters';
 
-const UPSTREAM_RADAR_UPDATED_EVENT = 'cosgallery:upstream-radar-updated';
-
 // Guardrail 3: KeepAlive route scope isolation
 const { current: routeCurrent } = useAdmissionRoute('upstream-staging');
+let seenPipelineDirtyVersion = getAdmissionPipelineDirtyVersion('staging');
 
 const loading = ref(false);
 const initialLoaded = ref(false);
@@ -296,10 +299,8 @@ const activeUnpackingTaskId = ref<number | null>(null);
 const activeUnpackingArchivePath = ref<string | null>(null);
 let unmounted = false;
 
-function emitRadarChanged() {
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent(UPSTREAM_RADAR_UPDATED_EVENT));
-  }
+function emitRadarChanged(reason?: string) {
+  notifyAdmissionPipelineUpdated({ sourceTab: 'staging', ...(reason ? { reason } : {}) });
 }
 
 function formatError(err: unknown): string {
@@ -552,6 +553,7 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
     passwords.value = passwordRes.items;
     jobs.value = jobsRes.jobs;
     initialLoaded.value = true;
+    seenPipelineDirtyVersion = getAdmissionPipelineDirtyVersion('staging');
   } catch (err) {
     if (!preserveMessages && !unmounted) {
       error.value = formatError(err);
@@ -909,6 +911,14 @@ onMounted(() => {
     document.addEventListener('keydown', handleDocumentKeydown);
   }
   void refreshAll();
+});
+
+onActivated(() => {
+  const nextDirty = getAdmissionPipelineDirtyVersion('staging');
+  if (nextDirty !== seenPipelineDirtyVersion && !working.value && !loading.value) {
+    seenPipelineDirtyVersion = nextDirty;
+    void refreshAll({ preserveMessages: true });
+  }
 });
 
 onDeactivated(() => {
