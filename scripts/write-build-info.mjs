@@ -8,5 +8,6 @@ const dist = resolve(root, "server/dist");
 mkdirSync(dist, { recursive: true });
 writeFileSync(
   resolve(dist, "build-info.json"),
-  JSON.stringify(createBuildInfo(), null, 2) + "\n",
+  JSON.stringify(createBuildInfo(root, { includeMigrations: true }), null, 2) +
+    "\n",
 );

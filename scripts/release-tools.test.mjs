@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
+import { collectMigrationsManifest } from './build-info.mjs'
 import { createManifest, installRelease, probeRuntime, verifyManifest } from './release-tools.mjs'
 
 const executable = fileURLToPath(new URL('./release-tools.mjs', import.meta.url))
@@ -265,4 +266,136 @@ test('runtime makes only bounded GETs to explicitly selected loopback fixture', 
   await assert.rejects(probeRuntime({ baseUrl }), /exceeds 64 KiB/)
   mode = 'hang'
   await assert.rejects(probeRuntime({ baseUrl }), /abort/i)
+})
+
+function fixtureWithMigrations(t) {
+  const root = mkdtempSync(path.join(tmpdir(), 'cosgallery-release-mig-fixture-'))
+  t.after(() => {
+    assert.match(path.relative(tmpdir(), root), /^cosgallery-release-mig-fixture-[^\\/]+$/)
+    rmSync(root, { recursive: true, force: true })
+  })
+  const serverDist = path.join(root, 'source', 'server', 'dist')
+  const migrationsDir = path.join(root, 'source', 'server', 'db', 'migrations')
+  const clientDist = path.join(root, 'source', 'client', 'dist')
+  const allowParent = path.join(root, 'installation area')
+  mkdirSync(serverDist, { recursive: true })
+  mkdirSync(migrationsDir, { recursive: true })
+  mkdirSync(clientDist, { recursive: true })
+  mkdirSync(allowParent)
+  writeFileSync(path.join(migrationsDir, '000001_baseline.sql'), '-- migrate:up\nCREATE TABLE folders(id INTEGER PRIMARY KEY);\n')
+  writeFileSync(path.join(migrationsDir, '000039_upstream_update_radar.sql'), '-- migrate:up\nCREATE TABLE radar(id INTEGER PRIMARY KEY);\n')
+  writeFileSync(path.join(migrationsDir, '000040_upstream_staging_and_unpack.sql'), '-- migrate:up\nCREATE TABLE staging(id INTEGER PRIMARY KEY);\n')
+  const migrations = collectMigrationsManifest(migrationsDir)
+  writeFileSync(path.join(serverDist, 'build-info.json'), JSON.stringify({ ...info, migrations }))
+  writeFileSync(path.join(clientDist, 'build-info.json'), JSON.stringify(info))
+  writeFileSync(path.join(serverDist, 'index.js'), 'synthetic server')
+  mkdirSync(path.join(clientDist, 'assets'))
+  writeFileSync(path.join(clientDist, 'assets', 'app.js'), 'synthetic client')
+  const manifest = createManifest({ serverDist, clientDist, declaredSourceSha })
+  return { root, serverDist, clientDist, migrationsDir, allowParent, manifest }
+}
+
+test('manifest records ordered SQL migrations and verify catches missing, modified, extra, and absent migrations dir', t => {
+  const f = fixtureWithMigrations(t)
+  assert.ok(f.manifest.migrations)
+  assert.equal(f.manifest.migrations.count, 3)
+  assert.equal(f.manifest.migrations.latestVersion, '000040')
+  assert.deepEqual(
+    f.manifest.migrations.files.map(entry => entry.filename),
+    ['000001_baseline.sql', '000039_upstream_update_radar.sql', '000040_upstream_staging_and_unpack.sql']
+  )
+
+  // Aligned verification via inferred ../db/migrations succeeds
+  const aligned = verifyManifest({ manifest: f.manifest, serverDist: f.serverDist, clientDist: f.clientDist })
+  assert.equal(aligned.ok, true)
+  assert.equal(aligned.migrations.matches, true)
+  assert.equal(aligned.migrations.expectedLatestVersion, '000040')
+  assert.equal(aligned.migrations.actualCount, 3)
+
+  // CRLF on target migrations dir matches LF manifest cleanly
+  const crlfMigDir = path.join(f.root, 'crlf-migrations')
+  mkdirSync(crlfMigDir)
+  for (const entry of f.manifest.migrations.files) {
+    const content = readFileSync(path.join(f.migrationsDir, entry.filename), 'utf8').replaceAll('\n', '\r\n')
+    writeFileSync(path.join(crlfMigDir, entry.filename), content)
+  }
+  assert.equal(verifyManifest({ manifest: f.manifest, serverDist: f.serverDist, clientDist: f.clientDist, migrationsDir: crlfMigDir }).ok, true)
+
+  // Missing latest migration 000040 (simulating dist swap onto stale server/db/migrations)
+  rmSync(path.join(f.migrationsDir, '000040_upstream_staging_and_unpack.sql'))
+  const missingResult = verifyManifest({ manifest: f.manifest, serverDist: f.serverDist, clientDist: f.clientDist })
+  assert.equal(missingResult.ok, false)
+  assert.equal(missingResult.migrations.matches, false)
+  assert.equal(missingResult.migrations.actualLatestVersion, '000039')
+  assert.deepEqual(missingResult.differences, [
+    { side: 'migrations', path: '000040_upstream_staging_and_unpack.sql', issue: 'missing' }
+  ])
+
+  // Tampered SQL content + extra SQL file both caught
+  writeFileSync(path.join(f.migrationsDir, '000040_upstream_staging_and_unpack.sql'), '-- migrate:up\nCREATE TABLE tampered(id INTEGER);\n')
+  writeFileSync(path.join(f.migrationsDir, '000041_untracked.sql'), '-- migrate:up\nSELECT 1;\n')
+  const tamperedResult = verifyManifest({ manifest: f.manifest, serverDist: f.serverDist, clientDist: f.clientDist })
+  assert.equal(tamperedResult.ok, false)
+  assert.deepEqual(tamperedResult.differences, [
+    { side: 'migrations', path: '000040_upstream_staging_and_unpack.sql', issue: 'changed' },
+    { side: 'migrations', path: '000041_untracked.sql', issue: 'extra' }
+  ])
+
+  // createManifest refuses to build a manifest when server/db/migrations disagrees with server build-info.json
+  assert.throws(
+    () => createManifest({ serverDist: f.serverDist, clientDist: f.clientDist, declaredSourceSha }),
+    /does not match server build-info\.json/
+  )
+
+  // Entire migrations directory removed -> fails closed reporting all expected files missing
+  rmSync(f.migrationsDir, { recursive: true, force: true })
+  const absentDirResult = verifyManifest({ manifest: f.manifest, serverDist: f.serverDist, clientDist: f.clientDist })
+  assert.equal(absentDirResult.ok, false)
+  assert.equal(absentDirResult.migrations.actualCount, 0)
+  assert.deepEqual(
+    absentDirResult.differences,
+    f.manifest.migrations.files.map(entry => ({ side: 'migrations', path: entry.filename, issue: 'missing' }))
+  )
+})
+
+test('installRelease copies and verifies db/migrations and CLI enforces --migrations-dir and legacy manifest boundaries', t => {
+  const f = fixtureWithMigrations(t)
+  const destination = path.join(f.allowParent, 'release-with-migrations')
+  const installed = installRelease({ ...f, destination, apply: true })
+  assert.equal(installed.mode, 'installed')
+  assert.equal(installed.verification.ok, true)
+  assert.equal(installed.verification.migrations.matches, true)
+  assert.equal(
+    readFileSync(path.join(destination, 'db', 'migrations', '000040_upstream_staging_and_unpack.sql'), 'utf8'),
+    '-- migrate:up\nCREATE TABLE staging(id INTEGER PRIMARY KEY);\n'
+  )
+
+  const manifestFile = path.join(f.root, 'manifest-mig.json')
+  writeFileSync(manifestFile, JSON.stringify(f.manifest))
+  const invoke = args => spawnSync(process.execPath, [executable, ...args], { encoding: 'utf8', windowsHide: true })
+  assert.equal(
+    invoke(['verify', '--manifest', manifestFile, '--server-dist', path.join(destination, 'server'), '--client-dist', path.join(destination, 'client')]).status,
+    0
+  )
+
+  // Remove 000040 from installed target -> CLI verify exits 1
+  rmSync(path.join(destination, 'db', 'migrations', '000040_upstream_staging_and_unpack.sql'))
+  const failedVerify = invoke([
+    'verify', '--manifest', manifestFile,
+    '--server-dist', path.join(destination, 'server'),
+    '--client-dist', path.join(destination, 'client'),
+    '--migrations-dir', path.join(destination, 'db', 'migrations')
+  ])
+  assert.equal(failedVerify.status, 1)
+  assert.equal(JSON.parse(failedVerify.stdout).ok, false)
+  assert.equal(JSON.parse(failedVerify.stdout).differences[0].path, '000040_upstream_staging_and_unpack.sql')
+
+  // Legacy manifest without migrations field works without --migrations-dir, but refuses silent no-op if --migrations-dir is passed
+  const legacy = fixture(t)
+  assert.equal(legacy.manifest.migrations, undefined)
+  assert.equal(verifyManifest(legacy).ok, true)
+  assert.throws(
+    () => verifyManifest({ ...legacy, migrationsDir: f.migrationsDir }),
+    /does not include migration metadata/
+  )
 })

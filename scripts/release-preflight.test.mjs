@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test, { after } from 'node:test'
+import { collectMigrationsManifest } from './build-info.mjs'
 import { createManifest } from './release-tools.mjs'
 import { deploymentStages, prepareDeployment, requiredChecks } from './release-preflight.mjs'
 
@@ -398,4 +399,67 @@ test('pure maintenance and workflow edits preserve appBuildInputs equivalence wh
   const afterBuildInfoEdit = prepareDeployment({ profile: f.profile, requireEvidence: false })
   assert.equal(afterBuildInfoEdit.ok, false)
   assert.ok(afterBuildInfoEdit.issues.some(issue => issue.field === 'buildEquivalence'))
+})
+
+test('preflight verifies installed migrations directory and candidate source SQL digests across CRLF/LF', t => {
+  const f = fixture(t)
+  writeFileSync(path.join(f.profile.sourceRoot, 'server/db/migrations/000039_upstream_update_radar.sql'), '-- migrate:up\nCREATE TABLE radar(id INTEGER);\n')
+  writeFileSync(path.join(f.profile.sourceRoot, 'server/db/migrations/000040_upstream_staging_and_unpack.sql'), '-- migrate:up\nCREATE TABLE staging(id INTEGER);\n')
+  f.profile.candidateSha = f.commit()
+  f.profile.baselineSha = f.profile.candidateSha
+  const tree = f.git('rev-parse', 'HEAD^{tree}')
+
+  // Stage server/dist + sibling server/db/migrations with Windows CRLF line endings
+  const stagedServerDist = path.join(f.root, 'staged', 'server', 'dist')
+  const stagedMigrationsDir = path.join(f.root, 'staged', 'server', 'db', 'migrations')
+  const stagedClientDist = path.join(f.root, 'staged', 'client', 'dist')
+  mkdirSync(stagedServerDist, { recursive: true })
+  mkdirSync(stagedMigrationsDir, { recursive: true })
+  mkdirSync(stagedClientDist, { recursive: true })
+  for (const name of ['000001.sql', '000039_upstream_update_radar.sql', '000040_upstream_staging_and_unpack.sql']) {
+    const srcContent = readFileSync(path.join(f.profile.sourceRoot, 'server/db/migrations', name), 'utf8')
+    writeFileSync(path.join(stagedMigrationsDir, name), srcContent.replaceAll('\n', '\r\n'))
+  }
+  const migrations = collectMigrationsManifest(stagedMigrationsDir)
+  const build = { product: 'CosGallery', version: '1.2.3', commit: f.profile.candidateSha, tree, dirty: false }
+  writeJson(path.join(stagedServerDist, 'build-info.json'), { ...build, migrations })
+  writeFileSync(path.join(stagedServerDist, 'app.js'), 'synthetic server')
+  writeJson(path.join(stagedClientDist, 'build-info.json'), build)
+  writeFileSync(path.join(stagedClientDist, 'app.js'), 'synthetic client')
+
+  f.profile.serverDist = stagedServerDist
+  f.profile.clientDist = stagedClientDist
+  f.profile.migrationsDir = stagedMigrationsDir
+  writeJson(f.profile.manifest, createManifest({ serverDist: stagedServerDist, clientDist: stagedClientDist, migrationsDir: stagedMigrationsDir, declaredSourceSha: f.profile.candidateSha }))
+  f.evidence()
+
+  // Aligned CRLF staged migrations match LF Git blobs cleanly
+  const aligned = f.prepare()
+  assert.equal(aligned.ok, true, JSON.stringify(aligned.issues))
+  assert.equal(aligned.offlineReady, true)
+
+  // Missing latest SQL file (000040) fails preflight before deployment
+  rmSync(path.join(stagedMigrationsDir, '000040_upstream_staging_and_unpack.sql'))
+  const missing = f.prepare()
+  assert.equal(missing.ok, false)
+  assert.equal(missing.offlineReady, false)
+  assert.ok(missing.issues.some(issue => issue.field === 'artifacts' && /migrations\/000040_upstream_staging_and_unpack\.sql:missing/.test(issue.message)))
+
+  // Tampered SQL file digest + extra untracked SQL file fail preflight
+  writeFileSync(path.join(stagedMigrationsDir, '000040_upstream_staging_and_unpack.sql'), '-- migrate:up\nCREATE TABLE tampered(id INTEGER);\n')
+  writeFileSync(path.join(stagedMigrationsDir, '000041_extra.sql'), '-- migrate:up\nSELECT 1;\n')
+  const tampered = f.prepare()
+  assert.equal(tampered.ok, false)
+  assert.ok(tampered.issues.some(issue => issue.field === 'artifacts' && /000040_upstream_staging_and_unpack\.sql:changed/.test(issue.message) && /000041_extra\.sql:extra/.test(issue.message)))
+
+  // Even if staged build-info & manifest were cut against an incomplete migrations dir (missing 000040),
+  // preflight catches the mismatch against candidateSha's Git server/db/migrations/*.sql!
+  rmSync(path.join(stagedMigrationsDir, '000040_upstream_staging_and_unpack.sql'))
+  rmSync(path.join(stagedMigrationsDir, '000041_extra.sql'))
+  const staleMigrations = collectMigrationsManifest(stagedMigrationsDir)
+  writeJson(path.join(stagedServerDist, 'build-info.json'), { ...build, migrations: staleMigrations })
+  writeJson(f.profile.manifest, createManifest({ serverDist: stagedServerDist, clientDist: stagedClientDist, migrationsDir: stagedMigrationsDir, declaredSourceSha: f.profile.candidateSha }))
+  const staleVsGit = prepareDeployment({ profile: f.profile, requireEvidence: false })
+  assert.equal(staleVsGit.ok, false)
+  assert.ok(staleVsGit.issues.some(issue => issue.field === 'migrations' && /000040_upstream_staging_and_unpack\.sql:missing/.test(issue.message)))
 })
