@@ -262,10 +262,9 @@ describe.sequential('legacy Post path and membership evidence', () => {
     setCopy(f, 'Unrelated');
     // Index-only synthetic load. No need to create thousands of physical files for a SQL guard.
     const db = f.db;
-    db.prepare(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<12000)
+    const addWorks = db.prepare(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<12000)
       INSERT INTO archive_catalog_local_works(local_creator_folder_id,relative_path,absolute_path,folder_name,match_status,scanned_at)
-      SELECT ?, 'Other-'||i, ?||i, 'Other-'||i, 'unmatched', 'now' FROM n`)
-      .run(f.legacy!.localFolderId, path.join(f.config.galleryRoot, 'Synthetic/Other-'));
+      SELECT ?, 'Other-'||i, ?||i, 'Other-'||i, 'unmatched', 'now' FROM n`);
     const addImages = db.prepare(`WITH RECURSIVE n(i) AS (VALUES(?) UNION ALL SELECT i+1 FROM n WHERE i<?)
       INSERT INTO images(folder_id,filename,extension,relative_path,absolute_path,file_size,width,height,mime_type,
         checksum_or_fingerprint,mtime_ms,first_seen_at,sort_timestamp,thumbnail_path,preview_path)
@@ -279,6 +278,11 @@ describe.sequential('legacy Post path and membership evidence', () => {
       addImages.run(start, size, f.sourceFolder.id, f.sourcePath + '/', path.join(f.config.galleryRoot, f.sourcePath) + path.sep);
       addItems.run(f.post.id, f.sourceFolder.id, start);
       start = size + 1;
+      // Seed the catalog after membership so the post_items insert trigger
+      // doesn't revisit 12,000 unrelated works for every new member.
+      db.exec('BEGIN');
+      const background = addWorks.run(f.legacy!.localFolderId, path.join(f.config.galleryRoot, 'Synthetic/Other-'));
+      expect(background.changes).toBe(12000);
       expect(f.repo.postRepository.listImageRecords(f.post.id)).toHaveLength(size);
       const prepare = vi.spyOn(db, 'prepare');
       const began = performance.now();
@@ -299,11 +303,11 @@ describe.sequential('legacy Post path and membership evidence', () => {
       db.prepare(`INSERT INTO media_trash_entries(image_id,post_id,original_position,original_post_type,trashed_at,active,restored_at)
         VALUES (?,?,?,'carousel','then',0,'now')`).run(last.id, f.sibling.post.id, size);
       expect(f.evidence()).toBe('media');
-      db.prepare('DELETE FROM media_trash_entries WHERE image_id=?').run(last.id);
+      expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+      db.exec('ROLLBACK'); // Keep the members, discard the background works and the trash entry.
     }
     expect(counts[0]).toBe(counts[1]);
     expect(counts[1]).toBeLessThanOrEqual(10);
-    expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
   });
 });
 
