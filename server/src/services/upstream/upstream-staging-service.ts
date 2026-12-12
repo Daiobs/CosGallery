@@ -212,6 +212,31 @@ export interface CancelStagingBatchResult {
   skippedIngestedTaskIds: number[];
 }
 
+export type AmbiguousStagingTargetReason = 'duplicate_in_request' | 'conflicts_with_existing_batch_task';
+
+export interface SkippedAmbiguousStagingTarget {
+  entryId: number;
+  entryKey: string;
+  creatorId: number;
+  creatorName: string;
+  source: string;
+  sourceOrder: number | null;
+  expectedRemoteFilename: string;
+  reason: AmbiguousStagingTargetReason;
+  conflictingTaskIds: number[];
+  conflictingEntryIds: number[];
+}
+
+export interface CreateOrAppendStagingBatchResult {
+  batch: UpstreamStagingBatchView;
+  createdCount: number;
+  skippedActiveCount: number;
+  skippedIneligibleCount: number;
+  skippedAmbiguousTargetCount: number;
+  skippedAmbiguousTargets: SkippedAmbiguousStagingTarget[];
+  creatorCount: number;
+}
+
 export interface UpstreamStagingBatchView {
   id: string;
   cloudRootPath: string;
@@ -399,6 +424,19 @@ export function deriveExpectedRemoteFilename(source: string, sourceOrder: number
   }
   const fallback = entryKey.replace(/[^a-zA-Z0-9._-]/gu, '_').slice(0, 120);
   return fallback || 'item';
+}
+
+export function normalizeExpectedRemoteFilename(filename: string): string {
+  return filename.trim().toLocaleLowerCase();
+}
+
+export function buildStagingBatchFilenameKey(
+  batchId: string,
+  source: string,
+  creatorId: number,
+  expectedRemoteFilename: string
+): string {
+  return `${batchId.trim()}::${source.trim().toLowerCase()}::${Number(creatorId)}::${normalizeExpectedRemoteFilename(expectedRemoteFilename)}`;
 }
 
 function deriveDefaultUnpackInboxRoot(galleryRoot = appConfig.galleryRoot): string {
@@ -1622,13 +1660,7 @@ export class UpstreamStagingService {
     return this.hydrateBatches([row])[0] ?? null;
   }
 
-  createOrAppendBatch(rawInput: unknown): {
-    batch: UpstreamStagingBatchView;
-    createdCount: number;
-    skippedActiveCount: number;
-    skippedIneligibleCount: number;
-    creatorCount: number;
-  } {
+  createOrAppendBatch(rawInput: unknown): CreateOrAppendStagingBatchResult {
     const input = createBatchSchema.parse(rawInput);
     const now = new Date().toISOString();
     const defaultCloudRoot = this.readConfiguredCloudRootPath();
@@ -1821,8 +1853,8 @@ export class UpstreamStagingService {
         for (const r of rows) activeEntryIds.add(Number(r.entry_id));
       }
 
-      const toInsert = nonIgnoredCandidates.filter((c) => !activeEntryIds.has(c.entry_id));
-      const skippedActiveCount = nonIgnoredCandidates.length - toInsert.length;
+      const eligibleCandidates = nonIgnoredCandidates.filter((c) => !activeEntryIds.has(c.entry_id));
+      const skippedActiveCount = nonIgnoredCandidates.length - eligibleCandidates.length;
 
       let targetBatchId = input.batchId ?? this.generateBatchId();
       let topologyMode: UpstreamTopologyMode = input.topologyMode ?? 'batch_flat_source';
@@ -1846,19 +1878,91 @@ export class UpstreamStagingService {
         | undefined;
 
       const existingCreatorIds = new Set<number>();
+      const existingBatchTasksByFilename = new Map<string, Array<{ taskId: number; entryId: number }>>();
       if (existingBatch) {
         if (existingBatch.status === 'cancelled' || existingBatch.status === 'completed') {
           throw new UpstreamStagingError(`批次 ${targetBatchId} 已关闭，不能继续追加。`, 'BATCH_CLOSED', 409);
         }
         topologyMode = existingBatch.topology_mode;
         maxCreators = Number(existingBatch.max_creators);
-        const creatorRows = this.db
+        const existingTaskRows = this.db
           .prepare(
-            `SELECT DISTINCT creator_id FROM upstream_staging_tasks
-             WHERE batch_id = ? AND status <> 'cancelled'`
+            `SELECT id, entry_id, creator_id, source, expected_remote_filename
+             FROM upstream_staging_tasks
+             WHERE batch_id = ? AND status <> 'cancelled'
+             ORDER BY id ASC`
           )
-          .all(targetBatchId) as Array<{ creator_id: number }>;
-        for (const r of creatorRows) existingCreatorIds.add(Number(r.creator_id));
+          .all(targetBatchId) as Array<{
+          id: number;
+          entry_id: number;
+          creator_id: number;
+          source: string;
+          expected_remote_filename: string;
+        }>;
+        for (const r of existingTaskRows) {
+          const creatorId = Number(r.creator_id);
+          existingCreatorIds.add(creatorId);
+          const key = buildStagingBatchFilenameKey(targetBatchId, r.source, creatorId, r.expected_remote_filename);
+          const bucket = existingBatchTasksByFilename.get(key) ?? [];
+          bucket.push({ taskId: Number(r.id), entryId: Number(r.entry_id) });
+          existingBatchTasksByFilename.set(key, bucket);
+        }
+      }
+
+      // §4.3: Detect same-batch target filename collisions (e.g. dual NO.263 entries collapsing onto "263").
+      // Block ambiguous colliding entries while allowing all non-colliding entries in the request to proceed.
+      type PreparedCandidate = CandidateEntry & {
+        expectedFilename: string;
+        filenameKey: string;
+      };
+      const preparedCandidates: PreparedCandidate[] = eligibleCandidates.map((entry) => {
+        const expectedFilename = deriveExpectedRemoteFilename(entry.source, entry.source_order, entry.entry_key);
+        return {
+          ...entry,
+          expectedFilename,
+          filenameKey: buildStagingBatchFilenameKey(targetBatchId, entry.source, entry.creator_id, expectedFilename)
+        };
+      });
+
+      const requestGroupsByFilename = new Map<string, PreparedCandidate[]>();
+      for (const candidate of preparedCandidates) {
+        const group = requestGroupsByFilename.get(candidate.filenameKey) ?? [];
+        group.push(candidate);
+        requestGroupsByFilename.set(candidate.filenameKey, group);
+      }
+
+      const toInsert: PreparedCandidate[] = [];
+      const skippedAmbiguousTargets: SkippedAmbiguousStagingTarget[] = [];
+
+      for (const candidate of preparedCandidates) {
+        const requestGroup = requestGroupsByFilename.get(candidate.filenameKey) ?? [];
+        const existingConflicts = existingBatchTasksByFilename.get(candidate.filenameKey) ?? [];
+        const hasDuplicateInRequest = requestGroup.length > 1;
+        const hasExistingConflict = existingConflicts.length > 0;
+        if (hasDuplicateInRequest || hasExistingConflict) {
+          const reason: AmbiguousStagingTargetReason = hasExistingConflict
+            ? 'conflicts_with_existing_batch_task'
+            : 'duplicate_in_request';
+          skippedAmbiguousTargets.push({
+            entryId: Number(candidate.entry_id),
+            entryKey: candidate.entry_key,
+            creatorId: Number(candidate.creator_id),
+            creatorName: candidate.creator_name,
+            source: candidate.source.toLowerCase(),
+            sourceOrder: candidate.source_order == null ? null : Number(candidate.source_order),
+            expectedRemoteFilename: candidate.expectedFilename,
+            reason,
+            conflictingTaskIds: existingConflicts.map((c) => c.taskId),
+            conflictingEntryIds: [
+              ...new Set([
+                ...existingConflicts.map((c) => c.entryId),
+                ...requestGroup.map((c) => Number(c.entry_id)).filter((id) => id !== Number(candidate.entry_id))
+              ])
+            ]
+          });
+          continue;
+        }
+        toInsert.push(candidate);
       }
 
       const projectedCreators = new Set<number>(existingCreatorIds);
@@ -1868,6 +1972,17 @@ export class UpstreamStagingService {
           `单批博主数将达到 ${projectedCreators.size} 位，超过当前上限（${maxCreators} 位），请新建下一批次。`,
           'BATCH_CREATOR_LIMIT_EXCEEDED',
           409
+        );
+      }
+
+      if (toInsert.length === 0 && skippedAmbiguousTargets.length > 0) {
+        const sampleNames = [...new Set(skippedAmbiguousTargets.map((item) => item.expectedRemoteFilename))]
+          .slice(0, 5)
+          .join('、');
+        throw new UpstreamStagingError(
+          `所选条目在同一批次内映射到相同的远端目标文件名（${sampleNames}），存在同号多作品冲突，已阻断自动入批以免覆盖或误核销；请将同号条目拆入不同批次或人工单独处理。`,
+          'AMBIGUOUS_REMOTE_FILENAME_COLLISION',
+          400
         );
       }
 
@@ -1897,7 +2012,6 @@ export class UpstreamStagingService {
       );
 
       for (const entry of toInsert) {
-        const expectedFilename = deriveExpectedRemoteFilename(entry.source, entry.source_order, entry.entry_key);
         const targetRelDir = buildCloudTargetRelativeDir(targetBatchId, entry.source, entry.creator_name, topologyMode);
         insertTask.run(
           targetBatchId,
@@ -1907,7 +2021,7 @@ export class UpstreamStagingService {
           entry.source,
           entry.source_collection_id,
           entry.source_order,
-          expectedFilename,
+          entry.expectedFilename,
           targetRelDir,
           now,
           now
@@ -1923,6 +2037,8 @@ export class UpstreamStagingService {
         createdCount: toInsert.length,
         skippedActiveCount,
         skippedIneligibleCount: txSkippedIneligibleCount,
+        skippedAmbiguousTargetCount: skippedAmbiguousTargets.length,
+        skippedAmbiguousTargets,
         creatorCount: projectedCreators.size
       };
     });
@@ -1934,6 +2050,8 @@ export class UpstreamStagingService {
       createdCount: txResult.createdCount,
       skippedActiveCount: txResult.skippedActiveCount,
       skippedIneligibleCount: txResult.skippedIneligibleCount,
+      skippedAmbiguousTargetCount: txResult.skippedAmbiguousTargetCount,
+      skippedAmbiguousTargets: txResult.skippedAmbiguousTargets,
       creatorCount: txResult.creatorCount
     };
   }

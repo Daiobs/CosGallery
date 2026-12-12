@@ -843,7 +843,11 @@ async function handleScanInbox() {
       jobs.value = jobsRes.jobs;
     }
     manualCacheResetToken.value += 1;
-    notice.value = `扫描完成：匹配批次包 ${scanResult.value.stagingItems.length} 个，手工放入包 ${scanResult.value.manualItems.length} 个。`;
+    const ambiguousCount = scanResult.value.manualItems.filter((item) => item.ambiguousTarget).length;
+    notice.value =
+      `扫描完成：匹配批次包 ${scanResult.value.stagingItems.length} 个，手工放入包 ${scanResult.value.manualItems.length} 个` +
+      (ambiguousCount > 0 ? `（含 ${ambiguousCount} 个同号/同名冲突包，已阻断自动匹配）` : '') +
+      '。';
   } catch (err) {
     if (!unmounted && seq === scanRequestSeq) {
       error.value = formatError(err);

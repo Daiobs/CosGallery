@@ -54,6 +54,7 @@ import {
 import { UpstreamPasswordVault } from './upstream-password-vault.js';
 import { invalidateUpstreamRadarCache } from './upstream-radar-service.js';
 import {
+  buildStagingBatchFilenameKey,
   parseSourcePrefixedCreatorDir,
   refreshUpstreamStagingBatchStatusInTx,
   sanitizeCloudSegment
@@ -155,6 +156,14 @@ export interface ScannedStagingArchiveItem {
   existingJobStatus: UpstreamUnpackJobStatus | null;
 }
 
+export interface ScannedAmbiguousTaskSummary {
+  taskId: number;
+  entryId: number;
+  sourceOrder: number | null;
+  entryTitle: string;
+  stagingStatus: string;
+}
+
 export interface ScannedManualArchiveItem {
   kind: 'manual';
   archivePath: string;
@@ -170,6 +179,12 @@ export interface ScannedManualArchiveItem {
   alreadyProcessed: boolean;
   existingJobId: number | null;
   existingJobStatus: UpstreamUnpackJobStatus | null;
+  ambiguousTarget?: true;
+  ambiguousBatchId?: string;
+  ambiguousTaskIds?: number[];
+  ambiguousEntryIds?: number[];
+  ambiguousTasks?: ScannedAmbiguousTaskSummary[];
+  ambiguousReason?: string;
 }
 
 export interface ScannedIgnoredItem {
@@ -1393,7 +1408,8 @@ export class SafeArchiveUnpacker {
       }
     }
 
-    // Index active/recent staging tasks by batchId::source::creatorId::expectedFilenameLower
+    // Index all non-cancelled staging tasks by canonical batchId::source::creatorId::normalizedFilename
+    // into arrays so legacy same-order collisions are NEVER silently overwritten by max task ID.
     type TaskMatchRow = {
       id: number;
       batch_id: string;
@@ -1407,7 +1423,7 @@ export class SafeArchiveUnpacker {
       status: string;
       clean_title: string;
     };
-    const taskLookup = new Map<string, TaskMatchRow>();
+    const taskLookup = new Map<string, TaskMatchRow[]>();
     const knownBatchIds = new Set<string>();
     if (tableExists(this.db, 'upstream_staging_batches') && tableExists(this.db, 'upstream_staging_tasks')) {
       const batches = this.db.prepare('SELECT id FROM upstream_staging_batches').all() as Array<{ id: string }>;
@@ -1420,13 +1436,15 @@ export class SafeArchiveUnpacker {
            FROM upstream_staging_tasks t
            JOIN archive_catalog_creators c ON c.id = t.creator_id
            JOIN upstream_catalog_entries e ON e.id = t.entry_id
-           WHERE t.status IN ('pending','claimed','staged','downloaded','unpacking','unpacked','ingested')
-           ORDER BY t.id DESC`
+           WHERE t.status <> 'cancelled'
+           ORDER BY t.id ASC`
         )
         .all() as TaskMatchRow[];
       for (const t of tasks) {
-        const key = `${t.batch_id}::${t.source.toLowerCase()}::${t.creator_id}::${t.expected_remote_filename.toLocaleLowerCase()}`;
-        if (!taskLookup.has(key)) taskLookup.set(key, t);
+        const key = buildStagingBatchFilenameKey(t.batch_id, t.source, Number(t.creator_id), t.expected_remote_filename);
+        const bucket = taskLookup.get(key) ?? [];
+        bucket.push(t);
+        taskLookup.set(key, bucket);
       }
     }
 
@@ -1472,10 +1490,19 @@ export class SafeArchiveUnpacker {
       const existingJob = existingJobsByPath.get(this.foldPath(fullPath)) ?? null;
       const alreadyProcessed = Boolean(existingJob && (existingJob.status === 'unpacked' || existingJob.status === 'ingested'));
 
+      let ambiguousMatch: TaskMatchRow[] | null = null;
       if (batchContext?.creator) {
-        const key = `${batchContext.batchId}::${batchContext.source.toLowerCase()}::${batchContext.creator.id}::${filename.toLocaleLowerCase()}`;
-        const matchedTask = taskLookup.get(key);
-        if (matchedTask) {
+        const key = buildStagingBatchFilenameKey(
+          batchContext.batchId,
+          batchContext.source,
+          batchContext.creator.id,
+          filename
+        );
+        const matchedTasks = taskLookup.get(key) ?? [];
+        if (matchedTasks.length > 1) {
+          ambiguousMatch = matchedTasks;
+        } else if (matchedTasks.length === 1 && matchedTasks[0]!.status !== 'failed') {
+          const matchedTask = matchedTasks[0]!;
           stagingItems.push({
             kind: 'staging',
             archivePath: fullPath,
@@ -1504,6 +1531,22 @@ export class SafeArchiveUnpacker {
       }
 
       const hint = batchContext ?? manualHint;
+      const ambiguousMetadata = ambiguousMatch
+        ? {
+            ambiguousTarget: true as const,
+            ambiguousBatchId: batchContext!.batchId,
+            ambiguousTaskIds: ambiguousMatch.map((t) => Number(t.id)),
+            ambiguousEntryIds: [...new Set(ambiguousMatch.map((t) => Number(t.entry_id)))],
+            ambiguousTasks: ambiguousMatch.map((t) => ({
+              taskId: Number(t.id),
+              entryId: Number(t.entry_id),
+              sourceOrder: t.source_order == null ? null : Number(t.source_order),
+              entryTitle: t.clean_title,
+              stagingStatus: t.status
+            })),
+            ambiguousReason: `批次 ${batchContext!.batchId} 中存在 ${ambiguousMatch.length} 条非取消暂存任务（${ambiguousMatch.map((t) => `#${Number(t.id)}`).join('、')}）共用目标文件名「${filename}」，已禁止自动按批次匹配与核销，请先核实压缩包内容后再手工处理。`
+          }
+        : {};
       manualItems.push({
         kind: 'manual',
         archivePath: fullPath,
@@ -1518,7 +1561,8 @@ export class SafeArchiveUnpacker {
         inferredCreatorName: hint?.creator?.canonicalName ?? null,
         alreadyProcessed,
         existingJobId: existingJob?.id ?? null,
-        existingJobStatus: existingJob?.status ?? null
+        existingJobStatus: existingJob?.status ?? null,
+        ...ambiguousMetadata
       });
     };
 
@@ -1873,13 +1917,21 @@ export class SafeArchiveUnpacker {
       if (stagingTaskId !== null) {
         const currentTask = this.db
           .prepare(
-            `SELECT t.status AS task_status, t.batch_id, b.status AS batch_status
+            `SELECT t.status AS task_status, t.batch_id, t.creator_id, t.source, t.expected_remote_filename,
+                    b.status AS batch_status
              FROM upstream_staging_tasks t
              JOIN upstream_staging_batches b ON b.id = t.batch_id
              WHERE t.id = ?`
           )
           .get(stagingTaskId) as
-          | { task_status: string; batch_id: string; batch_status: string }
+          | {
+              task_status: string;
+              batch_id: string;
+              creator_id: number;
+              source: string;
+              expected_remote_filename: string;
+              batch_status: string;
+            }
           | undefined;
         if (!currentTask) {
           throw new SafeArchiveUnpackError('关联的上游暂存任务不存在。', 'STAGING_TASK_NOT_FOUND', 404);
@@ -1898,6 +1950,49 @@ export class SafeArchiveUnpacker {
           throw new SafeArchiveUnpackError(
             `暂存任务 #${stagingTaskId} 当前状态为 ${currentTask.task_status}，仅允许对已暂存或待解包任务执行解包。`,
             'STAGING_TASK_NOT_UNPACKABLE',
+            409
+          );
+        }
+        // §4.3 defense-in-depth: block staging auto-unpack if any sibling non-cancelled task in the same
+        // batch shares the same (source, creator_id, normalized expected_remote_filename) so a direct API
+        // call cannot bypass scanInbox() and auto-fulfill the wrong same-order work.
+        const targetFilenameKey = buildStagingBatchFilenameKey(
+          currentTask.batch_id,
+          currentTask.source,
+          Number(currentTask.creator_id),
+          currentTask.expected_remote_filename
+        );
+        const siblingRows = this.db
+          .prepare(
+            `SELECT id, source, expected_remote_filename
+             FROM upstream_staging_tasks
+             WHERE batch_id = ?
+               AND creator_id = ?
+               AND id <> ?
+               AND status <> 'cancelled'
+             ORDER BY id ASC`
+          )
+          .all(currentTask.batch_id, currentTask.creator_id, stagingTaskId) as Array<{
+          id: number;
+          source: string;
+          expected_remote_filename: string;
+        }>;
+        const collidingSiblingIds = siblingRows
+          .filter(
+            (row) =>
+              buildStagingBatchFilenameKey(
+                currentTask.batch_id,
+                row.source,
+                Number(currentTask.creator_id),
+                row.expected_remote_filename
+              ) === targetFilenameKey
+          )
+          .map((row) => Number(row.id));
+        if (collidingSiblingIds.length > 0) {
+          const allIds = [stagingTaskId, ...collidingSiblingIds].sort((a, b) => a - b);
+          throw new SafeArchiveUnpackError(
+            `批次 ${currentTask.batch_id} 中存在多个非取消暂存任务（${allIds.map((id) => `#${id}`).join('、')}）共用同一远端文件名「${currentTask.expected_remote_filename}」，无法自动归属；已阻断自动批次解包以免误核销，请取消歧义任务或改用手工纯本地解包后人工核对。`,
+            'AMBIGUOUS_STAGING_TARGET',
             409
           );
         }

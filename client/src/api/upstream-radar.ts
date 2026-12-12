@@ -769,6 +769,14 @@ export interface ScannedStagingArchiveItem {
   existingJobStatus: string | null;
 }
 
+export interface ScannedAmbiguousTaskSummary {
+  taskId: number;
+  entryId: number;
+  sourceOrder: number | null;
+  entryTitle: string;
+  stagingStatus: string;
+}
+
 export interface ScannedManualArchiveItem {
   kind: 'manual';
   archivePath: string;
@@ -784,6 +792,12 @@ export interface ScannedManualArchiveItem {
   alreadyProcessed: boolean;
   existingJobId: number | null;
   existingJobStatus: string | null;
+  ambiguousTarget?: boolean;
+  ambiguousBatchId?: string;
+  ambiguousTaskIds?: number[];
+  ambiguousEntryIds?: number[];
+  ambiguousTasks?: ScannedAmbiguousTaskSummary[];
+  ambiguousReason?: string;
 }
 
 export interface UpstreamUnpackScanResult {
@@ -826,6 +840,21 @@ export async function fetchUpstreamStagingBatches(status?: string): Promise<{ ba
   return requestJson<{ batches: UpstreamStagingBatchView[] }>(`/api/admin/upstream-radar/staging/batches${qs}`);
 }
 
+export type AmbiguousStagingTargetReason = 'duplicate_in_request' | 'conflicts_with_existing_batch_task';
+
+export interface SkippedAmbiguousStagingTarget {
+  entryId: number;
+  entryKey: string;
+  creatorId: number;
+  creatorName: string;
+  source: string;
+  sourceOrder: number | null;
+  expectedRemoteFilename: string;
+  reason: AmbiguousStagingTargetReason;
+  conflictingTaskIds: number[];
+  conflictingEntryIds: number[];
+}
+
 export async function createOrAppendUpstreamStagingBatch(payload: {
   batchId?: string;
   entryIds?: number[];
@@ -839,6 +868,8 @@ export async function createOrAppendUpstreamStagingBatch(payload: {
   createdCount: number;
   skippedActiveCount: number;
   skippedIneligibleCount?: number;
+  skippedAmbiguousTargetCount?: number;
+  skippedAmbiguousTargets?: SkippedAmbiguousStagingTarget[];
   creatorCount: number;
 }> {
   return requestJson('/api/admin/upstream-radar/staging/batches', {

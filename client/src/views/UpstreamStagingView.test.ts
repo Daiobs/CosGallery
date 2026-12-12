@@ -1839,4 +1839,119 @@ describe('UpstreamStagingView', () => {
 
     wrapper.unmount();
   });
+
+  it('§4.3: surfaces ambiguous same-order scan items with warning badge, disables manual auto-selection, and excludes them from unpack-all', async () => {
+    apiMocks.fetchCreatorReconciliation.mockResolvedValue({
+      source: 'ecytt',
+      subscriptionId: 101,
+      creatorId: 11,
+      creatorName: 'SynthAlpha',
+      buckets: {
+        netMissing: [
+          {
+            entryId: 9263,
+            entryKey: 'ord:263#c:11111111',
+            sourceOrder: 263,
+            sourceOrderLabel: 'NO.263',
+            rawTitle: 'NO.263 黑丝旗袍 [45P 310MB]',
+            cleanTitle: '黑丝旗袍',
+            mediaSummary: '45P 310MB',
+            stagingStatus: null
+          }
+        ],
+        likelyOwnedUnaccepted: [],
+        confirmedSatisfied: [],
+        ignored: []
+      }
+    });
+    apiMocks.scanUpstreamUnpackInbox.mockResolvedValue({
+      unpackInboxRoot: 'R:\\cos原始压缩包',
+      exists: true,
+      stagingItems: [
+        {
+          kind: 'staging',
+          stagingTaskId: 904,
+          batchId: '2026-12-10-b01',
+          subscriptionId: 101,
+          entryId: 264,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          creatorDirName: 'SynthAlpha',
+          source: 'ecytt',
+          sourceOrder: 264,
+          entryTitle: 'Synthetic Set 264',
+          archivePath: 'R:\\cos原始压缩包\\2026-12-10-b01\\ecytt__SynthAlpha\\264',
+          relativePath: '2026-12-10-b01/ecytt__SynthAlpha/264',
+          archiveName: '264',
+          size: 2048000,
+          mtimeMs: 1700000000000,
+          magicFormat: '7z',
+          stagingStatus: 'staged',
+          alreadyProcessed: false,
+          existingJobId: null,
+          existingJobStatus: null
+        }
+      ],
+      manualItems: [
+        {
+          kind: 'manual',
+          archivePath: 'R:\\cos原始压缩包\\2026-12-10-b01\\ecytt__SynthAlpha\\263',
+          relativePath: '2026-12-10-b01/ecytt__SynthAlpha/263',
+          archiveName: '263',
+          size: 1024000,
+          mtimeMs: 1700000000000,
+          magicFormat: '7z',
+          inferredSource: 'ecytt',
+          inferredCreatorDirName: 'SynthAlpha',
+          inferredCreatorId: 11,
+          inferredCreatorName: 'SynthAlpha',
+          alreadyProcessed: false,
+          existingJobId: null,
+          existingJobStatus: null,
+          ambiguousTarget: true,
+          ambiguousBatchId: '2026-12-10-b01',
+          ambiguousTaskIds: [901, 902],
+          ambiguousEntryIds: [9263, 9264],
+          ambiguousTasks: [
+            { taskId: 901, entryId: 9263, sourceOrder: 263, entryTitle: '黑丝旗袍', stagingStatus: 'staged' },
+            { taskId: 902, entryId: 9264, sourceOrder: 263, entryTitle: '白丝女仆', stagingStatus: 'staged' }
+          ],
+          ambiguousReason: '批次 2026-12-10-b01 中存在 2 条非取消暂存任务（#901、#902）共用目标文件名「263」，已禁止自动按批次匹配与核销。'
+        }
+      ],
+      ignoredItems: []
+    });
+
+    const { wrapper } = await mountStagingView();
+    await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
+    await flushPromises();
+
+    // Top notice surfaces the ambiguous conflict count
+    expect(wrapper.get('[data-test="staging-drawer-notice"]').text()).toContain('含 1 个同号/同名冲突包');
+
+    // Ambiguous badge & warning detail render cleanly with colliding task IDs & titles
+    expect(wrapper.get('[data-test="scan-manual-ambiguous-badge"]').text()).toContain('同号/同名冲突');
+    const warning = wrapper.get('[data-test="scan-manual-ambiguous-warning"]').text();
+    expect(warning).toContain('#901');
+    expect(warning).toContain('#902');
+    expect(warning).toContain('黑丝旗袍');
+    expect(warning).toContain('白丝女仆');
+
+    // Even when reconciliation returns only 1 unscheduled entry for NO.263, manual entry select MUST stay at 0 (no auto-match!)
+    const entrySelect = wrapper.get('[data-test="manual-entry-select"]').element as HTMLSelectElement;
+    expect(entrySelect.value).toBe('0');
+    expect(wrapper.find('[data-test="manual-entry-auto-match-hint"]').exists()).toBe(false);
+
+    // Unpack-all processes ONLY the unambiguous staging item (264), NEVER the ambiguous 263 archive
+    await wrapper.get('[data-test="unpack-all-staging-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledTimes(1);
+    expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledWith({
+      mode: 'staging',
+      stagingTaskId: 904,
+      archivePath: 'R:\\cos原始压缩包\\2026-12-10-b01\\ecytt__SynthAlpha\\264'
+    });
+
+    wrapper.unmount();
+  });
 });
