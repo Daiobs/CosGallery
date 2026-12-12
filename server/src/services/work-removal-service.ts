@@ -75,6 +75,71 @@ const within = (root: string, target: string) => {
   );
 };
 const normalized = (value: string) => value.split(path.sep).join('/');
+const GEORGIAN_MKHEDRULI = /[\u10D0-\u10FA\u10FD-\u10FF]/;
+const resolveCandidateRelativePath = (
+  resolvedRoot: string,
+  value: string,
+  isWin32: boolean,
+): string | null => {
+  if (!value || value.includes('\0')) return null;
+  if (isWin32) {
+    const winRoot = path.win32.resolve(resolvedRoot);
+    const target = path.win32.resolve(winRoot, value);
+    const rel = path.win32.relative(winRoot, target);
+    if (
+      !rel ||
+      rel === '.' ||
+      rel === '..' ||
+      rel.startsWith('..\\') ||
+      path.win32.isAbsolute(rel)
+    ) {
+      return null;
+    }
+    return rel.replaceAll('\\', '/');
+  }
+  const slashRoot = resolvedRoot.split(path.sep).join('/');
+  const posixRoot = slashRoot.startsWith('/') ? slashRoot : `/${slashRoot}`;
+  const target = path.posix.resolve(posixRoot, value);
+  const rel = path.posix.relative(posixRoot, target);
+  if (
+    !rel ||
+    rel === '.' ||
+    rel === '..' ||
+    rel.startsWith('../') ||
+    path.posix.isAbsolute(rel)
+  ) {
+    return null;
+  }
+  return rel;
+};
+const isNonAsciiCaseFoldable = (char: string): boolean =>
+  (char.codePointAt(0) ?? 0) > 0x7f &&
+  (char.toLowerCase() !== char.toUpperCase() || GEORGIAN_MKHEDRULI.test(char));
+export const buildWindowsNonAsciiLikePattern = (prefix: string): string | null => {
+  let hasNonAsciiCaseFold = false;
+  let pattern = '';
+  let lastWasWildcardPercent = false;
+  for (const char of prefix) {
+    if (isNonAsciiCaseFoldable(char)) {
+      hasNonAsciiCaseFold = true;
+      if ([...char.toLowerCase()].length === 1) {
+        pattern += '_';
+        lastWasWildcardPercent = false;
+      } else if (!lastWasWildcardPercent) {
+        pattern += '%';
+        lastWasWildcardPercent = true;
+      }
+    } else if (char === '!' || char === '%' || char === '_') {
+      pattern += `!${char}`;
+      lastWasWildcardPercent = false;
+    } else {
+      pattern += char;
+      lastWasWildcardPercent = false;
+    }
+  }
+  if (!hasNonAsciiCaseFold) return null;
+  return lastWasWildcardPercent ? pattern : `${pattern}%`;
+};
 
 export class WorkRemovalService {
   constructor(
@@ -322,35 +387,84 @@ export class WorkRemovalService {
     const locals = this.rows(
       'SELECT id,work_id,absolute_path FROM archive_catalog_local_works ORDER BY id',
     );
-    const ownPaths = locals
-      .filter((l) => l.work_id === workId)
-      .map((l) => key(l.absolute_path));
+    const ownLocals = locals.filter((l) => l.work_id === workId);
+    const ownPaths = ownLocals.map((l) => key(l.absolute_path));
     const ownedIds = `SELECT pi.image_id FROM post_items pi JOIN archive_catalog_local_works l ON l.post_id=pi.post_id WHERE l.work_id=?
       UNION SELECT m.image_id FROM media_trash_entries m JOIN archive_catalog_local_works l ON l.post_id=m.post_id WHERE l.work_id=?`;
-    const pathImages: Row[] = [];
-    const filterByVolume = volumeId !== undefined && tableHasColumn(this.database(), 'folders', 'volume_id');
-    for (const absolute of ownPaths) {
-      const prefix =
-        normalized(path.relative(volumeRoot, absolute)) + '/';
-      pathImages.push(
-        ...(filterByVolume
-          ? this.rows(
-              `SELECT i.id, i.relative_path
-               FROM images i
-               JOIN folders f ON f.id = i.folder_id
-               WHERE f.volume_id = ? AND substr(i.relative_path,1,?) ${process.platform === 'win32' ? 'COLLATE NOCASE' : ''}=?
-               ORDER BY i.id`,
-              volumeId,
-              prefix.length,
-              prefix,
-            )
-          : this.rows(
-              `SELECT id,relative_path FROM images WHERE substr(relative_path,1,?) ${process.platform === 'win32' ? 'COLLATE NOCASE' : ''}=? ORDER BY id`,
-              prefix.length,
-              prefix,
-            )),
+    const db = this.database();
+    const pathImagesById = new Map<number, Row>();
+    const filterByVolume =
+      volumeId !== undefined && tableHasColumn(db, 'folders', 'volume_id');
+    const isWin32 = process.platform === 'win32';
+    const resolvedRoot = path.resolve(volumeRoot);
+    for (const local of ownLocals) {
+      const absolute = path.resolve(local.absolute_path);
+      const relativeDir = resolveCandidateRelativePath(
+        resolvedRoot,
+        normalized(path.relative(resolvedRoot, absolute)),
+        isWin32,
       );
+      if (!relativeDir) continue;
+      const prefix = `${relativeDir}/`;
+      const comparePrefix = isWin32 ? prefix.toLowerCase() : prefix;
+      const col = filterByVolume ? 'i.relative_path' : 'relative_path';
+      const conditions: string[] = [];
+      const params: (string | number)[] = [];
+      if (filterByVolume) {
+        params.push(PRIMARY_VOLUME_ID, volumeId);
+      }
+      if (isWin32) {
+        // Compute prefix length in SQLite code points via length(?) instead of JS UTF-16 length.
+        conditions.push(`lower(substr(${col},1,length(?)))=lower(?)`);
+        params.push(prefix, prefix);
+        const nonAsciiLike = buildWindowsNonAsciiLikePattern(prefix);
+        if (nonAsciiLike) {
+          conditions.push(`lower(${col}) LIKE lower(?) ESCAPE '!'`);
+          params.push(nonAsciiLike);
+        }
+        conditions.push(
+          `instr(${col},char(92))>0`,
+          `instr(${col},'./')>0`,
+          `instr(${col},'//')>0`,
+          `${col} GLOB '/*'`,
+          `${col} GLOB '?:*'`,
+          `instr(${col},'K')>0`,
+          `instr(${col},'İ')>0`,
+        );
+      } else {
+        conditions.push(`substr(${col},1,length(?))=?`);
+        params.push(prefix, prefix);
+        conditions.push(
+          `instr(${col},'./')>0`,
+          `instr(${col},'//')>0`,
+          `${col} GLOB '/*'`,
+        );
+      }
+      const sql = filterByVolume
+        ? `SELECT i.id, i.relative_path
+           FROM images i
+           LEFT JOIN folders f ON f.id = i.folder_id
+           WHERE COALESCE(f.volume_id, ?) = ? AND (${conditions.join(' OR ')})`
+        : `SELECT id,relative_path
+           FROM images
+           WHERE ${conditions.join(' OR ')}`;
+      const candidates = db
+        .prepare(sql)
+        .iterate(...params) as unknown as Iterable<Row>;
+      for (const row of candidates) {
+        const candidate = resolveCandidateRelativePath(
+          resolvedRoot,
+          String(row.relative_path ?? ''),
+          isWin32,
+        );
+        if (!candidate) continue;
+        const comparable = isWin32 ? candidate.toLowerCase() : candidate;
+        if (comparable.startsWith(comparePrefix)) {
+          pathImagesById.set(Number(row.id), row);
+        }
+      }
     }
+    const pathImages = [...pathImagesById.values()];
     return {
       sources: this.rows(
         'SELECT id,work_id,is_active FROM archive_catalog_source_works WHERE work_id=? ORDER BY id',
