@@ -109,10 +109,52 @@ function snapshotCreators(database: DatabaseSync, creatorIds: number[]): string 
   })));
 }
 
-async function writeWork(galleryRoot: string, creatorName: string, folderName: string): Promise<void> {
+let indexedWorkSeq = 0;
+
+async function writeWork(
+  database: DatabaseSync,
+  galleryRoot: string,
+  creatorName: string,
+  folderName: string
+): Promise<void> {
   const workPath = path.join(galleryRoot, creatorName, folderName);
   await fs.mkdir(workPath, { recursive: true });
   await fs.writeFile(path.join(workPath, '01.jpg'), 'synthetic-image');
+  const resolvedGalleryRoot = path.resolve(galleryRoot);
+  database.prepare(
+    `UPDATE storage_volumes
+     SET root_path = ?, canonical_root_key = ?
+     WHERE id = 1 AND root_path = '__PENDING_PRIMARY_BOOTSTRAP__'`
+  ).run(resolvedGalleryRoot, resolvedGalleryRoot.toLowerCase());
+  const existingOwner = database.prepare(
+    "SELECT id FROM folders WHERE folder_path = ? AND volume_id = 1 AND role = 'normal'"
+  ).get(creatorName) as { id: number } | undefined;
+  const ownerFolderId = existingOwner?.id ?? Number(
+    database.prepare(
+      "INSERT INTO folders(slug, name, folder_path, volume_id, role) VALUES (?, ?, ?, 1, 'normal')"
+    ).run(`owner-${++indexedWorkSeq}`, creatorName, creatorName).lastInsertRowid
+  );
+  const workSourcePath = `${creatorName}/${folderName}`;
+  const workFolderId = Number(
+    database.prepare(
+      "INSERT INTO folders(slug, name, folder_path, volume_id, role, carousel_owner_folder_id) VALUES (?, ?, ?, 1, 'carousel_source', ?)"
+    ).run(`work-${++indexedWorkSeq}`, folderName, workSourcePath, ownerFolderId).lastInsertRowid
+  );
+  const postId = Number(
+    database.prepare(
+      "INSERT INTO posts(folder_id, source_path, post_type, sort_timestamp) VALUES (?, ?, 'single', 1700000000000)"
+    ).run(ownerFolderId, workSourcePath).lastInsertRowid
+  );
+  const imageId = Number(
+    database.prepare(
+      `INSERT INTO images(
+         folder_id, filename, extension, relative_path, absolute_path, file_size,
+         width, height, media_type, mime_type, checksum_or_fingerprint, mtime_ms,
+         first_seen_at, sort_timestamp, thumbnail_path, preview_path
+       ) VALUES (?, '01.jpg', 'jpg', ?, ?, 15, 1, 1, 'image', 'image/jpeg', ?, 1000, '2026-09-03', 1700000000000, 't.webp', 'p.webp')`
+    ).run(workFolderId, `${workSourcePath}/01.jpg`, path.join(workPath, '01.jpg'), `fp-${++indexedWorkSeq}`).lastInsertRowid
+  );
+  database.prepare('INSERT INTO post_items(post_id, image_id, position) VALUES (?, ?, 1)').run(postId, imageId);
 }
 
 async function seedThreeCreators(
@@ -170,9 +212,9 @@ async function seedThreeCreators(
     c: creatorId(database, 'Creator C')
   };
   await Promise.all([
-    writeWork(galleryRoot, 'Creator A', 'Creator A NO.001 已有作品'),
-    writeWork(galleryRoot, 'Creator B', 'Creator B NO.001 稳定作品'),
-    writeWork(galleryRoot, 'Creator C', 'Creator C NO.001 原始名称')
+    writeWork(database, galleryRoot, 'Creator A', 'Creator A NO.001 已有作品'),
+    writeWork(database, galleryRoot, 'Creator B', 'Creator B NO.001 稳定作品'),
+    writeWork(database, galleryRoot, 'Creator C', 'Creator C NO.001 原始名称')
   ]);
   await catalog.reconcileLocalRoot(galleryRoot);
   return ids;
@@ -233,7 +275,7 @@ describe('creator-scoped archive ledger isolation', () => {
        WHERE local_folders.creator_id = ? AND local_works.parsed_source_order = 1`
     ).get(ids.a);
 
-    await writeWork(galleryRoot, 'Creator A', 'Creator A NO.002 新增作品');
+    await writeWork(database, galleryRoot, 'Creator A', 'Creator A NO.002 新增作品');
     const pipeline = new ArchiveCatalogPipelineService(database);
     const first = await pipeline.refreshAfterCreatorGalleryScan({
       galleryRoot,

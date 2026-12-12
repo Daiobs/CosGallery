@@ -36,6 +36,7 @@ import { isWorkTitleCandidate } from '../utils/work-title-candidate.js';
 import { checkedIdentityEvidence, completeIdentityDirectory, directoryCreatorNames, isCostuanNameVariant,
   type CostuanIdentityInput, type CostuanIdentityVerification } from './costuan-identity-evidence.js';
 import {directShareDeliverySchema} from './archive-baidu-delivery.js';
+import { localWorkHasUsableIndexedMediaSql } from './archive-local-fulfillment-service.js';
 import {CostuanRangeReviewStore} from './costuan-range-review-store.js';
 import {costuanRangeReviewSchema} from './costuan-range-review.js';
 import { analyzeCostuanRangeInput, CostuanRangeDirectoryReviewRequired } from './costuan-directory-coverage.js';
@@ -718,10 +719,11 @@ export class ArchiveCatalogService {
         }
         ensureReadableDirectory(root);ensureReadableDirectory(directory);
         const rows=this.database.prepare(`SELECT l.work_id,l.relative_path,l.absolute_path,l.match_status,w.creator_id,
+          l.image_count,l.video_count,
           EXISTS(SELECT 1 FROM archive_catalog_work_decisions d WHERE d.local_work_id=l.id) AS explicit_identity
           FROM archive_catalog_local_works l LEFT JOIN archive_catalog_works w ON w.id=l.work_id
           WHERE l.local_creator_folder_id=? AND l.is_active=1`).all(bridge.id) as Array<{
-          work_id:number|null;relative_path:string;absolute_path:string;match_status:string;creator_id:number|null;explicit_identity:number}>;
+          work_id:number|null;relative_path:string;absolute_path:string;match_status:string;creator_id:number|null;image_count:number;video_count:number;explicit_identity:number}>;
         for (const row of rows) {
           // An unresolved registered local work is unknown, not permission to
           // assume an empty local set or infer its source from title/NO alone.
@@ -732,7 +734,7 @@ export class ArchiveCatalogService {
             || row.creator_id!==creatorId || (!row.explicit_identity && confirmed.has(row.work_id))) throw new Error('本地作品身份、唯一关系或安全路径不明确');
           let current=directory;
           for (const segment of relative.split(path.sep)) {current=path.join(current,segment);ensureReadableDirectory(current);}
-          if (!readdirSync(absolute).length) throw new Error('已关联作品目录为空，当前本地状态需重新确认');
+          if (!readdirSync(absolute).length || row.image_count + row.video_count <= 0) throw new Error('已关联作品目录为空或缺少可用媒体，当前本地状态需重新确认');
           if(!row.explicit_identity) confirmed.add(row.work_id);
         }
       }
@@ -1668,8 +1670,16 @@ export class ArchiveCatalogService {
 
           let status: MatchStatus;
           let workId: number | null = null;
+          const hasObservedMediaFiles = workSnapshot.imageCount + workSnapshot.videoCount > 0;
           if (titleReviewRequired) {
             status = 'ambiguous';
+            result.ambiguousWorks += 1;
+          } else if (matches.length > 0 && !hasObservedMediaFiles) {
+            // An empty or attachment-only directory lacks usable media evidence: hold candidate
+            // works for review so it neither auto-fulfills tasks nor triggers blind redownload.
+            status = 'ambiguous';
+            titleReviewWorkIds = matches.map(work => work.work_id);
+            matchMethod = 'empty-directory-media-review';
             result.ambiguousWorks += 1;
           } else if (matches.length === 1 && !claimedWorkIds.has(matches[0].work_id)) {
             status = 'matched';
@@ -1765,7 +1775,8 @@ export class ArchiveCatalogService {
          local_works.folder_name,
          local_works.relative_path,
          local_works.parsed_source_order,
-         local_works.match_status
+         local_works.match_status,
+         ${localWorkHasUsableIndexedMediaSql('local_works', 'local_folders')} AS has_usable_media
        FROM archive_catalog_local_works local_works
        JOIN archive_catalog_local_creator_folders local_folders
          ON local_folders.id = local_works.local_creator_folder_id
@@ -1779,6 +1790,7 @@ export class ArchiveCatalogService {
       relative_path: string;
       parsed_source_order: number | null;
       match_status: MatchStatus;
+      has_usable_media: number;
     }>;
     const unresolvedCreatorFolders = this.database.prepare(
       `SELECT folder_name, relative_path, match_status
@@ -1812,7 +1824,13 @@ export class ArchiveCatalogService {
       const remote = remoteByCreator.get(creator.id) ?? [];
       const local = localByCreator.get(creator.id) ?? [];
       if (remote.length === 0 && local.length === 0) continue;
-      const matchedWorkIds = new Set(local.flatMap((row) => row.work_id === null ? [] : [row.work_id]));
+      const matchedWorkIds = new Set(
+        local.flatMap((row) =>
+          row.work_id !== null && row.match_status === 'matched' && row.has_usable_media === 1
+            ? [row.work_id]
+            : []
+        )
+      );
       reports.push({
         creatorId: creator.id,
         creatorName: creator.canonical_name,

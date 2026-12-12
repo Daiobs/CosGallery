@@ -33,11 +33,28 @@ async function fixture() {
       'historical-download',5,'historical-error','2024-01-01','2024-01-04')`).run(id, id, `${id}.7z`);
   }
   for (const creatorId of [1, 2]) {
-    db.prepare(`INSERT INTO archive_catalog_local_creator_folders(id,creator_id,root_path,relative_path,absolute_path,folder_name,
-      match_status,is_active,scanned_at) VALUES(?,?,? ,?,?,?,'matched',1,'2024-01-01')`)
-      .run(creatorId, creatorId, root, `creator-${creatorId}`, path.join(root, `creator-${creatorId}`), `creator-${creatorId}`);
+    const galleryFolderId = Number(db.prepare(
+      "INSERT INTO folders(slug,name,folder_path,volume_id,role) VALUES(?,?,?,1,'normal')"
+    ).run(`creator-${creatorId}`, `creator-${creatorId}`, `creator-${creatorId}`).lastInsertRowid);
+    db.prepare(`INSERT INTO archive_catalog_local_creator_folders(id,gallery_folder_id,creator_id,root_path,relative_path,absolute_path,folder_name,
+      match_status,is_active,scanned_at) VALUES(?,?,?,?,?,?,?,'matched',1,'2024-01-01')`)
+      .run(creatorId, galleryFolderId, creatorId, root, `creator-${creatorId}`, path.join(root, `creator-${creatorId}`), `creator-${creatorId}`);
   }
   for (const [id, creatorId] of [[1, 1], [2, 1], [3, 2]]) {
+    const workSourcePath = `creator-${creatorId}/work-${id}`;
+    const ownerFolder = db.prepare('SELECT gallery_folder_id FROM archive_catalog_local_creator_folders WHERE id=?')
+      .get(creatorId) as { gallery_folder_id: number };
+    const workFolderId = Number(db.prepare(
+      "INSERT INTO folders(slug,name,folder_path,volume_id,role,carousel_owner_folder_id) VALUES(?,?,?,1,'carousel_source',?)"
+    ).run(`work-${id}`, `work-${id}`, workSourcePath, ownerFolder.gallery_folder_id).lastInsertRowid);
+    const postId = Number(db.prepare(
+      "INSERT INTO posts(folder_id,source_path,post_type,sort_timestamp) VALUES(?,?,'single',1700000000000)"
+    ).run(ownerFolder.gallery_folder_id, workSourcePath).lastInsertRowid);
+    const imageId = Number(db.prepare(
+      `INSERT INTO images(folder_id,filename,extension,relative_path,absolute_path,file_size,width,height,media_type,mime_type,checksum_or_fingerprint,mtime_ms,first_seen_at,sort_timestamp,thumbnail_path,preview_path)
+       VALUES(?,'01.jpg','jpg',?,?,100,1,1,'image','image/jpeg',?,1000,'2024-01-01',1700000000000,'t.webp','p.webp')`
+    ).run(workFolderId, `${workSourcePath}/01.jpg`, path.join(root, `creator-${creatorId}`, `work-${id}`, '01.jpg'), `fp-${id}`).lastInsertRowid);
+    db.prepare('INSERT INTO post_items(post_id,image_id,position) VALUES(?,?,1)').run(postId, imageId);
     db.prepare(`INSERT INTO archive_catalog_local_works(id,local_creator_folder_id,work_id,relative_path,absolute_path,folder_name,
       image_count,total_bytes,match_status,is_active,scanned_at) VALUES(?,?,?,?,?,?,1,100,'matched',1,'2024-01-01')`)
       .run(id, creatorId, id, `work-${id}`, path.join(root, `creator-${creatorId}`, `work-${id}`), `work-${id}`);
