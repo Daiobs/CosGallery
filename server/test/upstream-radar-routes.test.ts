@@ -205,6 +205,11 @@ describe('upstream-radar HTTP routes: validation, error mapping & summary/config
       },
       {
         method: 'POST',
+        path: '/api/admin/upstream-radar/staging/tasks/resolve-intent',
+        body: { taskIds: [1], resolution: 'confirm_cancel' }
+      },
+      {
+        method: 'POST',
         path: '/api/admin/upstream-radar/staging/deliveries/1/invalidate',
         body: {}
       },

@@ -31,26 +31,65 @@
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <button
-            v-if="batch.counts.failed > 0 || batch.counts.claimed > 0"
+            v-if="retryableFailedCount(batch) > 0"
             type="button"
             class="btn-ghost px-2 py-0.5 text-xs"
             :disabled="working"
+            :title="
+              hasProtectedInFlightTasks(batch)
+                ? '仅重试可安全重排的失败任务；插件领取中或含未决转存意图的任务将原样保留以等待回执核对'
+                : '重新排队失败任务等待插件转存'
+            "
             :data-test="`retry-batch-${batch.id}`"
-            @click="$emit('retry-batch', batch.id)"
+            @click="!working && $emit('retry-batch', batch.id)"
           >
-            重试失败/释放卡住 ({{ batch.counts.failed + batch.counts.claimed }})
+            重试失败项 ({{ retryableFailedCount(batch) }})
           </button>
           <button
-            v-if="canCancelBatch(batch)"
+            v-if="expiredClaimedCount(batch) > 0"
             type="button"
-            class="btn-ghost px-2 py-0.5 text-xs text-red-600 dark:text-red-400"
+            class="btn-ghost px-2 py-0.5 text-xs text-amber-700 dark:text-amber-300"
             :disabled="working"
-            :data-test="`cancel-batch-${batch.id}`"
-            @click="$emit('cancel-batch', batch.id)"
+            title="仅释放超过租约时限且未登记云端转存意图的卡住领取任务；含未决转存意图的任务仍会保留以便核对"
+            :data-test="`release-stuck-batch-${batch.id}`"
+            @click="!working && $emit('release-stuck-batch', batch.id)"
           >
-            取消批次
+            释放已过期卡住任务 ({{ expiredClaimedCount(batch) }})
+          </button>
+          <button
+            v-if="canShowCancelBatch(batch)"
+            type="button"
+            class="btn-ghost px-2 py-0.5 text-xs"
+            :class="
+              cancellableBatchTaskCount(batch) === 0
+                ? 'cursor-not-allowed text-muted opacity-55'
+                : 'text-red-600 dark:text-red-400'
+            "
+            :disabled="working || cancellableBatchTaskCount(batch) === 0"
+            :title="cancelBatchTooltip(batch)"
+            :data-test="`cancel-batch-${batch.id}`"
+            @click="!working && cancellableBatchTaskCount(batch) > 0 && $emit('cancel-batch', batch.id)"
+          >
+            {{ cancelBatchLabel(batch) }}
           </button>
         </div>
+      </div>
+
+      <!-- In-flight / Unresolved Save-Intent Reconciliation Protection Callout -->
+      <div
+        v-if="hasProtectedInFlightTasks(batch)"
+        class="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-[0.72rem] text-sky-900 dark:text-sky-200"
+        :data-test="`batch-inflight-protection-${batch.id}`"
+      >
+        <template v-if="unresolvedIntentCount(batch) > 0 && batch.counts.claimed > 0">
+          本批包含 {{ unresolvedIntentCount(batch) }} 条已登记云端转存意图的待核对任务（当前插件领取中 {{ batch.counts.claimed }} 条）：重试或取消批次会自动保留其租约与外部转存证据，不会假装撤回云端操作；请等待插件回执，若插件已中断可核对百度网盘实际文件后在下方明细执行人工核对处置。
+        </template>
+        <template v-else-if="unresolvedIntentCount(batch) > 0">
+          本批包含 {{ unresolvedIntentCount(batch) }} 条含未决云端转存意图的待核对任务（当前无插件领取中任务）：系统已保留其外部转存证据，重试或取消批次不会清除；请先核对百度网盘对应目录是否已落盘，再在下方明细选择「核对已转存」「确认未转存（重排）」或「确认未转存（移出）」。
+        </template>
+        <template v-else>
+          本批有 {{ batch.counts.claimed }} 条任务正由浏览器插件领取处理中：重试失败或取消批次会自动保留这些任务及其租约，等待插件回执完成后再更新状态。
+        </template>
       </div>
 
       <!-- 4-Step Progress Strip driven by batch.counts + liveStagingItems -->
@@ -133,6 +172,13 @@
               >
                 {{ task.status === 'failed' ? '转存失败' : task.status === 'claimed' ? '领取中' : '待转存' }}
               </span>
+              <span
+                v-if="task.hasUnresolvedSaveIntent"
+                class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[0.66rem] font-semibold text-amber-800 dark:text-amber-200"
+                :data-test="`attention-task-intent-badge-${task.taskId}`"
+              >
+                已登记转存意图（待核对）
+              </span>
               <span class="font-medium">{{ task.creatorName }}</span>
               <span class="rounded bg-surface-hover px-1.5 py-0.5 font-mono text-[0.68rem]">
                 {{ formatAttentionOrder(task) }}
@@ -147,7 +193,44 @@
               {{ task.lastError }}
             </p>
           </div>
+          <div
+            v-if="task.hasUnresolvedSaveIntent"
+            class="flex flex-wrap items-center gap-1"
+            :data-test="`unresolved-intent-actions-${task.taskId}`"
+          >
+            <button
+              type="button"
+              class="btn-ghost shrink-0 px-2 py-0.5 text-[0.7rem] text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300"
+              :disabled="working"
+              title="确认已在百度网盘看到该压缩包后，标为已暂存并保留原意图证据，随后可直接下载与安全解包"
+              :data-test="`resolve-intent-staged-${task.taskId}`"
+              @click="!working && $emit('resolve-intent-task', { taskId: task.taskId, resolution: 'mark_staged' })"
+            >
+              核对已转存（标为已转存）
+            </button>
+            <button
+              type="button"
+              class="btn-ghost shrink-0 px-2 py-0.5 text-[0.7rem] text-amber-800 hover:bg-amber-500/10 dark:text-amber-200"
+              :disabled="working"
+              title="确认百度网盘未落盘后，清除旧意图并重排为待转存"
+              :data-test="`resolve-intent-requeue-${task.taskId}`"
+              @click="!working && $emit('resolve-intent-task', { taskId: task.taskId, resolution: 'confirm_not_saved_requeue' })"
+            >
+              确认未转存（重排）
+            </button>
+            <button
+              type="button"
+              class="btn-ghost shrink-0 px-2 py-0.5 text-[0.7rem] text-red-600 hover:bg-red-500/10 dark:text-red-400"
+              :disabled="working"
+              title="确认百度网盘未落盘后移出本批，保留原意图审计记录并释放条目回到追更雷达"
+              :data-test="`resolve-intent-cancel-${task.taskId}`"
+              @click="!working && $emit('resolve-intent-task', { taskId: task.taskId, resolution: 'confirm_cancel' })"
+            >
+              确认未转存（移出）
+            </button>
+          </div>
           <button
+            v-else
             type="button"
             class="btn-ghost shrink-0 px-2 py-0.5 text-[0.72rem]"
             :class="
@@ -158,11 +241,11 @@
             :disabled="working || task.status === 'claimed'"
             :title="
               task.status === 'claimed'
-                ? '插件正在转存本组任务，请等待本组回执完成或先点击「重试失败/释放卡住」后再移出'
+                ? '插件正在转存本组任务，已保留其领取租约，请等待本组回执完成后再操作'
                 : '从当前批次移出此条任务'
             "
             :data-test="`cancel-task-${task.taskId}`"
-            @click="task.status !== 'claimed' && $emit('cancel-task', task.taskId)"
+            @click="!working && task.status !== 'claimed' && $emit('cancel-task', task.taskId)"
           >
             {{ task.status === 'claimed' ? '插件转存中' : '移出此项' }}
           </button>
@@ -191,6 +274,13 @@
                   >
                     {{ task.status === 'claimed' ? '领取中' : '待转存' }}
                   </span>
+                  <span
+                    v-if="task.hasUnresolvedSaveIntent"
+                    class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[0.66rem] font-semibold text-amber-800 dark:text-amber-200"
+                    :data-test="`attention-task-intent-badge-${task.taskId}`"
+                  >
+                    已登记转存意图（待核对）
+                  </span>
                   <span class="font-medium">{{ task.creatorName }}</span>
                   <span class="rounded bg-surface-hover px-1.5 py-0.5 font-mono text-[0.68rem]">
                     {{ formatAttentionOrder(task) }}
@@ -198,7 +288,44 @@
                   <span class="truncate text-muted">{{ task.title }}</span>
                 </div>
               </div>
+              <div
+                v-if="task.hasUnresolvedSaveIntent"
+                class="flex flex-wrap items-center gap-1"
+                :data-test="`unresolved-intent-actions-${task.taskId}`"
+              >
+                <button
+                  type="button"
+                  class="btn-ghost shrink-0 px-2 py-0.5 text-[0.7rem] text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300"
+                  :disabled="working"
+                  title="确认已在百度网盘看到该压缩包后，标为已暂存并保留原意图证据，随后可直接下载与安全解包"
+                  :data-test="`resolve-intent-staged-${task.taskId}`"
+                  @click="!working && $emit('resolve-intent-task', { taskId: task.taskId, resolution: 'mark_staged' })"
+                >
+                  核对已转存（标为已转存）
+                </button>
+                <button
+                  type="button"
+                  class="btn-ghost shrink-0 px-2 py-0.5 text-[0.7rem] text-amber-800 hover:bg-amber-500/10 dark:text-amber-200"
+                  :disabled="working"
+                  title="确认百度网盘未落盘后，清除旧意图并重排为待转存"
+                  :data-test="`resolve-intent-requeue-${task.taskId}`"
+                  @click="!working && $emit('resolve-intent-task', { taskId: task.taskId, resolution: 'confirm_not_saved_requeue' })"
+                >
+                  确认未转存（重排）
+                </button>
+                <button
+                  type="button"
+                  class="btn-ghost shrink-0 px-2 py-0.5 text-[0.7rem] text-red-600 hover:bg-red-500/10 dark:text-red-400"
+                  :disabled="working"
+                  title="确认百度网盘未落盘后移出本批，保留原意图审计记录并释放条目回到追更雷达"
+                  :data-test="`resolve-intent-cancel-${task.taskId}`"
+                  @click="!working && $emit('resolve-intent-task', { taskId: task.taskId, resolution: 'confirm_cancel' })"
+                >
+                  确认未转存（移出）
+                </button>
+              </div>
               <button
+                v-else
                 type="button"
                 class="btn-ghost shrink-0 px-2 py-0.5 text-[0.72rem]"
                 :class="
@@ -209,11 +336,11 @@
                 :disabled="working || task.status === 'claimed'"
                 :title="
                   task.status === 'claimed'
-                    ? '插件正在转存本组任务，请等待本组回执完成或先点击「重试失败/释放卡住」后再移出'
+                    ? '插件正在转存本组任务，已保留其领取租约，请等待本组回执完成后再操作'
                     : '从当前批次移出此条任务'
                 "
                 :data-test="`cancel-task-${task.taskId}`"
-                @click="task.status !== 'claimed' && $emit('cancel-task', task.taskId)"
+                @click="!working && task.status !== 'claimed' && $emit('cancel-task', task.taskId)"
               >
                 {{ task.status === 'claimed' ? '插件转存中' : '移出此项' }}
               </button>
@@ -249,9 +376,9 @@
             class="btn-primary px-2.5 py-1 text-xs"
             :disabled="working"
             :data-test="`batch-card-retry-btn-${batch.id}`"
-            @click="$emit('retry-batch', batch.id)"
+            @click="!working && $emit('retry-batch', batch.id)"
           >
-            重试全部失败项
+            {{ unresolvedIntentCount(batch) > 0 ? `重试可重试失败项 (${retryableFailedCount(batch)})` : '重试全部失败项' }}
           </button>
           <button
             v-else-if="nextStepHint(batch).action === 'scan'"
@@ -259,7 +386,7 @@
             class="btn-primary px-2.5 py-1 text-xs"
             :disabled="working"
             :data-test="`batch-card-scan-btn-${batch.id}`"
-            @click="$emit('scan-inbox')"
+            @click="!working && $emit('scan-inbox')"
           >
             {{ scanning ? '扫描中...' : '扫描原始包区' }}
           </button>
@@ -269,7 +396,7 @@
             class="btn-primary px-2.5 py-1 text-xs"
             :disabled="working"
             :data-test="`batch-card-unpack-btn-${batch.id}`"
-            @click="$emit('unpack-all', batch.id)"
+            @click="!working && $emit('unpack-all', batch.id)"
           >
             一键解包本批全部（{{ batchUnprocessedCount(batch.id) }}）
           </button>
@@ -287,6 +414,12 @@
       <div class="flex flex-wrap gap-3 text-[0.7rem] text-muted">
         <span>待转存 {{ batch.counts.pending }}</span>
         <span>领取中 {{ batch.counts.claimed }}</span>
+        <span v-if="unresolvedIntentCount(batch) > 0" class="font-semibold text-amber-700 dark:text-amber-300">
+          待核对意图 {{ unresolvedIntentCount(batch) }}
+        </span>
+        <span v-if="expiredClaimedCount(batch) > 0" class="font-semibold text-amber-700 dark:text-amber-300">
+          已过期卡住 {{ expiredClaimedCount(batch) }}
+        </span>
         <span class="text-emerald-700 dark:text-emerald-300">已暂存 {{ batch.counts.staged }}</span>
         <span>已解包 {{ batch.counts.unpacked }}</span>
         <span class="text-emerald-700 dark:text-emerald-300">已入库 {{ batch.counts.ingested }}</span>
@@ -324,7 +457,11 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { RouterLink } from 'vue-router';
-import type { UpstreamStagingAttentionTask, UpstreamStagingBatchView } from '../../api/upstream-radar';
+import type {
+  UnresolvedIntentResolution,
+  UpstreamStagingAttentionTask,
+  UpstreamStagingBatchView
+} from '../../api/upstream-radar';
 import {
   batchStatusLabel,
   type BatchUnpackProgressState,
@@ -341,8 +478,10 @@ const props = defineProps<{
 
 defineEmits<{
   (e: 'retry-batch', batchId: string): void;
+  (e: 'release-stuck-batch', batchId: string): void;
   (e: 'cancel-batch', batchId: string): void;
   (e: 'cancel-task', taskId: number): void;
+  (e: 'resolve-intent-task', payload: { taskId: number; resolution: UnresolvedIntentResolution }): void;
   (e: 'scan-inbox'): void;
   (e: 'unpack-all', batchId: string): void;
   (e: 'stop-batch-unpack'): void;
@@ -360,12 +499,73 @@ function activeTotal(batch: UpstreamStagingBatchView): number {
   return Math.max(0, batch.counts.total - batch.counts.cancelled);
 }
 
-function canCancelBatch(batch: UpstreamStagingBatchView): boolean {
+function unresolvedIntentCount(batch: UpstreamStagingBatchView): number {
+  if (typeof batch.counts.unresolvedIntent === 'number') {
+    return batch.counts.unresolvedIntent;
+  }
+  return (batch.attentionTasks ?? []).filter((t) => Boolean(t.hasUnresolvedSaveIntent)).length;
+}
+
+function retryableFailedCount(batch: UpstreamStagingBatchView): number {
+  if (typeof batch.counts.retryableFailed === 'number') {
+    return batch.counts.retryableFailed;
+  }
+  const unresolvedFailed = (batch.attentionTasks ?? []).filter(
+    (t) => t.status === 'failed' && Boolean(t.hasUnresolvedSaveIntent)
+  ).length;
+  return Math.max(0, batch.counts.failed - unresolvedFailed);
+}
+
+function expiredClaimedCount(batch: UpstreamStagingBatchView): number {
+  if (typeof batch.counts.expiredClaimed === 'number') {
+    return batch.counts.expiredClaimed;
+  }
+  return (batch.attentionTasks ?? []).filter(
+    (t) => t.status === 'claimed' && Boolean(t.claimExpired) && !t.hasUnresolvedSaveIntent
+  ).length;
+}
+
+function hasProtectedInFlightTasks(batch: UpstreamStagingBatchView): boolean {
+  return batch.counts.claimed > 0 || unresolvedIntentCount(batch) > 0;
+}
+
+function hasStagedOrDownloadedToCancel(batch: UpstreamStagingBatchView): boolean {
+  return batch.counts.staged + batch.counts.downloaded > 0;
+}
+
+function cancellableBatchTaskCount(batch: UpstreamStagingBatchView): number {
+  return batch.counts.pending + retryableFailedCount(batch) + batch.counts.staged + batch.counts.downloaded;
+}
+
+function canShowCancelBatch(batch: UpstreamStagingBatchView): boolean {
   if (batch.counts.unpacking > 0) return false;
-  return (
-    ['open', 'staging', 'staged', 'downloaded'].includes(batch.status) &&
-    batch.counts.pending + batch.counts.claimed + batch.counts.staged + batch.counts.downloaded + batch.counts.failed > 0
-  );
+  if (!['open', 'staging', 'staged', 'downloaded'].includes(batch.status)) return false;
+  return cancellableBatchTaskCount(batch) > 0 || hasProtectedInFlightTasks(batch);
+}
+
+function cancelBatchLabel(batch: UpstreamStagingBatchView): string {
+  if (cancellableBatchTaskCount(batch) === 0) {
+    return batch.counts.claimed > 0 ? '转存中不可取消' : '含待核对意图不可取消';
+  }
+  if (hasStagedOrDownloadedToCancel(batch)) {
+    return '取消其余可取消项';
+  }
+  return hasProtectedInFlightTasks(batch) ? '取消未转存项' : '取消批次';
+}
+
+function cancelBatchTooltip(batch: UpstreamStagingBatchView): string {
+  if (cancellableBatchTaskCount(batch) === 0) {
+    return batch.counts.claimed > 0
+      ? '当前仅剩插件领取中或含未决转存意图的任务，已保留租约与证据等待回执核对，不可直接取消'
+      : '当前仅剩含未决云端转存意图的待核对任务，请先核对百度网盘实际结果并在下方明细执行人工核对处置，不可直接取消';
+  }
+  if (hasStagedOrDownloadedToCancel(batch)) {
+    return '将取消待转存、可重试失败及已暂存/已下载任务（不会删除已转存到网盘或已下载到本地的文件，对应条目将回到追更雷达）；插件领取中、含未决转存意图及已解包/已入库任务将保留';
+  }
+  if (hasProtectedInFlightTasks(batch)) {
+    return '仅取消未转存项（待转存与可重试失败任务）；插件领取中及含未决转存意图的任务将保留租约与证据，不会假装撤回云端操作';
+  }
+  return '取消当前批次中尚未进入转存/解包/入库的任务';
 }
 
 function batchLiveItems(batchId: string): LiveStagingArchiveItem[] {
@@ -490,6 +690,19 @@ function nextStepHint(batch: UpstreamStagingBatchView): {
 
   if (!transferSettled) {
     if (batch.counts.pending === 0 && batch.counts.claimed === 0 && batch.counts.failed > 0) {
+      const retryable = retryableFailedCount(batch);
+      if (retryable === 0) {
+        return {
+          message: `本批 ${batch.counts.failed} 条失败任务均含未决云端转存意图，请先核对百度网盘实际结果，再在上方明细执行人工核对处置，不可盲目重试。`,
+          action: 'none'
+        };
+      }
+      if (unresolvedIntentCount(batch) > 0) {
+        return {
+          message: `本批有 ${retryable} 条可安全重试失败项，另有 ${unresolvedIntentCount(batch)} 条含未决转存意图已保留待核对（可在上方明细人工核对处置）。`,
+          action: 'retry'
+        };
+      }
       return {
         message: `本批 ${batch.counts.failed} 条任务均转存失败，请查看上方失败原因后点击重试或移出。`,
         action: 'retry'
@@ -501,8 +714,18 @@ function nextStepHint(batch: UpstreamStagingBatchView): {
     };
   }
 
-  const failedSuffix =
-    batch.counts.failed > 0 ? `（另有 ${batch.counts.failed} 条转存失败，可在上方明细重试或移出）` : '';
+  const retryableFailed = retryableFailedCount(batch);
+  const unresolvedFailed = Math.max(0, batch.counts.failed - retryableFailed);
+  let failedSuffix = '';
+  if (batch.counts.failed > 0) {
+    if (unresolvedFailed > 0 && retryableFailed === 0) {
+      failedSuffix = `（另有 ${unresolvedFailed} 条失败项含未决转存意图，请核对网盘后在上方明细执行人工核对处置）`;
+    } else if (unresolvedFailed > 0) {
+      failedSuffix = `（另有 ${retryableFailed} 条可重试失败项与 ${unresolvedFailed} 条含未决转存意图待核对项，可在上方明细处置）`;
+    } else {
+      failedSuffix = `（另有 ${batch.counts.failed} 条转存失败，可在上方明细重试或移出）`;
+    }
+  }
 
   const readyToUnpack = batchUnprocessedCount(batch.id);
   if (readyToUnpack > 0) {
@@ -526,7 +749,10 @@ function nextStepHint(batch: UpstreamStagingBatchView): {
     batch.counts.failed > 0
   ) {
     return {
-      message: `其余 ${batch.counts.ingested} 套均已入库完成，仅剩 ${batch.counts.failed} 条失败项待重试或移出后即可完结本批。`,
+      message:
+        retryableFailed === 0 && unresolvedFailed > 0
+          ? `其余 ${batch.counts.ingested} 套均已入库完成，仅剩 ${unresolvedFailed} 条含未决转存意图的失败项，请核对网盘后在上方明细执行人工核对处置即可完结本批。`
+          : `其余 ${batch.counts.ingested} 套均已入库完成，仅剩 ${batch.counts.failed} 条失败项待重试或移出后即可完结本批。`,
       action: 'none'
     };
   }

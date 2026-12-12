@@ -597,6 +597,10 @@ export interface UpstreamStagingBatchCounts {
   ingested: number;
   failed: number;
   cancelled: number;
+  unresolvedIntent?: number;
+  retryableFailed?: number;
+  activeClaimed?: number;
+  expiredClaimed?: number;
 }
 
 export interface UpstreamStagingAttentionTask {
@@ -610,8 +614,56 @@ export interface UpstreamStagingAttentionTask {
   title: string;
   status: 'failed' | 'pending' | 'claimed';
   attemptCount: number;
+  claimedBy?: string | null;
+  claimedAt?: string | null;
+  intentAt?: string | null;
+  hasUnresolvedSaveIntent?: boolean;
+  claimExpired?: boolean;
   lastError: string | null;
   updatedAt: string;
+}
+
+export interface CancelUpstreamStagingBatchResult {
+  batch?: UpstreamStagingBatchView;
+  cancelledTaskCount: number;
+  cancelledCount?: number;
+  cancelledTaskIds?: number[];
+  skippedInFlightCount?: number;
+  skippedClaimedCount?: number;
+  skippedUnresolvedIntentCount?: number;
+  skippedUnpackedCount?: number;
+  skippedIngestedCount?: number;
+  skippedTaskIds?: number[];
+  skippedClaimedTaskIds?: number[];
+  skippedUnresolvedIntentTaskIds?: number[];
+  skippedUnpackedTaskIds?: number[];
+  skippedIngestedTaskIds?: number[];
+}
+
+export type UnresolvedIntentResolution = 'mark_staged' | 'confirm_not_saved_requeue' | 'confirm_cancel';
+
+export interface ResolveUnresolvedIntentTasksResult {
+  resolution: UnresolvedIntentResolution;
+  resolvedCount: number;
+  resolvedTaskIds?: number[];
+  skippedConflictCount?: number;
+  skippedConflictTaskIds?: number[];
+  batchIds?: string[];
+}
+
+export interface RetryUpstreamStagingTasksResult {
+  retriedCount: number;
+  retriedFailedCount?: number;
+  releasedStuckClaimCount?: number;
+  retriedTaskIds?: number[];
+  skippedClaimedCount?: number;
+  skippedUnresolvedIntentCount?: number;
+  skippedConflictCount?: number;
+  skippedClaimedTaskIds?: number[];
+  skippedUnresolvedIntentTaskIds?: number[];
+  skippedConflictTaskIds?: number[];
+  skippedTaskIds?: number[];
+  batchIds?: string[];
 }
 
 export interface UpstreamStagingBatchView {
@@ -798,7 +850,7 @@ export async function createOrAppendUpstreamStagingBatch(payload: {
 
 export async function cancelUpstreamStagingBatch(
   batchId: string
-): Promise<{ batch: UpstreamStagingBatchView; cancelledTaskCount: number }> {
+): Promise<CancelUpstreamStagingBatchResult> {
   return requestJson(`/api/admin/upstream-radar/staging/batches/${encodeURIComponent(batchId)}/cancel`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -809,7 +861,9 @@ export async function cancelUpstreamStagingBatch(
 export async function retryUpstreamStagingTasks(payload: {
   batchId?: string;
   taskIds?: number[];
-}): Promise<{ retriedCount: number; batchIds: string[] }> {
+  releaseStuckClaims?: boolean;
+  includeFailed?: boolean;
+}): Promise<RetryUpstreamStagingTasksResult> {
   return requestJson('/api/admin/upstream-radar/staging/tasks/retry', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -821,6 +875,18 @@ export async function cancelUpstreamStagingTasks(payload: {
   taskIds: number[];
 }): Promise<{ cancelledCount: number; batchIds: string[] }> {
   return requestJson('/api/admin/upstream-radar/staging/tasks/cancel', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+}
+
+export async function resolveUpstreamStagingIntentTasks(payload: {
+  taskIds: number[];
+  resolution: UnresolvedIntentResolution;
+  note?: string;
+}): Promise<ResolveUnresolvedIntentTasksResult> {
+  return requestJson('/api/admin/upstream-radar/staging/tasks/resolve-intent', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload)

@@ -157,8 +157,10 @@
         :scanning="scanning"
         :batch-unpack-progress="batchUnpackProgress"
         @retry-batch="handleRetryBatch"
+        @release-stuck-batch="handleReleaseStuckBatch"
         @cancel-batch="handleCancelBatch"
         @cancel-task="handleCancelTask"
+        @resolve-intent-task="handleResolveIntentTask"
         @scan-inbox="handleScanInbox"
         @unpack-all="handleUnpackAllStaging"
         @stop-batch-unpack="requestStopBatchUnpack"
@@ -234,13 +236,17 @@ import {
   fetchUpstreamUnpackSettings,
   invalidateUpstreamDelivery,
   removeUpstreamUnpackPassword,
+  resolveUpstreamStagingIntentTasks,
   retryUpstreamStagingTasks,
   retryUpstreamUnpackCleanup,
   saveUpstreamUnpackSettings,
   scanUpstreamUnpackInbox,
   validateUpstreamUnpackEnv,
+  type CancelUpstreamStagingBatchResult,
+  type RetryUpstreamStagingTasksResult,
   type ScannedManualArchiveItem,
   type ScannedStagingArchiveItem,
+  type UnresolvedIntentResolution,
   type UpstreamDeliveryCacheView,
   type UpstreamPasswordEntryView,
   type UpstreamStagingBatchView,
@@ -584,51 +590,223 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
   }
 }
 
+function formatRetryResultNotice(res: RetryUpstreamStagingTasksResult, releaseStuckClaims: boolean): string {
+  const retriedCount = res.retriedCount ?? 0;
+  const releasedCount = res.releasedStuckClaimCount ?? 0;
+  const retriedFailedCount = res.retriedFailedCount ?? Math.max(0, retriedCount - releasedCount);
+  const skippedClaimed = res.skippedClaimedCount ?? 0;
+  const skippedIntent = res.skippedUnresolvedIntentCount ?? 0;
+  const skippedConflict = res.skippedConflictCount ?? 0;
+
+  const skippedParts: string[] = [];
+  if (skippedClaimed > 0) {
+    skippedParts.push(
+      releaseStuckClaims
+        ? `保留 ${skippedClaimed} 条租约未过期的插件领取中任务`
+        : `保留 ${skippedClaimed} 条插件领取中任务`
+    );
+  }
+  if (skippedIntent > 0) {
+    skippedParts.push(`保留 ${skippedIntent} 条含未决云端转存意图任务（未清除租约与外部转存证据）`);
+  }
+  if (skippedConflict > 0) {
+    skippedParts.push(`跳过 ${skippedConflict} 条已有活跃任务的冲突项`);
+  }
+
+  let head: string;
+  if (releaseStuckClaims) {
+    if (releasedCount > 0 && retriedFailedCount > 0) {
+      head = `已释放 ${releasedCount} 条已过期卡住任务并重置 ${retriedFailedCount} 条失败任务为待转存`;
+    } else if (releasedCount > 0) {
+      head = `已释放 ${releasedCount} 条已过期卡住任务为待转存`;
+    } else if (retriedCount > 0) {
+      head = `已重置 ${retriedCount} 条可重试失败任务为待转存`;
+    } else {
+      head = '未释放或重置任何任务（0 条符合条件）';
+    }
+  } else if (retriedCount > 0) {
+    head = `已重置 ${retriedCount} 条可重试失败任务为待转存`;
+  } else {
+    head = '未重置任何任务（0 条可安全重试）';
+  }
+
+  if (skippedParts.length > 0) {
+    return `${head}；已${skippedParts.join('，')}。`;
+  }
+  return `${head}。`;
+}
+
+function formatCancelBatchNotice(batchId: string, res: CancelUpstreamStagingBatchResult): string {
+  const cancelledCount = res.cancelledTaskCount ?? res.cancelledCount ?? 0;
+  const skippedClaimed = res.skippedClaimedCount ?? 0;
+  const skippedIntent = res.skippedUnresolvedIntentCount ?? 0;
+  const skippedUnpacked = res.skippedUnpackedCount ?? 0;
+  const skippedIngested = res.skippedIngestedCount ?? 0;
+
+  const preservedParts: string[] = [];
+  if (skippedClaimed > 0) {
+    preservedParts.push(`保留 ${skippedClaimed} 条插件领取中任务（未清除租约）`);
+  }
+  if (skippedIntent > 0) {
+    preservedParts.push(`保留 ${skippedIntent} 条含未决云端转存意图任务（未清除租约与证据，未撤回外部云端操作）`);
+  }
+  if (skippedUnpacked > 0) {
+    preservedParts.push(`保留 ${skippedUnpacked} 条已解包任务`);
+  }
+  if (skippedIngested > 0) {
+    preservedParts.push(`保留 ${skippedIngested} 条已入库任务`);
+  }
+
+  if (preservedParts.length === 0) {
+    return `已取消批次 ${batchId}（共取消 ${cancelledCount} 条未完成任务）。`;
+  }
+
+  if (skippedClaimed > 0 || skippedIntent > 0) {
+    if (cancelledCount > 0) {
+      return `已取消批次 ${batchId} 中的 ${cancelledCount} 条可取消任务；批次未整体标记为已取消，已${preservedParts.join('，')}。`;
+    }
+    return `批次 ${batchId} 未取消任何任务（0 条可直接取消），批次未标记为已取消：已${preservedParts.join('，')}。`;
+  }
+
+  if (res.batch?.status === 'completed') {
+    return `批次 ${batchId} 已取消 ${cancelledCount} 条未完成任务，已${preservedParts.join('，')}，批次已转为已完成。`;
+  }
+  return `批次 ${batchId} 已取消 ${cancelledCount} 条未解包任务，已${preservedParts.join('，')}。`;
+}
+
 async function handleRetryBatch(batchId: string) {
+  if (working.value) return;
   working.value = true;
   error.value = '';
   notice.value = '';
   try {
     const res = await retryUpstreamStagingTasks({ batchId });
-    notice.value = `已重置 ${res.retriedCount} 条任务为待转存。`;
+    if (unmounted) return;
+    notice.value = formatRetryResultNotice(res, false);
     await refreshAll({ preserveMessages: true });
     emitRadarChanged();
   } catch (err) {
-    error.value = formatError(err);
+    if (!unmounted) {
+      error.value = formatError(err);
+    }
   } finally {
-    working.value = false;
+    if (!unmounted) {
+      working.value = false;
+    }
+  }
+}
+
+async function handleReleaseStuckBatch(batchId: string) {
+  if (working.value) return;
+  working.value = true;
+  error.value = '';
+  notice.value = '';
+  try {
+    const res = await retryUpstreamStagingTasks({ batchId, releaseStuckClaims: true });
+    if (unmounted) return;
+    notice.value = formatRetryResultNotice(res, true);
+    await refreshAll({ preserveMessages: true });
+    emitRadarChanged();
+  } catch (err) {
+    if (!unmounted) {
+      error.value = formatError(err);
+    }
+  } finally {
+    if (!unmounted) {
+      working.value = false;
+    }
   }
 }
 
 async function handleCancelBatch(batchId: string) {
+  if (working.value) return;
+  const targetBatch = batches.value.find((b) => b.id === batchId);
+  const stagedOrDownloaded = (targetBatch?.counts.staged ?? 0) + (targetBatch?.counts.downloaded ?? 0);
+  if (stagedOrDownloaded > 0 && typeof window !== 'undefined' && typeof window.confirm === 'function') {
+    const confirmed = window.confirm(
+      `批次 ${batchId} 包含 ${stagedOrDownloaded} 条已暂存/已下载任务。取消后不会删除百度网盘已转存文件或本地已下载压缩包，对应条目将重新回到追更雷达；插件领取中、含未决转存意图及已解包/已入库任务将被保留。确认继续取消吗？`
+    );
+    if (!confirmed) return;
+  }
   working.value = true;
   error.value = '';
   notice.value = '';
   try {
     const res = await cancelUpstreamStagingBatch(batchId);
-    notice.value = `已取消批次 ${batchId}（共取消 ${res.cancelledTaskCount} 条未完成任务）。`;
+    if (unmounted) return;
+    notice.value = formatCancelBatchNotice(batchId, res);
     await refreshAll({ preserveMessages: true });
     emitRadarChanged();
   } catch (err) {
-    error.value = formatError(err);
+    if (!unmounted) {
+      error.value = formatError(err);
+    }
   } finally {
-    working.value = false;
+    if (!unmounted) {
+      working.value = false;
+    }
   }
 }
 
 async function handleCancelTask(taskId: number) {
+  if (working.value) return;
   working.value = true;
   error.value = '';
   notice.value = '';
   try {
     const res = await cancelUpstreamStagingTasks({ taskIds: [taskId] });
+    if (unmounted) return;
     notice.value = `已移出 ${res.cancelledCount} 条任务，批次状态与追更红点已同步更新。`;
     await refreshAll({ preserveMessages: true });
     emitRadarChanged('staging-task-cancelled');
   } catch (err) {
-    error.value = formatError(err);
+    if (!unmounted) {
+      error.value = formatError(err);
+    }
   } finally {
-    working.value = false;
+    if (!unmounted) {
+      working.value = false;
+    }
+  }
+}
+
+async function handleResolveIntentTask(payload: { taskId: number; resolution: UnresolvedIntentResolution }) {
+  if (working.value) return;
+  const { taskId, resolution } = payload;
+  const confirmPrompt =
+    resolution === 'mark_staged'
+      ? `确认您已在百度网盘核实任务 #${taskId} 对应的压缩包已成功转存？确认后将标为「已暂存」并保留原转存意图证据，随后可直接下载并安全解包。`
+      : resolution === 'confirm_not_saved_requeue'
+        ? `确认您已在百度网盘核实任务 #${taskId} 并未成功转存？确认后将清除旧转存意图并重排为待转存，由插件重新尝试转存。`
+        : `确认您已在百度网盘核实任务 #${taskId} 并未成功转存并要移出本批？确认后将保留原意图审计记录并把该任务标记为已取消，条目将返回追更雷达。`;
+  if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(confirmPrompt)) {
+    return;
+  }
+  working.value = true;
+  error.value = '';
+  notice.value = '';
+  try {
+    const res = await resolveUpstreamStagingIntentTasks({ taskIds: [taskId], resolution });
+    if (unmounted) return;
+    if ((res.skippedConflictCount ?? 0) > 0 && res.resolvedCount === 0) {
+      notice.value = `任务 #${taskId} 未执行处置：该条目已在其他活跃批次存在进行中任务（跳过 ${res.skippedConflictCount} 条冲突项）。`;
+    } else if (resolution === 'mark_staged') {
+      notice.value = `已人工核对并将任务 #${taskId} 标为已暂存（保留原转存意图证据），随后可直接下载并安全解包。`;
+    } else if (resolution === 'confirm_not_saved_requeue') {
+      notice.value = `已确认未转存并将任务 #${taskId} 重排为待转存。`;
+    } else {
+      notice.value = `已确认未转存并将任务 #${taskId} 移出本批（保留原意图审计记录），批次状态与追更红点已同步更新。`;
+    }
+    await refreshAll({ preserveMessages: true });
+    emitRadarChanged('staging-intent-resolved');
+  } catch (err) {
+    if (!unmounted) {
+      error.value = formatError(err);
+    }
+  } finally {
+    if (!unmounted) {
+      working.value = false;
+    }
   }
 }
 
@@ -648,6 +826,7 @@ async function handleInvalidateDelivery(subscriptionId: number) {
 }
 
 async function handleScanInbox() {
+  if (working.value) return;
   const seq = ++scanRequestSeq;
   working.value = true;
   scanning.value = true;

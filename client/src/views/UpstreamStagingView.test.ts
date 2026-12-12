@@ -12,6 +12,7 @@ const apiMocks = vi.hoisted(() => ({
   cancelUpstreamStagingBatch: vi.fn(),
   retryUpstreamStagingTasks: vi.fn(),
   cancelUpstreamStagingTasks: vi.fn(),
+  resolveUpstreamStagingIntentTasks: vi.fn(),
   fetchUpstreamDeliveries: vi.fn(),
   invalidateUpstreamDelivery: vi.fn(),
   fetchUpstreamUnpackSettings: vi.fn(),
@@ -232,6 +233,14 @@ describe('UpstreamStagingView', () => {
     apiMocks.retryUpstreamStagingTasks.mockResolvedValue({ retriedCount: 2 });
     apiMocks.cancelUpstreamStagingBatch.mockResolvedValue({ cancelledTaskCount: 3 });
     apiMocks.cancelUpstreamStagingTasks.mockResolvedValue({ cancelledCount: 1, batchIds: ['2026-12-10-b01'] });
+    apiMocks.resolveUpstreamStagingIntentTasks.mockResolvedValue({
+      resolution: 'mark_staged',
+      resolvedCount: 1,
+      resolvedTaskIds: [9102],
+      skippedConflictCount: 0,
+      skippedConflictTaskIds: [],
+      batchIds: ['2026-12-12-mixed']
+    });
     apiMocks.invalidateUpstreamDelivery.mockResolvedValue({ ok: true });
     apiMocks.scanUpstreamUnpackInbox.mockResolvedValue({
       unpackInboxRoot: 'R:\\cos原始压缩包',
@@ -1530,6 +1539,303 @@ describe('UpstreamStagingView', () => {
 
     expect(wrapper.find('[data-test="scan-staging-row-999"]').exists()).toBe(true);
     expect(wrapper.find('[data-test="scan-staging-row-901"]').exists()).toBe(false);
+
+    wrapper.unmount();
+  });
+
+  it('§4.4: renders accurate processed & skipped feedback for retry, stuck-claim release, and partial batch cancel, and prevents duplicate in-flight clicks', async () => {
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({
+      batches: [
+        {
+          id: '2026-12-12-mixed',
+          cloudRootPath: '/cos待入库总汇',
+          topologyMode: 'batch_flat_source',
+          localUnpackInboxRoot: 'R:\\cos原始压缩包',
+          maxCreators: 50,
+          creatorCount: 1,
+          creators: [],
+          status: 'staging',
+          counts: {
+            total: 6,
+            pending: 1,
+            claimed: 3,
+            staged: 0,
+            downloaded: 0,
+            unpacking: 0,
+            unpacked: 0,
+            ingested: 0,
+            failed: 2,
+            cancelled: 0,
+            retryableFailed: 1,
+            unresolvedIntent: 2,
+            activeClaimed: 1,
+            expiredClaimed: 1
+          },
+          attentionTasks: [
+            {
+              taskId: 9101,
+              entryId: 7101,
+              creatorId: 11,
+              creatorName: 'SynthAlpha',
+              source: 'ecytt',
+              sourceOrder: 1,
+              expectedRemoteFilename: '001',
+              title: 'Clean Failed Set',
+              status: 'failed',
+              attemptCount: 1,
+              hasUnresolvedSaveIntent: false,
+              lastError: 'SHARE_LINK_EXPIRED',
+              updatedAt: '2026-12-12T10:00:00.000Z'
+            },
+            {
+              taskId: 9102,
+              entryId: 7102,
+              creatorId: 11,
+              creatorName: 'SynthAlpha',
+              source: 'ecytt',
+              sourceOrder: 2,
+              expectedRemoteFilename: '002',
+              title: 'Unresolved Intent Claimed Set',
+              status: 'claimed',
+              attemptCount: 1,
+              claimedBy: 'worker-1',
+              intentAt: '2026-12-12T09:58:00.000Z',
+              hasUnresolvedSaveIntent: true,
+              claimExpired: false,
+              lastError: null,
+              updatedAt: '2026-12-12T10:00:00.000Z'
+            }
+          ],
+          createdAt: '2026-12-12T09:30:00.000Z',
+          updatedAt: '2026-12-12T10:00:00.000Z'
+        }
+      ]
+    });
+
+    // 1. In-flight duplicate-click protection on retry + accurate partial-skipped feedback
+    let resolveRetry!: (v: unknown) => void;
+    apiMocks.retryUpstreamStagingTasks.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveRetry = resolve;
+        })
+    );
+
+    const { wrapper } = await mountStagingView();
+
+    const retryBtn = wrapper.get('[data-test="retry-batch-2026-12-12-mixed"]');
+    expect(retryBtn.text()).toContain('重试失败项 (1)');
+    expect(wrapper.get('[data-test="batch-inflight-protection-2026-12-12-mixed"]').text()).toContain(
+      '保留其租约与外部转存证据'
+    );
+
+    const firstClick = retryBtn.trigger('click');
+    const duplicateClick = retryBtn.trigger('click');
+    await flushPromises();
+    expect(apiMocks.retryUpstreamStagingTasks).toHaveBeenCalledTimes(1);
+    expect(apiMocks.retryUpstreamStagingTasks).toHaveBeenCalledWith({ batchId: '2026-12-12-mixed' });
+
+    resolveRetry({
+      retriedCount: 1,
+      retriedFailedCount: 1,
+      releasedStuckClaimCount: 0,
+      skippedClaimedCount: 1,
+      skippedUnresolvedIntentCount: 2,
+      skippedConflictCount: 0,
+      batchIds: ['2026-12-12-mixed']
+    });
+    await firstClick;
+    await duplicateClick;
+    await flushPromises();
+
+    const retryNotice = wrapper.get('[data-test="staging-drawer-notice"]').text();
+    expect(retryNotice).toContain('已重置 1 条可重试失败任务为待转存');
+    expect(retryNotice).toContain('保留 1 条插件领取中任务');
+    expect(retryNotice).toContain('保留 2 条含未决云端转存意图任务（未清除租约与外部转存证据）');
+
+    // 2. Explicit release-stuck action sends releaseStuckClaims=true and reports both released & preserved items
+    apiMocks.retryUpstreamStagingTasks.mockResolvedValueOnce({
+      retriedCount: 1,
+      retriedFailedCount: 0,
+      releasedStuckClaimCount: 1,
+      skippedClaimedCount: 1,
+      skippedUnresolvedIntentCount: 2,
+      skippedConflictCount: 0,
+      batchIds: ['2026-12-12-mixed']
+    });
+    await wrapper.get('[data-test="release-stuck-batch-2026-12-12-mixed"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.retryUpstreamStagingTasks).toHaveBeenLastCalledWith({
+      batchId: '2026-12-12-mixed',
+      releaseStuckClaims: true
+    });
+    const releaseNotice = wrapper.get('[data-test="staging-drawer-notice"]').text();
+    expect(releaseNotice).toContain('已释放 1 条已过期卡住任务为待转存');
+    expect(releaseNotice).toContain('保留 1 条租约未过期的插件领取中任务');
+    expect(releaseNotice).toContain('保留 2 条含未决云端转存意图任务');
+
+    // 3. Partial batch cancel prevents duplicate clicks and never pretends external actions were undone or whole batch cancelled
+    let resolveCancel!: (v: unknown) => void;
+    apiMocks.cancelUpstreamStagingBatch.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveCancel = resolve;
+        })
+    );
+    const cancelBtn = wrapper.get('[data-test="cancel-batch-2026-12-12-mixed"]');
+    expect(cancelBtn.text()).toContain('取消未转存项');
+
+    const cancelClick1 = cancelBtn.trigger('click');
+    const cancelClick2 = cancelBtn.trigger('click');
+    await flushPromises();
+    expect(apiMocks.cancelUpstreamStagingBatch).toHaveBeenCalledTimes(1);
+    expect(apiMocks.cancelUpstreamStagingBatch).toHaveBeenCalledWith('2026-12-12-mixed');
+
+    resolveCancel({
+      batch: { status: 'staging' },
+      cancelledTaskCount: 2,
+      cancelledCount: 2,
+      skippedInFlightCount: 3,
+      skippedClaimedCount: 1,
+      skippedUnresolvedIntentCount: 2,
+      skippedUnpackedCount: 0,
+      skippedIngestedCount: 0
+    });
+    await cancelClick1;
+    await cancelClick2;
+    await flushPromises();
+
+    const cancelNotice = wrapper.get('[data-test="staging-drawer-notice"]').text();
+    expect(cancelNotice).toContain('已取消批次 2026-12-12-mixed 中的 2 条可取消任务');
+    expect(cancelNotice).toContain('批次未整体标记为已取消');
+    expect(cancelNotice).toContain('保留 1 条插件领取中任务');
+    expect(cancelNotice).toContain('保留 2 条含未决云端转存意图任务（未清除租约与证据，未撤回外部云端操作）');
+
+    // 4. Audited unresolved-intent resolution requires explicit confirmation, aborts when declined, and executes all 3 actions cleanly
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValueOnce(false);
+    try {
+      await wrapper.get('[data-test="resolve-intent-staged-9102"]').trigger('click');
+      await flushPromises();
+      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      expect(apiMocks.resolveUpstreamStagingIntentTasks).not.toHaveBeenCalled();
+
+      confirmSpy.mockReturnValue(true);
+      await wrapper.get('[data-test="resolve-intent-staged-9102"]').trigger('click');
+      await flushPromises();
+      expect(apiMocks.resolveUpstreamStagingIntentTasks).toHaveBeenLastCalledWith({
+        taskIds: [9102],
+        resolution: 'mark_staged'
+      });
+      expect(wrapper.get('[data-test="staging-drawer-notice"]').text()).toContain('标为已暂存');
+
+      apiMocks.resolveUpstreamStagingIntentTasks.mockResolvedValueOnce({
+        resolution: 'confirm_not_saved_requeue',
+        resolvedCount: 1,
+        resolvedTaskIds: [9102],
+        skippedConflictCount: 0,
+        batchIds: ['2026-12-12-mixed']
+      });
+      await wrapper.get('[data-test="resolve-intent-requeue-9102"]').trigger('click');
+      await flushPromises();
+      expect(apiMocks.resolveUpstreamStagingIntentTasks).toHaveBeenLastCalledWith({
+        taskIds: [9102],
+        resolution: 'confirm_not_saved_requeue'
+      });
+      expect(wrapper.get('[data-test="staging-drawer-notice"]').text()).toContain('重排为待转存');
+
+      apiMocks.resolveUpstreamStagingIntentTasks.mockResolvedValueOnce({
+        resolution: 'confirm_cancel',
+        resolvedCount: 1,
+        resolvedTaskIds: [9102],
+        skippedConflictCount: 0,
+        batchIds: ['2026-12-12-mixed']
+      });
+      await wrapper.get('[data-test="resolve-intent-cancel-9102"]').trigger('click');
+      await flushPromises();
+      expect(apiMocks.resolveUpstreamStagingIntentTasks).toHaveBeenLastCalledWith({
+        taskIds: [9102],
+        resolution: 'confirm_cancel'
+      });
+      expect(wrapper.get('[data-test="staging-drawer-notice"]').text()).toContain('保留原意图审计记录');
+    } finally {
+      confirmSpy.mockRestore();
+    }
+
+    wrapper.unmount();
+  });
+
+  it('§4.4 P1-5 & P2: prompts explicit non-deletion warning before cancelling a batch with staged/downloaded items and blocks duplicate scan clicks while working', async () => {
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({
+      batches: [
+        {
+          id: '2026-12-12-staged-warn',
+          cloudRootPath: '/cos待入库总汇',
+          topologyMode: 'batch_flat_source',
+          localUnpackInboxRoot: 'R:\\cos原始压缩包',
+          maxCreators: 50,
+          creatorCount: 1,
+          creators: [],
+          status: 'staged',
+          counts: {
+            total: 2,
+            pending: 0,
+            claimed: 0,
+            staged: 2,
+            downloaded: 0,
+            unpacking: 0,
+            unpacked: 0,
+            ingested: 0,
+            failed: 0,
+            cancelled: 0
+          },
+          attentionTasks: [],
+          createdAt: '2026-12-12T09:30:00.000Z',
+          updatedAt: '2026-12-12T10:00:00.000Z'
+        }
+      ]
+    });
+
+    // Clear auto-scan count after mount
+    const { wrapper } = await mountStagingView();
+    apiMocks.scanUpstreamUnpackInbox.mockClear();
+
+    // 1. Cancel batch with staged items shows '取消其余可取消项' and prompts confirm warning
+    const cancelBtn = wrapper.get('[data-test="cancel-batch-2026-12-12-staged-warn"]');
+    expect(cancelBtn.text()).toContain('取消其余可取消项');
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValueOnce(false);
+    try {
+      await cancelBtn.trigger('click');
+      await flushPromises();
+      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      expect(confirmSpy.mock.calls[0]?.[0]).toContain('不会删除百度网盘已转存文件或本地已下载压缩包');
+      expect(apiMocks.cancelUpstreamStagingBatch).not.toHaveBeenCalled();
+
+      confirmSpy.mockReturnValueOnce(true);
+      await cancelBtn.trigger('click');
+      await flushPromises();
+      expect(apiMocks.cancelUpstreamStagingBatch).toHaveBeenCalledWith('2026-12-12-staged-warn');
+    } finally {
+      confirmSpy.mockRestore();
+    }
+
+    // 2. Duplicate manual scan clicks while scan is in-flight only issue 1 scan request
+    apiMocks.scanUpstreamUnpackInbox.mockClear();
+    let resolveScan!: (v: unknown) => void;
+    apiMocks.scanUpstreamUnpackInbox.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveScan = resolve;
+        })
+    );
+    const scanBtn = wrapper.get('[data-test="unpack-scan-btn"]');
+    const scan1 = scanBtn.trigger('click');
+    const scan2 = scanBtn.trigger('click');
+    await flushPromises();
+    expect(apiMocks.scanUpstreamUnpackInbox).toHaveBeenCalledTimes(1);
+    resolveScan({ unpackInboxRoot: 'R:\\cos原始压缩包', exists: true, stagingItems: [], manualItems: [], ignoredItems: [] });
+    await scan1;
+    await scan2;
+    await flushPromises();
 
     wrapper.unmount();
   });
