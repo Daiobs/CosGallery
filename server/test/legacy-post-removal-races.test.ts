@@ -760,6 +760,14 @@ describe.sequential('legacy Post rollback receipts', () => {
       }
       expect(await recover()).toMatchObject({ hasUnresolvedFailures: true, unresolvedOperationIds: [op] });
       await expect(writeSibling()).rejects.toThrow();
+      const { PermanentDeletionService } = await import('../src/services/permanent-deletion-service.js');
+      if (problem === 'wrong volume') {
+        await expect(new PermanentDeletionService().deletePost(f.sibling.post.id)).rejects.toThrow(/indeterminate targets/i);
+      } else {
+        await expect(new PermanentDeletionService().deletePost(f.sibling.post.id)).rejects.toMatchObject({
+          status: 409, code: 'LEGACY_POST_RECOVERY_PENDING'
+        });
+      }
       expect(state()).toBe('recovery_pending');
       expect(f.repo.postRepository.findById(f.sibling.post.id)?.is_trashed).toBe(0);
       if (problem === 'missing journal') {

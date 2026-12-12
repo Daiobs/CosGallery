@@ -24,6 +24,21 @@ import { storageService } from './storage-service.js';
 import { volumeRegistryService, type VolumeRuntimeInfo } from './volume-registry-service.js';
 
 export type WorkRemovalMode = 'trash' | 'permanent' | 'restore';
+export interface WorkRemovalSnapshotDriftFile {
+  relativePath: string;
+  size?: number;
+  previousSize?: number;
+  currentSize?: number;
+  previousIdentity?: string;
+  currentIdentity?: string;
+}
+export interface WorkRemovalSnapshotDrift {
+  hasChanges: boolean;
+  baselineAvailable: boolean;
+  addedFiles: WorkRemovalSnapshotDriftFile[];
+  missingFiles: WorkRemovalSnapshotDriftFile[];
+  modifiedFiles: WorkRemovalSnapshotDriftFile[];
+}
 type Row = Record<string, any>;
 type FileEntry = RemovalFileTarget & {
   size: number;
@@ -584,6 +599,161 @@ export class WorkRemovalService {
     await walk(absolute);
     return result;
   }
+  private loadInitialTrashSnapshotFiles(removal: Row | undefined): FileEntry[] | null {
+    if (!removal || removal.state !== 'trashed') return null;
+    const extractFiles = (raw: unknown): FileEntry[] | null => {
+      if (typeof raw !== 'string' || !raw.trim()) return null;
+      try {
+        const parsed = JSON.parse(raw) as {
+          files?: unknown;
+          snapshot?: { files?: unknown };
+        };
+        const candidate = Array.isArray(parsed?.files)
+          ? parsed.files
+          : Array.isArray(parsed?.snapshot?.files)
+            ? parsed.snapshot.files
+            : null;
+        if (!candidate) return null;
+        return candidate.filter(
+          (entry): entry is FileEntry =>
+            Boolean(entry) &&
+            typeof entry === 'object' &&
+            typeof (entry as FileEntry).root === 'string' &&
+            typeof (entry as FileEntry).relativePath === 'string' &&
+            typeof (entry as FileEntry).present === 'boolean' &&
+            typeof (entry as FileEntry).identity === 'string',
+        );
+      } catch {
+        return null;
+      }
+    };
+    // Primary baseline: work_removals.snapshot_json captured when the Work entered trash.
+    const fromRemoval = extractFiles(removal.snapshot_json);
+    if (fromRemoval) return fromRemoval;
+    // Fallback baseline: the trash operation's payload_json in removal_operations.
+    if (typeof removal.operation_id === 'string' && removal.operation_id.length > 0) {
+      const trashOperation = this.database()
+        .prepare(
+          "SELECT payload_json FROM removal_operations WHERE operation_id=? AND kind='work' AND mode='trash'",
+        )
+        .get(removal.operation_id) as { payload_json?: string } | undefined;
+      const fromOperation = extractFiles(trashOperation?.payload_json);
+      if (fromOperation) return fromOperation;
+    }
+    return null;
+  }
+
+  private computePermanentPreviewSnapshotDrift(
+    removal: Row | undefined,
+    currentFiles: ReadonlyArray<FileEntry>,
+  ): { snapshotDrift: WorkRemovalSnapshotDrift; warnings: string[] } {
+    const baselineFiles = this.loadInitialTrashSnapshotFiles(removal);
+    if (!baselineFiles) {
+      return {
+        snapshotDrift: {
+          hasChanges: false,
+          baselineAvailable: false,
+          addedFiles: [],
+          missingFiles: [],
+          modifiedFiles: [],
+        },
+        warnings: [],
+      };
+    }
+
+    const toPathKey = (relativePath: string) =>
+      process.platform === 'win32'
+        ? normalized(relativePath).toLowerCase()
+        : normalized(relativePath);
+
+    // Compare ONLY gallery originals and attachments; regeneratable thumbnails/previews are excluded.
+    const baselineGallery = new Map<string, FileEntry>();
+    for (const file of baselineFiles) {
+      if (file.root !== 'gallery') continue;
+      baselineGallery.set(toPathKey(file.relativePath), file);
+    }
+
+    const currentGallery = new Map<string, FileEntry>();
+    for (const file of currentFiles) {
+      if (file.root !== 'gallery') continue;
+      currentGallery.set(toPathKey(file.relativePath), file);
+    }
+
+    const addedFiles: WorkRemovalSnapshotDriftFile[] = [];
+    const missingFiles: WorkRemovalSnapshotDriftFile[] = [];
+    const modifiedFiles: WorkRemovalSnapshotDriftFile[] = [];
+
+    for (const [pathKey, current] of currentGallery.entries()) {
+      const baseline = baselineGallery.get(pathKey);
+      if (current.present && (!baseline || !baseline.present)) {
+        addedFiles.push({
+          relativePath: normalized(current.relativePath),
+          size: current.size,
+          currentSize: current.size,
+          currentIdentity: current.identity,
+        });
+      } else if (current.present && baseline?.present && current.identity !== baseline.identity) {
+        modifiedFiles.push({
+          relativePath: normalized(current.relativePath),
+          previousSize: baseline.size,
+          currentSize: current.size,
+          previousIdentity: baseline.identity,
+          currentIdentity: current.identity,
+        });
+      }
+    }
+
+    for (const [pathKey, baseline] of baselineGallery.entries()) {
+      if (!baseline.present) continue;
+      const current = currentGallery.get(pathKey);
+      if (!current || !current.present) {
+        missingFiles.push({
+          relativePath: normalized(baseline.relativePath),
+          size: baseline.size,
+          previousSize: baseline.size,
+          previousIdentity: baseline.identity,
+        });
+      }
+    }
+
+    addedFiles.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+    missingFiles.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+    modifiedFiles.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+
+    const hasChanges =
+      addedFiles.length > 0 || missingFiles.length > 0 || modifiedFiles.length > 0;
+    const warnings: string[] = [];
+    if (hasChanges) {
+      const summaryParts: string[] = [];
+      if (addedFiles.length > 0) summaryParts.push(`新增 ${addedFiles.length} 个文件`);
+      if (missingFiles.length > 0) summaryParts.push(`缺失 ${missingFiles.length} 个文件`);
+      if (modifiedFiles.length > 0) summaryParts.push(`变更 ${modifiedFiles.length} 个文件`);
+      const changedPaths = [
+        ...addedFiles.map((item) => item.relativePath),
+        ...missingFiles.map((item) => item.relativePath),
+        ...modifiedFiles.map((item) => item.relativePath),
+      ];
+      const sampleLimit = 5;
+      const sampleText = changedPaths.slice(0, sampleLimit).join('、');
+      const moreText =
+        changedPaths.length > sampleLimit ? ` 等 ${changedPaths.length} 项` : '';
+      warnings.push(
+        `移入回收站后副本目录内原件或附件发生变化（${summaryParts.join('，')}）：${sampleText}${moreText}。永久删除将按当前预览清单处置实时文件，请核对后再确认。`,
+      );
+    }
+
+    return {
+      snapshotDrift: {
+        hasChanges,
+        baselineAvailable: true,
+        addedFiles,
+        missingFiles,
+        modifiedFiles,
+      },
+      warnings,
+    };
+  }
+
   private async inspect(workId: number, mode: WorkRemovalMode) {
     const db = this.database();
     const work = db
@@ -792,6 +962,10 @@ export class WorkRemovalService {
       )
     )
       blockers.push('副本目录内存在未归属于该作品的媒体记录，需先核对归属。');
+    const drift =
+      mode === 'permanent' && removal?.state === 'trashed'
+        ? this.computePermanentPreviewSnapshotDrift(removal, files)
+        : undefined;
     const snapshot: Snapshot = {
       work,
       locals,
@@ -808,6 +982,8 @@ export class WorkRemovalService {
       volumeUuid: volumeContext.volumeUuid,
       volumeRoot,
       blockers: [...new Set(blockers)],
+      warnings: drift?.warnings ?? [],
+      snapshotDrift: drift?.snapshotDrift,
       copies,
       fingerprint: hash({ snapshot, removal, mode, blockers }),
     };
@@ -894,6 +1070,10 @@ export class WorkRemovalService {
           ),
         },
         blockers: inspected.blockers,
+        warnings: inspected.warnings,
+        ...(inspected.snapshotDrift
+          ? { snapshotDrift: inspected.snapshotDrift }
+          : {}),
         canExecute: inspected.blockers.length === 0,
       };
     });
