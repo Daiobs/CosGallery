@@ -94,7 +94,7 @@
 
 推荐 **Node.js 24.21.0 · pnpm 10.28.0**。视频处理需要 FFmpeg / FFprobe；Costuan 压缩包入库另需配置可信的 7-Zip。Windows 本机是目前重点验证环境，完整要求见[安装指南](docs/installation.md)。
 
-下面是首次安装的 PowerShell 示例：
+下面是首次安装的示例（Windows PowerShell）：
 
 ```powershell
 git clone https://github.com/Daiobs/CosGallery.git
@@ -103,12 +103,24 @@ pnpm install --frozen-lockfile
 Copy-Item .env.example .env
 ```
 
+Linux / macOS（POSIX shell）请将最后一步替换为 `cp .env.example .env`。
+
 **启动前先编辑 `.env`**：保留 `COS_GALLERY_MODE=1`，核对图库、数据库和缓存路径；已有配置不要覆盖，测试不要指向真实图库。已有索引时通常跳过启动扫描，空索引首次启动会扫描；`LOCAL_INGEST_STARTUP_SCAN=false` 只关闭 Costuan 启动补偿扫描。[配置说明](docs/configuration.md)
+
+production 模式启动（`pnpm start`）在数据库缺失时会主动失败关闭（fail-closed），**不会**自动新建空库。因此**全新首次安装**必须在第一次 `pnpm start` 之前显式初始化一次数据库（Windows PowerShell 与 Linux / macOS 命令相同）：
 
 ```powershell
 pnpm build
+# 仅限全新首次安装：显式创建并校验空 SQLite 数据库
+pnpm --dir server init-db
 pnpm start
 ```
+
+已完成 `pnpm build` 后，也可以用编译产物入口 `pnpm --dir server init-db:prod`（或等价别名 `pnpm migrate -- --init`）完成首次初始化；日常重启和升级已有实例直接运行 `pnpm start` 即可，不要重复执行初始化命令。
+
+> [!WARNING]
+> **已有实例数据库突然缺失时，严禁执行全新初始化命令（`init-db` / `init-db:prod` / `migrate --init`）。**
+> 请先检查磁盘盘符变化或存储挂载状态、核对 `.env` 中的 `DATA_ROOT` / `DB_DIR` 路径与权限，并查阅[应用恢复点](docs/application-recovery-points.md)和[排错与恢复](docs/troubleshooting.md)，切勿用空库覆盖已有部署目录。
 
 启动完成后访问 **[http://127.0.0.1:4141](http://127.0.0.1:4141)**。后端提供配套前端，并执行必要迁移与校验。升级已有实例先按[升级说明](docs/installation.md#升级现有实例)核对候选验证与恢复材料；开发端口见[开发指南](docs/development.md)。
 

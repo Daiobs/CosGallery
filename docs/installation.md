@@ -31,7 +31,16 @@ pnpm install --frozen-lockfile
 Copy-Item .env.example .env
 ```
 
-`Copy-Item` 仅用于第一次创建配置；已有 `.env` 时保留原配置，不覆盖。启动前打开 `.env`，按[配置说明](/configuration)设置实际路径。保留 `COS_GALLERY_MODE=1`，以使用本指南描述的博主与作品图库模式。
+如果在 Linux / macOS（POSIX shell）中首次安装，使用 `cp` 复制示例配置：
+
+```sh
+git clone https://github.com/Daiobs/CosGallery.git
+cd CosGallery
+pnpm install --frozen-lockfile
+cp .env.example .env
+```
+
+`Copy-Item` / `cp` 仅用于第一次创建配置；已有 `.env` 时保留原配置，不覆盖。启动前打开 `.env`，按[配置说明](/configuration)设置实际路径。保留 `COS_GALLERY_MODE=1`，以使用本指南描述的博主与作品图库模式。
 
 如果先准备环境、之后再手工选择 Costuan 待入库范围，可设：
 
@@ -47,13 +56,48 @@ LOCAL_INGEST_STARTUP_SCAN=false
 pnpm build
 ```
 
-`pnpm build` 编译配套的 `server/dist` 和 `client/dist`，不构建文档站。需要启动且当前授权已覆盖时，再执行 production 启动入口；只要求安装并保持关闭时，完成下文的离线验收后交接。
+`pnpm build` 编译配套的 `server/dist` 和 `client/dist`，不构建文档站。
+
+### 首次全新安装：显式初始化数据库
+
+production 启动（`pnpm start`）与常规迁移（`pnpm migrate`）默认启用缺失数据库**失败关闭（fail-closed）**保护：当配置的 `DB_DIR` 或 `gallery.sqlite` 不存在时，程序会主动拒绝启动，**不会**自动新建空数据库，也不会静默回退到内存库。
+
+因此，仅在**全新首次安装**且已核对 `.env` 中的 `DATA_ROOT` / `DB_DIR` 路径后，必须在第一次运行 `pnpm start` 之前显式执行一次初始化命令：
+
+Windows PowerShell：
+
+```powershell
+pnpm --dir server init-db
+```
+
+Linux / macOS（POSIX shell）：
+
+```sh
+pnpm --dir server init-db
+```
+
+- 已执行过 `pnpm build` 后，也可使用基于编译产物的入口 `pnpm --dir server init-db:prod`（直接通过 `node dist/scripts/init-db.js` 运行），或等价别名 `pnpm migrate -- --init`。
+- 初始化命令会按全部最新迁移在临时文件中建库并完成结构、外键与完整性校验，再以非覆盖方式原子发布到 `DB_DIR/gallery.sqlite`。
+- 若目标 `gallery.sqlite` 已存在（哪怕是 0 字节文件），或 `DATA_ROOT` 下同级业务目录（如 `thumbnails/`、`previews/`、`private/`、`scan-errors/`、`catalog/`）中已有非 `.gitkeep` 的既有数据，该命令会主动拒绝执行，避免误覆写既有实例。
+
+::: warning 已有实例数据库突然缺失时，严禁执行全新初始化
+如果已有 CosGallery 实例原本正常运行，后来启动报错提示 `DB_DIR` 或 `gallery.sqlite` 不存在，**严禁执行** `pnpm --dir server init-db`、`pnpm --dir server init-db:prod` 或 `pnpm migrate -- --init` 来“先建个新库启动”。
+
+请先依次排查：
+1. **磁盘盘符与挂载状态**：确认存放数据库与图库的硬盘盘符未变更、外接盘或网络卷已正常挂载；
+2. **`.env` 与运行配置路径**：核对仓库根目录 `.env`（或 `APP_ENV_FILE`）中的 `DATA_ROOT`、`DB_DIR` 绝对路径及读写权限；
+3. **应用恢复点与故障现场**：保留当前目录与日志，按[应用恢复点](/application-recovery-points)与[故障处理](/troubleshooting)先在隔离目录核验备份后再恢复。
+:::
+
+### 启动服务
+
+需要启动且当前授权已覆盖时，再执行 production 启动入口；只要求安装并保持关闭时，完成下文的离线验收后交接。
 
 ```powershell
 pnpm start
 ```
 
-`pnpm start` 使用 production 模式：服务端工作区先执行迁移入口，再启动编译后的服务；数据库连接初始化也保留迁移检查和完整性校验。不要为了日常启动再手工额外运行一次迁移命令。
+`pnpm start` 使用 production 模式：服务端工作区先执行迁移入口，再启动编译后的服务；数据库连接初始化也保留缺失库失败关闭保护、迁移检查和完整性校验。日常启动或升级已有实例不要重复运行 `init-db`，也不要为了日常启动再手工额外运行一次迁移命令。
 
 默认访问 [http://127.0.0.1:4141](http://127.0.0.1:4141)，健康接口为 `GET /api/health`。实际端口由 `SERVER_PORT` 决定，默认只监听 `127.0.0.1`。迁移或完整性检查期间尚未就绪是正常启动阶段，不承诺固定秒数。
 
