@@ -537,4 +537,58 @@ describe('CollectionBookmark', () => {
 
     wrapper.unmount();
   });
+
+  it('ignores server item.isSaved in anonymous local mode so hover and first quick-click save locally (§6.3c)', async () => {
+    const authStore = useAuthStore();
+    authStore.$patch({
+      role: 'anonymous',
+      authenticated: false,
+      accessMode: 'public',
+      likesMode: 'local',
+      capabilities: {
+        canManageLibrary: false,
+        canDeleteMedia: false,
+        canAccessSettings: false,
+        canUseSharedLikes: false,
+        canUseLocalFavorites: true,
+        canUseSharedCollections: false,
+        canUseLocalCollections: true
+      }
+    });
+    window.localStorage.clear();
+
+    const item: FeedItem = { ...createFeedItem(77), isSaved: true };
+    const collectionsStore = useCollectionsStore();
+
+    const wrapper = mount(CollectionBookmark, {
+      attachTo: document.body,
+      props: { item, placement: 'feed' },
+      global: {
+        stubs: {
+          ResilientImage: { template: '<img data-test="cover" />' }
+        }
+      }
+    });
+
+    try {
+      // Fresh anonymous browser starts unsaved even if item.isSaved was true
+      expect(collectionsStore.isSaved(77)).toBe(false);
+      expect(wrapper.get('.collection-bookmark__button').classes()).not.toContain('collection-bookmark__button--saved');
+
+      // Hovering to open popover keeps unsaved state consistent
+      await wrapper.get('.collection-bookmark').trigger('pointerenter');
+      vi.advanceTimersByTime(1_000);
+      await flushPromises();
+      expect(collectionsStore.isSaved(77)).toBe(false);
+
+      // First quick-click saves locally into localStorage
+      await wrapper.get('.collection-bookmark__button').trigger('click');
+      await flushPromises();
+      expect(collectionsStore.isSaved(77)).toBe(true);
+      expect(wrapper.get('.collection-bookmark__button').classes()).toContain('collection-bookmark__button--saved');
+      expect(window.localStorage.getItem('foldergram-local-collections-v1')).toContain('"id":77');
+    } finally {
+      wrapper.unmount();
+    }
+  });
 });

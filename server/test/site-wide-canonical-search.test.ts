@@ -376,6 +376,16 @@ describe.sequential('site-wide canonical creator, alias, and display_title searc
     expect(aliasAndSlide.body.total).toBe(1);
     expect(aliasAndSlide.body.items.map((i: { id: number }) => i.id)).toEqual([postCarousel]);
     expect(aliasAndSlide.body.items[0].filename).toBe('01-cover.jpg');
+    expect(aliasAndSlide.body.items[0].matchedMediaIndex).toBe(2);
+    expect(aliasAndSlide.body.items[0].matchedMediaId).toBe(aliasAndSlide.body.items[0].mediaItems[1].imageId);
+
+    // Post-level-only matches (creator/alias/title) do NOT attach matchedMediaId/matchedMediaIndex
+    expect(aliasAndTitle.body.items[0].matchedMediaId).toBeUndefined();
+    expect(aliasAndTitle.body.items[0].matchedMediaIndex).toBeUndefined();
+    const titleOnlyCarousel = await requestTestApp(app, 'GET', '/api/feed/search?q=Velvet%20Stage');
+    expect(titleOnlyCarousel.body.items.map((i: { id: number }) => i.id)).toEqual([postCarousel]);
+    expect(titleOnlyCarousel.body.items[0].matchedMediaId).toBeUndefined();
+    expect(titleOnlyCarousel.body.items[0].matchedMediaIndex).toBeUndefined();
 
     // Punctuation-only tokens whose normalizeCreatorIdentity() === '' must never match unrelated posts
     for (const emptyIdentityQuery of ['---', '@@@', '...', '·']) {
@@ -751,5 +761,164 @@ describe.sequential('site-wide canonical creator, alias, and display_title searc
       canonicalCreatorName: null,
       creatorAliases: []
     });
+  });
+
+  it('attaches deterministic matchedMediaId and 1-based matchedMediaIndex for multi-media member hits while guarding trashed/deleted members and post-level hits', async () => {
+    const folder = repositories.folderRepository.upsert({
+      name: 'StageVault',
+      slug: 'stage-vault',
+      folderPath: 'StageVault'
+    });
+    const creatorId = insertCreator({
+      name: 'Lyra-Bloom',
+      seedId: 'lyra-bloom',
+      aliases: ['Moonlit_Lyra']
+    });
+    const localFolderId = linkFolder({
+      folderId: folder.id,
+      creatorId,
+      relativePath: 'StageVault',
+      folderName: 'StageVault'
+    });
+
+    const singlePost = insertSinglePost({
+      folderId: folder.id,
+      sourcePath: 'StageVault/Solo01',
+      filename: 'solo-unique-frame.jpg',
+      sortTimestamp: 4000
+    });
+    const carouselPost = insertCarouselPost({
+      folderId: folder.id,
+      sourcePath: 'StageVault/Set99',
+      filenames: ['01-cover.jpg', '02-lantern-alpha.jpg', '03-lantern-beta.jpg', '04-Set99-bonus.jpg'],
+      sortTimestamp: 3000
+    });
+
+    insertWorkAndLocalCopy({
+      creatorId,
+      localCreatorFolderId: localFolderId,
+      displayTitle: 'Garden Symphony',
+      relativePath: 'Set99',
+      folderName: 'Set99',
+      postId: carouselPost,
+      identityPolicy: 'auto'
+    });
+
+    const slideRows = db.connection
+      .prepare(
+        `SELECT pi.position, pi.image_id AS imageId, i.filename
+         FROM post_items pi
+         JOIN images i ON i.id = pi.image_id
+         WHERE pi.post_id = ?
+         ORDER BY pi.position ASC`
+      )
+      .all(carouselPost) as Array<{ position: number; imageId: number; filename: string }>;
+    expect(slideRows).toHaveLength(4);
+    const [slide1, slide2, slide3, slide4] = slideRows;
+
+    // Attach EXIF metadata to slide 2 and slide 3 (same camera, different lenses)
+    db.connection
+      .prepare(`UPDATE images SET exif_json = ? WHERE id = ?`)
+      .run(JSON.stringify({ cameraMake: 'Fujifilm', cameraModel: 'GFX100', lensModel: 'GF80mm' }), slide2!.imageId);
+    db.connection
+      .prepare(`UPDATE images SET exif_json = ? WHERE id = ?`)
+      .run(JSON.stringify({ cameraMake: 'Fujifilm', cameraModel: 'GFX100', lensModel: 'GF110mm' }), slide3!.imageId);
+
+    // 1. Single-media post filename hit does NOT attach matchedMediaId / matchedMediaIndex
+    const singleHit = await requestTestApp(app, 'GET', '/api/feed/search?q=solo-unique-frame');
+    expect(singleHit.status).toBe(200);
+    expect(singleHit.body.total).toBe(1);
+    expect(singleHit.body.items[0].id).toBe(singlePost);
+    expect(singleHit.body.items[0].matchedMediaId).toBeUndefined();
+    expect(singleHit.body.items[0].matchedMediaIndex).toBeUndefined();
+
+    // 2. Post-level matches (title / creator / source_path even when a non-cover filename shares the folder token) open cover with no badge
+    for (const postLevelQuery of ['Garden Symphony', 'Lyra-Bloom', 'Moonlit_Lyra', 'StageVault', 'Set99']) {
+      const res = await requestTestApp(app, 'GET', `/api/feed/search?q=${encodeURIComponent(postLevelQuery)}`);
+      expect(res.status, postLevelQuery).toBe(200);
+      const item = res.body.items.find((entry: { id: number }) => entry.id === carouselPost);
+      expect(item, postLevelQuery).toBeDefined();
+      expect(item.filename, postLevelQuery).toBe('01-cover.jpg');
+      expect(item.matchedMediaId, postLevelQuery).toBeUndefined();
+      expect(item.matchedMediaIndex, postLevelQuery).toBeUndefined();
+    }
+
+    // 3. Multiple matching members -> deterministic first visible member (slide 2 over slide 3), cover & dedup preserved
+    const multiFilenameHit = await requestTestApp(app, 'GET', '/api/feed/search?q=lantern');
+    expect(multiFilenameHit.status).toBe(200);
+    expect(multiFilenameHit.body.total).toBe(1);
+    expect(multiFilenameHit.body.items[0]).toMatchObject({
+      id: carouselPost,
+      filename: '01-cover.jpg',
+      matchedMediaId: slide2!.imageId,
+      matchedMediaIndex: 2
+    });
+
+    // 4. Specific third member filename hit -> matchedMediaIndex = 3
+    const thirdSlideHit = await requestTestApp(app, 'GET', '/api/feed/search?q=lantern-beta');
+    expect(thirdSlideHit.status).toBe(200);
+    expect(thirdSlideHit.body.items[0]).toMatchObject({
+      id: carouselPost,
+      filename: '01-cover.jpg',
+      matchedMediaId: slide3!.imageId,
+      matchedMediaIndex: 3
+    });
+
+    // 5. EXIF member hit: multi-member camera picks first visible (slide 2), lens-specific picks slide 3
+    const cameraHit = await requestTestApp(app, 'GET', '/api/feed/search?q=Fujifilm');
+    expect(cameraHit.status).toBe(200);
+    expect(cameraHit.body.items[0]).toMatchObject({
+      id: carouselPost,
+      matchedMediaId: slide2!.imageId,
+      matchedMediaIndex: 2
+    });
+
+    const lensHit = await requestTestApp(app, 'GET', '/api/feed/search?q=Fujifilm%20GF110mm');
+    expect(lensHit.status).toBe(200);
+    expect(lensHit.body.items[0]).toMatchObject({
+      id: carouselPost,
+      matchedMediaId: slide3!.imageId,
+      matchedMediaIndex: 3
+    });
+
+    // 6. Trashing slide 2 (removing from post_items and reindexing remaining slides) re-indexes slide 3 to ordinal 2
+    // and ensures the trashed member is never matched or emitted.
+    db.connection.prepare('UPDATE images SET is_deleted = 1, is_trashed = 1 WHERE id = ?').run(slide2!.imageId);
+    db.connection.prepare('DELETE FROM post_items WHERE post_id = ? AND image_id = ?').run(carouselPost, slide2!.imageId);
+    db.connection.prepare('UPDATE post_items SET position = 2 WHERE post_id = ? AND image_id = ?').run(carouselPost, slide3!.imageId);
+    db.connection.prepare('UPDATE post_items SET position = 3 WHERE post_id = ? AND image_id = ?').run(carouselPost, slide4!.imageId);
+
+    const trashedOnlyHit = await requestTestApp(app, 'GET', '/api/feed/search?q=lantern-alpha');
+    expect(trashedOnlyHit.status).toBe(200);
+    expect(trashedOnlyHit.body.total).toBe(0);
+    expect(trashedOnlyHit.body.items).toEqual([]);
+
+    const reindexedHit = await requestTestApp(app, 'GET', '/api/feed/search?q=lantern');
+    expect(reindexedHit.status).toBe(200);
+    expect(reindexedHit.body.total).toBe(1);
+    expect(reindexedHit.body.items[0]).toMatchObject({
+      id: carouselPost,
+      filename: '01-cover.jpg',
+      matchedMediaId: slide3!.imageId,
+      matchedMediaIndex: 2
+    });
+
+    // 7. Even if a member row has active media_trash_entries while still linked in post_items,
+    // search never emits that trashed member's imageId and falls back cleanly.
+    db.connection
+      .prepare(
+        `INSERT INTO media_trash_entries (
+          image_id, post_id, original_position, original_post_type,
+          original_order_json, original_file_identity, trashed_at, active
+        ) VALUES (?, ?, 2, 'carousel', ?, '{}', '2026-01-01T00:00:00.000Z', 1)`
+      )
+      .run(slide3!.imageId, carouselPost, JSON.stringify([slide1!.imageId, slide3!.imageId, slide4!.imageId]));
+
+    const guardedTrashHit = await requestTestApp(app, 'GET', '/api/feed/search?q=lantern-beta');
+    expect(guardedTrashHit.status).toBe(200);
+    if (guardedTrashHit.body.items.length > 0) {
+      expect(guardedTrashHit.body.items[0].matchedMediaId).toBeUndefined();
+      expect(guardedTrashHit.body.items[0].matchedMediaIndex).toBeUndefined();
+    }
   });
 });

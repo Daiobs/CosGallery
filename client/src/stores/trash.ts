@@ -31,7 +31,13 @@ export const useTrashStore = defineStore('trash', {
       }
 
       const idSet = new Set(ids);
-      this.items = this.items.filter((item) => !idSet.has(item.id));
+      const nextItems = this.items.filter((item) => !idSet.has(item.id));
+      if (nextItems.length === this.items.length) {
+        return;
+      }
+
+      this.items = nextItems;
+      this.page = Math.floor(this.items.length / this.limit) + 1;
     },
 
     reset() {
@@ -88,9 +94,21 @@ export const useTrashStore = defineStore('trash', {
       this.error = null;
 
       try {
-        const payload = await fetchTrashImages(this.page, this.limit);
-        this.items.push(...payload.items);
-        this.page += 1;
+        let requestPage = Math.max(1, Math.min(this.page, Math.floor(this.items.length / this.limit) + 1));
+        const existingIds = new Set(this.items.map((item) => item.id));
+        let payload = await fetchTrashImages(requestPage, this.limit);
+        let nextItems = payload.items.filter((item) => !existingIds.has(item.id));
+
+        while (nextItems.length === 0 && payload.hasMore) {
+          requestPage += 1;
+          payload = await fetchTrashImages(requestPage, this.limit);
+          nextItems = payload.items.filter((item) => !existingIds.has(item.id));
+        }
+
+        if (nextItems.length > 0) {
+          this.items.push(...nextItems);
+        }
+        this.page = Math.max(requestPage + 1, Math.floor(this.items.length / this.limit) + 1);
         this.hasMore = payload.hasMore;
         this.initialized = true;
       } catch (error) {

@@ -502,9 +502,42 @@ function formatDisplayFolderTitle(folder: FolderSummary) {
   return formatFolderTitle(folder, appStore.nestedFolderTitleFormat);
 }
 
+function isExploreRouteActive(): boolean {
+  return route.name === undefined || route.name === 'explore';
+}
+
+function isComposingKeyEvent(event: KeyboardEvent): boolean {
+  return event.isComposing || event.keyCode === 229;
+}
+
+function isExploreForegroundActive(): boolean {
+  if (!isExploreRouteActive()) {
+    return false;
+  }
+
+  if (searchContainer.value?.closest('[inert], [aria-hidden="true"]')) {
+    return false;
+  }
+
+  if (
+    typeof document !== 'undefined' &&
+    document.querySelector(
+      '.app__image-modal-layer, .app__reel-modal-layer, dialog[open], [role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]'
+    )
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
 watch(
-  () => [route.query.q, route.query.tab] as const,
-  ([routeQuery, routeTab]) => {
+  () => [route.name, route.query.q, route.query.tab] as const,
+  ([_routeName, routeQuery, routeTab]) => {
+    if (!isExploreRouteActive()) {
+      return;
+    }
+
     const nextQuery = readRouteQueryValue(routeQuery);
     const hasRouteQuery = nextQuery.trim().length > 0;
 
@@ -525,6 +558,10 @@ watch(
 );
 
 watch([trimmedSearchQuery, activeSearchTab], ([query, tab]) => {
+  if (!isExploreRouteActive()) {
+    return;
+  }
+
   const currentQuery = readRouteQueryValue(route.query.q).trim();
   const currentTab =
     currentQuery.length > 0 ? parseSearchTab(route.query.tab) : 'media';
@@ -705,6 +742,10 @@ function isEscapeKey(event: KeyboardEvent): boolean {
 }
 
 function handleInputKeydown(event: KeyboardEvent) {
+  if (event.defaultPrevented || isComposingKeyEvent(event)) {
+    return;
+  }
+
   if (event.key === 'ArrowDown' || event.key === 'Down') {
     handleArrowDown(event);
     return;
@@ -722,6 +763,9 @@ function handleInputKeydown(event: KeyboardEvent) {
   }
 
   if (isEscapeKey(event)) {
+    if (!isExploreForegroundActive()) {
+      return;
+    }
     event.preventDefault();
     event.stopPropagation();
     void handleEscape();
@@ -872,7 +916,11 @@ async function retrySearch() {
 }
 
 function handleWindowKeydown(event: KeyboardEvent) {
-  if (!isEscapeKey(event)) {
+  if (event.defaultPrevented || isComposingKeyEvent(event) || !isEscapeKey(event)) {
+    return;
+  }
+
+  if (!isExploreForegroundActive()) {
     return;
   }
 

@@ -64,7 +64,7 @@
         <p class="m-0 text-muted">{{ t('trashPage.loading') }}</p>
       </section>
       <EmptyState
-        v-else-if="trashStore.initialized && trashStore.items.length === 0"
+        v-else-if="trashStore.initialized && trashStore.items.length === 0 && !trashStore.hasMore"
         :title="t('mediaRemoval.legacyEmpty')"
         :description="t('mediaRemoval.legacyDescription')"
       />
@@ -448,6 +448,9 @@ async function processSelection(action: 'restore' | 'delete') {
   pendingDeletePreconditions.value = {};
 
   if (succeeded.length > 0) {
+    if (trashStore.hasMore && trashStore.items.length === 0) {
+      void trashStore.loadMore();
+    }
     refreshVisibleDataInBackground();
   }
 }

@@ -13,9 +13,10 @@ import { useMomentsStore } from '../stores/moments';
 import { useTrashStore } from '../stores/trash';
 import TrashView from './TrashView.vue';
 
-const { restoreImageMock, deleteImageMock } = vi.hoisted(() => ({
+const { restoreImageMock, deleteImageMock, fetchTrashImagesMock } = vi.hoisted(() => ({
   restoreImageMock: vi.fn(),
-  deleteImageMock: vi.fn()
+  deleteImageMock: vi.fn(),
+  fetchTrashImagesMock: vi.fn()
 }));
 
 vi.mock('../api/gallery', async () => {
@@ -24,7 +25,8 @@ vi.mock('../api/gallery', async () => {
   return {
     ...actual,
     restoreImage: restoreImageMock,
-    deleteImage: deleteImageMock
+    deleteImage: deleteImageMock,
+    fetchTrashImages: fetchTrashImagesMock
   };
 });
 
@@ -99,7 +101,12 @@ vi.mock('../components/ErrorState.vue', async () => ({
 vi.mock('../components/InfiniteLoader.vue', async () => ({
   default: defineComponent({
     name: 'InfiniteLoader',
-    template: '<div data-test="infinite-loader" />'
+    props: {
+      loading: Boolean,
+      hasMore: Boolean
+    },
+    emits: ['load-more'],
+    template: '<button data-test="infinite-loader" type="button" :disabled="!hasMore" @click="$emit(\'load-more\')">Load more</button>'
   })
 }));
 
@@ -150,6 +157,7 @@ describe('TrashView', () => {
     setActivePinia(createPinia());
     restoreImageMock.mockReset();
     deleteImageMock.mockReset();
+    fetchTrashImagesMock.mockReset();
   });
 
   it('keeps only rejected entries selected and shows a safe reason per entry, even after a failed refresh', async () => {
@@ -688,5 +696,115 @@ describe('TrashView', () => {
     );
 
     fetchSpy.mockRestore();
+  });
+
+  it('loads the shifted 25th item after partial batch deletion while preserving failed selection and error messages (§6.3b)', async () => {
+    const serverItems = Array.from({ length: 25 }, (_, index) => createTrashItem(index + 1));
+    fetchTrashImagesMock.mockImplementation(async (page: number, limit: number) => {
+      const offset = (page - 1) * limit;
+      const slice = serverItems.slice(offset, offset + limit);
+      return {
+        items: slice,
+        page,
+        limit,
+        total: serverItems.length,
+        hasMore: offset + slice.length < serverItems.length
+      };
+    });
+
+    vi.spyOn(useFoldersStore(), 'fetchFolders').mockResolvedValue(undefined);
+    vi.spyOn(useFeedStore(), 'loadInitial').mockResolvedValue(undefined);
+    vi.spyOn(useLikesStore(), 'initialize').mockResolvedValue(undefined);
+    vi.spyOn(useMomentsStore(), 'fetchMoments').mockResolvedValue(undefined);
+    vi.spyOn(useAppStore(), 'fetchStats').mockResolvedValue(undefined);
+
+    deleteImageMock.mockImplementation(async (id: number) => {
+      if (id === 2) {
+        throw new RequestError('locked-item', 409, { code: 'LEGACY_POST_OWNERSHIP_UNCERTAIN' });
+      }
+      const idx = serverItems.findIndex((item) => item.id === id);
+      if (idx !== -1) serverItems.splice(idx, 1);
+      return { id, folderSlug: 'trip' };
+    });
+
+    const wrapper = mount(TrashView, {
+      global: { stubs: { RouterLink: true, WorkTrashSection: true, MediaTrashSection: true } }
+    });
+    await flushPromises();
+
+    const trashStore = useTrashStore();
+    expect(trashStore.items).toHaveLength(24);
+    expect(trashStore.hasMore).toBe(true);
+
+    // Select items #1 (will succeed) and #2 (will fail)
+    const checkboxes = wrapper.findAll('input[type="checkbox"]');
+    await checkboxes[0]!.setValue(true);
+    await checkboxes[1]!.setValue(true);
+
+    await wrapper.findAll('button').find((button) => button.text() === 'Permanently Delete')!.trigger('click');
+    await wrapper.get('[data-test="confirm-button"]').trigger('click');
+    await flushPromises();
+
+    // Item #1 removed, item #2 still selected with per-item error alert
+    expect(trashStore.items.map((item) => item.id)).toEqual(Array.from({ length: 23 }, (_, i) => i + 2));
+    const failedArticleBefore = wrapper.findAll('article')[0]!;
+    expect(failedArticleBefore.get<HTMLInputElement>('input[type="checkbox"]').element.checked).toBe(true);
+    expect(failedArticleBefore.get('[role="alert"]').text()).toContain('Keep the files and check the work association');
+
+    // Trigger loadMore -> shifted item #25 MUST be fetched without skipping, while item #2 keeps selection & error!
+    await wrapper.get('[data-test="infinite-loader"]').trigger('click');
+    await flushPromises();
+
+    expect(trashStore.items.map((item) => item.id)).toEqual(Array.from({ length: 24 }, (_, i) => i + 2));
+    expect(trashStore.items.at(-1)?.id).toBe(25);
+    expect(trashStore.hasMore).toBe(false);
+
+    const failedArticleAfter = wrapper.findAll('article')[0]!;
+    expect(failedArticleAfter.get<HTMLInputElement>('input[type="checkbox"]').element.checked).toBe(true);
+    expect(failedArticleAfter.get('[role="alert"]').text()).toContain('Keep the files and check the work association');
+    wrapper.unmount();
+  });
+
+  it('auto-backfills shifted item #25 instead of showing EmptyState when all 24 items on page 1 are deleted', async () => {
+    const serverItems = Array.from({ length: 25 }, (_, index) => createTrashItem(index + 1));
+    fetchTrashImagesMock.mockImplementation(async (page: number, limit: number) => {
+      const offset = (page - 1) * limit;
+      const slice = serverItems.slice(offset, offset + limit);
+      return {
+        items: slice,
+        page,
+        limit,
+        total: serverItems.length,
+        hasMore: offset + slice.length < serverItems.length
+      };
+    });
+
+    vi.spyOn(useFoldersStore(), 'fetchFolders').mockResolvedValue(undefined);
+    vi.spyOn(useFeedStore(), 'loadInitial').mockResolvedValue(undefined);
+    vi.spyOn(useLikesStore(), 'initialize').mockResolvedValue(undefined);
+    vi.spyOn(useMomentsStore(), 'fetchMoments').mockResolvedValue(undefined);
+    vi.spyOn(useAppStore(), 'fetchStats').mockResolvedValue(undefined);
+    deleteImageMock.mockImplementation(async (id: number) => {
+      const idx = serverItems.findIndex((item) => item.id === id);
+      if (idx !== -1) serverItems.splice(idx, 1);
+      return { id, folderSlug: 'trip' };
+    });
+
+    const wrapper = mount(TrashView, {
+      global: { stubs: { RouterLink: true, WorkTrashSection: true, MediaTrashSection: true } }
+    });
+    await flushPromises();
+
+    for (const checkbox of wrapper.findAll('input[type="checkbox"]')) {
+      await checkbox.setValue(true);
+    }
+    await wrapper.findAll('button').find((button) => button.text() === 'Permanently Delete')!.trigger('click');
+    await wrapper.get('[data-test="confirm-button"]').trigger('click');
+    await flushPromises();
+
+    expect(useTrashStore().items.map((item) => item.id)).toEqual([25]);
+    expect(useTrashStore().hasMore).toBe(false);
+    expect(wrapper.find('[data-test="empty-state"]').exists()).toBe(false);
+    wrapper.unmount();
   });
 });

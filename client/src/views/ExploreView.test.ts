@@ -10,11 +10,36 @@ import type { AppStatus, FeedItem, FolderSummary } from '../types/api';
 import ExploreView from './ExploreView.vue';
 
 vi.mock('../api/gallery', () => ({ fetchFeed: vi.fn(), fetchFeedSearch: vi.fn(), fetchFolders: vi.fn() }));
-const routerState = vi.hoisted(() => ({ route: { query: {} as Record<string, string> }, replace: vi.fn(), push: vi.fn() }));
+const routerState = vi.hoisted(() => ({
+  route: {
+    name: 'explore' as string | undefined,
+    fullPath: '/explore',
+    query: {} as Record<string, string>
+  },
+  replace: vi.fn(),
+  push: vi.fn()
+}));
 vi.mock('vue-router', async () => {
-  const { reactive } = await import('vue');
+  const { reactive, defineComponent } = await import('vue');
   routerState.route = reactive(routerState.route);
-  return { useRoute: () => routerState.route, useRouter: () => ({ replace: routerState.replace, push: routerState.push }) };
+  const RouterLink = defineComponent({
+    name: 'RouterLink',
+    props: { to: [String, Object], custom: Boolean },
+    setup(props, { slots }) {
+      const navigate = () => {
+        routerState.push(props.to);
+      };
+      return () =>
+        props.custom
+          ? slots.default?.({ href: '#', navigate })
+          : slots.default?.();
+    }
+  });
+  return {
+    RouterLink,
+    useRoute: () => routerState.route,
+    useRouter: () => ({ replace: routerState.replace, push: routerState.push })
+  };
 });
 function page(ids: number[], hasMore = false) {
   return { items: ids.map(id => ({ id, folderId: 1, folderSlug: 'sample', folderName: 'Sample', folderPath: 'sample', folderBreadcrumb: null, filename: `${id}.jpg`, width: 100, height: 100, mediaType: 'image', durationMs: null, thumbnailUrl: `/thumb/${id}`, previewUrl: `/preview/${id}`, sortTimestamp: id, takenAt: null } as FeedItem)), page: 1, limit: 30, total: 60, hasMore };
@@ -495,6 +520,207 @@ describe('explore search popover (Plan A) and canonical folder search', () => {
         params: { creatorId: '42' }
       });
       expect(useExploreStore().recentSearchQueries).toContain('starlightalias');
+    } finally {
+      wrapper.unmount();
+    }
+  });
+});
+
+describe('explore matched-member deep link and background Esc isolation (§6.2)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.resetAllMocks();
+    setActivePinia(createPinia());
+    window.localStorage.clear();
+    i18n.global.locale.value = 'en';
+    routerState.route.name = 'explore';
+    routerState.route.fullPath = '/explore';
+    routerState.route.query = {};
+    routerState.replace.mockImplementation(async (value) => {
+      routerState.route.name = value.name ?? 'explore';
+      routerState.route.query = value.query ?? {};
+    });
+    routerState.push.mockImplementation(async (value) => {
+      routerState.route.name = value.name;
+      routerState.route.query = value.query ?? {};
+    });
+    vi.mocked(fetchFeed).mockResolvedValue(page([10, 20], false));
+    vi.mocked(fetchFolders).mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    document.body.innerHTML = '';
+  });
+
+  it('opens matched ?media= deep link, ignores Esc while detail overlay is mounted in foreground, and preserves query and results after closing detail', async () => {
+    const matchedPost: FeedItem = {
+      id: 42,
+      folderId: 1,
+      folderSlug: 'sample',
+      folderName: 'Sample',
+      folderPath: 'sample',
+      folderBreadcrumb: null,
+      filename: '01-cover.jpg',
+      width: 100,
+      height: 100,
+      mediaType: 'image',
+      durationMs: null,
+      thumbnailUrl: '/thumb/42',
+      previewUrl: '/preview/42',
+      sortTimestamp: 42,
+      takenAt: null,
+      matchedMediaId: 102,
+      matchedMediaIndex: 2
+    };
+    vi.mocked(fetchFeedSearch).mockResolvedValue({
+      items: [matchedPost],
+      page: 1,
+      limit: 30,
+      total: 1,
+      hasMore: false
+    });
+
+    routerState.route.name = 'explore';
+    routerState.route.fullPath = '/explore?q=spotlight';
+    routerState.route.query = { q: 'spotlight' };
+
+    const wrapper = mount(ExploreView, {
+      attachTo: document.body,
+      global: {
+        stubs: {
+          Avatar: true,
+          ResilientImage: { template: '<img data-test="resilient-image" />' },
+          InfiniteLoader: { template: '<div data-test="infinite-loader" />' }
+        }
+      }
+    });
+
+    try {
+      await vi.advanceTimersByTimeAsync(180);
+      await flushPromises();
+
+      expect(wrapper.get('[data-test="matched-media-badge"]').text()).toBe('Match #2');
+      expect(fetchFeedSearch).toHaveBeenCalledTimes(1);
+
+      // Click matched tile -> opens detail modal route with ?media=102 and preserves background path
+      await wrapper.get('a.explore-grid__item').trigger('click');
+      await flushPromises();
+
+      expect(useAppStore().imageModalBackgroundPath).toBe('/explore?q=spotlight');
+      expect(routerState.push).toHaveBeenCalledWith({
+        name: 'image',
+        params: { id: '42' },
+        query: { q: 'spotlight', media: '102' }
+      });
+      expect(routerState.route.name).toBe('image');
+
+      // Mount App.vue's image modal layer while ExploreView stays mounted in background
+      const modalLayer = document.createElement('div');
+      modalLayer.className = 'app__image-modal-layer';
+      document.body.appendChild(modalLayer);
+
+      routerState.replace.mockClear();
+
+      // Press Escape while detail overlay is active -> background ExploreView MUST NOT clear search or hijack route
+      const escWhileOverlay = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true });
+      window.dispatchEvent(escWhileOverlay);
+      await flushPromises();
+
+      expect(escWhileOverlay.defaultPrevented).toBe(false);
+      expect((wrapper.get('input[type="search"]').element as HTMLInputElement).value).toBe('spotlight');
+      expect(useExploreStore().searchItems.map((item) => item.id)).toEqual([42]);
+      expect(routerState.replace).not.toHaveBeenCalled();
+
+      // Close detail overlay -> return to Explore foreground -> original query & results remain intact without refetch
+      modalLayer.remove();
+      routerState.route.name = 'explore';
+      routerState.route.query = { q: 'spotlight' };
+      useAppStore().clearImageModalBackground();
+      await flushPromises();
+
+      expect((wrapper.get('input[type="search"]').element as HTMLInputElement).value).toBe('spotlight');
+      expect(useExploreStore().searchItems.map((item) => item.id)).toEqual([42]);
+      expect(fetchFeedSearch).toHaveBeenCalledTimes(1);
+
+      // Now Escape in foreground ExploreView DOES close search cleanly
+      const escForeground = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true });
+      window.dispatchEvent(escForeground);
+      await flushPromises();
+
+      expect(escForeground.defaultPrevented).toBe(true);
+      expect((wrapper.get('input[type="search"]').element as HTMLInputElement).value).toBe('');
+      expect(useExploreStore().searchItems).toEqual([]);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('ignores Escape during IME composition, open dialogs, and already defaultPrevented events', async () => {
+    vi.mocked(fetchFeedSearch).mockResolvedValue(page([77], false));
+    routerState.route.name = 'explore';
+    routerState.route.query = { q: 'aurora' };
+
+    const wrapper = mount(ExploreView, {
+      attachTo: document.body,
+      global: {
+        stubs: {
+          Avatar: true,
+          ExploreGrid: { props: ['items'], template: '<div data-test="results">{{ items.map(i => i.id).join(",") }}</div>' },
+          InfiniteLoader: { template: '<div data-test="infinite-loader" />' }
+        }
+      }
+    });
+
+    try {
+      await vi.advanceTimersByTimeAsync(180);
+      await flushPromises();
+      const input = wrapper.get('input[type="search"]');
+      expect((input.element as HTMLInputElement).value).toBe('aurora');
+
+      // 1. IME composition Escape on input and window must NOT clear search
+      input.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, cancelable: true }));
+      await flushPromises();
+      expect((input.element as HTMLInputElement).value).toBe('aurora');
+      expect(wrapper.get('[data-test="results"]').text()).toBe('77');
+
+      // 2. Open native <dialog open> blocks Explore Esc
+      const dialog = document.createElement('dialog');
+      dialog.setAttribute('open', '');
+      document.body.appendChild(dialog);
+      const escWithDialog = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true });
+      window.dispatchEvent(escWithDialog);
+      await flushPromises();
+      expect(escWithDialog.defaultPrevented).toBe(false);
+      expect((input.element as HTMLInputElement).value).toBe('aurora');
+      dialog.remove();
+
+      // 3. Open ARIA modal dialog blocks Explore Esc
+      const ariaDialog = document.createElement('div');
+      ariaDialog.setAttribute('role', 'dialog');
+      ariaDialog.setAttribute('aria-modal', 'true');
+      document.body.appendChild(ariaDialog);
+      const escWithAriaDialog = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true });
+      window.dispatchEvent(escWithAriaDialog);
+      await flushPromises();
+      expect(escWithAriaDialog.defaultPrevented).toBe(false);
+      expect((input.element as HTMLInputElement).value).toBe('aurora');
+      ariaDialog.remove();
+
+      // 4. Already defaultPrevented Escape is ignored
+      const alreadyHandled = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true });
+      alreadyHandled.preventDefault();
+      window.dispatchEvent(alreadyHandled);
+      await flushPromises();
+      expect((input.element as HTMLInputElement).value).toBe('aurora');
+
+      // 5. Plain Escape in active foreground clears search
+      const plainEsc = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true });
+      window.dispatchEvent(plainEsc);
+      await flushPromises();
+      expect(plainEsc.defaultPrevented).toBe(true);
+      expect((input.element as HTMLInputElement).value).toBe('');
     } finally {
       wrapper.unmount();
     }

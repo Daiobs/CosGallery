@@ -1588,7 +1588,8 @@
     "folderPostsOne": "{count} elemento multimedia",
     "folderPostsOther": "{count} elementos multimedia",
     "folderAliasContext": "alias: {alias}",
-    "searchLabel": "Buscar creadores, alias, títulos de obras, medios o carpetas de la biblioteca"
+    "searchLabel": "Buscar creadores, alias, títulos de obras, medios o carpetas de la biblioteca",
+    "matchedMediaBadge": "Coincidencia n.º {index}"
   },
   "mediaRemoval": {
     "legacyErrors": {

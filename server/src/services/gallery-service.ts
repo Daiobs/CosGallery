@@ -192,7 +192,15 @@ interface PlaceRowFields {
   placeIsApproximate?: number | null;
 }
 
-type IndexedFeedImage = FeedImage & PlaceRowFields & { playbackStrategy?: PlaybackStrategy | null };
+type IndexedFeedImage = FeedImage & PlaceRowFields & {
+  playbackStrategy?: PlaybackStrategy | null;
+  matchedMediaId?: number;
+  matchedMediaIndex?: number;
+};
+type SearchFeedImage = FeedImage & {
+  matchedMediaId?: number;
+  matchedMediaIndex?: number;
+};
 type IndexedImageDetail = ImageDetail & PlaceRowFields & { playbackStrategy?: PlaybackStrategy | null; exifJson?: string | null };
 type IndexedTrashImage = TrashImage & PlaceRowFields & { playbackStrategy?: PlaybackStrategy | null };
 type ScanSummaryRecord = ReturnType<typeof scanRunRepository.latestCompleted>;
@@ -738,7 +746,21 @@ function mapFeedCover(
   image: IndexedFeedImage,
   preloadedParentNames?: Map<string, string>
 ): Omit<FeedImage, 'mediaItems'> {
-  const { derivativeSourceVersion, playbackStrategy, placeId, placeSlug, placeName, placeKind, placeIsApproximate, isSaved, mediaItems, itemCount, ...rest } = image;
+  const {
+    derivativeSourceVersion,
+    playbackStrategy,
+    placeId,
+    placeSlug,
+    placeName,
+    placeKind,
+    placeIsApproximate,
+    isSaved,
+    mediaItems,
+    itemCount,
+    matchedMediaId: _matchedMediaId,
+    matchedMediaIndex: _matchedMediaIndex,
+    ...rest
+  } = image;
   return {
     ...rest,
     postType: rest.postType ?? 'single',
@@ -2126,8 +2148,19 @@ export const galleryService = {
     }
 
     const { total, items } = postRepository.searchVisiblePosts(normalizedQuery, page, limit);
+    const mappedItems = mapFeedItems(items).map((mapped, index): SearchFeedImage => {
+      const source = items[index];
+      if (source?.matchedMediaId !== undefined && source.matchedMediaIndex !== undefined) {
+        return {
+          ...mapped,
+          matchedMediaId: source.matchedMediaId,
+          matchedMediaIndex: source.matchedMediaIndex
+        };
+      }
+      return mapped;
+    });
 
-    return buildPaginatedPayload(mapFeedItems(items), page, limit, total);
+    return buildPaginatedPayload(mappedItems, page, limit, total);
   },
 
   listMoments() {

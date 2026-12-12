@@ -2,7 +2,7 @@ import { databaseManager, runInWriteTransaction, withImmediateTransaction } from
 import { assertLegacyPostUnowned, requireCurrentTarget, type LegacyPostTarget } from './legacy-post-removal.js';
 import { notifyLibraryIndexReset } from './library-reset-hooks.js';
 import { createUnchangedReadCache } from './unchanged-read-cache.js';
-import { searchVisiblePostMatches } from './media-search.js';
+import { resolveSearchMatchedMembers, searchVisiblePostMatches } from './media-search.js';
 import { invalidateGalleryStatisticsCache } from '../services/gallery-statistics-cache.js';
 import { effectivePostSortSql } from './work-sort-sql.js';
 import { getReelOriginalVersion, clearReelSourceVersionCache } from '../utils/reel-source-version.js';
@@ -59,6 +59,11 @@ import type {
 } from '../types/models.js';
 
 import type { DatabaseSync } from 'node:sqlite';
+
+export type SearchFeedPost = FeedPost & {
+  matchedMediaId?: number;
+  matchedMediaIndex?: number;
+};
 
 export interface FeedReadOptions {
   // Candidate selection may defer media, but API results must be batch-hydrated before returning.
@@ -2653,7 +2658,7 @@ export const postRepository = {
     return unique.flatMap(id=>byId.has(id)?[byId.get(id)!]:[]);
   },
 
-  searchVisiblePosts(query: string, page: number, limit: number): { total: number; items: FeedPost[] } {
+  searchVisiblePosts(query: string, page: number, limit: number): { total: number; items: SearchFeedPost[] } {
     const matches = searchVisiblePostMatches(query, {
       database: databaseManager.connection,
       visiblePostWhereSql: VISIBLE_POST_WHERE_SQL
@@ -2678,13 +2683,29 @@ export const postRepository = {
     const ordered = pageIds
       .map((id) => byId.get(id))
       .filter((row): row is FeedPost => row !== undefined);
+    const hydrated = this.hydratePostItems(ordered) as SearchFeedPost[];
+    const matchedMembersByPostId = resolveSearchMatchedMembers(
+      databaseManager.connection,
+      query,
+      pageMatches,
+      hydrated
+    );
+    if (matchedMembersByPostId.size > 0) {
+      for (const post of hydrated) {
+        const hit = matchedMembersByPostId.get(post.id);
+        if (hit) {
+          post.matchedMediaId = hit.matchedMediaId;
+          post.matchedMediaIndex = hit.matchedMediaIndex;
+        }
+      }
+    }
     return {
       total,
-      items: this.hydratePostItems(ordered)
+      items: hydrated
     };
   },
 
-  listVisibleSearch(query: string, page: number, limit: number): FeedPost[] {
+  listVisibleSearch(query: string, page: number, limit: number): SearchFeedPost[] {
     return this.searchVisiblePosts(query, page, limit).items;
   },
 

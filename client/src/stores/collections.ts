@@ -382,6 +382,11 @@ export const useCollectionsStore = defineStore('collections', {
   },
   actions: {
     syncSavedState(item: FeedItem) {
+      const authStore = useAuthStore();
+      if (!authStore.canUseSharedCollections || this.mode === 'local') {
+        return;
+      }
+
       if (this.savedStateByImageId[item.id] === undefined) {
         this.savedStateByImageId[item.id] = item.isSaved === true;
       }
@@ -474,6 +479,7 @@ export const useCollectionsStore = defineStore('collections', {
       }
 
       const initToken = this.initializeRequestToken + 1;
+      const previousMode = this.mode;
       this.initializeRequestToken = initToken;
       this.mode = mode;
       this.loading = true;
@@ -486,6 +492,12 @@ export const useCollectionsStore = defineStore('collections', {
             if (initToken !== this.initializeRequestToken) {
               return;
             }
+            if (previousMode !== 'shared') {
+              this.membershipByImageId = {};
+              this.membershipRefreshRequired = [];
+              this.savedStateByImageId = {};
+              this.bookmarkedStateByImageId = {};
+            }
             this.items = payload.items;
           } else {
             const collections = readLocalCollections();
@@ -494,6 +506,8 @@ export const useCollectionsStore = defineStore('collections', {
             }
             this.items = collections.map(toCollectionSummary);
             const defaultCollection = collections.find((collection) => collection.isDefault);
+            this.membershipByImageId = {};
+            this.membershipRefreshRequired = [];
             this.savedStateByImageId = Object.fromEntries((defaultCollection?.items ?? []).map((item) => [item.id, true]));
             this.bookmarkedStateByImageId = { ...this.savedStateByImageId };
             writeLocalCollections(collections);

@@ -1,6 +1,6 @@
 <template>
   <section class="explore-grid" aria-label="Explore posts">
-    <RouterLink v-for="(item, index) in items" :key="item.id" custom :to="buildPostRoute(item.id)" v-slot="{ href, navigate }">
+    <RouterLink v-for="(item, index) in items" :key="item.id" custom :to="buildPostRoute(item)" v-slot="{ href, navigate }">
       <a
         :href="href"
         class="explore-grid__item group"
@@ -14,17 +14,26 @@
             {{ formatMediaDuration(item.durationMs) }}
           </span>
         </div>
+        <span
+          v-if="hasMatchedMedia(item)"
+          class="explore-grid__match-badge"
+          data-test="matched-media-badge"
+        >
+          {{ t('explore.matchedMediaBadge', { index: item.matchedMediaIndex }) }}
+        </span>
       </a>
     </RouterLink>
   </section>
 </template>
 
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n';
 import { RouterLink, useRoute } from 'vue-router';
 
 import { useAppStore } from '../stores/app';
 import type { FeedItem } from '../types/api';
 import { formatMediaDuration } from '../utils/media';
+import { explorePostRoute } from '../utils/work-gallery';
 import ResilientImage from './ResilientImage.vue';
 
 defineProps<{
@@ -39,17 +48,25 @@ const FEATURE_INDEXES = new Set([2, 8, 13]);
 
 const appStore = useAppStore();
 const route = useRoute();
+const { t } = useI18n();
 
 function getTileClass(index: number): string {
   return FEATURE_INDEXES.has(index % 15) ? 'explore-grid__item--feature' : '';
 }
 
-function buildPostRoute(id: number) {
-  return {
-    name: 'image',
-    params: { id: String(id) },
-    query: route.query
-  };
+function hasMatchedMedia(item: FeedItem): boolean {
+  return (
+    typeof item.matchedMediaId === 'number' &&
+    Number.isSafeInteger(item.matchedMediaId) &&
+    item.matchedMediaId > 0 &&
+    typeof item.matchedMediaIndex === 'number' &&
+    Number.isSafeInteger(item.matchedMediaIndex) &&
+    item.matchedMediaIndex > 0
+  );
+}
+
+function buildPostRoute(item: FeedItem) {
+  return explorePostRoute(item, route.query);
 }
 
 function handleImageNavigation(event: MouseEvent, item: FeedItem, navigate: () => void) {
@@ -92,6 +109,25 @@ function handleImageNavigation(event: MouseEvent, item: FeedItem, navigate: () =
 .explore-grid__item:hover :deep(img) {
   transform: scale(1.02);
   opacity: 0.92;
+}
+
+.explore-grid__match-badge {
+  position: absolute;
+  left: 0.45rem;
+  bottom: 0.45rem;
+  max-width: calc(100% - 0.9rem);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-radius: 999px;
+  background: rgba(10, 14, 24, 0.72);
+  color: #fff;
+  padding: 0.16rem 0.5rem;
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.25;
+  pointer-events: none;
+  backdrop-filter: blur(4px);
 }
 
 @media (min-width: 1080px) {

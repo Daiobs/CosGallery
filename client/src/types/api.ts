@@ -137,6 +137,8 @@ export interface FeedItem {
   place?: PlaceSummary | null;
   mediaItems?: PostMediaItem[];
   itemCount?: number;
+  matchedMediaId?: number;
+  matchedMediaIndex?: number;
 }
 
 /** One video media item. id is the media ID; parent post actions use postId. */

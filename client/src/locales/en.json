@@ -1588,7 +1588,8 @@
     "folderPostsOne": "{count} media item",
     "folderPostsOther": "{count} media items",
     "folderAliasContext": "aka {alias}",
-    "searchLabel": "Search creators, aliases, work titles, media, or library folders"
+    "searchLabel": "Search creators, aliases, work titles, media, or library folders",
+    "matchedMediaBadge": "Match #{index}"
   },
   "mediaRemoval": {
     "legacyErrors": {

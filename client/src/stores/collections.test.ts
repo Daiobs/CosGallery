@@ -967,4 +967,88 @@ describe('collections store', () => {
     expect(updateCollectionMock).not.toHaveBeenCalled();
     expect(deleteCollectionMock).not.toHaveBeenCalled();
   });
+
+  it('never seeds local saved/bookmarked state from server item.isSaved in anonymous public mode and saves on first click (§6.3c)', async () => {
+    useLocalCollectionsMode();
+    const store = useCollectionsStore();
+    const itemWithLeakedSaved: FeedItem = {
+      ...createFeedItem(88),
+      isSaved: true
+    };
+
+    // Even before initialize(), syncSavedState must ignore server isSaved when canUseSharedCollections is false
+    store.syncSavedState(itemWithLeakedSaved);
+    expect(store.isSaved(88)).toBe(false);
+    expect(store.isBookmarked(88)).toBe(false);
+
+    await store.initialize();
+    store.syncSavedState(itemWithLeakedSaved);
+    expect(store.isSaved(88)).toBe(false);
+    expect(store.isBookmarked(88)).toBe(false);
+
+    // First click in fresh anonymous browser MUST save into localStorage (not attempt removing a non-existent entry)
+    await store.toggleDefaultSave(itemWithLeakedSaved);
+    expect(store.isSaved(88)).toBe(true);
+    expect(store.isBookmarked(88)).toBe(true);
+    expect(store.defaultCollection?.itemCount).toBe(1);
+    expect(window.localStorage.getItem('foldergram-local-collections-v1')).toContain('"id":88');
+    expect(saveImageMock).not.toHaveBeenCalled();
+    expect(unsaveImageMock).not.toHaveBeenCalled();
+
+    // Second click unsaves cleanly
+    await store.toggleDefaultSave(itemWithLeakedSaved);
+    expect(store.isSaved(88)).toBe(false);
+    expect(store.isBookmarked(88)).toBe(false);
+    expect(store.defaultCollection?.itemCount).toBe(0);
+  });
+
+  it('clears shared saved/membership cache when transitioning from authenticated shared mode to anonymous local mode on logout (§6.3c)', async () => {
+    const authStore = useAuthStore();
+    const savedCollection = createCollection('saved', 'Saved', true);
+    fetchCollectionsMock.mockResolvedValue({ items: [savedCollection] });
+    fetchImageCollectionsMock.mockResolvedValue({
+      imageId: 91,
+      isSaved: true,
+      items: [{ ...savedCollection, containsImage: true }]
+    });
+
+    const store = useCollectionsStore();
+    const item: FeedItem = { ...createFeedItem(91), isSaved: true };
+    await store.initialize();
+    store.syncSavedState(item);
+    await store.fetchMembership(91);
+    expect(store.isSaved(91)).toBe(true);
+    expect(store.isBookmarked(91)).toBe(true);
+
+    // Simulate logout to anonymous public browsing
+    useLocalCollectionsMode();
+    await store.initialize();
+    store.syncSavedState(item);
+
+    expect(store.mode).toBe('local');
+    expect(store.isSaved(91)).toBe(false);
+    expect(store.isBookmarked(91)).toBe(false);
+    expect(store.membershipByImageId[91]).toBeUndefined();
+
+    // Simulate logging back in as admin -> shared mode syncSavedState works as before
+    authStore.$patch({
+      role: 'admin',
+      authenticated: true,
+      likesMode: 'shared',
+      capabilities: {
+        canManageLibrary: true,
+        canDeleteMedia: true,
+        canAccessSettings: true,
+        canUseSharedLikes: true,
+        canUseLocalFavorites: false,
+        canUseSharedCollections: true,
+        canUseLocalCollections: false
+      }
+    });
+    await store.initialize();
+    store.syncSavedState(item);
+    expect(store.mode).toBe('shared');
+    expect(store.isSaved(91)).toBe(true);
+    expect(store.isBookmarked(91)).toBe(true);
+  });
 });
