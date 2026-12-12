@@ -51,6 +51,7 @@
     <template v-else>
       <p
         v-if="actionError"
+        role="alert"
         class="m-0 px-4 py-[0.75rem] rounded-[0.85rem] border border-[rgba(217,48,37,0.24)] text-[0.88rem] text-[#b42318] bg-[rgba(217,48,37,0.08)]"
       >
         {{ actionError }}
@@ -91,7 +92,7 @@
                 class="cursor-pointer disabled:cursor-not-allowed"
                 type="checkbox"
                 :checked="isSelected(item.id)"
-                :disabled="isItemVolumeBlocked(item)"
+                :disabled="processing || isItemVolumeBlocked(item)"
                 @change="toggleSelected(item.id)"
               />
             </label>
@@ -100,7 +101,7 @@
               class="relative block w-full aspect-square overflow-hidden border-0 p-0 text-left bg-surface-alt"
               :class="isItemVolumeBlocked(item) ? 'cursor-not-allowed opacity-80' : 'cursor-pointer'"
               type="button"
-              :disabled="isItemVolumeBlocked(item)"
+              :disabled="processing || isItemVolumeBlocked(item)"
               :title="isItemVolumeBlocked(item) ? t('offlineUx.deleteUnavailable') : undefined"
               :aria-pressed="isSelected(item.id)"
               :aria-label="itemSelectionAriaLabel(item.id, displayCaption(item))"
@@ -145,6 +146,9 @@
 
             <div class="grid gap-[0.35rem] px-3 py-3">
               <p class="m-0 text-[0.84rem] truncate">{{ displayCaption(item) }}</p>
+              <p v-if="itemErrorKeys[item.id]" role="alert" class="m-0 text-sm text-[#b42318]">
+                {{ t(itemErrorKeys[item.id]) }}
+              </p>
               <p class="m-0 text-[0.74rem] text-muted">{{ t('trashPage.trashedAt', { date: formatTrashedAt(item.trashedAt) }) }}</p>
               <p
                 v-if="isItemVolumeBlocked(item)"
@@ -173,7 +177,7 @@
       :loading-label="t('trashPage.restoreDialog.loading')"
       :loading="processing"
       @cancel="restoreConfirmOpen = false"
-      @confirm="handleRestore"
+      @confirm="processSelection('restore')"
     />
 
     <ConfirmDialog
@@ -185,7 +189,7 @@
       :loading-label="t('trashPage.deleteDialog.loading')"
       :loading="processing"
       @cancel="permanentConfirmOpen = false"
-      @confirm="handlePermanentDelete"
+      @confirm="processSelection('delete')"
     >
       <template #details>
         <p class="m-0 mt-3 px-3 py-[0.8rem] rounded-[0.9rem] border border-[rgba(217,48,37,0.24)] text-[0.84rem] text-[#b42318] bg-[rgba(217,48,37,0.08)]">
@@ -218,6 +222,7 @@ import { useTrashStore } from '../stores/trash';
 import type { TrashItem } from '../types/api';
 import { resolveDisplayCaption } from '../utils/caption';
 import { formatFolderTitle } from '../utils/folder-titles';
+import { legacyPostFailureKey } from '../utils/legacy-post-removal';
 
 const { t, locale } = useI18n();
 const appStore = useAppStore();
@@ -235,6 +240,7 @@ function trashChanged() {
 }
 const selectedIds = ref<number[]>([]);
 const actionError = ref<string | null>(null);
+const itemErrorKeys = ref<Record<number, string>>({});
 const processing = ref(false);
 const restoreConfirmOpen = ref(false);
 const permanentConfirmOpen = ref(false);
@@ -283,7 +289,7 @@ function isSelected(id: number): boolean {
 
 function toggleSelected(id: number) {
   const target = trashStore.items.find((entry) => entry.id === id);
-  if (target && isItemVolumeBlocked(target)) {
+  if (processing.value || !target || isItemVolumeBlocked(target)) {
     return;
   }
   if (isSelected(id)) {
@@ -335,22 +341,18 @@ async function refreshVisibleData() {
 }
 
 function refreshVisibleDataInBackground() {
-  void refreshVisibleData().catch((error) => {
-    actionError.value = error instanceof Error ? error.message : t('trashPage.errors.refresh');
+  void refreshVisibleData().catch(() => {
+    actionError.value ??= t('trashPage.errors.refresh');
   });
 }
 
 async function processSelection(action: 'restore' | 'delete') {
   const ids = [...selectedIds.value];
-  if (ids.length === 0) {
-    return {
-      succeededCount: 0,
-      failedCount: 0
-    };
-  }
+  if (processing.value || !ids.length) return;
 
   processing.value = true;
   actionError.value = null;
+  itemErrorKeys.value = {};
   const succeeded: number[] = [];
   let failedCount = 0;
 
@@ -362,7 +364,8 @@ async function processSelection(action: 'restore' | 'delete') {
         await deleteImage(id);
       }
       succeeded.push(id);
-    } catch {
+    } catch (error) {
+      itemErrorKeys.value[id] = legacyPostFailureKey(error);
       failedCount += 1;
     }
   }
@@ -379,28 +382,11 @@ async function processSelection(action: 'restore' | 'delete') {
   }
 
   processing.value = false;
+  restoreConfirmOpen.value = false;
+  permanentConfirmOpen.value = false;
 
   if (succeeded.length > 0) {
     refreshVisibleDataInBackground();
-  }
-
-  return {
-    succeededCount: succeeded.length,
-    failedCount
-  };
-}
-
-async function handleRestore() {
-  const result = await processSelection('restore');
-  if (result.succeededCount > 0 || result.failedCount === 0) {
-    restoreConfirmOpen.value = false;
-  }
-}
-
-async function handlePermanentDelete() {
-  const result = await processSelection('delete');
-  if (result.succeededCount > 0 || result.failedCount === 0) {
-    permanentConfirmOpen.value = false;
   }
 }
 

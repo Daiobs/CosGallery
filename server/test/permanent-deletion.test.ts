@@ -428,7 +428,15 @@ describe.sequential('crash-recoverable permanent post deletion', () => {
     expect(await journalFiles()).toEqual([]);
   });
 
-  it('degrades unrestorable and corrupt deletion journals without blocking healthy recovery, scans, or exposing host paths', async () => {
+  // These two historical cases allow a disjoint write on the same volume.
+  // V3 instead blocks new writes until the operation is resolved.
+  async function useLegacyJournal(file: string) {
+    const journal = JSON.parse(await fs.readFile(file, 'utf8'));
+    journal.version = journal.volumeUuid ? 2 : 1;
+    await fs.writeFile(file, JSON.stringify(journal));
+  }
+
+  it('degrades unrestorable and corrupt legacy journals without blocking healthy recovery, scans, or exposing host paths', async () => {
     const { permanentDeletionService } = await import('../src/services/permanent-deletion-service.js');
     const { getAdminDiagnostics } = await import('../src/services/admin-diagnostics-service.js');
 
@@ -445,6 +453,7 @@ describe.sequential('crash-recoverable permanent post deletion', () => {
     const journalsDir = path.join(appConfig.galleryRoot, '.foldergram-delete-quarantine', 'journals');
     const [brokenJournalName] = await journalFiles();
     expect(brokenJournalName).toBeTruthy();
+    await useLegacyJournal(path.join(journalsDir, brokenJournalName!));
     // Place a conflicting file at the original destination so restoreEntry refuses to overwrite it.
     await writeFile(originalPath(brokenPost.images[0]), 'conflicting-new-original');
 
@@ -519,6 +528,7 @@ describe.sequential('crash-recoverable permanent post deletion', () => {
     const [brokenJournalName] = await journalFiles();
     expect(brokenJournalName).toBeTruthy();
 
+    await useLegacyJournal(path.join(journalsDir, brokenJournalName!));
     // Occupy brokenPost's original destination so recovery cannot restore it.
     await writeFile(originalPath(brokenPost.images[0]), 'conflicting-replacement');
 
@@ -571,9 +581,19 @@ describe.sequential('crash-recoverable permanent post deletion', () => {
     expect(await journalFiles()).toEqual([]);
     await expect(fs.readFile(originalPath(brokenPost.images[0]), 'utf8')).resolves.toBe('original:guard-overlap/photo.jpg');
 
+    // Recovery cleared the journal, but the second Post still points at this
+    // thumbnail. Restore its own original reference before resuming deletion.
+    await expect(service.deletePost(brokenPost.post.id)).rejects.toMatchObject({
+      status: 409, code: 'LEGACY_POST_OWNERSHIP_UNCERTAIN'
+    });
+    expect(await journalFiles()).toEqual([]);
+    await expectPostFiles(brokenPost.images, true);
+    databaseManager.connection.prepare('UPDATE images SET thumbnail_path=? WHERE id=?')
+      .run(overlappingPost.images[0].thumbnail_path, overlappingPost.images[0].id);
     const deletedBrokenAfterResolve = await service.deletePost(brokenPost.post.id);
     expect(deletedBrokenAfterResolve).toMatchObject({ id: brokenPost.post.id });
     expect(postRepository.findById(brokenPost.post.id)).toBeUndefined();
+    await expectPostFiles(overlappingPost.images, true);
 
     // 8. Re-introduce a corrupt journal and verify healthy scans still succeed while deletePost stays fail-closed.
     const postDuringCorruptScan = await createSingle('guard-scan/photo.jpg');

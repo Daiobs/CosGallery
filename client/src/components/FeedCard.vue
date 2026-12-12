@@ -368,7 +368,7 @@
           <span>{{ t('post.viewer.openOriginalFile') }}</span>
         </button>
         <button
-          v-if="authStore.canDeleteMedia"
+          v-if="authStore.canDeleteMedia && indexedMediaCount !== null"
           class="flex items-center gap-[0.8rem] w-full px-4 py-[0.95rem] border-0 border-b border-border text-[#d93025] bg-transparent cursor-pointer text-left disabled:opacity-70 disabled:cursor-wait"
           type="button"
           :disabled="deleting"
@@ -385,6 +385,9 @@
           </svg>
           <span>{{ t('post.viewer.deletePost') }}</span>
         </button>
+        <p v-else-if="authStore.canDeleteMedia" class="m-0 px-4 py-3 text-sm text-muted">
+          {{ t('post.feedCard.delete.countUnavailable') }}
+        </p>
         <button
           class="flex items-center gap-[0.8rem] w-full px-4 py-[0.95rem] border-0 text-text bg-transparent cursor-pointer text-left"
           type="button"
@@ -447,6 +450,7 @@
         </p>
         <p
           v-if="deleteError"
+          role="alert"
           class="m-0 mt-3 px-3 py-[0.8rem] rounded-[0.9rem] border border-[rgba(217,48,37,0.24)] text-[0.84rem] text-[#b42318] bg-[rgba(217,48,37,0.08)]"
         >
           {{ deleteError }}
@@ -480,6 +484,7 @@ import type { FeedItem, PostMediaItem } from '../types/api';
 import { resolveDisplayCaption } from '../utils/caption';
 import { formatFolderTitle } from '../utils/folder-titles';
 import { toPlayerSrc } from '../utils/hls-detection';
+import { legacyPostFailureKey } from '../utils/legacy-post-removal';
 import { formatMediaDuration, formatVideoTimestamp } from '../utils/media';
 import { resolveFeedAspectRatio } from '../utils/media-layout';
 import { getOriginalMediaDownloadUrl, getOriginalMediaUrl } from '../utils/original-media';
@@ -740,10 +745,20 @@ const homeVideoTimeLabel = computed(() =>
 const showHomeVideoControls = computed(() => props.isActiveVideo || isHomeVideoFullscreen.value);
 const showHomeVideoSurfaceControls = computed(() => props.isActiveVideo || isHomeVideoFullscreen.value);
 const showHomeVideoPausedIndicator = computed(() => showHomeVideoSurfaceControls.value && isHomeVideoPaused.value);
+// A preview can have only the first few items. Never use its size as the removal scope.
+const indexedMediaCount = computed(() => {
+  const count = props.item.itemCount ?? (props.item.postType === 'single' ? 1 : null);
+  return count !== null && Number.isSafeInteger(count) && count > 0 && count >= displayedMediaItems.value.length
+    ? count
+    : null;
+});
+watch([() => props.item.id, indexedMediaCount, () => authStore.canDeleteMedia], () => {
+  confirmDeleteOpen.value = false;
+});
 const deleteDialogMessage = computed(() =>
   deleteOriginalFromDisk.value
-    ? t('post.feedCard.delete.messagePermanent')
-    : t('post.feedCard.delete.messageTrash')
+    ? t('post.feedCard.delete.messagePermanent', { count: indexedMediaCount.value })
+    : t('post.feedCard.delete.messageTrash', { count: indexedMediaCount.value })
 );
 const deleteDialogConfirmLabel = computed(() =>
   deleteOriginalFromDisk.value ? t('post.feedCard.delete.confirmPermanent') : t('post.feedCard.delete.confirm')
@@ -1170,7 +1185,7 @@ async function handleCaptionSave(nextCaption: string | null) {
 }
 
 function handleDelete() {
-  if (!authStore.canDeleteMedia) {
+  if (!authStore.canDeleteMedia || indexedMediaCount.value === null || deleting.value) {
     return;
   }
 
@@ -1189,7 +1204,7 @@ async function handleLike() {
 }
 
 async function confirmDelete() {
-  if (!authStore.canDeleteMedia) {
+  if (!confirmDeleteOpen.value || !authStore.canDeleteMedia || indexedMediaCount.value === null || deleting.value) {
     return;
   }
 
@@ -1206,7 +1221,7 @@ async function confirmDelete() {
     confirmDeleteOpen.value = false;
     deleteOriginalFromDisk.value = false;
   } catch (error) {
-    deleteError.value = error instanceof Error ? error.message : 'Unable to delete post';
+    deleteError.value = t(legacyPostFailureKey(error));
   } finally {
     deleting.value = false;
   }

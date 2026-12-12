@@ -1321,14 +1321,15 @@
       "openPost": "打开媒体",
       "moreOptions": "更多选项",
       "delete": {
-        "title": "回收或删除此媒体条目？",
-        "messagePermanent": "这会永久删除此媒体条目，并从磁盘移除其包含的所有原始媒体文件。",
-        "messageTrash": "这会将此媒体条目移入回收站，并保留其包含的原始文件，之后可以恢复。",
+        "title": "回收或删除整个图集？",
+        "messagePermanent": "本图集已索引的 {count} 个媒体将全部永久删除，包含当前查看的这一项。作品的其他副本不受影响。",
+        "messageTrash": "本图集已索引的 {count} 个媒体将全部移入回收站，包含当前查看的这一项。作品的其他副本不受影响。",
         "confirmPermanent": "永久删除",
         "confirm": "移入回收站",
-        "deleteOriginalLabel": "同时从磁盘永久删除原始文件",
-        "deleteOriginalDescription": "保持未勾选可将此媒体条目移入回收站，保留其包含的全部原始文件。",
-        "deleteOriginalWarning": "这会从磁盘永久删除原始文件、缩略图和预览图。此操作无法撤销。"
+        "deleteOriginalLabel": "永久删除本图集的全部原始文件",
+        "deleteOriginalDescription": "不勾选将保留原始文件，之后可从回收站恢复。",
+        "deleteOriginalWarning": "原始文件、缩略图和预览图都会从磁盘永久删除。此操作无法撤销。",
+        "countUnavailable": "无法确认已索引媒体总数，请先核对图集。"
       }
     },
     "loading": "正在加载媒体…",
@@ -1590,6 +1591,17 @@
     "searchLabel": "搜索博主、别名、作品标题、媒体或图库目录"
   },
   "mediaRemoval": {
+    "legacyErrors": {
+      "ownership": "图集归属或文件路径存在疑点。请保留文件并核对作品关联。",
+      "changed": "图集或关联已变化，请核对图集和文件的当前状态。",
+      "recoveryPending": "删除已中止，部分文件尚待恢复。请保留现有文件和隔离材料，先核对恢复冲突。",
+      "managedRemoval": "该图集存在作品关联或单项媒体回收历史。请保留文件并核对作品关联和媒体回收记录。",
+      "managedRestore": "请核对并使用对应的作品或单项媒体回收记录恢复。",
+      "readOnly": "目标存储卷为只读，无法执行此操作。",
+      "volumeUnavailable": "目标存储卷不存在或暂不支持。",
+      "missing": "未找到该图集，请核对当前图库和回收站。",
+      "unknown": "无法确认操作结果，请核对图集和文件的当前状态。"
+    },
     "legacyTitle": "其他图集回收记录",
     "legacyEmpty": "没有其他图集回收记录",
     "legacyDescription": "整作品与单独媒体的回收记录分别显示在上方。",

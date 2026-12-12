@@ -531,7 +531,7 @@ describe.sequential('Wave 6 PR #6B second review: isolated fault-injection & ide
     expect(snapshotIdentityState(env.conn)).toEqual(beforeSnapshot);
   });
 
-  it('R2-03: enforces journal v2 volumeId/volumeUuid binding, rejects wrong-volume placement & UUID/ID mismatches, and restricts legacy v1 journals strictly to primary volume', async () => {
+  it('R2-03: enforces v2/v3 volume binding, rejects wrong-volume placement & UUID/ID mismatches, and restricts legacy v1 journals to the primary volume', async () => {
     const env = await initTwoVolumeEnv();
 
     await writeJpeg(env.dirs.GALLERY_ROOT, 'CreatorV1/Work01/01.jpg', tinyJpegA);
@@ -546,7 +546,7 @@ describe.sequential('Wave 6 PR #6B second review: isolated fault-injection & ide
       .prepare("SELECT id FROM posts WHERE source_path = 'CreatorV1/Work02'")
       .get() as { id: number };
 
-    // 1. Verify newly written journal on hydrated DB uses v2 with exact volumeId + volumeUuid
+    // 1. Newly written Post journals use v3 with exact volumeId + volumeUuid.
     let capturedJournal: Record<string, unknown> | null = null;
     const interruptSvc = new env.PermanentDeletionService({
       afterQuarantine: (journal) => {
@@ -558,12 +558,12 @@ describe.sequential('Wave 6 PR #6B second review: isolated fault-injection & ide
       env.SimulatedDeletionInterruptionError
     );
     expect(capturedJournal).toMatchObject({
-      version: 2,
+      version: 3,
       volumeId: 1,
       volumeUuid: env.vol1Uuid
     });
 
-    // 2. Wrong-volume placement: copy Vol 1's valid v2 journal into Vol 2's journals directory!
+    // 2. Copy Vol 1's valid v3 journal into Vol 2's journals directory.
     const vol1JournalName = `${capturedJournal!.operationId as string}.json`;
     const vol1JournalPath = path.join(env.dirs.GALLERY_ROOT, '.foldergram-delete-quarantine', 'journals', vol1JournalName);
     const vol2JournalsDir = path.join(env.dirs.VOL2_ROOT, '.foldergram-delete-quarantine', 'journals');
@@ -633,7 +633,7 @@ describe.sequential('Wave 6 PR #6B second review: isolated fault-injection & ide
 
     await env.permanentDeletionService.recoverPendingDeletions();
 
-    // Vol 1 recovered its own genuine v2 journal cleanly; Vol 2 REJECTED all 4 mismatched/foreign/v1 journals without touching Vol 2 media!
+    // Vol 1 recovered its genuine v3 journal. Vol 2 rejected all four foreign/invalid journals without touching media.
     expect(fsSync.existsSync(path.join(env.dirs.GALLERY_ROOT, 'CreatorV1/Work01/01.jpg'))).toBe(true);
     expect(fsSync.existsSync(vol1JournalPath)).toBe(false);
     expect(fsSync.existsSync(path.join(env.dirs.VOL2_ROOT, 'CreatorV2/Work01/01.jpg'))).toBe(true);

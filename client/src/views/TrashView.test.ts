@@ -3,6 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { RequestError } from '../api/http';
 import type { TrashItem } from '../types/api';
 import { useAppStore } from '../stores/app';
 import { useFeedStore } from '../stores/feed';
@@ -149,6 +150,57 @@ describe('TrashView', () => {
     setActivePinia(createPinia());
     restoreImageMock.mockReset();
     deleteImageMock.mockReset();
+  });
+
+  it('keeps only rejected entries selected and shows a safe reason per entry, even after a failed refresh', async () => {
+    const trash = useTrashStore();
+    trash.$patch({ items: [41, 42, 43, 44].map(createTrashItem), initialized: true, hasMore: false });
+    vi.spyOn(trash, 'loadInitial').mockResolvedValue(undefined);
+    vi.spyOn(useFoldersStore(), 'fetchFolders').mockRejectedValue(new Error('private-refresh-path'));
+    vi.spyOn(useFeedStore(), 'loadInitial').mockResolvedValue(undefined);
+    vi.spyOn(useLikesStore(), 'initialize').mockResolvedValue(undefined);
+    vi.spyOn(useMomentsStore(), 'fetchMoments').mockResolvedValue(undefined);
+    vi.spyOn(useAppStore(), 'fetchStats').mockResolvedValue(undefined);
+    deleteImageMock
+      .mockRejectedValueOnce(new RequestError('private-path', 409, { code: 'LEGACY_POST_OWNERSHIP_UNCERTAIN' }))
+      .mockResolvedValueOnce({ id: 42, folderSlug: 'trip' })
+      .mockRejectedValueOnce(new RequestError('private-path', 409, { code: 'LEGACY_POST_TARGET_CHANGED' }))
+      .mockRejectedValueOnce(new RequestError('private-path', 409, { code: 'LEGACY_POST_RECOVERY_PENDING' }));
+    const wrapper = mount(TrashView, {
+      global: { stubs: { RouterLink: true, WorkTrashSection: true, MediaTrashSection: true } }
+    });
+    for (const checkbox of wrapper.findAll('input[type="checkbox"]')) await checkbox.setValue(true);
+    await wrapper.findAll('button').find((button) => button.text() === 'Permanently Delete')!.trigger('click');
+    await wrapper.get('[data-test="confirm-button"]').trigger('click');
+    await flushPromises();
+
+    expect(deleteImageMock.mock.calls).toEqual([[41], [42], [43], [44]]);
+    expect(trash.items.map(({ id }) => id)).toEqual([41, 43, 44]);
+    expect(wrapper.find('[data-test="confirm-dialog"]').exists()).toBe(false);
+    expect(wrapper.text()).toContain('Could not process 3 trash entries');
+    const entries = wrapper.findAll('article');
+    expect(entries[0]!.get('[role="alert"]').text()).toContain('Keep the files and check the work association');
+    expect(entries[1]!.get('[role="alert"]').text()).toContain('Check the current status');
+    expect(entries[2]!.get('[role="alert"]').text()).toContain('Some files still need recovery');
+    expect(wrapper.text()).not.toContain('private-');
+    for (const entry of entries) expect(entry.get<HTMLInputElement>('input').element.checked).toBe(true);
+
+    restoreImageMock
+      .mockRejectedValueOnce(new RequestError('private-path', 403))
+      .mockRejectedValueOnce(new RequestError('private-path', 404))
+      .mockRejectedValueOnce(new RequestError('private-path', 409, { code: 'MANAGED_TRASH_RESTORE_REQUIRED' }));
+    await wrapper.findAll('button').find((button) => button.text() === 'Restore')!.trigger('click');
+    await wrapper.get('[data-test="confirm-button"]').trigger('click');
+    await flushPromises();
+
+    expect(restoreImageMock.mock.calls).toEqual([[41], [43], [44]]);
+    expect(wrapper.find('[data-test="confirm-dialog"]').exists()).toBe(false);
+    expect(entries[0]!.get('[role="alert"]').text()).toContain('Administrator permission');
+    expect(entries[1]!.get('[role="alert"]').text()).toContain('Post not found');
+    expect(entries[2]!.get('[role="alert"]').text()).toContain('matching work or media trash record');
+    expect(wrapper.text()).not.toContain('private-');
+    for (const entry of entries) expect(entry.get<HTMLInputElement>('input').element.checked).toBe(true);
+    wrapper.unmount();
   });
 
   it('closes the restore dialog without waiting for background refreshes', async () => {

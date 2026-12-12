@@ -3,10 +3,12 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { appConfig } from '../config/env.js';
 import { databaseManager } from '../db/database.js';
+import { assertLegacyPostUnowned, requireCurrentTarget, type LegacyPostTarget } from '../db/legacy-post-removal.js';
 import { tableExists } from '../db/schema-compat.js';
 import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER } from '../db/storage-volume-bootstrap.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { safeJoin } from '../utils/path-utils.js';
+import { MediaTrashError } from '../utils/media-trash-error.js';
 import { maintenanceOperationLock } from './maintenance-operation-lock.js';
 import { runWithAdmissionBarrier } from './local-admission-lock.js';
 import {
@@ -16,29 +18,11 @@ import {
 import { volumeRegistryService } from './volume-registry-service.js';
 import { buildVolumeAvailabilityError, volumeResolver } from './volume-resolver.js';
 
-export class MediaTrashError extends Error {
-  constructor(
-    public readonly code: string,
-    message: string,
-    public readonly status = 409,
-  ) {
-    super(message);
-  }
-}
+export { MediaTrashError };
 
-export function assertLegacyPostRemovalAllowed(postId: number) {
+export function assertLegacyPostRemovalAllowed(postId: number, expected?: LegacyPostTarget) {
   const db = databaseManager.connection;
-  if (
-    db
-      .prepare('SELECT 1 FROM archive_catalog_local_works WHERE post_id=?')
-      .get(postId) ||
-    db.prepare('SELECT 1 FROM media_trash_entries WHERE post_id=?').get(postId)
-  ) {
-    throw new MediaTrashError(
-      'WORK_REMOVAL_REQUIRED',
-      '请在资源目录回收独立作品，或在单张详情回收当前媒体。',
-    );
-  }
+  assertLegacyPostUnowned(db, requireCurrentTarget(db, postId, expected));
 }
 
 export function assertLegacyPostRestoreAllowed(postId: number) {
