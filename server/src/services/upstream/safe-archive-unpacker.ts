@@ -9,7 +9,13 @@ import { appConfig } from '../../config/env.js';
 import { UPSTREAM_UNPACK_SETTINGS_SETTING_KEY } from '../../constants/app-setting-keys.js';
 import { databaseManager, runInWriteTransaction } from '../../db/database.js';
 import { tableExists } from '../../db/schema-compat.js';
-import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER } from '../../db/storage-volume-bootstrap.js';
+import { chunkArray, SQLITE_IN_CHUNK_SIZE } from '../../db/sql-chunk-utils.js';
+import {
+  computeCanonicalRootKey,
+  PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER,
+  PRIMARY_VOLUME_ID,
+  resolveVolumeIdByRootPath
+} from '../../db/storage-volume-bootstrap.js';
 import {
   ArchiveSafetyError,
   assertArchiveListingSafe,
@@ -54,6 +60,8 @@ import {
 } from './upstream-staging-service.js';
 
 const LOCAL_ADMISSION_WAITING_ROOT_SETTING_KEY = 'local-admission.waiting-root.v1';
+export const UPSTREAM_UNPACK_PROVENANCE_SETTING_PREFIX = 'upstream_unpack.provenance.v1:';
+const PROVENANCE_SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/i;
 const EXTRACTION_TIMEOUT_MS = 30 * 60 * 1000;
 const LIST_TIMEOUT_MS = 2 * 60 * 1000;
 const SETTLED_ARCHIVE_RECHECK_MS = 300;
@@ -212,6 +220,323 @@ export interface UpstreamUnpackRecoverySummary {
   revertedTaskCount: number;
   cleanedDirCount: number;
   recoveredJobIds: number[];
+}
+
+/**
+ * Durable SQLite-only provenance proof captured at SafeArchiveUnpacker publish time
+ * (stored in `app_settings` under `upstream_unpack.provenance.v1:<jobId>`, zero disk sidecars).
+ */
+export interface UpstreamUnpackWaitingProvenance {
+  version: 1;
+  unpackJobId: number;
+  creatorId: number;
+  targetVolumeId: number;
+  waitingRootKey: string;
+  waitingParentName: string;
+  waitingWorkDirName: string;
+  dirDev: string;
+  dirIno: string;
+  fileCount: number;
+  totalBytes: number;
+  manifestDigest: string;
+  publishedAt: string;
+  fulfilledByPlanKey?: string;
+}
+
+export interface WaitingManifestSummary {
+  manifestDigest: string;
+  fileCount: number;
+  totalBytes: number;
+}
+
+export type WaitingProvenanceVerifyResult =
+  | { ok: true }
+  | { ok: false; reason: 'identity_mismatch' | 'root_mismatch' | 'manifest_mismatch' };
+
+export function normalizeWaitingDirLookupKey(name: string): string {
+  return process.platform === 'win32' ? name.toLowerCase() : name;
+}
+
+export function computeWaitingRootKey(canonicalWaitingRoot: string): string {
+  return createHash('sha256').update(computeCanonicalRootKey(canonicalWaitingRoot)).digest('hex');
+}
+
+/**
+ * Deterministic relative manifest digest over a waiting directory's regular files & subdirectories.
+ * Matches both `SafeArchiveUnpacker` publish-time filesystem walk and `LocalFolderAdmissionService`
+ * `item.manifest` entries 1:1 with zero extra content reads or disk sidecars.
+ */
+export function computeWaitingManifestSummaryFromEntries(
+  entries: ReadonlyArray<{
+    relativePath: string;
+    isDirectory?: boolean;
+    kind?: string;
+    size: number;
+    dev: string;
+    ino: string;
+    mtimeNs: string;
+  }>
+): WaitingManifestSummary {
+  const normalized = entries
+    .map((entry) => {
+      const relativePath = entry.relativePath.replaceAll('\\', '/');
+      const isDirectory = entry.isDirectory ?? entry.kind === 'directory';
+      return {
+        relativePath,
+        isDirectory,
+        size: isDirectory ? 0 : Math.trunc(Number(entry.size)),
+        dev: String(entry.dev),
+        ino: String(entry.ino),
+        mtimeNs: isDirectory ? '0' : String(entry.mtimeNs)
+      };
+    })
+    .filter((entry) => entry.relativePath.length > 0)
+    .sort((a, b) => (a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0));
+
+  let fileCount = 0;
+  let totalBytes = 0;
+  const digest = createHash('sha256');
+  digest.update('cosgallery-waiting-provenance-manifest-v1\n');
+  for (const entry of normalized) {
+    if (entry.isDirectory) {
+      digest.update(`D\t${entry.relativePath}\t${entry.dev}\t${entry.ino}\n`);
+    } else {
+      fileCount += 1;
+      totalBytes += entry.size;
+      digest.update(`F\t${entry.relativePath}\t${entry.size}\t${entry.mtimeNs}\t${entry.dev}\t${entry.ino}\n`);
+    }
+  }
+  return {
+    manifestDigest: digest.digest('hex'),
+    fileCount,
+    totalBytes
+  };
+}
+
+export async function captureWaitingDirectoryProvenance(options: {
+  unpackJobId: number;
+  creatorId: number;
+  targetVolumeId: number;
+  waitingRoot: string;
+  waitingParentName: string;
+  waitingWorkDirName: string;
+  targetDirPath: string;
+  publishedAt?: string;
+}): Promise<UpstreamUnpackWaitingProvenance> {
+  const canonicalWaitingRoot = await canonicalizeLocalIngestPath(options.waitingRoot);
+  const canonicalTargetDir = await canonicalizeLocalIngestPath(options.targetDirPath);
+  const rootStat = await fs.lstat(canonicalTargetDir, { bigint: true });
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new SafeArchiveUnpackError('等待区目标作品目录不是常规目录，无法记录解包证明。', 'UNSAFE_WAITING_PATH', 409);
+  }
+
+  const collected: Array<{
+    relativePath: string;
+    isDirectory: boolean;
+    size: number;
+    dev: string;
+    ino: string;
+    mtimeNs: string;
+  }> = [];
+
+  async function walk(currentDir: string): Promise<void> {
+    const entries = await fs.readdir(currentDir, { withFileTypes: true });
+    for (const entry of entries) {
+      const fullPath = path.join(currentDir, entry.name);
+      await assertPathInsideCanonicalLocalIngestRoot(canonicalTargetDir, fullPath);
+      const stat = await fs.lstat(fullPath, { bigint: true });
+      if (stat.isSymbolicLink()) {
+        throw new ArchiveSafetyError('UNSAFE_ARCHIVE_PATH', `Published waiting entry contains a symbolic link: ${entry.name}`, true);
+      }
+      if (!stat.isDirectory() && !stat.isFile()) {
+        throw new ArchiveSafetyError('UNSAFE_ARCHIVE_PATH', `Published waiting entry is not a regular file or directory: ${entry.name}`, true);
+      }
+      const isDirectory = stat.isDirectory();
+      const relativePath = path.relative(canonicalTargetDir, fullPath).split(path.sep).join('/');
+      collected.push({
+        relativePath,
+        isDirectory,
+        size: isDirectory ? 0 : Number(stat.size),
+        dev: String(stat.dev),
+        ino: String(stat.ino),
+        mtimeNs: isDirectory ? '0' : String(stat.mtimeNs)
+      });
+      if (isDirectory) {
+        await walk(fullPath);
+      }
+    }
+  }
+
+  await walk(canonicalTargetDir);
+  const { manifestDigest, fileCount, totalBytes } = computeWaitingManifestSummaryFromEntries(collected);
+
+  return {
+    version: 1,
+    unpackJobId: options.unpackJobId,
+    creatorId: options.creatorId,
+    targetVolumeId: options.targetVolumeId,
+    waitingRootKey: computeWaitingRootKey(canonicalWaitingRoot),
+    waitingParentName: options.waitingParentName,
+    waitingWorkDirName: options.waitingWorkDirName,
+    dirDev: String(rootStat.dev),
+    dirIno: String(rootStat.ino),
+    fileCount,
+    totalBytes,
+    manifestDigest,
+    publishedAt: options.publishedAt ?? new Date().toISOString()
+  };
+}
+
+function parseWaitingProvenanceJson(rawValue: string): UpstreamUnpackWaitingProvenance | null {
+  try {
+    const parsed = JSON.parse(rawValue) as Partial<UpstreamUnpackWaitingProvenance>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (parsed.version !== 1) return null;
+    if (typeof parsed.unpackJobId !== 'number' || !Number.isSafeInteger(parsed.unpackJobId) || parsed.unpackJobId <= 0) return null;
+    if (typeof parsed.creatorId !== 'number' || !Number.isSafeInteger(parsed.creatorId) || parsed.creatorId <= 0) return null;
+    if (typeof parsed.targetVolumeId !== 'number' || !Number.isSafeInteger(parsed.targetVolumeId) || parsed.targetVolumeId <= 0) return null;
+    if (typeof parsed.waitingRootKey !== 'string' || !PROVENANCE_SHA256_HEX_PATTERN.test(parsed.waitingRootKey)) return null;
+    if (typeof parsed.waitingParentName !== 'string' || parsed.waitingParentName.trim().length === 0) return null;
+    if (typeof parsed.waitingWorkDirName !== 'string' || parsed.waitingWorkDirName.trim().length === 0) return null;
+    if (typeof parsed.dirDev !== 'string' || parsed.dirDev.length === 0) return null;
+    if (typeof parsed.dirIno !== 'string' || parsed.dirIno.length === 0) return null;
+    if (typeof parsed.fileCount !== 'number' || !Number.isSafeInteger(parsed.fileCount) || parsed.fileCount < 0) return null;
+    if (typeof parsed.totalBytes !== 'number' || !Number.isSafeInteger(parsed.totalBytes) || parsed.totalBytes < 0) return null;
+    if (typeof parsed.manifestDigest !== 'string' || !PROVENANCE_SHA256_HEX_PATTERN.test(parsed.manifestDigest)) return null;
+    if (typeof parsed.publishedAt !== 'string' || parsed.publishedAt.length === 0) return null;
+    if (parsed.fulfilledByPlanKey !== undefined && (typeof parsed.fulfilledByPlanKey !== 'string' || parsed.fulfilledByPlanKey.length === 0)) {
+      return null;
+    }
+    return {
+      version: 1,
+      unpackJobId: parsed.unpackJobId,
+      creatorId: parsed.creatorId,
+      targetVolumeId: parsed.targetVolumeId,
+      waitingRootKey: parsed.waitingRootKey.toLowerCase(),
+      waitingParentName: parsed.waitingParentName,
+      waitingWorkDirName: parsed.waitingWorkDirName,
+      dirDev: parsed.dirDev,
+      dirIno: parsed.dirIno,
+      fileCount: parsed.fileCount,
+      totalBytes: parsed.totalBytes,
+      manifestDigest: parsed.manifestDigest.toLowerCase(),
+      publishedAt: parsed.publishedAt,
+      ...(parsed.fulfilledByPlanKey ? { fulfilledByPlanKey: parsed.fulfilledByPlanKey } : {})
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeUpstreamUnpackProvenance(
+  db: DatabaseSync,
+  provenance: UpstreamUnpackWaitingProvenance
+): void {
+  if (!tableExists(db, 'app_settings')) return;
+  db.prepare(
+    'INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+  ).run(`${UPSTREAM_UNPACK_PROVENANCE_SETTING_PREFIX}${provenance.unpackJobId}`, JSON.stringify(provenance));
+}
+
+export function readUpstreamUnpackProvenance(
+  db: DatabaseSync,
+  unpackJobId: number
+): UpstreamUnpackWaitingProvenance | null {
+  if (!Number.isSafeInteger(unpackJobId) || unpackJobId <= 0 || !tableExists(db, 'app_settings')) {
+    return null;
+  }
+  const row = db
+    .prepare('SELECT value FROM app_settings WHERE key = ?')
+    .get(`${UPSTREAM_UNPACK_PROVENANCE_SETTING_PREFIX}${unpackJobId}`) as { value?: string } | undefined;
+  if (!row?.value) return null;
+  const parsed = parseWaitingProvenanceJson(row.value);
+  return parsed && parsed.unpackJobId === unpackJobId ? parsed : null;
+}
+
+export function batchReadUpstreamUnpackProvenance(
+  db: DatabaseSync,
+  unpackJobIds: readonly number[]
+): Map<number, UpstreamUnpackWaitingProvenance> {
+  const map = new Map<number, UpstreamUnpackWaitingProvenance>();
+  const uniqueIds = [...new Set(unpackJobIds.filter((id) => Number.isSafeInteger(id) && id > 0))];
+  if (uniqueIds.length === 0 || !tableExists(db, 'app_settings')) {
+    return map;
+  }
+  for (const chunk of chunkArray(uniqueIds, SQLITE_IN_CHUNK_SIZE)) {
+    const keys = chunk.map((id) => `${UPSTREAM_UNPACK_PROVENANCE_SETTING_PREFIX}${id}`);
+    const placeholders = keys.map(() => '?').join(', ');
+    const rows = db
+      .prepare(`SELECT key, value FROM app_settings WHERE key IN (${placeholders})`)
+      .all(...keys) as Array<{ key: string; value: string }>;
+    for (const row of rows) {
+      const idStr = row.key.slice(UPSTREAM_UNPACK_PROVENANCE_SETTING_PREFIX.length);
+      const keyJobId = Number(idStr);
+      const parsed = parseWaitingProvenanceJson(row.value);
+      if (parsed && parsed.unpackJobId === keyJobId) {
+        map.set(keyJobId, parsed);
+      }
+    }
+  }
+  return map;
+}
+
+export function verifyWaitingProvenanceRecord(options: {
+  provenance: UpstreamUnpackWaitingProvenance;
+  expectedJobId: number;
+  expectedCreatorId: number;
+  expectedVolumeId: number;
+  expectedWaitingRootKey: string;
+  alternateReboundWaitingRootKey?: string;
+  expectedParentName: string;
+  expectedWorkDirName: string;
+  expectedDirDev?: string;
+  expectedDirIno?: string;
+  expectedManifest?: WaitingManifestSummary;
+  expectedOriginManifestDigest?: string;
+}): WaitingProvenanceVerifyResult {
+  const { provenance } = options;
+  if (
+    provenance.unpackJobId !== options.expectedJobId ||
+    provenance.creatorId !== options.expectedCreatorId ||
+    normalizeWaitingDirLookupKey(provenance.waitingParentName) !== normalizeWaitingDirLookupKey(options.expectedParentName) ||
+    normalizeWaitingDirLookupKey(provenance.waitingWorkDirName) !== normalizeWaitingDirLookupKey(options.expectedWorkDirName)
+  ) {
+    return { ok: false, reason: 'identity_mismatch' };
+  }
+
+  const rootMatches =
+    provenance.waitingRootKey === options.expectedWaitingRootKey.toLowerCase() ||
+    (options.alternateReboundWaitingRootKey !== undefined &&
+      provenance.waitingRootKey === options.alternateReboundWaitingRootKey.toLowerCase());
+  if (provenance.targetVolumeId !== options.expectedVolumeId || !rootMatches) {
+    return { ok: false, reason: 'root_mismatch' };
+  }
+
+  if (
+    (options.expectedDirDev !== undefined && provenance.dirDev !== options.expectedDirDev) ||
+    (options.expectedDirIno !== undefined && provenance.dirIno !== options.expectedDirIno)
+  ) {
+    return { ok: false, reason: 'manifest_mismatch' };
+  }
+
+  if (options.expectedManifest !== undefined) {
+    if (
+      provenance.manifestDigest !== options.expectedManifest.manifestDigest.toLowerCase() ||
+      provenance.fileCount !== options.expectedManifest.fileCount ||
+      provenance.totalBytes !== options.expectedManifest.totalBytes
+    ) {
+      return { ok: false, reason: 'manifest_mismatch' };
+    }
+  }
+
+  if (
+    options.expectedOriginManifestDigest !== undefined &&
+    provenance.manifestDigest !== options.expectedOriginManifestDigest.toLowerCase()
+  ) {
+    return { ok: false, reason: 'manifest_mismatch' };
+  }
+
+  return { ok: true };
 }
 
 export interface SafeArchiveUnpackerOptions {
@@ -374,6 +699,9 @@ async function assertTreeNoSymlinksAndInside(rootDir: string): Promise<void> {
       const stat = await fs.lstat(fullPath);
       if (stat.isSymbolicLink()) {
         throw new ArchiveSafetyError('UNSAFE_ARCHIVE_PATH', `Extracted entry contains a symbolic link: ${entry.name}`, true);
+      }
+      if (!stat.isDirectory() && !stat.isFile()) {
+        throw new ArchiveSafetyError('UNSAFE_ARCHIVE_PATH', `Extracted entry is not a regular file or directory: ${entry.name}`, true);
       }
       await assertPathInsideCanonicalLocalIngestRoot(canonicalRoot, fullPath);
       if (stat.isDirectory()) {
@@ -709,6 +1037,7 @@ export class SafeArchiveUnpacker {
 
   private readonly db: DatabaseSync;
   private readonly galleryRoot: string;
+  private readonly explicitGalleryRoot?: string;
   private readonly explicitProcessingRoot?: string;
   private readonly explicitWaitingRoot?: string;
   private readonly explicitInboxRoot?: string;
@@ -724,6 +1053,7 @@ export class SafeArchiveUnpacker {
 
   constructor(options: SafeArchiveUnpackerOptions = {}) {
     this.db = options.db ?? databaseManager.connection;
+    this.explicitGalleryRoot = options.galleryRoot;
     this.galleryRoot = options.galleryRoot ?? appConfig.galleryRoot;
     this.explicitProcessingRoot = options.processingRoot;
     this.explicitWaitingRoot = options.waitingRoot;
@@ -768,6 +1098,22 @@ export class SafeArchiveUnpacker {
     } catch {
       return { unpackInboxRoot: fallbackRoot, fileStableSeconds: 5 };
     }
+  }
+
+  private resolveTargetVolumeId(): number {
+    if (!this.explicitGalleryRoot) {
+      if (tableExists(this.db, 'storage_volumes')) {
+        const primary = this.db
+          .prepare('SELECT id FROM storage_volumes WHERE is_primary = 1 LIMIT 1')
+          .get() as { id: number } | undefined;
+        if (primary && Number.isSafeInteger(Number(primary.id)) && Number(primary.id) > 0) {
+          return Number(primary.id);
+        }
+      }
+      return PRIMARY_VOLUME_ID;
+    }
+    const matched = resolveVolumeIdByRootPath(this.db, this.explicitGalleryRoot);
+    return matched.matched ? matched.volumeId : PRIMARY_VOLUME_ID;
   }
 
   private resolveWaitingRoot(): string {
@@ -1509,6 +1855,12 @@ export class SafeArchiveUnpacker {
       );
     }
 
+    // Read & decrypt candidate passwords BEFORE claiming 'unpacking' so a corrupt/unreadable vault
+    // fails immediately without stranding upstream_unpack_jobs or upstream_staging_tasks in 'unpacking'.
+    const vaultPasswords = this.passwordVault.getCandidatePasswords(source);
+    const l1Candidates = [...vaultPasswords, ''];
+    const allSecretsForRedaction = vaultPasswords;
+
     const now = new Date().toISOString();
     const jobId = runInWriteTransaction(this.db, 'upstream_unpack_start', () => {
       const activeSamePath = this.db
@@ -1598,10 +1950,6 @@ export class SafeArchiveUnpacker {
     const l1Dir = path.join(jobWorkDir, 'l1');
     const l2Dir = path.join(jobWorkDir, 'l2');
     const wrappedDir = path.join(jobWorkDir, 'wrapped');
-
-    const vaultPasswords = this.passwordVault.getCandidatePasswords(source);
-    const l1Candidates = [...vaultPasswords, ''];
-    const allSecretsForRedaction = vaultPasswords;
 
     try {
       // Layer 1 trial + safety + extract
@@ -1713,6 +2061,18 @@ export class SafeArchiveUnpacker {
       await fs.rename(sourceDirToMove, finalTargetPath);
 
       const doneAt = new Date().toISOString();
+      const targetVolumeId = this.resolveTargetVolumeId();
+      const provenance = await captureWaitingDirectoryProvenance({
+        unpackJobId: jobId,
+        creatorId,
+        targetVolumeId,
+        waitingRoot: canonicalWaiting,
+        waitingParentName,
+        waitingWorkDirName: targetWorkDirName,
+        targetDirPath: finalTargetPath,
+        publishedAt: doneAt
+      });
+
       runInWriteTransaction(this.db, 'upstream_unpack_complete', () => {
         this.db
           .prepare(
@@ -1727,6 +2087,8 @@ export class SafeArchiveUnpacker {
              WHERE id = ?`
           )
           .run(waitingParentName, targetWorkDirName, doneAt, jobId);
+
+        writeUpstreamUnpackProvenance(this.db, provenance);
 
         if (stagingTaskId !== null) {
           this.db

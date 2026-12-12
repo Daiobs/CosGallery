@@ -20,6 +20,8 @@ describe.sequential('M1: zero-sidecar admission fulfillment, assertCreatorIdle i
   let UpstreamRadarService: typeof import('../src/services/upstream/upstream-radar-service.js')['UpstreamRadarService'];
   let UpstreamStagingService: typeof import('../src/services/upstream/upstream-staging-service.js')['UpstreamStagingService'];
   let SafeArchiveUnpacker: typeof import('../src/services/upstream/safe-archive-unpacker.js')['SafeArchiveUnpacker'];
+  let captureWaitingDirectoryProvenance: typeof import('../src/services/upstream/safe-archive-unpacker.js')['captureWaitingDirectoryProvenance'];
+  let writeUpstreamUnpackProvenance: typeof import('../src/services/upstream/safe-archive-unpacker.js')['writeUpstreamUnpackProvenance'];
 
   beforeAll(async () => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-m1-fulfill-'));
@@ -51,7 +53,9 @@ describe.sequential('M1: zero-sidecar admission fulfillment, assertCreatorIdle i
     ({ LocalFolderAdmissionService } = await import('../src/services/local-folder-admission-service.js'));
     ({ UpstreamRadarService } = await import('../src/services/upstream/upstream-radar-service.js'));
     ({ UpstreamStagingService } = await import('../src/services/upstream/upstream-staging-service.js'));
-    ({ SafeArchiveUnpacker } = await import('../src/services/upstream/safe-archive-unpacker.js'));
+    ({ SafeArchiveUnpacker, captureWaitingDirectoryProvenance, writeUpstreamUnpackProvenance } = await import(
+      '../src/services/upstream/safe-archive-unpacker.js'
+    ));
 
     const { ManagedCreatorService } = await import('../src/services/managed-creator-service.js');
     creatorId = new ManagedCreatorService(manager.connection, galleryRoot).create({
@@ -162,11 +166,25 @@ describe.sequential('M1: zero-sidecar admission fulfillment, assertCreatorIdle i
         now
       );
 
+    const unpackJobId = Number(jobRes.lastInsertRowid);
+    const provenance = await captureWaitingDirectoryProvenance({
+      unpackJobId,
+      creatorId,
+      targetVolumeId: 1,
+      waitingRoot,
+      waitingParentName: 'SynthCanonicalCreator',
+      waitingWorkDirName: options.waitingDirName,
+      targetDirPath: workDir,
+      publishedAt: now
+    });
+    writeUpstreamUnpackProvenance(db, provenance);
+
     return {
       entryId,
       stagingTaskId: Number(taskRow.id),
       batchId: batchRes.batch.id,
-      unpackJobId: Number(jobRes.lastInsertRowid),
+      unpackJobId,
+      manifestDigest: provenance.manifestDigest,
       sourceArchivePath,
       workDir
     };
@@ -211,7 +229,8 @@ describe.sequential('M1: zero-sidecar admission fulfillment, assertCreatorIdle i
       entryId: seeded.entryId,
       source: 'ecytt',
       sourceOrder: 291,
-      entryTitle: 'Original Snapshot Name'
+      entryTitle: 'Original Snapshot Name',
+      manifestDigest: seeded.manifestDigest
     });
 
     await expect(

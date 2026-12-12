@@ -892,4 +892,118 @@ describe('M1: SafeArchiveUnpacker, UpstreamPasswordVault, archive-safety & four-
     expect(doneJob.status).toBe('unpacked');
     expect(staging.getBatch(created2.batch.id)?.status).toBe('downloaded');
   });
+
+  it('§7.1-narrow: fails cleanly without stranding upstream_unpack_jobs or upstream_staging_tasks in unpacking when passwordVault.getCandidatePasswords throws', async () => {
+    const staging = new UpstreamStagingService(db);
+    const created = staging.createOrAppendBatch({
+      entryIds: [entry291Id],
+      batchId: '2026-12-12-vault-fail'
+    });
+    const task = db
+      .prepare('SELECT id FROM upstream_staging_tasks WHERE batch_id = ?')
+      .get(created.batch.id) as { id: number };
+    db.prepare("UPDATE upstream_staging_tasks SET status = 'staged' WHERE id = ?").run(task.id);
+    db.prepare("UPDATE upstream_staging_batches SET status = 'staged' WHERE id = ?").run(created.batch.id);
+
+    const archive291 = path.join(unpackInboxRoot, created.batch.id, 'ecytt__SynthCreator__Sub', '291');
+    await fs.mkdir(path.dirname(archive291), { recursive: true });
+    await fs.writeFile(archive291, Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x04, 0x00, 0x00]));
+
+    // Corrupt stored vault payload in app_settings so real UpstreamPasswordVault.getCandidatePasswords throws PASSWORD_VAULT_CORRUPT
+    db.prepare(
+      "INSERT INTO app_settings (key, value) VALUES ('upstream_unpack.passwords.v1', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+    ).run('{not-valid-json');
+
+    const unpacker = new SafeArchiveUnpacker({
+      db,
+      galleryRoot,
+      processingRoot,
+      waitingRoot,
+      inboxRoot: legacyInboxRoot,
+      passwordVault: new UpstreamPasswordVault(db, privateRoot),
+      diskGuard: { assertSufficientSpace: async () => undefined },
+      sleepFn: async () => undefined,
+      skipMultiVolumeTopologyCheck: true
+    });
+    unpacker.saveSettings({ unpackInboxRoot, fileStableSeconds: 0 });
+
+    // Staging mode failure: zero 'unpacking' jobs, task stays 'staged', batch still cancellable
+    await expect(
+      unpacker.unpackItem({ mode: 'staging', stagingTaskId: task.id, archivePath: archive291 })
+    ).rejects.toMatchObject({ code: 'PASSWORD_VAULT_CORRUPT' });
+
+    expect(db.prepare("SELECT id FROM upstream_unpack_jobs WHERE status = 'unpacking'").all()).toHaveLength(0);
+    expect(
+      (db.prepare('SELECT status FROM upstream_staging_tasks WHERE id = ?').get(task.id) as { status: string }).status
+    ).toBe('staged');
+    expect(await fs.readdir(processingRoot)).toEqual([]);
+
+    // Manual mode failure: also leaves zero 'unpacking' rows and zero processing dir leakage
+    await expect(
+      unpacker.unpackItem({ mode: 'manual', archivePath: archive291, source: 'ecytt', creatorId })
+    ).rejects.toMatchObject({ code: 'PASSWORD_VAULT_CORRUPT' });
+    expect(db.prepare("SELECT id FROM upstream_unpack_jobs WHERE status = 'unpacking'").all()).toHaveLength(0);
+    expect(await fs.readdir(processingRoot)).toEqual([]);
+
+    // Staging batch is NOT wedged — cancelBatch succeeds cleanly!
+    const cancelled = staging.cancelBatch(created.batch.id);
+    expect(cancelled.batch.status).toBe('cancelled');
+  });
+
+  it('P2-3: rejects non-regular extracted entries (e.g. FIFO/device) inside assertTreeNoSymlinksAndInside BEFORE fs.rename publishes to waitingRoot', async () => {
+    const manualArchive = path.join(unpackInboxRoot, 'manual', 'non-regular.7z');
+    await fs.mkdir(path.dirname(manualArchive), { recursive: true });
+    await fs.writeFile(manualArchive, Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x04, 0, 0, 0, 0]));
+
+    const realLstat = fs.lstat.bind(fs);
+    const lstatSpy = vi.spyOn(fs, 'lstat').mockImplementation(async (targetPath, options) => {
+      const stat = await realLstat(targetPath, options as never);
+      if (path.basename(String(targetPath)) === 'special-node.fifo') {
+        return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, {
+          isSymbolicLink: () => false,
+          isDirectory: () => false,
+          isFile: () => false
+        });
+      }
+      return stat;
+    });
+
+    try {
+      const unpacker = new SafeArchiveUnpacker({
+        db,
+        galleryRoot,
+        processingRoot,
+        waitingRoot,
+        inboxRoot: legacyInboxRoot,
+        passwordVault: new UpstreamPasswordVault(db, privateRoot),
+        diskGuard: { assertSufficientSpace: async () => undefined },
+        sleepFn: async () => undefined,
+        skipMultiVolumeTopologyCheck: true,
+        sevenZipRunner: async (_req, args) => {
+          if (args[0] === 'l') {
+            return { code: 0, stdout: '----------\nPath = NO.299 Special Node/special-node.fifo\nSize = 16\n', stderr: '' };
+          }
+          if (args[0] === 'x') {
+            const outArg = args.find((a) => a.startsWith('-o')) ?? '';
+            const workDir = path.join(outArg.slice(2), 'NO.299 Special Node');
+            await fs.mkdir(workDir, { recursive: true });
+            await fs.writeFile(path.join(workDir, 'special-node.fifo'), 'synthetic-fifo-node');
+            return { code: 0, stdout: 'Everything is Ok', stderr: '' };
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        }
+      });
+      unpacker.saveSettings({ unpackInboxRoot, fileStableSeconds: 0 });
+
+      await expect(
+        unpacker.unpackItem({ mode: 'manual', archivePath: manualArchive, source: 'ecytt', creatorId })
+      ).rejects.toMatchObject({ code: 'UNSAFE_ARCHIVE_PATH' });
+
+      // Must have been blocked BEFORE fs.rename ever published anything into waitingRoot!
+      expect(await fs.readdir(waitingRoot)).toEqual([]);
+      expect(await fs.readdir(processingRoot)).toEqual([]);
+    } finally {
+      lstatSpy.mockRestore();
+    }
+  });
 });

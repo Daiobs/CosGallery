@@ -1051,6 +1051,8 @@ describe.sequential('§4.1: Auto-cleanup via LocalFolderAdmissionService verifie
   let LocalAdmissionWebService: typeof import('../src/services/local-admission-web-service.js')['LocalAdmissionWebService'];
   let LocalFolderAdmissionService: typeof import('../src/services/local-folder-admission-service.js')['LocalFolderAdmissionService'];
   let SafeArchiveUnpackerCls: typeof import('../src/services/upstream/safe-archive-unpacker.js')['SafeArchiveUnpacker'];
+  let captureWaitingDirectoryProvenance: typeof import('../src/services/upstream/safe-archive-unpacker.js')['captureWaitingDirectoryProvenance'];
+  let writeUpstreamUnpackProvenance: typeof import('../src/services/upstream/safe-archive-unpacker.js')['writeUpstreamUnpackProvenance'];
 
   beforeAll(async () => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-auto-cleanup-id-'));
@@ -1080,7 +1082,9 @@ describe.sequential('§4.1: Auto-cleanup via LocalFolderAdmissionService verifie
     ({ databaseManager: manager } = await import('../src/db/database.js'));
     ({ LocalAdmissionWebService } = await import('../src/services/local-admission-web-service.js'));
     ({ LocalFolderAdmissionService } = await import('../src/services/local-folder-admission-service.js'));
-    ({ SafeArchiveUnpacker: SafeArchiveUnpackerCls } = await import('../src/services/upstream/safe-archive-unpacker.js'));
+    ({ SafeArchiveUnpacker: SafeArchiveUnpackerCls, captureWaitingDirectoryProvenance, writeUpstreamUnpackProvenance } = await import(
+      '../src/services/upstream/safe-archive-unpacker.js'
+    ));
 
     const { ManagedCreatorService } = await import('../src/services/managed-creator-service.js');
     creatorId = new ManagedCreatorService(manager.connection, galleryRoot).create({
@@ -1180,7 +1184,20 @@ describe.sequential('§4.1: Auto-cleanup via LocalFolderAdmissionService verifie
         now
       );
 
-    return { unpackJobId: Number(jobRes.lastInsertRowid), sourceArchivePath, bytes, stat };
+    const unpackJobId = Number(jobRes.lastInsertRowid);
+    const provenance = await captureWaitingDirectoryProvenance({
+      unpackJobId,
+      creatorId,
+      targetVolumeId: 1,
+      waitingRoot,
+      waitingParentName: 'AutoCleanupCreator',
+      waitingWorkDirName: options.waitingDirName,
+      targetDirPath: workDir,
+      publishedAt: now
+    });
+    writeUpstreamUnpackProvenance(db, provenance);
+
+    return { unpackJobId, sourceArchivePath, bytes, stat };
   }
 
   it('auto-cleanup recycles unchanged original archive and blocks replaced archive without reverting completed admission', async () => {
