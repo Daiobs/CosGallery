@@ -6,9 +6,9 @@
       :description="appStore.libraryUnavailableReason"
     />
     <ErrorState
-      v-else-if="collectionsStore.collectionError"
+      v-else-if="visibleCollectionError"
       :title="t('collections.detail.loadErrorTitle')"
-      :message="collectionsStore.collectionError"
+      :message="visibleCollectionError"
     />
     <template v-else>
       <header class="collection-page__header" :aria-label="collectionTitle">
@@ -19,13 +19,14 @@
         <div class="collection-page__title-row">
           <h1 class="collection-page__title">{{ collectionTitle }}</h1>
           <button
-            v-if="canManageCurrentCollection"
+            v-if="showManageMenuButton"
             ref="menuButtonElement"
-            class="collection-page__menu-button"
+            class="collection-page__menu-button disabled:opacity-45 disabled:cursor-not-allowed"
             type="button"
             :aria-label="t('collections.detail.options')"
             :title="t('collections.detail.options')"
-            @click="menuOpen = true"
+            :disabled="!canManageCurrentCollection"
+            @click="openMenu"
           >
             <span class="i-fluent-more-horizontal-24-filled" aria-hidden="true" />
           </button>
@@ -33,19 +34,22 @@
       </header>
 
       <EmptyState
-        v-if="!collectionsStore.loadingCollection && collectionsStore.currentImages.length === 0"
+        v-if="!isLoadingCurrentCollection && !isMismatchedCollection && matchedCollection && visibleImages.length === 0"
         :title="t('collections.detail.emptyTitle', { name: collectionTitle })"
         :description="emptyDescription"
       />
-      <div v-else-if="collectionsStore.loadingCollection && collectionsStore.currentImages.length === 0" class="card p-8 text-center">
+      <div
+        v-else-if="(isLoadingCurrentCollection || isMismatchedCollection || !matchedCollection) && visibleImages.length === 0"
+        class="card p-8 text-center"
+      >
         <p class="text-muted">{{ t('collections.detail.loading') }}</p>
       </div>
-      <FolderGrid v-else :items="collectionsStore.currentImages" variant="posts" columns="three" />
+      <FolderGrid v-else :items="visibleImages" variant="posts" columns="three" />
       <InfiniteLoader
-        v-if="collectionsStore.currentImages.length > 0"
-        :loading="collectionsStore.loadingCollection"
+        v-if="visibleImages.length > 0"
+        :loading="isLoadingCurrentCollection"
         :has-more="collectionsStore.currentHasMore"
-        @load-more="collectionsStore.loadCollection(slug, false)"
+        @load-more="handleLoadMore"
       />
     </template>
 
@@ -57,10 +61,20 @@
         :aria-label="t('collections.detail.actionsLabel')"
         v-dialog-focus="{ close: () => menuOpen = false, locked: false, returnFocus: menuButtonElement }"
       >
-        <button class="collection-action-sheet__item collection-action-sheet__item--danger" type="button" @click="openDeleteDialog">
+        <button
+          class="collection-action-sheet__item collection-action-sheet__item--danger"
+          type="button"
+          :disabled="!canManageCurrentCollection"
+          @click="openDeleteDialog"
+        >
           {{ t('collections.detail.menu.delete') }}
         </button>
-        <button class="collection-action-sheet__item" type="button" @click="openEditDialog">
+        <button
+          class="collection-action-sheet__item"
+          type="button"
+          :disabled="!canManageCurrentCollection"
+          @click="openEditDialog"
+        >
           {{ t('collections.detail.menu.edit') }}
         </button>
         <button class="collection-action-sheet__item" type="button" @click="menuOpen = false">
@@ -70,7 +84,14 @@
     </div>
 
     <div v-if="editDialogOpen" class="collection-action-backdrop" @click.self="closeEditDialog">
-      <section class="collection-edit-dialog" role="dialog" aria-modal="true" aria-labelledby="edit-collection-title" v-dialog-focus="{ close: closeEditDialog, locked: editingCollection, returnFocus: menuButtonElement }">
+      <section
+        class="collection-edit-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="edit-collection-title"
+        :aria-describedby="dialogTargetCollection ? 'edit-collection-target' : undefined"
+        v-dialog-focus="{ close: closeEditDialog, locked: editingCollection, returnFocus: menuButtonElement }"
+      >
         <header class="collection-edit-dialog__header">
           <h2 id="edit-collection-title">{{ t('collections.detail.edit.title') }}</h2>
           <button
@@ -85,16 +106,24 @@
           </button>
         </header>
         <form class="collection-edit-dialog__form" @submit.prevent="submitRename">
+          <p
+            v-if="dialogTargetCollection"
+            id="edit-collection-target"
+            class="m-0 text-sm text-[#a8b0bb]"
+            data-test="edit-collection-target"
+          >
+            {{ dialogTargetCollection.name }}
+          </p>
           <input
             ref="editInputElement"
             v-model="editName"
             class="collection-edit-dialog__input"
             type="text"
             maxlength="80"
-            :disabled="editingCollection"
+            :disabled="editingCollection || !canSubmitEdit"
           />
           <p v-if="actionError" class="collection-management-error" role="alert">{{ actionError }}</p>
-          <button class="collection-edit-dialog__done" type="submit" :disabled="editingCollection">
+          <button class="collection-edit-dialog__done" type="submit" :disabled="editingCollection || !canSubmitEdit">
             {{ editingCollection ? t('collections.detail.edit.saving') : t('collections.detail.edit.done') }}
           </button>
         </form>
@@ -102,16 +131,31 @@
     </div>
 
     <div v-if="deleteDialogOpen" class="collection-action-backdrop" @click.self="closeDeleteDialog">
-      <section class="collection-delete-dialog" role="dialog" aria-modal="true" aria-labelledby="delete-collection-title" aria-describedby="delete-collection-message" v-dialog-focus="{ close: closeDeleteDialog, locked: deletingCollection, returnFocus: menuButtonElement }">
+      <section
+        class="collection-delete-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="delete-collection-title"
+        :aria-describedby="dialogTargetCollection ? 'delete-collection-target delete-collection-message' : 'delete-collection-message'"
+        v-dialog-focus="{ close: closeDeleteDialog, locked: deletingCollection, returnFocus: menuButtonElement }"
+      >
         <div class="collection-delete-dialog__copy">
           <h2 id="delete-collection-title">{{ t('collections.detail.delete.title') }}</h2>
+          <p
+            v-if="dialogTargetCollection"
+            id="delete-collection-target"
+            class="font-semibold text-[#f7f7f7]"
+            data-test="delete-collection-target"
+          >
+            {{ dialogTargetCollection.name }}
+          </p>
           <p id="delete-collection-message">{{ t('collections.detail.delete.message') }}</p>
         </div>
         <p v-if="actionError" class="collection-management-error collection-management-error--dialog" role="alert">{{ actionError }}</p>
         <button
           class="collection-delete-dialog__action collection-delete-dialog__action--danger"
           type="button"
-          :disabled="deletingCollection"
+          :disabled="deletingCollection || !canConfirmDelete"
           @click="confirmDelete"
         >
           {{ deletingCollection ? t('collections.detail.delete.deleting') : t('collections.detail.delete.confirm') }}
@@ -130,7 +174,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { RouterLink, useRouter } from 'vue-router';
 
@@ -139,7 +183,9 @@ import ErrorState from '../components/ErrorState.vue';
 import FolderGrid from '../components/FolderGrid.vue';
 import InfiniteLoader from '../components/InfiniteLoader.vue';
 import { useAppStore } from '../stores/app';
+import { useAuthStore } from '../stores/auth';
 import { useCollectionsStore } from '../stores/collections';
+import type { CollectionSummary } from '../types/api';
 import { vAdmissionDialog as vDialogFocus } from '../utils/admission-dialog';
 
 const props = defineProps<{
@@ -147,6 +193,7 @@ const props = defineProps<{
 }>();
 
 const appStore = useAppStore();
+const authStore = useAuthStore();
 const collectionsStore = useCollectionsStore();
 const router = useRouter();
 const { t } = useI18n();
@@ -156,37 +203,161 @@ const editDialogOpen = ref(false);
 const deleteDialogOpen = ref(false);
 const editInputElement = ref<HTMLInputElement | null>(null);
 const editName = ref('');
+const dialogTargetCollection = ref<{ slug: string; name: string } | null>(null);
 const actionError = ref<string | null>(null);
 const editingCollection = ref(false);
 const deletingCollection = ref(false);
+let isUnmounted = false;
+
+const matchedCollection = computed<CollectionSummary | null>(() => {
+  const current = collectionsStore.currentCollection;
+  if (!current || current.slug !== props.slug) {
+    return null;
+  }
+
+  if (
+    collectionsStore.currentCollectionSlug !== null &&
+    collectionsStore.currentCollectionSlug !== props.slug
+  ) {
+    return null;
+  }
+
+  return current;
+});
+
+const isMismatchedCollection = computed(
+  () =>
+    (collectionsStore.currentCollection !== null && collectionsStore.currentCollection.slug !== props.slug) ||
+    (collectionsStore.currentCollectionSlug !== null && collectionsStore.currentCollectionSlug !== props.slug)
+);
+
+const isLoadingCurrentCollection = computed(
+  () =>
+    collectionsStore.loadingCollection &&
+    (collectionsStore.currentCollectionSlug === null || collectionsStore.currentCollectionSlug === props.slug)
+);
+
+const visibleCollectionError = computed(() => {
+  if (!collectionsStore.collectionError) {
+    return null;
+  }
+
+  if (
+    collectionsStore.currentCollectionSlug !== null &&
+    collectionsStore.currentCollectionSlug !== props.slug
+  ) {
+    return null;
+  }
+
+  return collectionsStore.collectionError;
+});
+
+const visibleImages = computed(() =>
+  matchedCollection.value ? collectionsStore.currentImages : []
+);
+
 const collectionTitle = computed(() => {
-  if (!collectionsStore.currentCollection) {
+  if (!matchedCollection.value) {
     return t('collections.detail.fallbackTitle');
   }
 
-  return collectionsStore.currentCollection.isDefault
+  return matchedCollection.value.isDefault
     ? t('collections.shared.defaultName')
-    : collectionsStore.currentCollection.name;
+    : matchedCollection.value.name;
 });
+
 const emptyDescription = computed(() =>
-  collectionsStore.currentCollection?.isDefault
+  matchedCollection.value?.isDefault
     ? t('collections.detail.emptyDescriptionDefault')
     : t('collections.detail.emptyDescriptionCustom')
 );
-const canManageCurrentCollection = computed(() => collectionsStore.currentCollection?.isDefault === false);
+
+const showManageMenuButton = computed(
+  () => matchedCollection.value !== null && matchedCollection.value.isDefault === false
+);
+
+const verifiedManageableCollection = computed<CollectionSummary | null>(() => {
+  if (appStore.isLibraryUnavailable || collectionsStore.loadingCollection) {
+    return null;
+  }
+
+  const current = matchedCollection.value;
+  if (!current || current.isDefault) {
+    return null;
+  }
+
+  return current;
+});
+
+const canManageCurrentCollection = computed(
+  () =>
+    verifiedManageableCollection.value !== null &&
+    !editingCollection.value &&
+    !deletingCollection.value
+);
+
+const canSubmitEdit = computed(() => {
+  const target = verifiedManageableCollection.value;
+  return (
+    target !== null &&
+    dialogTargetCollection.value !== null &&
+    target.slug === dialogTargetCollection.value.slug
+  );
+});
+
+const canConfirmDelete = computed(() => {
+  const target = verifiedManageableCollection.value;
+  return (
+    target !== null &&
+    dialogTargetCollection.value !== null &&
+    target.slug === dialogTargetCollection.value.slug
+  );
+});
+
+function resetDialogState() {
+  menuOpen.value = false;
+  editDialogOpen.value = false;
+  deleteDialogOpen.value = false;
+  dialogTargetCollection.value = null;
+  actionError.value = null;
+}
 
 async function loadCollection() {
   if (appStore.isLibraryUnavailable) {
+    collectionsStore.clearCurrentCollection();
     return;
   }
 
   await collectionsStore.loadCollection(props.slug, true);
 }
 
+function handleLoadMore() {
+  if (!matchedCollection.value || collectionsStore.loadingCollection) {
+    return;
+  }
+
+  void collectionsStore.loadCollection(matchedCollection.value.slug, false);
+}
+
+function openMenu() {
+  if (!canManageCurrentCollection.value) {
+    return;
+  }
+
+  menuOpen.value = true;
+}
+
 async function openEditDialog() {
+  const target = verifiedManageableCollection.value;
+  if (!target) {
+    menuOpen.value = false;
+    return;
+  }
+
   menuOpen.value = false;
   actionError.value = null;
-  editName.value = collectionsStore.currentCollection?.name ?? '';
+  dialogTargetCollection.value = { slug: target.slug, name: target.name };
+  editName.value = target.name;
   editDialogOpen.value = true;
   await nextTick();
   editInputElement.value?.focus();
@@ -199,12 +370,20 @@ function closeEditDialog() {
   }
 
   editDialogOpen.value = false;
+  dialogTargetCollection.value = null;
   actionError.value = null;
 }
 
 function openDeleteDialog() {
+  const target = verifiedManageableCollection.value;
+  if (!target) {
+    menuOpen.value = false;
+    return;
+  }
+
   menuOpen.value = false;
   actionError.value = null;
+  dialogTargetCollection.value = { slug: target.slug, name: target.name };
   deleteDialogOpen.value = true;
 }
 
@@ -214,39 +393,70 @@ function closeDeleteDialog() {
   }
 
   deleteDialogOpen.value = false;
+  dialogTargetCollection.value = null;
   actionError.value = null;
 }
 
 async function submitRename() {
+  if (editingCollection.value) {
+    return;
+  }
+
+  const target = verifiedManageableCollection.value;
+  if (!target || !dialogTargetCollection.value || target.slug !== dialogTargetCollection.value.slug) {
+    return;
+  }
+
   const name = editName.value.trim();
   if (!name) {
     actionError.value = t('collections.detail.edit.required');
     return;
   }
 
+  const targetSlug = target.slug;
   editingCollection.value = true;
   actionError.value = null;
 
   try {
-    await collectionsStore.updateCollectionName(props.slug, name);
-    editDialogOpen.value = false;
+    await collectionsStore.updateCollectionName(targetSlug, name);
+    if (!isUnmounted && props.slug === targetSlug) {
+      editDialogOpen.value = false;
+      dialogTargetCollection.value = null;
+    }
   } catch (error) {
-    actionError.value = error instanceof Error ? error.message : t('collections.detail.edit.updateError');
+    if (!isUnmounted && props.slug === targetSlug) {
+      actionError.value = error instanceof Error ? error.message : t('collections.detail.edit.updateError');
+    }
   } finally {
     editingCollection.value = false;
   }
 }
 
 async function confirmDelete() {
+  if (deletingCollection.value) {
+    return;
+  }
+
+  const target = verifiedManageableCollection.value;
+  if (!target || !dialogTargetCollection.value || target.slug !== dialogTargetCollection.value.slug) {
+    return;
+  }
+
+  const targetSlug = target.slug;
   deletingCollection.value = true;
   actionError.value = null;
 
   try {
-    await collectionsStore.deleteCollection(props.slug);
-    deleteDialogOpen.value = false;
-    await router.push({ name: 'collections' });
+    await collectionsStore.deleteCollection(targetSlug);
+    if (!isUnmounted && props.slug === targetSlug) {
+      deleteDialogOpen.value = false;
+      dialogTargetCollection.value = null;
+      await router.push({ name: 'collections' });
+    }
   } catch (error) {
-    actionError.value = error instanceof Error ? error.message : t('collections.detail.delete.error');
+    if (!isUnmounted && props.slug === targetSlug) {
+      actionError.value = error instanceof Error ? error.message : t('collections.detail.delete.error');
+    }
   } finally {
     deletingCollection.value = false;
   }
@@ -254,13 +464,34 @@ async function confirmDelete() {
 
 onMounted(loadCollection);
 
+onUnmounted(() => {
+  isUnmounted = true;
+  collectionsStore.clearCurrentCollection(props.slug);
+});
+
 watch(
   () => props.slug,
   () => {
-    menuOpen.value = false;
-    editDialogOpen.value = false;
-    deleteDialogOpen.value = false;
-    actionError.value = null;
+    resetDialogState();
+    void loadCollection();
+  }
+);
+
+watch(
+  () => [
+    authStore.accessGranted,
+    authStore.role,
+    authStore.authenticated,
+    authStore.canUseSharedCollections,
+    authStore.canUseLocalCollections
+  ] as const,
+  ([accessGranted, , , canUseShared, canUseLocal]) => {
+    resetDialogState();
+    if (!accessGranted || (!canUseShared && !canUseLocal)) {
+      collectionsStore.clearCurrentCollection();
+      return;
+    }
+
     void loadCollection();
   }
 );
