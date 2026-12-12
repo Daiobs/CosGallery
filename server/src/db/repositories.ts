@@ -1,4 +1,5 @@
 import { databaseManager, runInWriteTransaction, withImmediateTransaction } from './database.js';
+import { assertLegacyPostUnowned, requireCurrentTarget, type LegacyPostTarget } from './legacy-post-removal.js';
 import { notifyLibraryIndexReset } from './library-reset-hooks.js';
 import { createUnchangedReadCache } from './unchanged-read-cache.js';
 import { searchVisiblePostMatches } from './media-search.js';
@@ -2039,15 +2040,16 @@ export const postRepository = {
     ).all(postId) as unknown as ImageRecord[];
   },
 
-  deletePostAndImages(postId: number): { id: number; folderSlug: string } | undefined {
+  deletePostAndImages(postId: number, expected?: LegacyPostTarget): { id: number; folderSlug: string } | undefined {
     const deleted = runInWriteTransaction(databaseManager.connection, 'delete_post_and_images', () => {
-      const post = this.findById(postId);
-      if (!post) {
-        return undefined;
-      }
+      const db = databaseManager.connection;
+      if (!expected && !this.findById(postId)) return undefined;
+      const current = requireCurrentTarget(db, postId, expected);
+      assertLegacyPostUnowned(db, current, { permanent: true });
+      const { post } = current;
 
       const folder = folderRepository.getById(post.folder_id);
-      const imageIds = this.listImageRecords(post.id).map((image) => image.id);
+      const imageIds = current.members.map(image => image.id);
       const affectedAvatarFolderIds = new Set<number>([post.folder_id]);
 
       if (imageIds.length > 0) {
@@ -3134,31 +3136,20 @@ export const postRepository = {
     invalidateGalleryStatisticsCache();
   },
 
-  trashPost(id: number, trashedAt = nowIso()): boolean {
-    const resolvedId = id;
-    const now = nowIso();
-    const result = database
-      .prepare(
-        `
-        UPDATE posts
-        SET is_trashed = 1, trashed_at = ?, updated_at = ?
-        WHERE id = ? AND is_deleted = 0 AND is_trashed = 0
-        `
-      )
-      .run(trashedAt, now, resolvedId);
-
-    if (Number(result.changes ?? 0) > 0) {
-      database.prepare(
-        `
-        UPDATE images
-        SET is_trashed = 1, trashed_at = ?, updated_at = ?
-        WHERE id IN (SELECT image_id FROM post_items WHERE post_id = ?)
-        `
-      ).run(trashedAt, now, resolvedId);
+  trashPost(id: number, trashedAt = nowIso(), expected?: LegacyPostTarget): boolean {
+    const db = databaseManager.connection;
+    return runInWriteTransaction(db, 'trash_post', () => {
+      if (!expected && !this.findById(id)) return false;
+      assertLegacyPostUnowned(db, requireCurrentTarget(db, id, expected));
+      const now = nowIso();
+      const result = db.prepare(`UPDATE posts SET is_trashed = 1, trashed_at = ?, updated_at = ?
+        WHERE id = ? AND is_deleted = 0 AND is_trashed = 0`).run(trashedAt, now, id);
+      if (!result.changes) return false;
+      db.prepare(`UPDATE images SET is_trashed = 1, trashed_at = ?, updated_at = ?
+        WHERE id IN (SELECT image_id FROM post_items WHERE post_id = ?)`).run(trashedAt, now, id);
       invalidateGalleryStatisticsCache();
       return true;
-    }
-    return false;
+    });
   },
 
   restoreTrashedPost(id: number): boolean {
@@ -3189,18 +3180,16 @@ export const postRepository = {
   },
 
   deletePost(id: number): { id: number; folderSlug: string } | undefined {
-    const post = this.findById(id);
-    if (!post) {
-      return undefined;
-    }
-
-    const folder = folderRepository.getById(post.folder_id);
-    database.prepare('DELETE FROM posts WHERE id = ?').run(post.id);
-    invalidateGalleryStatisticsCache();
-    return {
-      id: post.id,
-      folderSlug: folder?.slug ?? ''
-    };
+    const db = databaseManager.connection;
+    return runInWriteTransaction(db, 'delete_legacy_post', () => {
+      const post = this.findById(id);
+      if (!post) return undefined;
+      assertLegacyPostUnowned(db, requireCurrentTarget(db, id));
+      const folder = folderRepository.getById(post.folder_id);
+      database.prepare('DELETE FROM posts WHERE id = ?').run(post.id);
+      invalidateGalleryStatisticsCache();
+      return { id: post.id, folderSlug: folder?.slug ?? '' };
+    });
   },
 
   countAll(): number {
@@ -4110,8 +4099,8 @@ export const imageRepository = {
     return record;
   },
 
-  moveToTrash(id: number, trashedAt = nowIso()): boolean {
-    return postRepository.trashPost(id, trashedAt);
+  moveToTrash(postId: number, trashedAt = nowIso(), expected?: LegacyPostTarget): boolean {
+    return postRepository.trashPost(postId, trashedAt, expected);
   },
 
   restoreFromTrash(id: number): boolean {
@@ -4119,13 +4108,19 @@ export const imageRepository = {
   },
 
   deleteById(id: number): boolean {
-    const postRes = postRepository.deletePost(id);
-    const result = database.prepare('DELETE FROM images WHERE id = ?').run(id);
-    const changed = Number(result.changes ?? 0) > 0 || postRes !== undefined;
-    if (changed) {
+    const db = databaseManager.connection;
+    return runInWriteTransaction(db, 'delete_legacy_image', () => {
+      // This repository method accepts an Image ID. A same-numbered Post may be unrelated.
+      const post = postRepository.findByImageId(id);
+      if (!post) return false;
+      const target = requireCurrentTarget(db, post.id, undefined, id);
+      assertLegacyPostUnowned(db, target);
+      if (target.members.length !== 1) return false;
+      db.prepare('DELETE FROM posts WHERE id=?').run(post.id);
+      const result = db.prepare('DELETE FROM images WHERE id = ?').run(id);
       invalidateGalleryStatisticsCache();
-    }
-    return changed;
+      return Number(result.changes) > 0;
+    });
   },
 
   listFeed(page: number, limit: number): FeedImage[] {

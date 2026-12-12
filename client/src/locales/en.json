@@ -1321,14 +1321,15 @@
       "openPost": "Open media",
       "moreOptions": "More options",
       "delete": {
-        "title": "Trash or delete this media entry?",
-        "messagePermanent": "This permanently deletes this media entry and every original media file it contains from disk.",
-        "messageTrash": "This moves this media entry to Trash and keeps its original files so it can be restored later.",
+        "title": "Trash or delete the entire post?",
+        "messagePermanent": "Permanently delete the entire post and all indexed media ({count} in total), including the current item. Other copies of this work stay unchanged.",
+        "messageTrash": "Move the entire post to Trash with all indexed media ({count} in total), including the current item. Other copies of this work stay unchanged.",
         "confirmPermanent": "Permanently Delete",
         "confirm": "Move to Trash",
-        "deleteOriginalLabel": "Also permanently delete original file from disk",
-        "deleteOriginalDescription": "Leave unchecked to move this media entry to Trash and keep all original files it contains.",
-        "deleteOriginalWarning": "This will permanently delete the original file, thumbnail, and preview from disk. This action cannot be undone."
+        "deleteOriginalLabel": "Permanently delete all original files in this post",
+        "deleteOriginalDescription": "Leave unchecked to keep the originals and allow restoration from Trash.",
+        "deleteOriginalWarning": "This permanently removes the originals, thumbnails and previews from disk. This cannot be undone.",
+        "countUnavailable": "Indexed media count unavailable. Check the post before removing it."
       }
     },
     "loading": "Loading media...",
@@ -1590,6 +1591,17 @@
     "searchLabel": "Search creators, aliases, work titles, media, or library folders"
   },
   "mediaRemoval": {
+    "legacyErrors": {
+      "ownership": "The post’s ownership or file paths are uncertain. Keep the files and check the work association.",
+      "changed": "The post or its associations changed. Check the current status of the post and files.",
+      "recoveryPending": "Deletion stopped. Some files still need recovery. Keep the current and quarantined files and check for recovery conflicts.",
+      "managedRemoval": "This post has a work association or media trash history. Keep the files and check the work and media records.",
+      "managedRestore": "Check the matching work or media trash record before restoring this post.",
+      "readOnly": "The storage volume is read-only.",
+      "volumeUnavailable": "The storage volume is missing or unsupported.",
+      "missing": "Post not found. Check the current library and Trash.",
+      "unknown": "The outcome could not be confirmed. Check the current status of the post and files."
+    },
     "legacyTitle": "Other trashed galleries",
     "legacyEmpty": "No other trashed galleries",
     "legacyDescription": "Whole works and individually trashed media are listed above.",

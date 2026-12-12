@@ -7,7 +7,7 @@ export interface RequestJsonInit extends RequestInit {
   /**
    * Request timeout in milliseconds.
    * Defaults to DEFAULT_REQUEST_TIMEOUT_MS for standard requests and 0 (disabled)
-   * for known long-running admin/maintenance mutations unless explicitly overridden.
+   * for known long-running mutations unless explicitly overridden.
    * Pass 0 (or a non-positive / non-finite number) to disable the timeout.
    */
   timeoutMs?: number;
@@ -54,7 +54,10 @@ function resolveEffectiveTimeoutMs(
 
   if (method !== 'GET' && method !== 'HEAD') {
     const pathname = resolveRequestPathname(input);
-    if (LONG_RUNNING_MUTATION_PATTERNS.some((pattern) => pattern.test(pathname))) {
+    if (
+      (method === 'DELETE' && /^\/api\/(?:posts|images)\/[^/]+$/.test(pathname))
+      || LONG_RUNNING_MUTATION_PATTERNS.some((pattern) => pattern.test(pathname))
+    ) {
       return 0;
     }
   }

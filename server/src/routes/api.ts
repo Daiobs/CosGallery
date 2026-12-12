@@ -2312,7 +2312,7 @@ router.delete(['/posts/:id/like', '/images/:id/like'], requireCapability('canUse
 
 router.post(['/posts/:id/trash', '/images/:id/trash'], requireCapability('canDeleteMedia', 'Admin access is required.'), async (request, response) => {
   const params = imageIdSchema.parse(request.params);
-  const isLegacyImageAlias = request.path.includes('/images/');
+  const isLegacyImageAlias = /^\/images\//i.test(request.path);
   let payload: Awaited<ReturnType<typeof galleryService.trashImageLocked>>;
   try {
     payload = await galleryService.trashImageLocked(params.id, { isLegacyImageAlias });
@@ -2337,7 +2337,7 @@ router.post(['/posts/:id/trash', '/images/:id/trash'], requireCapability('canDel
 
 router.post(['/posts/:id/restore', '/images/:id/restore'], requireCapability('canDeleteMedia', 'Admin access is required.'), async (request, response) => {
   const params = imageIdSchema.parse(request.params);
-  const isLegacyImageAlias = request.path.includes('/images/');
+  const isLegacyImageAlias = /^\/images\//i.test(request.path);
   let payload: Awaited<ReturnType<typeof galleryService.restoreImageLocked>>;
   try {
     payload = await galleryService.restoreImageLocked(params.id, { isLegacyImageAlias });
@@ -2362,7 +2362,7 @@ router.post(['/posts/:id/restore', '/images/:id/restore'], requireCapability('ca
 
 router.delete(['/posts/:id', '/images/:id'], requireCapability('canDeleteMedia', 'Admin access is required.'), async (request, response) => {
   const params = imageIdSchema.parse(request.params);
-  const isLegacyImageAlias = request.path.includes('/images/');
+  const isLegacyImageAlias = /^\/images\//i.test(request.path);
   let deleted: Awaited<ReturnType<typeof galleryService.deleteImage>>;
   try {
     deleted = await galleryService.deleteImage(params.id, { isLegacyImageAlias });

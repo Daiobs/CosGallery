@@ -136,7 +136,45 @@ describe('requestJson', () => {
     }
   });
 
-  it('disables default timeout when timeoutMs is 0 or for known long-running admin mutations', async () => {
+  it.each(['/api/posts/42', '/api/images/42'])(
+    'allows permanent deletion at %s to run until caller cancellation or an explicit timeout',
+    async (endpoint) => {
+      vi.useFakeTimers();
+      vi.stubGlobal('fetch', createAbortableFetchMock());
+
+      const controller = new AbortController();
+      const pending = requestJson(endpoint, { method: 'DELETE', signal: controller.signal });
+      expect(vi.getTimerCount()).toBe(0);
+      const reason = new Error('User cancelled');
+      controller.abort(reason);
+      await expect(pending).rejects.toBe(reason);
+
+      const timed = requestJson(endpoint, { method: 'DELETE', timeoutMs: 1200 });
+      const rejection = expect(timed).rejects.toThrow('Request timed out after 1200ms');
+      await vi.advanceTimersByTimeAsync(1200);
+      await rejection;
+    }
+  );
+
+  it.each([
+    ['GET', '/api/posts/42'],
+    ['GET', '/api/images/42'],
+    ['POST', '/api/posts/42'],
+    ['POST', '/api/posts/42/trash'],
+    ['POST', '/api/posts/42/restore'],
+    ['DELETE', '/api/posts/42/like'],
+    ['DELETE', '/api/images/']
+  ])('keeps the default timeout for %s %s', async (method, endpoint) => {
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', createAbortableFetchMock());
+
+    const pending = requestJson(endpoint, { method });
+    const rejection = expect(pending).rejects.toThrow(`Request timed out after ${DEFAULT_REQUEST_TIMEOUT_MS}ms`);
+    await vi.advanceTimersByTimeAsync(DEFAULT_REQUEST_TIMEOUT_MS);
+    await rejection;
+  });
+
+  it('disables default timeout when timeoutMs is 0 or for known long-running mutations', async () => {
     vi.useFakeTimers();
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
@@ -146,6 +184,12 @@ describe('requestJson', () => {
 
     await requestJson('/api/feed', { timeoutMs: 0 });
     expect(fetchMock.mock.calls[0]?.[1]?.signal).toBeUndefined();
+
+    for (const endpoint of ['/api/posts/42', '/api/images/42']) {
+      fetchMock.mockClear();
+      await requestJson(endpoint, { method: 'DELETE' });
+      expect(fetchMock.mock.calls[0]?.[1]?.signal, endpoint).toBeUndefined();
+    }
 
     for (const endpoint of [
       '/api/admin/rescan',

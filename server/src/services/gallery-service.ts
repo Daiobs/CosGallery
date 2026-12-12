@@ -28,6 +28,7 @@ import { derivativeVersion as buildDerivativeVersion, imageDerivativeVersion } f
 import { isPublishedDerivativeFile } from '../utils/derivative-spec.js';
 import { appConfig } from '../config/env.js';
 import { databaseManager, runInWriteTransaction } from '../db/database.js';
+import { requireCurrentTarget, targetChanged, type LegacyPostTarget } from '../db/legacy-post-removal.js';
 import { PRIMARY_VOLUME_ID } from '../db/storage-volume-bootstrap.js';
 import { getGalleryStatistics } from '../db/gallery-statistics-repository.js';
 import { getCachedGalleryStatistics, invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
@@ -2834,18 +2835,17 @@ export const galleryService = {
     };
   },
 
-  trashImage(id: number, options: { isLegacyImageAlias?: boolean } = {}) {
+  trashImage(id: number, options: { isLegacyImageAlias?: boolean } = {}, expected?: LegacyPostTarget) {
     const storageState = storageService.getState();
     if (!storageState.libraryAvailable && !storageState.offlineReadOnlyMode) {
       return null;
     }
 
     const post = resolvePostRecord(id, options.isLegacyImageAlias);
+    if (expected && post?.id !== expected.post.id) throw targetChanged();
     if (!post || post.is_deleted) {
       return null;
     }
-
-    assertLegacyPostRemovalAllowed(post.id);
 
     const folder = folderRepository.getById(post.folder_id);
     if (!folder) {
@@ -2858,12 +2858,15 @@ export const galleryService = {
     const volumeId = folder.volume_id ?? volumeResolver.getVolumeIdForFolder(folder.id, db);
     assertVolumeWritableForCommitSync(db, volumeId);
 
+    const target = expected ?? requireCurrentTarget(db, post.id, undefined, options.isLegacyImageAlias ? id : undefined);
     if (post.is_trashed === 0) {
       runInWriteTransaction(db, 'legacy_trash_post', () => {
-        imageRepository.moveToTrash(post.id);
+        imageRepository.moveToTrash(post.id, undefined, target);
         folderRepository.syncAvatarSelection(post.folder_id);
       });
       invalidateGalleryStatisticsCache();
+    } else {
+      assertLegacyPostRemovalAllowed(post.id, target);
     }
 
     return {
@@ -2873,6 +2876,9 @@ export const galleryService = {
   },
 
   async trashImageLocked(id: number, options: { isLegacyImageAlias?: boolean } = {}) {
+    const initial = resolvePostRecord(id, options.isLegacyImageAlias);
+    if (!initial || initial.is_deleted) return null;
+    const expected = requireCurrentTarget(databaseManager.connection, initial.id, undefined, options.isLegacyImageAlias ? id : undefined);
     return maintenanceOperationLock.runExclusive(() =>
       runWithAdmissionBarrier(databaseManager.connection, async () => {
         const storageState = storageService.getState();
@@ -2880,14 +2886,12 @@ export const galleryService = {
           return null;
         }
         const post = resolvePostRecord(id, options.isLegacyImageAlias);
-        if (!post || post.is_deleted) {
-          return null;
-        }
+        if (!post || post.id !== initial.id || post.is_deleted) throw targetChanged();
         const db = databaseManager.connection;
         const volumeId = volumeResolver.getVolumeIdForFolder(post.folder_id, db);
         assertVolumeWritableForCommitSync(db, volumeId);
         await permanentDeletionService.ensureDeferredRecoveryForVolumeWhileLocked(volumeId);
-        return this.trashImage(id, options);
+        return this.trashImage(id, options, expected);
       })
     );
   },
@@ -3301,9 +3305,7 @@ export const galleryService = {
       assertVolumeWritable(volumeInfo);
     }
 
-    assertLegacyPostRemovalAllowed(post.id);
-
-    const result = await permanentDeletionService.deletePost(post.id);
+    const result = await permanentDeletionService.deletePost(post.id, options.isLegacyImageAlias ? id : undefined);
     if (result) {
       invalidateGalleryStatisticsCache();
     }

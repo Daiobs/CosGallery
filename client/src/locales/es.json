@@ -1321,14 +1321,15 @@
       "openPost": "Abrir contenido multimedia",
       "moreOptions": "Más opciones",
       "delete": {
-        "title": "¿Mover a la papelera o eliminar este elemento multimedia?",
-        "messagePermanent": "Esto elimina permanentemente este elemento y todos los archivos multimedia originales que contiene del disco.",
-        "messageTrash": "Esto mueve el elemento a la papelera y conserva sus archivos originales para poder restaurarlo.",
+        "title": "¿Mover a la papelera o eliminar la publicación completa?",
+        "messagePermanent": "Se eliminará definitivamente la publicación completa con todos los archivos multimedia indexados ({count} en total), incluido el actual. Las demás copias de la obra no se verán afectadas.",
+        "messageTrash": "Se moverá a la papelera la publicación completa con todos los archivos multimedia indexados ({count} en total), incluido el actual. Las demás copias de la obra no se verán afectadas.",
         "confirmPermanent": "Eliminar permanentemente",
         "confirm": "Mover a la papelera",
-        "deleteOriginalLabel": "Eliminar también de forma permanente el archivo original del disco",
-        "deleteOriginalDescription": "Deja esta opción sin marcar para mover el elemento a la papelera y conservar todos sus archivos originales.",
-        "deleteOriginalWarning": "Esto eliminará permanentemente del disco el archivo original, la miniatura y la vista previa. Esta acción no se puede deshacer."
+        "deleteOriginalLabel": "Eliminar definitivamente todos los originales de esta publicación",
+        "deleteOriginalDescription": "Deja la opción sin marcar para conservar los originales y poder restaurarlos desde la papelera.",
+        "deleteOriginalWarning": "Se eliminarán del disco los originales, las miniaturas y las vistas previas. Esta acción no se puede deshacer.",
+        "countUnavailable": "No se conoce el total de archivos indexados. Revisa la publicación antes de eliminarla."
       }
     },
     "loading": "Cargando contenido multimedia...",
@@ -1590,6 +1591,17 @@
     "searchLabel": "Buscar creadores, alias, títulos de obras, medios o carpetas de la biblioteca"
   },
   "mediaRemoval": {
+    "legacyErrors": {
+      "ownership": "No se han podido confirmar la asociación de la publicación o sus rutas. Conserva los archivos y revisa la relación con la obra.",
+      "changed": "La publicación o sus asociaciones han cambiado. Comprueba el estado actual de la publicación y los archivos.",
+      "recoveryPending": "La eliminación se detuvo. Quedan archivos por restaurar. Conserva los archivos actuales y los de cuarentena y revisa los conflictos de restauración.",
+      "managedRemoval": "La publicación está asociada a una obra o tiene historial de archivos en la papelera. Conserva los archivos y revisa ambos registros.",
+      "managedRestore": "Para restaurar la publicación, comprueba y usa el registro de la obra o del archivo correspondiente en la papelera.",
+      "readOnly": "El volumen de almacenamiento es de solo lectura.",
+      "volumeUnavailable": "No se encuentra el volumen de almacenamiento o no es compatible.",
+      "missing": "No se encontró la publicación. Revisa la biblioteca y la papelera.",
+      "unknown": "No se pudo confirmar el resultado. Comprueba el estado actual de la publicación y los archivos."
+    },
     "legacyTitle": "Otras galerías en la papelera",
     "legacyEmpty": "No hay otras galerías en la papelera",
     "legacyDescription": "Las obras completas y los archivos individuales se muestran arriba.",

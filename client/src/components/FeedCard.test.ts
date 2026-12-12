@@ -7,6 +7,8 @@ import { useAppStore } from '../stores/app';
 import { useAuthStore } from '../stores/auth';
 import { useFeedStore } from '../stores/feed';
 import { useLikesStore } from '../stores/likes';
+import { useMomentsStore } from '../stores/moments';
+import { RequestError } from '../api/http';
 import * as galleryApi from '../api/gallery';
 import type { FeedItem, PostMediaItem } from '../types/api';
 import FeedCard from './FeedCard.vue';
@@ -641,7 +643,7 @@ describe('FeedCard', () => {
 
     const restrictedWrapper = mount(FeedCard, {
       props: {
-        item: createImageItem(811),
+        item: { ...createImageItem(811), itemCount: 1 },
         avatarUrl: null
       },
       global: {
@@ -651,6 +653,70 @@ describe('FeedCard', () => {
 
     await restrictedWrapper.get('button[aria-label="More options"]').trigger('click');
     expect(restrictedWrapper.text()).not.toContain('Edit caption');
+    expect(restrictedWrapper.text()).not.toContain('Move to Trash');
+  });
+
+  it.each(['home', 'default'] as const)('confirms all indexed media from slide 2 and retains a blocked %s card', async (context) => {
+    const item: FeedItem = {
+      ...createImageItem(920),
+      postType: 'carousel',
+      itemCount: 2743,
+      mediaItems: [2101, 2102, 2103].map((imageId, index) => ({
+        ...createImageItem(imageId), imageId, position: index + 1, isAnimated: false
+      }))
+    };
+    const feed = useFeedStore();
+    feed.items = [item];
+    vi.spyOn(feed, 'hydratePostMedia').mockResolvedValue([]);
+    const removeMoment = vi.spyOn(useMomentsStore(), 'removeImage');
+    const permanent = context === 'default';
+    const request = vi.spyOn(galleryApi, permanent ? 'deleteImage' : 'trashImage').mockRejectedValueOnce(
+      new RequestError('private-file-path', 409, { code: 'LEGACY_POST_OWNERSHIP_UNCERTAIN' })
+    );
+    const wrapper = mount(FeedCard, {
+      props: { item, avatarUrl: null, context },
+      global: { stubs: { ...globalStubs, ConfirmDialog: false } }
+    });
+
+    try {
+      await wrapper.get('button[aria-label="Next carousel item"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.get('[aria-live="polite"]').text()).toBe('2 / 2743');
+      await wrapper.get('button[aria-label="More options"]').trigger('click');
+      await wrapper.findAll('button').find((button) => button.text() === 'Move to Trash')!.trigger('click');
+      const dialog = wrapper.get('[role="dialog"]');
+      const checkbox = dialog.get<HTMLInputElement>('input[type="checkbox"]');
+      expect(checkbox.element.checked).toBe(false);
+      expect(dialog.get('p').text()).toContain('Move the entire post to Trash');
+      if (permanent) await checkbox.setValue(true);
+      const message = dialog.get('p').text();
+      expect(message).toContain(permanent ? 'Permanently delete the entire post' : 'Move the entire post to Trash');
+      expect(message).toContain('all indexed media (2743 in total)');
+      expect(message).toContain('current item');
+      expect(message).toContain('Other copies of this work');
+      expect(request).not.toHaveBeenCalled();
+
+      await dialog.get('button.removal-danger').trigger('click');
+      await flushPromises();
+      expect(request).toHaveBeenCalledWith(item.id);
+      expect(dialog.get('[role="alert"]').text()).toContain('Keep the files and check the work association');
+      expect(dialog.text()).not.toContain('private-file-path');
+      expect(feed.items.map(({ id }) => id)).toEqual([item.id]);
+      expect(removeMoment).not.toHaveBeenCalled();
+      expect(wrapper.get('[aria-live="polite"]').text()).toBe('2 / 2743');
+    } finally {
+      request.mockRestore();
+      wrapper.unmount();
+    }
+  });
+
+  it('does not offer to remove a carousel based on its preview size when the total is missing', async () => {
+    const item: FeedItem = { ...createImageItem(921), postType: 'carousel' };
+    const wrapper = mount(FeedCard, { props: { item, avatarUrl: null }, global: { stubs: globalStubs } });
+    await wrapper.get('button[aria-label="More options"]').trigger('click');
+    expect(wrapper.text()).toContain('Indexed media count unavailable');
+    expect(wrapper.text()).not.toContain('Move to Trash');
+    wrapper.unmount();
   });
 
   it('hydrates truncated carousel mediaItems on demand, deduplicates calls, advances past slide 3, and recovers on failure', async () => {

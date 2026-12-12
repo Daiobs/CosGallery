@@ -292,12 +292,26 @@ describe.sequential('galleryStatistics short cache integration and write-path in
     const seeded = seedCanonicalWork({ photoCount: 2 });
     expect(gallery.getStatus().galleryStatistics).toEqual({ creators: 1, works: 1, photos: 2 });
 
-    // Trash post -> immediately drops to 0 works, 0 photos
-    repos.postRepository.trashPost(seeded.post.id);
+    // This is a managed Post. Only the Work flow can trash it.
+    expect(() => repos.postRepository.trashPost(seeded.post.id))
+      .toThrowError(expect.objectContaining({ code: 'WORK_REMOVAL_REQUIRED' }));
+    expect(gallery.getStatus().galleryStatistics).toEqual({ creators: 1, works: 1, photos: 2 });
+    const { WorkRemovalService } = await import('../src/services/work-removal-service.js');
+    const removal = new WorkRemovalService();
+    for (const image of repos.postRepository.listImageRecords(seeded.post.id)) {
+      await fs.mkdir(path.dirname(image.absolute_path), { recursive: true });
+      await fs.writeFile(image.absolute_path, Buffer.alloc(image.file_size), { flag: 'wx' });
+    }
+    const trash = await removal.preview(seeded.workId, 'trash');
+    expect(trash.blockers).toEqual([]);
+    await removal.execute(seeded.workId, trash.previewToken);
+    expect(repos.postRepository.findById(seeded.post.id)?.is_trashed).toBe(1);
     expect(gallery.getStatus().galleryStatistics).toEqual({ creators: 1, works: 0, photos: 0 });
 
-    // Restore post -> immediately returns to 1 work, 2 photos
-    repos.postRepository.restoreTrashedPost(seeded.post.id);
+    const restore = await removal.preview(seeded.workId, 'restore');
+    expect(restore.blockers).toEqual([]);
+    await removal.execute(seeded.workId, restore.previewToken);
+    expect(repos.postRepository.findById(seeded.post.id)?.is_trashed).toBe(0);
     expect(gallery.getStatus().galleryStatistics).toEqual({ creators: 1, works: 1, photos: 2 });
 
     // ManagedCreatorService deactivate -> immediately drops creator & work counts to 0
