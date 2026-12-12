@@ -11,6 +11,7 @@ import { EXCLUDED_FOLDERS_SETTING_KEY } from '../constants/app-setting-keys.js';
 import { databaseManager } from '../db/database.js';
 import {
   assertCreatorVolumeInvariants,
+  normalizeCreatorFolderOccupationKey,
   PRIMARY_VOLUME_ID,
   resolveVolumeIdByRootPath,
   type StorageVolumeIdentityMeta
@@ -133,6 +134,8 @@ interface CatalogDirectoryScanOptions {
   excludedFolderRules?: string[];
   managedGalleryRelativeIgnores?: string[];
   indexedWorkStatsByKey?: Map<string, IndexedWorkStats>;
+  skipCreatorOccupationKeys?: ReadonlySet<string>;
+  observedTopLevelDirNames?: string[];
 }
 
 function foldCatalogPath(value: string): string {
@@ -408,6 +411,20 @@ export interface LocalRootReconciliationSafetyOptions {
    * re-running recursive per-file `readdir` + `fs.stat` across 600k+ files.
    */
   preferIndexedGallery?: boolean;
+  /**
+   * Normalized creator occupation keys (NFKC + lowercase) owned by this volume that are
+   * temporarily absent on disk because they are protected as pending cross-volume rebind
+   * candidates. Deactivation of their LocalCreatorFolder & LocalWork rows is frozen until
+   * explicit rebind confirmation.
+   */
+  protectedRebindSourceOccupationKeys?: string[];
+  /**
+   * Normalized creator occupation keys (NFKC + lowercase) physically present on this volume
+   * that belong to another volume and are pending cross-volume rebind confirmation.
+   * Skipped during reconciliation so neither duplicate unlinked rows nor cross-volume
+   * invariant conflicts are produced before explicit rebind.
+   */
+  protectedRebindTargetOccupationKeys?: string[];
 }
 
 async function scanLocalRoot(
@@ -429,10 +446,23 @@ async function scanLocalRoot(
         && !shouldIgnoreCatalogDirectory(entry.name, entry.name, scanOptions)
     )
     .sort((left, right) => left.name.localeCompare(right.name, 'zh-CN', { numeric: true }));
+
+  if (scanOptions?.observedTopLevelDirNames) {
+    for (const entry of creatorEntries) {
+      scanOptions.observedTopLevelDirNames.push(entry.name);
+    }
+  }
+
+  const activeCreatorEntries =
+    scanOptions?.skipCreatorOccupationKeys && scanOptions.skipCreatorOccupationKeys.size > 0
+      ? creatorEntries.filter(
+          (entry) => !scanOptions.skipCreatorOccupationKeys!.has(normalizeCreatorFolderOccupationKey(entry.name))
+        )
+      : creatorEntries;
   const snapshots: LocalCreatorSnapshot[] = [];
 
-  for (const [index, creatorEntry] of creatorEntries.entries()) {
-    onProgress?.(`[${index + 1}/${creatorEntries.length}] 只读扫描 ${creatorEntry.name}`);
+  for (const [index, creatorEntry] of activeCreatorEntries.entries()) {
+    onProgress?.(`[${index + 1}/${activeCreatorEntries.length}] 只读扫描 ${creatorEntry.name}`);
     snapshots.push(await scanLocalCreatorDirectory(resolvedRoot, creatorEntry.name, undefined, scanOptions));
   }
 
@@ -1220,11 +1250,27 @@ export class ArchiveCatalogService {
       throw new CatalogReconcileSafetyError('图库根目录不可用或无法读取，已中止账本对账。', { cause: error });
     }
 
+    const protectedSourceOccupationKeys = new Set(
+      (safetyOptions.protectedRebindSourceOccupationKeys ?? [])
+        .map((key) => normalizeCreatorFolderOccupationKey(key))
+        .filter(Boolean)
+    );
+    const protectedTargetOccupationKeys = new Set(
+      (safetyOptions.protectedRebindTargetOccupationKeys ?? [])
+        .map((key) => normalizeCreatorFolderOccupationKey(key))
+        .filter(Boolean)
+    );
+    const observedTopLevelDirNames: string[] = [];
+
     const scanOptions = this.buildCatalogDirectoryScanOptions(
       resolvedRoot,
       safetyOptions.preferIndexedGallery ? scopedVolumeId : undefined,
       Boolean(safetyOptions.preferIndexedGallery)
     );
+    scanOptions.observedTopLevelDirNames = observedTopLevelDirNames;
+    if (protectedTargetOccupationKeys.size > 0) {
+      scanOptions.skipCreatorOccupationKeys = protectedTargetOccupationKeys;
+    }
     const snapshots = await scanLocalRoot(resolvedRoot, onProgress, scanOptions);
 
     // Re-verify root presence, physical identity (dev/ino), and snapshot completeness BEFORE writing
@@ -1288,7 +1334,7 @@ export class ArchiveCatalogService {
     }
 
     if (safetyOptions.expectedTopLevelDirNames && safetyOptions.expectedTopLevelDirNames.length > 0) {
-      const observedTopLevel = new Set(snapshots.map((snapshot) => fold(snapshot.folderName)));
+      const observedTopLevel = new Set(observedTopLevelDirNames.map((name) => fold(name)));
       const disappeared = safetyOptions.expectedTopLevelDirNames.filter((name) => !observedTopLevel.has(fold(name)));
       if (disappeared.length > 0) {
         throw new CatalogReconcileSafetyError(
@@ -1378,6 +1424,9 @@ export class ArchiveCatalogService {
         for (const row of activeLocalWorkRows) {
           const fullRelPath = `${toPosixRelative(row.creator_relative_path)}/${toPosixRelative(row.work_relative_path)}`;
           if (isRemovedWork(fullRelPath)) continue;
+          if (protectedSourceOccupationKeys.has(normalizeCreatorFolderOccupationKey(row.creator_relative_path))) {
+            continue;
+          }
           existingActiveWorks += 1;
           const creatorKey = fold(toPosixRelative(row.creator_relative_path));
           const stats = perCreatorCounts.get(creatorKey) ?? { total: 0, missing: 0 };
@@ -1410,7 +1459,8 @@ export class ArchiveCatalogService {
       volumeId: scopedVolumeId,
       snapshots,
       explicitCreatorIds: null,
-      deactivateMissingCreatorFolders: true
+      deactivateMissingCreatorFolders: true,
+      protectedSourceOccupationKeys
     });
   }
 
@@ -1499,6 +1549,7 @@ export class ArchiveCatalogService {
     explicitCreatorIds: Map<string, number> | null;
     deactivateMissingCreatorFolders: boolean;
     partialWorks?: boolean;
+    protectedSourceOccupationKeys?: ReadonlySet<string>;
   }): LocalReconciliationResult {
     const scannedAt = new Date().toISOString();
     const result: LocalReconciliationResult = {
@@ -1719,7 +1770,12 @@ export class ArchiveCatalogService {
       }
 
       if (input.deactivateMissingCreatorFolders) {
-        this.deactivateMissingLocalCreatorFolders(input.resolvedRoot, activeCreatorPaths, input.volumeId);
+        this.deactivateMissingLocalCreatorFolders(
+          input.resolvedRoot,
+          activeCreatorPaths,
+          input.volumeId,
+          input.protectedSourceOccupationKeys
+        );
       }
 
       if (upsertedLocalFolderIds.length > 0) {
@@ -2342,7 +2398,12 @@ export class ArchiveCatalogService {
     ).run(localFolderId, ...activePaths);
   }
 
-  private deactivateMissingLocalCreatorFolders(rootPath: string, activePaths: Set<string>, volumeId?: number): void {
+  private deactivateMissingLocalCreatorFolders(
+    rootPath: string,
+    activePaths: Set<string>,
+    volumeId?: number,
+    protectedSourceOccupationKeys?: ReadonlySet<string>
+  ): void {
     const resolvedVolume = volumeId !== undefined
       ? { volumeId, matched: true }
       : resolveVolumeIdByRootPath(this.database, rootPath);
@@ -2356,13 +2417,15 @@ export class ArchiveCatalogService {
       ? ''
       : `AND relative_path NOT IN (${[...activePaths].map(() => '?').join(', ')})`;
     parameters.push(...activePaths);
-    const staleFolders = this.database.prepare(
-      `SELECT id
+    const staleFolders = (this.database.prepare(
+      `SELECT id, relative_path
        FROM archive_catalog_local_creator_folders
        WHERE ${scopeClause}
          AND is_active = 1
          ${activeFilter}`
-    ).all(...parameters) as Array<{ id: number }>;
+    ).all(...parameters) as Array<{ id: number; relative_path: string }>).filter(
+      (folder) => !protectedSourceOccupationKeys?.has(normalizeCreatorFolderOccupationKey(folder.relative_path))
+    );
     const deactivateWorks = this.database.prepare(
       `UPDATE archive_catalog_local_works
        SET is_active = 0

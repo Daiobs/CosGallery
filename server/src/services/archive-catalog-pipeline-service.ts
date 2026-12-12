@@ -5,16 +5,26 @@ import type { DatabaseSync } from 'node:sqlite';
 import { appConfig } from '../config/env.js';
 import {
   ARCHIVE_CATALOG_INBOX_ROOT_SETTING_KEY,
-  ARCHIVE_CATALOG_LAST_REFRESH_AT_SETTING_KEY
+  ARCHIVE_CATALOG_LAST_REFRESH_AT_SETTING_KEY,
+  EXCLUDED_FOLDERS_SETTING_KEY
 } from '../constants/app-setting-keys.js';
 import { databaseManager } from '../db/database.js';
 import { tableExists, tableHasColumn } from '../db/schema-compat.js';
 import {
+  normalizeCreatorFolderOccupationKey,
   PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER,
   PRIMARY_VOLUME_ID,
   resolveVolumeIdByRootPath,
   type StorageVolumeIdentityMeta
 } from '../db/storage-volume-bootstrap.js';
+import {
+  getEffectiveExcludedFolderRules,
+  parseExcludedFolderRulesFromSetting
+} from '../utils/excluded-folder-rules.js';
+import {
+  CrossVolumeDuplicateCreatorError,
+  detectCrossVolumeCreatorConflicts
+} from './cross-volume-conflict-service.js';
 import { libraryIdentityService } from './library-identity-service.js';
 import { volumeRegistryService } from './volume-registry-service.js';
 import { VolumeAvailabilityError } from './volume-resolver.js';
@@ -64,6 +74,8 @@ export type ArchiveCatalogPipelineOptions = {
   expectedWorkRelativePaths?: string[];
   expectedTopLevelDirNamesByVolumeId?: Record<number, string[]>;
   expectedWorkRelativePathsByVolumeId?: Record<number, string[]>;
+  protectedRebindSourceOccupationKeysByVolumeId?: Record<number, string[]>;
+  protectedRebindTargetOccupationKeysByVolumeId?: Record<number, string[]>;
   onlineVolumeIds?: number[];
   verifyGalleryRootIdentity?: boolean;
   preferIndexedGallery?: boolean;
@@ -401,6 +413,89 @@ export class ArchiveCatalogPipelineService {
     }
   }
 
+  private resolveCrossVolumeCatalogProtection(
+    targetVolumes: RegisteredStorageVolumeRow[],
+    registeredVolumes: RegisteredStorageVolumeRow[],
+    options: ArchiveCatalogPipelineOptions,
+    probedSnapshot: ReturnType<typeof volumeRegistryService.probeSnapshot> | null
+  ): {
+    sourceByVolumeId: Record<number, string[]> | undefined;
+    targetByVolumeId: Record<number, string[]> | undefined;
+  } {
+    if (
+      options.protectedRebindSourceOccupationKeysByVolumeId !== undefined
+      || options.protectedRebindTargetOccupationKeysByVolumeId !== undefined
+    ) {
+      return {
+        sourceByVolumeId: options.protectedRebindSourceOccupationKeysByVolumeId,
+        targetByVolumeId: options.protectedRebindTargetOccupationKeysByVolumeId
+      };
+    }
+    if (registeredVolumes.length <= 1 || targetVolumes.length === 0) {
+      return { sourceByVolumeId: undefined, targetByVolumeId: undefined };
+    }
+
+    const probe =
+      probedSnapshot
+      ?? volumeRegistryService.probeSnapshot(this.database, {
+        fullIdentityPreflight: true,
+        requireVerifiedIdentity: options.verifyGalleryRootIdentity ?? true,
+        readOnlyProbe: true,
+        includeBackupProbe: false,
+        includeIndexedCounts: false
+      });
+    const excludedRules = getEffectiveExcludedFolderRules({
+      envRules: appConfig.galleryExcludedFolders,
+      customRules: parseExcludedFolderRulesFromSetting(this.getSetting(EXCLUDED_FOLDERS_SETTING_KEY))
+    });
+    const preflight = detectCrossVolumeCreatorConflicts({
+      database: this.database,
+      volumes: probe.volumes,
+      excludedFolderRules: excludedRules
+    });
+    const targetVolumeIdSet = new Set(targetVolumes.map((vol) => vol.id));
+    const relevantEnumFailures = preflight.enumerationFailures.filter((entry) =>
+      targetVolumeIdSet.has(entry.volumeId)
+    );
+    if (relevantEnumFailures.length > 0) {
+      const detail = relevantEnumFailures.map((entry) => entry.message).join('; ');
+      throw new CatalogReconcileSafetyError(
+        `跨卷前置检查读取目标存储卷失败（${detail}），已中止本地账本刷新与缺失任务规划。`
+      );
+    }
+    const relevantDuplicates = preflight.duplicateConflicts.filter((entry) =>
+      entry.targetVolumeIds.some((id) => targetVolumeIdSet.has(id))
+    );
+    if (relevantDuplicates.length > 0) {
+      throw new CrossVolumeDuplicateCreatorError(relevantDuplicates);
+    }
+
+    const sourceMap: Record<number, string[]> = {};
+    const targetMap: Record<number, string[]> = {};
+    const protectedEntries = [
+      ...preflight.rebindCandidates,
+      ...preflight.conflicts.filter((entry) => entry.kind === 'CROSS_VOLUME_SOURCE_UNREADABLE')
+    ];
+    for (const entry of protectedEntries) {
+      const occKey = normalizeCreatorFolderOccupationKey(
+        entry.occupationKey || entry.ownerFolderPath || entry.folderName
+      );
+      if (!occKey) continue;
+      if (entry.ownerVolumeId !== null) {
+        const list = sourceMap[entry.ownerVolumeId] ?? [];
+        if (!list.includes(occKey)) list.push(occKey);
+        sourceMap[entry.ownerVolumeId] = list;
+      }
+      for (const targetVolId of entry.targetVolumeIds) {
+        if (targetVolId === entry.ownerVolumeId) continue;
+        const list = targetMap[targetVolId] ?? [];
+        if (!list.includes(occKey)) list.push(occKey);
+        targetMap[targetVolId] = list;
+      }
+    }
+    return { sourceByVolumeId: sourceMap, targetByVolumeId: targetMap };
+  }
+
   async refreshAfterGalleryScan(options: ArchiveCatalogPipelineOptions = {}): Promise<ArchiveCatalogPipelineResult> {
     const galleryRoot = path.resolve(options.galleryRoot ?? appConfig.galleryRoot);
     const reportPath = path.resolve(
@@ -423,6 +518,7 @@ export class ArchiveCatalogPipelineService {
     if (isMultiVolumeRefresh && registeredVolumes.length > 0) {
       const volumesById = new Map(registeredVolumes.map((row) => [row.id, row]));
       let targetVolumes: RegisteredStorageVolumeRow[] = [];
+      let probedSnapshot: ReturnType<typeof volumeRegistryService.probeSnapshot> | null = null;
       if (options.onlineVolumeIds !== undefined && options.onlineVolumeIds.length > 0) {
         targetVolumes = options.onlineVolumeIds
           .map((id) => volumesById.get(id))
@@ -431,7 +527,7 @@ export class ArchiveCatalogPipelineService {
           this.assertVolumeEnabledForCatalogPipeline(vol);
         }
       } else {
-        const snapshot = volumeRegistryService.probeSnapshot(this.database, {
+        probedSnapshot = volumeRegistryService.probeSnapshot(this.database, {
           fullIdentityPreflight: true,
           requireVerifiedIdentity: true,
           readOnlyProbe: true,
@@ -439,7 +535,7 @@ export class ArchiveCatalogPipelineService {
           includeIndexedCounts: false
         });
         const onlineIds = new Set(
-          snapshot.volumes
+          probedSnapshot.volumes
             .filter((info) => info.state === 'online_verified')
             .map((info) => info.volume.id)
         );
@@ -449,6 +545,11 @@ export class ArchiveCatalogPipelineService {
       if (targetVolumes.length === 0) {
         throw new CatalogReconcileSafetyError('当前没有在线且身份通过校验的存储卷，已中止本地账本刷新与缺失任务规划。');
       }
+
+      const {
+        sourceByVolumeId: effectiveProtectedSourceByVolumeId,
+        targetByVolumeId: effectiveProtectedTargetByVolumeId
+      } = this.resolveCrossVolumeCatalogProtection(targetVolumes, registeredVolumes, options, probedSnapshot);
 
       const verifyGalleryRootIdentity = options.verifyGalleryRootIdentity ?? true;
       let mergedLocal: LocalReconciliationResult | null = null;
@@ -460,12 +561,20 @@ export class ArchiveCatalogPipelineService {
         const expectedWorkRelativePaths =
           options.expectedWorkRelativePathsByVolumeId?.[vol.id]
           ?? (targetVolumes.length === 1 ? options.expectedWorkRelativePaths : undefined);
+        const protectedRebindSourceOccupationKeys = effectiveProtectedSourceByVolumeId?.[vol.id];
+        const protectedRebindTargetOccupationKeys = effectiveProtectedTargetByVolumeId?.[vol.id];
         const safetyOptions: LocalRootReconciliationSafetyOptions = {
           volumeId: vol.id,
           verifyGalleryRootIdentity,
           ...(options.preferIndexedGallery ? { preferIndexedGallery: true } : {}),
           ...(expectedTopLevelDirNames !== undefined ? { expectedTopLevelDirNames } : {}),
-          ...(expectedWorkRelativePaths !== undefined ? { expectedWorkRelativePaths } : {})
+          ...(expectedWorkRelativePaths !== undefined ? { expectedWorkRelativePaths } : {}),
+          ...(protectedRebindSourceOccupationKeys && protectedRebindSourceOccupationKeys.length > 0
+            ? { protectedRebindSourceOccupationKeys }
+            : {}),
+          ...(protectedRebindTargetOccupationKeys && protectedRebindTargetOccupationKeys.length > 0
+            ? { protectedRebindTargetOccupationKeys }
+            : {})
         };
         const partial = await catalogService.reconcileLocalRoot(volRoot, options.onProgress, safetyOptions);
         if (verifyGalleryRootIdentity) {
@@ -496,6 +605,18 @@ export class ArchiveCatalogPipelineService {
       const verifyGalleryRootIdentity =
         options.verifyGalleryRootIdentity
         ?? (volumeRow !== undefined || fold(galleryRoot) === fold(path.resolve(appConfig.galleryRoot)));
+      let protectedRebindSourceOccupationKeys: string[] | undefined;
+      let protectedRebindTargetOccupationKeys: string[] | undefined;
+      if (volumeRow && registeredVolumes.length > 1) {
+        const protection = this.resolveCrossVolumeCatalogProtection(
+          [volumeRow],
+          registeredVolumes,
+          options,
+          null
+        );
+        protectedRebindSourceOccupationKeys = protection.sourceByVolumeId?.[volumeRow.id];
+        protectedRebindTargetOccupationKeys = protection.targetByVolumeId?.[volumeRow.id];
+      }
       const safetyOptions: LocalRootReconciliationSafetyOptions = {
         ...(volumeRow ? { volumeId: volumeRow.id } : {}),
         verifyGalleryRootIdentity,
@@ -505,6 +626,12 @@ export class ArchiveCatalogPipelineService {
           : {}),
         ...(options.expectedWorkRelativePaths !== undefined
           ? { expectedWorkRelativePaths: options.expectedWorkRelativePaths }
+          : {}),
+        ...(protectedRebindSourceOccupationKeys && protectedRebindSourceOccupationKeys.length > 0
+          ? { protectedRebindSourceOccupationKeys }
+          : {}),
+        ...(protectedRebindTargetOccupationKeys && protectedRebindTargetOccupationKeys.length > 0
+          ? { protectedRebindTargetOccupationKeys }
           : {})
       };
       local = await catalogService.reconcileLocalRoot(galleryRoot, options.onProgress, safetyOptions);
