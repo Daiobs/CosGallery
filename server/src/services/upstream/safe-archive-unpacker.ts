@@ -1265,15 +1265,51 @@ export class SafeArchiveUnpacker {
       }
 
       if (stagingTaskId !== null) {
-        const activeTask = this.db
-          .prepare("SELECT status FROM upstream_staging_tasks WHERE id = ?")
-          .get(stagingTaskId) as { status: string } | undefined;
-        if (activeTask?.status === 'unpacking') {
+        const currentTask = this.db
+          .prepare(
+            `SELECT t.status AS task_status, t.batch_id, b.status AS batch_status
+             FROM upstream_staging_tasks t
+             JOIN upstream_staging_batches b ON b.id = t.batch_id
+             WHERE t.id = ?`
+          )
+          .get(stagingTaskId) as
+          | { task_status: string; batch_id: string; batch_status: string }
+          | undefined;
+        if (!currentTask) {
+          throw new SafeArchiveUnpackError('关联的上游暂存任务不存在。', 'STAGING_TASK_NOT_FOUND', 404);
+        }
+        if (currentTask.task_status === 'unpacking') {
           throw new SafeArchiveUnpackError('该暂存任务正在解包中。', 'UNPACK_ALREADY_RUNNING', 409);
         }
-        this.db
-          .prepare("UPDATE upstream_staging_tasks SET status = 'unpacking', updated_at = ? WHERE id = ?")
+        if (currentTask.batch_status === 'cancelled' || currentTask.batch_status === 'completed') {
+          throw new SafeArchiveUnpackError(
+            `所属暂存批次 ${currentTask.batch_id} 已关闭（${currentTask.batch_status}），已拒绝本次解包。`,
+            'STAGING_BATCH_CLOSED',
+            409
+          );
+        }
+        if (currentTask.task_status !== 'staged' && currentTask.task_status !== 'downloaded') {
+          throw new SafeArchiveUnpackError(
+            `暂存任务 #${stagingTaskId} 当前状态为 ${currentTask.task_status}，仅允许对已暂存或待解包任务执行解包。`,
+            'STAGING_TASK_NOT_UNPACKABLE',
+            409
+          );
+        }
+        const updateRes = this.db
+          .prepare(
+            `UPDATE upstream_staging_tasks
+             SET status = 'unpacking', updated_at = ?
+             WHERE id = ? AND status IN ('staged', 'downloaded')`
+          )
           .run(now, stagingTaskId);
+        if (Number(updateRes.changes) !== 1) {
+          throw new SafeArchiveUnpackError(
+            `暂存任务 #${stagingTaskId} 状态已变更，已阻断本次解包。`,
+            'STAGING_TASK_NOT_UNPACKABLE',
+            409
+          );
+        }
+        stagingBatchId = currentTask.batch_id;
         if (stagingBatchId) {
           refreshUpstreamStagingBatchStatusInTx(this.db, stagingBatchId, now);
         }

@@ -165,6 +165,49 @@ export interface ReconciledUpstreamEntry {
   stagingStatus?: string | null;
   unpackJobId?: number | null;
   unpackStatus?: string | null;
+  isUpstreamPlaceholder?: boolean;
+}
+
+export interface UpstreamPendingFeedEntry {
+  entryId: number;
+  sourceOrder: number | null;
+  sourceOrderLabel: string | null;
+  cleanTitle: string;
+  mediaSummary: string | null;
+  declaredImages: number | null;
+  declaredVideos: number | null;
+  declaredBytes: number | null;
+  firstSeenAt: string;
+  isHistorical: boolean;
+  stagingStatus: string | null;
+  stagingBatchId: string | null;
+  isUpstreamPlaceholder: boolean;
+}
+
+export interface UpstreamPendingFeedCreatorGroup {
+  subscriptionId: number;
+  creatorId: number;
+  creatorName: string;
+  source: string;
+  localWorkCount: number;
+  lastModifiedGmt: string | null;
+  lastUpdateNote: string | null;
+  reliableHighWaterMark: number | null;
+  isUnbaselined: boolean;
+  totalNetMissing: number;
+  unscheduledNetMissing: number;
+  newNetMissingCount: number;
+  historicalNetMissingCount: number;
+  entries: UpstreamPendingFeedEntry[];
+}
+
+export interface UpstreamPendingFeedResult {
+  creators: UpstreamPendingFeedCreatorGroup[];
+  totalCreators: number;
+  totalEntries: number;
+  totalNewEntries: number;
+  totalPlaceholderEntries: number;
+  inFlightExcludedCount?: number;
 }
 
 export interface CreatorReconciliationCounts {
@@ -496,6 +539,23 @@ export async function fetchUpstreamOverview(source?: string): Promise<{ items: U
   return requestJson<{ items: UpstreamRadarOverviewItem[] }>(`/api/admin/upstream-radar/overview${qs}`);
 }
 
+export async function fetchUpstreamPendingFeed(options?: {
+  source?: string;
+  onlyNew?: boolean;
+  recentDays?: number;
+  excludeInFlight?: boolean;
+}): Promise<UpstreamPendingFeedResult> {
+  const params = new URLSearchParams();
+  if (options?.source) params.set('source', options.source);
+  if (options?.onlyNew !== undefined) params.set('onlyNew', String(options.onlyNew));
+  if (options?.recentDays !== undefined && options.recentDays > 0) {
+    params.set('recentDays', String(options.recentDays));
+  }
+  if (options?.excludeInFlight !== undefined) params.set('excludeInFlight', String(options.excludeInFlight));
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  return requestJson<UpstreamPendingFeedResult>(`/api/admin/upstream-radar/pending-feed${qs}`);
+}
+
 export async function fetchCreatorReconciliation(
   creatorId: number,
   source = 'ecytt'
@@ -539,6 +599,21 @@ export interface UpstreamStagingBatchCounts {
   cancelled: number;
 }
 
+export interface UpstreamStagingAttentionTask {
+  taskId: number;
+  entryId: number;
+  creatorId: number;
+  creatorName: string;
+  source: string;
+  sourceOrder: number | null;
+  expectedRemoteFilename: string;
+  title: string;
+  status: 'failed' | 'pending' | 'claimed';
+  attemptCount: number;
+  lastError: string | null;
+  updatedAt: string;
+}
+
 export interface UpstreamStagingBatchView {
   id: string;
   cloudRootPath: string;
@@ -557,6 +632,7 @@ export interface UpstreamStagingBatchView {
     failedTasks: number;
   }>;
   counts: UpstreamStagingBatchCounts;
+  attentionTasks?: UpstreamStagingAttentionTask[];
   createdAt: string;
   updatedAt: string;
 }
@@ -710,6 +786,7 @@ export async function createOrAppendUpstreamStagingBatch(payload: {
   batch: UpstreamStagingBatchView;
   createdCount: number;
   skippedActiveCount: number;
+  skippedIneligibleCount?: number;
   creatorCount: number;
 }> {
   return requestJson('/api/admin/upstream-radar/staging/batches', {
@@ -734,6 +811,16 @@ export async function retryUpstreamStagingTasks(payload: {
   taskIds?: number[];
 }): Promise<{ retriedCount: number; batchIds: string[] }> {
   return requestJson('/api/admin/upstream-radar/staging/tasks/retry', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+}
+
+export async function cancelUpstreamStagingTasks(payload: {
+  taskIds: number[];
+}): Promise<{ cancelledCount: number; batchIds: string[] }> {
+  return requestJson('/api/admin/upstream-radar/staging/tasks/cancel', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload)

@@ -11,6 +11,7 @@ const apiMocks = vi.hoisted(() => ({
   fetchUpstreamStagingBatches: vi.fn(),
   cancelUpstreamStagingBatch: vi.fn(),
   retryUpstreamStagingTasks: vi.fn(),
+  cancelUpstreamStagingTasks: vi.fn(),
   fetchUpstreamDeliveries: vi.fn(),
   invalidateUpstreamDelivery: vi.fn(),
   fetchUpstreamUnpackSettings: vi.fn(),
@@ -230,6 +231,7 @@ describe('UpstreamStagingView', () => {
     });
     apiMocks.retryUpstreamStagingTasks.mockResolvedValue({ retriedCount: 2 });
     apiMocks.cancelUpstreamStagingBatch.mockResolvedValue({ cancelledTaskCount: 3 });
+    apiMocks.cancelUpstreamStagingTasks.mockResolvedValue({ cancelledCount: 1, batchIds: ['2026-12-10-b01'] });
     apiMocks.invalidateUpstreamDelivery.mockResolvedValue({ ok: true });
     apiMocks.scanUpstreamUnpackInbox.mockResolvedValue({
       unpackInboxRoot: 'R:\\cos原始压缩包',
@@ -1180,5 +1182,355 @@ describe('UpstreamStagingView', () => {
     } finally {
       window.removeEventListener('cosgallery:admission-pipeline-updated', pipelineSpy);
     }
+  });
+
+  it('Phase 3 (b2 #1): auto-scans inbox silently on mount when active batch has staged/downloaded packages and degrades gracefully on silent scan error', async () => {
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({
+      batches: [
+        {
+          id: '2026-12-11-auto-scan',
+          cloudRootPath: '/cos待入库总汇',
+          topologyMode: 'batch_flat_source',
+          localUnpackInboxRoot: 'R:\\cos原始压缩包',
+          maxCreators: 50,
+          creatorCount: 1,
+          creators: [],
+          status: 'staged',
+          counts: { total: 2, pending: 0, claimed: 0, staged: 2, downloaded: 0, unpacking: 0, unpacked: 0, ingested: 0, failed: 0, cancelled: 0 },
+          attentionTasks: [],
+          createdAt: '2026-12-11T10:00:00.000Z',
+          updatedAt: '2026-12-11T10:00:00.000Z'
+        }
+      ]
+    });
+
+    const { wrapper } = await mountStagingView();
+    // Auto silent scan fired automatically without clicking the manual scan button
+    expect(apiMocks.scanUpstreamUnpackInbox).toHaveBeenCalledTimes(1);
+    expect(wrapper.find('[data-test="staging-drawer-error"]').exists()).toBe(false);
+    wrapper.unmount();
+
+    // Silent scan failure MUST NOT block the page or surface a blocking error alert
+    apiMocks.scanUpstreamUnpackInbox.mockRejectedValueOnce(new Error('Disk temporarily busy'));
+    const { wrapper: wrapperErr } = await mountStagingView();
+    expect(apiMocks.scanUpstreamUnpackInbox).toHaveBeenCalledTimes(2);
+    expect(wrapperErr.find('[data-test="staging-batch-row-2026-12-11-auto-scan"]').exists()).toBe(true);
+    expect(wrapperErr.find('[data-test="staging-drawer-error"]').exists()).toBe(false);
+    wrapperErr.unmount();
+  });
+
+  it('Phase 3 (b2 #3 & #4): shows per-task failure details with single-task removal and keeps next-step guidance unblocked on partial failures', async () => {
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({
+      batches: [
+        {
+          id: '2026-12-11-b2',
+          cloudRootPath: '/cos待入库总汇',
+          topologyMode: 'batch_flat_source',
+          localUnpackInboxRoot: 'R:\\cos原始压缩包',
+          maxCreators: 50,
+          creatorCount: 1,
+          creators: [],
+          status: 'staging',
+          counts: { total: 6, pending: 0, claimed: 0, staged: 5, downloaded: 0, unpacking: 0, unpacked: 0, ingested: 0, failed: 1, cancelled: 0 },
+          attentionTasks: [
+            {
+              taskId: 991,
+              entryId: 5124,
+              creatorId: 11,
+              creatorName: 'SynthAlpha',
+              source: 'ecytt',
+              sourceOrder: 124,
+              expectedRemoteFilename: '124',
+              title: '已删除后续补',
+              status: 'failed',
+              attemptCount: 2,
+              lastError: 'REMOTE_FILE_NOT_FOUND: 124',
+              updatedAt: '2026-12-11T10:15:00.000Z'
+            }
+          ],
+          createdAt: '2026-12-11T10:00:00.000Z',
+          updatedAt: '2026-12-11T10:15:00.000Z'
+        }
+      ]
+    });
+
+    apiMocks.scanUpstreamUnpackInbox.mockResolvedValue({
+      unpackInboxRoot: 'R:\\cos原始压缩包',
+      exists: true,
+      stagingItems: [
+        {
+          kind: 'staging',
+          stagingTaskId: 992,
+          batchId: '2026-12-11-b2',
+          subscriptionId: 101,
+          entryId: 5125,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          sourceOrder: 125,
+          entryTitle: 'Synth Set 125',
+          archivePath: 'R:\\cos原始压缩包\\2026-12-11-b2\\ecytt__SynthAlpha\\125',
+          relativePath: '2026-12-11-b2/ecytt__SynthAlpha/125',
+          archiveName: '125',
+          size: 2048,
+          mtimeMs: 1700000000000,
+          magicFormat: '7z',
+          creatorDirName: 'ecytt__SynthAlpha',
+          stagingStatus: 'staged',
+          alreadyProcessed: false,
+          existingJobId: null,
+          existingJobStatus: null
+        }
+      ],
+      manualItems: [],
+      ignoredItems: []
+    });
+
+    const pipelineSpy = vi.fn();
+    window.addEventListener('cosgallery:admission-pipeline-updated', pipelineSpy);
+    try {
+      const { wrapper } = await mountStagingView();
+
+      // 1. Attention task displays creator, order NO.124, and exact lastError
+      const attentionBox = wrapper.get('[data-test="batch-attention-tasks-2026-12-11-b2"]');
+      expect(attentionBox.text()).toContain('SynthAlpha');
+      expect(attentionBox.text()).toContain('NO.124');
+      expect(wrapper.get('[data-test="attention-task-error-991"]').text()).toContain('REMOTE_FILE_NOT_FOUND: 124');
+
+      // 2. Partial failure (pending=0, claimed=0, staged=5, failed=1) MUST NOT block next-step CTA or tell user to open Chrome extension!
+      const nextStepText = wrapper.get('[data-test="batch-next-step-2026-12-11-b2"]').text();
+      expect(nextStepText).not.toContain('请打开 Chrome');
+      expect(wrapper.find('[data-test="batch-card-unpack-btn-2026-12-11-b2"]').exists()).toBe(true);
+
+      // 3. Clicking '移出此项' calls cancelUpstreamStagingTasks and emits pipeline event
+      await wrapper.get('[data-test="cancel-task-991"]').trigger('click');
+      await flushPromises();
+      expect(apiMocks.cancelUpstreamStagingTasks).toHaveBeenCalledWith({ taskIds: [991] });
+      expect(pipelineSpy).toHaveBeenCalled();
+
+      wrapper.unmount();
+    } finally {
+      window.removeEventListener('cosgallery:admission-pipeline-updated', pipelineSpy);
+    }
+  });
+
+  it('Round 3 P1-1 & P3-1: disables single-task cancel on claimed rows with tooltip, shows true attention totals, and renders 50-item truncation notice', async () => {
+    const attentionTasks = [
+      {
+        taskId: 8001,
+        entryId: 1001,
+        creatorId: 11,
+        creatorName: 'SynthAlpha',
+        source: 'ecytt',
+        sourceOrder: 1,
+        expectedRemoteFilename: '001',
+        title: 'Failed Set 1',
+        status: 'failed' as const,
+        attemptCount: 2,
+        lastError: 'REMOTE_FILE_NOT_FOUND: 001',
+        updatedAt: '2026-12-12T08:00:00.000Z'
+      },
+      {
+        taskId: 8002,
+        entryId: 1002,
+        creatorId: 11,
+        creatorName: 'SynthAlpha',
+        source: 'ecytt',
+        sourceOrder: 2,
+        expectedRemoteFilename: '002',
+        title: 'Claimed Set 2',
+        status: 'claimed' as const,
+        attemptCount: 1,
+        lastError: null,
+        updatedAt: '2026-12-12T08:00:00.000Z'
+      },
+      ...Array.from({ length: 48 }, (_, idx) => ({
+        taskId: 8003 + idx,
+        entryId: 1003 + idx,
+        creatorId: 11,
+        creatorName: 'SynthAlpha',
+        source: 'ecytt',
+        sourceOrder: 3 + idx,
+        expectedRemoteFilename: String(3 + idx).padStart(3, '0'),
+        title: `Pending Set ${3 + idx}`,
+        status: 'pending' as const,
+        attemptCount: 0,
+        lastError: null,
+        updatedAt: '2026-12-12T08:00:00.000Z'
+      }))
+    ];
+
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({
+      batches: [
+        {
+          id: '2026-12-12-trunc',
+          cloudRootPath: '/cos待入库总汇',
+          topologyMode: 'batch_flat_source',
+          localUnpackInboxRoot: 'R:\\cos原始压缩包',
+          maxCreators: 50,
+          creatorCount: 1,
+          creators: [],
+          status: 'staging',
+          counts: {
+            total: 65,
+            pending: 52,
+            claimed: 5,
+            staged: 5,
+            downloaded: 0,
+            unpacking: 0,
+            unpacked: 0,
+            ingested: 0,
+            failed: 3,
+            cancelled: 0
+          },
+          attentionTasks,
+          createdAt: '2026-12-12T08:00:00.000Z',
+          updatedAt: '2026-12-12T08:00:00.000Z'
+        }
+      ]
+    });
+
+    const { wrapper } = await mountStagingView();
+
+    // P3-1: Header displays TRUE totals from batch.counts (3 failed + 57 pending/claimed = 60), NOT 50
+    expect(wrapper.get('[data-test="batch-attention-summary-2026-12-12-trunc"]').text()).toContain(
+      '失败 3 · 待转存/领取中 57'
+    );
+    expect(wrapper.get('[data-test="batch-attention-truncated-2026-12-12-trunc"]').text()).toContain(
+      '已展示前 50 / 共 60 条（优先展示失败项）'
+    );
+
+    // P1-1: claimed row button MUST be disabled with hover explanation and must NOT emit cancelUpstreamStagingTasks
+    const claimedCancelBtn = wrapper.get('[data-test="cancel-task-8002"]');
+    expect((claimedCancelBtn.element as HTMLButtonElement).disabled).toBe(true);
+    expect(claimedCancelBtn.attributes('title')).toContain('插件正在转存');
+    await claimedCancelBtn.trigger('click');
+    await flushPromises();
+    expect(apiMocks.cancelUpstreamStagingTasks).not.toHaveBeenCalled();
+
+    // failed & pending rows remain cancellable
+    const failedCancelBtn = wrapper.get('[data-test="cancel-task-8001"]');
+    expect((failedCancelBtn.element as HTMLButtonElement).disabled).toBe(false);
+    await failedCancelBtn.trigger('click');
+    await flushPromises();
+    expect(apiMocks.cancelUpstreamStagingTasks).toHaveBeenCalledWith({ taskIds: [8001] });
+
+    const pendingCancelBtn = wrapper.get('[data-test="cancel-task-8003"]');
+    expect((pendingCancelBtn.element as HTMLButtonElement).disabled).toBe(false);
+    await pendingCancelBtn.trigger('click');
+    await flushPromises();
+    expect(apiMocks.cancelUpstreamStagingTasks).toHaveBeenLastCalledWith({ taskIds: [8003] });
+
+    wrapper.unmount();
+  });
+
+  it('Round 3 P2-6: shares monotonic scanRequestSeq between quiet auto-scan and manual scan so stale quiet response never rolls back newer manual scan', async () => {
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({
+      batches: [
+        {
+          id: '2026-12-12-scan-race',
+          cloudRootPath: '/cos待入库总汇',
+          topologyMode: 'batch_flat_source',
+          localUnpackInboxRoot: 'R:\\cos原始压缩包',
+          maxCreators: 50,
+          creatorCount: 1,
+          creators: [],
+          status: 'staged',
+          counts: { total: 1, pending: 0, claimed: 0, staged: 1, downloaded: 0, unpacking: 0, unpacked: 0, ingested: 0, failed: 0, cancelled: 0 },
+          attentionTasks: [],
+          createdAt: '2026-12-12T08:00:00.000Z',
+          updatedAt: '2026-12-12T08:00:00.000Z'
+        }
+      ]
+    });
+
+    let resolveSlowQuietScan!: (val: unknown) => void;
+    apiMocks.scanUpstreamUnpackInbox
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSlowQuietScan = resolve;
+          })
+      )
+      .mockResolvedValueOnce({
+        unpackInboxRoot: 'R:\\cos原始压缩包',
+        exists: true,
+        stagingItems: [
+          {
+            kind: 'staging',
+            stagingTaskId: 999,
+            batchId: '2026-12-12-scan-race',
+            subscriptionId: 101,
+            entryId: 5999,
+            creatorId: 11,
+            creatorName: 'SynthAlpha',
+            source: 'ecytt',
+            sourceOrder: 999,
+            entryTitle: 'Fresh Manual Result 999',
+            archivePath: 'R:\\cos原始压缩包\\2026-12-12-scan-race\\ecytt__SynthAlpha\\999',
+            relativePath: '2026-12-12-scan-race/ecytt__SynthAlpha/999',
+            archiveName: '999',
+            size: 4096,
+            mtimeMs: 1700000000000,
+            magicFormat: '7z',
+            creatorDirName: 'ecytt__SynthAlpha',
+            stagingStatus: 'staged',
+            alreadyProcessed: false,
+            existingJobId: null,
+            existingJobStatus: null
+          }
+        ],
+        manualItems: [],
+        ignoredItems: []
+      });
+
+    // Mount starts refreshAll() -> fires slow quiet auto-scan (seq=1)
+    const { wrapper } = await mountStagingView();
+    expect(apiMocks.scanUpstreamUnpackInbox).toHaveBeenCalledTimes(1);
+
+    // User triggers manual scan (seq=2), which returns FIRST with fresh task 999!
+    await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.scanUpstreamUnpackInbox).toHaveBeenCalledTimes(2);
+    expect(wrapper.find('[data-test="scan-staging-row-999"]').exists()).toBe(true);
+
+    // Now resolve the slower quiet scan (seq=1) with stale task 901 -> MUST be ignored (no rollback)!
+    resolveSlowQuietScan({
+      unpackInboxRoot: 'R:\\cos原始压缩包',
+      exists: true,
+      stagingItems: [
+        {
+          kind: 'staging',
+          stagingTaskId: 901,
+          batchId: '2026-12-12-scan-race',
+          subscriptionId: 101,
+          entryId: 5901,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          sourceOrder: 901,
+          entryTitle: 'Stale Quiet Result 901',
+          archivePath: 'R:\\cos原始压缩包\\2026-12-12-scan-race\\ecytt__SynthAlpha\\901',
+          relativePath: '2026-12-12-scan-race/ecytt__SynthAlpha/901',
+          archiveName: '901',
+          size: 1024,
+          mtimeMs: 1700000000000,
+          magicFormat: '7z',
+          creatorDirName: 'ecytt__SynthAlpha',
+          stagingStatus: 'staged',
+          alreadyProcessed: false,
+          existingJobId: null,
+          existingJobStatus: null
+        }
+      ],
+      manualItems: [],
+      ignoredItems: []
+    });
+    await flushPromises();
+
+    expect(wrapper.find('[data-test="scan-staging-row-999"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="scan-staging-row-901"]').exists()).toBe(false);
+
+    wrapper.unmount();
   });
 });

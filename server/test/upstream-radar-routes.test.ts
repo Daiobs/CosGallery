@@ -104,6 +104,36 @@ describe('upstream-radar HTTP routes: validation, error mapping & summary/config
           body: JSON.stringify({ extraField: true })
         });
         expect(badRestoreBacklog.status).toBe(400);
+
+        // Phase 3: GET /pending-feed read & query param validation + POST /staging/tasks/cancel validation
+        const feedRes = await fetch(
+          `${baseUrl}/api/admin/upstream-radar/pending-feed?source=ecytt&onlyNew=true&recentDays=7&excludeInFlight=true`
+        );
+        expect(feedRes.status).toBe(200);
+        const feedJson = (await feedRes.json()) as {
+          creators: unknown[];
+          totalCreators: number;
+          totalEntries: number;
+          totalNewEntries: number;
+          totalPlaceholderEntries: number;
+        };
+        expect(feedJson).toMatchObject({
+          creators: [],
+          totalCreators: 0,
+          totalEntries: 0,
+          totalNewEntries: 0,
+          totalPlaceholderEntries: 0
+        });
+
+        const badFeedRes = await fetch(`${baseUrl}/api/admin/upstream-radar/pending-feed?recentDays=0`);
+        expect(badFeedRes.status).toBe(400);
+
+        const badCancelRes = await fetch(`${baseUrl}/api/admin/upstream-radar/staging/tasks/cancel`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ taskIds: [] })
+        });
+        expect(badCancelRes.status).toBe(400);
       }
     } finally {
       db.close();
@@ -170,6 +200,11 @@ describe('upstream-radar HTTP routes: validation, error mapping & summary/config
       },
       {
         method: 'POST',
+        path: '/api/admin/upstream-radar/staging/tasks/cancel',
+        body: { taskIds: [1] }
+      },
+      {
+        method: 'POST',
         path: '/api/admin/upstream-radar/staging/deliveries/1/invalidate',
         body: {}
       },
@@ -224,6 +259,7 @@ describe('upstream-radar HTTP routes: validation, error mapping & summary/config
 
       expect((await fetch(`${drainSrv.baseUrl}/api/admin/upstream-radar/summary`)).status).toBe(200);
       expect((await fetch(`${drainSrv.baseUrl}/api/admin/upstream-radar/overview`)).status).toBe(200);
+      expect((await fetch(`${drainSrv.baseUrl}/api/admin/upstream-radar/pending-feed`)).status).toBe(200);
       expect((await fetch(`${drainSrv.baseUrl}/api/admin/upstream-radar/sources/ecytt/backlog-preview`)).status).toBe(200);
       for (const ep of writeEndpoints) {
         const res = await fetch(`${drainSrv.baseUrl}${ep.path}`, {
@@ -250,6 +286,7 @@ describe('upstream-radar HTTP routes: validation, error mapping & summary/config
       servers.push(roSrv.server);
 
       expect((await fetch(`${roSrv.baseUrl}/api/admin/upstream-radar/summary`)).status).toBe(200);
+      expect((await fetch(`${roSrv.baseUrl}/api/admin/upstream-radar/pending-feed`)).status).toBe(200);
       expect((await fetch(`${roSrv.baseUrl}/api/admin/upstream-radar/sources`)).status).toBe(200);
       expect((await fetch(`${roSrv.baseUrl}/api/admin/upstream-radar/sources/ecytt/backlog-preview`)).status).toBe(200);
       for (const ep of writeEndpoints) {

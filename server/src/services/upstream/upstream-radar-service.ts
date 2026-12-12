@@ -222,6 +222,87 @@ export interface ReconciledUpstreamEntry {
   stagingStatus?: string | null;
   unpackJobId?: number | null;
   unpackStatus?: string | null;
+  isUpstreamPlaceholder?: boolean;
+}
+
+const UPSTREAM_MISSING_PLACEHOLDER_TITLE_RE =
+  /(?:已删除|后续补|待补档|补档中|暂缺|待补充|资源失效|链接失效|已失效)/u;
+
+/**
+ * Dynamically detects upstream missing/removed placeholder entries (zero false positives):
+ * requires BOTH completely empty media metadata AND an explicit placeholder keyword in title.
+ * Never persists as ignored so future upstream re-uploads automatically restore visibility.
+ */
+export function isUpstreamMissingPlaceholder(entry: {
+  cleanTitle?: string | null;
+  rawTitle?: string | null;
+  mediaSummary?: string | null;
+  declaredImages?: number | null;
+  declaredVideos?: number | null;
+  declaredBytes?: number | null;
+}): boolean {
+  const hasMediaSummary = typeof entry.mediaSummary === 'string' && entry.mediaSummary.trim().length > 0;
+  const hasImages =
+    typeof entry.declaredImages === 'number' && Number.isFinite(entry.declaredImages) && entry.declaredImages > 0;
+  const hasVideos =
+    typeof entry.declaredVideos === 'number' && Number.isFinite(entry.declaredVideos) && entry.declaredVideos > 0;
+  const hasBytes =
+    typeof entry.declaredBytes === 'number' && Number.isFinite(entry.declaredBytes) && entry.declaredBytes > 0;
+  if (hasMediaSummary || hasImages || hasVideos || hasBytes) {
+    return false;
+  }
+  const title = `${entry.cleanTitle ?? ''} ${entry.rawTitle ?? ''}`.trim();
+  if (!title) return false;
+  return UPSTREAM_MISSING_PLACEHOLDER_TITLE_RE.test(title);
+}
+
+export interface UpstreamPendingFeedEntry {
+  entryId: number;
+  sourceOrder: number | null;
+  sourceOrderLabel: string | null;
+  cleanTitle: string;
+  mediaSummary: string | null;
+  declaredImages: number | null;
+  declaredVideos: number | null;
+  declaredBytes: number | null;
+  firstSeenAt: string;
+  isHistorical: boolean;
+  stagingStatus: string | null;
+  stagingBatchId: string | null;
+  isUpstreamPlaceholder: boolean;
+}
+
+export interface UpstreamPendingFeedCreatorGroup {
+  subscriptionId: number;
+  creatorId: number;
+  creatorName: string;
+  source: string;
+  localWorkCount: number;
+  lastModifiedGmt: string | null;
+  lastUpdateNote: string | null;
+  reliableHighWaterMark: number | null;
+  isUnbaselined: boolean;
+  totalNetMissing: number;
+  unscheduledNetMissing: number;
+  newNetMissingCount: number;
+  historicalNetMissingCount: number;
+  entries: UpstreamPendingFeedEntry[];
+}
+
+export interface UpstreamPendingFeedResult {
+  creators: UpstreamPendingFeedCreatorGroup[];
+  totalCreators: number;
+  totalEntries: number;
+  totalNewEntries: number;
+  totalPlaceholderEntries: number;
+  inFlightExcludedCount: number;
+}
+
+export interface UpstreamPendingFeedOptions {
+  source?: string;
+  onlyNew?: boolean;
+  recentDays?: number;
+  excludeInFlight?: boolean;
 }
 
 export const HWM_BACKLOG_REASON_PREFIX = 'HWM_BACKLOG:';
@@ -701,9 +782,14 @@ interface CachedOverviewPayload {
   ownedNetMissingEntryIds: number[];
 }
 
+interface CachedPendingFeedPayload {
+  creators: UpstreamPendingFeedCreatorGroup[];
+}
+
 interface UpstreamDbReadCache {
   summary?: CachedUpstreamEntry<UpstreamRadarSummary>;
   overviewBySource: Map<string, CachedUpstreamEntry<CachedOverviewPayload>>;
+  pendingFeedBySource: Map<string, CachedUpstreamEntry<CachedPendingFeedPayload>>;
 }
 
 let upstreamRadarWriteVersion = 0;
@@ -716,7 +802,7 @@ export function invalidateUpstreamRadarCache(): void {
 function getOrCreateDbReadCache(db: DatabaseSync): UpstreamDbReadCache {
   let entry = readCacheByDb.get(db);
   if (!entry) {
-    entry = { overviewBySource: new Map() };
+    entry = { overviewBySource: new Map(), pendingFeedBySource: new Map() };
     readCacheByDb.set(db, entry);
   }
   return entry;
@@ -2487,19 +2573,24 @@ export class UpstreamRadarService {
     const activeStagingByEntryId = new Map<number, { id: number; batchId: string; status: string }>();
     const activeUnpackByEntryId = new Map<number, { id: number; status: string }>();
     if (options.includeBuckets && subscriptionIds.length > 0) {
-      if (tableExists(this.db, 'upstream_staging_tasks')) {
+      if (tableExists(this.db, 'upstream_staging_tasks') && tableExists(this.db, 'upstream_staging_batches')) {
         for (const chunk of chunkArray(subscriptionIds, SQLITE_IN_CHUNK_SIZE)) {
           const ph = chunk.map(() => '?').join(',');
           const rows = this.db
             .prepare(
-              `SELECT id, entry_id, batch_id, status
-               FROM upstream_staging_tasks
-               WHERE subscription_id IN (${ph})
-                 AND status IN ('pending','claimed','staged','downloaded','unpacking','unpacked')`
+              `SELECT t.id, t.entry_id, t.batch_id, t.status
+               FROM upstream_staging_tasks t
+               JOIN upstream_staging_batches b ON b.id = t.batch_id
+               WHERE t.subscription_id IN (${ph})
+                 AND b.status != 'cancelled'
+                 AND t.status IN ('pending','claimed','staged','downloaded','unpacking','unpacked','failed')
+               ORDER BY CASE WHEN t.status = 'failed' THEN 1 ELSE 0 END ASC, t.id DESC`
             )
             .all(...chunk) as Array<{ id: number; entry_id: number; batch_id: string; status: string }>;
           for (const row of rows) {
-            activeStagingByEntryId.set(row.entry_id, { id: row.id, batchId: row.batch_id, status: row.status });
+            if (!activeStagingByEntryId.has(row.entry_id)) {
+              activeStagingByEntryId.set(row.entry_id, { id: row.id, batchId: row.batch_id, status: row.status });
+            }
           }
         }
       }
@@ -3497,6 +3588,10 @@ export class UpstreamRadarService {
       const ignoredMeta = parseIgnoredEntryMetadata(entry.metadata_json);
       const staging = activeStagingByEntryId.get(entry.id);
       const unpack = activeUnpackByEntryId.get(entry.id);
+      const mediaSummary = entry.media_summary ?? fallbackMedia?.mediaSummary ?? null;
+      const declaredImages = entry.declared_images ?? fallbackMedia?.declaredImages ?? null;
+      const declaredVideos = entry.declared_videos ?? fallbackMedia?.declaredVideos ?? null;
+      const declaredBytes = entry.declared_bytes ?? fallbackMedia?.declaredBytes ?? null;
       return {
         entryId: entry.id,
         entryKey: entry.entry_key,
@@ -3504,16 +3599,24 @@ export class UpstreamRadarService {
         sourceOrderLabel: entry.source_order_label,
         rawTitle: entry.raw_title,
         cleanTitle: entry.clean_title,
-        mediaSummary: entry.media_summary ?? fallbackMedia?.mediaSummary ?? null,
-        declaredImages: entry.declared_images ?? fallbackMedia?.declaredImages ?? null,
-        declaredVideos: entry.declared_videos ?? fallbackMedia?.declaredVideos ?? null,
-        declaredBytes: entry.declared_bytes ?? fallbackMedia?.declaredBytes ?? null,
+        mediaSummary,
+        declaredImages,
+        declaredVideos,
+        declaredBytes,
         orderCollision: entry.order_collision === 1,
         firstSeenAt: entry.first_seen_at,
         lastSeenAt: entry.last_seen_at,
         ignoredAt: ignoredMeta.ignoredAt,
         ignoredReason: ignoredMeta.ignoredReason,
         collectionUrl,
+        isUpstreamPlaceholder: isUpstreamMissingPlaceholder({
+          cleanTitle: entry.clean_title,
+          rawTitle: entry.raw_title,
+          mediaSummary,
+          declaredImages,
+          declaredVideos,
+          declaredBytes
+        }),
         ...(staging
           ? {
               stagingTaskId: staging.id,
@@ -3808,7 +3911,64 @@ export class UpstreamRadarService {
 
     const activeSubs = rows.filter((sub) => Boolean(getUpstreamAdapter(sub.source)));
     const batchResults = this.reconcileSubscriptionsBatch(activeSubs, configBySource, { includeBuckets: false });
+    const payload = this.buildOverviewPayload(activeSubs, batchResults);
 
+    if (!inTransaction && ttlMs > 0) {
+      const markers = readSqliteChangeMarkers(this.db);
+      const dbCache = getOrCreateDbReadCache(this.db);
+      const cloneOverviewValue = () => ({
+        items: payload.items.map((item) => ({ ...item, counts: { ...item.counts } })),
+        ownedNetMissingEntryIds: [...payload.ownedNetMissingEntryIds]
+      });
+      dbCache.overviewBySource.set(cacheKey, {
+        radarWriteVersion: upstreamRadarWriteVersion,
+        galleryStatsVersion,
+        dataVersion: markers.dataVersion,
+        totalChanges: markers.totalChanges,
+        expiresAt: now + ttlMs,
+        value: cloneOverviewValue()
+      });
+      if (filterSource && !this.hasOtherSourceActiveSubscriptions(filterSource)) {
+        dbCache.overviewBySource.set('*', {
+          radarWriteVersion: upstreamRadarWriteVersion,
+          galleryStatsVersion,
+          dataVersion: markers.dataVersion,
+          totalChanges: markers.totalChanges,
+          expiresAt: now + ttlMs,
+          value: cloneOverviewValue()
+        });
+      }
+    }
+
+    return payload;
+  }
+
+  private hasOtherSourceActiveSubscriptions(excludeSource: string): boolean {
+    if (!tableExists(this.db, 'upstream_subscriptions')) return false;
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM upstream_subscriptions s
+         JOIN archive_catalog_creators c ON c.id = s.creator_id
+         WHERE s.source <> ? AND s.is_active = 1 AND c.is_active = 1`
+      )
+      .get(excludeSource) as { cnt: number } | undefined;
+    return Number(row?.cnt ?? 0) > 0;
+  }
+
+  private buildOverviewPayload(
+    activeSubs: readonly SubscriptionRow[],
+    batchResults: Map<
+      number,
+      {
+        collectionUrl: string | null;
+        localWorkCount: number;
+        counts: CreatorReconciliationResult['counts'];
+        netMissingEntryIds: number[];
+        buckets?: CreatorReconciliationResult['buckets'];
+      }
+    >
+  ): CachedOverviewPayload {
     const ownedNetMissingEntryIds: number[] = [];
     const items: UpstreamRadarOverviewItem[] = activeSubs.map((sub) => {
       const reconciled = batchResults.get(sub.id)!;
@@ -3859,23 +4019,452 @@ export class UpstreamRadarService {
       return a.creatorName.localeCompare(b.creatorName, 'zh-Hans-CN');
     });
 
+    return { items, ownedNetMissingEntryIds };
+  }
+
+  private loadScheduledStagingTaskMap(): Map<number, { batchId: string; status: string }> {
+    const map = new Map<number, { batchId: string; status: string }>();
+    if (!tableExists(this.db, 'upstream_staging_tasks') || !tableExists(this.db, 'upstream_staging_batches')) {
+      return map;
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT t.entry_id, t.batch_id, t.status
+         FROM upstream_staging_tasks t
+         JOIN upstream_staging_batches b ON b.id = t.batch_id
+         WHERE b.status != 'cancelled'
+           AND t.status IN ('pending', 'claimed', 'staged', 'downloaded', 'unpacking', 'unpacked', 'failed')
+         ORDER BY CASE WHEN t.status = 'failed' THEN 1 ELSE 0 END ASC, t.id DESC`
+      )
+      .all() as Array<{ entry_id: number; batch_id: string; status: string }>;
+    for (const row of rows) {
+      const entryId = Number(row.entry_id);
+      if (!map.has(entryId)) {
+        map.set(entryId, { batchId: row.batch_id, status: row.status });
+      }
+    }
+    return map;
+  }
+
+  private buildBasePendingFeedCreators(
+    subs: readonly SubscriptionRow[],
+    batchResults: Map<
+      number,
+      {
+        collectionUrl: string | null;
+        localWorkCount: number;
+        counts: CreatorReconciliationResult['counts'];
+        netMissingEntryIds: number[];
+        buckets?: CreatorReconciliationResult['buckets'];
+      }
+    >,
+    scheduledTaskByEntryId: ReadonlyMap<number, { batchId: string; status: string }>
+  ): UpstreamPendingFeedCreatorGroup[] {
+    const creators: UpstreamPendingFeedCreatorGroup[] = [];
+    for (const sub of subs) {
+      const reconciled = batchResults.get(sub.id);
+      if (!reconciled || reconciled.localWorkCount <= 0 || reconciled.counts.netMissing === 0) continue;
+      const netMissing = reconciled.buckets?.netMissing ?? [];
+      if (netMissing.length === 0) continue;
+
+      const hwm = reconciled.counts.reliableHighWaterMark;
+      let unscheduledNetMissing = 0;
+      let newNetMissingCount = 0;
+      let historicalNetMissingCount = 0;
+
+      const entries: UpstreamPendingFeedEntry[] = netMissing.map((entry) => {
+        const scheduled = scheduledTaskByEntryId.get(entry.entryId);
+        const stagingStatus = scheduled?.status ?? null;
+        const stagingBatchId = scheduled?.batchId ?? null;
+        if (!scheduled) {
+          unscheduledNetMissing += 1;
+        }
+        const isHistorical = hwm !== null && entry.sourceOrder !== null && entry.sourceOrder <= hwm;
+        if (isHistorical) {
+          historicalNetMissingCount += 1;
+        } else {
+          newNetMissingCount += 1;
+        }
+        return {
+          entryId: entry.entryId,
+          sourceOrder: entry.sourceOrder,
+          sourceOrderLabel: entry.sourceOrderLabel,
+          cleanTitle: entry.cleanTitle,
+          mediaSummary: entry.mediaSummary,
+          declaredImages: entry.declaredImages,
+          declaredVideos: entry.declaredVideos,
+          declaredBytes: entry.declaredBytes,
+          firstSeenAt: entry.firstSeenAt,
+          isHistorical,
+          stagingStatus,
+          stagingBatchId,
+          isUpstreamPlaceholder:
+            entry.isUpstreamPlaceholder ??
+            isUpstreamMissingPlaceholder({
+              cleanTitle: entry.cleanTitle,
+              rawTitle: entry.rawTitle,
+              mediaSummary: entry.mediaSummary,
+              declaredImages: entry.declaredImages,
+              declaredVideos: entry.declaredVideos,
+              declaredBytes: entry.declaredBytes
+            })
+        };
+      });
+
+      entries.sort((a, b) => {
+        if (Number(a.isHistorical) !== Number(b.isHistorical)) {
+          return Number(a.isHistorical) - Number(b.isHistorical);
+        }
+        const oa = a.sourceOrder ?? -1;
+        const ob = b.sourceOrder ?? -1;
+        if (oa !== ob) return ob - oa;
+        const tDiff = compareGmtTimestamps(b.firstSeenAt, a.firstSeenAt);
+        if (tDiff !== 0) return tDiff;
+        return b.entryId - a.entryId;
+      });
+
+      creators.push({
+        subscriptionId: sub.id,
+        creatorId: sub.creator_id,
+        creatorName: sub.creator_name,
+        source: sub.source,
+        localWorkCount: reconciled.localWorkCount,
+        lastModifiedGmt: sub.last_modified_gmt,
+        lastUpdateNote: sub.last_update_note,
+        reliableHighWaterMark: hwm,
+        isUnbaselined: hwm === null,
+        totalNetMissing: reconciled.counts.netMissing,
+        unscheduledNetMissing,
+        newNetMissingCount,
+        historicalNetMissingCount,
+        entries
+      });
+    }
+
+    creators.sort((a, b) => {
+      if (a.lastModifiedGmt && b.lastModifiedGmt && a.lastModifiedGmt !== b.lastModifiedGmt) {
+        return compareGmtTimestamps(b.lastModifiedGmt, a.lastModifiedGmt);
+      }
+      if (a.lastModifiedGmt && !b.lastModifiedGmt) return -1;
+      if (!a.lastModifiedGmt && b.lastModifiedGmt) return 1;
+      if (b.newNetMissingCount !== a.newNetMissingCount) return b.newNetMissingCount - a.newNetMissingCount;
+      if (b.unscheduledNetMissing !== a.unscheduledNetMissing) return b.unscheduledNetMissing - a.unscheduledNetMissing;
+      return a.creatorName.localeCompare(b.creatorName, 'zh-Hans-CN');
+    });
+
+    return creators;
+  }
+
+  private filterPendingFeedCreators(
+    baseCreators: readonly UpstreamPendingFeedCreatorGroup[],
+    options: {
+      filterSource?: string;
+      onlyNew: boolean;
+      recentDays?: number;
+      excludeInFlight: boolean;
+      nowMs: number;
+    }
+  ): UpstreamPendingFeedResult {
+    const cutoffMs = options.recentDays ? options.nowMs - options.recentDays * 24 * 60 * 60 * 1000 : null;
+    const creators: UpstreamPendingFeedCreatorGroup[] = [];
+    let totalEntries = 0;
+    let totalNewEntries = 0;
+    let totalPlaceholderEntries = 0;
+    let inFlightExcludedCount = 0;
+
+    for (const group of baseCreators) {
+      if (options.filterSource && group.source !== options.filterSource) continue;
+
+      if (cutoffMs !== null) {
+        let withinWindow = false;
+        if (group.lastModifiedGmt) {
+          const ts = Date.parse(
+            group.lastModifiedGmt.endsWith('Z') || group.lastModifiedGmt.includes('+')
+              ? group.lastModifiedGmt
+              : `${group.lastModifiedGmt}Z`
+          );
+          withinWindow = Number.isFinite(ts) && ts >= cutoffMs;
+        } else {
+          withinWindow = group.entries.some((entry) => {
+            const ts = Date.parse(
+              entry.firstSeenAt.endsWith('Z') || entry.firstSeenAt.includes('+')
+                ? entry.firstSeenAt
+                : `${entry.firstSeenAt}Z`
+            );
+            return Number.isFinite(ts) && ts >= cutoffMs;
+          });
+        }
+        if (!withinWindow) continue;
+      }
+
+      const filteredEntries: UpstreamPendingFeedEntry[] = [];
+      let newNetMissingCount = 0;
+      let historicalNetMissingCount = 0;
+
+      for (const entry of group.entries) {
+        if (options.excludeInFlight && entry.stagingStatus !== null) {
+          inFlightExcludedCount += 1;
+          continue;
+        }
+        if (options.onlyNew && entry.isHistorical) {
+          continue;
+        }
+        filteredEntries.push({ ...entry });
+        if (entry.isHistorical) {
+          historicalNetMissingCount += 1;
+        } else {
+          newNetMissingCount += 1;
+          totalNewEntries += 1;
+        }
+        if (entry.isUpstreamPlaceholder) {
+          totalPlaceholderEntries += 1;
+        }
+      }
+
+      if (filteredEntries.length === 0) continue;
+
+      totalEntries += filteredEntries.length;
+      creators.push({
+        subscriptionId: group.subscriptionId,
+        creatorId: group.creatorId,
+        creatorName: group.creatorName,
+        source: group.source,
+        localWorkCount: group.localWorkCount,
+        lastModifiedGmt: group.lastModifiedGmt,
+        lastUpdateNote: group.lastUpdateNote,
+        reliableHighWaterMark: group.reliableHighWaterMark,
+        isUnbaselined: group.isUnbaselined,
+        totalNetMissing: group.totalNetMissing,
+        unscheduledNetMissing: group.unscheduledNetMissing,
+        newNetMissingCount,
+        historicalNetMissingCount,
+        entries: filteredEntries
+      });
+    }
+
+    return {
+      creators,
+      totalCreators: creators.length,
+      totalEntries,
+      totalNewEntries,
+      totalPlaceholderEntries,
+      inFlightExcludedCount
+    };
+  }
+
+  /**
+   * Read-only cross-creator pending feed for owned tracked creators.
+   * Cold-cache 1x reconciliation guardrail: runs reconcileSubscriptionsBatch(..., { includeBuckets: true })
+   * at most once and backfills overviewBySource cache so getOverview()/getSummary() never reconcile twice.
+   */
+  getPendingFeed(
+    options: UpstreamPendingFeedOptions = {},
+    ttlMs = DEFAULT_UPSTREAM_SUMMARY_CACHE_TTL_MS
+  ): UpstreamPendingFeedResult {
+    if (!tableExists(this.db, 'upstream_subscriptions')) {
+      return {
+        creators: [],
+        totalCreators: 0,
+        totalEntries: 0,
+        totalNewEntries: 0,
+        totalPlaceholderEntries: 0,
+        inFlightExcludedCount: 0
+      };
+    }
+
+    const filterSource = options.source ? this.requireAdapter(options.source).source : undefined;
+    const onlyNew = Boolean(options.onlyNew);
+    const excludeInFlight = options.excludeInFlight !== false;
+    const recentDays =
+      typeof options.recentDays === 'number' && Number.isInteger(options.recentDays) && options.recentDays > 0
+        ? options.recentDays
+        : undefined;
+    const cacheKey = filterSource ?? '*';
+    const inTransaction = (this.db as DatabaseSync & { isTransaction?: boolean }).isTransaction !== false;
+    const galleryStatsVersion = getGalleryStatisticsInvalidationVersion();
+    const now = Date.now();
+
+    let warmOverviewItems: UpstreamRadarOverviewItem[] | null = null;
+
+    if (inTransaction) {
+      readCacheByDb.delete(this.db);
+    } else if (ttlMs > 0) {
+      const dbCache = readCacheByDb.get(this.db);
+      const markers = dbCache ? readSqliteChangeMarkers(this.db) : null;
+      const isFresh = <T,>(entry: CachedUpstreamEntry<T> | undefined): entry is CachedUpstreamEntry<T> =>
+        Boolean(
+          entry &&
+            markers &&
+            entry.radarWriteVersion === upstreamRadarWriteVersion &&
+            entry.galleryStatsVersion === galleryStatsVersion &&
+            now < entry.expiresAt &&
+            markers.dataVersion === entry.dataVersion &&
+            markers.totalChanges === entry.totalChanges
+        );
+
+      const directFeedCache = dbCache?.pendingFeedBySource.get(cacheKey);
+      if (isFresh(directFeedCache)) {
+        return this.filterPendingFeedCreators(directFeedCache.value.creators, {
+          filterSource,
+          onlyNew,
+          recentDays,
+          excludeInFlight,
+          nowMs: now
+        });
+      }
+      if (filterSource) {
+        const allFeedCache = dbCache?.pendingFeedBySource.get('*');
+        if (isFresh(allFeedCache)) {
+          return this.filterPendingFeedCreators(allFeedCache.value.creators, {
+            filterSource,
+            onlyNew,
+            recentDays,
+            excludeInFlight,
+            nowMs: now
+          });
+        }
+      }
+
+      const directOv = dbCache?.overviewBySource.get(cacheKey);
+      if (isFresh(directOv)) {
+        warmOverviewItems = directOv.value.items;
+      } else if (filterSource) {
+        const allOv = dbCache?.overviewBySource.get('*');
+        if (isFresh(allOv)) {
+          warmOverviewItems = allOv.value.items.filter((item) => item.source === filterSource);
+        }
+      }
+    }
+
+    const sources = this.listSources();
+    const configBySource = new Map(sources.map((s) => [s.source, s]));
+    const scheduledTaskByEntryId = this.loadScheduledStagingTaskMap();
+    let baseCreators: UpstreamPendingFeedCreatorGroup[];
+
+    const canBackfillWildcard = Boolean(filterSource) && !this.hasOtherSourceActiveSubscriptions(filterSource!);
+    if (warmOverviewItems !== null) {
+      // Overview cache is already warm: only reconcile owned subscriptions with netMissing > 0!
+      const targetSubIds = warmOverviewItems
+        .filter((item) => item.trackingGroup === 'owned' && item.counts.netMissing > 0)
+        .map((item) => item.subscriptionId);
+
+      if (targetSubIds.length === 0) {
+        baseCreators = [];
+      } else {
+        const targetSubs: SubscriptionRow[] = [];
+        for (const chunk of chunkArray(targetSubIds, SQLITE_IN_CHUNK_SIZE)) {
+          const ph = chunk.map(() => '?').join(',');
+          const rows = this.db
+            .prepare(
+              `SELECT s.*, c.canonical_name AS creator_name, c.preference
+               FROM upstream_subscriptions s
+               JOIN archive_catalog_creators c ON c.id = s.creator_id
+               WHERE s.id IN (${ph}) AND s.is_active=1 AND c.is_active=1
+               ORDER BY s.id`
+            )
+            .all(...chunk) as unknown as SubscriptionRow[];
+          targetSubs.push(...rows);
+        }
+        const activeTargetSubs = targetSubs.filter((sub) => Boolean(getUpstreamAdapter(sub.source)));
+        const batchResults = this.reconcileSubscriptionsBatch(activeTargetSubs, configBySource, {
+          includeBuckets: true
+        });
+        baseCreators = this.buildBasePendingFeedCreators(activeTargetSubs, batchResults, scheduledTaskByEntryId);
+      }
+    } else {
+      // Cold cache: single 1x reconciliation across active subscriptions, backfilling overviewBySource too!
+      const rows = (
+        filterSource
+          ? this.db
+              .prepare(
+                `SELECT s.*, c.canonical_name AS creator_name, c.preference
+                 FROM upstream_subscriptions s
+                 JOIN archive_catalog_creators c ON c.id = s.creator_id
+                 WHERE s.source=? AND s.is_active=1 AND c.is_active=1
+                 ORDER BY s.id`
+              )
+              .all(filterSource)
+          : this.db
+              .prepare(
+                `SELECT s.*, c.canonical_name AS creator_name, c.preference
+                 FROM upstream_subscriptions s
+                 JOIN archive_catalog_creators c ON c.id = s.creator_id
+                 WHERE s.is_active=1 AND c.is_active=1
+                 ORDER BY s.id`
+              )
+              .all()
+      ) as unknown as SubscriptionRow[];
+
+      const activeSubs = rows.filter((sub) => Boolean(getUpstreamAdapter(sub.source)));
+      const batchResults = this.reconcileSubscriptionsBatch(activeSubs, configBySource, { includeBuckets: true });
+
+      if (!inTransaction && ttlMs > 0) {
+        const overviewPayload = this.buildOverviewPayload(activeSubs, batchResults);
+        const markers = readSqliteChangeMarkers(this.db);
+        const dbCache = getOrCreateDbReadCache(this.db);
+        const cloneOverviewValue = () => ({
+          items: overviewPayload.items.map((item) => ({ ...item, counts: { ...item.counts } })),
+          ownedNetMissingEntryIds: [...overviewPayload.ownedNetMissingEntryIds]
+        });
+        dbCache.overviewBySource.set(cacheKey, {
+          radarWriteVersion: upstreamRadarWriteVersion,
+          galleryStatsVersion,
+          dataVersion: markers.dataVersion,
+          totalChanges: markers.totalChanges,
+          expiresAt: now + ttlMs,
+          value: cloneOverviewValue()
+        });
+        if (canBackfillWildcard) {
+          dbCache.overviewBySource.set('*', {
+            radarWriteVersion: upstreamRadarWriteVersion,
+            galleryStatsVersion,
+            dataVersion: markers.dataVersion,
+            totalChanges: markers.totalChanges,
+            expiresAt: now + ttlMs,
+            value: cloneOverviewValue()
+          });
+        }
+      }
+
+      baseCreators = this.buildBasePendingFeedCreators(activeSubs, batchResults, scheduledTaskByEntryId);
+    }
+
     if (!inTransaction && ttlMs > 0) {
       const markers = readSqliteChangeMarkers(this.db);
       const dbCache = getOrCreateDbReadCache(this.db);
-      dbCache.overviewBySource.set(cacheKey, {
+      const cloneFeedValue = () => ({
+        creators: baseCreators.map((group) => ({
+          ...group,
+          entries: group.entries.map((entry) => ({ ...entry }))
+        }))
+      });
+      dbCache.pendingFeedBySource.set(cacheKey, {
         radarWriteVersion: upstreamRadarWriteVersion,
         galleryStatsVersion,
         dataVersion: markers.dataVersion,
         totalChanges: markers.totalChanges,
         expiresAt: now + ttlMs,
-        value: {
-          items: items.map((item) => ({ ...item, counts: { ...item.counts } })),
-          ownedNetMissingEntryIds: [...ownedNetMissingEntryIds]
-        }
+        value: cloneFeedValue()
       });
+      if (canBackfillWildcard) {
+        dbCache.pendingFeedBySource.set('*', {
+          radarWriteVersion: upstreamRadarWriteVersion,
+          galleryStatsVersion,
+          dataVersion: markers.dataVersion,
+          totalChanges: markers.totalChanges,
+          expiresAt: now + ttlMs,
+          value: cloneFeedValue()
+        });
+      }
     }
 
-    return { items, ownedNetMissingEntryIds };
+    return this.filterPendingFeedCreators(baseCreators, {
+      filterSource,
+      onlyNew,
+      recentDays,
+      excludeInFlight,
+      nowMs: now
+    });
   }
 
   private computePipelineSummary(ownedNetMissingEntryIds: readonly number[]): UpstreamRadarPipelineSummary {

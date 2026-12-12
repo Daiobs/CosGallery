@@ -20,7 +20,11 @@ import { inspectCreatorDeletion } from '../src/services/managed-creator-deletion
 import { ResourceCatalogBuilder } from '../src/services/resource-catalog-builder.js';
 import { ResourceCatalogReadModel } from '../src/services/resource-catalog-read-model.js';
 import { SourceEvidenceService } from '../src/services/source-evidence-service.js';
-import { invalidateUpstreamRadarCache, UpstreamRadarService } from '../src/services/upstream/upstream-radar-service.js';
+import {
+  invalidateUpstreamRadarCache,
+  isUpstreamMissingPlaceholder,
+  UpstreamRadarService
+} from '../src/services/upstream/upstream-radar-service.js';
 import {
   detectFrequentSubscriptionAliasPrefixes,
   extractDateSignature,
@@ -2224,6 +2228,410 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
         recycleFailedCount: 0,
         unpackedReadyCount: 0
       });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('Phase 3: isUpstreamMissingPlaceholder detects zero-media placeholder titles without false positives and auto-recovers upon re-upload', () => {
+    expect(
+      isUpstreamMissingPlaceholder({
+        cleanTitle: '已删除后续补',
+        mediaSummary: null,
+        declaredImages: null,
+        declaredVideos: null,
+        declaredBytes: null
+      })
+    ).toBe(true);
+    expect(
+      isUpstreamMissingPlaceholder({
+        cleanTitle: '暂缺待补档',
+        mediaSummary: '   ',
+        declaredImages: 0,
+        declaredVideos: 0,
+        declaredBytes: 0
+      })
+    ).toBe(true);
+    expect(
+      isUpstreamMissingPlaceholder({
+        cleanTitle: '资源失效 链接失效',
+        mediaSummary: null
+      })
+    ).toBe(true);
+
+    // Must NOT mark as placeholder when ANY media metadata is present (zero false positives + auto-recovery!)
+    expect(
+      isUpstreamMissingPlaceholder({
+        cleanTitle: '补档中 完整版',
+        mediaSummary: '40P 300MB',
+        declaredImages: 40,
+        declaredVideos: null,
+        declaredBytes: 314572800
+      })
+    ).toBe(false);
+    expect(
+      isUpstreamMissingPlaceholder({
+        cleanTitle: '已失效旧标题',
+        mediaSummary: null,
+        declaredImages: 12,
+        declaredVideos: null,
+        declaredBytes: null
+      })
+    ).toBe(false);
+    expect(
+      isUpstreamMissingPlaceholder({
+        cleanTitle: '已删除',
+        mediaSummary: null,
+        declaredVideos: 1
+      })
+    ).toBe(false);
+    expect(
+      isUpstreamMissingPlaceholder({
+        cleanTitle: '待补充',
+        mediaSummary: null,
+        declaredBytes: 1024
+      })
+    ).toBe(false);
+    // Normal title with empty media must NOT be treated as placeholder
+    expect(
+      isUpstreamMissingPlaceholder({
+        cleanTitle: '夏日海边制服写真',
+        mediaSummary: null,
+        declaredImages: null,
+        declaredVideos: null,
+        declaredBytes: null
+      })
+    ).toBe(false);
+  });
+
+  it('Phase 3: getPendingFeed enforces 1x cold reconciliation with overview cache backfill, Guardrail 2 parity, filters, and placeholder auto-recovery', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(schemaSql);
+    try {
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      const recentGmt = new Date(nowMs - 2 * 24 * 60 * 60 * 1000).toISOString().slice(0, 19);
+      const oldGmt = new Date(nowMs - 20 * 24 * 60 * 60 * 1000).toISOString().slice(0, 19);
+
+      const service = new UpstreamRadarService(db, {
+        dnsLookupImpl: async () => [{ address: '93.184.216.34', family: 4 }]
+      });
+      service.updateSourceConfig('ecytt', { mirrorDomains: ['upstream-wp.example'], enabled: true });
+
+      // 3 synthetic creators:
+      // #1 Owned recent with reliable HWM = 20 (NO.020 matched locally) -> has historical(15), true new(21), in-flight failed(22), placeholder(23)
+      // #2 Owned old unbaselined (reliable HWM = null) -> has 2 unscheduled entries
+      // #3 Roster-only (0 local works) -> MUST be excluded from pending-feed
+      db.prepare(
+        `INSERT INTO archive_catalog_creators(id, canonical_name, normalized_name, seed_source, seed_source_creator_id, is_active)
+         VALUES
+           (1, 'SynthRecentCreator', 'synthrecentcreator', 'fixture', 'p3-1', 1),
+           (2, 'SynthOldCreator', 'syntholdcreator', 'fixture', 'p3-2', 1),
+           (3, 'SynthRosterZero', 'synthrosterzero', 'fixture', 'p3-3', 1)`
+      ).run();
+
+      db.prepare(
+        `INSERT INTO folders(id, slug, name, folder_path, role)
+         VALUES
+           (1, 'synthrecentcreator', 'SynthRecentCreator', 'SynthRecentCreator', 'normal'),
+           (2, 'syntholdcreator', 'SynthOldCreator', 'SynthOldCreator', 'normal')`
+      ).run();
+      db.prepare(
+        `INSERT INTO posts(id, folder_id, source_path, sort_timestamp, is_deleted, is_trashed)
+         VALUES(100, 1, 'SynthRecentCreator/NO.020 基准作品', 1000, 0, 0)`
+      ).run();
+      db.prepare(
+        `INSERT INTO images(id, folder_id, filename, extension, relative_path, absolute_path, file_size, width, height, mime_type, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp, thumbnail_path, preview_path, is_deleted, is_trashed)
+         VALUES(1000, 1, '001.jpg', '.jpg', 'SynthRecentCreator/NO.020 基准作品/001.jpg', 'R:/gallery/SynthRecentCreator/NO.020 基准作品/001.jpg', 1024, 10, 10, 'image/jpeg', 'fp-p3-20', 1, ?, 1, 't', 'p', 0, 0)`
+      ).run(now);
+      db.prepare(`INSERT INTO post_items(post_id, image_id, position) VALUES(100, 1000, 1)`).run();
+
+      db.prepare(
+        `INSERT INTO archive_catalog_local_creator_folders(id, volume_id, creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, scanned_at, is_active)
+         VALUES
+           (1, 1, 1, 1, 'R:/gallery', 'SynthRecentCreator', 'R:/gallery/SynthRecentCreator', 'SynthRecentCreator', 'matched', ?, 1),
+           (2, 1, 2, 2, 'R:/gallery', 'SynthOldCreator', 'R:/gallery/SynthOldCreator', 'SynthOldCreator', 'matched', ?, 1)`
+      ).run(now, now);
+
+      // Local works for creator 1 (matching NO.020 with live media -> reliableHighWaterMark = 20) and creator 2 (unmatched -> unbaselined)
+      db.prepare(
+        `INSERT INTO archive_catalog_works(id, creator_id, display_title)
+         VALUES
+           (101, 1, 'NO.020 基准作品'),
+           (102, 2, '本地无编号旧作')`
+      ).run();
+      db.prepare(
+        `INSERT INTO archive_catalog_local_works(id, local_creator_folder_id, work_id, post_id, relative_path, absolute_path, folder_name, image_count, video_count, total_bytes, match_status, scanned_at, is_active)
+         VALUES
+           (201, 1, 101, 100, 'NO.020 基准作品', 'R:/gallery/SynthRecentCreator/NO.020 基准作品', 'NO.020 基准作品', 30, 0, 104857600, 'matched', ?, 1),
+           (202, 2, 102, NULL, '本地无编号旧作', 'R:/gallery/SynthOldCreator/本地无编号旧作', '本地无编号旧作', 20, 0, 52428800, 'matched', ?, 1)`
+      ).run(now, now);
+
+      const bound = service.commitBatchBindings('ecytt', {
+        bindings: [
+          { wpPostId: 9701, creatorId: 1, collectionTitle: 'SynthRecentCreator 合集' },
+          { wpPostId: 9702, creatorId: 2, collectionTitle: 'SynthOldCreator 合集' },
+          { wpPostId: 9703, creatorId: 3, collectionTitle: 'SynthRosterZero 合集' }
+        ]
+      });
+      const [sub1, sub2, sub3] = bound.subscriptionIds as [number, number, number];
+      db.prepare(`UPDATE upstream_subscriptions SET last_modified_gmt = ?, last_update_note = ? WHERE id = ?`).run(
+        recentGmt,
+        '近期更新',
+        sub1
+      );
+      db.prepare(`UPDATE upstream_subscriptions SET last_modified_gmt = ?, last_update_note = ? WHERE id = ?`).run(
+        oldGmt,
+        '旧期更新',
+        sub2
+      );
+      db.prepare(`UPDATE upstream_subscriptions SET last_modified_gmt = ?, last_update_note = ? WHERE id = ?`).run(
+        recentGmt,
+        '名单更新',
+        sub3
+      );
+
+      const insertEntry = db.prepare(
+        `INSERT INTO upstream_catalog_entries(subscription_id, source, entry_key, source_order, source_order_label, raw_title, clean_title, media_summary, declared_images, declared_videos, declared_bytes, content_hash, first_seen_at, last_seen_at, is_active)
+         VALUES(?, 'ecytt', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+      );
+      // Creator 1 entries:
+      insertEntry.run(sub1, 'ord:20', 20, 'NO.020', 'NO.020 基准作品 [30P 100MB]', '基准作品', '30P 100MB', 30, 0, 104857600, 'h20', now, now);
+      const eHist = Number(
+        insertEntry.run(sub1, 'ord:15', 15, 'NO.015', 'NO.015 历史旧作 [25P 80MB]', '历史旧作', '25P 80MB', 25, 0, 83886080, 'h15', now, now).lastInsertRowid
+      );
+      const eTrueNew = Number(
+        insertEntry.run(sub1, 'ord:21', 21, 'NO.021', 'NO.021 真新更含视频 [40P1V 300MB]', '真新更含视频', '40P1V 300MB', 40, 1, 314572800, 'h21', now, now).lastInsertRowid
+      );
+      const eFailedInFlight = Number(
+        insertEntry.run(sub1, 'ord:22', 22, 'NO.022', 'NO.022 失败在途作 [35P 200MB]', '失败在途作', '35P 200MB', 35, 0, 209715200, 'h22', now, now).lastInsertRowid
+      );
+      const ePlaceholder = Number(
+        insertEntry.run(sub1, 'ord:23', 23, 'NO.023', 'NO.023 已删除后续补', '已删除后续补', null, null, null, null, 'h23', now, now).lastInsertRowid
+      );
+      // Creator 2 entries (old, unbaselined):
+      insertEntry.run(sub2, 'ord:1', 1, 'NO.001', 'NO.001 旧博主第一套 [20P 100MB]', '旧博主第一套', '20P 100MB', 20, 0, 104857600, 'h201', now, now);
+      insertEntry.run(sub2, 'ord:2', 2, 'NO.002', 'NO.002 旧博主第二套 [22P 110MB]', '旧博主第二套', '22P 110MB', 22, 0, 115343360, 'h202', now, now);
+      // Creator 3 (roster-only):
+      insertEntry.run(sub3, 'ord:1', 1, 'NO.001', 'NO.001 名单新套 [15P 50MB]', '名单新套', '15P 50MB', 15, 0, 52428800, 'h301', now, now);
+
+      // Put eFailedInFlight into an active non-cancelled staging batch with status='failed'
+      db.prepare(
+        `INSERT INTO upstream_staging_batches(id, cloud_root_path, local_unpack_inbox_root, status, created_at, updated_at)
+         VALUES('batch-p3-feed', '/cos待入库总汇', 'R:/inbox', 'staging', ?, ?)`
+      ).run(now, now);
+      db.prepare(
+        `INSERT INTO upstream_staging_tasks(batch_id, subscription_id, entry_id, creator_id, source, source_collection_id, source_order, expected_remote_filename, cloud_target_relative_dir, status, last_error, created_at, updated_at)
+         VALUES('batch-p3-feed', ?, ?, 1, 'ecytt', 'post:9701', 22, '022', 'batch-p3-feed/ecytt__SynthRecentCreator', 'failed', 'REMOTE_FILE_NOT_FOUND: 022', ?, ?)`
+      ).run(sub1, eFailedInFlight, now, now);
+
+      invalidateUpstreamRadarCache();
+      const reconcileSpy = vi.spyOn(
+        service as unknown as { reconcileSubscriptionsBatch: (...args: unknown[]) => unknown },
+        'reconcileSubscriptionsBatch'
+      );
+
+      // 1. Cold call to getPendingFeed() runs reconcileSubscriptionsBatch EXACTLY ONCE and backfills overviewBySource!
+      const feed = service.getPendingFeed();
+      expect(reconcileSpy).toHaveBeenCalledTimes(1);
+
+      // 2. Subsequent getOverview(), getSummary(), and filtered getPendingFeed() MUST hit cache with 0 extra reconciliations!
+      const overview = service.getOverview();
+      expect(overview.length).toBe(3);
+      const summary = service.getSummary();
+      expect(reconcileSpy).toHaveBeenCalledTimes(1);
+
+      // Guardrail 2 parity: pending-feed totalEntries (excludeInFlight=true) === summary.pipeline.unscheduledOwnedNetMissing
+      expect(feed.totalEntries).toBe(summary.pipeline!.unscheduledOwnedNetMissing);
+      expect(feed.totalCreators).toBe(2); // roster-only creator #3 excluded
+      expect(feed.creators.map((c) => c.creatorId)).toEqual([1, 2]); // ordered by lastModifiedGmt DESC
+      expect(feed.totalEntries).toBe(5); // Creator 1: eTrueNew + ePlaceholder + eHist (3) + Creator 2: 2
+      expect(feed.totalNewEntries).toBe(4); // eTrueNew + ePlaceholder + Creator 2's 2
+      expect(feed.totalPlaceholderEntries).toBe(1);
+      expect(feed.inFlightExcludedCount).toBe(1);
+
+      const g1 = feed.creators[0]!;
+      expect(g1.reliableHighWaterMark).toBe(20);
+      expect(g1.isUnbaselined).toBe(false);
+      expect(g1.totalNetMissing).toBe(4);
+      expect(g1.unscheduledNetMissing).toBe(3);
+      expect(g1.entries.map((e) => e.entryId)).toEqual([ePlaceholder, eTrueNew, eHist]);
+      expect(g1.entries.find((e) => e.entryId === ePlaceholder)?.isUpstreamPlaceholder).toBe(true);
+      expect(g1.entries.find((e) => e.entryId === eTrueNew)?.isUpstreamPlaceholder).toBe(false);
+      expect(g1.entries.find((e) => e.entryId === eHist)?.isHistorical).toBe(true);
+
+      const g2 = feed.creators[1]!;
+      expect(g2.reliableHighWaterMark).toBeNull();
+      expect(g2.isUnbaselined).toBe(true);
+
+      // 3. Hot filter toggles (onlyNew / recentDays / excludeInFlight=false) stay at 0 extra reconciliations
+      const onlyNewFeed = service.getPendingFeed({ onlyNew: true });
+      expect(onlyNewFeed.totalEntries).toBe(4);
+      expect(onlyNewFeed.creators[0]!.entries.some((e) => e.entryId === eHist)).toBe(false);
+
+      const recent7dFeed = service.getPendingFeed({ recentDays: 7 });
+      expect(recent7dFeed.totalCreators).toBe(1);
+      expect(recent7dFeed.creators[0]!.creatorId).toBe(1);
+
+      const includeInFlightFeed = service.getPendingFeed({ excludeInFlight: false });
+      expect(includeInFlightFeed.totalEntries).toBe(6);
+      const failedItem = includeInFlightFeed.creators[0]!.entries.find((e) => e.entryId === eFailedInFlight);
+      expect(failedItem?.stagingStatus).toBe('failed');
+      expect(failedItem?.stagingBatchId).toBe('batch-p3-feed');
+      expect(reconcileSpy).toHaveBeenCalledTimes(1);
+
+      // 4. Single-creator reconciliation also attaches isUpstreamPlaceholder & auto-recovers when upstream updates media/title!
+      const singleRec = service.getCreatorReconciliation(1, 'ecytt');
+      expect(singleRec.buckets.netMissing.find((e) => e.entryId === ePlaceholder)?.isUpstreamPlaceholder).toBe(true);
+      expect(singleRec.buckets.ignored).toHaveLength(0); // NEVER auto-ignored!
+
+      // Simulate upstream re-uploading NO.023 with real title and media metadata -> placeholder clears automatically!
+      db.prepare(
+        `UPDATE upstream_catalog_entries
+         SET raw_title = 'NO.023 补档完成夏日写真 [50P 380MB]',
+             clean_title = '补档完成夏日写真',
+             media_summary = '50P 380MB',
+             declared_images = 50,
+             declared_bytes = 398458880
+         WHERE id = ?`
+      ).run(ePlaceholder);
+      invalidateUpstreamRadarCache();
+
+      const recoveredFeed = service.getPendingFeed();
+      expect(recoveredFeed.totalPlaceholderEntries).toBe(0);
+      expect(recoveredFeed.creators[0]!.entries.find((e) => e.entryId === ePlaceholder)?.isUpstreamPlaceholder).toBe(false);
+
+      // 5. Missing-table compatibility guard
+      db.exec('DROP TABLE upstream_subscriptions;');
+      invalidateUpstreamRadarCache();
+      expect(service.getPendingFeed()).toEqual({
+        creators: [],
+        totalCreators: 0,
+        totalEntries: 0,
+        totalNewEntries: 0,
+        totalPlaceholderEntries: 0,
+        inFlightExcludedCount: 0
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('Round 3 P2-7: backfills wildcard (*) caches for single active source on parameterized /pending-feed?source= and verifies all 3 cold-arrival orders', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(schemaSql);
+    try {
+      const now = new Date().toISOString();
+      const service = new UpstreamRadarService(db, {
+        dnsLookupImpl: async () => [{ address: '93.184.216.34', family: 4 }]
+      });
+      service.updateSourceConfig('ecytt', { mirrorDomains: ['upstream-wp.example'], enabled: true });
+
+      db.prepare(
+        `INSERT INTO archive_catalog_creators(id, canonical_name, normalized_name, seed_source, seed_source_creator_id, is_active)
+         VALUES
+           (1, 'SynthSingleSrcA', 'synthsinglesrca', 'fixture', 'p27-1', 1),
+           (2, 'SynthSingleSrcB', 'synthsinglesrcb', 'fixture', 'p27-2', 1),
+           (3, 'SynthOtherSrcC', 'synthothersrcc', 'fixture', 'p27-3', 1)`
+      ).run();
+      db.prepare(
+        `INSERT INTO folders(id, slug, name, folder_path, role)
+         VALUES
+           (1, 'synthsinglesrca', 'SynthSingleSrcA', 'SynthSingleSrcA', 'normal'),
+           (2, 'synthsinglesrcb', 'SynthSingleSrcB', 'SynthSingleSrcB', 'normal')`
+      ).run();
+      db.prepare(
+        `INSERT INTO archive_catalog_local_creator_folders(id, volume_id, creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, scanned_at, is_active)
+         VALUES
+           (1, 1, 1, 1, 'R:/gallery', 'SynthSingleSrcA', 'R:/gallery/SynthSingleSrcA', 'SynthSingleSrcA', 'matched', ?, 1),
+           (2, 1, 2, 2, 'R:/gallery', 'SynthSingleSrcB', 'R:/gallery/SynthSingleSrcB', 'SynthSingleSrcB', 'matched', ?, 1)`
+      ).run(now, now);
+      db.prepare(
+        `INSERT INTO archive_catalog_works(id, creator_id, display_title)
+         VALUES(101, 1, 'Owned Work A'), (102, 2, 'Owned Work B')`
+      ).run();
+      db.prepare(
+        `INSERT INTO archive_catalog_local_works(id, local_creator_folder_id, work_id, relative_path, absolute_path, folder_name, image_count, video_count, total_bytes, match_status, scanned_at, is_active)
+         VALUES
+           (201, 1, 101, 'Owned Work A', 'R:/gallery/SynthSingleSrcA/Owned Work A', 'Owned Work A', 10, 0, 1024000, 'matched', ?, 1),
+           (202, 2, 102, 'Owned Work B', 'R:/gallery/SynthSingleSrcB/Owned Work B', 'Owned Work B', 10, 0, 1024000, 'matched', ?, 1)`
+      ).run(now, now);
+
+      const bound = service.commitBatchBindings('ecytt', {
+        bindings: [
+          { wpPostId: 9801, creatorId: 1, collectionTitle: 'SynthSingleSrcA 合集' },
+          { wpPostId: 9802, creatorId: 2, collectionTitle: 'SynthSingleSrcB 合集' }
+        ]
+      });
+      const [sub1] = bound.subscriptionIds as [number, number];
+      // Only creator 1 has a net-missing entry; creator 2 has 0 net-missing entries
+      db.prepare(
+        `INSERT INTO upstream_catalog_entries(subscription_id, source, entry_key, source_order, source_order_label, raw_title, clean_title, media_summary, declared_images, declared_bytes, content_hash, first_seen_at, last_seen_at, is_active)
+         VALUES(?, 'ecytt', 'ord:10', 10, 'NO.010', 'NO.010 新图 [20P 100MB]', '新图', '20P 100MB', 20, 104857600, 'p27-h10', ?, ?, 1)`
+      ).run(sub1, now, now);
+
+      const reconcileSpy = vi.spyOn(
+        service as unknown as { reconcileSubscriptionsBatch: (...args: unknown[]) => unknown },
+        'reconcileSubscriptionsBatch'
+      );
+
+      // Order 1: parameterized getPendingFeed({ source: 'ecytt' }) arrives FIRST on cold cache
+      invalidateUpstreamRadarCache();
+      reconcileSpy.mockClear();
+      const feed1 = service.getPendingFeed({ source: 'ecytt' });
+      expect(feed1.totalEntries).toBe(1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(1);
+      // Both wildcard '*' and 'ecytt' caches are warm -> summary, overview, unfiltered pending-feed all do 0 extra reconciliations!
+      expect(service.getSummary().pipeline!.unscheduledOwnedNetMissing).toBe(1);
+      expect(service.getOverview('ecytt')).toHaveLength(2);
+      expect(service.getOverview()).toHaveLength(2);
+      expect(service.getPendingFeed().totalEntries).toBe(1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(1);
+
+      // Order 2: getSummary() arrives FIRST on cold cache -> overview hits cache; pending-feed runs 1 targeted bucket pass (ONLY sub1 with netMissing>0)
+      invalidateUpstreamRadarCache();
+      reconcileSpy.mockClear();
+      expect(service.getSummary().pipeline!.unscheduledOwnedNetMissing).toBe(1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(1);
+      expect(service.getOverview('ecytt')).toHaveLength(2);
+      expect(reconcileSpy).toHaveBeenCalledTimes(1);
+      const feed2 = service.getPendingFeed({ source: 'ecytt' });
+      expect(feed2.totalEntries).toBe(1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(2);
+      // Second call (targeted bucket pass) only reconciled the 1 subscription with netMissing > 0 (NOT creator 2!)
+      expect((reconcileSpy.mock.calls[1]![0] as unknown[]).length).toBe(1);
+      // Subsequent unfiltered getPendingFeed() hits backfilled '*' feed cache with 0 extra reconciliations
+      expect(service.getPendingFeed().totalEntries).toBe(1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(2);
+
+      // Order 3: getOverview('ecytt') arrives FIRST on cold cache -> backfills '*' so getSummary() does 0 extra reconciliations
+      invalidateUpstreamRadarCache();
+      reconcileSpy.mockClear();
+      expect(service.getOverview('ecytt')).toHaveLength(2);
+      expect(reconcileSpy).toHaveBeenCalledTimes(1);
+      expect(service.getSummary().pipeline!.unscheduledOwnedNetMissing).toBe(1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(1);
+      expect(service.getPendingFeed({ source: 'ecytt' }).totalEntries).toBe(1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(2);
+      expect(service.getPendingFeed().totalEntries).toBe(1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(2);
+
+      // Guard: when ANOTHER source has an active subscription (COUNT(*) > 0), parameterized query MUST NOT backfill '*'
+      db.prepare(
+        `INSERT INTO upstream_sources(source, adapter_kind, display_name, enabled, mirror_domains_json, active_domain, category_slugs_json, excluded_category_ids_json, created_at, updated_at)
+         VALUES('costuan', 'wordpress-zibll', 'Synth Costuan', 1, '["costuan-synth.example"]', 'costuan-synth.example', '[]', '[]', ?, ?)`
+      ).run(now, now);
+      db.prepare(
+        `INSERT INTO upstream_subscriptions(source, creator_id, source_collection_id, wp_post_id, collection_title, is_active, created_at, updated_at)
+         VALUES('costuan', 3, 'post:9999', 9999, 'SynthOtherSrcC Collection', 1, ?, ?)`
+      ).run(now, now);
+      invalidateUpstreamRadarCache();
+      reconcileSpy.mockClear();
+      expect(service.getPendingFeed({ source: 'ecytt' }).totalEntries).toBe(1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(1);
+      // Because another source exists, '*' was NOT backfilled -> getSummary() reconciles independently instead of using partial cache
+      expect(service.getSummary().pipeline!.unscheduledOwnedNetMissing).toBe(1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(2);
     } finally {
       db.close();
     }

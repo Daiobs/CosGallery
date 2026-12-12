@@ -158,6 +158,7 @@
         :batch-unpack-progress="batchUnpackProgress"
         @retry-batch="handleRetryBatch"
         @cancel-batch="handleCancelBatch"
+        @cancel-task="handleCancelTask"
         @scan-inbox="handleScanInbox"
         @unpack-all="handleUnpackAllStaging"
         @stop-batch-unpack="requestStopBatchUnpack"
@@ -223,6 +224,7 @@ import { onBeforeRouteLeave, RouterLink } from 'vue-router';
 import {
   addUpstreamUnpackPassword,
   cancelUpstreamStagingBatch,
+  cancelUpstreamStagingTasks,
   executeUpstreamUnpackItem,
   fetchUpstreamDeliveries,
   fetchUpstreamOverview,
@@ -512,10 +514,13 @@ watch(
   }
 );
 
+let scanRequestSeq = 0;
+
 async function handleScanInboxQuiet(options: { skipManualCandidateReset?: boolean } = {}) {
+  const seq = ++scanRequestSeq;
   try {
     const scanned = await scanUpstreamUnpackInbox();
-    if (unmounted) return;
+    if (unmounted || seq !== scanRequestSeq) return;
     scanResult.value = scanned;
     if (!options.skipManualCandidateReset) {
       manualCacheResetToken.value += 1;
@@ -554,6 +559,20 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
     jobs.value = jobsRes.jobs;
     initialLoaded.value = true;
     seenPipelineDirtyVersion = getAdmissionPipelineDirtyVersion('staging');
+
+    // b2 polish #1: auto-scan inbox silently when active batches have staged/downloaded packages ready
+    if (!shouldRefreshScan) {
+      const hasStagedOrDownloadedActiveBatch = batchRes.batches.some(
+        (b) =>
+          b.status !== 'completed' &&
+          b.status !== 'cancelled' &&
+          b.counts.staged + b.counts.downloaded > 0
+      );
+      const hasInboxRoot = Boolean(settingsRes?.unpackInboxRoot && settingsRes.unpackInboxRoot.trim().length > 0);
+      if (hasStagedOrDownloadedActiveBatch && hasInboxRoot) {
+        await handleScanInboxQuiet({ skipManualCandidateReset });
+      }
+    }
   } catch (err) {
     if (!preserveMessages && !unmounted) {
       error.value = formatError(err);
@@ -597,6 +616,22 @@ async function handleCancelBatch(batchId: string) {
   }
 }
 
+async function handleCancelTask(taskId: number) {
+  working.value = true;
+  error.value = '';
+  notice.value = '';
+  try {
+    const res = await cancelUpstreamStagingTasks({ taskIds: [taskId] });
+    notice.value = `已移出 ${res.cancelledCount} 条任务，批次状态与追更红点已同步更新。`;
+    await refreshAll({ preserveMessages: true });
+    emitRadarChanged('staging-task-cancelled');
+  } catch (err) {
+    error.value = formatError(err);
+  } finally {
+    working.value = false;
+  }
+}
+
 async function handleInvalidateDelivery(subscriptionId: number) {
   working.value = true;
   error.value = '';
@@ -613,6 +648,7 @@ async function handleInvalidateDelivery(subscriptionId: number) {
 }
 
 async function handleScanInbox() {
+  const seq = ++scanRequestSeq;
   working.value = true;
   scanning.value = true;
   error.value = '';
@@ -622,7 +658,7 @@ async function handleScanInbox() {
       scanUpstreamUnpackInbox(),
       fetchUpstreamUnpackJobs({ limit: 200 }).catch(() => null)
     ]);
-    if (unmounted) return;
+    if (unmounted || seq !== scanRequestSeq) return;
     scanResult.value = scanned;
     if (jobsRes) {
       jobs.value = jobsRes.jobs;
@@ -630,7 +666,7 @@ async function handleScanInbox() {
     manualCacheResetToken.value += 1;
     notice.value = `扫描完成：匹配批次包 ${scanResult.value.stagingItems.length} 个，手工放入包 ${scanResult.value.manualItems.length} 个。`;
   } catch (err) {
-    if (!unmounted) {
+    if (!unmounted && seq === scanRequestSeq) {
       error.value = formatError(err);
     }
   } finally {

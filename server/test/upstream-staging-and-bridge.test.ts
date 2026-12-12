@@ -448,4 +448,331 @@ describe.sequential('M1: upstream staging service, bridge protocol, deletion gua
     expect(fetchedBeyond100?.id).toBe(b1.batch.id);
     expect(fetchedBeyond100?.status).toBe('downloaded');
   });
+
+  it('Phase 3 (b2 #3/#4): exposes sorted attentionTasks on active batches and supports single-task cancel with 409 guards, auto-completion & cache invalidation', () => {
+    const c1 = seedCreatorWithEntries('SynthCancelCreator', 3101, [101, 102, 103, 104, 105]);
+    const now = new Date().toISOString();
+    // Seed a local work so creator is tracked as owned in radar summary/pending-feed
+    databaseManager.connection
+      .prepare(
+        `INSERT INTO folders(id, slug, name, folder_path, role)
+         VALUES(9101, 'synthcancelcreator', 'SynthCancelCreator', 'SynthCancelCreator', 'normal')`
+      )
+      .run();
+    databaseManager.connection
+      .prepare(
+        `INSERT INTO archive_catalog_local_creator_folders(id, volume_id, creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, scanned_at, is_active)
+         VALUES(9101, 1, ?, 9101, 'R:/gallery', 'SynthCancelCreator', 'R:/gallery/SynthCancelCreator', 'SynthCancelCreator', 'matched', ?, 1)`
+      )
+      .run(c1.creatorId, now);
+    databaseManager.connection
+      .prepare(`INSERT INTO archive_catalog_works(id, creator_id, display_title) VALUES(9101, ?, 'SynthOwnedLocal')`)
+      .run(c1.creatorId);
+    databaseManager.connection
+      .prepare(
+        `INSERT INTO archive_catalog_local_works(id, local_creator_folder_id, work_id, relative_path, absolute_path, folder_name, image_count, video_count, total_bytes, match_status, scanned_at, is_active)
+         VALUES(9201, 9101, 9101, 'SynthOwnedLocal', 'R:/gallery/SynthCancelCreator/SynthOwnedLocal', 'SynthOwnedLocal', 10, 0, 1024000, 'matched', ?, 1)`
+      )
+      .run(now);
+
+    const staging = new UpstreamStagingService(databaseManager.connection);
+    const radar = new UpstreamRadarService(databaseManager.connection);
+
+    // Create batch with 5 tasks
+    const created = staging.createOrAppendBatch({ entryIds: c1.entryIds });
+    const tasks = databaseManager.connection
+      .prepare('SELECT id, entry_id, source_order FROM upstream_staging_tasks WHERE batch_id = ? ORDER BY source_order ASC')
+      .all(created.batch.id) as Array<{ id: number; entry_id: number; source_order: number }>;
+
+    const [tIngested, tUnpacked, tUnpacking, tFailed, tPending] = tasks;
+
+    // Set distinct states: ingested, unpacked, unpacking, failed (with error), pending
+    databaseManager.connection
+      .prepare("UPDATE upstream_staging_tasks SET status = 'ingested', updated_at = ? WHERE id = ?")
+      .run(now, tIngested!.id);
+    databaseManager.connection
+      .prepare("UPDATE upstream_staging_tasks SET status = 'unpacked', updated_at = ? WHERE id = ?")
+      .run(now, tUnpacked!.id);
+    databaseManager.connection
+      .prepare("UPDATE upstream_staging_tasks SET status = 'unpacking', updated_at = ? WHERE id = ?")
+      .run(now, tUnpacking!.id);
+    databaseManager.connection
+      .prepare(
+        "UPDATE upstream_staging_tasks SET status = 'failed', claimed_by = 'worker-x', last_error = 'REMOTE_FILE_NOT_FOUND: 104', updated_at = ? WHERE id = ?"
+      )
+      .run(now, tFailed!.id);
+
+    // 1. listBatches().attentionTasks includes failed FIRST, then pending, with lastError
+    const activeBatches = staging.listBatches();
+    const batchView = activeBatches.find((b) => b.id === created.batch.id)!;
+    expect(batchView.attentionTasks).toBeDefined();
+    expect(batchView.attentionTasks!.map((t) => [t.taskId, t.status])).toEqual([
+      [tFailed!.id, 'failed'],
+      [tPending!.id, 'pending']
+    ]);
+    expect(batchView.attentionTasks![0]).toMatchObject({
+      taskId: tFailed!.id,
+      creatorId: c1.creatorId,
+      creatorName: 'SynthCancelCreator',
+      source: 'ecytt',
+      sourceOrder: 104,
+      expectedRemoteFilename: '104',
+      lastError: 'REMOTE_FILE_NOT_FOUND: 104'
+    });
+
+    // 2. cancelTasks strictly rejects unpacking / unpacked / ingested with 409 (and atomic rollback when mixed with failed)
+    for (const protectedId of [tUnpacking!.id, tUnpacked!.id, tIngested!.id]) {
+      expect(() => staging.cancelTasks({ taskIds: [tFailed!.id, protectedId] })).toThrowError(
+        expect.objectContaining({ status: 409, code: 'TASK_NOT_CANCELLABLE' })
+      );
+    }
+    // tFailed must remain untouched after atomic 409 rejection
+    expect(
+      (databaseManager.connection.prepare('SELECT status FROM upstream_staging_tasks WHERE id = ?').get(tFailed!.id) as { status: string }).status
+    ).toBe('failed');
+
+    // 3. Prime radar cache before cancelling tFailed + tPending, then verify cache invalidation & batch auto-completion!
+    databaseManager.connection
+      .prepare("UPDATE upstream_staging_tasks SET status = 'ingested', updated_at = ? WHERE id IN (?, ?)")
+      .run(now, tUnpacked!.id, tUnpacking!.id);
+    const summaryBefore = radar.getSummary();
+    // 3 tasks were directly marked 'ingested' without fulfillment (so 3 unscheduled); tFailed + tPending are excluded while active
+    expect(summaryBefore.pipeline!.unscheduledOwnedNetMissing).toBe(3);
+
+    const cancelRes = staging.cancelTasks({ taskIds: [tFailed!.id, tPending!.id] });
+    expect(cancelRes.cancelledCount).toBe(2);
+    expect(cancelRes.batchIds).toEqual([created.batch.id]);
+
+    // Cleared claim fields on cancelled task
+    const failedRowAfter = databaseManager.connection
+      .prepare('SELECT status, claimed_by, claimed_at, intent_token FROM upstream_staging_tasks WHERE id = ?')
+      .get(tFailed!.id) as { status: string; claimed_by: string | null; claimed_at: string | null; intent_token: string | null };
+    expect(failedRowAfter).toEqual({ status: 'cancelled', claimed_by: null, claimed_at: null, intent_token: null });
+
+    // Remaining 3 non-cancelled tasks are all 'ingested' -> parent batch MUST automatically become 'completed'!
+    const batchAfter = staging.getBatch(created.batch.id)!;
+    expect(batchAfter.status).toBe('completed');
+    expect(batchAfter.attentionTasks).toBeUndefined(); // completed batches omit attentionTasks
+
+    // Radar cache was invalidated so both cancelled entries immediately return to Tab 1 & pending-feed (3 -> 5)!
+    const summaryAfter = radar.getSummary();
+    expect(summaryAfter.pipeline!.unscheduledOwnedNetMissing).toBe(5);
+    const feedAfter = radar.getPendingFeed();
+    expect(feedAfter.totalEntries).toBe(5);
+
+    // 4. Placeholder skipping when creating batch via subscriptionIds (manual entryIds override still works)
+    databaseManager.connection
+      .prepare(
+        `INSERT INTO upstream_catalog_entries(subscription_id, source, entry_key, source_order, source_order_label, raw_title, clean_title, media_summary, declared_images, declared_videos, declared_bytes, content_hash, first_seen_at, last_seen_at, is_active)
+         VALUES(?, 'ecytt', 'ord:106', 106, 'NO.106', 'NO.106 已删除后续补', '已删除后续补', NULL, NULL, NULL, NULL, 'h106', ?, ?, 1)`
+      )
+      .run(c1.subscriptionId, now, now);
+    const placeholderEntryId = Number(
+      (
+        databaseManager.connection
+          .prepare("SELECT id FROM upstream_catalog_entries WHERE subscription_id = ? AND entry_key = 'ord:106'")
+          .get(c1.subscriptionId) as { id: number }
+      ).id
+    );
+    const subBatch = staging.createOrAppendBatch({ subscriptionIds: [c1.subscriptionId] });
+    // All 5 real unscheduled entries (101..105) were added; placeholder 106 was strictly skipped!
+    expect(subBatch.createdCount).toBe(5);
+    const subTaskEntryIds = (
+      databaseManager.connection
+        .prepare('SELECT entry_id FROM upstream_staging_tasks WHERE batch_id = ?')
+        .all(subBatch.batch.id) as Array<{ entry_id: number }>
+    ).map((r) => r.entry_id);
+    expect(subTaskEntryIds).not.toContain(placeholderEntryId);
+  });
+
+  it('Round 3 P1-1: protects claimed group lease & save intent against single-task cancel while keeping failed/pending cancellable', async () => {
+    const c1 = seedCreatorWithEntries('SynthClaimGuard', 3201, [201, 202, 203]);
+    const staging = new UpstreamStagingService(databaseManager.connection);
+    const created = staging.createOrAppendBatch({ entryIds: c1.entryIds });
+
+    const headers = {
+      Origin: EXTENSION_ORIGIN,
+      'x-cosgallery-bridge-token': bridgeToken,
+      'content-type': 'application/json'
+    };
+
+    // Claim group of 2 tasks (201, 202), leaving 203 pending
+    const claimRes = await requestTestApp(
+      app,
+      'POST',
+      '/api/archive-bridge/upstream-staging/claim',
+      headers,
+      { workerId: 'worker-lease-guard', limit: 2 }
+    );
+    expect(claimRes.status).toBe(200);
+    const claimedItems = claimRes.body.claim.items as Array<{ taskId: number; attemptCount: number }>;
+    expect(claimedItems).toHaveLength(2);
+    const [taskA, taskB] = claimedItems as [{ taskId: number; attemptCount: number }, { taskId: number; attemptCount: number }];
+    const pendingTask = databaseManager.connection
+      .prepare("SELECT id FROM upstream_staging_tasks WHERE batch_id = ? AND status = 'pending'")
+      .get(created.batch.id) as { id: number };
+
+    // 1. Before registerIntent: cancelling claimed taskA MUST be rejected with 409 TASK_NOT_CANCELLABLE
+    expect(() => staging.cancelTasks({ taskIds: [taskA.taskId] })).toThrowError(
+      expect.objectContaining({ status: 409, code: 'TASK_NOT_CANCELLABLE' })
+    );
+
+    // 2. Register group save intent for [taskA, taskB] -> succeeds cleanly (no LEASE_MISMATCH)
+    const intentRes = await requestTestApp(
+      app,
+      'POST',
+      `/api/archive-bridge/upstream-staging/batches/${created.batch.id}/intent`,
+      headers,
+      {
+        workerId: 'worker-lease-guard',
+        taskIds: [taskA.taskId, taskB.taskId],
+        expectedAttempts: {
+          [String(taskA.taskId)]: taskA.attemptCount,
+          [String(taskB.taskId)]: taskB.attemptCount
+        }
+      }
+    );
+    expect(intentRes.status).toBe(200);
+    expect(intentRes.body.updatedCount).toBe(2);
+
+    // 3. After registerIntent (external save awaiting final report): cancelling claimed taskA is STILL rejected 409
+    expect(() => staging.cancelTasks({ taskIds: [taskA.taskId] })).toThrowError(
+      expect.objectContaining({ status: 409, code: 'TASK_NOT_CANCELLABLE' })
+    );
+
+    // 4. Final group batch-status report succeeds cleanly (A -> staged, B -> failed)
+    const reportRes = await requestTestApp(
+      app,
+      'PATCH',
+      '/api/archive-bridge/upstream-staging/tasks/batch-status',
+      headers,
+      {
+        workerId: 'worker-lease-guard',
+        updates: [
+          { taskId: taskA.taskId, status: 'staged', expectedAttempt: taskA.attemptCount },
+          { taskId: taskB.taskId, status: 'failed', error: 'REMOTE_FILE_NOT_FOUND: 202', expectedAttempt: taskB.attemptCount }
+        ]
+      }
+    );
+    expect(reportRes.status).toBe(200);
+    expect(reportRes.body.updatedCount).toBe(2);
+
+    // 5. After plugin report completes: failed taskB & pending taskC CAN be cancelled individually
+    const cancelFailed = staging.cancelTasks({ taskIds: [taskB.taskId] });
+    expect(cancelFailed.cancelledCount).toBe(1);
+    const cancelPending = staging.cancelTasks({ taskIds: [pendingTask.id] });
+    expect(cancelPending.cancelledCount).toBe(1);
+    expect(staging.getBatch(created.batch.id)?.status).toBe('staged');
+  });
+
+  it('Round 3 P1-3 & P2-2: re-validates explicit entryIds against live reconciliation, allows manual placeholder override, and unifies failed in-flight dedup', async () => {
+    const c1 = seedCreatorWithEntries('SynthEligibility', 3301, [301, 302, 303, 304]);
+    const now = new Date().toISOString();
+    const db = databaseManager.connection;
+    const galleryRoot = path.join(root, 'gallery');
+    const creatorDir = path.join(galleryRoot, 'SynthEligibility');
+    const workDir = path.join(creatorDir, 'NO.302 Synthetic Title 302');
+    await fs.mkdir(workDir, { recursive: true });
+    await fs.writeFile(path.join(workDir, '001.jpg'), 'synthetic-jpg');
+
+    // Seed local folder + work matching entry 302 so 302 is confirmedSatisfied (not netMissing)
+    db.prepare(
+      `INSERT INTO folders(id, slug, name, folder_path, role)
+       VALUES(9301, 'syntheligibility', 'SynthEligibility', 'SynthEligibility', 'normal')`
+    ).run();
+    db.prepare(
+      `INSERT INTO posts(id, folder_id, source_path, sort_timestamp, is_deleted, is_trashed)
+       VALUES(9301, 9301, 'SynthEligibility/NO.302 Synthetic Title 302', 1000, 0, 0)`
+    ).run();
+    db.prepare(
+      `INSERT INTO images(id, folder_id, filename, extension, relative_path, absolute_path, file_size, width, height, mime_type, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp, thumbnail_path, preview_path, is_deleted, is_trashed)
+       VALUES(9301, 9301, '001.jpg', '.jpg', 'SynthEligibility/NO.302 Synthetic Title 302/001.jpg', ?, 1024, 10, 10, 'image/jpeg', 'fp-synth-302', 1, ?, 1, 't', 'p', 0, 0)`
+    ).run(path.join(workDir, '001.jpg'), now);
+    db.prepare(`INSERT INTO post_items(post_id, image_id, position) VALUES(9301, 9301, 1)`).run();
+    db.prepare(
+      `INSERT INTO archive_catalog_local_creator_folders(id, volume_id, creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, scanned_at, is_active)
+       VALUES(9301, 1, ?, 9301, ?, 'SynthEligibility', ?, 'SynthEligibility', 'matched', ?, 1)`
+    ).run(c1.creatorId, galleryRoot, creatorDir, now);
+    db.prepare(`INSERT INTO archive_catalog_works(id, creator_id, display_title) VALUES(9301, ?, 'NO.302 Synthetic Title 302')`).run(
+      c1.creatorId
+    );
+    db.prepare(
+      `INSERT INTO archive_catalog_local_works(id, local_creator_folder_id, work_id, post_id, relative_path, absolute_path, folder_name, image_count, video_count, total_bytes, match_status, scanned_at, is_active)
+       VALUES(9301, 9301, 9301, 9301, 'NO.302 Synthetic Title 302', ?, 'NO.302 Synthetic Title 302', 10, 0, 1024000, 'matched', ?, 1)`
+    ).run(workDir, now);
+
+    const [eValid, eFulfilled, eIgnored, eForFailTest] = c1.entryIds as [number, number, number, number];
+    const staging = new UpstreamStagingService(db);
+    const radar = new UpstreamRadarService(db);
+    // Confirm eFulfilled through the real legacy coverage batch API so it transitions to confirmedSatisfied!
+    const confirmReceipt = radar.confirmLegacyLocalCoverageBatch(c1.creatorId, {
+      source: 'ecytt',
+      requestKey: 'req-round3-p13-confirm',
+      items: [{ entryId: eFulfilled, localWorkId: 9301 }]
+    });
+    expect(confirmReceipt.confirmedCount).toBe(1);
+
+    // Mark eIgnored with metadata_json.ignoredAt
+    db.prepare(`UPDATE upstream_catalog_entries SET metadata_json = ? WHERE id = ?`).run(
+      JSON.stringify({ ignoredAt: now, ignoredReason: '手动忽略' }),
+      eIgnored
+    );
+    // Add an explicit placeholder entry (still in netMissing)
+    const ePlaceholder = Number(
+      db
+        .prepare(
+          `INSERT INTO upstream_catalog_entries(subscription_id, source, entry_key, source_order, source_order_label, raw_title, clean_title, media_summary, declared_images, declared_videos, declared_bytes, content_hash, first_seen_at, last_seen_at, is_active)
+           VALUES(?, 'ecytt', 'ord:305', 305, 'NO.305', 'NO.305 已删除后续补', '已删除后续补', NULL, NULL, NULL, NULL, 'h305', ?, ?, 1)`
+        )
+        .run(c1.subscriptionId, now, now).lastInsertRowid
+    );
+
+    // 1. Explicit submission of ONLY ignored + fulfilled entries -> rejected 400 NO_ELIGIBLE_ENTRIES (0 batches created)
+    expect(() => staging.createOrAppendBatch({ entryIds: [eIgnored, eFulfilled] })).toThrowError(
+      expect.objectContaining({ status: 400, code: 'NO_ELIGIBLE_ENTRIES' })
+    );
+    expect(staging.listBatches()).toHaveLength(0);
+
+    // 2. Mixed explicit submission -> filters out ignored & fulfilled (skippedIneligibleCount=2) and queues only eValid
+    const mixed = staging.createOrAppendBatch({ entryIds: [eValid, eIgnored, eFulfilled] });
+    expect(mixed.createdCount).toBe(1);
+    expect(mixed.skippedIneligibleCount).toBe(2);
+    expect(mixed.skippedActiveCount).toBe(0);
+
+    // 3. Explicit manual override on a netMissing placeholder entry MUST still be allowed!
+    const manualPlaceholder = staging.createOrAppendBatch({ batchId: mixed.batch.id, entryIds: [ePlaceholder] });
+    expect(manualPlaceholder.createdCount).toBe(1);
+    expect(manualPlaceholder.skippedIneligibleCount).toBe(0);
+
+    // 4. P2-2: Failed task in active non-cancelled batch is treated as in-flight across reconciliation & createOrAppendBatch
+    const failBatch = staging.createOrAppendBatch({ entryIds: [eForFailTest] });
+    const failTask = db
+      .prepare('SELECT id FROM upstream_staging_tasks WHERE batch_id = ?')
+      .get(failBatch.batch.id) as { id: number };
+    db.prepare("UPDATE upstream_staging_tasks SET status = 'failed', last_error = 'REMOTE_FILE_NOT_FOUND: 304', updated_at = ? WHERE id = ?").run(
+      now,
+      failTask.id
+    );
+
+    // Single-creator reconciliation surfaces stagingStatus='failed'
+    const rec = radar.getCreatorReconciliation(c1.creatorId, 'ecytt');
+    expect(rec.buckets.netMissing.find((e) => e.entryId === eForFailTest)?.stagingStatus).toBe('failed');
+
+    // Cannot duplicate-queue eForFailTest into a new batch while failed in an active non-cancelled batch
+    expect(() => staging.createOrAppendBatch({ entryIds: [eForFailTest] })).toThrowError(
+      expect.objectContaining({ status: 400, code: 'NO_ELIGIBLE_ENTRIES' })
+    );
+    // Retrying inside original batch still works cleanly
+    const retried = staging.retryTasks({ batchId: failBatch.batch.id });
+    expect(retried.retriedCount).toBe(1);
+    expect(
+      (db.prepare('SELECT status FROM upstream_staging_tasks WHERE id = ?').get(failTask.id) as { status: string }).status
+    ).toBe('pending');
+
+    // Mark failed again, remove via cancelTasks, then re-queuing into a new batch succeeds!
+    db.prepare("UPDATE upstream_staging_tasks SET status = 'failed', updated_at = ? WHERE id = ?").run(now, failTask.id);
+    expect(staging.cancelTasks({ taskIds: [failTask.id] }).cancelledCount).toBe(1);
+    const requeued = staging.createOrAppendBatch({ entryIds: [eForFailTest] });
+    expect(requeued.createdCount).toBe(1);
+  });
 });

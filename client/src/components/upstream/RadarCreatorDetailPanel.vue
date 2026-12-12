@@ -244,11 +244,11 @@
             <button
               type="button"
               class="btn-ghost px-2 py-0.5 text-xs"
-              :disabled="busy || eligibleNetMissingEntries.length === 0"
+              :disabled="busy || autoSelectableNetMissingEntries.length === 0"
               data-test="select-all-staging-entries-btn"
               @click="toggleAllStagingEntries"
             >
-              {{ selectedStagingEntryIds.length === eligibleNetMissingEntries.length && eligibleNetMissingEntries.length > 0 ? '取消全选' : '全选未在途待补' }}
+              {{ isAllAutoStagingSelected ? '取消全选' : '全选未在途待补' }}
             </button>
             <button
               type="button"
@@ -262,9 +262,9 @@
             <button
               type="button"
               class="btn-ghost px-2 py-0.5 text-xs"
-              :disabled="busy || eligibleNetMissingEntries.length === 0"
+              :disabled="busy || autoSelectableNetMissingEntries.length === 0"
               data-test="enqueue-creator-staging-btn"
-              @click="$emit('enqueue-creator')"
+              @click="submitWholeCreatorStaging"
             >
               整位博主加入批次
             </button>
@@ -351,22 +351,30 @@
           v-for="entry in pagedBucketEntries"
           :key="entry.entryId"
           :title="entry.entryKey"
-          class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-bg/40 px-3 py-2.5 text-xs"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2.5 text-xs"
+          :class="isEntryPlaceholder(entry) ? 'border-border/60 bg-bg/20 opacity-65' : 'border-border bg-bg/40'"
           data-test="net-missing-row"
         >
           <div class="flex min-w-0 flex-1 items-start gap-2">
             <input
               type="checkbox"
               class="mt-0.5"
-              :checked="Boolean(stagingSelectedIds[entry.entryId])"
+              :checked="isEntryStagingChecked(entry.entryId)"
               :disabled="busy || Boolean(entry.stagingStatus)"
               :data-test="`staging-check-${entry.entryId}`"
-              @change="stagingSelectedIds[entry.entryId] = ($event.target as HTMLInputElement).checked"
+              @change="handleToggleSingleStaging(entry, ($event.target as HTMLInputElement).checked)"
             />
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-2">
                 <span v-if="entry.sourceOrderLabel" class="rounded bg-surface-hover px-1.5 py-0.5 font-mono font-semibold">
                   {{ entry.sourceOrderLabel }}
+                </span>
+                <span
+                  v-if="isEntryPlaceholder(entry)"
+                  class="rounded bg-slate-500/15 px-1.5 py-0.5 text-[0.68rem] font-medium text-muted"
+                  :data-test="`entry-placeholder-badge-${entry.entryId}`"
+                >
+                  上游缺档占位
                 </span>
                 <span
                   v-if="entry.stagingStatus"
@@ -725,8 +733,10 @@ import {
   formatUpstreamMediaBadge,
   getUniqueManualLocalWorkId,
   isHistoricalNetMissingEntry,
+  isUpstreamMissingPlaceholder,
   parseTimestampMs,
-  stagingStatusText
+  stagingStatusText,
+  type RadarCartItem
 } from '../../utils/upstream-radar-formatters';
 
 const props = defineProps<{
@@ -737,6 +747,7 @@ const props = defineProps<{
   targetStagingBatchId: string;
   confirmingRemoveSubId: number | null;
   confirmingIgnoreAllMissing: boolean;
+  cartEntryIds?: ReadonlySet<number>;
 }>();
 
 const emit = defineEmits<{
@@ -746,6 +757,8 @@ const emit = defineEmits<{
   (e: 'cancel-remove-subscription'): void;
   (e: 'update:targetStagingBatchId', batchId: string): void;
   (e: 'update:confirmingIgnoreAllMissing', value: boolean): void;
+  (e: 'toggle-cart-entry', payload: { item: RadarCartItem; checked: boolean }): void;
+  (e: 'set-cart-entries', payload: { items: RadarCartItem[]; checked: boolean }): void;
   (e: 'enqueue-selected', entryIds: number[]): void;
   (e: 'enqueue-creator'): void;
   (e: 'ignore-before-order', cutoffOrder: number): void;
@@ -794,11 +807,40 @@ const hasHistoricalBacklogShortcut = computed(() => {
   );
 });
 
+function isEntryPlaceholder(entry: ReconciledUpstreamEntry): boolean {
+  return isUpstreamMissingPlaceholder(entry);
+}
+
+function toCartItem(entry: ReconciledUpstreamEntry): RadarCartItem {
+  const rec = props.reconciliation!;
+  return {
+    entryId: entry.entryId,
+    creatorId: rec.creatorId,
+    creatorName: rec.creatorName,
+    source: rec.source,
+    sourceOrderLabel: entry.sourceOrderLabel,
+    cleanTitle: entry.cleanTitle
+  };
+}
+
+function isEntryStagingChecked(entryId: number): boolean {
+  if (props.cartEntryIds) return props.cartEntryIds.has(entryId);
+  return Boolean(stagingSelectedIds[entryId]);
+}
+
 const eligibleNetMissingEntries = computed(() =>
   (props.reconciliation?.buckets.netMissing ?? []).filter((entry) => !entry.stagingStatus)
 );
+const autoSelectableNetMissingEntries = computed(() =>
+  eligibleNetMissingEntries.value.filter((entry) => !isEntryPlaceholder(entry))
+);
 const selectedStagingEntryIds = computed(() =>
-  eligibleNetMissingEntries.value.filter((entry) => Boolean(stagingSelectedIds[entry.entryId])).map((e) => e.entryId)
+  eligibleNetMissingEntries.value.filter((entry) => isEntryStagingChecked(entry.entryId)).map((e) => e.entryId)
+);
+const isAllAutoStagingSelected = computed(
+  () =>
+    autoSelectableNetMissingEntries.value.length > 0 &&
+    autoSelectableNetMissingEntries.value.every((entry) => isEntryStagingChecked(entry.entryId))
 );
 
 const rawActiveBucketEntries = computed<ReconciledUpstreamEntry[]>(() => {
@@ -1025,11 +1067,29 @@ function handleIgnoreBeforeEntry(cutoffOrder: number) {
   emit('ignore-before-order', cutoffOrder);
 }
 
+function handleToggleSingleStaging(entry: ReconciledUpstreamEntry, checked: boolean) {
+  if (!props.reconciliation) return;
+  if (props.cartEntryIds) {
+    emit('toggle-cart-entry', { item: toCartItem(entry), checked });
+  } else {
+    stagingSelectedIds[entry.entryId] = checked;
+  }
+}
+
 function toggleAllStagingEntries() {
-  const eligible = eligibleNetMissingEntries.value;
-  const allSelected = eligible.length > 0 && selectedStagingEntryIds.value.length === eligible.length;
-  for (const entry of eligible) {
-    stagingSelectedIds[entry.entryId] = !allSelected;
+  if (!props.reconciliation) return;
+  const eligible = autoSelectableNetMissingEntries.value;
+  if (eligible.length === 0) return;
+  const nextChecked = !isAllAutoStagingSelected.value;
+  if (props.cartEntryIds) {
+    emit('set-cart-entries', {
+      items: eligible.map((entry) => toCartItem(entry)),
+      checked: nextChecked
+    });
+  } else {
+    for (const entry of eligible) {
+      stagingSelectedIds[entry.entryId] = nextChecked;
+    }
   }
 }
 
@@ -1037,6 +1097,11 @@ function submitSelectedStaging() {
   const ids = [...selectedStagingEntryIds.value];
   if (ids.length === 0) return;
   emit('enqueue-selected', ids);
+}
+
+function submitWholeCreatorStaging() {
+  if (autoSelectableNetMissingEntries.value.length === 0) return;
+  emit('enqueue-creator');
 }
 
 function selectFilteredUniqueManualEntries() {
