@@ -5,7 +5,11 @@ import { DatabaseSync } from 'node:sqlite';
 import dotenv from 'dotenv';
 import { appConfig, environmentFile, repositoryRoot, supportedEnvironmentKeys, isEnvironmentValueRestorable } from '../config/env.js';
 import { isSameOrWithinPath } from '../utils/path-utils.js';
-import { ApplicationRecoveryService, waitForRecoveryCreates } from './application-recovery-core.js';
+import {
+  ApplicationRecoveryService,
+  computeRecoverySourceFingerprint,
+  waitForRecoveryCreates
+} from './application-recovery-core.js';
 import {
   assertStoragePersistentWritable,
   DatabaseOpenGuardError,
@@ -227,7 +231,14 @@ export async function checkAutomaticRecoveryPoint(): Promise<void> {
   const service = createApplicationRecoveryService();
   const status = service.getStatus();
   if (status.active) return;
-  const lastDaily = status.points.filter(point => point.reason === 'daily' && point.instanceId === service.config.instanceId)
+  const sourceFingerprint = computeRecoverySourceFingerprint(service.config);
+  const lastDaily = status.points
+    .filter(
+      point =>
+        point.reason === 'daily' &&
+        point.instanceId === service.config.instanceId &&
+        (point.sourceFingerprint === undefined || point.sourceFingerprint === sourceFingerprint)
+    )
     .reduce((latest, point) => Math.max(latest, Date.parse(point.completedAt)), 0);
   if (Date.now() - lastDaily < appConfig.backupAutomatic.intervalHours * 3_600_000) return;
   automaticRun = service.create('daily');

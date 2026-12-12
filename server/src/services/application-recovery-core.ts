@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
@@ -52,6 +53,7 @@ export interface RecoveryPoint {
   timings: { backupMs: number; validationMs: number; totalMs: number };
   bytes: number;
   storageSummary?: RecoveryStorageSummary;
+  sourceFingerprint?: string;
 }
 export interface RecoveryFailure { at: string; code: string; message: string }
 export interface RecoveryActive { id: string; startedAt: string; reason: RecoveryReason }
@@ -59,11 +61,98 @@ export class RecoveryPointError extends Error {
   constructor(public readonly code: string, message: string) { super(message); }
 }
 const format = 'cosgallery-application-recovery-v1';
-const localActive = new Map<string, RecoveryActive>();
-const localCreates = new Map<string, Promise<RecoveryPoint>>();
+
+interface RecoveryQueueEntry {
+  active: RecoveryActive;
+}
+
+interface RootRecoveryQueue {
+  tail: Promise<void>;
+  entries: RecoveryQueueEntry[];
+  coalescePromises: Map<string, Promise<RecoveryPoint>>;
+}
+
+const rootQueues = new Map<string, RootRecoveryQueue>();
 const localFailures = new Map<string, RecoveryFailure>();
+const pendingCreates = new Set<Promise<unknown>>();
+
+function normalizeRecoveryPathKey(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  let canonical = resolved;
+  try {
+    let cursor = resolved;
+    const suffix: string[] = [];
+    while (!fs.existsSync(cursor)) {
+      suffix.unshift(path.basename(cursor));
+      const parent = path.dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+    if (fs.existsSync(cursor)) {
+      canonical = path.join(fs.realpathSync(cursor), ...suffix);
+    }
+  } catch {
+    canonical = resolved;
+  }
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+}
+
+export function computeRecoverySourceFingerprint(config: ApplicationRecoveryConfig): string {
+  const payload = {
+    sourceDbPath: normalizeRecoveryPathKey(config.sourceDbPath),
+    privateRoot: config.privateRoot ? normalizeRecoveryPathKey(config.privateRoot) : null,
+    configFiles: config.configFiles
+      .map((file) => ({
+        label: file.label,
+        path: normalizeRecoveryPathKey(file.path)
+      }))
+      .sort((a, b) => a.label.localeCompare(b.label) || a.path.localeCompare(b.path))
+  };
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+function isCoalescableReason(reason: RecoveryReason): boolean {
+  return reason === 'daily' || reason === 'manual' || reason === 'maintenance';
+}
+
+function computeCoalesceKey(config: ApplicationRecoveryConfig, reason: RecoveryReason): string | null {
+  if (!isCoalescableReason(reason)) {
+    return null;
+  }
+  const payload = {
+    backupRoot: normalizeRecoveryPathKey(config.backupRoot),
+    instanceId: config.instanceId,
+    reason,
+    sourceFingerprint: computeRecoverySourceFingerprint(config),
+    configFilesRequired: config.configFiles
+      .map((file) => ({
+        label: file.label,
+        path: normalizeRecoveryPathKey(file.path),
+        required: Boolean(file.required)
+      }))
+      .sort((a, b) => a.label.localeCompare(b.label) || a.path.localeCompare(b.path)),
+    requiredPrivateFiles: [...(config.requiredPrivateFiles ?? [])].sort(),
+    forbiddenRoots: [...new Set(config.forbiddenRoots.map(normalizeRecoveryPathKey))].sort(),
+    configurationGaps: [...(config.configurationGaps ?? [])].sort(),
+    codeVersion: config.codeVersion,
+    requireDistinctMount: Boolean(config.requireDistinctMount),
+    automatic: config.automatic
+      ? {
+          enabled: Boolean(config.automatic.enabled),
+          intervalHours: config.automatic.intervalHours ?? 24,
+          retainDaily: config.automatic.retainDaily ?? 7,
+          retainWeekly: config.automatic.retainWeekly ?? 4
+        }
+      : null,
+    timeoutMs: config.timeoutMs ?? null
+  };
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
 export async function waitForRecoveryCreates(): Promise<void> {
-  await Promise.allSettled([...localCreates.values()]);
+  while (pendingCreates.size > 0) {
+    await Promise.allSettled([...pendingCreates]);
+  }
 }
 export function readRecoveryJson(filename: string): unknown {
   const stat = fs.lstatSync(filename);
@@ -106,6 +195,12 @@ function isRecoveryPoint(value: unknown, id: string): value is RecoveryPoint {
       return false;
     }
   }
+  if (
+    value.sourceFingerprint !== undefined &&
+    (typeof value.sourceFingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(value.sourceFingerprint))
+  ) {
+    return false;
+  }
   return object(value.configuration) && typeof value.configuration.complete === 'boolean' && stringList(value.configuration.gaps)
     && object(value.validation) && value.validation.integrity === 'ok' && value.validation.foreignKeys === 0
     && finiteNonnegative(value.validation.tables) && Number.isSafeInteger(value.validation.tables) && value.validation.tables > 0
@@ -133,12 +228,73 @@ function parseWorkerResult(output: string): RecoveryPoint {
   if (!result.point) throw new RecoveryPointError('RECOVERY_WORKER_FAILED', '恢复点后台进程未正常完成；已有成功恢复点保持。');
   return result.point;
 }
+function spawnRecoveryWorker(config: ApplicationRecoveryConfig, reason: RecoveryReason): Promise<RecoveryPoint> {
+  return new Promise<RecoveryPoint>((resolve, reject) => {
+    const child = spawn(process.execPath, workerArgs(), {
+      detached: process.platform === 'win32' ? false : true,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+    const decoder = new StringDecoder('utf8');
+    let output = '';
+    let outputBytes = 0;
+    let outputTruncated = false;
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const pid = child.pid;
+      const killPromise = pid ? killProcessTree(pid).catch(() => undefined) : Promise.resolve();
+      void killPromise.finally(() => {
+        try { child.kill('SIGKILL'); } catch { /* Already exited. */ }
+        child.stdout.destroy();
+        child.stderr.destroy();
+        reject(new RecoveryPointError('RECOVERY_TIMEOUT', '恢复点生成超时，未完成产物不会发布。'));
+      });
+    }, config.timeoutMs ?? 15 * 60_000);
+    timer.unref?.();
+    child.stdout.on('data', (rawChunk: Buffer | string) => {
+      if (outputTruncated) return;
+      const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk, 'utf8');
+      if (outputBytes + chunk.length <= MAX_RECOVERY_WORKER_STDOUT_BYTES) {
+        outputBytes += chunk.length;
+        output += decoder.write(chunk);
+      } else {
+        const remaining = Math.max(0, MAX_RECOVERY_WORKER_STDOUT_BYTES - outputBytes);
+        if (remaining > 0) {
+          outputBytes += remaining;
+          output += decoder.write(chunk.subarray(0, remaining));
+        }
+        outputTruncated = true;
+      }
+    });
+    // Never forward worker stderr: SQLite or filesystem messages can contain private paths.
+    child.stderr.resume();
+    child.on('error', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new RecoveryPointError('RECOVERY_WORKER_FAILED', '无法启动恢复点后台进程。'));
+    });
+    child.on('close', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      output += decoder.end();
+      try { resolve(parseWorkerResult(output)); } catch (error) { reject(error); }
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(JSON.stringify({ config, reason }));
+  });
+}
+
 export class ApplicationRecoveryService {
   constructor(readonly config: ApplicationRecoveryConfig) {}
   getStatus() {
     const points = readRecoveryPoints(this.config.backupRoot);
-    let active: RecoveryActive | null = localActive.get(path.resolve(this.config.backupRoot)) ?? null;
-    let lastFailure: RecoveryFailure | null = localFailures.get(path.resolve(this.config.backupRoot)) ?? null;
+    const rootKey = normalizeRecoveryPathKey(this.config.backupRoot);
+    let active: RecoveryActive | null = rootQueues.get(rootKey)?.entries[0]?.active ?? null;
+    let lastFailure: RecoveryFailure | null = localFailures.get(rootKey) ?? null;
     try {
       const owner = readRecoveryJson(path.join(this.config.backupRoot, '.recovery-lock', 'owner.json')) as RecoveryActive & LockOwnerDescriptor;
       const staleAfterMs = Math.max(this.config.timeoutMs ?? 15 * 60_000, 15 * 60_000);
@@ -152,71 +308,88 @@ export class ApplicationRecoveryService {
     return { backupRoot: this.config.backupRoot, automatic: { enabled: false, intervalHours: 24, retainDaily: 7, retainWeekly: 4, ...this.config.automatic }, active, latestSuccess: points[0] ?? null, points, lastFailure };
   }
   create(reason: RecoveryReason): Promise<RecoveryPoint> {
-    const key = path.resolve(this.config.backupRoot);
-    const pending = localCreates.get(key);
-    if (pending) return pending;
-    localActive.set(key, { id: 'starting', startedAt: new Date().toISOString(), reason });
-    const promise = new Promise<RecoveryPoint>((resolve, reject) => {
-      const child = spawn(process.execPath, workerArgs(), {
-        detached: process.platform === 'win32' ? false : true,
-        windowsHide: true,
-        stdio: ['pipe', 'pipe', 'pipe']
-      });
-      const decoder = new StringDecoder('utf8');
-      let output = '';
-      let outputBytes = 0;
-      let outputTruncated = false;
-      let settled = false;
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        const pid = child.pid;
-        const killPromise = pid ? killProcessTree(pid).catch(() => undefined) : Promise.resolve();
-        void killPromise.finally(() => {
-          try { child.kill('SIGKILL'); } catch { /* Already exited. */ }
-          child.stdout.destroy();
-          child.stderr.destroy();
-          reject(new RecoveryPointError('RECOVERY_TIMEOUT', '恢复点生成超时，未完成产物不会发布。'));
+    const rootKey = normalizeRecoveryPathKey(this.config.backupRoot);
+    const coalesceKey = computeCoalesceKey(this.config, reason);
+    let queue = rootQueues.get(rootKey);
+    if (queue && coalesceKey) {
+      const pending = queue.coalescePromises.get(coalesceKey);
+      if (pending) return pending;
+    }
+    if (!queue) {
+      queue = {
+        tail: Promise.resolve(),
+        entries: [],
+        coalescePromises: new Map()
+      };
+      rootQueues.set(rootKey, queue);
+    }
+
+    const activeQueue = queue;
+    const entry: RecoveryQueueEntry = {
+      active: { id: 'starting', startedAt: new Date().toISOString(), reason }
+    };
+    const isImmediatelyRunning = activeQueue.entries.length === 0;
+    activeQueue.entries.push(entry);
+
+    const previousTail = activeQueue.tail;
+    let releaseTail!: () => void;
+    activeQueue.tail = new Promise<void>((resolve) => {
+      releaseTail = resolve;
+    });
+
+    const configSnapshot: ApplicationRecoveryConfig = {
+      ...this.config,
+      configFiles: this.config.configFiles.map((file) => ({ ...file })),
+      requiredPrivateFiles: this.config.requiredPrivateFiles ? [...this.config.requiredPrivateFiles] : undefined,
+      forbiddenRoots: [...this.config.forbiddenRoots],
+      configurationGaps: this.config.configurationGaps ? [...this.config.configurationGaps] : undefined,
+      automatic: this.config.automatic ? { ...this.config.automatic } : undefined
+    };
+
+    const execute = async (): Promise<RecoveryPoint> => {
+      if (!isImmediatelyRunning) {
+        await previousTail;
+        entry.active = { id: 'starting', startedAt: new Date().toISOString(), reason };
+      }
+      try {
+        const point = await spawnRecoveryWorker(configSnapshot, reason);
+        localFailures.delete(rootKey);
+        return point;
+      } catch (error) {
+        localFailures.set(rootKey, {
+          at: new Date().toISOString(),
+          code: error instanceof RecoveryPointError ? error.code : 'RECOVERY_FAILED',
+          message:
+            error instanceof RecoveryPointError
+              ? error.message
+              : '恢复点生成失败，已有成功恢复点保持。'
         });
-      }, this.config.timeoutMs ?? 15 * 60_000);
-      timer.unref?.();
-      child.stdout.on('data', (rawChunk: Buffer | string) => {
-        if (outputTruncated) return;
-        const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk, 'utf8');
-        if (outputBytes + chunk.length <= MAX_RECOVERY_WORKER_STDOUT_BYTES) {
-          outputBytes += chunk.length;
-          output += decoder.write(chunk);
-        } else {
-          const remaining = Math.max(0, MAX_RECOVERY_WORKER_STDOUT_BYTES - outputBytes);
-          if (remaining > 0) {
-            outputBytes += remaining;
-            output += decoder.write(chunk.subarray(0, remaining));
-          }
-          outputTruncated = true;
+        throw error;
+      } finally {
+        const index = activeQueue.entries.indexOf(entry);
+        if (index >= 0) {
+          activeQueue.entries.splice(index, 1);
         }
-      });
-      // Never forward worker stderr: SQLite or filesystem messages can contain private paths.
-      child.stderr.resume();
-      child.on('error', () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(new RecoveryPointError('RECOVERY_WORKER_FAILED', '无法启动恢复点后台进程。'));
-      });
-      child.on('close', () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        output += decoder.end();
-        try { resolve(parseWorkerResult(output)); } catch (error) { reject(error); }
-      });
-      child.stdin.on('error', () => {});
-      child.stdin.end(JSON.stringify({ config: this.config, reason }));
-    }).then(point => { localFailures.delete(key); return point; }, error => {
-      localFailures.set(key, { at: new Date().toISOString(), code: error instanceof RecoveryPointError ? error.code : 'RECOVERY_FAILED', message: error instanceof RecoveryPointError ? error.message : '恢复点生成失败，已有成功恢复点保持。' });
-      throw error;
-    }).finally(() => { localActive.delete(key); localCreates.delete(key); });
-    localCreates.set(key, promise);
+        if (coalesceKey && activeQueue.coalescePromises.get(coalesceKey) === promise) {
+          activeQueue.coalescePromises.delete(coalesceKey);
+        }
+        pendingCreates.delete(promise);
+        if (
+          activeQueue.entries.length === 0 &&
+          activeQueue.coalescePromises.size === 0 &&
+          rootQueues.get(rootKey) === activeQueue
+        ) {
+          rootQueues.delete(rootKey);
+        }
+        releaseTail();
+      }
+    };
+
+    const promise = execute();
+    pendingCreates.add(promise);
+    if (coalesceKey) {
+      activeQueue.coalescePromises.set(coalesceKey, promise);
+    }
     return promise;
   }
   createSync(reason: RecoveryReason): RecoveryPoint {
