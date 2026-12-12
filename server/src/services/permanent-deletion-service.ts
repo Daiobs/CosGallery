@@ -11,7 +11,13 @@ import {
 import { folderRepository, postRepository } from '../db/repositories.js';
 import { databaseManager, runInWriteTransaction } from '../db/database.js';
 import {
-  assertLegacyPostUnowned, readLegacyPostTarget, requireCurrentTarget, targetChanged, type LegacyPostTarget
+  assertLegacyPostTrashDeletePrecondition,
+  assertLegacyPostUnowned,
+  readLegacyPostTarget,
+  requireCurrentTarget,
+  targetChanged,
+  type LegacyPostTarget,
+  type LegacyPostTrashDeletePrecondition
 } from '../db/legacy-post-removal.js';
 import { tableExists, tableHasColumn } from '../db/schema-compat.js';
 import {
@@ -1097,14 +1103,21 @@ export class PermanentDeletionService {
     }
   }
 
-  async deletePost(postId: number, aliasImageId?: number): Promise<{ id: number; folderSlug: string } | null> {
+  async deletePost(
+    postId: number,
+    aliasImageId?: number,
+    precondition?: LegacyPostTrashDeletePrecondition
+  ): Promise<{ id: number; folderSlug: string } | null> {
     shutdownCoordinator.assertNotDraining('permanent post deletion');
     const expected = readLegacyPostTarget(databaseManager.connection, postId);
     if (aliasImageId != null && !expected?.members.some(member => member.id === aliasImageId)) throw targetChanged();
+    if (expected && precondition) {
+      assertLegacyPostTrashDeletePrecondition(expected, precondition);
+    }
     return maintenanceOperationLock.runExclusive(() => runWithAdmissionBarrier(databaseManager.connection, async () => {
       const volumeReports = new Map<number, VolumeDeletionRecoveryReport>();
       await this.recoverPendingDeletionsInternal(undefined, undefined, { collectReports: volumeReports });
-      return this.deletePostInternal(expected, volumeReports);
+      return this.deletePostInternal(expected, volumeReports, precondition);
     }));
   }
 
@@ -1764,7 +1777,8 @@ export class PermanentDeletionService {
 
   private async deletePostInternal(
     expected?: LegacyPostTarget,
-    volumeReports?: ReadonlyMap<number, VolumeDeletionRecoveryReport>
+    volumeReports?: ReadonlyMap<number, VolumeDeletionRecoveryReport>,
+    precondition?: LegacyPostTrashDeletePrecondition
   ): Promise<{ id: number; folderSlug: string } | null> {
     shutdownCoordinator.assertNotDraining('permanent post deletion');
     if (storageService.getState().usingInMemoryDatabase) {
@@ -1782,6 +1796,12 @@ export class PermanentDeletionService {
     }
     if (info) assertVolumeWritable(info);
     this.assertNoPendingPostRecovery(folderVolumeId, volumeReports?.get(folderVolumeId));
+    if (precondition) {
+      const live = readLegacyPostTarget(db, expected.post.id);
+      if (live) {
+        assertLegacyPostTrashDeletePrecondition(live, precondition);
+      }
+    }
     const current = requireCurrentTarget(db, expected.post.id, expected);
     const { post } = current;
     const preflight = libraryIdentityService.preflight({
@@ -1826,6 +1846,12 @@ export class PermanentDeletionService {
     // and offline volume recovery tracking always see pending single-Post deletions (RFC §7.1 #2).
     assertVolumeWritableForCommitSync(db, folderVolumeId);
     runInWriteTransaction(db, 'record_legacy_post_removal', () => {
+      if (precondition) {
+        const live = readLegacyPostTarget(db, post.id);
+        if (live) {
+          assertLegacyPostTrashDeletePrecondition(live, precondition);
+        }
+      }
       assertLegacyPostUnowned(db, requireCurrentTarget(db, post.id, expected), { permanent: true });
       this.recordPostRemovalOperation({
         operationId,
@@ -1861,6 +1887,12 @@ export class PermanentDeletionService {
         prepared.add(directory);
       }
       assertVolumeWritableForCommitSync(db, folderVolumeId);
+      if (precondition) {
+        const live = readLegacyPostTarget(db, post.id);
+        if (live) {
+          assertLegacyPostTrashDeletePrecondition(live, precondition);
+        }
+      }
       assertLegacyPostUnowned(db, requireCurrentTarget(db, post.id, expected), { permanent: true });
       if (this.postJournalState(journal)?.state !== 'executing') throw targetChanged();
       for (const [targetIndex, target] of targets.entries()) {
@@ -1888,6 +1920,12 @@ export class PermanentDeletionService {
       committing = true;
       deleted = runInWriteTransaction(db, 'commit_legacy_post_removal', () => {
         if (this.postJournalState(journal)?.state !== 'executing') throw postRecoveryPending();
+        if (precondition) {
+          const live = readLegacyPostTarget(db, post.id);
+          if (live) {
+            assertLegacyPostTrashDeletePrecondition(live, precondition);
+          }
+        }
         const result = postRepository.deletePostAndImages(post.id, expected);
         if (!result) throw targetChanged();
         this.commitPostJournal(journal);
@@ -2217,7 +2255,7 @@ export class PermanentDeletionService {
   }
 
   private resolvePostOperationVolumeId(
-    operationId: string,
+    _operationId: string,
     postId: number,
     explicitVolumeId?: number | null,
     payloadJson?: string
@@ -2239,7 +2277,7 @@ export class PermanentDeletionService {
     if (post) {
       return this.resolveFolderVolumeId(post.folder_id);
     }
-    return this.resolveWorkOperationVolumeId(operationId, postId);
+    return PRIMARY_VOLUME_ID;
   }
 
   private async reconcileUnjournaledOperations(
@@ -2511,7 +2549,7 @@ export class PermanentDeletionService {
         const msg = sanitizeRecoveryFailureMessage(error);
         try {
           db.prepare('UPDATE removal_operations SET error=?,updated_at=? WHERE operation_id=?')
-            .run(String(error), new Date().toISOString(), operation.operation_id);
+            .run(msg, new Date().toISOString(), operation.operation_id);
         } catch (updateError) {
           log.error('Failed to record pending deletion cleanup error', {
             operationId: operation.operation_id,

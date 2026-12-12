@@ -1594,6 +1594,7 @@
     "legacyErrors": {
       "ownership": "No se han podido confirmar la asociación de la publicación o sus rutas. Conserva los archivos y revisa la relación con la obra.",
       "changed": "La publicación o sus asociaciones han cambiado. Comprueba el estado actual de la publicación y los archivos.",
+      "trashStateChanged": "Este elemento de la papelera fue restaurado, movido de nuevo a la papelera o modificado en otro lugar. Actualiza la papelera y revísalo antes de volver a eliminarlo.",
       "recoveryPending": "La eliminación se detuvo. Quedan archivos por restaurar. Conserva los archivos actuales y los de cuarentena y revisa los conflictos de restauración.",
       "managedRemoval": "La publicación está asociada a una obra o tiene historial de archivos en la papelera. Conserva los archivos y revisa ambos registros.",
       "managedRestore": "Para restaurar la publicación, comprueba y usa el registro de la obra o del archivo correspondiente en la papelera.",

@@ -31,7 +31,7 @@
           class="removal-button removal-danger-outline"
           type="button"
           :disabled="selectedCount === 0 || processing"
-          @click="permanentConfirmOpen = true"
+          @click="openPermanentDeleteConfirm"
         >
           {{ t('trashPage.deleteButton') }}
         </button>
@@ -188,7 +188,7 @@
       :cancel-label="t('common.cancel')"
       :loading-label="t('trashPage.deleteDialog.loading')"
       :loading="processing"
-      @cancel="permanentConfirmOpen = false"
+      @cancel="closePermanentDeleteConfirm"
       @confirm="processSelection('delete')"
     >
       <template #details>
@@ -208,6 +208,7 @@ import { RouterLink } from 'vue-router';
 import WorkTrashSection from '../components/WorkTrashSection.vue';
 import MediaTrashSection from '../components/MediaTrashSection.vue';
 import { deleteImage, restoreImage } from '../api/gallery';
+import { RequestError } from '../api/http';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
 import EmptyState from '../components/EmptyState.vue';
 import ErrorState from '../components/ErrorState.vue';
@@ -219,7 +220,7 @@ import { useFoldersStore } from '../stores/folders';
 import { useLikesStore } from '../stores/likes';
 import { useMomentsStore } from '../stores/moments';
 import { useTrashStore } from '../stores/trash';
-import type { TrashItem } from '../types/api';
+import type { DeletePostPrecondition, TrashItem } from '../types/api';
 import { resolveDisplayCaption } from '../utils/caption';
 import { formatFolderTitle } from '../utils/folder-titles';
 import { legacyPostFailureKey } from '../utils/legacy-post-removal';
@@ -239,6 +240,7 @@ function trashChanged() {
   void mediaTrash.value?.reload();
 }
 const selectedIds = ref<number[]>([]);
+const pendingDeletePreconditions = ref<Record<number, DeletePostPrecondition>>({});
 const actionError = ref<string | null>(null);
 const itemErrorKeys = ref<Record<number, string>>({});
 const processing = ref(false);
@@ -346,9 +348,60 @@ function refreshVisibleDataInBackground() {
   });
 }
 
+function buildTrashDeletePrecondition(item: TrashItem | undefined): DeletePostPrecondition {
+  const precondition: DeletePostPrecondition = { expectTrashed: true };
+  if (typeof item?.trashedAt === 'string' && item.trashedAt.trim().length > 0) {
+    precondition.expectedTrashedAt = item.trashedAt;
+  }
+  if (typeof item?.memberFingerprint === 'string' && item.memberFingerprint.trim().length > 0) {
+    precondition.expectedMemberFingerprint = item.memberFingerprint;
+  }
+  return precondition;
+}
+
+function openPermanentDeleteConfirm() {
+  if (selectedIds.value.length === 0 || processing.value) {
+    return;
+  }
+  const itemById = new Map(trashStore.items.map((item) => [item.id, item]));
+  const snapshot: Record<number, DeletePostPrecondition> = {};
+  for (const id of selectedIds.value) {
+    snapshot[id] = buildTrashDeletePrecondition(itemById.get(id));
+  }
+  pendingDeletePreconditions.value = snapshot;
+  permanentConfirmOpen.value = true;
+}
+
+function closePermanentDeleteConfirm() {
+  permanentConfirmOpen.value = false;
+  pendingDeletePreconditions.value = {};
+}
+
+function resolveTrashFailureKey(error: unknown): string {
+  if (
+    error instanceof RequestError &&
+    error.payload &&
+    typeof error.payload === 'object' &&
+    'code' in error.payload &&
+    error.payload.code === 'LEGACY_POST_TRASH_STATE_CHANGED'
+  ) {
+    return 'mediaRemoval.legacyErrors.trashStateChanged';
+  }
+  return legacyPostFailureKey(error);
+}
+
 async function processSelection(action: 'restore' | 'delete') {
   const ids = [...selectedIds.value];
   if (processing.value || !ids.length) return;
+
+  const itemById = new Map(trashStore.items.map((item) => [item.id, item]));
+  const deleteTargets =
+    action === 'delete'
+      ? ids.map((id) => ({
+          id,
+          precondition: pendingDeletePreconditions.value[id] ?? buildTrashDeletePrecondition(itemById.get(id))
+        }))
+      : [];
 
   processing.value = true;
   actionError.value = null;
@@ -356,17 +409,25 @@ async function processSelection(action: 'restore' | 'delete') {
   const succeeded: number[] = [];
   let failedCount = 0;
 
-  for (const id of ids) {
-    try {
-      if (action === 'restore') {
+  if (action === 'restore') {
+    for (const id of ids) {
+      try {
         await restoreImage(id);
-      } else {
-        await deleteImage(id);
+        succeeded.push(id);
+      } catch (error) {
+        itemErrorKeys.value[id] = resolveTrashFailureKey(error);
+        failedCount += 1;
       }
-      succeeded.push(id);
-    } catch (error) {
-      itemErrorKeys.value[id] = legacyPostFailureKey(error);
-      failedCount += 1;
+    }
+  } else {
+    for (const target of deleteTargets) {
+      try {
+        await deleteImage(target.id, target.precondition);
+        succeeded.push(target.id);
+      } catch (error) {
+        itemErrorKeys.value[target.id] = resolveTrashFailureKey(error);
+        failedCount += 1;
+      }
     }
   }
 
@@ -384,6 +445,7 @@ async function processSelection(action: 'restore' | 'delete') {
   processing.value = false;
   restoreConfirmOpen.value = false;
   permanentConfirmOpen.value = false;
+  pendingDeletePreconditions.value = {};
 
   if (succeeded.length > 0) {
     refreshVisibleDataInBackground();

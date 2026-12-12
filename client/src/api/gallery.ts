@@ -34,6 +34,7 @@ import type {
   StoriesModeSetting,
   ViewerAccessMode,
   DeleteImageResult,
+  DeletePostPrecondition,
   FeedMode,
   FolderImageOrder,
   FolderImageOrderDefaultSetting,
@@ -671,8 +672,23 @@ export function restoreImage(id: number) {
   });
 }
 
-export function deleteImage(id: number) {
-  return requestJson<DeleteImageResult>(`/api/posts/${id}`, {
+export function deleteImage(id: number, precondition?: DeletePostPrecondition) {
+  const params = new URLSearchParams();
+  if (precondition?.expectTrashed) {
+    params.set('expectTrashed', '1');
+  }
+  if (typeof precondition?.expectedTrashedAt === 'string' && precondition.expectedTrashedAt.trim().length > 0) {
+    params.set('expectedTrashedAt', precondition.expectedTrashedAt.trim());
+  }
+  if (
+    typeof precondition?.expectedMemberFingerprint === 'string' &&
+    precondition.expectedMemberFingerprint.trim().length > 0
+  ) {
+    params.set('expectedMemberFingerprint', precondition.expectedMemberFingerprint.trim());
+  }
+  const query = params.toString();
+  const url = query ? `/api/posts/${id}?${query}` : `/api/posts/${id}`;
+  return requestJson<DeleteImageResult>(url, {
     method: 'DELETE'
   });
 }

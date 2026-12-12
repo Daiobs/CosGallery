@@ -6,7 +6,11 @@ import { getAppearance, saveAppearance } from '../services/appearance-service.js
 import { AUTH_PASSWORD_MAX_LENGTH, AUTH_PASSWORD_MIN_LENGTH, authService } from '../services/auth-service.js';
 import { ARCHIVE_CATALOG_INBOX_ROOT_SETTING_KEY } from '../constants/app-setting-keys.js';
 import { databaseManager } from '../db/database.js';
-import { appSettingsRepository, maintenanceRepository, scanRunRepository } from '../db/repositories.js';
+import { appSettingsRepository, maintenanceRepository, postRepository, scanRunRepository } from '../db/repositories.js';
+import {
+  readLegacyPostMemberFingerprints,
+  type LegacyPostTrashDeletePrecondition
+} from '../db/legacy-post-removal.js';
 import { volumeRegistryService } from '../services/volume-registry-service.js';
 import {
   ArchiveCatalogPipelineService,
@@ -57,6 +61,7 @@ import {
 } from '../services/folder-share-service.js';
 import { ReelQueueExpiredError } from '../services/reel-queue.js';
 import { galleryService } from '../services/gallery-service.js';
+import { permanentDeletionService } from '../services/permanent-deletion-service.js';
 import { ReelPlaybackError, resolveReelPlayback, resolveReelMediaPlayback, resolveGalleryMediaPlayback } from '../services/reel-playback-service.js';
 import { serveReelMedia, serveReelPreview } from './reel-media.js';
 import { SourceIndexOutdatedError } from '../utils/derivative-version.js';
@@ -1637,7 +1642,20 @@ router.delete(['/collections/:slug/posts/:id', '/collections/:slug/images/:id'],
 
 router.get('/trash/images', requireCapability('canDeleteMedia', 'Admin access is required.'), (request, response) => {
   const query = paginationQuerySchema.parse(request.query);
-  response.json(galleryService.getTrashImages(query.page, query.limit));
+  const payload = galleryService.getTrashImages(query.page, query.limit);
+  if (payload.items.length > 0) {
+    const fingerprints = readLegacyPostMemberFingerprints(
+      databaseManager.connection,
+      payload.items.map((item) => item.id)
+    );
+    for (const item of payload.items) {
+      const memberFingerprint = fingerprints.get(item.id);
+      if (memberFingerprint !== undefined) {
+        (item as typeof item & { memberFingerprint?: string }).memberFingerprint = memberFingerprint;
+      }
+    }
+  }
+  response.json(payload);
 });
 
 router.get('/posts/:id/summary', (request, response) => {
@@ -2360,12 +2378,64 @@ router.post(['/posts/:id/restore', '/images/:id/restore'], requireCapability('ca
   });
 });
 
+const deletePostPreconditionQuerySchema = z.object({
+  expectTrashed: z.preprocess((value) => {
+    if (value === undefined || value === null || value === '') {
+      return undefined;
+    }
+    if (value === true || value === 'true' || value === '1' || value === 1) {
+      return true;
+    }
+    if (value === false || value === 'false' || value === '0' || value === 0) {
+      return false;
+    }
+    return value;
+  }, z.boolean().optional()),
+  expectedTrashedAt: z.string().trim().min(1).max(128).optional(),
+  expectedMemberFingerprint: z.string().trim().regex(/^[0-9a-f]{64}$/i).optional()
+}).superRefine((query, context) => {
+  if (query.expectTrashed === false && (query.expectedTrashedAt !== undefined || query.expectedMemberFingerprint !== undefined)) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'Trash delete preconditions require expectTrashed=1.',
+      path: ['expectTrashed']
+    });
+  }
+});
+
 router.delete(['/posts/:id', '/images/:id'], requireCapability('canDeleteMedia', 'Admin access is required.'), async (request, response) => {
   const params = imageIdSchema.parse(request.params);
+  const query = deletePostPreconditionQuerySchema.parse(request.query);
   const isLegacyImageAlias = /^\/images\//i.test(request.path);
+  const hasTrashPrecondition =
+    query.expectTrashed === true
+    || query.expectedTrashedAt !== undefined
+    || query.expectedMemberFingerprint !== undefined;
   let deleted: Awaited<ReturnType<typeof galleryService.deleteImage>>;
   try {
-    deleted = await galleryService.deleteImage(params.id, { isLegacyImageAlias });
+    if (!hasTrashPrecondition) {
+      deleted = await galleryService.deleteImage(params.id, { isLegacyImageAlias });
+    } else if (!storageService.getState().libraryAvailable || scannerService.isLibraryRebuildRequired()) {
+      deleted = null;
+    } else {
+      const post = isLegacyImageAlias ? postRepository.findByImageId(params.id) : postRepository.findById(params.id);
+      if (!post) {
+        deleted = null;
+      } else {
+        const precondition: LegacyPostTrashDeletePrecondition = {
+          expectTrashed: query.expectTrashed === true || query.expectedTrashedAt !== undefined,
+          ...(query.expectedTrashedAt !== undefined ? { expectedTrashedAt: query.expectedTrashedAt } : {}),
+          ...(query.expectedMemberFingerprint !== undefined
+            ? { expectedMemberFingerprint: query.expectedMemberFingerprint.toLowerCase() }
+            : {})
+        };
+        deleted = await permanentDeletionService.deletePost(
+          post.id,
+          isLegacyImageAlias ? params.id : undefined,
+          precondition
+        );
+      }
+    }
   } catch (error) {
     if (error instanceof VolumeAvailabilityError) {
       response.status(error.status).json(error.toResponseBody());

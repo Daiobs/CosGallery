@@ -1594,6 +1594,7 @@
     "legacyErrors": {
       "ownership": "The post’s ownership or file paths are uncertain. Keep the files and check the work association.",
       "changed": "The post or its associations changed. Check the current status of the post and files.",
+      "trashStateChanged": "This trash item was restored, re-trashed, or modified elsewhere. Refresh Trash and review before deleting again.",
       "recoveryPending": "Deletion stopped. Some files still need recovery. Keep the current and quarantined files and check for recovery conflicts.",
       "managedRemoval": "This post has a work association or media trash history. Keep the files and check the work and media records.",
       "managedRestore": "Check the matching work or media trash record before restoring this post.",
