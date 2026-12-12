@@ -10,7 +10,7 @@ import { WorkIdentityService } from './work-identity-service.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { ArchiveLocalFulfillmentService, fulfillmentValidSql } from './archive-local-fulfillment-service.js';
 import { invalidateUpstreamRadarCache } from './upstream/upstream-radar-service.js';
-import { SafeArchiveUnpacker } from './upstream/safe-archive-unpacker.js';
+import { recordUpstreamCleanupFallbackFailure, SafeArchiveUnpacker } from './upstream/safe-archive-unpacker.js';
 import { runInWriteTransaction } from '../db/database.js';
 import { assertPathNotRemoved, assertWorkNotRemoved } from './work-removal-guards.js';
 import { SourceEvidenceService } from './source-evidence-service.js';
@@ -517,10 +517,7 @@ export class LocalFolderAdmissionService {
     } catch (error) {
       // Independent post-completion cleanup must NEVER revert or fail a completed admission.
       try {
-        const detail = (error instanceof Error ? error.message : String(error)).slice(0, 1000);
-        this.db
-          .prepare("UPDATE upstream_unpack_jobs SET cleanup_status = 'failed', cleanup_error = ?, updated_at = ? WHERE id = ?")
-          .run(detail, new Date().toISOString(), origin.unpackJobId);
+        recordUpstreamCleanupFallbackFailure(this.db, origin.unpackJobId, error, [liveGalleryRoot]);
       } catch {
         // Ignore secondary failure while recording cleanup error.
       }
