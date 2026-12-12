@@ -1113,11 +1113,25 @@ export function searchVisiblePostMatches(
   return matches;
 }
 
+function hasNonAsciiCasedChar(value: string): boolean {
+  for (const ch of value) {
+    if ((ch.codePointAt(0) ?? 0) > 0x7f && ch.toLocaleUpperCase() !== ch.toLocaleLowerCase()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function resolveSearchMatchedMembers(
   database: DatabaseSync,
   query: string,
   pageMatches: ReadonlyArray<MediaSearchMatch>,
-  hydratedPosts: ReadonlyArray<{ id: number; mediaItems?: ReadonlyArray<{ imageId: number; position: number }> }>
+  hydratedPosts: ReadonlyArray<{
+    id: number;
+    itemCount?: number;
+    mediaCount?: number;
+    mediaItems?: ReadonlyArray<{ imageId: number; position: number }>;
+  }>
 ): Map<number, SearchMatchedMember> {
   const result = new Map<number, SearchMatchedMember>();
   const normalizedQuery = normalizeSearchQuery(query);
@@ -1139,7 +1153,16 @@ export function resolveSearchMatchedMembers(
       continue;
     }
     const post = postById.get(match.postId);
-    if (!post || !post.mediaItems || post.mediaItems.length <= 1) {
+    if (!post) {
+      continue;
+    }
+    const knownCount =
+      typeof post.mediaCount === 'number' && Number.isFinite(post.mediaCount)
+        ? post.mediaCount
+        : typeof post.itemCount === 'number' && Number.isFinite(post.itemCount)
+          ? post.itemCount
+          : post.mediaItems?.length;
+    if (knownCount !== undefined && knownCount <= 1) {
       continue;
     }
     tokenIndicesByPostId.set(match.postId, match.memberMatchedTokenIndices);
@@ -1155,96 +1178,207 @@ export function resolveSearchMatchedMembers(
     ? 'AND NOT EXISTS (SELECT 1 FROM media_trash_entries AS m WHERE m.image_id = i.id AND m.active = 1)'
     : '';
 
-  const rows = database
-    .prepare(
-      `
-      SELECT
-        pi.post_id AS postId,
-        pi.position AS position,
-        i.id AS imageId,
-        i.filename AS filename,
-        COALESCE(d.camera_make, '') AS cameraMake,
-        COALESCE(d.camera_model, '') AS cameraModel,
-        COALESCE(d.lens_model, '') AS lensModel
-      FROM json_each(?) AS p
-      CROSS JOIN post_items AS pi ON pi.post_id = CAST(p.value AS INTEGER)
-      CROSS JOIN images AS i ON i.id = pi.image_id
-      LEFT JOIN image_search_exif AS e ON e.image_id = i.id
-      LEFT JOIN search_exif_dict AS d ON d.id = e.exif_dict_id
-      WHERE i.is_deleted = 0
-        AND i.is_trashed = 0
-        ${activeMediaTrashClause}
-      ORDER BY pi.post_id ASC, pi.position ASC, i.id ASC
-      `
-    )
-    .all(JSON.stringify(targetPostIds)) as Array<{
-      postId: number;
-      position: number;
-      imageId: number;
-      filename: string;
-      cameraMake: string;
-      cameraModel: string;
-      lensModel: string;
-    }>;
-
-  const visibleRowsByPostId = new Map<number, typeof rows>();
-  for (const row of rows) {
-    let list = visibleRowsByPostId.get(row.postId);
-    if (!list) {
-      list = [];
-      visibleRowsByPostId.set(row.postId, list);
-    }
-    list.push(row);
-  }
-
-  for (const postId of targetPostIds) {
-    const visibleRows = visibleRowsByPostId.get(postId);
-    if (!visibleRows || visibleRows.length <= 1) {
-      continue;
-    }
-
-    const post = postById.get(postId);
-    const hydratedMediaIds = new Set((post?.mediaItems ?? []).map((item) => item.imageId));
-    const requiredTokenIndices = tokenIndicesByPostId.get(postId);
-    if (!requiredTokenIndices || requiredTokenIndices.length === 0) {
-      continue;
-    }
-
-    for (let visibleIndex = 0; visibleIndex < visibleRows.length; visibleIndex += 1) {
-      const row = visibleRows[visibleIndex]!;
-      if (!hydratedMediaIds.has(row.imageId)) {
-        continue;
+  let needsUnicodeCaseFold = false;
+  if (normalizedTokens.length <= MAX_BITMASK_TOKENS) {
+    const usedTokenIndices = new Set<number>();
+    for (const indices of tokenIndicesByPostId.values()) {
+      for (const idx of indices) {
+        usedTokenIndices.add(idx);
       }
-
-      const filenameLc = row.filename.toLocaleLowerCase();
-      const cameraMakeLc = row.cameraMake.toLocaleLowerCase();
-      const cameraModelLc = row.cameraModel.toLocaleLowerCase();
-      const lensModelLc = row.lensModel.toLocaleLowerCase();
-
-      let satisfiesAll = true;
-      for (const tokenIdx of requiredTokenIndices) {
-        const token = normalizedTokens[tokenIdx];
-        if (!token) continue;
-        if (
-          !filenameLc.includes(token) &&
-          !cameraMakeLc.includes(token) &&
-          !cameraModelLc.includes(token) &&
-          !lensModelLc.includes(token)
-        ) {
-          satisfiesAll = false;
-          break;
-        }
-      }
-
-      if (satisfiesAll) {
-        result.set(postId, {
-          matchedMediaId: row.imageId,
-          matchedMediaIndex: visibleIndex + 1
-        });
+    }
+    for (const idx of usedTokenIndices) {
+      const token = normalizedTokens[idx];
+      if (token && hasNonAsciiCasedChar(token)) {
+        needsUnicodeCaseFold = true;
         break;
       }
     }
   }
 
+  if (normalizedTokens.length <= MAX_BITMASK_TOKENS && !needsUnicodeCaseFold) {
+    const postsByReqMask = new Map<number, number[]>();
+    for (const postId of targetPostIds) {
+      const requiredTokenIndices = tokenIndicesByPostId.get(postId);
+      if (!requiredTokenIndices || requiredTokenIndices.length === 0) {
+        continue;
+      }
+      let reqMask = 0;
+      for (const tokenIdx of requiredTokenIndices) {
+        if (normalizedTokens[tokenIdx]) {
+          reqMask |= 1 << tokenIdx;
+        }
+      }
+      if (reqMask === 0) {
+        continue;
+      }
+      let bucket = postsByReqMask.get(reqMask);
+      if (!bucket) {
+        bucket = [];
+        postsByReqMask.set(reqMask, bucket);
+      }
+      bucket.push(postId);
+    }
+
+    for (const [reqMask, bucketPostIds] of postsByReqMask) {
+      const tokenPredicates: string[] = [];
+      const tokenParams: string[] = [];
+      for (let idx = 0; idx < normalizedTokens.length; idx += 1) {
+        if ((reqMask & (1 << idx)) === 0) {
+          continue;
+        }
+        const token = normalizedTokens[idx]!;
+        tokenPredicates.push(
+          '(INSTR(filenameLc, ?) > 0 OR INSTR(cameraMake, ?) > 0 OR INSTR(cameraModel, ?) > 0 OR INSTR(lensModel, ?) > 0)'
+        );
+        tokenParams.push(token, token, token, token);
+      }
+
+      if (tokenPredicates.length === 0) {
+        continue;
+      }
+
+      const rows = database
+        .prepare(
+          `
+          WITH visible_members AS (
+            SELECT
+              pi.post_id AS postId,
+              i.id AS imageId,
+              ROW_NUMBER() OVER (PARTITION BY pi.post_id ORDER BY pi.position ASC, i.id ASC) AS visibleIndex,
+              COUNT(*) OVER (PARTITION BY pi.post_id) AS visibleCount,
+              LOWER(i.filename) AS filenameLc,
+              COALESCE(d.camera_make, '') AS cameraMake,
+              COALESCE(d.camera_model, '') AS cameraModel,
+              COALESCE(d.lens_model, '') AS lensModel
+            FROM json_each(?) AS p
+            CROSS JOIN post_items AS pi ON pi.post_id = CAST(p.value AS INTEGER)
+            CROSS JOIN images AS i ON i.id = pi.image_id
+            LEFT JOIN image_search_exif AS e ON e.image_id = i.id
+            LEFT JOIN search_exif_dict AS d ON d.id = e.exif_dict_id
+            WHERE i.is_deleted = 0
+              AND i.is_trashed = 0
+              ${activeMediaTrashClause}
+          ),
+          matched_members AS (
+            SELECT
+              postId,
+              imageId,
+              visibleIndex,
+              ROW_NUMBER() OVER (PARTITION BY postId ORDER BY visibleIndex ASC) AS matchOrdinal
+            FROM visible_members
+            WHERE visibleCount > 1
+              AND ${tokenPredicates.join(' AND ')}
+          )
+          SELECT
+            postId,
+            imageId AS matchedMediaId,
+            visibleIndex AS matchedMediaIndex
+          FROM matched_members
+          WHERE matchOrdinal = 1
+          `
+        )
+        .all(JSON.stringify(bucketPostIds), ...tokenParams) as Array<{
+          postId: number;
+          matchedMediaId: number;
+          matchedMediaIndex: number;
+        }>;
+
+      for (const row of rows) {
+        result.set(row.postId, {
+          matchedMediaId: Number(row.matchedMediaId),
+          matchedMediaIndex: Number(row.matchedMediaIndex)
+        });
+      }
+    }
+
+    return result;
+  }
+
+  // Streaming fallback for >30 distinct tokens or non-ASCII cased characters (no .all() materialization).
+  const streamStmt = database.prepare(
+    `
+    SELECT
+      pi.post_id AS postId,
+      i.id AS imageId,
+      i.filename AS filename,
+      COALESCE(d.camera_make, '') AS cameraMake,
+      COALESCE(d.camera_model, '') AS cameraModel,
+      COALESCE(d.lens_model, '') AS lensModel
+    FROM json_each(?) AS p
+    CROSS JOIN post_items AS pi ON pi.post_id = CAST(p.value AS INTEGER)
+    CROSS JOIN images AS i ON i.id = pi.image_id
+    LEFT JOIN image_search_exif AS e ON e.image_id = i.id
+    LEFT JOIN search_exif_dict AS d ON d.id = e.exif_dict_id
+    WHERE i.is_deleted = 0
+      AND i.is_trashed = 0
+      ${activeMediaTrashClause}
+    ORDER BY pi.post_id ASC, pi.position ASC, i.id ASC
+    `
+  );
+
+  let currentPostId: number | null = null;
+  let visibleCount = 0;
+  let firstHit: SearchMatchedMember | null = null;
+
+  const commitPost = () => {
+    if (currentPostId !== null && visibleCount > 1 && firstHit !== null) {
+      result.set(currentPostId, firstHit);
+    }
+  };
+
+  for (const row of streamStmt.iterate(JSON.stringify(targetPostIds)) as Iterable<{
+    postId: number;
+    imageId: number;
+    filename: string;
+    cameraMake: string;
+    cameraModel: string;
+    lensModel: string;
+  }>) {
+    if (row.postId !== currentPostId) {
+      commitPost();
+      currentPostId = row.postId;
+      visibleCount = 0;
+      firstHit = null;
+    }
+
+    visibleCount += 1;
+    if (firstHit !== null) {
+      continue;
+    }
+
+    const requiredTokenIndices = tokenIndicesByPostId.get(row.postId);
+    if (!requiredTokenIndices || requiredTokenIndices.length === 0) {
+      continue;
+    }
+
+    const filenameLc = row.filename.toLocaleLowerCase();
+    const cameraMakeLc = row.cameraMake.toLocaleLowerCase();
+    const cameraModelLc = row.cameraModel.toLocaleLowerCase();
+    const lensModelLc = row.lensModel.toLocaleLowerCase();
+
+    let satisfiesAll = true;
+    for (const tokenIdx of requiredTokenIndices) {
+      const token = normalizedTokens[tokenIdx];
+      if (!token) continue;
+      if (
+        !filenameLc.includes(token) &&
+        !cameraMakeLc.includes(token) &&
+        !cameraModelLc.includes(token) &&
+        !lensModelLc.includes(token)
+      ) {
+        satisfiesAll = false;
+        break;
+      }
+    }
+
+    if (satisfiesAll) {
+      firstHit = {
+        matchedMediaId: row.imageId,
+        matchedMediaIndex: visibleCount
+      };
+    }
+  }
+
+  commitPost();
   return result;
 }

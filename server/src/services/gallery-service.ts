@@ -194,10 +194,18 @@ interface PlaceRowFields {
 
 type IndexedFeedImage = FeedImage & PlaceRowFields & {
   playbackStrategy?: PlaybackStrategy | null;
+  mediaCount?: number;
+  imageCount?: number;
+  videoCount?: number;
+  hasVideo?: boolean;
   matchedMediaId?: number;
   matchedMediaIndex?: number;
 };
 type SearchFeedImage = FeedImage & {
+  mediaCount: number;
+  imageCount: number;
+  videoCount: number;
+  hasVideo: boolean;
   matchedMediaId?: number;
   matchedMediaIndex?: number;
 };
@@ -757,6 +765,10 @@ function mapFeedCover(
     isSaved,
     mediaItems,
     itemCount,
+    mediaCount: _mediaCount,
+    imageCount: _imageCount,
+    videoCount: _videoCount,
+    hasVideo: _hasVideo,
     matchedMediaId: _matchedMediaId,
     matchedMediaIndex: _matchedMediaIndex,
     ...rest
@@ -2125,10 +2137,15 @@ export const galleryService = {
     return candidate ? mapReelCandidate(candidate) : null;
   },
 
-  searchMedia(query: string, page: number, limit: number) {
+  searchMedia(
+    query: string,
+    page: number,
+    limit: number,
+    options: { mediaPreviewLimit?: number; fullMedia?: boolean } = {}
+  ) {
     if (!storageService.getState().libraryAvailable) {
       return {
-        items: [],
+        items: [] as SearchFeedImage[],
         page,
         limit,
         total: 0,
@@ -2139,7 +2156,7 @@ export const galleryService = {
     const normalizedQuery = query.trim();
     if (normalizedQuery.length === 0) {
       return {
-        items: [],
+        items: [] as SearchFeedImage[],
         page,
         limit,
         total: 0,
@@ -2147,17 +2164,41 @@ export const galleryService = {
       };
     }
 
-    const { total, items } = postRepository.searchVisiblePosts(normalizedQuery, page, limit);
+    // Search cards render cover + count + optional deep-match badge; full mediaItems load on demand via /api/posts/:id.
+    const DEFAULT_SEARCH_MEDIA_PREVIEW_LIMIT = 0;
+    const maxItemsPerPost = options.fullMedia
+      ? undefined
+      : options.mediaPreviewLimit !== undefined
+        ? options.mediaPreviewLimit
+        : DEFAULT_SEARCH_MEDIA_PREVIEW_LIMIT;
+
+    const { total, items } = postRepository.searchVisiblePosts(
+      normalizedQuery,
+      page,
+      limit,
+      { mediaPreviewLimit: maxItemsPerPost }
+    );
     const mappedItems = mapFeedItems(items).map((mapped, index): SearchFeedImage => {
       const source = items[index];
+      const mediaCount = source?.mediaCount ?? mapped.itemCount ?? 0;
+      const imageCount = source?.imageCount ?? (mapped.mediaType === 'image' ? mediaCount : 0);
+      const videoCount = source?.videoCount ?? (mapped.mediaType === 'video' ? mediaCount : 0);
+      const hasVideo = source?.hasVideo ?? videoCount > 0;
+      const base: SearchFeedImage = {
+        ...mapped,
+        mediaCount,
+        imageCount,
+        videoCount,
+        hasVideo
+      };
       if (source?.matchedMediaId !== undefined && source.matchedMediaIndex !== undefined) {
         return {
-          ...mapped,
+          ...base,
           matchedMediaId: source.matchedMediaId,
           matchedMediaIndex: source.matchedMediaIndex
         };
       }
-      return mapped;
+      return base;
     });
 
     return buildPaginatedPayload(mappedItems, page, limit, total);

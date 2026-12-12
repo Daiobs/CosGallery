@@ -240,4 +240,42 @@ describe.sequential('feed media preview trimming and on-demand post media hydrat
       expect(item.mediaItems).toHaveLength(3);
     }
   });
+
+  it('returns lightweight card payloads from GET /api/feed/search while preserving counts, deep-match metadata, and on-demand detail hydration', async () => {
+    const post = createCarouselPost(10, { name: 'search-lightweight-set' });
+    const slide8 = db.connection
+      .prepare('SELECT image_id AS imageId FROM post_items WHERE post_id = ? AND position = 8')
+      .get(post.id) as { imageId: number };
+    db.connection
+      .prepare("UPDATE images SET filename = '08-searchneedle-frame.jpg' WHERE id = ?")
+      .run(slide8.imageId);
+
+    const searchRes = await requestTestApp(app, 'GET', '/api/feed/search?q=searchneedle');
+    expect(searchRes.status).toBe(200);
+    expect(searchRes.body.total).toBe(1);
+    expect(searchRes.body.items[0]).toMatchObject({
+      id: post.id,
+      postType: 'carousel',
+      filename: '01.jpg',
+      itemCount: 10,
+      mediaCount: 10,
+      imageCount: 10,
+      videoCount: 0,
+      hasVideo: false,
+      mediaItems: [],
+      matchedMediaId: slide8.imageId,
+      matchedMediaIndex: 8
+    });
+
+    // Opening the search card via /api/posts/:id and /api/posts/:id/media still hydrates all 10 items
+    const detailRes = await requestTestApp(app, 'GET', `/api/posts/${post.id}`);
+    expect(detailRes.status).toBe(200);
+    expect(detailRes.body.mediaItems).toHaveLength(10);
+    expect(detailRes.body.mediaItems[7].imageId).toBe(slide8.imageId);
+
+    const mediaRes = await requestTestApp(app, 'GET', `/api/posts/${post.id}/media`);
+    expect(mediaRes.status).toBe(200);
+    expect(mediaRes.body.itemCount).toBe(10);
+    expect(mediaRes.body.mediaItems).toHaveLength(10);
+  });
 });

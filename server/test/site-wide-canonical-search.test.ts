@@ -375,9 +375,22 @@ describe.sequential('site-wide canonical creator, alias, and display_title searc
     const aliasAndSlide = await requestTestApp(app, 'GET', '/api/feed/search?q=starlightalias%20spotlight');
     expect(aliasAndSlide.body.total).toBe(1);
     expect(aliasAndSlide.body.items.map((i: { id: number }) => i.id)).toEqual([postCarousel]);
-    expect(aliasAndSlide.body.items[0].filename).toBe('01-cover.jpg');
-    expect(aliasAndSlide.body.items[0].matchedMediaIndex).toBe(2);
-    expect(aliasAndSlide.body.items[0].matchedMediaId).toBe(aliasAndSlide.body.items[0].mediaItems[1].imageId);
+    expect(aliasAndSlide.body.items[0]).toMatchObject({
+      id: postCarousel,
+      filename: '01-cover.jpg',
+      postType: 'carousel',
+      itemCount: 3,
+      mediaCount: 3,
+      imageCount: 3,
+      videoCount: 0,
+      hasVideo: false,
+      mediaItems: [],
+      matchedMediaIndex: 2
+    });
+    const openedCarousel = await requestTestApp(app, 'GET', `/api/posts/${postCarousel}`);
+    expect(openedCarousel.status).toBe(200);
+    expect(openedCarousel.body.mediaItems).toHaveLength(3);
+    expect(aliasAndSlide.body.items[0].matchedMediaId).toBe(openedCarousel.body.mediaItems[1].imageId);
 
     // Post-level-only matches (creator/alias/title) do NOT attach matchedMediaId/matchedMediaIndex
     expect(aliasAndTitle.body.items[0].matchedMediaId).toBeUndefined();
@@ -850,6 +863,12 @@ describe.sequential('site-wide canonical creator, alias, and display_title searc
     expect(multiFilenameHit.body.items[0]).toMatchObject({
       id: carouselPost,
       filename: '01-cover.jpg',
+      itemCount: 4,
+      mediaCount: 4,
+      imageCount: 4,
+      videoCount: 0,
+      hasVideo: false,
+      mediaItems: [],
       matchedMediaId: slide2!.imageId,
       matchedMediaIndex: 2
     });
@@ -899,6 +918,12 @@ describe.sequential('site-wide canonical creator, alias, and display_title searc
     expect(reindexedHit.body.items[0]).toMatchObject({
       id: carouselPost,
       filename: '01-cover.jpg',
+      itemCount: 3,
+      mediaCount: 3,
+      imageCount: 3,
+      videoCount: 0,
+      hasVideo: false,
+      mediaItems: [],
       matchedMediaId: slide3!.imageId,
       matchedMediaIndex: 2
     });
