@@ -786,6 +786,7 @@ export async function createOrAppendUpstreamStagingBatch(payload: {
   batch: UpstreamStagingBatchView;
   createdCount: number;
   skippedActiveCount: number;
+  skippedIneligibleCount?: number;
   creatorCount: number;
 }> {
   return requestJson('/api/admin/upstream-radar/staging/batches', {

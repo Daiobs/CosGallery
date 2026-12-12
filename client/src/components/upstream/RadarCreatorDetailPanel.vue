@@ -760,7 +760,7 @@ const emit = defineEmits<{
   (e: 'toggle-cart-entry', payload: { item: RadarCartItem; checked: boolean }): void;
   (e: 'set-cart-entries', payload: { items: RadarCartItem[]; checked: boolean }): void;
   (e: 'enqueue-selected', entryIds: number[]): void;
-  (e: 'enqueue-creator', entryIds?: number[]): void;
+  (e: 'enqueue-creator'): void;
   (e: 'ignore-before-order', cutoffOrder: number): void;
   (e: 'ignore-all-missing'): void;
   (e: 'ignore-single', entryId: number): void;
@@ -1100,9 +1100,8 @@ function submitSelectedStaging() {
 }
 
 function submitWholeCreatorStaging() {
-  const ids = autoSelectableNetMissingEntries.value.map((entry) => entry.entryId);
-  if (ids.length === 0) return;
-  emit('enqueue-creator', ids);
+  if (autoSelectableNetMissingEntries.value.length === 0) return;
+  emit('enqueue-creator');
 }
 
 function selectFilteredUniqueManualEntries() {

@@ -1440,6 +1440,7 @@ export class UpstreamStagingService {
     batch: UpstreamStagingBatchView;
     createdCount: number;
     skippedActiveCount: number;
+    skippedIneligibleCount: number;
     creatorCount: number;
   } {
     const input = createBatchSchema.parse(rawInput);
@@ -1447,10 +1448,87 @@ export class UpstreamStagingService {
     const defaultCloudRoot = this.readConfiguredCloudRootPath();
     const unpackInboxRoot = this.readConfiguredUnpackInboxRoot();
 
-    // If subscriptionIds are supplied without explicit entryIds, resolve net-missing entries via UpstreamRadarService
-    // strictly outside the write transaction.
+    // Resolve and validate eligible net-missing entries strictly outside the write transaction.
+    let skippedIneligibleCount = 0;
     let resolvedEntryIds: number[] = [...new Set(input.entryIds ?? [])];
-    if (resolvedEntryIds.length === 0 && input.subscriptionIds && input.subscriptionIds.length > 0) {
+    if (resolvedEntryIds.length > 0) {
+      const lookupRows: Array<{
+        entry_id: number;
+        creator_id: number;
+        source: string;
+        metadata_json: string | null;
+      }> = [];
+      for (const chunk of chunkArray(resolvedEntryIds, SQLITE_IN_CHUNK_SIZE)) {
+        const ph = chunk.map(() => '?').join(',');
+        const rows = this.db
+          .prepare(
+            `SELECT e.id AS entry_id, s.creator_id, s.source, e.metadata_json
+             FROM upstream_catalog_entries e
+             JOIN upstream_subscriptions s ON s.id = e.subscription_id
+             JOIN archive_catalog_creators c ON c.id = s.creator_id
+             WHERE e.id IN (${ph}) AND e.is_active = 1 AND s.is_active = 1 AND c.is_active = 1`
+          )
+          .all(...chunk) as Array<{
+          entry_id: number;
+          creator_id: number;
+          source: string;
+          metadata_json: string | null;
+        }>;
+        lookupRows.push(...rows);
+      }
+
+      if (lookupRows.length === 0) {
+        throw new UpstreamStagingError('未找到有效的上游快照条目。', 'ENTRIES_NOT_FOUND', 404);
+      }
+
+      if (input.source) {
+        const expectedSource = input.source.toLowerCase();
+        if (lookupRows.some((row) => row.source.toLowerCase() !== expectedSource)) {
+          throw new UpstreamStagingError(`所选条目与指定上游来源 ${expectedSource} 不一致。`, 'SOURCE_MISMATCH', 400);
+        }
+      }
+
+      const radar = new UpstreamRadarService(this.db);
+      const distinctCreatorSources = new Map<string, { creatorId: number; source: string }>();
+      for (const row of lookupRows) {
+        const normalizedSource = row.source.toLowerCase();
+        const key = `${normalizedSource}::${row.creator_id}`;
+        if (!distinctCreatorSources.has(key)) {
+          distinctCreatorSources.set(key, { creatorId: Number(row.creator_id), source: normalizedSource });
+        }
+      }
+
+      // Live reconciliation re-check: exclude ignored or already fulfilled/owned entries,
+      // while preserving explicit single-entry override for placeholder entries still in netMissing.
+      const eligibleNetMissingIds = new Set<number>();
+      for (const { creatorId, source } of distinctCreatorSources.values()) {
+        const rec = radar.getCreatorReconciliation(creatorId, source);
+        for (const item of rec.buckets.netMissing) {
+          eligibleNetMissingIds.add(item.entryId);
+        }
+      }
+
+      const validatedIds: number[] = [];
+      for (const row of lookupRows) {
+        const entryId = Number(row.entry_id);
+        let hasIgnoredAt = false;
+        if (row.metadata_json) {
+          try {
+            const parsed = JSON.parse(row.metadata_json) as { ignoredAt?: unknown };
+            hasIgnoredAt = typeof parsed?.ignoredAt === 'string' && parsed.ignoredAt.trim().length > 0;
+          } catch {
+            hasIgnoredAt = false;
+          }
+        }
+        if (hasIgnoredAt || !eligibleNetMissingIds.has(entryId)) {
+          continue;
+        }
+        validatedIds.push(entryId);
+      }
+
+      skippedIneligibleCount = resolvedEntryIds.length - validatedIds.length;
+      resolvedEntryIds = validatedIds;
+    } else if (input.subscriptionIds && input.subscriptionIds.length > 0) {
       const radar = new UpstreamRadarService(this.db);
       const subRows = this.db
         .prepare(
@@ -1483,6 +1561,7 @@ export class UpstreamStagingService {
         source_collection_id: string;
         source_order: number | null;
         entry_key: string;
+        metadata_json: string | null;
       };
 
       const candidateEntries: CandidateEntry[] = [];
@@ -1491,7 +1570,7 @@ export class UpstreamStagingService {
         const rows = this.db
           .prepare(
             `SELECT e.id AS entry_id, e.subscription_id, s.creator_id, c.canonical_name AS creator_name,
-                    s.source, s.source_collection_id, e.source_order, e.entry_key
+                    s.source, s.source_collection_id, e.source_order, e.entry_key, e.metadata_json
              FROM upstream_catalog_entries e
              JOIN upstream_subscriptions s ON s.id = e.subscription_id
              JOIN archive_catalog_creators c ON c.id = s.creator_id
@@ -1512,25 +1591,52 @@ export class UpstreamStagingService {
         }
       }
 
-      // Check existing active staging tasks for these entries
+      // Guard inside write tx against concurrent ignore right before entering tx
+      const nonIgnoredCandidates: CandidateEntry[] = [];
+      let txSkippedIneligibleCount = skippedIneligibleCount;
+      for (const row of candidateEntries) {
+        let hasIgnoredAt = false;
+        if (row.metadata_json) {
+          try {
+            const parsed = JSON.parse(row.metadata_json) as { ignoredAt?: unknown };
+            hasIgnoredAt = typeof parsed?.ignoredAt === 'string' && parsed.ignoredAt.trim().length > 0;
+          } catch {
+            hasIgnoredAt = false;
+          }
+        }
+        if (hasIgnoredAt) {
+          txSkippedIneligibleCount += 1;
+        } else {
+          nonIgnoredCandidates.push(row);
+        }
+      }
+      if (nonIgnoredCandidates.length === 0) {
+        throw new UpstreamStagingError('所选范围内没有可加入暂存批次的新增净缺失条目。', 'NO_ELIGIBLE_ENTRIES', 400);
+      }
+
+      // Check existing active staging tasks for these entries (aligned with pending-feed & computePipelineSummary:
+      // non-cancelled batch + pending..unpacked + failed).
       const activeEntryIds = new Set<number>();
       for (const chunk of chunkArray(
-        candidateEntries.map((c) => c.entry_id),
+        nonIgnoredCandidates.map((c) => c.entry_id),
         SQLITE_IN_CHUNK_SIZE
       )) {
         const ph = chunk.map(() => '?').join(',');
         const rows = this.db
           .prepare(
-            `SELECT entry_id FROM upstream_staging_tasks
-             WHERE entry_id IN (${ph})
-               AND status IN ('pending','claimed','staged','downloaded','unpacking','unpacked')`
+            `SELECT t.entry_id
+             FROM upstream_staging_tasks t
+             JOIN upstream_staging_batches b ON b.id = t.batch_id
+             WHERE t.entry_id IN (${ph})
+               AND b.status != 'cancelled'
+               AND t.status IN ('pending','claimed','staged','downloaded','unpacking','unpacked','failed')`
           )
           .all(...chunk) as Array<{ entry_id: number }>;
         for (const r of rows) activeEntryIds.add(Number(r.entry_id));
       }
 
-      const toInsert = candidateEntries.filter((c) => !activeEntryIds.has(c.entry_id));
-      const skippedActiveCount = candidateEntries.length - toInsert.length;
+      const toInsert = nonIgnoredCandidates.filter((c) => !activeEntryIds.has(c.entry_id));
+      const skippedActiveCount = nonIgnoredCandidates.length - toInsert.length;
 
       let targetBatchId = input.batchId ?? this.generateBatchId();
       let topologyMode: UpstreamTopologyMode = input.topologyMode ?? 'batch_flat_source';
@@ -1632,6 +1738,7 @@ export class UpstreamStagingService {
         batchId: targetBatchId,
         createdCount: toInsert.length,
         skippedActiveCount,
+        skippedIneligibleCount: txSkippedIneligibleCount,
         creatorCount: projectedCreators.size
       };
     });
@@ -1642,6 +1749,7 @@ export class UpstreamStagingService {
       batch,
       createdCount: txResult.createdCount,
       skippedActiveCount: txResult.skippedActiveCount,
+      skippedIneligibleCount: txResult.skippedIneligibleCount,
       creatorCount: txResult.creatorCount
     };
   }
@@ -1761,6 +1869,13 @@ export class UpstreamStagingService {
       }
 
       for (const row of rows) {
+        if (row.status === 'claimed') {
+          throw new UpstreamStagingError(
+            `任务 #${row.id} 正在被浏览器插件领取转存中（claimed），请等待插件完成本组回执，或先在插件安全停止并释放卡住任务后再移出。`,
+            'TASK_NOT_CANCELLABLE',
+            409
+          );
+        }
         if (row.status === 'unpacking' || row.status === 'unpacked' || row.status === 'ingested') {
           throw new UpstreamStagingError(
             `任务 #${row.id} 当前状态为 ${row.status}，已进入解包/入库阶段，不能移出。`,
@@ -1786,7 +1901,6 @@ export class UpstreamStagingService {
       for (const row of rows) {
         if (
           row.status === 'pending' ||
-          row.status === 'claimed' ||
           row.status === 'staged' ||
           row.status === 'downloaded' ||
           row.status === 'failed'

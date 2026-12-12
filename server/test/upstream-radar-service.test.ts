@@ -2516,4 +2516,124 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
       db.close();
     }
   });
+
+  it('Round 3 P2-7: backfills wildcard (*) caches for single active source on parameterized /pending-feed?source= and verifies all 3 cold-arrival orders', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(schemaSql);
+    try {
+      const now = new Date().toISOString();
+      const service = new UpstreamRadarService(db, {
+        dnsLookupImpl: async () => [{ address: '93.184.216.34', family: 4 }]
+      });
+      service.updateSourceConfig('ecytt', { mirrorDomains: ['upstream-wp.example'], enabled: true });
+
+      db.prepare(
+        `INSERT INTO archive_catalog_creators(id, canonical_name, normalized_name, seed_source, seed_source_creator_id, is_active)
+         VALUES
+           (1, 'SynthSingleSrcA', 'synthsinglesrca', 'fixture', 'p27-1', 1),
+           (2, 'SynthSingleSrcB', 'synthsinglesrcb', 'fixture', 'p27-2', 1),
+           (3, 'SynthOtherSrcC', 'synthothersrcc', 'fixture', 'p27-3', 1)`
+      ).run();
+      db.prepare(
+        `INSERT INTO folders(id, slug, name, folder_path, role)
+         VALUES
+           (1, 'synthsinglesrca', 'SynthSingleSrcA', 'SynthSingleSrcA', 'normal'),
+           (2, 'synthsinglesrcb', 'SynthSingleSrcB', 'SynthSingleSrcB', 'normal')`
+      ).run();
+      db.prepare(
+        `INSERT INTO archive_catalog_local_creator_folders(id, volume_id, creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, scanned_at, is_active)
+         VALUES
+           (1, 1, 1, 1, 'R:/gallery', 'SynthSingleSrcA', 'R:/gallery/SynthSingleSrcA', 'SynthSingleSrcA', 'matched', ?, 1),
+           (2, 1, 2, 2, 'R:/gallery', 'SynthSingleSrcB', 'R:/gallery/SynthSingleSrcB', 'SynthSingleSrcB', 'matched', ?, 1)`
+      ).run(now, now);
+      db.prepare(
+        `INSERT INTO archive_catalog_works(id, creator_id, display_title)
+         VALUES(101, 1, 'Owned Work A'), (102, 2, 'Owned Work B')`
+      ).run();
+      db.prepare(
+        `INSERT INTO archive_catalog_local_works(id, local_creator_folder_id, work_id, relative_path, absolute_path, folder_name, image_count, video_count, total_bytes, match_status, scanned_at, is_active)
+         VALUES
+           (201, 1, 101, 'Owned Work A', 'R:/gallery/SynthSingleSrcA/Owned Work A', 'Owned Work A', 10, 0, 1024000, 'matched', ?, 1),
+           (202, 2, 102, 'Owned Work B', 'R:/gallery/SynthSingleSrcB/Owned Work B', 'Owned Work B', 10, 0, 1024000, 'matched', ?, 1)`
+      ).run(now, now);
+
+      const bound = service.commitBatchBindings('ecytt', {
+        bindings: [
+          { wpPostId: 9801, creatorId: 1, collectionTitle: 'SynthSingleSrcA 合集' },
+          { wpPostId: 9802, creatorId: 2, collectionTitle: 'SynthSingleSrcB 合集' }
+        ]
+      });
+      const [sub1] = bound.subscriptionIds as [number, number];
+      // Only creator 1 has a net-missing entry; creator 2 has 0 net-missing entries
+      db.prepare(
+        `INSERT INTO upstream_catalog_entries(subscription_id, source, entry_key, source_order, source_order_label, raw_title, clean_title, media_summary, declared_images, declared_bytes, content_hash, first_seen_at, last_seen_at, is_active)
+         VALUES(?, 'ecytt', 'ord:10', 10, 'NO.010', 'NO.010 新图 [20P 100MB]', '新图', '20P 100MB', 20, 104857600, 'p27-h10', ?, ?, 1)`
+      ).run(sub1, now, now);
+
+      const reconcileSpy = vi.spyOn(
+        service as unknown as { reconcileSubscriptionsBatch: (...args: unknown[]) => unknown },
+        'reconcileSubscriptionsBatch'
+      );
+
+      // Order 1: parameterized getPendingFeed({ source: 'ecytt' }) arrives FIRST on cold cache
+      invalidateUpstreamRadarCache();
+      reconcileSpy.mockClear();
+      const feed1 = service.getPendingFeed({ source: 'ecytt' });
+      expect(feed1.totalEntries).toBe(1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(1);
+      // Both wildcard '*' and 'ecytt' caches are warm -> summary, overview, unfiltered pending-feed all do 0 extra reconciliations!
+      expect(service.getSummary().pipeline!.unscheduledOwnedNetMissing).toBe(1);
+      expect(service.getOverview('ecytt')).toHaveLength(2);
+      expect(service.getOverview()).toHaveLength(2);
+      expect(service.getPendingFeed().totalEntries).toBe(1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(1);
+
+      // Order 2: getSummary() arrives FIRST on cold cache -> overview hits cache; pending-feed runs 1 targeted bucket pass (ONLY sub1 with netMissing>0)
+      invalidateUpstreamRadarCache();
+      reconcileSpy.mockClear();
+      expect(service.getSummary().pipeline!.unscheduledOwnedNetMissing).toBe(1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(1);
+      expect(service.getOverview('ecytt')).toHaveLength(2);
+      expect(reconcileSpy).toHaveBeenCalledTimes(1);
+      const feed2 = service.getPendingFeed({ source: 'ecytt' });
+      expect(feed2.totalEntries).toBe(1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(2);
+      // Second call (targeted bucket pass) only reconciled the 1 subscription with netMissing > 0 (NOT creator 2!)
+      expect((reconcileSpy.mock.calls[1]![0] as unknown[]).length).toBe(1);
+      // Subsequent unfiltered getPendingFeed() hits backfilled '*' feed cache with 0 extra reconciliations
+      expect(service.getPendingFeed().totalEntries).toBe(1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(2);
+
+      // Order 3: getOverview('ecytt') arrives FIRST on cold cache -> backfills '*' so getSummary() does 0 extra reconciliations
+      invalidateUpstreamRadarCache();
+      reconcileSpy.mockClear();
+      expect(service.getOverview('ecytt')).toHaveLength(2);
+      expect(reconcileSpy).toHaveBeenCalledTimes(1);
+      expect(service.getSummary().pipeline!.unscheduledOwnedNetMissing).toBe(1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(1);
+      expect(service.getPendingFeed({ source: 'ecytt' }).totalEntries).toBe(1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(2);
+      expect(service.getPendingFeed().totalEntries).toBe(1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(2);
+
+      // Guard: when ANOTHER source has an active subscription (COUNT(*) > 0), parameterized query MUST NOT backfill '*'
+      db.prepare(
+        `INSERT INTO upstream_sources(source, adapter_kind, display_name, enabled, mirror_domains_json, active_domain, category_slugs_json, excluded_category_ids_json, created_at, updated_at)
+         VALUES('costuan', 'wordpress-zibll', 'Synth Costuan', 1, '["costuan-synth.example"]', 'costuan-synth.example', '[]', '[]', ?, ?)`
+      ).run(now, now);
+      db.prepare(
+        `INSERT INTO upstream_subscriptions(source, creator_id, source_collection_id, wp_post_id, collection_title, is_active, created_at, updated_at)
+         VALUES('costuan', 3, 'post:9999', 9999, 'SynthOtherSrcC Collection', 1, ?, ?)`
+      ).run(now, now);
+      invalidateUpstreamRadarCache();
+      reconcileSpy.mockClear();
+      expect(service.getPendingFeed({ source: 'ecytt' }).totalEntries).toBe(1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(1);
+      // Because another source exists, '*' was NOT backfilled -> getSummary() reconciles independently instead of using partial cache
+      expect(service.getSummary().pipeline!.unscheduledOwnedNetMissing).toBe(1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      db.close();
+    }
+  });
 });

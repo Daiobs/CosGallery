@@ -449,6 +449,9 @@ describe('M1: SafeArchiveUnpacker, UpstreamPasswordVault, archive-safety & four-
       const stagingTask = db.prepare('SELECT id FROM upstream_staging_tasks WHERE entry_id = ?').get(entry291Id) as {
         id: number;
       };
+      // Simulate extension staging completion before local unpack
+      db.prepare("UPDATE upstream_staging_tasks SET status = 'staged' WHERE id = ?").run(stagingTask.id);
+      db.prepare("UPDATE upstream_staging_batches SET status = 'staged' WHERE id = ?").run(created.batch.id);
 
       const aSlimDir = path.join(unpackInboxRoot, created.batch.id, 'ecytt__SynthCreator__Sub');
       const archive291 = path.join(aSlimDir, '291');
@@ -488,9 +491,12 @@ describe('M1: SafeArchiveUnpacker, UpstreamPasswordVault, archive-safety & four-
       // Original archive remains untouched until post-admission cleanup!
       expect(await fs.stat(archive291)).toBeTruthy();
 
-      // Target overwrite protection
+      // Already unpacked staging task is rejected by state guard (P1-2), and target overwrite protection rejects manual re-unpack
       await expect(
         unpacker.unpackItem({ mode: 'staging', stagingTaskId: stagingTask.id, archivePath: archive291 })
+      ).rejects.toMatchObject({ status: 409, code: 'STAGING_TASK_NOT_UNPACKABLE' });
+      await expect(
+        unpacker.unpackItem({ mode: 'manual', archivePath: archive291, source: 'ecytt', creatorId })
       ).rejects.toThrow(/已存在/);
 
       // 2. Manual drop mode with pure-numeric inner dir ("292") -> fallback naming "NO.292 Fallback Title"
@@ -770,5 +776,120 @@ describe('M1: SafeArchiveUnpacker, UpstreamPasswordVault, archive-safety & four-
     radar.getSummary(60_000);
     expect(overviewSpy).toHaveBeenCalledTimes(2);
     overviewSpy.mockRestore();
+  });
+
+  it('Round 3 P1-2: closes TOCTOU race between unpack stability wait and concurrent task/batch cancel, while blocking cancel once unpacking starts', async () => {
+    const staging = new UpstreamStagingService(db);
+    const created = staging.createOrAppendBatch({
+      entryIds: [entry291Id, entry292Id],
+      batchId: '2026-12-12-toctou'
+    });
+    const tasks = db
+      .prepare('SELECT id, entry_id FROM upstream_staging_tasks WHERE batch_id = ? ORDER BY id ASC')
+      .all(created.batch.id) as Array<{ id: number; entry_id: number }>;
+    const [task291, task292] = tasks as [{ id: number; entry_id: number }, { id: number; entry_id: number }];
+
+    db.prepare("UPDATE upstream_staging_tasks SET status = 'staged' WHERE batch_id = ?").run(created.batch.id);
+    db.prepare("UPDATE upstream_staging_batches SET status = 'staged' WHERE id = ?").run(created.batch.id);
+
+    const batchDir = path.join(unpackInboxRoot, created.batch.id, 'ecytt__SynthCreator__Sub');
+    await fs.mkdir(batchDir, { recursive: true });
+    const archive291 = path.join(batchDir, '291');
+    const archive292 = path.join(batchDir, '292');
+    const valid7zHeader = Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x04, 0x00, 0x00]);
+    await fs.writeFile(archive291, valid7zHeader);
+    await fs.writeFile(archive292, valid7zHeader);
+
+    let onSleepHook: (() => void) | null = null;
+    let onSevenZipHook: (() => void) | null = null;
+    const unpacker = new SafeArchiveUnpacker({
+      db,
+      galleryRoot,
+      processingRoot,
+      waitingRoot,
+      inboxRoot: legacyInboxRoot,
+      passwordVault: new UpstreamPasswordVault(db, privateRoot),
+      diskGuard: { assertSufficientSpace: async () => undefined },
+      sleepFn: async () => {
+        onSleepHook?.();
+      },
+      skipMultiVolumeTopologyCheck: true,
+      sevenZipRunner: async (_req, args) => {
+        onSevenZipHook?.();
+        if (args[0] === 'l') {
+          return { code: 0, stdout: '----------\nPath = NO.292 Synth Set/001.jpg\nSize = 512\n', stderr: '' };
+        }
+        if (args[0] === 'x') {
+          const outArg = args.find((a) => a.startsWith('-o')) ?? '';
+          const workDir = path.join(outArg.slice(2), 'NO.292 Synth Set');
+          await fs.mkdir(workDir, { recursive: true });
+          await fs.writeFile(path.join(workDir, '001.jpg'), 'synthetic-jpg');
+          return { code: 0, stdout: 'Everything is Ok', stderr: '' };
+        }
+        return { code: 0, stdout: '', stderr: '' };
+      }
+    });
+    unpacker.saveSettings({ unpackInboxRoot, fileStableSeconds: 1 });
+
+    // Case 1: Concurrent single-task cancel during file stability check -> rejected 409 STAGING_TASK_NOT_UNPACKABLE
+    onSleepHook = () => {
+      staging.cancelTasks({ taskIds: [task291.id] });
+    };
+    await expect(
+      unpacker.unpackItem({ mode: 'staging', stagingTaskId: task291.id, archivePath: archive291 })
+    ).rejects.toMatchObject({ status: 409, code: 'STAGING_TASK_NOT_UNPACKABLE' });
+
+    expect(unpacker.listJobs()).toHaveLength(0);
+    const waitEntriesAfterTaskCancel = await fs.readdir(waitingRoot).catch(() => []);
+    expect(waitEntriesAfterTaskCancel).toHaveLength(0);
+    expect(
+      (db.prepare('SELECT status FROM upstream_staging_tasks WHERE id = ?').get(task291.id) as { status: string }).status
+    ).toBe('cancelled');
+    expect(staging.getBatch(created.batch.id)?.status).toBe('staged');
+
+    // Case 2: Concurrent whole-batch cancel during file stability check -> rejected 409 STAGING_BATCH_CLOSED
+    onSleepHook = () => {
+      staging.cancelBatch(created.batch.id);
+    };
+    await expect(
+      unpacker.unpackItem({ mode: 'staging', stagingTaskId: task292.id, archivePath: archive292 })
+    ).rejects.toMatchObject({ status: 409, code: 'STAGING_BATCH_CLOSED' });
+
+    expect(unpacker.listJobs()).toHaveLength(0);
+    const waitEntriesAfterBatchCancel = await fs.readdir(waitingRoot).catch(() => []);
+    expect(waitEntriesAfterBatchCancel).toHaveLength(0);
+    expect(staging.getBatch(created.batch.id)?.status).toBe('cancelled');
+
+    // Case 3: Reverse order — once unpack enters 'unpacking', BOTH cancelTasks and cancelBatch are rejected 409!
+    const created2 = staging.createOrAppendBatch({
+      entryIds: [entry292Id],
+      batchId: '2026-12-12-toctou-rev'
+    });
+    const revTask = db
+      .prepare('SELECT id FROM upstream_staging_tasks WHERE batch_id = ?')
+      .get(created2.batch.id) as { id: number };
+    db.prepare("UPDATE upstream_staging_tasks SET status = 'staged' WHERE id = ?").run(revTask.id);
+    db.prepare("UPDATE upstream_staging_batches SET status = 'staged' WHERE id = ?").run(created2.batch.id);
+    const revArchive = path.join(unpackInboxRoot, created2.batch.id, 'ecytt__SynthCreator__Sub', '292');
+    await fs.mkdir(path.dirname(revArchive), { recursive: true });
+    await fs.writeFile(revArchive, valid7zHeader);
+
+    let verifiedCancelBlockedDuringUnpack = false;
+    onSleepHook = null;
+    onSevenZipHook = () => {
+      if (verifiedCancelBlockedDuringUnpack) return;
+      expect(() => staging.cancelTasks({ taskIds: [revTask.id] })).toThrowError(
+        expect.objectContaining({ status: 409, code: 'TASK_NOT_CANCELLABLE' })
+      );
+      expect(() => staging.cancelBatch(created2.batch.id)).toThrowError(
+        expect.objectContaining({ status: 409, code: 'BATCH_UNPACKING_ACTIVE' })
+      );
+      verifiedCancelBlockedDuringUnpack = true;
+    };
+
+    const doneJob = await unpacker.unpackItem({ mode: 'staging', stagingTaskId: revTask.id, archivePath: revArchive });
+    expect(verifiedCancelBlockedDuringUnpack).toBe(true);
+    expect(doneJob.status).toBe('unpacked');
+    expect(staging.getBatch(created2.batch.id)?.status).toBe('downloaded');
   });
 });

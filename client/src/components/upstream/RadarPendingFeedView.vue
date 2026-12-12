@@ -41,8 +41,8 @@
           >
             {{
               allVisibleAutoSelected
-                ? `取消全选当前可见（${visibleAutoSelectableItems.length}）`
-                : `全选当前可见新更（${visibleAutoSelectableItems.length}）`
+                ? `取消全选当前展开可见（${visibleAutoSelectableItems.length}）`
+                : `全选当前展开可见（${visibleAutoSelectableItems.length}）`
             }}
           </button>
           <button
@@ -62,6 +62,11 @@
           当前展示 {{ visibleGroups.length }} 位博主 · {{ visibleEntryTotal }} 条待补新图
           <template v-if="totalPlaceholderCount > 0 && !hidePlaceholders">
             （含 {{ totalPlaceholderCount }} 条上游缺档占位，已灰显且批量勾选自动跳过）
+          </template>
+          <template v-if="!onlyNew && visibleDisplayedHistoricalCount > 0">
+            <span class="text-amber-700 dark:text-amber-300" data-test="feed-includes-historical-hint">
+              · 当前展开含 {{ visibleDisplayedHistoricalCount }} 条历史旧账（勾选「仅真新更」可排除）
+            </span>
           </template>
         </span>
         <span v-if="inFlightBannerCount > 0">
@@ -200,23 +205,16 @@
             <div
               v-if="group.isUnbaselined && group.totalNetMissing > 10"
               class="flex flex-wrap items-center gap-2 pt-0.5 text-[0.72rem] text-amber-800 dark:text-amber-200"
+              :data-test="`feed-unbaselined-hint-${group.creatorId}`"
             >
-              <span>该博主尚未匹配编号基线（共 {{ group.totalNetMissing }} 条未入库），建议先清理历史旧账或按博主核对。</span>
-              <button
-                type="button"
-                class="font-semibold underline hover:opacity-80"
-                :data-test="`feed-open-backlog-${group.creatorId}`"
-                @click="$emit('open-backlog')"
-              >
-                清理历史旧账
-              </button>
+              <span>该博主尚未匹配编号基线（共 {{ group.totalNetMissing }} 条未入库），建议先按博主核对并建立基线（全局清理工具位于顶部「更多维护 ▾」）。</span>
               <button
                 type="button"
                 class="font-semibold underline hover:opacity-80"
                 :data-test="`feed-unbaselined-inspect-${group.creatorId}`"
                 @click="$emit('inspect-creator', group.creatorId)"
               >
-                按博主查看
+                按博主核对并建立基线 ▸
               </button>
             </div>
           </div>
@@ -402,7 +400,6 @@ const emit = defineEmits<{
   (e: 'refresh'): void;
   (e: 'open-config'): void;
   (e: 'open-cold-start'): void;
-  (e: 'open-backlog'): void;
   (e: 'inspect-creator', creatorId: number): void;
   (e: 'ignore-entry', payload: { creatorId: number; source: string; entryId: number }): void;
   (e: 'toggle-cart-entry', payload: { item: RadarCartItem; checked: boolean }): void;
@@ -500,6 +497,10 @@ function displayedEntries(group: UpstreamPendingFeedCreatorGroup): UpstreamPendi
   return group.entries.slice(0, DEFAULT_VISIBLE_LIMIT);
 }
 
+function displayedAutoSelectableEntries(group: UpstreamPendingFeedCreatorGroup): UpstreamPendingFeedEntry[] {
+  return displayedEntries(group).filter((entry) => !entry.stagingStatus && !isEntryPlaceholder(entry));
+}
+
 function creatorAutoSelectableEntries(group: UpstreamPendingFeedCreatorGroup): UpstreamPendingFeedEntry[] {
   return group.entries.filter((entry) => !entry.stagingStatus && !isEntryPlaceholder(entry));
 }
@@ -507,11 +508,21 @@ function creatorAutoSelectableEntries(group: UpstreamPendingFeedCreatorGroup): U
 const visibleAutoSelectableItems = computed<RadarCartItem[]>(() => {
   const items: RadarCartItem[] = [];
   for (const group of visibleGroups.value) {
-    for (const entry of creatorAutoSelectableEntries(group)) {
+    for (const entry of displayedAutoSelectableEntries(group)) {
       items.push(toCartItem(group, entry));
     }
   }
   return items;
+});
+
+const visibleDisplayedHistoricalCount = computed(() => {
+  let count = 0;
+  for (const group of visibleGroups.value) {
+    for (const entry of displayedAutoSelectableEntries(group)) {
+      if (entry.isHistorical) count += 1;
+    }
+  }
+  return count;
 });
 
 const allVisibleAutoSelected = computed(() => {

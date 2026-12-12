@@ -2573,19 +2573,24 @@ export class UpstreamRadarService {
     const activeStagingByEntryId = new Map<number, { id: number; batchId: string; status: string }>();
     const activeUnpackByEntryId = new Map<number, { id: number; status: string }>();
     if (options.includeBuckets && subscriptionIds.length > 0) {
-      if (tableExists(this.db, 'upstream_staging_tasks')) {
+      if (tableExists(this.db, 'upstream_staging_tasks') && tableExists(this.db, 'upstream_staging_batches')) {
         for (const chunk of chunkArray(subscriptionIds, SQLITE_IN_CHUNK_SIZE)) {
           const ph = chunk.map(() => '?').join(',');
           const rows = this.db
             .prepare(
-              `SELECT id, entry_id, batch_id, status
-               FROM upstream_staging_tasks
-               WHERE subscription_id IN (${ph})
-                 AND status IN ('pending','claimed','staged','downloaded','unpacking','unpacked')`
+              `SELECT t.id, t.entry_id, t.batch_id, t.status
+               FROM upstream_staging_tasks t
+               JOIN upstream_staging_batches b ON b.id = t.batch_id
+               WHERE t.subscription_id IN (${ph})
+                 AND b.status != 'cancelled'
+                 AND t.status IN ('pending','claimed','staged','downloaded','unpacking','unpacked','failed')
+               ORDER BY CASE WHEN t.status = 'failed' THEN 1 ELSE 0 END ASC, t.id DESC`
             )
             .all(...chunk) as Array<{ id: number; entry_id: number; batch_id: string; status: string }>;
           for (const row of rows) {
-            activeStagingByEntryId.set(row.entry_id, { id: row.id, batchId: row.batch_id, status: row.status });
+            if (!activeStagingByEntryId.has(row.entry_id)) {
+              activeStagingByEntryId.set(row.entry_id, { id: row.id, batchId: row.batch_id, status: row.status });
+            }
           }
         }
       }
@@ -3911,20 +3916,44 @@ export class UpstreamRadarService {
     if (!inTransaction && ttlMs > 0) {
       const markers = readSqliteChangeMarkers(this.db);
       const dbCache = getOrCreateDbReadCache(this.db);
+      const cloneOverviewValue = () => ({
+        items: payload.items.map((item) => ({ ...item, counts: { ...item.counts } })),
+        ownedNetMissingEntryIds: [...payload.ownedNetMissingEntryIds]
+      });
       dbCache.overviewBySource.set(cacheKey, {
         radarWriteVersion: upstreamRadarWriteVersion,
         galleryStatsVersion,
         dataVersion: markers.dataVersion,
         totalChanges: markers.totalChanges,
         expiresAt: now + ttlMs,
-        value: {
-          items: payload.items.map((item) => ({ ...item, counts: { ...item.counts } })),
-          ownedNetMissingEntryIds: [...payload.ownedNetMissingEntryIds]
-        }
+        value: cloneOverviewValue()
       });
+      if (filterSource && !this.hasOtherSourceActiveSubscriptions(filterSource)) {
+        dbCache.overviewBySource.set('*', {
+          radarWriteVersion: upstreamRadarWriteVersion,
+          galleryStatsVersion,
+          dataVersion: markers.dataVersion,
+          totalChanges: markers.totalChanges,
+          expiresAt: now + ttlMs,
+          value: cloneOverviewValue()
+        });
+      }
     }
 
     return payload;
+  }
+
+  private hasOtherSourceActiveSubscriptions(excludeSource: string): boolean {
+    if (!tableExists(this.db, 'upstream_subscriptions')) return false;
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM upstream_subscriptions s
+         JOIN archive_catalog_creators c ON c.id = s.creator_id
+         WHERE s.source <> ? AND s.is_active = 1 AND c.is_active = 1`
+      )
+      .get(excludeSource) as { cnt: number } | undefined;
+    return Number(row?.cnt ?? 0) > 0;
   }
 
   private buildOverviewPayload(
@@ -4312,6 +4341,7 @@ export class UpstreamRadarService {
     const scheduledTaskByEntryId = this.loadScheduledStagingTaskMap();
     let baseCreators: UpstreamPendingFeedCreatorGroup[];
 
+    const canBackfillWildcard = Boolean(filterSource) && !this.hasOtherSourceActiveSubscriptions(filterSource!);
     if (warmOverviewItems !== null) {
       // Overview cache is already warm: only reconcile owned subscriptions with netMissing > 0!
       const targetSubIds = warmOverviewItems
@@ -4372,17 +4402,28 @@ export class UpstreamRadarService {
         const overviewPayload = this.buildOverviewPayload(activeSubs, batchResults);
         const markers = readSqliteChangeMarkers(this.db);
         const dbCache = getOrCreateDbReadCache(this.db);
+        const cloneOverviewValue = () => ({
+          items: overviewPayload.items.map((item) => ({ ...item, counts: { ...item.counts } })),
+          ownedNetMissingEntryIds: [...overviewPayload.ownedNetMissingEntryIds]
+        });
         dbCache.overviewBySource.set(cacheKey, {
           radarWriteVersion: upstreamRadarWriteVersion,
           galleryStatsVersion,
           dataVersion: markers.dataVersion,
           totalChanges: markers.totalChanges,
           expiresAt: now + ttlMs,
-          value: {
-            items: overviewPayload.items.map((item) => ({ ...item, counts: { ...item.counts } })),
-            ownedNetMissingEntryIds: [...overviewPayload.ownedNetMissingEntryIds]
-          }
+          value: cloneOverviewValue()
         });
+        if (canBackfillWildcard) {
+          dbCache.overviewBySource.set('*', {
+            radarWriteVersion: upstreamRadarWriteVersion,
+            galleryStatsVersion,
+            dataVersion: markers.dataVersion,
+            totalChanges: markers.totalChanges,
+            expiresAt: now + ttlMs,
+            value: cloneOverviewValue()
+          });
+        }
       }
 
       baseCreators = this.buildBasePendingFeedCreators(activeSubs, batchResults, scheduledTaskByEntryId);
@@ -4391,19 +4432,30 @@ export class UpstreamRadarService {
     if (!inTransaction && ttlMs > 0) {
       const markers = readSqliteChangeMarkers(this.db);
       const dbCache = getOrCreateDbReadCache(this.db);
+      const cloneFeedValue = () => ({
+        creators: baseCreators.map((group) => ({
+          ...group,
+          entries: group.entries.map((entry) => ({ ...entry }))
+        }))
+      });
       dbCache.pendingFeedBySource.set(cacheKey, {
         radarWriteVersion: upstreamRadarWriteVersion,
         galleryStatsVersion,
         dataVersion: markers.dataVersion,
         totalChanges: markers.totalChanges,
         expiresAt: now + ttlMs,
-        value: {
-          creators: baseCreators.map((group) => ({
-            ...group,
-            entries: group.entries.map((entry) => ({ ...entry }))
-          }))
-        }
+        value: cloneFeedValue()
       });
+      if (canBackfillWildcard) {
+        dbCache.pendingFeedBySource.set('*', {
+          radarWriteVersion: upstreamRadarWriteVersion,
+          galleryStatsVersion,
+          dataVersion: markers.dataVersion,
+          totalChanges: markers.totalChanges,
+          expiresAt: now + ttlMs,
+          value: cloneFeedValue()
+        });
+      }
     }
 
     return this.filterPendingFeedCreators(baseCreators, {

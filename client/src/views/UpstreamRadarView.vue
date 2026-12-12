@@ -221,7 +221,6 @@
       @refresh="loadAll"
       @open-config="openConfigModal"
       @open-cold-start="openColdStartWizard"
-      @open-backlog="openGlobalBacklogModal"
       @inspect-creator="inspectCreatorFromFeed"
       @ignore-entry="ignoreEntryFromFeed"
       @toggle-cart-entry="handleToggleCartEntry"
@@ -447,6 +446,7 @@ const hasLoadedOnce = ref(false);
 const selectedCreatorId = ref<number | null>(null);
 const reconciliation = ref<CreatorReconciliationResult | null>(null);
 let selectCreatorSeq = 0;
+let suppressNextGroupAutoSelect = false;
 const confirmingRemoveSubId = ref<number | null>(null);
 const confirmingBatchRemoveRoster = ref(false);
 const confirmingIgnoreAllMissing = ref(false);
@@ -577,7 +577,10 @@ function removeEntryIdsFromCart(entryIds: readonly number[]) {
   }
 }
 
-function pruneCartAgainstPendingFeed(feedResult: UpstreamPendingFeedResult | null) {
+function pruneCartAgainstPendingFeed(
+  feedResult: UpstreamPendingFeedResult | null,
+  latestOverview: readonly UpstreamRadarOverviewItem[]
+) {
   if (!feedResult || cartSelection.value.size === 0) return;
   const eligibleIds = new Set<number>();
   for (const group of feedResult.creators) {
@@ -587,19 +590,24 @@ function pruneCartAgainstPendingFeed(feedResult: UpstreamPendingFeedResult | nul
       }
     }
   }
-  // Only prune entries belonging to sources covered by this feed when they are no longer eligible
+  const overviewByKey = new Map<string, UpstreamRadarOverviewItem>();
+  for (const item of latestOverview) {
+    overviewByKey.set(`${item.source}::${item.creatorId}`, item);
+  }
+  // Adjudicate strictly by latest overview & pendingFeed (NEVER consult stale reconciliation.value):
+  // - owned creators: must exist as unstaged entry in latest pendingFeed;
+  // - roster_only creators: excluded from pendingFeed by design, preserved until refreshed via selectCreator().
   const next = new Map(cartSelection.value);
   let changed = false;
   for (const [entryId, item] of next.entries()) {
-    if (item.source === selectedSource.value && !eligibleIds.has(entryId)) {
-      // Keep items from roster_only creators when currently viewing them in creators mode
-      const isCurrentlyVisibleUnstagedInRec =
-        reconciliation.value?.creatorId === item.creatorId &&
-        reconciliation.value.buckets.netMissing.some((e) => e.entryId === entryId && !e.stagingStatus);
-      if (!isCurrentlyVisibleUnstagedInRec) {
-        next.delete(entryId);
-        changed = true;
-      }
+    if (item.source !== selectedSource.value) continue;
+    const ovItem = overviewByKey.get(`${item.source}::${item.creatorId}`);
+    if (ovItem && !isOwnedItem(ovItem)) {
+      continue;
+    }
+    if (!eligibleIds.has(entryId)) {
+      next.delete(entryId);
+      changed = true;
     }
   }
   if (changed) {
@@ -608,8 +616,17 @@ function pruneCartAgainstPendingFeed(feedResult: UpstreamPendingFeedResult | nul
 }
 
 function inspectCreatorFromFeed(creatorId: number) {
+  // Clear conflicting sidebar search & quick filters so the target creator is guaranteed visible
+  creatorSearch.value = '';
+  creatorOnlyWithMissing.value = false;
+  creatorOnlyRecent7d.value = false;
+  creatorOnlyLiked.value = false;
+  creatorOnlyConfirmable.value = false;
   selectedCreatorId.value = creatorId;
-  activeCreatorGroup.value = 'owned';
+  if (activeCreatorGroup.value !== 'owned') {
+    suppressNextGroupAutoSelect = true;
+    activeCreatorGroup.value = 'owned';
+  }
   setViewMode('creators', { skipAutoSelect: true });
   void selectCreator(creatorId);
 }
@@ -727,6 +744,10 @@ const filteredOverview = computed(() => {
 
 watch(activeCreatorGroup, () => {
   confirmingBatchRemoveRoster.value = false;
+  if (suppressNextGroupAutoSelect) {
+    suppressNextGroupAutoSelect = false;
+    return;
+  }
   if (viewMode.value !== 'creators') return;
   if (filteredOverview.value.length > 0 && !filteredOverview.value.some((i) => i.creatorId === selectedCreatorId.value)) {
     void selectCreator(filteredOverview.value[0]!.creatorId);
@@ -759,7 +780,6 @@ async function loadPendingFeedQuiet(): Promise<UpstreamPendingFeedResult | null>
     if (res && Array.isArray(res.creators)) {
       pendingFeed.value = res;
       pendingFeedError.value = '';
-      pruneCartAgainstPendingFeed(res);
       return res;
     }
     return null;
@@ -778,7 +798,7 @@ async function loadAll() {
   confirmingBatchRemoveRoster.value = false;
   confirmingIgnoreAllMissing.value = false;
   try {
-    const [, srcRes, ovRes] = await Promise.all([
+    const [feedRes, srcRes, ovRes] = await Promise.all([
       loadPendingFeedQuiet(),
       fetchUpstreamSources(),
       fetchUpstreamOverview(selectedSource.value)
@@ -792,6 +812,14 @@ async function loadAll() {
       activeCreatorGroup.value = 'roster_only';
     }
 
+    if (viewMode.value !== 'creators') {
+      selectCreatorSeq += 1;
+      reconciliation.value = null;
+    }
+
+    // Prune cart ONLY after latest ovRes.items arrives (and after clearing stale reconciliation in feed mode)
+    pruneCartAgainstPendingFeed(feedRes, ovRes.items);
+
     const candidates = filteredOverview.value.length > 0 ? filteredOverview.value : ovRes.items;
     if (candidates.length > 0) {
       if (viewMode.value === 'creators') {
@@ -800,9 +828,6 @@ async function loadAll() {
             ? selectedCreatorId.value
             : candidates[0]!.creatorId;
         await selectCreator(targetId);
-      } else {
-        selectCreatorSeq += 1;
-        reconciliation.value = null;
       }
     } else {
       selectCreatorSeq += 1;
@@ -976,7 +1001,13 @@ async function enqueueSelectedToStaging(entryIds: number[], explicitSource?: str
     removeEntryIdsFromCart(entryIds);
     targetStagingBatchId.value = res.batch.id;
     lastEnqueuedBatchId.value = res.batch.id;
-    notice.value = `已将 ${res.createdCount} 条待补新图加入批次 ${res.batch.id}（当前 ${res.creatorCount}/${res.batch.maxCreators} 位博主${res.skippedActiveCount > 0 ? `，跳过已在途 ${res.skippedActiveCount} 条` : ''}）。`;
+    notice.value =
+      `已将 ${res.createdCount} 条待补新图加入批次 ${res.batch.id}（当前 ${res.creatorCount}/${res.batch.maxCreators} 位博主` +
+      (res.skippedActiveCount > 0 ? `，跳过已在途 ${res.skippedActiveCount} 条` : '') +
+      (res.skippedIneligibleCount && res.skippedIneligibleCount > 0
+        ? `，跳过已忽略/已核销 ${res.skippedIneligibleCount} 条`
+        : '') +
+      '）。';
     await Promise.all([loadAll(), loadStagingBatchesQuiet()]);
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
   } catch (cause) {
@@ -997,28 +1028,30 @@ async function enqueueCartToStaging() {
   );
 }
 
-async function enqueueWholeCreatorToStaging(explicitNonPlaceholderEntryIds?: number[]) {
+async function enqueueWholeCreatorToStaging() {
   if (!reconciliation.value) return;
+  const targetCreatorId = reconciliation.value.creatorId;
+  const targetSource = reconciliation.value.source;
+  const targetCreatorName = reconciliation.value.creatorName;
+  const targetSubscriptionId = reconciliation.value.subscriptionId;
   loading.value = true;
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
   try {
-    const entryIds =
-      Array.isArray(explicitNonPlaceholderEntryIds) && explicitNonPlaceholderEntryIds.length > 0
-        ? explicitNonPlaceholderEntryIds
-        : undefined;
     const res = await createOrAppendUpstreamStagingBatch({
       ...(targetStagingBatchId.value ? { batchId: targetStagingBatchId.value } : {}),
-      ...(entryIds ? { entryIds } : { subscriptionIds: [reconciliation.value.subscriptionId] }),
-      source: reconciliation.value.source
+      subscriptionIds: [targetSubscriptionId],
+      source: targetSource
     });
-    if (entryIds) {
-      removeEntryIdsFromCart(entryIds);
-    }
+    // Clear this creator's entries from cart after whole-creator enqueue succeeds
+    const creatorEntryIds = [...cartSelection.value.values()]
+      .filter((item) => item.creatorId === targetCreatorId && item.source === targetSource)
+      .map((item) => item.entryId);
+    removeEntryIdsFromCart(creatorEntryIds);
     targetStagingBatchId.value = res.batch.id;
     lastEnqueuedBatchId.value = res.batch.id;
-    notice.value = `已将 ${reconciliation.value.creatorName} 的 ${res.createdCount} 条待补新图加入批次 ${res.batch.id}（当前 ${res.creatorCount}/${res.batch.maxCreators} 位博主）。`;
+    notice.value = `已将 ${targetCreatorName} 的 ${res.createdCount} 条待补新图加入批次 ${res.batch.id}（当前 ${res.creatorCount}/${res.batch.maxCreators} 位博主${res.skippedActiveCount > 0 ? `，跳过已在途 ${res.skippedActiveCount} 条` : ''}）。`;
     await Promise.all([loadAll(), loadStagingBatchesQuiet()]);
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
   } catch (cause) {

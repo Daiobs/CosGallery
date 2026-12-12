@@ -33,6 +33,14 @@
         >
           超出单批博主上限：合并后将达到 {{ projection.projectedCreatorCount }} 位博主（上限 {{ projection.limit }} 位），请改选新建批次或减少勾选。
         </p>
+        <p
+          v-if="exceedsEntryLimit"
+          class="m-0 font-semibold text-red-600 dark:text-red-400"
+          role="alert"
+          data-test="cart-entry-limit-warning"
+        >
+          超出单次提交条目上限：当前已选 {{ cartItems.length }} 套（上限 {{ MAX_CART_ENTRIES }} 套），请减少勾选或分批提交。
+        </p>
       </div>
 
       <div class="flex shrink-0 flex-wrap items-center gap-2">
@@ -48,7 +56,7 @@
         <button
           type="button"
           class="btn-primary px-3 py-1.5 text-xs font-semibold"
-          :disabled="busy || cartItems.length === 0 || projection.exceedsLimit"
+          :disabled="busy || cartItems.length === 0 || projection.exceedsLimit || exceedsEntryLimit"
           data-test="cart-submit-btn"
           @click="$emit('submit')"
         >
@@ -66,6 +74,8 @@ import {
   computeProjectedBatchCreatorCount,
   type RadarCartItem
 } from '../../utils/upstream-radar-formatters';
+
+const MAX_CART_ENTRIES = 2000;
 
 const props = defineProps<{
   cartItems: readonly RadarCartItem[];
@@ -96,6 +106,7 @@ const selectedTargetBatch = computed(
 const projection = computed(() =>
   computeProjectedBatchCreatorCount(selectedTargetBatch.value, props.cartItems, 50)
 );
+const exceedsEntryLimit = computed(() => props.cartItems.length > MAX_CART_ENTRIES);
 </script>
 
 <style scoped>

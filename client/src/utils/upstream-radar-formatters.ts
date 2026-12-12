@@ -54,7 +54,8 @@ export function stagingStatusText(status: string): string {
       staged: '已暂存网盘',
       downloaded: '待解包',
       unpacking: '解包中',
-      unpacked: '已解包待入库'
+      unpacked: '已解包待入库',
+      failed: '转存失败'
     }[status] ?? status
   );
 }

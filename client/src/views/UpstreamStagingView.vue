@@ -514,10 +514,13 @@ watch(
   }
 );
 
+let scanRequestSeq = 0;
+
 async function handleScanInboxQuiet(options: { skipManualCandidateReset?: boolean } = {}) {
+  const seq = ++scanRequestSeq;
   try {
     const scanned = await scanUpstreamUnpackInbox();
-    if (unmounted) return;
+    if (unmounted || seq !== scanRequestSeq) return;
     scanResult.value = scanned;
     if (!options.skipManualCandidateReset) {
       manualCacheResetToken.value += 1;
@@ -645,6 +648,7 @@ async function handleInvalidateDelivery(subscriptionId: number) {
 }
 
 async function handleScanInbox() {
+  const seq = ++scanRequestSeq;
   working.value = true;
   scanning.value = true;
   error.value = '';
@@ -654,7 +658,7 @@ async function handleScanInbox() {
       scanUpstreamUnpackInbox(),
       fetchUpstreamUnpackJobs({ limit: 200 }).catch(() => null)
     ]);
-    if (unmounted) return;
+    if (unmounted || seq !== scanRequestSeq) return;
     scanResult.value = scanned;
     if (jobsRes) {
       jobs.value = jobsRes.jobs;
@@ -662,7 +666,7 @@ async function handleScanInbox() {
     manualCacheResetToken.value += 1;
     notice.value = `扫描完成：匹配批次包 ${scanResult.value.stagingItems.length} 个，手工放入包 ${scanResult.value.manualItems.length} 个。`;
   } catch (err) {
-    if (!unmounted) {
+    if (!unmounted && seq === scanRequestSeq) {
       error.value = formatError(err);
     }
   } finally {

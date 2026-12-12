@@ -88,12 +88,22 @@
         :data-test="`batch-attention-tasks-${batch.id}`"
       >
         <div class="flex flex-wrap items-center justify-between gap-2 text-[0.72rem]">
-          <span
-            class="font-semibold"
-            :class="batchFailedTasks(batch).length > 0 ? 'text-red-700 dark:text-red-300' : 'text-muted'"
-          >
-            需关注任务明细（失败 {{ batchFailedTasks(batch).length }} · 待转存/领取中 {{ batchNonFailedAttentionTasks(batch).length }}）
-          </span>
+          <div class="flex flex-wrap items-center gap-2">
+            <span
+              class="font-semibold"
+              :class="batch.counts.failed > 0 || batchFailedTasks(batch).length > 0 ? 'text-red-700 dark:text-red-300' : 'text-muted'"
+              :data-test="`batch-attention-summary-${batch.id}`"
+            >
+              需关注任务明细（失败 {{ batch.counts.failed }} · 待转存/领取中 {{ batch.counts.pending + batch.counts.claimed }}）
+            </span>
+            <span
+              v-if="isAttentionTruncated(batch)"
+              class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[0.68rem] font-medium text-amber-800 dark:text-amber-200"
+              :data-test="`batch-attention-truncated-${batch.id}`"
+            >
+              已展示前 {{ batchAttentionTasks(batch).length }} / 共 {{ trueAttentionTotal(batch) }} 条（优先展示失败项）
+            </span>
+          </div>
           <span class="text-muted">单条移出后会自动更新批次状态与追更红点</span>
         </div>
 
@@ -139,12 +149,22 @@
           </div>
           <button
             type="button"
-            class="btn-ghost shrink-0 px-2 py-0.5 text-[0.72rem] text-red-600 hover:bg-red-500/10 dark:text-red-400"
-            :disabled="working"
+            class="btn-ghost shrink-0 px-2 py-0.5 text-[0.72rem]"
+            :class="
+              task.status === 'claimed'
+                ? 'cursor-not-allowed text-muted opacity-55'
+                : 'text-red-600 hover:bg-red-500/10 dark:text-red-400'
+            "
+            :disabled="working || task.status === 'claimed'"
+            :title="
+              task.status === 'claimed'
+                ? '插件正在转存本组任务，请等待本组回执完成或先点击「重试失败/释放卡住」后再移出'
+                : '从当前批次移出此条任务'
+            "
             :data-test="`cancel-task-${task.taskId}`"
-            @click="$emit('cancel-task', task.taskId)"
+            @click="task.status !== 'claimed' && $emit('cancel-task', task.taskId)"
           >
-            移出此项
+            {{ task.status === 'claimed' ? '插件转存中' : '移出此项' }}
           </button>
         </div>
 
@@ -180,12 +200,22 @@
               </div>
               <button
                 type="button"
-                class="btn-ghost shrink-0 px-2 py-0.5 text-[0.72rem] text-red-600 hover:bg-red-500/10 dark:text-red-400"
-                :disabled="working"
+                class="btn-ghost shrink-0 px-2 py-0.5 text-[0.72rem]"
+                :class="
+                  task.status === 'claimed'
+                    ? 'cursor-not-allowed text-muted opacity-55'
+                    : 'text-red-600 hover:bg-red-500/10 dark:text-red-400'
+                "
+                :disabled="working || task.status === 'claimed'"
+                :title="
+                  task.status === 'claimed'
+                    ? '插件正在转存本组任务，请等待本组回执完成或先点击「重试失败/释放卡住」后再移出'
+                    : '从当前批次移出此条任务'
+                "
                 :data-test="`cancel-task-${task.taskId}`"
-                @click="$emit('cancel-task', task.taskId)"
+                @click="task.status !== 'claimed' && $emit('cancel-task', task.taskId)"
               >
-                移出此项
+                {{ task.status === 'claimed' ? '插件转存中' : '移出此项' }}
               </button>
             </div>
           </div>
@@ -348,6 +378,14 @@ function batchUnprocessedCount(batchId: string): number {
 
 function batchAttentionTasks(batch: UpstreamStagingBatchView): UpstreamStagingAttentionTask[] {
   return batch.attentionTasks ?? [];
+}
+
+function trueAttentionTotal(batch: UpstreamStagingBatchView): number {
+  return batch.counts.failed + batch.counts.pending + batch.counts.claimed;
+}
+
+function isAttentionTruncated(batch: UpstreamStagingBatchView): boolean {
+  return trueAttentionTotal(batch) > batchAttentionTasks(batch).length;
 }
 
 function batchFailedTasks(batch: UpstreamStagingBatchView): UpstreamStagingAttentionTask[] {

@@ -1954,23 +1954,46 @@ describe('UpstreamRadarView', () => {
     expect(creator11Card.findAll('[data-test^="feed-entry-row-"]')).toHaveLength(5);
     expect(wrapper.get('[data-test="feed-expand-creator-11"]').text()).toContain('展开全部（共 8 条）');
 
+    // P2-4 WYSIWYG: before expanding creator 11 (first 5 entries include 1 placeholder -> 4 selectable + 1 from creator 12 = 5)
+    expect(wrapper.get('[data-test="feed-select-all-visible-btn"]').text()).toContain('全选当前展开可见（5）');
+    expect(wrapper.get('[data-test="feed-select-creator-11"]').text()).toContain('全选本博主（7）');
+    await wrapper.get('[data-test="feed-select-all-visible-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 2 位博主 · 5 套新图');
+    // Unselect all displayed before expanding
+    await wrapper.get('[data-test="feed-select-all-visible-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="radar-cart-bar"]').exists()).toBe(false);
+
+    // Expand creator 11 -> all 8 rows rendered, historical hint shown when onlyNew is off
     await wrapper.get('[data-test="feed-expand-creator-11"]').trigger('click');
     await flushPromises();
     expect(creator11Card.findAll('[data-test^="feed-entry-row-"]')).toHaveLength(8);
     expect(wrapper.get('[data-test="feed-expand-creator-11"]').text()).toContain('收起至最新 5 条');
+    expect(wrapper.get('[data-test="feed-includes-historical-hint"]').text()).toContain('2 条历史旧账');
 
-    // Unbaselined creator with totalNetMissing > 10 shows gentle badge
+    // P2-5: Unbaselined creator with totalNetMissing > 10 shows gentle badge + targeted inspect link ONLY (NO global backlog button)
     expect(wrapper.find('[data-test="feed-unbaselined-badge-12"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="feed-open-backlog-12"]').exists()).toBe(false);
+    expect(wrapper.get('[data-test="feed-unbaselined-inspect-12"]').text()).toContain('按博主核对并建立基线');
 
-    // Placeholder entry 9102 shows grey badge and is strictly skipped by Select All Visible
+    // Placeholder entry 9102 shows grey badge and is strictly skipped by Select All Expanded Visible
     expect(wrapper.get('[data-test="entry-placeholder-badge-9102"]').text()).toContain('上游缺档占位');
+    expect(wrapper.get('[data-test="feed-select-all-visible-btn"]').text()).toContain('全选当前展开可见（8）');
     await wrapper.get('[data-test="feed-select-all-visible-btn"]').trigger('click');
     await flushPromises();
 
-    // 9 total entries - 1 placeholder = 8 selected across 2 creators!
+    // 9 total expanded entries - 1 placeholder = 8 selected across 2 creators!
     expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 2 位博主 · 8 套新图');
     expect((wrapper.get('[data-test="feed-entry-check-9102"]').element as HTMLInputElement).checked).toBe(false);
     expect((wrapper.get('[data-test="feed-entry-check-9101"]').element as HTMLInputElement).checked).toBe(true);
+
+    // Enabling onlyNew hides historical entries and removes historical hint
+    await wrapper.get('[data-test="feed-filter-only-new"]').setValue(true);
+    await flushPromises();
+    expect(wrapper.find('[data-test="feed-includes-historical-hint"]').exists()).toBe(false);
+    await wrapper.get('[data-test="feed-filter-only-new"]').setValue(false);
+    await flushPromises();
 
     // Hide placeholder filter removes placeholder row from feed
     await wrapper.get('[data-test="feed-filter-hide-placeholders"]').setValue(true);
@@ -2231,13 +2254,19 @@ describe('UpstreamRadarView', () => {
     await flushPromises();
 
     expect(wrapper.get('[data-test="entry-placeholder-badge-9402"]').text()).toContain('上游缺档占位');
-    // Whole-creator button strictly skips placeholder 9402 (only sends [9401])
+    // P2-1: Whole-creator button restores subscriptionIds submission (backend live reconciliation + placeholder skip)
+    // and clears creator 12's cart entries on success while preserving creator 11's cart entry (9301)
+    await wrapper.get('[data-test="staging-check-9401"]').setValue(true);
+    await flushPromises();
+    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 2 位博主 · 2 套新图');
     await wrapper.get('[data-test="enqueue-creator-staging-btn"]').trigger('click');
     await flushPromises();
     expect(apiMocks.createOrAppendUpstreamStagingBatch).toHaveBeenCalledWith({
-      entryIds: [9401],
+      subscriptionIds: [2],
       source: 'ecytt'
     });
+    expect((wrapper.get('[data-test="staging-check-9401"]').element as HTMLInputElement).checked).toBe(false);
+    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 1 位博主 · 1 套新图');
     // Re-queue mock rejection for step 5 cart failure test
     apiMocks.createOrAppendUpstreamStagingBatch.mockRejectedValueOnce(new Error('服务暂时繁忙'));
 
@@ -2525,6 +2554,460 @@ describe('UpstreamRadarView', () => {
     expect(wrapper.find('[data-test="feed-error-state"]').exists()).toBe(false);
     expect(wrapper.find('[data-test="feed-creator-card-11"]').exists()).toBe(true);
     expect(wrapper.text()).toContain('恢复后新套');
+
+    wrapper.unmount();
+  });
+
+  it('Round 3 P1-3: prunes owned cart strictly by fresh pendingFeed (no stale reconciliation revival) while preserving two roster_only creators across view refreshes', async () => {
+    localStorage.setItem('cosgallery:radar-view-mode', 'creators');
+
+    const overviewItems = [
+      {
+        subscriptionId: 1,
+        source: 'ecytt',
+        creatorId: 11,
+        creatorName: 'SynthOwned11',
+        preference: 'liked',
+        localWorkCount: 5,
+        trackingGroup: 'owned' as const,
+        sourceCollectionId: 'post:7011',
+        wpPostId: 7011,
+        collectionTitle: 'SynthOwned11 合集',
+        declaredWorkCount: 2,
+        collectionUrl: null,
+        lastModifiedGmt: '2026-12-12T08:00:00',
+        lastUpdateNote: null,
+        lastSyncedAt: '2026-12-12T08:00:00.000Z',
+        circuitBreakerTripped: false,
+        circuitBreakerReason: null,
+        counts: { totalActiveEntries: 1, confirmedSatisfied: 0, likelyOwnedUnaccepted: 0, likelyOwnedConfirmable: 0, likelyOwnedOtherSourceOnly: 0, likelyOwnedAmbiguous: 0, netMissing: 1, totalLegacyCostuanCoMigrations: 0 }
+      },
+      {
+        subscriptionId: 21,
+        source: 'ecytt',
+        creatorId: 21,
+        creatorName: 'SynthRoster21',
+        preference: null,
+        localWorkCount: 0,
+        trackingGroup: 'roster_only' as const,
+        sourceCollectionId: 'post:7021',
+        wpPostId: 7021,
+        collectionTitle: 'SynthRoster21 合集',
+        declaredWorkCount: 1,
+        collectionUrl: null,
+        lastModifiedGmt: '2026-12-12T07:00:00',
+        lastUpdateNote: null,
+        lastSyncedAt: '2026-12-12T07:00:00.000Z',
+        circuitBreakerTripped: false,
+        circuitBreakerReason: null,
+        counts: { totalActiveEntries: 1, confirmedSatisfied: 0, likelyOwnedUnaccepted: 0, likelyOwnedConfirmable: 0, likelyOwnedOtherSourceOnly: 0, likelyOwnedAmbiguous: 0, netMissing: 1, totalLegacyCostuanCoMigrations: 0 }
+      },
+      {
+        subscriptionId: 22,
+        source: 'ecytt',
+        creatorId: 22,
+        creatorName: 'SynthRoster22',
+        preference: null,
+        localWorkCount: 0,
+        trackingGroup: 'roster_only' as const,
+        sourceCollectionId: 'post:7022',
+        wpPostId: 7022,
+        collectionTitle: 'SynthRoster22 合集',
+        declaredWorkCount: 1,
+        collectionUrl: null,
+        lastModifiedGmt: '2026-12-12T06:00:00',
+        lastUpdateNote: null,
+        lastSyncedAt: '2026-12-12T06:00:00.000Z',
+        circuitBreakerTripped: false,
+        circuitBreakerReason: null,
+        counts: { totalActiveEntries: 1, confirmedSatisfied: 0, likelyOwnedUnaccepted: 0, likelyOwnedConfirmable: 0, likelyOwnedOtherSourceOnly: 0, likelyOwnedAmbiguous: 0, netMissing: 1, totalLegacyCostuanCoMigrations: 0 }
+      }
+    ];
+    apiMocks.fetchUpstreamOverview.mockResolvedValue({ items: overviewItems });
+
+    let owned9701StillMissing = true;
+    let roster21EntryStillMissing = true;
+
+    apiMocks.fetchUpstreamPendingFeed.mockImplementation(async () => ({
+      creators: owned9701StillMissing
+        ? [
+            {
+              subscriptionId: 1,
+              creatorId: 11,
+              creatorName: 'SynthOwned11',
+              source: 'ecytt',
+              localWorkCount: 5,
+              lastModifiedGmt: '2026-12-12T08:00:00',
+              lastUpdateNote: null,
+              reliableHighWaterMark: 10,
+              isUnbaselined: false,
+              totalNetMissing: 1,
+              unscheduledNetMissing: 1,
+              newNetMissingCount: 1,
+              historicalNetMissingCount: 0,
+              entries: [
+                {
+                  entryId: 9701,
+                  sourceOrder: 11,
+                  sourceOrderLabel: 'NO.011',
+                  cleanTitle: 'Owned Set 11',
+                  mediaSummary: '20P 100MB',
+                  declaredImages: 20,
+                  declaredVideos: null,
+                  declaredBytes: 104857600,
+                  firstSeenAt: '2026-12-12T08:00:00.000Z',
+                  isHistorical: false,
+                  stagingStatus: null,
+                  stagingBatchId: null,
+                  isUpstreamPlaceholder: false
+                }
+              ]
+            }
+          ]
+        : [],
+      totalCreators: owned9701StillMissing ? 1 : 0,
+      totalEntries: owned9701StillMissing ? 1 : 0,
+      totalNewEntries: owned9701StillMissing ? 1 : 0,
+      totalPlaceholderEntries: 0,
+      inFlightExcludedCount: 0
+    }));
+
+    const makeRec = (creatorId: number, entryId: number | null, trackingGroup: 'owned' | 'roster_only') => ({
+      source: 'ecytt',
+      subscriptionId: creatorId === 11 ? 1 : creatorId,
+      creatorId,
+      creatorName: creatorId === 11 ? 'SynthOwned11' : `SynthRoster${creatorId}`,
+      localWorkCount: trackingGroup === 'owned' ? 5 : 0,
+      trackingGroup,
+      sourceCollectionId: `post:70${creatorId}`,
+      wpPostId: 7000 + creatorId,
+      collectionTitle: `Creator ${creatorId} 合集`,
+      declaredWorkCount: 1,
+      collectionUrl: null,
+      lastModifiedGmt: '2026-12-12T08:00:00',
+      lastUpdateNote: null,
+      lastSyncedAt: '2026-12-12T08:00:00.000Z',
+      circuitBreakerTripped: false,
+      circuitBreakerReason: null,
+      counts: {
+        totalActiveEntries: entryId ? 1 : 0,
+        confirmedSatisfied: 0,
+        likelyOwnedUnaccepted: 0,
+        likelyOwnedConfirmable: 0,
+        likelyOwnedOtherSourceOnly: 0,
+        likelyOwnedAmbiguous: 0,
+        netMissing: entryId ? 1 : 0,
+        totalLegacyCostuanCoMigrations: 0
+      },
+      buckets: {
+        netMissing: entryId
+          ? [
+              {
+                entryId,
+                entryKey: `ord:${entryId}`,
+                sourceOrder: entryId,
+                sourceOrderLabel: `NO.${entryId}`,
+                rawTitle: `NO.${entryId} Set`,
+                cleanTitle: `Set ${entryId}`,
+                mediaSummary: '20P',
+                declaredImages: 20,
+                declaredVideos: null,
+                declaredBytes: null,
+                orderCollision: false,
+                firstSeenAt: '2026-12-12T08:00:00.000Z',
+                lastSeenAt: '2026-12-12T08:00:00.000Z',
+                bucket: 'net_missing',
+                subKind: null,
+                canOneClickConfirm: false,
+                reason: '新增待补',
+                recommendedLocalWorkId: null,
+                legacyCostuanCoMigrationCount: 0,
+                candidates: [],
+                collectionUrl: null
+              }
+            ]
+          : [],
+        likelyOwnedUnaccepted: [],
+        confirmedSatisfied: [],
+        ignored: []
+      }
+    });
+
+    apiMocks.fetchCreatorReconciliation.mockImplementation(async (creatorId: number) => {
+      if (creatorId === 11) {
+        // Deliberately simulate stale reconciliation still returning 9701 on initial mount before feed drops it
+        return makeRec(11, owned9701StillMissing ? 9701 : null, 'owned');
+      }
+      if (creatorId === 21) {
+        return makeRec(21, roster21EntryStillMissing ? 9801 : null, 'roster_only');
+      }
+      return makeRec(22, 9802, 'roster_only');
+    });
+
+    const { wrapper } = await mountRadar();
+
+    // 1. Check owned creator 11's entry 9701
+    await wrapper.get('[data-test="staging-check-9701"]').setValue(true);
+    await flushPromises();
+    expect(wrapper.get('[data-test="radar-cart-pill"]').text()).toContain('1 位博主 · 1 套');
+
+    // 2. Switch to roster_only group and check entries from TWO roster_only creators (21 -> 9801, 22 -> 9802)
+    await wrapper.get('[data-test="group-tab-roster"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-test="staging-check-9801"]').setValue(true);
+    await flushPromises();
+    await wrapper.get('[data-test="creator-row-22"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-test="staging-check-9802"]').setValue(true);
+    await flushPromises();
+    expect(wrapper.get('[data-test="radar-cart-pill"]').text()).toContain('3 位博主 · 3 套');
+
+    // 3. While STILL in creators mode (reconciliation.value holds 9701), execute global HWM backlog ignore!
+    // Even if subsequent creator reconciliation is still pending/stale, owned 9701 MUST be pruned immediately by fresh pendingFeed
+    // while BOTH roster_only entries (9801, 9802) MUST survive!
+    await wrapper.get('[data-test="group-tab-owned"]').trigger('click');
+    await flushPromises();
+    apiMocks.fetchUpstreamBacklogPreview.mockResolvedValue({
+      source: 'ecytt',
+      generatedAt: '2026-12-12T08:00:00.000Z',
+      hwmCleanup: {
+        totalHistoricalEntries: 1,
+        totalPreservedNewEntries: 0,
+        creatorsCount: 1,
+        hwmAlreadyIgnoredCount: 0,
+        creators: [
+          {
+            creatorId: 11,
+            creatorName: 'SynthOwned11',
+            localWorkCount: 5,
+            reliableHighWaterMark: 11,
+            historicalCount: 1,
+            preservedNewCount: 0,
+            hwmAlreadyIgnoredCount: 0,
+            sampleHistoricalTitles: ['NO.011 Owned Set 11']
+          }
+        ]
+      },
+      tier0Confirm: {
+        totalConfirmableEntries: 0,
+        totalCoMigrationCount: 0,
+        creatorsCount: 0,
+        creators: []
+      },
+      highConfidenceManual: {
+        totalEntries: 0,
+        totalCoMigrationCount: 0,
+        creatorsCount: 0,
+        creators: []
+      }
+    });
+    apiMocks.ignoreUpstreamHistoricalBacklog.mockImplementationOnce(async () => {
+      owned9701StillMissing = false;
+      return { affectedCreators: 1, ignoredCount: 1, preservedNewCount: 0 };
+    });
+
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
+    await wrapper.get('[data-test="open-global-backlog-btn"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-test="backlog-hwm-execute-btn"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-test="close-global-backlog-btn"]').trigger('click');
+    await flushPromises();
+
+    // Owned 9701 was pruned immediately; BOTH roster_only entries (9801, 9802) survived!
+    expect(wrapper.get('[data-test="radar-cart-pill"]').text()).toContain('2 位博主 · 2 套');
+
+    // Cross-view refresh in feed mode ALSO keeps both roster_only entries intact
+    await wrapper.get('[data-test="radar-view-mode-feed"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-test="feed-refresh-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="radar-cart-pill"]').text()).toContain('2 位博主 · 2 套');
+
+    // 4. Switch back to creators mode -> roster 21 refreshes with 9801 gone -> ONLY 9801 is pruned, roster 22's 9802 remains!
+    roster21EntryStillMissing = false;
+    await wrapper.get('[data-test="radar-view-mode-creators"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-test="group-tab-roster"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-test="creator-row-21"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="radar-cart-pill"]').text()).toContain('1 位博主 · 1 套');
+
+    wrapper.unmount();
+  });
+
+  it('Round 3 P2-3: inspecting creator from feed clears stale sidebar filters and suppresses cross-group watcher auto-select overwrite', async () => {
+    localStorage.setItem('cosgallery:radar-view-mode', 'creators');
+
+    apiMocks.fetchUpstreamOverview.mockResolvedValue({
+      items: [
+        {
+          subscriptionId: 1,
+          source: 'ecytt',
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          preference: 'liked',
+          localWorkCount: 5,
+          trackingGroup: 'owned',
+          sourceCollectionId: 'post:7001',
+          wpPostId: 7001,
+          collectionTitle: 'SynthAlpha 合集',
+          declaredWorkCount: 2,
+          collectionUrl: null,
+          lastModifiedGmt: '2026-12-12T10:00:00',
+          lastUpdateNote: null,
+          lastSyncedAt: '2026-12-12T10:00:00.000Z',
+          circuitBreakerTripped: false,
+          circuitBreakerReason: null,
+          counts: { totalActiveEntries: 1, confirmedSatisfied: 0, likelyOwnedUnaccepted: 0, likelyOwnedConfirmable: 0, likelyOwnedOtherSourceOnly: 0, likelyOwnedAmbiguous: 0, netMissing: 1, totalLegacyCostuanCoMigrations: 0 }
+        },
+        {
+          subscriptionId: 2,
+          source: 'ecytt',
+          creatorId: 12,
+          creatorName: 'SynthBetaTarget',
+          preference: null,
+          localWorkCount: 3,
+          trackingGroup: 'owned',
+          sourceCollectionId: 'post:7002',
+          wpPostId: 7002,
+          collectionTitle: 'SynthBetaTarget 合集',
+          declaredWorkCount: 2,
+          collectionUrl: null,
+          lastModifiedGmt: '2026-12-12T09:00:00',
+          lastUpdateNote: null,
+          lastSyncedAt: '2026-12-12T09:00:00.000Z',
+          circuitBreakerTripped: false,
+          circuitBreakerReason: null,
+          counts: { totalActiveEntries: 1, confirmedSatisfied: 0, likelyOwnedUnaccepted: 0, likelyOwnedConfirmable: 0, likelyOwnedOtherSourceOnly: 0, likelyOwnedAmbiguous: 0, netMissing: 1, totalLegacyCostuanCoMigrations: 0 }
+        },
+        {
+          subscriptionId: 3,
+          source: 'ecytt',
+          creatorId: 31,
+          creatorName: 'SynthRosterOnly',
+          preference: null,
+          localWorkCount: 0,
+          trackingGroup: 'roster_only',
+          sourceCollectionId: 'post:7031',
+          wpPostId: 7031,
+          collectionTitle: 'SynthRosterOnly 合集',
+          declaredWorkCount: 1,
+          collectionUrl: null,
+          lastModifiedGmt: '2026-12-12T08:00:00',
+          lastUpdateNote: null,
+          lastSyncedAt: '2026-12-12T08:00:00.000Z',
+          circuitBreakerTripped: false,
+          circuitBreakerReason: null,
+          counts: { totalActiveEntries: 1, confirmedSatisfied: 0, likelyOwnedUnaccepted: 0, likelyOwnedConfirmable: 0, likelyOwnedOtherSourceOnly: 0, likelyOwnedAmbiguous: 0, netMissing: 1, totalLegacyCostuanCoMigrations: 0 }
+        }
+      ]
+    });
+
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({
+      creators: [
+        {
+          subscriptionId: 2,
+          creatorId: 12,
+          creatorName: 'SynthBetaTarget',
+          source: 'ecytt',
+          localWorkCount: 3,
+          lastModifiedGmt: '2026-12-12T09:00:00',
+          lastUpdateNote: null,
+          reliableHighWaterMark: 10,
+          isUnbaselined: false,
+          totalNetMissing: 1,
+          unscheduledNetMissing: 1,
+          newNetMissingCount: 1,
+          historicalNetMissingCount: 0,
+          entries: [
+            {
+              entryId: 9912,
+              sourceOrder: 12,
+              sourceOrderLabel: 'NO.012',
+              cleanTitle: 'Target Set',
+              mediaSummary: '20P 100MB',
+              declaredImages: 20,
+              declaredVideos: null,
+              declaredBytes: 104857600,
+              firstSeenAt: '2026-12-12T09:00:00.000Z',
+              isHistorical: false,
+              stagingStatus: null,
+              stagingBatchId: null,
+              isUpstreamPlaceholder: false
+            }
+          ]
+        }
+      ],
+      totalCreators: 1,
+      totalEntries: 1,
+      totalNewEntries: 1,
+      totalPlaceholderEntries: 0,
+      inFlightExcludedCount: 0
+    });
+
+    const buildRec = (creatorId: number, creatorName: string) => ({
+      source: 'ecytt',
+      subscriptionId: creatorId === 12 ? 2 : creatorId === 31 ? 3 : 1,
+      creatorId,
+      creatorName,
+      localWorkCount: creatorId === 31 ? 0 : 3,
+      trackingGroup: creatorId === 31 ? ('roster_only' as const) : ('owned' as const),
+      sourceCollectionId: `post:70${creatorId}`,
+      wpPostId: 7000 + creatorId,
+      collectionTitle: `${creatorName} 合集`,
+      declaredWorkCount: 1,
+      collectionUrl: null,
+      lastModifiedGmt: '2026-12-12T09:00:00',
+      lastUpdateNote: null,
+      lastSyncedAt: '2026-12-12T09:00:00.000Z',
+      circuitBreakerTripped: false,
+      circuitBreakerReason: null,
+      counts: { totalActiveEntries: 1, confirmedSatisfied: 0, likelyOwnedUnaccepted: 0, likelyOwnedConfirmable: 0, likelyOwnedOtherSourceOnly: 0, likelyOwnedAmbiguous: 0, netMissing: 0, totalLegacyCostuanCoMigrations: 0 },
+      buckets: { netMissing: [], likelyOwnedUnaccepted: [], confirmedSatisfied: [], ignored: [] }
+    });
+
+    apiMocks.fetchCreatorReconciliation.mockImplementation(async (creatorId: number) =>
+      buildRec(creatorId, creatorId === 12 ? 'SynthBetaTarget' : creatorId === 31 ? 'SynthRosterOnly' : 'SynthAlpha')
+    );
+
+    const { wrapper } = await mountRadar();
+
+    // Put sidebar into non-default 'roster_only' group + stale search query + 'liked' quick filter (which would hide SynthBetaTarget!)
+    await wrapper.get('[data-test="group-tab-roster"]').trigger('click');
+    await wrapper.get('[data-test="creator-search-input"]').setValue('SynthAlpha');
+    await wrapper.get('[data-test="creator-filter-liked"]').trigger('click');
+    await flushPromises();
+
+    // Switch to feed mode, reset mock call counter, and inspect creator 12 (with delayed response + subsequent quick switch protection)
+    await wrapper.get('[data-test="radar-view-mode-feed"]').trigger('click');
+    await flushPromises();
+    apiMocks.fetchCreatorReconciliation.mockClear();
+
+    let resolveTarget12!: (val: unknown) => void;
+    apiMocks.fetchCreatorReconciliation.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveTarget12 = resolve;
+        })
+    );
+
+    await wrapper.get('[data-test="feed-inspect-creator-12"]').trigger('click');
+    await flushPromises();
+
+    // Even before slow creator 12 response resolves, watch(activeCreatorGroup) MUST NOT have issued a competing call for creator 11!
+    expect(apiMocks.fetchCreatorReconciliation).toHaveBeenCalledTimes(1);
+    expect(apiMocks.fetchCreatorReconciliation).toHaveBeenCalledWith(12, 'ecytt');
+
+    resolveTarget12(buildRec(12, 'SynthBetaTarget'));
+    await flushPromises();
+
+    expect(apiMocks.fetchCreatorReconciliation).toHaveBeenCalledTimes(1);
+    expect((wrapper.get('[data-test="creator-search-input"]').element as HTMLInputElement).value).toBe('');
+    expect(wrapper.get('[data-test="creator-filter-liked"]').classes()).not.toContain('border-accent');
+    expect(wrapper.find('[data-test="creator-row-12"]').exists()).toBe(true);
+    expect(wrapper.text()).toContain('SynthBetaTarget 合集');
 
     wrapper.unmount();
   });
