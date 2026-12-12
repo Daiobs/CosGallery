@@ -16,12 +16,19 @@
     along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 
+import fs from "node:fs";
 import { createServer } from "node:http";
+import path from "node:path";
 
 import { appConfig } from "./config/env.js";
 import { createApp } from "./app.js";
 import { databaseManager } from "./db/database.js";
-import { isStoragePersistentWritable } from "./db/database-open-guard.js";
+import {
+  DatabaseOpenGuardError,
+  isIsolatedTestDatabaseAllowed,
+  isStoragePersistentWritable,
+  resolvePersistenceMode
+} from "./db/database-open-guard.js";
 import { armRecentValidationStampHandoff } from "./db/migration.js";
 import { collectionRepository, scanRunRepository } from "./db/repositories.js";
 import { registerLocalAdmissionWebDrainHook } from "./routes/local-admission-web-routes.js";
@@ -35,6 +42,10 @@ import { LocalReviewWebService } from "./services/local-review-web-service.js";
 import { maintenanceOperationLock } from "./services/maintenance-operation-lock.js";
 import { permanentDeletionService } from "./services/permanent-deletion-service.js";
 import { scannerService } from "./services/scanner-service.js";
+import {
+  acquireServerInstanceLock,
+  type ServerInstanceLockHandle
+} from "./services/server-instance-lock.js";
 import {
   DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS,
   SHUTDOWN_HOOK_PRIORITY,
@@ -83,7 +94,104 @@ function startCatalogUpdates(): void {
   }
 }
 
+let activeServerInstanceLock: ServerInstanceLockHandle | null = null;
+let onProcessExitReleaseLock: (() => void) | null = null;
+
+function releaseActiveServerInstanceLock(): void {
+  if (onProcessExitReleaseLock) {
+    process.off("exit", onProcessExitReleaseLock);
+    onProcessExitReleaseLock = null;
+  }
+  const handle = activeServerInstanceLock;
+  activeServerInstanceLock = null;
+  handle?.release();
+}
+
+function resolvePersistentDatabasePathForServerLock(): string | null {
+  if (typeof storageService.prepareStartup === "function") {
+    const storageState = storageService.prepareStartup();
+    const blocked = storageService.getDatabaseBlockedError?.();
+    if (blocked || resolvePersistenceMode(storageState) === "blocked") {
+      throw new DatabaseOpenGuardError(
+        blocked?.code ?? "DATABASE_UNAVAILABLE",
+        blocked?.message ??
+          "Configured SQLite database is unavailable. CosGallery will not fall back to an in-memory database."
+      );
+    }
+    if (
+      storageState.usingInMemoryDatabase ||
+      !storageState.databasePath ||
+      storageState.databasePath === ":memory:"
+    ) {
+      return null;
+    }
+
+    const resolvedPath = path.resolve(storageState.databasePath);
+    if (!isIsolatedTestDatabaseAllowed(resolvedPath, { nodeEnv: appConfig.nodeEnv })) {
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(resolvedPath);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+        if (code === "ENOENT") {
+          throw new DatabaseOpenGuardError(
+            "DATABASE_FILE_MISSING",
+            'Configured SQLite database file does not exist. CosGallery will not automatically create an empty database. ' +
+              'Run "pnpm --dir server init-db" (or "migrate --init") for a brand-new installation, or verify DB_DIR and restore from backup.'
+          );
+        }
+        throw new DatabaseOpenGuardError(
+          "DATABASE_UNACCESSIBLE",
+          `Configured SQLite database file is inaccessible (${code ?? "IO_ERROR"}).`
+        );
+      }
+      if (stat.isSymbolicLink()) {
+        throw new DatabaseOpenGuardError(
+          "DATABASE_UNSAFE_SYMLINK",
+          "Database file cannot be a symlink or NTFS junction."
+        );
+      }
+      if (stat.isDirectory()) {
+        throw new DatabaseOpenGuardError(
+          "DATABASE_PATH_IS_DIRECTORY",
+          "Configured SQLite database path is a directory, not a regular SQLite file."
+        );
+      }
+    }
+
+    return resolvedPath;
+  }
+
+  if (
+    typeof appConfig.databasePath === "string" &&
+    appConfig.databasePath.trim().length > 0 &&
+    appConfig.databasePath.trim() !== ":memory:"
+  ) {
+    return path.resolve(appConfig.databasePath);
+  }
+
+  return null;
+}
+
 async function bootstrap(): Promise<void> {
+  // Acquire exclusive per-persistent-database server ownership BEFORE any
+  // startup migration, recovery, or background task touches the database.
+  const persistentDatabasePath = resolvePersistentDatabasePathForServerLock();
+  if (persistentDatabasePath !== null) {
+    activeServerInstanceLock = await acquireServerInstanceLock({
+      databasePath: persistentDatabasePath,
+      host: appConfig.host,
+      port: appConfig.port,
+      nodeEnv: appConfig.nodeEnv
+    });
+    onProcessExitReleaseLock = () => {
+      const handle = activeServerInstanceLock;
+      activeServerInstanceLock = null;
+      handle?.release();
+    };
+    process.once("exit", onProcessExitReleaseLock);
+  }
+
   armRecentValidationStampHandoff();
   try {
     await permanentDeletionService.recoverPendingDeletions();
@@ -198,6 +306,7 @@ async function bootstrap(): Promise<void> {
   };
 
   const triggerShutdown = (signal: string) => {
+    let shutdownTimedOut = false;
     if (!shutdownCoordinator.isDraining()) {
       log.info(`Received ${signal}, initiating graceful shutdown`);
       const fallbackDelayMs = drainTimeoutMs + hardExitGraceMs;
@@ -212,6 +321,7 @@ async function bootstrap(): Promise<void> {
     void shutdownCoordinator
       .shutdown(signal, { drainTimeoutMs })
       .then((result) => {
+        shutdownTimedOut = result.timedOut;
         if (result.timedOut || result.failedHooks.length > 0) {
           log.error("Graceful shutdown completed with issues", {
             reason: result.reason,
@@ -233,11 +343,20 @@ async function bootstrap(): Promise<void> {
         }
       })
       .catch((error: unknown) => {
+        shutdownTimedOut = true;
         log.error("Unexpected error during graceful shutdown", error);
         process.exitCode = 1;
       })
       .finally(() => {
         unbindSignals();
+        if (!shutdownTimedOut) {
+          // Release DB ownership ONLY after all drain hooks and databaseManager.close() finish.
+          releaseActiveServerInstanceLock();
+        } else {
+          // Keep ownership held while timed-out work may still be winding down;
+          // process 'exit' backstop releases on termination.
+          activeServerInstanceLock?.stopHeartbeat();
+        }
         if (hardExitTimer) {
           clearTimeout(hardExitTimer);
         }
@@ -272,13 +391,20 @@ async function bootstrap(): Promise<void> {
       hardExitTimer = null;
     }
     databaseManager.close();
+    releaseActiveServerInstanceLock();
     process.exitCode = 1;
   });
 
   // This includes synchronous settings writes even when scanning is disabled.
   // Finish before starting the independent catalog writer or announcing ready;
   // failures must reach bootstrap's error handler, not escape an event callback.
-  const startupAction = scannerService.handleStartup("startup");
+  let startupAction: ReturnType<typeof scannerService.handleStartup>;
+  try {
+    startupAction = scannerService.handleStartup("startup");
+  } catch (error) {
+    unbindSignals();
+    throw error;
+  }
 
   server.listen(appConfig.port, appConfig.host, () => {
     if (shutdownCoordinator.isDraining()) {
@@ -322,5 +448,6 @@ async function bootstrap(): Promise<void> {
 void bootstrap().catch((error: unknown) => {
   log.error("Server startup failed", error);
   databaseManager.close();
+  releaseActiveServerInstanceLock();
   process.exitCode = 1;
 });
