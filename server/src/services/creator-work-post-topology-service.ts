@@ -98,11 +98,32 @@ interface PostRow {
   updated_at: string;
 }
 
+interface OwnerPostRow {
+  id: number;
+  folder_id: number;
+  source_path: string;
+  post_type: PostType;
+  sort_timestamp: number;
+  taken_at: number | null;
+  taken_at_source: TakenAtSource | null;
+  is_deleted: number;
+}
+
+interface LegacyPostRow {
+  id: number;
+  folder_id: number;
+  place_id: number | null;
+  source_path: string;
+  caption: string | null;
+  is_trashed: number;
+  trashed_at: string | null;
+  content_rating: 'R15' | 'R18';
+}
+
 interface ImageRow {
   id: number;
   folder_id: number;
   relative_path: string;
-  absolute_path: string;
   is_deleted: number;
   is_trashed: number;
 }
@@ -116,7 +137,7 @@ interface FolderRow {
 
 interface DestinationPlan {
   entry: CreatorWorkPostTopologyEntry;
-  post: PostRow | null;
+  post: OwnerPostRow | null;
   currentItems: CreatorWorkPostTopologyItem[];
   needsMetadataUpdate: boolean;
   needsItemsRebuild: boolean;
@@ -125,7 +146,7 @@ interface DestinationPlan {
 interface InternalPlan {
   summary: CreatorWorkPostTopologySummary;
   destinations: DestinationPlan[];
-  legacyPosts: PostRow[];
+  legacyPosts: LegacyPostRow[];
 }
 
 export class CreatorWorkPostTopologyError extends Error {
@@ -167,7 +188,14 @@ function quoteIdentifier(value: string): string {
   return `"${value.replace(/"/g, '""')}"`;
 }
 
-function chunked<T>(values: T[], size = 500): T[][] {
+const ID_QUERY_CHUNK_SIZE = 500;
+const FULL_CHUNK_PLACEHOLDERS = Array.from({ length: ID_QUERY_CHUNK_SIZE }, () => '?').join(',');
+const FOLDER_ROW_COLUMNS = 'id, folder_path, role, carousel_owner_folder_id';
+const IMAGE_ROW_COLUMNS = 'id, folder_id, relative_path, is_deleted, is_trashed';
+const OWNER_POST_ROW_COLUMNS = 'id, folder_id, source_path, post_type, sort_timestamp, taken_at, taken_at_source, is_deleted';
+const LEGACY_POST_ROW_COLUMNS = 'id, folder_id, place_id, source_path, caption, is_trashed, trashed_at, content_rating';
+
+function chunked<T>(values: T[], size = ID_QUERY_CHUNK_SIZE): T[][] {
   const chunks: T[][] = [];
   for (let index = 0; index < values.length; index += size) {
     chunks.push(values.slice(index, index + size));
@@ -175,14 +203,36 @@ function chunked<T>(values: T[], size = 500): T[][] {
   return chunks;
 }
 
-function listByIds<T>(database: DatabaseSync, table: string, ids: number[]): T[] {
+function listColumnsByIds<T>(
+  database: DatabaseSync,
+  table: string,
+  columnsSql: string,
+  ids: number[]
+): T[] {
   const rows: T[] = [];
-  for (const chunk of chunked([...new Set(ids)])) {
+  let fullChunkStatement: ReturnType<DatabaseSync['prepare']> | null = null;
+  const quotedTable = quoteIdentifier(table);
+  for (const chunk of chunked([...new Set(ids)], ID_QUERY_CHUNK_SIZE)) {
     if (chunk.length === 0) continue;
-    const placeholders = chunk.map(() => '?').join(',');
-    rows.push(...all<T>(database, `SELECT * FROM ${quoteIdentifier(table)} WHERE id IN (${placeholders}) ORDER BY id`, ...chunk));
+    if (chunk.length === ID_QUERY_CHUNK_SIZE) {
+      fullChunkStatement ??= database.prepare(
+        `SELECT ${columnsSql} FROM ${quotedTable} WHERE id IN (${FULL_CHUNK_PLACEHOLDERS}) ORDER BY id`
+      );
+      rows.push(...(fullChunkStatement.all(...chunk) as unknown as T[]));
+    } else {
+      const placeholders = chunk.map(() => '?').join(',');
+      rows.push(...all<T>(
+        database,
+        `SELECT ${columnsSql} FROM ${quotedTable} WHERE id IN (${placeholders}) ORDER BY id`,
+        ...chunk
+      ));
+    }
   }
   return rows;
+}
+
+function listByIds<T>(database: DatabaseSync, table: string, ids: number[]): T[] {
+  return listColumnsByIds<T>(database, table, '*', ids);
 }
 
 function listOwnersByImageIds(
@@ -190,14 +240,22 @@ function listOwnersByImageIds(
   imageIds: number[]
 ): Array<{ image_id: number; post_id: number }> {
   const rows: Array<{ image_id: number; post_id: number }> = [];
-  for (const chunk of chunked([...new Set(imageIds)])) {
+  let fullChunkStatement: ReturnType<DatabaseSync['prepare']> | null = null;
+  for (const chunk of chunked([...new Set(imageIds)], ID_QUERY_CHUNK_SIZE)) {
     if (chunk.length === 0) continue;
-    const placeholders = chunk.map(() => '?').join(',');
-    rows.push(...all<{ image_id: number; post_id: number }>(
-      database,
-      `SELECT image_id, post_id FROM post_items WHERE image_id IN (${placeholders}) ORDER BY image_id`,
-      ...chunk
-    ));
+    if (chunk.length === ID_QUERY_CHUNK_SIZE) {
+      fullChunkStatement ??= database.prepare(
+        `SELECT image_id, post_id FROM post_items WHERE image_id IN (${FULL_CHUNK_PLACEHOLDERS}) ORDER BY image_id`
+      );
+      rows.push(...(fullChunkStatement.all(...chunk) as unknown as Array<{ image_id: number; post_id: number }>));
+    } else {
+      const placeholders = chunk.map(() => '?').join(',');
+      rows.push(...all<{ image_id: number; post_id: number }>(
+        database,
+        `SELECT image_id, post_id FROM post_items WHERE image_id IN (${placeholders}) ORDER BY image_id`,
+        ...chunk
+      ));
+    }
   }
   return rows;
 }
@@ -208,20 +266,39 @@ function canonicalItems(items: CreatorWorkPostTopologyItem[]): CreatorWorkPostTo
     .sort((left, right) => left.position - right.position || left.imageId - right.imageId);
 }
 
-function itemSetsEqual(left: CreatorWorkPostTopologyItem[], right: CreatorWorkPostTopologyItem[]): boolean {
-  if (left.length !== right.length) return false;
-  const leftIds = [...left].map((item) => item.imageId).sort((a, b) => a - b);
-  const rightIds = [...right].map((item) => item.imageId).sort((a, b) => a - b);
-  return leftIds.every((imageId, index) => imageId === rightIds[index]);
+function itemSetSignature(items: CreatorWorkPostTopologyItem[]): string {
+  if (items.length === 0) return '';
+  if (items.length === 1) return String(items[0]!.imageId);
+  return items.map((item) => item.imageId).sort((a, b) => a - b).join(',');
+}
+
+function isCanonicalItemsOrder(items: CreatorWorkPostTopologyItem[]): boolean {
+  for (let index = 1; index < items.length; index += 1) {
+    const previous = items[index - 1]!;
+    const current = items[index]!;
+    if (
+      previous.position > current.position
+      || (previous.position === current.position && previous.imageId > current.imageId)
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function orderedItemsEqual(left: CreatorWorkPostTopologyItem[], right: CreatorWorkPostTopologyItem[]): boolean {
   if (left.length !== right.length) return false;
-  const orderedLeft = canonicalItems(left);
-  const orderedRight = canonicalItems(right);
-  return orderedLeft.every((item, index) => (
-    item.imageId === orderedRight[index]?.imageId && item.position === orderedRight[index]?.position
-  ));
+  const orderedLeft = isCanonicalItemsOrder(left) ? left : canonicalItems(left);
+  const orderedRight = isCanonicalItemsOrder(right) ? right : canonicalItems(right);
+  for (let index = 0; index < orderedLeft.length; index += 1) {
+    if (
+      orderedLeft[index]!.imageId !== orderedRight[index]!.imageId
+      || orderedLeft[index]!.position !== orderedRight[index]!.position
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function addConflict(
@@ -276,7 +353,7 @@ function listExternalPostReferences(database: DatabaseSync, postId: number): str
   return references;
 }
 
-function listUserStateReferences(database: DatabaseSync, post: PostRow): string[] {
+function listUserStateReferences(database: DatabaseSync, post: LegacyPostRow): string[] {
   const references: string[] = [];
   if (post.caption?.trim()) references.push('caption');
   if (post.is_trashed === 1 || post.trashed_at !== null) references.push('trash');
@@ -414,9 +491,14 @@ function buildPlan(database: DatabaseSync, input: ReconcileCreatorWorkPostTopolo
     });
   }
 
-  const workFolders = listByIds<FolderRow>(database, 'folders', entries.map((entry) => entry.workFolderId));
+  const workFolders = listColumnsByIds<FolderRow>(
+    database,
+    'folders',
+    FOLDER_ROW_COLUMNS,
+    entries.map((entry) => entry.workFolderId)
+  );
   const workFolderById = new Map(workFolders.map((folder) => [folder.id, folder]));
-  const images = listByIds<ImageRow>(database, 'images', desiredImageIds);
+  const images = listColumnsByIds<ImageRow>(database, 'images', IMAGE_ROW_COLUMNS, desiredImageIds);
   const imageById = new Map(images.map((image) => [image.id, image]));
   const expectedEntryByImageId = new Map<number, CreatorWorkPostTopologyEntry>();
   for (const entry of entries) {
@@ -464,7 +546,11 @@ function buildPlan(database: DatabaseSync, input: ReconcileCreatorWorkPostTopolo
     }
   }
 
-  const ownerPosts = all<PostRow>(database, 'SELECT * FROM posts WHERE folder_id = ? ORDER BY id', input.ownerFolderId);
+  const ownerPosts = all<OwnerPostRow>(
+    database,
+    `SELECT ${OWNER_POST_ROW_COLUMNS} FROM posts WHERE folder_id = ? ORDER BY id`,
+    input.ownerFolderId
+  );
   const itemsByPost = new Map<number, CreatorWorkPostTopologyItem[]>();
   for (const row of all<{ post_id: number; image_id: number; position: number }>(
     database,
@@ -475,12 +561,18 @@ function buildPlan(database: DatabaseSync, input: ReconcileCreatorWorkPostTopolo
     items.push({ imageId: row.image_id, position: row.position });
     itemsByPost.set(row.post_id, items);
   }
-  const postsBySource = new Map<string, PostRow[]>();
+  const postsBySource = new Map<string, OwnerPostRow[]>();
+  const postsByItemSet = new Map<string, OwnerPostRow[]>();
   for (const post of ownerPosts) {
     const sourcePath = normalizePath(post.source_path);
     const posts = postsBySource.get(sourcePath) ?? [];
     posts.push(post);
     postsBySource.set(sourcePath, posts);
+
+    const signature = itemSetSignature(itemsByPost.get(post.id) ?? []);
+    const exactPosts = postsByItemSet.get(signature) ?? [];
+    exactPosts.push(post);
+    postsByItemSet.set(signature, exactPosts);
   }
 
   const destinations: DestinationPlan[] = [];
@@ -494,7 +586,7 @@ function buildPlan(database: DatabaseSync, input: ReconcileCreatorWorkPostTopolo
         targetSourcePath: entry.sourcePath
       });
     }
-    const exactMatches = ownerPosts.filter((post) => itemSetsEqual(itemsByPost.get(post.id) ?? [], entry.items));
+    const exactMatches = postsByItemSet.get(itemSetSignature(entry.items)) ?? [];
     if (exactMatches.length > 1) {
       addConflict(conflicts, {
         code: 'LEGACY_POST_SPLIT_AMBIGUOUS',
@@ -551,11 +643,20 @@ function buildPlan(database: DatabaseSync, input: ReconcileCreatorWorkPostTopolo
       });
     }
     if (post) selectedDestinationIds.add(post.id);
-    const currentItems = post ? canonicalItems(itemsByPost.get(post.id) ?? []) : [];
-    const desiredIds = new Set(entry.items.map((item) => item.imageId));
-    const extraItems = currentItems.filter((item) => !desiredIds.has(item.imageId));
+    const currentItems = post ? (itemsByPost.get(post.id) ?? []) : [];
+    const extraItems = currentItems.length === 0
+      ? []
+      : (() => {
+          const desiredIds = new Set(entry.items.map((item) => item.imageId));
+          return currentItems.filter((item) => !desiredIds.has(item.imageId));
+        })();
     if (extraItems.length > 0) {
-      const extraImageRows = listByIds<ImageRow>(database, 'images', extraItems.map((item) => item.imageId));
+      const extraImageRows = listColumnsByIds<ImageRow>(
+        database,
+        'images',
+        IMAGE_ROW_COLUMNS,
+        extraItems.map((item) => item.imageId)
+      );
       const extraImageById = new Map(extraImageRows.map((row) => [row.id, row]));
       const conflictingExtraItems = extraItems.filter((item) => {
         const extraImage = extraImageById.get(item.imageId);
@@ -625,7 +726,12 @@ function buildPlan(database: DatabaseSync, input: ReconcileCreatorWorkPostTopolo
     legacyPostIds.add(ownerPostId);
   }
 
-  const legacyPosts = listByIds<PostRow>(database, 'posts', [...legacyPostIds]);
+  const legacyPosts = listColumnsByIds<LegacyPostRow>(
+    database,
+    'posts',
+    LEGACY_POST_ROW_COLUMNS,
+    [...legacyPostIds]
+  );
   const legacyPostById = new Map(legacyPosts.map((post) => [post.id, post]));
   for (const legacyPostId of legacyPostIds) {
     const legacyPost = legacyPostById.get(legacyPostId);
@@ -733,7 +839,7 @@ function buildPlan(database: DatabaseSync, input: ReconcileCreatorWorkPostTopolo
     transferredItems: 0,
     retiredPosts: 0,
     destinationPostIds: destinations
-      .filter((destination): destination is DestinationPlan & { post: PostRow } => destination.post !== null)
+      .filter((destination): destination is DestinationPlan & { post: OwnerPostRow } => destination.post !== null)
       .map((destination) => ({ sourcePath: destination.entry.sourcePath, postId: destination.post.id }))
   };
   return { summary, destinations, legacyPosts };
@@ -844,13 +950,36 @@ function applyPlan(database: DatabaseSync, plan: InternalPlan): CreatorWorkPostT
     ).run(timestamp, timestamp, legacyPost.id);
   }
 
+  const actualItemsByPostId = new Map<number, CreatorWorkPostTopologyItem[]>();
+  let verifyFullChunkStatement: ReturnType<DatabaseSync['prepare']> | null = null;
+  for (const chunk of chunked([...new Set(destinationPostIds.values())], ID_QUERY_CHUNK_SIZE)) {
+    if (chunk.length === 0) continue;
+    let rows: Array<{ post_id: number; image_id: number; position: number }>;
+    if (chunk.length === ID_QUERY_CHUNK_SIZE) {
+      verifyFullChunkStatement ??= database.prepare(
+        `SELECT post_id, image_id, position FROM post_items WHERE post_id IN (${FULL_CHUNK_PLACEHOLDERS}) ORDER BY post_id, position`
+      );
+      rows = verifyFullChunkStatement.all(...chunk) as unknown as Array<{ post_id: number; image_id: number; position: number }>;
+    } else {
+      const placeholders = chunk.map(() => '?').join(',');
+      rows = all<{ post_id: number; image_id: number; position: number }>(
+        database,
+        `SELECT post_id, image_id, position FROM post_items WHERE post_id IN (${placeholders}) ORDER BY post_id, position`,
+        ...chunk
+      );
+    }
+    for (const row of rows) {
+      let items = actualItemsByPostId.get(row.post_id);
+      if (!items) {
+        items = [];
+        actualItemsByPostId.set(row.post_id, items);
+      }
+      items.push({ imageId: row.image_id, position: row.position });
+    }
+  }
   for (const destination of plan.destinations) {
     const postId = destinationPostIds.get(destination.entry.sourcePath)!;
-    const actualItems = all<{ image_id: number; position: number }>(
-      database,
-      'SELECT image_id, position FROM post_items WHERE post_id = ? ORDER BY position',
-      postId
-    ).map((item) => ({ imageId: item.image_id, position: item.position }));
+    const actualItems = actualItemsByPostId.get(postId) ?? [];
     if (!orderedItemsEqual(actualItems, destination.entry.items)) {
       throw new Error(`Topology verification failed for destination Post ${postId}`);
     }
