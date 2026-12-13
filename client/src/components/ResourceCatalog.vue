@@ -291,10 +291,13 @@
       :creator-id="removalTarget.creatorId"
       mode="trash"
       :unavailable="stale || loading"
+      :can-refresh-unavailable="stale && !loading"
+      :refresh-nonce="removalRefreshNonce"
       :revision="payload?.revision"
       :revision-scope="creatorId === null ? 'all' : 'creator'"
       @close="removalTarget = null"
       @stale="stale = true"
+      @refresh="refreshForRemoval"
       @changed="workRemoved"
     />
   </section>
@@ -506,6 +509,15 @@ async function loadPage(page = 1, refreshRevision = false, background = false) {
 function refresh() {
   clearTimeout(timer);
   void loadPage(1, true);
+}
+const removalRefreshNonce = ref(0);
+async function refreshForRemoval() {
+  clearTimeout(timer);
+  const previousRevision = payload.value?.revision;
+  await loadPage(payload.value?.page ?? 1, true);
+  if (!stale.value && removalTarget.value && payload.value?.revision === previousRevision) {
+    removalRefreshNonce.value += 1;
+  }
 }
 function applyFilters() {
   clearTimeout(timer);

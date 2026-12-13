@@ -28,6 +28,7 @@ import { derivativeVersion as buildDerivativeVersion, imageDerivativeVersion } f
 import { isPublishedDerivativeFile } from '../utils/derivative-spec.js';
 import { appConfig } from '../config/env.js';
 import { databaseManager, runInWriteTransaction } from '../db/database.js';
+import { tableExists } from '../db/schema-compat.js';
 import { requireCurrentTarget, targetChanged, type LegacyPostTarget } from '../db/legacy-post-removal.js';
 import { PRIMARY_VOLUME_ID } from '../db/storage-volume-bootstrap.js';
 import { getGalleryStatistics } from '../db/gallery-statistics-repository.js';
@@ -2025,7 +2026,59 @@ export const galleryService = {
     if (!storageService.getState().libraryAvailable || !canonicalCreatorGalleryRepository.ownsVisiblePost(id, postId)) return null;
     const detail = this.getImageDetail(postId, mediaType);
     if (!detail) return null;
-    return { ...detail, sortTimestamp: canonicalCreatorGalleryRepository.effectiveSortTimestamp(postId) ?? detail.sortTimestamp };
+    let canonicalWorkId: number | null = null;
+    try {
+      const hasRemovalsTable = tableExists(databaseManager.connection, 'work_removals');
+      const hasRemovalExpr = hasRemovalsTable
+        ? 'EXISTS (SELECT 1 FROM work_removals wr WHERE wr.work_id = w.id)'
+        : '0';
+      const workRows = databaseManager.connection
+        .prepare(
+          `SELECT lw.work_id AS workId,
+                  w.creator_id AS workCreatorId,
+                  lw.match_status AS localWorkMatchStatus,
+                  f.creator_id AS folderCreatorId,
+                  f.is_active AS folderActive,
+                  f.match_status AS folderMatchStatus,
+                  ${hasRemovalExpr} AS hasRemoval
+           FROM archive_catalog_local_works lw
+           JOIN archive_catalog_works w ON w.id = lw.work_id
+           JOIN archive_catalog_local_creator_folders f ON f.id = lw.local_creator_folder_id
+           WHERE lw.post_id = ? AND lw.is_active = 1 AND lw.work_id IS NOT NULL
+           LIMIT 2`
+        )
+        .all(postId) as Array<{
+        workId: number;
+        workCreatorId: number;
+        localWorkMatchStatus: string;
+        folderCreatorId: number;
+        folderActive: number;
+        folderMatchStatus: string;
+        hasRemoval: number;
+      }>;
+      if (workRows.length === 1) {
+        const row = workRows[0]!;
+        if (
+          Number.isInteger(row.workId) &&
+          row.workId > 0 &&
+          Number(row.workCreatorId) === id &&
+          Number(row.folderCreatorId) === id &&
+          Number(row.folderActive) === 1 &&
+          row.folderMatchStatus === 'matched' &&
+          row.localWorkMatchStatus === 'matched' &&
+          Number(row.hasRemoval) === 0
+        ) {
+          canonicalWorkId = row.workId;
+        }
+      }
+    } catch {
+      canonicalWorkId = null;
+    }
+    return {
+      ...detail,
+      ...(canonicalWorkId !== null ? { canonicalWorkId } : {}),
+      sortTimestamp: canonicalCreatorGalleryRepository.effectiveSortTimestamp(postId) ?? detail.sortTimestamp
+    };
   },
 
   getCosGalleryWorks(

@@ -15,12 +15,30 @@
           </span>
         </div>
         <span
+          v-if="carouselCount(item) > 1"
+          class="explore-grid__count-badge"
+          :class="{ 'explore-grid__count-badge--below-video': item.mediaType === 'video' && Boolean(item.durationMs) }"
+          :aria-label="t('explore.carouselCountAria', { count: carouselCount(item) })"
+          data-test="carousel-count-badge"
+        >
+          {{ carouselCount(item) }}
+        </span>
+        <span
           v-if="hasMatchedMedia(item)"
           class="explore-grid__match-badge"
+          :class="{ 'explore-grid__match-badge--above-label': showLabels }"
           data-test="matched-media-badge"
         >
           {{ t('explore.matchedMediaBadge', { index: item.matchedMediaIndex }) }}
         </span>
+        <div
+          v-if="showLabels"
+          class="explore-grid__label"
+          data-test="explore-tile-label"
+        >
+          <span class="explore-grid__label-creator">{{ item.folderName }}</span>
+          <span class="explore-grid__label-title">{{ tileTitle(item) }}</span>
+        </div>
       </a>
     </RouterLink>
   </section>
@@ -38,6 +56,7 @@ import ResilientImage from './ResilientImage.vue';
 
 defineProps<{
   items: FeedItem[];
+  showLabels?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -63,6 +82,15 @@ function hasMatchedMedia(item: FeedItem): boolean {
     Number.isSafeInteger(item.matchedMediaIndex) &&
     item.matchedMediaIndex > 0
   );
+}
+
+function carouselCount(item: FeedItem): number {
+  const count = item.itemCount ?? 1;
+  return Number.isSafeInteger(count) && count > 1 ? count : 0;
+}
+
+function tileTitle(item: FeedItem): string {
+  return item.carouselTitle?.trim() || item.caption?.trim() || item.filename;
 }
 
 function buildPostRoute(item: FeedItem) {
@@ -111,6 +139,25 @@ function handleImageNavigation(event: MouseEvent, item: FeedItem, navigate: () =
   opacity: 0.92;
 }
 
+.explore-grid__count-badge {
+  position: absolute;
+  right: 0.45rem;
+  top: 0.45rem;
+  border-radius: 999px;
+  background: rgba(10, 14, 24, 0.72);
+  color: #fff;
+  padding: 0.14rem 0.48rem;
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.25;
+  pointer-events: none;
+  backdrop-filter: blur(4px);
+}
+
+.explore-grid__count-badge--below-video {
+  top: 2.05rem;
+}
+
 .explore-grid__match-badge {
   position: absolute;
   left: 0.45rem;
@@ -128,6 +175,38 @@ function handleImageNavigation(event: MouseEvent, item: FeedItem, navigate: () =
   line-height: 1.25;
   pointer-events: none;
   backdrop-filter: blur(4px);
+}
+
+.explore-grid__match-badge--above-label {
+  bottom: 2.5rem;
+}
+
+.explore-grid__label {
+  position: absolute;
+  inset-inline: 0;
+  bottom: 0;
+  display: grid;
+  gap: 0.05rem;
+  padding: 1.1rem 0.5rem 0.42rem;
+  background: linear-gradient(180deg, rgba(10, 14, 24, 0) 0%, rgba(10, 14, 24, 0.82) 100%);
+  color: #fff;
+  pointer-events: none;
+}
+
+.explore-grid__label-creator {
+  font-size: 0.68rem;
+  opacity: 0.85;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.explore-grid__label-title {
+  font-size: 0.76rem;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 @media (min-width: 1080px) {

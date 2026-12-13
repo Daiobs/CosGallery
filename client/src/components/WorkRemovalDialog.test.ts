@@ -230,4 +230,55 @@ describe('whole-work removal confirmation', () => {
     expect(expandedWrapper.get('[data-test="confirm-expanded-scope-checkbox"]').attributes('disabled')).toBeDefined();
     expandedWrapper.unmount();
   });
+
+  it('preserves server 409 message when parent marks unavailable and emits refresh when canRefreshUnavailable is enabled', async () => {
+    vi.mocked(previewWorkRemoval).mockRejectedValueOnce(new RequestError('Catalog revision drifted on server', 409));
+    const wrapper = mount(WorkRemovalDialog, {
+      props: {
+        workId: 22,
+        creatorId: 1,
+        mode: 'trash',
+        unavailable: false,
+        canRefreshUnavailable: true,
+      },
+    });
+    await flushPromises();
+    expect(wrapper.emitted('stale')).toHaveLength(1);
+    expect(wrapper.get('[role="alert"]').text()).toBe('Catalog revision drifted on server');
+
+    // Parent flips unavailable=true after @stale -> must NOT overwrite the specific 409 message
+    await wrapper.setProps({ unavailable: true });
+    await flushPromises();
+    expect(wrapper.get('[role="alert"]').text()).toBe('Catalog revision drifted on server');
+
+    // Refresh button stays enabled because canRefreshUnavailable=true and emits 'refresh'
+    const refreshBtn = wrapper.get('[data-test="refresh-work-removal-preview"]');
+    expect(refreshBtn.attributes('disabled')).toBeUndefined();
+    await refreshBtn.trigger('click');
+    expect(wrapper.emitted('refresh')).toHaveLength(1);
+    wrapper.unmount();
+  });
+
+  it('renders #operationId and result.message on non-completed removal results', async () => {
+    vi.mocked(previewWorkRemoval).mockResolvedValueOnce({ ...preview, mode: 'permanent' });
+    vi.mocked(executeWorkRemoval).mockResolvedValueOnce({
+      operationId: 'op-cleanup-42',
+      workId: 22,
+      mode: 'permanent',
+      state: 'cleanup_pending',
+      filesRemoved: true,
+      cleanupPending: true,
+      recoveryPending: false,
+      message: 'Quarantine cleanup retry scheduled'
+    });
+    const wrapper = mount(WorkRemovalDialog, {
+      props: { workId: 22, creatorId: 1, mode: 'permanent' }
+    });
+    await flushPromises();
+    await wrapper.get('[data-test="confirm-work-removal"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="work-removal-operation-id"]').text()).toBe('#op-cleanup-42');
+    expect(wrapper.get('[data-test="work-removal-result-message"]').text()).toBe('Quarantine cleanup retry scheduled');
+    wrapper.unmount();
+  });
 });

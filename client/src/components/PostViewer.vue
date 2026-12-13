@@ -39,7 +39,7 @@
       :to="{
         name: 'image',
         params: { id: String(previousNavigationImageId) },
-        query: route.query,
+        query: navigationQuery,
       }"
       :aria-label="t('post.viewer.previous')"
     >
@@ -64,7 +64,7 @@
         :to="{
           name: 'image',
           params: { id: String(nextNavigationImageId) },
-          query: route.query,
+          query: navigationQuery,
         }"
         :aria-label="t('post.viewer.next')"
       >
@@ -490,6 +490,7 @@
 
         <!-- Actions -->
         <p v-if="likesStore.actionError(image.id)" class="mx-5 mb-2 rounded-lg border border-red-500/40 px-3 py-2 text-sm text-text" role="alert" data-test="like-action-error">{{ likesStore.actionError(image.id) }}</p>
+        <p v-if="coverActionError" class="mx-5 mb-2 rounded-lg border border-red-500/40 px-3 py-2 text-sm text-text" role="alert" data-test="cover-action-error">{{ coverActionError }}</p>
         <div
           class="viewer__sidebar-actions flex items-center justify-between gap-3 px-5 pt-[0.7rem] pb-5 mt-auto"
         >
@@ -787,6 +788,7 @@ import { folderReadingRoute, parsePositiveId } from '../utils/work-gallery';
   const videoCurrentTimeMs = ref(0)
   const sidebarSheetDragOffset = ref(0)
   const settingCover = ref(false)
+  const coverActionError = ref<string | null>(null)
   const isEditingCaption = ref(false)
   const { items: orderedItems, carouselIndex, activeMediaItem, isWorkContext } = usePostMediaSelection(computed(() => props.image))
   const {
@@ -1155,6 +1157,10 @@ import { folderReadingRoute, parsePositiveId } from '../utils/work-gallery';
       previousImageId: navigationItems[currentIndex - 1]?.id ?? null,
       nextImageId: navigationItems[currentIndex + 1]?.id ?? null,
     }
+  })
+  const navigationQuery = computed(() => {
+    const { media: _media, ...rest } = route.query
+    return rest
   })
   const previousNavigationImageId = computed(() => {
     if (isWorkContext.value) {
@@ -1879,13 +1885,29 @@ import { folderReadingRoute, parsePositiveId } from '../utils/work-gallery';
     },
   )
 
-  async function navigateByDirection(direction: "previous" | "next") {
+  const hasExplicitMediaSelection = computed(() => {
+    const raw = Array.isArray(route.query.media) ? route.query.media[0] : route.query.media
+    return typeof raw === 'string' && raw.trim().length > 0
+  })
+
+  async function navigateByDirection(
+    direction: "previous" | "next",
+    options?: { preferCarousel?: boolean }
+  ) {
     if (isWorkContext.value) {
       const nextIndex = carouselIndex.value + (direction === 'next' ? 1 : -1)
       if (nextIndex < 0 || nextIndex >= orderedItems.value.length) return
       navigationLockedUntil.value = Date.now() + NAVIGATION_COOLDOWN_MS
       carouselIndex.value = nextIndex
       return
+    }
+    if (options?.preferCarousel && hasExplicitMediaSelection.value && orderedItems.value.length > 1) {
+      const nextIndex = carouselIndex.value + (direction === 'next' ? 1 : -1)
+      if (nextIndex >= 0 && nextIndex < orderedItems.value.length) {
+        navigationLockedUntil.value = Date.now() + NAVIGATION_COOLDOWN_MS
+        carouselIndex.value = nextIndex
+        return
+      }
     }
     const targetId =
       direction === "next"
@@ -1899,7 +1921,7 @@ import { folderReadingRoute, parsePositiveId } from '../utils/work-gallery';
     await router.push({
       name: "image",
       params: { id: String(targetId) },
-      query: route.query,
+      query: navigationQuery.value,
     })
   }
 
@@ -1955,13 +1977,16 @@ import { folderReadingRoute, parsePositiveId } from '../utils/work-gallery';
     }
 
     let direction: "previous" | "next" | null = null
+    let preferCarousel = false
 
     if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
       direction = "previous"
+      preferCarousel = event.key === "ArrowLeft"
     }
 
     if (event.key === "ArrowRight" || event.key === "ArrowDown") {
       direction = "next"
+      preferCarousel = event.key === "ArrowRight"
     }
 
     if (!direction) {
@@ -1970,7 +1995,7 @@ import { folderReadingRoute, parsePositiveId } from '../utils/work-gallery';
 
     event.preventDefault()
     wheelDeltaAccumulator.value = 0
-    void navigateByDirection(direction)
+    void navigateByDirection(direction, { preferCarousel })
   }
 
   async function toggleVideoSurfacePlayback() {
@@ -2013,12 +2038,13 @@ import { folderReadingRoute, parsePositiveId } from '../utils/work-gallery';
 
   async function handleSetCover() {
     if (!props.image || settingCover.value) return;
+    coverActionError.value = null;
     try {
       settingCover.value = true;
       await foldersStore.setFolderCover(props.image.folderSlug, activeMediaImageId.value ?? props.image.id);
       locallySetCoverId.value = activeMediaImageId.value;
     } catch (error) {
-      alert(error instanceof Error ? error.message : 'Failed to set cover');
+      coverActionError.value = error instanceof Error ? error.message : t('post.viewer.setCoverFailed');
     } finally {
       settingCover.value = false;
     }
@@ -2041,6 +2067,13 @@ import { folderReadingRoute, parsePositiveId } from '../utils/work-gallery';
     removePlayerEventListeners = null
     void playerElement.value?.pause().catch(() => { /* ignore */ })
   })
+
+  watch(
+    () => [props.image?.id, activeMediaImageId.value] as const,
+    () => {
+      coverActionError.value = null
+    },
+  )
 
   watch(
     () => props.image?.id,

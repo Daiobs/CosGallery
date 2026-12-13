@@ -10,7 +10,9 @@ import { useLikesStore } from '../stores/likes';
 import PostViewer from './PostViewer.vue';
 
 const mockRouterPush = vi.fn();
+const mockRouterReplace = vi.fn().mockResolvedValue(undefined);
 const mockRouterResolve = vi.fn();
+const mockRoute: { query: Record<string, string> } = { query: {} };
 
 vi.mock('vidstack/bundle', () => ({}));
 vi.mock('vue-router', async () => {
@@ -18,11 +20,10 @@ vi.mock('vue-router', async () => {
 
   return {
     ...actual,
-    useRoute: () => ({
-      query: {}
-    }),
+    useRoute: () => mockRoute,
     useRouter: () => ({
       push: mockRouterPush,
+      replace: mockRouterReplace,
       resolve: mockRouterResolve
     })
   };
@@ -637,5 +638,72 @@ describe('PostViewer', () => {
     await flushPromises();
 
     expect(mockRouterPush).not.toHaveBeenCalled();
+  });
+
+  it('shows inline cover-action-error instead of calling window.alert when setFolderCover fails', async () => {
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    const foldersStore = useFoldersStore();
+    vi.spyOn(foldersStore, 'setFolderCover').mockRejectedValueOnce(new Error('Volume offline'));
+
+    const wrapper = mount(PostViewer, {
+      props: {
+        image: createImageDetail(31, { previousImageId: null, nextImageId: null }),
+        isModal: true
+      },
+      global: { stubs: globalStubs }
+    });
+
+    await wrapper.get('button[aria-label="Set as folder cover"]').trigger('click');
+    await flushPromises();
+
+    expect(alertSpy).not.toHaveBeenCalled();
+    expect(wrapper.get('[data-test="cover-action-error"][role="alert"]').text()).toBe('Volume offline');
+    alertSpy.mockRestore();
+  });
+
+  it('navigates inside carousel slides on ArrowRight for ?media= deep links and strips media on cross-post navigation', async () => {
+    mockRoute.query = { q: 'spotlight', media: '702' };
+    try {
+      const carouselDetail = {
+        ...createImageDetail(40, { previousImageId: 39, nextImageId: 41 }),
+        postType: 'carousel' as const,
+        itemCount: 3,
+        mediaItems: [
+          { imageId: 701, position: 1, filename: '01.jpg', mediaType: 'image' as const, width: 1000, height: 1500, durationMs: null, isAnimated: false, thumbnailUrl: '/t/701.webp', previewUrl: '/p/701.webp' },
+          { imageId: 702, position: 2, filename: '02.jpg', mediaType: 'image' as const, width: 1000, height: 1500, durationMs: null, isAnimated: false, thumbnailUrl: '/t/702.webp', previewUrl: '/p/702.webp' },
+          { imageId: 703, position: 3, filename: '03.jpg', mediaType: 'image' as const, width: 1000, height: 1500, durationMs: null, isAnimated: false, thumbnailUrl: '/t/703.webp', previewUrl: '/p/703.webp' }
+        ]
+      };
+
+      const wrapper = mount(PostViewer, {
+        props: { image: carouselDetail, isModal: true },
+        attachTo: document.body,
+        global: { stubs: globalStubs }
+      });
+      await flushPromises();
+
+      // Outer Next link strips ?media= so cross-post nav never leaks slide ID 702 to Post 41
+      const nextLink = wrapper.findAll('a[data-to]').find((node) => node.attributes('data-to')?.includes('"id":"41"'));
+      expect(nextLink?.attributes('data-to')).toContain('"q":"spotlight"');
+      expect(nextLink?.attributes('data-to')).not.toContain('"media"');
+
+      // First ArrowRight steps from slide 2 -> slide 3 inside the carousel instead of jumping to Post 41
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      await flushPromises();
+      expect(mockRouterPush).not.toHaveBeenCalled();
+
+      // Advance past cooldown; next ArrowRight at final slide jumps to Post 41 with media stripped
+      vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1000);
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      await flushPromises();
+      expect(mockRouterPush).toHaveBeenCalledWith({
+        name: 'image',
+        params: { id: '41' },
+        query: { q: 'spotlight' }
+      });
+      wrapper.unmount();
+    } finally {
+      mockRoute.query = {};
+    }
   });
 });

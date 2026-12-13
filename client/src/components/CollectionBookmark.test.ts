@@ -108,7 +108,7 @@ describe('CollectionBookmark', () => {
     });
 
     await wrapper.get('.collection-bookmark').trigger('pointerenter');
-    vi.advanceTimersByTime(999);
+    vi.advanceTimersByTime(299);
     await flushPromises();
     expect(document.querySelector('.collection-bookmark__popover')).toBeNull();
 
@@ -125,7 +125,7 @@ describe('CollectionBookmark', () => {
     expect(document.querySelector('.collection-bookmark__popover')).toBeNull();
 
     await wrapper.get('.collection-bookmark').trigger('focusin');
-    vi.advanceTimersByTime(1_000);
+    vi.advanceTimersByTime(300);
     await flushPromises();
     expect(document.querySelector('.collection-bookmark__popover')).not.toBeNull();
 

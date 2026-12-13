@@ -597,4 +597,124 @@ describe('WorkGalleryView', () => {
     expect(updatedFirstPos).toBe(1);
     expect(wrapper.get('.work-gallery__creator').text()).toBe('Expanded Header Creator');
   });
+
+  it('exposes header Like, CollectionBookmark, and admin whole-work trash action, survives indexedPosts drop while dialog is open, and hides admin menu for viewers', async () => {
+    const authStore = useAuthStore();
+    const appStore = useAppStore();
+    appStore.stats = {
+      indexedPosts: 100,
+      storage: { available: true },
+      scan: { lastCompletedScan: { id: 1 } }
+    } as AppStatus;
+
+    // 1. Viewer cannot see the admin whole-work trash menu
+    authStore.$patch({
+      enabled: true,
+      authenticated: true,
+      role: 'viewer',
+      capabilities: {
+        ...authStore.capabilities,
+        canDeleteMedia: false,
+        canUseSharedLikes: true,
+        canUseSharedCollections: true
+      }
+    });
+    fetchCanonicalWorkMock.mockResolvedValueOnce({
+      ...workDetail(),
+      canonicalWorkId: 88
+    });
+    const viewerRouter = galleryTestRouter();
+    await viewerRouter.push({ name: 'canonical-work-gallery', params: { creatorId: '166', postId: '123' } });
+    const viewerWrapper = mount(WorkGalleryView, {
+      props: { creatorId: '166', postId: '123' },
+      global: {
+        plugins: [viewerRouter],
+        stubs: { CollectionBookmark: { template: '<div data-test="bookmark-stub" />' } }
+      }
+    });
+    await flushPromises();
+    expect(viewerWrapper.find('[data-test="work-gallery-more"]').exists()).toBe(false);
+    viewerWrapper.unmount();
+
+    // 2. Admin sees trash menu; cleanup_pending keeps dialog open even when indexedPosts drops 100 -> 99
+    authStore.$patch({
+      enabled: true,
+      authenticated: true,
+      role: 'admin',
+      capabilities: {
+        ...authStore.capabilities,
+        canDeleteMedia: true,
+        canUseSharedLikes: true,
+        canUseSharedCollections: true
+      }
+    });
+    fetchCanonicalWorkMock.mockResolvedValueOnce({
+      ...workDetail(),
+      canonicalWorkId: 88
+    });
+
+    const router = galleryTestRouter();
+    await router.push({
+      name: 'canonical-work-gallery',
+      params: { creatorId: '166', postId: '123' },
+      query: { returnTo: '/library/166' }
+    });
+    const wrapper = mount(WorkGalleryView, {
+      attachTo: document.body,
+      props: { creatorId: '166', postId: '123' },
+      global: {
+        plugins: [router],
+        stubs: {
+          CollectionBookmark: { template: '<div data-test="bookmark-stub" />' },
+          WorkRemovalDialog: {
+            props: ['workId', 'creatorId', 'mode'],
+            emits: ['close', 'changed'],
+            template: `<div data-test="work-removal-dialog-stub" :data-work-id="workId" :data-creator-id="creatorId" :data-mode="mode">
+              <button data-test="emit-cleanup-pending" @click="$emit('changed', { state: 'cleanup_pending', operationId: 'op-99' })" />
+              <button data-test="emit-completed" @click="$emit('changed', { state: 'completed', operationId: 'op-100' })" />
+              <button data-test="emit-close" @click="$emit('close')" />
+            </div>`
+          }
+        }
+      }
+    });
+    await flushPromises();
+    const callsBeforeRemoval = fetchCanonicalWorkMock.mock.calls.length;
+
+    expect(wrapper.find('[data-test="work-gallery-like"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="bookmark-stub"]').exists()).toBe(true);
+    await wrapper.get('[data-test="work-gallery-more"]').trigger('click');
+    await wrapper.get('[data-test="work-gallery-trash-work"]').trigger('click');
+    await flushPromises();
+
+    const dialog = wrapper.get('[data-test="work-removal-dialog-stub"]');
+    expect(dialog.attributes('data-work-id')).toBe('88');
+    expect(dialog.attributes('data-creator-id')).toBe('166');
+    expect(dialog.attributes('data-mode')).toBe('trash');
+
+    // Non-completed state (cleanup_pending) + stats indexedPosts drop 100 -> 99 MUST keep dialog open & NOT trigger loadWork() 404!
+    await wrapper.get('[data-test="emit-cleanup-pending"]').trigger('click');
+    appStore.stats = {
+      indexedPosts: 99,
+      storage: { available: true },
+      scan: { lastCompletedScan: { id: 1 } }
+    } as AppStatus;
+    await flushPromises();
+    expect(wrapper.find('[data-test="work-removal-dialog-stub"]').exists()).toBe(true);
+    expect(fetchCanonicalWorkMock.mock.calls.length).toBe(callsBeforeRemoval);
+    expect(router.currentRoute.value.name).toBe('canonical-work-gallery');
+
+    // Completed state + stats drop 99 -> 98 navigates back cleanly without flashing loadWork() 404!
+    await wrapper.get('[data-test="emit-completed"]').trigger('click');
+    appStore.stats = {
+      indexedPosts: 98,
+      storage: { available: true },
+      scan: { lastCompletedScan: { id: 1 } }
+    } as AppStatus;
+    await flushPromises();
+    expect(wrapper.find('[data-test="work-removal-dialog-stub"]').exists()).toBe(false);
+    expect(fetchCanonicalWorkMock.mock.calls.length).toBe(callsBeforeRemoval);
+    expect(router.currentRoute.value.fullPath).toBe('/library/166');
+    wrapper.unmount();
+  });
 });

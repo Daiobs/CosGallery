@@ -1263,5 +1263,50 @@ describe.sequential(
         state: 'trashed',
       });
     });
+
+    it('exposes canonicalWorkId fail-closed in getCanonicalCreatorWork and creatorName in listTrash', async () => {
+      const f = await fixture();
+      const { galleryService } = await import('../src/services/gallery-service.js');
+
+      // Uniquely matched active local copy exposes canonicalWorkId
+      const matched = galleryService.getCanonicalCreatorWork(f.creatorId, f.copies[0].post.id);
+      expect(matched?.canonicalWorkId).toBe(f.workId);
+
+      // Ambiguous local match_status fails closed (omits canonicalWorkId)
+      db.prepare("UPDATE archive_catalog_local_works SET match_status='ambiguous' WHERE id=?").run(
+        f.copies[0].localId,
+      );
+      const ambiguous = galleryService.getCanonicalCreatorWork(f.creatorId, f.copies[0].post.id);
+      expect(ambiguous?.canonicalWorkId).toBeUndefined();
+
+      // Restore matched state, then trash the work -> listTrash includes creatorName
+      db.prepare("UPDATE archive_catalog_local_works SET match_status='matched' WHERE id=?").run(
+        f.copies[0].localId,
+      );
+      await act(f.workId, 'trash');
+      const trashedList = service.listTrash();
+      expect(trashedList.items).toHaveLength(1);
+      expect(trashedList.items[0]).toMatchObject({
+        workId: f.workId,
+        creatorId: f.creatorId,
+        creatorName: 'Synthetic',
+      });
+
+      // Pending permanent operation also carries creatorName
+      const permPreview = await service.preview(f.workId, 'permanent');
+      db.prepare("UPDATE removal_operations SET state='cleanup_pending' WHERE operation_id=?").run(
+        permPreview.previewToken,
+      );
+      const pendingList = service.listTrash();
+      expect(pendingList.pendingOperations).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            operationId: permPreview.previewToken,
+            workId: f.workId,
+            creatorName: 'Synthetic',
+          }),
+        ]),
+      );
+    });
   },
 );

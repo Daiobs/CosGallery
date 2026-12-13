@@ -357,19 +357,24 @@ export class WorkRemovalService {
     const db = this.database();
     const hasOpVolume = tableHasColumn(db, 'removal_operations', 'volume_id');
     const pending = this.rows(
-      `SELECT o.operation_id, o.target_id, ${hasOpVolume ? 'o.volume_id' : `${PRIMARY_VOLUME_ID} AS volume_id`}, w.display_title title
-       FROM removal_operations o JOIN archive_catalog_works w ON w.id=o.target_id
+      `SELECT o.operation_id, o.target_id, ${hasOpVolume ? 'o.volume_id' : `${PRIMARY_VOLUME_ID} AS volume_id`}, w.display_title title, c.canonical_name creatorName
+       FROM removal_operations o
+       JOIN archive_catalog_works w ON w.id=o.target_id
+       LEFT JOIN archive_catalog_creators c ON c.id=w.creator_id
        WHERE o.kind='work' AND o.state IN ('executing','committed','cleanup_pending','recovery_pending') ORDER BY o.created_at,o.operation_id`,
     );
     const items = db
       .prepare(
-        `SELECT w.id workId,w.display_title title,w.creator_id creatorId,r.created_at trashedAt,
+        `SELECT w.id workId,w.display_title title,w.creator_id creatorId,c.canonical_name creatorName,r.created_at trashedAt,
       (SELECT COUNT(*) FROM archive_catalog_local_works l WHERE l.work_id=w.id) localCopyCount,
       COALESCE(
         (SELECT lf.volume_id FROM archive_catalog_local_works l JOIN archive_catalog_local_creator_folders lf ON lf.id=l.local_creator_folder_id WHERE l.work_id=w.id ORDER BY l.is_active DESC, l.id ASC LIMIT 1),
         ${PRIMARY_VOLUME_ID}
       ) AS volumeId
-      FROM work_removals r JOIN archive_catalog_works w ON w.id=r.work_id WHERE r.state='trashed' ORDER BY r.created_at DESC,w.id`,
+      FROM work_removals r
+      JOIN archive_catalog_works w ON w.id=r.work_id
+      LEFT JOIN archive_catalog_creators c ON c.id=w.creator_id
+      WHERE r.state='trashed' ORDER BY r.created_at DESC,w.id`,
       )
       .all() as Array<Record<string, unknown>>;
     const volumeSummaryCache = new Map<
@@ -382,6 +387,7 @@ export class WorkRemovalService {
         return {
           ...this.status(row.operation_id),
           title: row.title,
+          ...(typeof row.creatorName === 'string' && row.creatorName.length > 0 ? { creatorName: row.creatorName } : {}),
           ...(volume ? { volume } : {})
         };
       }),

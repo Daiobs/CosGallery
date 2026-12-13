@@ -223,4 +223,27 @@ describe('whole-work trash actions', () => {
     );
     expect(retryWorkRemoval).toHaveBeenCalledTimes(1);
   });
+
+  it('displays creatorName and formatted trashedAt while emitting item count', async () => {
+    vi.mocked(fetchTrashedWorks).mockResolvedValue({
+      items: [
+        {
+          workId: 33,
+          creatorId: 166,
+          creatorName: 'Creator A',
+          title: 'Sunset Set',
+          localCopyCount: 1,
+          trashedAt: '2026-09-29T12:30:00.000Z',
+        },
+      ],
+      pendingOperations: [],
+    });
+    const wrapper = mount(WorkTrashSection, {
+      global: { stubs: { WorkRemovalDialog: true } },
+    });
+    await flushPromises();
+    expect(wrapper.get('[data-test="work-trash-creator"]').text()).toContain('Creator A');
+    expect(wrapper.text()).not.toContain('2026-09-29T12:30:00.000Z');
+    expect(wrapper.emitted('count-change')?.at(-1)).toEqual([1]);
+  });
 });

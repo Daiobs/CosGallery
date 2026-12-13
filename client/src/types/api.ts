@@ -540,6 +540,7 @@ export interface ImageDetail extends FeedItem {
   exif: ImageExifData | null;
   originalUrl: string;
   playbackStrategy?: 'preview' | 'original' | null;
+  canonicalWorkId?: number | null;
   volume?: ImageVolumeSummary;
   nextImageId: number | null;
   previousImageId: number | null;

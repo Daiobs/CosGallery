@@ -13,6 +13,8 @@ export function legacyPostFailureKey(error: unknown): string {
       return 'mediaRemoval.legacyErrors.ownership';
     case 'LEGACY_POST_TARGET_CHANGED':
       return 'mediaRemoval.legacyErrors.changed';
+    case 'LEGACY_POST_TRASH_STATE_CHANGED':
+      return 'mediaRemoval.legacyErrors.trashStateChanged';
     case 'LEGACY_POST_RECOVERY_PENDING':
       return 'mediaRemoval.legacyErrors.recoveryPending';
     case 'WORK_REMOVAL_REQUIRED':
