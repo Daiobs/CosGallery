@@ -306,7 +306,8 @@ describe.sequential('galleryStatistics short cache integration and write-path in
     expect(trash.blockers).toEqual([]);
     await removal.execute(seeded.workId, trash.previewToken);
     expect(repos.postRepository.findById(seeded.post.id)?.is_trashed).toBe(1);
-    expect(gallery.getStatus().galleryStatistics).toEqual({ creators: 1, works: 0, photos: 0 });
+    // Trashing the creator's sole Work into work_removals hides the empty ghost creator until restored.
+    expect(gallery.getStatus().galleryStatistics).toEqual({ creators: 0, works: 0, photos: 0 });
 
     const restore = await removal.preview(seeded.workId, 'restore');
     expect(restore.blockers).toEqual([]);
