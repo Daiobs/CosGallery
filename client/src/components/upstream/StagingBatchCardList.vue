@@ -152,7 +152,9 @@
           class="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[0.72rem] text-amber-900 dark:text-amber-200"
           :data-test="`batch-unresolved-intent-bulk-${batch.id}`"
         >
-          <span>本批共有 {{ batchUnresolvedIntentTaskIds(batch).length }} 条待核对转存意图，核实百度网盘后可批量处置：</span>
+          <span>
+            本批共有 {{ Math.max(unresolvedIntentCount(batch), batchUnresolvedIntentTaskIds(batch).length) }} 条待核对转存意图<template v-if="unresolvedIntentCount(batch) > batchUnresolvedIntentTaskIds(batch).length">（当前批量处理前 {{ batchUnresolvedIntentTaskIds(batch).length }} 条）</template>，核实百度网盘后可批量处置：
+          </span>
           <div class="flex flex-wrap items-center gap-1">
             <button
               type="button"

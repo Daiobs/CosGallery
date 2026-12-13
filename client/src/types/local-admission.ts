@@ -212,6 +212,7 @@ export interface AdmissionItem {
     recycled: boolean;
     jobStatus: string | null;
     cleanupStatus: string | null;
+    cleanupOutcome?: 'not_ready' | 'pending' | 'recycled' | 'already_absent' | 'manual_acknowledged' | 'failed' | null;
   };
   advertisementRulesVersion?: number;
   advertisementRulesSignature?: string;

@@ -270,7 +270,7 @@
           <strong>追更闭环回执</strong>
           <span>
             <template v-if="upstreamFulfillmentSummary.totalCompleted > 0">
-              本批已完成 {{ upstreamFulfillmentSummary.totalCompleted }} 套来自「{{ upstreamFulfillmentSummary.sources.join(' / ') }}」的解包图集<template v-if="upstreamFulfillmentSummary.fulfilledEntryCount > 0">，已自动核销 {{ upstreamFulfillmentSummary.fulfilledEntryCount }} 条追更雷达缺口</template><template v-else-if="upstreamFulfillmentSummary.unfulfilledEntryCount > 0">，其中 {{ upstreamFulfillmentSummary.unfulfilledEntryCount }} 套暂未自动核销雷达（可能存在活跃来源下载任务或待人工核对）</template>；<template v-if="upstreamFulfillmentSummary.cleanupFailedCount > 0">有 {{ upstreamFulfillmentSummary.cleanupFailedCount }} 个原压缩包回收失败，请前往「转存与解包」顶部告警条重试或确认已手工处理</template><template v-else-if="upstreamFulfillmentSummary.pendingCleanupCount > 0">对应原压缩包正在等待/执行回收（可在「转存与解包」查看状态）</template><template v-else>对应原压缩包已转入回收站（如有个别回收失败可在「转存与解包」顶部告警条重试）</template>。
+              本批已完成 {{ upstreamFulfillmentSummary.totalCompleted }} 套来自「{{ upstreamFulfillmentSummary.sources.join(' / ') }}」的解包图集<template v-if="upstreamFulfillmentSummary.fulfilledEntryCount > 0">，已自动核销 {{ upstreamFulfillmentSummary.fulfilledEntryCount }} 条追更雷达缺口</template><template v-if="upstreamFulfillmentSummary.unfulfilledEntryCount > 0">，{{ upstreamFulfillmentSummary.fulfilledEntryCount > 0 ? '另有' : '其中' }} {{ upstreamFulfillmentSummary.unfulfilledEntryCount }} 套暂未自动核销雷达（可能存在活跃来源下载任务、撤销绑定或待人工核对）</template>；<template v-if="upstreamFulfillmentSummary.cleanupFailedCount > 0">有 {{ upstreamFulfillmentSummary.cleanupFailedCount }} 个原压缩包回收失败，请前往「转存与解包」顶部告警条重试或确认已手工处理</template><template v-else-if="upstreamFulfillmentSummary.pendingCleanupCount > 0">对应原压缩包正在等待/执行回收（可在「转存与解包」查看状态）</template><template v-else-if="upstreamFulfillmentSummary.recycledCount > 0 && (upstreamFulfillmentSummary.alreadyAbsentCount > 0 || upstreamFulfillmentSummary.manualAckCount > 0 || upstreamFulfillmentSummary.retainedSourceCount > 0)">原压缩包已送入回收站 {{ upstreamFulfillmentSummary.recycledCount }} 个<template v-if="upstreamFulfillmentSummary.alreadyAbsentCount > 0">、清理前已不存在 {{ upstreamFulfillmentSummary.alreadyAbsentCount }} 个</template><template v-if="upstreamFulfillmentSummary.manualAckCount > 0">、已确认手工处理 {{ upstreamFulfillmentSummary.manualAckCount }} 个</template><template v-if="upstreamFulfillmentSummary.retainedSourceCount > 0">、未核销保留原包 {{ upstreamFulfillmentSummary.retainedSourceCount }} 个</template></template><template v-else-if="upstreamFulfillmentSummary.alreadyAbsentCount > 0">对应原压缩包在清理前已不存在，已归档回收记录（未触发删除）</template><template v-else-if="upstreamFulfillmentSummary.manualAckCount > 0">对应原压缩包已确认手工处理完成</template><template v-else-if="upstreamFulfillmentSummary.retainedSourceCount > 0">因暂未完成自动核销，对应原压缩包已保留在原始包区供核对</template><template v-else>对应原压缩包已转入回收站（如有个别回收失败可在「转存与解包」顶部告警条重试）</template>。
             </template>
             <template v-if="upstreamFulfillmentSummary.strippedOriginCount > 0">
               <template v-if="upstreamFulfillmentSummary.totalCompleted > 0"> </template>另有 {{ upstreamFulfillmentSummary.strippedOriginCount }} 套因目录落盘证明不匹配或存在同名解包记录冲突，已按纯本地目录收录并保留原压缩包与上游雷达条目供人工核对。
@@ -425,13 +425,29 @@ const upstreamFulfillmentSummary=computed(()=>{
   let unfulfilledEntryCount=0;
   let cleanupFailedCount=0;
   let pendingCleanupCount=0;
+  let recycledCount=0;
+  let alreadyAbsentCount=0;
+  let manualAckCount=0;
+  let retainedSourceCount=0;
   for(const item of originItems){
     const hasEntry=item.upstreamOrigin?.entryId!=null;
     if(item.upstreamOutcome){
       if(hasEntry&&item.upstreamOutcome.fulfilled)fulfilledEntryCount+=1;
       else if(hasEntry&&!item.upstreamOutcome.fulfilled)unfulfilledEntryCount+=1;
-      if(item.upstreamOutcome.cleanupStatus==='failed')cleanupFailedCount+=1;
-      else if(item.upstreamOutcome.cleanupStatus==='pending'||item.upstreamOutcome.cleanupStatus==='not_ready')pendingCleanupCount+=1;
+      const outcome=item.upstreamOutcome.cleanupOutcome;
+      if(item.upstreamOutcome.cleanupStatus==='failed'||outcome==='failed'){
+        cleanupFailedCount+=1;
+      }else if(outcome==='already_absent'){
+        alreadyAbsentCount+=1;
+      }else if(outcome==='manual_acknowledged'){
+        manualAckCount+=1;
+      }else if(outcome==='recycled'||item.upstreamOutcome.recycled){
+        recycledCount+=1;
+      }else if(item.upstreamOutcome.jobStatus!=='ingested'&&item.upstreamOutcome.cleanupStatus==='not_ready'){
+        retainedSourceCount+=1;
+      }else if(item.upstreamOutcome.cleanupStatus==='pending'||item.upstreamOutcome.cleanupStatus==='not_ready'){
+        pendingCleanupCount+=1;
+      }
     }else if(hasEntry){
       fulfilledEntryCount+=1;
     }
@@ -443,6 +459,10 @@ const upstreamFulfillmentSummary=computed(()=>{
     unfulfilledEntryCount,
     cleanupFailedCount,
     pendingCleanupCount,
+    recycledCount,
+    alreadyAbsentCount,
+    manualAckCount,
+    retainedSourceCount,
     strippedOriginCount,
     sources
   };

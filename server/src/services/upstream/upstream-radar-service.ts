@@ -13,6 +13,7 @@ import {
   ArchiveLocalFulfillmentService,
   fulfillmentValidSql,
   legacyLocalCoverageSql,
+  localWorkHasAnyLinkedPostSql,
   localWorkHasUsableIndexedMediaSql,
   postHasActiveIndexedMediaSql
 } from '../archive-local-fulfillment-service.js';
@@ -2406,20 +2407,7 @@ export class UpstreamRadarService {
         ${localWorkHasUsableIndexedMediaSql('l', 'f')}
         OR (
           (COALESCE(l.image_count, 0) > 0 OR COALESCE(l.video_count, 0) > 0)
-          AND NOT EXISTS (
-            SELECT 1
-            FROM posts p
-            JOIN folders pf ON pf.id = p.folder_id
-            WHERE pf.volume_id = f.volume_id
-              AND (
-                (f.gallery_folder_id IS NOT NULL AND p.folder_id = f.gallery_folder_id)
-                OR (f.gallery_folder_id IS NULL AND pf.folder_path = rtrim(replace(f.relative_path, char(92), '/'), '/'))
-              )
-              AND p.source_path = CASE
-                WHEN rtrim(replace(f.relative_path, char(92), '/'), '/') = '' THEN ltrim(replace(l.relative_path, char(92), '/'), '/')
-                ELSE rtrim(replace(f.relative_path, char(92), '/'), '/') || '/' || ltrim(replace(l.relative_path, char(92), '/'), '/')
-              END
-          )
+          AND NOT ${localWorkHasAnyLinkedPostSql('l', 'f')}
         )
       ))
     )`;
@@ -2756,10 +2744,24 @@ export class UpstreamRadarService {
       strictAsymmetric: boolean
     ): boolean => w.profiles.some((p) => hasPartVersionConflict(entryProfile.partVersion, p.partVersion, { strictAsymmetric }));
 
-    const workHasVolConflict = (entryProfile: NormalizedTitleProfile, w: IndexedAuthoritativeWork): boolean => {
-      if (entryProfile.volNumber === null) return false;
+    const workHasVolConflict = (
+      entryProfile: NormalizedTitleProfile,
+      w: IndexedAuthoritativeWork,
+      options?: { strictAsymmetricNonFirst?: boolean }
+    ): boolean => {
       const workVols = w.profiles.map((p) => p.volNumber).filter((v): v is number => v !== null);
-      if (workVols.length === 0) return false;
+      if (entryProfile.volNumber === null) {
+        if (options?.strictAsymmetricNonFirst && workVols.some((v) => v > 1)) {
+          return true;
+        }
+        return false;
+      }
+      if (workVols.length === 0) {
+        if (options?.strictAsymmetricNonFirst && entryProfile.volNumber > 1) {
+          return true;
+        }
+        return false;
+      }
       return !workVols.includes(entryProfile.volNumber);
     };
 
@@ -3135,11 +3137,18 @@ export class UpstreamRadarService {
         // volume/part/date sharing the stripped title (e.g. VOL.02 vs VOL.01) is never auto-confirmed.
         const exactLocalWorks = rawExactLocalWorks.filter(
           (w) =>
+            !workHasVolConflict(entryProfile, w, { strictAsymmetricNonFirst: true }) &&
+            !workHasDateConflict(entryProfile, w) &&
+            !workHasPartVersionConflict(entryProfile, w, false)
+        );
+        const exactSourceOnlyWorks = exactMatches.filter(
+          (w) =>
+            w.locals.length === 0 &&
+            w.otherSources.length > 0 &&
             !workHasVolConflict(entryProfile, w) &&
             !workHasDateConflict(entryProfile, w) &&
             !workHasPartVersionConflict(entryProfile, w, false)
         );
-        const exactSourceOnlyWorks = exactMatches.filter((w) => w.locals.length === 0 && w.otherSources.length > 0);
         const upstreamTitleUnique = !parsedTitle.exactKey || (entryExactKeyCounts.get(parsedTitle.exactKey) ?? 0) === 1;
 
         // Tier 0 (exact_local): SOLE path permitted to set canOneClickConfirm=true
@@ -3357,6 +3366,7 @@ export class UpstreamRadarService {
             if (u.entryProfile.quotedCores.length === 0 && u.entryProfile.plainCoreEntries.length === 0) continue;
             const tier3BMatches: IndexedAuthoritativeWork[] = [];
             for (const w of eligibleLocalWorks) {
+              if (workHasVolConflict(u.entryProfile, w)) continue;
               if (workHasDateConflict(u.entryProfile, w)) continue;
               if (workHasPartVersionConflict(u.entryProfile, w, true)) continue;
               if (w.profiles.some((p) => matchesTier3BProfile(u.entryProfile, p))) {
@@ -3400,6 +3410,7 @@ export class UpstreamRadarService {
             for (const w of eligibleLocalWorksWithChosen) {
               // Pure-integer media & bytes gate FIRST before any tokenization or string comparison!
               if (!passesTier5MediaBytesGate(u.entryProfile.date, u.entryMedia, w.dates, w.localMedia)) continue;
+              if (workHasVolConflict(u.entryProfile, w)) continue;
               if (workHasDateConflict(u.entryProfile, w)) continue;
               if (workHasPartVersionConflict(u.entryProfile, w, true)) continue;
 
@@ -3469,6 +3480,7 @@ export class UpstreamRadarService {
               u.entryProfile.quotedCores.length === 0 && u.entryProfile.plainCoreEntries.length === 0;
             for (const w of candidatePool) {
               if (!isExactMediaCountMatch(upP, u.entryMedia.videos, w.localMedia.images, w.localMedia.videos)) continue;
+              if (workHasVolConflict(u.entryProfile, w)) continue;
               if (workHasDateConflict(u.entryProfile, w)) continue;
               if (workHasPartVersionConflict(u.entryProfile, w, !isUntitledEntry)) continue;
               const isMonthlySameYM =

@@ -2282,10 +2282,23 @@ describe('UpstreamStagingView', () => {
     expect(row503.text()).toContain('原包已不存在');
     expect(wrapper.get('[data-test="unpack-job-cleanup-detail-503"]').classes()).toContain('text-muted');
 
-    // Dismiss stale unpacked job
-    await wrapper.get('[data-test="dismiss-stale-job-501"]').trigger('click');
-    await flushPromises();
-    expect(apiMocks.dismissStaleUpstreamUnpackJob).toHaveBeenCalledWith(501);
+    // Dismiss stale unpacked job requires confirmation (cancel blocks call, confirm proceeds)
+    const cancelConfirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    try {
+      await wrapper.get('[data-test="dismiss-stale-job-501"]').trigger('click');
+      await flushPromises();
+      expect(apiMocks.dismissStaleUpstreamUnpackJob).not.toHaveBeenCalled();
+    } finally {
+      cancelConfirmSpy.mockRestore();
+    }
+    const okConfirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    try {
+      await wrapper.get('[data-test="dismiss-stale-job-501"]').trigger('click');
+      await flushPromises();
+      expect(apiMocks.dismissStaleUpstreamUnpackJob).toHaveBeenCalledWith(501);
+    } finally {
+      okConfirmSpy.mockRestore();
+    }
 
     wrapper.unmount();
   });

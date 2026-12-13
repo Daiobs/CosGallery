@@ -535,8 +535,12 @@ describe('Post-PR54 RSI PR 2: Radar, Staging, Unpack & Admission closed-loop rel
         ) => Promise<boolean>;
       }).fulfillUpstreamOrigin.bind(admission);
 
-      // 1. Active claimed download task -> returns false safely without throwing
+      // 1. Active claimed download task -> returns false safely without throwing AND leaves ZERO newly created bindings!
       expect(await fulfillFn(planStub, itemStub, identity, 301, 301, { volumeId: 1, isRebound: false }, liveInputRoot)).toBe(false);
+      const bindingCountAfterClaimed = db
+        .prepare(`SELECT COUNT(*) AS n FROM archive_catalog_source_bindings WHERE collection_id = ? AND source_work_id = 'ord:20'`)
+        .get(collectionId) as { n: number };
+      expect(Number(bindingCountAfterClaimed.n)).toBe(0);
 
       // 2. Pending download task -> passes real taskIds=[601] into fulfillment acceptance and records task_id=601!
       db.prepare(`UPDATE archive_catalog_download_tasks SET status = 'pending' WHERE id = 601`).run();
@@ -547,11 +551,12 @@ describe('Post-PR54 RSI PR 2: Radar, Staging, Unpack & Admission closed-loop rel
       expect(fulfillmentRow.state).toBe('active');
       expect(fulfillmentRow.task_id).toBe(601);
 
-      // 3. Revoked source binding must NOT be overwritten or crash with UNIQUE error on replay
+      // 3. Revoked source binding must NOT be overwritten, crash, OR reactivate an inactive source_work!
       const bindingRow = db
         .prepare(`SELECT decision_id FROM archive_catalog_source_bindings WHERE collection_id = ? AND source_work_id = 'ord:20'`)
         .get(collectionId) as { decision_id: number };
       db.prepare(`UPDATE archive_catalog_work_decisions SET state = 'revoked' WHERE id = ?`).run(bindingRow.decision_id);
+      db.prepare(`UPDATE archive_catalog_source_works SET is_active = 0 WHERE id = 501`).run();
       db.prepare(`UPDATE upstream_unpack_jobs SET status = 'unpacked' WHERE id = 701`).run();
 
       expect(await fulfillFn(planStub, itemStub, identity, 301, 301, { volumeId: 1, isRebound: false }, liveInputRoot)).toBe(false);
@@ -559,6 +564,10 @@ describe('Post-PR54 RSI PR 2: Radar, Staging, Unpack & Admission closed-loop rel
         .prepare(`SELECT state FROM archive_catalog_work_decisions WHERE id = ?`)
         .get(bindingRow.decision_id) as { state: string };
       expect(decisionAfter.state).toBe('revoked');
+      const swActiveAfter = db
+        .prepare(`SELECT is_active FROM archive_catalog_source_works WHERE id = 501`)
+        .get() as { is_active: number };
+      expect(swActiveAfter.is_active).toBe(0);
     } finally {
       db.close();
     }
@@ -617,8 +626,99 @@ describe('Post-PR54 RSI PR 2: Radar, Staging, Unpack & Admission closed-loop rel
         fulfilled: true,
         recycled: false,
         jobStatus: 'ingested',
-        cleanupStatus: 'failed'
+        cleanupStatus: 'failed',
+        cleanupOutcome: 'failed'
       });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('prevents Tier 3B quotedCores & Tier 0 asymmetric non-first VOL mismatches from absorbing VOL.02', () => {
+    const db = createMigratedMemoryDb();
+    try {
+      const now = new Date().toISOString();
+      seedCreator(db, 1, 'SynthVolTier3B');
+      db.prepare(`INSERT INTO folders(id, volume_id, slug, name, folder_path, role) VALUES(40, 1, 'slug-40', 'SynthVolTier3B', 'SynthVolTier3B', 'normal')`).run();
+      db.prepare(
+        `INSERT INTO archive_catalog_local_creator_folders(id, volume_id, creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, scanned_at, is_active)
+         VALUES(40, 1, 1, 40, 'R:/gallery', 'SynthVolTier3B', 'R:/gallery/SynthVolTier3B', 'SynthVolTier3B', 'matched', ?, 1)`
+      ).run(now);
+      // Local work 1: VOL.01 《樱花祭》 (triggers Tier 3B quotedCores if VOL conflict isn't vetoed!)
+      seedPostWithImage(db, { folderId: 40, postId: 401, imageId: 4001, creatorDir: 'SynthVolTier3B', workDir: 'VOL.01 《樱花祭》', now });
+      seedLocalWork(db, { workId: 401, creatorId: 1, folderId: 40, postId: 401, creatorDir: 'SynthVolTier3B', workDir: 'VOL.01 《樱花祭》', displayTitle: 'VOL.01 《樱花祭》', now });
+      // Local work 2: unnumbered 《月光曲》 (tests Tier 0 asymmetric non-first VOL.02 guard)
+      seedPostWithImage(db, { folderId: 40, postId: 402, imageId: 4002, creatorDir: 'SynthVolTier3B', workDir: '月光曲', now });
+      seedLocalWork(db, { workId: 402, creatorId: 1, folderId: 40, postId: 402, creatorDir: 'SynthVolTier3B', workDir: '月光曲', displayTitle: '月光曲', now });
+
+      const radar = new UpstreamRadarService(db);
+      const bound = radar.commitBatchBindings('ecytt', {
+        bindings: [{ wpPostId: 8005, creatorId: 1, collectionTitle: 'SynthVolTier3B 合集' }]
+      });
+      const subId = bound.subscriptionIds[0]!;
+      db.prepare(
+        `INSERT INTO upstream_catalog_entries(id, subscription_id, source, entry_key, source_order, source_order_label, raw_title, clean_title, content_hash)
+         VALUES
+           (941, ?, 'ecytt', 'ord:1', 1, 'NO.001', 'VOL.02 《樱花祭》 [40P]', 'VOL.02 《樱花祭》', 'hash941'),
+           (942, ?, 'ecytt', 'ord:2', 2, 'NO.002', 'VOL.02 月光曲 [30P]', 'VOL.02 月光曲', 'hash942')`
+      ).run(subId, subId);
+
+      const rec = radar.getCreatorReconciliation(1, 'ecytt');
+      const all = [...rec.buckets.confirmedSatisfied, ...rec.buckets.likelyOwnedUnaccepted, ...rec.buckets.netMissing];
+      const e1 = all.find((e) => e.entryId === 941)!;
+      const e2 = all.find((e) => e.entryId === 942)!;
+
+      // Tier 3B must NOT pull VOL.02 《樱花祭》 into likely_owned_unaccepted via quotedCores!
+      expect(e1.bucket).toBe('net_missing');
+      expect(e1.canOneClickConfirm).toBe(false);
+      // Tier 0 must NOT auto-confirm VOL.02 月光曲 against unnumbered local work 月光曲!
+      expect(e2.canOneClickConfirm).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('excludes ambiguous duplicate waiting slots from bulk staleJobIds when the waiting directory exists on disk', async () => {
+    const tmp = await makeTempDir('cosgallery-rsi-pr2-dupslot-');
+    const galleryRoot = path.join(tmp, 'gallery');
+    const waitingRoot = path.join(tmp, 'waiting');
+    const creatorDir = path.join(waitingRoot, 'SynthDupCreator');
+    const workDir = path.join(creatorDir, 'NO.050 重复槽位');
+    await Promise.all([fs.mkdir(galleryRoot, { recursive: true }), fs.mkdir(workDir, { recursive: true })]);
+    const db = createMigratedMemoryDb();
+    try {
+      const now = new Date().toISOString();
+      seedCreator(db, 1, 'SynthDupCreator');
+      db.prepare(
+        `INSERT INTO upstream_unpack_jobs(
+           id, creator_id, source, source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256,
+           waiting_parent_name, waiting_work_dir_name, status, cleanup_status, created_at, updated_at
+         ) VALUES
+           (901, 1, 'ecytt', 'R:/inbox/050-old.7z', '050-old.7z', 100, 1700000000000, 'sha901', 'SynthDupCreator', 'NO.050 重复槽位', 'unpacked', 'not_ready', ?, ?),
+           (902, 1, 'ecytt', 'R:/inbox/050-live.7z', '050-live.7z', 200, 1700000001000, 'sha902', 'SynthDupCreator', 'NO.050 重复槽位', 'unpacked', 'not_ready', ?, ?)`
+      ).run(now, now, now, now);
+
+      const webSvc = new LocalAdmissionWebService(db, galleryRoot);
+      const summary = await (webSvc as unknown as {
+        buildUnpackedReadySummary: (opts: {
+          volumeId: number;
+          waitingRoot: string;
+          waitingRootKey: string;
+          pendingSubdirsByParent: Map<string, string[]>;
+          owningVolumeByCreatorId: Map<number, { volumeId: number; volumeName: string }>;
+        }) => Promise<{ dirCount: number; staleJobCount: number; staleJobIds: number[] }>;
+      }).buildUnpackedReadySummary({
+        volumeId: 1,
+        waitingRoot,
+        waitingRootKey: computeWaitingRootKey(await canonicalizeLocalIngestPath(waitingRoot)),
+        pendingSubdirsByParent: new Map([['SynthDupCreator', ['NO.050 重复槽位']]]),
+        owningVolumeByCreatorId: new Map()
+      });
+
+      expect(summary.dirCount).toBe(0);
+      expect(summary.staleJobCount).toBe(2);
+      // Directory still exists on disk: bulk dismiss MUST NOT include live slot jobs!
+      expect(summary.staleJobIds).toEqual([]);
     } finally {
       db.close();
     }

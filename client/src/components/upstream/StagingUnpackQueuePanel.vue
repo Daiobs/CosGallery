@@ -325,7 +325,7 @@
                       重试回收原包
                     </button>
                     <button
-                      v-if="job.status === 'ingested' && (job.cleanupStatus === 'failed' || job.cleanupStatus === 'pending')"
+                      v-if="job.status === 'ingested' && job.cleanupStatus === 'failed'"
                       type="button"
                       class="btn-ghost px-2 py-0.5 text-xs text-muted hover:text-foreground"
                       :disabled="working"

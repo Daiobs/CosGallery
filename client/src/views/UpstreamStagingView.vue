@@ -1105,6 +1105,17 @@ async function handleAcknowledgeCleanup(jobId: number) {
 
 async function handleDismissStaleJob(jobId: number) {
   if (working.value) return;
+  const targetJob = jobs.value.find((j) => j.id === jobId);
+  const label = targetJob?.waitingWorkDirName || targetJob?.sourceArchiveName || `#${jobId}`;
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.confirm === 'function' &&
+    !window.confirm(
+      `确认将解包记录 #${jobId}（${label}）归档为失效记录？\n\n仅当对应等待区目录已手工移走、清理或通过纯本地入库收录时执行此操作；归档后不再自动核销追更雷达或触发原包回收（不会删除任何磁盘文件）。`
+    )
+  ) {
+    return;
+  }
   working.value = true;
   error.value = '';
   notice.value = '';

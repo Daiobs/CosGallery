@@ -44,6 +44,10 @@ import { decodeAdmissionIssue, admissionErrorDetail, admissionErrorMessage } fro
 import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
 import { tableExists, tableHasColumn } from '../db/schema-compat.js';
 import {
+  deriveUpstreamUnpackCleanupOutcome,
+  type UpstreamUnpackCleanupStatus
+} from './upstream/safe-archive-unpacker.js';
+import {
   hasSecondaryVolumeData,
   PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER,
   PRIMARY_VOLUME_ID
@@ -1111,8 +1115,15 @@ export class LocalAdmissionWebService {
     for (const slot of rowsBySlot.values()) {
       if (slot.rows.length > 1) {
         // Multiple unpacked jobs share the same waiting slot: ambiguous, never advertise as verified.
+        // Only mark them for bulk dismissal if the waiting directory itself is gone; if the directory
+        // still exists on disk, do NOT push into `staleJobIds` so 1-click bulk archival can never
+        // cancel a live valid unpacked job sharing the slot.
         staleJobCount += slot.rows.length;
-        for (const dup of slot.rows) staleJobIds.push(Number(dup.id));
+        const slotParent = parentActualByKey.get(slot.pKey);
+        const slotDir = slotParent ? subdirActualByParentKey.get(slot.pKey)?.get(slot.dKey) : undefined;
+        if (!slotParent || !slotDir) {
+          for (const dup of slot.rows) staleJobIds.push(Number(dup.id));
+        }
         continue;
       }
       const row = slot.rows[0]!;
@@ -1907,11 +1918,15 @@ export class LocalAdmissionWebService {
       const issue=decodeAdmissionIssue(r.last_error);
       const detail=admissionErrorDetail(r.last_error==null?null:String(r.last_error));
       const liveUnpackJob=summary.upstreamOrigin?.unpackJobId!==undefined?unpackJobStatusById.get(summary.upstreamOrigin.unpackJobId):undefined;
+      const cleanupOutcome=liveUnpackJob
+        ? deriveUpstreamUnpackCleanupOutcome(liveUnpackJob.cleanupStatus as UpstreamUnpackCleanupStatus, liveUnpackJob.cleanupError)
+        : null;
       const upstreamOutcome=summary.upstreamOrigin&&state==='completed'?{
         fulfilled:liveUnpackJob?.status==='ingested',
-        recycled:liveUnpackJob?.cleanupStatus==='recycled',
+        recycled:cleanupOutcome==='recycled',
         jobStatus:liveUnpackJob?.status??null,
-        cleanupStatus:liveUnpackJob?.cleanupStatus??null
+        cleanupStatus:liveUnpackJob?.cleanupStatus??null,
+        cleanupOutcome
       }:undefined;
       return {...summary,action:String(r.action),state,executionState:r.state??null,...this.itemNextAction(batch,rowWithPlanFlags,blocked),
         ...(upstreamOutcome?{upstreamOutcome}:{}),

@@ -923,6 +923,13 @@ function isManualCleanupAcknowledgedError(cleanupError: string | null): boolean 
   return cleanupError.startsWith(`${MANUAL_CLEANUP_ACKNOWLEDGED_CODE}:`);
 }
 
+export function deriveUpstreamUnpackCleanupOutcome(
+  cleanupStatus: UpstreamUnpackCleanupStatus,
+  cleanupError: string | null
+): UpstreamUnpackCleanupOutcome {
+  return deriveCleanupView(cleanupStatus, cleanupError).cleanupOutcome;
+}
+
 function deriveCleanupView(
   cleanupStatus: UpstreamUnpackCleanupStatus,
   cleanupError: string | null
