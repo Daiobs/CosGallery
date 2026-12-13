@@ -1026,15 +1026,29 @@ async function syncHomeVideoPlayback() {
     return;
   }
 
+  if (!homeVideoSource.value || !(player as unknown as { src?: unknown }).src) {
+    await nextTick();
+    if (!homeVideoSource.value || (!props.isActiveVideo && !isHomeVideoFullscreen.value)) {
+      return;
+    }
+  }
+
   syncHomeVideoMuted(player, appStore.videoMuted);
 
   try {
     await player.play();
     homeVideoFailed.value = false;
     isHomeVideoPaused.value = false;
-  } catch {
+  } catch (error) {
     // Preserve the shared sound preference when the browser blocks autoplay.
-    isHomeVideoPaused.value = showHomeVideoSurfaceControls.value;
+    // Avoid flashing the centered pause icon while a freshly activated cold preview is still loading before can-play.
+    const isAutoplayBlocked =
+      error instanceof DOMException
+        ? error.name === 'NotAllowedError'
+        : Boolean(error && typeof error === 'object' && 'name' in error && (error as { name?: unknown }).name === 'NotAllowedError');
+    if (isAutoplayBlocked || player.hasAttribute('data-can-play')) {
+      isHomeVideoPaused.value = showHomeVideoSurfaceControls.value;
+    }
   }
 }
 
@@ -1047,8 +1061,8 @@ function handleHomeVideoError() {
     props.item.previewUrl !== originalSource.url
   ) {
     // Original volume may be offline while a cached preview exists; fall back once.
+    // Never force homeVideoActivated=true on inactive cards so passive scrolling does not start cold transcodes.
     homeOriginalFailed.value = true;
-    homeVideoActivated.value = true;
     homeVideoFailed.value = false;
     return;
   }

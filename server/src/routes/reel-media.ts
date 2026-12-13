@@ -196,6 +196,9 @@ export async function serveReelMedia(request: express.Request, response: express
         }
         release(false);
       }
+      if (request?.aborted || response.destroyed || response.writableEnded) {
+        return;
+      }
       if (!await serveRemuxCandidate(primaryRemux)) throw stale();
       return;
     }

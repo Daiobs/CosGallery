@@ -152,7 +152,7 @@
     />
 
     <div
-      v-if="(nativePlayback ? playbackState === 'paused' : showPausedIndicator) && !isVideoPending && !isVideoFailed"
+      v-if="(nativePlayback ? (playbackState === 'paused' || !nativeActivated) : showPausedIndicator) && !isVideoPending && !isVideoFailed"
       class="video-media-player__pause-indicator absolute inset-0 m-auto flex h-14 w-14 items-center justify-center rounded-full bg-black/60 text-white pointer-events-none transition-opacity"
       aria-hidden="true"
     >
@@ -222,7 +222,7 @@ const props = withDefaults(
     autoplay: false,
     playsinline: true,
     load: undefined,
-    preload: 'metadata',
+    preload: undefined,
     variant: 'viewer',
     showControls: true,
     timeLabel: ''
@@ -239,15 +239,36 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n();
+const nativePlayback = computed(() => Number.isSafeInteger(props.mediaId) && Number(props.mediaId) > 0);
+const nativeActivated = ref(Boolean(props.autoplay));
+watch(
+  () => props.mediaId,
+  () => {
+    nativeActivated.value = Boolean(props.autoplay);
+  }
+);
+watch(
+  () => props.autoplay,
+  (autoplay) => {
+    if (autoplay) {
+      nativeActivated.value = true;
+    }
+  }
+);
+const nativePlaybackActive = computed(() => nativePlayback.value && nativeActivated.value);
 const effectiveLoad = computed<MediaLoadingStrategy>(() =>
   props.load ?? (!props.autoplay && !nativePlayback.value ? 'play' : 'visible')
 );
-const effectivePreload = computed(() => props.preload ?? 'metadata');
+const effectivePreload = computed<'none' | 'metadata' | 'auto'>(() => {
+  if (props.preload) return props.preload;
+  if (effectiveLoad.value === 'play') return 'auto';
+  if (nativePlaybackActive.value) return 'auto';
+  return 'metadata';
+});
 const videoMuteStorage = createVideoMuteStorage(() => props.muted);
 const playerElement = ref<MediaPlayerElement | null>(null);
 useNativeVideoMuteSync(playerElement, () => props.muted, (muted) => emit('mute-change', muted));
 const vidstackReady = ref(isVidstackRegistered());
-const nativePlayback = computed(() => Number.isSafeInteger(props.mediaId) && Number(props.mediaId) > 0);
 const cachedReelOriginalLoader = getLoadedReelOriginalLoader();
 const originalLoaders = shallowRef<MediaProviderLoader[]>(cachedReelOriginalLoader ? [new cachedReelOriginalLoader()] : []);
 const defaultLoaders: MediaProviderLoader[] = [];
@@ -327,7 +348,7 @@ const {
   matchesSource, canUsePreview, usePreview
 } = useVideoPlayback(
   () => ({ mediaId: props.mediaId!, previewUrl: basePreviewUrl.value }),
-  () => nativePlayback.value, playerElement, () => props.muted, () => props.autoplay,
+  () => nativePlaybackActive.value, playerElement, () => props.muted, () => props.autoplay || nativeActivated.value,
   fetchGalleryVideoPlayback
 );
 
@@ -470,6 +491,12 @@ function handleSurfaceKeydown(event: KeyboardEvent) {
 
 async function togglePlayback() {
   if (nativePlayback.value) {
+    if (!nativeActivated.value) {
+      nativeActivated.value = true;
+      await nextTick();
+      emit('toggle-playback');
+      return;
+    }
     await toggleNativePlayback();
     emit('toggle-playback');
     return;

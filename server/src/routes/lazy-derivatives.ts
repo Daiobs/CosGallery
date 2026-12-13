@@ -280,6 +280,9 @@ async function serveKnownDerivative(
       }
       release(false);
     }
+    if (request?.aborted || response.destroyed || response.writableEnded) {
+      return;
+    }
     const current = findCurrentImageRecord(requestedPath, kind, initial.id);
     if (!current) throw new DerivativeRecordNotFoundError();
     if (!await tryServeCurrent()) throw new DerivativeVersionChangedError();

@@ -167,7 +167,7 @@
               :src="storyVideoSrc"
               :poster="displayImage.thumbnailUrl"
               :muted="appStore.videoMuted"
-              autoplay
+              :autoplay="!isPaused"
               playsinline
               preload="metadata"
               @ended="handleStoryVideoEnded"

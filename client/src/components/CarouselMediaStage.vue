@@ -34,7 +34,7 @@
       :muted="appStore.videoMuted"
       :autoplay="autoplay"
       :load="autoplay ? (loading === 'eager' ? 'eager' : 'visible') : (nativeVideoPlayback ? (loading === 'eager' ? 'eager' : 'visible') : 'play')"
-      preload="metadata"
+      :preload="nativeVideoPlayback ? undefined : (autoplay ? 'metadata' : 'auto')"
       variant="viewer"
       @mute-change="appStore.setVideoMuted"
     />

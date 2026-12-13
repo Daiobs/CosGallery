@@ -1044,8 +1044,13 @@ describe('FeedCard', () => {
     expect(playerEl.attributes('preload')).toBe('metadata');
     expect((playerEl.element as unknown as { src?: { src?: string } }).src?.src).toBe('/api/originals/48093');
 
-    // Original failure (e.g., offline volume) falls back once to cached previewUrl instead of immediately failing.
+    // Original failure on an INACTIVE card must NOT trigger a cold preview transcode until activated.
     await playerEl.trigger('error');
+    await flushPromises();
+    expect((playerEl.element as unknown as { src?: unknown }).src).toBe('');
+
+    // Once activated, falls back cleanly to previewUrl!
+    await singleVideoWrapper.setProps({ isActiveVideo: true });
     await flushPromises();
     expect((playerEl.element as unknown as { src?: { src?: string } }).src?.src).toBe('/previews/8093.mp4');
     singleVideoWrapper.unmount();
