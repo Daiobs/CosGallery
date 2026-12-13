@@ -71,7 +71,7 @@
             class="removal-button removal-neutral"
             type="button"
             data-test="refresh-stale-trash"
-            :disabled="processing"
+            :disabled="processing || trashStore.loading"
             @click="refreshStaleLegacyTrash"
           >
             {{ t('trashPage.refreshAndRecheck') }}
@@ -281,7 +281,7 @@ function trashChanged() {
   void mediaTrash.value?.reload();
 }
 async function refreshAllTrash() {
-  if (processing.value) return;
+  if (processing.value || trashStore.loading) return;
   actionError.value = null;
   itemErrorKeys.value = {};
   selectedIds.value = [];
@@ -292,7 +292,7 @@ async function refreshAllTrash() {
   ]);
 }
 async function refreshStaleLegacyTrash() {
-  if (processing.value) return;
+  if (processing.value || trashStore.loading) return;
   actionError.value = null;
   itemErrorKeys.value = {};
   selectedIds.value = [];

@@ -111,7 +111,13 @@
         </div>
       </template>
       <p v-if="error" role="alert" class="text-[#b42318]">{{ error }}</p>
-      <p v-if="result" role="status">{{ t(workRemovalStatusKey(result)) }}</p>
+      <div v-if="result" role="status" class="grid gap-1 text-sm" data-test="work-removal-result-status">
+        <p class="m-0">
+          {{ t(workRemovalStatusKey(result)) }}
+          <span v-if="result.operationId" class="ml-1 font-mono text-xs opacity-75" data-test="work-removal-operation-id">#{{ result.operationId }}</span>
+        </p>
+        <p v-if="result.message" class="m-0 text-xs opacity-85" data-test="work-removal-result-message">{{ result.message }}</p>
+      </div>
       <div class="mt-4 flex flex-wrap justify-end gap-3">
         <button class="removal-button removal-neutral" type="button" :disabled="executing" @click="close">
           {{ t(result ? 'common.close' : 'common.cancel') }}

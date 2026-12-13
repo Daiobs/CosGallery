@@ -513,8 +513,9 @@ function refresh() {
 const removalRefreshNonce = ref(0);
 async function refreshForRemoval() {
   clearTimeout(timer);
+  const previousRevision = payload.value?.revision;
   await loadPage(payload.value?.page ?? 1, true);
-  if (!stale.value && removalTarget.value) {
+  if (!stale.value && removalTarget.value && payload.value?.revision === previousRevision) {
     removalRefreshNonce.value += 1;
   }
 }

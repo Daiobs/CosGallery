@@ -172,6 +172,7 @@ const moreMenuOpen = ref(false);
 const moreMenuRef = ref<HTMLElement | null>(null);
 const removalOpen = ref(false);
 const pendingRemovalRefresh = ref(false);
+let navigatingAfterRemoval = false;
 let unmounted = false;
 let loadToken = 0;
 let nameToken = 0;
@@ -373,6 +374,7 @@ function handleWorkRemovalDialogClose() {
 }
 async function handleCanonicalWorkRemoved(result?: WorkRemovalResult) {
   if (!result || result.state === 'completed') {
+    navigatingAfterRemoval = true;
     removalOpen.value = false;
     pendingRemovalRefresh.value = false;
     await refreshLibraryAfterRemoval().catch(() => {});
@@ -526,15 +528,29 @@ watch(showMedia, (open) => {
     void nextTick(() => measureGrid());
   }
 });
-watch(() => [props.slug, props.creatorId, props.postId] as const, loadWork, { immediate: true });
+watch(
+  () => [props.slug, props.creatorId, props.postId] as const,
+  () => {
+    navigatingAfterRemoval = false;
+    void loadWork();
+  },
+  { immediate: true }
+);
 watch(() => reading.generation, () => {
+  if (navigatingAfterRemoval || removalOpen.value) return;
   if (canonicalId.value !== null && !appStore.isLibraryUnavailable) void loadCreatorName(canonicalId.value, loadToken);
 });
 watch(() => [authStore.authenticated, authStore.role, appStore.stats?.indexedPosts, appStore.stats?.scan.lastCompletedScan?.id, appStore.isLibraryUnavailable] as const,
   (values, previous) => {
+    if (navigatingAfterRemoval) return;
     if (values.every((value, index) => value === previous[index])) return;
-    if (previous[2] === undefined && values[0] === previous[0] && values[1] === previous[1]
-      && values[4] === previous[4]) return;
+    const onlyStatsChanged = values[0] === previous[0] && values[1] === previous[1] && values[4] === previous[4];
+    if (previous[2] === undefined && onlyStatsChanged) return;
+    if (removalOpen.value && onlyStatsChanged) {
+      // Keep the removal dialog open while stats refresh; reload work only after the user closes the dialog.
+      pendingRemovalRefresh.value = true;
+      return;
+    }
     void loadWork();
   });
 onBeforeUnmount(() => {
