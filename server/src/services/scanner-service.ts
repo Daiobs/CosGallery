@@ -4602,7 +4602,13 @@ class ScannerService {
       let remainingWriteOps: PreparedImageMutation[] = [];
       for (const prepared of preparedSlots) {
         if (!prepared) continue;
-        if (context.protectionIndex?.isExcludedDiscoveredFile(prepared.file.relativePath)) {
+        if (
+          context.protectionIndex?.isExcludedDiscoveredFile(prepared.file.relativePath)
+          || (
+            prepared.kind === 'reconcile_move'
+            && context.protectionIndex?.isExcludedDiscoveredFile(prepared.sourceRelativePath)
+          )
+        ) {
           continue;
         }
         if (prepared.kind === 'noop') {
@@ -4706,9 +4712,24 @@ class ScannerService {
         let failingOpIndex = -1;
         try {
           const chunkOutcome = runInWriteTransaction(databaseManager.connection, 'scan_folder_chunk', () => {
+            // Re-verify protection state inside the write transaction so a concurrent Work/Media trash
+            // between Phase 1 and BEGIN IMMEDIATE can never be overwritten by an upsert or reconcile_move.
+            context.protectionIndex?.ensureFresh();
+            const appliedOps: PreparedImageMutation[] = [];
             for (let i = 0; i < remainingWriteOps.length; i += 1) {
               failingOpIndex = i;
-              this.applyPreparedImageWrite(remainingWriteOps[i]!);
+              const op = remainingWriteOps[i]!;
+              if (
+                context.protectionIndex?.isExcludedDiscoveredFile(op.file.relativePath)
+                || (
+                  op.kind === 'reconcile_move'
+                  && context.protectionIndex?.isExcludedDiscoveredFile(op.sourceRelativePath)
+                )
+              ) {
+                continue;
+              }
+              this.applyPreparedImageWrite(op);
+              appliedOps.push(op);
             }
             failingOpIndex = -1;
 
@@ -4729,12 +4750,12 @@ class ScannerService {
             } else if (tail.runDeferredAvatarSync || tail.runErrorAvatarSync) {
               folderRepository.syncAvatarSelection(folder.id);
             }
-            return { chunkRemovedFiles, upsertedScanState };
+            return { chunkRemovedFiles, upsertedScanState, appliedOps };
           });
 
           removedFiles += chunkOutcome.chunkRemovedFiles;
           committedNonDeferredScanState = chunkOutcome.upsertedScanState;
-          committedWriteOps = remainingWriteOps;
+          committedWriteOps = chunkOutcome.appliedOps;
           break;
         } catch (error) {
           if (error instanceof ScanCancelledError) {
@@ -8839,7 +8860,12 @@ class ScannerService {
 
     const rawCandidates = imageRepository
       .listMoveCandidates(file.stats.size, file.stats.mtimeMs, extension, context.volumeId)
-      .filter((candidate) => candidate.relative_path !== file.relativePath && !context.claimedMoveImageIds.has(candidate.id));
+      .filter(
+        (candidate) =>
+          candidate.relative_path !== file.relativePath
+          && !context.claimedMoveImageIds.has(candidate.id)
+          && !context.protectionIndex?.isExcludedDiscoveredFile(candidate.relative_path)
+      );
 
     if (rawCandidates.length === 0) {
       return undefined;

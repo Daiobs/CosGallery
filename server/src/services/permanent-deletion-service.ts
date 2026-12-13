@@ -2569,6 +2569,11 @@ export class PermanentDeletionService {
 
     if (!operationId) {
       const reconciled = await this.reconcileUnjournaledOperations(volumeId, galleryRoot, journalDirectory);
+      for (const resolvedOpId of reconciled.resolvedOperationIds) {
+        const mapKey = toRecoveryMapKey(volumeId, `${resolvedOpId}.json`);
+        this.recoveryFailures.delete(mapKey);
+        this.pendingWorkTargetKeys.delete(mapKey);
+      }
       for (const failedOpId of reconciled.recoveryPendingOperationIds) {
         recordUnresolvedOperation(
           failedOpId,
@@ -2592,6 +2597,9 @@ export class PermanentDeletionService {
             operationId
           );
           if (reconciled.resolvedOperationIds.includes(operationId)) {
+            const mapKey = toRecoveryMapKey(volumeId, `${operationId}.json`);
+            this.recoveryFailures.delete(mapKey);
+            this.pendingWorkTargetKeys.delete(mapKey);
             if (this.countPendingRemovalOpsForVolume(volumeId) === 0) {
               this.deferredOfflineVolumes.delete(volumeId);
             }

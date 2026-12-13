@@ -488,4 +488,120 @@ describe.sequential('Post-PR54 RSI PR 1: Deletion recovery, Windows instance loc
       env.close();
     }
   }, 30_000);
+
+  it('blocks same-folder reconcile_move from overwriting a trashed/protected source media row', async () => {
+    const env = await initIsolatedTwoVolumeEnv();
+    try {
+      const origPath = path.join(env.dirs.GALLERY_ROOT, 'RenameCreator', 'Set01', '01.jpg');
+      await writeFileEnsuringDir(origPath, TINY_JPEG_A);
+      expect((await env.scannerService.scanAll('initial'))?.status).toBe('completed');
+
+      const origRow = env.db
+        .prepare("SELECT id, relative_path, mtime_ms FROM images WHERE relative_path = 'RenameCreator/Set01/01.jpg'")
+        .get() as { id: number; relative_path: string; mtime_ms: number };
+      expect(origRow).toBeTruthy();
+
+      // Mark the original image as actively protected in media_trash_entries, then rename on disk within the SAME folder
+      // while preserving exact size + mtime so move-reconciliation would otherwise match it.
+      const statBefore = await fs.stat(origPath);
+      const postItem = env.db
+        .prepare('SELECT post_id, position FROM post_items WHERE image_id = ?')
+        .get(origRow.id) as { post_id: number; position: number };
+      env.db
+        .prepare(
+          `INSERT INTO media_trash_entries(
+             image_id, post_id, original_position, original_post_type, trashed_at, active
+           ) VALUES (?, ?, ?, 'single', CURRENT_TIMESTAMP, 1)`
+        )
+        .run(origRow.id, postItem.post_id, postItem.position);
+      const renamedPath = path.join(env.dirs.GALLERY_ROOT, 'RenameCreator', 'Set01', '01-renamed.jpg');
+      await fs.rename(origPath, renamedPath);
+      await fs.utimes(renamedPath, statBefore.atime, statBefore.mtime);
+
+      expect((await env.scannerService.scanAll('incremental'))?.status).toBe('completed');
+
+      // The protected source row MUST NOT be overwritten to the new relative path!
+      const afterOrig = env.db
+        .prepare('SELECT id, relative_path FROM images WHERE id = ?')
+        .get(origRow.id) as { id: number; relative_path: string };
+      expect(afterOrig.relative_path).toBe('RenameCreator/Set01/01.jpg');
+    } finally {
+      env.close();
+    }
+  }, 30_000);
+
+  it('surfaces volume deferred recovery failure as a WorkRemovalService preview blocker and allows clean online rebind with allowPendingDeletionRecovery', async () => {
+    const env = await initIsolatedTwoVolumeEnv();
+    try {
+      await writeFileEnsuringDir(path.join(env.dirs.GALLERY_ROOT, 'PreviewBlockCreator', 'Set01', '01.jpg'), TINY_JPEG_A);
+      expect((await env.scannerService.scanAll('initial'))?.status).toBe('completed');
+
+      const creatorId = Number(
+        env.db
+          .prepare(
+            `INSERT INTO archive_catalog_creators(canonical_name, normalized_name, seed_source, seed_source_creator_id)
+             VALUES ('PreviewBlockCreator', 'previewblockcreator', 'test', 'seed-preview-block')`
+          )
+          .run().lastInsertRowid
+      );
+      const folder = env.db
+        .prepare("SELECT id FROM folders WHERE folder_path = 'PreviewBlockCreator'")
+        .get() as { id: number };
+      const post = env.db
+        .prepare("SELECT id FROM posts WHERE source_path = 'PreviewBlockCreator/Set01'")
+        .get() as { id: number };
+      const lcfId = Number(
+        env.db
+          .prepare(
+            `INSERT INTO archive_catalog_local_creator_folders(creator_id, root_path, relative_path, folder_name, absolute_path, gallery_folder_id, volume_id, match_status, is_active, scanned_at)
+             VALUES (?, ?, 'PreviewBlockCreator', 'PreviewBlockCreator', ?, ?, 1, 'matched', 1, CURRENT_TIMESTAMP)`
+          )
+          .run(creatorId, env.dirs.GALLERY_ROOT, path.join(env.dirs.GALLERY_ROOT, 'PreviewBlockCreator'), folder.id)
+          .lastInsertRowid
+      );
+      const workId = Number(
+        env.db
+          .prepare(`INSERT INTO archive_catalog_works(creator_id, display_title, title_policy) VALUES (?, 'Set01', 'auto')`)
+          .run(creatorId).lastInsertRowid
+      );
+      env.db
+        .prepare(
+          `INSERT INTO archive_catalog_local_works(local_creator_folder_id, work_id, post_id, folder_name, relative_path, absolute_path, match_status, is_active, image_count, video_count, total_bytes, identity_policy, scanned_at)
+           VALUES (?, ?, ?, 'Set01', 'Set01', ?, 'matched', 1, 1, 0, ?, 'local_only', CURRENT_TIMESTAMP)`
+        )
+        .run(lcfId, workId, post.id, path.join(env.dirs.GALLERY_ROOT, 'PreviewBlockCreator', 'Set01'), TINY_JPEG_A.length);
+
+      const baseFiles = new env.PermanentDeletionService();
+      const fakeFiles = Object.assign(Object.create(baseFiles), {
+        ensureDeferredRecoveryForVolumeWhileLocked: async () => {
+          throw new Error('Corrupt legacy post v3 journal requires manual recovery');
+        }
+      });
+      const removalService = new env.WorkRemovalService(() => env.db, fakeFiles);
+      const preview = await removalService.preview(workId, 'trash');
+      expect(preview.canExecute).toBe(false);
+      expect(preview.blockers.some((b: string) => b.includes('Corrupt legacy post v3 journal'))).toBe(true);
+
+      // Clean online secondary volume passing allowPendingDeletionRecovery=true must NOT fail TOCTOU with PLAN_DIGEST_MISMATCH!
+      const cleanRebindTarget = path.join(env.root, 'vol2-clean-online-copy');
+      await fs.cp(env.dirs.VOL2_ROOT, cleanRebindTarget, { recursive: true });
+      const cleanPre = env.preflightVolumeRebind(
+        { volumeId: env.vol2Id, newRootPath: cleanRebindTarget, allowPendingDeletionRecovery: true },
+        env.db
+      );
+      expect(cleanPre.canCommit).toBe(true);
+      const committed = await env.commitVolumeRebind(
+        {
+          volumeId: env.vol2Id,
+          newRootPath: cleanRebindTarget,
+          planDigest: cleanPre.planDigest,
+          allowPendingDeletionRecovery: true
+        },
+        env.db
+      );
+      expect(committed.ok).toBe(true);
+    } finally {
+      env.close();
+    }
+  }, 30_000);
 });

@@ -597,26 +597,6 @@ function sleepSyncMs(ms: number): void {
   }
 }
 
-function renameSyncWithWindowsTransientRetry(sourcePath: string, targetPath: string): void {
-  let lastError: unknown;
-  const maxAttempts = RENAME_RETRY_DELAYS_MS.length + 1;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    try {
-      fs.renameSync(sourcePath, targetPath);
-      return;
-    } catch (error) {
-      lastError = error;
-      const code = getErrnoCode(error);
-      if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < RENAME_RETRY_DELAYS_MS.length) {
-        sleepSyncMs(RENAME_RETRY_DELAYS_MS[attempt]!);
-        continue;
-      }
-      throw error;
-    }
-  }
-  throw lastError;
-}
-
 async function renameWithWindowsTransientRetry(sourcePath: string, targetPath: string): Promise<void> {
   let lastError: unknown;
   const maxAttempts = RENAME_RETRY_DELAYS_MS.length + 1;
@@ -1039,6 +1019,10 @@ export async function acquireServerInstanceLock(
         if (expectedDev !== undefined && expectedIno !== undefined && (stat.dev !== expectedDev || stat.ino !== expectedIno)) {
           return null;
         }
+        const ownerStat = fs.lstatSync(paths.ownerFilePath);
+        if (ownerStat.isSymbolicLink() || !ownerStat.isFile()) {
+          return null;
+        }
         const currentRaw = fs.readFileSync(paths.ownerFilePath, 'utf8');
         const current = parseServerInstanceLockOwner(currentRaw);
         if (!current || current.token !== owner.token) {
@@ -1062,10 +1046,10 @@ export async function acquireServerInstanceLock(
       const retryDelays = RENAME_RETRY_DELAYS_MS;
       let renamed = false;
       for (let attempt = 0; ; attempt += 1) {
-        if (attempt > 0 && !verifyStillOwned(initialIdentity.dev, initialIdentity.ino)) {
-          return false;
-        }
         try {
+          if (attempt > 0 && !verifyStillOwned(initialIdentity.dev, initialIdentity.ino)) {
+            return false;
+          }
           fs.renameSync(paths.lockDir, releasingDir);
           renamed = true;
           break;

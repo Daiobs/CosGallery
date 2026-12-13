@@ -20,8 +20,10 @@ import {
   type RemovalFileTarget,
 } from './permanent-deletion-service.js';
 import { ResourceCatalogService } from './resource-catalog-service.js';
+import { ServiceShuttingDownError, shutdownCoordinator } from './shutdown-coordinator.js';
 import { storageService } from './storage-service.js';
 import { volumeRegistryService, type VolumeRuntimeInfo } from './volume-registry-service.js';
+import { VolumeAvailabilityError } from './volume-resolver.js';
 
 export type WorkRemovalMode = 'trash' | 'permanent' | 'restore';
 export interface WorkRemovalSnapshotDriftFile {
@@ -164,9 +166,13 @@ export class WorkRemovalService {
     private readonly files: PermanentDeletionService = permanentDeletionService,
   ) {}
   private locked<T>(action: () => Promise<T>): Promise<T> {
-    return maintenanceOperationLock.runExclusive(() =>
-      runWithAdmissionBarrier(this.database(), action),
-    );
+    return maintenanceOperationLock.runExclusive(() => {
+      shutdownCoordinator.assertNotDraining('work removal');
+      return runWithAdmissionBarrier(this.database(), () => {
+        shutdownCoordinator.assertNotDraining('work removal');
+        return action();
+      });
+    });
   }
   private resolveVolumeRootFromInfo(info: VolumeRuntimeInfo | null | undefined): string {
     if (!info) return appConfig.galleryRoot;
@@ -1037,13 +1043,23 @@ export class WorkRemovalService {
     return this.locked(async () => {
       // Run any deferred 2PC deletion recovery on a hot-replugged / RO->RW volume before inspecting,
       // so interrupted 'executing' operations do not stay trapped behind preview blockers.
+      // Never swallow volume-level recovery failures into canExecute: true.
+      let deferredRecoveryBlocker: string | null = null;
       if (typeof this.files.ensureDeferredRecoveryForVolumeWhileLocked === 'function') {
         try {
           await this.files.ensureDeferredRecoveryForVolumeWhileLocked(targetVolumeId, {
             allowKnownScopedPendingWorkResiduals: true
           });
-        } catch {
-          // Let inspect() report any remaining pending operation blocker cleanly as a preview blocker.
+        } catch (error) {
+          if (
+            error instanceof SimulatedDeletionInterruptionError ||
+            error instanceof VolumeAvailabilityError ||
+            error instanceof ServiceShuttingDownError
+          ) {
+            throw error;
+          }
+          const detail = error instanceof Error && error.message.trim() ? error.message.trim() : String(error);
+          deferredRecoveryBlocker = `当前存储卷存在未决的永久删除恢复阻塞，需先完成恢复后再执行移除：${detail}`;
         }
       }
       if (revision && mode === 'trash') {
@@ -1059,6 +1075,18 @@ export class WorkRemovalService {
           );
       }
       const inspected = await this.inspect(workId, mode);
+      if (deferredRecoveryBlocker && !inspected.blockers.includes(deferredRecoveryBlocker)) {
+        inspected.blockers.push(deferredRecoveryBlocker);
+        inspected.fingerprint = hash({
+          snapshot: inspected.snapshot,
+          removal: this.database()
+            .prepare('SELECT * FROM work_removals WHERE work_id=?')
+            .get(workId),
+          mode,
+          blockers: inspected.blockers,
+          requiresExpandedScopeConfirmation: inspected.requiresExpandedScopeConfirmation,
+        });
+      }
       const previewToken = randomUUID();
       const now = new Date().toISOString();
       const plan: Plan = {

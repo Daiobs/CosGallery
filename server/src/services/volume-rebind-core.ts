@@ -459,6 +459,7 @@ interface RebindToctouCapture {
   volumeRootPath: string;
   volumeCanonicalRootKey: string;
   volumeIsEnabled: number;
+  usedPendingDeletionRecovery: boolean;
 }
 
 function collectActiveDbBlockersForVolume(
@@ -691,7 +692,9 @@ function verifySingleRebindToctouInsideTransaction(
   }
 
   const allowPendingRecovery =
-    options?.allowPendingDeletionRecovery === true && preview.proofLevel === 'A_ANCHOR_EXACT';
+    captured.usedPendingDeletionRecovery
+    && options?.allowPendingDeletionRecovery === true
+    && preview.proofLevel === 'A_ANCHOR_EXACT';
   const liveBlockers = collectActiveDbBlockersForVolume(database, volume.id).filter(
     (b) => !(allowPendingRecovery && b.code === 'PENDING_REMOVAL_OPERATIONS')
   );
@@ -1371,7 +1374,9 @@ function preflightSingleVolumeWithMeta(
     && hasOnlyPendingDeletionBlockers;
 
   const allowPendingDeletionRecovery = input.allowPendingDeletionRecovery === true;
-  if (allowPendingDeletionRecovery && eligibleForPendingDeletionRecoveryRebind) {
+  const usedPendingDeletionRecovery =
+    allowPendingDeletionRecovery && eligibleForPendingDeletionRecoveryRebind;
+  if (usedPendingDeletionRecovery) {
     const deferredMessages = blockers.map((b) => b.message).join('；');
     blockers.length = 0;
     warnings.push(
@@ -1445,7 +1450,8 @@ function preflightSingleVolumeWithMeta(
       volumeUpdatedAt: volume.updated_at,
       volumeRootPath: volume.root_path,
       volumeCanonicalRootKey: volume.canonical_root_key,
-      volumeIsEnabled: volume.is_enabled
+      volumeIsEnabled: volume.is_enabled,
+      usedPendingDeletionRecovery
     }
   };
 }
