@@ -1650,7 +1650,9 @@ class DerivativeMigrationService {
         `SELECT DISTINCT pi.image_id
          FROM post_items pi
          JOIN posts p ON p.id = pi.post_id
+         JOIN folders f ON f.id = p.folder_id
          JOIN work_removal_paths wrp ON wrp.relative_path = p.source_path
+           AND COALESCE(wrp.volume_id, 1) = COALESCE(f.volume_id, 1)
          JOIN work_removals wr ON wr.work_id = wrp.work_id
          WHERE wr.state = 'trashed'`
       )
@@ -1774,7 +1776,9 @@ class DerivativeMigrationService {
       OR EXISTS(
         SELECT 1 FROM post_items pi
         JOIN posts p ON p.id = pi.post_id
+        JOIN folders f ON f.id = p.folder_id
         JOIN work_removal_paths wrp ON wrp.relative_path = p.source_path
+          AND COALESCE(wrp.volume_id, 1) = COALESCE(f.volume_id, 1)
         JOIN work_removals wr ON wr.work_id = wrp.work_id
         WHERE pi.image_id = ? AND wr.state = 'trashed'
       )

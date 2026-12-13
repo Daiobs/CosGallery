@@ -1031,24 +1031,55 @@ export async function acquireServerInstanceLock(
     stopHeartbeat();
 
     try {
-      const dirStat = fs.lstatSync(paths.lockDir);
-      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-        return false;
-      }
-      const currentRaw = fs.readFileSync(paths.ownerFilePath, 'utf8');
-      const current = parseServerInstanceLockOwner(currentRaw);
-      if (!current || current.token !== owner.token) {
+      const verifyStillOwned = (expectedDev?: bigint, expectedIno?: bigint): { dev: bigint; ino: bigint } | null => {
+        const stat = fs.lstatSync(paths.lockDir, { bigint: true });
+        if (stat.isSymbolicLink() || !stat.isDirectory()) {
+          return null;
+        }
+        if (expectedDev !== undefined && expectedIno !== undefined && (stat.dev !== expectedDev || stat.ino !== expectedIno)) {
+          return null;
+        }
+        const currentRaw = fs.readFileSync(paths.ownerFilePath, 'utf8');
+        const current = parseServerInstanceLockOwner(currentRaw);
+        if (!current || current.token !== owner.token) {
+          return null;
+        }
+        return { dev: stat.dev, ino: stat.ino };
+      };
+      const initialIdentity = verifyStillOwned();
+      if (!initialIdentity) {
         return false;
       }
       // Atomically move the lock directory aside BEFORE unlinking owner.json so a Windows
       // Defender/Indexer handle, EBUSY/EPERM, or mid-release termination can never leave an
       // empty .cosgallery-server-owner.lock/ directory that bricks subsequent startups with
-      // SERVER_DB_OWNERSHIP_UNKNOWN.
+      // SERVER_DB_OWNERSHIP_UNKNOWN. Re-verify dir identity and owner.token before every retry
+      // so we can never rename a replacement instance's lock directory.
       const releasingDir = path.join(
         paths.dbDir,
         `.cosgallery-server-owner.releasing-${process.pid}-${randomUUID()}`
       );
-      renameSyncWithWindowsTransientRetry(paths.lockDir, releasingDir);
+      const retryDelays = RENAME_RETRY_DELAYS_MS;
+      let renamed = false;
+      for (let attempt = 0; ; attempt += 1) {
+        if (attempt > 0 && !verifyStillOwned(initialIdentity.dev, initialIdentity.ino)) {
+          return false;
+        }
+        try {
+          fs.renameSync(paths.lockDir, releasingDir);
+          renamed = true;
+          break;
+        } catch (error) {
+          const code = getErrnoCode(error);
+          if ((code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') || attempt >= retryDelays.length) {
+            throw error;
+          }
+          sleepSyncMs(retryDelays[attempt]!);
+        }
+      }
+      if (!renamed) {
+        return false;
+      }
       try {
         fs.rmSync(releasingDir, { recursive: true, force: true });
       } catch {

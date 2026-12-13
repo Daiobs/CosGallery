@@ -1039,7 +1039,9 @@ export class WorkRemovalService {
       // so interrupted 'executing' operations do not stay trapped behind preview blockers.
       if (typeof this.files.ensureDeferredRecoveryForVolumeWhileLocked === 'function') {
         try {
-          await this.files.ensureDeferredRecoveryForVolumeWhileLocked(targetVolumeId);
+          await this.files.ensureDeferredRecoveryForVolumeWhileLocked(targetVolumeId, {
+            allowKnownScopedPendingWorkResiduals: true
+          });
         } catch {
           // Let inspect() report any remaining pending operation blocker cleanly as a preview blocker.
         }
@@ -1216,7 +1218,9 @@ export class WorkRemovalService {
       const volumeRoot = current.volumeRoot;
       // HIGH-2a: Run any deferred 2PC deletion recovery on a hot-replugged volume before mutating.
       if (typeof this.files.ensureDeferredRecoveryForVolumeWhileLocked === 'function') {
-        await this.files.ensureDeferredRecoveryForVolumeWhileLocked(volumeId);
+        await this.files.ensureDeferredRecoveryForVolumeWhileLocked(volumeId, {
+          allowKnownScopedPendingWorkResiduals: true
+        });
       }
       const commit = () => this.commit(plan, previewToken, volumeId, volumeRoot);
       if (plan.mode === 'permanent') {

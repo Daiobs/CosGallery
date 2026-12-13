@@ -1169,7 +1169,10 @@ export class PermanentDeletionService {
    * If the volume was offline at startup or has pending deletion operations/journals since last
    * verification, runs deferred 2PC recovery BEFORE the write touches disk or metadata.
    */
-  async ensureDeferredRecoveryForVolumeWhileLocked(volumeId: number): Promise<void> {
+  async ensureDeferredRecoveryForVolumeWhileLocked(
+    volumeId: number,
+    options?: { allowKnownScopedPendingWorkResiduals?: boolean }
+  ): Promise<void> {
     const storageState = storageService.getState();
     if (storageState.usingInMemoryDatabase || !isStoragePersistentWritable(storageService)) {
       return;
@@ -1195,11 +1198,12 @@ export class PermanentDeletionService {
     const report = await this.recoverPendingDeletionsForVolumeWhileLocked(volumeId);
     if (report.hasUnresolvedFailures) {
       this.assertNoPendingPostRecovery(volumeId, report);
-      // Disjoint-scope isolation: if assertNoPendingPostRecovery passed (no indeterminate failures,
-      // no volume-blocking Post failures, and no missing-journal operations), any remaining
-      // unresolved operations are strictly known-scoped Work journals tracked in
-      // pendingWorkTargetKeys (and guarded by WorkRemovalService / target-path overlap checks).
-      const hasUnscopedResidual = report.unresolvedOperationIds.some((opId) => {
+      // Only callers that enforce per-target pendingWorkTargetKeys overlap checks
+      // (specifically WorkRemovalService) may proceed when known-scoped Work journals
+      // remain unresolved. All other writers (admission, ingest, media-trash, legacy
+      // trash/restore) remain fail-closed at the volume level.
+      const allowDisjointWorkResiduals = options?.allowKnownScopedPendingWorkResiduals === true;
+      const hasUnscopedResidual = !allowDisjointWorkResiduals || report.unresolvedOperationIds.some((opId) => {
         const mapKey = toRecoveryMapKey(volumeId, `${opId}.json`);
         const trackedFailure = this.recoveryFailures.get(mapKey);
         if (trackedFailure && trackedFailure.scopeKnown && !trackedFailure.blocksVolume) {

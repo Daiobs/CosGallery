@@ -56,10 +56,12 @@ function findCurrentImageRecord(requestedPath: string, kind: DerivativeKind, exp
   if (!record || record.is_deleted || (expectedId !== undefined && record.id !== expectedId)) return null;
   if (imageRepository.hasAnyWorkRemovals()) {
     const removed = databaseManager.connection.prepare(`SELECT 1 FROM post_items pi
-      JOIN posts p ON p.id=pi.post_id WHERE pi.image_id=? AND (
+      JOIN posts p ON p.id=pi.post_id
+      JOIN folders f ON f.id=p.folder_id
+      WHERE pi.image_id=? AND (
         EXISTS (SELECT 1 FROM archive_catalog_local_works l JOIN work_removals r ON r.work_id=l.work_id WHERE l.post_id=p.id)
         OR EXISTS (SELECT 1 FROM work_removal_paths held JOIN work_removals r ON r.work_id=held.work_id
-          WHERE held.relative_path=p.source_path)) LIMIT 1`).get(record.id);
+          WHERE held.relative_path=p.source_path AND COALESCE(held.volume_id, 1)=COALESCE(f.volume_id, 1))) LIMIT 1`).get(record.id);
     if (removed) return null;
   }
   return record;
