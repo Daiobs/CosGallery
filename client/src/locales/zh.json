@@ -1651,7 +1651,15 @@
     "empty": "没有整作品回收记录。",
     "loadFailed": "无法读取作品回收站。",
     "restoreAction": "恢复整个作品",
-    "permanentAction": "永久删除"
+    "permanentAction": "永久删除",
+    "expandedScope": {
+      "title": "移入回收站后检测到新增或内容变更的文件",
+      "summary": "该作品进入回收站后，本地副本目录中新增了 {added} 个文件、变更/替换了 {modified} 个文件。",
+      "addedLabel": "新增",
+      "modifiedLabel": "变更",
+      "more": "……其余还有 {count} 个变动文件。",
+      "checkbox": "我已核对上方文件清单，确认一并永久删除这些回收后新增或变更的文件（完成后无法从回收站恢复）。"
+    }
   },
   "streamingVideo": {
     "loading": "正在加载视频…",

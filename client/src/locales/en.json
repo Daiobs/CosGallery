@@ -1651,7 +1651,15 @@
     "empty": "No whole works in Trash.",
     "loadFailed": "Unable to load work Trash.",
     "restoreAction": "Restore whole work",
-    "permanentAction": "Permanently delete"
+    "permanentAction": "Permanently delete",
+    "expandedScope": {
+      "title": "New or modified files detected after moving to Trash",
+      "summary": "Since this work was trashed, {added} file(s) were added and {modified} file(s) were replaced or modified in its local copy directories.",
+      "addedLabel": "Added",
+      "modifiedLabel": "Modified",
+      "more": "… and {count} more changed file(s).",
+      "checkbox": "I have reviewed the list above and confirm permanently deleting these newly added or modified files as well (cannot be restored from Trash)."
+    }
   },
   "streamingVideo": {
     "loading": "Loading video...",

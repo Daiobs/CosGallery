@@ -1651,7 +1651,15 @@
     "empty": "No hay obras completas en la papelera.",
     "loadFailed": "No se pudo cargar la papelera de obras.",
     "restoreAction": "Restaurar obra completa",
-    "permanentAction": "Eliminar permanentemente"
+    "permanentAction": "Eliminar permanentemente",
+    "expandedScope": {
+      "title": "Se detectaron archivos nuevos o modificados tras mover a la papelera",
+      "summary": "Desde que esta obra pasó a la papelera, se añadieron {added} archivo(s) y se reemplazaron o modificaron {modified} archivo(s) en sus directorios locales.",
+      "addedLabel": "Nuevo",
+      "modifiedLabel": "Modificado",
+      "more": "… y {count} archivo(s) cambiado(s) más.",
+      "checkbox": "He revisado la lista anterior y confirmo eliminar permanentemente también estos archivos añadidos o modificados (no se podrán restaurar desde la papelera)."
+    }
   },
   "streamingVideo": {
     "loading": "Cargando video...",

@@ -42,10 +42,15 @@ export function createWorkRemovalRouter() {
   router.post('/works/:workId/removal', access, async (req, res, next) => {
     try {
       const input = z
-        .object({ previewToken: z.string().uuid() })
+        .object({
+          previewToken: z.string().uuid(),
+          confirmExpandedScope: z.boolean().optional(),
+        })
         .parse(req.body);
       res.json(
-        await service.execute(id.parse(req.params.workId), input.previewToken),
+        await service.execute(id.parse(req.params.workId), input.previewToken, {
+          confirmExpandedScope: input.confirmExpandedScope,
+        }),
       );
     } catch (error) {
       next(error);

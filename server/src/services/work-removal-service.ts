@@ -62,6 +62,7 @@ type Plan = {
   expiresAt: number;
   volumeId?: number;
   volumeUuid?: string | null;
+  requiresExpandedScopeConfirmation?: boolean;
   snapshot: Snapshot;
 };
 export class WorkRemovalError extends Error {
@@ -89,7 +90,7 @@ const within = (root: string, target: string) => {
     (!r.startsWith(`..${path.sep}`) && r !== '..' && !path.isAbsolute(r))
   );
 };
-const normalized = (value: string) => value.split(path.sep).join('/');
+const normalized = (value: string) => value.replace(/\\/g, '/');
 const GEORGIAN_MKHEDRULI = /[\u10D0-\u10FA\u10FD-\u10FF]/;
 const resolveCandidateRelativePath = (
   resolvedRoot: string,
@@ -614,7 +615,7 @@ export class WorkRemovalService {
             ? parsed.snapshot.files
             : null;
         if (!candidate) return null;
-        return candidate.filter(
+        const valid = candidate.filter(
           (entry): entry is FileEntry =>
             Boolean(entry) &&
             typeof entry === 'object' &&
@@ -623,6 +624,8 @@ export class WorkRemovalService {
             typeof (entry as FileEntry).present === 'boolean' &&
             typeof (entry as FileEntry).identity === 'string',
         );
+        if (candidate.length > 0 && valid.length === 0) return null;
+        return valid;
       } catch {
         return null;
       }
@@ -966,6 +969,12 @@ export class WorkRemovalService {
       mode === 'permanent' && removal?.state === 'trashed'
         ? this.computePermanentPreviewSnapshotDrift(removal, files)
         : undefined;
+    const requiresExpandedScopeConfirmation = Boolean(
+      mode === 'permanent' &&
+        drift &&
+        (drift.snapshotDrift.addedFiles.length > 0 ||
+          drift.snapshotDrift.modifiedFiles.length > 0),
+    );
     const snapshot: Snapshot = {
       work,
       locals,
@@ -984,8 +993,15 @@ export class WorkRemovalService {
       blockers: [...new Set(blockers)],
       warnings: drift?.warnings ?? [],
       snapshotDrift: drift?.snapshotDrift,
+      requiresExpandedScopeConfirmation,
       copies,
-      fingerprint: hash({ snapshot, removal, mode, blockers }),
+      fingerprint: hash({
+        snapshot,
+        removal,
+        mode,
+        blockers,
+        requiresExpandedScopeConfirmation,
+      }),
     };
   }
   async preview(
@@ -1019,6 +1035,8 @@ export class WorkRemovalService {
         expiresAt: Date.now() + 15 * 60 * 1000,
         volumeId: inspected.volumeId,
         volumeUuid: inspected.volumeUuid,
+        requiresExpandedScopeConfirmation:
+          inspected.requiresExpandedScopeConfirmation,
         snapshot: inspected.snapshot,
       };
       const db = this.database();
@@ -1071,6 +1089,8 @@ export class WorkRemovalService {
         },
         blockers: inspected.blockers,
         warnings: inspected.warnings,
+        requiresExpandedScopeConfirmation:
+          inspected.requiresExpandedScopeConfirmation,
         ...(inspected.snapshotDrift
           ? { snapshotDrift: inspected.snapshotDrift }
           : {}),
@@ -1125,7 +1145,11 @@ export class WorkRemovalService {
       return this.status(operationId);
     });
   }
-  async execute(workId: number, previewToken: string) {
+  async execute(
+    workId: number,
+    previewToken: string,
+    options?: { confirmExpandedScope?: boolean },
+  ) {
     const targetVolumeId = this.resolveWorkVolumeId(workId);
     this.checkOnline(targetVolumeId);
     return this.locked(async () => {
@@ -1145,6 +1169,18 @@ export class WorkRemovalService {
       if (current.blockers.length) fail(current.blockers.join('；'));
       if (current.fingerprint !== plan.fingerprint)
         fail('作品、文件或引用已变化，请重新预览。');
+      if (
+        plan.mode === 'permanent' &&
+        (plan.requiresExpandedScopeConfirmation === true ||
+          current.requiresExpandedScopeConfirmation === true) &&
+        options?.confirmExpandedScope !== true
+      ) {
+        throw new WorkRemovalError(
+          409,
+          'EXPANDED_SCOPE_CONFIRMATION_REQUIRED',
+          '移入回收站后副本目录内存在新增或内容变更的原件/附件；必须先显式勾选确认一并永久删除，或移除无关文件后重新预览。',
+        );
+      }
       const volumeId = current.volumeId;
       const volumeRoot = current.volumeRoot;
       // HIGH-2a: Run any deferred 2PC deletion recovery on a hot-replugged volume before mutating.

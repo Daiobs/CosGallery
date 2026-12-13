@@ -1048,6 +1048,7 @@ describe.sequential('§3.4 Safe Subset: Work permanent-deletion preview snapshot
     db.prepare("UPDATE removal_operations SET payload_json = '{}' WHERE operation_id = ?").run(f.trashOperationId);
     const previewNoBaseline = await service.preview(f.workId, 'permanent');
     expect(previewNoBaseline.canExecute).toBe(true);
+    expect(previewNoBaseline.requiresExpandedScopeConfirmation).toBe(false);
     expect(previewNoBaseline.warnings).toEqual([]);
     expect(previewNoBaseline.snapshotDrift).toEqual({
       hasChanges: false,
@@ -1056,5 +1057,109 @@ describe.sequential('§3.4 Safe Subset: Work permanent-deletion preview snapshot
       missingFiles: [],
       modifiedFiles: []
     });
+  });
+
+  it('enforces §3.4 Option 3 graded confirmation gate on added gallery files via service and HTTP route', async () => {
+    const app = (await import('../src/app.js')).createApp();
+    const fAdded = await seedTrashedWork();
+    const addedFilePath = path.join(fAdded.copies[0]!.absolute, 'unexpected-post-trash.txt');
+    await writeFileEnsuringDir(addedFilePath, 'newly-dropped-after-trash');
+
+    const addedPreviewRes = await requestTestApp(
+      app,
+      'POST',
+      `/api/works/${fAdded.workId}/removal-preview`,
+      { 'x-foldergram-intent': '1' },
+      { mode: 'permanent' }
+    );
+    expect(addedPreviewRes.status).toBe(200);
+    expect(addedPreviewRes.body.canExecute).toBe(true);
+    expect(addedPreviewRes.body.requiresExpandedScopeConfirmation).toBe(true);
+
+    // Executing without confirmExpandedScope -> rejected 409 EXPANDED_SCOPE_CONFIRMATION_REQUIRED, zero files removed.
+    const rejectedNoFlag = await requestTestApp(
+      app,
+      'POST',
+      `/api/works/${fAdded.workId}/removal`,
+      { 'x-foldergram-intent': '1' },
+      { previewToken: addedPreviewRes.body.previewToken }
+    );
+    expect(rejectedNoFlag.status).toBe(409);
+    expect(rejectedNoFlag.body.code).toBe('EXPANDED_SCOPE_CONFIRMATION_REQUIRED');
+    expect(await fs.readFile(addedFilePath, 'utf8')).toBe('newly-dropped-after-trash');
+    expect(
+      (db.prepare('SELECT state FROM removal_operations WHERE operation_id = ?').get(addedPreviewRes.body.previewToken) as { state: string }).state
+    ).toBe('previewed');
+
+    // Non-boolean confirmExpandedScope -> rejected 400 INVALID_REMOVAL_REQUEST.
+    const rejectedBadType = await requestTestApp(
+      app,
+      'POST',
+      `/api/works/${fAdded.workId}/removal`,
+      { 'x-foldergram-intent': '1' },
+      { previewToken: addedPreviewRes.body.previewToken, confirmExpandedScope: 'yes' }
+    );
+    expect(rejectedBadType.status).toBe(400);
+
+    // Executing with explicit confirmExpandedScope: true -> succeeds cleanly.
+    const confirmedAddedRes = await requestTestApp(
+      app,
+      'POST',
+      `/api/works/${fAdded.workId}/removal`,
+      { 'x-foldergram-intent': '1' },
+      { previewToken: addedPreviewRes.body.previewToken, confirmExpandedScope: true }
+    );
+    expect(confirmedAddedRes.status).toBe(200);
+    expect(confirmedAddedRes.body.state).toBe('completed');
+    expect(confirmedAddedRes.body.filesRemoved).toBe(true);
+    await expect(fs.stat(addedFilePath)).rejects.toThrow();
+  });
+
+  it('enforces §3.4 Option 3 graded confirmation gate on modified/replaced gallery files', async () => {
+    const fMod = await seedTrashedWork();
+    const modTarget = path.join(fMod.copies[0]!.absolute, '01.jpg');
+    await fs.writeFile(modTarget, 'replaced-different-content-payload');
+    const modPreview = await service.preview(fMod.workId, 'permanent');
+    expect(modPreview.requiresExpandedScopeConfirmation).toBe(true);
+    await expect(service.execute(fMod.workId, modPreview.previewToken)).rejects.toMatchObject({
+      status: 409,
+      code: 'EXPANDED_SCOPE_CONFIRMATION_REQUIRED'
+    });
+    const modDone = await service.execute(fMod.workId, modPreview.previewToken, { confirmExpandedScope: true });
+    expect(modDone.state).toBe('completed');
+    expect(modDone.filesRemoved).toBe(true);
+  });
+
+  it('keeps §3.4 Option 3 zero-friction when only files went missing or regeneratable derivatives changed', async () => {
+    const fMissing = await seedTrashedWork();
+    await fs.unlink(path.join(fMissing.copies[1]!.absolute, 'notes.txt'));
+    await fs.writeFile(
+      path.join(config.thumbnailsDir, fMissing.copies[0]!.images[0]!.thumbnail_path),
+      'regenerated-thumb-bytes'
+    );
+    const missingPreview = await service.preview(fMissing.workId, 'permanent');
+    expect(missingPreview.snapshotDrift?.missingFiles).toHaveLength(1);
+    expect(missingPreview.snapshotDrift?.addedFiles).toEqual([]);
+    expect(missingPreview.snapshotDrift?.modifiedFiles).toEqual([]);
+    expect(missingPreview.warnings.length).toBeGreaterThan(0);
+    expect(missingPreview.requiresExpandedScopeConfirmation).toBe(false);
+    const missingDone = await service.execute(fMissing.workId, missingPreview.previewToken);
+    expect(missingDone.state).toBe('completed');
+    expect(missingDone.filesRemoved).toBe(true);
+  });
+
+  it('falls back to trash operation payload_json when work_removals.snapshot_json contains a corrupted non-empty files array', async () => {
+    const f = await seedTrashedWork();
+    await writeFileEnsuringDir(path.join(f.copies[0]!.absolute, 'corrupt-fallback-added.txt'), 'x');
+    db.prepare("UPDATE work_removals SET snapshot_json = ? WHERE work_id = ?").run(
+      JSON.stringify({ files: [{ invalid: true }] }),
+      f.workId
+    );
+    const preview = await service.preview(f.workId, 'permanent');
+    expect(preview.snapshotDrift?.baselineAvailable).toBe(true);
+    expect(preview.snapshotDrift?.addedFiles.map((item) => item.relativePath)).toEqual([
+      'Synthetic/Copy One/corrupt-fallback-added.txt'
+    ]);
+    expect(preview.requiresExpandedScopeConfirmation).toBe(true);
   });
 });

@@ -1,6 +1,21 @@
 import { requestJson } from './http';
 import type { ImageVolumeSummary } from '../types/api';
 export type WorkRemovalMode = 'trash' | 'restore' | 'permanent';
+export interface WorkRemovalSnapshotDriftFile {
+  relativePath: string;
+  size?: number;
+  previousSize?: number;
+  currentSize?: number;
+  previousIdentity?: string;
+  currentIdentity?: string;
+}
+export interface WorkRemovalSnapshotDrift {
+  hasChanges: boolean;
+  baselineAvailable: boolean;
+  addedFiles: WorkRemovalSnapshotDriftFile[];
+  missingFiles: WorkRemovalSnapshotDriftFile[];
+  modifiedFiles: WorkRemovalSnapshotDriftFile[];
+}
 export interface WorkRemovalPreview {
   previewToken: string;
   work: { id: number; title: string; creatorId: number };
@@ -18,6 +33,9 @@ export interface WorkRemovalPreview {
   fileCount: number;
   totalBytes: number;
   blockers: string[];
+  warnings?: string[];
+  snapshotDrift?: WorkRemovalSnapshotDrift;
+  requiresExpandedScopeConfirmation?: boolean;
   canExecute: boolean;
 }
 export interface WorkRemovalResult {
@@ -58,11 +76,22 @@ export const previewWorkRemoval = (
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ mode, revision, revisionScope }),
   });
-export const executeWorkRemoval = (workId: number, previewToken: string) =>
+export interface ExecuteWorkRemovalOptions {
+  confirmExpandedScope?: boolean;
+}
+export const executeWorkRemoval = (
+  workId: number,
+  previewToken: string,
+  options?: ExecuteWorkRemovalOptions,
+) =>
   requestJson<WorkRemovalResult>(`/api/works/${workId}/removal`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ previewToken }),
+    body: JSON.stringify(
+      options?.confirmExpandedScope === true
+        ? { previewToken, confirmExpandedScope: true }
+        : { previewToken },
+    ),
   });
 export const fetchTrashedWorks = () =>
   requestJson<{
