@@ -3,6 +3,12 @@ import { createHash } from 'node:crypto'
 import http from 'node:http'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+  collectMigrationsManifest,
+  diffMigrationsManifests,
+  inspectMigrationsDirectory,
+  validateMigrationsManifest
+} from './build-info.mjs'
 import { prepareDeployment } from './release-preflight.mjs'
 import { summarizeTiming } from './release-timing.mjs'
 
@@ -83,10 +89,13 @@ function files(root) {
   return entries
 }
 
-function buildIdentity(root, label) {
+function readBuildInfoFile(root, label) {
   const file = path.join(root, 'build-info.json')
   if (lstatSync(file).isSymbolicLink() || !lstatSync(file).isFile()) throw new Error(`${label} build-info.json must be a regular file`)
-  return identity(JSON.parse(readFileSync(file, 'utf8')), label)
+  const raw = JSON.parse(readFileSync(file, 'utf8'))
+  const id = identity(raw, label)
+  const migrations = raw.migrations === undefined ? null : validateMigrationsManifest(raw.migrations, `${label} build-info migrations`)
+  return { identity: id, migrations }
 }
 
 function roots(serverDist, clientDist) {
@@ -96,12 +105,53 @@ function roots(serverDist, clientDist) {
   return { server, client }
 }
 
-export function createManifest({ serverDist, clientDist, declaredSourceSha }) {
+function resolveMigrationsDir(dirs, migrationsDir) {
+  if (migrationsDir !== undefined) {
+    const resolved = directory(migrationsDir, 'migrations dir')
+    if (!disjoint(resolved, dirs.server) || !disjoint(resolved, dirs.client)) {
+      throw new Error('Migrations directory must not overlap server or client artifact directories')
+    }
+    return { path: resolved, explicit: true }
+  }
+  const inferred = path.resolve(dirs.server, '..', 'db', 'migrations')
+  let resolved
+  try {
+    resolved = directory(inferred, 'migrations dir')
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { path: null, explicit: false }
+    throw error
+  }
+  if (!disjoint(resolved, dirs.server) || !disjoint(resolved, dirs.client)) {
+    throw new Error('Migrations directory must not overlap server or client artifact directories')
+  }
+  return { path: resolved, explicit: false }
+}
+
+export function createManifest({ serverDist, clientDist, declaredSourceSha, migrationsDir }) {
   const dirs = roots(serverDist, clientDist)
-  const server = buildIdentity(dirs.server, 'server')
-  const client = buildIdentity(dirs.client, 'client')
-  if (!sameIdentity(server, client)) throw new Error('Server and client build identities differ')
-  const manifest = { schema: 'cosgallery-release-manifest/v1', declaredSourceSha: sha(declaredSourceSha, 'declared source SHA'), build: server, artifacts: { server: files(dirs.server), client: files(dirs.client) } }
+  const serverInfo = readBuildInfoFile(dirs.server, 'server')
+  const clientInfo = readBuildInfoFile(dirs.client, 'client')
+  if (!sameIdentity(serverInfo.identity, clientInfo.identity)) throw new Error('Server and client build identities differ')
+  const migrationsLocation = resolveMigrationsDir(dirs, migrationsDir)
+  let migrations
+  if (migrationsLocation.path !== null) {
+    migrations = collectMigrationsManifest(migrationsLocation.path)
+    if (serverInfo.migrations !== null) {
+      const diffs = diffMigrationsManifests(serverInfo.migrations, migrations)
+      if (diffs.length > 0 || serverInfo.migrations.digest !== migrations.digest) {
+        throw new Error(`Migrations directory does not match server build-info.json: ${diffs.map(item => `${item.path}:${item.issue}`).join(', ')}`)
+      }
+    }
+  } else if (serverInfo.migrations !== null) {
+    throw new Error('Server build-info.json declares migrations, but no migrations directory was found; pass --migrations-dir or provide ../db/migrations')
+  }
+  const manifest = {
+    schema: 'cosgallery-release-manifest/v1',
+    declaredSourceSha: sha(declaredSourceSha, 'declared source SHA'),
+    build: serverInfo.identity,
+    artifacts: { server: files(dirs.server), client: files(dirs.client) },
+    ...(migrations !== undefined ? { migrations } : {})
+  }
   validateManifest(manifest)
   return manifest
 }
@@ -130,15 +180,22 @@ function validateManifest(manifest) {
     }
     if (!seen.has('build-info.json')) throw new Error(`Missing ${side} build identity`)
   }
+  if (manifest.migrations !== undefined) {
+    validateMigrationsManifest(manifest.migrations, 'manifest migrations')
+  }
 }
 
-export function verifyManifest({ manifest, serverDist, clientDist, runtimeInfo }) {
+export function verifyManifest({ manifest, serverDist, clientDist, migrationsDir, runtimeInfo }) {
   validateManifest(manifest)
-  const actual = createManifest({ serverDist, clientDist, declaredSourceSha: manifest.declaredSourceSha })
+  const dirs = roots(serverDist, clientDist)
+  const serverInfo = readBuildInfoFile(dirs.server, 'server')
+  const clientInfo = readBuildInfoFile(dirs.client, 'client')
+  if (!sameIdentity(serverInfo.identity, clientInfo.identity)) throw new Error('Server and client build identities differ')
+  const actualArtifacts = { server: files(dirs.server), client: files(dirs.client) }
   const differences = []
   for (const side of ['server', 'client']) {
     const expected = new Map(manifest.artifacts[side].map(entry => [entry.path, entry]))
-    const found = new Map(actual.artifacts[side].map(entry => [entry.path, entry]))
+    const found = new Map(actualArtifacts[side].map(entry => [entry.path, entry]))
     for (const [name, entry] of expected) {
       const other = found.get(name)
       if (!other) differences.push({ side, path: name, issue: 'missing' })
@@ -146,19 +203,59 @@ export function verifyManifest({ manifest, serverDist, clientDist, runtimeInfo }
     }
     for (const name of found.keys()) if (!expected.has(name)) differences.push({ side, path: name, issue: 'extra' })
   }
-  const buildMatches = sameIdentity(manifest.build, actual.build)
+  const migrationsLocation = resolveMigrationsDir(dirs, migrationsDir)
+  const expectedMigrations = manifest.migrations ?? serverInfo.migrations ?? null
+  let migrationsSummary = null
+  if (expectedMigrations !== null) {
+    const actualMigrations = migrationsLocation.path === null
+      ? { count: 0, latestVersion: null, digest: null, files: [] }
+      : inspectMigrationsDirectory(migrationsLocation.path)
+    const migrationDiffs = diffMigrationsManifests(expectedMigrations, actualMigrations)
+    differences.push(...migrationDiffs)
+    migrationsSummary = {
+      expectedCount: expectedMigrations.count,
+      actualCount: actualMigrations.count,
+      expectedLatestVersion: expectedMigrations.latestVersion,
+      actualLatestVersion: actualMigrations.latestVersion,
+      expectedDigest: expectedMigrations.digest,
+      actualDigest: actualMigrations.digest,
+      matches: migrationDiffs.length === 0 && expectedMigrations.digest === actualMigrations.digest
+    }
+  } else if (migrationsLocation.explicit) {
+    throw new Error('Manifest does not include migration metadata to verify against --migrations-dir')
+  }
+  const buildMatches = sameIdentity(manifest.build, serverInfo.identity)
   const runtime = runtimeInfo === undefined ? null : identity(runtimeInfo, 'runtime')
-  const runtimeMatches = runtime === null ? null : sameIdentity(runtime, actual.build)
-  return { ok: buildMatches && differences.length === 0 && runtimeMatches !== false, declaredSourceSha: manifest.declaredSourceSha, expectedBuild: manifest.build, installedBuild: actual.build, declaredSourceMatchesBuild: manifest.declaredSourceSha === actual.build.commit, runtime, runtimeMatchesInstalled: runtimeMatches, differences }
+  const runtimeMatches = runtime === null ? null : sameIdentity(runtime, serverInfo.identity)
+  return {
+    ok: buildMatches && differences.length === 0 && runtimeMatches !== false,
+    declaredSourceSha: manifest.declaredSourceSha,
+    expectedBuild: manifest.build,
+    installedBuild: serverInfo.identity,
+    declaredSourceMatchesBuild: manifest.declaredSourceSha === serverInfo.identity.commit,
+    runtime,
+    runtimeMatchesInstalled: runtimeMatches,
+    ...(migrationsSummary !== null ? { migrations: migrationsSummary } : {}),
+    differences
+  }
 }
 
 export function installRelease(options) {
-  const { manifest, serverDist, clientDist, destination, allowParent, apply = false } = options
+  const { manifest, serverDist, clientDist, migrationsDir, destination, allowParent, apply = false } = options
   const dirs = roots(serverDist, clientDist)
+  const migrationsLocation = resolveMigrationsDir(dirs, migrationsDir)
   const parent = directory(allowParent, 'allowed parent')
   const target = absoluteSafe(destination, 'destination', { missingLeaf: true })
-  if (path.dirname(target) !== parent || existsSync(target) || !disjoint(target, dirs.server) || !disjoint(target, dirs.client)) throw new Error('Destination must be a new, non-overlapping direct child of the allowed parent')
-  const preflight = verifyManifest({ manifest, serverDist: dirs.server, clientDist: dirs.client })
+  if (
+    path.dirname(target) !== parent ||
+    existsSync(target) ||
+    !disjoint(target, dirs.server) ||
+    !disjoint(target, dirs.client) ||
+    (migrationsLocation.path !== null && !disjoint(target, migrationsLocation.path))
+  ) {
+    throw new Error('Destination must be a new, non-overlapping direct child of the allowed parent')
+  }
+  const preflight = verifyManifest({ manifest, serverDist: dirs.server, clientDist: dirs.client, migrationsDir })
   if (!preflight.ok) throw new Error('Artifact verification failed; installation refused')
   if (!apply) return { mode: 'preflight', destination: target, verification: preflight }
   // No overwrite and no rollback: on failure the partial new target is retained.
@@ -177,7 +274,21 @@ export function installRelease(options) {
       copyFileSync(path.join(dirs[side], ...parts), path.join(folder, parts.at(-1)), constants.COPYFILE_EXCL)
     }
   }
-  const installed = verifyManifest({ manifest, serverDist: path.join(target, 'server'), clientDist: path.join(target, 'client') })
+  const expectedMigrations = manifest.migrations ?? readBuildInfoFile(dirs.server, 'server').migrations
+  let targetMigrationsDir
+  if (expectedMigrations !== null) {
+    if (migrationsLocation.path === null) throw new Error('Migrations directory is required to install release with migration metadata')
+    const dbRoot = path.join(target, 'db')
+    mkdirSync(dbRoot)
+    targetMigrationsDir = path.join(dbRoot, 'migrations')
+    mkdirSync(targetMigrationsDir)
+    for (const entry of expectedMigrations.files) {
+      const parts = safeRelative(entry.filename)
+      if (parts.length !== 1) throw new Error('Invalid manifest migration filename')
+      copyFileSync(path.join(migrationsLocation.path, entry.filename), path.join(targetMigrationsDir, entry.filename), constants.COPYFILE_EXCL)
+    }
+  }
+  const installed = verifyManifest({ manifest, serverDist: path.join(target, 'server'), clientDist: path.join(target, 'client'), migrationsDir: targetMigrationsDir })
   if (!installed.ok) throw new Error('Copied artifact verification failed; partial target retained')
   return { mode: 'installed', destination: target, verification: installed }
 }
@@ -293,7 +404,7 @@ export async function probeRuntime({ baseUrl, manifest }) {
 
 async function main(args) {
   const command = args.shift()
-  const allowed = { manifest: ['server-dist', 'client-dist', 'declared-source-sha'], verify: ['manifest', 'server-dist', 'client-dist', 'runtime-info'], install: ['manifest', 'server-dist', 'client-dist', 'destination', 'allow-parent', 'apply'], runtime: ['base-url', 'manifest'], plan: ['profile'], prepare: ['profile', 'evidence'], timing: ['plan', 'log'] }[command]
+  const allowed = { manifest: ['server-dist', 'client-dist', 'migrations-dir', 'declared-source-sha'], verify: ['manifest', 'server-dist', 'client-dist', 'migrations-dir', 'runtime-info'], install: ['manifest', 'server-dist', 'client-dist', 'migrations-dir', 'destination', 'allow-parent', 'apply'], runtime: ['base-url', 'manifest'], plan: ['profile'], prepare: ['profile', 'evidence'], timing: ['plan', 'log'] }[command]
   if (!allowed) throw new Error('Usage: release-tools.mjs manifest|verify|install|runtime|plan|prepare|timing --option value [--apply]')
   const options = {}
   while (args.length) {
@@ -307,7 +418,11 @@ async function main(args) {
       options[name] = value
     }
   }
-  const base = { serverDist: options['server-dist'], clientDist: options['client-dist'] }
+  const base = {
+    serverDist: options['server-dist'],
+    clientDist: options['client-dist'],
+    ...(options['migrations-dir'] !== undefined ? { migrationsDir: options['migrations-dir'] } : {})
+  }
   let result
   if (command === 'plan' || command === 'prepare') {
     result = prepareDeployment({ profile: readJson(options.profile, 'profile'), evidenceFile: options.evidence, requireEvidence: command === 'prepare' })

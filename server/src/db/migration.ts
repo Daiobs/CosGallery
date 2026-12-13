@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { resolveBinary } from 'dbmate';
 
@@ -83,9 +83,42 @@ export interface StartupValidationStamp {
   schemaSignature: string;
 }
 
+export interface BuildMigrationsFileEntry {
+  filename: string;
+  version: string | null;
+  size: number;
+  sha256: string;
+}
+
+export interface BuildMigrationsManifest {
+  count: number;
+  latestVersion: string | null;
+  digest: string;
+  files: BuildMigrationsFileEntry[];
+}
+
+export type MigrationCompatibilityErrorCode =
+  | 'MIGRATION_MANIFEST_MISMATCH'
+  | 'SCHEMA_AHEAD_OF_CODE'
+  | 'UNKNOWN_APPLIED_MIGRATIONS';
+
+export class MigrationCompatibilityError extends Error {
+  constructor(
+    readonly code: MigrationCompatibilityErrorCode,
+    message: string
+  ) {
+    super(message);
+    this.name = 'MigrationCompatibilityError';
+  }
+}
+
 export interface StartupMigrationOptions {
   databasePath?: string;
   migrationsDirectory?: string;
+  buildInfoPath?: string;
+  expectedMigrations?: BuildMigrationsManifest | null;
+  /** Override compiled JS runtime detection for deterministic testing of missing build-info.json in production. */
+  compiledRuntime?: boolean;
   spawnSyncImpl?: typeof spawnSync;
   allowRecentValidationStamp?: boolean;
   writeValidationStamp?: boolean;
@@ -254,6 +287,421 @@ function writeStartupValidationStampBestEffort(
 
 export function defaultMigrationsDirectory(): string {
   return path.join(repositoryRoot, 'server', 'db', 'migrations');
+}
+
+const MIGRATION_SHA256_RE = /^[0-9a-f]{64}$/;
+const MIGRATION_VERSION_RE = /^(\d+)(?:_.*)?\.sql$/;
+
+function normalizePathForCompare(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function normalizeSqlBytes(buffer: Buffer): Buffer {
+  if (!buffer.includes(0x0d)) return buffer;
+  const out = Buffer.allocUnsafe(buffer.length);
+  let write = 0;
+  for (let read = 0; read < buffer.length; read++) {
+    if (buffer[read] === 0x0d && read + 1 < buffer.length && buffer[read + 1] === 0x0a) {
+      continue;
+    }
+    out[write++] = buffer[read]!;
+  }
+  return out.subarray(0, write);
+}
+
+function extractMigrationVersion(filename: string): string | null {
+  const match = MIGRATION_VERSION_RE.exec(filename);
+  return match?.[1] ?? null;
+}
+
+function compareMigrationVersions(left: string, right: string): number {
+  if (/^\d+$/.test(left) && /^\d+$/.test(right)) {
+    const diff = BigInt(left) - BigInt(right);
+    if (diff < 0n) return -1;
+    if (diff > 0n) return 1;
+  }
+  if (left < right) return -1;
+  if (left > right) return 1;
+  return 0;
+}
+
+function computeLatestMigrationVersion(files: readonly BuildMigrationsFileEntry[]): string | null {
+  let latest: string | null = null;
+  for (const entry of files) {
+    if (!entry.version) continue;
+    if (latest === null || compareMigrationVersions(entry.version, latest) > 0) {
+      latest = entry.version;
+    }
+  }
+  return latest;
+}
+
+function computeMigrationsDigest(files: readonly BuildMigrationsFileEntry[]): string {
+  const hash = createHash('sha256');
+  for (const entry of files) {
+    hash.update(`${entry.filename}\0${entry.sha256}\n`);
+  }
+  return hash.digest('hex');
+}
+
+function validateBuildMigrationsManifest(raw: unknown, sourceLabel: string): BuildMigrationsManifest {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new MigrationCompatibilityError(
+      'MIGRATION_MANIFEST_MISMATCH',
+      `Invalid migrations manifest in ${sourceLabel}: expected an object.`
+    );
+  }
+  const candidate = raw as Record<string, unknown>;
+  if (!Array.isArray(candidate.files) || candidate.files.length === 0) {
+    throw new MigrationCompatibilityError(
+      'MIGRATION_MANIFEST_MISMATCH',
+      `Invalid migrations manifest in ${sourceLabel}: files must be a non-empty array.`
+    );
+  }
+  const files: BuildMigrationsFileEntry[] = [];
+  const seenLower = new Set<string>();
+  const seenVersions = new Set<string>();
+  let previousFilename: string | null = null;
+  for (const item of candidate.files) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new MigrationCompatibilityError(
+        'MIGRATION_MANIFEST_MISMATCH',
+        `Invalid migrations manifest entry in ${sourceLabel}.`
+      );
+    }
+    const entry = item as Record<string, unknown>;
+    if (
+      typeof entry.filename !== 'string' ||
+      !entry.filename ||
+      entry.filename.includes('/') ||
+      entry.filename.includes('\\') ||
+      entry.filename === '.' ||
+      entry.filename === '..' ||
+      !entry.filename.toLowerCase().endsWith('.sql') ||
+      /[<>:"|?*\x00-\x1f]/.test(entry.filename) ||
+      /[. ]$/.test(entry.filename)
+    ) {
+      throw new MigrationCompatibilityError(
+        'MIGRATION_MANIFEST_MISMATCH',
+        `Invalid migration filename in ${sourceLabel}: ${String(entry.filename)}.`
+      );
+    }
+    if (previousFilename !== null && !(previousFilename < entry.filename)) {
+      throw new MigrationCompatibilityError(
+        'MIGRATION_MANIFEST_MISMATCH',
+        `Migrations manifest in ${sourceLabel} must be strictly ordered by filename.`
+      );
+    }
+    previousFilename = entry.filename;
+    const lower = entry.filename.toLowerCase();
+    if (seenLower.has(lower)) {
+      throw new MigrationCompatibilityError(
+        'MIGRATION_MANIFEST_MISMATCH',
+        `Duplicate migration filename in ${sourceLabel}: ${entry.filename}.`
+      );
+    }
+    seenLower.add(lower);
+    const expectedVersion = extractMigrationVersion(entry.filename);
+    if (entry.version !== expectedVersion) {
+      throw new MigrationCompatibilityError(
+        'MIGRATION_MANIFEST_MISMATCH',
+        `Invalid migration version in ${sourceLabel} for ${entry.filename}.`
+      );
+    }
+    if (expectedVersion !== null) {
+      if (seenVersions.has(expectedVersion)) {
+        throw new MigrationCompatibilityError(
+          'MIGRATION_MANIFEST_MISMATCH',
+          `Duplicate migration version in ${sourceLabel}: ${expectedVersion}.`
+        );
+      }
+      seenVersions.add(expectedVersion);
+    }
+    if (
+      typeof entry.size !== 'number' ||
+      !Number.isSafeInteger(entry.size) ||
+      entry.size < 0 ||
+      typeof entry.sha256 !== 'string' ||
+      !MIGRATION_SHA256_RE.test(entry.sha256)
+    ) {
+      throw new MigrationCompatibilityError(
+        'MIGRATION_MANIFEST_MISMATCH',
+        `Invalid migration digest metadata in ${sourceLabel} for ${entry.filename}.`
+      );
+    }
+    files.push({
+      filename: entry.filename,
+      version: expectedVersion,
+      size: entry.size,
+      sha256: entry.sha256
+    });
+  }
+  const expectedLatest = computeLatestMigrationVersion(files);
+  const expectedDigest = computeMigrationsDigest(files);
+  if (
+    candidate.count !== files.length ||
+    candidate.latestVersion !== expectedLatest ||
+    candidate.digest !== expectedDigest
+  ) {
+    throw new MigrationCompatibilityError(
+      'MIGRATION_MANIFEST_MISMATCH',
+      `Corrupt or inconsistent migrations manifest summary in ${sourceLabel}.`
+    );
+  }
+  return {
+    count: files.length,
+    latestVersion: expectedLatest,
+    digest: expectedDigest,
+    files
+  };
+}
+
+export function inspectInstalledMigrationsDirectory(migrationsDirectory: string): BuildMigrationsManifest {
+  const resolved = path.resolve(migrationsDirectory);
+  let dirStat: fs.Stats;
+  try {
+    dirStat = fs.lstatSync(resolved);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+    throw new MigrationCompatibilityError(
+      'MIGRATION_MANIFEST_MISMATCH',
+      `Installed migrations directory is missing or inaccessible (${code ?? 'IO_ERROR'}): ${resolved}`
+    );
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new MigrationCompatibilityError(
+      'MIGRATION_MANIFEST_MISMATCH',
+      `Installed migrations path must be a regular directory (not a symlink or file): ${resolved}`
+    );
+  }
+  const names = fs.readdirSync(resolved).sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+  const files: BuildMigrationsFileEntry[] = [];
+  const seenLower = new Set<string>();
+  for (const name of names) {
+    const fullPath = path.join(resolved, name);
+    const stat = fs.lstatSync(fullPath);
+    if (stat.isSymbolicLink()) {
+      throw new MigrationCompatibilityError(
+        'MIGRATION_MANIFEST_MISMATCH',
+        `Installed migrations directory contains an unsupported symlink: ${name}`
+      );
+    }
+    if (!name.toLowerCase().endsWith('.sql')) continue;
+    if (!stat.isFile()) {
+      throw new MigrationCompatibilityError(
+        'MIGRATION_MANIFEST_MISMATCH',
+        `Installed migrations directory contains a non-file SQL entry: ${name}`
+      );
+    }
+    const lower = name.toLowerCase();
+    if (seenLower.has(lower)) {
+      throw new MigrationCompatibilityError(
+        'MIGRATION_MANIFEST_MISMATCH',
+        `Installed migrations directory contains case-colliding SQL files: ${name}`
+      );
+    }
+    seenLower.add(lower);
+    const normalized = normalizeSqlBytes(fs.readFileSync(fullPath));
+    files.push({
+      filename: name,
+      version: extractMigrationVersion(name),
+      size: normalized.length,
+      sha256: createHash('sha256').update(normalized).digest('hex')
+    });
+  }
+  return {
+    count: files.length,
+    latestVersion: computeLatestMigrationVersion(files),
+    digest: computeMigrationsDigest(files),
+    files
+  };
+}
+
+function defaultCompiledBuildInfoPath(): string {
+  return fileURLToPath(new URL('../build-info.json', import.meta.url));
+}
+
+function readExpectedBuildMigrationsManifest(
+  effectiveMigrationsDirectory: string,
+  options: StartupMigrationOptions
+): BuildMigrationsManifest | null {
+  if (options.expectedMigrations !== undefined) {
+    if (options.expectedMigrations === null) return null;
+    return validateBuildMigrationsManifest(options.expectedMigrations, 'expectedMigrations');
+  }
+
+  const isDefaultMigrationsDir =
+    options.migrationsDirectory === undefined ||
+    normalizePathForCompare(effectiveMigrationsDirectory) === normalizePathForCompare(defaultMigrationsDirectory());
+
+  if (options.buildInfoPath === undefined && !isDefaultMigrationsDir) {
+    return null;
+  }
+
+  const buildInfoPath = path.resolve(options.buildInfoPath ?? defaultCompiledBuildInfoPath());
+  const isCompiledRuntime = options.compiledRuntime ?? import.meta.url.endsWith('.js');
+  const isCompiledProduction = isCompiledRuntime && process.env.NODE_ENV === 'production';
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(buildInfoPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+    if (code === 'ENOENT') {
+      if (isCompiledProduction) {
+        throw new MigrationCompatibilityError(
+          'MIGRATION_MANIFEST_MISMATCH',
+          'Compiled production installation is missing build-info.json; rebuild or restore matching release artifacts before starting.'
+        );
+      }
+      return null;
+    }
+    throw new MigrationCompatibilityError(
+      'MIGRATION_MANIFEST_MISMATCH',
+      `Unable to read compiled build-info.json (${code ?? 'IO_ERROR'}).`
+    );
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new MigrationCompatibilityError(
+      'MIGRATION_MANIFEST_MISMATCH',
+      'Compiled build-info.json must be a regular file (not a symlink or directory).'
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(buildInfoPath, 'utf8'));
+  } catch {
+    throw new MigrationCompatibilityError(
+      'MIGRATION_MANIFEST_MISMATCH',
+      'Compiled build-info.json is unreadable or contains invalid JSON.'
+    );
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new MigrationCompatibilityError(
+      'MIGRATION_MANIFEST_MISMATCH',
+      'Compiled build-info.json must contain a JSON object.'
+    );
+  }
+  const rawMigrations = (parsed as Record<string, unknown>).migrations;
+  if (rawMigrations === undefined) {
+    return null;
+  }
+  return validateBuildMigrationsManifest(rawMigrations, 'build-info.json');
+}
+
+export function verifyInstalledMigrationsAgainstBuildManifest(
+  migrationsDirectory: string,
+  options: StartupMigrationOptions = {}
+): BuildMigrationsManifest {
+  const actual = inspectInstalledMigrationsDirectory(migrationsDirectory);
+  const expected = readExpectedBuildMigrationsManifest(migrationsDirectory, options);
+  if (expected === null) {
+    return actual;
+  }
+
+  const expectedByName = new Map(expected.files.map((entry) => [entry.filename, entry]));
+  const actualByName = new Map(actual.files.map((entry) => [entry.filename, entry]));
+  const missing: string[] = [];
+  const modified: string[] = [];
+  const extra: string[] = [];
+
+  for (const [filename, entry] of expectedByName) {
+    const found = actualByName.get(filename);
+    if (!found) {
+      missing.push(filename);
+    } else if (entry.size !== found.size || entry.sha256 !== found.sha256) {
+      modified.push(filename);
+    }
+  }
+  for (const filename of actualByName.keys()) {
+    if (!expectedByName.has(filename)) {
+      extra.push(filename);
+    }
+  }
+
+  if (missing.length > 0 || modified.length > 0 || extra.length > 0 || actual.digest !== expected.digest) {
+    const details: string[] = [];
+    if (missing.length > 0) details.push(`missing: ${missing.join(', ')}`);
+    if (modified.length > 0) details.push(`modified: ${modified.join(', ')}`);
+    if (extra.length > 0) details.push(`unexpected: ${extra.join(', ')}`);
+    throw new MigrationCompatibilityError(
+      'MIGRATION_MANIFEST_MISMATCH',
+      `Installed server/db/migrations does not match compiled build-info.json ` +
+        `(expected ${expected.count} file(s) through ${expected.latestVersion ?? 'none'}, ` +
+        `found ${actual.count} file(s) through ${actual.latestVersion ?? 'none'}; ${details.join('; ') || 'digest mismatch'}). ` +
+        'Deploy server/db/migrations from the same build as server/dist and verify with release-tools before starting.'
+    );
+  }
+
+  return actual;
+}
+
+export function assertAppliedMigrationsCompatibleWithDirectory(
+  appliedVersions: readonly string[],
+  installedMigrations: BuildMigrationsManifest,
+  context: { isCustomMigrationsDirectory: boolean; nodeEnv: string }
+): void {
+  if (appliedVersions.length === 0) {
+    return;
+  }
+
+  const availableVersions = installedMigrations.files
+    .map((entry) => entry.version)
+    .filter((version): version is string => version !== null)
+    .sort(compareMigrationVersions);
+  const availableSet = new Set(availableVersions);
+  const missingApplied = appliedVersions
+    .filter((version) => !availableSet.has(version))
+    .sort(compareMigrationVersions);
+
+  if (missingApplied.length === 0) {
+    return;
+  }
+
+  const minAvailable = availableVersions[0] ?? null;
+  const maxAvailable = availableVersions.at(-1) ?? null;
+
+  // Allow strictly forward incremental custom migration directories in isolated unit tests
+  // (e.g. a synthetic directory containing only 900001_test.sql applied onto an existing DB).
+  if (
+    context.isCustomMigrationsDirectory &&
+    context.nodeEnv === 'test' &&
+    minAvailable !== null &&
+    missingApplied.every((version) => compareMigrationVersions(version, minAvailable) < 0)
+  ) {
+    return;
+  }
+
+  const aheadVersions = missingApplied.filter(
+    (version) => maxAvailable === null || compareMigrationVersions(version, maxAvailable) > 0
+  );
+
+  if (aheadVersions.length > 0) {
+    throw new MigrationCompatibilityError(
+      'SCHEMA_AHEAD_OF_CODE',
+      `Database schema is ahead of installed migrations: applied migration version(s) [${aheadVersions.join(', ')}] ` +
+        `are not present in installed migrations (latest installed: ${maxAvailable ?? 'none'}). ` +
+        'Refusing unsafe startup/rollback without modifying or downgrading the database. ' +
+        'Upgrade the application to a build that includes these migrations or restore a matching pre-upgrade backup.'
+    );
+  }
+
+  throw new MigrationCompatibilityError(
+    'UNKNOWN_APPLIED_MIGRATIONS',
+    `Database schema_migrations references applied migration version(s) [${missingApplied.join(', ')}] ` +
+      `that are missing from the installed migrations directory (latest installed: ${maxAvailable ?? 'none'}). ` +
+      'Refusing unsafe startup without modifying the database. Restore the matching migrations directory or backup before retrying.'
+  );
+}
+
+function readAppliedMigrationVersionsReadOnly(databasePath: string): string[] {
+  const database = new DatabaseSync(databasePath, { readOnly: true });
+  try {
+    return appliedMigrationVersions(database);
+  } finally {
+    database.close();
+  }
 }
 
 function baselineMigrationPath(migrationsDirectory: string): string {
@@ -541,7 +989,15 @@ function baselineExistingDatabase(databasePath: string, options: StartupMigratio
   }
 }
 
-export function runDbmateUp(databasePath: string, options: StartupMigrationOptions = {}): void {
+function runDbmateUpInternal(
+  databasePath: string,
+  options: StartupMigrationOptions,
+  skipManifestVerification: boolean
+): void {
+  const effectiveMigrationsDirectory = options.migrationsDirectory ?? defaultMigrationsDirectory();
+  if (!skipManifestVerification) {
+    verifyInstalledMigrationsAgainstBuildManifest(effectiveMigrationsDirectory, options);
+  }
   const spawnSyncImpl = options.spawnSyncImpl ?? spawnSync;
   const result = spawnSyncImpl(
     resolveBinary(),
@@ -549,7 +1005,7 @@ export function runDbmateUp(databasePath: string, options: StartupMigrationOptio
       '--url',
       buildSqliteDatabaseUrl(databasePath),
       '--migrations-dir',
-      options.migrationsDirectory ?? defaultMigrationsDirectory(),
+      effectiveMigrationsDirectory,
       '--no-dump-schema',
       'up'
     ],
@@ -568,6 +1024,10 @@ export function runDbmateUp(databasePath: string, options: StartupMigrationOptio
   if (result.status !== 0) {
     throw new Error(`Dbmate exited with status ${result.status ?? 'unknown'}`);
   }
+}
+
+export function runDbmateUp(databasePath: string, options: StartupMigrationOptions = {}): void {
+  runDbmateUpInternal(databasePath, options, false);
 }
 
 interface TableColumnInfo {
@@ -1056,6 +1516,26 @@ export function runStartupMigrations(options: StartupMigrationOptions = {}): Sta
     throw error;
   }
 
+  const effectiveMigrationsDirectory = options.migrationsDirectory ?? defaultMigrationsDirectory();
+  try {
+    const installedMigrations = verifyInstalledMigrationsAgainstBuildManifest(effectiveMigrationsDirectory, options);
+    if (preCheck.exists) {
+      const appliedBeforeAnyWrite = readAppliedMigrationVersionsReadOnly(databasePath);
+      assertAppliedMigrationsCompatibleWithDirectory(appliedBeforeAnyWrite, installedMigrations, {
+        isCustomMigrationsDirectory:
+          options.migrationsDirectory !== undefined &&
+          normalizePathForCompare(effectiveMigrationsDirectory) !==
+            normalizePathForCompare(defaultMigrationsDirectory()),
+        nodeEnv: appConfig.nodeEnv
+      });
+    }
+  } catch (error) {
+    if (error instanceof MigrationCompatibilityError && !options.databasePath) {
+      storageService.markDatabaseBlocked?.('DATABASE_UNAVAILABLE', error.message);
+    }
+    throw error;
+  }
+
   const allowRecentValidationStamp =
     options.allowRecentValidationStamp !== undefined
       ? options.allowRecentValidationStamp
@@ -1074,7 +1554,6 @@ export function runStartupMigrations(options: StartupMigrationOptions = {}): Sta
     ? repairKnownIncompleteMigrationMarkers(databasePath, options, (db) => validate(db), beforeMutation)
     : { versions: [], repaired: false };
   const before = markerRepairResult.versions;
-  const effectiveMigrationsDirectory = options.migrationsDirectory ?? defaultMigrationsDirectory();
   const pendingVersions = fs.readdirSync(effectiveMigrationsDirectory)
     .map(name => /^(\d+)_.*\.sql$/.exec(name)?.[1])
     .filter((version): version is string => version !== undefined && !before.includes(version));
@@ -1110,7 +1589,7 @@ export function runStartupMigrations(options: StartupMigrationOptions = {}): Sta
       copyTestMigrationTemplate(databasePath, {
         migrationsDirectory: effectiveMigrationsDirectory,
         materialize: (tempDbPath, migrationsDir) => {
-          runDbmateUp(tempDbPath, { migrationsDirectory: migrationsDir });
+          runDbmateUpInternal(tempDbPath, { migrationsDirectory: migrationsDir }, true);
           const templateDb = new DatabaseSync(tempDbPath);
           try {
             validatePostsMigrationCompleteness(templateDb);
@@ -1120,7 +1599,7 @@ export function runStartupMigrations(options: StartupMigrationOptions = {}): Sta
         }
       });
     } else if (shouldRunDbmate) {
-      runDbmateUp(databasePath, options);
+      runDbmateUpInternal(databasePath, options, true);
     }
   }
   catch (error) {

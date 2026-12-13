@@ -8,6 +8,7 @@ import {
   RecoveryPoint,
   RecoveryReason,
   RecoveryPointError,
+  computeRecoverySourceFingerprint,
   readRecoveryPoints,
   type RecoveryStorageSummary
 } from './application-recovery-core.js';
@@ -297,8 +298,19 @@ function acquire(
   fs.writeFileSync(path.join(lock, 'owner.json'), JSON.stringify(owner), { flag: 'wx', mode: 0o600 });
   return () => { try { const current = JSON.parse(fs.readFileSync(path.join(lock, 'owner.json'), 'utf8')); if (current.id === owner.id) { fs.unlinkSync(path.join(lock, 'owner.json')); fs.rmdirSync(lock); } } catch { /* Preserve uncertain ownership. */ } };
 }
-export function applyRecoveryRetention(root: string, instanceId: string, daily = 7, weekly = 4) {
-  const points = readRecoveryPoints(root).filter(point => point.instanceId === instanceId && point.reason === 'daily');
+export function applyRecoveryRetention(
+  root: string,
+  instanceId: string,
+  daily = 7,
+  weekly = 4,
+  sourceFingerprint?: string
+) {
+  const points = readRecoveryPoints(root).filter(
+    point =>
+      point.instanceId === instanceId &&
+      point.reason === 'daily' &&
+      (!sourceFingerprint || point.sourceFingerprint === undefined || point.sourceFingerprint === sourceFingerprint)
+  );
   const keep = new Set(points.slice(0, Math.max(1, daily)).map(point => point.id));
   const weeks = new Set<string>();
   for (const point of points) {
@@ -316,6 +328,7 @@ export async function generateRecoveryPoint(config: ApplicationRecoveryConfig, r
   const started = performance.now();
   const startedAt = new Date().toISOString();
   const id = `point-${startedAt.replace(/[^0-9]/g, '')}-${crypto.randomUUID()}`;
+  const sourceFingerprint = computeRecoverySourceFingerprint(config);
   const root = validateRecoveryRoot(config);
   secureDirectory(root);
   const release = acquire(root, { ...getCurrentProcessIdentity(), id, startedAt, reason }, config.timeoutMs);
@@ -323,7 +336,12 @@ export async function generateRecoveryPoint(config: ApplicationRecoveryConfig, r
   let source: DatabaseSync | undefined;
   try {
     if (reason === 'daily') {
-      const latest = readRecoveryPoints(root).find(point => point.reason === 'daily' && point.instanceId === config.instanceId);
+      const latest = readRecoveryPoints(root).find(
+        point =>
+          point.reason === 'daily' &&
+          point.instanceId === config.instanceId &&
+          (point.sourceFingerprint === undefined || point.sourceFingerprint === sourceFingerprint)
+      );
       if (latest && Date.now() - Date.parse(latest.completedAt) < (config.automatic?.intervalHours ?? 24) * 3600_000) return latest;
     }
     fs.mkdirSync(partial, { mode: 0o700 });
@@ -385,13 +403,14 @@ export async function generateRecoveryPoint(config: ApplicationRecoveryConfig, r
       validation,
       timings: { backupMs, validationMs, totalMs: performance.now() - started },
       bytes: files.reduce((n, file) => n + file.bytes, 0),
-      ...(storageSummary ? { storageSummary } : {})
+      ...(storageSummary ? { storageSummary } : {}),
+      sourceFingerprint
     };
     fs.writeFileSync(path.join(partial, 'metadata.json'), JSON.stringify(point, null, 2), { flag: 'wx', mode: 0o600 });
     fs.renameSync(partial, path.join(root, id));
     recordBackupTargetBindingBestEffort(root, config.sourceDbPath);
     // Publication is complete before retention. Cleanup failure never invalidates a usable point.
-    try { applyRecoveryRetention(root, config.instanceId, config.automatic?.retainDaily, config.automatic?.retainWeekly); } catch { /* Keep more recovery points on cleanup failure. */ }
+    try { applyRecoveryRetention(root, config.instanceId, config.automatic?.retainDaily, config.automatic?.retainWeekly, sourceFingerprint); } catch { /* Keep more recovery points on cleanup failure. */ }
     return point;
   } catch (error) {
     const code = error instanceof RecoveryPointError ? error.code : (error as NodeJS.ErrnoException).code === 'ENOSPC' ? 'RECOVERY_NO_SPACE' : 'RECOVERY_FAILED';

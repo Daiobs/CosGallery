@@ -2,6 +2,12 @@ import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import path from 'node:path'
+import {
+  buildMigrationsManifestFromEntries,
+  diffMigrationsManifests,
+  hashMigrationSqlEntry,
+  validateMigrationsManifest
+} from './build-info.mjs'
 import { absoluteSafe, readJson, verifyManifest } from './release-tools.mjs'
 
 export const deploymentStages = ['read-check', 'stop', 'confirm-exit', 'install', 'start', 'health']
@@ -149,6 +155,51 @@ function sourceSnapshot(root, revision) {
   }
 }
 
+function readGitBlobs(canonicalRoot, objectIds) {
+  if (objectIds.length === 0) return new Map()
+  const raw = execFileSync(
+    'git',
+    ['--no-optional-locks', '-c', `safe.directory=${canonicalRoot.replaceAll('\\', '/')}`, '-C', canonicalRoot, 'cat-file', '--batch'],
+    { input: `${objectIds.join('\n')}\n`, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 }
+  )
+  const blobs = new Map()
+  let offset = 0
+  for (const oid of objectIds) {
+    const newline = raw.indexOf(0x0a, offset)
+    demand(newline !== -1, 'Unexpected git cat-file --batch header')
+    const header = raw.subarray(offset, newline).toString('utf8')
+    const parts = header.split(' ')
+    demand(parts.length === 3 && parts[0] === oid && parts[1] === 'blob', `Unexpected git object header: ${header}`)
+    const size = Number.parseInt(parts[2], 10)
+    demand(Number.isSafeInteger(size) && size >= 0, 'Invalid git blob size')
+    const contentStart = newline + 1
+    const contentEnd = contentStart + size
+    demand(contentEnd < raw.length && raw[contentEnd] === 0x0a, 'Truncated git blob content')
+    blobs.set(oid, raw.subarray(contentStart, contentEnd))
+    offset = contentEnd + 1
+  }
+  return blobs
+}
+
+function sourceMigrationsManifest(root, revision) {
+  sha(revision)
+  const canonicalRoot = realpathSync.native(root)
+  const git = (...args) => execFileSync('git', ['--no-optional-locks', '-c', `safe.directory=${canonicalRoot.replaceAll('\\', '/')}`, '-C', canonicalRoot, ...args], { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 * 1024 * 1024 }).trimEnd()
+  const entries = git('ls-tree', '-rz', '--full-tree', revision).split('\0').filter(Boolean).map(line => {
+    const match = /^(\d+) (\w+) ([a-f0-9]+)\t([\s\S]+)$/.exec(line)
+    demand(match, 'Invalid Git tree entry')
+    return { mode: match[1], type: match[2], object: match[3], path: match[4] }
+  })
+  const prefix = 'server/db/migrations/'
+  const sqlEntries = entries
+    .filter(entry => entry.path.startsWith(prefix) && !entry.path.slice(prefix.length).includes('/') && entry.path.toLowerCase().endsWith('.sql'))
+    .sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0))
+  demand(sqlEntries.every(entry => entry.type === 'blob' && entry.mode !== '120000'), 'Migration inputs cannot contain links or submodules')
+  const blobs = readGitBlobs(canonicalRoot, sqlEntries.map(entry => entry.object))
+  const hashed = sqlEntries.map(entry => hashMigrationSqlEntry(entry.path.slice(prefix.length), blobs.get(entry.object)))
+  return buildMigrationsManifestFromEntries(hashed)
+}
+
 function command(value, label, check, hashFile) {
   const argv = check(`${label}.argv`, () => {
     demand(value && Array.isArray(value.argv) && value.argv.length > 0 && value.argv.every(text), 'argv must be a nonempty string array')
@@ -223,10 +274,20 @@ export function prepareDeployment({ profile, evidenceFile, requireEvidence = tru
   })
   check('serverDist', () => directory(p.serverDist, 'serverDist'))
   check('clientDist', () => directory(p.clientDist, 'clientDist'))
+  if (p.migrationsDir !== undefined) check('migrationsDir', () => directory(p.migrationsDir, 'migrationsDir'))
   if (manifest) check('artifacts', () => {
-    const result = verifyManifest({ manifest, serverDist: p.serverDist, clientDist: p.clientDist })
+    const result = verifyManifest({ manifest, serverDist: p.serverDist, clientDist: p.clientDist, migrationsDir: p.migrationsDir })
     demand(result.ok, `Artifact verification failed: ${result.differences.map(item => `${item.side}/${item.path}:${item.issue}`).join(', ')}`)
     demand(manifest.declaredSourceSha === p.candidateSha, 'Manifest declared source must match the exact candidate')
+  })
+  if (manifest && candidate && root && manifest.migrations !== undefined) check('migrations', () => {
+    validateMigrationsManifest(manifest.migrations, 'manifest migrations')
+    const expected = sourceMigrationsManifest(root, p.candidateSha)
+    const diffs = diffMigrationsManifests(expected, manifest.migrations)
+    demand(
+      diffs.length === 0 && expected.digest === manifest.migrations.digest,
+      `Manifest migrations do not match candidate source migrations: ${diffs.map(item => `${item.path}:${item.issue}`).join(', ')}`
+    )
   })
   const buildSource = manifest && root ? check('buildSource', () => snapshot(manifest.build?.commit)) : undefined
   if (candidate && buildSource) check('buildEquivalence', () => {
@@ -256,7 +317,18 @@ export function prepareDeployment({ profile, evidenceFile, requireEvidence = tru
   const keys = {}, evidenceStatus = {}, evidenceTemplate = { schema: 'cosgallery-deployment-evidence/v1', receipts: {} }
   let context, planDigest = null
   if (inputsValid) {
-    context = { candidate, baseline, build: manifest.build, artifactDigest: digest({ build: manifest.build, artifacts: manifest.artifacts }), runtime: p.runtime, records }
+    context = {
+      candidate,
+      baseline,
+      build: manifest.build,
+      artifactDigest: digest({
+        build: manifest.build,
+        artifacts: manifest.artifacts,
+        ...(manifest.migrations !== undefined ? { migrations: manifest.migrations } : {})
+      }),
+      runtime: p.runtime,
+      records
+    }
     const pair = { candidate, baseline, build: manifest.build }
     const regression = { buildInputs: candidate.buildInputs, dependencyInputs: candidate.dependencyInputs, artifacts: context.artifactDigest, runtime: p.runtime, dependencies: records.dependencies, commands: regressionCommands }
     const bindings = {
