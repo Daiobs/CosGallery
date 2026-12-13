@@ -1739,11 +1739,11 @@ describe('independent multi-creator admission workspace',()=>{
     expect(step2.wrapper.get('[data-test=admission-upstream-origin-notice]').text()).toContain('落盘证明不匹配');
     step2.wrapper.unmount();
 
-    // 3. Step 3: truthful upstreamOutcome reflects cleanup failure & stripped origin instead of false success
+    // 3. Step 3: truthful upstreamOutcome reflects mixed cleanup failure, missing/null job status (never falsely saying recycled!), & stripped origin
     vi.mocked(api.fetchAdmissionCollection).mockResolvedValueOnce({
       ...collection('completed'),
-      totals: { creators: 1, total: 2, selected: 2, completed: 2, skipped: 0, deferred: 0, failedCreators: 0 },
-      batches: [{ ...batch('a', 17), state: 'completed', totals: { total: 2, selected: 2, completed: 2, skipped: 0, deferred: 0 } }]
+      totals: { creators: 1, total: 3, selected: 3, completed: 3, skipped: 0, deferred: 0, failedCreators: 0 },
+      batches: [{ ...batch('a', 17), state: 'completed', totals: { total: 3, selected: 3, completed: 3, skipped: 0, deferred: 0 } }]
     });
     vi.mocked(api.fetchAdmissionItems).mockResolvedValueOnce({
       items: [
@@ -1751,7 +1751,13 @@ describe('independent multi-creator admission workspace',()=>{
           ...item('u-fail-cleanup'),
           state: 'completed',
           upstreamOrigin: { unpackJobId: 88, source: 'ecytt', entryId: 901, sourceOrder: 1 },
-          upstreamOutcome: { fulfilled: true, recycled: false, jobStatus: 'ingested', cleanupStatus: 'failed' }
+          upstreamOutcome: { fulfilled: true, recycled: false, jobStatus: 'ingested', cleanupStatus: 'failed', cleanupOutcome: 'failed' }
+        },
+        {
+          ...item('u-null-outcome'),
+          state: 'completed',
+          upstreamOrigin: { unpackJobId: 89, source: 'ecytt', entryId: 902, sourceOrder: 2 },
+          upstreamOutcome: { fulfilled: false, recycled: false, jobStatus: null, cleanupStatus: null, cleanupOutcome: null }
         },
         {
           ...item('u-stripped'),
@@ -1759,13 +1765,17 @@ describe('independent multi-creator admission workspace',()=>{
           upstreamOriginNotice: '目录落盘证明不匹配，按纯本地收录。'
         }
       ],
-      total: 2,
+      total: 3,
       page: 1,
       pageSize: 100
     });
     const step3 = await render('?collection=collection-one', false);
     const receiptText = step3.wrapper.get('[data-test=upstream-fulfillment-receipt]').text();
+    expect(receiptText).toContain('已自动核销 1 条追更雷达缺口');
+    expect(receiptText).toContain('另有 1 套暂未自动核销雷达');
     expect(receiptText).toContain('有 1 个原压缩包回收失败');
+    expect(receiptText).toContain('1 个原压缩包保留在原始包区供核对');
+    expect(receiptText).not.toContain('已转入回收站');
     expect(receiptText).toContain('另有 1 套因目录落盘证明不匹配');
     step3.wrapper.unmount();
 

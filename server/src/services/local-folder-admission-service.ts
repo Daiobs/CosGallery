@@ -459,7 +459,8 @@ export class LocalFolderAdmissionService {
                 return false;
               }
               if (Number(preExistingBinding.work_id) !== workId) {
-                throw Error(`上游条目 ${entry.entry_key} 已有指向作品 #${preExistingBinding.work_id} 的活动来源绑定`);
+                // Never auto-merge Works and never brick post-move admission resume on cross-work binding conflict.
+                return false;
               }
             }
             const preExistingSw = this.db
@@ -472,7 +473,8 @@ export class LocalFolderAdmissionService {
               | { id: number; work_id: number; is_active: number; fulfilled: number }
               | undefined;
             if (preExistingSw && Number(preExistingSw.work_id) !== workId) {
-              throw Error(`上游条目 ${entry.entry_key} 已绑定到其他权威作品 #${preExistingSw.work_id}，禁止合并 Work`);
+              // Never auto-merge Works and never brick post-move admission resume on cross-work source_work conflict.
+              return false;
             }
             if (preExistingSw && preExistingSw.fulfilled !== 1) {
               const preSwTasks = this.db
@@ -542,7 +544,8 @@ export class LocalFolderAdmissionService {
               | undefined;
 
             if (existingSw && Number(existingSw.work_id) !== workId) {
-              throw Error(`上游条目 ${entry.entry_key} 已绑定到其他权威作品 #${existingSw.work_id}，禁止合并 Work`);
+              rollbackSavepoint();
+              return false;
             }
 
             let sourceWorkId: number;
@@ -603,7 +606,8 @@ export class LocalFolderAdmissionService {
                 return false;
               }
               if (Number(existingBinding.work_id) !== workId) {
-                throw Error(`上游条目 ${entry.entry_key} 已有指向作品 #${existingBinding.work_id} 的活动来源绑定`);
+                rollbackSavepoint();
+                return false;
               }
             } else {
               identity.bindSource({

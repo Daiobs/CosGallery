@@ -45,6 +45,7 @@ import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
 import { tableExists, tableHasColumn } from '../db/schema-compat.js';
 import {
   deriveUpstreamUnpackCleanupOutcome,
+  findProtectedPendingAdmissionUnpackJobs,
   type UpstreamUnpackCleanupStatus
 } from './upstream/safe-archive-unpacker.js';
 import {
@@ -1098,6 +1099,10 @@ export class LocalAdmissionWebService {
       this.db,
       rows.map((r) => Number(r.id))
     );
+    const protectedAdmissionJobIds = findProtectedPendingAdmissionUnpackJobs(
+      this.db,
+      new Set(rows.map((r) => Number(r.id)))
+    );
 
     const groupMap = new Map<
       string,
@@ -1115,31 +1120,37 @@ export class LocalAdmissionWebService {
     for (const slot of rowsBySlot.values()) {
       if (slot.rows.length > 1) {
         // Multiple unpacked jobs share the same waiting slot: ambiguous, never advertise as verified.
-        // Only mark them for bulk dismissal if the waiting directory itself is gone; if the directory
-        // still exists on disk, do NOT push into `staleJobIds` so 1-click bulk archival can never
-        // cancel a live valid unpacked job sharing the slot.
-        staleJobCount += slot.rows.length;
+        // Never treat jobs held by an unfinished confirmed admission plan as stale, and never push
+        // slots whose directory still exists on disk into bulk `staleJobIds`.
+        const unprotectedRows = slot.rows.filter((dup) => !protectedAdmissionJobIds.has(Number(dup.id)));
+        staleJobCount += unprotectedRows.length;
         const slotParent = parentActualByKey.get(slot.pKey);
         const slotDir = slotParent ? subdirActualByParentKey.get(slot.pKey)?.get(slot.dKey) : undefined;
         if (!slotParent || !slotDir) {
-          for (const dup of slot.rows) staleJobIds.push(Number(dup.id));
+          for (const dup of unprotectedRows) staleJobIds.push(Number(dup.id));
         }
         continue;
       }
       const row = slot.rows[0]!;
+      const rowId = Number(row.id);
+      if (protectedAdmissionJobIds.has(rowId)) {
+        // Job is actively held by an unfinished confirmed admission plan (e.g. moved to gallery,
+        // waiting for resume after needs_review/failed): never advertise as stale or dismissible.
+        continue;
+      }
       const actualParent = parentActualByKey.get(slot.pKey);
       const actualDir = actualParent ? subdirActualByParentKey.get(slot.pKey)?.get(slot.dKey) : undefined;
       if (!actualParent || !actualDir || !options.waitingRoot || !options.waitingRootKey) {
         staleJobCount += 1;
-        staleJobIds.push(Number(row.id));
+        staleJobIds.push(rowId);
         continue;
       }
 
-      const provenance = provenanceByJobId.get(Number(row.id));
+      const provenance = provenanceByJobId.get(rowId);
       if (!provenance) {
         // Legacy unpacked job without publish provenance: allow pure local admission via normal tree, never claim verified.
         staleJobCount += 1;
-        staleJobIds.push(Number(row.id));
+        staleJobIds.push(rowId);
         continue;
       }
 
@@ -1149,13 +1160,13 @@ export class LocalAdmissionWebService {
         .catch(() => null);
       if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
         staleJobCount += 1;
-        staleJobIds.push(Number(row.id));
+        staleJobIds.push(rowId);
         continue;
       }
 
       const verification = verifyWaitingProvenanceRecord({
         provenance,
-        expectedJobId: Number(row.id),
+        expectedJobId: rowId,
         expectedCreatorId: Number(row.creator_id),
         expectedVolumeId: options.volumeId,
         expectedWaitingRootKey: options.waitingRootKey,
@@ -1166,7 +1177,7 @@ export class LocalAdmissionWebService {
       });
       if (!verification.ok) {
         staleJobCount += 1;
-        staleJobIds.push(Number(row.id));
+        staleJobIds.push(rowId);
         continue;
       }
 

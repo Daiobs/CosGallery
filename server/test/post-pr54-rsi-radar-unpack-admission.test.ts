@@ -13,6 +13,7 @@ import {
   computeWaitingManifestSummaryFromEntries,
   computeWaitingRootKey,
   SafeArchiveUnpacker,
+  SafeArchiveUnpackError,
   writeUpstreamUnpackProvenance
 } from '../src/services/upstream/safe-archive-unpacker.js';
 import { UpstreamRadarService } from '../src/services/upstream/upstream-radar-service.js';
@@ -719,6 +720,176 @@ describe('Post-PR54 RSI PR 2: Radar, Staging, Unpack & Admission closed-loop rel
       expect(summary.staleJobCount).toBe(2);
       // Directory still exists on disk: bulk dismiss MUST NOT include live slot jobs!
       expect(summary.staleJobIds).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('protects unpacked jobs held by unfinished needs_review/failed confirmed admission plans from stale reporting and dismissal', async () => {
+    const tmp = await makeTempDir('cosgallery-rsi-pr2-pending-plan-');
+    const galleryRoot = path.join(tmp, 'gallery');
+    const waitingRoot = path.join(tmp, 'waiting');
+    await Promise.all([fs.mkdir(galleryRoot, { recursive: true }), fs.mkdir(waitingRoot, { recursive: true })]);
+    const db = createMigratedMemoryDb();
+    try {
+      const now = new Date().toISOString();
+      seedCreator(db, 1, 'SynthResumeCreator');
+      db.prepare(
+        `INSERT INTO upstream_unpack_jobs(
+           id, creator_id, source, source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256,
+           waiting_parent_name, waiting_work_dir_name, status, cleanup_status, created_at, updated_at
+         ) VALUES(951, 1, 'ecytt', 'R:/inbox/051.7z', '051.7z', 100, 1700000000000, 'sha951', 'SynthResumeCreator', 'NO.051 已移入待续跑', 'unpacked', 'not_ready', ?, ?)`
+      ).run(now, now);
+
+      const confirmedPlanJson = JSON.stringify({
+        planId: 'plan-paused-needs-review',
+        creatorId: 1,
+        items: [{ key: 'item-51', upstreamOrigin: { unpackJobId: 951, source: 'ecytt' } }]
+      });
+      db.prepare(
+        `INSERT INTO local_admission_web_batches(id, creator_id, input_root, state, created_at, updated_at, context_json, confirmed_json)
+         VALUES('plan-paused-needs-review', 1, ?, 'needs_review', ?, ?, '{}', ?)`
+      ).run(waitingRoot, now, now, confirmedPlanJson);
+      db.prepare(
+        `INSERT INTO archive_local_admission_plans(plan_id, content_hash, payload_json)
+         VALUES('plan-paused-needs-review', 'hash-paused-51', ?)`
+      ).run(confirmedPlanJson);
+      db.prepare(
+        `INSERT INTO archive_local_admission_items(plan_id, item_key, state, manifest_json)
+         VALUES('plan-paused-needs-review', 'item-51', 'indexed', '[]')`
+      ).run();
+
+      // 1. Even though the waiting directory was already moved into gallery, buildUnpackedReadySummary MUST NOT report it as stale!
+      const webSvc = new LocalAdmissionWebService(db, galleryRoot);
+      const summary = await (webSvc as unknown as {
+        buildUnpackedReadySummary: (opts: {
+          volumeId: number;
+          waitingRoot: string;
+          waitingRootKey: string;
+          pendingSubdirsByParent: Map<string, string[]>;
+          owningVolumeByCreatorId: Map<number, { volumeId: number; volumeName: string }>;
+        }) => Promise<{ dirCount: number; staleJobCount: number; staleJobIds: number[] }>;
+      }).buildUnpackedReadySummary({
+        volumeId: 1,
+        waitingRoot,
+        waitingRootKey: computeWaitingRootKey(await canonicalizeLocalIngestPath(waitingRoot)),
+        pendingSubdirsByParent: new Map(),
+        owningVolumeByCreatorId: new Map()
+      });
+      expect(summary.staleJobCount).toBe(0);
+      expect(summary.staleJobIds).toEqual([]);
+
+      // 2. dismissStaleUnpackedJob MUST reject with 409 ADMISSION_IN_PROGRESS!
+      const unpacker = new SafeArchiveUnpacker({ db, galleryRoot, waitingRoot, skipMultiVolumeTopologyCheck: true });
+      let caught: unknown;
+      try {
+        unpacker.dismissStaleUnpackedJob(951);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(SafeArchiveUnpackError);
+      expect((caught as SafeArchiveUnpackError).status).toBe(409);
+      expect((caught as SafeArchiveUnpackError).code).toBe('ADMISSION_IN_PROGRESS');
+      const jobAfter = db.prepare('SELECT status FROM upstream_unpack_jobs WHERE id = 951').get() as { status: string };
+      expect(jobAfter.status).toBe('unpacked');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('returns false without throwing when fulfillUpstreamOrigin encounters a cross-work binding conflict', async () => {
+    const tmp = await makeTempDir('cosgallery-rsi-pr2-crosswork-');
+    const galleryRoot = path.join(tmp, 'gallery');
+    const waitingRoot = path.join(tmp, 'waiting');
+    const liveInputRoot = path.join(waitingRoot, 'SynthCrossWork');
+    const workDirAbs = path.join(galleryRoot, 'SynthCrossWork', 'NO.060 新套');
+    await Promise.all([fs.mkdir(workDirAbs, { recursive: true }), fs.mkdir(liveInputRoot, { recursive: true })]);
+    const db = createMigratedMemoryDb();
+    try {
+      const now = new Date().toISOString();
+      seedCreator(db, 1, 'SynthCrossWork');
+      db.prepare(`INSERT INTO folders(id, volume_id, slug, name, folder_path, role) VALUES(60, 1, 'slug-60', 'SynthCrossWork', 'SynthCrossWork', 'normal')`).run();
+      db.prepare(
+        `INSERT INTO archive_catalog_local_creator_folders(id, volume_id, creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, scanned_at, is_active)
+         VALUES(60, 1, 1, 60, ?, 'SynthCrossWork', ?, 'SynthCrossWork', 'matched', ?, 1)`
+      ).run(galleryRoot, path.join(galleryRoot, 'SynthCrossWork'), now);
+      db.prepare(`INSERT INTO archive_catalog_works(id, creator_id, display_title) VALUES(601, 1, 'Existing Bound Work'), (602, 1, 'NO.060 新套')`).run();
+      seedPostWithImage(db, { folderId: 60, postId: 602, imageId: 6002, creatorDir: 'SynthCrossWork', workDir: 'NO.060 新套', now });
+      db.prepare(
+        `INSERT INTO archive_catalog_local_works(id, local_creator_folder_id, work_id, post_id, relative_path, absolute_path, folder_name, image_count, video_count, match_status, scanned_at, is_active)
+         VALUES(602, 60, 602, 602, 'NO.060 新套', ?, 'NO.060 新套', 1, 0, 'matched', ?, 1)`
+      ).run(workDirAbs, now);
+
+      const radar = new UpstreamRadarService(db);
+      const bound = radar.commitBatchBindings('ecytt', {
+        bindings: [{ wpPostId: 8060, creatorId: 1, collectionTitle: 'SynthCrossWork 合集' }]
+      });
+      const subId = bound.subscriptionIds[0]!;
+      db.prepare(
+        `INSERT INTO upstream_catalog_entries(id, subscription_id, source, entry_key, source_order, source_order_label, raw_title, clean_title, content_hash)
+         VALUES(960, ?, 'ecytt', 'ord:60', 60, 'NO.060', 'NO.060 新套 [10P]', '新套', 'hash960')`
+      ).run(subId);
+      const col = db
+        .prepare("SELECT id FROM archive_catalog_collections WHERE source = 'ecytt' AND source_collection_id = 'post:8060'")
+        .get() as { id: number };
+      // Pre-bind ord:60 to DIFFERENT work 601
+      db.prepare(
+        `INSERT INTO archive_catalog_source_works(id, work_id, collection_id, source, source_work_id, source_order, source_title, is_active, first_seen_at, last_seen_at)
+         VALUES(660, 601, ?, 'ecytt', 'ord:60', 60, 'NO.060 新套', 1, ?, ?)`
+      ).run(col.id, now, now);
+      db.prepare(
+        `INSERT INTO upstream_unpack_jobs(
+           id, subscription_id, entry_id, creator_id, source,
+           source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256,
+           waiting_parent_name, waiting_work_dir_name, status, cleanup_status, created_at, updated_at
+         ) VALUES(760, ?, 960, 1, 'ecytt', ?, '060.7z', 100, 1700000000000, 'sha760', 'SynthCrossWork', 'NO.060 新套', 'unpacked', 'not_ready', ?, ?)`
+      ).run(subId, path.join(tmp, 'inbox', '060.7z'), now, now);
+
+      const manifest = [{ relativePath: '01.jpg', size: 2048, mtimeMs: 1000, kind: 'image' as const }];
+      const manifestSummary = computeWaitingManifestSummaryFromEntries(manifest);
+      writeUpstreamUnpackProvenance(db, {
+        version: 1,
+        unpackJobId: 760,
+        creatorId: 1,
+        targetVolumeId: 1,
+        waitingRootKey: computeWaitingRootKey(await canonicalizeLocalIngestPath(waitingRoot)),
+        waitingParentName: 'SynthCrossWork',
+        waitingWorkDirName: 'NO.060 新套',
+        dirDev: '1',
+        dirIno: '2',
+        fileCount: manifestSummary.fileCount,
+        totalBytes: manifestSummary.totalBytes,
+        manifestDigest: manifestSummary.manifestDigest,
+        publishedAt: now
+      });
+
+      const admission = new LocalFolderAdmissionService(db, galleryRoot);
+      const identity = new WorkIdentityService(db);
+      const fulfillFn = (admission as unknown as {
+        fulfillUpstreamOrigin: (...args: unknown[]) => Promise<boolean>;
+      }).fulfillUpstreamOrigin.bind(admission);
+
+      // Must safely return false (NO throw!) and keep work 601 untouched
+      const ok = await fulfillFn(
+        { planId: 'plan-cross-60', creatorId: 1, inputRoot: liveInputRoot, galleryRoot, creatorDirectory: 'SynthCrossWork' },
+        {
+          key: 'item-60',
+          sourceRelativePath: 'NO.060 新套',
+          targetPath: workDirAbs,
+          displayTitle: 'NO.060 新套',
+          manifest,
+          localOnly: false,
+          upstreamOrigin: { unpackJobId: 760, subscriptionId: subId, entryId: 960, source: 'ecytt', sourceOrder: 60, manifestDigest: manifestSummary.manifestDigest }
+        },
+        identity,
+        602,
+        602,
+        { volumeId: 1, isRebound: false },
+        liveInputRoot
+      );
+      expect(ok).toBe(false);
+      const sw = db.prepare('SELECT work_id FROM archive_catalog_source_works WHERE id = 660').get() as { work_id: number };
+      expect(sw.work_id).toBe(601);
     } finally {
       db.close();
     }

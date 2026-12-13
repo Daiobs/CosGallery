@@ -930,6 +930,118 @@ export function deriveUpstreamUnpackCleanupOutcome(
   return deriveCleanupView(cleanupStatus, cleanupError).cleanupOutcome;
 }
 
+/**
+ * Finds `upstream_unpack_jobs.id` values currently held by an incomplete confirmed local admission plan
+ * (including items already moved into the gallery in `move_intent` / `files_verified` / `indexed`, or
+ * unfinished `queued` / `running` / `needs_review` / `failed` web batches). Such jobs must NEVER be
+ * advertised as stale or archived as cancelled, because resuming the immutable plan relies on them.
+ */
+export function findProtectedPendingAdmissionUnpackJobs(
+  db: DatabaseSync,
+  candidateJobIds: ReadonlySet<number>
+): Map<number, string> {
+  const protectedByPlanId = new Map<number, string>();
+  if (candidateJobIds.size === 0) {
+    return protectedByPlanId;
+  }
+
+  const hasPlans = tableExists(db, 'archive_local_admission_plans');
+  const hasItems = tableExists(db, 'archive_local_admission_items');
+  const hasWebBatches = tableExists(db, 'local_admission_web_batches');
+  const itemStatesByPlan = new Map<string, Map<string, string>>();
+  const loadItemStates = (planId: string): Map<string, string> => {
+    const cached = itemStatesByPlan.get(planId);
+    if (cached) return cached;
+    const map = new Map<string, string>();
+    if (hasItems) {
+      const rows = db
+        .prepare('SELECT item_key, state FROM archive_local_admission_items WHERE plan_id = ?')
+        .all(planId) as Array<{ item_key: string; state: string }>;
+      for (const row of rows) {
+        map.set(String(row.item_key), String(row.state));
+      }
+    }
+    itemStatesByPlan.set(planId, map);
+    return map;
+  };
+
+  const inspectPlanPayload = (planId: string, payloadJson: string, isUnfinishedWebBatch: boolean): void => {
+    let parsed: { items?: Array<{ key?: unknown; upstreamOrigin?: { unpackJobId?: unknown } }> };
+    try {
+      parsed = JSON.parse(payloadJson) as {
+        items?: Array<{ key?: unknown; upstreamOrigin?: { unpackJobId?: unknown } }>;
+      };
+    } catch {
+      return;
+    }
+    if (!Array.isArray(parsed?.items)) return;
+    const states = loadItemStates(planId);
+    for (const item of parsed.items) {
+      const rawJobId = item?.upstreamOrigin?.unpackJobId;
+      const jobId = typeof rawJobId === 'number' ? rawJobId : Number(rawJobId);
+      if (!Number.isSafeInteger(jobId) || !candidateJobIds.has(jobId) || protectedByPlanId.has(jobId)) {
+        continue;
+      }
+      const key = typeof item.key === 'string' ? item.key : '';
+      const state = key ? states.get(key) : undefined;
+      const isMovedOrIndexed = state === 'move_intent' || state === 'files_verified' || state === 'indexed';
+      const isTerminal = state === 'completed' || state === 'skipped' || state === 'deferred';
+      if (isMovedOrIndexed || (isUnfinishedWebBatch && !isTerminal)) {
+        protectedByPlanId.set(jobId, planId);
+      }
+    }
+  };
+
+  const seenPlanIds = new Set<string>();
+  const unfinishedBatchIds = new Set<string>();
+  if (hasWebBatches) {
+    const unfinishedRows = db
+      .prepare(
+        `SELECT id, confirmed_json
+         FROM local_admission_web_batches
+         WHERE state IN ('queued', 'running', 'needs_review', 'failed')`
+      )
+      .all() as Array<{ id: string; confirmed_json: string | null }>;
+    for (const row of unfinishedRows) {
+      const batchId = String(row.id);
+      unfinishedBatchIds.add(batchId);
+      if (row.confirmed_json) {
+        seenPlanIds.add(batchId);
+        inspectPlanPayload(batchId, row.confirmed_json, true);
+      }
+    }
+  }
+
+  if (hasPlans && hasItems) {
+    const planRows = db
+      .prepare(
+        `SELECT DISTINCT p.plan_id, p.payload_json
+         FROM archive_local_admission_plans p
+         JOIN archive_local_admission_items i ON i.plan_id = p.plan_id
+         WHERE i.state IN ('move_intent', 'files_verified', 'indexed')
+           ${
+             hasWebBatches
+               ? `OR EXISTS (
+                    SELECT 1 FROM local_admission_web_batches b
+                    WHERE b.id = p.plan_id AND b.state IN ('queued', 'running', 'needs_review', 'failed')
+                  )`
+               : ''
+           }`
+      )
+      .all() as Array<{ plan_id: string; payload_json: string }>;
+    for (const row of planRows) {
+      const planId = String(row.plan_id);
+      const isUnfinished = unfinishedBatchIds.has(planId);
+      if (!seenPlanIds.has(planId) || !isUnfinished) {
+        seenPlanIds.add(planId);
+        inspectPlanPayload(planId, row.payload_json, isUnfinished);
+      }
+    }
+  }
+
+  return protectedByPlanId;
+}
+
 function deriveCleanupView(
   cleanupStatus: UpstreamUnpackCleanupStatus,
   cleanupError: string | null
@@ -2787,6 +2899,14 @@ export class SafeArchiveUnpacker {
             409
           );
         }
+      }
+      const protectedPlanId = findProtectedPendingAdmissionUnpackJobs(this.db, new Set([jobId])).get(jobId);
+      if (protectedPlanId) {
+        throw new SafeArchiveUnpackError(
+          `解包记录 #${jobId} 已被未完成的已确认本地入库计划（${protectedPlanId}）持有（可能已移入图库等待续跑），禁止归档；请先前往本地入库恢复或完成该计划。`,
+          'ADMISSION_IN_PROGRESS',
+          409
+        );
       }
 
       this.db

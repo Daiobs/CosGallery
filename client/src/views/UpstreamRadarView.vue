@@ -1075,6 +1075,7 @@ async function enqueueWholeCreatorToStaging() {
     });
     // Clear this creator's successfully enqueued entries from cart while retaining ambiguous collisions
     const ambiguousIds = new Set((res.skippedAmbiguousTargets ?? []).map((item) => item.entryId));
+    lastAmbiguousSkipTargets.value = res.skippedAmbiguousTargets ?? [];
     const creatorEntryIds = [...cartSelection.value.values()]
       .filter(
         (item) =>
