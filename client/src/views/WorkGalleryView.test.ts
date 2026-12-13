@@ -597,4 +597,52 @@ describe('WorkGalleryView', () => {
     expect(updatedFirstPos).toBe(1);
     expect(wrapper.get('.work-gallery__creator').text()).toBe('Expanded Header Creator');
   });
+
+  it('exposes header Like, CollectionBookmark, and admin whole-work trash action when canonicalWorkId is present', async () => {
+    const authStore = useAuthStore();
+    authStore.$patch({
+      authenticated: true,
+      role: 'admin',
+      authEnabled: true,
+      allowDeleteMedia: true
+    } as never);
+    fetchCanonicalWorkMock.mockResolvedValueOnce({
+      ...workDetail(),
+      canonicalWorkId: 88
+    });
+
+    const router = galleryTestRouter();
+    await router.push({
+      name: 'canonical-work-gallery',
+      params: { creatorId: '166', postId: '123' },
+      query: { returnTo: '/library/166' }
+    });
+    const wrapper = mount(WorkGalleryView, {
+      attachTo: document.body,
+      props: { creatorId: '166', postId: '123' },
+      global: {
+        plugins: [router],
+        stubs: {
+          CollectionBookmark: { template: '<div data-test="bookmark-stub" />' },
+          WorkRemovalDialog: {
+            props: ['workId', 'creatorId', 'mode'],
+            template: '<div data-test="work-removal-dialog-stub" :data-work-id="workId" :data-creator-id="creatorId" :data-mode="mode" />'
+          }
+        }
+      }
+    });
+    await flushPromises();
+
+    expect(wrapper.find('[data-test="work-gallery-like"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="bookmark-stub"]').exists()).toBe(true);
+    await wrapper.get('[data-test="work-gallery-more"]').trigger('click');
+    await wrapper.get('[data-test="work-gallery-trash-work"]').trigger('click');
+    await flushPromises();
+
+    const dialog = wrapper.get('[data-test="work-removal-dialog-stub"]');
+    expect(dialog.attributes('data-work-id')).toBe('88');
+    expect(dialog.attributes('data-creator-id')).toBe('166');
+    expect(dialog.attributes('data-mode')).toBe('trash');
+    wrapper.unmount();
+  });
 });

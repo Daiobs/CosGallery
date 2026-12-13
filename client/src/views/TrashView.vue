@@ -8,11 +8,21 @@
           {{ t('trashPage.description') }}
         </p>
       </div>
+      <button
+        v-if="!appStore.isLibraryUnavailable"
+        class="removal-button removal-neutral shrink-0"
+        type="button"
+        data-test="refresh-trash"
+        :disabled="processing || trashStore.loading"
+        @click="refreshAllTrash"
+      >
+        {{ t('trashPage.refreshButton') }}
+      </button>
     </header>
 
     <template v-if="!appStore.isLibraryUnavailable">
-      <WorkTrashSection ref="workTrash" @changed="trashChanged" />
-      <MediaTrashSection ref="mediaTrash" @changed="trashChanged" />
+      <WorkTrashSection ref="workTrash" @changed="trashChanged" @count-change="workTrashCount = $event" />
+      <MediaTrashSection ref="mediaTrash" @changed="trashChanged" @count-change="mediaTrashCount = $event" />
     </template>
 
     <header v-if="trashStore.items.length" class="flex flex-wrap items-center justify-between gap-3">
@@ -49,13 +59,33 @@
       :message="trashStore.error"
     />
     <template v-else>
-      <p
+      <div
         v-if="actionError"
         role="alert"
-        class="m-0 px-4 py-[0.75rem] rounded-[0.85rem] border border-[rgba(217,48,37,0.24)] text-[0.88rem] text-[#b42318] bg-[rgba(217,48,37,0.08)]"
+        class="m-0 flex flex-wrap items-center justify-between gap-3 px-4 py-[0.75rem] rounded-[0.85rem] border border-[rgba(217,48,37,0.24)] text-[0.88rem] text-[#b42318] bg-[rgba(217,48,37,0.08)]"
       >
-        {{ actionError }}
-      </p>
+        <span>{{ actionError }}</span>
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            v-if="hasStaleTrashFailure"
+            class="removal-button removal-neutral"
+            type="button"
+            data-test="refresh-stale-trash"
+            :disabled="processing"
+            @click="refreshStaleLegacyTrash"
+          >
+            {{ t('trashPage.refreshAndRecheck') }}
+          </button>
+          <RouterLink
+            v-if="hasRecoveryPendingFailure"
+            class="text-[0.82rem] font-semibold underline text-[#b42318]"
+            to="/settings"
+            data-test="open-settings-recovery"
+          >
+            {{ t('trashPage.openSettingsRecovery') }}
+          </RouterLink>
+        </div>
+      </div>
 
       <section
         v-if="trashStore.loading && !trashStore.initialized && trashStore.items.length === 0"
@@ -64,11 +94,11 @@
         <p class="m-0 text-muted">{{ t('trashPage.loading') }}</p>
       </section>
       <EmptyState
-        v-else-if="trashStore.initialized && trashStore.items.length === 0 && !trashStore.hasMore"
+        v-else-if="trashStore.initialized && trashStore.items.length === 0 && !trashStore.hasMore && !hasPrimaryTrashItems"
         :title="t('mediaRemoval.legacyEmpty')"
         :description="t('mediaRemoval.legacyDescription')"
       />
-      <template v-else>
+      <template v-else-if="trashStore.items.length > 0 || trashStore.hasMore">
         <section class="grid gap-3 grid-cols-2 md:grid-cols-3 xl:grid-cols-4">
           <article
             v-for="item in trashStore.items"
@@ -148,6 +178,13 @@
               <p class="m-0 text-[0.84rem] truncate">{{ displayCaption(item) }}</p>
               <p v-if="itemErrorKeys[item.id]" role="alert" class="m-0 text-sm text-[#b42318]">
                 {{ t(itemErrorKeys[item.id]) }}
+                <RouterLink
+                  v-if="itemErrorKeys[item.id] === 'mediaRemoval.legacyErrors.recoveryPending'"
+                  class="ml-1.5 font-semibold underline text-[#b42318]"
+                  to="/settings"
+                >
+                  {{ t('trashPage.openSettingsRecovery') }}
+                </RouterLink>
               </p>
               <p class="m-0 text-[0.74rem] text-muted">{{ t('trashPage.trashedAt', { date: formatTrashedAt(item.trashedAt) }) }}</p>
               <p
@@ -208,7 +245,6 @@ import { RouterLink } from 'vue-router';
 import WorkTrashSection from '../components/WorkTrashSection.vue';
 import MediaTrashSection from '../components/MediaTrashSection.vue';
 import { deleteImage, restoreImage } from '../api/gallery';
-import { RequestError } from '../api/http';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
 import EmptyState from '../components/EmptyState.vue';
 import ErrorState from '../components/ErrorState.vue';
@@ -234,10 +270,31 @@ const momentsStore = useMomentsStore();
 const trashStore = useTrashStore();
 const workTrash = ref<InstanceType<typeof WorkTrashSection> | null>(null);
 const mediaTrash = ref<InstanceType<typeof MediaTrashSection> | null>(null);
+const workTrashCount = ref(0);
+const mediaTrashCount = ref(0);
+const hasPrimaryTrashItems = computed(() => workTrashCount.value > 0 || mediaTrashCount.value > 0);
 function trashChanged() {
   void trashStore.loadInitial(true);
   void workTrash.value?.reload();
   void mediaTrash.value?.reload();
+}
+async function refreshAllTrash() {
+  if (processing.value) return;
+  actionError.value = null;
+  itemErrorKeys.value = {};
+  selectedIds.value = [];
+  await Promise.all([
+    trashStore.loadInitial(true),
+    workTrash.value?.reload(),
+    mediaTrash.value?.reload()
+  ]);
+}
+async function refreshStaleLegacyTrash() {
+  if (processing.value) return;
+  actionError.value = null;
+  itemErrorKeys.value = {};
+  selectedIds.value = [];
+  await trashStore.loadInitial(true);
 }
 const selectedIds = ref<number[]>([]);
 const pendingDeletePreconditions = ref<Record<number, DeletePostPrecondition>>({});
@@ -377,16 +434,16 @@ function closePermanentDeleteConfirm() {
   pendingDeletePreconditions.value = {};
 }
 
+const hasStaleTrashFailure = computed(() =>
+  Object.values(itemErrorKeys.value).some(
+    (key) => key === 'mediaRemoval.legacyErrors.trashStateChanged' || key === 'mediaRemoval.legacyErrors.changed'
+  )
+);
+const hasRecoveryPendingFailure = computed(() =>
+  Object.values(itemErrorKeys.value).some((key) => key === 'mediaRemoval.legacyErrors.recoveryPending')
+);
+
 function resolveTrashFailureKey(error: unknown): string {
-  if (
-    error instanceof RequestError &&
-    error.payload &&
-    typeof error.payload === 'object' &&
-    'code' in error.payload &&
-    error.payload.code === 'LEGACY_POST_TRASH_STATE_CHANGED'
-  ) {
-    return 'mediaRemoval.legacyErrors.trashStateChanged';
-  }
   return legacyPostFailureKey(error);
 }
 

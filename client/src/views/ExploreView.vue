@@ -286,6 +286,7 @@
           <template v-else>
             <ExploreGrid
               :items="exploreStore.searchItems"
+              :show-labels="true"
               @open="handleSearchMediaOpen"
             />
             <section v-if="exploreStore.searchError" class="explore-view__message-card mx-auto" role="alert">

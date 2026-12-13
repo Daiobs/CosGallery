@@ -57,7 +57,8 @@
     "unknownDuration": "Duration unknown",
     "retry": "Retry",
     "retryThumbnail": "Retry thumbnail for item {index}",
-    "filename": "Filename"
+    "filename": "Filename",
+    "moreActions": "More actions"
   },
   "common": {
     "cancel": "Cancel",
@@ -1310,6 +1311,7 @@
       },
       "videoType": "Video ({mimeType})",
       "setAsCover": "Set as folder cover",
+      "setCoverFailed": "Failed to set folder cover.",
       "downloadOriginalFile": "Download original file",
       "openOriginalFile": "Open original file",
       "deletePost": "Move to Trash"
@@ -1530,6 +1532,9 @@
     "selectedOther": "{count} trash entries selected",
     "restoreButton": "Restore",
     "deleteButton": "Permanently Delete",
+    "refreshButton": "Refresh Trash",
+    "refreshAndRecheck": "Refresh and re-check",
+    "openSettingsRecovery": "Open Settings diagnostics",
     "libraryUnavailableTitle": "Library storage unavailable",
     "libraryUnavailableDescription": "Configured library storage is unavailable.",
     "loadErrorTitle": "Could not load trash",
@@ -1564,6 +1569,7 @@
   },
   "explore": {
     "back": "Back to explore",
+    "carouselCountAria": "{count} items",
     "searchPlaceholder": "Search creators, aliases, work titles, or files",
     "clearSearch": "Clear search",
     "recentTitle": "Recent searches",

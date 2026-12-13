@@ -15,9 +15,79 @@
     </div>
     <template v-else-if="work">
       <header class="work-gallery__header">
-        <p class="work-gallery__creator">{{ creatorName }}</p>
-        <h1>{{ workTitle(work) }}</h1>
-        <p class="work-gallery__counts">{{ t('workGallery.counts', { images: imageCount, videos: videoCount, total: mediaItems.length }) }}</p>
+        <div class="work-gallery__header-row">
+          <div class="min-w-0 flex-1">
+            <p class="work-gallery__creator">{{ creatorName }}</p>
+            <h1>{{ workTitle(work) }}</h1>
+            <p class="work-gallery__counts">{{ t('workGallery.counts', { images: imageCount, videos: videoCount, total: mediaItems.length }) }}</p>
+          </div>
+          <div
+            v-if="authStore.canUseSavedItems || canTrashCanonicalWork"
+            class="work-gallery__actions"
+            data-test="work-gallery-actions"
+          >
+            <button
+              v-if="authStore.canUseSavedItems"
+              class="work-gallery__action-btn"
+              :class="{ 'work-gallery__action-btn--liked': likesStore.isLiked(work.id) }"
+              type="button"
+              data-test="work-gallery-like"
+              :aria-label="likesStore.toggleAriaLabel(likesStore.isLiked(work.id))"
+              :aria-pressed="likesStore.isLiked(work.id)"
+              :title="likesStore.toggleAriaLabel(likesStore.isLiked(work.id))"
+              :disabled="likesStore.isPending(work.id)"
+              @click="toggleWorkLike"
+            >
+              <span
+                :class="[likesStore.isLiked(work.id) ? 'i-fluent-heart-20-filled text-[#ff3040]' : 'i-fluent-heart-20-regular', 'h-5 w-5']"
+                aria-hidden="true"
+              />
+            </button>
+            <CollectionBookmark
+              v-if="authStore.canUseSavedItems"
+              :item="work"
+              placement="viewer"
+            />
+            <div v-if="canTrashCanonicalWork" ref="moreMenuRef" class="relative">
+              <button
+                class="work-gallery__action-btn"
+                type="button"
+                data-test="work-gallery-more"
+                aria-haspopup="menu"
+                :aria-expanded="moreMenuOpen"
+                :aria-label="t('workGallery.moreActions')"
+                :title="t('workGallery.moreActions')"
+                @click="moreMenuOpen = !moreMenuOpen"
+              >
+                <span aria-hidden="true">···</span>
+              </button>
+              <div
+                v-if="moreMenuOpen"
+                role="menu"
+                class="work-gallery__menu"
+                data-test="work-gallery-menu"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="work-gallery__menu-item work-gallery__menu-item--danger"
+                  data-test="work-gallery-trash-work"
+                  @click="openWorkRemoval"
+                >
+                  {{ t('workRemoval.trash.confirm') }}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p
+          v-if="likesStore.actionError(work.id)"
+          role="alert"
+          data-test="work-gallery-like-error"
+          class="mt-2 mb-0 text-sm text-[#b42318]"
+        >
+          {{ likesStore.actionError(work.id) }}
+        </p>
       </header>
       <div v-if="mediaItems.length === 0" class="card work-gallery__state" role="alert">
         {{ t('workGallery.empty') }}
@@ -50,6 +120,14 @@
         <button type="button" class="btn" @click="closeMedia">{{ t('workGallery.backToGallery') }}</button>
       </div>
     </div>
+    <WorkRemovalDialog
+      v-if="removalOpen && canTrashCanonicalWork && work && canonicalId !== null && typeof work.canonicalWorkId === 'number'"
+      :work-id="work.canonicalWorkId"
+      :creator-id="canonicalId"
+      mode="trash"
+      @close="removalOpen = false"
+      @changed="handleCanonicalWorkRemoved"
+    />
   </section>
 </template>
 
@@ -61,14 +139,18 @@ import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { fetchCanonicalCreator, fetchCanonicalCreatorWork, fetchImage, fetchFolder } from '../api/gallery';
 import { RequestError } from '../api/http';
 import { useJustifiedAlbumGridPreference } from '../composables/useJustifiedAlbumGridPreference';
+import CollectionBookmark from '../components/CollectionBookmark.vue';
 import WorkMediaCard from '../components/WorkMediaCard.vue';
+import WorkRemovalDialog from '../components/WorkRemovalDialog.vue';
 import PostView from './PostView.vue';
 import { useAuthStore } from '../stores/auth';
 import { useAppStore } from '../stores/app';
 import { useFoldersStore } from '../stores/folders';
+import { useLikesStore } from '../stores/likes';
 import { useCreatorReadingStore } from '../stores/creator-reading';
 import type { ImageDetail } from '../types/api';
 import { justifiedRowLayout } from '../utils/justified-grid';
+import { refreshLibraryAfterRemoval } from '../utils/refresh-library';
 import { canonicalCreatorRoute, canonicalWorkGalleryRoute, libraryReadingQuery, orderedMediaItems, parsePositiveId, workTitle } from '../utils/work-gallery';
 
 const props = defineProps<{ slug?: string; creatorId?: string; postId: string }>();
@@ -78,12 +160,16 @@ const router = useRouter();
 const appStore = useAppStore();
 const foldersStore = useFoldersStore();
 const authStore = useAuthStore();
+const likesStore = useLikesStore();
 const reading = useCreatorReadingStore();
 // Independent page state keeps the background DOM and thumbnails alive while PostView uses the viewer store.
 const work = shallowRef<ImageDetail | null>(null);
 const loading = ref(false);
 const error = ref<string | null>(null);
 const canonicalCreatorName = ref<string | null>(null);
+const moreMenuOpen = ref(false);
+const moreMenuRef = ref<HTMLElement | null>(null);
+const removalOpen = ref(false);
 let loadToken = 0;
 let nameToken = 0;
 const VIRTUALIZE_ITEM_THRESHOLD = 60;
@@ -258,6 +344,33 @@ const imageCount = computed(() => {
 });
 const videoCount = computed(() => mediaItems.value.length - imageCount.value);
 const canonicalId = computed(() => props.creatorId ? parsePositiveId(props.creatorId) : null);
+const canTrashCanonicalWork = computed(() =>
+  Boolean(
+    authStore.canDeleteMedia &&
+    canonicalId.value !== null &&
+    typeof work.value?.canonicalWorkId === 'number' &&
+    work.value.canonicalWorkId > 0
+  )
+);
+function toggleWorkLike() {
+  if (!work.value || !authStore.canUseSavedItems) return;
+  void likesStore.toggleLike(work.value);
+}
+function openWorkRemoval() {
+  moreMenuOpen.value = false;
+  removalOpen.value = true;
+}
+async function handleCanonicalWorkRemoved() {
+  removalOpen.value = false;
+  await refreshLibraryAfterRemoval().catch(() => {});
+  await router.replace(backRoute.value);
+}
+function onOutsideMoreMenu(event: Event) {
+  if (!moreMenuOpen.value) return;
+  const target = event.target instanceof Node ? event.target : null;
+  if (target && moreMenuRef.value?.contains(target)) return;
+  moreMenuOpen.value = false;
+}
 const creatorName = computed(() => canonicalCreatorName.value || work.value?.folderName || (props.slug ? foldersStore.folderBySlug.get(props.slug)?.name : undefined) || props.slug || '');
 const backgroundPath = computed(() => route.name !== 'canonical-work-gallery' ? route.fullPath
   : router.resolve({ path: route.path, query: libraryReadingQuery(route.fullPath) }).fullPath);
@@ -279,9 +392,17 @@ watch(() => route.fullPath, () => { closingMedia = false; });
 function onEscape(event: KeyboardEvent) {
   const target = event.target instanceof Element ? event.target : null;
   if (event.defaultPrevented || target?.closest('input, textarea, [contenteditable="true"], [role="dialog"]')) return;
+  if (moreMenuOpen.value && event.key === 'Escape') {
+    event.preventDefault();
+    moreMenuOpen.value = false;
+    return;
+  }
   if (showMedia.value && event.key === 'Escape') { event.preventDefault(); void closeMedia(); }
 }
-onMounted(() => window.addEventListener('keydown', onEscape));
+onMounted(() => {
+  window.addEventListener('keydown', onEscape);
+  document.addEventListener('pointerdown', onOutsideMoreMenu);
+});
 const backRoute = computed(() => {
   if (canonicalId.value !== null) {
     const candidate = Array.isArray(route.query.returnTo) ? route.query.returnTo[0] : route.query.returnTo;
@@ -392,7 +513,12 @@ watch(() => [authStore.authenticated, authStore.role, appStore.stats?.indexedPos
       && values[4] === previous[4]) return;
     void loadWork();
   });
-onBeforeUnmount(() => { loadToken += 1; nameToken += 1; window.removeEventListener('keydown', onEscape); });
+onBeforeUnmount(() => {
+  loadToken += 1;
+  nameToken += 1;
+  window.removeEventListener('keydown', onEscape);
+  document.removeEventListener('pointerdown', onOutsideMoreMenu);
+});
 </script>
 
 <style scoped>
@@ -400,6 +526,15 @@ onBeforeUnmount(() => { loadToken += 1; nameToken += 1; window.removeEventListen
 .work-gallery__back { display: inline-flex; margin-bottom: 1.15rem; color: var(--text); font-weight: 600; text-decoration: none; }
 .work-gallery__back:hover { color: var(--accent); }
 .work-gallery__header { margin-bottom: 1.25rem; overflow-wrap: anywhere; }
+.work-gallery__header-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+.work-gallery__actions { display: inline-flex; align-items: center; gap: 0.45rem; flex-shrink: 0; }
+.work-gallery__action-btn { display: inline-flex; align-items: center; justify-content: center; width: 2.25rem; height: 2.25rem; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; }
+.work-gallery__action-btn:hover:not(:disabled) { background: var(--surface-hover); }
+.work-gallery__action-btn:disabled { opacity: 0.45; cursor: wait; }
+.work-gallery__menu { position: absolute; right: 0; top: calc(100% + 0.35rem); z-index: 30; min-width: 11rem; padding: 0.3rem; border-radius: 0.75rem; border: 1px solid var(--border); background: var(--surface); box-shadow: 0 10px 28px rgb(0 0 0 / 16%); }
+.work-gallery__menu-item { display: block; width: 100%; border: 0; border-radius: 0.5rem; background: transparent; padding: 0.5rem 0.7rem; text-align: left; font-size: 0.86rem; cursor: pointer; color: var(--text); }
+.work-gallery__menu-item:hover { background: var(--surface-hover); }
+.work-gallery__menu-item--danger { color: #b42318; font-weight: 600; }
 .work-gallery__header h1 { margin: 0.4rem 0 0.7rem; font-size: clamp(1.15rem, 2vw, 1.75rem); line-height: 1.4; }
 .work-gallery__creator, .work-gallery__counts { margin: 0; color: var(--muted); font-size: 0.9rem; }
 .work-gallery__state { padding: 2rem; text-align: center; overflow-wrap: anywhere; }

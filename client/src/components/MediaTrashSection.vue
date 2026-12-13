@@ -19,7 +19,7 @@
         />
         <div class="min-w-0 flex-1 break-words">
           <strong>{{ item.filename }}</strong>
-          <p>{{ item.postTitle }} · {{ item.trashedAt }}</p>
+          <p class="text-muted text-[0.84rem]">{{ item.postTitle }} · {{ formatTrashedAt(item.trashedAt) }}</p>
           <p
             v-if="isVolumeBlocked(item)"
             class="m-0 mt-1 text-[0.78rem] text-[var(--status-warning-strong)]"
@@ -50,13 +50,25 @@ import {
   type TrashedMedia,
 } from '../api/media-trash';
 import { refreshLibraryAfterRemoval } from '../utils/refresh-library';
-const emit = defineEmits<{ changed: [] }>();
-const { t } = useI18n();
+const emit = defineEmits<{ changed: []; 'count-change': [count: number] }>();
+const { t, locale } = useI18n();
 const items = ref<TrashedMedia[]>([]),
   loading = ref(false),
   busy = ref(false),
   error = ref('');
 let generation = 0;
+function formatTrashedAt(value: string | null | undefined): string {
+  if (!value) return t('trashPage.recently');
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return value;
+  return parsed.toLocaleString(locale.value, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
 function isVolumeBlocked(item: TrashedMedia): boolean {
   const vol = item.volume;
   return Boolean(vol && (!vol.online || vol.writable === false || vol.state === 'disabled'));
@@ -78,7 +90,10 @@ async function load() {
   error.value = '';
   try {
     const next = await fetchTrashedMedia();
-    if (token === generation) items.value = next.items;
+    if (token === generation) {
+      items.value = next.items;
+      emit('count-change', items.value.length);
+    }
   } catch (cause) {
     if (token === generation)
       error.value =
@@ -96,6 +111,7 @@ async function restore(item: TrashedMedia) {
     items.value = items.value.filter(
       (entry) => entry.mediaId !== item.mediaId || entry.postId !== item.postId,
     );
+    emit('count-change', items.value.length);
     await refreshLibraryAfterRemoval();
     emit('changed');
   } catch (cause) {

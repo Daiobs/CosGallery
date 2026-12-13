@@ -55,12 +55,14 @@ export interface WorkRemovalResult {
 }
 export interface PendingWorkRemoval extends WorkRemovalResult {
   title: string;
+  creatorName?: string | null;
   volume?: ImageVolumeSummary;
 }
 export interface TrashedWork {
   workId: number;
   title: string;
   creatorId: number;
+  creatorName?: string | null;
   localCopyCount: number;
   trashedAt: string;
   volume?: ImageVolumeSummary;

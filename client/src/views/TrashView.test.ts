@@ -807,4 +807,72 @@ describe('TrashView', () => {
     expect(wrapper.find('[data-test="empty-state"]').exists()).toBe(false);
     wrapper.unmount();
   });
+
+  it('offers inline refresh-and-recheck on 409 stale trash conflict and settings link on recovery pending', async () => {
+    const serverItems = [createTrashItem(11), createTrashItem(12)];
+    fetchTrashImagesMock.mockResolvedValue({
+      items: serverItems,
+      page: 1,
+      limit: 24,
+      total: 2,
+      hasMore: false
+    });
+    deleteImageMock
+      .mockRejectedValueOnce(new RequestError('Trash state changed', 409, { code: 'LEGACY_POST_TRASH_STATE_CHANGED' }))
+      .mockRejectedValueOnce(new RequestError('Recovery pending', 409, { code: 'LEGACY_POST_RECOVERY_PENDING' }));
+
+    const wrapper = mount(TrashView, {
+      global: {
+        stubs: {
+          RouterLink: { props: ['to'], template: '<a :data-to="typeof to === \'string\' ? to : JSON.stringify(to)"><slot /></a>' },
+          WorkTrashSection: true,
+          MediaTrashSection: true
+        }
+      }
+    });
+    await flushPromises();
+
+    for (const checkbox of wrapper.findAll('input[type="checkbox"]')) {
+      await checkbox.setValue(true);
+    }
+    await wrapper.findAll('button').find((button) => button.text() === 'Permanently Delete')!.trigger('click');
+    await wrapper.get('[data-test="confirm-button"]').trigger('click');
+    await flushPromises();
+
+    expect(wrapper.find('[data-test="refresh-stale-trash"]').exists()).toBe(true);
+    expect(wrapper.get('[data-test="open-settings-recovery"]').attributes('data-to')).toBe('/settings');
+
+    fetchTrashImagesMock.mockClear();
+    await wrapper.get('[data-test="refresh-stale-trash"]').trigger('click');
+    await flushPromises();
+    expect(fetchTrashImagesMock).toHaveBeenCalledTimes(1);
+    expect(wrapper.find('[data-test="refresh-stale-trash"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it('suppresses the empty legacy EmptyState when primary work or media trash already has items', async () => {
+    fetchTrashImagesMock.mockResolvedValue({
+      items: [],
+      page: 1,
+      limit: 24,
+      total: 0,
+      hasMore: false
+    });
+    const wrapper = mount(TrashView, {
+      global: {
+        stubs: {
+          RouterLink: true,
+          WorkTrashSection: { name: 'WorkTrashSection', template: '<div data-test="work-stub" />', emits: ['count-change'] },
+          MediaTrashSection: true
+        }
+      }
+    });
+    await flushPromises();
+    expect(wrapper.find('[data-test="empty-state"]').exists()).toBe(true);
+
+    wrapper.findComponent({ name: 'WorkTrashSection' }).vm.$emit('count-change', 2);
+    await flushPromises();
+    expect(wrapper.find('[data-test="empty-state"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
 });

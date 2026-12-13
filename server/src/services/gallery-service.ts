@@ -2025,7 +2025,28 @@ export const galleryService = {
     if (!storageService.getState().libraryAvailable || !canonicalCreatorGalleryRepository.ownsVisiblePost(id, postId)) return null;
     const detail = this.getImageDetail(postId, mediaType);
     if (!detail) return null;
-    return { ...detail, sortTimestamp: canonicalCreatorGalleryRepository.effectiveSortTimestamp(postId) ?? detail.sortTimestamp };
+    let canonicalWorkId: number | null = null;
+    try {
+      const workRows = databaseManager.connection
+        .prepare(
+          `SELECT DISTINCT lw.work_id AS workId
+           FROM archive_catalog_local_works lw
+           JOIN archive_catalog_works w ON w.id = lw.work_id
+           WHERE lw.post_id = ? AND lw.is_active = 1 AND w.creator_id = ?
+           LIMIT 2`
+        )
+        .all(postId, id) as Array<{ workId: number }>;
+      if (workRows.length === 1 && Number.isInteger(workRows[0]?.workId) && workRows[0]!.workId > 0) {
+        canonicalWorkId = workRows[0]!.workId;
+      }
+    } catch {
+      canonicalWorkId = null;
+    }
+    return {
+      ...detail,
+      ...(canonicalWorkId !== null ? { canonicalWorkId } : {}),
+      sortTimestamp: canonicalCreatorGalleryRepository.effectiveSortTimestamp(postId) ?? detail.sortTimestamp
+    };
   },
 
   getCosGalleryWorks(

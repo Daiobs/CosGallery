@@ -120,8 +120,9 @@
           v-if="!result && !loading && (!preview || invalidated)"
           class="removal-button removal-neutral"
           type="button"
-          :disabled="executing || unavailable"
-          @click="load"
+          data-test="refresh-work-removal-preview"
+          :disabled="executing || (unavailable && !canRefreshUnavailable)"
+          @click="handleRefreshClick"
         >
           {{ t('workRemoval.refreshPreview') }}
         </button>
@@ -173,11 +174,14 @@ const props = defineProps<{
   revision?: string;
   revisionScope?: 'all' | 'creator';
   unavailable?: boolean;
+  canRefreshUnavailable?: boolean;
+  refreshNonce?: number;
 }>();
 const emit = defineEmits<{
   close: [];
   changed: [result: WorkRemovalResult];
   stale: [];
+  refresh: [];
 }>();
 const { t } = useI18n();
 const preview = ref<WorkRemovalPreview | null>(null),
@@ -218,6 +222,16 @@ const hiddenExpandedCount = computed(() =>
 let generation = 0;
 function close() {
   if (!executing.value) emit('close');
+}
+function handleRefreshClick() {
+  if (executing.value) return;
+  if (props.unavailable) {
+    if (props.canRefreshUnavailable) {
+      emit('refresh');
+    }
+    return;
+  }
+  void load();
 }
 async function load() {
   expandedScopeConfirmed.value = false;
@@ -291,6 +305,7 @@ watch(
     props.mode,
     props.revision,
     props.revisionScope,
+    props.refreshNonce,
   ],
   load,
   { immediate: true },
@@ -303,7 +318,9 @@ watch(
       loading.value = false;
       invalidated.value = true;
       expandedScopeConfirmed.value = false;
-      error.value = t('workRemoval.scopeChanged');
+      if (!error.value) {
+        error.value = t('workRemoval.scopeChanged');
+      }
     }
   },
 );

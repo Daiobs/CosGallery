@@ -19,7 +19,12 @@
           class="break-words"
           data-test="pending-operation"
         >
-          <strong>{{ operation.title }}</strong>
+          <strong>
+            <span v-if="operation.creatorName" class="text-muted font-normal" data-test="work-trash-pending-creator">
+              {{ operation.creatorName }} ·
+            </span>
+            {{ operation.title }}
+          </strong>
           <p>{{ t(workRemovalStatusKey(operation)) }}</p>
           <p>#{{ operation.operationId }}</p>
           <p v-if="operation.message">{{ operation.message }}</p>
@@ -55,10 +60,15 @@
         class="flex flex-wrap items-center gap-3"
       >
         <div class="min-w-0 flex-1 break-words">
-          <strong>{{ item.title }}</strong>
-          <p>
+          <strong>
+            <span v-if="item.creatorName" class="text-muted font-normal" data-test="work-trash-creator">
+              {{ item.creatorName }} ·
+            </span>
+            {{ item.title }}
+          </strong>
+          <p class="text-muted text-[0.84rem]">
             {{ item.localCopyCount }} {{ t('workRemoval.copies') }} ·
-            {{ item.trashedAt }}
+            {{ formatTrashedAt(item.trashedAt) }}
           </p>
           <p
             v-if="isVolumeBlocked(item.volume)"
@@ -113,8 +123,8 @@ import type { ImageVolumeSummary } from '../types/api';
 import { refreshLibraryAfterRemoval } from '../utils/refresh-library';
 import { workRemovalStatusKey } from '../utils/work-removal-status';
 import WorkRemovalDialog from './WorkRemovalDialog.vue';
-const emit = defineEmits<{ changed: [] }>();
-const { t } = useI18n();
+const emit = defineEmits<{ changed: []; 'count-change': [count: number] }>();
+const { t, locale } = useI18n();
 const items = ref<TrashedWork[]>([]),
   target = ref<TrashedWork | null>(null),
   mode = ref<WorkRemovalMode>('restore');
@@ -124,6 +134,18 @@ const loading = ref(false),
 const pendingOperations = ref<PendingWorkRemoval[]>([]),
   retrying = ref<string | number | null>(null);
 let generation = 0;
+function formatTrashedAt(value: string | null | undefined): string {
+  if (!value) return t('trashPage.recently');
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return value;
+  return parsed.toLocaleString(locale.value, {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
 function isVolumeBlocked(volume?: ImageVolumeSummary): boolean {
   return Boolean(volume && (!volume.online || volume.writable === false || volume.state === 'disabled'));
 }
@@ -156,6 +178,7 @@ async function load() {
     if (token === generation) {
       items.value = next.items;
       pendingOperations.value = next.pendingOperations ?? [];
+      emit('count-change', items.value.length + pendingOperations.value.length);
     }
   } catch (cause) {
     if (token === generation)

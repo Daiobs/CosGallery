@@ -57,7 +57,8 @@
     "unknownDuration": "Duración desconocida",
     "retry": "Reintentar",
     "retryThumbnail": "Reintentar miniatura del elemento {index}",
-    "filename": "Nombre de archivo"
+    "filename": "Nombre de archivo",
+    "moreActions": "Más acciones"
   },
   "common": {
     "cancel": "Cancelar",
@@ -1310,6 +1311,7 @@
       },
       "videoType": "Video ({mimeType})",
       "setAsCover": "Establecer como portada de la carpeta",
+      "setCoverFailed": "No se pudo establecer la portada de la carpeta.",
       "downloadOriginalFile": "Descargar archivo original",
       "openOriginalFile": "Abrir archivo original",
       "deletePost": "Mover a la papelera"
@@ -1530,6 +1532,9 @@
     "selectedOther": "{count} registros de papelera seleccionados",
     "restoreButton": "Restaurar",
     "deleteButton": "Eliminar permanentemente",
+    "refreshButton": "Actualizar papelera",
+    "refreshAndRecheck": "Actualizar y verificar de nuevo",
+    "openSettingsRecovery": "Abrir diagnóstico en Configuración",
     "libraryUnavailableTitle": "Almacenamiento de la biblioteca no disponible",
     "libraryUnavailableDescription": "El almacenamiento configurado de la biblioteca no está disponible.",
     "loadErrorTitle": "No se pudo cargar la papelera",
@@ -1564,6 +1569,7 @@
   },
   "explore": {
     "back": "Volver a Explorar",
+    "carouselCountAria": "{count} elementos",
     "searchPlaceholder": "Buscar creadores, alias, títulos de obras o archivos",
     "clearSearch": "Borrar búsqueda",
     "recentTitle": "Búsquedas recientes",
