@@ -1308,28 +1308,29 @@ export class ArchiveCatalogService {
 
     const fold = (value: string) => (process.platform === 'win32' ? value.toLocaleLowerCase() : value);
     const rootMatchClause = process.platform === 'win32' ? 'LOWER(root_path) = LOWER(?)' : 'root_path = ?';
-    const existingActiveLocalCreatorCount = Number(
-      (
-        (scopedVolumeId !== undefined
-          ? this.database
-              .prepare(
-                `SELECT COUNT(*) AS count
-                 FROM archive_catalog_local_creator_folders
-                 WHERE volume_id = ? AND is_active = 1`
-              )
-              .get(scopedVolumeId)
-          : this.database
-              .prepare(
-                `SELECT COUNT(*) AS count
-                 FROM archive_catalog_local_creator_folders
-                 WHERE ${rootMatchClause} AND is_active = 1`
-              )
-              .get(resolvedRoot)) as { count: number } | undefined
-      )?.count ?? 0
-    );
-    if (existingActiveLocalCreatorCount > 0 && snapshots.length === 0) {
+    const existingActiveLocalCreatorRows = (
+      scopedVolumeId !== undefined
+        ? this.database
+            .prepare(
+              `SELECT relative_path
+               FROM archive_catalog_local_creator_folders
+               WHERE volume_id = ? AND is_active = 1`
+            )
+            .all(scopedVolumeId)
+        : this.database
+            .prepare(
+              `SELECT relative_path
+               FROM archive_catalog_local_creator_folders
+               WHERE ${rootMatchClause} AND is_active = 1`
+            )
+            .all(resolvedRoot)
+    ) as Array<{ relative_path: string }>;
+    const unprotectedActiveLocalCreatorCount = existingActiveLocalCreatorRows.filter(
+      (row) => !protectedSourceOccupationKeys.has(normalizeCreatorFolderOccupationKey(row.relative_path))
+    ).length;
+    if (unprotectedActiveLocalCreatorCount > 0 && snapshots.length === 0) {
       throw new CatalogReconcileSafetyError(
-        `账本二次扫描发现 0 个本地博主目录（库内原有 ${existingActiveLocalCreatorCount} 个活跃目录），已中止停用与缺失任务规划。`
+        `账本二次扫描发现 0 个本地博主目录（库内原有 ${unprotectedActiveLocalCreatorCount} 个活跃目录），已中止停用与缺失任务规划。`
       );
     }
 

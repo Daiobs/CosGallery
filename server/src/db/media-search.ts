@@ -2,6 +2,10 @@ import type { DatabaseSync } from 'node:sqlite';
 
 import { normalizeCreatorIdentity } from '../utils/creator-identity.js';
 import { tableExists } from './schema-compat.js';
+import {
+  buildUniqueLegacyPostIdSubquerySql,
+  canUseLegacyWorkVisibilitySql
+} from './work-visibility-predicate.js';
 
 export interface MediaSearchMatch {
   postId: number;
@@ -145,99 +149,78 @@ function loadUniqueFolderOwners(database: DatabaseSync): Map<number, CreatorOwne
 
 const FAST_VISIBLE_CANDIDATE_WHERE_SQL = "posts.is_deleted = 0 AND posts.is_trashed = 0 AND folders.role = 'normal'";
 
+function normalizeLegacyFolderPath(value: string): string {
+  return value.replace(/\\/g, '/').replace(/\/+$/, '');
+}
+
+function normalizeLegacyChildPath(value: string): string {
+  return value.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+}
+
+function buildCanonicalLegacySourcePath(folderRelativePath: string, copyRelativePath: string): string | null {
+  const folderNorm = normalizeLegacyFolderPath(folderRelativePath);
+  const childNorm = normalizeLegacyChildPath(copyRelativePath);
+  if (!folderNorm || !childNorm) {
+    return null;
+  }
+  return `${folderNorm}/${childNorm}`;
+}
+
 function findWorkDisplayTitlePostIds(
   database: DatabaseSync,
   token: string,
   uniqueOwnerByFolderId: Map<number, CreatorOwnerInfo>
 ): Set<number> {
   const likePattern = toContainsLike(token);
+  const visibilitySupport = canUseLegacyWorkVisibilitySql(database);
   const rows = database
     .prepare(
       `
       WITH matched_works AS MATERIALIZED (
-        SELECT id AS workId, creator_id AS creatorId
+        SELECT id AS workId, creator_id AS creator_id
         FROM archive_catalog_works
         WHERE LOWER(COALESCE(display_title, '')) LIKE ? ESCAPE '\\'
           AND NOT EXISTS (SELECT 1 FROM work_removals AS removed WHERE removed.work_id = archive_catalog_works.id)
+      ),
+      resolved_copies AS (
+        SELECT
+          local_folder.gallery_folder_id AS folderId,
+          CASE
+            WHEN copy.post_id IS NOT NULL THEN copy.post_id
+            ELSE (${buildUniqueLegacyPostIdSubquerySql('copy', 'local_folder', 'mw', {
+              includeVolumeCheck: visibilitySupport.hasVolumeId
+            })})
+          END AS resolvedPostId
+        FROM matched_works AS mw
+        CROSS JOIN archive_catalog_local_works AS copy
+          ON copy.work_id = mw.workId AND copy.is_active = 1
+        CROSS JOIN archive_catalog_local_creator_folders AS local_folder
+          ON local_folder.id = copy.local_creator_folder_id
+         AND local_folder.is_active = 1
+         AND local_folder.match_status = 'matched'
+         AND local_folder.creator_id = mw.creator_id
+         AND local_folder.gallery_folder_id IS NOT NULL
       )
       SELECT
         posts.id AS postId,
-        posts.folder_id AS folderId,
-        posts.source_path AS sourcePath,
-        mw.workId AS workId,
-        copy.post_id AS copyPostId,
-        copy.match_status AS copyMatchStatus
-      FROM matched_works AS mw
-      CROSS JOIN archive_catalog_local_works AS copy
-        ON copy.work_id = mw.workId AND copy.is_active = 1
-      CROSS JOIN archive_catalog_local_creator_folders AS local_folder
-        ON local_folder.id = copy.local_creator_folder_id
-       AND local_folder.is_active = 1
-       AND local_folder.match_status = 'matched'
-       AND local_folder.creator_id = mw.creatorId
-       AND local_folder.gallery_folder_id IS NOT NULL
+        posts.folder_id AS folderId
+      FROM resolved_copies AS rc
       CROSS JOIN posts
-        ON posts.folder_id = local_folder.gallery_folder_id
-       AND (
-         copy.post_id = posts.id
-         OR (
-           copy.post_id IS NULL
-           AND copy.match_status = 'matched'
-           AND posts.source_path = rtrim(replace(local_folder.relative_path, char(92), '/'), '/') || '/' || ltrim(replace(copy.relative_path, char(92), '/'), '/')
-         )
-       )
+        ON posts.id = rc.resolvedPostId
+       AND posts.folder_id = rc.folderId
       CROSS JOIN folders ON folders.id = posts.folder_id
-      WHERE ${FAST_VISIBLE_CANDIDATE_WHERE_SQL}
+      WHERE rc.resolvedPostId IS NOT NULL
+        AND ${FAST_VISIBLE_CANDIDATE_WHERE_SQL}
       `
     )
     .all(likePattern) as Array<{
       postId: number;
       folderId: number;
-      sourcePath: string;
-      workId: number;
-      copyPostId: number | null;
-      copyMatchStatus: string;
     }>;
 
   const matched = new Set<number>();
-  if (rows.length === 0) {
-    return matched;
-  }
-
   for (const row of rows) {
-    const owner = uniqueOwnerByFolderId.get(row.folderId);
-    if (!owner) continue;
-    if (row.copyPostId === row.postId) {
-      matched.add(row.postId);
-      continue;
-    }
-    // Check competing_copy exclusion only for fallback path-matched rows (rare legacy rows).
-    const competing = database
-      .prepare(
-        `
-        SELECT 1 AS found
-        FROM archive_catalog_local_works AS competing_copy
-        INNER JOIN archive_catalog_local_creator_folders AS competing_owner
-          ON competing_owner.id = competing_copy.local_creator_folder_id
-        WHERE competing_copy.is_active = 1
-          AND competing_copy.work_id IS NOT NULL
-          AND competing_copy.work_id <> ?
-          AND competing_owner.is_active = 1
-          AND competing_owner.match_status = 'matched'
-          AND competing_owner.gallery_folder_id = ?
-          AND (
-            competing_copy.post_id = ?
-            OR (
-              competing_copy.post_id IS NULL
-              AND competing_copy.match_status = 'matched'
-              AND ? = rtrim(replace(competing_owner.relative_path, char(92), '/'), '/') || '/' || ltrim(replace(competing_copy.relative_path, char(92), '/'), '/')
-            )
-          )
-        LIMIT 1
-        `
-      )
-      .get(row.workId, row.folderId, row.postId, row.sourcePath) as { found: number } | undefined;
-    if (!competing) {
+    if (uniqueOwnerByFolderId.has(row.folderId)) {
       matched.add(row.postId);
     }
   }
@@ -253,15 +236,37 @@ function loadLinkedWorkTitlesForPosts(
   if (postRows.length === 0) return new Map();
 
   const relevantFolderIds = new Set<number>();
+  const relevantPostIds: number[] = [];
   for (const post of postRows) {
     if (uniqueOwnerByFolderId.has(post.folderId)) {
       relevantFolderIds.add(post.folderId);
+      relevantPostIds.push(post.postId);
     }
   }
   if (relevantFolderIds.size === 0) return new Map();
 
-  // Load all active copies for the relevant folders in a single pass, avoiding both
-  // the O(posts x copies) OR-fallback nested loop and per-row competing-copy N+1 queries.
+  const visibilitySupport = canUseLegacyWorkVisibilitySql(database);
+
+  // Track every post explicitly linked by ANY archive_catalog_local_works.post_id row so
+  // historical post_id IS NULL copies never fall back onto an explicitly-bound post
+  // (mirrors work-visibility-predicate.ts).
+  const explicitlyBoundPostIds = new Set<number>();
+  for (let i = 0; i < relevantPostIds.length; i += 500) {
+    const chunk = relevantPostIds.slice(i, i + 500);
+    const boundRows = database
+      .prepare(
+        `SELECT DISTINCT post_id AS postId
+         FROM archive_catalog_local_works
+         WHERE post_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))`
+      )
+      .all(JSON.stringify(chunk)) as Array<{ postId: number }>;
+    for (const row of boundRows) {
+      explicitlyBoundPostIds.add(row.postId);
+    }
+  }
+
+  // Load all active copies for the relevant folders in a single pass (including work_id IS NULL
+  // rows so competing-copy path collisions match work-visibility-predicate.ts identically).
   const copyRows = database
     .prepare(
       `
@@ -269,21 +274,20 @@ function loadLinkedWorkTitlesForPosts(
         copy.post_id AS copyPostId,
         copy.work_id AS workId,
         copy.match_status AS matchStatus,
+        copy.relative_path AS copyRelativePath,
         local_folder.gallery_folder_id AS folderId,
+        local_folder.relative_path AS folderRelativePath,
         local_folder.creator_id AS folderCreatorId,
-        CASE
-          WHEN copy.post_id IS NULL AND copy.match_status = 'matched'
-          THEN rtrim(replace(local_folder.relative_path, char(92), '/'), '/') || '/' || ltrim(replace(copy.relative_path, char(92), '/'), '/')
-          ELSE NULL
-        END AS fallbackSourcePath,
+        ${visibilitySupport.hasVolumeId ? 'CASE WHEN local_folder.volume_id = gallery_folder.volume_id THEN 1 ELSE 0 END' : '1'} AS sameVolume,
         LOWER(COALESCE(work.display_title, '')) AS titleLc,
         work.creator_id AS workCreatorId,
         CASE WHEN removed.work_id IS NOT NULL THEN 1 ELSE 0 END AS isRemoved
       FROM archive_catalog_local_creator_folders AS local_folder
+      INNER JOIN folders AS gallery_folder
+        ON gallery_folder.id = local_folder.gallery_folder_id
       CROSS JOIN archive_catalog_local_works AS copy
         ON copy.local_creator_folder_id = local_folder.id
        AND copy.is_active = 1
-       AND copy.work_id IS NOT NULL
       LEFT JOIN archive_catalog_works AS work ON work.id = copy.work_id
       LEFT JOIN work_removals AS removed ON removed.work_id = work.id
       WHERE local_folder.gallery_folder_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
@@ -293,11 +297,13 @@ function loadLinkedWorkTitlesForPosts(
     )
     .all(JSON.stringify([...relevantFolderIds])) as Array<{
       copyPostId: number | null;
-      workId: number;
+      workId: number | null;
       matchStatus: string;
+      copyRelativePath: string;
       folderId: number;
+      folderRelativePath: string;
       folderCreatorId: number | null;
-      fallbackSourcePath: string | null;
+      sameVolume: number;
       titleLc: string;
       workCreatorId: number | null;
       isRemoved: number;
@@ -307,7 +313,7 @@ function loadLinkedWorkTitlesForPosts(
 
   type CopyEntry = (typeof copyRows)[number];
   const directByFolderPost = new Map<string, CopyEntry[]>();
-  const fallbackByFolderPath = new Map<string, CopyEntry[]>();
+  const activeByFolderNormalizedPath = new Map<string, CopyEntry[]>();
 
   for (const copy of copyRows) {
     if (copy.copyPostId !== null) {
@@ -318,36 +324,59 @@ function loadLinkedWorkTitlesForPosts(
         directByFolderPost.set(key, list);
       }
       list.push(copy);
-    } else if (copy.fallbackSourcePath !== null) {
-      const key = `${copy.folderId}\0${copy.fallbackSourcePath}`;
-      let list = fallbackByFolderPath.get(key);
-      if (!list) {
-        list = [];
-        fallbackByFolderPath.set(key, list);
+    }
+    if (copy.sameVolume === 1) {
+      const canonicalPath = buildCanonicalLegacySourcePath(copy.folderRelativePath, copy.copyRelativePath);
+      if (canonicalPath !== null) {
+        const pathKey = `${copy.folderId}\0${canonicalPath}`;
+        let list = activeByFolderNormalizedPath.get(pathKey);
+        if (!list) {
+          list = [];
+          activeByFolderNormalizedPath.set(pathKey, list);
+        }
+        list.push(copy);
       }
-      list.push(copy);
     }
   }
+
+  let competingPostStmt: ReturnType<DatabaseSync['prepare']> | null = null;
+  const hasCompetingReadablePost = (folderId: number, postId: number, canonicalPath: string): boolean => {
+    if (!competingPostStmt) {
+      competingPostStmt = database.prepare(
+        `SELECT 1 AS found
+         FROM posts AS competing_post
+         WHERE +competing_post.folder_id = ?
+           AND competing_post.id <> ?
+           AND competing_post.is_deleted = 0
+           AND competing_post.is_trashed = 0
+           AND competing_post.source_path IN (?, ?, ?, ?)
+         LIMIT 1`
+      );
+    }
+    const backslashPath = canonicalPath.replace(/\//g, '\\');
+    return Boolean(
+      competingPostStmt.get(
+        folderId,
+        postId,
+        canonicalPath,
+        `${canonicalPath}/`,
+        backslashPath,
+        `${backslashPath}\\`
+      )
+    );
+  };
 
   const result = new Map<number, string[]>();
   for (const post of postRows) {
     if (!uniqueOwnerByFolderId.has(post.folderId)) continue;
     const directCopies = directByFolderPost.get(`${post.folderId}\0${post.postId}`);
-    const fallbackCopies = fallbackByFolderPath.get(`${post.folderId}\0${post.sourcePath}`);
-    if (!directCopies && !fallbackCopies) continue;
-
-    // Collect all bound work IDs (including removed/mismatched) to enforce exact competing_copy exclusion.
-    let boundWorkIds: Set<number> | null = null;
-    if (fallbackCopies && fallbackCopies.length > 0) {
-      boundWorkIds = new Set<number>();
-      if (directCopies) {
-        for (const c of directCopies) boundWorkIds.add(c.workId);
-      }
-      for (const c of fallbackCopies) boundWorkIds.add(c.workId);
-    }
+    const normalizedPostPath = normalizeLegacyFolderPath(post.sourcePath);
+    const pathCopies = activeByFolderNormalizedPath.get(`${post.folderId}\0${normalizedPostPath}`);
+    if (!directCopies && !pathCopies) continue;
 
     const emitEligible = (copy: CopyEntry) => {
       if (
+        copy.workId === null ||
         copy.folderCreatorId === null ||
         copy.workCreatorId === null ||
         copy.workCreatorId !== copy.folderCreatorId ||
@@ -368,9 +397,19 @@ function loadLinkedWorkTitlesForPosts(
         emitEligible(copy);
       }
     }
-    if (fallbackCopies && boundWorkIds && boundWorkIds.size === 1) {
-      for (const copy of fallbackCopies) {
-        emitEligible(copy);
+    if (
+      !explicitlyBoundPostIds.has(post.postId)
+      && pathCopies
+      && pathCopies.length === 1
+    ) {
+      const candidate = pathCopies[0]!;
+      if (
+        candidate.copyPostId === null
+        && candidate.matchStatus === 'matched'
+        && candidate.sameVolume === 1
+        && !hasCompetingReadablePost(post.folderId, post.postId, normalizedPostPath)
+      ) {
+        emitEligible(candidate);
       }
     }
   }

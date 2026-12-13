@@ -422,19 +422,39 @@ export class ArchiveCatalogPipelineService {
     sourceByVolumeId: Record<number, string[]> | undefined;
     targetByVolumeId: Record<number, string[]> | undefined;
   } {
-    if (
-      options.protectedRebindSourceOccupationKeysByVolumeId !== undefined
-      || options.protectedRebindTargetOccupationKeysByVolumeId !== undefined
-    ) {
-      return {
-        sourceByVolumeId: options.protectedRebindSourceOccupationKeysByVolumeId,
-        targetByVolumeId: options.protectedRebindTargetOccupationKeysByVolumeId
-      };
+    const sourceMap: Record<number, string[]> = {};
+    const targetMap: Record<number, string[]> = {};
+    const addKey = (map: Record<number, string[]>, volId: number, rawKey: string): void => {
+      const occKey = normalizeCreatorFolderOccupationKey(rawKey);
+      if (!occKey) return;
+      const list = map[volId] ?? [];
+      if (!list.includes(occKey)) {
+        list.push(occKey);
+      }
+      map[volId] = list;
+    };
+
+    for (const [rawVolId, keys] of Object.entries(options.protectedRebindSourceOccupationKeysByVolumeId ?? {})) {
+      const volId = Number(rawVolId);
+      if (!Number.isInteger(volId)) continue;
+      for (const key of keys) addKey(sourceMap, volId, key);
     }
-    if (registeredVolumes.length <= 1 || targetVolumes.length === 0) {
-      return { sourceByVolumeId: undefined, targetByVolumeId: undefined };
+    for (const [rawVolId, keys] of Object.entries(options.protectedRebindTargetOccupationKeysByVolumeId ?? {})) {
+      const volId = Number(rawVolId);
+      if (!Number.isInteger(volId)) continue;
+      for (const key of keys) addKey(targetMap, volId, key);
     }
 
+    if (registeredVolumes.length <= 1 || targetVolumes.length === 0) {
+      return {
+        sourceByVolumeId: Object.keys(sourceMap).length > 0 ? sourceMap : undefined,
+        targetByVolumeId: Object.keys(targetMap).length > 0 ? targetMap : undefined
+      };
+    }
+
+    // Always run live cross-volume conflict detection in multi-volume DBs and merge
+    // caller-supplied protection keys into live results so passing `{}` never bypasses
+    // late-arriving duplicate conflicts or enumeration failures.
     const probe =
       probedSnapshot
       ?? volumeRegistryService.probeSnapshot(this.database, {
@@ -470,8 +490,26 @@ export class ArchiveCatalogPipelineService {
       throw new CrossVolumeDuplicateCreatorError(relevantDuplicates);
     }
 
-    const sourceMap: Record<number, string[]> = {};
-    const targetMap: Record<number, string[]> = {};
+    // When a sibling (non-target) volume fails enumeration during a scoped/single-volume refresh,
+    // we cannot observe creators that were moved onto that unreadable sibling volume.
+    // Protect active local creator folders currently owned by target volumes from deactivation.
+    const siblingEnumFailures = preflight.enumerationFailures.filter(
+      (entry) => !targetVolumeIdSet.has(entry.volumeId)
+    );
+    if (siblingEnumFailures.length > 0) {
+      const activeStmt = this.database.prepare(
+        `SELECT relative_path
+         FROM archive_catalog_local_creator_folders
+         WHERE volume_id = ? AND is_active = 1`
+      );
+      for (const vol of targetVolumes) {
+        const rows = activeStmt.all(vol.id) as Array<{ relative_path: string }>;
+        for (const row of rows) {
+          addKey(sourceMap, vol.id, row.relative_path);
+        }
+      }
+    }
+
     const protectedEntries = [
       ...preflight.rebindCandidates,
       ...preflight.conflicts.filter((entry) => entry.kind === 'CROSS_VOLUME_SOURCE_UNREADABLE')
@@ -482,15 +520,11 @@ export class ArchiveCatalogPipelineService {
       );
       if (!occKey) continue;
       if (entry.ownerVolumeId !== null) {
-        const list = sourceMap[entry.ownerVolumeId] ?? [];
-        if (!list.includes(occKey)) list.push(occKey);
-        sourceMap[entry.ownerVolumeId] = list;
+        addKey(sourceMap, entry.ownerVolumeId, occKey);
       }
       for (const targetVolId of entry.targetVolumeIds) {
         if (targetVolId === entry.ownerVolumeId) continue;
-        const list = targetMap[targetVolId] ?? [];
-        if (!list.includes(occKey)) list.push(occKey);
-        targetMap[targetVolId] = list;
+        addKey(targetMap, targetVolId, occKey);
       }
     }
     return { sourceByVolumeId: sourceMap, targetByVolumeId: targetMap };

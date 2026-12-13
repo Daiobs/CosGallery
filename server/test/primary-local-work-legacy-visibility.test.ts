@@ -776,4 +776,102 @@ describe.sequential('§5.1 explicit primary LocalWork visibility with legacy pos
       preVolumeDb.close();
     }
   });
+
+  it('(i) [PR52-P2-4] aligns media-search Work display_title matching (findWorkDisplayTitlePostIds & loadLinkedWorkTitlesForPosts) with work-visibility-predicate.ts for slash variants, competing posts, volume mismatches, and explicit post_id precedence', () => {
+    const owner = seedCreatorAndFolder({
+      creatorId: 1,
+      creatorName: 'SearchAlignCreator',
+      folderName: 'SearchAlignCreator',
+      slug: 'search-align-creator'
+    });
+
+    // 1. Slash variant: copy.relative_path has leading/trailing slashes and post has trailing slash
+    const wSlash = seedWork(1, 'UniqueSlashTokenTitle');
+    const postSlash = seedPost({
+      folderId: owner.folderId,
+      sourcePath: 'SearchAlignCreator/SlashSet/',
+      filename: 'slash_01.jpg'
+    });
+    seedLocalWork({
+      localFolderId: owner.localFolderId,
+      workId: wSlash,
+      postId: null,
+      relativePath: '/SlashSet/'
+    });
+
+    // 2. Competing readable posts at same normalized path ('AmbigSet' and 'AmbigSet/') -> MUST NOT match display_title
+    const wAmbig = seedWork(1, 'AmbiguousPostCollisionTitle');
+    seedPost({
+      folderId: owner.folderId,
+      sourcePath: 'SearchAlignCreator/AmbigSet',
+      filename: 'ambig_a.jpg'
+    });
+    seedPost({
+      folderId: owner.folderId,
+      sourcePath: 'SearchAlignCreator/AmbigSet/',
+      filename: 'ambig_b.jpg'
+    });
+    seedLocalWork({
+      localFolderId: owner.localFolderId,
+      workId: wAmbig,
+      postId: null,
+      relativePath: 'AmbigSet'
+    });
+
+    // 3. Explicit post_id precedence: Post is explicitly linked to an inactive/other LocalWork ->
+    // a post_id IS NULL copy at the same path MUST NOT attach its Work title to that Post
+    const wExplicitOther = seedWork(1, 'OtherInactiveBoundTitle');
+    const wBlockedFallback = seedWork(1, 'BlockedFallbackTitleToken');
+    const postExplicitlyBound = seedPost({
+      folderId: owner.folderId,
+      sourcePath: 'SearchAlignCreator/BoundSet',
+      filename: 'bound_01.jpg'
+    });
+    seedLocalWork({
+      localFolderId: owner.localFolderId,
+      workId: wExplicitOther,
+      postId: postExplicitlyBound.postId,
+      relativePath: 'BoundSet_old',
+      isActive: 0
+    });
+    seedLocalWork({
+      localFolderId: owner.localFolderId,
+      workId: wBlockedFallback,
+      postId: null,
+      relativePath: 'BoundSet',
+      isActive: 1
+    });
+
+    // 4. Volume mismatch: local_creator_folder has volume_id=2 while gallery_folder has volume_id=1 -> MUST NOT match
+    db.connection.prepare(`
+      INSERT INTO storage_volumes (id, volume_uuid, slug, display_name, driver_kind, root_path, canonical_root_key, is_primary, is_enabled, is_writable, access_mode, sort_order)
+      VALUES (2, 'vol-search-2', 'vol2', 'Vol 2', 'local', 'D:/vol2', 'd:/vol2', 0, 1, 1, 'read_write', 2)
+    `).run();
+    const ownerVolMismatch = seedCreatorAndFolder({
+      creatorId: 2,
+      creatorName: 'VolMismatchCreator',
+      folderName: 'VolMismatchCreator',
+      slug: 'vol-mismatch-creator',
+      volumeId: 1
+    });
+    db.connection.prepare('UPDATE archive_catalog_local_creator_folders SET volume_id = 2 WHERE id = ?').run(ownerVolMismatch.localFolderId);
+    const wWrongVol = seedWork(2, 'WrongVolumeLegacyTitleToken');
+    seedPost({
+      folderId: ownerVolMismatch.folderId,
+      sourcePath: 'VolMismatchCreator/WrongVolSet',
+      filename: 'wv_01.jpg'
+    });
+    seedLocalWork({
+      localFolderId: ownerVolMismatch.localFolderId,
+      workId: wWrongVol,
+      postId: null,
+      relativePath: 'WrongVolSet'
+    });
+
+    // Assert exact parity with work-visibility-predicate.ts across all 4 cases:
+    expect(repos.postRepository.searchVisiblePosts('UniqueSlashTokenTitle', 1, 24).items.map((p) => p.id)).toEqual([postSlash.postId]);
+    expect(repos.postRepository.searchVisiblePosts('AmbiguousPostCollisionTitle', 1, 24).total).toBe(0);
+    expect(repos.postRepository.searchVisiblePosts('BlockedFallbackTitleToken', 1, 24).total).toBe(0);
+    expect(repos.postRepository.searchVisiblePosts('WrongVolumeLegacyTitleToken', 1, 24).total).toBe(0);
+  });
 });

@@ -1329,5 +1329,222 @@ describe.sequential('§5.2 cross-creator move isolation & §5.3 rebind protectio
         readdirAsyncSpy.mockRestore();
       }
     });
+
+    it('[PR54-P1-2] prunes deferredCrossWorkMoves when a destination Work is concurrently removed or a moved file is trashed after scanIndexedFolderFiles', async () => {
+      const env = await initEnv();
+      const t1 = new Date('2026-05-01T10:00:00.000Z');
+      const t2 = new Date('2026-05-02T10:00:00.000Z');
+
+      await writeJpeg(env.dirs.GALLERY_ROOT, 'CreatorAlpha/Work1/a1.jpg', tinyJpegA, t1);
+      await writeJpeg(env.dirs.GALLERY_ROOT, 'CreatorAlpha/Work2/b1.jpg', tinyJpegB, t2);
+      expect((await env.scannerService.scanAll('initial', { repairUnchangedDerivatives: false }))?.status).toBe('completed');
+
+      const work1Folder = env.repositories.folderRepository.getByFolderPath('CreatorAlpha/Work1')!;
+      const imgA1Before = env.repositories.imageRepository.getByRelativePath('CreatorAlpha/Work1/a1.jpg')!;
+
+      // Rename sole-file Work1 -> Work2 (legitimate same-creator cross-work rename that queues into deferredCrossWorkMoves).
+      await fs.rename(
+        path.join(env.dirs.GALLERY_ROOT, 'CreatorAlpha', 'Work1', 'a1.jpg'),
+        path.join(env.dirs.GALLERY_ROOT, 'CreatorAlpha', 'Work2', 'a1.jpg')
+      );
+      await fs.rmdir(path.join(env.dirs.GALLERY_ROOT, 'CreatorAlpha', 'Work1'));
+
+      // Hook right after scanIndexedFolderFiles completes for Work2 (which pushed the move into deferredCrossWorkMoves)
+      // to simulate a concurrent Work2 permanent removal writing work_removal_paths before workExcludedAfterScan runs.
+      const origScanIndexed = (env.scannerService as unknown as {
+        scanIndexedFolderFiles: (...args: unknown[]) => Promise<unknown>;
+      }).scanIndexedFolderFiles;
+      let injectedWorkRemoval = false;
+      const scanIndexedSpy = vi.spyOn(
+        env.scannerService as unknown as { scanIndexedFolderFiles: (...args: unknown[]) => Promise<unknown> },
+        'scanIndexedFolderFiles'
+      ).mockImplementation(async function (this: unknown, ...args: unknown[]) {
+        const res = await origScanIndexed.apply(this, args);
+        const input = args[0] as { folderPath?: string } | undefined;
+        if (!injectedWorkRemoval && input?.folderPath === 'CreatorAlpha/Work2') {
+          injectedWorkRemoval = true;
+          env.conn.prepare(
+            `INSERT INTO archive_catalog_creators (canonical_name, normalized_name, seed_source, seed_source_creator_id, is_active)
+             VALUES ('CreatorAlpha', 'creatoralpha', 'test', 'ca-p12', 1)`
+          ).run();
+          const cId = (env.conn.prepare("SELECT id FROM archive_catalog_creators WHERE canonical_name = 'CreatorAlpha'").get() as { id: number }).id;
+          const lcfId = Number(
+            env.conn.prepare(
+              `INSERT INTO archive_catalog_local_creator_folders (volume_id, creator_id, root_path, relative_path, absolute_path, folder_name, match_status, is_active, scanned_at)
+               VALUES (1, ?, ?, 'CreatorAlpha', ?, 'CreatorAlpha', 'matched', 1, '2026-05-01T00:00:00.000Z')`
+            ).run(cId, env.dirs.GALLERY_ROOT, path.join(env.dirs.GALLERY_ROOT, 'CreatorAlpha')).lastInsertRowid
+          );
+          const wId = Number(
+            env.conn.prepare("INSERT INTO archive_catalog_works (creator_id, display_title, title_policy) VALUES (?, 'Work2', 'manual')").run(cId).lastInsertRowid
+          );
+          const lwId = Number(
+            env.conn.prepare(
+              `INSERT INTO archive_catalog_local_works (local_creator_folder_id, work_id, relative_path, absolute_path, folder_name, match_status, is_active, scanned_at)
+               VALUES (?, ?, 'Work2', ?, 'Work2', 'matched', 0, '2026-05-01T00:00:00.000Z')`
+            ).run(lcfId, wId, path.join(env.dirs.GALLERY_ROOT, 'CreatorAlpha', 'Work2')).lastInsertRowid
+          );
+          env.conn.prepare(
+            `INSERT INTO removal_operations (operation_id, kind, target_id, mode, state, payload_json, created_at, updated_at)
+             VALUES ('op-p12-work2', 'work', ?, 'permanent', 'completed', '{}', '2026-05-03T00:00:00.000Z', '2026-05-03T00:00:00.000Z')`
+          ).run(wId);
+          env.conn.prepare(
+            `INSERT INTO work_removals (work_id, state, operation_id, snapshot_json, created_at)
+             VALUES (?, 'deleted', 'op-p12-work2', '{}', '2026-05-03T00:00:00.000Z')`
+          ).run(wId);
+          env.conn.prepare(
+            `INSERT INTO work_removal_paths (work_id, local_work_id, absolute_path, relative_path, volume_id)
+             VALUES (?, ?, ?, 'CreatorAlpha/Work2', 1)`
+          ).run(wId, lwId, path.join(env.dirs.GALLERY_ROOT, 'CreatorAlpha', 'Work2'));
+        }
+        return res;
+      });
+
+      try {
+        const rescan = await env.scannerService.scanAll('manual', { repairUnchangedDerivatives: false });
+        expect(injectedWorkRemoval).toBe(true);
+        expect(rescan?.status).toBe('completed');
+
+        // CRITICAL: imgA1 MUST NOT have been resurrected/moved into concurrently removed Work2!
+        const imgA1After = env.repositories.imageRepository.getById(imgA1Before.id)!;
+        expect(imgA1After.folder_id).toBe(work1Folder.id);
+        expect(imgA1After.relative_path).toBe('CreatorAlpha/Work1/a1.jpg');
+        expect(
+          env.repositories.imageRepository.getByRelativePath('CreatorAlpha/Work2/a1.jpg')
+        ).toBeUndefined();
+      } finally {
+        scanIndexedSpy.mockRestore();
+      }
+    });
+
+    it('[PR54-P1-3] never bypasses live cross-volume duplicate detection when scanAllAndRefreshCatalog passes empty {} protection maps', async () => {
+      const { env, lcfMove } = await seedMultiVolumeCatalogFixture();
+
+      // Hook right before ArchiveCatalogPipelineService.refreshAfterGalleryScan runs during scanAllAndRefreshCatalog:
+      // simulate a late-arriving duplicate copy of CreatorMove appearing on Vol 2 while Vol 1 still has CreatorMove.
+      const origRefresh = env.ArchiveCatalogPipelineService.prototype.refreshAfterGalleryScan;
+      let injectedDuplicate = false;
+      const refreshSpy = vi.spyOn(
+        env.ArchiveCatalogPipelineService.prototype,
+        'refreshAfterGalleryScan'
+      ).mockImplementation(async function (this: InstanceType<typeof env.ArchiveCatalogPipelineService>, options) {
+        if (!injectedDuplicate) {
+          injectedDuplicate = true;
+          fsSync.mkdirSync(path.join(env.dirs.VOL2_ROOT, 'CreatorMove', 'NO.001 DupLate'), { recursive: true });
+          fsSync.writeFileSync(path.join(env.dirs.VOL2_ROOT, 'CreatorMove', 'NO.001 DupLate', '01.jpg'), tinyJpegA);
+        }
+        return origRefresh.call(this, options);
+      });
+
+      try {
+        const result = await env.scannerService.scanAllAndRefreshCatalog('manual', {
+          repairUnchangedDerivatives: false,
+          catalogOptions: { defaultInboxRoot: env.dirs.INBOX_ROOT }
+        });
+        expect(injectedDuplicate).toBe(true);
+        expect(result.catalogError).toBeInstanceOf(env.CrossVolumeDuplicateCreatorError);
+        expect(result.discoveryTrusted).toBe(false);
+        expect(result.archiveCatalog).toBeNull();
+        // Zero partial writes or raw SQLite UNIQUE errors: Vol 1 stays active and Vol 2 has 0 rows for CreatorMove.
+        expect(
+          env.conn.prepare('SELECT is_active FROM archive_catalog_local_creator_folders WHERE id = ?').get(lcfMove.id)
+        ).toEqual({ is_active: 1 });
+        expect(
+          env.conn
+            .prepare("SELECT COUNT(*) AS cnt FROM archive_catalog_local_creator_folders WHERE volume_id = 2 AND LOWER(relative_path) = 'creatormove'")
+            .get()
+        ).toEqual({ cnt: 0 });
+      } finally {
+        refreshSpy.mockRestore();
+      }
+    });
+
+    it('[PR54-P2-1] allows 100% migrated volume (snapshots.length === 0 with all active creators protected) without false CatalogReconcileSafetyError while still blocking unprotected empty disk', async () => {
+      const { env } = await seedMultiVolumeCatalogFixture();
+      const lcfV2 = env.conn
+        .prepare("SELECT id FROM archive_catalog_local_creator_folders WHERE volume_id = 2 AND relative_path = 'CreatorV2' AND is_active = 1")
+        .get() as { id: number };
+      expect(lcfV2).toBeDefined();
+
+      // Move 100% of Vol 2's creators (CreatorV2) onto Vol 1 -> Vol 2 now has 0 directories on disk!
+      await fs.rename(
+        path.join(env.dirs.VOL2_ROOT, 'CreatorV2'),
+        path.join(env.dirs.GALLERY_ROOT, 'CreatorV2')
+      );
+
+      // Direct multi-volume refresh (bypassing physical root-empty preflight so reconcileLocalRoot's
+      // active-creator count guard runs) succeeds without false CatalogReconcileSafetyError and keeps CreatorV2 active on Vol 2.
+      const migratedRefresh = await new env.ArchiveCatalogPipelineService(env.conn).refreshAfterGalleryScan({
+        onlineVolumeIds: [1, 2],
+        defaultInboxRoot: env.dirs.INBOX_ROOT,
+        verifyGalleryRootIdentity: false
+      });
+      expect(migratedRefresh.local).toBeDefined();
+      expect(
+        env.conn.prepare('SELECT is_active FROM archive_catalog_local_creator_folders WHERE id = ?').get(lcfV2.id)
+      ).toEqual({ is_active: 1 });
+      expect(
+        env.conn
+          .prepare("SELECT COUNT(*) AS cnt FROM archive_catalog_local_creator_folders WHERE volume_id = 1 AND LOWER(relative_path) = 'creatorv2'")
+          .get()
+      ).toEqual({ cnt: 0 });
+
+      // Counterexample: remove CreatorV2 from Vol 1 as well (genuinely wiped / unprotected empty Vol 2) -> MUST still fail closed at reconcileLocalRoot's 0-creator guard!
+      await fs.rm(path.join(env.dirs.GALLERY_ROOT, 'CreatorV2'), { recursive: true, force: true });
+      await expect(
+        new env.ArchiveCatalogPipelineService(env.conn).refreshAfterGalleryScan({
+          galleryRoot: env.dirs.VOL2_ROOT,
+          defaultInboxRoot: env.dirs.INBOX_ROOT,
+          verifyGalleryRootIdentity: false
+        })
+      ).rejects.toThrow(/账本二次扫描发现 0 个本地博主目录/);
+    });
+
+    it('[PR54-P2-3] protects moved creators on source Vol 1 when single-volume refreshAfterGalleryScan({ galleryRoot: vol1Root }) runs while sibling Vol 2 fails enumeration', async () => {
+      const { env, lcfMove, lwRows } = await seedMultiVolumeCatalogFixture();
+
+      // Move CreatorMove from Vol 1 -> Vol 2
+      await fs.rename(
+        path.join(env.dirs.GALLERY_ROOT, 'CreatorMove'),
+        path.join(env.dirs.VOL2_ROOT, 'CreatorMove')
+      );
+
+      // Simulate sibling Vol 2 failing directory enumeration (EACCES) during cross-volume preflight
+      const origReaddirSync = fsSync.readdirSync;
+      const normalizedVol2 = path.resolve(env.dirs.VOL2_ROOT).toLowerCase();
+      let injectedSiblingVol2Error = 0;
+      const readdirSpy = vi.spyOn(fsSync, 'readdirSync').mockImplementation(((targetPath: fsSync.PathLike, options?: unknown) => {
+        if (
+          path.resolve(String(targetPath)).toLowerCase() === normalizedVol2
+          && (new Error().stack ?? '').includes('detectCrossVolumeCreatorConflicts')
+        ) {
+          injectedSiblingVol2Error += 1;
+          const err = new Error('EACCES: permission denied reading sibling volume 2 root') as NodeJS.ErrnoException;
+          err.code = 'EACCES';
+          throw err;
+        }
+        return origReaddirSync(targetPath, options as never);
+      }) as typeof fsSync.readdirSync);
+
+      try {
+        const vol1Refresh = await new env.ArchiveCatalogPipelineService(env.conn).refreshAfterGalleryScan({
+          galleryRoot: env.dirs.GALLERY_ROOT,
+          defaultInboxRoot: env.dirs.INBOX_ROOT,
+          verifyGalleryRootIdentity: true
+        });
+        expect(injectedSiblingVol2Error).toBeGreaterThan(0);
+        expect(vol1Refresh.local).toBeDefined();
+        // CreatorMove on Vol 1 MUST stay active with all LocalWorks intact (never falsely deactivated!).
+        expect(
+          env.conn.prepare('SELECT is_active FROM archive_catalog_local_creator_folders WHERE id = ?').get(lcfMove.id)
+        ).toEqual({ is_active: 1 });
+        expect(
+          env.conn
+            .prepare('SELECT id, work_id, post_id, relative_path, is_active, match_status FROM archive_catalog_local_works WHERE local_creator_folder_id = ? ORDER BY relative_path')
+            .all(lcfMove.id)
+        ).toEqual(lwRows);
+      } finally {
+        readdirSpy.mockRestore();
+      }
+    });
   });
 });

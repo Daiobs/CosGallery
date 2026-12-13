@@ -8,7 +8,10 @@ import { schemaSql } from '../src/db/schema.js';
 import { ArchiveCatalogService } from '../src/services/archive-catalog-service.js';
 import { ArchiveDownloadTaskService } from '../src/services/archive-download-task-service.js';
 import {
+  ArchiveLocalFulfillmentService,
   acquisitionHeldSql,
+  fulfillmentValidSql,
+  insufficientLocalMediaHoldSql,
   legacyLocalCoverageSql,
   sourceNeedsAcquisitionSql
 } from '../src/services/archive-local-fulfillment-service.js';
@@ -698,5 +701,219 @@ describe('archive empty-dir / attachment-only / trashed / unindexed LocalWork fu
     expect(tasks.get(tWrongCreator)).toMatchObject({ status: 'failed', lastError: 'err-c' });
     expect(tasks.get(tOwned)?.status).toBe('pending');
     expect(tasks.get(tWrongImgVol)?.status).toBe('pending');
+  });
+
+  it('[PR54-P1-1] uses index-backed SQLite plans (zero O(M^2) table/folder scans) and stays fast on 500 post_id=NULL works for one creator, with exact single-pass hold truth table', () => {
+    const labels = Array.from({ length: 500 }, (_, i) => `Synthetic Scale Set ${i + 1}`);
+    const sources = importSourceWorks(labels);
+    const ownerFolderId = Number(
+      db.prepare("INSERT INTO folders(slug, name, folder_path, volume_id, role) VALUES ('scale-owner', 'Synthetic', 'Synthetic', 1, 'normal')").run().lastInsertRowid
+    );
+    const localFolderId = Number(
+      db.prepare(
+        `INSERT INTO archive_catalog_local_creator_folders(
+           volume_id, gallery_folder_id, creator_id, root_path, relative_path, absolute_path, folder_name,
+           match_status, match_method, is_active, scanned_at
+         ) VALUES (1, ?, ?, ?, 'Synthetic', ?, 'Synthetic', 'matched', 'normalized-alias', 1, '2026-09-01')`
+      ).run(ownerFolderId, creatorId, galleryRoot, path.join(galleryRoot, 'Synthetic')).lastInsertRowid
+    );
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const insertLocalWork = db.prepare(
+        `INSERT INTO archive_catalog_local_works(
+           local_creator_folder_id, work_id, post_id, relative_path, absolute_path, folder_name,
+           image_count, video_count, total_bytes, match_status, match_method, is_active, scanned_at
+         ) VALUES (?, ?, NULL, ?, ?, ?, 1, 0, 1024, 'matched', 'shared-exact-title', 1, '2026-09-01')`
+      );
+      for (const s of sources) {
+        const dirName = `Synthetic NO.${String(s.source_order).padStart(3, '0')} ${s.source_title}`;
+        insertLocalWork.run(localFolderId, s.work_id, dirName, path.join(galleryRoot, 'Synthetic', dirName), dirName);
+        insertIndexedPostAndMedia({
+          ownerFolderId,
+          workSourcePath: `Synthetic/${dirName}`,
+          volumeId: 1
+        });
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+
+    const planRows = db.prepare(
+      `EXPLAIN QUERY PLAN
+       SELECT s.id,
+         ${legacyLocalCoverageSql('s')} AS covered,
+         ${insufficientLocalMediaHoldSql('s')} AS held,
+         ${sourceNeedsAcquisitionSql('s')} AS needs_acq
+       FROM archive_catalog_source_works s
+       WHERE s.is_active = 1`
+    ).all() as Array<{ detail: string }>;
+    const planText = planRows.map((row) => row.detail).join('\n');
+
+    expect(planText).toContain('SEARCH legacy_post USING INDEX sqlite_autoindex_posts_1 (source_path=?)');
+    expect(planText).toContain('SEARCH alt_post USING INDEX sqlite_autoindex_posts_1 (source_path=?)');
+    expect(planText).toContain('SEARCH competing_local USING INDEX sqlite_autoindex_archive_catalog_local_works_1 (local_creator_folder_id=? AND relative_path=?)');
+    expect(planText).not.toMatch(/SCAN (legacy_post|alt_post|dup_post|competing_local)\b/);
+    expect(planText).not.toMatch(/SEARCH legacy_post USING INDEX idx_posts_folder_visible_sort/);
+
+    const startedAt = performance.now();
+    const evaluated = db.prepare(
+      `SELECT s.id,
+         ${legacyLocalCoverageSql('s')} AS covered,
+         ${insufficientLocalMediaHoldSql('s')} AS held,
+         ${sourceNeedsAcquisitionSql('s')} AS needs_acq
+       FROM archive_catalog_source_works s
+       WHERE s.is_active = 1`
+    ).all() as Array<{ id: number; covered: number; held: number; needs_acq: number }>;
+    const elapsedMs = performance.now() - startedAt;
+
+    expect(evaluated).toHaveLength(500);
+    expect(evaluated.every((row) => row.covered === 1 && row.held === 0 && row.needs_acq === 0)).toBe(true);
+    expect(elapsedMs).toBeLessThan(1000);
+
+    // Also verify single-pass insufficientLocalMediaHoldSql truth table across multi-copy works:
+    // Give source #1 a second empty (insufficient) active matched local_work alongside its usable copy.
+    const s1 = sources[0]!;
+    const s1UsableLocalId = (
+      db.prepare('SELECT id FROM archive_catalog_local_works WHERE work_id = ?').get(s1.work_id) as { id: number }
+    ).id;
+    db.prepare(
+      `INSERT INTO archive_catalog_local_works(
+         local_creator_folder_id, work_id, post_id, relative_path, absolute_path, folder_name,
+         image_count, video_count, total_bytes, match_status, match_method, is_active, scanned_at
+       ) VALUES (?, ?, NULL, 'EmptySecondCopy', ?, 'EmptySecondCopy', 0, 0, 0, 'matched', 'manual', 1, '2026-09-01')`
+    ).run(localFolderId, s1.work_id, path.join(galleryRoot, 'Synthetic', 'EmptySecondCopy'));
+
+    // Usable copy has NO manual decision -> legacy coverage vetoes hold (held = 0).
+    expect(evalSourceFlags(s1.id)).toEqual({ legacy_covered: 1, needs_acquisition: 0, acquisition_held: 0 });
+
+    // Attach a manual decision to the usable copy -> legacy coverage is false, insufficient copy triggers hold (held = 1).
+    db.prepare(
+      `INSERT INTO archive_catalog_work_decisions(decision_key, kind, work_id, local_work_id, reason, payload_json, state)
+       VALUES ('manual-veto-check', 'same_work', ?, ?, 'test', '{}', 'active')`
+    ).run(s1.work_id, s1UsableLocalId);
+    expect(evalSourceFlags(s1.id)).toEqual({ legacy_covered: 0, needs_acquisition: 1, acquisition_held: 1 });
+
+    // Deactivate the insufficient copy -> only usable copy (with manual decision) remains -> held = 0.
+    db.prepare("UPDATE archive_catalog_local_works SET is_active = 0 WHERE relative_path = 'EmptySecondCopy'").run();
+    expect(evalSourceFlags(s1.id)).toEqual({ legacy_covered: 0, needs_acquisition: 1, acquisition_held: 0 });
+  });
+
+  it('[PR54-P2-2] unifies fulfillmentValidSql and ArchiveLocalFulfillmentService.accept() on postHasActiveIndexedMediaSql (volume, media_type, unsupported & attachment guards)', async () => {
+    await fs.mkdir(path.join(root, 'vol2'), { recursive: true });
+    db.prepare(
+      `INSERT INTO storage_volumes(
+         id, volume_uuid, slug, display_name, driver_kind, root_path, canonical_root_key,
+         is_primary, is_enabled, is_writable, is_default_ingest_target, access_mode, sort_order
+       ) VALUES (2, 'vol-2-p22', 'vol2', 'Volume 2', 'local', ?, ?, 0, 1, 1, 0, 'read_write', 1)`
+    ).run(path.join(root, 'vol2'), path.join(root, 'vol2').toLowerCase());
+
+    const [sAttach, sUnsup, sWrongVol, sGood] = importSourceWorks([
+      'Accept Attachment Only',
+      'Accept Unsupported Only',
+      'Accept CrossVol Image',
+      'Accept Valid Then Mutated'
+    ]);
+    const localFolderId = Number(
+      db.prepare(
+        `INSERT INTO archive_catalog_local_creator_folders(
+           volume_id, creator_id, root_path, relative_path, absolute_path, folder_name,
+           match_status, match_method, is_active, scanned_at
+         ) VALUES (1, ?, ?, 'Synthetic', ?, 'Synthetic', 'matched', 'normalized-alias', 1, '2026-09-01')`
+      ).run(creatorId, galleryRoot, path.join(galleryRoot, 'Synthetic')).lastInsertRowid
+    );
+
+    const fulfillmentService = new ArchiveLocalFulfillmentService(db);
+
+    const setupCandidate = async (
+      source: { id: number; work_id: number; source_order: number; source_title: string },
+      postOpts: Parameters<typeof insertIndexedPostAndMedia>[0],
+      customImageRelPath?: string
+    ) => {
+      const dirName = `Synthetic NO.${String(source.source_order).padStart(3, '0')} ${source.source_title}`;
+      const absDir = path.join(galleryRoot, 'Synthetic', dirName);
+      await fs.mkdir(absDir, { recursive: true });
+      const indexed = insertIndexedPostAndMedia({ ...postOpts, workSourcePath: `Synthetic/${dirName}` });
+      if (customImageRelPath) {
+        db.prepare('UPDATE images SET relative_path = ? WHERE id = ?').run(customImageRelPath, indexed.imageId);
+      }
+      const localWorkId = Number(
+        db.prepare(
+          `INSERT INTO archive_catalog_local_works(
+             local_creator_folder_id, work_id, post_id, relative_path, absolute_path, folder_name,
+             image_count, video_count, total_bytes, match_status, match_method, is_active, scanned_at
+           ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, 1024, 'matched', 'manual', 1, '2026-09-01')`
+        ).run(localFolderId, source.work_id, indexed.postId, dirName, absDir, dirName).lastInsertRowid
+      );
+      db.prepare(
+        `INSERT INTO archive_catalog_work_decisions(decision_key, kind, work_id, local_work_id, reason, payload_json, state)
+         VALUES (?, 'same_work', ?, ?, 'identity', '{}', 'active')`
+      ).run(`id-${source.id}`, source.work_id, localWorkId);
+      return { localWorkId, indexed };
+    };
+
+    const cAttach = await setupCandidate(sAttach, { workSourcePath: '' }, 'Synthetic/w/.local-admission-attachments/ad.jpg');
+    const cUnsup = await setupCandidate(sUnsup, { workSourcePath: '' }, 'Synthetic/w/_未支持格式原件/raw.jpg');
+    const cWrongVol = await setupCandidate(sWrongVol, { workSourcePath: '', volumeId: 1, imageVolumeId: 2 });
+    const cGood = await setupCandidate(sGood, { workSourcePath: '', volumeId: 1 });
+
+    // accept() must reject attachment-dir, unsupported-orig-dir, and cross-volume-image posts.
+    expect(() =>
+      fulfillmentService.accept({
+        decisionKey: 'acc-attach',
+        sourceWorkId: sAttach.id,
+        localWorkId: cAttach.localWorkId,
+        taskIds: [],
+        reason: 'verify guard',
+        preverifiedOnlineLocalWorkId: cAttach.localWorkId
+      })
+    ).toThrow(/真实媒体索引/);
+    expect(() =>
+      fulfillmentService.accept({
+        decisionKey: 'acc-unsup',
+        sourceWorkId: sUnsup.id,
+        localWorkId: cUnsup.localWorkId,
+        taskIds: [],
+        reason: 'verify guard',
+        preverifiedOnlineLocalWorkId: cUnsup.localWorkId
+      })
+    ).toThrow(/真实媒体索引/);
+    expect(() =>
+      fulfillmentService.accept({
+        decisionKey: 'acc-wrongvol',
+        sourceWorkId: sWrongVol.id,
+        localWorkId: cWrongVol.localWorkId,
+        taskIds: [],
+        reason: 'verify guard',
+        preverifiedOnlineLocalWorkId: cWrongVol.localWorkId
+      })
+    ).toThrow(/真实媒体索引/);
+
+    // Legitimate post accepts cleanly and fulfillmentValidSql returns 1.
+    fulfillmentService.accept({
+      decisionKey: 'acc-good',
+      sourceWorkId: sGood.id,
+      localWorkId: cGood.localWorkId,
+      taskIds: [],
+      reason: 'legitimate media',
+      preverifiedOnlineLocalWorkId: cGood.localWorkId
+    });
+    const isFulfilled = () =>
+      (db.prepare(`SELECT ${fulfillmentValidSql('s')} AS ok FROM archive_catalog_source_works s WHERE s.id = ?`).get(sGood.id) as { ok: number }).ok;
+    expect(isFulfilled()).toBe(1);
+
+    // Moving the accepted post's only image into /.local-admission-attachments/ or /_未支持格式原件/
+    // or switching its media folder to volume 2 invalidates fulfillmentValidSql immediately.
+    const origRelPath = (db.prepare('SELECT relative_path FROM images WHERE id = ?').get(cGood.indexed.imageId) as { relative_path: string }).relative_path;
+    db.prepare('UPDATE images SET relative_path = ? WHERE id = ?').run('Synthetic/w/.local-admission-attachments/01.jpg', cGood.indexed.imageId);
+    expect(isFulfilled()).toBe(0);
+    db.prepare('UPDATE images SET relative_path = ? WHERE id = ?').run('Synthetic/w/_未支持格式原件/01.jpg', cGood.indexed.imageId);
+    expect(isFulfilled()).toBe(0);
+    db.prepare('UPDATE images SET relative_path = ? WHERE id = ?').run(origRelPath, cGood.indexed.imageId);
+    expect(isFulfilled()).toBe(1);
+    db.prepare('UPDATE folders SET volume_id = 2 WHERE id = ?').run(cGood.indexed.workFolderId);
+    expect(isFulfilled()).toBe(0);
   });
 });

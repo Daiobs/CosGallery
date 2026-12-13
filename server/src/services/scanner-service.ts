@@ -3357,6 +3357,27 @@ class ScannerService {
         const verifiedIdx = verifiedWorkRelativePaths.lastIndexOf(workRelativePath);
         if (verifiedIdx >= 0) verifiedWorkRelativePaths.splice(verifiedIdx, 1);
       }
+      if (deferredCrossWorkMoves.length > 0 && (workExcludedAfterScan || context.protectionIndex)) {
+        const workPrefix = `${workRelativePath}/`;
+        for (let idx = deferredCrossWorkMoves.length - 1; idx >= 0; idx -= 1) {
+          const move = deferredCrossWorkMoves[idx]!;
+          const normalizedInputPath = normalizePath(move.input.relativePath);
+          const normalizedFilePath = normalizePath(move.file.relativePath);
+          const targetsExcludedWork =
+            workExcludedAfterScan
+            && ((result.folder !== null && move.input.folderId === result.folder.id)
+              || normalizedInputPath.startsWith(workPrefix)
+              || normalizedFilePath.startsWith(workPrefix));
+          const targetsExcludedFile = Boolean(
+            context.protectionIndex
+            && (context.protectionIndex.isExcludedDiscoveredFile(move.input.relativePath)
+              || context.protectionIndex.isExcludedDiscoveredFile(move.file.relativePath))
+          );
+          if (targetsExcludedWork || targetsExcludedFile) {
+            deferredCrossWorkMoves.splice(idx, 1);
+          }
+        }
+      }
       const effectiveDiscoveredFiles = workExcludedAfterScan
         ? []
         : context.protectionIndex
@@ -3481,6 +3502,50 @@ class ScannerService {
       }
     };
 
+    const pruneExcludedDeferredState = (): void => {
+      if (!context.protectionIndex) {
+        return;
+      }
+      context.protectionIndex.ensureFresh();
+      const prunedMoveImageIds = new Set<number>();
+      for (let idx = deferredCrossWorkMoves.length - 1; idx >= 0; idx -= 1) {
+        const move = deferredCrossWorkMoves[idx]!;
+        if (
+          context.protectionIndex.isExcludedDiscoveredFile(move.input.relativePath)
+          || context.protectionIndex.isExcludedDiscoveredFile(move.file.relativePath)
+        ) {
+          prunedMoveImageIds.add(move.input.id);
+          deferredCrossWorkMoves.splice(idx, 1);
+        }
+      }
+      for (let idx = expectedPostTopology.length - 1; idx >= 0; idx -= 1) {
+        const entry = expectedPostTopology[idx]!;
+        if (this.isManagedGalleryPath(entry.sourcePath, context.volumeId, context.protectionIndex)) {
+          expectedPostTopology.splice(idx, 1);
+          const activeIdx = activeWorkPaths.indexOf(entry.sourcePath);
+          if (activeIdx >= 0) activeWorkPaths.splice(activeIdx, 1);
+          const postAbsenceIdx = activeWorkPathsForPostAbsence.indexOf(entry.sourcePath);
+          if (postAbsenceIdx >= 0) activeWorkPathsForPostAbsence.splice(postAbsenceIdx, 1);
+          const verifiedIdx = verifiedWorkRelativePaths.indexOf(entry.sourcePath);
+          if (verifiedIdx >= 0) verifiedWorkRelativePaths.splice(verifiedIdx, 1);
+          continue;
+        }
+        if (prunedMoveImageIds.size > 0) {
+          const remainingItems = entry.items.filter((item) => !prunedMoveImageIds.has(item.imageId));
+          if (remainingItems.length === 0) {
+            expectedPostTopology.splice(idx, 1);
+          } else if (remainingItems.length !== entry.items.length) {
+            entry.items = remainingItems.map((item, pos) => ({
+              imageId: item.imageId,
+              position: pos + 1
+            }));
+            entry.postType = entry.items.length > 1 ? 'carousel' : 'single';
+          }
+        }
+      }
+    };
+    pruneExcludedDeferredState();
+
     if (deferredCrossWorkMoves.length > 0) {
       // Stage cross-work move commits atomically with topology preflight so any topology rejection
       // (e.g. POST_ITEM_ACTIVE_OWNER_CONFLICT, LEGACY_POST_SPLIT_REQUIRES_REVIEW, LEGACY_POST_SPLIT_CROSS_CREATOR)
@@ -3513,6 +3578,9 @@ class ScannerService {
       let txFinalized = false;
       let committedMovesImmediately = false;
       try {
+        // Re-verify protection index inside BEGIN IMMEDIATE so a concurrent Work removal or
+        // single-image trash committed right before lock acquisition cannot resurrect via move.
+        pruneExcludedDeferredState();
         const movedImageIds = new Set<number>();
         for (const move of deferredCrossWorkMoves) {
           this.applyPreparedImageWrite(move);
@@ -3621,6 +3689,26 @@ class ScannerService {
             creatorPath: sourceFolder.relativePath,
             retiredLegacyPostIds: dryRun.affectedLegacyPosts.map((post) => post.id),
             apply: () => {
+              if (context.protectionIndex) {
+                context.protectionIndex.ensureFresh();
+                const excludedMove = deferredCrossWorkMoves.find(
+                  (move) =>
+                    context.protectionIndex!.isExcludedDiscoveredFile(move.input.relativePath)
+                    || context.protectionIndex!.isExcludedDiscoveredFile(move.file.relativePath)
+                );
+                const excludedEntry = expectedPostTopology.find((entry) =>
+                  this.isManagedGalleryPath(entry.sourcePath, context.volumeId, context.protectionIndex)
+                );
+                if (excludedMove || excludedEntry) {
+                  throw new CreatorWorkPostTopologyError(
+                    {
+                      code: 'LEGACY_POST_SPLIT_CONCURRENT_CHANGE',
+                      message: `Protected work or media exclusion changed before deferred cross-work move commit (${excludedMove?.input.relativePath ?? excludedEntry?.sourcePath ?? sourceFolder.relativePath})`
+                    },
+                    dryRun
+                  );
+                }
+              }
               const currentPreMoveRevision = this.computeCreatorTopologyPreMoveRevision(
                 databaseManager.connection,
                 ownerFolder.id,

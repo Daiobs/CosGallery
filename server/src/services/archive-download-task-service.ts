@@ -378,7 +378,7 @@ export class ArchiveDownloadTaskService {
            AND local_works.match_status='matched'
            AND ${localWorkHasUsableIndexedMediaSql('local_works', 'local_folders')}
            AND NOT EXISTS (SELECT 1 FROM archive_catalog_work_decisions manual WHERE manual.local_work_id=local_works.id)
-           AND NOT ${acquisitionHeldSql('source_works')}
+           AND NOT ${explicitAcquisitionHeldSql('source_works')}
          LIMIT 1`
       ).get(task.source_work_id, creatorId);
       if (!local) throw new RequestInputError('审核恢复的来源尚未关联到可用的精确本地作品，或存在人工决定需保留。');
@@ -414,19 +414,20 @@ export class ArchiveDownloadTaskService {
            claimed_by = NULL, claimed_at = NULL, last_error = NULL
        WHERE provider = ?
          AND status IN ('pending', 'claimed', 'failed', 'staged', 'downloaded')
-         AND source_work_id IN (
-           SELECT source_works.id
+         AND EXISTS (
+           SELECT 1
             FROM archive_catalog_source_works source_works
             JOIN archive_catalog_works works ON works.id = source_works.work_id
             JOIN archive_catalog_local_works local_works ON local_works.work_id = source_works.work_id
             JOIN archive_catalog_local_creator_folders local_folders
               ON local_folders.id = local_works.local_creator_folder_id
-            WHERE local_works.is_active = 1
+            WHERE source_works.id = archive_catalog_download_tasks.source_work_id
+              AND local_works.is_active = 1
               AND local_works.match_status = 'matched'
               AND local_folders.creator_id = works.creator_id
               AND ${localWorkHasUsableIndexedMediaSql('local_works', 'local_folders')}
               AND NOT EXISTS (SELECT 1 FROM archive_catalog_work_decisions manual WHERE manual.local_work_id=local_works.id)
-              AND NOT ${acquisitionHeldSql('source_works')}
+              AND NOT ${explicitAcquisitionHeldSql('source_works')}
               AND EXISTS (SELECT 1 FROM archive_catalog_creators active_creator WHERE active_creator.id=works.creator_id AND active_creator.is_active=1)
               AND local_folders.is_active = 1
               ${creatorFilter}

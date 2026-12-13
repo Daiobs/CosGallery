@@ -22,6 +22,40 @@ const localWorkExpectedPathSql = (l: string, f: string) => {
   ELSE ${folderRel} || '/' || ${workRel}
  END)`;
 };
+const localWorkChildPathSql = (l: string, f: string) => {
+ const folderRel = normalizedPathSql(`${f}.relative_path`);
+ const workRel = normalizedPathSql(`${l}.relative_path`);
+ return `(CASE
+  WHEN ${folderRel}='' THEN ${workRel}
+  WHEN ${workRel}='' THEN ''
+  WHEN length(${workRel})>length(${folderRel}) AND ${pathFoldSql(`substr(${workRel},1,length(${folderRel})+1)`)}=${pathFoldSql(`${folderRel} || '/'`)} THEN substr(${workRel},length(${folderRel})+2)
+  ELSE ${workRel}
+ END)`;
+};
+const pathVariantsListItemsSql = (expr: string, includeCaseVariants: boolean) => {
+ const base = [
+  expr,
+  `${expr} || '/'`,
+  `'/' || ${expr}`,
+  `'/' || ${expr} || '/'`,
+  `replace(${expr}, '/', char(92))`,
+  `replace(${expr}, '/', char(92)) || char(92)`,
+  `char(92) || replace(${expr}, '/', char(92))`
+ ];
+ if (includeCaseVariants) {
+  base.push(
+   `lower(${expr})`,
+   `lower(${expr}) || '/'`,
+   `replace(lower(${expr}), '/', char(92))`,
+   `upper(${expr})`,
+   `replace(upper(${expr}), '/', char(92))`
+  );
+ }
+ return base.join(',');
+};
+const pathVariantsSql = (expr: string, includeCaseVariants = true) => `(${pathVariantsListItemsSql(expr, includeCaseVariants)})`;
+const competingLocalRelativePathVariantsSql = (childExpr: string, expectedExpr: string) =>
+ `(${pathVariantsListItemsSql(childExpr, true)},${pathVariantsListItemsSql(expectedExpr, true)})`;
 const postHasActiveIndexedMediaSql = (p: string, f: string) => `EXISTS (SELECT 1 FROM post_items usable_item
  CROSS JOIN images usable_image ON usable_image.id=usable_item.image_id
  JOIN folders usable_media_folder ON usable_media_folder.id=usable_image.folder_id
@@ -38,29 +72,33 @@ const postHasActiveIndexedMediaSql = (p: string, f: string) => `EXISTS (SELECT 1
  * An explicit `post_id` must resolve to an active, non-trashed, same-volume Post with active non-deleted media.
  * A historical replica with `post_id IS NULL` is valid if and ONLY if it resolves to a unique,
  * same-creator, same-volume active Post at the exact normalized path with active non-deleted media.
+ *
+ * All historical lookups are index-backed (`sqlite_autoindex_posts_1`, `idx_folders_volume_role`,
+ * `idx_catalog_folder_gallery`, `idx_archive_local_work_post`, `sqlite_autoindex_archive_catalog_local_works_1`)
+ * so 40%+ `post_id IS NULL` production DBs never suffer O(M^2) per-creator scans inside write locks.
  */
 export const localWorkHasUsableIndexedMediaSql = (l: string, f: string) => {
  const expectedPath = localWorkExpectedPathSql(l, f);
+ const expectedChild = localWorkChildPathSql(l, f);
  const creatorFolderRel = normalizedPathSql(`${f}.relative_path`);
+ const winFold = process.platform === 'win32';
  const legacyPostExistsSql = (folderPredicateSql: string) => `EXISTS (SELECT 1 FROM folders legacy_post_folder
-   CROSS JOIN posts legacy_post ON legacy_post.folder_id=legacy_post_folder.id
+   CROSS JOIN posts legacy_post ON +legacy_post.folder_id=legacy_post_folder.id
    WHERE ${folderPredicateSql}
-   AND legacy_post.is_deleted=0 AND legacy_post.deleted_at IS NULL AND legacy_post.is_trashed=0
+   AND legacy_post.source_path IN ${pathVariantsSql(expectedPath, winFold)}
+   AND +legacy_post.is_deleted=0 AND legacy_post.deleted_at IS NULL AND +legacy_post.is_trashed=0
    AND ${pathFoldSql(normalizedPathSql('legacy_post.source_path'))}=${pathFoldSql(expectedPath)}
-   AND NOT EXISTS (SELECT 1 FROM posts dup_post
-    WHERE dup_post.folder_id=legacy_post.folder_id AND dup_post.id<>legacy_post.id
-    AND dup_post.is_deleted=0 AND dup_post.deleted_at IS NULL AND dup_post.is_trashed=0
-    AND lower(${normalizedPathSql('dup_post.source_path')})=lower(${expectedPath}))
    AND NOT EXISTS (SELECT 1 FROM posts alt_post
     CROSS JOIN folders alt_folder ON alt_folder.id=alt_post.folder_id
-    WHERE alt_post.source_path IN (${expectedPath},replace(${expectedPath},'/',char(92)),${expectedPath}||'/','/'||${expectedPath},lower(${expectedPath}),upper(${expectedPath}))
+    WHERE alt_post.source_path IN ${pathVariantsSql(expectedPath, true)}
     AND alt_post.id<>legacy_post.id AND alt_folder.volume_id=${f}.volume_id
     AND +alt_post.is_deleted=0 AND alt_post.deleted_at IS NULL AND +alt_post.is_trashed=0)
    AND NOT EXISTS (SELECT 1 FROM archive_catalog_local_works claimed_local
     WHERE claimed_local.post_id=legacy_post.id AND claimed_local.id<>${l}.id)
    AND NOT EXISTS (SELECT 1 FROM archive_catalog_local_works competing_local
-    WHERE competing_local.local_creator_folder_id=${f}.id AND competing_local.is_active=1 AND competing_local.id<>${l}.id
-    AND lower(${localWorkExpectedPathSql('competing_local', f)})=lower(${expectedPath}))
+    WHERE competing_local.local_creator_folder_id=${f}.id
+    AND competing_local.relative_path IN ${competingLocalRelativePathVariantsSql(expectedChild, expectedPath)}
+    AND +competing_local.is_active=1 AND competing_local.id<>${l}.id)
    AND ${postHasActiveIndexedMediaSql('legacy_post', f)})`;
  return `((${l}.post_id IS NOT NULL AND EXISTS (SELECT 1 FROM posts explicit_post
   JOIN folders explicit_post_folder ON explicit_post_folder.id=explicit_post.folder_id
@@ -82,15 +120,20 @@ export const localWorkHasUsableIndexedMediaSql = (l: string, f: string) => {
       AND other_cf.creator_id IS NOT NULL AND other_cf.creator_id<>${f}.creator_id)`
   )})
    OR (${f}.gallery_folder_id IS NULL AND ${creatorFolderRel}<>'' AND ${legacyPostExistsSql(
-    `legacy_post_folder.role='normal' AND legacy_post_folder.volume_id=${f}.volume_id
+    `legacy_post_folder.volume_id=${f}.volume_id AND legacy_post_folder.role='normal'
+     AND legacy_post_folder.folder_path IN ${pathVariantsSql(creatorFolderRel, winFold)}
      AND ${pathFoldSql(normalizedPathSql('legacy_post_folder.folder_path'))}=${pathFoldSql(creatorFolderRel)}
      AND (SELECT COUNT(*) FROM folders dup_cf
-      WHERE dup_cf.role='normal' AND dup_cf.volume_id=${f}.volume_id
-      AND lower(${normalizedPathSql('dup_cf.folder_path')})=lower(${creatorFolderRel}))=1
-     AND NOT EXISTS (SELECT 1 FROM archive_catalog_local_creator_folders other_cf
-      WHERE other_cf.is_active=1 AND other_cf.id<>${f}.id
-      AND ((other_cf.gallery_folder_id=legacy_post_folder.id AND (other_cf.creator_id IS NULL OR other_cf.creator_id<>${f}.creator_id))
-       OR (other_cf.volume_id=${f}.volume_id AND lower(${normalizedPathSql('other_cf.relative_path')})=lower(${creatorFolderRel}))))`
+      WHERE dup_cf.volume_id=${f}.volume_id AND dup_cf.role='normal'
+      AND dup_cf.folder_path IN ${pathVariantsSql(creatorFolderRel, true)})=1
+     AND NOT EXISTS (SELECT 1 FROM archive_catalog_local_creator_folders other_cf_gallery
+      WHERE other_cf_gallery.gallery_folder_id=legacy_post_folder.id
+      AND other_cf_gallery.is_active=1 AND other_cf_gallery.id<>${f}.id
+      AND (other_cf_gallery.creator_id IS NULL OR other_cf_gallery.creator_id<>${f}.creator_id))
+     AND NOT EXISTS (SELECT 1 FROM archive_catalog_local_creator_folders other_cf_path
+      WHERE other_cf_path.volume_id=${f}.volume_id
+      AND other_cf_path.relative_path IN ${pathVariantsSql(creatorFolderRel, true)}
+      AND other_cf_path.is_active=1 AND other_cf_path.id<>${f}.id)`
   )}))))`;
 };
 export const localRelativePathSql = (l: string) => `COALESCE(
@@ -141,7 +184,12 @@ export const fulfillmentValidSql = (s: string) => `EXISTS (SELECT 1 FROM archive
  WHERE fulfilled.source_work_id=${s}.id AND fulfilled.work_id=${s}.work_id
  AND fulfilled.state='active' AND accepted.state='active' AND accepted.kind='accept_version'
  AND accepted_local.is_active=1 AND accepted_folder.is_active=1 AND accepted_local.work_id=${s}.work_id
- AND EXISTS (SELECT 1 FROM posts accepted_post CROSS JOIN post_items accepted_item ON accepted_item.post_id=accepted_post.id CROSS JOIN images accepted_image ON accepted_image.id=accepted_item.image_id WHERE accepted_post.id=accepted_local.post_id AND accepted_post.is_deleted=0 AND accepted_post.deleted_at IS NULL AND accepted_post.is_trashed=0 AND accepted_image.is_deleted=0 AND accepted_image.deleted_at IS NULL AND accepted_image.is_trashed=0 AND NOT EXISTS (SELECT 1 FROM media_trash_entries accepted_trash WHERE accepted_trash.image_id=accepted_image.id AND accepted_trash.active=1))
+ AND EXISTS (SELECT 1 FROM posts accepted_post
+  JOIN folders accepted_post_folder ON accepted_post_folder.id=accepted_post.folder_id
+  WHERE accepted_post.id=accepted_local.post_id
+  AND accepted_post_folder.volume_id=accepted_folder.volume_id
+  AND accepted_post.is_deleted=0 AND accepted_post.deleted_at IS NULL AND accepted_post.is_trashed=0
+  AND ${postHasActiveIndexedMediaSql('accepted_post', 'accepted_folder')})
  AND NOT ${workRemovedSql(`${s}.work_id`)}
  AND fulfilled.source_snapshot_json=${sourceVersionSql(s)} AND ${localVersionMatchesSql(authorizedLocalVersionSql('fulfilled'), 'accepted_local')})`;
 export const legacyLocalCoverageSql = (s: string) => `EXISTS (SELECT 1 FROM archive_catalog_local_works legacy_local
@@ -163,14 +211,23 @@ export const explicitAcquisitionHeldSql = (s: string) => `(${workRemovedSql(`${s
  WHERE title_folder.creator_id=(SELECT creator_id FROM archive_catalog_works WHERE id=${s}.work_id)
  AND title_folder.is_active=1 AND title_local.is_active=1 AND title_local.work_id IS NULL
  AND title_local.match_status='ambiguous' AND title_candidate.value=${s}.work_id))`;
-/** An active matched directory with insufficient indexed media is a review hold, never an automatic re-download. */
-export const insufficientLocalMediaHoldSql = (s: string) => `(EXISTS (SELECT 1 FROM archive_catalog_local_works insufficient_local
+/**
+ * An active matched directory with insufficient indexed media is a review hold, never an automatic re-download.
+ * Evaluates `localWorkHasUsableIndexedMediaSql` AT MOST ONCE per matched active local work row:
+ * state 1 = insufficient media, state 2 = usable media without manual decision (legacy coverage vetoes hold),
+ * state 0 = usable media with manual decision. `MAX(state) = 1` iff at least one insufficient row exists AND
+ * no row satisfies `legacyLocalCoverageSql`.
+ */
+export const insufficientLocalMediaHoldSql = (s: string) => `(COALESCE((SELECT MAX(CASE
+  WHEN NOT ${localWorkHasUsableIndexedMediaSql('insufficient_local', 'insufficient_folder')} THEN 1
+  WHEN NOT EXISTS (SELECT 1 FROM archive_catalog_work_decisions manual_decision WHERE manual_decision.local_work_id=insufficient_local.id) THEN 2
+  ELSE 0
+ END)
+ FROM archive_catalog_local_works insufficient_local
  JOIN archive_catalog_local_creator_folders insufficient_folder ON insufficient_folder.id=insufficient_local.local_creator_folder_id
  WHERE insufficient_local.work_id=${s}.work_id AND insufficient_local.is_active=1 AND insufficient_folder.is_active=1
  AND insufficient_local.match_status='matched'
- AND insufficient_folder.creator_id=(SELECT creator_id FROM archive_catalog_works WHERE id=${s}.work_id)
- AND NOT ${localWorkHasUsableIndexedMediaSql('insufficient_local', 'insufficient_folder')})
- AND NOT ${legacyLocalCoverageSql(s)})`;
+ AND insufficient_folder.creator_id=(SELECT creator_id FROM archive_catalog_works WHERE id=${s}.work_id)), 0) = 1)`;
 /** A revoked/changed acceptance or an active matched directory with insufficient indexed media is a review hold, never an automatic re-download. */
 export const acquisitionHeldSql = (s: string) => `(${explicitAcquisitionHeldSql(s)} OR ${insufficientLocalMediaHoldSql(s)})`;
 // Missing coverage and permission to acquire are separate: stale/revoked
@@ -232,7 +289,7 @@ export class ArchiveLocalFulfillmentService {
     const resolvedLocalDir = this.resolveVerifiedLocalDirectoryPath(local);
     if(!existsSync(resolvedLocalDir) || lstatSync(resolvedLocalDir).isSymbolicLink() || !statSync(resolvedLocalDir).isDirectory()) throw new Error('接受版本的本地目录不可用。');
    }
-   if(!local.post_id || !this.database.prepare(`SELECT 1 FROM posts p JOIN post_items pi ON pi.post_id=p.id JOIN images i ON i.id=pi.image_id WHERE p.id=? AND p.is_deleted=0 AND p.deleted_at IS NULL AND p.is_trashed=0 AND i.is_deleted=0 AND i.deleted_at IS NULL AND i.is_trashed=0 AND i.media_type IN ('image','video') AND NOT EXISTS (SELECT 1 FROM media_trash_entries m WHERE m.image_id=i.id AND m.active=1) LIMIT 1`).get(local.post_id)) throw new Error('本地副本尚未完成真实媒体索引，不能接受为空作品。');
+   if(!local.post_id || !this.database.prepare(`SELECT 1 FROM posts p JOIN folders pf ON pf.id=p.folder_id JOIN archive_catalog_local_creator_folders f ON f.id=? WHERE p.id=? AND pf.volume_id=f.volume_id AND p.is_deleted=0 AND p.deleted_at IS NULL AND p.is_trashed=0 AND ${postHasActiveIndexedMediaSql('p', 'f')} LIMIT 1`).get(local.local_creator_folder_id, local.post_id)) throw new Error('本地副本尚未完成真实媒体索引，不能接受为空作品。');
    const identity=this.database.prepare(`SELECT id FROM archive_catalog_work_decisions WHERE work_id=? AND local_work_id=? AND state='active' AND kind IN ('same_work','manual','local_only','source_mapping')`).get(local.work_id,local.id);
    if(!identity) throw new Error('需要未撤销的明确作品身份决定。');
    const payload=JSON.stringify({sourceWorkId:source.id,localWorkId:local.id,taskIds:[...new Set(options.taskIds)].sort((a,b)=>a-b),source:source.snapshot,local:local.snapshot});
