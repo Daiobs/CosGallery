@@ -9,6 +9,7 @@ import {
   resolveNearestRealPath
 } from '../db/database-open-guard.js';
 import {
+  clearProcessStartTimeCache,
   getCurrentProcessIdentity,
   inspectLockOwnerLiveness,
   type IsLockOwnerAliveOptions,
@@ -26,8 +27,9 @@ export const DEFAULT_SERVER_LOCK_RACE_POLL_INTERVAL_MS = 25;
 const OWNER_FILENAME = 'owner.json';
 const REAPER_DIR_NAME = '.reaper';
 const MAX_ACQUIRE_ATTEMPTS = 4;
-const RENAME_RETRY_COUNT = 3;
-const RENAME_RETRY_DELAY_MS = 25;
+const RENAME_RETRY_DELAYS_MS = [25, 50, 100, 150, 200, 250] as const;
+const PRIOR_BOOT_MARGIN_MS = 60_000;
+const UNKNOWN_PROBE_RETRY_DELAY_MS = 150;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
 
 export type ServerInstanceLockErrorCode =
@@ -80,7 +82,10 @@ export interface ServerInstanceLockPaths {
   databasePathHash: string;
 }
 
-export type ServerLockLivenessOptions = Omit<IsLockOwnerAliveOptions, 'staleAfterMs'>;
+export interface ServerLockLivenessOptions extends Omit<IsLockOwnerAliveOptions, 'staleAfterMs'> {
+  /** Override host OS boot epoch timestamp (ms) for deterministic prior-boot liveness testing. */
+  bootTimeMs?: number;
+}
 
 export interface AcquireServerInstanceLockOptions {
   databasePath: string;
@@ -282,12 +287,38 @@ function parseReaperOwner(rawText: string): ReaperOwnerDescriptor | null {
 }
 
 function evaluateDescriptorLiveness(
-  owner: LockOwnerDescriptor & { hostname: string; processStartTimeMs: number; pid: number },
+  owner: LockOwnerDescriptor & {
+    hostname: string;
+    processStartTimeMs: number;
+    pid: number;
+    acquiredAt?: string | null;
+    heartbeatAt?: string | null;
+  },
   livenessOptions: ServerLockLivenessOptions = {}
 ): { state: 'provably_dead' | 'alive' | 'unknown'; reason: string } {
   const currentHostname = livenessOptions.currentHostname ?? os.hostname();
   if (owner.hostname !== currentHostname) {
     return { state: 'unknown', reason: 'different_host' };
+  }
+
+  // Cross-reboot provably-dead detection: if BOTH the recorded process start time and
+  // latest recorded heartbeat precede this OS boot (with 60s clock-skew margin), the
+  // previous server instance cannot have survived the reboot even if its PID was later
+  // reassigned to an elevated/system service (e.g. Windows svchost.exe / System PID 4).
+  const nowMs = livenessOptions.nowMs ?? Date.now();
+  const bootTimeMs =
+    livenessOptions.bootTimeMs !== undefined ? livenessOptions.bootTimeMs : nowMs - os.uptime() * 1000;
+  const heartbeatMs = typeof owner.heartbeatAt === 'string' ? Date.parse(owner.heartbeatAt) : Number.NaN;
+  const acquiredMs = typeof owner.acquiredAt === 'string' ? Date.parse(owner.acquiredAt) : Number.NaN;
+  const latestActivityMs = Number.isFinite(heartbeatMs) ? heartbeatMs : acquiredMs;
+  if (
+    Number.isFinite(bootTimeMs) &&
+    bootTimeMs > 0 &&
+    owner.processStartTimeMs < bootTimeMs - PRIOR_BOOT_MARGIN_MS &&
+    Number.isFinite(latestActivityMs) &&
+    latestActivityMs < bootTimeMs - PRIOR_BOOT_MARGIN_MS
+  ) {
+    return { state: 'provably_dead', reason: 'prior_boot' };
   }
 
   const liveness = inspectLockOwnerLiveness(owner, {
@@ -300,7 +331,7 @@ function evaluateDescriptorLiveness(
   if (liveness.reason === 'dead' || liveness.reason === 'stale_pid_reused') {
     return { state: 'provably_dead', reason: liveness.reason };
   }
-  if (liveness.reason === 'unknown_permission') {
+  if (liveness.reason === 'unknown_permission' || liveness.reason === 'unknown_probe') {
     return { state: 'unknown', reason: liveness.reason };
   }
   return { state: 'alive', reason: liveness.reason };
@@ -319,6 +350,26 @@ function writeJsonFileAtomically(directory: string, targetPath: string, tempPref
       // Best-effort cleanup of temp file.
     }
     throw error;
+  }
+}
+
+function assertRawDatabasePathAncestorsSafe(rawDatabasePath: string): void {
+  const resolvedRawDbPath = path.resolve(rawDatabasePath);
+  const rawDbDir = path.dirname(resolvedRawDbPath);
+  try {
+    assertNoSymlinkOrJunction(rawDbDir, 'Database directory');
+    assertNoSymlinkOrJunction(resolvedRawDbPath, 'Database file path');
+  } catch (error) {
+    if (error instanceof DatabaseOpenGuardError && error.code === 'DATABASE_UNSAFE_SYMLINK') {
+      throw new ServerInstanceLockError(
+        'SERVER_DB_OWNERSHIP_UNSAFE_PATH',
+        'Configured persistent database directory or path traverses a symlink or NTFS junction. Refusing startup.'
+      );
+    }
+    throw new ServerInstanceLockError(
+      'SERVER_DB_OWNERSHIP_IO_ERROR',
+      'Configured persistent database directory could not be verified before acquiring server ownership lock.'
+    );
   }
 }
 
@@ -536,15 +587,16 @@ function tryCleanupDeadReaperDir(
 
 async function renameWithWindowsTransientRetry(sourcePath: string, targetPath: string): Promise<void> {
   let lastError: unknown;
-  for (let attempt = 0; attempt < RENAME_RETRY_COUNT; attempt++) {
+  const maxAttempts = RENAME_RETRY_DELAYS_MS.length + 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
       fs.renameSync(sourcePath, targetPath);
       return;
     } catch (error) {
       lastError = error;
       const code = getErrnoCode(error);
-      if ((code === 'EPERM' || code === 'EBUSY') && attempt + 1 < RENAME_RETRY_COUNT) {
-        await sleepMs(RENAME_RETRY_DELAY_MS);
+      if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < RENAME_RETRY_DELAYS_MS.length) {
+        await sleepMs(RENAME_RETRY_DELAYS_MS[attempt]!);
         continue;
       }
       throw error;
@@ -614,7 +666,7 @@ async function reclaimStaleLockDir(
       }
       throw new ServerInstanceLockError(
         'SERVER_DB_OWNERSHIP_UNKNOWN',
-        `Stale server ownership lock has an unverified reclaim marker for persistent database (db=${dbHashPrefix}); refusing takeover.`
+        `Stale server ownership lock (${path.basename(paths.lockDir)}) has an unverified reclaim marker for persistent database (db=${dbHashPrefix}); refusing takeover.`
       );
     }
   }
@@ -679,6 +731,20 @@ export function inspectServerInstanceLock(
   databasePath: string,
   livenessOptions: ServerLockLivenessOptions = {}
 ): ServerInstanceLockInspection {
+  try {
+    assertRawDatabasePathAncestorsSafe(databasePath);
+  } catch (error) {
+    const paths = resolveServerInstanceLockPaths(databasePath);
+    return {
+      exists: true,
+      lockDir: paths.lockDir,
+      ownerFilePath: paths.ownerFilePath,
+      databasePathHash: paths.databasePathHash,
+      owner: null,
+      state: 'unsafe_path',
+      reason: error instanceof Error ? error.message : 'database path contains symlink or junction'
+    };
+  }
   const paths = resolveServerInstanceLockPaths(databasePath);
   const observation = readLockObservationOnce(paths.lockDir, paths.ownerFilePath);
 
@@ -750,8 +816,12 @@ export async function acquireServerInstanceLock(
     return createNoopLockHandle();
   }
 
+  // Verify the raw configured DB directory & path BEFORE resolveNearestRealPath dereferences any symlink/junction.
+  assertRawDatabasePathAncestorsSafe(options.databasePath);
+
   const paths = resolveServerInstanceLockPaths(options.databasePath);
   const dbHashPrefix = paths.databasePathHash.slice(0, 12);
+  const lockDirBaseName = path.basename(paths.lockDir);
   assertSafeLockAncestors(paths.dbDir, paths.lockDir, dbHashPrefix);
 
   const livenessOptions = options.livenessOptions ?? {};
@@ -822,11 +892,17 @@ export async function acquireServerInstanceLock(
       if (observation.kind === 'unreadable_or_invalid') {
         throw new ServerInstanceLockError(
           'SERVER_DB_OWNERSHIP_UNKNOWN',
-          `Existing server ownership lock for persistent database (db=${dbHashPrefix}) cannot be verified (${observation.detail}). Refusing automatic takeover to protect active tasks.`
+          `Existing server ownership lock (${lockDirBaseName}) for persistent database (db=${dbHashPrefix}) cannot be verified (${observation.detail}). Refusing automatic takeover to protect active tasks.`
         );
       }
 
-      const verdict = evaluateDescriptorLiveness(observation.owner, livenessOptions);
+      let verdict = evaluateDescriptorLiveness(observation.owner, livenessOptions);
+      if (verdict.state === 'unknown' && verdict.reason === 'unknown_probe') {
+        // Bounded single retry for transient cold-boot process start-time probe timeouts.
+        clearProcessStartTimeCache();
+        await sleepMs(UNKNOWN_PROBE_RETRY_DELAY_MS);
+        verdict = evaluateDescriptorLiveness(observation.owner, livenessOptions);
+      }
       if (verdict.state === 'alive') {
         const portLabel = observation.owner.port ? `, port=${observation.owner.port}` : '';
         throw new ServerInstanceLockError(
@@ -839,7 +915,7 @@ export async function acquireServerInstanceLock(
       if (verdict.state === 'unknown') {
         throw new ServerInstanceLockError(
           'SERVER_DB_OWNERSHIP_UNKNOWN',
-          `Existing server ownership lock (pid=${observation.owner.pid}, db=${dbHashPrefix}) cannot be proven dead (reason=${verdict.reason}). Refusing automatic takeover to protect active tasks.`,
+          `Existing server ownership lock (${lockDirBaseName}, pid=${observation.owner.pid}, db=${dbHashPrefix}) cannot be proven dead (reason=${verdict.reason}). Refusing automatic takeover to protect active tasks.`,
           observation.owner
         );
       }

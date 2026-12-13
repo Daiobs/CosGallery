@@ -8,7 +8,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { initializePersistentDatabase } from '../src/db/init-database.js';
 import {
@@ -763,20 +763,30 @@ describe('ServerInstanceLock unit hardening (Test 6: PID reuse, unknown/corrupt 
       code: 'SERVER_DB_OWNERSHIP_UNKNOWN'
     });
 
-    // 6. Existing alive PID with unprobeable start time & very old heartbeat -> STILL FAIL CLOSED (never expire by heartbeat age).
-    await expect(
-      acquireServerInstanceLock({
+    // 6. Existing alive PID with unprobeable start time -> FAIL CLOSED with SERVER_DB_OWNERSHIP_UNKNOWN (after 1 bounded retry) and include lock dir name!
+    let probeCount = 0;
+    let unknownErr: unknown;
+    try {
+      await acquireServerInstanceLock({
         databasePath: dbPath,
         heartbeatIntervalMs: 0,
         raceRetryWindowMs: 40,
         livenessOptions: {
           checkPidExists: () => 'alive',
-          probeStartTime: () => null
+          probeStartTime: () => {
+            probeCount += 1;
+            return null;
+          }
         }
-      })
-    ).rejects.toMatchObject({
-      code: 'SERVER_DB_OWNERSHIP_CONFLICT'
+      });
+    } catch (error) {
+      unknownErr = error;
+    }
+    expect(unknownErr).toMatchObject({
+      code: 'SERVER_DB_OWNERSHIP_UNKNOWN'
     });
+    expect((unknownErr as Error).message).toContain('.cosgallery-server-owner.lock');
+    expect(probeCount).toBe(2);
 
     // 7. Non-directory file at lock path -> FAIL CLOSED (SERVER_DB_OWNERSHIP_UNSAFE_PATH).
     await fs.rm(paths.lockDir, { recursive: true, force: true });
@@ -1088,4 +1098,221 @@ describe('ServerInstanceLock unit hardening (Test 6: PID reuse, unknown/corrupt 
     });
     expect(await fs.readFile(path.join(outsideTarget, 'sentinel.txt'), 'utf8')).toBe('keep');
   });
+
+  it('[PR51-P2-1] rejects symlink/NTFS junction DB_DIR itself BEFORE resolveNearestRealPath dereferences it', async () => {
+    const root = await makeTempDir('cosgallery-lock-dbdir-link-');
+    const realDbDir = path.join(root, 'real-db');
+    const linkDbDir = path.join(root, 'link-db');
+    await fs.mkdir(realDbDir, { recursive: true });
+    await fs.writeFile(path.join(realDbDir, 'gallery.sqlite'), '');
+    await fs.symlink(realDbDir, linkDbDir, process.platform === 'win32' ? 'junction' : 'dir');
+
+    const linkedDbPath = path.join(linkDbDir, 'gallery.sqlite');
+    await expect(
+      acquireServerInstanceLock({
+        databasePath: linkedDbPath,
+        heartbeatIntervalMs: 0,
+        raceRetryWindowMs: 30
+      })
+    ).rejects.toMatchObject({
+      code: 'SERVER_DB_OWNERSHIP_UNSAFE_PATH'
+    });
+    expect(inspectServerInstanceLock(linkedDbPath).state).toBe('unsafe_path');
+  });
+
+  it('[PR51-P1-2] treats prior-boot EPERM/unprobeable PID as provably_dead across Windows reboot, retries transient probe once, and keeps same-boot EPERM fail-closed', async () => {
+    const root = await makeTempDir('cosgallery-lock-reboot-');
+    const dbDir = path.join(root, 'db');
+    const dbPath = path.join(dbDir, 'gallery.sqlite');
+    await fs.mkdir(dbDir, { recursive: true });
+    await fs.writeFile(dbPath, '');
+    const paths = resolveServerInstanceLockPaths(dbPath);
+    await fs.mkdir(paths.lockDir, { recursive: true });
+
+    const nowMs = Date.now();
+    const bootTimeMs = nowMs - 300_000; // Host booted 5 minutes ago
+
+    // 1. Prior-boot owner (both processStartTimeMs and heartbeatAt strictly before bootTimeMs - 60s),
+    //    even if Windows 11 reassigned PID 1060 to svchost.exe (EPERM + probeStartTime=null) -> provably_dead('prior_boot') & reclaimed!
+    const priorBootOwner: ServerInstanceLockOwner = {
+      version: SERVER_INSTANCE_LOCK_VERSION,
+      role: SERVER_INSTANCE_LOCK_ROLE,
+      token: 'prior-boot-token',
+      pid: 1060,
+      processStartTimeMs: bootTimeMs - 3_600_000,
+      hostname: os.hostname(),
+      databasePathHash: paths.databasePathHash,
+      acquiredAt: new Date(bootTimeMs - 3_600_000).toISOString(),
+      heartbeatAt: new Date(bootTimeMs - 120_000).toISOString()
+    };
+    await fs.writeFile(paths.ownerFilePath, JSON.stringify(priorBootOwner), 'utf8');
+
+    const inspection = inspectServerInstanceLock(dbPath, {
+      nowMs,
+      bootTimeMs,
+      checkPidExists: () => 'eperm',
+      probeStartTime: () => null
+    });
+    expect(inspection.state).toBe('provably_dead');
+    expect(inspection.reason).toBe('prior_boot');
+
+    const reclaimed = await acquireServerInstanceLock({
+      databasePath: dbPath,
+      heartbeatIntervalMs: 0,
+      raceRetryWindowMs: 30,
+      livenessOptions: {
+        nowMs,
+        bootTimeMs,
+        checkPidExists: () => 'eperm',
+        probeStartTime: () => null
+      }
+    });
+    try {
+      expect(reclaimed.owner?.pid).toBe(process.pid);
+    } finally {
+      expect(reclaimed.release()).toBe(true);
+    }
+
+    // 2. Transient probe timeout on same-boot reused PID: attempt 1 returns null (unknown_probe), attempt 2 returns mismatched start time -> reclaimed!
+    await fs.mkdir(paths.lockDir, { recursive: true });
+    const sameBootOwner: ServerInstanceLockOwner = {
+      ...priorBootOwner,
+      token: 'same-boot-reused',
+      pid: 22222,
+      processStartTimeMs: bootTimeMs + 10_000,
+      acquiredAt: new Date(bootTimeMs + 10_000).toISOString(),
+      heartbeatAt: new Date(bootTimeMs + 15_000).toISOString()
+    };
+    await fs.writeFile(paths.ownerFilePath, JSON.stringify(sameBootOwner), 'utf8');
+
+    let calls = 0;
+    const retried = await acquireServerInstanceLock({
+      databasePath: dbPath,
+      heartbeatIntervalMs: 0,
+      raceRetryWindowMs: 30,
+      livenessOptions: {
+        nowMs,
+        bootTimeMs,
+        checkPidExists: () => 'alive',
+        probeStartTime: () => {
+          calls += 1;
+          return calls === 1 ? null : bootTimeMs + 120_000;
+        }
+      }
+    });
+    try {
+      expect(calls).toBe(2);
+      expect(retried.owner?.pid).toBe(process.pid);
+    } finally {
+      expect(retried.release()).toBe(true);
+    }
+  });
+
+  it('[PR51-P2-3] tolerates transient Windows EACCES/EBUSY/EPERM during stale lock rename reclaim', async () => {
+    const root = await makeTempDir('cosgallery-lock-eacces-');
+    const dbDir = path.join(root, 'db');
+    const dbPath = path.join(dbDir, 'gallery.sqlite');
+    await fs.mkdir(dbDir, { recursive: true });
+    await fs.writeFile(dbPath, '');
+    const paths = resolveServerInstanceLockPaths(dbPath);
+    await fs.mkdir(paths.lockDir, { recursive: true });
+
+    const deadOwner: ServerInstanceLockOwner = {
+      version: SERVER_INSTANCE_LOCK_VERSION,
+      role: SERVER_INSTANCE_LOCK_ROLE,
+      token: 'dead-eacces-token',
+      pid: 999993,
+      processStartTimeMs: Date.now() - 60_000,
+      hostname: os.hostname(),
+      databasePathHash: paths.databasePathHash,
+      acquiredAt: new Date(Date.now() - 60_000).toISOString(),
+      heartbeatAt: new Date(Date.now() - 60_000).toISOString()
+    };
+    await fs.writeFile(paths.ownerFilePath, JSON.stringify(deadOwner), 'utf8');
+
+    const realRename = fsSync.renameSync.bind(fsSync);
+    let injectedFailures = 0;
+    const renameSpy = vi.spyOn(fsSync, 'renameSync').mockImplementation((src, dest) => {
+      if (String(src) === paths.lockDir && injectedFailures < 3) {
+        injectedFailures += 1;
+        const code = injectedFailures === 1 ? 'EACCES' : injectedFailures === 2 ? 'EBUSY' : 'EPERM';
+        throw Object.assign(new Error(`transient ${code}`), { code });
+      }
+      return realRename(src, dest);
+    });
+
+    try {
+      const handle = await acquireServerInstanceLock({
+        databasePath: dbPath,
+        heartbeatIntervalMs: 0,
+        raceRetryWindowMs: 30,
+        livenessOptions: {
+          checkPidExists: () => 'dead'
+        }
+      });
+      try {
+        expect(injectedFailures).toBe(3);
+        expect(handle.owner?.pid).toBe(process.pid);
+      } finally {
+        expect(handle.release()).toBe(true);
+      }
+    } finally {
+      renameSpy.mockRestore();
+    }
+  });
+
+  it('[PR51-P1-1] blocks migrate.ts (pnpm start / pnpm migrate) with SERVER_DB_OWNERSHIP_CONFLICT while Server 1 holds the lock, then succeeds cleanly once released', async () => {
+    const root = await makeTempDir('cosgallery-migrate-lock-');
+    const port = await allocateEphemeralPort();
+    const env = buildIsolatedProductionEnv(root, port);
+    await fs.mkdir(env.DATA_ROOT!, { recursive: true });
+    await fs.mkdir(env.GALLERY_ROOT!, { recursive: true });
+    await fs.mkdir(env.DB_DIR!, { recursive: true });
+    const dbPath = path.join(env.DB_DIR!, 'gallery.sqlite');
+    initializePersistentDatabase({
+      databasePath: dbPath,
+      dataRoot: env.DATA_ROOT!,
+      thumbnailsDir: env.THUMBNAILS_DIR!,
+      previewsDir: env.PREVIEWS_DIR!
+    });
+
+    const lock = await acquireServerInstanceLock({
+      databasePath: dbPath,
+      host: '127.0.0.1',
+      port,
+      nodeEnv: 'production',
+      heartbeatIntervalMs: 0
+    });
+
+    const migrateScript = path.join(serverRoot, 'src', 'scripts', 'migrate.ts');
+    const stampPath = path.join(env.DB_DIR!, '.startup-validation-stamp.json');
+    try {
+      const blocked = spawnSync(process.execPath, ['--import', tsxLoader, migrateScript], {
+        cwd: serverRoot,
+        env,
+        encoding: 'utf8',
+        timeout: 25_000,
+        windowsHide: true
+      });
+      expect(blocked.status).not.toBe(0);
+      expect(`${blocked.stdout}\n${blocked.stderr}`).toContain('SERVER_DB_OWNERSHIP_CONFLICT');
+      // Must NOT have touched validation stamp or created backups while blocked!
+      expect(fsSync.existsSync(stampPath)).toBe(false);
+      expect(fsSync.existsSync(env.BACKUP_ROOT!)).toBe(false);
+    } finally {
+      expect(lock.release()).toBe(true);
+    }
+
+    // Once Server 1 releases the lock, migrate.ts acquires, validates, and cleanly releases the lock!
+    const allowed = spawnSync(process.execPath, ['--import', tsxLoader, migrateScript], {
+      cwd: serverRoot,
+      env,
+      encoding: 'utf8',
+      timeout: 30_000,
+      windowsHide: true
+    });
+    expect(allowed.status).toBe(0);
+    expect(fsSync.existsSync(stampPath)).toBe(true);
+    expect(inspectServerInstanceLock(dbPath).state).toBe('unlocked');
+  }, 60_000);
 });

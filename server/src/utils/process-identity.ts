@@ -53,7 +53,8 @@ export type LockOwnerLivenessReason =
   | 'dead'
   | 'stale_pid_reused'
   | 'stale_expired'
-  | 'unknown_permission';
+  | 'unknown_permission'
+  | 'unknown_probe';
 
 export interface LockOwnerLivenessResult {
   alive: boolean;
@@ -145,7 +146,7 @@ function probeWindowsProcessStartTimeMs(
     // multi-attempt stalls on the Node.js event loop.
     const script =
       `try { $p = [System.Diagnostics.Process]::GetProcessById(${pid}); ` +
-      `try { [DateTimeOffset]::new($p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds() } finally { $p.Dispose() } } catch { }`;
+      `try { [Int64]($p.StartTime.ToFileTimeUtc() / 10000) - 11644473600000 } finally { $p.Dispose() } } catch { }`;
     const result = runSpawnSync(
       'powershell.exe',
       ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
@@ -333,11 +334,15 @@ export function inspectLockOwnerLiveness(
       }
       return { alive: true, reason: 'alive' };
     }
-    // Start time could not be probed (e.g. elevated process or tool unavailable):
-    // fall back to heartbeat TTL so Windows PID reuse can never deadlock forever.
+    // Start time could not be probed (e.g. elevated process, timeout under cold-boot load, or tool unavailable):
+    // fall back to heartbeat TTL when configured, otherwise distinguish unknown_permission vs unknown_probe.
     if (expiredByHeartbeat) {
       return { alive: false, reason: 'stale_expired' };
     }
+    if (existence === 'eperm') {
+      return { alive: true, reason: 'unknown_permission' };
+    }
+    return { alive: true, reason: 'unknown_probe' };
   } else if (expiredByHeartbeat) {
     return { alive: false, reason: 'stale_expired' };
   }

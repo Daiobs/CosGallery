@@ -447,4 +447,45 @@ describe.sequential('migration manifest & applied schema compatibility guards (Â
       runTestMigrationsAgain({ databasePath, migrationsDirectory: incrementalDir })
     ).not.toThrow();
   }, 20_000);
+
+  it('[PR51-P2-2] fails closed when compiled production build is missing build-info.json (ENOENT), while keeping legacy build-info without migrations compatible', async () => {
+    const migrationsDir = await copyBundledMigrations(path.join(tempRoot, 'prod-migrations'));
+    const databasePath = path.join(tempRoot, 'db', 'gallery.sqlite');
+    await fs.mkdir(path.dirname(databasePath), { recursive: true });
+    // Initialize DB in test mode first
+    const { runStartupMigrations: initTest } = await importMigrationModule();
+    initTest({ databasePath, migrationsDirectory: migrationsDir });
+
+    vi.resetModules();
+    stubTestEnv('production');
+    const { MigrationCompatibilityError: ProdError, runStartupMigrations: runProd } = await importMigrationModule();
+
+    // Missing build-info.json in compiled production runtime -> MUST fail closed!
+    let caught: unknown;
+    try {
+      runProd({
+        databasePath,
+        migrationsDirectory: migrationsDir,
+        buildInfoPath: path.join(tempRoot, 'missing-dist-build-info.json'),
+        compiledRuntime: true
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ProdError);
+    expect((caught as InstanceType<typeof ProdError>).code).toBe('MIGRATION_MANIFEST_MISMATCH');
+    expect((caught as Error).message).toContain('missing build-info.json');
+
+    // Legacy build-info.json (valid JSON object without migrations field) still allowed in compiled production!
+    const legacyBuildInfo = path.join(tempRoot, 'legacy-prod-build-info.json');
+    await fs.writeFile(legacyBuildInfo, JSON.stringify({ product: 'CosGallery', version: '1.2.1' }), 'utf8');
+    expect(() =>
+      runProd({
+        databasePath,
+        migrationsDirectory: migrationsDir,
+        buildInfoPath: legacyBuildInfo,
+        compiledRuntime: true
+      })
+    ).not.toThrow();
+  }, 20_000);
 });

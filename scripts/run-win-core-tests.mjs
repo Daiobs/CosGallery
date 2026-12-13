@@ -171,6 +171,9 @@ const OPTIONAL_WAVE1_SUITES = [
   'test/storage-volumes-pr6c-review.test.ts',
   'test/wave6-p0-p1-hardening.test.ts',
   'test/ingest-and-volume-confirmed-bugs.test.ts',
+  'test/server-instance-ownership-lock.test.ts',
+  'test/application-recovery-concurrency.test.ts',
+  'test/migration-manifest-compat.test.ts',
 ];
 
 const VIDEO_TEST_CASES = [

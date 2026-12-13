@@ -117,6 +117,8 @@ export interface StartupMigrationOptions {
   migrationsDirectory?: string;
   buildInfoPath?: string;
   expectedMigrations?: BuildMigrationsManifest | null;
+  /** Override compiled JS runtime detection for deterministic testing of missing build-info.json in production. */
+  compiledRuntime?: boolean;
   spawnSyncImpl?: typeof spawnSync;
   allowRecentValidationStamp?: boolean;
   writeValidationStamp?: boolean;
@@ -538,12 +540,20 @@ function readExpectedBuildMigrationsManifest(
   }
 
   const buildInfoPath = path.resolve(options.buildInfoPath ?? defaultCompiledBuildInfoPath());
+  const isCompiledRuntime = options.compiledRuntime ?? import.meta.url.endsWith('.js');
+  const isCompiledProduction = isCompiledRuntime && process.env.NODE_ENV === 'production';
   let stat: fs.Stats;
   try {
     stat = fs.lstatSync(buildInfoPath);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
     if (code === 'ENOENT') {
+      if (isCompiledProduction) {
+        throw new MigrationCompatibilityError(
+          'MIGRATION_MANIFEST_MISMATCH',
+          'Compiled production installation is missing build-info.json; rebuild or restore matching release artifacts before starting.'
+        );
+      }
       return null;
     }
     throw new MigrationCompatibilityError(

@@ -245,8 +245,27 @@ function spawnRecoveryWorker(config: ApplicationRecoveryConfig, reason: Recovery
       settled = true;
       const pid = child.pid;
       const killPromise = pid ? killProcessTree(pid).catch(() => undefined) : Promise.resolve();
-      void killPromise.finally(() => {
+      void killPromise.finally(async () => {
         try { child.kill('SIGKILL'); } catch { /* Already exited. */ }
+        // Wait boundedly for the killed worker process to exit/reap before releasing the queue tail
+        // so the next queued recovery request (e.g. pre-rebuild) does not race on `.recovery-lock`.
+        if (child.exitCode === null && child.signalCode === null) {
+          await new Promise<void>((resolveExit) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(reapTimer);
+              child.off('exit', finish);
+              child.off('close', finish);
+              resolveExit();
+            };
+            const reapTimer = setTimeout(finish, 2_000);
+            reapTimer.unref?.();
+            child.once('exit', finish);
+            child.once('close', finish);
+          });
+        }
         child.stdout.destroy();
         child.stderr.destroy();
         reject(new RecoveryPointError('RECOVERY_TIMEOUT', '恢复点生成超时，未完成产物不会发布。'));
