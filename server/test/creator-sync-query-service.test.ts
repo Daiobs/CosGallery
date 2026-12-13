@@ -23,12 +23,38 @@ describe('shared creator sync read model', () => {
       VALUES(?,?,'costuan',?,?,?,'Fixture title',?,?)`).run(workId, collectionId, `${scheme}.${order}`, order, `${scheme}.${order}`, timestamp, timestamp).lastInsertRowid);
     return { id, workId };
   };
-  const folder = (creatorId: number | null, name: string) => Number(db.prepare(`INSERT INTO archive_catalog_local_creator_folders
-    (creator_id,root_path,relative_path,absolute_path,folder_name,match_status,scanned_at) VALUES(?,'/synthetic',?,?,?, ?,?)`)
-    .run(creatorId, name, `/synthetic/${name}`, name, creatorId === null ? 'unmatched' : 'matched', timestamp).lastInsertRowid);
-  const local = (folderId: number, workId: number | null) => Number(db.prepare(`INSERT INTO archive_catalog_local_works
-    (local_creator_folder_id,work_id,relative_path,absolute_path,folder_name,image_count,match_status,scanned_at) VALUES(?,?,?,?,'Work',1,?,?)`)
-    .run(folderId, workId, `work-${++sequence}`, `/synthetic/work-${sequence}`, workId === null ? 'unmatched' : 'matched', timestamp).lastInsertRowid);
+  const folder = (creatorId: number | null, name: string) => {
+    const galleryFolderId = creatorId === null ? null : Number(
+      db.prepare("INSERT INTO folders(slug,name,folder_path,volume_id,role) VALUES(?,?,?,1,'normal')")
+        .run(`folder-${++sequence}`, name, name).lastInsertRowid
+    );
+    return Number(db.prepare(`INSERT INTO archive_catalog_local_creator_folders
+      (gallery_folder_id,creator_id,root_path,relative_path,absolute_path,folder_name,match_status,scanned_at) VALUES(?,?,'/synthetic',?,?,?, ?,?)`)
+      .run(galleryFolderId, creatorId, name, `/synthetic/${name}`, name, creatorId === null ? 'unmatched' : 'matched', timestamp).lastInsertRowid);
+  };
+  const local = (folderId: number, workId: number | null) => {
+    const workSlug = `work-${++sequence}`;
+    const localId = Number(db.prepare(`INSERT INTO archive_catalog_local_works
+      (local_creator_folder_id,work_id,relative_path,absolute_path,folder_name,image_count,match_status,scanned_at) VALUES(?,?,?,?,'Work',1,?,?)`)
+      .run(folderId, workId, workSlug, `/synthetic/${workSlug}`, workId === null ? 'unmatched' : 'matched', timestamp).lastInsertRowid);
+    const parent = db.prepare('SELECT gallery_folder_id, relative_path FROM archive_catalog_local_creator_folders WHERE id=?')
+      .get(folderId) as { gallery_folder_id: number | null; relative_path: string } | undefined;
+    if (parent?.gallery_folder_id != null) {
+      const sourcePath = `${parent.relative_path}/${workSlug}`;
+      const workFolderId = Number(db.prepare(
+        "INSERT INTO folders(slug,name,folder_path,volume_id,role,carousel_owner_folder_id) VALUES(?,?,?,1,'carousel_source',?)"
+      ).run(`work-folder-${++sequence}`, workSlug, sourcePath, parent.gallery_folder_id).lastInsertRowid);
+      const postId = Number(db.prepare(
+        "INSERT INTO posts(folder_id,source_path,post_type,sort_timestamp) VALUES(?,?,'single',1700000000000)"
+      ).run(parent.gallery_folder_id, sourcePath).lastInsertRowid);
+      const imageId = Number(db.prepare(
+        `INSERT INTO images(folder_id,filename,extension,relative_path,absolute_path,file_size,width,height,media_type,mime_type,checksum_or_fingerprint,mtime_ms,first_seen_at,sort_timestamp,thumbnail_path,preview_path)
+         VALUES(?,'01.jpg','jpg',?,?,10,1,1,'image','image/jpeg',?,1000,?,1700000000000,'t.webp','p.webp')`
+      ).run(workFolderId, `${sourcePath}/01.jpg`, `/synthetic/${sourcePath}/01.jpg`, `fp-${++sequence}`, timestamp).lastInsertRowid);
+      db.prepare('INSERT INTO post_items(post_id,image_id,position) VALUES(?,?,1)').run(postId, imageId);
+    }
+    return localId;
+  };
   const task = (sourceId: number, status: ArchiveDownloadTaskStatus = 'pending') => Number(db.prepare(`INSERT INTO archive_catalog_download_tasks
     (source_work_id,provider,target_root,target_relative_directory,target_filename,status,created_at,updated_at) VALUES(?,'baidu','/synthetic/inbox','Creator',?,?,?,?)`)
     .run(sourceId, `${sourceId}.7z`, status, timestamp, timestamp).lastInsertRowid);

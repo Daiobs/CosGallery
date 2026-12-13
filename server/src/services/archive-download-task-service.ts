@@ -7,7 +7,13 @@ import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER } from '../db/storage-volume-boots
 import { RequestInputError } from '../utils/request-input-error.js';
 import {directShareMetadata,currentBaiduDeliverySql} from './archive-baidu-delivery.js';
 import { preserveDownloadStagedAt, recordDownloadStagedAt } from './archive-download-activity.js';
-import { acquisitionHeldSql, fulfillmentValidSql, sourceNeedsAcquisitionSql } from './archive-local-fulfillment-service.js';
+import {
+  acquisitionHeldSql,
+  explicitAcquisitionHeldSql,
+  fulfillmentValidSql,
+  localWorkHasUsableIndexedMediaSql,
+  sourceNeedsAcquisitionSql
+} from './archive-local-fulfillment-service.js';
 import { volumeRegistryService } from './volume-registry-service.js';
 import { workRemovedSql } from './work-removal-guards.js';
 
@@ -369,8 +375,10 @@ export class ArchiveDownloadTaskService {
          JOIN archive_catalog_local_creator_folders local_folders ON local_folders.id=local_works.local_creator_folder_id
          WHERE source_works.id=? AND works.creator_id=? AND local_folders.creator_id=works.creator_id
            AND local_works.is_active=1 AND local_folders.is_active=1
+           AND local_works.match_status='matched'
+           AND ${localWorkHasUsableIndexedMediaSql('local_works', 'local_folders')}
            AND NOT EXISTS (SELECT 1 FROM archive_catalog_work_decisions manual WHERE manual.local_work_id=local_works.id)
-           AND NOT ${acquisitionHeldSql('source_works')}
+           AND NOT ${explicitAcquisitionHeldSql('source_works')}
          LIMIT 1`
       ).get(task.source_work_id, creatorId);
       if (!local) throw new RequestInputError('审核恢复的来源尚未关联到可用的精确本地作品，或存在人工决定需保留。');
@@ -406,16 +414,20 @@ export class ArchiveDownloadTaskService {
            claimed_by = NULL, claimed_at = NULL, last_error = NULL
        WHERE provider = ?
          AND status IN ('pending', 'claimed', 'failed', 'staged', 'downloaded')
-         AND source_work_id IN (
-           SELECT source_works.id
+         AND EXISTS (
+           SELECT 1
             FROM archive_catalog_source_works source_works
             JOIN archive_catalog_works works ON works.id = source_works.work_id
             JOIN archive_catalog_local_works local_works ON local_works.work_id = source_works.work_id
             JOIN archive_catalog_local_creator_folders local_folders
               ON local_folders.id = local_works.local_creator_folder_id
-            WHERE local_works.is_active = 1
+            WHERE source_works.id = archive_catalog_download_tasks.source_work_id
+              AND local_works.is_active = 1
+              AND local_works.match_status = 'matched'
+              AND local_folders.creator_id = works.creator_id
+              AND ${localWorkHasUsableIndexedMediaSql('local_works', 'local_folders')}
               AND NOT EXISTS (SELECT 1 FROM archive_catalog_work_decisions manual WHERE manual.local_work_id=local_works.id)
-              AND NOT ${acquisitionHeldSql('source_works')}
+              AND NOT ${explicitAcquisitionHeldSql('source_works')}
               AND EXISTS (SELECT 1 FROM archive_catalog_creators active_creator WHERE active_creator.id=works.creator_id AND active_creator.is_active=1)
               AND local_folders.is_active = 1
               ${creatorFilter}
@@ -713,6 +725,7 @@ export class ArchiveDownloadTaskService {
 
       if (options.seedTaskId !== undefined) {
         const target = this.database.prepare(`SELECT works.creator_id, tasks.provider,
+            ${explicitAcquisitionHeldSql('source_works')} AS explicit_acquisition_held,
             ${acquisitionHeldSql('source_works')} AS acquisition_held,
             ${creatorVolumeBlockedSql} AS volume_blocked,
             creators.is_active AS creator_active, source_works.is_active AS source_active, collections.is_active AS collection_active,
@@ -723,13 +736,17 @@ export class ArchiveDownloadTaskService {
           JOIN archive_catalog_works works ON works.id=source_works.work_id
           JOIN archive_catalog_creators creators ON creators.id=works.creator_id
           JOIN archive_catalog_collections collections ON collections.id=source_works.collection_id
-          WHERE tasks.id=?`).get(options.seedTaskId) as {creator_id:number;provider:string;creator_active:number;source_active:number;collection_active:number;delivery_ready:number;acquisition_held:number;volume_blocked:number}|undefined;
+          WHERE tasks.id=?`).get(options.seedTaskId) as {creator_id:number;provider:string;creator_active:number;source_active:number;collection_active:number;delivery_ready:number;explicit_acquisition_held:number;acquisition_held:number;volume_blocked:number}|undefined;
         if (!target) throw new RequestInputError('指定暂存任务不存在。');
-        if (target.acquisition_held) throw new RequestInputError('指定任务已有本地接受决定或待复核，不能再次领取。');
-        if (target.volume_blocked) throw new RequestInputError('该博主归属的存储卷当前离线、已停用（暂停同步与写入）、只读或身份异常，不能领取下载任务。');
-        if (!target.creator_active || !target.source_active || !target.collection_active || !target.delivery_ready) {
+        if (!target.creator_active || !target.source_active || !target.collection_active) {
           throw new RequestInputError('指定暂存任务的博主已停用或来源目录不可用，请先核验 Stage 1。');
         }
+        if (target.explicit_acquisition_held) throw new RequestInputError('指定任务已有本地接受决定或待复核，不能再次领取。');
+        if (target.volume_blocked) throw new RequestInputError('该博主归属的存储卷当前离线、已停用（暂停同步与写入）、只读或身份异常，不能领取下载任务。');
+        if (!target.delivery_ready) {
+          throw new RequestInputError('指定暂存任务的博主已停用或来源目录不可用，请先核验 Stage 1。');
+        }
+        if (target.acquisition_held) throw new RequestInputError('指定任务已有本地接受决定或待复核，不能再次领取。');
         this.reconcileAlreadyLocalTasks(target.provider, [target.creator_id], timestamp);
       } else {
         this.reconcileAlreadyLocalTasks('baidu', null, timestamp);

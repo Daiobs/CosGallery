@@ -16,6 +16,10 @@ describe('legacy reconciliation consumes shared identity evidence', () => {
     db = new DatabaseSync(':memory:');
     db.exec(schemaSql);
     root = await fs.mkdtemp(path.join(os.tmpdir(), 'title-boundary-'));
+    const resolvedRoot = path.resolve(root);
+    db.prepare(
+      `UPDATE storage_volumes SET root_path = ?, canonical_root_key = ? WHERE id = 1 AND root_path = '__PENDING_PRIMARY_BOOTSTRAP__'`
+    ).run(resolvedRoot, resolvedRoot.toLowerCase());
     catalog = new ArchiveCatalogService(db);
     seedCreators(db, [{name:'Synthetic',preference:'liked',rating:'R15'}]);
   });
@@ -67,6 +71,24 @@ describe('legacy reconciliation consumes shared identity evidence', () => {
     expect(await catalog.reconcileLocalRoot(root)).toMatchObject({matchedWorks:1,ambiguousWorks:0});
     expect(db.prepare("SELECT work_id,match_method FROM archive_catalog_local_works WHERE is_active=1").get())
       .toMatchObject({work_id:expect.any(Number),match_method:'shared-exact-title'});
+    // Unindexed media stays held for review until gallery indexing backs the resolved directory.
+    expect(tasks.planMissing({targetRoot:path.join(root,'inbox')})).toMatchObject({created:0,reconciledLocal:0});
+    expect(tasks.list().items[0]?.acquisitionState).toBe('review_required');
+    const ownerFolderId = Number(db.prepare(
+      "INSERT INTO folders(slug,name,folder_path,volume_id,role) VALUES('synthetic','Synthetic','Synthetic',1,'normal')"
+    ).run().lastInsertRowid);
+    const workFolderId = Number(db.prepare(
+      "INSERT INTO folders(slug,name,folder_path,volume_id,role,carousel_owner_folder_id) VALUES('synthetic-summer','Synthetic NO.009 Summer','Synthetic/Synthetic NO.009 Summer',1,'carousel_source',?)"
+    ).run(ownerFolderId).lastInsertRowid);
+    const postId = Number(db.prepare(
+      "INSERT INTO posts(folder_id,source_path,post_type,sort_timestamp) VALUES(?,'Synthetic/Synthetic NO.009 Summer','single',1700000000000)"
+    ).run(ownerFolderId).lastInsertRowid);
+    const imageId = Number(db.prepare(
+      `INSERT INTO images(folder_id,filename,extension,relative_path,absolute_path,file_size,width,height,media_type,mime_type,checksum_or_fingerprint,mtime_ms,first_seen_at,sort_timestamp,thumbnail_path,preview_path)
+       VALUES(?,'one.jpg','jpg','Synthetic/Synthetic NO.009 Summer/one.jpg',?,9,1,1,'image','image/jpeg','fp-one',1000,'now',1700000000000,'t.webp','p.webp')`
+    ).run(workFolderId, path.join(root,'Synthetic','Synthetic NO.009 Summer','one.jpg')).lastInsertRowid);
+    db.prepare('INSERT INTO post_items(post_id,image_id,position) VALUES(?,?,1)').run(postId, imageId);
+    expect(await catalog.reconcileLocalRoot(root)).toMatchObject({matchedWorks:1,ambiguousWorks:0});
     expect(tasks.planMissing({targetRoot:path.join(root,'inbox')})).toMatchObject({created:0,reconciledLocal:1});
   });
   it('does not use a source number to disambiguate two separate Work identities with the same title', async () => {

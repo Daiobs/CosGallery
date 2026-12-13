@@ -11,6 +11,7 @@ import { EXCLUDED_FOLDERS_SETTING_KEY } from '../constants/app-setting-keys.js';
 import { databaseManager } from '../db/database.js';
 import {
   assertCreatorVolumeInvariants,
+  normalizeCreatorFolderOccupationKey,
   PRIMARY_VOLUME_ID,
   resolveVolumeIdByRootPath,
   type StorageVolumeIdentityMeta
@@ -36,6 +37,7 @@ import { isWorkTitleCandidate } from '../utils/work-title-candidate.js';
 import { checkedIdentityEvidence, completeIdentityDirectory, directoryCreatorNames, isCostuanNameVariant,
   type CostuanIdentityInput, type CostuanIdentityVerification } from './costuan-identity-evidence.js';
 import {directShareDeliverySchema} from './archive-baidu-delivery.js';
+import { localWorkHasUsableIndexedMediaSql } from './archive-local-fulfillment-service.js';
 import {CostuanRangeReviewStore} from './costuan-range-review-store.js';
 import {costuanRangeReviewSchema} from './costuan-range-review.js';
 import { analyzeCostuanRangeInput, CostuanRangeDirectoryReviewRequired } from './costuan-directory-coverage.js';
@@ -132,6 +134,8 @@ interface CatalogDirectoryScanOptions {
   excludedFolderRules?: string[];
   managedGalleryRelativeIgnores?: string[];
   indexedWorkStatsByKey?: Map<string, IndexedWorkStats>;
+  skipCreatorOccupationKeys?: ReadonlySet<string>;
+  observedTopLevelDirNames?: string[];
 }
 
 function foldCatalogPath(value: string): string {
@@ -407,6 +411,20 @@ export interface LocalRootReconciliationSafetyOptions {
    * re-running recursive per-file `readdir` + `fs.stat` across 600k+ files.
    */
   preferIndexedGallery?: boolean;
+  /**
+   * Normalized creator occupation keys (NFKC + lowercase) owned by this volume that are
+   * temporarily absent on disk because they are protected as pending cross-volume rebind
+   * candidates. Deactivation of their LocalCreatorFolder & LocalWork rows is frozen until
+   * explicit rebind confirmation.
+   */
+  protectedRebindSourceOccupationKeys?: string[];
+  /**
+   * Normalized creator occupation keys (NFKC + lowercase) physically present on this volume
+   * that belong to another volume and are pending cross-volume rebind confirmation.
+   * Skipped during reconciliation so neither duplicate unlinked rows nor cross-volume
+   * invariant conflicts are produced before explicit rebind.
+   */
+  protectedRebindTargetOccupationKeys?: string[];
 }
 
 async function scanLocalRoot(
@@ -428,10 +446,23 @@ async function scanLocalRoot(
         && !shouldIgnoreCatalogDirectory(entry.name, entry.name, scanOptions)
     )
     .sort((left, right) => left.name.localeCompare(right.name, 'zh-CN', { numeric: true }));
+
+  if (scanOptions?.observedTopLevelDirNames) {
+    for (const entry of creatorEntries) {
+      scanOptions.observedTopLevelDirNames.push(entry.name);
+    }
+  }
+
+  const activeCreatorEntries =
+    scanOptions?.skipCreatorOccupationKeys && scanOptions.skipCreatorOccupationKeys.size > 0
+      ? creatorEntries.filter(
+          (entry) => !scanOptions.skipCreatorOccupationKeys!.has(normalizeCreatorFolderOccupationKey(entry.name))
+        )
+      : creatorEntries;
   const snapshots: LocalCreatorSnapshot[] = [];
 
-  for (const [index, creatorEntry] of creatorEntries.entries()) {
-    onProgress?.(`[${index + 1}/${creatorEntries.length}] 只读扫描 ${creatorEntry.name}`);
+  for (const [index, creatorEntry] of activeCreatorEntries.entries()) {
+    onProgress?.(`[${index + 1}/${activeCreatorEntries.length}] 只读扫描 ${creatorEntry.name}`);
     snapshots.push(await scanLocalCreatorDirectory(resolvedRoot, creatorEntry.name, undefined, scanOptions));
   }
 
@@ -718,10 +749,11 @@ export class ArchiveCatalogService {
         }
         ensureReadableDirectory(root);ensureReadableDirectory(directory);
         const rows=this.database.prepare(`SELECT l.work_id,l.relative_path,l.absolute_path,l.match_status,w.creator_id,
+          l.image_count,l.video_count,
           EXISTS(SELECT 1 FROM archive_catalog_work_decisions d WHERE d.local_work_id=l.id) AS explicit_identity
           FROM archive_catalog_local_works l LEFT JOIN archive_catalog_works w ON w.id=l.work_id
           WHERE l.local_creator_folder_id=? AND l.is_active=1`).all(bridge.id) as Array<{
-          work_id:number|null;relative_path:string;absolute_path:string;match_status:string;creator_id:number|null;explicit_identity:number}>;
+          work_id:number|null;relative_path:string;absolute_path:string;match_status:string;creator_id:number|null;image_count:number;video_count:number;explicit_identity:number}>;
         for (const row of rows) {
           // An unresolved registered local work is unknown, not permission to
           // assume an empty local set or infer its source from title/NO alone.
@@ -732,7 +764,7 @@ export class ArchiveCatalogService {
             || row.creator_id!==creatorId || (!row.explicit_identity && confirmed.has(row.work_id))) throw new Error('本地作品身份、唯一关系或安全路径不明确');
           let current=directory;
           for (const segment of relative.split(path.sep)) {current=path.join(current,segment);ensureReadableDirectory(current);}
-          if (!readdirSync(absolute).length) throw new Error('已关联作品目录为空，当前本地状态需重新确认');
+          if (!readdirSync(absolute).length || row.image_count + row.video_count <= 0) throw new Error('已关联作品目录为空或缺少可用媒体，当前本地状态需重新确认');
           if(!row.explicit_identity) confirmed.add(row.work_id);
         }
       }
@@ -1218,11 +1250,27 @@ export class ArchiveCatalogService {
       throw new CatalogReconcileSafetyError('图库根目录不可用或无法读取，已中止账本对账。', { cause: error });
     }
 
+    const protectedSourceOccupationKeys = new Set(
+      (safetyOptions.protectedRebindSourceOccupationKeys ?? [])
+        .map((key) => normalizeCreatorFolderOccupationKey(key))
+        .filter(Boolean)
+    );
+    const protectedTargetOccupationKeys = new Set(
+      (safetyOptions.protectedRebindTargetOccupationKeys ?? [])
+        .map((key) => normalizeCreatorFolderOccupationKey(key))
+        .filter(Boolean)
+    );
+    const observedTopLevelDirNames: string[] = [];
+
     const scanOptions = this.buildCatalogDirectoryScanOptions(
       resolvedRoot,
       safetyOptions.preferIndexedGallery ? scopedVolumeId : undefined,
       Boolean(safetyOptions.preferIndexedGallery)
     );
+    scanOptions.observedTopLevelDirNames = observedTopLevelDirNames;
+    if (protectedTargetOccupationKeys.size > 0) {
+      scanOptions.skipCreatorOccupationKeys = protectedTargetOccupationKeys;
+    }
     const snapshots = await scanLocalRoot(resolvedRoot, onProgress, scanOptions);
 
     // Re-verify root presence, physical identity (dev/ino), and snapshot completeness BEFORE writing
@@ -1260,33 +1308,34 @@ export class ArchiveCatalogService {
 
     const fold = (value: string) => (process.platform === 'win32' ? value.toLocaleLowerCase() : value);
     const rootMatchClause = process.platform === 'win32' ? 'LOWER(root_path) = LOWER(?)' : 'root_path = ?';
-    const existingActiveLocalCreatorCount = Number(
-      (
-        (scopedVolumeId !== undefined
-          ? this.database
-              .prepare(
-                `SELECT COUNT(*) AS count
-                 FROM archive_catalog_local_creator_folders
-                 WHERE volume_id = ? AND is_active = 1`
-              )
-              .get(scopedVolumeId)
-          : this.database
-              .prepare(
-                `SELECT COUNT(*) AS count
-                 FROM archive_catalog_local_creator_folders
-                 WHERE ${rootMatchClause} AND is_active = 1`
-              )
-              .get(resolvedRoot)) as { count: number } | undefined
-      )?.count ?? 0
-    );
-    if (existingActiveLocalCreatorCount > 0 && snapshots.length === 0) {
+    const existingActiveLocalCreatorRows = (
+      scopedVolumeId !== undefined
+        ? this.database
+            .prepare(
+              `SELECT relative_path
+               FROM archive_catalog_local_creator_folders
+               WHERE volume_id = ? AND is_active = 1`
+            )
+            .all(scopedVolumeId)
+        : this.database
+            .prepare(
+              `SELECT relative_path
+               FROM archive_catalog_local_creator_folders
+               WHERE ${rootMatchClause} AND is_active = 1`
+            )
+            .all(resolvedRoot)
+    ) as Array<{ relative_path: string }>;
+    const unprotectedActiveLocalCreatorCount = existingActiveLocalCreatorRows.filter(
+      (row) => !protectedSourceOccupationKeys.has(normalizeCreatorFolderOccupationKey(row.relative_path))
+    ).length;
+    if (unprotectedActiveLocalCreatorCount > 0 && snapshots.length === 0) {
       throw new CatalogReconcileSafetyError(
-        `账本二次扫描发现 0 个本地博主目录（库内原有 ${existingActiveLocalCreatorCount} 个活跃目录），已中止停用与缺失任务规划。`
+        `账本二次扫描发现 0 个本地博主目录（库内原有 ${unprotectedActiveLocalCreatorCount} 个活跃目录），已中止停用与缺失任务规划。`
       );
     }
 
     if (safetyOptions.expectedTopLevelDirNames && safetyOptions.expectedTopLevelDirNames.length > 0) {
-      const observedTopLevel = new Set(snapshots.map((snapshot) => fold(snapshot.folderName)));
+      const observedTopLevel = new Set(observedTopLevelDirNames.map((name) => fold(name)));
       const disappeared = safetyOptions.expectedTopLevelDirNames.filter((name) => !observedTopLevel.has(fold(name)));
       if (disappeared.length > 0) {
         throw new CatalogReconcileSafetyError(
@@ -1376,6 +1425,9 @@ export class ArchiveCatalogService {
         for (const row of activeLocalWorkRows) {
           const fullRelPath = `${toPosixRelative(row.creator_relative_path)}/${toPosixRelative(row.work_relative_path)}`;
           if (isRemovedWork(fullRelPath)) continue;
+          if (protectedSourceOccupationKeys.has(normalizeCreatorFolderOccupationKey(row.creator_relative_path))) {
+            continue;
+          }
           existingActiveWorks += 1;
           const creatorKey = fold(toPosixRelative(row.creator_relative_path));
           const stats = perCreatorCounts.get(creatorKey) ?? { total: 0, missing: 0 };
@@ -1408,7 +1460,8 @@ export class ArchiveCatalogService {
       volumeId: scopedVolumeId,
       snapshots,
       explicitCreatorIds: null,
-      deactivateMissingCreatorFolders: true
+      deactivateMissingCreatorFolders: true,
+      protectedSourceOccupationKeys
     });
   }
 
@@ -1497,6 +1550,7 @@ export class ArchiveCatalogService {
     explicitCreatorIds: Map<string, number> | null;
     deactivateMissingCreatorFolders: boolean;
     partialWorks?: boolean;
+    protectedSourceOccupationKeys?: ReadonlySet<string>;
   }): LocalReconciliationResult {
     const scannedAt = new Date().toISOString();
     const result: LocalReconciliationResult = {
@@ -1668,8 +1722,16 @@ export class ArchiveCatalogService {
 
           let status: MatchStatus;
           let workId: number | null = null;
+          const hasObservedMediaFiles = workSnapshot.imageCount + workSnapshot.videoCount > 0;
           if (titleReviewRequired) {
             status = 'ambiguous';
+            result.ambiguousWorks += 1;
+          } else if (matches.length > 0 && !hasObservedMediaFiles) {
+            // An empty or attachment-only directory lacks usable media evidence: hold candidate
+            // works for review so it neither auto-fulfills tasks nor triggers blind redownload.
+            status = 'ambiguous';
+            titleReviewWorkIds = matches.map(work => work.work_id);
+            matchMethod = 'empty-directory-media-review';
             result.ambiguousWorks += 1;
           } else if (matches.length === 1 && !claimedWorkIds.has(matches[0].work_id)) {
             status = 'matched';
@@ -1709,7 +1771,12 @@ export class ArchiveCatalogService {
       }
 
       if (input.deactivateMissingCreatorFolders) {
-        this.deactivateMissingLocalCreatorFolders(input.resolvedRoot, activeCreatorPaths, input.volumeId);
+        this.deactivateMissingLocalCreatorFolders(
+          input.resolvedRoot,
+          activeCreatorPaths,
+          input.volumeId,
+          input.protectedSourceOccupationKeys
+        );
       }
 
       if (upsertedLocalFolderIds.length > 0) {
@@ -1765,7 +1832,8 @@ export class ArchiveCatalogService {
          local_works.folder_name,
          local_works.relative_path,
          local_works.parsed_source_order,
-         local_works.match_status
+         local_works.match_status,
+         ${localWorkHasUsableIndexedMediaSql('local_works', 'local_folders')} AS has_usable_media
        FROM archive_catalog_local_works local_works
        JOIN archive_catalog_local_creator_folders local_folders
          ON local_folders.id = local_works.local_creator_folder_id
@@ -1779,6 +1847,7 @@ export class ArchiveCatalogService {
       relative_path: string;
       parsed_source_order: number | null;
       match_status: MatchStatus;
+      has_usable_media: number;
     }>;
     const unresolvedCreatorFolders = this.database.prepare(
       `SELECT folder_name, relative_path, match_status
@@ -1812,7 +1881,13 @@ export class ArchiveCatalogService {
       const remote = remoteByCreator.get(creator.id) ?? [];
       const local = localByCreator.get(creator.id) ?? [];
       if (remote.length === 0 && local.length === 0) continue;
-      const matchedWorkIds = new Set(local.flatMap((row) => row.work_id === null ? [] : [row.work_id]));
+      const matchedWorkIds = new Set(
+        local.flatMap((row) =>
+          row.work_id !== null && row.match_status === 'matched' && row.has_usable_media === 1
+            ? [row.work_id]
+            : []
+        )
+      );
       reports.push({
         creatorId: creator.id,
         creatorName: creator.canonical_name,
@@ -2324,7 +2399,12 @@ export class ArchiveCatalogService {
     ).run(localFolderId, ...activePaths);
   }
 
-  private deactivateMissingLocalCreatorFolders(rootPath: string, activePaths: Set<string>, volumeId?: number): void {
+  private deactivateMissingLocalCreatorFolders(
+    rootPath: string,
+    activePaths: Set<string>,
+    volumeId?: number,
+    protectedSourceOccupationKeys?: ReadonlySet<string>
+  ): void {
     const resolvedVolume = volumeId !== undefined
       ? { volumeId, matched: true }
       : resolveVolumeIdByRootPath(this.database, rootPath);
@@ -2338,13 +2418,15 @@ export class ArchiveCatalogService {
       ? ''
       : `AND relative_path NOT IN (${[...activePaths].map(() => '?').join(', ')})`;
     parameters.push(...activePaths);
-    const staleFolders = this.database.prepare(
-      `SELECT id
+    const staleFolders = (this.database.prepare(
+      `SELECT id, relative_path
        FROM archive_catalog_local_creator_folders
        WHERE ${scopeClause}
          AND is_active = 1
          ${activeFilter}`
-    ).all(...parameters) as Array<{ id: number }>;
+    ).all(...parameters) as Array<{ id: number; relative_path: string }>).filter(
+      (folder) => !protectedSourceOccupationKeys?.has(normalizeCreatorFolderOccupationKey(folder.relative_path))
+    );
     const deactivateWorks = this.database.prepare(
       `UPDATE archive_catalog_local_works
        SET is_active = 0

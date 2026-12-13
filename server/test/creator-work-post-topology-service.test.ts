@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -342,6 +343,281 @@ describe('creator work Post topology reconciliation', () => {
     fixture.database.prepare("UPDATE posts SET updated_at = '2026-02-01T00:00:00.000Z' WHERE id = 900").run();
     const before = rowSnapshot(fixture.database);
     expect(() => run(fixture, false, dryRun.revision)).toThrowError(/LEGACY_POST_SPLIT_CONCURRENT_CHANGE/);
+    expect(rowSnapshot(fixture.database)).toBe(before);
+  });
+
+  it('matches exact item sets across single-item, unordered multi-digit IDs, and duplicate empty-set posts in deterministic id order', () => {
+    // Add single-item work (image 2) and multi-item work with numeric IDs crossing digit boundaries (2 vs 10 vs 100).
+    const database = new DatabaseSync(':memory:');
+    try {
+      database.exec(schemaSql);
+      insertFolder(database, 1, 'creator', 'normal');
+      insertFolder(database, 11, 'creator/single-work', 'carousel_source', 1);
+      insertFolder(database, 12, 'creator/multi-work', 'carousel_source', 1);
+      insertImage(database, 2, 11, 'creator/single-work/s-1.jpg');
+      insertImage(database, 10, 12, 'creator/multi-work/m-1.jpg');
+      insertImage(database, 100, 12, 'creator/multi-work/m-2.jpg');
+
+      // Existing renamed posts (previous paths no longer present on disk):
+      // Post 501 has single item [2]; Post 502 has reversed order [100, 10].
+      insertPost(database, 501, 1, 'creator/old-single', [2]);
+      insertPost(database, 502, 1, 'creator/old-multi', [100, 10]);
+
+      const presentPaths = new Set([
+        'creator/single-work',
+        'creator/single-work/s-1.jpg',
+        'creator/multi-work',
+        'creator/multi-work/m-1.jpg',
+        'creator/multi-work/m-2.jpg'
+      ]);
+      const entries: CreatorWorkPostTopologyEntry[] = [
+        {
+          ownerFolderId: 1,
+          workFolderId: 11,
+          sourcePath: 'creator/single-work',
+          postType: 'single',
+          sortTimestamp: 2_000,
+          takenAt: null,
+          takenAtSource: null,
+          placeId: null,
+          items: [{ imageId: 2, position: 1 }]
+        },
+        {
+          ownerFolderId: 1,
+          workFolderId: 12,
+          sourcePath: 'creator/multi-work',
+          postType: 'carousel',
+          sortTimestamp: 100_000,
+          takenAt: null,
+          takenAtSource: null,
+          placeId: null,
+          items: [{ imageId: 10, position: 1 }, { imageId: 100, position: 2 }]
+        }
+      ];
+
+      const dryRun = reconcileCreatorWorkPostTopology({
+        ownerFolderId: 1,
+        creatorPath: 'creator',
+        entries,
+        pathExists: (relativePath) => presentPaths.has(relativePath)
+      }, { dryRun: true }, database);
+      expect(dryRun).toMatchObject({
+        canApply: true,
+        destinationExistingPosts: 2,
+        postsToCreate: 0,
+        postsToRetire: 0,
+        conflicts: []
+      });
+      const applied = reconcileCreatorWorkPostTopology({
+        ownerFolderId: 1,
+        creatorPath: 'creator',
+        entries,
+        pathExists: (relativePath) => presentPaths.has(relativePath)
+      }, { dryRun: false, expectedRevision: dryRun.revision }, database);
+      expect(applied.destinationPostIds).toEqual([
+        { sourcePath: 'creator/multi-work', postId: 502 },
+        { sourcePath: 'creator/single-work', postId: 501 }
+      ]);
+      expect(database.prepare('SELECT image_id, position FROM post_items WHERE post_id = 502 ORDER BY position').all())
+        .toEqual([{ image_id: 10, position: 1 }, { image_id: 100, position: 2 }]);
+
+      // Duplicate empty-set owner posts must preserve ascending id order (even if inserted out of id order)
+      // when matched against an empty entry.
+      insertFolder(database, 13, 'creator/empty-work', 'carousel_source', 1);
+      insertPost(database, 900, 1, 'creator/empty-work', []);
+      insertPost(database, 800, 1, 'creator/empty-a', []);
+      presentPaths.add('creator/empty-work');
+      const emptyDryRun = reconcileCreatorWorkPostTopology({
+        ownerFolderId: 1,
+        creatorPath: 'creator',
+        entries: [
+          ...entries,
+          {
+            ownerFolderId: 1,
+            workFolderId: 13,
+            sourcePath: 'creator/empty-work',
+            postType: 'single',
+            sortTimestamp: 101_000,
+            takenAt: null,
+            takenAtSource: null,
+            placeId: null,
+            items: []
+          }
+        ],
+        pathExists: (relativePath) => presentPaths.has(relativePath)
+      }, { dryRun: true }, database);
+      expect(emptyDryRun.canApply).toBe(false);
+      expect(emptyDryRun.conflicts).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          code: 'LEGACY_POST_SPLIT_AMBIGUOUS',
+          message: 'Target creator/empty-work has no media items',
+          targetSourcePath: 'creator/empty-work'
+        }),
+        expect.objectContaining({
+          code: 'LEGACY_POST_SPLIT_AMBIGUOUS',
+          message: 'Source-path and exact-membership matching disagree for creator/empty-work',
+          currentOwnerPostId: 800,
+          expectedDestinationPostId: 900
+        })
+      ]));
+    } finally {
+      database.close();
+    }
+  });
+
+  it('handles >500-image chunked narrow reads, extra-item pruning vs conflict, and preserves bit-for-bit revision hash identity', () => {
+    const database = new DatabaseSync(':memory:');
+    try {
+      database.exec(schemaSql);
+      insertFolder(database, 1, 'creator', 'normal');
+      const presentPaths = new Set<string>();
+      const entries: CreatorWorkPostTopologyEntry[] = [];
+      const largeExif = JSON.stringify({ camera: 'Sony ILCE-7RM5', lens: '50mm', pad: 'x'.repeat(2048) });
+      const updateWideCols = database.prepare('UPDATE images SET exif_json = ?, caption = ? WHERE id = ?');
+
+      let imageId = 1;
+      for (let workIndex = 1; workIndex <= 11; workIndex += 1) {
+        const folderId = 100 + workIndex;
+        const sourcePath = `creator/work-${String(workIndex).padStart(2, '0')}`;
+        insertFolder(database, folderId, sourcePath, 'carousel_source', 1);
+        presentPaths.add(sourcePath);
+
+        const items: Array<{ imageId: number; position: number }> = [];
+        const memberCount = workIndex <= 10 ? 52 : 5; // 525 images total -> crosses 500-item chunk boundary
+        for (let pos = 1; pos <= memberCount; pos += 1) {
+          const relPath = `${sourcePath}/${String(pos).padStart(3, '0')}.jpg`;
+          insertImage(database, imageId, folderId, relPath);
+          updateWideCols.run(largeExif, `caption-${imageId}`, imageId);
+          presentPaths.add(relPath);
+          items.push({ imageId, position: pos });
+          imageId += 1;
+        }
+        if (workIndex <= 10) {
+          insertPost(database, 1000 + workIndex, 1, sourcePath, items.map((item) => item.imageId));
+        }
+        entries.push({
+          ownerFolderId: 1,
+          workFolderId: folderId,
+          sourcePath,
+          postType: 'carousel',
+          sortTimestamp: 100_000 + workIndex,
+          takenAt: null,
+          takenAtSource: null,
+          placeId: null,
+          items
+        });
+      }
+
+      // Attach a deleted extra image inside work-01 (should be pruned cleanly without conflict).
+      const deletedExtraId = 9001;
+      insertImage(database, deletedExtraId, 101, 'creator/work-01/deleted.jpg');
+      database.prepare('UPDATE images SET is_deleted = 1 WHERE id = ?').run(deletedExtraId);
+      database.prepare('INSERT INTO post_items (post_id, image_id, position) VALUES (1001, ?, 53)').run(deletedExtraId);
+
+      // Independent reference revision hash matching computeRevision / scanner-service.ts computeCreatorTopologyPreMoveRevision.
+      const ownerPostsRef = database.prepare('SELECT * FROM posts WHERE folder_id = ? ORDER BY id').all(1) as Array<{ id: number }>;
+      const relatedPostIdsRef = ownerPostsRef.map((post) => post.id);
+      const foldersRef = database
+        .prepare('SELECT * FROM folders WHERE id = ? OR carousel_owner_folder_id = ? ORDER BY id')
+        .all(1, 1) as Array<{ id: number }>;
+      const folderIdsRef = foldersRef.map((folder) => folder.id);
+      const imagesRef = database
+        .prepare(
+          `SELECT id, folder_id, place_id, asset_key, filename, extension, relative_path, absolute_path,
+                  file_size, width, height, display_orientation, media_type, mime_type, duration_ms,
+                  is_animated, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp,
+                  taken_at, taken_at_source, thumbnail_path, preview_path, playback_strategy,
+                  caption, is_trashed, trashed_at, is_deleted, deleted_at, created_at, updated_at
+           FROM images
+           WHERE folder_id IN (${folderIdsRef.map(() => '?').join(',')})
+           ORDER BY id`
+        )
+        .all(...folderIdsRef);
+      const postItemsRef = database
+        .prepare(`SELECT * FROM post_items WHERE post_id IN (${relatedPostIdsRef.map(() => '?').join(',')}) ORDER BY post_id, position`)
+        .all(...relatedPostIdsRef);
+      const likesRef = database
+        .prepare(`SELECT * FROM likes WHERE post_id IN (${relatedPostIdsRef.map(() => '?').join(',')}) ORDER BY post_id`)
+        .all(...relatedPostIdsRef);
+      const collectionsRef = database
+        .prepare(`SELECT * FROM collection_items WHERE post_id IN (${relatedPostIdsRef.map(() => '?').join(',')}) ORDER BY collection_id, post_id`)
+        .all(...relatedPostIdsRef);
+      const expectedRevision = createHash('sha256')
+        .update(JSON.stringify({
+          folders: foldersRef,
+          images: imagesRef,
+          posts: ownerPostsRef,
+          postItems: postItemsRef,
+          likes: likesRef,
+          collections: collectionsRef
+        }))
+        .digest('hex');
+
+      const input = {
+        ownerFolderId: 1,
+        creatorPath: 'creator',
+        entries,
+        pathExists: (relativePath: string) => presentPaths.has(relativePath)
+      };
+
+      const dryRun = reconcileCreatorWorkPostTopology(input, { dryRun: true }, database);
+      expect(dryRun.canApply).toBe(true);
+      expect(dryRun.revision).toBe(expectedRevision);
+      expect(dryRun.postsToCreate).toBe(1);
+
+      const applied = reconcileCreatorWorkPostTopology(
+        input,
+        { dryRun: false, expectedRevision: dryRun.revision },
+        database
+      );
+      expect(applied).toMatchObject({ createdPosts: 1, retiredPosts: 0, conflicts: [] });
+      expect(database.prepare('SELECT COUNT(*) AS count FROM post_items WHERE image_id = ?').get(deletedExtraId))
+        .toEqual({ count: 0 });
+
+      // Strictly idempotent on re-run across the 500-item chunk boundary.
+      const stableSnapshot = rowSnapshot(database);
+      const secondDryRun = reconcileCreatorWorkPostTopology(input, { dryRun: true }, database);
+      expect(secondDryRun).toMatchObject({ canApply: true, postsToCreate: 0, itemsToTransfer: 0, postsToRetire: 0 });
+      const secondApplied = reconcileCreatorWorkPostTopology(
+        input,
+        { dryRun: false, expectedRevision: secondDryRun.revision },
+        database
+      );
+      expect(secondApplied).toMatchObject({ createdPosts: 0, updatedPosts: 0, transferredItems: 0, retiredPosts: 0 });
+      expect(rowSnapshot(database)).toBe(stableSnapshot);
+
+      // Negative check: an active present extra image on an existing destination Post still triggers conflict.
+      const activeExtraId = 9002;
+      insertImage(database, activeExtraId, 102, 'creator/work-02/active-extra.jpg');
+      presentPaths.add('creator/work-02/active-extra.jpg');
+      database.prepare('INSERT INTO post_items (post_id, image_id, position) VALUES (1002, ?, 53)').run(activeExtraId);
+      const conflictDryRun = reconcileCreatorWorkPostTopology(input, { dryRun: true }, database);
+      expect(conflictDryRun.canApply).toBe(false);
+      expect(conflictDryRun.activeOwnerConflicts).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          code: 'POST_ITEM_ACTIVE_OWNER_CONFLICT',
+          currentOwnerPostId: 1002,
+          imageIds: [activeExtraId]
+        })
+      ]));
+    } finally {
+      database.close();
+    }
+  });
+
+  it('rolls back when batched post-commit verification detects corrupted post_items', () => {
+    insertPost(fixture.database, 900, 1, 'creator/merged-work', [101, 102, 103, 104, 105]);
+    const before = rowSnapshot(fixture.database);
+    const dryRun = run(fixture, true);
+    fixture.database.exec(`
+      CREATE TRIGGER corrupt_post_item_after_insert
+      AFTER INSERT ON post_items
+      WHEN NEW.image_id = 104
+      BEGIN
+        DELETE FROM post_items WHERE post_id = NEW.post_id AND image_id = NEW.image_id;
+      END;
+    `);
+    expect(() => run(fixture, false, dryRun.revision)).toThrowError(/Topology verification failed for destination Post/);
     expect(rowSnapshot(fixture.database)).toBe(before);
   });
 });

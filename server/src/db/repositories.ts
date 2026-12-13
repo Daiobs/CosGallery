@@ -5,6 +5,11 @@ import { createUnchangedReadCache } from './unchanged-read-cache.js';
 import { resolveSearchMatchedMembers, searchVisiblePostMatches } from './media-search.js';
 import { invalidateGalleryStatisticsCache } from '../services/gallery-statistics-cache.js';
 import { effectivePostSortSql } from './work-sort-sql.js';
+import {
+  buildDefaultWorkCopySql,
+  buildExcludedLegacyPrimaryCopyPostIdsSql,
+  canUseLegacyWorkVisibilitySql
+} from './work-visibility-predicate.js';
 import { getReelOriginalVersion, clearReelSourceVersionCache } from '../utils/reel-source-version.js';
 import { derivativeVersion, derivativeSourceVersion } from '../utils/derivative-version.js';
 import { tableExists, tableHasColumn } from './schema-compat.js';
@@ -129,14 +134,8 @@ const NOT_EXPLICIT_FOLDER_COVER_SQL =
 
 // Presentation chooses an explicit primary copy, never a title/number match.
 // Keep secondary Posts and their media IDs intact for existing direct links.
-const DEFAULT_WORK_COPY_SQL = `NOT EXISTS (
-  SELECT 1 FROM archive_catalog_local_works presentation_copy
-  JOIN archive_catalog_works presentation_work ON presentation_work.id=presentation_copy.work_id
-  WHERE presentation_copy.post_id=posts.id AND presentation_work.primary_local_work_id IS NOT NULL
-    AND (presentation_work.primary_local_work_id<>presentation_copy.id OR presentation_copy.is_active<>1
-      OR NOT EXISTS (SELECT 1 FROM archive_catalog_local_creator_folders presentation_folder
-        WHERE presentation_folder.id=presentation_copy.local_creator_folder_id AND presentation_folder.is_active=1))
-)`;
+const DEFAULT_WORK_COPY_SQL = buildDefaultWorkCopySql('posts');
+const DEFAULT_WORK_COPY_P_SQL = buildDefaultWorkCopySql('p');
 const READABLE_POST_WHERE_SQL =
   `posts.is_deleted = 0 AND posts.is_trashed = 0 AND ${NORMAL_FOLDER_ROLE_SQL} AND ${NOT_EXPLICIT_FOLDER_COVER_SQL}`;
 export const VISIBLE_POST_WHERE_SQL = `${READABLE_POST_WHERE_SQL} AND ${DEFAULT_WORK_COPY_SQL}`;
@@ -219,7 +218,7 @@ const NEWEST_POST_AVATAR_IMAGE_ID_SQL = `
   WHERE p.folder_id = folders.id
     AND p.is_deleted = 0
     AND p.is_trashed = 0
-    AND ${DEFAULT_WORK_COPY_SQL.replaceAll('posts.id', 'p.id')}
+    AND ${DEFAULT_WORK_COPY_P_SQL}
   ORDER BY p.sort_timestamp DESC, p.id DESC
   LIMIT 1
 `;
@@ -476,7 +475,7 @@ const FOLDER_SUMMARY_SELECT_SQL = `
       WHERE p.folder_id = folders.id
         AND p.is_deleted = 0
         AND p.is_trashed = 0
-        AND ${DEFAULT_WORK_COPY_SQL.replaceAll('posts.id', 'p.id')}
+        AND ${DEFAULT_WORK_COPY_P_SQL}
         AND NOT (
           img.folder_id = p.folder_id
           AND LOWER(img.filename) IN (${COVER_FILENAME_SQL})
@@ -491,7 +490,7 @@ const FOLDER_SUMMARY_SELECT_SQL = `
         AND p.is_deleted = 0
         AND p.is_trashed = 0
         AND p.post_type = 'carousel'
-        AND ${DEFAULT_WORK_COPY_SQL.replaceAll('posts.id', 'p.id')}
+        AND ${DEFAULT_WORK_COPY_P_SQL}
         AND NOT (
           img.folder_id = p.folder_id
           AND LOWER(img.filename) IN (${COVER_FILENAME_SQL})
@@ -506,7 +505,7 @@ const FOLDER_SUMMARY_SELECT_SQL = `
         AND p.is_deleted = 0
         AND p.is_trashed = 0
         AND p.post_type = 'single'
-        AND ${DEFAULT_WORK_COPY_SQL.replaceAll('posts.id', 'p.id')}
+        AND ${DEFAULT_WORK_COPY_P_SQL}
         AND img.media_type = 'video'
     ) AS video_count,
     (
@@ -517,7 +516,7 @@ const FOLDER_SUMMARY_SELECT_SQL = `
       WHERE p.folder_id = folders.id
         AND p.is_deleted = 0
         AND p.is_trashed = 0
-        AND ${DEFAULT_WORK_COPY_SQL.replaceAll('posts.id', 'p.id')}
+        AND ${DEFAULT_WORK_COPY_P_SQL}
     ) AS latest_image_mtime_ms,
     CASE WHEN ${HAS_AVATAR_STORY_SQL} THEN 1 ELSE 0 END AS has_avatar_story,
     ${FOLDER_SUMMARY_AVATAR_IMAGE_ID_SQL} AS summary_avatar_image_id,
@@ -1102,6 +1101,10 @@ const readHasAnyWorkRemovals = createUnchangedReadCache<boolean>();
 
 function getExcludedFeedPostIds(): number[] {
   return readExcludedFeedPostIdsCache(databaseManager.connection, () => {
+    const legacySupport = canUseLegacyWorkVisibilitySql(databaseManager.connection);
+    const legacyUnionSql = legacySupport.hasCatalogTables
+      ? `\n      UNION\n      ${buildExcludedLegacyPrimaryCopyPostIdsSql({ includeVolumeCheck: legacySupport.hasVolumeId })}`
+      : '';
     const rows = database.prepare(
       `
       SELECT DISTINCT pi.post_id AS postId
@@ -1125,7 +1128,7 @@ function getExcludedFeedPostIds(): number[] {
             WHERE presentation_folder.id = presentation_copy.local_creator_folder_id
               AND presentation_folder.is_active = 1
           )
-        )
+        )${legacyUnionSql}
       `
     ).all() as Array<{ postId: number }>;
     return rows.map((r) => Number(r.postId)).filter((id) => Number.isSafeInteger(id));
@@ -1260,7 +1263,7 @@ export const folderRepository = {
               WHERE p.folder_id = folders.id
                 AND p.is_deleted = 0
                 AND p.is_trashed = 0
-                AND ${DEFAULT_WORK_COPY_SQL.replaceAll('posts.id', 'p.id')}
+                AND ${DEFAULT_WORK_COPY_P_SQL}
                 AND NOT (
                   img.folder_id = p.folder_id
                   AND LOWER(img.filename) IN (${COVER_FILENAME_SQL})
@@ -1275,7 +1278,7 @@ export const folderRepository = {
                 AND p.is_deleted = 0
                 AND p.is_trashed = 0
                 AND p.post_type = 'carousel'
-                AND ${DEFAULT_WORK_COPY_SQL.replaceAll('posts.id', 'p.id')}
+                AND ${DEFAULT_WORK_COPY_P_SQL}
                 AND NOT (
                   img.folder_id = p.folder_id
                   AND LOWER(img.filename) IN (${COVER_FILENAME_SQL})
@@ -1290,7 +1293,7 @@ export const folderRepository = {
                 AND p.is_deleted = 0
                 AND p.is_trashed = 0
                 AND p.post_type = 'single'
-                AND ${DEFAULT_WORK_COPY_SQL.replaceAll('posts.id', 'p.id')}
+                AND ${DEFAULT_WORK_COPY_P_SQL}
                 AND img.media_type = 'video'
             ) AS video_count,
             (
@@ -1301,7 +1304,7 @@ export const folderRepository = {
               WHERE p.folder_id = folders.id
                 AND p.is_deleted = 0
                 AND p.is_trashed = 0
-                AND ${DEFAULT_WORK_COPY_SQL.replaceAll('posts.id', 'p.id')}
+                AND ${DEFAULT_WORK_COPY_P_SQL}
             ) AS latest_image_mtime_ms,
             CASE WHEN ${HAS_AVATAR_STORY_SQL} THEN 1 ELSE 0 END AS has_avatar_story,
             ${FOLDER_SUMMARY_AVATAR_IMAGE_ID_SQL} AS summary_avatar_image_id

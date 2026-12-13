@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import type { BigIntStats, Stats } from 'node:fs';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import path from 'node:path';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 
 import pLimit from 'p-limit';
 
@@ -253,6 +255,8 @@ interface ScanSummary {
   volumeSummaryJson?: string | null;
   volumeSummaries?: VolumeScanExecutionSummary[];
   rebindCandidates?: CrossVolumeCreatorConflictEntry[];
+  unreadableSourceConflicts?: CrossVolumeCreatorConflictEntry[];
+  enumerationFailureVolumeIds?: number[];
   completedOnlineVolumeIds?: number[];
   verifiedAnchorFingerprintByVolumeId?: Record<number, string | null>;
   verifiedTopLevelDirNamesByVolumeId?: Record<number, string[]>;
@@ -313,6 +317,11 @@ type PreparedImageWrite =
   | {
       kind: 'reconcile_move';
       file: IndexedFileCandidate;
+      sourceFolderId: number;
+      projectedImage: Pick<
+        ImageRecord,
+        'id' | 'relative_path' | 'place_id' | 'taken_at' | 'taken_at_source' | 'sort_timestamp'
+      >;
       input: ReconcileImageMoveInput;
       placeCandidate: ResolvedPlaceCandidate;
       summary: ProcessedFileSummary;
@@ -368,6 +377,7 @@ interface IndexedFolderScanOptions {
   storyOwnerFolderId?: number | null;
   carouselOwnerFolderId?: number | null;
   folderHadErrors?: boolean;
+  deferredCrossWorkMoves?: Array<Extract<PreparedImageMutation, { kind: 'reconcile_move' }>>;
 }
 
 interface ReservedCarouselScanResult {
@@ -375,6 +385,11 @@ interface ReservedCarouselScanResult {
   results: SourceFolderScanResult[];
   postTopologyRepair?: CreatorWorkPostTopologySummary;
   verifiedWorkRelativePaths?: string[];
+  preservedFolderIds?: number[];
+  fullyStagedMovedSourceFolderIds?: number[];
+  deferredMoveDestinationFolderPaths?: string[];
+  deferredCrossWorkMoveNewFiles?: number;
+  deferredCrossWorkMoveUpdatedFiles?: number;
 }
 
 interface PendingCarouselPost {
@@ -451,6 +466,7 @@ interface ImageProcessingContext {
   carouselSourceIndex?: Map<string, ReturnType<typeof postRepository.listCarouselSourceImages>>;
   admissionContentReview?: boolean;
   deferredAbsences?: DeferredAbsencePlan;
+  protectionIndex?: VolumeProtectionIndex;
 }
 
 type RebuildDerivativeReuseCandidate = Pick<
@@ -558,6 +574,8 @@ export interface ScanProgressSnapshot {
 const discoveryLimit = pLimit(appConfig.scanDiscoveryConcurrency);
 const derivativeLimit = pLimit(appConfig.scanDerivativeConcurrency);
 const SCAN_COMMIT_CHUNK_SIZE = 100;
+export const THUMBNAIL_REBUILD_CURSOR_BATCH_SIZE = 500;
+const VOLUME_PROTECTION_FRESHNESS_CHECK_INTERVAL = 64;
 const HEARTBEAT_INTERVAL_MS = 5000;
 const DERIVATIVE_CACHE_KEEP_FILE = '.gitkeep';
 const ROOT_DISCOVERY_LABEL = '(root)';
@@ -566,6 +584,395 @@ const MAX_SCAN_ERROR_TEXT_LENGTH = 8000;
 const MAX_SCAN_ERROR_LINE_LENGTH = 2000;
 export const LIBRARY_REBUILD_REQUIRED_MESSAGE =
   'Library rebuild required before scanning because the configured gallery root changed.';
+
+interface VolumeProtectionDbVersion {
+  dataVersion: number;
+  schemaVersion: number;
+  totalChanges: number;
+}
+
+export interface VolumeProtectionIndexOptions {
+  /**
+   * Re-check SQLite `(data_version, schema_version, total_changes)` automatically
+   * after this many lookups without an explicit `ensureFresh()` call.
+   * Defaults to 64.
+   */
+  freshnessCheckInterval?: number;
+}
+
+function resolvePositiveIntegerOption(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 1
+    ? Math.floor(value)
+    : fallback;
+}
+
+function sameProtectionDbVersion(
+  a: VolumeProtectionDbVersion,
+  b: VolumeProtectionDbVersion
+): boolean {
+  return (
+    a.dataVersion === b.dataVersion
+    && a.schemaVersion === b.schemaVersion
+    && a.totalChanges === b.totalChanges
+  );
+}
+
+function normalizeProtectionRelativePath(value: string, foldCase: boolean): string | null {
+  if (!value) {
+    return null;
+  }
+  const stripped = normalizePath(value).replace(/^\/+|\/+$/g, '');
+  if (!stripped) {
+    return null;
+  }
+  const canonical = path.posix.normalize(stripped).replace(/^\/+|\/+$/g, '');
+  if (!canonical || canonical === '.' || canonical === '..' || canonical.startsWith('../')) {
+    return null;
+  }
+  return foldCase ? canonical.toLowerCase() : canonical;
+}
+
+function matchesNormalizedRemovedWorkPath(
+  normalizedCandidate: string,
+  removedPaths: ReadonlySet<string>
+): boolean {
+  if (removedPaths.size === 0) {
+    return false;
+  }
+  if (removedPaths.has(normalizedCandidate)) {
+    return true;
+  }
+  let slashIndex = normalizedCandidate.lastIndexOf('/');
+  while (slashIndex > 0) {
+    if (removedPaths.has(normalizedCandidate.slice(0, slashIndex))) {
+      return true;
+    }
+    slashIndex = normalizedCandidate.lastIndexOf('/', slashIndex - 1);
+  }
+  return false;
+}
+
+function matchesRemovedWorkPathSet(
+  relativePath: string,
+  removedPaths: ReadonlySet<string>,
+  foldCase: boolean
+): boolean {
+  if (removedPaths.size === 0) {
+    return false;
+  }
+  const normalized = normalizeProtectionRelativePath(relativePath, foldCase);
+  if (!normalized) {
+    return false;
+  }
+  return matchesNormalizedRemovedWorkPath(normalized, removedPaths);
+}
+
+function loadRemovedWorkPathSet(
+  db: DatabaseSync,
+  volumeId: number | undefined,
+  foldCase: boolean
+): Set<string> {
+  const result = new Set<string>();
+  if (!tableExists(db, 'work_removal_paths')) {
+    return result;
+  }
+  const rows = (
+    volumeId !== undefined && tableHasColumn(db, 'work_removal_paths', 'volume_id')
+      ? volumeId === PRIMARY_VOLUME_ID
+        ? db
+            .prepare('SELECT relative_path FROM work_removal_paths WHERE volume_id = ? OR volume_id IS NULL')
+            .all(volumeId)
+        : db.prepare('SELECT relative_path FROM work_removal_paths WHERE volume_id = ?').all(volumeId)
+      : db.prepare('SELECT relative_path FROM work_removal_paths').all()
+  ) as Array<{ relative_path: string }>;
+
+  for (const row of rows) {
+    const normalized = normalizeProtectionRelativePath(row.relative_path, foldCase);
+    if (normalized) {
+      result.add(normalized);
+    }
+  }
+  return result;
+}
+
+function loadActiveMediaTrashPathSet(
+  db: DatabaseSync,
+  volumeId: number | undefined,
+  foldCase: boolean
+): Set<string> {
+  const result = new Set<string>();
+  if (!tableExists(db, 'media_trash_entries') || !tableExists(db, 'images')) {
+    return result;
+  }
+  const rows = (
+    volumeId !== undefined && tableExists(db, 'folders') && tableHasColumn(db, 'folders', 'volume_id')
+      ? volumeId === PRIMARY_VOLUME_ID
+        ? db
+            .prepare(
+              `SELECT i.relative_path
+               FROM media_trash_entries AS m
+               JOIN images AS i ON i.id = m.image_id
+               JOIN folders AS f ON f.id = i.folder_id
+               WHERE m.active = 1 AND (f.volume_id = ? OR f.volume_id IS NULL)`
+            )
+            .all(volumeId)
+        : db
+            .prepare(
+              `SELECT i.relative_path
+               FROM media_trash_entries AS m
+               JOIN images AS i ON i.id = m.image_id
+               JOIN folders AS f ON f.id = i.folder_id
+               WHERE m.active = 1 AND f.volume_id = ?`
+            )
+            .all(volumeId)
+      : db
+          .prepare(
+            `SELECT i.relative_path
+             FROM media_trash_entries AS m
+             JOIN images AS i ON i.id = m.image_id
+             WHERE m.active = 1`
+          )
+          .all()
+  ) as Array<{ relative_path: string }>;
+
+  for (const row of rows) {
+    const normalized = normalizeProtectionRelativePath(row.relative_path, foldCase);
+    if (normalized) {
+      result.add(normalized);
+    }
+  }
+  return result;
+}
+
+/**
+ * Per-scan, per-volume invalidatable protection index for `work_removal_paths`
+ * and active `media_trash_entries`.
+ *
+ * Scoped strictly to an active scan (never a process-global cache). Tracks
+ * SQLite `(data_version, schema_version, total_changes)` plus `process.platform`
+ * so any concurrent same-connection or cross-connection mutation immediately
+ * invalidates and reloads the snapshot.
+ */
+export class VolumeProtectionIndex {
+  private readonly freshnessCheckInterval: number;
+  private versionStmt: StatementSync | null = null;
+  private loaded = false;
+  private invalidated = false;
+  private loadedDataVersion = -1;
+  private loadedSchemaVersion = -1;
+  private loadedTotalChanges = -1;
+  private loadedPlatform: NodeJS.Platform | null = null;
+  private lookupsSinceFreshnessCheck = 0;
+  private removedWorkPaths = new Set<string>();
+  private activeMediaTrashPaths = new Set<string>();
+  private snapshotReloadCount = 0;
+  private versionCheckCount = 0;
+
+  constructor(
+    private readonly db: DatabaseSync,
+    private readonly volumeId?: number,
+    options: VolumeProtectionIndexOptions = {}
+  ) {
+    this.freshnessCheckInterval = resolvePositiveIntegerOption(
+      options.freshnessCheckInterval,
+      VOLUME_PROTECTION_FRESHNESS_CHECK_INTERVAL
+    );
+  }
+
+  get reloadCount(): number {
+    return this.snapshotReloadCount;
+  }
+
+  get freshnessCheckCount(): number {
+    return this.versionCheckCount;
+  }
+
+  get removedWorkPathCount(): number {
+    return this.removedWorkPaths.size;
+  }
+
+  get activeMediaTrashPathCount(): number {
+    return this.activeMediaTrashPaths.size;
+  }
+
+  matchesTarget(db: DatabaseSync, volumeId?: number): boolean {
+    return this.db === db && this.volumeId === volumeId;
+  }
+
+  invalidate(): void {
+    this.invalidated = true;
+  }
+
+  private readDbVersion(): VolumeProtectionDbVersion | null {
+    try {
+      if (!this.versionStmt) {
+        this.versionStmt = this.db.prepare(
+          'SELECT dv.data_version AS data_version, sv.schema_version AS schema_version, total_changes() AS total_changes FROM pragma_data_version AS dv, pragma_schema_version AS sv'
+        );
+      }
+      const row = this.versionStmt.get() as
+        | { data_version: number; schema_version: number; total_changes: number }
+        | undefined;
+      if (!row) {
+        return null;
+      }
+      const dataVersion = Number(row.data_version);
+      const schemaVersion = Number(row.schema_version);
+      const totalChanges = Number(row.total_changes);
+      if (
+        !Number.isFinite(dataVersion)
+        || !Number.isFinite(schemaVersion)
+        || !Number.isFinite(totalChanges)
+      ) {
+        return null;
+      }
+      return { dataVersion, schemaVersion, totalChanges };
+    } catch {
+      return null;
+    }
+  }
+
+  private isInTransaction(): boolean {
+    return Boolean((this.db as DatabaseSync & { isTransaction?: boolean }).isTransaction);
+  }
+
+  private markUncached(currentPlatform: NodeJS.Platform): void {
+    this.loaded = false;
+    this.invalidated = true;
+    this.loadedPlatform = currentPlatform;
+    this.loadedDataVersion = -1;
+    this.loadedSchemaVersion = -1;
+    this.loadedTotalChanges = -1;
+  }
+
+  ensureFresh(): boolean {
+    this.lookupsSinceFreshnessCheck = 0;
+    this.versionCheckCount += 1;
+    const currentPlatform = process.platform;
+    const foldCase = currentPlatform === 'win32';
+
+    // Never cache a snapshot taken inside an active transaction: SQLite does not
+    // decrement `total_changes()` on ROLLBACK, so caching in-tx mutations would
+    // poison post-rollback lookups.
+    if (this.isInTransaction()) {
+      this.removedWorkPaths = loadRemovedWorkPathSet(this.db, this.volumeId, foldCase);
+      this.activeMediaTrashPaths = loadActiveMediaTrashPathSet(this.db, this.volumeId, foldCase);
+      this.snapshotReloadCount += 1;
+      this.markUncached(currentPlatform);
+      return true;
+    }
+
+    const versionBefore = this.readDbVersion();
+    const isFresh =
+      this.loaded
+      && !this.invalidated
+      && this.loadedPlatform === currentPlatform
+      && versionBefore !== null
+      && sameProtectionDbVersion(versionBefore, {
+        dataVersion: this.loadedDataVersion,
+        schemaVersion: this.loadedSchemaVersion,
+        totalChanges: this.loadedTotalChanges
+      });
+
+    if (isFresh) {
+      return false;
+    }
+
+    // Re-read `(data_version, schema_version, total_changes)` after loading both
+    // tables (with one retry) so a concurrent commit between the two SELECTs
+    // cannot leave a torn snapshot cached as fresh.
+    let before = versionBefore;
+    let nextRemovedWorkPaths = new Set<string>();
+    let nextActiveMediaTrashPaths = new Set<string>();
+    let consistentVersion: VolumeProtectionDbVersion | null = null;
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (attempt > 0) {
+        before = this.readDbVersion();
+      }
+      nextRemovedWorkPaths = loadRemovedWorkPathSet(this.db, this.volumeId, foldCase);
+      nextActiveMediaTrashPaths = loadActiveMediaTrashPathSet(this.db, this.volumeId, foldCase);
+      this.snapshotReloadCount += 1;
+
+      if (this.isInTransaction()) {
+        consistentVersion = null;
+        break;
+      }
+
+      const after = this.readDbVersion();
+      if (before !== null && after !== null && sameProtectionDbVersion(before, after)) {
+        consistentVersion = before;
+        break;
+      }
+    }
+
+    this.removedWorkPaths = nextRemovedWorkPaths;
+    this.activeMediaTrashPaths = nextActiveMediaTrashPaths;
+    if (consistentVersion !== null) {
+      this.loaded = true;
+      this.invalidated = false;
+      this.loadedPlatform = currentPlatform;
+      this.loadedDataVersion = consistentVersion.dataVersion;
+      this.loadedSchemaVersion = consistentVersion.schemaVersion;
+      this.loadedTotalChanges = consistentVersion.totalChanges;
+    } else {
+      this.markUncached(currentPlatform);
+    }
+    return true;
+  }
+
+  private maybeCheckFreshness(): void {
+    if (
+      !this.loaded
+      || this.invalidated
+      || this.loadedPlatform !== process.platform
+      || this.isInTransaction()
+    ) {
+      this.ensureFresh();
+      return;
+    }
+    this.lookupsSinceFreshnessCheck += 1;
+    if (this.lookupsSinceFreshnessCheck >= this.freshnessCheckInterval) {
+      this.ensureFresh();
+    }
+  }
+
+  isRemovedWorkPath(relativePath: string): boolean {
+    this.maybeCheckFreshness();
+    return matchesRemovedWorkPathSet(relativePath, this.removedWorkPaths, this.loadedPlatform === 'win32');
+  }
+
+  isActiveTrashedMediaPath(relativePath: string): boolean {
+    this.maybeCheckFreshness();
+    if (this.activeMediaTrashPaths.size === 0) {
+      return false;
+    }
+    const normalized = normalizeProtectionRelativePath(relativePath, this.loadedPlatform === 'win32');
+    return normalized !== null && this.activeMediaTrashPaths.has(normalized);
+  }
+
+  isManagedGalleryPath(relativePath: string): boolean {
+    return (
+      this.isRemovedWorkPath(relativePath)
+      || matchesRelativeRoot(relativePath, appConfig.managedGalleryRelativeIgnores)
+    );
+  }
+
+  isExcludedDiscoveredFile(relativePath: string): boolean {
+    this.maybeCheckFreshness();
+    const foldCase = this.loadedPlatform === 'win32';
+    const normalized = normalizeProtectionRelativePath(relativePath, foldCase);
+    if (normalized !== null) {
+      if (this.activeMediaTrashPaths.size > 0 && this.activeMediaTrashPaths.has(normalized)) {
+        return true;
+      }
+      if (matchesNormalizedRemovedWorkPath(normalized, this.removedWorkPaths)) {
+        return true;
+      }
+    }
+    return matchesRelativeRoot(relativePath, appConfig.managedGalleryRelativeIgnores);
+  }
+}
 
 function createEmptySummary(): ScanSummary {
   return {
@@ -1389,6 +1796,61 @@ class ScannerService {
             }
           }
 
+          if (
+            completedIds
+            && completedIds.length > 0
+            && scanSummary.enumerationFailureVolumeIds?.some((volId) => completedIds.includes(volId))
+          ) {
+            throw new CatalogReconcileSafetyError(
+              '跨卷前置检查存在目标存储卷读取失败，已中止 LocalWork 停用与缺失任务规划。'
+            );
+          }
+
+          const protectedRebindSourceOccupationKeysByVolumeId: Record<number, string[]> = {};
+          const protectedRebindTargetOccupationKeysByVolumeId: Record<number, string[]> = {};
+          const addProtectedOccupationKey = (
+            targetMap: Record<number, string[]>,
+            volId: number,
+            rawKey: string
+          ): void => {
+            const occKey = normalizeCreatorFolderOccupationKey(rawKey);
+            if (!occKey) return;
+            const list = targetMap[volId] ?? [];
+            if (!list.includes(occKey)) {
+              list.push(occKey);
+            }
+            targetMap[volId] = list;
+          };
+          for (const [rawVolId, keys] of Object.entries(
+            options.catalogOptions?.protectedRebindSourceOccupationKeysByVolumeId ?? {}
+          )) {
+            const volId = Number(rawVolId);
+            if (!Number.isInteger(volId)) continue;
+            for (const key of keys) addProtectedOccupationKey(protectedRebindSourceOccupationKeysByVolumeId, volId, key);
+          }
+          for (const [rawVolId, keys] of Object.entries(
+            options.catalogOptions?.protectedRebindTargetOccupationKeysByVolumeId ?? {}
+          )) {
+            const volId = Number(rawVolId);
+            if (!Number.isInteger(volId)) continue;
+            for (const key of keys) addProtectedOccupationKey(protectedRebindTargetOccupationKeysByVolumeId, volId, key);
+          }
+          const protectedCrossVolumeEntries = [
+            ...(scanSummary.rebindCandidates ?? []),
+            ...(scanSummary.unreadableSourceConflicts ?? [])
+          ];
+          for (const entry of protectedCrossVolumeEntries) {
+            const rawKey = entry.occupationKey || entry.ownerFolderPath || entry.folderName;
+            if (!rawKey) continue;
+            if (entry.ownerVolumeId !== null) {
+              addProtectedOccupationKey(protectedRebindSourceOccupationKeysByVolumeId, entry.ownerVolumeId, rawKey);
+            }
+            for (const targetVolId of entry.targetVolumeIds) {
+              if (targetVolId === entry.ownerVolumeId) continue;
+              addProtectedOccupationKey(protectedRebindTargetOccupationKeysByVolumeId, targetVolId, rawKey);
+            }
+          }
+
           archiveCatalog = await new ArchiveCatalogPipelineService().refreshAfterGalleryScan({
             ...options.catalogOptions,
             ...(completedIds && completedIds.length > 0 ? { onlineVolumeIds: completedIds } : {}),
@@ -1404,6 +1866,8 @@ class ScannerService {
             ...(scanSummary.verifiedWorkRelativePathsByVolumeId !== undefined
               ? { expectedWorkRelativePathsByVolumeId: scanSummary.verifiedWorkRelativePathsByVolumeId }
               : {}),
+            protectedRebindSourceOccupationKeysByVolumeId,
+            protectedRebindTargetOccupationKeysByVolumeId,
             preferIndexedGallery: options.catalogOptions?.preferIndexedGallery ?? true,
             verifyGalleryRootIdentity: true
           });
@@ -1543,7 +2007,8 @@ class ScannerService {
     creatorName: string,
     workFolderName: string,
     volumeRoot = appConfig.galleryRoot,
-    volumeId = PRIMARY_VOLUME_ID
+    volumeId = PRIMARY_VOLUME_ID,
+    protectionIndex?: VolumeProtectionIndex
   ): Promise<void> {
     const isDirectName = (name: string) => Boolean(name)
       && name === name.trim()
@@ -1576,7 +2041,8 @@ class ScannerService {
       }
     }
     const relativePath = normalizePath(`${creatorName}/${workFolderName}`);
-    if (isHiddenPath(relativePath) || this.isManagedGalleryPath(relativePath, volumeId)
+    protectionIndex?.ensureFresh();
+    if (isHiddenPath(relativePath) || this.isManagedGalleryPath(relativePath, volumeId, protectionIndex)
       || matchesExcludedFolder(relativePath, this.getEffectiveExcludedFolderRules())) {
       throw new Error('Work-scoped scan directory is excluded from the gallery');
     }
@@ -1667,14 +2133,17 @@ class ScannerService {
     return this.resolveScanRunResult(summary);
   }
 
-  async rebuildThumbnails(reason = 'rebuild-thumbnails'): Promise<ScanRunResult | undefined> {
+  async rebuildThumbnails(
+    reason = 'rebuild-thumbnails',
+    options?: { batchSize?: number }
+  ): Promise<ScanRunResult | undefined> {
     shutdownCoordinator.assertNotDraining('thumbnail rebuild');
     assertStoragePersistentWritable(storageService, 'thumbnail rebuild');
     if (this.isLibraryRebuildRequired()) {
       throw new Error(LIBRARY_REBUILD_REQUIRED_MESSAGE);
     }
     assertValidStorageTopology(buildAppStorageTopologySnapshot());
-    const summary = await this.enqueue(reason, async () => this.performThumbnailRebuild(reason));
+    const summary = await this.enqueue(reason, async () => this.performThumbnailRebuild(reason, options));
     return this.resolveScanRunResult(summary);
   }
 
@@ -2094,17 +2563,21 @@ class ScannerService {
     await this.resetDerivativeDirectory(appConfig.thumbnailsDir);
   }
 
-  private isManagedGalleryPath(relativePath: string, volumeId?: number): boolean {
-    const fold = (value: string) => (process.platform === 'win32' ? value.toLocaleLowerCase() : value);
-    const value = fold(normalizePath(relativePath));
+  private isManagedGalleryPath(
+    relativePath: string,
+    volumeId?: number,
+    protectionIndex?: VolumeProtectionIndex
+  ): boolean {
     const db = databaseManager.connection;
-    const removed = (
-      volumeId !== undefined && tableHasColumn(db, 'work_removal_paths', 'volume_id')
-        ? db.prepare('SELECT relative_path FROM work_removal_paths WHERE volume_id = ?').all(volumeId)
-        : db.prepare('SELECT relative_path FROM work_removal_paths').all()
-    ) as Array<{ relative_path: string }>;
-    return removed.some((row) => value === fold(row.relative_path) || value.startsWith(`${fold(row.relative_path)}/`))
-      || matchesRelativeRoot(relativePath, appConfig.managedGalleryRelativeIgnores);
+    if (protectionIndex && protectionIndex.matchesTarget(db, volumeId)) {
+      return protectionIndex.isManagedGalleryPath(relativePath);
+    }
+    const foldCase = process.platform === 'win32';
+    const removedPaths = loadRemovedWorkPathSet(db, volumeId, foldCase);
+    return (
+      matchesRemovedWorkPathSet(relativePath, removedPaths, foldCase)
+      || matchesRelativeRoot(relativePath, appConfig.managedGalleryRelativeIgnores)
+    );
   }
 
   private getCustomExcludedFolderRules(): string[] {
@@ -2130,7 +2603,8 @@ class ScannerService {
     treatCarouselsAsFolders = this.shouldTreatCarouselsAsFolders(),
     excludedFolderRules = this.getEffectiveExcludedFolderRules(),
     volumeId?: number,
-    skipTopLevelOccupationKeys?: Set<string>
+    skipTopLevelOccupationKeys?: Set<string>,
+    protectionIndex?: VolumeProtectionIndex
   ): Promise<void> {
     if (currentRelativePath && matchesExcludedFolder(currentRelativePath, excludedFolderRules)) {
       return;
@@ -2154,6 +2628,8 @@ class ScannerService {
       return;
     }
 
+    protectionIndex?.ensureFresh();
+
     const childDirectories: Array<{ absolutePath: string; relativePath: string }> = [];
     let hasDirectImages = false;
     let hasCarouselDirectories = false;
@@ -2173,7 +2649,10 @@ class ScannerService {
         ) {
           continue;
         }
-        if (this.isManagedGalleryPath(relativeEntryPath, volumeId) || matchesExcludedFolder(relativeEntryPath, excludedFolderRules)) {
+        if (
+          this.isManagedGalleryPath(relativeEntryPath, volumeId, protectionIndex)
+          || matchesExcludedFolder(relativeEntryPath, excludedFolderRules)
+        ) {
           continue;
         }
 
@@ -2216,6 +2695,10 @@ class ScannerService {
       if (!treatCarouselsAsFolders && currentRelativePath && isCarouselsFolderName(childName)) {
         continue;
       }
+      protectionIndex?.ensureFresh();
+      if (this.isManagedGalleryPath(childDirectory.relativePath, volumeId, protectionIndex)) {
+        continue;
+      }
 
       await this.walkMediaSourceFolders(
         childDirectory.absolutePath,
@@ -2225,7 +2708,8 @@ class ScannerService {
         treatCarouselsAsFolders,
         excludedFolderRules,
         volumeId,
-        skipTopLevelOccupationKeys
+        skipTopLevelOccupationKeys,
+        protectionIndex
       );
     }
   }
@@ -2344,7 +2828,8 @@ class ScannerService {
       }),
       errors,
       false,
-      context.volumeId
+      context.volumeId,
+      context.protectionIndex
     );
 
     const result = await this.scanIndexedFolderFiles({
@@ -2383,48 +2868,37 @@ class ScannerService {
     files: IndexedFileReference[],
     errors: ScanErrorCollector,
     captureIdentity = false,
-    volumeId?: number
+    volumeId?: number,
+    protectionIndex?: VolumeProtectionIndex
   ): Promise<StatIndexedFilesResult> {
+    if (files.length === 0) {
+      return {
+        activeRelativePaths: [],
+        discoveredFiles: [],
+        folderHadErrors: false
+      };
+    }
+
     const activeSlots = new Array<string | undefined>(files.length);
     const discoveredSlots = new Array<IndexedFileCandidate | undefined>(files.length);
     let folderHadErrors = false;
-    const isWin32 = process.platform === 'win32';
     const db = databaseManager.connection;
-    const trashRows = (
-      volumeId !== undefined && tableHasColumn(db, 'folders', 'volume_id')
-        ? db
-            .prepare(
-              `SELECT i.relative_path
-               FROM media_trash_entries AS m
-               JOIN images AS i ON i.id = m.image_id
-               JOIN folders AS f ON f.id = i.folder_id
-               WHERE m.active = 1 AND f.volume_id = ?`
-            )
-            .all(volumeId)
-        : db
-            .prepare('SELECT i.relative_path FROM media_trash_entries m JOIN images i ON i.id = m.image_id WHERE m.active = 1')
-            .all()
-    ) as Array<{ relative_path: string }>;
-    const activeMediaTrashPaths = new Set<string>(
-      trashRows.map((row) => {
-        const normalized = normalizePath(row.relative_path);
-        return isWin32 ? normalized.toLowerCase() : normalized;
-      })
-    );
+    const effectiveProtectionIndex =
+      protectionIndex && protectionIndex.matchesTarget(db, volumeId)
+        ? protectionIndex
+        : new VolumeProtectionIndex(db, volumeId);
+    effectiveProtectionIndex.ensureFresh();
+    const reloadCountBefore = effectiveProtectionIndex.reloadCount;
 
     const indexedFiles = files.map((file, index) => ({ file, index }));
     const statFile = async ({ file, index }: { file: IndexedFileReference; index: number }) => {
       const normalizedRelativePath = normalizePath(file.relativePath);
       activeSlots[index] = normalizedRelativePath;
-      // A user-recycled media original remains on disk but must not be indexed
-      // back into the Post, including when it was the final visible member.
-      if (
-        activeMediaTrashPaths.size > 0 &&
-        activeMediaTrashPaths.has(isWin32 ? normalizedRelativePath.toLowerCase() : normalizedRelativePath)
-      ) {
+      // A user-recycled media original or removed Work path remains on disk
+      // but must not be indexed back into the gallery or Post.
+      if (effectiveProtectionIndex.isExcludedDiscoveredFile(normalizedRelativePath)) {
         return;
       }
-      if (this.isManagedGalleryPath(normalizedRelativePath, volumeId)) return;
 
       try {
         const identityBefore = captureIdentity ? await fs.lstat(file.absolutePath, { bigint: true }) : undefined;
@@ -2463,6 +2937,17 @@ class ScannerService {
 
     await this.runDiscoveryTasks(indexedFiles, statFile);
 
+    // Re-check DB version after async fs.stat I/O so any concurrent trash/removal
+    // that landed while statting (even if a mid-loop reload already fired) cannot resurrect the file.
+    if (effectiveProtectionIndex.ensureFresh() || effectiveProtectionIndex.reloadCount !== reloadCountBefore) {
+      for (let i = 0; i < discoveredSlots.length; i += 1) {
+        const candidate = discoveredSlots[i];
+        if (candidate && effectiveProtectionIndex.isExcludedDiscoveredFile(candidate.relativePath)) {
+          discoveredSlots[i] = undefined;
+        }
+      }
+    }
+
     const activeRelativePaths = activeSlots.filter((value): value is string => value !== undefined);
     const discoveredFiles = discoveredSlots.filter((value): value is IndexedFileCandidate => value !== undefined);
 
@@ -2478,7 +2963,8 @@ class ScannerService {
     currentRelativePath: string,
     excludedFolderRules: string[],
     isWorkRoot = false,
-    volumeId?: number
+    volumeId?: number,
+    protectionIndex?: VolumeProtectionIndex
   ): Promise<IndexedFileReference[]> {
     if (matchesExcludedFolder(currentRelativePath, excludedFolderRules)) {
       return [];
@@ -2498,6 +2984,8 @@ class ScannerService {
       return [];
     }
 
+    protectionIndex?.ensureFresh();
+
     const files: IndexedFileReference[] = [];
 
     for (const entry of entries) {
@@ -2508,11 +2996,23 @@ class ScannerService {
 
       if (entry.isDirectory()) {
         if (isWorkRoot && entry.name === RETAINED_ORIGINALS_DIRECTORY) continue;
-        if (this.isManagedGalleryPath(relativeEntryPath, volumeId) || matchesExcludedFolder(relativeEntryPath, excludedFolderRules)) {
+        if (
+          this.isManagedGalleryPath(relativeEntryPath, volumeId, protectionIndex)
+          || matchesExcludedFolder(relativeEntryPath, excludedFolderRules)
+        ) {
           continue;
         }
 
-        files.push(...await this.collectRecursiveMediaFiles(path.join(currentAbsolutePath, entry.name), relativeEntryPath, excludedFolderRules, false, volumeId));
+        files.push(
+          ...(await this.collectRecursiveMediaFiles(
+            path.join(currentAbsolutePath, entry.name),
+            relativeEntryPath,
+            excludedFolderRules,
+            false,
+            volumeId,
+            protectionIndex
+          ))
+        );
         continue;
       }
 
@@ -2553,6 +3053,7 @@ class ScannerService {
       return [];
     }
 
+    context.protectionIndex?.ensureFresh();
     const storiesDirectory = ownerEntries.find((entry) => {
       if (!entry.isDirectory()) {
         return false;
@@ -2561,7 +3062,7 @@ class ScannerService {
       const relativeEntryPath = normalizePath(`${sourceFolder.relativePath}/${entry.name}`);
       return (
         !isHiddenPath(relativeEntryPath) &&
-        !this.isManagedGalleryPath(relativeEntryPath, context.volumeId) &&
+        !this.isManagedGalleryPath(relativeEntryPath, context.volumeId, context.protectionIndex) &&
         !matchesExcludedFolder(relativeEntryPath, excludedFolderRules) &&
         isStoriesFolderName(entry.name)
       );
@@ -2587,6 +3088,7 @@ class ScannerService {
       return [];
     }
 
+    context.protectionIndex?.ensureFresh();
     const storyResults: SourceFolderScanResult[] = [];
     const directStoryFiles = storiesEntries
       .filter((entry) => entry.isFile() && isSupportedMediaFile(entry.name) && !entry.name.startsWith('.'))
@@ -2601,7 +3103,13 @@ class ScannerService {
         currentFolder: storiesRelativePath,
         discoveredImages: this.progress.discoveredImages + directStoryFiles.length
       });
-      const statResult = await this.statIndexedFiles(directStoryFiles, errors, false, context.volumeId);
+      const statResult = await this.statIndexedFiles(
+        directStoryFiles,
+        errors,
+        false,
+        context.volumeId,
+        context.protectionIndex
+      );
       const result = await this.scanIndexedFolderFiles({
         folderPath: storiesRelativePath,
         scannedFileCount: directStoryFiles.length,
@@ -2641,10 +3149,11 @@ class ScannerService {
         continue;
       }
 
+      context.protectionIndex?.ensureFresh();
       const capsuleRelativePath = normalizePath(`${storiesRelativePath}/${entry.name}`);
       if (
         isHiddenPath(capsuleRelativePath) ||
-        this.isManagedGalleryPath(capsuleRelativePath, context.volumeId) ||
+        this.isManagedGalleryPath(capsuleRelativePath, context.volumeId, context.protectionIndex) ||
         matchesExcludedFolder(capsuleRelativePath, excludedFolderRules)
       ) {
         continue;
@@ -2656,7 +3165,8 @@ class ScannerService {
         capsuleRelativePath,
         excludedFolderRules,
         false,
-        context.volumeId
+        context.volumeId,
+        context.protectionIndex
       );
       if (nestedFiles.length === 0) {
         continue;
@@ -2666,7 +3176,13 @@ class ScannerService {
         currentFolder: capsuleRelativePath,
         discoveredImages: this.progress.discoveredImages + nestedFiles.length
       });
-      const statResult = await this.statIndexedFiles(nestedFiles, errors, false, context.volumeId);
+      const statResult = await this.statIndexedFiles(
+        nestedFiles,
+        errors,
+        false,
+        context.volumeId,
+        context.protectionIndex
+      );
       const result = await this.scanIndexedFolderFiles({
         folderPath: capsuleRelativePath,
         scannedFileCount: nestedFiles.length,
@@ -2717,7 +3233,13 @@ class ScannerService {
     workFolderName?: string
   ): Promise<ReservedCarouselScanResult> {
     if (workFolderName !== undefined) {
-      await this.validateWorkScanScope(sourceFolder.relativePath, workFolderName, context.volumeRoot, context.volumeId);
+      await this.validateWorkScanScope(
+        sourceFolder.relativePath,
+        workFolderName,
+        context.volumeRoot,
+        context.volumeId,
+        context.protectionIndex
+      );
     }
     const creatorEntries = workFolderName !== undefined
       ? [{ name: workFolderName, isDirectory: () => true }]
@@ -2734,6 +3256,8 @@ class ScannerService {
       return { ownerFolder: null, results: [] };
     }
 
+    context.protectionIndex?.ensureFresh();
+
     const ownerFolder = this.resolveFolder(
       existingFolders,
       usedSlugs,
@@ -2746,7 +3270,7 @@ class ScannerService {
         const relativePath = normalizePath(`${sourceFolder.relativePath}/${entry.name}`);
         return (
           !isHiddenPath(relativePath) &&
-          !this.isManagedGalleryPath(relativePath, context.volumeId) &&
+          !this.isManagedGalleryPath(relativePath, context.volumeId, context.protectionIndex) &&
           !matchesExcludedFolder(relativePath, excludedFolderRules)
         );
       })
@@ -2756,19 +3280,27 @@ class ScannerService {
     const verifiedWorkRelativePaths: string[] = [];
     const results: SourceFolderScanResult[] = [];
     const expectedPostTopology: CreatorWorkPostTopologyEntry[] = [];
+    const deferredCrossWorkMoves: Array<Extract<PreparedImageMutation, { kind: 'reconcile_move' }>> = [];
     const deferredImageAbsencesStart = context.deferredAbsences?.folderImageAbsences.length ?? 0;
+    const deferredFolderClearsStart = context.deferredAbsences?.folderClears.length ?? 0;
+    const deferredScanStateUpsertsStart = context.deferredAbsences?.pendingScanStateUpserts.length ?? 0;
     let creatorHadErrors = false;
 
     for (const workEntry of workEntries) {
       await this.activeOperation?.checkpoint();
+      context.protectionIndex?.ensureFresh();
       const workRelativePath = normalizePath(`${sourceFolder.relativePath}/${workEntry.name}`);
+      if (this.isManagedGalleryPath(workRelativePath, context.volumeId, context.protectionIndex)) {
+        continue;
+      }
       const workAbsolutePath = path.join(sourceFolder.absolutePath, workEntry.name);
       const recursiveFiles = await this.collectRecursiveMediaFiles(
         workAbsolutePath,
         workRelativePath,
         excludedFolderRules,
         true,
-        context.volumeId
+        context.volumeId,
+        context.protectionIndex
       );
       recursiveFiles.sort((a, b) => compareNaturalFilename(a.relativePath, b.relativePath));
       if (recursiveFiles.length === 0) continue;
@@ -2790,7 +3322,8 @@ class ScannerService {
         recursiveFiles,
         errors,
         workFolderName !== undefined,
-        context.volumeId
+        context.volumeId,
+        context.protectionIndex
       );
       if (statResult.folderHadErrors) creatorHadErrors = true;
       const result = await this.scanIndexedFolderFiles({
@@ -2808,23 +3341,85 @@ class ScannerService {
         logLabel: 'Creator work indexed',
         role: 'carousel_source',
         carouselOwnerFolderId: ownerFolder.id,
-        folderHadErrors: statResult.folderHadErrors
+        folderHadErrors: statResult.folderHadErrors,
+        deferredCrossWorkMoves
       });
       if (result.folderHadErrors) creatorHadErrors = true;
 
-      const discoveredRelativePaths = statResult.discoveredFiles.map((file) => normalizePath(file.relativePath));
+      context.protectionIndex?.ensureFresh();
+      const workExcludedAfterScan = Boolean(
+        context.protectionIndex
+        && this.isManagedGalleryPath(workRelativePath, context.volumeId, context.protectionIndex)
+      );
+      if (workExcludedAfterScan) {
+        const activeIdx = activeWorkPaths.lastIndexOf(workRelativePath);
+        if (activeIdx >= 0) activeWorkPaths.splice(activeIdx, 1);
+        const verifiedIdx = verifiedWorkRelativePaths.lastIndexOf(workRelativePath);
+        if (verifiedIdx >= 0) verifiedWorkRelativePaths.splice(verifiedIdx, 1);
+      }
+      if (deferredCrossWorkMoves.length > 0 && (workExcludedAfterScan || context.protectionIndex)) {
+        const workPrefix = `${workRelativePath}/`;
+        for (let idx = deferredCrossWorkMoves.length - 1; idx >= 0; idx -= 1) {
+          const move = deferredCrossWorkMoves[idx]!;
+          const normalizedInputPath = normalizePath(move.input.relativePath);
+          const normalizedFilePath = normalizePath(move.file.relativePath);
+          const targetsExcludedWork =
+            workExcludedAfterScan
+            && ((result.folder !== null && move.input.folderId === result.folder.id)
+              || normalizedInputPath.startsWith(workPrefix)
+              || normalizedFilePath.startsWith(workPrefix));
+          const targetsExcludedFile = Boolean(
+            context.protectionIndex
+            && (context.protectionIndex.isExcludedDiscoveredFile(move.input.relativePath)
+              || context.protectionIndex.isExcludedDiscoveredFile(move.file.relativePath))
+          );
+          if (targetsExcludedWork || targetsExcludedFile) {
+            deferredCrossWorkMoves.splice(idx, 1);
+          }
+        }
+      }
+      const effectiveDiscoveredFiles = workExcludedAfterScan
+        ? []
+        : context.protectionIndex
+          ? statResult.discoveredFiles.filter(
+              (file) => !context.protectionIndex!.isExcludedDiscoveredFile(file.relativePath)
+            )
+          : statResult.discoveredFiles;
+
+      const discoveredRelativePaths = effectiveDiscoveredFiles.map((file) => normalizePath(file.relativePath));
       const indexedByRelativePath = imageRepository.getByRelativePaths(discoveredRelativePaths);
+      const projectedByRelativePath = new Map<
+        string,
+        Pick<ImageRecord, 'id' | 'relative_path' | 'place_id' | 'taken_at' | 'taken_at_source' | 'sort_timestamp'>
+      >();
+      for (const [relativePath, image] of indexedByRelativePath.entries()) {
+        projectedByRelativePath.set(relativePath, image);
+      }
+      if (result.folder) {
+        for (const move of deferredCrossWorkMoves) {
+          if (move.input.folderId === result.folder.id) {
+            projectedByRelativePath.set(normalizePath(move.input.relativePath), move.projectedImage);
+          }
+        }
+      }
       const indexedImages = discoveredRelativePaths
-        .map((relativePath) => indexedByRelativePath.get(relativePath))
-        .filter((image): image is ImageRecord => Boolean(image))
+        .map((relativePath) => projectedByRelativePath.get(relativePath))
+        .filter(
+          (
+            image
+          ): image is Pick<
+            ImageRecord,
+            'id' | 'relative_path' | 'place_id' | 'taken_at' | 'taken_at_source' | 'sort_timestamp'
+          > => Boolean(image)
+        )
         .sort((a, b) => compareNaturalFilename(a.relative_path, b.relative_path));
 
       if (indexedImages.length > 0) {
-        if (!result.folder || indexedImages.length !== statResult.discoveredFiles.length) {
+        if (!result.folder || indexedImages.length !== effectiveDiscoveredFiles.length) {
           const error = new Error(
-            `LEGACY_POST_SPLIT_UNMAPPED_ITEM: ${workRelativePath} indexed ${indexedImages.length} of ${statResult.discoveredFiles.length} discovered media files`
+            `LEGACY_POST_SPLIT_UNMAPPED_ITEM: ${workRelativePath} indexed ${indexedImages.length} of ${effectiveDiscoveredFiles.length} discovered media files`
           );
-          const missing = statResult.discoveredFiles.filter(file => !indexedByRelativePath.has(normalizePath(file.relativePath)));
+          const missing = effectiveDiscoveredFiles.filter(file => !projectedByRelativePath.has(normalizePath(file.relativePath)));
           if (workFolderName !== undefined && result.folder && missing.length > 0
             && errors.hasOnlyContentFailures && missing.every(file => errors.isKnownContentFailure(file.relativePath))) {
             throw new MediaContentReviewStop(error);
@@ -2878,30 +3473,351 @@ class ScannerService {
       }
     };
     await this.activeOperation?.checkpoint();
-    const dryRun = reconcileCreatorWorkPostTopology(topologyInput, { dryRun: true });
-    log.info('Creator work Post topology dry-run', {
-      creator: sourceFolder.relativePath,
-      destinationWorks: dryRun.destinationWorks,
-      destinationExistingPosts: dryRun.destinationExistingPosts,
-      postsToCreate: dryRun.postsToCreate,
-      itemsToTransfer: dryRun.itemsToTransfer,
-      postsToRetire: dryRun.postsToRetire,
-      affectedLegacyPosts: dryRun.affectedLegacyPosts,
-      userStateConflicts: dryRun.userStateConflicts,
-      unmappedItems: dryRun.unmappedItems,
-      activeOwnerConflicts: dryRun.activeOwnerConflicts,
-      conflicts: dryRun.conflicts.length
-    });
-    if (!dryRun.canApply) {
-      throw new CreatorWorkPostTopologyError(dryRun.conflicts[0]!, dryRun);
-    }
 
     let postTopologyRepair: CreatorWorkPostTopologySummary | undefined;
     const creatorHasDeferredImageAbsences =
       Boolean(context.deferredAbsences)
       && (context.deferredAbsences?.folderImageAbsences.length ?? 0) > deferredImageAbsencesStart;
-    if (!creatorHadErrors) {
-      if ((dryRun.postsToRetire > 0 || creatorHasDeferredImageAbsences) && context.deferredAbsences) {
+    const preservedFolderIds = new Set<number>();
+    const fullyStagedMovedSourceFolderIds = new Set<number>();
+    const deferredMoveDestinationFolderPaths = new Set<string>();
+    let deferredCrossWorkMoveNewFiles = 0;
+    let deferredCrossWorkMoveUpdatedFiles = 0;
+    let queuedDeferredTopologyCommit = false;
+    const activeWorkPathsForPostAbsence = [...activeWorkPaths];
+
+    const rollbackCreatorDeferredStateOnError = (): void => {
+      if (context.deferredAbsences) {
+        context.deferredAbsences.folderImageAbsences.length = deferredImageAbsencesStart;
+        context.deferredAbsences.folderClears.length = deferredFolderClearsStart;
+        context.deferredAbsences.pendingScanStateUpserts.length = deferredScanStateUpsertsStart;
+      }
+      for (const move of deferredCrossWorkMoves) {
+        preservedFolderIds.add(move.sourceFolderId);
+      }
+      for (const folder of existingFolders) {
+        if (folder.id === ownerFolder.id || folder.carousel_owner_folder_id === ownerFolder.id) {
+          preservedFolderIds.add(folder.id);
+        }
+      }
+    };
+
+    const pruneExcludedDeferredState = (): void => {
+      if (!context.protectionIndex) {
+        return;
+      }
+      context.protectionIndex.ensureFresh();
+      const prunedMoveImageIds = new Set<number>();
+      for (let idx = deferredCrossWorkMoves.length - 1; idx >= 0; idx -= 1) {
+        const move = deferredCrossWorkMoves[idx]!;
+        if (
+          context.protectionIndex.isExcludedDiscoveredFile(move.input.relativePath)
+          || context.protectionIndex.isExcludedDiscoveredFile(move.file.relativePath)
+        ) {
+          prunedMoveImageIds.add(move.input.id);
+          deferredCrossWorkMoves.splice(idx, 1);
+        }
+      }
+      for (let idx = expectedPostTopology.length - 1; idx >= 0; idx -= 1) {
+        const entry = expectedPostTopology[idx]!;
+        if (this.isManagedGalleryPath(entry.sourcePath, context.volumeId, context.protectionIndex)) {
+          expectedPostTopology.splice(idx, 1);
+          const activeIdx = activeWorkPaths.indexOf(entry.sourcePath);
+          if (activeIdx >= 0) activeWorkPaths.splice(activeIdx, 1);
+          const postAbsenceIdx = activeWorkPathsForPostAbsence.indexOf(entry.sourcePath);
+          if (postAbsenceIdx >= 0) activeWorkPathsForPostAbsence.splice(postAbsenceIdx, 1);
+          const verifiedIdx = verifiedWorkRelativePaths.indexOf(entry.sourcePath);
+          if (verifiedIdx >= 0) verifiedWorkRelativePaths.splice(verifiedIdx, 1);
+          continue;
+        }
+        if (prunedMoveImageIds.size > 0) {
+          const remainingItems = entry.items.filter((item) => !prunedMoveImageIds.has(item.imageId));
+          if (remainingItems.length === 0) {
+            expectedPostTopology.splice(idx, 1);
+          } else if (remainingItems.length !== entry.items.length) {
+            entry.items = remainingItems.map((item, pos) => ({
+              imageId: item.imageId,
+              position: pos + 1
+            }));
+            entry.postType = entry.items.length > 1 ? 'carousel' : 'single';
+          }
+        }
+      }
+    };
+    pruneExcludedDeferredState();
+
+    if (deferredCrossWorkMoves.length > 0) {
+      // Stage cross-work move commits atomically with topology preflight so any topology rejection
+      // (e.g. POST_ITEM_ACTIVE_OWNER_CONFLICT, LEGACY_POST_SPLIT_REQUIRES_REVIEW, LEGACY_POST_SPLIT_CROSS_CREATOR)
+      // or deferred absence gate block never leaves half-committed image folder/path writes.
+      const db = databaseManager.connection;
+      const desiredImageIds = expectedPostTopology.flatMap((entry) => entry.items.map((item) => item.imageId));
+      const preMoveRevision = this.computeCreatorTopologyPreMoveRevision(db, ownerFolder.id, desiredImageIds);
+      const preMoveImagePathById = new Map<number, string>();
+      const movedImageIdsList = [...new Set(deferredCrossWorkMoves.map((move) => move.input.id))];
+      for (let i = 0; i < movedImageIdsList.length; i += 500) {
+        const chunk = movedImageIdsList.slice(i, i + 500);
+        const placeholders = chunk.map(() => '?').join(',');
+        for (const row of db
+          .prepare(`SELECT id, relative_path FROM images WHERE id IN (${placeholders})`)
+          .all(...chunk) as Array<{ id: number; relative_path: string }>) {
+          preMoveImagePathById.set(row.id, normalizePath(row.relative_path));
+        }
+      }
+      const preMovePostSourcePathById = new Map<number, string>();
+      for (const row of db
+        .prepare('SELECT id, source_path FROM posts WHERE folder_id = ? AND is_deleted = 0')
+        .all(ownerFolder.id) as Array<{ id: number; source_path: string }>) {
+        preMovePostSourcePathById.set(row.id, normalizePath(row.source_path));
+      }
+      const originalEntryPlaceIds = expectedPostTopology.map((entry) => entry.placeId);
+
+      const nestedTx = db.isTransaction;
+      const savepointName = nestedTx ? 'sp_creator_cross_work_moves' : null;
+      db.exec(savepointName ? `SAVEPOINT ${savepointName}` : 'BEGIN IMMEDIATE');
+      let txFinalized = false;
+      let committedMovesImmediately = false;
+      try {
+        // Re-verify protection index inside BEGIN IMMEDIATE so a concurrent Work removal or
+        // single-image trash committed right before lock acquisition cannot resurrect via move.
+        pruneExcludedDeferredState();
+        const movedImageIds = new Set<number>();
+        for (const move of deferredCrossWorkMoves) {
+          this.applyPreparedImageWrite(move);
+          movedImageIds.add(move.input.id);
+        }
+        for (const entry of expectedPostTopology) {
+          const firstItemId = entry.items[0]?.imageId;
+          if (firstItemId !== undefined && movedImageIds.has(firstItemId)) {
+            const refreshedFirst = imageRepository.getById(firstItemId);
+            if (refreshedFirst) {
+              entry.placeId = refreshedFirst.place_id;
+            }
+          }
+        }
+        const dryRun = reconcileCreatorWorkPostTopology(topologyInput, { dryRun: true });
+        log.info('Creator work Post topology dry-run', {
+          creator: sourceFolder.relativePath,
+          destinationWorks: dryRun.destinationWorks,
+          destinationExistingPosts: dryRun.destinationExistingPosts,
+          postsToCreate: dryRun.postsToCreate,
+          itemsToTransfer: dryRun.itemsToTransfer,
+          postsToRetire: dryRun.postsToRetire,
+          affectedLegacyPosts: dryRun.affectedLegacyPosts,
+          userStateConflicts: dryRun.userStateConflicts,
+          unmappedItems: dryRun.unmappedItems,
+          activeOwnerConflicts: dryRun.activeOwnerConflicts,
+          conflicts: dryRun.conflicts.length
+        });
+        if (!dryRun.canApply) {
+          throw new CreatorWorkPostTopologyError(dryRun.conflicts[0]!, dryRun);
+        }
+
+        if (creatorHadErrors) {
+          db.exec(savepointName ? `ROLLBACK TO SAVEPOINT ${savepointName}; RELEASE SAVEPOINT ${savepointName}` : 'ROLLBACK');
+          txFinalized = true;
+          for (let i = 0; i < expectedPostTopology.length; i += 1) {
+            expectedPostTopology[i]!.placeId = originalEntryPlaceIds[i]!;
+          }
+          rollbackCreatorDeferredStateOnError();
+        } else if ((dryRun.postsToRetire > 0 || creatorHasDeferredImageAbsences) && context.deferredAbsences) {
+          // Roll back the trial moves and re-apply them atomically with topology reconciliation inside
+          // commitDeferredAbsences()'s single BEGIN IMMEDIATE transaction so any safety-gate block,
+          // cancellation, drift, or concurrent change leaves zero half-committed image paths.
+          db.exec(savepointName ? `ROLLBACK TO SAVEPOINT ${savepointName}; RELEASE SAVEPOINT ${savepointName}` : 'ROLLBACK');
+          txFinalized = true;
+          for (let i = 0; i < expectedPostTopology.length; i += 1) {
+            expectedPostTopology[i]!.placeId = originalEntryPlaceIds[i]!;
+          }
+          queuedDeferredTopologyCommit = true;
+
+          const movedSourcePaths = new Set(preMoveImagePathById.values());
+          for (let idx = context.deferredAbsences.folderImageAbsences.length - 1; idx >= deferredImageAbsencesStart; idx -= 1) {
+            const absence = context.deferredAbsences.folderImageAbsences[idx]!;
+            absence.missingRelativePaths = absence.missingRelativePaths.filter(
+              (relativePath) => !movedSourcePaths.has(normalizePath(relativePath))
+            );
+            if (absence.missingRelativePaths.length === 0) {
+              context.deferredAbsences.folderImageAbsences.splice(idx, 1);
+            }
+          }
+
+          const stagedMovedImageIds = new Set(deferredCrossWorkMoves.map((move) => move.input.id));
+          const stagedSourceFolderIds = new Set(deferredCrossWorkMoves.map((move) => move.sourceFolderId));
+          const activeIdsInFolderStmt = db.prepare(
+            'SELECT id FROM images WHERE folder_id = ? AND is_deleted = 0'
+          );
+          for (const sourceFolderId of stagedSourceFolderIds) {
+            const rows = activeIdsInFolderStmt.all(sourceFolderId) as Array<{ id: number }>;
+            if (rows.length > 0 && rows.every((row) => stagedMovedImageIds.has(row.id))) {
+              fullyStagedMovedSourceFolderIds.add(sourceFolderId);
+            }
+          }
+
+          const destFolderPathById = new Map<number, string>();
+          for (const workResult of results) {
+            if (workResult.folder) {
+              destFolderPathById.set(workResult.folder.id, normalizePath(workResult.sourceFolderPath));
+            }
+          }
+          for (const move of deferredCrossWorkMoves) {
+            const destPath = destFolderPathById.get(move.input.folderId);
+            if (destPath) {
+              deferredMoveDestinationFolderPaths.add(destPath);
+            }
+          }
+
+          const activeWorkPathSet = new Set(activeWorkPathsForPostAbsence.map((p) => normalizePath(p)));
+          for (const destPost of dryRun.destinationPostIds) {
+            const preMoveSourcePath = preMovePostSourcePathById.get(destPost.postId);
+            if (!preMoveSourcePath) continue;
+            if (preMoveSourcePath !== normalizePath(destPost.sourcePath) && !activeWorkPathSet.has(preMoveSourcePath)) {
+              activeWorkPathsForPostAbsence.push(preMoveSourcePath);
+              activeWorkPathSet.add(preMoveSourcePath);
+            }
+          }
+
+          for (const move of deferredCrossWorkMoves) {
+            if (move.summary.status === 'new') deferredCrossWorkMoveNewFiles += 1;
+            else if (move.summary.status === 'updated') deferredCrossWorkMoveUpdatedFiles += 1;
+            if (move.summary.derivativeJob) {
+              this.queueDerivativeJob(derivativeJobs, move.summary.derivativeJob);
+            }
+          }
+
+          context.deferredAbsences.deferredTopologyCommits.push({
+            creatorPath: sourceFolder.relativePath,
+            retiredLegacyPostIds: dryRun.affectedLegacyPosts.map((post) => post.id),
+            apply: () => {
+              if (context.protectionIndex) {
+                context.protectionIndex.ensureFresh();
+                const excludedMove = deferredCrossWorkMoves.find(
+                  (move) =>
+                    context.protectionIndex!.isExcludedDiscoveredFile(move.input.relativePath)
+                    || context.protectionIndex!.isExcludedDiscoveredFile(move.file.relativePath)
+                );
+                const excludedEntry = expectedPostTopology.find((entry) =>
+                  this.isManagedGalleryPath(entry.sourcePath, context.volumeId, context.protectionIndex)
+                );
+                if (excludedMove || excludedEntry) {
+                  throw new CreatorWorkPostTopologyError(
+                    {
+                      code: 'LEGACY_POST_SPLIT_CONCURRENT_CHANGE',
+                      message: `Protected work or media exclusion changed before deferred cross-work move commit (${excludedMove?.input.relativePath ?? excludedEntry?.sourcePath ?? sourceFolder.relativePath})`
+                    },
+                    dryRun
+                  );
+                }
+              }
+              const currentPreMoveRevision = this.computeCreatorTopologyPreMoveRevision(
+                databaseManager.connection,
+                ownerFolder.id,
+                desiredImageIds
+              );
+              if (currentPreMoveRevision !== preMoveRevision) {
+                throw new CreatorWorkPostTopologyError(
+                  {
+                    code: 'LEGACY_POST_SPLIT_CONCURRENT_CHANGE',
+                    message: `Creator work Post topology changed before deferred cross-work move commit (${preMoveRevision} -> ${currentPreMoveRevision})`
+                  },
+                  dryRun
+                );
+              }
+              const reappliedMovedIds = new Set<number>();
+              for (const move of deferredCrossWorkMoves) {
+                this.applyPreparedImageWrite(move);
+                reappliedMovedIds.add(move.input.id);
+              }
+              for (const entry of expectedPostTopology) {
+                const firstItemId = entry.items[0]?.imageId;
+                if (firstItemId !== undefined && reappliedMovedIds.has(firstItemId)) {
+                  const refreshedFirst = imageRepository.getById(firstItemId);
+                  if (refreshedFirst) {
+                    entry.placeId = refreshedFirst.place_id;
+                  }
+                }
+              }
+              const freshDryRun = reconcileCreatorWorkPostTopology(topologyInput, { dryRun: true });
+              if (!freshDryRun.canApply) {
+                throw new CreatorWorkPostTopologyError(freshDryRun.conflicts[0]!, freshDryRun);
+              }
+              const committed = reconcileCreatorWorkPostTopology(topologyInput, {
+                dryRun: false,
+                expectedRevision: freshDryRun.revision
+              });
+              log.info('Creator work Post topology committed (deferred)', {
+                creator: sourceFolder.relativePath,
+                createdPosts: committed.createdPosts,
+                updatedPosts: committed.updatedPosts,
+                transferredItems: committed.transferredItems,
+                retiredPosts: committed.retiredPosts,
+                conflicts: committed.conflicts.length
+              });
+            }
+          });
+        } else {
+          postTopologyRepair = reconcileCreatorWorkPostTopology(topologyInput, {
+            dryRun: false,
+            expectedRevision: dryRun.revision
+          });
+          db.exec(savepointName ? `RELEASE SAVEPOINT ${savepointName}` : 'COMMIT');
+          txFinalized = true;
+          committedMovesImmediately = true;
+          log.info('Creator work Post topology committed', {
+            creator: sourceFolder.relativePath,
+            createdPosts: postTopologyRepair.createdPosts,
+            updatedPosts: postTopologyRepair.updatedPosts,
+            transferredItems: postTopologyRepair.transferredItems,
+            retiredPosts: postTopologyRepair.retiredPosts,
+            conflicts: postTopologyRepair.conflicts.length
+          });
+        }
+      } catch (error) {
+        if (!txFinalized) {
+          try {
+            db.exec(savepointName ? `ROLLBACK TO SAVEPOINT ${savepointName}; RELEASE SAVEPOINT ${savepointName}` : 'ROLLBACK');
+          } catch {
+            // Preserve the original failure.
+          }
+        }
+        throw error;
+      }
+
+      if (committedMovesImmediately) {
+        for (const move of deferredCrossWorkMoves) {
+          const workResult = results.find((entry) => entry.folder?.id === move.input.folderId);
+          if (workResult) {
+            if (move.summary.status === 'new') workResult.newFiles += 1;
+            else if (move.summary.status === 'updated') workResult.updatedFiles += 1;
+          }
+          if (move.summary.derivativeJob) {
+            this.queueDerivativeJob(derivativeJobs, move.summary.derivativeJob);
+          }
+        }
+      }
+    } else {
+      const dryRun = reconcileCreatorWorkPostTopology(topologyInput, { dryRun: true });
+      log.info('Creator work Post topology dry-run', {
+        creator: sourceFolder.relativePath,
+        destinationWorks: dryRun.destinationWorks,
+        destinationExistingPosts: dryRun.destinationExistingPosts,
+        postsToCreate: dryRun.postsToCreate,
+        itemsToTransfer: dryRun.itemsToTransfer,
+        postsToRetire: dryRun.postsToRetire,
+        affectedLegacyPosts: dryRun.affectedLegacyPosts,
+        userStateConflicts: dryRun.userStateConflicts,
+        unmappedItems: dryRun.unmappedItems,
+        activeOwnerConflicts: dryRun.activeOwnerConflicts,
+        conflicts: dryRun.conflicts.length
+      });
+      if (!dryRun.canApply) {
+        throw new CreatorWorkPostTopologyError(dryRun.conflicts[0]!, dryRun);
+      }
+
+      if (creatorHadErrors) {
+        rollbackCreatorDeferredStateOnError();
+      } else if ((dryRun.postsToRetire > 0 || creatorHasDeferredImageAbsences) && context.deferredAbsences) {
+        queuedDeferredTopologyCommit = true;
         context.deferredAbsences.deferredTopologyCommits.push({
           creatorPath: sourceFolder.relativePath,
           retiredLegacyPostIds: dryRun.affectedLegacyPosts.map((post) => post.id),
@@ -2942,15 +3858,15 @@ class ScannerService {
         context.deferredAbsences.creatorPostAbsences.push({
           ownerFolderId: ownerFolder.id,
           creatorPath: sourceFolder.relativePath,
-          activeWorkPaths
+          activeWorkPaths: activeWorkPathsForPostAbsence
         });
       } else {
-        postRepository.softDeleteMissingByFolder(ownerFolder.id, activeWorkPaths);
+        postRepository.softDeleteMissingByFolder(ownerFolder.id, activeWorkPathsForPostAbsence);
       }
     }
 
     if (context.deferredAbsences) {
-      if (ownerFolder.avatar_image_id === null) {
+      if (ownerFolder.avatar_image_id === null && !queuedDeferredTopologyCommit && !creatorHadErrors) {
         folderRepository.syncAvatarSelection(ownerFolder.id);
       } else {
         context.deferredAbsences.avatarSyncFolderIds.add(ownerFolder.id);
@@ -2958,7 +3874,81 @@ class ScannerService {
     } else {
       folderRepository.syncAvatarSelection(ownerFolder.id);
     }
-    return { ownerFolder, results, postTopologyRepair, verifiedWorkRelativePaths };
+    return {
+      ownerFolder,
+      results,
+      postTopologyRepair,
+      verifiedWorkRelativePaths,
+      ...(preservedFolderIds.size > 0 ? { preservedFolderIds: [...preservedFolderIds] } : {}),
+      ...(fullyStagedMovedSourceFolderIds.size > 0
+        ? { fullyStagedMovedSourceFolderIds: [...fullyStagedMovedSourceFolderIds] }
+        : {}),
+      ...(deferredMoveDestinationFolderPaths.size > 0
+        ? { deferredMoveDestinationFolderPaths: [...deferredMoveDestinationFolderPaths] }
+        : {}),
+      ...(deferredCrossWorkMoveNewFiles > 0 ? { deferredCrossWorkMoveNewFiles } : {}),
+      ...(deferredCrossWorkMoveUpdatedFiles > 0 ? { deferredCrossWorkMoveUpdatedFiles } : {})
+    };
+  }
+
+  private computeCreatorTopologyPreMoveRevision(
+    database: DatabaseSync,
+    ownerFolderId: number,
+    desiredImageIds: number[]
+  ): string {
+    const ownerPosts = database
+      .prepare('SELECT id FROM posts WHERE folder_id = ? ORDER BY id')
+      .all(ownerFolderId) as Array<{ id: number }>;
+    const relatedPostIdsSet = new Set<number>(ownerPosts.map((post) => post.id));
+    const uniqueImageIds = [...new Set(desiredImageIds)].sort((a, b) => a - b);
+    for (let i = 0; i < uniqueImageIds.length; i += 500) {
+      const chunk = uniqueImageIds.slice(i, i + 500);
+      const placeholders = chunk.map(() => '?').join(',');
+      for (const row of database
+        .prepare(`SELECT post_id FROM post_items WHERE image_id IN (${placeholders})`)
+        .all(...chunk) as Array<{ post_id: number }>) {
+        relatedPostIdsSet.add(row.post_id);
+      }
+    }
+    const relatedPostIds = [...relatedPostIdsSet].sort((a, b) => a - b);
+    const relatedPosts: unknown[] = [];
+    const postItems: unknown[] = [];
+    const likes: unknown[] = [];
+    const collections: unknown[] = [];
+    for (let i = 0; i < relatedPostIds.length; i += 500) {
+      const chunk = relatedPostIds.slice(i, i + 500);
+      const placeholders = chunk.map(() => '?').join(',');
+      relatedPosts.push(...database.prepare(`SELECT * FROM posts WHERE id IN (${placeholders}) ORDER BY id`).all(...chunk));
+      postItems.push(...database.prepare(`SELECT * FROM post_items WHERE post_id IN (${placeholders}) ORDER BY post_id, position`).all(...chunk));
+      likes.push(...database.prepare(`SELECT * FROM likes WHERE post_id IN (${placeholders}) ORDER BY post_id`).all(...chunk));
+      collections.push(...database.prepare(`SELECT * FROM collection_items WHERE post_id IN (${placeholders}) ORDER BY collection_id, post_id`).all(...chunk));
+    }
+    const folders = database
+      .prepare('SELECT * FROM folders WHERE id = ? OR carousel_owner_folder_id = ? ORDER BY id')
+      .all(ownerFolderId, ownerFolderId) as Array<{ id: number }>;
+    const folderIds = folders.map((folder) => folder.id);
+    const images: unknown[] = [];
+    for (let i = 0; i < folderIds.length; i += 500) {
+      const chunk = folderIds.slice(i, i + 500);
+      const placeholders = chunk.map(() => '?').join(',');
+      images.push(
+        ...database
+          .prepare(
+            `SELECT id, folder_id, place_id, asset_key, filename, extension, relative_path, absolute_path,
+                    file_size, width, height, display_orientation, media_type, mime_type, duration_ms,
+                    is_animated, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp,
+                    taken_at, taken_at_source, thumbnail_path, preview_path, playback_strategy,
+                    caption, is_trashed, trashed_at, is_deleted, deleted_at, created_at, updated_at
+             FROM images
+             WHERE folder_id IN (${placeholders})
+             ORDER BY id`
+          )
+          .all(...chunk)
+      );
+    }
+    return createHash('sha256')
+      .update(JSON.stringify({ folders, images, posts: relatedPosts, postItems, likes, collections }))
+      .digest('hex');
   }
 
   private async scanReservedCarousels(
@@ -2988,6 +3978,7 @@ class ScannerService {
       return { ownerFolder: null, results: [] };
     }
 
+    context.protectionIndex?.ensureFresh();
     const carouselsDirectory = ownerEntries.find((entry) => {
       if (!entry.isDirectory()) {
         return false;
@@ -2996,7 +3987,7 @@ class ScannerService {
       const relativeEntryPath = normalizePath(`${sourceFolder.relativePath}/${entry.name}`);
       return (
         !isHiddenPath(relativeEntryPath) &&
-        !this.isManagedGalleryPath(relativeEntryPath, context.volumeId) &&
+        !this.isManagedGalleryPath(relativeEntryPath, context.volumeId, context.protectionIndex) &&
         !matchesExcludedFolder(relativeEntryPath, excludedFolderRules) &&
         isCarouselsFolderName(entry.name)
       );
@@ -3059,12 +4050,13 @@ class ScannerService {
       );
     }
 
+    context.protectionIndex?.ensureFresh();
     const carouselPostFolders = carouselsEntries.filter((entry) => {
       if (!entry.isDirectory()) return false;
       const relPath = normalizePath(`${carouselsRelativePath}/${entry.name}`);
       return (
         !isHiddenPath(relPath) &&
-        !this.isManagedGalleryPath(relPath, context.volumeId) &&
+        !this.isManagedGalleryPath(relPath, context.volumeId, context.protectionIndex) &&
         !matchesExcludedFolder(relPath, excludedFolderRules)
       );
     });
@@ -3079,7 +4071,11 @@ class ScannerService {
 
     for (const postEntry of carouselPostFolders) {
       await this.activeOperation?.checkpoint();
+      context.protectionIndex?.ensureFresh();
       const postRelativePath = normalizePath(`${carouselsRelativePath}/${postEntry.name}`);
+      if (this.isManagedGalleryPath(postRelativePath, context.volumeId, context.protectionIndex)) {
+        continue;
+      }
       const postAbsolutePath = path.join(carouselsAbsolutePath, postEntry.name);
 
       const postDirEntries = await this.scanTask(() => fs.readdir(postAbsolutePath, { withFileTypes: true }))
@@ -3103,7 +4099,8 @@ class ScannerService {
           nestedRelPath,
           excludedFolderRules,
           false,
-          context.volumeId
+          context.volumeId,
+          context.protectionIndex
         );
         if (nestedMedia.length > 0) {
           await warnings.add(
@@ -3156,7 +4153,13 @@ class ScannerService {
         discoveredImages: this.progress.discoveredImages + directFiles.length
       });
 
-      const statResult = await this.statIndexedFiles(directFiles, errors, false, context.volumeId);
+      const statResult = await this.statIndexedFiles(
+        directFiles,
+        errors,
+        false,
+        context.volumeId,
+        context.protectionIndex
+      );
       await this.validateCarouselDestination(postRelativePath, statResult.discoveredFiles, context);
       const result = await this.scanIndexedFolderFiles({
         folderPath: postRelativePath,
@@ -3176,12 +4179,15 @@ class ScannerService {
         folderHadErrors: statResult.folderHadErrors
       });
 
-      const discoveredCarouselPaths = statResult.discoveredFiles.map((fileCandidate) => normalizePath(fileCandidate.relativePath));
+      context.protectionIndex?.ensureFresh();
+      const discoveredCarouselPaths = statResult.discoveredFiles
+        .map((fileCandidate) => normalizePath(fileCandidate.relativePath))
+        .filter((normalizedRelPath) => !context.protectionIndex?.isExcludedDiscoveredFile(normalizedRelPath));
       const carouselByRelativePath = imageRepository.getByRelativePaths(discoveredCarouselPaths);
       const indexedImageRecords: ImageRecord[] = [];
       for (const normalizedRelPath of discoveredCarouselPaths) {
         const imgRecord = carouselByRelativePath.get(normalizedRelPath);
-        if (imgRecord) indexedImageRecords.push(imgRecord);
+        if (imgRecord && !imgRecord.is_deleted && !imgRecord.is_trashed) indexedImageRecords.push(imgRecord);
       }
       indexedImageRecords.sort((a, b) => compareNaturalFilename(a.filename, b.filename));
 
@@ -3408,7 +4414,8 @@ class ScannerService {
     role = 'normal',
     storyOwnerFolderId = null,
     carouselOwnerFolderId = null,
-    folderHadErrors = false
+    folderHadErrors = false,
+    deferredCrossWorkMoves
   }: IndexedFolderScanOptions): Promise<SourceFolderScanResult> {
     const normalizedFolderPath = normalizePath(folderPath);
 
@@ -3584,12 +4591,24 @@ class ScannerService {
 
       await this.activeOperation?.checkpoint();
 
+      // Defense-in-depth: re-check protection state after Phase 1 async metadata I/O
+      // so any file/Work trashed or removed during readMediaMetadata is never committed.
+      context.protectionIndex?.ensureFresh();
       const noopOps: Array<Extract<PreparedImageWrite, { kind: 'noop' }>> = [];
       let remainingWriteOps: PreparedImageMutation[] = [];
       for (const prepared of preparedSlots) {
         if (!prepared) continue;
+        if (context.protectionIndex?.isExcludedDiscoveredFile(prepared.file.relativePath)) {
+          continue;
+        }
         if (prepared.kind === 'noop') {
           noopOps.push(prepared);
+        } else if (
+          prepared.kind === 'reconcile_move'
+          && deferredCrossWorkMoves
+          && prepared.sourceFolderId !== folder.id
+        ) {
+          deferredCrossWorkMoves.push(prepared);
         } else {
           remainingWriteOps.push(prepared);
         }
@@ -3884,7 +4903,8 @@ class ScannerService {
     plan: DeferredAbsencePlan,
     excludedFolderRules: string[],
     volumeRoot = appConfig.galleryRoot,
-    volumeId?: number
+    volumeId?: number,
+    protectionIndex?: VolumeProtectionIndex
   ): Promise<{
     drifted: boolean;
     reappearedPaths: string[];
@@ -3903,39 +4923,11 @@ class ScannerService {
 
     const db = databaseManager.connection;
     const fold = (value: string) => (process.platform === 'win32' ? value.toLocaleLowerCase() : value);
-    const hasTable = (tableName: string): boolean => {
-      const row = db
-        .prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ?")
-        .get(tableName) as { found: number } | undefined;
-      return row?.found === 1;
-    };
-    const removedRows = hasTable('work_removal_paths')
-      ? ((volumeId !== undefined && tableHasColumn(db, 'work_removal_paths', 'volume_id')
-          ? db.prepare('SELECT relative_path FROM work_removal_paths WHERE volume_id = ?').all(volumeId)
-          : db.prepare('SELECT relative_path FROM work_removal_paths').all()) as Array<{ relative_path: string }>)
-      : [];
-    const removedPrefixes = removedRows.map((row) => fold(normalizePath(row.relative_path))).filter(Boolean);
-    const activeTrashRows = hasTable('media_trash_entries')
-      ? ((volumeId !== undefined && tableHasColumn(db, 'folders', 'volume_id')
-          ? db
-              .prepare(
-                `SELECT i.relative_path
-                 FROM media_trash_entries AS m
-                 JOIN images AS i ON i.id = m.image_id
-                 JOIN folders AS f ON f.id = i.folder_id
-                 WHERE m.active = 1 AND f.volume_id = ?`
-              )
-              .all(volumeId)
-          : db
-              .prepare(
-                `SELECT i.relative_path
-                 FROM media_trash_entries AS m
-                 JOIN images AS i ON i.id = m.image_id
-                 WHERE m.active = 1`
-              )
-              .all()) as Array<{ relative_path: string }>)
-      : [];
-    const activeTrashPaths = new Set(activeTrashRows.map((row) => fold(normalizePath(row.relative_path))).filter(Boolean));
+    const effectiveProtectionIndex =
+      protectionIndex && protectionIndex.matchesTarget(db, volumeId)
+        ? protectionIndex
+        : new VolumeProtectionIndex(db, volumeId);
+    effectiveProtectionIndex.ensureFresh();
 
     const isExemptPath = (relativePath: string): boolean => {
       const normalized = normalizePath(relativePath);
@@ -3943,9 +4935,8 @@ class ScannerService {
       if (isHiddenPath(normalized)) return true;
       if (matchesRelativeRoot(normalized, appConfig.managedGalleryRelativeIgnores)) return true;
       if (matchesExcludedFolder(normalized, excludedFolderRules)) return true;
-      const folded = fold(normalized);
-      if (activeTrashPaths.has(folded)) return true;
-      if (removedPrefixes.some((prefix) => folded === prefix || folded.startsWith(`${prefix}/`))) return true;
+      if (effectiveProtectionIndex.isActiveTrashedMediaPath(normalized)) return true;
+      if (effectiveProtectionIndex.isRemovedWorkPath(normalized)) return true;
       if (appConfig.cosGalleryMode) {
         const segments = normalized.split('/');
         if (segments.length >= 3 && segments[2] === RETAINED_ORIGINALS_DIRECTORY) {
@@ -4698,12 +5689,21 @@ class ScannerService {
     });
   }
 
-  private commitDeferredScanStatesOnly(plan: DeferredAbsencePlan, volumeId = PRIMARY_VOLUME_ID): void {
-    if (plan.pendingScanStateUpserts.length === 0) {
+  private commitDeferredScanStatesOnly(
+    plan: DeferredAbsencePlan,
+    volumeId = PRIMARY_VOLUME_ID,
+    excludedFolderPaths?: ReadonlySet<string>
+  ): void {
+    const upserts = excludedFolderPaths && excludedFolderPaths.size > 0
+      ? plan.pendingScanStateUpserts.filter(
+          (stateUpsert) => !excludedFolderPaths.has(normalizePath(stateUpsert.folderPath))
+        )
+      : plan.pendingScanStateUpserts;
+    if (upserts.length === 0) {
       return;
     }
     withImmediateTransaction(databaseManager.connection, () => {
-      for (const stateUpsert of plan.pendingScanStateUpserts) {
+      for (const stateUpsert of upserts) {
         folderScanStateRepository.upsert({ ...stateUpsert, volumeId });
       }
     });
@@ -4755,7 +5755,10 @@ class ScannerService {
     return summary;
   }
 
-  private async performThumbnailRebuild(reason: string): Promise<ScanSummary> {
+  private async performThumbnailRebuild(
+    reason: string,
+    options?: { batchSize?: number }
+  ): Promise<ScanSummary> {
     assertStoragePersistentWritable(storageService, 'thumbnail rebuild');
     if (this.isLibraryRebuildRequired()) {
       throw new Error(LIBRARY_REBUILD_REQUIRED_MESSAGE);
@@ -4832,62 +5835,54 @@ class ScannerService {
     );
 
     try {
+      const batchSize = resolvePositiveIntegerOption(
+        options?.batchSize,
+        THUMBNAIL_REBUILD_CURSOR_BATCH_SIZE
+      );
       const onlineIds = onlineVolumes.map((entry) => entry.volume.id);
+      const singleVolumeId = onlineVolumes[0]?.volume.id ?? PRIMARY_VOLUME_ID;
       const db = databaseManager.connection;
-      const slimStmt =
-        isMultiVolume && tableHasColumn(db, 'folders', 'volume_id')
-          ? db.prepare(
-              `SELECT i.id, i.relative_path, i.thumbnail_path, i.preview_path, f.volume_id AS owner_volume_id
-               FROM images AS i
-               JOIN folders AS f ON f.id = i.folder_id
-               WHERE i.is_deleted = 0 AND f.volume_id IN (${onlineIds.map(() => '?').join(', ')})
-               ORDER BY i.id ASC`
-            )
-          : db.prepare(
-              `SELECT id, relative_path, thumbnail_path, preview_path, ${PRIMARY_VOLUME_ID} AS owner_volume_id
-               FROM images
-               WHERE is_deleted = 0
-               ORDER BY id ASC`
-            );
-      const slimIterator = (
-        isMultiVolume && tableHasColumn(db, 'folders', 'volume_id')
-          ? slimStmt.iterate(...onlineIds)
-          : slimStmt.iterate()
-      ) as IterableIterator<{
-        id: number;
-        relative_path: string;
-        thumbnail_path: string;
-        preview_path: string;
-        owner_volume_id: number | null;
-      }>;
+      const filterByOnlineVolumes = isMultiVolume && tableHasColumn(db, 'folders', 'volume_id');
+      const onlinePlaceholders = onlineIds.map(() => '?').join(', ');
+      const onlineVolumePredicate = onlineIds.includes(PRIMARY_VOLUME_ID)
+        ? `(f.volume_id IN (${onlinePlaceholders}) OR f.volume_id IS NULL)`
+        : `f.volume_id IN (${onlinePlaceholders})`;
 
-      const indexedFolders = new Set<string>();
-      const scannedCountByVolumeId = new Map<number, number>();
-      const derivativeJobs: DerivativeJob[] = [];
-      for (const image of slimIterator) {
-        const folderPath = getSourceFolderPathFromRelativePath(image.relative_path);
-        if (folderPath) {
-          indexedFolders.add(folderPath);
-        }
-        const ownerVolId = image.owner_volume_id ?? PRIMARY_VOLUME_ID;
-        scannedCountByVolumeId.set(ownerVolId, (scannedCountByVolumeId.get(ownerVolId) ?? 0) + 1);
-        const ownerRoot = volumeRootById.get(ownerVolId) ?? appConfig.galleryRoot;
-        derivativeJobs.push({
-          absolutePath: safeJoin(ownerRoot, image.relative_path),
-          relativePath: image.relative_path,
-          thumbnailPath: image.thumbnail_path,
-          previewPath: image.preview_path,
-          force: true,
-          kind: 'thumbnail'
-        });
-      }
+      // Capture a fixed upper-bound snapshot (`max_id`) + aggregate counts in O(1) memory
+      // before clearing cache or streaming primary-key cursor batches so concurrent inserts
+      // above `max_id` cannot cause an unbounded loop and 600k+ tasks never accumulate in RAM.
+      const boundsRow = (
+        filterByOnlineVolumes
+          ? db
+              .prepare(
+                `SELECT COALESCE(MAX(i.id), 0) AS max_id,
+                        COUNT(*) AS total_images,
+                        COUNT(DISTINCT i.folder_id) AS total_folders
+                 FROM images AS i
+                 CROSS JOIN folders AS f ON f.id = i.folder_id
+                 WHERE i.is_deleted = 0 AND ${onlineVolumePredicate}`
+              )
+              .get(...onlineIds)
+          : db
+              .prepare(
+                `SELECT COALESCE(MAX(id), 0) AS max_id,
+                        COUNT(*) AS total_images,
+                        COUNT(DISTINCT folder_id) AS total_folders
+                 FROM images
+                 WHERE is_deleted = 0`
+              )
+              .get()
+      ) as { max_id: number; total_images: number; total_folders: number } | undefined;
 
-      summary.scanned_files = derivativeJobs.length;
+      const maxImageId = Number(boundsRow?.max_id ?? 0);
+      const snapshotImageCount = Number(boundsRow?.total_images ?? 0);
+      const snapshotFolderCount = Number(boundsRow?.total_folders ?? 0);
+
       this.setProgress({
-        discoveredFolders: indexedFolders.size,
-        processedFolders: indexedFolders.size,
-        discoveredImages: derivativeJobs.length,
-        processedImages: derivativeJobs.length,
+        discoveredFolders: snapshotFolderCount,
+        processedFolders: snapshotFolderCount,
+        discoveredImages: snapshotImageCount,
+        processedImages: snapshotImageCount,
         queuedDerivativeJobs: 0,
         processedDerivativeJobs: 0,
         generatedThumbnails: 0,
@@ -4899,12 +5894,92 @@ class ScannerService {
       });
 
       assertValidStorageTopology(buildAppStorageTopologySnapshot());
+      await this.activeOperation?.checkpoint();
       // Only wipe the shared thumbnail directory when ALL volumes are online;
       // when any volume is offline/disabled/blocked, preserve its cached thumbnails intact.
       if (allVolumesOnline) {
         await this.clearThumbnailCache();
       }
-      derivativeSummary = await this.processDerivativeJobs(derivativeJobs, errors);
+
+      const scannedCountByVolumeId = new Map<number, number>();
+      // Unary `+` on `is_deleted` prevents SQLite from choosing a secondary
+      // `(is_deleted, ...)` index + `USE TEMP B-TREE FOR ORDER BY`, guaranteeing
+      // a direct `INTEGER PRIMARY KEY` range seek per cursor batch.
+      const cursorStmt = filterByOnlineVolumes
+        ? db.prepare(
+            `SELECT i.id, i.relative_path, i.thumbnail_path, i.preview_path, f.volume_id AS owner_volume_id
+             FROM images AS i
+             CROSS JOIN folders AS f ON f.id = i.folder_id
+             WHERE i.id > ? AND i.id <= ? AND +i.is_deleted = 0 AND ${onlineVolumePredicate}
+             ORDER BY i.id ASC
+             LIMIT ?`
+          )
+        : db.prepare(
+            `SELECT id, relative_path, thumbnail_path, preview_path, ? AS owner_volume_id
+             FROM images
+             WHERE id > ? AND id <= ? AND +is_deleted = 0
+             ORDER BY id ASC
+             LIMIT ?`
+          );
+
+      let cursorId = 0;
+      let exhausted = maxImageId <= 0;
+      let totalScannedFiles = 0;
+      const fetchNextBatch = (): DerivativeJob[] => {
+        if (exhausted || cursorId >= maxImageId) {
+          return [];
+        }
+        const rows = (
+          filterByOnlineVolumes
+            ? cursorStmt.all(cursorId, maxImageId, ...onlineIds, batchSize)
+            : cursorStmt.all(singleVolumeId, cursorId, maxImageId, batchSize)
+        ) as Array<{
+          id: number;
+          relative_path: string;
+          thumbnail_path: string;
+          preview_path: string;
+          owner_volume_id: number | null;
+        }>;
+        if (rows.length === 0) {
+          exhausted = true;
+          return [];
+        }
+        cursorId = rows[rows.length - 1]!.id;
+        if (rows.length < batchSize || cursorId >= maxImageId) {
+          exhausted = true;
+        }
+        const batchJobs = new Array<DerivativeJob>(rows.length);
+        for (let i = 0; i < rows.length; i += 1) {
+          const image = rows[i]!;
+          const ownerVolId = image.owner_volume_id ?? PRIMARY_VOLUME_ID;
+          scannedCountByVolumeId.set(ownerVolId, (scannedCountByVolumeId.get(ownerVolId) ?? 0) + 1);
+          const ownerRoot = volumeRootById.get(ownerVolId) ?? appConfig.galleryRoot;
+          batchJobs[i] = {
+            absolutePath: safeJoin(ownerRoot, image.relative_path),
+            relativePath: image.relative_path,
+            thumbnailPath: image.thumbnail_path,
+            previewPath: image.preview_path,
+            force: true,
+            kind: 'thumbnail'
+          };
+        }
+        totalScannedFiles += batchJobs.length;
+        summary.scanned_files = totalScannedFiles;
+        return batchJobs;
+      };
+
+      derivativeSummary = await this.processDerivativeJobBatches(
+        fetchNextBatch,
+        snapshotImageCount,
+        errors
+      );
+      summary.scanned_files = totalScannedFiles;
+      if (totalScannedFiles !== snapshotImageCount) {
+        this.setProgress({
+          discoveredImages: totalScannedFiles,
+          processedImages: totalScannedFiles
+        });
+      }
 
       for (const entry of onlineVolumes) {
         const count = scannedCountByVolumeId.get(entry.volume.id) ?? 0;
@@ -5202,6 +6277,7 @@ class ScannerService {
     const hasVerifiedVolumeBaseline = hasStoredGalleryRoot || volume.volume.last_verified_at !== null || folderScanStates.size > 0;
 
     const deferredAbsences = createDeferredAbsencePlan();
+    const protectionIndex = new VolumeProtectionIndex(db, volumeId);
     const imageProcessingContext: ImageProcessingContext = {
       volumeId,
       volumeUuid,
@@ -5215,7 +6291,8 @@ class ScannerService {
       claimedMoveImageIds: new Set<number>(),
       rebuildDerivativeReuseIndex: contextOptions.rebuildDerivativeReuseIndex,
       admissionContentReview: workScoped,
-      deferredAbsences
+      deferredAbsences,
+      protectionIndex
     };
 
     const coverageBaseline = workScoped
@@ -5295,9 +6372,14 @@ class ScannerService {
     };
 
     const verifiedWorkRelativePaths: string[] = [];
+    const fullyStagedMovedSourceFolderIds = new Set<number>();
+    const deferredMoveDestinationFolderPaths = new Set<string>();
+    let pendingDeferredCrossWorkMoveNewFiles = 0;
+    let pendingDeferredCrossWorkMoveUpdatedFiles = 0;
     try {
       if (appConfig.cosGalleryMode) {
         const creatorEntries = await this.scanTask(() => fs.readdir(volumeRoot, { withFileTypes: true }));
+        protectionIndex.ensureFresh();
         const creators = creatorEntries
           .filter((entry) => {
             if (!entry.isDirectory()) return false;
@@ -5309,7 +6391,7 @@ class ScannerService {
             return (
               (!scopedCreatorNames || scopedCreatorNames.has(relativePath.toLocaleLowerCase())) &&
               !isHiddenPath(relativePath) &&
-              !this.isManagedGalleryPath(relativePath, volumeId) &&
+              !this.isManagedGalleryPath(relativePath, volumeId, protectionIndex) &&
               !matchesExcludedFolder(relativePath, excludedFolderRules)
             );
           })
@@ -5317,10 +6399,14 @@ class ScannerService {
 
         for (const creator of creators) {
           await operation?.checkpoint();
+          protectionIndex.ensureFresh();
           const sourceFolder = {
             absolutePath: path.join(volumeRoot, creator.name),
             relativePath: normalizePath(creator.name)
           };
+          if (this.isManagedGalleryPath(sourceFolder.relativePath, volumeId, protectionIndex)) {
+            continue;
+          }
           if (!creator.isSymbolicLink()) {
             survivingTopLevelAnchorNames.push(creator.name);
           }
@@ -5350,6 +6436,28 @@ class ScannerService {
           if (creatorScan.verifiedWorkRelativePaths && !creator.isSymbolicLink()) {
             verifiedWorkRelativePaths.push(...creatorScan.verifiedWorkRelativePaths);
           }
+          if (creatorScan.preservedFolderIds && creatorScan.preservedFolderIds.length > 0) {
+            const folderPathById = new Map(existingFolders.map((folder) => [folder.id, folder.folder_path]));
+            for (const preservedId of creatorScan.preservedFolderIds) {
+              discoveredFolderIds.add(preservedId);
+              const preservedPath = folderPathById.get(preservedId);
+              if (preservedPath) {
+                activeFolderPaths.add(normalizePath(preservedPath));
+              }
+            }
+          }
+          if (creatorScan.fullyStagedMovedSourceFolderIds) {
+            for (const sourceFolderId of creatorScan.fullyStagedMovedSourceFolderIds) {
+              fullyStagedMovedSourceFolderIds.add(sourceFolderId);
+            }
+          }
+          if (creatorScan.deferredMoveDestinationFolderPaths) {
+            for (const destPath of creatorScan.deferredMoveDestinationFolderPaths) {
+              deferredMoveDestinationFolderPaths.add(normalizePath(destPath));
+            }
+          }
+          pendingDeferredCrossWorkMoveNewFiles += creatorScan.deferredCrossWorkMoveNewFiles ?? 0;
+          pendingDeferredCrossWorkMoveUpdatedFiles += creatorScan.deferredCrossWorkMoveUpdatedFiles ?? 0;
           for (const workResult of creatorScan.results) {
             if (workResult.folder) discoveredFolderIds.add(workResult.folder.id);
             applyScanResult(workResult);
@@ -5429,7 +6537,7 @@ class ScannerService {
 
           this.setProgress({ processedFolders: this.progress.processedFolders + 1 });
           this.logProgress('folder');
-        }, null, treatStoriesAsFolders, treatCarouselsAsFolders, excludedFolderRules, volumeId, skipOnThisVolumeDiskKeys);
+        }, null, treatStoriesAsFolders, treatCarouselsAsFolders, excludedFolderRules, volumeId, skipOnThisVolumeDiskKeys, protectionIndex);
 
         await this.reconcileCarouselPosts(carouselDiscovery, deferredAbsences, volumeRoot);
       }
@@ -5439,6 +6547,12 @@ class ScannerService {
       if (!scopedCreatorNames) {
         for (const folder of existingFolders) {
           if (discoveredFolderIds.has(folder.id)) continue;
+          if (fullyStagedMovedSourceFolderIds.has(folder.id)) {
+            // Every active image in this source work folder is staged in deferredTopologyCommits;
+            // withhold from missingFolderIds so R6 doesn't falsely count moved media as missing,
+            // while leaving its path out of activeFolderPaths so scan state cleans up on commit.
+            continue;
+          }
           const occKey = normalizeCreatorFolderOccupationKey(folder.folder_path);
           if (crossVolumePreflight.protectedOccupationKeys.has(occKey)) {
             // Rebind-protected creator folder (Scenario B/C): exempt from soft-delete and scan-state pruning.
@@ -5611,7 +6725,8 @@ class ScannerService {
               deferredAbsences,
               excludedFolderRules,
               volumeRoot,
-              volumeId
+              volumeId,
+              protectionIndex
             );
             if (revalidation.drifted) {
               absenceDriftDetected = true;
@@ -5717,6 +6832,8 @@ class ScannerService {
                   }
                 } else {
                   const committed = this.commitDeferredAbsences(deferredAbsences, volumeId);
+                  localSummary.new_files += pendingDeferredCrossWorkMoveNewFiles;
+                  localSummary.updated_files += pendingDeferredCrossWorkMoveUpdatedFiles;
                   localSummary.removed_files += committed.removedFiles;
                   metrics.removedFolderStateRows = committed.removedFolderStateRows;
                   absenceGatePassed = true;
@@ -5741,7 +6858,7 @@ class ScannerService {
               missingDigestRegistry.invalidate(contextOptions.confirmMissingDigest);
               this.invalidateDriftedScanStates(deferredAbsences);
             } else {
-              this.commitDeferredScanStatesOnly(deferredAbsences, volumeId);
+              this.commitDeferredScanStatesOnly(deferredAbsences, volumeId, deferredMoveDestinationFolderPaths);
               if (!workScoped) postRepository.syncRepresentativePlaces();
             }
           }
@@ -6090,8 +7207,45 @@ class ScannerService {
       await warnings.add(`[PHASE0_ENUMERATION_IO_ERROR] ${enumFailure.message}`);
     }
     const effectiveHasNonOnlineVolume = hasNonOnlineVolume || crossVolumePreflight.enumerationFailures.length > 0;
-    const accumulatedRebindCandidates = new Map<string, CrossVolumeCreatorConflictEntry>(
-      crossVolumePreflight.rebindCandidates.map((entry) => [`${entry.kind}:${entry.occupationKey}`, entry])
+    const mergeCrossVolumeConflictEntry = (
+      map: Map<string, CrossVolumeCreatorConflictEntry>,
+      entry: CrossVolumeCreatorConflictEntry
+    ): boolean => {
+      const key = `${entry.kind}:${entry.occupationKey}`;
+      const existing = map.get(key);
+      if (!existing) {
+        map.set(key, {
+          ...entry,
+          targetVolumeIds: [...entry.targetVolumeIds],
+          targetVolumeSlugs: [...entry.targetVolumeSlugs],
+          targetVolumeDisplayNames: [...entry.targetVolumeDisplayNames]
+        });
+        return true;
+      }
+      let addedAnyTarget = false;
+      for (let i = 0; i < entry.targetVolumeIds.length; i += 1) {
+        const targetVolId = entry.targetVolumeIds[i]!;
+        if (!existing.targetVolumeIds.includes(targetVolId)) {
+          existing.targetVolumeIds.push(targetVolId);
+          existing.targetVolumeSlugs.push(entry.targetVolumeSlugs[i] ?? '');
+          existing.targetVolumeDisplayNames.push(entry.targetVolumeDisplayNames[i] ?? '');
+          addedAnyTarget = true;
+        }
+      }
+      return addedAnyTarget;
+    };
+    const accumulatedRebindCandidates = new Map<string, CrossVolumeCreatorConflictEntry>();
+    for (const entry of crossVolumePreflight.rebindCandidates) {
+      mergeCrossVolumeConflictEntry(accumulatedRebindCandidates, entry);
+    }
+    const accumulatedUnreadableSourceConflicts = new Map<string, CrossVolumeCreatorConflictEntry>();
+    for (const conflict of crossVolumePreflight.conflicts) {
+      if (conflict.kind === 'CROSS_VOLUME_SOURCE_UNREADABLE') {
+        mergeCrossVolumeConflictEntry(accumulatedUnreadableSourceConflicts, conflict);
+      }
+    }
+    const enumerationFailureVolumeIds = new Set<number>(
+      crossVolumePreflight.enumerationFailures.map((entry) => entry.volumeId)
     );
 
     this.beginProgress(reason, runId);
@@ -6220,11 +7374,20 @@ class ScannerService {
             effectiveHasNonOnlineVolume
             || refreshedTargetList.hasNonOnlineVolume
             || activeCrossVolumePreflight.enumerationFailures.length > 0;
+          for (const enumFailure of activeCrossVolumePreflight.enumerationFailures) {
+            enumerationFailureVolumeIds.add(enumFailure.volumeId);
+          }
           for (const candidate of activeCrossVolumePreflight.rebindCandidates) {
-            const key = `${candidate.kind}:${candidate.occupationKey}`;
-            if (!accumulatedRebindCandidates.has(key)) {
-              accumulatedRebindCandidates.set(key, candidate);
+            if (mergeCrossVolumeConflictEntry(accumulatedRebindCandidates, candidate)) {
               await warnings.add(`[${candidate.kind}] ${candidate.message}`);
+            }
+          }
+          for (const conflict of activeCrossVolumePreflight.conflicts) {
+            if (
+              conflict.kind === 'CROSS_VOLUME_SOURCE_UNREADABLE'
+              && mergeCrossVolumeConflictEntry(accumulatedUnreadableSourceConflicts, conflict)
+            ) {
+              await warnings.add(`[${conflict.kind}] ${conflict.message}`);
             }
           }
           const midScanDupesForVolume = activeCrossVolumePreflight.duplicateConflicts.filter((entry) =>
@@ -6521,8 +7684,15 @@ class ScannerService {
     }
 
     const finalRebindCandidates = [...accumulatedRebindCandidates.values()];
+    const finalUnreadableSourceConflicts = [...accumulatedUnreadableSourceConflicts.values()];
     summary.volumeSummaries = volumeSummaries;
     summary.rebindCandidates = finalRebindCandidates;
+    if (finalUnreadableSourceConflicts.length > 0) {
+      summary.unreadableSourceConflicts = finalUnreadableSourceConflicts;
+    }
+    if (enumerationFailureVolumeIds.size > 0) {
+      summary.enumerationFailureVolumeIds = [...enumerationFailureVolumeIds];
+    }
     summary.completedOnlineVolumeIds = completedOnlineVolumeIds;
     summary.verifiedAnchorFingerprintByVolumeId = verifiedAnchorFingerprintByVolumeId;
     summary.verifiedTopLevelDirNamesByVolumeId = verifiedTopLevelDirNamesByVolumeId;
@@ -6713,12 +7883,15 @@ class ScannerService {
       return summary;
     }
 
+    const incrementalProtectionIndex = new VolumeProtectionIndex(db, targetVolume.volume.id);
+    incrementalProtectionIndex.ensureFresh();
+
     for (const relativePath of normalizedPaths) {
       if (isHiddenPath(relativePath)) {
         continue;
       }
 
-      if (this.isManagedGalleryPath(relativePath, targetVolume.volume.id)) {
+      if (this.isManagedGalleryPath(relativePath, targetVolume.volume.id, incrementalProtectionIndex)) {
         continue;
       }
 
@@ -6824,7 +7997,8 @@ class ScannerService {
         avifMetadataRepairPending: false,
         moveReconciliationEnabled: false,
         claimedMoveImageIds: new Set<number>(),
-        deferredAbsences
+        deferredAbsences,
+        protectionIndex: incrementalProtectionIndex
       };
       const incrementalOptions = resolveFullScanOptions({
         repairUnchangedDerivatives: false,
@@ -6992,7 +8166,8 @@ class ScannerService {
               deferredAbsences,
               excludedFolderRules,
               volumeRoot,
-              targetVolume.volume.id
+              targetVolume.volume.id,
+              incrementalProtectionIndex
             );
             if (revalidation.drifted) {
               absenceDriftDetected = true;
@@ -7206,12 +8381,38 @@ class ScannerService {
     });
   }
 
-  private async processDerivativeJobs(jobs: DerivativeJob[], errors: ScanErrorCollector): Promise<DerivativeProcessingSummary> {
+  private async processDerivativeJobs(
+    jobs: DerivativeJob[],
+    errors: ScanErrorCollector
+  ): Promise<DerivativeProcessingSummary> {
+    let delivered = false;
+    return this.processDerivativeJobBatches(
+      () => {
+        if (delivered || jobs.length === 0) {
+          return [];
+        }
+        delivered = true;
+        return jobs;
+      },
+      jobs.length,
+      errors
+    );
+  }
+
+  private async processDerivativeJobBatches(
+    fetchNextBatch: () => DerivativeJob[],
+    estimatedTotalJobs: number,
+    errors: ScanErrorCollector
+  ): Promise<DerivativeProcessingSummary> {
     const startedAt = performance.now();
     let generatedThumbnails = 0;
     let generatedPreviews = 0;
+    let totalQueuedJobs = 0;
 
-    if (jobs.length === 0) {
+    await this.activeOperation?.checkpoint();
+    let currentBatch = fetchNextBatch();
+
+    if (currentBatch.length === 0) {
       this.setProgress({
         queuedDerivativeJobs: 0,
         processedDerivativeJobs: 0,
@@ -7229,20 +8430,21 @@ class ScannerService {
       };
     }
 
+    const initialQueuedEstimate = Math.max(estimatedTotalJobs, currentBatch.length);
     this.setProgress({
       phase: 'derivatives',
-      queuedDerivativeJobs: jobs.length,
+      queuedDerivativeJobs: initialQueuedEstimate,
       processedDerivativeJobs: 0,
-      currentOperation: jobs[0] ? getDerivativeOperationForJob(jobs[0]) : null,
-      currentFile: jobs[0]?.relativePath ?? null,
+      currentOperation: currentBatch[0] ? getDerivativeOperationForJob(currentBatch[0]) : null,
+      currentFile: currentBatch[0]?.relativePath ?? null,
       currentPhaseMessage: getDerivativePhaseMessage(this.progress.scanReason),
-      currentFolder: jobs[0] ? getSourceFolderPathFromRelativePath(jobs[0].relativePath) : null
+      currentFolder: currentBatch[0] ? getSourceFolderPathFromRelativePath(currentBatch[0].relativePath) : null
     });
     this.logProgress('phase');
     log.info(
       joinLogParts([
         'Starting derivative phase',
-        formatStep('jobs', jobs.length),
+        formatStep('jobs', initialQueuedEstimate),
         formatStep('concurrency', appConfig.scanDerivativeConcurrency),
         formatStep('media-errors', appConfig.scanMediaErrorMode)
       ])
@@ -7308,38 +8510,57 @@ class ScannerService {
       }
     };
 
-    if (appConfig.scanMediaErrorMode === 'fail') {
-      for (const job of jobs) {
-        await this.scanTask(() => derivativeLimit(() => processJob(job)));
+    while (currentBatch.length > 0) {
+      const batch = currentBatch;
+      totalQueuedJobs += batch.length;
+      if (totalQueuedJobs > this.progress.queuedDerivativeJobs) {
+        this.setProgress({
+          queuedDerivativeJobs: totalQueuedJobs
+        });
       }
-    } else {
-      let failure: unknown;
-      const iterator = jobs.values();
-      const workerCount = Math.min(jobs.length, appConfig.scanDerivativeConcurrency);
-      const workers = Array.from({ length: workerCount }, async () => {
-        for (let next = iterator.next(); !next.done; next = iterator.next()) {
-          try {
-            await this.scanTask(() => derivativeLimit(() => processJob(next.value)));
-          } catch (error) {
-            if (error instanceof ScanCancelledError) {
-              return;
-            }
-            failure ??= error;
-          }
+
+      if (appConfig.scanMediaErrorMode === 'fail') {
+        for (const job of batch) {
+          await this.scanTask(() => derivativeLimit(() => processJob(job)));
         }
-      });
-      await Promise.all(workers);
-      await this.activeOperation?.checkpoint();
-      if (failure) {
-        throw failure;
+      } else {
+        let failure: unknown;
+        const iterator = batch.values();
+        const workerCount = Math.min(batch.length, appConfig.scanDerivativeConcurrency);
+        const workers = Array.from({ length: workerCount }, async () => {
+          for (let next = iterator.next(); !next.done; next = iterator.next()) {
+            try {
+              await this.scanTask(() => derivativeLimit(() => processJob(next.value)));
+            } catch (error) {
+              if (error instanceof ScanCancelledError) {
+                return;
+              }
+              failure ??= error;
+            }
+          }
+        });
+        await Promise.all(workers);
+        await this.activeOperation?.checkpoint();
+        if (failure) {
+          throw failure;
+        }
       }
+
+      await this.activeOperation?.checkpoint();
+      currentBatch = fetchNextBatch();
+    }
+
+    if (this.progress.queuedDerivativeJobs !== totalQueuedJobs) {
+      this.setProgress({
+        queuedDerivativeJobs: totalQueuedJobs
+      });
     }
 
     const summary = {
       durationMs: elapsedMilliseconds(startedAt),
       generatedPreviews,
       generatedThumbnails,
-      queuedJobs: jobs.length
+      queuedJobs: totalQueuedJobs
     };
 
     log.table('Finished derivative phase', [
@@ -7500,7 +8721,110 @@ class ScannerService {
     return selectedCandidate;
   }
 
+  private resolveFolderOwnerId(
+    folder: Pick<FolderRecord, 'id' | 'role' | 'carousel_owner_folder_id' | 'story_owner_folder_id'>
+  ): number | null {
+    if (folder.role === 'carousel_source') return folder.carousel_owner_folder_id;
+    if (folder.role === 'story_capsule' || folder.role === 'story_root') return folder.story_owner_folder_id;
+    return folder.id;
+  }
+
+  private filterMoveCandidatesByOwnership(
+    targetFolder: FolderRecord,
+    file: IndexedFileCandidate,
+    candidates: ImageRecord[]
+  ): ImageRecord[] {
+    if (candidates.length === 0) {
+      return candidates;
+    }
+
+    const db = databaseManager.connection;
+    const folderIds = [...new Set(candidates.map((candidate) => candidate.folder_id))];
+    const folderById = new Map<
+      number,
+      Pick<FolderRecord, 'id' | 'folder_path' | 'role' | 'carousel_owner_folder_id' | 'story_owner_folder_id'>
+    >();
+    for (let i = 0; i < folderIds.length; i += 500) {
+      const chunk = folderIds.slice(i, i + 500);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = db
+        .prepare(
+          `SELECT id, folder_path, role, carousel_owner_folder_id, story_owner_folder_id
+           FROM folders
+           WHERE id IN (${placeholders})`
+        )
+        .all(...chunk) as Array<
+          Pick<FolderRecord, 'id' | 'folder_path' | 'role' | 'carousel_owner_folder_id' | 'story_owner_folder_id'>
+        >;
+      for (const row of rows) {
+        folderById.set(row.id, row);
+      }
+    }
+
+    const imageIds = [...new Set(candidates.map((candidate) => candidate.id))];
+    const ownerPostByImageId = new Map<
+      number,
+      { image_id: number; post_id: number; folder_id: number; post_type: string }
+    >();
+    for (let i = 0; i < imageIds.length; i += 500) {
+      const chunk = imageIds.slice(i, i + 500);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = db
+        .prepare(
+          `SELECT pi.image_id, p.id AS post_id, p.folder_id, p.post_type
+           FROM post_items AS pi
+           INNER JOIN posts AS p ON p.id = pi.post_id
+           WHERE pi.image_id IN (${placeholders})`
+        )
+        .all(...chunk) as Array<{
+          image_id: number;
+          post_id: number;
+          folder_id: number;
+          post_type: string;
+        }>;
+      for (const row of rows) {
+        ownerPostByImageId.set(row.image_id, row);
+      }
+    }
+
+    const targetOwnerFolderId = this.resolveFolderOwnerId(targetFolder);
+    const enforceSameOwner = appConfig.cosGalleryMode || targetFolder.role !== 'normal';
+    const targetTopLevelKey = appConfig.cosGalleryMode
+      ? normalizeCreatorFolderOccupationKey(file.relativePath)
+      : null;
+
+    return candidates.filter((candidate) => {
+      const candidateFolder = folderById.get(candidate.folder_id);
+      const ownerPost = ownerPostByImageId.get(candidate.id);
+      const candidateOwnerFolderId = candidateFolder ? this.resolveFolderOwnerId(candidateFolder) : null;
+
+      if (enforceSameOwner) {
+        if (targetOwnerFolderId !== null) {
+          if (candidateOwnerFolderId !== targetOwnerFolderId) {
+            return false;
+          }
+          if (ownerPost && ownerPost.folder_id !== targetOwnerFolderId) {
+            return false;
+          }
+        }
+        if (appConfig.cosGalleryMode) {
+          const candidateTopLevelKey = normalizeCreatorFolderOccupationKey(candidate.relative_path);
+          if (!targetTopLevelKey || !candidateTopLevelKey || targetTopLevelKey !== candidateTopLevelKey) {
+            return false;
+          }
+        }
+        return true;
+      }
+
+      if (candidateFolder?.role === 'carousel_source' || ownerPost?.post_type === 'carousel') {
+        return false;
+      }
+      return true;
+    });
+  }
+
   private async findMoveCandidate(
+    targetFolder: FolderRecord,
     file: IndexedFileCandidate,
     extension: string,
     context: ImageProcessingContext
@@ -7509,10 +8833,15 @@ class ScannerService {
       return undefined;
     }
 
-    const candidates = imageRepository
+    const rawCandidates = imageRepository
       .listMoveCandidates(file.stats.size, file.stats.mtimeMs, extension, context.volumeId)
       .filter((candidate) => candidate.relative_path !== file.relativePath && !context.claimedMoveImageIds.has(candidate.id));
 
+    if (rawCandidates.length === 0) {
+      return undefined;
+    }
+
+    const candidates = this.filterMoveCandidatesByOwnership(targetFolder, file, rawCandidates);
     if (candidates.length === 0) {
       return undefined;
     }
@@ -7637,7 +8966,7 @@ class ScannerService {
     const existingByPath = prefetchedExistingByPath
       ? prefetchedExistingByPath.get(file.relativePath)
       : imageRepository.getByRelativePath(file.relativePath);
-    const moveCandidate = existingByPath ? undefined : await this.findMoveCandidate(file, extension, context);
+    const moveCandidate = existingByPath ? undefined : await this.findMoveCandidate(folder, file, extension, context);
     const rebuildDerivativeReuseCandidate = existingByPath || moveCandidate
       ? undefined
       : this.findRebuildDerivativeReuseCandidate(file, extension, context);
@@ -7884,6 +9213,15 @@ class ScannerService {
       return {
         kind: 'reconcile_move',
         file,
+        sourceFolderId: moveCandidate.folder_id,
+        projectedImage: {
+          id: moveCandidate.id,
+          relative_path: file.relativePath,
+          place_id: moveCandidate.place_id,
+          taken_at: resolvedTakenAt.takenAt,
+          taken_at_source: resolvedTakenAt.source,
+          sort_timestamp: moveCandidate.sort_timestamp
+        },
         input: {
           id: moveCandidate.id,
           folderId: folder.id,

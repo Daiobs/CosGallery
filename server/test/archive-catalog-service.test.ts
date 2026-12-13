@@ -25,8 +25,68 @@ describe('archive catalog first-stage pipeline', () => {
   let tempRoot: string;
   let database: DatabaseSync;
   let service: ArchiveCatalogService;
+  let indexSeq = 0;
+
+  function seedIndexedWork(
+    galleryRoot: string,
+    creatorFolder: string,
+    workFolder: string,
+    filename: string
+  ): void {
+    const resolvedGalleryRoot = path.resolve(galleryRoot);
+    database.prepare(
+      `UPDATE storage_volumes
+       SET root_path = ?, canonical_root_key = ?
+       WHERE id = 1 AND root_path = '__PENDING_PRIMARY_BOOTSTRAP__'`
+    ).run(resolvedGalleryRoot, resolvedGalleryRoot.toLowerCase());
+    const existingOwner = database.prepare(
+      "SELECT id FROM folders WHERE folder_path = ? AND volume_id = 1 AND role = 'normal'"
+    ).get(creatorFolder) as { id: number } | undefined;
+    const ownerFolderId = existingOwner?.id ?? Number(
+      database.prepare(
+        "INSERT INTO folders(slug, name, folder_path, volume_id, role) VALUES (?, ?, ?, 1, 'normal')"
+      ).run(`owner-${++indexSeq}`, creatorFolder, creatorFolder).lastInsertRowid
+    );
+    const workSourcePath = `${creatorFolder}/${workFolder}`;
+    const existingWorkFolder = database.prepare(
+      "SELECT id FROM folders WHERE folder_path = ? AND volume_id = 1"
+    ).get(workSourcePath) as { id: number } | undefined;
+    const workFolderId = existingWorkFolder?.id ?? Number(
+      database.prepare(
+        "INSERT INTO folders(slug, name, folder_path, volume_id, role, carousel_owner_folder_id) VALUES (?, ?, ?, 1, 'carousel_source', ?)"
+      ).run(`work-${++indexSeq}`, workFolder, workSourcePath, ownerFolderId).lastInsertRowid
+    );
+    const postId = Number(
+      database.prepare(
+        "INSERT INTO posts(folder_id, source_path, post_type, sort_timestamp) VALUES (?, ?, 'single', 1700000000000)"
+      ).run(ownerFolderId, workSourcePath).lastInsertRowid
+    );
+    const ext = path.extname(filename).toLowerCase().slice(1) || 'jpg';
+    const isVideo = ext === 'mp4';
+    const relPath = `${workSourcePath}/${filename}`;
+    const imageId = Number(
+      database.prepare(
+        `INSERT INTO images(
+           folder_id, filename, extension, relative_path, absolute_path, file_size,
+           width, height, media_type, mime_type, checksum_or_fingerprint, mtime_ms,
+           first_seen_at, sort_timestamp, thumbnail_path, preview_path
+         ) VALUES (?, ?, ?, ?, ?, 5, 1, 1, ?, ?, ?, 1000, '2026-08-31', 1700000000000, 't.webp', 'p.webp')`
+      ).run(
+        workFolderId,
+        filename,
+        ext,
+        relPath,
+        path.join(galleryRoot, creatorFolder, workFolder, filename),
+        isVideo ? 'video' : 'image',
+        isVideo ? 'video/mp4' : 'image/jpeg',
+        `fp-${++indexSeq}`
+      ).lastInsertRowid
+    );
+    database.prepare('INSERT INTO post_items(post_id, image_id, position) VALUES (?, ?, 1)').run(postId, imageId);
+  }
 
   beforeEach(async () => {
+    indexSeq = 0;
     tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-catalog-'));
     database = new DatabaseSync(':memory:');
     database.exec(schemaSql);
@@ -127,6 +187,9 @@ describe('archive catalog first-stage pipeline', () => {
       fs.writeFile(path.join(ruaThird, '01.mp4'), 'video'),
       fs.writeFile(path.join(lunanaFirst, '01.png'), 'image')
     ]);
+    seedIndexedWork(galleryRoot, 'rua阮阮', 'rua阮阮 NO.001 第一套', '01.jpg');
+    seedIndexedWork(galleryRoot, 'rua阮阮', 'rua阮阮 NO.003 第三套', '01.mp4');
+    seedIndexedWork(galleryRoot, 'lunananya', 'lunana NO.001 地雷系', '01.png');
     const before = await fs.readdir(ruaFirst);
 
     const costuanResult = await service.importCostuanArchive(costuanPath);
@@ -358,6 +421,7 @@ describe('archive catalog first-stage pipeline', () => {
     const localWork = path.join(galleryRoot, '桜桃喵', '桜桃喵 微博配图 [981P-740MB]');
     await fs.mkdir(localWork, { recursive: true });
     await fs.writeFile(path.join(localWork, '01.jpg'), 'image');
+    seedIndexedWork(galleryRoot, '桜桃喵', '桜桃喵 微博配图 [981P-740MB]', '01.jpg');
     const localResult = await service.reconcileLocalRoot(galleryRoot);
     expect(localResult).toMatchObject({ matchedWorks: 1, unmatchedWorks: 0, ambiguousWorks: 0 });
     expect(database.prepare(
@@ -414,6 +478,7 @@ describe('archive catalog first-stage pipeline', () => {
     const firstWork = path.join(galleryRoot, '测试博主', '测试博主 NO.001 第一套');
     await fs.mkdir(firstWork, { recursive: true });
     await fs.writeFile(path.join(firstWork, '01.jpg'), 'image');
+    seedIndexedWork(galleryRoot, '测试博主', '测试博主 NO.001 第一套', '01.jpg');
 
     const pipeline = new ArchiveCatalogPipelineService(database);
     const first = await pipeline.refreshAfterGalleryScan({
@@ -436,6 +501,7 @@ describe('archive catalog first-stage pipeline', () => {
     const secondWork = path.join(galleryRoot, '测试博主', '测试博主 NO.002 第二套');
     await fs.mkdir(secondWork, { recursive: true });
     await fs.writeFile(path.join(secondWork, '01.png'), 'image');
+    seedIndexedWork(galleryRoot, '测试博主', '测试博主 NO.002 第二套', '01.png');
     const completed = await pipeline.refreshAfterGalleryScan({ galleryRoot, reportPath });
     expect(completed.plan).toMatchObject({ created: 0, existing: 0, reconciledLocal: 1 });
     expect(completed.tasks).toMatchObject({ total: 1, pending: 0, ingested: 1 });
@@ -447,6 +513,7 @@ describe('archive catalog first-stage pipeline', () => {
     seedCreators(database, [{"name":"本地博主","preference":"liked","rating":"R18"}]);    const localWork = path.join(galleryRoot, '本地博主', '本地博主 NO.001 已有作品');
     await fs.mkdir(localWork, { recursive: true });
     await fs.writeFile(path.join(localWork, '01.jpg'), 'image');
+    seedIndexedWork(galleryRoot, '本地博主', '本地博主 NO.001 已有作品', '01.jpg');
     await service.reconcileLocalRoot(galleryRoot);
 
     const metadataService = new ArchiveMetadataTaskService(database);

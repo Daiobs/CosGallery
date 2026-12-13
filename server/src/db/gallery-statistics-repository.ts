@@ -2,6 +2,10 @@ import type { DatabaseSync } from 'node:sqlite';
 import { databaseManager } from './database.js';
 import { createUnchangedReadCache } from './unchanged-read-cache.js';
 import { VISIBLE_POST_WHERE_SQL } from './repositories.js';
+import {
+  buildUniqueLegacyPostIdSubquerySql,
+  canUseLegacyWorkVisibilitySql
+} from './work-visibility-predicate.js';
 
 /** Public, unfiltered gallery facts. Counts identities, never directory or Post aliases. */
 export interface GalleryStatistics {
@@ -14,6 +18,10 @@ const readUnchanged = createUnchangedReadCache<GalleryStatistics>();
 
 export function getGalleryStatistics(db: DatabaseSync = databaseManager.connection): GalleryStatistics {
   return readUnchanged(db, () => {
+    const legacySupport = canUseLegacyWorkVisibilitySql(db);
+    const legacyPostSubquerySql = buildUniqueLegacyPostIdSubquerySql('copy', 'local', 'work', {
+      includeVolumeCheck: legacySupport.hasVolumeId
+    });
     const result = db.prepare(`
       WITH visible_posts AS MATERIALIZED (
         SELECT posts.id, posts.folder_id FROM posts JOIN folders ON folders.id=posts.folder_id
@@ -51,12 +59,9 @@ export function getGalleryStatistics(db: DatabaseSync = databaseManager.connecti
         CROSS JOIN archive_catalog_local_works copy ON copy.work_id=work.id
         CROSS JOIN archive_catalog_local_creator_folders local ON local.id=copy.local_creator_folder_id
         LEFT JOIN posts ON posts.id=COALESCE(copy.post_id, (
-          -- Existing resource-catalog legacy linkage: exact indexed source path,
-          -- never a title, source number, filename similarity, or a write-back.
-          SELECT legacy.id FROM posts legacy WHERE copy.match_status='matched'
-            AND legacy.folder_id=local.gallery_folder_id
-            AND legacy.source_path=rtrim(replace(local.relative_path,char(92),'/'),'/')
-              || '/' || ltrim(replace(copy.relative_path,char(92),'/'),'/')))
+          -- Shared read-only legacy linkage: exact indexed source path on the same
+          -- creator folder & storage volume, unambiguous across competing Posts/copies.
+          ${legacyPostSubquerySql}))
         WHERE NOT EXISTS (SELECT 1 FROM work_removals removed WHERE removed.work_id=work.id)
       ), viable_copies AS MATERIALIZED (
         -- Determine eligibility before counting alternatives. A missing Post,
