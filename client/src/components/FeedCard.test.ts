@@ -954,7 +954,7 @@ describe('FeedCard', () => {
     wrapper.unmount();
   });
 
-  it('opts home carousel videos into native playback and uses preload=none + original source for inactive original-strategy home videos', async () => {
+  it('opts home carousel videos into native playback, avoids preload=none deadlocks, gates inactive preview transcodes, and falls back on original error', async () => {
     const carouselWrapper = mount(FeedCard, {
       props: {
         item: {
@@ -1010,6 +1010,7 @@ describe('FeedCard', () => {
     expect(carouselStub.attributes('data-loading')).toBe('lazy');
     carouselWrapper.unmount();
 
+    // Original-strategy single video: preload="metadata" (never "none"), serves original URL, falls back once on error.
     const singleVideoWrapper = mount(FeedCard, {
       props: {
         item: {
@@ -1040,12 +1041,34 @@ describe('FeedCard', () => {
     });
     await flushPromises();
     const playerEl = singleVideoWrapper.get('media-player');
-    expect(playerEl.attributes('preload')).toBe('none');
+    expect(playerEl.attributes('preload')).toBe('metadata');
     expect((playerEl.element as unknown as { src?: { src?: string } }).src?.src).toBe('/api/originals/48093');
 
-    await singleVideoWrapper.setProps({ isActiveVideo: true });
+    // Original failure (e.g., offline volume) falls back once to cached previewUrl instead of immediately failing.
+    await playerEl.trigger('error');
     await flushPromises();
-    expect(singleVideoWrapper.get('media-player').attributes('preload')).toBe('metadata');
+    expect((playerEl.element as unknown as { src?: { src?: string } }).src?.src).toBe('/previews/8093.mp4');
     singleVideoWrapper.unmount();
+
+    // Non-original preview-strategy single video: stays unbound while inactive (zero cold preview transcode),
+    // then binds previewUrl with preload="metadata" when activated so Vidstack loads and plays cleanly.
+    const previewVideoWrapper = mount(FeedCard, {
+      props: {
+        item: createVideoItem(8094),
+        avatarUrl: null,
+        context: 'home',
+        isActiveVideo: false
+      },
+      global: { stubs: globalStubs }
+    });
+    await flushPromises();
+    const previewPlayerEl = previewVideoWrapper.get('media-player');
+    expect(previewPlayerEl.attributes('preload')).toBe('metadata');
+    expect((previewPlayerEl.element as unknown as { src?: unknown }).src).toBe('');
+
+    await previewVideoWrapper.setProps({ isActiveVideo: true });
+    await flushPromises();
+    expect((previewPlayerEl.element as unknown as { src?: { src?: string } }).src?.src).toBe('/previews/8094.mp4');
+    previewVideoWrapper.unmount();
   });
 });

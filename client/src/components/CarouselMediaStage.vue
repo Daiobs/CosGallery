@@ -33,8 +33,8 @@
       :alt="activeItem.filename"
       :muted="appStore.videoMuted"
       :autoplay="autoplay"
-      :load="loading === 'eager' ? 'eager' : 'visible'"
-      :preload="autoplay ? 'metadata' : 'none'"
+      :load="autoplay ? (loading === 'eager' ? 'eager' : 'visible') : (nativeVideoPlayback ? (loading === 'eager' ? 'eager' : 'visible') : 'play')"
+      preload="metadata"
       variant="viewer"
       @mute-change="appStore.setVideoMuted"
     />

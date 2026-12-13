@@ -478,4 +478,28 @@ describe('CarouselMediaStage', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('uses load=play for non-native non-autoplay videos and preload=metadata everywhere (never preload=none)', () => {
+    const videoStub = {
+      props: ['load', 'preload', 'mediaId'],
+      template: '<div data-test="vmp" :data-load="load" :data-preload="preload" :data-media-id="mediaId ?? \'\'" />'
+    };
+
+    const nonNative = mount(CarouselMediaStage, {
+      props: { items: mockItems, autoplay: false, nativeVideoPlayback: false, loading: 'lazy' },
+      global: { stubs: { VideoMediaPlayer: videoStub, ResilientImage: { template: '<img />' } } }
+    });
+    expect(nonNative.get('[data-test="vmp"]').attributes('data-load')).toBe('play');
+    expect(nonNative.get('[data-test="vmp"]').attributes('data-preload')).toBe('metadata');
+    nonNative.unmount();
+
+    const native = mount(CarouselMediaStage, {
+      props: { items: mockItems, autoplay: false, nativeVideoPlayback: true, loading: 'lazy' },
+      global: { stubs: { VideoMediaPlayer: videoStub, ResilientImage: { template: '<img />' } } }
+    });
+    expect(native.get('[data-test="vmp"]').attributes('data-load')).toBe('visible');
+    expect(native.get('[data-test="vmp"]').attributes('data-preload')).toBe('metadata');
+    expect(native.get('[data-test="vmp"]').attributes('data-media-id')).toBe(String(mockItems[0]!.imageId));
+    native.unmount();
+  });
 });

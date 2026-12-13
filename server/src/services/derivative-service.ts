@@ -669,12 +669,20 @@ async function writeVideoThumbnail(
     '1',
     ...outputArgs
   ];
+  const abortSignal = combineAbortSignals(signal);
+  const toAbortError = (): Error => {
+    const reason = abortSignal.reason;
+    if (reason instanceof Error) {
+      return reason;
+    }
+    return new Error(typeof reason === 'string' && reason.length > 0 ? reason : 'Video thumbnail generation aborted.');
+  };
   const extractWithEncoder = async (outputArgs: string[], outputPath: string): Promise<void> => {
     const seekAttempts = [1, 0];
     let lastError: unknown;
     for (let attemptIndex = 0; attemptIndex < seekAttempts.length; attemptIndex += 1) {
-      if (signal?.aborted) {
-        throw new Error('Video thumbnail generation aborted.');
+      if (abortSignal.aborted) {
+        throw toAbortError();
       }
       const seekSeconds = seekAttempts[attemptIndex]!;
       try {
@@ -684,7 +692,7 @@ async function writeVideoThumbnail(
         }
         lastError = new Error('FFmpeg produced an empty video thumbnail.');
       } catch (error) {
-        if (signal?.aborted || isMissingLibwebpEncoderError(error)) {
+        if (abortSignal.aborted || isMissingLibwebpEncoderError(error)) {
           throw error;
         }
         lastError = error;
@@ -710,7 +718,7 @@ async function writeVideoThumbnail(
       thumbnailAbsolutePath
     );
   } catch (error) {
-    if (signal?.aborted || !isMissingLibwebpEncoderError(error)) {
+    if (abortSignal.aborted || !isMissingLibwebpEncoderError(error)) {
       throw error;
     }
 

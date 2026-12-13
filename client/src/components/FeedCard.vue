@@ -140,7 +140,7 @@
         :storage.prop="videoMuteStorage"
         :loop.prop="true"
         load="visible"
-        :preload="isActiveVideo ? 'metadata' : 'none'"
+        preload="metadata"
         @fullscreen-change="handleHomeVideoFullscreenChange"
         @error="handleHomeVideoError"
         @media-mute-request="appStore.setVideoMuted(true)"
@@ -561,6 +561,8 @@ useNativeVideoMuteSync(homePlayerElement, () => appStore.videoMuted, (muted) => 
 const isHomeVideoPaused = ref(false);
 const isHomeVideoFullscreen = ref(false);
 const homeVideoFailed = ref(false);
+const homeOriginalFailed = ref(false);
+const homeVideoActivated = ref(Boolean(props.isActiveVideo));
 const homeVideoRetryNonce = ref(0);
 const homeVideoDurationMs = ref(props.item.durationMs ?? 0);
 const homeVideoCurrentTimeMs = ref(0);
@@ -724,6 +726,9 @@ const activeMediaImageId = computed(() =>
 const originalMediaUrl = computed(() => getOriginalMediaUrl(activeMediaImageId.value));
 const downloadOriginalMediaUrl = computed(() => getOriginalMediaDownloadUrl(activeMediaImageId.value));
 const homeOriginalVideoSource = computed(() => {
+  if (homeOriginalFailed.value) {
+    return null;
+  }
   const first = props.item.mediaItems?.[0];
   if (!first || first.playbackStrategy !== 'original') {
     return null;
@@ -736,6 +741,9 @@ const homeOriginalVideoSource = computed(() => {
   }
   return null;
 });
+const shouldBindHomeVideoSource = computed(
+  () => shouldLoadHomeVidstack.value && (Boolean(homeOriginalVideoSource.value) || homeVideoActivated.value)
+);
 const resolvedHomeVideoUrl = computed(() => {
   if (props.item.hlsUrl) return props.item.hlsUrl;
   if (homeOriginalVideoSource.value) {
@@ -754,10 +762,10 @@ const {
   resolvedSource: homeVideoSource,
   hlsError: homeVideoHlsError,
   retry: retryHomeVideoHls
-} = useLazyHlsLoader(() => (shouldLoadHomeVidstack.value ? rawHomeVideoSource.value : ''));
+} = useLazyHlsLoader(() => (shouldBindHomeVideoSource.value ? rawHomeVideoSource.value : ''));
 const { hasFrame: hasHomeVideoFrame } = useVideoFrameReady(
   homePlayerElement,
-  () => (shouldLoadHomeVidstack.value ? `${props.item.id}:${resolvedHomeVideoUrl.value}:${homeVideoRetryNonce.value}` : null)
+  () => (shouldBindHomeVideoSource.value ? `${props.item.id}:${resolvedHomeVideoUrl.value}:${homeVideoRetryNonce.value}` : null)
 );
 const isHomeVideoFailed = computed(() => homeVideoFailed.value || homeVideoHlsError.value);
 const homeVideoTimeLabel = computed(() =>
@@ -776,6 +784,22 @@ const indexedMediaCount = computed(() => {
     ? count
     : null;
 });
+watch(
+  () => props.isActiveVideo || isHomeVideoFullscreen.value,
+  (active) => {
+    if (active) {
+      homeVideoActivated.value = true;
+    }
+  },
+  { immediate: true }
+);
+watch(
+  () => props.item.id,
+  () => {
+    homeOriginalFailed.value = false;
+    homeVideoActivated.value = Boolean(props.isActiveVideo || isHomeVideoFullscreen.value);
+  }
+);
 watch([() => props.item.id, indexedMediaCount, () => authStore.canDeleteMedia], () => {
   confirmDeleteOpen.value = false;
 });
@@ -1015,11 +1039,26 @@ async function syncHomeVideoPlayback() {
 }
 
 function handleHomeVideoError() {
+  const originalSource = homeOriginalVideoSource.value;
+  if (
+    originalSource &&
+    !props.item.hlsUrl &&
+    props.item.previewUrl &&
+    props.item.previewUrl !== originalSource.url
+  ) {
+    // Original volume may be offline while a cached preview exists; fall back once.
+    homeOriginalFailed.value = true;
+    homeVideoActivated.value = true;
+    homeVideoFailed.value = false;
+    return;
+  }
   homeVideoFailed.value = true;
 }
 
 async function retryHomeVideoPlayback() {
   homeVideoFailed.value = false;
+  homeOriginalFailed.value = false;
+  homeVideoActivated.value = true;
   homeVideoRetryNonce.value += 1;
   const hlsLoaded = await retryHomeVideoHls();
   if (!hlsLoaded) return;

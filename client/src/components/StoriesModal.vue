@@ -171,6 +171,7 @@
               playsinline
               preload="metadata"
               @ended="handleStoryVideoEnded"
+              @error="handleStoryVideoError"
               @loadedmetadata="handleStoryVideoLoadedMetadata"
               @pause="handleStoryVideoPause"
               @play="handleStoryVideoPlay"
@@ -359,11 +360,18 @@ const activeCapsule = computed(() => {
 const activeImages = computed(() =>
   props.store.currentCapsule?.id === activeCapsuleId.value ? props.store.currentImages : []
 );
+const storyOriginalFailed = ref(false);
 const displayImage = computed<FeedItem | null>(() => activeImages.value[activeImageIndex.value] ?? activeCapsule.value?.coverImage ?? null);
-const storyVideoSrc = computed(() => {
+watch(
+  () => displayImage.value?.id,
+  () => {
+    storyOriginalFailed.value = false;
+  }
+);
+const storyOriginalVideoUrl = computed(() => {
   const img = displayImage.value;
   if (!img || img.mediaType !== 'video') {
-    return '';
+    return null;
   }
   const first = img.mediaItems?.[0];
   if (first?.playbackStrategy === 'original') {
@@ -374,8 +382,29 @@ const storyVideoSrc = computed(() => {
       return getOriginalMediaUrl(first.imageId);
     }
   }
+  return null;
+});
+const storyVideoSrc = computed(() => {
+  const img = displayImage.value;
+  if (!img || img.mediaType !== 'video') {
+    return '';
+  }
+  if (!storyOriginalFailed.value && storyOriginalVideoUrl.value) {
+    return storyOriginalVideoUrl.value;
+  }
   return img.previewUrl;
 });
+function handleStoryVideoError() {
+  const img = displayImage.value;
+  if (
+    !storyOriginalFailed.value &&
+    storyOriginalVideoUrl.value &&
+    img?.previewUrl &&
+    img.previewUrl !== storyOriginalVideoUrl.value
+  ) {
+    storyOriginalFailed.value = true;
+  }
+}
 const displayFolderTitle = computed(() =>
   displayImage.value ? formatFolderTitle(displayImage.value, appStore.nestedFolderTitleFormat) : ''
 );
