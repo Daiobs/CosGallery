@@ -31,18 +31,27 @@ function shouldUseExecFileFallback(): boolean {
   }
 }
 
+function combineReelAbortSignals(primary: AbortSignal, secondary?: AbortSignal): AbortSignal {
+  if (!secondary) return primary;
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([primary, secondary]);
+  }
+  return secondary.aborted ? secondary : primary;
+}
+
 async function runReelSubprocess(
   command: string,
   args: string[],
-  options: { timeoutMs: number; maxStdoutBytes: number; maxStderrBytes: number }
+  options: { timeoutMs: number; maxStdoutBytes: number; maxStderrBytes: number; signal?: AbortSignal }
 ): Promise<{ stdout: string; stderr: string }> {
+  const signal = combineReelAbortSignals(shutdownCoordinator.signal, options.signal);
   if (shouldUseExecFileFallback()) {
     const execFileAsync = promisify(childProcess.execFile);
     const result = await execFileAsync(command, args, {
       timeout: options.timeoutMs,
       maxBuffer: options.maxStdoutBytes,
       windowsHide: true,
-      signal: shutdownCoordinator.signal
+      signal
     });
     return {
       stdout: String(result.stdout ?? ''),
@@ -56,7 +65,7 @@ async function runReelSubprocess(
     maxStdoutBytes: options.maxStdoutBytes,
     maxStderrBytes: options.maxStderrBytes,
     overflowBehavior: 'truncate',
-    signal: shutdownCoordinator.signal
+    signal
   });
   if (result.code !== 0) {
     throw new Error(
@@ -127,7 +136,7 @@ export async function inspectReelVideo(source: string, sourceVersion: string): P
   return work;
 }
 
-export async function writeReelRemux(source: string, output: string): Promise<void> {
+export async function writeReelRemux(source: string, output: string, signal?: AbortSignal): Promise<void> {
   const sourceStat = await fs.stat(source).catch(() => null);
   const requiredBytes = sourceStat ? Math.ceil(sourceStat.size * 1.1) : 0;
   await diskSpaceGuard.assertSufficientSpace({
@@ -138,6 +147,6 @@ export async function writeReelRemux(source: string, output: string): Promise<vo
   await runReelSubprocess(
     appConfig.ffmpegPath,
     ['-y', '-v', 'error', '-i', source, '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy', '-movflags', '+faststart', output],
-    { timeoutMs: REEL_REMUX_TIMEOUT_MS, maxStdoutBytes: 2 * 1024 * 1024, maxStderrBytes: 8 * 1024 * 1024 }
+    { timeoutMs: REEL_REMUX_TIMEOUT_MS, maxStdoutBytes: 2 * 1024 * 1024, maxStderrBytes: 8 * 1024 * 1024, signal }
   );
 }

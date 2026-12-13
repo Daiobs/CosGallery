@@ -7,7 +7,7 @@ import { applyDerivativeErrorHeaders, applyProtectedMediaHeaders } from '../util
 import { getReelOriginalVersion, getReelRemuxCandidateLocations, getReelSourceSnapshot, ReelPlaybackError, resolveReelPlayback, type VideoPlaybackIdentity } from '../services/reel-playback-service.js';
 import { writeReelRemux } from '../services/reel-video-format.js';
 import { withDerivativeOutputRead } from '../services/derivative-output-lock.js';
-import { videoGenerationLimit } from '../services/media-generation-queue.js';
+import { videoTranscodeLimit } from '../services/media-generation-queue.js';
 import { maintenanceOperationLock } from '../services/maintenance-operation-lock.js';
 import { scannerService } from '../services/scanner-service.js';
 import { isStoragePersistentWritable } from '../db/database-open-guard.js';
@@ -17,11 +17,25 @@ import { ServiceShuttingDownError, shutdownCoordinator } from '../services/shutd
 import { sendUnexpectedError } from '../middleware/http-errors.js';
 import { serveDerivativeForImage } from './lazy-derivatives.js';
 
-const remuxes = new Map<string, Promise<void>>();
+interface InflightRemuxEntry {
+  promise: Promise<void>;
+  controller: AbortController;
+  waiters: number;
+}
+
+const remuxes = new Map<string, InflightRemuxEntry>();
+const allActiveRemuxes = new Set<Promise<void>>();
+
+class RemuxClientDisconnectError extends Error {
+  readonly code = 'ECONNABORTED';
+  constructor() {
+    super('Client disconnected before video remux completed.');
+  }
+}
 
 export async function waitForInflightReelRemuxes(): Promise<void> {
-  while (remuxes.size > 0) {
-    await Promise.allSettled([...remuxes.values()]);
+  while (allActiveRemuxes.size > 0) {
+    await Promise.allSettled([...allActiveRemuxes]);
   }
 }
 
@@ -100,20 +114,32 @@ export async function serveReelMedia(request: express.Request, response: express
       if (scannerService.isLibraryRebuildRequired()) throw new ReelPlaybackError(409, 'LIBRARY_REBUILD_REQUIRED', 'Library rebuild required before generating media.');
       if (!isStoragePersistentWritable(storageService)) throw new ReelPlaybackError(503, 'DATABASE_UNAVAILABLE', 'Persistent database is unavailable; media generation is blocked.');
 
-      let pending = remuxes.get(primaryRemux.output);
-      if (!pending) {
+      let remuxEntry = remuxes.get(primaryRemux.output);
+      if (remuxEntry && !remuxEntry.controller.signal.aborted) {
+        remuxEntry.waiters += 1;
+      } else {
         if (shutdownCoordinator.isDraining()) {
           throw new ServiceShuttingDownError('Server is shutting down; video remux cancelled.');
         }
-        const work = videoGenerationLimit(() => {
+        const controller = new AbortController();
+        const work = videoTranscodeLimit(() => {
+          if (controller.signal.aborted) {
+            throw new RemuxClientDisconnectError();
+          }
           if (shutdownCoordinator.isDraining()) {
             throw new ServiceShuttingDownError('Server is shutting down; queued video remux cancelled.');
           }
           return maintenanceOperationLock.runGeneration(async () => {
+            if (controller.signal.aborted) {
+              throw new RemuxClientDisconnectError();
+            }
             if (shutdownCoordinator.isDraining()) {
               throw new ServiceShuttingDownError('Server is shutting down; video remux cancelled.');
             }
             const validateDuringRemux = () => {
+              if (controller.signal.aborted) {
+                throw new RemuxClientDisconnectError();
+              }
               if (shutdownCoordinator.isDraining()) {
                 throw new ServiceShuttingDownError('Server is shutting down; video remux cancelled.');
               }
@@ -124,13 +150,46 @@ export async function serveReelMedia(request: express.Request, response: express
             const stat = await fs.stat(source);
             validateDuringRemux();
             if (derivativeSourceVersion(stat.size, stat.mtimeMs) !== derivativeSourceVersion(initial.file_size, initial.mtime_ms)) throw new SourceIndexOutdatedError();
-            await writeVersionedDerivative(source, primaryRemux.output, 'preview', primaryRemux.mediaType, false, temporary => writeReelRemux(source, temporary), { expectedVersion: primaryRemux.version, validate: validateDuringRemux });
+            await writeVersionedDerivative(source, primaryRemux.output, 'preview', primaryRemux.mediaType, false, temporary => writeReelRemux(source, temporary, controller.signal), { expectedVersion: primaryRemux.version, validate: validateDuringRemux, signal: controller.signal });
           });
         });
-        pending = work.finally(() => { if (remuxes.get(primaryRemux.output) === pending) remuxes.delete(primaryRemux.output); });
-        remuxes.set(primaryRemux.output, pending);
+        const newEntry: InflightRemuxEntry = { promise: work, controller, waiters: 1 };
+        let tracked: Promise<void>;
+        tracked = work.finally(() => {
+          allActiveRemuxes.delete(tracked);
+          if (remuxes.get(primaryRemux.output) === newEntry) remuxes.delete(primaryRemux.output);
+        });
+        tracked.catch(() => undefined);
+        newEntry.promise = tracked;
+        allActiveRemuxes.add(tracked);
+        remuxes.set(primaryRemux.output, newEntry);
+        remuxEntry = newEntry;
       }
-      await pending;
+      const activeEntry = remuxEntry;
+      let released = false;
+      const release = (aborted: boolean) => {
+        if (released) return;
+        released = true;
+        activeEntry.waiters = Math.max(0, activeEntry.waiters - 1);
+        if (aborted && activeEntry.waiters === 0) {
+          if (remuxes.get(primaryRemux.output) === activeEntry) remuxes.delete(primaryRemux.output);
+          activeEntry.controller.abort(new RemuxClientDisconnectError());
+        }
+      };
+      const onDisconnect = () => {
+        if (!response.writableEnded) release(true);
+      };
+      response.once('close', onDisconnect);
+      try {
+        if (request.aborted || response.destroyed) {
+          release(true);
+          return;
+        }
+        await activeEntry.promise;
+      } finally {
+        response.off('close', onDisconnect);
+        release(false);
+      }
       if (!await serveRemuxCandidate(primaryRemux)) throw stale();
       return;
     }

@@ -67,6 +67,7 @@
       :retry-while="appStore.isScanning"
       loading="lazy"
       :muted="appStore.videoMuted"
+      :native-video-playback="true"
       @request-more="requestMoreCarouselMedia"
     />
 
@@ -139,7 +140,7 @@
         :storage.prop="videoMuteStorage"
         :loop.prop="true"
         load="visible"
-        preload="metadata"
+        :preload="isActiveVideo ? 'metadata' : 'none'"
         @fullscreen-change="handleHomeVideoFullscreenChange"
         @error="handleHomeVideoError"
         @media-mute-request="appStore.setVideoMuted(true)"
@@ -722,8 +723,31 @@ const activeMediaImageId = computed(() =>
 );
 const originalMediaUrl = computed(() => getOriginalMediaUrl(activeMediaImageId.value));
 const downloadOriginalMediaUrl = computed(() => getOriginalMediaDownloadUrl(activeMediaImageId.value));
+const homeOriginalVideoSource = computed(() => {
+  const first = props.item.mediaItems?.[0];
+  if (!first || first.playbackStrategy !== 'original') {
+    return null;
+  }
+  if (first.originalUrl) {
+    return { url: first.originalUrl, mimeType: first.mimeType };
+  }
+  if (Number.isSafeInteger(first.imageId) && first.imageId > 0) {
+    return { url: getOriginalMediaUrl(first.imageId), mimeType: first.mimeType };
+  }
+  return null;
+});
+const resolvedHomeVideoUrl = computed(() => {
+  if (props.item.hlsUrl) return props.item.hlsUrl;
+  if (homeOriginalVideoSource.value) {
+    return homeOriginalVideoSource.value.url;
+  }
+  return props.item.previewUrl;
+});
 const rawHomeVideoSource = computed<PlayerSrc>(() =>
-  toPlayerSrc(props.item.hlsUrl || props.item.previewUrl)
+  toPlayerSrc(
+    resolvedHomeVideoUrl.value,
+    props.item.hlsUrl ? null : homeOriginalVideoSource.value?.mimeType
+  )
 );
 const {
   loaders: homeVideoLoaders,
@@ -733,7 +757,7 @@ const {
 } = useLazyHlsLoader(() => (shouldLoadHomeVidstack.value ? rawHomeVideoSource.value : ''));
 const { hasFrame: hasHomeVideoFrame } = useVideoFrameReady(
   homePlayerElement,
-  () => (shouldLoadHomeVidstack.value ? `${props.item.id}:${props.item.hlsUrl || props.item.previewUrl}:${homeVideoRetryNonce.value}` : null)
+  () => (shouldLoadHomeVidstack.value ? `${props.item.id}:${resolvedHomeVideoUrl.value}:${homeVideoRetryNonce.value}` : null)
 );
 const isHomeVideoFailed = computed(() => homeVideoFailed.value || homeVideoHlsError.value);
 const homeVideoTimeLabel = computed(() =>

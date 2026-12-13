@@ -164,7 +164,7 @@
               :key="`video-${displayImage.id}`"
               ref="videoElement"
               class="story-stage__video"
-              :src="displayImage.previewUrl"
+              :src="storyVideoSrc"
               :poster="displayImage.thumbnailUrl"
               :muted="appStore.videoMuted"
               autoplay
@@ -267,7 +267,7 @@ import { i18n } from '../locales';
 import type { FeedItem, RailCapsule, RailViewerStoreContract } from '../types/api';
 import { useAppStore } from '../stores/app';
 import { formatFolderTitle } from '../utils/folder-titles';
-import { getOriginalMediaDownloadUrl } from '../utils/original-media';
+import { getOriginalMediaDownloadUrl, getOriginalMediaUrl } from '../utils/original-media';
 import { applyVideoMutePreference } from '../utils/video-mute';
 import Avatar from './Avatar.vue';
 import ResilientImage from './ResilientImage.vue';
@@ -360,6 +360,22 @@ const activeImages = computed(() =>
   props.store.currentCapsule?.id === activeCapsuleId.value ? props.store.currentImages : []
 );
 const displayImage = computed<FeedItem | null>(() => activeImages.value[activeImageIndex.value] ?? activeCapsule.value?.coverImage ?? null);
+const storyVideoSrc = computed(() => {
+  const img = displayImage.value;
+  if (!img || img.mediaType !== 'video') {
+    return '';
+  }
+  const first = img.mediaItems?.[0];
+  if (first?.playbackStrategy === 'original') {
+    if (first.originalUrl) {
+      return first.originalUrl;
+    }
+    if (Number.isSafeInteger(first.imageId) && first.imageId > 0) {
+      return getOriginalMediaUrl(first.imageId);
+    }
+  }
+  return img.previewUrl;
+});
 const displayFolderTitle = computed(() =>
   displayImage.value ? formatFolderTitle(displayImage.value, appStore.nestedFolderTitleFormat) : ''
 );

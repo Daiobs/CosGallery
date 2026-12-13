@@ -49,6 +49,8 @@ export interface DerivativeGenerationExpectation {
   expectedVersion: string;
   // Synchronous: no event-loop yield between the authoritative check and rename.
   validate: () => void;
+  // Optional caller-cancellation signal (e.g. HTTP client disconnect) to abort queued/running FFmpeg work.
+  signal?: AbortSignal;
 }
 
 const MAX_DERIVATIVE_VERSION_CACHE_SIZE = 32_768;

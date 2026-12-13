@@ -425,4 +425,57 @@ describe('CarouselMediaStage', () => {
     expect(wrapper.get('img').attributes('width')).toBe('1200');
     expect(wrapper.get('img').attributes('height')).toBe('1800');
   });
+
+  it('defers neighbor slide prefetch and high fetchpriority on lazy carousels until user interaction', async () => {
+    const requestedUrls: string[] = [];
+    class SpyImage {
+      decoding = '';
+      set src(value: string) {
+        requestedUrls.push(value);
+      }
+    }
+    vi.stubGlobal('Image', SpyImage);
+    try {
+      const items = [
+        { ...mockItems[1], imageId: 101, previewUrl: '/previews/lazy-1.webp', thumbnailUrl: '/thumbs/lazy-1.webp' },
+        { ...mockItems[1], imageId: 102, previewUrl: '/previews/lazy-2.webp', thumbnailUrl: '/thumbs/lazy-2.webp' }
+      ];
+      const wrapper = mount(CarouselMediaStage, {
+        props: { items, preferPreview: true, loading: 'lazy' },
+        global: {
+          stubs: {
+            ResilientImage: {
+              props: ['src', 'loading', 'fetchpriority'],
+              template: '<img :src="src" :data-loading="loading" :data-priority="fetchpriority ?? \'\'" />'
+            }
+          }
+        }
+      });
+
+      expect(requestedUrls).toEqual([]);
+      expect(wrapper.get('img').attributes('data-priority')).toBe('');
+
+      await wrapper.trigger('pointerenter');
+      expect(requestedUrls).toEqual(['/previews/lazy-2.webp']);
+      wrapper.unmount();
+
+      requestedUrls.length = 0;
+      const eagerWrapper = mount(CarouselMediaStage, {
+        props: { items, preferPreview: true, loading: 'eager' },
+        global: {
+          stubs: {
+            ResilientImage: {
+              props: ['src', 'loading', 'fetchpriority'],
+              template: '<img :src="src" :data-loading="loading" :data-priority="fetchpriority ?? \'\'" />'
+            }
+          }
+        }
+      });
+      expect(requestedUrls).toEqual(['/previews/lazy-2.webp']);
+      expect(eagerWrapper.get('img').attributes('data-priority')).toBe('high');
+      eagerWrapper.unmount();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

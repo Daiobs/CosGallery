@@ -21,7 +21,7 @@
       :autoPlay.prop="nativePlayback ? false : autoplay"
       :loop.prop="loop"
       :load="load"
-      :preload="preload"
+      :preload="effectivePreload"
       @fullscreen-change="handleFullscreenChange"
       @auto-play-fail="handleAutoplayFail"
       @error="handleMediaError"
@@ -221,8 +221,8 @@ const props = withDefaults(
     loop: true,
     autoplay: false,
     playsinline: true,
-    load: 'eager',
-    preload: 'metadata',
+    load: 'visible',
+    preload: undefined,
     variant: 'viewer',
     showControls: true,
     timeLabel: ''
@@ -239,6 +239,7 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n();
+const effectivePreload = computed(() => props.preload ?? (props.autoplay ? 'metadata' : 'none'));
 const videoMuteStorage = createVideoMuteStorage(() => props.muted);
 const playerElement = ref<MediaPlayerElement | null>(null);
 useNativeVideoMuteSync(playerElement, () => props.muted, (muted) => emit('mute-change', muted));

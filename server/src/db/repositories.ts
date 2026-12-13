@@ -2099,13 +2099,18 @@ export const postRepository = {
     return deleted;
   },
 
-  hydratePostItems(posts: FeedPost[], options?: { maxItemsPerPost?: number }): FeedPost[] {
+  hydratePostItems(
+    posts: FeedPost[],
+    options?: { maxItemsPerPost?: number; includeExif?: boolean }
+  ): FeedPost[] {
     if (posts.length === 0) {
       return posts;
     }
 
     const hasMaxItems = typeof options?.maxItemsPerPost === 'number' && Number.isFinite(options.maxItemsPerPost);
     const maxItemsPerPost = hasMaxItems ? Math.max(0, Math.floor(options!.maxItemsPerPost!)) : undefined;
+    const includeExif = options?.includeExif !== false;
+    const CHUNK_SIZE = 500;
 
     if (maxItemsPerPost === 0) {
       for (const post of posts) {
@@ -2119,81 +2124,113 @@ export const postRepository = {
       return posts;
     }
 
-    const postIds = posts.map((p) => p.id);
-    const placeholders = postIds.map(() => '?').join(', ');
+    const postIds = [...new Set(posts.map((p) => p.id))];
     const positionLimitClause = maxItemsPerPost !== undefined ? ' AND pi.position <= ?' : '';
-    const queryParams = maxItemsPerPost !== undefined ? [...postIds, maxItemsPerPost] : postIds;
-    const rows = database
-      .prepare(
-        `
-        SELECT
-          pi.post_id AS postId,
-          pi.position,
-          img.id AS imageId,
-          img.filename,
-          img.width,
-          img.height,
-          img.media_type AS mediaType,
-          img.duration_ms AS durationMs,
-          img.is_animated AS isAnimated,
-          printf('%lld:%lld', img.file_size, round(img.mtime_ms)) AS derivativeSourceVersion,
-          img.thumbnail_path AS thumbnailUrl,
-          img.preview_path AS previewUrl,
-          img.relative_path AS relativePath,
-          img.mime_type AS mimeType,
-          img.file_size AS fileSize,
-          img.playback_strategy AS playbackStrategy,
-          img.exif_json AS exifJson
-        FROM post_items pi
-        JOIN images img ON pi.image_id = img.id
-        WHERE pi.post_id IN (${placeholders})${positionLimitClause}
-        ORDER BY pi.post_id, pi.position ASC
-        `
-      )
-      .all(...queryParams) as Array<{
-        postId: number;
-        position: number;
-        imageId: number;
-        filename: string;
-        width: number;
-        height: number;
-        mediaType: MediaType;
-        durationMs: number | null;
-        isAnimated: number | null;
-        derivativeSourceVersion: string;
-        thumbnailUrl: string;
-        previewUrl: string;
-        relativePath: string;
-        mimeType: string;
-        fileSize: number;
-        playbackStrategy: PlaybackStrategy | null;
-        exifJson: string | null;
-      }>;
-
+    const exifSelectSql = includeExif ? ',\n          img.exif_json AS exifJson' : '';
     const itemsByPostId = new Map<number, PostMediaItem[]>();
-    for (const row of rows) {
-      if (!itemsByPostId.has(row.postId)) {
-        itemsByPostId.set(row.postId, []);
+
+    for (let offset = 0; offset < postIds.length; offset += CHUNK_SIZE) {
+      const chunk = postIds.slice(offset, offset + CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const queryParams = maxItemsPerPost !== undefined ? [...chunk, maxItemsPerPost] : chunk;
+      const rows = database
+        .prepare(
+          `
+          SELECT
+            pi.post_id AS postId,
+            pi.position,
+            img.id AS imageId,
+            img.filename,
+            img.width,
+            img.height,
+            img.media_type AS mediaType,
+            img.duration_ms AS durationMs,
+            img.is_animated AS isAnimated,
+            printf('%lld:%lld', img.file_size, round(img.mtime_ms)) AS derivativeSourceVersion,
+            img.thumbnail_path AS thumbnailUrl,
+            img.preview_path AS previewUrl,
+            img.relative_path AS relativePath,
+            img.mime_type AS mimeType,
+            img.file_size AS fileSize,
+            img.playback_strategy AS playbackStrategy${exifSelectSql}
+          FROM post_items pi
+          JOIN images img ON pi.image_id = img.id
+          WHERE pi.post_id IN (${placeholders})${positionLimitClause}
+          ORDER BY pi.post_id, pi.position ASC
+          `
+        )
+        .all(...queryParams) as Array<{
+          postId: number;
+          position: number;
+          imageId: number;
+          filename: string;
+          width: number;
+          height: number;
+          mediaType: MediaType;
+          durationMs: number | null;
+          isAnimated: number | null;
+          derivativeSourceVersion: string;
+          thumbnailUrl: string;
+          previewUrl: string;
+          relativePath: string;
+          mimeType: string;
+          fileSize: number;
+          playbackStrategy: PlaybackStrategy | null;
+          exifJson?: string | null;
+        }>;
+
+      for (const row of rows) {
+        if (!itemsByPostId.has(row.postId)) {
+          itemsByPostId.set(row.postId, []);
+        }
+        itemsByPostId.get(row.postId)!.push({
+          imageId: row.imageId,
+          position: row.position,
+          filename: row.filename,
+          width: row.width,
+          height: row.height,
+          mediaType: row.mediaType,
+          durationMs: row.durationMs,
+          isAnimated: row.isAnimated === 1,
+          derivativeSourceVersion: row.derivativeSourceVersion,
+          thumbnailUrl: row.thumbnailUrl,
+          previewUrl: row.previewUrl,
+          originalUrl: `/api/originals/${row.imageId}`,
+          playbackStrategy: row.playbackStrategy,
+          mimeType: row.mimeType,
+          fileSize: row.fileSize,
+          relativePath: row.relativePath,
+          exif: includeExif ? parseJsonSafe(row.exifJson ?? null) : null
+        });
       }
-      itemsByPostId.get(row.postId)!.push({
-        imageId: row.imageId,
-        position: row.position,
-        filename: row.filename,
-        width: row.width,
-        height: row.height,
-        mediaType: row.mediaType,
-        durationMs: row.durationMs,
-        isAnimated: row.isAnimated === 1,
-        derivativeSourceVersion: row.derivativeSourceVersion,
-        thumbnailUrl: row.thumbnailUrl,
-        previewUrl: row.previewUrl,
-        originalUrl: `/api/originals/${row.imageId}`,
-        playbackStrategy: row.playbackStrategy,
-        mimeType: row.mimeType,
-        fileSize: row.fileSize,
-        relativePath: row.relativePath,
-        exif: parseJsonSafe(row.exifJson)
-      });
+    }
+
+    const totalCountsByPostId = new Map<number, number>();
+    if (maxItemsPerPost !== undefined) {
+      const missingCountIds = [
+        ...new Set(
+          posts
+            .filter((post) => typeof post.itemCount !== 'number' || !Number.isFinite(post.itemCount))
+            .map((post) => post.id)
+        )
+      ];
+      for (let offset = 0; offset < missingCountIds.length; offset += CHUNK_SIZE) {
+        const chunk = missingCountIds.slice(offset, offset + CHUNK_SIZE);
+        const placeholders = chunk.map(() => '?').join(', ');
+        const countRows = database
+          .prepare(
+            `
+            SELECT post_id AS postId, COUNT(*) AS itemCount
+            FROM post_items
+            WHERE post_id IN (${placeholders})
+            GROUP BY post_id
+            `
+          )
+          .all(...chunk) as Array<{ postId: number; itemCount: number }>;
+        for (const row of countRows) {
+          totalCountsByPostId.set(row.postId, Number(row.itemCount));
+        }
+      }
     }
 
     for (const post of posts) {
@@ -2202,7 +2239,7 @@ export const postRepository = {
       if (maxItemsPerPost !== undefined) {
         const preservedCount = typeof post.itemCount === 'number' && Number.isFinite(post.itemCount)
           ? Number(post.itemCount)
-          : undefined;
+          : totalCountsByPostId.get(post.id);
         post.itemCount = preservedCount !== undefined ? Math.max(preservedCount, items.length) : items.length;
       } else {
         post.itemCount = items.length;
@@ -2407,7 +2444,7 @@ export const postRepository = {
       `
     ).all(...(mediaType ? [folderId, mediaType, limit, offset] : [folderId, limit, offset])) as unknown as FeedPost[];
 
-    return this.hydratePostItems(posts);
+    return this.hydratePostItems(posts, { maxItemsPerPost: 1, includeExif: false });
   },
 
   countVisibleByFolder(folderId: number, mediaType?: MediaType): number {
@@ -2986,7 +3023,7 @@ export const postRepository = {
       `
     ).all(placeId, limit, offset) as unknown as FeedPost[];
 
-    return this.hydratePostItems(posts);
+    return this.hydratePostItems(posts, { maxItemsPerPost: 1, includeExif: false });
   },
 
   listTrashed(page: number, limit: number): TrashPost[] {
@@ -3033,7 +3070,7 @@ export const postRepository = {
       `
     ).all(limit, offset) as unknown as TrashPost[];
 
-    return this.hydratePostItems(posts) as TrashPost[];
+    return this.hydratePostItems(posts, { maxItemsPerPost: 1, includeExif: false }) as TrashPost[];
   },
 
   countTrashed(): number {
@@ -3147,6 +3184,100 @@ export const postRepository = {
       nextImageId: nextPostId,
       previousImageId: previousPostId
     } as PostDetail;
+  },
+
+  getPostCoverDetails(ids: number[]): Map<number, PostDetail> {
+    const uniqueIds = [...new Set(ids.filter((id) => Number.isInteger(id) && id > 0))];
+    const result = new Map<number, PostDetail>();
+    if (uniqueIds.length === 0) {
+      return result;
+    }
+
+    type RawCoverDetailRow = Omit<
+      PostDetail,
+      'nextPostId' | 'previousPostId' | 'nextImageId' | 'previousImageId' | 'exif' | 'mediaItems' | 'itemCount'
+    > & { originalUrl: string };
+    const detailRows: RawCoverDetailRow[] = [];
+    const CHUNK_SIZE = 500;
+    for (let offset = 0; offset < uniqueIds.length; offset += CHUNK_SIZE) {
+      const chunk = uniqueIds.slice(offset, offset + CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const chunkRows = database
+        .prepare(
+          `
+          SELECT
+            posts.id,
+            posts.folder_id AS folderId,
+            folders.slug AS folderSlug,
+            folders.name AS folderName,
+            folders.folder_path AS folderPath,
+            folders.avatar_image_id AS folderAvatarImageId,
+            images.filename,
+            posts.caption AS caption,
+            posts.post_type AS postType,
+            posts.source_path AS sourcePath,
+            ${WORK_DISPLAY_TITLE_SQL} AS workDisplayTitle,
+            images.width,
+            images.height,
+            images.media_type AS mediaType,
+            images.duration_ms AS durationMs,
+            images.is_animated AS isAnimated,
+            images.relative_path AS relativePath,
+            images.mime_type AS mimeType,
+            images.file_size AS fileSize,
+            printf('%lld:%lld', images.file_size, round(images.mtime_ms)) AS derivativeSourceVersion,
+            images.thumbnail_path AS thumbnailUrl,
+            images.preview_path AS previewUrl,
+            images.playback_strategy AS playbackStrategy,
+            '' AS originalUrl,
+            posts.sort_timestamp AS sortTimestamp,
+            posts.taken_at AS takenAt,
+            ${POST_SAVED_SELECT_SQL},
+            places.id AS placeId,
+            places.slug AS placeSlug,
+            places.display_name AS placeName,
+            places.kind AS placeKind,
+            places.is_approximate AS placeIsApproximate
+          FROM posts
+          INNER JOIN folders ON folders.id = posts.folder_id
+          JOIN post_items ON post_items.post_id = posts.id AND post_items.position = 1
+          JOIN images ON images.id = post_items.image_id
+          LEFT JOIN places ON places.id = posts.place_id
+          WHERE posts.id IN (${placeholders}) AND posts.is_deleted = 0 AND posts.is_trashed = 0 AND ${NORMAL_FOLDER_ROLE_SQL}
+          `
+        )
+        .all(...chunk) as unknown as RawCoverDetailRow[];
+      detailRows.push(...chunkRows);
+    }
+
+    if (detailRows.length === 0) {
+      return result;
+    }
+
+    const hydratedPosts = this.hydratePostItems(detailRows as unknown as FeedPost[], {
+      maxItemsPerPost: 1,
+      includeExif: false
+    });
+    for (let index = 0; index < hydratedPosts.length; index += 1) {
+      const hydratedPost = hydratedPosts[index]!;
+      const detailRow = detailRows[index]!;
+      result.set(hydratedPost.id, {
+        ...hydratedPost,
+        folderAvatarImageId: detailRow.folderAvatarImageId,
+        relativePath: detailRow.relativePath,
+        mimeType: detailRow.mimeType,
+        fileSize: detailRow.fileSize,
+        exif: null,
+        originalUrl: detailRow.originalUrl,
+        playbackStrategy: detailRow.playbackStrategy,
+        nextPostId: null,
+        previousPostId: null,
+        nextImageId: null,
+        previousImageId: null
+      } as PostDetail);
+    }
+
+    return result;
   },
 
   updateCaption(id: number, caption: string | null): PostDetail | undefined {
@@ -4965,7 +5096,7 @@ export const likeRepository = {
       `
     ).all(limit, offset) as unknown as FeedPost[];
 
-    return postRepository.hydratePostItems(posts);
+    return postRepository.hydratePostItems(posts, { maxItemsPerPost: 1, includeExif: false });
   },
 
   listLikedOlderThan(page: number, limit: number, cutoffTimestamp: number, options: FeedReadOptions = {}): FeedPost[] {
@@ -5013,7 +5144,10 @@ export const likeRepository = {
 
     return options.hydrateMedia === false
       ? posts.map((post) => ({ ...post, mediaItems: [] }))
-      : postRepository.hydratePostItems(posts);
+      : postRepository.hydratePostItems(posts, {
+          maxItemsPerPost: options.mediaPreviewLimit ?? 1,
+          includeExif: false
+        });
   },
 
   listRecentCandidates(offset: number, limit: number, cutoffTimestamp: number): FeedImage[] {
@@ -5058,7 +5192,7 @@ export const likeRepository = {
       `
     ).all(cutoffTimestamp, limit, offset) as unknown as FeedPost[];
 
-    return postRepository.hydratePostItems(posts);
+    return postRepository.hydratePostItems(posts, { maxItemsPerPost: 1, includeExif: false });
   },
 
   upsert(postId: number): LikeRecord {
@@ -5466,7 +5600,7 @@ export const collectionRepository = {
       `
     ).all(collection.id, limit, offset) as unknown as FeedPost[];
 
-    return postRepository.hydratePostItems(posts);
+    return postRepository.hydratePostItems(posts, { maxItemsPerPost: 1, includeExif: false });
   },
 
   listImages(slug: string, page: number, limit: number): FeedPost[] {

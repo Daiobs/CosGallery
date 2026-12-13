@@ -8,6 +8,8 @@
     tabindex="0"
     @keydown.left="handleKeyLeft"
     @keydown.right="handleKeyRight"
+    @pointerenter="markInteracted"
+    @focusin="markInteracted"
     @pointercancel.stop="cancelPointer"
     @pointerdown.stop="startPointer"
     @pointermove.stop="movePointer"
@@ -31,6 +33,8 @@
       :alt="activeItem.filename"
       :muted="appStore.videoMuted"
       :autoplay="autoplay"
+      :load="loading === 'eager' ? 'eager' : 'visible'"
+      :preload="autoplay ? 'metadata' : 'none'"
       variant="viewer"
       @mute-change="appStore.setVideoMuted"
     />
@@ -44,7 +48,7 @@
       :width="activeItem.width"
       :height="activeItem.height"
       :loading="loading"
-      fetchpriority="high"
+      :fetchpriority="loading === 'eager' ? 'high' : undefined"
       :retry-while="retryWhile"
       draggable="false"
     />
@@ -155,7 +159,12 @@ const pointerId = ref<number | null>(null);
 const pointerStartX = ref(0);
 const pointerStartY = ref(0);
 const pendingIndex = ref<number | null>(null);
+const hasInteracted = ref(false);
 let swiping = false;
+
+function markInteracted() {
+  hasInteracted.value = true;
+}
 let suppressPointerClick = false;
 let pointerTarget: HTMLElement | null = null;
 
@@ -185,6 +194,7 @@ function isGestureIgnored(target: EventTarget | null): boolean {
 }
 
 function setIndex(index: number) {
+  markInteracted();
   const maxIndex = Math.max(effectiveCount.value - 1, 0);
   const nextIndex = Math.min(Math.max(index, 0), maxIndex);
 
@@ -328,9 +338,10 @@ function prefetchSlide(item: PostMediaItem | undefined) {
 }
 
 watch(
-  [activeIndex, () => props.items.length, () => props.preferPreview],
+  [activeIndex, () => props.items.length, () => props.preferPreview, () => props.loading, hasInteracted],
   ([index]) => {
     if (!props.preferPreview) return;
+    if (props.loading !== 'eager' && !hasInteracted.value && index === 0) return;
     prefetchSlide(props.items[index + 1]);
     prefetchSlide(props.items[index - 1]);
   },

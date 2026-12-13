@@ -953,4 +953,99 @@ describe('FeedCard', () => {
     expect(appStore.videoMuted).toBe(false);
     wrapper.unmount();
   });
+
+  it('opts home carousel videos into native playback and uses preload=none + original source for inactive original-strategy home videos', async () => {
+    const carouselWrapper = mount(FeedCard, {
+      props: {
+        item: {
+          ...createVideoItem(8092),
+          postType: 'carousel',
+          itemCount: 2,
+          mediaItems: [
+            {
+              imageId: 9892,
+              position: 1,
+              filename: 'clip-1.mp4',
+              mediaType: 'video',
+              width: 1080,
+              height: 1920,
+              durationMs: 12_000,
+              isAnimated: false,
+              thumbnailUrl: '/thumbs/9892.webp',
+              previewUrl: '/previews/9892.mp4',
+              originalUrl: '/api/originals/9892',
+              playbackStrategy: 'original'
+            },
+            {
+              imageId: 9893,
+              position: 2,
+              filename: 'photo-2.jpg',
+              mediaType: 'image',
+              width: 1080,
+              height: 1920,
+              durationMs: null,
+              isAnimated: false,
+              thumbnailUrl: '/thumbs/9893.webp',
+              previewUrl: '/previews/9893.webp',
+              originalUrl: '/api/originals/9893'
+            }
+          ]
+        },
+        avatarUrl: null,
+        context: 'home'
+      },
+      global: {
+        stubs: {
+          ...globalStubs,
+          CarouselMediaStage: {
+            name: 'CarouselMediaStage',
+            props: ['nativeVideoPlayback', 'loading'],
+            template: '<div data-test="carousel-stub" :data-native="String(nativeVideoPlayback)" :data-loading="loading" />'
+          }
+        }
+      }
+    });
+    const carouselStub = carouselWrapper.get('[data-test="carousel-stub"]');
+    expect(carouselStub.attributes('data-native')).toBe('true');
+    expect(carouselStub.attributes('data-loading')).toBe('lazy');
+    carouselWrapper.unmount();
+
+    const singleVideoWrapper = mount(FeedCard, {
+      props: {
+        item: {
+          ...createVideoItem(8093),
+          mediaItems: [
+            {
+              imageId: 48093,
+              position: 1,
+              filename: 'clip-8093.mp4',
+              mediaType: 'video',
+              width: 1920,
+              height: 1080,
+              durationMs: 18_000,
+              isAnimated: false,
+              thumbnailUrl: '/thumbs/8093.webp',
+              previewUrl: '/previews/8093.mp4',
+              originalUrl: '/api/originals/48093',
+              mimeType: 'video/mp4',
+              playbackStrategy: 'original'
+            }
+          ]
+        },
+        avatarUrl: null,
+        context: 'home',
+        isActiveVideo: false
+      },
+      global: { stubs: globalStubs }
+    });
+    await flushPromises();
+    const playerEl = singleVideoWrapper.get('media-player');
+    expect(playerEl.attributes('preload')).toBe('none');
+    expect((playerEl.element as unknown as { src?: { src?: string } }).src?.src).toBe('/api/originals/48093');
+
+    await singleVideoWrapper.setProps({ isActiveVideo: true });
+    await flushPromises();
+    expect(singleVideoWrapper.get('media-player').attributes('preload')).toBe('metadata');
+    singleVideoWrapper.unmount();
+  });
 });
