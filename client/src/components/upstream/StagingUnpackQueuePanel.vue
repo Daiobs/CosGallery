@@ -97,14 +97,26 @@
         <div
           v-for="item in liveManualItems"
           :key="item.archivePath"
-          class="space-y-2 rounded-lg border border-border bg-bg/40 p-3 text-xs"
+          class="space-y-2 rounded-lg border p-3 text-xs"
+          :class="
+            item.ambiguousTarget
+              ? 'border-amber-500/45 bg-amber-500/5'
+              : 'border-border bg-bg/40'
+          "
           data-test="scan-manual-row"
         >
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <div>
+            <div class="flex flex-wrap items-center gap-1.5">
               <span class="font-mono font-semibold">{{ item.relativePath }}</span>
-              <span class="ml-2 rounded bg-surface-hover px-1.5 py-0.5 text-[0.68rem]">{{ item.magicFormat }}</span>
-              <span class="ml-2 text-muted">{{ formatArchiveBytes(item.size) }}</span>
+              <span class="rounded bg-surface-hover px-1.5 py-0.5 text-[0.68rem]">{{ item.magicFormat }}</span>
+              <span class="text-muted">{{ formatArchiveBytes(item.size) }}</span>
+              <span
+                v-if="item.ambiguousTarget"
+                class="rounded bg-amber-500/20 px-1.5 py-0.5 text-[0.68rem] font-semibold text-amber-800 dark:text-amber-200"
+                data-test="scan-manual-ambiguous-badge"
+              >
+                同号/同名冲突 · 已阻断自动匹配
+              </span>
             </div>
             <span v-if="item.isProcessed" class="text-emerald-700 dark:text-emerald-300" data-test="scan-manual-status">
               已处理 ({{ item.liveStatus || 'unpacked' }})
@@ -112,6 +124,29 @@
             <span v-else-if="item.isUnpacking" class="text-amber-700 dark:text-amber-300" data-test="scan-manual-unpacking">
               解包中...
             </span>
+          </div>
+          <div
+            v-if="item.ambiguousTarget"
+            class="space-y-1 rounded border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[0.72rem] text-amber-900 dark:text-amber-200"
+            role="status"
+            data-test="scan-manual-ambiguous-warning"
+          >
+            <div>
+              {{
+                item.ambiguousReason ||
+                '同批次存在多个暂存任务共用此文件名，已禁止自动按批次匹配与核销，请先核实压缩包内容后再手工处理。'
+              }}
+            </div>
+            <div v-if="item.ambiguousTasks && item.ambiguousTasks.length > 0" class="text-[0.68rem] opacity-90">
+              冲突任务：{{
+                item.ambiguousTasks
+                  .map(
+                    (t) =>
+                      `#${t.taskId} ${t.sourceOrder != null ? `NO.${String(t.sourceOrder).padStart(3, '0')} ` : ''}${t.entryTitle} (${t.stagingStatus})`
+                  )
+                  .join(' / ')
+              }}
+            </div>
           </div>
           <div
             v-if="item.lastErrorCode || item.lastErrorDetail"
@@ -420,13 +455,20 @@ async function loadManualCandidatesAndAutoSelect(item: ScannedManualArchiveItem)
   if (binding.source !== targetSource || binding.creatorId !== targetCreatorId || binding.entryId > 0) {
     return;
   }
+  // Never auto-select a radar entry when the archive collided with multiple same-order/same-filename tasks.
+  if (item.ambiguousTarget) {
+    return;
+  }
   const orderNumber = extractArchiveOrderNumber(item.archiveName);
   if (orderNumber === null) return;
-  const uniqueMatches = entries.filter((entry) => entry.sourceOrder === orderNumber && !entry.stagingStatus);
-  if (uniqueMatches.length === 1) {
-    binding.entryId = uniqueMatches[0]!.entryId;
-    binding.autoMatched = true;
-  }
+  const sameOrderEntries = entries.filter((entry) => entry.sourceOrder === orderNumber);
+  // Refuse auto-matching if multiple entries share this sourceOrder (even if one is already in-flight)
+  // or if the server marked orderCollision on the entry.
+  if (sameOrderEntries.length !== 1) return;
+  const [candidate] = sameOrderEntries;
+  if (!candidate || candidate.stagingStatus || candidate.orderCollision) return;
+  binding.entryId = candidate.entryId;
+  binding.autoMatched = true;
 }
 
 function handleManualTargetChange(item: ScannedManualArchiveItem): void {

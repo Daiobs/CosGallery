@@ -3,14 +3,23 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { assertPathInsideLocalIngestRoot, isSameOrNestedPath } from '../utils/local-ingest-paths.js';
+import { assertPathInsideLocalIngestRoot, canonicalizeLocalIngestPath, isSameOrNestedPath } from '../utils/local-ingest-paths.js';
 import { isSupportedImageFile, isSupportedVideoFile } from '../utils/image-utils.js';
 import { LocalIngestDestinationService } from './local-ingest-destination-service.js';
 import { WorkIdentityService } from './work-identity-service.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { ArchiveLocalFulfillmentService, fulfillmentValidSql } from './archive-local-fulfillment-service.js';
 import { invalidateUpstreamRadarCache } from './upstream/upstream-radar-service.js';
-import { SafeArchiveUnpacker } from './upstream/safe-archive-unpacker.js';
+import {
+  computeWaitingManifestSummaryFromEntries,
+  computeWaitingRootKey,
+  normalizeWaitingDirLookupKey,
+  readUpstreamUnpackProvenance,
+  recordUpstreamCleanupFallbackFailure,
+  SafeArchiveUnpacker,
+  verifyWaitingProvenanceRecord,
+  writeUpstreamUnpackProvenance
+} from './upstream/safe-archive-unpacker.js';
 import { runInWriteTransaction } from '../db/database.js';
 import { assertPathNotRemoved, assertWorkNotRemoved } from './work-removal-guards.js';
 import { SourceEvidenceService } from './source-evidence-service.js';
@@ -45,7 +54,8 @@ const upstreamOriginSchema = z.object({
   entryId: z.number().int().positive().nullable().optional(),
   source: z.string().trim().min(1).max(60),
   sourceOrder: z.number().int().nonnegative().nullable().optional(),
-  entryTitle: z.string().trim().max(1000).nullable().optional()
+  entryTitle: z.string().trim().max(1000).nullable().optional(),
+  manifestDigest: z.string().regex(/^[0-9a-f]{64}$/i).optional()
 }).strict();
 export type AdmissionUpstreamOrigin = z.infer<typeof upstreamOriginSchema>;
 const itemSchema = z.object({ key:z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/), sourceRelativePath:leaf, targetPath:z.string().min(1), displayTitle:z.string().trim().min(1),
@@ -272,23 +282,40 @@ export class LocalFolderAdmissionService {
     };
   }
 
-  private fulfillUpstreamOrigin(
+  private async fulfillUpstreamOrigin(
     plan: AdmissionPlan,
     item: AdmissionPlan['items'][number],
     identity: WorkIdentityService,
     workId: number,
-    localWorkId: number
-  ): void {
+    localWorkId: number,
+    volumeCtx: { volumeId: number; isRebound: boolean },
+    liveInputRoot: string
+  ): Promise<boolean> {
     const origin = item.upstreamOrigin;
-    if (!origin) return;
-    if (!tableExists(this.db, 'upstream_unpack_jobs')) return;
+    if (!origin) return false;
+    if (!tableExists(this.db, 'upstream_unpack_jobs')) return false;
+
+    const liveWaitingRootDir = path.dirname(path.resolve(liveInputRoot));
+    const canonicalLiveWaitingRoot = await canonicalizeLocalIngestPath(liveWaitingRootDir).catch(() => liveWaitingRootDir);
+    const expectedWaitingRootKey = computeWaitingRootKey(canonicalLiveWaitingRoot);
+    const alternateReboundWaitingRootKey = volumeCtx.isRebound
+      ? computeWaitingRootKey(path.dirname(path.resolve(plan.inputRoot)))
+      : undefined;
+    const expectedParentName = path.basename(path.resolve(plan.inputRoot));
+    const expectedManifest = computeWaitingManifestSummaryFromEntries(item.manifest);
+    const planItemKey = `${plan.planId}:${item.key}`;
 
     const now = new Date().toISOString();
     const reason = `本地解包入库主键核销（${origin.source}${origin.sourceOrder != null ? ` NO.${String(origin.sourceOrder).padStart(3, '0')}` : ''}）`;
 
-    runInWriteTransaction(this.db, 'admission_upstream_fulfill', () => {
+    const fulfilled = runInWriteTransaction(this.db, 'admission_upstream_fulfill', (): boolean => {
       const unpackJob = this.db
-        .prepare('SELECT id, staging_task_id, subscription_id, entry_id, creator_id, source FROM upstream_unpack_jobs WHERE id = ?')
+        .prepare(
+          `SELECT id, staging_task_id, subscription_id, entry_id, creator_id, source,
+                  waiting_parent_name, waiting_work_dir_name, status
+           FROM upstream_unpack_jobs
+           WHERE id = ?`
+        )
         .get(origin.unpackJobId) as
         | {
             id: number;
@@ -297,12 +324,82 @@ export class LocalFolderAdmissionService {
             entry_id: number | null;
             creator_id: number;
             source: string;
+            waiting_parent_name: string | null;
+            waiting_work_dir_name: string | null;
+            status: string;
           }
         | undefined;
 
-      const effectiveSubId = origin.subscriptionId ?? unpackJob?.subscription_id ?? null;
-      const effectiveEntryId = origin.entryId ?? unpackJob?.entry_id ?? null;
-      const effectiveStagingTaskId = origin.stagingTaskId ?? unpackJob?.staging_task_id ?? null;
+      if (!unpackJob) return false;
+      if (Number(unpackJob.creator_id) !== plan.creatorId) return false;
+      if (unpackJob.source.toLowerCase() !== origin.source.toLowerCase()) return false;
+      const jobEntryId = unpackJob.entry_id == null ? null : Number(unpackJob.entry_id);
+      const jobSubscriptionId = unpackJob.subscription_id == null ? null : Number(unpackJob.subscription_id);
+      const jobStagingTaskId = unpackJob.staging_task_id == null ? null : Number(unpackJob.staging_task_id);
+      if (origin.entryId !== undefined && origin.entryId !== jobEntryId) return false;
+      if (origin.subscriptionId !== undefined && origin.subscriptionId !== jobSubscriptionId) return false;
+      if (origin.stagingTaskId !== undefined && origin.stagingTaskId !== jobStagingTaskId) return false;
+
+      const provenance = readUpstreamUnpackProvenance(this.db, Number(unpackJob.id));
+      if (!provenance) {
+        // Legacy or provenance-less unpack jobs must NEVER auto-fulfill or auto-recycle;
+        // pure local admission remains intact and original archive / radar entry are preserved.
+        return false;
+      }
+
+      if (unpackJob.status === 'ingested') {
+        if (provenance.fulfilledByPlanKey !== planItemKey) {
+          return false;
+        }
+      } else if (unpackJob.status !== 'unpacked') {
+        return false;
+      }
+
+      if (unpackJob.status === 'unpacked') {
+        const expectedParentKey = normalizeWaitingDirLookupKey(expectedParentName);
+        const expectedWorkKey = normalizeWaitingDirLookupKey(item.sourceRelativePath);
+        const slotMatches = (
+          this.db
+            .prepare(
+              `SELECT id, waiting_parent_name, waiting_work_dir_name
+               FROM upstream_unpack_jobs
+               WHERE creator_id = ? AND status = 'unpacked'
+                 AND waiting_parent_name IS NOT NULL AND waiting_work_dir_name IS NOT NULL`
+            )
+            .all(plan.creatorId) as Array<{
+            id: number;
+            waiting_parent_name: string;
+            waiting_work_dir_name: string;
+          }>
+        ).filter(
+          (row) =>
+            normalizeWaitingDirLookupKey(row.waiting_parent_name) === expectedParentKey &&
+            normalizeWaitingDirLookupKey(row.waiting_work_dir_name) === expectedWorkKey
+        );
+        if (slotMatches.length !== 1 || Number(slotMatches[0]!.id) !== Number(unpackJob.id)) {
+          return false;
+        }
+      }
+
+      const verification = verifyWaitingProvenanceRecord({
+        provenance,
+        expectedJobId: Number(unpackJob.id),
+        expectedCreatorId: plan.creatorId,
+        expectedVolumeId: volumeCtx.volumeId,
+        expectedWaitingRootKey,
+        ...(alternateReboundWaitingRootKey !== undefined ? { alternateReboundWaitingRootKey } : {}),
+        expectedParentName,
+        expectedWorkDirName: item.sourceRelativePath,
+        expectedManifest,
+        ...(origin.manifestDigest !== undefined ? { expectedOriginManifestDigest: origin.manifestDigest } : {})
+      });
+      if (!verification.ok) {
+        return false;
+      }
+
+      const effectiveSubId = unpackJob.subscription_id == null ? null : Number(unpackJob.subscription_id);
+      const effectiveEntryId = unpackJob.entry_id == null ? null : Number(unpackJob.entry_id);
+      const effectiveStagingTaskId = unpackJob.staging_task_id == null ? null : Number(unpackJob.staging_task_id);
 
       if (effectiveSubId !== null && effectiveEntryId !== null && !item.localOnly && tableExists(this.db, 'upstream_catalog_entries')) {
         const sub = this.db
@@ -457,18 +554,21 @@ export class LocalFolderAdmissionService {
         }
       }
 
-      if (unpackJob) {
-        this.db
-          .prepare(
-            `UPDATE upstream_unpack_jobs
-             SET status = 'ingested',
-                 cleanup_status = CASE WHEN cleanup_status = 'not_ready' THEN 'pending' ELSE cleanup_status END,
-                 completed_at = COALESCE(completed_at, ?),
-                 updated_at = ?
-             WHERE id = ?`
-          )
-          .run(now, now, unpackJob.id);
-      }
+      this.db
+        .prepare(
+          `UPDATE upstream_unpack_jobs
+           SET status = 'ingested',
+               cleanup_status = CASE WHEN cleanup_status = 'not_ready' THEN 'pending' ELSE cleanup_status END,
+               completed_at = COALESCE(completed_at, ?),
+               updated_at = ?
+           WHERE id = ?`
+        )
+        .run(now, now, unpackJob.id);
+
+      writeUpstreamUnpackProvenance(this.db, {
+        ...provenance,
+        fulfilledByPlanKey: planItemKey
+      });
 
       if (effectiveStagingTaskId !== null && tableExists(this.db, 'upstream_staging_tasks')) {
         const taskRow = this.db
@@ -497,8 +597,14 @@ export class LocalFolderAdmissionService {
           }
         }
       }
+
+      return true;
     });
-    invalidateUpstreamRadarCache();
+
+    if (fulfilled) {
+      invalidateUpstreamRadarCache();
+    }
+    return fulfilled;
   }
 
   private async recycleUpstreamOriginAfterCompletion(
@@ -517,10 +623,7 @@ export class LocalFolderAdmissionService {
     } catch (error) {
       // Independent post-completion cleanup must NEVER revert or fail a completed admission.
       try {
-        const detail = (error instanceof Error ? error.message : String(error)).slice(0, 1000);
-        this.db
-          .prepare("UPDATE upstream_unpack_jobs SET cleanup_status = 'failed', cleanup_error = ?, updated_at = ? WHERE id = ?")
-          .run(detail, new Date().toISOString(), origin.unpackJobId);
+        recordUpstreamCleanupFallbackFailure(this.db, origin.unpackJobId, error, [liveGalleryRoot]);
       } catch {
         // Ignore secondary failure while recording cleanup error.
       }
@@ -1237,7 +1340,8 @@ export class LocalFolderAdmissionService {
           for(const id of item.excludeSourceIds)identity.excludeSource(state.local_work_id!,id,item.reason,`${plan.planId}:${item.key}:exclude:${id}`);
           if(item.primary)identity.choosePrimary(state.local_work_id!,item.reason);
           for(const acceptance of item.acceptVersions)new ArchiveLocalFulfillmentService(this.db).accept({decisionKey:`${plan.planId}:${item.key}:accept:${acceptance.sourceWorkId}`,localWorkId:state.local_work_id!,...acceptance});
-          if(item.upstreamOrigin)this.fulfillUpstreamOrigin(plan,item,identity,state.work_id!,state.local_work_id!);
+          let upstreamOriginVerified=false;
+          if(item.upstreamOrigin)upstreamOriginVerified=await this.fulfillUpstreamOrigin(plan,item,identity,state.work_id!,state.local_work_id!,volumeCtx,liveInputRoot);
           // Provenance is not a source binding or a fulfillment. If this step fails,
           // leave the indexed checkpoint intact; replay links it without moving again.
           if(plan.sourceEvidenceId!==undefined)new SourceEvidenceService(this.db).linkAdmission({
@@ -1247,7 +1351,7 @@ export class LocalFolderAdmissionService {
           if(plan.advertisementDisposition==='recycle_bin'&&item.approvedAds.length)await this.recycleItemAdvertisements(plan,item,
             item.approvedAds.map(ad=>item.manifest.find(entry=>entry.relativePath===ad)!),`plan:${plan.planId}`,item.reason,volumeCtx.liveGalleryRoot,liveInputRoot);
           this.db.prepare("UPDATE archive_local_admission_items SET state='completed',last_error=NULL WHERE plan_id=? AND item_key=?").run(plan.planId,item.key);state.state='completed';state.last_error=null;
-          if(item.upstreamOrigin)await this.recycleUpstreamOriginAfterCompletion(item,volumeCtx.liveGalleryRoot);
+          if(item.upstreamOrigin&&upstreamOriginVerified)await this.recycleUpstreamOriginAfterCompletion(item,volumeCtx.liveGalleryRoot);
         }
         const approvedRemovals=this.removals(plan,item);
         results.push({key:item.key,...state,approvedRemovals:approvedRemovals.filter(r=>!r.retainOriginal),retainedOriginals:approvedRemovals.filter(r=>r.retainOriginal).map(r=>({...r,preservedAt:path.join(target,RETAINED_ORIGINALS_DIRECTORY,r.entry.relativePath)})),excludedAttachments:item.approvedAds.map(ad=>({relativePath:ad,preservedAt:this.attachmentPath(plan,item,ad,liveInputRoot),status:approvedRemovals.some(r=>r.entry.relativePath===ad)?'removed_by_explicit_decision':'preserved'}))});

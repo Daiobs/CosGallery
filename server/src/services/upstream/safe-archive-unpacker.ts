@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { createReadStream, type BigIntStats } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -9,7 +9,13 @@ import { appConfig } from '../../config/env.js';
 import { UPSTREAM_UNPACK_SETTINGS_SETTING_KEY } from '../../constants/app-setting-keys.js';
 import { databaseManager, runInWriteTransaction } from '../../db/database.js';
 import { tableExists } from '../../db/schema-compat.js';
-import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER } from '../../db/storage-volume-bootstrap.js';
+import { chunkArray, SQLITE_IN_CHUNK_SIZE } from '../../db/sql-chunk-utils.js';
+import {
+  computeCanonicalRootKey,
+  PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER,
+  PRIMARY_VOLUME_ID,
+  resolveVolumeIdByRootPath
+} from '../../db/storage-volume-bootstrap.js';
 import {
   ArchiveSafetyError,
   assertArchiveListingSafe,
@@ -26,6 +32,7 @@ import {
   canonicalizeLocalIngestPath,
   normalizeAbsoluteLocalIngestPath
 } from '../../utils/local-ingest-paths.js';
+import { sanitizeHostPathsInMessage } from '../../utils/path-sanitization.js';
 import {
   ProcessOutputLimitError,
   ProcessTimeoutError,
@@ -47,12 +54,15 @@ import {
 import { UpstreamPasswordVault } from './upstream-password-vault.js';
 import { invalidateUpstreamRadarCache } from './upstream-radar-service.js';
 import {
+  buildStagingBatchFilenameKey,
   parseSourcePrefixedCreatorDir,
   refreshUpstreamStagingBatchStatusInTx,
   sanitizeCloudSegment
 } from './upstream-staging-service.js';
 
 const LOCAL_ADMISSION_WAITING_ROOT_SETTING_KEY = 'local-admission.waiting-root.v1';
+export const UPSTREAM_UNPACK_PROVENANCE_SETTING_PREFIX = 'upstream_unpack.provenance.v1:';
+const PROVENANCE_SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/i;
 const EXTRACTION_TIMEOUT_MS = 30 * 60 * 1000;
 const LIST_TIMEOUT_MS = 2 * 60 * 1000;
 const SETTLED_ARCHIVE_RECHECK_MS = 300;
@@ -75,6 +85,13 @@ export const UPSTREAM_UNPACK_SAFETY_LIMITS: Readonly<ArchiveSafetyLimits> = {
 
 export type UpstreamUnpackJobStatus = 'queued' | 'unpacking' | 'unpacked' | 'ingested' | 'failed' | 'cancelled';
 export type UpstreamUnpackCleanupStatus = 'not_ready' | 'pending' | 'recycled' | 'failed';
+export type UpstreamUnpackCleanupOutcome = 'not_ready' | 'pending' | 'recycled' | 'already_absent' | 'failed';
+export type UpstreamUnpackCleanupTargetState = 'not_ready' | 'pending' | 'recycled' | 'already_absent' | 'completed' | 'failed';
+
+export interface UpstreamUnpackCleanupTargetsView {
+  sourceArchive: UpstreamUnpackCleanupTargetState;
+  processingDir: UpstreamUnpackCleanupTargetState;
+}
 
 export class SafeArchiveUnpackError extends Error {
   constructor(
@@ -139,6 +156,14 @@ export interface ScannedStagingArchiveItem {
   existingJobStatus: UpstreamUnpackJobStatus | null;
 }
 
+export interface ScannedAmbiguousTaskSummary {
+  taskId: number;
+  entryId: number;
+  sourceOrder: number | null;
+  entryTitle: string;
+  stagingStatus: string;
+}
+
 export interface ScannedManualArchiveItem {
   kind: 'manual';
   archivePath: string;
@@ -154,6 +179,12 @@ export interface ScannedManualArchiveItem {
   alreadyProcessed: boolean;
   existingJobId: number | null;
   existingJobStatus: UpstreamUnpackJobStatus | null;
+  ambiguousTarget?: true;
+  ambiguousBatchId?: string;
+  ambiguousTaskIds?: number[];
+  ambiguousEntryIds?: number[];
+  ambiguousTasks?: ScannedAmbiguousTaskSummary[];
+  ambiguousReason?: string;
 }
 
 export interface ScannedIgnoredItem {
@@ -188,6 +219,9 @@ export interface UpstreamUnpackJobView {
   waitingWorkDirName: string | null;
   status: UpstreamUnpackJobStatus;
   cleanupStatus: UpstreamUnpackCleanupStatus;
+  cleanupOutcome: UpstreamUnpackCleanupOutcome;
+  sourceArchiveRecycledByTask: boolean;
+  cleanupTargets: UpstreamUnpackCleanupTargetsView;
   errorCode: string | null;
   errorDetail: string | null;
   cleanupError: string | null;
@@ -201,6 +235,323 @@ export interface UpstreamUnpackRecoverySummary {
   revertedTaskCount: number;
   cleanedDirCount: number;
   recoveredJobIds: number[];
+}
+
+/**
+ * Durable SQLite-only provenance proof captured at SafeArchiveUnpacker publish time
+ * (stored in `app_settings` under `upstream_unpack.provenance.v1:<jobId>`, zero disk sidecars).
+ */
+export interface UpstreamUnpackWaitingProvenance {
+  version: 1;
+  unpackJobId: number;
+  creatorId: number;
+  targetVolumeId: number;
+  waitingRootKey: string;
+  waitingParentName: string;
+  waitingWorkDirName: string;
+  dirDev: string;
+  dirIno: string;
+  fileCount: number;
+  totalBytes: number;
+  manifestDigest: string;
+  publishedAt: string;
+  fulfilledByPlanKey?: string;
+}
+
+export interface WaitingManifestSummary {
+  manifestDigest: string;
+  fileCount: number;
+  totalBytes: number;
+}
+
+export type WaitingProvenanceVerifyResult =
+  | { ok: true }
+  | { ok: false; reason: 'identity_mismatch' | 'root_mismatch' | 'manifest_mismatch' };
+
+export function normalizeWaitingDirLookupKey(name: string): string {
+  return process.platform === 'win32' ? name.toLowerCase() : name;
+}
+
+export function computeWaitingRootKey(canonicalWaitingRoot: string): string {
+  return createHash('sha256').update(computeCanonicalRootKey(canonicalWaitingRoot)).digest('hex');
+}
+
+/**
+ * Deterministic relative manifest digest over a waiting directory's regular files & subdirectories.
+ * Matches both `SafeArchiveUnpacker` publish-time filesystem walk and `LocalFolderAdmissionService`
+ * `item.manifest` entries 1:1 with zero extra content reads or disk sidecars.
+ */
+export function computeWaitingManifestSummaryFromEntries(
+  entries: ReadonlyArray<{
+    relativePath: string;
+    isDirectory?: boolean;
+    kind?: string;
+    size: number;
+    dev: string;
+    ino: string;
+    mtimeNs: string;
+  }>
+): WaitingManifestSummary {
+  const normalized = entries
+    .map((entry) => {
+      const relativePath = entry.relativePath.replaceAll('\\', '/');
+      const isDirectory = entry.isDirectory ?? entry.kind === 'directory';
+      return {
+        relativePath,
+        isDirectory,
+        size: isDirectory ? 0 : Math.trunc(Number(entry.size)),
+        dev: String(entry.dev),
+        ino: String(entry.ino),
+        mtimeNs: isDirectory ? '0' : String(entry.mtimeNs)
+      };
+    })
+    .filter((entry) => entry.relativePath.length > 0)
+    .sort((a, b) => (a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0));
+
+  let fileCount = 0;
+  let totalBytes = 0;
+  const digest = createHash('sha256');
+  digest.update('cosgallery-waiting-provenance-manifest-v1\n');
+  for (const entry of normalized) {
+    if (entry.isDirectory) {
+      digest.update(`D\t${entry.relativePath}\t${entry.dev}\t${entry.ino}\n`);
+    } else {
+      fileCount += 1;
+      totalBytes += entry.size;
+      digest.update(`F\t${entry.relativePath}\t${entry.size}\t${entry.mtimeNs}\t${entry.dev}\t${entry.ino}\n`);
+    }
+  }
+  return {
+    manifestDigest: digest.digest('hex'),
+    fileCount,
+    totalBytes
+  };
+}
+
+export async function captureWaitingDirectoryProvenance(options: {
+  unpackJobId: number;
+  creatorId: number;
+  targetVolumeId: number;
+  waitingRoot: string;
+  waitingParentName: string;
+  waitingWorkDirName: string;
+  targetDirPath: string;
+  publishedAt?: string;
+}): Promise<UpstreamUnpackWaitingProvenance> {
+  const canonicalWaitingRoot = await canonicalizeLocalIngestPath(options.waitingRoot);
+  const canonicalTargetDir = await canonicalizeLocalIngestPath(options.targetDirPath);
+  const rootStat = await fs.lstat(canonicalTargetDir, { bigint: true });
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new SafeArchiveUnpackError('等待区目标作品目录不是常规目录，无法记录解包证明。', 'UNSAFE_WAITING_PATH', 409);
+  }
+
+  const collected: Array<{
+    relativePath: string;
+    isDirectory: boolean;
+    size: number;
+    dev: string;
+    ino: string;
+    mtimeNs: string;
+  }> = [];
+
+  async function walk(currentDir: string): Promise<void> {
+    const entries = await fs.readdir(currentDir, { withFileTypes: true });
+    for (const entry of entries) {
+      const fullPath = path.join(currentDir, entry.name);
+      await assertPathInsideCanonicalLocalIngestRoot(canonicalTargetDir, fullPath);
+      const stat = await fs.lstat(fullPath, { bigint: true });
+      if (stat.isSymbolicLink()) {
+        throw new ArchiveSafetyError('UNSAFE_ARCHIVE_PATH', `Published waiting entry contains a symbolic link: ${entry.name}`, true);
+      }
+      if (!stat.isDirectory() && !stat.isFile()) {
+        throw new ArchiveSafetyError('UNSAFE_ARCHIVE_PATH', `Published waiting entry is not a regular file or directory: ${entry.name}`, true);
+      }
+      const isDirectory = stat.isDirectory();
+      const relativePath = path.relative(canonicalTargetDir, fullPath).split(path.sep).join('/');
+      collected.push({
+        relativePath,
+        isDirectory,
+        size: isDirectory ? 0 : Number(stat.size),
+        dev: String(stat.dev),
+        ino: String(stat.ino),
+        mtimeNs: isDirectory ? '0' : String(stat.mtimeNs)
+      });
+      if (isDirectory) {
+        await walk(fullPath);
+      }
+    }
+  }
+
+  await walk(canonicalTargetDir);
+  const { manifestDigest, fileCount, totalBytes } = computeWaitingManifestSummaryFromEntries(collected);
+
+  return {
+    version: 1,
+    unpackJobId: options.unpackJobId,
+    creatorId: options.creatorId,
+    targetVolumeId: options.targetVolumeId,
+    waitingRootKey: computeWaitingRootKey(canonicalWaitingRoot),
+    waitingParentName: options.waitingParentName,
+    waitingWorkDirName: options.waitingWorkDirName,
+    dirDev: String(rootStat.dev),
+    dirIno: String(rootStat.ino),
+    fileCount,
+    totalBytes,
+    manifestDigest,
+    publishedAt: options.publishedAt ?? new Date().toISOString()
+  };
+}
+
+function parseWaitingProvenanceJson(rawValue: string): UpstreamUnpackWaitingProvenance | null {
+  try {
+    const parsed = JSON.parse(rawValue) as Partial<UpstreamUnpackWaitingProvenance>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (parsed.version !== 1) return null;
+    if (typeof parsed.unpackJobId !== 'number' || !Number.isSafeInteger(parsed.unpackJobId) || parsed.unpackJobId <= 0) return null;
+    if (typeof parsed.creatorId !== 'number' || !Number.isSafeInteger(parsed.creatorId) || parsed.creatorId <= 0) return null;
+    if (typeof parsed.targetVolumeId !== 'number' || !Number.isSafeInteger(parsed.targetVolumeId) || parsed.targetVolumeId <= 0) return null;
+    if (typeof parsed.waitingRootKey !== 'string' || !PROVENANCE_SHA256_HEX_PATTERN.test(parsed.waitingRootKey)) return null;
+    if (typeof parsed.waitingParentName !== 'string' || parsed.waitingParentName.trim().length === 0) return null;
+    if (typeof parsed.waitingWorkDirName !== 'string' || parsed.waitingWorkDirName.trim().length === 0) return null;
+    if (typeof parsed.dirDev !== 'string' || parsed.dirDev.length === 0) return null;
+    if (typeof parsed.dirIno !== 'string' || parsed.dirIno.length === 0) return null;
+    if (typeof parsed.fileCount !== 'number' || !Number.isSafeInteger(parsed.fileCount) || parsed.fileCount < 0) return null;
+    if (typeof parsed.totalBytes !== 'number' || !Number.isSafeInteger(parsed.totalBytes) || parsed.totalBytes < 0) return null;
+    if (typeof parsed.manifestDigest !== 'string' || !PROVENANCE_SHA256_HEX_PATTERN.test(parsed.manifestDigest)) return null;
+    if (typeof parsed.publishedAt !== 'string' || parsed.publishedAt.length === 0) return null;
+    if (parsed.fulfilledByPlanKey !== undefined && (typeof parsed.fulfilledByPlanKey !== 'string' || parsed.fulfilledByPlanKey.length === 0)) {
+      return null;
+    }
+    return {
+      version: 1,
+      unpackJobId: parsed.unpackJobId,
+      creatorId: parsed.creatorId,
+      targetVolumeId: parsed.targetVolumeId,
+      waitingRootKey: parsed.waitingRootKey.toLowerCase(),
+      waitingParentName: parsed.waitingParentName,
+      waitingWorkDirName: parsed.waitingWorkDirName,
+      dirDev: parsed.dirDev,
+      dirIno: parsed.dirIno,
+      fileCount: parsed.fileCount,
+      totalBytes: parsed.totalBytes,
+      manifestDigest: parsed.manifestDigest.toLowerCase(),
+      publishedAt: parsed.publishedAt,
+      ...(parsed.fulfilledByPlanKey ? { fulfilledByPlanKey: parsed.fulfilledByPlanKey } : {})
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeUpstreamUnpackProvenance(
+  db: DatabaseSync,
+  provenance: UpstreamUnpackWaitingProvenance
+): void {
+  if (!tableExists(db, 'app_settings')) return;
+  db.prepare(
+    'INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+  ).run(`${UPSTREAM_UNPACK_PROVENANCE_SETTING_PREFIX}${provenance.unpackJobId}`, JSON.stringify(provenance));
+}
+
+export function readUpstreamUnpackProvenance(
+  db: DatabaseSync,
+  unpackJobId: number
+): UpstreamUnpackWaitingProvenance | null {
+  if (!Number.isSafeInteger(unpackJobId) || unpackJobId <= 0 || !tableExists(db, 'app_settings')) {
+    return null;
+  }
+  const row = db
+    .prepare('SELECT value FROM app_settings WHERE key = ?')
+    .get(`${UPSTREAM_UNPACK_PROVENANCE_SETTING_PREFIX}${unpackJobId}`) as { value?: string } | undefined;
+  if (!row?.value) return null;
+  const parsed = parseWaitingProvenanceJson(row.value);
+  return parsed && parsed.unpackJobId === unpackJobId ? parsed : null;
+}
+
+export function batchReadUpstreamUnpackProvenance(
+  db: DatabaseSync,
+  unpackJobIds: readonly number[]
+): Map<number, UpstreamUnpackWaitingProvenance> {
+  const map = new Map<number, UpstreamUnpackWaitingProvenance>();
+  const uniqueIds = [...new Set(unpackJobIds.filter((id) => Number.isSafeInteger(id) && id > 0))];
+  if (uniqueIds.length === 0 || !tableExists(db, 'app_settings')) {
+    return map;
+  }
+  for (const chunk of chunkArray(uniqueIds, SQLITE_IN_CHUNK_SIZE)) {
+    const keys = chunk.map((id) => `${UPSTREAM_UNPACK_PROVENANCE_SETTING_PREFIX}${id}`);
+    const placeholders = keys.map(() => '?').join(', ');
+    const rows = db
+      .prepare(`SELECT key, value FROM app_settings WHERE key IN (${placeholders})`)
+      .all(...keys) as Array<{ key: string; value: string }>;
+    for (const row of rows) {
+      const idStr = row.key.slice(UPSTREAM_UNPACK_PROVENANCE_SETTING_PREFIX.length);
+      const keyJobId = Number(idStr);
+      const parsed = parseWaitingProvenanceJson(row.value);
+      if (parsed && parsed.unpackJobId === keyJobId) {
+        map.set(keyJobId, parsed);
+      }
+    }
+  }
+  return map;
+}
+
+export function verifyWaitingProvenanceRecord(options: {
+  provenance: UpstreamUnpackWaitingProvenance;
+  expectedJobId: number;
+  expectedCreatorId: number;
+  expectedVolumeId: number;
+  expectedWaitingRootKey: string;
+  alternateReboundWaitingRootKey?: string;
+  expectedParentName: string;
+  expectedWorkDirName: string;
+  expectedDirDev?: string;
+  expectedDirIno?: string;
+  expectedManifest?: WaitingManifestSummary;
+  expectedOriginManifestDigest?: string;
+}): WaitingProvenanceVerifyResult {
+  const { provenance } = options;
+  if (
+    provenance.unpackJobId !== options.expectedJobId ||
+    provenance.creatorId !== options.expectedCreatorId ||
+    normalizeWaitingDirLookupKey(provenance.waitingParentName) !== normalizeWaitingDirLookupKey(options.expectedParentName) ||
+    normalizeWaitingDirLookupKey(provenance.waitingWorkDirName) !== normalizeWaitingDirLookupKey(options.expectedWorkDirName)
+  ) {
+    return { ok: false, reason: 'identity_mismatch' };
+  }
+
+  const rootMatches =
+    provenance.waitingRootKey === options.expectedWaitingRootKey.toLowerCase() ||
+    (options.alternateReboundWaitingRootKey !== undefined &&
+      provenance.waitingRootKey === options.alternateReboundWaitingRootKey.toLowerCase());
+  if (provenance.targetVolumeId !== options.expectedVolumeId || !rootMatches) {
+    return { ok: false, reason: 'root_mismatch' };
+  }
+
+  if (
+    (options.expectedDirDev !== undefined && provenance.dirDev !== options.expectedDirDev) ||
+    (options.expectedDirIno !== undefined && provenance.dirIno !== options.expectedDirIno)
+  ) {
+    return { ok: false, reason: 'manifest_mismatch' };
+  }
+
+  if (options.expectedManifest !== undefined) {
+    if (
+      provenance.manifestDigest !== options.expectedManifest.manifestDigest.toLowerCase() ||
+      provenance.fileCount !== options.expectedManifest.fileCount ||
+      provenance.totalBytes !== options.expectedManifest.totalBytes
+    ) {
+      return { ok: false, reason: 'manifest_mismatch' };
+    }
+  }
+
+  if (
+    options.expectedOriginManifestDigest !== undefined &&
+    provenance.manifestDigest !== options.expectedOriginManifestDigest.toLowerCase()
+  ) {
+    return { ok: false, reason: 'manifest_mismatch' };
+  }
+
+  return { ok: true };
 }
 
 export interface SafeArchiveUnpackerOptions {
@@ -364,6 +715,9 @@ async function assertTreeNoSymlinksAndInside(rootDir: string): Promise<void> {
       if (stat.isSymbolicLink()) {
         throw new ArchiveSafetyError('UNSAFE_ARCHIVE_PATH', `Extracted entry contains a symbolic link: ${entry.name}`, true);
       }
+      if (!stat.isDirectory() && !stat.isFile()) {
+        throw new ArchiveSafetyError('UNSAFE_ARCHIVE_PATH', `Extracted entry is not a regular file or directory: ${entry.name}`, true);
+      }
       await assertPathInsideCanonicalLocalIngestRoot(canonicalRoot, fullPath);
       if (stat.isDirectory()) {
         await walk(fullPath);
@@ -423,7 +777,245 @@ type UnpackJobRow = {
   completed_at: string | null;
 };
 
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/i;
+const CLEANUP_TARGET_MARKER_PATTERN =
+  /^\[cleanup_targets:source=(pending|recycled|already_absent|failed),processing=(pending|recycled|already_absent|failed)\](?:\s*([\s\S]*))?$/;
+const CLEANUP_TARGET_MARKER_STRIP_PATTERN = /\[cleanup_targets:[^\]]*\]/gi;
+const SOURCE_ARCHIVE_ALREADY_ABSENT_CODE = 'SOURCE_ARCHIVE_ALREADY_ABSENT';
+const SOURCE_ARCHIVE_ALREADY_ABSENT_DETAIL =
+  `${SOURCE_ARCHIVE_ALREADY_ABSENT_CODE}: 原压缩包在本次清理前已不存在，未由本任务送入回收站。`;
+const LEGACY_SOURCE_ARCHIVE_ABSENT_DETAIL = '原压缩包已不存在';
+
+type TrackedCleanupTargetState = 'pending' | 'recycled' | 'already_absent' | 'failed';
+
+interface ParsedCleanupProgress {
+  sourceArchive: TrackedCleanupTargetState;
+  processingDir: TrackedCleanupTargetState;
+  message: string;
+}
+
+interface ValidatedSourceArchiveIdentity {
+  sizeBytes: number;
+  mtimeMs: number;
+  sha256: string;
+}
+
+function stripCleanupTargetMarkers(value: string): string {
+  let cleaned = value;
+  let previous: string;
+  do {
+    previous = cleaned;
+    cleaned = cleaned.replace(CLEANUP_TARGET_MARKER_STRIP_PATTERN, '');
+  } while (cleaned !== previous);
+  return cleaned.replace(/\[cleanup_targets:/gi, '(cleanup_targets:');
+}
+
+function sanitizeCleanupDetailText(
+  rawDetail: string,
+  knownRoots: readonly (string | null | undefined)[] = []
+): string {
+  const withoutMarkers = stripCleanupTargetMarkers(rawDetail);
+  const withoutHostPaths = sanitizeHostPathsInMessage(withoutMarkers, { knownRoots });
+  return withoutHostPaths.replace(/\s+/g, ' ').trim();
+}
+
+function isStrictAbsolutePath(value: string): boolean {
+  if (!path.isAbsolute(value)) return false;
+  if (process.platform === 'win32') {
+    return /^[A-Za-z]:[\\/]/u.test(value) || /^\\\\[^\\/]+[\\/][^\\/]+/u.test(value);
+  }
+  return true;
+}
+
+function truncatedMtimeMsFromBigIntStat(stat: BigIntStats): number {
+  const sec = stat.mtimeNs / 1_000_000_000n;
+  const nsec = stat.mtimeNs % 1_000_000_000n;
+  return Math.trunc(Number(sec) * 1000 + Number(nsec) / 1_000_000);
+}
+
+async function sha256FileFromHandle(fileHandle: fs.FileHandle): Promise<string> {
+  const hash = createHash('sha256');
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  for (;;) {
+    const { bytesRead } = await fileHandle.read(buffer, 0, buffer.length, null);
+    if (bytesRead === 0) break;
+    hash.update(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead));
+  }
+  return hash.digest('hex').toUpperCase();
+}
+
+function parseCleanupProgressMarker(cleanupError: string | null): ParsedCleanupProgress | null {
+  if (!cleanupError) return null;
+  const match = CLEANUP_TARGET_MARKER_PATTERN.exec(cleanupError);
+  if (!match) return null;
+  return {
+    sourceArchive: match[1] as TrackedCleanupTargetState,
+    processingDir: match[2] as TrackedCleanupTargetState,
+    message: (match[3] ?? '').trim()
+  };
+}
+
+function formatCleanupProgressError(
+  sourceArchive: TrackedCleanupTargetState,
+  processingDir: TrackedCleanupTargetState,
+  detail: string
+): string {
+  const safeDetail = stripCleanupTargetMarkers(detail).replace(/\s+/g, ' ').trim().slice(0, 900);
+  const hasCompletedTarget =
+    sourceArchive === 'recycled' ||
+    sourceArchive === 'already_absent' ||
+    processingDir === 'recycled' ||
+    processingDir === 'already_absent';
+  if (!hasCompletedTarget) {
+    return safeDetail;
+  }
+  return `[cleanup_targets:source=${sourceArchive},processing=${processingDir}] ${safeDetail}`;
+}
+
+/**
+ * Fallback failure recorder for callers wrapping `recycleCompletedJobSource` (e.g. post-admission hook).
+ * Preserves any durable per-target checkpoint marker, never downgrades an already-recycled row,
+ * strips spoofed protocol tokens, and redacts host filesystem paths.
+ */
+export function recordUpstreamCleanupFallbackFailure(
+  db: DatabaseSync,
+  jobId: number,
+  error: unknown,
+  knownRoots: readonly (string | null | undefined)[] = []
+): void {
+  const rawDetail = error instanceof Error ? error.message : String(error);
+  const safeDetail = sanitizeCleanupDetailText(rawDetail, knownRoots) || '原压缩包清理发生异常';
+  const now = new Date().toISOString();
+  runInWriteTransaction(db, 'upstream_unpack_cleanup_fallback_fail', () => {
+    const current = db
+      .prepare('SELECT cleanup_status, cleanup_error FROM upstream_unpack_jobs WHERE id = ?')
+      .get(jobId) as { cleanup_status: UpstreamUnpackCleanupStatus; cleanup_error: string | null } | undefined;
+    if (!current || current.cleanup_status === 'recycled') {
+      return;
+    }
+    const existingMarker = parseCleanupProgressMarker(current.cleanup_error);
+    const nextError = existingMarker
+      ? formatCleanupProgressError(existingMarker.sourceArchive, existingMarker.processingDir, safeDetail)
+      : safeDetail.slice(0, 900);
+    db.prepare(
+      "UPDATE upstream_unpack_jobs SET cleanup_status = 'failed', cleanup_error = ?, updated_at = ? WHERE id = ? AND cleanup_status <> 'recycled'"
+    ).run(nextError, now, jobId);
+  });
+}
+
+function isSourceArchiveAlreadyAbsentError(cleanupError: string | null): boolean {
+  if (!cleanupError) return false;
+  return (
+    cleanupError === LEGACY_SOURCE_ARCHIVE_ABSENT_DETAIL ||
+    cleanupError.startsWith(`${SOURCE_ARCHIVE_ALREADY_ABSENT_CODE}:`)
+  );
+}
+
+function deriveCleanupView(
+  cleanupStatus: UpstreamUnpackCleanupStatus,
+  cleanupError: string | null
+): {
+  cleanupOutcome: UpstreamUnpackCleanupOutcome;
+  sourceArchiveRecycledByTask: boolean;
+  cleanupTargets: UpstreamUnpackCleanupTargetsView;
+} {
+  const marker = parseCleanupProgressMarker(cleanupError);
+
+  if (cleanupStatus === 'not_ready') {
+    return {
+      cleanupOutcome: 'not_ready',
+      sourceArchiveRecycledByTask: false,
+      cleanupTargets: { sourceArchive: 'not_ready', processingDir: 'not_ready' }
+    };
+  }
+
+  if (cleanupStatus === 'recycled') {
+    const alreadyAbsent =
+      marker?.sourceArchive === 'already_absent' || isSourceArchiveAlreadyAbsentError(cleanupError);
+    if (alreadyAbsent) {
+      return {
+        cleanupOutcome: 'already_absent',
+        sourceArchiveRecycledByTask: false,
+        cleanupTargets: {
+          sourceArchive: 'already_absent',
+          processingDir: marker?.processingDir ?? 'completed'
+        }
+      };
+    }
+    return {
+      cleanupOutcome: 'recycled',
+      sourceArchiveRecycledByTask: true,
+      cleanupTargets: {
+        sourceArchive: 'recycled',
+        processingDir: marker?.processingDir ?? 'completed'
+      }
+    };
+  }
+
+  if (cleanupStatus === 'pending') {
+    return {
+      cleanupOutcome: 'pending',
+      sourceArchiveRecycledByTask: marker?.sourceArchive === 'recycled',
+      cleanupTargets: {
+        sourceArchive: marker?.sourceArchive ?? 'pending',
+        processingDir: marker?.processingDir ?? 'pending'
+      }
+    };
+  }
+
+  return {
+    cleanupOutcome: 'failed',
+    sourceArchiveRecycledByTask: marker?.sourceArchive === 'recycled',
+    cleanupTargets: {
+      sourceArchive: marker?.sourceArchive ?? 'failed',
+      processingDir: marker?.processingDir ?? 'pending'
+    }
+  };
+}
+
+function parseFiniteNumericColumn(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === 'bigint') {
+    const asNumber = Number(value);
+    return Number.isSafeInteger(asNumber) ? asNumber : null;
+  }
+  return null;
+}
+
+function validateStoredSourceArchiveIdentity(row: UnpackJobRow): ValidatedSourceArchiveIdentity {
+  const missingFields: string[] = [];
+  const sizeBytes = parseFiniteNumericColumn(row.source_archive_size);
+  if (sizeBytes === null || !Number.isSafeInteger(sizeBytes) || sizeBytes <= 0) {
+    missingFields.push('size');
+  }
+  const mtimeMs = parseFiniteNumericColumn(row.source_archive_mtime);
+  if (mtimeMs === null || !Number.isSafeInteger(mtimeMs) || mtimeMs <= 0) {
+    missingFields.push('mtime');
+  }
+  const rawSha = typeof row.source_archive_sha256 === 'string' ? row.source_archive_sha256.trim() : '';
+  if (!SHA256_HEX_PATTERN.test(rawSha)) {
+    missingFields.push('sha256');
+  }
+  if (missingFields.length > 0) {
+    throw new SafeArchiveUnpackError(
+      `SOURCE_ARCHIVE_IDENTITY_EVIDENCE_MISSING: 解包记录缺少可信的原压缩包身份校验信息（${missingFields.join('/')}），已拒绝自动回收并保留当前文件供人工核查。`,
+      'SOURCE_ARCHIVE_IDENTITY_EVIDENCE_MISSING',
+      409
+    );
+  }
+  return {
+    sizeBytes: sizeBytes!,
+    mtimeMs: mtimeMs!,
+    sha256: rawSha.toUpperCase()
+  };
+}
+
 function mapUnpackJobRow(row: UnpackJobRow): UpstreamUnpackJobView {
+  const cleanupView = deriveCleanupView(row.cleanup_status, row.cleanup_error);
+  const marker = parseCleanupProgressMarker(row.cleanup_error);
+  const publicCleanupError = marker ? (marker.message || null) : row.cleanup_error;
   return {
     id: Number(row.id),
     stagingTaskId: row.staging_task_id == null ? null : Number(row.staging_task_id),
@@ -443,9 +1035,12 @@ function mapUnpackJobRow(row: UnpackJobRow): UpstreamUnpackJobView {
     waitingWorkDirName: row.waiting_work_dir_name,
     status: row.status,
     cleanupStatus: row.cleanup_status,
+    cleanupOutcome: cleanupView.cleanupOutcome,
+    sourceArchiveRecycledByTask: cleanupView.sourceArchiveRecycledByTask,
+    cleanupTargets: cleanupView.cleanupTargets,
     errorCode: row.error_code,
     errorDetail: row.error_detail,
-    cleanupError: row.cleanup_error,
+    cleanupError: publicCleanupError,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     completedAt: row.completed_at
@@ -453,8 +1048,11 @@ function mapUnpackJobRow(row: UnpackJobRow): UpstreamUnpackJobView {
 }
 
 export class SafeArchiveUnpacker {
+  private static readonly inFlightCleanups = new WeakMap<DatabaseSync, Map<number, Promise<UpstreamUnpackJobView>>>();
+
   private readonly db: DatabaseSync;
   private readonly galleryRoot: string;
+  private readonly explicitGalleryRoot?: string;
   private readonly explicitProcessingRoot?: string;
   private readonly explicitWaitingRoot?: string;
   private readonly explicitInboxRoot?: string;
@@ -470,6 +1068,7 @@ export class SafeArchiveUnpacker {
 
   constructor(options: SafeArchiveUnpackerOptions = {}) {
     this.db = options.db ?? databaseManager.connection;
+    this.explicitGalleryRoot = options.galleryRoot;
     this.galleryRoot = options.galleryRoot ?? appConfig.galleryRoot;
     this.explicitProcessingRoot = options.processingRoot;
     this.explicitWaitingRoot = options.waitingRoot;
@@ -514,6 +1113,22 @@ export class SafeArchiveUnpacker {
     } catch {
       return { unpackInboxRoot: fallbackRoot, fileStableSeconds: 5 };
     }
+  }
+
+  private resolveTargetVolumeId(): number {
+    if (!this.explicitGalleryRoot) {
+      if (tableExists(this.db, 'storage_volumes')) {
+        const primary = this.db
+          .prepare('SELECT id FROM storage_volumes WHERE is_primary = 1 LIMIT 1')
+          .get() as { id: number } | undefined;
+        if (primary && Number.isSafeInteger(Number(primary.id)) && Number(primary.id) > 0) {
+          return Number(primary.id);
+        }
+      }
+      return PRIMARY_VOLUME_ID;
+    }
+    const matched = resolveVolumeIdByRootPath(this.db, this.explicitGalleryRoot);
+    return matched.matched ? matched.volumeId : PRIMARY_VOLUME_ID;
   }
 
   private resolveWaitingRoot(): string {
@@ -793,7 +1408,8 @@ export class SafeArchiveUnpacker {
       }
     }
 
-    // Index active/recent staging tasks by batchId::source::creatorId::expectedFilenameLower
+    // Index all non-cancelled staging tasks by canonical batchId::source::creatorId::normalizedFilename
+    // into arrays so legacy same-order collisions are NEVER silently overwritten by max task ID.
     type TaskMatchRow = {
       id: number;
       batch_id: string;
@@ -807,7 +1423,7 @@ export class SafeArchiveUnpacker {
       status: string;
       clean_title: string;
     };
-    const taskLookup = new Map<string, TaskMatchRow>();
+    const taskLookup = new Map<string, TaskMatchRow[]>();
     const knownBatchIds = new Set<string>();
     if (tableExists(this.db, 'upstream_staging_batches') && tableExists(this.db, 'upstream_staging_tasks')) {
       const batches = this.db.prepare('SELECT id FROM upstream_staging_batches').all() as Array<{ id: string }>;
@@ -820,13 +1436,15 @@ export class SafeArchiveUnpacker {
            FROM upstream_staging_tasks t
            JOIN archive_catalog_creators c ON c.id = t.creator_id
            JOIN upstream_catalog_entries e ON e.id = t.entry_id
-           WHERE t.status IN ('pending','claimed','staged','downloaded','unpacking','unpacked','ingested')
-           ORDER BY t.id DESC`
+           WHERE t.status <> 'cancelled'
+           ORDER BY t.id ASC`
         )
         .all() as TaskMatchRow[];
       for (const t of tasks) {
-        const key = `${t.batch_id}::${t.source.toLowerCase()}::${t.creator_id}::${t.expected_remote_filename.toLocaleLowerCase()}`;
-        if (!taskLookup.has(key)) taskLookup.set(key, t);
+        const key = buildStagingBatchFilenameKey(t.batch_id, t.source, Number(t.creator_id), t.expected_remote_filename);
+        const bucket = taskLookup.get(key) ?? [];
+        bucket.push(t);
+        taskLookup.set(key, bucket);
       }
     }
 
@@ -872,10 +1490,19 @@ export class SafeArchiveUnpacker {
       const existingJob = existingJobsByPath.get(this.foldPath(fullPath)) ?? null;
       const alreadyProcessed = Boolean(existingJob && (existingJob.status === 'unpacked' || existingJob.status === 'ingested'));
 
+      let ambiguousMatch: TaskMatchRow[] | null = null;
       if (batchContext?.creator) {
-        const key = `${batchContext.batchId}::${batchContext.source.toLowerCase()}::${batchContext.creator.id}::${filename.toLocaleLowerCase()}`;
-        const matchedTask = taskLookup.get(key);
-        if (matchedTask) {
+        const key = buildStagingBatchFilenameKey(
+          batchContext.batchId,
+          batchContext.source,
+          batchContext.creator.id,
+          filename
+        );
+        const matchedTasks = taskLookup.get(key) ?? [];
+        if (matchedTasks.length > 1) {
+          ambiguousMatch = matchedTasks;
+        } else if (matchedTasks.length === 1 && matchedTasks[0]!.status !== 'failed') {
+          const matchedTask = matchedTasks[0]!;
           stagingItems.push({
             kind: 'staging',
             archivePath: fullPath,
@@ -904,6 +1531,22 @@ export class SafeArchiveUnpacker {
       }
 
       const hint = batchContext ?? manualHint;
+      const ambiguousMetadata = ambiguousMatch
+        ? {
+            ambiguousTarget: true as const,
+            ambiguousBatchId: batchContext!.batchId,
+            ambiguousTaskIds: ambiguousMatch.map((t) => Number(t.id)),
+            ambiguousEntryIds: [...new Set(ambiguousMatch.map((t) => Number(t.entry_id)))],
+            ambiguousTasks: ambiguousMatch.map((t) => ({
+              taskId: Number(t.id),
+              entryId: Number(t.entry_id),
+              sourceOrder: t.source_order == null ? null : Number(t.source_order),
+              entryTitle: t.clean_title,
+              stagingStatus: t.status
+            })),
+            ambiguousReason: `批次 ${batchContext!.batchId} 中存在 ${ambiguousMatch.length} 条非取消暂存任务（${ambiguousMatch.map((t) => `#${Number(t.id)}`).join('、')}）共用目标文件名「${filename}」，已禁止自动按批次匹配与核销，请先核实压缩包内容后再手工处理。`
+          }
+        : {};
       manualItems.push({
         kind: 'manual',
         archivePath: fullPath,
@@ -918,7 +1561,8 @@ export class SafeArchiveUnpacker {
         inferredCreatorName: hint?.creator?.canonicalName ?? null,
         alreadyProcessed,
         existingJobId: existingJob?.id ?? null,
-        existingJobStatus: existingJob?.status ?? null
+        existingJobStatus: existingJob?.status ?? null,
+        ...ambiguousMetadata
       });
     };
 
@@ -1255,6 +1899,12 @@ export class SafeArchiveUnpacker {
       );
     }
 
+    // Read & decrypt candidate passwords BEFORE claiming 'unpacking' so a corrupt/unreadable vault
+    // fails immediately without stranding upstream_unpack_jobs or upstream_staging_tasks in 'unpacking'.
+    const vaultPasswords = this.passwordVault.getCandidatePasswords(source);
+    const l1Candidates = [...vaultPasswords, ''];
+    const allSecretsForRedaction = vaultPasswords;
+
     const now = new Date().toISOString();
     const jobId = runInWriteTransaction(this.db, 'upstream_unpack_start', () => {
       const activeSamePath = this.db
@@ -1267,13 +1917,21 @@ export class SafeArchiveUnpacker {
       if (stagingTaskId !== null) {
         const currentTask = this.db
           .prepare(
-            `SELECT t.status AS task_status, t.batch_id, b.status AS batch_status
+            `SELECT t.status AS task_status, t.batch_id, t.creator_id, t.source, t.expected_remote_filename,
+                    b.status AS batch_status
              FROM upstream_staging_tasks t
              JOIN upstream_staging_batches b ON b.id = t.batch_id
              WHERE t.id = ?`
           )
           .get(stagingTaskId) as
-          | { task_status: string; batch_id: string; batch_status: string }
+          | {
+              task_status: string;
+              batch_id: string;
+              creator_id: number;
+              source: string;
+              expected_remote_filename: string;
+              batch_status: string;
+            }
           | undefined;
         if (!currentTask) {
           throw new SafeArchiveUnpackError('关联的上游暂存任务不存在。', 'STAGING_TASK_NOT_FOUND', 404);
@@ -1292,6 +1950,49 @@ export class SafeArchiveUnpacker {
           throw new SafeArchiveUnpackError(
             `暂存任务 #${stagingTaskId} 当前状态为 ${currentTask.task_status}，仅允许对已暂存或待解包任务执行解包。`,
             'STAGING_TASK_NOT_UNPACKABLE',
+            409
+          );
+        }
+        // §4.3 defense-in-depth: block staging auto-unpack if any sibling non-cancelled task in the same
+        // batch shares the same (source, creator_id, normalized expected_remote_filename) so a direct API
+        // call cannot bypass scanInbox() and auto-fulfill the wrong same-order work.
+        const targetFilenameKey = buildStagingBatchFilenameKey(
+          currentTask.batch_id,
+          currentTask.source,
+          Number(currentTask.creator_id),
+          currentTask.expected_remote_filename
+        );
+        const siblingRows = this.db
+          .prepare(
+            `SELECT id, source, expected_remote_filename
+             FROM upstream_staging_tasks
+             WHERE batch_id = ?
+               AND creator_id = ?
+               AND id <> ?
+               AND status <> 'cancelled'
+             ORDER BY id ASC`
+          )
+          .all(currentTask.batch_id, currentTask.creator_id, stagingTaskId) as Array<{
+          id: number;
+          source: string;
+          expected_remote_filename: string;
+        }>;
+        const collidingSiblingIds = siblingRows
+          .filter(
+            (row) =>
+              buildStagingBatchFilenameKey(
+                currentTask.batch_id,
+                row.source,
+                Number(currentTask.creator_id),
+                row.expected_remote_filename
+              ) === targetFilenameKey
+          )
+          .map((row) => Number(row.id));
+        if (collidingSiblingIds.length > 0) {
+          const allIds = [stagingTaskId, ...collidingSiblingIds].sort((a, b) => a - b);
+          throw new SafeArchiveUnpackError(
+            `批次 ${currentTask.batch_id} 中存在多个非取消暂存任务（${allIds.map((id) => `#${id}`).join('、')}）共用同一远端文件名「${currentTask.expected_remote_filename}」，无法自动归属；已阻断自动批次解包以免误核销，请取消歧义任务或改用手工纯本地解包后人工核对。`,
+            'AMBIGUOUS_STAGING_TARGET',
             409
           );
         }
@@ -1344,10 +2045,6 @@ export class SafeArchiveUnpacker {
     const l1Dir = path.join(jobWorkDir, 'l1');
     const l2Dir = path.join(jobWorkDir, 'l2');
     const wrappedDir = path.join(jobWorkDir, 'wrapped');
-
-    const vaultPasswords = this.passwordVault.getCandidatePasswords(source);
-    const l1Candidates = [...vaultPasswords, ''];
-    const allSecretsForRedaction = vaultPasswords;
 
     try {
       // Layer 1 trial + safety + extract
@@ -1459,6 +2156,18 @@ export class SafeArchiveUnpacker {
       await fs.rename(sourceDirToMove, finalTargetPath);
 
       const doneAt = new Date().toISOString();
+      const targetVolumeId = this.resolveTargetVolumeId();
+      const provenance = await captureWaitingDirectoryProvenance({
+        unpackJobId: jobId,
+        creatorId,
+        targetVolumeId,
+        waitingRoot: canonicalWaiting,
+        waitingParentName,
+        waitingWorkDirName: targetWorkDirName,
+        targetDirPath: finalTargetPath,
+        publishedAt: doneAt
+      });
+
       runInWriteTransaction(this.db, 'upstream_unpack_complete', () => {
         this.db
           .prepare(
@@ -1473,6 +2182,8 @@ export class SafeArchiveUnpacker {
              WHERE id = ?`
           )
           .run(waitingParentName, targetWorkDirName, doneAt, jobId);
+
+        writeUpstreamUnpackProvenance(this.db, provenance);
 
         if (stagingTaskId !== null) {
           this.db
@@ -1566,10 +2277,230 @@ export class SafeArchiveUnpacker {
   }
 
   /**
-   * Independently recycles the original source archive for an already `ingested` unpack job.
-   * Never reverts admission status on failure; strictly verifies source_archive_path stays inside unpackInboxRoot.
+   * Walks every path segment strictly inside `unpackInboxRoot` using BigInt `lstat`,
+   * rejecting relative paths, lexical `..` segments, intermediate symlinks/junctions,
+   * dangling intermediate symlinks, and non-directory ancestors before checking the leaf file.
+   */
+  private async inspectSourceArchiveTargetForCleanup(
+    unpackInboxRoot: string,
+    rawArchivePath: string
+  ): Promise<{ kind: 'already_absent'; targetArchive: string } | { kind: 'present'; targetArchive: string; stat: BigIntStats }> {
+    if (!rawArchivePath || !isStrictAbsolutePath(rawArchivePath)) {
+      throw new SafeArchiveUnpackError('原始压缩包路径必须是绝对路径，已拒绝回收。', 'RECYCLE_PATH_OUTSIDE_ALLOWED_ROOT', 409);
+    }
+    if (rawArchivePath.split(/[\\/]+/).includes('..')) {
+      throw new SafeArchiveUnpackError('原始压缩包路径包含非法上级跳转片段，已拒绝回收。', 'RECYCLE_PATH_OUTSIDE_ALLOWED_ROOT', 409);
+    }
+
+    const inboxStat = await fs.lstat(unpackInboxRoot, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') return null;
+      throw err;
+    });
+    if (!inboxStat || inboxStat.isSymbolicLink() || !inboxStat.isDirectory()) {
+      throw new SafeArchiveUnpackError(
+        'UNPACK_INBOX_ROOT_UNAVAILABLE: 原始压缩包根目录当前不可用或不存在，已中止回收以免误判文件状态。',
+        'UNPACK_INBOX_ROOT_UNAVAILABLE',
+        409
+      );
+    }
+
+    const normalizedInbox = path.normalize(path.resolve(unpackInboxRoot));
+    const canonicalInbox = await canonicalizeLocalIngestPath(normalizedInbox);
+    const normalizedTarget = path.normalize(rawArchivePath);
+
+    const relFromConfigured = path.relative(this.foldPath(normalizedInbox), this.foldPath(normalizedTarget));
+    const relFromCanonical = path.relative(this.foldPath(canonicalInbox), this.foldPath(normalizedTarget));
+
+    let walkBase: string;
+    let lexicalRelative: string;
+    if (relFromConfigured !== '' && !relFromConfigured.startsWith('..') && !path.isAbsolute(relFromConfigured)) {
+      walkBase = normalizedInbox;
+      lexicalRelative = path.relative(normalizedInbox, normalizedTarget);
+    } else if (relFromCanonical !== '' && !relFromCanonical.startsWith('..') && !path.isAbsolute(relFromCanonical)) {
+      walkBase = canonicalInbox;
+      lexicalRelative = path.relative(canonicalInbox, normalizedTarget);
+    } else {
+      throw new SafeArchiveUnpackError('原始压缩包路径超出允许的根目录范围，已拒绝回收。', 'RECYCLE_PATH_OUTSIDE_ALLOWED_ROOT', 409);
+    }
+
+    const segments = lexicalRelative.split(path.sep).filter((seg) => seg.length > 0 && seg !== '.');
+    if (segments.length === 0 || segments.some((seg) => seg === '..')) {
+      throw new SafeArchiveUnpackError('原始压缩包路径超出允许的根目录范围，已拒绝回收。', 'RECYCLE_PATH_OUTSIDE_ALLOWED_ROOT', 409);
+    }
+
+    // Walk every ancestor segment from root down to parent; reject any symlink/junction or non-directory.
+    // Only allow ENOENT after confirming every existing ancestor is a regular non-symlink directory.
+    let current = walkBase;
+    for (let index = 0; index < segments.length - 1; index += 1) {
+      current = path.join(current, segments[index]!);
+      const ancestorStat = await fs.lstat(current, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
+        if (err.code === 'ENOENT') return null;
+        throw err;
+      });
+      if (!ancestorStat) {
+        return { kind: 'already_absent', targetArchive: normalizedTarget };
+      }
+      if (ancestorStat.isSymbolicLink()) {
+        throw new SafeArchiveUnpackError('原始压缩包路径包含符号链接或目录联接，已拒绝回收。', 'RECYCLE_PATH_OUTSIDE_ALLOWED_ROOT', 409);
+      }
+      if (!ancestorStat.isDirectory()) {
+        throw new SafeArchiveUnpackError('原始压缩包路径的父级不是常规目录，已拒绝回收。', 'RECYCLE_PATH_OUTSIDE_ALLOWED_ROOT', 409);
+      }
+    }
+
+    const leafPath = path.join(current, segments[segments.length - 1]!);
+    const leafStat = await fs.lstat(leafPath, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') return null;
+      throw err;
+    });
+    if (!leafStat) {
+      return { kind: 'already_absent', targetArchive: leafPath };
+    }
+    if (leafStat.isSymbolicLink() || !leafStat.isFile()) {
+      throw new SafeArchiveUnpackError('原始压缩包目标不是常规文件，已拒绝回收。', 'RECYCLE_PATH_OUTSIDE_ALLOWED_ROOT', 409);
+    }
+
+    const checked = await assertPathInsideCanonicalLocalIngestRoot(canonicalInbox, leafPath, {
+      code: 'RECYCLE_PATH_OUTSIDE_ALLOWED_ROOT',
+      label: 'Source archive'
+    });
+    const expectedCanonicalTarget = path.normalize(path.join(canonicalInbox, ...segments));
+    if (this.foldPath(checked.candidate) !== this.foldPath(expectedCanonicalTarget)) {
+      throw new SafeArchiveUnpackError(
+        '原始压缩包真实路径与登记路径不一致，疑似存在路径重定向，已拒绝回收。',
+        'RECYCLE_PATH_OUTSIDE_ALLOWED_ROOT',
+        409
+      );
+    }
+
+    return { kind: 'present', targetArchive: leafPath, stat: leafStat };
+  }
+
+  private async verifySourceArchiveMatchesStoredIdentity(
+    targetArchive: string,
+    stat: BigIntStats,
+    expected: ValidatedSourceArchiveIdentity
+  ): Promise<void> {
+    if (stat.size !== BigInt(expected.sizeBytes)) {
+      throw new SafeArchiveUnpackError(
+        `SOURCE_ARCHIVE_IDENTITY_MISMATCH: 原压缩包大小与解包记录不一致（记录 ${expected.sizeBytes} 字节，当前 ${stat.size.toString()} 字节），疑似已被替换，已拒绝回收并保留当前文件。`,
+        'SOURCE_ARCHIVE_IDENTITY_MISMATCH',
+        409
+      );
+    }
+
+    const actualMtimeTrunc = truncatedMtimeMsFromBigIntStat(stat);
+    if (actualMtimeTrunc !== expected.mtimeMs) {
+      throw new SafeArchiveUnpackError(
+        `SOURCE_ARCHIVE_IDENTITY_MISMATCH: 原压缩包修改时间与解包记录不一致（记录 ${expected.mtimeMs}，当前 ${actualMtimeTrunc}），疑似已被替换，已拒绝回收并保留当前文件。`,
+        'SOURCE_ARCHIVE_IDENTITY_MISMATCH',
+        409
+      );
+    }
+
+    // Open the target once, verify the open FD matches (dev, ino, size, mtimeNs),
+    // hash directly from that FileHandle, and re-verify FD stats before closing.
+    const fileHandle = await fs.open(targetArchive, 'r');
+    let actualSha256: string;
+    try {
+      const fhStat = await fileHandle.stat({ bigint: true });
+      if (
+        !fhStat.isFile() ||
+        fhStat.dev !== stat.dev ||
+        fhStat.ino !== stat.ino ||
+        fhStat.size !== stat.size ||
+        fhStat.mtimeNs !== stat.mtimeNs
+      ) {
+        throw new SafeArchiveUnpackError(
+          'SOURCE_ARCHIVE_IDENTITY_MISMATCH: 原压缩包在打开校验时发生变化，已拒绝回收并保留当前文件。',
+          'SOURCE_ARCHIVE_IDENTITY_MISMATCH',
+          409
+        );
+      }
+
+      actualSha256 = await sha256FileFromHandle(fileHandle);
+
+      const postFhStat = await fileHandle.stat({ bigint: true });
+      if (
+        postFhStat.dev !== stat.dev ||
+        postFhStat.ino !== stat.ino ||
+        postFhStat.size !== stat.size ||
+        postFhStat.mtimeNs !== stat.mtimeNs
+      ) {
+        throw new SafeArchiveUnpackError(
+          'SOURCE_ARCHIVE_IDENTITY_MISMATCH: 原压缩包在哈希校验过程中发生变化，已拒绝回收并保留当前文件。',
+          'SOURCE_ARCHIVE_IDENTITY_MISMATCH',
+          409
+        );
+      }
+    } finally {
+      await fileHandle.close();
+    }
+
+    if (actualSha256 !== expected.sha256) {
+      throw new SafeArchiveUnpackError(
+        'SOURCE_ARCHIVE_IDENTITY_MISMATCH: 原压缩包内容 SHA-256 校验与解包记录不一致，疑似已被替换或修改，已拒绝回收并保留当前文件。',
+        'SOURCE_ARCHIVE_IDENTITY_MISMATCH',
+        409
+      );
+    }
+
+    // Re-lstat immediately after closing FD (checking dev/ino/size/mtimeNs) right before recycle.
+    const postStat = await fs.lstat(targetArchive, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') {
+        throw new SafeArchiveUnpackError(
+          'SOURCE_ARCHIVE_IDENTITY_MISMATCH: 原压缩包在校验过程中消失，已中止回收。',
+          'SOURCE_ARCHIVE_IDENTITY_MISMATCH',
+          409
+        );
+      }
+      throw err;
+    });
+    if (
+      postStat.isSymbolicLink() ||
+      !postStat.isFile() ||
+      postStat.dev !== stat.dev ||
+      postStat.ino !== stat.ino ||
+      postStat.size !== stat.size ||
+      postStat.mtimeNs !== stat.mtimeNs
+    ) {
+      throw new SafeArchiveUnpackError(
+        'SOURCE_ARCHIVE_IDENTITY_MISMATCH: 原压缩包在校验过程中发生变化，已拒绝回收并保留当前文件。',
+        'SOURCE_ARCHIVE_IDENTITY_MISMATCH',
+        409
+      );
+    }
+  }
+
+  /**
+   * Independently recycles the original source archive (and any residual unpack processing directory)
+   * for an already `ingested` unpack job.
+   * Never reverts admission status on failure; strictly verifies stored identity evidence
+   * (`source_archive_size`, `source_archive_mtime`, `source_archive_sha256`) and root containment
+   * before invoking the recycle adapter, and tracks per-target completion durably across retries.
    */
   async recycleCompletedJobSource(jobId: number): Promise<UpstreamUnpackJobView> {
+    let dbMap = SafeArchiveUnpacker.inFlightCleanups.get(this.db);
+    if (!dbMap) {
+      dbMap = new Map<number, Promise<UpstreamUnpackJobView>>();
+      SafeArchiveUnpacker.inFlightCleanups.set(this.db, dbMap);
+    }
+    const existing = dbMap.get(jobId);
+    if (existing) {
+      return existing;
+    }
+
+    const runPromise = this.executeRecycleCompletedJobSource(jobId).finally(() => {
+      const currentMap = SafeArchiveUnpacker.inFlightCleanups.get(this.db);
+      if (currentMap?.get(jobId) === runPromise) {
+        currentMap.delete(jobId);
+      }
+    });
+    dbMap.set(jobId, runPromise);
+    return runPromise;
+  }
+
+  private async executeRecycleCompletedJobSource(jobId: number): Promise<UpstreamUnpackJobView> {
     const row = this.db
       .prepare('SELECT * FROM upstream_unpack_jobs WHERE id = ?')
       .get(jobId) as UnpackJobRow | undefined;
@@ -1583,45 +2514,203 @@ export class SafeArchiveUnpacker {
       return this.getJob(jobId)!;
     }
 
-    const now = new Date().toISOString();
-    try {
-      const settings = this.getSettings();
-      const canonicalInbox = await canonicalizeLocalIngestPath(settings.unpackInboxRoot);
-      const targetArchive = path.resolve(row.source_archive_path);
-      await assertPathInsideCanonicalLocalIngestRoot(canonicalInbox, targetArchive);
+    const priorMarker = parseCleanupProgressMarker(row.cleanup_error);
+    let sourceState: TrackedCleanupTargetState =
+      priorMarker?.sourceArchive === 'recycled' || priorMarker?.sourceArchive === 'already_absent'
+        ? priorMarker.sourceArchive
+        : 'pending';
+    let processingState: TrackedCleanupTargetState =
+      priorMarker?.processingDir === 'recycled' || priorMarker?.processingDir === 'already_absent'
+        ? priorMarker.processingDir
+        : 'pending';
 
-      const stat = await fs.lstat(targetArchive).catch((err: NodeJS.ErrnoException) => {
-        if (err.code === 'ENOENT') return null;
-        throw err;
-      });
+    let sourceError: string | null = null;
+    let processingError: string | null = null;
+    let sourceCompletedInThisRun = false;
+    let sourceInboxUnavailable = false;
 
-      if (!stat) {
-        this.db
-          .prepare(
-            "UPDATE upstream_unpack_jobs SET cleanup_status = 'recycled', cleanup_error = '原压缩包已不存在', updated_at = ? WHERE id = ?"
-          )
-          .run(now, jobId);
-        invalidateUpstreamRadarCache();
-        return this.getJob(jobId)!;
+    const settings = this.getSettings();
+    const knownRoots = [settings.unpackInboxRoot, settings.processingRoot, settings.waitingRoot, this.galleryRoot];
+    const rawArchivePath = typeof row.source_archive_path === 'string' ? row.source_archive_path.trim() : '';
+    let verifiedTargetArchive = isStrictAbsolutePath(rawArchivePath) ? path.normalize(rawArchivePath) : '';
+
+    // Target 1: Original source archive inside unpackInboxRoot.
+    // Skip completely if already completed in a prior partial attempt so retries NEVER touch a new same-name file.
+    if (sourceState !== 'recycled' && sourceState !== 'already_absent') {
+      try {
+        const inspected = await this.inspectSourceArchiveTargetForCleanup(settings.unpackInboxRoot, rawArchivePath);
+        verifiedTargetArchive = inspected.targetArchive;
+
+        if (inspected.kind === 'already_absent') {
+          sourceState = 'already_absent';
+          sourceCompletedInThisRun = true;
+        } else {
+          const expectedIdentity = validateStoredSourceArchiveIdentity(row);
+          await this.verifySourceArchiveMatchesStoredIdentity(inspected.targetArchive, inspected.stat, expectedIdentity);
+          await this.recycler.recycle(inspected.targetArchive);
+          sourceState = 'recycled';
+          sourceCompletedInThisRun = true;
+        }
+      } catch (error) {
+        sourceState = 'failed';
+        if (error instanceof SafeArchiveUnpackError && error.code === 'UNPACK_INBOX_ROOT_UNAVAILABLE') {
+          sourceInboxUnavailable = true;
+        }
+        const rawMsg = error instanceof Error ? error.message : String(error);
+        sourceError = sanitizeCleanupDetailText(rawMsg, knownRoots) || '原压缩包回收失败';
       }
-
-      if (stat.isSymbolicLink() || !stat.isFile()) {
-        throw new SafeArchiveUnpackError('原始压缩包目标不是常规文件，已拒绝回收。', 'RECYCLE_PATH_OUTSIDE_ALLOWED_ROOT', 409);
-      }
-
-      await this.recycler.recycle(targetArchive);
-      this.db
-        .prepare("UPDATE upstream_unpack_jobs SET cleanup_status = 'recycled', cleanup_error = NULL, updated_at = ? WHERE id = ?")
-        .run(now, jobId);
-      invalidateUpstreamRadarCache();
-    } catch (error) {
-      const detail = (error instanceof Error ? error.message : String(error)).slice(0, 1000);
-      this.db
-        .prepare("UPDATE upstream_unpack_jobs SET cleanup_status = 'failed', cleanup_error = ?, updated_at = ? WHERE id = ?")
-        .run(detail, now, jobId);
-      invalidateUpstreamRadarCache();
     }
 
+    // Isolated best-effort durable checkpoint OUTSIDE Target 1's try/catch:
+    // a transient DB failure here must NEVER revert an already-completed sourceState back to 'failed'.
+    if (
+      sourceCompletedInThisRun &&
+      processingState !== 'recycled' &&
+      processingState !== 'already_absent'
+    ) {
+      try {
+        const checkpointAt = new Date().toISOString();
+        const checkpointMsg =
+          sourceState === 'recycled'
+            ? '原压缩包已送入回收站，正在检查残留解包工作目录'
+            : '原压缩包在本次清理前已不存在，正在检查残留解包工作目录';
+        runInWriteTransaction(this.db, 'upstream_unpack_cleanup_checkpoint', () => {
+          this.db
+            .prepare(
+              "UPDATE upstream_unpack_jobs SET cleanup_error = ?, updated_at = ? WHERE id = ? AND cleanup_status <> 'recycled'"
+            )
+            .run(formatCleanupProgressError(sourceState, 'pending', checkpointMsg), checkpointAt, jobId);
+        });
+      } catch {
+        // Best-effort checkpoint; finalization transaction below will persist the authoritative state.
+      }
+    }
+
+    // Target 2: Residual unpack processing directory (<processingRoot>/unpack-<jobId>).
+    // Skip completely if already completed in a prior partial attempt.
+    if (processingState !== 'recycled' && processingState !== 'already_absent') {
+      try {
+        const processingRootStat = await fs.lstat(settings.processingRoot, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
+          if (err.code === 'ENOENT') return null;
+          throw err;
+        });
+        if (!processingRootStat) {
+          const procVolumeRoot = path.parse(path.resolve(settings.processingRoot)).root;
+          let volumeRootOnline = false;
+          if (procVolumeRoot) {
+            try {
+              const volStat = await fs.stat(procVolumeRoot);
+              volumeRootOnline = volStat.isDirectory();
+            } catch {
+              volumeRootOnline = false;
+            }
+          }
+          if (sourceInboxUnavailable || !volumeRootOnline) {
+            throw new SafeArchiveUnpackError(
+              'PROCESSING_ROOT_UNAVAILABLE: 解包工作根目录所在磁盘或原始包目录当前不可用，已中止清理以免误判残留工作目录状态。',
+              'PROCESSING_ROOT_UNAVAILABLE',
+              409
+            );
+          }
+          processingState = 'already_absent';
+        } else if (processingRootStat.isSymbolicLink() || !processingRootStat.isDirectory()) {
+          throw new SafeArchiveUnpackError(
+            '解包工作根目录不是常规目录，已拒绝清理残留目录。',
+            'RECYCLE_PATH_OUTSIDE_ALLOWED_ROOT',
+            409
+          );
+        } else {
+          const normalizedProcessingRoot = path.normalize(path.resolve(settings.processingRoot));
+          const canonicalProcessingRoot = await canonicalizeLocalIngestPath(normalizedProcessingRoot);
+          const expectedDirName = `unpack-${jobId}`;
+          const targetProcessingDir = path.normalize(path.join(normalizedProcessingRoot, expectedDirName));
+          if (verifiedTargetArchive && this.foldPath(targetProcessingDir) === this.foldPath(verifiedTargetArchive)) {
+            throw new SafeArchiveUnpackError(
+              '残留解包工作目录与原压缩包路径冲突，已拒绝清理。',
+              'RECYCLE_PATH_OUTSIDE_ALLOWED_ROOT',
+              409
+            );
+          }
+
+          const procStat = await fs.lstat(targetProcessingDir, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
+            if (err.code === 'ENOENT') return null;
+            throw err;
+          });
+
+          if (!procStat) {
+            processingState = 'already_absent';
+          } else if (procStat.isSymbolicLink() || !procStat.isDirectory()) {
+            throw new SafeArchiveUnpackError(
+              '残留解包工作目录不是常规目录，已拒绝清理。',
+              'RECYCLE_PATH_OUTSIDE_ALLOWED_ROOT',
+              409
+            );
+          } else {
+            const checkedProc = await assertPathInsideCanonicalLocalIngestRoot(canonicalProcessingRoot, targetProcessingDir, {
+              directChild: true,
+              code: 'RECYCLE_PATH_OUTSIDE_ALLOWED_ROOT',
+              label: 'Processing directory'
+            });
+            const expectedCanonicalProc = path.normalize(path.join(canonicalProcessingRoot, expectedDirName));
+            if (this.foldPath(checkedProc.candidate) !== this.foldPath(expectedCanonicalProc)) {
+              throw new SafeArchiveUnpackError(
+                '残留解包工作目录真实路径与预期不一致，已拒绝清理。',
+                'RECYCLE_PATH_OUTSIDE_ALLOWED_ROOT',
+                409
+              );
+            }
+            await this.recycler.recycle(targetProcessingDir);
+            processingState = 'recycled';
+          }
+        }
+      } catch (error) {
+        processingState = 'failed';
+        const rawMsg = error instanceof Error ? error.message : String(error);
+        processingError = sanitizeCleanupDetailText(rawMsg, knownRoots) || '残留解包工作目录清理失败';
+      }
+    }
+
+    const doneAt = new Date().toISOString();
+    const sourceDone = sourceState === 'recycled' || sourceState === 'already_absent';
+    const processingDone = processingState === 'recycled' || processingState === 'already_absent';
+
+    if (sourceDone && processingDone) {
+      const finalError = sourceState === 'already_absent' ? SOURCE_ARCHIVE_ALREADY_ABSENT_DETAIL : null;
+      runInWriteTransaction(this.db, 'upstream_unpack_cleanup_finalize', () => {
+        this.db
+          .prepare(
+            "UPDATE upstream_unpack_jobs SET cleanup_status = 'recycled', cleanup_error = ?, updated_at = ? WHERE id = ? AND cleanup_status <> 'recycled'"
+          )
+          .run(finalError, doneAt, jobId);
+      });
+    } else {
+      const perSideCap = sourceError && processingError ? 420 : 880;
+      const parts: string[] = [];
+      if (sourceError) {
+        parts.push(sourceError.slice(0, perSideCap));
+      }
+      if (processingError) {
+        const cappedProcError = processingError.slice(0, perSideCap);
+        if (sourceState === 'recycled') {
+          parts.push(`原压缩包已完成回收，但残留解包工作目录清理失败：${cappedProcError}`);
+        } else if (sourceState === 'already_absent') {
+          parts.push(`原压缩包在本次清理前已不存在，且残留解包工作目录清理失败：${cappedProcError}`);
+        } else {
+          parts.push(`残留解包工作目录清理失败：${cappedProcError}`);
+        }
+      }
+      const combinedDetail = parts.join('；') || '清理失败';
+      const persistedError = formatCleanupProgressError(sourceState, processingState, combinedDetail);
+      runInWriteTransaction(this.db, 'upstream_unpack_cleanup_fail', () => {
+        this.db
+          .prepare(
+            "UPDATE upstream_unpack_jobs SET cleanup_status = 'failed', cleanup_error = ?, updated_at = ? WHERE id = ? AND cleanup_status <> 'recycled'"
+          )
+          .run(persistedError, doneAt, jobId);
+      });
+    }
+
+    invalidateUpstreamRadarCache();
     return this.getJob(jobId)!;
   }
 

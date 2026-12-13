@@ -819,26 +819,60 @@ describe.sequential('PR-A local admission efficiency & review experience (A1-A4)
     // Prepare real unpacked directories on Primary waiting root (including mixed-case actual dir name)
     await makeJpeg(path.join(waiting, pCreatorName, 'NO.101 AlphaSet', '001.jpg'));
     await makeJpeg(path.join(waiting, pCreatorName, 'NO.102 BetaSet', '001.jpg'));
+    await makeJpeg(path.join(waiting, pCreatorName, 'NO.103 AmbiguousDup', '001.jpg'));
+    await makeJpeg(path.join(waiting, pCreatorName, 'NO.104 LegacyUnproven', '001.jpg'));
     await makeJpeg(path.join(waiting, v2CreatorName, 'NO.201 CrossVolSet', '001.jpg'));
     // Also place a same-named directory on Vol 2 waiting root (secondary workspace MUST NOT intersect against it!)
     await makeJpeg(path.join(vol2Waiting, v2CreatorName, 'NO.201 CrossVolSet', '001.jpg'));
 
+    const { captureWaitingDirectoryProvenance, writeUpstreamUnpackProvenance } = await import(
+      '../src/services/upstream/safe-archive-unpacker.js'
+    );
     const insertJob = db.prepare(
       `INSERT INTO upstream_unpack_jobs(staging_task_id, subscription_id, entry_id, creator_id, source, source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256, waiting_parent_name, waiting_work_dir_name, status, cleanup_status, created_at, updated_at)
        VALUES(NULL, NULL, NULL, ?, ?, ?, ?, 2048, 1700000000000, 'sha-p2', ?, ?, ?, 'not_ready', ?, ?)`
     );
-    // 1) Duplicate normalized dir rows -> must dedupe to single actual disk name 'NO.101 AlphaSet'
-    //    (case-insensitive on win32, trimmed exact on case-sensitive POSIX filesystems)
-    const duplicateDirVariant = process.platform === 'win32' ? 'no.101 alphaset' : ' NO.101 AlphaSet ';
-    insertJob.run(pCreatorId, 'ecytt', 'R:/inbox/101-a.7z', '101-a.7z', pCreatorName, duplicateDirVariant, 'unpacked', now, now);
-    insertJob.run(pCreatorId, 'ecytt', 'R:/inbox/101-b.7z', '101-b.7z', pCreatorName, 'NO.101 AlphaSet', 'unpacked', now, now);
-    // 2) Second distinct dir for same creator
-    insertJob.run(pCreatorId, 'ecytt', 'R:/inbox/102.7z', '102.7z', pCreatorName, 'NO.102 BetaSet', 'unpacked', now, now);
-    // 3) Stale unpacked job whose dir no longer exists on disk
+    const seedJobWithProvenance = async (
+      cId: number,
+      archivePath: string,
+      archiveName: string,
+      parentName: string,
+      recordedDirName: string,
+      actualDiskDirName: string
+    ) => {
+      const id = Number(
+        insertJob.run(cId, 'ecytt', archivePath, archiveName, parentName, recordedDirName, 'unpacked', now, now)
+          .lastInsertRowid
+      );
+      const prov = await captureWaitingDirectoryProvenance({
+        unpackJobId: id,
+        creatorId: cId,
+        targetVolumeId: 1,
+        waitingRoot: waiting,
+        waitingParentName: parentName,
+        waitingWorkDirName: recordedDirName,
+        targetDirPath: path.join(waiting, parentName, actualDiskDirName),
+        publishedAt: now
+      });
+      writeUpstreamUnpackProvenance(db, prov);
+      return id;
+    };
+
+    // 1) Single verified job with case-folded dir variant on win32 (exact on POSIX, no whitespace trimming)
+    const normalizedDirVariant = process.platform === 'win32' ? 'no.101 alphaset' : 'NO.101 AlphaSet';
+    await seedJobWithProvenance(pCreatorId, 'R:/inbox/101.7z', '101.7z', pCreatorName, normalizedDirVariant, 'NO.101 AlphaSet');
+    // 2) Second distinct verified dir for same creator
+    await seedJobWithProvenance(pCreatorId, 'R:/inbox/102.7z', '102.7z', pCreatorName, 'NO.102 BetaSet', 'NO.102 BetaSet');
+    // 3) Ambiguous duplicate unpacked jobs sharing the same waiting slot -> excluded from ready groups & counted stale
+    await seedJobWithProvenance(pCreatorId, 'R:/inbox/103-a.7z', '103-a.7z', pCreatorName, 'NO.103 AmbiguousDup', 'NO.103 AmbiguousDup');
+    await seedJobWithProvenance(pCreatorId, 'R:/inbox/103-b.7z', '103-b.7z', pCreatorName, 'NO.103 AmbiguousDup', 'NO.103 AmbiguousDup');
+    // 4) Legacy unpacked job without stored provenance -> excluded from ready groups & counted stale
+    insertJob.run(pCreatorId, 'ecytt', 'R:/inbox/104-legacy.7z', '104-legacy.7z', pCreatorName, 'NO.104 LegacyUnproven', 'unpacked', now, now);
+    // 5) Stale unpacked job whose dir no longer exists on disk
     insertJob.run(pCreatorId, 'ecytt', 'R:/inbox/999-missing.7z', '999-missing.7z', pCreatorName, 'NO.999 GhostMissing', 'unpacked', now, now);
-    // 4) Cross-volume creator unpacked on primary waiting root
-    insertJob.run(v2CreatorId, 'ecytt', 'R:/inbox/201.7z', '201.7z', v2CreatorName, 'NO.201 CrossVolSet', 'unpacked', now, now);
-    // 5) Already ingested job must be ignored
+    // 6) Cross-volume creator unpacked on primary waiting root (with valid primary provenance)
+    await seedJobWithProvenance(v2CreatorId, 'R:/inbox/201.7z', '201.7z', v2CreatorName, 'NO.201 CrossVolSet', 'NO.201 CrossVolSet');
+    // 7) Already ingested job must be ignored
     insertJob.run(pCreatorId, 'ecytt', 'R:/inbox/100-done.7z', '100-done.7z', pCreatorName, 'NO.101 AlphaSet', 'ingested', now, now);
 
     // Primary volume workspace: assert zero extra fs.readdir calls beyond waiting root + parent dirs
@@ -853,10 +887,10 @@ describe.sequential('PR-A local admission efficiency & review experience (A1-A4)
     expect(wsPrimary.unpackedReadySummary).toEqual({
       targetVolumeId: 1,
       onOtherVolume: false,
-      pendingJobCount: 5,
+      pendingJobCount: 7,
       creatorCount: 2,
       dirCount: 3,
-      staleJobCount: 1,
+      staleJobCount: 4,
       groups: [
         {
           creatorId: v2CreatorId,
@@ -883,7 +917,7 @@ describe.sequential('PR-A local admission efficiency & review experience (A1-A4)
     expect(wsSecondary.unpackedReadySummary).toEqual({
       targetVolumeId: 1,
       onOtherVolume: true,
-      pendingJobCount: 5,
+      pendingJobCount: 7,
       creatorCount: 2,
       dirCount: 0,
       staleJobCount: 0,

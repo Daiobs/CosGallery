@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,6 +20,8 @@ describe.sequential('M1: zero-sidecar admission fulfillment, assertCreatorIdle i
   let UpstreamRadarService: typeof import('../src/services/upstream/upstream-radar-service.js')['UpstreamRadarService'];
   let UpstreamStagingService: typeof import('../src/services/upstream/upstream-staging-service.js')['UpstreamStagingService'];
   let SafeArchiveUnpacker: typeof import('../src/services/upstream/safe-archive-unpacker.js')['SafeArchiveUnpacker'];
+  let captureWaitingDirectoryProvenance: typeof import('../src/services/upstream/safe-archive-unpacker.js')['captureWaitingDirectoryProvenance'];
+  let writeUpstreamUnpackProvenance: typeof import('../src/services/upstream/safe-archive-unpacker.js')['writeUpstreamUnpackProvenance'];
 
   beforeAll(async () => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-m1-fulfill-'));
@@ -50,7 +53,9 @@ describe.sequential('M1: zero-sidecar admission fulfillment, assertCreatorIdle i
     ({ LocalFolderAdmissionService } = await import('../src/services/local-folder-admission-service.js'));
     ({ UpstreamRadarService } = await import('../src/services/upstream/upstream-radar-service.js'));
     ({ UpstreamStagingService } = await import('../src/services/upstream/upstream-staging-service.js'));
-    ({ SafeArchiveUnpacker } = await import('../src/services/upstream/safe-archive-unpacker.js'));
+    ({ SafeArchiveUnpacker, captureWaitingDirectoryProvenance, writeUpstreamUnpackProvenance } = await import(
+      '../src/services/upstream/safe-archive-unpacker.js'
+    ));
 
     const { ManagedCreatorService } = await import('../src/services/managed-creator-service.js');
     creatorId = new ManagedCreatorService(manager.connection, galleryRoot).create({
@@ -127,7 +132,10 @@ describe.sequential('M1: zero-sidecar admission fulfillment, assertCreatorIdle i
 
     const sourceArchivePath = path.join(unpackInboxRoot, batchRes.batch.id, 'ecytt__SynthCanonicalCreator', options.archiveName);
     await fs.mkdir(path.dirname(sourceArchivePath), { recursive: true });
-    await fs.writeFile(sourceArchivePath, 'synthetic-source-archive-bytes');
+    const sourceArchiveBytes = Buffer.from('synthetic-source-archive-bytes');
+    await fs.writeFile(sourceArchivePath, sourceArchiveBytes);
+    const sourceArchiveStat = await fs.lstat(sourceArchivePath);
+    const sourceArchiveSha256 = createHash('sha256').update(sourceArchiveBytes).digest('hex').toUpperCase();
 
     const workDir = path.join(waitingRoot, 'SynthCanonicalCreator', options.waitingDirName);
     await fs.mkdir(workDir, { recursive: true });
@@ -141,15 +149,42 @@ describe.sequential('M1: zero-sidecar admission fulfillment, assertCreatorIdle i
            staging_task_id, subscription_id, entry_id, creator_id, source,
            source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256,
            waiting_parent_name, waiting_work_dir_name, status, cleanup_status, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, 'ecytt', ?, ?, 30, 1000, 'SHA256SYNTH', 'SynthCanonicalCreator', ?, 'unpacked', 'not_ready', ?, ?)`
+         ) VALUES (?, ?, ?, ?, 'ecytt', ?, ?, ?, ?, ?, 'SynthCanonicalCreator', ?, 'unpacked', 'not_ready', ?, ?)`
       )
-      .run(taskRow.id, subscriptionId, entryId, creatorId, sourceArchivePath, options.archiveName, options.waitingDirName, now, now);
+      .run(
+        taskRow.id,
+        subscriptionId,
+        entryId,
+        creatorId,
+        sourceArchivePath,
+        options.archiveName,
+        sourceArchiveStat.size,
+        Math.trunc(sourceArchiveStat.mtimeMs),
+        sourceArchiveSha256,
+        options.waitingDirName,
+        now,
+        now
+      );
+
+    const unpackJobId = Number(jobRes.lastInsertRowid);
+    const provenance = await captureWaitingDirectoryProvenance({
+      unpackJobId,
+      creatorId,
+      targetVolumeId: 1,
+      waitingRoot,
+      waitingParentName: 'SynthCanonicalCreator',
+      waitingWorkDirName: options.waitingDirName,
+      targetDirPath: workDir,
+      publishedAt: now
+    });
+    writeUpstreamUnpackProvenance(db, provenance);
 
     return {
       entryId,
       stagingTaskId: Number(taskRow.id),
       batchId: batchRes.batch.id,
-      unpackJobId: Number(jobRes.lastInsertRowid),
+      unpackJobId,
+      manifestDigest: provenance.manifestDigest,
       sourceArchivePath,
       workDir
     };
@@ -194,7 +229,8 @@ describe.sequential('M1: zero-sidecar admission fulfillment, assertCreatorIdle i
       entryId: seeded.entryId,
       source: 'ecytt',
       sourceOrder: 291,
-      entryTitle: 'Original Snapshot Name'
+      entryTitle: 'Original Snapshot Name',
+      manifestDigest: seeded.manifestDigest
     });
 
     await expect(

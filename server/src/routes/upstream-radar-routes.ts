@@ -322,6 +322,15 @@ export function createUpstreamRadarRouter(
     }
   );
 
+  router.post(
+    '/staging/tasks/resolve-intent',
+    libraryManage,
+    guardPersistentWrite('resolve unresolved upstream staging save intent'),
+    (req, res) => {
+      res.json(currentStaging().resolveUnresolvedIntentTasks(req.body));
+    }
+  );
+
   router.get('/staging/deliveries', settingsRead, (req, res) => {
     const source =
       typeof req.query.source === 'string' && req.query.source.trim()

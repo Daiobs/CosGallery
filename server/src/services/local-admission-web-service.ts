@@ -62,6 +62,14 @@ import {
 import { buildSimulatedTopologyV2 } from './volume-rebind-core.js';
 import { sanitizeHostPathsInMessage } from '../utils/path-sanitization.js';
 import {
+  batchReadUpstreamUnpackProvenance,
+  computeWaitingManifestSummaryFromEntries,
+  computeWaitingRootKey,
+  normalizeWaitingDirLookupKey,
+  readUpstreamUnpackProvenance,
+  verifyWaitingProvenanceRecord
+} from './upstream/safe-archive-unpacker.js';
+import {
   formatOwnerTokenWithIdentity,
   getCurrentProcessIdentity,
   isLockOwnerAlive,
@@ -115,7 +123,7 @@ type Summary = {key:string;sourceRelativePath:string;targetPath:string;displayTi
   reviewIssues?:('title_exact'|'title_similar'|'multiple_candidates'|'existing_path'|'target_conflict'|'structure'|'read_error'|'batch_candidate')[];candidatesTruncated?:boolean;
   peerCandidates?:AdmissionPeerCandidate[];peerCandidatesTruncated?:boolean;peerClusterId?:string;mediaManifestSignature?:string|null;
   structureWarnings?:string[];structureSummary?:AdmissionStructureSummary;needsBoundaryReview?:boolean;previewSamples?:AdmissionPreviewSamples;reviewFingerprint?:string;
-  upstreamOrigin?:AdmissionUpstreamOrigin};
+  upstreamOrigin?:AdmissionUpstreamOrigin;upstreamOriginNotice?:string};
 export interface SuspectedAdvertisementCandidate {
   filename: string;
   normalizedFilename: string;
@@ -133,7 +141,7 @@ export interface SuspectedAdvertisementCandidate {
   };
 }
 type PreparedPreview={id:string;scope:z.infer<typeof webPreviewSchema>;inputRoot:string;context:Context;items:{summary:Summary;preview:PreviewItem|null}[];titleCandidates:LocalAdmissionTitleCandidates};
-type PreparedExecution={batch:Batch;request:z.infer<typeof webExecuteSchema>;plan:AdmissionPlan|null;saved:Record<string,unknown>[];adMatcher:AdvertisementRuleMatcher};
+type PreparedExecution={batch:Batch;request:z.infer<typeof webExecuteSchema>;plan:AdmissionPlan|null;saved:Record<string,unknown>[];adMatcher:AdvertisementRuleMatcher;strippedOriginNotices:Map<string,string>};
 type Collection={id:string;state:string;created_at:string;updated_at:string;confirmed_json:string|null;error:string|null;owner_pid:number|null;owner_token:string|null};
 const advertisementRulesVersion=6;
 const legacyScopeReviewReason='旧预览未记录父目录完整范围，请核对新发现目录是否属于本批作品';
@@ -989,12 +997,14 @@ export class LocalAdmissionWebService {
       items
     };
   }
-  private buildUnpackedReadySummary(options: {
+  private async buildUnpackedReadySummary(options: {
     volumeId: number;
+    waitingRoot?: string;
+    waitingRootKey?: string;
     pendingSubdirsByParent?: ReadonlyMap<string, string[]>;
     owningVolumeByCreatorId?: ReadonlyMap<number, number>;
     volSummaryById?: ReadonlyMap<number, { displayName: string }>;
-  }): AdmissionUnpackedReadySummary | undefined {
+  }): Promise<AdmissionUnpackedReadySummary | undefined> {
     if (!tableExists(this.db, 'upstream_unpack_jobs')) {
       return undefined;
     }
@@ -1023,6 +1033,15 @@ export class LocalAdmissionWebService {
       };
     }
 
+    type UnpackedSummaryRow = {
+      id: number;
+      creator_id: number;
+      creator_name: string;
+      source: string;
+      waiting_parent_name: string;
+      waiting_work_dir_name: string;
+    };
+
     const rows = this.db
       .prepare(
         `SELECT j.id, j.creator_id, c.canonical_name AS creator_name, j.source,
@@ -1034,21 +1053,14 @@ export class LocalAdmissionWebService {
            AND j.waiting_work_dir_name IS NOT NULL AND trim(j.waiting_work_dir_name) != ''
          ORDER BY j.id ASC`
       )
-      .all() as Array<{
-      id: number;
-      creator_id: number;
-      creator_name: string;
-      source: string;
-      waiting_parent_name: string;
-      waiting_work_dir_name: string;
-    }>;
+      .all() as UnpackedSummaryRow[];
 
     // Reuse already-read pendingSubdirsByParent (zero extra fs.readdir).
     const parentActualByKey = new Map<string, string>();
     const subdirActualByParentKey = new Map<string, Map<string, string>>();
     if (options.pendingSubdirsByParent) {
       for (const [parentName, subdirs] of options.pendingSubdirsByParent.entries()) {
-        const pKey = dirLookupKey(parentName);
+        const pKey = normalizeWaitingDirLookupKey(parentName);
         if (!parentActualByKey.has(pKey)) parentActualByKey.set(pKey, parentName);
         let subMap = subdirActualByParentKey.get(pKey);
         if (!subMap) {
@@ -1056,13 +1068,31 @@ export class LocalAdmissionWebService {
           subdirActualByParentKey.set(pKey, subMap);
         }
         for (const subName of subdirs) {
-          const dKey = dirLookupKey(subName);
+          const dKey = normalizeWaitingDirLookupKey(subName);
           if (!subMap.has(dKey)) subMap.set(dKey, subName);
         }
       }
     }
 
-    const seenNormalizedDirs = new Set<string>();
+    // Group by (creator_id, parentKey, workDirKey) so ambiguous duplicate unpacked jobs NEVER appear verified.
+    const rowsBySlot = new Map<string, { pKey: string; dKey: string; rows: UnpackedSummaryRow[] }>();
+    for (const row of rows) {
+      const pKey = normalizeWaitingDirLookupKey(row.waiting_parent_name);
+      const dKey = normalizeWaitingDirLookupKey(row.waiting_work_dir_name);
+      const slotKey = `${row.creator_id}::${pKey}::${dKey}`;
+      const existing = rowsBySlot.get(slotKey);
+      if (existing) {
+        existing.rows.push(row);
+      } else {
+        rowsBySlot.set(slotKey, { pKey, dKey, rows: [row] });
+      }
+    }
+
+    const provenanceByJobId = batchReadUpstreamUnpackProvenance(
+      this.db,
+      rows.map((r) => Number(r.id))
+    );
+
     const groupMap = new Map<
       string,
       {
@@ -1075,17 +1105,53 @@ export class LocalAdmissionWebService {
     >();
     let staleJobCount = 0;
 
-    for (const row of rows) {
-      const pKey = dirLookupKey(row.waiting_parent_name.trim());
-      const dKey = dirLookupKey(row.waiting_work_dir_name.trim());
-      const actualParent = parentActualByKey.get(pKey);
-      const actualDir = actualParent ? subdirActualByParentKey.get(pKey)?.get(dKey) : undefined;
-      if (!actualParent || !actualDir) {
+    for (const slot of rowsBySlot.values()) {
+      if (slot.rows.length > 1) {
+        // Multiple unpacked jobs share the same waiting slot: ambiguous, never advertise as verified.
+        staleJobCount += slot.rows.length;
+        continue;
+      }
+      const row = slot.rows[0]!;
+      const actualParent = parentActualByKey.get(slot.pKey);
+      const actualDir = actualParent ? subdirActualByParentKey.get(slot.pKey)?.get(slot.dKey) : undefined;
+      if (!actualParent || !actualDir || !options.waitingRoot || !options.waitingRootKey) {
         staleJobCount += 1;
         continue;
       }
 
-      const groupKey = `${row.creator_id}::${pKey}`;
+      const provenance = provenanceByJobId.get(Number(row.id));
+      if (!provenance) {
+        // Legacy unpacked job without publish provenance: allow pure local admission via normal tree, never claim verified.
+        staleJobCount += 1;
+        continue;
+      }
+
+      // O(1) directory inode stat (zero fs.readdir) catches same-name replaced directories & switched roots.
+      const dirStat = await fs
+        .lstat(path.join(options.waitingRoot, actualParent, actualDir), { bigint: true })
+        .catch(() => null);
+      if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        staleJobCount += 1;
+        continue;
+      }
+
+      const verification = verifyWaitingProvenanceRecord({
+        provenance,
+        expectedJobId: Number(row.id),
+        expectedCreatorId: Number(row.creator_id),
+        expectedVolumeId: options.volumeId,
+        expectedWaitingRootKey: options.waitingRootKey,
+        expectedParentName: actualParent,
+        expectedWorkDirName: actualDir,
+        expectedDirDev: String(dirStat.dev),
+        expectedDirIno: String(dirStat.ino)
+      });
+      if (!verification.ok) {
+        staleJobCount += 1;
+        continue;
+      }
+
+      const groupKey = `${row.creator_id}::${slot.pKey}`;
       let group = groupMap.get(groupKey);
       if (!group) {
         group = {
@@ -1100,12 +1166,7 @@ export class LocalAdmissionWebService {
       if (row.source && row.source.trim()) {
         group.sources.add(row.source.trim());
       }
-
-      const dedupeKey = `${row.creator_id}::${pKey}::${dKey}`;
-      if (!seenNormalizedDirs.has(dedupeKey)) {
-        seenNormalizedDirs.add(dedupeKey);
-        group.directories.push(actualDir);
-      }
+      group.directories.push(actualDir);
     }
 
     const groups: AdmissionUnpackedReadyGroup[] = [...groupMap.values()]
@@ -1170,7 +1231,7 @@ export class LocalAdmissionWebService {
         || (appConfig.nodeEnv === 'test' && primaryVol != null && !same(primaryVol.volume.root_path, this.galleryRoot)));
     if(selectedSummary&&!selectedSummary.canDirectWebIngest&&!isLegacyTestPrimary){
       const unpackedReadySummary=selectedSummary.id!==PRIMARY_VOLUME_ID
-        ? this.buildUnpackedReadySummary({volumeId:selectedSummary.id})
+        ? await this.buildUnpackedReadySummary({volumeId:selectedSummary.id})
         : undefined;
       return {
         ...baseSettings,
@@ -1323,8 +1384,10 @@ export class LocalAdmissionWebService {
         };
       }
     }
-    const unpackedReadySummary=this.buildUnpackedReadySummary({
+    const unpackedReadySummary=await this.buildUnpackedReadySummary({
       volumeId:volCtx.volumeId,
+      waitingRoot:canonicalRoot,
+      waitingRootKey:computeWaitingRootKey(canonicalRoot),
       pendingSubdirsByParent,
       owningVolumeByCreatorId,
       volSummaryById
@@ -1478,7 +1541,14 @@ export class LocalAdmissionWebService {
     const id=randomUUID(),items:{summary:Summary;preview:PreviewItem|null}[]=[];let creatorDirectory='';
     const adMatcher=loadAdvertisementRulesSnapshot(this.db);
     const titleCandidates=new LocalAdmissionTitleCandidates(this.db,scope.creatorId);
-    const upstreamOriginsByWorkDir=new Map<string,AdmissionUpstreamOrigin>();
+    const canonicalWaitingRoot=await canonicalizeLocalIngestPath(root);
+    const currentWaitingRootKey=computeWaitingRootKey(canonicalWaitingRoot);
+    type UnpackCandidateRow={
+      id:number;staging_task_id:number|null;subscription_id:number|null;entry_id:number|null;source:string;
+      waiting_parent_name:string;waiting_work_dir_name:string;source_order:number|null;entry_title:string|null;
+    };
+    const unpackCandidatesByWorkDir=new Map<string,UnpackCandidateRow[]>();
+    const candidateJobIds:number[]=[];
     if(tableExists(this.db,'upstream_unpack_jobs')){
       const unpackRows=this.db.prepare(
         `SELECT j.id, j.staging_task_id, j.subscription_id, j.entry_id, j.source,
@@ -1489,26 +1559,18 @@ export class LocalAdmissionWebService {
          WHERE j.creator_id = ? AND j.status = 'unpacked'
            AND j.waiting_parent_name IS NOT NULL AND j.waiting_work_dir_name IS NOT NULL
          ORDER BY j.id DESC`
-      ).all(scope.creatorId) as Array<{
-        id:number;staging_task_id:number|null;subscription_id:number|null;entry_id:number|null;source:string;
-        waiting_parent_name:string;waiting_work_dir_name:string;source_order:number|null;entry_title:string|null;
-      }>;
+      ).all(scope.creatorId) as UnpackCandidateRow[];
+      const targetParentKey=normalizeWaitingDirLookupKey(scope.parent);
       for(const row of unpackRows){
-        if(dirLookupKey(row.waiting_parent_name)!==dirLookupKey(scope.parent))continue;
-        const workKey=dirLookupKey(row.waiting_work_dir_name);
-        if(!upstreamOriginsByWorkDir.has(workKey)){
-          upstreamOriginsByWorkDir.set(workKey,{
-            unpackJobId:Number(row.id),
-            stagingTaskId:row.staging_task_id==null?null:Number(row.staging_task_id),
-            subscriptionId:row.subscription_id==null?null:Number(row.subscription_id),
-            entryId:row.entry_id==null?null:Number(row.entry_id),
-            source:row.source,
-            sourceOrder:row.source_order==null?null:Number(row.source_order),
-            entryTitle:row.entry_title??null
-          });
-        }
+        if(normalizeWaitingDirLookupKey(row.waiting_parent_name)!==targetParentKey)continue;
+        const workKey=normalizeWaitingDirLookupKey(row.waiting_work_dir_name);
+        const bucket=unpackCandidatesByWorkDir.get(workKey);
+        if(bucket)bucket.push(row);
+        else unpackCandidatesByWorkDir.set(workKey,[row]);
+        candidateJobIds.push(Number(row.id));
       }
     }
+    const provenanceByJobId=batchReadUpstreamUnpackProvenance(this.db,candidateJobIds);
     const choiceCache=new Map<number,AdmissionWorkChoice|null>();
     const getChoice=(workId:number)=>{if(!choiceCache.has(workId))choiceCache.set(workId,this.workChoice(workId,scope.creatorId));return choiceCache.get(workId);};
     for(const name of scope.directories){
@@ -1542,7 +1604,52 @@ export class LocalAdmissionWebService {
         if(warnings.length)reviewIssues.push('structure');
         const group:Summary['group']=warnings.length||item.review.conflicts.length||matching.length>1?'D':item.review.existingRelations.length?'C':
           candidates.length===1?(candidates[0]!.matchEvidence.level==='exact'?'B':'C'):'A';
-        const upstreamOrigin=upstreamOriginsByWorkDir.get(dirLookupKey(name));
+        let upstreamOrigin:AdmissionUpstreamOrigin|undefined;
+        let upstreamOriginNotice:string|undefined;
+        const matchedUnpackJobs=unpackCandidatesByWorkDir.get(normalizeWaitingDirLookupKey(name))??[];
+        if(matchedUnpackJobs.length>1){
+          // Ambiguous duplicate unpacked jobs sharing the same waiting directory slot:
+          // refuse automatic origin inheritance; allow pure local admission & preserve archives/radar.
+          upstreamOriginNotice='检测到多条同目录名的未核销解包记录，已拒绝自动继承上游来源；按纯本地目录收录，原压缩包与上游雷达条目将保留供人工核对。';
+        }else if(matchedUnpackJobs.length===1){
+          const row=matchedUnpackJobs[0]!;
+          const provenance=provenanceByJobId.get(Number(row.id));
+          if(!provenance){
+            // Legacy unpacked job without publish provenance: never fabricate proof from current files.
+            upstreamOriginNotice='该目录对应的历史解包记录缺少落盘证明，已按纯本地目录收录并保留原压缩包与上游雷达条目。';
+          }else{
+            const sourceDirStat=await fs.lstat(path.join(inputRoot,name),{bigint:true});
+            const manifestSummary=computeWaitingManifestSummaryFromEntries(item.manifest);
+            const verification=verifyWaitingProvenanceRecord({
+              provenance,
+              expectedJobId:Number(row.id),
+              expectedCreatorId:scope.creatorId,
+              expectedVolumeId:volCtx.volumeId,
+              expectedWaitingRootKey:currentWaitingRootKey,
+              expectedParentName:scope.parent,
+              expectedWorkDirName:name,
+              expectedDirDev:String(sourceDirStat.dev),
+              expectedDirIno:String(sourceDirStat.ino),
+              expectedManifest:manifestSummary
+            });
+            if(verification.ok){
+              upstreamOrigin={
+                unpackJobId:Number(row.id),
+                stagingTaskId:row.staging_task_id==null?null:Number(row.staging_task_id),
+                subscriptionId:row.subscription_id==null?null:Number(row.subscription_id),
+                entryId:row.entry_id==null?null:Number(row.entry_id),
+                source:row.source,
+                sourceOrder:row.source_order==null?null:Number(row.source_order),
+                entryTitle:row.entry_title??null,
+                manifestDigest:provenance.manifestDigest
+              };
+            }else if(verification.reason==='root_mismatch'){
+              upstreamOriginNotice='解包记录所属等待区或存储卷与当前目录不一致，已按纯本地目录收录并保留原压缩包与上游雷达条目。';
+            }else{
+              upstreamOriginNotice='当前目录内容或目录身份与解包落盘证明不一致，已按纯本地目录收录并保留原压缩包与上游雷达条目。';
+            }
+          }
+        }
         items.push({preview:item,summary:{key:item.key,sourceRelativePath:name,targetPath:item.targetPath,displayTitle:item.displayTitle,group,
           summary:{...item.review.summary,netImages:structure.netImages,adImages:structure.adImages,adOther:structure.adOther,netBytes:structure.netBytes},
           candidates,candidatesTruncated,reviewIssues,conflicts:item.review.conflicts,ads:advertisementCandidates(item.manifest,adMatcher),
@@ -1550,6 +1657,7 @@ export class LocalAdmissionWebService {
           mediaManifestSignature:computeMediaManifestSignature(item.manifest,adMatcher),
           structureSummary:structure.structureSummary,
           ...(upstreamOrigin?{upstreamOrigin}:{}),
+          ...(upstreamOriginNotice?{upstreamOriginNotice}:{}),
           ...(warnings.length?{structureWarnings:warnings,needsBoundaryReview:true}:{})}});
       } catch(e) {items.push({preview:null,summary:{key:randomUUID(),sourceRelativePath:name,targetPath:'',displayTitle:name,group:'D',
         summary:{images:0,videos:0,other:0,bytes:0,netImages:0,adImages:0,adOther:0,netBytes:0},candidates:[],reviewIssues:['read_error'],candidatesTruncated:false,conflicts:[message(e)],ads:[]}});}
@@ -2484,6 +2592,79 @@ export class LocalAdmissionWebService {
     const selected=saved.filter(s=>!['skip','defer'].includes(actions.get(String(s.item_key))!.action));
     this.assertNotCompletedLater(id,selected.map(row=>String(row.item_key)));
     await this.validateRoot(volCtx.waitingRoot,volCtx.galleryRoot);await strictDirectory(batch.input_root);this.creator(batch.creator_id);
+    const canonicalWaitingRoot=await canonicalizeLocalIngestPath(volCtx.waitingRoot);
+    const currentWaitingRootKey=computeWaitingRootKey(canonicalWaitingRoot);
+    const strippedOriginNotices=new Map<string,string>();
+    const verifyOriginForPlan=(
+      origin:AdmissionUpstreamOrigin|undefined,
+      previewItem:PreviewItem
+    ):{origin?:AdmissionUpstreamOrigin;strippedNotice?:string}=>{
+      if(!origin)return {};
+      if(!tableExists(this.db,'upstream_unpack_jobs')){
+        return {strippedNotice:'确认执行前解包记录表不可用，已取消自动上游核销并按纯本地目录收录，原压缩包与上游雷达条目已保留。'};
+      }
+      const jobRow=this.db.prepare(
+        `SELECT id, staging_task_id, subscription_id, entry_id, creator_id, source, status,
+                waiting_parent_name, waiting_work_dir_name
+         FROM upstream_unpack_jobs WHERE id = ?`
+      ).get(origin.unpackJobId) as {
+        id:number;staging_task_id:number|null;subscription_id:number|null;entry_id:number|null;
+        creator_id:number;source:string;status:string;waiting_parent_name:string|null;waiting_work_dir_name:string|null;
+      }|undefined;
+      if(!jobRow||jobRow.status!=='unpacked'||Number(jobRow.creator_id)!==batch.creator_id){
+        return {strippedNotice:'确认执行前对应解包记录状态或归属已变更，已取消自动上游核销并按纯本地目录收录，原压缩包与上游雷达条目已保留。'};
+      }
+      const jobEntryId=jobRow.entry_id==null?null:Number(jobRow.entry_id);
+      const jobSubscriptionId=jobRow.subscription_id==null?null:Number(jobRow.subscription_id);
+      const jobStagingTaskId=jobRow.staging_task_id==null?null:Number(jobRow.staging_task_id);
+      if(
+        jobRow.source.toLowerCase()!==origin.source.toLowerCase()||
+        (origin.entryId!==undefined&&origin.entryId!==jobEntryId)||
+        (origin.subscriptionId!==undefined&&origin.subscriptionId!==jobSubscriptionId)||
+        (origin.stagingTaskId!==undefined&&origin.stagingTaskId!==jobStagingTaskId)
+      ){
+        return {strippedNotice:'确认执行前解包记录绑定身份不一致，已取消自动上游核销并按纯本地目录收录，原压缩包与上游雷达条目已保留。'};
+      }
+      const expectedParentKey=normalizeWaitingDirLookupKey(context.parent);
+      const expectedWorkKey=normalizeWaitingDirLookupKey(previewItem.sourceRelativePath);
+      const slotMatches=(this.db.prepare(
+        `SELECT id, waiting_parent_name, waiting_work_dir_name
+         FROM upstream_unpack_jobs
+         WHERE creator_id = ? AND status = 'unpacked'
+           AND waiting_parent_name IS NOT NULL AND waiting_work_dir_name IS NOT NULL`
+      ).all(batch.creator_id) as Array<{id:number;waiting_parent_name:string;waiting_work_dir_name:string}>).filter(
+        r=>normalizeWaitingDirLookupKey(r.waiting_parent_name)===expectedParentKey&&normalizeWaitingDirLookupKey(r.waiting_work_dir_name)===expectedWorkKey
+      );
+      if(slotMatches.length>1){
+        return {strippedNotice:'确认执行前检测到多条同目录名的未核销解包记录，已取消自动上游核销并按纯本地目录收录，原压缩包与上游雷达条目已保留供人工核对。'};
+      }
+      if(slotMatches.length!==1||Number(slotMatches[0]!.id)!==Number(jobRow.id)){
+        return {strippedNotice:'确认执行前解包记录与当前等待区目录不再唯一对应，已取消自动上游核销并按纯本地目录收录，原压缩包与上游雷达条目已保留。'};
+      }
+      const provenance=readUpstreamUnpackProvenance(this.db,Number(jobRow.id));
+      if(!provenance){
+        return {strippedNotice:'确认执行前解包记录缺少有效落盘证明，已取消自动上游核销并按纯本地目录收录，原压缩包与上游雷达条目已保留。'};
+      }
+      const verification=verifyWaitingProvenanceRecord({
+        provenance,
+        expectedJobId:Number(jobRow.id),
+        expectedCreatorId:batch.creator_id,
+        expectedVolumeId:volCtx.volumeId,
+        expectedWaitingRootKey:currentWaitingRootKey,
+        expectedParentName:context.parent,
+        expectedWorkDirName:previewItem.sourceRelativePath,
+        expectedManifest:computeWaitingManifestSummaryFromEntries(previewItem.manifest),
+        ...(origin.manifestDigest!==undefined?{expectedOriginManifestDigest:origin.manifestDigest}:{})
+      });
+      if(!verification.ok){
+        return {
+          strippedNotice:verification.reason==='root_mismatch'
+            ?'确认执行前解包记录所属等待区或存储卷与当前目录不一致，已取消自动上游核销并按纯本地目录收录，原压缩包与上游雷达条目已保留。'
+            :'确认执行前解包落盘证明校验未通过，已取消自动上游核销并按纯本地目录收录，原压缩包与上游雷达条目已保留。'
+        };
+      }
+      return {origin};
+    };
     const visited=new Set<string>();const visiting=new Set<string>();
     const add=(key:string)=>{
       if(visited.has(key))return;if(visiting.has(key))throw new AdmissionWebError('同套引用不能形成循环');visiting.add(key);
@@ -2516,7 +2697,9 @@ export class LocalAdmissionWebService {
       });
       const {review,...base}=preview;
       const savedSummary=row.summary_json?(JSON.parse(String(row.summary_json)) as Summary):null;
-      const upstreamOrigin=savedSummary?.upstreamOrigin;
+      const checkedOrigin=verifyOriginForPlan(savedSummary?.upstreamOrigin,preview);
+      const upstreamOrigin=checkedOrigin.origin;
+      if(checkedOrigin.strippedNotice)strippedOriginNotices.set(key,checkedOrigin.strippedNotice);
       items.push({...base,identity,displayTitle:title,reason,localOnly:false,acceptExistingVersion:request.acceptExistingVersion,primary:action.primary,approvedAds:action.approvedAds,acceptVersions,...(upstreamOrigin?{upstreamOrigin}:{})});
       visiting.delete(key);visited.add(key);
     };
@@ -2526,7 +2709,7 @@ export class LocalAdmissionWebService {
     const plan=items.length?admissionPlanSchema.parse({version:1,planId:id,confirmed:true,creatorId:batch.creator_id,inputRoot:batch.input_root,galleryRoot:volCtx.galleryRoot,creatorDirectory:context.creatorDirectory,
       ...(volCtx.volumeId&&volCtx.volumeUuid?{targetVolumeId:volCtx.volumeId,targetVolumeUuid:volCtx.volumeUuid}:{}),
       ...(batch.source_evidence_id?{sourceEvidenceId:batch.source_evidence_id}:{}),...(request.advertisementDisposition?{advertisementDisposition:request.advertisementDisposition}:{}),items}):null;
-    return {batch,request,plan,saved,adMatcher};
+    return {batch,request,plan,saved,adMatcher,strippedOriginNotices};
   }
   private assertPreparedCurrent(prepared:PreparedExecution) {
     const {batch,plan}=prepared,current=this.row(batch.id),context=JSON.parse(batch.context_json) as Context;
@@ -2541,7 +2724,7 @@ export class LocalAdmissionWebService {
       if(item.acceptVersions.some(a=>context.sourceFacts[String(a.sourceWorkId)]!==this.sourceFact(a.sourceWorkId)))throw new AdmissionWebError('准备期间来源或任务已变化，请重新预览');
     }
   }
-  private saveExecution({batch,request,plan,saved,adMatcher}:PreparedExecution,token:string) {
+  private saveExecution({batch,request,plan,saved,adMatcher,strippedOriginNotices}:PreparedExecution,token:string) {
       const id=batch.id,items=plan?.items??[];
       const changed=this.db.prepare("UPDATE local_admission_web_batches SET confirmed_json=?,state=?,owner_pid=?,owner_token=?,updated_at=?,error=NULL WHERE id=? AND state='draft' AND confirmed_json IS NULL")
         .run(JSON.stringify(plan??{skippedAll:true}),plan?'queued':'completed',plan?process.pid:null,plan?token:null,now(),id);
@@ -2551,6 +2734,11 @@ export class LocalAdmissionWebService {
         const confirmed=items.find(i=>i.key===a.key);
         if(confirmed){
           summary.displayTitle=confirmed.displayTitle;
+          if(!confirmed.upstreamOrigin){
+            delete summary.upstreamOrigin;
+            const strippedNotice=strippedOriginNotices.get(a.key);
+            if(strippedNotice)summary.upstreamOriginNotice=strippedNotice;
+          }
           recomputeDraftSummaryWithAdRules(summary,confirmed.manifest,adMatcher);
         }
         this.db.prepare('UPDATE local_admission_web_items SET action=?,summary_json=? WHERE batch_id=? AND item_key=?').run(a.action,JSON.stringify(summary),id,a.key);
