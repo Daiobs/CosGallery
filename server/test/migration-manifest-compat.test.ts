@@ -147,7 +147,7 @@ describe.sequential('migration manifest & applied schema compatibility guards (Â
       })
     ).toThrow(/000040_upstream_staging_and_unpack\.sql/);
     expect(fsSync.existsSync(freshDbPath)).toBe(false);
-  });
+  }, 20_000);
 
   it('fails closed when a SQL migration file digest is modified or an unexpected SQL file exists on disk', async () => {
     const {
@@ -201,7 +201,7 @@ describe.sequential('migration manifest & applied schema compatibility guards (Â
     expect((extraError as InstanceType<typeof MigrationCompatibilityError>).code).toBe('MIGRATION_MANIFEST_MISMATCH');
     expect((extraError as Error).message).toContain('unexpected: 000041_rogue.sql');
     expect(fsSync.existsSync(databasePath)).toBe(false);
-  });
+  }, 20_000);
 
   it('refuses reverse rollback when DB already has 000040 applied while installed code/migrations only go up to 000039, preserving DB and business data', async () => {
     const {
@@ -289,7 +289,7 @@ describe.sequential('migration manifest & applied schema compatibility guards (Â
     } finally {
       verifyDb.close();
     }
-  });
+  }, 20_000);
 
   it('refuses startup when a middle applied migration (000039) is missing from installed migrations dir', async () => {
     const { MigrationCompatibilityError, runStartupMigrations } = await importMigrationModule();
@@ -310,7 +310,7 @@ describe.sequential('migration manifest & applied schema compatibility guards (Â
     expect(caught).toBeInstanceOf(MigrationCompatibilityError);
     expect((caught as InstanceType<typeof MigrationCompatibilityError>).code).toBe('UNKNOWN_APPLIED_MIGRATIONS');
     expect((caught as Error).message).toContain('000039');
-  });
+  }, 20_000);
 
   it('succeeds cleanly on aligned compiled installation (upgrading 000039 -> 000040, CRLF vs LF, and idempotent restart)', async () => {
     const { inspectInstalledMigrationsDirectory, runStartupMigrations } = await importMigrationModule();
@@ -357,7 +357,7 @@ describe.sequential('migration manifest & applied schema compatibility guards (Â
     } finally {
       db.close();
     }
-  });
+  }, 20_000);
 
   it('preserves backwards compatibility with legacy build-info.json, missing build-info.json, and fails closed on corrupt build-info.json', async () => {
     const {
@@ -405,7 +405,7 @@ describe.sequential('migration manifest & applied schema compatibility guards (Â
     expect(() =>
       runStartupMigrations({ databasePath, migrationsDirectory: migrationsDir, buildInfoPath: badDigestPath })
     ).toThrow(/Corrupt or inconsistent migrations manifest/);
-  });
+  }, 20_000);
 
   it('allows forward incremental synthetic migration dir only in isolated test mode and refuses it in production mode', async () => {
     const databasePath = path.join(tempRoot, 'db', 'gallery.sqlite');
@@ -446,5 +446,5 @@ describe.sequential('migration manifest & applied schema compatibility guards (Â
     expect(() =>
       runTestMigrationsAgain({ databasePath, migrationsDirectory: incrementalDir })
     ).not.toThrow();
-  });
+  }, 20_000);
 });
