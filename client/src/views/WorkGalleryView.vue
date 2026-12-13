@@ -125,7 +125,7 @@
       :work-id="work.canonicalWorkId"
       :creator-id="canonicalId"
       mode="trash"
-      @close="removalOpen = false"
+      @close="handleWorkRemovalDialogClose"
       @changed="handleCanonicalWorkRemoved"
     />
   </section>
@@ -137,6 +137,7 @@ import { useI18n } from 'vue-i18n';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 
 import { fetchCanonicalCreator, fetchCanonicalCreatorWork, fetchImage, fetchFolder } from '../api/gallery';
+import type { WorkRemovalResult } from '../api/work-removal';
 import { RequestError } from '../api/http';
 import { useJustifiedAlbumGridPreference } from '../composables/useJustifiedAlbumGridPreference';
 import CollectionBookmark from '../components/CollectionBookmark.vue';
@@ -170,6 +171,8 @@ const canonicalCreatorName = ref<string | null>(null);
 const moreMenuOpen = ref(false);
 const moreMenuRef = ref<HTMLElement | null>(null);
 const removalOpen = ref(false);
+const pendingRemovalRefresh = ref(false);
+let unmounted = false;
 let loadToken = 0;
 let nameToken = 0;
 const VIRTUALIZE_ITEM_THRESHOLD = 60;
@@ -358,12 +361,30 @@ function toggleWorkLike() {
 }
 function openWorkRemoval() {
   moreMenuOpen.value = false;
+  pendingRemovalRefresh.value = false;
   removalOpen.value = true;
 }
-async function handleCanonicalWorkRemoved() {
+function handleWorkRemovalDialogClose() {
   removalOpen.value = false;
-  await refreshLibraryAfterRemoval().catch(() => {});
-  await router.replace(backRoute.value);
+  if (pendingRemovalRefresh.value) {
+    pendingRemovalRefresh.value = false;
+    void loadWork();
+  }
+}
+async function handleCanonicalWorkRemoved(result?: WorkRemovalResult) {
+  if (!result || result.state === 'completed') {
+    removalOpen.value = false;
+    pendingRemovalRefresh.value = false;
+    await refreshLibraryAfterRemoval().catch(() => {});
+    if (!unmounted) {
+      await router.replace(backRoute.value);
+    }
+    return;
+  }
+  // Keep the dialog open for non-completed states (recovery_pending / cleanup_pending / committed / failed)
+  // so the user can inspect the exact status and operationId before dismissing.
+  pendingRemovalRefresh.value = true;
+  void refreshLibraryAfterRemoval().catch(() => {});
 }
 function onOutsideMoreMenu(event: Event) {
   if (!moreMenuOpen.value) return;
@@ -447,6 +468,9 @@ async function loadCreatorName(creatorId: number, token: number) {
 async function loadWork() {
   const token = ++loadToken;
   nameToken += 1;
+  moreMenuOpen.value = false;
+  removalOpen.value = false;
+  pendingRemovalRefresh.value = false;
   canonicalCreatorName.value = null;
   work.value = null;
   error.value = null;
@@ -514,6 +538,7 @@ watch(() => [authStore.authenticated, authStore.role, appStore.stats?.indexedPos
     void loadWork();
   });
 onBeforeUnmount(() => {
+  unmounted = true;
   loadToken += 1;
   nameToken += 1;
   window.removeEventListener('keydown', onEscape);

@@ -274,6 +274,8 @@ const workTrashCount = ref(0);
 const mediaTrashCount = ref(0);
 const hasPrimaryTrashItems = computed(() => workTrashCount.value > 0 || mediaTrashCount.value > 0);
 function trashChanged() {
+  actionError.value = null;
+  itemErrorKeys.value = {};
   void trashStore.loadInitial(true);
   void workTrash.value?.reload();
   void mediaTrash.value?.reload();

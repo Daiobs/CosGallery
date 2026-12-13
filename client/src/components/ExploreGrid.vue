@@ -17,6 +17,7 @@
         <span
           v-if="carouselCount(item) > 1"
           class="explore-grid__count-badge"
+          :class="{ 'explore-grid__count-badge--below-video': item.mediaType === 'video' && Boolean(item.durationMs) }"
           :aria-label="t('explore.carouselCountAria', { count: carouselCount(item) })"
           data-test="carousel-count-badge"
         >
@@ -151,6 +152,10 @@ function handleImageNavigation(event: MouseEvent, item: FeedItem, navigate: () =
   line-height: 1.25;
   pointer-events: none;
   backdrop-filter: blur(4px);
+}
+
+.explore-grid__count-badge--below-video {
+  top: 2.05rem;
 }
 
 .explore-grid__match-badge {

@@ -152,7 +152,25 @@ describe('ExploreGrid', () => {
       }
     });
     expect(wrapper.get('[data-test="carousel-count-badge"]').text()).toBe('42');
+    expect(wrapper.get('[data-test="carousel-count-badge"]').classes()).not.toContain('explore-grid__count-badge--below-video');
     expect(wrapper.get('[data-test="explore-tile-label"]').text()).toContain('Creator Alpha');
     expect(wrapper.get('[data-test="explore-tile-label"]').text()).toContain('Summer Set');
+
+    const videoCarouselWrapper = mount(ExploreGrid, {
+      props: {
+        items: [{ ...carouselItem, mediaType: 'video', durationMs: 65_000 }],
+        showLabels: false
+      },
+      global: {
+        stubs: {
+          ResilientImage: { template: '<img />' },
+          RouterLink: {
+            props: ['custom', 'to'],
+            template: '<template v-if="custom"><slot href="#" :navigate="() => {}" /></template><a v-else><slot /></a>'
+          }
+        }
+      }
+    });
+    expect(videoCarouselWrapper.get('[data-test="carousel-count-badge"]').classes()).toContain('explore-grid__count-badge--below-video');
   });
 });

@@ -626,7 +626,12 @@ describe('WorkGalleryView', () => {
           CollectionBookmark: { template: '<div data-test="bookmark-stub" />' },
           WorkRemovalDialog: {
             props: ['workId', 'creatorId', 'mode'],
-            template: '<div data-test="work-removal-dialog-stub" :data-work-id="workId" :data-creator-id="creatorId" :data-mode="mode" />'
+            emits: ['close', 'changed'],
+            template: `<div data-test="work-removal-dialog-stub" :data-work-id="workId" :data-creator-id="creatorId" :data-mode="mode">
+              <button data-test="emit-cleanup-pending" @click="$emit('changed', { state: 'cleanup_pending' })" />
+              <button data-test="emit-completed" @click="$emit('changed', { state: 'completed' })" />
+              <button data-test="emit-close" @click="$emit('close')" />
+            </div>`
           }
         }
       }
@@ -643,6 +648,18 @@ describe('WorkGalleryView', () => {
     expect(dialog.attributes('data-work-id')).toBe('88');
     expect(dialog.attributes('data-creator-id')).toBe('166');
     expect(dialog.attributes('data-mode')).toBe('trash');
+
+    // Non-completed state (cleanup_pending) keeps dialog open and stays on current route so user sees status
+    await wrapper.get('[data-test="emit-cleanup-pending"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="work-removal-dialog-stub"]').exists()).toBe(true);
+    expect(router.currentRoute.value.name).toBe('canonical-work-gallery');
+
+    // Completed state closes dialog and navigates back to creator page
+    await wrapper.get('[data-test="emit-completed"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="work-removal-dialog-stub"]').exists()).toBe(false);
+    expect(router.currentRoute.value.fullPath).toBe('/library/166');
     wrapper.unmount();
   });
 });
