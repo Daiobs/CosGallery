@@ -1558,6 +1558,26 @@ class VolumeRegistryService {
           commitVerifiedState: true
         };
       }
+      if (!fs.statSync(effectiveRootPath).isDirectory()) {
+        return {
+          info: {
+            ...base,
+            state: 'overlap_blocked',
+            online: false,
+            writable: false,
+            blocked: true,
+            offlinePreserved: false,
+            uninitializedMissing: false,
+            identityState: 'topology_invalid',
+            identityFileStatus: 'absent',
+            anchorVersion: parsedMeta?.anchorVersion ?? null,
+            sanitizedReason: formatSanitizedLibraryIdentityReason('topology_invalid'),
+            suggestedNextRootPath: null
+          },
+          clearLease: true,
+          commitVerifiedState: true
+        };
+      }
       fs.accessSync(effectiveRootPath, fs.constants.R_OK);
     } catch (error) {
       const code = getErrnoCode(error);

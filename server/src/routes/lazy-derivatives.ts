@@ -266,22 +266,28 @@ async function serveKnownDerivative(
         release(true);
       }
     };
-    response.once('close', onDisconnect);
+    if (typeof response.once === 'function') {
+      response.once('close', onDisconnect);
+    }
     try {
-      if (request.aborted || response.destroyed) {
+      if (request?.aborted || response.destroyed) {
         release(true);
         return;
       }
       await entry.promise;
     } finally {
-      response.off('close', onDisconnect);
+      if (typeof response.off === 'function') {
+        response.off('close', onDisconnect);
+      } else if (typeof response.removeListener === 'function') {
+        response.removeListener('close', onDisconnect);
+      }
       release(false);
     }
     const current = findCurrentImageRecord(requestedPath, kind, initial.id);
     if (!current) throw new DerivativeRecordNotFoundError();
     if (!await tryServeCurrent()) throw new DerivativeVersionChangedError();
   } catch (error) {
-    if (response.headersSent || response.destroyed || response.writableEnded || request.aborted || isConnectionTerminationError(error)) return;
+    if (response.headersSent || response.destroyed || response.writableEnded || request?.aborted || isConnectionTerminationError(error)) return;
     if (error instanceof DerivativeScopeError) throw error.cause;
     if (error instanceof ServiceShuttingDownError) sendError(response, error.status, error.message, error.code);
     else if (error instanceof VolumeAvailabilityError) {
@@ -299,7 +305,8 @@ export async function serveDerivativeForImage(
   response: express.Response, imageRecord: ImageRecord, kind: DerivativeKind, options?: { noStore?: boolean; redactVolumeDetails?: boolean; validate?:()=>void }
 ): Promise<void> {
   const requestedPath = kind === 'thumbnail' ? imageRecord.thumbnail_path : imageRecord.preview_path;
-  await serveKnownDerivative(response.req, response, requestedPath, kind, imageRecord.id, options);
+  const request = response.req ?? ({ aborted: false, headers: {} } as unknown as express.Request);
+  await serveKnownDerivative(request, response, requestedPath, kind, imageRecord.id, options);
 }
 
 const lazyThumbnailsRouter = express.Router();

@@ -179,15 +179,21 @@ export async function serveReelMedia(request: express.Request, response: express
       const onDisconnect = () => {
         if (!response.writableEnded) release(true);
       };
-      response.once('close', onDisconnect);
+      if (typeof response.once === 'function') {
+        response.once('close', onDisconnect);
+      }
       try {
-        if (request.aborted || response.destroyed) {
+        if (request?.aborted || response.destroyed) {
           release(true);
           return;
         }
         await activeEntry.promise;
       } finally {
-        response.off('close', onDisconnect);
+        if (typeof response.off === 'function') {
+          response.off('close', onDisconnect);
+        } else if (typeof response.removeListener === 'function') {
+          response.removeListener('close', onDisconnect);
+        }
         release(false);
       }
       if (!await serveRemuxCandidate(primaryRemux)) throw stale();
