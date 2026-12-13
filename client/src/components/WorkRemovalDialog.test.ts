@@ -116,4 +116,118 @@ describe('whole-work removal confirmation', () => {
     expect(executeWorkRemoval).toHaveBeenCalledTimes(1);
     wrapper.unmount();
   });
+
+  it('enforces §3.4 Option 3 expanded-scope checkbox only when added/modified files exist and resets on preview refresh', async () => {
+    vi.mocked(executeWorkRemoval).mockResolvedValue({
+      operationId: 'op-perm-1',
+      workId: 22,
+      mode: 'permanent',
+      state: 'completed',
+      filesRemoved: true,
+      cleanupPending: false,
+    });
+
+    // 1. Missing-only drift -> shows warning, NO expanded-scope gate, immediate confirm without flag.
+    vi.mocked(previewWorkRemoval).mockResolvedValueOnce({
+      ...preview,
+      mode: 'permanent',
+      warnings: ['缺失 1 个文件'],
+      requiresExpandedScopeConfirmation: false,
+      snapshotDrift: {
+        hasChanges: true,
+        baselineAvailable: true,
+        addedFiles: [],
+        missingFiles: [{ relativePath: 'Synthetic/copy1/gone.txt', previousSize: 10 }],
+        modifiedFiles: [],
+      },
+    });
+    const missingWrapper = mount(WorkRemovalDialog, {
+      props: { workId: 22, creatorId: 1, mode: 'permanent' },
+    });
+    await flushPromises();
+    expect(missingWrapper.find('[data-test="work-removal-warnings"]').exists()).toBe(true);
+    expect(missingWrapper.find('[data-test="work-removal-expanded-scope"]').exists()).toBe(false);
+    expect(missingWrapper.get('[data-test="confirm-work-removal"]').attributes('disabled')).toBeUndefined();
+    await missingWrapper.get('[data-test="confirm-work-removal"]').trigger('click');
+    await flushPromises();
+    expect(executeWorkRemoval).toHaveBeenCalledExactlyOnceWith(22, 'frozen');
+    missingWrapper.unmount();
+
+    // 2. Added + modified files -> confirm disabled until explicitly checked, then sends confirmExpandedScope: true.
+    vi.mocked(executeWorkRemoval).mockClear();
+    const expandedPreview: WorkRemovalPreview = {
+      ...preview,
+      previewToken: 'tok-expanded-1',
+      mode: 'permanent',
+      warnings: ['新增 1 个文件，变更 1 个文件'],
+      requiresExpandedScopeConfirmation: true,
+      snapshotDrift: {
+        hasChanges: true,
+        baselineAvailable: true,
+        addedFiles: [{ relativePath: 'Synthetic/copy1/new-extra.txt', currentSize: 42 }],
+        missingFiles: [],
+        modifiedFiles: [{ relativePath: 'Synthetic/copy1/01.jpg', previousSize: 10, currentSize: 99 }],
+      },
+    };
+    vi.mocked(previewWorkRemoval).mockResolvedValueOnce(expandedPreview);
+    const expandedWrapper = mount(WorkRemovalDialog, {
+      props: { workId: 22, creatorId: 1, mode: 'permanent' },
+    });
+    await flushPromises();
+    expect(expandedWrapper.find('[data-test="work-removal-expanded-scope"]').exists()).toBe(true);
+    expect(expandedWrapper.get('[data-test="work-removal-expanded-scope-list"]').text()).toContain('Synthetic/copy1/new-extra.txt');
+    expect(expandedWrapper.get('[data-test="work-removal-expanded-scope-list"]').text()).toContain('Synthetic/copy1/01.jpg');
+    const checkbox = expandedWrapper.get('[data-test="confirm-expanded-scope-checkbox"]');
+    expect((checkbox.element as HTMLInputElement).checked).toBe(false);
+    expect(expandedWrapper.get('[data-test="confirm-work-removal"]').attributes('disabled')).toBeDefined();
+
+    // Check box -> confirm becomes enabled -> trigger execute -> fails 409 -> checkbox resets immediately!
+    await checkbox.setValue(true);
+    expect(expandedWrapper.get('[data-test="confirm-work-removal"]').attributes('disabled')).toBeUndefined();
+    vi.mocked(executeWorkRemoval).mockRejectedValueOnce(new RequestError('scope changed', 409));
+    await expandedWrapper.get('[data-test="confirm-work-removal"]').trigger('click');
+    await flushPromises();
+    expect(executeWorkRemoval).toHaveBeenCalledWith(22, 'tok-expanded-1', { confirmExpandedScope: true });
+    expect((expandedWrapper.get('[data-test="confirm-expanded-scope-checkbox"]').element as HTMLInputElement).checked).toBe(false);
+
+    // Refresh preview -> checkbox stays unchecked and disabled confirm until re-checked.
+    vi.mocked(previewWorkRemoval).mockResolvedValueOnce({
+      ...expandedPreview,
+      previewToken: 'tok-expanded-2',
+    });
+    const refreshBtn = expandedWrapper
+      .findAll('button')
+      .find((btn) => btn.text().length > 0 && btn.attributes('data-test') !== 'confirm-work-removal' && btn.text() !== expandedWrapper.findAll('button')[0]!.text());
+    expect(refreshBtn).toBeDefined();
+    await refreshBtn!.trigger('click');
+    await flushPromises();
+    expect((expandedWrapper.get('[data-test="confirm-expanded-scope-checkbox"]').element as HTMLInputElement).checked).toBe(false);
+    expect(expandedWrapper.get('[data-test="confirm-work-removal"]').attributes('disabled')).toBeDefined();
+
+    // Toggling unavailable=true clears checkbox immediately; toggling back keeps it cleared until refresh.
+    await expandedWrapper.get('[data-test="confirm-expanded-scope-checkbox"]').setValue(true);
+    await expandedWrapper.setProps({ unavailable: true });
+    await flushPromises();
+    expect((expandedWrapper.get('[data-test="confirm-expanded-scope-checkbox"]').element as HTMLInputElement).checked).toBe(false);
+    await expandedWrapper.setProps({ unavailable: false });
+    await flushPromises();
+    vi.mocked(previewWorkRemoval).mockResolvedValueOnce({
+      ...expandedPreview,
+      previewToken: 'tok-expanded-3',
+    });
+    const refreshAfterUnavailable = expandedWrapper
+      .findAll('button')
+      .find((btn) => btn.text().length > 0 && btn.attributes('data-test') !== 'confirm-work-removal' && btn.text() !== expandedWrapper.findAll('button')[0]!.text());
+    await refreshAfterUnavailable!.trigger('click');
+    await flushPromises();
+
+    // Re-check and complete cleanly -> checkbox locks disabled once result is present.
+    await expandedWrapper.get('[data-test="confirm-expanded-scope-checkbox"]').setValue(true);
+    await expandedWrapper.get('[data-test="confirm-work-removal"]').trigger('click');
+    await flushPromises();
+    expect(executeWorkRemoval).toHaveBeenLastCalledWith(22, 'tok-expanded-3', { confirmExpandedScope: true });
+    expect(expandedWrapper.emitted('changed')).toHaveLength(1);
+    expect(expandedWrapper.get('[data-test="confirm-expanded-scope-checkbox"]').attributes('disabled')).toBeDefined();
+    expandedWrapper.unmount();
+  });
 });

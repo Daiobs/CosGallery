@@ -174,7 +174,12 @@ describe('TrashView', () => {
     await wrapper.get('[data-test="confirm-button"]').trigger('click');
     await flushPromises();
 
-    expect(deleteImageMock.mock.calls).toEqual([[41], [42], [43], [44]]);
+    expect(deleteImageMock.mock.calls).toEqual([
+      [41, { expectTrashed: true, expectedTrashedAt: '2026-04-04T12:00:00.000Z' }],
+      [42, { expectTrashed: true, expectedTrashedAt: '2026-04-04T12:00:00.000Z' }],
+      [43, { expectTrashed: true, expectedTrashedAt: '2026-04-04T12:00:00.000Z' }],
+      [44, { expectTrashed: true, expectedTrashedAt: '2026-04-04T12:00:00.000Z' }]
+    ]);
     expect(trash.items.map(({ id }) => id)).toEqual([41, 43, 44]);
     expect(wrapper.find('[data-test="confirm-dialog"]').exists()).toBe(false);
     expect(wrapper.text()).toContain('Could not process 3 trash entries');
@@ -553,5 +558,135 @@ describe('TrashView', () => {
     expect(wrapper.get('[data-test="empty-state"]').text()).toContain('Library storage unavailable');
     expect(wrapper.get('[data-test="empty-state"]').text()).toContain('Library root /mnt/gallery is unavailable.');
     expect(trashStore.loadInitial).not.toHaveBeenCalled();
+  });
+
+  it('sends expectTrashed, expectedTrashedAt, and expectedMemberFingerprint on batch delete and surfaces per-item 409 stale-trash conflict (§6.3a)', async () => {
+    const trash = useTrashStore();
+    const fpA = 'a'.repeat(64);
+    const fpB = 'b'.repeat(64);
+    const itemA: TrashItem = {
+      ...createTrashItem(101),
+      trashedAt: '2026-04-04T12:00:00.000Z',
+      memberFingerprint: fpA
+    };
+    const itemB: TrashItem = {
+      ...createTrashItem(102),
+      trashedAt: '2026-04-04T12:05:00.000Z',
+      memberFingerprint: fpB
+    };
+    trash.$patch({ items: [itemA, itemB], initialized: true, hasMore: false });
+    vi.spyOn(trash, 'loadInitial').mockResolvedValue(undefined);
+    vi.spyOn(useFoldersStore(), 'fetchFolders').mockResolvedValue(undefined);
+    vi.spyOn(useFeedStore(), 'loadInitial').mockResolvedValue(undefined);
+    vi.spyOn(useLikesStore(), 'initialize').mockResolvedValue(undefined);
+    vi.spyOn(useMomentsStore(), 'fetchMoments').mockResolvedValue(undefined);
+    vi.spyOn(useAppStore(), 'fetchStats').mockResolvedValue(undefined);
+
+    deleteImageMock
+      .mockResolvedValueOnce({ id: 101, folderSlug: 'trip' })
+      .mockRejectedValueOnce(new RequestError('stale-trash-state', 409, { code: 'LEGACY_POST_TRASH_STATE_CHANGED' }));
+
+    const wrapper = mount(TrashView, {
+      global: { stubs: { RouterLink: true, WorkTrashSection: true, MediaTrashSection: true } }
+    });
+    for (const checkbox of wrapper.findAll('input[type="checkbox"]')) {
+      await checkbox.setValue(true);
+    }
+
+    await wrapper.findAll('button').find((button) => button.text() === 'Permanently Delete')!.trigger('click');
+    await wrapper.get('[data-test="confirm-button"]').trigger('click');
+    await flushPromises();
+
+    expect(deleteImageMock.mock.calls).toEqual([
+      [101, { expectTrashed: true, expectedTrashedAt: '2026-04-04T12:00:00.000Z', expectedMemberFingerprint: fpA }],
+      [102, { expectTrashed: true, expectedTrashedAt: '2026-04-04T12:05:00.000Z', expectedMemberFingerprint: fpB }]
+    ]);
+    // Item A completed cleanly and was removed; item B remains visible, selected, and shows the stale-trash conflict error
+    expect(trash.items.map((item) => item.id)).toEqual([102]);
+    expect(wrapper.text()).toContain('Could not process 1 trash entry');
+    const remainingArticle = wrapper.findAll('article')[0]!;
+    expect(remainingArticle.get<HTMLInputElement>('input[type="checkbox"]').element.checked).toBe(true);
+    expect(remainingArticle.get('[role="alert"]').text()).toContain('restored, re-trashed, or modified elsewhere');
+    wrapper.unmount();
+  });
+
+  it('pins the trash precondition snapshot when opening the delete dialog even if store items refresh before confirm (§6.3a)', async () => {
+    const trash = useTrashStore();
+    const fpOld = 'c'.repeat(64);
+    const fpNew = 'd'.repeat(64);
+    trash.$patch({
+      items: [{
+        ...createTrashItem(201),
+        trashedAt: '2026-04-04T12:00:00.000Z',
+        memberFingerprint: fpOld
+      }],
+      initialized: true,
+      hasMore: false
+    });
+    vi.spyOn(trash, 'loadInitial').mockResolvedValue(undefined);
+    vi.spyOn(useFoldersStore(), 'fetchFolders').mockResolvedValue(undefined);
+    vi.spyOn(useFeedStore(), 'loadInitial').mockResolvedValue(undefined);
+    vi.spyOn(useLikesStore(), 'initialize').mockResolvedValue(undefined);
+    vi.spyOn(useMomentsStore(), 'fetchMoments').mockResolvedValue(undefined);
+    vi.spyOn(useAppStore(), 'fetchStats').mockResolvedValue(undefined);
+    deleteImageMock.mockRejectedValueOnce(
+      new RequestError('stale-trash-state', 409, { code: 'LEGACY_POST_TRASH_STATE_CHANGED' })
+    );
+
+    const wrapper = mount(TrashView, {
+      global: { stubs: { RouterLink: true, WorkTrashSection: true, MediaTrashSection: true } }
+    });
+    await wrapper.get('input[type="checkbox"]').setValue(true);
+    await wrapper.findAll('button').find((button) => button.text() === 'Permanently Delete')!.trigger('click');
+
+    // Simulate background store refresh replacing the item's trashedAt/fingerprint while dialog is open
+    trash.$patch({
+      items: [{
+        ...createTrashItem(201),
+        trashedAt: '2026-04-04T12:15:00.000Z',
+        memberFingerprint: fpNew
+      }]
+    });
+
+    await wrapper.get('[data-test="confirm-button"]').trigger('click');
+    await flushPromises();
+
+    expect(deleteImageMock).toHaveBeenCalledWith(201, {
+      expectTrashed: true,
+      expectedTrashedAt: '2026-04-04T12:00:00.000Z',
+      expectedMemberFingerprint: fpOld
+    });
+    expect(wrapper.get('article [role="alert"]').text()).toContain('restored, re-trashed, or modified elsewhere');
+    wrapper.unmount();
+  });
+
+  it('encodes deleteImage preconditions into query parameters only when supplied, keeping direct delete URL unchanged (§6.3a)', async () => {
+    const actualGallery = await vi.importActual<typeof import('../api/gallery')>('../api/gallery');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response(JSON.stringify({ ok: true, id: 77, folderSlug: 'trip' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+    );
+
+    await actualGallery.deleteImage(77);
+    expect(fetchSpy).toHaveBeenLastCalledWith(
+      '/api/posts/77',
+      expect.objectContaining({ method: 'DELETE' })
+    );
+
+    const fp = 'e'.repeat(64);
+    await actualGallery.deleteImage(77, {
+      expectTrashed: true,
+      expectedTrashedAt: '2026-04-04T12:00:00.000Z',
+      expectedMemberFingerprint: fp
+    });
+    expect(fetchSpy).toHaveBeenLastCalledWith(
+      `/api/posts/77?expectTrashed=1&expectedTrashedAt=${encodeURIComponent('2026-04-04T12:00:00.000Z')}&expectedMemberFingerprint=${fp}`,
+      expect.objectContaining({ method: 'DELETE' })
+    );
+
+    fetchSpy.mockRestore();
   });
 });

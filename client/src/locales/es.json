@@ -1594,6 +1594,7 @@
     "legacyErrors": {
       "ownership": "No se han podido confirmar la asociación de la publicación o sus rutas. Conserva los archivos y revisa la relación con la obra.",
       "changed": "La publicación o sus asociaciones han cambiado. Comprueba el estado actual de la publicación y los archivos.",
+      "trashStateChanged": "Este elemento de la papelera fue restaurado, movido de nuevo a la papelera o modificado en otro lugar. Actualiza la papelera y revísalo antes de volver a eliminarlo.",
       "recoveryPending": "La eliminación se detuvo. Quedan archivos por restaurar. Conserva los archivos actuales y los de cuarentena y revisa los conflictos de restauración.",
       "managedRemoval": "La publicación está asociada a una obra o tiene historial de archivos en la papelera. Conserva los archivos y revisa ambos registros.",
       "managedRestore": "Para restaurar la publicación, comprueba y usa el registro de la obra o del archivo correspondiente en la papelera.",
@@ -1651,7 +1652,15 @@
     "empty": "No hay obras completas en la papelera.",
     "loadFailed": "No se pudo cargar la papelera de obras.",
     "restoreAction": "Restaurar obra completa",
-    "permanentAction": "Eliminar permanentemente"
+    "permanentAction": "Eliminar permanentemente",
+    "expandedScope": {
+      "title": "Se detectaron archivos nuevos o modificados tras mover a la papelera",
+      "summary": "Desde que esta obra pasó a la papelera, se añadieron {added} archivo(s) y se reemplazaron o modificaron {modified} archivo(s) en sus directorios locales.",
+      "addedLabel": "Nuevo",
+      "modifiedLabel": "Modificado",
+      "more": "… y {count} archivo(s) cambiado(s) más.",
+      "checkbox": "He revisado la lista anterior y confirmo eliminar permanentemente también estos archivos añadidos o modificados (no se podrán restaurar desde la papelera)."
+    }
   },
   "streamingVideo": {
     "loading": "Cargando video...",

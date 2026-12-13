@@ -545,6 +545,7 @@ export interface ImageDetail extends FeedItem {
 
 export interface TrashItem extends FeedItem {
   trashedAt: string | null;
+  memberFingerprint?: string;
   volume?: ImageVolumeSummary;
 }
 
@@ -554,6 +555,12 @@ export interface TrashImagesPayload {
   limit: number;
   total: number;
   hasMore: boolean;
+}
+
+export interface DeletePostPrecondition {
+  expectTrashed?: boolean;
+  expectedTrashedAt?: string | null;
+  expectedMemberFingerprint?: string | null;
 }
 
 export interface DeleteImageResult {

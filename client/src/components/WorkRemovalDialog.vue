@@ -39,6 +39,76 @@
         <p v-for="blocker in preview.blockers" :key="blocker" role="alert">
           {{ blocker }}
         </p>
+        <div
+          v-if="preview.warnings?.length"
+          data-test="work-removal-warnings"
+          role="status"
+          class="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm"
+        >
+          <p v-for="warning in preview.warnings" :key="warning" class="m-0">
+            {{ warning }}
+          </p>
+        </div>
+        <div
+          v-if="requiresExpandedScope"
+          data-test="work-removal-expanded-scope"
+          class="mt-3 rounded-lg border border-rose-500/50 bg-rose-500/10 p-3 text-sm"
+        >
+          <p class="m-0 font-semibold">
+            {{ t('workRemoval.expandedScope.title') }}
+          </p>
+          <p class="mt-1 mb-2">
+            {{
+              t('workRemoval.expandedScope.summary', {
+                added: expandedAddedFiles.length,
+                modified: expandedModifiedFiles.length,
+              })
+            }}
+          </p>
+          <ul
+            v-if="visibleExpandedEntries.length"
+            data-test="work-removal-expanded-scope-list"
+            class="my-2 max-h-40 list-disc overflow-auto pl-5 text-xs"
+          >
+            <li
+              v-for="entry in visibleExpandedEntries"
+              :key="`${entry.kind}:${entry.relativePath}`"
+              class="break-all"
+            >
+              <strong>{{
+                t(
+                  entry.kind === 'added'
+                    ? 'workRemoval.expandedScope.addedLabel'
+                    : 'workRemoval.expandedScope.modifiedLabel',
+                )
+              }}</strong>
+              · {{ entry.relativePath }}
+            </li>
+          </ul>
+          <p v-if="hiddenExpandedCount > 0" class="my-1 text-xs opacity-80">
+            {{
+              t('workRemoval.expandedScope.more', {
+                count: hiddenExpandedCount,
+              })
+            }}
+          </p>
+          <label class="mt-2 flex cursor-pointer items-start gap-2">
+            <input
+              v-model="expandedScopeConfirmed"
+              data-test="confirm-expanded-scope-checkbox"
+              type="checkbox"
+              :disabled="
+                executing ||
+                invalidated ||
+                unavailable ||
+                Boolean(result) ||
+                !preview.canExecute
+              "
+              class="mt-0.5"
+            />
+            <span>{{ t('workRemoval.expandedScope.checkbox') }}</span>
+          </label>
+        </div>
       </template>
       <p v-if="error" role="alert" class="text-[#b42318]">{{ error }}</p>
       <p v-if="result" role="status">{{ t(workRemovalStatusKey(result)) }}</p>
@@ -66,7 +136,8 @@
             executing ||
             invalidated ||
             unavailable ||
-            !preview?.canExecute
+            !preview?.canExecute ||
+            (requiresExpandedScope && !expandedScopeConfirmed)
           "
           @click="execute"
         >
@@ -83,7 +154,7 @@
   </div>
 </template>
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { vAdmissionDialog as vDialogFocus } from '../utils/admission-dialog';
 import { RequestError } from '../api/http';
@@ -114,17 +185,48 @@ const preview = ref<WorkRemovalPreview | null>(null),
 const loading = ref(false),
   executing = ref(false),
   invalidated = ref(false),
+  expandedScopeConfirmed = ref(false),
   error = ref('');
+const MAX_VISIBLE_EXPANDED_FILES = 20;
+const requiresExpandedScope = computed(
+  () =>
+    preview.value?.mode === 'permanent' &&
+    preview.value?.requiresExpandedScopeConfirmation === true,
+);
+const expandedAddedFiles = computed(
+  () => preview.value?.snapshotDrift?.addedFiles ?? [],
+);
+const expandedModifiedFiles = computed(
+  () => preview.value?.snapshotDrift?.modifiedFiles ?? [],
+);
+const allExpandedEntries = computed(() => [
+  ...expandedAddedFiles.value.map((file) => ({
+    kind: 'added' as const,
+    relativePath: file.relativePath,
+  })),
+  ...expandedModifiedFiles.value.map((file) => ({
+    kind: 'modified' as const,
+    relativePath: file.relativePath,
+  })),
+]);
+const visibleExpandedEntries = computed(() =>
+  allExpandedEntries.value.slice(0, MAX_VISIBLE_EXPANDED_FILES),
+);
+const hiddenExpandedCount = computed(() =>
+  Math.max(0, allExpandedEntries.value.length - MAX_VISIBLE_EXPANDED_FILES),
+);
 let generation = 0;
 function close() {
   if (!executing.value) emit('close');
 }
 async function load() {
+  expandedScopeConfirmed.value = false;
   if (props.unavailable) return;
   const token = ++generation;
   preview.value = null;
   result.value = null;
   invalidated.value = false;
+  expandedScopeConfirmed.value = false;
   error.value = '';
   loading.value = true;
   try {
@@ -157,18 +259,24 @@ async function execute() {
     !target?.canExecute ||
     executing.value ||
     invalidated.value ||
-    props.unavailable
+    props.unavailable ||
+    (requiresExpandedScope.value && !expandedScopeConfirmed.value)
   )
     return;
   executing.value = true;
   error.value = '';
   try {
-    const next = await executeWorkRemoval(target.work.id, target.previewToken);
+    const next = requiresExpandedScope.value
+      ? await executeWorkRemoval(target.work.id, target.previewToken, {
+          confirmExpandedScope: true,
+        })
+      : await executeWorkRemoval(target.work.id, target.previewToken);
     result.value = next;
     emit('changed', next);
   } catch (cause) {
     // A failed/uncertain execution is never retried with the old confirmation.
     invalidated.value = true;
+    expandedScopeConfirmed.value = false;
     error.value =
       cause instanceof Error ? cause.message : t('workRemoval.failed');
     if (cause instanceof RequestError && cause.status === 409) emit('stale');
@@ -194,6 +302,7 @@ watch(
       ++generation;
       loading.value = false;
       invalidated.value = true;
+      expandedScopeConfirmed.value = false;
       error.value = t('workRemoval.scopeChanged');
     }
   },

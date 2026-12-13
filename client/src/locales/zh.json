@@ -1594,6 +1594,7 @@
     "legacyErrors": {
       "ownership": "图集归属或文件路径存在疑点。请保留文件并核对作品关联。",
       "changed": "图集或关联已变化，请核对图集和文件的当前状态。",
+      "trashStateChanged": "该回收站条目已在其他位置恢复、重新移入回收站或成员发生变化。请刷新回收站核对后再决定是否删除。",
       "recoveryPending": "删除已中止，部分文件尚待恢复。请保留现有文件和隔离材料，先核对恢复冲突。",
       "managedRemoval": "该图集存在作品关联或单项媒体回收历史。请保留文件并核对作品关联和媒体回收记录。",
       "managedRestore": "请核对并使用对应的作品或单项媒体回收记录恢复。",
@@ -1651,7 +1652,15 @@
     "empty": "没有整作品回收记录。",
     "loadFailed": "无法读取作品回收站。",
     "restoreAction": "恢复整个作品",
-    "permanentAction": "永久删除"
+    "permanentAction": "永久删除",
+    "expandedScope": {
+      "title": "移入回收站后检测到新增或内容变更的文件",
+      "summary": "该作品进入回收站后，本地副本目录中新增了 {added} 个文件、变更/替换了 {modified} 个文件。",
+      "addedLabel": "新增",
+      "modifiedLabel": "变更",
+      "more": "……其余还有 {count} 个变动文件。",
+      "checkbox": "我已核对上方文件清单，确认一并永久删除这些回收后新增或变更的文件（完成后无法从回收站恢复）。"
+    }
   },
   "streamingVideo": {
     "loading": "正在加载视频…",

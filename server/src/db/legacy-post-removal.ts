@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
@@ -8,6 +9,8 @@ import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER, PRIMARY_VOLUME_ID } from './stora
 interface PostTarget {
   id: number;
   is_deleted: number;
+  is_trashed: number;
+  trashed_at: string | null;
   folder_id: number;
   folder_path: string;
   source_path: string;
@@ -17,10 +20,13 @@ interface PostTarget {
 }
 
 interface MemberTarget {
+  position: number;
   id: number;
   file_size: number;
   mtime_ms: number;
   is_deleted: number;
+  is_trashed: number;
+  trashed_at: string | null;
   folder_id: number;
   folder_path: string;
   carousel_owner_folder_id: number | null;
@@ -36,17 +42,83 @@ export interface LegacyPostTarget {
   members: MemberTarget[];
 }
 
+export interface LegacyPostTrashDeletePrecondition {
+  expectTrashed?: boolean;
+  expectedTrashedAt?: string | null;
+  expectedMemberFingerprint?: string;
+}
+
+interface MemberFingerprintRow {
+  position: number;
+  id: number | null;
+  is_deleted: number | null;
+  is_trashed: number | null;
+  trashed_at: string | null;
+  relative_path: string | null;
+  file_size: number | null;
+  mtime_ms: number | null;
+}
+
+function hashPostMemberFingerprint(postId: number, members: ReadonlyArray<MemberFingerprintRow>): string {
+  const payload = JSON.stringify({
+    v: 1,
+    postId,
+    members: members.map((member) => [
+      member.position,
+      member.id ?? null,
+      member.is_deleted ?? null,
+      member.is_trashed ?? null,
+      member.trashed_at ?? null,
+      member.relative_path ?? null,
+      member.file_size ?? null,
+      typeof member.mtime_ms === 'number' && Number.isFinite(member.mtime_ms) ? Math.round(member.mtime_ms) : null
+    ])
+  });
+  return createHash('sha256').update(payload).digest('hex');
+}
+
+export function computeLegacyPostMemberFingerprint(target: Pick<LegacyPostTarget, 'post' | 'members'>): string {
+  return hashPostMemberFingerprint(target.post.id, target.members);
+}
+
+export function readLegacyPostMemberFingerprints(db: DatabaseSync, postIds: ReadonlyArray<number>): Map<number, string> {
+  const uniquePostIds = [...new Set(postIds.filter((id) => Number.isSafeInteger(id) && id > 0))];
+  const fingerprints = new Map<number, string>();
+  if (uniquePostIds.length === 0) {
+    return fingerprints;
+  }
+
+  const rows = db.prepare(`SELECT pi.post_id,pi.position,i.id,i.is_deleted,i.is_trashed,i.trashed_at,
+      i.relative_path,i.file_size,i.mtime_ms
+    FROM post_items pi LEFT JOIN images i ON i.id=pi.image_id
+    WHERE pi.post_id IN (SELECT value FROM json_each(?))
+    ORDER BY pi.post_id,pi.position,pi.image_id`)
+    .all(JSON.stringify(uniquePostIds)) as unknown as Array<MemberFingerprintRow & { post_id: number }>;
+
+  const membersByPostId = new Map<number, MemberFingerprintRow[]>();
+  for (const postId of uniquePostIds) {
+    membersByPostId.set(postId, []);
+  }
+  for (const row of rows) {
+    membersByPostId.get(row.post_id)?.push(row);
+  }
+  for (const [postId, members] of membersByPostId.entries()) {
+    fingerprints.set(postId, hashPostMemberFingerprint(postId, members));
+  }
+  return fingerprints;
+}
+
 // Snapshot only fields that identify the target. No cached catalog, file probes or locks.
 // Keep the order and all three deletion paths, including members outside the first page.
 export function readLegacyPostTarget(db: DatabaseSync, postId: number): LegacyPostTarget | undefined {
-  const post = db.prepare(`SELECT p.id,p.folder_id,p.source_path,p.post_type,p.created_at,p.is_deleted,p.is_trashed,
+  const post = db.prepare(`SELECT p.id,p.folder_id,p.source_path,p.post_type,p.created_at,p.is_deleted,p.is_trashed,p.trashed_at,
       f.folder_path,f.volume_id,f.role,f.carousel_owner_folder_id,v.root_path,v.volume_uuid,
       v.is_primary,v.is_enabled,v.is_writable,v.access_mode,v.driver_kind
     FROM posts p LEFT JOIN folders f ON f.id=p.folder_id
     LEFT JOIN storage_volumes v ON v.id=f.volume_id WHERE p.id=?`).get(postId) as unknown as PostTarget | undefined;
   if (!post) return undefined;
   const members = db.prepare(`SELECT pi.position,i.id,i.folder_id,i.asset_key,i.relative_path,i.absolute_path,
-      i.thumbnail_path,i.preview_path,i.file_size,i.mtime_ms,i.checksum_or_fingerprint,i.is_deleted,i.is_trashed,
+      i.thumbnail_path,i.preview_path,i.file_size,i.mtime_ms,i.checksum_or_fingerprint,i.is_deleted,i.is_trashed,i.trashed_at,
       f.volume_id,f.folder_path,f.role,f.carousel_owner_folder_id
     FROM post_items pi LEFT JOIN images i ON i.id=pi.image_id LEFT JOIN folders f ON f.id=i.folder_id
     WHERE pi.post_id=? ORDER BY pi.position,pi.image_id`).all(postId) as unknown as MemberTarget[];
@@ -55,6 +127,43 @@ export function readLegacyPostTarget(db: DatabaseSync, postId: number): LegacyPo
 
 export function targetChanged(): MediaTrashError {
   return new MediaTrashError('LEGACY_POST_TARGET_CHANGED', '图集成员、路径或存储卷已变化，请先核对图集和回收状态。');
+}
+
+export function trashStateChanged(): MediaTrashError {
+  return new MediaTrashError(
+    'LEGACY_POST_TRASH_STATE_CHANGED',
+    '该回收站条目的状态或成员已发生变化（可能已恢复、重新移入回收站或内容变更），请刷新回收站后重新确认。'
+  );
+}
+
+export function assertLegacyPostTrashDeletePrecondition(
+  target: LegacyPostTarget,
+  precondition?: LegacyPostTrashDeletePrecondition,
+): void {
+  if (!precondition) return;
+  const requireTrashed = precondition.expectTrashed === true || precondition.expectedTrashedAt !== undefined;
+  if (requireTrashed) {
+    if (target.post.is_deleted !== 0 || target.post.is_trashed !== 1) {
+      throw trashStateChanged();
+    }
+    if (
+      target.members.length === 0 ||
+      target.members.some((member) => !member.id || member.is_deleted !== 0 || member.is_trashed !== 1)
+    ) {
+      throw trashStateChanged();
+    }
+  }
+  if (precondition.expectedTrashedAt !== undefined) {
+    if ((target.post.trashed_at ?? null) !== precondition.expectedTrashedAt) {
+      throw trashStateChanged();
+    }
+  }
+  if (precondition.expectedMemberFingerprint !== undefined) {
+    const actualFingerprint = computeLegacyPostMemberFingerprint(target);
+    if (actualFingerprint !== precondition.expectedMemberFingerprint.toLowerCase()) {
+      throw trashStateChanged();
+    }
+  }
 }
 
 export function requireCurrentTarget(

@@ -24,6 +24,21 @@ import { storageService } from './storage-service.js';
 import { volumeRegistryService, type VolumeRuntimeInfo } from './volume-registry-service.js';
 
 export type WorkRemovalMode = 'trash' | 'permanent' | 'restore';
+export interface WorkRemovalSnapshotDriftFile {
+  relativePath: string;
+  size?: number;
+  previousSize?: number;
+  currentSize?: number;
+  previousIdentity?: string;
+  currentIdentity?: string;
+}
+export interface WorkRemovalSnapshotDrift {
+  hasChanges: boolean;
+  baselineAvailable: boolean;
+  addedFiles: WorkRemovalSnapshotDriftFile[];
+  missingFiles: WorkRemovalSnapshotDriftFile[];
+  modifiedFiles: WorkRemovalSnapshotDriftFile[];
+}
 type Row = Record<string, any>;
 type FileEntry = RemovalFileTarget & {
   size: number;
@@ -47,6 +62,7 @@ type Plan = {
   expiresAt: number;
   volumeId?: number;
   volumeUuid?: string | null;
+  requiresExpandedScopeConfirmation?: boolean;
   snapshot: Snapshot;
 };
 export class WorkRemovalError extends Error {
@@ -74,7 +90,72 @@ const within = (root: string, target: string) => {
     (!r.startsWith(`..${path.sep}`) && r !== '..' && !path.isAbsolute(r))
   );
 };
-const normalized = (value: string) => value.split(path.sep).join('/');
+const normalized = (value: string) => value.replace(/\\/g, '/');
+const GEORGIAN_MKHEDRULI = /[\u10D0-\u10FA\u10FD-\u10FF]/;
+const resolveCandidateRelativePath = (
+  resolvedRoot: string,
+  value: string,
+  isWin32: boolean,
+): string | null => {
+  if (!value || value.includes('\0')) return null;
+  if (isWin32) {
+    const winRoot = path.win32.resolve(resolvedRoot);
+    const target = path.win32.resolve(winRoot, value);
+    const rel = path.win32.relative(winRoot, target);
+    if (
+      !rel ||
+      rel === '.' ||
+      rel === '..' ||
+      rel.startsWith('..\\') ||
+      path.win32.isAbsolute(rel)
+    ) {
+      return null;
+    }
+    return rel.replaceAll('\\', '/');
+  }
+  const slashRoot = resolvedRoot.split(path.sep).join('/');
+  const posixRoot = slashRoot.startsWith('/') ? slashRoot : `/${slashRoot}`;
+  const target = path.posix.resolve(posixRoot, value);
+  const rel = path.posix.relative(posixRoot, target);
+  if (
+    !rel ||
+    rel === '.' ||
+    rel === '..' ||
+    rel.startsWith('../') ||
+    path.posix.isAbsolute(rel)
+  ) {
+    return null;
+  }
+  return rel;
+};
+const isNonAsciiCaseFoldable = (char: string): boolean =>
+  (char.codePointAt(0) ?? 0) > 0x7f &&
+  (char.toLowerCase() !== char.toUpperCase() || GEORGIAN_MKHEDRULI.test(char));
+export const buildWindowsNonAsciiLikePattern = (prefix: string): string | null => {
+  let hasNonAsciiCaseFold = false;
+  let pattern = '';
+  let lastWasWildcardPercent = false;
+  for (const char of prefix) {
+    if (isNonAsciiCaseFoldable(char)) {
+      hasNonAsciiCaseFold = true;
+      if ([...char.toLowerCase()].length === 1) {
+        pattern += '_';
+        lastWasWildcardPercent = false;
+      } else if (!lastWasWildcardPercent) {
+        pattern += '%';
+        lastWasWildcardPercent = true;
+      }
+    } else if (char === '!' || char === '%' || char === '_') {
+      pattern += `!${char}`;
+      lastWasWildcardPercent = false;
+    } else {
+      pattern += char;
+      lastWasWildcardPercent = false;
+    }
+  }
+  if (!hasNonAsciiCaseFold) return null;
+  return lastWasWildcardPercent ? pattern : `${pattern}%`;
+};
 
 export class WorkRemovalService {
   constructor(
@@ -322,34 +403,103 @@ export class WorkRemovalService {
     const locals = this.rows(
       'SELECT id,work_id,absolute_path FROM archive_catalog_local_works ORDER BY id',
     );
-    const ownPaths = locals
-      .filter((l) => l.work_id === workId)
-      .map((l) => key(l.absolute_path));
+    const ownLocals = locals.filter((l) => l.work_id === workId);
+    const ownPaths = ownLocals.map((l) => key(l.absolute_path));
     const ownedIds = `SELECT pi.image_id FROM post_items pi JOIN archive_catalog_local_works l ON l.post_id=pi.post_id WHERE l.work_id=?
       UNION SELECT m.image_id FROM media_trash_entries m JOIN archive_catalog_local_works l ON l.post_id=m.post_id WHERE l.work_id=?`;
-    const pathImages: Row[] = [];
-    const filterByVolume = volumeId !== undefined && tableHasColumn(this.database(), 'folders', 'volume_id');
-    for (const absolute of ownPaths) {
-      const prefix =
-        normalized(path.relative(volumeRoot, absolute)) + '/';
-      pathImages.push(
-        ...(filterByVolume
-          ? this.rows(
-              `SELECT i.id, i.relative_path
-               FROM images i
-               JOIN folders f ON f.id = i.folder_id
-               WHERE f.volume_id = ? AND substr(i.relative_path,1,?) ${process.platform === 'win32' ? 'COLLATE NOCASE' : ''}=?
-               ORDER BY i.id`,
-              volumeId,
-              prefix.length,
-              prefix,
-            )
-          : this.rows(
-              `SELECT id,relative_path FROM images WHERE substr(relative_path,1,?) ${process.platform === 'win32' ? 'COLLATE NOCASE' : ''}=? ORDER BY id`,
-              prefix.length,
-              prefix,
-            )),
+    const db = this.database();
+    const candidateRowsById = new Map<number, Row>();
+    const filterByVolume =
+      volumeId !== undefined && tableHasColumn(db, 'folders', 'volume_id');
+    const isWin32 = process.platform === 'win32';
+    const resolvedRoot = path.resolve(volumeRoot);
+    for (const local of ownLocals) {
+      const absolute = path.resolve(local.absolute_path);
+      const relativeDir = resolveCandidateRelativePath(
+        resolvedRoot,
+        normalized(path.relative(resolvedRoot, absolute)),
+        isWin32,
       );
+      if (!relativeDir) continue;
+      const prefix = `${relativeDir}/`;
+      const comparePrefix = isWin32 ? prefix.toLowerCase() : prefix;
+      const col = 'relative_path';
+      const conditions: string[] = [];
+      const params: (string | number)[] = [];
+      if (isWin32) {
+        // Compute prefix length in SQLite code points via length(?) instead of JS UTF-16 length.
+        conditions.push(`lower(substr(${col},1,length(?)))=lower(?)`);
+        params.push(prefix, prefix);
+        const nonAsciiLike = buildWindowsNonAsciiLikePattern(prefix);
+        if (nonAsciiLike) {
+          conditions.push(`lower(${col}) LIKE lower(?) ESCAPE '!'`);
+          params.push(nonAsciiLike);
+        }
+        conditions.push(
+          `instr(${col},char(92))>0`,
+          `instr(${col},'./')>0`,
+          `instr(${col},'//')>0`,
+          `${col} GLOB '/*'`,
+          `${col} GLOB '?:*'`,
+          `instr(${col},'K')>0`,
+          `instr(${col},'İ')>0`,
+        );
+      } else {
+        conditions.push(`substr(${col},1,length(?))=?`);
+        params.push(prefix, prefix);
+        conditions.push(
+          `instr(${col},'./')>0`,
+          `instr(${col},'//')>0`,
+          `${col} GLOB '/*'`,
+        );
+      }
+      // Step 1: Query only indexed columns (id, relative_path) from images so SQLite uses
+      // covering index sqlite_autoindex_images_1 instead of scanning heap rows + probing folders.
+      const sql = `SELECT id, relative_path
+         FROM images
+         WHERE ${conditions.join(' OR ')}`;
+      const candidates = db
+        .prepare(sql)
+        .iterate(...params) as unknown as Iterable<Row>;
+      for (const row of candidates) {
+        const candidate = resolveCandidateRelativePath(
+          resolvedRoot,
+          String(row.relative_path ?? ''),
+          isWin32,
+        );
+        if (!candidate) continue;
+        const comparable = isWin32 ? candidate.toLowerCase() : candidate;
+        if (comparable.startsWith(comparePrefix)) {
+          candidateRowsById.set(Number(row.id), row);
+        }
+      }
+    }
+    // Step 2: When filtering by volume, probe folders ONLY for the small matched candidate ID set.
+    let pathImages: Row[];
+    if (filterByVolume && candidateRowsById.size > 0) {
+      const matchedIds = new Set<number>();
+      const allIds = [...candidateRowsById.keys()];
+      const chunkSize = 500;
+      for (let offset = 0; offset < allIds.length; offset += chunkSize) {
+        const chunk = allIds.slice(offset, offset + chunkSize);
+        const placeholders = chunk.map(() => '?').join(',');
+        const volumeRows = db
+          .prepare(
+            `SELECT i.id
+             FROM images i
+             LEFT JOIN folders f ON f.id = i.folder_id
+             WHERE i.id IN (${placeholders}) AND COALESCE(f.volume_id, ?) = ?`
+          )
+          .all(...chunk, PRIMARY_VOLUME_ID, volumeId) as Array<{ id: number }>;
+        for (const row of volumeRows) {
+          matchedIds.add(Number(row.id));
+        }
+      }
+      pathImages = [...candidateRowsById.entries()]
+        .filter(([id]) => matchedIds.has(id))
+        .map(([, row]) => row);
+    } else {
+      pathImages = [...candidateRowsById.values()];
     }
     return {
       sources: this.rows(
@@ -470,6 +620,163 @@ export class WorkRemovalService {
     await walk(absolute);
     return result;
   }
+  private loadInitialTrashSnapshotFiles(removal: Row | undefined): FileEntry[] | null {
+    if (!removal || removal.state !== 'trashed') return null;
+    const extractFiles = (raw: unknown): FileEntry[] | null => {
+      if (typeof raw !== 'string' || !raw.trim()) return null;
+      try {
+        const parsed = JSON.parse(raw) as {
+          files?: unknown;
+          snapshot?: { files?: unknown };
+        };
+        const candidate = Array.isArray(parsed?.files)
+          ? parsed.files
+          : Array.isArray(parsed?.snapshot?.files)
+            ? parsed.snapshot.files
+            : null;
+        if (!candidate) return null;
+        const valid = candidate.filter(
+          (entry): entry is FileEntry =>
+            Boolean(entry) &&
+            typeof entry === 'object' &&
+            typeof (entry as FileEntry).root === 'string' &&
+            typeof (entry as FileEntry).relativePath === 'string' &&
+            typeof (entry as FileEntry).present === 'boolean' &&
+            typeof (entry as FileEntry).identity === 'string',
+        );
+        if (candidate.length > 0 && valid.length === 0) return null;
+        return valid;
+      } catch {
+        return null;
+      }
+    };
+    // Primary baseline: work_removals.snapshot_json captured when the Work entered trash.
+    const fromRemoval = extractFiles(removal.snapshot_json);
+    if (fromRemoval) return fromRemoval;
+    // Fallback baseline: the trash operation's payload_json in removal_operations.
+    if (typeof removal.operation_id === 'string' && removal.operation_id.length > 0) {
+      const trashOperation = this.database()
+        .prepare(
+          "SELECT payload_json FROM removal_operations WHERE operation_id=? AND kind='work' AND mode='trash'",
+        )
+        .get(removal.operation_id) as { payload_json?: string } | undefined;
+      const fromOperation = extractFiles(trashOperation?.payload_json);
+      if (fromOperation) return fromOperation;
+    }
+    return null;
+  }
+
+  private computePermanentPreviewSnapshotDrift(
+    removal: Row | undefined,
+    currentFiles: ReadonlyArray<FileEntry>,
+  ): { snapshotDrift: WorkRemovalSnapshotDrift; warnings: string[] } {
+    const baselineFiles = this.loadInitialTrashSnapshotFiles(removal);
+    if (!baselineFiles) {
+      return {
+        snapshotDrift: {
+          hasChanges: false,
+          baselineAvailable: false,
+          addedFiles: [],
+          missingFiles: [],
+          modifiedFiles: [],
+        },
+        warnings: [],
+      };
+    }
+
+    const toPathKey = (relativePath: string) =>
+      process.platform === 'win32'
+        ? normalized(relativePath).toLowerCase()
+        : normalized(relativePath);
+
+    // Compare ONLY gallery originals and attachments; regeneratable thumbnails/previews are excluded.
+    const baselineGallery = new Map<string, FileEntry>();
+    for (const file of baselineFiles) {
+      if (file.root !== 'gallery') continue;
+      baselineGallery.set(toPathKey(file.relativePath), file);
+    }
+
+    const currentGallery = new Map<string, FileEntry>();
+    for (const file of currentFiles) {
+      if (file.root !== 'gallery') continue;
+      currentGallery.set(toPathKey(file.relativePath), file);
+    }
+
+    const addedFiles: WorkRemovalSnapshotDriftFile[] = [];
+    const missingFiles: WorkRemovalSnapshotDriftFile[] = [];
+    const modifiedFiles: WorkRemovalSnapshotDriftFile[] = [];
+
+    for (const [pathKey, current] of currentGallery.entries()) {
+      const baseline = baselineGallery.get(pathKey);
+      if (current.present && (!baseline || !baseline.present)) {
+        addedFiles.push({
+          relativePath: normalized(current.relativePath),
+          size: current.size,
+          currentSize: current.size,
+          currentIdentity: current.identity,
+        });
+      } else if (current.present && baseline?.present && current.identity !== baseline.identity) {
+        modifiedFiles.push({
+          relativePath: normalized(current.relativePath),
+          previousSize: baseline.size,
+          currentSize: current.size,
+          previousIdentity: baseline.identity,
+          currentIdentity: current.identity,
+        });
+      }
+    }
+
+    for (const [pathKey, baseline] of baselineGallery.entries()) {
+      if (!baseline.present) continue;
+      const current = currentGallery.get(pathKey);
+      if (!current || !current.present) {
+        missingFiles.push({
+          relativePath: normalized(baseline.relativePath),
+          size: baseline.size,
+          previousSize: baseline.size,
+          previousIdentity: baseline.identity,
+        });
+      }
+    }
+
+    addedFiles.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+    missingFiles.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+    modifiedFiles.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+
+    const hasChanges =
+      addedFiles.length > 0 || missingFiles.length > 0 || modifiedFiles.length > 0;
+    const warnings: string[] = [];
+    if (hasChanges) {
+      const summaryParts: string[] = [];
+      if (addedFiles.length > 0) summaryParts.push(`新增 ${addedFiles.length} 个文件`);
+      if (missingFiles.length > 0) summaryParts.push(`缺失 ${missingFiles.length} 个文件`);
+      if (modifiedFiles.length > 0) summaryParts.push(`变更 ${modifiedFiles.length} 个文件`);
+      const changedPaths = [
+        ...addedFiles.map((item) => item.relativePath),
+        ...missingFiles.map((item) => item.relativePath),
+        ...modifiedFiles.map((item) => item.relativePath),
+      ];
+      const sampleLimit = 5;
+      const sampleText = changedPaths.slice(0, sampleLimit).join('、');
+      const moreText =
+        changedPaths.length > sampleLimit ? ` 等 ${changedPaths.length} 项` : '';
+      warnings.push(
+        `移入回收站后副本目录内原件或附件发生变化（${summaryParts.join('，')}）：${sampleText}${moreText}。永久删除将按当前预览清单处置实时文件，请核对后再确认。`,
+      );
+    }
+
+    return {
+      snapshotDrift: {
+        hasChanges,
+        baselineAvailable: true,
+        addedFiles,
+        missingFiles,
+        modifiedFiles,
+      },
+      warnings,
+    };
+  }
+
   private async inspect(workId: number, mode: WorkRemovalMode) {
     const db = this.database();
     const work = db
@@ -678,6 +985,16 @@ export class WorkRemovalService {
       )
     )
       blockers.push('副本目录内存在未归属于该作品的媒体记录，需先核对归属。');
+    const drift =
+      mode === 'permanent' && removal?.state === 'trashed'
+        ? this.computePermanentPreviewSnapshotDrift(removal, files)
+        : undefined;
+    const requiresExpandedScopeConfirmation = Boolean(
+      mode === 'permanent' &&
+        drift &&
+        (drift.snapshotDrift.addedFiles.length > 0 ||
+          drift.snapshotDrift.modifiedFiles.length > 0),
+    );
     const snapshot: Snapshot = {
       work,
       locals,
@@ -694,8 +1011,17 @@ export class WorkRemovalService {
       volumeUuid: volumeContext.volumeUuid,
       volumeRoot,
       blockers: [...new Set(blockers)],
+      warnings: drift?.warnings ?? [],
+      snapshotDrift: drift?.snapshotDrift,
+      requiresExpandedScopeConfirmation,
       copies,
-      fingerprint: hash({ snapshot, removal, mode, blockers }),
+      fingerprint: hash({
+        snapshot,
+        removal,
+        mode,
+        blockers,
+        requiresExpandedScopeConfirmation,
+      }),
     };
   }
   async preview(
@@ -729,6 +1055,8 @@ export class WorkRemovalService {
         expiresAt: Date.now() + 15 * 60 * 1000,
         volumeId: inspected.volumeId,
         volumeUuid: inspected.volumeUuid,
+        requiresExpandedScopeConfirmation:
+          inspected.requiresExpandedScopeConfirmation,
         snapshot: inspected.snapshot,
       };
       const db = this.database();
@@ -780,6 +1108,12 @@ export class WorkRemovalService {
           ),
         },
         blockers: inspected.blockers,
+        warnings: inspected.warnings,
+        requiresExpandedScopeConfirmation:
+          inspected.requiresExpandedScopeConfirmation,
+        ...(inspected.snapshotDrift
+          ? { snapshotDrift: inspected.snapshotDrift }
+          : {}),
         canExecute: inspected.blockers.length === 0,
       };
     });
@@ -831,7 +1165,11 @@ export class WorkRemovalService {
       return this.status(operationId);
     });
   }
-  async execute(workId: number, previewToken: string) {
+  async execute(
+    workId: number,
+    previewToken: string,
+    options?: { confirmExpandedScope?: boolean },
+  ) {
     const targetVolumeId = this.resolveWorkVolumeId(workId);
     this.checkOnline(targetVolumeId);
     return this.locked(async () => {
@@ -851,6 +1189,18 @@ export class WorkRemovalService {
       if (current.blockers.length) fail(current.blockers.join('；'));
       if (current.fingerprint !== plan.fingerprint)
         fail('作品、文件或引用已变化，请重新预览。');
+      if (
+        plan.mode === 'permanent' &&
+        (plan.requiresExpandedScopeConfirmation === true ||
+          current.requiresExpandedScopeConfirmation === true) &&
+        options?.confirmExpandedScope !== true
+      ) {
+        throw new WorkRemovalError(
+          409,
+          'EXPANDED_SCOPE_CONFIRMATION_REQUIRED',
+          '移入回收站后副本目录内存在新增或内容变更的原件/附件；必须先显式勾选确认一并永久删除，或移除无关文件后重新预览。',
+        );
+      }
       const volumeId = current.volumeId;
       const volumeRoot = current.volumeRoot;
       // HIGH-2a: Run any deferred 2PC deletion recovery on a hot-replugged volume before mutating.
