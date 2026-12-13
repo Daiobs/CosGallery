@@ -50,6 +50,10 @@ interface CollectionsState {
   loading: boolean;
   error: string | null;
   initialized: boolean;
+  stateGeneration: number;
+  initializeRequestToken: number;
+  currentCollectionSlug: string | null;
+  currentCollectionRequestToken: number;
   currentCollection: CollectionSummary | null;
   currentImages: FeedItem[];
   currentPage: number;
@@ -62,6 +66,10 @@ interface CollectionsState {
 const LOCAL_COLLECTIONS_STORAGE_KEY = 'foldergram-local-collections-v1';
 const DEFAULT_COLLECTION_SLUG = 'saved';
 const DEFAULT_COLLECTION_NAME = 'Saved';
+const inFlightInitializations = new WeakMap<
+  object,
+  { token: number; mode: CollectionsMode; promise: Promise<void> }
+>();
 
 function nowIso() {
   return new Date().toISOString();
@@ -265,7 +273,7 @@ function getCollectionMode(): CollectionsMode {
 }
 
 type MembershipMutationStore = Pick<CollectionsState,
-  'mode' | 'items' | 'error' | 'membershipByImageId' | 'membershipRefreshRequired' | 'savedStateByImageId' | 'pendingCollectionKeys'> & {
+  'mode' | 'stateGeneration' | 'items' | 'error' | 'membershipByImageId' | 'membershipRefreshRequired' | 'savedStateByImageId' | 'pendingCollectionKeys'> & {
   initialize(): Promise<void>;
   fetchMembership(imageId: number): Promise<ImageCollectionsPayload>;
   setSavedState(imageId: number, saved: boolean): void;
@@ -283,9 +291,14 @@ async function changeCollectionMembership(store: MembershipMutationStore, collec
   let committed = false;
   try {
     await store.initialize();
+    const generation = store.stateGeneration;
+    const expectedMode = store.mode;
     // Resolve an earlier successful write with an uncertain readback before
     // deciding whether an ordinary toggle should add or remove the item.
     const membership = await store.fetchMembership(item.id);
+    if (generation !== store.stateGeneration || store.mode !== expectedMode) {
+      return;
+    }
     const containsImage = membership.items.find(entry => entry.slug === collectionSlug)?.containsImage === true;
     const shouldAdd = forceAdd || !containsImage;
     if (store.mode === 'local') {
@@ -295,10 +308,16 @@ async function changeCollectionMembership(store: MembershipMutationStore, collec
       const result = shouldAdd
         ? await addImageToCollection(collectionSlug, item.id)
         : await removeImageFromCollection(collectionSlug, item.id);
+      if (generation !== store.stateGeneration || store.mode !== expectedMode) {
+        return;
+      }
       if (typeof result?.isSaved === 'boolean') store.setSavedState(item.id, result.isSaved);
     }
 
     committed = true;
+    if (generation !== store.stateGeneration || store.mode !== expectedMode) {
+      return;
+    }
     const entries = membership.items.map(entry => ({
       ...entry,
       containsImage: entry.slug === collectionSlug ? shouldAdd : entry.isDefault && shouldAdd ? true : entry.containsImage
@@ -332,6 +351,10 @@ export const useCollectionsStore = defineStore('collections', {
     loading: false,
     error: null,
     initialized: false,
+    stateGeneration: 0,
+    initializeRequestToken: 0,
+    currentCollectionSlug: null,
+    currentCollectionRequestToken: 0,
     currentCollection: null,
     currentImages: [],
     currentPage: 1,
@@ -370,6 +393,11 @@ export const useCollectionsStore = defineStore('collections', {
   },
   actions: {
     syncSavedState(item: FeedItem) {
+      const authStore = useAuthStore();
+      if (!authStore.canUseSharedCollections || this.mode === 'local') {
+        return;
+      }
+
       if (this.savedStateByImageId[item.id] === undefined) {
         this.savedStateByImageId[item.id] = item.isSaved === true;
       }
@@ -392,6 +420,10 @@ export const useCollectionsStore = defineStore('collections', {
     },
 
     resetForRebuild() {
+      inFlightInitializations.delete(this.$state);
+      this.stateGeneration += 1;
+      this.initializeRequestToken += 1;
+      this.currentCollectionRequestToken += 1;
       this.mode = getCollectionMode();
       this.items = [];
       this.membershipByImageId = {};
@@ -403,6 +435,26 @@ export const useCollectionsStore = defineStore('collections', {
       this.loading = false;
       this.error = null;
       this.initialized = false;
+      this.currentCollectionSlug = null;
+      this.currentCollection = null;
+      this.currentImages = [];
+      this.currentPage = 1;
+      this.currentHasMore = true;
+      this.loadingCollection = false;
+      this.collectionError = null;
+    },
+
+    clearCurrentCollection(expectedSlug?: string) {
+      if (
+        expectedSlug !== undefined &&
+        this.currentCollectionSlug !== expectedSlug &&
+        this.currentCollection?.slug !== expectedSlug
+      ) {
+        return;
+      }
+
+      this.currentCollectionRequestToken += 1;
+      this.currentCollectionSlug = null;
       this.currentCollection = null;
       this.currentImages = [];
       this.currentPage = 1;
@@ -419,42 +471,99 @@ export const useCollectionsStore = defineStore('collections', {
       }
 
       const mode = getCollectionMode();
-      if ((this.initialized && this.mode === mode && !force) || this.loading) {
+      if (this.initialized && this.mode === mode && !force) {
         return;
       }
 
+      const existingInit = inFlightInitializations.get(this.$state);
+      if (
+        !force &&
+        existingInit &&
+        existingInit.mode === mode &&
+        existingInit.token === this.initializeRequestToken
+      ) {
+        return existingInit.promise;
+      }
+
+      if (this.loading && this.mode === mode && !force) {
+        return;
+      }
+
+      const initToken = this.initializeRequestToken + 1;
+      const previousMode = this.mode;
+      this.initializeRequestToken = initToken;
+      if (previousMode !== mode) {
+        // Synchronously invalidate previous-mode caches and bump stateGeneration BEFORE
+        // awaiting network I/O so an error or superseding initialize(true) can never leak
+        // local bookmarks into shared mode or let late responses pollute the new session.
+        this.stateGeneration += 1;
+        this.initialized = false;
+        this.items = [];
+        this.membershipByImageId = {};
+        this.membershipRefreshRequired = [];
+        this.savedStateByImageId = {};
+        this.bookmarkedStateByImageId = {};
+      }
       this.mode = mode;
       this.loading = true;
       this.error = null;
 
-      try {
-        if (mode === 'shared') {
-          const payload = await fetchCollections();
-          this.items = payload.items;
-        } else {
-          const collections = readLocalCollections();
-          this.items = collections.map(toCollectionSummary);
-          const defaultCollection = collections.find((collection) => collection.isDefault);
-          this.savedStateByImageId = Object.fromEntries((defaultCollection?.items ?? []).map((item) => [item.id, true]));
-          this.bookmarkedStateByImageId = { ...this.savedStateByImageId };
-          writeLocalCollections(collections);
-        }
+      const initPromise = (async () => {
+        try {
+          if (mode === 'shared') {
+            const payload = await fetchCollections();
+            if (initToken !== this.initializeRequestToken || this.mode !== 'shared') {
+              return;
+            }
+            this.items = payload.items;
+          } else {
+            const collections = readLocalCollections();
+            if (initToken !== this.initializeRequestToken || this.mode !== 'local') {
+              return;
+            }
+            this.items = collections.map(toCollectionSummary);
+            const defaultCollection = collections.find((collection) => collection.isDefault);
+            this.membershipByImageId = {};
+            this.membershipRefreshRequired = [];
+            this.savedStateByImageId = Object.fromEntries((defaultCollection?.items ?? []).map((item) => [item.id, true]));
+            this.bookmarkedStateByImageId = { ...this.savedStateByImageId };
+            writeLocalCollections(collections);
+          }
 
-        this.initialized = true;
-      } catch (error) {
-        this.error = error instanceof Error ? error.message : 'Unable to load collections';
-      } finally {
-        this.loading = false;
-      }
+          this.initialized = true;
+        } catch (error) {
+          if (initToken !== this.initializeRequestToken) {
+            return;
+          }
+          this.error = error instanceof Error ? error.message : 'Unable to load collections';
+        } finally {
+          if (inFlightInitializations.get(this.$state)?.token === initToken) {
+            inFlightInitializations.delete(this.$state);
+          }
+          if (initToken === this.initializeRequestToken) {
+            this.loading = false;
+          }
+        }
+      })();
+
+      inFlightInitializations.set(this.$state, {
+        token: initToken,
+        mode,
+        promise: initPromise
+      });
+
+      return initPromise;
     },
 
     async fetchMembership(imageId: number, force = false) {
       await this.initialize();
+      const generation = this.stateGeneration;
+      const expectedMode = this.mode;
       if (!force && !this.membershipRefreshRequired.includes(imageId) && this.membershipByImageId[imageId]) {
         return this.membershipByImageId[imageId];
       }
 
-      if (this.mode === 'local') {
+      if (expectedMode === 'local') {
         const collections = readLocalCollections();
         const items: CollectionMembership[] = collections.map((collection) => ({
           ...toCollectionSummary(collection),
@@ -465,6 +574,9 @@ export const useCollectionsStore = defineStore('collections', {
           isSaved: items.some((item) => item.isDefault && item.containsImage),
           items
         };
+        if (generation !== this.stateGeneration || this.mode !== expectedMode) {
+          return payload;
+        }
         this.membershipByImageId[imageId] = payload;
         this.membershipRefreshRequired = this.membershipRefreshRequired.filter(id => id !== imageId);
         this.setSavedState(imageId, payload.isSaved);
@@ -472,6 +584,9 @@ export const useCollectionsStore = defineStore('collections', {
       }
 
       const payload = await fetchImageCollections(imageId);
+      if (generation !== this.stateGeneration || this.mode !== expectedMode) {
+        return payload;
+      }
       this.membershipByImageId[imageId] = payload;
       this.membershipRefreshRequired = this.membershipRefreshRequired.filter(id => id !== imageId);
       this.setSavedState(imageId, payload.isSaved);
@@ -487,14 +602,18 @@ export const useCollectionsStore = defineStore('collections', {
       this.pendingImageIds.push(item.id);
       let wasSaved: boolean | undefined;
       let savedChangeCommitted = false;
+      let generation = this.stateGeneration;
+      let expectedMode = this.mode;
 
       try {
         await this.initialize();
+        generation = this.stateGeneration;
+        expectedMode = this.mode;
         this.syncSavedState(item);
         wasSaved = this.savedStateByImageId[item.id] === true;
         this.error = null;
         this.setSavedState(item.id, !wasSaved);
-        if (this.mode === 'local') {
+        if (expectedMode === 'local') {
           this.toggleLocalDefaultSave(item, wasSaved);
         } else if (wasSaved) {
           await unsaveImage(item.id);
@@ -503,9 +622,15 @@ export const useCollectionsStore = defineStore('collections', {
         }
 
         savedChangeCommitted = true;
+        if (generation !== this.stateGeneration || this.mode !== expectedMode) {
+          return;
+        }
         if (!this.membershipRefreshRequired.includes(item.id)) this.membershipRefreshRequired.push(item.id);
         await this.refreshAfterMembershipChange(item.id);
       } catch (error) {
+        if (generation !== this.stateGeneration || this.mode !== expectedMode) {
+          return;
+        }
         if (!savedChangeCommitted && wasSaved !== undefined) this.setSavedState(item.id, wasSaved);
         this.error = savedChangeCommitted
           ? i18n.global.t('collections.bookmark.errors.refreshAfterSave')
@@ -590,9 +715,14 @@ export const useCollectionsStore = defineStore('collections', {
         throw new Error('Collection name already exists.');
       }
 
+      const stateGeneration = this.stateGeneration;
       const updatedCollection = this.mode === 'local'
         ? this.updateLocalCollectionName(collectionSlug, trimmedName)
         : (await updateCollectionRequest(collectionSlug, trimmedName)).collection;
+
+      if (stateGeneration !== this.stateGeneration) {
+        return updatedCollection;
+      }
 
       this.items = this.items.map((collection) =>
         collection.slug === collectionSlug ? updatedCollection : collection
@@ -625,6 +755,7 @@ export const useCollectionsStore = defineStore('collections', {
         throw new Error('Collection not found.');
       }
 
+      const stateGeneration = this.stateGeneration;
       const visibleCurrentItems = this.currentCollection?.slug === collectionSlug
         ? [...this.currentImages]
         : [];
@@ -632,8 +763,15 @@ export const useCollectionsStore = defineStore('collections', {
         ? this.deleteLocalCollection(collectionSlug)
         : (await deleteCollectionRequest(collectionSlug)).collection;
 
+      if (stateGeneration !== this.stateGeneration) {
+        return deletedCollection;
+      }
+
       if (this.mode === 'shared') {
         const collectionsPayload = await fetchCollections();
+        if (stateGeneration !== this.stateGeneration) {
+          return deletedCollection;
+        }
         this.items = collectionsPayload.items;
       }
 
@@ -643,11 +781,8 @@ export const useCollectionsStore = defineStore('collections', {
         this.bookmarkedStateByImageId[item.id] = true;
       }
 
-      if (this.currentCollection?.slug === collectionSlug) {
-        this.currentCollection = null;
-        this.currentImages = [];
-        this.currentPage = 1;
-        this.currentHasMore = true;
+      if (this.currentCollection?.slug === collectionSlug || this.currentCollectionSlug === collectionSlug) {
+        this.clearCurrentCollection();
       }
 
       return deletedCollection;
@@ -672,7 +807,27 @@ export const useCollectionsStore = defineStore('collections', {
     },
 
     async loadCollection(slug = DEFAULT_COLLECTION_SLUG, reset = true) {
-      await this.initialize();
+      const authStore = useAuthStore();
+      if (!authStore.canUseSharedCollections && !authStore.canUseLocalCollections) {
+        this.resetForRebuild();
+        return;
+      }
+
+      if (!reset) {
+        const activeSlug = this.currentCollectionSlug ?? this.currentCollection?.slug ?? null;
+        if (
+          this.loadingCollection ||
+          !this.currentHasMore ||
+          activeSlug !== slug ||
+          this.currentCollection?.slug !== slug
+        ) {
+          return;
+        }
+      }
+
+      const requestToken = this.currentCollectionRequestToken + 1;
+      this.currentCollectionRequestToken = requestToken;
+      this.currentCollectionSlug = slug;
 
       if (reset) {
         this.currentCollection = null;
@@ -681,17 +836,36 @@ export const useCollectionsStore = defineStore('collections', {
         this.currentHasMore = true;
       }
 
-      if (this.loadingCollection || !this.currentHasMore) {
-        return;
-      }
-
+      const page = this.currentPage;
+      const limit = this.currentLimit;
       this.loadingCollection = true;
       this.collectionError = null;
 
       try {
+        await this.initialize();
+        if (
+          requestToken !== this.currentCollectionRequestToken ||
+          slug !== this.currentCollectionSlug ||
+          page !== this.currentPage
+        ) {
+          return;
+        }
+
         const payload = this.mode === 'local'
-          ? this.loadLocalCollection(slug, this.currentPage, this.currentLimit)
-          : await fetchCollectionImages(slug, this.currentPage, this.currentLimit);
+          ? this.loadLocalCollection(slug, page, limit)
+          : await fetchCollectionImages(slug, page, limit);
+
+        if (
+          requestToken !== this.currentCollectionRequestToken ||
+          slug !== this.currentCollectionSlug ||
+          page !== this.currentPage
+        ) {
+          return;
+        }
+
+        if (!payload.collection || payload.collection.slug !== slug) {
+          throw new Error('Unable to load collection');
+        }
 
         this.currentCollection = payload.collection;
         this.currentImages.push(...payload.items);
@@ -700,13 +874,25 @@ export const useCollectionsStore = defineStore('collections', {
           this.savedStateByImageId[item.id] = saved;
           this.bookmarkedStateByImageId[item.id] = saved;
         }
-        this.currentPage += 1;
+        this.currentPage = page + 1;
         this.currentHasMore = payload.hasMore;
       } catch (error) {
-        this.currentCollection = null;
+        if (
+          requestToken !== this.currentCollectionRequestToken ||
+          slug !== this.currentCollectionSlug ||
+          page !== this.currentPage
+        ) {
+          return;
+        }
+
+        if (reset) {
+          this.currentCollection = null;
+        }
         this.collectionError = error instanceof Error ? error.message : 'Unable to load collection';
       } finally {
-        this.loadingCollection = false;
+        if (requestToken === this.currentCollectionRequestToken) {
+          this.loadingCollection = false;
+        }
       }
     },
 
@@ -857,14 +1043,22 @@ export const useCollectionsStore = defineStore('collections', {
     },
 
     async refreshAfterMembershipChange(imageId: number) {
-      if (this.mode === 'local') {
+      const generation = this.stateGeneration;
+      const expectedMode = this.mode;
+      if (expectedMode === 'local') {
         const collections = readLocalCollections();
+        if (generation !== this.stateGeneration || this.mode !== expectedMode) {
+          return;
+        }
         this.items = collections.map(toCollectionSummary);
         writeLocalCollections(collections);
         delete this.membershipByImageId[imageId];
         await this.fetchMembership(imageId, true);
       } else {
         const collectionsPayload = await fetchCollections();
+        if (generation !== this.stateGeneration || this.mode !== expectedMode) {
+          return;
+        }
         this.items = collectionsPayload.items;
         await this.fetchMembership(imageId, true);
       }

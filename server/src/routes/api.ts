@@ -721,9 +721,12 @@ const PUBLIC_SENSITIVE_MEDIA_KEYS = new Set([
   'volume'
 ]);
 
-function redactPublicMediaMetadata(value: unknown): unknown {
+function redactPublicMediaMetadata(
+  value: unknown,
+  options: { redactSensitiveKeys: boolean; stripSharedSaved: boolean }
+): unknown {
   if (Array.isArray(value)) {
-    return value.map((item) => redactPublicMediaMetadata(item));
+    return value.map((item) => redactPublicMediaMetadata(item, options));
   }
 
   if (!value || typeof value !== 'object') {
@@ -732,23 +735,40 @@ function redactPublicMediaMetadata(value: unknown): unknown {
 
   return Object.fromEntries(
     Object.entries(value as Record<string, unknown>)
-      .filter(([key]) => !PUBLIC_SENSITIVE_MEDIA_KEYS.has(key))
-      .map(([key, item]) => [key, redactPublicMediaMetadata(item)])
+      .filter(([key]) => !options.redactSensitiveKeys || !PUBLIC_SENSITIVE_MEDIA_KEYS.has(key))
+      .map(([key, item]) => [
+        key,
+        options.stripSharedSaved && key === 'isSaved'
+          ? false
+          : redactPublicMediaMetadata(item, options)
+      ])
   );
 }
 
 router.use((request, response, next) => {
+  if (request.method.toUpperCase() !== 'GET') {
+    next();
+    return;
+  }
+
   const isAnonymousPublicViewer =
     authService.isPublicViewerAccessEnabled() &&
     !authService.isAuthenticatedRequest(request);
+  const stripSharedSaved = !authService.hasCapability(request, 'canUseSharedCollections');
 
-  if (!isAnonymousPublicViewer || request.method.toUpperCase() !== 'GET') {
+  if (!isAnonymousPublicViewer && !stripSharedSaved) {
     next();
     return;
   }
 
   const sendJson = response.json.bind(response);
-  response.json = ((body: unknown) => sendJson(redactPublicMediaMetadata(body))) as typeof response.json;
+  response.json = ((body: unknown) =>
+    sendJson(
+      redactPublicMediaMetadata(body, {
+        redactSensitiveKeys: isAnonymousPublicViewer,
+        stripSharedSaved
+      })
+    )) as typeof response.json;
   next();
 });
 

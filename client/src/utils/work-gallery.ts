@@ -1,5 +1,5 @@
 import { toRaw } from 'vue';
-import type { ImageDetail, PostMediaItem } from '../types/api';
+import type { FeedItem, ImageDetail, PostMediaItem } from '../types/api';
 import type { LocationQuery } from 'vue-router';
 import { useFoldersStore } from '../stores/folders';
 import { parseCreatorGalleryLabel } from './creator-gallery-labels';
@@ -129,6 +129,29 @@ export function canonicalWorkGalleryRoute(creatorId: number, postId: number, ret
     name: 'canonical-work-gallery',
     params: { creatorId: String(creatorId), postId: String(postId) },
     ...(returnTo ? { query: libraryReadingQuery(returnTo) } : {})
+  };
+}
+
+export function explorePostRoute(
+  item: Pick<FeedItem, 'id' | 'matchedMediaId'>,
+  currentQuery: LocationQuery
+) {
+  const query: Record<string, string | null | Array<string | null>> = {};
+  for (const [key, value] of Object.entries(currentQuery)) {
+    if (key === 'media') continue;
+    query[key] = value;
+  }
+  if (
+    typeof item.matchedMediaId === 'number' &&
+    Number.isSafeInteger(item.matchedMediaId) &&
+    item.matchedMediaId > 0
+  ) {
+    query.media = String(item.matchedMediaId);
+  }
+  return {
+    name: 'image',
+    params: { id: String(item.id) },
+    query
   };
 }
 

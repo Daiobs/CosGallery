@@ -310,7 +310,8 @@ async function handleSignOut() {
 }
 
 function handleWindowKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape') {
+  if (event.key === 'Escape' && moreMenuOpen.value) {
+    event.preventDefault();
     closeMoreMenu();
   }
 }

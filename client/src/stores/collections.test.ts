@@ -483,4 +483,646 @@ describe('collections store', () => {
     expect(collectionsStore.error).toBe('Add failed');
     expect(collectionsStore.pendingCollectionKeys).toEqual([]);
   });
+
+  it('ignores a slow collection A response that arrives after switching to fast collection B', async () => {
+    const saved = createCollection('saved', 'Saved', true);
+    const alpha = createCollection('alpha', 'Alpha');
+    const beta = createCollection('beta', 'Beta');
+    fetchCollectionsMock.mockResolvedValue({ items: [saved, alpha, beta] });
+
+    let resolveAlpha!: (value: unknown) => void;
+    fetchCollectionImagesMock.mockImplementation((slug: string, page: number) => {
+      if (slug === 'alpha' && page === 1) {
+        return new Promise((resolve) => {
+          resolveAlpha = resolve;
+        });
+      }
+      if (slug === 'beta' && page === 1) {
+        return Promise.resolve({
+          collection: beta,
+          items: [createFeedItem(201)],
+          page: 1,
+          limit: 24,
+          total: 1,
+          hasMore: false
+        });
+      }
+      throw new Error(`Unexpected fetchCollectionImages(${slug}, ${page})`);
+    });
+
+    const store = useCollectionsStore();
+    await store.initialize();
+
+    const alphaPromise = store.loadCollection('alpha', true);
+    await vi.waitFor(() => expect(resolveAlpha).toBeTypeOf('function'));
+
+    await store.loadCollection('beta', true);
+
+    expect(fetchCollectionImagesMock).toHaveBeenCalledWith('beta', 1, 24);
+    expect(store.currentCollection?.slug).toBe('beta');
+    expect(store.currentImages.map((item) => item.id)).toEqual([201]);
+    expect(store.currentPage).toBe(2);
+    expect(store.currentHasMore).toBe(false);
+    expect(store.loadingCollection).toBe(false);
+
+    resolveAlpha({
+      collection: alpha,
+      items: [{ ...createFeedItem(101), isSaved: true }],
+      page: 1,
+      limit: 24,
+      total: 2,
+      hasMore: true
+    });
+    await alphaPromise;
+
+    expect(store.currentCollection?.slug).toBe('beta');
+    expect(store.currentCollection?.name).toBe('Beta');
+    expect(store.currentImages.map((item) => item.id)).toEqual([201]);
+    expect(store.currentPage).toBe(2);
+    expect(store.currentHasMore).toBe(false);
+    expect(store.loadingCollection).toBe(false);
+    expect(store.collectionError).toBeNull();
+    expect(store.savedStateByImageId[101]).toBeUndefined();
+  });
+
+  it('keeps B loading when slow A resolves first while slow B is still pending, then commits B', async () => {
+    const saved = createCollection('saved', 'Saved', true);
+    const alpha = createCollection('alpha', 'Alpha');
+    const beta = createCollection('beta', 'Beta');
+    fetchCollectionsMock.mockResolvedValue({ items: [saved, alpha, beta] });
+
+    let resolveAlpha!: (value: unknown) => void;
+    let resolveBeta!: (value: unknown) => void;
+    fetchCollectionImagesMock.mockImplementation((slug: string) => {
+      if (slug === 'alpha') {
+        return new Promise((resolve) => {
+          resolveAlpha = resolve;
+        });
+      }
+      if (slug === 'beta') {
+        return new Promise((resolve) => {
+          resolveBeta = resolve;
+        });
+      }
+      throw new Error(`Unexpected slug ${slug}`);
+    });
+
+    const store = useCollectionsStore();
+    await store.initialize();
+
+    const alphaPromise = store.loadCollection('alpha', true);
+    await vi.waitFor(() => expect(resolveAlpha).toBeTypeOf('function'));
+
+    const betaPromise = store.loadCollection('beta', true);
+    await vi.waitFor(() => expect(resolveBeta).toBeTypeOf('function'));
+
+    resolveAlpha({
+      collection: alpha,
+      items: [createFeedItem(101)],
+      page: 1,
+      limit: 24,
+      total: 1,
+      hasMore: true
+    });
+    await alphaPromise;
+
+    expect(store.loadingCollection).toBe(true);
+    expect(store.currentCollection).toBeNull();
+    expect(store.currentImages).toEqual([]);
+    expect(store.currentPage).toBe(1);
+    expect(store.collectionError).toBeNull();
+
+    resolveBeta({
+      collection: beta,
+      items: [createFeedItem(201), createFeedItem(202)],
+      page: 1,
+      limit: 24,
+      total: 2,
+      hasMore: false
+    });
+    await betaPromise;
+
+    expect(store.loadingCollection).toBe(false);
+    expect(store.currentCollection?.slug).toBe('beta');
+    expect(store.currentImages.map((item) => item.id)).toEqual([201, 202]);
+    expect(store.currentPage).toBe(2);
+    expect(store.currentHasMore).toBe(false);
+    expect(store.collectionError).toBeNull();
+  });
+
+  it('ignores a stale collection A error after switching to collection B whether B is loading or loaded', async () => {
+    const saved = createCollection('saved', 'Saved', true);
+    const alpha = createCollection('alpha', 'Alpha');
+    const beta = createCollection('beta', 'Beta');
+    const gamma = createCollection('gamma', 'Gamma');
+    fetchCollectionsMock.mockResolvedValue({ items: [saved, alpha, beta, gamma] });
+
+    let rejectAlpha!: (reason?: unknown) => void;
+    let resolveBeta!: (value: unknown) => void;
+    let rejectBeta!: (reason?: unknown) => void;
+    fetchCollectionImagesMock.mockImplementation((slug: string) => {
+      if (slug === 'alpha') {
+        return new Promise((_resolve, reject) => {
+          rejectAlpha = reject;
+        });
+      }
+      if (slug === 'beta') {
+        return new Promise((resolve, reject) => {
+          resolveBeta = resolve;
+          rejectBeta = reject;
+        });
+      }
+      if (slug === 'gamma') {
+        return Promise.resolve({
+          collection: gamma,
+          items: [createFeedItem(301)],
+          page: 1,
+          limit: 24,
+          total: 1,
+          hasMore: false
+        });
+      }
+      throw new Error(`Unexpected slug ${slug}`);
+    });
+
+    const store = useCollectionsStore();
+    await store.initialize();
+
+    // Case 1: A rejects while B is still loading
+    const alphaPromise = store.loadCollection('alpha', true);
+    await vi.waitFor(() => expect(rejectAlpha).toBeTypeOf('function'));
+
+    const betaPromise = store.loadCollection('beta', true);
+    await vi.waitFor(() => expect(resolveBeta).toBeTypeOf('function'));
+
+    rejectAlpha(new Error('Alpha network failure'));
+    await alphaPromise;
+
+    expect(store.collectionError).toBeNull();
+    expect(store.loadingCollection).toBe(true);
+
+    // Case 2: switch to fast Gamma while Beta is still pending, then Beta rejects after Gamma loaded
+    await store.loadCollection('gamma', true);
+    expect(store.currentCollection?.slug).toBe('gamma');
+    expect(store.loadingCollection).toBe(false);
+
+    rejectBeta(new Error('Beta late failure'));
+    await betaPromise;
+
+    expect(store.currentCollection?.slug).toBe('gamma');
+    expect(store.currentImages.map((item) => item.id)).toEqual([301]);
+    expect(store.collectionError).toBeNull();
+    expect(store.loadingCollection).toBe(false);
+  });
+
+  it('ignores stale collection A loadMore (page 2) responses and errors after switching to collection B', async () => {
+    const saved = createCollection('saved', 'Saved', true);
+    const alpha = createCollection('alpha', 'Alpha');
+    const beta = createCollection('beta', 'Beta');
+    fetchCollectionsMock.mockResolvedValue({ items: [saved, alpha, beta] });
+
+    let resolveAlphaPage2!: (value: unknown) => void;
+    fetchCollectionImagesMock.mockImplementation((slug: string, page: number) => {
+      if (slug === 'alpha' && page === 1) {
+        return Promise.resolve({
+          collection: alpha,
+          items: [createFeedItem(101)],
+          page: 1,
+          limit: 24,
+          total: 2,
+          hasMore: true
+        });
+      }
+      if (slug === 'alpha' && page === 2) {
+        return new Promise((resolve) => {
+          resolveAlphaPage2 = resolve;
+        });
+      }
+      if (slug === 'beta' && page === 1) {
+        return Promise.resolve({
+          collection: beta,
+          items: [createFeedItem(201)],
+          page: 1,
+          limit: 24,
+          total: 2,
+          hasMore: true
+        });
+      }
+      if (slug === 'beta' && page === 2) {
+        return Promise.resolve({
+          collection: beta,
+          items: [createFeedItem(202)],
+          page: 2,
+          limit: 24,
+          total: 2,
+          hasMore: false
+        });
+      }
+      throw new Error(`Unexpected fetchCollectionImages(${slug}, ${page})`);
+    });
+
+    const store = useCollectionsStore();
+    await store.initialize();
+
+    await store.loadCollection('alpha', true);
+    expect(store.currentImages.map((item) => item.id)).toEqual([101]);
+    expect(store.currentPage).toBe(2);
+
+    const alphaPage2Promise = store.loadCollection('alpha', false);
+    await vi.waitFor(() => expect(resolveAlphaPage2).toBeTypeOf('function'));
+
+    await store.loadCollection('beta', true);
+    expect(store.currentCollection?.slug).toBe('beta');
+    expect(store.currentImages.map((item) => item.id)).toEqual([201]);
+    expect(store.currentPage).toBe(2);
+
+    resolveAlphaPage2({
+      collection: alpha,
+      items: [createFeedItem(102)],
+      page: 2,
+      limit: 24,
+      total: 2,
+      hasMore: false
+    });
+    await alphaPage2Promise;
+
+    expect(store.currentCollection?.slug).toBe('beta');
+    expect(store.currentImages.map((item) => item.id)).toEqual([201]);
+    expect(store.currentPage).toBe(2);
+    expect(store.currentHasMore).toBe(true);
+    expect(store.loadingCollection).toBe(false);
+
+    // Loading page 2 of B still works cleanly and only appends B's page 2 items.
+    await store.loadCollection('beta', false);
+    expect(store.currentImages.map((item) => item.id)).toEqual([201, 202]);
+    expect(store.currentPage).toBe(3);
+    expect(store.currentHasMore).toBe(false);
+  });
+
+  it('scopes loadMore strictly to the currently loaded slug and deduplicates concurrent loadMore calls', async () => {
+    const saved = createCollection('saved', 'Saved', true);
+    const beta = createCollection('beta', 'Beta');
+    fetchCollectionsMock.mockResolvedValue({ items: [saved, beta] });
+
+    let resolveBetaPage2!: (value: unknown) => void;
+    fetchCollectionImagesMock.mockImplementation((slug: string, page: number) => {
+      if (slug === 'beta' && page === 1) {
+        return Promise.resolve({
+          collection: beta,
+          items: [createFeedItem(201)],
+          page: 1,
+          limit: 24,
+          total: 2,
+          hasMore: true
+        });
+      }
+      if (slug === 'beta' && page === 2) {
+        return new Promise((resolve) => {
+          resolveBetaPage2 = resolve;
+        });
+      }
+      throw new Error(`Unexpected fetchCollectionImages(${slug}, ${page})`);
+    });
+
+    const store = useCollectionsStore();
+    await store.initialize();
+
+    // Pagination before any collection is loaded is refused.
+    await store.loadCollection('beta', false);
+    expect(fetchCollectionImagesMock).not.toHaveBeenCalled();
+
+    await store.loadCollection('beta', true);
+    expect(fetchCollectionImagesMock).toHaveBeenCalledTimes(1);
+
+    // Pagination for a mismatched slug is refused.
+    await store.loadCollection('alpha', false);
+    expect(fetchCollectionImagesMock).toHaveBeenCalledTimes(1);
+
+    // Duplicate concurrent loadMore for the same slug only issues one request.
+    const page2First = store.loadCollection('beta', false);
+    await vi.waitFor(() => expect(resolveBetaPage2).toBeTypeOf('function'));
+    await store.loadCollection('beta', false);
+    expect(fetchCollectionImagesMock).toHaveBeenCalledTimes(2);
+
+    resolveBetaPage2({
+      collection: beta,
+      items: [createFeedItem(202)],
+      page: 2,
+      limit: 24,
+      total: 2,
+      hasMore: false
+    });
+    await page2First;
+
+    expect(store.currentImages.map((item) => item.id)).toEqual([201, 202]);
+    expect(store.currentHasMore).toBe(false);
+  });
+
+  it('invalidates in-flight collection loads across resetForRebuild, clearCurrentCollection, cold initialize switch, and delete', async () => {
+    const saved = createCollection('saved', 'Saved', true);
+    const alpha = createCollection('alpha', 'Alpha');
+    const beta = createCollection('beta', 'Beta');
+
+    // 1. Cold initialize switch: A waits on fetchCollections, user switches to B before init resolves -> A never fetches images.
+    let resolveCollections!: (value: unknown) => void;
+    fetchCollectionsMock.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveCollections = resolve;
+    }));
+    fetchCollectionImagesMock.mockImplementation((slug: string, page: number) => {
+      if (slug === 'beta' && page === 1) {
+        return Promise.resolve({
+          collection: beta,
+          items: [createFeedItem(201)],
+          page: 1,
+          limit: 24,
+          total: 2,
+          hasMore: true
+        });
+      }
+      throw new Error(`Unexpected fetchCollectionImages(${slug}, ${page})`);
+    });
+
+    const store = useCollectionsStore();
+    const coldAlpha = store.loadCollection('alpha', true);
+    const coldBeta = store.loadCollection('beta', true);
+    await vi.waitFor(() => expect(resolveCollections).toBeTypeOf('function'));
+    resolveCollections({ items: [saved, alpha, beta] });
+    await Promise.all([coldAlpha, coldBeta]);
+
+    expect(fetchCollectionsMock).toHaveBeenCalledTimes(1);
+    expect(fetchCollectionImagesMock).toHaveBeenCalledTimes(1);
+    expect(fetchCollectionImagesMock).toHaveBeenCalledWith('beta', 1, 24);
+    expect(store.currentCollection?.slug).toBe('beta');
+
+    // 2. clearCurrentCollection ignores mismatched slug, clears matching slug, and drops late responses.
+    store.clearCurrentCollection('alpha');
+    expect(store.currentCollection?.slug).toBe('beta');
+
+    let resolveBetaPage2!: (value: unknown) => void;
+    fetchCollectionImagesMock.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveBetaPage2 = resolve;
+    }));
+    const pendingBetaPage2 = store.loadCollection('beta', false);
+    await vi.waitFor(() => expect(resolveBetaPage2).toBeTypeOf('function'));
+
+    store.clearCurrentCollection('beta');
+    expect(store.currentCollection).toBeNull();
+    expect(store.currentImages).toEqual([]);
+    expect(store.loadingCollection).toBe(false);
+
+    resolveBetaPage2({
+      collection: beta,
+      items: [createFeedItem(202)],
+      page: 2,
+      limit: 24,
+      total: 2,
+      hasMore: false
+    });
+    await pendingBetaPage2;
+    expect(store.currentCollection).toBeNull();
+    expect(store.currentImages).toEqual([]);
+
+    // 3. resetForRebuild (auth/identity change) drops late responses and errors.
+    let resolveAfterRebuild!: (value: unknown) => void;
+    fetchCollectionImagesMock.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveAfterRebuild = resolve;
+    }));
+    const pendingAlpha = store.loadCollection('alpha', true);
+    await vi.waitFor(() => expect(resolveAfterRebuild).toBeTypeOf('function'));
+
+    store.resetForRebuild();
+    resolveAfterRebuild({
+      collection: alpha,
+      items: [createFeedItem(101)],
+      page: 1,
+      limit: 24,
+      total: 1,
+      hasMore: false
+    });
+    await pendingAlpha;
+
+    expect(store.currentCollection).toBeNull();
+    expect(store.currentImages).toEqual([]);
+    expect(store.loadingCollection).toBe(false);
+    expect(store.collectionError).toBeNull();
+
+    // 4. Deleting the active collection invalidates its in-flight loadMore so it cannot resurrect.
+    fetchCollectionsMock.mockResolvedValue({ items: [saved, alpha] });
+    fetchCollectionImagesMock.mockResolvedValueOnce({
+      collection: alpha,
+      items: [createFeedItem(101)],
+      page: 1,
+      limit: 24,
+      total: 2,
+      hasMore: true
+    });
+    await store.loadCollection('alpha', true);
+
+    let resolveDeletedPage2!: (value: unknown) => void;
+    fetchCollectionImagesMock.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveDeletedPage2 = resolve;
+    }));
+    const deletedPage2 = store.loadCollection('alpha', false);
+    await vi.waitFor(() => expect(resolveDeletedPage2).toBeTypeOf('function'));
+
+    deleteCollectionMock.mockResolvedValue({ ok: true, collection: alpha });
+    fetchCollectionsMock.mockResolvedValue({ items: [saved] });
+    await store.deleteCollection('alpha');
+    expect(store.currentCollection).toBeNull();
+
+    resolveDeletedPage2({
+      collection: alpha,
+      items: [createFeedItem(102)],
+      page: 2,
+      limit: 24,
+      total: 2,
+      hasMore: false
+    });
+    await deletedPage2;
+    expect(store.currentCollection).toBeNull();
+    expect(store.currentImages).toEqual([]);
+  });
+
+  it('preserves default saved collection protection and fast switching in local mode', async () => {
+    useLocalCollectionsMode();
+    const store = useCollectionsStore();
+    const itemA = createFeedItem(71);
+    const itemB = createFeedItem(72);
+
+    await store.initialize();
+    await store.createAndAdd('Alpha', itemA);
+    await store.createAndAdd('Beta', itemB);
+
+    await expect(store.updateCollectionName('saved', 'Renamed')).rejects.toThrow('Collection not found.');
+    await expect(store.deleteCollection('saved')).rejects.toThrow('Collection not found.');
+
+    const alphaLoad = store.loadCollection('alpha', true);
+    const betaLoad = store.loadCollection('beta', true);
+    await Promise.all([alphaLoad, betaLoad]);
+
+    expect(store.currentCollection?.slug).toBe('beta');
+    expect(store.currentImages.map((item) => item.id)).toEqual([72]);
+    expect(store.loadingCollection).toBe(false);
+    expect(fetchCollectionImagesMock).not.toHaveBeenCalled();
+    expect(updateCollectionMock).not.toHaveBeenCalled();
+    expect(deleteCollectionMock).not.toHaveBeenCalled();
+  });
+
+  it('never seeds local saved/bookmarked state from server item.isSaved in anonymous public mode and saves on first click (§6.3c)', async () => {
+    useLocalCollectionsMode();
+    const store = useCollectionsStore();
+    const itemWithLeakedSaved: FeedItem = {
+      ...createFeedItem(88),
+      isSaved: true
+    };
+
+    // Even before initialize(), syncSavedState must ignore server isSaved when canUseSharedCollections is false
+    store.syncSavedState(itemWithLeakedSaved);
+    expect(store.isSaved(88)).toBe(false);
+    expect(store.isBookmarked(88)).toBe(false);
+
+    await store.initialize();
+    store.syncSavedState(itemWithLeakedSaved);
+    expect(store.isSaved(88)).toBe(false);
+    expect(store.isBookmarked(88)).toBe(false);
+
+    // First click in fresh anonymous browser MUST save into localStorage (not attempt removing a non-existent entry)
+    await store.toggleDefaultSave(itemWithLeakedSaved);
+    expect(store.isSaved(88)).toBe(true);
+    expect(store.isBookmarked(88)).toBe(true);
+    expect(store.defaultCollection?.itemCount).toBe(1);
+    expect(window.localStorage.getItem('foldergram-local-collections-v1')).toContain('"id":88');
+    expect(saveImageMock).not.toHaveBeenCalled();
+    expect(unsaveImageMock).not.toHaveBeenCalled();
+
+    // Second click unsaves cleanly
+    await store.toggleDefaultSave(itemWithLeakedSaved);
+    expect(store.isSaved(88)).toBe(false);
+    expect(store.isBookmarked(88)).toBe(false);
+    expect(store.defaultCollection?.itemCount).toBe(0);
+  });
+
+  it('clears shared saved/membership cache when transitioning from authenticated shared mode to anonymous local mode on logout (§6.3c)', async () => {
+    const authStore = useAuthStore();
+    const savedCollection = createCollection('saved', 'Saved', true);
+    fetchCollectionsMock.mockResolvedValue({ items: [savedCollection] });
+    fetchImageCollectionsMock.mockResolvedValue({
+      imageId: 91,
+      isSaved: true,
+      items: [{ ...savedCollection, containsImage: true }]
+    });
+
+    const store = useCollectionsStore();
+    const item: FeedItem = { ...createFeedItem(91), isSaved: true };
+    await store.initialize();
+    store.syncSavedState(item);
+    await store.fetchMembership(91);
+    expect(store.isSaved(91)).toBe(true);
+    expect(store.isBookmarked(91)).toBe(true);
+
+    // Simulate logout to anonymous public browsing
+    useLocalCollectionsMode();
+    await store.initialize();
+    store.syncSavedState(item);
+
+    expect(store.mode).toBe('local');
+    expect(store.isSaved(91)).toBe(false);
+    expect(store.isBookmarked(91)).toBe(false);
+    expect(store.membershipByImageId[91]).toBeUndefined();
+
+    // Simulate logging back in as admin -> shared mode syncSavedState works as before
+    authStore.$patch({
+      role: 'admin',
+      authenticated: true,
+      likesMode: 'shared',
+      capabilities: {
+        canManageLibrary: true,
+        canDeleteMedia: true,
+        canAccessSettings: true,
+        canUseSharedLikes: true,
+        canUseLocalFavorites: false,
+        canUseSharedCollections: true,
+        canUseLocalCollections: false
+      }
+    });
+    await store.initialize();
+    store.syncSavedState(item);
+    expect(store.mode).toBe('shared');
+    expect(store.isSaved(91)).toBe(true);
+    expect(store.isBookmarked(91)).toBe(true);
+  });
+
+  it('[PR52-P1-1] drops late fetchMembership/refresh responses after logout AND clears local caches synchronously before shared fetchCollections even if first fetch fails', async () => {
+    const authStore = useAuthStore();
+    const savedCollection = createCollection('saved', 'Saved', true);
+    const secretCollection = createCollection('secret-admin', 'Secret Admin Vault', false);
+    fetchCollectionsMock.mockResolvedValue({ items: [savedCollection, secretCollection] });
+
+    const store = useCollectionsStore();
+    await store.initialize();
+
+    // 1. Start in-flight admin fetchMembership(91), then logout to local mode before it resolves!
+    let resolveAdminMembership!: (value: unknown) => void;
+    fetchImageCollectionsMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveAdminMembership = resolve;
+        })
+    );
+    const pendingMembership = store.fetchMembership(91);
+    await vi.waitFor(() => expect(resolveAdminMembership).toBeTypeOf('function'));
+
+    // Logout -> resetForRebuild() switches to local mode
+    useLocalCollectionsMode();
+    store.resetForRebuild();
+    await store.initialize();
+
+    // Late admin response arrives -> MUST be discarded so anonymous session sees zero private collections!
+    resolveAdminMembership({
+      imageId: 91,
+      isSaved: true,
+      items: [
+        { ...savedCollection, containsImage: true },
+        { ...secretCollection, containsImage: true }
+      ]
+    });
+    await pendingMembership;
+
+    expect(store.mode).toBe('local');
+    expect(store.isSaved(91)).toBe(false);
+    expect(store.isBookmarked(91)).toBe(false);
+    expect(store.membershipByImageId[91]).toBeUndefined();
+
+    // 2. Save item 95 locally in anonymous mode, then log in as admin where FIRST fetchCollections() fails!
+    await store.toggleDefaultSave(createFeedItem(95));
+    expect(store.isSaved(95)).toBe(true);
+
+    authStore.$patch({
+      role: 'admin',
+      authenticated: true,
+      likesMode: 'shared',
+      capabilities: {
+        canManageLibrary: true,
+        canDeleteMedia: true,
+        canAccessSettings: true,
+        canUseSharedLikes: true,
+        canUseLocalFavorites: false,
+        canUseSharedCollections: true,
+        canUseLocalCollections: false
+      }
+    });
+    fetchCollectionsMock.mockRejectedValueOnce(new Error('transient-network-error'));
+    await store.initialize();
+    // Even though first shared fetchCollections() failed, local saved state for #95 MUST already be cleared!
+    expect(store.mode).toBe('shared');
+    expect(store.isSaved(95)).toBe(false);
+    expect(store.isBookmarked(95)).toBe(false);
+
+    // Retry initialize() succeeds -> local item #95 STILL never leaks into shared mode!
+    fetchCollectionsMock.mockResolvedValueOnce({ items: [savedCollection] });
+    await store.initialize();
+    expect(store.initialized).toBe(true);
+    expect(store.isSaved(95)).toBe(false);
+    expect(store.isBookmarked(95)).toBe(false);
+  });
 });

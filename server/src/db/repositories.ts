@@ -2,7 +2,7 @@ import { databaseManager, runInWriteTransaction, withImmediateTransaction } from
 import { assertLegacyPostUnowned, requireCurrentTarget, type LegacyPostTarget } from './legacy-post-removal.js';
 import { notifyLibraryIndexReset } from './library-reset-hooks.js';
 import { createUnchangedReadCache } from './unchanged-read-cache.js';
-import { searchVisiblePostMatches } from './media-search.js';
+import { resolveSearchMatchedMembers, searchVisiblePostMatches } from './media-search.js';
 import { invalidateGalleryStatisticsCache } from '../services/gallery-statistics-cache.js';
 import { effectivePostSortSql } from './work-sort-sql.js';
 import { getReelOriginalVersion, clearReelSourceVersionCache } from '../utils/reel-source-version.js';
@@ -59,6 +59,15 @@ import type {
 } from '../types/models.js';
 
 import type { DatabaseSync } from 'node:sqlite';
+
+export type SearchFeedPost = FeedPost & {
+  mediaCount: number;
+  imageCount: number;
+  videoCount: number;
+  hasVideo: boolean;
+  matchedMediaId?: number;
+  matchedMediaIndex?: number;
+};
 
 export interface FeedReadOptions {
   // Candidate selection may defer media, but API results must be batch-hydrated before returning.
@@ -2653,7 +2662,12 @@ export const postRepository = {
     return unique.flatMap(id=>byId.has(id)?[byId.get(id)!]:[]);
   },
 
-  searchVisiblePosts(query: string, page: number, limit: number): { total: number; items: FeedPost[] } {
+  searchVisiblePosts(
+    query: string,
+    page: number,
+    limit: number,
+    options: FeedReadOptions = {}
+  ): { total: number; items: SearchFeedPost[] } {
     const matches = searchVisiblePostMatches(query, {
       database: databaseManager.connection,
       visiblePostWhereSql: VISIBLE_POST_WHERE_SQL
@@ -2668,23 +2682,122 @@ export const postRepository = {
       return { total, items: [] };
     }
     const pageIds = pageMatches.map((match) => match.postId);
+    const hasMediaTrashEntries = tableExists(databaseManager.connection, 'media_trash_entries');
+    const activeMediaTrashClause = hasMediaTrashEntries
+      ? 'AND NOT EXISTS (SELECT 1 FROM media_trash_entries AS m WHERE m.image_id = img.id AND m.active = 1)'
+      : '';
     const rows = database.prepare(
       `
-      ${BASE_POST_SELECT_SQL}
-      WHERE posts.id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
+      WITH page_ids AS MATERIALIZED (
+        SELECT CAST(value AS INTEGER) AS post_id
+        FROM json_each(?)
+      ),
+      member_counts AS (
+        SELECT
+          pi.post_id AS postId,
+          COUNT(*) AS mediaCount,
+          SUM(CASE WHEN img.media_type = 'image' THEN 1 ELSE 0 END) AS imageCount,
+          SUM(CASE WHEN img.media_type = 'video' THEN 1 ELSE 0 END) AS videoCount
+        FROM page_ids
+        CROSS JOIN post_items AS pi ON pi.post_id = page_ids.post_id
+        CROSS JOIN images AS img ON img.id = pi.image_id
+        WHERE img.is_deleted = 0
+          AND img.is_trashed = 0
+          ${activeMediaTrashClause}
+        GROUP BY pi.post_id
+      )
+      SELECT
+        posts.id,
+        posts.folder_id AS folderId,
+        folders.slug AS folderSlug,
+        folders.name AS folderName,
+        folders.folder_path AS folderPath,
+        images.filename,
+        posts.caption AS caption,
+        posts.post_type AS postType,
+        posts.content_rating AS contentRating,
+        posts.source_path AS sourcePath,
+        ${WORK_DISPLAY_TITLE_SQL} AS workDisplayTitle,
+        images.width,
+        images.height,
+        images.media_type AS mediaType,
+        images.duration_ms AS durationMs,
+        images.is_animated AS isAnimated,
+        printf('%lld:%lld', images.file_size, round(images.mtime_ms)) AS derivativeSourceVersion,
+        images.thumbnail_path AS thumbnailUrl,
+        images.preview_path AS previewUrl,
+        images.playback_strategy AS playbackStrategy,
+        posts.sort_timestamp AS sortTimestamp,
+        posts.taken_at AS takenAt,
+        COALESCE(member_counts.mediaCount, 0) AS itemCount,
+        COALESCE(member_counts.mediaCount, 0) AS mediaCount,
+        COALESCE(member_counts.imageCount, 0) AS imageCount,
+        COALESCE(member_counts.videoCount, 0) AS videoCount,
+        ${POST_SAVED_SELECT_SQL},
+        places.id AS placeId,
+        places.slug AS placeSlug,
+        places.display_name AS placeName,
+        places.kind AS placeKind,
+        places.is_approximate AS placeIsApproximate
+      FROM page_ids
+      CROSS JOIN posts ON posts.id = page_ids.post_id
+      INNER JOIN folders ON folders.id = posts.folder_id
+      JOIN post_items ON post_items.post_id = posts.id AND post_items.position = 1
+      JOIN images ON images.id = post_items.image_id
+      LEFT JOIN member_counts ON member_counts.postId = posts.id
+      LEFT JOIN places ON places.id = posts.place_id
       `
-    ).all(JSON.stringify(pageIds)) as unknown as FeedPost[];
+    ).all(JSON.stringify(pageIds)) as unknown as SearchFeedPost[];
     const byId = new Map(rows.map((row) => [row.id, row]));
-    const ordered = pageIds
-      .map((id) => byId.get(id))
-      .filter((row): row is FeedPost => row !== undefined);
+    const ordered: SearchFeedPost[] = [];
+    for (const id of pageIds) {
+      const row = byId.get(id);
+      if (!row) continue;
+      const mediaCount = Number(row.mediaCount ?? row.itemCount ?? 0);
+      const imageCount = Number(row.imageCount ?? 0);
+      const videoCount = Number(row.videoCount ?? 0);
+      row.itemCount = mediaCount;
+      row.mediaCount = mediaCount;
+      row.imageCount = imageCount;
+      row.videoCount = videoCount;
+      row.hasVideo = videoCount > 0;
+      row.isAnimated = Boolean(row.isAnimated);
+      ordered.push(row);
+    }
+    const hydrated = (
+      options.hydrateMedia === false
+        ? ordered.map((post) => ({
+            ...post,
+            mediaItems: [],
+            postType: post.itemCount > 1 ? 'carousel' : (post.postType || 'single')
+          }))
+        : this.hydratePostItems(
+            ordered,
+            options.mediaPreviewLimit !== undefined ? { maxItemsPerPost: options.mediaPreviewLimit } : undefined
+          )
+    ) as SearchFeedPost[];
+    const matchedMembersByPostId = resolveSearchMatchedMembers(
+      databaseManager.connection,
+      query,
+      pageMatches,
+      hydrated
+    );
+    if (matchedMembersByPostId.size > 0) {
+      for (const post of hydrated) {
+        const hit = matchedMembersByPostId.get(post.id);
+        if (hit) {
+          post.matchedMediaId = hit.matchedMediaId;
+          post.matchedMediaIndex = hit.matchedMediaIndex;
+        }
+      }
+    }
     return {
       total,
-      items: this.hydratePostItems(ordered)
+      items: hydrated
     };
   },
 
-  listVisibleSearch(query: string, page: number, limit: number): FeedPost[] {
+  listVisibleSearch(query: string, page: number, limit: number): SearchFeedPost[] {
     return this.searchVisiblePosts(query, page, limit).items;
   },
 

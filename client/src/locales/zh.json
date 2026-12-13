@@ -1588,7 +1588,8 @@
     "folderPostsOne": "{count} 项媒体",
     "folderPostsOther": "{count} 项媒体",
     "folderAliasContext": "别名：{alias}",
-    "searchLabel": "搜索博主、别名、作品标题、媒体或图库目录"
+    "searchLabel": "搜索博主、别名、作品标题、媒体或图库目录",
+    "matchedMediaBadge": "命中第 {index} 张"
   },
   "mediaRemoval": {
     "legacyErrors": {
