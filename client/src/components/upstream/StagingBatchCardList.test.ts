@@ -353,4 +353,85 @@ describe('StagingBatchCardList (§4.4 lease & save-intent protection)', () => {
     expect(busyWrapper.emitted('resolve-intent-task')).toBeUndefined();
     busyWrapper.unmount();
   });
+
+  it('[PR50-P2-4] always pins unresolved save-intent claimed tasks in primaryAttentionTasks even when failed tasks exist and total > 5', async () => {
+    const router = createTestRouter();
+    await router.push('/creator-admission/staging');
+    await router.isReady();
+
+    const makeTask = (taskId: number, overrides: Partial<UpstreamStagingAttentionTask> = {}): UpstreamStagingAttentionTask => ({
+      taskId,
+      entryId: 500 + taskId,
+      creatorId: 11,
+      creatorName: 'SynthCreator',
+      source: 'ecytt',
+      sourceOrder: taskId,
+      expectedRemoteFilename: `${taskId}`,
+      title: `Set ${taskId}`,
+      status: 'pending',
+      attemptCount: 1,
+      claimedBy: null,
+      claimedAt: null,
+      intentAt: null,
+      hasUnresolvedSaveIntent: false,
+      claimExpired: false,
+      lastError: null,
+      updatedAt: '2026-12-13T00:00:00.000Z',
+      ...overrides
+    });
+
+    const batch = makeBatch({
+      id: '2026-12-13-pin-intent',
+      counts: {
+        total: 7,
+        pending: 4,
+        claimed: 1,
+        staged: 0,
+        downloaded: 0,
+        unpacking: 0,
+        unpacked: 0,
+        ingested: 0,
+        failed: 2,
+        cancelled: 0,
+        retryableFailed: 2,
+        unresolvedIntent: 1,
+        activeClaimed: 1,
+        expiredClaimed: 0
+      },
+      attentionTasks: [
+        makeTask(201, { status: 'failed', lastError: 'SHARE_404' }),
+        makeTask(202, { status: 'failed', lastError: 'SHARE_404' }),
+        makeTask(203, {
+          status: 'claimed',
+          claimedBy: 'ext-w1',
+          claimedAt: '2026-12-13T00:00:00.000Z',
+          intentAt: '2026-12-13T00:00:05.000Z',
+          hasUnresolvedSaveIntent: true
+        }),
+        makeTask(204, { status: 'pending' }),
+        makeTask(205, { status: 'pending' }),
+        makeTask(206, { status: 'pending' }),
+        makeTask(207, { status: 'pending' })
+      ]
+    });
+
+    const wrapper = mount(StagingBatchCardList, {
+      props: {
+        batches: [batch],
+        liveStagingItems: [],
+        working: false,
+        scanning: false,
+        batchUnpackProgress: null
+      },
+      global: { plugins: [router] }
+    });
+
+    // Task 203 (claimed WITH unresolved save intent) MUST be pinned in the visible primary list (NOT collapsed in <details>)!
+    const batchCard = wrapper.get('[data-test="staging-batch-row-2026-12-13-pin-intent"]');
+    const details = batchCard.find('details');
+    expect(details.exists()).toBe(true);
+    expect(details.find('[data-test="resolve-intent-staged-203"]').exists()).toBe(false);
+    expect(batchCard.get('[data-test="resolve-intent-staged-203"]').exists()).toBe(true);
+    wrapper.unmount();
+  });
 });

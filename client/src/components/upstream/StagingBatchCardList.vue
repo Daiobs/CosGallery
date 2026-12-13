@@ -597,13 +597,17 @@ function batchNonFailedAttentionTasks(batch: UpstreamStagingBatchView): Upstream
 }
 
 function primaryAttentionTasks(batch: UpstreamStagingBatchView): UpstreamStagingAttentionTask[] {
-  const failed = batchFailedTasks(batch);
-  const others = batchNonFailedAttentionTasks(batch);
-  if (failed.length + others.length <= 5) {
-    return [...failed, ...others];
+  const all = batchAttentionTasks(batch);
+  const unresolved = all.filter((t) => Boolean(t.hasUnresolvedSaveIntent));
+  const failed = all.filter((t) => t.status === 'failed' && !t.hasUnresolvedSaveIntent);
+  const others = all.filter((t) => t.status !== 'failed' && !t.hasUnresolvedSaveIntent);
+  const ordered = [...unresolved, ...failed, ...others];
+  if (ordered.length <= 5) {
+    return ordered;
   }
-  if (failed.length > 0) {
-    return failed;
+  const pinned = [...unresolved, ...failed];
+  if (pinned.length > 0) {
+    return pinned;
   }
   return others.slice(0, 5);
 }

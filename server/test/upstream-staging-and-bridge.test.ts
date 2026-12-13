@@ -1773,4 +1773,81 @@ describe.sequential('M1: upstream staging service, bridge protocol, deletion gua
     expect(appended.createdCount).toBe(1);
     expect(appended.batch.status).toBe('staging');
   });
+
+  it('[PR50-P1-1] rejects cancelling a claimed task with unresolved save intent unless transferNotAttempted is attested', async () => {
+    const c = seedCreatorWithEntries('SynthCancelIntentGuard', 3510, [941, 942]);
+    const db = databaseManager.connection;
+    const staging = new UpstreamStagingService(db);
+    const created = staging.createOrAppendBatch({ entryIds: c.entryIds });
+
+    const claimed = staging.claimForBridge({ workerId: 'worker-cancel-guard' });
+    expect(claimed).not.toBeNull();
+    expect(claimed!.items).toHaveLength(2);
+    const [t1, t2] = claimed!.items as [(typeof claimed.items)[number], (typeof claimed.items)[number]];
+
+    const intent = staging.recordSaveIntent(created.batch.id, {
+      workerId: 'worker-cancel-guard',
+      taskIds: [t1.taskId, t2.taskId]
+    });
+
+    // Direct status='cancelled' without transferNotAttempted MUST fail closed with 409 UNRESOLVED_SAVE_INTENT!
+    expect(() =>
+      staging.batchUpdateTaskStatus({
+        workerId: 'worker-cancel-guard',
+        updates: [{ taskId: t1.taskId, status: 'cancelled', expectedAttempt: 1 }]
+      })
+    ).toThrow(/UNRESOLVED_SAVE_INTENT|已登记云端转存意图/);
+
+    // Verify task #1 remained claimed with intact intent evidence!
+    expect(
+      db.prepare('SELECT status, claimed_by, intent_token FROM upstream_staging_tasks WHERE id = ?').get(t1.taskId)
+    ).toEqual({ status: 'claimed', claimed_by: 'worker-cancel-guard', intent_token: intent.intentToken });
+
+    // Explicit transferNotAttempted: true succeeds and clears intent evidence cleanly!
+    const cancelledRes = staging.batchUpdateTaskStatus({
+      workerId: 'worker-cancel-guard',
+      updates: [{ taskId: t2.taskId, status: 'cancelled', transferNotAttempted: true, expectedAttempt: 1 }]
+    });
+    expect(cancelledRes.updatedCount).toBe(1);
+    expect(
+      db.prepare('SELECT status, claimed_by, intent_token, intent_at FROM upstream_staging_tasks WHERE id = ?').get(t2.taskId)
+    ).toEqual({ status: 'cancelled', claimed_by: null, intent_token: null, intent_at: null });
+  });
+
+  it('[PR50-P2-4] orders unresolved save intents first in attentionTasks before 50-item truncation', () => {
+    const orders = Array.from({ length: 55 }, (_, i) => i + 1);
+    const c = seedCreatorWithEntries('SynthAttentionOrder', 3511, orders);
+    const db = databaseManager.connection;
+    const staging = new UpstreamStagingService(db);
+    const created = staging.createOrAppendBatch({ entryIds: c.entryIds });
+
+    const rows = db
+      .prepare('SELECT id, source_order FROM upstream_staging_tasks WHERE batch_id = ? ORDER BY source_order ASC')
+      .all(created.batch.id) as Array<{ id: number; source_order: number }>;
+    // Mark first 53 as newer failed (no intent), last 2 as older claimed/failed WITH unresolved save intent!
+    const newerTs = '2026-12-13T12:00:00.000Z';
+    const olderTs = '2026-12-13T08:00:00.000Z';
+    for (let i = 0; i < 53; i += 1) {
+      db.prepare("UPDATE upstream_staging_tasks SET status = 'failed', last_error = 'NET_ERR', updated_at = ? WHERE id = ?").run(
+        newerTs,
+        rows[i]!.id
+      );
+    }
+    const intentClaimedId = rows[53]!.id;
+    const intentFailedId = rows[54]!.id;
+    db.prepare(
+      "UPDATE upstream_staging_tasks SET status = 'claimed', claimed_by = 'w1', claimed_at = ?, intent_token = 'tok-1', intent_at = ?, updated_at = ? WHERE id = ?"
+    ).run(olderTs, olderTs, olderTs, intentClaimedId);
+    db.prepare(
+      "UPDATE upstream_staging_tasks SET status = 'failed', claimed_by = 'w1', claimed_at = ?, intent_token = 'tok-2', intent_at = ?, last_error = 'TIMEOUT', updated_at = ? WHERE id = ?"
+    ).run(olderTs, olderTs, olderTs, intentFailedId);
+
+    const batch = staging.getBatch(created.batch.id)!;
+    expect(batch.attentionTasks).toHaveLength(50);
+    // Both unresolved-intent tasks MUST appear first (never dropped by the 50-row truncation)!
+    const firstTwoIds = batch.attentionTasks!.slice(0, 2).map((t) => t.taskId).sort((a, b) => a - b);
+    expect(firstTwoIds).toEqual([intentClaimedId, intentFailedId].sort((a, b) => a - b));
+    expect(batch.attentionTasks![0]!.hasUnresolvedSaveIntent).toBe(true);
+    expect(batch.attentionTasks![1]!.hasUnresolvedSaveIntent).toBe(true);
+  });
 });

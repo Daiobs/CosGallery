@@ -1954,4 +1954,136 @@ describe('UpstreamStagingView', () => {
 
     wrapper.unmount();
   });
+
+  it('[PR50-P2-3] refuses manual drop auto-selection when orderCollision is true or another entry shares the same sourceOrder', async () => {
+    apiMocks.fetchUpstreamOverview.mockResolvedValue({
+      items: [
+        {
+          subscriptionId: 101,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          localWorkCount: 5,
+          trackingGroup: 'owned',
+          counts: { totalActiveEntries: 2, netMissing: 2 }
+        }
+      ]
+    });
+
+    // Case A: 2 entries share sourceOrder=263 (1 already staged, 1 unscheduled) -> MUST NOT collapse and auto-select!
+    apiMocks.fetchCreatorReconciliation.mockResolvedValueOnce({
+      source: 'ecytt',
+      subscriptionId: 101,
+      creatorId: 11,
+      creatorName: 'SynthAlpha',
+      buckets: {
+        netMissing: [
+          {
+            entryId: 9263,
+            sourceOrder: 263,
+            sourceOrderLabel: 'NO.263',
+            cleanTitle: '黑丝旗袍',
+            mediaSummary: '30P',
+            orderCollision: false,
+            stagingStatus: 'staged'
+          },
+          {
+            entryId: 9264,
+            sourceOrder: 263,
+            sourceOrderLabel: 'NO.263',
+            cleanTitle: '白丝女仆',
+            mediaSummary: '40P',
+            orderCollision: false,
+            stagingStatus: null
+          }
+        ],
+        likelyOwnedUnaccepted: [],
+        confirmedSatisfied: [],
+        ignored: []
+      }
+    });
+
+    apiMocks.scanUpstreamUnpackInbox.mockResolvedValueOnce({
+      inboxRoot: 'R:\\cos原始压缩包',
+      stagingItems: [],
+      manualItems: [
+        {
+          kind: 'manual',
+          archivePath: 'R:\\cos原始压缩包\\manual\\263.7z',
+          relativePath: 'manual/263.7z',
+          archiveName: '263.7z',
+          size: 1024000,
+          mtimeMs: 1700000000000,
+          magicFormat: '7z',
+          inferredSource: 'ecytt',
+          inferredCreatorDirName: 'SynthAlpha',
+          inferredCreatorId: 11,
+          inferredCreatorName: 'SynthAlpha',
+          alreadyProcessed: false,
+          existingJobId: null,
+          existingJobStatus: null
+        }
+      ],
+      ignoredItems: []
+    });
+
+    const { wrapper } = await mountStagingView();
+    await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
+    await flushPromises();
+    expect((wrapper.get('[data-test="manual-entry-select"]').element as HTMLSelectElement).value).toBe('0');
+    wrapper.unmount();
+
+    // Case B: single unscheduled netMissing entry with orderCollision: true -> MUST NOT auto-select!
+    apiMocks.fetchCreatorReconciliation.mockResolvedValueOnce({
+      source: 'ecytt',
+      subscriptionId: 101,
+      creatorId: 11,
+      creatorName: 'SynthAlpha',
+      buckets: {
+        netMissing: [
+          {
+            entryId: 9265,
+            sourceOrder: 265,
+            sourceOrderLabel: 'NO.265',
+            cleanTitle: '撞号套图',
+            mediaSummary: '35P',
+            orderCollision: true,
+            stagingStatus: null
+          }
+        ],
+        likelyOwnedUnaccepted: [],
+        confirmedSatisfied: [],
+        ignored: []
+      }
+    });
+    apiMocks.scanUpstreamUnpackInbox.mockResolvedValueOnce({
+      inboxRoot: 'R:\\cos原始压缩包',
+      stagingItems: [],
+      manualItems: [
+        {
+          kind: 'manual',
+          archivePath: 'R:\\cos原始压缩包\\manual\\265.7z',
+          relativePath: 'manual/265.7z',
+          archiveName: '265.7z',
+          size: 1024000,
+          mtimeMs: 1700000000000,
+          magicFormat: '7z',
+          inferredSource: 'ecytt',
+          inferredCreatorDirName: 'SynthAlpha',
+          inferredCreatorId: 11,
+          inferredCreatorName: 'SynthAlpha',
+          alreadyProcessed: false,
+          existingJobId: null,
+          existingJobStatus: null
+        }
+      ],
+      ignoredItems: []
+    });
+
+    const { wrapper: wrapper2 } = await mountStagingView();
+    await wrapper2.get('[data-test="unpack-scan-btn"]').trigger('click');
+    await flushPromises();
+    expect((wrapper2.get('[data-test="manual-entry-select"]').element as HTMLSelectElement).value).toBe('0');
+    wrapper2.unmount();
+  });
 });

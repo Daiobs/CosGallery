@@ -525,6 +525,73 @@ describe('§4.1: SafeArchiveUnpacker cleanup identity verification, partial targ
     expect(recycledPaths).toEqual([]);
   });
 
+  it('[PR50-P2-1] fails closed on processingRoot ENOENT when disk/inbox is offline instead of recording processingDir=already_absent', async () => {
+    const recycledPaths: string[] = [];
+    const unpacker = createUnpacker({
+      recycler: {
+        recycle: async (targetPath: string) => {
+          recycledPaths.push(targetPath);
+          await fs.rm(targetPath, { recursive: true, force: true });
+        }
+      }
+    });
+
+    const { job, archivePath } = await unpackAndMarkIngested(unpacker, { name: 'usb-offline-both.7z' });
+    const residualProc = path.join(processingRoot, `unpack-${job.id}`);
+    await fs.mkdir(residualProc, { recursive: true });
+    await fs.writeFile(path.join(residualProc, 'leftover.bin'), 'temp');
+
+    // Simulate unplugging USB disk: move both unpackInboxRoot and processingRoot aside so both return ENOENT.
+    const savedInbox = `${unpackInboxRoot}.unplugged`;
+    const savedProc = `${processingRoot}.unplugged`;
+    await fs.rename(unpackInboxRoot, savedInbox);
+    await fs.rename(processingRoot, savedProc);
+
+    const offlineRes = await unpacker.recycleCompletedJobSource(job.id);
+    expect(offlineRes.cleanupStatus).toBe('failed');
+    expect(offlineRes.cleanupTargets.processingDir).not.toBe('already_absent');
+    expect(offlineRes.cleanupError).toContain('UNPACK_INBOX_ROOT_UNAVAILABLE');
+    expect(offlineRes.cleanupError).toContain('PROCESSING_ROOT_UNAVAILABLE');
+    expect(recycledPaths).toEqual([]);
+
+    // Re-plug USB disk -> retry MUST clean BOTH sourceArchive AND residual unpack-<jobId> directory!
+    await fs.rename(savedInbox, unpackInboxRoot);
+    await fs.rename(savedProc, processingRoot);
+    const retryRes = await unpacker.recycleCompletedJobSource(job.id);
+    expect(retryRes.cleanupStatus).toBe('recycled');
+    expect(retryRes.cleanupTargets).toEqual({ sourceArchive: 'recycled', processingDir: 'completed' });
+    expect(recycledPaths).toEqual([archivePath, residualProc]);
+
+    // Case B: Even when sourceArchive was ALREADY recycled earlier, if volume root is offline on processingRoot ENOENT -> fail closed!
+    const { job: job2 } = await unpackAndMarkIngested(unpacker, { name: 'usb-offline-proc-only.7z' });
+    const residualProc2 = path.join(processingRoot, `unpack-${job2.id}`);
+    await fs.mkdir(residualProc2, { recursive: true });
+    // Pretend Target 1 already finished in prior attempt, then unmount processingRoot & simulate volume root offline
+    db.prepare(
+      "UPDATE upstream_unpack_jobs SET cleanup_status = 'failed', cleanup_error = '[cleanup_targets:source=recycled,processing=failed] prev proc error' WHERE id = ?"
+    ).run(job2.id);
+    await fs.rename(processingRoot, savedProc);
+    const procVolRoot = path.parse(path.resolve(processingRoot)).root;
+    const realStat = fs.stat.bind(fs);
+    const statSpy = vi.spyOn(fs, 'stat').mockImplementation(async (targetPath, opts) => {
+      if (String(targetPath) === procVolRoot) {
+        const err = new Error('ENOENT offline volume') as NodeJS.ErrnoException;
+        err.code = 'ENOENT';
+        throw err;
+      }
+      return realStat(targetPath as Parameters<typeof fs.stat>[0], opts as Parameters<typeof fs.stat>[1]);
+    });
+    try {
+      const offlineProcOnly = await unpacker.recycleCompletedJobSource(job2.id);
+      expect(offlineProcOnly.cleanupStatus).toBe('failed');
+      expect(offlineProcOnly.cleanupTargets).toEqual({ sourceArchive: 'recycled', processingDir: 'failed' });
+      expect(offlineProcOnly.cleanupError).toContain('PROCESSING_ROOT_UNAVAILABLE');
+    } finally {
+      statSpy.mockRestore();
+      await fs.rename(savedProc, processingRoot);
+    }
+  });
+
   it('is idempotent on duplicate retries after completion and deduplicates concurrent in-flight cleanup calls across instances', async () => {
     const recycledPaths: string[] = [];
     let releaseRecycle!: () => void;

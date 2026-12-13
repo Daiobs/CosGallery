@@ -2527,6 +2527,7 @@ export class SafeArchiveUnpacker {
     let sourceError: string | null = null;
     let processingError: string | null = null;
     let sourceCompletedInThisRun = false;
+    let sourceInboxUnavailable = false;
 
     const settings = this.getSettings();
     const knownRoots = [settings.unpackInboxRoot, settings.processingRoot, settings.waitingRoot, this.galleryRoot];
@@ -2552,6 +2553,9 @@ export class SafeArchiveUnpacker {
         }
       } catch (error) {
         sourceState = 'failed';
+        if (error instanceof SafeArchiveUnpackError && error.code === 'UNPACK_INBOX_ROOT_UNAVAILABLE') {
+          sourceInboxUnavailable = true;
+        }
         const rawMsg = error instanceof Error ? error.message : String(error);
         sourceError = sanitizeCleanupDetailText(rawMsg, knownRoots) || '原压缩包回收失败';
       }
@@ -2591,6 +2595,23 @@ export class SafeArchiveUnpacker {
           throw err;
         });
         if (!processingRootStat) {
+          const procVolumeRoot = path.parse(path.resolve(settings.processingRoot)).root;
+          let volumeRootOnline = false;
+          if (procVolumeRoot) {
+            try {
+              const volStat = await fs.stat(procVolumeRoot);
+              volumeRootOnline = volStat.isDirectory();
+            } catch {
+              volumeRootOnline = false;
+            }
+          }
+          if (sourceInboxUnavailable || !volumeRootOnline) {
+            throw new SafeArchiveUnpackError(
+              'PROCESSING_ROOT_UNAVAILABLE: 解包工作根目录所在磁盘或原始包目录当前不可用，已中止清理以免误判残留工作目录状态。',
+              'PROCESSING_ROOT_UNAVAILABLE',
+              409
+            );
+          }
           processingState = 'already_absent';
         } else if (processingRootStat.isSymbolicLink() || !processingRootStat.isDirectory()) {
           throw new SafeArchiveUnpackError(

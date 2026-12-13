@@ -1307,6 +1307,14 @@ export class UpstreamStagingService {
             409
           );
         }
+        // Never allow directly cancelling a task with unresolved save intent unless caller explicitly attests no transfer was attempted.
+        if (update.status === 'cancelled' && hasUnresolvedSaveIntent(existing) && update.transferNotAttempted !== true) {
+          throw new UpstreamStagingError(
+            `暂存任务 #${update.taskId} 已登记云端转存意图，不能直接取消并释放占位；请上报实际转存结果（staged/failed）或在确认未尝试转存时标记 transferNotAttempted，或交由人工核对处置。`,
+            'UNRESOLVED_SAVE_INTENT',
+            409
+          );
+        }
       }
 
       const stmtStaged = this.db.prepare(
@@ -1335,6 +1343,12 @@ export class UpstreamStagingService {
          SET status = 'cancelled', last_error = ?, completed_at = ?, updated_at = ?
          WHERE id = ?`
       );
+      const stmtCancelledNotAttempted = this.db.prepare(
+        `UPDATE upstream_staging_tasks
+         SET status = 'cancelled', claimed_by = NULL, claimed_at = NULL, intent_token = NULL, intent_at = NULL,
+             last_error = ?, completed_at = ?, updated_at = ?
+         WHERE id = ?`
+      );
 
       for (const update of input.updates) {
         const existing = existingById.get(update.taskId)!;
@@ -1350,7 +1364,11 @@ export class UpstreamStagingService {
             stmtFailedPreserveIntent.run(update.error ?? '转存失败', now, update.taskId);
           }
         } else {
-          stmtCancelled.run(update.error ?? null, now, now, update.taskId);
+          if (update.transferNotAttempted === true) {
+            stmtCancelledNotAttempted.run(update.error ?? null, now, now, update.taskId);
+          } else {
+            stmtCancelled.run(update.error ?? null, now, now, update.taskId);
+          }
         }
       }
 
@@ -1544,7 +1562,15 @@ export class UpstreamStagingService {
            WHERE t.batch_id IN (${activePh})
              AND t.status IN ('failed', 'pending', 'claimed')
            ORDER BY
-             CASE t.status WHEN 'failed' THEN 0 WHEN 'claimed' THEN 1 ELSE 2 END ASC,
+             CASE
+               WHEN t.status IN ('claimed', 'failed')
+                 AND t.intent_token IS NOT NULL AND trim(t.intent_token) <> ''
+                 AND t.staged_at IS NULL
+               THEN 0
+               WHEN t.status = 'failed' THEN 1
+               WHEN t.status = 'claimed' THEN 2
+               ELSE 3
+             END ASC,
              t.updated_at DESC,
              t.id ASC`
         )

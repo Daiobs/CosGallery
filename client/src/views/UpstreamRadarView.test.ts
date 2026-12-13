@@ -3011,4 +3011,124 @@ describe('UpstreamRadarView', () => {
 
     wrapper.unmount();
   });
+
+  it('[PR50-P2-2] retains ambiguous-target entries in cart and surfaces conflict notice after partial batch enqueue', async () => {
+    localStorage.setItem('cosgallery:radar-view-mode', 'feed');
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({
+      creators: [
+        {
+          subscriptionId: 1,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          localWorkCount: 5,
+          lastModifiedGmt: '2026-12-13T09:00:00',
+          lastUpdateNote: null,
+          reliableHighWaterMark: null,
+          isUnbaselined: false,
+          totalNetMissing: 2,
+          unscheduledNetMissing: 2,
+          newNetMissingCount: 2,
+          historicalNetMissingCount: 0,
+          entries: [
+            {
+              entryId: 6001,
+              sourceOrder: 262,
+              sourceOrderLabel: 'NO.262',
+              cleanTitle: '正常套图',
+              mediaSummary: '30P',
+              declaredImages: 30,
+              declaredVideos: 0,
+              declaredBytes: null,
+              firstSeenAt: '2026-12-13T09:00:00.000Z',
+              isHistorical: false,
+              stagingStatus: null,
+              stagingBatchId: null,
+              isUpstreamPlaceholder: false
+            },
+            {
+              entryId: 6002,
+              sourceOrder: 263,
+              sourceOrderLabel: 'NO.263',
+              cleanTitle: '撞号冲突套图',
+              mediaSummary: '40P',
+              declaredImages: 40,
+              declaredVideos: 0,
+              declaredBytes: null,
+              firstSeenAt: '2026-12-13T09:00:00.000Z',
+              isHistorical: false,
+              stagingStatus: null,
+              stagingBatchId: null,
+              isUpstreamPlaceholder: false
+            }
+          ]
+        }
+      ],
+      totalCreators: 1,
+      totalEntries: 2,
+      totalNewEntries: 2,
+      totalPlaceholderEntries: 0,
+      inFlightExcludedCount: 0
+    });
+
+    apiMocks.createOrAppendUpstreamStagingBatch.mockResolvedValueOnce({
+      batch: {
+        id: '2026-12-13-b01',
+        cloudRootPath: '/cos待入库总汇/2026-12-13-b01',
+        topologyMode: 'a_slim',
+        localUnpackInboxRoot: 'R:\\cos原始压缩包',
+        maxCreators: 50,
+        status: 'open',
+        createdAt: '2026-12-13T09:00:00.000Z',
+        updatedAt: '2026-12-13T09:00:00.000Z',
+        counts: {
+          total: 1,
+          pending: 1,
+          claimed: 0,
+          staged: 0,
+          downloaded: 0,
+          unpacking: 0,
+          unpacked: 0,
+          ingested: 0,
+          failed: 0,
+          cancelled: 0
+        },
+        creators: []
+      },
+      createdCount: 1,
+      skippedActiveCount: 0,
+      skippedIneligibleCount: 0,
+      skippedAmbiguousTargetCount: 1,
+      skippedAmbiguousTargets: [
+        {
+          entryId: 6002,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          sourceOrder: 263,
+          expectedRemoteFilename: '263',
+          reason: 'duplicate_in_request'
+        }
+      ],
+      creatorCount: 1
+    });
+
+    const { wrapper } = await mountRadar();
+    await wrapper.get('[data-test="feed-entry-check-6001"]').setValue(true);
+    await wrapper.get('[data-test="feed-entry-check-6002"]').setValue(true);
+    await flushPromises();
+
+    await wrapper.get('[data-test="cart-submit-btn"]').trigger('click');
+    await flushPromises();
+
+    // Notice explicitly reports the skipped conflict count & filename
+    const noticeText = wrapper.get('[data-test="radar-notice"]').text();
+    expect(noticeText).toContain('已拦截同编号冲突 1 条');
+    expect(noticeText).toContain('263');
+    // Entry 6001 was removed from cart, while conflicted entry 6002 remains checked in cart!
+    expect((wrapper.get('[data-test="feed-entry-check-6001"]').element as HTMLInputElement).checked).toBe(false);
+    expect((wrapper.get('[data-test="feed-entry-check-6002"]').element as HTMLInputElement).checked).toBe(true);
+
+    wrapper.unmount();
+  });
 });

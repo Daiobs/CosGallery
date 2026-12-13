@@ -461,11 +461,14 @@ async function loadManualCandidatesAndAutoSelect(item: ScannedManualArchiveItem)
   }
   const orderNumber = extractArchiveOrderNumber(item.archiveName);
   if (orderNumber === null) return;
-  const uniqueMatches = entries.filter((entry) => entry.sourceOrder === orderNumber && !entry.stagingStatus);
-  if (uniqueMatches.length === 1) {
-    binding.entryId = uniqueMatches[0]!.entryId;
-    binding.autoMatched = true;
-  }
+  const sameOrderEntries = entries.filter((entry) => entry.sourceOrder === orderNumber);
+  // Refuse auto-matching if multiple entries share this sourceOrder (even if one is already in-flight)
+  // or if the server marked orderCollision on the entry.
+  if (sameOrderEntries.length !== 1) return;
+  const [candidate] = sameOrderEntries;
+  if (!candidate || candidate.stagingStatus || candidate.orderCollision) return;
+  binding.entryId = candidate.entryId;
+  binding.autoMatched = true;
 }
 
 function handleManualTargetChange(item: ScannedManualArchiveItem): void {

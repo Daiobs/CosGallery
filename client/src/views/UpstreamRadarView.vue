@@ -984,6 +984,19 @@ async function runSync(options: { creatorId?: number; force?: boolean } = {}) {
   }
 }
 
+function formatAmbiguousSkipNote(
+  count: number | undefined,
+  targets: Array<{ expectedRemoteFilename: string }> | undefined
+): string {
+  if (!count || count <= 0) return '';
+  const sampleNames = [...new Set((targets ?? []).map((item) => item.expectedRemoteFilename).filter(Boolean))].slice(
+    0,
+    3
+  );
+  const sampleText = sampleNames.length > 0 ? `（如 ${sampleNames.join('、')}）` : '';
+  return `，已拦截同编号冲突 ${count} 条${sampleText}并保留勾选`;
+}
+
 async function enqueueSelectedToStaging(entryIds: number[], explicitSource?: string) {
   if (entryIds.length === 0) return;
   const resolvedSource = explicitSource ?? reconciliation.value?.source;
@@ -997,8 +1010,9 @@ async function enqueueSelectedToStaging(entryIds: number[], explicitSource?: str
       entryIds,
       ...(resolvedSource ? { source: resolvedSource } : {})
     });
-    // Round 1 P2-2 guardrail: clear submitted items ONLY after enqueue succeeds!
-    removeEntryIdsFromCart(entryIds);
+    // Keep entries that were skipped due to same-order/same-filename collision selected in cart so the user sees them.
+    const ambiguousIds = new Set((res.skippedAmbiguousTargets ?? []).map((item) => item.entryId));
+    removeEntryIdsFromCart(entryIds.filter((id) => !ambiguousIds.has(id)));
     targetStagingBatchId.value = res.batch.id;
     lastEnqueuedBatchId.value = res.batch.id;
     notice.value =
@@ -1007,6 +1021,7 @@ async function enqueueSelectedToStaging(entryIds: number[], explicitSource?: str
       (res.skippedIneligibleCount && res.skippedIneligibleCount > 0
         ? `，跳过已忽略/已核销 ${res.skippedIneligibleCount} 条`
         : '') +
+      formatAmbiguousSkipNote(res.skippedAmbiguousTargetCount, res.skippedAmbiguousTargets) +
       '）。';
     await Promise.all([loadAll(), loadStagingBatchesQuiet()]);
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
@@ -1044,14 +1059,22 @@ async function enqueueWholeCreatorToStaging() {
       subscriptionIds: [targetSubscriptionId],
       source: targetSource
     });
-    // Clear this creator's entries from cart after whole-creator enqueue succeeds
+    // Clear this creator's successfully enqueued entries from cart while retaining ambiguous collisions
+    const ambiguousIds = new Set((res.skippedAmbiguousTargets ?? []).map((item) => item.entryId));
     const creatorEntryIds = [...cartSelection.value.values()]
-      .filter((item) => item.creatorId === targetCreatorId && item.source === targetSource)
+      .filter(
+        (item) =>
+          item.creatorId === targetCreatorId && item.source === targetSource && !ambiguousIds.has(item.entryId)
+      )
       .map((item) => item.entryId);
     removeEntryIdsFromCart(creatorEntryIds);
     targetStagingBatchId.value = res.batch.id;
     lastEnqueuedBatchId.value = res.batch.id;
-    notice.value = `已将 ${targetCreatorName} 的 ${res.createdCount} 条待补新图加入批次 ${res.batch.id}（当前 ${res.creatorCount}/${res.batch.maxCreators} 位博主${res.skippedActiveCount > 0 ? `，跳过已在途 ${res.skippedActiveCount} 条` : ''}）。`;
+    notice.value =
+      `已将 ${targetCreatorName} 的 ${res.createdCount} 条待补新图加入批次 ${res.batch.id}（当前 ${res.creatorCount}/${res.batch.maxCreators} 位博主` +
+      (res.skippedActiveCount > 0 ? `，跳过已在途 ${res.skippedActiveCount} 条` : '') +
+      formatAmbiguousSkipNote(res.skippedAmbiguousTargetCount, res.skippedAmbiguousTargets) +
+      '）。';
     await Promise.all([loadAll(), loadStagingBatchesQuiet()]);
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
   } catch (cause) {
