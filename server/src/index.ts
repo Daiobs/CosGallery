@@ -54,7 +54,11 @@ import {
 import { watcherService } from "./services/watcher-service.js";
 import { storageService } from "./services/storage-service.js";
 import { startResourceCatalogUpdater, stopResourceCatalogUpdater } from "./services/resource-catalog-updater.js";
-import { startAutomaticRecoveryPoints, stopAutomaticRecoveryPoints } from "./services/application-recovery-service.js";
+import {
+  startAutomaticRecoveryPoints,
+  stopAutomaticRecoveryPointScheduler,
+  waitForAutomaticRecoveryPoints
+} from "./services/application-recovery-service.js";
 import { SafeArchiveUnpacker } from "./services/upstream/safe-archive-unpacker.js";
 import { startUpstreamRadarScheduler, stopUpstreamRadarScheduler, waitForUpstreamRadarIdle } from "./services/upstream/upstream-scheduler.js";
 
@@ -259,7 +263,7 @@ async function bootstrap(): Promise<void> {
   shutdownCoordinator.registerDrainHook("watcher", () => watcherService.stop({ waitForIdle: false }), {
     priority: SHUTDOWN_HOOK_PRIORITY.STOP_TRIGGERS
   });
-  shutdownCoordinator.registerDrainHook("automatic-recovery-points", () => stopAutomaticRecoveryPoints(), {
+  shutdownCoordinator.registerDrainHook("automatic-recovery-points-stop", () => stopAutomaticRecoveryPointScheduler(), {
     priority: SHUTDOWN_HOOK_PRIORITY.STOP_TRIGGERS
   });
   shutdownCoordinator.registerDrainHook("resource-catalog-updater", () => stopResourceCatalogUpdater(), {
@@ -298,6 +302,13 @@ async function bootstrap(): Promise<void> {
     "maintenance-operation-lock",
     () => maintenanceOperationLock.runExclusive(async () => {}),
     { priority: SHUTDOWN_HOOK_PRIORITY.MAINTENANCE_LOCK }
+  );
+  // Drain in-flight recovery point creations AFTER active writers and maintenance lock
+  // so a multi-GB SQLite backup can never starve STOP_TRIGGERS/DRAIN_WORK hooks.
+  shutdownCoordinator.registerDrainHook(
+    "automatic-recovery-points-drain",
+    () => waitForAutomaticRecoveryPoints(),
+    { priority: SHUTDOWN_HOOK_PRIORITY.MAINTENANCE_LOCK + 10 }
   );
 
   const unbindSignals = () => {

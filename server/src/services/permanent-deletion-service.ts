@@ -1195,10 +1195,24 @@ export class PermanentDeletionService {
     const report = await this.recoverPendingDeletionsForVolumeWhileLocked(volumeId);
     if (report.hasUnresolvedFailures) {
       this.assertNoPendingPostRecovery(volumeId, report);
-      const detail = report.failureMessages.slice(0, 3).join('; ') || 'unresolved pending deletion recovery';
-      throw new Error(
-        `Write blocked on volume "${info.volume.display_name}" because deferred 2PC deletion recovery remains unresolved (${detail}).`
-      );
+      // Disjoint-scope isolation: if assertNoPendingPostRecovery passed (no indeterminate failures,
+      // no volume-blocking Post failures, and no missing-journal operations), any remaining
+      // unresolved operations are strictly known-scoped Work journals tracked in
+      // pendingWorkTargetKeys (and guarded by WorkRemovalService / target-path overlap checks).
+      const hasUnscopedResidual = report.unresolvedOperationIds.some((opId) => {
+        const mapKey = toRecoveryMapKey(volumeId, `${opId}.json`);
+        const trackedFailure = this.recoveryFailures.get(mapKey);
+        if (trackedFailure && trackedFailure.scopeKnown && !trackedFailure.blocksVolume) {
+          return false;
+        }
+        return !this.pendingWorkTargetKeys.has(mapKey);
+      });
+      if (hasUnscopedResidual || report.unresolvedOperationIds.length === 0) {
+        const detail = report.failureMessages.slice(0, 3).join('; ') || 'unresolved pending deletion recovery';
+        throw new Error(
+          `Write blocked on volume "${info.volume.display_name}" because deferred 2PC deletion recovery remains unresolved (${detail}).`
+        );
+      }
     }
   }
 
@@ -2271,13 +2285,11 @@ export class PermanentDeletionService {
     await this.removeMoveMarkers(journal, journal.entries.length, galleryRoot);
     this.unlinkInternalFileIfPresent(galleryRoot, journalPath, 'Deletion journal');
     this.recoveryFailures.delete(toRecoveryMapKey(journal.volumeId ?? PRIMARY_VOLUME_ID, path.basename(journalPath)));
-    if (journal.version === JOURNAL_VERSION_V3 || journal.operationKind === 'work') {
-      for (const root of new Set(journal.entries.map(entry => entry.root))) {
-        const base = getRootPath(root, galleryRoot);
-        const files = path.join(base, QUARANTINE_DIRECTORY_NAME, 'files');
-        // Best effort only, never prune the parent shared by other operations.
-        await pruneEmptyAncestors(base, path.join(files, journal.operationId), files).catch(() => {});
-      }
+    for (const root of new Set(journal.entries.map(entry => entry.root))) {
+      const base = getRootPath(root, galleryRoot);
+      const files = path.join(base, QUARANTINE_DIRECTORY_NAME, 'files');
+      // Best effort only, never prune the parent shared by other operations.
+      await pruneEmptyAncestors(base, path.join(files, journal.operationId), files).catch(() => {});
     }
   }
 
@@ -2349,33 +2361,44 @@ export class PermanentDeletionService {
   private async reconcileUnjournaledOperations(
     volumeId: number,
     galleryRoot: string,
-    journalDirectory: string
-  ): Promise<{ recoveryPendingOperationIds: string[] }> {
+    journalDirectory: string,
+    filterOperationId?: string
+  ): Promise<{ recoveryPendingOperationIds: string[]; resolvedOperationIds: string[] }> {
     const recoveryPendingOperationIds: string[] = [];
+    const resolvedOperationIds: string[] = [];
     if (storageService.getState().usingInMemoryDatabase) {
-      return { recoveryPendingOperationIds };
+      return { recoveryPendingOperationIds, resolvedOperationIds };
     }
     const db = databaseManager.connection;
     if (!tableExists(db, 'removal_operations')) {
-      return { recoveryPendingOperationIds };
+      return { recoveryPendingOperationIds, resolvedOperationIds };
     }
     const hasVolumeCol = tableHasColumn(db, 'removal_operations', 'volume_id');
     const operations = (
-      hasVolumeCol
+      filterOperationId
         ? db
             .prepare(
-              `SELECT operation_id, kind, target_id, volume_id, payload_json
+              `SELECT operation_id, kind, target_id, ${hasVolumeCol ? 'volume_id' : 'NULL AS volume_id'}, payload_json, state
                FROM removal_operations
-               WHERE kind IN ('work', 'post') AND mode = 'permanent' AND state = 'executing'
-                 AND (volume_id IS NULL OR volume_id = ?)`
+               WHERE operation_id = ? AND kind IN ('work', 'post') AND mode = 'permanent'
+                 AND state IN ('executing', 'recovery_pending')`
             )
-            .all(volumeId)
-        : db
-            .prepare(
-              "SELECT operation_id, kind, target_id, NULL AS volume_id, payload_json FROM removal_operations WHERE kind IN ('work', 'post') AND mode='permanent' AND state='executing'"
-            )
-            .all()
-    ) as Array<{ operation_id: string; kind: string; target_id: number; volume_id: number | null; payload_json: string }>;
+            .all(filterOperationId)
+        : hasVolumeCol
+          ? db
+              .prepare(
+                `SELECT operation_id, kind, target_id, volume_id, payload_json, state
+                 FROM removal_operations
+                 WHERE kind IN ('work', 'post') AND mode = 'permanent' AND state = 'executing'
+                   AND (volume_id IS NULL OR volume_id = ?)`
+              )
+              .all(volumeId)
+          : db
+              .prepare(
+                "SELECT operation_id, kind, target_id, NULL AS volume_id, payload_json, state FROM removal_operations WHERE kind IN ('work', 'post') AND mode='permanent' AND state='executing'"
+              )
+              .all()
+    ) as Array<{ operation_id: string; kind: string; target_id: number; volume_id: number | null; payload_json: string; state: string }>;
 
     const journalDirStats = await lstatIfPresent(journalDirectory);
     const existingJournalDirEntries =
@@ -2441,7 +2464,7 @@ export class PermanentDeletionService {
       } catch {
         unchanged = false;
       }
-      db.prepare("UPDATE removal_operations SET state=?,error=?,updated_at=? WHERE operation_id=? AND state='executing'").run(
+      db.prepare("UPDATE removal_operations SET state=?,error=?,updated_at=? WHERE operation_id=? AND state IN ('executing', 'recovery_pending')").run(
         unchanged ? 'failed' : 'recovery_pending',
         unchanged
           ? operation.kind === 'work'
@@ -2451,11 +2474,13 @@ export class PermanentDeletionService {
         new Date().toISOString(),
         operation.operation_id
       );
-      if (!unchanged) {
+      if (unchanged) {
+        resolvedOperationIds.push(operation.operation_id);
+      } else {
         recoveryPendingOperationIds.push(operation.operation_id);
       }
     }
-    return { recoveryPendingOperationIds };
+    return { recoveryPendingOperationIds, resolvedOperationIds };
   }
 
   private async recoverSingleVolumeDeletions(input: {
@@ -2546,6 +2571,32 @@ export class PermanentDeletionService {
           `Unjournaled permanent deletion ${failedOpId} could not be verified unchanged and requires manual recovery`,
           { missingOriginals: true }
         );
+      }
+    } else if (tableExists(db, 'removal_operations')) {
+      const targetRow = db
+        .prepare("SELECT state FROM removal_operations WHERE operation_id = ? AND mode = 'permanent'")
+        .get(operationId) as { state: string } | undefined;
+      if (targetRow && (targetRow.state === 'executing' || targetRow.state === 'recovery_pending')) {
+        if (!/^[0-9a-f-]{36}$/i.test(operationId)) throw new Error('Invalid persisted removal operation identifier');
+        const targetJournalPath = path.join(journalDirectory, `${operationId}.json`);
+        await assertNoSymlinkTraversal(galleryRoot, targetJournalPath, 'Deletion journal path');
+        if (!(await lstatIfPresent(targetJournalPath))) {
+          const reconciled = await this.reconcileUnjournaledOperations(
+            volumeId,
+            galleryRoot,
+            journalDirectory,
+            operationId
+          );
+          if (reconciled.resolvedOperationIds.includes(operationId)) {
+            if (this.countPendingRemovalOpsForVolume(volumeId) === 0) {
+              this.deferredOfflineVolumes.delete(volumeId);
+            }
+            return { seenJournals: [], report };
+          }
+          const msg = 'Recovery journal is missing and unchanged originals could not be verified; preserve recovery material for manual review.';
+          recordUnresolvedOperation(operationId, msg, { missingOriginals: true });
+          throw new Error(msg);
+        }
       }
     }
 

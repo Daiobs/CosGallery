@@ -585,6 +585,38 @@ function tryCleanupDeadReaperDir(
   }
 }
 
+function sleepSyncMs(ms: number): void {
+  if (ms <= 0) return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      // Fallback bounded busy wait if SharedArrayBuffer is unavailable.
+    }
+  }
+}
+
+function renameSyncWithWindowsTransientRetry(sourcePath: string, targetPath: string): void {
+  let lastError: unknown;
+  const maxAttempts = RENAME_RETRY_DELAYS_MS.length + 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      fs.renameSync(sourcePath, targetPath);
+      return;
+    } catch (error) {
+      lastError = error;
+      const code = getErrnoCode(error);
+      if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < RENAME_RETRY_DELAYS_MS.length) {
+        sleepSyncMs(RENAME_RETRY_DELAYS_MS[attempt]!);
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw lastError;
+}
+
 async function renameWithWindowsTransientRetry(sourcePath: string, targetPath: string): Promise<void> {
   let lastError: unknown;
   const maxAttempts = RENAME_RETRY_DELAYS_MS.length + 1;
@@ -1008,17 +1040,20 @@ export async function acquireServerInstanceLock(
       if (!current || current.token !== owner.token) {
         return false;
       }
-      fs.unlinkSync(paths.ownerFilePath);
-      for (const entry of fs.readdirSync(paths.lockDir)) {
-        if (entry.startsWith(`.owner.tmp.${owner.token}.`)) {
-          try {
-            fs.unlinkSync(path.join(paths.lockDir, entry));
-          } catch {
-            // Best-effort cleanup of our own temp file.
-          }
-        }
+      // Atomically move the lock directory aside BEFORE unlinking owner.json so a Windows
+      // Defender/Indexer handle, EBUSY/EPERM, or mid-release termination can never leave an
+      // empty .cosgallery-server-owner.lock/ directory that bricks subsequent startups with
+      // SERVER_DB_OWNERSHIP_UNKNOWN.
+      const releasingDir = path.join(
+        paths.dbDir,
+        `.cosgallery-server-owner.releasing-${process.pid}-${randomUUID()}`
+      );
+      renameSyncWithWindowsTransientRetry(paths.lockDir, releasingDir);
+      try {
+        fs.rmSync(releasingDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup of renamed release directory; the active lock path is already free.
       }
-      fs.rmdirSync(paths.lockDir);
       return true;
     } catch {
       return false;

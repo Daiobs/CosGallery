@@ -8,6 +8,7 @@ import { effectivePostSortSql } from './work-sort-sql.js';
 import {
   buildDefaultWorkCopySql,
   buildExcludedLegacyPrimaryCopyPostIdsSql,
+  buildUniqueLegacyPostIdSubquerySql,
   canUseLegacyWorkVisibilitySql
 } from './work-visibility-predicate.js';
 import { getReelOriginalVersion, clearReelSourceVersionCache } from '../utils/reel-source-version.js';
@@ -275,7 +276,7 @@ const READABLE_VIDEO_WHERE_SQL = `${READABLE_POST_WHERE_SQL}
   AND LOWER(images.filename) NOT IN (${COVER_FILENAME_SQL})
   AND NOT EXISTS(SELECT 1 FROM media_trash_entries recycled WHERE recycled.image_id=images.id AND recycled.active=1)
   AND NOT EXISTS(SELECT 1 FROM archive_catalog_local_works copy JOIN work_removals removed ON removed.work_id=copy.work_id WHERE copy.post_id=posts.id)
-  AND NOT EXISTS(SELECT 1 FROM work_removal_paths held JOIN work_removals removed ON removed.work_id=held.work_id WHERE held.relative_path=posts.source_path)`;
+  AND NOT EXISTS(SELECT 1 FROM work_removal_paths held JOIN work_removals removed ON removed.work_id=held.work_id WHERE held.relative_path=posts.source_path AND COALESCE(held.volume_id, 1)=COALESCE(folders.volume_id, 1))`;
 const VISIBLE_REEL_WHERE_SQL = `${READABLE_VIDEO_WHERE_SQL} AND ${DEFAULT_WORK_COPY_SQL}`;
 const REEL_FROM_SQL = `FROM images JOIN post_items ON post_items.image_id=images.id
   JOIN posts ON posts.id=post_items.post_id JOIN folders ON folders.id=posts.folder_id`;
@@ -453,11 +454,12 @@ const FOLDER_SUMMARY_SELECT_SQL = `
     folders.*,
     CASE WHEN EXISTS (
       SELECT 1
-      FROM posts rating_posts
-      WHERE rating_posts.folder_id = folders.id
-        AND rating_posts.is_deleted = 0
-        AND rating_posts.is_trashed = 0
-        AND rating_posts.content_rating = 'R18'
+      FROM posts
+      WHERE posts.folder_id = folders.id
+        AND posts.is_deleted = 0
+        AND posts.is_trashed = 0
+        AND posts.content_rating = 'R18'
+        AND ${DEFAULT_WORK_COPY_SQL}
     ) THEN 'R18' ELSE 'R15' END AS content_rating,
     (
       SELECT COUNT(*)
@@ -1149,6 +1151,8 @@ function getExcludedReelScope(): { postIds: number[]; imageIds: number[] } {
       FROM work_removals removed
       JOIN work_removal_paths held ON held.work_id = removed.work_id
       JOIN posts p ON p.source_path = held.relative_path
+      JOIN folders f ON f.id = p.folder_id
+      WHERE COALESCE(held.volume_id, 1) = COALESCE(f.volume_id, 1)
       `
     ).all() as Array<{ postId: number }>;
     const postIdSet = new Set<number>(basePostIds);
@@ -2548,7 +2552,7 @@ export const postRepository = {
   getVisiblePostSummary(postId: number): CanonicalWorkSummary | undefined {
     const row = database.prepare(`${BASE_POST_SELECT_SQL} WHERE posts.id=? AND ${VISIBLE_POST_WHERE_SQL}
       AND NOT EXISTS(SELECT 1 FROM archive_catalog_local_works copy JOIN work_removals removed ON removed.work_id=copy.work_id WHERE copy.post_id=posts.id)
-      AND NOT EXISTS(SELECT 1 FROM work_removal_paths held JOIN work_removals removed ON removed.work_id=held.work_id WHERE held.relative_path=posts.source_path)`)
+      AND NOT EXISTS(SELECT 1 FROM work_removal_paths held JOIN work_removals removed ON removed.work_id=held.work_id WHERE held.relative_path=posts.source_path AND COALESCE(held.volume_id, 1)=COALESCE(folders.volume_id, 1))`)
       .get(postId) as Omit<FeedPost, 'mediaItems'> | undefined;
     if (!row) return undefined;
     const counts = readWorkSummaryProjections([postId]).get(postId)!;
@@ -3392,14 +3396,18 @@ export const creatorRatingRepository = {
 
 export const canonicalCreatorGalleryRepository = {
   listPrimaryCopies(creatorId: number) {
+    const legacySupport = canUseLegacyWorkVisibilitySql(database);
+    const legacyPostSubquerySql = buildUniqueLegacyPostIdSubquerySql('copy', 'local_folder', 'work', {
+      includeVolumeCheck: legacySupport.hasVolumeId
+    });
     return database.prepare(`SELECT work.id AS workId, work.display_title AS title,
-      copy.post_id AS postId, copy.absolute_path AS absolutePath,
+      COALESCE(copy.post_id, posts.id) AS postId, copy.absolute_path AS absolutePath,
       CASE WHEN copy.is_active=1 AND local_folder.is_active=1 AND posts.id IS NOT NULL AND posts.is_deleted=0 AND posts.is_trashed=0
         THEN 1 ELSE 0 END AS indexedAvailable
       FROM archive_catalog_works work
       LEFT JOIN archive_catalog_local_works copy ON copy.id=work.primary_local_work_id AND copy.work_id=work.id
       LEFT JOIN archive_catalog_local_creator_folders local_folder ON local_folder.id=copy.local_creator_folder_id
-      LEFT JOIN posts ON posts.id=copy.post_id
+      LEFT JOIN posts ON posts.id=COALESCE(copy.post_id, (${legacyPostSubquerySql}))
       WHERE work.creator_id=? AND work.primary_local_work_id IS NOT NULL
         AND NOT EXISTS(SELECT 1 FROM work_removals removed WHERE removed.work_id=work.id)
       ORDER BY work.id`).all(creatorId) as unknown as Array<{
@@ -3539,6 +3547,7 @@ export const canonicalCreatorGalleryRepository = {
               SELECT 1 FROM archive_catalog_works known_work JOIN archive_catalog_local_works known_copy
                 ON known_copy.id=known_work.primary_local_work_id
               WHERE known_copy.local_creator_folder_id=archive_catalog_local_creator_folders.id
+                AND NOT EXISTS (SELECT 1 FROM work_removals removed WHERE removed.work_id=known_work.id)
             ))
             GROUP BY gallery_folder_id HAVING COUNT(DISTINCT creator_id)=1
           ) AS local
@@ -3551,6 +3560,7 @@ export const canonicalCreatorGalleryRepository = {
               JOIN archive_catalog_local_works primary_copy ON primary_copy.id=primary_work.primary_local_work_id
               JOIN archive_catalog_local_creator_folders primary_folder ON primary_folder.id=primary_copy.local_creator_folder_id
               WHERE primary_folder.gallery_folder_id=folders.id
+                AND NOT EXISTS (SELECT 1 FROM work_removals removed WHERE removed.work_id=primary_work.id)
             ))
         )
         SELECT

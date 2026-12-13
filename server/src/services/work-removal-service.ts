@@ -353,7 +353,7 @@ export class WorkRemovalService {
     const pending = this.rows(
       `SELECT o.operation_id, o.target_id, ${hasOpVolume ? 'o.volume_id' : `${PRIMARY_VOLUME_ID} AS volume_id`}, w.display_title title
        FROM removal_operations o JOIN archive_catalog_works w ON w.id=o.target_id
-       WHERE o.kind='work' AND o.state IN ('committed','cleanup_pending','recovery_pending') ORDER BY o.created_at,o.operation_id`,
+       WHERE o.kind='work' AND o.state IN ('executing','committed','cleanup_pending','recovery_pending') ORDER BY o.created_at,o.operation_id`,
     );
     const items = db
       .prepare(
@@ -875,8 +875,10 @@ export class WorkRemovalService {
         if (
           local.post_id === null &&
           this.rows(
-            'SELECT id FROM posts WHERE source_path=?',
+            `SELECT p.id FROM posts p JOIN folders f ON f.id = p.folder_id
+             WHERE p.source_path=? AND COALESCE(f.volume_id, ${PRIMARY_VOLUME_ID})=?`,
             normalized(path.relative(volumeRoot, absolute)),
+            targetVolumeId,
           ).length
         )
           fail('旧展示记录尚未关联本地副本，请先修复身份关联后再移除。');
@@ -1033,6 +1035,15 @@ export class WorkRemovalService {
     const targetVolumeId = this.resolveWorkVolumeId(workId);
     this.checkOnline(targetVolumeId);
     return this.locked(async () => {
+      // Run any deferred 2PC deletion recovery on a hot-replugged / RO->RW volume before inspecting,
+      // so interrupted 'executing' operations do not stay trapped behind preview blockers.
+      if (typeof this.files.ensureDeferredRecoveryForVolumeWhileLocked === 'function') {
+        try {
+          await this.files.ensureDeferredRecoveryForVolumeWhileLocked(targetVolumeId);
+        } catch {
+          // Let inspect() report any remaining pending operation blocker cleanly as a preview blocker.
+        }
+      }
       if (revision && mode === 'trash') {
         const creatorId = this.database()
           .prepare('SELECT creator_id FROM archive_catalog_works WHERE id=?')
@@ -1134,7 +1145,7 @@ export class WorkRemovalService {
       filesRemoved: row.mode === 'permanent' && (row.state === 'completed' ||
         hasVerifiedWorkMediaCleanup(row as Parameters<typeof hasVerifiedWorkMediaCleanup>[0])),
       cleanupPending: ['committed', 'cleanup_pending'].includes(row.state),
-      recoveryPending: row.state === 'recovery_pending',
+      recoveryPending: ['executing', 'recovery_pending'].includes(row.state),
       message: row.error ?? null,
     };
   }
@@ -1147,7 +1158,7 @@ export class WorkRemovalService {
       const operation = this.status(operationId);
       if (operation.state === 'completed') return operation;
       if (
-        !['committed', 'cleanup_pending', 'recovery_pending'].includes(
+        !['executing', 'committed', 'cleanup_pending', 'recovery_pending'].includes(
           operation.state,
         )
       )

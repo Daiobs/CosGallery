@@ -318,6 +318,7 @@ type PreparedImageWrite =
       kind: 'reconcile_move';
       file: IndexedFileCandidate;
       sourceFolderId: number;
+      sourceRelativePath: string;
       projectedImage: Pick<
         ImageRecord,
         'id' | 'relative_path' | 'place_id' | 'taken_at' | 'taken_at_source' | 'sort_timestamp'
@@ -3370,7 +3371,8 @@ class ScannerService {
               || normalizedFilePath.startsWith(workPrefix));
           const targetsExcludedFile = Boolean(
             context.protectionIndex
-            && (context.protectionIndex.isExcludedDiscoveredFile(move.input.relativePath)
+            && (context.protectionIndex.isExcludedDiscoveredFile(move.sourceRelativePath)
+              || context.protectionIndex.isExcludedDiscoveredFile(move.input.relativePath)
               || context.protectionIndex.isExcludedDiscoveredFile(move.file.relativePath))
           );
           if (targetsExcludedWork || targetsExcludedFile) {
@@ -3511,7 +3513,8 @@ class ScannerService {
       for (let idx = deferredCrossWorkMoves.length - 1; idx >= 0; idx -= 1) {
         const move = deferredCrossWorkMoves[idx]!;
         if (
-          context.protectionIndex.isExcludedDiscoveredFile(move.input.relativePath)
+          context.protectionIndex.isExcludedDiscoveredFile(move.sourceRelativePath)
+          || context.protectionIndex.isExcludedDiscoveredFile(move.input.relativePath)
           || context.protectionIndex.isExcludedDiscoveredFile(move.file.relativePath)
         ) {
           prunedMoveImageIds.add(move.input.id);
@@ -3693,7 +3696,8 @@ class ScannerService {
                 context.protectionIndex.ensureFresh();
                 const excludedMove = deferredCrossWorkMoves.find(
                   (move) =>
-                    context.protectionIndex!.isExcludedDiscoveredFile(move.input.relativePath)
+                    context.protectionIndex!.isExcludedDiscoveredFile(move.sourceRelativePath)
+                    || context.protectionIndex!.isExcludedDiscoveredFile(move.input.relativePath)
                     || context.protectionIndex!.isExcludedDiscoveredFile(move.file.relativePath)
                 );
                 const excludedEntry = expectedPostTopology.find((entry) =>
@@ -9214,6 +9218,7 @@ class ScannerService {
         kind: 'reconcile_move',
         file,
         sourceFolderId: moveCandidate.folder_id,
+        sourceRelativePath: moveCandidate.relative_path,
         projectedImage: {
           id: moveCandidate.id,
           relative_path: file.relativePath,

@@ -31,9 +31,11 @@ function relativePathVariantsSql(childExpr: string): string {
     ${childExpr},
     '/' || ${childExpr},
     ${childExpr} || '/',
+    '/' || ${childExpr} || '/',
     replace(${childExpr}, '/', char(92)),
     char(92) || replace(${childExpr}, '/', char(92)),
-    replace(${childExpr}, '/', char(92)) || char(92)
+    replace(${childExpr}, '/', char(92)) || char(92),
+    char(92) || replace(${childExpr}, '/', char(92)) || char(92)
   )`;
 }
 

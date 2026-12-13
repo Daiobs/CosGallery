@@ -259,9 +259,17 @@ export function startAutomaticRecoveryPoints(): void {
   timer.unref();
 }
 
-export async function stopAutomaticRecoveryPoints(): Promise<void> {
+export function stopAutomaticRecoveryPointScheduler(): void {
   if (timer) clearInterval(timer);
   timer = null;
+}
+
+export async function waitForAutomaticRecoveryPoints(): Promise<void> {
   await automaticRun?.catch(() => undefined);
   await waitForRecoveryCreates();
+}
+
+export async function stopAutomaticRecoveryPoints(): Promise<void> {
+  stopAutomaticRecoveryPointScheduler();
+  await waitForAutomaticRecoveryPoints();
 }
