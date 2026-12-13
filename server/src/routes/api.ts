@@ -2926,13 +2926,15 @@ const updateStorageVolumeBodySchema = z.object({
 }).strict();
 
 const volumeRebindPreflightBodySchema = z.object({
-  newRootPath: z.string().trim().min(1).max(1000)
+  newRootPath: z.string().trim().min(1).max(1000),
+  allowPendingDeletionRecovery: z.boolean().optional()
 }).strict();
 
 const volumeRebindCommitBodySchema = z.object({
   newRootPath: z.string().trim().min(1).max(1000),
   planDigest: z.string().trim().min(1).max(128),
-  updateLastAppliedEnvRoot: z.boolean().optional()
+  updateLastAppliedEnvRoot: z.boolean().optional(),
+  allowPendingDeletionRecovery: z.boolean().optional()
 }).strict();
 
 const batchVolumeRebindPreflightBodySchema = z.object({
@@ -3222,7 +3224,11 @@ router.post(
     try {
       const { id } = volumeIdParamSchema.parse(request.params);
       const body = volumeRebindPreflightBodySchema.parse(request.body);
-      const result = preflightVolumeRebind({ volumeId: id, newRootPath: body.newRootPath });
+      const result = preflightVolumeRebind({
+        volumeId: id,
+        newRootPath: body.newRootPath,
+        allowPendingDeletionRecovery: body.allowPendingDeletionRecovery
+      });
       response.json(sanitizeRebindPreflightForHttp(result));
     } catch (error) {
       handleStorageManagementError(response, error);
@@ -3243,7 +3249,8 @@ router.post(
         volumeId: id,
         newRootPath: body.newRootPath,
         planDigest: body.planDigest,
-        updateLastAppliedEnvRoot: body.updateLastAppliedEnvRoot
+        updateLastAppliedEnvRoot: body.updateLastAppliedEnvRoot,
+        allowPendingDeletionRecovery: body.allowPendingDeletionRecovery
       });
       response.json(sanitizeRebindPreflightForHttp(result));
     } catch (error) {

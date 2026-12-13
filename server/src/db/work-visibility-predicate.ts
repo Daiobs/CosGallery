@@ -31,9 +31,11 @@ function relativePathVariantsSql(childExpr: string): string {
     ${childExpr},
     '/' || ${childExpr},
     ${childExpr} || '/',
+    '/' || ${childExpr} || '/',
     replace(${childExpr}, '/', char(92)),
     char(92) || replace(${childExpr}, '/', char(92)),
-    replace(${childExpr}, '/', char(92)) || char(92)
+    replace(${childExpr}, '/', char(92)) || char(92),
+    char(92) || replace(${childExpr}, '/', char(92)) || char(92)
   )`;
 }
 
@@ -97,8 +99,8 @@ function buildNoCompetingReadablePostSql(
     FROM posts competing_post
     WHERE +competing_post.folder_id = ${folderIdExpr}
       AND competing_post.id <> ${postIdExpr}
-      AND competing_post.is_deleted = 0
-      AND competing_post.is_trashed = 0
+      AND +competing_post.is_deleted = 0
+      AND +competing_post.is_trashed = 0
       AND competing_post.source_path IN ${sourcePathVariantsSql(canonicalPathExpr)}
   )`;
 }
@@ -268,8 +270,8 @@ export function buildExcludedLegacyPrimaryCopyPostIdsSql(
       OR presentation_copy.is_active <> 1
       OR presentation_folder.is_active <> 1
     )
-    AND legacy_post.is_deleted = 0
-    AND legacy_post.is_trashed = 0
+    AND +legacy_post.is_deleted = 0
+    AND +legacy_post.is_trashed = 0
     AND NOT EXISTS (
       SELECT 1
       FROM archive_catalog_local_works explicit_copy
@@ -316,8 +318,8 @@ export function buildUniqueLegacyPostIdSubquerySql(
     ${includeVolumeCheck ? `AND ${folderAlias}.volume_id = legacy_gallery_folder.volume_id` : ''}
     AND ${folderNorm} <> ''
     AND ${copyChildNorm} <> ''
-    AND legacy.is_deleted = 0
-    AND legacy.is_trashed = 0
+    AND +legacy.is_deleted = 0
+    AND +legacy.is_trashed = 0
     AND NOT EXISTS (
       SELECT 1
       FROM archive_catalog_local_works explicit_copy

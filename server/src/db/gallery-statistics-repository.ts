@@ -35,7 +35,8 @@ export function getGalleryStatistics(db: DatabaseSync = databaseManager.connecti
           AND (is_active=1 OR EXISTS (
             SELECT 1 FROM archive_catalog_works work
             JOIN archive_catalog_local_works copy ON copy.id=work.primary_local_work_id
-            WHERE copy.local_creator_folder_id=local.id))
+            WHERE copy.local_creator_folder_id=local.id
+              AND NOT EXISTS (SELECT 1 FROM work_removals removed WHERE removed.work_id=work.id)))
         GROUP BY gallery_folder_id HAVING COUNT(DISTINCT creator_id)=1
       ), visible_creators AS (
         SELECT DISTINCT creators.id
@@ -47,7 +48,8 @@ export function getGalleryStatistics(db: DatabaseSync = databaseManager.connecti
             SELECT 1 FROM archive_catalog_works work
             JOIN archive_catalog_local_works copy ON copy.id=work.primary_local_work_id
             JOIN archive_catalog_local_creator_folders local ON local.id=copy.local_creator_folder_id
-            WHERE local.gallery_folder_id=folders.id)
+            WHERE local.gallery_folder_id=folders.id
+              AND NOT EXISTS (SELECT 1 FROM work_removals removed WHERE removed.work_id=work.id))
       ), local_copies AS MATERIALIZED (
         SELECT work.id AS work_id, work.creator_id, work.primary_local_work_id,
           copy.id AS local_id, copy.is_active AS copy_active, copy.match_status AS copy_match,

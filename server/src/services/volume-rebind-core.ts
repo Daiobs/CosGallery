@@ -81,6 +81,7 @@ export interface VolumeRebindPreflightResult {
   planDigest: string;
   blockers: VolumeRebindBlocker[];
   warnings: string[];
+  canRetryWithPendingDeletionRecovery?: boolean;
   summary: {
     indexedFolders: number;
     indexedImages: number;
@@ -458,6 +459,7 @@ interface RebindToctouCapture {
   volumeRootPath: string;
   volumeCanonicalRootKey: string;
   volumeIsEnabled: number;
+  usedPendingDeletionRecovery: boolean;
 }
 
 function collectActiveDbBlockersForVolume(
@@ -669,7 +671,8 @@ function sampleActiveImagesForVolume(
 function verifySingleRebindToctouInsideTransaction(
   database: DatabaseSync,
   preview: VolumeRebindPreflightResult,
-  captured: RebindToctouCapture
+  captured: RebindToctouCapture,
+  options?: { allowPendingDeletionRecovery?: boolean }
 ): StorageVolumeRecord {
   const volume = volumeRegistryService.getRecordById(database, preview.volumeId);
   if (!volume) {
@@ -688,7 +691,13 @@ function verifySingleRebindToctouInsideTransaction(
     );
   }
 
-  const liveBlockers = collectActiveDbBlockersForVolume(database, volume.id);
+  const allowPendingRecovery =
+    captured.usedPendingDeletionRecovery
+    && options?.allowPendingDeletionRecovery === true
+    && preview.proofLevel === 'A_ANCHOR_EXACT';
+  const liveBlockers = collectActiveDbBlockersForVolume(database, volume.id).filter(
+    (b) => !(allowPendingRecovery && b.code === 'PENDING_REMOVAL_OPERATIONS')
+  );
   if (liveBlockers.length > 0) {
     throw new VolumeRebindError(
       'REBIND_BLOCKED',
@@ -737,12 +746,30 @@ function verifySingleRebindToctouInsideTransaction(
     }
   }
 
+  if (allowPendingRecovery) {
+    let oldStillOffline = false;
+    try {
+      fs.lstatSync(preview.oldRootPath);
+    } catch (error) {
+      const code = normalizeErrnoCode(error);
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        oldStillOffline = true;
+      }
+    }
+    if (!oldStillOffline) {
+      throw new VolumeRebindError(
+        'PLAN_DIGEST_MISMATCH',
+        '原存储卷路径已重新上线，请直接在原路径完成挂起删除恢复后再重绑。'
+      );
+    }
+  }
+
   for (const [label, targetRoot] of [
     ['目标', preview.newRootPath],
     ['原', preview.oldRootPath]
   ] as const) {
     const qState = inspectDeleteQuarantine(targetRoot);
-    if (qState.state === 'entries_present') {
+    if (qState.state === 'entries_present' && !(allowPendingRecovery && label === '目标')) {
       throw new VolumeRebindError(
         'REBIND_BLOCKED',
         `${label}存储卷隔离区存在未清理的删除恢复日志，请先完成恢复再重绑。`,
@@ -966,6 +993,7 @@ function preflightSingleVolumeWithMeta(
     waitingRootPath?: string | null;
     processingRootPath?: string | null;
     maxFileChecks?: number;
+    allowPendingDeletionRecovery?: boolean;
     topologyOverrides?: ReadonlyMap<number, Partial<StorageTopologyVolumeInput>>;
     globalRootOverrides?: {
       globalInboxRoot?: string | null;
@@ -1141,9 +1169,23 @@ function preflightSingleVolumeWithMeta(
     blockers.push(dbBlocker);
   }
 
+  let oldRootOffline = false;
+  try {
+    fs.lstatSync(oldRootPath);
+  } catch (error) {
+    const code = normalizeErrnoCode(error);
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      oldRootOffline = true;
+    }
+  }
+
+  let newQState: 'clean' | 'entries_present' | 'read_error' = 'clean';
+  let oldQState: 'clean' | 'entries_present' | 'read_error' = 'clean';
   if (newRootStat) {
     const newQ = inspectDeleteQuarantine(newRootPath);
     const oldQ = inspectDeleteQuarantine(oldRootPath);
+    newQState = newQ.state;
+    oldQState = oldQ.state;
     if (newQ.state === 'entries_present' || oldQ.state === 'entries_present') {
       blockers.push({
         code: 'DELETE_QUARANTINE_JOURNALS_PRESENT',
@@ -1303,6 +1345,47 @@ function preflightSingleVolumeWithMeta(
     }
   }
 
+  // Break the offline USB drive-letter change Catch-22 safely:
+  // When the old volume root is genuinely offline, the new root matches the exact cryptographic
+  // v1/v2 identity anchor (A_ANCHOR_EXACT), quarantine on newRoot is readable (not read_error),
+  // and the ONLY blockers are PENDING_REMOVAL_OPERATIONS / DELETE_QUARANTINE_JOURNALS_PRESENT,
+  // an explicit allowPendingDeletionRecovery=true opt-in permits rebinding so commitVolumeRebind
+  // can immediately run recoverPendingDeletionsForVolumeWhileLocked() against the rebound root.
+  const pendingDeletionBlockerCodes = new Set<VolumeRebindBlockerCode>([
+    'PENDING_REMOVAL_OPERATIONS',
+    'DELETE_QUARANTINE_JOURNALS_PRESENT'
+  ]);
+  const hasPendingDeletionBlocker = blockers.some((b) => pendingDeletionBlockerCodes.has(b.code));
+  const quarantineExplainsMissingSamples =
+    newQState === 'entries_present' && sizeMismatchCount === 0 && missingFileCount > 0;
+  const hasOnlyPendingDeletionBlockers =
+    hasPendingDeletionBlocker
+    && blockers.every(
+      (b) =>
+        pendingDeletionBlockerCodes.has(b.code)
+        || (quarantineExplainsMissingSamples && b.code === 'TARGET_MEDIA_MISMATCH')
+    );
+  const eligibleForPendingDeletionRecoveryRebind =
+    Boolean(newRootStat)
+    && oldRootOffline
+    && oldQState === 'clean'
+    && newQState !== 'read_error'
+    && proofLevel === 'A_ANCHOR_EXACT'
+    && hasOnlyPendingDeletionBlockers;
+
+  const allowPendingDeletionRecovery = input.allowPendingDeletionRecovery === true;
+  const usedPendingDeletionRecovery =
+    allowPendingDeletionRecovery && eligibleForPendingDeletionRecoveryRebind;
+  if (usedPendingDeletionRecovery) {
+    const deferredMessages = blockers.map((b) => b.message).join('；');
+    blockers.length = 0;
+    warnings.push(
+      `已启用离线换盘符删除恢复重绑（身份锚点精确匹配）：重绑提交后将立即对新路径执行挂起的 2PC 删除恢复（原拦截项：${deferredMessages}）。`
+    );
+  }
+  const canRetryWithPendingDeletionRecovery =
+    !allowPendingDeletionRecovery && eligibleForPendingDeletionRecoveryRebind;
+
   const envGalleryRootDiffers =
     volume.is_primary === 1 && !areGalleryRootsEquivalent(appConfig.galleryRoot, newRootPath);
   if (envGalleryRootDiffers) {
@@ -1319,6 +1402,7 @@ function preflightSingleVolumeWithMeta(
     newRootDev: newRootStat ? String(newRootStat.dev) : null,
     newRootIno: newRootStat ? String(newRootStat.ino) : null,
     proofLevel,
+    allowPendingDeletionRecovery,
     indexedFolders,
     indexedImages,
     checkedImageCount,
@@ -1343,6 +1427,7 @@ function preflightSingleVolumeWithMeta(
       planDigest,
       blockers,
       warnings,
+      ...(canRetryWithPendingDeletionRecovery ? { canRetryWithPendingDeletionRecovery: true } : {}),
       summary: {
         indexedFolders,
         indexedImages,
@@ -1365,7 +1450,8 @@ function preflightSingleVolumeWithMeta(
       volumeUpdatedAt: volume.updated_at,
       volumeRootPath: volume.root_path,
       volumeCanonicalRootKey: volume.canonical_root_key,
-      volumeIsEnabled: volume.is_enabled
+      volumeIsEnabled: volume.is_enabled,
+      usedPendingDeletionRecovery
     }
   };
 }
@@ -1375,7 +1461,10 @@ function preflightSingleVolumeInternal(
   input: {
     volumeId: number;
     newRootPath: string;
+    waitingRootPath?: string | null;
+    processingRootPath?: string | null;
     maxFileChecks?: number;
+    allowPendingDeletionRecovery?: boolean;
     topologyOverrides?: ReadonlyMap<number, Partial<StorageTopologyVolumeInput>>;
   }
 ): VolumeRebindPreflightResult {
@@ -1689,6 +1778,7 @@ export function preflightVolumeRebind(
     waitingRootPath?: string | null;
     processingRootPath?: string | null;
     maxFileChecks?: number;
+    allowPendingDeletionRecovery?: boolean;
   },
   database: DatabaseSync = databaseManager.connection
 ): VolumeRebindPreflightResult {
@@ -1704,6 +1794,7 @@ export async function commitVolumeRebind(
     processingRootPath?: string | null;
     updateLastAppliedEnvRoot?: boolean;
     maxFileChecks?: number;
+    allowPendingDeletionRecovery?: boolean;
   },
   database: DatabaseSync = databaseManager.connection
 ): Promise<VolumeRebindCommitResult> {
@@ -1721,7 +1812,8 @@ export async function commitVolumeRebind(
       newRootPath: input.newRootPath,
       waitingRootPath: input.waitingRootPath,
       processingRootPath: input.processingRootPath,
-      maxFileChecks: input.maxFileChecks
+      maxFileChecks: input.maxFileChecks,
+      allowPendingDeletionRecovery: input.allowPendingDeletionRecovery
     });
     if (!preview.canCommit || preview.blockers.length > 0) {
       throw new VolumeRebindError(
@@ -1738,7 +1830,9 @@ export async function commitVolumeRebind(
     }
 
     const applied = runImmediateTransaction(database, () => {
-      const volume = verifySingleRebindToctouInsideTransaction(database, preview, captured);
+      const volume = verifySingleRebindToctouInsideTransaction(database, preview, captured, {
+        allowPendingDeletionRecovery: input.allowPendingDeletionRecovery === true
+      });
       return applySingleVolumeRebindInsideTransaction(database, volume, preview, {
         updateLastAppliedEnvRoot: input.updateLastAppliedEnvRoot,
         waitingRootPath: input.waitingRootPath,

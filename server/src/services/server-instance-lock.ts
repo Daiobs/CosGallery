@@ -585,6 +585,18 @@ function tryCleanupDeadReaperDir(
   }
 }
 
+function sleepSyncMs(ms: number): void {
+  if (ms <= 0) return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      // Fallback bounded busy wait if SharedArrayBuffer is unavailable.
+    }
+  }
+}
+
 async function renameWithWindowsTransientRetry(sourcePath: string, targetPath: string): Promise<void> {
   let lastError: unknown;
   const maxAttempts = RENAME_RETRY_DELAYS_MS.length + 1;
@@ -999,26 +1011,64 @@ export async function acquireServerInstanceLock(
     stopHeartbeat();
 
     try {
-      const dirStat = fs.lstatSync(paths.lockDir);
-      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      const verifyStillOwned = (expectedDev?: bigint, expectedIno?: bigint): { dev: bigint; ino: bigint } | null => {
+        const stat = fs.lstatSync(paths.lockDir, { bigint: true });
+        if (stat.isSymbolicLink() || !stat.isDirectory()) {
+          return null;
+        }
+        if (expectedDev !== undefined && expectedIno !== undefined && (stat.dev !== expectedDev || stat.ino !== expectedIno)) {
+          return null;
+        }
+        const ownerStat = fs.lstatSync(paths.ownerFilePath);
+        if (ownerStat.isSymbolicLink() || !ownerStat.isFile()) {
+          return null;
+        }
+        const currentRaw = fs.readFileSync(paths.ownerFilePath, 'utf8');
+        const current = parseServerInstanceLockOwner(currentRaw);
+        if (!current || current.token !== owner.token) {
+          return null;
+        }
+        return { dev: stat.dev, ino: stat.ino };
+      };
+      const initialIdentity = verifyStillOwned();
+      if (!initialIdentity) {
         return false;
       }
-      const currentRaw = fs.readFileSync(paths.ownerFilePath, 'utf8');
-      const current = parseServerInstanceLockOwner(currentRaw);
-      if (!current || current.token !== owner.token) {
-        return false;
-      }
-      fs.unlinkSync(paths.ownerFilePath);
-      for (const entry of fs.readdirSync(paths.lockDir)) {
-        if (entry.startsWith(`.owner.tmp.${owner.token}.`)) {
-          try {
-            fs.unlinkSync(path.join(paths.lockDir, entry));
-          } catch {
-            // Best-effort cleanup of our own temp file.
+      // Atomically move the lock directory aside BEFORE unlinking owner.json so a Windows
+      // Defender/Indexer handle, EBUSY/EPERM, or mid-release termination can never leave an
+      // empty .cosgallery-server-owner.lock/ directory that bricks subsequent startups with
+      // SERVER_DB_OWNERSHIP_UNKNOWN. Re-verify dir identity and owner.token before every retry
+      // so we can never rename a replacement instance's lock directory.
+      const releasingDir = path.join(
+        paths.dbDir,
+        `.cosgallery-server-owner.releasing-${process.pid}-${randomUUID()}`
+      );
+      const retryDelays = RENAME_RETRY_DELAYS_MS;
+      let renamed = false;
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          if (attempt > 0 && !verifyStillOwned(initialIdentity.dev, initialIdentity.ino)) {
+            return false;
           }
+          fs.renameSync(paths.lockDir, releasingDir);
+          renamed = true;
+          break;
+        } catch (error) {
+          const code = getErrnoCode(error);
+          if ((code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') || attempt >= retryDelays.length) {
+            throw error;
+          }
+          sleepSyncMs(retryDelays[attempt]!);
         }
       }
-      fs.rmdirSync(paths.lockDir);
+      if (!renamed) {
+        return false;
+      }
+      try {
+        fs.rmSync(releasingDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup of renamed release directory; the active lock path is already free.
+      }
       return true;
     } catch {
       return false;

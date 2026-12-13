@@ -1636,9 +1636,9 @@ class DerivativeMigrationService {
     for (const row of conn
       .prepare(
         `SELECT DISTINCT pi.image_id
-         FROM post_items pi
-         JOIN archive_catalog_local_works l ON l.post_id = pi.post_id
-         JOIN work_removals wr ON wr.work_id = l.work_id
+         FROM work_removals wr
+         CROSS JOIN archive_catalog_local_works l ON l.work_id = wr.work_id AND l.post_id IS NOT NULL
+         CROSS JOIN post_items pi ON pi.post_id = l.post_id
          WHERE wr.state = 'trashed'`
       )
       .iterate() as Iterable<{ image_id: number }>) {
@@ -1648,10 +1648,12 @@ class DerivativeMigrationService {
     for (const row of conn
       .prepare(
         `SELECT DISTINCT pi.image_id
-         FROM post_items pi
-         JOIN posts p ON p.id = pi.post_id
-         JOIN work_removal_paths wrp ON wrp.relative_path = p.source_path
-         JOIN work_removals wr ON wr.work_id = wrp.work_id
+         FROM work_removals wr
+         CROSS JOIN work_removal_paths wrp ON wrp.work_id = wr.work_id
+         CROSS JOIN posts p ON p.source_path = wrp.relative_path
+         CROSS JOIN folders f ON f.id = p.folder_id
+           AND COALESCE(wrp.volume_id, 1) = COALESCE(f.volume_id, 1)
+         CROSS JOIN post_items pi ON pi.post_id = p.id
          WHERE wr.state = 'trashed'`
       )
       .iterate() as Iterable<{ image_id: number }>) {
@@ -1774,7 +1776,9 @@ class DerivativeMigrationService {
       OR EXISTS(
         SELECT 1 FROM post_items pi
         JOIN posts p ON p.id = pi.post_id
+        JOIN folders f ON f.id = p.folder_id
         JOIN work_removal_paths wrp ON wrp.relative_path = p.source_path
+          AND COALESCE(wrp.volume_id, 1) = COALESCE(f.volume_id, 1)
         JOIN work_removals wr ON wr.work_id = wrp.work_id
         WHERE pi.image_id = ? AND wr.state = 'trashed'
       )

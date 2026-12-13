@@ -20,8 +20,10 @@ import {
   type RemovalFileTarget,
 } from './permanent-deletion-service.js';
 import { ResourceCatalogService } from './resource-catalog-service.js';
+import { ServiceShuttingDownError, shutdownCoordinator } from './shutdown-coordinator.js';
 import { storageService } from './storage-service.js';
 import { volumeRegistryService, type VolumeRuntimeInfo } from './volume-registry-service.js';
+import { VolumeAvailabilityError } from './volume-resolver.js';
 
 export type WorkRemovalMode = 'trash' | 'permanent' | 'restore';
 export interface WorkRemovalSnapshotDriftFile {
@@ -164,9 +166,13 @@ export class WorkRemovalService {
     private readonly files: PermanentDeletionService = permanentDeletionService,
   ) {}
   private locked<T>(action: () => Promise<T>): Promise<T> {
-    return maintenanceOperationLock.runExclusive(() =>
-      runWithAdmissionBarrier(this.database(), action),
-    );
+    return maintenanceOperationLock.runExclusive(() => {
+      shutdownCoordinator.assertNotDraining('work removal');
+      return runWithAdmissionBarrier(this.database(), () => {
+        shutdownCoordinator.assertNotDraining('work removal');
+        return action();
+      });
+    });
   }
   private resolveVolumeRootFromInfo(info: VolumeRuntimeInfo | null | undefined): string {
     if (!info) return appConfig.galleryRoot;
@@ -353,7 +359,7 @@ export class WorkRemovalService {
     const pending = this.rows(
       `SELECT o.operation_id, o.target_id, ${hasOpVolume ? 'o.volume_id' : `${PRIMARY_VOLUME_ID} AS volume_id`}, w.display_title title
        FROM removal_operations o JOIN archive_catalog_works w ON w.id=o.target_id
-       WHERE o.kind='work' AND o.state IN ('committed','cleanup_pending','recovery_pending') ORDER BY o.created_at,o.operation_id`,
+       WHERE o.kind='work' AND o.state IN ('executing','committed','cleanup_pending','recovery_pending') ORDER BY o.created_at,o.operation_id`,
     );
     const items = db
       .prepare(
@@ -875,8 +881,10 @@ export class WorkRemovalService {
         if (
           local.post_id === null &&
           this.rows(
-            'SELECT id FROM posts WHERE source_path=?',
+            `SELECT p.id FROM posts p JOIN folders f ON f.id = p.folder_id
+             WHERE p.source_path=? AND COALESCE(f.volume_id, ${PRIMARY_VOLUME_ID})=?`,
             normalized(path.relative(volumeRoot, absolute)),
+            targetVolumeId,
           ).length
         )
           fail('旧展示记录尚未关联本地副本，请先修复身份关联后再移除。');
@@ -1033,6 +1041,27 @@ export class WorkRemovalService {
     const targetVolumeId = this.resolveWorkVolumeId(workId);
     this.checkOnline(targetVolumeId);
     return this.locked(async () => {
+      // Run any deferred 2PC deletion recovery on a hot-replugged / RO->RW volume before inspecting,
+      // so interrupted 'executing' operations do not stay trapped behind preview blockers.
+      // Never swallow volume-level recovery failures into canExecute: true.
+      let deferredRecoveryBlocker: string | null = null;
+      if (typeof this.files.ensureDeferredRecoveryForVolumeWhileLocked === 'function') {
+        try {
+          await this.files.ensureDeferredRecoveryForVolumeWhileLocked(targetVolumeId, {
+            allowKnownScopedPendingWorkResiduals: true
+          });
+        } catch (error) {
+          if (
+            error instanceof SimulatedDeletionInterruptionError ||
+            error instanceof VolumeAvailabilityError ||
+            error instanceof ServiceShuttingDownError
+          ) {
+            throw error;
+          }
+          const detail = error instanceof Error && error.message.trim() ? error.message.trim() : String(error);
+          deferredRecoveryBlocker = `当前存储卷存在未决的永久删除恢复阻塞，需先完成恢复后再执行移除：${detail}`;
+        }
+      }
       if (revision && mode === 'trash') {
         const creatorId = this.database()
           .prepare('SELECT creator_id FROM archive_catalog_works WHERE id=?')
@@ -1046,6 +1075,18 @@ export class WorkRemovalService {
           );
       }
       const inspected = await this.inspect(workId, mode);
+      if (deferredRecoveryBlocker && !inspected.blockers.includes(deferredRecoveryBlocker)) {
+        inspected.blockers.push(deferredRecoveryBlocker);
+        inspected.fingerprint = hash({
+          snapshot: inspected.snapshot,
+          removal: this.database()
+            .prepare('SELECT * FROM work_removals WHERE work_id=?')
+            .get(workId),
+          mode,
+          blockers: inspected.blockers,
+          requiresExpandedScopeConfirmation: inspected.requiresExpandedScopeConfirmation,
+        });
+      }
       const previewToken = randomUUID();
       const now = new Date().toISOString();
       const plan: Plan = {
@@ -1134,7 +1175,7 @@ export class WorkRemovalService {
       filesRemoved: row.mode === 'permanent' && (row.state === 'completed' ||
         hasVerifiedWorkMediaCleanup(row as Parameters<typeof hasVerifiedWorkMediaCleanup>[0])),
       cleanupPending: ['committed', 'cleanup_pending'].includes(row.state),
-      recoveryPending: row.state === 'recovery_pending',
+      recoveryPending: ['executing', 'recovery_pending'].includes(row.state),
       message: row.error ?? null,
     };
   }
@@ -1147,7 +1188,7 @@ export class WorkRemovalService {
       const operation = this.status(operationId);
       if (operation.state === 'completed') return operation;
       if (
-        !['committed', 'cleanup_pending', 'recovery_pending'].includes(
+        !['executing', 'committed', 'cleanup_pending', 'recovery_pending'].includes(
           operation.state,
         )
       )
@@ -1205,7 +1246,9 @@ export class WorkRemovalService {
       const volumeRoot = current.volumeRoot;
       // HIGH-2a: Run any deferred 2PC deletion recovery on a hot-replugged volume before mutating.
       if (typeof this.files.ensureDeferredRecoveryForVolumeWhileLocked === 'function') {
-        await this.files.ensureDeferredRecoveryForVolumeWhileLocked(volumeId);
+        await this.files.ensureDeferredRecoveryForVolumeWhileLocked(volumeId, {
+          allowKnownScopedPendingWorkResiduals: true
+        });
       }
       const commit = () => this.commit(plan, previewToken, volumeId, volumeRoot);
       if (plan.mode === 'permanent') {

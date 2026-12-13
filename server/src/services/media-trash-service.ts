@@ -7,6 +7,7 @@ import { assertLegacyPostUnowned, requireCurrentTarget, type LegacyPostTarget } 
 import { tableExists } from '../db/schema-compat.js';
 import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER } from '../db/storage-volume-bootstrap.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
+import { invalidateUpstreamRadarCache } from './upstream/upstream-radar-service.js';
 import { safeJoin } from '../utils/path-utils.js';
 import { MediaTrashError } from '../utils/media-trash-error.js';
 import { maintenanceOperationLock } from './maintenance-operation-lock.js';
@@ -37,7 +38,10 @@ export function assertLegacyPostRestoreAllowed(postId: number) {
       .get(postId) ||
     db
       .prepare(
-        `SELECT 1 FROM posts post JOIN work_removal_paths removed_path ON removed_path.relative_path=post.source_path
+        `SELECT 1 FROM posts post
+      JOIN folders folder ON folder.id=post.folder_id
+      JOIN work_removal_paths removed_path ON removed_path.relative_path=post.source_path
+        AND COALESCE(removed_path.volume_id, 1)=COALESCE(folder.volume_id, 1)
       JOIN work_removals removal ON removal.work_id=removed_path.work_id WHERE post.id=?`,
       )
       .get(postId) ||
@@ -193,6 +197,7 @@ export class MediaTrashService {
       const result = action();
       this.db.exec('COMMIT');
       invalidateGalleryStatisticsCache();
+      invalidateUpstreamRadarCache();
       return result;
     } catch (error) {
       this.db.exec('ROLLBACK');
