@@ -695,27 +695,37 @@ export class PermanentDeletionService {
     const db = databaseManager.connection;
     if (!tableExists(db, 'removal_operations')) return 0;
     const hasVolumeCol = tableHasColumn(db, 'removal_operations', 'volume_id');
-    const row = (
+    const rows = (
       hasVolumeCol
         ? db
             .prepare(
-              `SELECT COUNT(*) AS cnt
+              `SELECT operation_id, kind, target_id, volume_id, payload_json
                FROM removal_operations
-               WHERE COALESCE(volume_id, ?) = ?
-                 AND state IN ('executing', 'committed', 'cleanup_pending', 'recovery_pending')`
+               WHERE state IN ('executing', 'committed', 'cleanup_pending', 'recovery_pending')
+                 AND (volume_id IS NULL OR volume_id = ?)`
             )
-            .get(PRIMARY_VOLUME_ID, volumeId)
-        : volumeId === PRIMARY_VOLUME_ID
-          ? db
-              .prepare(
-                `SELECT COUNT(*) AS cnt
-                 FROM removal_operations
-                 WHERE state IN ('executing', 'committed', 'cleanup_pending', 'recovery_pending')`
-              )
-              .get()
-          : { cnt: 0 }
-    ) as { cnt: number } | undefined;
-    return Number(row?.cnt ?? 0);
+            .all(volumeId)
+        : db
+            .prepare(
+              `SELECT operation_id, kind, target_id, NULL AS volume_id, payload_json
+               FROM removal_operations
+               WHERE state IN ('executing', 'committed', 'cleanup_pending', 'recovery_pending')`
+            )
+            .all()
+    ) as Array<{
+      operation_id: string;
+      kind: string;
+      target_id: number;
+      volume_id: number | null;
+      payload_json: string;
+    }>;
+    let count = 0;
+    for (const row of rows) {
+      if (this.resolveOperationVolumeId(row) === volumeId) {
+        count += 1;
+      }
+    }
+    return count;
   }
 
   private clearRecoveryState(): void {
@@ -864,10 +874,7 @@ export class PermanentDeletionService {
         if (this.pendingWorkTargetKeys.has(mapKey)) {
           continue;
         }
-        const detail = volumeReport.failureMessages.slice(0, 3).join('; ') || `operation ${opId}`;
-        throw new Error(
-          `Permanent deletion is blocked on storage volume #${volumeId} because pending deletion recovery remains unresolved (${detail}).`
-        );
+        throw postRecoveryPending();
       }
     }
   }
@@ -1260,14 +1267,42 @@ export class PermanentDeletionService {
     return row?.volume_id ?? PRIMARY_VOLUME_ID;
   }
 
-  private resolveWorkOperationVolumeId(operationId: string, targetWorkId?: number): number {
+  private resolveWorkOperationVolumeId(
+    operationId: string,
+    targetWorkId?: number,
+    explicitVolumeId?: number | null,
+    payloadJson?: string
+  ): number {
+    if (explicitVolumeId !== undefined && explicitVolumeId !== null) {
+      return explicitVolumeId;
+    }
+    if (payloadJson) {
+      try {
+        const parsed = JSON.parse(payloadJson) as { volumeId?: unknown };
+        if (typeof parsed.volumeId === 'number' && Number.isSafeInteger(parsed.volumeId) && parsed.volumeId > 0) {
+          return parsed.volumeId;
+        }
+      } catch {
+        // Ignore malformed payload
+      }
+    }
     const db = databaseManager.connection;
     if (tableHasColumn(db, 'removal_operations', 'volume_id')) {
       const row = db
-        .prepare('SELECT volume_id, target_id FROM removal_operations WHERE operation_id = ?')
-        .get(operationId) as { volume_id: number | null; target_id: number | null } | undefined;
+        .prepare('SELECT volume_id, target_id, payload_json FROM removal_operations WHERE operation_id = ?')
+        .get(operationId) as { volume_id: number | null; target_id: number | null; payload_json: string | null } | undefined;
       if (row?.volume_id !== undefined && row.volume_id !== null) {
         return row.volume_id;
+      }
+      if (!payloadJson && row?.payload_json) {
+        try {
+          const parsed = JSON.parse(row.payload_json) as { volumeId?: unknown };
+          if (typeof parsed.volumeId === 'number' && Number.isSafeInteger(parsed.volumeId) && parsed.volumeId > 0) {
+            return parsed.volumeId;
+          }
+        } catch {
+          // Ignore malformed payload
+        }
       }
       if (targetWorkId === undefined && typeof row?.target_id === 'number') {
         targetWorkId = row.target_id;
@@ -1293,6 +1328,28 @@ export class PermanentDeletionService {
       }
     }
     return PRIMARY_VOLUME_ID;
+  }
+
+  private resolveOperationVolumeId(operation: {
+    operation_id: string;
+    kind: string;
+    target_id: number;
+    volume_id: number | null;
+    payload_json: string;
+  }): number {
+    return operation.kind === 'post'
+      ? this.resolvePostOperationVolumeId(
+          operation.operation_id,
+          operation.target_id,
+          operation.volume_id,
+          operation.payload_json
+        )
+      : this.resolveWorkOperationVolumeId(
+          operation.operation_id,
+          operation.target_id,
+          operation.volume_id,
+          operation.payload_json
+        );
   }
 
   /** Caller owns both maintenance and cross-process admission locks. */
@@ -2157,50 +2214,59 @@ export class PermanentDeletionService {
   ): Promise<void> {
     const postReceipt = journal.operationKind === 'work' ? undefined : this.verifyPostRollback(journal, !!completedMoves);
     const workReceipt = journal.operationKind === 'work' ? this.verifyWorkRollback(journal, galleryRoot) : undefined;
-    // Only the live operation knows which moves never began. During replay
-    // a missing marker cannot vouch for a missing or changed original.
-    const verifyOriginals = completedMoves === undefined && (postReceipt !== undefined || workReceipt !== undefined);
-    const restoreErrors: unknown[] = [];
-    for (let entryIndex = journal.entries.length - 1; entryIndex >= 0; entryIndex -= 1) {
-      try {
-        const moveCompleted = completedMoves?.has(entryIndex) || await this.hasMoveMarker(journal, entryIndex, galleryRoot);
-        await this.restoreEntry(journal.entries[entryIndex]!, moveCompleted || verifyOriginals, galleryRoot);
-      } catch (error) {
-        restoreErrors.push(error);
-      }
-    }
-
-    if (restoreErrors.length > 0) {
-      const restoreError = new AggregateError(restoreErrors, `Unable to restore ${restoreErrors.length} quarantined deletion target(s)`);
-      if (journal.operationKind !== 'work') {
-        this.recordRecoveryFailure(path.basename(journalPath), restoreError, journal, {
-          volumeId: journal.volumeId ?? PRIMARY_VOLUME_ID
-        });
-      }
-      log.error('Permanent deletion rollback requires recovery', {
-        operationId: journal.operationId,
-        postId: journal.postId,
-        error: restoreError
-      });
-      throw restoreError;
-    }
-
-    if (postReceipt) {
+    const workRollbackAlreadyFinalized = completedMoves === undefined && workReceipt?.state === 'failed';
+    if (workRollbackAlreadyFinalized) {
+      // Window A already restored all quarantined files, synced quarantine empty, and committed state='failed'
+      // before crashing prior to unlinking residual markers/journal. Verify quarantine is still empty so no
+      // quarantined file is ever dropped, without re-failing on later original/derivative edits.
       await this.assertQuarantineEmptyAndSync(journal.operationId, galleryRoot);
-      try {
-        // No SQLite write transaction spans a file operation. The JSON and all
-        // remaining move markers survive any failure to persist this receipt.
-        this.confirmPostRollback(journal, postReceipt);
-      } catch (error) {
-        if (error instanceof SimulatedDeletionInterruptionError) throw error;
-        throw new MediaTrashError('LEGACY_POST_RECOVERY_PENDING',
-          '图集文件已还原，回滚状态尚未确认。请保留恢复材料，等待核对。');
-      }
-    } else if (workReceipt) {
-      await this.assertQuarantineEmptyAndSync(journal.operationId, galleryRoot);
-      // Persist and verify rolled-back 'failed' state BEFORE removing move markers & journal JSON.
-      // If SQLite write fails, both journal and move markers stay intact so retry converges cleanly.
       this.confirmWorkRollback(journal, workReceipt, workRollbackErrorMessage);
+    } else {
+      // Only the live operation knows which moves never began. During replay
+      // a missing marker cannot vouch for a missing or changed original.
+      const verifyOriginals = completedMoves === undefined && (postReceipt !== undefined || workReceipt !== undefined);
+      const restoreErrors: unknown[] = [];
+      for (let entryIndex = journal.entries.length - 1; entryIndex >= 0; entryIndex -= 1) {
+        try {
+          const moveCompleted = completedMoves?.has(entryIndex) || await this.hasMoveMarker(journal, entryIndex, galleryRoot);
+          await this.restoreEntry(journal.entries[entryIndex]!, moveCompleted || verifyOriginals, galleryRoot);
+        } catch (error) {
+          restoreErrors.push(error);
+        }
+      }
+
+      if (restoreErrors.length > 0) {
+        const restoreError = new AggregateError(restoreErrors, `Unable to restore ${restoreErrors.length} quarantined deletion target(s)`);
+        if (journal.operationKind !== 'work') {
+          this.recordRecoveryFailure(path.basename(journalPath), restoreError, journal, {
+            volumeId: journal.volumeId ?? PRIMARY_VOLUME_ID
+          });
+        }
+        log.error('Permanent deletion rollback requires recovery', {
+          operationId: journal.operationId,
+          postId: journal.postId,
+          error: restoreError
+        });
+        throw restoreError;
+      }
+
+      if (postReceipt) {
+        await this.assertQuarantineEmptyAndSync(journal.operationId, galleryRoot);
+        try {
+          // No SQLite write transaction spans a file operation. The JSON and all
+          // remaining move markers survive any failure to persist this receipt.
+          this.confirmPostRollback(journal, postReceipt);
+        } catch (error) {
+          if (error instanceof SimulatedDeletionInterruptionError) throw error;
+          throw new MediaTrashError('LEGACY_POST_RECOVERY_PENDING',
+            '图集文件已还原，回滚状态尚未确认。请保留恢复材料，等待核对。');
+        }
+      } else if (workReceipt) {
+        await this.assertQuarantineEmptyAndSync(journal.operationId, galleryRoot);
+        // Persist and verify rolled-back 'failed' state BEFORE removing move markers & journal JSON.
+        // If SQLite write fails, both journal and move markers stay intact so retry converges cleanly.
+        this.confirmWorkRollback(journal, workReceipt, workRollbackErrorMessage);
+      }
     }
     await this.removeMoveMarkers(journal, journal.entries.length, galleryRoot);
     this.unlinkInternalFileIfPresent(galleryRoot, journalPath, 'Deletion journal');
@@ -2301,16 +2367,14 @@ export class PermanentDeletionService {
               `SELECT operation_id, kind, target_id, volume_id, payload_json
                FROM removal_operations
                WHERE kind IN ('work', 'post') AND mode = 'permanent' AND state = 'executing'
-                 AND COALESCE(volume_id, ?) = ?`
+                 AND (volume_id IS NULL OR volume_id = ?)`
             )
-            .all(PRIMARY_VOLUME_ID, volumeId)
-        : volumeId === PRIMARY_VOLUME_ID
-          ? db
-              .prepare(
-                "SELECT operation_id, kind, target_id, NULL AS volume_id, payload_json FROM removal_operations WHERE kind IN ('work', 'post') AND mode='permanent' AND state='executing'"
-              )
-              .all()
-          : []
+            .all(volumeId)
+        : db
+            .prepare(
+              "SELECT operation_id, kind, target_id, NULL AS volume_id, payload_json FROM removal_operations WHERE kind IN ('work', 'post') AND mode='permanent' AND state='executing'"
+            )
+            .all()
     ) as Array<{ operation_id: string; kind: string; target_id: number; volume_id: number | null; payload_json: string }>;
 
     const journalDirStats = await lstatIfPresent(journalDirectory);
@@ -2321,10 +2385,7 @@ export class PermanentDeletionService {
 
     for (const operation of operations) {
       if (!/^[0-9a-f-]{36}$/i.test(operation.operation_id)) throw new Error('Invalid persisted removal operation identifier');
-      const resolvedVolumeId =
-        operation.kind === 'post'
-          ? this.resolvePostOperationVolumeId(operation.operation_id, operation.target_id, operation.volume_id, operation.payload_json)
-          : this.resolveWorkOperationVolumeId(operation.operation_id, operation.target_id);
+      const resolvedVolumeId = this.resolveOperationVolumeId(operation);
       if (resolvedVolumeId !== volumeId) continue;
 
       const journalPath = path.join(journalDirectory, `${operation.operation_id}.json`);
@@ -2499,24 +2560,19 @@ export class PermanentDeletionService {
                     `SELECT operation_id, kind, target_id, volume_id, payload_json
                      FROM removal_operations
                      WHERE kind IN ('work', 'post') AND mode = 'permanent' AND state IN ('committed', 'cleanup_pending')
-                       AND COALESCE(volume_id, ?) = ?`
+                       AND (volume_id IS NULL OR volume_id = ?)`
                   )
-                  .all(PRIMARY_VOLUME_ID, volumeId)
-              : volumeId === PRIMARY_VOLUME_ID
-                ? db
-                    .prepare(
-                      "SELECT operation_id, kind, target_id, NULL AS volume_id, payload_json FROM removal_operations WHERE kind IN ('work', 'post') AND mode='permanent' AND state IN ('committed','cleanup_pending')"
-                    )
-                    .all()
-                : []
+                  .all(volumeId)
+              : db
+                  .prepare(
+                    "SELECT operation_id, kind, target_id, NULL AS volume_id, payload_json FROM removal_operations WHERE kind IN ('work', 'post') AND mode='permanent' AND state IN ('committed','cleanup_pending')"
+                  )
+                  .all()
           ) as Array<{ operation_id: string; kind: string; target_id: number; volume_id: number | null; payload_json: string }>)
         : [];
 
     for (const operation of pending) {
-      const resolvedVolumeId =
-        operation.kind === 'post'
-          ? this.resolvePostOperationVolumeId(operation.operation_id, operation.target_id, operation.volume_id, operation.payload_json)
-          : this.resolveWorkOperationVolumeId(operation.operation_id);
+      const resolvedVolumeId = this.resolveOperationVolumeId(operation);
       if (resolvedVolumeId !== volumeId) continue;
       const journalPath = path.join(journalDirectory, `${operation.operation_id}.json`);
       if (!/^[0-9a-f-]{36}$/i.test(operation.operation_id)) throw new Error('Invalid persisted removal operation identifier');
@@ -2574,15 +2630,24 @@ export class PermanentDeletionService {
             hasVolumeCol
               ? db
                   .prepare(
-                    `SELECT operation_id FROM removal_operations
-                     WHERE mode = 'permanent' AND state = 'recovery_pending' AND COALESCE(volume_id, ?) = ?`
+                    `SELECT operation_id, kind, target_id, volume_id, payload_json FROM removal_operations
+                     WHERE mode = 'permanent' AND state = 'recovery_pending' AND (volume_id IS NULL OR volume_id = ?)`
                   )
-                  .all(PRIMARY_VOLUME_ID, volumeId)
-              : volumeId === PRIMARY_VOLUME_ID
-                ? db.prepare("SELECT operation_id FROM removal_operations WHERE mode='permanent' AND state='recovery_pending'").all()
-                : []
-          ) as Array<{ operation_id: string }>;
+                  .all(volumeId)
+              : db
+                  .prepare(
+                    "SELECT operation_id, kind, target_id, NULL AS volume_id, payload_json FROM removal_operations WHERE mode='permanent' AND state='recovery_pending'"
+                  )
+                  .all()
+          ) as Array<{
+            operation_id: string;
+            kind: string;
+            target_id: number;
+            volume_id: number | null;
+            payload_json: string;
+          }>;
           for (const row of orphanRecoveryPending) {
+            if (this.resolveOperationVolumeId(row) !== volumeId) continue;
             recordUnresolvedOperation(
               row.operation_id,
               `Pending deletion ${row.operation_id} remains in recovery_pending without a journal directory`
@@ -2739,16 +2804,25 @@ export class PermanentDeletionService {
         hasVolumeCol
           ? db
               .prepare(
-                `SELECT operation_id FROM removal_operations
-                 WHERE mode = 'permanent' AND state = 'recovery_pending' AND COALESCE(volume_id, ?) = ?`
+                `SELECT operation_id, kind, target_id, volume_id, payload_json FROM removal_operations
+                 WHERE mode = 'permanent' AND state = 'recovery_pending' AND (volume_id IS NULL OR volume_id = ?)`
               )
-              .all(PRIMARY_VOLUME_ID, volumeId)
-          : volumeId === PRIMARY_VOLUME_ID
-            ? db.prepare("SELECT operation_id FROM removal_operations WHERE mode='permanent' AND state='recovery_pending'").all()
-            : []
-      ) as Array<{ operation_id: string }>;
+              .all(volumeId)
+          : db
+              .prepare(
+                "SELECT operation_id, kind, target_id, NULL AS volume_id, payload_json FROM removal_operations WHERE mode='permanent' AND state='recovery_pending'"
+              )
+              .all()
+      ) as Array<{
+        operation_id: string;
+        kind: string;
+        target_id: number;
+        volume_id: number | null;
+        payload_json: string;
+      }>;
       const seenJournalSet = new Set(journalNames);
       for (const row of remainingRecoveryPending) {
+        if (this.resolveOperationVolumeId(row) !== volumeId) continue;
         if (!seenJournalSet.has(`${row.operation_id}.json`)) {
           recordUnresolvedOperation(
             row.operation_id,

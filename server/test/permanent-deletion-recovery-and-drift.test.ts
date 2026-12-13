@@ -309,6 +309,57 @@ describe.sequential('§3.2 Missing-JSON recovery_pending Legacy Post consistency
     expect(deletedVol2?.id).toBe(postC.id);
   });
 
+  it('[PR53-P2-2] attributes legacy volume_id IS NULL recovery_pending rows to their real Vol 2 owner and returns 409 for missing-journal work recovery_pending', async () => {
+    const env = await initTwoVolumeEnv();
+
+    await writeFileEnsuringDir(path.join(env.dirs.GALLERY_ROOT, 'CreatorLegV1/PostA/01.jpg'), tinyJpegA);
+    await writeFileEnsuringDir(path.join(env.dirs.VOL2_ROOT, 'CreatorLegV2/PostB/01.jpg'), tinyJpegB);
+    await writeFileEnsuringDir(path.join(env.dirs.VOL2_ROOT, 'CreatorLegV2/PostC/01.jpg'), tinyJpegB);
+    expect((await env.scannerService.scanAll('initial'))?.status).toBe('completed');
+
+    const postA = env.conn.prepare("SELECT id FROM posts WHERE source_path = 'CreatorLegV1/PostA'").get() as { id: number };
+    const postB = env.conn.prepare("SELECT id FROM posts WHERE source_path = 'CreatorLegV2/PostB'").get() as { id: number };
+    const postC = env.conn.prepare("SELECT id FROM posts WHERE source_path = 'CreatorLegV2/PostC'").get() as { id: number };
+
+    // 1. Seed a legacy volume_id IS NULL missing-journal Post recovery_pending row whose real owner is Vol 2 (via Post B).
+    const legacyNullVolOpId = '11111111-1111-4111-8111-111111111111';
+    env.conn
+      .prepare(
+        `INSERT INTO removal_operations (operation_id, kind, target_id, mode, state, volume_id, payload_json, created_at, updated_at)
+         VALUES (?, 'post', ?, 'permanent', 'recovery_pending', NULL, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
+      )
+      .run(legacyNullVolOpId, postB.id, JSON.stringify({ volumeId: 2 }));
+
+    // Vol 2 sibling Post C MUST be blocked with 409 LEGACY_POST_RECOVERY_PENDING!
+    await expect(new env.PermanentDeletionService().deletePost(postC.id)).rejects.toMatchObject({
+      status: 409,
+      code: 'LEGACY_POST_RECOVERY_PENDING'
+    });
+    expect(env.repositories.postRepository.findById(postC.id)).toBeDefined();
+
+    // Vol 1 healthy Post A MUST NOT be misattributed or blocked by the Vol 2 volume_id IS NULL row!
+    const deletedVol1 = await new env.PermanentDeletionService().deletePost(postA.id);
+    expect(deletedVol1?.id).toBe(postA.id);
+    expect(env.repositories.postRepository.findById(postA.id)).toBeUndefined();
+
+    // 2. Replace the legacy Post row with a missing-journal kind='work' recovery_pending row on Vol 2 (also volume_id IS NULL).
+    env.conn.prepare('DELETE FROM removal_operations WHERE operation_id = ?').run(legacyNullVolOpId);
+    const workNullVolOpId = '22222222-2222-4222-8222-222222222222';
+    env.conn
+      .prepare(
+        `INSERT INTO removal_operations (operation_id, kind, target_id, mode, state, volume_id, payload_json, created_at, updated_at)
+         VALUES (?, 'work', 99999, 'permanent', 'recovery_pending', NULL, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
+      )
+      .run(workNullVolOpId, JSON.stringify({ volumeId: 2 }));
+
+    // Deleting Vol 2 Post C MUST fail closed with standardized HTTP 409 (NOT HTTP 500)!
+    await expect(new env.PermanentDeletionService().deletePost(postC.id)).rejects.toMatchObject({
+      status: 409,
+      code: 'LEGACY_POST_RECOVERY_PENDING'
+    });
+    expect(env.repositories.postRepository.findById(postC.id)).toBeDefined();
+  });
+
   it('blocks same-volume permanent deletion when a committed Post lacks both journal and mediaCleanupCompleted while leaving Vol 2 unblocked', async () => {
     const env = await initTwoVolumeEnv();
 
@@ -619,6 +670,41 @@ describe.sequential('§3.3 Window A: Work rollback persists failed before removi
     await new Deletion().recoverPendingDeletions();
     expect(readState()).toBe('failed');
     expect((await service.preview(f.workId, 'permanent')).canExecute).toBe(true);
+  });
+
+  it('[PR53-P2-3] cleans up residual Window A failed journal even if a derivative or file changed after state=failed committed', async () => {
+    const f = await seedTrashedWork();
+    const firstOriginal = f.imagesMeta[0]!.absolutePath;
+    const opId = await enterOccupiedRecoveryPending(f.workId, firstOriginal);
+    const journalFile = path.join(f.journalsDir, `${opId}.json`);
+    const readState = () =>
+      (db.prepare('SELECT state FROM removal_operations WHERE operation_id = ?').get(opId) as { state: string } | undefined)?.state;
+
+    // Let confirmWorkRollback commit state='failed', then crash BEFORE journal unlink.
+    const realUnlink = fsSync.unlinkSync;
+    const spy = vi.spyOn(fsSync, 'unlinkSync').mockImplementation((target) => {
+      if (String(target) === journalFile) {
+        throw new Error('synthetic crash after state=failed commit');
+      }
+      return realUnlink(target);
+    });
+    await new Deletion().recoverPendingDeletions();
+    spy.mockRestore();
+
+    expect(readState()).toBe('failed');
+    expect(fsSync.existsSync(journalFile)).toBe(true);
+
+    // Mutate regeneratable thumbnail AND original file AFTER state='failed' was already committed and quarantine is empty!
+    const thumbAbs = path.join(config.thumbnailsDir, `${f.imagesMeta[0]!.relativePath}.webp`);
+    await fs.writeFile(thumbAbs, 'regenerated-thumbnail-after-failed-commit');
+    await fs.writeFile(firstOriginal, 'user-edited-original-after-failed-commit');
+
+    // Next restart MUST verify empty quarantine and unlink the residual journal cleanly instead of wedging forever!
+    await new Deletion().recoverPendingDeletions();
+    expect(readState()).toBe('failed');
+    expect(fsSync.existsSync(journalFile)).toBe(false);
+    const remainingArtifacts = (await fs.readdir(f.journalsDir)).filter((name) => name.startsWith(`${opId}.`));
+    expect(remainingArtifacts).toEqual([]);
   });
 });
 

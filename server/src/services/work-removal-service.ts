@@ -408,7 +408,7 @@ export class WorkRemovalService {
     const ownedIds = `SELECT pi.image_id FROM post_items pi JOIN archive_catalog_local_works l ON l.post_id=pi.post_id WHERE l.work_id=?
       UNION SELECT m.image_id FROM media_trash_entries m JOIN archive_catalog_local_works l ON l.post_id=m.post_id WHERE l.work_id=?`;
     const db = this.database();
-    const pathImagesById = new Map<number, Row>();
+    const candidateRowsById = new Map<number, Row>();
     const filterByVolume =
       volumeId !== undefined && tableHasColumn(db, 'folders', 'volume_id');
     const isWin32 = process.platform === 'win32';
@@ -423,12 +423,9 @@ export class WorkRemovalService {
       if (!relativeDir) continue;
       const prefix = `${relativeDir}/`;
       const comparePrefix = isWin32 ? prefix.toLowerCase() : prefix;
-      const col = filterByVolume ? 'i.relative_path' : 'relative_path';
+      const col = 'relative_path';
       const conditions: string[] = [];
       const params: (string | number)[] = [];
-      if (filterByVolume) {
-        params.push(PRIMARY_VOLUME_ID, volumeId);
-      }
       if (isWin32) {
         // Compute prefix length in SQLite code points via length(?) instead of JS UTF-16 length.
         conditions.push(`lower(substr(${col},1,length(?)))=lower(?)`);
@@ -456,14 +453,11 @@ export class WorkRemovalService {
           `${col} GLOB '/*'`,
         );
       }
-      const sql = filterByVolume
-        ? `SELECT i.id, i.relative_path
-           FROM images i
-           LEFT JOIN folders f ON f.id = i.folder_id
-           WHERE COALESCE(f.volume_id, ?) = ? AND (${conditions.join(' OR ')})`
-        : `SELECT id,relative_path
-           FROM images
-           WHERE ${conditions.join(' OR ')}`;
+      // Step 1: Query only indexed columns (id, relative_path) from images so SQLite uses
+      // covering index sqlite_autoindex_images_1 instead of scanning heap rows + probing folders.
+      const sql = `SELECT id, relative_path
+         FROM images
+         WHERE ${conditions.join(' OR ')}`;
       const candidates = db
         .prepare(sql)
         .iterate(...params) as unknown as Iterable<Row>;
@@ -476,11 +470,37 @@ export class WorkRemovalService {
         if (!candidate) continue;
         const comparable = isWin32 ? candidate.toLowerCase() : candidate;
         if (comparable.startsWith(comparePrefix)) {
-          pathImagesById.set(Number(row.id), row);
+          candidateRowsById.set(Number(row.id), row);
         }
       }
     }
-    const pathImages = [...pathImagesById.values()];
+    // Step 2: When filtering by volume, probe folders ONLY for the small matched candidate ID set.
+    let pathImages: Row[];
+    if (filterByVolume && candidateRowsById.size > 0) {
+      const matchedIds = new Set<number>();
+      const allIds = [...candidateRowsById.keys()];
+      const chunkSize = 500;
+      for (let offset = 0; offset < allIds.length; offset += chunkSize) {
+        const chunk = allIds.slice(offset, offset + chunkSize);
+        const placeholders = chunk.map(() => '?').join(',');
+        const volumeRows = db
+          .prepare(
+            `SELECT i.id
+             FROM images i
+             LEFT JOIN folders f ON f.id = i.folder_id
+             WHERE i.id IN (${placeholders}) AND COALESCE(f.volume_id, ?) = ?`
+          )
+          .all(...chunk, PRIMARY_VOLUME_ID, volumeId) as Array<{ id: number }>;
+        for (const row of volumeRows) {
+          matchedIds.add(Number(row.id));
+        }
+      }
+      pathImages = [...candidateRowsById.entries()]
+        .filter(([id]) => matchedIds.has(id))
+        .map(([, row]) => row);
+    } else {
+      pathImages = [...candidateRowsById.values()];
+    }
     return {
       sources: this.rows(
         'SELECT id,work_id,is_active FROM archive_catalog_source_works WHERE work_id=? ORDER BY id',

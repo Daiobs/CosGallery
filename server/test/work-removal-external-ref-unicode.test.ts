@@ -1361,6 +1361,49 @@ describe.sequential(
         expect(pVol2.blockers).toEqual([]);
         expect(pVol2.canExecute).toBe(true);
       });
+
+      it('[PR53-P2-1] uses covering index sqlite_autoindex_images_1 in Step 1 without scanning folders across all images', async () => {
+        const vol1Fixture = await seedWorkWithUnindexedSecondFile(
+          {
+            label: 'vol1-eqp',
+            creatorRel: 'Eqp1',
+            workRel: 'Eqp1/📷',
+            ownFileRel: 'Eqp1/📷/01.jpg',
+            externalFileRel: 'Eqp1/📷/02.jpg',
+          },
+          { galleryRoot: config.galleryRoot, volumeId: 1 },
+        );
+        const capturedQueries: Array<{ sql: string; args: unknown[] }> = [];
+        const realPrepare = db.prepare.bind(db);
+        const spy = vi.spyOn(db, 'prepare').mockImplementation(((sql: string) => {
+          const stmt = realPrepare(sql);
+          if (/SELECT\s+id,\s*relative_path\s+FROM\s+images\s+WHERE/i.test(sql)) {
+            const realIterate = stmt.iterate.bind(stmt);
+            stmt.iterate = ((...args: unknown[]) => {
+              capturedQueries.push({ sql, args });
+              return realIterate(...args);
+            }) as typeof stmt.iterate;
+          }
+          return stmt;
+        }) as typeof db.prepare);
+
+        try {
+          const preview = await service.preview(vol1Fixture.workId, 'trash');
+          expect(preview.canExecute).toBe(true);
+        } finally {
+          spy.mockRestore();
+        }
+
+        expect(capturedQueries.length).toBeGreaterThanOrEqual(1);
+        const step1 = capturedQueries[0]!;
+        expect(step1.sql).not.toMatch(/JOIN\s+folders/i);
+        const plan = db
+          .prepare(`EXPLAIN QUERY PLAN ${step1.sql}`)
+          .all(...(step1.args as Array<string | number>)) as Array<{ detail: string }>;
+        const details = plan.map((row) => row.detail).join(' | ');
+        expect(details).toContain('USING COVERING INDEX');
+        expect(details).not.toMatch(/\bfolders\b/i);
+      });
     });
   },
 );
