@@ -1236,24 +1236,46 @@ function mapFeedItems(items: IndexedFeedImage[]): FeedImage[] {
   return items.map((item) => mapFeedImage(item, parentNames));
 }
 
-function mapCollectionSummary(collection: CollectionSummaryRecord, volumeLookup?: PreloadedVolumeLookup) {
-  const effectiveLookup = volumeLookup ?? createPreloadedVolumeLookup();
-  const previewPostIds = collection.preview_post_ids
+function parseCollectionPreviewPostIds(collection: Pick<CollectionSummaryRecord, 'preview_post_ids'>): number[] {
+  return collection.preview_post_ids
     ? collection.preview_post_ids
       .split(',')
       .map((value) => Number.parseInt(value, 10))
       .filter((value, index, values) => Number.isInteger(value) && value > 0 && values.indexOf(value) === index)
     : [];
+}
+
+function preloadCollectionPostCovers(
+  collections: ReadonlyArray<Pick<CollectionSummaryRecord, 'preview_post_ids' | 'cover_post_id'>>
+): Map<number, IndexedImageDetail> {
+  const postIds: number[] = [];
+  for (const collection of collections) {
+    postIds.push(...parseCollectionPreviewPostIds(collection));
+    if (collection.cover_post_id && Number.isInteger(collection.cover_post_id) && collection.cover_post_id > 0) {
+      postIds.push(collection.cover_post_id);
+    }
+  }
+  return postRepository.getPostCoverDetails(postIds) as Map<number, IndexedImageDetail>;
+}
+
+function mapCollectionSummary(
+  collection: CollectionSummaryRecord,
+  volumeLookup?: PreloadedVolumeLookup,
+  preloadedCovers?: Map<number, IndexedImageDetail>
+) {
+  const effectiveLookup = volumeLookup ?? createPreloadedVolumeLookup();
+  const coversById = preloadedCovers ?? preloadCollectionPostCovers([collection]);
+  const previewPostIds = parseCollectionPreviewPostIds(collection);
   const previewImages = previewPostIds
     .map((postId) => {
-      const previewDetail = postRepository.getPostDetail(postId);
+      const previewDetail = coversById.get(postId);
       return previewDetail ? mapImageDetail(previewDetail, effectiveLookup) : null;
     })
     .filter((image): image is ImageDetail => image !== null);
   const coverImage = previewImages[0]
     ?? (collection.cover_post_id
       ? (() => {
-          const coverDetail = postRepository.getPostDetail(collection.cover_post_id);
+          const coverDetail = coversById.get(collection.cover_post_id);
           return coverDetail ? mapImageDetail(coverDetail, effectiveLookup) : null;
         })()
       : null);
@@ -1271,9 +1293,13 @@ function mapCollectionSummary(collection: CollectionSummaryRecord, volumeLookup?
   };
 }
 
-function mapCollectionMembership(collection: CollectionMembershipRecord, volumeLookup?: PreloadedVolumeLookup) {
+function mapCollectionMembership(
+  collection: CollectionMembershipRecord,
+  volumeLookup?: PreloadedVolumeLookup,
+  preloadedCovers?: Map<number, IndexedImageDetail>
+) {
   return {
-    ...mapCollectionSummary(collection, volumeLookup),
+    ...mapCollectionSummary(collection, volumeLookup, preloadedCovers),
     containsImage: collection.contains_image === 1
   };
 }
@@ -2658,10 +2684,10 @@ export const galleryService = {
       };
     }
     const volumeLookup = createPreloadedVolumeLookup();
+    const summaries = collectionRepository.listSummaries();
+    const preloadedCovers = preloadCollectionPostCovers(summaries);
     return {
-      items: collectionRepository
-        .listSummaries()
-        .map((collection) => mapCollectionSummary(collection, volumeLookup))
+      items: summaries.map((collection) => mapCollectionSummary(collection, volumeLookup, preloadedCovers))
     };
   },
 
@@ -2708,12 +2734,12 @@ export const galleryService = {
       return null;
     }
     const volumeLookup = createPreloadedVolumeLookup();
+    const memberships = collectionRepository.listMembershipsForImage(post.id);
+    const preloadedCovers = preloadCollectionPostCovers(memberships);
     return {
       imageId: post.id,
       isSaved: collectionRepository.isImageSaved(post.id),
-      items: collectionRepository
-        .listMembershipsForImage(post.id)
-        .map((collection) => mapCollectionMembership(collection, volumeLookup))
+      items: memberships.map((collection) => mapCollectionMembership(collection, volumeLookup, preloadedCovers))
     };
   },
 

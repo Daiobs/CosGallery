@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { GalleryStatistics } from '../db/gallery-statistics-repository.js';
 
-export const DEFAULT_GALLERY_STATISTICS_CACHE_TTL_MS = 15_000;
+export const DEFAULT_GALLERY_STATISTICS_CACHE_TTL_MS = 300_000;
 
 interface CachedGalleryStatisticsEntry {
   db: DatabaseSync;

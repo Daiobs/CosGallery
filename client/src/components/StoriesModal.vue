@@ -164,13 +164,14 @@
               :key="`video-${displayImage.id}`"
               ref="videoElement"
               class="story-stage__video"
-              :src="displayImage.previewUrl"
+              :src="storyVideoSrc"
               :poster="displayImage.thumbnailUrl"
               :muted="appStore.videoMuted"
-              autoplay
+              :autoplay="!isPaused"
               playsinline
               preload="metadata"
               @ended="handleStoryVideoEnded"
+              @error="handleStoryVideoError"
               @loadedmetadata="handleStoryVideoLoadedMetadata"
               @pause="handleStoryVideoPause"
               @play="handleStoryVideoPlay"
@@ -267,7 +268,7 @@ import { i18n } from '../locales';
 import type { FeedItem, RailCapsule, RailViewerStoreContract } from '../types/api';
 import { useAppStore } from '../stores/app';
 import { formatFolderTitle } from '../utils/folder-titles';
-import { getOriginalMediaDownloadUrl } from '../utils/original-media';
+import { getOriginalMediaDownloadUrl, getOriginalMediaUrl } from '../utils/original-media';
 import { applyVideoMutePreference } from '../utils/video-mute';
 import Avatar from './Avatar.vue';
 import ResilientImage from './ResilientImage.vue';
@@ -359,7 +360,51 @@ const activeCapsule = computed(() => {
 const activeImages = computed(() =>
   props.store.currentCapsule?.id === activeCapsuleId.value ? props.store.currentImages : []
 );
+const storyOriginalFailed = ref(false);
 const displayImage = computed<FeedItem | null>(() => activeImages.value[activeImageIndex.value] ?? activeCapsule.value?.coverImage ?? null);
+watch(
+  () => displayImage.value?.id,
+  () => {
+    storyOriginalFailed.value = false;
+  }
+);
+const storyOriginalVideoUrl = computed(() => {
+  const img = displayImage.value;
+  if (!img || img.mediaType !== 'video') {
+    return null;
+  }
+  const first = img.mediaItems?.[0];
+  if (first?.playbackStrategy === 'original') {
+    if (first.originalUrl) {
+      return first.originalUrl;
+    }
+    if (Number.isSafeInteger(first.imageId) && first.imageId > 0) {
+      return getOriginalMediaUrl(first.imageId);
+    }
+  }
+  return null;
+});
+const storyVideoSrc = computed(() => {
+  const img = displayImage.value;
+  if (!img || img.mediaType !== 'video') {
+    return '';
+  }
+  if (!storyOriginalFailed.value && storyOriginalVideoUrl.value) {
+    return storyOriginalVideoUrl.value;
+  }
+  return img.previewUrl;
+});
+function handleStoryVideoError() {
+  const img = displayImage.value;
+  if (
+    !storyOriginalFailed.value &&
+    storyOriginalVideoUrl.value &&
+    img?.previewUrl &&
+    img.previewUrl !== storyOriginalVideoUrl.value
+  ) {
+    storyOriginalFailed.value = true;
+  }
+}
 const displayFolderTitle = computed(() =>
   displayImage.value ? formatFolderTitle(displayImage.value, appStore.nestedFolderTitleFormat) : ''
 );

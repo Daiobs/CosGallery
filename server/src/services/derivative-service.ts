@@ -65,6 +65,16 @@ function shouldUseExecFileFallback(): boolean {
   }
 }
 
+function combineAbortSignals(signal?: AbortSignal): AbortSignal {
+  if (!signal) {
+    return shutdownCoordinator.signal;
+  }
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([shutdownCoordinator.signal, signal]);
+  }
+  return signal;
+}
+
 async function runMediaSubprocess(
   command: string,
   args: string[],
@@ -75,7 +85,7 @@ async function runMediaSubprocess(
     signal?: AbortSignal;
   }
 ): Promise<{ stdout: string; stderr: string }> {
-  const signal = options.signal ?? shutdownCoordinator.signal;
+  const signal = combineAbortSignals(options.signal);
   if (shouldUseExecFileFallback()) {
     const execFileAsync = promisify(childProcess.execFile);
     const result = await execFileAsync(command, args, {
@@ -187,16 +197,18 @@ async function ensureParentDirectory(filePath: string): Promise<void> {
 async function runBinary(
   command: string,
   args: string[],
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal
 ): Promise<void> {
   await runMediaSubprocess(command, args, {
     timeoutMs,
     maxStdoutBytes: 2 * 1024 * 1024,
-    maxStderrBytes: 8 * 1024 * 1024
+    maxStderrBytes: 8 * 1024 * 1024,
+    signal
   });
 }
 
-async function readMediaProbe(sourcePath: string): Promise<FfprobePayload> {
+async function readMediaProbe(sourcePath: string, signal?: AbortSignal): Promise<FfprobePayload> {
   const timeoutMs = resolvePositiveTimeoutMs('FFPROBE_TIMEOUT_MS', DEFAULT_FFPROBE_TIMEOUT_MS);
   const { stdout } = await runMediaSubprocess(
     appConfig.ffprobePath,
@@ -212,7 +224,8 @@ async function readMediaProbe(sourcePath: string): Promise<FfprobePayload> {
     {
       timeoutMs,
       maxStdoutBytes: 2 * 1024 * 1024,
-      maxStderrBytes: 2 * 1024 * 1024
+      maxStderrBytes: 2 * 1024 * 1024,
+      signal
     }
   );
 
@@ -565,7 +578,8 @@ export async function writeImagePreview(sourcePath: string, previewAbsolutePath:
 async function writeAnimatedAvifThumbnail(
   sourcePath: string,
   thumbnailAbsolutePath: string,
-  videoStreamIndex: number
+  videoStreamIndex: number,
+  signal?: AbortSignal
 ): Promise<void> {
   await ensureParentDirectory(thumbnailAbsolutePath);
 
@@ -591,14 +605,16 @@ async function writeAnimatedAvifThumbnail(
       String(WEBP_EFFORT),
       thumbnailAbsolutePath
     ],
-    resolvePositiveTimeoutMs('FFMPEG_IMAGE_TIMEOUT_MS', DEFAULT_FFMPEG_IMAGE_TIMEOUT_MS)
+    resolvePositiveTimeoutMs('FFMPEG_IMAGE_TIMEOUT_MS', DEFAULT_FFMPEG_IMAGE_TIMEOUT_MS),
+    signal
   );
 }
 
 async function writeAnimatedAvifPreview(
   sourcePath: string,
   previewAbsolutePath: string,
-  videoStreamIndex: number
+  videoStreamIndex: number,
+  signal?: AbortSignal
 ): Promise<void> {
   await ensureParentDirectory(previewAbsolutePath);
 
@@ -624,30 +640,73 @@ async function writeAnimatedAvifPreview(
       '0',
       previewAbsolutePath
     ],
-    resolvePositiveTimeoutMs('FFMPEG_IMAGE_TIMEOUT_MS', DEFAULT_FFMPEG_IMAGE_TIMEOUT_MS)
+    resolvePositiveTimeoutMs('FFMPEG_IMAGE_TIMEOUT_MS', DEFAULT_FFMPEG_IMAGE_TIMEOUT_MS),
+    signal
   );
 }
 
-async function writeVideoThumbnail(sourcePath: string, thumbnailAbsolutePath: string): Promise<void> {
+async function writeVideoThumbnail(
+  sourcePath: string,
+  thumbnailAbsolutePath: string,
+  signal?: AbortSignal
+): Promise<void> {
   await ensureParentDirectory(thumbnailAbsolutePath);
   const imageTimeoutMs = resolvePositiveTimeoutMs('FFMPEG_IMAGE_TIMEOUT_MS', DEFAULT_FFMPEG_IMAGE_TIMEOUT_MS);
-  const commonArgs = [
+  const scaleFilter = `scale='min(${THUMBNAIL_SIZE},iw)':-2:flags=lanczos`;
+  // Fast input-side keyframe seek (-ss 1) avoids decoding 100 full frames on large
+  // high-bitrate videos stored on USB HDDs, with automatic fallback to frame 0 for
+  // sub-second clips or files where seeking past start yields an empty output.
+  const buildArgs = (seekSeconds: number, outputArgs: string[]): string[] => [
     '-y',
     '-v',
     'error',
+    ...(seekSeconds > 0 ? ['-ss', String(seekSeconds)] : []),
     '-i',
     sourcePath,
     '-vf',
-    `thumbnail,scale='min(${THUMBNAIL_SIZE},iw)':-2:flags=lanczos`,
+    scaleFilter,
     '-frames:v',
-    '1'
+    '1',
+    ...outputArgs
   ];
+  const abortSignal = combineAbortSignals(signal);
+  const toAbortError = (): Error => {
+    const reason = abortSignal.reason;
+    if (reason instanceof Error) {
+      return reason;
+    }
+    return new Error(typeof reason === 'string' && reason.length > 0 ? reason : 'Video thumbnail generation aborted.');
+  };
+  const extractWithEncoder = async (outputArgs: string[], outputPath: string): Promise<void> => {
+    const seekAttempts = [1, 0];
+    let lastError: unknown;
+    for (let attemptIndex = 0; attemptIndex < seekAttempts.length; attemptIndex += 1) {
+      if (abortSignal.aborted) {
+        throw toAbortError();
+      }
+      const seekSeconds = seekAttempts[attemptIndex]!;
+      try {
+        await runBinary(appConfig.ffmpegPath, buildArgs(seekSeconds, outputArgs), imageTimeoutMs, signal);
+        if (await isNonemptyDerivative(outputPath)) {
+          return;
+        }
+        lastError = new Error('FFmpeg produced an empty video thumbnail.');
+      } catch (error) {
+        if (abortSignal.aborted || isMissingLibwebpEncoderError(error)) {
+          throw error;
+        }
+        lastError = error;
+      }
+      if (attemptIndex < seekAttempts.length - 1) {
+        await fs.rm(outputPath, { force: true }).catch(() => undefined);
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error(String(lastError ?? 'Failed to generate video thumbnail.'));
+  };
 
   try {
-    await runBinary(
-      appConfig.ffmpegPath,
+    await extractWithEncoder(
       [
-        ...commonArgs,
         '-c:v',
         'libwebp',
         '-quality',
@@ -656,10 +715,10 @@ async function writeVideoThumbnail(sourcePath: string, thumbnailAbsolutePath: st
         String(WEBP_EFFORT),
         thumbnailAbsolutePath
       ],
-      imageTimeoutMs
+      thumbnailAbsolutePath
     );
   } catch (error) {
-    if (!isMissingLibwebpEncoderError(error)) {
+    if (abortSignal.aborted || !isMissingLibwebpEncoderError(error)) {
       throw error;
     }
 
@@ -669,7 +728,7 @@ async function writeVideoThumbnail(sourcePath: string, thumbnailAbsolutePath: st
     );
 
     try {
-      await runBinary(appConfig.ffmpegPath, [...commonArgs, '-c:v', 'png', framePath], imageTimeoutMs);
+      await extractWithEncoder(['-c:v', 'png', framePath], framePath);
       await sharp(framePath).webp({ quality: THUMBNAIL_QUALITY, effort: WEBP_EFFORT }).toFile(thumbnailAbsolutePath);
     } finally {
       await fs.rm(framePath, { force: true }).catch(() => undefined);
@@ -734,9 +793,10 @@ async function getAudioDecoderCodecs(): Promise<Set<string>> {
 
 async function selectPreviewAudio(
   sourcePath: string,
-  sourceProbe?: FfprobePayload
+  sourceProbe?: FfprobePayload,
+  signal?: AbortSignal
 ): Promise<number | null> {
-  const payload = sourceProbe ?? (await readMediaProbe(sourcePath));
+  const payload = sourceProbe ?? (await readMediaProbe(sourcePath, signal));
   const streams = payload.streams?.filter((stream) => stream.codec_type === 'audio') ?? [];
   if (streams.length === 0) {
     return null;
@@ -750,11 +810,15 @@ async function selectPreviewAudio(
   return selected.index;
 }
 
-async function validatePublishedVideoPreview(outputPath: string, expectAudio: boolean): Promise<void> {
+async function validatePublishedVideoPreview(
+  outputPath: string,
+  expectAudio: boolean,
+  signal?: AbortSignal
+): Promise<void> {
   if (!(await isNonemptyDerivative(outputPath))) {
     throw new Error('FFmpeg produced an empty video preview.');
   }
-  const output = await readMediaProbe(outputPath);
+  const output = await readMediaProbe(outputPath, signal);
   const video = output.streams?.find((stream) => stream.codec_type === 'video');
   const audio = output.streams?.filter((stream) => stream.codec_type === 'audio') ?? [];
   const hasCompatibleVideo = video?.codec_name === 'h264' && video.pix_fmt === 'yuv420p';
@@ -778,7 +842,7 @@ async function validatePublishedVideoPreview(outputPath: string, expectAudio: bo
 export async function writeVideoPreview(
   sourcePath: string,
   previewAbsolutePath: string,
-  options: { timeoutMs?: number; sourceProbe?: FfprobePayload } = {}
+  options: { timeoutMs?: number; sourceProbe?: FfprobePayload; signal?: AbortSignal } = {}
 ): Promise<void> {
   const outputPath = path.resolve(previewAbsolutePath);
   const existing = inflightVideoPreviews.get(outputPath);
@@ -800,7 +864,7 @@ export async function writeVideoPreview(
 async function publishVideoPreview(
   sourcePath: string,
   previewAbsolutePath: string,
-  options: { timeoutMs?: number; sourceProbe?: FfprobePayload } = {}
+  options: { timeoutMs?: number; sourceProbe?: FfprobePayload; signal?: AbortSignal } = {}
 ): Promise<void> {
   await ensureParentDirectory(previewAbsolutePath);
   const sourceStat = await fs.stat(sourcePath).catch(() => null);
@@ -812,7 +876,7 @@ async function publishVideoPreview(
     role: 'previewsDir',
     requiredBytes
   });
-  const audioIndex = await selectPreviewAudio(sourcePath, options.sourceProbe);
+  const audioIndex = await selectPreviewAudio(sourcePath, options.sourceProbe, options.signal);
   // When called via writeVersionedDerivative, previewAbsolutePath is already a
   // unique generator-owned temporary file matching DERIVATIVE_TEMP_FILE_PATTERN.
   // Direct callers get an atomic temporary MP4 beside the destination using the
@@ -859,9 +923,10 @@ async function publishVideoPreview(
         ...(audioIndex === null ? [] : ['-c:a', 'aac', '-b:a', VIDEO_AUDIO_BITRATE]),
         temporaryPath
       ],
-      timeoutMs
+      timeoutMs,
+      options.signal
     );
-    await validatePublishedVideoPreview(temporaryPath, audioIndex !== null);
+    await validatePublishedVideoPreview(temporaryPath, audioIndex !== null, options.signal);
     if (!alreadyTemporary) {
       await fs.rename(temporaryPath, previewAbsolutePath);
     }
@@ -953,14 +1018,14 @@ export async function generateThumbnailDerivative(
   let shouldWriteThumbnail = false;
 
   if (mediaType === 'video') {
-    shouldWriteThumbnail = await writeVersionedDerivative(sourcePath, thumbnailAbsolutePath, 'thumbnail', 'video', force, temporary => writeVideoThumbnail(sourcePath, temporary), expectation);
+    shouldWriteThumbnail = await writeVersionedDerivative(sourcePath, thumbnailAbsolutePath, 'thumbnail', 'video', force, temporary => writeVideoThumbnail(sourcePath, temporary, expectation?.signal), expectation);
   } else if (isAvif) {
     const avifSource = await inspectAvifSource(sourcePath, {
       requireAnimatedVideoStreamIndex: true
     });
 
     if (avifSource.metadata.isAnimated) {
-      shouldWriteThumbnail = await writeVersionedDerivative(sourcePath, thumbnailAbsolutePath, 'thumbnail', 'image', force, temporary => writeAnimatedAvifThumbnail(sourcePath, temporary, requireAnimatedAvifVideoStreamIndex(avifSource)), expectation);
+      shouldWriteThumbnail = await writeVersionedDerivative(sourcePath, thumbnailAbsolutePath, 'thumbnail', 'image', force, temporary => writeAnimatedAvifThumbnail(sourcePath, temporary, requireAnimatedAvifVideoStreamIndex(avifSource), expectation?.signal), expectation);
     } else {
       shouldWriteThumbnail = await writeVersionedDerivative(sourcePath, thumbnailAbsolutePath, 'thumbnail', 'image', force, temporary => writeImageThumbnail(sourcePath, temporary), expectation);
     }
@@ -988,14 +1053,14 @@ export async function generatePreviewDerivative(
   let shouldWritePreview = false;
 
   if (mediaType === 'video') {
-    shouldWritePreview = await writeVersionedDerivative(sourcePath, previewAbsolutePath, 'preview', 'video', force, temporary => writeVideoPreview(sourcePath, temporary), expectation);
+    shouldWritePreview = await writeVersionedDerivative(sourcePath, previewAbsolutePath, 'preview', 'video', force, temporary => writeVideoPreview(sourcePath, temporary, { signal: expectation?.signal }), expectation);
   } else if (isAvif) {
     const avifSource = await inspectAvifSource(sourcePath, {
       requireAnimatedVideoStreamIndex: true
     });
 
     if (avifSource.metadata.isAnimated) {
-      shouldWritePreview = await writeVersionedDerivative(sourcePath, previewAbsolutePath, 'preview', 'image', force, temporary => writeAnimatedAvifPreview(sourcePath, temporary, requireAnimatedAvifVideoStreamIndex(avifSource)), expectation);
+      shouldWritePreview = await writeVersionedDerivative(sourcePath, previewAbsolutePath, 'preview', 'image', force, temporary => writeAnimatedAvifPreview(sourcePath, temporary, requireAnimatedAvifVideoStreamIndex(avifSource), expectation?.signal), expectation);
     } else {
       shouldWritePreview = await writeVersionedDerivative(sourcePath, previewAbsolutePath, 'preview', 'image', force, temporary => writeImagePreview(sourcePath, temporary), expectation);
     }

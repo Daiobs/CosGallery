@@ -1,7 +1,10 @@
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createPinia, setActivePinia } from 'pinia';
 import { fetchGalleryVideoPlayback } from '../api/gallery';
-import type { ReelPlayback } from '../types/api';
+import { i18n } from '../locales';
+import type { PostMediaItem, ReelPlayback } from '../types/api';
+import CarouselMediaStage from './CarouselMediaStage.vue';
 import VideoMediaPlayer from './VideoMediaPlayer.vue';
 import { ReelOriginalLoader } from '../utils/reel-original-loader';
 
@@ -104,13 +107,23 @@ describe('VideoMediaPlayer scoped original playback', () => {
     expect(wrapper.emitted('toggle-hd')).toBeUndefined();
   });
 
-  it('uses supplied duration immediately and receives duration before the first time-update', async () => {
+  it('uses supplied duration immediately, defers playback API until clicked when autoplay=false, and receives duration updates once activated', async () => {
     const wrapper = mountNative({ durationMs: 65000, autoplay: false });
     expect(wrapper.text()).toContain('0:00 / 1:05');
     await flushPromises();
     const player = playerOf(wrapper);
+    expect(fetchGalleryVideoPlayback).not.toHaveBeenCalled();
+    expect(player.src).toBe('');
     expect(player.playCalls).toBe(0);
     expect(wrapper.text()).not.toContain('正在准备播放');
+    expect(wrapper.find('.video-media-player__pause-indicator').exists()).toBe(true);
+
+    // User clicks Play -> activates native playback with preload="auto" (avoiding Vidstack desktop canplay deadlock)
+    await wrapper.get('button.video-media-player__control').trigger('click');
+    await flushPromises();
+    expect(fetchGalleryVideoPlayback).toHaveBeenCalledTimes(1);
+    expect(wrapper.get('media-player').attributes('preload')).toBe('auto');
+
     player.dispatchEvent(new CustomEvent('can-play', { detail: { duration: 92 } }));
     await flushPromises();
     expect(wrapper.text()).toContain('0:00 / 1:32');
@@ -124,18 +137,83 @@ describe('VideoMediaPlayer scoped original playback', () => {
     expect(wrapper.emitted('loaded-metadata')?.[0]).toEqual([{ naturalWidth: 0, naturalHeight: 0, duration: 108 }]);
   });
 
-  it('remembers a manual play request while waiting for can-play', async () => {
+  it('remembers a manual play request while waiting for can-play after click activation', async () => {
     autoReady = false;
     const wrapper = mountNative({ autoplay: false });
     await flushPromises();
     const player = playerOf(wrapper);
+    expect(fetchGalleryVideoPlayback).not.toHaveBeenCalled();
     await wrapper.get('button.video-media-player__control').trigger('click');
+    await flushPromises();
+    expect(fetchGalleryVideoPlayback).toHaveBeenCalledTimes(1);
     expect(player.playCalls).toBe(0);
     player.ready = true;
     player.dispatchEvent(new Event('can-play'));
     await flushPromises();
     expect(player.playCalls).toBe(1);
     expect(player.paused).toBe(false);
+  });
+
+  it('non-stubbed CarouselMediaStage + VideoMediaPlayer does zero /playback or remux work until user clicks Play', async () => {
+    setActivePinia(createPinia());
+    const carouselItems: PostMediaItem[] = [
+      {
+        imageId: 42,
+        position: 1,
+        filename: 'unplayable.mkv',
+        mediaType: 'video',
+        width: 1920,
+        height: 1080,
+        durationMs: 45_000,
+        isAnimated: false,
+        thumbnailUrl: '/thumbs/42.webp',
+        previewUrl: '/previews/42.mp4',
+        originalUrl: '/api/originals/42',
+        playbackStrategy: 'preview'
+      },
+      {
+        imageId: 43,
+        position: 2,
+        filename: 'photo.jpg',
+        mediaType: 'image',
+        width: 1080,
+        height: 1440,
+        durationMs: null,
+        isAnimated: false,
+        thumbnailUrl: '/thumbs/43.webp',
+        previewUrl: '/previews/43.webp'
+      }
+    ];
+    const wrapper = mount(CarouselMediaStage, {
+      props: {
+        items: carouselItems,
+        autoplay: false,
+        nativeVideoPlayback: true,
+        loading: 'lazy'
+      },
+      global: {
+        plugins: [i18n],
+        stubs: { ResilientImage: { template: '<img />' } }
+      }
+    });
+    await flushPromises();
+
+    const player = wrapper.get('media-player').element as NativePlayer;
+    // Zero passive scroll/mount work: no /playback, no HEAD/ffprobe, no error overlay, empty src
+    expect(fetchGalleryVideoPlayback).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(player.src).toBe('');
+    expect(wrapper.find('.video-media-player__pause-indicator').exists()).toBe(true);
+
+    // Clicking Play activates playback with preload="auto" and starts cleanly on can-play
+    await wrapper.get('button.video-media-player__control').trigger('click');
+    await flushPromises();
+    expect(fetchGalleryVideoPlayback).toHaveBeenCalledTimes(1);
+    expect(wrapper.get('media-player').attributes('preload')).toBe('auto');
+    expect(player.src).toEqual({ src: original.originalUrl, type: 'video/quicktime' });
+    expect(player.playCalls).toBe(1);
+    expect(player.paused).toBe(false);
+    wrapper.unmount();
   });
 
   it('keeps autoplay rejection blocked and uses the same state machine from the footer and surface', async () => {

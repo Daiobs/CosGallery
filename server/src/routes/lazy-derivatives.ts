@@ -15,23 +15,36 @@ import { hasCurrentDerivative, imageDerivativeVersion, derivativeSourceVersion, 
 import { applyDerivativeErrorHeaders, applyNoStoreMediaHeaders, applyProtectedMediaHeaders } from '../utils/media-response.js';
 import { normalizePath, safeJoin } from '../utils/path-utils.js';
 import { sendUnexpectedError } from '../middleware/http-errors.js';
-import { imageGenerationLimit, videoGenerationLimit } from '../services/media-generation-queue.js';
+import { imageGenerationLimit, videoThumbnailLimit, videoTranscodeLimit } from '../services/media-generation-queue.js';
 import { isStoragePersistentWritable } from '../db/database-open-guard.js';
 import { storageService } from '../services/storage-service.js';
 import { VolumeAvailabilityError, volumeResolver } from '../services/volume-resolver.js';
 import { ServiceShuttingDownError, shutdownCoordinator } from '../services/shutdown-coordinator.js';
 
+interface InflightLazyGenerationEntry {
+  promise: Promise<void>;
+  controller: AbortController;
+  waiters: number;
+}
+
 // Singleflight is per actual output, independent of the URL used to request it.
-const inflightGenerations = new Map<string, Promise<void>>();
+const inflightGenerations = new Map<string, InflightLazyGenerationEntry>();
+const allActiveGenerations = new Set<Promise<void>>();
 
 export async function waitForInflightLazyGenerations(): Promise<void> {
-  while (inflightGenerations.size > 0) {
-    await Promise.allSettled([...inflightGenerations.values()]);
+  while (allActiveGenerations.size > 0) {
+    await Promise.allSettled([...allActiveGenerations]);
   }
 }
 type SendDerivativeResult = 'sent' | 'aborted';
 class DerivativeRecordNotFoundError extends Error {}
 class DerivativeVersionChangedError extends Error {}
+class ClientDisconnectAbortError extends Error {
+  readonly code = 'ECONNABORTED';
+  constructor() {
+    super('Client disconnected before derivative generation completed.');
+  }
+}
 class DerivativeScopeError extends Error {
   constructor(readonly cause: unknown) { super('Derivative scope changed.'); }
 }
@@ -72,55 +85,116 @@ function sendError(response: express.Response, status: number, message: string, 
   response.status(status).json({ message, ...(code ? { code } : {}) });
 }
 
-function queueLazyGeneration(output: string, requestedPath: string, kind: DerivativeKind, mediaType: MediaType, expectedId: number, expectedVersion: string, validateScope?:()=>void): Promise<void> {
-  if (shutdownCoordinator.isDraining()) {
-    return Promise.reject(new ServiceShuttingDownError('Server is shutting down; derivative generation cancelled.'));
-  }
-  const pending = inflightGenerations.get(output);
-  if (pending) return pending;
-  const queueLimit = mediaType === 'video' ? videoGenerationLimit : imageGenerationLimit;
-  const work = queueLimit(() => {
-    if (shutdownCoordinator.isDraining()) {
-      throw new ServiceShuttingDownError('Server is shutting down; queued derivative generation cancelled.');
-    }
-    return maintenanceOperationLock.runGeneration(async () => {
-      if (shutdownCoordinator.isDraining()) {
-        throw new ServiceShuttingDownError('Server is shutting down; derivative generation cancelled.');
-      }
-      const record = findCurrentImageRecord(requestedPath, kind, expectedId);
-      if (!record) throw new DerivativeRecordNotFoundError();
-      const validate = () => {
-        if (shutdownCoordinator.isDraining()) {
-          throw new ServiceShuttingDownError('Server is shutting down; derivative generation cancelled.');
+function queueLazyGeneration(
+  output: string,
+  requestedPath: string,
+  kind: DerivativeKind,
+  mediaType: MediaType,
+  expectedId: number,
+  expectedVersion: string,
+  validateScope?: () => void
+): { entry: InflightLazyGenerationEntry; release: (aborted: boolean) => void } {
+  const existing = inflightGenerations.get(output);
+  if (existing && !existing.controller.signal.aborted) {
+    existing.waiters += 1;
+    let released = false;
+    return {
+      entry: existing,
+      release: (aborted: boolean) => {
+        if (released) return;
+        released = true;
+        existing.waiters = Math.max(0, existing.waiters - 1);
+        if (aborted && existing.waiters === 0) {
+          if (inflightGenerations.get(output) === existing) inflightGenerations.delete(output);
+          existing.controller.abort(new ClientDisconnectAbortError());
         }
-        validateScope?.();
-        const current = findCurrentImageRecord(requestedPath, kind, expectedId);
-        if (!current) throw new DerivativeRecordNotFoundError();
-        if (imageDerivativeVersion(current, kind) !== expectedVersion || current.relative_path !== record.relative_path) throw new DerivativeVersionChangedError();
-      };
-      validate();
-      if (await hasCurrentDerivative(output, imageDerivativeVersion(record, kind))) return;
-      const { absolutePath: source } = volumeResolver.assertOnlineLocalPathForImage(record);
-      // Before AVIF inspection / codec work; the writer checks again after taking
-      // the output lease and before publication. Hot reliable A never stats B.
-      const sourceStat = await fs.stat(source);
-      validate();
-      if (derivativeSourceVersion(sourceStat.size, sourceStat.mtimeMs) !== derivativeSourceVersion(record.file_size, record.mtime_ms)) throw new SourceIndexOutdatedError();
-      log.info('Lazy derivative generate', { kind, file: requestedPath, source: record.relative_path });
-      const expectation = { expectedVersion, validate };
-      if (kind === 'thumbnail') {
-        await generateThumbnailDerivative(source, record.relative_path, false, { thumbnailPath: record.thumbnail_path }, expectation);
-      } else {
-        await generatePreviewDerivative(source, record.relative_path, false, { previewPath: record.preview_path }, expectation);
       }
-    });
-  });
+    };
+  }
+
+  const controller = new AbortController();
+  const queueLimit =
+    mediaType === 'video'
+      ? (kind === 'thumbnail' ? videoThumbnailLimit : videoTranscodeLimit)
+      : imageGenerationLimit;
+
+  const work = shutdownCoordinator.isDraining()
+    ? Promise.reject(new ServiceShuttingDownError('Server is shutting down; derivative generation cancelled.'))
+    : queueLimit(() => {
+        if (controller.signal.aborted) {
+          throw new ClientDisconnectAbortError();
+        }
+        if (shutdownCoordinator.isDraining()) {
+          throw new ServiceShuttingDownError('Server is shutting down; queued derivative generation cancelled.');
+        }
+        return maintenanceOperationLock.runGeneration(async () => {
+          if (controller.signal.aborted) {
+            throw new ClientDisconnectAbortError();
+          }
+          if (shutdownCoordinator.isDraining()) {
+            throw new ServiceShuttingDownError('Server is shutting down; derivative generation cancelled.');
+          }
+          const record = findCurrentImageRecord(requestedPath, kind, expectedId);
+          if (!record) throw new DerivativeRecordNotFoundError();
+          const validate = () => {
+            if (controller.signal.aborted) {
+              throw new ClientDisconnectAbortError();
+            }
+            if (shutdownCoordinator.isDraining()) {
+              throw new ServiceShuttingDownError('Server is shutting down; derivative generation cancelled.');
+            }
+            validateScope?.();
+            const current = findCurrentImageRecord(requestedPath, kind, expectedId);
+            if (!current) throw new DerivativeRecordNotFoundError();
+            if (imageDerivativeVersion(current, kind) !== expectedVersion || current.relative_path !== record.relative_path) throw new DerivativeVersionChangedError();
+          };
+          validate();
+          if (await hasCurrentDerivative(output, imageDerivativeVersion(record, kind))) return;
+          const { absolutePath: source } = volumeResolver.assertOnlineLocalPathForImage(record);
+          // Before AVIF inspection / codec work; the writer checks again after taking
+          // the output lease and before publication. Hot reliable A never stats B.
+          const sourceStat = await fs.stat(source);
+          validate();
+          if (derivativeSourceVersion(sourceStat.size, sourceStat.mtimeMs) !== derivativeSourceVersion(record.file_size, record.mtime_ms)) throw new SourceIndexOutdatedError();
+          log.info('Lazy derivative generate', { kind, file: requestedPath, source: record.relative_path });
+          const expectation = { expectedVersion, validate, signal: controller.signal };
+          if (kind === 'thumbnail') {
+            await generateThumbnailDerivative(source, record.relative_path, false, { thumbnailPath: record.thumbnail_path }, expectation);
+          } else {
+            await generatePreviewDerivative(source, record.relative_path, false, { previewPath: record.preview_path }, expectation);
+          }
+        });
+      });
+
+  const entry: InflightLazyGenerationEntry = {
+    promise: work,
+    controller,
+    waiters: 1
+  };
   let tracked: Promise<void>;
   tracked = work.finally(() => {
-    if (inflightGenerations.get(output) === tracked) inflightGenerations.delete(output);
+    allActiveGenerations.delete(tracked);
+    if (inflightGenerations.get(output) === entry) inflightGenerations.delete(output);
   });
-  inflightGenerations.set(output, tracked);
-  return tracked;
+  // Prevent unhandled rejection when all HTTP waiters disconnect and abort mid-flight.
+  tracked.catch(() => undefined);
+  entry.promise = tracked;
+  allActiveGenerations.add(tracked);
+  inflightGenerations.set(output, entry);
+
+  let released = false;
+  return {
+    entry,
+    release: (aborted: boolean) => {
+      if (released) return;
+      released = true;
+      entry.waiters = Math.max(0, entry.waiters - 1);
+      if (aborted && entry.waiters === 0) {
+        if (inflightGenerations.get(output) === entry) inflightGenerations.delete(output);
+        entry.controller.abort(new ClientDisconnectAbortError());
+      }
+    }
+  };
 }
 
 function isConnectionTerminationError(error: unknown): boolean {
@@ -183,12 +257,37 @@ async function serveKnownDerivative(
       sendError(response, 503, 'Persistent database is unavailable; derivative generation is blocked.', 'DATABASE_UNAVAILABLE'); return;
     }
     volumeResolver.assertOnlineLocalPathForImage(initial);
-    await queueLazyGeneration(output, requestedPath, kind, initial.media_type, initial.id, version, validateScope);
+    const { entry, release } = queueLazyGeneration(output, requestedPath, kind, initial.media_type, initial.id, version, validateScope);
+    const onDisconnect = () => {
+      if (!response.writableEnded) {
+        release(true);
+      }
+    };
+    if (typeof response.once === 'function') {
+      response.once('close', onDisconnect);
+    }
+    try {
+      if (request?.aborted || response.destroyed) {
+        release(true);
+        return;
+      }
+      await entry.promise;
+    } finally {
+      if (typeof response.off === 'function') {
+        response.off('close', onDisconnect);
+      } else if (typeof response.removeListener === 'function') {
+        response.removeListener('close', onDisconnect);
+      }
+      release(false);
+    }
+    if (request?.aborted || response.destroyed || response.writableEnded) {
+      return;
+    }
     const current = findCurrentImageRecord(requestedPath, kind, initial.id);
     if (!current) throw new DerivativeRecordNotFoundError();
     if (!await tryServeCurrent()) throw new DerivativeVersionChangedError();
   } catch (error) {
-    if (response.headersSent || response.destroyed || response.writableEnded || request.aborted || isConnectionTerminationError(error)) return;
+    if (response.headersSent || response.destroyed || response.writableEnded || request?.aborted || isConnectionTerminationError(error)) return;
     if (error instanceof DerivativeScopeError) throw error.cause;
     if (error instanceof ServiceShuttingDownError) sendError(response, error.status, error.message, error.code);
     else if (error instanceof VolumeAvailabilityError) {
@@ -206,7 +305,8 @@ export async function serveDerivativeForImage(
   response: express.Response, imageRecord: ImageRecord, kind: DerivativeKind, options?: { noStore?: boolean; redactVolumeDetails?: boolean; validate?:()=>void }
 ): Promise<void> {
   const requestedPath = kind === 'thumbnail' ? imageRecord.thumbnail_path : imageRecord.preview_path;
-  await serveKnownDerivative(response.req, response, requestedPath, kind, imageRecord.id, options);
+  const request = response.req ?? ({ aborted: false, headers: {} } as unknown as express.Request);
+  await serveKnownDerivative(request, response, requestedPath, kind, imageRecord.id, options);
 }
 
 const lazyThumbnailsRouter = express.Router();

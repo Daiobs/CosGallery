@@ -534,7 +534,7 @@ describe.sequential('DERIVATIVE_MODE lazy behavior', () => {
       image.relative_path,
       false,
       { thumbnailPath: image.thumbnail_path },
-      { expectedVersion: expect.any(String), validate: expect.any(Function) }
+      { expectedVersion: expect.any(String), validate: expect.any(Function), signal: expect.any(AbortSignal) }
     );
   });
 
@@ -583,7 +583,7 @@ describe.sequential('DERIVATIVE_MODE lazy behavior', () => {
       image.relative_path,
       false,
       { previewPath: image.preview_path },
-      { expectedVersion: expect.any(String), validate: expect.any(Function) }
+      { expectedVersion: expect.any(String), validate: expect.any(Function), signal: expect.any(AbortSignal) }
     );
   });
 
@@ -605,7 +605,7 @@ describe.sequential('DERIVATIVE_MODE lazy behavior', () => {
       image.relative_path,
       false,
       { previewPath: image.preview_path },
-      { expectedVersion: expect.any(String), validate: expect.any(Function) }
+      { expectedVersion: expect.any(String), validate: expect.any(Function), signal: expect.any(AbortSignal) }
     );
   });
 

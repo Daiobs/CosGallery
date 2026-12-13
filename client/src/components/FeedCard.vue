@@ -67,6 +67,7 @@
       :retry-while="appStore.isScanning"
       loading="lazy"
       :muted="appStore.videoMuted"
+      :native-video-playback="true"
       @request-more="requestMoreCarouselMedia"
     />
 
@@ -560,6 +561,8 @@ useNativeVideoMuteSync(homePlayerElement, () => appStore.videoMuted, (muted) => 
 const isHomeVideoPaused = ref(false);
 const isHomeVideoFullscreen = ref(false);
 const homeVideoFailed = ref(false);
+const homeOriginalFailed = ref(false);
+const homeVideoActivated = ref(Boolean(props.isActiveVideo));
 const homeVideoRetryNonce = ref(0);
 const homeVideoDurationMs = ref(props.item.durationMs ?? 0);
 const homeVideoCurrentTimeMs = ref(0);
@@ -722,18 +725,47 @@ const activeMediaImageId = computed(() =>
 );
 const originalMediaUrl = computed(() => getOriginalMediaUrl(activeMediaImageId.value));
 const downloadOriginalMediaUrl = computed(() => getOriginalMediaDownloadUrl(activeMediaImageId.value));
+const homeOriginalVideoSource = computed(() => {
+  if (homeOriginalFailed.value) {
+    return null;
+  }
+  const first = props.item.mediaItems?.[0];
+  if (!first || first.playbackStrategy !== 'original') {
+    return null;
+  }
+  if (first.originalUrl) {
+    return { url: first.originalUrl, mimeType: first.mimeType };
+  }
+  if (Number.isSafeInteger(first.imageId) && first.imageId > 0) {
+    return { url: getOriginalMediaUrl(first.imageId), mimeType: first.mimeType };
+  }
+  return null;
+});
+const shouldBindHomeVideoSource = computed(
+  () => shouldLoadHomeVidstack.value && (Boolean(homeOriginalVideoSource.value) || homeVideoActivated.value)
+);
+const resolvedHomeVideoUrl = computed(() => {
+  if (props.item.hlsUrl) return props.item.hlsUrl;
+  if (homeOriginalVideoSource.value) {
+    return homeOriginalVideoSource.value.url;
+  }
+  return props.item.previewUrl;
+});
 const rawHomeVideoSource = computed<PlayerSrc>(() =>
-  toPlayerSrc(props.item.hlsUrl || props.item.previewUrl)
+  toPlayerSrc(
+    resolvedHomeVideoUrl.value,
+    props.item.hlsUrl ? null : homeOriginalVideoSource.value?.mimeType
+  )
 );
 const {
   loaders: homeVideoLoaders,
   resolvedSource: homeVideoSource,
   hlsError: homeVideoHlsError,
   retry: retryHomeVideoHls
-} = useLazyHlsLoader(() => (shouldLoadHomeVidstack.value ? rawHomeVideoSource.value : ''));
+} = useLazyHlsLoader(() => (shouldBindHomeVideoSource.value ? rawHomeVideoSource.value : ''));
 const { hasFrame: hasHomeVideoFrame } = useVideoFrameReady(
   homePlayerElement,
-  () => (shouldLoadHomeVidstack.value ? `${props.item.id}:${props.item.hlsUrl || props.item.previewUrl}:${homeVideoRetryNonce.value}` : null)
+  () => (shouldBindHomeVideoSource.value ? `${props.item.id}:${resolvedHomeVideoUrl.value}:${homeVideoRetryNonce.value}` : null)
 );
 const isHomeVideoFailed = computed(() => homeVideoFailed.value || homeVideoHlsError.value);
 const homeVideoTimeLabel = computed(() =>
@@ -752,6 +784,22 @@ const indexedMediaCount = computed(() => {
     ? count
     : null;
 });
+watch(
+  () => props.isActiveVideo || isHomeVideoFullscreen.value,
+  (active) => {
+    if (active) {
+      homeVideoActivated.value = true;
+    }
+  },
+  { immediate: true }
+);
+watch(
+  () => props.item.id,
+  () => {
+    homeOriginalFailed.value = false;
+    homeVideoActivated.value = Boolean(props.isActiveVideo || isHomeVideoFullscreen.value);
+  }
+);
 watch([() => props.item.id, indexedMediaCount, () => authStore.canDeleteMedia], () => {
   confirmDeleteOpen.value = false;
 });
@@ -978,24 +1026,53 @@ async function syncHomeVideoPlayback() {
     return;
   }
 
+  if (!homeVideoSource.value || !(player as unknown as { src?: unknown }).src) {
+    await nextTick();
+    if (!homeVideoSource.value || (!props.isActiveVideo && !isHomeVideoFullscreen.value)) {
+      return;
+    }
+  }
+
   syncHomeVideoMuted(player, appStore.videoMuted);
 
   try {
     await player.play();
     homeVideoFailed.value = false;
     isHomeVideoPaused.value = false;
-  } catch {
+  } catch (error) {
     // Preserve the shared sound preference when the browser blocks autoplay.
-    isHomeVideoPaused.value = showHomeVideoSurfaceControls.value;
+    // Avoid flashing the centered pause icon while a freshly activated cold preview is still loading before can-play.
+    const isAutoplayBlocked =
+      error instanceof DOMException
+        ? error.name === 'NotAllowedError'
+        : Boolean(error && typeof error === 'object' && 'name' in error && (error as { name?: unknown }).name === 'NotAllowedError');
+    if (isAutoplayBlocked || player.hasAttribute('data-can-play')) {
+      isHomeVideoPaused.value = showHomeVideoSurfaceControls.value;
+    }
   }
 }
 
 function handleHomeVideoError() {
+  const originalSource = homeOriginalVideoSource.value;
+  if (
+    originalSource &&
+    !props.item.hlsUrl &&
+    props.item.previewUrl &&
+    props.item.previewUrl !== originalSource.url
+  ) {
+    // Original volume may be offline while a cached preview exists; fall back once.
+    // Never force homeVideoActivated=true on inactive cards so passive scrolling does not start cold transcodes.
+    homeOriginalFailed.value = true;
+    homeVideoFailed.value = false;
+    return;
+  }
   homeVideoFailed.value = true;
 }
 
 async function retryHomeVideoPlayback() {
   homeVideoFailed.value = false;
+  homeOriginalFailed.value = false;
+  homeVideoActivated.value = true;
   homeVideoRetryNonce.value += 1;
   const hlsLoaded = await retryHomeVideoHls();
   if (!hlsLoaded) return;
