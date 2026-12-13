@@ -56,7 +56,7 @@ const pathVariantsListItemsSql = (expr: string, includeCaseVariants: boolean) =>
 const pathVariantsSql = (expr: string, includeCaseVariants = true) => `(${pathVariantsListItemsSql(expr, includeCaseVariants)})`;
 const competingLocalRelativePathVariantsSql = (childExpr: string, expectedExpr: string) =>
  `(${pathVariantsListItemsSql(childExpr, true)},${pathVariantsListItemsSql(expectedExpr, true)})`;
-const postHasActiveIndexedMediaSql = (p: string, f: string) => `EXISTS (SELECT 1 FROM post_items usable_item
+export const postHasActiveIndexedMediaSql = (p: string, f: string) => `EXISTS (SELECT 1 FROM post_items usable_item
  CROSS JOIN images usable_image ON usable_image.id=usable_item.image_id
  JOIN folders usable_media_folder ON usable_media_folder.id=usable_image.folder_id
  WHERE usable_item.post_id=${p}.id

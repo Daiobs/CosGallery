@@ -206,6 +206,13 @@ export interface AdmissionItem {
   summary: { images: number; videos: number; other: number; bytes: number; netImages?: number; adImages?: number; adOther?: number; netBytes?: number }; candidates: AdmissionWork[];
   conflicts: string[]; ads: Array<{ relativePath: string; size: number; automatic?: boolean }>; state: string; lastError?: string | null;
   upstreamOrigin?: AdmissionUpstreamOrigin;
+  upstreamOriginNotice?: string;
+  upstreamOutcome?: {
+    fulfilled: boolean;
+    recycled: boolean;
+    jobStatus: string | null;
+    cleanupStatus: string | null;
+  };
   advertisementRulesVersion?: number;
   advertisementRulesSignature?: string;
   mediaManifestSignature?: string | null;
@@ -276,6 +283,7 @@ export interface AdmissionUnpackedReadySummary {
   creatorCount: number;
   dirCount: number;
   staleJobCount: number;
+  staleJobIds?: number[];
   groups: AdmissionUnpackedReadyGroup[];
 }
 export interface AdmissionWorkspace extends AdmissionSettings {

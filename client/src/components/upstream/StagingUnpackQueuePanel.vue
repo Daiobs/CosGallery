@@ -267,31 +267,75 @@
                     {{ job.errorCode }}: {{ job.errorDetail }}
                   </div>
                 </td>
-                <td class="px-2.5 py-1.5">{{ job.status }}</td>
+                <td class="px-2.5 py-1.5">{{ formatUnpackJobStatus(job.status) }}</td>
                 <td class="px-2.5 py-1.5">
-                  <span :class="job.cleanupStatus === 'failed' ? 'font-semibold text-red-600 dark:text-red-400' : 'text-muted'">
-                    {{ job.cleanupStatus }}
+                  <span
+                    :class="
+                      job.cleanupStatus === 'failed'
+                        ? 'font-semibold text-red-600 dark:text-red-400'
+                        : job.cleanupStatus === 'recycled'
+                          ? 'text-emerald-700 dark:text-emerald-300'
+                          : 'text-muted'
+                    "
+                  >
+                    {{ formatUnpackCleanupStatus(job) }}
                   </span>
-                  <div v-if="job.cleanupError" class="text-[0.68rem] text-red-600 dark:text-red-400">{{ job.cleanupError }}</div>
+                  <div
+                    v-if="job.cleanupError"
+                    class="text-[0.68rem]"
+                    :class="
+                      job.cleanupStatus === 'failed'
+                        ? 'text-red-600 dark:text-red-400'
+                        : 'text-muted'
+                    "
+                    :data-test="`unpack-job-cleanup-detail-${job.id}`"
+                  >
+                    {{ job.cleanupError }}
+                  </div>
                 </td>
                 <td class="px-2.5 py-1.5 text-right">
-                  <RouterLink
-                    v-if="job.status === 'unpacked'"
-                    :to="{ name: 'local-admission', params: { creatorId: job.creatorId } }"
-                    class="btn-ghost px-2 py-0.5 text-xs no-underline"
-                  >
-                    去入库 ↗
-                  </RouterLink>
-                  <button
-                    v-if="job.status === 'ingested' && (job.cleanupStatus === 'failed' || job.cleanupStatus === 'pending')"
-                    type="button"
-                    class="btn-ghost px-2 py-0.5 text-xs text-amber-700 dark:text-amber-300"
-                    :disabled="working"
-                    :data-test="`retry-cleanup-job-${job.id}`"
-                    @click="$emit('retry-cleanup', job.id)"
-                  >
-                    重试回收原包
-                  </button>
+                  <div class="inline-flex flex-wrap items-center justify-end gap-1">
+                    <RouterLink
+                      v-if="job.status === 'unpacked'"
+                      :to="{ name: 'local-admission-workspace', query: { from: 'unpack' } }"
+                      class="btn-ghost px-2 py-0.5 text-xs no-underline"
+                      :data-test="`goto-admit-job-${job.id}`"
+                    >
+                      去入库 ↗
+                    </RouterLink>
+                    <button
+                      v-if="job.status === 'unpacked'"
+                      type="button"
+                      class="btn-ghost px-2 py-0.5 text-xs text-muted hover:text-foreground"
+                      :disabled="working"
+                      title="若等待区目录已手工移走、清理或通过纯本地入库收录，可归档此失效记录以消除残留角标（不删文件）"
+                      :data-test="`dismiss-stale-job-${job.id}`"
+                      @click="$emit('dismiss-stale', job.id)"
+                    >
+                      归档失效记录
+                    </button>
+                    <button
+                      v-if="job.status === 'ingested' && (job.cleanupStatus === 'failed' || job.cleanupStatus === 'pending')"
+                      type="button"
+                      class="btn-ghost px-2 py-0.5 text-xs text-amber-700 dark:text-amber-300"
+                      :disabled="working"
+                      :data-test="`retry-cleanup-job-${job.id}`"
+                      @click="$emit('retry-cleanup', job.id)"
+                    >
+                      重试回收原包
+                    </button>
+                    <button
+                      v-if="job.status === 'ingested' && (job.cleanupStatus === 'failed' || job.cleanupStatus === 'pending')"
+                      type="button"
+                      class="btn-ghost px-2 py-0.5 text-xs text-muted hover:text-foreground"
+                      :disabled="working"
+                      title="确认已手工处理或保留原包，关闭回收失败告警（不删文件）"
+                      :data-test="`ack-cleanup-job-${job.id}`"
+                      @click="$emit('ack-cleanup', job.id)"
+                    >
+                      确认已手工处理
+                    </button>
+                  </div>
                 </td>
               </tr>
             </tbody>
@@ -358,7 +402,45 @@ const emit = defineEmits<{
   (e: 'unpack-single', item: LiveStagingArchiveItem): void;
   (e: 'unpack-manual', payload: { item: LiveManualArchiveItem; source: string; creatorId: number; entryId?: number }): void;
   (e: 'retry-cleanup', jobId: number): void;
+  (e: 'ack-cleanup', jobId: number): void;
+  (e: 'dismiss-stale', jobId: number): void;
 }>();
+
+function formatUnpackJobStatus(status: UpstreamUnpackJobView['status']): string {
+  switch (status) {
+    case 'queued':
+      return '排队中';
+    case 'unpacking':
+      return '解包中';
+    case 'unpacked':
+      return '待入库';
+    case 'ingested':
+      return '已入库';
+    case 'failed':
+      return '失败';
+    case 'cancelled':
+      return '已归档';
+    default:
+      return status;
+  }
+}
+
+function formatUnpackCleanupStatus(job: UpstreamUnpackJobView): string {
+  if (job.cleanupOutcome === 'already_absent') return '原包已不存在';
+  if (job.cleanupOutcome === 'manual_acknowledged') return '已手工确认';
+  switch (job.cleanupStatus) {
+    case 'not_ready':
+      return '等待入库';
+    case 'pending':
+      return '待回收';
+    case 'recycled':
+      return '已回收';
+    case 'failed':
+      return '回收失败';
+    default:
+      return job.cleanupStatus;
+  }
+}
 
 const manualBindings = reactive<
   Record<string, { source: string; creatorId: number; entryId: number; autoMatched: boolean }>

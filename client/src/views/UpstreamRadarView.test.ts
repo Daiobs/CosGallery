@@ -3128,7 +3128,124 @@ describe('UpstreamRadarView', () => {
     // Entry 6001 was removed from cart, while conflicted entry 6002 remains checked in cart!
     expect((wrapper.get('[data-test="feed-entry-check-6001"]').element as HTMLInputElement).checked).toBe(false);
     expect((wrapper.get('[data-test="feed-entry-check-6002"]').element as HTMLInputElement).checked).toBe(true);
+    // Inline collision notice inside cart bar offers 1-click switch back to automatic new batch!
+    expect(wrapper.get('[data-test="cart-ambiguous-collision-notice"]').text()).toContain('263');
+    await wrapper.get('[data-test="cart-switch-new-batch-btn"]').trigger('click');
+    await flushPromises();
+    expect((wrapper.get('[data-test="cart-target-batch-select"]').element as HTMLSelectElement).value).toBe('');
 
+    wrapper.unmount();
+  });
+
+  it('Post-PR54 RSI PR 2: renders amber orderCollision badge in pending feed and skips colliding entries on select-all-visible', async () => {
+    localStorage.removeItem('cosgallery:radar-view-mode');
+    apiMocks.fetchUpstreamOverview.mockResolvedValue({
+      items: [
+        {
+          subscriptionId: 1,
+          source: 'ecytt',
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          preference: null,
+          localWorkCount: 3,
+          trackingGroup: 'owned',
+          sourceCollectionId: 'post:7001',
+          wpPostId: 7001,
+          collectionTitle: 'SynthAlpha 合集',
+          declaredWorkCount: 3,
+          collectionUrl: 'https://upstream-wp.example/7001.html',
+          lastModifiedGmt: '2026-12-13T10:00:00',
+          lastUpdateNote: null,
+          lastSyncedAt: '2026-12-13T10:00:00.000Z',
+          circuitBreakerTripped: false,
+          circuitBreakerReason: null,
+          counts: { totalActiveEntries: 3, confirmedSatisfied: 0, likelyOwnedUnaccepted: 0, likelyOwnedConfirmable: 0, likelyOwnedOtherSourceOnly: 0, likelyOwnedAmbiguous: 0, netMissing: 3, totalLegacyCostuanCoMigrations: 0 }
+        }
+      ]
+    });
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({
+      creators: [
+        {
+          subscriptionId: 1,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          localWorkCount: 3,
+          lastModifiedGmt: '2026-12-13T10:00:00',
+          lastUpdateNote: null,
+          reliableHighWaterMark: 1,
+          isUnbaselined: false,
+          totalNetMissing: 3,
+          unscheduledNetMissing: 3,
+          newNetMissingCount: 3,
+          historicalNetMissingCount: 0,
+          entries: [
+            {
+              entryId: 7101,
+              sourceOrder: 20,
+              sourceOrderLabel: 'NO.020',
+              cleanTitle: '正常新套',
+              mediaSummary: '30P',
+              declaredImages: 30,
+              declaredVideos: null,
+              declaredBytes: 1000,
+              firstSeenAt: '2026-12-13T10:00:00.000Z',
+              isHistorical: false,
+              stagingStatus: null,
+              stagingBatchId: null,
+              isUpstreamPlaceholder: false
+            },
+            {
+              entryId: 7102,
+              sourceOrder: 21,
+              sourceOrderLabel: 'NO.021',
+              cleanTitle: '撞号套甲',
+              mediaSummary: '30P',
+              declaredImages: 30,
+              declaredVideos: null,
+              declaredBytes: 1000,
+              firstSeenAt: '2026-12-13T10:00:00.000Z',
+              isHistorical: false,
+              stagingStatus: null,
+              stagingBatchId: null,
+              isUpstreamPlaceholder: false,
+              orderCollision: true
+            },
+            {
+              entryId: 7103,
+              sourceOrder: 21,
+              sourceOrderLabel: 'NO.021',
+              cleanTitle: '撞号套乙',
+              mediaSummary: '35P',
+              declaredImages: 35,
+              declaredVideos: null,
+              declaredBytes: 1200,
+              firstSeenAt: '2026-12-13T10:00:00.000Z',
+              isHistorical: false,
+              stagingStatus: null,
+              stagingBatchId: null,
+              isUpstreamPlaceholder: false,
+              orderCollision: true
+            }
+          ]
+        }
+      ],
+      totalCreators: 1,
+      totalEntries: 3,
+      totalNewEntries: 3,
+      totalPlaceholderEntries: 0,
+      inFlightExcludedCount: 0
+    });
+
+    const { wrapper } = await mountRadar();
+    expect(wrapper.get('[data-test="entry-order-collision-badge-7102"]').text()).toContain('同号冲突');
+    expect(wrapper.get('[data-test="entry-order-collision-badge-7103"]').text()).toContain('同号冲突');
+    expect(wrapper.get('[data-test="feed-select-all-visible-btn"]').text()).toContain('全选当前展开可见（1）');
+    await wrapper.get('[data-test="feed-select-all-visible-btn"]').trigger('click');
+    await flushPromises();
+    expect((wrapper.get('[data-test="feed-entry-check-7101"]').element as HTMLInputElement).checked).toBe(true);
+    expect((wrapper.get('[data-test="feed-entry-check-7102"]').element as HTMLInputElement).checked).toBe(false);
+    expect((wrapper.get('[data-test="feed-entry-check-7103"]').element as HTMLInputElement).checked).toBe(false);
     wrapper.unmount();
   });
 });

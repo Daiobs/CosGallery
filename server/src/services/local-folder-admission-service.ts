@@ -520,18 +520,23 @@ export class LocalFolderAdmissionService {
 
           const existingBinding = this.db
             .prepare(
-              `SELECT b.work_id
+              `SELECT b.work_id, d.state
                FROM archive_catalog_source_bindings b
                JOIN archive_catalog_work_decisions d ON d.id = b.decision_id
-               WHERE b.collection_id = ? AND b.source_work_id = ? AND d.state = 'active'
+               WHERE b.collection_id = ? AND b.source_work_id = ?
                LIMIT 1`
             )
-            .get(collection.id, entry.entry_key) as { work_id: number } | undefined;
+            .get(collection.id, entry.entry_key) as { work_id: number; state: string } | undefined;
 
-          if (existingBinding && Number(existingBinding.work_id) !== workId) {
-            throw Error(`上游条目 ${entry.entry_key} 已有指向作品 #${existingBinding.work_id} 的活动来源绑定`);
-          }
-          if (!existingBinding) {
+          if (existingBinding) {
+            if (existingBinding.state !== 'active') {
+              // Respect prior revoked binding: do not silently overwrite or brick post-move resume.
+              return false;
+            }
+            if (Number(existingBinding.work_id) !== workId) {
+              throw Error(`上游条目 ${entry.entry_key} 已有指向作品 #${existingBinding.work_id} 的活动来源绑定`);
+            }
+          } else {
             identity.bindSource({
               workId,
               collectionId: collection.id,
@@ -542,11 +547,18 @@ export class LocalFolderAdmissionService {
           }
 
           if (existingSw.fulfilled !== 1) {
+            const swTasks = this.db
+              .prepare('SELECT id, status FROM archive_catalog_download_tasks WHERE source_work_id = ? ORDER BY id ASC')
+              .all(sourceWorkId) as Array<{ id: number; status: string }>;
+            if (swTasks.some((t) => t.status === 'claimed' || t.status === 'downloading')) {
+              // Do not steal an active download task or brick post-move admission resume.
+              return false;
+            }
             new ArchiveLocalFulfillmentService(this.db).accept({
               decisionKey: `${plan.planId}:${item.key}:upstream-fulfill`,
               sourceWorkId,
               localWorkId,
-              taskIds: [],
+              taskIds: swTasks.map((t) => Number(t.id)),
               reason,
               preverifiedOnlineLocalWorkId: localWorkId
             });

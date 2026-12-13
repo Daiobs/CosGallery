@@ -891,6 +891,7 @@ describe.sequential('PR-A local admission efficiency & review experience (A1-A4)
       creatorCount: 2,
       dirCount: 3,
       staleJobCount: 4,
+      staleJobIds: expect.arrayContaining([expect.any(Number)]),
       groups: [
         {
           creatorId: v2CreatorId,
@@ -921,6 +922,7 @@ describe.sequential('PR-A local admission efficiency & review experience (A1-A4)
       creatorCount: 2,
       dirCount: 0,
       staleJobCount: 0,
+      staleJobIds: [],
       groups: []
     });
 

@@ -261,6 +261,7 @@ export interface AdmissionUnpackedReadySummary {
   creatorCount: number;
   dirCount: number;
   staleJobCount: number;
+  staleJobIds?: number[];
   groups: AdmissionUnpackedReadyGroup[];
 }
 
@@ -1029,6 +1030,7 @@ export class LocalAdmissionWebService {
         creatorCount: Number(row?.creatorCount ?? 0),
         dirCount: 0,
         staleJobCount: 0,
+        staleJobIds: [],
         groups: []
       };
     }
@@ -1104,11 +1106,13 @@ export class LocalAdmissionWebService {
       }
     >();
     let staleJobCount = 0;
+    const staleJobIds: number[] = [];
 
     for (const slot of rowsBySlot.values()) {
       if (slot.rows.length > 1) {
         // Multiple unpacked jobs share the same waiting slot: ambiguous, never advertise as verified.
         staleJobCount += slot.rows.length;
+        for (const dup of slot.rows) staleJobIds.push(Number(dup.id));
         continue;
       }
       const row = slot.rows[0]!;
@@ -1116,6 +1120,7 @@ export class LocalAdmissionWebService {
       const actualDir = actualParent ? subdirActualByParentKey.get(slot.pKey)?.get(slot.dKey) : undefined;
       if (!actualParent || !actualDir || !options.waitingRoot || !options.waitingRootKey) {
         staleJobCount += 1;
+        staleJobIds.push(Number(row.id));
         continue;
       }
 
@@ -1123,6 +1128,7 @@ export class LocalAdmissionWebService {
       if (!provenance) {
         // Legacy unpacked job without publish provenance: allow pure local admission via normal tree, never claim verified.
         staleJobCount += 1;
+        staleJobIds.push(Number(row.id));
         continue;
       }
 
@@ -1132,6 +1138,7 @@ export class LocalAdmissionWebService {
         .catch(() => null);
       if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
         staleJobCount += 1;
+        staleJobIds.push(Number(row.id));
         continue;
       }
 
@@ -1148,6 +1155,7 @@ export class LocalAdmissionWebService {
       });
       if (!verification.ok) {
         staleJobCount += 1;
+        staleJobIds.push(Number(row.id));
         continue;
       }
 
@@ -1203,6 +1211,7 @@ export class LocalAdmissionWebService {
       creatorCount,
       dirCount,
       staleJobCount,
+      staleJobIds,
       groups
     };
   }
@@ -1834,14 +1843,48 @@ export class LocalAdmissionWebService {
       CASE WHEN ?='draft' THEN x.preview_json ELSE NULL END draft_preview_json
       FROM local_admission_web_items x LEFT JOIN archive_local_admission_items i ON i.plan_id=x.batch_id AND i.item_key=x.item_key
       LEFT JOIN archive_catalog_local_works l ON l.id=i.local_work_id AND l.work_id=i.work_id WHERE x.batch_id=? ORDER BY x.position LIMIT ? OFFSET ?`).all(batch.state,id,pageSize,(page-1)*pageSize);
-    return {page,pageSize,total:batch.totals.total,items:rows.map(r=>{
+    const parsedSummaries = rows.map((r) => JSON.parse(String(r.summary_json)) as Summary);
+    const unpackJobStatusById = new Map<
+      number,
+      { status: string; cleanupStatus: string; cleanupError: string | null }
+    >();
+    const referencedJobIds = [
+      ...new Set(
+        parsedSummaries
+          .map((s) => s.upstreamOrigin?.unpackJobId)
+          .filter((jobId): jobId is number => typeof jobId === 'number' && Number.isSafeInteger(jobId) && jobId > 0)
+      )
+    ];
+    if (referencedJobIds.length > 0 && tableExists(this.db, 'upstream_unpack_jobs')) {
+      for (let i = 0; i < referencedJobIds.length; i += 500) {
+        const chunk = referencedJobIds.slice(i, i + 500);
+        const ph = chunk.map(() => '?').join(',');
+        const jobRows = this.db
+          .prepare(`SELECT id, status, cleanup_status, cleanup_error FROM upstream_unpack_jobs WHERE id IN (${ph})`)
+          .all(...chunk) as Array<{
+          id: number;
+          status: string;
+          cleanup_status: string;
+          cleanup_error: string | null;
+        }>;
+        for (const jr of jobRows) {
+          unpackJobStatusById.set(Number(jr.id), {
+            status: jr.status,
+            cleanupStatus: jr.cleanup_status,
+            cleanupError: jr.cleanup_error
+          });
+        }
+      }
+    }
+
+    return {page,pageSize,total:batch.totals.total,items:rows.map((r, rowIdx)=>{
       const itemKey=String(r.item_key);
       const rowWithPlanFlags={
         ...r,
         saved_plan_item:savedPlanKeys.has(itemKey)?1:0,
         confirmed_plan_item:confirmedPlanKeys.has(itemKey)?1:0
       };
-      const summary=JSON.parse(String(r.summary_json)) as Summary;
+      const summary=parsedSummaries[rowIdx]!;
       if(scopeReview.has(summary.sourceRelativePath))summary.scopeReviewRequired=true;else delete summary.scopeReviewRequired;
       // Unsubmitted drafts dynamically re-evaluate active ad rules & attach lazy waiting-area preview samples
       // directly from their saved inventory: zero disk reads and zero mutations to DB / confirmed plans.
@@ -1863,7 +1906,15 @@ export class LocalAdmissionWebService {
       const currentDisposition=later.get(admissionItemIdentity(id,itemKey));
       const issue=decodeAdmissionIssue(r.last_error);
       const detail=admissionErrorDetail(r.last_error==null?null:String(r.last_error));
+      const liveUnpackJob=summary.upstreamOrigin?.unpackJobId!==undefined?unpackJobStatusById.get(summary.upstreamOrigin.unpackJobId):undefined;
+      const upstreamOutcome=summary.upstreamOrigin&&state==='completed'?{
+        fulfilled:liveUnpackJob?.status==='ingested',
+        recycled:liveUnpackJob?.cleanupStatus==='recycled',
+        jobStatus:liveUnpackJob?.status??null,
+        cleanupStatus:liveUnpackJob?.cleanupStatus??null
+      }:undefined;
       return {...summary,action:String(r.action),state,executionState:r.state??null,...this.itemNextAction(batch,rowWithPlanFlags,blocked),
+        ...(upstreamOutcome?{upstreamOutcome}:{}),
         ...(issue?{executionIssue:issue}:{}),errorMessage:issue?.message??admissionErrorMessage(ownershipErrorText(detail)),
         ...(currentDisposition?{currentDisposition}:{}),
         ...(currentDisposition?.status==='completed_later'?{nextAction:'none' as const,nextActionReason:'历史批次未完成；本项已在后续批次完成，请查看后续结果。'}:{}),

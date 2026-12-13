@@ -218,6 +218,7 @@
       :open-staging-batches="openStagingBatches"
       v-model:target-staging-batch-id="targetStagingBatchId"
       :any-modal-open="anyModalOpen"
+      :ambiguous-skip-targets="lastAmbiguousSkipTargets"
       @refresh="loadAll"
       @open-config="openConfigModal"
       @open-cold-start="openColdStartWizard"
@@ -227,6 +228,7 @@
       @set-cart-entries="handleSetCartEntries"
       @clear-cart="clearCartSelection"
       @submit-cart="enqueueCartToStaging"
+      @switch-to-new-batch="switchCartToNewBatch"
     />
 
     <!-- View B: Classic 2-Column Per-Creator Reconciliation Workspace -->
@@ -292,8 +294,10 @@
         v-model:target-staging-batch-id="targetStagingBatchId"
         :busy="busy"
         :any-modal-open="anyModalOpen"
+        :ambiguous-skip-targets="lastAmbiguousSkipTargets"
         @clear="clearCartSelection"
         @submit="enqueueCartToStaging"
+        @switch-to-new-batch="switchCartToNewBatch"
       />
     </template>
 
@@ -381,6 +385,7 @@ import {
   type BacklogPreviewTier0Creator,
   type ColdStartPreviewResult,
   type CreatorReconciliationResult,
+  type SkippedAmbiguousStagingTarget,
   type UpstreamBacklogPreviewResult,
   type UpstreamPendingFeedResult,
   type UpstreamRadarOverviewItem,
@@ -560,7 +565,14 @@ function handleSetCartEntries(payload: { items: RadarCartItem[]; checked: boolea
   cartSelection.value = next;
 }
 
+const lastAmbiguousSkipTargets = ref<SkippedAmbiguousStagingTarget[]>([]);
+
+function switchCartToNewBatch() {
+  targetStagingBatchId.value = '';
+}
+
 function clearCartSelection() {
+  lastAmbiguousSkipTargets.value = [];
   if (cartSelection.value.size === 0) return;
   cartSelection.value = new Map();
 }
@@ -1011,7 +1023,9 @@ async function enqueueSelectedToStaging(entryIds: number[], explicitSource?: str
       ...(resolvedSource ? { source: resolvedSource } : {})
     });
     // Keep entries that were skipped due to same-order/same-filename collision selected in cart so the user sees them.
-    const ambiguousIds = new Set((res.skippedAmbiguousTargets ?? []).map((item) => item.entryId));
+    const skippedAmbiguous = res.skippedAmbiguousTargets ?? [];
+    lastAmbiguousSkipTargets.value = skippedAmbiguous;
+    const ambiguousIds = new Set(skippedAmbiguous.map((item) => item.entryId));
     removeEntryIdsFromCart(entryIds.filter((id) => !ambiguousIds.has(id)));
     targetStagingBatchId.value = res.batch.id;
     lastEnqueuedBatchId.value = res.batch.id;

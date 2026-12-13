@@ -4,6 +4,7 @@ import { createMemoryHistory,createRouter,RouterView } from 'vue-router';
 import LocalAdmissionWorkspace from './LocalAdmissionWorkspace.vue';
 import * as api from '../api/local-admission';
 import * as storageVolumesApi from '../api/storage-volumes';
+import * as upstreamRadarApi from '../api/upstream-radar';
 import { RequestError } from '../api/http';
 import { rememberAdmissionCollection, saveAdmissionDraft } from '../utils/admission-navigation';
 import {
@@ -19,6 +20,7 @@ import type { AdmissionBatch,AdmissionCollection,AdmissionCurrentDisposition,Adm
 vi.mock('../api/local-admission');
 vi.mock('../api/storage-volumes',()=>({updateStorageVolume:vi.fn()}));
 vi.mock('../api/source-evidence',()=>({fetchSourceEvidence:vi.fn()}));
+vi.mock('../api/upstream-radar',()=>({dismissStaleUpstreamUnpackJob:vi.fn()}));
 const workspace:AdmissionWorkspace={waitingRoot:'R:/待入库',galleryRoot:'R:/图库',archiveInboxRoot:'R:/压缩包',items:[
   {name:'甲别名',selectable:true,matches:[{creatorId:17,creatorName:'博主甲',matchedName:'甲别名',matchKind:'alias'}]},
   {name:'博主乙',selectable:true,matches:[{creatorId:88,creatorName:'博主乙',matchedName:'博主乙',matchKind:'canonical'}]},
@@ -1691,5 +1693,97 @@ describe('independent multi-creator admission workspace',()=>{
       window.removeEventListener(ADMISSION_PIPELINE_UPDATED_EVENT, pipelineSpy);
       window.removeEventListener(UPSTREAM_RADAR_UPDATED_EVENT, legacyRadarSpy);
     }
+  });
+
+  it('Post-PR54 RSI PR 2: dismisses stale unpacked jobs in Step 1, surfaces upstreamOriginNotice + auto-selects ready items in Step 2, renders truthful upstreamOutcome in Step 3, and escapes completed remembered batch when new unpacked dirs exist', async () => {
+    vi.mocked(upstreamRadarApi.dismissStaleUpstreamUnpackJob).mockResolvedValue({
+      job: { id: 77, status: 'cancelled' } as never
+    });
+    vi.mocked(api.fetchAdmissionWorkspace).mockResolvedValue({
+      ...workspace,
+      unpackedReadySummary: {
+        targetVolumeId: 1,
+        onOtherVolume: false,
+        pendingJobCount: 2,
+        creatorCount: 0,
+        dirCount: 0,
+        staleJobCount: 2,
+        staleJobIds: [77, 78],
+        groups: []
+      }
+    });
+
+    // 1. Step 1: stale-only banner exposes 1-click dismiss button
+    const step1 = await render('', false);
+    expect(step1.wrapper.get('[data-test=dismiss-stale-unpacked-btn]').text()).toContain('2');
+    await step1.wrapper.get('[data-test=dismiss-stale-unpacked-btn]').trigger('click');
+    await flushPromises();
+    expect(upstreamRadarApi.dismissStaleUpstreamUnpackJob).toHaveBeenCalledWith(77);
+    expect(upstreamRadarApi.dismissStaleUpstreamUnpackJob).toHaveBeenCalledWith(78);
+    step1.wrapper.unmount();
+
+    // 2. Step 2: when all items are safe (0 pending, >0 selected), auto-switches filter to 'selected' & shows upstreamOriginNotice
+    vi.mocked(api.fetchAdmissionCollection).mockResolvedValueOnce({
+      ...collection('draft'),
+      totals: { creators: 1, total: 1, selected: 0, completed: 0, skipped: 0, deferred: 1, failedCreators: 0 },
+      batches: [{ ...batch('a', 17), state: 'draft', totals: { total: 1, selected: 0, completed: 0, skipped: 0, deferred: 1 } }]
+    });
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValueOnce({
+      items: [{ ...item('safe-only', 'A'), upstreamOriginNotice: '落盘证明不匹配，已按纯本地目录收录。' }],
+      total: 1,
+      page: 1,
+      pageSize: 100
+    });
+    const step2 = await render('?collection=collection-one', false);
+    expect(step2.wrapper.get('[data-test=review-status-selected]').attributes('aria-pressed')).toBe('true');
+    expect(step2.wrapper.get('[data-test=admission-upstream-origin-notice]').text()).toContain('落盘证明不匹配');
+    step2.wrapper.unmount();
+
+    // 3. Step 3: truthful upstreamOutcome reflects cleanup failure & stripped origin instead of false success
+    vi.mocked(api.fetchAdmissionCollection).mockResolvedValueOnce({
+      ...collection('completed'),
+      totals: { creators: 1, total: 2, selected: 2, completed: 2, skipped: 0, deferred: 0, failedCreators: 0 },
+      batches: [{ ...batch('a', 17), state: 'completed', totals: { total: 2, selected: 2, completed: 2, skipped: 0, deferred: 0 } }]
+    });
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValueOnce({
+      items: [
+        {
+          ...item('u-fail-cleanup'),
+          state: 'completed',
+          upstreamOrigin: { unpackJobId: 88, source: 'ecytt', entryId: 901, sourceOrder: 1 },
+          upstreamOutcome: { fulfilled: true, recycled: false, jobStatus: 'ingested', cleanupStatus: 'failed' }
+        },
+        {
+          ...item('u-stripped'),
+          state: 'completed',
+          upstreamOriginNotice: '目录落盘证明不匹配，按纯本地收录。'
+        }
+      ],
+      total: 2,
+      page: 1,
+      pageSize: 100
+    });
+    const step3 = await render('?collection=collection-one', false);
+    const receiptText = step3.wrapper.get('[data-test=upstream-fulfillment-receipt]').text();
+    expect(receiptText).toContain('有 1 个原压缩包回收失败');
+    expect(receiptText).toContain('另有 1 套因目录落盘证明不匹配');
+    step3.wrapper.unmount();
+
+    // 4. Tab 3 re-entry with completed remembered collection + unpackedReadyCount > 0 lands on Step 1 instead of trapping on Step 3
+    rememberAdmissionCollection('old-done-col');
+    updateSharedAdmissionPipelineState({
+      unscheduledOwnedNetMissing: 0,
+      stagingInFlightCount: 0,
+      stagingFailedCount: 0,
+      recycleFailedCount: 0,
+      unpackedReadyCount: 3
+    });
+    vi.mocked(api.fetchAdmissionCollection).mockResolvedValueOnce({
+      ...collection('completed'),
+      id: 'old-done-col'
+    });
+    const landing = await render('', false);
+    expect(landing.wrapper.text()).toContain('选择这次要入库的图集');
+    landing.wrapper.unmount();
   });
 });

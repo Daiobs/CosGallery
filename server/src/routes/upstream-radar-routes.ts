@@ -474,6 +474,36 @@ export function createUpstreamRadarRouter(
     }
   );
 
+  router.post(
+    '/unpack/jobs/:id/dismiss-stale',
+    libraryManage,
+    guardPersistentWrite('dismiss stale upstream unpack job'),
+    (req, res) => {
+      const jobId = positiveId.parse(req.params.id);
+      const body = z
+        .object({ reason: z.string().trim().max(300).optional() })
+        .optional()
+        .parse(req.body);
+      const job = currentUnpacker().dismissStaleUnpackedJob(jobId, body);
+      res.json({ job });
+    }
+  );
+
+  router.post(
+    '/unpack/jobs/:id/acknowledge-cleanup',
+    libraryManage,
+    guardPersistentWrite('acknowledge upstream unpack cleanup failure'),
+    (req, res) => {
+      const jobId = positiveId.parse(req.params.id);
+      const body = z
+        .object({ reason: z.string().trim().max(300).optional() })
+        .optional()
+        .parse(req.body);
+      const job = currentUnpacker().acknowledgeCleanupFailure(jobId, body);
+      res.json({ job });
+    }
+  );
+
   router.use((error: unknown, _req: Request, res: Response, next: NextFunction) => {
     if (error instanceof ServiceShuttingDownError) {
       res.status(error.status).json({

@@ -95,15 +95,27 @@
             <span class="ml-1.5 font-mono text-muted">{{ job.sourceArchiveName }}</span>
             <span v-if="job.cleanupError" class="ml-2 text-red-700 dark:text-red-300">· {{ job.cleanupError }}</span>
           </div>
-          <button
-            type="button"
-            class="btn-ghost px-2 py-0.5 text-xs font-semibold text-amber-800 dark:text-amber-200"
-            :disabled="working"
-            :data-test="`alert-retry-cleanup-job-${job.id}`"
-            @click="handleRetryCleanup(job.id)"
-          >
-            重试回收原包
-          </button>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              class="btn-ghost px-2 py-0.5 text-xs font-semibold text-amber-800 dark:text-amber-200"
+              :disabled="working"
+              :data-test="`alert-retry-cleanup-job-${job.id}`"
+              @click="handleRetryCleanup(job.id)"
+            >
+              重试回收原包
+            </button>
+            <button
+              type="button"
+              class="btn-ghost px-2 py-0.5 text-xs text-muted hover:text-foreground"
+              :disabled="working"
+              title="若已手工移动、删除或打算保留原压缩包，可关闭此告警（不操作磁盘文件）"
+              :data-test="`alert-ack-cleanup-job-${job.id}`"
+              @click="handleAcknowledgeCleanup(job.id)"
+            >
+              确认已手工处理
+            </button>
+          </div>
         </div>
       </div>
 
@@ -161,6 +173,7 @@
         @cancel-batch="handleCancelBatch"
         @cancel-task="handleCancelTask"
         @resolve-intent-task="handleResolveIntentTask"
+        @resolve-intent-tasks="handleResolveIntentTasks"
         @scan-inbox="handleScanInbox"
         @unpack-all="handleUnpackAllStaging"
         @stop-batch-unpack="requestStopBatchUnpack"
@@ -188,6 +201,8 @@
         @unpack-single="handleUnpackSingleStaging"
         @unpack-manual="handleUnpackManual"
         @retry-cleanup="handleRetryCleanup"
+        @ack-cleanup="handleAcknowledgeCleanup"
+        @dismiss-stale="handleDismissStaleJob"
       />
     </div>
 
@@ -224,9 +239,11 @@ import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, 
 import { onBeforeRouteLeave, RouterLink } from 'vue-router';
 
 import {
+  acknowledgeUpstreamCleanupFailure,
   addUpstreamUnpackPassword,
   cancelUpstreamStagingBatch,
   cancelUpstreamStagingTasks,
+  dismissStaleUpstreamUnpackJob,
   executeUpstreamUnpackItem,
   fetchUpstreamDeliveries,
   fetchUpstreamOverview,
@@ -771,14 +788,19 @@ async function handleCancelTask(taskId: number) {
 }
 
 async function handleResolveIntentTask(payload: { taskId: number; resolution: UnresolvedIntentResolution }) {
-  if (working.value) return;
-  const { taskId, resolution } = payload;
+  await handleResolveIntentTasks({ taskIds: [payload.taskId], resolution: payload.resolution });
+}
+
+async function handleResolveIntentTasks(payload: { taskIds: number[]; resolution: UnresolvedIntentResolution }) {
+  if (working.value || payload.taskIds.length === 0) return;
+  const { taskIds, resolution } = payload;
+  const targetDesc = taskIds.length === 1 ? `任务 #${taskIds[0]}` : `这 ${taskIds.length} 条任务`;
   const confirmPrompt =
     resolution === 'mark_staged'
-      ? `确认您已在百度网盘核实任务 #${taskId} 对应的压缩包已成功转存？确认后将标为「已暂存」并保留原转存意图证据，随后可直接下载并安全解包。`
+      ? `确认您已在百度网盘核实${targetDesc}对应的压缩包已成功转存？确认后将标为「已暂存」并保留原转存意图证据，随后可直接下载并安全解包。`
       : resolution === 'confirm_not_saved_requeue'
-        ? `确认您已在百度网盘核实任务 #${taskId} 并未成功转存？确认后将清除旧转存意图并重排为待转存，由插件重新尝试转存。`
-        : `确认您已在百度网盘核实任务 #${taskId} 并未成功转存并要移出本批？确认后将保留原意图审计记录并把该任务标记为已取消，条目将返回追更雷达。`;
+        ? `确认您已在百度网盘核实${targetDesc}并未成功转存？确认后将清除旧转存意图并重排为待转存，由插件重新尝试转存。`
+        : `确认您已在百度网盘核实${targetDesc}并未成功转存并要移出本批？确认后将保留原意图审计记录并将任务标记为已取消，条目将返回追更雷达。`;
   if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(confirmPrompt)) {
     return;
   }
@@ -786,16 +808,17 @@ async function handleResolveIntentTask(payload: { taskId: number; resolution: Un
   error.value = '';
   notice.value = '';
   try {
-    const res = await resolveUpstreamStagingIntentTasks({ taskIds: [taskId], resolution });
+    const res = await resolveUpstreamStagingIntentTasks({ taskIds, resolution });
     if (unmounted) return;
+    const countLabel = taskIds.length === 1 ? `任务 #${taskIds[0]}` : `${res.resolvedCount} 条任务`;
     if ((res.skippedConflictCount ?? 0) > 0 && res.resolvedCount === 0) {
-      notice.value = `任务 #${taskId} 未执行处置：该条目已在其他活跃批次存在进行中任务（跳过 ${res.skippedConflictCount} 条冲突项）。`;
+      notice.value = `${targetDesc}未执行处置：对应条目已在其他活跃批次存在进行中任务（跳过 ${res.skippedConflictCount} 条冲突项）。`;
     } else if (resolution === 'mark_staged') {
-      notice.value = `已人工核对并将任务 #${taskId} 标为已暂存（保留原转存意图证据），随后可直接下载并安全解包。`;
+      notice.value = `已人工核对并将${countLabel}标为已暂存（保留原转存意图证据），随后可直接下载并安全解包。`;
     } else if (resolution === 'confirm_not_saved_requeue') {
-      notice.value = `已确认未转存并将任务 #${taskId} 重排为待转存。`;
+      notice.value = `已确认未转存并将${countLabel}重排为待转存。`;
     } else {
-      notice.value = `已确认未转存并将任务 #${taskId} 移出本批（保留原意图审计记录），批次状态与追更红点已同步更新。`;
+      notice.value = `已确认未转存并将${countLabel}移出本批（保留原意图审计记录），批次状态与追更红点已同步更新。`;
     }
     await refreshAll({ preserveMessages: true });
     emitRadarChanged('staging-intent-resolved');
@@ -1040,16 +1063,65 @@ async function handleRetryCleanup(jobId: number) {
   notice.value = '';
   try {
     const res = await retryUpstreamUnpackCleanup(jobId);
-    notice.value =
-      res.job.cleanupStatus === 'recycled'
-        ? `解包记录 #${jobId} 原压缩包已送入回收站。`
-        : `原压缩包回收仍失败：${res.job.cleanupError ?? '未知错误'}`;
+    if (res.job.cleanupOutcome === 'already_absent') {
+      notice.value = `解包记录 #${jobId} 原压缩包已不存在，已归档回收记录（未触发删除）。`;
+    } else if (res.job.cleanupOutcome === 'manual_acknowledged') {
+      notice.value = `解包记录 #${jobId} 已标记为手工处理完成。`;
+    } else if (res.job.cleanupStatus === 'recycled') {
+      notice.value = `解包记录 #${jobId} 原压缩包已送入回收站。`;
+    } else {
+      notice.value = `原压缩包回收仍失败：${res.job.cleanupError ?? '未知错误'}`;
+    }
     await refreshAll({ preserveMessages: true });
     emitRadarChanged();
   } catch (err) {
     error.value = formatError(err);
   } finally {
     working.value = false;
+  }
+}
+
+async function handleAcknowledgeCleanup(jobId: number) {
+  if (working.value) return;
+  working.value = true;
+  error.value = '';
+  notice.value = '';
+  try {
+    await acknowledgeUpstreamCleanupFailure(jobId);
+    if (unmounted) return;
+    notice.value = `解包记录 #${jobId} 已确认手工处理完成，回收失败告警已关闭（未操作任何磁盘文件）。`;
+    await refreshAll({ preserveMessages: true });
+    emitRadarChanged('cleanup-acknowledged');
+  } catch (err) {
+    if (!unmounted) {
+      error.value = formatError(err);
+    }
+  } finally {
+    if (!unmounted) {
+      working.value = false;
+    }
+  }
+}
+
+async function handleDismissStaleJob(jobId: number) {
+  if (working.value) return;
+  working.value = true;
+  error.value = '';
+  notice.value = '';
+  try {
+    await dismissStaleUpstreamUnpackJob(jobId);
+    if (unmounted) return;
+    notice.value = `已归档失效解包记录 #${jobId}，本地入库角标与批次状态已同步更新（未删除磁盘文件）。`;
+    await refreshAll({ preserveMessages: true });
+    emitRadarChanged('stale-unpack-dismissed');
+  } catch (err) {
+    if (!unmounted) {
+      error.value = formatError(err);
+    }
+  } finally {
+    if (!unmounted) {
+      working.value = false;
+    }
   }
 }
 
