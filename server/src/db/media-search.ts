@@ -463,19 +463,45 @@ function findImageMatchedPostIdsForToken(
   const hasExifMatch = matchingExifDictRows.length > 0;
   if (hasExifMatch) {
     const exifDictIds = matchingExifDictRows.map((row) => row.id);
-    const exifStmt = database.prepare(
-      `
-      SELECT DISTINCT pi.post_id AS postId
-      FROM json_each(?) AS d
-      CROSS JOIN image_search_exif AS e ON e.exif_dict_id = CAST(d.value AS INTEGER)
-      CROSS JOIN post_items AS pi ON pi.image_id = e.image_id
-      CROSS JOIN images AS i ON i.id = pi.image_id
-      WHERE i.is_deleted = 0 AND i.is_trashed = 0
-      `
-    );
-    for (const row of exifStmt.iterate(JSON.stringify(exifDictIds)) as Iterable<{ postId: number }>) {
-      if (!options.restrictToPostIds || options.restrictToPostIds.has(row.postId)) {
-        matchedPostIds.add(row.postId);
+    if (options.restrictToPostIds && options.restrictToPostIds.size <= 4000) {
+      if (options.restrictToPostIds.size > 0) {
+        const restrictedExifStmt = database.prepare(
+          `
+          SELECT CAST(p.value AS INTEGER) AS postId
+          FROM json_each(?) AS p
+          WHERE EXISTS (
+            SELECT 1
+            FROM post_items AS pi
+            CROSS JOIN images AS i ON i.id = pi.image_id
+            CROSS JOIN image_search_exif AS e ON e.image_id = i.id
+            WHERE pi.post_id = CAST(p.value AS INTEGER)
+              AND i.is_deleted = 0 AND i.is_trashed = 0
+              AND e.exif_dict_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
+          )
+          `
+        );
+        for (const row of restrictedExifStmt.iterate(
+          JSON.stringify([...options.restrictToPostIds]),
+          JSON.stringify(exifDictIds)
+        ) as Iterable<{ postId: number }>) {
+          matchedPostIds.add(row.postId);
+        }
+      }
+    } else {
+      const exifStmt = database.prepare(
+        `
+        SELECT DISTINCT pi.post_id AS postId
+        FROM json_each(?) AS d
+        CROSS JOIN image_search_exif AS e ON e.exif_dict_id = CAST(d.value AS INTEGER)
+        CROSS JOIN post_items AS pi ON pi.image_id = e.image_id
+        CROSS JOIN images AS i ON i.id = pi.image_id
+        WHERE i.is_deleted = 0 AND i.is_trashed = 0
+        `
+      );
+      for (const row of exifStmt.iterate(JSON.stringify(exifDictIds)) as Iterable<{ postId: number }>) {
+        if (!options.restrictToPostIds || options.restrictToPostIds.has(row.postId)) {
+          matchedPostIds.add(row.postId);
+        }
       }
     }
   }

@@ -1051,4 +1051,78 @@ describe('collections store', () => {
     expect(store.isSaved(91)).toBe(true);
     expect(store.isBookmarked(91)).toBe(true);
   });
+
+  it('[PR52-P1-1] drops late fetchMembership/refresh responses after logout AND clears local caches synchronously before shared fetchCollections even if first fetch fails', async () => {
+    const authStore = useAuthStore();
+    const savedCollection = createCollection('saved', 'Saved', true);
+    const secretCollection = createCollection('secret-admin', 'Secret Admin Vault', false);
+    fetchCollectionsMock.mockResolvedValue({ items: [savedCollection, secretCollection] });
+
+    const store = useCollectionsStore();
+    await store.initialize();
+
+    // 1. Start in-flight admin fetchMembership(91), then logout to local mode before it resolves!
+    let resolveAdminMembership!: (value: unknown) => void;
+    fetchImageCollectionsMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveAdminMembership = resolve;
+        })
+    );
+    const pendingMembership = store.fetchMembership(91);
+    await vi.waitFor(() => expect(resolveAdminMembership).toBeTypeOf('function'));
+
+    // Logout -> resetForRebuild() switches to local mode
+    useLocalCollectionsMode();
+    store.resetForRebuild();
+    await store.initialize();
+
+    // Late admin response arrives -> MUST be discarded so anonymous session sees zero private collections!
+    resolveAdminMembership({
+      imageId: 91,
+      isSaved: true,
+      items: [
+        { ...savedCollection, containsImage: true },
+        { ...secretCollection, containsImage: true }
+      ]
+    });
+    await pendingMembership;
+
+    expect(store.mode).toBe('local');
+    expect(store.isSaved(91)).toBe(false);
+    expect(store.isBookmarked(91)).toBe(false);
+    expect(store.membershipByImageId[91]).toBeUndefined();
+
+    // 2. Save item 95 locally in anonymous mode, then log in as admin where FIRST fetchCollections() fails!
+    await store.toggleDefaultSave(createFeedItem(95));
+    expect(store.isSaved(95)).toBe(true);
+
+    authStore.$patch({
+      role: 'admin',
+      authenticated: true,
+      likesMode: 'shared',
+      capabilities: {
+        canManageLibrary: true,
+        canDeleteMedia: true,
+        canAccessSettings: true,
+        canUseSharedLikes: true,
+        canUseLocalFavorites: false,
+        canUseSharedCollections: true,
+        canUseLocalCollections: false
+      }
+    });
+    fetchCollectionsMock.mockRejectedValueOnce(new Error('transient-network-error'));
+    await store.initialize();
+    // Even though first shared fetchCollections() failed, local saved state for #95 MUST already be cleared!
+    expect(store.mode).toBe('shared');
+    expect(store.isSaved(95)).toBe(false);
+    expect(store.isBookmarked(95)).toBe(false);
+
+    // Retry initialize() succeeds -> local item #95 STILL never leaks into shared mode!
+    fetchCollectionsMock.mockResolvedValueOnce({ items: [savedCollection] });
+    await store.initialize();
+    expect(store.initialized).toBe(true);
+    expect(store.isSaved(95)).toBe(false);
+    expect(store.isBookmarked(95)).toBe(false);
+  });
 });

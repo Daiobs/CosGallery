@@ -946,4 +946,50 @@ describe.sequential('site-wide canonical creator, alias, and display_title searc
       expect(guardedTrashHit.body.items[0].matchedMediaIndex).toBeUndefined();
     }
   });
+
+  it('[PR52-P2-2] pushes restrictToPostIds down into EXIF SQL lookup for multi-token creator + EXIF queries', async () => {
+    const targetFolder = repositories.folderRepository.upsert({
+      name: 'AlphaExifCreator',
+      slug: 'alpha-exif-creator',
+      folderPath: 'AlphaExifCreator'
+    });
+    const decoyFolder = repositories.folderRepository.upsert({
+      name: 'BetaExifCreator',
+      slug: 'beta-exif-creator',
+      folderPath: 'BetaExifCreator'
+    });
+    const targetPost = insertSinglePost({
+      folderId: targetFolder.id,
+      sourcePath: 'AlphaExifCreator/SonySet',
+      filename: '01.jpg',
+      sortTimestamp: 100_000
+    });
+    const decoyPost = insertSinglePost({
+      folderId: decoyFolder.id,
+      sourcePath: 'BetaExifCreator/SonySet',
+      filename: '01.jpg',
+      sortTimestamp: 99_000
+    });
+    db.connection
+      .prepare('UPDATE images SET exif_json = ? WHERE id IN (SELECT image_id FROM post_items WHERE post_id IN (?, ?))')
+      .run(JSON.stringify({ cameraMake: 'Sony', cameraModel: 'ILCE-7RM5', lensModel: 'FE50mm' }), targetPost, decoyPost);
+
+    const restrictedExifQueries: string[] = [];
+    const realPrepare = db.connection.prepare.bind(db.connection);
+    const prepareSpy = vi.spyOn(db.connection, 'prepare').mockImplementation(((sql: string) => {
+      if (sql.includes('image_search_exif') && sql.includes('WHERE EXISTS')) {
+        restrictedExifQueries.push(sql);
+      }
+      return realPrepare(sql);
+    }) as typeof db.connection.prepare);
+
+    try {
+      const multiTokenExifRes = await requestTestApp(app, 'GET', '/api/feed/search?q=AlphaExifCreator%20Sony');
+      expect(multiTokenExifRes.status).toBe(200);
+      expect(multiTokenExifRes.body.items.map((item: { id: number }) => item.id)).toEqual([targetPost]);
+    } finally {
+      prepareSpy.mockRestore();
+    }
+    expect(restrictedExifQueries.length).toBeGreaterThanOrEqual(1);
+  });
 });

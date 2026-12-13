@@ -725,4 +725,53 @@ describe('explore matched-member deep link and background Esc isolation (§6.2)'
       wrapper.unmount();
     }
   });
+
+  it('[PR52-P2-3] AdminUnlockDialog exposes role="dialog" aria-modal="true" and intercepts Escape without clearing Explore search', async () => {
+    const { default: AdminUnlockDialog } = await import('../components/AdminUnlockDialog.vue');
+    const { useAuthStore } = await import('../stores/auth');
+    const authStore = useAuthStore();
+    authStore.$patch({ unlockDialogOpen: true });
+
+    routerState.route.query = { q: 'aurora' };
+    vi.mocked(fetchFeedSearch).mockResolvedValue(page([77], false));
+    const exploreWrapper = mount(ExploreView, {
+      attachTo: document.body,
+      global: {
+        stubs: {
+          Avatar: true,
+          ExploreGrid: { props: ['items'], template: '<div data-test="results">{{ items.map(i => i.id).join(",") }}</div>' },
+          InfiniteLoader: { template: '<div data-test="infinite-loader" />' }
+        }
+      }
+    });
+    const dialogHost = document.createElement('div');
+    document.body.appendChild(dialogHost);
+    const dialogWrapper = mount(AdminUnlockDialog, {
+      attachTo: dialogHost,
+      global: { plugins: [i18n] }
+    });
+
+    try {
+      await vi.advanceTimersByTimeAsync(180);
+      await flushPromises();
+      const input = exploreWrapper.get('input[type="search"]');
+      expect((input.element as HTMLInputElement).value).toBe('aurora');
+
+      const dialogEl = dialogWrapper.get('[role="dialog"]');
+      expect(dialogEl.attributes('aria-modal')).toBe('true');
+
+      const escEvent = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true });
+      window.dispatchEvent(escEvent);
+      await flushPromises();
+
+      // AdminUnlockDialog closes and consumes Escape, while Explore keeps its active search query!
+      expect(escEvent.defaultPrevented).toBe(true);
+      expect(authStore.unlockDialogOpen).toBe(false);
+      expect((input.element as HTMLInputElement).value).toBe('aurora');
+    } finally {
+      dialogWrapper.unmount();
+      dialogHost.remove();
+      exploreWrapper.unmount();
+    }
+  });
 });

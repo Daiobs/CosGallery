@@ -1,5 +1,11 @@
 <template>
-  <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/52 px-6 py-8" @click.self="closeDialog">
+  <div
+    class="fixed inset-0 z-50 flex items-center justify-center bg-black/52 px-6 py-8"
+    role="dialog"
+    aria-modal="true"
+    :aria-label="t('auth.adminUnlock.title')"
+    @click.self="closeDialog"
+  >
     <div class="w-full max-w-[27rem] rounded-[1.5rem] border border-border bg-surface p-8 shadow-[var(--shadow)]">
       <div class="flex items-start justify-between gap-4">
         <div class="grid gap-[0.28rem]">
@@ -56,7 +62,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 
 import { useAuthStore } from '../stores/auth';
@@ -73,6 +79,22 @@ function closeDialog() {
   localError.value = null;
   authStore.closeUnlockDialog();
 }
+
+function handleKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Escape' || event.defaultPrevented || submitting.value) {
+    return;
+  }
+  event.preventDefault();
+  closeDialog();
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', handleKeydown);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleKeydown);
+});
 
 async function submitUnlock() {
   if (submitting.value || password.value.length === 0) {

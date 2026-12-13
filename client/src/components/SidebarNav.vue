@@ -658,7 +658,8 @@ import { readSidebarInteraction, readSidebarClickExpanded, saveSidebarPreference
         keyboardFocus.value = true
       }
     }
-    if (event.key === "Escape") {
+    if (event.key === "Escape" && moreMenuOpen.value) {
+      event.preventDefault()
       closeMoreMenu()
     }
   }

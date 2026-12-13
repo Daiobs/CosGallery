@@ -273,7 +273,7 @@ function getCollectionMode(): CollectionsMode {
 }
 
 type MembershipMutationStore = Pick<CollectionsState,
-  'mode' | 'items' | 'error' | 'membershipByImageId' | 'membershipRefreshRequired' | 'savedStateByImageId' | 'pendingCollectionKeys'> & {
+  'mode' | 'stateGeneration' | 'items' | 'error' | 'membershipByImageId' | 'membershipRefreshRequired' | 'savedStateByImageId' | 'pendingCollectionKeys'> & {
   initialize(): Promise<void>;
   fetchMembership(imageId: number): Promise<ImageCollectionsPayload>;
   setSavedState(imageId: number, saved: boolean): void;
@@ -291,9 +291,14 @@ async function changeCollectionMembership(store: MembershipMutationStore, collec
   let committed = false;
   try {
     await store.initialize();
+    const generation = store.stateGeneration;
+    const expectedMode = store.mode;
     // Resolve an earlier successful write with an uncertain readback before
     // deciding whether an ordinary toggle should add or remove the item.
     const membership = await store.fetchMembership(item.id);
+    if (generation !== store.stateGeneration || store.mode !== expectedMode) {
+      return;
+    }
     const containsImage = membership.items.find(entry => entry.slug === collectionSlug)?.containsImage === true;
     const shouldAdd = forceAdd || !containsImage;
     if (store.mode === 'local') {
@@ -303,10 +308,16 @@ async function changeCollectionMembership(store: MembershipMutationStore, collec
       const result = shouldAdd
         ? await addImageToCollection(collectionSlug, item.id)
         : await removeImageFromCollection(collectionSlug, item.id);
+      if (generation !== store.stateGeneration || store.mode !== expectedMode) {
+        return;
+      }
       if (typeof result?.isSaved === 'boolean') store.setSavedState(item.id, result.isSaved);
     }
 
     committed = true;
+    if (generation !== store.stateGeneration || store.mode !== expectedMode) {
+      return;
+    }
     const entries = membership.items.map(entry => ({
       ...entry,
       containsImage: entry.slug === collectionSlug ? shouldAdd : entry.isDefault && shouldAdd ? true : entry.containsImage
@@ -481,6 +492,18 @@ export const useCollectionsStore = defineStore('collections', {
       const initToken = this.initializeRequestToken + 1;
       const previousMode = this.mode;
       this.initializeRequestToken = initToken;
+      if (previousMode !== mode) {
+        // Synchronously invalidate previous-mode caches and bump stateGeneration BEFORE
+        // awaiting network I/O so an error or superseding initialize(true) can never leak
+        // local bookmarks into shared mode or let late responses pollute the new session.
+        this.stateGeneration += 1;
+        this.initialized = false;
+        this.items = [];
+        this.membershipByImageId = {};
+        this.membershipRefreshRequired = [];
+        this.savedStateByImageId = {};
+        this.bookmarkedStateByImageId = {};
+      }
       this.mode = mode;
       this.loading = true;
       this.error = null;
@@ -489,19 +512,13 @@ export const useCollectionsStore = defineStore('collections', {
         try {
           if (mode === 'shared') {
             const payload = await fetchCollections();
-            if (initToken !== this.initializeRequestToken) {
+            if (initToken !== this.initializeRequestToken || this.mode !== 'shared') {
               return;
-            }
-            if (previousMode !== 'shared') {
-              this.membershipByImageId = {};
-              this.membershipRefreshRequired = [];
-              this.savedStateByImageId = {};
-              this.bookmarkedStateByImageId = {};
             }
             this.items = payload.items;
           } else {
             const collections = readLocalCollections();
-            if (initToken !== this.initializeRequestToken) {
+            if (initToken !== this.initializeRequestToken || this.mode !== 'local') {
               return;
             }
             this.items = collections.map(toCollectionSummary);
@@ -540,11 +557,13 @@ export const useCollectionsStore = defineStore('collections', {
 
     async fetchMembership(imageId: number, force = false) {
       await this.initialize();
+      const generation = this.stateGeneration;
+      const expectedMode = this.mode;
       if (!force && !this.membershipRefreshRequired.includes(imageId) && this.membershipByImageId[imageId]) {
         return this.membershipByImageId[imageId];
       }
 
-      if (this.mode === 'local') {
+      if (expectedMode === 'local') {
         const collections = readLocalCollections();
         const items: CollectionMembership[] = collections.map((collection) => ({
           ...toCollectionSummary(collection),
@@ -555,6 +574,9 @@ export const useCollectionsStore = defineStore('collections', {
           isSaved: items.some((item) => item.isDefault && item.containsImage),
           items
         };
+        if (generation !== this.stateGeneration || this.mode !== expectedMode) {
+          return payload;
+        }
         this.membershipByImageId[imageId] = payload;
         this.membershipRefreshRequired = this.membershipRefreshRequired.filter(id => id !== imageId);
         this.setSavedState(imageId, payload.isSaved);
@@ -562,6 +584,9 @@ export const useCollectionsStore = defineStore('collections', {
       }
 
       const payload = await fetchImageCollections(imageId);
+      if (generation !== this.stateGeneration || this.mode !== expectedMode) {
+        return payload;
+      }
       this.membershipByImageId[imageId] = payload;
       this.membershipRefreshRequired = this.membershipRefreshRequired.filter(id => id !== imageId);
       this.setSavedState(imageId, payload.isSaved);
@@ -577,14 +602,18 @@ export const useCollectionsStore = defineStore('collections', {
       this.pendingImageIds.push(item.id);
       let wasSaved: boolean | undefined;
       let savedChangeCommitted = false;
+      let generation = this.stateGeneration;
+      let expectedMode = this.mode;
 
       try {
         await this.initialize();
+        generation = this.stateGeneration;
+        expectedMode = this.mode;
         this.syncSavedState(item);
         wasSaved = this.savedStateByImageId[item.id] === true;
         this.error = null;
         this.setSavedState(item.id, !wasSaved);
-        if (this.mode === 'local') {
+        if (expectedMode === 'local') {
           this.toggleLocalDefaultSave(item, wasSaved);
         } else if (wasSaved) {
           await unsaveImage(item.id);
@@ -593,9 +622,15 @@ export const useCollectionsStore = defineStore('collections', {
         }
 
         savedChangeCommitted = true;
+        if (generation !== this.stateGeneration || this.mode !== expectedMode) {
+          return;
+        }
         if (!this.membershipRefreshRequired.includes(item.id)) this.membershipRefreshRequired.push(item.id);
         await this.refreshAfterMembershipChange(item.id);
       } catch (error) {
+        if (generation !== this.stateGeneration || this.mode !== expectedMode) {
+          return;
+        }
         if (!savedChangeCommitted && wasSaved !== undefined) this.setSavedState(item.id, wasSaved);
         this.error = savedChangeCommitted
           ? i18n.global.t('collections.bookmark.errors.refreshAfterSave')
@@ -1008,14 +1043,22 @@ export const useCollectionsStore = defineStore('collections', {
     },
 
     async refreshAfterMembershipChange(imageId: number) {
-      if (this.mode === 'local') {
+      const generation = this.stateGeneration;
+      const expectedMode = this.mode;
+      if (expectedMode === 'local') {
         const collections = readLocalCollections();
+        if (generation !== this.stateGeneration || this.mode !== expectedMode) {
+          return;
+        }
         this.items = collections.map(toCollectionSummary);
         writeLocalCollections(collections);
         delete this.membershipByImageId[imageId];
         await this.fetchMembership(imageId, true);
       } else {
         const collectionsPayload = await fetchCollections();
+        if (generation !== this.stateGeneration || this.mode !== expectedMode) {
+          return;
+        }
         this.items = collectionsPayload.items;
         await this.fetchMembership(imageId, true);
       }

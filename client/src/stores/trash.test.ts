@@ -186,4 +186,78 @@ describe('trash store', () => {
     expect(new Set(loadedIds).size).toBe(48);
     expect(trashStore.hasMore).toBe(false);
   });
+
+  it('[PR52-P2-1] terminates loadMore cleanly on empty pages with hasMore=true (orphan count) and ignores in-flight loadMore after reset()', async () => {
+    const trashStore = useTrashStore();
+    const makeItem = (id: number) => ({
+      id,
+      folderId: 1,
+      folderSlug: 'trip',
+      folderName: 'Trip',
+      folderPath: 'trip',
+      folderBreadcrumb: null,
+      filename: `photo-${id}.jpg`,
+      width: 1200,
+      height: 800,
+      mediaType: 'image' as const,
+      durationMs: null,
+      isAnimated: false,
+      thumbnailUrl: `/thumbs/${id}.webp`,
+      previewUrl: `/previews/${id}.webp`,
+      sortTimestamp: 1_777_000_000_000 + id,
+      takenAt: null,
+      caption: null,
+      trashedAt: '2026-04-04T12:00:00.000Z'
+    });
+
+    // 1. Orphaned server count causes page 2 to return items=[] while hasMore=true -> MUST break immediately (no infinite loop!)
+    trashStore.$patch({
+      items: [makeItem(1)],
+      page: 2,
+      hasMore: true,
+      initialized: true,
+      loading: false
+    });
+    fetchTrashImagesMock.mockResolvedValue({
+      items: [],
+      page: 2,
+      limit: 24,
+      total: 99,
+      hasMore: true
+    });
+    await trashStore.loadMore();
+    expect(fetchTrashImagesMock).toHaveBeenCalledTimes(1);
+    expect(trashStore.hasMore).toBe(false);
+
+    // 2. In-flight loadMore() interrupted by reset() (logout) MUST NOT resurrect admin trash items!
+    fetchTrashImagesMock.mockReset();
+    trashStore.$patch({
+      items: [makeItem(1)],
+      page: 2,
+      hasMore: true,
+      initialized: true,
+      loading: false
+    });
+    const deferred = createDeferred<{
+      items: ReturnType<typeof makeItem>[];
+      page: number;
+      limit: number;
+      total: number;
+      hasMore: boolean;
+    }>();
+    fetchTrashImagesMock.mockReturnValueOnce(deferred.promise);
+    const pendingLoadMore = trashStore.loadMore();
+    trashStore.reset();
+    deferred.resolve({
+      items: [makeItem(2)],
+      page: 2,
+      limit: 24,
+      total: 2,
+      hasMore: false
+    });
+    await pendingLoadMore;
+    expect(trashStore.items).toEqual([]);
+    expect(trashStore.initialized).toBe(false);
+    expect(trashStore.loading).toBe(false);
+  });
 });
