@@ -438,118 +438,210 @@ export class LocalFolderAdmissionService {
           | undefined;
 
         if (sub && entry && Number(sub.creator_id) === plan.creatorId) {
-          let collection = this.db
+          // Pre-check all read-only blockers BEFORE executing any INSERT/UPDATE/bindSource
+          // so a deferred `return false` never commits partial collection/source_work/binding rows.
+          const preExistingCollection = this.db
             .prepare('SELECT id FROM archive_catalog_collections WHERE source = ? AND source_collection_id = ?')
             .get(sub.source, sub.source_collection_id) as { id: number } | undefined;
-          if (!collection) {
-            const insertedCol = this.db
+          if (preExistingCollection) {
+            const preExistingBinding = this.db
               .prepare(
-                `INSERT INTO archive_catalog_collections (
-                   creator_id, source, source_collection_id, title, source_url,
-                   declared_work_count, observed_at, is_active, created_at, updated_at
-                 ) VALUES (?, ?, ?, ?, NULL, ?, ?, 1, ?, ?)`
+                `SELECT b.work_id, d.state
+                 FROM archive_catalog_source_bindings b
+                 JOIN archive_catalog_work_decisions d ON d.id = b.decision_id
+                 WHERE b.collection_id = ? AND b.source_work_id = ?
+                 LIMIT 1`
               )
-              .run(
-                plan.creatorId,
-                sub.source,
-                sub.source_collection_id,
-                sub.collection_title,
-                sub.declared_work_count ?? null,
-                now,
-                now,
-                now
-              );
-            collection = { id: Number(insertedCol.lastInsertRowid) };
-          }
-
-          let existingSw = this.db
-            .prepare(
-              `SELECT id, work_id, is_active, ${fulfillmentValidSql('s')} AS fulfilled
-               FROM archive_catalog_source_works s
-               WHERE s.collection_id = ? AND s.source_work_id = ?`
-            )
-            .get(collection.id, entry.entry_key) as
-            | { id: number; work_id: number; is_active: number; fulfilled: number }
-            | undefined;
-
-          if (existingSw && Number(existingSw.work_id) !== workId) {
-            throw Error(`上游条目 ${entry.entry_key} 已绑定到其他权威作品 #${existingSw.work_id}，禁止合并 Work`);
-          }
-
-          let sourceWorkId: number;
-          if (existingSw) {
-            sourceWorkId = Number(existingSw.id);
-            if (existingSw.is_active !== 1) {
-              this.db
-                .prepare('UPDATE archive_catalog_source_works SET is_active = 1, last_seen_at = ? WHERE id = ?')
-                .run(now, sourceWorkId);
-              const refreshed = this.db
-                .prepare(`SELECT ${fulfillmentValidSql('s')} AS fulfilled FROM archive_catalog_source_works s WHERE s.id = ?`)
-                .get(sourceWorkId) as { fulfilled: number };
-              existingSw = { ...existingSw, is_active: 1, fulfilled: refreshed.fulfilled };
+              .get(preExistingCollection.id, entry.entry_key) as { work_id: number; state: string } | undefined;
+            if (preExistingBinding) {
+              if (preExistingBinding.state !== 'active') {
+                // Respect prior revoked binding: do not silently overwrite or brick post-move resume.
+                return false;
+              }
+              if (Number(preExistingBinding.work_id) !== workId) {
+                // Never auto-merge Works and never brick post-move admission resume on cross-work binding conflict.
+                return false;
+              }
             }
-          } else {
-            const insertedSw = this.db
+            const preExistingSw = this.db
               .prepare(
-                `INSERT INTO archive_catalog_source_works (
-                   work_id, collection_id, source, source_work_id, source_order, source_order_label,
-                   source_title, raw_title, media_summary, metadata_json, is_active, first_seen_at, last_seen_at
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+                `SELECT id, work_id, is_active, ${fulfillmentValidSql('s')} AS fulfilled
+                 FROM archive_catalog_source_works s
+                 WHERE s.collection_id = ? AND s.source_work_id = ?`
               )
-              .run(
+              .get(preExistingCollection.id, entry.entry_key) as
+              | { id: number; work_id: number; is_active: number; fulfilled: number }
+              | undefined;
+            if (preExistingSw && Number(preExistingSw.work_id) !== workId) {
+              // Never auto-merge Works and never brick post-move admission resume on cross-work source_work conflict.
+              return false;
+            }
+            if (preExistingSw && preExistingSw.fulfilled !== 1) {
+              const preSwTasks = this.db
+                .prepare('SELECT id, status FROM archive_catalog_download_tasks WHERE source_work_id = ? ORDER BY id ASC')
+                .all(Number(preExistingSw.id)) as Array<{ id: number; status: string }>;
+              if (preSwTasks.some((t) => t.status === 'claimed' || t.status === 'downloading')) {
+                // Do not steal an active download task or brick post-move admission resume.
+                return false;
+              }
+              if (tableExists(this.db, 'local_ingest_jobs')) {
+                const runningIngest = this.db
+                  .prepare(
+                    `SELECT id FROM local_ingest_jobs
+                     WHERE archive_download_task_id IN (
+                       SELECT id FROM archive_catalog_download_tasks WHERE source_work_id = ?
+                     ) AND status IN ('running', 'reconciling')
+                     LIMIT 1`
+                  )
+                  .get(Number(preExistingSw.id));
+                if (runningIngest) {
+                  return false;
+                }
+              }
+            }
+          }
+
+          // Guard all fulfillment mutations in a SAVEPOINT so any early `return false`
+          // atomically rolls back every side effect within the outer transaction.
+          this.db.exec('SAVEPOINT sp_upstream_fulfill');
+          let savepointSettled = false;
+          const rollbackSavepoint = () => {
+            if (savepointSettled) return;
+            savepointSettled = true;
+            this.db.exec('ROLLBACK TO SAVEPOINT sp_upstream_fulfill; RELEASE SAVEPOINT sp_upstream_fulfill');
+          };
+          try {
+            let collection = preExistingCollection;
+            if (!collection) {
+              const insertedCol = this.db
+                .prepare(
+                  `INSERT INTO archive_catalog_collections (
+                     creator_id, source, source_collection_id, title, source_url,
+                     declared_work_count, observed_at, is_active, created_at, updated_at
+                   ) VALUES (?, ?, ?, ?, NULL, ?, ?, 1, ?, ?)`
+                )
+                .run(
+                  plan.creatorId,
+                  sub.source,
+                  sub.source_collection_id,
+                  sub.collection_title,
+                  sub.declared_work_count ?? null,
+                  now,
+                  now,
+                  now
+                );
+              collection = { id: Number(insertedCol.lastInsertRowid) };
+            }
+
+            let existingSw = this.db
+              .prepare(
+                `SELECT id, work_id, is_active, ${fulfillmentValidSql('s')} AS fulfilled
+                 FROM archive_catalog_source_works s
+                 WHERE s.collection_id = ? AND s.source_work_id = ?`
+              )
+              .get(collection.id, entry.entry_key) as
+              | { id: number; work_id: number; is_active: number; fulfilled: number }
+              | undefined;
+
+            if (existingSw && Number(existingSw.work_id) !== workId) {
+              rollbackSavepoint();
+              return false;
+            }
+
+            let sourceWorkId: number;
+            if (existingSw) {
+              sourceWorkId = Number(existingSw.id);
+              if (existingSw.is_active !== 1) {
+                this.db
+                  .prepare('UPDATE archive_catalog_source_works SET is_active = 1, last_seen_at = ? WHERE id = ?')
+                  .run(now, sourceWorkId);
+                const refreshed = this.db
+                  .prepare(`SELECT ${fulfillmentValidSql('s')} AS fulfilled FROM archive_catalog_source_works s WHERE s.id = ?`)
+                  .get(sourceWorkId) as { fulfilled: number };
+                existingSw = { ...existingSw, is_active: 1, fulfilled: refreshed.fulfilled };
+              }
+            } else {
+              const insertedSw = this.db
+                .prepare(
+                  `INSERT INTO archive_catalog_source_works (
+                     work_id, collection_id, source, source_work_id, source_order, source_order_label,
+                     source_title, raw_title, media_summary, metadata_json, is_active, first_seen_at, last_seen_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+                )
+                .run(
+                  workId,
+                  collection.id,
+                  sub.source,
+                  entry.entry_key,
+                  entry.source_order,
+                  entry.source_order_label,
+                  entry.clean_title,
+                  entry.raw_title,
+                  entry.media_summary,
+                  JSON.stringify({
+                    orderCollision: entry.order_collision === 1,
+                    fromSnapshotEntryId: entry.id,
+                    fromUnpackJobId: origin.unpackJobId
+                  }),
+                  entry.first_seen_at,
+                  now
+                );
+              sourceWorkId = Number(insertedSw.lastInsertRowid);
+              existingSw = { id: sourceWorkId, work_id: workId, is_active: 1, fulfilled: 0 };
+            }
+
+            const existingBinding = this.db
+              .prepare(
+                `SELECT b.work_id, d.state
+                 FROM archive_catalog_source_bindings b
+                 JOIN archive_catalog_work_decisions d ON d.id = b.decision_id
+                 WHERE b.collection_id = ? AND b.source_work_id = ?
+                 LIMIT 1`
+              )
+              .get(collection.id, entry.entry_key) as { work_id: number; state: string } | undefined;
+
+            if (existingBinding) {
+              if (existingBinding.state !== 'active') {
+                rollbackSavepoint();
+                return false;
+              }
+              if (Number(existingBinding.work_id) !== workId) {
+                rollbackSavepoint();
+                return false;
+              }
+            } else {
+              identity.bindSource({
                 workId,
-                collection.id,
-                sub.source,
-                entry.entry_key,
-                entry.source_order,
-                entry.source_order_label,
-                entry.clean_title,
-                entry.raw_title,
-                entry.media_summary,
-                JSON.stringify({
-                  orderCollision: entry.order_collision === 1,
-                  fromSnapshotEntryId: entry.id,
-                  fromUnpackJobId: origin.unpackJobId
-                }),
-                entry.first_seen_at,
-                now
-              );
-            sourceWorkId = Number(insertedSw.lastInsertRowid);
-            existingSw = { id: sourceWorkId, work_id: workId, is_active: 1, fulfilled: 0 };
-          }
+                collectionId: collection.id,
+                sourceWorkId: entry.entry_key,
+                reason,
+                key: `${plan.planId}:${item.key}:upstream-bind`
+              });
+            }
 
-          const existingBinding = this.db
-            .prepare(
-              `SELECT b.work_id
-               FROM archive_catalog_source_bindings b
-               JOIN archive_catalog_work_decisions d ON d.id = b.decision_id
-               WHERE b.collection_id = ? AND b.source_work_id = ? AND d.state = 'active'
-               LIMIT 1`
-            )
-            .get(collection.id, entry.entry_key) as { work_id: number } | undefined;
+            if (existingSw.fulfilled !== 1) {
+              const swTasks = this.db
+                .prepare('SELECT id, status FROM archive_catalog_download_tasks WHERE source_work_id = ? ORDER BY id ASC')
+                .all(sourceWorkId) as Array<{ id: number; status: string }>;
+              if (swTasks.some((t) => t.status === 'claimed' || t.status === 'downloading')) {
+                rollbackSavepoint();
+                return false;
+              }
+              new ArchiveLocalFulfillmentService(this.db).accept({
+                decisionKey: `${plan.planId}:${item.key}:upstream-fulfill`,
+                sourceWorkId,
+                localWorkId,
+                taskIds: swTasks.map((t) => Number(t.id)),
+                reason,
+                preverifiedOnlineLocalWorkId: localWorkId
+              });
+            }
 
-          if (existingBinding && Number(existingBinding.work_id) !== workId) {
-            throw Error(`上游条目 ${entry.entry_key} 已有指向作品 #${existingBinding.work_id} 的活动来源绑定`);
-          }
-          if (!existingBinding) {
-            identity.bindSource({
-              workId,
-              collectionId: collection.id,
-              sourceWorkId: entry.entry_key,
-              reason,
-              key: `${plan.planId}:${item.key}:upstream-bind`
-            });
-          }
-
-          if (existingSw.fulfilled !== 1) {
-            new ArchiveLocalFulfillmentService(this.db).accept({
-              decisionKey: `${plan.planId}:${item.key}:upstream-fulfill`,
-              sourceWorkId,
-              localWorkId,
-              taskIds: [],
-              reason,
-              preverifiedOnlineLocalWorkId: localWorkId
-            });
+            savepointSettled = true;
+            this.db.exec('RELEASE SAVEPOINT sp_upstream_fulfill');
+          } catch (error) {
+            rollbackSavepoint();
+            throw error;
           }
         }
       }

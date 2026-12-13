@@ -85,7 +85,13 @@ export const UPSTREAM_UNPACK_SAFETY_LIMITS: Readonly<ArchiveSafetyLimits> = {
 
 export type UpstreamUnpackJobStatus = 'queued' | 'unpacking' | 'unpacked' | 'ingested' | 'failed' | 'cancelled';
 export type UpstreamUnpackCleanupStatus = 'not_ready' | 'pending' | 'recycled' | 'failed';
-export type UpstreamUnpackCleanupOutcome = 'not_ready' | 'pending' | 'recycled' | 'already_absent' | 'failed';
+export type UpstreamUnpackCleanupOutcome =
+  | 'not_ready'
+  | 'pending'
+  | 'recycled'
+  | 'already_absent'
+  | 'manual_acknowledged'
+  | 'failed';
 export type UpstreamUnpackCleanupTargetState = 'not_ready' | 'pending' | 'recycled' | 'already_absent' | 'completed' | 'failed';
 
 export interface UpstreamUnpackCleanupTargetsView {
@@ -784,6 +790,7 @@ const CLEANUP_TARGET_MARKER_STRIP_PATTERN = /\[cleanup_targets:[^\]]*\]/gi;
 const SOURCE_ARCHIVE_ALREADY_ABSENT_CODE = 'SOURCE_ARCHIVE_ALREADY_ABSENT';
 const SOURCE_ARCHIVE_ALREADY_ABSENT_DETAIL =
   `${SOURCE_ARCHIVE_ALREADY_ABSENT_CODE}: 原压缩包在本次清理前已不存在，未由本任务送入回收站。`;
+const MANUAL_CLEANUP_ACKNOWLEDGED_CODE = 'MANUAL_CLEANUP_ACKNOWLEDGED';
 const LEGACY_SOURCE_ARCHIVE_ABSENT_DETAIL = '原压缩包已不存在';
 
 type TrackedCleanupTargetState = 'pending' | 'recycled' | 'already_absent' | 'failed';
@@ -911,6 +918,130 @@ function isSourceArchiveAlreadyAbsentError(cleanupError: string | null): boolean
   );
 }
 
+function isManualCleanupAcknowledgedError(cleanupError: string | null): boolean {
+  if (!cleanupError) return false;
+  return cleanupError.startsWith(`${MANUAL_CLEANUP_ACKNOWLEDGED_CODE}:`);
+}
+
+export function deriveUpstreamUnpackCleanupOutcome(
+  cleanupStatus: UpstreamUnpackCleanupStatus,
+  cleanupError: string | null
+): UpstreamUnpackCleanupOutcome {
+  return deriveCleanupView(cleanupStatus, cleanupError).cleanupOutcome;
+}
+
+/**
+ * Finds `upstream_unpack_jobs.id` values currently held by an incomplete confirmed local admission plan
+ * (including items already moved into the gallery in `move_intent` / `files_verified` / `indexed`, or
+ * unfinished `queued` / `running` / `needs_review` / `failed` web batches). Such jobs must NEVER be
+ * advertised as stale or archived as cancelled, because resuming the immutable plan relies on them.
+ */
+export function findProtectedPendingAdmissionUnpackJobs(
+  db: DatabaseSync,
+  candidateJobIds: ReadonlySet<number>
+): Map<number, string> {
+  const protectedByPlanId = new Map<number, string>();
+  if (candidateJobIds.size === 0) {
+    return protectedByPlanId;
+  }
+
+  const hasPlans = tableExists(db, 'archive_local_admission_plans');
+  const hasItems = tableExists(db, 'archive_local_admission_items');
+  const hasWebBatches = tableExists(db, 'local_admission_web_batches');
+  const itemStatesByPlan = new Map<string, Map<string, string>>();
+  const loadItemStates = (planId: string): Map<string, string> => {
+    const cached = itemStatesByPlan.get(planId);
+    if (cached) return cached;
+    const map = new Map<string, string>();
+    if (hasItems) {
+      const rows = db
+        .prepare('SELECT item_key, state FROM archive_local_admission_items WHERE plan_id = ?')
+        .all(planId) as Array<{ item_key: string; state: string }>;
+      for (const row of rows) {
+        map.set(String(row.item_key), String(row.state));
+      }
+    }
+    itemStatesByPlan.set(planId, map);
+    return map;
+  };
+
+  const inspectPlanPayload = (planId: string, payloadJson: string, isUnfinishedWebBatch: boolean): void => {
+    let parsed: { items?: Array<{ key?: unknown; upstreamOrigin?: { unpackJobId?: unknown } }> };
+    try {
+      parsed = JSON.parse(payloadJson) as {
+        items?: Array<{ key?: unknown; upstreamOrigin?: { unpackJobId?: unknown } }>;
+      };
+    } catch {
+      return;
+    }
+    if (!Array.isArray(parsed?.items)) return;
+    const states = loadItemStates(planId);
+    for (const item of parsed.items) {
+      const rawJobId = item?.upstreamOrigin?.unpackJobId;
+      const jobId = typeof rawJobId === 'number' ? rawJobId : Number(rawJobId);
+      if (!Number.isSafeInteger(jobId) || !candidateJobIds.has(jobId) || protectedByPlanId.has(jobId)) {
+        continue;
+      }
+      const key = typeof item.key === 'string' ? item.key : '';
+      const state = key ? states.get(key) : undefined;
+      const isMovedOrIndexed = state === 'move_intent' || state === 'files_verified' || state === 'indexed';
+      const isTerminal = state === 'completed' || state === 'skipped' || state === 'deferred';
+      if (isMovedOrIndexed || (isUnfinishedWebBatch && !isTerminal)) {
+        protectedByPlanId.set(jobId, planId);
+      }
+    }
+  };
+
+  const seenPlanIds = new Set<string>();
+  const unfinishedBatchIds = new Set<string>();
+  if (hasWebBatches) {
+    const unfinishedRows = db
+      .prepare(
+        `SELECT id, confirmed_json
+         FROM local_admission_web_batches
+         WHERE state IN ('queued', 'running', 'needs_review', 'failed')`
+      )
+      .all() as Array<{ id: string; confirmed_json: string | null }>;
+    for (const row of unfinishedRows) {
+      const batchId = String(row.id);
+      unfinishedBatchIds.add(batchId);
+      if (row.confirmed_json) {
+        seenPlanIds.add(batchId);
+        inspectPlanPayload(batchId, row.confirmed_json, true);
+      }
+    }
+  }
+
+  if (hasPlans && hasItems) {
+    const planRows = db
+      .prepare(
+        `SELECT DISTINCT p.plan_id, p.payload_json
+         FROM archive_local_admission_plans p
+         JOIN archive_local_admission_items i ON i.plan_id = p.plan_id
+         WHERE i.state IN ('move_intent', 'files_verified', 'indexed')
+           ${
+             hasWebBatches
+               ? `OR EXISTS (
+                    SELECT 1 FROM local_admission_web_batches b
+                    WHERE b.id = p.plan_id AND b.state IN ('queued', 'running', 'needs_review', 'failed')
+                  )`
+               : ''
+           }`
+      )
+      .all() as Array<{ plan_id: string; payload_json: string }>;
+    for (const row of planRows) {
+      const planId = String(row.plan_id);
+      const isUnfinished = unfinishedBatchIds.has(planId);
+      if (!seenPlanIds.has(planId) || !isUnfinished) {
+        seenPlanIds.add(planId);
+        inspectPlanPayload(planId, row.payload_json, isUnfinished);
+      }
+    }
+  }
+
+  return protectedByPlanId;
+}
+
 function deriveCleanupView(
   cleanupStatus: UpstreamUnpackCleanupStatus,
   cleanupError: string | null
@@ -930,6 +1061,16 @@ function deriveCleanupView(
   }
 
   if (cleanupStatus === 'recycled') {
+    if (isManualCleanupAcknowledgedError(cleanupError)) {
+      return {
+        cleanupOutcome: 'manual_acknowledged',
+        sourceArchiveRecycledByTask: false,
+        cleanupTargets: {
+          sourceArchive: marker?.sourceArchive ?? 'completed',
+          processingDir: marker?.processingDir ?? 'completed'
+        }
+      };
+    }
     const alreadyAbsent =
       marker?.sourceArchive === 'already_absent' || isSourceArchiveAlreadyAbsentError(cleanupError);
     if (alreadyAbsent) {
@@ -2709,6 +2850,137 @@ export class SafeArchiveUnpacker {
           .run(persistedError, doneAt, jobId);
       });
     }
+
+    invalidateUpstreamRadarCache();
+    return this.getJob(jobId)!;
+  }
+
+  /**
+   * Audited escape hatch for stale/orphaned `'unpacked'` jobs whose waiting directory was manually
+   * moved, edited, skipped, or belongs to another volume (never deletes any disk files).
+   * Transitions the unpack job to `'cancelled'` (`STALE_UNPACK_DISMISSED`), syncs any linked
+   * `'unpacked'` staging task to `'cancelled'`, refreshes its parent batch status, and invalidates radar cache.
+   */
+  dismissStaleUnpackedJob(jobId: number, options?: { reason?: string }): UpstreamUnpackJobView {
+    const reasonText =
+      (options?.reason?.trim() || '已人工归档失效或不再通过解包台自动核销的解包记录（未删除任何磁盘文件）。').slice(
+        0,
+        300
+      );
+    const now = new Date().toISOString();
+    runInWriteTransaction(this.db, 'upstream_unpack_dismiss_stale', () => {
+      const row = this.db
+        .prepare('SELECT id, status, staging_task_id, creator_id FROM upstream_unpack_jobs WHERE id = ?')
+        .get(jobId) as
+        | { id: number; status: UpstreamUnpackJobStatus; staging_task_id: number | null; creator_id: number }
+        | undefined;
+      if (!row) {
+        throw new SafeArchiveUnpackError(`解包任务 #${jobId} 不存在。`, 'UNPACK_JOB_NOT_FOUND', 404);
+      }
+      if (row.status !== 'unpacked') {
+        throw new SafeArchiveUnpackError(
+          `解包任务 #${jobId} 当前状态为 ${row.status}，仅支持归档待入库（unpacked）记录。`,
+          'UNPACK_JOB_NOT_DISMISSIBLE',
+          409
+        );
+      }
+      if (tableExists(this.db, 'local_admission_web_batches')) {
+        const activeBatch = this.db
+          .prepare(
+            `SELECT id FROM local_admission_web_batches
+             WHERE creator_id = ? AND state IN ('queued', 'running')
+             LIMIT 1`
+          )
+          .get(row.creator_id) as { id: string } | undefined;
+        if (activeBatch) {
+          throw new SafeArchiveUnpackError(
+            `该博主存在执行中的本地入库批次（${activeBatch.id}），请等待完成后再归档解包记录。`,
+            'ADMISSION_IN_PROGRESS',
+            409
+          );
+        }
+      }
+      const protectedPlanId = findProtectedPendingAdmissionUnpackJobs(this.db, new Set([jobId])).get(jobId);
+      if (protectedPlanId) {
+        throw new SafeArchiveUnpackError(
+          `解包记录 #${jobId} 已被未完成的已确认本地入库计划（${protectedPlanId}）持有（可能已移入图库等待续跑），禁止归档；请先前往本地入库恢复或完成该计划。`,
+          'ADMISSION_IN_PROGRESS',
+          409
+        );
+      }
+
+      this.db
+        .prepare(
+          `UPDATE upstream_unpack_jobs
+           SET status = 'cancelled',
+               error_code = 'STALE_UNPACK_DISMISSED',
+               error_detail = ?,
+               updated_at = ?
+           WHERE id = ? AND status = 'unpacked'`
+        )
+        .run(reasonText, now, jobId);
+
+      if (row.staging_task_id !== null && tableExists(this.db, 'upstream_staging_tasks')) {
+        const taskRow = this.db
+          .prepare('SELECT id, batch_id, status FROM upstream_staging_tasks WHERE id = ?')
+          .get(row.staging_task_id) as { id: number; batch_id: string; status: string } | undefined;
+        if (taskRow && taskRow.status === 'unpacked') {
+          this.db
+            .prepare(
+              `UPDATE upstream_staging_tasks
+               SET status = 'cancelled',
+                   last_error = ?,
+                   updated_at = ?
+               WHERE id = ? AND status = 'unpacked'`
+            )
+            .run(`STALE_UNPACK_DISMISSED: ${reasonText}`.slice(0, 500), now, taskRow.id);
+          refreshUpstreamStagingBatchStatusInTx(this.db, taskRow.batch_id, now);
+        }
+      }
+    });
+
+    invalidateUpstreamRadarCache();
+    return this.getJob(jobId)!;
+  }
+
+  /**
+   * Audited escape hatch for un-retryable cleanup failures (e.g. `SOURCE_ARCHIVE_IDENTITY_MISMATCH`,
+   * `RECYCLE_PATH_OUTSIDE_ALLOWED_ROOT`, `SOURCE_ARCHIVE_IDENTITY_EVIDENCE_MISSING`).
+   * Never touches disk; marks cleanup acknowledged so the persistent red alert clears cleanly.
+   */
+  acknowledgeCleanupFailure(jobId: number, options?: { reason?: string }): UpstreamUnpackJobView {
+    const reasonText = (
+      options?.reason?.trim() || '管理员已确认保留现文件或手工清理原压缩包，关闭回收失败告警。'
+    ).slice(0, 300);
+    const detail = `${MANUAL_CLEANUP_ACKNOWLEDGED_CODE}: ${reasonText}`;
+    const now = new Date().toISOString();
+
+    runInWriteTransaction(this.db, 'upstream_unpack_acknowledge_cleanup', () => {
+      const row = this.db
+        .prepare('SELECT id, status, cleanup_status FROM upstream_unpack_jobs WHERE id = ?')
+        .get(jobId) as
+        | { id: number; status: UpstreamUnpackJobStatus; cleanup_status: UpstreamUnpackCleanupStatus }
+        | undefined;
+      if (!row) {
+        throw new SafeArchiveUnpackError(`解包任务 #${jobId} 不存在。`, 'UNPACK_JOB_NOT_FOUND', 404);
+      }
+      if (row.status !== 'ingested' || row.cleanup_status !== 'failed') {
+        throw new SafeArchiveUnpackError(
+          `解包任务 #${jobId} 当前状态（${row.status}/${row.cleanup_status}）不需要人工确认回收失败。`,
+          'CLEANUP_NOT_FAILED',
+          409
+        );
+      }
+      this.db
+        .prepare(
+          `UPDATE upstream_unpack_jobs
+           SET cleanup_status = 'recycled',
+               cleanup_error = ?,
+               updated_at = ?
+           WHERE id = ? AND status = 'ingested' AND cleanup_status = 'failed'`
+        )
+        .run(detail, now, jobId);
+    });
 
     invalidateUpstreamRadarCache();
     return this.getJob(jobId)!;

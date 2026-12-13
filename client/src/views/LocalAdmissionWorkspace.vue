@@ -53,7 +53,15 @@
             其中 {{ unpackedBlockedGroups.length }} 位博主已归属其他存储卷（{{ unpackedBlockedGroups.map(g => `${g.creatorName}→${g.owningVolumeName || '其他卷'}`).join('、') }}），一键核对将自动跳过以避免跨卷冲突。
           </p>
           <p v-if="unpackedReady.staleJobCount > 0" class="hint unpacked-ready-note" data-test="unpacked-ready-stale-note">
-            另有 {{ unpackedReady.staleJobCount }} 条历史解包记录对应目录已不在当前等待区（可能已移动或清理），已自动忽略。
+            另有 {{ unpackedReady.staleJobCount }} 条历史解包记录对应目录已不在当前等待区或落盘证明已失效（可能已移动、手工入库或清理），已自动忽略。
+            <button
+              v-if="unpackedReady.staleJobIds?.length"
+              type="button"
+              class="link-btn"
+              data-test="dismiss-stale-unpacked-btn"
+              :disabled="busy || loading"
+              @click="dismissStaleUnpackedReadyJobs"
+            >一键归档失效记录 ({{ unpackedReady.staleJobIds.length }})</button>
           </p>
         </div>
         <button
@@ -260,7 +268,14 @@
       <section v-if="!active&&collection.state!=='draft'" class="panel" aria-label="本批剩余项与目录收尾">
         <div v-if="upstreamFulfillmentSummary" class="upstream-fulfillment-receipt" role="status" data-test="upstream-fulfillment-receipt">
           <strong>追更闭环回执</strong>
-          <span>本批已完成 {{ upstreamFulfillmentSummary.totalCompleted }} 套来自「{{ upstreamFulfillmentSummary.sources.join(' / ') }}」的解包图集<template v-if="upstreamFulfillmentSummary.fulfilledEntryCount > 0">，已自动核销 {{ upstreamFulfillmentSummary.fulfilledEntryCount }} 条追更雷达缺口</template>；对应原压缩包已转入回收站（如有个别回收失败可在「转存与解包」顶部告警条重试）。</span>
+          <span>
+            <template v-if="upstreamFulfillmentSummary.totalCompleted > 0">
+              本批已完成 {{ upstreamFulfillmentSummary.totalCompleted }} 套来自「{{ upstreamFulfillmentSummary.sources.join(' / ') }}」的解包图集<template v-if="upstreamFulfillmentSummary.fulfilledEntryCount > 0">，已自动核销 {{ upstreamFulfillmentSummary.fulfilledEntryCount }} 条追更雷达缺口</template><template v-if="upstreamFulfillmentSummary.unfulfilledEntryCount > 0">，{{ upstreamFulfillmentSummary.fulfilledEntryCount > 0 ? '另有' : '其中' }} {{ upstreamFulfillmentSummary.unfulfilledEntryCount }} 套暂未自动核销雷达（可能存在活跃来源下载任务、撤销绑定、跨作品绑定冲突或待人工核对）</template>；{{ upstreamFulfillmentSummary.cleanupSummaryText }}。
+            </template>
+            <template v-if="upstreamFulfillmentSummary.strippedOriginCount > 0">
+              <template v-if="upstreamFulfillmentSummary.totalCompleted > 0"> </template>另有 {{ upstreamFulfillmentSummary.strippedOriginCount }} 套因目录落盘证明不匹配或存在同名解包记录冲突，已按纯本地目录收录并保留原压缩包与上游雷达条目供人工核对。
+            </template>
+          </span>
         </div>
         <div v-if="step3UnpackedReadyCount > 0" class="unpacked-ready-shortcut" role="status" data-test="step3-unpacked-ready-shortcut">
           <span>等待区还有 <strong>{{ step3UnpackedReadyCount }}</strong> 套刚解包完成的图集待入库</span>
@@ -305,6 +320,7 @@ import AdmissionErrorNotice from '../components/AdmissionErrorNotice.vue';
 import { admissionExecutionSummary, admissionItemPhase, admissionQueueNotice } from '../utils/admission-execution-display';
 
 import * as api from '../api/local-admission';
+import { dismissStaleUpstreamUnpackJob } from '../api/upstream-radar';
 import { updateStorageVolume } from '../api/storage-volumes';
 import { RequestError } from '../api/http';
 import { carryRefreshedChoices,clearAdmissionDraft,lastAdmissionCollection,rememberAdmissionCollection,restoreAdmissionDraft,saveAdmissionDraft } from '../utils/admission-navigation';
@@ -391,18 +407,91 @@ const unpackedReadyPlan=computed(()=>{
   return {scopes,dirCount,skippedCrossVolume,skippedDuplicateCreator,truncatedCreators,truncatedDirs};
 });
 const step3UnpackedReadyCount=computed(()=>{
-  if(sharedAdmissionPipelineState.hasSummary)return sharedAdmissionPipelineState.unpackedReadyCount;
   const summary=!workspaceUnpackedStale.value?workspace.value?.unpackedReadySummary:null;
+  if(summary&&!summary.onOtherVolume){
+    return summary.dirCount;
+  }
+  if(sharedAdmissionPipelineState.hasSummary)return sharedAdmissionPipelineState.unpackedReadyCount;
   if(!summary)return 0;
   return summary.onOtherVolume?summary.pendingJobCount:summary.dirCount;
 });
 const upstreamFulfillmentSummary=computed(()=>{
   if(!collection.value||collection.value.state==='draft'||active.value)return null;
-  const completedItems=allEntries.value.map(entry=>entry.item).filter(item=>item.state==='completed'&&Boolean(item.upstreamOrigin));
-  if(!completedItems.length)return null;
-  const fulfilledEntryCount=completedItems.filter(item=>item.upstreamOrigin?.entryId!=null).length;
-  const sources=Array.from(new Set(completedItems.map(item=>item.upstreamOrigin!.source).filter(Boolean)));
-  return {totalCompleted:completedItems.length,fulfilledEntryCount,sources};
+  const completed=allEntries.value.map(entry=>entry.item).filter(item=>item.state==='completed');
+  const originItems=completed.filter(item=>Boolean(item.upstreamOrigin));
+  const strippedOriginCount=completed.filter(item=>!item.upstreamOrigin&&Boolean(item.upstreamOriginNotice)).length;
+  if(!originItems.length&&strippedOriginCount===0)return null;
+  let fulfilledEntryCount=0;
+  let unfulfilledEntryCount=0;
+  let cleanupFailedCount=0;
+  let pendingCleanupCount=0;
+  let recycledCount=0;
+  let alreadyAbsentCount=0;
+  let manualAckCount=0;
+  let retainedSourceCount=0;
+  let legacyNoOutcomeCount=0;
+  for(const item of originItems){
+    const hasEntry=item.upstreamOrigin?.entryId!=null;
+    if(item.upstreamOutcome){
+      if(hasEntry&&item.upstreamOutcome.fulfilled)fulfilledEntryCount+=1;
+      else if(hasEntry&&!item.upstreamOutcome.fulfilled)unfulfilledEntryCount+=1;
+      const outcome=item.upstreamOutcome.cleanupOutcome;
+      if(item.upstreamOutcome.cleanupStatus==='failed'||outcome==='failed'){
+        cleanupFailedCount+=1;
+      }else if(outcome==='already_absent'){
+        alreadyAbsentCount+=1;
+      }else if(outcome==='manual_acknowledged'){
+        manualAckCount+=1;
+      }else if(outcome==='recycled'||item.upstreamOutcome.recycled){
+        recycledCount+=1;
+      }else if(item.upstreamOutcome.jobStatus==='ingested'&&(item.upstreamOutcome.cleanupStatus==='pending'||item.upstreamOutcome.cleanupStatus==='not_ready')){
+        pendingCleanupCount+=1;
+      }else{
+        retainedSourceCount+=1;
+      }
+    }else{
+      if(hasEntry)fulfilledEntryCount+=1;
+      legacyNoOutcomeCount+=1;
+    }
+  }
+  const cleanupSegments:string[]=[];
+  if(cleanupFailedCount>0){
+    cleanupSegments.push(`有 ${cleanupFailedCount} 个原压缩包回收失败（请前往「转存与解包」顶部告警条重试或确认已手工处理）`);
+  }
+  if(pendingCleanupCount>0){
+    cleanupSegments.push(`${pendingCleanupCount} 个原压缩包正在等待/执行回收`);
+  }
+  if(recycledCount>0){
+    cleanupSegments.push(`${recycledCount} 个原压缩包已转入回收站`);
+  }
+  if(alreadyAbsentCount>0){
+    cleanupSegments.push(`${alreadyAbsentCount} 个原压缩包清理前已不存在（已归档记录，未触发删除）`);
+  }
+  if(manualAckCount>0){
+    cleanupSegments.push(`${manualAckCount} 个原压缩包已确认手工处理完成`);
+  }
+  if(retainedSourceCount>0){
+    cleanupSegments.push(`${retainedSourceCount} 个原压缩包保留在原始包区供核对（未触发回收）`);
+  }
+  if(legacyNoOutcomeCount>0&&cleanupSegments.length===0){
+    cleanupSegments.push('对应原压缩包已转入回收站（如有个别回收失败可在「转存与解包」顶部告警条重试）');
+  }
+  const cleanupSummaryText=cleanupSegments.join('；');
+  const sources=Array.from(new Set(originItems.map(item=>item.upstreamOrigin!.source).filter(Boolean)));
+  return {
+    totalCompleted:originItems.length,
+    fulfilledEntryCount,
+    unfulfilledEntryCount,
+    cleanupFailedCount,
+    pendingCleanupCount,
+    recycledCount,
+    alreadyAbsentCount,
+    manualAckCount,
+    retainedSourceCount,
+    cleanupSummaryText,
+    strippedOriginCount,
+    sources
+  };
 });
 function closeReviewPanel(){reviewPanel.value=null;}
 function changeReviewItem(_row:ReviewRow){invalidateConfirmation();}
@@ -579,6 +668,28 @@ function restorePending(){if(!collection.value)return;try{const value:unknown=JS
 async function loadWorkspace(volumeId?:number){const current=generation,request=++workspaceRequest;seenPipelineDirtyVersion=getAdmissionPipelineDirtyVersion('local');loading.value=true;error.value='';workspaceReadError.value='';creatorFilter.value='all';try{const result=volumeId!==undefined?await api.fetchAdmissionWorkspace(volumeId):await api.fetchAdmissionWorkspace();if(current!==generation||request!==workspaceRequest||disposed)return;workspace.value=result;workspaceUnpackedStale.value=false;waitingRoot.value=result.waitingRoot;if(result.volumes&&result.volumes.length>0){selectedVolumeId.value=result.activeVolumeId??result.volumes.find(v=>v.isDefaultIngestTarget)?.id??result.volumes[0]!.id;}else{selectedVolumeId.value=null;}for(const key of Object.keys(choices))delete choices[key];for(const folder of result.items){const match=folder.matches.length===1?folder.matches[0]:null;choices[folder.name]={selected:false,creator:match?{id:match.creatorId,name:match.creatorName,aliases:[],...(match.owningVolumeId!=null?{owningVolumeId:match.owningVolumeId,owningVolumeName:match.owningVolumeName??null,owningVolumeCanDirectWebIngest:match.owningVolumeCanDirectWebIngest??null,owningVolumeDisabledReason:match.owningVolumeDisabledReason??null}:{})}:null,available:[],directories:[],sourceEvidenceId:null,loading:false,error:'',request:0,dirSearch:'',dirStatusFilter:'all',scopeExpanded:false};}}catch(cause){if(current===generation&&request===workspaceRequest&&!disposed){workspaceReadError.value=cause instanceof Error?cause.message:'等待区读取失败';error.value=workspaceReadError.value;}}finally{if(current===generation&&request===workspaceRequest)loading.value=false;}}
 async function onTargetVolumeChange(){if(busy.value||selectedVolumeId.value==null)return;const nextVolId=selectedVolumeId.value;if(workspace.value){workspace.value={...workspace.value,activeVolumeId:nextVolId,items:[],waitingRoot:''};}for(const key of Object.keys(choices))delete choices[key];waitingRoot.value='';workspaceReadError.value='';error.value='';await loadWorkspace(nextVolId);}
 async function switchToPrimaryForUnpacked(){if(busy.value||loading.value||!unpackedReady.value)return;selectedVolumeId.value=unpackedReady.value.targetVolumeId;await onTargetVolumeChange();}
+async function dismissStaleUnpackedReadyJobs(){
+  const ids=unpackedReady.value?.staleJobIds??[];
+  if(busy.value||loading.value||!ids.length)return;
+  const current=generation;
+  busy.value=true;error.value='';notice.value='';
+  let dismissed=0,failed=0;
+  try{
+    for(const jobId of ids){
+      if(current!==generation||disposed)return;
+      try{await dismissStaleUpstreamUnpackJob(jobId);dismissed+=1;}
+      catch{failed+=1;}
+    }
+    if(current!==generation||disposed)return;
+    await loadWorkspace(selectedVolumeId.value??undefined);
+    notifyAdmissionPipelineUpdated({sourceTab:'local',reason:'stale-unpack-dismissed'});
+    notice.value=failed>0
+      ? `已归档 ${dismissed} 条失效解包记录，另有 ${failed} 条未能归档（可能存在关联进行中批次）。`
+      : `已归档 ${dismissed} 条失效解包记录，等待区提示与入库角标已同步更新（未删除任何磁盘文件）。`;
+  }finally{
+    if(current===generation&&!disposed)busy.value=false;
+  }
+}
 async function selectAndPreviewUnpackedReady(){
   if(busy.value||loading.value||activeVolumeDisabledReason.value)return;
   const plan=unpackedReadyPlan.value;
@@ -712,6 +823,9 @@ async function openCollection(id:string,previous?:RepreviewEntry[],prefetched?:A
       for(const entry of restored){contexts[entry.batchId].actions[entry.key]=entry.action;if(entry.work)contexts[entry.batchId].works[entry.key]=entry.work;}
       restorePending();
       if(!pending.value)selectSafe(new Set(restored.map(entry=>`${entry.batchId}:${entry.key}`)));
+      if(reviewEntries.value.length>0&&reviewEntries.value.filter(needsAttention).length===0&&selectedCount.value>0){
+        reviewFilter.value='selected';
+      }
     }else {setPending(null);clearAdmissionDraft(id);}
     rememberAdmissionCollection(id);saveDraft();
     await router.replace({query:admissionScopeQuery(route.query,{collection:id}),hash:typeof route.query.collection==='string'&&route.query.collection!==id?'':route.hash});pollFailures=0;schedulePoll();
@@ -881,7 +995,33 @@ watch(()=>[route.query.collection,route.query.from] as const,async ([id,from])=>
   else if(id===undefined){
     if(startingNew)return;
     const remembered=lastAdmissionCollection();
-    if(remembered){if(remembered!==collection.value?.id)await openCollection(remembered);else await router.replace({query:admissionScopeQuery(route.query,{collection:remembered}),hash:route.hash});}
+    if(remembered){
+      if(remembered!==collection.value?.id){
+        if(sharedAdmissionPipelineState.hasSummary&&sharedAdmissionPipelineState.unpackedReadyCount>0){
+          const current=++generation;
+          try{
+            const inspected=await api.fetchAdmissionCollection(remembered);
+            if(current!==generation||disposed||!routeCurrent.value)return;
+            if(inspected.state==='completed'){
+              rememberAdmissionCollection(null);
+              await loadWorkspace();
+              return;
+            }
+            await openCollection(remembered,undefined,inspected);
+          }catch{
+            if(current!==generation||disposed)return;
+            await openCollection(remembered);
+          }
+        }else{
+          await openCollection(remembered);
+        }
+      }else if(collection.value?.state==='completed'&&sharedAdmissionPipelineState.hasSummary&&sharedAdmissionPipelineState.unpackedReadyCount>0){
+        rememberAdmissionCollection(null);
+        await startNew();
+      }else{
+        await router.replace({query:admissionScopeQuery(route.query,{collection:remembered}),hash:route.hash});
+      }
+    }
     else if(collection.value)await startNew();
     else if(!workspace.value)await loadWorkspace();
   }

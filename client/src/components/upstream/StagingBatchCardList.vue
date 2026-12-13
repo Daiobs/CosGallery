@@ -146,6 +146,46 @@
           <span class="text-muted">单条移出后会自动更新批次状态与追更红点</span>
         </div>
 
+        <!-- Batch Unresolved-Intent Controls when > 1 unresolved tasks exist in this batch -->
+        <div
+          v-if="batchUnresolvedIntentTaskIds(batch).length > 1"
+          class="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[0.72rem] text-amber-900 dark:text-amber-200"
+          :data-test="`batch-unresolved-intent-bulk-${batch.id}`"
+        >
+          <span>
+            本批共有 {{ Math.max(unresolvedIntentCount(batch), batchUnresolvedIntentTaskIds(batch).length) }} 条待核对转存意图<template v-if="unresolvedIntentCount(batch) > batchUnresolvedIntentTaskIds(batch).length">（当前批量处理前 {{ batchUnresolvedIntentTaskIds(batch).length }} 条）</template>，核实百度网盘后可批量处置：
+          </span>
+          <div class="flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              class="btn-ghost px-2 py-0.5 text-[0.7rem] font-semibold text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300"
+              :disabled="working"
+              :data-test="`resolve-intent-batch-staged-${batch.id}`"
+              @click="!working && $emit('resolve-intent-tasks', { taskIds: batchUnresolvedIntentTaskIds(batch), resolution: 'mark_staged' })"
+            >
+              全部标为已转存 ({{ batchUnresolvedIntentTaskIds(batch).length }})
+            </button>
+            <button
+              type="button"
+              class="btn-ghost px-2 py-0.5 text-[0.7rem] font-semibold text-amber-800 hover:bg-amber-500/10 dark:text-amber-200"
+              :disabled="working"
+              :data-test="`resolve-intent-batch-requeue-${batch.id}`"
+              @click="!working && $emit('resolve-intent-tasks', { taskIds: batchUnresolvedIntentTaskIds(batch), resolution: 'confirm_not_saved_requeue' })"
+            >
+              全部重排待转存
+            </button>
+            <button
+              type="button"
+              class="btn-ghost px-2 py-0.5 text-[0.7rem] font-semibold text-red-600 hover:bg-red-500/10 dark:text-red-400"
+              :disabled="working"
+              :data-test="`resolve-intent-batch-cancel-${batch.id}`"
+              @click="!working && $emit('resolve-intent-tasks', { taskIds: batchUnresolvedIntentTaskIds(batch), resolution: 'confirm_cancel' })"
+            >
+              全部移出本批
+            </button>
+          </div>
+        </div>
+
         <!-- Always show failed tasks immediately (and up to 5 non-failed when total <= 5) -->
         <div
           v-for="task in primaryAttentionTasks(batch)"
@@ -185,6 +225,14 @@
               </span>
               <span class="truncate text-muted">{{ task.title }}</span>
             </div>
+            <p
+              v-if="task.hasUnresolvedSaveIntent"
+              class="m-0 text-[0.68rem] text-amber-800 dark:text-amber-200"
+              :data-test="`attention-task-intent-meta-${task.taskId}`"
+            >
+              预期云端文件：<code>{{ task.expectedRemoteFilename }}</code>
+              <template v-if="task.intentAt"> · 意图登记时间：{{ formatDateShort(task.intentAt) }}</template>
+            </p>
             <p
               v-if="task.lastError"
               class="m-0 break-all font-mono text-[0.7rem] text-red-700 dark:text-red-300"
@@ -287,6 +335,14 @@
                   </span>
                   <span class="truncate text-muted">{{ task.title }}</span>
                 </div>
+                <p
+                  v-if="task.hasUnresolvedSaveIntent"
+                  class="m-0 text-[0.68rem] text-amber-800 dark:text-amber-200"
+                  :data-test="`attention-task-intent-meta-${task.taskId}`"
+                >
+                  预期云端文件：<code>{{ task.expectedRemoteFilename }}</code>
+                  <template v-if="task.intentAt"> · 意图登记时间：{{ formatDateShort(task.intentAt) }}</template>
+                </p>
               </div>
               <div
                 v-if="task.hasUnresolvedSaveIntent"
@@ -370,6 +426,16 @@
           >
             插件密钥设置 ↗
           </RouterLink>
+          <button
+            v-else-if="nextStepHint(batch).action === 'release-stuck'"
+            type="button"
+            class="btn-primary px-2.5 py-1 text-xs"
+            :disabled="working"
+            :data-test="`batch-card-release-stuck-btn-${batch.id}`"
+            @click="!working && $emit('release-stuck-batch', batch.id)"
+          >
+            释放已过期卡住任务 ({{ expiredClaimedCount(batch) }})
+          </button>
           <button
             v-else-if="nextStepHint(batch).action === 'retry'"
             type="button"
@@ -464,6 +530,7 @@ import type {
 } from '../../api/upstream-radar';
 import {
   batchStatusLabel,
+  formatDateShort,
   type BatchUnpackProgressState,
   type LiveStagingArchiveItem
 } from '../../utils/upstream-radar-formatters';
@@ -482,6 +549,7 @@ defineEmits<{
   (e: 'cancel-batch', batchId: string): void;
   (e: 'cancel-task', taskId: number): void;
   (e: 'resolve-intent-task', payload: { taskId: number; resolution: UnresolvedIntentResolution }): void;
+  (e: 'resolve-intent-tasks', payload: { taskIds: number[]; resolution: UnresolvedIntentResolution }): void;
   (e: 'scan-inbox'): void;
   (e: 'unpack-all', batchId: string): void;
   (e: 'stop-batch-unpack'): void;
@@ -580,6 +648,12 @@ function batchAttentionTasks(batch: UpstreamStagingBatchView): UpstreamStagingAt
   return batch.attentionTasks ?? [];
 }
 
+function batchUnresolvedIntentTaskIds(batch: UpstreamStagingBatchView): number[] {
+  return batchAttentionTasks(batch)
+    .filter((t) => Boolean(t.hasUnresolvedSaveIntent))
+    .map((t) => t.taskId);
+}
+
 function trueAttentionTotal(batch: UpstreamStagingBatchView): number {
   return batch.counts.failed + batch.counts.pending + batch.counts.claimed;
 }
@@ -676,7 +750,7 @@ function buildBatchSteps(batch: UpstreamStagingBatchView) {
 
 function nextStepHint(batch: UpstreamStagingBatchView): {
   message: string;
-  action: 'stop' | 'bridge-settings' | 'retry' | 'scan' | 'unpack' | 'local-admission' | 'none';
+  action: 'stop' | 'bridge-settings' | 'release-stuck' | 'retry' | 'scan' | 'unpack' | 'local-admission' | 'none';
 } {
   const isBatchActiveUnpacking =
     Boolean(props.batchUnpackProgress?.active) &&
@@ -710,6 +784,18 @@ function nextStepHint(batch: UpstreamStagingBatchView): {
       return {
         message: `本批 ${batch.counts.failed} 条任务均转存失败，请查看上方失败原因后点击重试或移出。`,
         action: 'retry'
+      };
+    }
+    if (batch.counts.pending === 0 && expiredClaimedCount(batch) > 0 && unresolvedIntentCount(batch) === 0) {
+      return {
+        message: `本批有 ${expiredClaimedCount(batch)} 条插件领取已超时卡住（未登记云端转存意图），可安全释放后重新转存。`,
+        action: 'release-stuck'
+      };
+    }
+    if (batch.counts.pending === 0 && unresolvedIntentCount(batch) > 0 && retryableFailedCount(batch) === 0) {
+      return {
+        message: `本批有 ${unresolvedIntentCount(batch)} 条任务已登记云端转存意图等待人工核对，请核实百度网盘后在上方明细处置。`,
+        action: 'none'
       };
     }
     return {

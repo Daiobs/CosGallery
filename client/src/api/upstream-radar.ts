@@ -182,6 +182,7 @@ export interface UpstreamPendingFeedEntry {
   stagingStatus: string | null;
   stagingBatchId: string | null;
   isUpstreamPlaceholder: boolean;
+  orderCollision?: boolean;
 }
 
 export interface UpstreamPendingFeedCreatorGroup {
@@ -808,6 +809,14 @@ export interface UpstreamUnpackScanResult {
   ignoredItems: Array<{ relativePath: string; reason: string }>;
 }
 
+export type UpstreamUnpackCleanupOutcome =
+  | 'not_ready'
+  | 'pending'
+  | 'recycled'
+  | 'already_absent'
+  | 'manual_acknowledged'
+  | 'failed';
+
 export interface UpstreamUnpackJobView {
   id: number;
   stagingTaskId: number | null;
@@ -827,6 +836,8 @@ export interface UpstreamUnpackJobView {
   waitingWorkDirName: string | null;
   status: 'queued' | 'unpacking' | 'unpacked' | 'ingested' | 'failed' | 'cancelled';
   cleanupStatus: 'not_ready' | 'pending' | 'recycled' | 'failed';
+  cleanupOutcome?: UpstreamUnpackCleanupOutcome;
+  sourceArchiveRecycledByTask?: boolean;
   errorCode: string | null;
   errorDetail: string | null;
   cleanupError: string | null;
@@ -1051,5 +1062,27 @@ export async function retryUpstreamUnpackCleanup(jobId: number): Promise<{ job: 
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: '{}'
+  });
+}
+
+export async function dismissStaleUpstreamUnpackJob(
+  jobId: number,
+  reason?: string
+): Promise<{ job: UpstreamUnpackJobView }> {
+  return requestJson(`/api/admin/upstream-radar/unpack/jobs/${jobId}/dismiss-stale`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(reason ? { reason } : {})
+  });
+}
+
+export async function acknowledgeUpstreamCleanupFailure(
+  jobId: number,
+  reason?: string
+): Promise<{ job: UpstreamUnpackJobView }> {
+  return requestJson(`/api/admin/upstream-radar/unpack/jobs/${jobId}/acknowledge-cleanup`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(reason ? { reason } : {})
   });
 }

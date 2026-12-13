@@ -23,6 +23,9 @@
           <div v-if="item.upstreamOrigin" class="upstream-origin-badge" data-test="admission-upstream-origin-badge">
             来自 {{ item.upstreamOrigin.source }} · {{ item.upstreamOrigin.sourceOrder != null ? `NO.${String(item.upstreamOrigin.sourceOrder).padStart(3, '0')}` : '上游解包' }} · 入库后自动核销雷达
           </div>
+          <p v-else-if="item.upstreamOriginNotice" class="warning upstream-origin-notice" data-test="admission-upstream-origin-notice">
+            {{ item.upstreamOriginNotice }}
+          </p>
           <h3>{{ item.displayTitle }}</h3>
           <p class="path">{{ item.sourceRelativePath }}</p>
         </div>

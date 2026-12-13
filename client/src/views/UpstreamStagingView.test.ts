@@ -25,7 +25,9 @@ const apiMocks = vi.hoisted(() => ({
   executeUpstreamUnpackItem: vi.fn(),
   executeUpstreamUnpackBatch: vi.fn(),
   fetchUpstreamUnpackJobs: vi.fn(),
-  retryUpstreamUnpackCleanup: vi.fn()
+  retryUpstreamUnpackCleanup: vi.fn(),
+  dismissStaleUpstreamUnpackJob: vi.fn(),
+  acknowledgeUpstreamCleanupFailure: vi.fn()
 }));
 
 vi.mock('../api/upstream-radar', () => apiMocks);
@@ -2085,5 +2087,219 @@ describe('UpstreamStagingView', () => {
     await flushPromises();
     expect((wrapper2.get('[data-test="manual-entry-select"]').element as HTMLSelectElement).value).toBe('0');
     wrapper2.unmount();
+  });
+
+  it('Post-PR54 RSI PR 2: supports manual cleanup acknowledgment, stale unpack dismissal, already_absent toast, localized labels, and batch unresolved-intent controls', async () => {
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({
+      batches: [
+        {
+          id: '2026-12-13-intent-bulk',
+          cloudRootPath: '/cos待入库总汇',
+          topologyMode: 'batch_flat_source',
+          localUnpackInboxRoot: 'R:\\cos原始压缩包',
+          maxCreators: 50,
+          creatorCount: 1,
+          creators: [],
+          status: 'staging',
+          counts: {
+            total: 2,
+            pending: 0,
+            claimed: 0,
+            staged: 0,
+            downloaded: 0,
+            unpacking: 0,
+            unpacked: 0,
+            ingested: 0,
+            failed: 2,
+            cancelled: 0,
+            unresolvedIntent: 2,
+            retryableFailed: 0
+          },
+          attentionTasks: [
+            {
+              taskId: 8801,
+              entryId: 901,
+              creatorId: 11,
+              creatorName: 'SynthAlpha',
+              source: 'ecytt',
+              sourceOrder: 10,
+              expectedRemoteFilename: '010',
+              title: '未决意图甲',
+              status: 'failed',
+              attemptCount: 1,
+              intentAt: '2026-12-13T09:00:00.000Z',
+              hasUnresolvedSaveIntent: true,
+              lastError: 'timeout',
+              updatedAt: '2026-12-13T09:05:00.000Z'
+            },
+            {
+              taskId: 8802,
+              entryId: 902,
+              creatorId: 11,
+              creatorName: 'SynthAlpha',
+              source: 'ecytt',
+              sourceOrder: 11,
+              expectedRemoteFilename: '011',
+              title: '未决意图乙',
+              status: 'failed',
+              attemptCount: 1,
+              intentAt: '2026-12-13T09:01:00.000Z',
+              hasUnresolvedSaveIntent: true,
+              lastError: 'timeout',
+              updatedAt: '2026-12-13T09:05:00.000Z'
+            }
+          ],
+          createdAt: '2026-12-13T08:00:00.000Z',
+          updatedAt: '2026-12-13T09:05:00.000Z'
+        }
+      ]
+    });
+    apiMocks.fetchUpstreamUnpackJobs.mockResolvedValue({
+      jobs: [
+        {
+          id: 501,
+          stagingTaskId: null,
+          subscriptionId: null,
+          entryId: null,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          sourceArchivePath: 'R:\\inbox\\501.7z',
+          sourceArchiveName: '501.7z',
+          sourceArchiveSize: 1000,
+          sourceArchiveMtime: 1700000000000,
+          sourceArchiveSha256: 'sha501',
+          waitingParentName: 'SynthAlpha',
+          waitingWorkDirName: 'NO.501 失效',
+          status: 'unpacked',
+          cleanupStatus: 'not_ready',
+          cleanupOutcome: 'not_ready',
+          errorCode: null,
+          errorDetail: null,
+          cleanupError: null,
+          createdAt: '2026-12-13T08:00:00.000Z',
+          updatedAt: '2026-12-13T08:00:00.000Z',
+          completedAt: null
+        },
+        {
+          id: 502,
+          stagingTaskId: null,
+          subscriptionId: null,
+          entryId: null,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          sourceArchivePath: 'R:\\inbox\\502.7z',
+          sourceArchiveName: '502.7z',
+          sourceArchiveSize: 2000,
+          sourceArchiveMtime: 1700000000000,
+          sourceArchiveSha256: 'sha502',
+          waitingParentName: 'SynthAlpha',
+          waitingWorkDirName: 'NO.502 回收失败',
+          status: 'ingested',
+          cleanupStatus: 'failed',
+          cleanupOutcome: 'failed',
+          errorCode: null,
+          errorDetail: null,
+          cleanupError: 'EBUSY: file locked',
+          createdAt: '2026-12-13T08:00:00.000Z',
+          updatedAt: '2026-12-13T08:10:00.000Z',
+          completedAt: '2026-12-13T08:10:00.000Z'
+        },
+        {
+          id: 503,
+          stagingTaskId: null,
+          subscriptionId: null,
+          entryId: null,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          sourceArchivePath: 'R:\\inbox\\503.7z',
+          sourceArchiveName: '503.7z',
+          sourceArchiveSize: 3000,
+          sourceArchiveMtime: 1700000000000,
+          sourceArchiveSha256: 'sha503',
+          waitingParentName: 'SynthAlpha',
+          waitingWorkDirName: 'NO.503 已不存在',
+          status: 'ingested',
+          cleanupStatus: 'recycled',
+          cleanupOutcome: 'already_absent',
+          errorCode: null,
+          errorDetail: null,
+          cleanupError: 'SOURCE_ARCHIVE_ALREADY_ABSENT: 原包在清理前已不存在',
+          createdAt: '2026-12-13T08:00:00.000Z',
+          updatedAt: '2026-12-13T08:15:00.000Z',
+          completedAt: '2026-12-13T08:15:00.000Z'
+        }
+      ]
+    });
+    apiMocks.acknowledgeUpstreamCleanupFailure.mockResolvedValue({
+      job: { id: 502, status: 'ingested', cleanupStatus: 'recycled', cleanupOutcome: 'manual_acknowledged' }
+    });
+    apiMocks.dismissStaleUpstreamUnpackJob.mockResolvedValue({
+      job: { id: 501, status: 'cancelled', errorCode: 'STALE_UNPACK_DISMISSED' }
+    });
+    apiMocks.retryUpstreamUnpackCleanup.mockResolvedValue({
+      job: { id: 502, status: 'ingested', cleanupStatus: 'recycled', cleanupOutcome: 'already_absent' }
+    });
+    apiMocks.resolveUpstreamStagingIntentTasks.mockResolvedValue({
+      resolution: 'mark_staged',
+      resolvedCount: 2,
+      resolvedTaskIds: [8801, 8802],
+      skippedConflictCount: 0,
+      batchIds: ['2026-12-13-intent-bulk']
+    });
+
+    const { wrapper } = await mountStagingView();
+
+    // Unresolved intent metadata & bulk buttons render
+    expect(wrapper.get('[data-test="attention-task-intent-meta-8801"]').text()).toContain('010');
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    try {
+      await wrapper.get('[data-test="resolve-intent-batch-staged-2026-12-13-intent-bulk"]').trigger('click');
+      await flushPromises();
+      expect(apiMocks.resolveUpstreamStagingIntentTasks).toHaveBeenCalledWith({
+        taskIds: [8801, 8802],
+        resolution: 'mark_staged'
+      });
+    } finally {
+      confirmSpy.mockRestore();
+    }
+
+    // Retry cleanup returning already_absent reports accurate non-deletion toast
+    await wrapper.get('[data-test="alert-retry-cleanup-job-502"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="staging-drawer-notice"]').text()).toContain('原压缩包已不存在，已归档回收记录');
+
+    // Acknowledge manual cleanup from top alert banner
+    await wrapper.get('[data-test="alert-ack-cleanup-job-502"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.acknowledgeUpstreamCleanupFailure).toHaveBeenCalledWith(502);
+
+    // Localized Chinese labels & muted styling for already_absent row (not red!)
+    const row503 = wrapper.get('[data-test="unpack-job-row-503"]');
+    expect(row503.text()).toContain('已入库');
+    expect(row503.text()).toContain('原包已不存在');
+    expect(wrapper.get('[data-test="unpack-job-cleanup-detail-503"]').classes()).toContain('text-muted');
+
+    // Dismiss stale unpacked job requires confirmation (cancel blocks call, confirm proceeds)
+    const cancelConfirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    try {
+      await wrapper.get('[data-test="dismiss-stale-job-501"]').trigger('click');
+      await flushPromises();
+      expect(apiMocks.dismissStaleUpstreamUnpackJob).not.toHaveBeenCalled();
+    } finally {
+      cancelConfirmSpy.mockRestore();
+    }
+    const okConfirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    try {
+      await wrapper.get('[data-test="dismiss-stale-job-501"]').trigger('click');
+      await flushPromises();
+      expect(apiMocks.dismissStaleUpstreamUnpackJob).toHaveBeenCalledWith(501);
+    } finally {
+      okConfirmSpy.mockRestore();
+    }
+
+    wrapper.unmount();
   });
 });

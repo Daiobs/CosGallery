@@ -12,7 +12,10 @@ import { createWorkTitleParser } from '../../utils/work-title.js';
 import {
   ArchiveLocalFulfillmentService,
   fulfillmentValidSql,
-  legacyLocalCoverageSql
+  legacyLocalCoverageSql,
+  localWorkHasAnyLinkedPostSql,
+  localWorkHasUsableIndexedMediaSql,
+  postHasActiveIndexedMediaSql
 } from '../archive-local-fulfillment-service.js';
 import {
   getGalleryStatisticsInvalidationVersion,
@@ -270,6 +273,7 @@ export interface UpstreamPendingFeedEntry {
   stagingStatus: string | null;
   stagingBatchId: string | null;
   isUpstreamPlaceholder: boolean;
+  orderCollision?: boolean;
 }
 
 export interface UpstreamPendingFeedCreatorGroup {
@@ -1733,12 +1737,14 @@ export class UpstreamRadarService {
 
     let ignoredCount = 0;
     runInWriteTransaction(this.db, 'upstream_ignore_entries', () => {
-      const sub = this.db
-        .prepare('SELECT id FROM upstream_subscriptions WHERE source=? AND creator_id=? AND is_active=1 ORDER BY id LIMIT 1')
-        .get(adapter.source, creatorId) as { id: number } | undefined;
-      if (!sub) {
+      const subs = this.db
+        .prepare('SELECT id FROM upstream_subscriptions WHERE source=? AND creator_id=? AND is_active=1 ORDER BY id')
+        .all(adapter.source, creatorId) as Array<{ id: number }>;
+      if (subs.length === 0) {
         throw new UpstreamRadarError(`博主 #${creatorId} 尚未订阅上游源 ${adapter.source}。`, 'SUBSCRIPTION_NOT_FOUND', 404);
       }
+      const subPh = subs.map(() => '?').join(',');
+      const subIds = subs.map((s) => s.id);
       const patchJson = JSON.stringify({ ignoredAt: now, ignoredReason: reason });
       const stmt =
         isOrderCutoff || parsed.ignoreAllCurrentNetMissing
@@ -1748,7 +1754,7 @@ export class UpstreamRadarService {
                  CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END,
                  ?
                )
-               WHERE id=? AND subscription_id=? AND is_active=1
+               WHERE id=? AND subscription_id IN (${subPh}) AND is_active=1
                  AND (metadata_json IS NULL OR NOT json_valid(metadata_json) OR json_extract(metadata_json, '$.ignoredAt') IS NULL)`
             )
           : this.db.prepare(
@@ -1757,10 +1763,10 @@ export class UpstreamRadarService {
                  CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END,
                  ?
                )
-               WHERE id=? AND subscription_id=? AND is_active=1`
+               WHERE id=? AND subscription_id IN (${subPh}) AND is_active=1`
             );
       for (const entryId of targetEntryIds) {
-        const res = stmt.run(patchJson, entryId, sub.id);
+        const res = stmt.run(patchJson, entryId, ...subIds);
         ignoredCount += Number(res.changes ?? 0);
       }
     });
@@ -1778,12 +1784,14 @@ export class UpstreamRadarService {
 
     let restoredCount = 0;
     runInWriteTransaction(this.db, 'upstream_unignore_entries', () => {
-      const sub = this.db
-        .prepare('SELECT id FROM upstream_subscriptions WHERE source=? AND creator_id=? AND is_active=1 ORDER BY id LIMIT 1')
-        .get(adapter.source, creatorId) as { id: number } | undefined;
-      if (!sub) {
+      const subs = this.db
+        .prepare('SELECT id FROM upstream_subscriptions WHERE source=? AND creator_id=? AND is_active=1 ORDER BY id')
+        .all(adapter.source, creatorId) as Array<{ id: number }>;
+      if (subs.length === 0) {
         throw new UpstreamRadarError(`博主 #${creatorId} 尚未订阅上游源 ${adapter.source}。`, 'SUBSCRIPTION_NOT_FOUND', 404);
       }
+      const subPh = subs.map(() => '?').join(',');
+      const subIds = subs.map((s) => s.id);
       if (parsed.unignoreAll) {
         const res = this.db
           .prepare(
@@ -1793,9 +1801,9 @@ export class UpstreamRadarService {
                '$.ignoredAt',
                '$.ignoredReason'
              )
-             WHERE subscription_id=? AND is_active=1 AND metadata_json LIKE '%ignoredAt%'`
+             WHERE subscription_id IN (${subPh}) AND is_active=1 AND metadata_json LIKE '%ignoredAt%'`
           )
-          .run(sub.id);
+          .run(...subIds);
         restoredCount = Number(res.changes ?? 0);
       } else {
         const stmt = this.db.prepare(
@@ -1805,10 +1813,10 @@ export class UpstreamRadarService {
              '$.ignoredAt',
              '$.ignoredReason'
            )
-           WHERE id=? AND subscription_id=? AND is_active=1 AND metadata_json LIKE '%ignoredAt%'`
+           WHERE id=? AND subscription_id IN (${subPh}) AND is_active=1 AND metadata_json LIKE '%ignoredAt%'`
         );
         for (const entryId of uniqueIds) {
-          const res = stmt.run(entryId, sub.id);
+          const res = stmt.run(entryId, ...subIds);
           restoredCount += Number(res.changes ?? 0);
         }
       }
@@ -2381,6 +2389,28 @@ export class UpstreamRadarService {
       : `l.id, l.work_id, l.post_id, l.folder_name, l.relative_path,
          l.image_count, l.video_count, l.total_bytes, l.identity_policy,
          f.creator_id, f.gallery_folder_id, f.relative_path AS folder_rel`;
+    // Post-PR54 parity: exclude empty/attachment-only local copies and linked Posts whose media are
+    // missing, deleted, trashed, or attachment-only so they never silently suppress net_missing or block staging.
+    const localUsableMediaClause = `AND (
+      (l.post_id IS NOT NULL AND EXISTS (
+        SELECT 1
+        FROM posts p
+        JOIN folders pf ON pf.id = p.folder_id
+        WHERE p.id = l.post_id
+          AND pf.volume_id = f.volume_id
+          AND p.is_deleted = 0
+          AND p.deleted_at IS NULL
+          AND p.is_trashed = 0
+          AND ${postHasActiveIndexedMediaSql('p', 'f')}
+      ))
+      OR (l.post_id IS NULL AND (
+        ${localWorkHasUsableIndexedMediaSql('l', 'f')}
+        OR (
+          (COALESCE(l.image_count, 0) > 0 OR COALESCE(l.video_count, 0) > 0)
+          AND NOT ${localWorkHasAnyLinkedPostSql('l', 'f')}
+        )
+      ))
+    )`;
     for (const chunk of chunkArray(creatorIds, SQLITE_IN_CHUNK_SIZE)) {
       const ph = chunk.map(() => '?').join(',');
       const rows = this.db
@@ -2388,7 +2418,8 @@ export class UpstreamRadarService {
           `SELECT ${localSelectCols}
            FROM archive_catalog_local_works l
            JOIN archive_catalog_local_creator_folders f ON f.id = l.local_creator_folder_id
-           WHERE f.creator_id IN (${ph}) AND f.is_active=1 AND l.is_active=1 AND l.match_status='matched' AND l.work_id IS NOT NULL`
+           WHERE f.creator_id IN (${ph}) AND f.is_active=1 AND l.is_active=1 AND l.match_status='matched' AND l.work_id IS NOT NULL
+             ${localUsableMediaClause}`
         )
         .all(...chunk) as LocalRow[];
       for (const l of rows) {
@@ -2712,6 +2743,27 @@ export class UpstreamRadarService {
       w: IndexedAuthoritativeWork,
       strictAsymmetric: boolean
     ): boolean => w.profiles.some((p) => hasPartVersionConflict(entryProfile.partVersion, p.partVersion, { strictAsymmetric }));
+
+    const workHasVolConflict = (
+      entryProfile: NormalizedTitleProfile,
+      w: IndexedAuthoritativeWork,
+      options?: { strictAsymmetricNonFirst?: boolean }
+    ): boolean => {
+      const workVols = w.profiles.map((p) => p.volNumber).filter((v): v is number => v !== null);
+      if (entryProfile.volNumber === null) {
+        if (options?.strictAsymmetricNonFirst && workVols.some((v) => v > 1)) {
+          return true;
+        }
+        return false;
+      }
+      if (workVols.length === 0) {
+        if (options?.strictAsymmetricNonFirst && entryProfile.volNumber > 1) {
+          return true;
+        }
+        return false;
+      }
+      return !workVols.includes(entryProfile.volNumber);
+    };
 
     const workHasSameMonth = (entryProfile: NormalizedTitleProfile, w: IndexedAuthoritativeWork): boolean =>
       !workHasDateConflict(entryProfile, w) &&
@@ -3076,12 +3128,30 @@ export class UpstreamRadarService {
           continue;
         }
 
+        const entryProfile = buildNormalizedTitleProfile(entry.clean_title, creatorMatcher, {
+          sourceOrderLabel: entry.source_order_label
+        });
         const exactMatches = parsedTitle.exactKey ? (worksByExactKey.get(parsedTitle.exactKey) ?? []) : [];
-        const exactLocalWorks = exactMatches.filter((w) => w.locals.length > 0);
-        const exactSourceOnlyWorks = exactMatches.filter((w) => w.locals.length === 0 && w.otherSources.length > 0);
+        const rawExactLocalWorks = exactMatches.filter((w) => w.locals.length > 0);
+        // Apply intrinsic work discriminators (VOL.<n>, date, part/version) BEFORE Tier 0 so a new
+        // volume/part/date sharing the stripped title (e.g. VOL.02 vs VOL.01) is never auto-confirmed.
+        const exactLocalWorks = rawExactLocalWorks.filter(
+          (w) =>
+            !workHasVolConflict(entryProfile, w, { strictAsymmetricNonFirst: true }) &&
+            !workHasDateConflict(entryProfile, w) &&
+            !workHasPartVersionConflict(entryProfile, w, false)
+        );
+        const exactSourceOnlyWorks = exactMatches.filter(
+          (w) =>
+            w.locals.length === 0 &&
+            w.otherSources.length > 0 &&
+            !workHasVolConflict(entryProfile, w) &&
+            !workHasDateConflict(entryProfile, w) &&
+            !workHasPartVersionConflict(entryProfile, w, false)
+        );
         const upstreamTitleUnique = !parsedTitle.exactKey || (entryExactKeyCounts.get(parsedTitle.exactKey) ?? 0) === 1;
 
-        // Tier 0 (exact_local): 100% unchanged, SOLE path permitted to set canOneClickConfirm=true
+        // Tier 0 (exact_local): SOLE path permitted to set canOneClickConfirm=true
         if (exactLocalWorks.length === 1 && upstreamTitleUnique) {
           const w = exactLocalWorks[0]!;
           occupiedByConfirmedOrTier0.add(w.workId);
@@ -3117,9 +3187,6 @@ export class UpstreamRadarService {
           continue;
         }
 
-        const entryProfile = buildNormalizedTitleProfile(entry.clean_title, creatorMatcher, {
-          sourceOrderLabel: entry.source_order_label
-        });
         const entryMedia: EffectiveMediaCounts = {
           images: entry.declared_images ?? entryProfile.fallbackMedia?.declaredImages ?? null,
           videos: entry.declared_videos ?? entryProfile.fallbackMedia?.declaredVideos ?? null,
@@ -3141,6 +3208,7 @@ export class UpstreamRadarService {
             w: IndexedAuthoritativeWork,
             origin: 'stripped' | 'candidate' | 'normalized_exact'
           ) => {
+            if (workHasVolConflict(entryProfile, w)) return;
             if (workHasDateConflict(entryProfile, w)) return;
             if (workHasPartVersionConflict(entryProfile, w, false)) return;
             if (!tier1Set.has(w)) {
@@ -3213,6 +3281,7 @@ export class UpstreamRadarService {
               for (const core of entryProfile.tier3Cores) {
                 for (const w of worksByCoreKey.get(core) ?? []) {
                   if (w.locals.length === 0 || tier3Set.has(w)) continue;
+                  if (workHasVolConflict(entryProfile, w)) continue;
                   if (workHasDateConflict(entryProfile, w)) continue;
                   if (workHasPartVersionConflict(entryProfile, w, true)) continue;
                   if (workHasSameMonth(entryProfile, w) || workIsMediaCorroborated(entryMedia, w, 'standard')) {
@@ -3240,6 +3309,7 @@ export class UpstreamRadarService {
                 const tier4Matches: IndexedAuthoritativeWork[] = [];
                 for (const w of localWorksForTier4) {
                   if (!workIsMediaCorroborated(entryMedia, w, 'strict')) continue;
+                  if (workHasVolConflict(entryProfile, w)) continue;
                   if (workHasDateConflict(entryProfile, w)) continue;
                   if (workHasPartVersionConflict(entryProfile, w, true)) continue;
                   const coreMatched = w.profiles.some(
@@ -3296,6 +3366,7 @@ export class UpstreamRadarService {
             if (u.entryProfile.quotedCores.length === 0 && u.entryProfile.plainCoreEntries.length === 0) continue;
             const tier3BMatches: IndexedAuthoritativeWork[] = [];
             for (const w of eligibleLocalWorks) {
+              if (workHasVolConflict(u.entryProfile, w)) continue;
               if (workHasDateConflict(u.entryProfile, w)) continue;
               if (workHasPartVersionConflict(u.entryProfile, w, true)) continue;
               if (w.profiles.some((p) => matchesTier3BProfile(u.entryProfile, p))) {
@@ -3339,6 +3410,7 @@ export class UpstreamRadarService {
             for (const w of eligibleLocalWorksWithChosen) {
               // Pure-integer media & bytes gate FIRST before any tokenization or string comparison!
               if (!passesTier5MediaBytesGate(u.entryProfile.date, u.entryMedia, w.dates, w.localMedia)) continue;
+              if (workHasVolConflict(u.entryProfile, w)) continue;
               if (workHasDateConflict(u.entryProfile, w)) continue;
               if (workHasPartVersionConflict(u.entryProfile, w, true)) continue;
 
@@ -3408,6 +3480,7 @@ export class UpstreamRadarService {
               u.entryProfile.quotedCores.length === 0 && u.entryProfile.plainCoreEntries.length === 0;
             for (const w of candidatePool) {
               if (!isExactMediaCountMatch(upP, u.entryMedia.videos, w.localMedia.images, w.localMedia.videos)) continue;
+              if (workHasVolConflict(u.entryProfile, w)) continue;
               if (workHasDateConflict(u.entryProfile, w)) continue;
               if (workHasPartVersionConflict(u.entryProfile, w, !isUntitledEntry)) continue;
               const isMonthlySameYM =
@@ -3526,8 +3599,8 @@ export class UpstreamRadarService {
     }
 
     // 13. Single batched PK-seek + CROSS JOIN hasMedia check over ONLY the post IDs that require verification.
-    //     Unary '+' on p.is_deleted / p.is_trashed prevents SQLite from choosing idx_posts_visible_effective_time
-    //     full visibility scan and forces O(1) INTEGER PRIMARY KEY (rowid=?) lookups per post ID!
+    //     Aligned with PR #54's postHasActiveIndexedMediaSql so attachment-only, non-media, or all-media-trashed
+    //     Posts never surface as canOneClickConfirm=true and never cause accept() HTTP 500 rollbacks.
     const liveMediaPostIds = new Set<number>();
     const postIdsToCheck = [...postIdsNeedingMediaCheck];
     for (const chunk of chunkArray(postIdsToCheck, SQLITE_IN_CHUNK_SIZE)) {
@@ -3536,17 +3609,12 @@ export class UpstreamRadarService {
         .prepare(
           `SELECT p.id
            FROM posts p
+           JOIN folders pf ON pf.id = p.folder_id
            WHERE p.id IN (${ph})
              AND +p.is_deleted = 0
+             AND p.deleted_at IS NULL
              AND +p.is_trashed = 0
-             AND EXISTS (
-               SELECT 1
-               FROM post_items pi
-               CROSS JOIN images i ON i.id = pi.image_id
-               WHERE pi.post_id = p.id
-                 AND i.is_deleted = 0
-                 AND i.is_trashed = 0
-             )`
+             AND ${postHasActiveIndexedMediaSql('p', 'pf')}`
         )
         .all(...chunk) as Array<{ id: number }>;
       for (const r of rows) liveMediaPostIds.add(r.id);
@@ -4072,6 +4140,21 @@ export class UpstreamRadarService {
       let newNetMissingCount = 0;
       let historicalNetMissingCount = 0;
 
+      const orderCounts = new Map<number, number>();
+      if (reconciled.buckets) {
+        const allSubEntries = [
+          ...reconciled.buckets.confirmedSatisfied,
+          ...reconciled.buckets.likelyOwnedUnaccepted,
+          ...reconciled.buckets.netMissing,
+          ...reconciled.buckets.ignored
+        ];
+        for (const e of allSubEntries) {
+          if (e.sourceOrder !== null && Number.isFinite(e.sourceOrder)) {
+            orderCounts.set(e.sourceOrder, (orderCounts.get(e.sourceOrder) ?? 0) + 1);
+          }
+        }
+      }
+
       const entries: UpstreamPendingFeedEntry[] = netMissing.map((entry) => {
         const scheduled = scheduledTaskByEntryId.get(entry.entryId);
         const stagingStatus = scheduled?.status ?? null;
@@ -4085,6 +4168,8 @@ export class UpstreamRadarService {
         } else {
           newNetMissingCount += 1;
         }
+        const orderCollision =
+          entry.sourceOrder !== null && (orderCounts.get(entry.sourceOrder) ?? 0) > 1;
         return {
           entryId: entry.entryId,
           sourceOrder: entry.sourceOrder,
@@ -4107,7 +4192,8 @@ export class UpstreamRadarService {
               declaredImages: entry.declaredImages,
               declaredVideos: entry.declaredVideos,
               declaredBytes: entry.declaredBytes
-            })
+            }),
+          ...(orderCollision ? { orderCollision: true } : {})
         };
       });
 
@@ -5355,7 +5441,9 @@ export class UpstreamRadarService {
           }
         }
 
-        // 1. Resolve and attach live post_id when NULL (4,720/4,721 real legacy rows)
+        // 1. Resolve and attach live post_id when NULL (4,720/4,721 real legacy rows),
+        //    and verify PR #54 usable indexed media for BOTH NULL and non-NULL post_id so accept() never throws HTTP 500.
+        const hasMediaTrashTable = tableExists(this.db, 'media_trash_entries');
         if (local.post_id === null) {
           if (local.gallery_folder_id === null) {
             throw new UpstreamRadarError(
@@ -5366,20 +5454,31 @@ export class UpstreamRadarService {
           }
           const fRel = local.folder_rel.replaceAll('\\', '/').replace(/\/+$/u, '');
           const wRel = local.relative_path.replaceAll('\\', '/').replace(/^\/+/u, '');
-          const expectedSourcePath = `${fRel}/${wRel}`;
+          const expectedSourcePath = fRel ? `${fRel}/${wRel}` : wRel;
 
           const livePosts = this.db
             .prepare(
-              `SELECT p.id
-               FROM posts p
-               WHERE p.folder_id=? AND p.source_path=? AND p.is_deleted=0 AND p.is_trashed=0
-                 AND EXISTS (
-                   SELECT 1 FROM post_items pi
-                   CROSS JOIN images i ON i.id = pi.image_id
-                   WHERE pi.post_id = p.id AND i.is_deleted = 0 AND i.is_trashed = 0
-                 )`
+              hasMediaTrashTable
+                ? `SELECT p.id
+                   FROM posts p
+                   JOIN folders pf ON pf.id = p.folder_id
+                   WHERE p.folder_id=? AND p.source_path=? AND pf.volume_id=?
+                     AND p.is_deleted=0 AND p.deleted_at IS NULL AND p.is_trashed=0
+                     AND ${postHasActiveIndexedMediaSql('p', 'pf')}`
+                : `SELECT p.id
+                   FROM posts p
+                   WHERE p.folder_id=? AND p.source_path=? AND p.is_deleted=0 AND p.is_trashed=0
+                     AND EXISTS (
+                       SELECT 1 FROM post_items pi
+                       CROSS JOIN images i ON i.id = pi.image_id
+                       WHERE pi.post_id = p.id AND i.is_deleted = 0 AND i.is_trashed = 0
+                     )`
             )
-            .all(local.gallery_folder_id, expectedSourcePath) as Array<{ id: number }>;
+            .all(
+              ...(hasMediaTrashTable
+                ? [local.gallery_folder_id, expectedSourcePath, local.volume_id ?? PRIMARY_VOLUME_ID]
+                : [local.gallery_folder_id, expectedSourcePath])
+            ) as Array<{ id: number }>;
 
           if (livePosts.length !== 1) {
             throw new UpstreamRadarError(
@@ -5390,6 +5489,25 @@ export class UpstreamRadarService {
           }
           identityService.attachPost(local.id, livePosts[0]!.id);
           attachedPostCount += 1;
+        } else if (hasMediaTrashTable) {
+          const validLinkedPost = this.db
+            .prepare(
+              `SELECT 1
+               FROM posts p
+               JOIN folders pf ON pf.id = p.folder_id
+               WHERE p.id = ? AND pf.volume_id = ?
+                 AND p.is_deleted = 0 AND p.deleted_at IS NULL AND p.is_trashed = 0
+                 AND ${postHasActiveIndexedMediaSql('p', 'pf')}
+               LIMIT 1`
+            )
+            .get(local.post_id, local.volume_id ?? PRIMARY_VOLUME_ID);
+          if (!validLinkedPost) {
+            throw new UpstreamRadarError(
+              `本地副本 #${local.id} 关联的展示记录暂无有效媒体索引（可能已移入回收站或仅含附件），已拒绝签认。`,
+              'LOCAL_WORK_NOT_INDEXED',
+              409
+            );
+          }
         }
 
         // 2. Capture ALL sibling active source_works (e.g. Costuan) relying on legacyLocalCoverageSql

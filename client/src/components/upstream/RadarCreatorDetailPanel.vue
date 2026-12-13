@@ -832,7 +832,7 @@ const eligibleNetMissingEntries = computed(() =>
   (props.reconciliation?.buckets.netMissing ?? []).filter((entry) => !entry.stagingStatus)
 );
 const autoSelectableNetMissingEntries = computed(() =>
-  eligibleNetMissingEntries.value.filter((entry) => !isEntryPlaceholder(entry))
+  eligibleNetMissingEntries.value.filter((entry) => !isEntryPlaceholder(entry) && !entry.orderCollision)
 );
 const selectedStagingEntryIds = computed(() =>
   eligibleNetMissingEntries.value.filter((entry) => isEntryStagingChecked(entry.entryId)).map((e) => e.entryId)

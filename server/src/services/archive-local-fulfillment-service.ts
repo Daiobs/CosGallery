@@ -56,7 +56,7 @@ const pathVariantsListItemsSql = (expr: string, includeCaseVariants: boolean) =>
 const pathVariantsSql = (expr: string, includeCaseVariants = true) => `(${pathVariantsListItemsSql(expr, includeCaseVariants)})`;
 const competingLocalRelativePathVariantsSql = (childExpr: string, expectedExpr: string) =>
  `(${pathVariantsListItemsSql(childExpr, true)},${pathVariantsListItemsSql(expectedExpr, true)})`;
-const postHasActiveIndexedMediaSql = (p: string, f: string) => `EXISTS (SELECT 1 FROM post_items usable_item
+export const postHasActiveIndexedMediaSql = (p: string, f: string) => `EXISTS (SELECT 1 FROM post_items usable_item
  CROSS JOIN images usable_image ON usable_image.id=usable_item.image_id
  JOIN folders usable_media_folder ON usable_media_folder.id=usable_image.folder_id
  WHERE usable_item.post_id=${p}.id
@@ -77,6 +77,24 @@ const postHasActiveIndexedMediaSql = (p: string, f: string) => `EXISTS (SELECT 1
  * `idx_catalog_folder_gallery`, `idx_archive_local_work_post`, `sqlite_autoindex_archive_catalog_local_works_1`)
  * so 40%+ `post_id IS NULL` production DBs never suffer O(M^2) per-creator scans inside write locks.
  */
+/**
+ * Checks whether ANY Post row (including deleted, trashed, or attachment-only Posts) exists
+ * at the legacy `post_id IS NULL` local work's normalized expected path on the same volume.
+ * Uses the exact same path normalization & index-backed `IN` variant probes as `localWorkHasUsableIndexedMediaSql`.
+ */
+export const localWorkHasAnyLinkedPostSql = (l: string, f: string) => {
+ const expectedPath = localWorkExpectedPathSql(l, f);
+ const creatorFolderRel = normalizedPathSql(`${f}.relative_path`);
+ const winFold = process.platform === 'win32';
+ const postExistsForFolderSql = (folderPredicateSql: string) => `EXISTS (SELECT 1 FROM folders any_post_folder
+   CROSS JOIN posts any_post ON +any_post.folder_id=any_post_folder.id
+   WHERE ${folderPredicateSql}
+   AND any_post.source_path IN ${pathVariantsSql(expectedPath, winFold)}
+   AND ${pathFoldSql(normalizedPathSql('any_post.source_path'))}=${pathFoldSql(expectedPath)})`;
+ return `((${f}.gallery_folder_id IS NOT NULL AND ${postExistsForFolderSql(`any_post_folder.id=${f}.gallery_folder_id AND any_post_folder.volume_id=${f}.volume_id`)})
+  OR (${f}.gallery_folder_id IS NULL AND ${postExistsForFolderSql(`any_post_folder.volume_id=${f}.volume_id AND any_post_folder.folder_path IN ${pathVariantsSql(creatorFolderRel, winFold)} AND ${pathFoldSql(normalizedPathSql('any_post_folder.folder_path'))}=${pathFoldSql(creatorFolderRel)}`)}))`;
+};
+
 export const localWorkHasUsableIndexedMediaSql = (l: string, f: string) => {
  const expectedPath = localWorkExpectedPathSql(l, f);
  const expectedChild = localWorkChildPathSql(l, f);

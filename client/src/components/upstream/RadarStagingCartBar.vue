@@ -41,6 +41,27 @@
         >
           超出单次提交条目上限：当前已选 {{ cartItems.length }} 套（上限 {{ MAX_CART_ENTRIES }} 套），请减少勾选或分批提交。
         </p>
+        <div
+          v-if="activeAmbiguousTargets.length > 0"
+          class="flex flex-wrap items-center gap-2 rounded border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[0.72rem] text-amber-900 dark:text-amber-200"
+          role="status"
+          data-test="cart-ambiguous-collision-notice"
+        >
+          <span>
+            上次提交已保留 {{ activeAmbiguousTargets.length }} 条同号/同名冲突项（同博主同批仅允许 1 条同名归档）：
+            {{ ambiguousSampleText }}。请改选新建批次或分批提交。
+          </span>
+          <button
+            v-if="targetStagingBatchId"
+            type="button"
+            class="btn-ghost px-1.5 py-0.5 text-[0.7rem] font-semibold underline"
+            :disabled="busy"
+            data-test="cart-switch-new-batch-btn"
+            @click="$emit('switch-to-new-batch')"
+          >
+            切回自动新建批次
+          </button>
+        </div>
       </div>
 
       <div class="flex shrink-0 flex-wrap items-center gap-2">
@@ -69,7 +90,7 @@
 
 <script setup lang="ts">
 import { computed } from 'vue';
-import type { UpstreamStagingBatchView } from '../../api/upstream-radar';
+import type { SkippedAmbiguousStagingTarget, UpstreamStagingBatchView } from '../../api/upstream-radar';
 import {
   computeProjectedBatchCreatorCount,
   type RadarCartItem
@@ -77,18 +98,25 @@ import {
 
 const MAX_CART_ENTRIES = 2000;
 
-const props = defineProps<{
-  cartItems: readonly RadarCartItem[];
-  openStagingBatches: readonly UpstreamStagingBatchView[];
-  targetStagingBatchId: string;
-  busy: boolean;
-  anyModalOpen: boolean;
-}>();
+const props = withDefaults(
+  defineProps<{
+    cartItems: readonly RadarCartItem[];
+    openStagingBatches: readonly UpstreamStagingBatchView[];
+    targetStagingBatchId: string;
+    busy: boolean;
+    anyModalOpen: boolean;
+    ambiguousSkipTargets?: readonly SkippedAmbiguousStagingTarget[];
+  }>(),
+  {
+    ambiguousSkipTargets: () => []
+  }
+);
 
 defineEmits<{
   (e: 'update:targetStagingBatchId', batchId: string): void;
   (e: 'clear'): void;
   (e: 'submit'): void;
+  (e: 'switch-to-new-batch'): void;
 }>();
 
 const selectedCreatorCount = computed(() => {
@@ -107,6 +135,16 @@ const projection = computed(() =>
   computeProjectedBatchCreatorCount(selectedTargetBatch.value, props.cartItems, 50)
 );
 const exceedsEntryLimit = computed(() => props.cartItems.length > MAX_CART_ENTRIES);
+const activeAmbiguousTargets = computed(() => {
+  if (!props.ambiguousSkipTargets.length) return [];
+  const selectedIds = new Set(props.cartItems.map((item) => item.entryId));
+  return props.ambiguousSkipTargets.filter((target) => selectedIds.has(target.entryId));
+});
+const ambiguousSampleText = computed(() =>
+  [...new Set(activeAmbiguousTargets.value.map((t) => `${t.creatorName} ${t.expectedRemoteFilename}`))]
+    .slice(0, 3)
+    .join('、')
+);
 </script>
 
 <style scoped>

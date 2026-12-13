@@ -275,6 +275,14 @@
                     {{ entry.sourceOrderLabel }}
                   </span>
                   <span
+                    v-if="entry.orderCollision"
+                    class="rounded bg-amber-500/20 px-1.5 py-0.5 text-[0.68rem] font-semibold text-amber-800 dark:text-amber-200"
+                    title="同博主同来源存在多条相同编号条目，同一转存批次仅允许包含 1 条，批量全选会自动跳过，请单选分批加入"
+                    :data-test="`entry-order-collision-badge-${entry.entryId}`"
+                  >
+                    同号冲突
+                  </span>
+                  <span
                     v-if="isEntryPlaceholder(entry)"
                     class="rounded bg-slate-500/15 px-1.5 py-0.5 text-[0.68rem] font-medium text-muted"
                     :data-test="`entry-placeholder-badge-${entry.entryId}`"
@@ -345,9 +353,11 @@
       :target-staging-batch-id="targetStagingBatchId"
       :busy="busy"
       :any-modal-open="anyModalOpen"
+      :ambiguous-skip-targets="ambiguousSkipTargets"
       @update:target-staging-batch-id="$emit('update:targetStagingBatchId', $event)"
       @clear="$emit('clear-cart')"
       @submit="$emit('submit-cart')"
+      @switch-to-new-batch="$emit('switch-to-new-batch')"
     />
   </div>
 </template>
@@ -356,6 +366,7 @@
 import { computed, reactive, ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import type {
+  SkippedAmbiguousStagingTarget,
   UpstreamPendingFeedCreatorGroup,
   UpstreamPendingFeedEntry,
   UpstreamPendingFeedResult,
@@ -388,11 +399,13 @@ const props = withDefaults(
     targetStagingBatchId: string;
     anyModalOpen: boolean;
     showCartBar?: boolean;
+    ambiguousSkipTargets?: readonly SkippedAmbiguousStagingTarget[];
   }>(),
   {
     feedError: '',
     inFlightCount: 0,
-    showCartBar: true
+    showCartBar: true,
+    ambiguousSkipTargets: () => []
   }
 );
 
@@ -407,6 +420,7 @@ const emit = defineEmits<{
   (e: 'update:targetStagingBatchId', batchId: string): void;
   (e: 'clear-cart'): void;
   (e: 'submit-cart'): void;
+  (e: 'switch-to-new-batch'): void;
 }>();
 
 const searchQuery = ref('');
@@ -498,11 +512,15 @@ function displayedEntries(group: UpstreamPendingFeedCreatorGroup): UpstreamPendi
 }
 
 function displayedAutoSelectableEntries(group: UpstreamPendingFeedCreatorGroup): UpstreamPendingFeedEntry[] {
-  return displayedEntries(group).filter((entry) => !entry.stagingStatus && !isEntryPlaceholder(entry));
+  return displayedEntries(group).filter(
+    (entry) => !entry.stagingStatus && !isEntryPlaceholder(entry) && !entry.orderCollision
+  );
 }
 
 function creatorAutoSelectableEntries(group: UpstreamPendingFeedCreatorGroup): UpstreamPendingFeedEntry[] {
-  return group.entries.filter((entry) => !entry.stagingStatus && !isEntryPlaceholder(entry));
+  return group.entries.filter(
+    (entry) => !entry.stagingStatus && !isEntryPlaceholder(entry) && !entry.orderCollision
+  );
 }
 
 const visibleAutoSelectableItems = computed<RadarCartItem[]>(() => {
