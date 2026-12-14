@@ -328,6 +328,11 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     await flushPromises();
     expect(wrapper.get('article[data-media-id="701"] img').attributes('src')).toBe('/previews/701.webp');
     expect(wrapper.find('[data-test="reader-original-fallback-notice"]').exists()).toBe(true);
+
+    // [P2-2] Switching Original toggle OFF clears the stale fallback warning banner.
+    await wrapper.get('[data-test="reader-original-toggle"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="reader-original-fallback-notice"]').exists()).toBe(false);
   });
 
   it('freezes virtualization and reading-progress writes when App.vue locks body scroll (scrollY -> 0) and supports resume banner with deleted-item fallback', async () => {
@@ -411,5 +416,138 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     expect(useAppStore().imageModalBackgroundPath).toBe('/f/creator/works/123');
     expect(router.currentRoute.value.name).toBe('image');
     expect(router.currentRoute.value.query).toMatchObject({ media: '602', context: 'work' });
+  });
+
+  it('re-measures containerTop after resume banner unmounts with auto jump and handles rapid double-J under async intermediate scroll frames (P1-1)', async () => {
+    const items = Array.from({ length: 10 }, (_, i) =>
+      mediaItem(i + 1, { imageId: 1101 + i, width: 1000, height: 1000 })
+    );
+    saveWorkReadingProgress('admin', 123, { imageId: 1105, position: 5, updatedAt: Date.now() });
+    useWorkViewModePreference().setViewMode('reader');
+
+    const scrollCalls: ScrollToOptions[] = [];
+    vi.spyOn(window, 'scrollTo').mockImplementation((optionsOrX?: ScrollToOptions | number) => {
+      if (optionsOrX && typeof optionsOrX === 'object') {
+        scrollCalls.push({ ...optionsOrX });
+      }
+      // Deliberately DO NOT mutate window.scrollY synchronously (simulating real async browser scroll).
+    });
+
+    // Simulate containerTop shifting up by 70px once the resume banner unmounts (170 -> 100).
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('work-reader__column')) {
+        const bannerPresent = Boolean(document.querySelector('[data-test="reader-resume-banner"]'));
+        const top = (bannerPresent ? 170 : 100) - window.scrollY;
+        return {
+          x: 0,
+          y: top,
+          top,
+          bottom: top + 10000,
+          left: 0,
+          right: 860,
+          width: 860,
+          height: 10000,
+          toJSON: () => ({})
+        } as DOMRect;
+      }
+      return origGetRect.call(this);
+    });
+
+    const { wrapper } = await mountCanonical(workDetail(items));
+    expect(wrapper.find('[data-test="reader-resume-banner"]').exists()).toBe(true);
+
+    // 1. Continue reading waits for banner unmount, re-measures containerTop=100, and jumps with behavior='auto'.
+    await wrapper.get('[data-test="reader-resume-continue"]').trigger('click');
+    await flushPromises();
+
+    // 4 items of height 860 + 16 gap = 4 * 876 = 3504; containerTop after banner removal = 100 -> 3604.
+    const resumeCall = scrollCalls.at(-1);
+    expect(resumeCall).toEqual({ top: 3604, behavior: 'auto' });
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('5 / 10');
+
+    // Simulate landing at top, then press J twice rapidly with an intermediate low-scrollY frame in between.
+    window.scrollY = 100;
+    window.dispatchEvent(new Event('wheel'));
+    window.dispatchEvent(new Event('scroll'));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('1 / 10');
+
+    scrollCalls.length = 0;
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+    await flushPromises();
+    expect(scrollCalls[0]).toEqual({ top: 100 + 876, behavior: 'auto' });
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('2 / 10');
+
+    // Async browser fires an intermediate scroll event at a stale low scrollY (140px) before landing.
+    window.scrollY = 140;
+    window.dispatchEvent(new Event('scroll'));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    await flushPromises();
+    // Counter MUST NOT bounce back to 1 / 10.
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('2 / 10');
+
+    // Rapid second J advances accurately to item 3 (not repeating item 2).
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+    await flushPromises();
+    expect(scrollCalls[1]).toEqual({ top: 100 + 2 * 876, behavior: 'auto' });
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('3 / 10');
+  });
+
+  it('unmounts active inline video and blocks J/K shortcuts when WorkRemovalDialog or AdminUnlockDialog opens (P2-1)', async () => {
+    const authStore = useAuthStore();
+    authStore.$patch({
+      enabled: true,
+      authenticated: true,
+      role: 'admin',
+      capabilities: {
+        ...authStore.capabilities,
+        canDeleteMedia: true,
+        canUseSharedLikes: true,
+        canUseSharedCollections: true
+      }
+    });
+    const items = [
+      mediaItem(1, { imageId: 1201, mediaType: 'video', width: 1080, height: 1920, durationMs: 15000, previewUrl: '/previews/1201.mp4' }),
+      mediaItem(2, { imageId: 1202, width: 1000, height: 1000 }),
+      mediaItem(3, { imageId: 1203, width: 1000, height: 1000 })
+    ];
+    useWorkViewModePreference().setViewMode('reader');
+
+    fetchCanonicalWorkMock.mockResolvedValueOnce({ ...workDetail(items), canonicalWorkId: 88 });
+    const router = galleryTestRouter();
+    await router.push({
+      name: 'canonical-work-gallery',
+      params: { creatorId: '166', postId: '123' },
+      query: { returnTo: '/library/166?loaded=2' }
+    });
+    const wrapper = mount(WorkGalleryView, {
+      attachTo: document.body,
+      props: { creatorId: '166', postId: '123' },
+      global: {
+        plugins: [router],
+        stubs: {
+          WorkRemovalDialog: { template: '<div data-test="work-removal-dialog-stub" />' }
+        }
+      }
+    });
+    await flushPromises();
+
+    // Activate inline video.
+    await wrapper.get('article[data-media-id="1201"] [data-test="reader-video-play"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.findAll('[data-test="reader-video-player-host"]')).toHaveLength(1);
+
+    // Open WorkRemovalDialog from header menu -> active inline video immediately unmounts & J shortcut is ignored.
+    await wrapper.get('[data-test="work-gallery-more"]').trigger('click');
+    await wrapper.get('[data-test="work-gallery-trash-work"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="work-removal-dialog-stub"]').exists()).toBe(true);
+    expect(wrapper.findAll('[data-test="reader-video-player-host"]')).toHaveLength(0);
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('1 / 3');
   });
 });

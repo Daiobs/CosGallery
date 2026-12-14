@@ -174,13 +174,22 @@ const originalQuality = ref(false);
 const hadOriginalFallback = ref(false);
 const activeVideoImageId = ref<number | null>(null);
 const resumeBanner = ref<{ position: number; targetIndex: number } | null>(null);
-const resumeBannerDismissed = ref(false);
 
 const preloadedUrls = new Set<string>();
+let unmounted = false;
 let scrollFrame = 0;
 let progressSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let preloadTimer: ReturnType<typeof setTimeout> | null = null;
 let programmaticScrollUntil = 0;
+let pendingJumpTargetIndex: number | null = null;
+let pendingJumpTop: number | null = null;
+let pendingJumpExpiresAt = 0;
+
+function clearPendingJump() {
+  pendingJumpTargetIndex = null;
+  pendingJumpTop = null;
+  pendingJumpExpiresAt = 0;
+}
 
 function isModalScrollLocked(): boolean {
   return (
@@ -264,6 +273,17 @@ function scheduleScrollMeasure() {
   scrollFrame = window.requestAnimationFrame(() => {
     scrollFrame = 0;
     if (isModalScrollLocked()) return;
+    if (pendingJumpTop !== null) {
+      if (Date.now() < pendingJumpExpiresAt) {
+        if (Math.abs(window.scrollY - pendingJumpTop) <= 8) {
+          clearPendingJump();
+          scrollY.value = window.scrollY;
+        }
+        // Ignore stale pre-landing async scroll frames so J/K rapid presses never bounce back.
+        return;
+      }
+      clearPendingJump();
+    }
     scrollY.value = window.scrollY;
   });
 }
@@ -334,7 +354,6 @@ function schedulePreload() {
 
 function hydrateResumeBanner() {
   resumeBanner.value = null;
-  resumeBannerDismissed.value = false;
   if (props.items.length <= 1) return;
   const saved = getWorkReadingProgress(props.readingRole, props.postId);
   if (!saved || saved.position <= 1) return;
@@ -356,6 +375,9 @@ function scrollToItemIndex(
   const clamped = Math.max(0, Math.min(props.items.length - 1, index));
   const targetOffset = layout.value.offsets[clamped] ?? 0;
   const top = Math.max(0, Math.round(containerTop.value + targetOffset));
+  pendingJumpTargetIndex = clamped;
+  pendingJumpTop = top;
+  pendingJumpExpiresAt = Date.now() + 250;
   if (suppressProgressSave) {
     programmaticScrollUntil = Date.now() + 250;
   }
@@ -367,12 +389,16 @@ function scrollToItemIndex(
   scrollY.value = top;
 }
 
-function continueFromSaved() {
+async function continueFromSaved() {
   const banner = resumeBanner.value;
   resumeBanner.value = null;
-  resumeBannerDismissed.value = true;
   if (!banner) return;
-  scrollToItemIndex(banner.targetIndex, 'smooth', true);
+  const expectedPostId = props.postId;
+  // Wait for the resume banner to unmount before re-measuring containerTop so the jump lands cleanly.
+  await nextTick();
+  if (unmounted || props.postId !== expectedPostId || isModalScrollLocked()) return;
+  measureContainer();
+  scrollToItemIndex(banner.targetIndex, 'auto', true);
   const targetItem = props.items[banner.targetIndex];
   if (targetItem) {
     saveWorkReadingProgress(props.readingRole, props.postId, {
@@ -382,15 +408,18 @@ function continueFromSaved() {
   }
 }
 
-function restartFromTop() {
+async function restartFromTop() {
   removeWorkReadingProgress(props.readingRole, props.postId);
   resumeBanner.value = null;
-  resumeBannerDismissed.value = true;
-  scrollToItemIndex(0, 'smooth', true);
+  const expectedPostId = props.postId;
+  await nextTick();
+  if (unmounted || props.postId !== expectedPostId || isModalScrollLocked()) return;
+  measureContainer();
+  scrollToItemIndex(0, 'auto', true);
 }
 
 function scrollToTop() {
-  scrollToItemIndex(0, 'smooth');
+  scrollToItemIndex(0, 'auto');
 }
 
 function selectWidth(preset: WorkReaderWidth) {
@@ -407,9 +436,7 @@ function selectWidth(preset: WorkReaderWidth) {
 function toggleOriginalQuality() {
   if (!props.volumeOnline) return;
   originalQuality.value = !originalQuality.value;
-  if (originalQuality.value) {
-    hadOriginalFallback.value = false;
-  }
+  hadOriginalFallback.value = false;
   preloadedUrls.clear();
   schedulePreload();
 }
@@ -446,10 +473,14 @@ function onReaderKeydown(event: KeyboardEvent) {
     return;
   }
   event.preventDefault();
+  const baseIndex =
+    pendingJumpTargetIndex !== null && Date.now() < pendingJumpExpiresAt
+      ? pendingJumpTargetIndex
+      : currentIndex.value;
   if (key === 'j') {
-    scrollToItemIndex(Math.min(props.items.length - 1, currentIndex.value + 1), 'smooth');
+    scrollToItemIndex(Math.min(props.items.length - 1, baseIndex + 1), 'auto');
   } else {
-    scrollToItemIndex(Math.max(0, currentIndex.value - 1), 'smooth');
+    scrollToItemIndex(Math.max(0, baseIndex - 1), 'auto');
   }
 }
 
@@ -477,6 +508,7 @@ watch(
   (open) => {
     if (open) {
       activeVideoImageId.value = null;
+      clearPendingJump();
       clearProgressTimer();
       clearPreloadTimer();
       return;
@@ -509,6 +541,7 @@ watch(
     if (identityChanged) {
       activeVideoImageId.value = null;
       hadOriginalFallback.value = false;
+      clearPendingJump();
       preloadedUrls.clear();
       clearProgressTimer();
     }
@@ -526,7 +559,6 @@ watch(
 watch(currentIndex, (idx) => {
   if (idx > 0 && resumeBanner.value !== null) {
     resumeBanner.value = null;
-    resumeBannerDismissed.value = true;
   }
   scheduleProgressSave();
   schedulePreload();
@@ -562,10 +594,15 @@ watch(
 
 onMounted(() => {
   window.addEventListener('keydown', onReaderKeydown);
+  window.addEventListener('wheel', clearPendingJump, { passive: true });
+  window.addEventListener('touchstart', clearPendingJump, { passive: true });
+  window.addEventListener('pointerdown', clearPendingJump, { passive: true });
 });
 
 onBeforeUnmount(() => {
+  unmounted = true;
   activeVideoImageId.value = null;
+  clearPendingJump();
   clearProgressTimer();
   clearPreloadTimer();
   if (scrollFrame !== 0) {
@@ -573,6 +610,9 @@ onBeforeUnmount(() => {
     scrollFrame = 0;
   }
   window.removeEventListener('keydown', onReaderKeydown);
+  window.removeEventListener('wheel', clearPendingJump);
+  window.removeEventListener('touchstart', clearPendingJump);
+  window.removeEventListener('pointerdown', clearPendingJump);
 });
 </script>
 

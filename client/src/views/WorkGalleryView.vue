@@ -128,7 +128,7 @@
         :background-path="backgroundPath"
         :creator-id="canonicalId"
         :volume-online="work.volume?.online !== false"
-        :modal-open="showMedia"
+        :modal-open="readerModalOpen"
         :reading-role="readingProgressRole"
       />
       <div
@@ -442,6 +442,13 @@ const creatorName = computed(() => canonicalCreatorName.value || work.value?.fol
 const backgroundPath = computed(() => route.name !== 'canonical-work-gallery' ? route.fullPath
   : router.resolve({ path: route.path, query: libraryReadingQuery(route.fullPath) }).fullPath);
 const showMedia = computed(() => route.name === 'canonical-work-gallery' && route.query.media !== undefined);
+const readerModalOpen = computed(
+  () =>
+    showMedia.value ||
+    removalOpen.value ||
+    authStore.unlockDialogOpen ||
+    (route.name === 'image' && Boolean(appStore.imageModalBackgroundPath))
+);
 let closingMedia = false;
 async function closeMedia() {
   if (closingMedia || !showMedia.value) return;
