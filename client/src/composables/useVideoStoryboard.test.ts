@@ -208,28 +208,43 @@ describe('useVideoStoryboard', () => {
       });
 
       const wrapper = mount(Harness, { global: { plugins: [pinia] } });
-      // 401 -> silent, no AUTH_REQUIRED_EVENT, not blacklisted
+      // 401 -> silent, no AUTH_REQUIRED_EVENT, enters transient cooldown (not permanently blacklisted)
       wrapper.vm.triggerNow();
       await flushPromises();
       expect(authEvents).not.toHaveBeenCalled();
       expect(wrapper.vm.storyboard).toBeNull();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
 
-      // 503 -> transient, not blacklisted
+      // Repeated hover within 30s cooldown is suppressed
+      wrapper.vm.triggerNow();
+      await flushPromises();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // After 30s cooldown expires -> retries -> 503 enters fresh 30s cooldown
+      await vi.advanceTimersByTimeAsync(30_000);
       wrapper.vm.triggerNow();
       await flushPromises();
       expect(fetchMock).toHaveBeenCalledTimes(2);
 
-      // 404 while anonymous -> cached for anonymous access key
+      // Repeated hover within 30s after 503 (e.g. offline volume) is suppressed (prevents 503 storm)
+      await vi.advanceTimersByTimeAsync(15_000);
+      wrapper.vm.triggerNow();
+      await flushPromises();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      // After full 30s cooldown expires -> retries -> 404 while anonymous is cached for anonymous access key
+      await vi.advanceTimersByTimeAsync(15_000);
       wrapper.vm.triggerNow();
       await flushPromises();
       expect(fetchMock).toHaveBeenCalledTimes(3);
 
-      // Same anonymous state -> negative cache hit (no extra fetch)
+      // Same anonymous state -> negative cache hit even after cooldown window (no extra fetch)
+      await vi.advanceTimersByTimeAsync(60_000);
       wrapper.vm.triggerNow();
       await flushPromises();
       expect(fetchMock).toHaveBeenCalledTimes(3);
 
-      // User logs in -> mediaAccessKey changes -> retries and succeeds!
+      // User logs in -> mediaAccessKey changes -> retries immediately and succeeds!
       authStore.authenticated = true;
       authStore.role = 'admin';
       await flushPromises();
@@ -240,5 +255,52 @@ describe('useVideoStoryboard', () => {
     } finally {
       window.removeEventListener(AUTH_REQUIRED_EVENT, authEvents);
     }
+  });
+
+  it('does not trigger transient cooldown when an in-flight request is intentionally aborted by media switch', async () => {
+    let callCount = 0;
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const abortErr = new Error('aborted');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+          });
+        });
+      }
+      return Promise.resolve(jsonResponse(makePayload(41), 200));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const mediaId = ref(41);
+    const Harness = defineComponent({
+      setup() {
+        return useVideoStoryboard({
+          scope: 'gallery',
+          mediaId: () => mediaId.value,
+          enabled: () => true,
+          playbackStable: () => false
+        });
+      },
+      template: '<div />'
+    });
+
+    const wrapper = mount(Harness, { global: { plugins: [pinia] } });
+    wrapper.vm.triggerNow();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Switch away (aborts in-flight fetch for 41) then immediately switch back
+    mediaId.value = 42;
+    await flushPromises();
+    mediaId.value = 41;
+    await flushPromises();
+
+    // Media 41 must NOT be in 30s cooldown after intentional abort
+    wrapper.vm.triggerNow();
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(wrapper.vm.storyboard?.url).toContain('/api/gallery/media/41/storyboard-sheet?v=v-41');
   });
 });

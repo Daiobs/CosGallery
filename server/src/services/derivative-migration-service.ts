@@ -2349,6 +2349,8 @@ class DerivativeMigrationService {
       stampAbsolutePath: string;
       pairKey: string;
       imageId: number;
+      assetBytes: number;
+      stampBytes: number;
       totalBytes: number;
       mtimeMs: number;
     }
@@ -2392,7 +2394,9 @@ class DerivativeMigrationService {
               lstatRegularFileIfPresent(baseAbsolutePath),
               lstatRegularFileIfPresent(stampAbsolutePath)
             ]);
-            const totalBytes = (assetStat?.size ?? 0) + (stampStat?.size ?? 0);
+            const assetBytes = assetStat?.size ?? 0;
+            const stampBytes = stampStat?.size ?? 0;
+            const totalBytes = assetBytes + stampBytes;
             const creationMtimeMs = assetStat?.mtimeMs ?? stampStat?.mtimeMs ?? file.mtimeMs;
             if (totalBytes > 0) {
               onlineRetainedByPairKey.set(pairKey, {
@@ -2400,6 +2404,8 @@ class DerivativeMigrationService {
                 stampAbsolutePath,
                 pairKey,
                 imageId: owner.imageId,
+                assetBytes,
+                stampBytes,
                 totalBytes,
                 mtimeMs: creationMtimeMs
               });
@@ -2538,20 +2544,27 @@ class DerivativeMigrationService {
             candidate.assetAbsolutePath,
             context
           );
+          if (assetOutcome === 'busy') {
+            // Never delete the .version.json stamp or deduct bytes while the .webp asset is busy.
+            return;
+          }
+          if (assetOutcome === 'deleted') {
+            context.summary.deletedVideoStoryboardFiles += 1;
+            totalOnlineBytes = Math.max(0, totalOnlineBytes - candidate.assetBytes);
+          } else if (assetOutcome === 'missing') {
+            totalOnlineBytes = Math.max(0, totalOnlineBytes - candidate.assetBytes);
+          }
+
           const stampOutcome = await this.deleteAbsolutePathSafely(
             storyboardsRoot,
             candidate.stampAbsolutePath,
             context
           );
-
-          if (assetOutcome === 'deleted') {
-            context.summary.deletedVideoStoryboardFiles += 1;
-          }
           if (stampOutcome === 'deleted') {
             context.summary.deletedVideoStoryboardFiles += 1;
-          }
-          if (assetOutcome === 'deleted' || stampOutcome === 'deleted') {
-            totalOnlineBytes = Math.max(0, totalOnlineBytes - candidate.totalBytes);
+            totalOnlineBytes = Math.max(0, totalOnlineBytes - candidate.stampBytes);
+          } else if (stampOutcome === 'missing') {
+            totalOnlineBytes = Math.max(0, totalOnlineBytes - candidate.stampBytes);
           }
         });
       }

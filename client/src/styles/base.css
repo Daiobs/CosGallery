@@ -1372,8 +1372,8 @@ media-slider-thumbnail img,
   will-change: width, height, transform;
 }
 
-.video-progress-footer__preview-time,
-.reel-player-card__preview-time {
+.vds-slider-preview .video-progress-footer__preview-time,
+.vds-slider-preview .reel-player-card__preview-time {
   padding: 0.1rem 0.45rem;
   border-radius: 0.25rem;
   background: rgba(0, 0, 0, 0.82);

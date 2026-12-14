@@ -307,12 +307,16 @@ export function parseStoryboardMetadata(raw: unknown): VideoStoryboardMetadata |
     typeof obj.cols !== 'number' || !Number.isInteger(obj.cols) || obj.cols <= 0 ||
     typeof obj.rows !== 'number' || !Number.isInteger(obj.rows) || obj.rows <= 0 ||
     typeof obj.count !== 'number' || !Number.isInteger(obj.count) || obj.count <= 0 ||
+    obj.cols * obj.rows < obj.count ||
     typeof obj.durationSec !== 'number' || !Number.isFinite(obj.durationSec) || obj.durationSec < STORYBOARD_MIN_DURATION_SEC ||
     !Array.isArray(obj.tiles) || obj.tiles.length !== obj.count
   ) {
     return null;
   }
 
+  const maxTileX = (obj.cols - 1) * obj.tileWidth;
+  const maxTileY = (obj.rows - 1) * obj.tileHeight;
+  let prevStartTime = 0;
   const tiles: VideoStoryboardTile[] = [];
   for (let i = 0; i < obj.tiles.length; i += 1) {
     const tile = obj.tiles[i] as Partial<VideoStoryboardTile> | null;
@@ -320,14 +324,18 @@ export function parseStoryboardMetadata(raw: unknown): VideoStoryboardMetadata |
       !tile ||
       typeof tile !== 'object' ||
       typeof tile.startTime !== 'number' || !Number.isFinite(tile.startTime) || tile.startTime < 0 ||
-      typeof tile.x !== 'number' || !Number.isInteger(tile.x) || tile.x < 0 ||
-      typeof tile.y !== 'number' || !Number.isInteger(tile.y) || tile.y < 0
+      typeof tile.x !== 'number' || !Number.isInteger(tile.x) || tile.x < 0 || tile.x > maxTileX ||
+      typeof tile.y !== 'number' || !Number.isInteger(tile.y) || tile.y < 0 || tile.y > maxTileY
     ) {
       return null;
     }
     if (i === 0 && tile.startTime !== 0) {
       return null;
     }
+    if (i > 0 && tile.startTime < prevStartTime) {
+      return null;
+    }
+    prevStartTime = tile.startTime;
     tiles.push({ startTime: tile.startTime, x: tile.x, y: tile.y });
   }
 

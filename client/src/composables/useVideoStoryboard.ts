@@ -16,15 +16,19 @@ export interface UseVideoStoryboardOptions {
 }
 
 const DEFAULT_PREWARM_DELAY_MS = 1000;
+const TRANSIENT_ERROR_COOLDOWN_MS = 30_000;
 const MAX_STORYBOARD_CACHE_ENTRIES = 128;
 const MAX_UNAVAILABLE_CACHE_ENTRIES = 256;
+const MAX_TRANSIENT_COOLDOWN_ENTRIES = 256;
 
 const storyboardCache = new Map<string, ThumbnailStoryboard>();
 const unavailableCache = new Set<string>();
+const transientCooldownCache = new Map<string, number>();
 
 export function clearVideoStoryboardCache(): void {
   storyboardCache.clear();
   unavailableCache.clear();
+  transientCooldownCache.clear();
 }
 
 function normalizeMediaId(value: number | null | undefined): number | null {
@@ -56,6 +60,7 @@ function setCachedStoryboard(key: string, value: ThumbnailStoryboard): void {
 }
 
 function markUnavailable(key: string): void {
+  transientCooldownCache.delete(key);
   if (unavailableCache.has(key)) return;
   if (unavailableCache.size >= MAX_UNAVAILABLE_CACHE_ENTRIES) {
     const oldestKey = unavailableCache.keys().next().value;
@@ -64,6 +69,28 @@ function markUnavailable(key: string): void {
     }
   }
   unavailableCache.add(key);
+}
+
+function isInTransientCooldown(key: string): boolean {
+  const expiresAt = transientCooldownCache.get(key);
+  if (expiresAt === undefined) return false;
+  if (Date.now() >= expiresAt) {
+    transientCooldownCache.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function markTransientCooldown(key: string): void {
+  if (transientCooldownCache.has(key)) {
+    transientCooldownCache.delete(key);
+  } else if (transientCooldownCache.size >= MAX_TRANSIENT_COOLDOWN_ENTRIES) {
+    const oldestKey = transientCooldownCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      transientCooldownCache.delete(oldestKey);
+    }
+  }
+  transientCooldownCache.set(key, Date.now() + TRANSIENT_ERROR_COOLDOWN_MS);
 }
 
 function resolveOrigin(): string {
@@ -201,6 +228,7 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
         return;
       }
       if (!response.ok) {
+        markTransientCooldown(key);
         return;
       }
 
@@ -215,13 +243,21 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
       }
       const parsed = toVidstackStoryboard(payload);
       if (!parsed) {
+        markTransientCooldown(key);
         return;
       }
+      transientCooldownCache.delete(key);
       setCachedStoryboard(key, parsed);
       currentLoadedKey = key;
       storyboard.value = parsed;
-    } catch {
-      // AbortError, transient server/network errors, or JSON parse failures degrade silently.
+    } catch (error) {
+      // AbortError is an intentional client cancellation and must never trigger cooldown.
+      const isAborted =
+        activeController.signal.aborted ||
+        (error instanceof Error && error.name === 'AbortError');
+      if (!isAborted && !disposed) {
+        markTransientCooldown(key);
+      }
     } finally {
       if (controller === activeController) {
         controller = null;
@@ -243,7 +279,7 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
       storyboard.value = cached;
       return;
     }
-    if (unavailableCache.has(key)) return;
+    if (unavailableCache.has(key) || isInTransientCooldown(key)) return;
     if (inFlightKey === key && controller) return;
 
     clearPrewarmTimer();
@@ -287,7 +323,7 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
         clearPrewarmTimer();
       }
 
-      if (unavailableCache.has(key)) {
+      if (unavailableCache.has(key) || isInTransientCooldown(key)) {
         cancelPending();
         return;
       }
@@ -315,7 +351,9 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
             disposed ||
             !options.enabled() ||
             normalizeMediaId(options.mediaId()) !== mediaId ||
-            !options.playbackStable()
+            !options.playbackStable() ||
+            unavailableCache.has(key) ||
+            isInTransientCooldown(key)
           ) {
             return;
           }

@@ -297,6 +297,9 @@ export async function serveVideoStoryboard(
       throw new ReelPlaybackError(503, 'DATABASE_UNAVAILABLE', 'Persistent database is unavailable; storyboard generation is blocked.');
     }
 
+    // Fast-fail offline/disabled/blocked volumes before queuing or acquiring generation locks.
+    volumeResolver.assertOnlineLocalPathForImage(initial);
+
     const candidates = getVideoStoryboardCandidateLocations(initial);
     const primary = candidates[0]!;
 
@@ -332,6 +335,12 @@ export async function serveVideoStoryboard(
             validate();
           };
           validateDuringWork();
+          const warmInsideLock = await withDerivativeOutputRead(primary.output, () =>
+            readValidStoryboardStamp(primary.output, primary.version)
+          );
+          if (warmInsideLock) {
+            return warmInsideLock;
+          }
           const { absolutePath: sourcePath } = volumeResolver.assertOnlineLocalPathForImage(initial);
           return generateVideoStoryboard({
             sourcePath,

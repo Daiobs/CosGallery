@@ -229,6 +229,7 @@ describe.sequential('video storyboard HTTP delivery, warm cache, auth gating, an
   let shutdownCoordinator: typeof import('../src/services/shutdown-coordinator.js')['shutdownCoordinator'];
   let volumeResolver: typeof import('../src/services/volume-resolver.js')['volumeResolver'];
   let VolumeAvailabilityError: typeof import('../src/services/volume-resolver.js')['VolumeAvailabilityError'];
+  let maintenanceOperationLock: typeof import('../src/services/maintenance-operation-lock.js')['maintenanceOperationLock'];
   let runBinaryMock: ReturnType<typeof vi.fn>;
   let runTextMock: ReturnType<typeof vi.fn>;
   let syntheticSpritePng: Buffer;
@@ -294,6 +295,7 @@ describe.sequential('video storyboard HTTP delivery, warm cache, auth gating, an
     ({ diskSpaceGuard, InsufficientDiskSpaceError } = await import('../src/services/disk-space-guard.js'));
     ({ shutdownCoordinator } = await import('../src/services/shutdown-coordinator.js'));
     ({ volumeResolver, VolumeAvailabilityError } = await import('../src/services/volume-resolver.js'));
+    ({ maintenanceOperationLock } = await import('../src/services/maintenance-operation-lock.js'));
 
     const { serveVideoStoryboard, serveVideoStoryboardSheet } = await import('../src/routes/reel-media.js');
     const app = express();
@@ -645,5 +647,151 @@ describe.sequential('video storyboard HTTP delivery, warm cache, auth gating, an
     await expect(fs.stat(midLoc.output)).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(fs.stat(newLoc.output)).resolves.toBeDefined();
     await expect(fs.stat(offlineLoc.output)).resolves.toBeDefined();
+  });
+
+  it('[P1-1] preserves .version.json stamp and byte quota accounting when FIFO .webp unlink hits EBUSY', async () => {
+    const busyOld = await seedVideo({ name: 'gc-busy-old', durationMs: 30_000 });
+    const evictableMid = await seedVideo({ name: 'gc-busy-mid', durationMs: 30_000 });
+    const freshNew = await seedVideo({ name: 'gc-busy-new', durationMs: 30_000 });
+
+    async function seedPair(image: typeof busyOld, ageMs: number, payloadBytes: number) {
+      const location = reelVersion.getVideoStoryboardLocation(image);
+      const plan = storyboardService.computeStoryboardPlan(30, 1920, 1080)!;
+      const { sampleTimes: _ignored, ...metadata } = plan;
+      await fs.mkdir(path.dirname(location.output), { recursive: true });
+      await fs.writeFile(location.output, Buffer.alloc(payloadBytes, 0x57));
+      const ts = new Date(Date.now() - ageMs);
+      await fs.utimes(location.output, ts, ts);
+      await versions.stampDerivative(location.output, location.version, { storyboard: metadata });
+      await fs.utimes(versions.derivativeStampPath(location.output), ts, ts);
+      return location;
+    }
+
+    const busyLoc = await seedPair(busyOld, 15 * DAY_MS, 2000);
+    const midLoc = await seedPair(evictableMid, 10 * DAY_MS, 2000);
+    const newLoc = await seedPair(freshNew, 1 * DAY_MS, 2000);
+
+    const busyKey = path.resolve(busyLoc.output).toLowerCase();
+    const realUnlink = fs.unlink.bind(fs);
+    const unlinkSpy = vi.spyOn(fs, 'unlink').mockImplementation(async (target) => {
+      if (path.resolve(String(target)).toLowerCase() === busyKey) {
+        const busyError = Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+        throw busyError;
+      }
+      return realUnlink(target);
+    });
+
+    try {
+      // Total online is ~3 * (2000 + ~550) ≈ 7650 bytes; cap at 5500 requires evicting 1 full pair.
+      // Because busyLoc hits EBUSY, its stamp MUST remain intact AND totalOnlineBytes MUST NOT be deducted,
+      // forcing FIFO to continue and evict midLoc instead!
+      const summary = await migrationService.cleanupStaleDerivatives({
+        videoStoryboardSoftCapBytes: 5500
+      });
+      expect(summary.skippedBusyFiles).toBeGreaterThanOrEqual(1);
+      expect(summary.deletedVideoStoryboardFiles).toBe(2);
+
+      // busyLoc asset AND stamp survive intact (still a valid warm storyboard!)
+      await expect(fs.stat(busyLoc.output)).resolves.toBeDefined();
+      await expect(fs.stat(versions.derivativeStampPath(busyLoc.output))).resolves.toBeDefined();
+      expect(await storyboardService.readValidStoryboardStamp(busyLoc.output, busyLoc.version)).not.toBeNull();
+
+      // midLoc was evicted instead because busyLoc's bytes were not falsely deducted; newLoc survives
+      await expect(fs.stat(midLoc.output)).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(fs.stat(versions.derivativeStampPath(midLoc.output))).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(fs.stat(newLoc.output)).resolves.toBeDefined();
+    } finally {
+      unlinkSpy.mockRestore();
+    }
+  });
+
+  it('[P2-1] fast-fails offline cold misses before acquiring generation lock and skips redundant FFmpeg on lock-internal warm hit', async () => {
+    const offlineImage = await seedVideo({ name: 'clip-offline-fastfail', durationMs: 30_000 });
+    const runGenSpy = vi.spyOn(maintenanceOperationLock, 'runGeneration');
+    const offlineSpy = vi.spyOn(volumeResolver, 'assertOnlineLocalPathForImage').mockImplementationOnce(() => {
+      throw new VolumeAvailabilityError({
+        status: 503,
+        code: 'VOLUME_OFFLINE',
+        message: 'Storage volume is offline',
+        volumeId: 2,
+        volumeState: 'offline'
+      });
+    });
+
+    const offlineRes = await fetch(`${origin}/api/gallery/media/${offlineImage.id}/storyboard`);
+    expect(offlineRes.status).toBe(503);
+    expect(runGenSpy).not.toHaveBeenCalled();
+    expect(runBinaryMock).not.toHaveBeenCalled();
+    offlineSpy.mockRestore();
+    runGenSpy.mockRestore();
+
+    // Simulate concurrent race: warm cache becomes valid right before generation lock body runs
+    const raceImage = await seedVideo({ name: 'clip-lock-warm-recheck', durationMs: 30_000 });
+    const location = reelVersion.getVideoStoryboardLocation(raceImage);
+    const plan = storyboardService.computeStoryboardPlan(30, 1920, 1080)!;
+    const { sampleTimes: _ignored, ...expectedMeta } = plan;
+
+    const origRunGeneration = maintenanceOperationLock.runGeneration.bind(maintenanceOperationLock);
+    const raceSpy = vi.spyOn(maintenanceOperationLock, 'runGeneration').mockImplementationOnce(async (work) => {
+      await fs.mkdir(path.dirname(location.output), { recursive: true });
+      await fs.writeFile(location.output, Buffer.from('RIFF0000WEBPVP8 '));
+      await versions.stampDerivative(location.output, location.version, { storyboard: expectedMeta });
+      return origRunGeneration(work);
+    });
+
+    try {
+      const raceRes = await fetch(`${origin}/api/gallery/media/${raceImage.id}/storyboard`);
+      expect(raceRes.status).toBe(200);
+      const body = (await raceRes.json()) as { count: number; version: string };
+      expect(body.version).toBe(location.version);
+      expect(body.count).toBe(expectedMeta.count);
+      expect(runBinaryMock).not.toHaveBeenCalled();
+    } finally {
+      raceSpy.mockRestore();
+    }
+  });
+
+  it('[P2-2] rejects out-of-bounds or non-monotonic storyboard tile metadata and self-heals on fetch', async () => {
+    const validPlan = storyboardService.computeStoryboardPlan(30, 1920, 1080)!;
+    const { sampleTimes: _ignored, ...baseMeta } = validPlan;
+
+    // 1. cols * rows < count
+    expect(storyboardService.parseStoryboardMetadata({ ...baseMeta, cols: 2, rows: 2 })).toBeNull();
+    // 2. tile.x out of bounds (> (cols - 1) * tileWidth)
+    expect(
+      storyboardService.parseStoryboardMetadata({
+        ...baseMeta,
+        tiles: baseMeta.tiles.map((t, i) => (i === 1 ? { ...t, x: baseMeta.cols * baseMeta.tileWidth } : t))
+      })
+    ).toBeNull();
+    // 3. tile.y out of bounds (> (rows - 1) * tileHeight)
+    expect(
+      storyboardService.parseStoryboardMetadata({
+        ...baseMeta,
+        tiles: baseMeta.tiles.map((t, i) => (i === 1 ? { ...t, y: baseMeta.rows * baseMeta.tileHeight } : t))
+      })
+    ).toBeNull();
+    // 4. non-monotonic tile.startTime (< prevStartTime)
+    const nonMonotonicTiles = baseMeta.tiles.map((t, i) =>
+      i === 2 ? { ...t, startTime: Math.max(0, baseMeta.tiles[1].startTime - 1) } : t
+    );
+    expect(storyboardService.parseStoryboardMetadata({ ...baseMeta, tiles: nonMonotonicTiles })).toBeNull();
+
+    // End-to-end self-heal: tampered out-of-bounds stamp on disk triggers forced regeneration
+    const image = await seedVideo({ name: 'clip-tampered-tiles', durationMs: 30_000 });
+    const location = reelVersion.getVideoStoryboardLocation(image);
+    await fs.mkdir(path.dirname(location.output), { recursive: true });
+    await fs.writeFile(location.output, Buffer.from('corrupt-sheet'));
+    await versions.stampDerivative(location.output, location.version, {
+      storyboard: { ...baseMeta, tiles: nonMonotonicTiles }
+    });
+    expect(await storyboardService.readValidStoryboardStamp(location.output, location.version)).toBeNull();
+
+    const healedRes = await fetch(`${origin}/api/gallery/media/${image.id}/storyboard`);
+    expect(healedRes.status).toBe(200);
+    expect(runBinaryMock).toHaveBeenCalledTimes(1);
+    const healedStamp = await storyboardService.readValidStoryboardStamp(location.output, location.version);
+    expect(healedStamp).not.toBeNull();
+    expect(healedStamp!.tiles[2].startTime).toBeGreaterThanOrEqual(healedStamp!.tiles[1].startTime);
   });
 });

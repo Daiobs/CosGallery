@@ -510,5 +510,9 @@ describe('Video storyboard wiring across all 4 player surfaces and SharedPostVie
     expect(reelCardVue).toContain('.reel-player-card__player :deep(media-slider-thumbnail img)');
     expect(reelCardVue).toContain('--media-slider-preview-offset: 72px;');
     expect(reelCardVue).toContain('.reel-player-card__preview[data-visible]');
+
+    // [P3-1] Higher-specificity (0,2,0) preview time capsule beats lazy-loaded sliders.css .vds-slider-value (0,1,0)
+    expect(baseCss).toContain('.vds-slider-preview .video-progress-footer__preview-time');
+    expect(baseCss).toContain('.vds-slider-preview .reel-player-card__preview-time');
   });
 });
