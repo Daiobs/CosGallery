@@ -103,7 +103,7 @@ describe.sequential('scoped reel playback resolution', () => {
     const stat = vi.spyOn(fs, 'stat');
     expect(await resolve(post.id)).toEqual({
       previewUrl: `/previews/clips/clip.mp4?v=${versions.imageDerivativeVersion(image, 'preview')}`,
-      previewReady: true, originalUrl: null, originalMimeType: null, remuxUrl: null, remuxMimeType: null, remuxReady: false
+      previewReady: true, originalUrl: null, originalMimeType: null, remuxUrl: null, remuxMimeType: null, remuxReady: false, storyboardReady: false
     });
     expect(stat.mock.calls.some(([target]) => target === image.absolute_path)).toBe(true);
   });

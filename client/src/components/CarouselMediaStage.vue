@@ -35,6 +35,7 @@
       :autoplay="autoplay"
       :load="autoplay ? (loading === 'eager' ? 'eager' : 'visible') : (nativeVideoPlayback ? (loading === 'eager' ? 'eager' : 'visible') : 'play')"
       :preload="nativeVideoPlayback ? undefined : (autoplay ? 'metadata' : 'auto')"
+      :disable-storyboard="disableStoryboard"
       variant="viewer"
       @mute-change="appStore.setVideoMuted"
     />
@@ -132,6 +133,7 @@ const props = withDefaults(
     autoplay?: boolean;
     nativeVideoPlayback?: boolean;
     fitContainer?: boolean;
+    disableStoryboard?: boolean;
   }>(),
   {
     totalCount: undefined,
@@ -144,7 +146,8 @@ const props = withDefaults(
     muted: true,
     autoplay: false,
     nativeVideoPlayback: false,
-    fitContainer: false
+    fitContainer: false,
+    disableStoryboard: false
   }
 );
 

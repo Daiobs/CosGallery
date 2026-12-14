@@ -13,6 +13,7 @@ const configuredDerivativeConcurrency = normalizeConcurrency(appConfig.scanDeriv
 // and serialize heavy video transcodes at 1 to protect mechanical HDDs.
 export const imageGenerationLimit = pLimit(configuredDerivativeConcurrency);
 export const videoThumbnailLimit = pLimit(Math.max(1, Math.min(2, configuredDerivativeConcurrency)));
+export const videoStoryboardLimit = pLimit(1);
 export const videoTranscodeLimit = pLimit(1);
 export const videoGenerationLimit = videoTranscodeLimit;
 export const mediaGenerationLimit = imageGenerationLimit;

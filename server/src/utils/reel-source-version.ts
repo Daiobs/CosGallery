@@ -27,6 +27,8 @@ export interface ReelRemuxLocation {
   isLegacy: boolean;
 }
 
+export type VideoStoryboardLocation = ReelRemuxLocation;
+
 interface CachedReelDbNamespaces {
   versionKey: string;
   primaryNamespace: string;
@@ -196,6 +198,58 @@ function buildReelRemuxLocationForNamespace(
   };
 }
 
+function buildVideoStoryboardLocationForNamespace(
+  namespace: string,
+  image: ReelVersionRecord,
+  isLegacy: boolean
+): VideoStoryboardLocation {
+  const mediaType = `video-storyboard:${reelSourceIdentityWithNamespace(namespace, image)}`;
+  const version = derivativeVersion(
+    derivativeSourceVersion(image.file_size, image.mtime_ms),
+    'preview',
+    mediaType,
+  );
+  return {
+    version,
+    mediaType,
+    output: safeJoin(
+      appConfig.previewsDir,
+      `${VIDEO_STORYBOARDS_DIRECTORY_NAME}/${image.id}/${version}.webp`,
+    ),
+    namespace,
+    isLegacy
+  };
+}
+
+function collectOrderedReelNamespaces(image: ReelVersionRecord): Array<{ namespace: string; isLegacy: boolean }> {
+  const dbNamespaces = readDbReelNamespaces();
+  const primaryNamespace = dbNamespaces?.primaryNamespace ?? appConfig.galleryRoot;
+  const seen = new Set<string>([primaryNamespace]);
+  const ordered: Array<{ namespace: string; isLegacy: boolean }> = [
+    { namespace: primaryNamespace, isLegacy: false }
+  ];
+
+  // Fallback 1: primary volume UUID if libraryId was persisted after an earlier write.
+  if (dbNamespaces?.primaryVolumeUuid && !seen.has(dbNamespaces.primaryVolumeUuid)) {
+    seen.add(dbNamespaces.primaryVolumeUuid);
+    ordered.push({ namespace: dbNamespaces.primaryVolumeUuid, isLegacy: true });
+  }
+
+  // Fallback 2 (#4=B hard requirement): DB-persisted legacy_gallery_root ONLY (never runtime appConfig.galleryRoot).
+  const folderLegacyRoot = readFolderVolumeLegacyGalleryRoot(image.folder_id);
+  if (folderLegacyRoot && !seen.has(folderLegacyRoot)) {
+    seen.add(folderLegacyRoot);
+    ordered.push({ namespace: folderLegacyRoot, isLegacy: true });
+  }
+
+  if (dbNamespaces?.primaryLegacyGalleryRoot && !seen.has(dbNamespaces.primaryLegacyGalleryRoot)) {
+    seen.add(dbNamespaces.primaryLegacyGalleryRoot);
+    ordered.push({ namespace: dbNamespaces.primaryLegacyGalleryRoot, isLegacy: true });
+  }
+
+  return ordered;
+}
+
 export function clearReelSourceVersionCache(): void {
   reelOriginalVersionCache.clear();
 }
@@ -225,42 +279,39 @@ export function getReelOriginalVersion(image: ReelVersionRecord): string {
 }
 
 export const REEL_REMUX_DIRECTORY_NAME = '.reel-remux';
+export const VIDEO_STORYBOARDS_DIRECTORY_NAME = '.video-storyboards';
 
 export function getReelRemuxRootDir(): string {
   return safeJoin(appConfig.previewsDir, REEL_REMUX_DIRECTORY_NAME);
 }
 
+export function getVideoStoryboardsRootDir(): string {
+  return safeJoin(appConfig.previewsDir, VIDEO_STORYBOARDS_DIRECTORY_NAME);
+}
+
 export function getReelRemuxCandidateLocations(image: ReelVersionRecord): ReelRemuxLocation[] {
-  const dbNamespaces = readDbReelNamespaces();
-  const primaryNamespace = dbNamespaces?.primaryNamespace ?? appConfig.galleryRoot;
-  const seen = new Set<string>([primaryNamespace]);
-  const candidates: ReelRemuxLocation[] = [
-    buildReelRemuxLocationForNamespace(primaryNamespace, image, false)
-  ];
-
-  // Fallback 1: primary volume UUID if libraryId was persisted after an earlier remux write.
-  if (dbNamespaces?.primaryVolumeUuid && !seen.has(dbNamespaces.primaryVolumeUuid)) {
-    seen.add(dbNamespaces.primaryVolumeUuid);
-    candidates.push(buildReelRemuxLocationForNamespace(dbNamespaces.primaryVolumeUuid, image, true));
-  }
-
-  // Fallback 2 (#4=B hard requirement): DB-persisted legacy_gallery_root ONLY (never runtime appConfig.galleryRoot).
-  const folderLegacyRoot = readFolderVolumeLegacyGalleryRoot(image.folder_id);
-  if (folderLegacyRoot && !seen.has(folderLegacyRoot)) {
-    seen.add(folderLegacyRoot);
-    candidates.push(buildReelRemuxLocationForNamespace(folderLegacyRoot, image, true));
-  }
-
-  if (dbNamespaces?.primaryLegacyGalleryRoot && !seen.has(dbNamespaces.primaryLegacyGalleryRoot)) {
-    seen.add(dbNamespaces.primaryLegacyGalleryRoot);
-    candidates.push(buildReelRemuxLocationForNamespace(dbNamespaces.primaryLegacyGalleryRoot, image, true));
-  }
-
-  return candidates;
+  return collectOrderedReelNamespaces(image).map(({ namespace, isLegacy }) =>
+    buildReelRemuxLocationForNamespace(namespace, image, isLegacy)
+  );
 }
 
 export function getReelRemuxLocation(image: ReelVersionRecord) {
   const primary = buildReelRemuxLocationForNamespace(resolvePrimaryReelNamespace(), image, false);
+  return {
+    version: primary.version,
+    mediaType: primary.mediaType,
+    output: primary.output
+  };
+}
+
+export function getVideoStoryboardCandidateLocations(image: ReelVersionRecord): VideoStoryboardLocation[] {
+  return collectOrderedReelNamespaces(image).map(({ namespace, isLegacy }) =>
+    buildVideoStoryboardLocationForNamespace(namespace, image, isLegacy)
+  );
+}
+
+export function getVideoStoryboardLocation(image: ReelVersionRecord) {
+  const primary = buildVideoStoryboardLocationForNamespace(resolvePrimaryReelNamespace(), image, false);
   return {
     version: primary.version,
     mediaType: primary.mediaType,

@@ -40,7 +40,9 @@
         v-if="showControls"
         :variant="variant"
         :time-label="computedTimeLabel"
+        :storyboard="storyboard"
         data-swipe-ignore="true"
+        @scrub-intent="triggerStoryboardNow"
       >
         <template #leading>
           <div class="video-media-player__controls-group" data-swipe-ignore="true">
@@ -172,6 +174,7 @@ import { useLazyHlsLoader } from '../composables/useLazyHlsLoader';
 import { useNativeVideoMuteSync } from '../composables/useNativeVideoMuteSync';
 import { useVideoFrameReady } from '../composables/useVideoFrameReady';
 import { useVideoPlayback } from '../composables/useVideoPlayback';
+import { useVideoStoryboard } from '../composables/useVideoStoryboard';
 import { toPlayerSrc } from '../utils/hls-detection';
 import { videoPreviewWouldDownscale } from '../utils/media';
 import { diagnoseMediaFailure, mediaAccessKey, reportMediaLoadIssue } from '../utils/media-load-diagnostics';
@@ -207,6 +210,7 @@ const props = withDefaults(
     variant?: 'feed' | 'viewer';
     showControls?: boolean;
     timeLabel?: string;
+    disableStoryboard?: boolean;
   }>(),
   {
     hlsUrl: null,
@@ -225,7 +229,8 @@ const props = withDefaults(
     preload: undefined,
     variant: 'viewer',
     showControls: true,
-    timeLabel: ''
+    timeLabel: '',
+    disableStoryboard: false
   }
 );
 
@@ -313,6 +318,7 @@ const knownDuration = () => Number.isFinite(props.durationMs) && Number(props.du
 const durationSec = ref(knownDuration());
 const currentTimeSec = ref(0);
 const isPaused = ref(false);
+const playbackCanPlay = ref(false);
 const showPausedIndicator = ref(false);
 const isHd = ref(false);
 let pendingRestoreState: { currentTime: number; wasPaused: boolean } | null = null;
@@ -345,7 +351,7 @@ const basePreviewUrl = computed<string>(() => {
 const {
   videoSource, state: playbackState, statusText: playbackStatus,
   toggle: toggleNativePlayback, play: playNative, pause: pauseNative,
-  matchesSource, canUsePreview, usePreview
+  matchesSource, canUsePreview, usePreview, storyboardReady
 } = useVideoPlayback(
   () => ({ mediaId: props.mediaId!, previewUrl: basePreviewUrl.value }),
   () => nativePlaybackActive.value, playerElement, () => props.muted, () => props.autoplay || nativeActivated.value,
@@ -392,6 +398,19 @@ const isVideoPending = computed(() =>
     ? playbackState.value === 'resolving' || playbackState.value === 'preparing' || playbackState.value === 'buffering'
     : false
 );
+const {
+  storyboard,
+  triggerNow: triggerStoryboardNow
+} = useVideoStoryboard({
+  scope: 'gallery',
+  mediaId: () => (nativePlayback.value ? props.mediaId : null),
+  enabled: () => !props.disableStoryboard && nativePlaybackActive.value,
+  storyboardReady: () => storyboardReady.value,
+  playbackStable: () =>
+    nativePlaybackActive.value &&
+    !isVideoFailed.value &&
+    (playbackCanPlay.value || playbackState.value === 'playing')
+});
 
 function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
@@ -566,6 +585,17 @@ function setupListeners() {
     });
   };
 
+  const onCanPlay = (event: Event) => {
+    if (!currentSource()) return;
+    playbackCanPlay.value = true;
+    updateDuration(event);
+  };
+
+  const onPlaying = () => {
+    if (!currentSource()) return;
+    playbackCanPlay.value = true;
+  };
+
   const onPlay = () => {
     if (!currentSource()) return;
     isPaused.value = false;
@@ -578,15 +608,21 @@ function setupListeners() {
   };
 
   player.addEventListener('loaded-metadata', onLoadedMetadata);
-  player.addEventListener('can-play', updateDuration);
+  player.addEventListener('can-play', onCanPlay);
+  player.addEventListener('playing', onPlaying);
   player.addEventListener('duration-change', updateDuration);
   player.addEventListener('time-update', onTimeUpdate);
   player.addEventListener('play', onPlay);
   player.addEventListener('pause', onPause);
 
+  if (player.hasAttribute('data-can-play') && currentSource()) {
+    playbackCanPlay.value = true;
+  }
+
   removeEventListeners = () => {
     player.removeEventListener('loaded-metadata', onLoadedMetadata);
-    player.removeEventListener('can-play', updateDuration);
+    player.removeEventListener('can-play', onCanPlay);
+    player.removeEventListener('playing', onPlaying);
     player.removeEventListener('duration-change', updateDuration);
     player.removeEventListener('time-update', onTimeUpdate);
     player.removeEventListener('play', onPlay);
@@ -614,6 +650,11 @@ watch([basePreviewUrl, () => props.mediaId], () => {
   pendingRestoreState = null;
   durationSec.value = knownDuration();
   currentTimeSec.value = 0;
+  playbackCanPlay.value = false;
+});
+
+watch([nativePlaybackActive, resolvedSourceKey], () => {
+  playbackCanPlay.value = false;
 });
 
 watch(() => props.durationMs, () => { if (!durationSec.value) durationSec.value = knownDuration(); });

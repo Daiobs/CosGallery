@@ -8,6 +8,7 @@ import { scannerService } from './scanner-service.js';
 import { getMimeTypeFromExtension, SUPPORTED_VIDEO_EXTENSIONS } from '../utils/image-utils.js';
 import { inspectReelVideo } from './reel-video-format.js';
 import { getReelOriginalVersion, getReelRemuxCandidateLocations, getReelRemuxLocation } from '../utils/reel-source-version.js';
+import { hasReadyVideoStoryboard } from './video-storyboard-service.js';
 import { buildVolumeAvailabilityError, VolumeAvailabilityError, volumeResolver } from './volume-resolver.js';
 export { getReelOriginalVersion, getReelRemuxCandidateLocations, getReelRemuxLocation } from '../utils/reel-source-version.js';
 
@@ -23,6 +24,7 @@ export interface ReelPlayback {
   remuxUrl: string | null;
   remuxMimeType: string | null;
   remuxReady: boolean;
+  storyboardReady?: boolean;
 }
 
 export type VideoPlaybackIdentity = 'post' | 'media' | 'gallery-media';
@@ -64,6 +66,7 @@ export async function resolveReelPlayback(id: number, inspectFallback = false, i
   // Readiness is advisory metadata, so never wait for a transcode's output lease.
   // The preview route validates again and holds its read lease while serving bytes.
   const previewReady = await hasCurrentDerivative(output, version);
+  const storyboardReady = await hasReadyVideoStoryboard(initial).catch(() => false);
   recheck();
   const result: ReelPlayback = {
     previewUrl: identity !== 'post' ? `${base}/preview?v=${version}` : `/previews/${initial.preview_path.split('/').map(encodeURIComponent).join('/')}?v=${version}`,
@@ -72,7 +75,8 @@ export async function resolveReelPlayback(id: number, inspectFallback = false, i
     originalMimeType: null,
     remuxUrl: null,
     remuxMimeType: null,
-    remuxReady: false
+    remuxReady: false,
+    storyboardReady
   };
   const remuxCandidates = getReelRemuxCandidateLocations(initial);
   const primaryRemux = remuxCandidates[0]!;

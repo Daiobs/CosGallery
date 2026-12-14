@@ -40,7 +40,10 @@ import { isNonemptyDerivative } from '../utils/derivative-cache.js';
 import {
   getReelRemuxCandidateLocations,
   getReelRemuxRootDir,
+  getVideoStoryboardCandidateLocations,
+  getVideoStoryboardsRootDir,
   REEL_REMUX_DIRECTORY_NAME,
+  VIDEO_STORYBOARDS_DIRECTORY_NAME,
   type ReelVersionRecord
 } from '../utils/reel-source-version.js';
 import { ensureWithinRoot, normalizePath, safeJoin } from '../utils/path-utils.js';
@@ -111,10 +114,13 @@ export interface DerivativeCleanupSummary {
   deletedFiles: number;
   deletedOrphans: number;
   deletedReelRemuxFiles: number;
+  deletedVideoStoryboardFiles: number;
   deletedTempFiles: number;
   skippedBusyFiles: number;
   warningCount: number;
 }
+
+export const VIDEO_STORYBOARD_SOFT_CAP_BYTES = 1024 * 1024 * 1024; // 1 GiB online-volume FIFO soft cap
 
 interface StreamedImageReferenceRow {
   id: number;
@@ -237,6 +243,10 @@ function isProtectedDirectoryName(name: string): boolean {
 
 function isReelRemuxDirectoryName(name: string): boolean {
   return name.toLowerCase() === REEL_REMUX_DIRECTORY_NAME.toLowerCase();
+}
+
+function isVideoStoryboardsDirectoryName(name: string): boolean {
+  return name.toLowerCase() === VIDEO_STORYBOARDS_DIRECTORY_NAME.toLowerCase();
 }
 
 function isRelativePathOutsideRoot(relative: string): boolean {
@@ -527,8 +537,12 @@ async function walkDerivativeFiles(
         continue;
       }
 
-      // Dedicated owner GC handles .reel-remux; keep generic orphan sweep out.
-      if (options.excludeReelRemux && currentRelativePath === '' && isReelRemuxDirectoryName(entry.name)) {
+      // Dedicated owner GC handles .reel-remux and .video-storyboards; keep generic orphan sweep out.
+      if (
+        options.excludeReelRemux &&
+        currentRelativePath === '' &&
+        (isReelRemuxDirectoryName(entry.name) || isVideoStoryboardsDirectoryName(entry.name))
+      ) {
         continue;
       }
 
@@ -875,7 +889,9 @@ class DerivativeMigrationService {
     };
   }
 
-  async cleanupStaleDerivatives(): Promise<DerivativeCleanupSummary> {
+  async cleanupStaleDerivatives(options?: {
+    videoStoryboardSoftCapBytes?: number;
+  }): Promise<DerivativeCleanupSummary> {
     assertStoragePersistentWritable(storageService, 'stale derivative cleanup');
     const cutoffIso = new Date(Date.now() - STALE_DERIVATIVE_RETENTION_MS).toISOString();
     const db = databaseManager.connection;
@@ -923,6 +939,7 @@ class DerivativeMigrationService {
         deletedFiles: 0,
         deletedOrphans: 0,
         deletedReelRemuxFiles: 0,
+        deletedVideoStoryboardFiles: 0,
         deletedTempFiles: 0,
         skippedBusyFiles: 0,
         warningCount: 0
@@ -940,6 +957,7 @@ class DerivativeMigrationService {
     await this.sweepDerivativeRoot(appConfig.thumbnailsDir, 'thumbnail', false, context);
     await this.sweepDerivativeRoot(appConfig.previewsDir, 'preview', true, context);
     await this.cleanupStaleReelRemuxes(context);
+    await this.cleanupStaleVideoStoryboards(context, options?.videoStoryboardSoftCapBytes);
 
     const { summary } = context;
 
@@ -948,6 +966,7 @@ class DerivativeMigrationService {
       summary.deletedFiles > 0 ||
       summary.deletedOrphans > 0 ||
       summary.deletedReelRemuxFiles > 0 ||
+      summary.deletedVideoStoryboardFiles > 0 ||
       summary.deletedTempFiles > 0 ||
       summary.warningCount > 0
     ) {
@@ -957,6 +976,9 @@ class DerivativeMigrationService {
       ];
       if (summary.deletedReelRemuxFiles > 0) {
         rows.push(['Deleted reel remux files', summary.deletedReelRemuxFiles]);
+      }
+      if (summary.deletedVideoStoryboardFiles > 0) {
+        rows.push(['Deleted video storyboard files', summary.deletedVideoStoryboardFiles]);
       }
       if (summary.deletedTempFiles > 0) {
         rows.push(['Deleted temporary files', summary.deletedTempFiles]);
@@ -1855,7 +1877,7 @@ class DerivativeMigrationService {
     assetAbsolutePath: string;
     evaluateRetention: () => PairRetentionEvaluation;
     minRetentionMs?: number;
-    counterField: 'deletedFiles' | 'deletedOrphans' | 'deletedReelRemuxFiles';
+    counterField: 'deletedFiles' | 'deletedOrphans' | 'deletedReelRemuxFiles' | 'deletedVideoStoryboardFiles';
     handledKeys: Set<string>;
     context: DerivativeCleanupContext;
   }): Promise<void> {
@@ -2082,7 +2104,11 @@ class DerivativeMigrationService {
     });
   }
 
-  private inspectReelOwnerState(imageId: number, context: DerivativeCleanupContext): ReelOwnerState {
+  private inspectVideoOwnerState(
+    imageId: number,
+    context: DerivativeCleanupContext,
+    resolveCandidates: (row: ReelOwnerRow) => Array<{ output: string }>
+  ): ReelOwnerState {
     const row = databaseManager.connection.prepare(
       context.hasFolderVolumeColumn
         ? `SELECT i.id, i.folder_id, i.relative_path, i.checksum_or_fingerprint, i.file_size, i.mtime_ms,
@@ -2100,7 +2126,7 @@ class DerivativeMigrationService {
       return { retainAllForImage: false, retainCurrentVersion: false, retainedOutputKeys: new Set() };
     }
 
-    // Layer 4: 100% exempt all .reel-remux files owned by any non-online volume.
+    // Layer 4: 100% exempt all video derivative files owned by any non-online volume.
     if (this.isVolumeCurrentlyProtectedNonOnline(row.volume_id, context)) {
       return { retainAllForImage: true, retainCurrentVersion: true, retainedOutputKeys: new Set() };
     }
@@ -2115,12 +2141,20 @@ class DerivativeMigrationService {
       return { retainAllForImage: false, retainCurrentVersion: false, retainedOutputKeys: new Set() };
     }
 
-    // Dual-key retention (#4=B): retain BOTH primary (libraryId) and DB legacy_gallery_root outputs.
+    // Multi-tier namespace retention: retain BOTH primary (libraryId) and DB legacy_gallery_root outputs.
     const retainedOutputKeys = new Set<string>();
-    for (const candidate of getReelRemuxCandidateLocations(row)) {
+    for (const candidate of resolveCandidates(row)) {
       retainedOutputKeys.add(normalizeFsKey(candidate.output));
     }
     return { retainAllForImage: false, retainCurrentVersion: true, retainedOutputKeys };
+  }
+
+  private inspectReelOwnerState(imageId: number, context: DerivativeCleanupContext): ReelOwnerState {
+    return this.inspectVideoOwnerState(imageId, context, getReelRemuxCandidateLocations);
+  }
+
+  private inspectVideoStoryboardOwnerState(imageId: number, context: DerivativeCleanupContext): ReelOwnerState {
+    return this.inspectVideoOwnerState(imageId, context, getVideoStoryboardCandidateLocations);
   }
 
   private async cleanupStaleReelRemuxes(context: DerivativeCleanupContext): Promise<void> {
@@ -2271,6 +2305,268 @@ class DerivativeMigrationService {
         entryStat.mtimeMs <= Date.now() - STALE_DERIVATIVE_RETENTION_MS
       ) {
         await pruneEmptyDirectories(reelRemuxRoot, entryPath, context.suppressDirectoryPruning);
+      }
+    }
+  }
+
+  private async cleanupStaleVideoStoryboards(
+    context: DerivativeCleanupContext,
+    softCapBytesOverride?: number
+  ): Promise<void> {
+    const storyboardsRoot = getVideoStoryboardsRootDir();
+    if (await hasSymlinkSegmentWithinRoot(appConfig.previewsDir, storyboardsRoot)) {
+      return;
+    }
+
+    const rootStat = await lstatEntryIfPresent(storyboardsRoot);
+    if (rootStat === null || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      return;
+    }
+
+    const entries = await fs.readdir(storyboardsRoot, { withFileTypes: true }).catch((error: unknown) => {
+      const filesystemError = error as NodeJS.ErrnoException;
+      if (filesystemError.code === 'ENOENT') {
+        return [];
+      }
+      throw error;
+    });
+
+    const handledKeys = new Set<string>();
+    const protectedPreviews = context.pendingRecovery.protectedPreviews;
+    const isProtectedPreview = (absolutePath: string): boolean => {
+      if (protectedPreviews.size === 0) {
+        return false;
+      }
+      const relativeToPreviews = path.relative(path.resolve(appConfig.previewsDir), path.resolve(absolutePath));
+      if (!relativeToPreviews || isRelativePathOutsideRoot(relativeToPreviews)) {
+        return false;
+      }
+      return protectedPreviews.has(normalizeReferenceKey(stripDerivativeStampSuffix(relativeToPreviews)));
+    };
+
+    interface OnlineRetainedStoryboardPair {
+      assetAbsolutePath: string;
+      stampAbsolutePath: string;
+      pairKey: string;
+      imageId: number;
+      assetBytes: number;
+      stampBytes: number;
+      totalBytes: number;
+      mtimeMs: number;
+    }
+    const onlineRetainedByPairKey = new Map<string, OnlineRetainedStoryboardPair>();
+
+    const collectStoryboardEntry = async (
+      file: { absolutePath: string; name: string; mtimeMs: number },
+      owner: { imageId: number; initialOwner: ReelOwnerState } | null
+    ): Promise<void> => {
+      if (owner?.initialOwner.retainAllForImage) {
+        return;
+      }
+
+      if (context.busyKeys.has(normalizeFsKey(file.absolutePath))) {
+        return;
+      }
+
+      const tempOwnerPath = resolveTemporaryFileOwnerPath(file.absolutePath, file.name);
+      if (tempOwnerPath !== null) {
+        await this.collectTemporaryFileCandidate(storyboardsRoot, file.absolutePath, tempOwnerPath, file.mtimeMs, context);
+        return;
+      }
+
+      const baseAbsolutePath = isDerivativeStampFile(file.absolutePath)
+        ? stripDerivativeStampSuffix(file.absolutePath)
+        : file.absolutePath;
+      const pairKey = normalizeFsKey(baseAbsolutePath);
+      if (handledKeys.has(pairKey) || context.busyKeys.has(pairKey) || isProtectedPreview(baseAbsolutePath)) {
+        return;
+      }
+
+      if (owner !== null) {
+        const isInitialCurrent =
+          owner.initialOwner.retainCurrentVersion &&
+          owner.initialOwner.retainedOutputKeys.has(pairKey);
+        if (isInitialCurrent) {
+          // Track online-volume retained pairs for creation-mtimeMs FIFO soft-cap eviction (never utimes).
+          if (!onlineRetainedByPairKey.has(pairKey)) {
+            const stampAbsolutePath = derivativeStampPath(baseAbsolutePath);
+            const [assetStat, stampStat] = await Promise.all([
+              lstatRegularFileIfPresent(baseAbsolutePath),
+              lstatRegularFileIfPresent(stampAbsolutePath)
+            ]);
+            const assetBytes = assetStat?.size ?? 0;
+            const stampBytes = stampStat?.size ?? 0;
+            const totalBytes = assetBytes + stampBytes;
+            const creationMtimeMs = assetStat?.mtimeMs ?? stampStat?.mtimeMs ?? file.mtimeMs;
+            if (totalBytes > 0) {
+              onlineRetainedByPairKey.set(pairKey, {
+                assetAbsolutePath: baseAbsolutePath,
+                stampAbsolutePath,
+                pairKey,
+                imageId: owner.imageId,
+                assetBytes,
+                stampBytes,
+                totalBytes,
+                mtimeMs: creationMtimeMs
+              });
+            }
+          }
+          return;
+        }
+      }
+
+      const initialRetentionMs = owner?.initialOwner.retainCurrentVersion
+        ? SUPERSEDED_REEL_REMUX_RETENTION_MS
+        : STALE_DERIVATIVE_RETENTION_MS;
+      if (file.mtimeMs > Date.now() - initialRetentionMs) {
+        return;
+      }
+
+      await this.collectStalePairUnderLock({
+        pruneRootDir: storyboardsRoot,
+        assetAbsolutePath: baseAbsolutePath,
+        minRetentionMs: owner !== null ? SUPERSEDED_REEL_REMUX_RETENTION_MS : STALE_DERIVATIVE_RETENTION_MS,
+        evaluateRetention: () => {
+          if (isProtectedPreview(baseAbsolutePath)) {
+            return { retained: true, retentionMs: STALE_DERIVATIVE_RETENTION_MS };
+          }
+          if (owner === null) {
+            return { retained: false, retentionMs: STALE_DERIVATIVE_RETENTION_MS };
+          }
+          const freshOwner = this.inspectVideoStoryboardOwnerState(owner.imageId, context);
+          if (freshOwner.retainAllForImage) {
+            return { retained: true, retentionMs: STALE_DERIVATIVE_RETENTION_MS };
+          }
+          const isFreshCurrent =
+            freshOwner.retainCurrentVersion &&
+            freshOwner.retainedOutputKeys.has(pairKey);
+          if (isFreshCurrent) {
+            return { retained: true, retentionMs: STALE_DERIVATIVE_RETENTION_MS };
+          }
+          return {
+            retained: false,
+            retentionMs: freshOwner.retainCurrentVersion
+              ? SUPERSEDED_REEL_REMUX_RETENTION_MS
+              : STALE_DERIVATIVE_RETENTION_MS
+          };
+        },
+        counterField: 'deletedVideoStoryboardFiles',
+        handledKeys,
+        context
+      });
+    };
+
+    for (const entry of entries) {
+      if (isProtectedDirectoryName(entry.name) || entry.isSymbolicLink() || entry.name === DERIVATIVE_KEEP_FILE) {
+        continue;
+      }
+
+      const entryPath = safeJoin(storyboardsRoot, entry.name);
+      const entryStat = await lstatEntryIfPresent(entryPath);
+      if (entryStat === null || entryStat.isSymbolicLink()) {
+        continue;
+      }
+
+      if (entryStat.isFile()) {
+        await collectStoryboardEntry({ absolutePath: entryPath, name: entry.name, mtimeMs: entryStat.mtimeMs }, null);
+        continue;
+      }
+
+      if (!entryStat.isDirectory()) {
+        continue;
+      }
+
+      const filesInDir = await listDerivativeFiles(entryPath, '', false);
+      const parsedImageId = /^[1-9]\d*$/.test(entry.name) ? Number(entry.name) : Number.NaN;
+      const imageId = Number.isSafeInteger(parsedImageId) && parsedImageId > 0 ? parsedImageId : null;
+      const owner =
+        imageId !== null ? { imageId, initialOwner: this.inspectVideoStoryboardOwnerState(imageId, context) } : null;
+
+      // Layer 4: 100% exempt non-online volume storyboards from both age GC and FIFO soft-cap eviction.
+      if (owner?.initialOwner.retainAllForImage) {
+        continue;
+      }
+
+      for (const file of filesInDir) {
+        await collectStoryboardEntry(file, owner);
+      }
+
+      if (
+        (owner === null || !owner.initialOwner.retainCurrentVersion) &&
+        filesInDir.length === 0 &&
+        entryStat.mtimeMs <= Date.now() - STALE_DERIVATIVE_RETENTION_MS
+      ) {
+        await pruneEmptyDirectories(storyboardsRoot, entryPath, context.suppressDirectoryPruning);
+      }
+    }
+
+    // Soft-cap FIFO eviction (default 1 GiB) strictly on online-volume retained storyboards.
+    const softCapBytes =
+      typeof softCapBytesOverride === 'number' && Number.isFinite(softCapBytesOverride) && softCapBytesOverride >= 0
+        ? Math.floor(softCapBytesOverride)
+        : VIDEO_STORYBOARD_SOFT_CAP_BYTES;
+
+    let totalOnlineBytes = 0;
+    for (const pair of onlineRetainedByPairKey.values()) {
+      totalOnlineBytes += pair.totalBytes;
+    }
+
+    if (totalOnlineBytes > softCapBytes) {
+      const fifoCandidates = [...onlineRetainedByPairKey.values()].sort((left, right) => {
+        if (left.mtimeMs !== right.mtimeMs) return left.mtimeMs - right.mtimeMs;
+        return left.pairKey.localeCompare(right.pairKey);
+      });
+
+      for (const candidate of fifoCandidates) {
+        if (totalOnlineBytes <= softCapBytes) {
+          break;
+        }
+        if (context.busyKeys.has(candidate.pairKey) || isProtectedPreview(candidate.assetAbsolutePath)) {
+          continue;
+        }
+
+        await withDerivativeOutputWrite(candidate.assetAbsolutePath, async () => {
+          if (totalOnlineBytes <= softCapBytes) return;
+          // Re-verify owner volume is still online before evicting under write lock.
+          const freshOwner = this.inspectVideoStoryboardOwnerState(candidate.imageId, context);
+          if (freshOwner.retainAllForImage) {
+            return;
+          }
+          if (
+            (await hasSymlinkSegmentWithinRoot(storyboardsRoot, candidate.assetAbsolutePath)) ||
+            (await hasSymlinkSegmentWithinRoot(storyboardsRoot, candidate.stampAbsolutePath))
+          ) {
+            return;
+          }
+
+          const assetOutcome = await this.deleteAbsolutePathSafely(
+            storyboardsRoot,
+            candidate.assetAbsolutePath,
+            context
+          );
+          if (assetOutcome === 'busy') {
+            // Never delete the .version.json stamp or deduct bytes while the .webp asset is busy.
+            return;
+          }
+          if (assetOutcome === 'deleted') {
+            context.summary.deletedVideoStoryboardFiles += 1;
+            totalOnlineBytes = Math.max(0, totalOnlineBytes - candidate.assetBytes);
+          } else if (assetOutcome === 'missing') {
+            totalOnlineBytes = Math.max(0, totalOnlineBytes - candidate.assetBytes);
+          }
+
+          const stampOutcome = await this.deleteAbsolutePathSafely(
+            storyboardsRoot,
+            candidate.stampAbsolutePath,
+            context
+          );
+          if (stampOutcome === 'deleted') {
+            context.summary.deletedVideoStoryboardFiles += 1;
+            totalOnlineBytes = Math.max(0, totalOnlineBytes - candidate.stampBytes);
+          } else if (stampOutcome === 'missing') {
+            totalOnlineBytes = Math.max(0, totalOnlineBytes - candidate.stampBytes);
+          }
+        });
       }
     }
   }

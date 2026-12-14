@@ -36,13 +36,29 @@
             class="reel-player-card__seekbar"
             aria-label="Seek video"
             @click.stop
-            @pointerdown.stop
+            @pointerenter="triggerStoryboardNow"
+            @pointerdown.stop="handleSeekbarPointerDown"
             @pointerup.stop
+            @drag-start="triggerStoryboardNow"
           >
             <div class="reel-player-card__seekbar-track" />
             <div class="reel-player-card__seekbar-track reel-player-card__seekbar-progress" />
             <div class="reel-player-card__seekbar-track reel-player-card__seekbar-fill" />
             <div class="reel-player-card__seekbar-thumb" />
+            <media-slider-preview
+              v-if="storyboard"
+              class="vds-slider-preview reel-player-card__preview"
+            >
+              <media-slider-thumbnail
+                class="vds-thumbnail reel-player-card__thumbnail"
+                :src.prop="storyboard"
+              />
+              <media-slider-value
+                class="vds-slider-value reel-player-card__preview-time"
+                type="pointer"
+                format="time"
+              />
+            </media-slider-preview>
           </media-time-slider>
         </div>
       </media-player>
@@ -152,6 +168,7 @@ import { useLazyHlsLoader } from '../composables/useLazyHlsLoader';
 import { useNativeVideoMuteSync } from '../composables/useNativeVideoMuteSync';
 import { useReelPlayback } from '../composables/useReelPlayback';
 import { useVideoFrameReady } from '../composables/useVideoFrameReady';
+import { useVideoStoryboard } from '../composables/useVideoStoryboard';
 import { useAppStore } from '../stores/app';
 import type { ReelItem, FolderSummary } from '../types/api';
 import { formatFolderTitle } from '../utils/folder-titles';
@@ -182,6 +199,8 @@ const vidstackReady = ref(isVidstackRegistered());
 const cachedReelOriginalLoader = getLoadedReelOriginalLoader();
 const originalLoaders = shallowRef<MediaProviderLoader[]>(cachedReelOriginalLoader ? [new cachedReelOriginalLoader()] : []);
 let cardActive = true;
+let removeStoryboardPlaybackListeners: (() => void) | null = null;
+const playbackCanPlay = ref(false);
 
 async function ensureReelRuntime() {
   try {
@@ -213,8 +232,10 @@ void ensureReelRuntime();
 
 onBeforeUnmount(() => {
   cardActive = false;
+  removeStoryboardPlaybackListeners?.();
+  removeStoryboardPlaybackListeners = null;
 });
-const { videoSource, state, statusText, toggle, play, canUsePreview, usePreview } = useReelPlayback(
+const { videoSource, state, statusText, toggle, play, matchesSource, canUsePreview, usePreview, storyboardReady } = useReelPlayback(
   () => props.item, () => props.active, playerElement, () => appStore.videoMuted
 );
 const {
@@ -237,6 +258,19 @@ const isPlaybackFailed = computed(() => state.value === 'error' || hlsError.valu
 const isPlaybackPending = computed(
   () => state.value === 'resolving' || state.value === 'preparing' || state.value === 'buffering'
 );
+const {
+  storyboard,
+  triggerNow: triggerStoryboardNow
+} = useVideoStoryboard({
+  scope: 'reels',
+  mediaId: () => props.item.mediaId,
+  enabled: () => props.active,
+  storyboardReady: () => storyboardReady.value,
+  playbackStable: () =>
+    props.active &&
+    !isPlaybackFailed.value &&
+    (playbackCanPlay.value || state.value === 'playing')
+});
 const playerLoadMode = computed(() => (props.active ? 'eager' : 'visible'));
 const showPausedIndicator = computed(() => props.active && state.value === 'paused');
 const displayFolderTitle = computed(() => formatFolderTitle(props.folder ?? props.item, appStore.nestedFolderTitleFormat));
@@ -251,6 +285,39 @@ watch(
     if (player) applyVideoMutePreference(player, muted);
   }
 );
+
+watch([() => props.item.mediaId, () => props.active, resolvedSourceKey], () => {
+  playbackCanPlay.value = false;
+});
+
+watch(
+  playerElement,
+  (player) => {
+    removeStoryboardPlaybackListeners?.();
+    removeStoryboardPlaybackListeners = null;
+    playbackCanPlay.value = false;
+    if (!player) return;
+    const markPlaybackReady = () => {
+      if (props.active && matchesSource(player)) {
+        playbackCanPlay.value = true;
+      }
+    };
+    player.addEventListener('can-play', markPlaybackReady);
+    player.addEventListener('playing', markPlaybackReady);
+    if (player.hasAttribute('data-can-play') && props.active && matchesSource(player)) {
+      playbackCanPlay.value = true;
+    }
+    removeStoryboardPlaybackListeners = () => {
+      player.removeEventListener('can-play', markPlaybackReady);
+      player.removeEventListener('playing', markPlaybackReady);
+    };
+  },
+  { flush: 'post' }
+);
+
+function handleSeekbarPointerDown() {
+  triggerStoryboardNow();
+}
 
 function isInteractiveTarget(target: EventTarget | null): boolean {
   return target instanceof HTMLElement && Boolean(target.closest('a, button, media-time-slider'));
@@ -317,6 +384,16 @@ function toggleSound() {
   height: 100%;
   object-fit: contain;
   background: #000;
+}
+
+.reel-player-card__player :deep(media-slider-thumbnail img) {
+  min-width: 0 !important;
+  min-height: 0 !important;
+  max-width: none !important;
+  max-height: none !important;
+  object-fit: fill !important;
+  background: transparent !important;
+  border-radius: 0 !important;
 }
 
 .reel-player-card__status {
@@ -547,11 +624,30 @@ function toggleSound() {
   width: 100%;
   /* tall hit-target for comfortable scrubbing */
   height: 1.25rem;
+  --media-slider-preview-offset: 72px;
   cursor: pointer;
   touch-action: none;
   pointer-events: auto;
   outline: none;
   -webkit-tap-highlight-color: transparent;
+}
+
+.reel-player-card__preview {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.25rem;
+  z-index: 6;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.18s ease-out;
+  will-change: left, opacity;
+  contain: layout paint style;
+}
+
+.reel-player-card__preview[data-visible] {
+  opacity: 1;
+  transition: opacity 0.16s ease-in;
 }
 
 /* shared track base */

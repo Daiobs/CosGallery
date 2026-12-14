@@ -37,6 +37,7 @@
               class="max-h-[78vh] w-full"
               :items="shareStore.image.mediaItems!"
               prefer-preview
+              disable-storyboard
               loading="eager"
               :muted="appStore.videoMuted"
             />

@@ -1222,6 +1222,8 @@ img[data-loaded="true"] {
   /* hit-target stays tall for comfortable interaction */
   width: 100%;
   height: 1.25rem;
+  margin: 0;
+  --media-slider-preview-offset: 44px;
   cursor: pointer;
   touch-action: none;
   pointer-events: auto;
@@ -1313,6 +1315,72 @@ img[data-loaded="true"] {
 .video-progress-footer__slider[data-focus] .video-progress-footer__track,
 .video-progress-footer__slider:focus-visible .video-progress-footer__track {
   box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.16);
+}
+
+/* ── storyboard preview (Vidstack slider preview + thumbnail) ─ */
+
+.video-progress-footer__preview {
+  gap: 0.25rem;
+  z-index: 6;
+}
+
+media-slider-thumbnail,
+.video-progress-footer__thumbnail,
+.reel-player-card__thumbnail {
+  display: block;
+  width: var(--thumbnail-width);
+  height: var(--thumbnail-height);
+  min-width: 0px;
+  min-height: 0px;
+  max-width: 180px;
+  max-height: 160px;
+  overflow: hidden;
+  contain: strict;
+  box-sizing: border-box;
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  border-radius: 0.35rem;
+  background: #000;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+media-slider-thumbnail[data-loading] img {
+  opacity: 0;
+}
+
+media-slider-thumbnail[data-hidden],
+media-slider-thumbnail[aria-hidden="true"] {
+  display: none !important;
+}
+
+/* Override global & player-container img rules so Vidstack's inline sprite
+   sheet width/height/translate transforms are never clamped or squashed. */
+media-slider-thumbnail img,
+.viewer__media media-slider-thumbnail img,
+.viewer__media-shell--carousel media-slider-thumbnail img,
+.viewer__player media-slider-thumbnail img,
+.feed-card__player media-slider-thumbnail img,
+.feed-card__video-shell--fit .feed-card__player media-slider-thumbnail img,
+.feed-card__player[data-fullscreen] media-slider-thumbnail img {
+  display: block !important;
+  min-width: 0 !important;
+  min-height: 0 !important;
+  max-width: none !important;
+  max-height: none !important;
+  object-fit: fill !important;
+  background: transparent !important;
+  border-radius: 0 !important;
+  will-change: width, height, transform;
+}
+
+.vds-slider-preview .video-progress-footer__preview-time,
+.vds-slider-preview .reel-player-card__preview-time {
+  padding: 0.1rem 0.45rem;
+  border-radius: 0.25rem;
+  background: rgba(0, 0, 0, 0.82);
+  color: #fff;
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
 }
 
 .viewer__player-controls {
