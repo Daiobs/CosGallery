@@ -155,6 +155,8 @@
         <VideoProgressFooter
           variant="feed"
           :time-label="homeVideoTimeLabel"
+          :storyboard="showHomeVideoControls ? homeVideoStoryboard : null"
+          @scrub-intent="triggerHomeVideoStoryboardNow"
         >
           <template #leading>
             <div v-if="showHomeVideoControls" class="feed-card__player-controls-group">
@@ -475,6 +477,7 @@ import { useImageCaptionEditor } from '../composables/useImageCaptionEditor';
 import { useLazyHlsLoader } from '../composables/useLazyHlsLoader';
 import { useNativeVideoMuteSync } from '../composables/useNativeVideoMuteSync';
 import { useVideoFrameReady } from '../composables/useVideoFrameReady';
+import { useVideoStoryboard } from '../composables/useVideoStoryboard';
 import { useAppStore } from '../stores/app';
 import { useAuthStore } from '../stores/auth';
 import { useFeedStore } from '../stores/feed';
@@ -560,6 +563,7 @@ const homePlayerElement = ref<MediaPlayerElement | null>(null);
 useNativeVideoMuteSync(homePlayerElement, () => appStore.videoMuted, (muted) => appStore.setVideoMuted(muted));
 const isHomeVideoPaused = ref(false);
 const isHomeVideoFullscreen = ref(false);
+const homeVideoCanPlay = ref(false);
 const homeVideoFailed = ref(false);
 const homeOriginalFailed = ref(false);
 const homeVideoActivated = ref(Boolean(props.isActiveVideo));
@@ -777,6 +781,19 @@ const homeVideoTimeLabel = computed(() =>
 const showHomeVideoControls = computed(() => props.isActiveVideo || isHomeVideoFullscreen.value);
 const showHomeVideoSurfaceControls = computed(() => props.isActiveVideo || isHomeVideoFullscreen.value);
 const showHomeVideoPausedIndicator = computed(() => showHomeVideoSurfaceControls.value && isHomeVideoPaused.value);
+const {
+  storyboard: homeVideoStoryboard,
+  triggerNow: triggerHomeVideoStoryboardNow
+} = useVideoStoryboard({
+  scope: 'gallery',
+  mediaId: () => (shouldLoadHomeVidstack.value ? reelMediaId.value : null),
+  enabled: () => shouldLoadHomeVidstack.value && showHomeVideoControls.value,
+  playbackStable: () =>
+    shouldLoadHomeVidstack.value &&
+    showHomeVideoControls.value &&
+    !isHomeVideoFailed.value &&
+    homeVideoCanPlay.value
+});
 // A preview can have only the first few items. Never use its size as the removal scope.
 const indexedMediaCount = computed(() => {
   const count = props.item.itemCount ?? (props.item.postType === 'single' ? 1 : null);
@@ -797,9 +814,13 @@ watch(
   () => props.item.id,
   () => {
     homeOriginalFailed.value = false;
+    homeVideoCanPlay.value = false;
     homeVideoActivated.value = Boolean(props.isActiveVideo || isHomeVideoFullscreen.value);
   }
 );
+watch([resolvedHomeVideoUrl, shouldBindHomeVideoSource], () => {
+  homeVideoCanPlay.value = false;
+});
 watch([() => props.item.id, indexedMediaCount, () => authStore.canDeleteMedia], () => {
   confirmDeleteOpen.value = false;
 });
@@ -1196,6 +1217,13 @@ function bindHomePlayerEventListeners(player: MediaPlayerElement | null) {
     syncHomeVideoTimelineState(player);
     void syncHomeVideoPlayback();
   };
+  const handleCanPlay = () => {
+    homeVideoCanPlay.value = true;
+    handleReady();
+  };
+  const handlePlaying = () => {
+    homeVideoCanPlay.value = true;
+  };
   const handlePlay = () => {
     handleHomeVideoPlay();
   };
@@ -1213,7 +1241,8 @@ function bindHomePlayerEventListeners(player: MediaPlayerElement | null) {
   };
 
   player.addEventListener('loaded-metadata', handleReady);
-  player.addEventListener('can-play', handleReady);
+  player.addEventListener('can-play', handleCanPlay);
+  player.addEventListener('playing', handlePlaying);
   player.addEventListener('play', handlePlay);
   player.addEventListener('pause', handlePause);
   player.addEventListener('duration-change', handleDuration);
@@ -1222,7 +1251,8 @@ function bindHomePlayerEventListeners(player: MediaPlayerElement | null) {
 
   removeHomePlayerEventListeners = () => {
     player.removeEventListener('loaded-metadata', handleReady);
-    player.removeEventListener('can-play', handleReady);
+    player.removeEventListener('can-play', handleCanPlay);
+    player.removeEventListener('playing', handlePlaying);
     player.removeEventListener('play', handlePlay);
     player.removeEventListener('pause', handlePause);
     player.removeEventListener('duration-change', handleDuration);
@@ -1231,6 +1261,7 @@ function bindHomePlayerEventListeners(player: MediaPlayerElement | null) {
   };
 
   if (player.hasAttribute('data-can-play')) {
+    homeVideoCanPlay.value = true;
     void syncHomeVideoPlayback();
   }
 }
@@ -1395,6 +1426,7 @@ watch(
 
 watch(homePlayerElement, (player) => {
   isHomeVideoPaused.value = false;
+  homeVideoCanPlay.value = false;
   homeVideoFailed.value = false;
   homeVideoDurationMs.value = props.item.durationMs ?? 0;
   homeVideoCurrentTimeMs.value = 0;

@@ -7,6 +7,9 @@ import {
   MediaMuteButtonElement,
   MediaPlayButtonElement,
   MediaPosterElement,
+  MediaSliderPreviewElement,
+  MediaSliderThumbnailElement,
+  MediaSliderValueElement,
   MediaTimeSliderElement,
   defineCustomElement
 } from 'vidstack/elements';
@@ -16,3 +19,6 @@ defineCustomElement(MediaPlayButtonElement);
 defineCustomElement(MediaMuteButtonElement);
 defineCustomElement(MediaFullscreenButtonElement);
 defineCustomElement(MediaTimeSliderElement);
+defineCustomElement(MediaSliderPreviewElement);
+defineCustomElement(MediaSliderThumbnailElement);
+defineCustomElement(MediaSliderValueElement);

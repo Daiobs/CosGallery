@@ -107,6 +107,25 @@ export interface ReelPlayback {
   remuxMimeType?: string | null;
   remuxReady?: boolean;
   hlsUrl?: string | null;
+  storyboardReady?: boolean;
+}
+
+export interface VideoStoryboardTile {
+  startTime: number;
+  x: number;
+  y: number;
+}
+
+export interface VideoStoryboardPayload {
+  version: string;
+  sheetUrl: string;
+  tileWidth: number;
+  tileHeight: number;
+  cols: number;
+  rows: number;
+  count: number;
+  durationSec: number;
+  tiles: VideoStoryboardTile[];
 }
 
 export interface FeedItem {

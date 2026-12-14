@@ -63,7 +63,7 @@ import { ReelQueueExpiredError } from '../services/reel-queue.js';
 import { galleryService } from '../services/gallery-service.js';
 import { permanentDeletionService } from '../services/permanent-deletion-service.js';
 import { ReelPlaybackError, resolveReelPlayback, resolveReelMediaPlayback, resolveGalleryMediaPlayback } from '../services/reel-playback-service.js';
-import { serveReelMedia, serveReelPreview } from './reel-media.js';
+import { serveReelMedia, serveReelPreview, serveVideoStoryboard, serveVideoStoryboardSheet } from './reel-media.js';
 import { SourceIndexOutdatedError } from '../utils/derivative-version.js';
 import { applyDerivativeErrorHeaders, applyOriginalMediaHeaders } from '../utils/media-response.js';
 import { VolumeAvailabilityError } from '../services/volume-resolver.js';
@@ -1042,6 +1042,14 @@ for (const scope of ['reels', 'gallery'] as const) {
       await serveReelMedia(request, response, params.id, kind, scope === 'gallery' ? 'gallery-media' : 'media');
     });
   }
+  router.get(`/${scope}/media/:id/storyboard`, async (request, response) => {
+    const params = imageIdSchema.parse(request.params);
+    await serveVideoStoryboard(request, response, params.id, scope === 'gallery' ? 'gallery-media' : 'media');
+  });
+  router.get(`/${scope}/media/:id/storyboard-sheet`, async (request, response) => {
+    const params = imageIdSchema.parse(request.params);
+    await serveVideoStoryboardSheet(request, response, params.id, scope === 'gallery' ? 'gallery-media' : 'media');
+  });
 }
 
 router.get('/reels/:id/playback', async (request, response) => {
@@ -1067,6 +1075,14 @@ for (const kind of ['original', 'remux'] as const) {
     await serveReelMedia(request, response, params.id, kind);
   });
 }
+router.get('/reels/:id/storyboard', async (request, response) => {
+  const params = imageIdSchema.parse(request.params);
+  await serveVideoStoryboard(request, response, params.id, 'post');
+});
+router.get('/reels/:id/storyboard-sheet', async (request, response) => {
+  const params = imageIdSchema.parse(request.params);
+  await serveVideoStoryboardSheet(request, response, params.id, 'post');
+});
 
 router.get('/feed/search', (request, response) => {
   const query = mediaSearchQuerySchema.parse(request.query);

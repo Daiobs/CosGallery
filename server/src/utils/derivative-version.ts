@@ -51,6 +51,8 @@ export interface DerivativeGenerationExpectation {
   validate: () => void;
   // Optional caller-cancellation signal (e.g. HTTP client disconnect) to abort queued/running FFmpeg work.
   signal?: AbortSignal;
+  // Optional extra metadata embedded inside the atomic <asset>.version.json stamp (e.g. storyboard tiles).
+  extraStampPayload?: Record<string, unknown> | (() => Record<string, unknown> | undefined);
 }
 
 const MAX_DERIVATIVE_VERSION_CACHE_SIZE = 32_768;
@@ -70,6 +72,8 @@ export function derivativeVersion(sourceVersion: string, kind: DerivativeKind, m
     ? `thumb-v${DERIVATIVE_RECIPE_VERSION}:${THUMBNAIL_SIZE}:${THUMBNAIL_QUALITY}:${WEBP_EFFORT}`
     : mediaType.startsWith('video-remux:')
       ? 'reel-remux-v1:h264-yuv420p:aac-or-silent:single-tracks:copy:mp4-faststart'
+    : mediaType.startsWith('video-storyboard:')
+      ? 'video-storyboard-v1:160:q75:5cols:rgb24'
     : mediaType === 'video'
       ? `video-v${DERIVATIVE_RECIPE_VERSION}:${VIDEO_PREVIEW_MAX_LONG_EDGE}:${VIDEO_PREVIEW_MAX_SHORT_EDGE}:${appConfig.ffmpegVideoEncoder}:${VIDEO_PREVIEW_QUALITY}:aac${VIDEO_AUDIO_BITRATE}`
       : `preview-v${DERIVATIVE_RECIPE_VERSION}:${PREVIEW_MAX_WIDTH}:${PREVIEW_QUALITY}:${WEBP_EFFORT}:animated`;
@@ -92,13 +96,16 @@ export function imageDerivativeVersion(image: { file_size: number; mtime_ms: num
   return derivativeVersion(derivativeSourceVersion(image.file_size, image.mtime_ms), kind, image.media_type);
 }
 
-export async function readDerivativeStampFile(stampFilePath: string): Promise<DerivativeStampRecord | null> {
+export async function readDerivativeStampRaw(
+  stampFilePath: string
+): Promise<(DerivativeStampRecord & Record<string, unknown>) | null> {
   try {
     const raw = await fs.readFile(stampFilePath, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<DerivativeStampRecord> | null;
+    const parsed = JSON.parse(raw) as (Partial<DerivativeStampRecord> & Record<string, unknown>) | null;
     if (
       !parsed ||
       typeof parsed !== 'object' ||
+      Array.isArray(parsed) ||
       typeof parsed.version !== 'string' ||
       parsed.version.length === 0 ||
       typeof parsed.size !== 'number' ||
@@ -111,6 +118,7 @@ export async function readDerivativeStampFile(stampFilePath: string): Promise<De
     }
 
     return {
+      ...parsed,
       version: parsed.version,
       size: parsed.size,
       mtimeMs: parsed.mtimeMs
@@ -118,6 +126,16 @@ export async function readDerivativeStampFile(stampFilePath: string): Promise<De
   } catch {
     return null;
   }
+}
+
+export async function readDerivativeStampFile(stampFilePath: string): Promise<DerivativeStampRecord | null> {
+  const parsed = await readDerivativeStampRaw(stampFilePath);
+  if (!parsed) return null;
+  return {
+    version: parsed.version,
+    size: parsed.size,
+    mtimeMs: parsed.mtimeMs
+  };
 }
 
 export async function hasCurrentDerivative(output: string, version: string): Promise<boolean> {
@@ -135,15 +153,23 @@ export async function hasCurrentDerivative(output: string, version: string): Pro
   } catch { return false; }
 }
 
-export async function stampDerivative(output: string, version: string): Promise<void> {
+export async function stampDerivative(
+  output: string,
+  version: string,
+  extraPayload?: Record<string, unknown>
+): Promise<void> {
   const stat = await fs.stat(output);
   if (!stat.isFile() || stat.size <= 0) {
     throw new Error('Refusing to stamp an empty derivative file.');
   }
   const target = derivativeStampPath(output);
   const temporary = `${target}.${randomUUID()}.tmp`;
+  // Top-level version/size/mtimeMs are placed last so extraPayload can never override stamp invariants.
+  const record = extraPayload
+    ? { ...extraPayload, version, size: stat.size, mtimeMs: stat.mtimeMs }
+    : { version, size: stat.size, mtimeMs: stat.mtimeMs };
   try {
-    await fs.writeFile(temporary, JSON.stringify({ version, size: stat.size, mtimeMs: stat.mtimeMs }));
+    await fs.writeFile(temporary, JSON.stringify(record));
     await fs.rename(temporary, target);
   } finally { await fs.rm(temporary, { force: true }).catch(() => undefined); }
 }
@@ -176,7 +202,11 @@ export async function writeVersionedDerivative(
       // A bounded local rename avoids an async DB-change gap after validation.
       // No media bytes are synchronously loaded or encoded here.
       renameSync(temporary, output);
-      await stampDerivative(output, version);
+      const extraPayload =
+        typeof expectation?.extraStampPayload === 'function'
+          ? expectation.extraStampPayload()
+          : expectation?.extraStampPayload;
+      await stampDerivative(output, version, extraPayload);
       return true;
     } finally { await fs.rm(temporary, { force: true }).catch(() => undefined); }
   });

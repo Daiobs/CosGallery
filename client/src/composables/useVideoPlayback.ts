@@ -79,6 +79,7 @@ export function useVideoPlayback(
 
   const canUsePreview = computed(() => state.value === 'error' && Boolean(plan.value)
     && source.value !== plan.value?.previewUrl);
+  const storyboardReady = computed(() => Boolean(plan.value?.storyboardReady));
 
   function selectSource(url: string, mime?: string | null) {
     epoch += 1;
@@ -308,5 +309,5 @@ export function useVideoPlayback(
     removeListeners?.();
     if (active()) void player.value?.pause().catch(() => undefined);
   });
-  return { videoSource, state, statusText, toggle, play, pause, matchesSource, canUsePreview, usePreview };
+  return { videoSource, state, statusText, toggle, play, pause, matchesSource, canUsePreview, usePreview, storyboardReady };
 }

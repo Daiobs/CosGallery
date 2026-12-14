@@ -194,7 +194,9 @@
               <VideoProgressFooter
                 variant="viewer"
                 :time-label="videoTimeLabel"
+                :storyboard="viewerStoryboard"
                 data-swipe-ignore="true"
+                @scrub-intent="triggerViewerStoryboardNow"
               >
                 <template #leading>
                   <div class="viewer__player-controls-group">
@@ -728,6 +730,7 @@ import { folderReadingRoute, parsePositiveId } from '../utils/work-gallery';
   import { useNativeVideoMuteSync } from "../composables/useNativeVideoMuteSync"
   import { usePostMediaSelection } from "../composables/usePostMediaSelection"
   import { useVideoFrameReady } from "../composables/useVideoFrameReady"
+  import { useVideoStoryboard } from "../composables/useVideoStoryboard"
   import type { ImageDetail, FolderSummary } from "../types/api"
   import { useAppStore } from "../stores/app"
   import { useAuthStore } from "../stores/auth"
@@ -782,6 +785,7 @@ import { folderReadingRoute, parsePositiveId } from '../utils/work-gallery';
   const isSidebarSheetDragging = ref(false)
   const isPlayingHd = ref(false)
   const isVideoPaused = ref(false)
+  const viewerVideoCanPlay = ref(false)
   const viewerVideoFailed = ref(false)
   const viewerVideoRetryNonce = ref(0)
   const videoDurationMs = ref(props.image?.durationMs ?? 0)
@@ -811,6 +815,18 @@ import { folderReadingRoute, parsePositiveId } from '../utils/work-gallery';
     () => !usesMediaStage.value && props.image?.mediaType === 'video'
   )
   const activeMediaImageId = computed(() => activeMediaItem.value?.imageId ?? props.image?.id ?? null)
+  const {
+    storyboard: viewerStoryboard,
+    triggerNow: triggerViewerStoryboardNow
+  } = useVideoStoryboard({
+    scope: 'gallery',
+    mediaId: () => (shouldLoadViewerVidstack.value ? activeMediaImageId.value : null),
+    enabled: () => shouldLoadViewerVidstack.value && Boolean(activeMediaImageId.value),
+    playbackStable: () =>
+      shouldLoadViewerVidstack.value &&
+      !viewerVideoFailed.value &&
+      viewerVideoCanPlay.value
+  })
   const imageVolume = computed(() => props.image?.volume ?? null)
   const isOriginalUnavailable = computed(() => Boolean(imageVolume.value && !imageVolume.value.online))
   const isDeleteBlockedByVolume = computed(() =>
@@ -1763,6 +1779,13 @@ import { folderReadingRoute, parsePositiveId } from '../utils/work-gallery';
       viewerVideoFailed.value = false
       void handlePlayerReadyForPlayback()
     }
+    const handleCanPlay = () => {
+      viewerVideoCanPlay.value = true
+      handleReady()
+    }
+    const handlePlaying = () => {
+      viewerVideoCanPlay.value = true
+    }
     const handlePlay = () => {
       isVideoPaused.value = false
       syncVideoTimelineState(player)
@@ -1797,7 +1820,8 @@ import { folderReadingRoute, parsePositiveId } from '../utils/work-gallery';
     }
 
     player.addEventListener("loaded-metadata", handleReady)
-    player.addEventListener("can-play", handleReady)
+    player.addEventListener("can-play", handleCanPlay)
+    player.addEventListener("playing", handlePlaying)
     player.addEventListener("play", handlePlay)
     player.addEventListener("pause", handlePause)
     player.addEventListener("duration-change", handleDuration)
@@ -1806,7 +1830,8 @@ import { folderReadingRoute, parsePositiveId } from '../utils/work-gallery';
 
     removePlayerEventListeners = () => {
       player.removeEventListener("loaded-metadata", handleReady)
-      player.removeEventListener("can-play", handleReady)
+      player.removeEventListener("can-play", handleCanPlay)
+      player.removeEventListener("playing", handlePlaying)
       player.removeEventListener("play", handlePlay)
       player.removeEventListener("pause", handlePause)
       player.removeEventListener("duration-change", handleDuration)
@@ -1815,6 +1840,7 @@ import { folderReadingRoute, parsePositiveId } from '../utils/work-gallery';
     }
 
     if (player.hasAttribute("data-can-play")) {
+      viewerVideoCanPlay.value = true
       void handlePlayerReadyForPlayback()
     }
   }
@@ -1828,6 +1854,7 @@ import { folderReadingRoute, parsePositiveId } from '../utils/work-gallery';
       resetMediaSheetRevealGesture()
       isPlayingHd.value = false
       isVideoPaused.value = false
+      viewerVideoCanPlay.value = false
       viewerVideoFailed.value = false
       videoDurationMs.value = props.image?.durationMs ?? 0
       videoCurrentTimeMs.value = 0
@@ -1874,8 +1901,13 @@ import { folderReadingRoute, parsePositiveId } from '../utils/work-gallery';
   watch(playerElement, player => {
     videoDurationMs.value = props.image?.durationMs ?? 0
     videoCurrentTimeMs.value = 0
+    viewerVideoCanPlay.value = false
     viewerVideoFailed.value = false
     bindPlayerEventListeners(player)
+  })
+
+  watch(isPlayingHd, () => {
+    viewerVideoCanPlay.value = false
   })
 
   watch(
