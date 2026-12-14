@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia';
 import { useCreatorReadingStore } from './creator-reading';
+import { clearAuthenticatedWorkReadingProgress } from '../utils/work-reading-progress';
 
 import {
   changePasswordProtection,
@@ -207,11 +208,15 @@ export const useAuthStore = defineStore('auth', {
     },
 
     async logout() {
+      const wasAuthenticated = this.authenticated;
       this.loading = true;
 
       try {
         const payload = await logout();
         this.applyStatus(payload.auth);
+        if (wasAuthenticated) {
+          clearAuthenticatedWorkReadingProgress();
+        }
         this.unlockDialogOpen = false;
         this.error = null;
         await clearAppCaches();

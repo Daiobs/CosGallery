@@ -1,0 +1,415 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
+import { createPinia, setActivePinia } from 'pinia';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import {
+  fetchCanonicalCreator,
+  fetchCanonicalCreatorWork,
+  fetchFolder,
+  fetchGalleryVideoPlayback,
+  fetchImage
+} from '../api/gallery';
+import { useAppStore } from '../stores/app';
+import { useAuthStore } from '../stores/auth';
+import { useJustifiedAlbumGridPreference } from '../composables/useJustifiedAlbumGridPreference';
+import { useWorkViewModePreference } from '../composables/useWorkViewModePreference';
+import {
+  getWorkReadingProgress,
+  saveWorkReadingProgress
+} from '../utils/work-reading-progress';
+import {
+  galleryTestRouter,
+  mediaItem as baseMediaItem,
+  mixedOrientationItems,
+  workDetail
+} from '../../test/work-gallery-fixtures';
+import type { PostMediaItem } from '../types/api';
+import WorkGalleryView from './WorkGalleryView.vue';
+
+function mediaItem(position: number, overrides: Partial<PostMediaItem> = {}): PostMediaItem {
+  return {
+    ...baseMediaItem(position, overrides.mediaType ?? 'image'),
+    ...overrides
+  };
+}
+
+vi.mock('../api/gallery', () => ({
+  fetchFolder: vi.fn().mockResolvedValue({ canonicalCreatorId: null }),
+  fetchImage: vi.fn(),
+  fetchCanonicalCreator: vi.fn(),
+  fetchCanonicalCreatorWork: vi.fn(),
+  fetchGalleryVideoPlayback: vi.fn()
+}));
+
+const readerStreamSource = readFileSync(
+  path.resolve(process.cwd(), 'src/components/WorkReaderStream.vue'),
+  'utf8'
+);
+
+const fetchMock = vi.mocked(fetchImage);
+const fetchCanonicalCreatorMock = vi.mocked(fetchCanonicalCreator);
+const fetchCanonicalWorkMock = vi.mocked(fetchCanonicalCreatorWork);
+const fetchPlaybackMock = vi.mocked(fetchGalleryVideoPlayback);
+
+if (!customElements.get('media-player')) {
+  class ReaderTestMediaPlayer extends HTMLElement {
+    src: unknown = '';
+    paused = true;
+    muted = true;
+    duration = 0;
+    currentTime = 0;
+    get state() {
+      return { source: this.src || { src: '' }, canPlay: false };
+    }
+    async play() {
+      this.paused = false;
+    }
+    async pause() {
+      this.paused = true;
+    }
+  }
+  customElements.define('media-player', ReaderTestMediaPlayer);
+}
+
+describe('WorkGalleryView continuous stream reader (PR-A)', () => {
+  enableAutoUnmount(afterEach);
+
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    window.localStorage.clear();
+    document.body.style.position = '';
+    useJustifiedAlbumGridPreference().setEnabled(false);
+    useWorkViewModePreference().setViewMode('grid');
+    useWorkViewModePreference().setReaderWidth('standard');
+
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1280 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 800 });
+    Object.defineProperty(window, 'scrollY', { configurable: true, writable: true, value: 0 });
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1200);
+    vi.spyOn(window, 'scrollTo').mockImplementation((optionsOrX?: ScrollToOptions | number, y?: number) => {
+      if (typeof optionsOrX === 'number') {
+        window.scrollY = y ?? 0;
+      } else if (optionsOrX && typeof optionsOrX.top === 'number') {
+        window.scrollY = optionsOrX.top;
+      }
+    });
+
+    fetchMock.mockReset().mockResolvedValue(workDetail());
+    fetchCanonicalCreatorMock.mockReset().mockResolvedValue({
+      creator: {
+        id: 166,
+        key: 'creator:166',
+        identityType: 'creator',
+        canonicalCreatorId: 166,
+        canonicalName: 'Synthetic Creator',
+        name: 'Synthetic Creator'
+      }
+    } as Awaited<ReturnType<typeof fetchCanonicalCreator>>);
+    fetchCanonicalWorkMock.mockReset().mockResolvedValue(workDetail());
+    fetchPlaybackMock.mockReset().mockImplementation(async (mediaId) => ({
+      originalUrl: `/api/gallery/media/${mediaId}/original`,
+      originalMimeType: 'video/mp4',
+      previewUrl: `/api/gallery/media/${mediaId}/preview`,
+      previewReady: false
+    }));
+    vi.mocked(fetchFolder).mockReset().mockResolvedValue({
+      canonicalCreatorId: null
+    } as Awaited<ReturnType<typeof fetchFolder>>);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    document.body.style.position = '';
+  });
+
+  async function mountCanonical(detailOverride = workDetail(), media?: string) {
+    fetchCanonicalWorkMock.mockResolvedValueOnce(detailOverride);
+    const router = galleryTestRouter();
+    await router.push({
+      name: 'canonical-work-gallery',
+      params: { creatorId: '166', postId: String(detailOverride.id) },
+      query: { returnTo: '/library/166?loaded=2', ...(media ? { media } : {}) }
+    });
+    const wrapper = mount(WorkGalleryView, {
+      attachTo: document.body,
+      props: { creatorId: '166', postId: String(detailOverride.id) },
+      global: { plugins: [router] }
+    });
+    await flushPromises();
+    return { wrapper, router };
+  }
+
+  it('shows top-right switcher to anonymous public viewers, keeps grid default, and switches in-place with 0 refetch', async () => {
+    const authStore = useAuthStore();
+    authStore.$patch({
+      enabled: true,
+      authenticated: false,
+      role: 'anonymous',
+      accessMode: 'public',
+      capabilities: {
+        canManageLibrary: false,
+        canDeleteMedia: false,
+        canAccessSettings: false,
+        canUseSharedLikes: false,
+        canUseLocalFavorites: false,
+        canUseSharedCollections: false,
+        canUseLocalCollections: false
+      }
+    });
+
+    const { wrapper } = await mountCanonical();
+    expect(wrapper.find('[data-test="work-gallery-actions"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="work-view-mode-switcher"]').exists()).toBe(true);
+    expect(wrapper.find('.work-gallery__grid').exists()).toBe(true);
+    expect(wrapper.find('[data-test="work-reader-stream"]').exists()).toBe(false);
+
+    const callsBeforeSwitch = fetchCanonicalWorkMock.mock.calls.length;
+    await wrapper.get('[data-test="work-view-mode-reader"]').trigger('click');
+    await flushPromises();
+
+    expect(wrapper.find('[data-test="work-reader-stream"]').exists()).toBe(true);
+    expect(wrapper.find('.work-gallery__grid').exists()).toBe(false);
+    expect(fetchCanonicalWorkMock.mock.calls.length).toBe(callsBeforeSwitch);
+    expect(window.localStorage.getItem('foldergram-work-view-mode')).toBe('reader');
+
+    // Floating toolbar keeps z-index strictly below menu (30) and viewer modal (40).
+    const toolbarRule = readerStreamSource.match(/\.work-reader__toolbar\s*\{(?<body>[^}]*)\}/)?.groups?.body ?? '';
+    const zMatch = toolbarRule.match(/z-index:\s*(\d+)/);
+    expect(Number(zMatch?.[1])).toBeLessThan(30);
+  });
+
+  it('virtualizes 500-item mixed albums, caps 9:16 video at 80vh, and updates offsets on viewport height resize', async () => {
+    const items = mixedOrientationItems(500);
+    // Place a vertical 9:16 video at position 1 so it stays inside the viewport across 800 -> 500 resize.
+    items[0] = mediaItem(1, {
+      imageId: 902,
+      mediaType: 'video',
+      width: 1080,
+      height: 1920,
+      durationMs: 25000,
+      previewUrl: '/previews/902.mp4',
+      originalUrl: '/api/images/902/original'
+    });
+    useWorkViewModePreference().setViewMode('reader');
+
+    const { wrapper } = await mountCanonical(workDetail(items));
+    const mountedCards = wrapper.findAll('article.work-reader-item');
+    expect(mountedCards.length).toBeGreaterThan(0);
+    expect(mountedCards.length).toBeLessThan(20);
+
+    // Passive mount of mixed set MUST render 0 <video> / 0 <media-player> and make 0 /playback calls.
+    expect(wrapper.findAll('video, media-player')).toHaveLength(0);
+    expect(fetchPlaybackMock).not.toHaveBeenCalled();
+
+    const columnEl = wrapper.get('.work-reader__column').element as HTMLElement;
+    expect(
+      parseFloat((wrapper.get('article.work-reader-item[data-media-id="902"]').element as HTMLElement).style.height)
+    ).toBe(640); // 800 * 0.8
+    const paddingBottomBefore = parseFloat(columnEl.style.paddingBottom);
+
+    // Resize viewport height 800 -> 500: video cap shrinks 640 -> 400 and layout offsets recompute.
+    window.innerHeight = 500;
+    window.dispatchEvent(new Event('resize'));
+    await flushPromises();
+
+    expect(
+      parseFloat((wrapper.get('article.work-reader-item[data-media-id="902"]').element as HTMLElement).style.height)
+    ).toBe(400); // 500 * 0.8
+    expect(parseFloat(columnEl.style.paddingBottom)).not.toBe(paddingBottomBefore);
+  });
+
+  it('enforces single-active inline VideoMediaPlayer and auto-unmounts on second click, scroll-out, or modal open', async () => {
+    const items = [
+      mediaItem(1, { imageId: 801, mediaType: 'video', width: 1080, height: 1920, durationMs: 12000, previewUrl: '/previews/801.mp4' }),
+      mediaItem(2, { imageId: 802, mediaType: 'video', width: 1920, height: 1080, durationMs: 18000, previewUrl: '/previews/802.mp4' }),
+      ...Array.from({ length: 40 }, (_, i) => mediaItem(i + 3, { imageId: 803 + i, width: 1200, height: 1800 }))
+    ];
+    useWorkViewModePreference().setViewMode('reader');
+
+    const { wrapper, router } = await mountCanonical(workDetail(items));
+    expect(wrapper.findAll('[data-test="reader-video-player-host"]')).toHaveLength(0);
+    expect(fetchPlaybackMock).not.toHaveBeenCalled();
+
+    // Activate first video inline -> mounts 1 player host.
+    await wrapper.get('article[data-media-id="801"] [data-test="reader-video-play"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.findAll('[data-test="reader-video-player-host"]')).toHaveLength(1);
+    expect(wrapper.find('article[data-media-id="801"] [data-test="reader-video-player-host"]').exists()).toBe(true);
+
+    // Activate second video -> first unmounts, strictly 1 active player remains.
+    await wrapper.get('article[data-media-id="802"] [data-test="reader-video-play"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.findAll('[data-test="reader-video-player-host"]')).toHaveLength(1);
+    expect(wrapper.find('article[data-media-id="801"] [data-test="reader-video-player-host"]').exists()).toBe(false);
+    expect(wrapper.find('article[data-media-id="802"] [data-test="reader-video-player-host"]').exists()).toBe(true);
+
+    // Scrolling active video far outside the virtualized window automatically unmounts it.
+    window.scrollY = 25000;
+    window.dispatchEvent(new Event('scroll'));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    await flushPromises();
+    expect(wrapper.findAll('[data-test="reader-video-player-host"]')).toHaveLength(0);
+
+    // Scroll back to top, re-activate video #801, then open canonical ?media= lightbox modal -> unmounts immediately.
+    window.scrollY = 0;
+    window.dispatchEvent(new Event('scroll'));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    await flushPromises();
+    await wrapper.get('article[data-media-id="801"] [data-test="reader-video-play"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.findAll('[data-test="reader-video-player-host"]')).toHaveLength(1);
+
+    await router.push({
+      name: 'canonical-work-gallery',
+      params: { creatorId: '166', postId: '123' },
+      query: { returnTo: '/library/166?loaded=2', media: '803' }
+    });
+    await flushPromises();
+    expect(wrapper.findAll('[data-test="reader-video-player-host"]')).toHaveLength(0);
+  });
+
+  it('disables original toggle when volume is offline, falls back directly to preview on original error, and tightens original preload to +1 skipping videos', async () => {
+    const preloadedSrcs: string[] = [];
+    vi.stubGlobal(
+      'Image',
+      class {
+        decoding = '';
+        set src(value: string) {
+          preloadedSrcs.push(value);
+        }
+      }
+    );
+
+    const items = [
+      mediaItem(1, { imageId: 701, previewUrl: '/previews/701.webp', originalUrl: '/api/images/701/original' }),
+      mediaItem(2, { imageId: 702, mediaType: 'video', previewUrl: '/previews/702.mp4', originalUrl: '/api/images/702/original' }),
+      mediaItem(3, { imageId: 703, previewUrl: '/previews/703.webp', originalUrl: '/api/images/703/original' }),
+      mediaItem(4, { imageId: 704, previewUrl: '/previews/704.webp', originalUrl: '/api/images/704/original' }),
+      mediaItem(5, { imageId: 705, previewUrl: '/previews/705.webp', originalUrl: '/api/images/705/original' })
+    ];
+    useWorkViewModePreference().setViewMode('reader');
+
+    // 1. Offline volume disables original toggle and stays on previewUrl.
+    const offlineDetail = {
+      ...workDetail(items),
+      volume: { id: 2, displayName: 'Cold Disk', state: 'offline', online: false, writable: false }
+    };
+    const { wrapper: offlineWrapper } = await mountCanonical(offlineDetail);
+    expect(offlineWrapper.get('[data-test="reader-original-toggle"]').attributes('disabled')).toBeDefined();
+    expect(offlineWrapper.get('article[data-media-id="701"] img').attributes('src')).toBe('/previews/701.webp');
+    offlineWrapper.unmount();
+
+    // 2. Online volume: preview mode preloads +2 images (skipping video #702).
+    vi.useFakeTimers();
+    preloadedSrcs.length = 0;
+    const onlineDetail = {
+      ...workDetail(items),
+      volume: { id: 1, displayName: 'Primary', state: 'online', online: true, writable: true }
+    };
+    const { wrapper } = await mountCanonical(onlineDetail);
+    vi.advanceTimersByTime(150);
+    await flushPromises();
+    expect(preloadedSrcs).toEqual(['/previews/703.webp', '/previews/704.webp']);
+
+    // Switch to original mode: tightens preload to at most +1 image (still skipping video #702).
+    preloadedSrcs.length = 0;
+    await wrapper.get('[data-test="reader-original-toggle"]').trigger('click');
+    vi.advanceTimersByTime(150);
+    await flushPromises();
+    expect(wrapper.get('article[data-media-id="701"] img').attributes('src')).toBe('/api/images/701/original');
+    expect(preloadedSrcs).toEqual(['/api/images/703/original']);
+
+    // Simulate hot-unplug @error on original image -> direct fallback to previewUrl without waiting on diagnoseMediaFailure.
+    await wrapper.get('article[data-media-id="701"] img').trigger('error');
+    await flushPromises();
+    expect(wrapper.get('article[data-media-id="701"] img').attributes('src')).toBe('/previews/701.webp');
+    expect(wrapper.find('[data-test="reader-original-fallback-notice"]').exists()).toBe(true);
+  });
+
+  it('freezes virtualization and reading-progress writes when App.vue locks body scroll (scrollY -> 0) and supports resume banner with deleted-item fallback', async () => {
+    vi.useFakeTimers();
+    const items = Array.from({ length: 30 }, (_, i) =>
+      mediaItem(i + 1, { imageId: 1001 + i, width: 1000, height: 1000 })
+    );
+    // Saved imageId 99999 was deleted, so resume falls back smoothly to position 12 (index 11).
+    saveWorkReadingProgress('admin', 123, { imageId: 99999, position: 12, updatedAt: Date.now() });
+    useWorkViewModePreference().setViewMode('reader');
+
+    const { wrapper, router } = await mountCanonical(workDetail(items));
+    expect(wrapper.find('[data-test="reader-resume-banner"]').exists()).toBe(true);
+    expect(wrapper.get('[data-test="reader-resume-banner"]').text()).toContain('12 / 30');
+
+    // Waiting >400ms at top with banner open MUST NOT overwrite saved progress back to position 1.
+    vi.advanceTimersByTime(500);
+    expect(getWorkReadingProgress('admin', 123)?.position).toBe(12);
+
+    // Click "Continue reading" -> jumps to item 12 and hides banner.
+    await wrapper.get('[data-test="reader-resume-continue"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="reader-resume-banner"]').exists()).toBe(false);
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('12 / 30');
+
+    // Simulate App.vue modal lock dropping window.scrollY to 0 while PostView opens.
+    document.body.style.position = 'fixed';
+    window.scrollY = 0;
+    await router.push({
+      name: 'canonical-work-gallery',
+      params: { creatorId: '166', postId: '123' },
+      query: { returnTo: '/library/166?loaded=2', media: '1012' }
+    });
+    window.dispatchEvent(new Event('scroll'));
+    vi.advanceTimersByTime(600);
+    await flushPromises();
+
+    // Counter stays frozen at 12 / 30 and saved progress is NOT corrupted to 1.
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('12 / 30');
+    expect(getWorkReadingProgress('admin', 123)?.position).toBe(12);
+  });
+
+  it('yields J/K shortcuts to focused VideoMediaPlayer, saves J navigation progress, and preserves legacy physical work route modal background', async () => {
+    vi.useFakeTimers();
+    const items = [
+      mediaItem(1, { imageId: 601, width: 1000, height: 1000 }),
+      mediaItem(2, { imageId: 602, width: 1000, height: 1000 }),
+      mediaItem(3, { imageId: 603, width: 1000, height: 1000 })
+    ];
+    useWorkViewModePreference().setViewMode('reader');
+    fetchMock.mockResolvedValueOnce(workDetail(items));
+
+    const router = galleryTestRouter();
+    await router.push('/f/creator/works/123');
+    const wrapper = mount(WorkGalleryView, {
+      attachTo: document.body,
+      props: { postId: '123', slug: 'creator' },
+      global: { plugins: [router] }
+    });
+    await flushPromises();
+
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('1 / 3');
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('2 / 3');
+    vi.advanceTimersByTime(450);
+    expect(getWorkReadingProgress('admin', 123)).toMatchObject({ imageId: 602, position: 2 });
+
+    // A 'k' keydown originating inside .video-media-player must NOT scroll back to item 1.
+    const playerTrap = document.createElement('div');
+    playerTrap.className = 'video-media-player';
+    document.body.appendChild(playerTrap);
+    playerTrap.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', bubbles: true }));
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('2 / 3');
+    playerTrap.remove();
+
+    // Legacy physical route lightbox button sets imageModalBackgroundPath and pushes /post/123?media=602&context=work.
+    await wrapper.get('article[data-media-id="602"] [data-test="reader-open-lightbox"]').trigger('click');
+    await flushPromises();
+    expect(useAppStore().imageModalBackgroundPath).toBe('/f/creator/works/123');
+    expect(router.currentRoute.value.name).toBe('image');
+    expect(router.currentRoute.value.query).toMatchObject({ media: '602', context: 'work' });
+  });
+});

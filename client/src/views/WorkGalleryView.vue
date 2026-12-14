@@ -21,11 +21,39 @@
             <h1>{{ workTitle(work) }}</h1>
             <p class="work-gallery__counts">{{ t('workGallery.counts', { images: imageCount, videos: videoCount, total: mediaItems.length }) }}</p>
           </div>
-          <div
-            v-if="authStore.canUseSavedItems || canTrashCanonicalWork"
-            class="work-gallery__actions"
-            data-test="work-gallery-actions"
-          >
+          <div class="work-gallery__header-controls">
+            <div
+              class="work-gallery__view-switch"
+              role="group"
+              :aria-label="t('workGallery.viewModeLabel')"
+              data-test="work-view-mode-switcher"
+            >
+              <button
+                type="button"
+                class="work-gallery__view-btn"
+                :class="{ 'work-gallery__view-btn--active': viewMode === 'grid' }"
+                :aria-pressed="viewMode === 'grid'"
+                data-test="work-view-mode-grid"
+                @click="setViewMode('grid')"
+              >
+                {{ t('workGallery.viewModeGrid') }}
+              </button>
+              <button
+                type="button"
+                class="work-gallery__view-btn"
+                :class="{ 'work-gallery__view-btn--active': viewMode === 'reader' }"
+                :aria-pressed="viewMode === 'reader'"
+                data-test="work-view-mode-reader"
+                @click="setViewMode('reader')"
+              >
+                {{ t('workGallery.viewModeReader') }}
+              </button>
+            </div>
+            <div
+              v-if="authStore.canUseSavedItems || canTrashCanonicalWork"
+              class="work-gallery__actions"
+              data-test="work-gallery-actions"
+            >
             <button
               v-if="authStore.canUseSavedItems"
               class="work-gallery__action-btn"
@@ -79,6 +107,7 @@
               </div>
             </div>
           </div>
+          </div>
         </div>
         <p
           v-if="likesStore.actionError(work.id)"
@@ -92,6 +121,16 @@
       <div v-if="mediaItems.length === 0" class="card work-gallery__state" role="alert">
         {{ t('workGallery.empty') }}
       </div>
+      <WorkReaderStream
+        v-else-if="viewMode === 'reader'"
+        :post-id="work.id"
+        :items="mediaItems"
+        :background-path="backgroundPath"
+        :creator-id="canonicalId"
+        :volume-online="work.volume?.online !== false"
+        :modal-open="showMedia"
+        :reading-role="readingProgressRole"
+      />
       <div
         v-else
         ref="gridElement"
@@ -140,8 +179,10 @@ import { fetchCanonicalCreator, fetchCanonicalCreatorWork, fetchImage, fetchFold
 import type { WorkRemovalResult } from '../api/work-removal';
 import { RequestError } from '../api/http';
 import { useJustifiedAlbumGridPreference } from '../composables/useJustifiedAlbumGridPreference';
+import { useWorkViewModePreference } from '../composables/useWorkViewModePreference';
 import CollectionBookmark from '../components/CollectionBookmark.vue';
 import WorkMediaCard from '../components/WorkMediaCard.vue';
+import WorkReaderStream from '../components/WorkReaderStream.vue';
 import WorkRemovalDialog from '../components/WorkRemovalDialog.vue';
 import PostView from './PostView.vue';
 import { useAuthStore } from '../stores/auth';
@@ -152,6 +193,7 @@ import { useCreatorReadingStore } from '../stores/creator-reading';
 import type { ImageDetail } from '../types/api';
 import { justifiedRowLayout } from '../utils/justified-grid';
 import { refreshLibraryAfterRemoval } from '../utils/refresh-library';
+import { resolveReadingProgressRole } from '../utils/work-reading-progress';
 import { canonicalCreatorRoute, canonicalWorkGalleryRoute, libraryReadingQuery, orderedMediaItems, parsePositiveId, workTitle } from '../utils/work-gallery';
 
 const props = defineProps<{ slug?: string; creatorId?: string; postId: string }>();
@@ -189,6 +231,8 @@ function resolveFixedGridColumns(viewportWidth: number): number {
 
 const mediaItems = computed(() => orderedMediaItems(work.value?.mediaItems));
 const { enabled: justifiedEnabled } = useJustifiedAlbumGridPreference();
+const { viewMode, setViewMode } = useWorkViewModePreference();
+const readingProgressRole = computed(() => resolveReadingProgressRole(authStore));
 const gridElement = ref<HTMLElement | null>(null);
 const gridWidth = ref(0);
 const gridTop = ref(0);
@@ -568,6 +612,11 @@ onBeforeUnmount(() => {
 .work-gallery__back:hover { color: var(--accent); }
 .work-gallery__header { margin-bottom: 1.25rem; overflow-wrap: anywhere; }
 .work-gallery__header-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+.work-gallery__header-controls { display: inline-flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; flex-shrink: 0; }
+.work-gallery__view-switch { display: inline-flex; align-items: center; gap: 0.15rem; padding: 0.18rem; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-alt); }
+.work-gallery__view-btn { border: 0; border-radius: 999px; padding: 0.3rem 0.72rem; background: transparent; color: var(--muted); font-size: 0.82rem; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.work-gallery__view-btn:hover { color: var(--text); }
+.work-gallery__view-btn--active { background: var(--surface); color: var(--text); box-shadow: 0 1px 3px rgb(0 0 0 / 12%); }
 .work-gallery__actions { display: inline-flex; align-items: center; gap: 0.45rem; flex-shrink: 0; }
 .work-gallery__action-btn { display: inline-flex; align-items: center; justify-content: center; width: 2.25rem; height: 2.25rem; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; }
 .work-gallery__action-btn:hover:not(:disabled) { background: var(--surface-hover); }
