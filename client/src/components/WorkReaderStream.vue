@@ -1,0 +1,757 @@
+<template>
+  <div ref="outerRef" class="work-reader" data-test="work-reader-stream">
+    <div
+      v-if="resumeBanner"
+      class="work-reader__resume-banner"
+      role="status"
+      data-test="reader-resume-banner"
+    >
+      <span class="work-reader__resume-text">
+        {{ t('workGallery.readerResumeNotice', { position: resumeBanner.position, total: items.length }) }}
+      </span>
+      <div class="work-reader__resume-actions">
+        <button
+          type="button"
+          class="work-reader__resume-btn work-reader__resume-btn--primary"
+          data-test="reader-resume-continue"
+          @click="continueFromSaved"
+        >
+          {{ t('workGallery.readerResumeContinue') }}
+        </button>
+        <button
+          type="button"
+          class="work-reader__resume-btn"
+          data-test="reader-resume-restart"
+          @click="restartFromTop"
+        >
+          {{ t('workGallery.readerResumeRestart') }}
+        </button>
+      </div>
+    </div>
+
+    <p
+      v-if="hadOriginalFallback"
+      class="work-reader__fallback-notice"
+      role="status"
+      data-test="reader-original-fallback-notice"
+    >
+      {{ t('workGallery.readerOriginalFallbackNotice') }}
+    </p>
+
+    <div
+      ref="streamRef"
+      class="work-reader__column"
+      :class="`work-reader__column--${readerWidth}`"
+      :style="virtualListStyle"
+      role="list"
+      :aria-label="t('workGallery.readerList')"
+    >
+      <WorkReaderItem
+        v-for="entry in visibleEntries"
+        :key="entry.item.imageId"
+        role="listitem"
+        :item="entry.item"
+        :ordinal="entry.index + 1"
+        :total="items.length"
+        :post-id="postId"
+        :background-path="backgroundPath"
+        :creator-id="creatorId"
+        :slot-height="entry.height"
+        :original-quality="effectiveOriginalQuality"
+        :volume-online="volumeOnline"
+        :video-active="activeVideoImageId === entry.item.imageId"
+        @activate-video="activateVideo"
+        @original-fallback="handleOriginalFallback"
+        @open-lightbox="activeVideoImageId = null"
+      />
+    </div>
+
+    <div class="work-reader__toolbar" role="toolbar" :aria-label="t('workGallery.readerList')" data-test="reader-toolbar">
+      <span class="work-reader__counter" data-test="reader-progress-counter">
+        {{ currentIndex + 1 }} / {{ items.length }}
+      </span>
+
+      <div class="work-reader__width-group" role="group" :aria-label="t('workGallery.readerWidthLabel')">
+        <button
+          v-for="option in WIDTH_OPTIONS"
+          :key="option.value"
+          type="button"
+          class="work-reader__tool-btn"
+          :class="{ 'work-reader__tool-btn--active': readerWidth === option.value }"
+          :aria-pressed="readerWidth === option.value"
+          :data-test="`reader-width-${option.value}`"
+          @click="selectWidth(option.value)"
+        >
+          {{ t(option.labelKey) }}
+        </button>
+      </div>
+
+      <button
+        type="button"
+        class="work-reader__tool-btn"
+        :class="{ 'work-reader__tool-btn--active': effectiveOriginalQuality }"
+        :aria-pressed="effectiveOriginalQuality"
+        :disabled="!volumeOnline"
+        :title="volumeOnline ? t('workGallery.readerOriginalTitle') : t('workGallery.readerOriginalOfflineTitle')"
+        data-test="reader-original-toggle"
+        @click="toggleOriginalQuality"
+      >
+        {{ t('workGallery.readerOriginal') }}
+      </button>
+
+      <button
+        type="button"
+        class="work-reader__tool-btn"
+        data-test="reader-scroll-top"
+        :aria-label="t('workGallery.readerBackToTop')"
+        @click="scrollToTop"
+      >
+        {{ t('workGallery.readerBackToTop') }}
+      </button>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { useI18n } from 'vue-i18n';
+
+import {
+  useWorkViewModePreference,
+  type WorkReaderWidth
+} from '../composables/useWorkViewModePreference';
+import type { PostMediaItem } from '../types/api';
+import {
+  buildReaderLayout,
+  findReaderWindow,
+  findTopVisibleItemIndex,
+  READER_ITEM_GAP_PX,
+  resolveReaderColumnWidth
+} from '../utils/work-reader-layout';
+import {
+  getWorkReadingProgress,
+  removeWorkReadingProgress,
+  resolveResumeTargetIndex,
+  saveWorkReadingProgress,
+  type ReadingProgressRole
+} from '../utils/work-reading-progress';
+import WorkReaderItem from './WorkReaderItem.vue';
+
+const WIDTH_OPTIONS: ReadonlyArray<{ value: WorkReaderWidth; labelKey: string }> = [
+  { value: 'standard', labelKey: 'workGallery.readerWidthStandard' },
+  { value: 'wide', labelKey: 'workGallery.readerWidthWide' },
+  { value: 'full', labelKey: 'workGallery.readerWidthFull' }
+];
+
+const PROGRESS_SAVE_DEBOUNCE_MS = 400;
+const PRELOAD_DEBOUNCE_MS = 120;
+const PRELOAD_COUNT_PREVIEW = 2;
+const PRELOAD_COUNT_ORIGINAL = 1;
+const MAX_PRELOADED_URLS = 64;
+
+const props = defineProps<{
+  postId: number;
+  items: readonly PostMediaItem[];
+  backgroundPath: string;
+  creatorId?: number | null;
+  volumeOnline: boolean;
+  modalOpen: boolean;
+  readingRole: ReadingProgressRole;
+}>();
+
+const { t } = useI18n();
+const { readerWidth, setReaderWidth } = useWorkViewModePreference();
+
+const outerRef = ref<HTMLElement | null>(null);
+const streamRef = ref<HTMLElement | null>(null);
+const containerWidth = ref(0);
+const containerTop = ref(0);
+const windowWidth = ref(typeof window === 'undefined' ? 1024 : window.innerWidth);
+const viewportHeight = ref(typeof window === 'undefined' ? 800 : window.innerHeight);
+const scrollY = ref(typeof window === 'undefined' ? 0 : window.scrollY);
+
+const originalQuality = ref(false);
+const hadOriginalFallback = ref(false);
+const activeVideoImageId = ref<number | null>(null);
+const resumeBanner = ref<{ position: number; targetIndex: number } | null>(null);
+
+const preloadedUrls = new Set<string>();
+let unmounted = false;
+let scrollFrame = 0;
+let progressSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let preloadTimer: ReturnType<typeof setTimeout> | null = null;
+let programmaticScrollUntil = 0;
+let pendingJumpTargetIndex: number | null = null;
+let pendingJumpTop: number | null = null;
+let pendingJumpExpiresAt = 0;
+
+function clearPendingJump() {
+  pendingJumpTargetIndex = null;
+  pendingJumpTop = null;
+  pendingJumpExpiresAt = 0;
+}
+
+function isModalScrollLocked(): boolean {
+  return (
+    props.modalOpen ||
+    (typeof document !== 'undefined' && document.body?.style?.position === 'fixed')
+  );
+}
+
+const effectiveOriginalQuality = computed(() => originalQuality.value && props.volumeOnline);
+
+const effectiveColumnWidth = computed(() =>
+  resolveReaderColumnWidth(containerWidth.value || windowWidth.value || 860, readerWidth.value)
+);
+
+const layout = computed(() =>
+  buildReaderLayout(props.items, effectiveColumnWidth.value, viewportHeight.value, READER_ITEM_GAP_PX)
+);
+
+const relTop = computed(() => scrollY.value - containerTop.value);
+
+const virtualWindow = computed(() =>
+  findReaderWindow(layout.value, relTop.value, viewportHeight.value)
+);
+
+const currentIndex = computed(() => findTopVisibleItemIndex(layout.value, relTop.value));
+
+const visibleEntries = computed(() => {
+  const { startIndex, endIndex } = virtualWindow.value;
+  const entries: Array<{ item: PostMediaItem; index: number; height: number }> = [];
+  for (let i = startIndex; i < endIndex; i += 1) {
+    const item = props.items[i];
+    if (!item) continue;
+    entries.push({
+      item,
+      index: i,
+      height: layout.value.heights[i] ?? 240
+    });
+  }
+  return entries;
+});
+
+const virtualListStyle = computed(() => ({
+  paddingTop: `${virtualWindow.value.paddingTop}px`,
+  paddingBottom: `${virtualWindow.value.paddingBottom}px`
+}));
+
+function clearProgressTimer() {
+  if (progressSaveTimer !== null) {
+    clearTimeout(progressSaveTimer);
+    progressSaveTimer = null;
+  }
+}
+
+function clearPreloadTimer() {
+  if (preloadTimer !== null) {
+    clearTimeout(preloadTimer);
+    preloadTimer = null;
+  }
+}
+
+function measureContainer() {
+  // Freeze background scroll/position measurements while App.vue holds position:fixed modal lock.
+  if (isModalScrollLocked()) return;
+  const outer = outerRef.value;
+  const stream = streamRef.value;
+  if (outer) {
+    containerWidth.value = outer.clientWidth;
+  }
+  if (typeof window !== 'undefined') {
+    windowWidth.value = window.innerWidth;
+    viewportHeight.value = window.innerHeight;
+    scrollY.value = window.scrollY;
+    if (stream && (outer?.clientWidth ?? 0) > 0) {
+      containerTop.value = stream.getBoundingClientRect().top + window.scrollY;
+    }
+  }
+}
+
+function scheduleScrollMeasure() {
+  if (isModalScrollLocked() || scrollFrame !== 0) return;
+  scrollFrame = window.requestAnimationFrame(() => {
+    scrollFrame = 0;
+    if (isModalScrollLocked()) return;
+    if (pendingJumpTop !== null) {
+      if (Date.now() < pendingJumpExpiresAt) {
+        if (Math.abs(window.scrollY - pendingJumpTop) <= 8) {
+          clearPendingJump();
+          scrollY.value = window.scrollY;
+        }
+        // Ignore stale pre-landing async scroll frames so J/K rapid presses never bounce back.
+        return;
+      }
+      clearPendingJump();
+    }
+    scrollY.value = window.scrollY;
+  });
+}
+
+function scheduleProgressSave() {
+  clearProgressTimer();
+  if (isModalScrollLocked() || props.items.length <= 1) return;
+  if (Date.now() < programmaticScrollUntil) return;
+  // Do not overwrite an existing saved bookmark at scroll top before the user interacts.
+  if (resumeBanner.value !== null && currentIndex.value === 0) return;
+
+  const index = currentIndex.value;
+  const item = props.items[index];
+  if (!item) return;
+
+  progressSaveTimer = setTimeout(() => {
+    progressSaveTimer = null;
+    if (isModalScrollLocked()) return;
+    if (resumeBanner.value !== null && currentIndex.value === 0) return;
+    const latestIndex = currentIndex.value;
+    const latestItem = props.items[latestIndex];
+    if (!latestItem) return;
+    saveWorkReadingProgress(props.readingRole, props.postId, {
+      imageId: latestItem.imageId,
+      position: latestIndex + 1
+    });
+  }, PROGRESS_SAVE_DEBOUNCE_MS);
+}
+
+function runNextImagePreload() {
+  if (isModalScrollLocked() || typeof Image === 'undefined') return;
+  const isOrig = effectiveOriginalQuality.value;
+  if (isOrig && (!props.volumeOnline || hadOriginalFallback.value)) {
+    return;
+  }
+  const budget = isOrig ? PRELOAD_COUNT_ORIGINAL : PRELOAD_COUNT_PREVIEW;
+  let queued = 0;
+
+  for (let i = currentIndex.value + 1; i < props.items.length && queued < budget; i += 1) {
+    const candidate = props.items[i]!;
+    // Strictly skip videos to uphold PR #57 zero-passive-video gate.
+    if (candidate.mediaType !== 'image') continue;
+    const url = isOrig
+      ? candidate.originalUrl
+      : candidate.previewUrl || candidate.thumbnailUrl;
+    if (!url) continue;
+    queued += 1;
+    if (preloadedUrls.has(url)) continue;
+    if (preloadedUrls.size >= MAX_PRELOADED_URLS) {
+      const oldest = preloadedUrls.values().next().value;
+      if (oldest !== undefined) preloadedUrls.delete(oldest);
+    }
+    preloadedUrls.add(url);
+    const img = new Image();
+    img.decoding = 'async';
+    img.src = url;
+  }
+}
+
+function schedulePreload() {
+  clearPreloadTimer();
+  if (isModalScrollLocked()) return;
+  preloadTimer = setTimeout(() => {
+    preloadTimer = null;
+    runNextImagePreload();
+  }, PRELOAD_DEBOUNCE_MS);
+}
+
+function hydrateResumeBanner() {
+  resumeBanner.value = null;
+  if (props.items.length <= 1) return;
+  const saved = getWorkReadingProgress(props.readingRole, props.postId);
+  if (!saved || saved.position <= 1) return;
+  const targetIndex = resolveResumeTargetIndex(props.items, saved);
+  if (targetIndex > 0) {
+    resumeBanner.value = {
+      position: targetIndex + 1,
+      targetIndex
+    };
+  }
+}
+
+function scrollToItemIndex(
+  index: number,
+  behavior: ScrollBehavior = 'auto',
+  suppressProgressSave = false
+) {
+  if (typeof window === 'undefined' || props.items.length === 0) return;
+  const clamped = Math.max(0, Math.min(props.items.length - 1, index));
+  const targetOffset = layout.value.offsets[clamped] ?? 0;
+  const top = Math.max(0, Math.round(containerTop.value + targetOffset));
+  pendingJumpTargetIndex = clamped;
+  pendingJumpTop = top;
+  pendingJumpExpiresAt = Date.now() + 250;
+  if (suppressProgressSave) {
+    programmaticScrollUntil = Date.now() + 250;
+  }
+  try {
+    window.scrollTo({ top, behavior });
+  } catch {
+    // Ignore unimplemented window.scrollTo in non-browser environments.
+  }
+  scrollY.value = top;
+}
+
+async function continueFromSaved() {
+  const banner = resumeBanner.value;
+  resumeBanner.value = null;
+  if (!banner) return;
+  const expectedPostId = props.postId;
+  // Wait for the resume banner to unmount before re-measuring containerTop so the jump lands cleanly.
+  await nextTick();
+  if (unmounted || props.postId !== expectedPostId || isModalScrollLocked()) return;
+  measureContainer();
+  scrollToItemIndex(banner.targetIndex, 'auto', true);
+  const targetItem = props.items[banner.targetIndex];
+  if (targetItem) {
+    saveWorkReadingProgress(props.readingRole, props.postId, {
+      imageId: targetItem.imageId,
+      position: banner.targetIndex + 1
+    });
+  }
+}
+
+async function restartFromTop() {
+  removeWorkReadingProgress(props.readingRole, props.postId);
+  resumeBanner.value = null;
+  const expectedPostId = props.postId;
+  await nextTick();
+  if (unmounted || props.postId !== expectedPostId || isModalScrollLocked()) return;
+  measureContainer();
+  scrollToItemIndex(0, 'auto', true);
+}
+
+function scrollToTop() {
+  scrollToItemIndex(0, 'auto');
+}
+
+function selectWidth(preset: WorkReaderWidth) {
+  const anchorIndex = currentIndex.value;
+  setReaderWidth(preset);
+  void nextTick(() => {
+    measureContainer();
+    if (anchorIndex > 0 && !isModalScrollLocked()) {
+      scrollToItemIndex(anchorIndex, 'auto', true);
+    }
+  });
+}
+
+function toggleOriginalQuality() {
+  if (!props.volumeOnline) return;
+  originalQuality.value = !originalQuality.value;
+  hadOriginalFallback.value = false;
+  preloadedUrls.clear();
+  schedulePreload();
+}
+
+function activateVideo(imageId: number) {
+  activeVideoImageId.value = imageId;
+}
+
+function handleOriginalFallback() {
+  hadOriginalFallback.value = true;
+}
+
+function onReaderKeydown(event: KeyboardEvent) {
+  if (
+    isModalScrollLocked() ||
+    event.defaultPrevented ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.altKey ||
+    event.shiftKey
+  ) {
+    return;
+  }
+  const key = event.key.toLowerCase();
+  if (key !== 'j' && key !== 'k') return;
+  const target = event.target instanceof Element ? event.target : null;
+  // Yield cleanly to inline VideoMediaPlayer ('k' toggles playback without stopPropagation),
+  // form inputs, and open dialogs.
+  if (
+    target?.closest(
+      'input, textarea, select, [contenteditable="true"], [role="dialog"], .video-media-player, media-player'
+    )
+  ) {
+    return;
+  }
+  event.preventDefault();
+  const baseIndex =
+    pendingJumpTargetIndex !== null && Date.now() < pendingJumpExpiresAt
+      ? pendingJumpTargetIndex
+      : currentIndex.value;
+  if (key === 'j') {
+    scrollToItemIndex(Math.min(props.items.length - 1, baseIndex + 1), 'auto');
+  } else {
+    scrollToItemIndex(Math.max(0, baseIndex - 1), 'auto');
+  }
+}
+
+// Keep at most one active inline video and auto-unmount it if scrolled outside the virtual window.
+watch(
+  () => [virtualWindow.value.startIndex, virtualWindow.value.endIndex] as const,
+  ([start, end]) => {
+    const activeId = activeVideoImageId.value;
+    if (activeId === null) return;
+    let stillVisible = false;
+    for (let i = start; i < end; i += 1) {
+      if (props.items[i]?.imageId === activeId) {
+        stillVisible = true;
+        break;
+      }
+    }
+    if (!stillVisible) {
+      activeVideoImageId.value = null;
+    }
+  }
+);
+
+watch(
+  () => props.modalOpen,
+  (open) => {
+    if (open) {
+      activeVideoImageId.value = null;
+      clearPendingJump();
+      clearProgressTimer();
+      clearPreloadTimer();
+      return;
+    }
+    void nextTick(() => {
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(() => measureContainer());
+      } else {
+        measureContainer();
+      }
+    });
+  }
+);
+
+watch(
+  () => props.volumeOnline,
+  (online) => {
+    if (!online) {
+      originalQuality.value = false;
+      hadOriginalFallback.value = false;
+    }
+  }
+);
+
+watch(
+  () => [props.postId, props.readingRole, props.items.length] as const,
+  ([nextPostId, nextRole, nextLength], previous) => {
+    const identityChanged = !previous || nextPostId !== previous[0] || nextRole !== previous[1];
+    const initialHydration = previous !== undefined && previous[2] === 0 && nextLength > 0;
+    if (identityChanged) {
+      activeVideoImageId.value = null;
+      hadOriginalFallback.value = false;
+      clearPendingJump();
+      preloadedUrls.clear();
+      clearProgressTimer();
+    }
+    if (identityChanged || initialHydration) {
+      hydrateResumeBanner();
+    }
+    void nextTick(() => {
+      measureContainer();
+      schedulePreload();
+    });
+  },
+  { immediate: true }
+);
+
+watch(currentIndex, (idx) => {
+  if (idx > 0 && resumeBanner.value !== null) {
+    resumeBanner.value = null;
+  }
+  scheduleProgressSave();
+  schedulePreload();
+});
+
+watch(
+  outerRef,
+  (element, _previous, onCleanup) => {
+    if (!element) {
+      containerWidth.value = 0;
+      return;
+    }
+    measureContainer();
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(measureContainer);
+      observer.observe(element);
+    }
+    window.addEventListener('resize', measureContainer);
+    window.addEventListener('scroll', scheduleScrollMeasure, { passive: true });
+    onCleanup(() => {
+      observer?.disconnect();
+      window.removeEventListener('resize', measureContainer);
+      window.removeEventListener('scroll', scheduleScrollMeasure);
+      if (scrollFrame !== 0) {
+        window.cancelAnimationFrame(scrollFrame);
+        scrollFrame = 0;
+      }
+    });
+  },
+  { immediate: true, flush: 'post' }
+);
+
+onMounted(() => {
+  window.addEventListener('keydown', onReaderKeydown);
+  window.addEventListener('wheel', clearPendingJump, { passive: true });
+  window.addEventListener('touchstart', clearPendingJump, { passive: true });
+  window.addEventListener('pointerdown', clearPendingJump, { passive: true });
+});
+
+onBeforeUnmount(() => {
+  unmounted = true;
+  activeVideoImageId.value = null;
+  clearPendingJump();
+  clearProgressTimer();
+  clearPreloadTimer();
+  if (scrollFrame !== 0) {
+    window.cancelAnimationFrame(scrollFrame);
+    scrollFrame = 0;
+  }
+  window.removeEventListener('keydown', onReaderKeydown);
+  window.removeEventListener('wheel', clearPendingJump);
+  window.removeEventListener('touchstart', clearPendingJump);
+  window.removeEventListener('pointerdown', clearPendingJump);
+});
+</script>
+
+<style scoped>
+.work-reader {
+  position: relative;
+  width: 100%;
+  padding-bottom: 4.5rem;
+}
+.work-reader__resume-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  max-width: 860px;
+  margin: 0 auto 1rem;
+  padding: 0.65rem 0.9rem;
+  border-radius: 0.75rem;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 0.88rem;
+}
+.work-reader__resume-text {
+  color: var(--text);
+  font-weight: 500;
+}
+.work-reader__resume-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.work-reader__resume-btn {
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  padding: 0.32rem 0.7rem;
+  background: var(--surface-alt);
+  color: var(--text);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.work-reader__resume-btn:hover {
+  background: var(--surface-hover);
+}
+.work-reader__resume-btn--primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
+.work-reader__resume-btn--primary:hover {
+  opacity: 0.92;
+  background: var(--accent);
+}
+.work-reader__fallback-notice {
+  max-width: 860px;
+  margin: 0 auto 0.85rem;
+  padding: 0.5rem 0.85rem;
+  border-radius: 0.6rem;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+.work-reader__column {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin: 0 auto;
+  width: 100%;
+}
+.work-reader__column--standard {
+  max-width: 860px;
+}
+.work-reader__column--wide {
+  max-width: 1200px;
+}
+.work-reader__column--full {
+  max-width: 100%;
+}
+.work-reader__toolbar {
+  position: fixed;
+  left: 50%;
+  bottom: calc(1rem + var(--mobile-bottom-nav-height, 0px));
+  z-index: 20;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  max-width: calc(100vw - 1.5rem);
+  padding: 0.4rem 0.65rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 8px 26px rgb(0 0 0 / 18%);
+  overflow-x: auto;
+}
+.work-reader__counter {
+  padding: 0 0.35rem;
+  color: var(--text);
+  font-size: 0.82rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.work-reader__width-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.15rem;
+  padding: 0.12rem;
+  border-radius: 999px;
+  background: var(--surface-alt);
+}
+.work-reader__tool-btn {
+  border: 1px solid transparent;
+  border-radius: 999px;
+  padding: 0.28rem 0.6rem;
+  background: transparent;
+  color: var(--text);
+  font-size: 0.78rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.work-reader__tool-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+.work-reader__tool-btn--active {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
+.work-reader__tool-btn--active:hover:not(:disabled) {
+  background: var(--accent);
+  opacity: 0.92;
+}
+.work-reader__tool-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+</style>
