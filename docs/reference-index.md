@@ -7,6 +7,7 @@
 | 文档 | 适用范围 |
 | --- | --- |
 | [架构](how-it-works.md)、[安全与备份](security.md) | 主业务数据、派生目录、文件与恢复材料 |
+| [架构边界与已拍板决策](architecture-decisions.md) | 当前已拍板的架构边界、现行实现路径及重开前提 |
 | [应用恢复点](application-recovery-points.md) | 一致性数据库、配置/key、保留策略及隔离恢复步骤 |
 | [旧文件夹删除退役](legacy-folder-delete-retirement.md) | 旧永久删除入口的 410、调用者与有限隔离复现 |
 | [本地接纳 CLI](local-folder-admission.md) | 维护人员的精确计划 / checkpoint 契约；普通用户走网页 |
