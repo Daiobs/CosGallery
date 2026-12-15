@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { databaseManager } from '../db/database.js';
 import { tableExists } from '../db/schema-compat.js';
 import { GALLERY_LABELS, type GalleryLabel } from '../types/gallery-labels.js';
-import { derivativeVersion as buildDerivativeVersion } from '../utils/derivative-version.js';
+import { imageDerivativeVersion } from '../utils/derivative-version.js';
 import type { WorkTagNamespace } from '../utils/work-tag-normalization.js';
 import {
   carryForwardWorkTagProjectionCaches,
@@ -279,8 +279,53 @@ function deriveAsciiSlug(name: string): string | null {
 }
 
 function toPublicThumbnailUrl(relativePath: string, version?: string | null): string {
-  const encodedSegments = relativePath.split('/').map(encodeURIComponent).join('/');
+  const encodedSegments = relativePath.replaceAll('\\', '/').split('/').map(encodeURIComponent).join('/');
   return version ? `/thumbnails/${encodedSegments}?v=${encodeURIComponent(version)}` : `/thumbnails/${encodedSegments}`;
+}
+
+/**
+ * Planner-safe cover preview lookup for a bounded list of post IDs.
+ * Drives from `json_each(?)` via `sqlite_autoindex_post_items_2(post_id, position)` + `CROSS JOIN images`
+ * with correlated `LIMIT 1`, avoiding full-index scans on `images` and temp B-tree sorting on large libraries.
+ */
+export function buildSmartCollectionCoverPreviewSql(includeMediaTrashGuard: boolean): string {
+  const excludeMediaTrashSql = includeMediaTrashGuard
+    ? `AND NOT EXISTS (
+         SELECT 1 FROM media_trash_entries mte
+         WHERE mte.image_id = i.id AND mte.active = 1
+       )`
+    : '';
+  return `WITH target_ids AS (
+            SELECT DISTINCT CAST(value AS INTEGER) AS postId
+            FROM json_each(?)
+          ),
+          chosen AS MATERIALIZED (
+            SELECT
+              t.postId AS postId,
+              (
+                SELECT pi.image_id
+                FROM post_items pi
+                CROSS JOIN images i ON i.id = pi.image_id
+                WHERE pi.post_id = t.postId
+                  AND i.is_deleted = 0
+                  AND i.is_trashed = 0
+                  AND i.thumbnail_path IS NOT NULL
+                  AND i.thumbnail_path <> ''
+                  ${excludeMediaTrashSql}
+                ORDER BY pi.position ASC, pi.image_id ASC
+                LIMIT 1
+              ) AS imageId
+            FROM target_ids t
+          )
+          SELECT
+            c.postId AS postId,
+            i.thumbnail_path AS thumbnailPath,
+            i.media_type AS mediaType,
+            i.file_size AS fileSize,
+            i.mtime_ms AS mtimeMs
+          FROM chosen c
+          CROSS JOIN images i ON i.id = c.imageId
+          WHERE c.imageId IS NOT NULL`;
 }
 
 export class SmartCollectionService {
@@ -390,45 +435,29 @@ export class SmartCollectionService {
       return result;
     }
     const uniqueIds = [...new Set(postIds)];
-    const excludeMediaTrashSql = tableExists(this.db, 'media_trash_entries')
-      ? `AND NOT EXISTS (
-           SELECT 1 FROM media_trash_entries mte
-           WHERE mte.image_id = i.id AND mte.active = 1
-         )`
-      : '';
-    const rows = this.db
-      .prepare(
-        `WITH ranked AS (
-           SELECT
-             pi.post_id AS postId,
-             i.thumbnail_path AS thumbnailPath,
-             i.media_type AS mediaType,
-             i.checksum_or_fingerprint AS checksumOrFingerprint,
-             ROW_NUMBER() OVER (PARTITION BY pi.post_id ORDER BY pi.position ASC, pi.image_id ASC) AS rn
-           FROM post_items pi
-           INNER JOIN images i ON i.id = pi.image_id
-           WHERE pi.post_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
-             AND i.is_deleted = 0
-             AND i.is_trashed = 0
-             AND i.thumbnail_path IS NOT NULL
-             AND i.thumbnail_path <> ''
-             ${excludeMediaTrashSql}
-         )
-         SELECT postId, thumbnailPath, mediaType, checksumOrFingerprint
-         FROM ranked
-         WHERE rn = 1`
-      )
-      .all(JSON.stringify(uniqueIds)) as Array<{
+    const sql = buildSmartCollectionCoverPreviewSql(tableExists(this.db, 'media_trash_entries'));
+    const rows = this.db.prepare(sql).all(JSON.stringify(uniqueIds)) as Array<{
       postId: number;
       thumbnailPath: string;
       mediaType: 'image' | 'video';
-      checksumOrFingerprint: string | null;
+      fileSize: number | null;
+      mtimeMs: number | null;
     }>;
 
     for (const row of rows) {
-      const version = row.checksumOrFingerprint
-        ? buildDerivativeVersion(row.checksumOrFingerprint, 'thumbnail', row.mediaType)
-        : null;
+      const fileSize = row.fileSize == null ? NaN : Number(row.fileSize);
+      const mtimeMs = row.mtimeMs == null ? NaN : Number(row.mtimeMs);
+      const version =
+        Number.isFinite(fileSize) && Number.isFinite(mtimeMs)
+          ? imageDerivativeVersion(
+              {
+                file_size: fileSize,
+                mtime_ms: mtimeMs,
+                media_type: row.mediaType || 'image'
+              },
+              'thumbnail'
+            )
+          : null;
       result.set(Number(row.postId), {
         postId: Number(row.postId),
         thumbnailUrl: toPublicThumbnailUrl(row.thumbnailPath, version),

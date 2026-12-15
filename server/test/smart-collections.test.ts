@@ -8,7 +8,12 @@ import { resolveBinary } from 'dbmate';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { schemaSql } from '../src/db/schema.js';
 import { ManagedCreatorService } from '../src/services/managed-creator-service.js';
-import { SmartCollectionService, SmartCollectionServiceError } from '../src/services/smart-collection-service.js';
+import {
+  buildSmartCollectionCoverPreviewSql,
+  SmartCollectionService,
+  SmartCollectionServiceError
+} from '../src/services/smart-collection-service.js';
+import { derivativeVersion, imageDerivativeVersion, stampDerivative } from '../src/utils/derivative-version.js';
 import { getVisibleWorkPostProjection } from '../src/services/work-tag-projection.js';
 import { WorkTagService, WorkTagServiceError } from '../src/services/work-tag-service.js';
 import { requestTestApp } from './http-test-utils.js';
@@ -688,4 +693,123 @@ describe('Wave 1B PR-3: Smart Collections (migration 000042, CRUD, evaluation, P
       databaseManager.close();
     }
   }, 30_000);
+
+  it('generates ?v= thumbnail URLs matching imageDerivativeVersion across list/getBySlug/previewFilter and serves 200 through lazyThumbnailsRouter', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-sc-thumb-v-'));
+    tempRoots.push(root);
+    const galleryRoot = path.join(root, 'gallery');
+    const thumbsDir = path.join(root, 'thumbs');
+    await fs.mkdir(galleryRoot, { recursive: true });
+    await fs.mkdir(path.join(thumbsDir, 't'), { recursive: true });
+
+    vi.stubEnv('NODE_ENV', 'test');
+    vi.stubEnv('DATA_ROOT', path.join(root, 'data'));
+    vi.stubEnv('DB_DIR', path.join(root, 'db'));
+    vi.stubEnv('GALLERY_ROOT', galleryRoot);
+    vi.stubEnv('THUMBNAILS_DIR', thumbsDir);
+    vi.stubEnv('PREVIEWS_DIR', path.join(root, 'previews'));
+    vi.resetModules();
+
+    const { databaseManager } = await import('../src/db/database.js');
+    const { createApp } = await import('../src/app.js');
+    const { SmartCollectionService: ScServiceMod } = await import('../src/services/smart-collection-service.js');
+
+    try {
+      const db = databaseManager.connection;
+      seedSyntheticLibrary(db);
+
+      // Give image 401 a realistic non-default file_size/mtime_ms & long fingerprint that never matches `${size}:${mtime}`.
+      db.prepare(
+        `UPDATE images
+         SET file_size = 987654, mtime_ms = 1765760000123, checksum_or_fingerprint = 'sha256:synthetic-fingerprint-401-not-size-mtime'
+         WHERE id = 401`
+      ).run();
+      db.prepare(
+        `UPDATE images
+         SET file_size = 456789, mtime_ms = 1765760000456, checksum_or_fingerprint = 'sha256:synthetic-fingerprint-404-not-size-mtime'
+         WHERE id = 404`
+      ).run();
+
+      const expectedV401 = imageDerivativeVersion(
+        { file_size: 987654, mtime_ms: 1765760000123, media_type: 'image' },
+        'thumbnail'
+      );
+      const wrongFingerprintV401 = derivativeVersion(
+        'sha256:synthetic-fingerprint-401-not-size-mtime',
+        'thumbnail',
+        'image'
+      );
+      expect(expectedV401).not.toBe(wrongFingerprintV401);
+
+      const expectedV404 = imageDerivativeVersion(
+        { file_size: 456789, mtime_ms: 1765760000456, media_type: 'image' },
+        'thumbnail'
+      );
+
+      // Seed stamped thumbnail on disk for image 401 so lazyThumbnailsRouter serves it directly when ?v= matches.
+      const thumb401Path = path.join(thumbsDir, 't', '401.webp');
+      await fs.writeFile(thumb401Path, Buffer.from('RIFF\x00\x00\x00\x00WEBPVP8 synthetic'));
+      await stampDerivative(thumb401Path, expectedV401);
+
+      const scService = new ScServiceMod(() => db);
+      const created = scService.create({
+        name: 'Alpha R18 Covers',
+        filter: { contentRating: 'R18' }
+      });
+
+      const fromList = scService.list().find((item) => item.id === created.id)!;
+      const fromSlug = scService.getBySlug(created.slug)!;
+      const fromPreview = scService.previewFilter({ filter: { contentRating: 'R18' } });
+
+      for (const previewImages of [fromList.previewImages, fromSlug.previewImages, fromPreview.previewImages]) {
+        expect(previewImages.map((item) => item.postId)).toEqual([301, 302]);
+        const url401 = new URL(previewImages[0]!.thumbnailUrl, 'http://127.0.0.1');
+        const url404 = new URL(previewImages[1]!.thumbnailUrl, 'http://127.0.0.1');
+        expect(url401.pathname).toBe('/thumbnails/t/401.webp');
+        expect(url401.searchParams.get('v')).toBe(expectedV401);
+        expect(url401.searchParams.get('v')).not.toBe(wrongFingerprintV401);
+        expect(url404.pathname).toBe('/thumbnails/t/404.webp');
+        expect(url404.searchParams.get('v')).toBe(expectedV404);
+      }
+
+      // Real HTTP verification through lazyThumbnailsRouter:
+      // 1) Matching ?v= from previewImages serves 200 (never 409 DERIVATIVE_VERSION_CHANGED)
+      const app = createApp();
+      const okRes = await requestTestApp(app, 'GET', fromList.previewImages[0]!.thumbnailUrl);
+      expect(okRes.status).toBe(200);
+
+      // 2) Wrong fingerprint-based ?v= is strictly rejected with 409 DERIVATIVE_VERSION_CHANGED
+      const staleRes = await requestTestApp(app, 'GET', `/thumbnails/t/401.webp?v=${encodeURIComponent(wrongFingerprintV401)}`);
+      expect(staleRes.status).toBe(409);
+      expect((staleRes.body as { code?: string }).code).toBe('DERIVATIVE_VERSION_CHANGED');
+    } finally {
+      databaseManager.close();
+    }
+  }, 30_000);
+
+  it('uses planner-safe post_items index lookup in loadCoverPreviewsByPostIds (no full images index scan or temp B-tree sort)', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec('PRAGMA foreign_keys = ON;');
+    db.exec(schemaSql);
+    seedSyntheticLibrary(db);
+    db.exec('ANALYZE');
+
+    for (const includeMediaTrashGuard of [true, false]) {
+      const sql = buildSmartCollectionCoverPreviewSql(includeMediaTrashGuard);
+      const planRows = db
+        .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+        .all(JSON.stringify([301, 302, 303])) as Array<{ detail: string }>;
+      const planText = planRows.map((row) => row.detail).join('\n');
+
+      // Must drive post_items lookup via composite PRIMARY KEY index (post_id, position) and probe images by PK
+      expect(planText).toContain('sqlite_autoindex_post_items_2');
+      expect(planText).toContain('SEARCH i USING INTEGER PRIMARY KEY');
+      // Must NEVER invert onto full images visibility index scan or allocate a temp B-tree for ORDER BY
+      expect(planText).not.toContain('idx_images_taken_at_source_visibility');
+      expect(planText).not.toMatch(/\bSCAN i\b/);
+      expect(planText).not.toContain('USE TEMP B-TREE FOR ORDER BY');
+    }
+
+    db.close();
+  });
 });

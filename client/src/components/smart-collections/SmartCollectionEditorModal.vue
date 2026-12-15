@@ -94,7 +94,11 @@
               {{ t('smartCollections.editor.previewCount', { count: previewResult?.itemCount ?? 0 }) }}
             </strong>
           </div>
-          <div v-if="previewResult && previewResult.previewImages.length > 0" class="sc-preview__thumbs">
+          <div
+            v-if="hasCondition && previewResult && previewResult.previewImages.length > 0"
+            class="sc-preview__thumbs"
+            data-test="sc-editor-preview-thumbs"
+          >
             <img
               v-for="img in previewResult.previewImages"
               :key="img.postId"
@@ -342,14 +346,14 @@
           <div v-if="creatorResults.length > 0" class="sc-tag-grid">
             <button
               v-for="creator in creatorResults"
-              :key="creator.id"
+              :key="creator.key"
               type="button"
               class="sc-tag-btn"
-              :class="{ 'sc-tag-btn--all': formCreatorIds.includes(creator.id) }"
-              :data-test="`sc-editor-creator-${creator.id}`"
+              :class="{ 'sc-tag-btn--all': formCreatorIds.includes(creator.canonicalCreatorId) }"
+              :data-test="`sc-editor-creator-${creator.canonicalCreatorId}`"
               @click="toggleCreator(creator)"
             >
-              <span>{{ creator.name }}</span>
+              <span>{{ creator.canonicalName ?? creator.name }}</span>
               <span class="sc-tag-btn__count">{{ creator.workCount }}</span>
             </button>
           </div>
@@ -434,11 +438,25 @@ const formRating = ref<ContentRating | undefined>(undefined);
 const formHasVideo = ref<boolean | undefined>(undefined);
 const formPreference = ref<'liked' | 'kept' | undefined>(undefined);
 
+type CanonicalCreatorOption = CosGalleryCreator & {
+  identityType: 'creator';
+  canonicalCreatorId: number;
+};
+
+function isCanonicalCreatorOption(item: CosGalleryCreator): item is CanonicalCreatorOption {
+  return (
+    item.identityType === 'creator' &&
+    typeof item.canonicalCreatorId === 'number' &&
+    Number.isInteger(item.canonicalCreatorId) &&
+    item.canonicalCreatorId > 0
+  );
+}
+
 const activeTagBucket = ref<'tagAll' | 'tagAny' | 'tagExclude'>('tagAll');
 const tagNamespace = ref<WorkTagNamespace | 'all'>('all');
 const tagQuery = ref('');
 const creatorQuery = ref('');
-const creatorResults = ref<CosGalleryCreator[]>([]);
+const creatorResults = ref<CanonicalCreatorOption[]>([]);
 const knownCreatorNames = ref<Map<number, string>>(new Map());
 
 const saving = ref(false);
@@ -554,7 +572,9 @@ function schedulePreview() {
     clearTimeout(previewTimer);
     previewTimer = null;
   }
+  previewSeq += 1;
   if (!props.open) {
+    previewLoading.value = false;
     return;
   }
   if (!hasCondition.value) {
@@ -564,17 +584,18 @@ function schedulePreview() {
     return;
   }
   const snapshot = currentFilter.value;
+  const seq = previewSeq;
   previewLoading.value = true;
   previewError.value = null;
   previewTimer = setTimeout(async () => {
-    const seq = ++previewSeq;
+    previewTimer = null;
     try {
       const result = await previewSmartCollectionFilter(snapshot);
-      if (seq !== previewSeq || !props.open) return;
+      if (seq !== previewSeq || !props.open || !hasCondition.value) return;
       previewResult.value = result;
       previewError.value = null;
     } catch (error) {
-      if (seq !== previewSeq || !props.open) return;
+      if (seq !== previewSeq || !props.open || !hasCondition.value) return;
       previewError.value = error instanceof Error ? error.message : t('smartCollections.actionError');
     } finally {
       if (seq === previewSeq) {
@@ -591,9 +612,18 @@ watch(
       void workTagsStore.ensureLoaded();
       hydrateForm();
       schedulePreview();
-    } else if (previewTimer) {
-      clearTimeout(previewTimer);
-      previewTimer = null;
+    } else {
+      if (previewTimer) {
+        clearTimeout(previewTimer);
+        previewTimer = null;
+      }
+      if (creatorTimer) {
+        clearTimeout(creatorTimer);
+        creatorTimer = null;
+      }
+      previewSeq += 1;
+      creatorSeq += 1;
+      previewLoading.value = false;
     }
   },
   { immediate: true }
@@ -613,20 +643,23 @@ watch(creatorQuery, (value) => {
     clearTimeout(creatorTimer);
     creatorTimer = null;
   }
+  creatorSeq += 1;
   const q = value.trim();
-  if (!q) {
+  if (!q || !props.open) {
     creatorResults.value = [];
     return;
   }
+  const seq = creatorSeq;
   creatorTimer = setTimeout(async () => {
-    const seq = ++creatorSeq;
+    creatorTimer = null;
     try {
       const res = await fetchCosGalleryCreators(undefined, q, 1, 20);
       if (seq !== creatorSeq || !props.open) return;
-      creatorResults.value = res.items;
+      const canonicalItems = res.items.filter(isCanonicalCreatorOption);
+      creatorResults.value = canonicalItems;
       const nextMap = new Map(knownCreatorNames.value);
-      for (const item of res.items) {
-        nextMap.set(item.id, item.name);
+      for (const item of canonicalItems) {
+        nextMap.set(item.canonicalCreatorId, item.canonicalName ?? item.name);
       }
       knownCreatorNames.value = nextMap;
     } catch {
@@ -638,6 +671,8 @@ watch(creatorQuery, (value) => {
 onUnmounted(() => {
   if (previewTimer) clearTimeout(previewTimer);
   if (creatorTimer) clearTimeout(creatorTimer);
+  previewSeq += 1;
+  creatorSeq += 1;
 });
 
 function toggleLabel(label: CreatorGalleryLabel) {
@@ -683,14 +718,15 @@ function removeTagFromBucket(bucket: 'tagAll' | 'tagAny' | 'tagExclude', tagId: 
   else formTagExclude.value = formTagExclude.value.filter((id) => id !== tagId);
 }
 
-function toggleCreator(creator: CosGalleryCreator) {
+function toggleCreator(creator: CanonicalCreatorOption) {
+  const creatorId = creator.canonicalCreatorId;
   const nextMap = new Map(knownCreatorNames.value);
-  nextMap.set(creator.id, creator.name);
+  nextMap.set(creatorId, creator.canonicalName ?? creator.name);
   knownCreatorNames.value = nextMap;
-  if (formCreatorIds.value.includes(creator.id)) {
-    formCreatorIds.value = formCreatorIds.value.filter((id) => id !== creator.id);
+  if (formCreatorIds.value.includes(creatorId)) {
+    formCreatorIds.value = formCreatorIds.value.filter((id) => id !== creatorId);
   } else {
-    formCreatorIds.value = [...formCreatorIds.value, creator.id];
+    formCreatorIds.value = [...formCreatorIds.value, creatorId];
   }
 }
 

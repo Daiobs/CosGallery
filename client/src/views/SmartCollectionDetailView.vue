@@ -95,7 +95,7 @@
       </div>
 
       <EmptyState
-        v-else-if="!loading && collection && items.length === 0"
+        v-else-if="!loading && !loadError && collection && items.length === 0"
         :title="t('smartCollections.detailEmptyTitle')"
         :description="t('smartCollections.detailEmptyDescription')"
       />
@@ -104,10 +104,28 @@
         <ExploreGrid :items="items" :show-labels="true" />
         <InfiniteLoader
           :loading="loading"
-          :has-more="hasMore"
+          :has-more="hasMore && !loadError"
           @load-more="loadMore"
         />
       </template>
+
+      <div
+        v-if="loadError && collection"
+        class="sc-detail__load-error"
+        role="alert"
+        data-test="sc-detail-load-error"
+      >
+        <p class="m-0">{{ loadError }}</p>
+        <button
+          type="button"
+          class="btn-secondary"
+          data-test="sc-detail-retry-btn"
+          :disabled="loading"
+          @click="retryFailedLoad"
+        >
+          {{ t('common.retry') }}
+        </button>
+      </div>
     </template>
 
     <SmartCollectionEditorModal
@@ -155,6 +173,7 @@ const total = ref(0);
 const hasMore = ref(false);
 const loading = ref(false);
 const loadError = ref<string | null>(null);
+const lastFailedLoad = ref<{ targetPage: number; reset: boolean } | null>(null);
 const actionError = ref<string | null>(null);
 const editorOpen = ref(false);
 const confirmingDelete = ref(false);
@@ -175,6 +194,7 @@ async function loadPage(targetPage: number, reset: boolean) {
   const seq = ++loadSeq;
   loading.value = true;
   loadError.value = null;
+  lastFailedLoad.value = null;
   if (reset) {
     items.value = [];
     page.value = 0;
@@ -191,6 +211,7 @@ async function loadPage(targetPage: number, reset: boolean) {
   } catch (error) {
     if (seq !== loadSeq) return;
     loadError.value = error instanceof Error ? error.message : t('smartCollections.loadErrorTitle');
+    lastFailedLoad.value = { targetPage, reset };
   } finally {
     if (seq === loadSeq) {
       loading.value = false;
@@ -199,8 +220,22 @@ async function loadPage(targetPage: number, reset: boolean) {
 }
 
 function loadMore() {
-  if (loading.value || !hasMore.value) return;
+  if (loading.value || !hasMore.value || loadError.value) return;
   void loadPage(page.value + 1, false);
+}
+
+function retryFailedLoad() {
+  if (loading.value) return;
+  const failed = lastFailedLoad.value;
+  if (failed) {
+    void loadPage(failed.targetPage, failed.reset);
+    return;
+  }
+  if (items.value.length > 0) {
+    void loadPage(page.value + 1, false);
+  } else {
+    void loadPage(1, true);
+  }
 }
 
 async function handleSaved(saved: SmartCollectionSummary) {
@@ -226,6 +261,7 @@ watch(
   () => props.slug,
   () => {
     collection.value = null;
+    lastFailedLoad.value = null;
     confirmingDelete.value = false;
     void loadPage(1, true);
   }
@@ -375,6 +411,20 @@ onMounted(() => {
   padding: 0.7rem 0.95rem;
   border: 1px solid var(--status-danger-border);
   border-radius: 0.8rem;
+  background: var(--status-danger-bg);
+  color: var(--status-danger-strong);
+  font-size: 0.88rem;
+}
+
+.sc-detail__load-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.8rem 1rem;
+  border: 1px solid var(--status-danger-border);
+  border-radius: 0.85rem;
   background: var(--status-danger-bg);
   color: var(--status-danger-strong);
   font-size: 0.88rem;
