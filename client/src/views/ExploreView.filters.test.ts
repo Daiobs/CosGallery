@@ -233,4 +233,47 @@ describe('ExploreView dual-mode Work tag & structured discovery filters (Wave 1B
     expect(wrapper.find('[data-test="explore-filter-preference-group"]').exists()).toBe(true);
     wrapper.unmount();
   });
+
+  it('isolates Escape inside the filter panel tag search input without clearing active Explore filters (P2-3)', async () => {
+    routerState.route.query = { tags: 'ip:stellar', rating: 'R18' };
+    const wrapper = mount(ExploreView, {
+      attachTo: document.body,
+      global: {
+        stubs: {
+          Avatar: true,
+          ExploreGrid: {
+            props: ['items'],
+            template: '<div data-test="results">{{ items.map(item => item.id).join(",") }}</div>'
+          },
+          InfiniteLoader: { template: '<div data-test="infinite-loader" />' }
+        }
+      }
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(180);
+      await flushPromises();
+
+      // Open filter panel and type into the tag search input
+      await wrapper.get('[data-test="explore-filters-toggle"]').trigger('click');
+      await flushPromises();
+      const tagSearchInput = wrapper.get('[data-test="explore-filter-tag-search"]');
+      await tagSearchInput.setValue('stel');
+      expect((tagSearchInput.element as HTMLInputElement).value).toBe('stel');
+
+      // Pressing Escape on the filter tag search input clears only the input and keeps active filters intact
+      await tagSearchInput.trigger('keydown', { key: 'Escape' });
+      await flushPromises();
+      expect((tagSearchInput.element as HTMLInputElement).value).toBe('');
+      expect(routerState.route.query).toEqual({ tags: 'ip:stellar', rating: 'R18' });
+
+      // Even a window-level Escape while focus is on the filter tag search input MUST NOT wipe active filters
+      (tagSearchInput.element as HTMLInputElement).focus();
+      expect(document.activeElement).toBe(tagSearchInput.element);
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await flushPromises();
+      expect(routerState.route.query).toEqual({ tags: 'ip:stellar', rating: 'R18' });
+    } finally {
+      wrapper.unmount();
+    }
+  });
 });

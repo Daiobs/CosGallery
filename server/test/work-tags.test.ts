@@ -11,7 +11,8 @@ import { ManagedCreatorService } from '../src/services/managed-creator-service.j
 import { WorkTagService, WorkTagServiceError } from '../src/services/work-tag-service.js';
 import {
   getVisibleMediaCountsByPostIds,
-  getVisibleVideoPostIds
+  getVisibleVideoPostIds,
+  getVisibleWorkPostProjection
 } from '../src/services/work-tag-projection.js';
 import { searchVisiblePostMatches } from '../src/db/media-search.js';
 import { VISIBLE_POST_WHERE_SQL } from '../src/db/repositories.js';
@@ -214,9 +215,23 @@ describe('Wave 1B PR-1: Work namespace tags, projection, dual-mode discovery & s
       expect(charA.impliedTagId).toBe(ipA.id);
       expect(charB.impliedTagId).toBe(ipB.id);
 
-      // Self-reference & multi-hop/cycle rejection on implied_tag_id
+      // Self-reference, cycle, and downward 2-hop chain rejection on implied_tag_id (P1-3)
+      const ipC = service.createTag({ namespace: 'ip', displayName: 'Starlight Chronicles', slug: 'ip:starlight-chronicles' });
       expect(() => service.updateTag(ipA.id, { impliedTagId: ipA.id })).toThrow(/自身/);
       expect(() => service.updateTag(ipA.id, { impliedTagId: charA.id })).toThrow(/循环/);
+      // Setting a parent on ipA while charA already implies ipA would construct 2-hop chain charA -> ipA -> ipC
+      expect(() => service.updateTag(ipA.id, { impliedTagId: ipC.id })).toThrow(/单跳/);
+      try {
+        service.updateTag(ipA.id, { impliedTagId: ipC.id });
+        expect.unreachable('Expected WORK_TAG_IMPLIED_DEPTH');
+      } catch (error) {
+        expect(error).toBeInstanceOf(WorkTagServiceError);
+        expect((error as WorkTagServiceError).code).toBe('WORK_TAG_IMPLIED_DEPTH');
+      }
+      // Creating a tag implying charA (which already implies ipA) also rejects 2-hop chain upward
+      expect(() =>
+        service.createTag({ namespace: 'general', displayName: 'SubVariant', impliedTagId: charA.id })
+      ).toThrow(/单跳/);
 
       // Rule-extracted tag detached -> preserved as status='rejected'; manual tag detached -> deleted
       db.prepare(
@@ -284,7 +299,10 @@ describe('Wave 1B PR-1: Work namespace tags, projection, dual-mode discovery & s
       const byCount = service.discoverVisiblePosts({ sortBy: 'media_count_desc' });
       expect(byCount.orderedPostIds).toEqual([303, 301, 302]);
 
-      // Media trash subtracts from both media_count_desc and hasVideo in real time
+      // Real MediaTrashService.trashMedia() removes trashed item from post_items AND sets images.is_trashed=1 + media_trash_entries.active=1.
+      // Verify getVisibleMediaCountsByPostIds does NOT double-deduct media_trash_entries (P1-2).
+      db.prepare('DELETE FROM post_items WHERE post_id = 301 AND image_id = 403').run();
+      db.prepare('UPDATE images SET is_trashed = 1 WHERE id = 403').run();
       db.prepare(
         `INSERT INTO media_trash_entries
          (image_id, post_id, original_position, original_post_type, trashed_at, active)
@@ -292,6 +310,51 @@ describe('Wave 1B PR-1: Work namespace tags, projection, dual-mode discovery & s
       ).run();
       expect(service.discoverVisiblePosts({ hasVideo: true }).orderedPostIds).toEqual([]);
       expect(getVisibleMediaCountsByPostIds(db, [301, 302, 303]).get(301)).toBe(2);
+
+      // Trashing a 2nd item of 3 leaves 1 row in post_items and 2 active media_trash_entries: must report 1 (not 0!).
+      db.prepare('DELETE FROM post_items WHERE post_id = 301 AND image_id = 402').run();
+      db.prepare('UPDATE images SET is_trashed = 1 WHERE id = 402').run();
+      db.prepare(
+        `INSERT INTO media_trash_entries
+         (image_id, post_id, original_position, original_post_type, trashed_at, active)
+         VALUES (402, 301, 2, 'carousel', '2026-12-15T00:00:00Z', 1)`
+      ).run();
+      expect(getVisibleMediaCountsByPostIds(db, [301, 302, 303]).get(301)).toBe(1);
+
+      // P2-2: Multi-replica work (primary_local_work_id IS NULL) emits only primaryPostId (strict 1:1 with workCount)
+      // and hasVideo checks strictly meta.primaryPostId; skipSort skips media_count sorting.
+      db.prepare(
+        `INSERT INTO posts (id, folder_id, source_path, post_type, content_rating, caption, sort_timestamp, taken_at, is_deleted, is_trashed)
+         VALUES (304, 10, 'Synth Creator Alpha/Alpha Starlight Replica', 'single', 'R15', 'Replica', 500, 500, 0, 0)`
+      ).run();
+      db.prepare(
+        `INSERT INTO images (id, folder_id, filename, extension, relative_path, absolute_path, file_size, width, height, media_type, mime_type, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp, thumbnail_path, preview_path, is_deleted, is_trashed)
+         VALUES (499, 10, 'rep.mp4', '.mp4', 'Synth Creator Alpha/Alpha Starlight Replica/rep.mp4', 'R:/lib/Synth Creator Alpha/Alpha Starlight Replica/rep.mp4', 2000, 1920, 1080, 'video', 'video/mp4', 'fp499', 500, '2026-12-15T00:00:00Z', 500, 't/499.jpg', 'p/499.jpg', 0, 0)`
+      ).run();
+      db.prepare('INSERT INTO post_items (post_id, image_id, position) VALUES (304, 499, 1)').run();
+      db.prepare(
+        `INSERT INTO archive_catalog_local_works (id, local_creator_folder_id, work_id, post_id, folder_name, relative_path, absolute_path, match_status, is_active, image_count, video_count, scanned_at, created_at, updated_at)
+         VALUES (504, 100, 1001, 304, 'Alpha Starlight Replica', 'Alpha Starlight Replica', 'R:/lib/Synth Creator Alpha/Alpha Starlight Replica', 'matched', 1, 0, 1, '2026-12-15T00:00:00Z', '2026-12-15T00:00:00Z', '2026-12-15T00:00:00Z')`
+      ).run();
+      db.prepare('UPDATE archive_catalog_works SET primary_local_work_id = NULL WHERE id = 1001').run();
+      // Work 1001 now has primaryPostId=301 (newer sortTimestamp=3000, no live video) and replica post 304 (older sortTimestamp=500, has video).
+      // Discovery must emit 301 only (not 304) and hasVideo=true must NOT emit 301 or 304.
+      const multiReplicaDiscovery = service.discoverVisiblePosts({ tagSlugsAll: ['ip:star-saga', 'theme:night-sky'] });
+      expect(multiReplicaDiscovery.orderedPostIds).toEqual([301]);
+      expect(multiReplicaDiscovery.total).toBe(1);
+      expect(service.discoverVisiblePosts({ tagSlugsAll: ['ip:star-saga'], hasVideo: true }).orderedPostIds).toEqual([]);
+      // skipSort preserves allowedPostIds without sorting
+      const unsorted = service.discoverVisiblePosts({ sortBy: 'media_count_desc', skipSort: true });
+      expect(unsorted.allowedPostIds.has(301)).toBe(true);
+      expect(unsorted.allowedPostIds.has(302)).toBe(true);
+      expect(unsorted.allowedPostIds.has(303)).toBe(true);
+      expect(unsorted.allowedPostIds.has(304)).toBe(false);
+      // Restore primary_local_work_id & remove synthetic replica so downstream assertions stay deterministic
+      db.prepare('UPDATE archive_catalog_works SET primary_local_work_id = NULL WHERE id = 1001').run();
+      db.prepare('DELETE FROM archive_catalog_local_works WHERE id = 504').run();
+      db.prepare('DELETE FROM post_items WHERE post_id = 304').run();
+      db.prepare('DELETE FROM images WHERE id = 499').run();
+      db.prepare('DELETE FROM posts WHERE id = 304').run();
 
       // media-search.ts matches works by Work tag alias ("星辰物语") and honors restrictToPostIds
       const aliasMatches = searchVisiblePostMatches('星辰物语', {
@@ -365,6 +428,69 @@ describe('Wave 1B PR-1: Work namespace tags, projection, dual-mode discovery & s
         .prepare("SELECT filter_json FROM smart_collections WHERE slug = 'r18-star'")
         .get() as { filter_json: string };
       expect(JSON.parse(updatedSmart.filter_json).tagAll).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('carries projection cache across tag-only mutations and preserves cover/competing-copy/volume parity in flat HashMap resolution (P1-1)', () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      seedSyntheticLibrary(db);
+      const service = new WorkTagService(() => db);
+
+      // 1. Tag-only mutations carry forward the exact cached projection object (0 ms rebuild);
+      //    direct visibility-affecting writes (work_removals) invalidate immediately.
+      const beforeProj = getVisibleWorkPostProjection(db);
+      const beforeVideo = getVisibleVideoPostIds(db);
+      const tag = service.createTag({ namespace: 'theme', displayName: 'Carry Forward' });
+      service.attachTagsToWork(1001, { tagIds: [tag.id] });
+      service.updateTag(tag.id, { isPinned: true });
+      service.detachTagFromWork(1001, tag.id);
+      expect(getVisibleWorkPostProjection(db)).toBe(beforeProj);
+      expect(getVisibleVideoPostIds(db)).toBe(beforeVideo);
+
+      db.prepare(
+        `INSERT INTO removal_operations (operation_id, kind, target_id, mode, state, payload_json, created_at, updated_at)
+         VALUES ('op-cf', 'work', 1002, 'trash', 'completed', '{}', '2026-12-15T00:00:00Z', '2026-12-15T00:00:00Z')`
+      ).run();
+      db.prepare(
+        `INSERT INTO work_removals (work_id, state, operation_id, snapshot_json, created_at)
+         VALUES (1002, 'trashed', 'op-cf', '{}', '2026-12-15T00:00:00Z')`
+      ).run();
+      const afterRemovalProj = getVisibleWorkPostProjection(db);
+      expect(afterRemovalProj).not.toBe(beforeProj);
+      expect(afterRemovalProj.workMeta.has(1002)).toBe(false);
+      db.prepare('DELETE FROM work_removals WHERE work_id = 1002').run();
+
+      // 2. Explicit folder cover.jpg post at position=1 in same folder is excluded.
+      db.prepare(
+        `INSERT INTO posts (id, folder_id, source_path, post_type, content_rating, caption, sort_timestamp, taken_at, is_deleted, is_trashed)
+         VALUES (390, 10, 'Synth Creator Alpha/Cover.JPG', 'single', 'R15', 'Cover', 900, 900, 0, 0)`
+      ).run();
+      db.prepare(
+        `INSERT INTO images (id, folder_id, filename, extension, relative_path, absolute_path, file_size, width, height, media_type, mime_type, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp, thumbnail_path, preview_path, is_deleted, is_trashed)
+         VALUES (490, 10, 'Cover.JPG', '.jpg', 'Synth Creator Alpha/Cover.JPG', 'R:/lib/Synth Creator Alpha/Cover.JPG', 1000, 800, 800, 'image', 'image/jpeg', 'fp490', 900, '2026-12-15T00:00:00Z', 900, 't/490.jpg', 'p/490.jpg', 0, 0)`
+      ).run();
+      db.prepare('INSERT INTO post_items (post_id, image_id, position) VALUES (390, 490, 1)').run();
+      db.prepare(
+        `INSERT INTO archive_catalog_works (id, creator_id, display_title, title_policy, content_rating, created_at, updated_at)
+         VALUES (1090, 1, 'Cover Work', 'manual', NULL, '2026-12-15T00:00:00Z', '2026-12-15T00:00:00Z')`
+      ).run();
+      db.prepare(
+        `INSERT INTO archive_catalog_local_works (id, local_creator_folder_id, work_id, post_id, folder_name, relative_path, absolute_path, match_status, is_active, image_count, video_count, scanned_at, created_at, updated_at)
+         VALUES (590, 100, 1090, 390, 'Cover.JPG', 'Cover.JPG', 'R:/lib/Synth Creator Alpha/Cover.JPG', 'matched', 1, 1, 0, '2026-12-15T00:00:00Z', '2026-12-15T00:00:00Z', '2026-12-15T00:00:00Z')`
+      ).run();
+      expect(getVisibleWorkPostProjection(db).postToWork.has(390)).toBe(false);
+
+      // 3. Competing active local work on the same legacy path causes fail-closed exclusion of legacy 1002 -> 302.
+      expect(getVisibleWorkPostProjection(db).postToWork.get(302)?.workId).toBe(1002);
+      db.prepare(
+        `INSERT INTO archive_catalog_local_works (id, local_creator_folder_id, work_id, post_id, folder_name, relative_path, absolute_path, match_status, is_active, image_count, video_count, scanned_at, created_at, updated_at)
+         VALUES (591, 100, NULL, NULL, 'Alpha Legacy Moon', '/Alpha Legacy Moon/', 'R:/lib/Synth Creator Alpha/Alpha Legacy Moon', 'unmatched', 1, 1, 0, '2026-12-15T00:00:00Z', '2026-12-15T00:00:00Z', '2026-12-15T00:00:00Z')`
+      ).run();
+      expect(getVisibleWorkPostProjection(db).postToWork.has(302)).toBe(false);
     } finally {
       db.close();
     }
@@ -476,17 +602,27 @@ describe('Wave 1B PR-1: Work namespace tags, projection, dual-mode discovery & s
       );
       expect(crossSiteRes.status).toBe(403);
 
-      // 1. Admin (auth disabled): create tag & attach to both explicit (1001) and legacy post_id IS NULL (1002)
+      // 1. Admin (auth disabled): create tag (with enabled + disabled alias) & attach to explicit (1001) and legacy (1002)
       const createRes = await requestTestApp(
         app,
         'POST',
         '/api/admin/work-tags',
         csrfHeaders,
-        { namespace: 'ip', displayName: 'Stellar Archive', isPinned: true }
+        {
+          namespace: 'ip',
+          displayName: 'Stellar Archive',
+          isPinned: true,
+          aliases: ['PublicAlias', 'DisabledInternalAlias']
+        }
       );
       expect(createRes.status).toBe(201);
       const createdTag = (createRes.body as { tag: { id: number; slug: string } }).tag;
       expect(createdTag.slug).toBe('ip:stellar-archive');
+
+      // Disable the second alias to verify non-admin redaction (P2-1)
+      databaseManager.connection
+        .prepare("UPDATE work_tag_aliases SET is_enabled = 0 WHERE tag_id = ? AND alias = 'DisabledInternalAlias'")
+        .run(createdTag.id);
 
       const attachExplicit = await requestTestApp(
         app,
@@ -496,6 +632,15 @@ describe('Wave 1B PR-1: Work namespace tags, projection, dual-mode discovery & s
         { tagIds: [createdTag.id] }
       );
       expect(attachExplicit.status).toBe(200);
+
+      // Verify admin sees full fields including disabled alias & audit/source fields
+      const adminTagsRes = await requestTestApp(app, 'GET', '/api/work-tags');
+      expect(adminTagsRes.status).toBe(200);
+      const adminTagDef = (adminTagsRes.body as { items: Array<Record<string, unknown>> }).items[0]!;
+      expect(adminTagDef.isBuiltin).toBe(false);
+      expect(typeof adminTagDef.createdAt).toBe('string');
+      expect((adminTagDef.aliases as Array<Record<string, unknown>>)).toHaveLength(2);
+      expect((adminTagDef.aliases as Array<Record<string, unknown>>).some((a) => a.isEnabled === false)).toBe(true);
 
       const attachLegacy = await requestTestApp(
         app,
@@ -565,7 +710,45 @@ describe('Wave 1B PR-1: Work namespace tags, projection, dual-mode discovery & s
 
       const anonTagsRes = await requestTestApp(app, 'GET', '/api/work-tags');
       expect(anonTagsRes.status).toBe(200);
-      expect((anonTagsRes.body as { items: unknown[] }).items).toHaveLength(1);
+      const anonItems = (anonTagsRes.body as { items: Array<Record<string, unknown>> }).items;
+      expect(anonItems).toHaveLength(1);
+      // P2-1: Non-admin receives only enabled aliases and zero internal rule/audit fields
+      expect(anonItems[0]!.isBuiltin).toBeUndefined();
+      expect(anonItems[0]!.createdAt).toBeUndefined();
+      expect(anonItems[0]!.updatedAt).toBeUndefined();
+      const anonAliases = anonItems[0]!.aliases as Array<Record<string, unknown>>;
+      expect(anonAliases.map((a) => a.alias)).toEqual(['PublicAlias']);
+      expect(anonAliases[0]!.matchMode).toBeUndefined();
+      expect(anonAliases[0]!.isEnabled).toBeUndefined();
+      expect(anonAliases[0]!.source).toBeUndefined();
+
+      // Disabled alias cannot be discovered via ?q= by non-admin
+      const anonDisabledAliasSearch = await requestTestApp(app, 'GET', '/api/work-tags?q=DisabledInternalAlias');
+      expect(anonDisabledAliasSearch.status).toBe(200);
+      expect((anonDisabledAliasSearch.body as { items: unknown[] }).items).toHaveLength(0);
+
+      // Non-admin WorkTagChips on /works/:id/tags, /posts/:id, /cos-gallery/creators/:c/works/:p, /feed/search strip source/status/confidence
+      const anonWorkTagsRes = await requestTestApp(app, 'GET', '/api/works/1001/tags');
+      expect(anonWorkTagsRes.status).toBe(200);
+      const anonChip = (anonWorkTagsRes.body as { activeTags: Array<Record<string, unknown>> }).activeTags[0]!;
+      expect(anonChip.slug).toBe('ip:stellar-archive');
+      expect(anonChip.source).toBeUndefined();
+      expect(anonChip.status).toBeUndefined();
+      expect(anonChip.confidence).toBeUndefined();
+
+      const anonPostRes = await requestTestApp(app, 'GET', '/api/posts/301');
+      expect(anonPostRes.status).toBe(200);
+      const anonPostChip = ((anonPostRes.body as Record<string, unknown>).workTags as Array<Record<string, unknown>>)[0]!;
+      expect(anonPostChip.source).toBeUndefined();
+      expect(anonPostChip.status).toBeUndefined();
+      expect(anonPostChip.confidence).toBeUndefined();
+
+      const anonCreatorWorkRes = await requestTestApp(app, 'GET', '/api/cos-gallery/creators/1/works/301');
+      expect(anonCreatorWorkRes.status).toBe(200);
+      const anonCreatorChip = ((anonCreatorWorkRes.body as Record<string, unknown>).workTags as Array<Record<string, unknown>>)[0]!;
+      expect(anonCreatorChip.source).toBeUndefined();
+      expect(anonCreatorChip.status).toBeUndefined();
+      expect(anonCreatorChip.confidence).toBeUndefined();
 
       // Non-admin preference input has zero filtering or validation side-channel (even invalid value ignored!)
       const anonSearchRes = await requestTestApp(
@@ -574,7 +757,12 @@ describe('Wave 1B PR-1: Work namespace tags, projection, dual-mode discovery & s
         '/api/feed/search?tags=ip:stellar-archive&preference=bogus'
       );
       expect(anonSearchRes.status).toBe(200);
-      expect((anonSearchRes.body as { items: Array<{ id: number }> }).items.map((i) => i.id)).toEqual([301, 302]);
+      const anonSearchItems = (anonSearchRes.body as { items: Array<Record<string, unknown>> }).items;
+      expect(anonSearchItems.map((i) => i.id)).toEqual([301, 302]);
+      const anonSearchChip = (anonSearchItems[0]!.workTags as Array<Record<string, unknown>>)[0]!;
+      expect(anonSearchChip.source).toBeUndefined();
+      expect(anonSearchChip.status).toBeUndefined();
+      expect(anonSearchChip.confidence).toBeUndefined();
 
       // Anonymous mutation -> 401
       const anonWriteRes = await requestTestApp(
@@ -599,6 +787,9 @@ describe('Wave 1B PR-1: Work namespace tags, projection, dual-mode discovery & s
       const viewerCookie = (viewerLogin.headers.get('set-cookie') ?? '').split(';')[0]!;
       const viewerReadRes = await requestTestApp(app, 'GET', '/api/work-tags', { cookie: viewerCookie });
       expect(viewerReadRes.status).toBe(200);
+      const viewerTag = (viewerReadRes.body as { items: Array<Record<string, unknown>> }).items[0]!;
+      expect(viewerTag.isBuiltin).toBeUndefined();
+      expect((viewerTag.aliases as Array<Record<string, unknown>>).map((a) => a.alias)).toEqual(['PublicAlias']);
       const viewerSearchRes = await requestTestApp(
         app,
         'GET',

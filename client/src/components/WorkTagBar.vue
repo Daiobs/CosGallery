@@ -28,7 +28,7 @@
             class="work-tag-chip__remove"
             data-test="work-tag-remove"
             :aria-label="t('workTags.removeAria', { name: tag.displayName })"
-            :title="tag.source !== 'manual' ? t('workTags.removeAutoTitle') : t('workTags.removeAria', { name: tag.displayName })"
+            :title="tag.source && tag.source !== 'manual' ? t('workTags.removeAutoTitle') : t('workTags.removeAria', { name: tag.displayName })"
             :disabled="busyTagId === tag.id || busy"
             @click.stop="handleDetach(tag)"
           >
@@ -239,7 +239,7 @@ const filteredCandidates = computed(() => {
       item.displayName.toLowerCase().includes(q) ||
       item.normalizedName.includes(q) ||
       item.slug.toLowerCase().includes(q) ||
-      item.aliases.some((alias) => alias.isEnabled && (alias.alias.toLowerCase().includes(q) || alias.normalizedAlias.includes(q)))
+      item.aliases.some((alias) => alias.isEnabled !== false && (alias.alias.toLowerCase().includes(q) || alias.normalizedAlias.includes(q)))
     );
   });
   return list.slice(0, 30);
@@ -310,14 +310,40 @@ async function handleCreateAndAttach() {
   }
 }
 
+function isExactCandidateMatch(item: WorkTagDefinitionSummary, queryLc: string): boolean {
+  if (!queryLc) return false;
+  if (
+    item.displayName.toLowerCase() === queryLc ||
+    item.normalizedName === queryLc ||
+    item.slug.toLowerCase() === queryLc
+  ) {
+    return true;
+  }
+  return item.aliases.some(
+    (alias) =>
+      alias.isEnabled !== false &&
+      (alias.alias.toLowerCase() === queryLc || alias.normalizedAlias === queryLc)
+  );
+}
+
 async function handleEnter() {
-  if (canCreateInline.value) {
-    await handleCreateAndAttach();
+  const candidates = filteredCandidates.value;
+  if (candidates.length > 0) {
+    const attachable = candidates.filter((item) => !attachedIdSet.value.has(item.id));
+    if (attachable.length === 0) {
+      // Existing matches are already attached; require explicit "+ Create & attach" click to avoid cross-namespace duplicates.
+      return;
+    }
+    const queryLc = trimmedSearch.value.toLowerCase();
+    const exactSameNamespace = attachable.find(
+      (item) => item.namespace === selectedNamespace.value && isExactCandidateMatch(item, queryLc)
+    );
+    const exactAnyNamespace = attachable.find((item) => isExactCandidateMatch(item, queryLc));
+    await handleAttachExisting(exactSameNamespace ?? exactAnyNamespace ?? attachable[0]!);
     return;
   }
-  const firstAvailable = filteredCandidates.value.find((item) => !attachedIdSet.value.has(item.id));
-  if (firstAvailable) {
-    await handleAttachExisting(firstAvailable);
+  if (canCreateInline.value) {
+    await handleCreateAndAttach();
   }
 }
 

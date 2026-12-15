@@ -1179,17 +1179,20 @@ router.get('/feed/search', (request, response) => {
         ...(query.sort ? { sortBy: query.sort } : {})
       }
     : undefined;
-  response.json(galleryService.searchMedia(query.q, query.page, query.limit, { filters }));
+  const includeAdminFields = authService.hasCapability(request, 'canManageLibrary');
+  response.json(galleryService.searchMedia(query.q, query.page, query.limit, { filters, includeAdminFields }));
 });
 
 router.get('/work-tags', (request, response) => {
   const query = workTagListQuerySchema.parse(request.query);
+  const includeAdminFields = authService.hasCapability(request, 'canManageLibrary');
   response.json(
     workTagService.listDefinitions({
       namespace: query.namespace,
       q: query.q,
       pinnedOnly: query.pinnedOnly,
-      includeEmpty: query.includeEmpty
+      includeEmpty: query.includeEmpty,
+      includeAdminFields
     })
   );
 });
@@ -1205,7 +1208,7 @@ router.get('/works/:workId/tags', (request, response) => {
       return;
     }
   }
-  response.json(workTagService.getTagsForWork(workId, { includeRejected }));
+  response.json(workTagService.getTagsForWork(workId, { includeRejected, includeAdminFields: canManage }));
 });
 
 router.post(
@@ -1898,7 +1901,8 @@ router.get(['/posts/:id', '/images/:id'], (request, response) => {
   const params = imageIdSchema.parse(request.params);
   const query = mediaTypeQuerySchema.parse(request.query);
   const isLegacyImageAlias = request.path.includes('/images/');
-  const image = galleryService.getImageDetail(params.id, query.mediaType, { isLegacyImageAlias });
+  const includeAdminFields = authService.hasCapability(request, 'canManageLibrary');
+  const image = galleryService.getImageDetail(params.id, query.mediaType, { isLegacyImageAlias, includeAdminFields });
 
   if (!image) {
     response.status(404).json({ message: 'Post not found' });
@@ -1970,7 +1974,10 @@ router.get('/cos-gallery/creators/:id/works', (request, response) => {
 router.get('/cos-gallery/creators/:creatorId/works/:postId', (request, response) => {
   const params = canonicalCreatorWorkParamsSchema.parse(request.params);
   const query = mediaTypeQuerySchema.parse(request.query);
-  const work = galleryService.getCanonicalCreatorWork(params.creatorId, params.postId, query.mediaType);
+  const includeAdminFields = authService.hasCapability(request, 'canManageLibrary');
+  const work = galleryService.getCanonicalCreatorWork(params.creatorId, params.postId, query.mediaType, {
+    includeAdminFields
+  });
   if (!work) {
     response.status(404).json({ message: 'Creator work not found' });
     return;

@@ -17,9 +17,11 @@ import {
   type WorkTagStatus
 } from '../utils/work-tag-normalization.js';
 import {
+  carryForwardWorkTagProjectionCaches,
   getVisibleMediaCountsByPostIds,
   getVisibleVideoPostIds,
   getVisibleWorkPostProjection,
+  readProjectionCacheVersion,
   type PostToWorkResolution
 } from './work-tag-projection.js';
 
@@ -40,19 +42,19 @@ export interface WorkTagChip {
   namespace: WorkTagNamespace;
   slug: string;
   displayName: string;
-  source: WorkTagSource;
-  status: WorkTagStatus;
-  confidence: number | null;
   isPinned: boolean;
+  source?: WorkTagSource;
+  status?: WorkTagStatus;
+  confidence?: number | null;
 }
 
 export interface WorkTagAliasSummary {
   id: number;
   alias: string;
   normalizedAlias: string;
-  matchMode: WorkTagMatchMode;
-  isEnabled: boolean;
-  source: 'builtin' | 'manual';
+  matchMode?: WorkTagMatchMode;
+  isEnabled?: boolean;
+  source?: 'builtin' | 'manual';
 }
 
 export interface WorkTagDefinitionSummary {
@@ -66,11 +68,11 @@ export interface WorkTagDefinitionSummary {
   impliedTagDisplayName: string | null;
   isPinned: boolean;
   pinnedOrder: number;
-  isBuiltin: boolean;
   workCount: number;
   aliases: WorkTagAliasSummary[];
-  createdAt: string;
-  updatedAt: string;
+  isBuiltin?: boolean;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface WorkTagListPayload {
@@ -92,6 +94,7 @@ export interface WorkDiscoveryFilterInput {
   creatorIds?: number[];
   creatorPreference?: 'liked' | 'kept';
   sortBy?: 'newest' | 'oldest' | 'media_count_desc';
+  skipSort?: boolean;
 }
 
 export interface WorkDiscoveryResult {
@@ -207,10 +210,13 @@ export class WorkTagService {
     if (nested) {
       return fn();
     }
+    const beforeVersion = readProjectionCacheVersion(db);
     db.exec('BEGIN IMMEDIATE');
     try {
       const result = fn();
       db.exec('COMMIT');
+      const afterVersion = readProjectionCacheVersion(db);
+      carryForwardWorkTagProjectionCaches(db, beforeVersion, afterVersion);
       return result;
     } catch (error) {
       try {
@@ -251,6 +257,18 @@ export class WorkTagService {
       }
       cursor = row.implied_tag_id !== null ? Number(row.implied_tag_id) : null;
       hops += 1;
+    }
+    if (tagId !== null) {
+      const existingChild = this.db
+        .prepare('SELECT 1 AS ok FROM work_tag_definitions WHERE implied_tag_id = ? LIMIT 1')
+        .get(tagId) as { ok?: number } | undefined;
+      if (existingChild?.ok) {
+        throw new WorkTagServiceError(
+          400,
+          'WORK_TAG_IMPLIED_DEPTH',
+          '该标签已被其他标签设为推导父标签，推导关系仅支持单跳（如角色 → IP）'
+        );
+      }
     }
   }
 
@@ -294,11 +312,16 @@ export class WorkTagService {
     return counts;
   }
 
-  private loadAliasesByTagId(tagIds?: readonly number[]): Map<number, WorkTagAliasSummary[]> {
+  private loadAliasesByTagId(
+    tagIds?: readonly number[],
+    options: { includeAdminFields?: boolean } = {}
+  ): Map<number, WorkTagAliasSummary[]> {
     const map = new Map<number, WorkTagAliasSummary[]>();
     if (!this.hasTables()) {
       return map;
     }
+    const includeAdminFields = options.includeAdminFields ?? true;
+    const enabledClause = includeAdminFields ? '' : 'is_enabled = 1';
     const rows =
       tagIds && tagIds.length > 0
         ? (this.db
@@ -306,6 +329,7 @@ export class WorkTagService {
               `SELECT id, tag_id, alias, normalized_alias, match_mode, is_enabled, source
                FROM work_tag_aliases
                WHERE tag_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
+                 ${enabledClause ? `AND ${enabledClause}` : ''}
                ORDER BY id ASC`
             )
             .all(JSON.stringify(tagIds)) as unknown as TagAliasRow[])
@@ -313,19 +337,27 @@ export class WorkTagService {
             .prepare(
               `SELECT id, tag_id, alias, normalized_alias, match_mode, is_enabled, source
                FROM work_tag_aliases
+               ${enabledClause ? `WHERE ${enabledClause}` : ''}
                ORDER BY id ASC`
             )
             .all() as unknown as TagAliasRow[]);
     for (const row of rows) {
       const list = map.get(Number(row.tag_id)) ?? [];
-      list.push({
-        id: Number(row.id),
-        alias: row.alias,
-        normalizedAlias: row.normalized_alias,
-        matchMode: row.match_mode,
-        isEnabled: Number(row.is_enabled) === 1,
-        source: row.source
-      });
+      const summary: WorkTagAliasSummary = includeAdminFields
+        ? {
+            id: Number(row.id),
+            alias: row.alias,
+            normalizedAlias: row.normalized_alias,
+            matchMode: row.match_mode,
+            isEnabled: Number(row.is_enabled) === 1,
+            source: row.source
+          }
+        : {
+            id: Number(row.id),
+            alias: row.alias,
+            normalizedAlias: row.normalized_alias
+          };
+      list.push(summary);
       map.set(Number(row.tag_id), list);
     }
     return map;
@@ -335,12 +367,13 @@ export class WorkTagService {
     row: TagDefRow,
     byId: ReadonlyMap<number, TagDefRow>,
     workCounts: ReadonlyMap<number, number>,
-    aliasesByTagId: ReadonlyMap<number, WorkTagAliasSummary[]>
+    aliasesByTagId: ReadonlyMap<number, WorkTagAliasSummary[]>,
+    includeAdminFields = true
   ): WorkTagDefinitionSummary {
     const id = Number(row.id);
     const impliedId = row.implied_tag_id !== null ? Number(row.implied_tag_id) : null;
     const implied = impliedId !== null ? byId.get(impliedId) : undefined;
-    return {
+    const base: WorkTagDefinitionSummary = {
       id,
       namespace: row.namespace,
       slug: row.slug,
@@ -351,9 +384,15 @@ export class WorkTagService {
       impliedTagDisplayName: implied?.display_name ?? null,
       isPinned: Number(row.is_pinned) === 1,
       pinnedOrder: Number(row.pinned_order ?? 0),
-      isBuiltin: Number(row.is_builtin) === 1,
       workCount: workCounts.get(id) ?? 0,
-      aliases: aliasesByTagId.get(id) ?? [],
+      aliases: aliasesByTagId.get(id) ?? []
+    };
+    if (!includeAdminFields) {
+      return base;
+    }
+    return {
+      ...base,
+      isBuiltin: Number(row.is_builtin) === 1,
       createdAt: row.created_at,
       updatedAt: row.updated_at
     };
@@ -364,6 +403,7 @@ export class WorkTagService {
     q?: string;
     pinnedOnly?: boolean;
     includeEmpty?: boolean;
+    includeAdminFields?: boolean;
   } = {}): WorkTagListPayload {
     const countsByNamespace: Record<WorkTagNamespace, number> = {
       ip: 0,
@@ -376,6 +416,7 @@ export class WorkTagService {
       return { items: [], pinnedItems: [], countsByNamespace };
     }
 
+    const includeAdminFields = options.includeAdminFields ?? true;
     const rows = this.db
       .prepare(
         `SELECT id, namespace, slug, display_name, normalized_name, implied_tag_id,
@@ -387,9 +428,11 @@ export class WorkTagService {
 
     const byId = new Map<number, TagDefRow>(rows.map((row) => [Number(row.id), row]));
     const workCounts = this.buildVisibleWorkCountsByTagId();
-    const aliasesByTagId = this.loadAliasesByTagId();
+    const aliasesByTagId = this.loadAliasesByTagId(undefined, { includeAdminFields });
 
-    const allSummaries = rows.map((row) => this.mapDefinitionRow(row, byId, workCounts, aliasesByTagId));
+    const allSummaries = rows.map((row) =>
+      this.mapDefinitionRow(row, byId, workCounts, aliasesByTagId, includeAdminFields)
+    );
     for (const item of allSummaries) {
       countsByNamespace[item.namespace] += 1;
     }
@@ -426,7 +469,7 @@ export class WorkTagService {
           return true;
         }
         return item.aliases.some(
-          (alias) => alias.isEnabled && alias.normalizedAlias.includes(normalizedQuery)
+          (alias) => alias.isEnabled !== false && alias.normalizedAlias.includes(normalizedQuery)
         );
       }
       return true;
@@ -485,10 +528,12 @@ export class WorkTagService {
 
   getTagsForWork(
     workId: number,
-    options: { includeRejected?: boolean } = {}
+    options: { includeRejected?: boolean; includeAdminFields?: boolean } = {}
   ): { workId: number; activeTags: WorkTagChip[]; rejectedTags?: WorkTagChip[] } {
+    const includeAdminFields = options.includeAdminFields ?? true;
+    const includeRejected = includeAdminFields && options.includeRejected === true;
     if (!this.hasTables()) {
-      return options.includeRejected
+      return includeRejected
         ? { workId, activeTags: [], rejectedTags: [] }
         : { workId, activeTags: [] };
     }
@@ -506,7 +551,7 @@ export class WorkTagService {
          FROM work_tags wt
          INNER JOIN work_tag_definitions d ON d.id = wt.tag_id
          WHERE wt.work_id = ?
-           ${options.includeRejected ? '' : "AND wt.status = 'active'"}`
+           ${includeRejected ? '' : "AND wt.status = 'active'"}`
       )
       .all(workId) as Array<{
       id: number;
@@ -522,17 +567,25 @@ export class WorkTagService {
     const activeTags: WorkTagChip[] = [];
     const rejectedTags: WorkTagChip[] = [];
     for (const row of rows) {
-      const chip: WorkTagChip = {
-        id: Number(row.id),
-        namespace: row.namespace,
-        slug: row.slug,
-        displayName: row.displayName,
-        source: row.source,
-        status: row.status,
-        confidence: row.confidence !== null ? Number(row.confidence) : null,
-        isPinned: Number(row.isPinned) === 1
-      };
-      if (chip.status === 'active') {
+      const chip: WorkTagChip = includeAdminFields
+        ? {
+            id: Number(row.id),
+            namespace: row.namespace,
+            slug: row.slug,
+            displayName: row.displayName,
+            source: row.source,
+            status: row.status,
+            confidence: row.confidence !== null ? Number(row.confidence) : null,
+            isPinned: Number(row.isPinned) === 1
+          }
+        : {
+            id: Number(row.id),
+            namespace: row.namespace,
+            slug: row.slug,
+            displayName: row.displayName,
+            isPinned: Number(row.isPinned) === 1
+          };
+      if (row.status === 'active') {
         activeTags.push(chip);
       } else {
         rejectedTags.push(chip);
@@ -540,16 +593,20 @@ export class WorkTagService {
     }
     sortChips(activeTags);
     sortChips(rejectedTags);
-    return options.includeRejected
+    return includeRejected
       ? { workId, activeTags, rejectedTags }
       : { workId, activeTags };
   }
 
-  getActiveTagsForWorks(workIds: readonly number[]): Map<number, WorkTagChip[]> {
+  getActiveTagsForWorks(
+    workIds: readonly number[],
+    options: { includeAdminFields?: boolean } = {}
+  ): Map<number, WorkTagChip[]> {
     const result = new Map<number, WorkTagChip[]>();
     if (workIds.length === 0 || !this.hasTables()) {
       return result;
     }
+    const includeAdminFields = options.includeAdminFields ?? true;
     const uniqueIds = [...new Set(workIds.filter((id) => Number.isInteger(id) && id > 0))];
     if (uniqueIds.length === 0) {
       return result;
@@ -586,16 +643,26 @@ export class WorkTagService {
     for (const row of rows) {
       const wid = Number(row.workId);
       const list = result.get(wid) ?? [];
-      list.push({
-        id: Number(row.id),
-        namespace: row.namespace,
-        slug: row.slug,
-        displayName: row.displayName,
-        source: row.source,
-        status: row.status,
-        confidence: row.confidence !== null ? Number(row.confidence) : null,
-        isPinned: Number(row.isPinned) === 1
-      });
+      list.push(
+        includeAdminFields
+          ? {
+              id: Number(row.id),
+              namespace: row.namespace,
+              slug: row.slug,
+              displayName: row.displayName,
+              source: row.source,
+              status: row.status,
+              confidence: row.confidence !== null ? Number(row.confidence) : null,
+              isPinned: Number(row.isPinned) === 1
+            }
+          : {
+              id: Number(row.id),
+              namespace: row.namespace,
+              slug: row.slug,
+              displayName: row.displayName,
+              isPinned: Number(row.isPinned) === 1
+            }
+      );
       result.set(wid, list);
     }
     for (const list of result.values()) {
@@ -609,7 +676,10 @@ export class WorkTagService {
     return projection.postToWork.get(postId) ?? null;
   }
 
-  getActiveTagsForPosts(postIds: readonly number[]): Map<number, WorkTagChip[]> {
+  getActiveTagsForPosts(
+    postIds: readonly number[],
+    options: { includeAdminFields?: boolean } = {}
+  ): Map<number, WorkTagChip[]> {
     const result = new Map<number, WorkTagChip[]>();
     if (postIds.length === 0 || !this.hasTables()) {
       return result;
@@ -627,7 +697,7 @@ export class WorkTagService {
     if (workIds.length === 0) {
       return result;
     }
-    const tagsByWorkId = this.getActiveTagsForWorks(workIds);
+    const tagsByWorkId = this.getActiveTagsForWorks(workIds, options);
     for (const [postId, workId] of postToWorkId) {
       const tags = tagsByWorkId.get(workId);
       if (tags && tags.length > 0) {
@@ -1147,29 +1217,28 @@ export class WorkTagService {
         continue;
       }
 
-      const workPosts = projection.workToPostIds.get(workId);
-      if (!workPosts || workPosts.length === 0) {
+      const primaryPostId = meta.primaryPostId;
+      if (videoPostIds !== null && filters.hasVideo !== videoPostIds.has(primaryPostId)) {
         continue;
       }
 
-      if (videoPostIds !== null) {
-        const workHasVideo = workPosts.some((pid) => videoPostIds.has(pid));
-        if (filters.hasVideo !== workHasVideo) {
-          continue;
-        }
+      if (seenPostIds.has(primaryPostId)) {
+        continue;
       }
-
-      for (const postId of workPosts) {
-        if (seenPostIds.has(postId)) {
-          continue;
-        }
-        seenPostIds.add(postId);
-        matchedPostIds.push(postId);
-      }
+      seenPostIds.add(primaryPostId);
+      matchedPostIds.push(primaryPostId);
     }
 
     if (matchedPostIds.length === 0) {
       return empty;
+    }
+
+    if (filters.skipSort) {
+      return {
+        total: matchedPostIds.length,
+        orderedPostIds: matchedPostIds,
+        allowedPostIds: seenPostIds
+      };
     }
 
     const sortBy = filters.sortBy ?? 'newest';

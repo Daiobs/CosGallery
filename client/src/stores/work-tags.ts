@@ -19,6 +19,8 @@ interface WorkTagsState {
   countsByNamespace: Record<WorkTagNamespace, number>;
   loaded: boolean;
   loading: boolean;
+  pendingForceReload: boolean;
+  resetEpoch: number;
   error: string | null;
   generation: number;
 }
@@ -40,6 +42,8 @@ export const useWorkTagsStore = defineStore('work-tags', {
     countsByNamespace: emptyNamespaceCounts(),
     loaded: false,
     loading: false,
+    pendingForceReload: false,
+    resetEpoch: 0,
     error: null,
     generation: 0
   }),
@@ -51,34 +55,53 @@ export const useWorkTagsStore = defineStore('work-tags', {
   },
   actions: {
     reset() {
+      this.resetEpoch += 1;
       this.items = [];
       this.pinnedItems = [];
       this.countsByNamespace = emptyNamespaceCounts();
       this.loaded = false;
       this.loading = false;
+      this.pendingForceReload = false;
       this.error = null;
       this.generation += 1;
     },
 
     async ensureLoaded(force = false) {
       if (this.loading) {
+        if (force) {
+          this.pendingForceReload = true;
+        }
         return;
       }
       if (this.loaded && !force) {
         return;
       }
+      const epoch = this.resetEpoch;
       this.loading = true;
-      this.error = null;
       try {
-        const payload = await fetchWorkTags({ includeEmpty: true });
-        this.items = payload.items;
-        this.pinnedItems = payload.pinnedItems;
-        this.countsByNamespace = payload.countsByNamespace;
-        this.loaded = true;
-      } catch (error) {
-        this.error = error instanceof Error ? error.message : 'Unable to load work tags';
+        do {
+          this.pendingForceReload = false;
+          this.error = null;
+          try {
+            const payload = await fetchWorkTags({ includeEmpty: true });
+            if (this.resetEpoch !== epoch) {
+              return;
+            }
+            this.items = payload.items;
+            this.pinnedItems = payload.pinnedItems;
+            this.countsByNamespace = payload.countsByNamespace;
+            this.loaded = true;
+          } catch (error) {
+            if (this.resetEpoch !== epoch) {
+              return;
+            }
+            this.error = error instanceof Error ? error.message : 'Unable to load work tags';
+          }
+        } while (this.pendingForceReload && this.resetEpoch === epoch);
       } finally {
-        this.loading = false;
+        if (this.resetEpoch === epoch) {
+          this.loading = false;
+        }
       }
     },
 

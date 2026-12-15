@@ -3,6 +3,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import { attachWorkTags, detachWorkTag, fetchWorkTags, updateWorkTag } from '../api/work-tags';
+import { useWorkTagsStore } from '../stores/work-tags';
 import WorkTagBar from './WorkTagBar.vue';
 import { i18n } from '../locales';
 import type { WorkTagChip, WorkTagDefinitionSummary } from '../types/api';
@@ -140,5 +141,108 @@ describe('WorkTagBar', () => {
     await flushPromises();
     expect(detachWorkTag).toHaveBeenCalledWith(501, 1);
     wrapper.unmount();
+  });
+
+  it('attaches existing cross-namespace tag or alias on Enter instead of silently creating a theme duplicate (P1-4)', async () => {
+    const router = makeRouter();
+    await router.push('/');
+    const ipDef = makeDef({
+      id: 10,
+      namespace: 'ip',
+      slug: 'ip:stellar-world',
+      displayName: 'Stellar World',
+      normalizedName: 'stellar world',
+      isPinned: false,
+      aliases: [{ id: 20, alias: 'SW', normalizedAlias: 'sw', matchMode: 'auto', isEnabled: true, source: 'manual' }]
+    });
+    const maidDef = makeDef();
+    vi.mocked(fetchWorkTags).mockResolvedValue({
+      items: [ipDef, maidDef],
+      pinnedItems: [maidDef],
+      countsByNamespace: { ip: 1, character: 0, costume: 1, theme: 0, general: 0 }
+    });
+    const ipChip = makeChip({ id: 10, namespace: 'ip', slug: 'ip:stellar-world', displayName: 'Stellar World', isPinned: false });
+    const maidChip = makeChip();
+    const createdChip = makeChip({ id: 30, namespace: 'theme', slug: 'theme:brand-new', displayName: 'Brand New', isPinned: false });
+
+    vi.mocked(attachWorkTags)
+      .mockResolvedValueOnce({ workId: 501, attachedTagIds: [10], activeTags: [ipChip] })
+      .mockResolvedValueOnce({ workId: 501, attachedTagIds: [1], activeTags: [ipChip, maidChip] })
+      .mockResolvedValueOnce({ workId: 501, attachedTagIds: [30], activeTags: [ipChip, maidChip, createdChip] });
+
+    const wrapper = mount(WorkTagBar, {
+      props: { workId: 501, tags: [], canEdit: true },
+      global: { plugins: [router] }
+    });
+    await flushPromises();
+
+    // Open picker (default namespace is 'theme')
+    await wrapper.get('[data-test="work-tag-add-toggle"]').trigger('click');
+    await flushPromises();
+
+    // 1. Typing existing cross-namespace tag name "Stellar World" and pressing Enter MUST attach id=10, NOT create theme:Stellar World
+    const input = wrapper.get('[data-test="work-tag-search-input"]');
+    await input.setValue('Stellar World');
+    await input.trigger('keydown.enter');
+    await flushPromises();
+    expect(attachWorkTags).toHaveBeenNthCalledWith(1, 501, { tagIds: [10] });
+
+    // 2. Typing existing alias "meido" and pressing Enter MUST attach id=1, NOT create theme:meido
+    await input.setValue('meido');
+    await input.trigger('keydown.enter');
+    await flushPromises();
+    expect(attachWorkTags).toHaveBeenNthCalledWith(2, 501, { tagIds: [1] });
+
+    // 3. When matching tag is already attached, Enter does NOT silently create a cross-namespace duplicate
+    await wrapper.setProps({ tags: [ipChip, maidChip] });
+    await input.setValue('Stellar World');
+    await input.trigger('keydown.enter');
+    await flushPromises();
+    expect(attachWorkTags).toHaveBeenCalledTimes(2);
+
+    // 4. Typing a brand-new unmatched name and pressing Enter still creates & attaches in selectedNamespace ('theme')
+    await input.setValue('Brand New');
+    await input.trigger('keydown.enter');
+    await flushPromises();
+    expect(attachWorkTags).toHaveBeenNthCalledWith(3, 501, {
+      createTag: { namespace: 'theme', displayName: 'Brand New' }
+    });
+    wrapper.unmount();
+  });
+
+  it('queues pendingForceReload when ensureLoaded(true) is called while a load is already in flight (P2-3)', async () => {
+    let resolveFirst!: (value: Awaited<ReturnType<typeof fetchWorkTags>>) => void;
+    const firstPromise = new Promise<Awaited<ReturnType<typeof fetchWorkTags>>>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const staleDef = makeDef({ workCount: 1 });
+    const freshDef = makeDef({ workCount: 2 });
+    vi.mocked(fetchWorkTags)
+      .mockReturnValueOnce(firstPromise)
+      .mockResolvedValueOnce({
+        items: [freshDef],
+        pinnedItems: [freshDef],
+        countsByNamespace: { ip: 0, character: 0, costume: 1, theme: 0, general: 0 }
+      });
+
+    const store = useWorkTagsStore();
+    const initialLoad = store.ensureLoaded(false);
+    expect(store.loading).toBe(true);
+
+    // Trigger forced reload while initial load is still pending
+    const forcedDuringFlight = store.ensureLoaded(true);
+    await forcedDuringFlight;
+
+    resolveFirst({
+      items: [staleDef],
+      pinnedItems: [staleDef],
+      countsByNamespace: { ip: 0, character: 0, costume: 1, theme: 0, general: 0 }
+    });
+    await initialLoad;
+    await flushPromises();
+
+    expect(fetchWorkTags).toHaveBeenCalledTimes(2);
+    expect(store.items[0]?.workCount).toBe(2);
+    expect(store.loading).toBe(false);
   });
 });

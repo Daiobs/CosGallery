@@ -219,6 +219,7 @@
             class="explore-filters__tag-input"
             data-test="explore-filter-tag-search"
             :placeholder="t('exploreFilters.tagSearchPlaceholder')"
+            @keydown.escape.stop.prevent="handleTagSearchEscape"
           />
         </div>
 
@@ -334,7 +335,7 @@ const visibleTags = computed(() => {
         item.displayName.toLowerCase().includes(q) ||
         item.normalizedName.includes(q) ||
         item.slug.toLowerCase().includes(q) ||
-        item.aliases.some((alias) => alias.isEnabled && (alias.alias.toLowerCase().includes(q) || alias.normalizedAlias.includes(q)))
+        item.aliases.some((alias) => alias.isEnabled !== false && (alias.alias.toLowerCase().includes(q) || alias.normalizedAlias.includes(q)))
       );
     })
     .slice(0, 60);
@@ -346,6 +347,14 @@ function resolveTagDisplay(slug: string): string {
 
 function creatorLabelText(label: CreatorGalleryLabel): string {
   return creatorGalleryLabelOptions.find((item) => item.value === label)?.label ?? label;
+}
+
+function handleTagSearchEscape(event: KeyboardEvent) {
+  if (tagSearch.value.length > 0) {
+    tagSearch.value = '';
+    return;
+  }
+  (event.target as HTMLInputElement | null)?.blur();
 }
 
 function togglePanel() {

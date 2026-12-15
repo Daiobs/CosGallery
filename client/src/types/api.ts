@@ -140,19 +140,19 @@ export interface WorkTagChip {
   namespace: WorkTagNamespace;
   slug: string;
   displayName: string;
-  source: WorkTagSource;
-  status: WorkTagStatus;
-  confidence: number | null;
   isPinned: boolean;
+  source?: WorkTagSource;
+  status?: WorkTagStatus;
+  confidence?: number | null;
 }
 
 export interface WorkTagAliasSummary {
   id: number;
   alias: string;
   normalizedAlias: string;
-  matchMode: WorkTagMatchMode;
-  isEnabled: boolean;
-  source: 'builtin' | 'manual';
+  matchMode?: WorkTagMatchMode;
+  isEnabled?: boolean;
+  source?: 'builtin' | 'manual';
 }
 
 export interface WorkTagDefinitionSummary {
@@ -166,11 +166,11 @@ export interface WorkTagDefinitionSummary {
   impliedTagDisplayName: string | null;
   isPinned: boolean;
   pinnedOrder: number;
-  isBuiltin: boolean;
   workCount: number;
   aliases: WorkTagAliasSummary[];
-  createdAt: string;
-  updatedAt: string;
+  isBuiltin?: boolean;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface WorkTagListPayload {

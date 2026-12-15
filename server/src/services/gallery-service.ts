@@ -2029,9 +2029,15 @@ export const galleryService = {
     };
   },
 
-  getCanonicalCreatorWork(id: number, postId: number, mediaType?: MediaType) {
+  getCanonicalCreatorWork(
+    id: number,
+    postId: number,
+    mediaType?: MediaType,
+    options: { includeAdminFields?: boolean } = {}
+  ) {
     if (!storageService.getState().libraryAvailable || !canonicalCreatorGalleryRepository.ownsVisiblePost(id, postId)) return null;
-    const detail = this.getImageDetail(postId, mediaType);
+    const includeAdminFields = options.includeAdminFields ?? true;
+    const detail = this.getImageDetail(postId, mediaType, { includeAdminFields });
     if (!detail) return null;
     let canonicalWorkId: number | null = null;
     try {
@@ -2088,7 +2094,10 @@ export const galleryService = {
         resolvedWorkId = identity.workId;
       }
     }
-    const workTags = resolvedWorkId !== null ? workTagService.getTagsForWork(resolvedWorkId).activeTags : [];
+    const workTags =
+      resolvedWorkId !== null
+        ? workTagService.getTagsForWork(resolvedWorkId, { includeAdminFields }).activeTags
+        : [];
     return {
       ...detail,
       ...(canonicalWorkId !== null ? { canonicalWorkId } : {}),
@@ -2260,7 +2269,12 @@ export const galleryService = {
     query: string,
     page: number,
     limit: number,
-    options: { mediaPreviewLimit?: number; fullMedia?: boolean; filters?: WorkDiscoveryFilterInput } = {}
+    options: {
+      mediaPreviewLimit?: number;
+      fullMedia?: boolean;
+      filters?: WorkDiscoveryFilterInput;
+      includeAdminFields?: boolean;
+    } = {}
   ) {
     if (!storageService.getState().libraryAvailable) {
       return {
@@ -2311,7 +2325,9 @@ export const galleryService = {
     let items: ReturnType<typeof postRepository.searchVisiblePosts>['items'] = [];
 
     if (hasFilters && filters) {
-      const discovery = workTagService.discoverVisiblePosts(filters);
+      const discovery = workTagService.discoverVisiblePosts(
+        normalizedQuery.length > 0 ? { ...filters, skipSort: true } : filters
+      );
       if (normalizedQuery.length === 0) {
         total = discovery.total;
         const offset = (page - 1) * limit;
@@ -2334,7 +2350,8 @@ export const galleryService = {
     }
 
     const postIds = items.map((item) => item.id);
-    const tagsByPostId = workTagService.getActiveTagsForPosts(postIds);
+    const includeAdminFields = options.includeAdminFields ?? true;
+    const tagsByPostId = workTagService.getActiveTagsForPosts(postIds, { includeAdminFields });
 
     const mappedItems = mapFeedItems(items).map((mapped, index): SearchFeedImage => {
       const source = items[index];
@@ -2709,7 +2726,11 @@ export const galleryService = {
     };
   },
 
-  getImageDetail(id: number, mediaType?: MediaType, options: { isLegacyImageAlias?: boolean } = {}) {
+  getImageDetail(
+    id: number,
+    mediaType?: MediaType,
+    options: { isLegacyImageAlias?: boolean; includeAdminFields?: boolean } = {}
+  ) {
     if (!storageService.getState().libraryAvailable) {
       return null;
     }
@@ -2742,7 +2763,8 @@ export const galleryService = {
     if (!identity) {
       return mapped;
     }
-    const workTags = workTagService.getTagsForWork(identity.workId).activeTags;
+    const includeAdminFields = options.includeAdminFields ?? true;
+    const workTags = workTagService.getTagsForWork(identity.workId, { includeAdminFields }).activeTags;
     return {
       ...mapped,
       resolvedWorkId: identity.workId,

@@ -350,10 +350,10 @@ export interface WorkTagSummary {
   namespace: WorkTagNamespace;
   slug: string;
   displayName: string;
-  source: WorkTagSource;
-  status: WorkTagStatus;
-  confidence: number | null;
   isPinned: boolean;
+  source?: WorkTagSource;
+  status?: WorkTagStatus;
+  confidence?: number | null;
 }
 
 export interface FeedImage {

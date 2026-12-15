@@ -1033,12 +1033,27 @@ async function retrySearch() {
   }
 }
 
+function isFilterPanelInputTarget(element: EventTarget | Element | null): boolean {
+  if (!(element instanceof HTMLElement)) {
+    return false;
+  }
+  const tagName = element.tagName;
+  if (tagName !== 'INPUT' && tagName !== 'TEXTAREA' && tagName !== 'SELECT') {
+    return false;
+  }
+  return Boolean(element.closest('[data-test="explore-filter-bar"]'));
+}
+
 function handleWindowKeydown(event: KeyboardEvent) {
   if (event.defaultPrevented || isComposingKeyEvent(event) || !isEscapeKey(event)) {
     return;
   }
 
   if (!isExploreForegroundActive()) {
+    return;
+  }
+
+  if (isFilterPanelInputTarget(event.target) || isFilterPanelInputTarget(document.activeElement)) {
     return;
   }
 
