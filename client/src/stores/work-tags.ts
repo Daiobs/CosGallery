@@ -118,7 +118,7 @@ export const useWorkTagsStore = defineStore('work-tags', {
       impliedTagId?: number | null;
       isPinned?: boolean;
       pinnedOrder?: number;
-      aliases?: Array<string | { alias: string; matchMode?: WorkTagMatchMode }>;
+      aliases?: Array<string | { alias: string; matchMode?: WorkTagMatchMode; isEnabled?: boolean }>;
     }): Promise<WorkTagDefinitionSummary> {
       const { tag } = await createWorkTag(payload);
       this.generation += 1;
@@ -134,7 +134,7 @@ export const useWorkTagsStore = defineStore('work-tags', {
         impliedTagId?: number | null;
         isPinned?: boolean;
         pinnedOrder?: number;
-        addAliases?: Array<string | { alias: string; matchMode?: WorkTagMatchMode }>;
+        addAliases?: Array<string | { alias: string; matchMode?: WorkTagMatchMode; isEnabled?: boolean }>;
         removeAliasIds?: number[];
       }
     ): Promise<WorkTagDefinitionSummary> {

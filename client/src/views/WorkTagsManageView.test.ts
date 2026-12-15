@@ -234,8 +234,21 @@ describe('WorkTagsManageView', () => {
       })
     );
 
-    // Toggle alias enabled & matchMode on tag 1
+    // Toggle primary displayName rule & matchMode on tag 1 (P1-4)
     const card1 = wrapper.get('[data-test="tag-card-1"]');
+    await card1.get('[data-test="primary-rule-toggle"]').trigger('click');
+    await flushPromises();
+    expect(updateWorkTag).toHaveBeenCalledWith(1, {
+      addAliases: [{ alias: 'Maid', matchMode: 'auto', isEnabled: false }]
+    });
+
+    await card1.get('[data-test="primary-rule-mode"]').setValue('requires_ip');
+    await flushPromises();
+    expect(updateWorkTag).toHaveBeenCalledWith(1, {
+      addAliases: [{ alias: 'Maid', matchMode: 'requires_ip', isEnabled: true }]
+    });
+
+    // Toggle alias enabled & matchMode on tag 1
     await card1.get('[data-test="alias-toggle-btn"]').trigger('click');
     await flushPromises();
     expect(updateWorkTagAlias).toHaveBeenCalledWith(1, 101, { isEnabled: false });
@@ -244,13 +257,36 @@ describe('WorkTagsManageView', () => {
     await flushPromises();
     expect(updateWorkTagAlias).toHaveBeenCalledWith(1, 101, { matchMode: 'search_only' });
 
-    // Merge tag 2 -> tag 1
+    // Merge tag 2 -> tag 1: first hits 409 smart-collection conflict (P2-2), then succeeds on retry
+    vi.mocked(mergeWorkTags)
+      .mockReset()
+      .mockRejectedValueOnce(
+        Object.assign(new Error('Merge smart collection conflict'), {
+          payload: {
+            code: 'WORK_TAG_MERGE_SMART_COLLECTION_CONFLICT',
+            smartCollections: [{ id: 12, slug: 'conflict-sc', name: 'Conflicting Smart Collection' }]
+          }
+        })
+      )
+      .mockResolvedValueOnce({
+        merged: true,
+        sourceTagId: 2,
+        targetTagId: 1,
+        migratedWorks: 3,
+        migratedAliases: 1,
+        updatedSmartCollections: 0,
+        targetTag: maidTag
+      });
     const card2 = wrapper.get('[data-test="tag-card-2"]');
     await card2.get('[data-test="tag-row-merge"]').trigger('click');
     await card2.get('[data-test="merge-target-select"]').setValue('1');
     await card2.get('[data-test="merge-confirm-btn"]').trigger('click');
     await flushPromises();
-    expect(mergeWorkTags).toHaveBeenCalledWith(2, { targetTagId: 1, keepSourceNameAsAlias: true });
+    expect(card2.get('[data-test="merge-conflict-list"]').text()).toContain('Conflicting Smart Collection');
+
+    await card2.get('[data-test="merge-confirm-btn"]').trigger('click');
+    await flushPromises();
+    expect(mergeWorkTags).toHaveBeenLastCalledWith(2, { targetTagId: 1, keepSourceNameAsAlias: true });
 
     // Delete tag 1 hits 409 smart collection conflict -> surfaces conflict list -> force delete succeeds
     await card1.get('[data-test="tag-row-delete"]').trigger('click');
@@ -273,7 +309,10 @@ describe('WorkTagsManageView', () => {
     const previewData = makePreview();
     vi.mocked(previewAutoTagWorks)
       .mockResolvedValueOnce(previewData)
+      .mockResolvedValueOnce(previewData)
+      .mockResolvedValueOnce(previewData)
       .mockResolvedValueOnce(makePreview({ totalNewAssignments: 0, worksWithNewTags: 0, tagBreakdown: [], workSamples: [] }));
+    vi.mocked(updateWorkTag).mockResolvedValueOnce({ tag: maidTag });
     vi.mocked(updateWorkTagAlias).mockResolvedValueOnce({ tag: maidTag });
     vi.mocked(executeAutoTagWorks).mockResolvedValueOnce({
       ruleVersion: 'rule_title:2026-12-v1',
@@ -304,13 +343,35 @@ describe('WorkTagsManageView', () => {
     expect(previewAutoTagWorks).toHaveBeenCalledWith({});
     expect(wrapper.get('[data-test="auto-tag-preview-kpis"]').text()).toContain('28');
     expect(wrapper.get('[data-test="auto-tag-breakdown"]').text()).toContain('Maid');
+    expect(wrapper.find('[data-test="auto-tag-preview-stale"]').exists()).toBe(false);
 
-    // Quick-toggle alias directly from breakdown
+    // Quick-toggle primary displayName directly from breakdown (P1-4) -> marks preview stale & disables execute (P2-1)
+    await wrapper.get('[data-test="preview-primary-toggle-1"]').trigger('click');
+    await flushPromises();
+    expect(updateWorkTag).toHaveBeenCalledWith(1, {
+      addAliases: [{ alias: 'Maid', matchMode: 'auto', isEnabled: false }]
+    });
+    expect(wrapper.find('[data-test="auto-tag-preview-stale"]').exists()).toBe(true);
+    expect((wrapper.get('[data-test="auto-tag-execute-btn"]').element as HTMLButtonElement).disabled).toBe(true);
+
+    // Re-running preview clears stale warning; toggling namespace scope also marks preview stale (P2-1)
+    await wrapper.get('[data-test="auto-tag-preview-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="auto-tag-preview-stale"]').exists()).toBe(false);
+    await wrapper.get('[data-test="auto-scope-ns-theme"]').trigger('change');
+    expect(wrapper.find('[data-test="auto-tag-preview-stale"]').exists()).toBe(true);
+    expect((wrapper.get('[data-test="auto-tag-execute-btn"]').element as HTMLButtonElement).disabled).toBe(true);
+    await wrapper.get('[data-test="auto-scope-ns-theme"]').trigger('change');
+
+    // Quick-toggle secondary alias also marks preview stale
     await wrapper.get('[data-test="preview-alias-toggle-101"]').trigger('click');
     await flushPromises();
     expect(updateWorkTagAlias).toHaveBeenCalledWith(1, 101, { isEnabled: false });
+    expect(wrapper.find('[data-test="auto-tag-preview-stale"]').exists()).toBe(true);
 
-    // Execute auto-tag
+    // Re-run preview then execute auto-tag
+    await wrapper.get('[data-test="auto-tag-preview-btn"]').trigger('click');
+    await flushPromises();
     await wrapper.get('[data-test="auto-tag-execute-btn"]').trigger('click');
     await flushPromises();
     expect(executeAutoTagWorks).toHaveBeenCalledWith({});

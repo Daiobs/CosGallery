@@ -212,10 +212,43 @@
           </div>
         </div>
 
-        <!-- Aliases row -->
+        <!-- Primary displayName rule + Aliases row -->
         <div class="tag-card__aliases">
           <span
-            v-for="alias in tag.aliases"
+            class="alias-pill alias-pill--primary"
+            :class="{ 'alias-pill--disabled': isPrimaryRuleDisabled(tag) }"
+            data-test="primary-rule-pill"
+          >
+            <button
+              type="button"
+              class="alias-pill__toggle"
+              data-test="primary-rule-toggle"
+              :disabled="busy"
+              :title="
+                isPrimaryRuleDisabled(tag)
+                  ? t('workTagsManage.primaryRuleEnableTitle')
+                  : t('workTagsManage.primaryRuleDisableTitle')
+              "
+              @click="handleTogglePrimaryRuleEnabled(tag)"
+            >
+              <span class="alias-pill__badge">{{ t('workTagsManage.primaryRuleBadge') }}</span>
+              <span>{{ tag.displayName }}</span>
+            </button>
+            <select
+              class="alias-pill__mode"
+              data-test="primary-rule-mode"
+              :value="primaryRuleMatchMode(tag)"
+              :disabled="busy"
+              :aria-label="t('workTagsManage.primaryRuleModeAria', { name: tag.displayName })"
+              @change="handleChangePrimaryRuleMode(tag, ($event.target as HTMLSelectElement).value as WorkTagMatchMode)"
+            >
+              <option value="auto">{{ t('workTagsManage.matchModes.auto') }}</option>
+              <option value="requires_ip">{{ t('workTagsManage.matchModes.requires_ip') }}</option>
+              <option value="search_only">{{ t('workTagsManage.matchModes.search_only') }}</option>
+            </select>
+          </span>
+          <span
+            v-for="alias in secondaryAliases(tag)"
             :key="alias.id"
             class="alias-pill"
             :class="{ 'alias-pill--disabled': alias.isEnabled === false }"
@@ -254,7 +287,7 @@
               ×
             </button>
           </span>
-          <span v-if="tag.aliases.length === 0" class="tag-card__no-alias">
+          <span v-if="secondaryAliases(tag).length === 0" class="tag-card__no-alias">
             {{ t('workTagsManage.noAliases') }}
           </span>
         </div>
@@ -323,7 +356,12 @@
           <div class="tag-dict__form-grid">
             <label class="tag-dict__field">
               <span>{{ t('workTagsManage.mergeTargetLabel') }}</span>
-              <select v-model="mergeForm.targetTagId" class="tag-dict__input" data-test="merge-target-select">
+              <select
+                v-model="mergeForm.targetTagId"
+                class="tag-dict__input"
+                data-test="merge-target-select"
+                @change="mergeConflictCollections = []"
+              >
                 <option :value="null">{{ t('workTagsManage.mergeTargetPlaceholder') }}</option>
                 <option
                   v-for="target in workTagsStore.items.filter((item) => item.id !== tag.id)"
@@ -339,8 +377,21 @@
               <span>{{ t('workTagsManage.mergeKeepAliasLabel') }}</span>
             </label>
           </div>
+          <div
+            v-if="mergeConflictCollections.length > 0"
+            role="alert"
+            class="tag-card__conflict-box"
+            data-test="merge-conflict-list"
+          >
+            <p class="tag-card__hint">
+              {{ t('workTagsManage.mergeConflictPrompt', { count: mergeConflictCollections.length }) }}
+            </p>
+            <ul class="tag-card__conflict-list">
+              <li v-for="col in mergeConflictCollections" :key="col.id">{{ col.name }}</li>
+            </ul>
+          </div>
           <div class="tag-dict__btn-group">
-            <button type="button" class="btn-secondary tag-dict__btn" @click="mergingTagId = null">
+            <button type="button" class="btn-secondary tag-dict__btn" @click="cancelMerge">
               {{ t('common.cancel') }}
             </button>
             <button
@@ -424,6 +475,7 @@ const editingTagId = ref<number | null>(null);
 const mergingTagId = ref<number | null>(null);
 const deletingTagId = ref<number | null>(null);
 const deleteConflictCollections = ref<Array<{ id: number; slug: string; name: string }>>([]);
+const mergeConflictCollections = ref<Array<{ id: number; slug: string; name: string }>>([]);
 
 const createForm = reactive({
   namespace: 'theme' as WorkTagNamespace,
@@ -542,6 +594,59 @@ async function handleSaveEdit(tagId: number) {
   }
 }
 
+function primaryOverrideAlias(tag: WorkTagDefinitionSummary): WorkTagAliasSummary | undefined {
+  return tag.aliases.find((alias) => alias.normalizedAlias === tag.normalizedName);
+}
+
+function secondaryAliases(tag: WorkTagDefinitionSummary): WorkTagAliasSummary[] {
+  return tag.aliases.filter((alias) => alias.normalizedAlias !== tag.normalizedName);
+}
+
+function isPrimaryRuleDisabled(tag: WorkTagDefinitionSummary): boolean {
+  const override = primaryOverrideAlias(tag);
+  return override !== undefined && (override.isEnabled === false || override.matchMode === 'search_only');
+}
+
+function primaryRuleMatchMode(tag: WorkTagDefinitionSummary): WorkTagMatchMode {
+  return primaryOverrideAlias(tag)?.matchMode ?? 'auto';
+}
+
+async function handleTogglePrimaryRuleEnabled(tag: WorkTagDefinitionSummary) {
+  try {
+    const existing = primaryOverrideAlias(tag);
+    if (existing) {
+      const nextEnabled = existing.isEnabled === false;
+      const nextMode: WorkTagMatchMode =
+        nextEnabled && existing.matchMode === 'search_only' ? 'auto' : existing.matchMode ?? 'auto';
+      await workTagsStore.updateAlias(tag.id, existing.id, { isEnabled: nextEnabled, matchMode: nextMode });
+    } else {
+      await workTagsStore.updateDefinition(tag.id, {
+        addAliases: [{ alias: tag.displayName, matchMode: 'auto', isEnabled: false }]
+      });
+    }
+  } catch (error) {
+    emit('error', error instanceof Error ? error.message : t('workTags.actionError'));
+  }
+}
+
+async function handleChangePrimaryRuleMode(tag: WorkTagDefinitionSummary, matchMode: WorkTagMatchMode) {
+  try {
+    const existing = primaryOverrideAlias(tag);
+    if (existing) {
+      await workTagsStore.updateAlias(tag.id, existing.id, {
+        matchMode,
+        ...(matchMode !== 'search_only' && existing.isEnabled === false ? { isEnabled: true } : {})
+      });
+    } else {
+      await workTagsStore.updateDefinition(tag.id, {
+        addAliases: [{ alias: tag.displayName, matchMode, isEnabled: true }]
+      });
+    }
+  } catch (error) {
+    emit('error', error instanceof Error ? error.message : t('workTags.actionError'));
+  }
+}
+
 async function handleToggleAliasEnabled(tagId: number, alias: WorkTagAliasSummary) {
   try {
     await workTagsStore.updateAlias(tagId, alias.id, { isEnabled: alias.isEnabled === false });
@@ -569,6 +674,7 @@ async function handleRemoveAlias(tagId: number, aliasId: number) {
 function toggleMerge(tag: WorkTagDefinitionSummary) {
   editingTagId.value = null;
   deletingTagId.value = null;
+  mergeConflictCollections.value = [];
   if (mergingTagId.value === tag.id) {
     mergingTagId.value = null;
     return;
@@ -578,14 +684,20 @@ function toggleMerge(tag: WorkTagDefinitionSummary) {
   mergeForm.keepSourceNameAsAlias = true;
 }
 
+function cancelMerge() {
+  mergingTagId.value = null;
+  mergeConflictCollections.value = [];
+}
+
 async function handleConfirmMerge(sourceTagId: number) {
   if (!mergeForm.targetTagId) return;
+  mergeConflictCollections.value = [];
   try {
     const result = await workTagsStore.mergeDefinitions(sourceTagId, {
       targetTagId: mergeForm.targetTagId,
       keepSourceNameAsAlias: mergeForm.keepSourceNameAsAlias
     });
-    mergingTagId.value = null;
+    cancelMerge();
     emit(
       'notice',
       t('workTagsManage.mergedNotice', {
@@ -595,6 +707,15 @@ async function handleConfirmMerge(sourceTagId: number) {
       })
     );
   } catch (error) {
+    const payload = (error as { payload?: { code?: string; smartCollections?: Array<{ id: number; slug: string; name: string }> } })?.payload;
+    if (
+      payload?.code === 'WORK_TAG_MERGE_SMART_COLLECTION_CONFLICT' &&
+      Array.isArray(payload.smartCollections) &&
+      payload.smartCollections.length > 0
+    ) {
+      mergeConflictCollections.value = payload.smartCollections;
+      return;
+    }
     emit('error', error instanceof Error ? error.message : t('workTags.actionError'));
   }
 }
@@ -907,6 +1028,18 @@ async function handleConfirmDelete(tagId: number, force: boolean) {
   font-size: 0.76rem;
 }
 
+.alias-pill--primary {
+  border-color: var(--accent);
+}
+
+.alias-pill__badge {
+  display: inline-block;
+  margin-right: 0.25rem;
+  font-size: 0.66rem;
+  font-weight: 700;
+  color: var(--accent);
+}
+
 .alias-pill--disabled {
   opacity: 0.55;
 }
@@ -974,6 +1107,15 @@ async function handleConfirmDelete(tagId: number, force: boolean) {
 
 .tag-card__mode-select {
   max-width: 8.5rem;
+}
+
+.tag-card__conflict-box {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.6rem 0.75rem;
+  border-radius: 0.55rem;
+  border: 1px solid var(--status-danger-border);
+  background: var(--status-danger-bg);
 }
 
 .tag-card__conflict-list {

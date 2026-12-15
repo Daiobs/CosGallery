@@ -91,6 +91,53 @@ describe('Wave 1B PR-2: Auto-tagging engine, sanitized dictionary, alias/merge &
       expect(parent!.impliedTagSlug, `2-hop implied chain on ${seed.slug}`).toBeUndefined();
     }
 
+    // P1-3 Cross-namespace substring invariant: no auto ip/character term may boundary-match inside
+    // any active costume/theme/general term (permanently prevents e.g. "丽塔" hijacking "洛丽塔").
+    const isAsciiAlnum = (code: number) => (code >= 48 && code <= 57) || (code >= 97 && code <= 122);
+    const matchesWithBoundary = (haystack: string, needle: string) => {
+      let pos = 0;
+      const needL = isAsciiAlnum(needle.charCodeAt(0));
+      const needR = isAsciiAlnum(needle.charCodeAt(needle.length - 1));
+      while (pos <= haystack.length - needle.length) {
+        const idx = haystack.indexOf(needle, pos);
+        if (idx === -1) return false;
+        const end = idx + needle.length;
+        const okL = !needL || idx === 0 || !isAsciiAlnum(haystack.charCodeAt(idx - 1));
+        const okR = !needR || end === haystack.length || !isAsciiAlnum(haystack.charCodeAt(end));
+        if (okL && okR) return true;
+        pos = idx + 1;
+      }
+      return false;
+    };
+    const secondaryActiveTerms: Array<{ slug: string; term: string }> = [];
+    for (const seed of BUILTIN_WORK_TAG_DICTIONARY) {
+      if (seed.namespace !== 'costume' && seed.namespace !== 'theme' && seed.namespace !== 'general') continue;
+      secondaryActiveTerms.push({ slug: seed.slug, term: normalizeWorkTagText(seed.displayName) });
+      for (const alias of seed.aliases ?? []) {
+        if ((alias.matchMode ?? 'auto') === 'search_only') continue;
+        secondaryActiveTerms.push({ slug: seed.slug, term: normalizeWorkTagText(alias.alias) });
+      }
+    }
+    for (const seed of BUILTIN_WORK_TAG_DICTIONARY) {
+      if (seed.namespace !== 'ip' && seed.namespace !== 'character') continue;
+      const autoTerms = [normalizeWorkTagText(seed.displayName)];
+      for (const alias of seed.aliases ?? []) {
+        if ((alias.matchMode ?? 'auto') === 'auto') {
+          autoTerms.push(normalizeWorkTagText(alias.alias));
+        }
+      }
+      for (const term of autoTerms) {
+        if (term.length < 2) continue;
+        for (const sec of secondaryActiveTerms) {
+          if (sec.term.length > term.length && matchesWithBoundary(sec.term, term)) {
+            expect.unreachable(
+              `Cross-namespace collision: auto ${seed.slug} ("${term}") hijacks ${sec.slug} ("${sec.term}")`
+            );
+          }
+        }
+      }
+    }
+
     // Seed idempotency & user customization preservation.
     const db = new DatabaseSync(':memory:');
     try {
@@ -200,6 +247,163 @@ describe('Wave 1B PR-2: Auto-tagging engine, sanitized dictionary, alias/merge &
     // Creator name containing "女仆装" is stripped before matching so it does not falsely tag costume:maid
     const creatorStripped = extractWorkTitleTags('女仆装工作室 原创风车摄影', ['女仆装工作室'], index);
     expect(creatorStripped.matches).toEqual([]);
+  });
+
+  it('prevents cross-phase substring hijacks (Asuna/Hina, Frieren/Fern, Lolita/Rita, Ram) with progressive masking & secondary shadowing (P1-2 & P1-3)', () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      const autoService = new WorkTagAutoTagService(() => db);
+      autoService.seedBuiltinDictionary();
+
+      const defs = db
+        .prepare('SELECT id, namespace, slug, display_name AS displayName, normalized_name AS normalizedName, implied_tag_id AS impliedTagId FROM work_tag_definitions')
+        .all() as Array<{ id: number; namespace: 'ip' | 'character' | 'costume' | 'theme' | 'general'; slug: string; displayName: string; normalizedName: string; impliedTagId: number | null }>;
+      const aliases = db
+        .prepare('SELECT id, tag_id AS tagId, alias, normalized_alias AS normalizedAlias, match_mode AS matchMode, is_enabled AS isEnabled FROM work_tag_aliases')
+        .all() as Array<{ id: number; tagId: number; alias: string; normalizedAlias: string; matchMode: 'auto' | 'requires_ip' | 'search_only'; isEnabled: number }>;
+      const ruleIndex = compileWorkTagRuleIndex(
+        defs.map((d) => ({ ...d, id: Number(d.id), impliedTagId: d.impliedTagId !== null ? Number(d.impliedTagId) : null })),
+        aliases.map((a) => ({ ...a, id: Number(a.id), tagId: Number(a.tagId), isEnabled: Number(a.isEnabled) === 1 }))
+      );
+
+      // P1-2a: Blue Archive Asuna ("一之濑明日奈" / "明日奈") MUST NOT false-trigger Hina ("日奈")
+      const baFull = extractWorkTitleTags('蔚蓝档案 一之濑明日奈 兔女郎', [], ruleIndex);
+      expect(baFull.matches.map((m) => m.slug).sort()).toEqual([
+        'character:asuna-ba',
+        'costume:bunny-girl',
+        'ip:blue-archive'
+      ]);
+
+      const baShort = extractWorkTitleTags('蔚蓝档案 明日奈 兔女郎', [], ruleIndex);
+      expect(baShort.matches.map((m) => m.slug).sort()).toEqual([
+        'character:asuna-ba',
+        'costume:bunny-girl',
+        'ip:blue-archive'
+      ]);
+
+      // Distinct mentions of both 明日奈 and 日奈 still match BOTH characters
+      const baDuo = extractWorkTitleTags('蔚蓝档案 明日奈 日奈 双人', [], ruleIndex);
+      expect(baDuo.matches.map((m) => m.slug).sort()).toEqual([
+        'character:asuna-ba',
+        'character:hina-ba',
+        'general:duo',
+        'ip:blue-archive'
+      ]);
+
+      // P1-2b: "葬送的芙莉莲 菲伦" masks IP span -> MUST NOT false-tag character:frieren
+      const fernOnly = extractWorkTitleTags('葬送的芙莉莲 菲伦 外景', [], ruleIndex);
+      expect(fernOnly.matches.map((m) => m.slug).sort()).toEqual([
+        'character:fern',
+        'general:outdoor',
+        'ip:frieren'
+      ]);
+
+      // Standalone "芙莉莲 礼服" and explicit "葬送的芙莉莲 芙莉莲 礼服" still match character:frieren
+      const frierenDirect = extractWorkTitleTags('芙莉莲 礼服', [], ruleIndex);
+      expect(frierenDirect.matches.map((m) => m.slug).sort()).toEqual([
+        'character:frieren',
+        'costume:evening-gown',
+        'ip:frieren'
+      ]);
+      const frierenExplicit = extractWorkTitleTags('葬送的芙莉莲 芙莉莲 礼服', [], ruleIndex);
+      expect(frierenExplicit.matches.map((m) => m.slug).sort()).toEqual([
+        'character:frieren',
+        'costume:evening-gown',
+        'ip:frieren'
+      ]);
+
+      // P1-3a: Chinese "洛丽塔" hits costume:lolita, NEVER character:rita-rossweisse / ip:honkai-impact-3rd
+      const lolitaOnly = extractWorkTitleTags('暗黑 洛丽塔 棚拍', [], ruleIndex);
+      expect(lolitaOnly.matches.map((m) => m.slug).sort()).toEqual([
+        'costume:lolita',
+        'general:studio',
+        'theme:gothic'
+      ]);
+
+      // Bonus edge case: even WITH 崩坏3 IP present, "崩坏3 爱莉希雅 洛丽塔" MUST NOT trigger Rita inside "洛丽塔"
+      const hi3Lolita = extractWorkTitleTags('崩坏3 爱莉希雅 洛丽塔', [], ruleIndex);
+      expect(hi3Lolita.matches.map((m) => m.slug).sort()).toEqual([
+        'character:elysia',
+        'costume:lolita',
+        'ip:honkai-impact-3rd'
+      ]);
+
+      // Explicit Rita + Lolita with 崩坏3 IP matches BOTH Rita and Lolita
+      const hi3RitaLolita = extractWorkTitleTags('崩坏3 丽塔 洛丽塔', [], ruleIndex);
+      expect(hi3RitaLolita.matches.map((m) => m.slug).sort()).toEqual([
+        'character:rita-rossweisse',
+        'costume:lolita',
+        'ip:honkai-impact-3rd'
+      ]);
+
+      // P1-3b: "拉姆" requires Re:Zero IP; unlocked when paired with Re:Zero or derived from "雷姆"
+      expect(extractWorkTitleTags('拉姆 泳装', [], ruleIndex).matches.map((m) => m.slug)).toEqual(['costume:swimsuit']);
+      expect(extractWorkTitleTags('雷姆 拉姆 双人', [], ruleIndex).matches.map((m) => m.slug).sort()).toEqual([
+        'character:ram',
+        'character:rem',
+        'general:duo',
+        'ip:re-zero'
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('activates primary displayName auto-tag overrides end-to-end without DB migration and redacts self-overrides for non-admins (P1-4)', () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      seedSyntheticAutoTagDb(db);
+      const tagService = new WorkTagService(() => db);
+      const autoService = new WorkTagAutoTagService(() => db);
+
+      const dress = tagService.createTag({
+        namespace: 'costume',
+        displayName: '礼服',
+        aliases: ['晚礼服']
+      });
+      // Work 102 title contains "崩铁 黑天鹅 礼服" -> matches "礼服" initially
+      expect(autoService.previewAutoTag({ workIds: [102] }).totalNewAssignments).toBe(1);
+
+      // 1. Disable primary displayName via updateTag self-override -> preview drops to 0
+      const disabled = tagService.updateTag(dress.id, {
+        addAliases: [{ alias: '礼服', matchMode: 'auto', isEnabled: false }]
+      });
+      const selfAlias = disabled.aliases.find((a) => a.normalizedAlias === disabled.normalizedName);
+      expect(selfAlias).toBeDefined();
+      expect(selfAlias!.isEnabled).toBe(false);
+      expect(autoService.previewAutoTag({ workIds: [102] }).totalNewAssignments).toBe(0);
+
+      // Non-admin listDefinitions hides self-override alias so no duplicate pill leaks to public viewers
+      const publicDef = tagService.listDefinitions({ includeAdminFields: false }).items.find((t) => t.id === dress.id)!;
+      expect(publicDef.aliases.map((a) => a.alias)).toEqual(['晚礼服']);
+      const adminDef = tagService.listDefinitions({ includeAdminFields: true }).items.find((t) => t.id === dress.id)!;
+      expect(adminDef.aliases.some((a) => a.normalizedAlias === adminDef.normalizedName)).toBe(true);
+
+      // 2. Switch primary displayName to search_only via updateTag (ON CONFLICT DO UPDATE works instead of silent ignore)
+      tagService.updateTag(dress.id, {
+        addAliases: [{ alias: '礼服', matchMode: 'search_only', isEnabled: true }]
+      });
+      expect(autoService.previewAutoTag({ workIds: [102] }).totalNewAssignments).toBe(0);
+
+      // 3. Switch primary displayName to requires_ip -> blocked without IP, unlocked when IP exists
+      tagService.updateTag(dress.id, {
+        addAliases: [{ alias: '礼服', matchMode: 'requires_ip', isEnabled: true }]
+      });
+      expect(autoService.previewAutoTag({ workIds: [102] }).totalNewAssignments).toBe(0);
+      tagService.createTag({ namespace: 'ip', displayName: '崩坏：星穹铁道', aliases: ['崩铁'] });
+      expect(autoService.previewAutoTag({ workIds: [102], namespaces: ['costume'] }).totalNewAssignments).toBe(1);
+
+      // 4. Resetting primary displayName to default auto+enabled removes redundant self-alias row and restores auto match
+      const reset = tagService.updateTag(dress.id, {
+        addAliases: [{ alias: '礼服', matchMode: 'auto', isEnabled: true }]
+      });
+      expect(reset.aliases.some((a) => a.normalizedAlias === reset.normalizedName)).toBe(false);
+      expect(autoService.previewAutoTag({ workIds: [102], namespaces: ['costume'] }).totalNewAssignments).toBe(1);
+    } finally {
+      db.close();
+    }
   });
 
   it('runs strictly read-only Dry-Run, safe ON CONFLICT DO NOTHING execution, reversible clear, and non-blocking ingest hook', () => {
@@ -360,7 +564,7 @@ describe('Wave 1B PR-2: Auto-tagging engine, sanitized dictionary, alias/merge &
       // Work 2017 only has sourceTag
       insertWt.run(2017, sourceTag.id, 'active', 'rule_title', 0.85, 'v1', now, now);
 
-      // Forward-compatible PR-3 smart_collections table
+      // Forward-compatible PR-3 smart_collections table (two non-contradictory smart collections)
       db.exec(`
         CREATE TABLE smart_collections (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -372,11 +576,14 @@ describe('Wave 1B PR-2: Auto-tagging engine, sanitized dictionary, alias/merge &
       `);
       db.prepare(
         `INSERT INTO smart_collections (slug, name, filter_json, updated_at)
-         VALUES ('sc-1', 'Smart Test', ?, ?)`
+         VALUES ('sc-include', 'Smart Include', ?, ?), ('sc-exclude', 'Smart Exclude', ?, ?)`
       ).run(
         JSON.stringify({
           tagAll: [sourceTag.id, targetTag.id],
-          tagAny: [sourceTag.id],
+          tagAny: [sourceTag.id]
+        }),
+        now,
+        JSON.stringify({
           tagExclude: [sourceTag.id, 9999]
         }),
         now
@@ -387,7 +594,7 @@ describe('Wave 1B PR-2: Auto-tagging engine, sanitized dictionary, alias/merge &
         keepSourceNameAsAlias: true
       });
       expect(merged.merged).toBe(true);
-      expect(merged.updatedSmartCollections).toBe(1);
+      expect(merged.updatedSmartCollections).toBe(2);
       // 6 pairs where srcRank > tgtRank + 1 source-only work = 7 migratedWorks
       expect(merged.migratedWorks).toBe(7);
       // SrcAliasB + 'Source Outfit' retained as alias (SrcAliasA deduplicated) = 2
@@ -412,14 +619,68 @@ describe('Wave 1B PR-2: Auto-tagging engine, sanitized dictionary, alias/merge &
       expect(targetAliasNames).toEqual(['Source Outfit', 'SrcAliasA', 'SrcAliasB']);
 
       // smart_collections filter_json rewritten and deduplicated atomically
-      const smartRow = db
-        .prepare("SELECT filter_json FROM smart_collections WHERE slug = 'sc-1'")
+      const scInc = db
+        .prepare("SELECT filter_json FROM smart_collections WHERE slug = 'sc-include'")
         .get() as { filter_json: string };
-      expect(JSON.parse(smartRow.filter_json)).toEqual({
+      expect(JSON.parse(scInc.filter_json)).toEqual({
         tagAll: [targetTag.id],
-        tagAny: [targetTag.id],
+        tagAny: [targetTag.id]
+      });
+      const scExc = db
+        .prepare("SELECT filter_json FROM smart_collections WHERE slug = 'sc-exclude'")
+        .get() as { filter_json: string };
+      expect(JSON.parse(scExc.filter_json)).toEqual({
         tagExclude: [targetTag.id, 9999]
       });
+
+      // P1-1: Cross-array contradiction guard (tagAll/tagAny vs tagExclude) -> 409 + FULL atomic rollback
+      const conflictSrc = service.createTag({ namespace: 'theme', displayName: 'Conflict Source' });
+      const conflictTgt = service.createTag({ namespace: 'theme', displayName: 'Conflict Target' });
+      service.attachTagsToWork(2001, { tagIds: [conflictSrc.id] });
+      db.prepare(
+        `INSERT INTO smart_collections (slug, name, filter_json, updated_at)
+         VALUES
+           ('sc-conflict-all', 'Contradicting All/Exclude', ?, ?),
+           ('sc-conflict-any', 'Contradicting Any/Exclude', ?, ?)`
+      ).run(
+        JSON.stringify({ tagAll: [conflictSrc.id], tagExclude: [conflictTgt.id] }),
+        now,
+        JSON.stringify({ tagAny: [conflictTgt.id], tagExclude: [conflictSrc.id] }),
+        now
+      );
+      try {
+        service.mergeTags(conflictSrc.id, { targetTagId: conflictTgt.id });
+        expect.unreachable('Expected WORK_TAG_MERGE_SMART_COLLECTION_CONFLICT');
+      } catch (error) {
+        expect(error).toBeInstanceOf(WorkTagServiceError);
+        const err = error as WorkTagServiceError;
+        expect(err.status).toBe(409);
+        expect(err.code).toBe('WORK_TAG_MERGE_SMART_COLLECTION_CONFLICT');
+        expect((err.details?.smartCollections as Array<{ slug: string }>).map((c) => c.slug).sort()).toEqual([
+          'sc-conflict-all',
+          'sc-conflict-any'
+        ]);
+      }
+      // Atomic rollback: source tag, work_tags, and smart_collections remain completely intact
+      expect(service.getDefinitionById(conflictSrc.id)).not.toBeNull();
+      expect(
+        db.prepare('SELECT 1 FROM work_tags WHERE work_id = 2001 AND tag_id = ?').get(conflictSrc.id)
+      ).toBeDefined();
+
+      // P1-1: Non-object JSON ("null" / "[]") in smart_collections fails closed with 409 (never 500 TypeError)
+      db.prepare("DELETE FROM smart_collections WHERE slug IN ('sc-conflict-all', 'sc-conflict-any')").run();
+      db.prepare(
+        `INSERT INTO smart_collections (slug, name, filter_json, updated_at) VALUES ('sc-null', 'Malformed Null', 'null', ?)`
+      ).run(now);
+      try {
+        service.mergeTags(conflictSrc.id, { targetTagId: conflictTgt.id });
+        expect.unreachable('Expected 409 WORK_TAG_IN_USE for non-object filter_json');
+      } catch (error) {
+        expect(error).toBeInstanceOf(WorkTagServiceError);
+        expect((error as WorkTagServiceError).status).toBe(409);
+        expect((error as WorkTagServiceError).code).toBe('WORK_TAG_IN_USE');
+      }
+      db.prepare("DELETE FROM smart_collections WHERE slug = 'sc-null'").run();
 
       // Single-hop implied_tag_id depth guard on merge:
       // childA -> ipSrc; targetWithParent -> ipOther => merging ipSrc into targetWithParent MUST fail 409!
@@ -593,6 +854,46 @@ describe('Wave 1B PR-2: Auto-tagging engine, sanitized dictionary, alias/merge &
       });
       expect(mergeRes.status).toBe(200);
       expect((mergeRes.body as { merged: boolean; targetTagId: number }).merged).toBe(true);
+
+      // 5b. P1-1 HTTP 409 details passthrough for smart_collections contradiction on merge
+      databaseManager.connection.exec(`
+        CREATE TABLE IF NOT EXISTS smart_collections (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          slug TEXT NOT NULL UNIQUE,
+          name TEXT NOT NULL,
+          filter_json TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `);
+      const tmpConflict = await requestTestApp(app, 'POST', '/api/admin/work-tags', adminHeaders, {
+        namespace: 'costume',
+        displayName: 'Maid Conflict Source'
+      });
+      expect(tmpConflict.status).toBe(201);
+      const tmpConflictId = (tmpConflict.body as { tag: { id: number } }).tag.id;
+      databaseManager.connection
+        .prepare(
+          `INSERT INTO smart_collections (slug, name, filter_json, updated_at)
+           VALUES ('http-sc-conflict', 'HTTP Conflict Collection', ?, '2026-12-15T00:00:00.000Z')`
+        )
+        .run(JSON.stringify({ tagAll: [tmpConflictId], tagExclude: [maid.id] }));
+
+      const mergeConflictRes = await requestTestApp(
+        app,
+        'POST',
+        `/api/admin/work-tags/${tmpConflictId}/merge`,
+        adminHeaders,
+        { targetTagId: maid.id }
+      );
+      expect(mergeConflictRes.status).toBe(409);
+      const mergeConflictBody = mergeConflictRes.body as {
+        code: string;
+        smartCollections: Array<{ slug: string; name: string }>;
+      };
+      expect(mergeConflictBody.code).toBe('WORK_TAG_MERGE_SMART_COLLECTION_CONFLICT');
+      expect(mergeConflictBody.smartCollections).toEqual([
+        expect.objectContaining({ slug: 'http-sc-conflict', name: 'HTTP Conflict Collection' })
+      ]);
 
       // 6. Clear Auto-Tags
       const clearRes = await requestTestApp(app, 'POST', '/api/admin/work-tags/auto-tag/clear', adminHeaders, {

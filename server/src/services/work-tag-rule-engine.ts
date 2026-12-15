@@ -36,6 +36,7 @@ interface CompiledMatchTerm {
   readonly displayTerm: string;
   readonly needLeftBoundary: boolean;
   readonly needRightBoundary: boolean;
+  shadowedBySecondaryTerms: readonly CompiledMatchTerm[];
 }
 
 export interface CompiledWorkTagRuleIndex {
@@ -271,7 +272,8 @@ export function compileWorkTagRuleIndex(
       term,
       displayTerm,
       needLeftBoundary: isAsciiAlnumCode(term.charCodeAt(0)),
-      needRightBoundary: isAsciiAlnumCode(term.charCodeAt(term.length - 1))
+      needRightBoundary: isAsciiAlnumCode(term.charCodeAt(term.length - 1)),
+      shadowedBySecondaryTerms: []
     };
 
     if (def.namespace === 'ip') {
@@ -315,13 +317,54 @@ export function compileWorkTagRuleIndex(
     pushTerm(def, normalized, def.displayName, 'auto');
   }
 
+  const sortedIpAuto = sortTermsLongestFirst(ipAutoTerms);
+  const sortedCharAuto = sortTermsLongestFirst(charAutoTerms);
+  const sortedCharRequiresIp = sortTermsLongestFirst(charRequiresIpTerms);
+  const sortedSecondary = sortTermsLongestFirst(secondaryTerms);
+
+  // Pre-compute longer secondary (costume/theme/general) terms that strictly contain a shorter character term
+  // (e.g. "洛丽塔" contains "丽塔") so character matching never hijacks a known longer outfit/theme keyword.
+  for (const charList of [sortedCharAuto, sortedCharRequiresIp]) {
+    for (const charTerm of charList) {
+      const shadowing = sortedSecondary.filter(
+        (sec) => sec.term.length > charTerm.term.length && sec.term.includes(charTerm.term)
+      );
+      if (shadowing.length > 0) {
+        charTerm.shadowedBySecondaryTerms = shadowing;
+      }
+    }
+  }
+
   return {
     defById,
-    ipAutoTerms: sortTermsLongestFirst(ipAutoTerms),
-    charAutoTerms: sortTermsLongestFirst(charAutoTerms),
-    charRequiresIpTerms: sortTermsLongestFirst(charRequiresIpTerms),
-    secondaryTerms: sortTermsLongestFirst(secondaryTerms)
+    ipAutoTerms: sortedIpAuto,
+    charAutoTerms: sortedCharAuto,
+    charRequiresIpTerms: sortedCharRequiresIp,
+    secondaryTerms: sortedSecondary
   };
+}
+
+function filterShadowedCharacterSpans(
+  text: string,
+  spans: ReadonlyArray<{ start: number; end: number }>,
+  shadowingSecondaryTerms: readonly CompiledMatchTerm[]
+): Array<{ start: number; end: number }> {
+  if (spans.length === 0 || shadowingSecondaryTerms.length === 0) {
+    return [...spans];
+  }
+  const coveringSpans: Array<{ start: number; end: number }> = [];
+  for (const sec of shadowingSecondaryTerms) {
+    const found = findAllBoundaryMatches(text, sec.term, sec.needLeftBoundary, sec.needRightBoundary);
+    for (const s of found) {
+      coveringSpans.push(s);
+    }
+  }
+  if (coveringSpans.length === 0) {
+    return [...spans];
+  }
+  return spans.filter(
+    (span) => !coveringSpans.some((cover) => cover.start <= span.start && cover.end >= span.end)
+  );
 }
 
 function maskSpans(text: string, spans: ReadonlyArray<{ start: number; end: number }>): string {
@@ -338,11 +381,15 @@ function maskSpans(text: string, spans: ReadonlyArray<{ start: number; end: numb
 }
 
 /**
- * 4-phase ordered rule extraction:
- * 1. `ip` direct matches (`confidence = 0.95`);
- * 2a. `character` auto matches (`confidence = 0.92`) + single-hop `implied_tag_id` IP derivation (`confidence = 0.88`);
- * 2b. `character` `requires_ip` matches gated on `matchedIpIds.has(impliedTagId)` (`confidence = 0.90`);
- * 3. Mask matched `ip` + `character` spans with spaces so embedded words never trigger false costume/theme hits;
+ * 4-phase ordered rule extraction with progressive span masking:
+ * 1. `ip` direct matches (`confidence = 0.95`), progressively masked longest-first so IP titles
+ *    (e.g. "葬送的芙莉莲") cannot falsely trigger embedded character names in Phase 2a;
+ * 2a. `character` auto matches (`confidence = 0.92`) + single-hop `implied_tag_id` IP derivation (`confidence = 0.88`),
+ *     progressively masked longest-first so longer names (e.g. "一之濑明日奈") cannot trigger shorter substrings;
+ * 2b. `character` `requires_ip` matches gated on `matchedIpIds.has(impliedTagId)` (`confidence = 0.90`),
+ *     progressively masked longest-first (preventing "明日奈" -> "日奈") and shadowed against strictly longer
+ *     costume/theme keywords (preventing "丽塔" inside "洛丽塔");
+ * 3. Remaining unmasked text enters Phase 4;
  * 4. `costume` / `theme` / `general` matches on masked title (`confidence = 0.85`).
  */
 export function extractWorkTitleTags(
@@ -358,7 +405,6 @@ export function extractWorkTitleTags(
 
   const results = new Map<number, ExtractedWorkTagMatch>();
   const matchedIpIds = new Set<number>();
-  const maskableSpans: Array<{ start: number; end: number }> = [];
 
   const recordMatch = (entry: ExtractedWorkTagMatch) => {
     const existing = results.get(entry.tagId);
@@ -367,15 +413,15 @@ export function extractWorkTitleTags(
     }
   };
 
-  // Phase 1: IP direct matches (mask ALL matched occurrences & aliases so bilingual/repeated IP tokens cannot leak into Phase 4)
+  let workingTitle = cleanedTitle;
+
+  // Phase 1: IP direct matches (longest-first progressive masking so IP tokens never leak into Phase 2a/2b/4)
   for (const term of index.ipAutoTerms) {
-    const spans = findAllBoundaryMatches(cleanedTitle, term.term, term.needLeftBoundary, term.needRightBoundary);
+    const spans = findAllBoundaryMatches(workingTitle, term.term, term.needLeftBoundary, term.needRightBoundary);
     if (spans.length === 0) {
       continue;
     }
-    for (const span of spans) {
-      maskableSpans.push(span);
-    }
+    workingTitle = maskSpans(workingTitle, spans);
     if (matchedIpIds.has(term.tagId)) {
       continue;
     }
@@ -392,16 +438,15 @@ export function extractWorkTitleTags(
     });
   }
 
-  // Phase 2a: Unambiguous character matches + single-hop implied IP derivation
+  // Phase 2a: Unambiguous character matches + single-hop implied IP derivation (longest-first progressive masking)
   const matchedCharIds = new Set<number>();
   for (const term of index.charAutoTerms) {
-    const spans = findAllBoundaryMatches(cleanedTitle, term.term, term.needLeftBoundary, term.needRightBoundary);
+    const rawSpans = findAllBoundaryMatches(workingTitle, term.term, term.needLeftBoundary, term.needRightBoundary);
+    const spans = filterShadowedCharacterSpans(workingTitle, rawSpans, term.shadowedBySecondaryTerms);
     if (spans.length === 0) {
       continue;
     }
-    for (const span of spans) {
-      maskableSpans.push(span);
-    }
+    workingTitle = maskSpans(workingTitle, spans);
     if (matchedCharIds.has(term.tagId)) {
       continue;
     }
@@ -436,19 +481,18 @@ export function extractWorkTitleTags(
     }
   }
 
-  // Phase 2b: IP-gated character matches (`requires_ip`)
+  // Phase 2b: IP-gated character matches (`requires_ip`, longest-first progressive masking + longer secondary shadowing)
   if (matchedIpIds.size > 0) {
     for (const term of index.charRequiresIpTerms) {
       if (term.impliedTagId === null || !matchedIpIds.has(term.impliedTagId)) {
         continue;
       }
-      const spans = findAllBoundaryMatches(cleanedTitle, term.term, term.needLeftBoundary, term.needRightBoundary);
+      const rawSpans = findAllBoundaryMatches(workingTitle, term.term, term.needLeftBoundary, term.needRightBoundary);
+      const spans = filterShadowedCharacterSpans(workingTitle, rawSpans, term.shadowedBySecondaryTerms);
       if (spans.length === 0) {
         continue;
       }
-      for (const span of spans) {
-        maskableSpans.push(span);
-      }
+      workingTitle = maskSpans(workingTitle, spans);
       if (matchedCharIds.has(term.tagId)) {
         continue;
       }
@@ -466,8 +510,8 @@ export function extractWorkTitleTags(
     }
   }
 
-  // Phase 3: Mask matched IP & character spans before matching costumes/themes/general
-  const maskedTitle = maskSpans(cleanedTitle, maskableSpans);
+  // Phase 3/4: Costume / theme / general matches on progressively masked title
+  const maskedTitle = workingTitle;
 
   // Phase 4: Costume / theme / general matches
   const matchedSecondaryIds = new Set<number>();

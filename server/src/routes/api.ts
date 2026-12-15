@@ -1299,7 +1299,20 @@ router.post(
   requireCapability('canManageLibrary', 'Admin access is required.'),
   (request, response) => {
     const { id } = imageIdSchema.parse(request.params);
-    response.json(workTagService.mergeTags(id, request.body));
+    try {
+      response.json(workTagService.mergeTags(id, request.body));
+    } catch (error) {
+      if (error instanceof WorkTagServiceError && error.details) {
+        response.status(error.status).json({
+          error: error.code,
+          code: error.code,
+          message: error.message,
+          ...error.details
+        });
+        return;
+      }
+      throw error;
+    }
   }
 );
 

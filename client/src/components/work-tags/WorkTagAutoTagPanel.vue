@@ -51,7 +51,7 @@
           type="button"
           class="btn-secondary auto-tag__btn"
           data-test="auto-tag-execute-btn"
-          :disabled="runningPreview || runningExecute || !preview || preview.totalNewAssignments === 0"
+          :disabled="runningPreview || runningExecute || !preview || previewStale || preview.totalNewAssignments === 0"
           @click="handleExecute"
         >
           {{
@@ -63,6 +63,14 @@
           }}
         </button>
       </div>
+      <p
+        v-if="preview && previewStale"
+        role="status"
+        class="auto-tag__stale"
+        data-test="auto-tag-preview-stale"
+      >
+        {{ t('workTagsManage.previewStaleWarning') }}
+      </p>
     </div>
 
     <!-- Execution receipt -->
@@ -146,10 +154,25 @@
                 </span>
               </div>
 
-              <!-- Quick alias controls right inside preview -->
-              <div v-if="aliasesForTag(row.tagId).length > 0" class="breakdown-row__aliases">
+              <!-- Quick primary-name & alias controls right inside preview -->
+              <div class="breakdown-row__aliases">
                 <button
-                  v-for="alias in aliasesForTag(row.tagId)"
+                  v-if="tagDefinition(row.tagId)"
+                  type="button"
+                  class="quick-alias-chip quick-alias-chip--primary"
+                  :class="{ 'quick-alias-chip--disabled': isPrimaryRuleDisabled(row.tagId) }"
+                  :data-test="`preview-primary-toggle-${row.tagId}`"
+                  :title="
+                    isPrimaryRuleDisabled(row.tagId)
+                      ? t('workTagsManage.primaryRuleEnableTitle')
+                      : t('workTagsManage.primaryRuleDisableTitle')
+                  "
+                  @click="handleQuickTogglePrimary(row.tagId)"
+                >
+                  {{ t('workTagsManage.primaryRuleBadge') }}: {{ row.displayName }}
+                </button>
+                <button
+                  v-for="alias in secondaryAliasesForTag(row.tagId)"
                   :key="alias.id"
                   type="button"
                   class="quick-alias-chip"
@@ -282,6 +305,7 @@ const clearing = ref(false);
 const confirmingClear = ref(false);
 const clearIncludeRejected = ref(false);
 const preview = ref<AutoTagPreviewResult | null>(null);
+const previewStale = ref(false);
 const executeResult = ref<AutoTagExecuteResult | null>(null);
 
 function toggleNamespace(ns: WorkTagNamespace) {
@@ -292,10 +316,30 @@ function toggleNamespace(ns: WorkTagNamespace) {
     next.add(ns);
   }
   selectedNamespaces.value = next;
+  if (preview.value) {
+    previewStale.value = true;
+  }
 }
 
-function aliasesForTag(tagId: number): WorkTagAliasSummary[] {
-  return workTagsStore.byId.get(tagId)?.aliases ?? [];
+function tagDefinition(tagId: number) {
+  return workTagsStore.byId.get(tagId);
+}
+
+function primaryOverrideForTag(tagId: number): WorkTagAliasSummary | undefined {
+  const def = tagDefinition(tagId);
+  if (!def) return undefined;
+  return def.aliases.find((alias) => alias.normalizedAlias === def.normalizedName);
+}
+
+function isPrimaryRuleDisabled(tagId: number): boolean {
+  const override = primaryOverrideForTag(tagId);
+  return override !== undefined && (override.isEnabled === false || override.matchMode === 'search_only');
+}
+
+function secondaryAliasesForTag(tagId: number): WorkTagAliasSummary[] {
+  const def = tagDefinition(tagId);
+  if (!def) return [];
+  return def.aliases.filter((alias) => alias.normalizedAlias !== def.normalizedName);
 }
 
 function currentScopePayload() {
@@ -308,6 +352,7 @@ async function handlePreview() {
   executeResult.value = null;
   try {
     preview.value = await previewAutoTagWorks(currentScopePayload());
+    previewStale.value = false;
   } catch (error) {
     emit('error', error instanceof Error ? error.message : t('workTags.actionError'));
   } finally {
@@ -316,6 +361,7 @@ async function handlePreview() {
 }
 
 async function handleExecute() {
+  if (previewStale.value) return;
   runningExecute.value = true;
   try {
     const result = await executeAutoTagWorks(currentScopePayload());
@@ -324,6 +370,7 @@ async function handleExecute() {
     await workTagsStore.ensureLoaded(true);
     // Refresh preview so remaining counts reflect the completed write
     preview.value = await previewAutoTagWorks(currentScopePayload());
+    previewStale.value = false;
     emit(
       'notice',
       t('workTagsManage.executeDoneSummary', {
@@ -341,9 +388,35 @@ async function handleExecute() {
   }
 }
 
+async function handleQuickTogglePrimary(tagId: number) {
+  const def = tagDefinition(tagId);
+  if (!def) return;
+  try {
+    const existing = primaryOverrideForTag(tagId);
+    if (existing) {
+      const nextEnabled = existing.isEnabled === false;
+      const nextMode = nextEnabled && existing.matchMode === 'search_only' ? 'auto' : existing.matchMode ?? 'auto';
+      await workTagsStore.updateAlias(tagId, existing.id, { isEnabled: nextEnabled, matchMode: nextMode });
+    } else {
+      await workTagsStore.updateDefinition(tagId, {
+        addAliases: [{ alias: def.displayName, matchMode: 'auto', isEnabled: false }]
+      });
+    }
+    if (preview.value) {
+      previewStale.value = true;
+    }
+    emit('notice', t('workTagsManage.aliasUpdatedHintRerun'));
+  } catch (error) {
+    emit('error', error instanceof Error ? error.message : t('workTags.actionError'));
+  }
+}
+
 async function handleQuickToggleAlias(tagId: number, alias: WorkTagAliasSummary) {
   try {
     await workTagsStore.updateAlias(tagId, alias.id, { isEnabled: alias.isEnabled === false });
+    if (preview.value) {
+      previewStale.value = true;
+    }
     emit('notice', t('workTagsManage.aliasUpdatedHintRerun'));
   } catch (error) {
     emit('error', error instanceof Error ? error.message : t('workTags.actionError'));
@@ -356,6 +429,7 @@ async function handleClearAutoTags() {
     const res = await clearAutoTaggedWorks({ includeRejected: clearIncludeRejected.value });
     confirmingClear.value = false;
     preview.value = null;
+    previewStale.value = false;
     executeResult.value = null;
     workTagsStore.generation += 1;
     await workTagsStore.ensureLoaded(true);
@@ -438,6 +512,22 @@ async function handleClearAutoTags() {
   padding: 0.45rem 0.95rem;
   font-size: 0.84rem;
   border-radius: 0.65rem;
+}
+
+.auto-tag__stale {
+  margin: 0;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.65rem;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.quick-alias-chip--primary {
+  border-color: var(--accent);
+  font-weight: 600;
 }
 
 .auto-tag__receipt {

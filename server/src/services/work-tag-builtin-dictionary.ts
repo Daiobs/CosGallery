@@ -351,7 +351,7 @@ export const BUILTIN_WORK_TAG_DICTIONARY: readonly BuiltinWorkTagSeed[] = [
   { namespace: 'character', slug: 'character:raiden-mei', displayName: '雷电芽衣', impliedTagSlug: 'ip:honkai-impact-3rd', aliases: [a('芽衣', 'requires_ip'), a('Raiden Mei')] },
   { namespace: 'character', slug: 'character:kiana', displayName: '琪亚娜', impliedTagSlug: 'ip:honkai-impact-3rd', aliases: [a('Kiana')] },
   { namespace: 'character', slug: 'character:bronya', displayName: '布洛妮娅', impliedTagSlug: 'ip:honkai-impact-3rd', aliases: [a('Bronya')] },
-  { namespace: 'character', slug: 'character:rita-rossweisse', displayName: '丽塔', impliedTagSlug: 'ip:honkai-impact-3rd', aliases: [a('Rita', 'requires_ip')] },
+  { namespace: 'character', slug: 'character:rita-rossweisse', displayName: '丽塔·洛丝薇瑟', impliedTagSlug: 'ip:honkai-impact-3rd', aliases: [a('丽塔', 'requires_ip'), a('Rita', 'requires_ip')] },
 
   // Zenless Zone Zero
   { namespace: 'character', slug: 'character:ellen-joe', displayName: '艾莲·乔', impliedTagSlug: 'ip:zenless-zone-zero', aliases: [a('艾莲'), a('鲨鱼妹'), a('Ellen Joe')] },
@@ -444,7 +444,7 @@ export const BUILTIN_WORK_TAG_DICTIONARY: readonly BuiltinWorkTagSeed[] = [
   { namespace: 'character', slug: 'character:mitsuri', displayName: '甘露寺蜜璃', impliedTagSlug: 'ip:demon-slayer', aliases: [a('恋柱'), a('蜜璃'), a('Mitsuri')] },
   { namespace: 'character', slug: 'character:shinobu', displayName: '蝴蝶忍', impliedTagSlug: 'ip:demon-slayer', aliases: [a('虫柱'), a('Shinobu', 'requires_ip')] },
   { namespace: 'character', slug: 'character:rem', displayName: '雷姆', impliedTagSlug: 'ip:re-zero', aliases: [a('蕾姆'), a('Rem', 'requires_ip')] },
-  { namespace: 'character', slug: 'character:ram', displayName: '拉姆', impliedTagSlug: 'ip:re-zero', aliases: [a('Ram', 'requires_ip')] },
+  { namespace: 'character', slug: 'character:ram', displayName: '拉姆 (Re:Zero)', impliedTagSlug: 'ip:re-zero', aliases: [a('拉姆', 'requires_ip'), a('Ram', 'requires_ip')] },
   { namespace: 'character', slug: 'character:emilia', displayName: '艾米莉亚', impliedTagSlug: 'ip:re-zero', aliases: [a('爱蜜莉雅'), a('Emilia', 'requires_ip')] },
   { namespace: 'character', slug: 'character:asuna-sao', displayName: '结城明日奈', impliedTagSlug: 'ip:sword-art-online', aliases: [a('亚丝娜'), a('Asuna', 'requires_ip')] },
   { namespace: 'character', slug: 'character:hatsune-miku', displayName: '初音未来', impliedTagSlug: 'ip:vocaloid', aliases: [a('初音'), a('Miku'), a('Hatsune Miku')] },

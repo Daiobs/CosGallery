@@ -42,7 +42,7 @@ export function createWorkTag(payload: {
   impliedTagId?: number | null;
   isPinned?: boolean;
   pinnedOrder?: number;
-  aliases?: Array<string | { alias: string; matchMode?: WorkTagMatchMode }>;
+  aliases?: Array<string | { alias: string; matchMode?: WorkTagMatchMode; isEnabled?: boolean }>;
 }) {
   return requestJson<{ tag: WorkTagDefinitionSummary }>('/api/admin/work-tags', {
     method: 'POST',
@@ -59,7 +59,7 @@ export function updateWorkTag(
     impliedTagId?: number | null;
     isPinned?: boolean;
     pinnedOrder?: number;
-    addAliases?: Array<string | { alias: string; matchMode?: WorkTagMatchMode }>;
+    addAliases?: Array<string | { alias: string; matchMode?: WorkTagMatchMode; isEnabled?: boolean }>;
     removeAliasIds?: number[];
   }
 ) {

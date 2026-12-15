@@ -2006,7 +2006,13 @@
     "clearAutoTagsBtn": "Limpiar etiquetas de reglas...",
     "clearing": "Limpiando...",
     "clearAutoTagsConfirm": "Confirmar limpieza",
-    "aliasUpdatedHintRerun": "Regla de alias actualizada. Ejecuta la vista previa de nuevo para ver los cambios.",
-    "clearDoneNotice": "Se eliminaron {count} registros de etiquetas generadas por reglas (las manuales se conservaron)."
+    "aliasUpdatedHintRerun": "Regla actualizada. Ejecuta la vista previa de nuevo para ver los cambios.",
+    "clearDoneNotice": "Se eliminaron {count} registros de etiquetas generadas por reglas (las manuales se conservaron).",
+    "primaryRuleBadge": "Principal",
+    "primaryRuleEnableTitle": "Clic para activar el autoetiquetado del nombre principal",
+    "primaryRuleDisableTitle": "Clic para desactivar el autoetiquetado del nombre principal",
+    "primaryRuleModeAria": "Modo de autoetiquetado para el nombre principal {name}",
+    "previewStaleWarning": "El ámbito o las reglas cambiaron desde esta vista previa. Vuelve a ejecutar la vista previa antes de aplicar.",
+    "mergeConflictPrompt": "No se puede fusionar: {count} colección(es) inteligente(s) incluirían y excluirían la etiqueta destino a la vez. Ajusta sus filtros primero:"
   }
 }

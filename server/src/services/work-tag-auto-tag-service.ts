@@ -363,7 +363,8 @@ export class WorkTagAutoTagService {
         }
         for (const aliasSeed of seed.aliases) {
           const normalizedAlias = normalizeWorkTagText(aliasSeed.alias);
-          if (!normalizedAlias || normalizedAlias === resolved.normalizedName) {
+          const matchMode = aliasSeed.matchMode ?? 'auto';
+          if (!normalizedAlias || (normalizedAlias === resolved.normalizedName && matchMode === 'auto')) {
             skippedAliases += 1;
             continue;
           }
@@ -371,7 +372,7 @@ export class WorkTagAutoTagService {
             resolved.id,
             aliasSeed.alias,
             normalizedAlias,
-            aliasSeed.matchMode ?? 'auto',
+            matchMode,
             now
           );
           if (Number(res.changes) > 0) {

@@ -111,9 +111,19 @@ const aliasInputSchema = z.union([
   z.string().trim().min(1).max(80),
   z.object({
     alias: z.string().trim().min(1).max(80),
-    matchMode: matchModeSchema.optional().default('auto')
+    matchMode: matchModeSchema.optional().default('auto'),
+    isEnabled: z.boolean().optional().default(true)
   })
 ]);
+
+function isRedundantDefaultSelfAlias(
+  normalizedAlias: string,
+  normalizedName: string,
+  matchMode: WorkTagMatchMode,
+  isEnabled: boolean
+): boolean {
+  return normalizedAlias === normalizedName && matchMode === 'auto' && isEnabled;
+}
 
 const createTagSchema = z.object({
   namespace: namespaceSchema,
@@ -407,7 +417,9 @@ export class WorkTagService {
       isPinned: Number(row.is_pinned) === 1,
       pinnedOrder: Number(row.pinned_order ?? 0),
       workCount: workCounts.get(id) ?? 0,
-      aliases: aliasesByTagId.get(id) ?? []
+      aliases: includeAdminFields
+        ? (aliasesByTagId.get(id) ?? [])
+        : (aliasesByTagId.get(id) ?? []).filter((alias) => alias.normalizedAlias !== row.normalized_name)
     };
     if (!includeAdminFields) {
       return base;
@@ -815,17 +827,21 @@ export class WorkTagService {
       for (const aliasEntry of input.aliases) {
         const aliasText = typeof aliasEntry === 'string' ? aliasEntry : aliasEntry.alias;
         const matchMode: WorkTagMatchMode = typeof aliasEntry === 'string' ? 'auto' : aliasEntry.matchMode;
+        const isEnabled = typeof aliasEntry === 'string' ? true : aliasEntry.isEnabled;
         const normalizedAlias = normalizeWorkTagText(aliasText);
-        if (!normalizedAlias || normalizedAlias === normalizedName) {
+        if (!normalizedAlias || isRedundantDefaultSelfAlias(normalizedAlias, normalizedName, matchMode, isEnabled)) {
           continue;
         }
         this.db
           .prepare(
-            `INSERT OR IGNORE INTO work_tag_aliases
+            `INSERT INTO work_tag_aliases
              (tag_id, alias, normalized_alias, match_mode, is_enabled, source, created_at)
-             VALUES (?, ?, ?, ?, 1, 'manual', ?)`
+             VALUES (?, ?, ?, ?, ?, 'manual', ?)
+             ON CONFLICT (tag_id, normalized_alias) DO UPDATE SET
+               match_mode = excluded.match_mode,
+               is_enabled = excluded.is_enabled`
           )
-          .run(id, aliasText, normalizedAlias, matchMode, now);
+          .run(id, aliasText, normalizedAlias, matchMode, isEnabled ? 1 : 0, now);
       }
 
       return id;
@@ -907,17 +923,28 @@ export class WorkTagService {
         for (const aliasEntry of input.addAliases) {
           const aliasText = typeof aliasEntry === 'string' ? aliasEntry : aliasEntry.alias;
           const matchMode: WorkTagMatchMode = typeof aliasEntry === 'string' ? 'auto' : aliasEntry.matchMode;
+          const isEnabled = typeof aliasEntry === 'string' ? true : aliasEntry.isEnabled;
           const normalizedAlias = normalizeWorkTagText(aliasText);
-          if (!normalizedAlias || normalizedAlias === nextNormalizedName) {
+          if (!normalizedAlias) {
+            continue;
+          }
+          if (isRedundantDefaultSelfAlias(normalizedAlias, nextNormalizedName, matchMode, isEnabled)) {
+            // Reset any existing self-override back to default auto-enabled by removing the redundant override row.
+            this.db
+              .prepare('DELETE FROM work_tag_aliases WHERE tag_id = ? AND normalized_alias = ?')
+              .run(tagId, normalizedAlias);
             continue;
           }
           this.db
             .prepare(
-              `INSERT OR IGNORE INTO work_tag_aliases
+              `INSERT INTO work_tag_aliases
                (tag_id, alias, normalized_alias, match_mode, is_enabled, source, created_at)
-               VALUES (?, ?, ?, ?, 1, 'manual', ?)`
+               VALUES (?, ?, ?, ?, ?, 'manual', ?)
+               ON CONFLICT (tag_id, normalized_alias) DO UPDATE SET
+                 match_mode = excluded.match_mode,
+                 is_enabled = excluded.is_enabled`
             )
-            .run(tagId, aliasText, normalizedAlias, matchMode, now);
+            .run(tagId, aliasText, normalizedAlias, matchMode, isEnabled ? 1 : 0, now);
         }
       }
     });
@@ -1159,15 +1186,20 @@ export class WorkTagService {
       }
 
       // 4. Forward-compatible atomic rewrite of `smart_collections.filter_json` if table exists.
+      //    Fails closed (409 + full rollback) if JSON is invalid/non-object or if rewriting sourceTagId -> targetTagId
+      //    creates a cross-array contradiction (targetTagId in tagExclude AND in tagAll/tagAny).
       let updatedSmartCollections = 0;
       if (tableExists(this.db, 'smart_collections')) {
         const smartRows = this.db
-          .prepare('SELECT id, name, filter_json FROM smart_collections')
-          .all() as Array<{ id: number; name: string; filter_json: string }>;
+          .prepare('SELECT id, slug, name, filter_json FROM smart_collections')
+          .all() as Array<{ id: number; slug: string; name: string; filter_json: string }>;
+        const pendingUpdates: Array<{ id: number; filterJson: string }> = [];
+        const conflictingCollections: Array<{ id: number; slug: string; name: string }> = [];
+
         for (const row of smartRows) {
-          let parsed: Record<string, unknown>;
+          let rawParsed: unknown;
           try {
-            parsed = JSON.parse(row.filter_json) as Record<string, unknown>;
+            rawParsed = JSON.parse(row.filter_json);
           } catch {
             throw new WorkTagServiceError(
               409,
@@ -1175,6 +1207,14 @@ export class WorkTagService {
               `智能合集「${row.name}」规则无法解析，已中止合并`
             );
           }
+          if (!rawParsed || typeof rawParsed !== 'object' || Array.isArray(rawParsed)) {
+            throw new WorkTagServiceError(
+              409,
+              'WORK_TAG_IN_USE',
+              `智能合集「${row.name}」规则结构无效，已中止合并`
+            );
+          }
+          const parsed = rawParsed as Record<string, unknown>;
           let modified = false;
           for (const key of ['tagAll', 'tagAny', 'tagExclude'] as const) {
             if (!Array.isArray(parsed[key])) {
@@ -1186,9 +1226,9 @@ export class WorkTagService {
               const deduped: unknown[] = [];
               const seen = new Set<string>();
               for (const item of mapped) {
-                const key = typeof item === 'number' ? `n:${item}` : `v:${String(item)}`;
-                if (!seen.has(key)) {
-                  seen.add(key);
+                const dedupKey = typeof item === 'number' ? `n:${item}` : `v:${String(item)}`;
+                if (!seen.has(dedupKey)) {
+                  seen.add(dedupKey);
                   deduped.push(item);
                 }
               }
@@ -1197,11 +1237,33 @@ export class WorkTagService {
             }
           }
           if (modified) {
-            this.db
-              .prepare('UPDATE smart_collections SET filter_json = ?, updated_at = ? WHERE id = ?')
-              .run(JSON.stringify(parsed), now, row.id);
-            updatedSmartCollections += 1;
+            const hasTargetIn = (arr: unknown): boolean =>
+              Array.isArray(arr) && arr.some((value) => Number(value) === targetTagId);
+            if (
+              hasTargetIn(parsed.tagExclude) &&
+              (hasTargetIn(parsed.tagAll) || hasTargetIn(parsed.tagAny))
+            ) {
+              conflictingCollections.push({ id: Number(row.id), slug: row.slug, name: row.name });
+            } else {
+              pendingUpdates.push({ id: Number(row.id), filterJson: JSON.stringify(parsed) });
+            }
           }
+        }
+
+        if (conflictingCollections.length > 0) {
+          throw new WorkTagServiceError(
+            409,
+            'WORK_TAG_MERGE_SMART_COLLECTION_CONFLICT',
+            `无法合并：${conflictingCollections.length} 个智能合集在合并后会同时包含与排除目标标签，请先调整合集条件`,
+            { smartCollections: conflictingCollections }
+          );
+        }
+
+        for (const update of pendingUpdates) {
+          this.db
+            .prepare('UPDATE smart_collections SET filter_json = ?, updated_at = ? WHERE id = ?')
+            .run(update.filterJson, now, update.id);
+          updatedSmartCollections += 1;
         }
       }
 

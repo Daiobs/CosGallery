@@ -2007,6 +2007,12 @@
     "clearing": "Clearing...",
     "clearAutoTagsConfirm": "Confirm clear rule tags",
     "aliasUpdatedHintRerun": "Alias rule updated. Run Dry-Run Preview again to inspect updated matches.",
-    "clearDoneNotice": "Cleared {count} rule-generated tag rows (manual tags preserved)."
+    "clearDoneNotice": "Cleared {count} rule-generated tag rows (manual tags preserved).",
+    "primaryRuleBadge": "Primary",
+    "primaryRuleEnableTitle": "Click to enable auto-tagging for this tag's primary name",
+    "primaryRuleDisableTitle": "Click to disable auto-tagging for this tag's primary name",
+    "primaryRuleModeAria": "Auto-tag match mode for primary name {name}",
+    "previewStaleWarning": "Scope or tag rules changed since this preview. Run Dry-Run Preview again before applying.",
+    "mergeConflictPrompt": "Cannot merge: {count} smart collection(s) would both include and exclude the target tag. Adjust their filters first:"
   }
 }

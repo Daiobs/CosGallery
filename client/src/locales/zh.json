@@ -2006,7 +2006,13 @@
     "clearAutoTagsBtn": "清空规则自动标签...",
     "clearing": "正在清空...",
     "clearAutoTagsConfirm": "确认清空规则标签",
-    "aliasUpdatedHintRerun": "已更新别名规则，请重新运行只读预演查看最新命中。",
-    "clearDoneNotice": "已清空 {count} 条规则生成的标签记录（人工标签已完整保留）。"
+    "aliasUpdatedHintRerun": "已更新规则配置，请重新运行只读预演查看最新命中。",
+    "clearDoneNotice": "已清空 {count} 条规则生成的标签记录（人工标签已完整保留）。",
+    "primaryRuleBadge": "主名",
+    "primaryRuleEnableTitle": "点击重新启用此标签主名的自动抽标",
+    "primaryRuleDisableTitle": "点击停用此标签主名的自动抽标（防误命中）",
+    "primaryRuleModeAria": "主名 {name} 的自动抽标匹配模式",
+    "previewStaleWarning": "抽标范围或标签规则已变更，当前预演结果已过期，请重新运行只读预演后再执行写入。",
+    "mergeConflictPrompt": "无法合并：以下 {count} 个智能合集在合并后会同时包含与排除目标标签，请先调整合集条件："
   }
 }
