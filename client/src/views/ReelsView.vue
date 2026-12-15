@@ -752,6 +752,23 @@ watch(activeItem, (item) => {
   transform: translateX(-50%);
 }
 
+.reels-view__layout--landscape .reels-view__right-column {
+  justify-content: space-between;
+  gap: 0.75rem;
+  min-height: var(--reels-desktop-stage-height);
+  height: auto;
+  max-height: calc(100cqh - var(--reel-stage-block-gap));
+  padding: 0.5rem 0 1rem;
+  z-index: 8;
+}
+
+.reels-view__layout--landscape .reels-view__action-rail--desktop {
+  position: relative;
+  bottom: auto;
+  left: auto;
+  transform: none;
+}
+
 .reels-view__action-rail--desktop :deep(.reel-action-rail__button),
 .reels-view__action-rail--desktop :deep(.collection-bookmark__button) {
   color: color-mix(in srgb, var(--text) 82%, transparent);

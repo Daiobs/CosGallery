@@ -793,4 +793,37 @@ describe('ReelsView', () => {
     expect(reelDeckSource).toContain('aspect-ratio: var(--reels-desktop-stage-aspect, 9 / 16)');
     wrapper.unmount();
   });
+
+  it('stacks desktop nav controls and action rail in normal flex flow for 16:9 landscape stages without overlap', () => {
+    const reelsViewSource = readFileSync(path.resolve(process.cwd(), 'src/views/ReelsView.vue'), 'utf8');
+
+    const landscapeColumnRule = reelsViewSource.match(
+      /\.reels-view__layout--landscape\s+\.reels-view__right-column\s*\{([^}]*)\}/
+    );
+    expect(landscapeColumnRule).not.toBeNull();
+    const columnBlock = landscapeColumnRule![1];
+    expect(columnBlock).toContain('justify-content: space-between');
+    expect(columnBlock).toContain('min-height: var(--reels-desktop-stage-height)');
+    expect(columnBlock).toContain('height: auto');
+    expect(columnBlock).toContain('max-height: calc(100cqh - var(--reel-stage-block-gap))');
+    expect(columnBlock).toContain('z-index: 8');
+    expect(columnBlock).not.toMatch(/\boverflow(?:-y)?\s*:\s*(?:hidden|auto|scroll)/);
+
+    const landscapeRailRule = reelsViewSource.match(
+      /\.reels-view__layout--landscape\s+\.reels-view__action-rail--desktop\s*\{([^}]*)\}/
+    );
+    expect(landscapeRailRule).not.toBeNull();
+    const railBlock = landscapeRailRule![1];
+    expect(railBlock).toContain('position: relative');
+    expect(railBlock).toContain('bottom: auto');
+    expect(railBlock).toContain('left: auto');
+    expect(railBlock).toContain('transform: none');
+
+    // Keep portrait 9:16 desktop right column untouched.
+    const defaultRailRule = reelsViewSource.match(
+      /(?:^|\n)\.reels-view__action-rail--desktop\s*\{([^}]*)\}/
+    );
+    expect(defaultRailRule).not.toBeNull();
+    expect(defaultRailRule![1]).toContain('position: absolute');
+  });
 });
