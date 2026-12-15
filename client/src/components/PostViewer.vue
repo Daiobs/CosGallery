@@ -416,6 +416,33 @@
           >
             {{ volumeNoticeText }}
           </p>
+          <div
+            v-if="(image.workTags && image.workTags.length > 0) || (authStore.canManageLibrary && image.resolvedCreatorId && image.resolvedWorkId)"
+            class="viewer__work-tags mt-3"
+            data-test="post-viewer-work-tags"
+          >
+            <div v-if="image.workTags && image.workTags.length > 0" class="flex flex-wrap gap-1.5">
+              <RouterLink
+                v-for="tag in image.workTags"
+                :key="tag.id"
+                class="viewer__work-tag-chip"
+                :class="`viewer__work-tag-chip--${tag.namespace}`"
+                :to="{ path: '/explore', query: { tags: tag.slug } }"
+                data-test="post-viewer-work-tag"
+              >
+                <span class="viewer__work-tag-ns">{{ t(`workTags.namespaces.${tag.namespace}`) }}</span>
+                <span>{{ tag.displayName }}</span>
+              </RouterLink>
+            </div>
+            <RouterLink
+              v-if="authStore.canManageLibrary && image.resolvedCreatorId && image.resolvedWorkId"
+              class="viewer__work-tag-manage"
+              :to="canonicalWorkGalleryRoute(image.resolvedCreatorId, image.id)"
+              data-test="post-viewer-manage-tags"
+            >
+              {{ t('workTags.manageOnWorkPage') }} ↗
+            </RouterLink>
+          </div>
         </div>
 
         <!-- Quick stats -->
@@ -712,7 +739,7 @@
 </template>
 
 <script setup lang="ts">
-import { folderReadingRoute, parsePositiveId } from '../utils/work-gallery';
+import { canonicalWorkGalleryRoute, folderReadingRoute, parsePositiveId } from '../utils/work-gallery';
 
   import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue"
   import { useI18n } from "vue-i18n"
@@ -2124,4 +2151,32 @@ import { folderReadingRoute, parsePositiveId } from '../utils/work-gallery';
    modal work viewers inherit borderless sizing via --viewer-media-ratio. */
 .viewer--work:not(.viewer--modal) { width: 100%; min-width: 0; }
 .viewer--work:not(.viewer--modal) .viewer__media-shell[aria-roledescription="carousel"] { height: auto; min-width: 0; }
+.viewer__work-tags { display: grid; gap: 0.45rem; }
+.viewer__work-tag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.18rem 0.52rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text);
+  font-size: 0.74rem;
+  text-decoration: none;
+}
+.viewer__work-tag-chip:hover { text-decoration: underline; }
+.viewer__work-tag-chip--ip { border-color: rgb(99 102 241 / 40%); background: rgb(99 102 241 / 12%); }
+.viewer__work-tag-chip--character { border-color: rgb(236 72 153 / 40%); background: rgb(236 72 153 / 12%); }
+.viewer__work-tag-chip--costume { border-color: rgb(245 158 11 / 42%); background: rgb(245 158 11 / 13%); }
+.viewer__work-tag-chip--theme { border-color: rgb(20 184 166 / 42%); background: rgb(20 184 166 / 12%); }
+.viewer__work-tag-chip--general { border-color: rgb(100 116 139 / 40%); background: rgb(100 116 139 / 12%); }
+.viewer__work-tag-ns { font-size: 0.66rem; opacity: 0.72; font-weight: 600; }
+.viewer__work-tag-manage {
+  justify-self: start;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--accent);
+  text-decoration: none;
+}
+.viewer__work-tag-manage:hover { text-decoration: underline; }
 </style>

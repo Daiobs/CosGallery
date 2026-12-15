@@ -2719,26 +2719,13 @@ export const postRepository = {
     return unique.flatMap(id=>byId.has(id)?[byId.get(id)!]:[]);
   },
 
-  searchVisiblePosts(
-    query: string,
-    page: number,
-    limit: number,
+  hydrateSearchPostsByIds(
+    pageIds: readonly number[],
     options: FeedReadOptions = {}
-  ): { total: number; items: SearchFeedPost[] } {
-    const matches = searchVisiblePostMatches(query, {
-      database: databaseManager.connection,
-      visiblePostWhereSql: VISIBLE_POST_WHERE_SQL
-    });
-    const total = matches.length;
-    if (total === 0) {
-      return { total: 0, items: [] };
+  ): SearchFeedPost[] {
+    if (pageIds.length === 0) {
+      return [];
     }
-    const offset = (page - 1) * limit;
-    const pageMatches = matches.slice(offset, offset + limit);
-    if (pageMatches.length === 0) {
-      return { total, items: [] };
-    }
-    const pageIds = pageMatches.map((match) => match.postId);
     const hasMediaTrashEntries = tableExists(databaseManager.connection, 'media_trash_entries');
     const activeMediaTrashClause = hasMediaTrashEntries
       ? 'AND NOT EXISTS (SELECT 1 FROM media_trash_entries AS m WHERE m.image_id = img.id AND m.active = 1)'
@@ -2821,7 +2808,7 @@ export const postRepository = {
       row.isAnimated = Boolean(row.isAnimated);
       ordered.push(row);
     }
-    const hydrated = (
+    return (
       options.hydrateMedia === false
         ? ordered.map((post) => ({
             ...post,
@@ -2833,6 +2820,30 @@ export const postRepository = {
             options.mediaPreviewLimit !== undefined ? { maxItemsPerPost: options.mediaPreviewLimit } : undefined
           )
     ) as SearchFeedPost[];
+  },
+
+  searchVisiblePosts(
+    query: string,
+    page: number,
+    limit: number,
+    options: FeedReadOptions & { restrictToPostIds?: ReadonlySet<number> } = {}
+  ): { total: number; items: SearchFeedPost[] } {
+    const matches = searchVisiblePostMatches(query, {
+      database: databaseManager.connection,
+      visiblePostWhereSql: VISIBLE_POST_WHERE_SQL,
+      restrictToPostIds: options.restrictToPostIds
+    });
+    const total = matches.length;
+    if (total === 0) {
+      return { total: 0, items: [] };
+    }
+    const offset = (page - 1) * limit;
+    const pageMatches = matches.slice(offset, offset + limit);
+    if (pageMatches.length === 0) {
+      return { total, items: [] };
+    }
+    const pageIds = pageMatches.map((match) => match.postId);
+    const hydrated = this.hydrateSearchPostsByIds(pageIds, options);
     const matchedMembersByPostId = resolveSearchMatchedMembers(
       databaseManager.connection,
       query,

@@ -105,6 +105,7 @@ import {
   volumeResolver
 } from './volume-resolver.js';
 import { getCachedCrossVolumeStatusCounts, invalidateCrossVolumeStatusCache } from './cross-volume-conflict-service.js';
+import { workTagService, type WorkDiscoveryFilterInput } from './work-tag-service.js';
 
 type FeedMode = 'recent' | 'rediscover' | 'random';
 type ReelsFeedMode = 'recommended' | 'recent' | 'random';
@@ -2080,9 +2081,21 @@ export const galleryService = {
     } catch {
       canonicalWorkId = null;
     }
+    let resolvedWorkId: number | null = canonicalWorkId;
+    if (resolvedWorkId === null) {
+      const identity = workTagService.resolvePostWorkIdentity(postId);
+      if (identity && identity.creatorId === id) {
+        resolvedWorkId = identity.workId;
+      }
+    }
+    const workTags = resolvedWorkId !== null ? workTagService.getTagsForWork(resolvedWorkId).activeTags : [];
     return {
       ...detail,
       ...(canonicalWorkId !== null ? { canonicalWorkId } : {}),
+      canonicalWorkRemovable: canonicalWorkId !== null,
+      ...(resolvedWorkId !== null ? { resolvedWorkId } : {}),
+      resolvedCreatorId: id,
+      workTags,
       sortTimestamp: canonicalCreatorGalleryRepository.effectiveSortTimestamp(postId) ?? detail.sortTimestamp
     };
   },
@@ -2247,7 +2260,7 @@ export const galleryService = {
     query: string,
     page: number,
     limit: number,
-    options: { mediaPreviewLimit?: number; fullMedia?: boolean } = {}
+    options: { mediaPreviewLimit?: number; fullMedia?: boolean; filters?: WorkDiscoveryFilterInput } = {}
   ) {
     if (!storageService.getState().libraryAvailable) {
       return {
@@ -2260,7 +2273,23 @@ export const galleryService = {
     }
 
     const normalizedQuery = query.trim();
-    if (normalizedQuery.length === 0) {
+    const filters = options.filters;
+    const hasFilters = Boolean(
+      filters &&
+        ((filters.tagSlugsAll && filters.tagSlugsAll.length > 0) ||
+          (filters.tagIdsAll && filters.tagIdsAll.length > 0) ||
+          (filters.tagSlugsAny && filters.tagSlugsAny.length > 0) ||
+          (filters.tagIdsAny && filters.tagIdsAny.length > 0) ||
+          (filters.tagSlugsExclude && filters.tagSlugsExclude.length > 0) ||
+          (filters.tagIdsExclude && filters.tagIdsExclude.length > 0) ||
+          (filters.creatorGalleryLabels && filters.creatorGalleryLabels.length > 0) ||
+          filters.contentRating !== undefined ||
+          filters.hasVideo !== undefined ||
+          (filters.creatorIds && filters.creatorIds.length > 0) ||
+          filters.creatorPreference !== undefined)
+    );
+
+    if (normalizedQuery.length === 0 && !hasFilters) {
       return {
         items: [] as SearchFeedImage[],
         page,
@@ -2278,24 +2307,51 @@ export const galleryService = {
         ? options.mediaPreviewLimit
         : DEFAULT_SEARCH_MEDIA_PREVIEW_LIMIT;
 
-    const { total, items } = postRepository.searchVisiblePosts(
-      normalizedQuery,
-      page,
-      limit,
-      { mediaPreviewLimit: maxItemsPerPost }
-    );
+    let total = 0;
+    let items: ReturnType<typeof postRepository.searchVisiblePosts>['items'] = [];
+
+    if (hasFilters && filters) {
+      const discovery = workTagService.discoverVisiblePosts(filters);
+      if (normalizedQuery.length === 0) {
+        total = discovery.total;
+        const offset = (page - 1) * limit;
+        const pageIds = discovery.orderedPostIds.slice(offset, offset + limit);
+        items = postRepository.hydrateSearchPostsByIds(pageIds, { mediaPreviewLimit: maxItemsPerPost });
+      } else if (discovery.allowedPostIds.size > 0) {
+        const result = postRepository.searchVisiblePosts(normalizedQuery, page, limit, {
+          mediaPreviewLimit: maxItemsPerPost,
+          restrictToPostIds: discovery.allowedPostIds
+        });
+        total = result.total;
+        items = result.items;
+      }
+    } else {
+      const result = postRepository.searchVisiblePosts(normalizedQuery, page, limit, {
+        mediaPreviewLimit: maxItemsPerPost
+      });
+      total = result.total;
+      items = result.items;
+    }
+
+    const postIds = items.map((item) => item.id);
+    const tagsByPostId = workTagService.getActiveTagsForPosts(postIds);
+
     const mappedItems = mapFeedItems(items).map((mapped, index): SearchFeedImage => {
       const source = items[index];
       const mediaCount = source?.mediaCount ?? mapped.itemCount ?? 0;
       const imageCount = source?.imageCount ?? (mapped.mediaType === 'image' ? mediaCount : 0);
       const videoCount = source?.videoCount ?? (mapped.mediaType === 'video' ? mediaCount : 0);
       const hasVideo = source?.hasVideo ?? videoCount > 0;
+      const identity = workTagService.resolvePostWorkIdentity(mapped.id);
+      const workTags = tagsByPostId.get(mapped.id);
       const base: SearchFeedImage = {
         ...mapped,
         mediaCount,
         imageCount,
         videoCount,
-        hasVideo
+        hasVideo,
+        ...(identity ? { resolvedWorkId: identity.workId, resolvedCreatorId: identity.creatorId } : {}),
+        ...(workTags && workTags.length > 0 ? { workTags } : {})
       };
       if (source?.matchedMediaId !== undefined && source.matchedMediaIndex !== undefined) {
         return {
@@ -2681,7 +2737,18 @@ export const galleryService = {
       return null;
     }
 
-    return mapImageDetail(detail);
+    const mapped = mapImageDetail(detail);
+    const identity = workTagService.resolvePostWorkIdentity(post.id);
+    if (!identity) {
+      return mapped;
+    }
+    const workTags = workTagService.getTagsForWork(identity.workId).activeTags;
+    return {
+      ...mapped,
+      resolvedWorkId: identity.workId,
+      resolvedCreatorId: identity.creatorId,
+      workTags
+    };
   },
 
   getSharedImageDetail(id: number, mediaType?: MediaType, options: { isLegacyImageAlias?: boolean } = {}) {

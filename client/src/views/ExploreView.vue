@@ -5,10 +5,10 @@
     >
       <header
         class="flex items-center gap-3"
-        :class="hasActiveQuery ? 'max-w-[35rem]' : 'justify-center'"
+        :class="hasActiveSearchOrFilter ? 'max-w-[35rem]' : 'justify-center'"
       >
         <button
-          v-if="hasActiveQuery"
+          v-if="hasActiveSearchOrFilter"
           class="inline-flex h-11 w-11 items-center justify-center rounded-full border-0 bg-transparent p-0 text-muted transition-colors duration-150 hover:bg-surface-hover hover:text-text"
           type="button"
           :aria-label="t('explore.back')"
@@ -204,6 +204,14 @@
         </div>
       </header>
 
+      <ExploreFilterBar
+        v-if="!appStore.isLibraryUnavailable"
+        v-model="discoveryFilters"
+        :is-admin="authStore.isAdmin"
+        :has-text-query="hasActiveQuery"
+        @clear="clearDiscoveryFilters"
+      />
+
       <section
         v-if="appStore.isLibraryUnavailable"
         class="explore-view__message-card max-w-[35rem]"
@@ -214,8 +222,9 @@
         <p class="m-0 text-muted">{{ appStore.libraryUnavailableReason }}</p>
       </section>
 
-      <section v-else-if="hasActiveQuery" class="grid gap-5">
+      <section v-else-if="hasActiveSearchOrFilter" class="grid gap-5">
         <div
+          v-if="hasActiveQuery && !hasActiveFilters"
           class="explore-view__tabs flex flex-wrap gap-2"
           role="tablist"
           :aria-label="t('explore.tabsAria')"
@@ -412,14 +421,27 @@ import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 
 import Avatar from '../components/Avatar.vue';
+import ExploreFilterBar from '../components/ExploreFilterBar.vue';
 import ExploreGrid from '../components/ExploreGrid.vue';
 import InfiniteLoader from '../components/InfiniteLoader.vue';
 import { useAppStore } from '../stores/app';
+import { useAuthStore } from '../stores/auth';
 import { useCreatorReadingStore } from '../stores/creator-reading';
-import { useExploreStore } from '../stores/explore';
+import {
+  hasActiveExploreFilters,
+  serializeExploreFilters,
+  useExploreStore
+} from '../stores/explore';
 import { useFoldersStore } from '../stores/folders';
 import { useLikesStore } from '../stores/likes';
-import type { FolderSummary } from '../types/api';
+import { useWorkTagsStore } from '../stores/work-tags';
+import type {
+  ContentRating,
+  CreatorGalleryLabel,
+  FolderSummary,
+  WorkDiscoveryFilters,
+  WorkDiscoverySort
+} from '../types/api';
 import { findMatchedFolderAlias, searchFolders, rankExploreItems } from '../utils/explore';
 import { formatFolderTitle } from '../utils/folder-titles';
 import { buildLikedCountByFolder } from '../utils/home-recommendations';
@@ -430,10 +452,12 @@ const SEARCH_DEBOUNCE_MS = 180;
 const recentListboxId = 'explore-recent-searches-listbox';
 
 const appStore = useAppStore();
+const authStore = useAuthStore();
 const creatorReadingStore = useCreatorReadingStore();
 const exploreStore = useExploreStore();
 const foldersStore = useFoldersStore();
 const likesStore = useLikesStore();
+const workTagsStore = useWorkTagsStore();
 const route = useRoute();
 const router = useRouter();
 const { t, locale } = useI18n();
@@ -441,10 +465,15 @@ const { t, locale } = useI18n();
 const searchContainer = ref<HTMLElement | null>(null);
 const searchInput = ref<HTMLInputElement | null>(null);
 const searchQuery = ref(readRouteQueryValue(route.query.q));
+const discoveryFilters = ref<WorkDiscoveryFilters>(
+  parseDiscoveryFiltersFromRoute(route.query, authStore.isAdmin)
+);
 const isSearchActive = ref(searchQuery.value.trim().length > 0);
 const activeRecentIndex = ref(-1);
 const activeSearchTab = ref<SearchTab>(
-  searchQuery.value.trim().length > 0 ? parseSearchTab(route.query.tab) : 'media'
+  searchQuery.value.trim().length > 0 && !hasActiveExploreFilters(discoveryFilters.value)
+    ? parseSearchTab(route.query.tab)
+    : 'media'
 );
 
 let searchDebounceTimer: number | null = null;
@@ -455,15 +484,19 @@ const likedCountByFolder = computed(() =>
 );
 const trimmedSearchQuery = computed(() => searchQuery.value.trim());
 const hasActiveQuery = computed(() => trimmedSearchQuery.value.length > 0);
+const discoveryFilterKey = computed(() => serializeExploreFilters(discoveryFilters.value));
+const hasActiveFilters = computed(() => discoveryFilterKey.value.length > 0);
+const hasActiveSearchOrFilter = computed(() => hasActiveQuery.value || hasActiveFilters.value);
 const completedScanId = computed(() => appStore.stats?.scan.lastCompletedScan?.id ?? null);
 const searchDataGeneration = computed(() =>
-  `${creatorReadingStore.generation}:${completedScanId.value ?? 'none'}`
+  `${creatorReadingStore.generation}:${completedScanId.value ?? 'none'}:${workTagsStore.generation}`
 );
 const recentSearchQueries = computed(() => exploreStore.recentSearchQueries);
 const showRecentSearches = computed(
   () =>
     isSearchActive.value &&
     !hasActiveQuery.value &&
+    !hasActiveFilters.value &&
     recentSearchQueries.value.length > 0
 );
 const activeRecentOptionId = computed(() =>
@@ -533,7 +566,19 @@ function isExploreForegroundActive(): boolean {
 }
 
 watch(
-  () => [route.name, route.query.q, route.query.tab] as const,
+  () => [
+    route.name,
+    route.query.q,
+    route.query.tab,
+    route.query.tags,
+    route.query.tagExclude,
+    route.query.label,
+    route.query.rating,
+    route.query.hasVideo,
+    route.query.preference,
+    route.query.sort,
+    authStore.isAdmin
+  ] as const,
   ([_routeName, routeQuery, routeTab]) => {
     if (!isExploreRouteActive()) {
       return;
@@ -541,12 +586,18 @@ watch(
 
     const nextQuery = readRouteQueryValue(routeQuery);
     const hasRouteQuery = nextQuery.trim().length > 0;
+    const nextFilters = parseDiscoveryFiltersFromRoute(route.query, authStore.isAdmin);
+    const nextFiltersActive = hasActiveExploreFilters(nextFilters);
 
     if (nextQuery !== searchQuery.value) {
       searchQuery.value = nextQuery;
     }
 
-    const nextTab = hasRouteQuery ? parseSearchTab(routeTab) : 'media';
+    if (serializeExploreFilters(nextFilters) !== serializeExploreFilters(discoveryFilters.value)) {
+      discoveryFilters.value = nextFilters;
+    }
+
+    const nextTab = hasRouteQuery && !nextFiltersActive ? parseSearchTab(routeTab) : 'media';
     if (nextTab !== activeSearchTab.value) {
       activeSearchTab.value = nextTab;
     }
@@ -558,27 +609,31 @@ watch(
   { immediate: true }
 );
 
-watch([trimmedSearchQuery, activeSearchTab], ([query, tab]) => {
+watch([trimmedSearchQuery, activeSearchTab, discoveryFilterKey], ([query, tab, filterKey]) => {
   if (!isExploreRouteActive()) {
     return;
   }
 
   const currentQuery = readRouteQueryValue(route.query.q).trim();
+  const currentFilters = parseDiscoveryFiltersFromRoute(route.query, authStore.isAdmin);
+  const currentFilterKey = serializeExploreFilters(currentFilters);
   const currentTab =
-    currentQuery.length > 0 ? parseSearchTab(route.query.tab) : 'media';
-  const nextTab = query.length > 0 ? tab : 'media';
+    currentQuery.length > 0 && currentFilterKey.length === 0
+      ? parseSearchTab(route.query.tab)
+      : 'media';
+  const nextTab = query.length > 0 && filterKey.length === 0 ? tab : 'media';
 
-  if (currentQuery === query && currentTab === nextTab) {
+  if (currentQuery === query && currentTab === nextTab && currentFilterKey === filterKey) {
     return;
   }
 
-  const nextRouteQuery = {
+  const nextRouteQuery: Record<string, unknown> = {
     ...route.query
   };
 
   if (query.length > 0) {
     nextRouteQuery.q = query;
-    if (tab === 'folders') {
+    if (nextTab === 'folders') {
       nextRouteQuery.tab = 'folders';
     } else {
       delete nextRouteQuery.tab;
@@ -588,23 +643,46 @@ watch([trimmedSearchQuery, activeSearchTab], ([query, tab]) => {
     delete nextRouteQuery.tab;
   }
 
+  const filters = discoveryFilters.value;
+  if (filters.tags && filters.tags.length > 0) nextRouteQuery.tags = filters.tags.join(',');
+  else delete nextRouteQuery.tags;
+
+  if (filters.tagExclude && filters.tagExclude.length > 0) nextRouteQuery.tagExclude = filters.tagExclude.join(',');
+  else delete nextRouteQuery.tagExclude;
+
+  if (filters.label && filters.label.length > 0) nextRouteQuery.label = filters.label.join(',');
+  else delete nextRouteQuery.label;
+
+  if (filters.rating) nextRouteQuery.rating = filters.rating;
+  else delete nextRouteQuery.rating;
+
+  if (filters.hasVideo) nextRouteQuery.hasVideo = '1';
+  else delete nextRouteQuery.hasVideo;
+
+  if (authStore.isAdmin && filters.preference) nextRouteQuery.preference = filters.preference;
+  else delete nextRouteQuery.preference;
+
+  if (filters.sort && filters.sort !== 'newest' && query.length === 0) nextRouteQuery.sort = filters.sort;
+  else delete nextRouteQuery.sort;
+
   void router.replace({
     name: 'explore',
-    query: nextRouteQuery
+    query: nextRouteQuery as Record<string, string>
   });
 });
 
 watch(
-  [trimmedSearchQuery, activeSearchTab],
-  ([query, tab], previous) => {
-    const previousValue = previous?.[0] ?? '';
+  [trimmedSearchQuery, activeSearchTab, discoveryFilterKey],
+  ([query, tab, filterKey], previous) => {
+    const previousQuery = previous?.[0] ?? '';
+    const activeFilters = filterKey.length > 0 ? discoveryFilters.value : null;
 
     if (searchDebounceTimer !== null) {
       window.clearTimeout(searchDebounceTimer);
       searchDebounceTimer = null;
     }
 
-    if (query.length === 0) {
+    if (query.length === 0 && !activeFilters) {
       exploreStore.resetSearch();
       activeSearchTab.value = 'media';
 
@@ -614,7 +692,7 @@ watch(
         return;
       }
 
-      if (previousValue.length > 0) {
+      if (previousQuery.length > 0) {
         isSearchActive.value = recentSearchQueries.value.length > 0;
       }
 
@@ -622,33 +700,50 @@ watch(
     }
 
     suppressRecentOnNextEmpty = false;
-    isSearchActive.value = true;
+    if (query.length > 0) {
+      isSearchActive.value = true;
+    }
 
-    if (tab !== 'media') {
+    if (activeFilters && activeSearchTab.value !== 'media') {
+      activeSearchTab.value = 'media';
+    }
+
+    if (tab !== 'media' && !activeFilters) {
       return;
     }
 
-    if (exploreStore.canReuseSearch(query, searchDataGeneration.value)) {
+    const reusable = activeFilters
+      ? exploreStore.canReuseSearch(query, searchDataGeneration.value, activeFilters)
+      : exploreStore.canReuseSearch(query, searchDataGeneration.value);
+    if (reusable) {
       return;
     }
 
     searchDebounceTimer = window.setTimeout(() => {
-      void exploreStore.loadSearch(query, true, searchDataGeneration.value);
+      if (activeFilters) {
+        void exploreStore.loadSearch(query, true, searchDataGeneration.value, activeFilters);
+      } else {
+        void exploreStore.loadSearch(query, true, searchDataGeneration.value);
+      }
     }, SEARCH_DEBOUNCE_MS);
   },
   { immediate: true }
 );
 
 watch(
-  [() => creatorReadingStore.generation, completedScanId],
-  ([nextReadingGeneration, nextScanId], [previousReadingGeneration, previousScanId]) => {
+  [() => creatorReadingStore.generation, completedScanId, () => workTagsStore.generation],
+  (
+    [nextReadingGeneration, nextScanId, nextTagGeneration],
+    [previousReadingGeneration, previousScanId, previousTagGeneration]
+  ) => {
     const readingChanged = nextReadingGeneration !== previousReadingGeneration;
     const scanChanged = previousScanId !== null && nextScanId !== previousScanId;
-    if (!readingChanged && !scanChanged) {
+    const tagsChanged = nextTagGeneration !== previousTagGeneration;
+    if (!readingChanged && !scanChanged && !tagsChanged) {
       return;
     }
 
-    if (!hasActiveQuery.value || activeSearchTab.value !== 'media') {
+    if (!hasActiveSearchOrFilter.value || activeSearchTab.value !== 'media') {
       return;
     }
 
@@ -657,7 +752,16 @@ watch(
       searchDebounceTimer = null;
     }
 
-    void exploreStore.loadSearch(trimmedSearchQuery.value, true, searchDataGeneration.value);
+    if (hasActiveFilters.value) {
+      void exploreStore.loadSearch(
+        trimmedSearchQuery.value,
+        true,
+        searchDataGeneration.value,
+        discoveryFilters.value
+      );
+    } else {
+      void exploreStore.loadSearch(trimmedSearchQuery.value, true, searchDataGeneration.value);
+    }
   }
 );
 
@@ -806,6 +910,10 @@ async function clearRecentSearches() {
   searchInput.value?.focus();
 }
 
+function clearDiscoveryFilters() {
+  discoveryFilters.value = {};
+}
+
 async function closeSearch() {
   if (searchDebounceTimer !== null) {
     window.clearTimeout(searchDebounceTimer);
@@ -817,6 +925,7 @@ async function closeSearch() {
   }
 
   searchQuery.value = '';
+  discoveryFilters.value = {};
   activeSearchTab.value = 'media';
   dismissRecentPopover();
   exploreStore.resetSearch();
@@ -842,7 +951,7 @@ async function clearSearch() {
 }
 
 async function handleEscape() {
-  if (hasActiveQuery.value) {
+  if (hasActiveSearchOrFilter.value) {
     await closeSearch();
     return;
   }
@@ -913,7 +1022,15 @@ async function retrySearch() {
     window.clearTimeout(searchDebounceTimer);
     searchDebounceTimer = null;
   }
-  await exploreStore.retrySearch(trimmedSearchQuery.value, searchDataGeneration.value);
+  if (hasActiveFilters.value) {
+    await exploreStore.retrySearch(
+      trimmedSearchQuery.value,
+      searchDataGeneration.value,
+      discoveryFilters.value
+    );
+  } else {
+    await exploreStore.retrySearch(trimmedSearchQuery.value, searchDataGeneration.value);
+  }
 }
 
 function handleWindowKeydown(event: KeyboardEvent) {
@@ -925,7 +1042,7 @@ function handleWindowKeydown(event: KeyboardEvent) {
     return;
   }
 
-  if (!hasActiveQuery.value && !showRecentSearches.value) {
+  if (!hasActiveSearchOrFilter.value && !showRecentSearches.value) {
     return;
   }
 
@@ -986,6 +1103,54 @@ function readRouteQueryValue(value: unknown): string {
 
 function parseSearchTab(value: unknown): SearchTab {
   return readRouteQueryValue(value) === 'folders' ? 'folders' : 'media';
+}
+
+function parseCommaList(value: unknown): string[] {
+  const raw = readRouteQueryValue(value);
+  if (!raw) return [];
+  return [...new Set(raw.split(',').map((item) => item.trim()).filter(Boolean))];
+}
+
+function parseDiscoveryFiltersFromRoute(
+  query: Record<string, unknown>,
+  isAdmin: boolean
+): WorkDiscoveryFilters {
+  const next: WorkDiscoveryFilters = {};
+  const tags = parseCommaList(query.tags);
+  if (tags.length > 0) next.tags = tags;
+
+  const tagExclude = parseCommaList(query.tagExclude);
+  if (tagExclude.length > 0) next.tagExclude = tagExclude;
+
+  const validLabels = new Set<CreatorGalleryLabel>(['cosplay', 'portrait', 'selfie', 'fuliji']);
+  const labels = parseCommaList(query.label).filter((item): item is CreatorGalleryLabel =>
+    validLabels.has(item as CreatorGalleryLabel)
+  );
+  if (labels.length > 0) next.label = labels;
+
+  const rating = readRouteQueryValue(query.rating);
+  if (rating === 'R15' || rating === 'R18') {
+    next.rating = rating as ContentRating;
+  }
+
+  const hasVideo = readRouteQueryValue(query.hasVideo).toLowerCase();
+  if (hasVideo === '1' || hasVideo === 'true') {
+    next.hasVideo = true;
+  }
+
+  if (isAdmin) {
+    const pref = readRouteQueryValue(query.preference);
+    if (pref === 'liked' || pref === 'kept') {
+      next.preference = pref;
+    }
+  }
+
+  const sort = readRouteQueryValue(query.sort);
+  if (sort === 'oldest' || sort === 'media_count_desc') {
+    next.sort = sort as WorkDiscoverySort;
+  }
+
+  return next;
 }
 </script>
 

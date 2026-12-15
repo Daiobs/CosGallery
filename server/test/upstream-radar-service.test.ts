@@ -86,6 +86,16 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
       db.close();
     }
 
+    // Roll back migrations down to 000040 (exclusive) so 000040 and 000039 are tested cleanly regardless of newer migrations.
+    const allMigrationFiles = (await fs.readdir(migrationsDir)).filter((f) => f.endsWith('.sql')).sort();
+    const newerThan040 = allMigrationFiles.filter((f) => f.slice(0, 6) > '000040');
+    for (let i = 0; i < newerThan040.length; i += 1) {
+      const downNewer = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'], {
+        encoding: 'utf8'
+      });
+      expect(downNewer.status, downNewer.stderr).toBe(0);
+    }
+
     const down040 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'], {
       encoding: 'utf8'
     });

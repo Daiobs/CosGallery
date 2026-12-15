@@ -1,6 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 
 import { normalizeCreatorIdentity } from '../utils/creator-identity.js';
+import { normalizeWorkTagText } from '../utils/work-tag-normalization.js';
+import { getVisibleWorkPostProjection } from '../services/work-tag-projection.js';
 import { tableExists } from './schema-compat.js';
 import {
   buildUniqueLegacyPostIdSubquerySql,
@@ -23,6 +25,7 @@ export interface SearchMatchedMember {
 interface SearchDependencies {
   database: DatabaseSync;
   visiblePostWhereSql: string;
+  restrictToPostIds?: ReadonlySet<number>;
 }
 
 interface CreatorOwnerInfo {
@@ -853,13 +856,166 @@ function computeBestImageRankStreamingSql(
   return bestImageRankByPost;
 }
 
+function findWorkTagMatchedPostIds(database: DatabaseSync, token: string): Set<number> {
+  const matched = new Set<number>();
+  if (
+    !tableExists(database, 'work_tags') ||
+    !tableExists(database, 'work_tag_definitions') ||
+    !tableExists(database, 'work_tag_aliases')
+  ) {
+    return matched;
+  }
+  const normalizedToken = normalizeWorkTagText(token);
+  if (!normalizedToken) {
+    return matched;
+  }
+  const likeNormalized = toContainsLike(normalizedToken);
+  const likeRaw = toContainsLike(token);
+  const tagRows = database
+    .prepare(
+      `SELECT DISTINCT id AS tagId
+       FROM work_tag_definitions
+       WHERE normalized_name LIKE ? ESCAPE '\\'
+          OR LOWER(display_name) LIKE ? ESCAPE '\\'
+          OR LOWER(slug) LIKE ? ESCAPE '\\'
+       UNION
+       SELECT DISTINCT tag_id AS tagId
+       FROM work_tag_aliases
+       WHERE is_enabled = 1
+         AND (normalized_alias LIKE ? ESCAPE '\\' OR LOWER(alias) LIKE ? ESCAPE '\\')`
+    )
+    .all(likeNormalized, likeRaw, likeRaw, likeNormalized, likeRaw) as Array<{ tagId: number }>;
+  if (tagRows.length === 0) {
+    return matched;
+  }
+  const projection = getVisibleWorkPostProjection(database);
+  if (projection.workToPostIds.size === 0) {
+    return matched;
+  }
+  const workRows = database
+    .prepare(
+      `SELECT DISTINCT work_id AS workId
+       FROM work_tags
+       WHERE status = 'active'
+         AND tag_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))`
+    )
+    .all(JSON.stringify(tagRows.map((row) => Number(row.tagId)))) as Array<{ workId: number }>;
+  for (const row of workRows) {
+    const postIds = projection.workToPostIds.get(Number(row.workId));
+    if (!postIds) continue;
+    for (const postId of postIds) {
+      matched.add(postId);
+    }
+  }
+  return matched;
+}
+
+function loadLinkedWorkTagTermsForPosts(
+  database: DatabaseSync,
+  postRows: ReadonlyArray<{ postId: number }>
+): Map<number, Array<{ displayLc: string; normalized: string; slugLc: string }>> {
+  const result = new Map<number, Array<{ displayLc: string; normalized: string; slugLc: string }>>();
+  if (
+    postRows.length === 0 ||
+    !tableExists(database, 'work_tags') ||
+    !tableExists(database, 'work_tag_definitions') ||
+    !tableExists(database, 'work_tag_aliases')
+  ) {
+    return result;
+  }
+  const projection = getVisibleWorkPostProjection(database);
+  const workIds: number[] = [];
+  const postToWorkId = new Map<number, number>();
+  for (const row of postRows) {
+    const resolved = projection.postToWork.get(row.postId);
+    if (resolved) {
+      postToWorkId.set(row.postId, resolved.workId);
+      workIds.push(resolved.workId);
+    }
+  }
+  const uniqueWorkIds = [...new Set(workIds)];
+  if (uniqueWorkIds.length === 0) {
+    return result;
+  }
+
+  const tagRows = database
+    .prepare(
+      `SELECT
+         wt.work_id AS workId,
+         d.id AS tagId,
+         LOWER(d.display_name) AS displayLc,
+         d.normalized_name AS normalized,
+         LOWER(d.slug) AS slugLc
+       FROM work_tags wt
+       INNER JOIN work_tag_definitions d ON d.id = wt.tag_id
+       WHERE wt.status = 'active'
+         AND wt.work_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))`
+    )
+    .all(JSON.stringify(uniqueWorkIds)) as Array<{
+    workId: number;
+    tagId: number;
+    displayLc: string;
+    normalized: string;
+    slugLc: string;
+  }>;
+  if (tagRows.length === 0) {
+    return result;
+  }
+
+  const uniqueTagIds = [...new Set(tagRows.map((row) => Number(row.tagId)))];
+  const aliasesByTagId = new Map<number, Array<{ aliasLc: string; normalizedAlias: string }>>();
+  const aliasRows = database
+    .prepare(
+      `SELECT tag_id AS tagId, LOWER(alias) AS aliasLc, normalized_alias AS normalizedAlias
+       FROM work_tag_aliases
+       WHERE is_enabled = 1
+         AND tag_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))`
+    )
+    .all(JSON.stringify(uniqueTagIds)) as Array<{
+    tagId: number;
+    aliasLc: string;
+    normalizedAlias: string;
+  }>;
+  for (const row of aliasRows) {
+    const tid = Number(row.tagId);
+    const list = aliasesByTagId.get(tid) ?? [];
+    list.push({ aliasLc: row.aliasLc, normalizedAlias: row.normalizedAlias });
+    aliasesByTagId.set(tid, list);
+  }
+
+  const termsByWorkId = new Map<number, Array<{ displayLc: string; normalized: string; slugLc: string }>>();
+  for (const row of tagRows) {
+    const wid = Number(row.workId);
+    const list = termsByWorkId.get(wid) ?? [];
+    list.push({ displayLc: row.displayLc, normalized: row.normalized, slugLc: row.slugLc });
+    const aliases = aliasesByTagId.get(Number(row.tagId));
+    if (aliases) {
+      for (const alias of aliases) {
+        list.push({ displayLc: alias.aliasLc, normalized: alias.normalizedAlias, slugLc: '' });
+      }
+    }
+    termsByWorkId.set(wid, list);
+  }
+
+  for (const [postId, workId] of postToWorkId) {
+    const terms = termsByWorkId.get(workId);
+    if (terms && terms.length > 0) {
+      result.set(postId, terms);
+    }
+  }
+  return result;
+}
+
 export function searchVisiblePostMatches(
   query: string,
   deps: SearchDependencies
 ): MediaSearchMatch[] {
-  const { database, visiblePostWhereSql } = deps;
+  const { database, visiblePostWhereSql, restrictToPostIds } = deps;
   const normalizedQuery = normalizeSearchQuery(query);
   if (normalizedQuery.length === 0) {
+    return [];
+  }
+  if (restrictToPostIds && restrictToPostIds.size === 0) {
     return [];
   }
 
@@ -867,8 +1023,10 @@ export function searchVisiblePostMatches(
   const uniqueOwnerByFolderId = loadUniqueFolderOwners(database);
   const tokenIdentityTerms = normalizedTokens.map((token) => normalizeCreatorIdentity(token));
   const queryIdentityTerm = normalizeCreatorIdentity(normalizedQuery);
+  const queryTagTerm = normalizeWorkTagText(normalizedQuery);
+  const tokenTagTerms = normalizedTokens.map((token) => normalizeWorkTagText(token));
 
-  let candidatePostIds: Set<number> | null = null;
+  let candidatePostIds: Set<number> | null = restrictToPostIds ? new Set(restrictToPostIds) : null;
   const anyImageMatchedPostIds = new Set<number>();
   const exifMatchedTokenIndices = new Set<number>();
   let singlePassFilenameRankByPost: Map<number, number> | null = null;
@@ -936,6 +1094,11 @@ export function searchVisiblePostMatches(
 
     // 1c. Work display title matches.
     for (const postId of findWorkDisplayTitlePostIds(database, token, uniqueOwnerByFolderId)) {
+      tokenPostIds.add(postId);
+    }
+
+    // 1c-2. Work namespace tag & alias matches.
+    for (const postId of findWorkTagMatchedPostIds(database, token)) {
       tokenPostIds.add(postId);
     }
 
@@ -1019,6 +1182,7 @@ export function searchVisiblePostMatches(
     postRows,
     uniqueOwnerByFolderId
   );
+  const workTagTermsByPostId = loadLinkedWorkTagTermsForPosts(database, postRows);
 
   // Compute exact post-level rank and determine which posts need per-image inspection.
   const postState = new Map<
@@ -1035,6 +1199,7 @@ export function searchVisiblePostMatches(
   for (const row of postRows) {
     const owner = uniqueOwnerByFolderId.get(row.folderId);
     const workTitles = workTitlesByPostId.get(row.postId) ?? [];
+    const workTagTerms = workTagTermsByPostId.get(row.postId) ?? [];
 
     let postRank = 0;
     postRank += tieredScore(row.captionLc, normalizedQuery, [250, 190, 150]);
@@ -1053,6 +1218,36 @@ export function searchVisiblePostMatches(
         else if (title.includes(normalizedQuery)) workContains = true;
       }
       postRank += workExact ? 250 : workPrefix ? 190 : workContains ? 150 : 0;
+    }
+
+    if (workTagTerms.length > 0) {
+      let tagExact = false;
+      let tagPrefix = false;
+      let tagContains = false;
+      for (const term of workTagTerms) {
+        if (
+          term.displayLc === normalizedQuery ||
+          term.slugLc === normalizedQuery ||
+          (queryTagTerm.length > 0 && term.normalized === queryTagTerm)
+        ) {
+          tagExact = true;
+          break;
+        }
+        if (
+          term.displayLc.startsWith(normalizedQuery) ||
+          term.slugLc.startsWith(normalizedQuery) ||
+          (queryTagTerm.length > 0 && term.normalized.startsWith(queryTagTerm))
+        ) {
+          tagPrefix = true;
+        } else if (
+          term.displayLc.includes(normalizedQuery) ||
+          term.slugLc.includes(normalizedQuery) ||
+          (queryTagTerm.length > 0 && term.normalized.includes(queryTagTerm))
+        ) {
+          tagContains = true;
+        }
+      }
+      postRank += tagExact ? 210 : tagPrefix ? 150 : tagContains ? 110 : 0;
     }
 
     if (owner) {
@@ -1087,6 +1282,7 @@ export function searchVisiblePostMatches(
     for (let i = 0; i < normalizedTokens.length; i += 1) {
       const token = normalizedTokens[i]!;
       const identityTerm = tokenIdentityTerms[i]!;
+      const tagTerm = tokenTagTerms[i]!;
       let matched = false;
       if (row.captionLc.includes(token)) { postRank += 20; matched = true; }
       if (row.folderNameLc.includes(token)) { postRank += 12; matched = true; }
@@ -1094,6 +1290,17 @@ export function searchVisiblePostMatches(
       if (row.folderPathLc.includes(token)) { postRank += 8; matched = true; }
       if (row.sourcePathLc.includes(token)) { postRank += 8; matched = true; }
       if (workTitles.some((title) => title.includes(token))) { postRank += 20; matched = true; }
+      if (
+        workTagTerms.some(
+          (term) =>
+            term.displayLc.includes(token) ||
+            term.slugLc.includes(token) ||
+            (tagTerm.length > 0 && term.normalized.includes(tagTerm))
+        )
+      ) {
+        postRank += 22;
+        matched = true;
+      }
       if (owner && matchesTermMode(owner.canonicalNameLc, owner.normalizedName, token, identityTerm, 'contains')) {
         postRank += 15;
         matched = true;

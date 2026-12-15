@@ -39,7 +39,7 @@ describe('global controlled creator deletion', () => {
     const preview = service.deletionPreview(id);
     expect(preview).toMatchObject({ eligible: true, removableAliases: 1, removalScope: [
       { kind: 'aliases', count: 1 }, { kind: 'galleryLabels', count: 0 }, { kind: 'sources', count: 1 }, { kind: 'collections', count: 1 },
-      { kind: 'sourceWorks', count: 1 }, { kind: 'works', count: 1 }
+      { kind: 'sourceWorks', count: 1 }, { kind: 'works', count: 1 }, { kind: 'workTags', count: 0 }
     ] });
     service.deleteUnusedManualCreator(id, confirm());
     const audit = db.prepare('SELECT * FROM creator_deletion_audits').get()!;

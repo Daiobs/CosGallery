@@ -1,8 +1,40 @@
 import { defineStore } from 'pinia';
 
 import { fetchFeed, fetchFeedSearch } from '../api/gallery';
-import type { FeedItem } from '../types/api';
+import type { FeedItem, WorkDiscoveryFilters } from '../types/api';
 import { updateCaptionInItems } from '../utils/caption';
+
+export function hasActiveExploreFilters(filters?: WorkDiscoveryFilters | null): boolean {
+  if (!filters) {
+    return false;
+  }
+  return Boolean(
+    (filters.tags && filters.tags.length > 0) ||
+      (filters.tagAny && filters.tagAny.length > 0) ||
+      (filters.tagExclude && filters.tagExclude.length > 0) ||
+      (filters.label && filters.label.length > 0) ||
+      filters.rating !== undefined ||
+      filters.hasVideo !== undefined ||
+      filters.preference !== undefined
+  );
+}
+
+export function serializeExploreFilters(filters?: WorkDiscoveryFilters | null): string {
+  if (!hasActiveExploreFilters(filters) || !filters) {
+    return '';
+  }
+  const normalized = {
+    tags: filters.tags ? [...filters.tags].sort() : [],
+    tagAny: filters.tagAny ? [...filters.tagAny].sort() : [],
+    tagExclude: filters.tagExclude ? [...filters.tagExclude].sort() : [],
+    label: filters.label ? [...filters.label].sort() : [],
+    rating: filters.rating ?? null,
+    hasVideo: filters.hasVideo ?? null,
+    preference: filters.preference ?? null,
+    sort: filters.sort && filters.sort !== 'newest' ? filters.sort : 'newest'
+  };
+  return JSON.stringify(normalized);
+}
 
 interface ExploreState {
   items: FeedItem[];
@@ -16,6 +48,8 @@ interface ExploreState {
   recentSearchQueries: string[];
   recentSearchesInitialized: boolean;
   searchQuery: string;
+  searchFilters: WorkDiscoveryFilters | null;
+  searchFilterKey: string;
   searchItems: FeedItem[];
   searchPage: number;
   searchLimit: number;
@@ -111,6 +145,8 @@ export const useExploreStore = defineStore('explore', {
     recentSearchQueries: [],
     recentSearchesInitialized: false,
     searchQuery: '',
+    searchFilters: null,
+    searchFilterKey: '',
     searchItems: [],
     searchPage: 1,
     searchLimit: 30,
@@ -136,6 +172,8 @@ export const useExploreStore = defineStore('explore', {
     resetSearch() {
       this.searchRequestToken += 1;
       this.searchQuery = '';
+      this.searchFilters = null;
+      this.searchFilterKey = '';
       this.searchItems = [];
       this.searchPage = 1;
       this.searchHasMore = false;
@@ -275,30 +313,44 @@ export const useExploreStore = defineStore('explore', {
       }
     },
 
-    canReuseSearch(query: string, dataGeneration: string | null = null): boolean {
+    canReuseSearch(
+      query: string,
+      dataGeneration: string | null = null,
+      filters?: WorkDiscoveryFilters | null
+    ): boolean {
       const normalizedQuery = query.trim();
-      if (normalizedQuery.length === 0) {
+      const filterKey = serializeExploreFilters(filters);
+      if (normalizedQuery.length === 0 && filterKey.length === 0) {
         return false;
       }
 
       return (
         this.searchQuery === normalizedQuery &&
+        this.searchFilterKey === filterKey &&
         this.searchInitialized &&
         this.searchError === null &&
         this.searchDataGeneration === dataGeneration
       );
     },
 
-    startSearch(query: string, dataGeneration: string | null = null) {
+    startSearch(
+      query: string,
+      dataGeneration: string | null = null,
+      filters?: WorkDiscoveryFilters | null
+    ) {
       const normalizedQuery = query.trim();
+      const activeFilters = hasActiveExploreFilters(filters) && filters ? { ...filters } : null;
+      const filterKey = serializeExploreFilters(activeFilters);
 
-      if (normalizedQuery.length === 0) {
+      if (normalizedQuery.length === 0 && filterKey.length === 0) {
         this.resetSearch();
         return;
       }
 
       this.searchRequestToken += 1;
       this.searchQuery = normalizedQuery;
+      this.searchFilters = activeFilters;
+      this.searchFilterKey = filterKey;
       this.searchItems = [];
       this.searchPage = 1;
       this.searchHasMore = true;
@@ -308,19 +360,25 @@ export const useExploreStore = defineStore('explore', {
       this.searchDataGeneration = dataGeneration;
     },
 
-    async loadSearch(query: string, force = false, dataGeneration: string | null = null) {
+    async loadSearch(
+      query: string,
+      force = false,
+      dataGeneration: string | null = null,
+      filters?: WorkDiscoveryFilters | null
+    ) {
       const normalizedQuery = query.trim();
+      const activeFilters = hasActiveExploreFilters(filters) && filters ? { ...filters } : null;
 
-      if (normalizedQuery.length === 0) {
+      if (normalizedQuery.length === 0 && !activeFilters) {
         this.resetSearch();
         return;
       }
 
-      if (!force && this.canReuseSearch(normalizedQuery, dataGeneration)) {
+      if (!force && this.canReuseSearch(normalizedQuery, dataGeneration, activeFilters)) {
         return;
       }
 
-      this.startSearch(normalizedQuery, dataGeneration);
+      this.startSearch(normalizedQuery, dataGeneration, activeFilters);
       await this.loadMoreSearch();
     },
 
@@ -328,23 +386,28 @@ export const useExploreStore = defineStore('explore', {
       if (
         this.searchLoading ||
         !this.searchHasMore ||
-        this.searchQuery.length === 0
+        (this.searchQuery.length === 0 && this.searchFilterKey.length === 0)
       ) {
         return;
       }
 
       const requestToken = this.searchRequestToken;
       const query = this.searchQuery;
+      const filterKey = this.searchFilterKey;
+      const filters = this.searchFilters;
       const page = this.searchPage;
 
       this.searchLoading = true;
       this.searchError = null;
 
       try {
-        const payload = await fetchFeedSearch(query, page, this.searchLimit);
+        const payload = filters
+          ? await fetchFeedSearch(query, page, this.searchLimit, filters)
+          : await fetchFeedSearch(query, page, this.searchLimit);
         if (
           requestToken !== this.searchRequestToken ||
           query !== this.searchQuery ||
+          filterKey !== this.searchFilterKey ||
           page !== this.searchPage
         ) {
           return;
@@ -358,6 +421,7 @@ export const useExploreStore = defineStore('explore', {
         if (
           requestToken !== this.searchRequestToken ||
           query !== this.searchQuery ||
+          filterKey !== this.searchFilterKey ||
           page !== this.searchPage
         ) {
           return;
@@ -374,12 +438,22 @@ export const useExploreStore = defineStore('explore', {
       }
     },
 
-    async retrySearch(query?: string, dataGeneration?: string | null) {
+    async retrySearch(
+      query?: string,
+      dataGeneration?: string | null,
+      filters?: WorkDiscoveryFilters | null
+    ) {
       if (this.searchLoading) return;
       const retryQuery = query ?? this.searchQuery;
+      const nextFilters = filters === undefined ? this.searchFilters : filters;
+      const nextFilterKey = serializeExploreFilters(nextFilters);
       const nextGeneration = dataGeneration === undefined ? this.searchDataGeneration : dataGeneration;
-      if (retryQuery.trim() !== this.searchQuery || nextGeneration !== this.searchDataGeneration) {
-        await this.loadSearch(retryQuery, true, nextGeneration);
+      if (
+        retryQuery.trim() !== this.searchQuery ||
+        nextFilterKey !== this.searchFilterKey ||
+        nextGeneration !== this.searchDataGeneration
+      ) {
+        await this.loadSearch(retryQuery, true, nextGeneration, nextFilters);
         return;
       }
       if (!this.searchError) return;

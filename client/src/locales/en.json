@@ -1870,5 +1870,51 @@
     "mediaDisabledHint": "Storage volume is paused for sync and writes.",
     "mediaBlockedHint": "Storage volume identity check blocked access.",
     "rebuildBlockedOfflineVolumes": "Full library rebuild requires all enabled volumes to be online."
+  },
+  "workTags": {
+    "sectionAria": "Work tags",
+    "emptyEditable": "No tags yet",
+    "addTag": "Add tag",
+    "pinnedToggle": "Pinned tags",
+    "pinnedEmpty": "Pin frequent tags from the picker for 1-click tagging.",
+    "searchPlaceholder": "Search or create tag...",
+    "createAndAttach": "Create & attach “{name}”",
+    "noMatches": "No matching tags",
+    "removeAria": "Remove tag {name}",
+    "removeAutoTitle": "Remove tag (will not be re-added by auto-tagging)",
+    "pinTag": "Pin to quick bar",
+    "unpinTag": "Unpin from quick bar",
+    "manageOnWorkPage": "Manage tags on work page",
+    "actionError": "Unable to update work tags.",
+    "namespaces": {
+      "all": "All",
+      "ip": "IP",
+      "character": "Character",
+      "costume": "Costume",
+      "theme": "Theme",
+      "general": "General"
+    }
+  },
+  "exploreFilters": {
+    "toggle": "Filters",
+    "clearAll": "Clear filters",
+    "panelAria": "Multi-dimensional work filters",
+    "tagsLabel": "Work tags",
+    "tagSearchPlaceholder": "Filter tags by name or alias...",
+    "tagExcludePrefix": "Exclude",
+    "includeAction": "Include",
+    "excludeAction": "Exclude",
+    "categoryLabel": "Creator category",
+    "ratingLabel": "Rating",
+    "videoOnly": "With video",
+    "preferenceLabel": "Creator preference",
+    "preferenceLiked": "Liked",
+    "preferenceKept": "Kept",
+    "sortLabel": "Sort",
+    "sortNewest": "Newest",
+    "sortOldest": "Oldest",
+    "sortMediaCount": "Most items",
+    "anyOption": "Any",
+    "noTagsYet": "No work tags available yet."
   }
 }

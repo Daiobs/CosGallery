@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { tableExists } from '../db/schema-compat.js';
 import { normalizeCreatorIdentity } from '../utils/creator-identity.js';
 import { LOCAL_ADMISSION_LOCK_KEY } from './local-admission-lock.js';
 
@@ -26,7 +27,8 @@ const labels: Record<string, string> = {
   source_evidence_identity_decisions: '来源归属决定', source_evidence_admission_links: '来源接纳关联',
   upstream_subscriptions: '上游更新订阅', upstream_catalog_entries: '上游更新快照条目',
   upstream_collection_deliveries: '上游合集分享档案缓存', upstream_staging_batches: '上游多源暂存批次',
-  upstream_staging_tasks: '上游多源暂存任务', upstream_unpack_jobs: '上游安全解包记录'
+  upstream_staging_tasks: '上游多源暂存任务', upstream_unpack_jobs: '上游安全解包记录',
+  work_tags: '作品命名空间标签', smart_collections: '智能动态合集'
 };
 const normalizedKey = (key: string) => key.replaceAll('_', '').toLowerCase();
 
@@ -41,7 +43,11 @@ export function creatorDeletionRows(db: DatabaseSync, id: number): Record<string
     archive_catalog_collections: db.prepare('SELECT * FROM archive_catalog_collections WHERE creator_id=? ORDER BY id').all(id),
     archive_catalog_works: db.prepare('SELECT * FROM archive_catalog_works WHERE creator_id=? ORDER BY id').all(id),
     archive_catalog_source_works: db.prepare(`SELECT sw.* FROM archive_catalog_source_works sw
-      JOIN archive_catalog_collections c ON c.id=sw.collection_id WHERE c.creator_id=? ORDER BY sw.id`).all(id)
+      JOIN archive_catalog_collections c ON c.id=sw.collection_id WHERE c.creator_id=? ORDER BY sw.id`).all(id),
+    work_tags: tableExists(db, 'work_tags')
+      ? db.prepare(`SELECT wt.* FROM work_tags wt
+        JOIN archive_catalog_works w ON w.id=wt.work_id WHERE w.creator_id=? ORDER BY wt.work_id,wt.tag_id`).all(id)
+      : []
   };
 }
 
@@ -146,7 +152,10 @@ export function inspectCreatorDeletion(db: DatabaseSync, id: number): CreatorDel
     archive_catalog_creator_sources: 'creator_id=?',
     archive_catalog_collections: 'creator_id=?',
     archive_catalog_works: 'creator_id=?',
-    archive_catalog_source_works: 'collection_id IN (SELECT id FROM archive_catalog_collections WHERE creator_id=?)'
+    archive_catalog_source_works: 'collection_id IN (SELECT id FROM archive_catalog_collections WHERE creator_id=?)',
+    ...(tableExists(db, 'work_tags')
+      ? { work_tags: 'work_id IN (SELECT id FROM archive_catalog_works WHERE creator_id=?)' }
+      : {})
   };
   const softTargets: Record<string, string> = {
     workid: 'archive_catalog_works', targetworkid: 'archive_catalog_works',
@@ -265,7 +274,8 @@ export function inspectCreatorDeletion(db: DatabaseSync, id: number): CreatorDel
       { kind: 'sources', label: '来源身份', count: rows.archive_catalog_creator_sources.length },
       { kind: 'collections', label: '来源合集', count: rows.archive_catalog_collections.length },
       { kind: 'sourceWorks', label: '来源作品记录', count: sourceWorks.length },
-      { kind: 'works', label: '纯来源独立作品', count: works.length }
+      { kind: 'works', label: '纯来源独立作品', count: works.length },
+      { kind: 'workTags', label: '作品标签', count: rows.work_tags.length }
     ],
     confirmationToken: createHash('sha256').update(JSON.stringify(rows)).digest('hex')
   };

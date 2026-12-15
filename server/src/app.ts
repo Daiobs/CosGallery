@@ -7,6 +7,7 @@ import { CatalogReconcileSafetyError } from './services/archive-catalog-service.
 
 import { appConfig, repositoryRoot } from './config/env.js';
 import { DatabaseOpenGuardError, isStoragePersistentWritable } from './db/database-open-guard.js';
+import { WorkTagServiceError } from './services/work-tag-service.js';
 import { requireApiAuthentication, requireMediaAuthentication } from './middleware/auth-protection.js';
 import { requireTrustedMutationRequest } from './middleware/csrf-protection.js';
 import { createAllowedRequestHost } from './middleware/request-host.js';
@@ -190,7 +191,9 @@ export function createApp() {
                     : error instanceof CreatorVolumeInvariantError
                       ? { status: error.status, code: error.code, message: error.message }
                       : error instanceof DatabaseOpenGuardError
-                    ? { status: error.status, code: 'DATABASE_UNAVAILABLE', message: 'Persistent database is unavailable.' } : null));
+                    ? { status: error.status, code: 'DATABASE_UNAVAILABLE', message: 'Persistent database is unavailable.' }
+                    : error instanceof WorkTagServiceError
+                      ? { status: error.status, code: error.code, message: error.message } : null));
 
   return app;
 }

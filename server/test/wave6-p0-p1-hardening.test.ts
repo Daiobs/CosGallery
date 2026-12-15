@@ -1064,43 +1064,18 @@ describe.sequential('Wave 6 P0 + P1 Multi-Volume Reliability & Performance Harde
     await fs.copyFile(path.join(env.dirs.DB_DIR, 'gallery.sqlite'), rollbackDbCopy);
     const dbmateUrl = `sqlite:${pathToFileURL(rollbackDbCopy).pathname.replace(/^\/([A-Za-z]:)/, '$1')}`;
     const dbmateBin = resolveBinary();
-    // Roll back 000040, 000039, 000038, 000037, 000036, then 000035 via dbmate down, then re-apply all via dbmate up
-    const down40Res = spawnSync(
-      dbmateBin,
-      ['--url', dbmateUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'],
-      { encoding: 'utf8' }
-    );
-    expect(down40Res.status).toBe(0);
-    const down39Res = spawnSync(
-      dbmateBin,
-      ['--url', dbmateUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'],
-      { encoding: 'utf8' }
-    );
-    expect(down39Res.status).toBe(0);
-    const down38Res = spawnSync(
-      dbmateBin,
-      ['--url', dbmateUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'],
-      { encoding: 'utf8' }
-    );
-    expect(down38Res.status).toBe(0);
-    const down37Res = spawnSync(
-      dbmateBin,
-      ['--url', dbmateUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'],
-      { encoding: 'utf8' }
-    );
-    expect(down37Res.status).toBe(0);
-    const down36Res = spawnSync(
-      dbmateBin,
-      ['--url', dbmateUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'],
-      { encoding: 'utf8' }
-    );
-    expect(down36Res.status).toBe(0);
-    const downRes = spawnSync(
-      dbmateBin,
-      ['--url', dbmateUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'],
-      { encoding: 'utf8' }
-    );
-    expect(downRes.status).toBe(0);
+    // Dynamically roll back all migrations from latest down through 000035, then re-apply all via dbmate up.
+    const rollbackCount = (await fs.readdir(migrationsDir))
+      .filter((f) => f.endsWith('.sql') && f.slice(0, 6) >= '000035')
+      .length;
+    for (let i = 0; i < rollbackCount; i += 1) {
+      const downStepRes = spawnSync(
+        dbmateBin,
+        ['--url', dbmateUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'],
+        { encoding: 'utf8' }
+      );
+      expect(downStepRes.status).toBe(0);
+    }
     const checkDownDb = new DatabaseSync(rollbackDbCopy);
     try {
       expect(

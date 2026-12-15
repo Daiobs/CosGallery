@@ -46,8 +46,11 @@ describe.sequential('Post-PR34 Autonomous RSI regressions (Clues A, C, D, F + Ho
     // 1. Apply 000001..000037 first, then seed a collection with primitive stringified entry before 000038
     const through037 = path.join(root, 'mig-037');
     await fs.cp(migrationsDir, through037, { recursive: true });
-    await fs.rm(path.join(through037, '000038_post_pr34_rsi_json_safety_and_indexes.sql'));
-    await fs.rm(path.join(through037, '000039_upstream_update_radar.sql'));
+    for (const file of await fs.readdir(through037)) {
+      if (file.endsWith('.sql') && file.slice(0, 6) > '000037') {
+        await fs.rm(path.join(through037, file));
+      }
+    }
     const up37 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through037, '--no-dump-schema', 'up'], {
       encoding: 'utf8'
     });
@@ -201,14 +204,15 @@ describe.sequential('Post-PR34 Autonomous RSI regressions (Clues A, C, D, F + Ho
       db.close();
     }
 
-    const down39 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'], {
-      encoding: 'utf8'
-    });
-    expect(down39.status).toBe(0);
-    const down38 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'], {
-      encoding: 'utf8'
-    });
-    expect(down38.status).toBe(0);
+    const downCountThrough038 = (await fs.readdir(migrationsDir))
+      .filter((file) => file.endsWith('.sql') && file.slice(0, 6) >= '000038')
+      .length;
+    for (let i = 0; i < downCountThrough038; i += 1) {
+      const downStep = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'], {
+        encoding: 'utf8'
+      });
+      expect(downStep.status).toBe(0);
+    }
 
     // Red-Team P2-3: after 000038 -- migrate:down, hardened triggers MUST remain safe for updates containing primitive entries
     db = new DatabaseSync(dbPath);

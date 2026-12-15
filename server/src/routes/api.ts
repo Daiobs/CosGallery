@@ -20,6 +20,9 @@ import { ArchiveCatalogQueryService } from '../services/archive-catalog-query-se
 import { CatalogReconcileSafetyError } from '../services/archive-catalog-service.js';
 import { ManagedCreatorError, ManagedCreatorService, managedFolderRatingSchema } from '../services/managed-creator-service.js';
 import { CreatorGalleryLabelService, galleryLabelSchema } from '../services/creator-gallery-label-service.js';
+import { WORK_TAG_NAMESPACES } from '../utils/work-tag-normalization.js';
+import { WorkTagServiceError, workTagService, type WorkDiscoveryFilterInput } from '../services/work-tag-service.js';
+import { getVisibleWorkPostProjection } from '../services/work-tag-projection.js';
 import {
   ArchiveBridgeService,
   archiveBridgeTokenExpiresInDaysSchema
@@ -399,8 +402,59 @@ const reelsQuerySchema = paginationQuerySchema.extend({
   lastFolder: z.string().trim().min(1).max(240).optional(),
   recentFolders: z.string().trim().max(2400).optional()
 });
+const workTagNamespaceSchema = z.enum(WORK_TAG_NAMESPACES);
+const commaSeparatedStringListSchema = z
+  .union([z.string(), z.array(z.string())])
+  .optional()
+  .transform((value) => {
+    if (value === undefined) return undefined;
+    const rawItems = Array.isArray(value) ? value : [value];
+    const split = rawItems
+      .flatMap((entry) => entry.split(','))
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    return split.length > 0 ? [...new Set(split)] : undefined;
+  });
+
+const optionalBooleanQuerySchema = z
+  .union([z.boolean(), z.string()])
+  .optional()
+  .transform((value) => {
+    if (value === undefined || value === '') return undefined;
+    if (typeof value === 'boolean') return value;
+    const lc = value.trim().toLowerCase();
+    if (lc === '1' || lc === 'true') return true;
+    if (lc === '0' || lc === 'false') return false;
+    return value;
+  })
+  .pipe(z.boolean().optional());
+
 const mediaSearchQuerySchema = paginationQuerySchema.extend({
-  q: z.string().trim().min(1).max(160)
+  q: z.string().trim().max(160).optional().default(''),
+  tags: commaSeparatedStringListSchema.pipe(z.array(z.string().min(1).max(96)).max(20).optional()),
+  tagAny: commaSeparatedStringListSchema.pipe(z.array(z.string().min(1).max(96)).max(20).optional()),
+  tagExclude: commaSeparatedStringListSchema.pipe(z.array(z.string().min(1).max(96)).max(20).optional()),
+  label: commaSeparatedStringListSchema.pipe(z.array(galleryLabelSchema).max(4).optional()),
+  rating: z.enum(['R15', 'R18']).optional(),
+  hasVideo: optionalBooleanQuerySchema,
+  preference: z.enum(['liked', 'kept']).optional(),
+  sort: z.enum(['newest', 'oldest', 'media_count_desc']).optional()
+});
+
+const workTagListQuerySchema = z.object({
+  namespace: workTagNamespaceSchema.optional(),
+  q: z.string().trim().max(120).optional(),
+  pinnedOnly: optionalBooleanQuerySchema,
+  includeEmpty: optionalBooleanQuerySchema
+});
+
+const workIdParamSchema = z.object({
+  workId: z.coerce.number().int().positive()
+});
+
+const workTagDetachParamsSchema = z.object({
+  workId: z.coerce.number().int().positive(),
+  tagId: z.coerce.number().int().positive()
 });
 const cosGalleryWorksQuerySchema = paginationQuerySchema.extend({
   contentRating: z.enum(['R15', 'R18']).optional(),
@@ -1094,9 +1148,126 @@ router.get('/reels/:id/storyboard-sheet', async (request, response) => {
 });
 
 router.get('/feed/search', (request, response) => {
-  const query = mediaSearchQuerySchema.parse(request.query);
-  response.json(galleryService.searchMedia(query.q, query.page, query.limit));
+  const admin = authService.getStatus(request).role === 'admin';
+  // Non-admin preference input has no filtering or validation side channel.
+  const query = mediaSearchQuerySchema.parse({
+    ...request.query,
+    ...(!admin ? { preference: undefined } : {})
+  });
+  const hasFilters = Boolean(
+    (query.tags && query.tags.length > 0) ||
+      (query.tagAny && query.tagAny.length > 0) ||
+      (query.tagExclude && query.tagExclude.length > 0) ||
+      (query.label && query.label.length > 0) ||
+      query.rating !== undefined ||
+      query.hasVideo !== undefined ||
+      query.preference !== undefined
+  );
+  if (query.q.length === 0 && !hasFilters) {
+    response.status(400).json({ message: 'Please provide a search query or at least one filter.' });
+    return;
+  }
+  const filters: WorkDiscoveryFilterInput | undefined = hasFilters
+    ? {
+        ...(query.tags ? { tagSlugsAll: query.tags } : {}),
+        ...(query.tagAny ? { tagSlugsAny: query.tagAny } : {}),
+        ...(query.tagExclude ? { tagSlugsExclude: query.tagExclude } : {}),
+        ...(query.label ? { creatorGalleryLabels: query.label } : {}),
+        ...(query.rating ? { contentRating: query.rating } : {}),
+        ...(query.hasVideo !== undefined ? { hasVideo: query.hasVideo } : {}),
+        ...(query.preference ? { creatorPreference: query.preference } : {}),
+        ...(query.sort ? { sortBy: query.sort } : {})
+      }
+    : undefined;
+  response.json(galleryService.searchMedia(query.q, query.page, query.limit, { filters }));
 });
+
+router.get('/work-tags', (request, response) => {
+  const query = workTagListQuerySchema.parse(request.query);
+  response.json(
+    workTagService.listDefinitions({
+      namespace: query.namespace,
+      q: query.q,
+      pinnedOnly: query.pinnedOnly,
+      includeEmpty: query.includeEmpty
+    })
+  );
+});
+
+router.get('/works/:workId/tags', (request, response) => {
+  const { workId } = workIdParamSchema.parse(request.params);
+  const canManage = authService.hasCapability(request, 'canManageLibrary');
+  const includeRejected = canManage && optionalBooleanQuerySchema.parse(request.query.includeRejected) === true;
+  if (!canManage) {
+    const projection = getVisibleWorkPostProjection(databaseManager.connection);
+    if (!projection.workMeta.has(workId)) {
+      response.status(404).json({ message: 'Work not found' });
+      return;
+    }
+  }
+  response.json(workTagService.getTagsForWork(workId, { includeRejected }));
+});
+
+router.post(
+  '/admin/work-tags',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  (request, response) => {
+    const tag = workTagService.createTag(request.body);
+    response.status(201).json({ tag });
+  }
+);
+
+router.patch(
+  '/admin/work-tags/:id',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  (request, response) => {
+    const { id } = imageIdSchema.parse(request.params);
+    const tag = workTagService.updateTag(id, request.body);
+    response.json({ tag });
+  }
+);
+
+router.delete(
+  '/admin/work-tags/:id',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  (request, response) => {
+    const { id } = imageIdSchema.parse(request.params);
+    const force = optionalBooleanQuerySchema.parse(request.query.force) === true;
+    try {
+      response.json(workTagService.deleteTag(id, { force }));
+    } catch (error) {
+      if (error instanceof WorkTagServiceError && error.details) {
+        response.status(error.status).json({
+          error: error.code,
+          code: error.code,
+          message: error.message,
+          ...error.details
+        });
+        return;
+      }
+      throw error;
+    }
+  }
+);
+
+router.post(
+  '/admin/works/:workId/tags',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  (request, response) => {
+    const { workId } = workIdParamSchema.parse(request.params);
+    response.json(workTagService.attachTagsToWork(workId, request.body));
+  }
+);
+
+router.delete(
+  '/admin/works/:workId/tags/:tagId',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  (request, response) => {
+    const { workId, tagId } = workTagDetachParamsSchema.parse(request.params);
+    const rememberRejection = optionalBooleanQuerySchema.parse(request.query.rememberRejection) === true;
+    response.json(workTagService.detachTagFromWork(workId, tagId, { rememberRejection }));
+  }
+);
 
 router.get('/status', (_request, response) => {
   response.json(galleryService.getStatus());
