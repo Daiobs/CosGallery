@@ -161,17 +161,22 @@ export async function createLegacyPostFixture({
         violations: db.prepare('PRAGMA foreign_key_check').all()
       };
     }
-    return {
+    const fixture = {
       root, config, databaseManager, db, repo, getApp,
-      get app(): Express {
+      owner, ...album, sibling,
+      registerLegacy, get legacy() { return legacy; }, catalog, snapshot, dispose
+    };
+    Object.defineProperty(fixture, 'app', {
+      enumerable: withApp,
+      configurable: true,
+      get(): Express {
         if (!cachedApp) {
           throw new Error('LegacyPostFixture.app accessed before initialization; pass { withApp: true } or await f.getApp().');
         }
         return cachedApp;
-      },
-      owner, ...album, sibling,
-      registerLegacy, get legacy() { return legacy; }, catalog, snapshot, dispose
-    };
+      }
+    });
+    return fixture as typeof fixture & { readonly app: Express };
   } catch (error) {
     await dispose();
     throw error;
