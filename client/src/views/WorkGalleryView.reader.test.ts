@@ -82,7 +82,7 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     document.body.style.position = '';
     useJustifiedAlbumGridPreference().setEnabled(false);
     useWorkViewModePreference().setViewMode('grid');
-    useWorkViewModePreference().setReaderWidth('standard');
+    useWorkViewModePreference().setReaderWidth('fit');
 
     Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1280 });
     Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 800 });
@@ -176,10 +176,17 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     expect(fetchCanonicalWorkMock.mock.calls.length).toBe(callsBeforeSwitch);
     expect(window.localStorage.getItem('foldergram-work-view-mode')).toBe('reader');
 
-    // Floating toolbar keeps z-index strictly below menu (30) and viewer modal (40).
-    const toolbarRule = readerStreamSource.match(/\.work-reader__toolbar\s*\{(?<body>[^}]*)\}/)?.groups?.body ?? '';
-    const zMatch = toolbarRule.match(/z-index:\s*(\d+)/);
+    // Bottom-center floating toolbar is removed; controls live in header + bottom-right minimal dock (z < 30).
+    expect(wrapper.find('[data-test="reader-toolbar"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="reader-header-controls"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="reader-floating-dock"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="reader-width-fit"]').attributes('aria-pressed')).toBe('true');
+
+    const dockRule = readerStreamSource.match(/\.work-reader__dock\s*\{(?<body>[^}]*)\}/)?.groups?.body ?? '';
+    const zMatch = dockRule.match(/z-index:\s*(\d+)/);
     expect(Number(zMatch?.[1])).toBeLessThan(30);
+    expect(dockRule).toContain('right: 1rem');
+    expect(dockRule).toContain('bottom: 1rem');
   });
 
   it('virtualizes 500-item mixed albums, caps 9:16 video at 80vh, and updates offsets on viewport height resize', async () => {
@@ -272,7 +279,7 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     expect(wrapper.findAll('[data-test="reader-video-player-host"]')).toHaveLength(0);
   });
 
-  it('disables original toggle when volume is offline, falls back directly to preview on original error, and tightens original preload to +1 skipping videos', async () => {
+  it('hides original toggle when volume is offline or no image has originalUrl, falls back directly to preview on original error, and tightens original preload to +1 skipping videos', async () => {
     const preloadedSrcs: string[] = [];
     vi.stubGlobal(
       'Image',
@@ -293,17 +300,34 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     ];
     useWorkViewModePreference().setViewMode('reader');
 
-    // 1. Offline volume disables original toggle and stays on previewUrl.
+    // 1. Offline volume hides original toggle completely (no disabled gray button) and stays on previewUrl.
     const offlineDetail = {
       ...workDetail(items),
       volume: { id: 2, displayName: 'Cold Disk', state: 'offline', online: false, writable: false }
     };
     const { wrapper: offlineWrapper } = await mountCanonical(offlineDetail);
-    expect(offlineWrapper.get('[data-test="reader-original-toggle"]').attributes('disabled')).toBeDefined();
+    expect(offlineWrapper.find('[data-test="reader-original-toggle"]').exists()).toBe(false);
+    await offlineWrapper.get('[data-test="reader-dock-toggle"]').trigger('click');
+    expect(offlineWrapper.find('[data-test="reader-dock-original-toggle"]').exists()).toBe(false);
     expect(offlineWrapper.get('article[data-media-id="701"] img').attributes('src')).toBe('/previews/701.webp');
     offlineWrapper.unmount();
 
-    // 2. Online volume: preview mode preloads +2 images (skipping video #702).
+    // 1b. Pure-compressed deployment (volume online, no originalUrl on images) also hides original toggle completely.
+    const compressedOnlyItems = [
+      mediaItem(1, { imageId: 711, previewUrl: '/previews/711.webp', originalUrl: undefined }),
+      mediaItem(2, { imageId: 712, previewUrl: '/previews/712.webp', originalUrl: '' })
+    ];
+    const { wrapper: compressedWrapper } = await mountCanonical({
+      ...workDetail(compressedOnlyItems),
+      volume: { id: 1, displayName: 'Primary', state: 'online', online: true, writable: true }
+    });
+    expect(compressedWrapper.find('[data-test="reader-original-toggle"]').exists()).toBe(false);
+    await compressedWrapper.get('[data-test="reader-dock-toggle"]').trigger('click');
+    expect(compressedWrapper.find('[data-test="reader-dock-original-toggle"]').exists()).toBe(false);
+    expect(compressedWrapper.get('article[data-media-id="711"] img').attributes('src')).toBe('/previews/711.webp');
+    compressedWrapper.unmount();
+
+    // 2. Online volume with available originalUrl: preview mode preloads +2 images (skipping video #702).
     vi.useFakeTimers();
     preloadedSrcs.length = 0;
     const onlineDetail = {
@@ -315,7 +339,7 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     await flushPromises();
     expect(preloadedSrcs).toEqual(['/previews/703.webp', '/previews/704.webp']);
 
-    // Switch to original mode: tightens preload to at most +1 image (still skipping video #702).
+    // Switch to original mode from header bar: tightens preload to at most +1 image (still skipping video #702).
     preloadedSrcs.length = 0;
     await wrapper.get('[data-test="reader-original-toggle"]').trigger('click');
     vi.advanceTimersByTime(150);
@@ -333,6 +357,50 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     await wrapper.get('[data-test="reader-original-toggle"]').trigger('click');
     await flushPromises();
     expect(wrapper.find('[data-test="reader-original-fallback-notice"]').exists()).toBe(false);
+  });
+
+  it('snug-fits portrait images in default fit mode, expands in wide mode, and isolates bottom-right quick dock on Escape and modalOpen', async () => {
+    window.innerHeight = 930;
+    const items = [
+      mediaItem(1, { imageId: 751, width: 1200, height: 1800 }), // 2:3 portrait -> 539x809 in fit
+      mediaItem(2, { imageId: 752, width: 1800, height: 1200 })  // 3:2 landscape -> 1120x747 in fit
+    ];
+    useWorkViewModePreference().setViewMode('reader');
+
+    const { wrapper, router } = await mountCanonical(workDetail(items));
+    const portraitCard = wrapper.get('article[data-media-id="751"]').element as HTMLElement;
+    const landscapeCard = wrapper.get('article[data-media-id="752"]').element as HTMLElement;
+
+    expect(parseFloat(portraitCard.style.height)).toBe(809);
+    expect(parseFloat(portraitCard.style.width)).toBe(539);
+    expect(parseFloat(landscapeCard.style.height)).toBe(747);
+    expect(parseFloat(landscapeCard.style.width)).toBe(1120);
+
+    // Expand bottom-right quick dock and switch to wide mode.
+    expect(wrapper.find('[data-test="reader-dock-panel"]').exists()).toBe(false);
+    await wrapper.get('[data-test="reader-dock-toggle"]').trigger('click');
+    expect(wrapper.find('[data-test="reader-dock-panel"]').exists()).toBe(true);
+
+    await wrapper.get('[data-test="reader-dock-width-wide"]').trigger('click');
+    await flushPromises();
+    expect(parseFloat(portraitCard.style.width)).toBe(1200);
+    expect(parseFloat(portraitCard.style.height)).toBe(1800);
+
+    // Escape closes expanded dock cleanly.
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await flushPromises();
+    expect(wrapper.find('[data-test="reader-dock-panel"]').exists()).toBe(false);
+
+    // Re-open dock, then open lightbox modal -> dock auto-closes cleanly.
+    await wrapper.get('[data-test="reader-dock-toggle"]').trigger('click');
+    expect(wrapper.find('[data-test="reader-dock-panel"]').exists()).toBe(true);
+    await router.push({
+      name: 'canonical-work-gallery',
+      params: { creatorId: '166', postId: '123' },
+      query: { returnTo: '/library/166?loaded=2', media: '751' }
+    });
+    await flushPromises();
+    expect(wrapper.find('[data-test="reader-dock-panel"]').exists()).toBe(false);
   });
 
   it('freezes virtualization and reading-progress writes when App.vue locks body scroll (scrollY -> 0) and supports resume banner with deleted-item fallback', async () => {
@@ -461,9 +529,10 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     await wrapper.get('[data-test="reader-resume-continue"]').trigger('click');
     await flushPromises();
 
-    // 4 items of height 860 + 16 gap = 4 * 876 = 3504; containerTop after banner removal = 100 -> 3604.
+    // In default fit mode at viewportHeight=800: 1000x1000 square caps at 800 * 0.87 = 696px;
+    // stride = 696 + 16 gap = 712; 4 items = 2848; containerTop after banner removal = 100 -> 2948.
     const resumeCall = scrollCalls.at(-1);
-    expect(resumeCall).toEqual({ top: 3604, behavior: 'auto' });
+    expect(resumeCall).toEqual({ top: 2948, behavior: 'auto' });
     expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('5 / 10');
 
     // Simulate landing at top, then press J twice rapidly with an intermediate low-scrollY frame in between.
@@ -477,7 +546,7 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     scrollCalls.length = 0;
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
     await flushPromises();
-    expect(scrollCalls[0]).toEqual({ top: 100 + 876, behavior: 'auto' });
+    expect(scrollCalls[0]).toEqual({ top: 100 + 712, behavior: 'auto' });
     expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('2 / 10');
 
     // Async browser fires an intermediate scroll event at a stale low scrollY (140px) before landing.
@@ -491,7 +560,7 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     // Rapid second J advances accurately to item 3 (not repeating item 2).
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
     await flushPromises();
-    expect(scrollCalls[1]).toEqual({ top: 100 + 2 * 876, behavior: 'auto' });
+    expect(scrollCalls[1]).toEqual({ top: 100 + 2 * 712, behavior: 'auto' });
     expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('3 / 10');
   });
 

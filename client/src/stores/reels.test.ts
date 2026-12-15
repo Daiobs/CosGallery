@@ -1,7 +1,8 @@
 import { createPinia, setActivePinia } from 'pinia';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import * as galleryApi from '../api/gallery';
+import { useReelsOrientationPreference } from '../composables/useReelsOrientationPreference';
 import type { AppStatus, ReelItem } from '../types/api';
 import { useAppStore } from './app';
 import { useReelsStore } from './reels';
@@ -77,8 +78,17 @@ function createReelItem(id: number): ReelItem {
 
 describe('reels store', () => {
   beforeEach(() => {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.clear();
+    }
+    useReelsOrientationPreference().setOrientation('all');
     setActivePinia(createPinia());
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   it('uses the configured random default and passes a session seed to the reels API', async () => {
@@ -425,6 +435,116 @@ describe('reels store', () => {
     store.reset();
     expect(store.sessionKey).toBe('standalone');
     expect(store.savedSessions).toEqual({});
+  });
+
+  it('persists orientation preference, isolates cursors/queues on switch, and preserves deep-link anchors without mutating preference', async () => {
+    const storageMap = new Map<string, string>();
+    vi.stubGlobal('window', {
+      localStorage: {
+        getItem: (key: string) => storageMap.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          storageMap.set(key, String(value));
+        },
+        removeItem: (key: string) => {
+          storageMap.delete(key);
+        },
+        clear: () => {
+          storageMap.clear();
+        }
+      }
+    });
+    useReelsOrientationPreference().setOrientation('all');
+    useAppStore().$patch({ stats: createAppStatus('random') });
+    let resolveStalePortrait!: (value: Awaited<ReturnType<typeof galleryApi.fetchReels>>) => void;
+    const stalePortraitPage = new Promise<Awaited<ReturnType<typeof galleryApi.fetchReels>>>((resolve) => {
+      resolveStalePortrait = resolve;
+    });
+    const fetchReelsSpy = vi
+      .spyOn(galleryApi, 'fetchReels')
+      .mockResolvedValueOnce({
+        mode: 'random',
+        orientation: 'all',
+        items: [createReelItem(1)],
+        page: 1,
+        limit: 6,
+        total: 10,
+        hasMore: true,
+        nextCursor: 'cursor-all-2'
+      })
+      .mockImplementationOnce(() => stalePortraitPage)
+      .mockResolvedValueOnce({
+        mode: 'random',
+        orientation: 'landscape',
+        items: [{ ...createReelItem(20), width: 1920, height: 1080 }],
+        page: 1,
+        limit: 6,
+        total: 1,
+        hasMore: false,
+        nextCursor: null
+      })
+      .mockResolvedValueOnce({
+        mode: 'random',
+        orientation: 'portrait',
+        items: [createReelItem(30)],
+        page: 1,
+        limit: 6,
+        total: 1,
+        hasMore: false,
+        nextCursor: null
+      });
+
+    const fetchReelSpy = vi.spyOn(galleryApi, 'fetchReel').mockResolvedValue({
+      ...createReelItem(99),
+      width: 1920,
+      height: 1080
+    });
+
+    const store = useReelsStore();
+    await store.loadInitial();
+    expect(store.cursor).toBe('cursor-all-2');
+    expect(store.orientation).toBe('all');
+
+    // Start switching to portrait, then quickly switch to landscape before portrait resolves.
+    const portraitSwitch = store.setOrientation('portrait');
+    const landscapeSwitch = store.setOrientation('landscape');
+    await landscapeSwitch;
+    expect(window.localStorage.getItem('foldergram-reels-orientation')).toBe('landscape');
+    expect(store.orientation).toBe('landscape');
+    expect(store.loadedOrientation).toBe('landscape');
+    expect(store.cursor).toBeNull();
+    expect(store.items.map((item) => item.id)).toEqual([20]);
+    expect(fetchReelsSpy).toHaveBeenNthCalledWith(3, 1, 6, 'random', expect.any(Number), { orientation: 'landscape' });
+
+    // Late portrait response must be ignored cleanly.
+    resolveStalePortrait({
+      mode: 'random',
+      orientation: 'portrait',
+      items: [createReelItem(999)],
+      page: 1,
+      limit: 6,
+      total: 1,
+      hasMore: false,
+      nextCursor: 'stale-portrait-cursor'
+    });
+    await portraitSwitch;
+    expect(store.items.map((item) => item.id)).toEqual([20]);
+    expect(store.orientation).toBe('landscape');
+
+    // Deep-link to a landscape video while persisted preference is portrait:
+    // anchor opens cleanly without overwriting persisted 'portrait', and clears anchor on scroll away.
+    useReelsOrientationPreference().setOrientation('portrait');
+    expect(await store.openReel(99)).toBe(true);
+    expect(fetchReelSpy).toHaveBeenCalledWith(99);
+    expect(window.localStorage.getItem('foldergram-reels-orientation')).toBe('portrait');
+    expect(store.orientation).toBe('portrait');
+    expect(store.activeReelId).toBe(99);
+    expect(store.anchorReelId).toBe(99);
+    expect(store.items.map((item) => item.id)).toEqual([99, 30]);
+
+    // Scrolling to the next portrait item clears the temporary anchor override.
+    store.setActiveReel(30);
+    expect(store.anchorReelId).toBeNull();
+    expect(store.activeReelId).toBe(30);
   });
 
 });

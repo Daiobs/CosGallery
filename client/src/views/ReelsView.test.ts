@@ -1,8 +1,11 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { defineComponent, h, reactive } from 'vue';
 import { flushPromises, mount } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 
+import { useReelsOrientationPreference } from '../composables/useReelsOrientationPreference';
 import type { AppStatus, ReelItem, FolderSummary } from '../types/api';
 import { useAppStore } from '../stores/app';
 import { useFoldersStore } from '../stores/folders';
@@ -235,6 +238,8 @@ function createFolder(id: number, slug: string, name: string): FolderSummary {
 
 describe('ReelsView', () => {
   beforeEach(() => {
+    window.localStorage.clear();
+    useReelsOrientationPreference().setOrientation('all');
     setActivePinia(createPinia());
     Object.defineProperty(window, 'innerWidth', {
       configurable: true,
@@ -678,6 +683,114 @@ describe('ReelsView', () => {
     expect(wrapper.find('[data-test="reel-deck"]').exists()).toBe(true);
 
     popover.remove();
+    wrapper.unmount();
+  });
+
+  it('renders desktop orientation switcher, hides it on mobile, switches stage to 16:9 landscape, and keeps Info Sidebar inside viewport', async () => {
+    const reelsStore = useReelsStore();
+    vi.spyOn(reelsStore, 'loadInitial').mockResolvedValue(undefined);
+    const setOrientationSpy = vi.spyOn(reelsStore, 'setOrientation').mockImplementation(async (next) => {
+      useReelsOrientationPreference().setOrientation(next);
+      reelsStore.$patch({
+        orientation: next,
+        loadedOrientation: next,
+        items: next === 'landscape'
+          ? [{ ...createReelItem(301, 'alpha', 'Alpha'), width: 1920, height: 1080 }]
+          : [createReelItem(101, 'alpha', 'Alpha')],
+        activeReelId: next === 'landscape' ? 301 : 101,
+        anchorReelId: null,
+        initialized: true,
+        error: null
+      });
+    });
+
+    const wrapper = mount(ReelsView);
+    await flushPromises();
+
+    // Desktop shows the 3-way switcher; default stage is portrait (9:16).
+    expect(wrapper.find('[data-test="reels-orientation-switcher"]').exists()).toBe(true);
+    expect(wrapper.get('.reels-view__layout').attributes('data-stage-mode')).toBe('portrait');
+    expect(wrapper.get('.reels-view__layout').classes()).not.toContain('reels-view__layout--landscape');
+
+    // Switch to landscape: calls setOrientation, applies 16:9 stage class, canonicalizes URL, and flips Info Sidebar inward.
+    await wrapper.get('[data-test="reels-orientation-landscape"]').trigger('click');
+    await flushPromises();
+    expect(setOrientationSpy).toHaveBeenCalledWith('landscape');
+    expect(wrapper.get('.reels-view__layout').attributes('data-stage-mode')).toBe('landscape');
+    expect(wrapper.get('.reels-view__layout').classes()).toContain('reels-view__layout--landscape');
+    expect(routeMocks.replace).toHaveBeenCalledWith({
+      name: 'reels',
+      params: { id: '301' },
+      query: {}
+    });
+
+    await wrapper.get('.reels-view__action-rail--desktop [data-test="toggle-info"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="info-sidebar"]').attributes('data-anchor')).toBe('right');
+    wrapper.unmount();
+
+    // Mobile (<768px) hides the desktop orientation switcher to keep full-screen mobile Reels untouched.
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 390 });
+    const mobileWrapper = mount(ReelsView);
+    await flushPromises();
+    expect(mobileWrapper.find('[data-test="reels-orientation-switcher"]').exists()).toBe(false);
+    mobileWrapper.unmount();
+  });
+
+  it('adapts stage temporarily for a cross-orientation deep-link anchor without overwriting persisted preference and offers reset when filtered queue is empty', async () => {
+    useReelsOrientationPreference().setOrientation('portrait');
+    routeMocks.route.params = { id: '900' };
+    const reelsStore = useReelsStore();
+    reelsStore.$patch({
+      orientation: 'portrait',
+      loadedOrientation: 'portrait',
+      items: [
+        { ...createReelItem(900, 'alpha', 'Alpha'), width: 1920, height: 1080 },
+        { ...createReelItem(102, 'beta', 'Beta'), width: 1080, height: 1920 }
+      ],
+      activeReelId: 900,
+      anchorReelId: 900,
+      initialized: true
+    });
+    vi.spyOn(reelsStore, 'openReel').mockResolvedValue(true);
+
+    const wrapper = mount(ReelsView);
+    await flushPromises();
+
+    // Landscape anchor temporarily renders in 16:9 while persisted orientation stays portrait.
+    expect(window.localStorage.getItem('foldergram-reels-orientation')).toBe('portrait');
+    expect(wrapper.get('.reels-view__layout').attributes('data-stage-mode')).toBe('landscape');
+    expect(wrapper.get('[data-test="reels-orientation-portrait"]').attributes('aria-pressed')).toBe('true');
+
+    // Scrolling to the next portrait item clears anchor and returns cleanly to 9:16 stage.
+    await wrapper.get('[data-test="emit-active-change"]').trigger('click');
+    await flushPromises();
+    expect(reelsStore.anchorReelId).toBeNull();
+    expect(wrapper.get('.reels-view__layout').attributes('data-stage-mode')).toBe('portrait');
+
+    // Empty filtered orientation keeps switcher visible and provides a 1-click Show all reels reset button.
+    const setOrientationSpy = vi.spyOn(reelsStore, 'setOrientation').mockResolvedValue(undefined);
+    reelsStore.$patch({
+      orientation: 'landscape',
+      loadedOrientation: 'landscape',
+      items: [],
+      activeReelId: null,
+      initialized: true
+    });
+    await flushPromises();
+    expect(wrapper.find('[data-test="reels-orientation-switcher"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="reels-reset-orientation"]').exists()).toBe(true);
+    await wrapper.get('[data-test="reels-reset-orientation"]').trigger('click');
+    expect(setOrientationSpy).toHaveBeenCalledWith('all');
+
+    // Verify outer/inner stage CSS coordination across ReelsView, ReelStage, and ReelDeck.
+    const reelsViewSource = readFileSync(path.resolve(process.cwd(), 'src/views/ReelsView.vue'), 'utf8');
+    const reelStageSource = readFileSync(path.resolve(process.cwd(), 'src/components/ReelStage.vue'), 'utf8');
+    const reelDeckSource = readFileSync(path.resolve(process.cwd(), 'src/components/ReelDeck.vue'), 'utf8');
+    expect(reelsViewSource).toContain('--reels-desktop-stage-aspect: 16 / 9');
+    expect(reelsViewSource).toContain('--reels-desktop-stage-ratio: 1.7777778');
+    expect(reelStageSource).toContain('aspect-ratio: var(--reels-desktop-stage-aspect, 9 / 16)');
+    expect(reelDeckSource).toContain('aspect-ratio: var(--reels-desktop-stage-aspect, 9 / 16)');
     wrapper.unmount();
   });
 });

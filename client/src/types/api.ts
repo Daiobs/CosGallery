@@ -2,6 +2,7 @@ import type { SupportedLocale } from '../locales';
 
 export type FeedMode = 'recent' | 'rediscover' | 'random';
 export type ReelsFeedMode = 'recommended' | 'recent' | 'random';
+export type ReelsOrientation = 'all' | 'portrait' | 'landscape';
 export type FolderImageOrder = 'newest' | 'oldest';
 export type NestedFolderTitleFormat = 'folder' | 'parent-plus-folder';
 export type FeedRailKind = 'moments' | 'highlights';
@@ -252,6 +253,7 @@ export interface PaginatedFeed {
 
 export interface PaginatedReels {
   mode?: ReelsFeedMode;
+  orientation?: ReelsOrientation;
   items: ReelItem[];
   nextCursor?: string | null;
   page: number;

@@ -4,7 +4,7 @@
     :class="{ 'work-reader-item--video': item.mediaType === 'video' }"
     :data-media-id="item.imageId"
     :data-position="item.position"
-    :style="{ height: `${slotHeight}px` }"
+    :style="slotStyle"
   >
     <span class="work-reader-item__ordinal" aria-hidden="true">{{ ordinal }}</span>
     <a
@@ -144,6 +144,7 @@ const props = defineProps<{
   backgroundPath: string;
   creatorId?: number | null;
   slotHeight: number;
+  slotWidth?: number;
   originalQuality: boolean;
   volumeOnline: boolean;
   videoActive: boolean;
@@ -166,6 +167,11 @@ const retryCount = ref(0);
 const sourceIssue = ref<MediaLoadCode | null>(null);
 const posterFailed = ref(false);
 let errorGeneration = 0;
+
+const slotStyle = computed(() => ({
+  height: `${props.slotHeight}px`,
+  ...(props.slotWidth && props.slotWidth > 0 ? { width: `${props.slotWidth}px` } : {})
+}));
 
 const useOriginalUrl = computed(
   () =>
@@ -312,6 +318,7 @@ onBeforeUnmount(() => {
 .work-reader-item {
   position: relative;
   width: 100%;
+  max-width: 100%;
   overflow: hidden;
   border-radius: 0.5rem;
   background: var(--surface-alt);

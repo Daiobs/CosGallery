@@ -57,6 +57,7 @@ import type {
   PlacesStatus,
   ReelItem,
   ReelsFeedMode,
+  ReelsOrientation,
   RestoreImageResult,
   RebuildLibraryResult,
   RebuildThumbnailsResult,
@@ -100,6 +101,7 @@ export function fetchReels(
   seed?: number,
   options: {
     cursor?: string;
+    orientation?: ReelsOrientation;
     lastFolder?: string | null;
     recentFolders?: string[];
   } = {}
@@ -115,6 +117,10 @@ export function fetchReels(
   }
 
   if (options.cursor) params.set('cursor', options.cursor);
+
+  if (options.orientation && options.orientation !== 'all') {
+    params.set('orientation', options.orientation);
+  }
 
   if (options.lastFolder) {
     params.set('lastFolder', options.lastFolder);

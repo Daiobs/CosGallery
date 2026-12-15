@@ -57,6 +57,7 @@
         :background-path="backgroundPath"
         :creator-id="creatorId"
         :slot-height="entry.height"
+        :slot-width="entry.width"
         :original-quality="effectiveOriginalQuality"
         :volume-online="volumeOnline"
         :video-active="activeVideoImageId === entry.item.imageId"
@@ -66,48 +67,85 @@
       />
     </div>
 
-    <div class="work-reader__toolbar" role="toolbar" :aria-label="t('workGallery.readerList')" data-test="reader-toolbar">
-      <span class="work-reader__counter" data-test="reader-progress-counter">
-        {{ currentIndex + 1 }} / {{ items.length }}
-      </span>
+    <div
+      ref="dockRef"
+      class="work-reader__dock"
+      :class="{ 'work-reader__dock--expanded': dockExpanded }"
+      data-test="reader-floating-dock"
+      @pointerenter="onDockPointerEnter"
+      @pointerleave="onDockPointerLeave"
+    >
+      <div
+        v-if="dockExpanded"
+        class="work-reader__dock-panel"
+        role="toolbar"
+        :aria-label="t('workGallery.readerControlsLabel')"
+        data-test="reader-dock-panel"
+      >
+        <div class="work-reader__width-group" role="group" :aria-label="t('workGallery.readerWidthLabel')">
+          <button
+            v-for="option in READER_WIDTH_OPTIONS"
+            :key="option.value"
+            type="button"
+            class="work-reader__tool-btn"
+            :class="{ 'work-reader__tool-btn--active': readerWidth === option.value }"
+            :aria-pressed="readerWidth === option.value"
+            :data-test="`reader-dock-width-${option.value}`"
+            @click="selectWidth(option.value)"
+          >
+            {{ t(option.labelKey) }}
+          </button>
+        </div>
 
-      <div class="work-reader__width-group" role="group" :aria-label="t('workGallery.readerWidthLabel')">
         <button
-          v-for="option in WIDTH_OPTIONS"
-          :key="option.value"
+          v-if="effectiveCanToggleOriginal"
           type="button"
           class="work-reader__tool-btn"
-          :class="{ 'work-reader__tool-btn--active': readerWidth === option.value }"
-          :aria-pressed="readerWidth === option.value"
-          :data-test="`reader-width-${option.value}`"
-          @click="selectWidth(option.value)"
+          :class="{ 'work-reader__tool-btn--active': effectiveOriginalQuality }"
+          :aria-pressed="effectiveOriginalQuality"
+          :title="t('workGallery.readerOriginalTitle')"
+          data-test="reader-dock-original-toggle"
+          @click="toggleOriginalQuality"
         >
-          {{ t(option.labelKey) }}
+          {{ t('workGallery.readerOriginal') }}
         </button>
       </div>
 
-      <button
-        type="button"
-        class="work-reader__tool-btn"
-        :class="{ 'work-reader__tool-btn--active': effectiveOriginalQuality }"
-        :aria-pressed="effectiveOriginalQuality"
-        :disabled="!volumeOnline"
-        :title="volumeOnline ? t('workGallery.readerOriginalTitle') : t('workGallery.readerOriginalOfflineTitle')"
-        data-test="reader-original-toggle"
-        @click="toggleOriginalQuality"
-      >
-        {{ t('workGallery.readerOriginal') }}
-      </button>
+      <div class="work-reader__dock-pill">
+        <button
+          type="button"
+          class="work-reader__dock-trigger"
+          data-test="reader-dock-toggle"
+          aria-haspopup="true"
+          :aria-expanded="dockExpanded"
+          :aria-label="t('workGallery.readerQuickControls')"
+          :title="t('workGallery.readerQuickControls')"
+          @click="toggleDockPinned"
+        >
+          <span class="work-reader__counter" data-test="reader-progress-counter">
+            {{ currentIndex + 1 }} / {{ items.length }}
+          </span>
+          <span
+            class="work-reader__dock-chevron"
+            :class="{ 'work-reader__dock-chevron--open': dockExpanded }"
+            aria-hidden="true"
+          >
+            ▾
+          </span>
+        </button>
 
-      <button
-        type="button"
-        class="work-reader__tool-btn"
-        data-test="reader-scroll-top"
-        :aria-label="t('workGallery.readerBackToTop')"
-        @click="scrollToTop"
-      >
-        {{ t('workGallery.readerBackToTop') }}
-      </button>
+        <button
+          type="button"
+          class="work-reader__dock-top-btn"
+          data-test="reader-scroll-top"
+          :aria-label="t('workGallery.readerBackToTop')"
+          :title="t('workGallery.readerBackToTop')"
+          @click="scrollToTop"
+        >
+          <span aria-hidden="true">↑</span>
+          <span>{{ t('workGallery.readerBackToTop') }}</span>
+        </button>
+      </div>
     </div>
   </div>
 </template>
@@ -126,6 +164,7 @@ import {
   findReaderWindow,
   findTopVisibleItemIndex,
   READER_ITEM_GAP_PX,
+  READER_WIDTH_OPTIONS,
   resolveReaderColumnWidth
 } from '../utils/work-reader-layout';
 import {
@@ -137,26 +176,30 @@ import {
 } from '../utils/work-reading-progress';
 import WorkReaderItem from './WorkReaderItem.vue';
 
-const WIDTH_OPTIONS: ReadonlyArray<{ value: WorkReaderWidth; labelKey: string }> = [
-  { value: 'standard', labelKey: 'workGallery.readerWidthStandard' },
-  { value: 'wide', labelKey: 'workGallery.readerWidthWide' },
-  { value: 'full', labelKey: 'workGallery.readerWidthFull' }
-];
-
 const PROGRESS_SAVE_DEBOUNCE_MS = 400;
 const PRELOAD_DEBOUNCE_MS = 120;
+const DOCK_HOVER_LEAVE_DELAY_MS = 150;
 const PRELOAD_COUNT_PREVIEW = 2;
 const PRELOAD_COUNT_ORIGINAL = 1;
 const MAX_PRELOADED_URLS = 64;
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   postId: number;
   items: readonly PostMediaItem[];
   backgroundPath: string;
   creatorId?: number | null;
   volumeOnline: boolean;
+  originalQuality?: boolean;
+  canToggleOriginal?: boolean;
   modalOpen: boolean;
   readingRole: ReadingProgressRole;
+}>(), {
+  originalQuality: false,
+  canToggleOriginal: undefined
+});
+
+const emit = defineEmits<{
+  'toggle-original': [];
 }>();
 
 const { t } = useI18n();
@@ -164,22 +207,25 @@ const { readerWidth, setReaderWidth } = useWorkViewModePreference();
 
 const outerRef = ref<HTMLElement | null>(null);
 const streamRef = ref<HTMLElement | null>(null);
+const dockRef = ref<HTMLElement | null>(null);
 const containerWidth = ref(0);
 const containerTop = ref(0);
 const windowWidth = ref(typeof window === 'undefined' ? 1024 : window.innerWidth);
 const viewportHeight = ref(typeof window === 'undefined' ? 800 : window.innerHeight);
 const scrollY = ref(typeof window === 'undefined' ? 0 : window.scrollY);
 
-const originalQuality = ref(false);
 const hadOriginalFallback = ref(false);
 const activeVideoImageId = ref<number | null>(null);
 const resumeBanner = ref<{ position: number; targetIndex: number } | null>(null);
+const dockPinned = ref(false);
+const dockHovered = ref(false);
 
 const preloadedUrls = new Set<string>();
 let unmounted = false;
 let scrollFrame = 0;
 let progressSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let preloadTimer: ReturnType<typeof setTimeout> | null = null;
+let dockHoverLeaveTimer: ReturnType<typeof setTimeout> | null = null;
 let programmaticScrollUntil = 0;
 let pendingJumpTargetIndex: number | null = null;
 let pendingJumpTop: number | null = null;
@@ -191,6 +237,49 @@ function clearPendingJump() {
   pendingJumpExpiresAt = 0;
 }
 
+function clearDockHoverTimer() {
+  if (dockHoverLeaveTimer !== null) {
+    clearTimeout(dockHoverLeaveTimer);
+    dockHoverLeaveTimer = null;
+  }
+}
+
+function closeDock() {
+  clearDockHoverTimer();
+  dockPinned.value = false;
+  dockHovered.value = false;
+}
+
+function toggleDockPinned() {
+  clearDockHoverTimer();
+  dockPinned.value = !dockPinned.value;
+  if (!dockPinned.value) {
+    dockHovered.value = false;
+  }
+}
+
+function onDockPointerEnter(event: PointerEvent) {
+  if (event.pointerType === 'touch' || isModalScrollLocked()) return;
+  clearDockHoverTimer();
+  dockHovered.value = true;
+}
+
+function onDockPointerLeave(event: PointerEvent) {
+  if (event.pointerType === 'touch') return;
+  clearDockHoverTimer();
+  dockHoverLeaveTimer = setTimeout(() => {
+    dockHoverLeaveTimer = null;
+    dockHovered.value = false;
+  }, DOCK_HOVER_LEAVE_DELAY_MS);
+}
+
+function onOutsideDockPointerDown(event: Event) {
+  if (!dockPinned.value && !dockHovered.value) return;
+  const target = event.target instanceof Node ? event.target : null;
+  if (target && dockRef.value?.contains(target)) return;
+  closeDock();
+}
+
 function isModalScrollLocked(): boolean {
   return (
     props.modalOpen ||
@@ -198,14 +287,39 @@ function isModalScrollLocked(): boolean {
   );
 }
 
-const effectiveOriginalQuality = computed(() => originalQuality.value && props.volumeOnline);
+const effectiveCanToggleOriginal = computed(() => {
+  if (props.canToggleOriginal !== undefined) {
+    return props.canToggleOriginal;
+  }
+  return (
+    props.volumeOnline &&
+    props.items.some(
+      (item) =>
+        item.mediaType === 'image' &&
+        typeof item.originalUrl === 'string' &&
+        item.originalUrl.trim().length > 0
+    )
+  );
+});
+
+const effectiveOriginalQuality = computed(
+  () => Boolean(props.originalQuality) && effectiveCanToggleOriginal.value
+);
+
+const dockExpanded = computed(() => !props.modalOpen && (dockPinned.value || dockHovered.value));
 
 const effectiveColumnWidth = computed(() =>
-  resolveReaderColumnWidth(containerWidth.value || windowWidth.value || 860, readerWidth.value)
+  resolveReaderColumnWidth(containerWidth.value || windowWidth.value || 1120, readerWidth.value)
 );
 
 const layout = computed(() =>
-  buildReaderLayout(props.items, effectiveColumnWidth.value, viewportHeight.value, READER_ITEM_GAP_PX)
+  buildReaderLayout(
+    props.items,
+    effectiveColumnWidth.value,
+    viewportHeight.value,
+    READER_ITEM_GAP_PX,
+    readerWidth.value
+  )
 );
 
 const relTop = computed(() => scrollY.value - containerTop.value);
@@ -218,14 +332,15 @@ const currentIndex = computed(() => findTopVisibleItemIndex(layout.value, relTop
 
 const visibleEntries = computed(() => {
   const { startIndex, endIndex } = virtualWindow.value;
-  const entries: Array<{ item: PostMediaItem; index: number; height: number }> = [];
+  const entries: Array<{ item: PostMediaItem; index: number; height: number; width: number }> = [];
   for (let i = startIndex; i < endIndex; i += 1) {
     const item = props.items[i];
     if (!item) continue;
     entries.push({
       item,
       index: i,
-      height: layout.value.heights[i] ?? 240
+      height: layout.value.heights[i] ?? 240,
+      width: layout.value.widths[i] ?? effectiveColumnWidth.value
     });
   }
   return entries;
@@ -434,11 +549,8 @@ function selectWidth(preset: WorkReaderWidth) {
 }
 
 function toggleOriginalQuality() {
-  if (!props.volumeOnline) return;
-  originalQuality.value = !originalQuality.value;
-  hadOriginalFallback.value = false;
-  preloadedUrls.clear();
-  schedulePreload();
+  if (!effectiveCanToggleOriginal.value) return;
+  emit('toggle-original');
 }
 
 function activateVideo(imageId: number) {
@@ -458,6 +570,11 @@ function onReaderKeydown(event: KeyboardEvent) {
     event.altKey ||
     event.shiftKey
   ) {
+    return;
+  }
+  if (event.key === 'Escape' && dockExpanded.value) {
+    event.preventDefault();
+    closeDock();
     return;
   }
   const key = event.key.toLowerCase();
@@ -508,6 +625,7 @@ watch(
   (open) => {
     if (open) {
       activeVideoImageId.value = null;
+      closeDock();
       clearPendingJump();
       clearProgressTimer();
       clearPreloadTimer();
@@ -524,14 +642,20 @@ watch(
 );
 
 watch(
-  () => props.volumeOnline,
-  (online) => {
-    if (!online) {
-      originalQuality.value = false;
-      hadOriginalFallback.value = false;
-    }
+  () => props.originalQuality,
+  () => {
+    hadOriginalFallback.value = false;
+    preloadedUrls.clear();
+    schedulePreload();
   }
 );
+
+watch(effectiveCanToggleOriginal, (available) => {
+  if (!available) {
+    hadOriginalFallback.value = false;
+    preloadedUrls.clear();
+  }
+});
 
 watch(
   () => [props.postId, props.readingRole, props.items.length] as const,
@@ -597,11 +721,13 @@ onMounted(() => {
   window.addEventListener('wheel', clearPendingJump, { passive: true });
   window.addEventListener('touchstart', clearPendingJump, { passive: true });
   window.addEventListener('pointerdown', clearPendingJump, { passive: true });
+  document.addEventListener('pointerdown', onOutsideDockPointerDown);
 });
 
 onBeforeUnmount(() => {
   unmounted = true;
   activeVideoImageId.value = null;
+  closeDock();
   clearPendingJump();
   clearProgressTimer();
   clearPreloadTimer();
@@ -613,6 +739,12 @@ onBeforeUnmount(() => {
   window.removeEventListener('wheel', clearPendingJump);
   window.removeEventListener('touchstart', clearPendingJump);
   window.removeEventListener('pointerdown', clearPendingJump);
+  document.removeEventListener('pointerdown', onOutsideDockPointerDown);
+});
+
+defineExpose({
+  selectWidth,
+  measureContainer
 });
 </script>
 
@@ -620,7 +752,7 @@ onBeforeUnmount(() => {
 .work-reader {
   position: relative;
   width: 100%;
-  padding-bottom: 4.5rem;
+  padding-bottom: 2.5rem;
 }
 .work-reader__resume-banner {
   display: flex;
@@ -680,12 +812,13 @@ onBeforeUnmount(() => {
 .work-reader__column {
   display: flex;
   flex-direction: column;
+  align-items: center;
   gap: 16px;
   margin: 0 auto;
   width: 100%;
 }
-.work-reader__column--standard {
-  max-width: 860px;
+.work-reader__column--fit {
+  max-width: 1120px;
 }
 .work-reader__column--wide {
   max-width: 1200px;
@@ -693,28 +826,80 @@ onBeforeUnmount(() => {
 .work-reader__column--full {
   max-width: 100%;
 }
-.work-reader__toolbar {
+.work-reader__dock {
   position: fixed;
-  left: 50%;
-  bottom: calc(1rem + var(--mobile-bottom-nav-height, 0px));
+  right: 1rem;
+  bottom: 1rem;
   z-index: 20;
-  transform: translateX(-50%);
-  display: inline-flex;
-  align-items: center;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
   gap: 0.45rem;
   max-width: calc(100vw - 1.5rem);
-  padding: 0.4rem 0.65rem;
+}
+.work-reader__dock-panel {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.4rem;
+  padding: 0.35rem 0.5rem;
   border-radius: 999px;
   border: 1px solid var(--border);
-  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
   backdrop-filter: blur(10px);
   box-shadow: 0 8px 26px rgb(0 0 0 / 18%);
-  overflow-x: auto;
+}
+.work-reader__dock-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.3rem 0.45rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface) 84%, transparent);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 6px 20px rgb(0 0 0 / 14%);
+  opacity: 0.72;
+  transition: opacity 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
+}
+.work-reader__dock:hover .work-reader__dock-pill,
+.work-reader__dock:focus-within .work-reader__dock-pill,
+.work-reader__dock--expanded .work-reader__dock-pill {
+  opacity: 1;
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 18%);
+}
+.work-reader__dock-trigger,
+.work-reader__dock-top-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  border: 0;
+  border-radius: 999px;
+  padding: 0.24rem 0.5rem;
+  background: transparent;
+  color: var(--text);
+  font-size: 0.78rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.work-reader__dock-trigger:hover,
+.work-reader__dock-top-btn:hover {
+  background: var(--surface-hover);
+}
+.work-reader__dock-chevron {
+  font-size: 0.68rem;
+  color: var(--muted);
+  transition: transform 0.15s ease;
+}
+.work-reader__dock-chevron--open {
+  transform: rotate(180deg);
 }
 .work-reader__counter {
-  padding: 0 0.35rem;
   color: var(--text);
-  font-size: 0.82rem;
+  font-size: 0.8rem;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -753,5 +938,11 @@ onBeforeUnmount(() => {
 .work-reader__tool-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+@media (max-width: 767.98px) {
+  .work-reader__dock {
+    right: 0.75rem;
+    bottom: calc(0.75rem + var(--mobile-bottom-nav-height, 3.55rem));
+  }
 }
 </style>

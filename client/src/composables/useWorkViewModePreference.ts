@@ -1,10 +1,16 @@
 import { readonly, ref } from 'vue';
 
 export type WorkViewMode = 'grid' | 'reader';
-export type WorkReaderWidth = 'standard' | 'wide' | 'full';
+export type WorkReaderWidth = 'fit' | 'wide' | 'full';
 
 const VIEW_MODE_STORAGE_KEY = 'foldergram-work-view-mode';
 const READER_WIDTH_STORAGE_KEY = 'foldergram-work-reader-width';
+
+export function normalizeReaderWidth(raw: unknown): WorkReaderWidth {
+  if (raw === 'wide' || raw === 'full') return raw;
+  // Smoothly migrate legacy persisted 'standard' (PR #60) and any unknown values to 'fit'.
+  return 'fit';
+}
 
 function readViewMode(): WorkViewMode {
   if (typeof window === 'undefined') return 'grid';
@@ -16,13 +22,11 @@ function readViewMode(): WorkViewMode {
 }
 
 function readReaderWidth(): WorkReaderWidth {
-  if (typeof window === 'undefined') return 'standard';
+  if (typeof window === 'undefined') return 'fit';
   try {
-    const raw = window.localStorage.getItem(READER_WIDTH_STORAGE_KEY);
-    if (raw === 'wide' || raw === 'full') return raw;
-    return 'standard';
+    return normalizeReaderWidth(window.localStorage.getItem(READER_WIDTH_STORAGE_KEY));
   } catch {
-    return 'standard';
+    return 'fit';
   }
 }
 
@@ -52,9 +56,10 @@ export function useWorkViewModePreference() {
   }
 
   function setReaderWidth(width: WorkReaderWidth): boolean {
-    readerWidth.value = width;
+    const normalized = normalizeReaderWidth(width);
+    readerWidth.value = normalized;
     try {
-      window.localStorage.setItem(READER_WIDTH_STORAGE_KEY, width);
+      window.localStorage.setItem(READER_WIDTH_STORAGE_KEY, normalized);
       readerWidthSaveFailed = false;
       return true;
     } catch {

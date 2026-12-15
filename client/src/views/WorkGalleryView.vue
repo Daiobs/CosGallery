@@ -109,6 +109,40 @@
           </div>
           </div>
         </div>
+        <div
+          v-if="viewMode === 'reader' && mediaItems.length > 0"
+          class="work-gallery__reader-bar"
+          role="toolbar"
+          :aria-label="t('workGallery.readerControlsLabel')"
+          data-test="reader-header-controls"
+        >
+          <div class="work-gallery__reader-group" role="group" :aria-label="t('workGallery.readerWidthLabel')">
+            <button
+              v-for="option in READER_WIDTH_OPTIONS"
+              :key="option.value"
+              type="button"
+              class="work-gallery__reader-btn"
+              :class="{ 'work-gallery__reader-btn--active': readerWidth === option.value }"
+              :aria-pressed="readerWidth === option.value"
+              :data-test="`reader-width-${option.value}`"
+              @click="handleSelectReaderWidth(option.value)"
+            >
+              {{ t(option.labelKey) }}
+            </button>
+          </div>
+          <button
+            v-if="canToggleOriginal"
+            type="button"
+            class="work-gallery__reader-btn"
+            :class="{ 'work-gallery__reader-btn--active': readerOriginalQuality }"
+            :aria-pressed="readerOriginalQuality"
+            :title="t('workGallery.readerOriginalTitle')"
+            data-test="reader-original-toggle"
+            @click="toggleReaderOriginal"
+          >
+            {{ t('workGallery.readerOriginal') }}
+          </button>
+        </div>
         <p
           v-if="likesStore.actionError(work.id)"
           role="alert"
@@ -123,13 +157,17 @@
       </div>
       <WorkReaderStream
         v-else-if="viewMode === 'reader'"
+        ref="readerStreamRef"
         :post-id="work.id"
         :items="mediaItems"
         :background-path="backgroundPath"
         :creator-id="canonicalId"
-        :volume-online="work.volume?.online !== false"
+        :volume-online="volumeOnline"
+        :original-quality="readerOriginalQuality"
+        :can-toggle-original="canToggleOriginal"
         :modal-open="readerModalOpen"
         :reading-role="readingProgressRole"
+        @toggle-original="toggleReaderOriginal"
       />
       <div
         v-else
@@ -179,7 +217,7 @@ import { fetchCanonicalCreator, fetchCanonicalCreatorWork, fetchImage, fetchFold
 import type { WorkRemovalResult } from '../api/work-removal';
 import { RequestError } from '../api/http';
 import { useJustifiedAlbumGridPreference } from '../composables/useJustifiedAlbumGridPreference';
-import { useWorkViewModePreference } from '../composables/useWorkViewModePreference';
+import { useWorkViewModePreference, type WorkReaderWidth } from '../composables/useWorkViewModePreference';
 import CollectionBookmark from '../components/CollectionBookmark.vue';
 import WorkMediaCard from '../components/WorkMediaCard.vue';
 import WorkReaderStream from '../components/WorkReaderStream.vue';
@@ -193,6 +231,7 @@ import { useCreatorReadingStore } from '../stores/creator-reading';
 import type { ImageDetail } from '../types/api';
 import { justifiedRowLayout } from '../utils/justified-grid';
 import { refreshLibraryAfterRemoval } from '../utils/refresh-library';
+import { READER_WIDTH_OPTIONS } from '../utils/work-reader-layout';
 import { resolveReadingProgressRole } from '../utils/work-reading-progress';
 import { canonicalCreatorRoute, canonicalWorkGalleryRoute, libraryReadingQuery, orderedMediaItems, parsePositiveId, workTitle } from '../utils/work-gallery';
 
@@ -231,8 +270,33 @@ function resolveFixedGridColumns(viewportWidth: number): number {
 
 const mediaItems = computed(() => orderedMediaItems(work.value?.mediaItems));
 const { enabled: justifiedEnabled } = useJustifiedAlbumGridPreference();
-const { viewMode, setViewMode } = useWorkViewModePreference();
+const { viewMode, readerWidth, setViewMode, setReaderWidth } = useWorkViewModePreference();
 const readingProgressRole = computed(() => resolveReadingProgressRole(authStore));
+const readerStreamRef = ref<InstanceType<typeof WorkReaderStream> | null>(null);
+const readerOriginalQuality = ref(false);
+const volumeOnline = computed(() => work.value?.volume?.online !== false);
+const hasAvailableOriginalImage = computed(() =>
+  mediaItems.value.some(
+    (item) =>
+      item.mediaType === 'image' &&
+      typeof item.originalUrl === 'string' &&
+      item.originalUrl.trim().length > 0
+  )
+);
+const canToggleOriginal = computed(() => volumeOnline.value && hasAvailableOriginalImage.value);
+
+function handleSelectReaderWidth(preset: WorkReaderWidth) {
+  if (readerStreamRef.value) {
+    readerStreamRef.value.selectWidth(preset);
+    return;
+  }
+  setReaderWidth(preset);
+}
+
+function toggleReaderOriginal() {
+  if (!canToggleOriginal.value) return;
+  readerOriginalQuality.value = !readerOriginalQuality.value;
+}
 const gridElement = ref<HTMLElement | null>(null);
 const gridWidth = ref(0);
 const gridTop = ref(0);
@@ -571,9 +635,28 @@ async function loadWork() {
   }
 }
 
-watch([work, canonicalCreatorName], () => {
-  void nextTick(() => measureGrid());
+watch(canToggleOriginal, (available) => {
+  if (!available) {
+    readerOriginalQuality.value = false;
+  }
 });
+watch(
+  () => work.value?.id,
+  (nextId, prevId) => {
+    if (nextId !== prevId) {
+      readerOriginalQuality.value = false;
+    }
+  }
+);
+watch(
+  [work, canonicalCreatorName, canToggleOriginal, () => likesStore.actionError(work.value?.id ?? 0)],
+  () => {
+    void nextTick(() => {
+      measureGrid();
+      readerStreamRef.value?.measureContainer();
+    });
+  }
+);
 watch(showMedia, (open) => {
   if (!open) {
     void nextTick(() => measureGrid());
@@ -624,6 +707,16 @@ onBeforeUnmount(() => {
 .work-gallery__view-btn { border: 0; border-radius: 999px; padding: 0.3rem 0.72rem; background: transparent; color: var(--muted); font-size: 0.82rem; font-weight: 600; cursor: pointer; white-space: nowrap; }
 .work-gallery__view-btn:hover { color: var(--text); }
 .work-gallery__view-btn--active { background: var(--surface); color: var(--text); box-shadow: 0 1px 3px rgb(0 0 0 / 12%); }
+.work-gallery__reader-bar { display: flex; align-items: center; justify-content: flex-end; gap: 0.45rem; flex-wrap: wrap; margin-top: 0.75rem; }
+.work-gallery__reader-group { display: inline-flex; align-items: center; gap: 0.15rem; padding: 0.14rem; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-alt); }
+.work-gallery__reader-btn { border: 1px solid transparent; border-radius: 999px; padding: 0.26rem 0.68rem; background: transparent; color: var(--muted); font-size: 0.8rem; font-weight: 600; white-space: nowrap; cursor: pointer; }
+.work-gallery__reader-btn:hover { color: var(--text); background: var(--surface-hover); }
+.work-gallery__reader-bar > .work-gallery__reader-btn { border-color: var(--border); background: var(--surface); color: var(--text); }
+.work-gallery__reader-btn--active,
+.work-gallery__reader-bar > .work-gallery__reader-btn--active { border-color: var(--accent); background: var(--accent); color: #fff; }
+.work-gallery__reader-btn--active:hover,
+.work-gallery__reader-bar > .work-gallery__reader-btn--active:hover { background: var(--accent); color: #fff; opacity: 0.92; }
+@media (max-width: 639.98px) { .work-gallery__reader-bar { justify-content: flex-start; } }
 .work-gallery__actions { display: inline-flex; align-items: center; gap: 0.45rem; flex-shrink: 0; }
 .work-gallery__action-btn { display: inline-flex; align-items: center; justify-content: center; width: 2.25rem; height: 2.25rem; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; }
 .work-gallery__action-btn:hover:not(:disabled) { background: var(--surface-hover); }

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   buildReelQueue,
+  LANDSCAPE_REEL_ASPECT_RATIO,
   rankReelCandidates,
   type ReelRecommendationCandidate
 } from '../src/utils/reels-utils.js';
@@ -169,5 +170,30 @@ describe('reels utils', () => {
 
     expect(queue[0]?.folderSlug).toBe('alpha');
     expect(queue[1]?.folderSlug).not.toBe('alpha');
+  });
+
+  it('favors 16:9 widescreen candidates when ranking with landscape targetAspectRatio', () => {
+    const candidates = [
+      createCandidate(1, {
+        folderSlug: 'near-square',
+        width: 1100,
+        height: 1000,
+        takenAt: 1_778_400_000_000,
+        sortTimestamp: 1_778_400_000_000
+      }),
+      createCandidate(2, {
+        folderSlug: 'widescreen',
+        width: 1920,
+        height: 1080,
+        takenAt: 1_778_400_000_000,
+        sortTimestamp: 1_778_400_000_000
+      })
+    ];
+
+    const portraitRanked = rankReelCandidates(candidates, 17);
+    const landscapeRanked = rankReelCandidates(candidates, 17, {}, { targetAspectRatio: LANDSCAPE_REEL_ASPECT_RATIO });
+
+    expect(portraitRanked[0]?.candidate.id).toBe(1);
+    expect(landscapeRanked[0]?.candidate.id).toBe(2);
   });
 });

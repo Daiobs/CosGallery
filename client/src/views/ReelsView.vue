@@ -28,16 +28,70 @@
       <p class="reels-view__eyebrow">{{ t('nav.reels') }}</p>
       <h1 class="reels-view__title">{{ t('reels.view.loadErrorTitle') }}</h1>
       <p class="reels-view__message">{{ reelsStore.error }}</p>
-      <button class="removal-button removal-neutral" type="button" :disabled="reelsStore.loading" @click="reloadReels">{{ t('reels.view.reload') }}</button>
+      <div class="reels-view__message-actions">
+        <button class="removal-button removal-neutral" type="button" :disabled="reelsStore.loading" @click="reloadReels">{{ t('reels.view.reload') }}</button>
+        <button
+          v-if="reelsStore.orientation !== 'all'"
+          class="removal-button removal-neutral"
+          type="button"
+          data-test="reels-reset-orientation"
+          :disabled="reelsStore.loading"
+          @click="handleOrientationChange('all')"
+        >
+          {{ t('reels.view.showAllOrientations') }}
+        </button>
+      </div>
     </section>
 
-    <section v-else-if="reelsStore.initialized && reelsStore.items.length === 0" class="reels-view__message-card">
-      <p class="reels-view__eyebrow">{{ t('nav.reels') }}</p>
-      <h1 class="reels-view__title">{{ t('reels.view.emptyTitle') }}</h1>
-      <p class="reels-view__message">{{ t('reels.view.emptyDescription') }}</p>
-    </section>
+    <template v-else>
+      <div
+        v-if="!isMobileViewport"
+        class="reels-view__topbar"
+      >
+        <div
+          class="reels-view__orientation-switch"
+          role="group"
+          :aria-label="t('reels.view.orientationLabel')"
+          data-test="reels-orientation-switcher"
+        >
+          <button
+            v-for="option in ORIENTATION_OPTIONS"
+            :key="option.value"
+            type="button"
+            class="reels-view__orientation-btn"
+            :class="{ 'reels-view__orientation-btn--active': reelsStore.orientation === option.value }"
+            :aria-pressed="reelsStore.orientation === option.value"
+            :data-test="`reels-orientation-${option.value}`"
+            @click="handleOrientationChange(option.value)"
+          >
+            {{ t(option.labelKey) }}
+          </button>
+        </div>
+      </div>
 
-    <div v-else class="reels-view__layout">
+      <section v-if="reelsStore.initialized && reelsStore.items.length === 0" class="reels-view__message-card">
+        <p class="reels-view__eyebrow">{{ t('nav.reels') }}</p>
+        <h1 class="reels-view__title">{{ emptyTitleText }}</h1>
+        <p class="reels-view__message">{{ emptyDescriptionText }}</p>
+        <div v-if="reelsStore.orientation !== 'all'" class="reels-view__message-actions">
+          <button
+            class="removal-button removal-neutral"
+            type="button"
+            data-test="reels-reset-orientation"
+            :disabled="reelsStore.loading"
+            @click="handleOrientationChange('all')"
+          >
+            {{ t('reels.view.showAllOrientations') }}
+          </button>
+        </div>
+      </section>
+
+      <div
+        v-else
+        class="reels-view__layout"
+        :class="{ 'reels-view__layout--landscape': desktopStageMode === 'landscape' }"
+        :data-stage-mode="desktopStageMode"
+      >
       <div class="reels-view__deck-shell">
         <ReelDeck
           ref="deckElement"
@@ -137,7 +191,8 @@
           </template>
         </ReelActionRail>
       </div>
-    </div>
+      </div>
+    </template>
   </section>
 </template>
 
@@ -152,6 +207,14 @@ import ReelInfoSidebar from '../components/ReelInfoSidebar.vue';
 import { useAppStore } from '../stores/app';
 import { useFoldersStore } from '../stores/folders';
 import { useReelsStore } from '../stores/reels';
+import type { ReelsOrientation } from '../types/api';
+import { resolveDesktopReelStageMode } from '../utils/reels';
+
+const ORIENTATION_OPTIONS: ReadonlyArray<{ value: ReelsOrientation; labelKey: string }> = [
+  { value: 'all', labelKey: 'reels.view.orientationAll' },
+  { value: 'portrait', labelKey: 'reels.view.orientationPortrait' },
+  { value: 'landscape', labelKey: 'reels.view.orientationLandscape' }
+];
 
 const route = useRoute();
 const router = useRouter();
@@ -167,8 +230,16 @@ const isMobileViewport = computed(() => viewportWidth.value < 768);
 const isHomeOverlay = computed(
   () => route.query.from === 'home' && Boolean(appStore.reelModalBackgroundPath)
 );
+const activeItem = computed(() => reelsStore.activeItem);
+const desktopStageMode = computed(() =>
+  resolveDesktopReelStageMode(reelsStore.orientation, activeItem.value, reelsStore.anchorReelId)
+);
 const desktopInfoPanelSide = computed<'left' | 'right'>(() =>
-  !isMobileViewport.value && viewportWidth.value > viewportHeight.value ? 'right' : 'left'
+  !isMobileViewport.value &&
+  desktopStageMode.value !== 'landscape' &&
+  viewportWidth.value > viewportHeight.value
+    ? 'right'
+    : 'left'
 );
 const desktopInfoPanelSideClass = computed(() =>
   desktopInfoPanelSide.value === 'right'
@@ -178,8 +249,17 @@ const desktopInfoPanelSideClass = computed(() =>
 const desktopInfoSidebarAnchor = computed<'left' | 'right'>(() =>
   desktopInfoPanelSide.value === 'right' ? 'left' : 'right'
 );
+const emptyTitleText = computed(() => {
+  if (reelsStore.orientation === 'portrait') return t('reels.view.emptyPortraitTitle');
+  if (reelsStore.orientation === 'landscape') return t('reels.view.emptyLandscapeTitle');
+  return t('reels.view.emptyTitle');
+});
+const emptyDescriptionText = computed(() => {
+  if (reelsStore.orientation === 'portrait') return t('reels.view.emptyPortraitDescription');
+  if (reelsStore.orientation === 'landscape') return t('reels.view.emptyLandscapeDescription');
+  return t('reels.view.emptyDescription');
+});
 
-const activeItem = computed(() => reelsStore.activeItem);
 const activeFolder = computed(() =>
   activeItem.value ? foldersStore.items.find((folder) => folder.slug === activeItem.value?.folderSlug) ?? null : null
 );
@@ -379,6 +459,34 @@ async function reloadReels() {
   }
 }
 
+async function handleOrientationChange(nextOrientation: ReelsOrientation) {
+  const request = ++latestRouteRequest;
+  loadingLinkedReel = false;
+  pendingDeckRouteId = null;
+  hasInvalidRouteError = false;
+  isInfoSidebarOpen.value = false;
+  await reelsStore.setOrientation(nextOrientation);
+  if (request !== latestRouteRequest) {
+    return;
+  }
+  if (!reelsStore.error && reelsStore.activeReelId !== null) {
+    const id = String(reelsStore.activeReelId);
+    if (getRouteReelId() !== id) {
+      pendingDeckRouteId = id;
+      await router.replace({
+        name: 'reels',
+        params: { id },
+        query: route.query,
+        ...(isHomeOverlay.value ? { state: { reelSessionKey: reelsStore.sessionKey } } : {})
+      });
+    }
+    await nextTick();
+    if (request === latestRouteRequest && reelsStore.activeReelId !== null) {
+      deckElement.value?.scrollToReel(reelsStore.activeReelId);
+    }
+  }
+}
+
 async function handlePrefetch(activeIndex: number) {
   await reelsStore.prefetchIfNeeded(activeIndex);
 }
@@ -485,10 +593,54 @@ watch(activeItem, (item) => {
 <style scoped>
 .reels-view {
   position: relative;
+  display: flex;
+  flex-direction: column;
   height: 100%;
   min-height: 100%;
   background: var(--bg);
   color: var(--text);
+}
+
+.reels-view__topbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.55rem 4.25rem 0.2rem;
+  z-index: 5;
+}
+
+.reels-view__orientation-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.16rem;
+  padding: 0.18rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+
+.reels-view__orientation-btn {
+  border: 0;
+  border-radius: 999px;
+  padding: 0.28rem 0.78rem;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.reels-view__orientation-btn:hover {
+  color: var(--text);
+}
+
+.reels-view__orientation-btn--active {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 12%);
 }
 
 .reels-view__close {
@@ -528,19 +680,31 @@ watch(activeItem, (item) => {
   --reels-desktop-column-gap: 0.85rem;
   --reel-stage-block-gap: 0.75rem;
   --reel-stage-inline-gap: 1.25rem;
+  --reels-desktop-stage-aspect: 9 / 16;
+  --reels-desktop-stage-ratio: 0.5625;
   --reels-desktop-stage-width: 24.4rem;
   --reels-desktop-stage-height: calc(var(--reels-desktop-stage-width) * 16 / 9);
   position: relative;
+  flex: 1 1 auto;
   display: grid;
   grid-template-columns: minmax(0, var(--reels-desktop-stage-width)) var(--reels-desktop-rail-width);
   column-gap: var(--reels-desktop-column-gap);
   justify-content: center;
   align-items: center;
-  height: 100%;
-  min-height: 100%;
+  min-height: 0;
   width: 100%;
   padding: 0 0.75rem;
   container-type: size;
+}
+
+.reels-view__layout--landscape {
+  --reels-desktop-stage-aspect: 16 / 9;
+  --reels-desktop-stage-ratio: 1.7777778;
+  --reels-desktop-stage-width: min(
+    64rem,
+    calc(100% - var(--reels-desktop-rail-width) - var(--reels-desktop-column-gap) - var(--reel-stage-inline-gap))
+  );
+  --reels-desktop-stage-height: calc(var(--reels-desktop-stage-width) * 9 / 16);
 }
 
 @supports (width: 1cqw) {
@@ -551,9 +715,18 @@ watch(activeItem, (item) => {
     );
     --reels-desktop-stage-height: calc(var(--reels-desktop-stage-width) * 16 / 9);
   }
+
+  .reels-view__layout--landscape {
+    --reels-desktop-stage-width: min(
+      calc((100cqh - var(--reel-stage-block-gap)) * 16 / 9),
+      calc(100cqw - var(--reels-desktop-rail-width) - var(--reels-desktop-column-gap) - var(--reel-stage-inline-gap))
+    );
+    --reels-desktop-stage-height: calc(var(--reels-desktop-stage-width) * 9 / 16);
+  }
 }
 
 .reels-view__deck-shell {
+  --reels-stage-inner-inline-gap: 0px;
   height: 100%;
   min-height: 0;
   min-width: 0;
@@ -682,12 +855,18 @@ watch(activeItem, (item) => {
   display: grid;
   gap: 0.75rem;
   width: min(100%, 30rem);
-  margin: 0 auto;
+  margin: auto;
   padding: 2rem 1.5rem;
   border: 1px solid var(--border);
   border-radius: 1.4rem;
   background: var(--surface);
   box-shadow: var(--shadow);
+}
+
+.reels-view__message-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
 }
 
 .reels-view__eyebrow {
@@ -715,6 +894,10 @@ watch(activeItem, (item) => {
 }
 
 @media (max-width: 767.98px) {
+  .reels-view {
+    display: block;
+  }
+
   .reels-view__close {
     top: calc(0.75rem + env(safe-area-inset-top, 0px));
     right: calc(0.75rem + env(safe-area-inset-right, 0px));
@@ -731,8 +914,11 @@ watch(activeItem, (item) => {
     outline-color: #fff;
   }
 
-  .reels-view__layout {
+  .reels-view__layout,
+  .reels-view__layout--landscape {
     display: block;
+    height: 100%;
+    min-height: 100%;
     padding: 0;
   }
 
