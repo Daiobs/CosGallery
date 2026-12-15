@@ -1,14 +1,18 @@
 import { defineStore } from 'pinia';
 
 import { fetchReel, fetchReels } from '../api/gallery';
+import { useReelsOrientationPreference } from '../composables/useReelsOrientationPreference';
 import { i18n } from '../locales';
-import type { ReelItem, ReelsFeedMode } from '../types/api';
+import type { ReelItem, ReelsFeedMode, ReelsOrientation } from '../types/api';
 import { resolveReelsAffinitySnapshot, type ReelsAffinitySnapshot } from '../utils/reels';
 import { useAppStore } from './app';
 
 interface ReelSessionSnapshot {
   mode: ReelsFeedMode;
   loadedMode: ReelsFeedMode | null;
+  orientation: ReelsOrientation;
+  loadedOrientation: ReelsOrientation | null;
+  anchorReelId: number | null;
   items: ReelItem[];
   page: number;
   cursor: string | null;
@@ -29,6 +33,9 @@ interface ReelsState {
   savedSessions: Record<string, ReelSessionSnapshot>;
   mode: ReelsFeedMode;
   loadedMode: ReelsFeedMode | null;
+  orientation: ReelsOrientation;
+  loadedOrientation: ReelsOrientation | null;
+  anchorReelId: number | null;
   items: ReelItem[];
   page: number;
   limit: number;
@@ -59,6 +66,9 @@ export const useReelsStore = defineStore('reels', {
     savedSessions: {},
     mode: 'random',
     loadedMode: null,
+    orientation: useReelsOrientationPreference().orientation.value,
+    loadedOrientation: null,
+    anchorReelId: null,
     items: [],
     page: 1,
     limit: 6,
@@ -82,16 +92,19 @@ export const useReelsStore = defineStore('reels', {
     syncModeWithDefault(force = false) {
       const appStore = useAppStore();
       const nextMode = appStore.defaultReelsFeedMode;
+      const nextOrientation = useReelsOrientationPreference().orientation.value;
       const modeChanged = this.mode !== nextMode;
+      const orientationChanged = this.orientation !== nextOrientation;
 
       this.mode = nextMode;
+      this.orientation = nextOrientation;
 
-      if (modeChanged) {
+      if (modeChanged || orientationChanged) {
         this.seed = null;
       }
 
-      this.affinitySnapshot = this.mode === 'recommended' && !force && !modeChanged ? this.affinitySnapshot : null;
-      return modeChanged;
+      this.affinitySnapshot = this.mode === 'recommended' && !force && !modeChanged && !orientationChanged ? this.affinitySnapshot : null;
+      return modeChanged || orientationChanged;
     },
 
     ensureSeed() {
@@ -105,6 +118,9 @@ export const useReelsStore = defineStore('reels', {
 
     setActiveReel(id: number | null) {
       this.activeReelId = id;
+      if (id !== this.anchorReelId) {
+        this.anchorReelId = null;
+      }
     },
 
     invalidatePendingOpenReel() {
@@ -121,6 +137,9 @@ export const useReelsStore = defineStore('reels', {
       this.savedSessions[this.sessionKey] = {
         mode: this.mode,
         loadedMode: this.loadedMode,
+        orientation: this.orientation,
+        loadedOrientation: this.loadedOrientation,
+        anchorReelId: this.anchorReelId,
         items: [...this.items],
         page: this.page,
         cursor: this.cursor,
@@ -155,6 +174,9 @@ export const useReelsStore = defineStore('reels', {
       this.items = saved ? [...saved.items] : [];
       this.mode = saved?.mode ?? 'random';
       this.loadedMode = saved?.loadedMode ?? null;
+      this.orientation = saved?.orientation ?? useReelsOrientationPreference().orientation.value;
+      this.loadedOrientation = saved?.loadedOrientation ?? null;
+      this.anchorReelId = saved?.anchorReelId ?? null;
       this.page = saved?.page ?? 1;
       this.cursor = saved?.cursor ?? null;
       this.hasMore = saved?.hasMore ?? true;
@@ -171,6 +193,9 @@ export const useReelsStore = defineStore('reels', {
       this.savedSessions = {};
       this.mode = 'random';
       this.loadedMode = null;
+      this.orientation = useReelsOrientationPreference().orientation.value;
+      this.loadedOrientation = null;
+      this.anchorReelId = null;
       this.items = [];
       this.page = 1;
       this.hasMore = true;
@@ -185,19 +210,41 @@ export const useReelsStore = defineStore('reels', {
       this.invalidatePendingOpenReel();
     },
 
+    async setOrientation(nextOrientation: ReelsOrientation) {
+      const preference = useReelsOrientationPreference();
+      preference.setOrientation(nextOrientation);
+      const normalized = preference.orientation.value;
+      const unchanged =
+        this.orientation === normalized &&
+        this.loadedOrientation === normalized &&
+        this.anchorReelId === null &&
+        this.initialized &&
+        !this.error;
+
+      this.orientation = normalized;
+      if (unchanged) {
+        return;
+      }
+
+      this.invalidatePendingOpenReel();
+      this.anchorReelId = null;
+      await this.loadInitial(true);
+    },
+
     async loadInitial(force = false) {
-      const modeChanged = this.syncModeWithDefault(force);
+      const preferenceChanged = this.syncModeWithDefault(force);
       if (force) {
         this.seed = null;
       }
       const queueRequiresSeed = this.mode !== 'recent';
       const queueMatchesMode = this.loadedMode === this.mode && (!queueRequiresSeed || this.seed !== null);
+      const queueMatchesOrientation = this.loadedOrientation === this.orientation;
 
-      if (this.initialized && !force && !modeChanged && queueMatchesMode) {
+      if (this.initialized && !force && !preferenceChanged && queueMatchesMode && queueMatchesOrientation) {
         return;
       }
 
-      if (this.loading && !force && !modeChanged) {
+      if (this.loading && !force && !preferenceChanged) {
         return;
       }
 
@@ -205,6 +252,8 @@ export const useReelsStore = defineStore('reels', {
       this.loading = false;
       this.items = [];
       this.loadedMode = null;
+      this.loadedOrientation = null;
+      this.anchorReelId = null;
       this.page = 1;
       this.hasMore = true;
       this.error = null;
@@ -247,6 +296,7 @@ export const useReelsStore = defineStore('reels', {
             this.mode === 'recent' ? undefined : this.ensureSeed(),
             {
               ...(this.cursor ? { cursor: this.cursor } : {}),
+              ...(this.orientation !== 'all' ? { orientation: this.orientation } : {}),
               ...(this.mode === 'recommended'
                 ? {
                     lastFolder: this.affinitySnapshot?.lastFolder ?? null,
@@ -272,6 +322,7 @@ export const useReelsStore = defineStore('reels', {
           addedUnique = uniqueItems.length > 0;
           this.cursor = payload.nextCursor ?? null;
           this.loadedMode = payload.mode ?? this.mode;
+          this.loadedOrientation = payload.orientation ?? this.orientation;
           this.page = (payload.page ?? this.page) + 1;
           this.hasMore = payload.hasMore;
           this.initialized = true;
@@ -306,7 +357,11 @@ export const useReelsStore = defineStore('reels', {
         throw new Error(i18n.global.t('reels.view.invalidReelId'));
       }
 
-      if (!this.initialized) {
+      const preferredOrientation = useReelsOrientationPreference().orientation.value;
+      const orientationDrift =
+        this.loadedOrientation !== null && this.loadedOrientation !== preferredOrientation;
+
+      if (!this.initialized || orientationDrift) {
         await this.loadInitial();
         if (openRequestId !== this.openReelRequestId) {
           return false;
@@ -332,6 +387,7 @@ export const useReelsStore = defineStore('reels', {
         return false;
       }
 
+      this.anchorReelId = item.id;
       this.activeReelId = item.id;
       this.error = null;
       return true;

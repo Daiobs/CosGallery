@@ -1,5 +1,11 @@
 import type { FeedImage } from '../types/models.js';
 
+export type ReelsOrientation = 'all' | 'portrait' | 'landscape';
+
+export interface ReelRankingOptions {
+  targetAspectRatio?: number;
+}
+
 export interface ReelQueueSeed {
   id: number;
   folderSlug: string;
@@ -37,13 +43,16 @@ export const REEL_RECOMMENDATION_WEIGHTS = {
 const PRIMARY_REPEAT_FOLDER_PENALTY = 0.5;
 const SECONDARY_REPEAT_FOLDER_PENALTY = 0.15;
 const FOLDER_REPEAT_COUNT_PENALTY = 0.03;
-const TARGET_REEL_ASPECT_RATIO = 9 / 16;
+export const PORTRAIT_REEL_ASPECT_RATIO = 9 / 16;
+export const LANDSCAPE_REEL_ASPECT_RATIO = 16 / 9;
+const TARGET_REEL_ASPECT_RATIO = PORTRAIT_REEL_ASPECT_RATIO;
 
 interface ReelScoreContext {
   maximumTimestamp: number;
   minimumTimestamp: number;
   folderAffinityLookup: Map<string, number>;
   seed: number;
+  targetAspectRatio: number;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -101,13 +110,17 @@ function getFolderAffinityLookup(signals: ReelAffinitySignals): Map<string, numb
   );
 }
 
-function getAspectRatioScore(width: number, height: number): number {
+function getAspectRatioScore(
+  width: number,
+  height: number,
+  targetAspectRatio = TARGET_REEL_ASPECT_RATIO
+): number {
   if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
     return 0;
   }
 
   const aspectRatio = width / height;
-  const distanceFromTarget = Math.abs(aspectRatio - TARGET_REEL_ASPECT_RATIO);
+  const distanceFromTarget = Math.abs(aspectRatio - targetAspectRatio);
   return clamp(1 - distanceFromTarget / 1.05, 0, 1);
 }
 
@@ -141,16 +154,18 @@ export function scoreReelCandidate<T extends ReelQueueSeed = ReelRecommendationC
   candidate: T,
   seed: number,
   signals: ReelAffinitySignals,
-  candidates: T[]
+  candidates: T[],
+  options: ReelRankingOptions = {}
 ): number {
-  const context = createReelScoreContext(candidates, seed, signals);
+  const context = createReelScoreContext(candidates, seed, signals, options);
   return scoreReelCandidateWithContext(candidate, context);
 }
 
 function createReelScoreContext<T extends ReelQueueSeed>(
   candidates: T[],
   seed: number,
-  signals: ReelAffinitySignals
+  signals: ReelAffinitySignals,
+  options: ReelRankingOptions = {}
 ): ReelScoreContext {
   let minimumTimestamp = Number.POSITIVE_INFINITY;
   let maximumTimestamp = Number.NEGATIVE_INFINITY;
@@ -160,11 +175,17 @@ function createReelScoreContext<T extends ReelQueueSeed>(
     if (timestamp > maximumTimestamp) maximumTimestamp = timestamp;
   }
 
+  const targetAspectRatio =
+    typeof options.targetAspectRatio === 'number' && Number.isFinite(options.targetAspectRatio) && options.targetAspectRatio > 0
+      ? options.targetAspectRatio
+      : TARGET_REEL_ASPECT_RATIO;
+
   return {
     minimumTimestamp,
     maximumTimestamp,
     folderAffinityLookup: getFolderAffinityLookup(signals),
-    seed
+    seed,
+    targetAspectRatio
   };
 }
 
@@ -172,7 +193,7 @@ function scoreReelCandidateWithContext(candidate: ReelQueueSeed, context: ReelSc
   const freshnessScore = getFreshnessScore(candidate, context.minimumTimestamp, context.maximumTimestamp);
   const likedScore = candidate.likedAt ? 1 : 0;
   const folderAffinityScore = context.folderAffinityLookup.get(candidate.folderSlug) ?? 0;
-  const portraitFitScore = getAspectRatioScore(candidate.width, candidate.height);
+  const portraitFitScore = getAspectRatioScore(candidate.width, candidate.height, context.targetAspectRatio);
   const durationFitScore = getDurationScore(candidate.durationMs);
   const seededJitterScore = createSeededUnit(context.seed, candidate.id);
 
@@ -189,9 +210,10 @@ function scoreReelCandidateWithContext(candidate: ReelQueueSeed, context: ReelSc
 export function rankReelCandidates<T extends ReelQueueSeed = ReelRecommendationCandidate>(
   candidates: T[],
   seed: number,
-  signals: ReelAffinitySignals = {}
+  signals: ReelAffinitySignals = {},
+  options: ReelRankingOptions = {}
 ): RankedReelCandidate<T>[] {
-  const context = createReelScoreContext(candidates, seed, signals);
+  const context = createReelScoreContext(candidates, seed, signals, options);
 
   return candidates
     .map((candidate) => ({
@@ -240,13 +262,14 @@ function isBetterHeapNode<T extends ReelQueueSeed>(a: FolderHeapNode<T>, b: Fold
 export function buildReelQueue<T extends ReelQueueSeed = ReelRecommendationCandidate>(
   candidates: T[],
   seed: number,
-  signals: ReelAffinitySignals = {}
+  signals: ReelAffinitySignals = {},
+  options: ReelRankingOptions = {}
 ): T[] {
   if (candidates.length === 0) {
     return [];
   }
 
-  const rankedCandidates = rankReelCandidates(candidates, seed, signals);
+  const rankedCandidates = rankReelCandidates(candidates, seed, signals, options);
   // Every candidate in a folder receives the same penalties. Only its highest
   // ranked remaining video can win; maintaining an indexed max-heap over folder
   // heads reduces queue construction from O(N * F) to O(N log F) with identical

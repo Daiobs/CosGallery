@@ -8,12 +8,16 @@ describe('post and image API namespaces', () => {
     vi.unstubAllGlobals();
   });
 
-  it('uses media playback IDs and transports the opaque reels cursor',async()=>{
+  it('uses media playback IDs and transports the opaque reels cursor and orientation',async()=>{
     const fetchMock=vi.fn().mockResolvedValue({ok:true,json:vi.fn().mockResolvedValue({items:[]})});vi.stubGlobal('fetch',fetchMock);
     await fetchReelPlayback(901,undefined,true);expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/reels/media/901/playback?fallback=1');
     await fetchReels(2,6,'recommended',42,{cursor:'opaque:value/next',lastFolder:'alpha'});
-    const url=new URL(fetchMock.mock.calls[1]![0],'http://test.invalid');expect(url.searchParams.get('cursor')).toBe('opaque:value/next');expect(url.searchParams.get('lastFolder')).toBe('alpha');
-    await fetchReel(901);expect(fetchMock.mock.calls[2]?.[0]).toBe('/api/reels/media/901');
+    const url=new URL(fetchMock.mock.calls[1]![0],'http://test.invalid');expect(url.searchParams.get('cursor')).toBe('opaque:value/next');expect(url.searchParams.get('lastFolder')).toBe('alpha');expect(url.searchParams.has('orientation')).toBe(false);
+    await fetchReels(1,6,'random',7,{orientation:'landscape'});
+    const landscapeUrl=new URL(fetchMock.mock.calls[2]![0],'http://test.invalid');expect(landscapeUrl.searchParams.get('orientation')).toBe('landscape');
+    await fetchReels(1,6,'random',7,{orientation:'all'});
+    const allUrl=new URL(fetchMock.mock.calls[3]![0],'http://test.invalid');expect(allUrl.searchParams.has('orientation')).toBe(false);
+    await fetchReel(901);expect(fetchMock.mock.calls[4]?.[0]).toBe('/api/reels/media/901');
   });
 
   it('fetches a parent post summary without loading all album media',async()=>{

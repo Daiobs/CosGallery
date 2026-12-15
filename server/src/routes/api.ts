@@ -394,6 +394,7 @@ const feedQuerySchema = paginationQuerySchema.extend({
 const reelsQuerySchema = paginationQuerySchema.extend({
   cursor: z.string().min(1).max(256).optional(),
   mode: z.enum(['recommended', 'recent', 'random']).default('recommended'),
+  orientation: z.enum(['all', 'portrait', 'landscape']).default('all'),
   seed: z.coerce.number().int().nonnegative().optional(),
   lastFolder: z.string().trim().min(1).max(240).optional(),
   recentFolders: z.string().trim().max(2400).optional()
@@ -991,10 +992,18 @@ router.get('/reels', (request, response) => {
 
   try {
     response.json(
-      galleryService.getReels(query.page, query.limit, query.mode, query.seed, {
-        lastOpenedFolderSlug: query.lastFolder ?? null,
-        recentOpenedFolderSlugs
-      }, query.cursor)
+      galleryService.getReels(
+        query.page,
+        query.limit,
+        query.mode,
+        query.seed,
+        {
+          lastOpenedFolderSlug: query.lastFolder ?? null,
+          recentOpenedFolderSlugs
+        },
+        query.cursor,
+        query.orientation
+      )
     );
   } catch (error) {
     if (!(error instanceof ReelQueueExpiredError)) throw error;

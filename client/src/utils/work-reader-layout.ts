@@ -3,19 +3,34 @@ import type { WorkReaderWidth } from '../composables/useWorkViewModePreference';
 
 export const READER_ITEM_GAP_PX = 16;
 export const READER_MIN_IMAGE_HEIGHT_PX = 120;
+export const READER_MIN_IMAGE_SLOT_WIDTH_PX = 160;
 export const READER_MIN_VIDEO_HEIGHT_PX = 240;
+export const READER_MIN_VIDEO_SLOT_WIDTH_PX = 360;
+export const READER_MAX_FIT_IMAGE_VIEWPORT_RATIO = 0.87;
 export const READER_MAX_VIDEO_VIEWPORT_RATIO = 0.8;
 export const READER_OVERSCAN_VIEWPORT_RATIO = 1.5;
 
 export const READER_WIDTH_LIMITS: Record<WorkReaderWidth, number> = {
-  standard: 860,
+  fit: 1120,
   wide: 1200,
   full: Number.POSITIVE_INFINITY
 };
 
+export const READER_WIDTH_OPTIONS: ReadonlyArray<{ value: WorkReaderWidth; labelKey: string }> = [
+  { value: 'fit', labelKey: 'workGallery.readerWidthFit' },
+  { value: 'wide', labelKey: 'workGallery.readerWidthWide' },
+  { value: 'full', labelKey: 'workGallery.readerWidthFull' }
+];
+
+export interface ReaderSlotDimensions {
+  width: number;
+  height: number;
+}
+
 export interface ReaderLayout {
   offsets: number[];
   heights: number[];
+  widths: number[];
   totalHeight: number;
   gap: number;
 }
@@ -33,50 +48,99 @@ export function resolveReaderColumnWidth(containerWidth: number, widthPreset: Wo
   return Number.isFinite(limit) ? Math.min(safeContainer, limit) : safeContainer;
 }
 
-export function computeReaderSlotHeight(
+export function computeReaderSlotDimensions(
   item: Pick<PostMediaItem, 'mediaType' | 'width' | 'height'>,
   columnWidth: number,
-  viewportHeight: number
-): number {
+  viewportHeight: number,
+  widthPreset: WorkReaderWidth = 'fit'
+): ReaderSlotDimensions {
   const safeColumn = Math.max(200, columnWidth);
   const safeViewport = Math.max(320, viewportHeight);
-  const intrinsicHeight =
-    item.width > 0 && item.height > 0
-      ? Math.round((safeColumn * item.height) / item.width)
-      : Math.round(safeColumn * 0.75);
+  const hasAspect = item.width > 0 && item.height > 0;
+  const intrinsicHeight = hasAspect
+    ? Math.round((safeColumn * item.height) / item.width)
+    : Math.round(safeColumn * 0.75);
 
   if (item.mediaType === 'video') {
     const maxVideoHeight = Math.max(
       READER_MIN_VIDEO_HEIGHT_PX,
       Math.round(safeViewport * READER_MAX_VIDEO_VIEWPORT_RATIO)
     );
-    return Math.min(Math.max(intrinsicHeight, READER_MIN_VIDEO_HEIGHT_PX), maxVideoHeight);
+    const height = Math.min(Math.max(intrinsicHeight, READER_MIN_VIDEO_HEIGHT_PX), maxVideoHeight);
+    if (widthPreset === 'fit' && hasAspect && intrinsicHeight > height) {
+      const minVideoWidth = Math.min(safeColumn, READER_MIN_VIDEO_SLOT_WIDTH_PX);
+      const fittedWidth = Math.round((height * item.width) / item.height);
+      return {
+        width: Math.min(safeColumn, Math.max(minVideoWidth, fittedWidth)),
+        height
+      };
+    }
+    return { width: safeColumn, height };
   }
 
-  return Math.max(READER_MIN_IMAGE_HEIGHT_PX, intrinsicHeight);
+  if (widthPreset === 'fit') {
+    const maxFitHeight = Math.max(
+      READER_MIN_IMAGE_HEIGHT_PX,
+      Math.round(safeViewport * READER_MAX_FIT_IMAGE_VIEWPORT_RATIO)
+    );
+    if (intrinsicHeight > maxFitHeight) {
+      const height = maxFitHeight;
+      if (hasAspect) {
+        const minImageWidth = Math.min(safeColumn, READER_MIN_IMAGE_SLOT_WIDTH_PX);
+        const fittedWidth = Math.round((height * item.width) / item.height);
+        return {
+          width: Math.min(safeColumn, Math.max(minImageWidth, fittedWidth)),
+          height
+        };
+      }
+      return { width: safeColumn, height };
+    }
+    return {
+      width: safeColumn,
+      height: Math.max(READER_MIN_IMAGE_HEIGHT_PX, intrinsicHeight)
+    };
+  }
+
+  return {
+    width: safeColumn,
+    height: Math.max(READER_MIN_IMAGE_HEIGHT_PX, intrinsicHeight)
+  };
+}
+
+export function computeReaderSlotHeight(
+  item: Pick<PostMediaItem, 'mediaType' | 'width' | 'height'>,
+  columnWidth: number,
+  viewportHeight: number,
+  widthPreset: WorkReaderWidth = 'fit'
+): number {
+  return computeReaderSlotDimensions(item, columnWidth, viewportHeight, widthPreset).height;
 }
 
 export function buildReaderLayout(
   items: readonly Pick<PostMediaItem, 'mediaType' | 'width' | 'height'>[],
   columnWidth: number,
   viewportHeight: number,
-  gap = READER_ITEM_GAP_PX
+  gap = READER_ITEM_GAP_PX,
+  widthPreset: WorkReaderWidth = 'fit'
 ): ReaderLayout {
   const count = items.length;
   const offsets = new Array<number>(count);
   const heights = new Array<number>(count);
+  const widths = new Array<number>(count);
   let cursor = 0;
 
   for (let i = 0; i < count; i += 1) {
-    const height = computeReaderSlotHeight(items[i]!, columnWidth, viewportHeight);
+    const slot = computeReaderSlotDimensions(items[i]!, columnWidth, viewportHeight, widthPreset);
     offsets[i] = cursor;
-    heights[i] = height;
-    cursor += height + (i < count - 1 ? gap : 0);
+    heights[i] = slot.height;
+    widths[i] = slot.width;
+    cursor += slot.height + (i < count - 1 ? gap : 0);
   }
 
   return {
     offsets,
     heights,
+    widths,
     totalHeight: cursor,
     gap
   };

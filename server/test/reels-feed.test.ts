@@ -137,6 +137,7 @@ describe.sequential('reels feed', () => {
 
     expect(payload).toEqual({
       mode: 'random',
+      orientation: 'all',
       items: [],
       page: 1,
       limit: 8,
@@ -310,6 +311,130 @@ describe.sequential('reels feed', () => {
       reason: 'offline'
     } as ReturnType<typeof storageService.getState>);
     expect(galleryService.getReelByMediaId(standaloneVideo.id)).toBeNull();
+  });
+
+  it('filters reels by orientation, keeps square and unknown dimensions in all only, isolates cursors, and preserves idx_images_media_visible_sort', async () => {
+    const portraitA = await createIndexedMedia('orient/p1', 'portrait-a.mp4', 1_778_500_005_000, {
+      width: 1080,
+      height: 1920
+    });
+    const portraitB = await createIndexedMedia('orient/p2', 'portrait-b.mp4', 1_778_500_004_000, {
+      width: 900,
+      height: 1200
+    });
+    const landscapeA = await createIndexedMedia('orient/l1', 'landscape-a.mp4', 1_778_500_003_000, {
+      width: 1920,
+      height: 1080
+    });
+    const landscapeB = await createIndexedMedia('orient/l2', 'landscape-b.mp4', 1_778_500_002_000, {
+      width: 1600,
+      height: 1200
+    });
+    const square = await createIndexedMedia('orient/sq', 'square.mp4', 1_778_500_001_000, {
+      width: 1080,
+      height: 1080
+    });
+    const unknownDims = await createIndexedMedia('orient/unk', 'unknown.mp4', 1_778_500_000_000, {
+      width: 0,
+      height: 0
+    });
+
+    const allFeed = galleryService.getReels(1, 10, 'recent', 1, {}, undefined, 'all');
+    expect(allFeed.orientation).toBe('all');
+    expect(allFeed.total).toBe(6);
+    expect(allFeed.items.map((item) => item.id)).toEqual([
+      portraitA.id,
+      portraitB.id,
+      landscapeA.id,
+      landscapeB.id,
+      square.id,
+      unknownDims.id
+    ]);
+
+    const portraitPage1 = galleryService.getReels(1, 1, 'recent', 1, {}, undefined, 'portrait');
+    expect(portraitPage1.orientation).toBe('portrait');
+    expect(portraitPage1.total).toBe(2);
+    expect(portraitPage1.items.map((item) => item.id)).toEqual([portraitA.id]);
+    expect(portraitPage1.hasMore).toBe(true);
+    expect(portraitPage1.nextCursor).toBeTruthy();
+
+    const portraitPage2 = galleryService.getReels(2, 1, 'recent', 1, {}, portraitPage1.nextCursor!, 'portrait');
+    expect(portraitPage2.items.map((item) => item.id)).toEqual([portraitB.id]);
+    expect(portraitPage2.hasMore).toBe(false);
+
+    // Cursor minted for portrait MUST be rejected for landscape and all.
+    expect(() =>
+      galleryService.getReels(2, 1, 'recent', 1, {}, portraitPage1.nextCursor!, 'landscape')
+    ).toThrow('短片队列已过期');
+    expect(() =>
+      galleryService.getReels(2, 1, 'recent', 1, {}, portraitPage1.nextCursor!, 'all')
+    ).toThrow('短片队列已过期');
+
+    const landscapeFeed = galleryService.getReels(1, 10, 'recommended', 42, {}, undefined, 'landscape');
+    expect(landscapeFeed.orientation).toBe('landscape');
+    expect(landscapeFeed.total).toBe(2);
+    expect(landscapeFeed.items.map((item) => item.id).sort((a, b) => a - b)).toEqual(
+      [landscapeA.id, landscapeB.id].sort((a, b) => a - b)
+    );
+    // Widescreen 16:9 ranks ahead of 4:3 when timestamps are close in landscape recommended mode.
+    expect(landscapeFeed.items[0]?.id).toBe(landscapeA.id);
+
+    // Single-reel lookup remains unfiltered for deep links regardless of orientation.
+    expect(galleryService.getReelByMediaId(landscapeA.id)?.id).toBe(landscapeA.id);
+    expect(galleryService.getReelByMediaId(square.id)?.id).toBe(square.id);
+    expect(galleryService.getReelByMediaId(unknownDims.id)?.id).toBe(unknownDims.id);
+
+    // Verify SQLite query plan still uses idx_images_media_visible_sort for orientation filtering.
+    const { databaseManager } = await import('../src/db/database.js');
+    const plan = databaseManager.connection
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT images.id
+         FROM images
+         CROSS JOIN post_items ON post_items.image_id = images.id
+         CROSS JOIN posts ON posts.id = post_items.post_id
+         CROSS JOIN folders ON folders.id = posts.folder_id
+         WHERE images.media_type = 'video'
+           AND images.is_deleted = 0
+           AND images.is_trashed = 0
+           AND posts.is_deleted = 0
+           AND posts.is_trashed = 0
+           AND folders.role = 'normal'
+           AND images.width > 0 AND images.height > 0 AND images.width > images.height
+         ORDER BY images.sort_timestamp DESC, images.id DESC`
+      )
+      .all() as Array<{ detail: string }>;
+    expect(plan.some((row) => row.detail.includes('idx_images_media_visible_sort'))).toBe(true);
+
+    // HTTP route contract: accepts orientation=portrait|landscape|all, rejects invalid orientation with 400,
+    // and returns 409 REEL_QUEUE_EXPIRED on cross-orientation cursor reuse.
+    const { createApp } = await import('../src/app.js');
+    const { requestTestApp } = await import('./http-test-utils.js');
+    const app = createApp();
+
+    const httpPortrait = await requestTestApp(app, 'GET', '/api/reels?page=1&limit=1&mode=recent&orientation=portrait');
+    expect(httpPortrait.status).toBe(200);
+    const portraitJson = httpPortrait.body as { orientation: string; items: Array<{ id: number }>; nextCursor: string };
+    expect(portraitJson.orientation).toBe('portrait');
+    expect(portraitJson.items.map((item) => item.id)).toEqual([portraitA.id]);
+
+    const httpLandscape = await requestTestApp(app, 'GET', '/api/reels?page=1&limit=10&mode=recent&orientation=landscape');
+    expect(httpLandscape.status).toBe(200);
+    expect((httpLandscape.body as { orientation: string; items: Array<{ id: number }> }).items.map((item) => item.id)).toEqual([
+      landscapeA.id,
+      landscapeB.id
+    ]);
+
+    const httpCrossCursor = await requestTestApp(
+      app,
+      'GET',
+      `/api/reels?page=2&limit=1&mode=recent&orientation=landscape&cursor=${encodeURIComponent(portraitJson.nextCursor)}`
+    );
+    expect(httpCrossCursor.status).toBe(409);
+    expect((httpCrossCursor.body as { code: string }).code).toBe('REEL_QUEUE_EXPIRED');
+
+    const httpInvalid = await requestTestApp(app, 'GET', '/api/reels?orientation=diagonal');
+    expect(httpInvalid.status).toBe(400);
   });
 
   async function createIndexedMedia(

@@ -82,7 +82,13 @@ import { shouldPreferMomentRail, type FeedRailKind } from '../utils/feed-rail-ut
 import { parseNestedFolderTitleFormatSetting, serializeNestedFolderTitleFormatSetting } from '../utils/folder-title-format.js';
 import { isSupportedMediaFile } from '../utils/image-utils.js';
 import { getLeafPathName, getParentRelativePath, getPathBreadcrumb, isHiddenPath } from '../utils/path-utils.js';
-import { buildReelQueue, shuffleReelCandidates, type ReelAffinitySignals } from '../utils/reels-utils.js';
+import {
+  buildReelQueue,
+  LANDSCAPE_REEL_ASPECT_RATIO,
+  shuffleReelCandidates,
+  type ReelAffinitySignals,
+  type ReelsOrientation
+} from '../utils/reels-utils.js';
 import { parseTreatStoriesAsFoldersSetting, serializeTreatStoriesAsFoldersSetting } from '../utils/stories-utils.js';
 import { scannerService } from './scanner-service.js';
 import { storageService } from './storage-service.js';
@@ -2165,10 +2171,19 @@ export const galleryService = {
     };
   },
 
-  getReels(page: number, limit: number, mode: ReelsFeedMode = 'recommended', seed?: number, signals: ReelAffinitySignals = {}, cursor?: string) {
+  getReels(
+    page: number,
+    limit: number,
+    mode: ReelsFeedMode = 'recommended',
+    seed?: number,
+    signals: ReelAffinitySignals = {},
+    cursor?: string,
+    orientation: ReelsOrientation = 'all'
+  ) {
     if (!storageService.getState().libraryAvailable) {
       return {
         mode,
+        orientation,
         items: [],
         page,
         limit,
@@ -2181,25 +2196,37 @@ export const galleryService = {
     if (page > 1 && !cursor) throw new ReelQueueExpiredError();
     const payload = readReelPage({
       database: databaseManager.connection,
-      key: JSON.stringify([appConfig.galleryRoot, mode, seed ?? null,
-        signals.lastOpenedFolderSlug ?? null, signals.recentOpenedFolderSlugs ?? []]),
+      key: JSON.stringify([
+        appConfig.galleryRoot,
+        mode,
+        orientation,
+        seed ?? null,
+        signals.lastOpenedFolderSlug ?? null,
+        signals.recentOpenedFolderSlugs ?? []
+      ]),
       cursor,
       limit,
       build: () => {
-        const candidates = imageRepository.listVisibleVideoCandidates();
+        const candidates = imageRepository.listVisibleVideoCandidates(orientation);
         if (mode === 'recent') return candidates;
         const sessionSeed = Number.isFinite(seed)
           ? Number(seed)
           : Number(new Date().toISOString().slice(0, 10).replaceAll('-', ''));
         return mode === 'random'
           ? shuffleReelCandidates(candidates, sessionSeed)
-          : buildReelQueue(candidates, sessionSeed, signals);
+          : buildReelQueue(
+              candidates,
+              sessionSeed,
+              signals,
+              orientation === 'landscape' ? { targetAspectRatio: LANDSCAPE_REEL_ASPECT_RATIO } : undefined
+            );
       },
-      read: ids => imageRepository.listVisibleVideoCandidatesByIds(ids)
+      read: ids => imageRepository.listVisibleVideoCandidatesByIds(ids, orientation)
     });
     const parentNames = preloadParentFolderDisplayNames(payload.items.map((item) => item.folderPath));
     return {
       mode,
+      orientation,
       ...payload,
       page,
       limit,

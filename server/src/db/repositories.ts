@@ -12,6 +12,7 @@ import {
   canUseLegacyWorkVisibilitySql
 } from './work-visibility-predicate.js';
 import { getReelOriginalVersion, clearReelSourceVersionCache } from '../utils/reel-source-version.js';
+import type { ReelsOrientation } from '../utils/reels-utils.js';
 import { derivativeVersion, derivativeSourceVersion } from '../utils/derivative-version.js';
 import { tableExists, tableHasColumn } from './schema-compat.js';
 import { PRIMARY_VOLUME_ID } from './storage-volume-bootstrap.js';
@@ -281,6 +282,16 @@ const VISIBLE_REEL_WHERE_SQL = `${READABLE_VIDEO_WHERE_SQL} AND ${DEFAULT_WORK_C
 const REEL_FROM_SQL = `FROM images JOIN post_items ON post_items.image_id=images.id
   JOIN posts ON posts.id=post_items.post_id JOIN folders ON folders.id=posts.folder_id`;
 const REEL_ORDER_SQL = 'images.sort_timestamp DESC, images.id DESC';
+
+function buildReelOrientationWhereSql(orientation: ReelsOrientation = 'all'): string {
+  if (orientation === 'portrait') {
+    return ' AND images.width > 0 AND images.height > 0 AND images.height > images.width';
+  }
+  if (orientation === 'landscape') {
+    return ' AND images.width > 0 AND images.height > 0 AND images.width > images.height';
+  }
+  return '';
+}
 const REEL_QUEUE_SEED_SELECT_SQL = `SELECT images.id,posts.id AS postId,folders.slug AS folderSlug,
   images.width,images.height,images.duration_ms AS durationMs,
   images.sort_timestamp AS sortTimestamp,images.taken_at AS takenAt,
@@ -2614,7 +2625,7 @@ export const postRepository = {
     );
   },
 
-  listVisibleVideoCandidates(): ReelCandidate[] {
+  listVisibleVideoCandidates(orientation: ReelsOrientation = 'all'): ReelCandidate[] {
     // Queue construction only needs ranking fields and sourceIdentity; full presentation
     // fields (creatorId, workDisplayTitle, isSaved, places, preview URLs) are hydrated
     // per page by listVisibleVideoCandidatesByIds().
@@ -2624,6 +2635,7 @@ export const postRepository = {
     const scope = getExcludedReelScope();
     const excludedPosts = buildNotInIntegerClause('posts.id', scope.postIds);
     const excludedImages = buildNotInIntegerClause('images.id', scope.imageIds);
+    const orientationClause = buildReelOrientationWhereSql(orientation);
     const rows = database
       .prepare(
         `${REEL_QUEUE_SEED_SELECT_SQL}
@@ -2634,7 +2646,7 @@ export const postRepository = {
            AND posts.is_trashed = 0
            AND ${NORMAL_FOLDER_ROLE_SQL}
            AND LOWER(images.filename) NOT IN (${COVER_FILENAME_SQL})
-           ${excludedPosts.sql}${excludedImages.sql}
+           ${orientationClause}${excludedPosts.sql}${excludedImages.sql}
          ORDER BY ${REEL_ORDER_SQL}`
       )
       .all(...excludedPosts.params, ...excludedImages.params) as Array<{
@@ -2698,10 +2710,11 @@ export const postRepository = {
     });
   },
 
-  listVisibleVideoCandidatesByIds(mediaIds: number[]): ReelCandidate[] {
+  listVisibleVideoCandidatesByIds(mediaIds: number[], orientation: ReelsOrientation = 'all'): ReelCandidate[] {
     if(!mediaIds.length)return [];
     const unique=[...new Set(mediaIds)];
-    const rows=mapReelCandidates(database.prepare(`${REEL_SELECT_SQL} WHERE images.id IN (SELECT CAST(value AS INTEGER) FROM json_each(?)) AND ${VISIBLE_REEL_WHERE_SQL}`).all(JSON.stringify(unique)),true);
+    const orientationClause=buildReelOrientationWhereSql(orientation);
+    const rows=mapReelCandidates(database.prepare(`${REEL_SELECT_SQL} WHERE images.id IN (SELECT CAST(value AS INTEGER) FROM json_each(?)) AND ${VISIBLE_REEL_WHERE_SQL}${orientationClause}`).all(JSON.stringify(unique)),true);
     const byId=new Map(rows.map(row=>[row.mediaId,row]));
     return unique.flatMap(id=>byId.has(id)?[byId.get(id)!]:[]);
   },
@@ -4424,12 +4437,14 @@ export const imageRepository = {
     return postRepository.listRandom(page, limit, seed, options);
   },
 
-  listVisibleVideoCandidates(): ReelCandidate[] {
-    return postRepository.listVisibleVideoCandidates();
+  listVisibleVideoCandidates(orientation: ReelsOrientation = 'all'): ReelCandidate[] {
+    return postRepository.listVisibleVideoCandidates(orientation);
   },
 
   countVisibleVideoCandidates(): number { return postRepository.countVisibleVideoCandidates(); },
-  listVisibleVideoCandidatesByIds(mediaIds:number[]): ReelCandidate[] { return postRepository.listVisibleVideoCandidatesByIds(mediaIds); },
+  listVisibleVideoCandidatesByIds(mediaIds: number[], orientation: ReelsOrientation = 'all'): ReelCandidate[] {
+    return postRepository.listVisibleVideoCandidatesByIds(mediaIds, orientation);
+  },
 
   listVisibleSearch(query: string, page: number, limit: number): FeedImage[] {
     return postRepository.listVisibleSearch(query, page, limit);

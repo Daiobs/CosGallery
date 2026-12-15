@@ -336,6 +336,9 @@ watch(
   () => props.items.map((item) => item.id),
   async () => {
     await nextTick();
+    if (props.items.length === 0 && scrollerElement.value) {
+      scrollerElement.value.scrollTop = 0;
+    }
     scheduleActiveUpdate();
 
     if (resizeObserver) {
@@ -438,10 +441,25 @@ defineExpose({
 
 .reel-deck__placeholder-stage {
   width: min(100%, var(--reels-desktop-stage-width, 24.4rem));
-  max-width: calc(100% - 1.25rem);
+  max-width: calc(100% - var(--reels-stage-inner-inline-gap, 1.25rem));
   max-height: 100%;
-  aspect-ratio: 9 / 16;
+  aspect-ratio: var(--reels-desktop-stage-aspect, 9 / 16);
   border-radius: 0.6rem;
   background: #000;
+}
+
+@media (max-width: 767.98px) {
+  .reel-deck__placeholder {
+    padding: 0;
+  }
+
+  .reel-deck__placeholder-stage {
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    max-height: none;
+    aspect-ratio: auto;
+    border-radius: 0;
+  }
 }
 </style>

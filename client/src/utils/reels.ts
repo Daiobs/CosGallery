@@ -1,3 +1,8 @@
+import type { ReelItem, ReelsOrientation } from '../types/api';
+
+export type ReelStageMode = 'portrait' | 'landscape';
+export type ReelDimensionOrientation = 'portrait' | 'landscape' | 'square' | 'unknown';
+
 export interface ReelPanelMetrics {
   id: number;
   offsetTop: number;
@@ -7,6 +12,28 @@ export interface ReelPanelMetrics {
 export interface ReelsAffinitySnapshot {
   lastFolder: string | null;
   recentFolders: string[];
+}
+
+export function classifyReelOrientation(width: number, height: number): ReelDimensionOrientation {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return 'unknown';
+  }
+  if (width > height) return 'landscape';
+  if (height > width) return 'portrait';
+  return 'square';
+}
+
+export function resolveDesktopReelStageMode(
+  orientation: ReelsOrientation,
+  activeItem: Pick<ReelItem, 'id' | 'width' | 'height'> | null,
+  anchorReelId: number | null
+): ReelStageMode {
+  if (activeItem && anchorReelId !== null && activeItem.id === anchorReelId) {
+    const itemOrientation = classifyReelOrientation(activeItem.width, activeItem.height);
+    if (itemOrientation === 'landscape') return 'landscape';
+    if (itemOrientation === 'portrait') return 'portrait';
+  }
+  return orientation === 'landscape' ? 'landscape' : 'portrait';
 }
 
 export function resolveReelsAffinitySnapshot(
