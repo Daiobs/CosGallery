@@ -61,6 +61,7 @@ describe('creator admission routing compatibility', () => {
     auth.$patch({ capabilities: { ...auth.capabilities, canAccessSettings: false } });
     for (const url of [
       '/archive-catalog',
+      '/work-tags',
       '/local-admission',
       '/local-admission/17',
       '/local-review',

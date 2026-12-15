@@ -170,6 +170,19 @@
 
             <RouterLink v-if="authStore.canAccessSettings" class="mobile-nav__menu-item" :class="route.meta.admission ? menuItemActiveClass : ''" :aria-current="route.meta.admission ? 'page' : undefined" :to="{name:'creator-admission'}" @click="closeMoreMenu"><span class="mobile-nav__menu-icon i-fluent-folder-add-20-regular" aria-hidden="true" /><span>{{ t('nav.creatorAdmission') }}</span></RouterLink>
 
+            <RouterLink
+              v-if="authStore.canAccessSettings"
+              class="mobile-nav__menu-item"
+              :class="route.name === 'work-tags' ? menuItemActiveClass : ''"
+              :aria-current="route.name === 'work-tags' ? 'page' : undefined"
+              to="/work-tags"
+              data-test="mobile-work-tags-link"
+              @click="closeMoreMenu"
+            >
+              <span class="mobile-nav__menu-icon i-fluent-tag-20-regular" aria-hidden="true" />
+              <span>{{ t('nav.workTags') }}</span>
+            </RouterLink>
+
             <RouterLink v-if="authStore.canAccessSettings" custom :to="{ name: 'settings' }" v-slot="{ href, navigate, isActive }">
               <a
                 :href="href"
@@ -257,7 +270,7 @@ const isHomeReelOverlay = computed(
 const isPlacesRoute = computed(() => route.name === 'places' || route.name === 'place');
 const isLikesRoute = computed(() => route.name === 'likes');
 const isCollectionsRoute = computed(() => route.name === 'collections' || route.name === 'collection');
-const isStaticMoreRoute = computed(() => route.name === 'trash' || route.name === 'settings' || route.name === 'archive-catalog' || route.meta.admission === true || isCollectionsRoute.value);
+const isStaticMoreRoute = computed(() => route.name === 'trash' || route.name === 'settings' || route.name === 'archive-catalog' || route.name === 'work-tags' || route.meta.admission === true || isCollectionsRoute.value);
 const mobileNavActiveClass = 'mobile-nav__item--active';
 const menuItemActiveClass = 'mobile-nav__menu-item--active';
 const moreButtonClasses = computed(() => ({

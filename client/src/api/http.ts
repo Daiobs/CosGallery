@@ -25,6 +25,7 @@ const LONG_RUNNING_MUTATION_PATTERNS: readonly RegExp[] = [
   /^\/api\/admin\/archive-catalog\/(?:download-tasks|metadata-tasks)\/plan$/,
   /^\/api\/admin\/upstream-radar\/(?:sources\/[^/]+\/(?:cold-start-preview|sync)|creators\/[^/]+\/confirm-legacy-coverage)$/,
   /^\/api\/admin\/upstream-radar\/unpack\/(?:scan|execute|execute-batch|jobs\/[^/]+\/(?:retry-cleanup|cleanup))$/,
+  /^\/api\/admin\/work-tags\/(?:seed-builtin|auto-tag\/(?:preview|execute|clear)|[^/]+\/merge)$/,
   /^\/api\/works\/[^/]+\/removal$/,
   /^\/api\/work-removal-operations\/[^/]+\/retry$/
 ];

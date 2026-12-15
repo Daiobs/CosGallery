@@ -202,7 +202,12 @@ describe('requestJson', () => {
       '/api/admin/upstream-radar/unpack/execute',
       '/api/admin/upstream-radar/unpack/execute-batch',
       '/api/admin/upstream-radar/unpack/jobs/42/retry-cleanup',
-      '/api/admin/upstream-radar/unpack/jobs/42/cleanup'
+      '/api/admin/upstream-radar/unpack/jobs/42/cleanup',
+      '/api/admin/work-tags/seed-builtin',
+      '/api/admin/work-tags/auto-tag/preview',
+      '/api/admin/work-tags/auto-tag/execute',
+      '/api/admin/work-tags/auto-tag/clear',
+      '/api/admin/work-tags/42/merge'
     ]) {
       fetchMock.mockClear();
       await requestJson(endpoint, { method: 'POST' });

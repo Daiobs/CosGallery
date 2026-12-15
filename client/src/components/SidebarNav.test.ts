@@ -22,7 +22,7 @@ async function setup(folders: FolderSummary[] = [], recentHistory: string[] = []
   useAppStore().recentOpenedCreatorKeys = recentHistory;
   vi.spyOn(usePlacesStore(), 'fetchPlaces').mockResolvedValue(undefined);
   const router = createRouter({ history: createMemoryHistory(), routes:
-    ['home', 'library', 'reels', 'explore', 'places', 'likes', 'collections', 'trash', 'archive-catalog', 'creator-admission', 'settings', 'folder']
+    ['home', 'library', 'reels', 'explore', 'places', 'likes', 'collections', 'trash', 'archive-catalog', 'creator-admission', 'work-tags', 'settings', 'folder']
       .map(name => ({ name, path: name === 'home' ? '/' : `/${name}`, component: { template: '<p>Fixture</p>' } }))
       .concat([{ name: 'canonical-creator', path: '/library/:creatorId', component: { template: '<p>Fixture</p>' } }])
   });
@@ -455,16 +455,18 @@ describe('gallery statistics placement', () => {
     await topNav.get('button[aria-haspopup="menu"]').trigger('click');
 
     const expectedByLocale = [
-      ['zh', '博主入库'],
-      ['en', 'Creator admission'],
-      ['es', 'Admisión de creadores']
+      ['zh', '博主入库', '作品标签'],
+      ['en', 'Creator admission', 'Work tags'],
+      ['es', 'Admisión de creadores', 'Etiquetas de obra']
     ] as const;
 
-    for (const [locale, expectedLabel] of expectedByLocale) {
+    for (const [locale, expectedLabel, expectedWorkTagsLabel] of expectedByLocale) {
       i18n.global.locale.value = locale;
       await nextTick();
       expect(sidebar.get('a[href="/creator-admission"]').text()).toBe(expectedLabel);
       expect(topNav.get('a[href="/creator-admission"]').text()).toBe(expectedLabel);
+      expect(sidebar.get('[data-test="sidebar-work-tags-link"]').text()).toBe(expectedWorkTagsLabel);
+      expect(topNav.get('[data-test="mobile-work-tags-link"]').text()).toBe(expectedWorkTagsLabel);
     }
 
     i18n.global.locale.value = 'zh';

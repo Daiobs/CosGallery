@@ -57,7 +57,8 @@ function makeRouter() {
     history: createMemoryHistory(),
     routes: [
       { path: '/', name: 'home', component: { template: '<div />' } },
-      { path: '/explore', name: 'explore', component: { template: '<div />' } }
+      { path: '/explore', name: 'explore', component: { template: '<div />' } },
+      { path: '/work-tags', name: 'work-tags', component: { template: '<div />' } }
     ]
   });
 }
@@ -89,6 +90,7 @@ describe('WorkTagBar', () => {
     expect(wrapper.find('[data-test="work-tag-remove"]').exists()).toBe(false);
     expect(wrapper.find('[data-test="work-tag-add-toggle"]').exists()).toBe(false);
     expect(wrapper.find('[data-test="work-tag-pinned-toggle"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="work-tag-manage-link"]').exists()).toBe(false);
     wrapper.unmount();
   });
 
@@ -108,6 +110,9 @@ describe('WorkTagBar', () => {
       global: { plugins: [router] }
     });
     await flushPromises();
+
+    // Admin sees quick jump link to /work-tags
+    expect(wrapper.get('[data-test="work-tag-manage-link"]').attributes('href')).toBe('/work-tags');
 
     // Open pinned bar and 1-click attach
     await wrapper.get('[data-test="work-tag-pinned-toggle"]').trigger('click');
