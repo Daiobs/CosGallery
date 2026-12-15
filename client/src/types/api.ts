@@ -179,6 +179,100 @@ export interface WorkTagListPayload {
   countsByNamespace: Record<WorkTagNamespace, number>;
 }
 
+export interface WorkTagAutoTagSettings {
+  autoTagOnIngest: boolean;
+  dictionaryVersion: string;
+  ruleVersion: string;
+  builtinSeedCount: number;
+}
+
+export interface SeedBuiltinDictionaryResult {
+  dictionaryVersion: string;
+  createdTags: number;
+  existingTags: number;
+  createdAliases: number;
+  skippedAliases: number;
+  linkedImplications: number;
+  totalBuiltinTags: number;
+}
+
+export interface AutoTagBreakdownSample {
+  workId: number;
+  creatorId: number;
+  creatorName: string;
+  displayTitle: string;
+  matchedTerm: string;
+  derivedFromSlug: string | null;
+}
+
+export interface AutoTagBreakdownItem {
+  tagId: number;
+  namespace: WorkTagNamespace;
+  slug: string;
+  displayName: string;
+  newWorkCount: number;
+  totalMatchedCount: number;
+  sampleWorks: AutoTagBreakdownSample[];
+}
+
+export interface AutoTagWorkSample {
+  workId: number;
+  creatorId: number;
+  creatorName: string;
+  displayTitle: string;
+  cleanedTitle: string;
+  newTags: Array<{
+    tagId: number;
+    namespace: WorkTagNamespace;
+    slug: string;
+    displayName: string;
+    confidence: number;
+    matchedTerm: string;
+    derivedFromSlug: string | null;
+  }>;
+}
+
+export interface AutoTagPreviewResult {
+  ruleVersion: string;
+  dictionaryVersion: string;
+  scannedWorks: number;
+  matchedWorks: number;
+  worksWithNewTags: number;
+  totalNewAssignments: number;
+  skippedAlreadyActive: number;
+  skippedRejected: number;
+  unmatchedWorks: number;
+  countsByNamespace: Record<WorkTagNamespace, number>;
+  tagBreakdown: AutoTagBreakdownItem[];
+  workSamples: AutoTagWorkSample[];
+  elapsedMs: number;
+}
+
+export interface AutoTagExecuteResult {
+  ruleVersion: string;
+  scannedWorks: number;
+  worksUpdated: number;
+  insertedCount: number;
+  skippedAlreadyActive: number;
+  skippedRejected: number;
+  elapsedMs: number;
+}
+
+export interface AutoTagClearResult {
+  deletedCount: number;
+  includeRejected: boolean;
+}
+
+export interface WorkTagMergeResult {
+  merged: true;
+  sourceTagId: number;
+  targetTagId: number;
+  migratedWorks: number;
+  migratedAliases: number;
+  updatedSmartCollections: number;
+  targetTag: WorkTagDefinitionSummary;
+}
+
 export interface WorkDiscoveryFilters {
   tags?: string[];
   tagAny?: string[];

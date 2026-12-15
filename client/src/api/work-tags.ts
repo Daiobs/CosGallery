@@ -1,9 +1,15 @@
 import { requestJson } from './http';
 import type {
+  AutoTagClearResult,
+  AutoTagExecuteResult,
+  AutoTagPreviewResult,
+  SeedBuiltinDictionaryResult,
+  WorkTagAutoTagSettings,
   WorkTagChip,
   WorkTagDefinitionSummary,
   WorkTagListPayload,
   WorkTagMatchMode,
+  WorkTagMergeResult,
   WorkTagNamespace
 } from '../types/api';
 
@@ -103,5 +109,83 @@ export function detachWorkTag(workId: number, tagId: number, rememberRejection =
     activeTags: WorkTagChip[];
   }>(`/api/admin/works/${workId}/tags/${tagId}${qs}`, {
     method: 'DELETE'
+  });
+}
+
+export function updateWorkTagAlias(
+  tagId: number,
+  aliasId: number,
+  payload: { isEnabled?: boolean; matchMode?: WorkTagMatchMode }
+) {
+  return requestJson<{ tag: WorkTagDefinitionSummary }>(`/api/admin/work-tags/${tagId}/aliases/${aliasId}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+}
+
+export function mergeWorkTags(
+  sourceTagId: number,
+  payload: { targetTagId: number; keepSourceNameAsAlias?: boolean }
+) {
+  return requestJson<WorkTagMergeResult>(`/api/admin/work-tags/${sourceTagId}/merge`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+}
+
+export function fetchWorkTagAutoSettings() {
+  return requestJson<WorkTagAutoTagSettings>('/api/admin/work-tags/settings');
+}
+
+export function updateWorkTagAutoSettings(payload: { autoTagOnIngest: boolean }) {
+  return requestJson<WorkTagAutoTagSettings>('/api/admin/work-tags/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+}
+
+export function seedBuiltinWorkTags() {
+  return requestJson<SeedBuiltinDictionaryResult>('/api/admin/work-tags/seed-builtin', {
+    method: 'POST'
+  });
+}
+
+export function previewAutoTagWorks(payload: {
+  creatorIds?: number[];
+  workIds?: number[];
+  namespaces?: WorkTagNamespace[];
+  sampleLimit?: number;
+} = {}) {
+  return requestJson<AutoTagPreviewResult>('/api/admin/work-tags/auto-tag/preview', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+}
+
+export function executeAutoTagWorks(payload: {
+  creatorIds?: number[];
+  workIds?: number[];
+  namespaces?: WorkTagNamespace[];
+} = {}) {
+  return requestJson<AutoTagExecuteResult>('/api/admin/work-tags/auto-tag/execute', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+}
+
+export function clearAutoTaggedWorks(payload: {
+  creatorIds?: number[];
+  tagIds?: number[];
+  includeRejected?: boolean;
+} = {}) {
+  return requestJson<AutoTagClearResult>('/api/admin/work-tags/auto-tag/clear', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
   });
 }

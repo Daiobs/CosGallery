@@ -33,6 +33,7 @@ import { assertNoLaterAdmissionCompletion } from './local-admission-later-comple
 import { assertNewAdmissionOwnership, admissionItemOwnershipGuard, foreignCaseCheckpointGuard, AdmissionPlanVolumeMismatchError } from './local-admission-plan-ownership.js';
 import { AdmissionReviewRequiredError, encodeAdmissionIssue, admissionErrorMessage, type AdmissionExecutionIssue } from './local-admission-execution-issue.js';
 import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
+import { workTagAutoTagService } from './work-tag-auto-tag-service.js';
 import { tableExists, tableHasColumn } from '../db/schema-compat.js';
 import {
   hasSecondaryVolumeData,
@@ -1443,6 +1444,7 @@ export class LocalFolderAdmissionService {
           if(plan.advertisementDisposition==='recycle_bin'&&item.approvedAds.length)await this.recycleItemAdvertisements(plan,item,
             item.approvedAds.map(ad=>item.manifest.find(entry=>entry.relativePath===ad)!),`plan:${plan.planId}`,item.reason,volumeCtx.liveGalleryRoot,liveInputRoot);
           this.db.prepare("UPDATE archive_local_admission_items SET state='completed',last_error=NULL WHERE plan_id=? AND item_key=?").run(plan.planId,item.key);state.state='completed';state.last_error=null;
+          workTagAutoTagService.tryAutoTagWorkOnIngest(this.db, state.work_id);
           if(item.upstreamOrigin&&upstreamOriginVerified)await this.recycleUpstreamOriginAfterCompletion(item,volumeCtx.liveGalleryRoot);
         }
         const approvedRemovals=this.removals(plan,item);

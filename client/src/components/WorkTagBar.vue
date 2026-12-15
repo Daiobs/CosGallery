@@ -67,6 +67,13 @@
           {{ t('workTags.pinnedToggle') }}
           <span v-if="pinnedItems.length > 0" class="work-tag-bar__count">{{ pinnedItems.length }}</span>
         </button>
+        <RouterLink
+          class="work-tag-bar__btn work-tag-bar__manage-link"
+          to="/work-tags"
+          data-test="work-tag-manage-link"
+        >
+          {{ t('workTags.manageTagsLink') }} ↗
+        </RouterLink>
 
         <div
           v-if="pickerOpen"
@@ -537,6 +544,10 @@ onBeforeUnmount(() => {
   border-color: var(--accent);
   color: var(--text);
   background: var(--surface);
+}
+
+.work-tag-bar__manage-link {
+  text-decoration: none;
 }
 
 .work-tag-bar__count {

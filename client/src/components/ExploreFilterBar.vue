@@ -221,6 +221,14 @@
             :placeholder="t('exploreFilters.tagSearchPlaceholder')"
             @keydown.escape.stop.prevent="handleTagSearchEscape"
           />
+          <RouterLink
+            v-if="isAdmin"
+            class="explore-filters__manage-link"
+            to="/work-tags"
+            data-test="explore-manage-tags-link"
+          >
+            {{ t('workTags.manageTagsLink') }} ↗
+          </RouterLink>
         </div>
 
         <div v-if="visibleTags.length > 0" class="explore-filters__tag-grid">
@@ -266,6 +274,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { RouterLink } from 'vue-router';
 import { useWorkTagsStore } from '../stores/work-tags';
 import { creatorGalleryLabelOptions } from '../utils/creator-gallery-labels';
 import type {
@@ -605,6 +614,24 @@ onMounted(() => {
   background: var(--surface-alt);
   color: var(--text);
   font-size: 0.8rem;
+}
+
+.explore-filters__manage-link {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0.24rem 0.65rem;
+  background: var(--surface-alt);
+  color: var(--muted);
+  font-size: 0.76rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.explore-filters__manage-link:hover {
+  border-color: var(--accent);
+  color: var(--text);
 }
 
 .explore-filters__tag-grid {

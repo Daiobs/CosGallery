@@ -5,11 +5,17 @@ import {
   deleteWorkTag,
   detachWorkTag,
   fetchWorkTags,
-  updateWorkTag
+  mergeWorkTags,
+  seedBuiltinWorkTags,
+  updateWorkTag,
+  updateWorkTagAlias
 } from '../api/work-tags';
 import type {
+  SeedBuiltinDictionaryResult,
   WorkTagChip,
   WorkTagDefinitionSummary,
+  WorkTagMatchMode,
+  WorkTagMergeResult,
   WorkTagNamespace
 } from '../types/api';
 
@@ -108,12 +114,62 @@ export const useWorkTagsStore = defineStore('work-tags', {
     async createTag(payload: {
       namespace: WorkTagNamespace;
       displayName: string;
+      slug?: string;
+      impliedTagId?: number | null;
       isPinned?: boolean;
+      pinnedOrder?: number;
+      aliases?: Array<string | { alias: string; matchMode?: WorkTagMatchMode }>;
     }): Promise<WorkTagDefinitionSummary> {
       const { tag } = await createWorkTag(payload);
       this.generation += 1;
       await this.ensureLoaded(true);
       return tag;
+    },
+
+    async updateDefinition(
+      tagId: number,
+      payload: {
+        namespace?: WorkTagNamespace;
+        displayName?: string;
+        impliedTagId?: number | null;
+        isPinned?: boolean;
+        pinnedOrder?: number;
+        addAliases?: Array<string | { alias: string; matchMode?: WorkTagMatchMode }>;
+        removeAliasIds?: number[];
+      }
+    ): Promise<WorkTagDefinitionSummary> {
+      const { tag } = await updateWorkTag(tagId, payload);
+      this.generation += 1;
+      await this.ensureLoaded(true);
+      return tag;
+    },
+
+    async updateAlias(
+      tagId: number,
+      aliasId: number,
+      payload: { isEnabled?: boolean; matchMode?: WorkTagMatchMode }
+    ): Promise<WorkTagDefinitionSummary> {
+      const { tag } = await updateWorkTagAlias(tagId, aliasId, payload);
+      this.generation += 1;
+      await this.ensureLoaded(true);
+      return tag;
+    },
+
+    async mergeDefinitions(
+      sourceTagId: number,
+      payload: { targetTagId: number; keepSourceNameAsAlias?: boolean }
+    ): Promise<WorkTagMergeResult> {
+      const result = await mergeWorkTags(sourceTagId, payload);
+      this.generation += 1;
+      await this.ensureLoaded(true);
+      return result;
+    },
+
+    async seedBuiltin(): Promise<SeedBuiltinDictionaryResult> {
+      const result = await seedBuiltinWorkTags();
+      this.generation += 1;
+      await this.ensureLoaded(true);
+      return result;
     },
 
     async togglePinned(tag: WorkTagDefinitionSummary): Promise<WorkTagDefinitionSummary> {

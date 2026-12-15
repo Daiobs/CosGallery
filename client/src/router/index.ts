@@ -39,6 +39,7 @@ const CreatorAdmissionView = () => import('../views/CreatorAdmissionView.vue');
 const CostuanWorkspace = () => import('../views/CostuanWorkspace.vue');
 const UpstreamRadarView = () => import('../views/UpstreamRadarView.vue');
 const UpstreamStagingView = () => import('../views/UpstreamStagingView.vue');
+const WorkTagsManageView = () => import('../views/WorkTagsManageView.vue');
 
 function shouldPreserveModalScroll(to: RouteLocationNormalized, from: RouteLocationNormalized) {
   const appStore = useAppStore(pinia);
@@ -137,6 +138,14 @@ export const router = createRouter({
       path: '/settings',
       name: 'settings',
       component: SettingsView,
+      meta: {
+        requiredCapability: 'canAccessSettings'
+      }
+    },
+    {
+      path: '/work-tags',
+      name: 'work-tags',
+      component: WorkTagsManageView,
       meta: {
         requiredCapability: 'canAccessSettings'
       }

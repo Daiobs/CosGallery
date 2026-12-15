@@ -22,6 +22,7 @@ import { ManagedCreatorError, ManagedCreatorService, managedFolderRatingSchema }
 import { CreatorGalleryLabelService, galleryLabelSchema } from '../services/creator-gallery-label-service.js';
 import { WORK_TAG_NAMESPACES } from '../utils/work-tag-normalization.js';
 import { WorkTagServiceError, workTagService, type WorkDiscoveryFilterInput } from '../services/work-tag-service.js';
+import { workTagAutoTagService } from '../services/work-tag-auto-tag-service.js';
 import { getVisibleWorkPostProjection } from '../services/work-tag-projection.js';
 import {
   ArchiveBridgeService,
@@ -1211,6 +1212,59 @@ router.get('/works/:workId/tags', (request, response) => {
   response.json(workTagService.getTagsForWork(workId, { includeRejected, includeAdminFields: canManage }));
 });
 
+const workTagAliasParamsSchema = z.object({
+  id: z.coerce.number().int().positive(),
+  aliasId: z.coerce.number().int().positive()
+});
+
+router.get(
+  '/admin/work-tags/settings',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  (_request, response) => {
+    response.json(workTagAutoTagService.getSettings());
+  }
+);
+
+router.put(
+  '/admin/work-tags/settings',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  (request, response) => {
+    response.json(workTagAutoTagService.updateSettings(request.body));
+  }
+);
+
+router.post(
+  '/admin/work-tags/seed-builtin',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  (_request, response) => {
+    response.json(workTagAutoTagService.seedBuiltinDictionary());
+  }
+);
+
+router.post(
+  '/admin/work-tags/auto-tag/preview',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  (request, response) => {
+    response.json(workTagAutoTagService.previewAutoTag(request.body));
+  }
+);
+
+router.post(
+  '/admin/work-tags/auto-tag/execute',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  (request, response) => {
+    response.json(workTagAutoTagService.executeAutoTag(request.body));
+  }
+);
+
+router.post(
+  '/admin/work-tags/auto-tag/clear',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  (request, response) => {
+    response.json(workTagAutoTagService.clearAutoTags(request.body));
+  }
+);
+
 router.post(
   '/admin/work-tags',
   requireCapability('canManageLibrary', 'Admin access is required.'),
@@ -1227,6 +1281,25 @@ router.patch(
     const { id } = imageIdSchema.parse(request.params);
     const tag = workTagService.updateTag(id, request.body);
     response.json({ tag });
+  }
+);
+
+router.patch(
+  '/admin/work-tags/:id/aliases/:aliasId',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  (request, response) => {
+    const { id, aliasId } = workTagAliasParamsSchema.parse(request.params);
+    const tag = workTagService.updateAlias(id, aliasId, request.body);
+    response.json({ tag });
+  }
+);
+
+router.post(
+  '/admin/work-tags/:id/merge',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  (request, response) => {
+    const { id } = imageIdSchema.parse(request.params);
+    response.json(workTagService.mergeTags(id, request.body));
   }
 );
 

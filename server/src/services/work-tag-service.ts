@@ -135,6 +135,21 @@ const updateTagSchema = z.object({
   removeAliasIds: z.array(positiveIntSchema).max(50).optional()
 });
 
+const updateAliasSchema = z
+  .object({
+    isEnabled: z.boolean().optional(),
+    matchMode: matchModeSchema.optional()
+  })
+  .refine(
+    (value) => value.isEnabled !== undefined || value.matchMode !== undefined,
+    '请至少指定要修改的启用状态或匹配模式'
+  );
+
+const mergeTagsSchema = z.object({
+  targetTagId: positiveIntSchema,
+  keepSourceNameAsAlias: z.boolean().optional().default(true)
+});
+
 const attachTagsSchema = z
   .object({
     tagIds: z.array(positiveIntSchema).max(50).optional(),
@@ -173,6 +188,13 @@ interface TagAliasRow {
   match_mode: WorkTagMatchMode;
   is_enabled: number;
   source: 'builtin' | 'manual';
+}
+
+function mergeWorkTagPriority(source: WorkTagSource, status: WorkTagStatus): number {
+  if (source === 'manual') {
+    return status === 'active' ? 4 : 3;
+  }
+  return status === 'active' ? 2 : 1;
 }
 
 function nowIso(): string {
@@ -901,6 +923,302 @@ export class WorkTagService {
     });
 
     return this.getDefinitionById(tagId)!;
+  }
+
+  updateAlias(tagId: number, aliasId: number, rawInput: unknown): WorkTagDefinitionSummary {
+    const input = updateAliasSchema.parse(rawInput);
+
+    this.runInTransaction(() => {
+      const existing = this.db
+        .prepare('SELECT id, tag_id, is_enabled, match_mode FROM work_tag_aliases WHERE id = ? AND tag_id = ?')
+        .get(aliasId, tagId) as
+        | { id: number; tag_id: number; is_enabled: number; match_mode: WorkTagMatchMode }
+        | undefined;
+      if (!existing) {
+        throw new WorkTagServiceError(404, 'WORK_TAG_ALIAS_NOT_FOUND', '标签别名不存在');
+      }
+
+      const nextEnabled = input.isEnabled !== undefined ? (input.isEnabled ? 1 : 0) : Number(existing.is_enabled);
+      const nextMatchMode = input.matchMode ?? existing.match_mode;
+      this.db
+        .prepare('UPDATE work_tag_aliases SET is_enabled = ?, match_mode = ? WHERE id = ? AND tag_id = ?')
+        .run(nextEnabled, nextMatchMode, aliasId, tagId);
+      this.db.prepare('UPDATE work_tag_definitions SET updated_at = ? WHERE id = ?').run(nowIso(), tagId);
+    });
+
+    return this.getDefinitionById(tagId)!;
+  }
+
+  mergeTags(
+    sourceTagId: number,
+    rawInput: unknown
+  ): {
+    merged: true;
+    sourceTagId: number;
+    targetTagId: number;
+    migratedWorks: number;
+    migratedAliases: number;
+    updatedSmartCollections: number;
+    targetTag: WorkTagDefinitionSummary;
+  } {
+    const input = mergeTagsSchema.parse(rawInput);
+    const { targetTagId, keepSourceNameAsAlias } = input;
+    if (sourceTagId === targetTagId) {
+      throw new WorkTagServiceError(400, 'WORK_TAG_MERGE_SELF', '不能将标签合并到自身');
+    }
+
+    const stats = this.runInTransaction(() => {
+      const source = this.db
+        .prepare(
+          `SELECT id, namespace, slug, display_name, normalized_name, implied_tag_id
+           FROM work_tag_definitions WHERE id = ?`
+        )
+        .get(sourceTagId) as
+        | {
+            id: number;
+            namespace: WorkTagNamespace;
+            slug: string;
+            display_name: string;
+            normalized_name: string;
+            implied_tag_id: number | null;
+          }
+        | undefined;
+      if (!source) {
+        throw new WorkTagServiceError(404, 'WORK_TAG_NOT_FOUND', '源标签不存在');
+      }
+
+      const target = this.db
+        .prepare(
+          `SELECT id, namespace, slug, display_name, normalized_name, implied_tag_id
+           FROM work_tag_definitions WHERE id = ?`
+        )
+        .get(targetTagId) as
+        | {
+            id: number;
+            namespace: WorkTagNamespace;
+            slug: string;
+            display_name: string;
+            normalized_name: string;
+            implied_tag_id: number | null;
+          }
+        | undefined;
+      if (!target) {
+        throw new WorkTagServiceError(404, 'WORK_TAG_NOT_FOUND', '目标标签不存在');
+      }
+
+      const targetParentId = target.implied_tag_id !== null ? Number(target.implied_tag_id) : null;
+      const sourceChildren = this.db
+        .prepare('SELECT id FROM work_tag_definitions WHERE implied_tag_id = ? AND id <> ?')
+        .all(sourceTagId, targetTagId) as Array<{ id: number }>;
+
+      if (sourceChildren.length > 0 && targetParentId !== null && targetParentId !== sourceTagId) {
+        throw new WorkTagServiceError(
+          409,
+          'WORK_TAG_MERGE_IMPLIED_DEPTH',
+          '无法合并：已有子标签推导指向源标签，且目标标签本身已设有推导父标签（推导关系仅支持单跳）'
+        );
+      }
+
+      const now = nowIso();
+
+      // 1. Re-point implied_tag_id safely (avoiding self-reference if target implied source).
+      if (targetParentId === sourceTagId) {
+        this.db
+          .prepare('UPDATE work_tag_definitions SET implied_tag_id = NULL, updated_at = ? WHERE id = ?')
+          .run(now, targetTagId);
+      }
+      if (sourceChildren.length > 0) {
+        this.db
+          .prepare('UPDATE work_tag_definitions SET implied_tag_id = ?, updated_at = ? WHERE implied_tag_id = ? AND id <> ?')
+          .run(targetTagId, now, sourceTagId, targetTagId);
+      }
+
+      // 2. Merge work_tags using 4x4 priority matrix:
+      //    manual active (4) > manual rejected (3) > rule_title/sidecar active (2) > rule_title/sidecar rejected (1).
+      interface WorkTagRow {
+        work_id: number;
+        status: WorkTagStatus;
+        source: WorkTagSource;
+        confidence: number | null;
+        rule_version: string | null;
+        created_at: string;
+      }
+      const sourceWorkRows = this.db
+        .prepare(
+          `SELECT work_id, status, source, confidence, rule_version, created_at
+           FROM work_tags WHERE tag_id = ?`
+        )
+        .all(sourceTagId) as unknown as WorkTagRow[];
+
+      const targetWorkRows = this.db
+        .prepare(
+          `SELECT work_id, status, source, confidence, rule_version, created_at
+           FROM work_tags WHERE tag_id = ?`
+        )
+        .all(targetTagId) as unknown as WorkTagRow[];
+      const targetByWorkId = new Map<number, WorkTagRow>(
+        targetWorkRows.map((row) => [Number(row.work_id), row])
+      );
+
+      const insertTargetWorkTag = this.db.prepare(
+        `INSERT INTO work_tags (work_id, tag_id, status, source, confidence, rule_version, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      const updateTargetWorkTag = this.db.prepare(
+        `UPDATE work_tags
+         SET status = ?, source = ?, confidence = ?, rule_version = ?, updated_at = ?
+         WHERE work_id = ? AND tag_id = ?`
+      );
+
+      let migratedWorks = 0;
+      for (const srcRow of sourceWorkRows) {
+        const workId = Number(srcRow.work_id);
+        const existingTarget = targetByWorkId.get(workId);
+        if (!existingTarget) {
+          insertTargetWorkTag.run(
+            workId,
+            targetTagId,
+            srcRow.status,
+            srcRow.source,
+            srcRow.confidence,
+            srcRow.rule_version,
+            srcRow.created_at,
+            now
+          );
+          migratedWorks += 1;
+        } else {
+          const srcRank = mergeWorkTagPriority(srcRow.source, srcRow.status);
+          const tgtRank = mergeWorkTagPriority(existingTarget.source, existingTarget.status);
+          if (srcRank > tgtRank) {
+            updateTargetWorkTag.run(
+              srcRow.status,
+              srcRow.source,
+              srcRow.confidence,
+              srcRow.rule_version,
+              now,
+              workId,
+              targetTagId
+            );
+            migratedWorks += 1;
+          }
+        }
+      }
+      this.db.prepare('DELETE FROM work_tags WHERE tag_id = ?').run(sourceTagId);
+
+      // 3. Migrate aliases and optionally retain source display_name as alias on target.
+      const sourceAliases = this.db
+        .prepare(
+          `SELECT alias, normalized_alias, match_mode, is_enabled, source, created_at
+           FROM work_tag_aliases WHERE tag_id = ?`
+        )
+        .all(sourceTagId) as unknown as Array<{
+        alias: string;
+        normalized_alias: string;
+        match_mode: WorkTagMatchMode;
+        is_enabled: number;
+        source: 'builtin' | 'manual';
+        created_at: string;
+      }>;
+
+      const insertAlias = this.db.prepare(
+        `INSERT OR IGNORE INTO work_tag_aliases
+         (tag_id, alias, normalized_alias, match_mode, is_enabled, source, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      );
+      let migratedAliases = 0;
+      for (const alias of sourceAliases) {
+        if (alias.normalized_alias === target.normalized_name) {
+          continue;
+        }
+        const res = insertAlias.run(
+          targetTagId,
+          alias.alias,
+          alias.normalized_alias,
+          alias.match_mode,
+          Number(alias.is_enabled),
+          alias.source,
+          alias.created_at
+        );
+        if (Number(res.changes) > 0) {
+          migratedAliases += 1;
+        }
+      }
+      if (keepSourceNameAsAlias && source.normalized_name !== target.normalized_name) {
+        const res = insertAlias.run(
+          targetTagId,
+          source.display_name,
+          source.normalized_name,
+          'auto',
+          1,
+          'manual',
+          now
+        );
+        if (Number(res.changes) > 0) {
+          migratedAliases += 1;
+        }
+      }
+
+      // 4. Forward-compatible atomic rewrite of `smart_collections.filter_json` if table exists.
+      let updatedSmartCollections = 0;
+      if (tableExists(this.db, 'smart_collections')) {
+        const smartRows = this.db
+          .prepare('SELECT id, name, filter_json FROM smart_collections')
+          .all() as Array<{ id: number; name: string; filter_json: string }>;
+        for (const row of smartRows) {
+          let parsed: Record<string, unknown>;
+          try {
+            parsed = JSON.parse(row.filter_json) as Record<string, unknown>;
+          } catch {
+            throw new WorkTagServiceError(
+              409,
+              'WORK_TAG_IN_USE',
+              `智能合集「${row.name}」规则无法解析，已中止合并`
+            );
+          }
+          let modified = false;
+          for (const key of ['tagAll', 'tagAny', 'tagExclude'] as const) {
+            if (!Array.isArray(parsed[key])) {
+              continue;
+            }
+            const rawArr = parsed[key] as unknown[];
+            if (rawArr.some((value) => Number(value) === sourceTagId)) {
+              const mapped = rawArr.map((value) => (Number(value) === sourceTagId ? targetTagId : value));
+              const deduped: unknown[] = [];
+              const seen = new Set<string>();
+              for (const item of mapped) {
+                const key = typeof item === 'number' ? `n:${item}` : `v:${String(item)}`;
+                if (!seen.has(key)) {
+                  seen.add(key);
+                  deduped.push(item);
+                }
+              }
+              parsed[key] = deduped;
+              modified = true;
+            }
+          }
+          if (modified) {
+            this.db
+              .prepare('UPDATE smart_collections SET filter_json = ?, updated_at = ? WHERE id = ?')
+              .run(JSON.stringify(parsed), now, row.id);
+            updatedSmartCollections += 1;
+          }
+        }
+      }
+
+      // 5. Remove merged source definition and touch target updated_at.
+      this.db.prepare('DELETE FROM work_tag_definitions WHERE id = ?').run(sourceTagId);
+      this.db.prepare('UPDATE work_tag_definitions SET updated_at = ? WHERE id = ?').run(now, targetTagId);
+
+      return { migratedWorks, migratedAliases, updatedSmartCollections };
+    });
+
+    return {
+      merged: true,
+      sourceTagId,
+      targetTagId,
+      ...stats,
+      targetTag: this.getDefinitionById(targetTagId)!
+    };
   }
 
   deleteTag(tagId: number, options: { force?: boolean } = {}): { deleted: true; tagId: number } {

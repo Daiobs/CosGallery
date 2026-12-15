@@ -41,6 +41,7 @@ import { ArchiveCatalogPipelineService } from './archive-catalog-pipeline-servic
 import { preserveDownloadStagedAt } from './archive-download-activity.js';
 import { acquisitionHeldSql } from './archive-local-fulfillment-service.js';
 import { assertPathNotRemoved, assertSourceWorkNotRemoved } from './work-removal-guards.js';
+import { workTagAutoTagService } from './work-tag-auto-tag-service.js';
 import {
   localIngestSettingsService,
   type LocalIngestSettingsService,
@@ -3134,7 +3135,7 @@ export class LocalIngestService {
       });
     }
     const local = this.database.prepare(
-      `SELECT local_works.id, local_works.relative_path
+      `SELECT local_works.id, local_works.work_id, local_works.relative_path
        FROM archive_catalog_local_works local_works
        JOIN archive_catalog_local_creator_folders local_folders ON local_folders.id = local_works.local_creator_folder_id
        JOIN archive_catalog_source_works source_works ON source_works.work_id = local_works.work_id
@@ -3143,7 +3144,7 @@ export class LocalIngestService {
          AND local_folders.is_active = 1
          AND local_folders.root_path = ?
        LIMIT 1`
-    ).get(mapping.source_work_id, path.resolve(targetVolumeRoot)) as { id: number; relative_path: string } | undefined;
+    ).get(mapping.source_work_id, path.resolve(targetVolumeRoot)) as { id: number; work_id: number | null; relative_path: string } | undefined;
     if (!local) {
       this.updateJob(jobId, {
         status: 'reconciling',
@@ -3179,6 +3180,7 @@ export class LocalIngestService {
       errorDetail: null,
       completedAt: nowIso()
     });
+    workTagAutoTagService.tryAutoTagWorkOnIngest(this.database, local.work_id);
     if (settings.recycleAfterIngest && !retainOriginals) return this.retryCleanupClaimed(jobId);
     return this.getJob(jobId);
   }
