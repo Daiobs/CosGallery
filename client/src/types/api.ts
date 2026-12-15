@@ -129,6 +129,67 @@ export interface VideoStoryboardPayload {
   tiles: VideoStoryboardTile[];
 }
 
+export type WorkTagNamespace = 'ip' | 'character' | 'costume' | 'theme' | 'general';
+export type WorkTagMatchMode = 'auto' | 'requires_ip' | 'search_only';
+export type WorkTagSource = 'manual' | 'rule_title' | 'sidecar';
+export type WorkTagStatus = 'active' | 'rejected';
+export type WorkDiscoverySort = 'newest' | 'oldest' | 'media_count_desc';
+
+export interface WorkTagChip {
+  id: number;
+  namespace: WorkTagNamespace;
+  slug: string;
+  displayName: string;
+  isPinned: boolean;
+  source?: WorkTagSource;
+  status?: WorkTagStatus;
+  confidence?: number | null;
+}
+
+export interface WorkTagAliasSummary {
+  id: number;
+  alias: string;
+  normalizedAlias: string;
+  matchMode?: WorkTagMatchMode;
+  isEnabled?: boolean;
+  source?: 'builtin' | 'manual';
+}
+
+export interface WorkTagDefinitionSummary {
+  id: number;
+  namespace: WorkTagNamespace;
+  slug: string;
+  displayName: string;
+  normalizedName: string;
+  impliedTagId: number | null;
+  impliedTagSlug: string | null;
+  impliedTagDisplayName: string | null;
+  isPinned: boolean;
+  pinnedOrder: number;
+  workCount: number;
+  aliases: WorkTagAliasSummary[];
+  isBuiltin?: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface WorkTagListPayload {
+  items: WorkTagDefinitionSummary[];
+  pinnedItems: WorkTagDefinitionSummary[];
+  countsByNamespace: Record<WorkTagNamespace, number>;
+}
+
+export interface WorkDiscoveryFilters {
+  tags?: string[];
+  tagAny?: string[];
+  tagExclude?: string[];
+  label?: CreatorGalleryLabel[];
+  rating?: ContentRating;
+  hasVideo?: boolean;
+  preference?: 'liked' | 'kept';
+  sort?: WorkDiscoverySort;
+}
+
 export interface FeedItem {
   id: number;
   folderId: number;
@@ -159,6 +220,9 @@ export interface FeedItem {
   itemCount?: number;
   matchedMediaId?: number;
   matchedMediaIndex?: number;
+  resolvedWorkId?: number | null;
+  resolvedCreatorId?: number | null;
+  workTags?: WorkTagChip[];
 }
 
 /** One video media item. id is the media ID; parent post actions use postId. */
@@ -562,6 +626,7 @@ export interface ImageDetail extends FeedItem {
   originalUrl: string;
   playbackStrategy?: 'preview' | 'original' | null;
   canonicalWorkId?: number | null;
+  canonicalWorkRemovable?: boolean;
   volume?: ImageVolumeSummary;
   nextImageId: number | null;
   previousImageId: number | null;

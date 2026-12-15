@@ -1,0 +1,152 @@
+import { defineStore } from 'pinia';
+import {
+  attachWorkTags,
+  createWorkTag,
+  deleteWorkTag,
+  detachWorkTag,
+  fetchWorkTags,
+  updateWorkTag
+} from '../api/work-tags';
+import type {
+  WorkTagChip,
+  WorkTagDefinitionSummary,
+  WorkTagNamespace
+} from '../types/api';
+
+interface WorkTagsState {
+  items: WorkTagDefinitionSummary[];
+  pinnedItems: WorkTagDefinitionSummary[];
+  countsByNamespace: Record<WorkTagNamespace, number>;
+  loaded: boolean;
+  loading: boolean;
+  pendingForceReload: boolean;
+  resetEpoch: number;
+  error: string | null;
+  generation: number;
+}
+
+function emptyNamespaceCounts(): Record<WorkTagNamespace, number> {
+  return {
+    ip: 0,
+    character: 0,
+    costume: 0,
+    theme: 0,
+    general: 0
+  };
+}
+
+export const useWorkTagsStore = defineStore('work-tags', {
+  state: (): WorkTagsState => ({
+    items: [],
+    pinnedItems: [],
+    countsByNamespace: emptyNamespaceCounts(),
+    loaded: false,
+    loading: false,
+    pendingForceReload: false,
+    resetEpoch: 0,
+    error: null,
+    generation: 0
+  }),
+  getters: {
+    bySlug: (state): Map<string, WorkTagDefinitionSummary> =>
+      new Map(state.items.map((item) => [item.slug, item])),
+    byId: (state): Map<number, WorkTagDefinitionSummary> =>
+      new Map(state.items.map((item) => [item.id, item]))
+  },
+  actions: {
+    reset() {
+      this.resetEpoch += 1;
+      this.items = [];
+      this.pinnedItems = [];
+      this.countsByNamespace = emptyNamespaceCounts();
+      this.loaded = false;
+      this.loading = false;
+      this.pendingForceReload = false;
+      this.error = null;
+      this.generation += 1;
+    },
+
+    async ensureLoaded(force = false) {
+      if (this.loading) {
+        if (force) {
+          this.pendingForceReload = true;
+        }
+        return;
+      }
+      if (this.loaded && !force) {
+        return;
+      }
+      const epoch = this.resetEpoch;
+      this.loading = true;
+      try {
+        do {
+          this.pendingForceReload = false;
+          this.error = null;
+          try {
+            const payload = await fetchWorkTags({ includeEmpty: true });
+            if (this.resetEpoch !== epoch) {
+              return;
+            }
+            this.items = payload.items;
+            this.pinnedItems = payload.pinnedItems;
+            this.countsByNamespace = payload.countsByNamespace;
+            this.loaded = true;
+          } catch (error) {
+            if (this.resetEpoch !== epoch) {
+              return;
+            }
+            this.error = error instanceof Error ? error.message : 'Unable to load work tags';
+          }
+        } while (this.pendingForceReload && this.resetEpoch === epoch);
+      } finally {
+        if (this.resetEpoch === epoch) {
+          this.loading = false;
+        }
+      }
+    },
+
+    async createTag(payload: {
+      namespace: WorkTagNamespace;
+      displayName: string;
+      isPinned?: boolean;
+    }): Promise<WorkTagDefinitionSummary> {
+      const { tag } = await createWorkTag(payload);
+      this.generation += 1;
+      await this.ensureLoaded(true);
+      return tag;
+    },
+
+    async togglePinned(tag: WorkTagDefinitionSummary): Promise<WorkTagDefinitionSummary> {
+      const { tag: updated } = await updateWorkTag(tag.id, { isPinned: !tag.isPinned });
+      this.generation += 1;
+      await this.ensureLoaded(true);
+      return updated;
+    },
+
+    async removeDefinition(tagId: number, force = false): Promise<void> {
+      await deleteWorkTag(tagId, force);
+      this.generation += 1;
+      await this.ensureLoaded(true);
+    },
+
+    async attachTags(
+      workId: number,
+      payload: {
+        tagIds?: number[];
+        createTag?: { namespace: WorkTagNamespace; displayName: string; isPinned?: boolean };
+      }
+    ): Promise<WorkTagChip[]> {
+      const result = await attachWorkTags(workId, payload);
+      this.generation += 1;
+      void this.ensureLoaded(true);
+      return result.activeTags;
+    },
+
+    async detachTag(workId: number, tagId: number): Promise<WorkTagChip[]> {
+      const result = await detachWorkTag(workId, tagId);
+      this.generation += 1;
+      void this.ensureLoaded(true);
+      return result.activeTags;
+    }
+  }
+});

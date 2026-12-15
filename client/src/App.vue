@@ -63,6 +63,7 @@ import { useMomentsStore } from './stores/moments';
 import { useReelsStore } from './stores/reels';
 import { useTrashStore } from './stores/trash';
 import { useViewerStore } from './stores/viewer';
+import { useWorkTagsStore } from './stores/work-tags';
 
 type ActiveModalKind = 'reel' | 'image' | 'canonical-work' | null;
 
@@ -230,6 +231,7 @@ function resetProtectedState() {
   exploreStore.reset();
   trashStore.reset();
   viewerStore.reset();
+  useWorkTagsStore().reset();
 }
 
 async function loadProtectedState(force = false) {

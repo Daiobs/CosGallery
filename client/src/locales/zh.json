@@ -1870,5 +1870,51 @@
     "mediaDisabledHint": "所在存储卷已暂停同步与写入（冻结只读）",
     "mediaBlockedHint": "存储卷身份异常已阻断访问",
     "rebuildBlockedOfflineVolumes": "重建全库索引要求所有已启用存储卷均在线。"
+  },
+  "workTags": {
+    "sectionAria": "作品标签",
+    "emptyEditable": "暂无标签",
+    "addTag": "添加标签",
+    "pinnedToggle": "置顶快标",
+    "pinnedEmpty": "在标签选择器中点击图钉即可固定常用标签，实现一键贴标。",
+    "searchPlaceholder": "搜索或输入新标签...",
+    "createAndAttach": "新建并贴上「{name}」",
+    "noMatches": "无匹配标签",
+    "removeAria": "移除标签 {name}",
+    "removeAutoTitle": "移除标签（后续自动抽标不会重新贴回）",
+    "pinTag": "固定到置顶快标",
+    "unpinTag": "取消置顶",
+    "manageOnWorkPage": "前往作品页管理标签",
+    "actionError": "更新作品标签失败。",
+    "namespaces": {
+      "all": "全部",
+      "ip": "作品 / IP",
+      "character": "角色",
+      "costume": "服饰",
+      "theme": "主题",
+      "general": "通用"
+    }
+  },
+  "exploreFilters": {
+    "toggle": "多维筛选",
+    "clearAll": "清空筛选",
+    "panelAria": "作品多维筛选器",
+    "tagsLabel": "作品标签",
+    "tagSearchPlaceholder": "按标签名或别名查找...",
+    "tagExcludePrefix": "排除",
+    "includeAction": "包含",
+    "excludeAction": "排除",
+    "categoryLabel": "博主分类",
+    "ratingLabel": "分级",
+    "videoOnly": "仅含视频",
+    "preferenceLabel": "博主偏好",
+    "preferenceLiked": "喜欢",
+    "preferenceKept": "保留",
+    "sortLabel": "排序",
+    "sortNewest": "最新优先",
+    "sortOldest": "最早优先",
+    "sortMediaCount": "媒体数最多",
+    "anyOption": "不限",
+    "noTagsYet": "暂无可用作品标签。"
   }
 }

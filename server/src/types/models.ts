@@ -341,6 +341,21 @@ export interface PostMediaItem {
   relativePath?: string;
 }
 
+export type WorkTagNamespace = 'ip' | 'character' | 'costume' | 'theme' | 'general';
+export type WorkTagSource = 'manual' | 'rule_title' | 'sidecar';
+export type WorkTagStatus = 'active' | 'rejected';
+
+export interface WorkTagSummary {
+  id: number;
+  namespace: WorkTagNamespace;
+  slug: string;
+  displayName: string;
+  isPinned: boolean;
+  source?: WorkTagSource;
+  status?: WorkTagStatus;
+  confidence?: number | null;
+}
+
 export interface FeedImage {
   /** Internal projection, removed by API mapping. */
   derivativeSourceVersion?: string;
@@ -373,6 +388,9 @@ export interface FeedImage {
   postType?: PostType;
   itemCount?: number;
   mediaItems?: PostMediaItem[];
+  resolvedWorkId?: number | null;
+  resolvedCreatorId?: number | null;
+  workTags?: WorkTagSummary[];
 }
 
 export interface FeedPost extends FeedImage {
@@ -434,6 +452,8 @@ export interface ImageDetail extends FeedImage {
   volume?: ImageVolumeSummary;
   nextImageId: number | null;
   previousImageId: number | null;
+  canonicalWorkId?: number | null;
+  canonicalWorkRemovable?: boolean;
 }
 
 export interface PostDetail extends ImageDetail {

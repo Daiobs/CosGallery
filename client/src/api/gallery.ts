@@ -48,6 +48,7 @@ import type {
   MomentFeedPayload,
   MomentsPayload,
   PaginatedFeed,
+  WorkDiscoveryFilters,
   PaginatedReels,
   FolderImagesPayload,
   PlaceDetail,
@@ -133,12 +134,46 @@ export function fetchReels(
   return requestJson<PaginatedReels>(`/api/reels?${params.toString()}`);
 }
 
-export function fetchFeedSearch(query: string, page = 1, limit = 24) {
-  const params = new URLSearchParams({
-    q: query,
-    page: String(page),
-    limit: String(limit)
-  });
+export function fetchFeedSearch(
+  query: string,
+  page = 1,
+  limit = 24,
+  filters?: WorkDiscoveryFilters | null
+) {
+  const params = new URLSearchParams();
+  const trimmedQuery = query.trim();
+  if (trimmedQuery.length > 0 || !filters) {
+    params.set('q', query);
+  }
+  params.set('page', String(page));
+  params.set('limit', String(limit));
+
+  if (filters) {
+    if (filters.tags && filters.tags.length > 0) {
+      params.set('tags', filters.tags.join(','));
+    }
+    if (filters.tagAny && filters.tagAny.length > 0) {
+      params.set('tagAny', filters.tagAny.join(','));
+    }
+    if (filters.tagExclude && filters.tagExclude.length > 0) {
+      params.set('tagExclude', filters.tagExclude.join(','));
+    }
+    if (filters.label && filters.label.length > 0) {
+      params.set('label', filters.label.join(','));
+    }
+    if (filters.rating) {
+      params.set('rating', filters.rating);
+    }
+    if (filters.hasVideo !== undefined) {
+      params.set('hasVideo', filters.hasVideo ? '1' : '0');
+    }
+    if (filters.preference) {
+      params.set('preference', filters.preference);
+    }
+    if (filters.sort && filters.sort !== 'newest') {
+      params.set('sort', filters.sort);
+    }
+  }
 
   return requestJson<PaginatedFeed>(`/api/feed/search?${params.toString()}`);
 }

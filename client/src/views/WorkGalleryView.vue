@@ -20,6 +20,12 @@
             <p class="work-gallery__creator">{{ creatorName }}</p>
             <h1>{{ workTitle(work) }}</h1>
             <p class="work-gallery__counts">{{ t('workGallery.counts', { images: imageCount, videos: videoCount, total: mediaItems.length }) }}</p>
+            <WorkTagBar
+              :work-id="resolvedWorkId"
+              :tags="work.workTags ?? []"
+              :can-edit="authStore.canManageLibrary"
+              @updated="handleWorkTagsUpdated"
+            />
           </div>
           <div class="work-gallery__header-controls">
             <div
@@ -222,13 +228,14 @@ import CollectionBookmark from '../components/CollectionBookmark.vue';
 import WorkMediaCard from '../components/WorkMediaCard.vue';
 import WorkReaderStream from '../components/WorkReaderStream.vue';
 import WorkRemovalDialog from '../components/WorkRemovalDialog.vue';
+import WorkTagBar from '../components/WorkTagBar.vue';
 import PostView from './PostView.vue';
 import { useAuthStore } from '../stores/auth';
 import { useAppStore } from '../stores/app';
 import { useFoldersStore } from '../stores/folders';
 import { useLikesStore } from '../stores/likes';
 import { useCreatorReadingStore } from '../stores/creator-reading';
-import type { ImageDetail } from '../types/api';
+import type { ImageDetail, WorkTagChip } from '../types/api';
 import { justifiedRowLayout } from '../utils/justified-grid';
 import { refreshLibraryAfterRemoval } from '../utils/refresh-library';
 import { READER_WIDTH_OPTIONS } from '../utils/work-reader-layout';
@@ -456,14 +463,25 @@ const imageCount = computed(() => {
 });
 const videoCount = computed(() => mediaItems.value.length - imageCount.value);
 const canonicalId = computed(() => props.creatorId ? parsePositiveId(props.creatorId) : null);
+const resolvedWorkId = computed(() => {
+  const candidate = work.value?.resolvedWorkId ?? work.value?.canonicalWorkId ?? null;
+  return typeof candidate === 'number' && candidate > 0 ? candidate : null;
+});
 const canTrashCanonicalWork = computed(() =>
   Boolean(
     authStore.canDeleteMedia &&
     canonicalId.value !== null &&
-    typeof work.value?.canonicalWorkId === 'number' &&
-    work.value.canonicalWorkId > 0
+    (work.value?.canonicalWorkRemovable ??
+      (typeof work.value?.canonicalWorkId === 'number' && work.value.canonicalWorkId > 0))
   )
 );
+function handleWorkTagsUpdated(nextTags: WorkTagChip[]) {
+  if (!work.value) return;
+  work.value = {
+    ...work.value,
+    workTags: nextTags
+  };
+}
 function toggleWorkLike() {
   if (!work.value || !authStore.canUseSavedItems) return;
   void likesStore.toggleLike(work.value);

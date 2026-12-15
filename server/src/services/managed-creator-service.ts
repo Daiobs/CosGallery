@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
+import { tableExists } from '../db/schema-compat.js';
 
 import { appConfig } from '../config/env.js';
 import { databaseManager } from '../db/database.js';
@@ -350,6 +351,9 @@ export class ManagedCreatorService {
           JSON.stringify(snapshot), new Date().toISOString());
       for (const row of snapshot.archive_catalog_source_works)
         this.database.prepare('DELETE FROM archive_catalog_source_works WHERE id=?').run(Number(row.id));
+      if (tableExists(this.database, 'work_tags')) {
+        this.database.prepare('DELETE FROM work_tags WHERE work_id IN (SELECT id FROM archive_catalog_works WHERE creator_id=?)').run(id);
+      }
       this.database.prepare('DELETE FROM archive_catalog_works WHERE creator_id=?').run(id);
       this.database.prepare('DELETE FROM archive_catalog_collections WHERE creator_id=?').run(id);
       this.database.prepare('DELETE FROM archive_catalog_creator_sources WHERE creator_id=?').run(id);
