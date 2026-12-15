@@ -8,7 +8,12 @@ import type { Express } from 'express';
 import type { ImageRecord } from '../../src/types/models.js';
 
 // Each case uses the real SQLite schema, volume resolver, maintenance locks and isolated files.
-export async function createLegacyPostFixture({ managed = true, members = 2, albumName = 'Album' } = {}) {
+export async function createLegacyPostFixture({
+  managed = true,
+  members = 2,
+  albumName = 'Album',
+  withApp = false
+} = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-legacy-post-'));
   let closeDatabase: (() => void) | undefined;
   async function dispose() {
@@ -44,7 +49,7 @@ export async function createLegacyPostFixture({ managed = true, members = 2, alb
       { key: 'local-admission.waiting-root.v1', value: waitingRoot },
       { key: 'local_ingest.settings', value: JSON.stringify(ingest) }
     ]);
-    let cachedApp: Express | null = null;
+    let cachedApp: Express | null = withApp ? (await import('../../src/app.js')).createApp() : null;
     async function getApp(): Promise<Express> {
       if (!cachedApp) {
         cachedApp = (await import('../../src/app.js')).createApp();
@@ -157,7 +162,14 @@ export async function createLegacyPostFixture({ managed = true, members = 2, alb
       };
     }
     return {
-      root, config, databaseManager, db, repo, getApp, owner, ...album, sibling,
+      root, config, databaseManager, db, repo, getApp,
+      get app(): Express {
+        if (!cachedApp) {
+          throw new Error('LegacyPostFixture.app accessed before initialization; pass { withApp: true } or await f.getApp().');
+        }
+        return cachedApp;
+      },
+      owner, ...album, sibling,
       registerLegacy, get legacy() { return legacy; }, catalog, snapshot, dispose
     };
   } catch (error) {

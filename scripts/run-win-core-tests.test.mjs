@@ -237,9 +237,9 @@ test('partitionWinCoreSuites produces an exact disjoint union of 100% suites acr
   const shardOf = (suite) => threeWay.find((part) => part.suites.includes(suite))?.index;
   assert.equal(
     new Set([
-      shardOf('test/local-admission-web.test.ts'),
       shardOf('test/legacy-post-removal-races.test.ts'),
-      shardOf('test/scanner-deferred-absence-revalidation.test.ts'),
+      shardOf('test/work-removal.test.ts'),
+      shardOf('test/legacy-post-removal-guards.test.ts'),
     ]).size,
     3,
     'Top 3 heaviest suites must be placed on 3 distinct shards',
