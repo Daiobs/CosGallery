@@ -604,7 +604,7 @@ jobs:
         run: pnpm test:release-tools
 
   windows-contracts-shard:
-    name: Windows core tests (${{ matrix.shard }}/3, Node 24)
+    name: Windows core tests (${{ matrix.shard }}/4, Node 24)
     needs: [classify]
     if: needs.classify.outputs.docs_only != 'true'
     runs-on: windows-latest
@@ -612,7 +612,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
       - name: Exclude CI workspace and temp paths from Defender real-time scan (non-fatal)
@@ -634,14 +634,14 @@ jobs:
           cache: pnpm
       - name: Install locked dependencies
         run: pnpm install --frozen-lockfile
-      - name: Run Windows core server tests (balanced shard ${{ matrix.shard }}/3)
+      - name: Run Windows core server tests (balanced shard ${{ matrix.shard }}/4)
         id: win_core
         shell: pwsh
         run: |
           $logDir = Join-Path $env:RUNNER_TEMP 'cosgallery-win-core-logs'
           New-Item -ItemType Directory -Force -Path $logDir | Out-Null
           $logFile = Join-Path $logDir "win-core-shard-${{ matrix.shard }}.log"
-          pnpm test:server:win-core -- --shard=${{ matrix.shard }}/3 --testTimeout=60000 --hookTimeout=60000 --maxWorkers=2 2>&1 | Tee-Object -FilePath $logFile
+          pnpm test:server:win-core -- --shard=${{ matrix.shard }}/4 --testTimeout=60000 --hookTimeout=60000 --maxWorkers=2 2>&1 | Tee-Object -FilePath $logFile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload Windows core test logs on failure
         if: failure()
@@ -872,7 +872,7 @@ jobs:
             printf '| classify | `%s` (docs_only=`%s`) |\n' "$CLASSIFY_RESULT" "${DOCS_ONLY:-unset}"
             printf '| docs-fast-path | `%s` |\n' "$DOCS_FAST_PATH_RESULT"
             printf '| windows-release-contracts | `%s` |\n' "$WIN_RELEASE_RESULT"
-            printf '| windows-contracts-shard (3 balanced shards) | `%s` |\n' "$WIN_SHARD_RESULT"
+            printf '| windows-contracts-shard (4 balanced shards) | `%s` |\n' "$WIN_SHARD_RESULT"
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [[ "$CLASSIFY_RESULT" != "success" ]]; then
