@@ -19,14 +19,14 @@ describe.sequential('legacy Post removal ownership across HTTP and direct servic
     onTestFinished(f.dispose);
   }
 
-  function request(
+  async function request(
     method: string,
     route: string,
     id = route.toLowerCase() === 'images' ? f.images.at(-1)!.id : f.post.id,
     extraHeaders: Record<string, string> = {}
   ) {
     const url = `/api/${route}/${id}${method === 'POST' ? '/trash' : ''}`;
-    return requestTestApp(f.app, method, url, { ...headers, ...extraHeaders });
+    return requestTestApp(await f.getApp(), method, url, { ...headers, ...extraHeaders });
   }
 
   async function expectBlocked(
@@ -94,7 +94,7 @@ describe.sequential('legacy Post removal ownership across HTTP and direct servic
       expect(postRepository.findById(f.post.id)?.is_trashed).toBe(1);
       for (const file of f.files) await expect(fs.stat(file)).resolves.toBeDefined();
       const id = route === 'images' ? f.images[1]!.id : f.post.id;
-      const restored = await requestTestApp(f.app, 'POST', `/api/${route}/${id}/restore`, headers);
+      const restored = await requestTestApp(await f.getApp(), 'POST', `/api/${route}/${id}/restore`, headers);
       expect(restored.status).toBe(200);
       expect(postRepository.findById(f.post.id)?.is_trashed).toBe(0);
       expect(postRepository.listImageRecords(f.post.id).map(image => image.id)).toEqual(f.images.map(image => image.id));
@@ -111,7 +111,7 @@ describe.sequential('legacy Post removal ownership across HTTP and direct servic
   it('restores only the aliased Post with a mixed-case URL', async () => {
     await setup({ managed: false });
     for (const id of [f.post.id, f.sibling.post.id]) expect((await request('POST', 'posts', id)).status).toBe(200);
-    const result = await requestTestApp(f.app, 'POST', `/api/IMAGES/${f.images[1]!.id}/restore`, headers);
+    const result = await requestTestApp(await f.getApp(), 'POST', `/api/IMAGES/${f.images[1]!.id}/restore`, headers);
     expect(result.body).toMatchObject({ id: f.post.id, ok: true });
     expect(f.repo.postRepository.findById(f.sibling.post.id)?.is_trashed).toBe(1);
   });
@@ -136,7 +136,7 @@ describe.sequential('legacy Post removal ownership across HTTP and direct servic
     expect(f.repo.postRepository.findById(f.post.id)?.is_trashed).toBe(1);
     f.registerLegacy();
     await expectBlocked(method, 'images', blocked);
-    const restored = await requestTestApp(f.app, 'POST', `/api/posts/${f.post.id}/restore`, headers);
+    const restored = await requestTestApp(await f.getApp(), 'POST', `/api/posts/${f.post.id}/restore`, headers);
     expect(restored.status).toBe(200);
     expect(f.repo.postRepository.findById(f.post.id)?.is_trashed).toBe(0);
     expect(f.catalog()?.items).toMatchObject([{ workId: f.legacy!.workId, primaryPostId: f.post.id }]);
@@ -154,10 +154,10 @@ describe.sequential('legacy Post removal ownership across HTTP and direct servic
       await setup({ managed: false });
       const mediaId = f.images[1]!.id;
       const url = `/api/posts/${f.post.id}/media/${mediaId}`;
-      const trash = await requestTestApp(f.app, 'POST', url + '/trash', headers, {});
+      const trash = await requestTestApp(await f.getApp(), 'POST', url + '/trash', headers, {});
       expect(trash.body).toMatchObject({ ok: true, mediaId, remainingMediaCount: 1 });
       if (state === 'restored') {
-        const restore = await requestTestApp(f.app, 'POST', url + '/restore', headers, {});
+        const restore = await requestTestApp(await f.getApp(), 'POST', url + '/restore', headers, {});
         expect(restore.body).toMatchObject({ ok: true, mediaId, remainingMediaCount: 2 });
         expect(f.repo.postRepository.listImageRecords(f.post.id).map(row => row.id)).toEqual(f.images.map(row => row.id));
       }
@@ -201,7 +201,7 @@ describe.sequential('legacy Post removal ownership across HTTP and direct servic
     const viewerPassword = randomUUID();
     authService.setAdminPassword(randomUUID());
     authService.setViewerAccess('password', viewerPassword);
-    const login = await requestTestApp(f.app, 'POST', '/api/auth/login', headers, { password: viewerPassword });
+    const login = await requestTestApp(await f.getApp(), 'POST', '/api/auth/login', headers, { password: viewerPassword });
     expect(login.status).toBe(200);
     const cookie = login.headers.get('set-cookie')!.split(';')[0]!;
     for (const [method, route] of routes) {
@@ -315,7 +315,7 @@ describe.sequential('legacy Post removal ownership across HTTP and direct servic
       expect((await request('POST', 'posts')).status).toBe(200);
       expect(f.repo.postRepository.findById(f.post.id)).toMatchObject({ is_trashed: 1, is_deleted: 0 });
       if (action === 'restore') {
-        expect((await requestTestApp(f.app, 'POST', `/api/posts/${f.post.id}/restore`, headers)).status).toBe(200);
+        expect((await requestTestApp(await f.getApp(), 'POST', `/api/posts/${f.post.id}/restore`, headers)).status).toBe(200);
         expect(f.repo.postRepository.findById(f.post.id)).toMatchObject({ is_trashed: 0, is_deleted: 0 });
         for (const file of f.files) await expect(fs.stat(file)).resolves.toBeDefined();
       } else {

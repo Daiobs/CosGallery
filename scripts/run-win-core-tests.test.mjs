@@ -8,6 +8,11 @@ import { fileURLToPath } from 'node:url';
 
 import {
   buildIsolatedWinCoreEnv,
+  CORE_BASELINE_SUITES,
+  extractShardFromArgs,
+  OPTIONAL_WAVE1_SUITES,
+  parseShardSpec,
+  partitionWinCoreSuites,
   resolveNearestRealPath,
 } from './run-win-core-tests.mjs';
 
@@ -190,4 +195,84 @@ test('CLI runner propagates non-zero exit code when forwarded Vitest target fail
 
   assert.equal(result.status, 1);
   assert.match(`${result.stdout}\n${result.stderr}`, /probe-failed|7z probe failed/i);
+});
+
+test('partitionWinCoreSuites produces an exact disjoint union of 100% suites across shard counts 1..4 with balanced heavy suites', () => {
+  const allSuites = [...CORE_BASELINE_SUITES, ...OPTIONAL_WAVE1_SUITES];
+  const uniqueExpected = new Set(allSuites);
+  assert.equal(uniqueExpected.size, allSuites.length, 'Canonical suite list must not contain duplicates');
+
+  for (const totalShards of [1, 2, 3, 4]) {
+    const partitions = partitionWinCoreSuites(allSuites, totalShards);
+    assert.equal(partitions.length, totalShards);
+
+    const seen = new Set();
+    for (let i = 0; i < partitions.length; i += 1) {
+      const part = partitions[i];
+      assert.equal(part.index, i + 1);
+      assert.equal(part.total, totalShards);
+      assert.ok(part.suites.length > 0, `Shard ${part.index}/${totalShards} must be non-empty`);
+      for (const suite of part.suites) {
+        assert.equal(seen.has(suite), false, `Duplicate suite across shards (${totalShards}): ${suite}`);
+        seen.add(suite);
+      }
+    }
+
+    assert.equal(seen.size, uniqueExpected.size, `Union size mismatch for ${totalShards} shards`);
+    assert.deepEqual([...seen].sort(), [...uniqueExpected].sort(), `Union mismatch for ${totalShards} shards`);
+
+    // Explicit pairwise disjointness check
+    for (let i = 0; i < partitions.length; i += 1) {
+      const setA = new Set(partitions[i].suites);
+      for (let j = i + 1; j < partitions.length; j += 1) {
+        const overlap = partitions[j].suites.filter((suite) => setA.has(suite));
+        assert.deepEqual(overlap, [], `Shards ${i + 1} and ${j + 1} (of ${totalShards}) must be disjoint`);
+      }
+    }
+  }
+
+  // Verify 3-shard balance: heavy legacy-post-removal-* suites must NOT collide in a single shard,
+  // and top 3 heaviest suites must land in 3 distinct shards.
+  const threeWay = partitionWinCoreSuites(allSuites, 3);
+  const shardOf = (suite) => threeWay.find((part) => part.suites.includes(suite))?.index;
+  assert.equal(
+    new Set([
+      shardOf('test/local-admission-web.test.ts'),
+      shardOf('test/legacy-post-removal-races.test.ts'),
+      shardOf('test/scanner-deferred-absence-revalidation.test.ts'),
+    ]).size,
+    3,
+    'Top 3 heaviest suites must be placed on 3 distinct shards',
+  );
+  const legacyPostShards = new Set([
+    shardOf('test/legacy-post-removal.test.ts'),
+    shardOf('test/legacy-post-removal-guards.test.ts'),
+    shardOf('test/legacy-post-removal-races.test.ts'),
+  ]);
+  assert.ok(legacyPostShards.size >= 2, 'legacy-post-removal-* suites must not all collapse into one shard');
+
+  const weights = threeWay.map((part) => part.estimatedWeight);
+  const spread = Math.max(...weights) - Math.min(...weights);
+  assert.ok(spread <= 30, `Expected tight 3-way load balance (spread <= 30s), got weights=${weights.join(',')}`);
+});
+
+test('extractShardFromArgs strips --shard before forwarding to Vitest and rejects malformed specs fail-closed', () => {
+  const eqForm = extractShardFromArgs(['--testTimeout=60000', '--shard=2/3', '--maxWorkers=2']);
+  assert.deepEqual(eqForm.shard, { index: 2, total: 3 });
+  assert.deepEqual(eqForm.remaining, ['--testTimeout=60000', '--maxWorkers=2']);
+
+  const splitForm = extractShardFromArgs(['--shard', '1/3', '--dry-run-check']);
+  assert.deepEqual(splitForm.shard, { index: 1, total: 3 });
+  assert.deepEqual(splitForm.remaining, ['--dry-run-check']);
+
+  const unsharded = extractShardFromArgs(['--maxWorkers=2']);
+  assert.equal(unsharded.shard, null);
+  assert.deepEqual(unsharded.remaining, ['--maxWorkers=2']);
+
+  for (const bad of ['0/3', '4/3', '1/0', 'abc', '1/2/3', '-1/3', '']) {
+    assert.throws(() => parseShardSpec(bad), /Invalid --shard/i);
+  }
+  assert.throws(() => extractShardFromArgs(['--shard']), /Missing value/i);
+  assert.throws(() => extractShardFromArgs(['--shard=1/3', '--shard=2/3']), /Duplicate --shard/i);
+  assert.throws(() => partitionWinCoreSuites(['a.test.ts', 'b.test.ts'], 3), /exceeds selected suite count/i);
 });

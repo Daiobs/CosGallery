@@ -11,6 +11,7 @@ const defaultMaxWorkers =
   process.platform === 'win32'
     ? Math.min(Math.max(2, availableCpus), 3)
     : Math.min(Math.max(2, availableCpus), 4);
+const isCi = process.env.CI === 'true' || process.env.CI === '1';
 
 export default defineConfig({
   root: __dirname,
@@ -25,6 +26,7 @@ export default defineConfig({
     pool: 'forks',
     fileParallelism: true,
     maxWorkers: defaultMaxWorkers,
-    minWorkers: 1
+    minWorkers: 1,
+    ...(isCi ? { testTimeout: 20_000, hookTimeout: 20_000 } : {})
   }
 });

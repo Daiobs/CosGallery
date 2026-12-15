@@ -172,6 +172,7 @@ describe('application recovery point concurrency & deduplication isolation (§7.
     // Commit new favorite & collection mutations AFTER daily has already taken its SQLite snapshot.
     const liveDb = new DatabaseSync(config.sourceDbPath);
     try {
+      liveDb.exec('PRAGMA busy_timeout = 5000;');
       liveDb.exec(`
         BEGIN;
         INSERT INTO likes (post_id, created_at) VALUES (2, '2026-06-01T12:00:00.000Z');
@@ -285,6 +286,7 @@ describe('application recovery point concurrency & deduplication isolation (§7.
 
     const liveDb = new DatabaseSync(dbPath);
     try {
+      liveDb.exec('PRAGMA busy_timeout = 5000;');
       liveDb.exec(`
         BEGIN;
         INSERT INTO likes (post_id, created_at) VALUES (2, '2026-06-02T00:00:00.000Z');

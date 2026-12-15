@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { expect, vi } from 'vitest';
 import { isolatedTestEnvironment } from '../../../scripts/test-environment.mjs';
+import type { Express } from 'express';
 import type { ImageRecord } from '../../src/types/models.js';
 
 // Each case uses the real SQLite schema, volume resolver, maintenance locks and isolated files.
@@ -43,7 +44,13 @@ export async function createLegacyPostFixture({ managed = true, members = 2, alb
       { key: 'local-admission.waiting-root.v1', value: waitingRoot },
       { key: 'local_ingest.settings', value: JSON.stringify(ingest) }
     ]);
-    const app = (await import('../../src/app.js')).createApp();
+    let cachedApp: Express | null = null;
+    async function getApp(): Promise<Express> {
+      if (!cachedApp) {
+        cachedApp = (await import('../../src/app.js')).createApp();
+      }
+      return cachedApp;
+    }
     const { ResourceCatalogBuilder } = await import('../../src/services/resource-catalog-builder.js');
     const { getGalleryStatistics } = await import('../../src/db/gallery-statistics-repository.js');
     const { PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME } = await import('../../src/services/maintenance-operation-lock.js');
@@ -150,7 +157,7 @@ export async function createLegacyPostFixture({ managed = true, members = 2, alb
       };
     }
     return {
-      root, config, databaseManager, db, repo, app, owner, ...album, sibling,
+      root, config, databaseManager, db, repo, getApp, owner, ...album, sibling,
       registerLegacy, get legacy() { return legacy; }, catalog, snapshot, dispose
     };
   } catch (error) {

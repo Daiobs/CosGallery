@@ -96,7 +96,7 @@ export default defineConfig(async ({ command, mode }) => {
   const nodeEnvironmentTestGlobs = [
     'src/api/{companion-grants,creator-sync,first-collection,http,local-admission,managed-creators,source-evidence}.test.ts',
     'src/stores/{auth,feed,folders,folder-stories,moments,moments-initialization,places,reels,trash,viewer}.test.ts',
-    'src/utils/{admission-repreview,caption,cos-gallery-titles,folder-titles,library-navigation,scan-progress,system-health-display}.test.ts'
+    'src/utils/{admission-repreview,admission-triage,caption,cos-gallery-titles,folder-titles,justified-grid,library-navigation,scan-progress,system-health-display,video-mute}.test.ts'
   ];
 
   return {
