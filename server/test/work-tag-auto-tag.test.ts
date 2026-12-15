@@ -566,7 +566,7 @@ describe('Wave 1B PR-2: Auto-tagging engine, sanitized dictionary, alias/merge &
 
       // Forward-compatible PR-3 smart_collections table (two non-contradictory smart collections)
       db.exec(`
-        CREATE TABLE smart_collections (
+        CREATE TABLE IF NOT EXISTS smart_collections (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           slug TEXT NOT NULL UNIQUE,
           name TEXT NOT NULL,

@@ -64,6 +64,7 @@ import { useReelsStore } from './stores/reels';
 import { useTrashStore } from './stores/trash';
 import { useViewerStore } from './stores/viewer';
 import { useWorkTagsStore } from './stores/work-tags';
+import { useSmartCollectionsStore } from './stores/smart-collections';
 
 type ActiveModalKind = 'reel' | 'image' | 'canonical-work' | null;
 
@@ -232,10 +233,15 @@ function resetProtectedState() {
   trashStore.reset();
   viewerStore.reset();
   useWorkTagsStore().reset();
+  useSmartCollectionsStore().reset();
 }
 
 async function loadProtectedState(force = false) {
   const tasks: Array<Promise<unknown>> = [appStore.ensureStatus(force), foldersStore.fetchFolders(force)];
+
+  if (!authStore.isAdmin) {
+    useSmartCollectionsStore().reset();
+  }
 
   if (authStore.canUseSavedItems) {
     tasks.push(likesStore.initialize(force));

@@ -2383,6 +2383,67 @@ export const galleryService = {
     return buildPaginatedPayload(mappedItems, page, limit, total);
   },
 
+  hydrateSmartCollectionPosts(
+    orderedPostIds: readonly number[],
+    page: number,
+    limit: number,
+    options: {
+      mediaPreviewLimit?: number;
+      fullMedia?: boolean;
+      includeAdminFields?: boolean;
+    } = {}
+  ) {
+    if (!storageService.getState().libraryAvailable) {
+      return {
+        items: [] as SearchFeedImage[],
+        page,
+        limit,
+        total: 0,
+        hasMore: false
+      };
+    }
+
+    const total = orderedPostIds.length;
+    if (total === 0) {
+      return buildPaginatedPayload([] as SearchFeedImage[], page, limit, 0);
+    }
+
+    const DEFAULT_SEARCH_MEDIA_PREVIEW_LIMIT = 0;
+    const maxItemsPerPost = options.fullMedia
+      ? undefined
+      : options.mediaPreviewLimit !== undefined
+        ? options.mediaPreviewLimit
+        : DEFAULT_SEARCH_MEDIA_PREVIEW_LIMIT;
+
+    const offset = (page - 1) * limit;
+    const pageIds = orderedPostIds.slice(offset, offset + limit);
+    const items = postRepository.hydrateSearchPostsByIds(pageIds, { mediaPreviewLimit: maxItemsPerPost });
+    const postIds = items.map((item) => item.id);
+    const includeAdminFields = options.includeAdminFields ?? true;
+    const tagsByPostId = workTagService.getActiveTagsForPosts(postIds, { includeAdminFields });
+
+    const mappedItems = mapFeedItems(items).map((mapped, index): SearchFeedImage => {
+      const source = items[index];
+      const mediaCount = source?.mediaCount ?? mapped.itemCount ?? 0;
+      const imageCount = source?.imageCount ?? (mapped.mediaType === 'image' ? mediaCount : 0);
+      const videoCount = source?.videoCount ?? (mapped.mediaType === 'video' ? mediaCount : 0);
+      const hasVideo = source?.hasVideo ?? videoCount > 0;
+      const identity = workTagService.resolvePostWorkIdentity(mapped.id);
+      const workTags = tagsByPostId.get(mapped.id);
+      return {
+        ...mapped,
+        mediaCount,
+        imageCount,
+        videoCount,
+        hasVideo,
+        ...(identity ? { resolvedWorkId: identity.workId, resolvedCreatorId: identity.creatorId } : {}),
+        ...(workTags && workTags.length > 0 ? { workTags } : {})
+      };
+    });
+
+    return buildPaginatedPayload(mappedItems, page, limit, total);
+  },
+
   listMoments() {
     if (!storageService.getState().libraryAvailable) {
       return {

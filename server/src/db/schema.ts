@@ -1218,5 +1218,20 @@ CREATE INDEX IF NOT EXISTS idx_work_tags_work_active
   ON work_tags(work_id, tag_id)
   WHERE status = 'active';
 
+CREATE TABLE IF NOT EXISTS smart_collections (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  description TEXT,
+  filter_json TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  is_pinned INTEGER NOT NULL DEFAULT 0 CHECK (is_pinned IN (0, 1)),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_smart_collections_order
+  ON smart_collections(is_pinned DESC, sort_order ASC, id ASC);
+
 RELEASE __foldergram_schema_init;
 `;

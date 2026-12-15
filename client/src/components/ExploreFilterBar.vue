@@ -69,6 +69,16 @@
       </span>
 
       <button
+        v-if="isAdmin && activeCount > 0"
+        type="button"
+        class="explore-filters__save-smart"
+        data-test="explore-save-smart-collection"
+        @click="$emit('save-smart-collection')"
+      >
+        {{ t('exploreFilters.saveAsSmartCollection') }}
+      </button>
+
+      <button
         v-if="activeCount > 0"
         type="button"
         class="explore-filters__clear"
@@ -302,6 +312,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   'update:modelValue': [value: WorkDiscoveryFilters];
   clear: [];
+  'save-smart-collection': [];
 }>();
 
 const { t } = useI18n();
@@ -524,6 +535,22 @@ onMounted(() => {
   cursor: pointer;
   font-size: 0.9rem;
   line-height: 1;
+}
+
+.explore-filters__save-smart {
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  padding: 0.25rem 0.68rem;
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.explore-filters__save-smart:hover {
+  background: var(--accent);
+  color: var(--on-accent);
 }
 
 .explore-filters__clear {

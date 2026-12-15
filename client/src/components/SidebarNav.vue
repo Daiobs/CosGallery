@@ -279,6 +279,19 @@
             <span>{{ t('nav.workTags') }}</span>
           </RouterLink>
 
+          <RouterLink
+            v-if="authStore.canAccessSettings"
+            class="flex items-center gap-[0.95rem] px-[1.2rem] py-[1rem] text-[0.98rem] text-text transition-colors duration-150 hover:bg-surface-hover"
+            :class="route.name === 'smart-collections' || route.name === 'smart-collection-detail' ? 'bg-surface-hover font-semibold' : ''"
+            :aria-current="route.name === 'smart-collections' || route.name === 'smart-collection-detail' ? 'page' : undefined"
+            to="/smart-collections"
+            data-test="sidebar-smart-collections-link"
+            @click="closeMoreMenu"
+          >
+            <span class="i-fluent-collections-20-regular w-[1.18rem] h-[1.18rem] shrink-0" aria-hidden="true" />
+            <span>{{ t('nav.smartCollections') }}</span>
+          </RouterLink>
+
           <RouterLink v-if="authStore.canAccessSettings" custom :to="{ name: 'settings' }" v-slot="{ href, navigate, isActive }">
             <a
               :href="href"

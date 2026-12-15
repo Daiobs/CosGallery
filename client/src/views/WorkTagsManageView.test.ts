@@ -387,4 +387,58 @@ describe('WorkTagsManageView', () => {
 
     wrapper.unmount();
   });
+
+  it('restores search_only primary displayName rule back to auto in a single click in both Dictionary and Auto-Tag Preview (PR-2 P3)', async () => {
+    const router = makeRouter();
+    await router.push('/work-tags');
+
+    const searchOnlyPrimaryTag: WorkTagDefinitionSummary = {
+      ...maidTag,
+      aliases: [
+        {
+          id: 901,
+          alias: 'Maid',
+          normalizedAlias: 'maid',
+          matchMode: 'search_only',
+          isEnabled: true,
+          source: 'manual'
+        }
+      ]
+    };
+
+    vi.mocked(fetchWorkTags).mockResolvedValue({
+      items: [searchOnlyPrimaryTag],
+      pinnedItems: [searchOnlyPrimaryTag],
+      countsByNamespace: { ip: 0, character: 0, costume: 1, theme: 0, general: 0 }
+    });
+    vi.mocked(updateWorkTagAlias).mockResolvedValue({ tag: maidTag });
+    vi.mocked(previewAutoTagWorks).mockResolvedValueOnce(makePreview());
+
+    const wrapper = mount(WorkTagsManageView, {
+      global: { plugins: [router] }
+    });
+    await flushPromises();
+
+    // 1. Dictionary tab: primary rule is search_only (isEnabled=true) -> single click restores auto!
+    const card1 = wrapper.get('[data-test="tag-card-1"]');
+    await card1.get('[data-test="primary-rule-toggle"]').trigger('click');
+    await flushPromises();
+    expect(updateWorkTagAlias).toHaveBeenNthCalledWith(1, 1, 901, {
+      isEnabled: true,
+      matchMode: 'auto'
+    });
+
+    // 2. Auto-Tag preview tab: same single-click restoration from search_only -> auto
+    await wrapper.get('[data-test="work-tags-tab-auto"]').trigger('click');
+    await wrapper.get('[data-test="auto-tag-preview-btn"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-test="preview-primary-toggle-1"]').trigger('click');
+    await flushPromises();
+    expect(updateWorkTagAlias).toHaveBeenNthCalledWith(2, 1, 901, {
+      isEnabled: true,
+      matchMode: 'auto'
+    });
+
+    wrapper.unmount();
+  });
 });

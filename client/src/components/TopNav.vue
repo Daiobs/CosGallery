@@ -183,6 +183,19 @@
               <span>{{ t('nav.workTags') }}</span>
             </RouterLink>
 
+            <RouterLink
+              v-if="authStore.canAccessSettings"
+              class="mobile-nav__menu-item"
+              :class="route.name === 'smart-collections' || route.name === 'smart-collection-detail' ? menuItemActiveClass : ''"
+              :aria-current="route.name === 'smart-collections' || route.name === 'smart-collection-detail' ? 'page' : undefined"
+              to="/smart-collections"
+              data-test="mobile-smart-collections-link"
+              @click="closeMoreMenu"
+            >
+              <span class="mobile-nav__menu-icon i-fluent-collections-20-regular" aria-hidden="true" />
+              <span>{{ t('nav.smartCollections') }}</span>
+            </RouterLink>
+
             <RouterLink v-if="authStore.canAccessSettings" custom :to="{ name: 'settings' }" v-slot="{ href, navigate, isActive }">
               <a
                 :href="href"
@@ -270,7 +283,7 @@ const isHomeReelOverlay = computed(
 const isPlacesRoute = computed(() => route.name === 'places' || route.name === 'place');
 const isLikesRoute = computed(() => route.name === 'likes');
 const isCollectionsRoute = computed(() => route.name === 'collections' || route.name === 'collection');
-const isStaticMoreRoute = computed(() => route.name === 'trash' || route.name === 'settings' || route.name === 'archive-catalog' || route.name === 'work-tags' || route.meta.admission === true || isCollectionsRoute.value);
+const isStaticMoreRoute = computed(() => route.name === 'trash' || route.name === 'settings' || route.name === 'archive-catalog' || route.name === 'work-tags' || route.name === 'smart-collections' || route.name === 'smart-collection-detail' || route.meta.admission === true || isCollectionsRoute.value);
 const mobileNavActiveClass = 'mobile-nav__item--active';
 const menuItemActiveClass = 'mobile-nav__menu-item--active';
 const moreButtonClasses = computed(() => ({
