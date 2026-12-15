@@ -22,6 +22,7 @@ import { ManagedCreatorError, ManagedCreatorService, managedFolderRatingSchema }
 import { CreatorGalleryLabelService, galleryLabelSchema } from '../services/creator-gallery-label-service.js';
 import { WORK_TAG_NAMESPACES } from '../utils/work-tag-normalization.js';
 import { WorkTagServiceError, workTagService, type WorkDiscoveryFilterInput } from '../services/work-tag-service.js';
+import { SmartCollectionServiceError, smartCollectionService } from '../services/smart-collection-service.js';
 import { workTagAutoTagService } from '../services/work-tag-auto-tag-service.js';
 import { getVisibleWorkPostProjection } from '../services/work-tag-projection.js';
 import {
@@ -1355,6 +1356,125 @@ router.delete(
     const { workId, tagId } = workTagDetachParamsSchema.parse(request.params);
     const rememberRejection = optionalBooleanQuerySchema.parse(request.query.rememberRejection) === true;
     response.json(workTagService.detachTagFromWork(workId, tagId, { rememberRejection }));
+  }
+);
+
+function handleSmartCollectionResponse(
+  response: express.Response,
+  action: () => unknown,
+  status = 200
+): void {
+  try {
+    response.status(status).json(action());
+  } catch (error) {
+    if (error instanceof SmartCollectionServiceError) {
+      response.status(error.status).json({
+        error: error.code,
+        code: error.code,
+        message: error.message,
+        ...(error.details ?? {})
+      });
+      return;
+    }
+    throw error;
+  }
+}
+
+router.get(
+  '/admin/smart-collections',
+  requireCapability('canAccessSettings', 'Admin access is required.'),
+  (_request, response) => {
+    handleSmartCollectionResponse(response, () => ({
+      items: smartCollectionService.list()
+    }));
+  }
+);
+
+router.post(
+  '/admin/smart-collections/preview',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  (request, response) => {
+    handleSmartCollectionResponse(response, () => smartCollectionService.previewFilter(request.body));
+  }
+);
+
+router.put(
+  '/admin/smart-collections/reorder',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  (request, response) => {
+    handleSmartCollectionResponse(response, () => ({
+      items: smartCollectionService.reorder(request.body)
+    }));
+  }
+);
+
+router.post(
+  '/admin/smart-collections',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  (request, response) => {
+    handleSmartCollectionResponse(
+      response,
+      () => ({ collection: smartCollectionService.create(request.body) }),
+      201
+    );
+  }
+);
+
+router.patch(
+  '/admin/smart-collections/:id',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  (request, response) => {
+    const { id } = imageIdSchema.parse(request.params);
+    handleSmartCollectionResponse(response, () => ({
+      collection: smartCollectionService.update(id, request.body)
+    }));
+  }
+);
+
+router.delete(
+  '/admin/smart-collections/:id',
+  requireCapability('canManageLibrary', 'Admin access is required.'),
+  (request, response) => {
+    const { id } = imageIdSchema.parse(request.params);
+    handleSmartCollectionResponse(response, () => smartCollectionService.delete(id));
+  }
+);
+
+router.get(
+  '/admin/smart-collections/:slug',
+  requireCapability('canAccessSettings', 'Admin access is required.'),
+  (request, response) => {
+    const { slug } = slugSchema.parse(request.params);
+    const collection = smartCollectionService.getBySlug(slug);
+    if (!collection) {
+      response.status(404).json({ code: 'SMART_COLLECTION_NOT_FOUND', message: 'Smart collection not found' });
+      return;
+    }
+    response.json({ collection });
+  }
+);
+
+router.get(
+  '/admin/smart-collections/:slug/posts',
+  requireCapability('canAccessSettings', 'Admin access is required.'),
+  (request, response) => {
+    const { slug } = slugSchema.parse(request.params);
+    const query = paginationQuerySchema.parse(request.query);
+    const evaluated = smartCollectionService.evaluateBySlug(slug);
+    if (!evaluated) {
+      response.status(404).json({ code: 'SMART_COLLECTION_NOT_FOUND', message: 'Smart collection not found' });
+      return;
+    }
+    const pagePayload = galleryService.hydrateSmartCollectionPosts(
+      evaluated.orderedPostIds,
+      query.page,
+      query.limit,
+      { includeAdminFields: true }
+    );
+    response.json({
+      collection: evaluated.collection,
+      ...pagePayload
+    });
   }
 );
 

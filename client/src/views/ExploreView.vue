@@ -210,7 +210,26 @@
         :is-admin="authStore.isAdmin"
         :has-text-query="hasActiveQuery"
         @clear="clearDiscoveryFilters"
+        @save-smart-collection="openSaveSmartCollectionModal"
       />
+
+      <div
+        v-if="savedSmartCollectionNotice"
+        class="explore-view__smart-notice"
+        role="status"
+        data-test="explore-smart-collection-saved-notice"
+      >
+        <span>
+          {{ t('smartCollections.savedFromExploreNotice', { name: savedSmartCollectionNotice.name }) }}
+        </span>
+        <RouterLink
+          class="explore-view__smart-notice-link"
+          :to="{ name: 'smart-collection-detail', params: { slug: savedSmartCollectionNotice.slug } }"
+          data-test="explore-smart-collection-saved-link"
+        >
+          {{ t('smartCollections.viewSmartCollection') }} →
+        </RouterLink>
+      </div>
 
       <section
         v-if="appStore.isLibraryUnavailable"
@@ -411,6 +430,15 @@
         </template>
       </template>
     </div>
+
+    <SmartCollectionEditorModal
+      v-if="authStore.isAdmin"
+      :open="smartCollectionModalOpen"
+      :initial-filter="smartCollectionInitialFilter"
+      :initial-name="smartCollectionInitialName"
+      @close="smartCollectionModalOpen = false"
+      @saved="handleSmartCollectionSaved"
+    />
   </section>
 </template>
 
@@ -418,12 +446,13 @@
 import { folderReadingRoute } from '../utils/work-gallery';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
-import { useRoute, useRouter } from 'vue-router';
+import { useRoute, useRouter, RouterLink } from 'vue-router';
 
 import Avatar from '../components/Avatar.vue';
 import ExploreFilterBar from '../components/ExploreFilterBar.vue';
 import ExploreGrid from '../components/ExploreGrid.vue';
 import InfiniteLoader from '../components/InfiniteLoader.vue';
+import SmartCollectionEditorModal from '../components/smart-collections/SmartCollectionEditorModal.vue';
 import { useAppStore } from '../stores/app';
 import { useAuthStore } from '../stores/auth';
 import { useCreatorReadingStore } from '../stores/creator-reading';
@@ -439,9 +468,12 @@ import type {
   ContentRating,
   CreatorGalleryLabel,
   FolderSummary,
+  SmartCollectionFilter,
+  SmartCollectionSummary,
   WorkDiscoveryFilters,
   WorkDiscoverySort
 } from '../types/api';
+import { buildSmartCollectionFilterFromExplore } from '../utils/smart-collections';
 import { findMatchedFolderAlias, searchFolders, rankExploreItems } from '../utils/explore';
 import { formatFolderTitle } from '../utils/folder-titles';
 import { buildLikedCountByFolder } from '../utils/home-recommendations';
@@ -470,6 +502,10 @@ const discoveryFilters = ref<WorkDiscoveryFilters>(
 );
 const isSearchActive = ref(searchQuery.value.trim().length > 0);
 const activeRecentIndex = ref(-1);
+const smartCollectionModalOpen = ref(false);
+const smartCollectionInitialFilter = ref<SmartCollectionFilter | null>(null);
+const smartCollectionInitialName = ref('');
+const savedSmartCollectionNotice = ref<{ slug: string; name: string } | null>(null);
 const activeSearchTab = ref<SearchTab>(
   searchQuery.value.trim().length > 0 && !hasActiveExploreFilters(discoveryFilters.value)
     ? parseSearchTab(route.query.tab)
@@ -912,6 +948,26 @@ async function clearRecentSearches() {
 
 function clearDiscoveryFilters() {
   discoveryFilters.value = {};
+  savedSmartCollectionNotice.value = null;
+}
+
+async function openSaveSmartCollectionModal() {
+  if (!authStore.isAdmin) return;
+  savedSmartCollectionNotice.value = null;
+  await workTagsStore.ensureLoaded();
+  const { filter, suggestedName } = buildSmartCollectionFilterFromExplore(
+    discoveryFilters.value,
+    workTagsStore.bySlug,
+    authStore.isAdmin
+  );
+  smartCollectionInitialFilter.value = filter;
+  smartCollectionInitialName.value = suggestedName;
+  smartCollectionModalOpen.value = true;
+}
+
+function handleSmartCollectionSaved(saved: SmartCollectionSummary) {
+  smartCollectionModalOpen.value = false;
+  savedSmartCollectionNotice.value = { slug: saved.slug, name: saved.name };
 }
 
 async function closeSearch() {
@@ -1350,6 +1406,31 @@ function parseDiscoveryFiltersFromRoute(
 
 .explore-view__result:hover {
   background: var(--surface-hover);
+}
+
+.explore-view__smart-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.7rem 1rem;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border) 55%);
+  border-radius: 0.85rem;
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+
+.explore-view__smart-notice-link {
+  color: var(--accent-strong);
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.explore-view__smart-notice-link:hover {
+  text-decoration: underline;
 }
 
 .explore-view__message-card {

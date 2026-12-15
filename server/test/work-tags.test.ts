@@ -151,10 +151,23 @@ describe('Wave 1B PR-1: Work namespace tags, projection, dual-mode discovery & s
       db.close();
     }
 
-    const down = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'], {
-      encoding: 'utf8'
-    });
-    expect(down.status, down.stderr).toBe(0);
+    let newerCount = 0;
+    const versionCheckDb = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const applied = versionCheckDb
+        .prepare('SELECT version FROM schema_migrations ORDER BY version')
+        .all() as Array<{ version: string }>;
+      newerCount = applied.filter((row) => row.version > '000041').length;
+    } finally {
+      versionCheckDb.close();
+    }
+
+    for (let step = 0; step <= newerCount; step += 1) {
+      const down = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'], {
+        encoding: 'utf8'
+      });
+      expect(down.status, down.stderr).toBe(0);
+    }
 
     db = new DatabaseSync(dbPath);
     try {
@@ -410,7 +423,7 @@ describe('Wave 1B PR-1: Work namespace tags, projection, dual-mode discovery & s
 
       // Forward-compatible smart_collections reference guard (409 unless force=true)
       db.exec(
-        `CREATE TABLE smart_collections (
+        `CREATE TABLE IF NOT EXISTS smart_collections (
            id INTEGER PRIMARY KEY AUTOINCREMENT,
            slug TEXT NOT NULL UNIQUE,
            name TEXT NOT NULL,

@@ -217,7 +217,11 @@ export function inspectCreatorDeletion(db: DatabaseSync, id: number): CreatorDel
           if (references(value, id, names) || referencesRemovedEntities(value, entities)) count++;
         } catch { invalid++; }
       }
-      add(`EVIDENCE:${table}.${column}`, `${labels[table] ?? table}：历史资料引用`, count);
+      const evidenceLabel =
+        table === 'smart_collections'
+          ? `${labels[table]}：筛选条件仍引用该博主（请先调整或删除合集）`
+          : `${labels[table] ?? table}：历史资料引用`;
+      add(`EVIDENCE:${table}.${column}`, evidenceLabel, count);
       add(`UNVERIFIED:${table}.${column}`, `${labels[table] ?? table}：资料格式无法完整核对，暂不能证明无引用`, invalid);
     }
   }

@@ -58,10 +58,20 @@ describe('creator admission routing compatibility', () => {
 
   it('retains admin protection for children and all compatibility links', async () => {
     const auth = useAuthStore(pinia);
-    auth.$patch({ capabilities: { ...auth.capabilities, canAccessSettings: false } });
+    // Explicitly keep canUseLocalCollections=true to prove /smart-collections does NOT use requiresSavedItems!
+    auth.$patch({
+      capabilities: {
+        ...auth.capabilities,
+        canAccessSettings: false,
+        canManageLibrary: false,
+        canUseLocalCollections: true
+      }
+    });
     for (const url of [
       '/archive-catalog',
       '/work-tags',
+      '/smart-collections',
+      '/smart-collections/sample',
       '/local-admission',
       '/local-admission/17',
       '/local-review',

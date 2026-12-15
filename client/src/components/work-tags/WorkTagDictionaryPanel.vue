@@ -615,9 +615,10 @@ async function handleTogglePrimaryRuleEnabled(tag: WorkTagDefinitionSummary) {
   try {
     const existing = primaryOverrideAlias(tag);
     if (existing) {
-      const nextEnabled = existing.isEnabled === false;
+      const currentlyDisabled = existing.isEnabled === false || existing.matchMode === 'search_only';
+      const nextEnabled = currentlyDisabled;
       const nextMode: WorkTagMatchMode =
-        nextEnabled && existing.matchMode === 'search_only' ? 'auto' : existing.matchMode ?? 'auto';
+        currentlyDisabled && existing.matchMode === 'search_only' ? 'auto' : existing.matchMode ?? 'auto';
       await workTagsStore.updateAlias(tag.id, existing.id, { isEnabled: nextEnabled, matchMode: nextMode });
     } else {
       await workTagsStore.updateDefinition(tag.id, {

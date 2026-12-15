@@ -1762,3 +1762,68 @@ export interface RailViewerStoreContract {
   currentError?: string | null;
   loadCapsule(id: string, reset?: boolean): Promise<void>;
 }
+
+export type SmartCollectionSortBy = 'newest' | 'oldest' | 'media_count_desc';
+
+export interface SmartCollectionFilter {
+  tagAll?: number[];
+  tagAny?: number[];
+  tagExclude?: number[];
+  creatorIds?: number[];
+  creatorGalleryLabels?: CreatorGalleryLabel[];
+  contentRating?: ContentRating;
+  hasVideo?: boolean;
+  creatorPreference?: 'liked' | 'kept';
+  sortBy?: SmartCollectionSortBy;
+}
+
+export interface SmartCollectionCoverPreview {
+  postId: number;
+  thumbnailUrl: string;
+  mediaType: 'image' | 'video';
+}
+
+export interface SmartCollectionResolvedTag {
+  id: number;
+  namespace: WorkTagNamespace;
+  slug: string;
+  displayName: string;
+}
+
+export interface SmartCollectionResolvedCreator {
+  id: number;
+  canonicalName: string;
+}
+
+export interface SmartCollectionSummary {
+  id: number;
+  slug: string;
+  name: string;
+  description: string | null;
+  filter: SmartCollectionFilter;
+  sortOrder: number;
+  isPinned: boolean;
+  itemCount: number;
+  emptyRule: boolean;
+  previewImages: SmartCollectionCoverPreview[];
+  resolvedTags: SmartCollectionResolvedTag[];
+  resolvedCreators: SmartCollectionResolvedCreator[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SmartCollectionPreviewResult {
+  itemCount: number;
+  emptyRule: boolean;
+  previewImages: SmartCollectionCoverPreview[];
+  filter: SmartCollectionFilter;
+}
+
+export interface SmartCollectionPostsResponse {
+  collection: SmartCollectionSummary;
+  items: FeedItem[];
+  page: number;
+  limit: number;
+  total: number;
+  hasMore: boolean;
+}

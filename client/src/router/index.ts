@@ -40,6 +40,8 @@ const CostuanWorkspace = () => import('../views/CostuanWorkspace.vue');
 const UpstreamRadarView = () => import('../views/UpstreamRadarView.vue');
 const UpstreamStagingView = () => import('../views/UpstreamStagingView.vue');
 const WorkTagsManageView = () => import('../views/WorkTagsManageView.vue');
+const SmartCollectionsView = () => import('../views/SmartCollectionsView.vue');
+const SmartCollectionDetailView = () => import('../views/SmartCollectionDetailView.vue');
 
 function shouldPreserveModalScroll(to: RouteLocationNormalized, from: RouteLocationNormalized) {
   const appStore = useAppStore(pinia);
@@ -146,6 +148,23 @@ export const router = createRouter({
       path: '/work-tags',
       name: 'work-tags',
       component: WorkTagsManageView,
+      meta: {
+        requiredCapability: 'canAccessSettings'
+      }
+    },
+    {
+      path: '/smart-collections',
+      name: 'smart-collections',
+      component: SmartCollectionsView,
+      meta: {
+        requiredCapability: 'canAccessSettings'
+      }
+    },
+    {
+      path: '/smart-collections/:slug',
+      name: 'smart-collection-detail',
+      component: SmartCollectionDetailView,
+      props: true,
       meta: {
         requiredCapability: 'canAccessSettings'
       }

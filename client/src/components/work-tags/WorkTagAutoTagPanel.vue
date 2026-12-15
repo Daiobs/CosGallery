@@ -394,8 +394,9 @@ async function handleQuickTogglePrimary(tagId: number) {
   try {
     const existing = primaryOverrideForTag(tagId);
     if (existing) {
-      const nextEnabled = existing.isEnabled === false;
-      const nextMode = nextEnabled && existing.matchMode === 'search_only' ? 'auto' : existing.matchMode ?? 'auto';
+      const currentlyDisabled = existing.isEnabled === false || existing.matchMode === 'search_only';
+      const nextEnabled = currentlyDisabled;
+      const nextMode = currentlyDisabled && existing.matchMode === 'search_only' ? 'auto' : existing.matchMode ?? 'auto';
       await workTagsStore.updateAlias(tagId, existing.id, { isEnabled: nextEnabled, matchMode: nextMode });
     } else {
       await workTagsStore.updateDefinition(tagId, {
