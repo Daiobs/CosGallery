@@ -8,7 +8,7 @@ import { requestTestApp } from './http-test-utils.js';
 const INTENT_HEADERS = { 'x-foldergram-intent': '1' };
 
 async function setup(members = 2) {
-  const f = await createLegacyPostFixture({ managed: false, members });
+  const f = await createLegacyPostFixture({ managed: false, members, withApp: true });
   onTestFinished(f.dispose);
   const { galleryService } = await import('../src/services/gallery-service.js');
   const { PermanentDeletionService, permanentDeletionService } = await import('../src/services/permanent-deletion-service.js');

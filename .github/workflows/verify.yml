@@ -5,26 +5,45 @@ on:
     branches: [main]
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-# Only a newer run for the same PR supersedes an older one. Push runs retain
-# their own group so a PR update cannot cancel verification of main.
+# Only a newer run for the same PR supersedes an older one. Push and manual
+# dispatch runs retain their own group so a PR update cannot cancel main CI.
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('verify-pr-{0}', github.event.pull_request.number) || format('verify-run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  verify:
-    name: Verify (Node ${{ matrix.node }})
+  classify:
+    name: Classify changes
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        node: [22, 24]
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.filter.outputs.docs_only }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
 
+      - name: Classify PR / push scope (C1 strict docs-only allowlist)
+        id: filter
+        shell: bash
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_HEAD_REF: HEAD
+        run: node scripts/ci-paths-filter.mjs
+
+  docs-fast-path:
+    name: Docs fast path (Node 24)
+    needs: [classify]
+    if: needs.classify.outputs.docs_only == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Check out repository
         id: checkout
@@ -38,11 +57,238 @@ jobs:
         with:
           version: 10.28.0
 
-      - name: Use Node.js ${{ matrix.node }}
+      - name: Use Node.js 24
         id: node_setup
         uses: actions/setup-node@v7
         with:
-          node-version: ${{ matrix.node }}
+          node-version: 24
+          cache: pnpm
+
+      - name: Install locked dependencies
+        id: install
+        run: pnpm install --frozen-lockfile
+
+      - name: Check pull request diff
+        id: pr_diff
+        run: git diff --check "${{ github.event.pull_request.base.sha }}...HEAD"
+
+      - name: Check governance lint and formatting
+        id: governance
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm lint
+          pnpm format:check
+
+      - name: Build documentation
+        id: docs_build
+        run: pnpm build:docs
+
+      - name: Security hygiene checks (tracked secret scan)
+        id: security_hygiene
+        shell: bash
+        run: |
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const fs = require("node:fs");
+            const files = execFileSync("git", ["ls-files"], { encoding: "utf8" }).split(/\r?\n/).filter(Boolean);
+            const rules = [
+              { name: "PEM private key", regex: new RegExp("-----BEGIN " + "(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----") },
+              { name: "GitHub classic token", regex: new RegExp("\\b" + "gh" + "p_[A-Za-z0-9]{36}\\b") },
+              { name: "GitHub fine-grained token", regex: new RegExp("\\b" + "github_" + "pat_[A-Za-z0-9_]{20,}\\b") },
+              { name: "AWS access key", regex: new RegExp("\\b" + "AK" + "IA[0-9A-Z]{16}\\b") }
+            ];
+            const findings = [];
+            for (const file of files) {
+              if (/\.(?:png|jpe?g|webp|gif|avif|ico|woff2?|zip|7z|mp4|mkv|mov|sqlite|pdf)$/i.test(file)) continue;
+              let text;
+              try { text = fs.readFileSync(file, "utf8"); } catch { continue; }
+              for (const rule of rules) {
+                if (rule.regex.test(text)) findings.push(`${file}: ${rule.name}`);
+              }
+            }
+            if (findings.length > 0) {
+              console.error("Secret hygiene check failed:\n" + findings.join("\n"));
+              process.exit(1);
+            }
+            console.log(`Secret hygiene check passed across ${files.length} tracked files.`);
+          '
+
+      - name: Reject emitted source artifacts
+        id: clean_tree
+        shell: bash
+        run: |
+          status="$(git status --porcelain --untracked-files=all)"
+          if [[ -n "$status" ]]; then
+            echo "Docs checks changed the checked-out source tree:"
+            echo "$status"
+            exit 1
+          fi
+
+  verify-server-node24:
+    name: Verify server tests (Node 24, ${{ matrix.shard }}/2)
+    needs: [classify]
+    if: needs.classify.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10.28.0
+
+      - name: Use Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Detect Ubuntu release for FFmpeg apt cache
+        id: os_info
+        shell: bash
+        run: |
+          source /etc/os-release
+          echo "id=${VERSION_ID:-unknown}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache FFmpeg apt archives (Node 24)
+        id: ffmpeg_cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/cosgallery-apt-ffmpeg
+          key: ffmpeg-apt-${{ runner.os }}-${{ runner.arch }}-ubuntu-${{ steps.os_info.outputs.id }}-v2
+
+      - name: Install FFmpeg for video integration tests
+        id: ffmpeg_setup
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          CACHE_DIR="$RUNNER_TEMP/cosgallery-apt-ffmpeg"
+          WORK_DIR="$RUNNER_TEMP/cosgallery-apt-work"
+          mkdir -p "$CACHE_DIR"
+
+          if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
+            echo "FFmpeg already installed on runner."
+            ffmpeg -version | head -n 2
+            ffprobe -version | head -n 2
+            exit 0
+          fi
+
+          # Fast local installation from cached official Ubuntu .deb packages (zero third-party sources).
+          # -G (--refuse-downgrade) protects any newer security-patched libraries on the runner image.
+          if compgen -G "$CACHE_DIR/*.deb" >/dev/null; then
+            echo "FFmpeg apt cache hit: installing cached official Ubuntu .deb packages offline..."
+            if sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a dpkg -i -G --force-confdef --force-confold "$CACHE_DIR"/*.deb; then
+              if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
+                echo "Offline FFmpeg install from cached official Ubuntu .deb packages succeeded."
+                ffmpeg -version | head -n 2
+                ffprobe -version | head -n 2
+                exit 0
+              fi
+            fi
+            echo "::notice::Cached official Ubuntu .deb set required dependency resolution; falling back to official apt-get."
+          fi
+
+          # Use a separate working directory for Dir::Cache::archives so root/_apt-owned
+          # lock and partial/ entries never enter the actions/cache directory.
+          rm -rf "$WORK_DIR"
+          mkdir -p "$WORK_DIR/partial"
+          if compgen -G "$CACHE_DIR/*.deb" >/dev/null; then
+            cp -f "$CACHE_DIR"/*.deb "$WORK_DIR/"
+          fi
+          # Bypass throttled azure.archive.ubuntu.com cold-miss downloads in favor of archive.ubuntu.com.
+          sudo sed -i 's|http://azure\.archive\.ubuntu\.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' \
+            /etc/apt/apt-mirrors.txt /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
+          sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get \
+            -o Acquire::ForceIPv4=true \
+            -o Acquire::Retries=3 \
+            -o Acquire::http::Timeout=20 \
+            update < /dev/null
+          sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get \
+            -o Dir::Cache::archives="$WORK_DIR" \
+            -o APT::Keep-Downloaded-Packages=true \
+            -o Acquire::ForceIPv4=true \
+            -o Acquire::Retries=3 \
+            -o Acquire::http::Timeout=20 \
+            -o Dpkg::Options::="--force-confdef" \
+            -o Dpkg::Options::="--force-confold" \
+            install -y -f --no-install-recommends ffmpeg < /dev/null
+
+          # Stage ONLY runner-owned, world-readable *.deb archives (no lock, no partial/) for actions/cache.
+          sudo rm -rf "$CACHE_DIR"
+          mkdir -p "$CACHE_DIR"
+          if compgen -G "$WORK_DIR/*.deb" >/dev/null; then
+            sudo cp -f "$WORK_DIR"/*.deb "$CACHE_DIR/"
+            sudo chown -R "$(id -u):$(id -g)" "$CACHE_DIR"
+            chmod -R a+rX "$CACHE_DIR"
+          fi
+          echo "Staged $(find "$CACHE_DIR" -maxdepth 1 -name '*.deb' | wc -l) official Ubuntu .deb files in cache dir."
+          ffmpeg -version | head -n 2
+          ffprobe -version | head -n 2
+
+      - name: Run server and migration tests (shard ${{ matrix.shard }}/2)
+        id: server_tests
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/cosgallery-verify-logs"
+          set -o pipefail
+          pnpm --dir server exec vitest run --config vitest.config.ts --shard=${{ matrix.shard }}/2 2>&1 | tee "$RUNNER_TEMP/cosgallery-verify-logs/server-tests-shard-${{ matrix.shard }}.log"
+
+      - name: Reject emitted source artifacts
+        shell: bash
+        run: |
+          status="$(git status --porcelain --untracked-files=all)"
+          if [[ -n "$status" ]]; then
+            echo "Server tests changed the checked-out source tree:"
+            echo "$status"
+            exit 1
+          fi
+
+      - name: Upload server test logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: verify-server-logs-node-24-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/cosgallery-verify-logs/server-tests-shard-${{ matrix.shard }}.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  verify-client-build-node24:
+    name: Verify client, builds, docs & governance (Node 24)
+    needs: [classify]
+    if: needs.classify.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        id: checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install pnpm
+        id: pnpm_setup
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10.28.0
+
+      - name: Use Node.js 24
+        id: node_setup
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
           cache: pnpm
 
       - name: Install locked dependencies
@@ -59,57 +305,13 @@ jobs:
         if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
         run: git diff --check "${{ github.event.before }}...${{ github.sha }}"
 
-      - name: Cache FFmpeg apt archives (Node 24)
-        if: matrix.node == 24
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}/cosgallery-apt-ffmpeg
-          key: ffmpeg-apt-${{ runner.os }}-${{ runner.arch }}-v1
-
-      - name: Install FFmpeg for video integration tests
-        if: matrix.node == 24
-        id: ffmpeg_setup
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
-            mkdir -p "$RUNNER_TEMP/cosgallery-apt-ffmpeg/partial"
-            # Bypass throttled azure.archive.ubuntu.com cold-miss downloads in favor of archive.ubuntu.com.
-            sudo sed -i 's|http://azure\.archive\.ubuntu\.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' \
-              /etc/apt/apt-mirrors.txt /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
-            sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get \
-              -o Acquire::ForceIPv4=true \
-              -o Acquire::Retries=3 \
-              -o Acquire::http::Timeout=20 \
-              update < /dev/null
-            sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get \
-              -o Dir::Cache::archives="$RUNNER_TEMP/cosgallery-apt-ffmpeg" \
-              -o APT::Keep-Downloaded-Packages=true \
-              -o Acquire::ForceIPv4=true \
-              -o Acquire::Retries=3 \
-              -o Acquire::http::Timeout=20 \
-              -o Dpkg::Options::="--force-confdef" \
-              -o Dpkg::Options::="--force-confold" \
-              install -y --no-install-recommends ffmpeg < /dev/null
-          fi
-          ffmpeg -version | head -n 2
-          ffprobe -version | head -n 2
-
-      - name: Run server and migration tests
-        id: server_tests
-        shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/cosgallery-verify-logs"
-          set -o pipefail
-          pnpm --dir server test 2>&1 | tee "$RUNNER_TEMP/cosgallery-verify-logs/server-tests.log"
-
-      - name: Check governance and build metadata
+      - name: Check governance, build metadata, and CI contract tests
         id: governance
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/cosgallery-verify-logs"
           set -o pipefail
-          (pnpm lint && pnpm format:check && pnpm test:build-info && pnpm test:workspace-runner && pnpm test:release-tools) 2>&1 | tee "$RUNNER_TEMP/cosgallery-verify-logs/governance.log"
+          (pnpm lint && pnpm format:check && pnpm test:build-info && pnpm test:workspace-runner && pnpm test:release-tools && node --test scripts/run-win-core-tests.test.mjs scripts/ci-paths-filter.test.mjs) 2>&1 | tee "$RUNNER_TEMP/cosgallery-verify-logs/governance.log"
 
       - name: Run client tests
         id: client_tests
@@ -144,7 +346,6 @@ jobs:
           pnpm --dir client build 2>&1 | tee "$RUNNER_TEMP/cosgallery-verify-logs/client-build.log"
 
       - name: Build documentation
-        if: matrix.node == 24
         id: docs_build
         shell: bash
         run: |
@@ -153,7 +354,6 @@ jobs:
           pnpm build:docs 2>&1 | tee "$RUNNER_TEMP/cosgallery-verify-logs/docs-build.log"
 
       - name: Security hygiene checks
-        if: matrix.node == 24
         id: security_hygiene
         shell: bash
         run: |
@@ -200,86 +400,190 @@ jobs:
             exit 1
           fi
 
-      - name: Summarize verification
-        if: always()
+      - name: Upload verification logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: verify-client-build-logs-node-24
+          path: ${{ runner.temp }}/cosgallery-verify-logs/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  verify-server-node22:
+    name: Verify server tests (Node 22, ${{ matrix.shard }}/2)
+    needs: [classify]
+    if: needs.classify.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10.28.0
+
+      - name: Use Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run server and migration tests (shard ${{ matrix.shard }}/2)
+        id: server_tests
         shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          EVENT_SHA: ${{ github.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE_SHA: ${{ github.event.before }}
-          MATRIX_NODE: ${{ matrix.node }}
-          CHECKOUT: ${{ steps.checkout.outcome }}
-          PNPM_SETUP: ${{ steps.pnpm_setup.outcome }}
-          NODE_SETUP: ${{ steps.node_setup.outcome }}
-          INSTALL: ${{ steps.install.outcome }}
-          PR_DIFF: ${{ steps.pr_diff.outcome }}
-          PUSH_DIFF: ${{ steps.push_diff.outcome }}
-          FFMPEG_SETUP: ${{ steps.ffmpeg_setup.outcome }}
-          SERVER_TESTS: ${{ steps.server_tests.outcome }}
-          GOVERNANCE: ${{ steps.governance.outcome }}
-          CLIENT_TESTS: ${{ steps.client_tests.outcome }}
-          DEV_SECURITY: ${{ steps.dev_security.outcome }}
-          SERVER_BUILD: ${{ steps.server_build.outcome }}
-          CLIENT_BUILD: ${{ steps.client_build.outcome }}
-          DOCS_BUILD: ${{ steps.docs_build.outcome }}
-          SECURITY_HYGIENE: ${{ steps.security_hygiene.outcome }}
-          CLEAN_TREE: ${{ steps.clean_tree.outcome }}
         run: |
-          {
-            echo "## Verify (Node $MATRIX_NODE)"
-            echo
-            printf -- '- Event: `%s`\n' "$EVENT_NAME"
-            printf -- '- Event SHA (PR merge ref when applicable): `%s`\n' "$EVENT_SHA"
-            printf -- '- PR head SHA: `%s`\n' "${PR_HEAD_SHA:-not applicable}"
-            printf -- '- PR base SHA: `%s`\n' "${PR_BASE_SHA:-not applicable}"
-            printf -- '- Push before SHA: `%s`\n' "${PUSH_BEFORE_SHA:-not applicable}"
-            printf -- '- Checked-out SHA: `%s`\n' "$(git rev-parse HEAD 2>/dev/null || printf unavailable)"
-            echo
-            echo '| Check | Outcome |'
-            echo '| --- | --- |'
-            printf '| Checkout | %s |\n' "${CHECKOUT:-not run}"
-            printf '| pnpm setup | %s |\n' "${PNPM_SETUP:-not run}"
-            printf '| Node setup | %s |\n' "${NODE_SETUP:-not run}"
-            printf '| Locked dependency installation | %s |\n' "${INSTALL:-not run}"
-            printf '| PR diff check | %s |\n' "${PR_DIFF:-not run}"
-            printf '| Push diff check | %s |\n' "${PUSH_DIFF:-not run}"
-            printf '| FFmpeg setup (Node 24) | %s |\n' "${FFMPEG_SETUP:-not run}"
-            printf '| Server and migration tests | %s |\n' "${SERVER_TESTS:-not run}"
-            printf '| Governance and build metadata | %s |\n' "${GOVERNANCE:-not run}"
-            printf '| Client tests | %s |\n' "${CLIENT_TESTS:-not run}"
-            printf '| Development boundary | %s |\n' "${DEV_SECURITY:-not run}"
-            printf '| Server build | %s |\n' "${SERVER_BUILD:-not run}"
-            printf '| Client build | %s |\n' "${CLIENT_BUILD:-not run}"
-            printf '| Documentation build (Node 24) | %s |\n' "${DOCS_BUILD:-not run}"
-            printf '| Security hygiene checks (Node 24) | %s |\n' "${SECURITY_HYGIENE:-not run}"
-            printf '| Source tree clean | %s |\n' "${CLEAN_TREE:-not run}"
-          } >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p "$RUNNER_TEMP/cosgallery-verify-logs"
+          set -o pipefail
+          pnpm --dir server exec vitest run --config vitest.config.ts --shard=${{ matrix.shard }}/2 2>&1 | tee "$RUNNER_TEMP/cosgallery-verify-logs/server-tests-shard-${{ matrix.shard }}.log"
+
+      - name: Reject emitted source artifacts
+        shell: bash
+        run: |
+          status="$(git status --porcelain --untracked-files=all)"
+          if [[ -n "$status" ]]; then
+            echo "Server tests changed the checked-out source tree:"
+            echo "$status"
+            exit 1
+          fi
+
+      - name: Upload server test logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: verify-server-logs-node-22-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/cosgallery-verify-logs/server-tests-shard-${{ matrix.shard }}.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  verify-client-build-node22:
+    name: Verify client, builds & governance (Node 22)
+    needs: [classify]
+    if: needs.classify.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        id: checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install pnpm
+        id: pnpm_setup
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10.28.0
+
+      - name: Use Node.js 22
+        id: node_setup
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install locked dependencies
+        id: install
+        run: pnpm install --frozen-lockfile
+
+      - name: Check pull request diff
+        id: pr_diff
+        if: github.event_name == 'pull_request'
+        run: git diff --check "${{ github.event.pull_request.base.sha }}...HEAD"
+
+      - name: Check pushed diff
+        id: push_diff
+        if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
+        run: git diff --check "${{ github.event.before }}...${{ github.sha }}"
+
+      - name: Check governance, build metadata, and CI contract tests
+        id: governance
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/cosgallery-verify-logs"
+          set -o pipefail
+          (pnpm lint && pnpm format:check && pnpm test:build-info && pnpm test:workspace-runner && pnpm test:release-tools && node --test scripts/run-win-core-tests.test.mjs scripts/ci-paths-filter.test.mjs) 2>&1 | tee "$RUNNER_TEMP/cosgallery-verify-logs/governance.log"
+
+      - name: Run client tests
+        id: client_tests
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/cosgallery-verify-logs"
+          set -o pipefail
+          pnpm --dir client test 2>&1 | tee "$RUNNER_TEMP/cosgallery-verify-logs/client-tests.log"
+
+      - name: Check Vite development boundary with synthetic fixtures
+        id: dev_security
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/cosgallery-verify-logs"
+          set -o pipefail
+          pnpm test:dev-security 2>&1 | tee "$RUNNER_TEMP/cosgallery-verify-logs/dev-security.log"
+
+      - name: Build server
+        id: server_build
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/cosgallery-verify-logs"
+          set -o pipefail
+          pnpm --dir server build 2>&1 | tee "$RUNNER_TEMP/cosgallery-verify-logs/server-build.log"
+
+      - name: Build client
+        id: client_build
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/cosgallery-verify-logs"
+          set -o pipefail
+          pnpm --dir client build 2>&1 | tee "$RUNNER_TEMP/cosgallery-verify-logs/client-build.log"
+
+      - name: Reject emitted source artifacts
+        id: clean_tree
+        shell: bash
+        run: |
+          status="$(git status --porcelain --untracked-files=all)"
+          if [[ -n "$status" ]]; then
+            echo "Tests or builds changed the checked-out source tree:"
+            echo "$status"
+            exit 1
+          fi
 
       - name: Upload verification logs on failure
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: verify-logs-node-${{ matrix.node }}
-          path: |
-            ${{ runner.temp }}/cosgallery-verify-logs/server-tests.log
-            ${{ runner.temp }}/cosgallery-verify-logs/governance.log
-            ${{ runner.temp }}/cosgallery-verify-logs/client-tests.log
-            ${{ runner.temp }}/cosgallery-verify-logs/dev-security.log
-            ${{ runner.temp }}/cosgallery-verify-logs/server-build.log
-            ${{ runner.temp }}/cosgallery-verify-logs/client-build.log
-            ${{ runner.temp }}/cosgallery-verify-logs/docs-build.log
-            ${{ runner.temp }}/cosgallery-verify-logs/security-hygiene.log
+          name: verify-client-build-logs-node-22
+          path: ${{ runner.temp }}/cosgallery-verify-logs/*.log
           if-no-files-found: ignore
           retention-days: 7
 
-  windows-contracts:
-    name: Windows command and release contracts (Node 24)
+  windows-release-contracts:
+    name: Windows release & runner contracts (Node 24)
+    needs: [classify]
+    if: needs.classify.outputs.docs_only != 'true'
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+      - name: Exclude CI workspace and temp paths from Defender real-time scan (non-fatal)
+        shell: pwsh
+        run: |
+          try {
+            $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:TEMP, $env:TMP) | Where-Object { $_ } | Select-Object -Unique
+            Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
+            Write-Output ("Configured Windows Defender exclusions: " + ($paths -join ', '))
+          } catch {
+            Write-Warning ("Could not configure Windows Defender exclusions (non-fatal): " + $_.Exception.Message)
+          }
       - uses: pnpm/action-setup@v6
         with:
           version: 10.28.0
@@ -292,47 +596,66 @@ jobs:
       - name: Check pnpm entry in Unicode and space paths
         id: runner
         run: pnpm test:workspace-runner
+      - name: Check Windows sharding and CI path filter contracts
+        id: ci_contracts
+        run: node --test scripts/run-win-core-tests.test.mjs scripts/ci-paths-filter.test.mjs
       - name: Check synthetic release and path contracts
         id: release
         run: pnpm test:release-tools
-      - name: Run Windows core server tests
+
+  windows-contracts-shard:
+    name: Windows core tests (${{ matrix.shard }}/4, Node 24)
+    needs: [classify]
+    if: needs.classify.outputs.docs_only != 'true'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Exclude CI workspace and temp paths from Defender real-time scan (non-fatal)
+        shell: pwsh
+        run: |
+          try {
+            $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:TEMP, $env:TMP) | Where-Object { $_ } | Select-Object -Unique
+            Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
+            Write-Output ("Configured Windows Defender exclusions: " + ($paths -join ', '))
+          } catch {
+            Write-Warning ("Could not configure Windows Defender exclusions (non-fatal): " + $_.Exception.Message)
+          }
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10.28.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Run Windows core server tests (balanced shard ${{ matrix.shard }}/4)
         id: win_core
         shell: pwsh
         run: |
           $logDir = Join-Path $env:RUNNER_TEMP 'cosgallery-win-core-logs'
           New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-          $logFile = Join-Path $logDir 'win-core.log'
-          pnpm test:server:win-core -- --testTimeout=60000 --hookTimeout=60000 --maxWorkers=2 2>&1 | Tee-Object -FilePath $logFile
+          $logFile = Join-Path $logDir "win-core-shard-${{ matrix.shard }}.log"
+          pnpm test:server:win-core -- --shard=${{ matrix.shard }}/4 --testTimeout=60000 --hookTimeout=60000 --maxWorkers=2 2>&1 | Tee-Object -FilePath $logFile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Summarize Windows checks
-        if: always()
-        shell: pwsh
-        env:
-          EVENT_SHA: ${{ github.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          RUNNER_RESULT: ${{ steps.runner.outcome }}
-          RELEASE_RESULT: ${{ steps.release.outcome }}
-          WIN_CORE_RESULT: ${{ steps.win_core.outcome }}
-        run: |
-          @(
-            '## Windows command and release contracts (Node 24)'
-            "- Event SHA: ``$env:EVENT_SHA``"
-            "- PR head SHA: ``$env:PR_HEAD_SHA``"
-            "- Workspace runner: $env:RUNNER_RESULT"
-            "- Release contracts: $env:RELEASE_RESULT"
-            "- Windows core server tests: $env:WIN_CORE_RESULT"
-          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
       - name: Upload Windows core test logs on failure
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: windows-core-logs
-          path: ${{ runner.temp }}/cosgallery-win-core-logs/win-core.log
+          name: windows-core-logs-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/cosgallery-win-core-logs/win-core-shard-${{ matrix.shard }}.log
           if-no-files-found: ignore
           retention-days: 7
 
-  browser-smoke:
-    name: Synthetic Chromium interaction smoke (Node 24)
+  browser-smoke-run:
+    name: Synthetic Chromium interaction smoke run (Node 24)
+    needs: [classify]
+    if: needs.classify.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -347,12 +670,27 @@ jobs:
       - name: Install locked dependencies
         run: pnpm install --frozen-lockfile
       - name: Cache Playwright Chromium browser
+        id: playwright_cache
         uses: actions/cache@v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-chromium-${{ runner.os }}-${{ hashFiles('client/package.json', 'pnpm-lock.yaml') }}
       - name: Install Chromium and system dependencies
-        run: pnpm --dir client exec playwright install --with-deps --only-shell chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ steps.playwright_cache.outputs.cache-hit }}" == "true" ]]; then
+            shell_bin="$(find "$HOME/.cache/ms-playwright" -type f \( -name 'chrome-headless-shell' -o -name 'headless_shell' -o -name 'chrome' \) 2>/dev/null | head -n 1 || true)"
+            if [[ -n "$shell_bin" && -x "$shell_bin" ]] \
+              && dpkg -s libnspr4 libnss3 libgbm1 >/dev/null 2>&1 \
+              && ldd "$shell_bin" >/dev/null 2>&1 \
+              && ! ldd "$shell_bin" 2>/dev/null | grep -q 'not found'; then
+              echo "Playwright cache hit and all shared library dependencies satisfied ($shell_bin); skipping apt-get."
+              exit 0
+            fi
+            echo "Playwright cache hit, but binary or system libraries missing; running playwright install --with-deps."
+          fi
+          pnpm --dir client exec playwright install --with-deps --only-shell chromium
       - name: Run isolated browser interactions
         id: browser
         shell: bash
@@ -362,20 +700,6 @@ jobs:
           mkdir -p "$BROWSER_SMOKE_ROOT"
           set -o pipefail
           pnpm --dir client test:browser-smoke 2>&1 | tee "$BROWSER_SMOKE_ROOT/browser.log"
-      - name: Summarize browser check
-        if: always()
-        shell: bash
-        env:
-          EVENT_SHA: ${{ github.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BROWSER_RESULT: ${{ steps.browser.outcome }}
-        run: |
-          {
-            echo '## Synthetic Chromium interaction smoke (Node 24)'
-            printf -- '- Event SHA: `%s`\n' "$EVENT_SHA"
-            printf -- '- PR head SHA: `%s`\n' "${PR_HEAD_SHA:-not applicable}"
-            printf -- '- Browser interaction step: %s\n' "${BROWSER_RESULT:-not run}"
-          } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload synthetic browser evidence
         if: always()
         uses: actions/upload-artifact@v7
@@ -387,3 +711,251 @@ jobs:
             ${{ runner.temp }}/cosgallery-browser/cosgallery-browser-smoke-*/*.png
           if-no-files-found: ignore
           retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # Required-check aggregator gates:
+  # Preserve the exact 4 check names hardcoded in scripts/release-preflight.mjs
+  # while strictly rejecting any upstream failure, cancellation, or illegal skip.
+  # ---------------------------------------------------------------------------
+
+  verify-node24:
+    name: Verify (Node 24)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [classify, docs-fast-path, verify-server-node24, verify-client-build-node24]
+    if: ${{ always() && !cancelled() }}
+    steps:
+      - name: Enforce Verify (Node 24) gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CLASSIFY_RESULT: ${{ needs.classify.result }}
+          DOCS_ONLY: ${{ needs.classify.outputs.docs_only }}
+          DOCS_FAST_PATH_RESULT: ${{ needs.docs-fast-path.result }}
+          SERVER_RESULT: ${{ needs.verify-server-node24.result }}
+          CLIENT_BUILD_RESULT: ${{ needs.verify-client-build-node24.result }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Verify (Node 24)"
+            echo
+            printf -- '- Event: `%s`\n' "$EVENT_NAME"
+            printf -- '- Event SHA: `%s`\n' "$EVENT_SHA"
+            printf -- '- PR head SHA: `%s`\n' "${PR_HEAD_SHA:-not applicable}"
+            echo
+            echo '| Upstream Job | Result |'
+            echo '| --- | --- |'
+            printf '| classify | `%s` (docs_only=`%s`) |\n' "$CLASSIFY_RESULT" "${DOCS_ONLY:-unset}"
+            printf '| docs-fast-path | `%s` |\n' "$DOCS_FAST_PATH_RESULT"
+            printf '| verify-server-node24 (2 shards) | `%s` |\n' "$SERVER_RESULT"
+            printf '| verify-client-build-node24 | `%s` |\n' "$CLIENT_BUILD_RESULT"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$CLASSIFY_RESULT" != "success" ]]; then
+            echo "::error::Verify (Node 24) failed: classify='$CLASSIFY_RESULT'."
+            exit 1
+          fi
+          if [[ "$DOCS_ONLY" == "true" ]]; then
+            if [[ "$DOCS_FAST_PATH_RESULT" != "success" ]]; then
+              echo "::error::Verify (Node 24) failed (docs-only): docs-fast-path='$DOCS_FAST_PATH_RESULT'."
+              exit 1
+            fi
+            if [[ "$SERVER_RESULT" != "skipped" || "$CLIENT_BUILD_RESULT" != "skipped" ]]; then
+              echo "::error::Verify (Node 24) failed (docs-only): unexpected upstream state (server='$SERVER_RESULT', client_build='$CLIENT_BUILD_RESULT')."
+              exit 1
+            fi
+            echo "Verify (Node 24) passed via C1 docs-only fast path."
+            exit 0
+          fi
+          if [[ "$DOCS_ONLY" != "false" ]]; then
+            echo "::error::Verify (Node 24) failed: invalid docs_only='${DOCS_ONLY:-unset}'."
+            exit 1
+          fi
+          if [[ "$SERVER_RESULT" != "success" || "$CLIENT_BUILD_RESULT" != "success" ]]; then
+            echo "::error::Verify (Node 24) failed: server='$SERVER_RESULT', client_build='$CLIENT_BUILD_RESULT'."
+            exit 1
+          fi
+          echo "Verify (Node 24) passed: all upstream checks succeeded."
+
+  verify-node22:
+    name: Verify (Node 22)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [classify, docs-fast-path, verify-server-node22, verify-client-build-node22]
+    if: ${{ always() && !cancelled() }}
+    steps:
+      - name: Enforce Verify (Node 22) gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CLASSIFY_RESULT: ${{ needs.classify.result }}
+          DOCS_ONLY: ${{ needs.classify.outputs.docs_only }}
+          DOCS_FAST_PATH_RESULT: ${{ needs.docs-fast-path.result }}
+          SERVER_RESULT: ${{ needs.verify-server-node22.result }}
+          CLIENT_BUILD_RESULT: ${{ needs.verify-client-build-node22.result }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Verify (Node 22)"
+            echo
+            printf -- '- Event: `%s`\n' "$EVENT_NAME"
+            printf -- '- Event SHA: `%s`\n' "$EVENT_SHA"
+            printf -- '- PR head SHA: `%s`\n' "${PR_HEAD_SHA:-not applicable}"
+            echo
+            echo '| Upstream Job | Result |'
+            echo '| --- | --- |'
+            printf '| classify | `%s` (docs_only=`%s`) |\n' "$CLASSIFY_RESULT" "${DOCS_ONLY:-unset}"
+            printf '| docs-fast-path | `%s` |\n' "$DOCS_FAST_PATH_RESULT"
+            printf '| verify-server-node22 (2 shards) | `%s` |\n' "$SERVER_RESULT"
+            printf '| verify-client-build-node22 | `%s` |\n' "$CLIENT_BUILD_RESULT"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$CLASSIFY_RESULT" != "success" ]]; then
+            echo "::error::Verify (Node 22) failed: classify='$CLASSIFY_RESULT'."
+            exit 1
+          fi
+          if [[ "$DOCS_ONLY" == "true" ]]; then
+            if [[ "$DOCS_FAST_PATH_RESULT" != "success" ]]; then
+              echo "::error::Verify (Node 22) failed (docs-only): docs-fast-path='$DOCS_FAST_PATH_RESULT'."
+              exit 1
+            fi
+            if [[ "$SERVER_RESULT" != "skipped" || "$CLIENT_BUILD_RESULT" != "skipped" ]]; then
+              echo "::error::Verify (Node 22) failed (docs-only): unexpected upstream state (server='$SERVER_RESULT', client_build='$CLIENT_BUILD_RESULT')."
+              exit 1
+            fi
+            echo "Verify (Node 22) passed via C1 docs-only fast path."
+            exit 0
+          fi
+          if [[ "$DOCS_ONLY" != "false" ]]; then
+            echo "::error::Verify (Node 22) failed: invalid docs_only='${DOCS_ONLY:-unset}'."
+            exit 1
+          fi
+          if [[ "$SERVER_RESULT" != "success" || "$CLIENT_BUILD_RESULT" != "success" ]]; then
+            echo "::error::Verify (Node 22) failed: server='$SERVER_RESULT', client_build='$CLIENT_BUILD_RESULT'."
+            exit 1
+          fi
+          echo "Verify (Node 22) passed: all upstream checks succeeded."
+
+  windows-contracts:
+    name: Windows command and release contracts (Node 24)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [classify, docs-fast-path, windows-release-contracts, windows-contracts-shard]
+    if: ${{ always() && !cancelled() }}
+    steps:
+      - name: Enforce Windows contracts gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CLASSIFY_RESULT: ${{ needs.classify.result }}
+          DOCS_ONLY: ${{ needs.classify.outputs.docs_only }}
+          DOCS_FAST_PATH_RESULT: ${{ needs.docs-fast-path.result }}
+          WIN_RELEASE_RESULT: ${{ needs.windows-release-contracts.result }}
+          WIN_SHARD_RESULT: ${{ needs.windows-contracts-shard.result }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Windows command and release contracts (Node 24)"
+            echo
+            printf -- '- Event: `%s`\n' "$EVENT_NAME"
+            printf -- '- Event SHA: `%s`\n' "$EVENT_SHA"
+            printf -- '- PR head SHA: `%s`\n' "${PR_HEAD_SHA:-not applicable}"
+            echo
+            echo '| Upstream Job | Result |'
+            echo '| --- | --- |'
+            printf '| classify | `%s` (docs_only=`%s`) |\n' "$CLASSIFY_RESULT" "${DOCS_ONLY:-unset}"
+            printf '| docs-fast-path | `%s` |\n' "$DOCS_FAST_PATH_RESULT"
+            printf '| windows-release-contracts | `%s` |\n' "$WIN_RELEASE_RESULT"
+            printf '| windows-contracts-shard (4 balanced shards) | `%s` |\n' "$WIN_SHARD_RESULT"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$CLASSIFY_RESULT" != "success" ]]; then
+            echo "::error::Windows contracts failed: classify='$CLASSIFY_RESULT'."
+            exit 1
+          fi
+          if [[ "$DOCS_ONLY" == "true" ]]; then
+            if [[ "$DOCS_FAST_PATH_RESULT" != "success" ]]; then
+              echo "::error::Windows contracts failed (docs-only): docs-fast-path='$DOCS_FAST_PATH_RESULT'."
+              exit 1
+            fi
+            if [[ "$WIN_RELEASE_RESULT" != "skipped" || "$WIN_SHARD_RESULT" != "skipped" ]]; then
+              echo "::error::Windows contracts failed (docs-only): unexpected upstream state (release='$WIN_RELEASE_RESULT', shards='$WIN_SHARD_RESULT')."
+              exit 1
+            fi
+            echo "Windows command and release contracts (Node 24) passed via C1 docs-only fast path."
+            exit 0
+          fi
+          if [[ "$DOCS_ONLY" != "false" ]]; then
+            echo "::error::Windows contracts failed: invalid docs_only='${DOCS_ONLY:-unset}'."
+            exit 1
+          fi
+          if [[ "$WIN_RELEASE_RESULT" != "success" || "$WIN_SHARD_RESULT" != "success" ]]; then
+            echo "::error::Windows contracts failed: release='$WIN_RELEASE_RESULT', shards='$WIN_SHARD_RESULT'."
+            exit 1
+          fi
+          echo "Windows command and release contracts (Node 24) passed: all upstream checks succeeded."
+
+  browser-smoke:
+    name: Synthetic Chromium interaction smoke (Node 24)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [classify, docs-fast-path, browser-smoke-run]
+    if: ${{ always() && !cancelled() }}
+    steps:
+      - name: Enforce Chromium smoke gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CLASSIFY_RESULT: ${{ needs.classify.result }}
+          DOCS_ONLY: ${{ needs.classify.outputs.docs_only }}
+          DOCS_FAST_PATH_RESULT: ${{ needs.docs-fast-path.result }}
+          BROWSER_RUN_RESULT: ${{ needs.browser-smoke-run.result }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Synthetic Chromium interaction smoke (Node 24)"
+            echo
+            printf -- '- Event: `%s`\n' "$EVENT_NAME"
+            printf -- '- Event SHA: `%s`\n' "$EVENT_SHA"
+            printf -- '- PR head SHA: `%s`\n' "${PR_HEAD_SHA:-not applicable}"
+            echo
+            echo '| Upstream Job | Result |'
+            echo '| --- | --- |'
+            printf '| classify | `%s` (docs_only=`%s`) |\n' "$CLASSIFY_RESULT" "${DOCS_ONLY:-unset}"
+            printf '| docs-fast-path | `%s` |\n' "$DOCS_FAST_PATH_RESULT"
+            printf '| browser-smoke-run | `%s` |\n' "$BROWSER_RUN_RESULT"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$CLASSIFY_RESULT" != "success" ]]; then
+            echo "::error::Chromium smoke failed: classify='$CLASSIFY_RESULT'."
+            exit 1
+          fi
+          if [[ "$DOCS_ONLY" == "true" ]]; then
+            if [[ "$DOCS_FAST_PATH_RESULT" != "success" ]]; then
+              echo "::error::Chromium smoke failed (docs-only): docs-fast-path='$DOCS_FAST_PATH_RESULT'."
+              exit 1
+            fi
+            if [[ "$BROWSER_RUN_RESULT" != "skipped" ]]; then
+              echo "::error::Chromium smoke failed (docs-only): unexpected browser_run='$BROWSER_RUN_RESULT'."
+              exit 1
+            fi
+            echo "Synthetic Chromium interaction smoke (Node 24) passed via C1 docs-only fast path."
+            exit 0
+          fi
+          if [[ "$DOCS_ONLY" != "false" ]]; then
+            echo "::error::Chromium smoke failed: invalid docs_only='${DOCS_ONLY:-unset}'."
+            exit 1
+          fi
+          if [[ "$BROWSER_RUN_RESULT" != "success" ]]; then
+            echo "::error::Chromium smoke failed: browser_run='$BROWSER_RUN_RESULT'."
+            exit 1
+          fi
+          echo "Synthetic Chromium interaction smoke (Node 24) passed."

@@ -123,8 +123,8 @@ describe.sequential('Confirmed Backend Ingest & Multi-Volume Bug Regressions', (
       vi.stubEnv(key, value);
     }
 
-    const { initializePersistentDatabase } = await import('../src/db/init-database.js');
-    initializePersistentDatabase();
+    // Let databaseManager.connection perform a single clean test-template bootstrap
+    // (avoiding redundant double migration that can misclassify the fresh test DB as a pre-migration upgrade).
     const { databaseManager } = await import('../src/db/database.js');
     const { storageService } = await import('../src/services/storage-service.js');
     const { volumeRegistryService } = await import('../src/services/volume-registry-service.js');

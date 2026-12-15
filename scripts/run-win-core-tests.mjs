@@ -130,7 +130,7 @@ const STRIPPED_ENV_KEYS = new Set([
   'LOG_VERBOSE',
 ]);
 
-const CORE_BASELINE_SUITES = [
+export const CORE_BASELINE_SUITES = [
   'test/binary-discovery.test.ts',
   'test/local-ingest-service.test.ts',
   'test/trusted-seven-zip.test.ts',
@@ -148,7 +148,7 @@ const CORE_BASELINE_SUITES = [
   'test/application-recovery-core.test.ts',
 ];
 
-const OPTIONAL_WAVE1_SUITES = [
+export const OPTIONAL_WAVE1_SUITES = [
   'test/derivative-gc-lifecycle.test.ts',
   'test/persistence-fail-closed.test.ts',
   'test/scan-safety-gate.test.ts',
@@ -175,6 +175,144 @@ const OPTIONAL_WAVE1_SUITES = [
   'test/application-recovery-concurrency.test.ts',
   'test/migration-manifest-compat.test.ts',
 ];
+
+// Empirically measured Windows CI suite weights (seconds, with Defender exclusion and
+// lazy-app fixture) used for LPT greedy bin-packing so all shards finish evenly.
+export const SUITE_WEIGHT_SECONDS = {
+  'test/legacy-post-removal-races.test.ts': 187,
+  'test/work-removal.test.ts': 97,
+  'test/legacy-post-removal-guards.test.ts': 79,
+  'test/scanner-deferred-absence-revalidation.test.ts': 76,
+  'test/storage-volumes-pr6b-r2-review.test.ts': 59,
+  'test/wave6-p0-p1-hardening.test.ts': 57,
+  'test/scan-safety-gate.test.ts': 56,
+  'test/storage-volumes-pr6c-review.test.ts': 48,
+  'test/permanent-deletion.test.ts': 46,
+  'test/persistence-fail-closed.test.ts': 44,
+  'test/application-recovery-core.test.ts': 39,
+  'test/local-admission-web.test.ts': 38,
+  'test/migration-manifest-compat.test.ts': 38,
+  'test/local-folder-admission.test.ts': 38,
+  'test/storage-volumes-foundation.test.ts': 35,
+  'test/legacy-post-removal.test.ts': 34,
+  'test/library-relocation-and-identity.test.ts': 33,
+  'test/local-ingest-service.test.ts': 31,
+  'test/storage-volumes-pr6b.test.ts': 27,
+  'test/derivative-gc-lifecycle.test.ts': 26,
+  'test/quick-rescan-and-cancel.test.ts': 26,
+  'test/storage-volumes-pr6b-r3-review.test.ts': 25,
+  'test/storage-volumes-pr6c.test.ts': 25,
+  'test/ingest-and-volume-confirmed-bugs.test.ts': 22,
+  'test/server-instance-ownership-lock.test.ts': 22,
+  'test/application-recovery-concurrency.test.ts': 12,
+  'test/archive-bridge-security.test.ts': 8,
+  'test/storage-topology-validator.test.ts': 7,
+  'test/shutdown-coordinator.test.ts': 6,
+  'test/local-ingest-hardening.test.ts': 4,
+  'test/private-fs-acl.test.ts': 3,
+  'test/runtime-hardening.test.ts': 3,
+  'test/readiness-and-diagnostics.test.ts': 2,
+  'test/local-ingest-staging-move.test.ts': 2,
+  'test/work-removal-guards.test.ts': 1,
+  'test/video-derivative-strategy.test.ts': 1,
+  'test/watcher-opt-in.test.ts': 1,
+  'test/binary-discovery.test.ts': 1,
+  'test/local-admission-parent-cleanup.test.ts': 1,
+  'test/trusted-seven-zip.test.ts': 1,
+};
+
+const DEFAULT_SUITE_WEIGHT_SECONDS = 12;
+
+export function parseShardSpec(rawSpec) {
+  if (typeof rawSpec !== 'string') {
+    throw new Error('Invalid --shard specification: expected <index>/<total>');
+  }
+  const match = /^(\d+)\/(\d+)$/.exec(rawSpec.trim());
+  if (!match) {
+    throw new Error(`Invalid --shard specification "${rawSpec}": expected <index>/<total> (e.g. 1/3)`);
+  }
+  const index = Number.parseInt(match[1], 10);
+  const total = Number.parseInt(match[2], 10);
+  if (!Number.isInteger(total) || total < 1) {
+    throw new Error(`Invalid --shard total "${rawSpec}": total must be >= 1`);
+  }
+  if (!Number.isInteger(index) || index < 1 || index > total) {
+    throw new Error(`Invalid --shard index "${rawSpec}": index must be between 1 and ${total}`);
+  }
+  return { index, total };
+}
+
+export function extractShardFromArgs(rawArgs) {
+  let shard = null;
+  const remaining = [];
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    const arg = rawArgs[i];
+    if (arg === '--shard') {
+      if (shard !== null) {
+        throw new Error('Duplicate --shard argument is not allowed');
+      }
+      const next = rawArgs[i + 1];
+      if (next === undefined || next.startsWith('-')) {
+        throw new Error('Missing value for --shard (expected <index>/<total>)');
+      }
+      shard = parseShardSpec(next);
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('--shard=')) {
+      if (shard !== null) {
+        throw new Error('Duplicate --shard argument is not allowed');
+      }
+      shard = parseShardSpec(arg.slice('--shard='.length));
+      continue;
+    }
+    remaining.push(arg);
+  }
+  return { shard, remaining };
+}
+
+export function partitionWinCoreSuites(suites, totalShards, weights = SUITE_WEIGHT_SECONDS) {
+  if (!Array.isArray(suites) || suites.length === 0) {
+    throw new Error('Cannot partition an empty win-core suite list');
+  }
+  if (!Number.isInteger(totalShards) || totalShards < 1) {
+    throw new Error(`Invalid shard count "${totalShards}": expected integer >= 1`);
+  }
+  if (totalShards > suites.length) {
+    throw new Error(`Shard count (${totalShards}) exceeds selected suite count (${suites.length})`);
+  }
+  if (totalShards === 1) {
+    const totalWeight = suites.reduce((sum, s) => sum + (weights[s] ?? DEFAULT_SUITE_WEIGHT_SECONDS), 0);
+    return [{ index: 1, total: 1, suites: [...suites], estimatedWeight: totalWeight }];
+  }
+
+  const ranked = suites.map((suite, order) => ({
+    suite,
+    order,
+    weight: weights[suite] ?? DEFAULT_SUITE_WEIGHT_SECONDS,
+  }));
+  ranked.sort((a, b) => (b.weight !== a.weight ? b.weight - a.weight : a.order - b.order));
+
+  const buckets = Array.from({ length: totalShards }, (_, idx) => ({
+    index: idx + 1,
+    total: totalShards,
+    suites: [],
+    estimatedWeight: 0,
+  }));
+
+  for (const item of ranked) {
+    let target = buckets[0];
+    for (let i = 1; i < buckets.length; i += 1) {
+      if (buckets[i].estimatedWeight < target.estimatedWeight) {
+        target = buckets[i];
+      }
+    }
+    target.suites.push(item.suite);
+    target.estimatedWeight += item.weight;
+  }
+
+  return buckets;
+}
 
 const VIDEO_TEST_CASES = [
   'preserves image/video subdirectories while excluding advertisements from a mixed work',
@@ -547,12 +685,36 @@ export function runWinCoreCli(argv = process.argv.slice(2), env = process.env) {
   }
 
   const rawForwardedArgs = argv[0] === '--' ? argv.slice(1) : argv;
-  if (rawForwardedArgs.includes('--dry-run-check')) {
-    console.log(`[win-core] Dry-run check passed (fixture root ready: ${path.basename(canonicalFixtureRoot)}).`);
+  let parsedShard;
+  try {
+    parsedShard = extractShardFromArgs(rawForwardedArgs);
+  } catch (error) {
+    console.error(`[win-core] ERROR: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+  }
+
+  let suitesToRun = selectedSuites;
+  if (parsedShard.shard) {
+    let partitions;
+    try {
+      partitions = partitionWinCoreSuites(selectedSuites, parsedShard.shard.total);
+    } catch (error) {
+      console.error(`[win-core] ERROR: ${error instanceof Error ? error.message : String(error)}`);
+      process.exit(1);
+    }
+    const activePartition = partitions[parsedShard.shard.index - 1];
+    suitesToRun = activePartition.suites;
+    console.log(
+      `[win-core] Balanced shard ${activePartition.index}/${activePartition.total}: running ${suitesToRun.length}/${selectedSuites.length} suites (est. weight ${activePartition.estimatedWeight}s): ${suitesToRun.join(', ')}`,
+    );
+  }
+
+  if (parsedShard.remaining.includes('--dry-run-check')) {
+    console.log(`[win-core] Dry-run check passed (fixture root ready: ${path.basename(canonicalFixtureRoot)}, suites=${suitesToRun.length}).`);
     process.exit(0);
   }
 
-  const forwardedArgs = [...rawForwardedArgs];
+  const forwardedArgs = [...parsedShard.remaining];
   const hasFlag = (name) => forwardedArgs.some((arg) => arg === name || arg.startsWith(`${name}=`));
   if (process.env.CI === 'true') {
     if (!hasFlag('--testTimeout')) {
@@ -570,7 +732,7 @@ export function runWinCoreCli(argv = process.argv.slice(2), env = process.env) {
   const packageManager = process.env.npm_execpath;
   let child;
   if (packageManager && existsSync(packageManager)) {
-    const vitestArgs = ['--dir', 'server', 'exec', 'vitest', 'run', '--config', 'vitest.config.ts', ...selectedSuites, ...forwardedArgs];
+    const vitestArgs = ['--dir', 'server', 'exec', 'vitest', 'run', '--config', 'vitest.config.ts', ...suitesToRun, ...forwardedArgs];
     child = spawn(process.execPath, [packageManager, ...vitestArgs], {
       cwd: repoRoot,
       env: childEnv,
@@ -578,7 +740,7 @@ export function runWinCoreCli(argv = process.argv.slice(2), env = process.env) {
       windowsHide: true,
     });
   } else if (existsSync(vitestBin)) {
-    child = spawn(process.execPath, [vitestBin, 'run', '--config', 'vitest.config.ts', ...selectedSuites, ...forwardedArgs], {
+    child = spawn(process.execPath, [vitestBin, 'run', '--config', 'vitest.config.ts', ...suitesToRun, ...forwardedArgs], {
       cwd: serverDir,
       env: childEnv,
       stdio: 'inherit',

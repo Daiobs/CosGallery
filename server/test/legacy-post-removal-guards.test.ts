@@ -354,7 +354,7 @@ describe.sequential('legacy Post shared physical paths', () => {
     expect(await fs.readFile(otherFile)).toEqual(await fs.readFile(a.absolute_path));
     const before = await f.snapshot();
     const id = route === 'posts' ? f.post.id : f.images[1]!.id;
-    const result = await requestTestApp(f.app, 'DELETE', `/api/${route}/${id}`, { 'x-foldergram-intent': '1' });
+    const result = await requestTestApp(await f.getApp(), 'DELETE', `/api/${route}/${id}`, { 'x-foldergram-intent': '1' });
     expect({
       status: result.status, code: result.body.code, ledger: states(f),
       externalPost: f.repo.postRepository.findByImageId(b.id)?.id, originalPresent: fsSync.existsSync(otherFile)

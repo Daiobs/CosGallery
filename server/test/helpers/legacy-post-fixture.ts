@@ -4,10 +4,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { expect, vi } from 'vitest';
 import { isolatedTestEnvironment } from '../../../scripts/test-environment.mjs';
+import type { Express } from 'express';
 import type { ImageRecord } from '../../src/types/models.js';
 
 // Each case uses the real SQLite schema, volume resolver, maintenance locks and isolated files.
-export async function createLegacyPostFixture({ managed = true, members = 2, albumName = 'Album' } = {}) {
+export async function createLegacyPostFixture({
+  managed = true,
+  members = 2,
+  albumName = 'Album',
+  withApp = false
+} = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-legacy-post-'));
   let closeDatabase: (() => void) | undefined;
   async function dispose() {
@@ -43,7 +49,13 @@ export async function createLegacyPostFixture({ managed = true, members = 2, alb
       { key: 'local-admission.waiting-root.v1', value: waitingRoot },
       { key: 'local_ingest.settings', value: JSON.stringify(ingest) }
     ]);
-    const app = (await import('../../src/app.js')).createApp();
+    let cachedApp: Express | null = withApp ? (await import('../../src/app.js')).createApp() : null;
+    async function getApp(): Promise<Express> {
+      if (!cachedApp) {
+        cachedApp = (await import('../../src/app.js')).createApp();
+      }
+      return cachedApp;
+    }
     const { ResourceCatalogBuilder } = await import('../../src/services/resource-catalog-builder.js');
     const { getGalleryStatistics } = await import('../../src/db/gallery-statistics-repository.js');
     const { PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME } = await import('../../src/services/maintenance-operation-lock.js');
@@ -149,10 +161,22 @@ export async function createLegacyPostFixture({ managed = true, members = 2, alb
         violations: db.prepare('PRAGMA foreign_key_check').all()
       };
     }
-    return {
-      root, config, databaseManager, db, repo, app, owner, ...album, sibling,
+    const fixture = {
+      root, config, databaseManager, db, repo, getApp,
+      owner, ...album, sibling,
       registerLegacy, get legacy() { return legacy; }, catalog, snapshot, dispose
     };
+    Object.defineProperty(fixture, 'app', {
+      enumerable: withApp,
+      configurable: true,
+      get(): Express {
+        if (!cachedApp) {
+          throw new Error('LegacyPostFixture.app accessed before initialization; pass { withApp: true } or await f.getApp().');
+        }
+        return cachedApp;
+      }
+    });
+    return fixture as typeof fixture & { readonly app: Express };
   } catch (error) {
     await dispose();
     throw error;
