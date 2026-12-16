@@ -2302,4 +2302,81 @@ describe('UpstreamStagingView', () => {
 
     wrapper.unmount();
   });
+
+  it('Governance Stage 1: surfaces 409 admission-not-completed guidance on retry-cleanup and hides waitingWorkDirName for non-unpacked/ingested rows', async () => {
+    apiMocks.fetchUpstreamUnpackJobs.mockResolvedValue({
+      jobs: [
+        {
+          id: 610,
+          stagingTaskId: null,
+          subscriptionId: null,
+          entryId: null,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          sourceArchivePath: 'R:\\inbox\\610.7z',
+          sourceArchiveName: '610.7z',
+          sourceArchiveSize: 1024,
+          sourceArchiveMtime: 1700000000000,
+          sourceArchiveSha256: 'sha610',
+          waitingParentName: 'SynthAlpha',
+          waitingWorkDirName: 'NO.610 待完成',
+          status: 'ingested',
+          cleanupStatus: 'failed',
+          cleanupOutcome: 'failed',
+          errorCode: null,
+          errorDetail: null,
+          cleanupError: '原包待入库完成后再回收',
+          createdAt: '2026-12-16T00:00:00.000Z',
+          updatedAt: '2026-12-16T00:01:00.000Z',
+          completedAt: '2026-12-16T00:01:00.000Z'
+        },
+        {
+          id: 611,
+          stagingTaskId: null,
+          subscriptionId: null,
+          entryId: null,
+          creatorId: 11,
+          creatorName: 'SynthAlpha',
+          source: 'ecytt',
+          sourceArchivePath: 'R:\\inbox\\611.7z',
+          sourceArchiveName: '611.7z',
+          sourceArchiveSize: 1024,
+          sourceArchiveMtime: 1700000000000,
+          sourceArchiveSha256: 'sha611',
+          waitingParentName: 'SynthAlpha',
+          waitingWorkDirName: 'SHOULD-NOT-SHOW-WHILE-UNPACKING',
+          status: 'unpacking',
+          cleanupStatus: 'not_ready',
+          errorCode: null,
+          errorDetail: null,
+          cleanupError: null,
+          createdAt: '2026-12-16T00:02:00.000Z',
+          updatedAt: '2026-12-16T00:02:00.000Z',
+          completedAt: null
+        }
+      ]
+    });
+    apiMocks.retryUpstreamUnpackCleanup.mockRejectedValue(
+      new Error('关联本地入库项尚未最终完成（当前状态 indexed），暂禁止回收原压缩包')
+    );
+
+    const { wrapper } = await mountStagingView();
+
+    // Defense-in-depth: unpacking row MUST NOT display waitingWorkDirName as a ready waiting path.
+    expect(wrapper.get('[data-test="unpack-job-row-611"]').text()).not.toContain('SHOULD-NOT-SHOW-WHILE-UNPACKING');
+
+    // Top banner retry-cleanup surfaces 409 error guidance clearly.
+    await wrapper.get('[data-test="alert-retry-cleanup-job-610"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="staging-drawer-error"]').text()).toContain('尚未最终完成');
+
+    // Queue table retry-cleanup button also surfaces 409 error guidance clearly.
+    await wrapper.get('[data-test="retry-cleanup-job-610"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.retryUpstreamUnpackCleanup).toHaveBeenCalledTimes(2);
+    expect(wrapper.get('[data-test="staging-drawer-error"]').text()).toContain('暂禁止回收原压缩包');
+
+    wrapper.unmount();
+  });
 });

@@ -260,7 +260,10 @@
                 </td>
                 <td class="px-2.5 py-1.5">
                   <div class="font-medium">{{ job.creatorName || `#${job.creatorId}` }}</div>
-                  <div v-if="job.waitingWorkDirName" class="max-w-xs truncate text-[0.7rem] text-muted">
+                  <div
+                    v-if="job.waitingWorkDirName && (job.status === 'unpacked' || job.status === 'ingested')"
+                    class="max-w-xs truncate text-[0.7rem] text-muted"
+                  >
                     {{ job.waitingParentName }}/{{ job.waitingWorkDirName }}
                   </div>
                   <div v-if="job.errorDetail" class="text-[0.7rem] text-red-600 dark:text-red-400">

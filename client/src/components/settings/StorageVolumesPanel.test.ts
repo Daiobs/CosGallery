@@ -1047,4 +1047,151 @@ describe('Wave 6 #6C Frontend: StorageVolumesPanel, Multi-Volume Admission & Off
 
     wrapper.unmount();
   });
+
+  it('Governance Stage 1 (G02 + G06): sends 3 roots in single-tx preflight+commit without calling updateStorageVolume, supports pending-deletion recovery opt-in, and surfaces unresolved deletionRecovery warnings', async () => {
+    const vol1 = makeVolume({ id: 1, isPrimary: true });
+    vi.spyOn(storageVolumesApi, 'fetchAdminStorageVolumes').mockResolvedValue(
+      makeVolumesResponse({ volumes: [vol1] })
+    );
+    const updateSpy = vi.spyOn(storageVolumesApi, 'updateStorageVolume');
+    const preflightSpy = vi
+      .spyOn(storageVolumesApi, 'preflightVolumeRebind')
+      .mockResolvedValueOnce({
+        canCommit: false,
+        volumeId: 1,
+        volumeUuid: 'vol-uuid-1',
+        volumeSlug: 'primary',
+        volumeDisplayName: 'Primary Disk',
+        isPrimary: true,
+        oldRootLabel: 'G:\\…\\LibraryA',
+        newRootLabel: 'H:\\…\\LibraryA',
+        nextWaitingRootLabel: 'H:\\…\\WaitingA',
+        nextProcessingRootLabel: 'H:\\…\\ProcessingA',
+        proofLevel: 'A_ANCHOR_EXACT',
+        planDigest: 'digest-blocked',
+        blockers: [{ code: 'DELETE_QUARANTINE_JOURNALS_PRESENT', message: '存在未清理的删除恢复日志' }],
+        warnings: [],
+        canRetryWithPendingDeletionRecovery: true,
+        summary: {
+          indexedFolders: 5,
+          indexedImages: 100,
+          checkedImageCount: 100,
+          matchedImageCount: 99,
+          mtimeDriftCount: 0,
+          sizeMismatchCount: 0,
+          missingFileCount: 1,
+          anchorFolderTotal: 1,
+          anchorFolderMatched: 1,
+          affectedLocalCreatorFolders: 1,
+          affectedLocalWorks: 2,
+          affectedWorkRemovalPaths: 0,
+          envGalleryRootDiffers: false
+        }
+      })
+      .mockResolvedValueOnce({
+        canCommit: true,
+        volumeId: 1,
+        volumeUuid: 'vol-uuid-1',
+        volumeSlug: 'primary',
+        volumeDisplayName: 'Primary Disk',
+        isPrimary: true,
+        oldRootLabel: 'G:\\…\\LibraryA',
+        newRootLabel: 'H:\\…\\LibraryA',
+        nextWaitingRootLabel: 'H:\\…\\WaitingA',
+        nextProcessingRootLabel: 'H:\\…\\ProcessingA',
+        proofLevel: 'A_ANCHOR_EXACT',
+        planDigest: 'digest-3root-recovery',
+        blockers: [],
+        warnings: ['已启用离线换盘符删除恢复重绑'],
+        summary: {
+          indexedFolders: 5,
+          indexedImages: 100,
+          checkedImageCount: 100,
+          matchedImageCount: 99,
+          mtimeDriftCount: 0,
+          sizeMismatchCount: 0,
+          missingFileCount: 1,
+          anchorFolderTotal: 1,
+          anchorFolderMatched: 1,
+          affectedLocalCreatorFolders: 1,
+          affectedLocalWorks: 2,
+          affectedWorkRemovalPaths: 0,
+          envGalleryRootDiffers: false
+        }
+      });
+    const commitSpy = vi.spyOn(storageVolumesApi, 'commitVolumeRebind').mockResolvedValue({
+      ok: true,
+      volumeId: 1,
+      volumeUuid: 'vol-uuid-1',
+      oldRootLabel: 'G:\\…\\LibraryA',
+      newRootLabel: 'H:\\…\\LibraryA',
+      nextWaitingRootLabel: 'H:\\…\\WaitingA',
+      nextProcessingRootLabel: 'H:\\…\\ProcessingA',
+      planDigest: 'digest-3root-recovery',
+      proofLevel: 'A_ANCHOR_EXACT',
+      updatedCounts: {
+        images: 0,
+        localCreatorFolders: 1,
+        localWorks: 2,
+        workRemovalPaths: 0,
+        localFulfillments: 0,
+        mediaFulfillmentAdjustments: 0
+      },
+      deletionRecovery: {
+        volumeId: 1,
+        hasUnresolvedFailures: true,
+        hasIndeterminateFailure: false,
+        hasUnresolvedRestoreWithMissingOriginals: true,
+        unresolvedOperationIds: ['op-pending-1'],
+        failureMessages: ['待人工核对缺失原件']
+      },
+      warnings: []
+    });
+    vi.spyOn(useAppStore(), 'fetchStats').mockResolvedValue();
+
+    const wrapper = mount(StorageVolumesPanel);
+    await flushPromises();
+
+    await wrapper.get('[data-test="volume-rebind-1"]').trigger('click');
+    await wrapper.get('[data-test="rebind-next-root-input"]').setValue('H:\\LibraryA');
+    await wrapper.get('[data-test="rebind-next-waiting-input"]').setValue('H:\\WaitingA');
+    await wrapper.get('[data-test="rebind-next-processing-input"]').setValue('H:\\ProcessingA');
+    await wrapper.get('[data-test="volume-rebind-preflight-button"]').trigger('click');
+    await flushPromises();
+
+    expect(preflightSpy).toHaveBeenNthCalledWith(1, 1, {
+      newRootPath: 'H:\\LibraryA',
+      waitingRootPath: 'H:\\WaitingA',
+      processingRootPath: 'H:\\ProcessingA'
+    });
+    expect(wrapper.get('[data-test="volume-rebind-commit-button"]').attributes('disabled')).toBeDefined();
+
+    // Tick pending-deletion recovery checkbox and re-run preflight!
+    await wrapper.get('[data-test="rebind-allow-pending-recovery-checkbox"]').setValue(true);
+    await wrapper.get('[data-test="volume-rebind-preflight-button"]').trigger('click');
+    await flushPromises();
+    expect(preflightSpy).toHaveBeenNthCalledWith(2, 1, {
+      newRootPath: 'H:\\LibraryA',
+      waitingRootPath: 'H:\\WaitingA',
+      processingRootPath: 'H:\\ProcessingA',
+      allowPendingDeletionRecovery: true
+    });
+
+    await wrapper.get('[data-test="volume-rebind-commit-button"]').trigger('click');
+    await flushPromises();
+
+    // G06: Single-transaction commit sends all 3 roots together, ZERO updateStorageVolume calls!
+    expect(commitSpy).toHaveBeenCalledWith(1, {
+      newRootPath: 'H:\\LibraryA',
+      waitingRootPath: 'H:\\WaitingA',
+      processingRootPath: 'H:\\ProcessingA',
+      allowPendingDeletionRecovery: true,
+      planDigest: 'digest-3root-recovery'
+    });
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    // G02: Unresolved deletionRecovery report is prominently surfaced in StorageVolumesPanel error banner!
+    expect(wrapper.get('[data-test="storage-volumes-error"]').text()).toContain('待人工核对缺失原件');
+    wrapper.unmount();
+  });
 });

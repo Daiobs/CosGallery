@@ -1058,11 +1058,13 @@ async function handleUnpackManual(payload: {
 }
 
 async function handleRetryCleanup(jobId: number) {
+  if (working.value) return;
   working.value = true;
   error.value = '';
   notice.value = '';
   try {
     const res = await retryUpstreamUnpackCleanup(jobId);
+    if (unmounted) return;
     if (res.job.cleanupOutcome === 'already_absent') {
       notice.value = `解包记录 #${jobId} 原压缩包已不存在，已归档回收记录（未触发删除）。`;
     } else if (res.job.cleanupOutcome === 'manual_acknowledged') {
@@ -1075,9 +1077,13 @@ async function handleRetryCleanup(jobId: number) {
     await refreshAll({ preserveMessages: true });
     emitRadarChanged();
   } catch (err) {
-    error.value = formatError(err);
+    if (!unmounted) {
+      error.value = formatError(err);
+    }
   } finally {
-    working.value = false;
+    if (!unmounted) {
+      working.value = false;
+    }
   }
 }
 

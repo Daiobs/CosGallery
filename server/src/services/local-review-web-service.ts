@@ -10,7 +10,14 @@ import { z } from 'zod';
 import { appConfig } from '../config/env.js';
 import { databaseManager } from '../db/database.js';
 import { assertPathInsideLocalIngestRoot } from '../utils/local-ingest-paths.js';
-import { LocalFolderAdmissionService, admissionPlanSchema, inventoryAdmissionDirectory, inventoryPlannedDirectory, type AdmissionPlan } from './local-folder-admission-service.js';
+import {
+  LocalFolderAdmissionService,
+  admissionPlanSchema,
+  inventoryAdmissionDirectory,
+  inventoryPlannedDirectory,
+  type AdmissionPlan,
+  type AdmissionRecoveryPreflightResult
+} from './local-folder-admission-service.js';
 import { LocalIngestService, localIngestService } from './local-ingest-service.js';
 import { normalizeReviewPath } from './local-ingest-review-inventory.js';
 import { reviewPlanHash, type LocalIngestReviewPlan } from './local-ingest-review-plan.js';
@@ -43,14 +50,17 @@ export const localReviewTargetSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('admission'), planId: key, itemKey: key }).strict()
 ]);
 export type LocalReviewTarget = z.infer<typeof localReviewTargetSchema>;
-const choiceSchema = z.object({ relativePath: z.string().min(1).transform((value, context) => {
+const normalizedReviewPathSchema = z.string().min(1).transform((value, context) => {
   try { return normalizeReviewPath(value); }
   catch { context.addIssue({ code: z.ZodIssueCode.custom, message: 'Unsafe review relative path' }); return z.NEVER; }
-}),
+});
+const choiceSchema = z.object({ relativePath: normalizedReviewPathSchema,
   action: z.enum(['retain_original', 'retain_attachment', 'quarantine']),
   reason: z.enum(['pixel_limit', 'decode_failed', 'attachment', 'damaged', 'advertisement']) }).strict();
 export const localReviewExecuteSchema = z.object({ requestKey: key, confirmed: z.literal(true),
   note: z.string().trim().min(1).max(2000), quarantineConfirmed: z.boolean().optional(),
+  missingApprovedAdsConfirmed: z.boolean().optional(),
+  acknowledgedMissingApprovedAds: z.array(normalizedReviewPathSchema).max(500).optional(),
   choices: z.array(choiceSchema).max(2000) }).strict();
 type Choice = z.infer<typeof choiceSchema>;
 type Confirmation = z.infer<typeof localReviewExecuteSchema>;
@@ -62,7 +72,8 @@ export type LocalReviewFile = { relativePath: string; size: number; kind: 'image
   fingerprint?: Fingerprint };
 type Baseline = { rulesVersion?: number; title: string; root: string; quarantineRoot: string; files: LocalReviewFile[];
   stage3?: LocalIngestReviewPlan; admission?: AdmissionPlan; contentHash?: string;
-  inventory?: Awaited<ReturnType<typeof inventoryAdmissionDirectory>> };
+  inventory?: Awaited<ReturnType<typeof inventoryAdmissionDirectory>>;
+  admissionPreflight?: AdmissionRecoveryPreflightResult };
 type Row = { id: string; creator_id: number; target_key: string; target_json: string; request_key: string;
   status: Status; phase: string; owner_pid: number | null; baseline_json: string | null; execute_key: string | null;
   title: string; total_files: number; issue_count: number;
@@ -76,7 +87,7 @@ export async function waitForLocalReviewWebIdle(): Promise<void> {
     await Promise.allSettled([...active.values()]);
   }
 }
-const reviewRulesVersion = 3;
+const reviewRulesVersion = 4;
 const STAGE3_NESTED_ARCHIVE_EXTENSIONS = new Set(['.7z', '.7zz', '.zip', '.rar', '.tar', '.gz', '.bz2', '.xz']);
 const encoded = (value: unknown) => JSON.stringify(value);
 const same = (left: unknown, right: unknown) => encoded(left) === encoded(right);
@@ -205,6 +216,31 @@ export class LocalReviewWebService {
     return { target, creatorId, title, eligible: reason === null, reason, sessionId: previous?.id ?? null };
   }
 
+  private escapeLikePattern(value: string): string {
+    return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+  }
+
+  private hasCommittedSideEffects(sessionId: string, targetKind: LocalReviewTarget['kind']): boolean {
+    const meta = this.db
+      .prepare('SELECT (recovery_json IS NOT NULL) AS has_recovery FROM local_review_web_sessions WHERE id = ?')
+      .get(sessionId) as { has_recovery: number } | undefined;
+    if (meta && Number(meta.has_recovery) > 0) return true;
+    if (this.db.prepare('SELECT 1 FROM local_review_web_file_actions WHERE session_id = ? LIMIT 1').get(sessionId)) {
+      return true;
+    }
+    if (targetKind === 'admission' && tableExists(this.db, 'archive_catalog_work_decisions')) {
+      const prefix = `admission-removal:web-${this.escapeLikePattern(sessionId)}:%`;
+      if (
+        this.db
+          .prepare("SELECT 1 FROM archive_catalog_work_decisions WHERE decision_key LIKE ? ESCAPE '\\' LIMIT 1")
+          .get(prefix)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   create(input: unknown) {
     shutdownCoordinator.assertNotDraining('local review session creation');
     assertStoragePersistentWritable(storageService, 'local review session creation');
@@ -218,7 +254,8 @@ export class LocalReviewWebService {
     if (!overview.eligible) throw new LocalReviewError(overview.reason!);
     if (overview.sessionId) {
       const old = this.row(overview.sessionId);
-      if (old.choices_json || !['failed', 'interrupted'].includes(old.status)) return this.get(old.id);
+      const oldSideEffects = this.hasCommittedSideEffects(old.id, request.target.kind);
+      if (oldSideEffects || !['failed', 'interrupted'].includes(old.status)) return this.get(old.id);
     }
     const sessionId = randomUUID(), now = new Date().toISOString();
     this.db.prepare(`INSERT INTO local_review_web_sessions(id,creator_id,target_key,target_json,request_key,status,phase,owner_pid,created_at,updated_at)
@@ -237,12 +274,28 @@ export class LocalReviewWebService {
       FROM archive_local_admission_items WHERE plan_id=?`).get(target.planId) as {totalItems:number;completedItems:number;pendingItems:number} : undefined;
     const actions = this.db.prepare(`SELECT COUNT(*) total,SUM(CASE WHEN state='moved' THEN 1 ELSE 0 END) completed
       FROM local_review_web_file_actions WHERE session_id=?`).get(sessionId) as { total: number; completed: number | null };
+    const preflightRow = this.db
+      .prepare("SELECT json_extract(baseline_json, '$.admissionPreflight') AS preflight_json FROM local_review_web_sessions WHERE id = ?")
+      .get(sessionId) as { preflight_json: string | null } | undefined;
+    let preflight: AdmissionRecoveryPreflightResult | null = null;
+    if (preflightRow?.preflight_json) {
+      try { preflight = JSON.parse(preflightRow.preflight_json) as AdmissionRecoveryPreflightResult; } catch { preflight = null; }
+    }
+    const parsedChoices = row.choices_json ? JSON.parse(row.choices_json) as Confirmation : null;
+    const hasSideEffects = this.hasCommittedSideEffects(row.id, target.kind);
+    const canRefresh = !hasSideEffects && ['ready', 'failed', 'interrupted'].includes(row.status);
     return { sessionId: row.id, creatorId: row.creator_id, target, continuation,
       previewNeedsRefresh: !row.choices_json && row.status === 'ready' && this.previewNeedsRefresh(row.id),
+      canRefresh,
+      ...(preflight?.missingApprovedAds?.length ? { missingApprovedAds: preflight.missingApprovedAds } : {}),
+      ...(preflight?.inputRootMissing ? { inputRootMissing: true } : {}),
+      ...(parsedChoices?.acknowledgedMissingApprovedAds?.length
+        ? { acknowledgedMissingApprovedAds: parsedChoices.acknowledgedMissingApprovedAds }
+        : {}),
       title: row.title, status: row.status, phase: row.phase,
       message: row.error ?? (row.status === 'ready' ? '请选择本次明确处置；未选择的附件保持。' : row.phase),
       totalFiles: row.total_files, issueCount: row.issue_count,
-      error: row.error, confirmed: Boolean(row.choices_json), choices: row.choices_json ? JSON.parse(row.choices_json).choices as Choice[] : [],
+      error: row.error, confirmed: Boolean(row.choices_json), choices: parsedChoices ? parsedChoices.choices as Choice[] : [],
       result: row.result_json ? JSON.parse(row.result_json) : null, createdAt: row.created_at, updatedAt: row.updated_at,
       completedFileActions: actions.completed ?? 0, fileActionCount: actions.total };
   }
@@ -252,22 +305,39 @@ export class LocalReviewWebService {
     return stored?.version !== reviewRulesVersion;
   }
 
-  /** Only an explicit refresh may replace unconfirmed preview evidence. */
+  /**
+   * Explicit refresh replaces unconfirmed OR zero-side-effect failed/interrupted review sessions,
+   * preventing permanent session lock-out when recovery validation fails before moving any file.
+   */
   refresh(sessionId: string, requestKey: string) {
     shutdownCoordinator.assertNotDraining('local review session refresh');
     assertStoragePersistentWritable(storageService, 'local review session refresh');
     key.parse(requestKey); const row = this.row(sessionId);
-    if (row.choices_json || row.recovery_json || this.db.prepare('SELECT 1 FROM local_review_web_file_actions WHERE session_id=? LIMIT 1').get(sessionId))
-      throw new LocalReviewError('已确认或已有文件处置的审核不能刷新；请继续原请求。');
-    if (row.status === 'preparing') return this.get(sessionId);
-    if (row.status !== 'ready' || !this.previewNeedsRefresh(sessionId)) throw new LocalReviewError('当前预览不需要更新规则。');
     const target = localReviewTargetSchema.parse(JSON.parse(row.target_json));
+    if (this.hasCommittedSideEffects(sessionId, target.kind)) {
+      throw new LocalReviewError('已产生文件处置或恢复决定的审核不能刷新；请继续原请求。');
+    }
+    if (row.status === 'preparing') return this.get(sessionId);
+    if (row.status === 'ready' && row.choices_json) {
+      throw new LocalReviewError('已确认审核不能刷新；请继续原请求。');
+    }
+    if (!['ready', 'failed', 'interrupted'].includes(row.status)) {
+      throw new LocalReviewError('当前审核状态不支持重新检查。');
+    }
     const overview = this.target(target, row.creator_id); if (!overview.eligible) throw new LocalReviewError(overview.reason!);
     this.assertIdle(target, row.creator_id);
-    const changed = this.db.prepare(`UPDATE local_review_web_sessions SET status='preparing',phase='inspecting',owner_pid=?,error=NULL,updated_at=?
-      WHERE id=? AND status='ready' AND choices_json IS NULL AND recovery_json IS NULL AND updated_at=?
-      AND NOT EXISTS(SELECT 1 FROM local_review_web_file_actions WHERE session_id=?)`)
-      .run(process.pid, new Date().toISOString(), sessionId, row.updated_at, sessionId);
+    const decisionPrefix = `admission-removal:web-${this.escapeLikePattern(sessionId)}:%`;
+    const hasDecisionGuard =
+      target.kind === 'admission' && tableExists(this.db, 'archive_catalog_work_decisions');
+    const sql = `UPDATE local_review_web_sessions
+      SET status='preparing', phase='inspecting', owner_pid=?, choices_json=NULL, execute_key=NULL, error=NULL, updated_at=?
+      WHERE id=? AND status=? AND recovery_json IS NULL AND updated_at=?
+        AND NOT EXISTS(SELECT 1 FROM local_review_web_file_actions WHERE session_id=?)
+        ${hasDecisionGuard ? "AND NOT EXISTS(SELECT 1 FROM archive_catalog_work_decisions WHERE decision_key LIKE ? ESCAPE '\\')" : ''}`;
+    const args = hasDecisionGuard
+      ? [process.pid, new Date().toISOString(), sessionId, row.status, row.updated_at, sessionId, decisionPrefix]
+      : [process.pid, new Date().toISOString(), sessionId, row.status, row.updated_at, sessionId];
+    const changed = this.db.prepare(sql).run(...args);
     if (!changed.changes) throw new LocalReviewError('审核状态已变化，请读取最新状态。');
     writeReviewSessionOwnerIdentity(this.db, sessionId, getCurrentProcessIdentity());
     this.schedule(sessionId, () => this.inspect(sessionId));
@@ -489,10 +559,14 @@ export class LocalReviewWebService {
       const { liveGalleryRoot, liveInputRoot, liveTargetPath } = await this.resolveAdmissionLiveRoots(data.plan);
       const targetDir = liveTargetPath(data.item);
       await safePath(liveGalleryRoot, targetDir);
+      const preflight = await this.folder.inspectRecoveryTarget(target.planId, target.itemKey);
+      if (preflight.blocker) {
+        throw new LocalReviewError(preflight.blocker);
+      }
       const inventory = await inventoryPlannedDirectory(targetDir, data.item.manifest);
       baseline = { title: overview.title, root: targetDir,
         quarantineRoot: path.join(liveInputRoot, '.local-review-attachments'), files: [], admission: data.plan,
-        contentHash: data.contentHash, inventory };
+        contentHash: data.contentHash, inventory, admissionPreflight: preflight };
       for (const file of inventory) if (file.kind !== 'directory') baseline.files.push(await this.classify(baseline.root, file.relativePath, file.size, false));
     }
     baseline.rulesVersion = reviewRulesVersion;
@@ -511,6 +585,27 @@ export class LocalReviewWebService {
     if (row.status !== 'ready' || !row.baseline_json) throw new LocalReviewError('请等待实际文件审核预览完成。');
     if (this.previewNeedsRefresh(sessionId)) throw new LocalReviewError('审核规则已更新，请按当前规则重新检查后确认。');
     const baseline = JSON.parse(row.baseline_json) as Baseline, seen = new Set<string>();
+    if (baseline.admissionPreflight?.blocker) {
+      throw new LocalReviewError(baseline.admissionPreflight.blocker);
+    }
+    const expectedMissingAds = (baseline.admissionPreflight?.missingApprovedAds ?? []).map(ad => ad.relativePath);
+    const acknowledgedMissingAds = confirmation.acknowledgedMissingApprovedAds ?? [];
+    if (expectedMissingAds.length > 0) {
+      if (confirmation.missingApprovedAdsConfirmed !== true) {
+        throw new LocalReviewError('存在已核准但已从原等待区附件目录缺失的广告文件；请先逐项确认缺失清单后再提交，或恢复原附件后重新检查。');
+      }
+      const expectedSet = new Set(expectedMissingAds);
+      const acknowledgedSet = new Set(acknowledgedMissingAds);
+      if (
+        acknowledgedSet.size !== acknowledgedMissingAds.length ||
+        acknowledgedSet.size !== expectedSet.size ||
+        [...expectedSet].some(rel => !acknowledgedSet.has(rel))
+      ) {
+        throw new LocalReviewError('确认缺失的已核准广告文件清单与当前检查结果不一致，请重新核对。');
+      }
+    } else if (acknowledgedMissingAds.length > 0) {
+      throw new LocalReviewError('当前预览不存在缺失的已核准广告文件，不能提交额外的缺失广告确认。');
+    }
     for (const choice of confirmation.choices) {
       const file = baseline.files.find(value => value.relativePath === choice.relativePath);
       if (!file || seen.has(choice.relativePath) || !file.allowedActions.includes(choice.action)) throw new LocalReviewError('处置必须对应预览中的具体文件及支持动作。');
@@ -563,7 +658,25 @@ export class LocalReviewWebService {
     liveGalleryGuard?: { volumeId: number; expectedLiveRoot: string }
   ) {
     const target = localReviewTargetSchema.parse(JSON.parse(row.target_json));
-    for (const choice of confirmation.choices.filter(value => value.action === 'quarantine')) {
+    const quarantineChoices = confirmation.choices.filter(value => value.action === 'quarantine');
+    // Preflight ALL un-moved quarantine choices before writing any action rows or executing the first fs.rename.
+    for (const choice of quarantineChoices) {
+      this.assertIdle(target, row.creator_id);
+      const file = baseline.files.find(value => value.relativePath === choice.relativePath)!;
+      if (!file.fingerprint) throw new LocalReviewError('预览缺少精确文件证据。');
+      const source = await safePath(baseline.root, path.join(baseline.root, choice.relativePath));
+      const destination = await safePath(baseline.quarantineRoot, path.join(baseline.quarantineRoot, row.id, choice.relativePath));
+      const existingAction = this.db.prepare('SELECT * FROM local_review_web_file_actions WHERE session_id=? AND relative_path=?').get(row.id, choice.relativePath) as ActionRow | undefined;
+      if (!existingAction) {
+        if (await exists(destination)) throw new LocalReviewError('可恢复附件目标已存在，不覆盖。');
+        if (!same(await fingerprint(baseline.root, choice.relativePath), file.fingerprint)) throw new LocalReviewError('文件自预览后变化，未执行移出。');
+      } else {
+        if (existingAction.source_path !== source || existingAction.quarantine_path !== destination || existingAction.fingerprint_json !== encoded(file.fingerprint)) {
+          throw new LocalReviewError('已保存文件操作范围不一致。');
+        }
+      }
+    }
+    for (const choice of quarantineChoices) {
       this.assertIdle(target, row.creator_id);
       const file = baseline.files.find(value => value.relativePath === choice.relativePath)!;
       if (!file.fingerprint) throw new LocalReviewError('预览缺少精确文件证据。');
@@ -713,14 +826,28 @@ export class LocalReviewWebService {
         if (!row.recovery_json) {
           if (data.state.state !== 'files_verified' || data.state.post_id !== null) throw new LocalReviewError('当前不是原未完成文件审核阶段。');
           await this.validateRemainingFiles(row, baseline);
+          const choiceRemovals = confirmation.choices.map(choice => {
+            const entry = data.item.manifest.find(value => value.relativePath === choice.relativePath);
+            if (!entry) throw new LocalReviewError('选择不属于原manifest。');
+            return { itemKey: target.itemKey, entry, ...(choice.action === 'retain_original' ? { retainOriginal: true } : {}),
+              ...(choice.reason === 'advertisement' ? { approvedAdvertisement: true } : {}) };
+          });
+          const missingAdRemovals = (confirmation.acknowledgedMissingApprovedAds ?? []).map(relativePath => {
+            if (!data.item.approvedAds.includes(relativePath)) {
+              throw new LocalReviewError(`确认缺失的文件（${relativePath}）不属于原计划已核准广告。`);
+            }
+            const entry = data.item.manifest.find(value => value.relativePath === relativePath);
+            if (!entry) throw new LocalReviewError('确认缺失的已核准广告不属于原manifest。');
+            // Omit retainOriginal & approvedAdvertisement so both image ads (e.g. ad.jpg) and TXT/URL ads
+            // follow LocalFolderAdmissionService.recover()'s original approvedAds removal path.
+            return { itemKey: target.itemKey, entry };
+          });
+          const pendingMovePaths = new Set(
+            confirmation.choices.filter(choice => choice.action === 'quarantine').map(choice => choice.relativePath)
+          );
           const recover = { confirmed: true, planId: target.planId, key: `web-${row.id}`, reason: confirmation.note,
             evidence: `网页具体文件确认；受控移出证据见 local_review_web_file_actions，审核 ${row.id}`,
-            removals: confirmation.choices.map(choice => {
-              const entry = data.item.manifest.find(value => value.relativePath === choice.relativePath);
-              if (!entry) throw new LocalReviewError('选择不属于原manifest。');
-              return { itemKey: target.itemKey, entry, ...(choice.action === 'retain_original' ? { retainOriginal: true } : {}),
-                ...(choice.reason === 'advertisement' ? { approvedAdvertisement: true } : {}) };
-            }) };
+            removals: [...choiceRemovals, ...missingAdRemovals] };
           if (recover.removals.length) await this.folder.recover(recover, async () => {
             this.assertIdle(target, row.creator_id);
             await this.validateRemainingFiles(row, baseline);
@@ -740,7 +867,7 @@ export class LocalReviewWebService {
               volumeId: liveRoots.volumeId,
               expectedLiveRoot: liveRoots.liveGalleryRoot
             });
-          });
+          }, { pendingMoveRelativePaths: pendingMovePaths });
           this.update(sessionId, { recovery_json: encoded(recover) });
         }
         this.update(sessionId, { phase: 'resuming_original_plan' });

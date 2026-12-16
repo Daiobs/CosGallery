@@ -6,7 +6,10 @@ import { appConfig } from '../config/env.js';
 import { RequestInputError } from './request-input-error.js';
 import { runProcessWithTimeout, type ProcessRunResult, type RunProcessOptions } from './run-process.js';
 
-export type SevenZipRunOptions = Pick<RunProcessOptions, 'maxStdoutBytes' | 'maxStderrBytes' | 'overflowBehavior'>;
+export type SevenZipRunOptions = Pick<
+  RunProcessOptions,
+  'maxStdoutBytes' | 'maxStderrBytes' | 'overflowBehavior' | 'signal'
+>;
 type Runner = (command: string, args: string[], timeout: number, options?: SevenZipRunOptions) => Promise<ProcessRunResult>;
 
 /** Trust is granted by local startup configuration, not a basename supplied over HTTP.

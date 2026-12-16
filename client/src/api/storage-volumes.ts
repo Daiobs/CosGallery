@@ -131,6 +131,15 @@ export interface UpdateStorageVolumeInput {
 
 export type VolumeRebindProofLevel = 'A_ANCHOR_EXACT' | 'B_FINGERPRINT_SAMPLE' | 'UNINITIALIZED_EMPTY';
 
+export interface VolumeDeletionRecoveryReport {
+  volumeId: number;
+  hasUnresolvedFailures: boolean;
+  hasIndeterminateFailure: boolean;
+  hasUnresolvedRestoreWithMissingOriginals: boolean;
+  unresolvedOperationIds: string[];
+  failureMessages: string[];
+}
+
 export interface VolumeRebindPreflightResponse {
   canCommit: boolean;
   volumeId: number;
@@ -140,10 +149,13 @@ export interface VolumeRebindPreflightResponse {
   isPrimary: boolean;
   oldRootLabel: string;
   newRootLabel: string;
+  nextWaitingRootLabel?: string | null;
+  nextProcessingRootLabel?: string | null;
   proofLevel: VolumeRebindProofLevel;
   planDigest: string;
   blockers: Array<{ code: string; message: string; count?: number }>;
   warnings: string[];
+  canRetryWithPendingDeletionRecovery?: boolean;
   summary: {
     indexedFolders: number;
     indexedImages: number;
@@ -152,6 +164,8 @@ export interface VolumeRebindPreflightResponse {
     mtimeDriftCount: number;
     sizeMismatchCount: number;
     missingFileCount: number;
+    readErrorSampleCount?: number;
+    nonRegularFileSampleCount?: number;
     anchorFolderTotal: number;
     anchorFolderMatched: number;
     affectedLocalCreatorFolders: number;
@@ -167,6 +181,8 @@ export interface VolumeRebindCommitResponse {
   volumeUuid: string;
   oldRootLabel: string;
   newRootLabel: string;
+  nextWaitingRootLabel?: string | null;
+  nextProcessingRootLabel?: string | null;
   planDigest: string;
   proofLevel: VolumeRebindProofLevel;
   updatedCounts: {
@@ -177,12 +193,15 @@ export interface VolumeRebindCommitResponse {
     localFulfillments: number;
     mediaFulfillmentAdjustments: number;
   };
+  deletionRecovery?: VolumeDeletionRecoveryReport;
   warnings: string[];
 }
 
 export interface BatchVolumeRebindMappingInput {
   volumeId: number;
   newRootPath: string;
+  waitingRootPath?: string | null;
+  processingRootPath?: string | null;
 }
 
 export interface BatchVolumeRebindPreflightResponse {
@@ -197,6 +216,8 @@ export interface BatchVolumeRebindCommitResponse {
   ok: true;
   batchPlanDigest: string;
   items: VolumeRebindCommitResponse[];
+  deletionRecoveryReports?: VolumeDeletionRecoveryReport[];
+  hasDeletionRecoveryIssues?: boolean;
   warnings: string[];
 }
 
@@ -321,7 +342,12 @@ export function triggerStorageVolumeScan(
 
 export function preflightVolumeRebind(
   volumeId: number,
-  input: { newRootPath: string }
+  input: {
+    newRootPath: string;
+    waitingRootPath?: string | null;
+    processingRootPath?: string | null;
+    allowPendingDeletionRecovery?: boolean;
+  }
 ): Promise<VolumeRebindPreflightResponse> {
   return requestJson<VolumeRebindPreflightResponse>(`${BASE}/volumes/${volumeId}/rebind/preflight`, {
     method: 'POST',
@@ -332,7 +358,14 @@ export function preflightVolumeRebind(
 
 export function commitVolumeRebind(
   volumeId: number,
-  input: { newRootPath: string; planDigest: string; updateLastAppliedEnvRoot?: boolean }
+  input: {
+    newRootPath: string;
+    waitingRootPath?: string | null;
+    processingRootPath?: string | null;
+    planDigest: string;
+    updateLastAppliedEnvRoot?: boolean;
+    allowPendingDeletionRecovery?: boolean;
+  }
 ): Promise<VolumeRebindCommitResponse> {
   return requestJson<VolumeRebindCommitResponse>(`${BASE}/volumes/${volumeId}/rebind/commit`, {
     method: 'POST',

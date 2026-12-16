@@ -234,4 +234,71 @@ describe('scoped review UI invokes original task instead of asking for JSON',()=
       window.removeEventListener(UPSTREAM_RADAR_UPDATED_EVENT, legacyRadarSpy);
     }
   });
+
+  it('Governance Stage 1: renders missing approvedAds confirmation gate and allows refreshing zero-side-effect failed sessions', async () => {
+    const admissionTarget = { kind: 'admission' as const, planId: 'plan-d01-synth', itemKey: 'item-1' };
+    vi.mocked(api.fetchLocalReviewTarget).mockResolvedValue({
+      target: admissionTarget,
+      creatorId: 17,
+      title: '本项中文作品',
+      eligible: true,
+      reason: null,
+      sessionId: 'review-synthetic'
+    });
+    vi.mocked(api.fetchLocalReviewSession).mockResolvedValue({
+      ...session('ready'),
+      target: admissionTarget,
+      canRefresh: true,
+      inputRootMissing: true,
+      missingApprovedAds: [
+        { relativePath: '492.jpg', size: 1200, mediaType: 'image' },
+        { relativePath: 'readme-ad.txt', size: 120, mediaType: 'other' }
+      ],
+      acknowledgedMissingApprovedAds: []
+    });
+
+    const admissionRoute = '/local-review?kind=admission&planId=plan-d01-synth&itemKey=item-1&creatorId=17';
+    const { wrapper } = await render('&session=review-synthetic', admissionRoute);
+    const missingPanel = wrapper.get('[data-test=review-missing-approved-ads]');
+    expect(missingPanel.text()).toContain('492.jpg');
+    expect(missingPanel.text()).toContain('readme-ad.txt');
+
+    await wrapper.get('[data-test=review-confirm]').trigger('click');
+    const dialog = wrapper.get('[role=dialog]');
+    const executeBtn = dialog.get('[data-test=review-execute]');
+    // Ticking only the main checkbox leaves execute disabled until missing-approved-ads checkbox is also ticked!
+    const checkboxes = dialog.findAll('input[type=checkbox]');
+    expect(checkboxes.length).toBeGreaterThanOrEqual(2);
+    await checkboxes[0]!.setValue(true);
+    expect(executeBtn.attributes('disabled')).toBeDefined();
+
+    await dialog.get('[data-test=review-confirm-missing-ads]').setValue(true);
+    expect(executeBtn.attributes('disabled')).toBeUndefined();
+    await executeBtn.trigger('click');
+    await flushPromises();
+
+    expect(api.executeLocalReview).toHaveBeenCalledWith(
+      'review-synthetic',
+      expect.objectContaining({
+        missingApprovedAdsConfirmed: true,
+        acknowledgedMissingApprovedAds: ['492.jpg', 'readme-ad.txt']
+      })
+    );
+    wrapper.unmount();
+
+    // Zero-side-effect failed session (canRefresh: true) offers "重新检查并重新选择" and calls refreshLocalReviewSession.
+    vi.mocked(api.fetchLocalReviewSession).mockResolvedValue({
+      ...session('failed'),
+      target: admissionTarget,
+      confirmed: true,
+      canRefresh: true,
+      error: '目标目录核对未通过，未移动任何文件'
+    });
+    vi.mocked(api.refreshLocalReviewSession).mockResolvedValue({ ...session('preparing'), target: admissionTarget });
+    const failedView = await render('&session=review-synthetic', admissionRoute);
+    await failedView.wrapper.get('[data-test=review-refresh-failed]').trigger('click');
+    await flushPromises();
+    expect(api.refreshLocalReviewSession).toHaveBeenCalledWith('review-synthetic', expect.any(String));
+    failedView.wrapper.unmount();
+  });
 });

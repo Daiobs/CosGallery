@@ -431,8 +431,10 @@ import {
   upgradeStorageVolumeIdentity,
   type AdminStorageVolumeItem,
   type AdminStorageVolumesResponse,
+  type BatchVolumeRebindCommitResponse,
   type CreatorVolumeRebindCommitResponse,
-  type RebindCandidateItem
+  type RebindCandidateItem,
+  type VolumeRebindCommitResponse
 } from '../../api/storage-volumes';
 import { useAppStore } from '../../stores/app';
 import { useAuthStore } from '../../stores/auth';
@@ -675,12 +677,40 @@ async function handleEditSaved(updated: AdminStorageVolumeItem) {
   notice.value = t('storageVolumes.editModal.savedNotice', { name: updated.displayName });
 }
 
-async function handleRebindCommitted() {
+async function handleRebindCommitted(
+  result?: VolumeRebindCommitResponse | BatchVolumeRebindCommitResponse
+) {
   activeRebindVolume.value = null;
   batchRebindOpen.value = false;
+  notice.value = '';
   await loadVolumes();
   await appStore.fetchStats({ background: true });
   emit('changed');
+
+  if (!result) return;
+  const recoveryReports =
+    'items' in result
+      ? (result.deletionRecoveryReports ?? result.items.map((item) => item.deletionRecovery).filter(Boolean))
+      : result.deletionRecovery
+        ? [result.deletionRecovery]
+        : [];
+  const failedReports = recoveryReports.filter((report) => report && report.hasUnresolvedFailures);
+  if (failedReports.length > 0) {
+    const details = failedReports
+      .flatMap((report) => report?.failureMessages ?? [])
+      .map((msg) => msg.trim())
+      .filter(Boolean)
+      .join('；');
+    const feedback = t('storageVolumes.rebindModal.deletionRecoveryWarning', {
+      details: details || t('storageVolumes.rebindModal.deletionRecoveryFallbackDetail')
+    });
+    error.value = error.value ? `${feedback}；${error.value}` : feedback;
+    return;
+  }
+  const warnings = (result.warnings ?? []).map((item) => item.trim()).filter(Boolean);
+  if (warnings.length > 0) {
+    notice.value = warnings.join('；');
+  }
 }
 
 async function handleCreatorRebindCommitted(result: CreatorVolumeRebindCommitResponse) {

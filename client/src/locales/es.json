@@ -1837,6 +1837,9 @@
       "commit": "Confirmar reasignación",
       "proofLevel": "Nivel de prueba de identidad",
       "zeroImageWrites": "Filas de medios modificadas: 0 (metadatos y caché preservados)",
+      "allowPendingDeletionRecovery": "Confirmo que la ruta anterior está desconectada y el ancla coincide; ejecutar la recuperación de eliminación 2PC pendiente tras la reasignación.",
+      "deletionRecoveryWarning": "Se confirmó la reasignación del volumen, pero la recuperación de eliminación 2PC posterior dejó elementos pendientes; conserve el material de recuperación y revise: {details}",
+      "deletionRecoveryFallbackDetail": "Quedaron operaciones de recuperación de eliminación sin resolver",
       "cancel": "Cerrar"
     },
     "creatorRebindModal": {

@@ -11,13 +11,23 @@ export interface LocalReviewFile {
   preservedAt?: string | null; actionState?: string | null;
 }
 export interface LocalReviewFiles { items: LocalReviewFile[]; total: number; page: number; limit: number }
-export interface LocalReviewExecuteInput { requestKey: string; confirmed: true; note: string; choices: LocalReviewChoice[]; quarantineConfirmed?: boolean }
+export interface LocalReviewMissingApprovedAd { relativePath: string; size: number; kind: 'image' | 'video' | 'other' }
+export interface LocalReviewExecuteInput {
+  requestKey: string; confirmed: true; note: string; choices: LocalReviewChoice[];
+  quarantineConfirmed?: boolean;
+  missingApprovedAdsConfirmed?: boolean;
+  acknowledgedMissingApprovedAds?: string[];
+}
 export interface LocalReviewSession {
   sessionId: string; creatorId: number; target: LocalReviewTarget; title: string;
   status: 'preparing' | 'ready' | 'submitted' | 'running' | 'interrupted' | 'completed' | 'failed';
   totalFiles: number; issueCount: number; error: string | null; confirmed: boolean; choices: LocalReviewChoice[];
   phase: string; message: string; completedFileActions: number; fileActionCount: number;
   previewNeedsRefresh?: boolean;
+  canRefresh?: boolean;
+  missingApprovedAds?: LocalReviewMissingApprovedAd[];
+  inputRootMissing?: boolean;
+  acknowledgedMissingApprovedAds?: string[];
   continuation?: { totalItems: number; completedItems: number; pendingItems: number };
   result: { completed: boolean; message: string; jobId?: number; planId?: string;
     summary?: { images: number; videos: number; retainedOriginals: number; retainedAttachments: number; quarantined: number };

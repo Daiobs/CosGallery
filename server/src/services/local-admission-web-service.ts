@@ -70,6 +70,7 @@ import {
   batchReadUpstreamUnpackProvenance,
   computeWaitingManifestSummaryFromEntries,
   computeWaitingRootKey,
+  isDefiniteNotFoundErrno,
   normalizeWaitingDirLookupKey,
   readUpstreamUnpackProvenance,
   verifyWaitingProvenanceRecord
@@ -267,6 +268,7 @@ export interface AdmissionUnpackedReadySummary {
   dirCount: number;
   staleJobCount: number;
   staleJobIds?: number[];
+  unverifiedJobCount?: number;
   groups: AdmissionUnpackedReadyGroup[];
 }
 
@@ -1008,6 +1010,7 @@ export class LocalAdmissionWebService {
     waitingRoot?: string;
     waitingRootKey?: string;
     pendingSubdirsByParent?: ReadonlyMap<string, string[]>;
+    unreadableParentKeys?: ReadonlySet<string>;
     owningVolumeByCreatorId?: ReadonlyMap<number, number>;
     volSummaryById?: ReadonlyMap<number, { displayName: string }>;
   }): Promise<AdmissionUnpackedReadySummary | undefined> {
@@ -1116,13 +1119,19 @@ export class LocalAdmissionWebService {
     >();
     let staleJobCount = 0;
     const staleJobIds: number[] = [];
+    let unverifiedJobCount = 0;
+    const unreadableParentKeys = options.unreadableParentKeys;
 
     for (const slot of rowsBySlot.values()) {
       if (slot.rows.length > 1) {
         // Multiple unpacked jobs share the same waiting slot: ambiguous, never advertise as verified.
-        // Never treat jobs held by an unfinished confirmed admission plan as stale, and never push
-        // slots whose directory still exists on disk into bulk `staleJobIds`.
+        // Never treat jobs held by an unfinished confirmed admission plan or transiently unreadable parents as stale,
+        // and never push slots whose directory still exists on disk into bulk `staleJobIds`.
         const unprotectedRows = slot.rows.filter((dup) => !protectedAdmissionJobIds.has(Number(dup.id)));
+        if (unreadableParentKeys?.has(slot.pKey)) {
+          unverifiedJobCount += unprotectedRows.length;
+          continue;
+        }
         staleJobCount += unprotectedRows.length;
         const slotParent = parentActualByKey.get(slot.pKey);
         const slotDir = slotParent ? subdirActualByParentKey.get(slot.pKey)?.get(slot.dKey) : undefined;
@@ -1136,6 +1145,12 @@ export class LocalAdmissionWebService {
       if (protectedAdmissionJobIds.has(rowId)) {
         // Job is actively held by an unfinished confirmed admission plan (e.g. moved to gallery,
         // waiting for resume after needs_review/failed): never advertise as stale or dismissible.
+        continue;
+      }
+      if (unreadableParentKeys?.has(slot.pKey)) {
+        // G04: Parent directory encountered transient I/O or permission error during workspace scan —
+        // never misclassify healthy unpacked jobs as stale or dismissible.
+        unverifiedJobCount += 1;
         continue;
       }
       const actualParent = parentActualByKey.get(slot.pKey);
@@ -1154,11 +1169,20 @@ export class LocalAdmissionWebService {
         continue;
       }
 
-      // O(1) directory inode stat (zero fs.readdir) catches same-name replaced directories & switched roots.
-      const dirStat = await fs
-        .lstat(path.join(options.waitingRoot, actualParent, actualDir), { bigint: true })
-        .catch(() => null);
-      if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      // G04: O(1) directory inode stat distinguishing definite absence (ENOENT/ENOTDIR) from transient I/O/permission errors.
+      let dirStat: import('node:fs').BigIntStats | null = null;
+      try {
+        dirStat = await fs.lstat(path.join(options.waitingRoot, actualParent, actualDir), { bigint: true });
+      } catch (err) {
+        if (isDefiniteNotFoundErrno(err)) {
+          staleJobCount += 1;
+          staleJobIds.push(rowId);
+        } else {
+          unverifiedJobCount += 1;
+        }
+        continue;
+      }
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
         staleJobCount += 1;
         staleJobIds.push(rowId);
         continue;
@@ -1234,6 +1258,7 @@ export class LocalAdmissionWebService {
       dirCount,
       staleJobCount,
       staleJobIds,
+      ...(unverifiedJobCount > 0 ? { unverifiedJobCount } : {}),
       groups
     };
   }
@@ -1317,12 +1342,14 @@ export class LocalAdmissionWebService {
     const candidateParentEntries=rawRootEntries
       .filter(entry=>(entry.isDirectory()||entry.isSymbolicLink())&&!reservedDirectory(entry.name))
       .sort((a,b)=>a.name.localeCompare(b.name,'zh-Hans-CN'));
+    const unreadableParentKeys=new Set<string>();
     const inspectedParents=await mapWithConcurrency(
       candidateParentEntries,
       STEP1_DIR_VALIDATION_CONCURRENCY,
       async(entry)=>{
         let reason:string|undefined;
         let pendingSubdirs:string[]|null=null;
+        let transientReadError=false;
         try{
           const parentPath=path.join(root,entry.name);
           const childStat=await fs.lstat(parentPath);
@@ -1336,13 +1363,21 @@ export class LocalAdmissionWebService {
           pendingSubdirs=children
             .filter(child=>(child.isDirectory()||child.isSymbolicLink())&&!reservedDirectory(child.name))
             .map(child=>child.name);
-        }catch(e){reason=message(e);}
-        return {entry,reason,pendingSubdirs};
+        }catch(e){
+          reason=message(e);
+          if(!(e instanceof AdmissionWebError)&&!isDefiniteNotFoundErrno(e)){
+            transientReadError=true;
+          }
+        }
+        return {entry,reason,pendingSubdirs,transientReadError};
       }
     );
     for(const inspected of inspectedParents){
       if(!inspected)continue;
-      const {entry,reason,pendingSubdirs}=inspected;
+      const {entry,reason,pendingSubdirs,transientReadError}=inspected;
+      if(transientReadError){
+        unreadableParentKeys.add(normalizeWaitingDirLookupKey(entry.name));
+      }
       const matchesByCreator=new Map<number,WorkspaceEntry['matches'][number]>();
       const matchedRows=namesByNormalized.get(normalize(entry.name))??[];
       for(const row of matchedRows) {
@@ -1420,6 +1455,7 @@ export class LocalAdmissionWebService {
       waitingRoot:canonicalRoot,
       waitingRootKey:computeWaitingRootKey(canonicalRoot),
       pendingSubdirsByParent,
+      unreadableParentKeys,
       owningVolumeByCreatorId,
       volSummaryById
     });
