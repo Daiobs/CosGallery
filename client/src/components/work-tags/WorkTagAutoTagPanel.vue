@@ -427,7 +427,7 @@ async function handleQuickToggleAlias(tagId: number, alias: WorkTagAliasSummary)
 async function handleClearAutoTags() {
   clearing.value = true;
   try {
-    const res = await clearAutoTaggedWorks({ includeRejected: clearIncludeRejected.value });
+    const res = await clearAutoTaggedWorks({ scope: 'all', includeRejected: clearIncludeRejected.value });
     confirmingClear.value = false;
     preview.value = null;
     previewStale.value = false;

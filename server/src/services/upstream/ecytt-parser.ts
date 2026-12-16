@@ -291,6 +291,17 @@ function parseMediaTokenBody(
   };
 }
 
+export function parseMediaSummary(
+  mediaSummary: string | null | undefined
+): Omit<ParsedMediaTail, 'rawBracket'> | null {
+  if (!mediaSummary) return null;
+  const trimmed = mediaSummary.normalize('NFKC').trim();
+  if (!trimmed) return null;
+  const unwrapped = trimmed.replace(/^[\[【]\s*|\s*[\]】]{1,2}$/gu, '').trim();
+  if (!unwrapped) return null;
+  return parseMediaTokenBody(unwrapped, { allowTypoFallback: true });
+}
+
 export function extractMediaTailBracket(text: string): { strippedText: string; media: ParsedMediaTail | null } {
   const closedMatch = TRAILING_BRACKET_RE.exec(text);
   if (closedMatch) {

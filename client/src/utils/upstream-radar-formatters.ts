@@ -122,7 +122,13 @@ export function formatUpstreamMediaBadge(
 }
 
 export function getUniqueManualLocalWorkId(entry: ReconciledUpstreamEntry): number | null {
-  if (entry.canOneClickConfirm || entry.subKind === 'other_source_only_match') return null;
+  if (
+    entry.canOneClickConfirm ||
+    entry.subKind === 'other_source_only_match' ||
+    entry.subKind === 'source_declaration_changed'
+  ) {
+    return null;
+  }
   if (entry.candidates.length !== 1) return null;
   const sole = entry.candidates[0]!;
   if (!sole.canAssignDirectly || sole.localWorkId === null) return null;

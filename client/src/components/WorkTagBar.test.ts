@@ -234,18 +234,24 @@ describe('WorkTagBar', () => {
     const initialLoad = store.ensureLoaded(false);
     expect(store.loading).toBe(true);
 
-    // Trigger forced reload while initial load is still pending
-    const forcedDuringFlight = store.ensureLoaded(true);
-    await forcedDuringFlight;
+    // Trigger forced reload while initial load is still pending:
+    // G16 ensures the caller awaits the same in-flight promise (including the queued forced pass).
+    let forcedResolved = false;
+    const forcedDuringFlight = store.ensureLoaded(true).then(() => {
+      forcedResolved = true;
+    });
+    await flushPromises();
+    expect(forcedResolved).toBe(false);
 
     resolveFirst({
       items: [staleDef],
       pinnedItems: [staleDef],
       countsByNamespace: { ip: 0, character: 0, costume: 1, theme: 0, general: 0 }
     });
-    await initialLoad;
+    await Promise.all([initialLoad, forcedDuringFlight]);
     await flushPromises();
 
+    expect(forcedResolved).toBe(true);
     expect(fetchWorkTags).toHaveBeenCalledTimes(2);
     expect(store.items[0]?.workCount).toBe(2);
     expect(store.loading).toBe(false);

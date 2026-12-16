@@ -46,6 +46,7 @@ vi.mock('../api/gallery', async (importOriginal) => {
 import SmartCollectionsView from './SmartCollectionsView.vue';
 import SmartCollectionDetailView from './SmartCollectionDetailView.vue';
 import ExploreView from './ExploreView.vue';
+import SmartCollectionEditorModal from '../components/smart-collections/SmartCollectionEditorModal.vue';
 import {
   createSmartCollection,
   deleteSmartCollection,
@@ -680,6 +681,349 @@ describe('Wave 1B PR-3: SmartCollectionsView, SmartCollectionDetailView & Explor
     expect(wrapper.find('[data-test="sc-detail-load-error"]').exists()).toBe(false);
 
     wrapper.unmount();
+  });
+
+  it('G16: workTagsStore.ensureLoaded awaits in-flight fetch, handles reset isolation, and ExploreView blocks silent widening on pending/failed/missing tags', async () => {
+    // 1. Concurrent ensureLoaded callers await the same in-flight fetchWorkTags request
+    let resolveTags!: (value: {
+      items: WorkTagDefinitionSummary[];
+      pinnedItems: WorkTagDefinitionSummary[];
+      countsByNamespace: Record<'ip' | 'character' | 'costume' | 'theme' | 'general', number>;
+    }) => void;
+    const deferred = new Promise<{
+      items: WorkTagDefinitionSummary[];
+      pinnedItems: WorkTagDefinitionSummary[];
+      countsByNamespace: Record<'ip' | 'character' | 'costume' | 'theme' | 'general', number>;
+    }>((resolve) => {
+      resolveTags = resolve;
+    });
+    vi.mocked(fetchWorkTags).mockReturnValueOnce(deferred);
+
+    const store = useWorkTagsStore();
+    let firstDone = false;
+    let secondDone = false;
+    const p1 = store.ensureLoaded().then(() => {
+      firstDone = true;
+    });
+    const p2 = store.ensureLoaded().then(() => {
+      secondDone = true;
+    });
+    await flushPromises();
+    expect(fetchWorkTags).toHaveBeenCalledTimes(1);
+    expect(firstDone).toBe(false);
+    expect(secondDone).toBe(false);
+
+    resolveTags({
+      items: [starlightTag, draftTag],
+      pinnedItems: [starlightTag],
+      countsByNamespace: { ip: 0, character: 0, costume: 0, theme: 1, general: 1 }
+    });
+    await Promise.all([p1, p2]);
+    expect(firstDone).toBe(true);
+    expect(secondDone).toBe(true);
+    expect(store.bySlug.get('theme:starlight')?.id).toBe(11);
+
+    // 1b. [P3] Calling store.reset() WHILE an ensureLoaded request is still in flight drops stale data & isolates new load
+    store.reset();
+    let resolveStale!: typeof resolveTags;
+    let resolveFresh!: typeof resolveTags;
+    const staleDeferred = new Promise<Parameters<typeof resolveTags>[0]>((resolve) => {
+      resolveStale = resolve;
+    });
+    const freshDeferred = new Promise<Parameters<typeof resolveTags>[0]>((resolve) => {
+      resolveFresh = resolve;
+    });
+    vi.mocked(fetchWorkTags).mockReturnValueOnce(staleDeferred).mockReturnValueOnce(freshDeferred);
+    const staleLoad = store.ensureLoaded();
+    await flushPromises();
+    store.reset();
+    const freshLoad = store.ensureLoaded();
+    await flushPromises();
+    resolveStale({
+      items: [draftTag],
+      pinnedItems: [draftTag],
+      countsByNamespace: { ip: 0, character: 0, costume: 0, theme: 0, general: 1 }
+    });
+    await staleLoad;
+    expect(store.items).toEqual([]);
+    expect(store.loaded).toBe(false);
+    resolveFresh({
+      items: [starlightTag],
+      pinnedItems: [starlightTag],
+      countsByNamespace: { ip: 0, character: 0, costume: 0, theme: 1, general: 0 }
+    });
+    await freshLoad;
+    expect(store.loaded).toBe(true);
+    expect(store.items.map((item) => item.slug)).toEqual(['theme:starlight']);
+
+    // 2. ExploreView waits for in-flight dictionary fetch before opening SmartCollectionEditorModal (0 dropped include/exclude conditions)
+    store.reset();
+    let resolveExploreTags!: typeof resolveTags;
+    const exploreDeferred = new Promise<Parameters<typeof resolveTags>[0]>((resolve) => {
+      resolveExploreTags = resolve;
+    });
+    vi.mocked(fetchWorkTags).mockReturnValueOnce(exploreDeferred);
+
+    const authStore = useAuthStore();
+    authStore.$patch({
+      ready: true,
+      authenticated: true,
+      role: 'admin',
+      capabilities: {
+        canManageLibrary: true,
+        canDeleteMedia: true,
+        canAccessSettings: true,
+        canUseSharedLikes: true,
+        canUseLocalFavorites: false,
+        canUseSharedCollections: true,
+        canUseLocalCollections: false
+      }
+    });
+    vi.mocked(previewSmartCollectionFilter).mockResolvedValue({
+      itemCount: 2,
+      emptyRule: false,
+      previewImages: [],
+      filter: { tagAll: [11], tagExclude: [12], contentRating: 'R18' }
+    });
+
+    const router = makeRouter();
+    await router.push('/explore?tags=theme:starlight&tagExclude=general:draft&rating=R18');
+    await router.isReady();
+
+    const exploreWrapper = mount(ExploreView, {
+      global: { plugins: [router] }
+    });
+    await flushPromises();
+
+    // Click "Save as Smart Collection" while fetchWorkTags is STILL pending
+    await exploreWrapper.get('[data-test="explore-save-smart-collection"]').trigger('click');
+    await flushPromises();
+    expect(exploreWrapper.find('[data-test="smart-collection-editor-modal"]').exists()).toBe(false);
+
+    // Resolve dictionary -> modal opens with full tagAll + tagExclude intact
+    resolveExploreTags({
+      items: [starlightTag, draftTag],
+      pinnedItems: [starlightTag],
+      countsByNamespace: { ip: 0, character: 0, costume: 0, theme: 1, general: 1 }
+    });
+    await flushPromises();
+    expect(exploreWrapper.find('[data-test="smart-collection-editor-modal"]').exists()).toBe(true);
+    expect(exploreWrapper.get('[data-test="smart-collection-editor-modal"]').text()).toContain('Starlight');
+    expect(exploreWrapper.get('[data-test="smart-collection-editor-modal"]').text()).toContain('Draft');
+    exploreWrapper.unmount();
+
+    // 3. ExploreView blocks save and shows alert when tag dictionary fetch fails
+    store.reset();
+    vi.mocked(fetchWorkTags).mockRejectedValue(new Error('Dictionary offline'));
+    const failRouter = makeRouter();
+    await failRouter.push('/explore?tags=theme:starlight&rating=R18');
+    await failRouter.isReady();
+    const failWrapper = mount(ExploreView, { global: { plugins: [failRouter] } });
+    await flushPromises();
+    await failWrapper.get('[data-test="explore-save-smart-collection"]').trigger('click');
+    await flushPromises();
+    expect(failWrapper.find('[data-test="smart-collection-editor-modal"]').exists()).toBe(false);
+    expect(failWrapper.get('[data-test="explore-smart-collection-error"]').attributes('role')).toBe('alert');
+    expect(createSmartCollection).not.toHaveBeenCalled();
+    failWrapper.unmount();
+
+    // 4. ExploreView blocks save and names missing tag slug when URL references a deleted exclude tag
+    store.reset();
+    vi.mocked(fetchWorkTags).mockResolvedValue({
+      items: [starlightTag],
+      pinnedItems: [starlightTag],
+      countsByNamespace: { ip: 0, character: 0, costume: 0, theme: 1, general: 0 }
+    });
+    const missingRouter = makeRouter();
+    await missingRouter.push('/explore?tags=theme:starlight&tagExclude=general:deleted-tag&rating=R18');
+    await missingRouter.isReady();
+    const missingWrapper = mount(ExploreView, { global: { plugins: [missingRouter] } });
+    await flushPromises();
+    await missingWrapper.get('[data-test="explore-save-smart-collection"]').trigger('click');
+    await flushPromises();
+    expect(missingWrapper.find('[data-test="smart-collection-editor-modal"]').exists()).toBe(false);
+    expect(missingWrapper.get('[data-test="explore-smart-collection-error"]').text()).toContain('general:deleted-tag');
+    expect(createSmartCollection).not.toHaveBeenCalled();
+    missingWrapper.unmount();
+
+    // 5. [P2-R2-1] Stale workTagsStore.error left after a failed force-refresh retries when network recovers instead of deadlocking
+    store.reset();
+    vi.mocked(fetchWorkTags).mockResolvedValueOnce({
+      items: [starlightTag, draftTag],
+      pinnedItems: [starlightTag],
+      countsByNamespace: { ip: 0, character: 0, costume: 0, theme: 1, general: 1 }
+    });
+    await store.ensureLoaded();
+    expect(store.loaded).toBe(true);
+    vi.mocked(fetchWorkTags).mockRejectedValueOnce(new Error('Transient refresh failure'));
+    await store.ensureLoaded(true);
+    expect(store.loaded).toBe(true);
+    expect(store.error).toContain('Transient refresh failure');
+
+    // Network recovers on next force refresh triggered by clicking "Save as Smart Collection"
+    vi.mocked(fetchWorkTags).mockResolvedValueOnce({
+      items: [starlightTag, draftTag],
+      pinnedItems: [starlightTag],
+      countsByNamespace: { ip: 0, character: 0, costume: 0, theme: 1, general: 1 }
+    });
+    const recoverRouter = makeRouter();
+    await recoverRouter.push('/explore?tags=theme:starlight&rating=R18');
+    await recoverRouter.isReady();
+    const recoverWrapper = mount(ExploreView, { global: { plugins: [recoverRouter] } });
+    await flushPromises();
+    await recoverWrapper.get('[data-test="explore-save-smart-collection"]').trigger('click');
+    await flushPromises();
+    expect(store.error).toBeNull();
+    expect(recoverWrapper.find('[data-test="explore-smart-collection-error"]').exists()).toBe(false);
+    expect(recoverWrapper.find('[data-test="smart-collection-editor-modal"]').exists()).toBe(true);
+    recoverWrapper.unmount();
+  });
+
+  it('G16 & G17: SmartCollectionEditorModal blocks saving unresolved tag IDs, closes on target switch without overwriting B with A, and preserves same-ID refresh edits', async () => {
+    vi.mocked(fetchWorkTags).mockResolvedValue({
+      items: [starlightTag],
+      pinnedItems: [starlightTag],
+      countsByNamespace: { ip: 0, character: 0, costume: 0, theme: 1, general: 0 }
+    });
+    vi.mocked(previewSmartCollectionFilter).mockResolvedValue({
+      itemCount: 1,
+      emptyRule: false,
+      previewImages: [],
+      filter: { tagAll: [11] }
+    });
+
+    const scA: SmartCollectionSummary = {
+      ...sampleSc1,
+      id: 1,
+      slug: 'alpha-set',
+      name: 'Alpha Set',
+      filter: { tagAll: [11], contentRating: 'R18' },
+      resolvedTags: [{ id: 11, namespace: 'theme', slug: 'theme:starlight', displayName: 'Starlight' }]
+    };
+    const scB: SmartCollectionSummary = {
+      ...sampleSc1,
+      id: 2,
+      slug: 'beta-set',
+      name: 'Beta Set',
+      filter: { hasVideo: true },
+      resolvedTags: []
+    };
+
+    // 1. Direct modal: unresolved tag ID (12 missing from loaded dictionary) shows alert & disables submit
+    const missingModal = mount(SmartCollectionEditorModal, {
+      props: { open: true, collection: sampleSc1 }
+    });
+    await flushPromises();
+    expect(missingModal.find('[data-test="sc-editor-unresolved-tags-error"]').exists()).toBe(true);
+    expect((missingModal.get('[data-test="sc-editor-submit"]').element as HTMLButtonElement).disabled).toBe(true);
+    missingModal.unmount();
+
+    // 2. Direct modal: switching target collection A -> B while open emits close & refuses submitting A onto B
+    const switchModal = mount(SmartCollectionEditorModal, {
+      props: { open: true, collection: scA }
+    });
+    await flushPromises();
+    await switchModal.get('[data-test="sc-editor-name"]').setValue('Edited Alpha');
+    // Same-ID object refresh must NOT emit close or wipe user edits
+    await switchModal.setProps({ collection: { ...scA } });
+    await flushPromises();
+    expect(switchModal.emitted('close')).toBeUndefined();
+    expect((switchModal.get('[data-test="sc-editor-name"]').element as HTMLInputElement).value).toBe('Edited Alpha');
+
+    // Switching to different collection ID emits close and blocks submit
+    await switchModal.setProps({ collection: scB });
+    await flushPromises();
+    expect(switchModal.emitted('close')).toHaveLength(1);
+    expect((switchModal.get('[data-test="sc-editor-submit"]').element as HTMLButtonElement).disabled).toBe(true);
+    await switchModal.get('[data-test="sc-editor-submit"]').trigger('click');
+    await flushPromises();
+    expect(updateSmartCollection).not.toHaveBeenCalled();
+    expect(createSmartCollection).not.toHaveBeenCalled();
+    switchModal.unmount();
+
+    // 3. SmartCollectionDetailView route reuse (alpha-set -> beta-set) closes open editor & ignores stale in-flight save
+    let resolveUpdateA!: (value: { collection: SmartCollectionSummary }) => void;
+    vi.mocked(updateSmartCollection).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveUpdateA = resolve;
+        })
+    );
+    vi.mocked(fetchSmartCollectionPosts).mockImplementation(async (slug) => ({
+      collection: slug === 'alpha-set' ? scA : scB,
+      items: [sampleFeedItem],
+      page: 1,
+      limit: 36,
+      total: 1,
+      hasMore: false
+    }));
+
+    const router = makeRouter();
+    await router.push('/smart-collections/alpha-set');
+    await router.isReady();
+    const detailWrapper = mount(SmartCollectionDetailView, {
+      props: { slug: 'alpha-set' },
+      global: { plugins: [router] }
+    });
+    await flushPromises();
+
+    // Open editor on A
+    await detailWrapper.get('[data-test="sc-detail-edit"]').trigger('click');
+    await flushPromises();
+    expect(detailWrapper.find('[data-test="smart-collection-editor-modal"]').exists()).toBe(true);
+
+    // Route switches to beta-set while editor is open -> closes immediately
+    await detailWrapper.setProps({ slug: 'beta-set' });
+    await flushPromises();
+    expect(detailWrapper.find('[data-test="smart-collection-editor-modal"]').exists()).toBe(false);
+    expect(detailWrapper.text()).toContain('Beta Set');
+    expect(updateSmartCollection).not.toHaveBeenCalled();
+
+    // Switch back to alpha-set, trigger in-flight save on A, switch to beta-set and REOPEN B's editor BEFORE A resolves
+    await detailWrapper.setProps({ slug: 'alpha-set' });
+    await flushPromises();
+    await detailWrapper.get('[data-test="sc-detail-edit"]').trigger('click');
+    await flushPromises();
+    await detailWrapper.get('[data-test="sc-editor-submit"]').trigger('click');
+    await flushPromises();
+    await detailWrapper.setProps({ slug: 'beta-set' });
+    await flushPromises();
+    // Reopen B's editor while A's save is STILL in flight: B's submit button MUST NOT be locked!
+    await detailWrapper.get('[data-test="sc-detail-edit"]').trigger('click');
+    await flushPromises();
+    expect(detailWrapper.find('[data-test="smart-collection-editor-modal"]').exists()).toBe(true);
+    expect((detailWrapper.get('[data-test="sc-editor-submit"]').element as HTMLButtonElement).disabled).toBe(false);
+    // Late resolution of A MUST NOT close B's open editor or overwrite B's view
+    resolveUpdateA({ collection: { ...scA, name: 'Saved Alpha Late' } });
+    await flushPromises();
+    expect(detailWrapper.find('[data-test="smart-collection-editor-modal"]').exists()).toBe(true);
+    expect(detailWrapper.text()).toContain('Beta Set');
+    expect(detailWrapper.text()).not.toContain('Saved Alpha Late');
+
+    // Late rejection of A while B's editor is reopened MUST NOT leak A's error into B's editor
+    let rejectUpdateA!: (err: Error) => void;
+    vi.mocked(updateSmartCollection).mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectUpdateA = reject;
+        })
+    );
+    await detailWrapper.setProps({ slug: 'alpha-set' });
+    await flushPromises();
+    await detailWrapper.get('[data-test="sc-detail-edit"]').trigger('click');
+    await flushPromises();
+    await detailWrapper.get('[data-test="sc-editor-submit"]').trigger('click');
+    await flushPromises();
+    await detailWrapper.setProps({ slug: 'beta-set' });
+    await flushPromises();
+    await detailWrapper.get('[data-test="sc-detail-edit"]').trigger('click');
+    await flushPromises();
+    rejectUpdateA(new Error('Stale Alpha Save Error'));
+    await flushPromises();
+    expect(detailWrapper.find('[data-test="smart-collection-editor-modal"]').exists()).toBe(true);
+    expect(detailWrapper.get('[data-test="smart-collection-editor-modal"]').text()).not.toContain('Stale Alpha Save Error');
+
+    detailWrapper.unmount();
   });
 
   it('keeps en/zh/es locale keys 100% in parity', () => {

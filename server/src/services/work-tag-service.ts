@@ -349,7 +349,7 @@ export class WorkTagService {
     options: { includeAdminFields?: boolean } = {}
   ): Map<number, WorkTagAliasSummary[]> {
     const map = new Map<number, WorkTagAliasSummary[]>();
-    if (!this.hasTables()) {
+    if (!this.hasTables() || (tagIds !== undefined && tagIds.length === 0)) {
       return map;
     }
     const includeAdminFields = options.includeAdminFields ?? true;
@@ -411,7 +411,7 @@ export class WorkTagService {
       slug: row.slug,
       displayName: row.display_name,
       normalizedName: row.normalized_name,
-      impliedTagId: impliedId,
+      impliedTagId: implied ? impliedId : null,
       impliedTagSlug: implied?.slug ?? null,
       impliedTagDisplayName: implied?.display_name ?? null,
       isPinned: Number(row.is_pinned) === 1,
@@ -451,6 +451,7 @@ export class WorkTagService {
     }
 
     const includeAdminFields = options.includeAdminFields ?? true;
+    const includeEmpty = includeAdminFields ? (options.includeEmpty ?? true) : false;
     const rows = this.db
       .prepare(
         `SELECT id, namespace, slug, display_name, normalized_name, implied_tag_id,
@@ -460,11 +461,19 @@ export class WorkTagService {
       )
       .all() as unknown as TagDefRow[];
 
-    const byId = new Map<number, TagDefRow>(rows.map((row) => [Number(row.id), row]));
     const workCounts = this.buildVisibleWorkCountsByTagId();
-    const aliasesByTagId = this.loadAliasesByTagId(undefined, { includeAdminFields });
+    const visibleRows = includeEmpty
+      ? rows
+      : rows.filter((row) => (workCounts.get(Number(row.id)) ?? 0) > 0);
+    const byId = new Map<number, TagDefRow>(visibleRows.map((row) => [Number(row.id), row]));
+    const aliasesByTagId = includeEmpty
+      ? this.loadAliasesByTagId(undefined, { includeAdminFields })
+      : this.loadAliasesByTagId(
+          visibleRows.map((row) => Number(row.id)),
+          { includeAdminFields }
+        );
 
-    const allSummaries = rows.map((row) =>
+    const allSummaries = visibleRows.map((row) =>
       this.mapDefinitionRow(row, byId, workCounts, aliasesByTagId, includeAdminFields)
     );
     for (const item of allSummaries) {
@@ -482,16 +491,12 @@ export class WorkTagService {
       );
 
     const normalizedQuery = options.q ? normalizeWorkTagText(options.q) : '';
-    const includeEmpty = options.includeEmpty ?? true;
 
     const filtered = allSummaries.filter((item) => {
       if (options.namespace && item.namespace !== options.namespace) {
         return false;
       }
       if (options.pinnedOnly && !item.isPinned) {
-        return false;
-      }
-      if (!includeEmpty && item.workCount <= 0) {
         return false;
       }
       if (normalizedQuery.length > 0) {
@@ -820,7 +825,14 @@ export class WorkTagService {
       const id = Number(inserted.lastInsertRowid);
 
       if (needsFallbackSlug) {
-        const fallbackSlug = buildFallbackWorkTagSlug(input.namespace, id);
+        const baseFallback = buildFallbackWorkTagSlug(input.namespace, id);
+        let fallbackSlug = baseFallback;
+        let suffix = 2;
+        const checkSlug = this.db.prepare('SELECT 1 FROM work_tag_definitions WHERE slug = ? AND id <> ?');
+        while (checkSlug.get(fallbackSlug, id)) {
+          fallbackSlug = `${baseFallback}-${suffix}`;
+          suffix += 1;
+        }
         this.db.prepare('UPDATE work_tag_definitions SET slug = ? WHERE id = ?').run(fallbackSlug, id);
       }
 
@@ -1155,6 +1167,9 @@ export class WorkTagService {
       let migratedAliases = 0;
       for (const alias of sourceAliases) {
         if (alias.normalized_alias === target.normalized_name) {
+          continue;
+        }
+        if (!keepSourceNameAsAlias && alias.normalized_alias === source.normalized_name) {
           continue;
         }
         const res = insertAlias.run(

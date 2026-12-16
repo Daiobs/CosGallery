@@ -775,12 +775,13 @@ describe('M1: SafeArchiveUnpacker, UpstreamPasswordVault, archive-safety & four-
     // 2) Recycle path: mark job ingested, warm UpstreamRadarService.getSummary cache, then verify recycle invalidates cache
     db.prepare("UPDATE upstream_unpack_jobs SET status = 'ingested', cleanup_status = 'pending' WHERE id = ?").run(okJob.id);
     const radar = new UpstreamRadarService(db);
-    const overviewSpy = vi.spyOn(radar, 'getOverview');
+    const listSourcesSpy = vi.spyOn(radar, 'listSources');
     radar.getSummary(60_000);
-    expect(overviewSpy).toHaveBeenCalledTimes(1);
-    // Warm cache hit does not re-call getOverview
+    expect(listSourcesSpy).toHaveBeenCalled();
+    const callsAfterFirst = listSourcesSpy.mock.calls.length;
+    // Warm cache hit does not re-evaluate sources/overview
     radar.getSummary(60_000);
-    expect(overviewSpy).toHaveBeenCalledTimes(1);
+    expect(listSourcesSpy).toHaveBeenCalledTimes(callsAfterFirst);
 
     const recycledJob = await unpacker.recycleCompletedJobSource(okJob.id);
     expect(recycledJob.cleanupStatus).toBe('recycled');
@@ -788,8 +789,8 @@ describe('M1: SafeArchiveUnpacker, UpstreamPasswordVault, archive-safety & four-
 
     // After recycleCompletedJobSource(), cache must be invalidated so getSummary re-evaluates
     radar.getSummary(60_000);
-    expect(overviewSpy).toHaveBeenCalledTimes(2);
-    overviewSpy.mockRestore();
+    expect(listSourcesSpy.mock.calls.length).toBeGreaterThan(callsAfterFirst);
+    listSourcesSpy.mockRestore();
   });
 
   it('Round 3 P1-2: closes TOCTOU race between unpack stability wait and concurrent task/batch cancel, while blocking cancel once unpacking starts', async () => {

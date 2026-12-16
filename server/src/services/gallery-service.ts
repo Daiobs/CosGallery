@@ -28,7 +28,7 @@ import { derivativeVersion as buildDerivativeVersion, imageDerivativeVersion } f
 import { isPublishedDerivativeFile } from '../utils/derivative-spec.js';
 import { appConfig } from '../config/env.js';
 import { databaseManager, runInWriteTransaction } from '../db/database.js';
-import { tableExists } from '../db/schema-compat.js';
+import { tableExists, tableHasColumn } from '../db/schema-compat.js';
 import { requireCurrentTarget, targetChanged, type LegacyPostTarget } from '../db/legacy-post-removal.js';
 import { PRIMARY_VOLUME_ID } from '../db/storage-volume-bootstrap.js';
 import { getGalleryStatistics } from '../db/gallery-statistics-repository.js';
@@ -2037,58 +2037,105 @@ export const galleryService = {
   ) {
     if (!storageService.getState().libraryAvailable || !canonicalCreatorGalleryRepository.ownsVisiblePost(id, postId)) return null;
     const includeAdminFields = options.includeAdminFields ?? true;
-    const detail = this.getImageDetail(postId, mediaType, { includeAdminFields });
-    if (!detail) return null;
+    const rawDetail = this.getImageDetail(postId, mediaType, { includeAdminFields, skipWorkIdentity: true });
+    if (!rawDetail) return null;
+    const {
+      resolvedWorkId: _discardResolvedWorkId,
+      resolvedCreatorId: _discardResolvedCreatorId,
+      workTags: _discardWorkTags,
+      ...baseDetail
+    } = rawDetail as typeof rawDetail & {
+      resolvedWorkId?: number;
+      resolvedCreatorId?: number;
+      workTags?: unknown;
+    };
+
     let canonicalWorkId: number | null = null;
+    let hasExplicitAssociation = false;
     try {
-      const hasRemovalsTable = tableExists(databaseManager.connection, 'work_removals');
+      const conn = databaseManager.connection;
+      const hasRemovalsTable = tableExists(conn, 'work_removals');
+      const hasVolumeId =
+        tableHasColumn(conn, 'folders', 'volume_id') &&
+        tableHasColumn(conn, 'archive_catalog_local_creator_folders', 'volume_id');
       const hasRemovalExpr = hasRemovalsTable
-        ? 'EXISTS (SELECT 1 FROM work_removals wr WHERE wr.work_id = w.id)'
+        ? 'CASE WHEN lw.work_id IS NOT NULL AND EXISTS (SELECT 1 FROM work_removals wr WHERE wr.work_id = lw.work_id) THEN 1 ELSE 0 END'
         : '0';
-      const workRows = databaseManager.connection
+      const explicitRows = conn
         .prepare(
-          `SELECT lw.work_id AS workId,
-                  w.creator_id AS workCreatorId,
+          `SELECT lw.id AS localWorkId,
+                  lw.work_id AS workId,
+                  lw.is_active AS localWorkActive,
                   lw.match_status AS localWorkMatchStatus,
+                  w.creator_id AS workCreatorId,
                   f.creator_id AS folderCreatorId,
                   f.is_active AS folderActive,
                   f.match_status AS folderMatchStatus,
+                  f.gallery_folder_id AS galleryFolderId,
+                  p.folder_id AS postFolderId,
+                  pf.role AS postFolderRole,
+                  ${hasVolumeId ? 'f.volume_id AS folderVolumeId, pf.volume_id AS postFolderVolumeId,' : ''}
                   ${hasRemovalExpr} AS hasRemoval
            FROM archive_catalog_local_works lw
-           JOIN archive_catalog_works w ON w.id = lw.work_id
-           JOIN archive_catalog_local_creator_folders f ON f.id = lw.local_creator_folder_id
-           WHERE lw.post_id = ? AND lw.is_active = 1 AND lw.work_id IS NOT NULL
+           JOIN posts p ON p.id = lw.post_id
+           JOIN folders pf ON pf.id = p.folder_id
+           LEFT JOIN archive_catalog_works w ON w.id = lw.work_id
+           LEFT JOIN archive_catalog_local_creator_folders f ON f.id = lw.local_creator_folder_id
+           WHERE lw.post_id = ?
            LIMIT 2`
         )
         .all(postId) as Array<{
-        workId: number;
-        workCreatorId: number;
+        localWorkId: number;
+        workId: number | null;
+        localWorkActive: number;
         localWorkMatchStatus: string;
-        folderCreatorId: number;
-        folderActive: number;
-        folderMatchStatus: string;
+        workCreatorId: number | null;
+        folderCreatorId: number | null;
+        folderActive: number | null;
+        folderMatchStatus: string | null;
+        galleryFolderId: number | null;
+        postFolderId: number;
+        postFolderRole: string;
+        folderVolumeId?: number | null;
+        postFolderVolumeId?: number | null;
         hasRemoval: number;
       }>;
-      if (workRows.length === 1) {
-        const row = workRows[0]!;
-        if (
-          Number.isInteger(row.workId) &&
-          row.workId > 0 &&
-          Number(row.workCreatorId) === id &&
-          Number(row.folderCreatorId) === id &&
-          Number(row.folderActive) === 1 &&
-          row.folderMatchStatus === 'matched' &&
-          row.localWorkMatchStatus === 'matched' &&
-          Number(row.hasRemoval) === 0
-        ) {
-          canonicalWorkId = row.workId;
+      if (explicitRows.length > 0) {
+        hasExplicitAssociation = true;
+        if (explicitRows.length === 1) {
+          const row = explicitRows[0]!;
+          const volumeMatches = !hasVolumeId || Number(row.folderVolumeId) === Number(row.postFolderVolumeId);
+          if (
+            row.workId !== null &&
+            Number.isInteger(row.workId) &&
+            row.workId > 0 &&
+            Number(row.localWorkActive) === 1 &&
+            row.localWorkMatchStatus === 'matched' &&
+            Number(row.workCreatorId) === id &&
+            Number(row.folderCreatorId) === id &&
+            Number(row.folderActive) === 1 &&
+            row.folderMatchStatus === 'matched' &&
+            row.galleryFolderId !== null &&
+            Number(row.galleryFolderId) === Number(row.postFolderId) &&
+            row.postFolderRole === 'normal' &&
+            volumeMatches &&
+            Number(row.hasRemoval) === 0
+          ) {
+            canonicalWorkId = row.workId;
+          }
         }
       }
     } catch {
       canonicalWorkId = null;
+      hasExplicitAssociation = true;
     }
+
+    // Single final verified resolution:
+    // - If an explicit `lw.post_id` row exists and fails verification, halt tag editing (`resolvedWorkId = null`)
+    //   without leaking any earlier resolution or falling back to legacy path projection.
+    // - If no explicit `lw.post_id` row exists (valid legacy `post_id IS NULL` direct link), resolve once via projection.
     let resolvedWorkId: number | null = canonicalWorkId;
-    if (resolvedWorkId === null) {
+    if (!hasExplicitAssociation && resolvedWorkId === null) {
       const identity = workTagService.resolvePostWorkIdentity(postId);
       if (identity && identity.creatorId === id) {
         resolvedWorkId = identity.workId;
@@ -2099,13 +2146,12 @@ export const galleryService = {
         ? workTagService.getTagsForWork(resolvedWorkId, { includeAdminFields }).activeTags
         : [];
     return {
-      ...detail,
+      ...baseDetail,
       ...(canonicalWorkId !== null ? { canonicalWorkId } : {}),
       canonicalWorkRemovable: canonicalWorkId !== null,
-      ...(resolvedWorkId !== null ? { resolvedWorkId } : {}),
-      resolvedCreatorId: id,
+      ...(resolvedWorkId !== null ? { resolvedWorkId, resolvedCreatorId: id } : {}),
       workTags,
-      sortTimestamp: canonicalCreatorGalleryRepository.effectiveSortTimestamp(postId) ?? detail.sortTimestamp
+      sortTimestamp: canonicalCreatorGalleryRepository.effectiveSortTimestamp(postId) ?? baseDetail.sortTimestamp
     };
   },
 
@@ -2790,7 +2836,7 @@ export const galleryService = {
   getImageDetail(
     id: number,
     mediaType?: MediaType,
-    options: { isLegacyImageAlias?: boolean; includeAdminFields?: boolean } = {}
+    options: { isLegacyImageAlias?: boolean; includeAdminFields?: boolean; skipWorkIdentity?: boolean } = {}
   ) {
     if (!storageService.getState().libraryAvailable) {
       return null;
@@ -2820,6 +2866,9 @@ export const galleryService = {
     }
 
     const mapped = mapImageDetail(detail);
+    if (options.skipWorkIdentity) {
+      return mapped;
+    }
     const identity = workTagService.resolvePostWorkIdentity(post.id);
     if (!identity) {
       return mapped;

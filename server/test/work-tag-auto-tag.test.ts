@@ -375,6 +375,33 @@ describe('Wave 1B PR-2: Auto-tagging engine, sanitized dictionary, alias/merge &
       expect(selfAlias!.isEnabled).toBe(false);
       expect(autoService.previewAutoTag({ workIds: [102] }).totalNewAssignments).toBe(0);
 
+      // Attach `dress` to a visible work (work 101) so non-admin §8.4 zero-work filtering still exposes it for alias redaction checks.
+      const now = '2026-12-15T00:00:00.000Z';
+      db.prepare(
+        `INSERT INTO folders (id, name, slug, folder_path, role, volume_id, created_at, updated_at)
+         VALUES (10, 'Synth Maid Studio', 'synth-maid-studio', 'Synth Maid Studio', 'normal', 1, ?, ?)`
+      ).run(now, now);
+      db.prepare(
+        `INSERT INTO posts (id, folder_id, source_path, post_type, content_rating, caption, sort_timestamp, is_deleted, is_trashed, created_at, updated_at)
+         VALUES (1001, 10, 'Synth Maid Studio/Set101', 'carousel', 'R15', 'Set 101', 1700000000, 0, 0, ?, ?)`
+      ).run(now, now);
+      db.prepare(
+        `INSERT INTO images (id, folder_id, filename, extension, relative_path, absolute_path, file_size, width, height, media_type, mime_type, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp, thumbnail_path, preview_path, is_deleted, is_trashed, created_at, updated_at)
+         VALUES (10001, 10, '001.jpg', '.jpg', 'Synth Maid Studio/Set101/001.jpg', '/lib/Synth Maid Studio/Set101/001.jpg', 1024, 800, 1200, 'image', 'image/jpeg', 'fp-10001', 1700000000000, ?, 1700000000, 't/10001.webp', 'p/10001.webp', 0, 0, ?, ?)`
+      ).run(now, now, now);
+      db.prepare(`INSERT INTO post_items (post_id, image_id, position) VALUES (1001, 10001, 1)`).run();
+      db.prepare(
+        `INSERT INTO archive_catalog_local_creator_folders
+         (id, root_path, relative_path, absolute_path, folder_name, creator_id, gallery_folder_id, volume_id, match_status, is_active, scanned_at, created_at, updated_at)
+         VALUES (10, '/lib', 'Synth Maid Studio', '/lib/Synth Maid Studio', 'Synth Maid Studio', 1, 10, 1, 'matched', 1, ?, ?, ?)`
+      ).run(now, now, now);
+      db.prepare(
+        `INSERT INTO archive_catalog_local_works
+         (id, local_creator_folder_id, relative_path, absolute_path, folder_name, work_id, post_id, match_status, is_active, image_count, video_count, scanned_at, created_at, updated_at)
+         VALUES (10, 10, 'Set101', '/lib/Synth Maid Studio/Set101', 'Set101', 101, 1001, 'matched', 1, 1, 0, ?, ?, ?)`
+      ).run(now, now, now);
+      tagService.attachTagsToWork(101, { tagIds: [dress.id] });
+
       // Non-admin listDefinitions hides self-override alias so no duplicate pill leaks to public viewers
       const publicDef = tagService.listDefinitions({ includeAdminFields: false }).items.find((t) => t.id === dress.id)!;
       expect(publicDef.aliases.map((a) => a.alias)).toEqual(['晚礼服']);
@@ -466,7 +493,7 @@ describe('Wave 1B PR-2: Auto-tagging engine, sanitized dictionary, alias/merge &
       expect(exec2.insertedCount).toBe(0);
 
       // 3. Clear Auto-Tags deletes ONLY source='rule_title' & preserves manual AND rejected by default
-      const cleared = autoService.clearAutoTags({});
+      const cleared = autoService.clearAutoTags({ scope: 'all' });
       expect(cleared.deletedCount).toBe(exec.insertedCount);
       expect(cleared.includeRejected).toBe(false);
       const afterClear = tagService.getTagsForWork(101, { includeRejected: true, includeAdminFields: true });
@@ -474,7 +501,7 @@ describe('Wave 1B PR-2: Auto-tagging engine, sanitized dictionary, alias/merge &
       expect(afterClear.rejectedTags?.map((t) => t.id)).toEqual([raiden.id]);
 
       // Clear with includeRejected: true removes the rejected rule_title row too, still keeping manual
-      const clearedAll = autoService.clearAutoTags({ includeRejected: true });
+      const clearedAll = autoService.clearAutoTags({ scope: 'all', includeRejected: true });
       expect(clearedAll.deletedCount).toBe(1);
       const afterClearAll = tagService.getTagsForWork(101, { includeRejected: true });
       expect(afterClearAll.activeTags.map((t) => t.id)).toEqual([qipao.id]);
@@ -897,6 +924,7 @@ describe('Wave 1B PR-2: Auto-tagging engine, sanitized dictionary, alias/merge &
 
       // 6. Clear Auto-Tags
       const clearRes = await requestTestApp(app, 'POST', '/api/admin/work-tags/auto-tag/clear', adminHeaders, {
+        scope: 'all',
         includeRejected: false
       });
       expect(clearRes.status).toBe(200);

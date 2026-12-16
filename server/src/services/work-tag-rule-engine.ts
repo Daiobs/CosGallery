@@ -221,7 +221,13 @@ export function cleanTitleForRuleTagging(
 }
 
 function sortTermsLongestFirst(terms: CompiledMatchTerm[]): CompiledMatchTerm[] {
-  return terms.sort((a, b) => b.term.length - a.term.length || a.tagId - b.tagId);
+  return terms.sort(
+    (a, b) =>
+      b.term.length - a.term.length ||
+      a.slug.localeCompare(b.slug, 'en-US') ||
+      a.term.localeCompare(b.term, 'en-US') ||
+      a.tagId - b.tagId
+  );
 }
 
 /**
@@ -380,15 +386,218 @@ function maskSpans(text: string, spans: ReadonlyArray<{ start: number; end: numb
   return chars.join('');
 }
 
+interface SpanCandidate {
+  term: CompiledMatchTerm;
+  start: number;
+  end: number;
+}
+
+function resolveLongestFirstSpans(
+  initialTitle: string,
+  terms: readonly CompiledMatchTerm[],
+  options: {
+    filterShadowed?: boolean;
+    matchedIpIds?: ReadonlySet<number>;
+    extraCompetitorTerms?: readonly CompiledMatchTerm[];
+  } = {}
+): {
+  workingTitle: string;
+  accepted: SpanCandidate[];
+} {
+  if (terms.length === 0 || !initialTitle) {
+    return { workingTitle: initialTitle, accepted: [] };
+  }
+
+  const bucketsByLength = new Map<number, CompiledMatchTerm[]>();
+  for (const term of terms) {
+    const len = term.term.length;
+    let list = bucketsByLength.get(len);
+    if (!list) {
+      list = [];
+      bucketsByLength.set(len, list);
+    }
+    list.push(term);
+  }
+  const lengths = [...bucketsByLength.keys()].sort((a, b) => b - a);
+
+  let workingTitle = initialTitle;
+  const accepted: SpanCandidate[] = [];
+
+  for (const len of lengths) {
+    const bucketTerms = bucketsByLength.get(len)!;
+    const primaryCandidates: SpanCandidate[] = [];
+    for (const term of bucketTerms) {
+      const rawSpans = findAllBoundaryMatches(
+        workingTitle,
+        term.term,
+        term.needLeftBoundary,
+        term.needRightBoundary
+      );
+      const spans = options.filterShadowed
+        ? filterShadowedCharacterSpans(workingTitle, rawSpans, term.shadowedBySecondaryTerms)
+        : rawSpans;
+      for (const span of spans) {
+        primaryCandidates.push({ term, start: span.start, end: span.end });
+      }
+    }
+
+    if (primaryCandidates.length === 0) {
+      continue;
+    }
+
+    // Also inspect any active extra competitors (e.g. IP-satisfied `requires_ip` character terms
+    // during Phase 2a) so an `auto` alias never silently hijacks a dual-IP ambiguous or strictly longer
+    // IP-qualified character match.
+    const competitorCandidates: SpanCandidate[] = [];
+    if (options.extraCompetitorTerms && options.extraCompetitorTerms.length > 0) {
+      for (const compTerm of options.extraCompetitorTerms) {
+        if (compTerm.term.length < len) {
+          continue;
+        }
+        const rawSpans = findAllBoundaryMatches(
+          workingTitle,
+          compTerm.term,
+          compTerm.needLeftBoundary,
+          compTerm.needRightBoundary
+        );
+        const spans = options.filterShadowed
+          ? filterShadowedCharacterSpans(workingTitle, rawSpans, compTerm.shadowedBySecondaryTerms)
+          : rawSpans;
+        for (const span of spans) {
+          competitorCandidates.push({ term: compTerm, start: span.start, end: span.end });
+        }
+      }
+    }
+
+    // Defer any primary candidate overlapping a strictly longer active competitor (let later phase claim it).
+    const activePrimaries: SpanCandidate[] = [];
+    for (const cand of primaryCandidates) {
+      const overlappedByLongerCompetitor = competitorCandidates.some(
+        (comp) =>
+          comp.term.term.length > cand.term.term.length &&
+          comp.start < cand.end &&
+          cand.start < comp.end
+      );
+      if (!overlappedByLongerCompetitor) {
+        activePrimaries.push(cand);
+      }
+    }
+
+    if (activePrimaries.length === 0) {
+      continue;
+    }
+
+    // Build overlapping connected components across active primaries + same-length overlapping competitors.
+    const sameLengthCompetitors = competitorCandidates.filter(
+      (comp) =>
+        comp.term.term.length === len &&
+        activePrimaries.some((p) => p.start < comp.end && comp.start < p.end)
+    );
+    const pool: Array<{ candidate: SpanCandidate; isPrimary: boolean }> = [
+      ...activePrimaries.map((candidate) => ({ candidate, isPrimary: true })),
+      ...sameLengthCompetitors.map((candidate) => ({ candidate, isPrimary: false }))
+    ];
+
+    const visited = new Array<boolean>(pool.length).fill(false);
+    const spansToMask: Array<{ start: number; end: number }> = [];
+    const bucketAccepted: SpanCandidate[] = [];
+
+    for (let i = 0; i < pool.length; i += 1) {
+      if (visited[i]) continue;
+      const component: Array<{ candidate: SpanCandidate; isPrimary: boolean }> = [];
+      const queue = [i];
+      visited[i] = true;
+      while (queue.length > 0) {
+        const idx = queue.pop()!;
+        const current = pool[idx]!;
+        component.push(current);
+        for (let j = 0; j < pool.length; j += 1) {
+          if (visited[j]) continue;
+          const other = pool[j]!;
+          if (
+            current.candidate.start < other.candidate.end &&
+            other.candidate.start < current.candidate.end
+          ) {
+            visited[j] = true;
+            queue.push(j);
+          }
+        }
+      }
+
+      const distinctTagIds = new Set(component.map((item) => item.candidate.term.tagId));
+      if (distinctTagIds.size === 1) {
+        const primaryItems = component.filter((item) => item.isPrimary);
+        for (const item of primaryItems) {
+          bucketAccepted.push(item.candidate);
+        }
+        for (const item of component) {
+          spansToMask.push({ start: item.candidate.start, end: item.candidate.end });
+        }
+        continue;
+      }
+
+      // Multiple distinct tagIds overlap on the same length-bucket span:
+      // resolve ONLY if all competing candidates carry an impliedTagId AND strictly one distinct tagId
+      // is supported by matchedIpIds (order-independent); otherwise withhold ALL competing candidates.
+      const matchedIpIds = options.matchedIpIds;
+      const allHaveImplied = component.every((item) => item.candidate.term.impliedTagId !== null);
+      if (matchedIpIds && matchedIpIds.size > 0 && allHaveImplied) {
+        const ipSupportedTagIds = new Set(
+          component
+            .filter((item) => matchedIpIds.has(item.candidate.term.impliedTagId!))
+            .map((item) => item.candidate.term.tagId)
+        );
+        if (ipSupportedTagIds.size === 1) {
+          const [winnerTagId] = [...ipSupportedTagIds];
+          const winners = component.filter((item) => item.candidate.term.tagId === winnerTagId);
+          const primaryWinners = winners.filter((item) => item.isPrimary);
+          if (primaryWinners.length > 0) {
+            for (const item of primaryWinners) {
+              bucketAccepted.push(item.candidate);
+            }
+            // Mask only the winning spans so non-overlapping tails of losing candidates remain intact.
+            for (const item of winners) {
+              spansToMask.push({ start: item.candidate.start, end: item.candidate.end });
+            }
+          }
+          // When the unique IP-supported winner exists solely on non-primary extra competitors
+          // (e.g. a Phase 2b `requires_ip` term), do NOT mask its span here — leave it unmasked
+          // so Phase 2b claims and masks it (shorter Phase 2a primaries overlapping it are already
+          // deferred by the longer-competitor overlap guard).
+          continue;
+        }
+      }
+
+      // Ambiguous overlap: withhold all competing candidates and mask the entire component so
+      // shorter substrings in lower length buckets (e.g. "日奈" inside ambiguous "明日奈") never falsely fire.
+      for (const item of component) {
+        spansToMask.push({ start: item.candidate.start, end: item.candidate.end });
+      }
+    }
+
+    bucketAccepted.sort(
+      (a, b) =>
+        a.start - b.start ||
+        a.end - b.end ||
+        a.term.slug.localeCompare(b.term.slug, 'en-US') ||
+        a.term.term.localeCompare(b.term.term, 'en-US')
+    );
+    accepted.push(...bucketAccepted);
+    workingTitle = maskSpans(workingTitle, spansToMask);
+  }
+
+  return { workingTitle, accepted };
+}
+
 /**
- * 4-phase ordered rule extraction with progressive span masking:
- * 1. `ip` direct matches (`confidence = 0.95`), progressively masked longest-first so IP titles
+ * 4-phase ordered rule extraction with order-independent length-bucket progressive span masking:
+ * 1. `ip` direct matches (`confidence = 0.95`), resolved longest-first without tag-ID order bias so IP titles
  *    (e.g. "葬送的芙莉莲") cannot falsely trigger embedded character names in Phase 2a;
  * 2a. `character` auto matches (`confidence = 0.92`) + single-hop `implied_tag_id` IP derivation (`confidence = 0.88`),
- *     progressively masked longest-first so longer names (e.g. "一之濑明日奈") cannot trigger shorter substrings;
+ *     resolved longest-first with ambiguity withholding (and competitor checks against active `requires_ip` terms);
  * 2b. `character` `requires_ip` matches gated on `matchedIpIds.has(impliedTagId)` (`confidence = 0.90`),
- *     progressively masked longest-first (preventing "明日奈" -> "日奈") and shadowed against strictly longer
- *     costume/theme keywords (preventing "丽塔" inside "洛丽塔");
+ *     resolved longest-first with dual-IP same-name ambiguity withholding (never dependent on tag ID order)
+ *     and shadowed against strictly longer costume/theme keywords (preventing "丽塔" inside "洛丽塔");
  * 3. Remaining unmasked text enters Phase 4;
  * 4. `costume` / `theme` / `general` matches on masked title (`confidence = 0.85`).
  */
@@ -413,15 +622,10 @@ export function extractWorkTitleTags(
     }
   };
 
-  let workingTitle = cleanedTitle;
-
-  // Phase 1: IP direct matches (longest-first progressive masking so IP tokens never leak into Phase 2a/2b/4)
-  for (const term of index.ipAutoTerms) {
-    const spans = findAllBoundaryMatches(workingTitle, term.term, term.needLeftBoundary, term.needRightBoundary);
-    if (spans.length === 0) {
-      continue;
-    }
-    workingTitle = maskSpans(workingTitle, spans);
+  // Phase 1: IP direct matches (order-independent longest-first progressive masking)
+  const phase1 = resolveLongestFirstSpans(cleanedTitle, index.ipAutoTerms);
+  let workingTitle = phase1.workingTitle;
+  for (const { term } of phase1.accepted) {
     if (matchedIpIds.has(term.tagId)) {
       continue;
     }
@@ -438,15 +642,21 @@ export function extractWorkTitleTags(
     });
   }
 
-  // Phase 2a: Unambiguous character matches + single-hop implied IP derivation (longest-first progressive masking)
+  // Phase 2a: Unambiguous character matches + single-hop implied IP derivation (order-independent)
   const matchedCharIds = new Set<number>();
-  for (const term of index.charAutoTerms) {
-    const rawSpans = findAllBoundaryMatches(workingTitle, term.term, term.needLeftBoundary, term.needRightBoundary);
-    const spans = filterShadowedCharacterSpans(workingTitle, rawSpans, term.shadowedBySecondaryTerms);
-    if (spans.length === 0) {
-      continue;
-    }
-    workingTitle = maskSpans(workingTitle, spans);
+  const phase1SatisfiedRequiresIpTerms =
+    matchedIpIds.size > 0
+      ? index.charRequiresIpTerms.filter(
+          (term) => term.impliedTagId !== null && matchedIpIds.has(term.impliedTagId)
+        )
+      : [];
+  const phase2a = resolveLongestFirstSpans(workingTitle, index.charAutoTerms, {
+    filterShadowed: true,
+    matchedIpIds,
+    extraCompetitorTerms: phase1SatisfiedRequiresIpTerms
+  });
+  workingTitle = phase2a.workingTitle;
+  for (const { term } of phase2a.accepted) {
     if (matchedCharIds.has(term.tagId)) {
       continue;
     }
@@ -481,18 +691,17 @@ export function extractWorkTitleTags(
     }
   }
 
-  // Phase 2b: IP-gated character matches (`requires_ip`, longest-first progressive masking + longer secondary shadowing)
+  // Phase 2b: IP-gated character matches (`requires_ip`, order-independent dual-IP ambiguity withholding)
   if (matchedIpIds.size > 0) {
-    for (const term of index.charRequiresIpTerms) {
-      if (term.impliedTagId === null || !matchedIpIds.has(term.impliedTagId)) {
-        continue;
-      }
-      const rawSpans = findAllBoundaryMatches(workingTitle, term.term, term.needLeftBoundary, term.needRightBoundary);
-      const spans = filterShadowedCharacterSpans(workingTitle, rawSpans, term.shadowedBySecondaryTerms);
-      if (spans.length === 0) {
-        continue;
-      }
-      workingTitle = maskSpans(workingTitle, spans);
+    const eligibleRequiresIpTerms = index.charRequiresIpTerms.filter(
+      (term) => term.impliedTagId !== null && matchedIpIds.has(term.impliedTagId)
+    );
+    const phase2b = resolveLongestFirstSpans(workingTitle, eligibleRequiresIpTerms, {
+      filterShadowed: true,
+      matchedIpIds
+    });
+    workingTitle = phase2b.workingTitle;
+    for (const { term } of phase2b.accepted) {
       if (matchedCharIds.has(term.tagId)) {
         continue;
       }

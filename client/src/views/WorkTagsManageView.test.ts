@@ -382,7 +382,7 @@ describe('WorkTagsManageView', () => {
     await wrapper.get('[data-test="auto-tag-clear-btn"]').trigger('click');
     await wrapper.get('[data-test="auto-tag-clear-confirm-btn"]').trigger('click');
     await flushPromises();
-    expect(clearAutoTaggedWorks).toHaveBeenCalledWith({ includeRejected: true });
+    expect(clearAutoTaggedWorks).toHaveBeenCalledWith({ scope: 'all', includeRejected: true });
     expect(wrapper.get('[data-test="work-tags-notice"]').text()).toContain('28');
 
     wrapper.unmount();

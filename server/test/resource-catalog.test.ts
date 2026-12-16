@@ -577,23 +577,29 @@ describe.sequential('read-only own resource catalog', () => {
     // rowid bound; scanning all visible images for every Post is the regression.
     expect(gapPlan.filter(row => /SEARCH i USING/.test(row)).every(row => row.includes('rowid=?')),
       gapPlan.join('\n')).toBe(true);
-    for (const sql of [localSql, mediaSql]) {
-      const plan = db.connection
-        .prepare(`EXPLAIN QUERY PLAN ${sql}`)
-        .all(1)
-        .map((row) => String(row.detail));
-      expect(
-        plan.some((row) =>
-          /SEARCH legacy USING INDEX sqlite_autoindex_posts_1 \(source_path=\?\)/.test(
-            row,
-          ),
-        ),
-      ).toBe(true);
-      expect(
-        plan.some((row) => /SEARCH p USING INTEGER PRIMARY KEY/.test(row)),
-      ).toBe(true);
-      expect(plan.some((row) => /SCAN (p|legacy)\b/.test(row))).toBe(false);
-    }
+    const localPlan = db.connection
+      .prepare(`EXPLAIN QUERY PLAN ${localSql}`)
+      .all(1)
+      .map((row) => String(row.detail));
+    expect(
+      localPlan.some((row) =>
+        /SEARCH legacy USING INDEX sqlite_autoindex_posts_1 \(source_path=\?\)/.test(row),
+      ),
+    ).toBe(true);
+    expect(
+      localPlan.some((row) => /SEARCH p USING INTEGER PRIMARY KEY/.test(row)),
+    ).toBe(true);
+    expect(localPlan.some((row) => /SCAN (p|legacy)\b/.test(row))).toBe(false);
+
+    // Media query drives directly off the resolved creator Post IDs via PK lookup (zero duplicate legacy subquery or Post scans)
+    const mediaPlan = db.connection
+      .prepare(`EXPLAIN QUERY PLAN ${mediaSql}`)
+      .all('[1]')
+      .map((row) => String(row.detail));
+    expect(
+      mediaPlan.some((row) => /SEARCH p USING INTEGER PRIMARY KEY/.test(row)),
+    ).toBe(true);
+    expect(mediaPlan.some((row) => /SCAN (p|legacy)\b/.test(row))).toBe(false);
     expect(statements).toHaveLength(10);
   });
   it('reads Stage3 retained originals only from matching completed target/work evidence', () => {

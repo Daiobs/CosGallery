@@ -23,6 +23,8 @@ import { LocalSourceReuseService, type PrecomputedLocalAvailabilityMap } from '.
 import { VolumeAvailabilityError } from './volume-resolver.js';
 import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js';
 import { LocalCreatorFolderBridgeService, normalizedAbsoluteCreatorPath } from './local-creator-folder-bridge-service.js';
+import { WorkIdentityService } from './work-identity-service.js';
+import { canonicalizeLocalIngestPathSync } from '../utils/local-ingest-paths.js';
 import { normalizeCreatorIdentity } from '../utils/creator-identity.js';
 import {
   getEffectiveExcludedFolderRules,
@@ -191,6 +193,7 @@ export type LocalCreatorReconciliationScope = {
 };
 
 type ExistingLocalWorkLink = {
+  id: number;
   relative_path: string;
   work_id: number | null;
   parsed_source_order: number | null;
@@ -1470,6 +1473,7 @@ export class ArchiveCatalogService {
     volumeId?: number;
     creators: LocalCreatorReconciliationScope[];
     workFolderName?: string;
+    exactWorkTarget?: { workFolderName: string; workId: number; sourceWorkId?: number };
     onProgress?: (message: string) => void;
   }): Promise<LocalReconciliationResult> {
     const resolvedRoot = path.resolve(options.rootPath);
@@ -1539,7 +1543,8 @@ export class ArchiveCatalogService {
       snapshots,
       explicitCreatorIds,
       deactivateMissingCreatorFolders: false,
-      partialWorks: options.workFolderName !== undefined
+      partialWorks: options.workFolderName !== undefined,
+      exactWorkTarget: options.exactWorkTarget
     });
   }
 
@@ -1550,6 +1555,7 @@ export class ArchiveCatalogService {
     explicitCreatorIds: Map<string, number> | null;
     deactivateMissingCreatorFolders: boolean;
     partialWorks?: boolean;
+    exactWorkTarget?: { workFolderName: string; workId: number; sourceWorkId?: number };
     protectedSourceOccupationKeys?: ReadonlySet<string>;
   }): LocalReconciliationResult {
     const scannedAt = new Date().toISOString();
@@ -1571,6 +1577,7 @@ export class ArchiveCatalogService {
     withTransaction(this.database, () => {
       const activeCreatorPaths = new Set<string>();
       const upsertedLocalFolderIds: number[] = [];
+      const exactPostAttachTargets: Array<{ localFolderId: number; relativePath: string; creatorFolderRel: string }> = [];
       const persistentLookup = this.buildPersistentLocalFolderLookup(input.resolvedRoot, input.volumeId);
       for (const creatorSnapshot of input.snapshots) {
         activeCreatorPaths.add(creatorSnapshot.relativePath);
@@ -1668,8 +1675,20 @@ export class ArchiveCatalogService {
         }
 
         const activeWorkPaths = new Set<string>();
+        const foldName = (value: string) => (process.platform === 'win32' ? value.toLocaleLowerCase() : value);
+        const orderedWorks =
+          input.exactWorkTarget && creatorId !== null
+            ? [
+                ...creatorSnapshot.works.filter(
+                  (w) => foldName(this.localWorkRelativePath(w)) === foldName(input.exactWorkTarget!.workFolderName)
+                ),
+                ...creatorSnapshot.works.filter(
+                  (w) => foldName(this.localWorkRelativePath(w)) !== foldName(input.exactWorkTarget!.workFolderName)
+                )
+              ]
+            : creatorSnapshot.works;
 
-        for (const workSnapshot of creatorSnapshot.works) {
+        for (const workSnapshot of orderedWorks) {
           const oldLink = existingByRelativePath.get(this.localWorkRelativePath(workSnapshot));
           if (oldLink?.work_id && this.database.prepare('SELECT 1 FROM work_removals WHERE work_id=?').get(oldLink.work_id)) continue;
           result.localWorks += 1;
@@ -1681,6 +1700,125 @@ export class ArchiveCatalogService {
             continue;
           }
           const preserved = preservedByRelativePath.get(relativePath);
+          const matchesExactTarget = Boolean(
+            input.exactWorkTarget &&
+              creatorId !== null &&
+              foldName(relativePath) === foldName(input.exactWorkTarget.workFolderName)
+          );
+          if (matchesExactTarget && input.exactWorkTarget && creatorId !== null) {
+            const target = input.exactWorkTarget;
+            const targetWork = this.database
+              .prepare('SELECT id, creator_id, primary_local_work_id FROM archive_catalog_works WHERE id = ?')
+              .get(target.workId) as
+              | { id: number; creator_id: number; primary_local_work_id: number | null }
+              | undefined;
+            const targetWorkRemoved = targetWork
+              ? Boolean(this.database.prepare('SELECT 1 FROM work_removals WHERE work_id = ?').get(targetWork.id))
+              : true;
+            const sourceMatchesWork =
+              target.sourceWorkId === undefined
+                ? true
+                : Boolean(
+                    this.database
+                      .prepare(
+                        'SELECT 1 FROM archive_catalog_source_works WHERE id = ? AND work_id = ? AND is_active = 1'
+                      )
+                      .get(target.sourceWorkId, target.workId)
+                  );
+            const hasObservedMediaFiles = workSnapshot.imageCount + workSnapshot.videoCount > 0;
+            const existingAtPath = oldLink;
+            const existingOwnedByOtherWork =
+              existingAtPath !== undefined &&
+              existingAtPath.work_id !== null &&
+              existingAtPath.work_id !== target.workId;
+            const existingLocalOnly = existingAtPath?.identity_policy === 'local_only';
+            const existingBlockingDecision = existingAtPath
+              ? Boolean(
+                  this.database
+                    .prepare(
+                      `SELECT 1 FROM archive_catalog_work_decisions
+                       WHERE local_work_id = ?
+                         AND (
+                           (kind = 'different_work' AND state = 'active')
+                           OR (kind = 'same_work' AND state = 'revoked')
+                         )
+                       LIMIT 1`
+                    )
+                    .get(existingAtPath.id)
+                )
+              : false;
+            const competingActiveSibling = Boolean(
+              this.database
+                .prepare(
+                  `SELECT 1
+                   FROM archive_catalog_local_works
+                   WHERE work_id = ?
+                     AND is_active = 1
+                     AND id <> ?
+                   LIMIT 1`
+                )
+                .get(target.workId, existingAtPath?.id ?? -1)
+            ) || (claimedWorkIds.has(target.workId) && preserved?.work_id !== target.workId);
+            const replacedPrimaryConflict =
+              targetWork !== undefined &&
+              targetWork.primary_local_work_id !== null &&
+              targetWork.primary_local_work_id !== (existingAtPath?.id ?? -1);
+
+            if (
+              targetWork &&
+              targetWork.creator_id === creatorId &&
+              !targetWorkRemoved &&
+              sourceMatchesWork &&
+              hasObservedMediaFiles &&
+              !existingOwnedByOtherWork &&
+              !existingLocalOnly &&
+              !existingBlockingDecision &&
+              !competingActiveSibling &&
+              !replacedPrimaryConflict
+            ) {
+              claimedWorkIds.add(target.workId);
+              result.matchedWorks += 1;
+              this.upsertLocalWork({
+                localFolderId,
+                workId: target.workId,
+                snapshot:
+                  workSnapshot.parsedSourceOrder === null && existingAtPath?.parsed_source_order !== null && existingAtPath?.parsed_source_order !== undefined
+                    ? { ...workSnapshot, parsedSourceOrder: existingAtPath.parsed_source_order }
+                    : workSnapshot,
+                status: 'matched',
+                method: existingAtPath?.match_method ?? 'local-ingest-exact',
+                scannedAt
+              });
+              exactPostAttachTargets.push({
+                localFolderId,
+                relativePath,
+                creatorFolderRel: creatorSnapshot.relativePath
+              });
+              continue;
+            }
+            // Reserve target.workId even when exact target fails closed so no sibling directory
+            // processed later in the same rescan can hijack this Work.
+            claimedWorkIds.add(target.workId);
+            if (!existingAtPath) {
+              // Fail closed without binding or creating a duplicate Work.
+              this.upsertLocalWork({
+                localFolderId,
+                workId: null,
+                snapshot: workSnapshot,
+                status: 'ambiguous',
+                method: !hasObservedMediaFiles ? 'empty-directory-media-review' : 'local-ingest-exact-conflict',
+                scannedAt
+              });
+              result.ambiguousWorks += 1;
+              continue;
+            }
+            // Existing row at exact target path has a conflict (different work / local_only / competing copy):
+            // preserve existing row untouched rather than silently overwriting it.
+            if (existingAtPath.match_status === 'matched') result.matchedWorks += 1;
+            else if (existingAtPath.match_status === 'ambiguous') result.ambiguousWorks += 1;
+            else result.unmatchedWorks += 1;
+            continue;
+          }
           if (preserved?.work_id !== null && preserved?.work_id !== undefined) {
             result.matchedWorks += 1;
             this.upsertLocalWork({
@@ -1785,6 +1923,96 @@ export class ArchiveCatalogService {
             .backfill(input.resolvedRoot, upsertedLocalFolderIds)
             .filter(row => row.status !== 'exact')
         );
+      }
+
+      if (exactPostAttachTargets.length > 0) {
+        const hasVolumeId =
+          tableHasColumn(this.database, 'folders', 'volume_id') &&
+          tableHasColumn(this.database, 'archive_catalog_local_creator_folders', 'volume_id');
+        const identityService = new WorkIdentityService(this.database);
+        for (const attachTarget of exactPostAttachTargets) {
+          const row = this.database
+            .prepare(
+              `SELECT lw.id AS local_work_id,
+                      lw.post_id,
+                      lf.gallery_folder_id,
+                      lf.root_path AS folder_root_path,
+                      lf.relative_path AS folder_rel,
+                      lw.relative_path AS work_rel
+                      ${hasVolumeId ? ', lf.volume_id AS local_volume_id' : ''}
+               FROM archive_catalog_local_works lw
+               JOIN archive_catalog_local_creator_folders lf ON lf.id = lw.local_creator_folder_id
+               WHERE lw.local_creator_folder_id = ?
+                 AND lw.relative_path = ?
+                 AND lw.is_active = 1
+                 AND lw.match_status = 'matched'
+                 AND lw.work_id IS NOT NULL`
+            )
+            .get(attachTarget.localFolderId, attachTarget.relativePath) as
+            | {
+                local_work_id: number;
+                post_id: number | null;
+                gallery_folder_id: number | null;
+                folder_root_path: string;
+                folder_rel: string;
+                work_rel: string;
+                local_volume_id?: number;
+              }
+            | undefined;
+          if (!row || row.post_id !== null || row.gallery_folder_id === null) {
+            continue;
+          }
+          let canonicalFolderRel = row.folder_rel;
+          try {
+            const nextRoot = canonicalizeLocalIngestPathSync(row.folder_root_path);
+            const nextFolder = canonicalizeLocalIngestPathSync(path.resolve(row.folder_root_path, row.folder_rel));
+            canonicalFolderRel = path.relative(nextRoot, nextFolder);
+          } catch {
+            // Fall back to stored folder_rel for virtual/unmounted paths.
+          }
+          const folderNorm = canonicalFolderRel.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+          const workNorm = row.work_rel.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+          if (!folderNorm || !workNorm) continue;
+          const canonicalSourcePath = workNorm.startsWith(`${folderNorm}/`) ? workNorm : `${folderNorm}/${workNorm}`;
+          const slashVariants = [
+            canonicalSourcePath,
+            `${canonicalSourcePath}/`,
+            canonicalSourcePath.replaceAll('/', '\\'),
+            `${canonicalSourcePath.replaceAll('/', '\\')}\\`
+          ];
+          const posts = this.database
+            .prepare(
+              `SELECT p.id
+               FROM posts p
+               JOIN folders pf ON pf.id = p.folder_id
+               WHERE p.folder_id = ?
+                 AND pf.role = 'normal'
+                 ${hasVolumeId ? 'AND pf.volume_id = ?' : ''}
+                 AND p.is_deleted = 0
+                 AND p.is_trashed = 0
+                 AND p.source_path IN (?, ?, ?, ?)`
+            )
+            .all(
+              ...(hasVolumeId
+                ? [row.gallery_folder_id, row.local_volume_id ?? PRIMARY_VOLUME_ID, ...slashVariants]
+                : [row.gallery_folder_id, ...slashVariants])
+            ) as Array<{ id: number }>;
+          if (posts.length !== 1) {
+            continue;
+          }
+          const postId = Number(posts[0]!.id);
+          const occupied = this.database
+            .prepare('SELECT id FROM archive_catalog_local_works WHERE post_id = ? AND id <> ?')
+            .get(postId, row.local_work_id);
+          if (occupied) {
+            continue;
+          }
+          try {
+            identityService.attachPost(row.local_work_id, postId);
+          } catch {
+            // Leave post_id NULL on any identity/folder/volume conflict so reconciliation halts cleanly for review.
+          }
+        }
       }
     });
 
@@ -2321,6 +2549,7 @@ export class ArchiveCatalogService {
     if (volumeId !== undefined) {
       return this.database.prepare(
         `SELECT
+           local_works.id,
            local_works.relative_path,
            local_works.identity_policy,
            local_works.work_id,
@@ -2349,6 +2578,7 @@ export class ArchiveCatalogService {
     }
     return this.database.prepare(
       `SELECT
+         local_works.id,
          local_works.relative_path,
          local_works.identity_policy,
          local_works.work_id,

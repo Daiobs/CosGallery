@@ -7,6 +7,7 @@ import { invalidateGalleryStatisticsCache } from '../services/gallery-statistics
 import { effectivePostSortSql } from './work-sort-sql.js';
 import {
   buildDefaultWorkCopySql,
+  buildExcludedExplicitPrimaryCopyPostIdsSql,
   buildExcludedLegacyPrimaryCopyPostIdsSql,
   buildUniqueLegacyPostIdSubquerySql,
   canUseLegacyWorkVisibilitySql
@@ -1115,6 +1116,9 @@ const readHasAnyWorkRemovals = createUnchangedReadCache<boolean>();
 function getExcludedFeedPostIds(): number[] {
   return readExcludedFeedPostIdsCache(databaseManager.connection, () => {
     const legacySupport = canUseLegacyWorkVisibilitySql(databaseManager.connection);
+    const explicitUnionSql = legacySupport.hasCatalogTables
+      ? `\n      UNION\n      ${buildExcludedExplicitPrimaryCopyPostIdsSql({ includeVolumeCheck: legacySupport.hasVolumeId })}`
+      : '';
     const legacyUnionSql = legacySupport.hasCatalogTables
       ? `\n      UNION\n      ${buildExcludedLegacyPrimaryCopyPostIdsSql({ includeVolumeCheck: legacySupport.hasVolumeId })}`
       : '';
@@ -1126,22 +1130,7 @@ function getExcludedFeedPostIds(): number[] {
       JOIN post_items pi ON pi.image_id = cover.id AND pi.position = 1
       JOIN posts p ON p.id = pi.post_id AND p.folder_id = f.id
       WHERE f.role = 'normal'
-        AND LOWER(cover.filename) IN (${COVER_FILENAME_SQL})
-      UNION
-      SELECT DISTINCT presentation_copy.post_id AS postId
-      FROM archive_catalog_local_works presentation_copy
-      JOIN archive_catalog_works presentation_work ON presentation_work.id = presentation_copy.work_id
-      WHERE presentation_copy.post_id IS NOT NULL
-        AND presentation_work.primary_local_work_id IS NOT NULL
-        AND (
-          presentation_work.primary_local_work_id <> presentation_copy.id
-          OR presentation_copy.is_active <> 1
-          OR NOT EXISTS (
-            SELECT 1 FROM archive_catalog_local_creator_folders presentation_folder
-            WHERE presentation_folder.id = presentation_copy.local_creator_folder_id
-              AND presentation_folder.is_active = 1
-          )
-        )${legacyUnionSql}
+        AND LOWER(cover.filename) IN (${COVER_FILENAME_SQL})${explicitUnionSql}${legacyUnionSql}
       `
     ).all() as Array<{ postId: number }>;
     return rows.map((r) => Number(r.postId)).filter((id) => Number.isSafeInteger(id));

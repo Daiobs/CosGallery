@@ -282,7 +282,10 @@
           @unignore-all="unignoreAllEntries"
           @confirm-legacy="confirmAllLegacyOwned"
           @confirm-manual-batch="confirmManualSelectedBatch"
-          @assign-single="({ entryId, localWorkId }) => assignSingleCandidate(entryId, localWorkId)"
+          @assign-single="
+            ({ entryId, localWorkId, expectedDeclarationFingerprint }) =>
+              assignSingleCandidate(entryId, localWorkId, expectedDeclarationFingerprint)
+          "
         />
       </div>
 
@@ -986,6 +989,13 @@ async function runSync(options: { creatorId?: number; force?: boolean } = {}) {
       `检查完成：更新 ${result.updatedCount} 篇、无变化 ${result.unchangedCount} 篇` +
       (result.circuitOpenCount > 0 ? `、熔断保护 ${result.circuitOpenCount} 篇` : '') +
       (result.errorCount > 0 ? `、失败 ${result.errorCount} 篇` : '') +
+      (result.incrementalTruncated
+        ? '（增量变更超单次页数上限，游标未前推，请执行全量检查以防漏检）'
+        : result.isComplete === false
+          ? result.isTargeted
+            ? '（本次定向刷新未能完整返回目标订阅正文，请稍后重试）'
+            : '（本次同步未完整返回全部订阅正文，游标未前推）'
+          : '') +
       '。';
     await loadAll();
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
@@ -1404,7 +1414,11 @@ async function confirmManualSelectedBatch(manualItems: Array<{ entryId: number; 
   }
 }
 
-async function assignSingleCandidate(entryId: number, localWorkId: number) {
+async function assignSingleCandidate(
+  entryId: number,
+  localWorkId: number,
+  expectedDeclarationFingerprint?: string
+) {
   if (!reconciliation.value) return;
   confirming.value = true;
   error.value = '';
@@ -1417,8 +1431,16 @@ async function assignSingleCandidate(entryId: number, localWorkId: number) {
         typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
           ? crypto.randomUUID()
           : `manual-${entryId}-${localWorkId}-${Date.now()}`,
-      reason: '用户在追更雷达人工核对后确认该候选本地作品归属',
-      items: [{ entryId, localWorkId }]
+      reason: expectedDeclarationFingerprint
+        ? '用户在追更雷达复核来源声明变化后重新确认该候选本地作品归属'
+        : '用户在追更雷达人工核对后确认该候选本地作品归属',
+      items: [
+        {
+          entryId,
+          localWorkId,
+          ...(expectedDeclarationFingerprint ? { expectedDeclarationFingerprint } : {})
+        }
+      ]
     });
     notice.value =
       `已人工确认归属 ${receipt.confirmedCount} 条本地作品` +

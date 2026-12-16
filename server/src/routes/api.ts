@@ -1193,7 +1193,7 @@ router.get('/work-tags', (request, response) => {
       namespace: query.namespace,
       q: query.q,
       pinnedOnly: query.pinnedOnly,
-      includeEmpty: query.includeEmpty,
+      includeEmpty: includeAdminFields ? query.includeEmpty : false,
       includeAdminFields
     })
   );

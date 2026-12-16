@@ -116,22 +116,70 @@ export interface AutoTagClearResult {
 const positiveIntSchema = z.coerce.number().int().positive();
 const namespaceSchema = z.enum(WORK_TAG_NAMESPACES);
 
-const autoTagSettingsUpdateSchema = z.object({
-  autoTagOnIngest: z.boolean()
-});
+const autoTagSettingsUpdateSchema = z
+  .object({
+    autoTagOnIngest: z.boolean()
+  })
+  .strict();
 
-const autoTagScopeSchema = z.object({
-  creatorIds: z.array(positiveIntSchema).max(200).optional(),
-  workIds: z.array(positiveIntSchema).max(500).optional(),
-  namespaces: z.array(namespaceSchema).max(5).optional(),
-  sampleLimit: z.coerce.number().int().min(1).max(200).optional().default(50)
-});
+const autoTagScopeBaseFields = {
+  creatorIds: z.array(positiveIntSchema).min(1).max(200).optional(),
+  workIds: z.array(positiveIntSchema).min(1).max(500).optional(),
+  namespaces: z.array(namespaceSchema).min(1).max(5).optional(),
+  scope: z.enum(['all']).optional()
+};
 
-const autoTagClearSchema = z.object({
-  creatorIds: z.array(positiveIntSchema).max(200).optional(),
-  tagIds: z.array(positiveIntSchema).max(200).optional(),
-  includeRejected: z.boolean().optional().default(false)
-});
+function refineAutoTagScope(
+  value: {
+    creatorIds?: number[];
+    workIds?: number[];
+    scope?: 'all';
+  },
+  ctx: z.RefinementCtx
+): void {
+  const hasEntityScope = Boolean(value.creatorIds?.length || value.workIds?.length);
+  if (value.scope === 'all' && hasEntityScope) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'Cannot combine scope="all" with creatorIds or workIds'
+    });
+  }
+}
+
+const autoTagExecuteSchema = z.object(autoTagScopeBaseFields).strict().superRefine(refineAutoTagScope);
+
+const autoTagScopeSchema = z
+  .object({
+    ...autoTagScopeBaseFields,
+    sampleLimit: z.coerce.number().int().min(1).max(200).optional().default(50)
+  })
+  .strict()
+  .superRefine(refineAutoTagScope);
+
+const autoTagClearSchema = z
+  .object({
+    creatorIds: z.array(positiveIntSchema).min(1).max(200).optional(),
+    tagIds: z.array(positiveIntSchema).min(1).max(200).optional(),
+    scope: z.enum(['all']).optional(),
+    includeRejected: z.boolean().optional().default(false)
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    const hasScopedFilter = Boolean(value.creatorIds?.length || value.tagIds?.length);
+    if (value.scope === 'all' && hasScopedFilter) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Cannot combine scope="all" with creatorIds or tagIds'
+      });
+      return;
+    }
+    if (!hasScopedFilter && value.scope !== 'all') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Must provide creatorIds/tagIds or explicit scope="all" to clear rule-generated tags'
+      });
+    }
+  });
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -490,6 +538,23 @@ export class WorkTagAutoTagService {
 
     const ruleIndex = compileWorkTagRuleIndex(definitions, aliases);
 
+    // Defense-in-depth: never broaden an explicit empty filter array to the whole library.
+    if (
+      (scope.creatorIds !== undefined && scope.creatorIds.length === 0) ||
+      (scope.workIds !== undefined && scope.workIds.length === 0) ||
+      (scope.namespaces !== undefined && scope.namespaces.length === 0)
+    ) {
+      return {
+        scannedWorks: 0,
+        matchedWorks: 0,
+        worksWithNewTags: 0,
+        skippedAlreadyActive: 0,
+        skippedRejected: 0,
+        unmatchedWorks: 0,
+        pendingByWork: []
+      };
+    }
+
     // Load scoped non-removed works + creator canonical name.
     const whereParts: string[] = [];
     const params: Array<string | number> = [];
@@ -673,7 +738,7 @@ export class WorkTagAutoTagService {
    */
   previewAutoTag(rawInput: unknown = {}, db: DatabaseSync = this.db): AutoTagPreviewResult {
     const startMs = performance.now();
-    const input = autoTagScopeSchema.parse(rawInput ?? {});
+    const input = autoTagScopeSchema.parse(rawInput === undefined ? {} : rawInput);
     const extraction = this.runRuleExtraction(db, {
       creatorIds: input.creatorIds,
       workIds: input.workIds,
@@ -777,7 +842,7 @@ export class WorkTagAutoTagService {
    */
   executeAutoTag(rawInput: unknown = {}, db: DatabaseSync = this.db): AutoTagExecuteResult {
     const startMs = performance.now();
-    const input = autoTagScopeSchema.parse(rawInput ?? {});
+    const input = autoTagExecuteSchema.parse(rawInput === undefined ? {} : rawInput);
     const extraction = this.runRuleExtraction(db, {
       creatorIds: input.creatorIds,
       workIds: input.workIds,
@@ -834,8 +899,8 @@ export class WorkTagAutoTagService {
    * Clears rule-generated tags (`source = 'rule_title'`) without ever touching `manual` tags.
    * By default preserves `status = 'rejected'` rejection memory so re-runs stay clean.
    */
-  clearAutoTags(rawInput: unknown = {}, db: DatabaseSync = this.db): AutoTagClearResult {
-    const input = autoTagClearSchema.parse(rawInput ?? {});
+  clearAutoTags(rawInput: unknown, db: DatabaseSync = this.db): AutoTagClearResult {
+    const input = autoTagClearSchema.parse(rawInput);
     if (!this.hasTagTables(db)) {
       return { deletedCount: 0, includeRejected: input.includeRejected };
     }

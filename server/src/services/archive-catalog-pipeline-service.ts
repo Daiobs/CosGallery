@@ -86,6 +86,7 @@ type ArchiveCatalogCreatorPipelineOptions = {
   creatorId: number;
   creatorFolderName: string;
   workFolderName?: string;
+  exactWorkTarget?: { workFolderName: string; workId: number; sourceWorkId?: number };
   reviewDownloadTaskId?: number;
   defaultInboxRoot?: string;
   onProgress?: (message: string) => void;
@@ -768,6 +769,7 @@ export class ArchiveCatalogPipelineService {
       volumeId: volumeRow?.id,
       creators: [{ creatorId: options.creatorId, folderName: creatorFolderName }],
       workFolderName: options.workFolderName,
+      ...(options.exactWorkTarget ? { exactWorkTarget: options.exactWorkTarget } : {}),
       onProgress: options.onProgress
     });
     const configuredInboxRoot = this.getSetting(ARCHIVE_CATALOG_INBOX_ROOT_SETTING_KEY);

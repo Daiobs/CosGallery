@@ -41,6 +41,13 @@ function emptyNamespaceCounts(): Record<WorkTagNamespace, number> {
   };
 }
 
+interface InFlightLoadEntry {
+  epoch: number;
+  promise: Promise<void>;
+}
+
+const inFlightLoads = new WeakMap<object, InFlightLoadEntry>();
+
 export const useWorkTagsStore = defineStore('work-tags', {
   state: (): WorkTagsState => ({
     items: [],
@@ -61,6 +68,7 @@ export const useWorkTagsStore = defineStore('work-tags', {
   },
   actions: {
     reset() {
+      inFlightLoads.delete(this);
       this.resetEpoch += 1;
       this.items = [];
       this.pinnedItems = [];
@@ -73,42 +81,56 @@ export const useWorkTagsStore = defineStore('work-tags', {
     },
 
     async ensureLoaded(force = false) {
-      if (this.loading) {
+      const existing = inFlightLoads.get(this);
+      if (existing && existing.epoch === this.resetEpoch) {
         if (force) {
           this.pendingForceReload = true;
         }
-        return;
+        return existing.promise;
       }
       if (this.loaded && !force) {
         return;
       }
       const epoch = this.resetEpoch;
       this.loading = true;
-      try {
-        do {
-          this.pendingForceReload = false;
-          this.error = null;
-          try {
-            const payload = await fetchWorkTags({ includeEmpty: true });
-            if (this.resetEpoch !== epoch) {
-              return;
+      let settled = false;
+      const entry: InFlightLoadEntry = { epoch, promise: Promise.resolve() };
+      const loadPromise = (async () => {
+        try {
+          do {
+            this.pendingForceReload = false;
+            this.error = null;
+            try {
+              const payload = await fetchWorkTags({ includeEmpty: true });
+              if (this.resetEpoch !== epoch) {
+                return;
+              }
+              this.items = payload.items;
+              this.pinnedItems = payload.pinnedItems;
+              this.countsByNamespace = payload.countsByNamespace;
+              this.loaded = true;
+            } catch (error) {
+              if (this.resetEpoch !== epoch) {
+                return;
+              }
+              this.error = error instanceof Error ? error.message : 'Unable to load work tags';
             }
-            this.items = payload.items;
-            this.pinnedItems = payload.pinnedItems;
-            this.countsByNamespace = payload.countsByNamespace;
-            this.loaded = true;
-          } catch (error) {
-            if (this.resetEpoch !== epoch) {
-              return;
-            }
-            this.error = error instanceof Error ? error.message : 'Unable to load work tags';
+          } while (this.pendingForceReload && this.resetEpoch === epoch);
+        } finally {
+          settled = true;
+          if (inFlightLoads.get(this) === entry) {
+            inFlightLoads.delete(this);
           }
-        } while (this.pendingForceReload && this.resetEpoch === epoch);
-      } finally {
-        if (this.resetEpoch === epoch) {
-          this.loading = false;
+          if (this.resetEpoch === epoch) {
+            this.loading = false;
+          }
         }
+      })();
+      entry.promise = loadPromise;
+      if (!settled && this.resetEpoch === epoch) {
+        inFlightLoads.set(this, entry);
       }
+      return loadPromise;
     },
 
     async createTag(payload: {
