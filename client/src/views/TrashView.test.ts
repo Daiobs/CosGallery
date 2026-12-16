@@ -6,10 +6,14 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { RequestError } from '../api/http';
 import type { TrashItem } from '../types/api';
 import { useAppStore } from '../stores/app';
+import { useCollectionsStore } from '../stores/collections';
+import { useCreatorReadingStore } from '../stores/creator-reading';
+import { useExploreStore } from '../stores/explore';
 import { useFeedStore } from '../stores/feed';
 import { useFoldersStore } from '../stores/folders';
 import { useLikesStore } from '../stores/likes';
 import { useMomentsStore } from '../stores/moments';
+import { useReelsStore } from '../stores/reels';
 import { useTrashStore } from '../stores/trash';
 import TrashView from './TrashView.vue';
 
@@ -167,7 +171,8 @@ describe('TrashView', () => {
     vi.spyOn(useFoldersStore(), 'fetchFolders').mockRejectedValue(new Error('private-refresh-path'));
     vi.spyOn(useFeedStore(), 'loadInitial').mockResolvedValue(undefined);
     vi.spyOn(useLikesStore(), 'initialize').mockResolvedValue(undefined);
-    vi.spyOn(useMomentsStore(), 'fetchMoments').mockResolvedValue(undefined);
+    vi.spyOn(useCollectionsStore(), 'refreshAfterLibraryMutation').mockResolvedValue(undefined);
+    const momentsSpy = vi.spyOn(useMomentsStore(), 'fetchMoments').mockResolvedValue(undefined);
     vi.spyOn(useAppStore(), 'fetchStats').mockResolvedValue(undefined);
     deleteImageMock
       .mockRejectedValueOnce(new RequestError('private-path', 409, { code: 'LEGACY_POST_OWNERSHIP_UNCERTAIN' }))
@@ -213,6 +218,7 @@ describe('TrashView', () => {
     expect(entries[2]!.get('[role="alert"]').text()).toContain('matching work or media trash record');
     expect(wrapper.text()).not.toContain('private-');
     for (const entry of entries) expect(entry.get<HTMLInputElement>('input').element.checked).toBe(true);
+    expect(momentsSpy).not.toHaveBeenCalled();
     wrapper.unmount();
   });
 
@@ -265,10 +271,14 @@ describe('TrashView', () => {
     });
 
     vi.spyOn(trashStore, 'loadInitial').mockResolvedValue(undefined);
+    const creatorSpy = vi.spyOn(useCreatorReadingStore(), 'invalidate');
+    const exploreSpy = vi.spyOn(useExploreStore(), 'invalidate');
+    const reelsSpy = vi.spyOn(useReelsStore(), 'reset');
     vi.spyOn(foldersStore, 'fetchFolders').mockReturnValue(backgroundRefresh.promise);
     vi.spyOn(feedStore, 'loadInitial').mockReturnValue(backgroundRefresh.promise);
     vi.spyOn(likesStore, 'initialize').mockReturnValue(backgroundRefresh.promise);
-    vi.spyOn(momentsStore, 'fetchMoments').mockReturnValue(backgroundRefresh.promise);
+    const collectionsSpy = vi.spyOn(useCollectionsStore(), 'refreshAfterLibraryMutation').mockReturnValue(backgroundRefresh.promise);
+    const momentsSpy = vi.spyOn(momentsStore, 'fetchMoments').mockReturnValue(backgroundRefresh.promise);
     vi.spyOn(appStore, 'fetchStats').mockReturnValue(backgroundRefresh.promise);
     restoreImageMock.mockResolvedValue({
       id: item.id,
@@ -302,6 +312,11 @@ describe('TrashView', () => {
 
     expect(restoreImageMock).toHaveBeenCalledWith(item.id);
     expect(foldersStore.fetchFolders).toHaveBeenCalledWith(true);
+    expect(creatorSpy).toHaveBeenCalledTimes(1);
+    expect(exploreSpy).toHaveBeenCalledTimes(1);
+    expect(reelsSpy).toHaveBeenCalledTimes(1);
+    expect(collectionsSpy).toHaveBeenCalledTimes(1);
+    expect(momentsSpy).not.toHaveBeenCalled();
     expect(wrapper.find('[data-test="confirm-dialog"]').exists()).toBe(false);
     expect(trashStore.items).toEqual([]);
 
@@ -587,6 +602,7 @@ describe('TrashView', () => {
     vi.spyOn(useFoldersStore(), 'fetchFolders').mockResolvedValue(undefined);
     vi.spyOn(useFeedStore(), 'loadInitial').mockResolvedValue(undefined);
     vi.spyOn(useLikesStore(), 'initialize').mockResolvedValue(undefined);
+    vi.spyOn(useCollectionsStore(), 'refreshAfterLibraryMutation').mockResolvedValue(undefined);
     vi.spyOn(useMomentsStore(), 'fetchMoments').mockResolvedValue(undefined);
     vi.spyOn(useAppStore(), 'fetchStats').mockResolvedValue(undefined);
 
@@ -635,6 +651,7 @@ describe('TrashView', () => {
     vi.spyOn(useFoldersStore(), 'fetchFolders').mockResolvedValue(undefined);
     vi.spyOn(useFeedStore(), 'loadInitial').mockResolvedValue(undefined);
     vi.spyOn(useLikesStore(), 'initialize').mockResolvedValue(undefined);
+    vi.spyOn(useCollectionsStore(), 'refreshAfterLibraryMutation').mockResolvedValue(undefined);
     vi.spyOn(useMomentsStore(), 'fetchMoments').mockResolvedValue(undefined);
     vi.spyOn(useAppStore(), 'fetchStats').mockResolvedValue(undefined);
     deleteImageMock.mockRejectedValueOnce(
@@ -715,6 +732,7 @@ describe('TrashView', () => {
     vi.spyOn(useFoldersStore(), 'fetchFolders').mockResolvedValue(undefined);
     vi.spyOn(useFeedStore(), 'loadInitial').mockResolvedValue(undefined);
     vi.spyOn(useLikesStore(), 'initialize').mockResolvedValue(undefined);
+    vi.spyOn(useCollectionsStore(), 'refreshAfterLibraryMutation').mockResolvedValue(undefined);
     vi.spyOn(useMomentsStore(), 'fetchMoments').mockResolvedValue(undefined);
     vi.spyOn(useAppStore(), 'fetchStats').mockResolvedValue(undefined);
 
@@ -782,6 +800,7 @@ describe('TrashView', () => {
     vi.spyOn(useFoldersStore(), 'fetchFolders').mockResolvedValue(undefined);
     vi.spyOn(useFeedStore(), 'loadInitial').mockResolvedValue(undefined);
     vi.spyOn(useLikesStore(), 'initialize').mockResolvedValue(undefined);
+    vi.spyOn(useCollectionsStore(), 'refreshAfterLibraryMutation').mockResolvedValue(undefined);
     vi.spyOn(useMomentsStore(), 'fetchMoments').mockResolvedValue(undefined);
     vi.spyOn(useAppStore(), 'fetchStats').mockResolvedValue(undefined);
     deleteImageMock.mockImplementation(async (id: number) => {

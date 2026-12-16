@@ -774,4 +774,239 @@ describe('explore matched-member deep link and background Esc isolation (§6.2)'
       exploreWrapper.unmount();
     }
   });
+
+  it('reloads default random Explore, active search/filters (stripping admin preference), pinned tags, and removal-invalidated Explore on same-route auth switches (§8.2)', async () => {
+    const { useAuthStore } = await import('../stores/auth');
+    const { useWorkTagsStore } = await import('../stores/work-tags');
+    const authStore = useAuthStore();
+    const workTagsStore = useWorkTagsStore();
+    const creatorReadingStore = useCreatorReadingStore();
+
+    const tagsReloadSpy = vi.spyOn(workTagsStore, 'ensureLoaded').mockResolvedValue();
+    authStore.$patch({
+      enabled: true,
+      accessMode: 'public',
+      authenticated: false,
+      role: 'anonymous',
+      capabilities: {
+        canManageLibrary: false,
+        canDeleteMedia: false,
+        canAccessSettings: false,
+        canUseSharedLikes: false,
+        canUseLocalFavorites: true,
+        canUseSharedCollections: false,
+        canUseLocalCollections: true
+      }
+    });
+
+    vi.mocked(fetchFeed)
+      .mockResolvedValueOnce(page([10], false))
+      .mockResolvedValueOnce(page([20], false))
+      .mockResolvedValueOnce(page([30], false));
+
+    const defaultWrapper = mountView();
+    try {
+      await flushPromises();
+      expect(defaultWrapper.get('[data-test="results"]').text()).toBe('10');
+      expect(fetchFeed).toHaveBeenCalledTimes(1);
+
+      // 1. Default random mode: Guest -> Admin reloads Explore ONCE and refreshes workTagsStore
+      tagsReloadSpy.mockClear();
+      authStore.$patch({
+        authenticated: true,
+        role: 'admin',
+        capabilities: {
+          canManageLibrary: true,
+          canDeleteMedia: true,
+          canAccessSettings: true,
+          canUseSharedLikes: true,
+          canUseLocalFavorites: false,
+          canUseSharedCollections: true,
+          canUseLocalCollections: false
+        }
+      });
+      await flushPromises();
+      expect(fetchFeed).toHaveBeenCalledTimes(2);
+      expect(defaultWrapper.get('[data-test="results"]').text()).toBe('20');
+      expect(tagsReloadSpy).toHaveBeenCalledWith(true);
+
+      // 2. Removal invalidation (creatorReadingStore.invalidate()) also reloads default random Explore
+      creatorReadingStore.invalidate();
+      await flushPromises();
+      expect(fetchFeed).toHaveBeenCalledTimes(3);
+      expect(defaultWrapper.get('[data-test="results"]').text()).toBe('30');
+    } finally {
+      defaultWrapper.unmount();
+    }
+
+    // 3. Active filter mode with admin-only preference=liked: Admin -> Guest strips ONLY preference, keeps tags=cosplay, reloads search ONCE, and exiting filters loads default Explore
+    vi.mocked(fetchFeed).mockReset().mockResolvedValue(page([50], false));
+    vi.mocked(fetchFeedSearch).mockReset()
+      .mockResolvedValueOnce(page([41], false))
+      .mockResolvedValueOnce(page([42], false));
+    useExploreStore().reset();
+    routerState.route.query = { tags: 'cosplay', preference: 'liked' };
+    authStore.$patch({
+      enabled: true,
+      accessMode: 'public',
+      authenticated: true,
+      role: 'admin',
+      capabilities: {
+        canManageLibrary: true,
+        canDeleteMedia: true,
+        canAccessSettings: true,
+        canUseSharedLikes: true,
+        canUseLocalFavorites: false,
+        canUseSharedCollections: true,
+        canUseLocalCollections: false
+      }
+    });
+
+    const filteredWrapper = mountView();
+    try {
+      await vi.advanceTimersByTimeAsync(180);
+      await flushPromises();
+      expect(fetchFeedSearch).toHaveBeenCalledTimes(1);
+      expect(filteredWrapper.get('[data-test="results"]').text()).toBe('41');
+
+      tagsReloadSpy.mockClear();
+      authStore.$patch({
+        authenticated: false,
+        role: 'anonymous',
+        capabilities: {
+          canManageLibrary: false,
+          canDeleteMedia: false,
+          canAccessSettings: false,
+          canUseSharedLikes: false,
+          canUseLocalFavorites: true,
+          canUseSharedCollections: false,
+          canUseLocalCollections: true
+        }
+      });
+      await vi.advanceTimersByTimeAsync(250);
+      await flushPromises();
+
+      // preference stripped while tags=cosplay preserved; search reloaded ONCE under guest identity
+      expect(routerState.route.query).toEqual({ tags: 'cosplay' });
+      expect(fetchFeedSearch).toHaveBeenCalledTimes(2);
+      expect(fetchFeedSearch).toHaveBeenLastCalledWith('', 1, 30, expect.objectContaining({ tags: ['cosplay'] }));
+      expect(vi.mocked(fetchFeedSearch).mock.calls[1]?.[3]?.preference).toBeUndefined();
+      expect(filteredWrapper.get('[data-test="results"]').text()).toBe('42');
+      expect(tagsReloadSpy).toHaveBeenCalledWith(true);
+
+      // Clearing filters after identity switch immediately loads default Explore instead of leaving it blank
+      vi.mocked(fetchFeed).mockClear();
+      routerState.route.query = {};
+      await flushPromises();
+      expect(fetchFeed).toHaveBeenCalledTimes(1);
+      expect(filteredWrapper.get('[data-test="results"]').text()).toBe('50');
+    } finally {
+      filteredWrapper.unmount();
+    }
+  });
+
+  it('reloads default and search/filter Explore when returning from a background PostView modal after removal or auth switch (P1-4)', async () => {
+    const { useAuthStore } = await import('../stores/auth');
+    const { useWorkTagsStore } = await import('../stores/work-tags');
+    const authStore = useAuthStore();
+    const workTagsStore = useWorkTagsStore();
+    const creatorReadingStore = useCreatorReadingStore();
+    const exploreStore = useExploreStore();
+    vi.spyOn(workTagsStore, 'ensureLoaded').mockResolvedValue();
+
+    // 1. Default random Explore mounted in background while PostView modal (route.name === 'image') deletes an item
+    routerState.route.name = 'explore';
+    routerState.route.query = {};
+    vi.mocked(fetchFeed)
+      .mockResolvedValueOnce(page([101, 102], false))
+      .mockResolvedValueOnce(page([102], false));
+
+    const defaultWrapper = mountView();
+    try {
+      await flushPromises();
+      expect(defaultWrapper.get('[data-test="results"]').text()).toBe('101,102');
+
+      // Open PostView modal -> Explore stays mounted in background
+      routerState.route.name = 'image';
+      await flushPromises();
+
+      // Simulate refreshLibraryAfterRemoval() running inside PostView modal
+      creatorReadingStore.invalidate();
+      exploreStore.invalidate();
+      await flushPromises();
+      expect(fetchFeed).toHaveBeenCalledTimes(1);
+
+      // Close modal -> return to /explore -> must auto-reload fresh items (never empty/blank!)
+      routerState.route.name = 'explore';
+      await flushPromises();
+      expect(fetchFeed).toHaveBeenCalledTimes(2);
+      expect(defaultWrapper.get('[data-test="results"]').text()).toBe('102');
+
+      // Opening and closing modal without any mutation does NOT issue redundant fetches
+      routerState.route.name = 'image';
+      await flushPromises();
+      routerState.route.name = 'explore';
+      await flushPromises();
+      expect(fetchFeed).toHaveBeenCalledTimes(2);
+    } finally {
+      defaultWrapper.unmount();
+    }
+
+    // 2. Search/filter Explore mounted in background during modal deletion -> returning to /explore reloads search (no blank page)
+    exploreStore.reset();
+    vi.mocked(fetchFeedSearch).mockReset()
+      .mockResolvedValueOnce(page([201, 202], false))
+      .mockResolvedValueOnce(page([202], false))
+      .mockResolvedValueOnce(page([301], false));
+    routerState.route.name = 'explore';
+    routerState.route.query = { q: 'aurora' };
+
+    const searchWrapper = mountView();
+    try {
+      await vi.advanceTimersByTimeAsync(180);
+      await flushPromises();
+      expect(searchWrapper.get('[data-test="results"]').text()).toBe('201,202');
+
+      routerState.route.name = 'image';
+      await flushPromises();
+      creatorReadingStore.invalidate();
+      exploreStore.invalidate();
+      await flushPromises();
+      expect(fetchFeedSearch).toHaveBeenCalledTimes(1);
+
+      routerState.route.name = 'explore';
+      await flushPromises();
+      expect(fetchFeedSearch).toHaveBeenCalledTimes(2);
+      expect(searchWrapper.get('[data-test="results"]').text()).toBe('202');
+
+      // 3. Auth change while in background route does not deadlock Watcher 3 upon returning to /explore
+      routerState.route.name = 'image';
+      await flushPromises();
+      authStore.$patch({
+        enabled: true,
+        accessMode: 'public',
+        authenticated: false,
+        role: 'anonymous',
+        capabilities: {
+          canManageLibrary: false,
+          canDeleteMedia: false,
+          canAccessSettings: false,
+          canUseSharedLikes: false,
+          canUseLocalFavorites: true,
+          canUseSharedCollections: false,
+          canUseLocalCollections: true
+        }
+      });
+      await flushPromises();
+
+      routerState.route.name = 'explore';
+      await flushPromises();
+      expect(fetchFeedSearch).toHaveBeenCalledTimes(3);
+      expect(searchWrapper.get('[data-test="results"]').text()).toBe('301');
+    } finally {
+      routerState.route.name = 'explore';
+      routerState.route.query = {};
+      searchWrapper.unmount();
+    }
+  });
 });

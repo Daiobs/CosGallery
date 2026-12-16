@@ -351,7 +351,7 @@ const basePreviewUrl = computed<string>(() => {
 const {
   videoSource, state: playbackState, statusText: playbackStatus,
   toggle: toggleNativePlayback, play: playNative, pause: pauseNative,
-  matchesSource, canUsePreview, usePreview, storyboardReady
+  matchesSource, canUsePreview, usePreview, storyboardReady, playbackVersion
 } = useVideoPlayback(
   () => ({ mediaId: props.mediaId!, previewUrl: basePreviewUrl.value }),
   () => nativePlaybackActive.value, playerElement, () => props.muted, () => props.autoplay || nativeActivated.value,
@@ -404,6 +404,7 @@ const {
 } = useVideoStoryboard({
   scope: 'gallery',
   mediaId: () => (nativePlayback.value ? props.mediaId : null),
+  mediaVersion: () => playbackVersion.value,
   enabled: () => !props.disableStoryboard && nativePlaybackActive.value,
   storyboardReady: () => storyboardReady.value,
   playbackStable: () =>

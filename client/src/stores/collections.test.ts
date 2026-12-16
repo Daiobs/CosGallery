@@ -1125,4 +1125,134 @@ describe('collections store', () => {
     expect(store.isSaved(95)).toBe(false);
     expect(store.isBookmarked(95)).toBe(false);
   });
+
+  it('refreshes shared collections/covers/active detail after library removal while preserving local guest collections and sibling Home saved icons (§8.2)', async () => {
+    const savedBefore = { ...createCollection('saved', 'Saved', true), itemCount: 2 };
+    const savedAfter = { ...createCollection('saved', 'Saved', true), itemCount: 1 };
+    const alphaBefore = { ...createCollection('alpha', 'Alpha'), itemCount: 2 };
+    const alphaAfter = { ...createCollection('alpha', 'Alpha'), itemCount: 1 };
+
+    fetchCollectionsMock.mockResolvedValueOnce({ items: [savedBefore, alphaBefore] });
+    fetchCollectionImagesMock.mockResolvedValueOnce({
+      collection: alphaBefore,
+      items: [
+        { ...createFeedItem(101), isSaved: true },
+        { ...createFeedItem(102), isSaved: true }
+      ],
+      page: 1,
+      limit: 24,
+      total: 2,
+      hasMore: false
+    });
+
+    const store = useCollectionsStore();
+    await store.loadCollection('alpha', true);
+    expect(store.isSaved(101)).toBe(true);
+    expect(store.isSaved(102)).toBe(true);
+    expect(store.currentImages.map((item) => item.id)).toEqual([101, 102]);
+
+    // Case 1: scoped removal of post #101 drops #101, preserves sibling #102 saved state, and refreshes summaries & active collection
+    fetchCollectionsMock.mockResolvedValueOnce({ items: [savedAfter, alphaAfter] });
+    fetchCollectionImagesMock.mockResolvedValueOnce({
+      collection: alphaAfter,
+      items: [{ ...createFeedItem(102), isSaved: true }],
+      page: 1,
+      limit: 24,
+      total: 1,
+      hasMore: false
+    });
+
+    await store.refreshAfterLibraryMutation({ removedPostIds: [101] });
+    expect(store.isSaved(101)).toBe(false);
+    expect(store.isSaved(102)).toBe(true);
+    expect(store.items.find((item) => item.slug === 'alpha')?.itemCount).toBe(1);
+    expect(store.currentCollection?.itemCount).toBe(1);
+    expect(store.currentImages.map((item) => item.id)).toEqual([102]);
+
+    // Case 2: broad invalidation (no removedPostIds) clears membership/saved caches and drops late pre-mutation fetchCollectionImages
+    let resolveLatePage!: (value: unknown) => void;
+    fetchCollectionImagesMock.mockImplementationOnce(() => new Promise((resolve) => { resolveLatePage = resolve; }));
+    const staleLoad = store.loadCollection('alpha', true);
+    await vi.waitFor(() => expect(resolveLatePage).toBeTypeOf('function'));
+
+    fetchCollectionsMock.mockResolvedValueOnce({ items: [savedAfter] });
+    fetchCollectionImagesMock.mockResolvedValueOnce({
+      collection: alphaAfter,
+      items: [],
+      page: 1,
+      limit: 24,
+      total: 0,
+      hasMore: false
+    });
+    await store.refreshAfterLibraryMutation();
+    resolveLatePage({
+      collection: alphaBefore,
+      items: [{ ...createFeedItem(101), isSaved: true }],
+      page: 1,
+      limit: 24,
+      total: 2,
+      hasMore: false
+    });
+    await staleLoad;
+    expect(store.currentImages).toEqual([]);
+
+    // Case 3: guest local mode -> refreshAfterLibraryMutation is a strict no-op and never touches localStorage
+    useLocalCollectionsMode();
+    store.resetForRebuild();
+    await store.initialize();
+    await store.toggleDefaultSave(createFeedItem(301));
+    const localBefore = window.localStorage.getItem('foldergram-local-collections-v1');
+    fetchCollectionsMock.mockClear();
+    fetchCollectionImagesMock.mockClear();
+
+    await store.refreshAfterLibraryMutation();
+    expect(window.localStorage.getItem('foldergram-local-collections-v1')).toBe(localBefore);
+    expect(store.isSaved(301)).toBe(true);
+    expect(fetchCollectionsMock).not.toHaveBeenCalled();
+    expect(fetchCollectionImagesMock).not.toHaveBeenCalled();
+  });
+
+  it('clears loadingCollection on refreshAfterLibraryMutation and ignores stale rejected initialize/loadCollection errors (P2-5)', async () => {
+    const saved = createCollection('saved', 'Saved', true);
+    const alpha = createCollection('alpha', 'Alpha');
+    fetchCollectionsMock.mockResolvedValueOnce({ items: [saved, alpha] });
+
+    // Start an in-flight loadCollection('alpha') that will be invalidated and later reject
+    let rejectInFlightImages!: (error: Error) => void;
+    fetchCollectionImagesMock.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectInFlightImages = reject; })
+    );
+
+    const store = useCollectionsStore();
+    const staleLoad = store.loadCollection('alpha', true);
+    await vi.waitFor(() => expect(rejectInFlightImages).toBeTypeOf('function'));
+    expect(store.loadingCollection).toBe(true);
+
+    // refreshAfterLibraryMutation starts initialize(true); during that await, mode switches to local so trailing loadCollection is skipped
+    let rejectRefreshInit!: (error: Error) => void;
+    fetchCollectionsMock.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectRefreshInit = reject; })
+    );
+    const refreshPromise = store.refreshAfterLibraryMutation();
+    await vi.waitFor(() => expect(rejectRefreshInit).toBeTypeOf('function'));
+
+    // loadingCollection must already be cleared (never stuck true!)
+    expect(store.loadingCollection).toBe(false);
+
+    // Switch to local mode while stale shared requests are still pending
+    useLocalCollectionsMode();
+    store.resetForRebuild();
+    await store.initialize();
+
+    // Now both stale shared promises reject -> neither may pollute local mode error / collectionError or loading flags
+    rejectInFlightImages(new Error('stale-collection-images-error'));
+    rejectRefreshInit(new Error('stale-collections-init-error'));
+    await Promise.all([staleLoad, refreshPromise]);
+
+    expect(store.mode).toBe('local');
+    expect(store.loadingCollection).toBe(false);
+    expect(store.loading).toBe(false);
+    expect(store.error).toBeNull();
+    expect(store.collectionError).toBeNull();
+  });
 });

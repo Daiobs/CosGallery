@@ -505,6 +505,7 @@ export const useCollectionsStore = defineStore('collections', {
         this.bookmarkedStateByImageId = {};
       }
       this.mode = mode;
+      const startGeneration = this.stateGeneration;
       this.loading = true;
       this.error = null;
 
@@ -512,13 +513,13 @@ export const useCollectionsStore = defineStore('collections', {
         try {
           if (mode === 'shared') {
             const payload = await fetchCollections();
-            if (initToken !== this.initializeRequestToken || this.mode !== 'shared') {
+            if (initToken !== this.initializeRequestToken || this.stateGeneration !== startGeneration || this.mode !== 'shared') {
               return;
             }
             this.items = payload.items;
           } else {
             const collections = readLocalCollections();
-            if (initToken !== this.initializeRequestToken || this.mode !== 'local') {
+            if (initToken !== this.initializeRequestToken || this.stateGeneration !== startGeneration || this.mode !== 'local') {
               return;
             }
             this.items = collections.map(toCollectionSummary);
@@ -532,7 +533,7 @@ export const useCollectionsStore = defineStore('collections', {
 
           this.initialized = true;
         } catch (error) {
-          if (initToken !== this.initializeRequestToken) {
+          if (initToken !== this.initializeRequestToken || this.stateGeneration !== startGeneration || this.mode !== mode) {
             return;
           }
           this.error = error instanceof Error ? error.message : 'Unable to load collections';
@@ -838,11 +839,13 @@ export const useCollectionsStore = defineStore('collections', {
 
       const page = this.currentPage;
       const limit = this.currentLimit;
+      let generation = this.stateGeneration;
       this.loadingCollection = true;
       this.collectionError = null;
 
       try {
         await this.initialize();
+        generation = this.stateGeneration;
         if (
           requestToken !== this.currentCollectionRequestToken ||
           slug !== this.currentCollectionSlug ||
@@ -857,6 +860,7 @@ export const useCollectionsStore = defineStore('collections', {
 
         if (
           requestToken !== this.currentCollectionRequestToken ||
+          generation !== this.stateGeneration ||
           slug !== this.currentCollectionSlug ||
           page !== this.currentPage
         ) {
@@ -879,6 +883,7 @@ export const useCollectionsStore = defineStore('collections', {
       } catch (error) {
         if (
           requestToken !== this.currentCollectionRequestToken ||
+          generation !== this.stateGeneration ||
           slug !== this.currentCollectionSlug ||
           page !== this.currentPage
         ) {
@@ -901,6 +906,53 @@ export const useCollectionsStore = defineStore('collections', {
       this.setBookmarkedState(id, false);
       this.currentImages = this.currentImages.filter((item) => item.id !== id);
       delete this.membershipByImageId[id];
+    },
+
+    async refreshAfterLibraryMutation(options: { removedPostIds?: readonly number[] } = {}) {
+      const authStore = useAuthStore();
+      if (!authStore.canUseSharedCollections || getCollectionMode() !== 'shared') {
+        // Guest local collections live strictly in browser localStorage and are never
+        // cleared or overwritten by server-side library mutations.
+        return;
+      }
+
+      const activeSlug = this.currentCollectionSlug;
+      this.stateGeneration += 1;
+      this.currentCollectionRequestToken += 1;
+      this.loadingCollection = false;
+      this.collectionError = null;
+      this.membershipByImageId = {};
+      this.membershipRefreshRequired = [];
+
+      if (options.removedPostIds && options.removedPostIds.length > 0) {
+        const removedSet = new Set(options.removedPostIds);
+        for (const id of removedSet) {
+          delete this.savedStateByImageId[id];
+          delete this.bookmarkedStateByImageId[id];
+        }
+        this.currentImages = this.currentImages.filter((item) => !removedSet.has(item.id));
+      } else {
+        this.savedStateByImageId = {};
+        this.bookmarkedStateByImageId = {};
+      }
+
+      this.initialized = false;
+      if (!activeSlug) {
+        this.currentCollection = null;
+        this.currentImages = [];
+        this.currentPage = 1;
+        this.currentHasMore = true;
+      }
+
+      const mutationGeneration = this.stateGeneration;
+      await this.initialize(true);
+      if (
+        activeSlug &&
+        this.currentCollectionSlug === activeSlug &&
+        this.stateGeneration === mutationGeneration
+      ) {
+        await this.loadCollection(activeSlug, true);
+      }
     },
 
     updateImageCaption(id: number, caption: string | null) {

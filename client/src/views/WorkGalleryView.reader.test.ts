@@ -87,7 +87,7 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1280 });
     Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 800 });
     Object.defineProperty(window, 'scrollY', { configurable: true, writable: true, value: 0 });
-    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1200);
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(() => Math.min(1200, window.innerWidth));
     vi.spyOn(window, 'scrollTo').mockImplementation((optionsOrX?: ScrollToOptions | number, y?: number) => {
       if (typeof optionsOrX === 'number') {
         window.scrollY = y ?? 0;
@@ -618,5 +618,312 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
     await flushPromises();
     expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('1 / 3');
+  });
+
+  it('G07: anchors reading position on 300-item & 2,743-item viewport resize/rotation without corrupting bookmark', async () => {
+    vi.useFakeTimers();
+    window.innerWidth = 1280;
+    window.innerHeight = 930;
+
+    // 1. 300 vertical 1200x1800 photos in fit mode: jump to item #100, resize height 930 -> 720 -> 600 -> 930
+    const items300 = Array.from({ length: 300 }, (_, i) =>
+      mediaItem(i + 1, { imageId: 20_000 + i, width: 1200, height: 1800 })
+    );
+    saveWorkReadingProgress('admin', 123, { imageId: 20_099, position: 100, updatedAt: Date.now() });
+    useWorkViewModePreference().setViewMode('reader');
+
+    const { wrapper } = await mountCanonical(workDetail(items300));
+    await wrapper.get('[data-test="reader-resume-continue"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('100 / 300');
+    expect(wrapper.find('article.work-reader-item[data-media-id="20099"]').exists()).toBe(true);
+
+    // Scroll 35% into item #100 (slot height 809 at 930px viewport)
+    const beforeScrollY = window.scrollY;
+    window.scrollY = beforeScrollY + 283;
+    window.dispatchEvent(new Event('wheel'));
+    window.dispatchEvent(new Event('scroll'));
+    vi.advanceTimersByTime(32);
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('100 / 300');
+
+    // Drag-resize viewport height 930 -> 720 -> 600 -> 930 (both shrinking and expanding!)
+    window.innerHeight = 720;
+    window.dispatchEvent(new Event('resize'));
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('100 / 300');
+    expect(wrapper.find('article.work-reader-item[data-media-id="20099"]').exists()).toBe(true);
+
+    window.innerHeight = 600;
+    window.dispatchEvent(new Event('resize'));
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('100 / 300');
+    expect(wrapper.find('article.work-reader-item[data-media-id="20099"]').exists()).toBe(true);
+
+    window.innerHeight = 930;
+    window.dispatchEvent(new Event('resize'));
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('100 / 300');
+    expect(wrapper.find('article.work-reader-item[data-media-id="20099"]').exists()).toBe(true);
+
+    // Even after settle + debounce window, bookmark stays locked on exact mediaId 20099 / position 100
+    vi.advanceTimersByTime(800);
+    await flushPromises();
+    expect(getWorkReadingProgress('admin', 123)).toMatchObject({ imageId: 20_099, position: 100 });
+    wrapper.unmount();
+
+    // 2. 2,743-item set: rotation 1280x930 -> 720x1280 -> 1280x680 with real column width change stays locked on item #1500
+    window.innerWidth = 1280;
+    window.innerHeight = 930;
+    window.scrollY = 0;
+    const items2743 = Array.from({ length: 2743 }, (_, i) =>
+      mediaItem(i + 1, { imageId: 30_000 + i, width: 1200, height: 1800 })
+    );
+    saveWorkReadingProgress('admin', 123, { imageId: 31_499, position: 1500, updatedAt: Date.now() });
+    const { wrapper: bigWrapper } = await mountCanonical(workDetail(items2743));
+    await bigWrapper.get('[data-test="reader-resume-continue"]').trigger('click');
+    await flushPromises();
+    expect(bigWrapper.get('[data-test="reader-progress-counter"]').text()).toBe('1500 / 2743');
+
+    window.innerWidth = 720;
+    window.innerHeight = 1280;
+    window.dispatchEvent(new Event('resize'));
+    await flushPromises();
+    expect(bigWrapper.get('[data-test="reader-progress-counter"]').text()).toBe('1500 / 2743');
+    expect(bigWrapper.find('article.work-reader-item[data-media-id="31499"]').exists()).toBe(true);
+
+    window.innerWidth = 1280;
+    window.innerHeight = 680;
+    window.dispatchEvent(new Event('resize'));
+    await flushPromises();
+    expect(bigWrapper.get('[data-test="reader-progress-counter"]').text()).toBe('1500 / 2743');
+    expect(getWorkReadingProgress('admin', 123)).toMatchObject({ imageId: 31_499, position: 1500 });
+    bigWrapper.unmount();
+  });
+
+  it('G07 (P1-1 / P1/P2-4 / P2-2): defeats browser DOM-height clamping on fit -> wide expansion, handles ResizeObserver containerTop shifts, and preserves anchor across rotation while lightbox is open', async () => {
+    vi.useFakeTimers();
+    expect(readerStreamSource).toContain('overflow-anchor: none;');
+
+    const resizeCallbacks: ResizeObserverCallback[] = [];
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(cb: ResizeObserverCallback) {
+          resizeCallbacks.push(cb);
+        }
+        observe() {}
+        disconnect() {}
+        unobserve() {}
+      }
+    );
+
+    window.innerWidth = 1280;
+    window.innerHeight = 800;
+
+    let headerOffsetTop = 0;
+    const realRect = (topOffset: number) => ({
+      top: topOffset - window.scrollY,
+      bottom: topOffset - window.scrollY,
+      left: 0,
+      right: Math.min(1200, window.innerWidth),
+      width: Math.min(1200, window.innerWidth),
+      height: 0,
+      x: 0,
+      y: topOffset - window.scrollY,
+      toJSON: () => ({})
+    });
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(() => realRect(headerOffsetTop));
+
+    // Simulate real browser scrollTo clamping to the currently flushed DOM column height!
+    const computeFlushedMaxScrollY = (): number => {
+      const col = document.querySelector('.work-reader__column') as HTMLElement | null;
+      if (!col) return 0;
+      const padTop = Number.parseFloat(col.style.paddingTop || '0') || 0;
+      const padBottom = Number.parseFloat(col.style.paddingBottom || '0') || 0;
+      const renderedItemsHeight = Array.from(col.querySelectorAll('article.work-reader-item')).reduce(
+        (sum, el) => sum + (Number.parseFloat((el as HTMLElement).style.height || '0') || 0) + 16,
+        0
+      );
+      return Math.max(0, Math.round(headerOffsetTop + padTop + renderedItemsHeight + padBottom - window.innerHeight));
+    };
+    vi.spyOn(window, 'scrollTo').mockImplementation((optionsOrX?: ScrollToOptions | number, y?: number) => {
+      const requested = typeof optionsOrX === 'number' ? (y ?? 0) : (optionsOrX?.top ?? 0);
+      const maxScroll = computeFlushedMaxScrollY();
+      window.scrollY = Math.max(0, Math.min(requested, maxScroll));
+    });
+
+    const items300 = Array.from({ length: 300 }, (_, i) =>
+      mediaItem(i + 1, { imageId: 50_000 + i, width: 1200, height: 1800 })
+    );
+    saveWorkReadingProgress('admin', 123, { imageId: 50_249, position: 250, updatedAt: Date.now() });
+    useWorkViewModePreference().setViewMode('reader');
+
+    const { wrapper } = await mountCanonical(workDetail(items300));
+    await wrapper.get('[data-test="reader-resume-continue"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('250 / 300');
+    const preExpandMaxScroll = computeFlushedMaxScrollY();
+
+    // Switch fit -> wide: new offset for #250 (~452,184px) vastly exceeds old fit DOM maxScroll (~213,000px).
+    // Pre-flush scrollTo is clamped to preExpandMaxScroll, and post-nextTick re-scroll must land cleanly on #250!
+    await wrapper.get('[data-test="reader-dock-toggle"]').trigger('click');
+    await wrapper.get('[data-test="reader-width-wide"]').trigger('click');
+    await flushPromises();
+    expect(window.scrollY).toBeGreaterThan(preExpandMaxScroll);
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('250 / 300');
+    expect(wrapper.find('article.work-reader-item[data-media-id="50249"]').exists()).toBe(true);
+
+    // P2-2: ResizeObserver fires with unchanged dimensions while header wrapping shifted containerTop by +120px
+    const scrollBeforeHeaderShift = window.scrollY;
+    headerOffsetTop = 120;
+    resizeCallbacks.forEach((cb) => cb([], {} as ResizeObserver));
+    await flushPromises();
+    expect(window.scrollY).toBe(scrollBeforeHeaderShift + 120);
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('250 / 300');
+
+    // P1/P2-4: Open lightbox at #250, rotate viewport while modal is open (body fixed, scrollY=0), then close lightbox
+    vi.advanceTimersByTime(300);
+    await flushPromises();
+    const { router } = { router: wrapper.vm.$router };
+    await wrapper.get('article[data-media-id="50249"] [data-test="reader-open-lightbox"]').trigger('click');
+    const savedPreModalScroll = window.scrollY;
+    document.body.style.position = 'fixed';
+    window.scrollY = 0;
+    await router.push({
+      name: 'canonical-work-gallery',
+      params: { creatorId: '166', postId: '123' },
+      query: { returnTo: '/library/166?loaded=2', media: '50249' }
+    });
+    await flushPromises();
+
+    // Rotate viewport while modal is open
+    window.innerWidth = 720;
+    window.innerHeight = 1280;
+    window.dispatchEvent(new Event('resize'));
+    await flushPromises();
+
+    // Close lightbox -> App.vue unlocks body and restores old scrollY -> WorkReaderStream must re-anchor to #250!
+    document.body.style.position = '';
+    window.scrollY = savedPreModalScroll;
+    await router.push({
+      name: 'canonical-work-gallery',
+      params: { creatorId: '166', postId: '123' },
+      query: { returnTo: '/library/166?loaded=2' }
+    });
+    vi.advanceTimersByTime(32);
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('250 / 300');
+    expect(wrapper.find('article.work-reader-item[data-media-id="50249"]').exists()).toBe(true);
+    vi.advanceTimersByTime(800);
+    await flushPromises();
+    expect(getWorkReadingProgress('admin', 123)).toMatchObject({ imageId: 50_249, position: 250 });
+    wrapper.unmount();
+  });
+
+  it('G07 (P1-2 / P1-3 / P2-1 / P2-3): preserves pending progress across resize/resume-J/pagehide/visibilitychange/unmount-raf and never resurrects cleared logout progress', async () => {
+    vi.useFakeTimers();
+    const items = Array.from({ length: 30 }, (_, i) =>
+      mediaItem(i + 1, { imageId: 40_001 + i, width: 1000, height: 1000 })
+    );
+    useWorkViewModePreference().setViewMode('reader');
+
+    // 1. P1-2(a): Scroll/J (<400ms) -> trigger resize -> after settle + debounce, pending progress MUST auto-save!
+    const { wrapper } = await mountCanonical(workDetail(items));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('4 / 30');
+    vi.advanceTimersByTime(50);
+    expect(getWorkReadingProgress('admin', 123)).toBeNull();
+
+    // Trigger resize before 400ms debounce fires
+    window.innerHeight = 680;
+    window.dispatchEvent(new Event('resize'));
+    await flushPromises();
+    // Advance past RESIZE_ANCHOR_SETTLE_MS (260ms) + PROGRESS_SAVE_DEBOUNCE_MS (400ms)
+    vi.advanceTimersByTime(700);
+    await flushPromises();
+    expect(getWorkReadingProgress('admin', 123)).toMatchObject({ imageId: 40_004, position: 4 });
+
+    // Switch to grid and back to reader so resume banner appears at #4
+    await wrapper.get('[data-test="work-view-mode-grid"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-test="work-view-mode-reader"]').trigger('click');
+    await flushPromises();
+
+    // 2. P1-2(b): Click Continue -> immediately (<250ms!) press J -> immediately switch to grid -> MUST save #5!
+    await wrapper.get('[data-test="reader-resume-continue"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('4 / 30');
+    vi.advanceTimersByTime(20);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('5 / 30');
+    vi.advanceTimersByTime(20);
+    await wrapper.get('[data-test="work-view-mode-grid"]').trigger('click');
+    await flushPromises();
+    expect(getWorkReadingProgress('admin', 123)).toMatchObject({ imageId: 40_005, position: 5 });
+
+    // 3. Re-enter reader, test pagehide & visibilitychange(hidden) + Space clearing resize anchor
+    await wrapper.get('[data-test="work-view-mode-reader"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-test="reader-resume-continue"]').trigger('click');
+    await flushPromises();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('6 / 30');
+    vi.advanceTimersByTime(30);
+    window.dispatchEvent(new Event('pagehide'));
+    expect(getWorkReadingProgress('admin', 123)).toMatchObject({ imageId: 40_006, position: 6 });
+
+    // Space clears active resize anchor so user scroll isn't pulled back
+    window.innerHeight = 620;
+    window.dispatchEvent(new Event('resize'));
+    await flushPromises();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('7 / 30');
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(getWorkReadingProgress('admin', 123)).toMatchObject({ imageId: 40_007, position: 7 });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+
+    // 4. Unmount with unread scrollFrame !== 0 reads latest window.scrollY synchronously before flush
+    vi.advanceTimersByTime(300);
+    window.scrollY = window.scrollY + 1200;
+    window.dispatchEvent(new Event('scroll')); // schedules rAF without advancing timers
+    await wrapper.get('[data-test="work-view-mode-grid"]').trigger('click');
+    await flushPromises();
+    expect((getWorkReadingProgress('admin', 123)?.position ?? 0)).toBeGreaterThan(7);
+
+    // 5. P1-3 (non-vacuous!): genuine pending admin progress (hasPendingProgressSave === true, modalOpen === false, <400ms)
+    //    followed by explicit logout clearing admin progress + unmount MUST NOT resurrect admin OR pollute anonymous!
+    await wrapper.get('[data-test="work-view-mode-reader"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-test="reader-resume-continue"]').trigger('click');
+    await flushPromises();
+    const positionBeforeLogoutScroll = getWorkReadingProgress('admin', 123)!.position;
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+    await flushPromises();
+    vi.advanceTimersByTime(30);
+    // Confirm the new J move is STILL pending (not yet saved to localStorage -> hasPendingProgressSave === true!)
+    expect(getWorkReadingProgress('admin', 123)!.position).toBe(positionBeforeLogoutScroll);
+
+    // Explicit logout: clears admin reading progress and switches role to anonymous while reader is still mounted
+    window.localStorage.removeItem('foldergram-work-reading-progress:v1:admin');
+    const authStore = useAuthStore();
+    authStore.$patch({
+      enabled: true,
+      authenticated: false,
+      role: 'anonymous',
+      accessMode: 'public'
+    });
+    // Unmount WITHOUT flushing via modal/grid beforehand -> exercises pending.role !== currentActiveRole() guard!
+    wrapper.unmount();
+    expect(getWorkReadingProgress('admin', 123)).toBeNull();
+    expect(getWorkReadingProgress('anonymous', 123)).toBeNull();
   });
 });

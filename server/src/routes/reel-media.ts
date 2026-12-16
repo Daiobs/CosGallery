@@ -4,7 +4,7 @@ import type express from 'express';
 import { appConfig } from '../config/env.js';
 import { derivativeSourceVersion, hasCurrentDerivative, SourceIndexOutdatedError, writeVersionedDerivative } from '../utils/derivative-version.js';
 import { applyDerivativeErrorHeaders, applyProtectedMediaHeaders } from '../utils/media-response.js';
-import { getReelOriginalVersion, getReelRemuxCandidateLocations, getReelSourceSnapshot, ReelPlaybackError, resolveReelPlayback, type VideoPlaybackIdentity } from '../services/reel-playback-service.js';
+import { getReelRemuxCandidateLocations, getReelSourceSnapshot, ReelPlaybackError, resolveReelOriginal, resolveReelPlayback, type VideoPlaybackIdentity } from '../services/reel-playback-service.js';
 import { writeReelRemux } from '../services/reel-video-format.js';
 import { withDerivativeOutputRead } from '../services/derivative-output-lock.js';
 import { videoStoryboardLimit, videoTranscodeLimit } from '../services/media-generation-queue.js';
@@ -111,6 +111,15 @@ function sendFile(
 
 export async function serveReelMedia(request: express.Request, response: express.Response, id: number, kind: 'original' | 'remux', identity: VideoPlaybackIdentity = 'post'): Promise<void> {
   try {
+    if (kind === 'original') {
+      const resolved = await resolveReelOriginal(id, request.query.v, identity);
+      if (request.query.download === '1') {
+        response.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(resolved.initial.filename).replaceAll("'", '%27')}`);
+      }
+      await sendFile(response, resolved.source, resolved.mimeType, { root: resolved.volumeRoot, remux: false });
+      return;
+    }
+
     const { initial, recheck } = getReelSourceSnapshot(id, identity);
     const validate = recheck;
 
@@ -139,7 +148,7 @@ export async function serveReelMedia(request: express.Request, response: express
         throw new ReelPlaybackError(503, 'DATABASE_UNAVAILABLE', 'Persistent database is unavailable; media generation is blocked.');
       }
 
-      const playback = await resolveReelPlayback(id, true, identity);
+      const playback = await resolveReelPlayback(id, true, identity, { includeStoryboardReady: false });
       validate();
       if (!playback.remuxUrl) throw new ReelPlaybackError(404, 'REEL_REMUX_UNAVAILABLE', 'Lossless playback media is unavailable.');
       if (scannerService.isLibraryRebuildRequired()) throw new ReelPlaybackError(409, 'LIBRARY_REBUILD_REQUIRED', 'Library rebuild required before generating media.');
@@ -233,15 +242,6 @@ export async function serveReelMedia(request: express.Request, response: express
       if (!await serveRemuxCandidate(primaryRemux)) throw stale();
       return;
     }
-
-    const expected = getReelOriginalVersion(initial);
-    if (request.query.v !== expected) throw stale();
-    const { absolutePath: source, volumeRoot } = volumeResolver.assertOnlineLocalPathForImage(initial);
-    const playback = await resolveReelPlayback(id, false, identity);
-    validate();
-    if (!playback.originalUrl || !playback.originalMimeType) throw new ReelPlaybackError(404, 'REEL_ORIGINAL_UNAVAILABLE', 'Original media is unavailable.');
-    if(request.query.download==='1') response.setHeader('Content-Disposition',`attachment; filename*=UTF-8''${encodeURIComponent(initial.filename).replaceAll("'",'%27')}`);
-    await sendFile(response, source, playback.originalMimeType, { root: volumeRoot, remux: false });
   } catch (error) {
     if (response.headersSent || response.destroyed || response.writableEnded || request.aborted || terminated(error)) return;
     applyDerivativeErrorHeaders(response);

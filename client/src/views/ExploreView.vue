@@ -525,6 +525,7 @@ const activeSearchTab = ref<SearchTab>(
 
 let searchDebounceTimer: number | null = null;
 let suppressRecentOnNextEmpty = false;
+let disposed = false;
 
 const likedCountByFolder = computed(() =>
   buildLikedCountByFolder(likesStore.items)
@@ -535,8 +536,13 @@ const discoveryFilterKey = computed(() => serializeExploreFilters(discoveryFilte
 const hasActiveFilters = computed(() => discoveryFilterKey.value.length > 0);
 const hasActiveSearchOrFilter = computed(() => hasActiveQuery.value || hasActiveFilters.value);
 const completedScanId = computed(() => appStore.stats?.scan.lastCompletedScan?.id ?? null);
+const authIdentityKey = computed(() =>
+  `${authStore.accessGranted}:${authStore.authenticated}:${authStore.role}:${authStore.isAdmin}:${authStore.canAccessSettings}`
+);
+let lastAppliedAuthKey = authIdentityKey.value;
+let pendingBackgroundReload = false;
 const searchDataGeneration = computed(() =>
-  `${creatorReadingStore.generation}:${completedScanId.value ?? 'none'}:${workTagsStore.generation}`
+  `${authIdentityKey.value}:${creatorReadingStore.generation}:${completedScanId.value ?? 'none'}:${workTagsStore.generation}`
 );
 const recentSearchQueries = computed(() => exploreStore.recentSearchQueries);
 const showRecentSearches = computed(
@@ -656,7 +662,7 @@ watch(
   { immediate: true }
 );
 
-watch([trimmedSearchQuery, activeSearchTab, discoveryFilterKey], ([query, tab, filterKey]) => {
+watch([trimmedSearchQuery, activeSearchTab, discoveryFilterKey, () => authStore.isAdmin], ([query, tab, filterKey]) => {
   if (!isExploreRouteActive()) {
     return;
   }
@@ -669,8 +675,9 @@ watch([trimmedSearchQuery, activeSearchTab, discoveryFilterKey], ([query, tab, f
       ? parseSearchTab(route.query.tab)
       : 'media';
   const nextTab = query.length > 0 && filterKey.length === 0 ? tab : 'media';
+  const hasStaleAdminPreference = !authStore.isAdmin && route.query.preference !== undefined;
 
-  if (currentQuery === query && currentTab === nextTab && currentFilterKey === filterKey) {
+  if (!hasStaleAdminPreference && currentQuery === query && currentTab === nextTab && currentFilterKey === filterKey) {
     return;
   }
 
@@ -729,9 +736,24 @@ watch(
       searchDebounceTimer = null;
     }
 
+    if (authIdentityKey.value !== lastAppliedAuthKey) {
+      return;
+    }
+
     if (query.length === 0 && !activeFilters) {
       exploreStore.resetSearch();
       activeSearchTab.value = 'media';
+
+      if (
+        previous !== undefined &&
+        !exploreStore.initialized &&
+        !exploreStore.loading &&
+        authStore.accessGranted &&
+        !appStore.isLibraryUnavailable &&
+        isExploreRouteActive()
+      ) {
+        void exploreStore.loadInitial();
+      }
 
       if (suppressRecentOnNextEmpty) {
         suppressRecentOnNextEmpty = false;
@@ -777,39 +799,125 @@ watch(
   { immediate: true }
 );
 
+function reloadActiveExploreSurface(options: { includeDefault?: boolean } = {}) {
+  if (!authStore.accessGranted || appStore.isLibraryUnavailable) {
+    return;
+  }
+
+  if (!hasActiveSearchOrFilter.value) {
+    if (options.includeDefault !== false) {
+      void exploreStore.loadInitial(true);
+    }
+    return;
+  }
+
+  if (activeSearchTab.value !== 'media') {
+    return;
+  }
+
+  if (searchDebounceTimer !== null) {
+    window.clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+
+  if (hasActiveFilters.value) {
+    void exploreStore.loadSearch(
+      trimmedSearchQuery.value,
+      true,
+      searchDataGeneration.value,
+      discoveryFilters.value
+    );
+  } else {
+    void exploreStore.loadSearch(trimmedSearchQuery.value, true, searchDataGeneration.value);
+  }
+}
+
+function applyAuthIdentityChange(nextAuthKey: string) {
+  lastAppliedAuthKey = nextAuthKey;
+  pendingBackgroundReload = false;
+  openSmartModalSeq += 1;
+  smartCollectionModalOpen.value = false;
+  savedSmartCollectionNotice.value = null;
+  saveSmartCollectionError.value = null;
+  if (searchDebounceTimer !== null) {
+    window.clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+  exploreStore.reset();
+  if (!authStore.accessGranted) {
+    return;
+  }
+  void workTagsStore.ensureLoaded(true);
+  reloadActiveExploreSurface({ includeDefault: true });
+}
+
 watch(
-  [() => creatorReadingStore.generation, completedScanId, () => workTagsStore.generation],
+  [authIdentityKey, () => creatorReadingStore.generation, completedScanId, () => workTagsStore.generation],
   (
-    [nextReadingGeneration, nextScanId, nextTagGeneration],
-    [previousReadingGeneration, previousScanId, previousTagGeneration]
+    [nextAuthKey, nextReadingGeneration, nextScanId, nextTagGeneration],
+    [previousAuthKey, previousReadingGeneration, previousScanId, previousTagGeneration]
   ) => {
+    if (disposed) {
+      return;
+    }
+
+    const authChanged = nextAuthKey !== previousAuthKey;
     const readingChanged = nextReadingGeneration !== previousReadingGeneration;
     const scanChanged = previousScanId !== null && nextScanId !== previousScanId;
     const tagsChanged = nextTagGeneration !== previousTagGeneration;
-    if (!readingChanged && !scanChanged && !tagsChanged) {
+    if (!authChanged && !readingChanged && !scanChanged && !tagsChanged) {
       return;
     }
 
-    if (!hasActiveSearchOrFilter.value || activeSearchTab.value !== 'media') {
+    if (!isExploreRouteActive()) {
+      // Explore can stay mounted behind a PostView modal; remember background invalidations
+      // and replay them once the user returns to /explore.
+      if (readingChanged || scanChanged || tagsChanged) {
+        pendingBackgroundReload = true;
+      }
       return;
     }
 
-    if (searchDebounceTimer !== null) {
-      window.clearTimeout(searchDebounceTimer);
-      searchDebounceTimer = null;
+    if (authChanged) {
+      applyAuthIdentityChange(nextAuthKey);
+      return;
     }
 
-    if (hasActiveFilters.value) {
-      void exploreStore.loadSearch(
-        trimmedSearchQuery.value,
-        true,
-        searchDataGeneration.value,
-        discoveryFilters.value
-      );
-    } else {
-      void exploreStore.loadSearch(trimmedSearchQuery.value, true, searchDataGeneration.value);
+    pendingBackgroundReload = false;
+    reloadActiveExploreSurface({ includeDefault: readingChanged || scanChanged });
+  },
+  { flush: 'post' }
+);
+
+watch(
+  isExploreRouteActive,
+  (active, previousActive) => {
+    if (disposed || !active || previousActive === true) {
+      return;
     }
-  }
+    if (authIdentityKey.value !== lastAppliedAuthKey) {
+      applyAuthIdentityChange(authIdentityKey.value);
+      return;
+    }
+    const hadPendingReload = pendingBackgroundReload;
+    pendingBackgroundReload = false;
+    if (!authStore.accessGranted || appStore.isLibraryUnavailable) {
+      return;
+    }
+    if (hasActiveSearchOrFilter.value) {
+      if (
+        activeSearchTab.value === 'media' &&
+        (hadPendingReload || (!exploreStore.searchInitialized && !exploreStore.searchLoading))
+      ) {
+        reloadActiveExploreSurface({ includeDefault: false });
+      }
+      return;
+    }
+    if (hadPendingReload || (!exploreStore.initialized && !exploreStore.loading)) {
+      reloadActiveExploreSurface({ includeDefault: true });
+    }
+  },
+  { flush: 'post' }
 );
 
 watch(showRecentSearches, (visible) => {
@@ -1196,7 +1304,7 @@ onMounted(async () => {
     tasks.push(foldersStore.fetchFolders());
   }
 
-  if (!appStore.isLibraryUnavailable) {
+  if (!appStore.isLibraryUnavailable && authStore.accessGranted) {
     tasks.push(exploreStore.loadInitial());
   }
 
@@ -1206,6 +1314,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  disposed = true;
   if (searchDebounceTimer !== null) {
     window.clearTimeout(searchDebounceTimer);
   }

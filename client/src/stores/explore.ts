@@ -3,6 +3,12 @@ import { defineStore } from 'pinia';
 import { fetchFeed, fetchFeedSearch } from '../api/gallery';
 import type { FeedItem, WorkDiscoveryFilters } from '../types/api';
 import { updateCaptionInItems } from '../utils/caption';
+import { useAuthStore } from './auth';
+
+function exploreAuthSnapshot(): string {
+  const authStore = useAuthStore();
+  return `${authStore.accessGranted}:${authStore.authenticated}:${authStore.role}:${authStore.isAdmin}`;
+}
 
 export function hasActiveExploreFilters(filters?: WorkDiscoveryFilters | null): boolean {
   if (!filters) {
@@ -45,6 +51,7 @@ interface ExploreState {
   error: string | null;
   initialized: boolean;
   randomSeed: number | null;
+  feedRequestToken: number;
   recentSearchQueries: string[];
   recentSearchesInitialized: boolean;
   searchQuery: string;
@@ -142,6 +149,7 @@ export const useExploreStore = defineStore('explore', {
     error: null,
     initialized: false,
     randomSeed: null,
+    feedRequestToken: 0,
     recentSearchQueries: [],
     recentSearchesInitialized: false,
     searchQuery: '',
@@ -159,6 +167,7 @@ export const useExploreStore = defineStore('explore', {
   }),
   actions: {
     reset() {
+      this.feedRequestToken += 1;
       this.items = [];
       this.page = 1;
       this.hasMore = true;
@@ -167,6 +176,10 @@ export const useExploreStore = defineStore('explore', {
       this.initialized = false;
       this.randomSeed = null;
       this.resetSearch();
+    },
+
+    invalidate() {
+      this.reset();
     },
 
     resetSearch() {
@@ -269,7 +282,7 @@ export const useExploreStore = defineStore('explore', {
     },
 
     async loadInitial(force = false) {
-      if (this.loading) {
+      if (this.loading && !force) {
         return;
       }
 
@@ -277,6 +290,8 @@ export const useExploreStore = defineStore('explore', {
         return;
       }
 
+      this.feedRequestToken += 1;
+      this.loading = false;
       this.items = [];
       this.page = 1;
       this.hasMore = true;
@@ -291,6 +306,8 @@ export const useExploreStore = defineStore('explore', {
         return;
       }
 
+      const requestToken = ++this.feedRequestToken;
+      const authSnapshot = exploreAuthSnapshot();
       this.loading = true;
       this.error = null;
 
@@ -301,15 +318,23 @@ export const useExploreStore = defineStore('explore', {
           'random',
           this.ensureRandomSeed()
         );
+        if (requestToken !== this.feedRequestToken || exploreAuthSnapshot() !== authSnapshot) {
+          return;
+        }
         this.items.push(...payload.items);
         this.page += 1;
         this.hasMore = payload.hasMore;
         this.initialized = true;
       } catch (error) {
+        if (requestToken !== this.feedRequestToken || exploreAuthSnapshot() !== authSnapshot) {
+          return;
+        }
         this.error =
           error instanceof Error ? error.message : 'Unable to load explore feed';
       } finally {
-        this.loading = false;
+        if (requestToken === this.feedRequestToken) {
+          this.loading = false;
+        }
       }
     },
 
@@ -392,6 +417,7 @@ export const useExploreStore = defineStore('explore', {
       }
 
       const requestToken = this.searchRequestToken;
+      const authSnapshot = exploreAuthSnapshot();
       const query = this.searchQuery;
       const filterKey = this.searchFilterKey;
       const filters = this.searchFilters;
@@ -406,6 +432,7 @@ export const useExploreStore = defineStore('explore', {
           : await fetchFeedSearch(query, page, this.searchLimit);
         if (
           requestToken !== this.searchRequestToken ||
+          exploreAuthSnapshot() !== authSnapshot ||
           query !== this.searchQuery ||
           filterKey !== this.searchFilterKey ||
           page !== this.searchPage
@@ -420,6 +447,7 @@ export const useExploreStore = defineStore('explore', {
       } catch (error) {
         if (
           requestToken !== this.searchRequestToken ||
+          exploreAuthSnapshot() !== authSnapshot ||
           query !== this.searchQuery ||
           filterKey !== this.searchFilterKey ||
           page !== this.searchPage

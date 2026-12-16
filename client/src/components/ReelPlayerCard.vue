@@ -235,7 +235,7 @@ onBeforeUnmount(() => {
   removeStoryboardPlaybackListeners?.();
   removeStoryboardPlaybackListeners = null;
 });
-const { videoSource, state, statusText, toggle, play, matchesSource, canUsePreview, usePreview, storyboardReady } = useReelPlayback(
+const { videoSource, state, statusText, toggle, play, matchesSource, canUsePreview, usePreview, storyboardReady, playbackVersion } = useReelPlayback(
   () => props.item, () => props.active, playerElement, () => appStore.videoMuted
 );
 const {
@@ -264,6 +264,7 @@ const {
 } = useVideoStoryboard({
   scope: 'reels',
   mediaId: () => props.item.mediaId,
+  mediaVersion: () => playbackVersion.value,
   enabled: () => props.active,
   storyboardReady: () => storyboardReady.value,
   playbackStable: () =>

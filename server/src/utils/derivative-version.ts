@@ -32,6 +32,8 @@ export {
   stripDerivativeStampTemporarySuffix
 };
 
+export const VIDEO_STORYBOARD_RECIPE_VERSION = 2;
+
 export type DerivativeKind = 'thumbnail' | 'preview';
 
 export interface DerivativeStampRecord {
@@ -73,7 +75,7 @@ export function derivativeVersion(sourceVersion: string, kind: DerivativeKind, m
     : mediaType.startsWith('video-remux:')
       ? 'reel-remux-v1:h264-yuv420p:aac-or-silent:single-tracks:copy:mp4-faststart'
     : mediaType.startsWith('video-storyboard:')
-      ? 'video-storyboard-v1:160:q75:5cols:rgb24'
+      ? `video-storyboard-v${VIDEO_STORYBOARD_RECIPE_VERSION}:160:q75:5cols:rgb24`
     : mediaType === 'video'
       ? `video-v${DERIVATIVE_RECIPE_VERSION}:${VIDEO_PREVIEW_MAX_LONG_EDGE}:${VIDEO_PREVIEW_MAX_SHORT_EDGE}:${appConfig.ffmpegVideoEncoder}:${VIDEO_PREVIEW_QUALITY}:aac${VIDEO_AUDIO_BITRATE}`
       : `preview-v${DERIVATIVE_RECIPE_VERSION}:${PREVIEW_MAX_WIDTH}:${PREVIEW_QUALITY}:${WEBP_EFFORT}:animated`;
