@@ -3235,20 +3235,24 @@ export class LocalIngestService {
       primary_local_work_id: number | null;
     }>;
 
-    const targetRootResolved = foldPath(path.resolve(targetVolumeRoot));
+    const canonicalCreatorPath = await canonicalizeLocalIngestPath(targetPlan.creatorDirectory);
+    const targetCreatorRelativePath = normRel(path.relative(canonicalVolumeRoot, canonicalCreatorPath));
     const exactLocalMatches: typeof creatorLocalCandidates = [];
     for (const candidate of creatorLocalCandidates) {
-      const folderNorm = normRel(candidate.folder_relative_path);
-      if (foldPath(folderNorm) !== foldPath(normRel(creatorFolderName))) {
-        continue;
-      }
       const candAbsCanonical = await canonicalizeLocalIngestPath(candidate.absolute_path).catch(() =>
         path.resolve(candidate.absolute_path)
       );
-      const absMatches = foldPath(candAbsCanonical) === foldPath(canonicalTargetPath);
+      const absMatches =
+        foldPath(candAbsCanonical) === foldPath(canonicalTargetPath) &&
+        foldPath(path.basename(candidate.absolute_path)) === foldPath(workFolderName);
+      const candRootCanonical = await canonicalizeLocalIngestPath(candidate.folder_root_path).catch(() =>
+        path.resolve(candidate.folder_root_path)
+      );
+      const folderNorm = normRel(candidate.folder_relative_path);
       const workRelNorm = normRel(candidate.relative_path);
       const relMatches =
-        foldPath(path.resolve(candidate.folder_root_path)) === targetRootResolved &&
+        foldPath(candRootCanonical) === foldPath(canonicalVolumeRoot) &&
+        foldPath(folderNorm) === foldPath(targetCreatorRelativePath) &&
         (foldPath(workRelNorm) === foldPath(normRel(workFolderName)) ||
           foldPath(workRelNorm) === foldPath(targetRelativePath));
       if (absMatches || relMatches) {

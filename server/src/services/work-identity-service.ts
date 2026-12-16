@@ -4,6 +4,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { assertPathNotRemoved, assertWorkNotRemoved } from './work-removal-guards.js';
 import { assertCreatorVolumeInvariants, resolveVolumeIdByRootPath } from '../db/storage-volume-bootstrap.js';
 import { tableHasColumn } from '../db/schema-compat.js';
+import { canonicalizeLocalIngestPathSync } from '../utils/local-ingest-paths.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 
 function normalizeRelativeSlashPath(value: string): string {
@@ -227,8 +228,23 @@ export class WorkIdentityService {
     }
 
     const postNorm = normalizeRelativeSlashPath(post.source_path);
-    const absRelNorm = normalizeRelativeSlashPath(path.relative(local.root_path, local.absolute_path));
-    const folderRelNorm = normalizeRelativeSlashPath(local.folder_relative_path);
+    let canonicalRoot = local.root_path;
+    let canonicalAbs = local.absolute_path;
+    let canonicalFolderRel = local.folder_relative_path;
+    try {
+      canonicalRoot = canonicalizeLocalIngestPathSync(local.root_path);
+      canonicalAbs = canonicalizeLocalIngestPathSync(local.absolute_path);
+      if (local.folder_relative_path) {
+        const resolvedFolder = canonicalizeLocalIngestPathSync(
+          path.resolve(local.root_path, local.folder_relative_path)
+        );
+        canonicalFolderRel = path.relative(canonicalRoot, resolvedFolder);
+      }
+    } catch {
+      // Fall back to stored paths when running against virtual/unmounted paths in unit tests.
+    }
+    const absRelNorm = normalizeRelativeSlashPath(path.relative(canonicalRoot, canonicalAbs));
+    const folderRelNorm = normalizeRelativeSlashPath(canonicalFolderRel);
     const workRelNorm = normalizeRelativeSlashPath(local.work_relative_path);
     const joinedRelNorm =
       folderRelNorm && workRelNorm

@@ -398,6 +398,107 @@ describe('Governance Stage 2 — Module 2: Work Identity & Display Rule Unificat
     }
   });
 
+  it('§4.1: LocalIngestService.reconcile matches exact target across uncanonicalized folder_relative_path (Windows 8.3 alias) and nested creator directories', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-stage2-s41-canon-'));
+    tempRoots.push(tempDir);
+    const galleryRoot = path.join(tempDir, 'gallery');
+    const inboxRoot = path.join(tempDir, 'inbox');
+    const processingRoot = path.join(tempDir, 'processing');
+    const targetDir = path.join(galleryRoot, 'Alpha', 'Test Work');
+    const archiveFile = path.join(inboxRoot, 'Alpha', '007.7z');
+    await fs.mkdir(targetDir, { recursive: true });
+    await fs.mkdir(path.dirname(archiveFile), { recursive: true });
+    await fs.writeFile(path.join(targetDir, '001.jpg'), Buffer.from('jpg'));
+    await fs.writeFile(archiveFile, Buffer.from('archive'));
+    const canonicalTargetDir = await fs.realpath(targetDir);
+
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      seedVolume(db, 1, galleryRoot, 'primary');
+      seedCreator(db, 1, 'Alpha');
+      seedWork(db, 100, 1, 'Test Work');
+      db.prepare(
+        `INSERT INTO archive_catalog_collections (id, creator_id, source, source_collection_id, title, observed_at)
+         VALUES (1, 1, 'costuan', 'col-1', 'Alpha Col', ?)`
+      ).run(NOW);
+      db.prepare(
+        `INSERT INTO archive_catalog_source_works
+         (id, work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, is_active, first_seen_at, last_seen_at)
+         VALUES (10, 100, 1, 'costuan', 'NO.007', 7, 'NO.007', 'Test Work', 1, ?, ?)`
+      ).run(NOW, NOW);
+      db.prepare(
+        `INSERT INTO archive_catalog_download_tasks
+         (id, source_work_id, provider, target_root, target_relative_directory, target_filename, status, created_at, updated_at)
+         VALUES (50, 10, 'baidu', ?, 'Alpha', '007.7z', 'ingested', ?, ?)`
+      ).run(inboxRoot, NOW, NOW);
+
+      // Simulate Windows 8.3 short-path vs realpath mismatch in local_creator_folders.relative_path
+      // (a relative path with '..' segments that resolves back to the exact creator folder,
+      // just like path.relative(RUNNER~1\...\gallery, runneradmin\...\gallery\Alpha) on Windows CI).
+      seedFolder(db, 10, 'alpha', 'Alpha', 1, 'normal');
+      seedPostWithImage(db, 1001, 10, 'Alpha/Test Work', 10001);
+      seedLocalFolder(
+        db,
+        10,
+        1,
+        10,
+        galleryRoot,
+        path.join('..', path.basename(galleryRoot), 'Alpha'),
+        { volumeId: 1 }
+      );
+      seedLocalWork(db, 901, 10, 100, 'Test Work', canonicalTargetDir, { postId: null });
+
+      db.prepare(
+        `INSERT INTO local_ingest_jobs
+         (id, archive_download_task_id, source_work_id, creator_id, source_archive_path, source_archive_name,
+          source_archive_size, source_archive_mtime, source_archive_sha256, status, phase, validation_status,
+          cleanup_status, target_path, target_volume_id, target_volume_uuid, summary_json, created_at, updated_at)
+         VALUES (1, 50, 10, 1, ?, '007.7z', 7, 1, ?, 'reconciling', 'reconciling', 'passed', 'not_ready', ?, 1, 'vol-uuid-1', ?, ?, ?)`
+      ).run(
+        archiveFile,
+        'b'.repeat(64),
+        canonicalTargetDir,
+        JSON.stringify({ imageCount: 1, videoCount: 0, plannedTargetPath: canonicalTargetDir }),
+        NOW,
+        NOW
+      );
+
+      const settingsStore = new Map<string, string>();
+      const settings = new LocalIngestSettingsService(galleryRoot, {
+        get: (key: string) => settingsStore.get(key) ?? null,
+        setMany: (entries: Array<{ key: string; value: string }>) => {
+          for (const entry of entries) settingsStore.set(entry.key, entry.value);
+        }
+      });
+      settings.save({
+        ...settings.get(),
+        inboxRoot,
+        processingRoot,
+        libraryRoot: galleryRoot,
+        allowlist: ['Alpha'],
+        recycleAfterIngest: false
+      });
+      const recycleSpy = vi.fn(async (targetPath: string) => ({ targetPath, recycled: true }));
+      const service = new LocalIngestService(
+        db,
+        settings,
+        { recycle: recycleSpy, smokeTest: recycleSpy } as unknown as ConstructorParameters<typeof LocalIngestService>[2],
+        async () => undefined,
+        { expectedGalleryRoot: galleryRoot }
+      );
+
+      const result = await service.runJob(1);
+      expect(result.status, result.errorDetail ?? '').toBe('ingested');
+      expect(result.errorCode).toBeNull();
+      expect(db.prepare('SELECT post_id FROM archive_catalog_local_works WHERE id = 901').get()).toEqual({
+        post_id: 1001
+      });
+    } finally {
+      db.close();
+    }
+  });
+
   // =========================================================================
   // §4.2: Unified 5-case conflict parity across all 5 modules + EXPLAIN check
   // =========================================================================
