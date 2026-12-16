@@ -3286,6 +3286,79 @@ export class LocalIngestService {
     }
 
     if (!exactLocal) {
+      // Check for an inactive conflicting row at the exact target path (preserved untouched by
+      // ArchiveCatalogService when owned by another Work, marked local_only, or held by decision)
+      // so we route deterministically to awaiting_review instead of spinning in reconciling.
+      const inactiveCandidates = this.database
+        .prepare(
+          `SELECT local_works.id,
+                  local_works.work_id,
+                  local_works.relative_path,
+                  local_works.absolute_path,
+                  local_works.identity_policy,
+                  local_folders.relative_path AS folder_relative_path,
+                  local_folders.root_path AS folder_root_path
+           FROM archive_catalog_local_works local_works
+           JOIN archive_catalog_local_creator_folders local_folders
+             ON local_folders.id = local_works.local_creator_folder_id
+           WHERE local_works.is_active = 0
+             AND local_folders.is_active = 1
+             AND local_folders.match_status = 'matched'
+             AND local_folders.creator_id = ?
+             ${hasVolumeId ? 'AND local_folders.volume_id = ?' : ''}`
+        )
+        .all(...(hasVolumeId ? [mapping.creator_id, targetPlan.volumeId] : [mapping.creator_id])) as Array<{
+        id: number;
+        work_id: number | null;
+        relative_path: string;
+        absolute_path: string;
+        identity_policy: string;
+        folder_relative_path: string;
+        folder_root_path: string;
+      }>;
+      for (const candidate of inactiveCandidates) {
+        const candAbsCanonical = await canonicalizeLocalIngestPath(candidate.absolute_path).catch(() =>
+          path.resolve(candidate.absolute_path)
+        );
+        const absMatches =
+          foldPath(candAbsCanonical) === foldPath(canonicalTargetPath) &&
+          foldPath(path.basename(candidate.absolute_path)) === foldPath(workFolderName);
+        const candRootCanonical = await canonicalizeLocalIngestPath(candidate.folder_root_path).catch(() =>
+          path.resolve(candidate.folder_root_path)
+        );
+        const folderNorm = normRel(candidate.folder_relative_path);
+        const workRelNorm = normRel(candidate.relative_path);
+        const relMatches =
+          foldPath(candRootCanonical) === foldPath(canonicalVolumeRoot) &&
+          foldPath(folderNorm) === foldPath(targetCreatorRelativePath) &&
+          (foldPath(workRelNorm) === foldPath(normRel(workFolderName)) ||
+            foldPath(workRelNorm) === foldPath(targetRelativePath));
+        if (!absMatches && !relMatches) continue;
+        const hasBlockingDecision = Boolean(
+          this.database
+            .prepare(
+              `SELECT 1 FROM archive_catalog_work_decisions
+               WHERE local_work_id = ?
+                 AND (
+                   (kind = 'different_work' AND state = 'active')
+                   OR (kind = 'same_work' AND state = 'revoked')
+                 )
+               LIMIT 1`
+            )
+            .get(candidate.id)
+        );
+        if (
+          (candidate.work_id !== null && candidate.work_id !== mapping.work_id) ||
+          candidate.identity_policy === 'local_only' ||
+          hasBlockingDecision
+        ) {
+          return routeReconcileReview(
+            'TARGET_IDENTITY_CONFLICT',
+            'An inactive local work record at the committed target directory conflicts with this Work identity; manual review is required'
+          );
+        }
+      }
+
       this.updateJob(jobId, {
         status: 'reconciling',
         phase: 'reconciling',
@@ -3327,6 +3400,16 @@ export class LocalIngestService {
         return routeReconcileReview(
           'TARGET_POST_CONFLICT',
           'The local copy is already bound to a different gallery Post; manual review is required'
+        );
+      }
+      if (
+        exactLocal.post_id === galleryPost.id &&
+        exactLocal.gallery_folder_id !== null &&
+        galleryPost.folder_id !== exactLocal.gallery_folder_id
+      ) {
+        return routeReconcileReview(
+          'TARGET_POST_CONFLICT',
+          'The bound gallery Post does not belong to the local creator gallery folder; manual review is required'
         );
       }
       if (exactLocal.post_id === null) {

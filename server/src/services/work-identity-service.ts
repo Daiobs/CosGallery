@@ -118,182 +118,186 @@ export class WorkIdentityService {
   }
 
   attachPost(localWorkId: number, postId: number): void {
-    const hasVolumeId =
-      tableHasColumn(this.database, 'folders', 'volume_id') &&
-      tableHasColumn(this.database, 'archive_catalog_local_creator_folders', 'volume_id');
-    const post = this.database
-      .prepare(
-        `SELECT p.id,
-                p.folder_id,
-                p.source_path,
-                pf.role AS folder_role
-                ${hasVolumeId ? ', pf.volume_id AS folder_volume_id' : ''}
-         FROM posts p
-         JOIN folders pf ON pf.id = p.folder_id
-         WHERE p.id = ?
-           AND p.is_deleted = 0
-           AND p.is_trashed = 0`
-      )
-      .get(postId) as
-      | {
-          id: number;
-          folder_id: number;
-          source_path: string;
-          folder_role: string;
-          folder_volume_id?: number;
-        }
-      | undefined;
-    if (!post || post.folder_role !== 'normal') throw new Error('Usable Post not found');
+    this.transaction(() => {
+      const hasVolumeId =
+        tableHasColumn(this.database, 'folders', 'volume_id') &&
+        tableHasColumn(this.database, 'archive_catalog_local_creator_folders', 'volume_id');
+      const post = this.database
+        .prepare(
+          `SELECT p.id,
+                  p.folder_id,
+                  p.source_path,
+                  pf.role AS folder_role
+                  ${hasVolumeId ? ', pf.volume_id AS folder_volume_id' : ''}
+           FROM posts p
+           JOIN folders pf ON pf.id = p.folder_id
+           WHERE p.id = ?
+             AND p.is_deleted = 0
+             AND p.is_trashed = 0`
+        )
+        .get(postId) as
+        | {
+            id: number;
+            folder_id: number;
+            source_path: string;
+            folder_role: string;
+            folder_volume_id?: number;
+          }
+        | undefined;
+      if (!post || post.folder_role !== 'normal') throw new Error('Usable Post not found');
 
-    const local = this.database
-      .prepare(
-        `SELECT lw.id,
-                lw.work_id,
-                lw.post_id,
-                lw.is_active AS local_active,
-                lw.match_status AS local_match_status,
-                lw.relative_path AS work_relative_path,
-                lw.absolute_path,
-                lf.id AS local_folder_id,
-                lf.root_path,
-                lf.relative_path AS folder_relative_path,
-                lf.creator_id AS folder_creator_id,
-                lf.gallery_folder_id,
-                lf.is_active AS folder_active,
-                lf.match_status AS folder_match_status,
-                w.creator_id AS work_creator_id
-                ${hasVolumeId ? ', lf.volume_id AS local_volume_id' : ''}
-         FROM archive_catalog_local_works lw
-         JOIN archive_catalog_local_creator_folders lf ON lf.id = lw.local_creator_folder_id
-         LEFT JOIN archive_catalog_works w ON w.id = lw.work_id
-         WHERE lw.id = ?`
-      )
-      .get(localWorkId) as
-      | {
-          id: number;
-          work_id: number | null;
-          post_id: number | null;
-          local_active: number;
-          local_match_status: string;
-          work_relative_path: string;
-          absolute_path: string;
-          local_folder_id: number;
-          root_path: string;
-          folder_relative_path: string;
-          folder_creator_id: number | null;
-          gallery_folder_id: number | null;
-          folder_active: number;
-          folder_match_status: string;
-          work_creator_id: number | null;
-          local_volume_id?: number;
-        }
-      | undefined;
+      const local = this.database
+        .prepare(
+          `SELECT lw.id,
+                  lw.work_id,
+                  lw.post_id,
+                  lw.is_active AS local_active,
+                  lw.match_status AS local_match_status,
+                  lw.relative_path AS work_relative_path,
+                  lw.absolute_path,
+                  lf.id AS local_folder_id,
+                  lf.root_path,
+                  lf.relative_path AS folder_relative_path,
+                  lf.creator_id AS folder_creator_id,
+                  lf.gallery_folder_id,
+                  lf.is_active AS folder_active,
+                  lf.match_status AS folder_match_status,
+                  w.creator_id AS work_creator_id
+                  ${hasVolumeId ? ', lf.volume_id AS local_volume_id' : ''}
+           FROM archive_catalog_local_works lw
+           JOIN archive_catalog_local_creator_folders lf ON lf.id = lw.local_creator_folder_id
+           LEFT JOIN archive_catalog_works w ON w.id = lw.work_id
+           WHERE lw.id = ?`
+        )
+        .get(localWorkId) as
+        | {
+            id: number;
+            work_id: number | null;
+            post_id: number | null;
+            local_active: number;
+            local_match_status: string;
+            work_relative_path: string;
+            absolute_path: string;
+            local_folder_id: number;
+            root_path: string;
+            folder_relative_path: string;
+            folder_creator_id: number | null;
+            gallery_folder_id: number | null;
+            folder_active: number;
+            folder_match_status: string;
+            work_creator_id: number | null;
+            local_volume_id?: number;
+          }
+        | undefined;
 
-    if (
-      !local ||
-      local.work_id === null ||
-      local.local_active !== 1 ||
-      local.local_match_status !== 'matched' ||
-      local.folder_active !== 1 ||
-      local.folder_match_status !== 'matched' ||
-      local.folder_creator_id === null ||
-      local.work_creator_id !== local.folder_creator_id
-    ) {
-      throw new Error('Verified active matched local copy is required before attaching Post');
-    }
-    if (local.post_id !== null && local.post_id !== postId) {
-      throw new Error('Local Post identity conflict');
-    }
-    if (hasVolumeId && local.local_volume_id !== post.folder_volume_id) {
-      throw new Error('Post storage volume does not match local copy volume');
-    }
-    if (local.gallery_folder_id === null || local.gallery_folder_id !== post.folder_id) {
-      throw new Error('Post gallery folder does not match local creator folder');
-    }
-    const competingOwner = this.database
-      .prepare(
-        `SELECT id
-         FROM archive_catalog_local_creator_folders
-         WHERE gallery_folder_id = ?
-           AND id <> ?
-           AND is_active = 1
-           AND match_status = 'matched'
-           AND creator_id IS NOT NULL
-           AND creator_id <> ?
-         LIMIT 1`
-      )
-      .get(post.folder_id, local.local_folder_id, local.folder_creator_id);
-    if (competingOwner) {
-      throw new Error('Post gallery folder is ambiguously owned by multiple creators');
-    }
-
-    const postNorm = normalizeRelativeSlashPath(post.source_path);
-    let canonicalRoot = local.root_path;
-    let canonicalAbs = local.absolute_path;
-    let canonicalFolderRel = local.folder_relative_path;
-    try {
-      canonicalRoot = canonicalizeLocalIngestPathSync(local.root_path);
-      canonicalAbs = canonicalizeLocalIngestPathSync(local.absolute_path);
-      if (local.folder_relative_path) {
-        const resolvedFolder = canonicalizeLocalIngestPathSync(
-          path.resolve(local.root_path, local.folder_relative_path)
-        );
-        canonicalFolderRel = path.relative(canonicalRoot, resolvedFolder);
+      if (
+        !local ||
+        local.work_id === null ||
+        local.local_active !== 1 ||
+        local.local_match_status !== 'matched' ||
+        local.folder_active !== 1 ||
+        local.folder_match_status !== 'matched' ||
+        local.folder_creator_id === null ||
+        local.work_creator_id !== local.folder_creator_id
+      ) {
+        throw new Error('Verified active matched local copy is required before attaching Post');
       }
-    } catch {
-      // Fall back to stored paths when running against virtual/unmounted paths in unit tests.
-    }
-    const absRelNorm = normalizeRelativeSlashPath(path.relative(canonicalRoot, canonicalAbs));
-    const folderRelNorm = normalizeRelativeSlashPath(canonicalFolderRel);
-    const workRelNorm = normalizeRelativeSlashPath(local.work_relative_path);
-    const joinedRelNorm =
-      folderRelNorm && workRelNorm
-        ? workRelNorm.startsWith(`${folderRelNorm}/`)
-          ? workRelNorm
-          : `${folderRelNorm}/${workRelNorm}`
-        : '';
-    if (!postNorm || absRelNorm !== postNorm || (joinedRelNorm && joinedRelNorm !== postNorm)) {
-      throw new Error('Post path does not match the explicit local copy');
-    }
+      if (local.post_id !== null && local.post_id !== postId) {
+        throw new Error('Local Post identity conflict');
+      }
+      if (hasVolumeId && local.local_volume_id !== post.folder_volume_id) {
+        throw new Error('Post storage volume does not match local copy volume');
+      }
+      if (local.gallery_folder_id === null || local.gallery_folder_id !== post.folder_id) {
+        throw new Error('Post gallery folder does not match local creator folder');
+      }
+      const competingOwner = this.database
+        .prepare(
+          `SELECT id
+           FROM archive_catalog_local_creator_folders
+           WHERE gallery_folder_id = ?
+             AND id <> ?
+             AND is_active = 1
+             AND match_status = 'matched'
+             AND creator_id IS NOT NULL
+             AND creator_id <> ?
+           LIMIT 1`
+        )
+        .get(post.folder_id, local.local_folder_id, local.folder_creator_id);
+      if (competingOwner) {
+        throw new Error('Post gallery folder is ambiguously owned by multiple creators');
+      }
 
-    const slashVariants = [
-      postNorm,
-      `${postNorm}/`,
-      postNorm.replaceAll('/', '\\'),
-      `${postNorm.replaceAll('/', '\\')}\\`
-    ];
-    const readableMatches = this.database
-      .prepare(
-        `SELECT id
-         FROM posts
-         WHERE folder_id = ?
-           AND is_deleted = 0
-           AND is_trashed = 0
-           AND source_path IN (?, ?, ?, ?)`
-      )
-      .all(post.folder_id, ...slashVariants) as Array<{ id: number }>;
-    if (readableMatches.length !== 1 || Number(readableMatches[0]?.id) !== postId) {
-      throw new Error('Target directory does not map to a unique readable Post');
-    }
+      const postNorm = normalizeRelativeSlashPath(post.source_path);
+      let canonicalRoot = local.root_path;
+      let canonicalAbs = local.absolute_path;
+      let canonicalFolderRel = local.folder_relative_path;
+      try {
+        const nextRoot = canonicalizeLocalIngestPathSync(local.root_path);
+        const nextAbs = canonicalizeLocalIngestPathSync(local.absolute_path);
+        const nextFolderRel = local.folder_relative_path
+          ? path.relative(
+              nextRoot,
+              canonicalizeLocalIngestPathSync(path.resolve(local.root_path, local.folder_relative_path))
+            )
+          : local.folder_relative_path;
+        canonicalRoot = nextRoot;
+        canonicalAbs = nextAbs;
+        canonicalFolderRel = nextFolderRel;
+      } catch {
+        // Fall back to stored paths together when running against virtual/unmounted paths in unit tests.
+      }
+      const absRelNorm = normalizeRelativeSlashPath(path.relative(canonicalRoot, canonicalAbs));
+      const folderRelNorm = normalizeRelativeSlashPath(canonicalFolderRel);
+      const workRelNorm = normalizeRelativeSlashPath(local.work_relative_path);
+      const joinedRelNorm =
+        folderRelNorm && workRelNorm
+          ? workRelNorm.startsWith(`${folderRelNorm}/`)
+            ? workRelNorm
+            : `${folderRelNorm}/${workRelNorm}`
+          : '';
+      if (!postNorm || absRelNorm !== postNorm || (joinedRelNorm && joinedRelNorm !== postNorm)) {
+        throw new Error('Post path does not match the explicit local copy');
+      }
 
-    assertWorkNotRemoved(this.database, local.work_id);
-    if (
-      this.database
-        .prepare('SELECT id FROM archive_catalog_local_works WHERE post_id = ? AND id <> ?')
-        .get(postId, localWorkId)
-    ) {
-      throw new Error('Post already belongs to another local copy');
-    }
-    this.database.prepare('UPDATE archive_catalog_local_works SET post_id = ? WHERE id = ?').run(postId, localWorkId);
-    const count = this.database
-      .prepare('SELECT COUNT(*) n FROM archive_catalog_local_works WHERE work_id = ?')
-      .get(local.work_id) as { n: number };
-    if (count.n === 1) {
-      this.database
-        .prepare('UPDATE archive_catalog_works SET primary_local_work_id = ? WHERE id = ? AND primary_local_work_id IS NULL')
-        .run(localWorkId, local.work_id);
-    }
-    invalidateGalleryStatisticsCache();
+      const slashVariants = [
+        postNorm,
+        `${postNorm}/`,
+        postNorm.replaceAll('/', '\\'),
+        `${postNorm.replaceAll('/', '\\')}\\`
+      ];
+      const readableMatches = this.database
+        .prepare(
+          `SELECT id
+           FROM posts
+           WHERE folder_id = ?
+             AND is_deleted = 0
+             AND is_trashed = 0
+             AND source_path IN (?, ?, ?, ?)`
+        )
+        .all(post.folder_id, ...slashVariants) as Array<{ id: number }>;
+      if (readableMatches.length !== 1 || Number(readableMatches[0]?.id) !== postId) {
+        throw new Error('Target directory does not map to a unique readable Post');
+      }
+
+      assertWorkNotRemoved(this.database, local.work_id);
+      if (
+        this.database
+          .prepare('SELECT id FROM archive_catalog_local_works WHERE post_id = ? AND id <> ?')
+          .get(postId, localWorkId)
+      ) {
+        throw new Error('Post already belongs to another local copy');
+      }
+      this.database.prepare('UPDATE archive_catalog_local_works SET post_id = ? WHERE id = ?').run(postId, localWorkId);
+      const count = this.database
+        .prepare('SELECT COUNT(*) n FROM archive_catalog_local_works WHERE work_id = ?')
+        .get(local.work_id) as { n: number };
+      if (count.n === 1) {
+        this.database
+          .prepare('UPDATE archive_catalog_works SET primary_local_work_id = ? WHERE id = ? AND primary_local_work_id IS NULL')
+          .run(localWorkId, local.work_id);
+      }
+    });
   }
 
   choosePrimary(localWorkId: number, reason: string): void {

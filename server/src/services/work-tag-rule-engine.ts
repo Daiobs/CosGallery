@@ -469,16 +469,16 @@ function resolveLongestFirstSpans(
       }
     }
 
-    // Defer any primary candidate strictly covered by a longer active competitor (let later phase claim it).
+    // Defer any primary candidate overlapping a strictly longer active competitor (let later phase claim it).
     const activePrimaries: SpanCandidate[] = [];
     for (const cand of primaryCandidates) {
-      const coveredByLongerCompetitor = competitorCandidates.some(
+      const overlappedByLongerCompetitor = competitorCandidates.some(
         (comp) =>
           comp.term.term.length > cand.term.term.length &&
-          comp.start <= cand.start &&
-          comp.end >= cand.end
+          comp.start < cand.end &&
+          cand.start < comp.end
       );
-      if (!coveredByLongerCompetitor) {
+      if (!overlappedByLongerCompetitor) {
         activePrimaries.push(cand);
       }
     }
@@ -524,17 +524,14 @@ function resolveLongestFirstSpans(
         }
       }
 
-      // Mask every span in the component (both accepted AND withheld-ambiguous) so shorter
-      // substrings in lower length buckets (e.g. "日奈" inside ambiguous "明日奈") never falsely fire.
-      for (const item of component) {
-        spansToMask.push({ start: item.candidate.start, end: item.candidate.end });
-      }
-
       const distinctTagIds = new Set(component.map((item) => item.candidate.term.tagId));
       if (distinctTagIds.size === 1) {
         const primaryItems = component.filter((item) => item.isPrimary);
         for (const item of primaryItems) {
           bucketAccepted.push(item.candidate);
+        }
+        for (const item of component) {
+          spansToMask.push({ start: item.candidate.start, end: item.candidate.end });
         }
         continue;
       }
@@ -552,12 +549,29 @@ function resolveLongestFirstSpans(
         );
         if (ipSupportedTagIds.size === 1) {
           const [winnerTagId] = [...ipSupportedTagIds];
-          for (const item of component) {
-            if (item.isPrimary && item.candidate.term.tagId === winnerTagId) {
+          const winners = component.filter((item) => item.candidate.term.tagId === winnerTagId);
+          const primaryWinners = winners.filter((item) => item.isPrimary);
+          if (primaryWinners.length > 0) {
+            for (const item of primaryWinners) {
               bucketAccepted.push(item.candidate);
             }
+            // Mask only the winning spans so non-overlapping tails of losing candidates remain intact.
+            for (const item of winners) {
+              spansToMask.push({ start: item.candidate.start, end: item.candidate.end });
+            }
           }
+          // When the unique IP-supported winner exists solely on non-primary extra competitors
+          // (e.g. a Phase 2b `requires_ip` term), do NOT mask its span here — leave it unmasked
+          // so Phase 2b claims and masks it (shorter Phase 2a primaries overlapping it are already
+          // deferred by the longer-competitor overlap guard).
+          continue;
         }
+      }
+
+      // Ambiguous overlap: withhold all competing candidates and mask the entire component so
+      // shorter substrings in lower length buckets (e.g. "日奈" inside ambiguous "明日奈") never falsely fire.
+      for (const item of component) {
+        spansToMask.push({ start: item.candidate.start, end: item.candidate.end });
       }
     }
 

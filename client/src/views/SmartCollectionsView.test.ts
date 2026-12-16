@@ -723,6 +723,39 @@ describe('Wave 1B PR-3: SmartCollectionsView, SmartCollectionDetailView & Explor
     expect(secondDone).toBe(true);
     expect(store.bySlug.get('theme:starlight')?.id).toBe(11);
 
+    // 1b. [P3] Calling store.reset() WHILE an ensureLoaded request is still in flight drops stale data & isolates new load
+    store.reset();
+    let resolveStale!: typeof resolveTags;
+    let resolveFresh!: typeof resolveTags;
+    const staleDeferred = new Promise<Parameters<typeof resolveTags>[0]>((resolve) => {
+      resolveStale = resolve;
+    });
+    const freshDeferred = new Promise<Parameters<typeof resolveTags>[0]>((resolve) => {
+      resolveFresh = resolve;
+    });
+    vi.mocked(fetchWorkTags).mockReturnValueOnce(staleDeferred).mockReturnValueOnce(freshDeferred);
+    const staleLoad = store.ensureLoaded();
+    await flushPromises();
+    store.reset();
+    const freshLoad = store.ensureLoaded();
+    await flushPromises();
+    resolveStale({
+      items: [draftTag],
+      pinnedItems: [draftTag],
+      countsByNamespace: { ip: 0, character: 0, costume: 0, theme: 0, general: 1 }
+    });
+    await staleLoad;
+    expect(store.items).toEqual([]);
+    expect(store.loaded).toBe(false);
+    resolveFresh({
+      items: [starlightTag],
+      pinnedItems: [starlightTag],
+      countsByNamespace: { ip: 0, character: 0, costume: 0, theme: 1, general: 0 }
+    });
+    await freshLoad;
+    expect(store.loaded).toBe(true);
+    expect(store.items.map((item) => item.slug)).toEqual(['theme:starlight']);
+
     // 2. ExploreView waits for in-flight dictionary fetch before opening SmartCollectionEditorModal (0 dropped include/exclude conditions)
     store.reset();
     let resolveExploreTags!: typeof resolveTags;
@@ -914,7 +947,7 @@ describe('Wave 1B PR-3: SmartCollectionsView, SmartCollectionDetailView & Explor
     expect(detailWrapper.text()).toContain('Beta Set');
     expect(updateSmartCollection).not.toHaveBeenCalled();
 
-    // Switch back to alpha-set, trigger in-flight save on A, switch to beta-set before A resolves -> B stays intact
+    // Switch back to alpha-set, trigger in-flight save on A, switch to beta-set and REOPEN B's editor BEFORE A resolves
     await detailWrapper.setProps({ slug: 'alpha-set' });
     await flushPromises();
     await detailWrapper.get('[data-test="sc-detail-edit"]').trigger('click');
@@ -923,10 +956,40 @@ describe('Wave 1B PR-3: SmartCollectionsView, SmartCollectionDetailView & Explor
     await flushPromises();
     await detailWrapper.setProps({ slug: 'beta-set' });
     await flushPromises();
+    // Reopen B's editor while A's save is STILL in flight: B's submit button MUST NOT be locked!
+    await detailWrapper.get('[data-test="sc-detail-edit"]').trigger('click');
+    await flushPromises();
+    expect(detailWrapper.find('[data-test="smart-collection-editor-modal"]').exists()).toBe(true);
+    expect((detailWrapper.get('[data-test="sc-editor-submit"]').element as HTMLButtonElement).disabled).toBe(false);
+    // Late resolution of A MUST NOT close B's open editor or overwrite B's view
     resolveUpdateA({ collection: { ...scA, name: 'Saved Alpha Late' } });
     await flushPromises();
+    expect(detailWrapper.find('[data-test="smart-collection-editor-modal"]').exists()).toBe(true);
     expect(detailWrapper.text()).toContain('Beta Set');
     expect(detailWrapper.text()).not.toContain('Saved Alpha Late');
+
+    // Late rejection of A while B's editor is reopened MUST NOT leak A's error into B's editor
+    let rejectUpdateA!: (err: Error) => void;
+    vi.mocked(updateSmartCollection).mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectUpdateA = reject;
+        })
+    );
+    await detailWrapper.setProps({ slug: 'alpha-set' });
+    await flushPromises();
+    await detailWrapper.get('[data-test="sc-detail-edit"]').trigger('click');
+    await flushPromises();
+    await detailWrapper.get('[data-test="sc-editor-submit"]').trigger('click');
+    await flushPromises();
+    await detailWrapper.setProps({ slug: 'beta-set' });
+    await flushPromises();
+    await detailWrapper.get('[data-test="sc-detail-edit"]').trigger('click');
+    await flushPromises();
+    rejectUpdateA(new Error('Stale Alpha Save Error'));
+    await flushPromises();
+    expect(detailWrapper.find('[data-test="smart-collection-editor-modal"]').exists()).toBe(true);
+    expect(detailWrapper.get('[data-test="smart-collection-editor-modal"]').text()).not.toContain('Stale Alpha Save Error');
 
     detailWrapper.unmount();
   });

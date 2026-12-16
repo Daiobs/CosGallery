@@ -147,7 +147,7 @@ export interface UpstreamDeclarationSnapshotView {
 }
 
 export interface UpstreamDeclarationChangeSummary {
-  kind: 'same_key_drift' | 'order_collision_key_shift';
+  kind: 'same_key_drift' | 'order_collision_key_shift' | 'unnumbered_key_shift';
   previousSourceWorkId: string;
   previousWorkId: number;
   previous: UpstreamDeclarationSnapshotView;

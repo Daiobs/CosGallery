@@ -239,10 +239,10 @@ function retryFailedLoad() {
 }
 
 async function handleSaved(saved: SmartCollectionSummary) {
-  editorOpen.value = false;
   if (saved.slug !== props.slug) {
     return;
   }
+  editorOpen.value = false;
   collection.value = saved;
   await loadPage(1, true);
 }

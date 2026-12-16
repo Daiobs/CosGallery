@@ -10,8 +10,16 @@ import {
   invalidateUpstreamRadarCache,
   UpstreamRadarService
 } from '../src/services/upstream/upstream-radar-service.js';
+import { ArchiveLocalFulfillmentService } from '../src/services/archive-local-fulfillment-service.js';
+import { LocalFolderAdmissionService } from '../src/services/local-folder-admission-service.js';
+import {
+  computeWaitingManifestSummaryFromEntries,
+  computeWaitingRootKey,
+  writeUpstreamUnpackProvenance
+} from '../src/services/upstream/safe-archive-unpacker.js';
 import { loadOccupiedStagingTasksByEntryId } from '../src/services/upstream/upstream-staging-occupancy.js';
 import { UpstreamStagingService } from '../src/services/upstream/upstream-staging-service.js';
+import { WorkIdentityService } from '../src/services/work-identity-service.js';
 
 const NOW = '2026-12-16T00:00:00.000Z';
 const TEST_DNS = async () => [{ address: '93.184.216.34', family: 4 }];
@@ -993,6 +1001,585 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
         mediaSummary: '10P / 20M'
       });
       expect(detectSubstantiveDeclarationDrift(snapA, snapB)).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  // =========================================================================
+  // Round 2 Red-Team Regressions: P1-5, P1-6, P1-7 & P3
+  // =========================================================================
+  it('§5.2 [P1-5]: detects unnumbered entry (unnum:<hash>) expansion drift and blocks blind Tier-0/confirm', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-stage2-p15-unnum-'));
+    tempRoots.push(tempDir);
+    const galleryRoot = path.join(tempDir, 'gallery');
+    await fs.mkdir(path.join(galleryRoot, 'Alpha', 'Spring Set'), { recursive: true });
+
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      seedVolume(db, galleryRoot);
+      seedSource(db, '2026-12-10T00:00:00');
+      seedCreatorWithLiveWork(db, {
+        creatorId: 1,
+        creatorName: 'Alpha',
+        workId: 100,
+        workTitle: 'Spring Set',
+        localFolderId: 10,
+        localWorkId: 100,
+        galleryFolderId: 10,
+        postId: 1001,
+        imageId: 10001,
+        galleryRoot,
+        workDirName: 'Spring Set'
+      });
+      seedSubscription(db, { id: 1, creatorId: 1, wpPostId: 710, title: 'Alpha 合集' });
+      seedEntry(db, {
+        id: 1,
+        subscriptionId: 1,
+        entryKey: 'unnum:oldhash1',
+        sourceOrder: null,
+        sourceOrderLabel: null,
+        cleanTitle: 'Spring Set',
+        mediaSummary: '40P-200MB',
+        declaredImages: 40,
+        declaredVideos: null,
+        declaredBytes: 200 * 1024 * 1024
+      });
+
+      const radar = new UpstreamRadarService(db);
+      radar.confirmLegacyLocalCoverageBatch(1, {
+        source: 'ecytt',
+        requestKey: 'rk-unnum-init',
+        items: [{ entryId: 1, localWorkId: 100 }]
+      });
+      expect(radar.getCreatorReconciliation(1, 'ecytt').buckets.confirmedSatisfied).toHaveLength(1);
+
+      // Upstream expands unnumbered entry -> content hash changes -> new entry_key 'unnum:newhash2'
+      db.prepare('UPDATE upstream_catalog_entries SET is_active = 0 WHERE id = 1').run();
+      seedEntry(db, {
+        id: 2,
+        subscriptionId: 1,
+        entryKey: 'unnum:newhash2',
+        sourceOrder: null,
+        sourceOrderLabel: null,
+        cleanTitle: 'Spring Set',
+        mediaSummary: '100P2V-2GB',
+        declaredImages: 100,
+        declaredVideos: 2,
+        declaredBytes: 2 * 1024 * 1024 * 1024
+      });
+      invalidateUpstreamRadarCache();
+
+      const rec = radar.getCreatorReconciliation(1, 'ecytt');
+      expect(rec.counts.confirmedSatisfied).toBe(0);
+      expect(rec.counts.likelyOwnedConfirmable).toBe(0);
+      const drifted = rec.buckets.likelyOwnedUnaccepted.find((e) => e.entryId === 2);
+      expect(drifted).toBeDefined();
+      expect(drifted!.subKind).toBe('source_declaration_changed');
+      expect(drifted!.canOneClickConfirm).toBe(false);
+      expect(drifted!.declarationChange?.kind).toBe('unnumbered_key_shift');
+      expect(drifted!.declarationChange?.changedFields).toEqual(expect.arrayContaining(['images', 'videos', 'bytes']));
+
+      // Blind confirmation without expectedDeclarationFingerprint MUST fail closed (409)
+      expect(() =>
+        radar.confirmLegacyLocalCoverageBatch(1, {
+          source: 'ecytt',
+          requestKey: 'rk-unnum-blind',
+          items: [{ entryId: 2, localWorkId: 100 }]
+        })
+      ).toThrow(/声明指纹/);
+
+      // Confirmation WITH previewed fingerprint succeeds
+      const ok = radar.confirmLegacyLocalCoverageBatch(1, {
+        source: 'ecytt',
+        requestKey: 'rk-unnum-confirm',
+        items: [{ entryId: 2, localWorkId: 100, expectedDeclarationFingerprint: drifted!.declarationFingerprint! }]
+      });
+      expect(ok.confirmedCount).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('§5.2 [P1-6 + P3]: refreshes unfulfilled/inactive source_works on confirm & local-admission re-ingest, and handles pre-PR70 metadata with 0 false positives', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-stage2-p16-refresh-'));
+    tempRoots.push(tempDir);
+    const galleryRoot = path.join(tempDir, 'gallery');
+    const waitingRoot = path.join(tempDir, 'waiting');
+    await fs.mkdir(path.join(galleryRoot, 'Alpha', 'Set A'), { recursive: true });
+    await fs.mkdir(path.join(galleryRoot, 'Alpha', 'Set B'), { recursive: true });
+    await fs.mkdir(path.join(galleryRoot, 'Alpha', 'Set C'), { recursive: true });
+    await fs.mkdir(path.join(galleryRoot, 'Alpha', 'LegacyPre70'), { recursive: true });
+    await fs.mkdir(path.join(waitingRoot, 'Alpha', 'Set C Updated'), { recursive: true });
+    await fs.writeFile(path.join(waitingRoot, 'Alpha', 'Set C Updated', '001.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      seedVolume(db, galleryRoot);
+      seedSource(db, '2026-12-10T00:00:00');
+      seedCreatorWithLiveWork(db, {
+        creatorId: 1,
+        creatorName: 'Alpha',
+        workId: 101,
+        workTitle: 'Set A',
+        localFolderId: 10,
+        localWorkId: 101,
+        galleryFolderId: 10,
+        postId: 1001,
+        imageId: 10001,
+        galleryRoot,
+        workDirName: 'Set A'
+      });
+      // Additional works under Creator 1
+      for (const [wid, lid, pid, iid, title] of [
+        [102, 102, 1002, 10002, 'Set B'],
+        [103, 103, 1003, 10003, 'Set C'],
+        [104, 104, 1004, 10004, 'LegacyPre70']
+      ] as const) {
+        db.prepare(
+          `INSERT INTO archive_catalog_works (id, creator_id, display_title, created_at, updated_at)
+           VALUES (?, 1, ?, ?, ?)`
+        ).run(wid, title, NOW, NOW);
+        db.prepare(
+          `INSERT INTO posts (id, folder_id, source_path, post_type, sort_timestamp, is_deleted, is_trashed)
+           VALUES (?, 10, ?, 'carousel', 1700000000000, 0, 0)`
+        ).run(pid, `Alpha/${title}`);
+        db.prepare(
+          `INSERT INTO images (id, folder_id, filename, extension, relative_path, absolute_path, file_size, width, height, media_type, mime_type, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp, thumbnail_path, preview_path, is_deleted, is_trashed)
+           VALUES (?, 10, '001.jpg', '.jpg', ?, ?, 2048, 100, 100, 'image', 'image/jpeg', ?, 1700000000000, ?, 1700000000000, 'thumb.webp', 'prev.webp', 0, 0)`
+        ).run(iid, `Alpha/${title}/001.jpg`, path.join(galleryRoot, 'Alpha', title, '001.jpg'), `fp-${iid}`, NOW);
+        db.prepare('INSERT INTO post_items (post_id, image_id, position) VALUES (?, ?, 1)').run(pid, iid);
+        db.prepare(
+          `INSERT INTO archive_catalog_local_works
+           (id, local_creator_folder_id, work_id, post_id, relative_path, absolute_path, folder_name, image_count, video_count, total_bytes, match_status, is_active, scanned_at, created_at, updated_at)
+           VALUES (?, 10, ?, ?, ?, ?, ?, 1, 0, 2048, 'matched', 1, ?, ?, ?)`
+        ).run(lid, wid, pid, title, path.join(galleryRoot, 'Alpha', title), title, NOW, NOW, NOW);
+      }
+
+      seedSubscription(db, { id: 1, creatorId: 1, wpPostId: 720, title: 'Alpha 合集' });
+      db.prepare(
+        `INSERT INTO archive_catalog_collections (id, creator_id, source, source_collection_id, title, observed_at, is_active, created_at, updated_at)
+         VALUES (1, 1, 'ecytt', 'post:720', 'Alpha 合集', ?, 1, ?, ?)`
+      ).run(NOW, NOW, NOW);
+
+      // (a) existingSw active=1, fulfilled=0 with stale declaration -> confirm refreshes declaration so next reconcile is confirmed_satisfied
+      seedEntry(db, {
+        id: 1,
+        subscriptionId: 1,
+        entryKey: 'ord:1',
+        sourceOrder: 1,
+        sourceOrderLabel: 'NO.001',
+        cleanTitle: 'Set A',
+        mediaSummary: '65P2V-680MB',
+        declaredImages: 65,
+        declaredVideos: 2,
+        declaredBytes: 680 * 1024 * 1024
+      });
+      db.prepare(
+        `INSERT INTO archive_catalog_source_works
+         (id, work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, media_summary, metadata_json, is_active, first_seen_at, last_seen_at)
+         VALUES (11, 101, 1, 'ecytt', 'ord:1', 1, 'NO.001', 'Set A', '40P-200MB', '{}', 1, ?, ?)`
+      ).run(NOW, NOW);
+
+      const radar = new UpstreamRadarService(db);
+      radar.confirmLegacyLocalCoverageBatch(1, {
+        source: 'ecytt',
+        requestKey: 'rk-p16-unfulfilled',
+        items: [{ entryId: 1, localWorkId: 101 }]
+      });
+      expect(db.prepare('SELECT media_summary FROM archive_catalog_source_works WHERE id = 11').get()).toEqual({
+        media_summary: '65P2V-680MB'
+      });
+      expect(radar.getCreatorReconciliation(1, 'ecytt').buckets.confirmedSatisfied.map((e) => e.entryId)).toContain(1);
+
+      // (b) existingSw is_active=0 with stale declaration -> requires fingerprint AND refreshes on reactivation
+      seedEntry(db, {
+        id: 2,
+        subscriptionId: 1,
+        entryKey: 'ord:2',
+        sourceOrder: 2,
+        sourceOrderLabel: 'NO.002',
+        cleanTitle: 'Set B',
+        mediaSummary: '80P-900MB',
+        declaredImages: 80,
+        declaredVideos: 0,
+        declaredBytes: 900 * 1024 * 1024
+      });
+      db.prepare(
+        `INSERT INTO archive_catalog_source_works
+         (id, work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, media_summary, metadata_json, is_active, first_seen_at, last_seen_at)
+         VALUES (12, 102, 1, 'ecytt', 'ord:2', 2, 'NO.002', 'Set B', '20P-100MB', '{}', 0, ?, ?)`
+      ).run(NOW, NOW);
+      expect(() =>
+        radar.confirmLegacyLocalCoverageBatch(1, {
+          source: 'ecytt',
+          requestKey: 'rk-p16-inactive-blind',
+          items: [{ entryId: 2, localWorkId: 102 }]
+        })
+      ).toThrow(/声明指纹/);
+      const fpB = buildCanonicalDeclarationSnapshot({
+        entryKey: 'ord:2',
+        sourceOrder: 2,
+        title: 'Set B',
+        mediaSummary: '80P-900MB',
+        declaredImages: 80,
+        declaredVideos: 0,
+        declaredBytes: 900 * 1024 * 1024
+      }).fingerprint;
+      radar.confirmLegacyLocalCoverageBatch(1, {
+        source: 'ecytt',
+        requestKey: 'rk-p16-inactive-ok',
+        items: [{ entryId: 2, localWorkId: 102, expectedDeclarationFingerprint: fpB }]
+      });
+      expect(db.prepare('SELECT is_active, media_summary FROM archive_catalog_source_works WHERE id = 12').get()).toEqual({
+        is_active: 1,
+        media_summary: '80P-900MB'
+      });
+      expect(radar.getCreatorReconciliation(1, 'ecytt').buckets.confirmedSatisfied.map((e) => e.entryId)).toContain(2);
+
+      // (c) LocalFolderAdmissionService.fulfillUpstreamOrigin refreshes existing source_work on re-ingest after drift
+      seedEntry(db, {
+        id: 3,
+        subscriptionId: 1,
+        entryKey: 'ord:3',
+        sourceOrder: 3,
+        sourceOrderLabel: 'NO.003',
+        cleanTitle: 'Set C',
+        mediaSummary: '118P2V 2.0GB',
+        declaredImages: 118,
+        declaredVideos: 2,
+        declaredBytes: 2_147_483_648
+      });
+      db.prepare(
+        `INSERT INTO archive_catalog_source_works
+         (id, work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, media_summary, metadata_json, is_active, first_seen_at, last_seen_at)
+         VALUES (13, 103, 1, 'ecytt', 'ord:3', 3, 'NO.003', 'Set C', '118P2V-847MB', '{}', 1, ?, ?)`
+      ).run(NOW, NOW);
+      db.prepare(
+        `INSERT INTO archive_catalog_work_decisions (id, decision_key, kind, work_id, local_work_id, source_work_id, state, reason, payload_json)
+         VALUES (130, 'k-p16-id-103', 'same_work', 103, 103, NULL, 'active', 'test-identity', '{}')`
+      ).run();
+      new ArchiveLocalFulfillmentService(db).accept({
+        decisionKey: 'k-p16-old-accept-103',
+        sourceWorkId: 13,
+        localWorkId: 103,
+        taskIds: [],
+        reason: 'old-accept',
+        preverifiedOnlineLocalWorkId: 103
+      });
+      invalidateUpstreamRadarCache();
+      expect(
+        radar.getCreatorReconciliation(1, 'ecytt').buckets.likelyOwnedUnaccepted.find((e) => e.entryId === 3)?.declarationChange?.kind
+      ).toBe('same_key_drift');
+      db.prepare(
+        `INSERT INTO upstream_unpack_jobs
+         (id, subscription_id, entry_id, creator_id, source, source_archive_path, source_archive_name,
+          source_archive_size, source_archive_mtime, source_archive_sha256, status, cleanup_status,
+          waiting_parent_name, waiting_work_dir_name, created_at, updated_at)
+         VALUES (301, 1, 3, 1, 'ecytt', '/inbox/003.7z', '003.7z', 100, 1, 'sha-301', 'unpacked', 'not_ready', 'Alpha', 'Set C Updated', ?, ?)`
+      ).run(NOW, NOW);
+
+      const canonicalWaitingRoot = await fs.realpath(waitingRoot);
+      const manifestEntries = [{ relativePath: '001.jpg', size: 4, kind: 'image' as const, dev: '0', ino: '0', mtimeNs: '0' }];
+      const manifestSummary = computeWaitingManifestSummaryFromEntries(manifestEntries);
+      writeUpstreamUnpackProvenance(db, {
+        version: 1,
+        unpackJobId: 301,
+        creatorId: 1,
+        targetVolumeId: 1,
+        waitingRootKey: computeWaitingRootKey(canonicalWaitingRoot),
+        waitingParentName: 'Alpha',
+        waitingWorkDirName: 'Set C Updated',
+        dirDev: '0',
+        dirIno: '0',
+        fileCount: manifestSummary.fileCount,
+        totalBytes: manifestSummary.totalBytes,
+        manifestDigest: manifestSummary.manifestDigest,
+        publishedAt: NOW
+      });
+
+      const admission = new LocalFolderAdmissionService(db, galleryRoot);
+      const liveInputRoot = path.join(waitingRoot, 'Alpha');
+      const fulfilled = await (
+        admission as unknown as {
+          fulfillUpstreamOrigin: (
+            plan: { planId: string; creatorId: number; inputRoot: string },
+            item: {
+              key: string;
+              sourceRelativePath: string;
+              manifest: Array<{ relativePath: string; size: number; kind: string }>;
+              upstreamOrigin?: { unpackJobId: number; entryId: number | null; source: string; stagingTaskId: number | null };
+            },
+            identity: WorkIdentityService,
+            workId: number,
+            localWorkId: number,
+            volumeCtx: { volumeId: number; isRebound: boolean },
+            liveInputRoot: string
+          ) => Promise<boolean>;
+        }
+      ).fulfillUpstreamOrigin(
+        { planId: 'plan-p16', creatorId: 1, inputRoot: liveInputRoot },
+        {
+          key: 'item-p16',
+          sourceRelativePath: 'Set C Updated',
+          manifest: manifestEntries,
+          upstreamOrigin: { unpackJobId: 301, entryId: 3, source: 'ecytt', stagingTaskId: null }
+        },
+        new WorkIdentityService(db),
+        103,
+        103,
+        { volumeId: 1, isRebound: false },
+        liveInputRoot
+      );
+      expect(fulfilled).toBe(true);
+      const swC = db
+        .prepare('SELECT media_summary, metadata_json FROM archive_catalog_source_works WHERE id = 13')
+        .get() as { media_summary: string; metadata_json: string };
+      expect(swC.media_summary).toBe('118P2V 2.0GB');
+      const swCMeta = JSON.parse(swC.metadata_json) as { declaredBytes?: number; declarationFingerprint?: string };
+      expect(swCMeta.declaredBytes).toBe(2_147_483_648);
+      expect(typeof swCMeta.declarationFingerprint).toBe('string');
+      expect(swCMeta.declarationFingerprint?.length).toBeGreaterThan(0);
+      const acceptDecisions103 = db
+        .prepare("SELECT COUNT(*) AS n FROM archive_catalog_work_decisions WHERE work_id = 103 AND kind = 'accept_version'")
+        .get() as { n: number };
+      expect(Number(acceptDecisions103.n)).toBe(2);
+      invalidateUpstreamRadarCache();
+      expect(radar.getCreatorReconciliation(1, 'ecytt').buckets.confirmedSatisfied.map((e) => e.entryId)).toContain(3);
+
+      // (d) [P3] Pre-PR70 source_work WITHOUT declaredBytes in metadata_json: 0 false positives when unchanged,
+      //     and exact drift detection when declaredBytes changes from 888,143,872 (847MB) -> 2,147,483,648 (2.0GB)
+      seedEntry(db, {
+        id: 4,
+        subscriptionId: 1,
+        entryKey: 'ord:296',
+        sourceOrder: 296,
+        sourceOrderLabel: 'NO.296',
+        cleanTitle: 'LegacyPre70',
+        mediaSummary: '118P2V-847MB',
+        declaredImages: 118,
+        declaredVideos: 2,
+        declaredBytes: 888_143_872
+      });
+      db.prepare(
+        `INSERT INTO archive_catalog_source_works
+         (id, work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, media_summary, metadata_json, is_active, first_seen_at, last_seen_at)
+         VALUES (14, 104, 1, 'ecytt', 'ord:296', 296, 'NO.296', 'LegacyPre70', '118P2V-847MB', '{"orderCollision":false}', 1, ?, ?)`
+      ).run(NOW, NOW);
+      db.prepare(
+        `INSERT INTO archive_catalog_work_decisions (id, decision_key, kind, work_id, local_work_id, source_work_id, state, reason, payload_json)
+         VALUES (140, 'k-pre70-id', 'same_work', 104, 104, NULL, 'active', 'pre70-id', '{}')`
+      ).run();
+      new ArchiveLocalFulfillmentService(db).accept({
+        decisionKey: 'k-pre70',
+        sourceWorkId: 14,
+        localWorkId: 104,
+        taskIds: [],
+        reason: 'pre70',
+        preverifiedOnlineLocalWorkId: 104
+      });
+      invalidateUpstreamRadarCache();
+      expect(radar.getCreatorReconciliation(1, 'ecytt').buckets.confirmedSatisfied.map((e) => e.entryId)).toContain(4);
+
+      db.prepare(
+        "UPDATE upstream_catalog_entries SET media_summary = '118P2V 2.0GB', declared_bytes = 2147483648 WHERE id = 4"
+      ).run();
+      invalidateUpstreamRadarCache();
+      const pre70Drifted = radar.getCreatorReconciliation(1, 'ecytt').buckets.likelyOwnedUnaccepted.find((e) => e.entryId === 4);
+      expect(pre70Drifted?.subKind).toBe('source_declaration_changed');
+      expect(pre70Drifted?.declarationChange?.changedFields).toEqual(['bytes']);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('§5.3 [P1-7 + P3]: blocks force:true out-of-order snapshot regression, guards circuit.tripped with syncStartedAt, and fails closed on non-EOF HTTP 400', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      seedSource(db, '2026-12-10T00:00:00');
+      db.prepare(
+        `INSERT INTO archive_catalog_creators (id, canonical_name, normalized_name, seed_source, seed_source_creator_id, is_active, created_at, updated_at)
+         VALUES (1, 'Alpha', 'alpha', 'test', 'creator-1', 1, ?, ?)`
+      ).run(NOW, NOW);
+      seedSubscription(db, {
+        id: 1,
+        creatorId: 1,
+        wpPostId: 801,
+        title: 'Alpha 合集',
+        lastModifiedGmt: '2026-12-10T00:00:00'
+      });
+
+      // 1. Slow force:true full sync fetches older T1 while concurrent targeted sync commits newer T2 (with NO.002)
+      let releaseSlowForce!: () => void;
+      const slowForceGate = new Promise<void>((resolve) => {
+        releaseSlowForce = resolve;
+      });
+      const radarForce = new UpstreamRadarService(db, {
+        dnsLookupImpl: TEST_DNS,
+        fetchImpl: (async (url: string | URL) => {
+          const u = new URL(String(url));
+          if (u.searchParams.get('include') === '801') {
+            return new Response(
+              JSON.stringify([
+                {
+                  id: 801,
+                  modified_gmt: '2026-12-15T00:00:00',
+                  categories: [2],
+                  title: { rendered: 'Alpha 合集 [2套]' },
+                  content: { rendered: '<blockquote>NO.001 Old [10P-20MB]<br>NO.002 New [15P-30MB]</blockquote>' }
+                }
+              ]),
+              { status: 200, headers: { 'content-type': 'application/json' } }
+            );
+          }
+          // Full force sync fetches older T1 snapshot, stalls until targeted commits T2
+          await slowForceGate;
+          return new Response(
+            JSON.stringify([
+              {
+                id: 801,
+                modified_gmt: '2026-12-11T00:00:00',
+                categories: [2],
+                title: { rendered: 'Alpha 合集 [1套]' },
+                content: { rendered: '<blockquote>NO.001 Old [10P-20MB]</blockquote>' }
+              }
+            ]),
+            { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+          );
+        }) as typeof fetch
+      });
+
+      const slowForcePromise = radarForce.syncSource('ecytt', { force: true });
+      await new Promise((r) => setTimeout(r, 15));
+      const fastTargeted = await radarForce.syncSource('ecytt', { creatorId: 1, force: true });
+      expect(fastTargeted.updatedCount).toBe(1);
+      releaseSlowForce();
+      await slowForcePromise;
+
+      // Newer T2 snapshot & NO.002 MUST NOT be regressed or deactivated by slow force:true full sync!
+      expect(
+        db.prepare('SELECT last_modified_gmt, last_parsed_entry_count FROM upstream_subscriptions WHERE id = 1').get()
+      ).toEqual({
+        last_modified_gmt: '2026-12-15T00:00:00',
+        last_parsed_entry_count: 2
+      });
+      expect(
+        db.prepare("SELECT is_active FROM upstream_catalog_entries WHERE subscription_id = 1 AND entry_key = 'ord:2'").get()
+      ).toEqual({ is_active: 1 });
+
+      // 2. Older sync hitting circuit.tripped after a newer sync already updated last_synced_at MUST NOT clobber ok status
+      let releaseCircuitSync!: () => void;
+      const circuitGate = new Promise<void>((resolve) => {
+        releaseCircuitSync = resolve;
+      });
+      let firstCircuitFetch = true;
+      const radarCircuit = new UpstreamRadarService(db, {
+        dnsLookupImpl: TEST_DNS,
+        fetchImpl: (async () => {
+          if (firstCircuitFetch) {
+            firstCircuitFetch = false;
+            await circuitGate;
+            // Empty content triggers circuit breaker against existing last_parsed_entry_count = 2
+            return new Response(
+              JSON.stringify([
+                {
+                  id: 801,
+                  modified_gmt: '2026-12-16T00:00:00',
+                  categories: [2],
+                  title: { rendered: 'Alpha 合集' },
+                  content: { rendered: '<p>temporarily broken HTML</p>' }
+                }
+              ]),
+              { status: 200, headers: { 'content-type': 'application/json' } }
+            );
+          }
+          return new Response(
+            JSON.stringify([
+              {
+                id: 801,
+                modified_gmt: '2026-12-16T00:00:00',
+                categories: [2],
+                title: { rendered: 'Alpha 合集 [2套]' },
+                content: { rendered: '<blockquote>NO.001 Old [10P-20MB]<br>NO.002 New [15P-30MB]</blockquote>' }
+              }
+            ]),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }) as typeof fetch
+      });
+      const olderCircuitPromise = radarCircuit.syncSource('ecytt', { creatorId: 1, force: true });
+      await new Promise((r) => setTimeout(r, 25));
+      await radarCircuit.syncSource('ecytt', { subscriptionId: 1, force: true });
+      releaseCircuitSync();
+      await olderCircuitPromise;
+      expect(
+        db.prepare('SELECT last_sync_status, circuit_breaker_tripped FROM upstream_subscriptions WHERE id = 1').get()
+      ).toEqual({
+        last_sync_status: 'ok',
+        circuit_breaker_tripped: 0
+      });
+
+      // 3. [P3] Non-EOF real HTTP 400 errors MUST fail closed instead of being swallowed as EOF
+      // Helper returning a full 100-item page 1 (without x-wp-totalpages) so adapter fetches page 2
+      const fullPage1 = Array.from({ length: 100 }, (_, i) => ({
+        id: 2000 + i,
+        modified_gmt: '2026-12-11T00:00:00',
+        categories: [2]
+      }));
+
+      // 3a: rest_invalid_param JSON 400 on page 2 -> throws (not treated as EOF)
+      const radarInvalidParam = new UpstreamRadarService(db, {
+        dnsLookupImpl: TEST_DNS,
+        fetchImpl: (async (url: string | URL) => {
+          const u = new URL(String(url));
+          const page = Number(u.searchParams.get('page') ?? '1');
+          if (page === 1) {
+            return new Response(JSON.stringify(fullPage1), {
+              status: 200,
+              headers: { 'content-type': 'application/json' }
+            });
+          }
+          return new Response(JSON.stringify({ code: 'rest_invalid_param', message: 'Invalid parameter' }), {
+            status: 400,
+            headers: { 'content-type': 'application/json' }
+          });
+        }) as typeof fetch
+      });
+      await expect(radarInvalidParam.syncSource('ecytt')).rejects.toThrow();
+
+      // 3b: Non-JSON HTML 400 on page 2 -> throws
+      const radarHtml400 = new UpstreamRadarService(db, {
+        dnsLookupImpl: TEST_DNS,
+        fetchImpl: (async (url: string | URL) => {
+          const u = new URL(String(url));
+          const page = Number(u.searchParams.get('page') ?? '1');
+          if (page === 1) {
+            return new Response(JSON.stringify(fullPage1), {
+              status: 200,
+              headers: { 'content-type': 'application/json' }
+            });
+          }
+          return new Response('<html>400 Bad Request</html>', {
+            status: 400,
+            headers: { 'content-type': 'text/html' }
+          });
+        }) as typeof fetch
+      });
+      await expect(radarHtml400.syncSource('ecytt')).rejects.toThrow();
+
+      // 3c: rest_post_invalid_page_number on page 1 -> throws (EOF only valid on page > 1)
+      const radarPage1Eof = new UpstreamRadarService(db, {
+        dnsLookupImpl: TEST_DNS,
+        fetchImpl: (async () =>
+          new Response(JSON.stringify({ code: 'rest_post_invalid_page_number', message: 'Invalid page' }), {
+            status: 400,
+            headers: { 'content-type': 'application/json' }
+          })) as typeof fetch
+      });
+      await expect(radarPage1Eof.syncSource('ecytt')).rejects.toThrow();
     } finally {
       db.close();
     }

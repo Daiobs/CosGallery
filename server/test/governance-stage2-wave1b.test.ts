@@ -295,6 +295,42 @@ describe('Governance Stage 2 — Module 1: Wave 1B Pre-Enablement Hardening (G11
       'ip:blue-archive',
       'ip:sword-art-online'
     ]);
+    // 8. [P1-1] Single-IP title where winning character is `requires_ip` (non-primary in Phase 2a) MUST NOT be masked!
+    expect(extractWorkTitleTags('SAO Asuna', [], mixedIdx).matches.map((m) => m.slug).sort()).toEqual([
+      'character:asuna-sao',
+      'ip:sword-art-online'
+    ]);
+    expect(extractWorkTitleTags('Blue Archive Asuna', [], mixedIdx).matches.map((m) => m.slug).sort()).toEqual([
+      'character:asuna-ba',
+      'ip:blue-archive'
+    ]);
+
+    // 9. [P2-1] Partial overlap: shorter `auto` character ("猫酱", len 2) must defer to strictly longer IP-satisfied
+    //    `requires_ip` character ("小黑猫", len 3) in "IPX 小黑猫酱" (overlap on "猫", not strict containment)
+    const overlapDefs: RuleEngineTagDefinitionInput[] = [
+      { id: 1, namespace: 'ip', slug: 'ip:alpha', displayName: 'IPX', normalizedName: 'ipx', impliedTagId: null },
+      { id: 2, namespace: 'ip', slug: 'ip:beta', displayName: 'IPY', normalizedName: 'ipy', impliedTagId: null },
+      { id: 10, namespace: 'character', slug: 'character:cat-short', displayName: '猫酱', normalizedName: '猫酱', impliedTagId: 2 },
+      { id: 20, namespace: 'character', slug: 'character:black-cat', displayName: '小黑猫', normalizedName: '小黑猫', impliedTagId: 1 },
+      { id: 21, namespace: 'character', slug: 'character:cat-tail', displayName: '黑猫花', normalizedName: '黑猫花', impliedTagId: 2 },
+      { id: 30, namespace: 'costume', slug: 'costume:bridal', displayName: '花嫁', normalizedName: '花嫁', impliedTagId: null }
+    ];
+    const overlapAliases: RuleEngineAliasInput[] = [
+      { id: 1, tagId: 20, alias: '小黑猫', normalizedAlias: '小黑猫', matchMode: 'requires_ip', isEnabled: true },
+      { id: 2, tagId: 10, alias: '猫酱', normalizedAlias: '猫酱', matchMode: 'auto', isEnabled: true },
+      { id: 3, tagId: 21, alias: '黑猫花', normalizedAlias: '黑猫花', matchMode: 'auto', isEnabled: true }
+    ];
+    const overlapIdx = compileWorkTagRuleIndex(overlapDefs, overlapAliases);
+    expect(extractWorkTitleTags('IPX 小黑猫酱', [], overlapIdx).matches.map((m) => m.slug).sort()).toEqual([
+      'character:black-cat',
+      'ip:alpha'
+    ]);
+    // 10. [P3-1] Unique IP winner ("小黑猫") must mask ONLY its own span, preserving non-overlapping tail "花嫁"
+    expect(extractWorkTitleTags('IPX 小黑猫花嫁', [], overlapIdx).matches.map((m) => m.slug).sort()).toEqual([
+      'character:black-cat',
+      'costume:bridal',
+      'ip:alpha'
+    ]);
   });
 
   it('G13: mergeTags honors keepSourceNameAsAlias=false even when source has primary-name override alias', () => {

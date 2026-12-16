@@ -195,6 +195,7 @@ export function buildDefaultWorkCopySql(
       CROSS JOIN archive_catalog_works presentation_work
         ON presentation_work.id = presentation_copy.work_id
       WHERE presentation_gallery_folder.id = ${postAlias}.folder_id
+        AND presentation_gallery_folder.role = 'normal'
         ${includeVolumeCheck ? 'AND presentation_folder.volume_id = presentation_gallery_folder.volume_id' : ''}
         AND presentation_folder.match_status = 'matched'
         AND presentation_folder.creator_id IS NOT NULL
@@ -258,6 +259,8 @@ export function buildExcludedExplicitPrimaryCopyPostIdsSql(
   JOIN folders presentation_gallery_folder
     ON presentation_gallery_folder.id = explicit_post.folder_id
   WHERE presentation_copy.post_id IS NOT NULL
+    AND explicit_post.is_deleted = 0
+    AND explicit_post.is_trashed = 0
     AND presentation_work.primary_local_work_id IS NOT NULL
     AND presentation_copy.match_status = 'matched'
     AND presentation_folder.match_status = 'matched'
@@ -299,6 +302,7 @@ export function buildExcludedLegacyPrimaryCopyPostIdsSql(
     ON +legacy_post.folder_id = presentation_folder.gallery_folder_id
    AND legacy_post.source_path IN ${sourcePathVariantsSql(canonicalLegacyPath)}
   WHERE presentation_work.primary_local_work_id IS NOT NULL
+    AND presentation_gallery_folder.role = 'normal'
     AND presentation_copy.post_id IS NULL
     AND presentation_copy.match_status = 'matched'
     AND presentation_folder.match_status = 'matched'

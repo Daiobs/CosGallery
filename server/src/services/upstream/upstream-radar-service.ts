@@ -207,7 +207,7 @@ export interface UpstreamDeclarationSnapshotView {
 }
 
 export interface UpstreamDeclarationChangeSummary {
-  kind: 'same_key_drift' | 'order_collision_key_shift';
+  kind: 'same_key_drift' | 'order_collision_key_shift' | 'unnumbered_key_shift';
   previousSourceWorkId: string;
   previousWorkId: number;
   previous: UpstreamDeclarationSnapshotView;
@@ -916,6 +916,9 @@ function formatDeclarationChangeReason(change: UpstreamDeclarationChangeSummary)
   const labelText = change.changedFields.map((f) => fieldLabels[f]).join('、');
   if (change.kind === 'order_collision_key_shift') {
     return `来源声明变化，待核对（原已签认条目 ${change.previousSourceWorkId} 因同号碰撞拆分或键变化，检测到：${labelText}；禁止自动沿用或一键核销）`;
+  }
+  if (change.kind === 'unnumbered_key_shift') {
+    return `来源声明变化，待核对（原已签认无编号条目 ${change.previousSourceWorkId} 声明变更导致键更新，检测到：${labelText}；禁止一键核销）`;
   }
   return `来源声明变化，待核对（相对已签认版本检测到：${labelText}；需人工复核并重新确认）`;
 }
@@ -2296,9 +2299,10 @@ export class UpstreamRadarService {
           continue;
         }
 
-        // Guard against out-of-order concurrent write regressing a newer committed snapshot
+        // Guard against out-of-order concurrent write regressing a newer committed snapshot.
+        // Applies even when options.force === true so a slow force full-sync can never overwrite a
+        // newer snapshot already committed by a concurrent targeted refresh.
         if (
-          !options.force &&
           liveSub.last_modified_gmt &&
           post.modifiedGmt &&
           compareGmtTimestamps(post.modifiedGmt, liveSub.last_modified_gmt) < 0 &&
@@ -2350,14 +2354,16 @@ export class UpstreamRadarService {
 
         if (circuit.tripped) {
           circuitOpenCount += 1;
-          this.db
-            .prepare(
-              `UPDATE upstream_subscriptions
-               SET last_synced_at=?, last_sync_status='circuit_open', last_sync_error=NULL,
-                   circuit_breaker_tripped=1, circuit_breaker_reason=?, last_unparsed_line_count=?, updated_at=?
-               WHERE id=?`
-            )
-            .run(now, circuit.reason, parsed.unparsedLines.length, now, sub.id);
+          if (!liveSub.last_synced_at || liveSub.last_synced_at <= syncStartedAt) {
+            this.db
+              .prepare(
+                `UPDATE upstream_subscriptions
+                 SET last_synced_at=?, last_sync_status='circuit_open', last_sync_error=NULL,
+                     circuit_breaker_tripped=1, circuit_breaker_reason=?, last_unparsed_line_count=?, updated_at=?
+                 WHERE id=?`
+              )
+              .run(now, circuit.reason, parsed.unparsedLines.length, now, sub.id);
+          }
           outcomes.push({
             subscriptionId: sub.id,
             creatorId: sub.creator_id,
@@ -2507,7 +2513,8 @@ export class UpstreamRadarService {
       } else if (fullSyncSeq !== null && fullSyncSeq >= seqState.lastCommittedSeq) {
         seqState.lastCommittedSeq = fullSyncSeq;
         const incrementalTruncated = Boolean(fetched.incrementalTruncated);
-        const isComplete = !incrementalTruncated && missingPostIdSet.size === 0 && errorCount === 0;
+        const isComplete =
+          !incrementalTruncated && fetched.isComplete !== false && missingPostIdSet.size === 0 && errorCount === 0;
         const priorCursor = liveSource?.cursor_modified_gmt ?? null;
         let nextCursor = priorCursor;
 
@@ -2549,7 +2556,8 @@ export class UpstreamRadarService {
     const refreshedConfig = this.getSourceConfig(adapter.source);
     const incrementalTruncated = Boolean(fetched.incrementalTruncated);
     const missingPostIds = [...missingPostIdSet];
-    const isComplete = !incrementalTruncated && missingPostIds.length === 0 && errorCount === 0;
+    const isComplete =
+      !incrementalTruncated && fetched.isComplete !== false && missingPostIds.length === 0 && errorCount === 0;
     return {
       source: adapter.source,
       resolvedDomain: fetched.resolvedDomain,
@@ -3532,8 +3540,9 @@ export class UpstreamRadarService {
         return cached;
       };
       const supersededOrderWorkPairs = new Set<string>();
+      const supersededUnnumberedWorkIds = new Set<number>();
       for (const sw of sameSourceWorkByKey.values()) {
-        if (!fulfilledSourceWorkIds.has(sw.id) || sw.source_order === null) continue;
+        if (!fulfilledSourceWorkIds.has(sw.id)) continue;
         const activeEntry = activeEntryByKey.get(sw.source_work_id);
         if (!activeEntry) continue;
         const drift = detectSubstantiveDeclarationDrift(
@@ -3541,20 +3550,45 @@ export class UpstreamRadarService {
           getEntryDeclaration(activeEntry)
         );
         if (drift.length === 0) {
-          supersededOrderWorkPairs.add(`${sw.source_order}::${sw.work_id}`);
+          if (sw.source_order !== null) {
+            supersededOrderWorkPairs.add(`${sw.source_order}::${sw.work_id}`);
+          } else {
+            supersededUnnumberedWorkIds.add(sw.work_id);
+          }
         }
       }
       const unresolvedOrphanedFulfilledByOrder = new Map<number, SourceWorkRow[]>();
+      const unresolvedOrphanedUnnumberedByNormTitle = new Map<string, SourceWorkRow[]>();
+      const unresolvedOrphanedUnnumberedByWorkId = new Map<number, SourceWorkRow[]>();
       for (const sw of sameSourceWorkByKey.values()) {
-        if (!fulfilledSourceWorkIds.has(sw.id) || sw.source_order === null) continue;
+        if (!fulfilledSourceWorkIds.has(sw.id)) continue;
         if (activeEntryByKey.has(sw.source_work_id)) continue;
-        if (supersededOrderWorkPairs.has(`${sw.source_order}::${sw.work_id}`)) continue;
-        let list = unresolvedOrphanedFulfilledByOrder.get(sw.source_order);
-        if (!list) {
-          list = [];
-          unresolvedOrphanedFulfilledByOrder.set(sw.source_order, list);
+        if (sw.source_order !== null) {
+          if (supersededOrderWorkPairs.has(`${sw.source_order}::${sw.work_id}`)) continue;
+          let list = unresolvedOrphanedFulfilledByOrder.get(sw.source_order);
+          if (!list) {
+            list = [];
+            unresolvedOrphanedFulfilledByOrder.set(sw.source_order, list);
+          }
+          list.push(sw);
+        } else {
+          if (supersededUnnumberedWorkIds.has(sw.work_id)) continue;
+          const swDecl = getSourceWorkDeclaration(sw);
+          if (swDecl.normalizedTitle) {
+            let byTitle = unresolvedOrphanedUnnumberedByNormTitle.get(swDecl.normalizedTitle);
+            if (!byTitle) {
+              byTitle = [];
+              unresolvedOrphanedUnnumberedByNormTitle.set(swDecl.normalizedTitle, byTitle);
+            }
+            byTitle.push(sw);
+          }
+          let byWork = unresolvedOrphanedUnnumberedByWorkId.get(sw.work_id);
+          if (!byWork) {
+            byWork = [];
+            unresolvedOrphanedUnnumberedByWorkId.set(sw.work_id, byWork);
+          }
+          byWork.push(sw);
         }
-        list.push(sw);
       }
 
       let confirmedSatisfiedCount = 0;
@@ -3775,6 +3809,92 @@ export class UpstreamRadarService {
             };
           }
           continue;
+        }
+
+        // §5.2 [P1-5]: Unnumbered entry key shift (unnum:<oldHash> -> unnum:<newHash>) when a
+        // previously fulfilled unnumbered source_work is orphaned and substantively changed (e.g.
+        // media count/bytes expanded) — route to source_declaration_changed instead of Tier 0 auto-confirm.
+        if (
+          entry.source_order === null &&
+          (unresolvedOrphanedUnnumberedByNormTitle.size > 0 || unresolvedOrphanedUnnumberedByWorkId.size > 0)
+        ) {
+          const currDecl = getEntryDeclaration(entry);
+          const candidateOrphans = new Map<number, SourceWorkRow>();
+          if (currDecl.normalizedTitle) {
+            for (const sw of unresolvedOrphanedUnnumberedByNormTitle.get(currDecl.normalizedTitle) ?? []) {
+              candidateOrphans.set(sw.id, sw);
+            }
+          }
+          if (parsedTitle.exactKey) {
+            for (const w of worksByExactKey.get(parsedTitle.exactKey) ?? []) {
+              for (const sw of unresolvedOrphanedUnnumberedByWorkId.get(w.workId) ?? []) {
+                candidateOrphans.set(sw.id, sw);
+              }
+            }
+          }
+          const driftedOrphans: Array<{ sw: SourceWorkRow; prevDecl: CanonicalDeclarationSnapshot; fields: UpstreamDeclarationChangedField[] }> = [];
+          for (const sw of candidateOrphans.values()) {
+            const prevDecl = getSourceWorkDeclaration(sw);
+            const substantiveFields = detectSubstantiveDeclarationDrift(prevDecl, currDecl);
+            if (substantiveFields.length > 0) {
+              driftedOrphans.push({
+                sw,
+                prevDecl,
+                fields: detectSubstantiveDeclarationDrift(prevDecl, currDecl, { entryKeyChanged: true })
+              });
+            }
+          }
+          if (driftedOrphans.length > 0) {
+            const best =
+              driftedOrphans.find((item) => item.prevDecl.normalizedTitle === currDecl.normalizedTitle) ??
+              driftedOrphans[0]!;
+            likelyOwnedDeclarationChangedCount += 1;
+            for (const item of driftedOrphans) {
+              occupiedByConfirmedOrTier0.add(item.sw.work_id);
+              occupiedForTier6.add(item.sw.work_id);
+            }
+            if (detailDecisionsByIdx) {
+              const fallbackMedia =
+                entry.declared_images === null && entry.declared_videos === null && entry.declared_bytes === null
+                  ? stripRuntimeTitleNoise(entry.clean_title).fallbackMedia
+                  : null;
+              const entryMedia: EffectiveMediaCounts = {
+                images: currDecl.declaredImages,
+                videos: currDecl.declaredVideos,
+                bytes: currDecl.declaredBytes
+              };
+              const matchedWorks: IndexedAuthoritativeWork[] = [];
+              const seenWorkIds = new Set<number>();
+              for (const item of driftedOrphans) {
+                if (seenWorkIds.has(item.sw.work_id)) continue;
+                const w = worksById.get(item.sw.work_id);
+                if (w) {
+                  seenWorkIds.add(item.sw.work_id);
+                  matchedWorks.push(w);
+                  if (w.resolvablePostId !== null) {
+                    postIdsNeedingMediaCheck.add(w.resolvablePostId);
+                  }
+                }
+              }
+              detailDecisionsByIdx[idx] = {
+                kind: 'declaration_changed',
+                entry,
+                entryMedia,
+                fallbackMedia,
+                declarationFingerprint: currDecl.fingerprint,
+                declarationChange: {
+                  kind: 'unnumbered_key_shift',
+                  previousSourceWorkId: best.sw.source_work_id,
+                  previousWorkId: best.sw.work_id,
+                  previous: toDeclarationSnapshotView(best.prevDecl),
+                  current: toDeclarationSnapshotView(currDecl),
+                  changedFields: best.fields
+                },
+                matchedWorks
+              };
+            }
+            continue;
+          }
         }
 
         const entryProfile = buildNormalizedTitleProfile(entry.clean_title, creatorMatcher, {
@@ -5967,9 +6087,11 @@ export class UpstreamRadarService {
           .prepare(
             `SELECT l.id, l.work_id, l.post_id, l.relative_path, l.absolute_path, l.is_active, l.match_status, l.identity_policy,
                     f.creator_id, f.gallery_folder_id, f.relative_path AS folder_rel, f.is_active AS folder_active,
-                    f.root_path AS folder_root_path, f.volume_id
+                    f.match_status AS folder_match_status, f.root_path AS folder_root_path, f.volume_id,
+                    w.primary_local_work_id
              FROM archive_catalog_local_works l
              JOIN archive_catalog_local_creator_folders f ON f.id = l.local_creator_folder_id
+             LEFT JOIN archive_catalog_works w ON w.id = l.work_id
              WHERE l.id=?`
           )
           .get(pair.localWorkId) as
@@ -5986,8 +6108,10 @@ export class UpstreamRadarService {
               gallery_folder_id: number | null;
               folder_rel: string;
               folder_active: number;
+              folder_match_status: string;
               folder_root_path: string | null;
               volume_id: number | null;
+              primary_local_work_id: number | null;
             }
           | undefined;
 
@@ -5995,6 +6119,7 @@ export class UpstreamRadarService {
           !local ||
           local.is_active !== 1 ||
           local.folder_active !== 1 ||
+          local.folder_match_status !== 'matched' ||
           local.match_status !== 'matched' ||
           local.creator_id !== creatorId ||
           local.work_id === null
@@ -6037,6 +6162,13 @@ export class UpstreamRadarService {
 
         const workId = local.work_id;
         assertWorkNotRemoved(this.db, workId);
+        if (local.primary_local_work_id !== null && local.primary_local_work_id !== local.id) {
+          throw new UpstreamRadarError(
+            `作品 #${workId} 已明确指定主本地副本 #${local.primary_local_work_id}，禁止对非主副本 #${local.id} 直接签认。`,
+            'NON_PRIMARY_LOCAL_COPY_BLOCKED',
+            409
+          );
+        }
 
         const explicitBlock = this.db
           .prepare(
@@ -6080,16 +6212,36 @@ export class UpstreamRadarService {
         }
 
         // 1. Resolve and attach live post_id when NULL (4,720/4,721 real legacy rows),
-        //    and verify PR #54 usable indexed media for BOTH NULL and non-NULL post_id so accept() never throws HTTP 500.
+        //    and verify PR #54 usable indexed media + unambiguous folder ownership for BOTH NULL and non-NULL post_id.
         const hasMediaTrashTable = tableExists(this.db, 'media_trash_entries');
+        if (local.gallery_folder_id === null) {
+          throw new UpstreamRadarError(
+            `本地副本 #${local.id} 缺少图库目录映射，无法关联在线媒体索引。`,
+            'LEGACY_POST_UNRESOLVABLE',
+            409
+          );
+        }
+        const competingOwner = this.db
+          .prepare(
+            `SELECT 1
+             FROM archive_catalog_local_creator_folders cf
+             WHERE cf.gallery_folder_id = ?
+               AND cf.is_active = 1
+               AND cf.match_status = 'matched'
+               AND cf.creator_id IS NOT NULL
+               AND cf.creator_id <> ?
+             LIMIT 1`
+          )
+          .get(local.gallery_folder_id, creatorId);
+        if (competingOwner) {
+          throw new UpstreamRadarError(
+            `本地副本 #${local.id} 所在图库目录存在多博主归属冲突，已拒绝自动签认。`,
+            'LEGACY_POST_UNRESOLVABLE',
+            409
+          );
+        }
+
         if (local.post_id === null) {
-          if (local.gallery_folder_id === null) {
-            throw new UpstreamRadarError(
-              `本地副本 #${local.id} 缺少图库目录映射，无法关联在线媒体索引。`,
-              'LEGACY_POST_UNRESOLVABLE',
-              409
-            );
-          }
           const fRel = local.folder_rel.replaceAll('\\', '/').replace(/\/+$/u, '');
           const wRel = local.relative_path.replaceAll('\\', '/').replace(/^\/+|\/+$/gu, '');
           const expectedSourcePath = fRel ? `${fRel}/${wRel}` : wRel;
@@ -6099,26 +6251,6 @@ export class UpstreamRadarService {
             expectedSourcePath.replaceAll('/', '\\'),
             `${expectedSourcePath.replaceAll('/', '\\')}\\`
           ];
-
-          const competingOwner = this.db
-            .prepare(
-              `SELECT 1
-               FROM archive_catalog_local_creator_folders cf
-               WHERE cf.gallery_folder_id = ?
-                 AND cf.is_active = 1
-                 AND cf.match_status = 'matched'
-                 AND cf.creator_id IS NOT NULL
-                 AND cf.creator_id <> ?
-               LIMIT 1`
-            )
-            .get(local.gallery_folder_id, creatorId);
-          if (competingOwner) {
-            throw new UpstreamRadarError(
-              `本地副本 #${local.id} 所在图库目录存在多博主归属冲突，已拒绝自动签认。`,
-              'LEGACY_POST_UNRESOLVABLE',
-              409
-            );
-          }
 
           const competingLocal = this.db
             .prepare(
@@ -6188,17 +6320,30 @@ export class UpstreamRadarService {
           }
           identityService.attachPost(local.id, livePosts[0]!.id);
           attachedPostCount += 1;
-        } else if (hasMediaTrashTable) {
+        } else {
           const validLinkedPost = this.db
             .prepare(
-              `SELECT 1
-               FROM posts p
-               JOIN folders pf ON pf.id = p.folder_id
-               WHERE p.id = ? AND pf.role = 'normal' AND pf.volume_id = ?
-                 AND p.folder_id = ?
-                 AND p.is_deleted = 0 AND p.deleted_at IS NULL AND p.is_trashed = 0
-                 AND ${postHasActiveIndexedMediaSql('p', 'pf')}
-               LIMIT 1`
+              hasMediaTrashTable
+                ? `SELECT 1
+                   FROM posts p
+                   JOIN folders pf ON pf.id = p.folder_id
+                   WHERE p.id = ? AND pf.role = 'normal' AND pf.volume_id = ?
+                     AND p.folder_id = ?
+                     AND p.is_deleted = 0 AND p.deleted_at IS NULL AND p.is_trashed = 0
+                     AND ${postHasActiveIndexedMediaSql('p', 'pf')}
+                   LIMIT 1`
+                : `SELECT 1
+                   FROM posts p
+                   JOIN folders pf ON pf.id = p.folder_id
+                   WHERE p.id = ? AND pf.role = 'normal' AND pf.volume_id = ?
+                     AND p.folder_id = ?
+                     AND p.is_deleted = 0 AND p.is_trashed = 0
+                     AND EXISTS (
+                       SELECT 1 FROM post_items pi
+                       CROSS JOIN images i ON i.id = pi.image_id
+                       WHERE pi.post_id = p.id AND i.is_deleted = 0 AND i.is_trashed = 0
+                     )
+                   LIMIT 1`
             )
             .get(local.post_id, local.volume_id ?? PRIMARY_VOLUME_ID, local.gallery_folder_id);
           if (!validLinkedPost) {
@@ -6323,86 +6468,167 @@ export class UpstreamRadarService {
           );
         }
 
-        // §5.2: Evaluate substantive declaration drift on BOTH same-key fulfilled rows AND orphaned
-        // order-collision fulfilled rows so stale previews or blind confirmations fail closed (409).
-        const sameKeyDriftFields =
-          existingSw && existingSw.is_active === 1 && existingSw.fulfilled === 1
-            ? detectSubstantiveDeclarationDrift(
-                buildCanonicalDeclarationSnapshot({
-                  entryKey: existingSw.source_work_id,
-                  sourceOrder: existingSw.source_order,
-                  title: existingSw.source_title,
-                  mediaSummary: existingSw.media_summary,
-                  metadataJson: existingSw.metadata_json
-                }),
-                currentDecl
-              )
-            : [];
-        const hasSameKeyDrift = sameKeyDriftFields.length > 0;
+        // §5.2 [P1-5 + P1-6]: Evaluate substantive declaration drift on:
+        // 1) Same-key rows (active fulfilled OR reactivating inactive rows),
+        // 2) Orphaned order-collision fulfilled rows (source_order IS NOT NULL), and
+        // 3) Orphaned unnumbered fulfilled rows (source_order IS NULL, e.g. unnum:<hash> expansion),
+        // so stale previews or blind confirmations fail closed (409).
+        const sameKeyDriftFields = existingSw
+          ? detectSubstantiveDeclarationDrift(
+              buildCanonicalDeclarationSnapshot({
+                entryKey: existingSw.source_work_id,
+                sourceOrder: existingSw.source_order,
+                title: existingSw.source_title,
+                mediaSummary: existingSw.media_summary,
+                metadataJson: existingSw.metadata_json
+              }),
+              currentDecl
+            )
+          : [];
+        const hasSameKeyDrift = Boolean(
+          existingSw && (existingSw.fulfilled === 1 || existingSw.is_active === 0) && sameKeyDriftFields.length > 0
+        );
 
         let hasOrphanedOrderDrift = false;
-        if ((!existingSw || existingSw.fulfilled !== 1) && entry.source_order !== null) {
-          const sameOrderFulfilledRows = this.db
-            .prepare(
-              `SELECT s.id, s.work_id, s.source_work_id, s.source_order, s.source_title, s.media_summary, s.metadata_json
-               FROM archive_catalog_source_works s
-               WHERE s.collection_id=? AND s.source_order=? AND s.is_active=1 AND ${fulfillmentValidSql('s')}`
-            )
-            .all(collection.id, entry.source_order) as Array<{
-            id: number;
-            work_id: number;
-            source_work_id: string;
-            source_order: number | null;
-            source_title: string;
-            media_summary: string | null;
-            metadata_json: string | null;
-          }>;
-          if (sameOrderFulfilledRows.length > 0) {
-            const activeEntriesForOrder = this.db
+        let hasOrphanedUnnumberedDrift = false;
+        if (!existingSw || existingSw.fulfilled !== 1) {
+          if (entry.source_order !== null) {
+            const sameOrderFulfilledRows = this.db
               .prepare(
-                `SELECT entry_key, source_order, clean_title, media_summary, declared_images, declared_videos, declared_bytes
-                 FROM upstream_catalog_entries
-                 WHERE subscription_id=? AND is_active=1`
+                `SELECT s.id, s.work_id, s.source_work_id, s.source_order, s.source_title, s.media_summary, s.metadata_json
+                 FROM archive_catalog_source_works s
+                 WHERE s.collection_id=? AND s.source_order=? AND s.is_active=1 AND ${fulfillmentValidSql('s')}`
               )
-              .all(sub.id) as Array<{
-              entry_key: string;
+              .all(collection.id, entry.source_order) as Array<{
+              id: number;
+              work_id: number;
+              source_work_id: string;
               source_order: number | null;
-              clean_title: string;
+              source_title: string;
               media_summary: string | null;
-              declared_images: number | null;
-              declared_videos: number | null;
-              declared_bytes: number | null;
+              metadata_json: string | null;
             }>;
-            const activeEntryMap = new Map(activeEntriesForOrder.map((r) => [r.entry_key, r]));
-            const supersededWorkIds = new Set<number>();
-            for (const sw of sameOrderFulfilledRows) {
-              const activeMatch = activeEntryMap.get(sw.source_work_id);
-              if (!activeMatch) continue;
-              const matchDrift = detectSubstantiveDeclarationDrift(
-                buildCanonicalDeclarationSnapshot({
+            if (sameOrderFulfilledRows.length > 0) {
+              const activeEntriesForSub = this.db
+                .prepare(
+                  `SELECT entry_key, source_order, clean_title, media_summary, declared_images, declared_videos, declared_bytes
+                   FROM upstream_catalog_entries
+                   WHERE subscription_id=? AND is_active=1`
+                )
+                .all(sub.id) as Array<{
+                entry_key: string;
+                source_order: number | null;
+                clean_title: string;
+                media_summary: string | null;
+                declared_images: number | null;
+                declared_videos: number | null;
+                declared_bytes: number | null;
+              }>;
+              const activeEntryMap = new Map(activeEntriesForSub.map((r) => [r.entry_key, r]));
+              const supersededWorkIds = new Set<number>();
+              for (const sw of sameOrderFulfilledRows) {
+                const activeMatch = activeEntryMap.get(sw.source_work_id);
+                if (!activeMatch) continue;
+                const matchDrift = detectSubstantiveDeclarationDrift(
+                  buildCanonicalDeclarationSnapshot({
+                    entryKey: sw.source_work_id,
+                    sourceOrder: sw.source_order,
+                    title: sw.source_title,
+                    mediaSummary: sw.media_summary,
+                    metadataJson: sw.metadata_json
+                  }),
+                  buildCanonicalDeclarationSnapshot({
+                    entryKey: activeMatch.entry_key,
+                    sourceOrder: activeMatch.source_order,
+                    title: activeMatch.clean_title,
+                    mediaSummary: activeMatch.media_summary,
+                    declaredImages: activeMatch.declared_images,
+                    declaredVideos: activeMatch.declared_videos,
+                    declaredBytes: activeMatch.declared_bytes
+                  })
+                );
+                if (matchDrift.length === 0) {
+                  supersededWorkIds.add(sw.work_id);
+                }
+              }
+              hasOrphanedOrderDrift = sameOrderFulfilledRows.some(
+                (sw) => !activeEntryMap.has(sw.source_work_id) && !supersededWorkIds.has(sw.work_id)
+              );
+            }
+          } else {
+            const unnumberedFulfilledRows = this.db
+              .prepare(
+                `SELECT s.id, s.work_id, s.source_work_id, s.source_order, s.source_title, s.media_summary, s.metadata_json
+                 FROM archive_catalog_source_works s
+                 WHERE s.collection_id=? AND s.source_order IS NULL AND s.is_active=1 AND ${fulfillmentValidSql('s')}`
+              )
+              .all(collection.id) as Array<{
+              id: number;
+              work_id: number;
+              source_work_id: string;
+              source_order: number | null;
+              source_title: string;
+              media_summary: string | null;
+              metadata_json: string | null;
+            }>;
+            if (unnumberedFulfilledRows.length > 0) {
+              const activeEntriesForSub = this.db
+                .prepare(
+                  `SELECT entry_key, source_order, clean_title, media_summary, declared_images, declared_videos, declared_bytes
+                   FROM upstream_catalog_entries
+                   WHERE subscription_id=? AND is_active=1`
+                )
+                .all(sub.id) as Array<{
+                entry_key: string;
+                source_order: number | null;
+                clean_title: string;
+                media_summary: string | null;
+                declared_images: number | null;
+                declared_videos: number | null;
+                declared_bytes: number | null;
+              }>;
+              const activeEntryMap = new Map(activeEntriesForSub.map((r) => [r.entry_key, r]));
+              const supersededWorkIds = new Set<number>();
+              for (const sw of unnumberedFulfilledRows) {
+                const activeMatch = activeEntryMap.get(sw.source_work_id);
+                if (!activeMatch) continue;
+                const matchDrift = detectSubstantiveDeclarationDrift(
+                  buildCanonicalDeclarationSnapshot({
+                    entryKey: sw.source_work_id,
+                    sourceOrder: sw.source_order,
+                    title: sw.source_title,
+                    mediaSummary: sw.media_summary,
+                    metadataJson: sw.metadata_json
+                  }),
+                  buildCanonicalDeclarationSnapshot({
+                    entryKey: activeMatch.entry_key,
+                    sourceOrder: activeMatch.source_order,
+                    title: activeMatch.clean_title,
+                    mediaSummary: activeMatch.media_summary,
+                    declaredImages: activeMatch.declared_images,
+                    declaredVideos: activeMatch.declared_videos,
+                    declaredBytes: activeMatch.declared_bytes
+                  })
+                );
+                if (matchDrift.length === 0) {
+                  supersededWorkIds.add(sw.work_id);
+                }
+              }
+              hasOrphanedUnnumberedDrift = unnumberedFulfilledRows.some((sw) => {
+                if (activeEntryMap.has(sw.source_work_id) || supersededWorkIds.has(sw.work_id)) return false;
+                const prevDecl = buildCanonicalDeclarationSnapshot({
                   entryKey: sw.source_work_id,
                   sourceOrder: sw.source_order,
                   title: sw.source_title,
                   mediaSummary: sw.media_summary,
                   metadataJson: sw.metadata_json
-                }),
-                buildCanonicalDeclarationSnapshot({
-                  entryKey: activeMatch.entry_key,
-                  sourceOrder: activeMatch.source_order,
-                  title: activeMatch.clean_title,
-                  mediaSummary: activeMatch.media_summary,
-                  declaredImages: activeMatch.declared_images,
-                  declaredVideos: activeMatch.declared_videos,
-                  declaredBytes: activeMatch.declared_bytes
-                })
-              );
-              if (matchDrift.length === 0) {
-                supersededWorkIds.add(sw.work_id);
-              }
+                });
+                const matchesTarget =
+                  sw.work_id === workId ||
+                  (prevDecl.normalizedTitle.length > 0 && prevDecl.normalizedTitle === currentDecl.normalizedTitle);
+                return matchesTarget && detectSubstantiveDeclarationDrift(prevDecl, currentDecl).length > 0;
+              });
             }
-            hasOrphanedOrderDrift = sameOrderFulfilledRows.some(
-              (sw) => !activeEntryMap.has(sw.source_work_id) && !supersededWorkIds.has(sw.work_id)
-            );
           }
         }
 
@@ -6416,7 +6642,7 @@ export class UpstreamRadarService {
             409
           );
         }
-        if ((hasSameKeyDrift || hasOrphanedOrderDrift) && !pair.expectedDeclarationFingerprint) {
+        if ((hasSameKeyDrift || hasOrphanedOrderDrift || hasOrphanedUnnumberedDrift) && !pair.expectedDeclarationFingerprint) {
           throw new UpstreamRadarError(
             `上游条目 ${entry.entry_key} 检测到来源声明变化，必须携带当前预览的声明指纹进行人工二次确认。`,
             'DECLARATION_CONFIRMATION_REQUIRED',
@@ -6450,9 +6676,10 @@ export class UpstreamRadarService {
         let sourceWorkId: number;
         if (existingSw) {
           sourceWorkId = existingSw.id;
-          if (hasSameKeyDrift) {
-            // Update source_work declaration WITHOUT revoking historical decisions/fulfillments;
-            // sourceVersionSql(s) changes so fulfillmentValidSql(s) becomes 0 and step 5 appends a new accept_version.
+          // [P1-6] Refresh declaration fields whenever the existing row has drifted, was inactive,
+          // or is currently unfulfilled (fulfilled = 0), without revoking historical decisions/fulfillments.
+          // Preserve untouched active+fulfilled rows with zero substantive drift for idempotent replay.
+          if (hasSameKeyDrift || existingSw.is_active !== 1 || existingSw.fulfilled !== 1) {
             this.db
               .prepare(
                 `UPDATE archive_catalog_source_works
@@ -6470,14 +6697,6 @@ export class UpstreamRadarService {
                 now,
                 sourceWorkId
               );
-            const refreshed = this.db
-              .prepare(`SELECT ${fulfillmentValidSql('s')} AS fulfilled FROM archive_catalog_source_works s WHERE s.id = ?`)
-              .get(sourceWorkId) as { fulfilled: number };
-            existingSw = { ...existingSw, is_active: 1, fulfilled: refreshed.fulfilled };
-          } else if (existingSw.is_active !== 1) {
-            this.db
-              .prepare('UPDATE archive_catalog_source_works SET is_active = 1, last_seen_at = ? WHERE id = ?')
-              .run(now, sourceWorkId);
             const refreshed = this.db
               .prepare(`SELECT ${fulfillmentValidSql('s')} AS fulfilled FROM archive_catalog_source_works s WHERE s.id = ?`)
               .get(sourceWorkId) as { fulfilled: number };

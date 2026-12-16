@@ -610,14 +610,14 @@
           >
             <div>
               原已签认（{{ entry.declarationChange.previousSourceWorkId }}）：{{ entry.declarationChange.previous.title }}
-              <template v-if="entry.declarationChange.previous.mediaSummary">
-                [{{ entry.declarationChange.previous.mediaSummary }}]
+              <template v-if="formatUpstreamMediaBadge(entry.declarationChange.previous)">
+                [{{ formatUpstreamMediaBadge(entry.declarationChange.previous) }}]
               </template>
             </div>
             <div>
               最新声明（{{ entry.entryKey }}）：{{ entry.declarationChange.current.title }}
-              <template v-if="entry.declarationChange.current.mediaSummary">
-                [{{ entry.declarationChange.current.mediaSummary }}]
+              <template v-if="formatUpstreamMediaBadge(entry.declarationChange.current)">
+                [{{ formatUpstreamMediaBadge(entry.declarationChange.current) }}]
               </template>
             </div>
           </div>
@@ -893,7 +893,14 @@ const filteredBucketEntries = computed<ReconciledUpstreamEntry[]>(() => {
     if (entryOnlyWithVideo.value && !(entry.declaredVideos && entry.declaredVideos > 0)) return false;
     if (activeBucketTab.value === 'likelyOwned') {
       if (likelyOwnedSubFilter.value === 'confirmable' && !entry.canOneClickConfirm) return false;
-      if (likelyOwnedSubFilter.value === 'ambiguous' && (entry.canOneClickConfirm || entry.subKind === 'other_source_only_match')) return false;
+      if (
+        likelyOwnedSubFilter.value === 'ambiguous' &&
+        (entry.canOneClickConfirm ||
+          entry.subKind === 'other_source_only_match' ||
+          entry.subKind === 'source_declaration_changed')
+      ) {
+        return false;
+      }
       if (likelyOwnedSubFilter.value === 'declaration_changed' && entry.subKind !== 'source_declaration_changed') return false;
       if (likelyOwnedSubFilter.value === 'other_source' && entry.subKind !== 'other_source_only_match') return false;
       if (entryOnlyMediaCorroborated.value && !entry.candidates.some((c) => Boolean(c.mediaCountCorroborated))) return false;

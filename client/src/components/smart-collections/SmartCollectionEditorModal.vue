@@ -482,6 +482,7 @@ let previewTimer: ReturnType<typeof setTimeout> | null = null;
 let creatorTimer: ReturnType<typeof setTimeout> | null = null;
 let previewSeq = 0;
 let creatorSeq = 0;
+let saveSeq = 0;
 const sessionMode = ref<'create' | 'edit'>('create');
 const sessionTargetId = ref<number | null>(null);
 
@@ -664,6 +665,8 @@ function resetAsyncState() {
   }
   previewSeq += 1;
   creatorSeq += 1;
+  saveSeq += 1;
+  saving.value = false;
   previewLoading.value = false;
   previewResult.value = null;
   previewError.value = null;
@@ -741,6 +744,7 @@ onUnmounted(() => {
   if (creatorTimer) clearTimeout(creatorTimer);
   previewSeq += 1;
   creatorSeq += 1;
+  saveSeq += 1;
 });
 
 function toggleLabel(label: CreatorGalleryLabel) {
@@ -819,6 +823,7 @@ async function handleSubmit() {
   }
   if (!canSubmit.value) return;
   const expectedTargetId = sessionMode.value === 'edit' ? sessionTargetId.value : null;
+  const seq = ++saveSeq;
   saving.value = true;
   saveError.value = null;
   try {
@@ -832,11 +837,15 @@ async function handleSubmit() {
       expectedTargetId !== null
         ? await smartCollectionsStore.updateCollection(expectedTargetId, payload)
         : await smartCollectionsStore.createCollection(payload);
+    if (seq !== saveSeq) return;
     emit('saved', saved);
   } catch (error) {
+    if (seq !== saveSeq) return;
     saveError.value = error instanceof Error ? error.message : t('smartCollections.actionError');
   } finally {
-    saving.value = false;
+    if (seq === saveSeq) {
+      saving.value = false;
+    }
   }
 }
 </script>

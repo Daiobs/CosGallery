@@ -992,7 +992,9 @@ async function runSync(options: { creatorId?: number; force?: boolean } = {}) {
       (result.incrementalTruncated
         ? '（增量变更超单次页数上限，游标未前推，请执行全量检查以防漏检）'
         : result.isComplete === false
-          ? '（本次同步未完整返回全部订阅正文，游标未前推）'
+          ? result.isTargeted
+            ? '（本次定向刷新未能完整返回目标订阅正文，请稍后重试）'
+            : '（本次同步未完整返回全部订阅正文，游标未前推）'
           : '') +
       '。';
     await loadAll();

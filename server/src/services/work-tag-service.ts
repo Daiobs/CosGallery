@@ -349,7 +349,7 @@ export class WorkTagService {
     options: { includeAdminFields?: boolean } = {}
   ): Map<number, WorkTagAliasSummary[]> {
     const map = new Map<number, WorkTagAliasSummary[]>();
-    if (!this.hasTables()) {
+    if (!this.hasTables() || (tagIds !== undefined && tagIds.length === 0)) {
       return map;
     }
     const includeAdminFields = options.includeAdminFields ?? true;

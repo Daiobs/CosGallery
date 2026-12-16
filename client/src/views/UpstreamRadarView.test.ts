@@ -3403,6 +3403,153 @@ describe('UpstreamRadarView', () => {
     await wrapper.get('[data-test="sync-now-btn"]').trigger('click');
     await flushPromises();
     expect(wrapper.get('[data-test="radar-notice"]').text()).toContain('游标未前推');
+
+    // [P2-7] 'ambiguous' filter excludes source_declaration_changed; null mediaSummary falls back to formatUpstreamMediaBadge;
+    // [P3] targeted incomplete refresh does NOT mention site cursor!
+    apiMocks.fetchCreatorReconciliation.mockResolvedValueOnce({
+      source: 'ecytt',
+      subscriptionId: 1,
+      creatorId: 11,
+      creatorName: 'SynthAlpha',
+      localWorkCount: 5,
+      trackingGroup: 'owned',
+      sourceCollectionId: 'post:7001',
+      wpPostId: 7001,
+      collectionTitle: 'SynthAlpha 合集',
+      declaredWorkCount: 5,
+      collectionUrl: 'https://upstream-wp.example/7001.html',
+      lastModifiedGmt: '2026-12-16T08:00:00',
+      lastUpdateNote: null,
+      lastSyncedAt: '2026-12-16T08:00:00.000Z',
+      circuitBreakerTripped: false,
+      circuitBreakerReason: null,
+      counts: {
+        totalActiveEntries: 2,
+        confirmedSatisfied: 0,
+        likelyOwnedUnaccepted: 2,
+        likelyOwnedConfirmable: 0,
+        likelyOwnedOtherSourceOnly: 0,
+        likelyOwnedAmbiguous: 1,
+        likelyOwnedDeclarationChanged: 1,
+        netMissing: 0,
+        ignored: 0,
+        totalLegacyCostuanCoMigrations: 0
+      },
+      buckets: {
+        netMissing: [],
+        likelyOwnedUnaccepted: [
+          {
+            entryId: 8010,
+            entryKey: 'ord:11',
+            sourceOrder: 11,
+            sourceOrderLabel: 'NO.011',
+            rawTitle: 'NO.011 Numeric Only Drift',
+            cleanTitle: 'Numeric Only Drift',
+            mediaSummary: null,
+            declaredImages: 65,
+            declaredVideos: 2,
+            declaredBytes: 680 * 1024 * 1024,
+            orderCollision: false,
+            firstSeenAt: '2026-12-10T08:00:00.000Z',
+            lastSeenAt: '2026-12-16T08:00:00.000Z',
+            ignoredAt: null,
+            ignoredReason: null,
+            bucket: 'likely_owned_unaccepted',
+            subKind: 'source_declaration_changed',
+            canOneClickConfirm: false,
+            reason: '来源声明变化，待核对',
+            recommendedLocalWorkId: null,
+            legacyCostuanCoMigrationCount: 0,
+            declarationFingerprint: 'fp-numeric-only-8010',
+            declarationChange: {
+              kind: 'same_key_drift',
+              previousSourceWorkId: 'ord:11',
+              previousWorkId: 911,
+              previous: {
+                title: 'Numeric Only Base',
+                mediaSummary: null,
+                declaredImages: 40,
+                declaredVideos: null,
+                declaredBytes: 200 * 1024 * 1024
+              },
+              current: {
+                title: 'Numeric Only Drift',
+                mediaSummary: null,
+                declaredImages: 65,
+                declaredVideos: 2,
+                declaredBytes: 680 * 1024 * 1024
+              },
+              changedFields: ['images', 'videos', 'bytes']
+            },
+            candidates: [],
+            collectionUrl: 'https://upstream-wp.example/7001.html'
+          },
+          {
+            entryId: 8011,
+            entryKey: 'ord:12',
+            sourceOrder: 12,
+            sourceOrderLabel: 'NO.012',
+            rawTitle: 'NO.012 Ambiguous Candidate',
+            cleanTitle: 'Ambiguous Candidate',
+            mediaSummary: '30P',
+            declaredImages: 30,
+            declaredVideos: null,
+            declaredBytes: null,
+            orderCollision: false,
+            firstSeenAt: '2026-12-10T08:00:00.000Z',
+            lastSeenAt: '2026-12-16T08:00:00.000Z',
+            ignoredAt: null,
+            ignoredReason: null,
+            bucket: 'likely_owned_unaccepted',
+            subKind: 'ambiguous_local_candidate',
+            canOneClickConfirm: false,
+            reason: '需人工核对',
+            recommendedLocalWorkId: null,
+            legacyCostuanCoMigrationCount: 0,
+            candidates: [],
+            collectionUrl: 'https://upstream-wp.example/7001.html'
+          }
+        ],
+        confirmedSatisfied: [],
+        ignored: []
+      }
+    });
+    apiMocks.triggerUpstreamSync.mockResolvedValueOnce({
+      source: 'ecytt',
+      resolvedDomain: 'upstream-wp.example',
+      pagesFetched: 1,
+      subscriptionsChecked: 1,
+      updatedCount: 0,
+      unchangedCount: 0,
+      circuitOpenCount: 0,
+      errorCount: 1,
+      cursorModifiedGmt: '2026-12-10T08:00:00',
+      isTargeted: true,
+      incrementalTruncated: false,
+      isComplete: false,
+      cursorAdvanced: false
+    });
     wrapper.unmount();
+
+    const { wrapper: wrapper2 } = await mountRadar();
+    await wrapper2.get('[data-test="tab-likely-owned"]').trigger('click');
+    const diffText = wrapper2.get('[data-test="declaration-change-diff-8010"]').text();
+    expect(diffText).toContain('40P · 200MB');
+    expect(diffText).toContain('65P 2V · 680MB');
+
+    // Switching likelyOwnedSubFilter to 'ambiguous' hides source_declaration_changed (8010) and keeps ambiguous (8011)
+    await wrapper2.get('[data-test="likely-owned-subfilter"]').setValue('ambiguous');
+    expect(wrapper2.find('[data-test="declaration-change-diff-8010"]').exists()).toBe(false);
+    expect(wrapper2.text()).toContain('Ambiguous Candidate');
+
+    // Targeted incomplete refresh notice MUST NOT say '游标未前推'
+    const syncCreatorBtn = wrapper2.findAll('button').find((b) => b.text().includes('仅刷新此博主'));
+    expect(syncCreatorBtn).toBeDefined();
+    await syncCreatorBtn!.trigger('click');
+    await flushPromises();
+    const targetedNotice = wrapper2.get('[data-test="radar-notice"]').text();
+    expect(targetedNotice).toContain('定向刷新');
+    expect(targetedNotice).not.toContain('游标未前推');
+    wrapper2.unmount();
   });
 });

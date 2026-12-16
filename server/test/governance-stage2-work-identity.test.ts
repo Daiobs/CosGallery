@@ -216,10 +216,14 @@ describe('Governance Stage 2 — Module 2: Work Identity & Display Rule Unificat
         primary_local_work_id: 100
       });
 
-      // Second copy for same Work cannot steal occupied post or replace existing primary_local_work_id
+      // Second copy for same Work cannot steal occupied post (test BOTH path mismatch AND true occupancy check)
       seedPostWithImage(db, 1002, 10, 'Alpha/SetA-Copy2', 10002);
       seedLocalWork(db, 101, 10, 100, 'SetA-Copy2', path.join('/vol1', 'Alpha', 'SetA-Copy2'));
-      expect(() => identity.attachPost(101, 1001)).toThrow(/path|belongs/i);
+      expect(() => identity.attachPost(101, 1001)).toThrow(/path/i);
+      // Same exact normalized path on another local work row hits the explicit occupancy check (line 285)
+      seedLocalWork(db, 102, 10, 100, 'SetA/', path.join('/vol1', 'Alpha', 'SetA'));
+      expect(() => identity.attachPost(102, 1001)).toThrow(/already belongs to another local copy/i);
+      db.prepare('DELETE FROM archive_catalog_local_works WHERE id = 102').run();
       identity.attachPost(101, 1002);
       expect(db.prepare('SELECT primary_local_work_id FROM archive_catalog_works WHERE id = 100').get()).toEqual({
         primary_local_work_id: 100
@@ -499,6 +503,147 @@ describe('Governance Stage 2 — Module 2: Work Identity & Display Rule Unificat
     }
   });
 
+  it('§4.1 [P1-4]: full-creator interrupted-recovery rescan reserves exactWorkTarget.workId before alphabetically-earlier sibling directories', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-stage2-p14-sibling-order-'));
+    tempRoots.push(tempDir);
+    const galleryRoot = path.join(tempDir, 'gallery');
+    const earlierSiblingDir = path.join(galleryRoot, 'Alpha', '001 Same Title');
+    const exactTargetDir = path.join(galleryRoot, 'Alpha', 'NO.007 Same Title');
+    await fs.mkdir(earlierSiblingDir, { recursive: true });
+    await fs.mkdir(exactTargetDir, { recursive: true });
+    await fs.writeFile(path.join(earlierSiblingDir, '001.jpg'), Buffer.from('jpg'));
+    await fs.writeFile(path.join(exactTargetDir, '001.jpg'), Buffer.from('jpg'));
+
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      seedVolume(db, 1, galleryRoot, 'primary');
+      seedCreator(db, 1, 'Alpha');
+      seedWork(db, 100, 1, 'Same Title');
+      db.prepare(
+        `INSERT INTO archive_catalog_collections (id, creator_id, source, source_collection_id, title, observed_at)
+         VALUES (1, 1, 'costuan', 'col-1', 'Alpha Col', ?)`
+      ).run(NOW);
+      db.prepare(
+        `INSERT INTO archive_catalog_source_works
+         (id, work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, is_active, first_seen_at, last_seen_at)
+         VALUES (10, 100, 1, 'costuan', 'NO.007', 7, 'NO.007', 'Same Title', 1, ?, ?)`
+      ).run(NOW, NOW);
+      seedFolder(db, 10, 'alpha', 'Alpha', 1, 'normal');
+      seedFolder(db, 11, 'no-007', 'Alpha/NO.007 Same Title', 1, 'carousel_source', 10);
+      seedPostWithImage(db, 1001, 10, 'Alpha/NO.007 Same Title', 10001);
+
+      const pipeline = new ArchiveCatalogPipelineService(db);
+      // Interrupted recovery passes workFolderName = undefined (full creator rescan) alongside exactWorkTarget
+      await pipeline.refreshAfterCreatorGalleryScan({
+        galleryRoot,
+        creatorId: 1,
+        creatorFolderName: 'Alpha',
+        exactWorkTarget: { workFolderName: 'NO.007 Same Title', workId: 100, sourceWorkId: 10 }
+      });
+
+      const exactRow = db
+        .prepare('SELECT work_id, post_id, match_status FROM archive_catalog_local_works WHERE relative_path = ?')
+        .get('NO.007 Same Title') as { work_id: number | null; post_id: number | null; match_status: string };
+      const earlierRow = db
+        .prepare('SELECT work_id, post_id, match_status FROM archive_catalog_local_works WHERE relative_path = ?')
+        .get('001 Same Title') as { work_id: number | null; post_id: number | null; match_status: string };
+      expect(exactRow).toEqual({ work_id: 100, post_id: 1001, match_status: 'matched' });
+      expect(earlierRow.work_id).toBeNull();
+      expect(earlierRow.match_status).toBe('ambiguous');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('§4.1 [P2-3]: LocalIngestService.reconcile routes inactive conflicting row at exact target path to awaiting_review instead of infinite reconciling', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-stage2-p23-inactive-'));
+    tempRoots.push(tempDir);
+    const galleryRoot = path.join(tempDir, 'gallery');
+    const inboxRoot = path.join(tempDir, 'inbox');
+    const processingRoot = path.join(tempDir, 'processing');
+    const targetDir = path.join(galleryRoot, 'Alpha', 'Test Work');
+    const archiveFile = path.join(inboxRoot, 'Alpha', '007.7z');
+    await fs.mkdir(targetDir, { recursive: true });
+    await fs.mkdir(path.dirname(archiveFile), { recursive: true });
+    await fs.writeFile(path.join(targetDir, '001.jpg'), Buffer.from('jpg'));
+    await fs.writeFile(archiveFile, Buffer.from('archive'));
+
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      seedVolume(db, 1, galleryRoot, 'primary');
+      seedCreator(db, 1, 'Alpha');
+      seedWork(db, 100, 1, 'Test Work');
+      seedWork(db, 200, 1, 'Other Work');
+      db.prepare(
+        `INSERT INTO archive_catalog_collections (id, creator_id, source, source_collection_id, title, observed_at)
+         VALUES (1, 1, 'costuan', 'col-1', 'Alpha Col', ?)`
+      ).run(NOW);
+      db.prepare(
+        `INSERT INTO archive_catalog_source_works
+         (id, work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, is_active, first_seen_at, last_seen_at)
+         VALUES (10, 100, 1, 'costuan', 'NO.007', 7, 'NO.007', 'Test Work', 1, ?, ?)`
+      ).run(NOW, NOW);
+      db.prepare(
+        `INSERT INTO archive_catalog_download_tasks
+         (id, source_work_id, provider, target_root, target_relative_directory, target_filename, status, created_at, updated_at)
+         VALUES (50, 10, 'baidu', ?, 'Alpha', '007.7z', 'ingested', ?, ?)`
+      ).run(inboxRoot, NOW, NOW);
+
+      // Inactive conflicting row at exact target path belonging to Other Work (200)
+      seedFolder(db, 10, 'alpha', 'Alpha', 1, 'normal');
+      seedLocalFolder(db, 10, 1, 10, galleryRoot, 'Alpha', { volumeId: 1 });
+      seedLocalWork(db, 905, 10, 200, 'Test Work', targetDir, { isActive: 0 });
+
+      db.prepare(
+        `INSERT INTO local_ingest_jobs
+         (id, archive_download_task_id, source_work_id, creator_id, source_archive_path, source_archive_name,
+          source_archive_size, source_archive_mtime, source_archive_sha256, status, phase, validation_status,
+          cleanup_status, target_path, target_volume_id, target_volume_uuid, summary_json, created_at, updated_at)
+         VALUES (1, 50, 10, 1, ?, '007.7z', 7, 1, ?, 'reconciling', 'reconciling', 'passed', 'not_ready', ?, 1, 'vol-uuid-1', ?, ?, ?)`
+      ).run(
+        archiveFile,
+        'c'.repeat(64),
+        targetDir,
+        JSON.stringify({ imageCount: 1, videoCount: 0, plannedTargetPath: targetDir }),
+        NOW,
+        NOW
+      );
+
+      const settingsStore = new Map<string, string>();
+      const settings = new LocalIngestSettingsService(galleryRoot, {
+        get: (key: string) => settingsStore.get(key) ?? null,
+        setMany: (entries: Array<{ key: string; value: string }>) => {
+          for (const entry of entries) settingsStore.set(entry.key, entry.value);
+        }
+      });
+      settings.save({
+        ...settings.get(),
+        inboxRoot,
+        processingRoot,
+        libraryRoot: galleryRoot,
+        allowlist: ['Alpha'],
+        recycleAfterIngest: true
+      });
+      const recycleSpy = vi.fn(async (targetPath: string) => ({ targetPath, recycled: true }));
+      const service = new LocalIngestService(
+        db,
+        settings,
+        { recycle: recycleSpy, smokeTest: recycleSpy } as unknown as ConstructorParameters<typeof LocalIngestService>[2],
+        async () => undefined,
+        { expectedGalleryRoot: galleryRoot }
+      );
+
+      const result = await service.runJob(1);
+      expect(result.status).toBe('awaiting_review');
+      expect(result.errorCode).toBe('TARGET_IDENTITY_CONFLICT');
+      expect(recycleSpy).not.toHaveBeenCalled();
+    } finally {
+      db.close();
+    }
+  });
+
   // =========================================================================
   // §4.2: Unified 5-case conflict parity across all 5 modules + EXPLAIN check
   // =========================================================================
@@ -571,6 +716,27 @@ describe('Governance Stage 2 — Module 2: Work Identity & Display Rule Unificat
       seedPostWithImage(db, 1013, 10, 'Alpha/DeletedPost', 10013, { deleted: 1 });
       seedLocalWork(db, 111, 10, 111, 'DeletedPost', '/vol1/Alpha/DeletedPost', { postId: null });
 
+      // Non-hollow excludedLegacy test (P3 + P2-6):
+      // Work 114 has explicit primary 1141 (Post 1014) + secondary legacy 1142 (Post 1015) contested by
+      // an active unowned sibling 1143 under an UNMATCHED creator folder (match_status = 'unmatched') -> 1015 must NOT be excluded!
+      seedLocalFolder(db, 15, null, 10, '/vol1', 'Alpha/', { volumeId: 1, matchStatus: 'unmatched' });
+      seedWork(db, 114, 1, 'Case C Excluded Legacy Guard');
+      seedPostWithImage(db, 1014, 10, 'Alpha/CaseCPrimary', 10014);
+      seedPostWithImage(db, 1015, 10, 'Alpha/CaseCSecondary', 10015);
+      seedLocalWork(db, 1141, 10, 114, 'CaseCPrimary', '/vol1/Alpha/CaseCPrimary', { postId: 1014 });
+      seedLocalWork(db, 1142, 10, 114, 'CaseCSecondary', '/vol1/Alpha/CaseCSecondary', { postId: null });
+      seedLocalWork(db, 1143, 15, null, 'CaseCSecondary/', '/vol1/Alpha/CaseCSecondary', { isActive: 1, matchStatus: 'unmatched' });
+      db.prepare('UPDATE archive_catalog_works SET primary_local_work_id = 1141 WHERE id = 114').run();
+
+      // [P2-6] Legacy secondary copy pointing at a non-'normal' (carousel_source) gallery folder must NOT exclude Post 1016
+      seedFolder(db, 40, 'carousel-dir', 'CarouselDir', 1, 'carousel_source');
+      seedLocalFolder(db, 40, 1, 40, '/vol1', 'CarouselDir', { volumeId: 1 });
+      seedWork(db, 115, 1, 'Case P2-6 Non-Normal Folder');
+      seedPostWithImage(db, 1016, 40, 'CarouselDir/SecondaryUnderCarousel', 10016);
+      seedLocalWork(db, 1151, 10, 115, 'P26Primary', '/vol1/Alpha/P26Primary', { postId: null });
+      seedLocalWork(db, 1152, 40, 115, 'SecondaryUnderCarousel', '/vol1/CarouselDir/SecondaryUnderCarousel', { postId: null });
+      db.prepare('UPDATE archive_catalog_works SET primary_local_work_id = 1151 WHERE id = 115').run();
+
       // 1. Work tag projection parity
       const proj = getVisibleWorkPostProjection(db);
       expect(proj.postToWork.get(1001)?.workId).toBe(101); // (a) unique slash variant resolves
@@ -610,7 +776,10 @@ describe('Governance Stage 2 — Module 2: Work Identity & Display Rule Unificat
       // Conflicted explicit bindings (d2 ambiguous folder, e cross-volume) MUST NOT exclude posts 1009 or 1012
       expect(excludedExplicit.has(1009)).toBe(false);
       expect(excludedExplicit.has(1012)).toBe(false);
-      expect(excludedLegacy.has(1004)).toBe(false);
+      // Secondary legacy Post 1015 contested by active unowned copy under an unmatched folder MUST NOT be excluded
+      expect(excludedLegacy.has(1015)).toBe(false);
+      // [P2-6] Legacy copy under non-'normal' (carousel_source) folder MUST NOT exclude Post 1016
+      expect(excludedLegacy.has(1016)).toBe(false);
       const visibleIds = new Set(
         (
           db
@@ -620,6 +789,8 @@ describe('Governance Stage 2 — Module 2: Work Identity & Display Rule Unificat
       );
       expect(visibleIds.has(1009)).toBe(true);
       expect(visibleIds.has(1012)).toBe(true);
+      expect(visibleIds.has(1015)).toBe(true);
+      expect(visibleIds.has(1016)).toBe(true);
 
       // 4. EXPLAIN QUERY PLAN check: no full SCAN on archive_catalog_local_works
       const planRows = db
@@ -680,6 +851,98 @@ describe('Governance Stage 2 — Module 2: Work Identity & Display Rule Unificat
     }
   });
 
+  it('§4.2 [P2-4]: confirmLegacyLocalCoverageBatch blocks ambiguous folder owner on explicit post_id, non-primary copy, and unindexed post without media_trash_entries', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-stage2-p24-confirm-'));
+    tempRoots.push(tempDir);
+    const vol1Root = path.join(tempDir, 'vol1');
+    const ambigDir = path.join(vol1Root, 'Ambig', 'CopyPrimary');
+    const secondaryDir = path.join(vol1Root, 'Alpha', 'SecondaryLive');
+    const deletedMediaDir = path.join(vol1Root, 'Alpha', 'DeletedMedia');
+    await Promise.all([
+      fs.mkdir(ambigDir, { recursive: true }),
+      fs.mkdir(secondaryDir, { recursive: true }),
+      fs.mkdir(deletedMediaDir, { recursive: true })
+    ]);
+
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      db.exec('DROP INDEX IF EXISTS idx_catalog_folder_gallery_active');
+      seedVolume(db, 1, vol1Root, 'vol1');
+      seedCreator(db, 1, 'Alpha');
+      seedCreator(db, 2, 'Beta');
+      seedFolder(db, 10, 'alpha-v1', 'Alpha', 1, 'normal');
+      seedFolder(db, 30, 'ambig-folder', 'Ambig', 1, 'normal');
+      seedLocalFolder(db, 10, 1, 10, vol1Root, 'Alpha', { volumeId: 1 });
+      seedLocalFolder(db, 30, 1, 30, vol1Root, 'Ambig', { volumeId: 1 });
+      seedLocalFolder(db, 31, 2, 30, vol1Root, 'Ambig-Owner2', { volumeId: 1 });
+
+      // 1. Ambiguous folder owner WITH explicit post_id
+      seedWork(db, 108, 1, 'Ambig Explicit');
+      seedPostWithImage(db, 1008, 30, 'Ambig/CopyPrimary', 10008);
+      seedLocalWork(db, 1081, 30, 108, 'CopyPrimary', ambigDir, { postId: 1008 });
+
+      // 2. Non-primary local copy when primary_local_work_id points elsewhere
+      seedWork(db, 120, 1, 'Explicit Primary Work');
+      seedPostWithImage(db, 1020, 10, 'Alpha/PrimaryOff', 10020);
+      seedPostWithImage(db, 1021, 10, 'Alpha/SecondaryLive', 10021);
+      seedLocalWork(db, 1201, 10, 120, 'PrimaryOff', path.join(vol1Root, 'Alpha', 'PrimaryOff'), { postId: 1020, isActive: 0 });
+      seedLocalWork(db, 1202, 10, 120, 'SecondaryLive', secondaryDir, { postId: 1021, isActive: 1 });
+      db.prepare('UPDATE archive_catalog_works SET primary_local_work_id = 1201 WHERE id = 120').run();
+
+      // 3. Explicit post_id whose image is deleted (tested after dropping media_trash_entries)
+      seedWork(db, 130, 1, 'Deleted Media Explicit');
+      seedPostWithImage(db, 1030, 10, 'Alpha/DeletedMedia', 10030);
+      db.prepare('UPDATE images SET is_deleted = 1 WHERE id = 10030').run();
+      seedLocalWork(db, 1301, 10, 130, 'DeletedMedia', deletedMediaDir, { postId: 1030, isActive: 1 });
+
+      db.prepare(
+        `INSERT INTO upstream_sources (source, adapter_kind, display_name, enabled, active_domain, mirror_domains_json, updated_at)
+         VALUES ('ecytt', 'wordpress_ecytt', 'Ecytt', 1, 'example.invalid', '["example.invalid"]', ?)`
+      ).run(NOW);
+      db.prepare(
+        `INSERT INTO upstream_subscriptions (id, creator_id, source, source_collection_id, wp_post_id, collection_title, is_active, created_at, updated_at)
+         VALUES (1, 1, 'ecytt', '100', 100, 'Alpha Sub', 1, ?, ?)`
+      ).run(NOW, NOW);
+      db.prepare(
+        `INSERT INTO upstream_catalog_entries
+         (id, subscription_id, source, entry_key, source_order, source_order_label, raw_title, clean_title, media_summary, declared_images, declared_videos, declared_bytes, content_hash, is_active, first_seen_at, last_seen_at)
+         VALUES
+         (1, 1, 'ecytt', 'ord:1', 1, 'NO.001', 'NO.001 Ambig Explicit', 'Ambig Explicit', '1P', 1, 0, 2048, 'h1', 1, ?, ?),
+         (2, 1, 'ecytt', 'ord:2', 2, 'NO.002', 'NO.002 Explicit Primary Work', 'Explicit Primary Work', '1P', 1, 0, 2048, 'h2', 1, ?, ?),
+         (3, 1, 'ecytt', 'ord:3', 3, 'NO.003', 'NO.003 Deleted Media Explicit', 'Deleted Media Explicit', '1P', 1, 0, 2048, 'h3', 1, ?, ?)`
+      ).run(NOW, NOW, NOW, NOW, NOW, NOW);
+
+      const radar = new UpstreamRadarService(db);
+      expect(() =>
+        radar.confirmLegacyLocalCoverageBatch(1, {
+          source: 'ecytt',
+          requestKey: 'req-p24-1',
+          items: [{ entryId: 1, localWorkId: 1081 }]
+        })
+      ).toThrow(/多博主归属冲突/);
+
+      expect(() =>
+        radar.confirmLegacyLocalCoverageBatch(1, {
+          source: 'ecytt',
+          requestKey: 'req-p24-2',
+          items: [{ entryId: 2, localWorkId: 1202 }]
+        })
+      ).toThrow(/非主副本/);
+
+      db.exec('DROP TABLE media_trash_entries');
+      expect(() =>
+        radar.confirmLegacyLocalCoverageBatch(1, {
+          source: 'ecytt',
+          requestKey: 'req-p24-3',
+          items: [{ entryId: 3, localWorkId: 1301 }]
+        })
+      ).toThrow(/有效媒体索引/);
+    } finally {
+      db.close();
+    }
+  });
+
   it('§4.2: galleryService.getCanonicalCreatorWork never leaks prior resolvedWorkId on explicit conflict and keeps valid legacy direct links readable', async () => {
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-stage2-s42-gallery-'));
     tempRoots.push(tempDir);
@@ -719,12 +982,16 @@ describe('Governance Stage 2 — Module 2: Work Identity & Display Rule Unificat
       seedPostWithImage(db, 1001, 10, 'Alpha/ValidLegacy', 10001);
       seedLocalWork(db, 101, 10, 101, 'ValidLegacy', path.join(galleryDir, 'Alpha', 'ValidLegacy'), { postId: null });
 
-      // 2. Explicit association conflict: inactive explicit lw (post_id = 1002) while same-path legacy exists
+      // 2. Explicit association conflict: inactive explicit lw (post_id = 1002) while active same-path legacy copy exists
       seedWork(db, 102, 1, 'Explicit Conflict Inactive');
       seedPostWithImage(db, 1002, 10, 'Alpha/ConflictInactive', 10002);
       seedLocalWork(db, 102, 10, 102, 'ConflictInactive', path.join(galleryDir, 'Alpha', 'ConflictInactive'), {
         postId: 1002,
         isActive: 0
+      });
+      seedLocalWork(db, 1022, 10, 102, 'ConflictInactive/', path.join(galleryDir, 'Alpha', 'ConflictInactive'), {
+        postId: null,
+        isActive: 1
       });
 
       // 3. Explicit association conflict: cross-volume explicit lw (local_folder vol=1 vs folder vol=2)
@@ -950,6 +1217,146 @@ describe('Governance Stage 2 — Module 2: Work Identity & Display Rule Unificat
           work_id: null,
           match_status: 'ambiguous'
         });
+      } finally {
+        db.close();
+      }
+    }
+
+    // Scenario 7 [P1-2 + P1-3 + P2-5]: localSourceReuse(sourceOrder) review hold, downloadTasksToCreate guards
+    // (work_removals, stale/active fulfillments, work_decisions, active local_ingest_jobs), & minimal schema tolerance
+    {
+      const db = new DatabaseSync(':memory:');
+      try {
+        db.exec(schemaSql);
+        seedCreator(db, 1, 'GuardCreator');
+        const colId = Number(
+          db
+            .prepare(
+              `INSERT INTO archive_catalog_collections
+               (creator_id, source, source_collection_id, title, raw_directory_text, metadata_json, observed_at)
+               VALUES (1, 'costuan', 'col-guard', 'GuardCreator Col', ?, ?, ?)`
+            )
+            .run(
+              [
+                'GuardCreator NO.001 Removed Work [10P-20MB]',
+                'GuardCreator NO.002 Stale Fulfillment [10P-20MB]',
+                'GuardCreator NO.003 Decision Held [10P-20MB]',
+                'GuardCreator NO.004 Active Ingest [10P-20MB]',
+                'GuardCreator NO.005 Reuse Review SourceOrder [10P-20MB]'
+              ].join('\n'),
+              JSON.stringify({
+                localSourceReuse: [
+                  { sourceOrder: 'NO.005', status: 'review', candidateWorkIds: [50] }
+                ]
+              }),
+              NOW
+            ).lastInsertRowid
+        );
+        // Mark collection delivered & provide latestTargetRoot so downloadTasksToCreate would otherwise fire for all 5!
+        db.prepare(
+          `INSERT INTO archive_catalog_deliveries
+           (collection_id, provider, delivery_key, delivery_type, status, first_seen_at, last_seen_at)
+           VALUES (?, 'baidu', 'del-1', 'direct-share', 'saved', ?, ?)`
+        ).run(colId, NOW, NOW);
+        // Seed unrelated creator task solely so latestTargetRoot is non-empty
+        seedCreator(db, 2, 'RootSeedCreator');
+        const seedColId = Number(
+          db
+            .prepare(
+              `INSERT INTO archive_catalog_collections
+               (creator_id, source, source_collection_id, title, raw_directory_text, metadata_json, observed_at)
+               VALUES (2, 'costuan', 'col-seed', 'Seed Col', '', '{}', ?)`
+            )
+            .run(NOW).lastInsertRowid
+        );
+        seedWork(db, 999, 2, 'Seed Work');
+        db.prepare(
+          `INSERT INTO archive_catalog_source_works
+           (id, work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, is_active, first_seen_at, last_seen_at)
+           VALUES (999, 999, ?, 'costuan', 'NO.099', 99, 'NO.099', 'Seed Work', 1, ?, ?)`
+        ).run(seedColId, NOW, NOW);
+        db.prepare(
+          `INSERT INTO archive_catalog_download_tasks
+           (id, source_work_id, provider, target_root, target_relative_directory, target_filename, status, created_at, updated_at)
+           VALUES (999, 999, 'baidu', '/inbox', 'RootSeedCreator', '099.7z', 'ingested', ?, ?)`
+        ).run(NOW, NOW);
+
+        for (const [id, order, title] of [
+          [10, 1, 'Removed Work'],
+          [20, 2, 'Stale Fulfillment'],
+          [30, 3, 'Decision Held'],
+          [40, 4, 'Active Ingest'],
+          [50, 5, 'Reuse Review SourceOrder']
+        ] as const) {
+          seedWork(db, id, 1, title);
+          const orderLabel = `NO.${String(order).padStart(3, '0')}`;
+          db.prepare(
+            `INSERT INTO archive_catalog_source_works
+             (id, work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, raw_title, media_summary, is_active, first_seen_at, last_seen_at)
+             VALUES (?, ?, ?, 'costuan', ?, ?, ?, ?, ?, '10P-20MB', 1, ?, ?)`
+          ).run(id, id, colId, orderLabel, order, orderLabel, title, `GuardCreator ${orderLabel} ${title} [10P-20MB]`, NOW, NOW);
+        }
+
+        // 1. Removed work (work_removals)
+        db.prepare(
+          `INSERT INTO removal_operations (operation_id, kind, target_id, mode, state, payload_json, created_at, updated_at)
+           VALUES ('op-guard-10', 'work', 10, 'trash', 'completed', '{}', ?, ?)`
+        ).run(NOW, NOW);
+        db.prepare(
+          "INSERT INTO work_removals (work_id, state, operation_id, snapshot_json, created_at) VALUES (10, 'trashed', 'op-guard-10', '{}', ?)"
+        ).run(NOW);
+        // 2. Stale fulfillment (P2-5)
+        seedLocalFolder(db, 20, 1, null, '/lib', 'GuardCreator');
+        seedLocalWork(db, 200, 20, 20, 'OldCopy', '/lib/GuardCreator/OldCopy', { isActive: 0 });
+        db.prepare(
+          `INSERT INTO archive_catalog_work_decisions (id, decision_key, kind, work_id, local_work_id, source_work_id, state, reason, payload_json)
+           VALUES (201, 'k-20', 'accept_version', 20, 200, 20, 'active', 'accepted', '{}')`
+        ).run();
+        db.prepare(
+          `INSERT INTO archive_catalog_local_fulfillments
+           (decision_id, source_work_id, local_work_id, work_id, source_snapshot_json, local_snapshot_json, reason, state)
+           VALUES (201, 20, 200, 20, '{}', '{}', 'stale-fulfillment', 'stale')`
+        ).run();
+        // 3. Decision held (work_decisions)
+        db.prepare(
+          `INSERT INTO archive_catalog_work_decisions (id, decision_key, kind, work_id, source_work_id, state, reason, payload_json)
+           VALUES (301, 'k-30', 'different_work', 30, 30, 'active', 'diff', '{}')`
+        ).run();
+        // 4. Active local_ingest_job
+        db.prepare(
+          `INSERT INTO local_ingest_jobs
+           (id, source_work_id, creator_id, source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256, status, phase, validation_status, cleanup_status, created_at, updated_at)
+           VALUES (401, 40, 1, '/inbox/GuardCreator/004.7z', '004.7z', 10, 1, 'a', 'running', 'validating', 'unknown', 'not_ready', ?, ?)`
+        ).run(NOW, NOW);
+        // 5. Unmatched local dir matching NO.005 so localSourceReuse(sourceOrder='NO.005') is tested on BOTH local link AND downloadTasksToCreate
+        seedLocalWork(db, 500, 20, null, 'GuardCreator NO.005 Reuse Review SourceOrder', '/lib/GuardCreator/GuardCreator NO.005 Reuse Review SourceOrder', {
+          imageCount: 5
+        });
+
+        const svc = new CostuanNumberingReconciliationService(db);
+        const plan = svc.plan({ creatorNames: ['GuardCreator'] });
+        // NONE of the 5 guarded works may enter downloadTasksToCreate!
+        expect(plan.downloadTasksToCreate).toEqual([]);
+        expect(plan.downloadTasksSkipped.map((item) => item.sourceWorkId).sort()).toEqual([
+          'NO.001',
+          'NO.002',
+          'NO.003',
+          'NO.004',
+          'NO.005'
+        ]);
+        // NO.005 localSourceReuse(sourceOrder) blocked auto-linking!
+        expect(plan.localLinksToCreate).toEqual([]);
+        expect(plan.writeGuardIssues).toContainEqual(
+          expect.objectContaining({
+            kind: 'local_link',
+            sourceWorkId: 'NO.005',
+            reason: 'source-under-review-blocks-automatic-link'
+          })
+        );
+
+        // Minimal schema tolerance (P2-5): dropping media_trash_entries must not crash plan()
+        db.exec('DROP TABLE media_trash_entries');
+        expect(() => svc.plan({ creatorNames: ['GuardCreator'] })).not.toThrow();
       } finally {
         db.close();
       }

@@ -9,7 +9,7 @@ import { LocalIngestDestinationService } from './local-ingest-destination-servic
 import { WorkIdentityService } from './work-identity-service.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { ArchiveLocalFulfillmentService, fulfillmentValidSql } from './archive-local-fulfillment-service.js';
-import { invalidateUpstreamRadarCache } from './upstream/upstream-radar-service.js';
+import { buildCanonicalDeclarationSnapshot, invalidateUpstreamRadarCache } from './upstream/upstream-radar-service.js';
 import {
   computeWaitingManifestSummaryFromEntries,
   computeWaitingRootKey,
@@ -561,12 +561,24 @@ export class LocalFolderAdmissionService {
 
             let existingSw = this.db
               .prepare(
-                `SELECT id, work_id, is_active, ${fulfillmentValidSql('s')} AS fulfilled
+                `SELECT id, work_id, is_active, source_order, source_order_label, source_title, raw_title,
+                        media_summary, metadata_json, ${fulfillmentValidSql('s')} AS fulfilled
                  FROM archive_catalog_source_works s
                  WHERE s.collection_id = ? AND s.source_work_id = ?`
               )
               .get(collection.id, entry.entry_key) as
-              | { id: number; work_id: number; is_active: number; fulfilled: number }
+              | {
+                  id: number;
+                  work_id: number;
+                  is_active: number;
+                  source_order: number | null;
+                  source_order_label: string | null;
+                  source_title: string;
+                  raw_title: string | null;
+                  media_summary: string | null;
+                  metadata_json: string | null;
+                  fulfilled: number;
+                }
               | undefined;
 
             if (existingSw && Number(existingSw.work_id) !== workId) {
@@ -575,18 +587,91 @@ export class LocalFolderAdmissionService {
             }
 
             let sourceWorkId: number;
+            const currentDecl = buildCanonicalDeclarationSnapshot({
+              entryKey: entry.entry_key,
+              sourceOrder: entry.source_order,
+              title: entry.clean_title,
+              mediaSummary: entry.media_summary,
+              declaredImages: entry.declared_images,
+              declaredVideos: entry.declared_videos,
+              declaredBytes: entry.declared_bytes
+            });
             if (existingSw) {
               sourceWorkId = Number(existingSw.id);
-              if (existingSw.is_active !== 1) {
+              let existingMeta: Record<string, unknown> = {};
+              if (existingSw.metadata_json) {
+                try {
+                  const parsedMeta = JSON.parse(existingSw.metadata_json);
+                  if (parsedMeta && typeof parsedMeta === 'object' && !Array.isArray(parsedMeta)) {
+                    existingMeta = parsedMeta as Record<string, unknown>;
+                  }
+                } catch {
+                  existingMeta = {};
+                }
+              }
+              const declarationDiffers =
+                existingSw.source_order !== entry.source_order ||
+                existingSw.source_order_label !== entry.source_order_label ||
+                existingSw.source_title !== entry.clean_title ||
+                existingSw.raw_title !== entry.raw_title ||
+                existingSw.media_summary !== entry.media_summary ||
+                (existingMeta.declaredImages ?? null) !== (currentDecl.declaredImages ?? null) ||
+                (existingMeta.declaredVideos ?? null) !== (currentDecl.declaredVideos ?? null) ||
+                (existingMeta.declaredBytes ?? null) !== (currentDecl.declaredBytes ?? null) ||
+                (existingMeta.declarationFingerprint ?? null) !== currentDecl.fingerprint;
+              if (existingSw.is_active !== 1 || existingSw.fulfilled !== 1 || declarationDiffers) {
+                const updatedMeta = JSON.stringify({
+                  ...existingMeta,
+                  orderCollision: entry.order_collision === 1,
+                  fromSnapshotEntryId: entry.id,
+                  fromUnpackJobId: origin.unpackJobId,
+                  declaredImages: currentDecl.declaredImages,
+                  declaredVideos: currentDecl.declaredVideos,
+                  declaredBytes: currentDecl.declaredBytes,
+                  declarationFingerprint: currentDecl.fingerprint
+                });
                 this.db
-                  .prepare('UPDATE archive_catalog_source_works SET is_active = 1, last_seen_at = ? WHERE id = ?')
-                  .run(now, sourceWorkId);
+                  .prepare(
+                    `UPDATE archive_catalog_source_works
+                     SET source_order = ?, source_order_label = ?, source_title = ?, raw_title = ?,
+                         media_summary = ?, metadata_json = ?, is_active = 1, last_seen_at = ?
+                     WHERE id = ?`
+                  )
+                  .run(
+                    entry.source_order,
+                    entry.source_order_label,
+                    entry.clean_title,
+                    entry.raw_title,
+                    entry.media_summary,
+                    updatedMeta,
+                    now,
+                    sourceWorkId
+                  );
                 const refreshed = this.db
                   .prepare(`SELECT ${fulfillmentValidSql('s')} AS fulfilled FROM archive_catalog_source_works s WHERE s.id = ?`)
                   .get(sourceWorkId) as { fulfilled: number };
-                existingSw = { ...existingSw, is_active: 1, fulfilled: refreshed.fulfilled };
+                existingSw = {
+                  ...existingSw,
+                  is_active: 1,
+                  source_order: entry.source_order,
+                  source_order_label: entry.source_order_label,
+                  source_title: entry.clean_title,
+                  raw_title: entry.raw_title,
+                  media_summary: entry.media_summary,
+                  metadata_json: updatedMeta,
+                  fulfilled: refreshed.fulfilled
+                };
               }
             } else {
+              const insertedMeta = JSON.stringify({
+                orderCollision: entry.order_collision === 1,
+                fromSnapshotEntryId: entry.id,
+                fromUnpackJobId: origin.unpackJobId,
+                declaredImages: currentDecl.declaredImages,
+                declaredVideos: currentDecl.declaredVideos,
+                declaredBytes: currentDecl.declaredBytes,
+                declarationFingerprint: currentDecl.fingerprint
+              });
               const insertedSw = this.db
                 .prepare(
                   `INSERT INTO archive_catalog_source_works (
@@ -604,19 +689,23 @@ export class LocalFolderAdmissionService {
                   entry.clean_title,
                   entry.raw_title,
                   entry.media_summary,
-                  JSON.stringify({
-                    orderCollision: entry.order_collision === 1,
-                    fromSnapshotEntryId: entry.id,
-                    fromUnpackJobId: origin.unpackJobId,
-                    declaredImages: entry.declared_images,
-                    declaredVideos: entry.declared_videos,
-                    declaredBytes: entry.declared_bytes
-                  }),
+                  insertedMeta,
                   entry.first_seen_at,
                   now
                 );
               sourceWorkId = Number(insertedSw.lastInsertRowid);
-              existingSw = { id: sourceWorkId, work_id: workId, is_active: 1, fulfilled: 0 };
+              existingSw = {
+                id: sourceWorkId,
+                work_id: workId,
+                is_active: 1,
+                source_order: entry.source_order,
+                source_order_label: entry.source_order_label,
+                source_title: entry.clean_title,
+                raw_title: entry.raw_title,
+                media_summary: entry.media_summary,
+                metadata_json: insertedMeta,
+                fulfilled: 0
+              };
             }
 
             const existingBinding = this.db

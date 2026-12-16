@@ -24,6 +24,7 @@ import { VolumeAvailabilityError } from './volume-resolver.js';
 import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js';
 import { LocalCreatorFolderBridgeService, normalizedAbsoluteCreatorPath } from './local-creator-folder-bridge-service.js';
 import { WorkIdentityService } from './work-identity-service.js';
+import { canonicalizeLocalIngestPathSync } from '../utils/local-ingest-paths.js';
 import { normalizeCreatorIdentity } from '../utils/creator-identity.js';
 import {
   getEffectiveExcludedFolderRules,
@@ -1674,8 +1675,20 @@ export class ArchiveCatalogService {
         }
 
         const activeWorkPaths = new Set<string>();
+        const foldName = (value: string) => (process.platform === 'win32' ? value.toLocaleLowerCase() : value);
+        const orderedWorks =
+          input.exactWorkTarget && creatorId !== null
+            ? [
+                ...creatorSnapshot.works.filter(
+                  (w) => foldName(this.localWorkRelativePath(w)) === foldName(input.exactWorkTarget!.workFolderName)
+                ),
+                ...creatorSnapshot.works.filter(
+                  (w) => foldName(this.localWorkRelativePath(w)) !== foldName(input.exactWorkTarget!.workFolderName)
+                )
+              ]
+            : creatorSnapshot.works;
 
-        for (const workSnapshot of creatorSnapshot.works) {
+        for (const workSnapshot of orderedWorks) {
           const oldLink = existingByRelativePath.get(this.localWorkRelativePath(workSnapshot));
           if (oldLink?.work_id && this.database.prepare('SELECT 1 FROM work_removals WHERE work_id=?').get(oldLink.work_id)) continue;
           result.localWorks += 1;
@@ -1687,7 +1700,6 @@ export class ArchiveCatalogService {
             continue;
           }
           const preserved = preservedByRelativePath.get(relativePath);
-          const foldName = (value: string) => (process.platform === 'win32' ? value.toLocaleLowerCase() : value);
           const matchesExactTarget = Boolean(
             input.exactWorkTarget &&
               creatorId !== null &&
@@ -1784,6 +1796,9 @@ export class ArchiveCatalogService {
               });
               continue;
             }
+            // Reserve target.workId even when exact target fails closed so no sibling directory
+            // processed later in the same rescan can hijack this Work.
+            claimedWorkIds.add(target.workId);
             if (!existingAtPath) {
               // Fail closed without binding or creating a duplicate Work.
               this.upsertLocalWork({
@@ -1921,6 +1936,7 @@ export class ArchiveCatalogService {
               `SELECT lw.id AS local_work_id,
                       lw.post_id,
                       lf.gallery_folder_id,
+                      lf.root_path AS folder_root_path,
                       lf.relative_path AS folder_rel,
                       lw.relative_path AS work_rel
                       ${hasVolumeId ? ', lf.volume_id AS local_volume_id' : ''}
@@ -1937,6 +1953,7 @@ export class ArchiveCatalogService {
                 local_work_id: number;
                 post_id: number | null;
                 gallery_folder_id: number | null;
+                folder_root_path: string;
                 folder_rel: string;
                 work_rel: string;
                 local_volume_id?: number;
@@ -1945,7 +1962,15 @@ export class ArchiveCatalogService {
           if (!row || row.post_id !== null || row.gallery_folder_id === null) {
             continue;
           }
-          const folderNorm = row.folder_rel.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+          let canonicalFolderRel = row.folder_rel;
+          try {
+            const nextRoot = canonicalizeLocalIngestPathSync(row.folder_root_path);
+            const nextFolder = canonicalizeLocalIngestPathSync(path.resolve(row.folder_root_path, row.folder_rel));
+            canonicalFolderRel = path.relative(nextRoot, nextFolder);
+          } catch {
+            // Fall back to stored folder_rel for virtual/unmounted paths.
+          }
+          const folderNorm = canonicalFolderRel.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
           const workNorm = row.work_rel.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
           if (!folderNorm || !workNorm) continue;
           const canonicalSourcePath = workNorm.startsWith(`${folderNorm}/`) ? workNorm : `${folderNorm}/${workNorm}`;

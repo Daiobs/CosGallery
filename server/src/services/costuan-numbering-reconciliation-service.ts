@@ -7,7 +7,7 @@ import {
   localWorkHasAnyLinkedPostSql,
   localWorkHasUsableIndexedMediaSql
 } from './archive-local-fulfillment-service.js';
-import { tableExists } from '../db/schema-compat.js';
+import { tableExists, tableHasColumn } from '../db/schema-compat.js';
 import { parseWorkTitle } from '../utils/work-title.js';
 import { isWorkTitleCandidate } from '../utils/work-title-candidate.js';
 import {
@@ -313,6 +313,7 @@ export class CostuanNumberingReconciliationService {
     const writeGuardIssues: NonNullable<CostuanNumberingReconciliationPlan['writeGuardIssues']> = [];
     const reviewReuseLocalWorkIds = new Set<number>();
     const reviewReuseSourceKeys = new Set<string>();
+    const reviewReuseNumberingKeys = new Set<string>();
     let preservedManualTitles = 0;
     const simulated: SimulatedSourceWork[] = [];
     const collectionSummaries: CostuanNumberingReconciliationPlan['collections'] = [];
@@ -341,7 +342,7 @@ export class CostuanNumberingReconciliationService {
     const fulfillmentHeldSourceIds = new Set<number>(
       hasFulfillmentsTable
         ? (this.database
-            .prepare("SELECT DISTINCT source_work_id FROM archive_catalog_local_fulfillments WHERE state IN ('active', 'revoked')")
+            .prepare('SELECT DISTINCT source_work_id FROM archive_catalog_local_fulfillments')
             .all() as Array<{ source_work_id: number }>).map((r) => Number(r.source_work_id))
         : []
     );
@@ -350,6 +351,13 @@ export class CostuanNumberingReconciliationService {
         ? (this.database
             .prepare('SELECT DISTINCT source_work_id FROM archive_catalog_work_decisions WHERE source_work_id IS NOT NULL')
             .all() as Array<{ source_work_id: number }>).map((r) => Number(r.source_work_id))
+        : []
+    );
+    const decisionHeldWorkIds = new Set<number>(
+      hasDecisionsTable
+        ? (this.database
+            .prepare('SELECT DISTINCT work_id FROM archive_catalog_work_decisions WHERE work_id IS NOT NULL')
+            .all() as Array<{ work_id: number }>).map((r) => Number(r.work_id))
         : []
     );
     const decisionHeldLocalWorkIds = new Set<number>(
@@ -380,6 +388,32 @@ export class CostuanNumberingReconciliationService {
             .all() as Array<{ source_work_id: number }>).map((r) => Number(r.source_work_id))
         : []
     );
+    const sourceIds = existingSourceRows.map((row) => row.id);
+    const existingTasks = sourceIds.length === 0
+      ? []
+      : this.database.prepare(
+        `SELECT id, source_work_id, status, claimed_by, claimed_at
+         FROM archive_catalog_download_tasks
+         WHERE source_work_id IN (${sourceIds.map(() => '?').join(', ')})`
+      ).all(...sourceIds) as Array<{
+        id: number;
+        source_work_id: number;
+        status: string;
+        claimed_by: string | null;
+        claimed_at: string | null;
+      }>;
+    const taskBySourceDatabaseId = new Map(existingTasks.map((task) => [task.source_work_id, task]));
+    const activeClaimedTaskSourceIds = new Set<number>();
+    for (const task of existingTasks) {
+      if (
+        task.status === 'claimed' ||
+        task.status === 'downloading' ||
+        task.status === 'downloaded' ||
+        (task.status !== 'staged' && task.status !== 'ingested' && task.status !== 'cancelled' && (task.claimed_by !== null || task.claimed_at !== null))
+      ) {
+        activeClaimedTaskSourceIds.add(task.source_work_id);
+      }
+    }
 
     for (const collection of collections) {
       const metadata = parseJsonObject(collection.metadata_json);
@@ -391,8 +425,18 @@ export class CostuanNumberingReconciliationService {
           if (typeof entry.localWorkId === 'number' && Number.isInteger(entry.localWorkId)) {
             reviewReuseLocalWorkIds.add(entry.localWorkId);
           }
-          if (typeof entry.sourceWorkId === 'string' && entry.sourceWorkId.trim()) {
-            reviewReuseSourceKeys.add(`${collection.collection_id}:${entry.sourceWorkId.trim()}`);
+          const reuseOrderKey =
+            typeof entry.sourceOrder === 'string' && entry.sourceOrder.trim()
+              ? entry.sourceOrder.trim()
+              : typeof entry.sourceWorkId === 'string' && entry.sourceWorkId.trim()
+                ? entry.sourceWorkId.trim()
+                : '';
+          if (reuseOrderKey) {
+            reviewReuseSourceKeys.add(`${collection.collection_id}:${reuseOrderKey}`);
+            const parsedReuseNum = parseCostuanNumbering(reuseOrderKey);
+            if (parsedReuseNum?.key) {
+              reviewReuseNumberingKeys.add(`${collection.collection_id}:${parsedReuseNum.key}`);
+            }
           }
         }
       }
@@ -490,6 +534,30 @@ export class CostuanNumberingReconciliationService {
               reason: 'explicit-version-decision-blocks-source-overwrite'
             });
           } else if (
+            reviewReuseSourceKeys.has(candidate.stableId) ||
+            reviewReuseNumberingKeys.has(`${collection.collection_id}:${candidate.numberingKey}`)
+          ) {
+            writeGuardIssues.push({
+              creatorName: collection.creator_name,
+              kind: 'source_work_update',
+              sourceWorkId,
+              reason: 'source-under-review-blocks-source-overwrite'
+            });
+          } else if (activeIngestSourceWorkIds.has(existing.id)) {
+            writeGuardIssues.push({
+              creatorName: collection.creator_name,
+              kind: 'source_work_update',
+              sourceWorkId,
+              reason: 'active-local-ingest-job-blocks-source-overwrite'
+            });
+          } else if (activeClaimedTaskSourceIds.has(existing.id)) {
+            writeGuardIssues.push({
+              creatorName: collection.creator_name,
+              kind: 'source_work_update',
+              sourceWorkId,
+              reason: 'active-or-claimed-download-task-blocks-source-overwrite'
+            });
+          } else if (
             existing.source_work_id !== candidate.sourceWorkId &&
             bindingKeys.has(`${collection.collection_id}:${existing.source_work_id}`)
           ) {
@@ -517,13 +585,22 @@ export class CostuanNumberingReconciliationService {
     }
 
     const creatorIds = [...new Set(collections.map((collection) => collection.creator_id))];
-    const hasPostsTable = tableExists(this.database, 'posts') && tableExists(this.database, 'folders');
-    const linkedPostExpr = hasPostsTable
+    const hasLinkedPostSchema =
+      tableExists(this.database, 'posts') &&
+      tableExists(this.database, 'folders') &&
+      tableHasColumn(this.database, 'folders', 'volume_id') &&
+      tableHasColumn(this.database, 'archive_catalog_local_creator_folders', 'volume_id');
+    const hasUsableIndexedMediaSchema =
+      hasLinkedPostSchema &&
+      tableExists(this.database, 'post_items') &&
+      tableExists(this.database, 'images') &&
+      tableExists(this.database, 'media_trash_entries');
+    const linkedPostExpr = hasLinkedPostSchema
       ? `CASE WHEN ${localWorkHasAnyLinkedPostSql('local_works', 'local_folders')} THEN 1 ELSE 0 END`
       : '0';
-    const usableIndexedExpr = hasPostsTable
+    const usableIndexedExpr = hasUsableIndexedMediaSchema
       ? `CASE WHEN ${localWorkHasUsableIndexedMediaSql('local_works', 'local_folders')} THEN 1 ELSE 0 END`
-      : '0';
+      : '1';
     const localWorks = creatorIds.length === 0
       ? []
       : this.database.prepare(
@@ -677,6 +754,7 @@ export class CostuanNumberingReconciliationService {
         continue;
       }
       if (
+        hasUsableIndexedMediaSchema &&
         (localWork.post_id !== null || localWork.has_any_linked_post === 1) &&
         localWork.has_usable_indexed_media !== 1
       ) {
@@ -692,7 +770,10 @@ export class CostuanNumberingReconciliationService {
       }
 
       const checkTargetCandidateGuards = (candidate: SimulatedSourceWork): string | null => {
-        if (reviewReuseSourceKeys.has(candidate.stableId)) {
+        if (
+          reviewReuseSourceKeys.has(candidate.stableId) ||
+          reviewReuseNumberingKeys.has(`${candidate.collectionId}:${candidate.numberingKey}`)
+        ) {
           return 'source-under-review-blocks-automatic-link';
         }
         if (candidate.databaseId !== null) {
@@ -867,21 +948,6 @@ export class CostuanNumberingReconciliationService {
       });
     }
 
-    const sourceIds = existingSourceRows.map((row) => row.id);
-    const existingTasks = sourceIds.length === 0
-      ? []
-      : this.database.prepare(
-        `SELECT id, source_work_id, status, claimed_by, claimed_at
-         FROM archive_catalog_download_tasks
-         WHERE source_work_id IN (${sourceIds.map(() => '?').join(', ')})`
-      ).all(...sourceIds) as Array<{
-        id: number;
-        source_work_id: number;
-        status: string;
-        claimed_by: string | null;
-        claimed_at: string | null;
-      }>;
-    const taskBySourceDatabaseId = new Map(existingTasks.map((task) => [task.source_work_id, task]));
     const downloadTasksToIngest: CostuanNumberingReconciliationPlan['downloadTasksToIngest'] = [];
     for (const link of localLinksToCreate) {
       const source = simulated.find(
@@ -930,6 +996,34 @@ export class CostuanNumberingReconciliationService {
         continue;
       }
       if (!latestTargetRoot || !deliveredCollections.has(source.collectionId)) continue;
+      const createGuardReason =
+        source.workId !== null && removedWorkIds.has(source.workId)
+          ? 'target-work-is-removed'
+          : reviewReuseSourceKeys.has(source.stableId) ||
+              reviewReuseNumberingKeys.has(`${source.collectionId}:${source.numberingKey}`)
+            ? 'source-under-review-blocks-download-task'
+            : source.databaseId !== null &&
+                (fulfillmentHeldSourceIds.has(source.databaseId) ||
+                  decisionHeldSourceIds.has(source.databaseId))
+              ? 'explicit-version-decision-blocks-download-task'
+              : source.workId !== null && decisionHeldWorkIds.has(source.workId)
+                ? 'explicit-work-decision-blocks-download-task'
+                : source.databaseId !== null && activeIngestSourceWorkIds.has(source.databaseId)
+                  ? 'active-local-ingest-job-blocks-download-task'
+                  : source.workId !== null && (activeLocalCountByWorkId.get(source.workId) ?? 0) > 0
+                    ? 'target-work-already-has-active-local-copy'
+                    : source.databaseId === null && bindingKeys.has(source.stableId)
+                      ? 'explicit-source-binding-blocks-download-task'
+                      : null;
+      if (createGuardReason) {
+        downloadTasksSkipped.push({
+          creatorName: source.creatorName,
+          sourceWorkId: source.sourceWorkId,
+          numberingKey: source.numberingKey,
+          reason: createGuardReason
+        });
+        continue;
+      }
       if (source.scheme !== 'NO' || source.order === null) {
         downloadTasksSkipped.push({
           creatorName: source.creatorName,

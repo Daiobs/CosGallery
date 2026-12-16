@@ -1000,7 +1000,7 @@ async function openSaveSmartCollectionModal() {
     );
   }
 
-  if (hasTagConditions && !workTagsStore.loaded) {
+  if (hasTagConditions && (!workTagsStore.loaded || Boolean(workTagsStore.error))) {
     saveSmartCollectionError.value = t('smartCollections.saveBlockedDictError');
     return;
   }

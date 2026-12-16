@@ -93,6 +93,7 @@ export const useWorkTagsStore = defineStore('work-tags', {
       }
       const epoch = this.resetEpoch;
       this.loading = true;
+      let settled = false;
       const entry: InFlightLoadEntry = { epoch, promise: Promise.resolve() };
       const loadPromise = (async () => {
         try {
@@ -116,6 +117,7 @@ export const useWorkTagsStore = defineStore('work-tags', {
             }
           } while (this.pendingForceReload && this.resetEpoch === epoch);
         } finally {
+          settled = true;
           if (inFlightLoads.get(this) === entry) {
             inFlightLoads.delete(this);
           }
@@ -125,7 +127,9 @@ export const useWorkTagsStore = defineStore('work-tags', {
         }
       })();
       entry.promise = loadPromise;
-      inFlightLoads.set(this, entry);
+      if (!settled && this.resetEpoch === epoch) {
+        inFlightLoads.set(this, entry);
+      }
       return loadPromise;
     },
 
