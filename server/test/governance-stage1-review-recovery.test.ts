@@ -442,6 +442,26 @@ describe.sequential('Governance Stage 1 Track 2: Web File Review 3 General Defec
     expect(f.web.get(s1).canRefresh).toBe(false);
     expect((await f.post(`/sessions/${s1}/refresh`, { requestKey: 'p26-revive-refresh' })).status).toBe(409);
     expect((await f.post(`/sessions/${s1}/retry`, { requestKey: 'p26-revive-retry' })).status).toBe(409);
+
+    // Complete S2 -> GET /target MUST NOT fall back to the older superseded failed S1!
+    const execS2 = await f.post(`/sessions/${s2}/execute`, {
+      requestKey: 'p26-s2-complete',
+      confirmed: true,
+      quarantineConfirmed: true,
+      missingApprovedAdsConfirmed: true,
+      acknowledgedMissingApprovedAds: ['492.jpg'],
+      note: '完成 S2 后 target 不回退到 S1',
+      choices: [{ relativePath: '坏图.jpg', action: 'quarantine', reason: 'damaged' }]
+    });
+    expect(execS2.status).toBe(202);
+    await f.web.wait(s2);
+    expect(f.web.get(s2).status, f.web.get(s2).error ?? '').toBe('completed');
+    const targetAfterComplete = f.web.target(
+      { kind: 'admission', planId: f.plan.planId, itemKey: f.item.key },
+      f.creatorId
+    );
+    expect(targetAfterComplete.eligible).toBe(false);
+    expect(targetAfterComplete.sessionId).toBeNull();
   });
 
   it('P2-8: covers D01 recycle_bin + .url ad + retain_original decode_failed + combined non-ad drift rejection + decision-only side-effect lock', async () => {

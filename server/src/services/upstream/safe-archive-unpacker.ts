@@ -1028,12 +1028,17 @@ function isSevenZipPasswordError(output: string): boolean {
   );
 }
 
-async function sha256File(filePath: string, signal?: AbortSignal): Promise<string> {
+export async function sha256File(
+  filePath: string,
+  signal?: AbortSignal,
+  options?: { createStream?: typeof createReadStream }
+): Promise<string> {
   throwIfAborted(signal, 'upstream unpack');
   const hash = createHash('sha256');
+  const openStream = options?.createStream ?? createReadStream;
   await new Promise<void>((resolve, reject) => {
     let settled = false;
-    const stream = createReadStream(filePath, { highWaterMark: 1024 * 1024 });
+    const stream = openStream(filePath, { highWaterMark: 1024 * 1024 });
     const cleanup = () => {
       signal?.removeEventListener('abort', onAbort);
     };

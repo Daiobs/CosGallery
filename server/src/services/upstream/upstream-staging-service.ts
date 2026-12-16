@@ -188,9 +188,11 @@ export interface RetryStagingTasksResult {
   skippedClaimedCount: number;
   skippedUnresolvedIntentCount: number;
   skippedConflictCount: number;
+  skippedPostStagingCount?: number;
   skippedClaimedTaskIds: number[];
   skippedUnresolvedIntentTaskIds: number[];
   skippedConflictTaskIds: number[];
+  skippedPostStagingTaskIds?: number[];
   skippedTaskIds: number[];
   batchIds: string[];
 }
@@ -1438,7 +1440,7 @@ export class UpstreamStagingService {
     const ph = batchIds.map(() => '?').join(',');
     const taskRows = this.db
       .prepare(
-        `SELECT t.batch_id, t.creator_id, c.canonical_name AS creator_name, t.source,
+        `SELECT t.id, t.batch_id, t.creator_id, c.canonical_name AS creator_name, t.source,
                 t.cloud_target_relative_dir, t.status,
                 t.claimed_at, t.intent_token, t.intent_at, t.staged_at
          FROM upstream_staging_tasks t
@@ -1447,6 +1449,7 @@ export class UpstreamStagingService {
          ORDER BY t.id ASC`
       )
       .all(...batchIds) as Array<{
+      id: number;
       batch_id: string;
       creator_id: number;
       creator_name: string;
@@ -1458,6 +1461,27 @@ export class UpstreamStagingService {
       intent_at: string | null;
       staged_at: string | null;
     }>;
+
+    // G03: Identify failed tasks whose latest unpack job ended in UNPACK_PUBLISH_NEEDS_REVIEW so
+    // listBatches() never counts post-staging / needs-review failures as cloud-retryableFailed.
+    const needsReviewTaskIds = new Set<number>();
+    if (tableExists(this.db, 'upstream_unpack_jobs')) {
+      const nrRows = this.db
+        .prepare(
+          `SELECT DISTINCT t.id
+           FROM upstream_staging_tasks t
+           JOIN upstream_unpack_jobs j ON j.staging_task_id = t.id
+           WHERE t.batch_id IN (${ph})
+             AND t.status = 'failed'
+             AND j.status = 'failed'
+             AND j.error_code = 'UNPACK_PUBLISH_NEEDS_REVIEW'
+             AND j.id = (SELECT MAX(j2.id) FROM upstream_unpack_jobs j2 WHERE j2.staging_task_id = t.id)`
+        )
+        .all(...batchIds) as Array<{ id: number }>;
+      for (const nr of nrRows) {
+        needsReviewTaskIds.add(Number(nr.id));
+      }
+    }
 
     const countsByBatch = new Map<string, UpstreamStagingBatchCounts>();
     const creatorsByBatch = new Map<
@@ -1500,9 +1524,12 @@ export class UpstreamStagingService {
       counts.total += 1;
       counts[row.status] += 1;
       const unresolved = hasUnresolvedSaveIntent(row);
+      const hasStagedTimestamp = typeof row.staged_at === 'string' && row.staged_at.trim().length > 0;
+      const isPostStagingOrNeedsReviewFailed =
+        row.status === 'failed' && (hasStagedTimestamp || needsReviewTaskIds.has(Number(row.id)));
       if (unresolved) {
         counts.unresolvedIntent = (counts.unresolvedIntent ?? 0) + 1;
-      } else if (row.status === 'failed') {
+      } else if (row.status === 'failed' && !isPostStagingOrNeedsReviewFailed) {
         counts.retryableFailed = (counts.retryableFailed ?? 0) + 1;
       } else if (row.status === 'claimed') {
         if (isClaimLeaseExpired(row.claimed_at, nowMs)) {
@@ -2280,6 +2307,18 @@ export class UpstreamStagingService {
       const skippedClaimedTaskIds: number[] = [];
       const skippedUnresolvedIntentTaskIds: number[] = [];
       const skippedConflictTaskIds: number[] = [];
+      const skippedPostStagingTaskIds: number[] = [];
+      const hasUnpackJobsTable = tableExists(this.db, 'upstream_unpack_jobs');
+      const checkUnpackNeedsReviewStmt = hasUnpackJobsTable
+        ? this.db.prepare(
+            `SELECT 1 FROM upstream_unpack_jobs j
+             WHERE j.staging_task_id = ?
+               AND j.status = 'failed'
+               AND j.error_code = 'UNPACK_PUBLISH_NEEDS_REVIEW'
+               AND j.id = (SELECT MAX(j2.id) FROM upstream_unpack_jobs j2 WHERE j2.staging_task_id = ?)
+             LIMIT 1`
+          )
+        : null;
 
       const retryCleanFailedStmt = this.db.prepare(
         `UPDATE upstream_staging_tasks
@@ -2318,6 +2357,14 @@ export class UpstreamStagingService {
         }
 
         if (row.status === 'failed' && includeFailed) {
+          // G03: Never reset already-staged tasks (staged_at IS NOT NULL) or tasks linked to an
+          // unresolved UNPACK_PUBLISH_NEEDS_REVIEW unpack job back to 'pending' (preserving last_error).
+          const alreadyStaged = typeof row.staged_at === 'string' && row.staged_at.trim().length > 0;
+          const hasNeedsReviewUnpack = Boolean(checkUnpackNeedsReviewStmt?.get(taskId, taskId));
+          if (alreadyStaged || hasNeedsReviewUnpack) {
+            skippedPostStagingTaskIds.push(taskId);
+            continue;
+          }
           const conflicting = this.db
             .prepare(
               `SELECT id FROM upstream_staging_tasks
@@ -2352,7 +2399,8 @@ export class UpstreamStagingService {
       const skippedTaskIds = [
         ...skippedUnresolvedIntentTaskIds,
         ...skippedClaimedTaskIds,
-        ...skippedConflictTaskIds
+        ...skippedConflictTaskIds,
+        ...skippedPostStagingTaskIds
       ];
       return {
         retriedTaskIds,
@@ -2361,6 +2409,7 @@ export class UpstreamStagingService {
         skippedClaimedTaskIds,
         skippedUnresolvedIntentTaskIds,
         skippedConflictTaskIds,
+        skippedPostStagingTaskIds,
         skippedTaskIds
       };
     });
@@ -2374,6 +2423,12 @@ export class UpstreamStagingService {
       skippedClaimedCount: txSummary.skippedClaimedTaskIds.length,
       skippedUnresolvedIntentCount: txSummary.skippedUnresolvedIntentTaskIds.length,
       skippedConflictCount: txSummary.skippedConflictTaskIds.length,
+      ...(txSummary.skippedPostStagingTaskIds.length > 0
+        ? {
+            skippedPostStagingCount: txSummary.skippedPostStagingTaskIds.length,
+            skippedPostStagingTaskIds: txSummary.skippedPostStagingTaskIds
+          }
+        : {}),
       skippedClaimedTaskIds: txSummary.skippedClaimedTaskIds,
       skippedUnresolvedIntentTaskIds: txSummary.skippedUnresolvedIntentTaskIds,
       skippedConflictTaskIds: txSummary.skippedConflictTaskIds,

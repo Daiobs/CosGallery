@@ -581,6 +581,10 @@ function inspectQuarantineDirForRealFiles(dirPath: string, remainingDepth: numbe
   return { state: 'ok', hasRealFiles: false, sawEmptySubdir };
 }
 
+function foldOperationIdKey(operationId: string): string {
+  return process.platform === 'win32' ? operationId.toLowerCase() : operationId;
+}
+
 function parseStrictRelativeSubpath(raw: string): string | null {
   if (!raw || raw.includes('\0') || raw.startsWith('/') || raw.startsWith('\\') || /^[A-Za-z]:/.test(raw)) {
     return null;
@@ -776,26 +780,45 @@ function inspectDeleteQuarantine(
     if (!journalsStat.isDirectory() || journalsStat.isSymbolicLink()) {
       return { state: 'read_error', code: 'ENOTDIR' };
     }
-    let names: string[];
+    let dirents: fs.Dirent[];
     try {
-      names = fs.readdirSync(journalsPath);
+      dirents = fs.readdirSync(journalsPath, { withFileTypes: true });
     } catch (error) {
       return { state: 'read_error', code: normalizeErrnoCode(error) };
     }
-    for (const name of names) {
+    for (const dirent of dirents) {
+      const name = dirent.name;
       const childPath = path.join(journalsPath, name);
-      let st: fs.Stats;
-      try {
-        st = fs.lstatSync(childPath);
-      } catch (error) {
-        const code = normalizeErrnoCode(error);
-        if (code === 'ENOENT') continue;
-        return { state: 'read_error', code };
+      let isSymlink = dirent.isSymbolicLink();
+      let isDirectory = dirent.isDirectory();
+      let isFile = dirent.isFile();
+      const hasKnownType =
+        isSymlink
+        || isDirectory
+        || isFile
+        || dirent.isBlockDevice()
+        || dirent.isCharacterDevice()
+        || dirent.isFIFO()
+        || dirent.isSocket();
+      // Only fall back to lstatSync when filesystem dirent d_type is DT_UNKNOWN so
+      // BEGIN IMMEDIATE quarantine TOCTOU executes ZERO per-.moved-marker lstatSync calls (G02 / C6-08).
+      if (!hasKnownType) {
+        let st: fs.Stats;
+        try {
+          st = fs.lstatSync(childPath);
+        } catch (error) {
+          const code = normalizeErrnoCode(error);
+          if (code === 'ENOENT') continue;
+          return { state: 'read_error', code };
+        }
+        isSymlink = st.isSymbolicLink();
+        isDirectory = st.isDirectory();
+        isFile = st.isFile();
       }
-      if (st.isSymbolicLink()) {
+      if (isSymlink) {
         return { state: 'read_error', code: 'ELOOP' };
       }
-      if (st.isDirectory()) {
+      if (isDirectory) {
         const nested = inspectQuarantineDirForRealFiles(childPath, 8);
         if (nested.state === 'read_error') {
           return nested;
@@ -806,10 +829,10 @@ function inspectDeleteQuarantine(
         } else {
           sawEmptySubdir = true;
         }
-      } else if (st.isFile() && name.endsWith('.json')) {
+      } else if (isFile && name.endsWith('.json')) {
         journalNames.push(name);
         if (stopOnFirstEntry) return makePresentResult();
-      } else if (st.isFile() && moveMarkerPattern.test(name)) {
+      } else if (isFile && moveMarkerPattern.test(name)) {
         moveMarkerNames.push(name);
         if (stopOnFirstEntry) return makePresentResult();
       } else {
@@ -1160,7 +1183,7 @@ function verifyPendingDeletionQuarantineForRebind(
       }
 
       verifiedJournalCount += 1;
-      verifiedEntryCountByOperationId.set(parsed.operationId.toLowerCase(), parsed.entries.length);
+      verifiedEntryCountByOperationId.set(foldOperationIdKey(parsed.operationId), parsed.entries.length);
       journalToctouFiles.push({
         relativePath: journalRel,
         identity: toQuarantineFileIdentity(jStat)
@@ -1185,7 +1208,7 @@ function verifyPendingDeletionQuarantineForRebind(
       invalidJournalCount += 1;
       continue;
     }
-    const opKey = match[1]!.toLowerCase();
+    const opKey = foldOperationIdKey(match[1]!);
     const entryIndex = Number(match[2]);
     const entryCount = verifiedEntryCountByOperationId.get(opKey);
     if (entryCount === undefined || !Number.isSafeInteger(entryIndex) || entryIndex < 0 || entryIndex >= entryCount) {
@@ -1195,7 +1218,7 @@ function verifyPendingDeletionQuarantineForRebind(
 
   // Every non-empty operation directory under files/<opId>/ MUST belong to a validated same-volume journal (P2-10).
   for (const opDirName of newQ.quarantineFileOperationDirs) {
-    if (!verifiedEntryCountByOperationId.has(opDirName.toLowerCase())) {
+    if (!verifiedEntryCountByOperationId.has(foldOperationIdKey(opDirName))) {
       invalidJournalCount += 1;
     }
   }

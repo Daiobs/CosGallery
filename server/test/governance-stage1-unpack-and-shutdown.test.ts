@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { Readable } from 'node:stream';
 
 import express from 'express';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -26,11 +28,13 @@ import {
   readUpstreamUnpackProvenance,
   readUpstreamUnpackRuntimeProof,
   SafeArchiveUnpacker,
+  sha256File,
   writeUpstreamUnpackProvenance,
   writeUpstreamUnpackRuntimeProof,
   type SafeArchiveUnpackerOptions
 } from '../src/services/upstream/safe-archive-unpacker.js';
 import { UpstreamPasswordVault } from '../src/services/upstream/upstream-password-vault.js';
+import { UpstreamStagingService } from '../src/services/upstream/upstream-staging-service.js';
 import {
   configureUpstreamRadarSchedulerForTest,
   startUpstreamRadarScheduler,
@@ -1163,9 +1167,18 @@ describe('Governance Stage 1 Track 1: G01/G03/G04/G05, Manual Retry-Cleanup Gate
 
       // P2-1: Replace targetDir with a freshly created different-inode directory (same name) ->
       // LocalAdmissionWebService marks it stale AND HTTP POST /dismiss-stale MUST succeed (200)!
-      await fs.rm(targetDir, { recursive: true, force: true });
-      await fs.mkdir(targetDir, { recursive: true });
-      await fs.writeFile(path.join(targetDir, 'replaced.jpg'), 'different-content');
+      // Create the replacement directory BEFORE deleting the old targetDir (holding the old inode
+      // aside until swap completes) so Linux ext4/tmpfs cannot immediately reuse the freed inode.
+      const oldStat = await fs.lstat(targetDir, { bigint: true });
+      const oldAsideDir = `${targetDir}.old-inode-hold`;
+      const replacementDir = `${targetDir}.replacement`;
+      await fs.mkdir(replacementDir, { recursive: true });
+      await fs.writeFile(path.join(replacementDir, 'replaced.jpg'), 'different-content');
+      await fs.rename(targetDir, oldAsideDir);
+      await fs.rename(replacementDir, targetDir);
+      const newStat = await fs.lstat(targetDir, { bigint: true });
+      expect(newStat.ino).not.toBe(oldStat.ino);
+      await fs.rm(oldAsideDir, { recursive: true, force: true });
       const app = createTestRadarApp(buildUnpackerOptions());
       const res = await requestTestApp(app, 'POST', `/api/admin/upstream-radar/unpack/jobs/${job.id}/dismiss-stale`, {}, {
         reason: '同目录名已被其他文件替换'
@@ -1175,21 +1188,12 @@ describe('Governance Stage 1 Track 1: G01/G03/G04/G05, Manual Retry-Cleanup Gate
       expect(res.body.job.errorCode).toBe('STALE_UNPACK_DISMISSED');
     });
 
-    it('P2-3: aborts pre-transaction unpack cleanly with 503 UNPACK_INTERRUPTED on /execute and UNPACK_INTERRUPTED on /execute-batch', async () => {
+    it('P2-3: aborts pre-transaction unpack and mid-stream sha256File cleanly with AbortSignal & maps ProcessAbortedError to 503 UNPACK_INTERRUPTED', async () => {
       const archivePath = await writeArchive('p23-abort.7z');
       const entryId = insertEntry('P23Abort');
+      const unpacker = createUnpacker();
 
-      const abortController = new AbortController();
-      const opts = buildUnpackerOptions({
-        sleepFn: async () => {
-          abortController.abort(new Error('client_disconnected'));
-          await new Promise((r) => setTimeout(r, 15));
-        }
-      });
-      const unpacker = new SafeArchiveUnpacker({ db, ...opts });
-      unpacker.saveSettings({ unpackInboxRoot, fileStableSeconds: 60 });
-
-      // Direct pre-tx abort with ServiceShuttingDownError reason throws ServiceShuttingDownError (even when global coordinator not draining)
+      // 1. Direct pre-tx abort with ServiceShuttingDownError reason throws ServiceShuttingDownError (even when global coordinator not draining)
       const shutdownAbort = new AbortController();
       shutdownAbort.abort(new ServiceShuttingDownError('custom shutdown reason'));
       await expect(
@@ -1199,8 +1203,51 @@ describe('Governance Stage 1 Track 1: G01/G03/G04/G05, Manual Retry-Cleanup Gate
         )
       ).rejects.toBeInstanceOf(ServiceShuttingDownError);
 
-      // Client abort during pre-tx waitWithAbort throws ProcessAbortedError, and route error middleware maps it to 503 UNPACK_INTERRUPTED (NOT 500)!
+      // 2. sha256File hashes real files accurately and aborts mid-stream by destroying the underlying stream immediately
+      const expectedDigest = createHash('sha256')
+        .update(await fs.readFile(archivePath))
+        .digest('hex')
+        .toUpperCase();
+      expect(await sha256File(archivePath)).toBe(expectedDigest);
+
       const { ProcessAbortedError } = await import('../src/utils/run-process.js');
+      const streamAbort = new AbortController();
+      let destroyCalls = 0;
+      const midStreamPromise = sha256File(archivePath, streamAbort.signal, {
+        createStream: (() => {
+          const fakeStream = new Readable({
+            read() {
+              // Wait until aborted mid-stream after emitting first chunk.
+            }
+          });
+          const origDestroy = fakeStream.destroy.bind(fakeStream);
+          fakeStream.destroy = ((err?: Error) => {
+            destroyCalls += 1;
+            return origDestroy(err);
+          }) as typeof fakeStream.destroy;
+          setImmediate(() => {
+            fakeStream.push(Buffer.from('chunk-1'));
+            streamAbort.abort(new Error('client_disconnected'));
+          });
+          return fakeStream;
+        }) as unknown as typeof fsSync.createReadStream
+      });
+      await expect(midStreamPromise).rejects.toBeInstanceOf(ProcessAbortedError);
+      expect(destroyCalls).toBe(1);
+
+      const shutdownStreamAbort = new AbortController();
+      const shutdownStreamPromise = sha256File(archivePath, shutdownStreamAbort.signal, {
+        createStream: (() => {
+          const fakeStream = new Readable({ read() {} });
+          setImmediate(() => {
+            shutdownStreamAbort.abort(new ServiceShuttingDownError('draining during hash'));
+          });
+          return fakeStream;
+        }) as unknown as typeof fsSync.createReadStream
+      });
+      await expect(shutdownStreamPromise).rejects.toBeInstanceOf(ServiceShuttingDownError);
+
+      // 3. Client abort during pre-tx waitWithAbort throws ProcessAbortedError, and route error middleware maps it to 503 UNPACK_INTERRUPTED (NOT 500)!
       const throwingOpts = buildUnpackerOptions({
         sleepFn: async () => {
           throw new ProcessAbortedError('Simulated pre-tx client abort');
@@ -1224,6 +1271,67 @@ describe('Governance Stage 1 Track 1: G01/G03/G04/G05, Manual Retry-Cleanup Gate
       });
       expect(batchRes.status).toBe(200);
       expect(batchRes.body.results[0].code).toBe('UNPACK_INTERRUPTED');
+    });
+
+    it('G03 residual: listBatches() and retryTasks() protect staged_at IS NOT NULL and UNPACK_PUBLISH_NEEDS_REVIEW failed tasks from reset', () => {
+      const now = new Date().toISOString();
+      const batchId = 'batch-g03-retry-guard';
+      db.prepare(
+        `INSERT INTO upstream_staging_batches (
+           id, cloud_root_path, topology_mode, local_unpack_inbox_root, status, created_at, updated_at
+         ) VALUES (?, '/cos待入库总汇', 'batch_flat_source', ?, 'open', ?, ?)`
+      ).run(batchId, unpackInboxRoot, now, now);
+
+      const eCloudFail = insertEntry('CloudFailRetryable');
+      const eStagedFail = insertEntry('PostStagingFailed');
+      const eNeedsReview = insertEntry('UnpackPublishNeedsReview');
+
+      const insertTask = (entryId: number, filename: string, stagedAt: string | null, lastError: string) =>
+        Number(
+          db
+            .prepare(
+              `INSERT INTO upstream_staging_tasks (
+                 batch_id, subscription_id, entry_id, creator_id, source, source_collection_id, source_order,
+                 expected_remote_filename, cloud_target_relative_dir, status, staged_at, last_error, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, 'ecytt', 'post:9101', ?, ?, 'ecytt__Stage1Creator', 'failed', ?, ?, ?, ?)`
+            )
+            .run(batchId, subscriptionId, entryId, creatorId, entrySeq, filename, stagedAt, lastError, now, now)
+            .lastInsertRowid
+        );
+
+      const cloudFailTaskId = insertTask(eCloudFail, 'cloud-fail.7z', null, 'CLOUD_TIMEOUT');
+      const stagedFailTaskId = insertTask(eStagedFail, 'staged-fail.7z', now, 'STAGED_THEN_FAILED_REASON');
+      // Even if staged_at is NULL, an unresolved UNPACK_PUBLISH_NEEDS_REVIEW latest unpack job MUST protect the task.
+      const needsReviewTaskId = insertTask(eNeedsReview, 'needs-review.7z', null, 'WAITING_TARGET_CONFLICT_REASON');
+      db.prepare(
+        `INSERT INTO upstream_unpack_jobs (
+           staging_task_id, subscription_id, entry_id, creator_id, source,
+           source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256,
+           status, cleanup_status, error_code, error_detail, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, 'ecytt', ?, 'needs-review.7z', 64, 1700000000000, 'sha-nr', 'failed', 'not_ready', 'UNPACK_PUBLISH_NEEDS_REVIEW', 'WAITING_TARGET_CONFLICT_REASON', ?, ?)`
+      ).run(needsReviewTaskId, subscriptionId, eNeedsReview, creatorId, path.join(unpackInboxRoot, 'needs-review.7z'), now, now);
+
+      const staging = new UpstreamStagingService(db);
+      const batchView = staging.getBatch(batchId)!;
+      expect(batchView.counts.failed).toBe(3);
+      expect(batchView.counts.retryableFailed).toBe(1);
+
+      const retried = staging.retryTasks({ batchId });
+      expect(retried.retriedCount).toBe(1);
+      expect(retried.retriedFailedCount).toBe(1);
+      expect(retried.retriedTaskIds).toEqual([cloudFailTaskId]);
+      expect(retried.skippedPostStagingCount).toBe(2);
+      expect(retried.skippedPostStagingTaskIds).toEqual([stagedFailTaskId, needsReviewTaskId]);
+      expect(retried.skippedTaskIds).toEqual([stagedFailTaskId, needsReviewTaskId]);
+
+      const rows = db
+        .prepare('SELECT id, status, last_error FROM upstream_staging_tasks WHERE batch_id = ? ORDER BY id ASC')
+        .all(batchId) as Array<{ id: number; status: string; last_error: string | null }>;
+      expect(rows).toEqual([
+        { id: cloudFailTaskId, status: 'pending', last_error: null },
+        { id: stagedFailTaskId, status: 'failed', last_error: 'STAGED_THEN_FAILED_REASON' },
+        { id: needsReviewTaskId, status: 'failed', last_error: 'WAITING_TARGET_CONFLICT_REASON' }
+      ]);
     });
 
     it('P3: acknowledgeCleanupFailure clears runtime_proof key in app_settings', async () => {
