@@ -197,7 +197,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue';
+import { computed, reactive, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import {
   commitBatchVolumeRebind,
@@ -236,6 +236,18 @@ function resetSinglePreflight() {
   singlePreflight.value = null;
   allowPendingDeletionRecovery.value = false;
 }
+
+watch(
+  () => [props.mode, props.volume?.id] as const,
+  () => {
+    singleNextRoot.value = '';
+    singleNextWaiting.value = '';
+    singleNextProcessing.value = '';
+    resetSinglePreflight();
+    batchPreflight.value = null;
+    error.value = '';
+  }
+);
 
 function buildSingleRebindPathsPayload() {
   const waiting = singleNextWaiting.value.trim();

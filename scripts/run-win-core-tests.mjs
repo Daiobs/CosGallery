@@ -174,6 +174,9 @@ export const OPTIONAL_WAVE1_SUITES = [
   'test/server-instance-ownership-lock.test.ts',
   'test/application-recovery-concurrency.test.ts',
   'test/migration-manifest-compat.test.ts',
+  'test/governance-stage1-unpack-and-shutdown.test.ts',
+  'test/governance-stage1-review-recovery.test.ts',
+  'test/governance-stage1-volume-rebind.test.ts',
 ];
 
 // Empirically measured Windows CI suite weights (seconds, with Defender exclusion and
@@ -202,10 +205,13 @@ export const SUITE_WEIGHT_SECONDS = {
   'test/quick-rescan-and-cancel.test.ts': 26,
   'test/storage-volumes-pr6b-r3-review.test.ts': 25,
   'test/storage-volumes-pr6c.test.ts': 25,
+  'test/governance-stage1-volume-rebind.test.ts': 25,
   'test/ingest-and-volume-confirmed-bugs.test.ts': 22,
   'test/server-instance-ownership-lock.test.ts': 22,
   'test/application-recovery-concurrency.test.ts': 12,
+  'test/governance-stage1-review-recovery.test.ts': 12,
   'test/archive-bridge-security.test.ts': 8,
+  'test/governance-stage1-unpack-and-shutdown.test.ts': 8,
   'test/storage-topology-validator.test.ts': 7,
   'test/shutdown-coordinator.test.ts': 6,
   'test/local-ingest-hardening.test.ts': 4,

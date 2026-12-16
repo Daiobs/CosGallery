@@ -17,6 +17,7 @@ import { storageService } from '../services/storage-service.js';
 import { StorageTopologyError } from '../services/storage-topology-validator.js';
 import { InsufficientDiskSpaceError } from '../services/disk-space-guard.js';
 import { ArchiveSafetyError } from '../utils/archive-safety.js';
+import { ProcessAbortedError } from '../utils/run-process.js';
 import {
   SafeArchiveUnpacker,
   SafeArchiveUnpackError,
@@ -471,9 +472,11 @@ export function createUpstreamRadarRouter(
             const code =
               error instanceof ServiceShuttingDownError
                 ? error.code
-                : error instanceof SafeArchiveUnpackError || error instanceof ArchiveSafetyError
-                  ? error.code
-                  : 'UNPACK_FAILED';
+                : error instanceof ProcessAbortedError
+                  ? 'UNPACK_INTERRUPTED'
+                  : error instanceof SafeArchiveUnpackError || error instanceof ArchiveSafetyError
+                    ? error.code
+                    : 'UNPACK_FAILED';
             results.push({
               ok: false,
               code,
@@ -567,10 +570,21 @@ export function createUpstreamRadarRouter(
   );
 
   router.use((error: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent || res.writableEnded || res.destroyed) {
+      return;
+    }
     if (error instanceof ServiceShuttingDownError) {
       res.status(error.status).json({
         ok: false,
         code: error.code,
+        message: error.message
+      });
+      return;
+    }
+    if (error instanceof ProcessAbortedError) {
+      res.status(503).json({
+        ok: false,
+        code: 'UNPACK_INTERRUPTED',
         message: error.message
       });
       return;

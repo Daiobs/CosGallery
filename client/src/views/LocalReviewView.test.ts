@@ -251,8 +251,8 @@ describe('scoped review UI invokes original task instead of asking for JSON',()=
       canRefresh: true,
       inputRootMissing: true,
       missingApprovedAds: [
-        { relativePath: '492.jpg', size: 1200, mediaType: 'image' },
-        { relativePath: 'readme-ad.txt', size: 120, mediaType: 'other' }
+        { relativePath: '492.jpg', size: 1200, kind: 'image' },
+        { relativePath: 'readme-ad.txt', size: 120, kind: 'other' }
       ],
       acknowledgedMissingApprovedAds: []
     });
@@ -300,5 +300,47 @@ describe('scoped review UI invokes original task instead of asking for JSON',()=
     await flushPromises();
     expect(api.refreshLocalReviewSession).toHaveBeenCalledWith('review-synthetic', expect.any(String));
     failedView.wrapper.unmount();
+  });
+
+  it('P2-8: resets confirmation checkboxes and note when switching to a different review target route', async () => {
+    const targetA = { kind: 'admission' as const, planId: 'plan-a', itemKey: 'item-a' };
+    const targetB = { kind: 'admission' as const, planId: 'plan-b', itemKey: 'item-b' };
+    vi.mocked(api.fetchLocalReviewTarget).mockImplementation(async (t) => ({
+      target: t,
+      creatorId: 17,
+      title: t.kind === 'admission' ? t.planId : 'job',
+      eligible: true,
+      reason: null,
+      sessionId: t.kind === 'admission' && t.planId === 'plan-a' ? 'sess-a' : 'sess-b'
+    }));
+    vi.mocked(api.fetchLocalReviewSession).mockImplementation(async (sid) => ({
+      ...session('ready'),
+      sessionId: sid,
+      target: sid === 'sess-a' ? targetA : targetB,
+      canRefresh: true,
+      missingApprovedAds: [{ relativePath: '492.jpg', size: 1200, kind: 'image' }],
+      acknowledgedMissingApprovedAds: []
+    }));
+
+    const { wrapper, router } = await render(
+      '&session=sess-a',
+      '/local-review?kind=admission&planId=plan-a&itemKey=item-a&creatorId=17'
+    );
+    await wrapper.get('textarea').setValue('target A note');
+    await wrapper.get('[data-test=review-confirm]').trigger('click');
+    const dialogA = wrapper.get('[role=dialog]');
+    await dialogA.findAll('input[type=checkbox]')[0]!.setValue(true);
+    await dialogA.get('[data-test=review-confirm-missing-ads]').setValue(true);
+    expect(dialogA.get('[data-test=review-execute]').attributes('disabled')).toBeUndefined();
+
+    // Navigate to target B -> all confirmation checkboxes and note MUST reset!
+    await router.push('/local-review?kind=admission&planId=plan-b&itemKey=item-b&creatorId=17');
+    await flushPromises();
+    expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('');
+
+    await wrapper.get('[data-test=review-confirm]').trigger('click');
+    const dialogB = wrapper.get('[role=dialog]');
+    expect(dialogB.get('[data-test=review-execute]').attributes('disabled')).toBeDefined();
+    wrapper.unmount();
   });
 });

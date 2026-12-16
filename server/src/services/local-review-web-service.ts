@@ -8,7 +8,7 @@ import { isSupportedImageFile, isSupportedVideoFile } from '../utils/image-utils
 import { imageRetentionReason } from '../utils/image-retention-diagnosis.js';
 import { z } from 'zod';
 import { appConfig } from '../config/env.js';
-import { databaseManager } from '../db/database.js';
+import { databaseManager, runInWriteTransaction } from '../db/database.js';
 import { assertPathInsideLocalIngestRoot } from '../utils/local-ingest-paths.js';
 import {
   LocalFolderAdmissionService,
@@ -132,6 +132,42 @@ async function safePath(root: string, filename: string) {
   return resolved;
 }
 
+/** Preflight quarantine destination reachability & same-volume invariant before writing any 'intent' row (P2-5). */
+async function assertQuarantineDestinationPreflight(destination: string, expectedDev: string): Promise<void> {
+  let cursor = path.dirname(destination);
+  let ancestorStat: import('node:fs').BigIntStats | null = null;
+  for (;;) {
+    try {
+      const st = await fs.lstat(cursor, { bigint: true });
+      if (st.isSymbolicLink()) {
+        throw new LocalReviewError('审核范围不允许目录链接或重解析点。');
+      }
+      if (!st.isDirectory()) {
+        throw new LocalReviewError('可恢复移出目录的上级路径不是常规目录，未执行移出。');
+      }
+      ancestorStat = st;
+      break;
+    } catch (error) {
+      if (error instanceof LocalReviewError) throw error;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT') {
+        throw new LocalReviewError('可恢复移出目录不可访问，未执行移出。');
+      }
+    }
+    const parent = path.dirname(cursor);
+    if (!parent || parent === cursor) {
+      break;
+    }
+    cursor = parent;
+  }
+  if (!ancestorStat) {
+    throw new LocalReviewError('可恢复移出目录所在存储卷不存在或不可访问，未执行移出。');
+  }
+  if (ancestorStat.dev.toString() !== expectedDev) {
+    throw new LocalReviewError('可恢复移出必须同卷，不执行复制后删除。');
+  }
+}
+
 async function fingerprint(root: string, relative: string): Promise<Fingerprint> {
   const filename = await safePath(root, path.join(root, normalizeReviewPath(relative)));
   const before = await fs.lstat(filename, { bigint: true });
@@ -212,7 +248,7 @@ export class LocalReviewWebService {
       if (data.state.state !== 'files_verified' || data.state.post_id !== null) reason = '网页文件审核只作用于已移动且尚未完成索引的原项目；不会修改已完成图集。';
     }
     const previous = this.db.prepare(`SELECT id FROM local_review_web_sessions WHERE target_key=? AND status<>'completed'
-      ORDER BY created_at DESC LIMIT 1`).get(targetKey(target)) as { id: string } | undefined;
+      ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(targetKey(target)) as { id: string } | undefined;
     return { target, creatorId, title, eligible: reason === null, reason, sessionId: previous?.id ?? null };
   }
 
@@ -241,28 +277,75 @@ export class LocalReviewWebService {
     return false;
   }
 
+  private checkSiblingSessions(
+    sessionId: string,
+    targetKeyValue: string,
+    targetKind: LocalReviewTarget['kind']
+  ): { superseded: boolean; blockingSiblingId: string | null } {
+    const latest = this.db
+      .prepare(
+        `SELECT id FROM local_review_web_sessions
+         WHERE target_key = ? AND status <> 'completed'
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`
+      )
+      .get(targetKeyValue) as { id: string } | undefined;
+    const superseded = Boolean(latest && latest.id !== sessionId);
+    const siblings = this.db
+      .prepare(
+        `SELECT id, status FROM local_review_web_sessions
+         WHERE target_key = ? AND id <> ?
+         ORDER BY created_at DESC, rowid DESC`
+      )
+      .all(targetKeyValue, sessionId) as Array<{ id: string; status: string }>;
+    for (const sibling of siblings) {
+      if (
+        ['preparing', 'ready', 'submitted', 'running', 'completed'].includes(sibling.status) ||
+        this.hasCommittedSideEffects(sibling.id, targetKind)
+      ) {
+        return { superseded, blockingSiblingId: sibling.id };
+      }
+    }
+    return { superseded, blockingSiblingId: null };
+  }
+
   create(input: unknown) {
     shutdownCoordinator.assertNotDraining('local review session creation');
     assertStoragePersistentWritable(storageService, 'local review session creation');
     const request = z.object({ creatorId: id, target: localReviewTargetSchema, requestKey: key }).strict().parse(input);
-    const previous = this.db.prepare('SELECT id,creator_id,target_key FROM local_review_web_sessions WHERE request_key=?').get(request.requestKey) as { id: string; creator_id: number; target_key: string } | undefined;
-    if (previous) {
-      if (previous.creator_id !== request.creatorId || previous.target_key !== targetKey(request.target)) throw new LocalReviewError('同一请求键不能用于另一任务。');
-      return this.get(previous.id);
+    const tKey = targetKey(request.target);
+    const outcome = runInWriteTransaction(this.db, 'local_review_create', () => {
+      const previous = this.db.prepare('SELECT id,creator_id,target_key FROM local_review_web_sessions WHERE request_key=?').get(request.requestKey) as { id: string; creator_id: number; target_key: string } | undefined;
+      if (previous) {
+        if (previous.creator_id !== request.creatorId || previous.target_key !== tKey) throw new LocalReviewError('同一请求键不能用于另一任务。');
+        return { kind: 'existing' as const, sessionId: previous.id };
+      }
+      const overview = this.target(request.target, request.creatorId);
+      if (!overview.eligible) throw new LocalReviewError(overview.reason!);
+      const existingSiblings = this.db
+        .prepare(
+          `SELECT id FROM local_review_web_sessions
+           WHERE target_key = ? AND status <> 'completed'
+           ORDER BY created_at DESC, rowid DESC`
+        )
+        .all(tKey) as Array<{ id: string }>;
+      for (const sibling of existingSiblings) {
+        const old = this.row(sibling.id);
+        const oldSideEffects = this.hasCommittedSideEffects(old.id, request.target.kind);
+        if (oldSideEffects || !['failed', 'interrupted'].includes(old.status)) {
+          return { kind: 'existing' as const, sessionId: old.id };
+        }
+      }
+      const sessionId = randomUUID(), now = new Date().toISOString();
+      this.db.prepare(`INSERT INTO local_review_web_sessions(id,creator_id,target_key,target_json,request_key,status,phase,owner_pid,created_at,updated_at)
+        VALUES(?,?,?,?,?,'preparing','inspecting',?,?,?)`).run(sessionId, request.creatorId, tKey, encoded(request.target), request.requestKey, process.pid, now, now);
+      writeReviewSessionOwnerIdentity(this.db, sessionId, getCurrentProcessIdentity());
+      return { kind: 'created' as const, sessionId };
+    });
+    if (outcome.kind === 'created') {
+      this.schedule(outcome.sessionId, () => this.inspect(outcome.sessionId));
     }
-    const overview = this.target(request.target, request.creatorId);
-    if (!overview.eligible) throw new LocalReviewError(overview.reason!);
-    if (overview.sessionId) {
-      const old = this.row(overview.sessionId);
-      const oldSideEffects = this.hasCommittedSideEffects(old.id, request.target.kind);
-      if (oldSideEffects || !['failed', 'interrupted'].includes(old.status)) return this.get(old.id);
-    }
-    const sessionId = randomUUID(), now = new Date().toISOString();
-    this.db.prepare(`INSERT INTO local_review_web_sessions(id,creator_id,target_key,target_json,request_key,status,phase,owner_pid,created_at,updated_at)
-      VALUES(?,?,?,?,?,'preparing','inspecting',?,?,?)`).run(sessionId, request.creatorId, targetKey(request.target), encoded(request.target), request.requestKey, process.pid, now, now);
-    writeReviewSessionOwnerIdentity(this.db, sessionId, getCurrentProcessIdentity());
-    this.schedule(sessionId, () => this.inspect(sessionId));
-    return this.get(sessionId);
+    return this.get(outcome.sessionId);
   }
 
   get(sessionId: string) {
@@ -283,7 +366,12 @@ export class LocalReviewWebService {
     }
     const parsedChoices = row.choices_json ? JSON.parse(row.choices_json) as Confirmation : null;
     const hasSideEffects = this.hasCommittedSideEffects(row.id, target.kind);
-    const canRefresh = !hasSideEffects && ['ready', 'failed', 'interrupted'].includes(row.status);
+    const siblingState = this.checkSiblingSessions(row.id, row.target_key, target.kind);
+    const canRefresh =
+      !hasSideEffects
+      && !siblingState.superseded
+      && !siblingState.blockingSiblingId
+      && ['ready', 'failed', 'interrupted'].includes(row.status);
     return { sessionId: row.id, creatorId: row.creator_id, target, continuation,
       previewNeedsRefresh: !row.choices_json && row.status === 'ready' && this.previewNeedsRefresh(row.id),
       canRefresh,
@@ -325,14 +413,33 @@ export class LocalReviewWebService {
       throw new LocalReviewError('当前审核状态不支持重新检查。');
     }
     const overview = this.target(target, row.creator_id); if (!overview.eligible) throw new LocalReviewError(overview.reason!);
+    const siblingState = this.checkSiblingSessions(sessionId, row.target_key, target.kind);
+    if (overview.sessionId !== sessionId || siblingState.superseded || siblingState.blockingSiblingId) {
+      throw new LocalReviewError('该审核会话已被更新的审核会话取代，请切换到最新审核会话。');
+    }
     this.assertIdle(target, row.creator_id);
     const decisionPrefix = `admission-removal:web-${this.escapeLikePattern(sessionId)}:%`;
     const hasDecisionGuard =
       target.kind === 'admission' && tableExists(this.db, 'archive_catalog_work_decisions');
+    // P2-6 & P2-7: Atomically guard against newer/active siblings and clear stale baseline/count fields
+    // so a subsequent inspect failure never displays pre-refresh files or stale missingApprovedAds.
     const sql = `UPDATE local_review_web_sessions
-      SET status='preparing', phase='inspecting', owner_pid=?, choices_json=NULL, execute_key=NULL, error=NULL, updated_at=?
+      SET status='preparing', phase='inspecting', owner_pid=?,
+          baseline_json=NULL, total_files=0, issue_count=0,
+          choices_json=NULL, execute_key=NULL, error=NULL, updated_at=?
       WHERE id=? AND status=? AND recovery_json IS NULL AND updated_at=?
         AND NOT EXISTS(SELECT 1 FROM local_review_web_file_actions WHERE session_id=?)
+        AND NOT EXISTS(
+          SELECT 1 FROM local_review_web_sessions s2
+          WHERE s2.target_key = local_review_web_sessions.target_key
+            AND s2.id <> local_review_web_sessions.id
+            AND (
+              s2.status IN ('preparing', 'ready', 'submitted', 'running', 'completed')
+              OR s2.recovery_json IS NOT NULL
+              OR s2.created_at > local_review_web_sessions.created_at
+              OR (s2.created_at = local_review_web_sessions.created_at AND s2.rowid > local_review_web_sessions.rowid)
+            )
+        )
         ${hasDecisionGuard ? "AND NOT EXISTS(SELECT 1 FROM archive_catalog_work_decisions WHERE decision_key LIKE ? ESCAPE '\\')" : ''}`;
     const args = hasDecisionGuard
       ? [process.pid, new Date().toISOString(), sessionId, row.status, row.updated_at, sessionId, decisionPrefix]
@@ -634,10 +741,33 @@ export class LocalReviewWebService {
     key.parse(requestKey); const row = this.row(sessionId);
     if (['running', 'submitted', 'preparing', 'completed'].includes(row.status)) return this.get(sessionId);
     if (!['failed', 'interrupted'].includes(row.status)) throw new LocalReviewError('当前审核不需要继续。');
+    const target = localReviewTargetSchema.parse(JSON.parse(row.target_json));
+    const overview = this.target(target, row.creator_id);
+    const siblingState = this.checkSiblingSessions(sessionId, row.target_key, target.kind);
+    if (overview.sessionId !== sessionId || siblingState.superseded || siblingState.blockingSiblingId) {
+      throw new LocalReviewError('该审核会话已被更新的审核会话取代，不能重试旧会话。');
+    }
     const changed = this.db.prepare(`UPDATE local_review_web_sessions SET status=?,phase='resuming',owner_pid=?,error=NULL,updated_at=?
-      WHERE id=? AND status=? AND updated_at=?`).run(row.choices_json ? 'submitted' : 'preparing', process.pid,
+      WHERE id=? AND status=? AND updated_at=?
+        AND NOT EXISTS(
+          SELECT 1 FROM local_review_web_sessions s2
+          WHERE s2.target_key = local_review_web_sessions.target_key
+            AND s2.id <> local_review_web_sessions.id
+            AND (
+              s2.status IN ('preparing', 'ready', 'submitted', 'running', 'completed')
+              OR s2.recovery_json IS NOT NULL
+              OR s2.created_at > local_review_web_sessions.created_at
+              OR (s2.created_at = local_review_web_sessions.created_at AND s2.rowid > local_review_web_sessions.rowid)
+            )
+        )`).run(row.choices_json ? 'submitted' : 'preparing', process.pid,
         new Date().toISOString(), sessionId, row.status, row.updated_at);
-    if (!changed.changes) return this.get(sessionId);
+    if (!changed.changes) {
+      const latestSibling = this.checkSiblingSessions(sessionId, row.target_key, target.kind);
+      if (latestSibling.superseded || latestSibling.blockingSiblingId) {
+        throw new LocalReviewError('该审核会话已被更新的审核会话取代，不能重试旧会话。');
+      }
+      return this.get(sessionId);
+    }
     writeReviewSessionOwnerIdentity(this.db, sessionId, getCurrentProcessIdentity());
     this.schedule(sessionId, () => row.choices_json ? this.perform(sessionId) : this.inspect(sessionId));
     return this.get(sessionId);
@@ -659,15 +789,21 @@ export class LocalReviewWebService {
   ) {
     const target = localReviewTargetSchema.parse(JSON.parse(row.target_json));
     const quarantineChoices = confirmation.choices.filter(value => value.action === 'quarantine');
-    // Preflight ALL un-moved quarantine choices before writing any action rows or executing the first fs.rename.
+    // Preflight ALL un-moved quarantine choices before writing any action rows or executing the first fs.rename (P2-5).
     for (const choice of quarantineChoices) {
       this.assertIdle(target, row.creator_id);
+      if (liveGalleryGuard) {
+        assertVolumeWritableForCommitSync(this.db, liveGalleryGuard.volumeId, {
+          expectedLiveRoot: liveGalleryGuard.expectedLiveRoot
+        });
+      }
       const file = baseline.files.find(value => value.relativePath === choice.relativePath)!;
       if (!file.fingerprint) throw new LocalReviewError('预览缺少精确文件证据。');
       const source = await safePath(baseline.root, path.join(baseline.root, choice.relativePath));
       const destination = await safePath(baseline.quarantineRoot, path.join(baseline.quarantineRoot, row.id, choice.relativePath));
       const existingAction = this.db.prepare('SELECT * FROM local_review_web_file_actions WHERE session_id=? AND relative_path=?').get(row.id, choice.relativePath) as ActionRow | undefined;
       if (!existingAction) {
+        await assertQuarantineDestinationPreflight(destination, file.fingerprint.dev);
         if (await exists(destination)) throw new LocalReviewError('可恢复附件目标已存在，不覆盖。');
         if (!same(await fingerprint(baseline.root, choice.relativePath), file.fingerprint)) throw new LocalReviewError('文件自预览后变化，未执行移出。');
       } else {

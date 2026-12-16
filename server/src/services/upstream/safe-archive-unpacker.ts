@@ -30,6 +30,7 @@ import {
   assertPathInsideCanonicalLocalIngestRoot,
   assertPathInsideLocalIngestRoot,
   canonicalizeLocalIngestPath,
+  canonicalizeLocalIngestPathSync,
   normalizeAbsoluteLocalIngestPath
 } from '../../utils/local-ingest-paths.js';
 import { sanitizeHostPathsInMessage } from '../../utils/path-sanitization.js';
@@ -786,7 +787,7 @@ async function verifyOwnedWorkDirIdentity(
   if (
     String(dirStat.dev) !== proof.dirDev ||
     String(dirStat.ino) !== proof.dirIno ||
-    (proof.dirBirthtimeNs !== null && dirStat.birthtimeNs > 0n && String(dirStat.birthtimeNs) !== proof.dirBirthtimeNs)
+    (proof.dirBirthtimeNs !== null && (dirStat.birthtimeNs <= 0n || String(dirStat.birthtimeNs) !== proof.dirBirthtimeNs))
   ) {
     return {
       status: 'identity_mismatch',
@@ -794,7 +795,7 @@ async function verifyOwnedWorkDirIdentity(
         'PROCESSING_WORKDIR_OWNERSHIP_UNVERIFIED: 残留解包工作目录身份（设备/inode）与本次独占创建记录不一致，已保留原目录及内容供人工核对。'
     };
   }
-  return { status: 'verified', workDir: targetDir, canonicalProcessingRoot: canonicalRoot };
+  return { status: 'verified', workDir: checked.candidate, canonicalProcessingRoot: canonicalRoot };
 }
 
 function combineAbortSignals(primary?: AbortSignal, secondary?: AbortSignal): AbortSignal | undefined {
@@ -804,16 +805,27 @@ function combineAbortSignals(primary?: AbortSignal, secondary?: AbortSignal): Ab
   return primary ?? secondary;
 }
 
-function throwIfAborted(signal?: AbortSignal, operation = 'upstream unpack'): void {
-  if (shutdownCoordinator.isDraining()) {
-    throw new ServiceShuttingDownError(operation);
+function isShutdownAbort(signal?: AbortSignal): boolean {
+  return shutdownCoordinator.isDraining() || signal?.reason instanceof ServiceShuttingDownError;
+}
+
+function createAbortError(
+  signal: AbortSignal | undefined,
+  operation = 'upstream unpack',
+  fallbackMessage?: string
+): ServiceShuttingDownError | ProcessAbortedError {
+  if (signal?.reason instanceof ServiceShuttingDownError) {
+    return signal.reason;
   }
-  if (signal?.aborted) {
-    const reason = signal.reason;
-    if (reason instanceof ServiceShuttingDownError) {
-      throw reason;
-    }
-    throw new ProcessAbortedError(`Operation aborted: ${operation}`);
+  if (shutdownCoordinator.isDraining()) {
+    return new ServiceShuttingDownError(`服务正在关闭，已中止 ${operation} 操作。`);
+  }
+  return new ProcessAbortedError(fallbackMessage ?? `Operation aborted: ${operation}`);
+}
+
+function throwIfAborted(signal?: AbortSignal, operation = 'upstream unpack'): void {
+  if (isShutdownAbort(signal) || signal?.aborted) {
+    throw createAbortError(signal, operation);
   }
 }
 
@@ -836,11 +848,7 @@ async function waitWithAbort(
     const onAbort = () => {
       if (settled) return;
       settled = true;
-      reject(
-        shutdownCoordinator.isDraining()
-          ? new ServiceShuttingDownError('upstream unpack')
-          : new ProcessAbortedError('Operation aborted while waiting for archive stability')
-      );
+      reject(createAbortError(signal, 'upstream unpack', 'Operation aborted while waiting for archive stability'));
     };
     signal.addEventListener('abort', onAbort, { once: true });
     sleepFn(ms).then(
@@ -1020,13 +1028,39 @@ function isSevenZipPasswordError(output: string): boolean {
   );
 }
 
-async function sha256File(filePath: string): Promise<string> {
+async function sha256File(filePath: string, signal?: AbortSignal): Promise<string> {
+  throwIfAborted(signal, 'upstream unpack');
   const hash = createHash('sha256');
   await new Promise<void>((resolve, reject) => {
+    let settled = false;
     const stream = createReadStream(filePath, { highWaterMark: 1024 * 1024 });
-    stream.on('data', (chunk) => hash.update(chunk));
-    stream.on('error', reject);
-    stream.on('end', resolve);
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      stream.destroy();
+      reject(createAbortError(signal, 'upstream unpack', 'Operation aborted while hashing archive'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    stream.on('data', (chunk) => {
+      if (settled) return;
+      hash.update(chunk);
+    });
+    stream.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    });
+    stream.on('end', () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    });
   });
   return hash.digest('hex').toUpperCase();
 }
@@ -2360,32 +2394,48 @@ export class SafeArchiveUnpacker {
   ): Promise<
     | { outcome: 'not_moved' }
     | { outcome: 'verified_published'; provenance: UpstreamUnpackWaitingProvenance }
-    | { outcome: 'needs_review'; reason: string }
+    | { outcome: 'needs_review'; reason: string; preservePublishIntent: true }
   > {
+    // P1-5: Both waitingRoot and waitingParentDir were guaranteed to exist BEFORE publishIntent was persisted.
+    // Therefore, ENOENT/ENOTDIR on waitingRoot or waitingParentDir indicates an offline/unmounted waiting
+    // volume or moved parent directory — NEVER treat that as `not_moved` and NEVER erase publishIntent.
+    // Only return `not_moved` when waitingRoot matches intent.waitingRootKey, waitingParentDir exists as a
+    // regular directory, and solely finalTargetPath returns definite ENOENT/ENOTDIR.
     const normalizedWaitingRoot = path.normalize(path.resolve(intent.waitingRoot));
     let waitRootStat: BigIntStats;
     try {
       waitRootStat = await fs.lstat(normalizedWaitingRoot, { bigint: true });
     } catch (error) {
-      if (isDefiniteNotFoundErrno(error)) {
-        return { outcome: 'not_moved' };
-      }
       return {
         outcome: 'needs_review',
-        reason: '等待区根目录暂时不可读，无法确认移动结果，请人工核对等待区后再重试。'
+        preservePublishIntent: true,
+        reason: isDefiniteNotFoundErrno(error)
+          ? '等待区根目录当前不存在或所在存储卷离线，无法确认移动结果，已保留发布意图证据待卷上线后核对。'
+          : '等待区根目录暂时不可读，无法确认移动结果，已保留发布意图证据供人工核对。'
       };
     }
     if (waitRootStat.isSymbolicLink() || !waitRootStat.isDirectory()) {
       return {
         outcome: 'needs_review',
-        reason: '等待区根目录已变为软链接或非目录，请人工核对。'
+        preservePublishIntent: true,
+        reason: '等待区根目录已变为软链接或非目录，已保留发布意图证据供人工核对。'
       };
     }
-    const canonicalWaiting = await canonicalizeLocalIngestPath(normalizedWaitingRoot);
+    let canonicalWaiting: string;
+    try {
+      canonicalWaiting = await canonicalizeLocalIngestPath(normalizedWaitingRoot);
+    } catch {
+      return {
+        outcome: 'needs_review',
+        preservePublishIntent: true,
+        reason: '解析等待区根目录真实路径失败，无法确认移动结果，已保留发布意图证据供人工核对。'
+      };
+    }
     if (computeWaitingRootKey(canonicalWaiting) !== intent.waitingRootKey) {
       return {
         outcome: 'needs_review',
-        reason: '等待区根目录身份与发布意图不一致，已保留目标目录供人工核对。'
+        preservePublishIntent: true,
+        reason: '等待区根目录身份与发布意图不一致，已保留目标目录与发布意图证据供人工核对。'
       };
     }
     const waitingParentDir = path.join(canonicalWaiting, intent.waitingParentName);
@@ -2393,18 +2443,19 @@ export class SafeArchiveUnpacker {
     try {
       parentStat = await fs.lstat(waitingParentDir, { bigint: true });
     } catch (error) {
-      if (isDefiniteNotFoundErrno(error)) {
-        return { outcome: 'not_moved' };
-      }
       return {
         outcome: 'needs_review',
-        reason: '等待区博主目录暂时不可读，无法确认移动结果，请人工核对。'
+        preservePublishIntent: true,
+        reason: isDefiniteNotFoundErrno(error)
+          ? '等待区博主目录当前缺失（可能所在卷离线或目录被人工移动），已保留发布意图证据供人工核对。'
+          : '等待区博主目录暂时不可读，无法确认移动结果，已保留发布意图证据供人工核对。'
       };
     }
     if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
       return {
         outcome: 'needs_review',
-        reason: '等待区博主目录不是常规目录，请人工核对。'
+        preservePublishIntent: true,
+        reason: '等待区博主目录不是常规目录，已保留发布意图证据供人工核对。'
       };
     }
     const finalTargetPath = path.join(waitingParentDir, intent.waitingWorkDirName);
@@ -2417,13 +2468,15 @@ export class SafeArchiveUnpacker {
       }
       return {
         outcome: 'needs_review',
-        reason: '等待区目标作品目录暂时不可读，无法确认移动结果，请人工核对。'
+        preservePublishIntent: true,
+        reason: '等待区目标作品目录暂时不可读，无法确认移动结果，已保留发布意图证据供人工核对。'
       };
     }
     if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) {
       return {
         outcome: 'needs_review',
-        reason: '等待区目标路径存在非目录或软链接，已保留现路径供人工核对。'
+        preservePublishIntent: true,
+        reason: '等待区目标路径存在非目录或软链接，已保留现路径与发布意图证据供人工核对。'
       };
     }
     try {
@@ -2450,13 +2503,15 @@ export class SafeArchiveUnpacker {
       }
       return {
         outcome: 'needs_review',
+        preservePublishIntent: true,
         reason:
-          '等待区目标目录已存在但目录身份或文件清单与本次发布意图不一致，已保留目标目录供人工核对。'
+          '等待区目标目录已存在但目录身份或文件清单与本次发布意图不一致，已保留目标目录与发布意图证据供人工核对。'
       };
     } catch {
       return {
         outcome: 'needs_review',
-        reason: '核验等待区目标目录清单时发生异常，已保留目标目录供人工核对。'
+        preservePublishIntent: true,
+        reason: '核验等待区目标目录清单时发生异常，已保留目标目录与发布意图证据供人工核对。'
       };
     }
   }
@@ -2517,7 +2572,7 @@ export class SafeArchiveUnpacker {
       throw new SafeArchiveUnpackError('文件头魔数不属于受支持的 .7z / .zip / .rar 归档格式。', 'UNSUPPORTED_ARCHIVE', 422);
     }
 
-    const sha256 = await sha256File(resolvedArchive);
+    const sha256 = await sha256File(resolvedArchive, effectiveSignal);
 
     // Resolve binding metadata (staging task OR manual binding)
     let stagingTaskId: number | null = null;
@@ -3133,15 +3188,17 @@ export class SafeArchiveUnpacker {
                    WHERE id = ?`
                 )
                 .run(reconciled.reason, failAt, jobId);
+              // P1-4 / P1-5: Preserve publishIntent for forensic/offline-volume inspection and mark the
+              // linked staging task as 'failed' (NOT 'downloaded') so scanInbox / retry cannot blindly overwrite.
               writeUpstreamUnpackRuntimeProof(this.db, {
                 version: 1,
                 unpackJobId: jobId,
                 workdirProof,
-                publishIntent: null
+                publishIntent
               });
               if (stagingTaskId !== null) {
                 this.db
-                  .prepare("UPDATE upstream_staging_tasks SET status = 'downloaded', last_error = ?, updated_at = ? WHERE id = ?")
+                  .prepare("UPDATE upstream_staging_tasks SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?")
                   .run(reconciled.reason, failAt, stagingTaskId);
                 if (stagingBatchId) {
                   refreshUpstreamStagingBatchStatusInTx(this.db, stagingBatchId, failAt);
@@ -3161,6 +3218,7 @@ export class SafeArchiveUnpacker {
         error instanceof ProcessAbortedError ||
         error instanceof ServiceShuttingDownError ||
         effectiveSignal?.aborted === true;
+      const isShutdown = error instanceof ServiceShuttingDownError || isShutdownAbort(effectiveSignal);
       const errorCode = isAborted
         ? 'UNPACK_INTERRUPTED'
         : error instanceof SafeArchiveUnpackError || error instanceof ArchiveSafetyError
@@ -3169,7 +3227,7 @@ export class SafeArchiveUnpacker {
             ? error.code
             : 'UNPACK_FAILED';
       const rawMessage = isAborted
-        ? shutdownCoordinator.isDraining()
+        ? isShutdown
           ? '服务正在关闭，当前解包已安全中止，重启后可重新解包。'
           : '客户端已断开或取消请求，当前解包已安全中止。'
         : error instanceof Error
@@ -3209,8 +3267,10 @@ export class SafeArchiveUnpacker {
       // G01: Only remove jobWorkDir if THIS unpack run exclusively created it and ownership proof matches.
       await this.cleanupOwnedWorkDirIfVerified(jobId, workdirProof);
       invalidateUpstreamRadarCache();
-      if (error instanceof ServiceShuttingDownError) {
-        throw error;
+      if (isShutdown) {
+        throw error instanceof ServiceShuttingDownError
+          ? error
+          : createAbortError(effectiveSignal, 'upstream unpack');
       }
       throw error instanceof SafeArchiveUnpackError || error instanceof ArchiveSafetyError
         ? error
@@ -3800,11 +3860,12 @@ export class SafeArchiveUnpacker {
     // G04: Pre-archive filesystem re-verification OUTSIDE the DB write lock.
     const preRow = this.db
       .prepare(
-        'SELECT id, status, waiting_parent_name, waiting_work_dir_name FROM upstream_unpack_jobs WHERE id = ?'
+        'SELECT id, creator_id, status, waiting_parent_name, waiting_work_dir_name FROM upstream_unpack_jobs WHERE id = ?'
       )
       .get(jobId) as
       | {
           id: number;
+          creator_id: number;
           status: UpstreamUnpackJobStatus;
           waiting_parent_name: string | null;
           waiting_work_dir_name: string | null;
@@ -3841,7 +3902,15 @@ export class SafeArchiveUnpacker {
           );
         }
       }
-      if (waitingRootStat && !waitingRootStat.isSymbolicLink() && waitingRootStat.isDirectory()) {
+      if (waitingRootStat) {
+        // P2-2: Fail closed if waitingRoot is a symlink or non-directory.
+        if (waitingRootStat.isSymbolicLink() || !waitingRootStat.isDirectory()) {
+          throw new SafeArchiveUnpackError(
+            'WAITING_TARGET_UNREADABLE: 等待区根目录不是有效的常规目录（不允许软链接或文件），已拒绝归档。',
+            'WAITING_TARGET_UNREADABLE',
+            409
+          );
+        }
         const parentPath = path.join(waitingRoot, preRow.waiting_parent_name);
         let parentStat: fsSync.BigIntStats | null = null;
         try {
@@ -3855,7 +3924,15 @@ export class SafeArchiveUnpacker {
             );
           }
         }
-        if (parentStat && !parentStat.isSymbolicLink() && parentStat.isDirectory()) {
+        if (parentStat) {
+          // P2-2: Fail closed if waiting parent directory is a symlink or non-directory.
+          if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+            throw new SafeArchiveUnpackError(
+              'WAITING_TARGET_UNREADABLE: 等待区博主目录不是有效的常规目录（不允许软链接或文件），已拒绝归档。',
+              'WAITING_TARGET_UNREADABLE',
+              409
+            );
+          }
           const targetPath = path.join(parentPath, preRow.waiting_work_dir_name);
           let targetStat: fsSync.BigIntStats | null = null;
           try {
@@ -3882,11 +3959,41 @@ export class SafeArchiveUnpacker {
                 );
               }
             }
-            throw new SafeArchiveUnpackError(
-              'WAITING_TARGET_STILL_PRESENT: 复验发现等待区目标作品目录仍正常存在，已阻断误归档；请刷新后直接入库，或确认移走后再归档。',
-              'WAITING_TARGET_STILL_PRESENT',
-              409
-            );
+            // P2-1: Align strictly with LocalAdmissionWebService.workspace() — only block dismissal
+            // with WAITING_TARGET_STILL_PRESENT when the on-disk directory still matches this job's
+            // valid waiting provenance (dev/ino/rootKey/creatorId/names). Legacy provenance-less jobs
+            // or replaced same-name directories (different dev/ino) are genuinely stale and dismissible.
+            const provenance = readUpstreamUnpackProvenance(this.db, jobId);
+            if (provenance) {
+              let waitingRootKey: string;
+              try {
+                waitingRootKey = computeWaitingRootKey(canonicalizeLocalIngestPathSync(waitingRoot));
+              } catch {
+                throw new SafeArchiveUnpackError(
+                  'WAITING_TARGET_UNREADABLE: 无法解析等待区根目录真实路径以核验来源证明，已拒绝归档。',
+                  'WAITING_TARGET_UNREADABLE',
+                  409
+                );
+              }
+              const verification = verifyWaitingProvenanceRecord({
+                provenance,
+                expectedJobId: jobId,
+                expectedCreatorId: Number(preRow.creator_id),
+                expectedVolumeId: this.resolveTargetVolumeId(),
+                expectedWaitingRootKey: waitingRootKey,
+                expectedParentName: preRow.waiting_parent_name,
+                expectedWorkDirName: preRow.waiting_work_dir_name,
+                expectedDirDev: String(targetStat.dev),
+                expectedDirIno: String(targetStat.ino)
+              });
+              if (verification.ok) {
+                throw new SafeArchiveUnpackError(
+                  'WAITING_TARGET_STILL_PRESENT: 复验发现等待区目标作品目录仍正常存在，已阻断误归档；请刷新后直接入库，或确认移走后再归档。',
+                  'WAITING_TARGET_STILL_PRESENT',
+                  409
+                );
+              }
+            }
           }
         }
       }
@@ -4006,6 +4113,7 @@ export class SafeArchiveUnpacker {
            WHERE id = ? AND status = 'ingested' AND cleanup_status = 'failed'`
         )
         .run(detail, now, jobId);
+      deleteUpstreamUnpackRuntimeProof(this.db, jobId);
     });
 
     invalidateUpstreamRadarCache();
@@ -4035,6 +4143,7 @@ export class SafeArchiveUnpacker {
       jobId: number;
       stagingTaskId: number | null;
       workdirProof: UpstreamUnpackWorkdirProof | null;
+      publishIntent: UpstreamUnpackPublishIntent | null;
       disposition:
         | { kind: 'interrupted' }
         | { kind: 'resumed_published'; intent: UpstreamUnpackPublishIntent; provenance: UpstreamUnpackWaitingProvenance }
@@ -4056,6 +4165,7 @@ export class SafeArchiveUnpacker {
             jobId,
             stagingTaskId,
             workdirProof,
+            publishIntent: intent,
             disposition: { kind: 'resumed_published', intent, provenance: reconciled.provenance }
           });
           continue;
@@ -4065,6 +4175,7 @@ export class SafeArchiveUnpacker {
             jobId,
             stagingTaskId,
             workdirProof,
+            publishIntent: intent,
             disposition: { kind: 'needs_review', reason: reconciled.reason }
           });
           continue;
@@ -4074,6 +4185,7 @@ export class SafeArchiveUnpacker {
         jobId,
         stagingTaskId,
         workdirProof,
+        publishIntent: intent,
         disposition: { kind: 'interrupted' }
       });
     }
@@ -4082,7 +4194,7 @@ export class SafeArchiveUnpacker {
       const recoveredJobIds: number[] = [];
       const resumedPublishedJobIds: number[] = [];
       const needsReviewJobIds: number[] = [];
-      const resumedStagingTaskIds = new Set<number>();
+      const handledStagingTaskIds = new Set<number>();
       const touchedBatchIds = new Set<string>();
 
       const updateFailedJob = this.db.prepare(
@@ -4133,7 +4245,7 @@ export class SafeArchiveUnpacker {
                     "UPDATE upstream_staging_tasks SET status = 'unpacked', last_error = NULL, updated_at = ? WHERE id = ? AND status = 'unpacking'"
                   )
                   .run(now, Number(taskRow.id));
-                resumedStagingTaskIds.add(Number(taskRow.id));
+                handledStagingTaskIds.add(Number(taskRow.id));
                 touchedBatchIds.add(taskRow.batch_id);
               }
             }
@@ -4142,12 +4254,29 @@ export class SafeArchiveUnpacker {
           const res = updateFailedJob.run('UNPACK_PUBLISH_NEEDS_REVIEW', plan.disposition.reason, now, plan.jobId);
           if (Number(res.changes) === 1) {
             needsReviewJobIds.push(plan.jobId);
+            // P1-5: Preserve publishIntent for forensic inspection / offline waiting-volume re-verification.
             writeUpstreamUnpackRuntimeProof(this.db, {
               version: 1,
               unpackJobId: plan.jobId,
               workdirProof: plan.workdirProof,
-              publishIntent: null
+              publishIntent: plan.publishIntent
             });
+            // P1-4: Mark linked staging task 'failed' (NOT 'downloaded') and record it as handled
+            // so the orphan-task sweep below does NOT revert it back to 'downloaded'.
+            if (plan.stagingTaskId !== null && hasStagingTables) {
+              const taskRow = this.db
+                .prepare('SELECT id, batch_id FROM upstream_staging_tasks WHERE id = ?')
+                .get(plan.stagingTaskId) as { id: number; batch_id: string } | undefined;
+              if (taskRow) {
+                this.db
+                  .prepare(
+                    "UPDATE upstream_staging_tasks SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ? AND status = 'unpacking'"
+                  )
+                  .run(plan.disposition.reason, now, Number(taskRow.id));
+                handledStagingTaskIds.add(Number(taskRow.id));
+                touchedBatchIds.add(taskRow.batch_id);
+              }
+            }
           }
         } else {
           const res = updateFailedJob.run(
@@ -4181,7 +4310,7 @@ export class SafeArchiveUnpacker {
         );
         for (const task of stuckTasks) {
           const taskId = Number(task.id);
-          if (resumedStagingTaskIds.has(taskId)) continue;
+          if (handledStagingTaskIds.has(taskId)) continue;
           const res = revertTask.run(now, taskId);
           revertedTaskCount += Number(res.changes);
           touchedBatchIds.add(task.batch_id);

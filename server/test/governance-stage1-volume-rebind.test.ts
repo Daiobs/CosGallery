@@ -229,14 +229,14 @@ describe.sequential('Governance Stage 1 Track 3: G02 (Offline Pending-Deletion R
 
       const blockedFile = path.join(movedVol2, 'PermCreator', 'SetB', '02.jpg');
       const realLstat = fsSync.lstatSync.bind(fsSync);
-      const lstatSpy = vi.spyOn(fsSync, 'lstatSync').mockImplementation((p: Parameters<typeof fsSync.lstatSync>[0], opts?: never) => {
+      const lstatSpy = vi.spyOn(fsSync, 'lstatSync').mockImplementation(((p: Parameters<typeof fsSync.lstatSync>[0], opts?: Parameters<typeof fsSync.lstatSync>[1]) => {
         if (path.normalize(String(p)).toLowerCase() === path.normalize(blockedFile).toLowerCase()) {
           const err = new Error('Simulated EACCES on sample') as NodeJS.ErrnoException;
           err.code = 'EACCES';
           throw err;
         }
         return realLstat(p, opts);
-      });
+      }) as typeof fsSync.lstatSync);
 
       try {
         const pre = env.preflightVolumeRebind(
@@ -495,6 +495,314 @@ describe.sequential('Governance Stage 1 Track 3: G02 (Offline Pending-Deletion R
       expect(path.normalize(v2Row.root_path)).toBe(path.normalize(nextV2));
       expect(path.normalize(v2Row.waiting_root_path!)).toBe(path.normalize(nextW2));
       expect(path.normalize(v2Row.processing_root_path!)).toBe(path.normalize(nextP2));
+    });
+
+    it('P1-1: rejects undefined <-> null/empty staging root tampering on single and batch planDigest with 409 PLAN_DIGEST_MISMATCH', async () => {
+      const env = await initTwoVolumeEnv();
+      // Default install shape: primary storage_volumes row has waiting_root_path=NULL, processing_root_path=NULL,
+      // while app_settings holds global waiting & ingest settings.
+      env.db.prepare('UPDATE storage_volumes SET waiting_root_path = NULL, processing_root_path = NULL WHERE id = 1').run();
+      env.volumeRegistryService.invalidateCache();
+
+      const nextPrimaryRoot = path.join(root, 'vol-1-p1-1');
+      await fs.rename(env.dirs.GALLERY_ROOT, nextPrimaryRoot);
+      env.volumeRegistryService.invalidateCache();
+
+      // Forward tampering: preflight with undefined, commit with null / "" -> MUST 409 PLAN_DIGEST_MISMATCH!
+      const preUndefined = await requestTestApp(env.app, 'POST', '/api/admin/storage/volumes/1/rebind/preflight', adminHeaders, {
+        newRootPath: nextPrimaryRoot
+      });
+      expect(preUndefined.status).toBe(200);
+      expect(preUndefined.body.canCommit).toBe(true);
+
+      const tamperNull = await requestTestApp(env.app, 'POST', '/api/admin/storage/volumes/1/rebind/commit', adminHeaders, {
+        newRootPath: nextPrimaryRoot,
+        waitingRootPath: null,
+        processingRootPath: null,
+        planDigest: preUndefined.body.planDigest
+      });
+      expect(tamperNull.status).toBe(409);
+      expect(tamperNull.body.code).toBe('PLAN_DIGEST_MISMATCH');
+
+      const tamperEmpty = await requestTestApp(env.app, 'POST', '/api/admin/storage/volumes/1/rebind/commit', adminHeaders, {
+        newRootPath: nextPrimaryRoot,
+        waitingRootPath: '',
+        processingRootPath: '',
+        planDigest: preUndefined.body.planDigest
+      });
+      expect(tamperEmpty.status).toBe(409);
+      expect(tamperEmpty.body.code).toBe('PLAN_DIGEST_MISMATCH');
+
+      // Reverse tampering: preflight with null, commit with undefined -> MUST 409 PLAN_DIGEST_MISMATCH!
+      const preNull = await requestTestApp(env.app, 'POST', '/api/admin/storage/volumes/1/rebind/preflight', adminHeaders, {
+        newRootPath: nextPrimaryRoot,
+        waitingRootPath: null,
+        processingRootPath: null
+      });
+      expect(preNull.status).toBe(200);
+      expect(preNull.body.canCommit).toBe(true);
+      expect(preNull.body.planDigest).not.toBe(preUndefined.body.planDigest);
+
+      const tamperBackUndefined = await requestTestApp(env.app, 'POST', '/api/admin/storage/volumes/1/rebind/commit', adminHeaders, {
+        newRootPath: nextPrimaryRoot,
+        planDigest: preNull.body.planDigest
+      });
+      expect(tamperBackUndefined.status).toBe(409);
+      expect(tamperBackUndefined.body.code).toBe('PLAN_DIGEST_MISMATCH');
+
+      // Batch tampering: preflight with undefined, commit with null -> MUST 409 PLAN_DIGEST_MISMATCH!
+      const nextV2 = path.join(root, 'vol-2-p1-1');
+      await fs.rename(env.dirs.VOL2_ROOT, nextV2);
+      env.volumeRegistryService.invalidateCache();
+      const batchPre = await requestTestApp(env.app, 'POST', '/api/admin/storage/volumes/rebind-batch/preflight', adminHeaders, {
+        mappings: [
+          { volumeId: 1, newRootPath: nextPrimaryRoot },
+          { volumeId: env.vol2Id, newRootPath: nextV2 }
+        ]
+      });
+      expect(batchPre.status).toBe(200);
+      expect(batchPre.body.canCommit).toBe(true);
+
+      const batchTamper = await requestTestApp(env.app, 'POST', '/api/admin/storage/volumes/rebind-batch/commit', adminHeaders, {
+        mappings: [
+          { volumeId: 1, newRootPath: nextPrimaryRoot, waitingRootPath: null, processingRootPath: null },
+          { volumeId: env.vol2Id, newRootPath: nextV2 }
+        ],
+        batchPlanDigest: batchPre.body.batchPlanDigest
+      });
+      expect(batchTamper.status).toBe(409);
+      expect(batchTamper.body.code).toBe('PLAN_DIGEST_MISMATCH');
+
+      // Confirm app_settings was NEVER silently deleted by any tampered attempt!
+      const waitingStillSet = env.db
+        .prepare("SELECT value FROM app_settings WHERE key = 'local-admission.waiting-root.v1'")
+        .get() as { value: string } | undefined;
+      expect(waitingStillSet?.value).toBe(env.dirs.WAITING_1);
+    });
+
+    it('P1-2: explicitly clearing primary processingRootPath preserves valid local_ingest.settings and all custom fields', async () => {
+      const env = await initTwoVolumeEnv();
+      const customInbox = path.join(root, 'custom-inbox-1');
+      const customQuarantine = path.join(root, 'custom-quarantine-1');
+      await fs.mkdir(customInbox, { recursive: true });
+      await fs.mkdir(customQuarantine, { recursive: true });
+      const { trustedSevenZip } = await import('../src/utils/trusted-seven-zip.js');
+      env.db
+        .prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('local_ingest.settings', ?)")
+        .run(
+          JSON.stringify({
+            libraryRoot: env.dirs.GALLERY_ROOT,
+            inboxRoot: customInbox,
+            processingRoot: env.dirs.PROCESSING_1,
+            sevenZipPath: trustedSevenZip.executable,
+            fileStableSeconds: 17,
+            recycleAfterIngest: false,
+            maxExtractionDepth: 2,
+            quarantineRoot: customQuarantine
+          })
+        );
+      env.db
+        .prepare('UPDATE storage_volumes SET processing_root_path = ? WHERE id = 1')
+        .run(env.dirs.PROCESSING_1);
+      env.volumeRegistryService.invalidateCache();
+
+      const nextPrimaryRoot = path.join(root, 'vol-1-clear-proc');
+      await fs.rename(env.dirs.GALLERY_ROOT, nextPrimaryRoot);
+      env.volumeRegistryService.invalidateCache();
+
+      const pre = env.preflightVolumeRebind(
+        { volumeId: 1, newRootPath: nextPrimaryRoot, processingRootPath: null },
+        env.db
+      );
+      expect(pre.canCommit).toBe(true);
+
+      const committed = await env.commitVolumeRebind(
+        { volumeId: 1, newRootPath: nextPrimaryRoot, processingRootPath: null, planDigest: pre.planDigest },
+        env.db
+      );
+      expect(committed.ok).toBe(true);
+
+      const volRow = env.db.prepare('SELECT processing_root_path FROM storage_volumes WHERE id = 1').get() as {
+        processing_root_path: string | null;
+      };
+      expect(volRow.processing_root_path).toBeNull();
+
+      const rawSettings = (
+        env.db.prepare("SELECT value FROM app_settings WHERE key = 'local_ingest.settings'").get() as { value: string }
+      ).value;
+      const parsed = JSON.parse(rawSettings) as Record<string, unknown>;
+      expect(typeof parsed.processingRoot).toBe('string');
+      expect(String(parsed.processingRoot).trim().length).toBeGreaterThan(0);
+      expect(parsed.fileStableSeconds).toBe(17);
+      expect(parsed.recycleAfterIngest).toBe(false);
+      expect(parsed.quarantineRoot).toBe(customQuarantine);
+
+      // Verify LocalIngestSettingsService.get() parses cleanly via Zod and retains EVERY custom field!
+      const { LocalIngestSettingsService } = await import('../src/services/local-ingest-settings-service.js');
+      const fakeRepo = {
+        get: (key: string) =>
+          (env.db.prepare('SELECT value FROM app_settings WHERE key = ?').get(key) as { value: string } | undefined)?.value ?? null,
+        setMany: () => undefined
+      };
+      const settingsService = new LocalIngestSettingsService(nextPrimaryRoot, fakeRepo);
+      const loaded = settingsService.get();
+      expect(loaded.fileStableSeconds).toBe(17);
+      expect(loaded.recycleAfterIngest).toBe(false);
+      expect(path.normalize(loaded.inboxRoot)).toBe(path.normalize(customInbox));
+      expect(path.normalize(loaded.processingRoot)).toBe(path.normalize(String(parsed.processingRoot)));
+    });
+
+    it('P2-9: creates app_settings[local_ingest.settings] when absent on first-time explicit primary processingRootPath rebind', async () => {
+      const env = await initTwoVolumeEnv();
+      env.db.prepare("DELETE FROM app_settings WHERE key = 'local_ingest.settings'").run();
+      const nextPrimaryRoot = path.join(root, 'vol-1-create-ingest');
+      const nextProc = path.join(root, 'proc-first-time');
+      await fs.rename(env.dirs.GALLERY_ROOT, nextPrimaryRoot);
+      await fs.mkdir(nextProc, { recursive: true });
+      env.volumeRegistryService.invalidateCache();
+
+      const pre = env.preflightVolumeRebind(
+        { volumeId: 1, newRootPath: nextPrimaryRoot, processingRootPath: nextProc },
+        env.db
+      );
+      expect(pre.canCommit).toBe(true);
+
+      await env.commitVolumeRebind(
+        { volumeId: 1, newRootPath: nextPrimaryRoot, processingRootPath: nextProc, planDigest: pre.planDigest },
+        env.db
+      );
+
+      const row = env.db
+        .prepare("SELECT value FROM app_settings WHERE key = 'local_ingest.settings'")
+        .get() as { value: string } | undefined;
+      expect(row).toBeDefined();
+      const parsed = JSON.parse(row!.value) as { processingRoot: string; libraryRoot: string };
+      expect(path.normalize(parsed.processingRoot)).toBe(path.normalize(nextProc));
+      expect(path.normalize(parsed.libraryRoot)).toBe(path.normalize(nextPrimaryRoot));
+    });
+
+    it('P2-11: invalid staging root on one batch mapping does not poison healthy sibling volumes with STORAGE_TOPOLOGY_INVALID', async () => {
+      const env = await initTwoVolumeEnv();
+      const nextV1 = path.join(root, 'batch-p2-11-v1');
+      const nextV2 = path.join(root, 'batch-p2-11-v2');
+      await fs.rename(env.dirs.GALLERY_ROOT, nextV1);
+      await fs.rename(env.dirs.VOL2_ROOT, nextV2);
+      env.volumeRegistryService.invalidateCache();
+
+      const diskRoot = path.parse(root).root;
+      const pre = env.preflightBatchVolumeRebind(
+        [
+          { volumeId: 1, newRootPath: nextV1, waitingRootPath: diskRoot, processingRootPath: 'relative/bad' },
+          { volumeId: env.vol2Id, newRootPath: nextV2 }
+        ],
+        env.db
+      );
+      expect(pre.canCommit).toBe(false);
+      const item1 = pre.items.find((i) => i.volumeId === 1)!;
+      const item2 = pre.items.find((i) => i.volumeId === env.vol2Id)!;
+      expect(item1.canCommit).toBe(false);
+      expect(item2.canCommit).toBe(true);
+      expect(item2.blockers).toEqual([]);
+    });
+
+    it('P1-3, P2-10 & P2-12: performs ZERO .jpg lstat inside BEGIN IMMEDIATE, rejects orphan quarantine dirs/files, and blocks .. traversal in journals', async () => {
+      const env = await initTwoVolumeEnv();
+      await writeFileEnsuringDir(path.join(env.dirs.VOL2_ROOT, 'P13Creator', 'SetA', '01.jpg'), tinyJpegA);
+      await writeFileEnsuringDir(path.join(env.dirs.VOL2_ROOT, 'P13Creator', 'SetA', '02.jpg'), tinyJpegB);
+      expect((await env.scannerService.scanAll('initial'))?.status).toBe('completed');
+
+      const postA = env.db.prepare("SELECT id FROM posts WHERE source_path = 'P13Creator/SetA'").get() as { id: number };
+      const crashing = new env.PermanentDeletionService({
+        afterQuarantine: () => {
+          throw new env.SimulatedDeletionInterruptionError();
+        }
+      });
+      await expect(crashing.deletePost(postA.id)).rejects.toBeInstanceOf(env.SimulatedDeletionInterruptionError);
+
+      const movedVol2 = path.join(root, 'vol2-moved-p13');
+      await fs.rename(env.dirs.VOL2_ROOT, movedVol2);
+      env.volumeRegistryService.invalidateCache();
+
+      // P2-10: Adding an orphan UUID directory under files/ alongside 1 valid journal MUST block allowPendingDeletionRecovery!
+      const orphanDir = path.join(movedVol2, '.foldergram-delete-quarantine', 'files', '99999999-9999-4999-8999-999999999999');
+      await writeFileEnsuringDir(path.join(orphanDir, 'rogue.jpg'), tinyJpegA);
+      const preWithOrphan = env.preflightVolumeRebind(
+        { volumeId: env.vol2Id, newRootPath: movedVol2, allowPendingDeletionRecovery: true },
+        env.db
+      );
+      expect(preWithOrphan.canCommit).toBe(false);
+      expect(preWithOrphan.canRetryWithPendingDeletionRecovery).toBeUndefined();
+      await fs.rm(orphanDir, { recursive: true, force: true });
+
+      // P2-10b: Adding a stray file directly under files/ MUST also block!
+      const strayFile = path.join(movedVol2, '.foldergram-delete-quarantine', 'files', 'stray.txt');
+      await fs.writeFile(strayFile, 'stray');
+      const preWithStray = env.preflightVolumeRebind(
+        { volumeId: env.vol2Id, newRootPath: movedVol2, allowPendingDeletionRecovery: true },
+        env.db
+      );
+      expect(preWithStray.canCommit).toBe(false);
+      await fs.rm(strayFile, { force: true });
+
+      // P2-12: Tampering a journal entry quarantineRelativePath with .. traversal MUST block!
+      const journalsDir = path.join(movedVol2, '.foldergram-delete-quarantine', 'journals');
+      const journalFile = (await fs.readdir(journalsDir)).find((f) => f.endsWith('.json'))!;
+      const journalFull = path.join(journalsDir, journalFile);
+      const originalJournalRaw = await fs.readFile(journalFull, 'utf8');
+      const tamperedJournal = JSON.parse(originalJournalRaw) as {
+        operationId: string;
+        entries: Array<{ quarantineRelativePath: string }>;
+      };
+      tamperedJournal.entries[0]!.quarantineRelativePath =
+        `.foldergram-delete-quarantine/files/${tamperedJournal.operationId}/../../../P13Creator/SetA/01.jpg`;
+      await fs.writeFile(journalFull, JSON.stringify(tamperedJournal));
+      const preWithTraversal = env.preflightVolumeRebind(
+        { volumeId: env.vol2Id, newRootPath: movedVol2, allowPendingDeletionRecovery: true },
+        env.db
+      );
+      expect(preWithTraversal.canCommit).toBe(false);
+      await fs.writeFile(journalFull, originalJournalRaw);
+
+      // P1-3: Valid offline pending-deletion recovery commit MUST perform ZERO .jpg lstatSync calls inside BEGIN IMMEDIATE!
+      const cleanPre = env.preflightVolumeRebind(
+        { volumeId: env.vol2Id, newRootPath: movedVol2, allowPendingDeletionRecovery: true },
+        env.db
+      );
+      expect(cleanPre.canCommit).toBe(true);
+
+      let inImmediateTx = false;
+      const mediaLstatsInsideTx: string[] = [];
+      const realExec = env.db.exec.bind(env.db);
+      const execSpy = vi.spyOn(env.db, 'exec').mockImplementation((sql: string) => {
+        if (/BEGIN IMMEDIATE/i.test(sql)) inImmediateTx = true;
+        if (/COMMIT|ROLLBACK/i.test(sql)) inImmediateTx = false;
+        return realExec(sql);
+      });
+      const realLstat = fsSync.lstatSync.bind(fsSync);
+      const lstatSpy = vi.spyOn(fsSync, 'lstatSync').mockImplementation(((p: Parameters<typeof fsSync.lstatSync>[0], opts?: Parameters<typeof fsSync.lstatSync>[1]) => {
+        if (inImmediateTx && /\.jpg$/i.test(String(p))) {
+          mediaLstatsInsideTx.push(String(p));
+        }
+        return realLstat(p, opts);
+      }) as typeof fsSync.lstatSync);
+
+      try {
+        const committed = await env.commitVolumeRebind(
+          {
+            volumeId: env.vol2Id,
+            newRootPath: movedVol2,
+            planDigest: cleanPre.planDigest,
+            allowPendingDeletionRecovery: true
+          },
+          env.db
+        );
+        expect(committed.ok).toBe(true);
+        expect(committed.deletionRecovery?.hasUnresolvedFailures).toBe(false);
+        expect(mediaLstatsInsideTx).toEqual([]);
+      } finally {
+        lstatSpy.mockRestore();
+        execSpy.mockRestore();
+      }
     });
   });
 });

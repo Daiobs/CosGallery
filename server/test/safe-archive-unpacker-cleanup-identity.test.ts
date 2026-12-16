@@ -37,7 +37,8 @@ describe('§4.1: SafeArchiveUnpacker cleanup identity verification, partial targ
   let entryCounter = 100;
 
   beforeAll(async () => {
-    root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-cleanup-identity-'));
+    const rawRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-cleanup-identity-'));
+    root = await fs.realpath(rawRoot);
     galleryRoot = path.join(root, 'gallery');
     legacyInboxRoot = path.join(root, 'legacy-inbox');
     unpackInboxRoot = path.join(root, 'unpack-raw');

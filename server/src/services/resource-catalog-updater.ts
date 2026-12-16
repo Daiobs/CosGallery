@@ -32,10 +32,12 @@ interface ResourceCatalogUpdaterDeps {
   isDraining: () => boolean;
   baseRestartDelayMs: number;
   maxRestartDelayMs: number;
+  healthyRuntimeResetMs: number;
 }
 
 const DEFAULT_BASE_RESTART_DELAY_MS = 5000;
 const DEFAULT_MAX_RESTART_DELAY_MS = 60_000;
+const DEFAULT_HEALTHY_RUNTIME_RESET_MS = 30_000;
 
 function createDefaultDeps(): ResourceCatalogUpdaterDeps {
   return {
@@ -56,7 +58,8 @@ function createDefaultDeps(): ResourceCatalogUpdaterDeps {
     },
     isDraining: () => shutdownCoordinator.isDraining(),
     baseRestartDelayMs: DEFAULT_BASE_RESTART_DELAY_MS,
-    maxRestartDelayMs: DEFAULT_MAX_RESTART_DELAY_MS
+    maxRestartDelayMs: DEFAULT_MAX_RESTART_DELAY_MS,
+    healthyRuntimeResetMs: DEFAULT_HEALTHY_RUNTIME_RESET_MS
   };
 }
 
@@ -93,7 +96,7 @@ function clearPendingRestart(): void {
 function scheduleRestart(): void {
   if (stopping || deps.isDraining() || worker) return;
   clearPendingRestart();
-  const exponent = Math.min(consecutiveStartFailures, 4);
+  const exponent = Math.min(Math.max(0, consecutiveStartFailures - 1), 4);
   const delayMs = Math.min(deps.baseRestartDelayMs * 2 ** exponent, deps.maxRestartDelayMs);
   restart = setTimeout(() => {
     restart = undefined;
@@ -132,12 +135,13 @@ export function startResourceCatalogUpdater(): void {
   if (databasePath === ':memory:') return;
   clearPendingRestart();
   deps.assertOpenAllowed(databasePath);
+  const startedAtMs = Date.now();
   const instance = deps.createWorker(databasePath);
   worker = instance;
-  consecutiveStartFailures = 0;
 
   instance.on('message', (message: { type: string; creatorId: number; published?: boolean }) => {
     if (message.type === 'published' && message.published) {
+      consecutiveStartFailures = 0;
       lastPublishedAt = new Date().toISOString();
     }
     if (message.type === 'failure') {
@@ -153,11 +157,20 @@ export function startResourceCatalogUpdater(): void {
       `error=${summarizeErrorCode(error)}`
     );
   });
-  instance.on('exit', () => {
+  instance.on('exit', (code: number) => {
     if (worker === instance) {
       worker = undefined;
     }
     if (!stopping && !deps.isDraining()) {
+      const ranLongEnough = Date.now() - startedAtMs >= deps.healthyRuntimeResetMs;
+      if (code === 0 && ranLongEnough) {
+        consecutiveStartFailures = 0;
+      } else {
+        // P2-4: Increment consecutiveStartFailures on unexpected/rapid worker crash exits
+        // so spawn-then-crash loops obey exponential backoff instead of looping at baseDelay.
+        consecutiveStartFailures += 1;
+        lastFailureAt = new Date().toISOString();
+      }
       scheduleRestart();
     }
   });
@@ -169,26 +182,28 @@ export async function stopResourceCatalogUpdater(): Promise<void> {
   const active = worker;
   if (!active) return;
   await new Promise<void>((resolve) => {
-    const deadline = setTimeout(() => {
-      void active.terminate().catch(() => undefined);
-    }, 6000);
-    deadline.unref?.();
-    active.once('exit', () => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
       clearTimeout(deadline);
       if (worker === active) {
         worker = undefined;
       }
       resolve();
-    });
+    };
+    const deadline = setTimeout(() => {
+      void active.terminate().catch(() => undefined).finally(finish);
+    }, 6000);
+    deadline.unref?.();
+    active.once('exit', finish);
     try {
       active.postMessage('stop');
     } catch {
+      // P2-4: Await active.terminate() instead of fire-and-forget so shutdown never closes
+      // SQLite while the worker thread is still alive.
       clearTimeout(deadline);
-      void active.terminate().catch(() => undefined);
-      if (worker === active) {
-        worker = undefined;
-      }
-      resolve();
+      void active.terminate().catch(() => undefined).finally(finish);
     }
   });
 }

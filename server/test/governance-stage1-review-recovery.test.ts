@@ -21,6 +21,7 @@ async function createAdmissionReviewFixture(options: {
   imageAds?: string[];
   textAds?: string[];
   approveAds?: boolean;
+  advertisementDisposition?: 'quarantine' | 'recycle_bin';
 } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-stage1-review-'));
   roots.push(root);
@@ -81,6 +82,9 @@ async function createAdmissionReviewFixture(options: {
   const plan = {
     ...preview,
     confirmed: true,
+    ...(options.advertisementDisposition === 'recycle_bin'
+      ? { advertisementDisposition: 'recycle_bin' as const }
+      : {}),
     items: preview.items.map((item) => ({
       ...item,
       reason: '隔离合成测试独立作品',
@@ -128,6 +132,7 @@ describe.sequential('Governance Stage 1 Track 2: Web File Review 3 General Defec
     // Simulate D01-class post-move incident: original waiting creator parent directory AND approvedAds
     // are both gone (e.g. cleaned up or already deleted from gallery target before web review runs).
     await fs.rm(f.creatorInbox, { recursive: true, force: true });
+    await fs.rm(f.creatorInbox, { recursive: true, force: true });
     await fs.rm(path.join(f.item.targetPath, '492.jpg'), { force: true });
     await fs.rm(path.join(f.item.targetPath, 'readme-ad.txt'), { force: true });
 
@@ -143,7 +148,7 @@ describe.sequential('Governance Stage 1 Track 2: Web File Review 3 General Defec
     const detail = f.web.get(sessionId);
     expect(detail.status).toBe('ready');
     expect(detail.inputRootMissing).toBe(true);
-    expect(detail.missingApprovedAds.map((m) => m.relativePath).sort()).toEqual([
+    expect((detail.missingApprovedAds ?? []).map((m) => m.relativePath).sort()).toEqual([
       '492.jpg',
       'readme-ad.txt'
     ]);
@@ -320,5 +325,190 @@ describe.sequential('Governance Stage 1 Track 2: Web File Review 3 General Defec
       requestKey: 'must-block-refresh'
     });
     expect(blockedRefresh.status).toBe(409);
+  });
+
+  it('P2-5: moveSelected fails preflight on cross-volume/inaccessible quarantineRoot BEFORE inserting any intent row so session stays refreshable', async () => {
+    const f = await createAdmissionReviewFixture({ extraFiles: { '坏图.jpg': Buffer.alloc(0) } });
+
+    const created = await f.post('/sessions', {
+      creatorId: f.creatorId,
+      target: { kind: 'admission', planId: f.plan.planId, itemKey: f.item.key },
+      requestKey: 'p25-inspect'
+    });
+    const sessionId = created.body.sessionId as string;
+    await f.web.wait(sessionId);
+    expect(f.web.get(sessionId).status).toBe('ready');
+
+    // Simulate cross-volume quarantineRoot in baseline_json (e.g. a different device/missing drive)
+    const rawRow = f.db
+      .prepare('SELECT baseline_json FROM local_review_web_sessions WHERE id = ?')
+      .get(sessionId) as { baseline_json: string };
+    const baseline = JSON.parse(rawRow.baseline_json) as { quarantineRoot: string; files: Array<{ relativePath: string; fingerprint?: { dev: string } }> };
+    const badFile = baseline.files.find((entry) => entry.relativePath === '坏图.jpg')!;
+    // Ensure baseline.quarantineRoot exists so assertQuarantineDestinationPreflight inspects it directly,
+    // then mock a cross-volume dev mismatch on it.
+    await fs.mkdir(baseline.quarantineRoot, { recursive: true });
+    const realLstat = fs.lstat.bind(fs);
+    const lstatSpy = vi.spyOn(fs, 'lstat').mockImplementation((async (p: Parameters<typeof fs.lstat>[0], opts?: never) => {
+      const normalized = path.normalize(String(p)).toLowerCase();
+      if (normalized === path.normalize(baseline.quarantineRoot).toLowerCase()) {
+        const real = (await realLstat(p, opts)) as unknown as import('node:fs').BigIntStats;
+        return {
+          ...real,
+          isSymbolicLink: () => false,
+          isDirectory: () => true,
+          dev: BigInt(badFile.fingerprint!.dev) + 999n
+        } as unknown as import('node:fs').BigIntStats;
+      }
+      return realLstat(p, opts);
+    }) as typeof fs.lstat);
+
+    try {
+      const execRes = await f.post(`/sessions/${sessionId}/execute`, {
+        requestKey: 'p25-exec-cross-vol',
+        confirmed: true,
+        quarantineConfirmed: true,
+        note: '跨卷隔离预检',
+        choices: [{ relativePath: '坏图.jpg', action: 'quarantine', reason: 'damaged' }]
+      });
+      expect(execRes.status).toBe(202);
+      await f.web.wait(sessionId);
+    } finally {
+      lstatSpy.mockRestore();
+    }
+
+    const failedDetail = f.web.get(sessionId);
+    expect(failedDetail.status).toBe('failed');
+    expect(failedDetail.error).toContain('同卷');
+    // Zero intent rows inserted -> session is NOT locked out!
+    expect(
+      f.db.prepare('SELECT COUNT(*) AS n FROM local_review_web_file_actions WHERE session_id = ?').get(sessionId)!.n
+    ).toBe(0);
+    expect(failedDetail.canRefresh).toBe(true);
+
+    // User can refresh and switch to retain_original cleanly!
+    const refreshed = await f.post(`/sessions/${sessionId}/refresh`, { requestKey: 'p25-refresh' });
+    expect(refreshed.status).toBe(202);
+    await f.web.wait(sessionId);
+    expect(f.web.get(sessionId).status).toBe('ready');
+  });
+
+  it('P2-6 & P2-7: superseded failed session loses canRefresh & rejects refresh/retry, and refresh clears stale baseline_json immediately', async () => {
+    const f = await createAdmissionReviewFixture({
+      extraFiles: { '坏图.jpg': Buffer.alloc(0) },
+      imageAds: ['492.jpg'],
+      approveAds: true
+    });
+
+    await fs.rm(f.creatorInbox, { recursive: true, force: true });
+    await fs.rm(path.join(f.item.targetPath, '492.jpg'), { force: true });
+
+    // Create S1 and let it reach 'ready' with missingApprovedAds=['492.jpg'], then force a zero-side-effect failure.
+    const c1 = await f.post('/sessions', {
+      creatorId: f.creatorId,
+      target: { kind: 'admission', planId: f.plan.planId, itemKey: f.item.key },
+      requestKey: 'p26-s1'
+    });
+    const s1 = c1.body.sessionId as string;
+    await f.web.wait(s1);
+    expect(f.web.get(s1).missingApprovedAds?.map((a) => a.relativePath)).toEqual(['492.jpg']);
+
+    // Inject an unexpected non-ad drift file and refresh S1 -> inspect fails; P2-7 asserts stale baseline/missingApprovedAds were cleared!
+    const intruderPath = path.join(f.item.targetPath, 'intruder-p26.jpg');
+    await makeJpeg(intruderPath);
+    const r1 = await f.post(`/sessions/${s1}/refresh`, { requestKey: 'p27-refresh-clear' });
+    expect(r1.status).toBe(202);
+    await f.web.wait(s1);
+    const s1Failed = f.web.get(s1);
+    expect(s1Failed.status).toBe('failed');
+    expect(s1Failed.totalFiles).toBe(0);
+    expect(s1Failed.issueCount).toBe(0);
+    expect(s1Failed.missingApprovedAds).toBeUndefined();
+    expect(f.web.files(s1).total).toBe(0);
+
+    // Remove the unexpected intruder file and create S2 superseding zero-side-effect failed S1 (P2-6)!
+    await fs.rm(intruderPath, { force: true });
+    const c2 = await f.post('/sessions', {
+      creatorId: f.creatorId,
+      target: { kind: 'admission', planId: f.plan.planId, itemKey: f.item.key },
+      requestKey: 'p26-s2'
+    });
+    const s2 = c2.body.sessionId as string;
+    expect(s2).not.toBe(s1);
+    await f.web.wait(s2);
+    expect(f.web.get(s2).status).toBe('ready');
+
+    // S1 MUST now report canRefresh=false and reject BOTH refresh(S1) and retry(S1) with 409!
+    expect(f.web.get(s1).canRefresh).toBe(false);
+    expect((await f.post(`/sessions/${s1}/refresh`, { requestKey: 'p26-revive-refresh' })).status).toBe(409);
+    expect((await f.post(`/sessions/${s1}/retry`, { requestKey: 'p26-revive-retry' })).status).toBe(409);
+  });
+
+  it('P2-8: covers D01 recycle_bin + .url ad + retain_original decode_failed + combined non-ad drift rejection + decision-only side-effect lock', async () => {
+    const f = await createAdmissionReviewFixture({
+      extraFiles: { '坏图.jpg': Buffer.from('not-a-valid-jpeg-payload') },
+      imageAds: ['492.jpg'],
+      textAds: ['promo-link.url'],
+      approveAds: true,
+      advertisementDisposition: 'recycle_bin'
+    });
+
+    await fs.rm(f.creatorInbox, { recursive: true, force: true });
+    await fs.rm(f.creatorInbox, { recursive: true, force: true });
+    await fs.rm(path.join(f.item.targetPath, '492.jpg'), { force: true });
+    await fs.rm(path.join(f.item.targetPath, 'promo-link.url'), { force: true });
+
+    // 1. Missing approvedAds combined with real non-ad drift MUST fail inspect (never waive non-ad drift)!
+    const intruderPath = path.join(f.item.targetPath, 'unexpected-non-ad.jpg');
+    await makeJpeg(intruderPath);
+    const cDrift = await f.post('/sessions', {
+      creatorId: f.creatorId,
+      target: { kind: 'admission', planId: f.plan.planId, itemKey: f.item.key },
+      requestKey: 'p28-combined-drift'
+    });
+    const sDrift = cDrift.body.sessionId as string;
+    await f.web.wait(sDrift);
+    expect(f.web.get(sDrift).status).toBe('failed');
+    await fs.rm(intruderPath, { force: true });
+
+    // 2. Refresh cleanly -> retain_original on decode_failed + confirm missing recycle_bin approvedAds (.jpg + .url)!
+    const refRes = await f.post(`/sessions/${sDrift}/refresh`, { requestKey: 'p28-refresh-ok' });
+    expect(refRes.status).toBe(202);
+    await f.web.wait(sDrift);
+    const ready = f.web.get(sDrift);
+    expect(ready.status).toBe('ready');
+    expect((ready.missingApprovedAds ?? []).map((a) => a.relativePath).sort()).toEqual(['492.jpg', 'promo-link.url']);
+
+    // 3. Test pure archive_catalog_work_decisions side effect lock: fail scan AFTER decisions are written with 0 file moves!
+    const { scannerService } = await import('../src/services/scanner-service.js');
+    const scanFail = vi
+      .spyOn(scannerService, 'scanCosCreators')
+      .mockRejectedValueOnce(new Error('Synthetic scan error after decision-only write'));
+    const execRes = await f.post(`/sessions/${sDrift}/execute`, {
+      requestKey: 'p28-exec-retain-original',
+      confirmed: true,
+      missingApprovedAdsConfirmed: true,
+      acknowledgedMissingApprovedAds: ['492.jpg', 'promo-link.url'],
+      note: 'D01 真实分支：retain_original + recycle_bin 缺失广告',
+      choices: [{ relativePath: '坏图.jpg', action: 'retain_original', reason: 'decode_failed' }]
+    });
+    expect(execRes.status).toBe(202);
+    await f.web.wait(sDrift);
+    scanFail.mockRestore();
+
+    const afterDecisionFail = f.web.get(sDrift);
+    expect(afterDecisionFail.status).toBe('failed');
+    expect(
+      f.db.prepare('SELECT COUNT(*) AS n FROM local_review_web_file_actions WHERE session_id = ?').get(sDrift)!.n
+    ).toBe(0);
+    // Pure DB decision side effect MUST still lock canRefresh=false and block refresh (409)!
+    expect(afterDecisionFail.canRefresh).toBe(false);
+    expect((await f.post(`/sessions/${sDrift}/refresh`, { requestKey: 'p28-blocked-refresh' })).status).toBe(409);
+
+    // Retry completes the original decision cleanly!
+    const retryRes = await f.post(`/sessions/${sDrift}/retry`, { requestKey: 'p28-retry-finish' });
+    expect(retryRes.status).toBe(202);
+    await f.web.wait(sDrift);
+    expect(f.web.get(sDrift).status, f.web.get(sDrift).error ?? '').toBe('completed');
   });
 });
