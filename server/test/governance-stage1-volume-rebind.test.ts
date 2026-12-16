@@ -763,7 +763,31 @@ describe.sequential('Governance Stage 1 Track 3: G02 (Offline Pending-Deletion R
       expect(preWithTraversal.canCommit).toBe(false);
       await fs.writeFile(journalFull, originalJournalRaw);
 
-      // P1-3: Valid offline pending-deletion recovery commit MUST perform ZERO .jpg lstatSync calls inside BEGIN IMMEDIATE!
+      // P1-3: Valid offline pending-deletion recovery commit MUST perform ZERO lstatSync calls on
+      // quarantined files under files/<opId>/ AND ZERO lstatSync calls on .moved markers inside BEGIN IMMEDIATE!
+      const parsedOriginalJournal = JSON.parse(originalJournalRaw) as { operationId: string };
+      const opQuarantineDir = path.join(movedVol2, '.foldergram-delete-quarantine', 'files', parsedOriginalJournal.operationId);
+      const existingQuarantinedChildren = await fs.readdir(opQuarantineDir);
+      expect(existingQuarantinedChildren.length).toBeGreaterThan(0);
+      const existingJournalEntries = await fs.readdir(journalsDir);
+      expect(existingJournalEntries.some((name) => name.endsWith('.moved'))).toBe(true);
+
+      // On case-sensitive POSIX filesystems (Linux), an uppercase-UUID sibling directory under files/
+      // must NOT bypass P2-10 orphan detection by case-folding to a lowercase journal operationId.
+      if (process.platform !== 'win32') {
+        const upperOpId = parsedOriginalJournal.operationId.toUpperCase();
+        if (upperOpId !== parsedOriginalJournal.operationId) {
+          const upperOrphanDir = path.join(movedVol2, '.foldergram-delete-quarantine', 'files', upperOpId);
+          await writeFileEnsuringDir(path.join(upperOrphanDir, 'upper-rogue.jpg'), tinyJpegA);
+          const preWithUpperOrphan = env.preflightVolumeRebind(
+            { volumeId: env.vol2Id, newRootPath: movedVol2, allowPendingDeletionRecovery: true },
+            env.db
+          );
+          expect(preWithUpperOrphan.canCommit).toBe(false);
+          await fs.rm(upperOrphanDir, { recursive: true, force: true });
+        }
+      }
+
       const cleanPre = env.preflightVolumeRebind(
         { volumeId: env.vol2Id, newRootPath: movedVol2, allowPendingDeletionRecovery: true },
         env.db
@@ -771,7 +795,9 @@ describe.sequential('Governance Stage 1 Track 3: G02 (Offline Pending-Deletion R
       expect(cleanPre.canCommit).toBe(true);
 
       let inImmediateTx = false;
-      const mediaLstatsInsideTx: string[] = [];
+      const forbiddenLstatsInsideTx: string[] = [];
+      const quarantineSubpathRe = /[/\\]\.foldergram-delete-quarantine[/\\]files[/\\][^/\\]+[/\\]/i;
+      const moveMarkerRe = /[/\\]\.foldergram-delete-quarantine[/\\]journals[/\\][0-9a-f-]{36}\.\d+\.moved$/i;
       const realExec = env.db.exec.bind(env.db);
       const execSpy = vi.spyOn(env.db, 'exec').mockImplementation((sql: string) => {
         if (/BEGIN IMMEDIATE/i.test(sql)) inImmediateTx = true;
@@ -780,8 +806,9 @@ describe.sequential('Governance Stage 1 Track 3: G02 (Offline Pending-Deletion R
       });
       const realLstat = fsSync.lstatSync.bind(fsSync);
       const lstatSpy = vi.spyOn(fsSync, 'lstatSync').mockImplementation(((p: Parameters<typeof fsSync.lstatSync>[0], opts?: Parameters<typeof fsSync.lstatSync>[1]) => {
-        if (inImmediateTx && /\.jpg$/i.test(String(p))) {
-          mediaLstatsInsideTx.push(String(p));
+        const target = String(p);
+        if (inImmediateTx && (/\.jpg$/i.test(target) || quarantineSubpathRe.test(target) || moveMarkerRe.test(target))) {
+          forbiddenLstatsInsideTx.push(target);
         }
         return realLstat(p, opts);
       }) as typeof fsSync.lstatSync);
@@ -798,7 +825,7 @@ describe.sequential('Governance Stage 1 Track 3: G02 (Offline Pending-Deletion R
         );
         expect(committed.ok).toBe(true);
         expect(committed.deletionRecovery?.hasUnresolvedFailures).toBe(false);
-        expect(mediaLstatsInsideTx).toEqual([]);
+        expect(forbiddenLstatsInsideTx).toEqual([]);
       } finally {
         lstatSpy.mockRestore();
         execSpy.mockRestore();

@@ -247,9 +247,10 @@ export class LocalReviewWebService {
       const data = this.folderState(target, creatorId); title = data.item.displayTitle;
       if (data.state.state !== 'files_verified' || data.state.post_id !== null) reason = '网页文件审核只作用于已移动且尚未完成索引的原项目；不会修改已完成图集。';
     }
-    const previous = this.db.prepare(`SELECT id FROM local_review_web_sessions WHERE target_key=? AND status<>'completed'
-      ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(targetKey(target)) as { id: string } | undefined;
-    return { target, creatorId, title, eligible: reason === null, reason, sessionId: previous?.id ?? null };
+    const latest = this.db.prepare(`SELECT id, status FROM local_review_web_sessions WHERE target_key=?
+      ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(targetKey(target)) as { id: string; status: string } | undefined;
+    const sessionId = latest && latest.status !== 'completed' ? latest.id : null;
+    return { target, creatorId, title, eligible: reason === null, reason, sessionId };
   }
 
   private escapeLikePattern(value: string): string {
