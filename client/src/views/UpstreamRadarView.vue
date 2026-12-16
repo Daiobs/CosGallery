@@ -99,6 +99,16 @@
                 type="button"
                 role="menuitem"
                 class="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left hover:bg-surface-hover disabled:opacity-45"
+                :disabled="busy || !hasConfiguredDomain || overview.length === 0"
+                data-test="force-full-sync-btn"
+                @click="runFullSyncFromMenu"
+              >
+                <span>全量核查全部订阅</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left hover:bg-surface-hover disabled:opacity-45"
                 :disabled="busy"
                 data-test="toggle-config-btn"
                 @click="openConfigModal"
@@ -177,6 +187,25 @@
         </span>
       </div>
 
+      <div
+        v-if="hasPersistentPartialSyncAlert"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+        role="alert"
+        data-test="radar-partial-sync-alert"
+      >
+        <span>
+          {{ activeSource?.lastSyncError || '上次增量同步未完整完成，游标未前推，请执行一次全量核查以防漏检。' }}
+        </span>
+        <button
+          type="button"
+          class="btn-ghost shrink-0 border-amber-500/40 px-2.5 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-500/15 dark:text-amber-100"
+          :disabled="busy || !hasConfiguredDomain || overview.length === 0"
+          data-test="partial-alert-full-sync-btn"
+          @click="runSync({ force: true })"
+        >
+          {{ syncing ? '正在全量核查...' : '全量核查全部订阅' }}
+        </button>
+      </div>
       <div
         v-if="notice"
         class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
@@ -498,6 +527,11 @@ const error = ref('');
 
 const activeSource = computed(() => sources.value.find((s) => s.source === selectedSource.value) ?? sources.value[0] ?? null);
 const hasConfiguredDomain = computed(() => Boolean(activeSource.value && activeSource.value.mirrorDomains.length > 0));
+const hasPersistentPartialSyncAlert = computed(() => {
+  const src = activeSource.value;
+  if (!src) return false;
+  return src.lastSyncStatus === 'partial' || (src.lastSyncStatus === 'circuit_open' && Boolean(src.lastSyncError));
+});
 const busy = computed(
   () => loading.value || syncing.value || scanningIndex.value || confirming.value || backlogLoading.value || backlogWorking.value
 );
@@ -976,6 +1010,11 @@ async function commitColdStartSelections(bindings: ColdStartBindingSubmission[])
   } finally {
     loading.value = false;
   }
+}
+
+function runFullSyncFromMenu() {
+  showMaintenanceMenu.value = false;
+  void runSync({ force: true });
 }
 
 async function runSync(options: { creatorId?: number; force?: boolean } = {}) {

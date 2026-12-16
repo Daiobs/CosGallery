@@ -1,9 +1,11 @@
+import { defineComponent, onMounted } from 'vue';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import { createPinia, setActivePinia } from 'pinia';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.vue';
 import { fetchFolders } from './api/gallery';
+import * as storyboardModule from './composables/useVideoStoryboard';
 import type { AppStatus, FolderSummary } from './types/api';
 import { useAppStore } from './stores/app';
 import { useAuthStore } from './stores/auth';
@@ -82,5 +84,91 @@ describe('protected initial hydration versus business invalidation', () => {
     await flushPromises();
     expect(fetchFolders).toHaveBeenCalledTimes(2);
     expect(useFoldersStore().items).toEqual([]);
+  });
+
+  it('Post-PR71 P2-06 + M-06 + E05: remounts stuck gallery routes once on isLibraryUnavailable true -> false, preserves /settings & /creator-admission, and clears storyboard cache on scan completion & protected reset', async () => {
+    const app = useAppStore();
+    const auth = useAuthStore();
+    vi.spyOn(app, 'fetchStats').mockImplementation(async () => {
+      app.stats = { folders: 0, indexedPosts: 0, storage: { available: false }, scan: { lastCompletedScan: { id: 1 } } } as AppStatus;
+    });
+    vi.mocked(fetchFolders).mockResolvedValue([]);
+    const clearStoryboardSpy = vi.spyOn(storyboardModule, 'clearVideoStoryboardCache');
+
+    let galleryMounts = 0;
+    let galleryLoads = 0;
+    let settingsMounts = 0;
+    const GalleryStub = defineComponent({
+      setup() {
+        onMounted(() => {
+          galleryMounts += 1;
+          if (!app.isLibraryUnavailable) {
+            galleryLoads += 1;
+          }
+        });
+        return {};
+      },
+      template: '<div data-test="gallery-stub" />'
+    });
+    const SettingsStub = defineComponent({
+      setup() {
+        onMounted(() => {
+          settingsMounts += 1;
+        });
+        return {};
+      },
+      template: '<div data-test="settings-stub" />'
+    });
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/reels', name: 'reels', component: GalleryStub },
+        { path: '/settings', name: 'settings', component: SettingsStub }
+      ]
+    });
+    await router.push('/reels');
+
+    mount(App, {
+      global: {
+        plugins: [router],
+        stubs: { AppShell: { template: '<main><slot /></main>' }, AdminUnlockDialog: true }
+      }
+    });
+    await flushPromises();
+
+    // Initial hydration with unavailable storage mounts once, loads 0 times, does NOT spuriously clear storyboard cache
+    expect(galleryMounts).toBe(1);
+    expect(galleryLoads).toBe(0);
+    expect(clearStoryboardSpy).toHaveBeenCalledTimes(0);
+
+    // Storage recovers online (true -> false): gallery route remounts cleanly ONCE and loads ONCE, storyboard cache cleared
+    app.stats = stats(1, 1);
+    await flushPromises();
+    expect(galleryMounts).toBe(2);
+    expect(galleryLoads).toBe(1);
+    expect(clearStoryboardSpy).toHaveBeenCalledTimes(1);
+
+    // Subsequent scan completion (scan id 1 -> 2) clears storyboard cache (E05) without remounting gallery route
+    app.stats = stats(1, 2);
+    await flushPromises();
+    expect(galleryMounts).toBe(2);
+    expect(clearStoryboardSpy).toHaveBeenCalledTimes(2);
+
+    // Stateful /settings route MUST NOT be remounted across isLibraryUnavailable true -> false!
+    await router.push('/settings');
+    await flushPromises();
+    expect(settingsMounts).toBe(1);
+    app.stats = { folders: 0, indexedPosts: 0, storage: { available: false }, scan: { lastCompletedScan: { id: 2 } } } as AppStatus;
+    await flushPromises();
+    app.stats = stats(1, 2);
+    await flushPromises();
+    expect(settingsMounts).toBe(1);
+
+    // Losing access calls resetProtectedState() which also clears storyboard cache (E05)
+    clearStoryboardSpy.mockClear();
+    auth.$patch({ enabled: true, accessMode: 'private', authenticated: false });
+    await flushPromises();
+    expect(clearStoryboardSpy).toHaveBeenCalledTimes(1);
   });
 });

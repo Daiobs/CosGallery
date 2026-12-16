@@ -578,6 +578,9 @@ function handleGlobalWheel(event: WheelEvent) {
 watch(
   () => route.params.id,
   () => {
+    if (appStore.isLibraryUnavailable || !authStore.accessGranted) {
+      return;
+    }
     activateHistorySession();
     const value = getRouteReelId();
     if (pendingDeckRouteId !== null && value === pendingDeckRouteId) {
@@ -591,6 +594,29 @@ watch(
       void openReelsEntry();
     }
   }
+);
+
+watch(
+  () => appStore.isLibraryUnavailable,
+  (unavailable, wasUnavailable) => {
+    if (disposed || wasUnavailable !== true || unavailable !== false || !authStore.accessGranted) {
+      return;
+    }
+    latestRouteRequest += 1;
+    loadingLinkedReel = false;
+    pendingDeckRouteId = null;
+    hasInvalidRouteError = false;
+    isInfoSidebarOpen.value = false;
+    reelsStore.reset();
+    activateHistorySession();
+    const requestedId = getRouteReelId();
+    if (requestedId.length > 0) {
+      void openLinkedReel(requestedId);
+    } else {
+      void openReelsEntry();
+    }
+  },
+  { flush: 'post' }
 );
 
 watch(

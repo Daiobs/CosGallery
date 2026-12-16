@@ -2,8 +2,13 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { schemaSql } from '../src/db/schema.js';
+import { log } from '../src/services/log-service.js';
+import {
+  configureUpstreamRadarSchedulerForTest,
+  triggerUpstreamRadarSchedulerTick
+} from '../src/services/upstream/upstream-scheduler.js';
 import {
   buildCanonicalDeclarationSnapshot,
   detectSubstantiveDeclarationDrift,
@@ -1561,7 +1566,14 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
       let forceFetchCallIndex = 0;
       const radarForce = new UpstreamRadarService(db, {
         dnsLookupImpl: TEST_DNS,
-        fetchImpl: (async () => {
+        fetchImpl: (async (url: string | URL) => {
+          const parsedUrl = new URL(String(url));
+          if (parsedUrl.searchParams.get('per_page') === '1' && parsedUrl.searchParams.get('orderby') === 'modified') {
+            return new Response(
+              JSON.stringify([{ id: 801, modified_gmt: '2026-12-11T00:00:00' }]),
+              { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+            );
+          }
           forceFetchCallIndex += 1;
           if (forceFetchCallIndex === 1) {
             slowForceEntered = true;
@@ -1631,7 +1643,14 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
       let circuitFetchCallIndex = 0;
       const radarCircuit = new UpstreamRadarService(db, {
         dnsLookupImpl: TEST_DNS,
-        fetchImpl: (async () => {
+        fetchImpl: (async (url: string | URL) => {
+          const parsedUrl = new URL(String(url));
+          if (parsedUrl.searchParams.get('per_page') === '1' && parsedUrl.searchParams.get('orderby') === 'modified') {
+            return new Response(
+              JSON.stringify([{ id: 801, modified_gmt: '2026-12-16T00:00:00' }]),
+              { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+            );
+          }
           circuitFetchCallIndex += 1;
           if (circuitFetchCallIndex === 1) {
             circuitEntered = true;
@@ -1743,6 +1762,235 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
           })) as typeof fetch
       });
       await expect(radarPage1Eof.syncSource('ecytt')).rejects.toThrow();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('Post-PR71 P2-01 + P2-02 + M-02: prevents Stage B cursor leapfrog, breaks >500 unsubscribed truncation loop via full sync, and logs scheduler warnings', async () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(schemaSql);
+    try {
+      seedVolume(db, '/lib');
+      seedSource(db, '2026-12-10T00:00:00');
+      db.prepare(
+        `INSERT INTO archive_catalog_creators (id, canonical_name, normalized_name, seed_source, seed_source_creator_id, is_active, created_at, updated_at)
+         VALUES (1, 'Alpha', 'alpha', 'manual', 'alpha-1', 1, ?, ?), (2, 'Beta', 'beta', 'manual', 'beta-2', 1, ?, ?)`
+      ).run(NOW, NOW, NOW, NOW);
+      db.prepare(
+        `INSERT INTO upstream_subscriptions
+         (id, creator_id, source, source_collection_id, wp_post_id, collection_title, last_modified_gmt, last_synced_at, last_sync_status, last_parsed_entry_count, is_active, created_at, updated_at)
+         VALUES
+         (1, 1, 'ecytt', 'post:901', 901, 'Alpha 合集', '2026-12-10T00:00:00', ?, 'ok', 1, 1, ?, ?),
+         (2, 2, 'ecytt', 'post:902', 902, 'Beta 合集', '2026-12-10T00:00:00', ?, 'ok', 1, 1, ?, ?)`
+      ).run(NOW, NOW, NOW, NOW, NOW, NOW);
+
+      // 1. P2-01: Round 1 Stage A covers up to T_A = 10:00:00 (sees post 901),
+      //    while Stage B returns post 901 edited later at 10:05:00.
+      //    Post 902 was edited at 10:02:00 (after Stage A, before 10:05:00).
+      //    Cursor MUST stop at 10:00:00 so Round 2 catches post 902 AND does not regress post 901!
+      let round = 1;
+      const observedModifiedAfter: string[] = [];
+      const radarP201 = new UpstreamRadarService(db, {
+        dnsLookupImpl: TEST_DNS,
+        fetchImpl: (async (input: string | URL) => {
+          const u = new URL(String(input));
+          if (u.searchParams.has('modified_after')) {
+            observedModifiedAfter.push(u.searchParams.get('modified_after')!);
+            if (round === 1) {
+              return new Response(
+                JSON.stringify([{ id: 901, modified_gmt: '2026-12-10T10:00:00', categories: [2] }]),
+                { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+              );
+            }
+            return new Response(
+              JSON.stringify([
+                { id: 901, modified_gmt: '2026-12-10T10:05:00', categories: [2] },
+                { id: 902, modified_gmt: '2026-12-10T10:02:00', categories: [2] }
+              ]),
+              { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+            );
+          }
+          const includeIds = (u.searchParams.get('include') ?? '').split(',').map(Number);
+          const payload = [];
+          if (includeIds.includes(901)) {
+            payload.push({
+              id: 901,
+              modified_gmt: round === 1 ? '2026-12-10T10:05:00' : '2026-12-10T10:00:00',
+              categories: [2],
+              title: { rendered: 'Alpha 合集 [2套]' },
+              content: { rendered: '<blockquote>NO.001 A1 [10P-20MB]<br>NO.002 A2 [10P-20MB]</blockquote>' }
+            });
+          }
+          if (includeIds.includes(902)) {
+            payload.push({
+              id: 902,
+              modified_gmt: '2026-12-10T10:02:00',
+              categories: [2],
+              title: { rendered: 'Beta 合集 [2套]' },
+              content: { rendered: '<blockquote>NO.001 B1 [10P-20MB]<br>NO.002 B2 [10P-20MB]</blockquote>' }
+            });
+          }
+          return new Response(JSON.stringify(payload), {
+            status: 200,
+            headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' }
+          });
+        }) as typeof fetch
+      });
+
+      const r1 = await radarP201.syncSource('ecytt');
+      expect(r1.isComplete).toBe(true);
+      expect(r1.cursorModifiedGmt).toBe('2026-12-10T10:00:00');
+      expect(
+        db.prepare('SELECT last_modified_gmt FROM upstream_subscriptions WHERE id = 1').get()
+      ).toEqual({ last_modified_gmt: '2026-12-10T10:05:00' });
+
+      round = 2;
+      const r2 = await radarP201.syncSource('ecytt');
+      expect(r2.isComplete).toBe(true);
+      // Round 2 queried from 10:00:00 - 60s (NOT 10:05:00 - 60s), catching post 902 without regressing 901!
+      expect(observedModifiedAfter[1]).toBe('2026-12-10T09:59:00.000Z');
+      expect(
+        db.prepare('SELECT last_modified_gmt, last_parsed_entry_count FROM upstream_subscriptions WHERE id = 2').get()
+      ).toEqual({ last_modified_gmt: '2026-12-10T10:02:00', last_parsed_entry_count: 2 });
+      expect(
+        db.prepare('SELECT last_modified_gmt FROM upstream_subscriptions WHERE id = 1').get()
+      ).toEqual({ last_modified_gmt: '2026-12-10T10:05:00' });
+
+      // 2. P2-02 + M-02: >500 unsubscribed edits newer than subscribed posts cause incremental truncation ->
+      //    force:true full sync captures site-wide watermark W = 2026-12-12T18:00:00 -> next ordinary incremental
+      //    queries modified_after = 2026-12-12T17:59:00 and finishes cleanly without re-truncating!
+      const loopAfterQueries: string[] = [];
+      const radarLoop = new UpstreamRadarService(db, {
+        dnsLookupImpl: TEST_DNS,
+        fetchImpl: (async (input: string | URL) => {
+          const u = new URL(String(input));
+          if (u.searchParams.get('per_page') === '1' && u.searchParams.get('orderby') === 'modified') {
+            return new Response(
+              JSON.stringify([{ id: 999999, modified_gmt: '2026-12-12T18:00:00' }]),
+              { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+            );
+          }
+          if (u.searchParams.has('modified_after')) {
+            const after = u.searchParams.get('modified_after')!;
+            loopAfterQueries.push(after);
+            // If cursor is still stuck before 2026-12-12T17:59:00, >500 unsubscribed posts sit in front (6 pages)!
+            if (after < '2026-12-12T17:00:00') {
+              const page = Number(u.searchParams.get('page') ?? '1');
+              const items = Array.from({ length: 100 }, (_, i) => ({
+                id: 50000 + page * 100 + i,
+                modified_gmt: '2026-12-12T18:00:00',
+                categories: [2]
+              }));
+              return new Response(JSON.stringify(items), {
+                status: 200,
+                headers: { 'content-type': 'application/json', 'x-wp-totalpages': '6' }
+              });
+            }
+            return new Response(JSON.stringify([]), {
+              status: 200,
+              headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' }
+            });
+          }
+          return new Response(
+            JSON.stringify([
+              {
+                id: 901,
+                modified_gmt: '2026-12-10T10:05:00',
+                categories: [2],
+                title: { rendered: 'Alpha 合集 [2套]' },
+                content: { rendered: '<blockquote>NO.001 A1 [10P-20MB]<br>NO.002 A2 [10P-20MB]</blockquote>' }
+              },
+              {
+                id: 902,
+                modified_gmt: '2026-12-10T10:02:00',
+                categories: [2],
+                title: { rendered: 'Beta 合集 [2套]' },
+                content: { rendered: '<blockquote>NO.001 B1 [10P-20MB]<br>NO.002 B2 [10P-20MB]</blockquote>' }
+              }
+            ]),
+            { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+          );
+        }) as typeof fetch
+      });
+
+      const truncated = await radarLoop.syncSource('ecytt');
+      expect(truncated.incrementalTruncated).toBe(true);
+      expect(truncated.isComplete).toBe(false);
+      expect(truncated.cursorAdvanced).toBe(false);
+      expect(db.prepare("SELECT last_sync_status, last_sync_error FROM upstream_sources WHERE source = 'ecytt'").get()).toMatchObject({
+        last_sync_status: 'partial'
+      });
+
+      // Full sync captures pre-Stage-B site watermark 2026-12-12T18:00:00 even though subscribed posts are from 2026-12-10!
+      const fullRecovery = await radarLoop.syncSource('ecytt', { force: true });
+      expect(fullRecovery.isComplete).toBe(true);
+      expect(fullRecovery.cursorModifiedGmt).toBe('2026-12-12T18:00:00');
+      expect(fullRecovery.cursorAdvanced).toBe(true);
+      expect(db.prepare("SELECT last_sync_status, last_sync_error FROM upstream_sources WHERE source = 'ecytt'").get()).toEqual({
+        last_sync_status: 'ok',
+        last_sync_error: null
+      });
+
+      // Next ordinary incremental poll starts from 2026-12-12T17:59:00 and completes cleanly with 0 truncation!
+      const afterFull = await radarLoop.syncSource('ecytt');
+      expect(afterFull.incrementalTruncated).toBe(false);
+      expect(afterFull.isComplete).toBe(true);
+      expect(loopAfterQueries.at(-1)).toBe('2026-12-12T17:59:00.000Z');
+
+      // 3. M-02: Scheduler emits log.warn when incremental sync truncates or returns isComplete=false (even with 0 updates)
+      const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => undefined);
+      try {
+        configureUpstreamRadarSchedulerForTest({
+          isDraining: () => false,
+          isWritable: () => true,
+          getSignal: () => new AbortController().signal,
+          createService: () => ({
+            listSources: () => [
+              {
+                source: 'ecytt',
+                adapterKind: 'wordpress-zibll',
+                displayName: 'ecytt',
+                enabled: true,
+                mirrorDomains: ['example.invalid'],
+                activeDomain: 'example.invalid',
+                categorySlugs: ['cosplay-gallery'],
+                excludedCategoryIds: [10],
+                syncIntervalMinutes: 60,
+                cursorModifiedGmt: '2026-12-10T00:00:00',
+                lastSyncedAt: null,
+                lastSyncStatus: 'ok',
+                lastSyncError: null,
+                subscriptionCount: 2,
+                activeEntryCount: 4
+              }
+            ],
+            syncSource: async () => ({
+              source: 'ecytt',
+              resolvedDomain: 'example.invalid',
+              pagesFetched: 5,
+              subscriptionsChecked: 2,
+              updatedCount: 0,
+              unchangedCount: 2,
+              circuitOpenCount: 0,
+              errorCount: 0,
+              cursorModifiedGmt: '2026-12-10T00:00:00',
+              isTargeted: false,
+              incrementalTruncated: true,
+              isComplete: false,
+              cursorAdvanced: false,
+              missingPostIds: [],
+              outcomes: []
+            })
+          })
+        });
+        await triggerUpstreamRadarSchedulerTick();
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        expect(String(warnSpy.mock.calls[0]?.[0] ?? '')).toContain('truncated=true');
+      } finally {
+        warnSpy.mockRestore();
+        configureUpstreamRadarSchedulerForTest();
+      }
     } finally {
       db.close();
     }

@@ -2,7 +2,7 @@ import util from 'node:util';
 
 import { appConfig } from '../config/env.js';
 
-type LogMethod = 'log' | 'error';
+type LogMethod = 'log' | 'warn' | 'error';
 type LogTone = 'info' | 'success' | 'warning' | 'error';
 type TableRow = [label: string, value: unknown];
 
@@ -203,6 +203,9 @@ export const log = {
   },
   info(message: string, meta?: unknown): void {
     write('log', message, meta, 'info');
+  },
+  warn(message: string, meta?: unknown): void {
+    write('warn', message, meta, 'warning');
   },
   error(message: string, meta?: unknown): void {
     write('error', message, meta, 'error');

@@ -9,6 +9,7 @@ import {
   buildExcludedExplicitPrimaryCopyPostIdsSql,
   buildExcludedLegacyPrimaryCopyPostIdsSql
 } from '../src/db/work-visibility-predicate.js';
+import { getGalleryStatistics } from '../src/db/gallery-statistics-repository.js';
 import { ArchiveCatalogPipelineService } from '../src/services/archive-catalog-pipeline-service.js';
 import { CostuanNumberingReconciliationService } from '../src/services/costuan-numbering-reconciliation-service.js';
 import { LocalIngestService } from '../src/services/local-ingest-service.js';
@@ -1360,6 +1361,134 @@ describe('Governance Stage 2 — Module 2: Work Identity & Display Rule Unificat
       } finally {
         db.close();
       }
+    }
+  });
+
+  it('Post-PR71 P2-05: CostuanNumberingReconciliationService blocks adding new placeholder Work when localSourceReuse is review without explicit binding', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(schemaSql);
+    try {
+      seedVolume(db, 1, '/lib', 'primary');
+      seedCreator(db, 1, 'ReviewAddCreator');
+      const colId = Number(
+        db
+          .prepare(
+            `INSERT INTO archive_catalog_collections
+             (creator_id, source, source_collection_id, title, raw_directory_text, metadata_json, observed_at)
+             VALUES (1, 'costuan', 'col-review-add', 'ReviewAddCreator Col', ?, ?, ?)`
+          )
+          .run(
+            [
+              'ReviewAddCreator NO.001 Pending Review Set [20P-40MB]',
+              'ReviewAddCreator NO.002 Clean New Set [15P-30MB]'
+            ].join('\n'),
+            JSON.stringify({
+              localSourceReuse: [
+                {
+                  status: 'review',
+                  sourceOrder: 'NO.001',
+                  localWorkId: 500
+                }
+              ]
+            }),
+            NOW
+          ).lastInsertRowid
+      );
+
+      const svc = new CostuanNumberingReconciliationService(db);
+      const plan = svc.plan({ creatorNames: ['ReviewAddCreator'] });
+
+      // NO.001 (review, no existing source_work, no explicit binding) MUST be blocked and excluded from sourceWorksToAdd!
+      expect(plan.writeGuardIssues).toContainEqual(
+        expect.objectContaining({
+          kind: 'source_work_add',
+          sourceWorkId: 'NO.001',
+          reason: 'source-under-review-blocks-source-add'
+        })
+      );
+      expect(plan.sourceWorksToAdd.map((item) => item.sourceWorkId)).toEqual(['NO.002']);
+
+      // Applying the blocked plan fails closed and creates ZERO placeholder works for NO.001.
+      expect(() => svc.apply({ creatorNames: ['ReviewAddCreator'] })).toThrow(/blocking issue/i);
+      const createdWorks = db
+        .prepare('SELECT id FROM archive_catalog_works WHERE creator_id = 1')
+        .all() as Array<{ id: number }>;
+      expect(createdWorks).toEqual([]);
+
+      // Clearing the review entry (or adding only non-review NO.002) lets legitimate new source works apply cleanly.
+      db.prepare('UPDATE archive_catalog_collections SET raw_directory_text = ?, metadata_json = ? WHERE id = ?').run(
+        'ReviewAddCreator NO.002 Clean New Set [15P-30MB]',
+        JSON.stringify({ localSourceReuse: [] }),
+        colId
+      );
+      const applied = svc.apply({ creatorNames: ['ReviewAddCreator'] });
+      expect(applied.applied.sourceWorksAdded).toBe(1);
+      const addedRows = db
+        .prepare("SELECT source_work_id FROM archive_catalog_source_works WHERE collection_id = ?")
+        .all(colId) as Array<{ source_work_id: string }>;
+      expect(addedRows.map((r) => r.source_work_id)).toEqual(['NO.002']);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('Post-PR71 E03: getGalleryStatistics enforces local.volume_id = folder.volume_id on explicit post_id copies in parity with catalog & tag projection', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(schemaSql);
+    try {
+      seedVolume(db, 1, '/lib-v1', 'primary');
+      seedVolume(db, 2, '/lib-v2', 'secondary');
+      seedCreator(db, 1, 'CrossVolCreator');
+      seedFolder(db, 10, 'cross-vol-v1', 'CrossVolCreator', 1);
+      seedFolder(db, 20, 'cross-vol-v2', 'CrossVolCreator-V2', 2);
+
+      // Post 101 lives on Volume 1 (folder 10), Posts 201 & 202 live on Volume 2 (folder 20)
+      seedPostWithImage(db, 101, 10, 'CrossVolCreator/ValidSet', 1001);
+      seedPostWithImage(db, 201, 20, 'CrossVolCreator-V2/DriftedSet', 2001);
+      seedPostWithImage(db, 202, 20, 'CrossVolCreator-V2/DriftedSet2', 2002);
+
+      // Valid local creator folder on Volume 1 matching folder 10 (volume_id=1)
+      seedLocalFolder(db, 100, 1, 10, '/lib-v1', 'CrossVolCreator', { volumeId: 1 });
+      // Cross-volume drifted local creator folder: points to gallery_folder_id=20 (which is on vol 2)
+      // while local.volume_id is mismatched as 1!
+      seedLocalFolder(db, 200, 1, 20, '/lib-v1', 'CrossVolCreator-Drift', { volumeId: 1 });
+
+      // Work 1: explicit primary is a cross-volume mismatched copy (post_id = 201) -> excluded by ALL 3 readers!
+      seedWork(db, 1, 1, 'Drifted Only Work', null);
+      seedLocalWork(db, 11, 200, 1, 'DriftedSet', 'CrossVolCreator-V2/DriftedSet', { postId: 201 });
+      db.prepare('UPDATE archive_catalog_works SET primary_local_work_id = 11 WHERE id = 1').run();
+
+      // Work 2: valid explicit primary copy (post 101) -> indexed and counted by ALL 3 readers!
+      seedWork(db, 2, 1, 'Valid Explicit Primary Work', null);
+      seedLocalWork(db, 21, 100, 2, 'ValidSet', 'CrossVolCreator/ValidSet', { postId: 101 });
+      db.prepare('UPDATE archive_catalog_works SET primary_local_work_id = 21 WHERE id = 2').run();
+
+      // Work 3: primary_local_work_id IS NULL, 1 valid copy (post 102) + 1 cross-volume drifted copy (post 202) ->
+      // cross-volume copy must NOT inflate viable_copy_count to 2 and shadow the sole valid copy!
+      seedPostWithImage(db, 102, 10, 'CrossVolCreator/ValidSoleSet', 1002);
+      seedWork(db, 3, 1, 'Valid Sole Plus Drift Work', null);
+      seedLocalWork(db, 31, 100, 3, 'ValidSoleSet', 'CrossVolCreator/ValidSoleSet', { postId: 102 });
+      seedLocalWork(db, 32, 200, 3, 'DriftedSet2', 'CrossVolCreator-V2/DriftedSet2', { postId: 202 });
+
+      const stats = getGalleryStatistics(db);
+      const projection = getVisibleWorkPostProjection(db);
+      const catalogSnapshot = new ResourceCatalogBuilder(db).generate(1);
+      const catalogWork1 = catalogSnapshot.page.items.find((item) => item.workId === 1);
+      const catalogWork2 = catalogSnapshot.page.items.find((item) => item.workId === 2);
+
+      // Work 1 (cross-volume mismatched explicit copy) is excluded by ALL 3 readers;
+      // Work 2 is indexed by ALL 3 readers; Work 3 is counted via sole valid copy by both stats & tag projection.
+      expect(catalogWork1?.localState).toBe('unarranged');
+      expect(catalogWork1?.primaryPostId).toBeNull();
+      expect(catalogWork2?.localState).toBe('indexed');
+      expect(catalogWork2?.primaryPostId).toBe(101);
+      expect(projection.postToWork.get(201)).toBeUndefined();
+      expect(projection.postToWork.get(202)).toBeUndefined();
+      expect(projection.postToWork.get(101)?.workId).toBe(2);
+      expect(projection.postToWork.get(102)?.workId).toBe(3);
+      expect(stats).toEqual({ creators: 1, works: 2, photos: 2 });
+    } finally {
+      db.close();
     }
   });
 });

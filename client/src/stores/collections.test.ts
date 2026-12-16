@@ -1255,4 +1255,116 @@ describe('collections store', () => {
     expect(store.error).toBeNull();
     expect(store.collectionError).toBeNull();
   });
+
+  it('Post-PR71 P2-03 + M-04: deleting unrelated B preserves rollback/error and post-save refresh for A, deleting A does not resurrect A, and mode switch isolates createAndAdd/changeCollectionMembership', async () => {
+    const saved = createCollection('saved', 'Saved', true);
+    const alpha = createCollection('alpha', 'Alpha');
+    fetchCollectionsMock.mockResolvedValue({ items: [saved, alpha] });
+
+    const store = useCollectionsStore();
+    await store.initialize();
+
+    // 1. Delete unrelated post B (202) while saveImage(A=101) is in flight -> failure MUST roll back saved/bookmarked AND return error
+    let rejectSaveA!: (error: Error) => void;
+    saveImageMock.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectSaveA = reject; }));
+    const failSavePromise = store.toggleDefaultSave({ ...createFeedItem(101), isSaved: false });
+    await vi.waitFor(() => expect(rejectSaveA).toBeTypeOf('function'));
+    expect(store.isSaved(101)).toBe(true);
+    expect(store.isBookmarked(101)).toBe(true);
+
+    await store.refreshAfterLibraryMutation({ removedPostIds: [202] });
+    rejectSaveA(new Error('save-failed-during-delete-b'));
+    const errorReturned = await failSavePromise;
+    expect(errorReturned).toBe('save-failed-during-delete-b');
+    expect(store.isSaved(101)).toBe(false);
+    expect(store.isBookmarked(101)).toBe(false);
+
+    // 2. Delete unrelated post B (202) while saveImage(A=101) succeeds -> MUST still trigger refreshAfterMembershipChange(101)
+    let resolveSaveA!: () => void;
+    saveImageMock.mockImplementationOnce(() => new Promise((resolve) => { resolveSaveA = () => resolve({ ok: true, id: 101, isSaved: true }); }));
+    fetchImageCollectionsMock.mockResolvedValueOnce({
+      imageId: 101,
+      isSaved: true,
+      items: [{ ...saved, containsImage: true }, { ...alpha, containsImage: false }]
+    });
+    const okSavePromise = store.toggleDefaultSave({ ...createFeedItem(101), isSaved: false });
+    await vi.waitFor(() => expect(resolveSaveA).toBeTypeOf('function'));
+    await store.refreshAfterLibraryMutation({ removedPostIds: [202] });
+    fetchCollectionsMock.mockClear();
+    fetchImageCollectionsMock.mockClear();
+    resolveSaveA();
+    await okSavePromise;
+    expect(fetchCollectionsMock).toHaveBeenCalledTimes(1);
+    expect(fetchImageCollectionsMock).toHaveBeenCalledWith(101);
+    expect(store.isSaved(101)).toBe(true);
+
+    // 3. Delete A (101) ITSELF while unsaveImage(101) rejects -> MUST NOT resurrect savedStateByImageId[101] or set stale error
+    let rejectUnsaveA!: (error: Error) => void;
+    unsaveImageMock.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectUnsaveA = reject; }));
+    const unsavePromise = store.toggleDefaultSave({ ...createFeedItem(101), isSaved: true });
+    await vi.waitFor(() => expect(rejectUnsaveA).toBeTypeOf('function'));
+    await store.refreshAfterLibraryMutation({ removedPostIds: [101] });
+    rejectUnsaveA(new Error('404 not found'));
+    const unsaveResult = await unsavePromise;
+    expect(unsaveResult).toBeUndefined();
+    expect(store.isSaved(101)).toBe(false);
+    expect(store.isBookmarked(101)).toBe(false);
+    expect(store.error).toBeNull();
+
+    // 4. M-04: createAndAdd in shared mode interrupted by logout/switch to local mode ->
+    //    NEVER injects old shared collection into local items/localStorage or pollutes local error!
+    let resolveCreateShared!: (value: { collection: CollectionSummary }) => void;
+    createCollectionMock.mockImplementationOnce(() => new Promise((resolve) => { resolveCreateShared = resolve; }));
+    const createPromise = store.createAndAdd('Secret Admin Set', { ...createFeedItem(105), isSaved: false });
+    await vi.waitFor(() => expect(resolveCreateShared).toBeTypeOf('function'));
+
+    useLocalCollectionsMode();
+    store.resetForRebuild();
+    await store.initialize();
+    const localBefore = window.localStorage.getItem('foldergram-local-collections-v1');
+
+    resolveCreateShared({ collection: createCollection('secret-admin-set', 'Secret Admin Set') });
+    await createPromise;
+
+    expect(store.mode).toBe('local');
+    expect(store.items.some((c) => c.slug === 'secret-admin-set')).toBe(false);
+    expect(window.localStorage.getItem('foldergram-local-collections-v1')).toBe(localBefore);
+    expect(store.error).toBeNull();
+    expect(addImageToCollectionMock).not.toHaveBeenCalled();
+
+    // 5. M-04: changeCollectionMembership rejection after mode switch does NOT pollute new mode store.error
+    useAuthStore().$patch({
+      role: 'admin',
+      likesMode: 'shared',
+      capabilities: {
+        canManageLibrary: true,
+        canDeleteMedia: true,
+        canAccessSettings: true,
+        canUseSharedLikes: true,
+        canUseLocalFavorites: false,
+        canUseSharedCollections: true,
+        canUseLocalCollections: false
+      }
+    });
+    store.resetForRebuild();
+    await store.initialize();
+    fetchImageCollectionsMock.mockResolvedValueOnce({
+      imageId: 106,
+      isSaved: false,
+      items: [{ ...saved, containsImage: false }, { ...alpha, containsImage: false }]
+    });
+    let rejectAdd!: (error: Error) => void;
+    addImageToCollectionMock.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectAdd = reject; }));
+    const toggleMemberPromise = store.toggleCollectionMembership('alpha', { ...createFeedItem(106), isSaved: false });
+    await vi.waitFor(() => expect(rejectAdd).toBeTypeOf('function'));
+
+    useLocalCollectionsMode();
+    store.resetForRebuild();
+    await store.initialize();
+
+    rejectAdd(new Error('stale-shared-add-error'));
+    await toggleMemberPromise;
+    expect(store.mode).toBe('local');
+    expect(store.error).toBeNull();
+  });
 });

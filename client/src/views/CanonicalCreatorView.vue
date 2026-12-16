@@ -244,6 +244,13 @@ watch(() => [props.creatorId, reading.generation] as const, async ([id]) => {
 onMounted(() => {
   void likesStore.initialize();
 });
+watch(
+  () => reading.lastCaptionUpdate,
+  (update) => {
+    if (!update || !items.value.some((item) => item.id === update.id)) return;
+    items.value = items.value.map((item) => (item.id === update.id ? markRaw({ ...item, caption: update.caption }) : item));
+  }
+);
 watch([() => route.name, creator, likesReady, hasLikesTab, activeTab], redirectInvalidLikesTab, { immediate: true });
 onBeforeRouteLeave(save);
 onBeforeUnmount(() => { loadToken += 1; });

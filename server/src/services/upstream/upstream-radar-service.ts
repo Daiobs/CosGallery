@@ -2174,7 +2174,8 @@ export class UpstreamRadarService {
       fetched = await adapter.fetchModifiedPosts(this.buildAdapterContext(config, options.signal), {
         cursorModifiedGmt: useCursor,
         includePostIds,
-        subscribedPostModifiedMap
+        subscribedPostModifiedMap,
+        captureSiteWatermark: !isTargeted && !useCursor
       });
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
@@ -2542,7 +2543,9 @@ export class UpstreamRadarService {
           ? '上游增量变更超过单次安全页数上限（500 篇），本次仅完成部分同步；游标未前推，请执行全量同步以防漏检。'
           : missingPostIdSet.size > 0
             ? `有 ${missingPostIdSet.size} 篇订阅合集未返回正文，游标未前推。`
-            : null;
+            : !isComplete
+              ? '本次同步未完整完成，游标未前推，请执行全量检查确认。'
+              : null;
 
         this.db
           .prepare(

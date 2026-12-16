@@ -832,4 +832,96 @@ describe.sequential('Governance Stage 1 Track 3: G02 (Offline Pending-Deletion R
       }
     });
   });
+
+  describe('Post-PR71 E04 + M-05(rebind): in-flight upstream_unpack_jobs block volume and creator rebind', () => {
+    it('blocks primary volume rebind preflight & commit TOCTOU and creator-level volume rebind while upstream_unpack_jobs is unpacking', async () => {
+      const env = await initTwoVolumeEnv();
+      const { CreatorVolumeRebindService } = await import('../src/services/creator-volume-rebind-service.js');
+      const now = new Date().toISOString();
+
+      // Seed a canonical creator linked to the primary volume's SeedPrimaryCreator folder
+      const primaryFolder = env.db
+        .prepare("SELECT id, folder_path FROM folders WHERE volume_id = 1 AND folder_path = 'SeedPrimaryCreator'")
+        .get() as { id: number; folder_path: string };
+      expect(primaryFolder).toBeTruthy();
+
+      const creatorId = Number(
+        env.db
+          .prepare(
+            `INSERT INTO archive_catalog_creators (canonical_name, normalized_name, seed_source, seed_source_creator_id, is_active, created_at, updated_at)
+             VALUES ('SeedPrimaryCreator', 'seedprimarycreator', 'manual', 'seed-primary-1', 1, ?, ?)`
+          )
+          .run(now, now).lastInsertRowid
+      );
+      env.db
+        .prepare(
+          `INSERT INTO archive_catalog_local_creator_folders
+           (volume_id, creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, is_active, scanned_at, created_at, updated_at)
+           VALUES (1, ?, ?, ?, 'SeedPrimaryCreator', ?, 'SeedPrimaryCreator', 'matched', 1, ?, ?, ?)`
+        )
+        .run(
+          creatorId,
+          primaryFolder.id,
+          env.dirs.GALLERY_ROOT,
+          path.join(env.dirs.GALLERY_ROOT, 'SeedPrimaryCreator'),
+          now,
+          now,
+          now
+        );
+
+      // Copy primary volume to a valid moved location for rebind preflight/commit testing
+      const movedVol1 = path.join(root, 'vol-1-moved');
+      await fs.cp(env.dirs.GALLERY_ROOT, movedVol1, { recursive: true });
+
+      // 1. While idle, preflight succeeds and gives a valid planDigest
+      const idlePreflight = env.preflightVolumeRebind({ volumeId: 1, newRootPath: movedVol1 }, env.db);
+      expect(idlePreflight.canCommit).toBe(true);
+      expect(idlePreflight.blockers).toEqual([]);
+
+      // 2. Insert an active 'unpacking' job -> commit TOCTOU MUST reject with 409!
+      const unpackJobId = Number(
+        env.db
+          .prepare(
+            `INSERT INTO upstream_unpack_jobs (
+               creator_id, source, source_archive_path, source_archive_name, source_archive_size,
+               source_archive_mtime, source_archive_sha256, status, cleanup_status, created_at, updated_at
+             ) VALUES (?, 'ecytt', ?, 'active.7z', 64, 1700000000000, 'sha-e04', 'unpacking', 'not_ready', ?, ?)`
+          )
+          .run(creatorId, path.join(root, 'active.7z'), now, now).lastInsertRowid
+      );
+
+      await expect(
+        env.commitVolumeRebind(
+          { volumeId: 1, newRootPath: movedVol1, planDigest: idlePreflight.planDigest },
+          env.db
+        )
+      ).rejects.toMatchObject({ status: 409 });
+
+      // 3. Preflight while 'unpacking' MUST expose ACTIVE_UPSTREAM_UNPACK_JOBS blocker
+      const blockedPreflight = env.preflightVolumeRebind({ volumeId: 1, newRootPath: movedVol1 }, env.db);
+      expect(blockedPreflight.canCommit).toBe(false);
+      expect(blockedPreflight.blockers).toContainEqual(
+        expect.objectContaining({ code: 'ACTIVE_UPSTREAM_UNPACK_JOBS', count: 1 })
+      );
+
+      // 4. Creator-level volume rebind preflight MUST also be blocked by CREATOR_HAS_ACTIVE_OPERATIONS!
+      const creatorRebind = new CreatorVolumeRebindService();
+      const blockedCreatorPlan = await creatorRebind.preflight(
+        {
+          creatorFolderId: primaryFolder.id,
+          toVolumeId: env.vol2Id
+        },
+        env.db
+      );
+      expect(blockedCreatorPlan.canCommit).toBe(false);
+      expect(blockedCreatorPlan.blockers).toContainEqual(
+        expect.objectContaining({ code: 'CREATOR_HAS_ACTIVE_OPERATIONS' })
+      );
+
+      // 5. Once unpack transitions to 'unpacked' (no longer active), volume rebind preflight unblocks cleanly!
+      env.db.prepare("UPDATE upstream_unpack_jobs SET status = 'unpacked' WHERE id = ?").run(unpackJobId);
+      const unblockedPreflight = env.preflightVolumeRebind({ volumeId: 1, newRootPath: movedVol1 }, env.db);
+      expect(unblockedPreflight.canCommit).toBe(true);
+    });
+  });
 });

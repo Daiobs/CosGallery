@@ -151,7 +151,6 @@ export const useFoldersStore = defineStore('folders', {
     },
 
     updateImageCaption(id: number, caption: string | null) {
-      useCreatorReadingStore().invalidate();
       this.currentImages = updateCaptionInItems(this.currentImages, id, caption);
     },
 

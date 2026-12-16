@@ -50,6 +50,7 @@ interface CollectionsState {
   loading: boolean;
   error: string | null;
   initialized: boolean;
+  sessionGeneration: number;
   stateGeneration: number;
   initializeRequestToken: number;
   currentCollectionSlug: string | null;
@@ -70,6 +71,46 @@ const inFlightInitializations = new WeakMap<
   object,
   { token: number; mode: CollectionsMode; promise: Promise<void> }
 >();
+
+interface CollectionsMutationRuntime {
+  broadInvalidationEpoch: number;
+  removedImageEpochs: Map<number, number>;
+  pendingImageOwners: Map<number, symbol>;
+  pendingKeyOwners: Map<string, symbol>;
+}
+
+const collectionsRuntimeByState = new WeakMap<CollectionsState, CollectionsMutationRuntime>();
+
+function getCollectionsRuntime(state: CollectionsState): CollectionsMutationRuntime {
+  let runtime = collectionsRuntimeByState.get(state);
+  if (!runtime) {
+    runtime = {
+      broadInvalidationEpoch: 0,
+      removedImageEpochs: new Map(),
+      pendingImageOwners: new Map(),
+      pendingKeyOwners: new Map()
+    };
+    collectionsRuntimeByState.set(state, runtime);
+  }
+  return runtime;
+}
+
+function isItemMutationValid(
+  state: CollectionsState,
+  expectedSessionGeneration: number,
+  expectedMode: CollectionsMode,
+  itemId: number,
+  expectedBroadEpoch: number,
+  expectedItemRemovedEpoch: number
+): boolean {
+  const runtime = getCollectionsRuntime(state);
+  return (
+    state.sessionGeneration === expectedSessionGeneration &&
+    state.mode === expectedMode &&
+    runtime.broadInvalidationEpoch === expectedBroadEpoch &&
+    (runtime.removedImageEpochs.get(itemId) ?? 0) === expectedItemRemovedEpoch
+  );
+}
 
 function nowIso() {
   return new Date().toISOString();
@@ -273,7 +314,8 @@ function getCollectionMode(): CollectionsMode {
 }
 
 type MembershipMutationStore = Pick<CollectionsState,
-  'mode' | 'stateGeneration' | 'items' | 'error' | 'membershipByImageId' | 'membershipRefreshRequired' | 'savedStateByImageId' | 'pendingCollectionKeys'> & {
+  'mode' | 'initialized' | 'sessionGeneration' | 'stateGeneration' | 'items' | 'error' | 'membershipByImageId' | 'membershipRefreshRequired' | 'savedStateByImageId' | 'pendingCollectionKeys'> & {
+  $state: CollectionsState;
   initialize(): Promise<void>;
   fetchMembership(imageId: number): Promise<ImageCollectionsPayload>;
   setSavedState(imageId: number, saved: boolean): void;
@@ -286,17 +328,43 @@ class MembershipRefreshError extends Error {}
 // Both callers hold the media lock for their whole operation. In particular,
 // createAndAdd must not release it between creating a collection and adding media.
 async function changeCollectionMembership(store: MembershipMutationStore, collectionSlug: string, item: FeedItem, forceAdd: boolean) {
+  const authStore = useAuthStore();
+  const targetMode = getCollectionMode();
+  const wasInitialized = store.initialized;
+  const preInitSessionGeneration = store.sessionGeneration;
+  const runtime = getCollectionsRuntime(store.$state);
+  const initialBroadEpoch = runtime.broadInvalidationEpoch;
+  const initialItemRemovedEpoch = runtime.removedImageEpochs.get(item.id) ?? 0;
+
   const key = `${collectionSlug}:${item.id}`;
+  const keyOwner = Symbol('changeCollectionMembership');
+  runtime.pendingKeyOwners.set(key, keyOwner);
   store.pendingCollectionKeys.push(key);
   let committed = false;
+  let sessionGeneration = preInitSessionGeneration;
+  let expectedMode: CollectionsMode = targetMode;
+  let broadEpoch = initialBroadEpoch;
+  let itemRemovedEpoch = initialItemRemovedEpoch;
   try {
     await store.initialize();
-    const generation = store.stateGeneration;
-    const expectedMode = store.mode;
+    if (
+      (!authStore.canUseSharedCollections && !authStore.canUseLocalCollections) ||
+      store.mode !== targetMode ||
+      getCollectionMode() !== targetMode ||
+      (wasInitialized && store.sessionGeneration !== preInitSessionGeneration) ||
+      runtime.broadInvalidationEpoch !== initialBroadEpoch ||
+      (runtime.removedImageEpochs.get(item.id) ?? 0) !== initialItemRemovedEpoch
+    ) {
+      return;
+    }
+    sessionGeneration = store.sessionGeneration;
+    expectedMode = store.mode;
+    broadEpoch = runtime.broadInvalidationEpoch;
+    itemRemovedEpoch = runtime.removedImageEpochs.get(item.id) ?? 0;
     // Resolve an earlier successful write with an uncertain readback before
     // deciding whether an ordinary toggle should add or remove the item.
     const membership = await store.fetchMembership(item.id);
-    if (generation !== store.stateGeneration || store.mode !== expectedMode) {
+    if (!isItemMutationValid(store.$state, sessionGeneration, expectedMode, item.id, broadEpoch, itemRemovedEpoch)) {
       return;
     }
     const containsImage = membership.items.find(entry => entry.slug === collectionSlug)?.containsImage === true;
@@ -308,14 +376,14 @@ async function changeCollectionMembership(store: MembershipMutationStore, collec
       const result = shouldAdd
         ? await addImageToCollection(collectionSlug, item.id)
         : await removeImageFromCollection(collectionSlug, item.id);
-      if (generation !== store.stateGeneration || store.mode !== expectedMode) {
+      if (!isItemMutationValid(store.$state, sessionGeneration, expectedMode, item.id, broadEpoch, itemRemovedEpoch)) {
         return;
       }
       if (typeof result?.isSaved === 'boolean') store.setSavedState(item.id, result.isSaved);
     }
 
     committed = true;
-    if (generation !== store.stateGeneration || store.mode !== expectedMode) {
+    if (!isItemMutationValid(store.$state, sessionGeneration, expectedMode, item.id, broadEpoch, itemRemovedEpoch)) {
       return;
     }
     const entries = membership.items.map(entry => ({
@@ -328,13 +396,19 @@ async function changeCollectionMembership(store: MembershipMutationStore, collec
     if (!store.membershipRefreshRequired.includes(item.id)) store.membershipRefreshRequired.push(item.id);
     await store.refreshAfterMembershipChange(item.id);
   } catch (error) {
+    if (!isItemMutationValid(store.$state, sessionGeneration, expectedMode, item.id, broadEpoch, itemRemovedEpoch)) {
+      return;
+    }
     const mutationError = committed
       ? new MembershipRefreshError(i18n.global.t('collections.bookmark.errors.refreshAfterSave'))
       : error instanceof Error ? error : new Error(i18n.global.t('collections.detail.edit.updateError'));
     store.error = mutationError.message;
     throw mutationError;
   } finally {
-    store.pendingCollectionKeys = store.pendingCollectionKeys.filter(entry => entry !== key);
+    if (runtime.pendingKeyOwners.get(key) === keyOwner) {
+      runtime.pendingKeyOwners.delete(key);
+      store.pendingCollectionKeys = store.pendingCollectionKeys.filter(entry => entry !== key);
+    }
   }
 }
 
@@ -351,6 +425,7 @@ export const useCollectionsStore = defineStore('collections', {
     loading: false,
     error: null,
     initialized: false,
+    sessionGeneration: 0,
     stateGeneration: 0,
     initializeRequestToken: 0,
     currentCollectionSlug: null,
@@ -420,7 +495,13 @@ export const useCollectionsStore = defineStore('collections', {
     },
 
     resetForRebuild() {
+      const runtime = getCollectionsRuntime(this.$state);
       inFlightInitializations.delete(this.$state);
+      runtime.broadInvalidationEpoch += 1;
+      runtime.removedImageEpochs.clear();
+      runtime.pendingImageOwners.clear();
+      runtime.pendingKeyOwners.clear();
+      this.sessionGeneration += 1;
       this.stateGeneration += 1;
       this.initializeRequestToken += 1;
       this.currentCollectionRequestToken += 1;
@@ -491,11 +572,18 @@ export const useCollectionsStore = defineStore('collections', {
 
       const initToken = this.initializeRequestToken + 1;
       const previousMode = this.mode;
+      const wasInitialized = this.initialized;
       this.initializeRequestToken = initToken;
       if (previousMode !== mode) {
-        // Synchronously invalidate previous-mode caches and bump stateGeneration BEFORE
+        // Synchronously invalidate previous-mode caches and bump generations BEFORE
         // awaiting network I/O so an error or superseding initialize(true) can never leak
         // local bookmarks into shared mode or let late responses pollute the new session.
+        const runtime = getCollectionsRuntime(this.$state);
+        if (wasInitialized) {
+          runtime.broadInvalidationEpoch += 1;
+        }
+        runtime.removedImageEpochs.clear();
+        this.sessionGeneration += 1;
         this.stateGeneration += 1;
         this.initialized = false;
         this.items = [];
@@ -503,12 +591,24 @@ export const useCollectionsStore = defineStore('collections', {
         this.membershipRefreshRequired = [];
         this.savedStateByImageId = {};
         this.bookmarkedStateByImageId = {};
+        this.currentCollection = null;
+        this.currentImages = [];
+        this.currentPage = 1;
+        this.currentHasMore = true;
+        this.collectionError = null;
+        if (wasInitialized) {
+          runtime.pendingImageOwners.clear();
+          runtime.pendingKeyOwners.clear();
+          this.pendingImageIds = [];
+          this.pendingCollectionKeys = [];
+        }
       }
       this.mode = mode;
       const startGeneration = this.stateGeneration;
       this.loading = true;
       this.error = null;
 
+      let settled = false;
       const initPromise = (async () => {
         try {
           if (mode === 'shared') {
@@ -538,6 +638,7 @@ export const useCollectionsStore = defineStore('collections', {
           }
           this.error = error instanceof Error ? error.message : 'Unable to load collections';
         } finally {
+          settled = true;
           if (inFlightInitializations.get(this.$state)?.token === initToken) {
             inFlightInitializations.delete(this.$state);
           }
@@ -547,11 +648,13 @@ export const useCollectionsStore = defineStore('collections', {
         }
       })();
 
-      inFlightInitializations.set(this.$state, {
-        token: initToken,
-        mode,
-        promise: initPromise
-      });
+      if (!settled) {
+        inFlightInitializations.set(this.$state, {
+          token: initToken,
+          mode,
+          promise: initPromise
+        });
+      }
 
       return initPromise;
     },
@@ -600,16 +703,39 @@ export const useCollectionsStore = defineStore('collections', {
         return;
       }
 
+      const targetMode = getCollectionMode();
+      const wasInitialized = this.initialized;
+      const preInitSessionGeneration = this.sessionGeneration;
+      const runtime = getCollectionsRuntime(this.$state);
+      const initialBroadEpoch = runtime.broadInvalidationEpoch;
+      const initialItemRemovedEpoch = runtime.removedImageEpochs.get(item.id) ?? 0;
+      const lockOwner = Symbol('toggleDefaultSave');
+      runtime.pendingImageOwners.set(item.id, lockOwner);
       this.pendingImageIds.push(item.id);
+
       let wasSaved: boolean | undefined;
       let savedChangeCommitted = false;
-      let generation = this.stateGeneration;
-      let expectedMode = this.mode;
+      let sessionGeneration = preInitSessionGeneration;
+      let expectedMode: CollectionsMode = targetMode;
+      let broadEpoch = initialBroadEpoch;
+      let itemRemovedEpoch = initialItemRemovedEpoch;
 
       try {
         await this.initialize();
-        generation = this.stateGeneration;
+        if (
+          (!authStore.canUseSharedCollections && !authStore.canUseLocalCollections) ||
+          this.mode !== targetMode ||
+          getCollectionMode() !== targetMode ||
+          (wasInitialized && this.sessionGeneration !== preInitSessionGeneration) ||
+          runtime.broadInvalidationEpoch !== initialBroadEpoch ||
+          (runtime.removedImageEpochs.get(item.id) ?? 0) !== initialItemRemovedEpoch
+        ) {
+          return;
+        }
+        sessionGeneration = this.sessionGeneration;
         expectedMode = this.mode;
+        broadEpoch = runtime.broadInvalidationEpoch;
+        itemRemovedEpoch = runtime.removedImageEpochs.get(item.id) ?? 0;
         this.syncSavedState(item);
         wasSaved = this.savedStateByImageId[item.id] === true;
         this.error = null;
@@ -623,13 +749,13 @@ export const useCollectionsStore = defineStore('collections', {
         }
 
         savedChangeCommitted = true;
-        if (generation !== this.stateGeneration || this.mode !== expectedMode) {
+        if (!isItemMutationValid(this.$state, sessionGeneration, expectedMode, item.id, broadEpoch, itemRemovedEpoch)) {
           return;
         }
         if (!this.membershipRefreshRequired.includes(item.id)) this.membershipRefreshRequired.push(item.id);
         await this.refreshAfterMembershipChange(item.id);
       } catch (error) {
-        if (generation !== this.stateGeneration || this.mode !== expectedMode) {
+        if (!isItemMutationValid(this.$state, sessionGeneration, expectedMode, item.id, broadEpoch, itemRemovedEpoch)) {
           return;
         }
         if (!savedChangeCommitted && wasSaved !== undefined) this.setSavedState(item.id, wasSaved);
@@ -638,11 +764,19 @@ export const useCollectionsStore = defineStore('collections', {
           : error instanceof Error ? error.message : i18n.global.t('collections.detail.edit.updateError');
         return this.error;
       } finally {
-        this.pendingImageIds = this.pendingImageIds.filter((id) => id !== item.id);
+        if (runtime.pendingImageOwners.get(item.id) === lockOwner) {
+          runtime.pendingImageOwners.delete(item.id);
+          this.pendingImageIds = this.pendingImageIds.filter((id) => id !== item.id);
+        }
       }
     },
 
     async createAndAdd(name: string, item: FeedItem) {
+      const authStore = useAuthStore();
+      if (!authStore.canUseSharedCollections && !authStore.canUseLocalCollections) {
+        this.resetForRebuild();
+        return;
+      }
       const trimmedName = name.trim();
       if (!trimmedName) {
         throw new Error('Collection name is required.');
@@ -651,16 +785,44 @@ export const useCollectionsStore = defineStore('collections', {
         throw new Error(i18n.global.t('collections.bookmark.errors.busy'));
       }
 
+      const targetMode = getCollectionMode();
+      const wasInitialized = this.initialized;
+      const preInitSessionGeneration = this.sessionGeneration;
+      const runtime = getCollectionsRuntime(this.$state);
+      const initialBroadEpoch = runtime.broadInvalidationEpoch;
+      const initialItemRemovedEpoch = runtime.removedImageEpochs.get(item.id) ?? 0;
+      const lockOwner = Symbol('createAndAdd');
+      runtime.pendingImageOwners.set(item.id, lockOwner);
       this.pendingImageIds.push(item.id);
       this.error = null;
+
       let created: CollectionSummary | undefined;
+      let sessionGeneration = preInitSessionGeneration;
+      let expectedMode: CollectionsMode = targetMode;
+      let broadEpoch = initialBroadEpoch;
+      let itemRemovedEpoch = initialItemRemovedEpoch;
       try {
         await this.initialize();
+        if (
+          (!authStore.canUseSharedCollections && !authStore.canUseLocalCollections) ||
+          this.mode !== targetMode ||
+          getCollectionMode() !== targetMode ||
+          (wasInitialized && this.sessionGeneration !== preInitSessionGeneration) ||
+          runtime.broadInvalidationEpoch !== initialBroadEpoch ||
+          (runtime.removedImageEpochs.get(item.id) ?? 0) !== initialItemRemovedEpoch
+        ) {
+          return;
+        }
+        sessionGeneration = this.sessionGeneration;
+        expectedMode = this.mode;
+        broadEpoch = runtime.broadInvalidationEpoch;
+        itemRemovedEpoch = runtime.removedImageEpochs.get(item.id) ?? 0;
+
         if (this.items.some(collection => collection.name.toLocaleLowerCase() === trimmedName.toLocaleLowerCase())) {
           throw new Error('Collection name already exists.');
         }
 
-        if (this.mode === 'local') {
+        if (expectedMode === 'local') {
           const collections = readLocalCollections();
           const timestamp = nowIso();
           const collection: LocalCollection = {
@@ -674,15 +836,26 @@ export const useCollectionsStore = defineStore('collections', {
           created = (await createCollection(trimmedName)).collection;
         }
 
+        if (this.sessionGeneration !== sessionGeneration || this.mode !== expectedMode) {
+          // Session or mode changed while creating the collection — never inject old-mode collections into the new mode.
+          return;
+        }
+
         // Keep the confirmed creation visible even if adding or readback fails.
         const collection = created;
         this.items = [...this.items.filter(entry => entry.slug !== collection.slug), collection];
+        if (!isItemMutationValid(this.$state, sessionGeneration, expectedMode, item.id, broadEpoch, itemRemovedEpoch)) {
+          return;
+        }
         const membership = this.membershipByImageId[item.id];
         if (membership && !membership.items.some(entry => entry.slug === collection.slug)) {
           this.membershipByImageId[item.id] = { ...membership, items: [...membership.items, { ...collection, containsImage: false }] };
         }
         await changeCollectionMembership(this, collection.slug, item, true);
       } catch (error) {
+        if (!isItemMutationValid(this.$state, sessionGeneration, expectedMode, item.id, broadEpoch, itemRemovedEpoch)) {
+          return;
+        }
         const message = error instanceof Error ? error.message : i18n.global.t('collections.detail.edit.createError');
         const creationError = created && !(error instanceof MembershipRefreshError)
           ? new Error(i18n.global.t('collections.bookmark.errors.createdWithoutMedia', { name: created.name, error: message }))
@@ -690,7 +863,10 @@ export const useCollectionsStore = defineStore('collections', {
         this.error = creationError.message;
         throw creationError;
       } finally {
-        this.pendingImageIds = this.pendingImageIds.filter(id => id !== item.id);
+        if (runtime.pendingImageOwners.get(item.id) === lockOwner) {
+          runtime.pendingImageOwners.delete(item.id);
+          this.pendingImageIds = this.pendingImageIds.filter(id => id !== item.id);
+        }
       }
     },
 
@@ -777,6 +953,7 @@ export const useCollectionsStore = defineStore('collections', {
       }
 
       this.membershipByImageId = {};
+      this.membershipRefreshRequired = [];
       for (const item of visibleCurrentItems) {
         this.savedStateByImageId[item.id] = true;
         this.bookmarkedStateByImageId[item.id] = true;
@@ -794,16 +971,23 @@ export const useCollectionsStore = defineStore('collections', {
         throw new Error('Default collection membership is managed by the bookmark button.');
       }
 
-      if (this.pendingImageIds.includes(item.id)) {
+      const authStore = useAuthStore();
+      if ((!authStore.canUseSharedCollections && !authStore.canUseLocalCollections) || this.pendingImageIds.includes(item.id)) {
         return;
       }
 
+      const runtime = getCollectionsRuntime(this.$state);
+      const lockOwner = Symbol('toggleCollectionMembership');
       this.error = null;
+      runtime.pendingImageOwners.set(item.id, lockOwner);
       this.pendingImageIds.push(item.id);
       try {
         await changeCollectionMembership(this, collectionSlug, item, forceAdd);
       } finally {
-        this.pendingImageIds = this.pendingImageIds.filter(id => id !== item.id);
+        if (runtime.pendingImageOwners.get(item.id) === lockOwner) {
+          runtime.pendingImageOwners.delete(item.id);
+          this.pendingImageIds = this.pendingImageIds.filter(id => id !== item.id);
+        }
       }
     },
 
@@ -902,9 +1086,12 @@ export const useCollectionsStore = defineStore('collections', {
     },
 
     removeImage(id: number) {
+      const runtime = getCollectionsRuntime(this.$state);
+      runtime.removedImageEpochs.set(id, (runtime.removedImageEpochs.get(id) ?? 0) + 1);
       this.setSavedState(id, false);
       this.setBookmarkedState(id, false);
       this.currentImages = this.currentImages.filter((item) => item.id !== id);
+      this.membershipRefreshRequired = this.membershipRefreshRequired.filter((entry) => entry !== id);
       delete this.membershipByImageId[id];
     },
 
@@ -916,6 +1103,7 @@ export const useCollectionsStore = defineStore('collections', {
         return;
       }
 
+      const runtime = getCollectionsRuntime(this.$state);
       const activeSlug = this.currentCollectionSlug;
       this.stateGeneration += 1;
       this.currentCollectionRequestToken += 1;
@@ -927,11 +1115,13 @@ export const useCollectionsStore = defineStore('collections', {
       if (options.removedPostIds && options.removedPostIds.length > 0) {
         const removedSet = new Set(options.removedPostIds);
         for (const id of removedSet) {
+          runtime.removedImageEpochs.set(id, (runtime.removedImageEpochs.get(id) ?? 0) + 1);
           delete this.savedStateByImageId[id];
           delete this.bookmarkedStateByImageId[id];
         }
         this.currentImages = this.currentImages.filter((item) => !removedSet.has(item.id));
       } else {
+        runtime.broadInvalidationEpoch += 1;
         this.savedStateByImageId = {};
         this.bookmarkedStateByImageId = {};
       }

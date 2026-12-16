@@ -31,8 +31,10 @@ const MAX_TRANSIENT_COOLDOWN_ENTRIES = 256;
 const storyboardCache = new Map<string, ThumbnailStoryboard>();
 const unavailableCache = new Map<string, UnavailableCacheEntry>();
 const transientCooldownCache = new Map<string, number>();
+let cacheEpoch = 0;
 
 export function clearVideoStoryboardCache(): void {
+  cacheEpoch += 1;
   storyboardCache.clear();
   unavailableCache.clear();
   transientCooldownCache.clear();
@@ -254,6 +256,7 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
     if (inFlightKey === key && controller) return;
 
     cancelPending();
+    const requestEpoch = cacheEpoch;
     const activeController = new AbortController();
     controller = activeController;
     inFlightKey = key;
@@ -272,6 +275,7 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
       });
       if (
         disposed ||
+        requestEpoch !== cacheEpoch ||
         controller !== activeController ||
         !options.enabled() ||
         normalizeMediaId(options.mediaId()) !== mediaId ||
@@ -291,6 +295,7 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
       const payload: unknown = await response.json();
       if (
         disposed ||
+        requestEpoch !== cacheEpoch ||
         controller !== activeController ||
         !options.enabled() ||
         normalizeMediaId(options.mediaId()) !== mediaId ||
@@ -313,7 +318,7 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
       const isAborted =
         activeController.signal.aborted ||
         (error instanceof Error && error.name === 'AbortError');
-      if (!isAborted && !disposed) {
+      if (!isAborted && !disposed && requestEpoch === cacheEpoch) {
         markTransientCooldown(key);
       }
     } finally {

@@ -149,6 +149,7 @@ const suppressNextClick = ref(false);
 let openTimer: ReturnType<typeof setTimeout> | null = null;
 let closeTimer: ReturnType<typeof setTimeout> | null = null;
 let resolveGeneration = 0;
+let isUnmounted = false;
 const popoverViewportMargin = 12;
 const popoverGap = 10;
 const popoverOpenDelayMs = 300;
@@ -177,6 +178,19 @@ watch(
   },
   {
     immediate: true
+  }
+);
+
+watch(
+  () => collectionsStore.mode,
+  () => {
+    resolveGeneration += 1;
+    resolvingItem.value = false;
+    quickError.value = null;
+    localError.value = null;
+    if (popoverOpen.value) {
+      closePopover();
+    }
   }
 );
 
@@ -229,15 +243,18 @@ async function openPopover() {
   clearCloseTimer();
   const id = targetItemId.value;
   if (!id) return;
+  const expectedMode = collectionsStore.mode;
   popoverOpen.value = true;
   localError.value = null;
   await nextTick();
+  if (isUnmounted || !popoverOpen.value || targetItemId.value !== id) return;
   updatePopoverPosition();
   await collectionsStore.fetchMembership(id).catch((error) => {
-    if (targetItemId.value === id) {
+    if (!isUnmounted && popoverOpen.value && targetItemId.value === id && collectionsStore.mode === expectedMode) {
       localError.value = error instanceof Error ? error.message : t('collections.bookmark.errors.loadCollections');
     }
   });
+  if (isUnmounted || !popoverOpen.value || targetItemId.value !== id) return;
   await nextTick();
   updatePopoverPosition();
 }
@@ -485,10 +502,11 @@ async function submitCreate() {
     const item = await resolveActionItem();
     if (!item || targetItemId.value !== expectedId) return;
     await collectionsStore.createAndAdd(name, item);
+    if (isUnmounted || targetItemId.value !== expectedId) return;
     collectionName.value = '';
     closePopover();
   } catch (error) {
-    if (targetItemId.value === expectedId) {
+    if (!isUnmounted && targetItemId.value === expectedId) {
       localError.value = error instanceof Error ? error.message : t('collections.detail.edit.createError');
       await nextTick();
       updatePopoverPosition();
@@ -531,6 +549,7 @@ watch(popoverOpen, (isOpen) => {
 });
 
 onBeforeUnmount(() => {
+  isUnmounted = true;
   resolveGeneration += 1;
   clearOpenTimer();
   clearCloseTimer();

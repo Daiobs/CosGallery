@@ -227,8 +227,16 @@
         </div>
       </div>
 
+      <div
+        v-if="scanResult.ignoredItems.some((item) => item.reason === 'publish_needs_review')"
+        class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+        role="status"
+        data-test="scan-publish-needs-review-notice"
+      >
+        有 {{ scanResult.ignoredItems.filter((item) => item.reason === 'publish_needs_review').length }} 个压缩包关联尚未复核收敛的等待区发布异常（<code>UNPACK_PUBLISH_NEEDS_REVIEW</code>），已自动阻断重复解包；请确认等待区卷在线后重启服务执行恢复核验，或在下方解包历史中核对详情。
+      </div>
       <div v-if="scanResult.ignoredItems.length > 0" class="text-[0.72rem] text-muted">
-        已自动忽略 {{ scanResult.ignoredItems.length }} 个临时下载/非归档文件（含 <code>*.baiduyun*</code> 下载中文件）。
+        已自动忽略 {{ scanResult.ignoredItems.length }} 个临时下载/非归档/待复核隔离文件（含 <code>*.baiduyun*</code> 下载中文件）。
       </div>
     </div>
 

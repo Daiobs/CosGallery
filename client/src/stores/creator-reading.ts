@@ -1,7 +1,13 @@
+import { markRaw } from 'vue';
 import { defineStore } from 'pinia';
 import type { CosGalleryCreator, CanonicalWorkSummary } from '../types/api';
 export interface CreatorReadingState {
   creator: CosGalleryCreator; items: CanonicalWorkSummary[]; total: number; nextPage: number; hasMore: boolean; scrollY: number;
+}
+export interface CreatorReadingCaptionUpdate {
+  id: number;
+  caption: string | null;
+  seq: number;
 }
 // Bounded navigation state; never persisted to disk.
 export const useCreatorReadingStore = defineStore('creator-reading', {
@@ -9,11 +15,24 @@ export const useCreatorReadingStore = defineStore('creator-reading', {
     generation: 0,
     libraryResetVersion: 0,
     libraryNavigationIntent: null as 'reset' | null,
+    lastCaptionUpdate: null as CreatorReadingCaptionUpdate | null,
     pages: {} as Record<string, CreatorReadingState>,
     libraryPages: {} as Record<string, { items: CosGalleryCreator[]; total: number; scrollY: number }>
   }),
   actions: {
     invalidate() { this.pages = {}; this.libraryPages = {}; this.generation += 1; },
+    updateImageCaption(id: number, caption: string | null) {
+      for (const state of Object.values(this.pages)) {
+        if (state.items.some((item) => item.id === id)) {
+          state.items = state.items.map((item) => (item.id === id ? markRaw({ ...item, caption }) : item));
+        }
+      }
+      this.lastCaptionUpdate = {
+        id,
+        caption,
+        seq: (this.lastCaptionUpdate?.seq ?? 0) + 1
+      };
+    },
     save(key: string, value: CreatorReadingState) {
       delete this.pages[key];
       this.pages[key] = value;

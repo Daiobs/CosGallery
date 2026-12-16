@@ -15,6 +15,37 @@ interface LikesState {
   error: string | null;
   actionErrors: Record<number, string>;
   initialized: boolean;
+  stateGeneration: number;
+  initializeRequestToken: number;
+}
+
+interface LikesRuntimeState {
+  inFlightInit: {
+    token: number;
+    mode: LikesMode;
+    promise: Promise<void>;
+  } | null;
+  pendingOwners: Map<number, symbol>;
+  removedItemEpochs: Map<number, number>;
+  removedFolderEpochs: Map<string, number>;
+  mutationVersion: number;
+}
+
+const runtimeStateByStore = new WeakMap<LikesState, LikesRuntimeState>();
+
+function getLikesRuntime(state: LikesState): LikesRuntimeState {
+  let runtime = runtimeStateByStore.get(state);
+  if (!runtime) {
+    runtime = {
+      inFlightInit: null,
+      pendingOwners: new Map(),
+      removedItemEpochs: new Map(),
+      removedFolderEpochs: new Map(),
+      mutationVersion: 0
+    };
+    runtimeStateByStore.set(state, runtime);
+  }
+  return runtime;
 }
 
 const LOCAL_FAVORITES_STORAGE_KEY = 'foldergram-local-favorites';
@@ -96,7 +127,9 @@ export const useLikesStore = defineStore('likes', {
     loading: false,
     error: null,
     actionErrors: {},
-    initialized: false
+    initialized: false,
+    stateGeneration: 0,
+    initializeRequestToken: 0
   }),
   getters: {
     likedIdSet: (state) => new Set(state.likedIds),
@@ -172,7 +205,15 @@ export const useLikesStore = defineStore('likes', {
 
     resetForRebuild() {
       const authStore = useAuthStore();
+      const runtime = getLikesRuntime(this.$state);
 
+      runtime.inFlightInit = null;
+      runtime.pendingOwners.clear();
+      runtime.removedItemEpochs.clear();
+      runtime.removedFolderEpochs.clear();
+      runtime.mutationVersion += 1;
+      this.stateGeneration += 1;
+      this.initializeRequestToken += 1;
       this.mode = authStore.likesMode;
       this.items = [];
       this.likedIds = [];
@@ -190,31 +231,131 @@ export const useLikesStore = defineStore('likes', {
         return;
       }
 
-      if ((this.initialized && this.mode === authStore.likesMode && !force) || this.loading) {
+      const mode = authStore.likesMode;
+      if (this.initialized && this.mode === mode && !force) {
         return;
       }
 
+      const runtime = getLikesRuntime(this.$state);
+      const existingInit = runtime.inFlightInit;
+      if (
+        !force &&
+        existingInit &&
+        existingInit.mode === mode &&
+        existingInit.token === this.initializeRequestToken
+      ) {
+        return existingInit.promise;
+      }
+
+      const initToken = this.initializeRequestToken + 1;
+      const previousMode = this.mode;
+      this.initializeRequestToken = initToken;
+      if (previousMode !== mode) {
+        // Synchronously clear previous-mode likes and bump stateGeneration BEFORE awaiting network I/O
+        // so late shared responses/rollbacks can never pollute guest local favorites (or vice versa).
+        runtime.inFlightInit = null;
+        runtime.pendingOwners.clear();
+        runtime.removedItemEpochs.clear();
+        runtime.removedFolderEpochs.clear();
+        runtime.mutationVersion += 1;
+        this.stateGeneration += 1;
+        this.initialized = false;
+        this.items = [];
+        this.likedIds = [];
+        this.pendingIds = [];
+        this.actionErrors = {};
+      }
+      this.mode = mode;
+      const startGeneration = this.stateGeneration;
+      const startMutationVersion = runtime.mutationVersion;
       this.loading = true;
       this.error = null;
 
-      try {
-        if (authStore.likesMode === 'shared') {
-          const payload = await fetchLikes();
-          this.syncFromItems(payload.items, 'shared');
-        } else {
-          this.syncFromItems(readLocalFavorites(), 'local');
-        }
+      let settled = false;
+      const initPromise = (async () => {
+        try {
+          if (mode === 'shared') {
+            const payload = await fetchLikes();
+            if (
+              initToken !== this.initializeRequestToken ||
+              this.stateGeneration !== startGeneration ||
+              this.mode !== 'shared'
+            ) {
+              return;
+            }
+            if (runtime.mutationVersion !== startMutationVersion) {
+              // Preserve local deletions and currently pending optimistic toggles that occurred
+              // while fetchLikes() was in flight so stale snapshots cannot resurrect or wipe them.
+              const pendingSet = new Set(this.pendingIds);
+              const currentItemById = new Map(this.items.map((entry) => [entry.id, entry]));
+              const currentLikedSet = new Set(this.likedIds);
+              const mergedItems: FeedItem[] = [];
+              const seen = new Set<number>();
 
-        this.initialized = true;
-      } catch (error) {
-        this.error = error instanceof Error
-          ? error.message
-          : this.mode === 'local'
-            ? i18n.global.t('likes.errors.loadLocal')
-            : i18n.global.t('likes.errors.loadShared');
-      } finally {
-        this.loading = false;
+              for (const entry of this.items) {
+                if (pendingSet.has(entry.id) && currentLikedSet.has(entry.id) && !seen.has(entry.id)) {
+                  mergedItems.push(entry);
+                  seen.add(entry.id);
+                }
+              }
+              for (const entry of payload.items) {
+                if (seen.has(entry.id)) continue;
+                if (pendingSet.has(entry.id) && !currentLikedSet.has(entry.id)) continue;
+                if ((runtime.removedItemEpochs.get(entry.id) ?? 0) > 0) continue;
+                if ((runtime.removedFolderEpochs.get(entry.folderSlug) ?? 0) > 0) continue;
+                mergedItems.push(currentItemById.get(entry.id) ?? entry);
+                seen.add(entry.id);
+              }
+              this.syncFromItems(mergedItems, 'shared');
+            } else {
+              this.syncFromItems(payload.items, 'shared');
+            }
+          } else {
+            const localItems = readLocalFavorites();
+            if (
+              initToken !== this.initializeRequestToken ||
+              this.stateGeneration !== startGeneration ||
+              this.mode !== 'local'
+            ) {
+              return;
+            }
+            this.syncFromItems(localItems, 'local');
+          }
+
+          this.initialized = true;
+        } catch (error) {
+          if (
+            initToken !== this.initializeRequestToken ||
+            this.stateGeneration !== startGeneration ||
+            this.mode !== mode
+          ) {
+            return;
+          }
+          this.error = error instanceof Error
+            ? error.message
+            : mode === 'local'
+              ? i18n.global.t('likes.errors.loadLocal')
+              : i18n.global.t('likes.errors.loadShared');
+        } finally {
+          settled = true;
+          if (runtime.inFlightInit?.token === initToken) {
+            runtime.inFlightInit = null;
+          }
+          if (initToken === this.initializeRequestToken) {
+            this.loading = false;
+          }
+        }
+      })();
+
+      if (!settled) {
+        runtime.inFlightInit = {
+          token: initToken,
+          mode,
+          promise: initPromise
+        };
       }
+
+      return initPromise;
     },
 
     async toggleLike(item: FeedItem) {
@@ -223,9 +364,35 @@ export const useLikesStore = defineStore('likes', {
         return;
       }
 
+      const runtime = getLikesRuntime(this.$state);
       const mode = authStore.likesMode;
+      if (this.mode !== mode) {
+        runtime.inFlightInit = null;
+        runtime.pendingOwners.clear();
+        runtime.removedItemEpochs.clear();
+        runtime.removedFolderEpochs.clear();
+        this.stateGeneration += 1;
+        this.initializeRequestToken += 1;
+        this.items = [];
+        this.likedIds = [];
+        this.pendingIds = [];
+        this.actionErrors = {};
+        this.initialized = false;
+        this.mode = mode;
+      }
+      if (mode === 'local' && !this.initialized) {
+        // Hydrate existing local favorites before mutating so an early toggle never wipes localStorage.
+        this.syncFromItems(readLocalFavorites(), 'local');
+        this.initialized = true;
+      }
+
+      const generation = this.stateGeneration;
+      const itemRemovedEpoch = runtime.removedItemEpochs.get(item.id) ?? 0;
+      const folderRemovedEpoch = runtime.removedFolderEpochs.get(item.folderSlug) ?? 0;
+      const lockOwner = Symbol('toggleLike');
       const wasLiked = this.likedIds.includes(item.id);
-      this.mode = mode;
+      runtime.mutationVersion += 1;
+      runtime.pendingOwners.set(item.id, lockOwner);
       this.pendingIds.push(item.id);
       delete this.actionErrors[item.id];
 
@@ -247,6 +414,19 @@ export const useLikesStore = defineStore('likes', {
           await likeImage(item.id);
         }
       } catch (error) {
+        const currentItemRemovedEpoch = runtime.removedItemEpochs.get(item.id) ?? 0;
+        const currentFolderRemovedEpoch = runtime.removedFolderEpochs.get(item.folderSlug) ?? 0;
+        if (
+          generation !== this.stateGeneration ||
+          this.mode !== mode ||
+          currentItemRemovedEpoch !== itemRemovedEpoch ||
+          currentFolderRemovedEpoch !== folderRemovedEpoch
+        ) {
+          // Session/mode changed or this item was deleted while request was in flight:
+          // do NOT resurrect deleted items or pollute a different session/mode.
+          return;
+        }
+        runtime.mutationVersion += 1;
         if (wasLiked) {
           this.likedIds = [item.id, ...this.likedIds.filter((id) => id !== item.id)];
           this.items = [item, ...this.items.filter((entry) => entry.id !== item.id)];
@@ -263,27 +443,43 @@ export const useLikesStore = defineStore('likes', {
       } finally {
         // A failed localStorage setItem leaves its previous value intact. Do
         // not repeat the same failing write while rolling back in-memory state.
-        this.pendingIds = this.pendingIds.filter((id) => id !== item.id);
+        if (runtime.pendingOwners.get(item.id) === lockOwner) {
+          runtime.pendingOwners.delete(item.id);
+          this.pendingIds = this.pendingIds.filter((id) => id !== item.id);
+        }
       }
     },
 
     removeImage(id: number) {
+      const runtime = getLikesRuntime(this.$state);
+      runtime.mutationVersion += 1;
+      runtime.removedItemEpochs.set(id, (runtime.removedItemEpochs.get(id) ?? 0) + 1);
+      runtime.pendingOwners.delete(id);
       this.likedIds = this.likedIds.filter((entry) => entry !== id);
       this.items = this.items.filter((entry) => entry.id !== id);
       this.pendingIds = this.pendingIds.filter((entry) => entry !== id);
+      delete this.actionErrors[id];
 
-      if (this.mode === 'local') {
+      if (this.mode === 'local' && this.initialized) {
         writeLocalFavorites(this.items);
       }
     },
 
     removeFolderItems(folderSlug: string) {
+      const runtime = getLikesRuntime(this.$state);
       const removedIds = new Set(this.items.filter((item) => item.folderSlug === folderSlug).map((item) => item.id));
+      runtime.mutationVersion += 1;
+      runtime.removedFolderEpochs.set(folderSlug, (runtime.removedFolderEpochs.get(folderSlug) ?? 0) + 1);
+      for (const id of removedIds) {
+        runtime.removedItemEpochs.set(id, (runtime.removedItemEpochs.get(id) ?? 0) + 1);
+        runtime.pendingOwners.delete(id);
+        delete this.actionErrors[id];
+      }
       this.items = this.items.filter((item) => item.folderSlug !== folderSlug);
       this.likedIds = this.likedIds.filter((id) => !removedIds.has(id));
       this.pendingIds = this.pendingIds.filter((id) => !removedIds.has(id));
 
-      if (this.mode === 'local') {
+      if (this.mode === 'local' && this.initialized) {
         writeLocalFavorites(this.items);
       }
     },
@@ -291,7 +487,7 @@ export const useLikesStore = defineStore('likes', {
     updateImageCaption(id: number, caption: string | null) {
       this.items = updateCaptionInItems(this.items, id, caption);
 
-      if (this.mode === 'local') {
+      if (this.mode === 'local' && this.initialized) {
         writeLocalFavorites(this.items);
       }
     }

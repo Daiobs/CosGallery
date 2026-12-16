@@ -115,4 +115,67 @@ describe('like action recovery', () => {
     expect(store.actionError(1)).toBeNull();
     expect(JSON.parse(window.localStorage.getItem('foldergram-local-favorites')!)[0].id).toBe(1);
   });
+
+  it('Post-PR71 M-04: prevents deleted-item resurrection on unlike 404, isolates logout/mode-switch, preserves localStorage on uninitialized local toggle, and supersedes in-flight initialize(true)', async () => {
+    const authStore = useAuthStore();
+    authStore.$patch({ likesMode: 'shared', capabilities: { canUseSharedLikes: true, canUseLocalFavorites: false } });
+    const store = useLikesStore();
+    const itemA = createFeedItem(10);
+    const itemB = createFeedItem(20);
+    store.syncFromItems([itemA, itemB], 'shared');
+    store.initialized = true;
+
+    // 1. Delete itemA while unlikeImage(10) is in flight and rejects 404 -> MUST NOT resurrect itemA!
+    let rejectUnlike!: (error: Error) => void;
+    vi.spyOn(galleryApi, 'unlikeImage').mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectUnlike = reject; })
+    );
+    const unlikePromise = store.toggleLike(itemA);
+    await vi.waitFor(() => expect(rejectUnlike).toBeTypeOf('function'));
+    store.removeImage(10);
+    rejectUnlike(new Error('404 Not Found'));
+    await unlikePromise;
+    expect(store.isLiked(10)).toBe(false);
+    expect(store.items.some((entry) => entry.id === 10)).toBe(false);
+    expect(store.actionError(10)).toBeNull();
+
+    // 2. Logout / mode switch to local while shared fetchLikes() & unlikeImage(20) are in flight ->
+    //    late shared resolution/rejection MUST NOT pollute guest local mode or localStorage!
+    window.localStorage.setItem('foldergram-local-favorites', JSON.stringify([createFeedItem(99)]));
+    let resolveSharedFetch!: (payload: { items: FeedItem[] }) => void;
+    vi.spyOn(galleryApi, 'fetchLikes').mockImplementationOnce(
+      () => new Promise((resolve) => { resolveSharedFetch = resolve as never; })
+    );
+    let rejectSharedUnlike!: (error: Error) => void;
+    vi.spyOn(galleryApi, 'unlikeImage').mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectSharedUnlike = reject; })
+    );
+
+    const staleInitPromise = store.initialize(true);
+    const staleUnlikePromise = store.toggleLike(itemB);
+    await vi.waitFor(() => expect(resolveSharedFetch).toBeTypeOf('function'));
+    await vi.waitFor(() => expect(rejectSharedUnlike).toBeTypeOf('function'));
+
+    // Switch to guest local mode (superseding in-flight shared init even though loading === true!)
+    authStore.$patch({ likesMode: 'local', capabilities: { canUseSharedLikes: false, canUseLocalFavorites: true } });
+    await store.initialize();
+    expect(store.mode).toBe('local');
+    expect(store.likedIds).toEqual([99]);
+
+    // Now stale shared responses arrive -> guest local mode stays 100% untouched!
+    resolveSharedFetch({ items: [itemA, itemB] });
+    rejectSharedUnlike(new Error('401 Unauthorized'));
+    await Promise.all([staleInitPromise, staleUnlikePromise]);
+    expect(store.mode).toBe('local');
+    expect(store.likedIds).toEqual([99]);
+    expect(store.actionError(20)).toBeNull();
+    expect(JSON.parse(window.localStorage.getItem('foldergram-local-favorites')!).map((i: FeedItem) => i.id)).toEqual([99]);
+
+    // 3. Uninitialized local toggleLike hydrates existing localStorage instead of wiping it!
+    store.resetForRebuild();
+    expect(store.initialized).toBe(false);
+    await store.toggleLike(createFeedItem(100));
+    expect(store.likedIds).toEqual([100, 99]);
+    expect(JSON.parse(window.localStorage.getItem('foldergram-local-favorites')!).map((i: FeedItem) => i.id)).toEqual([100, 99]);
+  });
 });

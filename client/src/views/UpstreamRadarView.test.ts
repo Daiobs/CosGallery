@@ -3552,4 +3552,83 @@ describe('UpstreamRadarView', () => {
     expect(targetedNotice).not.toContain('游标未前推');
     wrapper2.unmount();
   });
+
+  it('Post-PR71 P2-02 + M-02: renders persistent partial-sync alert and exposes full-sync trigger in alert and maintenance menu', async () => {
+    apiMocks.fetchUpstreamSources.mockResolvedValue({
+      sources: [
+        {
+          source: 'ecytt',
+          adapterKind: 'wordpress-zibll',
+          displayName: 'Ecytt',
+          enabled: true,
+          mirrorDomains: ['upstream-wp.example'],
+          activeDomain: 'upstream-wp.example',
+          categorySlugs: ['cosplay-gallery'],
+          excludedCategoryIds: [10],
+          syncIntervalMinutes: 720,
+          cursorModifiedGmt: '2026-12-10T08:00:00',
+          lastSyncedAt: '2026-12-16T08:00:00.000Z',
+          lastSyncStatus: 'partial',
+          lastSyncError: '上游增量变更超过单次安全页数上限（500 篇），本次仅完成部分同步；游标未前推，请执行全量同步以防漏检。',
+          subscriptionCount: 1,
+          activeEntryCount: 5
+        }
+      ]
+    });
+    apiMocks.triggerUpstreamSync.mockResolvedValue({
+      source: 'ecytt',
+      resolvedDomain: 'upstream-wp.example',
+      pagesFetched: 2,
+      subscriptionsChecked: 1,
+      updatedCount: 1,
+      unchangedCount: 0,
+      circuitOpenCount: 0,
+      errorCount: 0,
+      cursorModifiedGmt: '2026-12-16T12:00:00',
+      isTargeted: false,
+      incrementalTruncated: false,
+      isComplete: true,
+      cursorAdvanced: true
+    });
+
+    const { wrapper } = await mountRadar();
+    // Persistent partial alert is visible immediately on load (even with zero transient notice)
+    const alertBanner = wrapper.get('[data-test="radar-partial-sync-alert"]');
+    expect(alertBanner.text()).toContain('500 篇');
+
+    // Maintenance menu exposes site-wide full sync button
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
+    const menuFullBtn = wrapper.get('[data-test="force-full-sync-btn"]');
+    expect(menuFullBtn.text()).toContain('全量核查全部订阅');
+
+    // Switch next fetchUpstreamSources response to 'ok' once full sync finishes
+    apiMocks.fetchUpstreamSources.mockResolvedValue({
+      sources: [
+        {
+          source: 'ecytt',
+          adapterKind: 'wordpress-zibll',
+          displayName: 'Ecytt',
+          enabled: true,
+          mirrorDomains: ['upstream-wp.example'],
+          activeDomain: 'upstream-wp.example',
+          categorySlugs: ['cosplay-gallery'],
+          excludedCategoryIds: [10],
+          syncIntervalMinutes: 720,
+          cursorModifiedGmt: '2026-12-16T12:00:00',
+          lastSyncedAt: '2026-12-16T12:00:00.000Z',
+          lastSyncStatus: 'ok',
+          lastSyncError: null,
+          subscriptionCount: 1,
+          activeEntryCount: 5
+        }
+      ]
+    });
+    await menuFullBtn.trigger('click');
+    await flushPromises();
+
+    expect(apiMocks.triggerUpstreamSync).toHaveBeenCalledWith('ecytt', { force: true });
+    expect(wrapper.find('[data-test="radar-maintenance-menu"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="radar-partial-sync-alert"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
 });

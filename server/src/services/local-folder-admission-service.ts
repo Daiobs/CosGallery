@@ -45,7 +45,9 @@ import { volumeRegistryService } from './volume-registry-service.js';
 import { remapStagingPathForVolumeRebind } from './volume-rebind-core.js';
 import { assertVolumeWritable, assertVolumeWritableForCommitSync } from './volume-resolver.js';
 import { maintenanceOperationLock } from './maintenance-operation-lock.js';
+import { ServiceShuttingDownError } from './shutdown-coordinator.js';
 import { storageService } from './storage-service.js';
+import { ProcessAbortedError } from '../utils/run-process.js';
 
 const leaf = z.string().min(1).refine(v => !/[\\/:\x00]/.test(v) && v!=='.' && v!=='..', 'A direct child directory name is required');
 const entrySchema = z.object({ relativePath:z.string().min(1), kind:z.enum(['directory','image','video','other']), size:z.number().int().nonnegative(), dev:z.string(), ino:z.string(), mtimeNs:z.string() }).strict();
@@ -831,6 +833,11 @@ export class LocalFolderAdmissionService {
       });
       await unpacker.recycleCompletedJobSource(origin.unpackJobId);
     } catch (error) {
+      if (error instanceof ServiceShuttingDownError || error instanceof ProcessAbortedError) {
+        // Graceful shutdown or cancellation aborted background cleanup; preserve cleanup_status
+        // (and any durable Target 1 checkpoint) rather than writing a permanent failure.
+        return;
+      }
       // Independent post-completion cleanup must NEVER revert or fail a completed admission.
       try {
         recordUpstreamCleanupFallbackFailure(this.db, origin.unpackJobId, error, [liveGalleryRoot]);

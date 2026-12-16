@@ -247,6 +247,12 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
             { status: 200, headers: { 'x-wp-totalpages': '1' } }
           );
         }
+        if (url.includes('per_page=1') && url.includes('orderby=modified') && !url.includes('modified_after=')) {
+          return new Response(
+            JSON.stringify([{ id: 7001, modified_gmt: currentModifiedGmt }]),
+            { status: 200, headers: { 'x-wp-totalpages': '1' } }
+          );
+        }
         if (url.includes('modified_after=') && !url.includes(',content')) {
           return new Response(
             JSON.stringify([
