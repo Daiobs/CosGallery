@@ -3336,11 +3336,15 @@ const updateStorageVolumeBodySchema = z.object({
 
 const volumeRebindPreflightBodySchema = z.object({
   newRootPath: z.string().trim().min(1).max(1000),
+  waitingRootPath: z.string().trim().max(1000).nullable().optional(),
+  processingRootPath: z.string().trim().max(1000).nullable().optional(),
   allowPendingDeletionRecovery: z.boolean().optional()
 }).strict();
 
 const volumeRebindCommitBodySchema = z.object({
   newRootPath: z.string().trim().min(1).max(1000),
+  waitingRootPath: z.string().trim().max(1000).nullable().optional(),
+  processingRootPath: z.string().trim().max(1000).nullable().optional(),
   planDigest: z.string().trim().min(1).max(128),
   updateLastAppliedEnvRoot: z.boolean().optional(),
   allowPendingDeletionRecovery: z.boolean().optional()
@@ -3350,7 +3354,9 @@ const batchVolumeRebindPreflightBodySchema = z.object({
   mappings: z.array(
     z.object({
       volumeId: z.number().int().positive(),
-      newRootPath: z.string().trim().min(1).max(1000)
+      newRootPath: z.string().trim().min(1).max(1000),
+      waitingRootPath: z.string().trim().max(1000).nullable().optional(),
+      processingRootPath: z.string().trim().max(1000).nullable().optional()
     }).strict()
   ).min(1).max(32)
 }).strict();
@@ -3359,7 +3365,9 @@ const batchVolumeRebindCommitBodySchema = z.object({
   mappings: z.array(
     z.object({
       volumeId: z.number().int().positive(),
-      newRootPath: z.string().trim().min(1).max(1000)
+      newRootPath: z.string().trim().min(1).max(1000),
+      waitingRootPath: z.string().trim().max(1000).nullable().optional(),
+      processingRootPath: z.string().trim().max(1000).nullable().optional()
     }).strict()
   ).min(1).max(32),
   batchPlanDigest: z.string().trim().min(1).max(128)
@@ -3377,17 +3385,36 @@ const creatorRebindCommitBodySchema = z.object({
   confirmSourceOffline: z.boolean().optional()
 }).strict();
 
+function sanitizeDeletionRecoveryReportForHttp<
+  R extends { failureMessages?: string[] }
+>(report: R): R {
+  return {
+    ...report,
+    ...(Array.isArray(report.failureMessages)
+      ? { failureMessages: report.failureMessages.map((msg) => sanitizeHostPathsInMessage(msg)) }
+      : {})
+  };
+}
+
 function sanitizeRebindPreflightForHttp<
   T extends {
     oldRootPath: string;
     newRootPath: string;
+    nextWaitingRootPath?: string | null;
+    nextProcessingRootPath?: string | null;
     warnings?: string[];
     blockers?: Array<{ code: string; message: string; count?: number }>;
+    deletionRecovery?: { failureMessages?: string[] };
   }
 >(
   result: T
-): Omit<T, 'oldRootPath' | 'newRootPath'> & { oldRootLabel: string; newRootLabel: string } {
-  const { oldRootPath, newRootPath, ...rest } = result;
+): Omit<T, 'oldRootPath' | 'newRootPath' | 'nextWaitingRootPath' | 'nextProcessingRootPath'> & {
+  oldRootLabel: string;
+  newRootLabel: string;
+  nextWaitingRootLabel?: string | null;
+  nextProcessingRootLabel?: string | null;
+} {
+  const { oldRootPath, newRootPath, nextWaitingRootPath, nextProcessingRootPath, ...rest } = result;
   const toLabel = (p: string) => {
     const trimmed = p.trim();
     const parts = trimmed.replaceAll('\\', '/').split('/').filter(Boolean);
@@ -3408,8 +3435,17 @@ function sanitizeRebindPreflightForHttp<
           }))
         }
       : {}),
+    ...(rest.deletionRecovery
+      ? { deletionRecovery: sanitizeDeletionRecoveryReportForHttp(rest.deletionRecovery) }
+      : {}),
     oldRootLabel: toLabel(oldRootPath),
-    newRootLabel: toLabel(newRootPath)
+    newRootLabel: toLabel(newRootPath),
+    ...(nextWaitingRootPath !== undefined
+      ? { nextWaitingRootLabel: nextWaitingRootPath ? toLabel(nextWaitingRootPath) : null }
+      : {}),
+    ...(nextProcessingRootPath !== undefined
+      ? { nextProcessingRootLabel: nextProcessingRootPath ? toLabel(nextProcessingRootPath) : null }
+      : {})
   };
 }
 
@@ -3636,6 +3672,8 @@ router.post(
       const result = preflightVolumeRebind({
         volumeId: id,
         newRootPath: body.newRootPath,
+        waitingRootPath: body.waitingRootPath,
+        processingRootPath: body.processingRootPath,
         allowPendingDeletionRecovery: body.allowPendingDeletionRecovery
       });
       response.json(sanitizeRebindPreflightForHttp(result));
@@ -3657,6 +3695,8 @@ router.post(
       const result = await commitVolumeRebind({
         volumeId: id,
         newRootPath: body.newRootPath,
+        waitingRootPath: body.waitingRootPath,
+        processingRootPath: body.processingRootPath,
         planDigest: body.planDigest,
         updateLastAppliedEnvRoot: body.updateLastAppliedEnvRoot,
         allowPendingDeletionRecovery: body.allowPendingDeletionRecovery
@@ -3678,6 +3718,8 @@ router.post(
       const result = preflightBatchVolumeRebind(body.mappings);
       response.json({
         ...result,
+        warnings: result.warnings.map((w) => sanitizeHostPathsInMessage(w)),
+        blockers: result.blockers.map((b) => ({ ...b, message: sanitizeHostPathsInMessage(b.message) })),
         items: result.items.map((item) => sanitizeRebindPreflightForHttp(item))
       });
     } catch (error) {
@@ -3700,6 +3742,14 @@ router.post(
       });
       response.json({
         ...result,
+        warnings: result.warnings.map((w) => sanitizeHostPathsInMessage(w)),
+        ...(result.deletionRecoveryReports
+          ? {
+              deletionRecoveryReports: result.deletionRecoveryReports.map((report) =>
+                sanitizeDeletionRecoveryReportForHttp(report)
+              )
+            }
+          : {}),
         items: result.items.map((item) => sanitizeRebindPreflightForHttp(item))
       });
     } catch (error) {

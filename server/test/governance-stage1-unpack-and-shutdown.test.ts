@@ -1,0 +1,1253 @@
+import fsSync from 'node:fs';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+import express from 'express';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { schemaSql } from '../src/db/schema.js';
+import { createUpstreamRadarRouter } from '../src/routes/upstream-radar-routes.js';
+import { LocalAdmissionWebService } from '../src/services/local-admission-web-service.js';
+import {
+  configureResourceCatalogUpdaterForTest,
+  startResourceCatalogUpdater,
+  stopResourceCatalogUpdater
+} from '../src/services/resource-catalog-updater.js';
+import {
+  ServiceShuttingDownError,
+  ShutdownCoordinator,
+  shutdownCoordinator
+} from '../src/services/shutdown-coordinator.js';
+import {
+  captureOwnedWorkDirProof,
+  computeWaitingRootKey,
+  readUpstreamUnpackProvenance,
+  readUpstreamUnpackRuntimeProof,
+  SafeArchiveUnpacker,
+  writeUpstreamUnpackProvenance,
+  writeUpstreamUnpackRuntimeProof,
+  type SafeArchiveUnpackerOptions
+} from '../src/services/upstream/safe-archive-unpacker.js';
+import { UpstreamPasswordVault } from '../src/services/upstream/upstream-password-vault.js';
+import {
+  configureUpstreamRadarSchedulerForTest,
+  startUpstreamRadarScheduler,
+  stopUpstreamRadarScheduler,
+  triggerUpstreamRadarSchedulerTick
+} from '../src/services/upstream/upstream-scheduler.js';
+import { requestTestApp } from './http-test-utils.js';
+
+const VALID_7Z_MAGIC = Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x04]);
+
+describe('Governance Stage 1 Track 1: G01/G03/G04/G05, Manual Retry-Cleanup Gate & §6.4 Scheduler Hardening', () => {
+  let root = '';
+  let db: DatabaseSync;
+  let galleryRoot = '';
+  let legacyInboxRoot = '';
+  let unpackInboxRoot = '';
+  let processingRoot = '';
+  let waitingRoot = '';
+  let privateRoot = '';
+  let creatorId = 0;
+  let subscriptionId = 0;
+  let entrySeq = 500;
+
+  beforeAll(async () => {
+    const rawRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-stage1-track1-'));
+    root = await fs.realpath(rawRoot);
+    galleryRoot = path.join(root, 'gallery');
+    legacyInboxRoot = path.join(root, 'legacy-inbox');
+    unpackInboxRoot = path.join(root, 'unpack-raw');
+    processingRoot = path.join(root, 'processing');
+    waitingRoot = path.join(root, 'waiting');
+    privateRoot = path.join(root, 'private');
+    for (const dir of [galleryRoot, legacyInboxRoot, unpackInboxRoot, processingRoot, waitingRoot, privateRoot]) {
+      await fs.mkdir(dir, { recursive: true });
+    }
+  });
+
+  beforeEach(async () => {
+    for (const dir of [unpackInboxRoot, processingRoot, waitingRoot]) {
+      await fs.rm(dir, { recursive: true, force: true });
+      await fs.mkdir(dir, { recursive: true });
+    }
+    db = new DatabaseSync(':memory:');
+    db.exec(schemaSql);
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO upstream_sources (
+         source, adapter_kind, display_name, enabled, mirror_domains_json, active_domain,
+         category_slugs_json, excluded_category_ids_json, created_at, updated_at
+       ) VALUES ('ecytt', 'wordpress-zibll', 'Synth Ecytt', 1, '["upstream-wp.example"]', 'upstream-wp.example', '[]', '[]', ?, ?)`
+    ).run(now, now);
+    creatorId = Number(
+      db
+        .prepare(
+          `INSERT INTO archive_catalog_creators (
+             canonical_name, normalized_name, seed_source, seed_source_creator_id, is_active, created_at, updated_at
+           ) VALUES ('Stage1Creator', 'stage1creator', 'manual', 'seed-s1', 1, ?, ?)`
+        )
+        .run(now, now).lastInsertRowid
+    );
+    subscriptionId = Number(
+      db
+        .prepare(
+          `INSERT INTO upstream_subscriptions (
+             source, creator_id, source_collection_id, wp_post_id, collection_title, is_active, created_at, updated_at
+           ) VALUES ('ecytt', ?, 'post:9101', 9101, 'Stage1Creator Collection', 1, ?, ?)`
+        )
+        .run(creatorId, now, now).lastInsertRowid
+    );
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    stopUpstreamRadarScheduler();
+    configureUpstreamRadarSchedulerForTest();
+    await stopResourceCatalogUpdater();
+    configureResourceCatalogUpdaterForTest();
+    db.close();
+  });
+
+  afterAll(async () => {
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  function insertEntry(name: string): number {
+    entrySeq += 1;
+    const now = new Date().toISOString();
+    return Number(
+      db
+        .prepare(
+          `INSERT INTO upstream_catalog_entries (
+             subscription_id, source, entry_key, source_order, source_order_label, raw_title, clean_title,
+             is_active, first_seen_at, last_seen_at, content_hash
+           ) VALUES (?, 'ecytt', ?, ?, ?, ?, ?, 1, ?, ?, ?)`
+        )
+        .run(
+          subscriptionId,
+          `ord:${entrySeq}`,
+          entrySeq,
+          `NO.${entrySeq}`,
+          `NO.${entrySeq} ${name}`,
+          name,
+          now,
+          now,
+          `hash-${entrySeq}`
+        ).lastInsertRowid
+    );
+  }
+
+  function insertUnpackingJobRow(archiveName: string): number {
+    const now = new Date().toISOString();
+    return Number(
+      db
+        .prepare(
+          `INSERT INTO upstream_unpack_jobs (
+             creator_id, source, source_archive_path, source_archive_name, source_archive_size,
+             source_archive_mtime, source_archive_sha256,
+             status, cleanup_status, created_at, updated_at
+           ) VALUES (?, 'ecytt', ?, ?, 64, 1700000000000, 'synthetic-sha', 'unpacking', 'not_ready', ?, ?)`
+        )
+        .run(creatorId, path.join(unpackInboxRoot, archiveName), archiveName, now, now).lastInsertRowid
+    );
+  }
+
+  async function writeArchive(name: string): Promise<string> {
+    const filePath = path.join(unpackInboxRoot, 'manual', name);
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.writeFile(filePath, Buffer.concat([VALID_7Z_MAGIC, Buffer.from(`payload-${name}`)]));
+    return filePath;
+  }
+
+  function buildUnpackerOptions(overrides: Partial<SafeArchiveUnpackerOptions> = {}): Omit<SafeArchiveUnpackerOptions, 'db'> {
+    return {
+      galleryRoot,
+      inboxRoot: legacyInboxRoot,
+      processingRoot,
+      waitingRoot,
+      passwordVault: new UpstreamPasswordVault(db, privateRoot),
+      diskGuard: {
+        assertSufficientSpace: async (input) => ({
+          ok: true,
+          role: input.role,
+          targetPath: input.targetPath,
+          availableBytes: 1024 ** 4,
+          requiredBytes: input.requiredBytes,
+          reserveBytes: 0,
+          totalNeededBytes: input.requiredBytes
+        })
+      },
+      sleepFn: async () => undefined,
+      skipMultiVolumeTopologyCheck: true,
+      sevenZipRunner: async (_req, args) => {
+        const archivePath = args[args.length - 1] ?? 'archive';
+        const stem = path.basename(archivePath, path.extname(archivePath));
+        if (args[0] === 'l') {
+          return { code: 0, signal: null, stdout: `----------\nPath = NO.${stem} Set/001.jpg\nSize = 256\n`, stderr: '' };
+        }
+        if (args[0] === 'x') {
+          const outArg = args.find((a) => a.startsWith('-o')) ?? '';
+          const workDir = path.join(outArg.slice(2), `NO.${stem} Set`);
+          await fs.mkdir(workDir, { recursive: true });
+          await fs.writeFile(path.join(workDir, '001.jpg'), `jpg-${stem}`);
+          return { code: 0, signal: null, stdout: 'Everything is Ok', stderr: '' };
+        }
+        return { code: 0, signal: null, stdout: '', stderr: '' };
+      },
+      ...overrides
+    };
+  }
+
+  function createUnpacker(overrides: Partial<SafeArchiveUnpackerOptions> = {}): SafeArchiveUnpacker {
+    const unpacker = new SafeArchiveUnpacker({ db, ...buildUnpackerOptions(overrides) });
+    unpacker.saveSettings({ unpackInboxRoot, fileStableSeconds: 0 });
+    return unpacker;
+  }
+
+  function createTestRadarApp(
+    unpackerOptions: Omit<SafeArchiveUnpackerOptions, 'db'>,
+    customCoordinator?: ShutdownCoordinator
+  ) {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      (req as unknown as { auth?: unknown }).auth = {
+        role: 'admin',
+        capabilities: {
+          canAccessSettings: true,
+          canManageLibrary: true,
+          canManageShares: true
+        }
+      };
+      next();
+    });
+    const fakeWritableStorage = {
+      isPersistentDatabaseWritable: () => true,
+      getState: () => ({
+        usingInMemoryDatabase: false,
+        readOnlyReason: null,
+        databasePath: path.join(root, 'synthetic.sqlite')
+      })
+    };
+    app.use(
+      '/api/admin/upstream-radar',
+      createUpstreamRadarRouter(undefined, {
+        db,
+        unpackerOptions,
+        storage: fakeWritableStorage as never,
+        ...(customCoordinator ? { shutdownCoordinator: customCoordinator } : {})
+      })
+    );
+    return app;
+  }
+
+  describe('G01: reliable workdir ownership proof across exclusive creation and cleanup exits', () => {
+    it('refuses pre-existing unpack-<jobId> directory with UNPACK_WORKDIR_EXISTS and preserves its contents untouched', async () => {
+      const archivePath = await writeArchive('preexisting.7z');
+      const entryId = insertEntry('Preexisting');
+      const preExistingDir = path.join(processingRoot, 'unpack-1');
+      const sentinelFile = path.join(preExistingDir, 'precious-user-file.txt');
+      await fs.mkdir(preExistingDir, { recursive: true });
+      await fs.writeFile(sentinelFile, 'DO-NOT-DELETE');
+
+      const unpacker = createUnpacker();
+      await expect(
+        unpacker.unpackItem({ mode: 'manual', archivePath, source: 'ecytt', creatorId, entryId })
+      ).rejects.toMatchObject({ status: 409, code: 'UNPACK_WORKDIR_EXISTS' });
+
+      expect(await fs.readFile(sentinelFile, 'utf8')).toBe('DO-NOT-DELETE');
+    });
+
+    it('preserves unrelated same-name directory when inode mismatches recorded proof (job ID reuse)', async () => {
+      const jobId = insertUnpackingJobRow('reuse.7z');
+      const workDir = path.join(processingRoot, `unpack-${jobId}`);
+      await fs.mkdir(workDir);
+      const oldProof = await captureOwnedWorkDirProof({
+        unpackJobId: jobId,
+        processingRoot,
+        workDirPath: workDir,
+        createdAt: new Date().toISOString()
+      });
+      writeUpstreamUnpackRuntimeProof(db, {
+        version: 1,
+        unpackJobId: jobId,
+        workdirProof: oldProof,
+        publishIntent: null
+      });
+
+      // Replace unpack-<jobId> with a different directory inode (and force mismatch if FS reused inode).
+      await fs.rm(workDir, { recursive: true, force: true });
+      await fs.mkdir(workDir);
+      const sentinel = path.join(workDir, 'foreign-marker.txt');
+      await fs.writeFile(sentinel, 'keep-me');
+      const currentProof = await captureOwnedWorkDirProof({
+        unpackJobId: jobId,
+        processingRoot,
+        workDirPath: workDir,
+        createdAt: new Date().toISOString()
+      });
+      if (currentProof.dirIno === oldProof.dirIno) {
+        writeUpstreamUnpackRuntimeProof(db, {
+          version: 1,
+          unpackJobId: jobId,
+          workdirProof: { ...oldProof, dirIno: `${oldProof.dirIno}-stale` },
+          publishIntent: null
+        });
+      }
+
+      const unpacker = createUnpacker();
+      const recovered = await unpacker.recoverInterruptedJobs();
+      expect(recovered.recoveredJobIds).toContain(jobId);
+      expect(recovered.cleanedDirCount).toBe(0);
+      expect(await fs.readFile(sentinel, 'utf8')).toBe('keep-me');
+    });
+
+    it('preserves non-directory file or directory under changed processingRoot during startup recovery', async () => {
+      const jobFileId = insertUnpackingJobRow('nondir.7z');
+      const nonDirPath = path.join(processingRoot, `unpack-${jobFileId}`);
+      await fs.writeFile(nonDirPath, 'regular-file-not-a-workdir');
+
+      const jobMovedRootId = insertUnpackingJobRow('movedroot.7z');
+      const oldProcRoot = path.join(root, 'processing-old');
+      await fs.mkdir(oldProcRoot, { recursive: true });
+      const oldWorkDir = path.join(oldProcRoot, `unpack-${jobMovedRootId}`);
+      await fs.mkdir(oldWorkDir, { recursive: true });
+      const oldRootProof = await captureOwnedWorkDirProof({
+        unpackJobId: jobMovedRootId,
+        processingRoot: oldProcRoot,
+        workDirPath: oldWorkDir,
+        createdAt: new Date().toISOString()
+      });
+      writeUpstreamUnpackRuntimeProof(db, {
+        version: 1,
+        unpackJobId: jobMovedRootId,
+        workdirProof: oldRootProof,
+        publishIntent: null
+      });
+      // Old processing root is gone after config migration; only an unrelated same-name directory exists in new processingRoot.
+      await fs.rm(oldProcRoot, { recursive: true, force: true });
+
+      const collisionInNewRoot = path.join(processingRoot, `unpack-${jobMovedRootId}`);
+      await fs.mkdir(collisionInNewRoot, { recursive: true });
+      await fs.writeFile(path.join(collisionInNewRoot, 'unrelated.txt'), 'preserve-new-root');
+
+      const unpacker = createUnpacker();
+      const recovered = await unpacker.recoverInterruptedJobs();
+      expect(recovered.cleanedDirCount).toBe(0);
+      expect(await fs.readFile(nonDirPath, 'utf8')).toBe('regular-file-not-a-workdir');
+      expect(await fs.readFile(path.join(collisionInNewRoot, 'unrelated.txt'), 'utf8')).toBe('preserve-new-root');
+    });
+
+    it('cleans genuinely owned unpack-<jobId> directory during startup recovery when proof matches', async () => {
+      const jobId = insertUnpackingJobRow('owned.7z');
+      const workDir = path.join(processingRoot, `unpack-${jobId}`);
+      await fs.mkdir(workDir);
+      await fs.writeFile(path.join(workDir, 'temp.bin'), 'temp');
+      const proof = await captureOwnedWorkDirProof({
+        unpackJobId: jobId,
+        processingRoot,
+        workDirPath: workDir,
+        createdAt: new Date().toISOString()
+      });
+      writeUpstreamUnpackRuntimeProof(db, {
+        version: 1,
+        unpackJobId: jobId,
+        workdirProof: proof,
+        publishIntent: null
+      });
+
+      const unpacker = createUnpacker();
+      const recovered = await unpacker.recoverInterruptedJobs();
+      expect(recovered.cleanedDirCount).toBe(1);
+      await expect(fs.stat(workDir)).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+  });
+
+  describe('Closure 2 (GPT §6.2 P1): Manual retry-cleanup admission completion gate', () => {
+    function seedAdmissionPlanAndItem(
+      planId: string,
+      itemKey: string,
+      state: string,
+      waitingParentName: string,
+      waitingWorkDirName: string,
+      unpackJobId: number
+    ): void {
+      const now = new Date().toISOString();
+      const inputRoot = path.join(waitingRoot, waitingParentName);
+      const payload = {
+        planId,
+        creatorId,
+        inputRoot,
+        items: [
+          {
+            key: itemKey,
+            sourceName: waitingWorkDirName,
+            sourcePath: path.join(inputRoot, waitingWorkDirName),
+            upstreamOrigin: { unpackJobId }
+          }
+        ]
+      };
+      db.prepare(
+        `INSERT INTO archive_local_admission_plans (
+           plan_id, content_hash, payload_json, created_at, updated_at
+         ) VALUES (?, 'h1', ?, ?, ?)`
+      ).run(planId, JSON.stringify(payload), now, now);
+      db.prepare(
+        `INSERT INTO archive_local_admission_items (
+           plan_id, item_key, state, manifest_json, updated_at
+         ) VALUES (?, ?, ?, '{}', ?)`
+      ).run(planId, itemKey, state, now);
+    }
+
+    it('rejects manual retry-cleanup with 409 when linked admission item is indexed (not completed), then allows idempotent recycle once completed', async () => {
+      const archivePath = await writeArchive('gate-01.7z');
+      const entryId = insertEntry('Gate01');
+      const recycleSpy = vi.fn(async (targetPath: string) => ({ targetPath, recycled: true }));
+      const opts = buildUnpackerOptions({ recycler: { recycle: recycleSpy } });
+      const unpacker = new SafeArchiveUnpacker({ db, ...opts });
+      unpacker.saveSettings({ unpackInboxRoot, fileStableSeconds: 0 });
+
+      const unpacked = await unpacker.unpackItem({ mode: 'manual', archivePath, source: 'ecytt', creatorId, entryId });
+      seedAdmissionPlanAndItem(
+        'plan-gate-1',
+        'item-1',
+        'indexed',
+        unpacked.waitingParentName!,
+        unpacked.waitingWorkDirName!,
+        unpacked.id
+      );
+      const prov = readUpstreamUnpackProvenance(db, unpacked.id)!;
+      writeUpstreamUnpackProvenance(db, { ...prov, fulfilledByPlanKey: 'plan-gate-1:item-1' });
+      db.prepare(
+        `UPDATE upstream_unpack_jobs
+         SET status = 'ingested', cleanup_status = 'pending'
+         WHERE id = ?`
+      ).run(unpacked.id);
+
+      await expect(unpacker.recycleCompletedJobSource(unpacked.id)).rejects.toMatchObject({
+        status: 409,
+        code: 'ADMISSION_ITEM_NOT_COMPLETED'
+      });
+      expect(recycleSpy).toHaveBeenCalledTimes(0);
+      await expect(fs.stat(archivePath)).resolves.toBeDefined();
+
+      // HTTP route also surfaces 409 cleanly.
+      const app = createTestRadarApp(opts);
+      const httpRes = await requestTestApp(app, 'POST', `/api/admin/upstream-radar/unpack/jobs/${unpacked.id}/retry-cleanup`);
+      expect(httpRes.status).toBe(409);
+      expect(httpRes.body.code).toBe('ADMISSION_ITEM_NOT_COMPLETED');
+      expect(recycleSpy).toHaveBeenCalledTimes(0);
+
+      // Transition admission item to completed -> retry succeeds and is idempotent.
+      db.prepare("UPDATE archive_local_admission_items SET state = 'completed' WHERE plan_id = 'plan-gate-1' AND item_key = 'item-1'").run();
+      const first = await unpacker.recycleCompletedJobSource(unpacked.id);
+      expect(first.cleanupStatus).toBe('recycled');
+      expect(recycleSpy).toHaveBeenCalledTimes(1);
+
+      const second = await unpacker.recycleCompletedJobSource(unpacked.id);
+      expect(second.cleanupStatus).toBe('recycled');
+      expect(recycleSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('also blocks legacy ingested jobs missing fulfilled_by_plan_key when an uncompleted admission item matches the waiting dir', async () => {
+      const archivePath = await writeArchive('gate-legacy.7z');
+      const entryId = insertEntry('GateLegacy');
+      const recycleSpy = vi.fn(async (targetPath: string) => ({ targetPath, recycled: true }));
+      const unpacker = createUnpacker({ recycler: { recycle: recycleSpy } });
+
+      const unpacked = await unpacker.unpackItem({ mode: 'manual', archivePath, source: 'ecytt', creatorId, entryId });
+      seedAdmissionPlanAndItem(
+        'plan-legacy-1',
+        'item-legacy',
+        'files_verified',
+        unpacked.waitingParentName!,
+        unpacked.waitingWorkDirName!,
+        unpacked.id
+      );
+      const legacyProv = readUpstreamUnpackProvenance(db, unpacked.id)!;
+      const { fulfilledByPlanKey: _omitPlanKey, ...legacyProvWithoutKey } = legacyProv;
+      writeUpstreamUnpackProvenance(db, legacyProvWithoutKey);
+      db.prepare(
+        `UPDATE upstream_unpack_jobs
+         SET status = 'ingested', cleanup_status = 'pending'
+         WHERE id = ?`
+      ).run(unpacked.id);
+
+      await expect(unpacker.recycleCompletedJobSource(unpacked.id)).rejects.toMatchObject({
+        status: 409,
+        code: 'ADMISSION_ITEM_NOT_COMPLETED'
+      });
+      expect(recycleSpy).toHaveBeenCalledTimes(0);
+
+      db.prepare("UPDATE archive_local_admission_items SET state = 'completed' WHERE plan_id = 'plan-legacy-1'").run();
+      const recycled = await unpacker.recycleCompletedJobSource(unpacked.id);
+      expect(recycled.cleanupStatus).toBe('recycled');
+      expect(recycleSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('G03: publish-to-waiting 2-breakpoint crash recovery & zero-contamination invariant', () => {
+    it('keeps waiting_parent_name and waiting_work_dir_name NULL throughout unpacking and rolls back pre-rename crash cleanly', async () => {
+      const archivePath = await writeArchive('bp1-pre-rename.7z');
+      const entryId = insertEntry('Bp1');
+      let observedDuringUnpack: { waiting_parent_name: string | null; waiting_work_dir_name: string | null } | undefined;
+
+      const unpacker = createUnpacker({
+        sevenZipRunner: async (_req, args) => {
+          if (args[0] === 'l') {
+            return { code: 0, signal: null, stdout: '----------\nPath = NO.Bp1 Set/001.jpg\nSize = 128\n', stderr: '' };
+          }
+          observedDuringUnpack = db
+            .prepare('SELECT waiting_parent_name, waiting_work_dir_name FROM upstream_unpack_jobs WHERE id = 1')
+            .get() as { waiting_parent_name: string | null; waiting_work_dir_name: string | null };
+          const outArg = args.find((a) => a.startsWith('-o')) ?? '';
+          const workDir = path.join(outArg.slice(2), 'NO.Bp1 Set');
+          await fs.mkdir(workDir, { recursive: true });
+          await fs.writeFile(path.join(workDir, '001.jpg'), 'bp1-img');
+          return { code: 0, signal: null, stdout: 'Everything is Ok', stderr: '' };
+        }
+      });
+
+      const realRename = fs.rename.bind(fs);
+      let injected = false;
+      vi.spyOn(fs, 'rename').mockImplementation(async (src, dst) => {
+        if (!injected && String(dst).includes('NO.Bp1 Set')) {
+          injected = true;
+          const rowBeforeRename = db
+            .prepare('SELECT status, waiting_parent_name, waiting_work_dir_name FROM upstream_unpack_jobs WHERE id = 1')
+            .get() as { status: string; waiting_parent_name: string | null; waiting_work_dir_name: string | null };
+          expect(rowBeforeRename).toEqual({
+            status: 'unpacking',
+            waiting_parent_name: null,
+            waiting_work_dir_name: null
+          });
+          expect(readUpstreamUnpackRuntimeProof(db, 1)?.publishIntent).toBeTruthy();
+          throw Object.assign(new Error('Simulated crash before waiting rename'), { code: 'EIO' });
+        }
+        return realRename(src, dst);
+      });
+
+      await expect(
+        unpacker.unpackItem({ mode: 'manual', archivePath, source: 'ecytt', creatorId, entryId })
+      ).rejects.toThrow(/Simulated crash before waiting rename/);
+      expect(observedDuringUnpack).toEqual({ waiting_parent_name: null, waiting_work_dir_name: null });
+
+      const failedRow = db
+        .prepare('SELECT status, waiting_parent_name, waiting_work_dir_name FROM upstream_unpack_jobs WHERE id = 1')
+        .get() as { status: string; waiting_parent_name: string | null; waiting_work_dir_name: string | null };
+      expect(failedRow).toEqual({
+        status: 'failed',
+        waiting_parent_name: null,
+        waiting_work_dir_name: null
+      });
+    });
+
+    it('recovers post-rename/pre-DB-commit crash to unpacked when target matches provenance, and marks NEEDS_REVIEW when tampered', async () => {
+      const archivePath = await writeArchive('bp2-post-rename.7z');
+      const entryId = insertEntry('Bp2');
+      const unpacker = createUnpacker();
+      const normalJob = await unpacker.unpackItem({ mode: 'manual', archivePath, source: 'ecytt', creatorId, entryId });
+
+      const provenance = readUpstreamUnpackProvenance(db, normalJob.id);
+      expect(provenance).toBeTruthy();
+      const targetDir = path.join(waitingRoot, normalJob.waitingParentName!, normalJob.waitingWorkDirName!);
+      const targetStat = await fs.lstat(targetDir, { bigint: true });
+
+      const publishIntent = {
+        version: 1 as const,
+        unpackJobId: normalJob.id,
+        creatorId,
+        targetVolumeId: provenance!.targetVolumeId,
+        waitingRoot,
+        waitingRootKey: provenance!.waitingRootKey,
+        waitingParentName: normalJob.waitingParentName!,
+        waitingWorkDirName: normalJob.waitingWorkDirName!,
+        sourceDirDev: provenance!.dirDev,
+        sourceDirIno: provenance!.dirIno,
+        sourceDirMtimeNs: String(targetStat.mtimeNs),
+        fileCount: provenance!.fileCount,
+        totalBytes: provenance!.totalBytes,
+        manifestDigest: provenance!.manifestDigest,
+        preparedAt: new Date().toISOString()
+      };
+
+      // Simulate Breakpoint 2a: rename succeeded into waitingRoot, then crashed before DB commit.
+      db.prepare('DELETE FROM app_settings WHERE key = ?').run(`upstream_unpack.provenance.v1:${normalJob.id}`);
+      db.prepare(
+        `UPDATE upstream_unpack_jobs
+         SET status = 'unpacking', waiting_parent_name = NULL, waiting_work_dir_name = NULL, updated_at = ?
+         WHERE id = ?`
+      ).run(new Date().toISOString(), normalJob.id);
+      writeUpstreamUnpackRuntimeProof(db, {
+        version: 1,
+        unpackJobId: normalJob.id,
+        workdirProof: null,
+        publishIntent
+      });
+
+      const resumed = await unpacker.recoverInterruptedJobs();
+      expect(resumed.resumedPublishedJobIds).toEqual([normalJob.id]);
+      const resumedRow = db
+        .prepare('SELECT status, waiting_parent_name, waiting_work_dir_name FROM upstream_unpack_jobs WHERE id = ?')
+        .get(normalJob.id) as { status: string; waiting_parent_name: string | null; waiting_work_dir_name: string | null };
+      expect(resumedRow).toEqual({
+        status: 'unpacked',
+        waiting_parent_name: normalJob.waitingParentName,
+        waiting_work_dir_name: normalJob.waitingWorkDirName
+      });
+
+      // Simulate Breakpoint 2b: target directory was tampered after rename -> NEEDS_REVIEW, target preserved.
+      await fs.writeFile(path.join(targetDir, 'unexpected-tamper.jpg'), 'tampered');
+      db.prepare(
+        `UPDATE upstream_unpack_jobs
+         SET status = 'unpacking', waiting_parent_name = NULL, waiting_work_dir_name = NULL
+         WHERE id = ?`
+      ).run(normalJob.id);
+      writeUpstreamUnpackRuntimeProof(db, {
+        version: 1,
+        unpackJobId: normalJob.id,
+        workdirProof: null,
+        publishIntent
+      });
+
+      const needsReview = await unpacker.recoverInterruptedJobs();
+      expect(needsReview.needsReviewJobIds).toEqual([normalJob.id]);
+      const reviewRow = db
+        .prepare('SELECT status, error_code, waiting_parent_name FROM upstream_unpack_jobs WHERE id = ?')
+        .get(normalJob.id) as { status: string; error_code: string | null; waiting_parent_name: string | null };
+      expect(reviewRow).toEqual({
+        status: 'failed',
+        error_code: 'UNPACK_PUBLISH_NEEDS_REVIEW',
+        waiting_parent_name: null
+      });
+      expect(await fs.readFile(path.join(targetDir, 'unexpected-tamper.jpg'), 'utf8')).toBe('tampered');
+    });
+  });
+
+  describe('G04: distinguish definite absence from transient I/O errors in stale detection & dismissal', () => {
+    it('never marks a healthy unpacked job stale on transient parent readdir EACCES/EIO, and blocks unsafe dismiss', async () => {
+      const archivePath = await writeArchive('g04-healthy.7z');
+      const entryId = insertEntry('G04Healthy');
+      const unpacker = createUnpacker();
+      const job = await unpacker.unpackItem({ mode: 'manual', archivePath, source: 'ecytt', creatorId, entryId });
+
+      // 1. dismissStaleUnpackedJob refuses when waiting target still exists on disk.
+      expect(() => unpacker.dismissStaleUnpackedJob(job.id)).toThrow(/WAITING_TARGET_STILL_PRESENT/);
+
+      // 2. dismissStaleUnpackedJob refuses when waiting target stat fails with EACCES (transient error).
+      const targetDir = path.join(waitingRoot, job.waitingParentName!, job.waitingWorkDirName!);
+      const realLstatSync = fsSync.lstatSync.bind(fsSync);
+      const lstatSpy = vi.spyOn(fsSync, 'lstatSync').mockImplementation(((p: Parameters<typeof fsSync.lstatSync>[0], opts?: Parameters<typeof fsSync.lstatSync>[1]) => {
+        if (path.normalize(String(p)).toLowerCase() === path.normalize(targetDir).toLowerCase()) {
+          const err = new Error('Simulated EACCES') as NodeJS.ErrnoException;
+          err.code = 'EACCES';
+          throw err;
+        }
+        return realLstatSync(p, opts);
+      }) as typeof fsSync.lstatSync);
+      expect(() => unpacker.dismissStaleUnpackedJob(job.id)).toThrow(/WAITING_TARGET_UNREADABLE/);
+      lstatSpy.mockRestore();
+
+      // 3. LocalAdmissionWebService.workspace() does NOT put unreadable parent's jobs into staleJobIds!
+      db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('local-admission.waiting-root.v1', ?)").run(
+        waitingRoot
+      );
+      const parentDir = path.join(waitingRoot, job.waitingParentName!);
+      const realReaddir = fs.readdir.bind(fs);
+      const readdirSpy = vi.spyOn(fs, 'readdir').mockImplementation((async (p: Parameters<typeof fs.readdir>[0], opts?: never) => {
+        if (path.normalize(String(p)).toLowerCase() === path.normalize(parentDir).toLowerCase()) {
+          const err = new Error('Simulated EIO on parent') as NodeJS.ErrnoException;
+          err.code = 'EIO';
+          throw err;
+        }
+        return realReaddir(p, opts);
+      }) as typeof fs.readdir);
+
+      const webService = new LocalAdmissionWebService(db, galleryRoot);
+      const ws = await webService.workspace();
+      readdirSpy.mockRestore();
+      expect(ws.unpackedReadySummary?.staleJobCount ?? 0).toBe(0);
+      expect(ws.unpackedReadySummary?.staleJobIds ?? []).toEqual([]);
+      expect(ws.unpackedReadySummary?.unverifiedJobCount).toBe(1);
+
+      // 4. Genuine ENOENT allows dismissal to cancelled (STALE_UNPACK_DISMISSED) cleanly.
+      await fs.rm(targetDir, { recursive: true, force: true });
+      const dismissed = unpacker.dismissStaleUnpackedJob(job.id);
+      expect(dismissed.status).toBe('cancelled');
+      expect(dismissed.errorCode).toBe('STALE_UNPACK_DISMISSED');
+    });
+  });
+
+  describe('G05: shutdown & client disconnect abort batch unpack and drain active work', () => {
+    it('stops execute-batch before starting item 2 when shutdown starts, and waitForIdle drains active work', async () => {
+      const a1 = await writeArchive('batch-1.7z');
+      const a2 = await writeArchive('batch-2.7z');
+      const e1 = insertEntry('Batch1');
+      const e2 = insertEntry('Batch2');
+
+      let startedCount = 0;
+      let releaseFirst!: () => void;
+      const firstStarted = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      let resumeFirst!: () => void;
+      const gateFirst = new Promise<void>((resolve) => {
+        resumeFirst = resolve;
+      });
+
+      const opts = buildUnpackerOptions({
+        sevenZipRunner: async (_req, args) => {
+          const archivePath = args[args.length - 1] ?? 'archive';
+          const stem = path.basename(archivePath, path.extname(archivePath));
+          if (args[0] === 'l') {
+            return { code: 0, signal: null, stdout: `----------\nPath = NO.${stem} Set/001.jpg\nSize = 128\n`, stderr: '' };
+          }
+          startedCount += 1;
+          if (startedCount === 1) {
+            releaseFirst();
+            await gateFirst;
+          }
+          const outArg = args.find((a) => a.startsWith('-o')) ?? '';
+          const workDir = path.join(outArg.slice(2), `NO.${stem} Set`);
+          await fs.mkdir(workDir, { recursive: true });
+          await fs.writeFile(path.join(workDir, '001.jpg'), 'img');
+          return { code: 0, signal: null, stdout: 'Everything is Ok', stderr: '' };
+        }
+      });
+      // Persist settings once before HTTP call.
+      new SafeArchiveUnpacker({ db, ...opts }).saveSettings({ unpackInboxRoot, fileStableSeconds: 0 });
+
+      const testCoordinator = new ShutdownCoordinator({ drainTimeoutMs: 2000 });
+      const app = createTestRadarApp(opts, testCoordinator);
+
+      const batchPromise = requestTestApp(app, 'POST', '/api/admin/upstream-radar/unpack/execute-batch', {}, {
+        items: [
+          { mode: 'manual', archivePath: a1, source: 'ecytt', creatorId, entryId: e1 },
+          { mode: 'manual', archivePath: a2, source: 'ecytt', creatorId, entryId: e2 }
+        ]
+      });
+
+      await firstStarted;
+      let idleResolved = false;
+      const idleWait = SafeArchiveUnpacker.waitForIdle().then(() => {
+        idleResolved = true;
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(idleResolved).toBe(false);
+
+      // Trigger shutdown draining on testCoordinator while item 1 finishes -> item 2 MUST NOT start!
+      const shutdownPromise = testCoordinator.shutdown('SIGTERM');
+      resumeFirst();
+
+      const res = await batchPromise;
+      await idleWait;
+      await shutdownPromise;
+      expect(idleResolved).toBe(true);
+      expect(res.status).toBe(200);
+      expect(startedCount).toBe(1);
+      expect(res.body.stoppedEarly).toBe(true);
+      expect(res.body.stopReason).toBe('shutdown');
+      expect(res.body.results).toHaveLength(1);
+
+      // Starting a new unpack while global shutdownCoordinator is draining throws ServiceShuttingDownError immediately.
+      const globalDrainSpy = vi.spyOn(shutdownCoordinator, 'isDraining').mockReturnValue(true);
+      try {
+        const unpacker = createUnpacker();
+        await expect(
+          unpacker.unpackItem({ mode: 'manual', archivePath: a2, source: 'ecytt', creatorId, entryId: e2 })
+        ).rejects.toBeInstanceOf(ServiceShuttingDownError);
+      } finally {
+        globalDrainSpy.mockRestore();
+      }
+    });
+  });
+
+  describe('§6.4: background timer and scheduler uncaught error hardening', () => {
+    it('catches delayed restart failures in resource-catalog-updater with backoff and recovers cleanly', async () => {
+      vi.useFakeTimers();
+      try {
+        let attempts = 0;
+        let lastExitHandler: ((code: number) => void) | null = null;
+        configureResourceCatalogUpdaterForTest({
+          isWritable: () => true,
+          getDatabasePath: () => path.join(root, 'fake.sqlite'),
+          assertOpenAllowed: () => undefined,
+          isDraining: () => false,
+          baseRestartDelayMs: 50,
+          maxRestartDelayMs: 200,
+          createWorker: () => {
+            attempts += 1;
+            if (attempts === 2) {
+              throw new Error('Simulated worker spawn failure on restart');
+            }
+            const handlers: Record<string, Array<(...args: unknown[]) => void>> = {};
+            const fakeWorker = {
+              on(event: string, fn: (...args: unknown[]) => void) {
+                (handlers[event] ??= []).push(fn);
+                if (event === 'exit') {
+                  lastExitHandler = fn as (code: number) => void;
+                }
+                return fakeWorker;
+              },
+              once(event: string, fn: (...args: unknown[]) => void) {
+                (handlers[event] ??= []).push(fn);
+                return fakeWorker;
+              },
+              postMessage: () => {
+                // Immediately fire exit so stopResourceCatalogUpdater resolves cleanly under fake timers.
+                for (const fn of handlers.exit ?? []) fn(0);
+              },
+              terminate: vi.fn(async () => 0)
+            };
+            return fakeWorker as never;
+          }
+        });
+
+        startResourceCatalogUpdater();
+        expect(attempts).toBe(1);
+        expect(lastExitHandler).toBeTruthy();
+
+        // Simulate unexpected exit -> schedules restart #2 (which throws) -> caught & schedules backoff restart #3!
+        lastExitHandler!(1);
+        await vi.advanceTimersByTimeAsync(60);
+        expect(attempts).toBe(2);
+
+        // Next backoff attempt (50 * 2^1 = 100ms) succeeds without uncaught exception!
+        await vi.advanceTimersByTimeAsync(110);
+        expect(attempts).toBe(3);
+
+        await stopResourceCatalogUpdater();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('catches upstream-scheduler tick initialization throws without unhandledRejection or overlapping runs', async () => {
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => unhandled.push(reason);
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        let calls = 0;
+        configureUpstreamRadarSchedulerForTest({
+          isWritable: () => true,
+          isDraining: () => false,
+          createService: () => {
+            calls += 1;
+            if (calls === 1) {
+              throw new Error('Simulated sync init error');
+            }
+            return {
+              listSources: () => {
+                if (calls === 2) {
+                  throw new Error('Simulated listSources throw');
+                }
+                return [];
+              },
+              syncSource: vi.fn(async () => ({
+                source: 'ecytt',
+                checkedCount: 0,
+                updatedCount: 0,
+                circuitOpenCount: 0,
+                errorCount: 0,
+                errors: []
+              })) as never
+            };
+          }
+        });
+
+        await expect(triggerUpstreamRadarSchedulerTick()).resolves.toBeUndefined();
+        await expect(triggerUpstreamRadarSchedulerTick()).resolves.toBeUndefined();
+        await expect(triggerUpstreamRadarSchedulerTick()).resolves.toBeUndefined();
+        expect(calls).toBe(3);
+        expect(unhandled).toEqual([]);
+
+        startUpstreamRadarScheduler();
+        stopUpstreamRadarScheduler();
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
+    });
+
+    it('P2-4: applies exponential backoff on rapid spawn-then-crash loops and awaits terminate() when postMessage throws', async () => {
+      vi.useFakeTimers();
+      try {
+        let spawnCount = 0;
+        const exitHandlers: Array<(code: number) => void> = [];
+        let resolveTerminate!: (code: number) => void;
+        let terminateSettled = false;
+
+        configureResourceCatalogUpdaterForTest({
+          isWritable: () => true,
+          getDatabasePath: () => path.join(root, 'fake-backoff.sqlite'),
+          assertOpenAllowed: () => undefined,
+          isDraining: () => false,
+          baseRestartDelayMs: 50,
+          maxRestartDelayMs: 400,
+          healthyRuntimeResetMs: 30_000,
+          createWorker: () => {
+            spawnCount += 1;
+            const currentSpawn = spawnCount;
+            const handlers: Record<string, Array<(...args: unknown[]) => void>> = {};
+            const fakeWorker = {
+              on(event: string, fn: (...args: unknown[]) => void) {
+                (handlers[event] ??= []).push(fn);
+                if (event === 'exit') {
+                  exitHandlers.push(fn as (code: number) => void);
+                }
+                return fakeWorker;
+              },
+              once(event: string, fn: (...args: unknown[]) => void) {
+                (handlers[event] ??= []).push(fn);
+                return fakeWorker;
+              },
+              postMessage: () => {
+                if (currentSpawn === 3) {
+                  throw new Error('Worker port already closed');
+                }
+                for (const fn of handlers.exit ?? []) fn(0);
+              },
+              terminate: vi.fn(
+                () =>
+                  new Promise<number>((resolve) => {
+                    resolveTerminate = (code: number) => {
+                      terminateSettled = true;
+                      resolve(code);
+                    };
+                  })
+              )
+            };
+            return fakeWorker as never;
+          }
+        });
+
+        startResourceCatalogUpdater();
+        expect(spawnCount).toBe(1);
+
+        // Crash #1 immediately -> 1st retry after 50ms (50 * 2^0)
+        exitHandlers[0]!(1);
+        await vi.advanceTimersByTimeAsync(45);
+        expect(spawnCount).toBe(1);
+        await vi.advanceTimersByTimeAsync(10);
+        expect(spawnCount).toBe(2);
+
+        // Crash #2 immediately -> 2nd retry MUST back off to 100ms (50 * 2^1), NOT 50ms!
+        exitHandlers[1]!(1);
+        await vi.advanceTimersByTimeAsync(60);
+        expect(spawnCount).toBe(2);
+        await vi.advanceTimersByTimeAsync(50);
+        expect(spawnCount).toBe(3);
+
+        // On spawn #3, postMessage('stop') throws -> stopResourceCatalogUpdater MUST await terminate()!
+        let stopResolved = false;
+        const stopPromise = stopResourceCatalogUpdater().then(() => {
+          stopResolved = true;
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(stopResolved).toBe(false);
+        expect(terminateSettled).toBe(false);
+
+        resolveTerminate(0);
+        await stopPromise;
+        expect(stopResolved).toBe(true);
+        expect(terminateSettled).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  describe('Round 2 hardening: P1-4, P1-5, P2-1, P2-2, P2-3 & P3', () => {
+    function seedStagingTaskForUnpack(entryId: number, archiveName: string): { batchId: string; taskId: number } {
+      const now = new Date().toISOString();
+      const batchId = `batch-r2-${entryId}`;
+      db.prepare(
+        `INSERT INTO upstream_staging_batches (
+           id, cloud_root_path, topology_mode, local_unpack_inbox_root, status, created_at, updated_at
+         ) VALUES (?, '/cos待入库总汇', 'batch_flat_source', ?, 'downloaded', ?, ?)`
+      ).run(batchId, unpackInboxRoot, now, now);
+      const taskId = Number(
+        db
+          .prepare(
+            `INSERT INTO upstream_staging_tasks (
+               batch_id, subscription_id, entry_id, creator_id, source, source_collection_id, source_order,
+               expected_remote_filename, cloud_target_relative_dir, status, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, 'ecytt', 'post:9101', ?, ?, 'ecytt__Stage1Creator', 'downloaded', ?, ?)`
+          )
+          .run(batchId, subscriptionId, entryId, creatorId, entrySeq, archiveName, now, now).lastInsertRowid
+      );
+      return { batchId, taskId };
+    }
+
+    it('P1-4: Breakpoint 2b (needs_review) marks staging task failed (NOT downloaded) in both catch and recoverInterruptedJobs', async () => {
+      const entryId = insertEntry('StagingNeedsReviewCatch');
+      const { batchId, taskId } = seedStagingTaskForUnpack(entryId, 'p14-catch.7z');
+      const batchDir = path.join(unpackInboxRoot, batchId, 'ecytt__Stage1Creator');
+      await fs.mkdir(batchDir, { recursive: true });
+      const archivePath = path.join(batchDir, 'p14-catch.7z');
+      await fs.writeFile(archivePath, Buffer.concat([VALID_7Z_MAGIC, Buffer.from('p14-catch-data')]));
+
+      const targetWorkDir = path.join(waitingRoot, 'Stage1Creator', 'NO.p14-catch Set');
+      const realRename = fs.rename.bind(fs);
+      let intercepted = false;
+      const renameSpy = vi.spyOn(fs, 'rename').mockImplementation(async (oldPath, newPath) => {
+        if (!intercepted && path.normalize(String(newPath)).toLowerCase() === path.normalize(targetWorkDir).toLowerCase()) {
+          intercepted = true;
+          // Create a conflicting DIFFERENT directory at targetWorkDir and fail rename so Breakpoint 2b triggers!
+          await fs.mkdir(targetWorkDir, { recursive: true });
+          await fs.writeFile(path.join(targetWorkDir, 'unrelated.jpg'), 'foreign-content');
+          throw new Error('Simulated rename conflict after publishIntent');
+        }
+        return realRename(oldPath, newPath);
+      });
+
+      const unpacker = createUnpacker();
+      await expect(
+        unpacker.unpackItem({ mode: 'staging', stagingTaskId: taskId, archivePath })
+      ).rejects.toMatchObject({ status: 409, code: 'UNPACK_PUBLISH_NEEDS_REVIEW' });
+      renameSpy.mockRestore();
+
+      const taskAfterCatch = db
+        .prepare('SELECT status, last_error FROM upstream_staging_tasks WHERE id = ?')
+        .get(taskId) as { status: string; last_error: string | null };
+      expect(taskAfterCatch.status).toBe('failed');
+      expect(taskAfterCatch.last_error).toContain('目录身份或文件清单');
+      const jobAfterCatch = db
+        .prepare('SELECT id, status, error_code FROM upstream_unpack_jobs WHERE staging_task_id = ?')
+        .get(taskId) as { id: number; status: string; error_code: string };
+      expect(jobAfterCatch.status).toBe('failed');
+      expect(jobAfterCatch.error_code).toBe('UNPACK_PUBLISH_NEEDS_REVIEW');
+      // publishIntent is preserved for forensic/manual review!
+      expect(readUpstreamUnpackRuntimeProof(db, jobAfterCatch.id)?.publishIntent).not.toBeNull();
+      // Foreign target directory untouched!
+      expect(await fs.readFile(path.join(targetWorkDir, 'unrelated.jpg'), 'utf8')).toBe('foreign-content');
+
+      // Part B: Startup recoverInterruptedJobs with mode='staging' Breakpoint 2b MUST ALSO mark staging task 'failed' (NOT 'downloaded')!
+      const entryId2 = insertEntry('StagingNeedsReviewStartup');
+      const { taskId: taskId2 } = seedStagingTaskForUnpack(entryId2, 'p14-startup.7z');
+      const now = new Date().toISOString();
+      db.prepare("UPDATE upstream_staging_tasks SET status = 'unpacking', updated_at = ? WHERE id = ?").run(now, taskId2);
+      const jobId2 = Number(
+        db
+          .prepare(
+            `INSERT INTO upstream_unpack_jobs (
+               staging_task_id, subscription_id, entry_id, creator_id, source,
+               source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256,
+               status, cleanup_status, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, 'ecytt', ?, 'p14-startup.7z', 64, 1700000000000, 'sha-p14-2', 'unpacking', 'not_ready', ?, ?)`
+          )
+          .run(taskId2, subscriptionId, entryId2, creatorId, path.join(unpackInboxRoot, 'p14-startup.7z'), now, now)
+          .lastInsertRowid
+      );
+      const conflictDir2 = path.join(waitingRoot, 'Stage1Creator', 'NO.p14-startup Set');
+      await fs.mkdir(conflictDir2, { recursive: true });
+      await fs.writeFile(path.join(conflictDir2, 'other.jpg'), 'other');
+      const canonicalWait = await fs.realpath(waitingRoot);
+      writeUpstreamUnpackRuntimeProof(db, {
+        version: 1,
+        unpackJobId: jobId2,
+        workdirProof: null,
+        publishIntent: {
+          version: 1,
+          unpackJobId: jobId2,
+          creatorId,
+          targetVolumeId: 1,
+          waitingRoot: canonicalWait,
+          waitingRootKey: computeWaitingRootKey(canonicalWait),
+          waitingParentName: 'Stage1Creator',
+          waitingWorkDirName: 'NO.p14-startup Set',
+          sourceDirDev: '999999',
+          sourceDirIno: '888888',
+          sourceDirMtimeNs: '1',
+          fileCount: 1,
+          totalBytes: 128,
+          manifestDigest: 'a'.repeat(64),
+          preparedAt: now
+        }
+      });
+
+      const recovery = await unpacker.recoverInterruptedJobs();
+      expect(recovery.needsReviewJobIds).toContain(jobId2);
+      const taskAfterRecover = db
+        .prepare('SELECT status, last_error FROM upstream_staging_tasks WHERE id = ?')
+        .get(taskId2) as { status: string; last_error: string | null };
+      expect(taskAfterRecover.status).toBe('failed');
+      expect(taskAfterRecover.last_error).not.toContain('可重新扫描并解包');
+      expect(readUpstreamUnpackRuntimeProof(db, jobId2)?.publishIntent).not.toBeNull();
+    });
+
+    it('P1-5: offline waiting volume (waitingRoot or waitingParentDir ENOENT) during recoverInterruptedJobs never returns not_moved or destroys publishIntent', async () => {
+      const entryId = insertEntry('OfflineWaitingVol');
+      const { taskId } = seedStagingTaskForUnpack(entryId, 'p15-offline.7z');
+      const now = new Date().toISOString();
+      db.prepare("UPDATE upstream_staging_tasks SET status = 'unpacking', updated_at = ? WHERE id = ?").run(now, taskId);
+      const jobId = Number(
+        db
+          .prepare(
+            `INSERT INTO upstream_unpack_jobs (
+               staging_task_id, subscription_id, entry_id, creator_id, source,
+               source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256,
+               status, cleanup_status, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, 'ecytt', ?, 'p15-offline.7z', 64, 1700000000000, 'sha-p15', 'unpacking', 'not_ready', ?, ?)`
+          )
+          .run(taskId, subscriptionId, entryId, creatorId, path.join(unpackInboxRoot, 'p15-offline.7z'), now, now)
+          .lastInsertRowid
+      );
+
+      const offlineWaitingRoot = path.join(root, 'detached-usb-waiting-root-enoent');
+      writeUpstreamUnpackRuntimeProof(db, {
+        version: 1,
+        unpackJobId: jobId,
+        workdirProof: null,
+        publishIntent: {
+          version: 1,
+          unpackJobId: jobId,
+          creatorId,
+          targetVolumeId: 1,
+          waitingRoot: offlineWaitingRoot,
+          waitingRootKey: computeWaitingRootKey(offlineWaitingRoot),
+          waitingParentName: 'Stage1Creator',
+          waitingWorkDirName: 'NO.p15 Offline Set',
+          sourceDirDev: '1',
+          sourceDirIno: '2',
+          sourceDirMtimeNs: '3',
+          fileCount: 2,
+          totalBytes: 512,
+          manifestDigest: 'b'.repeat(64),
+          preparedAt: now
+        }
+      });
+
+      const unpacker = createUnpacker();
+      const recovery = await unpacker.recoverInterruptedJobs();
+      expect(recovery.needsReviewJobIds).toContain(jobId);
+
+      const job = unpacker.getJob(jobId)!;
+      expect(job.status).toBe('failed');
+      expect(job.errorCode).toBe('UNPACK_PUBLISH_NEEDS_REVIEW');
+      // publishIntent MUST remain preserved intact!
+      const persistedProof = readUpstreamUnpackRuntimeProof(db, jobId);
+      expect(persistedProof?.publishIntent?.waitingWorkDirName).toBe('NO.p15 Offline Set');
+      // Linked staging task MUST be 'failed' (not reverted to 'downloaded')!
+      const task = db.prepare('SELECT status FROM upstream_staging_tasks WHERE id = ?').get(taskId) as { status: string };
+      expect(task.status).toBe('failed');
+    });
+
+    it('P2-1 & P2-2: dismissStaleUnpackedJob permits dismissing provenance-less/replaced-inode dirs and fails closed on symlink/non-dir waitingRoot or parent', async () => {
+      const archivePath = await writeArchive('p21-stale.7z');
+      const entryId = insertEntry('P21Stale');
+      const unpacker = createUnpacker();
+      const job = await unpacker.unpackItem({ mode: 'manual', archivePath, source: 'ecytt', creatorId, entryId });
+      const targetDir = path.join(waitingRoot, job.waitingParentName!, job.waitingWorkDirName!);
+
+      // Healthy provenance-matched directory is STILL blocked by WAITING_TARGET_STILL_PRESENT.
+      expect(() => unpacker.dismissStaleUnpackedJob(job.id)).toThrow(/WAITING_TARGET_STILL_PRESENT/);
+
+      // P2-2: Non-directory parent fails closed with WAITING_TARGET_UNREADABLE (never silently dismisses).
+      const parentDir = path.join(waitingRoot, job.waitingParentName!);
+      const realLstat = fsSync.lstatSync.bind(fsSync);
+      const nonDirParentSpy = vi.spyOn(fsSync, 'lstatSync').mockImplementation(((p: Parameters<typeof fsSync.lstatSync>[0], opts?: Parameters<typeof fsSync.lstatSync>[1]) => {
+        if (path.normalize(String(p)).toLowerCase() === path.normalize(parentDir).toLowerCase()) {
+          return {
+            isSymbolicLink: () => true,
+            isDirectory: () => false
+          } as unknown as fsSync.BigIntStats;
+        }
+        return realLstat(p, opts);
+      }) as typeof fsSync.lstatSync);
+      expect(() => unpacker.dismissStaleUnpackedJob(job.id)).toThrow(/WAITING_TARGET_UNREADABLE/);
+      nonDirParentSpy.mockRestore();
+
+      // P2-1: Replace targetDir with a freshly created different-inode directory (same name) ->
+      // LocalAdmissionWebService marks it stale AND HTTP POST /dismiss-stale MUST succeed (200)!
+      await fs.rm(targetDir, { recursive: true, force: true });
+      await fs.mkdir(targetDir, { recursive: true });
+      await fs.writeFile(path.join(targetDir, 'replaced.jpg'), 'different-content');
+      const app = createTestRadarApp(buildUnpackerOptions());
+      const res = await requestTestApp(app, 'POST', `/api/admin/upstream-radar/unpack/jobs/${job.id}/dismiss-stale`, {}, {
+        reason: '同目录名已被其他文件替换'
+      });
+      expect(res.status).toBe(200);
+      expect(res.body.job.status).toBe('cancelled');
+      expect(res.body.job.errorCode).toBe('STALE_UNPACK_DISMISSED');
+    });
+
+    it('P2-3: aborts pre-transaction unpack cleanly with 503 UNPACK_INTERRUPTED on /execute and UNPACK_INTERRUPTED on /execute-batch', async () => {
+      const archivePath = await writeArchive('p23-abort.7z');
+      const entryId = insertEntry('P23Abort');
+
+      const abortController = new AbortController();
+      const opts = buildUnpackerOptions({
+        sleepFn: async () => {
+          abortController.abort(new Error('client_disconnected'));
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      });
+      const unpacker = new SafeArchiveUnpacker({ db, ...opts });
+      unpacker.saveSettings({ unpackInboxRoot, fileStableSeconds: 60 });
+
+      // Direct pre-tx abort with ServiceShuttingDownError reason throws ServiceShuttingDownError (even when global coordinator not draining)
+      const shutdownAbort = new AbortController();
+      shutdownAbort.abort(new ServiceShuttingDownError('custom shutdown reason'));
+      await expect(
+        unpacker.unpackItem(
+          { mode: 'manual', archivePath, source: 'ecytt', creatorId, entryId },
+          { signal: shutdownAbort.signal }
+        )
+      ).rejects.toBeInstanceOf(ServiceShuttingDownError);
+
+      // Client abort during pre-tx waitWithAbort throws ProcessAbortedError, and route error middleware maps it to 503 UNPACK_INTERRUPTED (NOT 500)!
+      const { ProcessAbortedError } = await import('../src/utils/run-process.js');
+      const throwingOpts = buildUnpackerOptions({
+        sleepFn: async () => {
+          throw new ProcessAbortedError('Simulated pre-tx client abort');
+        }
+      });
+      new SafeArchiveUnpacker({ db, ...throwingOpts }).saveSettings({ unpackInboxRoot, fileStableSeconds: 60 });
+      const app = createTestRadarApp(throwingOpts);
+
+      const singleRes = await requestTestApp(app, 'POST', '/api/admin/upstream-radar/unpack/execute', {}, {
+        mode: 'manual',
+        archivePath,
+        source: 'ecytt',
+        creatorId,
+        entryId
+      });
+      expect(singleRes.status).toBe(503);
+      expect(singleRes.body.code).toBe('UNPACK_INTERRUPTED');
+
+      const batchRes = await requestTestApp(app, 'POST', '/api/admin/upstream-radar/unpack/execute-batch', {}, {
+        items: [{ mode: 'manual', archivePath, source: 'ecytt', creatorId, entryId }]
+      });
+      expect(batchRes.status).toBe(200);
+      expect(batchRes.body.results[0].code).toBe('UNPACK_INTERRUPTED');
+    });
+
+    it('P3: acknowledgeCleanupFailure clears runtime_proof key in app_settings', async () => {
+      const now = new Date().toISOString();
+      const jobId = Number(
+        db
+          .prepare(
+            `INSERT INTO upstream_unpack_jobs (
+               creator_id, source, source_archive_path, source_archive_name, source_archive_size,
+               source_archive_mtime, source_archive_sha256, status, cleanup_status, cleanup_error, created_at, updated_at
+             ) VALUES (?, 'ecytt', ?, 'ack.7z', 16, 1700000000000, 'sha-ack', 'ingested', 'failed', 'err', ?, ?)`
+          )
+          .run(creatorId, path.join(unpackInboxRoot, 'ack.7z'), now, now).lastInsertRowid
+      );
+      const workDir = path.join(processingRoot, `unpack-${jobId}`);
+      await fs.mkdir(workDir, { recursive: true });
+      const proof = await captureOwnedWorkDirProof({ unpackJobId: jobId, processingRoot, workDirPath: workDir });
+      writeUpstreamUnpackRuntimeProof(db, { version: 1, unpackJobId: jobId, workdirProof: proof, publishIntent: null });
+      expect(readUpstreamUnpackRuntimeProof(db, jobId)).not.toBeNull();
+
+      const unpacker = createUnpacker();
+      const acked = unpacker.acknowledgeCleanupFailure(jobId);
+      expect(acked.cleanupStatus).toBe('recycled');
+      expect(readUpstreamUnpackRuntimeProof(db, jobId)).toBeNull();
+    });
+  });
+});

@@ -17,6 +17,7 @@ import { storageService } from '../services/storage-service.js';
 import { StorageTopologyError } from '../services/storage-topology-validator.js';
 import { InsufficientDiskSpaceError } from '../services/disk-space-guard.js';
 import { ArchiveSafetyError } from '../utils/archive-safety.js';
+import { ProcessAbortedError } from '../utils/run-process.js';
 import {
   SafeArchiveUnpacker,
   SafeArchiveUnpackError,
@@ -48,7 +49,9 @@ const syncRequestSchema = z
   .strict();
 
 export interface UpstreamRadarRouterOptions {
-  shutdownCoordinator?: Pick<ShutdownCoordinator, 'assertNotDraining' | 'signal'>;
+  shutdownCoordinator?: Pick<ShutdownCoordinator, 'assertNotDraining' | 'signal'> & {
+    isDraining?: () => boolean;
+  };
   storage?: Parameters<typeof assertStoragePersistentWritable>[0];
   db?: import('node:sqlite').DatabaseSync;
   unpackerOptions?: Omit<SafeArchiveUnpackerOptions, 'db'>;
@@ -409,8 +412,22 @@ export function createUpstreamRadarRouter(
     libraryManage,
     guardPersistentWrite('unpack upstream archive'),
     async (req, res) => {
-      const job = await currentUnpacker().unpackItem(req.body);
-      res.status(201).json({ job });
+      const requestAbort = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) {
+          requestAbort.abort(new Error('client_disconnected'));
+        }
+      };
+      res.once('close', onClose);
+      const signal = AbortSignal.any([coordinator.signal, requestAbort.signal]);
+      try {
+        const job = await currentUnpacker().unpackItem(req.body, { signal });
+        if (!res.writableEnded && !res.destroyed) {
+          res.status(201).json({ job });
+        }
+      } finally {
+        res.off('close', onClose);
+      }
     }
   );
 
@@ -422,28 +439,74 @@ export function createUpstreamRadarRouter(
       const body = z.object({ items: z.array(z.unknown()).min(1).max(100) }).strict().parse(req.body);
       const unpacker = currentUnpacker();
       const results: Array<{ ok: true; job: unknown } | { ok: false; code: string; message: string; index: number }> = [];
-      for (const [index, item] of body.items.entries()) {
-        try {
-          const job = await unpacker.unpackItem(item);
-          results.push({ ok: true, job });
-        } catch (error) {
-          const code =
-            error instanceof SafeArchiveUnpackError || error instanceof ArchiveSafetyError
-              ? error.code
-              : 'UNPACK_FAILED';
-          results.push({
-            ok: false,
-            code,
-            message: error instanceof Error ? error.message : String(error),
-            index
-          });
+      const requestAbort = new AbortController();
+      let clientDisconnected = false;
+      const onClose = () => {
+        if (!res.writableEnded) {
+          clientDisconnected = true;
+          requestAbort.abort(new Error('client_disconnected'));
         }
+      };
+      res.once('close', onClose);
+      const signal = AbortSignal.any([coordinator.signal, requestAbort.signal]);
+      let stoppedEarly = false;
+      let stopReason: 'shutdown' | 'client_disconnected' | null = null;
+      const isDraining = () => Boolean(coordinator.isDraining?.() || coordinator.signal.aborted);
+
+      try {
+        for (const [index, item] of body.items.entries()) {
+          if (isDraining()) {
+            stoppedEarly = true;
+            stopReason = 'shutdown';
+            break;
+          }
+          if (clientDisconnected || requestAbort.signal.aborted) {
+            stoppedEarly = true;
+            stopReason = 'client_disconnected';
+            break;
+          }
+          try {
+            const job = await unpacker.unpackItem(item, { signal });
+            results.push({ ok: true, job });
+          } catch (error) {
+            const code =
+              error instanceof ServiceShuttingDownError
+                ? error.code
+                : error instanceof ProcessAbortedError
+                  ? 'UNPACK_INTERRUPTED'
+                  : error instanceof SafeArchiveUnpackError || error instanceof ArchiveSafetyError
+                    ? error.code
+                    : 'UNPACK_FAILED';
+            results.push({
+              ok: false,
+              code,
+              message: error instanceof Error ? error.message : String(error),
+              index
+            });
+            if (isDraining()) {
+              stoppedEarly = true;
+              stopReason = 'shutdown';
+              break;
+            }
+            if (clientDisconnected || requestAbort.signal.aborted) {
+              stoppedEarly = true;
+              stopReason = 'client_disconnected';
+              break;
+            }
+          }
+        }
+      } finally {
+        res.off('close', onClose);
       }
-      res.json({
-        results,
-        succeededCount: results.filter((r) => r.ok).length,
-        failedCount: results.filter((r) => !r.ok).length
-      });
+
+      if (!res.writableEnded && !res.destroyed) {
+        res.json({
+          results,
+          succeededCount: results.filter((r) => r.ok).length,
+          failedCount: results.filter((r) => !r.ok).length,
+          ...(stoppedEarly ? { stoppedEarly: true, stopReason } : {})
+        });
+      }
     }
   );
 
@@ -469,8 +532,10 @@ export function createUpstreamRadarRouter(
     guardPersistentWrite('retry upstream unpack source cleanup'),
     async (req, res) => {
       const jobId = positiveId.parse(req.params.id);
-      const job = await currentUnpacker().recycleCompletedJobSource(jobId);
-      res.json({ job });
+      const job = await currentUnpacker().recycleCompletedJobSource(jobId, { signal: coordinator.signal });
+      if (!res.writableEnded && !res.destroyed) {
+        res.json({ job });
+      }
     }
   );
 
@@ -505,10 +570,21 @@ export function createUpstreamRadarRouter(
   );
 
   router.use((error: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent || res.writableEnded || res.destroyed) {
+      return;
+    }
     if (error instanceof ServiceShuttingDownError) {
       res.status(error.status).json({
         ok: false,
         code: error.code,
+        message: error.message
+      });
+      return;
+    }
+    if (error instanceof ProcessAbortedError) {
+      res.status(503).json({
+        ok: false,
+        code: 'UNPACK_INTERRUPTED',
         message: error.message
       });
       return;

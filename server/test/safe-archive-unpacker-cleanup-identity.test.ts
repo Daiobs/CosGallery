@@ -9,8 +9,10 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 
 import { schemaSql } from '../src/db/schema.js';
 import {
+  captureOwnedWorkDirProof,
   recordUpstreamCleanupFallbackFailure,
   SafeArchiveUnpacker,
+  writeUpstreamUnpackRuntimeProof,
   type SafeArchiveUnpackerOptions
 } from '../src/services/upstream/safe-archive-unpacker.js';
 import { UpstreamPasswordVault } from '../src/services/upstream/upstream-password-vault.js';
@@ -35,7 +37,8 @@ describe('§4.1: SafeArchiveUnpacker cleanup identity verification, partial targ
   let entryCounter = 100;
 
   beforeAll(async () => {
-    root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-cleanup-identity-'));
+    const rawRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-cleanup-identity-'));
+    root = await fs.realpath(rawRoot);
     galleryRoot = path.join(root, 'gallery');
     legacyInboxRoot = path.join(root, 'legacy-inbox');
     unpackInboxRoot = path.join(root, 'unpack-raw');
@@ -352,6 +355,12 @@ describe('§4.1: SafeArchiveUnpacker cleanup identity verification, partial targ
     const residualProcDir = path.join(processingRoot, `unpack-${job.id}`);
     await fs.mkdir(path.join(residualProcDir, 'l1'), { recursive: true });
     await fs.writeFile(path.join(residualProcDir, 'l1', 'leftover.tmp'), 'residual');
+    writeUpstreamUnpackRuntimeProof(db, {
+      version: 1,
+      unpackJobId: job.id,
+      workdirProof: await captureOwnedWorkDirProof({ unpackJobId: job.id, processingRoot, workDirPath: residualProcDir }),
+      publishIntent: null
+    });
 
     // Run 1: source archive succeeds, processing dir fails
     const run1 = await unpacker1.recycleCompletedJobSource(job.id);
@@ -408,6 +417,12 @@ describe('§4.1: SafeArchiveUnpacker cleanup identity verification, partial targ
     const residualProcDir = path.join(processingRoot, `unpack-${job.id}`);
     await fs.mkdir(residualProcDir, { recursive: true });
     await fs.writeFile(path.join(residualProcDir, 'temp.bin'), 'tmp');
+    writeUpstreamUnpackRuntimeProof(db, {
+      version: 1,
+      unpackJobId: job.id,
+      workdirProof: await captureOwnedWorkDirProof({ unpackJobId: job.id, processingRoot, workDirPath: residualProcDir }),
+      publishIntent: null
+    });
 
     const run1 = await unpacker1.recycleCompletedJobSource(job.id);
     expect(run1.cleanupStatus).toBe('failed');
@@ -475,6 +490,12 @@ describe('§4.1: SafeArchiveUnpacker cleanup identity verification, partial targ
     await fs.rm(archivePath2, { force: true });
     const residualProc2 = path.join(processingRoot, `unpack-${job2.id}`);
     await fs.mkdir(residualProc2, { recursive: true });
+    writeUpstreamUnpackRuntimeProof(db, {
+      version: 1,
+      unpackJobId: job2.id,
+      workdirProof: await captureOwnedWorkDirProof({ unpackJobId: job2.id, processingRoot, workDirPath: residualProc2 }),
+      publishIntent: null
+    });
 
     const failingProcUnpacker = createUnpacker({
       recycler: {
@@ -540,6 +561,12 @@ describe('§4.1: SafeArchiveUnpacker cleanup identity verification, partial targ
     const residualProc = path.join(processingRoot, `unpack-${job.id}`);
     await fs.mkdir(residualProc, { recursive: true });
     await fs.writeFile(path.join(residualProc, 'leftover.bin'), 'temp');
+    writeUpstreamUnpackRuntimeProof(db, {
+      version: 1,
+      unpackJobId: job.id,
+      workdirProof: await captureOwnedWorkDirProof({ unpackJobId: job.id, processingRoot, workDirPath: residualProc }),
+      publishIntent: null
+    });
 
     // Simulate unplugging USB disk: move both unpackInboxRoot and processingRoot aside so both return ENOENT.
     const savedInbox = `${unpackInboxRoot}.unplugged`;
@@ -566,6 +593,12 @@ describe('§4.1: SafeArchiveUnpacker cleanup identity verification, partial targ
     const { job: job2 } = await unpackAndMarkIngested(unpacker, { name: 'usb-offline-proc-only.7z' });
     const residualProc2 = path.join(processingRoot, `unpack-${job2.id}`);
     await fs.mkdir(residualProc2, { recursive: true });
+    writeUpstreamUnpackRuntimeProof(db, {
+      version: 1,
+      unpackJobId: job2.id,
+      workdirProof: await captureOwnedWorkDirProof({ unpackJobId: job2.id, processingRoot, workDirPath: residualProc2 }),
+      publishIntent: null
+    });
     // Pretend Target 1 already finished in prior attempt, then unmount processingRoot & simulate volume root offline
     db.prepare(
       "UPDATE upstream_unpack_jobs SET cleanup_status = 'failed', cleanup_error = '[cleanup_targets:source=recycled,processing=failed] prev proc error' WHERE id = ?"
@@ -820,6 +853,12 @@ describe('§4.1: SafeArchiveUnpacker cleanup identity verification, partial targ
     const { job, archivePath } = await unpackAndMarkIngested(unpacker, { name: 'checkpoint-write-throw.7z' });
     const residualProc = path.join(processingRoot, `unpack-${job.id}`);
     await fs.mkdir(residualProc, { recursive: true });
+    writeUpstreamUnpackRuntimeProof(db, {
+      version: 1,
+      unpackJobId: job.id,
+      workdirProof: await captureOwnedWorkDirProof({ unpackJobId: job.id, processingRoot, workDirPath: residualProc }),
+      publishIntent: null
+    });
 
     // Inject a transient DB error ONLY on the intermediate checkpoint UPDATE (which omits cleanup_status =)
     let checkpointInjected = false;
@@ -962,6 +1001,12 @@ describe('§4.1: SafeArchiveUnpacker cleanup identity verification, partial targ
     const { job: partialJob } = await unpackAndMarkIngested(unpacker, { name: 'fallback-preserve.7z' });
     const procDir = path.join(processingRoot, `unpack-${partialJob.id}`);
     await fs.mkdir(procDir, { recursive: true });
+    writeUpstreamUnpackRuntimeProof(db, {
+      version: 1,
+      unpackJobId: partialJob.id,
+      workdirProof: await captureOwnedWorkDirProof({ unpackJobId: partialJob.id, processingRoot, workDirPath: procDir }),
+      publishIntent: null
+    });
     const afterPartial = await unpacker.recycleCompletedJobSource(partialJob.id);
     expect(afterPartial.cleanupTargets).toEqual({ sourceArchive: 'recycled', processingDir: 'failed' });
 
@@ -1097,6 +1142,12 @@ describe('§4.1: SafeArchiveUnpacker cleanup identity verification, partial targ
     const { job } = await unpackAndMarkIngested(unpacker, { name: 'dual-long-error.7z' });
     const residualProc = path.join(processingRoot, `unpack-${job.id}`);
     await fs.mkdir(residualProc, { recursive: true });
+    writeUpstreamUnpackRuntimeProof(db, {
+      version: 1,
+      unpackJobId: job.id,
+      workdirProof: await captureOwnedWorkDirProof({ unpackJobId: job.id, processingRoot, workDirPath: residualProc }),
+      publishIntent: null
+    });
 
     const dualFail = await unpacker.recycleCompletedJobSource(job.id);
     expect(dualFail.cleanupStatus).toBe('failed');

@@ -53,7 +53,7 @@
             placeholder="H:\LibraryA"
             :disabled="busy"
             data-test="rebind-next-root-input"
-            @input="singlePreflight = null"
+            @input="resetSinglePreflight()"
           />
         </label>
 
@@ -65,7 +65,8 @@
               class="h-10 rounded-[0.75rem] border border-border bg-surface-alt px-3 text-[0.86rem] text-text"
               type="text"
               :disabled="busy"
-              @input="singlePreflight = null"
+              data-test="rebind-next-waiting-input"
+              @input="resetSinglePreflight()"
             />
           </label>
           <label class="grid gap-1.5 text-[0.84rem]">
@@ -75,7 +76,8 @@
               class="h-10 rounded-[0.75rem] border border-border bg-surface-alt px-3 text-[0.86rem] text-text"
               type="text"
               :disabled="busy"
-              @input="singlePreflight = null"
+              data-test="rebind-next-processing-input"
+              @input="resetSinglePreflight()"
             />
           </label>
         </div>
@@ -92,6 +94,12 @@
               {{ t('storageVolumes.rebindModal.proofLevel') }}: {{ singlePreflight.proofLevel }}
             </span>
           </div>
+          <p v-if="singlePreflight.nextWaitingRootLabel" class="m-0 text-[0.8rem] text-muted">
+            {{ t('storageVolumes.rebindModal.nextWaitingRootPath') }}: <span class="font-mono">{{ singlePreflight.nextWaitingRootLabel }}</span>
+          </p>
+          <p v-if="singlePreflight.nextProcessingRootLabel" class="m-0 text-[0.8rem] text-muted">
+            {{ t('storageVolumes.rebindModal.nextProcessingRootPath') }}: <span class="font-mono">{{ singlePreflight.nextProcessingRootLabel }}</span>
+          </p>
           <p class="m-0 text-muted">{{ t('storageVolumes.rebindModal.zeroImageWrites') }}</p>
           <ul v-if="singlePreflight.blockers.length" class="m-0 pl-5 text-[var(--status-danger-text)] grid gap-1">
             <li v-for="(blocker, idx) in singlePreflight.blockers" :key="idx">{{ blocker.message }}</li>
@@ -100,6 +108,21 @@
             <li v-for="(warning, idx) in singlePreflight.warnings" :key="idx">{{ warning }}</li>
           </ul>
         </div>
+
+        <label
+          v-if="singlePreflight?.canRetryWithPendingDeletionRecovery || allowPendingDeletionRecovery"
+          class="flex items-start gap-2 rounded-[0.85rem] border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-3.5 py-2.5 text-[0.82rem] font-medium cursor-pointer"
+        >
+          <input
+            v-model="allowPendingDeletionRecovery"
+            type="checkbox"
+            class="mt-0.5"
+            :disabled="busy"
+            data-test="rebind-allow-pending-recovery-checkbox"
+            @change="singlePreflight = null"
+          />
+          <span>{{ t('storageVolumes.rebindModal.allowPendingDeletionRecovery') }}</span>
+        </label>
       </div>
 
       <!-- Batch Swap Mode -->
@@ -174,16 +197,17 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue';
+import { computed, reactive, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import {
   commitBatchVolumeRebind,
   commitVolumeRebind,
   preflightBatchVolumeRebind,
   preflightVolumeRebind,
-  updateStorageVolume,
   type AdminStorageVolumeItem,
+  type BatchVolumeRebindCommitResponse,
   type BatchVolumeRebindPreflightResponse,
+  type VolumeRebindCommitResponse,
   type VolumeRebindPreflightResponse
 } from '../../api/storage-volumes';
 
@@ -195,7 +219,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   close: [];
-  committed: [];
+  committed: [result: VolumeRebindCommitResponse | BatchVolumeRebindCommitResponse];
 }>();
 
 const { t } = useI18n();
@@ -205,7 +229,36 @@ const error = ref('');
 const singleNextRoot = ref('');
 const singleNextWaiting = ref('');
 const singleNextProcessing = ref('');
+const allowPendingDeletionRecovery = ref(false);
 const singlePreflight = ref<VolumeRebindPreflightResponse | null>(null);
+
+function resetSinglePreflight() {
+  singlePreflight.value = null;
+  allowPendingDeletionRecovery.value = false;
+}
+
+watch(
+  () => [props.mode, props.volume?.id] as const,
+  () => {
+    singleNextRoot.value = '';
+    singleNextWaiting.value = '';
+    singleNextProcessing.value = '';
+    resetSinglePreflight();
+    batchPreflight.value = null;
+    error.value = '';
+  }
+);
+
+function buildSingleRebindPathsPayload() {
+  const waiting = singleNextWaiting.value.trim();
+  const processing = singleNextProcessing.value.trim();
+  return {
+    newRootPath: singleNextRoot.value.trim(),
+    ...(waiting ? { waitingRootPath: waiting } : {}),
+    ...(processing ? { processingRootPath: processing } : {}),
+    ...(allowPendingDeletionRecovery.value ? { allowPendingDeletionRecovery: true } : {})
+  };
+}
 
 const batchEntries = reactive(
   (props.volumes ?? []).map((vol) => ({
@@ -237,9 +290,10 @@ async function runPreflight() {
   error.value = '';
   try {
     if (props.mode === 'single' && props.volume) {
-      singlePreflight.value = await preflightVolumeRebind(props.volume.id, {
-        newRootPath: singleNextRoot.value.trim()
-      });
+      singlePreflight.value = await preflightVolumeRebind(
+        props.volume.id,
+        buildSingleRebindPathsPayload()
+      );
     } else {
       const mappings = batchEntries
         .filter((entry) => entry.nextRootPath.trim().length > 0)
@@ -262,16 +316,11 @@ async function runCommit() {
   error.value = '';
   try {
     if (props.mode === 'single' && props.volume && singlePreflight.value?.planDigest) {
-      await commitVolumeRebind(props.volume.id, {
-        newRootPath: singleNextRoot.value.trim(),
+      const committed = await commitVolumeRebind(props.volume.id, {
+        ...buildSingleRebindPathsPayload(),
         planDigest: singlePreflight.value.planDigest
       });
-      if (singleNextWaiting.value.trim() || singleNextProcessing.value.trim()) {
-        await updateStorageVolume(props.volume.id, {
-          ...(singleNextWaiting.value.trim() ? { waitingRootPath: singleNextWaiting.value.trim() } : {}),
-          ...(singleNextProcessing.value.trim() ? { processingRootPath: singleNextProcessing.value.trim() } : {})
-        });
-      }
+      emit('committed', committed);
     } else if (batchPreflight.value?.batchPlanDigest) {
       const mappings = batchEntries
         .filter((entry) => entry.nextRootPath.trim().length > 0)
@@ -279,9 +328,9 @@ async function runCommit() {
           volumeId: entry.volumeId,
           newRootPath: entry.nextRootPath.trim()
         }));
-      await commitBatchVolumeRebind(mappings, batchPreflight.value.batchPlanDigest);
+      const committed = await commitBatchVolumeRebind(mappings, batchPreflight.value.batchPlanDigest);
+      emit('committed', committed);
     }
-    emit('committed');
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : 'Rebind commit failed';
   } finally {

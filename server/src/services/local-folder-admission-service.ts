@@ -42,6 +42,7 @@ import {
   resolveVolumeIdByRootPath
 } from '../db/storage-volume-bootstrap.js';
 import { volumeRegistryService } from './volume-registry-service.js';
+import { remapStagingPathForVolumeRebind } from './volume-rebind-core.js';
 import { assertVolumeWritable, assertVolumeWritableForCommitSync } from './volume-resolver.js';
 import { maintenanceOperationLock } from './maintenance-operation-lock.js';
 import { storageService } from './storage-service.js';
@@ -75,6 +76,16 @@ export const admissionPlanSchema=z.object({ version:z.literal(1),planId:z.string
   targetVolumeUuid:z.string().min(1).optional(),
   inputRoot:z.string().min(1),galleryRoot:z.string().min(1),creatorDirectory:leaf,items:z.array(itemSchema).min(1).max(500) }).strict();
 export type AdmissionPlan=z.infer<typeof admissionPlanSchema>;
+export interface AdmissionMissingApprovedAd {
+  relativePath: string;
+  size: number;
+  kind: 'image' | 'video' | 'other';
+}
+export interface AdmissionRecoveryPreflightResult {
+  inputRootMissing: boolean;
+  missingApprovedAds: AdmissionMissingApprovedAd[];
+  blocker: string | null;
+}
 type Entry=z.infer<typeof entrySchema>;
 const recoverySchema=z.object({confirmed:z.literal(true),planId:z.string().min(1),key:z.string().min(1).max(100),reason:z.string().trim().min(1),evidence:z.string().trim().min(1),
   removals:z.array(z.object({itemKey:z.string().min(1),entry:entrySchema,retainOriginal:z.literal(true).optional(),approvedAdvertisement:z.literal(true).optional()}).strict()).min(1).max(2000)}).strict();
@@ -239,6 +250,16 @@ export class LocalFolderAdmissionService {
       && cmp(path.resolve(plan.galleryRoot)) === cmp(path.resolve(this.galleryRoot))
       && cmp(path.resolve(info.volume.root_path)) !== cmp(path.resolve(this.galleryRoot));
 
+    let effectiveWaitingRootPath: string | null = info.volume.waiting_root_path;
+    if (!effectiveWaitingRootPath && info.volume.is_primary === 1 && tableExists(this.db, 'app_settings')) {
+      const settingRow = this.db
+        .prepare("SELECT value FROM app_settings WHERE key = 'local-admission.waiting-root.v1'")
+        .get() as { value: string } | undefined;
+      if (settingRow?.value && settingRow.value.trim()) {
+        effectiveWaitingRootPath = path.resolve(settingRow.value.trim());
+      }
+    }
+
     if (isLegacyIsolatedTest) {
       const restricted =
         info.volume.is_enabled === 0
@@ -251,7 +272,7 @@ export class LocalFolderAdmissionService {
         volumeId: info.volume.id,
         volumeUuid: info.volume.volume_uuid,
         liveGalleryRoot: path.resolve(this.galleryRoot),
-        waitingRootPath: info.volume.waiting_root_path,
+        waitingRootPath: effectiveWaitingRootPath,
         isRebound: false
       };
     }
@@ -278,7 +299,7 @@ export class LocalFolderAdmissionService {
       volumeId: info.volume.id,
       volumeUuid: info.volume.volume_uuid,
       liveGalleryRoot,
-      waitingRootPath: info.volume.waiting_root_path,
+      waitingRootPath: effectiveWaitingRootPath,
       isRebound: !sameRoot
     };
   }
@@ -741,12 +762,41 @@ export class LocalFolderAdmissionService {
       return plan.inputRoot;
     }
     if (!volumeCtx.isRebound) {
+      if (volumeCtx.waitingRootPath) {
+        const candidateWithBase = path.join(volumeCtx.waitingRootPath, path.basename(plan.inputRoot));
+        if (await exists(candidateWithBase)) {
+          return candidateWithBase;
+        }
+      }
       return plan.inputRoot;
     }
+    // Rebound volume: align with remapStagingPathForVolumeRebind while strictly keeping creator-parent level
+    // (never falling back to bare waitingRootPath so sourceRelativePath & fulfillUpstreamOrigin stay intact).
     if (volumeCtx.waitingRootPath) {
-      const candidate = path.join(volumeCtx.waitingRootPath, path.basename(plan.inputRoot));
+      const remappedWaiting = remapStagingPathForVolumeRebind(
+        volumeCtx.waitingRootPath,
+        plan.galleryRoot,
+        volumeCtx.liveGalleryRoot
+      );
+      const effectiveWaiting =
+        remappedWaiting && cmp(path.resolve(remappedWaiting)) !== cmp(path.resolve(volumeCtx.waitingRootPath))
+          ? remappedWaiting
+          : volumeCtx.waitingRootPath;
+      const candidate = path.join(effectiveWaiting, path.basename(plan.inputRoot));
       if (await exists(candidate)) {
         return candidate;
+      }
+      if (effectiveWaiting !== volumeCtx.waitingRootPath) {
+        const rawCandidate = path.join(volumeCtx.waitingRootPath, path.basename(plan.inputRoot));
+        if (await exists(rawCandidate)) {
+          return rawCandidate;
+        }
+      }
+    }
+    const remappedInput = remapStagingPathForVolumeRebind(plan.inputRoot, plan.galleryRoot, volumeCtx.liveGalleryRoot);
+    if (remappedInput && cmp(path.resolve(remappedInput)) !== cmp(path.resolve(plan.inputRoot))) {
+      if (await exists(remappedInput)) {
+        return remappedInput;
       }
     }
     const oldRoot = path.parse(path.resolve(plan.galleryRoot)).root;
@@ -759,6 +809,175 @@ export class LocalFolderAdmissionService {
       }
     }
     return plan.inputRoot;
+  }
+
+  /**
+   * Read-only preflight used by Web file review (`LocalReviewWebService.inspect`) to surface missing
+   * `approvedAds` (e.g. when `plan.inputRoot` / `.local-admission-attachments` disappeared) and any
+   * non-waivable manifest/target drift BEFORE marking a review session ready.
+   */
+  async inspectRecoveryTarget(planId: string, itemKey: string): Promise<AdmissionRecoveryPreflightResult> {
+    const saved = this.db
+      .prepare('SELECT payload_json, content_hash FROM archive_local_admission_plans WHERE plan_id = ?')
+      .get(planId) as { payload_json: string; content_hash: string } | undefined;
+    if (!saved) {
+      return { inputRootMissing: false, missingApprovedAds: [], blocker: '原本地接纳计划不存在，无法核对。' };
+    }
+    const { plan, volumeCtx } = this.validate(JSON.parse(saved.payload_json), { requireWritable: false });
+    const item = plan.items.find((entry) => entry.key === itemKey);
+    if (!item) {
+      return { inputRootMissing: false, missingApprovedAds: [], blocker: '原本地接纳项目不存在，无法核对。' };
+    }
+    const liveInputRoot = await this.resolveLiveInputRoot(plan, volumeCtx);
+    const inputRootMissing = !(await exists(liveInputRoot));
+    const sourcePath = path.join(liveInputRoot, item.sourceRelativePath);
+    try {
+      await assertPathInsideLocalIngestRoot(liveInputRoot, sourcePath, { directChild: true });
+      if (await exists(sourcePath)) {
+        return {
+          inputRootMissing,
+          missingApprovedAds: [],
+          blocker: '等待区原作品目录仍存在，无法通过审核恢复；请先核对原位置文件。'
+        };
+      }
+    } catch (error) {
+      return {
+        inputRootMissing,
+        missingApprovedAds: [],
+        blocker: error instanceof Error ? error.message : String(error)
+      };
+    }
+
+    const targetPath = this.liveTargetPath(volumeCtx.liveGalleryRoot, plan, item);
+    await assertPathInsideLocalIngestRoot(volumeCtx.liveGalleryRoot, targetPath);
+    const observed = await inventoryPlannedDirectory(targetPath, item.manifest);
+    const existingRemovals = this.removals(plan, item);
+    const alreadyRemovedSet = new Set(existingRemovals.filter((r) => !r.retainOriginal).map((r) => r.entry.relativePath));
+    const missingApprovedAds: AdmissionMissingApprovedAd[] = [];
+
+    for (const ad of item.approvedAds) {
+      const manifestEntry = item.manifest.find((e) => e.relativePath === ad);
+      if (!manifestEntry || manifestEntry.kind === 'directory') continue;
+      const savedPath = this.attachmentPath(plan, item, ad, liveInputRoot);
+      try {
+        await this.assertAdvertisementPath(plan, savedPath, liveInputRoot);
+      } catch (error) {
+        return {
+          inputRootMissing,
+          missingApprovedAds: [],
+          blocker: error instanceof Error ? error.message : String(error)
+        };
+      }
+      const inTarget = observed.some((e) => e.relativePath === ad);
+      const inSaved = await exists(savedPath);
+      if (alreadyRemovedSet.has(ad)) {
+        if (inTarget || inSaved) {
+          return {
+            inputRootMissing,
+            missingApprovedAds: [],
+            blocker: `已批准移出的广告文件（${ad}）重新出现，无法直接审核恢复，请先人工核对。`
+          };
+        }
+        continue;
+      }
+      if (inSaved) {
+        if (inTarget) {
+          return {
+            inputRootMissing,
+            missingApprovedAds: [],
+            blocker: `已核准广告文件（${ad}）在图库目录与附件暂存目录同时存在，请先人工核对。`
+          };
+        }
+        const stat = await fs.lstat(savedPath, { bigint: true });
+        if (!stat.isFile() || stat.isSymbolicLink()) {
+          return {
+            inputRootMissing,
+            missingApprovedAds: [],
+            blocker: `已保存的广告附件（${ad}）不是常规文件，无法审核恢复。`
+          };
+        }
+        observed.push({
+          relativePath: ad,
+          kind: manifestEntry.kind,
+          size: Number(stat.size),
+          dev: String(stat.dev),
+          ino: String(stat.ino),
+          mtimeNs: String(stat.mtimeNs)
+        });
+      } else if (!inTarget) {
+        missingApprovedAds.push({
+          relativePath: manifestEntry.relativePath,
+          size: manifestEntry.size,
+          kind: manifestEntry.kind
+        });
+      }
+    }
+
+    // Verify full manifest integrity assuming ONLY missingApprovedAds are explicitly confirmed as absent.
+    const retained = new Map(existingRemovals.filter((r) => r.retainOriginal).map((r) => [r.entry.relativePath, r]));
+    const generatedDirs = new Set<string>();
+    for (const relative of retained.keys()) {
+      const destination = RETAINED_ORIGINALS_DIRECTORY + '/' + relative;
+      for (let parent = path.posix.dirname(destination); parent !== '.'; parent = path.posix.dirname(parent)) {
+        generatedDirs.add(parent);
+      }
+      const from = observed.find((e) => e.relativePath === relative);
+      const to = observed.find((e) => e.relativePath === destination);
+      if ((from && to) || (!to && !from)) {
+        return {
+          inputRootMissing,
+          missingApprovedAds,
+          blocker: '保留原件目录状态异常（缺失或重复），请先人工核对。'
+        };
+      }
+      if (to) to.relativePath = relative;
+    }
+    for (let n = observed.length - 1; n >= 0; n -= 1) {
+      if (observed[n]!.kind === 'directory' && generatedDirs.has(observed[n]!.relativePath)) {
+        observed.splice(n, 1);
+      }
+    }
+    const tentativeRemoved = new Set([
+      ...alreadyRemovedSet,
+      ...missingApprovedAds.map((ad) => ad.relativePath)
+    ]);
+    if (observed.some((e) => alreadyRemovedSet.has(e.relativePath))) {
+      return {
+        inputRootMissing,
+        missingApprovedAds,
+        blocker: '已批准移出的文件重新出现，请先人工核对。'
+      };
+    }
+    if (
+      !item.manifest.some(
+        (e) =>
+          ['image', 'video'].includes(e.kind) &&
+          !item.approvedAds.includes(e.relativePath) &&
+          !tentativeRemoved.has(e.relativePath) &&
+          !retained.has(e.relativePath)
+      )
+    ) {
+      return {
+        inputRootMissing,
+        missingApprovedAds,
+        blocker: '当前图集目录已没有可展示的图片或视频，无法审核恢复。'
+      };
+    }
+    const sorted = (entries: Entry[]) => [...entries].sort((a, b) => a.relativePath.localeCompare(b.relativePath, 'en'));
+    const expectedAfterTentative = item.manifest.filter((e) => !tentativeRemoved.has(e.relativePath));
+    if (hash(sorted(observed)) !== hash(sorted(expectedAfterTentative))) {
+      return {
+        inputRootMissing,
+        missingApprovedAds,
+        blocker: '目标图集目录或已保存附件与原计划清单存在未说明差异，不能直接继续审核恢复，请先人工核对。'
+      };
+    }
+
+    return {
+      inputRootMissing,
+      missingApprovedAds,
+      blocker: null
+    };
   }
 
   async preview(input:{creatorId:number;inputRoot:string;directories:string[];sourceEvidenceId?:number;acceptExistingVersion?:boolean;targetVolumeId?:number}) {
@@ -1066,7 +1285,11 @@ export class LocalFolderAdmissionService {
   }
 
   /** Record explicit, already-performed removals. Never deletes files or rewrites a plan. */
-  async recover(raw:unknown,beforeVerify?:()=>Promise<void>){
+  async recover(
+    raw: unknown,
+    beforeVerify?: () => Promise<void>,
+    options?: { pendingMoveRelativePaths?: ReadonlySet<string> }
+  ){
     assertStoragePersistentWritable(storageService, 'local folder admission recovery');
     return runAdmissionExclusive(this.db,async()=>{
       this.idle();const request=recoverySchema.parse(raw);
@@ -1098,11 +1321,33 @@ export class LocalFolderAdmissionService {
         }
         pending.push({key,payload,workId:state.work_id,localId:state.local_work_id});
       }
-      // Web callers may perform exact journaled moves only after all plan/claim guards.
-      // The callback is internal code, never request-provided; original CLI behavior is unchanged.
-      await beforeVerify?.();
-      // Validate ALL affected items before writing any decision. No broad ignore flag.
-      for(const key of new Set(pending.map(r=>r.payload.itemKey))){
+      const affectedItemKeys = [...new Set(pending.map(r => r.payload.itemKey))];
+      // Phase 1 (BEFORE beforeVerify / moveSelected): verify source absence and full target/attachment integrity
+      // allowing ONLY the exact pending-move paths to still reside in targetDir before beforeVerify moves them.
+      // Any missing unacknowledged approvedAds, drift, or invalid state fails BEFORE moving a single media file!
+      if (beforeVerify) {
+        const pendingMoves = options?.pendingMoveRelativePaths ?? new Set<string>();
+        for (const itemKey of affectedItemKeys) {
+          const item = plan.items.find(i => i.key === itemKey)!;
+          await assertPathInsideLocalIngestRoot(liveInputRoot, path.join(liveInputRoot, item.sourceRelativePath), { directChild: true });
+          if (await exists(path.join(liveInputRoot, item.sourceRelativePath))) {
+            throw Error('Source still exists; recovery cannot authorize a move');
+          }
+          await this.verifyTarget(
+            plan,
+            item,
+            pending.filter(r => r.payload.itemKey === itemKey).map(r => r.payload),
+            true,
+            volumeCtx.liveGalleryRoot,
+            liveInputRoot,
+            pendingMoves
+          );
+        }
+        // Phase 2: Web callers may perform exact journaled moves only after Phase 1 verification passed.
+        await beforeVerify();
+      }
+      // Phase 3 (AFTER beforeVerify): strict verification proving all moved files are gone and nothing drifted.
+      for(const key of affectedItemKeys){
         const item=plan.items.find(i=>i.key===key)!;
         await assertPathInsideLocalIngestRoot(liveInputRoot,path.join(liveInputRoot,item.sourceRelativePath),{directChild:true});
         if(await exists(path.join(liveInputRoot,item.sourceRelativePath)))throw Error('Source still exists; recovery cannot authorize a move');
@@ -1128,7 +1373,15 @@ export class LocalFolderAdmissionService {
     });
   }
 
-  private async verifyTarget(plan:AdmissionPlan,item:AdmissionPlan['items'][number],additional:Removal[]=[],allowPendingRetention=false,liveGalleryRoot=plan.galleryRoot,liveInputRoot=plan.inputRoot){
+  private async verifyTarget(
+    plan: AdmissionPlan,
+    item: AdmissionPlan['items'][number],
+    additional: Removal[] = [],
+    allowPendingRetention = false,
+    liveGalleryRoot = plan.galleryRoot,
+    liveInputRoot = plan.inputRoot,
+    allowPresentRemovalPaths?: ReadonlySet<string>
+  ){
     const targetPath=this.liveTargetPath(liveGalleryRoot,plan,item);
     await assertPathInsideLocalIngestRoot(liveGalleryRoot,targetPath);
     const observed=await inventoryPlannedDirectory(targetPath,item.manifest);
@@ -1153,10 +1406,24 @@ export class LocalFolderAdmissionService {
     for(let n=observed.length-1;n>=0;n--)if(observed[n].kind==='directory'&&generatedDirs.has(observed[n].relativePath))observed.splice(n,1);
     const removed=new Set(decisions.filter(r=>!r.retainOriginal).map(r=>r.entry.relativePath));
     if(!item.manifest.some(e=>['image','video'].includes(e.kind)&&!item.approvedAds.includes(e.relativePath)&&!removed.has(e.relativePath)&&!retained.has(e.relativePath)))throw Error('No supported media remains for display');
+    // Phase 1 pre-move verification may observe exact planned-move files still in targetDir BEFORE beforeVerify moves them.
+    // Every other removed path (including acknowledged missing approvedAds) MUST already be absent!
+    const effectiveObserved = allowPresentRemovalPaths && allowPresentRemovalPaths.size > 0
+      ? observed.filter((entry) => {
+          if (!removed.has(entry.relativePath) || !allowPresentRemovalPaths.has(entry.relativePath)) {
+            return true;
+          }
+          const expected = item.manifest.find((m) => m.relativePath === entry.relativePath);
+          if (!expected || json(expected) !== json(entry)) {
+            throw Error('Target or saved attachments changed; review required');
+          }
+          return false;
+        })
+      : observed;
     // A returned/replaced file is not ignored. Explicit removal describes absence only.
-    if(observed.some(e=>removed.has(e.relativePath)))throw Error('Approved removed file is present again; review required');
+    if(effectiveObserved.some(e=>removed.has(e.relativePath)))throw Error('Approved removed file is present again; review required');
     const sorted=(entries:Entry[])=>[...entries].sort((a,b)=>a.relativePath.localeCompare(b.relativePath,'en'));
-    if(hash(sorted(observed))!==hash(sorted(item.manifest.filter(e=>!removed.has(e.relativePath)))))throw Error('Target or saved attachments changed; review required');
+    if(hash(sorted(effectiveObserved))!==hash(sorted(item.manifest.filter(e=>!removed.has(e.relativePath)))))throw Error('Target or saved attachments changed; review required');
   }
 
   /** The durable decision precedes rename. Replay verifies either side, never overwrites. */

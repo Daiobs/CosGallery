@@ -301,6 +301,9 @@ async function bootstrap(): Promise<void> {
   shutdownCoordinator.registerDrainHook("upstream-radar", () => waitForUpstreamRadarIdle(), {
     priority: SHUTDOWN_HOOK_PRIORITY.DRAIN_WORK
   });
+  shutdownCoordinator.registerDrainHook("upstream-unpack", () => SafeArchiveUnpacker.waitForIdle(), {
+    priority: SHUTDOWN_HOOK_PRIORITY.DRAIN_WORK
+  });
   shutdownCoordinator.registerDrainHook(
     "maintenance-operation-lock",
     () => maintenanceOperationLock.runExclusive(async () => {}),

@@ -1837,6 +1837,9 @@
       "commit": "Confirm Rebind",
       "proofLevel": "Identity Proof Level",
       "zeroImageWrites": "Indexed media rows modified: 0 (metadata & cache preserved)",
+      "allowPendingDeletionRecovery": "I confirm the old root is offline and the anchor matches; run pending 2PC deletion recovery immediately after rebind.",
+      "deletionRecoveryWarning": "Volume rebind committed, but post-rebind 2PC deletion recovery reported unresolved items; preserve recovery material and inspect: {details}",
+      "deletionRecoveryFallbackDetail": "Pending deletion recovery remained unresolved",
       "cancel": "Close"
     },
     "creatorRebindModal": {

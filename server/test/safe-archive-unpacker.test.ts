@@ -19,9 +19,11 @@ import { validateStorageTopology } from '../src/services/storage-topology-valida
 import { UpstreamPasswordVault } from '../src/services/upstream/upstream-password-vault.js';
 import { UpstreamRadarService } from '../src/services/upstream/upstream-radar-service.js';
 import {
+  captureOwnedWorkDirProof,
   isTemporaryDownloadFilename,
   SafeArchiveUnpacker,
-  UPSTREAM_UNPACK_SAFETY_LIMITS
+  UPSTREAM_UNPACK_SAFETY_LIMITS,
+  writeUpstreamUnpackRuntimeProof
 } from '../src/services/upstream/safe-archive-unpacker.js';
 import { UpstreamStagingService } from '../src/services/upstream/upstream-staging-service.js';
 import { discoverAllTestBinaries } from './helpers/binary-discovery.js';
@@ -582,6 +584,18 @@ describe('M1: SafeArchiveUnpacker, UpstreamPasswordVault, archive-safety & four-
     const residualDir = path.join(processingRoot, `unpack-${stuckJobId}`);
     await fs.mkdir(path.join(residualDir, 'l1'), { recursive: true });
     await fs.writeFile(path.join(residualDir, 'l1', 'partial.tmp'), 'leftover');
+    const workdirProof = await captureOwnedWorkDirProof({
+      unpackJobId: stuckJobId,
+      processingRoot,
+      workDirPath: residualDir,
+      createdAt: now
+    });
+    writeUpstreamUnpackRuntimeProof(db, {
+      version: 1,
+      unpackJobId: stuckJobId,
+      workdirProof,
+      publishIntent: null
+    });
 
     const unpacker = new SafeArchiveUnpacker({
       db,

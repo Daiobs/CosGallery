@@ -31,10 +31,12 @@ import {
   readLibraryIdentityFile,
   type LibraryIdentityAnchor
 } from './library-identity-service.js';
+import { defaultLocalIngestSettings } from './local-ingest-settings-service.js';
 import {
   maintenanceOperationLock,
   PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME
 } from './maintenance-operation-lock.js';
+import type { VolumeDeletionRecoveryReport } from './permanent-deletion-service.js';
 import { shutdownCoordinator } from './shutdown-coordinator.js';
 import { storageService } from './storage-service.js';
 import {
@@ -77,6 +79,8 @@ export interface VolumeRebindPreflightResult {
   isPrimary: boolean;
   oldRootPath: string;
   newRootPath: string;
+  nextWaitingRootPath?: string | null;
+  nextProcessingRootPath?: string | null;
   proofLevel: VolumeRebindProofLevel;
   planDigest: string;
   blockers: VolumeRebindBlocker[];
@@ -90,6 +94,8 @@ export interface VolumeRebindPreflightResult {
     mtimeDriftCount: number;
     sizeMismatchCount: number;
     missingFileCount: number;
+    readErrorSampleCount?: number;
+    nonRegularFileSampleCount?: number;
     anchorFolderTotal: number;
     anchorFolderMatched: number;
     affectedLocalCreatorFolders: number;
@@ -105,6 +111,8 @@ export interface VolumeRebindCommitResult {
   volumeUuid: string;
   oldRootPath: string;
   newRootPath: string;
+  nextWaitingRootPath?: string | null;
+  nextProcessingRootPath?: string | null;
   planDigest: string;
   proofLevel: VolumeRebindProofLevel;
   updatedCounts: {
@@ -115,6 +123,7 @@ export interface VolumeRebindCommitResult {
     localFulfillments: number;
     mediaFulfillmentAdjustments: number;
   };
+  deletionRecovery?: VolumeDeletionRecoveryReport;
   warnings: string[];
 }
 
@@ -137,6 +146,8 @@ export interface BatchVolumeRebindCommitResult {
   ok: true;
   batchPlanDigest: string;
   items: VolumeRebindCommitResult[];
+  deletionRecoveryReports?: VolumeDeletionRecoveryReport[];
+  hasDeletionRecoveryIssues?: boolean;
   warnings: string[];
 }
 
@@ -401,22 +412,278 @@ function parseIdentityMeta(raw: string | null | undefined): StorageVolumeIdentit
   }
 }
 
+interface QuarantineTopDirIdentity {
+  name: string;
+  device: string;
+  inode: string;
+}
+
 type DeleteQuarantineInspectionResult =
-  | { state: 'clean' }
-  | { state: 'entries_present' }
+  | { state: 'clean'; hasEmptySubdirsOnly?: boolean; fileTopDirs?: QuarantineTopDirIdentity[] }
+  | {
+      state: 'entries_present';
+      journalNames: string[];
+      moveMarkerNames: string[];
+      unexpectedJournalEntries: string[];
+      unexpectedRootEntries: string[];
+      unexpectedFileEntries: string[];
+      quarantineFileOperationDirs: string[];
+      fileTopDirs: QuarantineTopDirIdentity[];
+      hasQuarantinedFiles: boolean;
+    }
   | { state: 'read_error'; code: string | null };
+
+interface QuarantineFileIdentity {
+  device: string;
+  inode: string;
+  size: string;
+  modifiedNanoseconds: string;
+}
+
+interface ParsedPendingDeletionJournalEntry {
+  root: 'gallery' | 'thumbnails' | 'previews';
+  originalRelativePath: string;
+  quarantineRelativePath: string;
+  wasPresent: boolean;
+  identity: QuarantineFileIdentity | null;
+}
+
+interface ParsedPendingDeletionJournal {
+  version: 1 | 2 | 3;
+  operationId: string;
+  postId: number;
+  folderSlug: string;
+  createdAt: string;
+  entries: ParsedPendingDeletionJournalEntry[];
+  operationKind?: 'work';
+  volumeId?: number;
+  volumeUuid?: string;
+}
+
+interface RebindQuarantineToctouFile {
+  relativePath: string;
+  identity: QuarantineFileIdentity;
+}
+
+interface RebindQuarantineVerification {
+  allJournalsValidForVolume: boolean;
+  allMissingExplainedByVerifiedQuarantine: boolean;
+  verifiedJournalCount: number;
+  invalidJournalCount: number;
+  quarantineMatchedMissingCount: number;
+  unexplainedMissingCount: number;
+  journalToctouFiles: RebindQuarantineToctouFile[];
+  fingerprint: string;
+}
+
+interface ExplicitStagingRootValidationResult {
+  normalizedPath: string | null;
+  deviceDev: string | null;
+}
+
+const MAX_DELETION_JOURNAL_BYTES = 16 * 1024 * 1024;
+const MAX_QUARANTINE_WALK_DEPTH = 16;
 
 function normalizeErrnoCode(error: unknown): string | null {
   const raw = (error as NodeJS.ErrnoException | null | undefined)?.code;
   return typeof raw === 'string' && /^[A-Z0-9_]+$/i.test(raw) ? raw.toUpperCase() : null;
 }
 
+function toQuarantineFileIdentity(stats: fs.BigIntStats): QuarantineFileIdentity {
+  return {
+    device: String(stats.dev),
+    inode: String(stats.ino),
+    size: String(stats.size),
+    modifiedNanoseconds:
+      stats.mtimeNs !== undefined
+        ? String(stats.mtimeNs)
+        : String(Math.round(Number(stats.mtimeMs) * 1_000_000))
+  };
+}
+
+function quarantineFileIdentitiesMatch(left: QuarantineFileIdentity, right: QuarantineFileIdentity): boolean {
+  return (
+    left.device === right.device
+    && left.inode === right.inode
+    && left.size === right.size
+    && left.modifiedNanoseconds === right.modifiedNanoseconds
+  );
+}
+
+function assertNoSymlinkSegmentsWithinRootSync(rootPath: string, relativePath: string): string {
+  const fullPath = safeJoin(rootPath, relativePath);
+  const resolvedRoot = path.resolve(rootPath);
+  const rel = path.relative(resolvedRoot, fullPath);
+  if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new Error('Path escapes configured root');
+  }
+  let cursor = resolvedRoot;
+  for (const segment of rel.split(path.sep)) {
+    cursor = path.join(cursor, segment);
+    const st = fs.lstatSync(cursor);
+    if (st.isSymbolicLink()) {
+      const err = new Error('Symbolic link encountered inside quarantine') as NodeJS.ErrnoException;
+      err.code = 'ELOOP';
+      throw err;
+    }
+  }
+  return fullPath;
+}
+
+type QuarantineWalkResult =
+  | { state: 'ok'; hasRealFiles: boolean; sawEmptySubdir: boolean }
+  | { state: 'read_error'; code: string | null };
+
+function inspectQuarantineDirForRealFiles(dirPath: string, remainingDepth: number): QuarantineWalkResult {
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(dirPath);
+  } catch (error) {
+    const code = normalizeErrnoCode(error);
+    if (code === 'ENOENT') {
+      return { state: 'ok', hasRealFiles: false, sawEmptySubdir: false };
+    }
+    return { state: 'read_error', code };
+  }
+
+  let sawEmptySubdir = false;
+  for (const name of entries) {
+    const childPath = path.join(dirPath, name);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(childPath);
+    } catch (error) {
+      const code = normalizeErrnoCode(error);
+      if (code === 'ENOENT') continue;
+      return { state: 'read_error', code };
+    }
+    if (stat.isSymbolicLink()) {
+      return { state: 'read_error', code: 'ELOOP' };
+    }
+    if (stat.isDirectory()) {
+      if (remainingDepth <= 0) {
+        return { state: 'read_error', code: 'ELOOP' };
+      }
+      const nested = inspectQuarantineDirForRealFiles(childPath, remainingDepth - 1);
+      if (nested.state === 'read_error') {
+        return nested;
+      }
+      if (nested.hasRealFiles) {
+        // Short-circuit immediately on the first real file so quarantine probing never walks
+        // thousands of quarantined media files (C6-08 / P1-3).
+        return { state: 'ok', hasRealFiles: true, sawEmptySubdir };
+      }
+      sawEmptySubdir = true;
+    } else {
+      return { state: 'ok', hasRealFiles: true, sawEmptySubdir };
+    }
+  }
+  return { state: 'ok', hasRealFiles: false, sawEmptySubdir };
+}
+
+function parseStrictRelativeSubpath(raw: string): string | null {
+  if (!raw || raw.includes('\0') || raw.startsWith('/') || raw.startsWith('\\') || /^[A-Za-z]:/.test(raw)) {
+    return null;
+  }
+  const segments = raw.replace(/\\/g, '/').split('/');
+  if (segments.length === 0) {
+    return null;
+  }
+  for (const segment of segments) {
+    if (!segment || segment === '.' || segment === '..') {
+      return null;
+    }
+  }
+  return segments.join('/');
+}
+
+function verifyOperationQuarantineSubtreeFiles(
+  rootPath: string,
+  operationId: string,
+  expectedGalleryQuarantineKeys: ReadonlySet<string>
+): boolean {
+  const opDirRel = normalizePath(path.join(PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME, 'files', operationId));
+  let opDirFull: string;
+  try {
+    opDirFull = assertNoSymlinkSegmentsWithinRootSync(rootPath, opDirRel);
+  } catch (error) {
+    if (normalizeErrnoCode(error) === 'ENOENT') {
+      return true;
+    }
+    return false;
+  }
+
+  let opStat: fs.Stats;
+  try {
+    opStat = fs.lstatSync(opDirFull);
+  } catch (error) {
+    if (normalizeErrnoCode(error) === 'ENOENT') {
+      return true;
+    }
+    return false;
+  }
+  if (!opStat.isDirectory() || opStat.isSymbolicLink()) {
+    return false;
+  }
+
+  const walk = (dirFull: string, relPrefix: string, remainingDepth: number): boolean => {
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(dirFull);
+    } catch {
+      return false;
+    }
+    for (const name of entries) {
+      const childFull = path.join(dirFull, name);
+      const childRel = `${relPrefix}/${name}`;
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(childFull);
+      } catch (error) {
+        if (normalizeErrnoCode(error) === 'ENOENT') continue;
+        return false;
+      }
+      if (st.isSymbolicLink()) {
+        return false;
+      }
+      if (st.isDirectory()) {
+        if (remainingDepth <= 0) {
+          return false;
+        }
+        if (!walk(childFull, childRel, remainingDepth - 1)) {
+          return false;
+        }
+      } else if (st.isFile()) {
+        if (!expectedGalleryQuarantineKeys.has(foldPathKey(childRel))) {
+          return false;
+        }
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  return walk(opDirFull, opDirRel, MAX_QUARANTINE_WALK_DEPTH);
+}
+
 /**
- * Three-state quarantine inspector (C6-04):
- * Only ENOENT means absent/clean; EACCES/EIO/symlink/non-directory is an explicit read_error
- * so rebind NEVER bypasses unreadable legacy v1 or v2 delete-quarantine journals.
+ * Three-state quarantine inspector (C6-04 / G02 / P1-3):
+ * - Only ENOENT (or exclusively empty subdirectories with zero real files/journals) means clean.
+ * - EACCES/EIO/symlink/non-directory is an explicit read_error so rebind NEVER bypasses unreadable
+ *   delete-quarantine journals.
+ * - `shallowFilesOnly: true` (used inside BEGIN IMMEDIATE for pending-deletion recovery TOCTOU)
+ *   inspects only qRoot direct children, journals/ direct children, and files/ direct children
+ *   (dev/ino) with ZERO recursion into files/<opId>/ and ZERO media lstatSync calls (C6-08).
+ * - `stopOnFirstEntry: true` (used inside BEGIN IMMEDIATE for normal rebind) returns entries_present
+ *   immediately on the first real file/journal discovered.
  */
-function inspectDeleteQuarantine(rootPath: string): DeleteQuarantineInspectionResult {
+function inspectDeleteQuarantine(
+  rootPath: string,
+  options: { shallowFilesOnly?: boolean; stopOnFirstEntry?: boolean } = {}
+): DeleteQuarantineInspectionResult {
+  const shallowFilesOnly = options.shallowFilesOnly === true;
+  const stopOnFirstEntry = options.stopOnFirstEntry === true;
   const qRoot = path.join(rootPath, PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME);
   try {
     const qStat = fs.lstatSync(qRoot);
@@ -431,25 +698,672 @@ function inspectDeleteQuarantine(rootPath: string): DeleteQuarantineInspectionRe
     return { state: 'read_error', code };
   }
 
-  for (const sub of ['journals', 'files']) {
-    const subPath = path.join(qRoot, sub);
+  const journalNames: string[] = [];
+  const moveMarkerNames: string[] = [];
+  const unexpectedJournalEntries: string[] = [];
+  const unexpectedRootEntries: string[] = [];
+  const unexpectedFileEntries: string[] = [];
+  const quarantineFileOperationDirs: string[] = [];
+  const fileTopDirs: QuarantineTopDirIdentity[] = [];
+  let hasQuarantinedFiles = false;
+  let sawEmptySubdir = false;
+  const moveMarkerPattern = /^[0-9a-f-]{36}\.\d+\.moved$/i;
+  const uuidDirPattern = /^[0-9a-f-]{36}$/i;
+
+  const makePresentResult = (): Extract<DeleteQuarantineInspectionResult, { state: 'entries_present' }> => ({
+    state: 'entries_present',
+    journalNames: journalNames.sort((a, b) => a.localeCompare(b)),
+    moveMarkerNames: moveMarkerNames.sort((a, b) => a.localeCompare(b)),
+    unexpectedJournalEntries: unexpectedJournalEntries.sort((a, b) => a.localeCompare(b)),
+    unexpectedRootEntries: unexpectedRootEntries.sort((a, b) => a.localeCompare(b)),
+    unexpectedFileEntries: unexpectedFileEntries.sort((a, b) => a.localeCompare(b)),
+    quarantineFileOperationDirs: quarantineFileOperationDirs.sort((a, b) => a.localeCompare(b)),
+    fileTopDirs: fileTopDirs.sort((a, b) => a.name.localeCompare(b.name)),
+    hasQuarantinedFiles
+  });
+
+  // Check top-level entries directly under .foldergram-delete-quarantine/
+  let rootEntries: string[];
+  try {
+    rootEntries = fs.readdirSync(qRoot);
+  } catch (error) {
+    return { state: 'read_error', code: normalizeErrnoCode(error) };
+  }
+  for (const name of rootEntries) {
+    if (name === 'journals' || name === 'files') {
+      continue;
+    }
+    const childPath = path.join(qRoot, name);
+    let st: fs.Stats;
     try {
-      const stat = fs.lstatSync(subPath);
-      if (!stat.isDirectory() || stat.isSymbolicLink()) {
-        return { state: 'read_error', code: 'ENOTDIR' };
-      }
-      if (fs.readdirSync(subPath).length > 0) {
-        return { state: 'entries_present' };
-      }
+      st = fs.lstatSync(childPath);
     } catch (error) {
       const code = normalizeErrnoCode(error);
-      if (code === 'ENOENT') {
-        continue;
+      if (code === 'ENOENT') continue;
+      return { state: 'read_error', code };
+    }
+    if (st.isSymbolicLink()) {
+      return { state: 'read_error', code: 'ELOOP' };
+    }
+    if (st.isDirectory()) {
+      const nested = inspectQuarantineDirForRealFiles(childPath, 8);
+      if (nested.state === 'read_error') {
+        return nested;
       }
+      if (nested.hasRealFiles) {
+        unexpectedRootEntries.push(name);
+        if (stopOnFirstEntry) return makePresentResult();
+      } else {
+        sawEmptySubdir = true;
+      }
+    } else {
+      unexpectedRootEntries.push(name);
+      if (stopOnFirstEntry) return makePresentResult();
+    }
+  }
+
+  const journalsPath = path.join(qRoot, 'journals');
+  let journalsStat: fs.Stats | null = null;
+  try {
+    journalsStat = fs.lstatSync(journalsPath);
+  } catch (error) {
+    const code = normalizeErrnoCode(error);
+    if (code !== 'ENOENT') {
       return { state: 'read_error', code };
     }
   }
-  return { state: 'clean' };
+  if (journalsStat) {
+    if (!journalsStat.isDirectory() || journalsStat.isSymbolicLink()) {
+      return { state: 'read_error', code: 'ENOTDIR' };
+    }
+    let names: string[];
+    try {
+      names = fs.readdirSync(journalsPath);
+    } catch (error) {
+      return { state: 'read_error', code: normalizeErrnoCode(error) };
+    }
+    for (const name of names) {
+      const childPath = path.join(journalsPath, name);
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(childPath);
+      } catch (error) {
+        const code = normalizeErrnoCode(error);
+        if (code === 'ENOENT') continue;
+        return { state: 'read_error', code };
+      }
+      if (st.isSymbolicLink()) {
+        return { state: 'read_error', code: 'ELOOP' };
+      }
+      if (st.isDirectory()) {
+        const nested = inspectQuarantineDirForRealFiles(childPath, 8);
+        if (nested.state === 'read_error') {
+          return nested;
+        }
+        if (nested.hasRealFiles) {
+          unexpectedJournalEntries.push(name);
+          if (stopOnFirstEntry) return makePresentResult();
+        } else {
+          sawEmptySubdir = true;
+        }
+      } else if (st.isFile() && name.endsWith('.json')) {
+        journalNames.push(name);
+        if (stopOnFirstEntry) return makePresentResult();
+      } else if (st.isFile() && moveMarkerPattern.test(name)) {
+        moveMarkerNames.push(name);
+        if (stopOnFirstEntry) return makePresentResult();
+      } else {
+        unexpectedJournalEntries.push(name);
+        if (stopOnFirstEntry) return makePresentResult();
+      }
+    }
+  }
+
+  const filesPath = path.join(qRoot, 'files');
+  let filesStat: fs.Stats | null = null;
+  try {
+    filesStat = fs.lstatSync(filesPath);
+  } catch (error) {
+    const code = normalizeErrnoCode(error);
+    if (code !== 'ENOENT') {
+      return { state: 'read_error', code };
+    }
+  }
+  if (filesStat) {
+    if (!filesStat.isDirectory() || filesStat.isSymbolicLink()) {
+      return { state: 'read_error', code: 'ENOTDIR' };
+    }
+    let fileNames: string[];
+    try {
+      fileNames = fs.readdirSync(filesPath);
+    } catch (error) {
+      return { state: 'read_error', code: normalizeErrnoCode(error) };
+    }
+    for (const name of fileNames) {
+      const childPath = path.join(filesPath, name);
+      let st: fs.BigIntStats;
+      try {
+        st = fs.lstatSync(childPath, { bigint: true });
+      } catch (error) {
+        const code = normalizeErrnoCode(error);
+        if (code === 'ENOENT') continue;
+        return { state: 'read_error', code };
+      }
+      if (st.isSymbolicLink()) {
+        return { state: 'read_error', code: 'ELOOP' };
+      }
+      if (st.isDirectory()) {
+        fileTopDirs.push({
+          name,
+          device: String(st.dev),
+          inode: String(st.ino)
+        });
+        if (shallowFilesOnly) {
+          continue;
+        }
+        const walked = inspectQuarantineDirForRealFiles(childPath, MAX_QUARANTINE_WALK_DEPTH);
+        if (walked.state === 'read_error') {
+          return walked;
+        }
+        if (walked.hasRealFiles) {
+          hasQuarantinedFiles = true;
+          if (uuidDirPattern.test(name)) {
+            quarantineFileOperationDirs.push(name);
+          } else {
+            unexpectedFileEntries.push(name);
+          }
+          if (stopOnFirstEntry) return makePresentResult();
+        } else {
+          sawEmptySubdir = true;
+        }
+      } else {
+        hasQuarantinedFiles = true;
+        unexpectedFileEntries.push(name);
+        if (stopOnFirstEntry) return makePresentResult();
+      }
+    }
+  }
+
+  if (
+    journalNames.length > 0
+    || moveMarkerNames.length > 0
+    || unexpectedJournalEntries.length > 0
+    || unexpectedRootEntries.length > 0
+    || unexpectedFileEntries.length > 0
+    || hasQuarantinedFiles
+  ) {
+    return makePresentResult();
+  }
+  const sortedFileTopDirs = fileTopDirs.sort((a, b) => a.name.localeCompare(b.name));
+  return sawEmptySubdir || sortedFileTopDirs.length > 0
+    ? { state: 'clean', ...(sawEmptySubdir ? { hasEmptySubdirsOnly: true } : {}), ...(sortedFileTopDirs.length > 0 ? { fileTopDirs: sortedFileTopDirs } : {}) }
+    : { state: 'clean' };
+}
+
+function parsePendingDeletionJournalForRebind(value: unknown, journalName: string): ParsedPendingDeletionJournal | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const candidate = value as Partial<ParsedPendingDeletionJournal>;
+  if (
+    (candidate.version !== 1 && candidate.version !== 2 && candidate.version !== 3)
+    || typeof candidate.operationId !== 'string'
+    || !/^[0-9a-f-]{36}$/i.test(candidate.operationId)
+    || `${candidate.operationId}.json` !== journalName
+    || !Number.isSafeInteger(candidate.postId)
+    || Number(candidate.postId) <= 0
+    || typeof candidate.folderSlug !== 'string'
+    || typeof candidate.createdAt !== 'string'
+    || !Array.isArray(candidate.entries)
+    || (candidate.operationKind !== undefined && candidate.operationKind !== 'work')
+    || (candidate.volumeId !== undefined && (!Number.isSafeInteger(candidate.volumeId) || candidate.volumeId <= 0))
+    || (candidate.volumeUuid !== undefined && (typeof candidate.volumeUuid !== 'string' || candidate.volumeUuid.trim().length === 0))
+  ) {
+    return null;
+  }
+  if (candidate.version === 2) {
+    if (
+      !Number.isSafeInteger(candidate.volumeId)
+      || Number(candidate.volumeId) <= 0
+      || typeof candidate.volumeUuid !== 'string'
+      || candidate.volumeUuid.trim().length === 0
+    ) {
+      return null;
+    }
+  }
+  if (
+    candidate.version === 3
+    && (candidate.operationKind !== undefined
+      || candidate.volumeId === undefined
+      || (!candidate.volumeUuid && candidate.volumeId !== PRIMARY_VOLUME_ID))
+  ) {
+    return null;
+  }
+
+  const expectedPrefix = `${normalizePath(
+    path.join(PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME, 'files', candidate.operationId)
+  )}/`;
+  for (const entry of candidate.entries) {
+    if (
+      !entry
+      || typeof entry !== 'object'
+      || !['gallery', 'thumbnails', 'previews'].includes(entry.root)
+      || typeof entry.originalRelativePath !== 'string'
+      || typeof entry.quarantineRelativePath !== 'string'
+      || typeof entry.wasPresent !== 'boolean'
+      || (entry.wasPresent && (!entry.identity || typeof entry.identity !== 'object'))
+      || (!entry.wasPresent && entry.identity !== null)
+    ) {
+      return null;
+    }
+    if (
+      entry.identity
+      && (typeof entry.identity.device !== 'string'
+        || typeof entry.identity.inode !== 'string'
+        || typeof entry.identity.size !== 'string'
+        || typeof entry.identity.modifiedNanoseconds !== 'string')
+    ) {
+      return null;
+    }
+    const normalizedOriginal = parseStrictRelativeSubpath(entry.originalRelativePath);
+    if (
+      !normalizedOriginal
+      || normalizedOriginal === PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME
+      || normalizedOriginal.startsWith(`${PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME}/`)
+    ) {
+      return null;
+    }
+    const normalizedQuarantine = parseStrictRelativeSubpath(entry.quarantineRelativePath);
+    if (!normalizedQuarantine || !normalizedQuarantine.startsWith(expectedPrefix) || normalizedQuarantine === expectedPrefix) {
+      return null;
+    }
+  }
+  return candidate as ParsedPendingDeletionJournal;
+}
+
+function journalMatchesVolumeForRebind(
+  database: DatabaseSync,
+  journal: ParsedPendingDeletionJournal,
+  volume: StorageVolumeRecord
+): boolean {
+  const isPrimary = volume.is_primary === 1;
+  if (journal.volumeId !== undefined && journal.volumeId !== volume.id) {
+    return false;
+  }
+  if (journal.volumeUuid !== undefined && journal.volumeUuid !== volume.volume_uuid) {
+    return false;
+  }
+  if (journal.version === 3) {
+    if (!journal.volumeUuid && (!isPrimary || volume.id !== PRIMARY_VOLUME_ID || Boolean(volume.volume_uuid))) {
+      return false;
+    }
+  } else if (
+    journal.version === 1
+    && journal.volumeId === undefined
+    && journal.volumeUuid === undefined
+    && (!isPrimary || volume.id !== PRIMARY_VOLUME_ID)
+  ) {
+    return false;
+  }
+
+  if (tableExists(database, 'removal_operations')) {
+    const hasVolumeCol = tableHasColumn(database, 'removal_operations', 'volume_id');
+    const opRow = (
+      hasVolumeCol
+        ? database
+            .prepare(
+              'SELECT kind, target_id, mode, state, volume_id, volume_uuid FROM removal_operations WHERE operation_id = ?'
+            )
+            .get(journal.operationId)
+        : database
+            .prepare(
+              'SELECT kind, target_id, mode, state, NULL AS volume_id, NULL AS volume_uuid FROM removal_operations WHERE operation_id = ?'
+            )
+            .get(journal.operationId)
+    ) as
+      | {
+          kind: string;
+          target_id: number;
+          mode: string;
+          state: string;
+          volume_id: number | null;
+          volume_uuid: string | null;
+        }
+      | undefined;
+
+    if (!opRow) {
+      if (journal.version === 3 || journal.operationKind === 'work') {
+        return false;
+      }
+    } else {
+      const expectedKind = journal.operationKind === 'work' ? 'work' : 'post';
+      if (
+        opRow.mode !== 'permanent'
+        || opRow.kind !== expectedKind
+        || opRow.target_id !== journal.postId
+        || opRow.state === 'previewed'
+        || opRow.state === 'cancelled'
+      ) {
+        return false;
+      }
+      if (opRow.volume_id != null && opRow.volume_id !== volume.id) {
+        return false;
+      }
+      if (opRow.volume_uuid != null && opRow.volume_uuid !== volume.volume_uuid) {
+        return false;
+      }
+      if (opRow.volume_uuid != null && journal.volumeUuid && opRow.volume_uuid !== journal.volumeUuid) {
+        return false;
+      }
+    }
+  } else if (journal.version === 3 || journal.operationKind === 'work') {
+    return false;
+  }
+
+  if (journal.operationKind !== 'work' && journal.version !== 3 && tableExists(database, 'posts') && tableExists(database, 'folders')) {
+    const postRow = database
+      .prepare('SELECT f.volume_id FROM posts p JOIN folders f ON f.id = p.folder_id WHERE p.id = ?')
+      .get(journal.postId) as { volume_id: number } | undefined;
+    if (postRow && postRow.volume_id !== volume.id) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function verifyPendingDeletionQuarantineForRebind(
+  database: DatabaseSync,
+  volume: StorageVolumeRecord,
+  newRootPath: string,
+  newQ: Extract<DeleteQuarantineInspectionResult, { state: 'entries_present' }>,
+  missingSamples: ReadonlyArray<{ relative_path: string; file_size: number }>
+): RebindQuarantineVerification {
+  let verifiedJournalCount = 0;
+  let invalidJournalCount =
+    newQ.unexpectedJournalEntries.length
+    + newQ.unexpectedRootEntries.length
+    + newQ.unexpectedFileEntries.length;
+  if (newQ.hasQuarantinedFiles && newQ.journalNames.length === 0) {
+    invalidJournalCount += 1;
+  }
+
+  const journalToctouFiles: RebindQuarantineToctouFile[] = [];
+  const verifiedMediaIdentitiesForFingerprint: RebindQuarantineToctouFile[] = [];
+  const verifiedEntryCountByOperationId = new Map<string, number>();
+  const verifiedQuarantinedByOriginalKey = new Map<
+    string,
+    { identity: QuarantineFileIdentity; quarantineRelativePath: string }
+  >();
+
+  for (const journalName of newQ.journalNames) {
+    const journalRel = normalizePath(path.join(PERMANENT_DELETION_QUARANTINE_DIRECTORY_NAME, 'journals', journalName));
+    try {
+      const journalFull = assertNoSymlinkSegmentsWithinRootSync(newRootPath, journalRel);
+      const jStat = fs.lstatSync(journalFull, { bigint: true });
+      if (!jStat.isFile() || jStat.isSymbolicLink() || jStat.size > BigInt(MAX_DELETION_JOURNAL_BYTES)) {
+        invalidJournalCount += 1;
+        continue;
+      }
+      const rawJson = fs.readFileSync(journalFull, 'utf8');
+      const parsed = parsePendingDeletionJournalForRebind(JSON.parse(rawJson), journalName);
+      if (!parsed || !journalMatchesVolumeForRebind(database, parsed, volume)) {
+        invalidJournalCount += 1;
+        continue;
+      }
+
+      let journalEntriesValid = true;
+      const expectedGalleryQuarantineKeys = new Set<string>();
+      const journalQuarantinedEntries: Array<{
+        originalKey: string;
+        quarantineRelativePath: string;
+        identity: QuarantineFileIdentity;
+      }> = [];
+
+      for (const entry of parsed.entries) {
+        if (entry.root !== 'gallery' || !entry.wasPresent || !entry.identity) {
+          continue;
+        }
+        const qRel = normalizePath(entry.quarantineRelativePath);
+        expectedGalleryQuarantineKeys.add(foldPathKey(qRel));
+        try {
+          const qFull = assertNoSymlinkSegmentsWithinRootSync(newRootPath, qRel);
+          const qStat = fs.lstatSync(qFull, { bigint: true });
+          if (!qStat.isFile() || qStat.isSymbolicLink()) {
+            journalEntriesValid = false;
+            break;
+          }
+          const actualIdentity = toQuarantineFileIdentity(qStat);
+          if (!quarantineFileIdentitiesMatch(actualIdentity, entry.identity)) {
+            journalEntriesValid = false;
+            break;
+          }
+          journalQuarantinedEntries.push({
+            originalKey: foldPathKey(normalizePath(entry.originalRelativePath)),
+            quarantineRelativePath: qRel,
+            identity: actualIdentity
+          });
+        } catch (error) {
+          if (normalizeErrnoCode(error) === 'ENOENT') {
+            // File may already have been restored to its original path during partial recovery;
+            // do not record it as quarantined so any genuinely missing sample remains unexplained.
+            continue;
+          }
+          journalEntriesValid = false;
+          break;
+        }
+      }
+
+      if (
+        !journalEntriesValid
+        || !verifyOperationQuarantineSubtreeFiles(newRootPath, parsed.operationId, expectedGalleryQuarantineKeys)
+      ) {
+        invalidJournalCount += 1;
+        continue;
+      }
+
+      verifiedJournalCount += 1;
+      verifiedEntryCountByOperationId.set(parsed.operationId.toLowerCase(), parsed.entries.length);
+      journalToctouFiles.push({
+        relativePath: journalRel,
+        identity: toQuarantineFileIdentity(jStat)
+      });
+      for (const qe of journalQuarantinedEntries) {
+        if (!verifiedQuarantinedByOriginalKey.has(qe.originalKey)) {
+          verifiedQuarantinedByOriginalKey.set(qe.originalKey, {
+            identity: qe.identity,
+            quarantineRelativePath: qe.quarantineRelativePath
+          });
+        }
+      }
+    } catch {
+      invalidJournalCount += 1;
+    }
+  }
+
+  // Every 2PC move marker (<operationId>.<index>.moved) MUST belong to a validated same-volume journal.
+  for (const markerName of newQ.moveMarkerNames) {
+    const match = /^([0-9a-f-]{36})\.(\d+)\.moved$/i.exec(markerName);
+    if (!match) {
+      invalidJournalCount += 1;
+      continue;
+    }
+    const opKey = match[1]!.toLowerCase();
+    const entryIndex = Number(match[2]);
+    const entryCount = verifiedEntryCountByOperationId.get(opKey);
+    if (entryCount === undefined || !Number.isSafeInteger(entryIndex) || entryIndex < 0 || entryIndex >= entryCount) {
+      invalidJournalCount += 1;
+    }
+  }
+
+  // Every non-empty operation directory under files/<opId>/ MUST belong to a validated same-volume journal (P2-10).
+  for (const opDirName of newQ.quarantineFileOperationDirs) {
+    if (!verifiedEntryCountByOperationId.has(opDirName.toLowerCase())) {
+      invalidJournalCount += 1;
+    }
+  }
+
+  let quarantineMatchedMissingCount = 0;
+  let unexplainedMissingCount = 0;
+  const matchedQuarantineRelPaths = new Set<string>();
+  for (const sample of missingSamples) {
+    const key = foldPathKey(normalizePath(sample.relative_path));
+    const matched = verifiedQuarantinedByOriginalKey.get(key);
+    if (matched && String(sample.file_size) === matched.identity.size) {
+      quarantineMatchedMissingCount += 1;
+      if (!matchedQuarantineRelPaths.has(matched.quarantineRelativePath)) {
+        matchedQuarantineRelPaths.add(matched.quarantineRelativePath);
+        verifiedMediaIdentitiesForFingerprint.push({
+          relativePath: matched.quarantineRelativePath,
+          identity: matched.identity
+        });
+      }
+    } else {
+      unexplainedMissingCount += 1;
+    }
+  }
+
+  const allJournalsValidForVolume =
+    invalidJournalCount === 0
+    && newQ.unexpectedJournalEntries.length === 0
+    && newQ.unexpectedRootEntries.length === 0
+    && newQ.unexpectedFileEntries.length === 0
+    && !(newQ.hasQuarantinedFiles && verifiedJournalCount === 0);
+  const allMissingExplainedByVerifiedQuarantine =
+    allJournalsValidForVolume
+    && verifiedJournalCount > 0
+    && missingSamples.length > 0
+    && unexplainedMissingCount === 0
+    && quarantineMatchedMissingCount === missingSamples.length;
+
+  journalToctouFiles.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+  verifiedMediaIdentitiesForFingerprint.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+  const fingerprint = createHash('sha256')
+    .update(
+      JSON.stringify({
+        journalNames: newQ.journalNames,
+        moveMarkerNames: newQ.moveMarkerNames,
+        unexpectedJournalEntries: newQ.unexpectedJournalEntries,
+        unexpectedRootEntries: newQ.unexpectedRootEntries,
+        unexpectedFileEntries: newQ.unexpectedFileEntries,
+        quarantineFileOperationDirs: newQ.quarantineFileOperationDirs,
+        fileTopDirs: newQ.fileTopDirs,
+        hasQuarantinedFiles: newQ.hasQuarantinedFiles,
+        journalToctouFiles,
+        verifiedMediaIdentitiesForFingerprint
+      })
+    )
+    .digest('hex');
+
+  return {
+    allJournalsValidForVolume,
+    allMissingExplainedByVerifiedQuarantine,
+    verifiedJournalCount,
+    invalidJournalCount,
+    quarantineMatchedMissingCount,
+    unexplainedMissingCount,
+    journalToctouFiles,
+    fingerprint
+  };
+}
+
+function validateExplicitStagingRootForRebind(
+  rawPath: string | null | undefined,
+  label: string,
+  newRootStat: fs.BigIntStats | null,
+  blockers: VolumeRebindBlocker[]
+): ExplicitStagingRootValidationResult {
+  if (rawPath === undefined || rawPath === null || rawPath.trim() === '') {
+    return { normalizedPath: null, deviceDev: null };
+  }
+  const trimmed = rawPath.trim();
+  const isWindowsStyle = process.platform === 'win32' || /^[A-Za-z]:[\\/]|^\\\\/.test(trimmed);
+  const pathImpl = isWindowsStyle ? path.win32 : path.posix;
+  if (!pathImpl.isAbsolute(trimmed)) {
+    blockers.push({
+      code: 'INVALID_TARGET_ROOT',
+      message: `${label}必须为有效的绝对路径。`
+    });
+    return { normalizedPath: null, deviceDev: null };
+  }
+  const normalized = normalizeVolumeRootPath(trimmed);
+  if (normalized === pathImpl.parse(normalized).root) {
+    blockers.push({
+      code: 'STORAGE_TOPOLOGY_INVALID',
+      message: `${label}不允许直接指向磁盘根目录，请指定具体子目录。`
+    });
+    return { normalizedPath: null, deviceDev: null };
+  }
+
+  let probedStat: fs.BigIntStats | null = null;
+  try {
+    const st = fs.lstatSync(normalized, { bigint: true });
+    if (!st.isDirectory() || st.isSymbolicLink()) {
+      blockers.push({
+        code: 'STORAGE_TOPOLOGY_INVALID',
+        message: `${label}不是有效的直接目录（不允许符号链接或 NTFS 联接点）。`
+      });
+      return { normalizedPath: normalized, deviceDev: null };
+    }
+    fs.accessSync(normalized, fs.constants.R_OK);
+    probedStat = st;
+  } catch (error) {
+    const code = normalizeErrnoCode(error);
+    if (code !== 'ENOENT') {
+      blockers.push({
+        code: 'INVALID_TARGET_ROOT',
+        message: `${label}不可访问${code ? `（${code}）` : ''}。`
+      });
+      return { normalizedPath: normalized, deviceDev: null };
+    }
+  }
+
+  if (!probedStat) {
+    let cursor = pathImpl.dirname(normalized);
+    for (;;) {
+      try {
+        const st = fs.lstatSync(cursor, { bigint: true });
+        if (!st.isDirectory() || st.isSymbolicLink()) {
+          blockers.push({
+            code: 'STORAGE_TOPOLOGY_INVALID',
+            message: `${label}的上级目录不是有效的直接目录（不允许符号链接或 NTFS 联接点）。`
+          });
+          return { normalizedPath: normalized, deviceDev: null };
+        }
+        probedStat = st;
+        break;
+      } catch (error) {
+        const code = normalizeErrnoCode(error);
+        if (code !== 'ENOENT') {
+          blockers.push({
+            code: 'INVALID_TARGET_ROOT',
+            message: `${label}的上级目录不可访问${code ? `（${code}）` : ''}。`
+          });
+          return { normalizedPath: normalized, deviceDev: null };
+        }
+      }
+      const parent = pathImpl.dirname(cursor);
+      if (!parent || parent === cursor) {
+        break;
+      }
+      cursor = parent;
+    }
+  }
+
+  if (!probedStat) {
+    blockers.push({
+      code: 'INVALID_TARGET_ROOT',
+      message: `${label}所在的磁盘或上级目录不存在。`
+    });
+    return { normalizedPath: normalized, deviceDev: null };
+  }
+
+  if (newRootStat && probedStat.dev !== newRootStat.dev) {
+    blockers.push({
+      code: 'STORAGE_TOPOLOGY_INVALID',
+      message: `${label}必须与目标图库存储卷位于同一块物理存储盘/文件系统，否则无法支持原子级同盘移动入库。`
+    });
+    return { normalizedPath: normalized, deviceDev: String(probedStat.dev) };
+  }
+
+  return { normalizedPath: normalized, deviceDev: String(probedStat.dev) };
 }
 
 interface RebindToctouCapture {
@@ -460,6 +1374,14 @@ interface RebindToctouCapture {
   volumeCanonicalRootKey: string;
   volumeIsEnabled: number;
   usedPendingDeletionRecovery: boolean;
+  quarantineJournalNames: string[];
+  quarantineMoveMarkerNames: string[];
+  quarantineFileTopDirs: QuarantineTopDirIdentity[];
+  quarantineJournalToctouFiles: RebindQuarantineToctouFile[];
+  explicitWaitingRootPath: string | null;
+  explicitWaitingRootDev: string | null;
+  explicitProcessingRootPath: string | null;
+  explicitProcessingRootDev: string | null;
 }
 
 function collectActiveDbBlockersForVolume(
@@ -746,7 +1668,35 @@ function verifySingleRebindToctouInsideTransaction(
     }
   }
 
+  for (const [label, stagingPath, expectedDev] of [
+    ['分卷等待入库目录', captured.explicitWaitingRootPath, captured.explicitWaitingRootDev],
+    ['分卷处理暂存目录', captured.explicitProcessingRootPath, captured.explicitProcessingRootDev]
+  ] as const) {
+    if (!stagingPath) continue;
+    const stagingBlockers: VolumeRebindBlocker[] = [];
+    const liveStaging = validateExplicitStagingRootForRebind(stagingPath, label, liveStat, stagingBlockers);
+    if (stagingBlockers.length > 0) {
+      throw new VolumeRebindError(
+        'REBIND_BLOCKED',
+        `存储卷重绑被安全预检拦截：${stagingBlockers.map((b) => b.message).join('；')}`,
+        { blockers: stagingBlockers }
+      );
+    }
+    if (expectedDev && liveStaging.deviceDev !== expectedDev) {
+      throw new VolumeRebindError(
+        'PLAN_DIGEST_MISMATCH',
+        `${label}的设备身份在提交前发生变化，请重新执行预检后再确认重绑。`
+      );
+    }
+  }
+
   if (allowPendingRecovery) {
+    if (volume.is_enabled !== 1 || volume.is_writable !== 1 || volume.access_mode !== 'read_write') {
+      throw new VolumeRebindError(
+        'REBIND_BLOCKED',
+        '当前存储卷未处于启用且可写状态，无法在重绑后自动执行挂起的删除恢复。'
+      );
+    }
     let oldStillOffline = false;
     try {
       fs.lstatSync(preview.oldRootPath);
@@ -768,8 +1718,17 @@ function verifySingleRebindToctouInsideTransaction(
     ['目标', preview.newRootPath],
     ['原', preview.oldRootPath]
   ] as const) {
-    const qState = inspectDeleteQuarantine(targetRoot);
-    if (qState.state === 'entries_present' && !(allowPendingRecovery && label === '目标')) {
+    // C6-08 / P1-3: Keep BEGIN IMMEDIATE quarantine TOCTOU strictly O(#journals) with ZERO
+    // .jpg media lstatSync calls:
+    // - Pending-deletion recovery target uses shallowFilesOnly (journals/ + direct files/<opId>
+    //   dir dev/ino + journal .json 4-tuple verification only).
+    // - All other paths use stopOnFirstEntry (short-circuits on the very first real file).
+    const isRecoveryTarget = allowPendingRecovery && label === '目标';
+    const qState = inspectDeleteQuarantine(
+      targetRoot,
+      isRecoveryTarget ? { shallowFilesOnly: true } : { stopOnFirstEntry: true }
+    );
+    if (qState.state === 'entries_present' && !isRecoveryTarget) {
       throw new VolumeRebindError(
         'REBIND_BLOCKED',
         `${label}存储卷隔离区存在未清理的删除恢复日志，请先完成恢复再重绑。`,
@@ -782,6 +1741,54 @@ function verifySingleRebindToctouInsideTransaction(
         `${label}存储卷删除隔离区无法读取${qState.code ? `（${qState.code}）` : ''}，无法确认不存在未恢复日志，拒绝重绑。`,
         { blockers: [{ code: 'DELETE_QUARANTINE_UNREADABLE', message: `${label}存储卷删除隔离区无法读取。` }] }
       );
+    }
+    if (isRecoveryTarget) {
+      const liveNames = qState.state === 'entries_present' ? qState.journalNames : [];
+      const liveMarkers = qState.state === 'entries_present' ? qState.moveMarkerNames : [];
+      const liveUnexpected =
+        qState.state === 'entries_present'
+          ? [...qState.unexpectedJournalEntries, ...qState.unexpectedRootEntries, ...qState.unexpectedFileEntries]
+          : [];
+      const liveFileTopDirs =
+        qState.state === 'entries_present'
+          ? qState.fileTopDirs
+          : (qState.state === 'clean' ? (qState.fileTopDirs ?? []) : []);
+      if (
+        liveUnexpected.length > 0
+        || liveNames.length !== captured.quarantineJournalNames.length
+        || liveNames.some((name, idx) => name !== captured.quarantineJournalNames[idx])
+        || liveMarkers.length !== captured.quarantineMoveMarkerNames.length
+        || liveMarkers.some((name, idx) => name !== captured.quarantineMoveMarkerNames[idx])
+        || liveFileTopDirs.length !== captured.quarantineFileTopDirs.length
+        || liveFileTopDirs.some((dir, idx) => {
+          const expected = captured.quarantineFileTopDirs[idx];
+          return !expected || dir.name !== expected.name || dir.device !== expected.device || dir.inode !== expected.inode;
+        })
+      ) {
+        throw new VolumeRebindError(
+          'PLAN_DIGEST_MISMATCH',
+          '目标存储卷删除隔离区日志在提交前发生变化，请重新执行预检。'
+        );
+      }
+      // Verify O(#journals) journal JSON 4-tuples only (ZERO quarantined .jpg media lstat inside tx).
+      for (const expectedJournal of captured.quarantineJournalToctouFiles) {
+        try {
+          const full = assertNoSymlinkSegmentsWithinRootSync(preview.newRootPath, expectedJournal.relativePath);
+          const st = fs.lstatSync(full, { bigint: true });
+          if (
+            !st.isFile()
+            || st.isSymbolicLink()
+            || !quarantineFileIdentitiesMatch(toQuarantineFileIdentity(st), expectedJournal.identity)
+          ) {
+            throw new Error('QUARANTINE_JOURNAL_DRIFT');
+          }
+        } catch {
+          throw new VolumeRebindError(
+            'PLAN_DIGEST_MISMATCH',
+            '目标存储卷删除隔离区日志文件在提交前发生变化，请重新执行预检。'
+          );
+        }
+      }
     }
   }
 
@@ -985,6 +1992,170 @@ function resolveNextStagingRootsForRebind(
   return { nextWaitingRootPath, nextProcessingRootPath };
 }
 
+interface PrimaryGlobalStagingPlan {
+  globalInboxRoot: string | null;
+  globalWaitingRoot: string | null;
+  waitingAction: 'upsert' | 'delete' | 'keep';
+  globalProcessingRoot: string | null;
+  processingAction: 'create' | 'update' | 'keep';
+  nextIngestSettingsJson: string | null;
+}
+
+function isSyntacticallyValidExplicitStagingRoot(rawPath: string | null | undefined): boolean {
+  if (rawPath === undefined || rawPath === null || rawPath.trim() === '') {
+    return true;
+  }
+  const trimmed = rawPath.trim();
+  const isWindowsStyle = process.platform === 'win32' || /^[A-Za-z]:[\\/]|^\\\\/.test(trimmed);
+  const pathImpl = isWindowsStyle ? path.win32 : path.posix;
+  if (!pathImpl.isAbsolute(trimmed)) {
+    return false;
+  }
+  const normalized = normalizeVolumeRootPath(trimmed);
+  return normalized !== pathImpl.parse(normalized).root;
+}
+
+/**
+ * Computes the exact primary-volume global app_settings mutations atomically shared across
+ * preflight topology validation, planDigest hashing (P1-1), and BEGIN IMMEDIATE commit (P1-2 / P2-9).
+ * - Never deletes `local_ingest.settings.processingRoot` (required by localIngestSettingsSchema).
+ * - Creates a valid `local_ingest.settings` row on first-time explicit primary `processingRootPath` rebind.
+ */
+function computePrimaryGlobalStagingPlanForRebind(
+  database: DatabaseSync,
+  oldRootPath: string,
+  newCanonicalRoot: string,
+  options: {
+    explicitWaitingRootProvided: boolean;
+    nextWaitingRootPath: string | null;
+    explicitProcessingRootProvided: boolean;
+    nextProcessingRootPath: string | null;
+  }
+): PrimaryGlobalStagingPlan {
+  const hasSettingsTable = tableExists(database, 'app_settings');
+  const rawWaitingRow = hasSettingsTable
+    ? (database
+        .prepare("SELECT value FROM app_settings WHERE key = 'local-admission.waiting-root.v1'")
+        .get() as { value: string } | undefined)
+    : undefined;
+  const rawIngestRow = hasSettingsTable
+    ? (database
+        .prepare("SELECT value FROM app_settings WHERE key = 'local_ingest.settings'")
+        .get() as { value: string } | undefined)
+    : undefined;
+
+  let globalWaitingRoot: string | null = null;
+  let waitingAction: 'upsert' | 'delete' | 'keep' = 'keep';
+  if (options.explicitWaitingRootProvided) {
+    if (options.nextWaitingRootPath) {
+      globalWaitingRoot = options.nextWaitingRootPath;
+      waitingAction = 'upsert';
+    } else {
+      globalWaitingRoot = null;
+      waitingAction = rawWaitingRow ? 'delete' : 'keep';
+    }
+  } else if (rawWaitingRow?.value && rawWaitingRow.value.trim()) {
+    const trimmedWaiting = rawWaitingRow.value.trim();
+    const remappedWaiting = remapStagingPathForVolumeRebind(trimmedWaiting, oldRootPath, newCanonicalRoot);
+    globalWaitingRoot = remappedWaiting ?? trimmedWaiting;
+    waitingAction = remappedWaiting && remappedWaiting !== trimmedWaiting ? 'upsert' : 'keep';
+  }
+
+  const defaultIngest = defaultLocalIngestSettings(newCanonicalRoot);
+  let globalInboxRoot: string | null = null;
+  let globalProcessingRoot: string | null = null;
+  let processingAction: 'create' | 'update' | 'keep' = 'keep';
+  let nextIngestSettingsJson: string | null = null;
+
+  if (rawIngestRow?.value) {
+    try {
+      const rawParsed = JSON.parse(rawIngestRow.value) as unknown;
+      if (rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed)) {
+        const parsed = { ...(rawParsed as Record<string, unknown>) };
+        let changed = false;
+        if (typeof parsed.libraryRoot === 'string' && parsed.libraryRoot.trim() !== newCanonicalRoot) {
+          parsed.libraryRoot = newCanonicalRoot;
+          changed = true;
+        }
+        if (typeof parsed.inboxRoot === 'string' && parsed.inboxRoot.trim()) {
+          const nextInbox = remapStagingPathForVolumeRebind(parsed.inboxRoot, oldRootPath, newCanonicalRoot);
+          globalInboxRoot = nextInbox ?? parsed.inboxRoot.trim();
+          if (nextInbox && nextInbox !== parsed.inboxRoot) {
+            parsed.inboxRoot = nextInbox;
+            changed = true;
+          }
+        }
+        if (options.explicitProcessingRootProvided) {
+          if (options.nextProcessingRootPath) {
+            globalProcessingRoot = options.nextProcessingRootPath;
+            if (parsed.processingRoot !== options.nextProcessingRootPath) {
+              parsed.processingRoot = options.nextProcessingRootPath;
+              changed = true;
+            }
+          } else {
+            // P1-2: Clearing primary storage_volumes.processing_root_path MUST NEVER delete
+            // the schema-required processingRoot key from local_ingest.settings; keep a valid
+            // default processing root on the new primary volume while preserving all other custom settings.
+            globalProcessingRoot = defaultIngest.processingRoot;
+            if (parsed.processingRoot !== globalProcessingRoot) {
+              parsed.processingRoot = globalProcessingRoot;
+              changed = true;
+            }
+          }
+        } else if (typeof parsed.processingRoot === 'string' && parsed.processingRoot.trim()) {
+          const nextProc = remapStagingPathForVolumeRebind(parsed.processingRoot, oldRootPath, newCanonicalRoot);
+          globalProcessingRoot = nextProc ?? parsed.processingRoot.trim();
+          if (nextProc && nextProc !== parsed.processingRoot) {
+            parsed.processingRoot = nextProc;
+            changed = true;
+          }
+        } else {
+          globalProcessingRoot = defaultIngest.processingRoot;
+          parsed.processingRoot = globalProcessingRoot;
+          changed = true;
+        }
+        if (changed) {
+          processingAction = 'update';
+          nextIngestSettingsJson = JSON.stringify(parsed);
+        }
+      }
+    } catch {
+      // Ignore malformed legacy settings JSON unless explicit processingRootPath is provided.
+      if (options.explicitProcessingRootProvided && options.nextProcessingRootPath) {
+        const created = {
+          ...defaultIngest,
+          processingRoot: options.nextProcessingRootPath
+        };
+        globalInboxRoot = created.inboxRoot;
+        globalProcessingRoot = created.processingRoot;
+        processingAction = 'create';
+        nextIngestSettingsJson = JSON.stringify(created);
+      }
+    }
+  } else if (options.explicitProcessingRootProvided && options.nextProcessingRootPath) {
+    // P2-9: When app_settings['local_ingest.settings'] does not exist yet and primary volume
+    // rebind explicitly specifies processingRootPath, persist a complete valid row atomically
+    // so SafeArchiveUnpacker / LocalIngestSettingsService immediately pick up the new root.
+    const created = {
+      ...defaultIngest,
+      processingRoot: options.nextProcessingRootPath
+    };
+    globalInboxRoot = created.inboxRoot;
+    globalProcessingRoot = created.processingRoot;
+    processingAction = 'create';
+    nextIngestSettingsJson = JSON.stringify(created);
+  }
+
+  return {
+    globalInboxRoot,
+    globalWaitingRoot,
+    waitingAction,
+    globalProcessingRoot,
+    processingAction,
+    nextIngestSettingsJson
+  };
+}
+
 function preflightSingleVolumeWithMeta(
   database: DatabaseSync,
   input: {
@@ -1069,16 +2240,47 @@ function preflightSingleVolumeWithMeta(
     }
   }
 
+  const explicitWaitingValidation = validateExplicitStagingRootForRebind(
+    input.waitingRootPath,
+    '分卷等待入库目录',
+    newRootStat,
+    blockers
+  );
+  const explicitProcessingValidation = validateExplicitStagingRootForRebind(
+    input.processingRootPath,
+    '分卷处理暂存目录',
+    newRootStat,
+    blockers
+  );
+
+  const explicitWaitingRootProvided = input.waitingRootPath !== undefined;
+  const explicitProcessingRootProvided = input.processingRootPath !== undefined;
+
   const { nextWaitingRootPath, nextProcessingRootPath } = isAbsoluteTarget
     ? resolveNextStagingRootsForRebind(
         volume,
         oldRootPath,
         newRootPath,
-        { waitingRootPath: input.waitingRootPath, processingRootPath: input.processingRootPath }
+        {
+          waitingRootPath:
+            explicitWaitingRootProvided ? explicitWaitingValidation.normalizedPath : undefined,
+          processingRootPath:
+            explicitProcessingRootProvided ? explicitProcessingValidation.normalizedPath : undefined
+        }
       )
     : { nextWaitingRootPath: null, nextProcessingRootPath: null };
 
-  // Topology V2 check with simulated override(s) (including R-05 remapped staging roots)
+  const primaryGlobalPlan: PrimaryGlobalStagingPlan | null =
+    isAbsoluteTarget && volume.is_primary === 1
+      ? computePrimaryGlobalStagingPlanForRebind(database, oldRootPath, newRootPath, {
+          explicitWaitingRootProvided,
+          nextWaitingRootPath,
+          explicitProcessingRootProvided,
+          nextProcessingRootPath
+        })
+      : null;
+
+  // Topology V2 check with simulated override(s) (including R-05 remapped or explicit G06 staging roots)
   if (isAbsoluteTarget && !blockers.some((b) => b.code === 'INVALID_TARGET_ROOT')) {
     const overrides = new Map<number, Partial<StorageTopologyVolumeInput>>(input.topologyOverrides ?? []);
     if (!overrides.has(volume.id)) {
@@ -1089,12 +2291,11 @@ function preflightSingleVolumeWithMeta(
       });
     }
     let effectiveGlobalOverrides = input.globalRootOverrides;
-    if (!effectiveGlobalOverrides && volume.is_primary === 1) {
-      const extraRoots = readGlobalIngestAndWaitingRoots(database);
+    if (!effectiveGlobalOverrides && primaryGlobalPlan) {
       effectiveGlobalOverrides = {
-        globalInboxRoot: remapStagingPathForVolumeRebind(extraRoots.globalInboxRoot, oldRootPath, newRootPath),
-        globalProcessingRoot: remapStagingPathForVolumeRebind(extraRoots.globalProcessingRoot, oldRootPath, newRootPath),
-        globalWaitingRoot: remapStagingPathForVolumeRebind(extraRoots.globalWaitingRoot, oldRootPath, newRootPath)
+        globalInboxRoot: primaryGlobalPlan.globalInboxRoot,
+        globalProcessingRoot: primaryGlobalPlan.globalProcessingRoot,
+        globalWaitingRoot: primaryGlobalPlan.globalWaitingRoot
       };
     }
     const topo = buildSimulatedTopologyV2(database, overrides, undefined, effectiveGlobalOverrides);
@@ -1179,21 +2380,22 @@ function preflightSingleVolumeWithMeta(
     }
   }
 
-  let newQState: 'clean' | 'entries_present' | 'read_error' = 'clean';
-  let oldQState: 'clean' | 'entries_present' | 'read_error' = 'clean';
+  let newQResult: DeleteQuarantineInspectionResult = { state: 'clean' };
+  let oldQResult: DeleteQuarantineInspectionResult = { state: 'clean' };
   if (newRootStat) {
-    const newQ = inspectDeleteQuarantine(newRootPath);
-    const oldQ = inspectDeleteQuarantine(oldRootPath);
-    newQState = newQ.state;
-    oldQState = oldQ.state;
-    if (newQ.state === 'entries_present' || oldQ.state === 'entries_present') {
+    newQResult = inspectDeleteQuarantine(newRootPath);
+    oldQResult = inspectDeleteQuarantine(oldRootPath);
+    if (newQResult.state === 'entries_present' || oldQResult.state === 'entries_present') {
       blockers.push({
         code: 'DELETE_QUARANTINE_JOURNALS_PRESENT',
         message: '目标或原存储卷隔离区存在未清理的删除恢复日志，请先完成恢复再重绑。'
       });
     }
-    if (newQ.state === 'read_error' || oldQ.state === 'read_error') {
-      const errCode = newQ.state === 'read_error' ? newQ.code : (oldQ.state === 'read_error' ? oldQ.code : null);
+    if (newQResult.state === 'read_error' || oldQResult.state === 'read_error') {
+      const errCode =
+        newQResult.state === 'read_error'
+          ? newQResult.code
+          : (oldQResult.state === 'read_error' ? oldQResult.code : null);
       blockers.push({
         code: 'DELETE_QUARANTINE_UNREADABLE',
         message: `目标或原存储卷删除隔离区无法读取${errCode ? `（${errCode}）` : ''}，无法确认不存在未恢复删除日志，拒绝重绑。`
@@ -1210,6 +2412,9 @@ function preflightSingleVolumeWithMeta(
   let mtimeDriftCount = 0;
   let sizeMismatchCount = 0;
   let missingFileCount = 0;
+  let readErrorSampleCount = 0;
+  let nonRegularFileSampleCount = 0;
+  const missingSamples: Array<{ relative_path: string; file_size: number }> = [];
 
   if (newRootStat) {
     const expectedLibraryId = readPersistedLibraryId(database);
@@ -1307,7 +2512,7 @@ function preflightSingleVolumeWithMeta(
           const full = safeJoin(newRootPath, sample.relative_path);
           const st = fs.lstatSync(full);
           if (!st.isFile() || st.isSymbolicLink()) {
-            missingFileCount += 1;
+            nonRegularFileSampleCount += 1;
             continue;
           }
           if (st.size !== sample.file_size) {
@@ -1318,18 +2523,34 @@ function preflightSingleVolumeWithMeta(
           if (Math.round(st.mtimeMs) !== Math.round(sample.mtime_ms)) {
             mtimeDriftCount += 1;
           }
-        } catch {
-          missingFileCount += 1;
+        } catch (error) {
+          const code = normalizeErrnoCode(error);
+          if (code === 'ENOENT') {
+            missingFileCount += 1;
+            missingSamples.push({ relative_path: sample.relative_path, file_size: sample.file_size });
+          } else if (code === 'ENOTDIR') {
+            nonRegularFileSampleCount += 1;
+          } else {
+            readErrorSampleCount += 1;
+          }
         }
       }
 
-      if (checkedImageCount > 0 && (missingFileCount > 0 || sizeMismatchCount > 0)) {
+      const anomalousCount = missingFileCount + sizeMismatchCount + readErrorSampleCount + nonRegularFileSampleCount;
+      if (checkedImageCount > 0 && anomalousCount > 0) {
         const hitRate = matchedImageCount / checkedImageCount;
-        if (proofLevel !== 'A_ANCHOR_EXACT' || hitRate < 0.8) {
+        const hasHardSampleAnomaly = readErrorSampleCount > 0 || nonRegularFileSampleCount > 0;
+        if (hasHardSampleAnomaly || proofLevel !== 'A_ANCHOR_EXACT' || hitRate < 0.8) {
+          const detailParts = [
+            `缺失 ${missingFileCount}`,
+            `大小不一致 ${sizeMismatchCount}`,
+            ...(readErrorSampleCount > 0 ? [`读取异常 ${readErrorSampleCount}`] : []),
+            ...(nonRegularFileSampleCount > 0 ? [`非普通文件/符号链接 ${nonRegularFileSampleCount}`] : [])
+          ];
           blockers.push({
             code: 'TARGET_MEDIA_MISMATCH',
-            message: `目标目录媒体抽样核验失败（缺失 ${missingFileCount}、大小不一致 ${sizeMismatchCount}，抽样 ${checkedImageCount} 项）。`,
-            count: missingFileCount + sizeMismatchCount
+            message: `目标目录媒体抽样核验失败（${detailParts.join('、')}，抽样 ${checkedImageCount} 项）。`,
+            count: anomalousCount
           });
         } else {
           warnings.push(
@@ -1345,19 +2566,40 @@ function preflightSingleVolumeWithMeta(
     }
   }
 
-  // Break the offline USB drive-letter change Catch-22 safely:
-  // When the old volume root is genuinely offline, the new root matches the exact cryptographic
-  // v1/v2 identity anchor (A_ANCHOR_EXACT), quarantine on newRoot is readable (not read_error),
-  // and the ONLY blockers are PENDING_REMOVAL_OPERATIONS / DELETE_QUARANTINE_JOURNALS_PRESENT,
-  // an explicit allowPendingDeletionRecovery=true opt-in permits rebinding so commitVolumeRebind
-  // can immediately run recoverPendingDeletionsForVolumeWhileLocked() against the rebound root.
+  // Break the offline USB drive-letter change Catch-22 safely (G02):
+  // Only permit allowPendingDeletionRecovery when:
+  // - volume is enabled + writable + read_write (so post-rebind recovery can actually run)
+  // - old root is genuinely offline and old quarantine is clean
+  // - new root matches cryptographic v1/v2 identity anchor (A_ANCHOR_EXACT)
+  // - if new quarantine has entries, EVERY journal is parsed, valid, and bound to THIS volume
+  // - TARGET_MEDIA_MISMATCH is ONLY exempted when there are zero read errors, zero non-regular/symlink
+  //   samples, zero size mismatches, and EVERY missing sample matches 1:1 to a verified same-volume
+  //   2PC deletion journal entry AND its intact quarantined original file on disk.
   const pendingDeletionBlockerCodes = new Set<VolumeRebindBlockerCode>([
     'PENDING_REMOVAL_OPERATIONS',
     'DELETE_QUARANTINE_JOURNALS_PRESENT'
   ]);
   const hasPendingDeletionBlocker = blockers.some((b) => pendingDeletionBlockerCodes.has(b.code));
+  const quarantineVerification: RebindQuarantineVerification | null =
+    newRootStat
+    && oldRootOffline
+    && oldQResult.state === 'clean'
+    && proofLevel === 'A_ANCHOR_EXACT'
+    && hasPendingDeletionBlocker
+    && newQResult.state === 'entries_present'
+      ? verifyPendingDeletionQuarantineForRebind(database, volume, newRootPath, newQResult, missingSamples)
+      : null;
+
+  const quarantineValidForPendingRecovery =
+    newQResult.state === 'clean'
+    || (newQResult.state === 'entries_present' && quarantineVerification?.allJournalsValidForVolume === true);
   const quarantineExplainsMissingSamples =
-    newQState === 'entries_present' && sizeMismatchCount === 0 && missingFileCount > 0;
+    newQResult.state === 'entries_present'
+    && readErrorSampleCount === 0
+    && nonRegularFileSampleCount === 0
+    && sizeMismatchCount === 0
+    && missingFileCount > 0
+    && quarantineVerification?.allMissingExplainedByVerifiedQuarantine === true;
   const hasOnlyPendingDeletionBlockers =
     hasPendingDeletionBlocker
     && blockers.every(
@@ -1365,11 +2607,15 @@ function preflightSingleVolumeWithMeta(
         pendingDeletionBlockerCodes.has(b.code)
         || (quarantineExplainsMissingSamples && b.code === 'TARGET_MEDIA_MISMATCH')
     );
+  const volumeCanRunRecovery =
+    volume.is_enabled === 1 && volume.is_writable === 1 && volume.access_mode === 'read_write';
   const eligibleForPendingDeletionRecoveryRebind =
     Boolean(newRootStat)
+    && volumeCanRunRecovery
     && oldRootOffline
-    && oldQState === 'clean'
-    && newQState !== 'read_error'
+    && oldQResult.state === 'clean'
+    && newQResult.state !== 'read_error'
+    && quarantineValidForPendingRecovery
     && proofLevel === 'A_ANCHOR_EXACT'
     && hasOnlyPendingDeletionBlockers;
 
@@ -1397,17 +2643,30 @@ function preflightSingleVolumeWithMeta(
     volumeUuid: volume.volume_uuid,
     oldRootPath: computeCanonicalRootKey(oldRootPath),
     newRootPath: isAbsoluteTarget ? computeCanonicalRootKey(newRootPath) : newRootPath,
+    explicitWaitingRootProvided,
+    explicitProcessingRootProvided,
     nextWaitingRootPath: nextWaitingRootPath ? computeCanonicalRootKey(nextWaitingRootPath) : null,
     nextProcessingRootPath: nextProcessingRootPath ? computeCanonicalRootKey(nextProcessingRootPath) : null,
+    primaryGlobalWaitingAction: primaryGlobalPlan?.waitingAction ?? null,
+    primaryGlobalWaitingRoot: primaryGlobalPlan?.globalWaitingRoot
+      ? computeCanonicalRootKey(primaryGlobalPlan.globalWaitingRoot)
+      : null,
+    primaryGlobalProcessingAction: primaryGlobalPlan?.processingAction ?? null,
+    primaryGlobalProcessingRoot: primaryGlobalPlan?.globalProcessingRoot
+      ? computeCanonicalRootKey(primaryGlobalPlan.globalProcessingRoot)
+      : null,
     newRootDev: newRootStat ? String(newRootStat.dev) : null,
     newRootIno: newRootStat ? String(newRootStat.ino) : null,
     proofLevel,
     allowPendingDeletionRecovery,
+    quarantineFingerprint: quarantineVerification?.fingerprint ?? null,
     indexedFolders,
     indexedImages,
     checkedImageCount,
     matchedImageCount,
     missingFileCount,
+    readErrorSampleCount,
+    nonRegularFileSampleCount,
     sizeMismatchCount,
     blockers: blockers.map((b) => ({ code: b.code, count: b.count ?? null }))
   };
@@ -1423,6 +2682,12 @@ function preflightSingleVolumeWithMeta(
       isPrimary: volume.is_primary === 1,
       oldRootPath,
       newRootPath,
+      ...(nextWaitingRootPath !== null || explicitWaitingRootProvided
+        ? { nextWaitingRootPath }
+        : {}),
+      ...(nextProcessingRootPath !== null || explicitProcessingRootProvided
+        ? { nextProcessingRootPath }
+        : {}),
       proofLevel,
       planDigest,
       blockers,
@@ -1436,6 +2701,8 @@ function preflightSingleVolumeWithMeta(
         mtimeDriftCount,
         sizeMismatchCount,
         missingFileCount,
+        ...(readErrorSampleCount > 0 ? { readErrorSampleCount } : {}),
+        ...(nonRegularFileSampleCount > 0 ? { nonRegularFileSampleCount } : {}),
         anchorFolderTotal,
         anchorFolderMatched,
         affectedLocalCreatorFolders,
@@ -1451,7 +2718,18 @@ function preflightSingleVolumeWithMeta(
       volumeRootPath: volume.root_path,
       volumeCanonicalRootKey: volume.canonical_root_key,
       volumeIsEnabled: volume.is_enabled,
-      usedPendingDeletionRecovery
+      usedPendingDeletionRecovery,
+      quarantineJournalNames: newQResult.state === 'entries_present' ? [...newQResult.journalNames] : [],
+      quarantineMoveMarkerNames: newQResult.state === 'entries_present' ? [...newQResult.moveMarkerNames] : [],
+      quarantineFileTopDirs:
+        newQResult.state === 'entries_present'
+          ? [...newQResult.fileTopDirs]
+          : (newQResult.state === 'clean' ? [...(newQResult.fileTopDirs ?? [])] : []),
+      quarantineJournalToctouFiles: quarantineVerification ? [...quarantineVerification.journalToctouFiles] : [],
+      explicitWaitingRootPath: explicitWaitingValidation.normalizedPath,
+      explicitWaitingRootDev: explicitWaitingValidation.deviceDev,
+      explicitProcessingRootPath: explicitProcessingValidation.normalizedPath,
+      explicitProcessingRootDev: explicitProcessingValidation.deviceDev
     }
   };
 }
@@ -1687,51 +2965,25 @@ function applySingleVolumeRebindInsideTransaction(
       .prepare('DELETE FROM app_settings WHERE key IN (?, ?)')
       .run(LIBRARY_REBUILD_REQUIRED_SETTING_KEY, PREVIOUS_GALLERY_ROOT_SETTING_KEY);
 
-    // R-05: Remap primary global waiting root and local_ingest.settings if on the rebound drive/mount.
-    const rawWaitingRow = database
-      .prepare("SELECT value FROM app_settings WHERE key = 'local-admission.waiting-root.v1'")
-      .get() as { value: string } | undefined;
-    if (rawWaitingRow?.value && rawWaitingRow.value.trim()) {
-      const remappedWaiting = remapStagingPathForVolumeRebind(
-        rawWaitingRow.value.trim(),
-        preview.oldRootPath,
-        newCanonicalRoot
-      );
-      if (remappedWaiting && remappedWaiting !== rawWaitingRow.value.trim()) {
-        upsertSetting.run('local-admission.waiting-root.v1', remappedWaiting);
-      }
+    // R-05 / G06 / P1-2 / P2-9: Synchronize primary global waiting root and local_ingest.settings
+    // atomically inside the same BEGIN IMMEDIATE transaction using the exact same target plan
+    // validated in preflight and bound into planDigest.
+    const primaryGlobalPlan = computePrimaryGlobalStagingPlanForRebind(database, preview.oldRootPath, newCanonicalRoot, {
+      explicitWaitingRootProvided: options.waitingRootPath !== undefined,
+      nextWaitingRootPath,
+      explicitProcessingRootProvided: options.processingRootPath !== undefined,
+      nextProcessingRootPath
+    });
+    if (primaryGlobalPlan.waitingAction === 'upsert' && primaryGlobalPlan.globalWaitingRoot) {
+      upsertSetting.run('local-admission.waiting-root.v1', primaryGlobalPlan.globalWaitingRoot);
+    } else if (primaryGlobalPlan.waitingAction === 'delete') {
+      database.prepare("DELETE FROM app_settings WHERE key = 'local-admission.waiting-root.v1'").run();
     }
-    const rawIngestRow = database
-      .prepare("SELECT value FROM app_settings WHERE key = 'local_ingest.settings'")
-      .get() as { value: string } | undefined;
-    if (rawIngestRow?.value) {
-      try {
-        const parsed = JSON.parse(rawIngestRow.value) as Record<string, unknown>;
-        let changed = false;
-        if (typeof parsed.libraryRoot === 'string' && parsed.libraryRoot.trim() !== newCanonicalRoot) {
-          parsed.libraryRoot = newCanonicalRoot;
-          changed = true;
-        }
-        if (typeof parsed.inboxRoot === 'string' && parsed.inboxRoot.trim()) {
-          const nextInbox = remapStagingPathForVolumeRebind(parsed.inboxRoot, preview.oldRootPath, newCanonicalRoot);
-          if (nextInbox && nextInbox !== parsed.inboxRoot) {
-            parsed.inboxRoot = nextInbox;
-            changed = true;
-          }
-        }
-        if (typeof parsed.processingRoot === 'string' && parsed.processingRoot.trim()) {
-          const nextProc = remapStagingPathForVolumeRebind(parsed.processingRoot, preview.oldRootPath, newCanonicalRoot);
-          if (nextProc && nextProc !== parsed.processingRoot) {
-            parsed.processingRoot = nextProc;
-            changed = true;
-          }
-        }
-        if (changed) {
-          upsertSetting.run('local_ingest.settings', JSON.stringify(parsed));
-        }
-      } catch {
-        // Ignore malformed legacy settings JSON.
-      }
+    if (
+      (primaryGlobalPlan.processingAction === 'create' || primaryGlobalPlan.processingAction === 'update')
+      && primaryGlobalPlan.nextIngestSettingsJson
+    ) {
+      upsertSetting.run('local_ingest.settings', primaryGlobalPlan.nextIngestSettingsJson);
     }
   }
 
@@ -1741,6 +2993,12 @@ function applySingleVolumeRebindInsideTransaction(
     volumeUuid: volume.volume_uuid,
     oldRootPath: preview.oldRootPath,
     newRootPath: newCanonicalRoot,
+    ...(nextWaitingRootPath !== null || options.waitingRootPath !== undefined
+      ? { nextWaitingRootPath }
+      : {}),
+    ...(nextProcessingRootPath !== null || options.processingRootPath !== undefined
+      ? { nextProcessingRootPath }
+      : {}),
     planDigest: preview.planDigest,
     proofLevel: preview.proofLevel,
     updatedCounts: {
@@ -1751,8 +3009,42 @@ function applySingleVolumeRebindInsideTransaction(
       localFulfillments: updatedFulfillments,
       mediaFulfillmentAdjustments: updatedAdjustments
     },
-    warnings: preview.warnings
+    warnings: [...preview.warnings]
   };
+}
+
+async function runPostRebindDeletionRecoveryForVolume(
+  volumeId: number,
+  options: {
+    usedPendingDeletionRecovery: boolean;
+    knownRoots?: readonly (string | null | undefined)[];
+  }
+): Promise<VolumeDeletionRecoveryReport> {
+  const sanitizeOptions = options.knownRoots?.length ? { knownRoots: options.knownRoots } : undefined;
+  try {
+    const { permanentDeletionService } = await import('./permanent-deletion-service.js');
+    const report = await permanentDeletionService.recoverPendingDeletionsForVolumeWhileLocked(
+      volumeId,
+      options.usedPendingDeletionRecovery ? {} : { deferIfReadOnly: true }
+    );
+    return {
+      ...report,
+      failureMessages: report.failureMessages.map((msg) => sanitizeHostPathsInMessage(msg, sanitizeOptions))
+    };
+  } catch (error) {
+    const sanitized = sanitizeHostPathsInMessage(
+      error instanceof Error ? error.message : String(error),
+      sanitizeOptions
+    );
+    return {
+      volumeId,
+      hasUnresolvedFailures: true,
+      hasIndeterminateFailure: true,
+      hasUnresolvedRestoreWithMissingOriginals: false,
+      unresolvedOperationIds: [],
+      failureMessages: [sanitized || '挂起的 2PC 删除恢复执行失败，请检查删除恢复状态。']
+    };
+  }
 }
 
 function runImmediateTransaction<T>(database: DatabaseSync, fn: () => T): T {
@@ -1845,12 +3137,24 @@ export async function commitVolumeRebind(
     storageService.refreshAvailability();
     invalidateGalleryStatisticsCache();
 
-    // Prioritize any deferred 2PC deletion recovery for the newly rebound volume while holding lock.
-    try {
-      const { permanentDeletionService } = await import('./permanent-deletion-service.js');
-      await permanentDeletionService.recoverPendingDeletionsForVolumeWhileLocked(input.volumeId);
-    } catch {
-      // Recovery failures are tracked in permanentDeletionService diagnostics without rolling back committed rebind.
+    // Prioritize any deferred 2PC deletion recovery for the newly rebound volume while holding lock (G02).
+    // Never swallow or discard the VolumeDeletionRecoveryReport; attach it and surface warnings clearly
+    // without rolling back the committed SQLite rebind.
+    const deletionRecovery = await runPostRebindDeletionRecoveryForVolume(input.volumeId, {
+      usedPendingDeletionRecovery: captured.usedPendingDeletionRecovery,
+      knownRoots: [
+        preview.oldRootPath,
+        preview.newRootPath,
+        applied.nextWaitingRootPath,
+        applied.nextProcessingRootPath,
+        appConfig.galleryRoot,
+        appConfig.dataRoot
+      ]
+    });
+    applied.deletionRecovery = deletionRecovery;
+    if (deletionRecovery.hasUnresolvedFailures) {
+      const detail = deletionRecovery.failureMessages.join('；') || '存在未解决的删除恢复项';
+      applied.warnings.push(`重绑已提交，但后置 2PC 删除恢复存在未解决项（${detail}），原恢复材料已完整保留。`);
     }
 
     return applied;
@@ -1921,26 +3225,51 @@ function preflightBatchVolumeRebindWithMeta(
       }
       seenTargetKeys.add(key);
       const normalizedTarget = normalizeVolumeRootPath(trimmed);
-      const existingRec = existingRecordsById.get(mapping.volumeId);
-      const oldRoot = existingRec ? resolveEffectiveVolumeRoot(existingRec) : normalizedTarget;
-      const staging = existingRec
-        ? resolveNextStagingRootsForRebind(existingRec, oldRoot, normalizedTarget, {
-            waitingRootPath: mapping.waitingRootPath,
-            processingRootPath: mapping.processingRootPath
-          })
-        : { nextWaitingRootPath: mapping.waitingRootPath ?? null, nextProcessingRootPath: mapping.processingRootPath ?? null };
-      overrides.set(mapping.volumeId, {
-        rootPath: normalizedTarget,
-        waitingRootPath: staging.nextWaitingRootPath,
-        processingRootPath: staging.nextProcessingRootPath
-      });
-      if (existingRec?.is_primary === 1) {
-        const extraRoots = readGlobalIngestAndWaitingRoots(database);
-        batchGlobalOverrides = {
-          globalInboxRoot: remapStagingPathForVolumeRebind(extraRoots.globalInboxRoot, oldRoot, normalizedTarget),
-          globalProcessingRoot: remapStagingPathForVolumeRebind(extraRoots.globalProcessingRoot, oldRoot, normalizedTarget),
-          globalWaitingRoot: remapStagingPathForVolumeRebind(extraRoots.globalWaitingRoot, oldRoot, normalizedTarget)
-        };
+      // P2-11: Do not inject unvalidated disk-root targets or syntactically invalid staging roots
+      // (relative paths or bare disk roots like H:\) into shared cross-volume simulation overrides,
+      // which would falsely trigger STORAGE_TOPOLOGY_INVALID on healthy sibling volumes.
+      if (normalizedTarget !== pathImpl.parse(normalizedTarget).root) {
+        const existingRec = existingRecordsById.get(mapping.volumeId);
+        const oldRoot = existingRec ? resolveEffectiveVolumeRoot(existingRec) : normalizedTarget;
+        const safeWaitingOverride = isSyntacticallyValidExplicitStagingRoot(mapping.waitingRootPath)
+          ? mapping.waitingRootPath
+          : undefined;
+        const safeProcessingOverride = isSyntacticallyValidExplicitStagingRoot(mapping.processingRootPath)
+          ? mapping.processingRootPath
+          : undefined;
+        const staging = existingRec
+          ? resolveNextStagingRootsForRebind(existingRec, oldRoot, normalizedTarget, {
+              waitingRootPath: safeWaitingOverride,
+              processingRootPath: safeProcessingOverride
+            })
+          : {
+              nextWaitingRootPath:
+                safeWaitingOverride && safeWaitingOverride.trim()
+                  ? normalizeVolumeRootPath(safeWaitingOverride)
+                  : null,
+              nextProcessingRootPath:
+                safeProcessingOverride && safeProcessingOverride.trim()
+                  ? normalizeVolumeRootPath(safeProcessingOverride)
+                  : null
+            };
+        overrides.set(mapping.volumeId, {
+          rootPath: normalizedTarget,
+          waitingRootPath: staging.nextWaitingRootPath,
+          processingRootPath: staging.nextProcessingRootPath
+        });
+        if (existingRec?.is_primary === 1) {
+          const primaryPlan = computePrimaryGlobalStagingPlanForRebind(database, oldRoot, normalizedTarget, {
+            explicitWaitingRootProvided: safeWaitingOverride !== undefined,
+            nextWaitingRootPath: staging.nextWaitingRootPath,
+            explicitProcessingRootProvided: safeProcessingOverride !== undefined,
+            nextProcessingRootPath: staging.nextProcessingRootPath
+          });
+          batchGlobalOverrides = {
+            globalInboxRoot: primaryPlan.globalInboxRoot,
+            globalProcessingRoot: primaryPlan.globalProcessingRoot,
+            globalWaitingRoot: primaryPlan.globalWaitingRoot
+          };
+        }
       }
     }
   }
@@ -2075,16 +3404,36 @@ export async function commitBatchVolumeRebind(
     storageService.refreshAvailability();
     invalidateGalleryStatisticsCache();
 
-    try {
-      const { permanentDeletionService } = await import('./permanent-deletion-service.js');
-      for (const item of appliedItems.items) {
-        await permanentDeletionService.recoverPendingDeletionsForVolumeWhileLocked(item.volumeId);
+    // G02: Run post-rebind 2PC deletion recovery per volume independently so one failing volume
+    // never skips the rest, and never discard or swallow any VolumeDeletionRecoveryReport.
+    const deletionRecoveryReports: VolumeDeletionRecoveryReport[] = [];
+    for (const item of appliedItems.items) {
+      const report = await runPostRebindDeletionRecoveryForVolume(item.volumeId, {
+        usedPendingDeletionRecovery: false,
+        knownRoots: [
+          item.oldRootPath,
+          item.newRootPath,
+          item.nextWaitingRootPath,
+          item.nextProcessingRootPath,
+          appConfig.galleryRoot,
+          appConfig.dataRoot
+        ]
+      });
+      item.deletionRecovery = report;
+      deletionRecoveryReports.push(report);
+      if (report.hasUnresolvedFailures) {
+        const detail = report.failureMessages.join('；') || '存在未解决的删除恢复项';
+        const warningText = `重绑已提交，但后置 2PC 删除恢复存在未解决项（${detail}），原恢复材料已完整保留。`;
+        item.warnings.push(warningText);
+        appliedItems.warnings.push(`[卷 #${item.volumeId}] ${warningText}`);
       }
-    } catch {
-      // Tracked in recovery diagnostics
     }
 
-    return appliedItems;
+    return {
+      ...appliedItems,
+      deletionRecoveryReports,
+      hasDeletionRecoveryIssues: deletionRecoveryReports.some((report) => report.hasUnresolvedFailures)
+    };
   });
 
   try {
@@ -2100,6 +3449,8 @@ export async function commitBatchVolumeRebind(
     ok: true,
     batchPlanDigest: committed.batchPlanDigest,
     items: committed.items,
+    deletionRecoveryReports: committed.deletionRecoveryReports,
+    hasDeletionRecoveryIssues: committed.hasDeletionRecoveryIssues,
     warnings: committed.warnings
   };
 }

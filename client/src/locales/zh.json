@@ -1837,6 +1837,9 @@
       "commit": "确认执行重绑",
       "proofLevel": "身份证明级别",
       "zeroImageWrites": "媒体主表改写行数：0（完整保留收藏、点赞与派生缓存）",
+      "allowPendingDeletionRecovery": "我确认原路径已离线且身份锚点匹配，提交重绑后立即对新路径执行挂起的 2PC 删除恢复。",
+      "deletionRecoveryWarning": "存储卷重绑已提交，但后置 2PC 删除恢复存在未解决项，请先检查删除恢复材料：{details}",
+      "deletionRecoveryFallbackDetail": "存在未完成的删除恢复操作",
       "cancel": "关闭"
     },
     "creatorRebindModal": {
