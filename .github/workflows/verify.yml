@@ -24,10 +24,17 @@ jobs:
     outputs:
       docs_only: ${{ steps.filter.outputs.docs_only }}
     steps:
-      - name: Check out repository
+      - name: Check out repository (full history for pull request diff)
+        if: github.event_name == 'pull_request'
         uses: actions/checkout@v7
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          fetch-depth: 0
+
+      - name: Check out repository (shallow for non-PR events)
+        if: github.event_name != 'pull_request'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
 
       - name: Classify PR / push scope (C1 strict docs-only allowlist)
         id: filter
@@ -41,7 +48,7 @@ jobs:
   docs-fast-path:
     name: Docs fast path (Node 24)
     needs: [classify]
-    if: needs.classify.outputs.docs_only == 'true'
+    if: github.event_name == 'pull_request' && needs.classify.outputs.docs_only == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -70,6 +77,7 @@ jobs:
 
       - name: Check pull request diff
         id: pr_diff
+        if: github.event_name == 'pull_request'
         run: git diff --check "${{ github.event.pull_request.base.sha }}...HEAD"
 
       - name: Check governance lint and formatting
@@ -244,7 +252,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/cosgallery-verify-logs"
           set -o pipefail
-          pnpm --dir server exec vitest run --config vitest.config.ts --shard=${{ matrix.shard }}/2 2>&1 | tee "$RUNNER_TEMP/cosgallery-verify-logs/server-tests-shard-${{ matrix.shard }}.log"
+          pnpm --dir server exec vitest run --config vitest.config.ts --shard=${{ matrix.shard }}/2 --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/cosgallery-verify-logs/server-tests-shard-${{ matrix.shard }}.json" 2>&1 | tee "$RUNNER_TEMP/cosgallery-verify-logs/server-tests-shard-${{ matrix.shard }}.log"
 
       - name: Reject emitted source artifacts
         shell: bash
@@ -255,6 +263,15 @@ jobs:
             echo "$status"
             exit 1
           fi
+
+      - name: Summarize slow server tests (>= 5s signal, non-blocking)
+        if: ${{ always() && !cancelled() && steps.server_tests.outcome != 'skipped' }}
+        shell: bash
+        run: |
+          node scripts/ci-slow-test-summary.mjs \
+            --report "$RUNNER_TEMP/cosgallery-verify-logs/server-tests-shard-${{ matrix.shard }}.json" \
+            --label "Verify server tests (Node 24, shard ${{ matrix.shard }}/2)" \
+            --threshold-ms 5000 || true
 
       - name: Upload server test logs on failure
         if: failure()
@@ -311,7 +328,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/cosgallery-verify-logs"
           set -o pipefail
-          (pnpm lint && pnpm format:check && pnpm test:build-info && pnpm test:workspace-runner && pnpm test:release-tools && node --test scripts/run-win-core-tests.test.mjs scripts/ci-paths-filter.test.mjs) 2>&1 | tee "$RUNNER_TEMP/cosgallery-verify-logs/governance.log"
+          (pnpm lint && pnpm format:check && pnpm test:build-info && pnpm test:workspace-runner && pnpm test:release-tools && node --test scripts/run-win-core-tests.test.mjs scripts/ci-paths-filter.test.mjs scripts/ci-slow-test-summary.test.mjs) 2>&1 | tee "$RUNNER_TEMP/cosgallery-verify-logs/governance.log"
 
       - name: Run client tests
         id: client_tests
@@ -445,7 +462,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/cosgallery-verify-logs"
           set -o pipefail
-          pnpm --dir server exec vitest run --config vitest.config.ts --shard=${{ matrix.shard }}/2 2>&1 | tee "$RUNNER_TEMP/cosgallery-verify-logs/server-tests-shard-${{ matrix.shard }}.log"
+          pnpm --dir server exec vitest run --config vitest.config.ts --shard=${{ matrix.shard }}/2 --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/cosgallery-verify-logs/server-tests-shard-${{ matrix.shard }}.json" 2>&1 | tee "$RUNNER_TEMP/cosgallery-verify-logs/server-tests-shard-${{ matrix.shard }}.log"
 
       - name: Reject emitted source artifacts
         shell: bash
@@ -456,6 +473,15 @@ jobs:
             echo "$status"
             exit 1
           fi
+
+      - name: Summarize slow server tests (>= 5s signal, non-blocking)
+        if: ${{ always() && !cancelled() && steps.server_tests.outcome != 'skipped' }}
+        shell: bash
+        run: |
+          node scripts/ci-slow-test-summary.mjs \
+            --report "$RUNNER_TEMP/cosgallery-verify-logs/server-tests-shard-${{ matrix.shard }}.json" \
+            --label "Verify server tests (Node 22, shard ${{ matrix.shard }}/2)" \
+            --threshold-ms 5000 || true
 
       - name: Upload server test logs on failure
         if: failure()
@@ -512,7 +538,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/cosgallery-verify-logs"
           set -o pipefail
-          (pnpm lint && pnpm format:check && pnpm test:build-info && pnpm test:workspace-runner && pnpm test:release-tools && node --test scripts/run-win-core-tests.test.mjs scripts/ci-paths-filter.test.mjs) 2>&1 | tee "$RUNNER_TEMP/cosgallery-verify-logs/governance.log"
+          (pnpm lint && pnpm format:check && pnpm test:build-info && pnpm test:workspace-runner && pnpm test:release-tools && node --test scripts/run-win-core-tests.test.mjs scripts/ci-paths-filter.test.mjs scripts/ci-slow-test-summary.test.mjs) 2>&1 | tee "$RUNNER_TEMP/cosgallery-verify-logs/governance.log"
 
       - name: Run client tests
         id: client_tests
@@ -598,7 +624,7 @@ jobs:
         run: pnpm test:workspace-runner
       - name: Check Windows sharding and CI path filter contracts
         id: ci_contracts
-        run: node --test scripts/run-win-core-tests.test.mjs scripts/ci-paths-filter.test.mjs
+        run: node --test scripts/run-win-core-tests.test.mjs scripts/ci-paths-filter.test.mjs scripts/ci-slow-test-summary.test.mjs
       - name: Check synthetic release and path contracts
         id: release
         run: pnpm test:release-tools
