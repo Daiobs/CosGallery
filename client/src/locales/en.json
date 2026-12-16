@@ -2054,6 +2054,8 @@
     "detailEmptyDescription": "No visible works currently satisfy this smart collection's filter rules.",
     "savedFromExploreNotice": "Saved current filter as smart collection “{name}”.",
     "viewSmartCollection": "Open smart collection",
+    "saveBlockedDictError": "Unable to load the tag dictionary. Retry before saving so tag filters are not dropped.",
+    "saveBlockedUnresolvedTags": "Cannot save as a smart collection: unrecognized tag condition(s) ({tags}). Remove or fix them before saving to avoid widening the rule.",
     "editor": {
       "createTitle": "New Smart Collection",
       "editTitle": "Edit Smart Collection",
@@ -2079,7 +2081,9 @@
       "bucketExcludeShort": "Not",
       "creatorsTitle": "Limit to specific creators (optional)",
       "creatorSearchPlaceholder": "Search creators by name...",
-      "createConfirm": "Create Smart Collection"
+      "createConfirm": "Create Smart Collection",
+      "unresolvedTagsError": "Some referenced tag(s) no longer exist ({tags}). Remove them before saving.",
+      "targetChangedError": "The target smart collection changed while editing. Close and reopen the editor."
     }
   }
 }

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, statSync } from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -26,7 +27,16 @@ import { VolumeAvailabilityError, volumeResolver } from '../volume-resolver.js';
 import { WorkIdentityService } from '../work-identity-service.js';
 import { assertWorkNotRemoved } from '../work-removal-guards.js';
 import { getUpstreamAdapter, listRegisteredUpstreamAdapters } from './ecytt-adapter.js';
-import { evaluateParseCircuitBreaker, parseEcyttCollectionTitle, type ParsedMediaTail } from './ecytt-parser.js';
+import {
+  evaluateParseCircuitBreaker,
+  parseEcyttCollectionTitle,
+  parseMediaSummary,
+  type ParsedMediaTail
+} from './ecytt-parser.js';
+import {
+  loadOccupiedStagingTasksByEntryId,
+  PIPELINE_IN_FLIGHT_STAGING_TASK_STATUS_SQL
+} from './upstream-staging-occupancy.js';
 import type { UpstreamAdapterExecutionContext, UpstreamSourceAdapter, UpstreamSourceRuntimeConfig } from './upstream-adapter.js';
 import {
   formatCanonicalPostCollectionId,
@@ -170,12 +180,40 @@ export interface UpstreamSyncResult {
   circuitOpenCount: number;
   errorCount: number;
   cursorModifiedGmt: string | null;
+  isTargeted?: boolean;
+  incrementalTruncated?: boolean;
+  isComplete?: boolean;
+  cursorAdvanced?: boolean;
+  missingPostIds?: number[];
   outcomes: UpstreamSyncSubscriptionOutcome[];
 }
 
 export type ReconciliationBucket = 'confirmed_satisfied' | 'likely_owned_unaccepted' | 'net_missing' | 'ignored';
 
-export type LikelyOwnedSubKind = 'local_exact_match' | 'other_source_only_match' | 'ambiguous_local_candidate';
+export type LikelyOwnedSubKind =
+  | 'local_exact_match'
+  | 'other_source_only_match'
+  | 'ambiguous_local_candidate'
+  | 'source_declaration_changed';
+
+export type UpstreamDeclarationChangedField = 'title' | 'images' | 'videos' | 'bytes' | 'entry_key';
+
+export interface UpstreamDeclarationSnapshotView {
+  title: string;
+  mediaSummary: string | null;
+  declaredImages: number | null;
+  declaredVideos: number | null;
+  declaredBytes: number | null;
+}
+
+export interface UpstreamDeclarationChangeSummary {
+  kind: 'same_key_drift' | 'order_collision_key_shift';
+  previousSourceWorkId: string;
+  previousWorkId: number;
+  previous: UpstreamDeclarationSnapshotView;
+  current: UpstreamDeclarationSnapshotView;
+  changedFields: UpstreamDeclarationChangedField[];
+}
 
 export interface ReconciledLocalCandidate {
   workId: number;
@@ -226,6 +264,8 @@ export interface ReconciledUpstreamEntry {
   unpackJobId?: number | null;
   unpackStatus?: string | null;
   isUpstreamPlaceholder?: boolean;
+  declarationFingerprint?: string | null;
+  declarationChange?: UpstreamDeclarationChangeSummary | null;
 }
 
 const UPSTREAM_MISSING_PLACEHOLDER_TITLE_RE =
@@ -412,6 +452,7 @@ export interface CreatorReconciliationResult {
     likelyOwnedConfirmable: number;
     likelyOwnedOtherSourceOnly: number;
     likelyOwnedAmbiguous: number;
+    likelyOwnedDeclarationChanged?: number;
     netMissing: number;
     ignored: number;
     totalLegacyCostuanCoMigrations: number;
@@ -583,7 +624,8 @@ export const confirmLegacyCoverageSchema = z
         z
           .object({
             entryId: z.number().int().positive(),
-            localWorkId: z.number().int().positive()
+            localWorkId: z.number().int().positive(),
+            expectedDeclarationFingerprint: z.string().trim().min(8).max(64).optional()
           })
           .strict()
       )
@@ -715,6 +757,167 @@ function extractEmbeddedOrderTail(raw: string): string | null {
   if (!prefix || prefix.length > 60) return null;
   const tail = m[1]!.trim();
   return tail.length >= 2 ? tail : null;
+}
+
+interface CanonicalDeclarationSnapshot {
+  entryKey: string;
+  sourceOrder: number | null;
+  title: string;
+  normalizedTitle: string;
+  mediaSummary: string | null;
+  declaredImages: number | null;
+  declaredVideos: number | null;
+  declaredBytes: number | null;
+  fingerprint: string;
+}
+
+function normalizePositiveCount(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null;
+  return Math.trunc(value);
+}
+
+function parseStoredDeclarationMetadata(rawJson: string | null | undefined): {
+  declaredImages: number | null;
+  declaredVideos: number | null;
+  declaredBytes: number | null;
+} {
+  if (!rawJson) return { declaredImages: null, declaredVideos: null, declaredBytes: null };
+  try {
+    const parsed = JSON.parse(rawJson) as {
+      declaredImages?: unknown;
+      declaredVideos?: unknown;
+      declaredBytes?: unknown;
+    };
+    return {
+      declaredImages: normalizePositiveCount(parsed?.declaredImages),
+      declaredVideos: normalizePositiveCount(parsed?.declaredVideos),
+      declaredBytes: normalizePositiveCount(parsed?.declaredBytes)
+    };
+  } catch {
+    return { declaredImages: null, declaredVideos: null, declaredBytes: null };
+  }
+}
+
+export function buildCanonicalDeclarationSnapshot(input: {
+  entryKey: string;
+  sourceOrder: number | null;
+  title: string;
+  mediaSummary?: string | null;
+  declaredImages?: number | null;
+  declaredVideos?: number | null;
+  declaredBytes?: number | null;
+  metadataJson?: string | null;
+}): CanonicalDeclarationSnapshot {
+  const stripped = stripRuntimeTitleNoise(input.title ?? '');
+  const normalizedTitle = strippedKeyOf(stripped.text);
+  const metaCounts = parseStoredDeclarationMetadata(input.metadataJson);
+  const parsedSummary = parseMediaSummary(input.mediaSummary);
+
+  const declaredImages =
+    normalizePositiveCount(input.declaredImages) ??
+    metaCounts.declaredImages ??
+    normalizePositiveCount(parsedSummary?.declaredImages) ??
+    normalizePositiveCount(stripped.fallbackMedia?.declaredImages);
+  const declaredVideos =
+    normalizePositiveCount(input.declaredVideos) ??
+    metaCounts.declaredVideos ??
+    normalizePositiveCount(parsedSummary?.declaredVideos) ??
+    normalizePositiveCount(stripped.fallbackMedia?.declaredVideos);
+  const declaredBytes =
+    normalizePositiveCount(input.declaredBytes) ??
+    metaCounts.declaredBytes ??
+    normalizePositiveCount(parsedSummary?.declaredBytes) ??
+    normalizePositiveCount(stripped.fallbackMedia?.declaredBytes);
+
+  const mediaSummary =
+    (typeof input.mediaSummary === 'string' && input.mediaSummary.trim().length > 0
+      ? input.mediaSummary.trim()
+      : null) ??
+    stripped.fallbackMedia?.mediaSummary ??
+    null;
+
+  const fingerprint = createHash('sha256')
+    .update(
+      JSON.stringify([
+        input.entryKey,
+        input.sourceOrder ?? null,
+        normalizedTitle,
+        declaredImages,
+        declaredVideos,
+        declaredBytes
+      ])
+    )
+    .digest('hex')
+    .slice(0, 24);
+
+  return {
+    entryKey: input.entryKey,
+    sourceOrder: input.sourceOrder ?? null,
+    title: stripped.text || (input.title ?? '').trim(),
+    normalizedTitle,
+    mediaSummary,
+    declaredImages,
+    declaredVideos,
+    declaredBytes,
+    fingerprint
+  };
+}
+
+export function detectSubstantiveDeclarationDrift(
+  previous: CanonicalDeclarationSnapshot,
+  current: CanonicalDeclarationSnapshot,
+  options: { entryKeyChanged?: boolean } = {}
+): UpstreamDeclarationChangedField[] {
+  const changed: UpstreamDeclarationChangedField[] = [];
+  if (options.entryKeyChanged || previous.entryKey !== current.entryKey) {
+    changed.push('entry_key');
+  }
+  if (previous.normalizedTitle !== current.normalizedTitle) {
+    changed.push('title');
+  }
+  if (previous.declaredImages !== current.declaredImages) {
+    changed.push('images');
+  }
+  if (previous.declaredVideos !== current.declaredVideos) {
+    changed.push('videos');
+  }
+  if (previous.declaredBytes !== current.declaredBytes) {
+    if (previous.declaredBytes === null || current.declaredBytes === null) {
+      changed.push('bytes');
+    } else {
+      const diff = Math.abs(previous.declaredBytes - current.declaredBytes);
+      const tolerance = Math.max(2 * 1024 * 1024, Math.max(previous.declaredBytes, current.declaredBytes) * 0.02);
+      if (diff > tolerance) {
+        changed.push('bytes');
+      }
+    }
+  }
+  return changed;
+}
+
+function toDeclarationSnapshotView(snapshot: CanonicalDeclarationSnapshot): UpstreamDeclarationSnapshotView {
+  return {
+    title: snapshot.title,
+    mediaSummary: snapshot.mediaSummary,
+    declaredImages: snapshot.declaredImages,
+    declaredVideos: snapshot.declaredVideos,
+    declaredBytes: snapshot.declaredBytes
+  };
+}
+
+function formatDeclarationChangeReason(change: UpstreamDeclarationChangeSummary): string {
+  const fieldLabels: Record<UpstreamDeclarationChangedField, string> = {
+    entry_key: '同编号条目拆分/键变化',
+    title: '标题变化',
+    images: '图片数变化',
+    videos: '视频数变化',
+    bytes: '体积变化'
+  };
+  const labelText = change.changedFields.map((f) => fieldLabels[f]).join('、');
+  if (change.kind === 'order_collision_key_shift') {
+    return `来源声明变化，待核对（原已签认条目 ${change.previousSourceWorkId} 因同号碰撞拆分或键变化，检测到：${labelText}；禁止自动沿用或一键核销）`;
+  }
+  return `来源声明变化，待核对（相对已签认版本检测到：${labelText}；需人工复核并重新确认）`;
 }
 
 function parseJsonStringArray(raw: string | null | undefined, fallback: readonly string[]): string[] {
@@ -867,8 +1070,12 @@ function computeLocalDirectoryFingerprint(
 }
 
 export class UpstreamRadarService {
-  private static readonly activeSyncs = new Map<string, Promise<UpstreamSyncResult>>();
-  private lastOwnedNetMissingEntryIds: number[] = [];
+  private static readonly activeSyncsByDb = new WeakMap<DatabaseSync, Map<string, Promise<UpstreamSyncResult>>>();
+  private static readonly activeSyncPromises = new Set<Promise<UpstreamSyncResult>>();
+  private static readonly fullSyncSeqByDb = new WeakMap<
+    DatabaseSync,
+    Map<string, { nextSeq: number; lastCommittedSeq: number }>
+  >();
 
   constructor(
     private readonly db: DatabaseSync = databaseManager.connection,
@@ -876,7 +1083,30 @@ export class UpstreamRadarService {
   ) {}
 
   static async waitForIdle(): Promise<void> {
-    await Promise.allSettled([...UpstreamRadarService.activeSyncs.values()]);
+    await Promise.allSettled([...UpstreamRadarService.activeSyncPromises]);
+  }
+
+  private getDbActiveSyncMap(): Map<string, Promise<UpstreamSyncResult>> {
+    let map = UpstreamRadarService.activeSyncsByDb.get(this.db);
+    if (!map) {
+      map = new Map();
+      UpstreamRadarService.activeSyncsByDb.set(this.db, map);
+    }
+    return map;
+  }
+
+  private getFullSyncSeqState(source: string): { nextSeq: number; lastCommittedSeq: number } {
+    let bySource = UpstreamRadarService.fullSyncSeqByDb.get(this.db);
+    if (!bySource) {
+      bySource = new Map();
+      UpstreamRadarService.fullSyncSeqByDb.set(this.db, bySource);
+    }
+    let state = bySource.get(source);
+    if (!state) {
+      state = { nextSeq: 0, lastCommittedSeq: 0 };
+      bySource.set(source, state);
+    }
+    return state;
   }
 
   private requireAdapter(source: string): UpstreamSourceAdapter {
@@ -1837,17 +2067,31 @@ export class UpstreamRadarService {
     options: { creatorId?: number; subscriptionId?: number; force?: boolean; signal?: AbortSignal } = {}
   ): Promise<UpstreamSyncResult> {
     const adapter = this.requireAdapter(source);
-    const lockKey = `${adapter.source}:${options.subscriptionId ?? options.creatorId ?? 'all'}`;
-    const existing = UpstreamRadarService.activeSyncs.get(lockKey);
+    const scopeKey =
+      options.creatorId !== undefined && options.subscriptionId !== undefined
+        ? `creator:${options.creatorId}:sub:${options.subscriptionId}`
+        : options.subscriptionId !== undefined
+          ? `sub:${options.subscriptionId}`
+          : options.creatorId !== undefined
+            ? `creator:${options.creatorId}`
+            : 'all';
+    const lockKey = `${adapter.source}|${scopeKey}|force:${options.force ? '1' : '0'}`;
+    const dbActiveSyncs = this.getDbActiveSyncMap();
+    const existing = dbActiveSyncs.get(lockKey);
     if (existing) {
       return existing;
     }
 
-    const promise = this.runSyncSource(adapter, options).finally(() => {
-      UpstreamRadarService.activeSyncs.delete(lockKey);
+    let trackedPromise: Promise<UpstreamSyncResult>;
+    trackedPromise = this.runSyncSource(adapter, options).finally(() => {
+      if (dbActiveSyncs.get(lockKey) === trackedPromise) {
+        dbActiveSyncs.delete(lockKey);
+      }
+      UpstreamRadarService.activeSyncPromises.delete(trackedPromise);
     });
-    UpstreamRadarService.activeSyncs.set(lockKey, promise);
-    return promise;
+    dbActiveSyncs.set(lockKey, trackedPromise);
+    UpstreamRadarService.activeSyncPromises.add(trackedPromise);
+    return trackedPromise;
   }
 
   private async runSyncSource(
@@ -1880,6 +2124,8 @@ export class UpstreamRadarService {
       )
       .all(...params) as unknown as SubscriptionRow[];
 
+    const isTargeted = options.creatorId !== undefined || options.subscriptionId !== undefined;
+
     if (!subscriptions.length) {
       return {
         source: adapter.source,
@@ -1891,22 +2137,35 @@ export class UpstreamRadarService {
         circuitOpenCount: 0,
         errorCount: 0,
         cursorModifiedGmt: config.cursorModifiedGmt,
+        isTargeted,
+        incrementalTruncated: false,
+        isComplete: true,
+        cursorAdvanced: false,
+        missingPostIds: [],
         outcomes: []
       };
     }
 
-    const isTargeted = options.creatorId !== undefined || options.subscriptionId !== undefined;
+    const useCursor = !isTargeted && !options.force ? config.cursorModifiedGmt : null;
+    // Full-site bootstrap (!isTargeted && !useCursor) MUST include every active subscription so
+    // subscriptions previously touched by a targeted refresh are never skipped before the first cursor.
     const includePostIds = subscriptions
-      .filter((sub) => isTargeted || options.force || !sub.last_modified_gmt || sub.circuit_breaker_tripped === 1)
+      .filter(
+        (sub) => isTargeted || options.force || !useCursor || !sub.last_modified_gmt || sub.circuit_breaker_tripped === 1
+      )
       .map((sub) => sub.wp_post_id);
 
-    const useCursor = !isTargeted && !options.force ? config.cursorModifiedGmt : null;
     const subscribedPostModifiedMap = new Map<number, string | null>(
       subscriptions.map((sub) => [
         sub.wp_post_id,
         options.force || sub.circuit_breaker_tripped === 1 ? null : sub.last_modified_gmt
       ])
     );
+
+    const seqState = this.getFullSyncSeqState(adapter.source);
+    const fullSyncSeq = isTargeted ? null : ++seqState.nextSeq;
+    const syncStartedAt = new Date().toISOString();
+
     let fetched;
     try {
       fetched = await adapter.fetchModifiedPosts(this.buildAdapterContext(config, options.signal), {
@@ -1916,23 +2175,43 @@ export class UpstreamRadarService {
       });
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
+      const errNow = new Date().toISOString();
       runInWriteTransaction(this.db, 'upstream_sync_error_record', () => {
-        this.ensureSourceRowExistsInTx(adapter);
-        this.db
-          .prepare('UPDATE upstream_sources SET last_synced_at=?, last_sync_status=?, last_sync_error=?, updated_at=? WHERE source=?')
-          .run(new Date().toISOString(), 'error', msg.slice(0, 500), new Date().toISOString(), adapter.source);
+        if (isTargeted) {
+          // Targeted sync failure MUST NEVER overwrite site-level upstream_sources status/error/cursor.
+          const updateTargetedErr = this.db.prepare(
+            `UPDATE upstream_subscriptions
+             SET last_synced_at=?, last_sync_status='error', last_sync_error=?, updated_at=?
+             WHERE id=? AND (last_synced_at IS NULL OR last_synced_at <= ?)`
+          );
+          for (const sub of subscriptions) {
+            updateTargetedErr.run(errNow, msg.slice(0, 500), errNow, sub.id, syncStartedAt);
+          }
+        } else if (fullSyncSeq !== null && fullSyncSeq >= seqState.lastCommittedSeq) {
+          this.ensureSourceRowExistsInTx(adapter);
+          this.db
+            .prepare('UPDATE upstream_sources SET last_synced_at=?, last_sync_status=?, last_sync_error=?, updated_at=? WHERE source=?')
+            .run(errNow, 'error', msg.slice(0, 500), errNow, adapter.source);
+        }
       });
       invalidateUpstreamRadarCache();
       throw error;
     }
 
     const postById = new Map(fetched.posts.map((p) => [p.wpPostId, p]));
+    const expectedFullFetchIds = new Set<number>([
+      ...includePostIds,
+      ...(fetched.discoveredPostIds ?? []),
+      ...(fetched.missingFullPostIds ?? [])
+    ]);
     const now = new Date().toISOString();
     const outcomes: UpstreamSyncSubscriptionOutcome[] = [];
     let updatedCount = 0;
     let unchangedCount = 0;
     let circuitOpenCount = 0;
     let errorCount = 0;
+    const missingPostIdSet = new Set<number>(fetched.missingFullPostIds ?? []);
+    let cursorAdvanced = false;
 
     // Preload creator aliases for accurate leading-creator-prefix stripping
     const creatorNamesCache = new Map<number, string[]>();
@@ -1951,24 +2230,53 @@ export class UpstreamRadarService {
       this.ensureSourceRowExistsInTx(adapter);
 
       for (const sub of subscriptions) {
+        const liveSub = this.db
+          .prepare(
+            `SELECT id, is_active, last_modified_gmt, last_synced_at, last_sync_status,
+                    last_parsed_entry_count, last_unparsed_line_count, circuit_breaker_tripped,
+                    collection_title, declared_work_count, last_update_note
+             FROM upstream_subscriptions WHERE id = ?`
+          )
+          .get(sub.id) as
+          | {
+              id: number;
+              is_active: number;
+              last_modified_gmt: string | null;
+              last_synced_at: string | null;
+              last_sync_status: string | null;
+              last_parsed_entry_count: number;
+              last_unparsed_line_count: number;
+              circuit_breaker_tripped: number;
+              collection_title: string;
+              declared_work_count: number | null;
+              last_update_note: string | null;
+            }
+          | undefined;
+        if (!liveSub || liveSub.is_active !== 1) {
+          continue;
+        }
+
         const post = postById.get(sub.wp_post_id);
         if (!post) {
-          if (includePostIds.includes(sub.wp_post_id)) {
+          if (expectedFullFetchIds.has(sub.wp_post_id)) {
             errorCount += 1;
-            this.db
-              .prepare(
-                `UPDATE upstream_subscriptions
-                 SET last_synced_at=?, last_sync_status='error', last_sync_error=?, updated_at=?
-                 WHERE id=?`
-              )
-              .run(now, `上游未返回文章 post:${sub.wp_post_id}（可能已删除或暂不可访问）。`, now, sub.id);
+            missingPostIdSet.add(sub.wp_post_id);
+            if (!liveSub.last_synced_at || liveSub.last_synced_at <= syncStartedAt) {
+              this.db
+                .prepare(
+                  `UPDATE upstream_subscriptions
+                   SET last_synced_at=?, last_sync_status='error', last_sync_error=?, updated_at=?
+                   WHERE id=?`
+                )
+                .run(now, `上游未返回文章 post:${sub.wp_post_id}（可能已删除或暂不可访问）。`, now, sub.id);
+            }
             outcomes.push({
               subscriptionId: sub.id,
               creatorId: sub.creator_id,
               sourceCollectionId: sub.source_collection_id,
               status: 'missing_from_upstream',
-              parsedEntries: sub.last_parsed_entry_count,
-              unparsedLines: sub.last_unparsed_line_count,
+              parsedEntries: liveSub.last_parsed_entry_count,
+              unparsedLines: liveSub.last_unparsed_line_count,
               circuitBreakerReason: null,
               error: `上游未返回文章 post:${sub.wp_post_id}`
             });
@@ -1979,8 +2287,8 @@ export class UpstreamRadarService {
               creatorId: sub.creator_id,
               sourceCollectionId: sub.source_collection_id,
               status: 'unchanged',
-              parsedEntries: sub.last_parsed_entry_count,
-              unparsedLines: sub.last_unparsed_line_count,
+              parsedEntries: liveSub.last_parsed_entry_count,
+              unparsedLines: liveSub.last_unparsed_line_count,
               circuitBreakerReason: null,
               error: null
             });
@@ -1988,13 +2296,36 @@ export class UpstreamRadarService {
           continue;
         }
 
+        // Guard against out-of-order concurrent write regressing a newer committed snapshot
+        if (
+          !options.force &&
+          liveSub.last_modified_gmt &&
+          post.modifiedGmt &&
+          compareGmtTimestamps(post.modifiedGmt, liveSub.last_modified_gmt) < 0 &&
+          liveSub.last_sync_status === 'ok' &&
+          liveSub.circuit_breaker_tripped === 0
+        ) {
+          unchangedCount += 1;
+          outcomes.push({
+            subscriptionId: sub.id,
+            creatorId: sub.creator_id,
+            sourceCollectionId: sub.source_collection_id,
+            status: 'unchanged',
+            parsedEntries: liveSub.last_parsed_entry_count,
+            unparsedLines: liveSub.last_unparsed_line_count,
+            circuitBreakerReason: null,
+            error: null
+          });
+          continue;
+        }
+
         // Idempotent skip when modified_gmt is identical and previous parse succeeded
         if (
           !options.force &&
-          sub.last_modified_gmt &&
-          post.modifiedGmt === sub.last_modified_gmt &&
-          sub.last_sync_status === 'ok' &&
-          sub.circuit_breaker_tripped === 0
+          liveSub.last_modified_gmt &&
+          post.modifiedGmt === liveSub.last_modified_gmt &&
+          liveSub.last_sync_status === 'ok' &&
+          liveSub.circuit_breaker_tripped === 0
         ) {
           unchangedCount += 1;
           this.db
@@ -2005,8 +2336,8 @@ export class UpstreamRadarService {
             creatorId: sub.creator_id,
             sourceCollectionId: sub.source_collection_id,
             status: 'unchanged',
-            parsedEntries: sub.last_parsed_entry_count,
-            unparsedLines: sub.last_unparsed_line_count,
+            parsedEntries: liveSub.last_parsed_entry_count,
+            unparsedLines: liveSub.last_unparsed_line_count,
             circuitBreakerReason: null,
             error: null
           });
@@ -2015,7 +2346,7 @@ export class UpstreamRadarService {
 
         const creatorNames = getCreatorNames(sub.creator_id, sub.creator_name);
         const parsed = adapter.parseCollectionContent(post, creatorNames);
-        const circuit = evaluateParseCircuitBreaker(parsed, sub.last_parsed_entry_count);
+        const circuit = evaluateParseCircuitBreaker(parsed, liveSub.last_parsed_entry_count);
 
         if (circuit.tripped) {
           circuitOpenCount += 1;
@@ -2105,9 +2436,9 @@ export class UpstreamRadarService {
           }
         }
 
-        const titleInfo = adapter.parseIndexCreatorNames(post.title || sub.collection_title);
-        const nextTitle = post.title || sub.collection_title;
-        const nextDeclaredCount = titleInfo.declaredWorkCount ?? sub.declared_work_count;
+        const titleInfo = adapter.parseIndexCreatorNames(post.title || liveSub.collection_title);
+        const nextTitle = post.title || liveSub.collection_title;
+        const nextDeclaredCount = titleInfo.declaredWorkCount ?? liveSub.declared_work_count;
 
         this.db
           .prepare(
@@ -2122,8 +2453,8 @@ export class UpstreamRadarService {
             nextTitle,
             nextDeclaredCount,
             JSON.stringify(post.categories),
-            post.modifiedGmt || sub.last_modified_gmt,
-            parsed.lastUpdateNote ?? sub.last_update_note,
+            post.modifiedGmt || liveSub.last_modified_gmt,
+            parsed.lastUpdateNote ?? liveSub.last_update_note,
             parsed.entries.length,
             parsed.unparsedLines.length,
             now,
@@ -2153,43 +2484,72 @@ export class UpstreamRadarService {
         });
       }
 
-      // Compute next source cursor (only advance on full non-targeted sync when no errors occurred)
-      let nextCursor = config.cursorModifiedGmt;
-      if (!isTargeted && errorCount === 0) {
-        const subMaxRow = this.db
-          .prepare(
-            `SELECT last_modified_gmt FROM upstream_subscriptions
-             WHERE source=? AND is_active=1 AND last_modified_gmt IS NOT NULL`
-          )
-          .all(adapter.source) as Array<{ last_modified_gmt: string }>;
-        const candidates = [
-          ...(nextCursor ? [nextCursor] : []),
-          ...(fetched.maxModifiedGmt ? [fetched.maxModifiedGmt] : []),
-          ...subMaxRow.map((r) => r.last_modified_gmt)
-        ];
-        if (candidates.length) {
-          candidates.sort(compareGmtTimestamps);
-          nextCursor = candidates.at(-1) ?? nextCursor;
+      const liveSource = this.db
+        .prepare('SELECT active_domain, mirror_domains_json, cursor_modified_gmt FROM upstream_sources WHERE source = ?')
+        .get(adapter.source) as
+        | { active_domain: string | null; mirror_domains_json: string; cursor_modified_gmt: string | null }
+        | undefined;
+      const liveMirrors = parseJsonStringArray(liveSource?.mirror_domains_json, []);
+      const resolvedDomainAllowed = Boolean(
+        fetched.resolvedDomain &&
+          liveMirrors.some((d) => d.toLowerCase() === fetched.resolvedDomain.toLowerCase())
+      );
+
+      if (isTargeted) {
+        // Targeted sync MUST NEVER overwrite site-level cursor_modified_gmt, last_synced_at,
+        // last_sync_status, or last_sync_error. At most update active_domain if failover switched within live mirrors.
+        if (resolvedDomainAllowed && fetched.resolvedDomain !== liveSource?.active_domain) {
+          this.db
+            .prepare('UPDATE upstream_sources SET active_domain=?, updated_at=? WHERE source=?')
+            .run(fetched.resolvedDomain, now, adapter.source);
+          this.markResourceCatalogDirtyForSource(adapter.source);
         }
-      }
+      } else if (fullSyncSeq !== null && fullSyncSeq >= seqState.lastCommittedSeq) {
+        seqState.lastCommittedSeq = fullSyncSeq;
+        const incrementalTruncated = Boolean(fetched.incrementalTruncated);
+        const isComplete = !incrementalTruncated && missingPostIdSet.size === 0 && errorCount === 0;
+        const priorCursor = liveSource?.cursor_modified_gmt ?? null;
+        let nextCursor = priorCursor;
 
-      const overallStatus =
-        circuitOpenCount > 0 ? 'circuit_open' : errorCount > 0 ? 'partial' : 'ok';
+        // Advance cursor monotonically strictly from THIS full-site sync's fetched range ONLY when complete.
+        // Deliberately excludes `upstream_subscriptions.last_modified_gmt` so a concurrent targeted sync can
+        // never leapfrog the site cursor past unfetched posts.
+        if (isComplete && fetched.maxModifiedGmt) {
+          const candidates = [...(priorCursor ? [priorCursor] : []), fetched.maxModifiedGmt];
+          candidates.sort(compareGmtTimestamps);
+          nextCursor = candidates.at(-1) ?? priorCursor;
+          cursorAdvanced = nextCursor !== priorCursor;
+        }
 
-      this.db
-        .prepare(
-          `UPDATE upstream_sources
-           SET active_domain=?, cursor_modified_gmt=?, last_synced_at=?, last_sync_status=?, last_sync_error=NULL, updated_at=?
-           WHERE source=?`
-        )
-        .run(fetched.resolvedDomain, nextCursor, now, overallStatus, now, adapter.source);
-      if (fetched.resolvedDomain && fetched.resolvedDomain !== config.activeDomain) {
-        this.markResourceCatalogDirtyForSource(adapter.source);
+        const overallStatus =
+          circuitOpenCount > 0 ? 'circuit_open' : !isComplete ? 'partial' : 'ok';
+        const nextActiveDomain = resolvedDomainAllowed
+          ? fetched.resolvedDomain
+          : (liveSource?.active_domain ?? fetched.resolvedDomain);
+        const partialError = incrementalTruncated
+          ? '上游增量变更超过单次安全页数上限（500 篇），本次仅完成部分同步；游标未前推，请执行全量同步以防漏检。'
+          : missingPostIdSet.size > 0
+            ? `有 ${missingPostIdSet.size} 篇订阅合集未返回正文，游标未前推。`
+            : null;
+
+        this.db
+          .prepare(
+            `UPDATE upstream_sources
+             SET active_domain=?, cursor_modified_gmt=?, last_synced_at=?, last_sync_status=?, last_sync_error=?, updated_at=?
+             WHERE source=?`
+          )
+          .run(nextActiveDomain, nextCursor, now, overallStatus, partialError, now, adapter.source);
+        if (nextActiveDomain && nextActiveDomain !== liveSource?.active_domain) {
+          this.markResourceCatalogDirtyForSource(adapter.source);
+        }
       }
     });
 
     invalidateUpstreamRadarCache();
     const refreshedConfig = this.getSourceConfig(adapter.source);
+    const incrementalTruncated = Boolean(fetched.incrementalTruncated);
+    const missingPostIds = [...missingPostIdSet];
+    const isComplete = !incrementalTruncated && missingPostIds.length === 0 && errorCount === 0;
     return {
       source: adapter.source,
       resolvedDomain: fetched.resolvedDomain,
@@ -2200,6 +2560,11 @@ export class UpstreamRadarService {
       circuitOpenCount,
       errorCount,
       cursorModifiedGmt: refreshedConfig.cursorModifiedGmt,
+      isTargeted,
+      incrementalTruncated,
+      isComplete,
+      cursorAdvanced,
+      missingPostIds,
       outcomes
     };
   }
@@ -2301,6 +2666,9 @@ export class UpstreamRadarService {
       creator_id: number;
       gallery_folder_id: number | null;
       folder_rel: string;
+      volume_id: number;
+      gallery_folder_volume_id: number | null;
+      gallery_folder_role: string | null;
     };
     type SourceWorkRow = {
       id: number;
@@ -2308,6 +2676,12 @@ export class UpstreamRadarService {
       collection_id: number;
       source: string;
       source_work_id: string;
+      source_order: number | null;
+      source_order_label: string | null;
+      source_title: string;
+      raw_title: string | null;
+      media_summary: string | null;
+      metadata_json: string | null;
       creator_id: number;
     };
 
@@ -2332,7 +2706,7 @@ export class UpstreamRadarService {
     const entriesBySubId = new Map<number, SnapshotEntryRow[]>();
     const entrySelectCols = options.includeBuckets
       ? '*'
-      : 'id, subscription_id, source, entry_key, source_order, source_order_label, clean_title, declared_images, declared_videos, declared_bytes, order_collision, metadata_json';
+      : 'id, subscription_id, source, entry_key, source_order, source_order_label, clean_title, media_summary, declared_images, declared_videos, declared_bytes, order_collision, metadata_json';
     for (const chunk of chunkArray(subscriptionIds, SQLITE_IN_CHUNK_SIZE)) {
       const ph = chunk.map(() => '?').join(',');
       const rows = this.db
@@ -2385,19 +2759,32 @@ export class UpstreamRadarService {
     const localSelectCols = options.includeBuckets
       ? `l.id, l.work_id, l.post_id, l.folder_name, l.relative_path, l.absolute_path,
          l.image_count, l.video_count, l.total_bytes, l.identity_policy, l.provenance_json,
-         f.creator_id, f.gallery_folder_id, f.relative_path AS folder_rel`
+         f.creator_id, f.gallery_folder_id, f.relative_path AS folder_rel,
+         f.volume_id, gf.volume_id AS gallery_folder_volume_id, gf.role AS gallery_folder_role`
       : `l.id, l.work_id, l.post_id, l.folder_name, l.relative_path,
          l.image_count, l.video_count, l.total_bytes, l.identity_policy,
-         f.creator_id, f.gallery_folder_id, f.relative_path AS folder_rel`;
-    // Post-PR54 parity: exclude empty/attachment-only local copies and linked Posts whose media are
-    // missing, deleted, trashed, or attachment-only so they never silently suppress net_missing or block staging.
+         f.creator_id, f.gallery_folder_id, f.relative_path AS folder_rel,
+         f.volume_id, gf.volume_id AS gallery_folder_volume_id, gf.role AS gallery_folder_role`;
+    // Post-PR54 & §4.2 parity: exclude empty/attachment-only local copies, cross-volume/wrong-folder/ambiguous-owner
+    // explicit bindings, and cross-volume legacy copies so they never suppress net_missing or inflate canOneClickConfirm.
     const localUsableMediaClause = `AND (
       (l.post_id IS NOT NULL AND EXISTS (
         SELECT 1
         FROM posts p
         JOIN folders pf ON pf.id = p.folder_id
         WHERE p.id = l.post_id
+          AND pf.role = 'normal'
+          AND f.gallery_folder_id = p.folder_id
           AND pf.volume_id = f.volume_id
+          AND NOT EXISTS (
+            SELECT 1
+            FROM archive_catalog_local_creator_folders cf
+            WHERE cf.gallery_folder_id = p.folder_id
+              AND cf.is_active = 1
+              AND cf.match_status = 'matched'
+              AND cf.creator_id IS NOT NULL
+              AND cf.creator_id <> f.creator_id
+          )
           AND p.is_deleted = 0
           AND p.deleted_at IS NULL
           AND p.is_trashed = 0
@@ -2407,6 +2794,7 @@ export class UpstreamRadarService {
         ${localWorkHasUsableIndexedMediaSql('l', 'f')}
         OR (
           (COALESCE(l.image_count, 0) > 0 OR COALESCE(l.video_count, 0) > 0)
+          AND (f.gallery_folder_id IS NULL OR (gf.role = 'normal' AND gf.volume_id = f.volume_id))
           AND NOT ${localWorkHasAnyLinkedPostSql('l', 'f')}
         )
       ))
@@ -2418,7 +2806,8 @@ export class UpstreamRadarService {
           `SELECT ${localSelectCols}
            FROM archive_catalog_local_works l
            JOIN archive_catalog_local_creator_folders f ON f.id = l.local_creator_folder_id
-           WHERE f.creator_id IN (${ph}) AND f.is_active=1 AND l.is_active=1 AND l.match_status='matched' AND l.work_id IS NOT NULL
+           LEFT JOIN folders gf ON gf.id = f.gallery_folder_id
+           WHERE f.creator_id IN (${ph}) AND f.is_active=1 AND f.match_status='matched' AND l.is_active=1 AND l.match_status='matched' AND l.work_id IS NOT NULL
              ${localUsableMediaClause}`
         )
         .all(...chunk) as LocalRow[];
@@ -2501,13 +2890,15 @@ export class UpstreamRadarService {
       if (colId !== undefined) subscribedCollectionIds.add(colId);
     }
 
-    // 8. Batch load active source_works (zero correlated SQL subqueries)
+    // 8. Batch load active source_works (zero correlated SQL subqueries; includes snapshot columns for §5.2 drift detection)
     const sourceWorksByCreatorId = new Map<number, SourceWorkRow[]>();
     for (const chunk of chunkArray(creatorIds, SQLITE_IN_CHUNK_SIZE)) {
       const ph = chunk.map(() => '?').join(',');
       const rows = this.db
         .prepare(
-          `SELECT s.id, s.work_id, s.collection_id, s.source, s.source_work_id, w.creator_id
+          `SELECT s.id, s.work_id, s.collection_id, s.source, s.source_work_id,
+                  s.source_order, s.source_order_label, s.source_title, s.raw_title,
+                  s.media_summary, s.metadata_json, w.creator_id
            FROM archive_catalog_source_works s
            JOIN archive_catalog_works w ON w.id = s.work_id
            WHERE w.creator_id IN (${ph}) AND s.is_active=1`
@@ -2583,48 +2974,106 @@ export class UpstreamRadarService {
       }
     }
 
-    // 12. Batch load light live posts (NO images subquery!) keyed by folder_id::source_path
+    // 12. Batch load conflict-safe live posts, folder-owner ambiguity, explicit post occupancy,
+    //     and active competing local works keyed strictly by folder_id::volume_id::canonicalPath (§4.2 parity)
     const livePostIdByPathKey = new Map<string, number>();
+    const ambiguousFolderIds = new Set<number>();
+    const activeCompetingLocalWorkByKey = new Map<string, number>();
     const folderIdList = [...folderIdSet];
-    for (const chunk of chunkArray(folderIdList, SQLITE_IN_CHUNK_SIZE)) {
-      const ph = chunk.map(() => '?').join(',');
-      const rows = this.db
-        .prepare(
-          `SELECT p.id, p.folder_id, p.source_path
-           FROM posts p
-           WHERE p.folder_id IN (${ph}) AND p.is_deleted=0 AND p.is_trashed=0`
-        )
-        .all(...chunk) as Array<{ id: number; folder_id: number; source_path: string }>;
-      for (const p of rows) {
-        livePostIdByPathKey.set(`${p.folder_id}::${p.source_path.replaceAll('\\', '/')}`, p.id);
-      }
-    }
-
-    // 13. Batch load active multi-source staging tasks & unpack jobs for subscribed entries (O(1) queries)
-    const activeStagingByEntryId = new Map<number, { id: number; batchId: string; status: string }>();
-    const activeUnpackByEntryId = new Map<number, { id: number; status: string }>();
-    if (options.includeBuckets && subscriptionIds.length > 0) {
-      if (tableExists(this.db, 'upstream_staging_tasks') && tableExists(this.db, 'upstream_staging_batches')) {
-        for (const chunk of chunkArray(subscriptionIds, SQLITE_IN_CHUNK_SIZE)) {
-          const ph = chunk.map(() => '?').join(',');
-          const rows = this.db
-            .prepare(
-              `SELECT t.id, t.entry_id, t.batch_id, t.status
-               FROM upstream_staging_tasks t
-               JOIN upstream_staging_batches b ON b.id = t.batch_id
-               WHERE t.subscription_id IN (${ph})
-                 AND b.status != 'cancelled'
-                 AND t.status IN ('pending','claimed','staged','downloaded','unpacking','unpacked','failed')
-               ORDER BY CASE WHEN t.status = 'failed' THEN 1 ELSE 0 END ASC, t.id DESC`
-            )
-            .all(...chunk) as Array<{ id: number; entry_id: number; batch_id: string; status: string }>;
-          for (const row of rows) {
-            if (!activeStagingByEntryId.has(row.entry_id)) {
-              activeStagingByEntryId.set(row.entry_id, { id: row.id, batchId: row.batch_id, status: row.status });
+    if (folderIdList.length > 0) {
+      const folderOwnerById = new Map<number, number>();
+      for (const chunk of chunkArray(folderIdList, SQLITE_IN_CHUNK_SIZE)) {
+        const ph = chunk.map(() => '?').join(',');
+        // Single combined query for folder-owner ambiguity AND active competing local works
+        const folderWorkRows = this.db
+          .prepare(
+            `SELECT cf.gallery_folder_id,
+                    cf.volume_id,
+                    cf.relative_path AS folder_rel,
+                    cf.creator_id,
+                    cf.is_active AS folder_active,
+                    cf.match_status AS folder_match_status,
+                    lw.id AS local_work_id,
+                    lw.relative_path AS work_rel
+             FROM archive_catalog_local_creator_folders cf
+             LEFT JOIN archive_catalog_local_works lw
+               ON lw.local_creator_folder_id = cf.id AND lw.is_active = 1
+             WHERE cf.gallery_folder_id IN (${ph})`
+          )
+          .all(...chunk) as Array<{
+          gallery_folder_id: number;
+          volume_id: number;
+          folder_rel: string;
+          creator_id: number | null;
+          folder_active: number;
+          folder_match_status: string;
+          local_work_id: number | null;
+          work_rel: string | null;
+        }>;
+        for (const row of folderWorkRows) {
+          const gfId = Number(row.gallery_folder_id);
+          if (
+            row.folder_active === 1 &&
+            row.folder_match_status === 'matched' &&
+            row.creator_id !== null
+          ) {
+            const creatorId = Number(row.creator_id);
+            const prevOwner = folderOwnerById.get(gfId);
+            if (prevOwner === undefined) {
+              folderOwnerById.set(gfId, creatorId);
+            } else if (prevOwner !== creatorId) {
+              ambiguousFolderIds.add(gfId);
+            }
+          }
+          if (row.local_work_id !== null && row.work_rel !== null) {
+            const fRel = row.folder_rel.replaceAll('\\', '/').replace(/\/+$/u, '');
+            const wRel = row.work_rel.replaceAll('\\', '/').replace(/^\/+|\/+$/gu, '');
+            if (!fRel || !wRel) continue;
+            const key = `${gfId}::${row.volume_id}::${fRel}/${wRel}`;
+            const lwId = Number(row.local_work_id);
+            const prev = activeCompetingLocalWorkByKey.get(key);
+            if (prev === undefined) {
+              activeCompetingLocalWorkByKey.set(key, lwId);
+            } else if (prev !== lwId) {
+              activeCompetingLocalWorkByKey.set(key, -1);
             }
           }
         }
+
+        const postRows = this.db
+          .prepare(
+            `SELECT p.id, p.folder_id, p.source_path, pf.volume_id
+             FROM posts p
+             JOIN folders pf ON pf.id = p.folder_id
+             WHERE p.folder_id IN (${ph})
+               AND pf.role = 'normal'
+               AND p.is_deleted = 0
+               AND p.is_trashed = 0
+               AND NOT EXISTS (
+                 SELECT 1 FROM archive_catalog_local_works occ WHERE occ.post_id = p.id
+               )`
+          )
+          .all(...chunk) as Array<{ id: number; folder_id: number; source_path: string; volume_id: number }>;
+        for (const p of postRows) {
+          const canonical = p.source_path.replaceAll('\\', '/').replace(/\/+$/u, '');
+          const key = `${p.folder_id}::${p.volume_id}::${canonical}`;
+          const prev = livePostIdByPathKey.get(key);
+          if (prev === undefined) {
+            livePostIdByPathKey.set(key, Number(p.id));
+          } else if (prev !== Number(p.id)) {
+            livePostIdByPathKey.set(key, -1);
+          }
+        }
       }
+    }
+
+    // 13. Batch load occupying multi-source staging tasks & unpack jobs for subscribed entries via shared helper (§7.3(1))
+    const activeStagingByEntryId =
+      options.includeBuckets && subscriptionIds.length > 0
+        ? loadOccupiedStagingTasksByEntryId(this.db, { subscriptionIds })
+        : new Map<number, { taskId: number; entryId: number; batchId: string; status: string }>();
+    const activeUnpackByEntryId = new Map<number, { id: number; status: string }>();
+    if (options.includeBuckets && subscriptionIds.length > 0) {
       if (tableExists(this.db, 'upstream_unpack_jobs')) {
         for (const chunk of chunkArray(subscriptionIds, SQLITE_IN_CHUNK_SIZE)) {
           const ph = chunk.map(() => '?').join(',');
@@ -2679,6 +3128,15 @@ export class UpstreamRadarService {
     };
     type PendingDetailDecision =
       | { kind: 'confirmed'; entry: SnapshotEntryRow; fallbackMedia: ParsedMediaTail | null }
+      | {
+          kind: 'declaration_changed';
+          entry: SnapshotEntryRow;
+          entryMedia: EffectiveMediaCounts;
+          fallbackMedia: ParsedMediaTail | null;
+          declarationFingerprint: string;
+          declarationChange: UpstreamDeclarationChangeSummary;
+          matchedWorks: IndexedAuthoritativeWork[];
+        }
       | { kind: 'revoked_binding'; entry: SnapshotEntryRow; fallbackMedia: ParsedMediaTail | null }
       | PendingExactDecision
       | {
@@ -2714,6 +3172,7 @@ export class UpstreamRadarService {
       maxPass1HwmOrder: number | null;
       totalActiveEntries: number;
       confirmedSatisfiedCount: number;
+      likelyOwnedDeclarationChangedCount: number;
       likelyOwnedOtherSourceOnlyCount: number;
       likelyOwnedAmbiguousCount: number;
       netMissingCount: number;
@@ -2786,9 +3245,23 @@ export class UpstreamRadarService {
       if (!chosenLocal) return null;
       if (chosenLocal.post_id !== null) return chosenLocal.post_id;
       if (chosenLocal.gallery_folder_id !== null) {
+        if (
+          ambiguousFolderIds.has(chosenLocal.gallery_folder_id) ||
+          chosenLocal.gallery_folder_role !== 'normal' ||
+          chosenLocal.gallery_folder_volume_id !== chosenLocal.volume_id
+        ) {
+          return null;
+        }
         const fRel = chosenLocal.folder_rel.replaceAll('\\', '/').replace(/\/+$/u, '');
-        const wRel = chosenLocal.relative_path.replaceAll('\\', '/').replace(/^\/+/u, '');
-        return livePostIdByPathKey.get(`${chosenLocal.gallery_folder_id}::${fRel}/${wRel}`) ?? null;
+        const wRel = chosenLocal.relative_path.replaceAll('\\', '/').replace(/^\/+|\/+$/gu, '');
+        if (!fRel || !wRel) return null;
+        const key = `${chosenLocal.gallery_folder_id}::${chosenLocal.volume_id}::${fRel}/${wRel}`;
+        const competing = activeCompetingLocalWorkByKey.get(key);
+        if (competing !== undefined && competing !== chosenLocal.id) {
+          return null;
+        }
+        const resolved = livePostIdByPathKey.get(key);
+        return resolved !== undefined && resolved > 0 ? resolved : null;
       }
       return null;
     };
@@ -2814,6 +3287,7 @@ export class UpstreamRadarService {
           maxPass1HwmOrder: null,
           totalActiveEntries: 0,
           confirmedSatisfiedCount: 0,
+          likelyOwnedDeclarationChangedCount: 0,
           likelyOwnedOtherSourceOnlyCount: 0,
           likelyOwnedAmbiguousCount: 0,
           netMissingCount: 0,
@@ -2871,6 +3345,7 @@ export class UpstreamRadarService {
           maxPass1HwmOrder: null,
           totalActiveEntries: entries.length,
           confirmedSatisfiedCount: 0,
+          likelyOwnedDeclarationChangedCount: 0,
           likelyOwnedOtherSourceOnlyCount: 0,
           likelyOwnedAmbiguousCount: 0,
           netMissingCount,
@@ -2916,6 +3391,7 @@ export class UpstreamRadarService {
       const worksByTier1Key = new Map<string, IndexedAuthoritativeWork[]>();
       const worksByVolNumber = new Map<number, IndexedAuthoritativeWork[]>();
       const worksByCoreKey = new Map<string, IndexedAuthoritativeWork[]>();
+      const worksById = new Map<number, IndexedAuthoritativeWork>();
       const localWorksForTier4: IndexedAuthoritativeWork[] = [];
       const allLocalWorks: IndexedAuthoritativeWork[] = [];
 
@@ -2953,8 +3429,14 @@ export class UpstreamRadarService {
           }
         }
 
+        // §4.2: Never silently promote a remaining secondary copy when an explicit primary_local_work_id
+        // is set and unavailable. Fallback to the unique active copy ONLY when no primary was ever specified.
         const chosenLocal =
-          locals.find((l) => l.id === w.primary_local_work_id) ?? (locals.length === 1 ? locals[0] : undefined);
+          w.primary_local_work_id !== null
+            ? locals.find((l) => l.id === w.primary_local_work_id)
+            : locals.length === 1
+              ? locals[0]
+              : undefined;
         const resolvablePostId = resolvePostIdForLocal(chosenLocal);
         const isBlocked = blockedWorkIds.has(w.id) || locals.some((l) => l.identity_policy === 'local_only');
         const workIsLegacyCovered = legacyCoveredWorkIds.has(w.id);
@@ -2987,6 +3469,7 @@ export class UpstreamRadarService {
           hasActiveSiblingDownload,
           otherSourceNames: [...new Set(otherSources.map((s) => s.source))]
         };
+        worksById.set(w.id, indexed);
         for (const k of exactKeys) addWorkToMap(worksByExactKey, k, indexed);
         for (const k of strippedKeys) addWorkToMap(worksByStrippedKey, k, indexed);
         for (const k of candidateKeys) addWorkToMap(worksByCandidateKey, k, indexed);
@@ -3012,7 +3495,70 @@ export class UpstreamRadarService {
         return p;
       });
 
+      // §5.2: Precompute canonical declaration snapshots for fulfilled same-source works & identify
+      // unresolved orphaned fulfilled source_works caused by order-collision key shift (e.g. ord:263 -> ord:263#c:<hash>).
+      const activeEntryByKey = new Map<string, SnapshotEntryRow>();
+      for (const e of entries) activeEntryByKey.set(e.entry_key, e);
+      const entryDeclarationById = new Map<number, CanonicalDeclarationSnapshot>();
+      const getEntryDeclaration = (entry: SnapshotEntryRow): CanonicalDeclarationSnapshot => {
+        let cached = entryDeclarationById.get(entry.id);
+        if (!cached) {
+          cached = buildCanonicalDeclarationSnapshot({
+            entryKey: entry.entry_key,
+            sourceOrder: entry.source_order,
+            title: entry.clean_title,
+            mediaSummary: entry.media_summary,
+            declaredImages: entry.declared_images,
+            declaredVideos: entry.declared_videos,
+            declaredBytes: entry.declared_bytes
+          });
+          entryDeclarationById.set(entry.id, cached);
+        }
+        return cached;
+      };
+      const sourceWorkDeclCache = new Map<number, CanonicalDeclarationSnapshot>();
+      const getSourceWorkDeclaration = (sw: SourceWorkRow): CanonicalDeclarationSnapshot => {
+        let cached = sourceWorkDeclCache.get(sw.id);
+        if (!cached) {
+          cached = buildCanonicalDeclarationSnapshot({
+            entryKey: sw.source_work_id,
+            sourceOrder: sw.source_order,
+            title: sw.source_title,
+            mediaSummary: sw.media_summary,
+            metadataJson: sw.metadata_json
+          });
+          sourceWorkDeclCache.set(sw.id, cached);
+        }
+        return cached;
+      };
+      const supersededOrderWorkPairs = new Set<string>();
+      for (const sw of sameSourceWorkByKey.values()) {
+        if (!fulfilledSourceWorkIds.has(sw.id) || sw.source_order === null) continue;
+        const activeEntry = activeEntryByKey.get(sw.source_work_id);
+        if (!activeEntry) continue;
+        const drift = detectSubstantiveDeclarationDrift(
+          getSourceWorkDeclaration(sw),
+          getEntryDeclaration(activeEntry)
+        );
+        if (drift.length === 0) {
+          supersededOrderWorkPairs.add(`${sw.source_order}::${sw.work_id}`);
+        }
+      }
+      const unresolvedOrphanedFulfilledByOrder = new Map<number, SourceWorkRow[]>();
+      for (const sw of sameSourceWorkByKey.values()) {
+        if (!fulfilledSourceWorkIds.has(sw.id) || sw.source_order === null) continue;
+        if (activeEntryByKey.has(sw.source_work_id)) continue;
+        if (supersededOrderWorkPairs.has(`${sw.source_order}::${sw.work_id}`)) continue;
+        let list = unresolvedOrphanedFulfilledByOrder.get(sw.source_order);
+        if (!list) {
+          list = [];
+          unresolvedOrphanedFulfilledByOrder.set(sw.source_order, list);
+        }
+        list.push(sw);
+      }
+
       let confirmedSatisfiedCount = 0;
+      let likelyOwnedDeclarationChangedCount = 0;
       let likelyOwnedOtherSourceOnlyCount = 0;
       let likelyOwnedAmbiguousCount = 0;
       let netMissingCount = 0;
@@ -3101,8 +3647,27 @@ export class UpstreamRadarService {
 
         const existingSw = sameSourceWorkByKey.get(entry.entry_key);
         if (existingSw && fulfilledSourceWorkIds.has(existingSw.id)) {
-          confirmedSatisfiedCount += 1;
-          recordPass1HwmOrder(entry.source_order);
+          const prevDecl = getSourceWorkDeclaration(existingSw);
+          const currDecl = getEntryDeclaration(entry);
+          const changedFields = detectSubstantiveDeclarationDrift(prevDecl, currDecl);
+          if (changedFields.length === 0) {
+            confirmedSatisfiedCount += 1;
+            recordPass1HwmOrder(entry.source_order);
+            occupiedByConfirmedOrTier0.add(existingSw.work_id);
+            occupiedForTier6.add(existingSw.work_id);
+            if (detailDecisionsByIdx) {
+              const fallbackMedia =
+                entry.declared_images === null && entry.declared_videos === null && entry.declared_bytes === null
+                  ? stripRuntimeTitleNoise(entry.clean_title).fallbackMedia
+                  : null;
+              detailDecisionsByIdx[idx] = { kind: 'confirmed', entry, fallbackMedia };
+            }
+            continue;
+          }
+
+          // §5.2: Substantive source declaration drift on a previously signed-off entry ->
+          // NEVER remain confirmed_satisfied, NEVER feed HWM, NEVER auto-confirm; route to manual review.
+          likelyOwnedDeclarationChangedCount += 1;
           occupiedByConfirmedOrTier0.add(existingSw.work_id);
           occupiedForTier6.add(existingSw.work_id);
           if (detailDecisionsByIdx) {
@@ -3110,7 +3675,32 @@ export class UpstreamRadarService {
               entry.declared_images === null && entry.declared_videos === null && entry.declared_bytes === null
                 ? stripRuntimeTitleNoise(entry.clean_title).fallbackMedia
                 : null;
-            detailDecisionsByIdx[idx] = { kind: 'confirmed', entry, fallbackMedia };
+            const entryMedia: EffectiveMediaCounts = {
+              images: currDecl.declaredImages,
+              videos: currDecl.declaredVideos,
+              bytes: currDecl.declaredBytes
+            };
+            const existingWork = worksById.get(existingSw.work_id);
+            const matchedWorks = existingWork ? [existingWork] : [];
+            if (existingWork && existingWork.resolvablePostId !== null) {
+              postIdsNeedingMediaCheck.add(existingWork.resolvablePostId);
+            }
+            detailDecisionsByIdx[idx] = {
+              kind: 'declaration_changed',
+              entry,
+              entryMedia,
+              fallbackMedia,
+              declarationFingerprint: currDecl.fingerprint,
+              declarationChange: {
+                kind: 'same_key_drift',
+                previousSourceWorkId: existingSw.source_work_id,
+                previousWorkId: existingSw.work_id,
+                previous: toDeclarationSnapshotView(prevDecl),
+                current: toDeclarationSnapshotView(currDecl),
+                changedFields
+              },
+              matchedWorks
+            };
           }
           continue;
         }
@@ -3124,6 +3714,65 @@ export class UpstreamRadarService {
                 ? stripRuntimeTitleNoise(entry.clean_title).fallbackMedia
                 : null;
             detailDecisionsByIdx[idx] = { kind: 'revoked_binding', entry, fallbackMedia };
+          }
+          continue;
+        }
+
+        // §5.2 Scenario 2: Order-collision key shift (e.g. ord:263 -> ord:263#c:<hA>/<hB>) while old fulfilled
+        // source_work on the same source_order is orphaned and not yet superseded -> require manual review.
+        const orphanedFulfilled =
+          entry.source_order !== null ? unresolvedOrphanedFulfilledByOrder.get(entry.source_order) : undefined;
+        if (orphanedFulfilled && orphanedFulfilled.length > 0) {
+          const currDecl = getEntryDeclaration(entry);
+          const bestPrevSw =
+            orphanedFulfilled.find((sw) => getSourceWorkDeclaration(sw).normalizedTitle === currDecl.normalizedTitle) ??
+            orphanedFulfilled[0]!;
+          const prevDecl = getSourceWorkDeclaration(bestPrevSw);
+          const changedFields = detectSubstantiveDeclarationDrift(prevDecl, currDecl, { entryKeyChanged: true });
+          likelyOwnedDeclarationChangedCount += 1;
+          for (const sw of orphanedFulfilled) {
+            occupiedByConfirmedOrTier0.add(sw.work_id);
+            occupiedForTier6.add(sw.work_id);
+          }
+          if (detailDecisionsByIdx) {
+            const fallbackMedia =
+              entry.declared_images === null && entry.declared_videos === null && entry.declared_bytes === null
+                ? stripRuntimeTitleNoise(entry.clean_title).fallbackMedia
+                : null;
+            const entryMedia: EffectiveMediaCounts = {
+              images: currDecl.declaredImages,
+              videos: currDecl.declaredVideos,
+              bytes: currDecl.declaredBytes
+            };
+            const matchedWorks: IndexedAuthoritativeWork[] = [];
+            const seenWorkIds = new Set<number>();
+            for (const sw of orphanedFulfilled) {
+              if (seenWorkIds.has(sw.work_id)) continue;
+              const w = worksById.get(sw.work_id);
+              if (w) {
+                seenWorkIds.add(sw.work_id);
+                matchedWorks.push(w);
+                if (w.resolvablePostId !== null) {
+                  postIdsNeedingMediaCheck.add(w.resolvablePostId);
+                }
+              }
+            }
+            detailDecisionsByIdx[idx] = {
+              kind: 'declaration_changed',
+              entry,
+              entryMedia,
+              fallbackMedia,
+              declarationFingerprint: currDecl.fingerprint,
+              declarationChange: {
+                kind: 'order_collision_key_shift',
+                previousSourceWorkId: bestPrevSw.source_work_id,
+                previousWorkId: bestPrevSw.work_id,
+                previous: toDeclarationSnapshotView(prevDecl),
+                current: toDeclarationSnapshotView(currDecl),
+                changedFields
+              },
+              matchedWorks
+            };
           }
           continue;
         }
@@ -3586,6 +4235,7 @@ export class UpstreamRadarService {
         maxPass1HwmOrder,
         totalActiveEntries: entries.length,
         confirmedSatisfiedCount,
+        likelyOwnedDeclarationChangedCount,
         likelyOwnedOtherSourceOnlyCount,
         likelyOwnedAmbiguousCount,
         netMissingCount,
@@ -3687,7 +4337,7 @@ export class UpstreamRadarService {
         }),
         ...(staging
           ? {
-              stagingTaskId: staging.id,
+              stagingTaskId: staging.taskId,
               stagingBatchId: staging.batchId,
               stagingStatus: staging.status
             }
@@ -3748,7 +4398,10 @@ export class UpstreamRadarService {
       }
 
       const likelyOwnedUnacceptedTotal =
-        likelyOwnedConfirmable + likelyOwnedAmbiguous + state.likelyOwnedOtherSourceOnlyCount;
+        likelyOwnedConfirmable +
+        likelyOwnedAmbiguous +
+        state.likelyOwnedDeclarationChangedCount +
+        state.likelyOwnedOtherSourceOnlyCount;
 
       let buckets: CreatorReconciliationResult['buckets'] | undefined;
       if (options.includeBuckets && state.detailDecisions) {
@@ -3770,6 +4423,20 @@ export class UpstreamRadarService {
                 recommendedLocalWorkId: null,
                 legacyCostuanCoMigrationCount: 0,
                 candidates: []
+              });
+              break;
+            case 'declaration_changed':
+              likelyOwnedUnaccepted.push({
+                ...base,
+                bucket: 'likely_owned_unaccepted',
+                subKind: 'source_declaration_changed',
+                canOneClickConfirm: false,
+                reason: formatDeclarationChangeReason(decision.declarationChange),
+                recommendedLocalWorkId: null,
+                legacyCostuanCoMigrationCount: 0,
+                candidates: decision.matchedWorks.map((mw) => toCandidateView(mw, decision.entryMedia)),
+                declarationFingerprint: decision.declarationFingerprint,
+                declarationChange: decision.declarationChange
               });
               break;
             case 'revoked_binding':
@@ -3877,6 +4544,7 @@ export class UpstreamRadarService {
           likelyOwnedConfirmable,
           likelyOwnedOtherSourceOnly: state.likelyOwnedOtherSourceOnlyCount,
           likelyOwnedAmbiguous,
+          likelyOwnedDeclarationChanged: state.likelyOwnedDeclarationChangedCount,
           netMissing: state.netMissingCount,
           ignored: state.ignoredCount,
           totalLegacyCostuanCoMigrations,
@@ -3894,11 +4562,7 @@ export class UpstreamRadarService {
   }
 
   getOverview(source?: string, ttlMs = DEFAULT_UPSTREAM_SUMMARY_CACHE_TTL_MS): UpstreamRadarOverviewItem[] {
-    const snapshot = this.getOverviewInternal(source, ttlMs);
-    if (!source) {
-      this.lastOwnedNetMissingEntryIds = snapshot.ownedNetMissingEntryIds;
-    }
-    return snapshot.items;
+    return this.getOverviewInternal(source, ttlMs).items;
   }
 
   private getOverviewInternal(
@@ -4091,25 +4755,10 @@ export class UpstreamRadarService {
   }
 
   private loadScheduledStagingTaskMap(): Map<number, { batchId: string; status: string }> {
+    const occupied = loadOccupiedStagingTasksByEntryId(this.db);
     const map = new Map<number, { batchId: string; status: string }>();
-    if (!tableExists(this.db, 'upstream_staging_tasks') || !tableExists(this.db, 'upstream_staging_batches')) {
-      return map;
-    }
-    const rows = this.db
-      .prepare(
-        `SELECT t.entry_id, t.batch_id, t.status
-         FROM upstream_staging_tasks t
-         JOIN upstream_staging_batches b ON b.id = t.batch_id
-         WHERE b.status != 'cancelled'
-           AND t.status IN ('pending', 'claimed', 'staged', 'downloaded', 'unpacking', 'unpacked', 'failed')
-         ORDER BY CASE WHEN t.status = 'failed' THEN 1 ELSE 0 END ASC, t.id DESC`
-      )
-      .all() as Array<{ entry_id: number; batch_id: string; status: string }>;
-    for (const row of rows) {
-      const entryId = Number(row.entry_id);
-      if (!map.has(entryId)) {
-        map.set(entryId, { batchId: row.batch_id, status: row.status });
-      }
+    for (const [entryId, info] of occupied.entries()) {
+      map.set(entryId, { batchId: info.batchId, status: info.status });
     }
     return map;
   }
@@ -4561,21 +5210,12 @@ export class UpstreamRadarService {
     let unpackedReadyCount = 0;
 
     if (tableExists(this.db, 'upstream_staging_tasks') && tableExists(this.db, 'upstream_staging_batches')) {
-      // Guardrail 2: strictly mutually exclusive entry-by-entry partition (never simple subtraction).
+      // Guardrail 2 + §7.3(1): strictly mutually exclusive entry-by-entry partition via shared occupancy helper.
       if (ownedNetMissingEntryIds.length > 0) {
-        const scheduledRows = this.db
-          .prepare(
-            `SELECT DISTINCT t.entry_id
-             FROM upstream_staging_tasks t
-             JOIN upstream_staging_batches b ON b.id = t.batch_id
-             WHERE b.status != 'cancelled'
-               AND t.status IN ('pending', 'claimed', 'staged', 'downloaded', 'unpacking', 'unpacked', 'failed')`
-          )
-          .all() as Array<{ entry_id: number }>;
-        const scheduledEntryIds = new Set(scheduledRows.map((row) => Number(row.entry_id)));
+        const occupied = loadOccupiedStagingTasksByEntryId(this.db, { entryIds: ownedNetMissingEntryIds });
         unscheduledOwnedNetMissing = 0;
         for (const entryId of ownedNetMissingEntryIds) {
-          if (!scheduledEntryIds.has(entryId)) {
+          if (!occupied.has(entryId)) {
             unscheduledOwnedNetMissing += 1;
           }
         }
@@ -4589,7 +5229,7 @@ export class UpstreamRadarService {
            FROM upstream_staging_tasks t
            JOIN upstream_staging_batches b ON b.id = t.batch_id
            WHERE b.status NOT IN ('cancelled', 'completed')
-             AND t.status IN ('pending', 'claimed', 'staged', 'downloaded', 'unpacking', 'failed')`
+             AND t.status IN (${PIPELINE_IN_FLIGHT_STAGING_TASK_STATUS_SQL})`
         )
         .get() as { inFlightCount?: number; failedCount?: number } | undefined;
       stagingInFlightCount = Number(stagingRow?.inFlightCount ?? 0);
@@ -4644,9 +5284,7 @@ export class UpstreamRadarService {
     }
 
     const sources = this.listSources();
-    this.lastOwnedNetMissingEntryIds = [];
-    const overview = this.getOverview(undefined, ttlMs);
-    const ownedNetMissingEntryIds = this.lastOwnedNetMissingEntryIds;
+    const { items: overview, ownedNetMissingEntryIds } = this.getOverviewInternal(undefined, ttlMs);
     let ownedSubscribedCreators = 0;
     let rosterOnlySubscribedCreators = 0;
     let totalNetMissing = 0;
@@ -5453,8 +6091,62 @@ export class UpstreamRadarService {
             );
           }
           const fRel = local.folder_rel.replaceAll('\\', '/').replace(/\/+$/u, '');
-          const wRel = local.relative_path.replaceAll('\\', '/').replace(/^\/+/u, '');
+          const wRel = local.relative_path.replaceAll('\\', '/').replace(/^\/+|\/+$/gu, '');
           const expectedSourcePath = fRel ? `${fRel}/${wRel}` : wRel;
+          const slashVariants = [
+            expectedSourcePath,
+            `${expectedSourcePath}/`,
+            expectedSourcePath.replaceAll('/', '\\'),
+            `${expectedSourcePath.replaceAll('/', '\\')}\\`
+          ];
+
+          const competingOwner = this.db
+            .prepare(
+              `SELECT 1
+               FROM archive_catalog_local_creator_folders cf
+               WHERE cf.gallery_folder_id = ?
+                 AND cf.is_active = 1
+                 AND cf.match_status = 'matched'
+                 AND cf.creator_id IS NOT NULL
+                 AND cf.creator_id <> ?
+               LIMIT 1`
+            )
+            .get(local.gallery_folder_id, creatorId);
+          if (competingOwner) {
+            throw new UpstreamRadarError(
+              `本地副本 #${local.id} 所在图库目录存在多博主归属冲突，已拒绝自动签认。`,
+              'LEGACY_POST_UNRESOLVABLE',
+              409
+            );
+          }
+
+          const competingLocal = this.db
+            .prepare(
+              `SELECT lw.id, lw.relative_path, cf.relative_path AS folder_rel
+               FROM archive_catalog_local_creator_folders cf
+               JOIN archive_catalog_local_works lw ON lw.local_creator_folder_id = cf.id
+               WHERE cf.gallery_folder_id = ?
+                 AND cf.volume_id = ?
+                 AND lw.is_active = 1
+                 AND lw.id <> ?`
+            )
+            .all(local.gallery_folder_id, local.volume_id ?? PRIMARY_VOLUME_ID, local.id) as Array<{
+            id: number;
+            relative_path: string;
+            folder_rel: string;
+          }>;
+          const hasCompetingCopy = competingLocal.some((row) => {
+            const cfRel = row.folder_rel.replaceAll('\\', '/').replace(/\/+$/u, '');
+            const cwRel = row.relative_path.replaceAll('\\', '/').replace(/^\/+|\/+$/gu, '');
+            return `${cfRel}/${cwRel}` === expectedSourcePath;
+          });
+          if (hasCompetingCopy) {
+            throw new UpstreamRadarError(
+              `本地副本 #${local.id} 所在目录存在同路径竞争副本，已拒绝自动签认。`,
+              'LEGACY_POST_UNRESOLVABLE',
+              409
+            );
+          }
 
           const livePosts = this.db
             .prepare(
@@ -5462,12 +6154,18 @@ export class UpstreamRadarService {
                 ? `SELECT p.id
                    FROM posts p
                    JOIN folders pf ON pf.id = p.folder_id
-                   WHERE p.folder_id=? AND p.source_path=? AND pf.volume_id=?
+                   WHERE p.folder_id=? AND pf.role='normal' AND pf.volume_id=?
+                     AND p.source_path IN (?,?,?,?)
                      AND p.is_deleted=0 AND p.deleted_at IS NULL AND p.is_trashed=0
+                     AND NOT EXISTS (SELECT 1 FROM archive_catalog_local_works occ WHERE occ.post_id = p.id AND occ.id <> ?)
                      AND ${postHasActiveIndexedMediaSql('p', 'pf')}`
                 : `SELECT p.id
                    FROM posts p
-                   WHERE p.folder_id=? AND p.source_path=? AND p.is_deleted=0 AND p.is_trashed=0
+                   JOIN folders pf ON pf.id = p.folder_id
+                   WHERE p.folder_id=? AND pf.role='normal' AND pf.volume_id=?
+                     AND p.source_path IN (?,?,?,?)
+                     AND p.is_deleted=0 AND p.is_trashed=0
+                     AND NOT EXISTS (SELECT 1 FROM archive_catalog_local_works occ WHERE occ.post_id = p.id AND occ.id <> ?)
                      AND EXISTS (
                        SELECT 1 FROM post_items pi
                        CROSS JOIN images i ON i.id = pi.image_id
@@ -5475,9 +6173,10 @@ export class UpstreamRadarService {
                      )`
             )
             .all(
-              ...(hasMediaTrashTable
-                ? [local.gallery_folder_id, expectedSourcePath, local.volume_id ?? PRIMARY_VOLUME_ID]
-                : [local.gallery_folder_id, expectedSourcePath])
+              local.gallery_folder_id,
+              local.volume_id ?? PRIMARY_VOLUME_ID,
+              ...slashVariants,
+              local.id
             ) as Array<{ id: number }>;
 
           if (livePosts.length !== 1) {
@@ -5495,15 +6194,16 @@ export class UpstreamRadarService {
               `SELECT 1
                FROM posts p
                JOIN folders pf ON pf.id = p.folder_id
-               WHERE p.id = ? AND pf.volume_id = ?
+               WHERE p.id = ? AND pf.role = 'normal' AND pf.volume_id = ?
+                 AND p.folder_id = ?
                  AND p.is_deleted = 0 AND p.deleted_at IS NULL AND p.is_trashed = 0
                  AND ${postHasActiveIndexedMediaSql('p', 'pf')}
                LIMIT 1`
             )
-            .get(local.post_id, local.volume_id ?? PRIMARY_VOLUME_ID);
+            .get(local.post_id, local.volume_id ?? PRIMARY_VOLUME_ID, local.gallery_folder_id);
           if (!validLinkedPost) {
             throw new UpstreamRadarError(
-              `本地副本 #${local.id} 关联的展示记录暂无有效媒体索引（可能已移入回收站或仅含附件），已拒绝签认。`,
+              `本地副本 #${local.id} 关联的展示记录暂无有效媒体索引（可能已移入回收站、跨卷或仅含附件），已拒绝签认。`,
               'LOCAL_WORK_NOT_INDEXED',
               409
             );
@@ -5581,15 +6281,38 @@ export class UpstreamRadarService {
           }
         }
 
-        // 4. Materialize or reactivate (P1-3) authoritative source_work for this upstream entry attached directly to workId
+        // 4. Materialize, reactivate (P1-3), or re-confirm drifted (§5.2) authoritative source_work attached directly to workId
+        const currentDecl = buildCanonicalDeclarationSnapshot({
+          entryKey: entry.entry_key,
+          sourceOrder: entry.source_order,
+          title: entry.clean_title,
+          mediaSummary: entry.media_summary,
+          declaredImages: entry.declared_images,
+          declaredVideos: entry.declared_videos,
+          declaredBytes: entry.declared_bytes
+        });
+
         let existingSw = this.db
           .prepare(
-            `SELECT id, work_id, is_active, ${fulfillmentValidSql('s')} AS fulfilled
+            `SELECT id, work_id, source_work_id, source_order, source_order_label, source_title, raw_title,
+                    media_summary, metadata_json, is_active, ${fulfillmentValidSql('s')} AS fulfilled
              FROM archive_catalog_source_works s
              WHERE s.collection_id=? AND s.source_work_id=?`
           )
           .get(collection.id, entry.entry_key) as
-          | { id: number; work_id: number; is_active: number; fulfilled: number }
+          | {
+              id: number;
+              work_id: number;
+              source_work_id: string;
+              source_order: number | null;
+              source_order_label: string | null;
+              source_title: string;
+              raw_title: string | null;
+              media_summary: string | null;
+              metadata_json: string | null;
+              is_active: number;
+              fulfilled: number;
+            }
           | undefined;
 
         if (existingSw && existingSw.work_id !== workId) {
@@ -5600,10 +6323,158 @@ export class UpstreamRadarService {
           );
         }
 
+        // §5.2: Evaluate substantive declaration drift on BOTH same-key fulfilled rows AND orphaned
+        // order-collision fulfilled rows so stale previews or blind confirmations fail closed (409).
+        const sameKeyDriftFields =
+          existingSw && existingSw.is_active === 1 && existingSw.fulfilled === 1
+            ? detectSubstantiveDeclarationDrift(
+                buildCanonicalDeclarationSnapshot({
+                  entryKey: existingSw.source_work_id,
+                  sourceOrder: existingSw.source_order,
+                  title: existingSw.source_title,
+                  mediaSummary: existingSw.media_summary,
+                  metadataJson: existingSw.metadata_json
+                }),
+                currentDecl
+              )
+            : [];
+        const hasSameKeyDrift = sameKeyDriftFields.length > 0;
+
+        let hasOrphanedOrderDrift = false;
+        if ((!existingSw || existingSw.fulfilled !== 1) && entry.source_order !== null) {
+          const sameOrderFulfilledRows = this.db
+            .prepare(
+              `SELECT s.id, s.work_id, s.source_work_id, s.source_order, s.source_title, s.media_summary, s.metadata_json
+               FROM archive_catalog_source_works s
+               WHERE s.collection_id=? AND s.source_order=? AND s.is_active=1 AND ${fulfillmentValidSql('s')}`
+            )
+            .all(collection.id, entry.source_order) as Array<{
+            id: number;
+            work_id: number;
+            source_work_id: string;
+            source_order: number | null;
+            source_title: string;
+            media_summary: string | null;
+            metadata_json: string | null;
+          }>;
+          if (sameOrderFulfilledRows.length > 0) {
+            const activeEntriesForOrder = this.db
+              .prepare(
+                `SELECT entry_key, source_order, clean_title, media_summary, declared_images, declared_videos, declared_bytes
+                 FROM upstream_catalog_entries
+                 WHERE subscription_id=? AND is_active=1`
+              )
+              .all(sub.id) as Array<{
+              entry_key: string;
+              source_order: number | null;
+              clean_title: string;
+              media_summary: string | null;
+              declared_images: number | null;
+              declared_videos: number | null;
+              declared_bytes: number | null;
+            }>;
+            const activeEntryMap = new Map(activeEntriesForOrder.map((r) => [r.entry_key, r]));
+            const supersededWorkIds = new Set<number>();
+            for (const sw of sameOrderFulfilledRows) {
+              const activeMatch = activeEntryMap.get(sw.source_work_id);
+              if (!activeMatch) continue;
+              const matchDrift = detectSubstantiveDeclarationDrift(
+                buildCanonicalDeclarationSnapshot({
+                  entryKey: sw.source_work_id,
+                  sourceOrder: sw.source_order,
+                  title: sw.source_title,
+                  mediaSummary: sw.media_summary,
+                  metadataJson: sw.metadata_json
+                }),
+                buildCanonicalDeclarationSnapshot({
+                  entryKey: activeMatch.entry_key,
+                  sourceOrder: activeMatch.source_order,
+                  title: activeMatch.clean_title,
+                  mediaSummary: activeMatch.media_summary,
+                  declaredImages: activeMatch.declared_images,
+                  declaredVideos: activeMatch.declared_videos,
+                  declaredBytes: activeMatch.declared_bytes
+                })
+              );
+              if (matchDrift.length === 0) {
+                supersededWorkIds.add(sw.work_id);
+              }
+            }
+            hasOrphanedOrderDrift = sameOrderFulfilledRows.some(
+              (sw) => !activeEntryMap.has(sw.source_work_id) && !supersededWorkIds.has(sw.work_id)
+            );
+          }
+        }
+
+        if (
+          pair.expectedDeclarationFingerprint !== undefined &&
+          pair.expectedDeclarationFingerprint !== currentDecl.fingerprint
+        ) {
+          throw new UpstreamRadarError(
+            `上游条目 ${entry.entry_key} 的来源声明在预览后已再次变化，请刷新对账后再确认。`,
+            'DECLARATION_CHANGED_SINCE_PREVIEW',
+            409
+          );
+        }
+        if ((hasSameKeyDrift || hasOrphanedOrderDrift) && !pair.expectedDeclarationFingerprint) {
+          throw new UpstreamRadarError(
+            `上游条目 ${entry.entry_key} 检测到来源声明变化，必须携带当前预览的声明指纹进行人工二次确认。`,
+            'DECLARATION_CONFIRMATION_REQUIRED',
+            409
+          );
+        }
+
+        const buildSourceWorkMetadataJson = (existingRaw?: string | null): string => {
+          let baseObj: Record<string, unknown> = {};
+          if (existingRaw) {
+            try {
+              const parsedMeta = JSON.parse(existingRaw);
+              if (parsedMeta && typeof parsedMeta === 'object' && !Array.isArray(parsedMeta)) {
+                baseObj = parsedMeta as Record<string, unknown>;
+              }
+            } catch {
+              baseObj = {};
+            }
+          }
+          return JSON.stringify({
+            ...baseObj,
+            orderCollision: entry.order_collision === 1,
+            fromSnapshotEntryId: entry.id,
+            declaredImages: currentDecl.declaredImages,
+            declaredVideos: currentDecl.declaredVideos,
+            declaredBytes: currentDecl.declaredBytes,
+            declarationFingerprint: currentDecl.fingerprint
+          });
+        };
+
         let sourceWorkId: number;
         if (existingSw) {
           sourceWorkId = existingSw.id;
-          if (existingSw.is_active !== 1) {
+          if (hasSameKeyDrift) {
+            // Update source_work declaration WITHOUT revoking historical decisions/fulfillments;
+            // sourceVersionSql(s) changes so fulfillmentValidSql(s) becomes 0 and step 5 appends a new accept_version.
+            this.db
+              .prepare(
+                `UPDATE archive_catalog_source_works
+                 SET source_order = ?, source_order_label = ?, source_title = ?, raw_title = ?,
+                     media_summary = ?, metadata_json = ?, is_active = 1, last_seen_at = ?
+                 WHERE id = ?`
+              )
+              .run(
+                entry.source_order,
+                entry.source_order_label,
+                entry.clean_title,
+                entry.raw_title,
+                entry.media_summary,
+                buildSourceWorkMetadataJson(existingSw.metadata_json),
+                now,
+                sourceWorkId
+              );
+            const refreshed = this.db
+              .prepare(`SELECT ${fulfillmentValidSql('s')} AS fulfilled FROM archive_catalog_source_works s WHERE s.id = ?`)
+              .get(sourceWorkId) as { fulfilled: number };
+            existingSw = { ...existingSw, is_active: 1, fulfilled: refreshed.fulfilled };
+          } else if (existingSw.is_active !== 1) {
             this.db
               .prepare('UPDATE archive_catalog_source_works SET is_active = 1, last_seen_at = ? WHERE id = ?')
               .run(now, sourceWorkId);
@@ -5630,15 +6501,24 @@ export class UpstreamRadarService {
               entry.clean_title,
               entry.raw_title,
               entry.media_summary,
-              JSON.stringify({
-                orderCollision: entry.order_collision === 1,
-                fromSnapshotEntryId: entry.id
-              }),
+              buildSourceWorkMetadataJson(null),
               entry.first_seen_at,
               now
             );
           sourceWorkId = Number(insertedSw.lastInsertRowid);
-          existingSw = { id: sourceWorkId, work_id: workId, is_active: 1, fulfilled: 0 };
+          existingSw = {
+            id: sourceWorkId,
+            work_id: workId,
+            source_work_id: entry.entry_key,
+            source_order: entry.source_order,
+            source_order_label: entry.source_order_label,
+            source_title: entry.clean_title,
+            raw_title: entry.raw_title,
+            media_summary: entry.media_summary,
+            metadata_json: buildSourceWorkMetadataJson(null),
+            is_active: 1,
+            fulfilled: 0
+          };
         }
 
         // P1-3: Bind source explicitly to workId only when not already actively bound to workId;

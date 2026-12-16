@@ -231,6 +231,15 @@
         </RouterLink>
       </div>
 
+      <div
+        v-if="saveSmartCollectionError"
+        class="explore-view__smart-notice explore-view__smart-notice--error"
+        role="alert"
+        data-test="explore-smart-collection-error"
+      >
+        <span>{{ saveSmartCollectionError }}</span>
+      </div>
+
       <section
         v-if="appStore.isLibraryUnavailable"
         class="explore-view__message-card max-w-[35rem]"
@@ -506,6 +515,8 @@ const smartCollectionModalOpen = ref(false);
 const smartCollectionInitialFilter = ref<SmartCollectionFilter | null>(null);
 const smartCollectionInitialName = ref('');
 const savedSmartCollectionNotice = ref<{ slug: string; name: string } | null>(null);
+const saveSmartCollectionError = ref<string | null>(null);
+let openSmartModalSeq = 0;
 const activeSearchTab = ref<SearchTab>(
   searchQuery.value.trim().length > 0 && !hasActiveExploreFilters(discoveryFilters.value)
     ? parseSearchTab(route.query.tab)
@@ -949,19 +960,61 @@ async function clearRecentSearches() {
 function clearDiscoveryFilters() {
   discoveryFilters.value = {};
   savedSmartCollectionNotice.value = null;
+  saveSmartCollectionError.value = null;
 }
+
+watch(discoveryFilterKey, () => {
+  saveSmartCollectionError.value = null;
+});
 
 async function openSaveSmartCollectionModal() {
   if (!authStore.isAdmin) return;
+  const seq = ++openSmartModalSeq;
   savedSmartCollectionNotice.value = null;
+  saveSmartCollectionError.value = null;
+
+  const hasTagConditions =
+    (discoveryFilters.value.tags?.length ?? 0) > 0 ||
+    (discoveryFilters.value.tagExclude?.length ?? 0) > 0;
+
   await workTagsStore.ensureLoaded();
-  const { filter, suggestedName } = buildSmartCollectionFilterFromExplore(
+  if (seq !== openSmartModalSeq || !authStore.isAdmin || !isExploreRouteActive()) return;
+
+  let built = buildSmartCollectionFilterFromExplore(
     discoveryFilters.value,
     workTagsStore.bySlug,
     authStore.isAdmin
   );
-  smartCollectionInitialFilter.value = filter;
-  smartCollectionInitialName.value = suggestedName;
+  if (
+    hasTagConditions &&
+    (!workTagsStore.loaded ||
+      built.unresolvedIncludeSlugs.length > 0 ||
+      built.unresolvedExcludeSlugs.length > 0)
+  ) {
+    await workTagsStore.ensureLoaded(true);
+    if (seq !== openSmartModalSeq || !authStore.isAdmin || !isExploreRouteActive()) return;
+    built = buildSmartCollectionFilterFromExplore(
+      discoveryFilters.value,
+      workTagsStore.bySlug,
+      authStore.isAdmin
+    );
+  }
+
+  if (hasTagConditions && !workTagsStore.loaded) {
+    saveSmartCollectionError.value = t('smartCollections.saveBlockedDictError');
+    return;
+  }
+
+  const missingSlugs = [...built.unresolvedIncludeSlugs, ...built.unresolvedExcludeSlugs];
+  if (missingSlugs.length > 0) {
+    saveSmartCollectionError.value = t('smartCollections.saveBlockedUnresolvedTags', {
+      tags: missingSlugs.join(', ')
+    });
+    return;
+  }
+
+  smartCollectionInitialFilter.value = built.filter;
+  smartCollectionInitialName.value = built.suggestedName;
   smartCollectionModalOpen.value = true;
 }
 
@@ -1421,6 +1474,12 @@ function parseDiscoveryFiltersFromRoute(
   color: var(--text);
   font-size: 0.86rem;
   font-weight: 600;
+}
+
+.explore-view__smart-notice--error {
+  border-color: var(--status-danger-border);
+  background: var(--status-danger-bg);
+  color: var(--status-danger-strong);
 }
 
 .explore-view__smart-notice-link {

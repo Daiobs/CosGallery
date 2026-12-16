@@ -3,6 +3,11 @@ import type { DatabaseSync } from 'node:sqlite';
 import { sanitizeArchiveDirectoryName } from './archive-download-task-service.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { preserveDownloadStagedAt } from './archive-download-activity.js';
+import {
+  localWorkHasAnyLinkedPostSql,
+  localWorkHasUsableIndexedMediaSql
+} from './archive-local-fulfillment-service.js';
+import { tableExists } from '../db/schema-compat.js';
 import { parseWorkTitle } from '../utils/work-title.js';
 import { isWorkTitleCandidate } from '../utils/work-title-candidate.js';
 import {
@@ -42,6 +47,15 @@ type LocalWorkRow = {
   folder_name: string;
   relative_path: string;
   work_id: number | null;
+  post_id: number | null;
+  image_count: number;
+  video_count: number;
+  match_status: string;
+  identity_policy: string;
+  provenance_json: string | null;
+  folder_match_status: string;
+  has_any_linked_post: number;
+  has_usable_indexed_media: number;
   linked_source_work_id: number | null;
 };
 
@@ -101,6 +115,8 @@ export type CostuanNumberingReconciliationPlan = {
     downloadTasksToIngest: number;
     downloadTasksToCreate: number;
     downloadTasksSkipped: number;
+    writeGuardIssues?: number;
+    preservedManualTitles?: number;
     blockingIssues: number;
   };
   collections: Array<{
@@ -170,6 +186,14 @@ export type CostuanNumberingReconciliationPlan = {
     creatorName: string;
     sourceWorkId: string;
     numberingKey: string;
+    reason: string;
+  }>;
+  writeGuardIssues?: Array<{
+    creatorName: string;
+    kind: 'source_work_update' | 'source_work_add' | 'local_link' | 'download_task';
+    sourceWorkId?: string;
+    localWorkId?: number;
+    taskId?: number;
     reason: string;
   }>;
   collectionMetadataUpdates: Array<{ collectionId: number; metadataJson: string }>;
@@ -286,11 +310,92 @@ export class CostuanNumberingReconciliationService {
     const sourceWorksToUpdate: CostuanNumberingReconciliationPlan['sourceWorksToUpdate'] = [];
     const collectionMetadataUpdates: CostuanNumberingReconciliationPlan['collectionMetadataUpdates'] = [];
     const existingSourceNumberingConflicts: CostuanNumberingReconciliationPlan['numberingConflicts'] = [];
+    const writeGuardIssues: NonNullable<CostuanNumberingReconciliationPlan['writeGuardIssues']> = [];
+    const reviewReuseLocalWorkIds = new Set<number>();
+    const reviewReuseSourceKeys = new Set<string>();
+    let preservedManualTitles = 0;
     const simulated: SimulatedSourceWork[] = [];
     const collectionSummaries: CostuanNumberingReconciliationPlan['collections'] = [];
 
+    const hasFulfillmentsTable = tableExists(this.database, 'archive_catalog_local_fulfillments');
+    const hasDecisionsTable = tableExists(this.database, 'archive_catalog_work_decisions');
+    const hasBindingsTable = tableExists(this.database, 'archive_catalog_source_bindings');
+    const hasRemovalsTable = tableExists(this.database, 'work_removals');
+    const hasIngestJobsTable = tableExists(this.database, 'local_ingest_jobs');
+
+    const workTitlePolicyById = new Map<number, { displayTitle: string; titlePolicy: string; primaryLocalWorkId: number | null }>();
+    for (const row of this.database
+      .prepare('SELECT id, display_title, title_policy, primary_local_work_id FROM archive_catalog_works')
+      .all() as Array<{ id: number; display_title: string; title_policy: string; primary_local_work_id: number | null }>) {
+      workTitlePolicyById.set(Number(row.id), {
+        displayTitle: row.display_title,
+        titlePolicy: row.title_policy,
+        primaryLocalWorkId: row.primary_local_work_id
+      });
+    }
+    const removedWorkIds = new Set<number>(
+      hasRemovalsTable
+        ? (this.database.prepare('SELECT work_id FROM work_removals').all() as Array<{ work_id: number }>).map((r) => Number(r.work_id))
+        : []
+    );
+    const fulfillmentHeldSourceIds = new Set<number>(
+      hasFulfillmentsTable
+        ? (this.database
+            .prepare("SELECT DISTINCT source_work_id FROM archive_catalog_local_fulfillments WHERE state IN ('active', 'revoked')")
+            .all() as Array<{ source_work_id: number }>).map((r) => Number(r.source_work_id))
+        : []
+    );
+    const decisionHeldSourceIds = new Set<number>(
+      hasDecisionsTable
+        ? (this.database
+            .prepare('SELECT DISTINCT source_work_id FROM archive_catalog_work_decisions WHERE source_work_id IS NOT NULL')
+            .all() as Array<{ source_work_id: number }>).map((r) => Number(r.source_work_id))
+        : []
+    );
+    const decisionHeldLocalWorkIds = new Set<number>(
+      hasDecisionsTable
+        ? (this.database
+            .prepare('SELECT DISTINCT local_work_id FROM archive_catalog_work_decisions WHERE local_work_id IS NOT NULL')
+            .all() as Array<{ local_work_id: number }>).map((r) => Number(r.local_work_id))
+        : []
+    );
+    const bindingKeys = new Set<string>(
+      hasBindingsTable
+        ? (this.database
+            .prepare('SELECT collection_id, source_work_id FROM archive_catalog_source_bindings')
+            .all() as Array<{ collection_id: number; source_work_id: string }>).map(
+            (r) => `${r.collection_id}:${r.source_work_id}`
+          )
+        : []
+    );
+    const activeIngestSourceWorkIds = new Set<number>(
+      hasIngestJobsTable
+        ? (this.database
+            .prepare(
+              `SELECT DISTINCT source_work_id
+               FROM local_ingest_jobs
+               WHERE source_work_id IS NOT NULL
+                 AND (status IN ('queued', 'running', 'reconciling', 'awaiting_review') OR claim_token IS NOT NULL)`
+            )
+            .all() as Array<{ source_work_id: number }>).map((r) => Number(r.source_work_id))
+        : []
+    );
+
     for (const collection of collections) {
       const metadata = parseJsonObject(collection.metadata_json);
+      const localSourceReuse = Array.isArray(metadata.localSourceReuse)
+        ? (metadata.localSourceReuse as Array<Record<string, unknown>>)
+        : [];
+      for (const entry of localSourceReuse) {
+        if (entry && typeof entry === 'object' && entry.status === 'review') {
+          if (typeof entry.localWorkId === 'number' && Number.isInteger(entry.localWorkId)) {
+            reviewReuseLocalWorkIds.add(entry.localWorkId);
+          }
+          if (typeof entry.sourceWorkId === 'string' && entry.sourceWorkId.trim()) {
+            reviewReuseSourceKeys.add(`${collection.collection_id}:${entry.sourceWorkId.trim()}`);
+          }
+        }
+      }
       const mergedWorks = mergeCostuanDirectoryWorks(
         parseMetadataWorks(metadata),
         collection.raw_directory_text
@@ -349,27 +454,76 @@ export class CostuanNumberingReconciliationService {
         };
         simulated.push(candidate);
         if (!existing) {
-          sourceWorksToAdd.push({
-            creatorName: collection.creator_name,
-            collectionId: collection.collection_id,
-            sourceWorkId,
-            numberingKey,
-            title: work.label
-          });
+          if (bindingKeys.has(`${collection.collection_id}:${sourceWorkId}`)) {
+            writeGuardIssues.push({
+              creatorName: collection.creator_name,
+              kind: 'source_work_add',
+              sourceWorkId,
+              reason: 'explicit-source-binding-exists-for-new-source-work'
+            });
+          } else {
+            sourceWorksToAdd.push({
+              creatorName: collection.creator_name,
+              collectionId: collection.collection_id,
+              sourceWorkId,
+              numberingKey,
+              title: work.label
+            });
+          }
         } else if (sourceNeedsUpdate(existing, candidate)) {
-          sourceWorksToUpdate.push({
-            creatorName: collection.creator_name,
-            collectionId: collection.collection_id,
-            sourceWorkDatabaseId: existing.id,
-            sourceWorkId,
-            numberingKey,
-            title: work.label
-          });
+          const workMeta = workTitlePolicyById.get(existing.work_id);
+          if (removedWorkIds.has(existing.work_id)) {
+            writeGuardIssues.push({
+              creatorName: collection.creator_name,
+              kind: 'source_work_update',
+              sourceWorkId,
+              reason: 'target-work-is-removed'
+            });
+          } else if (
+            fulfillmentHeldSourceIds.has(existing.id) ||
+            decisionHeldSourceIds.has(existing.id)
+          ) {
+            writeGuardIssues.push({
+              creatorName: collection.creator_name,
+              kind: 'source_work_update',
+              sourceWorkId,
+              reason: 'explicit-version-decision-blocks-source-overwrite'
+            });
+          } else if (
+            existing.source_work_id !== candidate.sourceWorkId &&
+            bindingKeys.has(`${collection.collection_id}:${existing.source_work_id}`)
+          ) {
+            writeGuardIssues.push({
+              creatorName: collection.creator_name,
+              kind: 'source_work_update',
+              sourceWorkId,
+              reason: 'explicit-source-binding-blocks-source-id-rename'
+            });
+          } else {
+            if (workMeta && workMeta.titlePolicy === 'manual' && workMeta.displayTitle !== candidate.title) {
+              preservedManualTitles += 1;
+            }
+            sourceWorksToUpdate.push({
+              creatorName: collection.creator_name,
+              collectionId: collection.collection_id,
+              sourceWorkDatabaseId: existing.id,
+              sourceWorkId,
+              numberingKey,
+              title: work.label
+            });
+          }
         }
       }
     }
 
     const creatorIds = [...new Set(collections.map((collection) => collection.creator_id))];
+    const hasPostsTable = tableExists(this.database, 'posts') && tableExists(this.database, 'folders');
+    const linkedPostExpr = hasPostsTable
+      ? `CASE WHEN ${localWorkHasAnyLinkedPostSql('local_works', 'local_folders')} THEN 1 ELSE 0 END`
+      : '0';
+    const usableIndexedExpr = hasPostsTable
+      ? `CASE WHEN ${localWorkHasUsableIndexedMediaSql('local_works', 'local_folders')} THEN 1 ELSE 0 END`
+      : '0';
     const localWorks = creatorIds.length === 0
       ? []
       : this.database.prepare(
@@ -379,6 +533,15 @@ export class CostuanNumberingReconciliationService {
                 local_works.folder_name,
                 local_works.relative_path,
                 local_works.work_id,
+                local_works.post_id,
+                local_works.image_count,
+                local_works.video_count,
+                local_works.match_status,
+                local_works.identity_policy,
+                local_works.provenance_json,
+                local_folders.match_status AS folder_match_status,
+                ${linkedPostExpr} AS has_any_linked_post,
+                ${usableIndexedExpr} AS has_usable_indexed_media,
                 linked_source.id AS linked_source_work_id
          FROM archive_catalog_local_works local_works
          JOIN archive_catalog_local_creator_folders local_folders
@@ -393,6 +556,13 @@ export class CostuanNumberingReconciliationService {
            AND local_folders.creator_id IN (${creatorIds.map(() => '?').join(', ')})
          ORDER BY creators.id, local_works.id`
       ).all(...creatorIds) as LocalWorkRow[];
+
+    const activeLocalCountByWorkId = new Map<number, number>();
+    for (const row of localWorks) {
+      if (row.work_id !== null) {
+        activeLocalCountByWorkId.set(row.work_id, (activeLocalCountByWorkId.get(row.work_id) ?? 0) + 1);
+      }
+    }
 
     const numberingConflicts: CostuanNumberingReconciliationPlan['numberingConflicts'] = [
       ...existingSourceNumberingConflicts
@@ -449,6 +619,104 @@ export class CostuanNumberingReconciliationService {
         });
         continue;
       }
+
+      const provenance = parseJsonObject(localWork.provenance_json);
+      const hasSourceTitleReview = provenance.sourceTitleReview !== undefined && provenance.sourceTitleReview !== null;
+      const numberingForHold = parseCostuanNumbering(localWork.folder_name);
+      const holdCandidateSources = () => {
+        const names = namesByCreator.get(localWork.creator_id) ?? [localWork.creator_name];
+        const title = parseWorkTitle(localWork.folder_name, names);
+        const byNum = numberingForHold ? (byCreatorAndNumbering.get(`${localWork.creator_id}:${numberingForHold.key}`) ?? []) : [];
+        const byTit = title.exactKey ? (byCreatorAndTitle.get(`${localWork.creator_id}:${title.exactKey}`) ?? []) : [];
+        for (const candidate of [...byNum, ...byTit]) reviewSourceStableIds.add(candidate.stableId);
+      };
+
+      // §4.3 Write guards on unlinked local directories:
+      // never blindly link directories that are under review, manual/local-only, in unmatched creator folders,
+      // lacking usable media (empty / attachment-only / all-trashed linked post), or carrying manual work decisions.
+      if (
+        localWork.folder_match_status !== 'matched' ||
+        localWork.match_status === 'ambiguous' ||
+        hasSourceTitleReview ||
+        reviewReuseLocalWorkIds.has(localWork.id)
+      ) {
+        holdCandidateSources();
+        unresolvedLocalWorks.push({
+          creatorName: localWork.creator_name,
+          localWorkId: localWork.id,
+          localFolder: localWork.folder_name,
+          numberingKey: numberingForHold?.key ?? null,
+          reason: 'local-work-under-review-blocks-automatic-link'
+        });
+        continue;
+      }
+      if (
+        localWork.identity_policy === 'local_only' ||
+        localWork.identity_policy === 'manual' ||
+        decisionHeldLocalWorkIds.has(localWork.id)
+      ) {
+        holdCandidateSources();
+        unresolvedLocalWorks.push({
+          creatorName: localWork.creator_name,
+          localWorkId: localWork.id,
+          localFolder: localWork.folder_name,
+          numberingKey: numberingForHold?.key ?? null,
+          reason: 'manual-identity-or-decision-blocks-automatic-link'
+        });
+        continue;
+      }
+      if ((localWork.image_count ?? 0) + (localWork.video_count ?? 0) <= 0) {
+        holdCandidateSources();
+        unresolvedLocalWorks.push({
+          creatorName: localWork.creator_name,
+          localWorkId: localWork.id,
+          localFolder: localWork.folder_name,
+          numberingKey: numberingForHold?.key ?? null,
+          reason: 'empty-directory-lacks-usable-media'
+        });
+        continue;
+      }
+      if (
+        (localWork.post_id !== null || localWork.has_any_linked_post === 1) &&
+        localWork.has_usable_indexed_media !== 1
+      ) {
+        holdCandidateSources();
+        unresolvedLocalWorks.push({
+          creatorName: localWork.creator_name,
+          localWorkId: localWork.id,
+          localFolder: localWork.folder_name,
+          numberingKey: numberingForHold?.key ?? null,
+          reason: 'linked-post-lacks-usable-indexed-media'
+        });
+        continue;
+      }
+
+      const checkTargetCandidateGuards = (candidate: SimulatedSourceWork): string | null => {
+        if (reviewReuseSourceKeys.has(candidate.stableId)) {
+          return 'source-under-review-blocks-automatic-link';
+        }
+        if (candidate.databaseId !== null) {
+          if (fulfillmentHeldSourceIds.has(candidate.databaseId) || decisionHeldSourceIds.has(candidate.databaseId)) {
+            return 'explicit-version-decision-blocks-automatic-link';
+          }
+          if (activeIngestSourceWorkIds.has(candidate.databaseId)) {
+            return 'active-local-ingest-job-blocks-automatic-link';
+          }
+        }
+        if (candidate.workId !== null) {
+          if (removedWorkIds.has(candidate.workId)) {
+            return 'target-work-is-removed';
+          }
+          const workMeta = workTitlePolicyById.get(candidate.workId);
+          if (workMeta?.primaryLocalWorkId !== null && workMeta?.primaryLocalWorkId !== undefined) {
+            return 'target-work-already-has-explicit-primary';
+          }
+          if ((activeLocalCountByWorkId.get(candidate.workId) ?? 0) > 0) {
+            return 'target-work-already-has-active-local-copy';
+          }
+        }
+        return null;
+      };
       const numbering = parseCostuanNumbering(localWork.folder_name);
       const creatorNames = namesByCreator.get(localWork.creator_id) ?? [localWork.creator_name];
       const localTitle = parseWorkTitle(localWork.folder_name, creatorNames);
@@ -485,6 +753,18 @@ export class CostuanNumberingReconciliationService {
           continue;
         }
         const candidate = titleCandidates[0];
+        const guardReason = checkTargetCandidateGuards(candidate);
+        if (guardReason) {
+          reviewSourceStableIds.add(candidate.stableId);
+          writeGuardIssues.push({
+            creatorName: localWork.creator_name,
+            kind: 'local_link',
+            localWorkId: localWork.id,
+            sourceWorkId: candidate.sourceWorkId,
+            reason: guardReason
+          });
+          continue;
+        }
         if (claimedSourceStableIds.has(candidate.stableId)) {
           numberingConflicts.push({
             creatorName: localWork.creator_name,
@@ -552,6 +832,18 @@ export class CostuanNumberingReconciliationService {
         continue;
       }
       const candidate = compatible[0];
+      const guardReason = checkTargetCandidateGuards(candidate);
+      if (guardReason) {
+        reviewSourceStableIds.add(candidate.stableId);
+        writeGuardIssues.push({
+          creatorName: localWork.creator_name,
+          kind: 'local_link',
+          localWorkId: localWork.id,
+          sourceWorkId: candidate.sourceWorkId,
+          reason: guardReason
+        });
+        continue;
+      }
       if (claimedSourceStableIds.has(candidate.stableId)) {
         numberingConflicts.push({
           creatorName: localWork.creator_name,
@@ -579,10 +871,16 @@ export class CostuanNumberingReconciliationService {
     const existingTasks = sourceIds.length === 0
       ? []
       : this.database.prepare(
-        `SELECT id, source_work_id, status
+        `SELECT id, source_work_id, status, claimed_by, claimed_at
          FROM archive_catalog_download_tasks
          WHERE source_work_id IN (${sourceIds.map(() => '?').join(', ')})`
-      ).all(...sourceIds) as Array<{ id: number; source_work_id: number; status: string }>;
+      ).all(...sourceIds) as Array<{
+        id: number;
+        source_work_id: number;
+        status: string;
+        claimed_by: string | null;
+        claimed_at: string | null;
+      }>;
     const taskBySourceDatabaseId = new Map(existingTasks.map((task) => [task.source_work_id, task]));
     const downloadTasksToIngest: CostuanNumberingReconciliationPlan['downloadTasksToIngest'] = [];
     for (const link of localLinksToCreate) {
@@ -591,9 +889,25 @@ export class CostuanNumberingReconciliationService {
       );
       if (!source?.databaseId) continue;
       const task = taskBySourceDatabaseId.get(source.databaseId);
-      if (task && !['ingested', 'cancelled'].includes(task.status)) {
-        downloadTasksToIngest.push({ taskId: task.id, creatorName: link.creatorName, sourceWorkId: link.sourceWorkId });
+      if (!task || ['ingested', 'cancelled'].includes(task.status)) continue;
+      // §4.3: Never stomp active/claimed/downloading/downloaded tasks or clear live claim info.
+      const isActivelyClaimedOrDownloading =
+        task.status === 'claimed' ||
+        task.status === 'downloading' ||
+        task.status === 'downloaded' ||
+        activeIngestSourceWorkIds.has(source.databaseId) ||
+        (task.status !== 'staged' && (task.claimed_by !== null || task.claimed_at !== null));
+      if (isActivelyClaimedOrDownloading) {
+        writeGuardIssues.push({
+          creatorName: link.creatorName,
+          kind: 'download_task',
+          sourceWorkId: link.sourceWorkId,
+          taskId: task.id,
+          reason: `active-or-claimed-download-task-status:${task.status}`
+        });
+        continue;
       }
+      downloadTasksToIngest.push({ taskId: task.id, creatorName: link.creatorName, sourceWorkId: link.sourceWorkId });
     }
 
     const latestTargetRoot = (this.database.prepare(
@@ -652,7 +966,11 @@ export class CostuanNumberingReconciliationService {
          )`
     ).get(...creatorIds) as { count: number };
     const missingAfter = simulated.filter((source) => !claimedSourceStableIds.has(source.stableId)).length;
-    const blockingIssues = numberingConflicts.length + titleConflicts.length + unresolvedLocalWorks.length;
+    const blockingIssues =
+      numberingConflicts.length +
+      titleConflicts.length +
+      unresolvedLocalWorks.length +
+      writeGuardIssues.length;
 
     return {
       generatedAt: new Date().toISOString(),
@@ -672,6 +990,8 @@ export class CostuanNumberingReconciliationService {
         downloadTasksToIngest: downloadTasksToIngest.length,
         downloadTasksToCreate: downloadTasksToCreate.length,
         downloadTasksSkipped: downloadTasksSkipped.length,
+        writeGuardIssues: writeGuardIssues.length,
+        preservedManualTitles,
         blockingIssues
       },
       collections: collectionSummaries,
@@ -684,6 +1004,7 @@ export class CostuanNumberingReconciliationService {
       downloadTasksToIngest,
       downloadTasksToCreate,
       downloadTasksSkipped,
+      writeGuardIssues,
       collectionMetadataUpdates
     };
   }
@@ -712,7 +1033,9 @@ export class CostuanNumberingReconciliationService {
           `SELECT work_id FROM archive_catalog_source_works WHERE id = ?`
         ).get(update.sourceWorkDatabaseId) as { work_id: number };
         this.database.prepare(
-          `UPDATE archive_catalog_works SET display_title = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`
+          `UPDATE archive_catalog_works
+           SET display_title = ?, updated_at = CURRENT_TIMESTAMP
+           WHERE id = ? AND title_policy = 'auto'`
         ).run(source.title, existing.work_id);
         this.database.prepare(
           `UPDATE archive_catalog_source_works SET
@@ -770,7 +1093,12 @@ export class CostuanNumberingReconciliationService {
           `UPDATE archive_catalog_local_works SET
              work_id = ?, parsed_source_order = ?, match_status = 'matched',
              match_method = ?, updated_at = CURRENT_TIMESTAMP
-           WHERE id = ? AND is_active = 1 AND work_id IS NULL`
+           WHERE id = ?
+             AND is_active = 1
+             AND work_id IS NULL
+             AND match_status = 'unmatched'
+             AND identity_policy = 'auto'
+             AND (image_count + video_count) > 0`
         ).run(source.work_id, link.order, link.matchMethod, link.localWorkId);
         if (linkResult.changes !== 1) {
           throw new Error(`Local work ${link.localWorkId} changed after dry-run; reconciliation aborted`);
@@ -779,13 +1107,20 @@ export class CostuanNumberingReconciliationService {
 
       for (const task of before.downloadTasksToIngest) {
         preserveDownloadStagedAt(this.database, { taskId: task.taskId });
-        this.database.prepare(
+        const taskResult = this.database.prepare(
           `UPDATE archive_catalog_download_tasks SET
              status = 'ingested', completed_at = COALESCE(completed_at, ?),
              claimed_by = NULL, claimed_at = NULL, last_error = NULL,
              updated_at = ?
-           WHERE id = ? AND status NOT IN ('ingested', 'cancelled')`
+           WHERE id = ?
+             AND (
+               status = 'staged'
+               OR (status IN ('pending', 'failed') AND claimed_by IS NULL AND claimed_at IS NULL)
+             )`
         ).run(timestamp, timestamp, task.taskId);
+        if (taskResult.changes !== 1) {
+          throw new Error(`Download task ${task.taskId} became active/claimed after dry-run; reconciliation aborted`);
+        }
       }
 
       for (const task of before.downloadTasksToCreate) {

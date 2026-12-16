@@ -157,6 +157,7 @@ export function previewAutoTagWorks(payload: {
   creatorIds?: number[];
   workIds?: number[];
   namespaces?: WorkTagNamespace[];
+  scope?: 'all';
   sampleLimit?: number;
 } = {}) {
   return requestJson<AutoTagPreviewResult>('/api/admin/work-tags/auto-tag/preview', {
@@ -170,6 +171,7 @@ export function executeAutoTagWorks(payload: {
   creatorIds?: number[];
   workIds?: number[];
   namespaces?: WorkTagNamespace[];
+  scope?: 'all';
 } = {}) {
   return requestJson<AutoTagExecuteResult>('/api/admin/work-tags/auto-tag/execute', {
     method: 'POST',
@@ -181,8 +183,9 @@ export function executeAutoTagWorks(payload: {
 export function clearAutoTaggedWorks(payload: {
   creatorIds?: number[];
   tagIds?: number[];
+  scope?: 'all';
   includeRejected?: boolean;
-} = {}) {
+}) {
   return requestJson<AutoTagClearResult>('/api/admin/work-tags/auto-tag/clear', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

@@ -599,7 +599,15 @@ export function buildVisibleWorkPostProjection(db: DatabaseSync): VisibleWorkPos
       continue;
     }
     const postFolderId = Number(post.folderId);
-    if (!normalFolderVolumeById.has(postFolderId)) {
+    if (
+      !normalFolderVolumeById.has(postFolderId) ||
+      localFolder.galleryFolderId !== postFolderId ||
+      ambiguousFolderIds.has(postFolderId)
+    ) {
+      continue;
+    }
+    const postFolderVolumeId = normalFolderVolumeById.get(postFolderId) ?? null;
+    if (support.hasVolumeId && localFolder.volumeId !== postFolderVolumeId) {
       continue;
     }
     ingestMatch(
@@ -635,7 +643,6 @@ export function buildVisibleWorkPostProjection(db: DatabaseSync): VisibleWorkPos
       const cf = localFolderById.get(Number(raw.localCreatorFolderId));
       if (
         !cf ||
-        cf.matchStatus !== 'matched' ||
         cf.galleryFolderId === null ||
         !legacyGalleryFolderIds.has(cf.galleryFolderId) ||
         cf.normalizedFolderPath === ''

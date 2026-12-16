@@ -240,18 +240,25 @@ function retryFailedLoad() {
 
 async function handleSaved(saved: SmartCollectionSummary) {
   editorOpen.value = false;
+  if (saved.slug !== props.slug) {
+    return;
+  }
   collection.value = saved;
   await loadPage(1, true);
 }
 
 async function handleDelete() {
   if (!collection.value || deleting.value) return;
+  const targetSlug = props.slug;
+  const targetId = collection.value.id;
   deleting.value = true;
   actionError.value = null;
   try {
-    await smartCollectionsStore.deleteCollection(collection.value.id);
+    await smartCollectionsStore.deleteCollection(targetId);
+    if (props.slug !== targetSlug) return;
     await router.push('/smart-collections');
   } catch (error) {
+    if (props.slug !== targetSlug) return;
     actionError.value = error instanceof Error ? error.message : t('smartCollections.actionError');
     deleting.value = false;
   }
@@ -260,9 +267,13 @@ async function handleDelete() {
 watch(
   () => props.slug,
   () => {
+    editorOpen.value = false;
     collection.value = null;
     lastFailedLoad.value = null;
+    loadError.value = null;
     confirmingDelete.value = false;
+    deleting.value = false;
+    actionError.value = null;
     void loadPage(1, true);
   }
 );

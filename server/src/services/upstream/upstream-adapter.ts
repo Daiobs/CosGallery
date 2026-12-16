@@ -51,6 +51,14 @@ export interface UpstreamFetchPostsResult {
   resolvedDomain: string;
   maxModifiedGmt: string | null;
   pagesFetched: number;
+  /** Subscribed post IDs discovered via incremental modified_after headers that required a Stage B full-content fetch. */
+  discoveredPostIds?: number[];
+  /** Requested Stage B full-fetch post IDs absent from the upstream response (must be reported missing, never unchanged). */
+  missingFullPostIds?: number[];
+  /** True when incremental modified_after pagination reached MAX_MODIFIED_PAGES without proving EOF. */
+  incrementalTruncated?: boolean;
+  /** True only when incremental pagination was complete and every requested Stage B post was returned. */
+  isComplete?: boolean;
 }
 
 /**

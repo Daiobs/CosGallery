@@ -2054,6 +2054,8 @@
     "detailEmptyDescription": "Ninguna obra visible cumple actualmente las reglas de esta colección inteligente.",
     "savedFromExploreNotice": "Filtro actual guardado como colección inteligente «{name}».",
     "viewSmartCollection": "Abrir colección inteligente",
+    "saveBlockedDictError": "No se pudo cargar el diccionario de etiquetas. Reintenta antes de guardar para no perder filtros de etiquetas.",
+    "saveBlockedUnresolvedTags": "No se puede guardar como colección inteligente: condiciones de etiqueta no reconocidas ({tags}). Quítalas o corrígelas antes de guardar para no ampliar la regla.",
     "editor": {
       "createTitle": "Nueva colección inteligente",
       "editTitle": "Editar colección inteligente",
@@ -2079,7 +2081,9 @@
       "bucketExcludeShort": "No",
       "creatorsTitle": "Limitar a creadores específicos (opcional)",
       "creatorSearchPlaceholder": "Buscar creadores por nombre...",
-      "createConfirm": "Crear colección inteligente"
+      "createConfirm": "Crear colección inteligente",
+      "unresolvedTagsError": "Algunas etiquetas referenciadas ya no existen ({tags}). Quítalas antes de guardar.",
+      "targetChangedError": "La colección inteligente objetivo cambió durante la edición. Cierra y vuelve a abrir el editor."
     }
   }
 }

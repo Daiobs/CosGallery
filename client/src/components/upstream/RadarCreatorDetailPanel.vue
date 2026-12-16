@@ -189,6 +189,7 @@
             <option value="all">全部疑似已有</option>
             <option value="confirmable">仅可一键核销</option>
             <option value="ambiguous">仅需人工核对</option>
+            <option value="declaration_changed">仅来源声明变化</option>
             <option value="other_source">仅他源已登记</option>
           </select>
           <label class="inline-flex items-center gap-1 text-muted">
@@ -586,6 +587,13 @@
                 可一键核销
               </span>
               <span
+                v-else-if="entry.subKind === 'source_declaration_changed'"
+                class="rounded bg-amber-500/20 px-1.5 py-0.5 font-semibold text-amber-800 dark:text-amber-200"
+                :data-test="`declaration-changed-badge-${entry.entryId}`"
+              >
+                来源声明变化，待核对
+              </span>
+              <span
                 v-else-if="entry.subKind === 'other_source_only_match'"
                 class="rounded bg-blue-500/15 px-1.5 py-0.5 text-blue-700 dark:text-blue-300"
               >
@@ -595,6 +603,24 @@
             </div>
           </div>
           <div class="mt-1 text-[0.72rem] text-muted">{{ entry.reason }}</div>
+          <div
+            v-if="entry.declarationChange"
+            class="mt-1.5 rounded border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[0.7rem] text-amber-900 dark:text-amber-200"
+            :data-test="`declaration-change-diff-${entry.entryId}`"
+          >
+            <div>
+              原已签认（{{ entry.declarationChange.previousSourceWorkId }}）：{{ entry.declarationChange.previous.title }}
+              <template v-if="entry.declarationChange.previous.mediaSummary">
+                [{{ entry.declarationChange.previous.mediaSummary }}]
+              </template>
+            </div>
+            <div>
+              最新声明（{{ entry.entryKey }}）：{{ entry.declarationChange.current.title }}
+              <template v-if="entry.declarationChange.current.mediaSummary">
+                [{{ entry.declarationChange.current.mediaSummary }}]
+              </template>
+            </div>
+          </div>
           <div v-if="entry.candidates.length" class="mt-2 flex flex-wrap gap-2 text-[0.7rem] text-muted">
             <div
               v-for="cand in entry.candidates"
@@ -633,9 +659,15 @@
                 class="rounded bg-emerald-600/15 px-2 py-0.5 font-semibold text-emerald-700 hover:bg-emerald-600/25 dark:text-emerald-300"
                 :disabled="busy"
                 :data-test="`assign-candidate-${entry.entryId}-${cand.localWorkId}`"
-                @click="$emit('assign-single', { entryId: entry.entryId, localWorkId: cand.localWorkId })"
+                @click="
+                  $emit('assign-single', {
+                    entryId: entry.entryId,
+                    localWorkId: cand.localWorkId,
+                    ...(entry.declarationFingerprint ? { expectedDeclarationFingerprint: entry.declarationFingerprint } : {})
+                  })
+                "
               >
-                确认归属此本地作品
+                {{ entry.subKind === 'source_declaration_changed' ? '复核并确认归属此本地作品' : '确认归属此本地作品' }}
               </button>
             </div>
           </div>
@@ -768,7 +800,7 @@ const emit = defineEmits<{
   (e: 'unignore-all'): void;
   (e: 'confirm-legacy', items: Array<{ entryId: number; localWorkId: number }>): void;
   (e: 'confirm-manual-batch', items: Array<{ entryId: number; localWorkId: number }>): void;
-  (e: 'assign-single', payload: { entryId: number; localWorkId: number }): void;
+  (e: 'assign-single', payload: { entryId: number; localWorkId: number; expectedDeclarationFingerprint?: string }): void;
 }>();
 
 const activeBucketTab = ref<'netMissing' | 'likelyOwned' | 'confirmed' | 'ignored'>('netMissing');
@@ -776,7 +808,7 @@ const entrySearch = ref('');
 const entrySort = ref<'order_desc' | 'order_asc' | 'first_seen_desc'>('order_desc');
 const entryOnlyWithVideo = ref(false);
 const entryOnlyMediaCorroborated = ref(false);
-const likelyOwnedSubFilter = ref<'all' | 'confirmable' | 'ambiguous' | 'other_source'>('all');
+const likelyOwnedSubFilter = ref<'all' | 'confirmable' | 'ambiguous' | 'declaration_changed' | 'other_source'>('all');
 const entryPageSize = ref(30);
 const entryPage = ref(1);
 
@@ -862,6 +894,7 @@ const filteredBucketEntries = computed<ReconciledUpstreamEntry[]>(() => {
     if (activeBucketTab.value === 'likelyOwned') {
       if (likelyOwnedSubFilter.value === 'confirmable' && !entry.canOneClickConfirm) return false;
       if (likelyOwnedSubFilter.value === 'ambiguous' && (entry.canOneClickConfirm || entry.subKind === 'other_source_only_match')) return false;
+      if (likelyOwnedSubFilter.value === 'declaration_changed' && entry.subKind !== 'source_declaration_changed') return false;
       if (likelyOwnedSubFilter.value === 'other_source' && entry.subKind !== 'other_source_only_match') return false;
       if (entryOnlyMediaCorroborated.value && !entry.candidates.some((c) => Boolean(c.mediaCountCorroborated))) return false;
     }

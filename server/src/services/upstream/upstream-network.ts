@@ -8,6 +8,9 @@ export const DEFAULT_UPSTREAM_MAX_BYTES = 5 * 1024 * 1024;
 export const MAX_UPSTREAM_REDIRECT_HOPS = 3;
 
 export class UpstreamNetworkError extends Error {
+  readonly upstreamStatus?: number;
+  readonly upstreamErrorCode?: string;
+
   constructor(
     message: string,
     readonly code:
@@ -18,10 +21,13 @@ export class UpstreamNetworkError extends Error {
       | 'HTTP_ERROR'
       | 'NETWORK_ERROR'
       | 'SHUTTING_DOWN',
-    readonly status = 400
+    readonly status = 400,
+    details?: { upstreamStatus?: number; upstreamErrorCode?: string }
   ) {
     super(message);
     this.name = 'UpstreamNetworkError';
+    this.upstreamStatus = details?.upstreamStatus;
+    this.upstreamErrorCode = details?.upstreamErrorCode;
   }
 }
 
@@ -408,8 +414,26 @@ export async function fetchBoundedUpstreamText(
     }
 
     if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
-      throw new UpstreamNetworkError(`上游接口返回异常状态码 HTTP ${response.status}。`, 'HTTP_ERROR', 502);
+      let upstreamErrorCode: string | undefined;
+      if (response.status === 400) {
+        try {
+          const errText = await readBoundedText(response, 4096);
+          const parsedErr = JSON.parse(errText) as { code?: unknown };
+          if (typeof parsedErr?.code === 'string' && parsedErr.code.trim().length > 0) {
+            upstreamErrorCode = parsedErr.code.trim();
+          }
+        } catch {
+          // Ignore malformed or oversized 400 body; still fail closed with HTTP_ERROR.
+        }
+      } else {
+        await response.body?.cancel().catch(() => undefined);
+      }
+      throw new UpstreamNetworkError(
+        `上游接口返回异常状态码 HTTP ${response.status}。`,
+        'HTTP_ERROR',
+        502,
+        { upstreamStatus: response.status, upstreamErrorCode }
+      );
     }
 
     const bodyText = await readBoundedText(response, maxBytes);

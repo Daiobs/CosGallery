@@ -3248,4 +3248,161 @@ describe('UpstreamRadarView', () => {
     expect((wrapper.get('[data-test="feed-entry-check-7103"]').element as HTMLInputElement).checked).toBe(false);
     wrapper.unmount();
   });
+
+  it('Governance Stage 2 §5.2 & §5.3: renders declaration drift diff, excludes drifted rows from bulk manual select, forwards expectedDeclarationFingerprint, and surfaces truncated incremental sync notice', async () => {
+    localStorage.setItem('cosgallery:radar-view-mode', 'creators');
+    apiMocks.fetchCreatorReconciliation.mockResolvedValue({
+      source: 'ecytt',
+      subscriptionId: 1,
+      creatorId: 11,
+      creatorName: 'SynthAlpha',
+      localWorkCount: 10,
+      trackingGroup: 'owned',
+      sourceCollectionId: 'post:7001',
+      wpPostId: 7001,
+      collectionTitle: 'SynthAlpha 合集',
+      declaredWorkCount: 1,
+      collectionUrl: 'https://upstream-wp.example/7001.html',
+      lastModifiedGmt: '2026-12-16T08:00:00',
+      lastUpdateNote: null,
+      lastSyncedAt: '2026-12-16T08:00:00.000Z',
+      circuitBreakerTripped: false,
+      circuitBreakerReason: null,
+      counts: {
+        totalActiveEntries: 1,
+        confirmedSatisfied: 0,
+        likelyOwnedUnaccepted: 1,
+        likelyOwnedConfirmable: 0,
+        likelyOwnedOtherSourceOnly: 0,
+        likelyOwnedAmbiguous: 0,
+        likelyOwnedDeclarationChanged: 1,
+        netMissing: 0,
+        ignored: 0,
+        totalLegacyCostuanCoMigrations: 0
+      },
+      buckets: {
+        netMissing: [],
+        likelyOwnedUnaccepted: [
+          {
+            entryId: 8001,
+            entryKey: 'ord:10',
+            sourceOrder: 10,
+            sourceOrderLabel: 'NO.010',
+            rawTitle: 'NO.010 Spring Deluxe [65P2V-680MB]',
+            cleanTitle: 'Spring Deluxe',
+            mediaSummary: '65P2V-680MB',
+            declaredImages: 65,
+            declaredVideos: 2,
+            declaredBytes: 680 * 1024 * 1024,
+            orderCollision: false,
+            firstSeenAt: '2026-12-10T08:00:00.000Z',
+            lastSeenAt: '2026-12-16T08:00:00.000Z',
+            ignoredAt: null,
+            ignoredReason: null,
+            bucket: 'likely_owned_unaccepted',
+            subKind: 'source_declaration_changed',
+            canOneClickConfirm: false,
+            reason: '来源声明变化，待核对（相对已签认版本检测到：标题变化、图片数变化、视频数变化、体积变化；需人工复核并重新确认）',
+            recommendedLocalWorkId: null,
+            legacyCostuanCoMigrationCount: 0,
+            declarationFingerprint: 'abcdef1234567890abcdef12',
+            declarationChange: {
+              kind: 'same_key_drift',
+              previousSourceWorkId: 'ord:10',
+              previousWorkId: 901,
+              previous: {
+                title: 'Spring Base',
+                mediaSummary: '40P-200MB',
+                declaredImages: 40,
+                declaredVideos: null,
+                declaredBytes: 200 * 1024 * 1024
+              },
+              current: {
+                title: 'Spring Deluxe',
+                mediaSummary: '65P2V-680MB',
+                declaredImages: 65,
+                declaredVideos: 2,
+                declaredBytes: 680 * 1024 * 1024
+              },
+              changedFields: ['title', 'images', 'videos', 'bytes']
+            },
+            candidates: [
+              {
+                workId: 901,
+                workTitle: 'Spring Base',
+                localWorkId: 9901,
+                folderName: 'Spring Base',
+                postId: 901,
+                resolvablePostId: 901,
+                hasLiveMedia: true,
+                canAssignDirectly: true,
+                localImageCount: 40,
+                localVideoCount: 0,
+                localTotalBytes: 200 * 1024 * 1024,
+                mediaCountCorroborated: false,
+                mediaBytesCorroborated: false,
+                legacyCostuanCoMigrationCount: 0,
+                hasActiveSiblingDownload: false,
+                otherSourceNames: []
+              }
+            ],
+            collectionUrl: 'https://upstream-wp.example/7001.html'
+          }
+        ],
+        confirmedSatisfied: [],
+        ignored: []
+      }
+    });
+    apiMocks.confirmLegacyLocalCoverage.mockResolvedValue({
+      source: 'ecytt',
+      creatorId: 11,
+      requestKey: 'rk-drift',
+      confirmedCount: 1,
+      attachedPostCount: 0,
+      coMigratedSiblingCount: 0,
+      coMigratedSourceWorkIds: [],
+      skippedAlreadyFulfilled: 0
+    });
+    apiMocks.triggerUpstreamSync.mockResolvedValue({
+      source: 'ecytt',
+      resolvedDomain: 'upstream-wp.example',
+      pagesFetched: 5,
+      subscriptionsChecked: 2,
+      updatedCount: 1,
+      unchangedCount: 1,
+      circuitOpenCount: 0,
+      errorCount: 0,
+      cursorModifiedGmt: '2026-12-10T08:00:00',
+      incrementalTruncated: true,
+      isComplete: false,
+      cursorAdvanced: false
+    });
+
+    const { wrapper } = await mountRadar();
+    await wrapper.get('[data-test="tab-likely-owned"]').trigger('click');
+
+    // Declaration-changed badge & before/after diff strip visible; excluded from bulk manual batch bar!
+    expect(wrapper.get('[data-test="declaration-changed-badge-8001"]').text()).toContain('来源声明变化，待核对');
+    expect(wrapper.get('[data-test="declaration-change-diff-8001"]').text()).toContain('Spring Base');
+    expect(wrapper.get('[data-test="declaration-change-diff-8001"]').text()).toContain('Spring Deluxe');
+    expect(wrapper.find('[data-test="manual-select-8001"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="manual-batch-bar"]').exists()).toBe(false);
+
+    // Individual re-confirmation forwards expectedDeclarationFingerprint
+    await wrapper.get('[data-test="assign-candidate-8001-9901"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.confirmLegacyLocalCoverage).toHaveBeenCalledWith(
+      11,
+      expect.objectContaining({
+        source: 'ecytt',
+        items: [{ entryId: 8001, localWorkId: 9901, expectedDeclarationFingerprint: 'abcdef1234567890abcdef12' }]
+      })
+    );
+
+    // §5.3: Truncated incremental sync displays explicit incomplete-sync warning notice
+    await wrapper.get('[data-test="sync-now-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="radar-notice"]').text()).toContain('游标未前推');
+    wrapper.unmount();
+  });
 });

@@ -439,7 +439,8 @@ export class LocalFolderAdmissionService {
         const entry = this.db
           .prepare(
             `SELECT id, subscription_id, source, entry_key, source_order, source_order_label,
-                    raw_title, clean_title, media_summary, order_collision, first_seen_at
+                    raw_title, clean_title, media_summary, declared_images, declared_videos, declared_bytes,
+                    order_collision, first_seen_at
              FROM upstream_catalog_entries
              WHERE id = ? AND subscription_id = ?`
           )
@@ -454,6 +455,9 @@ export class LocalFolderAdmissionService {
               raw_title: string;
               clean_title: string;
               media_summary: string | null;
+              declared_images: number | null;
+              declared_videos: number | null;
+              declared_bytes: number | null;
               order_collision: number;
               first_seen_at: string;
             }
@@ -603,7 +607,10 @@ export class LocalFolderAdmissionService {
                   JSON.stringify({
                     orderCollision: entry.order_collision === 1,
                     fromSnapshotEntryId: entry.id,
-                    fromUnpackJobId: origin.unpackJobId
+                    fromUnpackJobId: origin.unpackJobId,
+                    declaredImages: entry.declared_images,
+                    declaredVideos: entry.declared_videos,
+                    declaredBytes: entry.declared_bytes
                   }),
                   entry.first_seen_at,
                   now

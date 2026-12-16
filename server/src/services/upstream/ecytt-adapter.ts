@@ -88,7 +88,7 @@ export class EcyttUpstreamAdapter implements UpstreamSourceAdapter {
     apiPath: string,
     maxBytes: number,
     label: string
-  ): Promise<{ items: T[]; totalPages: number }> {
+  ): Promise<{ items: T[]; totalPages: number | null }> {
     const url = `https://${domain}${apiPath}`;
     const response = await fetchBoundedUpstreamText(url, {
       allowedHostnames: this.allowedHostSet(ctx),
@@ -99,9 +99,18 @@ export class EcyttUpstreamAdapter implements UpstreamSourceAdapter {
       maxBytes
     });
     const items = parseJsonArray<T>(response.bodyText, label);
-    const totalPagesHeader = Number(response.headers.get('x-wp-totalpages') ?? '1');
-    const totalPages = Number.isInteger(totalPagesHeader) && totalPagesHeader >= 1 ? totalPagesHeader : 1;
+    const rawHeader = response.headers.get('x-wp-totalpages');
+    const parsedHeader = rawHeader !== null && rawHeader.trim().length > 0 ? Number(rawHeader.trim()) : Number.NaN;
+    const totalPages = Number.isInteger(parsedHeader) && parsedHeader >= 1 ? parsedHeader : null;
     return { items, totalPages };
+  }
+
+  private isWpInvalidPageError(error: unknown): boolean {
+    return (
+      error instanceof UpstreamNetworkError &&
+      error.upstreamStatus === 400 &&
+      error.upstreamErrorCode === 'rest_post_invalid_page_number'
+    );
   }
 
   async fetchIndex(ctx: UpstreamAdapterExecutionContext): Promise<UpstreamFetchIndexResult> {
@@ -129,13 +138,21 @@ export class EcyttUpstreamAdapter implements UpstreamSourceAdapter {
         const catQuery = matchedCatIds.length ? `&categories=${matchedCatIds.join(',')}` : '';
 
         for (let page = 1; page <= MAX_INDEX_PAGES; page += 1) {
-          const postRes = await this.fetchWpJson<WpPostListItem>(
-            ctx,
-            candidateDomain,
-            `/wp-json/wp/v2/posts?per_page=${INDEX_PAGE_SIZE}&page=${page}${catQuery}&_fields=id,modified_gmt,categories,title`,
-            2 * 1024 * 1024,
-            `index-page-${page}`
-          );
+          let postRes: { items: WpPostListItem[]; totalPages: number | null };
+          try {
+            postRes = await this.fetchWpJson<WpPostListItem>(
+              ctx,
+              candidateDomain,
+              `/wp-json/wp/v2/posts?per_page=${INDEX_PAGE_SIZE}&page=${page}${catQuery}&_fields=id,modified_gmt,categories,title`,
+              2 * 1024 * 1024,
+              `index-page-${page}`
+            );
+          } catch (error) {
+            if (page > 1 && this.isWpInvalidPageError(error)) {
+              break;
+            }
+            throw error;
+          }
           pagesFetched += 1;
 
           for (const raw of postRes.items) {
@@ -155,7 +172,7 @@ export class EcyttUpstreamAdapter implements UpstreamSourceAdapter {
             });
           }
 
-          if (page >= postRes.totalPages || postRes.items.length < INDEX_PAGE_SIZE) {
+          if ((postRes.totalPages !== null && page >= postRes.totalPages) || postRes.items.length < INDEX_PAGE_SIZE) {
             break;
           }
         }
@@ -218,21 +235,33 @@ export class EcyttUpstreamAdapter implements UpstreamSourceAdapter {
         const fullFetchIdSet = new Set<number>(
           (options.includePostIds ?? []).filter((n) => Number.isSafeInteger(n) && n > 0)
         );
+        const discoveredPostIdSet = new Set<number>();
+        let incrementalTruncated = false;
 
-        // 1. Two-stage incremental modified_after poll (P2-1):
+        // 1. Two-stage incremental modified_after poll (P2-1 + §5.3 completeness guard):
         //    Stage A fetches lightweight metadata ONLY (_fields=id,modified_gmt,categories) so giant
         //    unsubscribed collections never inflate responses past the 5 MB limit;
         //    Stage B merges changed subscribed post IDs into the bounded INCLUDE_BATCH_SIZE=20 content fetch.
         if (options.cursorModifiedGmt) {
           const safeAfterIso = buildSafeModifiedAfterIso(options.cursorModifiedGmt, 60);
           for (let page = 1; page <= MAX_MODIFIED_PAGES; page += 1) {
-            const res = await this.fetchWpJson<WpPostListItem>(
-              ctx,
-              candidateDomain,
-              `/wp-json/wp/v2/posts?modified_after=${encodeURIComponent(safeAfterIso)}&orderby=modified&order=desc&per_page=100&page=${page}&_fields=id,modified_gmt,categories`,
-              2 * 1024 * 1024,
-              `modified-headers-page-${page}`
-            );
+            let res: { items: WpPostListItem[]; totalPages: number | null };
+            try {
+              res = await this.fetchWpJson<WpPostListItem>(
+                ctx,
+                candidateDomain,
+                `/wp-json/wp/v2/posts?modified_after=${encodeURIComponent(safeAfterIso)}&orderby=modified&order=desc&per_page=100&page=${page}&_fields=id,modified_gmt,categories`,
+                2 * 1024 * 1024,
+                `modified-headers-page-${page}`
+              );
+            } catch (error) {
+              // When x-wp-totalpages was stripped by a proxy/CDN on an earlier exact-100 page,
+              // WordPress returns HTTP 400 rest_post_invalid_page_number on page+1 to signal EOF.
+              if (page > 1 && this.isWpInvalidPageError(error)) {
+                break;
+              }
+              throw error;
+            }
             pagesFetched += 1;
             for (const raw of res.items) {
               if (!Number.isSafeInteger(raw.id) || raw.id <= 0) continue;
@@ -250,10 +279,27 @@ export class EcyttUpstreamAdapter implements UpstreamSourceAdapter {
                   continue;
                 }
               }
+              discoveredPostIdSet.add(raw.id);
               fullFetchIdSet.add(raw.id);
             }
-            if (page >= res.totalPages || res.items.length < 100) {
-              break;
+            if (res.totalPages !== null) {
+              if (page >= res.totalPages) {
+                break;
+              }
+              if (page === MAX_MODIFIED_PAGES && res.totalPages > MAX_MODIFIED_PAGES) {
+                incrementalTruncated = true;
+                break;
+              }
+            } else {
+              // Missing x-wp-totalpages header: partial page proves EOF; a full 100-item page at the
+              // MAX_MODIFIED_PAGES cap cannot prove EOF so mark truncated (never silently advance cursor).
+              if (res.items.length < 100) {
+                break;
+              }
+              if (page === MAX_MODIFIED_PAGES) {
+                incrementalTruncated = true;
+                break;
+              }
             }
           }
         }
@@ -273,10 +319,18 @@ export class EcyttUpstreamAdapter implements UpstreamSourceAdapter {
           for (const raw of res.items) recordPost(raw);
         }
 
+        const missingFullPostIds = fullFetchIds.filter((id) => !postsById.has(id));
+        const discoveredPostIds = [...discoveredPostIdSet];
+        const isComplete = !incrementalTruncated && missingFullPostIds.length === 0;
+
         return {
           posts: [...postsById.values()],
           maxModifiedGmt,
-          pagesFetched
+          pagesFetched,
+          discoveredPostIds,
+          missingFullPostIds,
+          incrementalTruncated,
+          isComplete
         };
       }
     );
@@ -285,7 +339,11 @@ export class EcyttUpstreamAdapter implements UpstreamSourceAdapter {
       posts: result.posts,
       resolvedDomain: domain,
       maxModifiedGmt: result.maxModifiedGmt,
-      pagesFetched: result.pagesFetched
+      pagesFetched: result.pagesFetched,
+      discoveredPostIds: result.discoveredPostIds,
+      missingFullPostIds: result.missingFullPostIds,
+      incrementalTruncated: result.incrementalTruncated,
+      isComplete: result.isComplete
     };
   }
 

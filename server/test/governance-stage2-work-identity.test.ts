@@ -1,0 +1,857 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { schemaSql } from '../src/db/schema.js';
+import {
+  buildDefaultWorkCopySql,
+  buildExcludedExplicitPrimaryCopyPostIdsSql,
+  buildExcludedLegacyPrimaryCopyPostIdsSql
+} from '../src/db/work-visibility-predicate.js';
+import { ArchiveCatalogPipelineService } from '../src/services/archive-catalog-pipeline-service.js';
+import { CostuanNumberingReconciliationService } from '../src/services/costuan-numbering-reconciliation-service.js';
+import { LocalIngestService } from '../src/services/local-ingest-service.js';
+import { LocalIngestSettingsService } from '../src/services/local-ingest-settings-service.js';
+import { ResourceCatalogBuilder } from '../src/services/resource-catalog-builder.js';
+import { UpstreamRadarService } from '../src/services/upstream/upstream-radar-service.js';
+import { WorkIdentityService } from '../src/services/work-identity-service.js';
+import { getVisibleWorkPostProjection } from '../src/services/work-tag-projection.js';
+
+const NOW = '2026-12-16T00:00:00.000Z';
+
+function seedVolume(db: DatabaseSync, id: number, rootPath: string, slug: string) {
+  db.prepare(
+    `INSERT OR REPLACE INTO storage_volumes
+     (id, volume_uuid, slug, display_name, driver_kind, root_path, canonical_root_key, is_primary, is_enabled, is_writable, is_default_ingest_target, access_mode, sort_order)
+     VALUES (?, ?, ?, ?, 'local', ?, ?, ?, 1, 1, ?, 'read_write', ?)`
+  ).run(id, `vol-uuid-${id}`, slug, `Vol ${id}`, rootPath, rootPath.toLowerCase(), id === 1 ? 1 : 0, id === 1 ? 1 : 0, id);
+}
+
+function seedFolder(
+  db: DatabaseSync,
+  id: number,
+  slug: string,
+  folderPath: string,
+  volumeId = 1,
+  role = 'normal',
+  carouselOwnerFolderId: number | null = null
+) {
+  db.prepare(
+    `INSERT INTO folders (id, slug, name, folder_path, volume_id, role, carousel_owner_folder_id, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(id, slug, slug, folderPath, volumeId, role, carouselOwnerFolderId, NOW, NOW);
+}
+
+function seedPostWithImage(
+  db: DatabaseSync,
+  postId: number,
+  folderId: number,
+  sourcePath: string,
+  imageId: number,
+  options: { deleted?: number; trashed?: number; imageDeleted?: number; imageTrashed?: number; sortTs?: number } = {}
+) {
+  const deleted = options.deleted ?? 0;
+  const trashed = options.trashed ?? 0;
+  const imgDel = options.imageDeleted ?? 0;
+  const imgTrash = options.imageTrashed ?? 0;
+  const sortTs = options.sortTs ?? 1700000000 + postId;
+  db.prepare(
+    `INSERT INTO posts (id, folder_id, source_path, post_type, content_rating, caption, sort_timestamp, is_deleted, is_trashed, created_at, updated_at)
+     VALUES (?, ?, ?, 'carousel', 'R15', ?, ?, ?, ?, ?, ?)`
+  ).run(postId, folderId, sourcePath, `Post ${postId}`, sortTs, deleted, trashed, NOW, NOW);
+  db.prepare(
+    `INSERT INTO images (id, folder_id, filename, extension, relative_path, absolute_path, file_size, width, height, media_type, mime_type, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp, thumbnail_path, preview_path, is_deleted, is_trashed, created_at, updated_at)
+     VALUES (?, ?, '001.jpg', '.jpg', ?, ?, 2048, 800, 1200, 'image', 'image/jpeg', ?, 1700000000000, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    imageId,
+    folderId,
+    `${sourcePath.replace(/\\/g, '/').replace(/\/+$/g, '')}/001.jpg`,
+    `/lib/${sourcePath}/001.jpg`,
+    `fp-${imageId}`,
+    NOW,
+    sortTs,
+    `t/${imageId}.webp`,
+    `p/${imageId}.webp`,
+    imgDel,
+    imgTrash,
+    NOW,
+    NOW
+  );
+  db.prepare('INSERT INTO post_items (post_id, image_id, position) VALUES (?, ?, 1)').run(postId, imageId);
+}
+
+function seedCreator(db: DatabaseSync, id: number, name: string) {
+  db.prepare(
+    `INSERT INTO archive_catalog_creators
+     (id, canonical_name, normalized_name, seed_source, seed_source_creator_id, effective_rating, preference, is_active, created_at, updated_at)
+     VALUES (?, ?, ?, 'manual', ?, 'R15', 'liked', 1, ?, ?)`
+  ).run(id, name, name.toLowerCase().replace(/\s+/g, ''), `c-${id}`, NOW, NOW);
+}
+
+function seedWork(db: DatabaseSync, id: number, creatorId: number, title: string, primaryLocalWorkId: number | null = null, titlePolicy = 'auto') {
+  db.prepare(
+    `INSERT INTO archive_catalog_works (id, creator_id, display_title, title_policy, primary_local_work_id, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(id, creatorId, title, titlePolicy, primaryLocalWorkId, NOW, NOW);
+}
+
+function seedLocalFolder(
+  db: DatabaseSync,
+  id: number,
+  creatorId: number | null,
+  galleryFolderId: number | null,
+  rootPath: string,
+  relPath: string,
+  options: { volumeId?: number; matchStatus?: string; isActive?: number } = {}
+) {
+  db.prepare(
+    `INSERT INTO archive_catalog_local_creator_folders
+     (id, volume_id, creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, is_active, scanned_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    id,
+    options.volumeId ?? 1,
+    creatorId,
+    galleryFolderId,
+    rootPath,
+    relPath,
+    path.join(rootPath, relPath),
+    path.basename(relPath),
+    options.matchStatus ?? 'matched',
+    options.isActive ?? 1,
+    NOW,
+    NOW,
+    NOW
+  );
+}
+
+function seedLocalWork(
+  db: DatabaseSync,
+  id: number,
+  localFolderId: number,
+  workId: number | null,
+  relPath: string,
+  absPath: string,
+  options: {
+    postId?: number | null;
+    matchStatus?: string;
+    isActive?: number;
+    imageCount?: number;
+    videoCount?: number;
+    identityPolicy?: string;
+    provenanceJson?: string | null;
+  } = {}
+) {
+  db.prepare(
+    `INSERT INTO archive_catalog_local_works
+     (id, local_creator_folder_id, work_id, post_id, relative_path, absolute_path, folder_name, match_status, identity_policy, provenance_json, is_active, image_count, video_count, total_bytes, scanned_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 2048, ?, ?, ?)`
+  ).run(
+    id,
+    localFolderId,
+    workId,
+    options.postId ?? null,
+    relPath,
+    absPath,
+    path.basename(relPath.replace(/\\/g, '/').replace(/\/+$/g, '')),
+    options.matchStatus ?? (workId !== null ? 'matched' : 'unmatched'),
+    options.identityPolicy ?? 'auto',
+    options.provenanceJson ?? null,
+    options.isActive ?? 1,
+    options.imageCount ?? 1,
+    options.videoCount ?? 0,
+    NOW,
+    NOW,
+    NOW
+  );
+}
+
+describe('Governance Stage 2 — Module 2: Work Identity & Display Rule Unification (§4.1, §4.2, §4.3)', () => {
+  const tempRoots: string[] = [];
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    while (tempRoots.length > 0) {
+      const dir = tempRoots.pop()!;
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  // =========================================================================
+  // §4.1: Exact post_id binding, zero path inference, zero sibling substitution
+  // =========================================================================
+  it('§4.1: WorkIdentityService.attachPost enforces volume/folder/owner/uniqueness/occupancy invariants and never swaps primary', () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      seedVolume(db, 1, '/vol1', 'vol1');
+      seedVolume(db, 2, '/vol2', 'vol2');
+      seedCreator(db, 1, 'Alpha');
+      seedCreator(db, 2, 'Beta');
+      seedWork(db, 100, 1, 'Set A');
+      seedFolder(db, 10, 'alpha-v1', 'Alpha', 1, 'normal');
+      seedFolder(db, 20, 'alpha-v2', 'Alpha-V2', 2, 'normal');
+      seedPostWithImage(db, 1001, 10, 'Alpha/SetA', 10001);
+      seedPostWithImage(db, 2001, 20, 'Alpha/SetA-v2', 20001);
+      seedLocalFolder(db, 10, 1, 10, '/vol1', 'Alpha', { volumeId: 1 });
+      seedLocalWork(db, 100, 10, 100, 'SetA', path.join('/vol1', 'Alpha', 'SetA'));
+
+      const identity = new WorkIdentityService(db);
+
+      // Cross-volume / wrong folder rejected
+      expect(() => identity.attachPost(100, 2001)).toThrow(/volume|folder/i);
+
+      // Ambiguous folder owner rejected (simulate legacy/imported duplicate owner on same gallery_folder_id)
+      db.exec('DROP INDEX IF EXISTS idx_catalog_folder_gallery_active');
+      seedLocalFolder(db, 11, 2, 10, '/vol1', 'Alpha-Owner2', { volumeId: 1 });
+      expect(() => identity.attachPost(100, 1001)).toThrow(/ambiguously owned/i);
+      db.prepare('DELETE FROM archive_catalog_local_creator_folders WHERE id = 11').run();
+
+      // Valid unique attachment succeeds and sets primary_local_work_id only when count === 1
+      identity.attachPost(100, 1001);
+      expect(db.prepare('SELECT post_id FROM archive_catalog_local_works WHERE id = 100').get()).toEqual({ post_id: 1001 });
+      expect(db.prepare('SELECT primary_local_work_id FROM archive_catalog_works WHERE id = 100').get()).toEqual({
+        primary_local_work_id: 100
+      });
+
+      // Second copy for same Work cannot steal occupied post or replace existing primary_local_work_id
+      seedPostWithImage(db, 1002, 10, 'Alpha/SetA-Copy2', 10002);
+      seedLocalWork(db, 101, 10, 100, 'SetA-Copy2', path.join('/vol1', 'Alpha', 'SetA-Copy2'));
+      expect(() => identity.attachPost(101, 1001)).toThrow(/path|belongs/i);
+      identity.attachPost(101, 1002);
+      expect(db.prepare('SELECT primary_local_work_id FROM archive_catalog_works WHERE id = 100').get()).toEqual({
+        primary_local_work_id: 100
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('§4.1: ArchiveCatalogPipelineService attaches exact post_id on local-ingest target without title guessing or manual decisions', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-stage2-s41-exact-'));
+    tempRoots.push(tempDir);
+    const galleryRoot = path.join(tempDir, 'gallery');
+    const targetDir = path.join(galleryRoot, 'Alpha', 'NO.007_Sanitized_Title');
+    await fs.mkdir(targetDir, { recursive: true });
+    await fs.writeFile(path.join(targetDir, '001.jpg'), Buffer.from('jpg'));
+
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      seedVolume(db, 1, galleryRoot, 'primary');
+      seedCreator(db, 1, 'Alpha');
+      // Two same-title Works under same creator — title guessing alone would be ambiguous!
+      seedWork(db, 100, 1, 'Same Title');
+      seedWork(db, 101, 1, 'Same Title');
+      db.prepare(
+        `INSERT INTO archive_catalog_collections (id, creator_id, source, source_collection_id, title, observed_at)
+         VALUES (1, 1, 'costuan', 'col-1', 'Alpha Col', ?)`
+      ).run(NOW);
+      db.prepare(
+        `INSERT INTO archive_catalog_source_works
+         (id, work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, is_active, first_seen_at, last_seen_at)
+         VALUES
+         (10, 100, 1, 'costuan', 'NO.007', 7, 'NO.007', 'Same Title', 1, ?, ?),
+         (11, 101, 1, 'costuan', 'NO.008', 8, 'NO.008', 'Same Title', 1, ?, ?)`
+      ).run(NOW, NOW, NOW, NOW);
+      db.prepare(
+        `INSERT INTO archive_catalog_download_tasks
+         (id, source_work_id, provider, target_root, target_relative_directory, target_filename, status, created_at, updated_at)
+         VALUES (50, 10, 'baidu', ?, 'Alpha', '007.7z', 'downloaded', ?, ?)`
+      ).run(path.join(tempDir, 'inbox'), NOW, NOW);
+
+      // Indexed gallery folder & Post for the committed directory
+      seedFolder(db, 10, 'alpha', 'Alpha', 1, 'normal');
+      seedFolder(db, 11, 'no-007', 'Alpha/NO.007_Sanitized_Title', 1, 'carousel_source', 10);
+      seedPostWithImage(db, 1001, 10, 'Alpha/NO.007_Sanitized_Title', 10001);
+
+      const pipeline = new ArchiveCatalogPipelineService(db);
+      await pipeline.refreshAfterCreatorGalleryScan({
+        galleryRoot,
+        creatorId: 1,
+        creatorFolderName: 'Alpha',
+        workFolderName: 'NO.007_Sanitized_Title',
+        exactWorkTarget: { workFolderName: 'NO.007_Sanitized_Title', workId: 100, sourceWorkId: 10 }
+      });
+
+      const localRow = db
+        .prepare('SELECT id, work_id, post_id, match_status, identity_policy FROM archive_catalog_local_works WHERE relative_path = ?')
+        .get('NO.007_Sanitized_Title') as {
+        id: number;
+        work_id: number;
+        post_id: number | null;
+        match_status: string;
+        identity_policy: string;
+      };
+      expect(localRow).toMatchObject({
+        work_id: 100,
+        post_id: 1001,
+        match_status: 'matched',
+        identity_policy: 'auto'
+      });
+      // Preserves legacy no-manual-decision coverage (0 synthetic decision rows) and settles task 50
+      expect(db.prepare('SELECT COUNT(*) AS cnt FROM archive_catalog_work_decisions').get()).toEqual({ cnt: 0 });
+      expect(db.prepare('SELECT status FROM archive_catalog_download_tasks WHERE id = 50').get()).toEqual({
+        status: 'ingested'
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('§4.1: LocalIngestService.reconcile refuses sibling substitution and routes replaced/competing targets to awaiting_review without recycling', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-stage2-s41-sibling-'));
+    tempRoots.push(tempDir);
+    const galleryRoot = path.join(tempDir, 'gallery');
+    const inboxRoot = path.join(tempDir, 'inbox');
+    const processingRoot = path.join(tempDir, 'processing');
+    const targetDir = path.join(galleryRoot, 'Alpha', 'NO.007 NewTarget');
+    const siblingDir = path.join(galleryRoot, 'Alpha', 'NO.007 OldSibling');
+    const archiveFile = path.join(inboxRoot, 'Alpha', '007.7z');
+    await fs.mkdir(targetDir, { recursive: true });
+    await fs.mkdir(siblingDir, { recursive: true });
+    await fs.mkdir(path.dirname(archiveFile), { recursive: true });
+    await fs.writeFile(path.join(targetDir, '001.jpg'), Buffer.from('jpg'));
+    await fs.writeFile(archiveFile, Buffer.from('archive'));
+
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      seedVolume(db, 1, galleryRoot, 'primary');
+      seedCreator(db, 1, 'Alpha');
+      seedWork(db, 100, 1, 'Test Work');
+      db.prepare(
+        `INSERT INTO archive_catalog_collections (id, creator_id, source, source_collection_id, title, observed_at)
+         VALUES (1, 1, 'costuan', 'col-1', 'Alpha Col', ?)`
+      ).run(NOW);
+      db.prepare(
+        `INSERT INTO archive_catalog_source_works
+         (id, work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, is_active, first_seen_at, last_seen_at)
+         VALUES (10, 100, 1, 'costuan', 'NO.007', 7, 'NO.007', 'Test Work', 1, ?, ?)`
+      ).run(NOW, NOW);
+      db.prepare(
+        `INSERT INTO archive_catalog_download_tasks
+         (id, source_work_id, provider, target_root, target_relative_directory, target_filename, status, created_at, updated_at)
+         VALUES (50, 10, 'baidu', ?, 'Alpha', '007.7z', 'ingested', ?, ?)`
+      ).run(inboxRoot, NOW, NOW);
+
+      // Existing active sibling copy already occupies work_id=100 under the same root!
+      seedFolder(db, 10, 'alpha', 'Alpha', 1, 'normal');
+      seedPostWithImage(db, 1001, 10, 'Alpha/NO.007 OldSibling', 10001);
+      seedLocalFolder(db, 10, 1, 10, galleryRoot, 'Alpha', { volumeId: 1 });
+      seedLocalWork(db, 900, 10, 100, 'NO.007 OldSibling', siblingDir, { postId: 1001 });
+      db.prepare('UPDATE archive_catalog_works SET primary_local_work_id = 900 WHERE id = 100').run();
+
+      // Committed local_ingest_job in reconciling status pointing to the NEW targetDir
+      db.prepare(
+        `INSERT INTO local_ingest_jobs
+         (id, archive_download_task_id, source_work_id, creator_id, source_archive_path, source_archive_name,
+          source_archive_size, source_archive_mtime, source_archive_sha256, status, phase, validation_status,
+          cleanup_status, target_path, target_volume_id, target_volume_uuid, summary_json, created_at, updated_at)
+         VALUES (1, 50, 10, 1, ?, '007.7z', 7, 1, ?, 'reconciling', 'reconciling', 'passed', 'not_ready', ?, 1, 'vol-uuid-1', ?, ?, ?)`
+      ).run(
+        archiveFile,
+        'a'.repeat(64),
+        targetDir,
+        JSON.stringify({ imageCount: 1, videoCount: 0, plannedTargetPath: targetDir }),
+        NOW,
+        NOW
+      );
+
+      const settingsStore = new Map<string, string>();
+      const settings = new LocalIngestSettingsService(galleryRoot, {
+        get: (key: string) => settingsStore.get(key) ?? null,
+        setMany: (entries: Array<{ key: string; value: string }>) => {
+          for (const entry of entries) settingsStore.set(entry.key, entry.value);
+        }
+      });
+      settings.save({
+        ...settings.get(),
+        inboxRoot,
+        processingRoot,
+        libraryRoot: galleryRoot,
+        allowlist: ['Alpha'],
+        recycleAfterIngest: true
+      });
+      const recycleSpy = vi.fn(async (targetPath: string) => ({ targetPath, recycled: true }));
+      const service = new LocalIngestService(
+        db,
+        settings,
+        { recycle: recycleSpy, smokeTest: recycleSpy } as unknown as ConstructorParameters<typeof LocalIngestService>[2],
+        async () => undefined,
+        { expectedGalleryRoot: galleryRoot }
+      );
+
+      const result = await service.runJob(1);
+      // MUST NOT substitute sibling 900, MUST halt in awaiting_review, MUST NOT recycle archive or duplicate Work
+      expect(result.status).toBe('awaiting_review');
+      expect(result.errorCode).toBe('TARGET_IDENTITY_CONFLICT');
+      expect(recycleSpy).not.toHaveBeenCalled();
+      expect(db.prepare('SELECT COUNT(*) AS cnt FROM archive_catalog_works').get()).toEqual({ cnt: 1 });
+      expect(db.prepare('SELECT primary_local_work_id FROM archive_catalog_works WHERE id = 100').get()).toEqual({
+        primary_local_work_id: 900
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  // =========================================================================
+  // §4.2: Unified 5-case conflict parity across all 5 modules + EXPLAIN check
+  // =========================================================================
+  it('§4.2: enforces consistent conflict boundaries across visibility predicate, resource catalog, tag projection, and upstream radar on all 5 synthetic cases', () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      seedVolume(db, 1, '/vol1', 'vol1');
+      seedVolume(db, 2, '/vol2', 'vol2');
+      seedCreator(db, 1, 'Alpha');
+      seedCreator(db, 2, 'Beta');
+      // Allow testing defensive ambiguous gallery_folder_id guard on case (d2)
+      db.exec('DROP INDEX IF EXISTS idx_catalog_folder_gallery_active');
+      seedFolder(db, 10, 'alpha-v1', 'Alpha', 1, 'normal');
+      seedFolder(db, 20, 'alpha-v2', 'Alpha-V2', 2, 'normal');
+      seedFolder(db, 30, 'ambig-folder', 'Ambig', 1, 'normal');
+      seedLocalFolder(db, 10, 1, 10, '/vol1', 'Alpha', { volumeId: 1 });
+      // Cross-volume local creator folder (volume 1) pointing to gallery_folder_id=20 (volume 2) (case e)
+      seedLocalFolder(db, 20, 1, 20, '/vol1', 'Alpha-V2', { volumeId: 1 });
+      // Ambiguous gallery_folder_id=30 owned by both Creator 1 and Creator 2 (case d2)
+      seedLocalFolder(db, 30, 1, 30, '/vol1', 'Ambig', { volumeId: 1 });
+      seedLocalFolder(db, 31, 2, 30, '/vol1', 'Ambig-Owner2', { volumeId: 1 });
+
+      // Case (a): Unique legacy path with trailing/backslash slash variant
+      seedWork(db, 101, 1, 'Case A Unique');
+      seedPostWithImage(db, 1001, 10, 'Alpha\\CaseA\\', 10001);
+      seedLocalWork(db, 101, 10, 101, '/CaseA/', '/vol1/Alpha/CaseA');
+
+      // Case (b): Inactive same-path legacy copy alongside active legacy copy -> active still resolves
+      seedWork(db, 102, 1, 'Case B Active+Inactive');
+      seedPostWithImage(db, 1002, 10, 'Alpha/CaseB', 10002);
+      seedLocalWork(db, 102, 10, 102, 'CaseB', '/vol1/Alpha/CaseB', { isActive: 1 });
+      seedLocalWork(db, 103, 10, null, '/CaseB/', '/vol1/Alpha/CaseB', { isActive: 0, matchStatus: 'unmatched' });
+
+      // Case (c): Unowned active sibling competition on same normalized path under gallery_folder_id=10
+      seedWork(db, 104, 1, 'Case C Unowned Sibling');
+      seedPostWithImage(db, 1004, 10, 'Alpha/CaseC', 10004);
+      seedLocalWork(db, 104, 10, 104, 'CaseC', '/vol1/Alpha/CaseC', { isActive: 1 });
+      seedLocalWork(db, 105, 10, null, 'CaseC/', '/vol1/Alpha/CaseC', { isActive: 1, matchStatus: 'unmatched' });
+
+      // Case (d1): Legacy copy pointing to a post explicitly occupied by another active copy
+      seedWork(db, 106, 1, 'Case D1 Legacy Victim');
+      seedWork(db, 107, 1, 'Case D1 Explicit Owner');
+      seedPostWithImage(db, 1006, 10, 'Alpha/CaseD1', 10006);
+      seedLocalWork(db, 106, 10, 106, 'CaseD1', '/vol1/Alpha/CaseD1', { postId: null });
+      seedLocalWork(db, 107, 10, 107, 'CaseD1-Explicit', '/vol1/Alpha/CaseD1-Explicit', { postId: 1006 });
+
+      // Case (d2): Explicit post_id on ambiguously owned gallery_folder_id=30 (non-primary copy MUST NOT hide Post)
+      seedWork(db, 108, 1, 'Case D2 Ambig Folder');
+      seedPostWithImage(db, 1008, 30, 'Ambig/CopyPrimary', 10008);
+      seedPostWithImage(db, 1009, 30, 'Ambig/CopySecondary', 10009);
+      seedLocalWork(db, 1081, 30, 108, 'CopyPrimary', '/vol1/Ambig/CopyPrimary', { postId: 1008 });
+      seedLocalWork(db, 1082, 30, 108, 'CopySecondary', '/vol1/Ambig/CopySecondary', { postId: 1009 });
+      db.prepare('UPDATE archive_catalog_works SET primary_local_work_id = 1081 WHERE id = 108').run();
+
+      // Case (e): Cross-volume directory (local_folder vol=1 vs gallery folder vol=2) — both legacy (109) and explicit (110, non-primary)
+      seedWork(db, 109, 1, 'Case E Legacy CrossVol');
+      seedPostWithImage(db, 1010, 20, 'Alpha-V2/CaseELegacy', 10010);
+      seedLocalWork(db, 109, 20, 109, 'CaseELegacy', '/vol1/Alpha-V2/CaseELegacy', { postId: null });
+
+      seedWork(db, 110, 1, 'Case E Explicit CrossVol');
+      seedPostWithImage(db, 1011, 20, 'Alpha-V2/CaseEExp1', 10011);
+      seedPostWithImage(db, 1012, 20, 'Alpha-V2/CaseEExp2', 10012);
+      seedLocalWork(db, 1101, 20, 110, 'CaseEExp1', '/vol1/Alpha-V2/CaseEExp1', { postId: 1011 });
+      seedLocalWork(db, 1102, 20, 110, 'CaseEExp2', '/vol1/Alpha-V2/CaseEExp2', { postId: 1012 });
+      db.prepare('UPDATE archive_catalog_works SET primary_local_work_id = 1101 WHERE id = 110').run();
+
+      // Deleted legacy Post must never leak into resource-catalog fallback or media counts
+      seedWork(db, 111, 1, 'Deleted Legacy Post');
+      seedPostWithImage(db, 1013, 10, 'Alpha/DeletedPost', 10013, { deleted: 1 });
+      seedLocalWork(db, 111, 10, 111, 'DeletedPost', '/vol1/Alpha/DeletedPost', { postId: null });
+
+      // 1. Work tag projection parity
+      const proj = getVisibleWorkPostProjection(db);
+      expect(proj.postToWork.get(1001)?.workId).toBe(101); // (a) unique slash variant resolves
+      expect(proj.postToWork.get(1002)?.workId).toBe(102); // (b) active beats inactive sibling
+      expect(proj.postToWork.get(1004)).toBeUndefined(); // (c) unowned active sibling blocks
+      expect(proj.postToWork.get(1006)?.workId).toBe(107); // (d1) explicit owner wins, legacy blocked
+      expect(proj.postToWork.get(1008)).toBeUndefined(); // (d2) ambiguous folder blocks explicit
+      expect(proj.postToWork.get(1009)).toBeUndefined(); // (d2)
+      expect(proj.postToWork.get(1010)).toBeUndefined(); // (e) cross-volume legacy blocked
+      expect(proj.postToWork.get(1011)).toBeUndefined(); // (e) cross-volume explicit blocked
+      expect(proj.postToWork.get(1012)).toBeUndefined(); // (e) cross-volume explicit blocked
+
+      // 2. Resource catalog builder parity (including deleted legacy exclusion)
+      const snapshot = new ResourceCatalogBuilder(db).generate(1);
+      const rowByWork = new Map(snapshot.page.items.map((r) => [r.workId, r]));
+      expect(rowByWork.get(101)).toMatchObject({ primaryPostId: 1001, localState: 'indexed', imageCount: 1 });
+      expect(rowByWork.get(102)).toMatchObject({ primaryPostId: 1002, localState: 'indexed', imageCount: 1 });
+      expect(rowByWork.get(104)).toMatchObject({ primaryPostId: null, localState: 'unarranged', imageCount: null });
+      expect(rowByWork.get(106)).toMatchObject({ primaryPostId: null, localState: 'unarranged', imageCount: null });
+      expect(rowByWork.get(107)).toMatchObject({ primaryPostId: 1006, localState: 'indexed', imageCount: 1 });
+      expect(rowByWork.get(108)).toMatchObject({ primaryPostId: null, localState: 'unarranged', imageCount: null });
+      expect(rowByWork.get(109)).toMatchObject({ primaryPostId: null, localState: 'unarranged', imageCount: null });
+      expect(rowByWork.get(110)).toMatchObject({ primaryPostId: null, localState: 'unarranged', imageCount: null });
+      expect(rowByWork.get(111)).toMatchObject({ primaryPostId: null, localState: 'unarranged', imageCount: null });
+
+      // 3. Work visibility predicate & excluded explicit/legacy post IDs parity
+      const excludedExplicit = new Set(
+        (db.prepare(buildExcludedExplicitPrimaryCopyPostIdsSql({ includeVolumeCheck: true })).all() as Array<{ postId: number }>).map(
+          (r) => Number(r.postId)
+        )
+      );
+      const excludedLegacy = new Set(
+        (db.prepare(buildExcludedLegacyPrimaryCopyPostIdsSql({ includeVolumeCheck: true })).all() as Array<{ postId: number }>).map(
+          (r) => Number(r.postId)
+        )
+      );
+      // Conflicted explicit bindings (d2 ambiguous folder, e cross-volume) MUST NOT exclude posts 1009 or 1012
+      expect(excludedExplicit.has(1009)).toBe(false);
+      expect(excludedExplicit.has(1012)).toBe(false);
+      expect(excludedLegacy.has(1004)).toBe(false);
+      const visibleIds = new Set(
+        (
+          db
+            .prepare(`SELECT id FROM posts WHERE is_deleted = 0 AND is_trashed = 0 AND ${buildDefaultWorkCopySql('posts', { includeVolumeCheck: true })}`)
+            .all() as Array<{ id: number }>
+        ).map((r) => Number(r.id))
+      );
+      expect(visibleIds.has(1009)).toBe(true);
+      expect(visibleIds.has(1012)).toBe(true);
+
+      // 4. EXPLAIN QUERY PLAN check: no full SCAN on archive_catalog_local_works
+      const planRows = db
+        .prepare(
+          `EXPLAIN QUERY PLAN SELECT id FROM posts WHERE folder_id = 10 AND is_deleted = 0 AND is_trashed = 0 AND ${buildDefaultWorkCopySql('posts', { includeVolumeCheck: true })}`
+        )
+        .all() as Array<{ detail: string }>;
+      const planText = planRows.map((r) => r.detail).join('\n');
+      expect(planText).not.toMatch(/SCAN archive_catalog_local_works\b/);
+
+      // 5. Upstream radar parity: explicit unavailable primary NEVER silently promotes remaining secondary copy;
+      //    cross-volume legacy copy NEVER gets canOneClickConfirm = true!
+      seedWork(db, 120, 1, 'Explicit Unavailable Primary');
+      seedPostWithImage(db, 1020, 10, 'Alpha/PrimaryOff', 10020);
+      seedPostWithImage(db, 1021, 10, 'Alpha/SecondaryLive', 10021);
+      seedLocalWork(db, 1201, 10, 120, 'PrimaryOff', '/vol1/Alpha/PrimaryOff', { postId: 1020, isActive: 0 });
+      seedLocalWork(db, 1202, 10, 120, 'SecondaryLive', '/vol1/Alpha/SecondaryLive', { postId: 1021, isActive: 1 });
+      db.prepare('UPDATE archive_catalog_works SET primary_local_work_id = 1201 WHERE id = 120').run();
+
+      db.prepare(
+        `INSERT INTO upstream_sources (source, adapter_kind, display_name, enabled, active_domain, mirror_domains_json, updated_at)
+         VALUES ('ecytt', 'wordpress_ecytt', 'Ecytt', 1, 'example.invalid', '["example.invalid"]', ?)`
+      ).run(NOW);
+      db.prepare(
+        `INSERT INTO upstream_subscriptions (id, creator_id, source, source_collection_id, wp_post_id, collection_title, is_active, created_at, updated_at)
+         VALUES (1, 1, 'ecytt', '100', 100, 'Alpha Sub', 1, ?, ?)`
+      ).run(NOW, NOW);
+      db.prepare(
+        `INSERT INTO upstream_catalog_entries
+         (id, subscription_id, source, entry_key, source_order, source_order_label, raw_title, clean_title, media_summary, declared_images, declared_videos, declared_bytes, content_hash, is_active, first_seen_at, last_seen_at)
+         VALUES
+         (1, 1, 'ecytt', 'ord:1', 1, 'NO.001', 'NO.001 Explicit Unavailable Primary', 'Explicit Unavailable Primary', '1P', 1, 0, 2048, 'h1', 1, ?, ?),
+         (2, 1, 'ecytt', 'ord:2', 2, 'NO.002', 'NO.002 Case E Legacy CrossVol', 'Case E Legacy CrossVol', '1P', 1, 0, 2048, 'h2', 1, ?, ?),
+         (3, 1, 'ecytt', 'ord:3', 3, 'NO.003', 'NO.003 Case A Unique', 'Case A Unique', '1P', 1, 0, 2048, 'h3', 1, ?, ?)`
+      ).run(NOW, NOW, NOW, NOW, NOW, NOW);
+
+      const radar = new UpstreamRadarService(db);
+      const rec = radar.getCreatorReconciliation(1, 'ecytt');
+      const allBucketEntries = [
+        ...rec.buckets.confirmedSatisfied,
+        ...rec.buckets.likelyOwnedUnaccepted,
+        ...rec.buckets.netMissing
+      ];
+      const ePrimaryOff = allBucketEntries.find((e) => e.entryKey === 'ord:1')!;
+      expect(ePrimaryOff.canOneClickConfirm).toBe(false);
+      expect(ePrimaryOff.recommendedLocalWorkId).toBeNull();
+      // Secondary copy 1202 must NEVER be silently promoted
+      expect(ePrimaryOff.candidates.every((c) => c.localWorkId !== 1202)).toBe(true);
+
+      const eCrossVol = allBucketEntries.find((e) => e.entryKey === 'ord:2')!;
+      expect(eCrossVol.canOneClickConfirm).toBe(false);
+
+      const eUnique = allBucketEntries.find((e) => e.entryKey === 'ord:3')!;
+      expect(eUnique.canOneClickConfirm).toBe(true);
+      expect(eUnique.recommendedLocalWorkId).toBe(101);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('§4.2: galleryService.getCanonicalCreatorWork never leaks prior resolvedWorkId on explicit conflict and keeps valid legacy direct links readable', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-stage2-s42-gallery-'));
+    tempRoots.push(tempDir);
+    const dbDir = path.join(tempDir, 'db');
+    const galleryDir = path.join(tempDir, 'gallery');
+    const backupsDir = path.join(tempDir, 'backups');
+    await fs.mkdir(galleryDir, { recursive: true });
+    await fs.mkdir(dbDir, { recursive: true });
+    await fs.mkdir(backupsDir, { recursive: true });
+
+    vi.stubEnv('GALLERY_ROOT', galleryDir);
+    vi.stubEnv('DB_DIR', dbDir);
+    vi.stubEnv('THUMBNAILS_DIR', path.join(tempDir, 'thumbs'));
+    vi.stubEnv('PREVIEWS_DIR', path.join(tempDir, 'previews'));
+    vi.stubEnv('BACKUP_ROOT', backupsDir);
+    vi.stubEnv('NODE_ENV', 'test');
+
+    vi.resetModules();
+    const { databaseManager } = await import('../src/db/database.js');
+    const { storageService } = await import('../src/services/storage-service.js');
+    const { galleryService } = await import('../src/services/gallery-service.js');
+    const { WorkTagService } = await import('../src/services/work-tag-service.js');
+
+    try {
+      storageService.refreshAvailability();
+      const db = databaseManager.connection;
+      seedVolume(db, 2, path.join(tempDir, 'vol2'), 'vol2');
+      seedCreator(db, 1, 'Alpha');
+      seedCreator(db, 2, 'Beta');
+      seedFolder(db, 10, 'alpha', 'Alpha', 1, 'normal');
+      seedFolder(db, 20, 'alpha-v2', 'Alpha-V2', 2, 'normal');
+      seedLocalFolder(db, 10, 1, 10, galleryDir, 'Alpha', { volumeId: 1 });
+      seedLocalFolder(db, 20, 1, 20, galleryDir, 'Alpha-V2', { volumeId: 1 });
+
+      // 1. Valid legacy direct link (post_id IS NULL)
+      seedWork(db, 101, 1, 'Valid Legacy');
+      seedPostWithImage(db, 1001, 10, 'Alpha/ValidLegacy', 10001);
+      seedLocalWork(db, 101, 10, 101, 'ValidLegacy', path.join(galleryDir, 'Alpha', 'ValidLegacy'), { postId: null });
+
+      // 2. Explicit association conflict: inactive explicit lw (post_id = 1002) while same-path legacy exists
+      seedWork(db, 102, 1, 'Explicit Conflict Inactive');
+      seedPostWithImage(db, 1002, 10, 'Alpha/ConflictInactive', 10002);
+      seedLocalWork(db, 102, 10, 102, 'ConflictInactive', path.join(galleryDir, 'Alpha', 'ConflictInactive'), {
+        postId: 1002,
+        isActive: 0
+      });
+
+      // 3. Explicit association conflict: cross-volume explicit lw (local_folder vol=1 vs folder vol=2)
+      seedWork(db, 103, 1, 'Explicit Conflict CrossVol');
+      seedPostWithImage(db, 1003, 20, 'Alpha-V2/ConflictCrossVol', 10003);
+      seedLocalWork(db, 103, 20, 103, 'ConflictCrossVol', path.join(galleryDir, 'Alpha-V2', 'ConflictCrossVol'), {
+        postId: 1003,
+        isActive: 1
+      });
+
+      // 4. Explicit association conflict: wrong creator explicit lw (work belongs to Creator 2)
+      seedWork(db, 104, 2, 'Explicit Conflict WrongCreator');
+      seedPostWithImage(db, 1004, 10, 'Alpha/ConflictWrongCreator', 10004);
+      seedLocalWork(db, 104, 10, 104, 'ConflictWrongCreator', path.join(galleryDir, 'Alpha', 'ConflictWrongCreator'), {
+        postId: 1004,
+        isActive: 1
+      });
+
+      const tagService = new WorkTagService(() => db);
+      const tag = tagService.createTag({ namespace: 'theme', displayName: 'Sample Tag' });
+      tagService.attachTagsToWork(101, { tagIds: [tag.id] });
+      tagService.attachTagsToWork(102, { tagIds: [tag.id] });
+      tagService.attachTagsToWork(103, { tagIds: [tag.id] });
+
+      // Valid legacy direct link keeps readable media, resolvedWorkId & workTags, canonicalWorkRemovable=false
+      const legacyDetail = galleryService.getCanonicalCreatorWork(1, 1001);
+      expect(legacyDetail).not.toBeNull();
+      expect(legacyDetail!.canonicalWorkId).toBeUndefined();
+      expect(legacyDetail!.canonicalWorkRemovable).toBe(false);
+      expect(legacyDetail!.resolvedWorkId).toBe(101);
+      expect(legacyDetail!.workTags).toHaveLength(1);
+
+      // All 3 explicit conflicts keep media readable, omit resolvedWorkId & canonicalWorkId (zero leak!), workTags=[]
+      for (const conflictPostId of [1002, 1003, 1004]) {
+        const conflictDetail = galleryService.getCanonicalCreatorWork(1, conflictPostId);
+        expect(conflictDetail, `post ${conflictPostId}`).not.toBeNull();
+        expect(conflictDetail!.canonicalWorkId, `post ${conflictPostId}`).toBeUndefined();
+        expect(conflictDetail!.canonicalWorkRemovable, `post ${conflictPostId}`).toBe(false);
+        expect(conflictDetail!.resolvedWorkId, `post ${conflictPostId}`).toBeUndefined();
+        expect(conflictDetail!.workTags, `post ${conflictPostId}`).toEqual([]);
+      }
+    } finally {
+      databaseManager.close();
+    }
+  });
+
+  // =========================================================================
+  // §4.3: Legacy numbering reconciliation CLI write guards (6 scenarios)
+  // =========================================================================
+  it('§4.3: enforces write guards across all 6 scenarios (manual title, auto title, downloading, empty dir, under review, repeat run)', () => {
+    const setupCreator = (
+      db: DatabaseSync,
+      creatorId: number,
+      creatorName: string,
+      rawDirectoryText: string
+    ) => {
+      seedCreator(db, creatorId, creatorName);
+      const collectionId = Number(
+        db
+          .prepare(
+            `INSERT INTO archive_catalog_collections
+             (creator_id, source, source_collection_id, title, raw_directory_text, metadata_json, observed_at)
+             VALUES (?, 'costuan', ?, ?, ?, '{}', ?)`
+          )
+          .run(creatorId, `col-${creatorId}`, `${creatorName} Col`, rawDirectoryText, NOW).lastInsertRowid
+      );
+      return collectionId;
+    };
+
+    // Scenario 1 (Manual Title) + Scenario 2 (Auto Title) + Scenario 6 (Repeat Execution)
+    {
+      const db = new DatabaseSync(':memory:');
+      try {
+        db.exec(schemaSql);
+        const colId = setupCreator(
+          db,
+          1,
+          'TitleCreator',
+          ['TitleCreator NO.001 New Source Title A [10P-20MB]', 'TitleCreator NO.002 New Source Title B [10P-20MB]'].join('\n')
+        );
+        seedWork(db, 10, 1, 'Manual Confirmed Title A', null, 'manual');
+        seedWork(db, 11, 1, 'Old Auto Title B', null, 'auto');
+        db.prepare(
+          `INSERT INTO archive_catalog_source_works
+           (id, work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, metadata_json, is_active, first_seen_at, last_seen_at)
+           VALUES
+           (100, 10, ?, 'costuan', 'NO.001', 1, 'NO.001', 'Old Title A', '{}', 1, ?, ?),
+           (101, 11, ?, 'costuan', 'NO.002', 2, 'NO.002', 'Old Auto Title B', '{}', 1, ?, ?)`
+        ).run(colId, NOW, NOW, colId, NOW, NOW);
+
+        const svc = new CostuanNumberingReconciliationService(db);
+        const firstPlan = svc.plan({ creatorNames: ['TitleCreator'] });
+        expect(firstPlan.summary.blockingIssues).toBe(0);
+        expect(firstPlan.summary.preservedManualTitles).toBe(1);
+
+        const firstApply = svc.apply({ creatorNames: ['TitleCreator'] });
+        expect(firstApply.applied.sourceWorksUpdated).toBe(2);
+        // Manual title MUST NOT be overwritten; auto title MUST be updated
+        expect(db.prepare('SELECT display_title FROM archive_catalog_works WHERE id = 10').get()).toEqual({
+          display_title: 'Manual Confirmed Title A'
+        });
+        expect(db.prepare('SELECT display_title FROM archive_catalog_works WHERE id = 11').get()).toEqual({
+          display_title: 'New Source Title B'
+        });
+
+        // Repeat execution converges to strict 0-write idempotent no-op
+        const secondApply = svc.apply({ creatorNames: ['TitleCreator'] });
+        expect(secondApply.applied).toEqual({
+          sourceWorksAdded: 0,
+          sourceWorksUpdated: 0,
+          localLinksCreated: 0,
+          downloadTasksIngested: 0,
+          downloadTasksCreated: 0
+        });
+      } finally {
+        db.close();
+      }
+    }
+
+    // Scenario 3 (Currently Downloading / Claimed Task)
+    {
+      const db = new DatabaseSync(':memory:');
+      try {
+        db.exec(schemaSql);
+        const colId = setupCreator(db, 1, 'DownloadCreator', 'DownloadCreator NO.001 Summer Set [10P-20MB]');
+        seedWork(db, 10, 1, 'Summer Set');
+        db.prepare(
+          `INSERT INTO archive_catalog_source_works
+           (id, work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, metadata_json, is_active, first_seen_at, last_seen_at)
+           VALUES (100, 10, ?, 'costuan', 'NO.001', 1, 'NO.001', 'Summer Set', '{}', 1, ?, ?)`
+        ).run(colId, NOW, NOW);
+        seedLocalFolder(db, 10, 1, null, '/lib', 'DownloadCreator');
+        seedLocalWork(db, 100, 10, null, 'DownloadCreator NO.001 Summer Set', '/lib/DownloadCreator/DownloadCreator NO.001 Summer Set', {
+          imageCount: 5
+        });
+        db.prepare(
+          `INSERT INTO archive_catalog_download_tasks
+           (id, source_work_id, provider, target_root, target_relative_directory, target_filename, status, claimed_by, claimed_at, created_at, updated_at)
+           VALUES (500, 100, 'baidu', '/inbox', 'DownloadCreator', '001.7z', 'downloading', 'ext-worker-1', ?, ?, ?)`
+        ).run(NOW, NOW, NOW);
+
+        const svc = new CostuanNumberingReconciliationService(db);
+        const plan = svc.plan({ creatorNames: ['DownloadCreator'] });
+        expect(plan.summary.blockingIssues).toBeGreaterThan(0);
+        expect(plan.downloadTasksToIngest).toEqual([]);
+        expect(plan.writeGuardIssues).toContainEqual(
+          expect.objectContaining({ kind: 'download_task', taskId: 500 })
+        );
+        expect(() => svc.apply({ creatorNames: ['DownloadCreator'] })).toThrow(/blocking issue/);
+        // Active downloading task & claim info remain 100% intact
+        expect(db.prepare('SELECT status, claimed_by, claimed_at FROM archive_catalog_download_tasks WHERE id = 500').get()).toEqual({
+          status: 'downloading',
+          claimed_by: 'ext-worker-1',
+          claimed_at: NOW
+        });
+      } finally {
+        db.close();
+      }
+    }
+
+    // Scenario 4 (Empty Directory — 0 images & 0 videos)
+    {
+      const db = new DatabaseSync(':memory:');
+      try {
+        db.exec(schemaSql);
+        const colId = setupCreator(db, 1, 'EmptyCreator', 'EmptyCreator NO.001 Empty Set [10P-20MB]');
+        seedWork(db, 10, 1, 'Empty Set');
+        db.prepare(
+          `INSERT INTO archive_catalog_source_works
+           (id, work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, metadata_json, is_active, first_seen_at, last_seen_at)
+           VALUES (100, 10, ?, 'costuan', 'NO.001', 1, 'NO.001', 'Empty Set', '{}', 1, ?, ?)`
+        ).run(colId, NOW, NOW);
+        seedLocalFolder(db, 10, 1, null, '/lib', 'EmptyCreator');
+        seedLocalWork(db, 100, 10, null, 'EmptyCreator NO.001 Empty Set', '/lib/EmptyCreator/EmptyCreator NO.001 Empty Set', {
+          imageCount: 0,
+          videoCount: 0
+        });
+
+        const svc = new CostuanNumberingReconciliationService(db);
+        const plan = svc.plan({ creatorNames: ['EmptyCreator'] });
+        expect(plan.summary.localLinksToCreate).toBe(0);
+        expect(plan.summary.blockingIssues).toBe(1);
+        expect(plan.unresolvedLocalWorks).toContainEqual(
+          expect.objectContaining({ localWorkId: 100, reason: 'empty-directory-lacks-usable-media' })
+        );
+        expect(() => svc.apply({ creatorNames: ['EmptyCreator'] })).toThrow(/blocking issue/);
+        expect(db.prepare('SELECT work_id FROM archive_catalog_local_works WHERE id = 100').get()).toEqual({
+          work_id: null
+        });
+      } finally {
+        db.close();
+      }
+    }
+
+    // Scenario 5 (Under Review: ambiguous local work + explicit version decision on source)
+    {
+      const db = new DatabaseSync(':memory:');
+      try {
+        db.exec(schemaSql);
+        const colId = setupCreator(db, 1, 'ReviewCreator', 'ReviewCreator NO.001 Review Set [10P-20MB]');
+        seedWork(db, 10, 1, 'Review Set');
+        db.prepare(
+          `INSERT INTO archive_catalog_source_works
+           (id, work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, metadata_json, is_active, first_seen_at, last_seen_at)
+           VALUES (100, 10, ?, 'costuan', 'NO.001', 1, 'NO.001', 'Review Set', '{}', 1, ?, ?)`
+        ).run(colId, NOW, NOW);
+        seedLocalFolder(db, 10, 1, null, '/lib', 'ReviewCreator');
+        seedLocalWork(db, 100, 10, null, 'ReviewCreator NO.001 Review Set', '/lib/ReviewCreator/ReviewCreator NO.001 Review Set', {
+          matchStatus: 'ambiguous',
+          provenanceJson: JSON.stringify({ sourceTitleReview: { rule: 'shared-title-v1', candidateWorkIds: [10] } }),
+          imageCount: 5
+        });
+
+        const svc = new CostuanNumberingReconciliationService(db);
+        const plan = svc.plan({ creatorNames: ['ReviewCreator'] });
+        expect(plan.summary.localLinksToCreate).toBe(0);
+        expect(plan.summary.blockingIssues).toBeGreaterThan(0);
+        expect(plan.unresolvedLocalWorks).toContainEqual(
+          expect.objectContaining({ localWorkId: 100, reason: 'local-work-under-review-blocks-automatic-link' })
+        );
+        expect(() => svc.apply({ creatorNames: ['ReviewCreator'] })).toThrow(/blocking issue/);
+        expect(db.prepare('SELECT work_id, match_status FROM archive_catalog_local_works WHERE id = 100').get()).toEqual({
+          work_id: null,
+          match_status: 'ambiguous'
+        });
+      } finally {
+        db.close();
+      }
+    }
+  });
+});

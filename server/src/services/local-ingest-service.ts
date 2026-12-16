@@ -39,7 +39,8 @@ import {
 import { normalizeCreatorIdentity } from '../utils/creator-identity.js';
 import { ArchiveCatalogPipelineService } from './archive-catalog-pipeline-service.js';
 import { preserveDownloadStagedAt } from './archive-download-activity.js';
-import { acquisitionHeldSql } from './archive-local-fulfillment-service.js';
+import { acquisitionHeldSql, explicitAcquisitionHeldSql } from './archive-local-fulfillment-service.js';
+import { WorkIdentityService } from './work-identity-service.js';
 import { assertPathNotRemoved, assertSourceWorkNotRemoved } from './work-removal-guards.js';
 import { workTagAutoTagService } from './work-tag-auto-tag-service.js';
 import {
@@ -219,7 +220,8 @@ export async function runCreatorScopedLocalIngestReconciliation(
   creatorFolderName: string,
   workFolderName?: string,
   reviewDownloadTaskId?: number,
-  volumeId?: number
+  volumeId?: number,
+  exactWorkTarget?: { workFolderName: string; workId: number; sourceWorkId?: number }
 ): Promise<LocalIngestRescanResult> {
   // ScannerService reads the database when its singleton is constructed.
   // Load it only for a real reconciliation run so importing LocalIngest in
@@ -258,6 +260,7 @@ export async function runCreatorScopedLocalIngestReconciliation(
     creatorId,
     creatorFolderName,
     ...(workFolderName ? { workFolderName } : {}),
+    ...(exactWorkTarget ? { exactWorkTarget } : {}),
     ...(reviewDownloadTaskId ? { reviewDownloadTaskId } : {})
   });
   return {
@@ -708,7 +711,8 @@ export class LocalIngestService {
       creatorFolderName: string,
       workFolderName?: string,
       reviewDownloadTaskId?: number,
-      volumeId?: number
+      volumeId?: number,
+      exactWorkTarget?: { workFolderName: string; workId: number; sourceWorkId?: number }
     ) => Promise<LocalIngestRescanResult | void> = runCreatorScopedLocalIngestReconciliation,
     dependencies: LocalIngestRuntimeDependencies = {}
   ) {
@@ -3056,14 +3060,21 @@ export class LocalIngestService {
     this.updateJob(jobId, { status: 'reconciling', phase: 'rescanning' });
     const targetVolumeRoot = targetPlan.volumeRootPath;
     const creatorFolderName = path.basename(targetPlan.creatorDirectory);
+    const workFolderName = path.basename(job.target_path!);
+    const exactWorkTarget = {
+      workFolderName,
+      workId: mapping.work_id,
+      sourceWorkId: mapping.source_work_id
+    };
     const rescanResult = await this.timed(jobId, 'index_ledger_reconciliation', () => this.rescanAndReconcile(
       this.database,
       targetVolumeRoot,
       mapping.creator_id,
       creatorFolderName,
-      newlyCommitted || readReviewRecovery(reviewSummary) ? path.basename(job.target_path!) : undefined,
+      newlyCommitted || readReviewRecovery(reviewSummary) ? workFolderName : undefined,
       readReviewRecovery(reviewSummary) ? mapping.archive_download_task_id : undefined,
-      targetPlan.volumeId
+      targetPlan.volumeId,
+      exactWorkTarget
     ));
     if (readReviewRecovery(reviewSummary)) this.assertReviewIdle(this.getJobRow(jobId), true);
     if (rescanResult && Number.isFinite(rescanResult.galleryIndexMs) && Number.isFinite(rescanResult.ledgerReconciliationMs)) {
@@ -3076,39 +3087,89 @@ export class LocalIngestService {
     }
     this.updateJob(jobId, { status: 'reconciling', phase: 'reconciling' });
     const summary = safeJsonParse(job.summary_json) ?? {};
-    if (rescanResult) {
-      const targetRelativePath = path.relative(await canonicalizeLocalIngestPath(targetVolumeRoot), await canonicalizeLocalIngestPath(job.target_path)).replace(/\\/g, '/');
-      if (!targetRelativePath || targetRelativePath.startsWith('../') || path.isAbsolute(targetRelativePath)) {
-        throw new LocalIngestFailure('GALLERY_INDEX_INCOMPLETE', 'The committed target is outside the configured gallery root');
-      }
-      const galleryFolder = this.database.prepare(
-        `SELECT folders.id,
-                folders.role,
-                SUM(CASE WHEN images.is_deleted = 0 AND images.is_trashed = 0 AND images.media_type = 'image' THEN 1 ELSE 0 END) AS image_count,
-                SUM(CASE WHEN images.is_deleted = 0 AND images.is_trashed = 0 AND images.media_type = 'video' THEN 1 ELSE 0 END) AS video_count
-         FROM folders
-         LEFT JOIN images ON images.folder_id = folders.id
-         WHERE folders.folder_path = ?
-         GROUP BY folders.id, folders.role
-         LIMIT 1`
-      ).get(targetRelativePath) as { id: number; role: string; image_count: number; video_count: number } | undefined;
-      const galleryPost = this.database.prepare(
-        `SELECT posts.id, COUNT(post_items.image_id) AS item_count
+    const canonicalVolumeRoot = await canonicalizeLocalIngestPath(targetVolumeRoot);
+    const canonicalTargetPath = await canonicalizeLocalIngestPath(job.target_path);
+    const targetRelativePath = path.relative(canonicalVolumeRoot, canonicalTargetPath).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!targetRelativePath || targetRelativePath.startsWith('../') || path.isAbsolute(targetRelativePath)) {
+      throw new LocalIngestFailure('GALLERY_INDEX_INCOMPLETE', 'The committed target is outside the configured gallery root');
+    }
+    const hasVolumeId =
+      tableHasColumn(this.database, 'folders', 'volume_id') &&
+      tableHasColumn(this.database, 'archive_catalog_local_creator_folders', 'volume_id');
+    const foldPath = (value: string) =>
+      process.platform === 'win32' ? value.toLocaleLowerCase() : value;
+    const normRel = (value: string) => value.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const slashVariants = [
+      targetRelativePath,
+      `${targetRelativePath}/`,
+      targetRelativePath.replaceAll('/', '\\'),
+      `${targetRelativePath.replaceAll('/', '\\')}\\`
+    ];
+
+    const routeReconcileReview = (errorCode: string, errorDetail: string): LocalIngestJob => {
+      this.updateJob(jobId, {
+        status: 'awaiting_review',
+        phase: 'reconciling',
+        errorCode,
+        errorDetail
+      });
+      return this.getJob(jobId);
+    };
+
+    const matchingPosts = this.database
+      .prepare(
+        `SELECT posts.id,
+                posts.folder_id,
+                COUNT(post_items.image_id) AS item_count
          FROM posts
+         JOIN folders pf ON pf.id = posts.folder_id
          LEFT JOIN post_items ON post_items.post_id = posts.id
-         WHERE posts.source_path = ?
+         WHERE pf.role IN ('normal', 'carousel_source')
+           ${hasVolumeId ? 'AND pf.volume_id = ?' : ''}
+           AND posts.source_path IN (?, ?, ?, ?)
            AND posts.is_deleted = 0
            AND posts.is_trashed = 0
-         GROUP BY posts.id
-         LIMIT 1`
-      ).get(targetRelativePath) as { id: number; item_count: number } | undefined;
+         GROUP BY posts.id, posts.folder_id`
+      )
+      .all(...(hasVolumeId ? [targetPlan.volumeId, ...slashVariants] : slashVariants)) as Array<{
+      id: number;
+      folder_id: number;
+      item_count: number;
+    }>;
+
+    if (matchingPosts.length > 1) {
+      return routeReconcileReview(
+        'TARGET_POST_CONFLICT',
+        'The committed target directory matches multiple readable gallery Posts; manual review is required'
+      );
+    }
+    const galleryPost = matchingPosts[0];
+
+    if (rescanResult) {
+      const galleryFolder = this.database
+        .prepare(
+          `SELECT folders.id,
+                  folders.role,
+                  SUM(CASE WHEN images.is_deleted = 0 AND images.is_trashed = 0 AND images.media_type = 'image' THEN 1 ELSE 0 END) AS image_count,
+                  SUM(CASE WHEN images.is_deleted = 0 AND images.is_trashed = 0 AND images.media_type = 'video' THEN 1 ELSE 0 END) AS video_count
+           FROM folders
+           LEFT JOIN images ON images.folder_id = folders.id
+           WHERE folders.folder_path IN (?, ?, ?, ?)
+             ${hasVolumeId ? 'AND folders.volume_id = ?' : ''}
+           GROUP BY folders.id, folders.role
+           LIMIT 1`
+        )
+        .get(...(hasVolumeId ? [...slashVariants, targetPlan.volumeId] : slashVariants)) as
+        | { id: number; role: string; image_count: number; video_count: number }
+        | undefined;
       const expectedImages = Number(summary.imageCount ?? 0);
       const expectedVideos = Number(summary.videoCount ?? 0);
       const indexedImages = Number(galleryFolder?.image_count ?? 0);
       const indexedVideos = Number(galleryFolder?.video_count ?? 0);
       const indexedPostItems = Number(galleryPost?.item_count ?? 0);
       if (
-        galleryFolder?.role !== 'carousel_source'
+        !galleryPost
+        || galleryFolder?.role !== 'carousel_source'
         || indexedImages !== expectedImages
         || indexedVideos !== expectedVideos
         || indexedPostItems !== expectedImages + expectedVideos
@@ -3134,28 +3195,174 @@ export class LocalIngestService {
         galleryPostItemCount: indexedPostItems
       });
     }
-    const local = this.database.prepare(
-      `SELECT local_works.id, local_works.work_id, local_works.relative_path
-       FROM archive_catalog_local_works local_works
-       JOIN archive_catalog_local_creator_folders local_folders ON local_folders.id = local_works.local_creator_folder_id
-       JOIN archive_catalog_source_works source_works ON source_works.work_id = local_works.work_id
-       WHERE source_works.id = ?
-         AND local_works.is_active = 1
-         AND local_folders.is_active = 1
-         AND local_folders.root_path = ?
-       LIMIT 1`
-    ).get(mapping.source_work_id, path.resolve(targetVolumeRoot)) as { id: number; work_id: number | null; relative_path: string } | undefined;
-    if (!local) {
+
+    // Strict exact target directory lookup: never substitute another sibling copy under the same root.
+    const creatorLocalCandidates = this.database
+      .prepare(
+        `SELECT local_works.id,
+                local_works.work_id,
+                local_works.post_id,
+                local_works.relative_path,
+                local_works.absolute_path,
+                local_works.match_status,
+                local_works.identity_policy,
+                local_folders.relative_path AS folder_relative_path,
+                local_folders.root_path AS folder_root_path,
+                local_folders.gallery_folder_id,
+                works.primary_local_work_id
+         FROM archive_catalog_local_works local_works
+         JOIN archive_catalog_local_creator_folders local_folders
+           ON local_folders.id = local_works.local_creator_folder_id
+         LEFT JOIN archive_catalog_works works
+           ON works.id = local_works.work_id
+         WHERE local_works.is_active = 1
+           AND local_folders.is_active = 1
+           AND local_folders.match_status = 'matched'
+           AND local_folders.creator_id = ?
+           ${hasVolumeId ? 'AND local_folders.volume_id = ?' : ''}`
+      )
+      .all(...(hasVolumeId ? [mapping.creator_id, targetPlan.volumeId] : [mapping.creator_id])) as Array<{
+      id: number;
+      work_id: number | null;
+      post_id: number | null;
+      relative_path: string;
+      absolute_path: string;
+      match_status: string;
+      identity_policy: string;
+      folder_relative_path: string;
+      folder_root_path: string;
+      gallery_folder_id: number | null;
+      primary_local_work_id: number | null;
+    }>;
+
+    const targetRootResolved = foldPath(path.resolve(targetVolumeRoot));
+    const exactLocalMatches: typeof creatorLocalCandidates = [];
+    for (const candidate of creatorLocalCandidates) {
+      const folderNorm = normRel(candidate.folder_relative_path);
+      if (foldPath(folderNorm) !== foldPath(normRel(creatorFolderName))) {
+        continue;
+      }
+      const candAbsCanonical = await canonicalizeLocalIngestPath(candidate.absolute_path).catch(() =>
+        path.resolve(candidate.absolute_path)
+      );
+      const absMatches = foldPath(candAbsCanonical) === foldPath(canonicalTargetPath);
+      const workRelNorm = normRel(candidate.relative_path);
+      const relMatches =
+        foldPath(path.resolve(candidate.folder_root_path)) === targetRootResolved &&
+        (foldPath(workRelNorm) === foldPath(normRel(workFolderName)) ||
+          foldPath(workRelNorm) === foldPath(targetRelativePath));
+      if (absMatches || relMatches) {
+        exactLocalMatches.push(candidate);
+      }
+    }
+
+    if (exactLocalMatches.length > 1) {
+      return routeReconcileReview(
+        'TARGET_IDENTITY_CONFLICT',
+        'Multiple active local work records point to the committed target directory; manual review is required'
+      );
+    }
+
+    const exactLocal = exactLocalMatches[0];
+    const competingActiveSibling = this.database
+      .prepare(
+        `SELECT id
+         FROM archive_catalog_local_works
+         WHERE work_id = ?
+           AND is_active = 1
+           AND id <> ?
+         LIMIT 1`
+      )
+      .get(mapping.work_id, exactLocal?.id ?? -1);
+    if (competingActiveSibling) {
+      return routeReconcileReview(
+        'TARGET_IDENTITY_CONFLICT',
+        'Another active local copy already exists for this Work; refusing to substitute a sibling copy'
+      );
+    }
+
+    if (!exactLocal) {
       this.updateJob(jobId, {
         status: 'reconciling',
         phase: 'reconciling',
         errorCode: 'RECONCILIATION_INCOMPLETE',
-        errorDetail: 'The target exists, but the source work is not yet linked to an active local work'
+        errorDetail: 'The target exists, but the committed target directory is not yet linked to an active local work'
       });
       return this.getJob(jobId);
     }
+
+    if (
+      exactLocal.work_id !== mapping.work_id ||
+      exactLocal.match_status !== 'matched' ||
+      exactLocal.identity_policy === 'local_only'
+    ) {
+      return routeReconcileReview(
+        'TARGET_IDENTITY_CONFLICT',
+        'The committed target directory belongs to a different or protected local identity; manual review is required'
+      );
+    }
+
+    if (exactLocal.primary_local_work_id !== null && exactLocal.primary_local_work_id !== exactLocal.id) {
+      return routeReconcileReview(
+        'TARGET_IDENTITY_CONFLICT',
+        'This Work already specifies a different primary local copy; refusing to replace the primary copy automatically'
+      );
+    }
+
+    if (galleryPost) {
+      const occupiedByOther = this.database
+        .prepare('SELECT id FROM archive_catalog_local_works WHERE post_id = ? AND id <> ?')
+        .get(galleryPost.id, exactLocal.id);
+      if (occupiedByOther) {
+        return routeReconcileReview(
+          'TARGET_POST_CONFLICT',
+          'The indexed gallery Post is already occupied by another local copy; manual review is required'
+        );
+      }
+      if (exactLocal.post_id !== null && exactLocal.post_id !== galleryPost.id) {
+        return routeReconcileReview(
+          'TARGET_POST_CONFLICT',
+          'The local copy is already bound to a different gallery Post; manual review is required'
+        );
+      }
+      if (exactLocal.post_id === null) {
+        try {
+          new WorkIdentityService(this.database).attachPost(exactLocal.id, galleryPost.id);
+          exactLocal.post_id = galleryPost.id;
+        } catch (error) {
+          return routeReconcileReview(
+            'TARGET_POST_CONFLICT',
+            error instanceof Error ? error.message : 'Unable to bind exact gallery Post to committed local copy'
+          );
+        }
+      }
+    }
+
     const task = this.database.prepare('SELECT status FROM archive_catalog_download_tasks WHERE id = ?').get(mapping.archive_download_task_id) as { status: string } | undefined;
     if (task?.status !== 'ingested') {
+      const heldOrManual = Boolean(
+        this.database
+          .prepare(
+            `SELECT 1
+             FROM archive_catalog_source_works source_works
+             WHERE source_works.id = ?
+               AND (
+                 ${explicitAcquisitionHeldSql('source_works')}
+                 OR EXISTS (
+                   SELECT 1
+                   FROM archive_catalog_work_decisions manual
+                   WHERE manual.local_work_id = ?
+                 )
+               )`
+          )
+          .get(mapping.source_work_id, exactLocal.id)
+      );
+      if (heldOrManual) {
+        return routeReconcileReview(
+          'SOURCE_ACQUISITION_REVIEW_REQUIRED',
+          'Explicit version decision or review hold prevents automatic settlement; manual confirmation is required'
+        );
+      }
       this.updateJob(jobId, {
         status: 'reconciling',
         phase: 'reconciling',
@@ -3165,8 +3372,9 @@ export class LocalIngestService {
       return this.getJob(jobId);
     }
     Object.assign(summary, {
-      localWorkId: local.id,
-      localCopyRelativePath: local.relative_path,
+      localWorkId: exactLocal.id,
+      ...(exactLocal.post_id !== null ? { localPostId: exactLocal.post_id } : {}),
+      localCopyRelativePath: exactLocal.relative_path,
       sourceReconciled: true,
       missingDifferenceCleared: task?.status === 'ingested'
     });
@@ -3180,7 +3388,7 @@ export class LocalIngestService {
       errorDetail: null,
       completedAt: nowIso()
     });
-    workTagAutoTagService.tryAutoTagWorkOnIngest(this.database, local.work_id);
+    workTagAutoTagService.tryAutoTagWorkOnIngest(this.database, exactLocal.work_id);
     if (settings.recycleAfterIngest && !retainOriginals) return this.retryCleanupClaimed(jobId);
     return this.getJob(jobId);
   }
@@ -3388,6 +3596,9 @@ export class LocalIngestService {
         : plannedCanonical === expectedCanonical;
       if (!sameTarget) throw new LocalIngestFailure('TARGET_PLAN_SOURCE_MISMATCH', 'The staged target no longer matches the persisted Job plan', true);
       if (await pathExists(summary.plannedTargetPath)) throw new LocalIngestFailure('TARGET_EXISTS', 'The planned target directory already exists', true);
+      if (this.localWorkExists(commitMapping.source_work_id)) {
+        throw new LocalIngestFailure('SOURCE_WORK_ALREADY_LOCAL', 'A verified local copy already exists for this source work', true);
+      }
       await maintenanceOperationLock.runExclusive(async () => {
         assertVolumeWritableForCommitSync(this.database, commitPlan.volumeId, {
           expectedLiveRoot: commitPlan.volumeRootPath

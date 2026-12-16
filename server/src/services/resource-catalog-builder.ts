@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
 import { effectiveWorkSortSql } from '../db/work-sort-sql.js';
+import {
+  buildNoCompetingFolderOwnerSql,
+  buildUniqueLegacyPostIdSubquerySql
+} from '../db/work-visibility-predicate.js';
 import { publicSortEstimate } from './work-sort-estimate.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { buildMirrorPostUrl } from './upstream/upstream-network.js';
@@ -43,9 +47,13 @@ type Copy = {
   trashed: number | null;
   otherFileCount: number;
   explicitCover: number;
+  uniqueFolderOwner: number;
+  folderVolumeId?: number | null;
+  galleryFolderVolumeId?: number | null;
+  postFolderVolumeId?: number | null;
 };
-type Media = {
-  localId: number;
+type PostMedia = {
+  postId: number;
   imageCount: number;
   videoCount: number;
   mediaBytes: number | null;
@@ -129,6 +137,9 @@ export class ResourceCatalogBuilder {
         )
         .all(creatorId) as unknown as Work[];
       const estimates = new Map(works.map(work => [work.id, work.sortEvidence ? publicSortEstimate(work.sortEvidence) : undefined]));
+      const legacyFallbackPostSubquery = buildUniqueLegacyPostIdSubquerySql('l', 'f', 'w', {
+        includeVolumeCheck: true
+      });
       const locals = db
         .prepare(
           `SELECT l.id,l.work_id AS workId,p.id AS postId,l.folder_name AS directoryName,l.is_active AS active,
@@ -136,34 +147,65 @@ export class ResourceCatalogBuilder {
         gallery_folder.role AS folderRole,f.gallery_folder_id AS folderId,
         p.folder_id AS postFolderId,${effectiveWorkSortSql('w.id', 'p.sort_timestamp')} AS sortTimestamp,p.is_deleted AS deleted,p.is_trashed AS trashed,
         l.other_file_count AS otherFileCount,
-        CASE WHEN first_image.folder_id=p.folder_id AND lower(first_image.filename) IN ('cover.jpg','cover.jpeg','cover.png','cover.webp','cover.avif','cover.gif') THEN 1 ELSE 0 END AS explicitCover
+        CASE WHEN first_image.folder_id=p.folder_id AND lower(first_image.filename) IN ('cover.jpg','cover.jpeg','cover.png','cover.webp','cover.avif','cover.gif') THEN 1 ELSE 0 END AS explicitCover,
+        CASE WHEN f.gallery_folder_id IS NOT NULL AND ${buildNoCompetingFolderOwnerSql('f.gallery_folder_id', 'f')} THEN 1 ELSE 0 END AS uniqueFolderOwner,
+        f.volume_id AS folderVolumeId,gallery_folder.volume_id AS galleryFolderVolumeId,post_folder.volume_id AS postFolderVolumeId
         FROM archive_catalog_works w JOIN archive_catalog_local_works l ON l.work_id=w.id
         JOIN archive_catalog_local_creator_folders f ON f.id=l.local_creator_folder_id
         LEFT JOIN folders gallery_folder ON gallery_folder.id=f.gallery_folder_id
-        LEFT JOIN posts p ON p.id=COALESCE(l.post_id,(SELECT legacy.id FROM posts legacy
-          WHERE l.match_status='matched' AND legacy.folder_id=f.gallery_folder_id
-          AND legacy.source_path=rtrim(replace(f.relative_path,char(92),'/'),'/') || '/' || ltrim(replace(l.relative_path,char(92),'/'),'/')))
+        LEFT JOIN posts p ON p.id=COALESCE(l.post_id,(${legacyFallbackPostSubquery}))
+        LEFT JOIN folders post_folder ON post_folder.id=p.folder_id
         LEFT JOIN post_items first_item ON first_item.post_id=p.id AND first_item.position=1
         LEFT JOIN images first_image ON first_image.id=first_item.image_id
         WHERE w.creator_id=? ORDER BY l.id`,
         )
         .all(creatorId) as unknown as Copy[];
-      // Drive this aggregate from creator-scoped copies, not from the global media visibility index.
-      const media = db
-        .prepare(
-          `SELECT l.id AS localId,COUNT(CASE WHEN i.media_type='image' THEN 1 END) AS imageCount,
-        COUNT(CASE WHEN i.media_type='video' THEN 1 END) AS videoCount,COUNT(i.id) AS memberCount,
-        CASE WHEN COUNT(i.id)=0 OR SUM(CASE WHEN i.file_size<0 OR i.file_size IS NULL THEN 1 ELSE 0 END)>0 THEN NULL ELSE SUM(i.file_size) END AS mediaBytes
-        FROM archive_catalog_works w JOIN archive_catalog_local_works l ON l.work_id=w.id
-        JOIN archive_catalog_local_creator_folders f ON f.id=l.local_creator_folder_id
-        JOIN posts p ON p.id=COALESCE(l.post_id,(SELECT legacy.id FROM posts legacy
-          WHERE l.match_status='matched' AND legacy.folder_id=f.gallery_folder_id
-          AND legacy.source_path=rtrim(replace(f.relative_path,char(92),'/'),'/') || '/' || ltrim(replace(l.relative_path,char(92),'/'),'/')))
-        CROSS JOIN post_items pi ON pi.post_id=p.id CROSS JOIN images i ON i.id=pi.image_id
-        WHERE w.creator_id=? AND i.is_deleted=0 AND i.is_trashed=0 AND i.media_type IN ('image','video')
-        AND instr(replace(i.relative_path,char(92),'/'),'/_未支持格式原件/')=0 GROUP BY l.id`,
+      const isCopyOwned = (copy: Copy | undefined): copy is Copy =>
+        Boolean(
+          copy &&
+            copy.ownerId === creatorId &&
+            copy.matchStatus === 'matched' &&
+            copy.localMatchStatus === 'matched' &&
+            copy.folderRole === 'normal' &&
+            !copy.explicitCover &&
+            copy.folderId !== null &&
+            copy.folderId === copy.postFolderId &&
+            copy.uniqueFolderOwner === 1 &&
+            copy.folderVolumeId === copy.galleryFolderVolumeId &&
+            copy.folderVolumeId === copy.postFolderVolumeId
+        );
+      // Drive this aggregate from already-resolved owned creator-scoped Post IDs in a single batched query
+      // (avoids re-running legacy subqueries and strictly enforces p.is_deleted=0 AND p.is_trashed=0).
+      const ownedLivePostIds = [
+        ...new Set(
+          locals
+            .filter((copy) => isCopyOwned(copy) && copy.postId !== null && copy.deleted === 0 && copy.trashed === 0)
+            .map((copy) => copy.postId!)
         )
-        .all(creatorId) as unknown as Media[];
+      ];
+      const mediaByPostId = new Map<number, PostMedia>();
+      if (ownedLivePostIds.length > 0) {
+        const mediaRows = db
+          .prepare(
+            `SELECT p.id AS postId,
+              COUNT(CASE WHEN i.media_type='image' THEN 1 END) AS imageCount,
+              COUNT(CASE WHEN i.media_type='video' THEN 1 END) AS videoCount,
+              COUNT(i.id) AS memberCount,
+              CASE WHEN COUNT(i.id)=0 OR SUM(CASE WHEN i.file_size<0 OR i.file_size IS NULL THEN 1 ELSE 0 END)>0 THEN NULL ELSE SUM(i.file_size) END AS mediaBytes
+            FROM posts p
+            CROSS JOIN post_items pi ON pi.post_id=p.id
+            CROSS JOIN images i ON i.id=pi.image_id
+            WHERE p.id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
+              AND p.is_deleted=0 AND p.is_trashed=0
+              AND i.is_deleted=0 AND i.is_trashed=0 AND i.media_type IN ('image','video')
+              AND instr(replace(i.relative_path,char(92),'/'),'/_未支持格式原件/')=0
+            GROUP BY p.id`
+          )
+          .all(JSON.stringify(ownedLivePostIds)) as unknown as PostMedia[];
+        for (const row of mediaRows) {
+          mediaByPostId.set(Number(row.postId), row);
+        }
+      }
       const sourceRows = db
         .prepare(
           `SELECT s.work_id AS workId,s.id AS sourceWorkId,s.source AS platform,s.source_order AS sourceOrder,
@@ -213,14 +255,7 @@ export class ResourceCatalogBuilder {
       );
       const reliablyLinkedPosts = new Set(
         locals
-          .filter(
-            (copy) =>
-              copy.postId !== null &&
-              copy.ownerId === creatorId &&
-              copy.matchStatus === 'matched' &&
-              copy.localMatchStatus === 'matched' &&
-              copy.folderId === copy.postFolderId,
-          )
+          .filter((copy) => copy.postId !== null && isCopyOwned(copy))
           .map((copy) => copy.postId),
       );
       const legacyGaps = candidatePosts
@@ -311,7 +346,13 @@ export class ResourceCatalogBuilder {
         list.push(copy);
         byWork.set(copy.workId, list);
       }
-      const mediaById = new Map(media.map((row) => [row.localId, row]));
+      const mediaById = new Map<number, PostMedia>();
+      for (const copy of locals) {
+        if (isCopyOwned(copy) && copy.postId !== null && copy.deleted === 0 && copy.trashed === 0) {
+          const postMedia = mediaByPostId.get(copy.postId);
+          if (postMedia) mediaById.set(copy.id, postMedia);
+        }
+      }
       const sourcesByWork = new Map<number, ResourceCatalogSource[]>();
       for (const source of sourceRows) {
         const list = sourcesByWork.get(source.workId) ?? [];
@@ -362,15 +403,7 @@ export class ResourceCatalogBuilder {
           excludedDeletedWorks += 1;
           continue;
         }
-        const owned =
-          primary &&
-          primary.ownerId === creatorId &&
-          primary.matchStatus === 'matched' &&
-          primary.localMatchStatus === 'matched' &&
-          primary.folderRole === 'normal' &&
-          !primary.explicitCover &&
-          primary.folderId === primary.postFolderId &&
-          (ownerCounts.get(primary.folderId!) ?? 0) <= 1;
+        const owned = isCopyOwned(primary);
         const sortable =
           owned &&
           primary.postId !== null &&
@@ -426,24 +459,19 @@ export class ResourceCatalogBuilder {
         copies.set(
           work.id,
           all.map((copy) => {
+            const copyIsOwned = isCopyOwned(copy);
             const m = mediaById.get(copy.id);
             return {
               localWorkId: copy.id,
-              postId: copy.deleted || copy.trashed ? null : copy.postId,
+              postId: !copyIsOwned || copy.deleted || copy.trashed ? null : copy.postId,
               directoryName: nameOnly(copy.directoryName),
               primary: copy.id === primary?.id,
               indexedAvailable: Boolean(
+                copyIsOwned &&
                 copy.active &&
                 copy.folderActive &&
                 copy.deleted === 0 &&
-                copy.trashed === 0 &&
-                copy.ownerId === creatorId &&
-                copy.matchStatus === 'matched' &&
-                copy.localMatchStatus === 'matched' &&
-                copy.folderRole === 'normal' &&
-                !copy.explicitCover &&
-                copy.folderId === copy.postFolderId &&
-                (ownerCounts.get(copy.folderId!) ?? 0) <= 1,
+                copy.trashed === 0,
               ),
               imageCount: m?.imageCount ?? null,
               videoCount: m?.videoCount ?? null,

@@ -2054,6 +2054,8 @@
     "detailEmptyDescription": "当前图库中没有符合此智能合集筛选条件的可见作品。",
     "savedFromExploreNotice": "已将当前筛选存为智能合集「{name}」。",
     "viewSmartCollection": "查看智能合集",
+    "saveBlockedDictError": "标签词典尚未加载成功，已阻止保存以避免丢失标签条件并扩大合集范围，请重试。",
+    "saveBlockedUnresolvedTags": "无法存为智能合集：存在无法识别的标签条件（{tags}），请先移除或修正后再保存，避免合集范围被静默扩大。",
     "editor": {
       "createTitle": "新建智能动态合集",
       "editTitle": "编辑智能动态合集",
@@ -2079,7 +2081,9 @@
       "bucketExcludeShort": "排除",
       "creatorsTitle": "限定指定博主（可选）",
       "creatorSearchPlaceholder": "输入博主名称检索...",
-      "createConfirm": "创建智能合集"
+      "createConfirm": "创建智能合集",
+      "unresolvedTagsError": "以下引用的标签已不存在或无法解析（{tags}），请先移除后再保存。",
+      "targetChangedError": "当前查看的智能合集已切换，已阻止提交以避免写错目标，请重新打开编辑器。"
     }
   }
 }

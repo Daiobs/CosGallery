@@ -15,6 +15,7 @@ import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER } from '../../db/storage-volume-bo
 import { volumeRegistryService } from '../volume-registry-service.js';
 import { buildMirrorPostUrl } from './upstream-network.js';
 import { invalidateUpstreamRadarCache, UpstreamRadarService } from './upstream-radar-service.js';
+import { loadOccupiedStagingTasksByEntryId } from './upstream-staging-occupancy.js';
 
 export const DEFAULT_CLOUD_STAGING_ROOT = '我的网盘/cos待入库总汇';
 export const DEFAULT_BATCH_MAX_CREATORS = 50;
@@ -1885,28 +1886,13 @@ export class UpstreamStagingService {
         throw new UpstreamStagingError('所选范围内没有可加入暂存批次的新增净缺失条目。', 'NO_ELIGIBLE_ENTRIES', 400);
       }
 
-      // Check existing active staging tasks for these entries (aligned with pending-feed & computePipelineSummary:
-      // non-cancelled batch + pending..unpacked + failed).
-      const activeEntryIds = new Set<number>();
-      for (const chunk of chunkArray(
-        nonIgnoredCandidates.map((c) => c.entry_id),
-        SQLITE_IN_CHUNK_SIZE
-      )) {
-        const ph = chunk.map(() => '?').join(',');
-        const rows = this.db
-          .prepare(
-            `SELECT t.entry_id
-             FROM upstream_staging_tasks t
-             JOIN upstream_staging_batches b ON b.id = t.batch_id
-             WHERE t.entry_id IN (${ph})
-               AND b.status != 'cancelled'
-               AND t.status IN ('pending','claimed','staged','downloaded','unpacking','unpacked','failed')`
-          )
-          .all(...chunk) as Array<{ entry_id: number }>;
-        for (const r of rows) activeEntryIds.add(Number(r.entry_id));
-      }
+      // Check existing occupying staging tasks for these entries via the shared occupancy helper
+      // (aligned with radar reconciliation, pending-feed & computePipelineSummary).
+      const occupiedByEntry = loadOccupiedStagingTasksByEntryId(this.db, {
+        entryIds: nonIgnoredCandidates.map((c) => c.entry_id)
+      });
 
-      const eligibleCandidates = nonIgnoredCandidates.filter((c) => !activeEntryIds.has(c.entry_id));
+      const eligibleCandidates = nonIgnoredCandidates.filter((c) => !occupiedByEntry.has(c.entry_id));
       const skippedActiveCount = nonIgnoredCandidates.length - eligibleCandidates.length;
 
       let targetBatchId = input.batchId ?? this.generateBatchId();

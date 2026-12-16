@@ -136,6 +136,25 @@ export interface ReconciledLocalCandidate {
   otherSourceNames: string[];
 }
 
+export type UpstreamDeclarationChangedField = 'title' | 'images' | 'videos' | 'bytes' | 'entry_key';
+
+export interface UpstreamDeclarationSnapshotView {
+  title: string;
+  mediaSummary: string | null;
+  declaredImages: number | null;
+  declaredVideos: number | null;
+  declaredBytes: number | null;
+}
+
+export interface UpstreamDeclarationChangeSummary {
+  kind: 'same_key_drift' | 'order_collision_key_shift';
+  previousSourceWorkId: string;
+  previousWorkId: number;
+  previous: UpstreamDeclarationSnapshotView;
+  current: UpstreamDeclarationSnapshotView;
+  changedFields: UpstreamDeclarationChangedField[];
+}
+
 export interface ReconciledUpstreamEntry {
   entryId: number;
   entryKey: string;
@@ -153,7 +172,12 @@ export interface ReconciledUpstreamEntry {
   ignoredAt?: string | null;
   ignoredReason?: string | null;
   bucket: 'confirmed_satisfied' | 'likely_owned_unaccepted' | 'net_missing' | 'ignored';
-  subKind: 'local_exact_match' | 'other_source_only_match' | 'ambiguous_local_candidate' | null;
+  subKind:
+    | 'local_exact_match'
+    | 'other_source_only_match'
+    | 'ambiguous_local_candidate'
+    | 'source_declaration_changed'
+    | null;
   canOneClickConfirm: boolean;
   reason: string;
   recommendedLocalWorkId: number | null;
@@ -166,6 +190,8 @@ export interface ReconciledUpstreamEntry {
   unpackJobId?: number | null;
   unpackStatus?: string | null;
   isUpstreamPlaceholder?: boolean;
+  declarationFingerprint?: string | null;
+  declarationChange?: UpstreamDeclarationChangeSummary | null;
 }
 
 export interface UpstreamPendingFeedEntry {
@@ -218,6 +244,7 @@ export interface CreatorReconciliationCounts {
   likelyOwnedConfirmable: number;
   likelyOwnedOtherSourceOnly: number;
   likelyOwnedAmbiguous: number;
+  likelyOwnedDeclarationChanged?: number;
   netMissing: number;
   ignored?: number;
   totalLegacyCostuanCoMigrations: number;
@@ -361,6 +388,11 @@ export interface UpstreamSyncResult {
   circuitOpenCount: number;
   errorCount: number;
   cursorModifiedGmt: string | null;
+  isTargeted?: boolean;
+  incrementalTruncated?: boolean;
+  isComplete?: boolean;
+  cursorAdvanced?: boolean;
+  missingPostIds?: number[];
 }
 
 export interface ConfirmLegacyCoverageReceipt {
@@ -572,7 +604,7 @@ export async function confirmLegacyLocalCoverage(
     source: string;
     requestKey: string;
     reason?: string;
-    items: Array<{ entryId: number; localWorkId: number }>;
+    items: Array<{ entryId: number; localWorkId: number; expectedDeclarationFingerprint?: string }>;
   }
 ): Promise<ConfirmLegacyCoverageReceipt> {
   return requestJson<ConfirmLegacyCoverageReceipt>(

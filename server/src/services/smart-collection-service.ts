@@ -730,6 +730,7 @@ export class SmartCollectionService {
         filter
       };
     }
+    this.validateFilterReferences(filter);
     const discovery = this.workTagService.discoverVisiblePosts(toDiscoveryFilter(filter));
     const coverPostIds = discovery.orderedPostIds.slice(0, 4);
     const coversByPostId = this.loadCoverPreviewsByPostIds(coverPostIds);

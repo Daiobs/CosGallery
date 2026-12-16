@@ -36,6 +36,19 @@
           {{ saveError }}
         </p>
 
+        <p
+          v-if="unresolvedTagIds.length > 0"
+          class="sc-modal__alert"
+          role="alert"
+          data-test="sc-editor-unresolved-tags-error"
+        >
+          {{
+            t('smartCollections.editor.unresolvedTagsError', {
+              tags: unresolvedTagIds.map((id) => tagName(id)).join(', ')
+            })
+          }}
+        </p>
+
         <!-- Basic info -->
         <div class="sc-editor__grid">
           <label class="sc-editor__field">
@@ -469,6 +482,8 @@ let previewTimer: ReturnType<typeof setTimeout> | null = null;
 let creatorTimer: ReturnType<typeof setTimeout> | null = null;
 let previewSeq = 0;
 let creatorSeq = 0;
+const sessionMode = ref<'create' | 'edit'>('create');
+const sessionTargetId = ref<number | null>(null);
 
 const isEdit = computed(() => props.collection !== null);
 const selectedLabels = computed(() => new Set(formLabels.value));
@@ -487,8 +502,36 @@ const currentFilter = computed<SmartCollectionFilter>(() =>
   })
 );
 
+const unresolvedTagIds = computed<number[]>(() => {
+  if (!workTagsStore.loaded) return [];
+  const seen = new Set<number>();
+  const missing: number[] = [];
+  for (const id of [...formTagAll.value, ...formTagAny.value, ...formTagExclude.value]) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    if (!workTagsStore.byId.has(id)) {
+      missing.push(id);
+    }
+  }
+  return missing;
+});
+
+const targetMismatch = computed(
+  () =>
+    props.open &&
+    (sessionMode.value === 'edit'
+      ? (props.collection?.id ?? null) !== sessionTargetId.value
+      : props.collection !== null)
+);
+
 const hasCondition = computed(() => hasActiveSmartCollectionFilter(currentFilter.value));
-const canSubmit = computed(() => formName.value.trim().length > 0 && hasCondition.value);
+const canSubmit = computed(
+  () =>
+    formName.value.trim().length > 0 &&
+    hasCondition.value &&
+    unresolvedTagIds.value.length === 0 &&
+    !targetMismatch.value
+);
 
 const filteredTags = computed(() => {
   const q = tagQuery.value.trim().toLowerCase();
@@ -533,6 +576,8 @@ function hydrateForm() {
 
   const names = new Map<number, string>();
   if (props.collection) {
+    sessionMode.value = 'edit';
+    sessionTargetId.value = props.collection.id;
     formName.value = props.collection.name;
     formDescription.value = props.collection.description ?? '';
     formIsPinned.value = props.collection.isPinned;
@@ -550,6 +595,8 @@ function hydrateForm() {
       names.set(c.id, c.canonicalName);
     }
   } else {
+    sessionMode.value = 'create';
+    sessionTargetId.value = null;
     const f = props.initialFilter ?? {};
     formName.value = props.initialName ?? '';
     formDescription.value = '';
@@ -596,6 +643,7 @@ function schedulePreview() {
       previewError.value = null;
     } catch (error) {
       if (seq !== previewSeq || !props.open || !hasCondition.value) return;
+      previewResult.value = null;
       previewError.value = error instanceof Error ? error.message : t('smartCollections.actionError');
     } finally {
       if (seq === previewSeq) {
@@ -605,25 +653,45 @@ function schedulePreview() {
   }, 180);
 }
 
+function resetAsyncState() {
+  if (previewTimer) {
+    clearTimeout(previewTimer);
+    previewTimer = null;
+  }
+  if (creatorTimer) {
+    clearTimeout(creatorTimer);
+    creatorTimer = null;
+  }
+  previewSeq += 1;
+  creatorSeq += 1;
+  previewLoading.value = false;
+  previewResult.value = null;
+  previewError.value = null;
+  saveError.value = null;
+}
+
 watch(
-  () => props.open,
-  (isOpen) => {
-    if (isOpen) {
+  [() => props.open, () => props.collection?.id ?? null],
+  ([isOpen, nextTargetId], previous) => {
+    const prevOpen = previous ? previous[0] : false;
+    if (!isOpen) {
+      resetAsyncState();
+      sessionMode.value = 'create';
+      sessionTargetId.value = null;
+      return;
+    }
+    if (!prevOpen) {
       void workTagsStore.ensureLoaded();
       hydrateForm();
       schedulePreview();
-    } else {
-      if (previewTimer) {
-        clearTimeout(previewTimer);
-        previewTimer = null;
+      return;
+    }
+    const expectedId = sessionMode.value === 'edit' ? sessionTargetId.value : null;
+    if (nextTargetId !== expectedId) {
+      resetAsyncState();
+      if (!saving.value) {
+        emit('close');
       }
-      if (creatorTimer) {
-        clearTimeout(creatorTimer);
-        creatorTimer = null;
-      }
-      previewSeq += 1;
-      creatorSeq += 1;
-      previewLoading.value = false;
     }
   },
   { immediate: true }
@@ -740,7 +808,17 @@ function handleClose() {
 }
 
 async function handleSubmit() {
-  if (!canSubmit.value || saving.value) return;
+  if (saving.value) return;
+  const liveTargetId = props.collection?.id ?? null;
+  if (
+    (sessionMode.value === 'edit' && (sessionTargetId.value === null || liveTargetId !== sessionTargetId.value)) ||
+    (sessionMode.value === 'create' && liveTargetId !== null)
+  ) {
+    saveError.value = t('smartCollections.editor.targetChangedError');
+    return;
+  }
+  if (!canSubmit.value) return;
+  const expectedTargetId = sessionMode.value === 'edit' ? sessionTargetId.value : null;
   saving.value = true;
   saveError.value = null;
   try {
@@ -750,9 +828,10 @@ async function handleSubmit() {
       filter: currentFilter.value,
       isPinned: formIsPinned.value
     };
-    const saved = props.collection
-      ? await smartCollectionsStore.updateCollection(props.collection.id, payload)
-      : await smartCollectionsStore.createCollection(payload);
+    const saved =
+      expectedTargetId !== null
+        ? await smartCollectionsStore.updateCollection(expectedTargetId, payload)
+        : await smartCollectionsStore.createCollection(payload);
     emit('saved', saved);
   } catch (error) {
     saveError.value = error instanceof Error ? error.message : t('smartCollections.actionError');

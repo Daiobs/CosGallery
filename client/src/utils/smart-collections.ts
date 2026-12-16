@@ -36,23 +36,41 @@ export function buildSmartCollectionFilterFromExplore(
   filters: WorkDiscoveryFilters,
   tagsBySlug: ReadonlyMap<string, WorkTagDefinitionSummary>,
   isAdmin: boolean
-): { filter: SmartCollectionFilter; suggestedName: string } {
+): {
+  filter: SmartCollectionFilter;
+  suggestedName: string;
+  unresolvedIncludeSlugs: string[];
+  unresolvedExcludeSlugs: string[];
+} {
+  const resolveBySlug = (slug: string): WorkTagDefinitionSummary | undefined => {
+    const exact = tagsBySlug.get(slug);
+    if (exact) return exact;
+    const lowered = slug.trim().toLowerCase();
+    return lowered !== slug ? tagsBySlug.get(lowered) : undefined;
+  };
+
   const tagAllIds: number[] = [];
   const nameParts: string[] = [];
+  const unresolvedIncludeSlugs: string[] = [];
 
   for (const slug of filters.tags ?? []) {
-    const def = tagsBySlug.get(slug);
+    const def = resolveBySlug(slug);
     if (def) {
       tagAllIds.push(def.id);
       if (nameParts.length < 2) nameParts.push(def.displayName);
+    } else {
+      unresolvedIncludeSlugs.push(slug);
     }
   }
 
   const tagExcludeIds: number[] = [];
+  const unresolvedExcludeSlugs: string[] = [];
   for (const slug of filters.tagExclude ?? []) {
-    const def = tagsBySlug.get(slug);
+    const def = resolveBySlug(slug);
     if (def) {
       tagExcludeIds.push(def.id);
+    } else {
+      unresolvedExcludeSlugs.push(slug);
     }
   }
 
@@ -78,7 +96,9 @@ export function buildSmartCollectionFilterFromExplore(
 
   return {
     filter,
-    suggestedName: nameParts.join(' · ').slice(0, 80)
+    suggestedName: nameParts.join(' · ').slice(0, 80),
+    unresolvedIncludeSlugs,
+    unresolvedExcludeSlugs
   };
 }
 

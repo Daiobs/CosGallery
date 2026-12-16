@@ -48,7 +48,7 @@ function sourcePathVariantsSql(canonicalExpr: string): string {
   )`;
 }
 
-function buildNoCompetingFolderOwnerSql(galleryFolderIdExpr: string, folderAlias: string): string {
+export function buildNoCompetingFolderOwnerSql(galleryFolderIdExpr: string, folderAlias: string): string {
   return `NOT EXISTS (
     SELECT 1
     FROM archive_catalog_local_creator_folders competing_folder
@@ -78,7 +78,6 @@ function buildNoCompetingLocalWorkSql(
       ON competing_copy.local_creator_folder_id = competing_copy_folder.id
     WHERE competing_copy_folder.gallery_folder_id = ${galleryFolderIdExpr}
       ${volumeIdExpr ? `AND competing_copy_folder.volume_id = ${volumeIdExpr}` : ''}
-      AND competing_copy_folder.match_status = 'matched'
       AND competing_copy.id <> ${copyAlias}.id
       AND (competing_copy.is_active = 1 OR ${copyAlias}.is_active = 0)
       AND ${compFolderNorm} <> ''
@@ -161,17 +160,24 @@ export function buildDefaultWorkCopySql(
     FROM archive_catalog_local_works presentation_copy
     JOIN archive_catalog_works presentation_work
       ON presentation_work.id = presentation_copy.work_id
+    JOIN archive_catalog_local_creator_folders presentation_folder
+      ON presentation_folder.id = presentation_copy.local_creator_folder_id
+    JOIN folders presentation_gallery_folder
+      ON presentation_gallery_folder.id = ${postAlias}.folder_id
     WHERE presentation_copy.post_id = ${postAlias}.id
       AND presentation_work.primary_local_work_id IS NOT NULL
+      AND presentation_copy.match_status = 'matched'
+      AND presentation_folder.match_status = 'matched'
+      AND presentation_folder.creator_id IS NOT NULL
+      AND presentation_folder.creator_id = presentation_work.creator_id
+      AND presentation_folder.gallery_folder_id = ${postAlias}.folder_id
+      AND presentation_gallery_folder.role = 'normal'
+      ${includeVolumeCheck ? 'AND presentation_folder.volume_id = presentation_gallery_folder.volume_id' : ''}
+      AND ${buildNoCompetingFolderOwnerSql(`${postAlias}.folder_id`, 'presentation_folder')}
       AND (
         presentation_work.primary_local_work_id <> presentation_copy.id
         OR presentation_copy.is_active <> 1
-        OR NOT EXISTS (
-          SELECT 1
-          FROM archive_catalog_local_creator_folders presentation_folder
-          WHERE presentation_folder.id = presentation_copy.local_creator_folder_id
-            AND presentation_folder.is_active = 1
-        )
+        OR presentation_folder.is_active <> 1
       )
   ) AND (
     EXISTS (
@@ -230,6 +236,42 @@ export function buildDefaultWorkCopySqlForDb(db: DatabaseSync, postAlias = 'post
     return '1 = 1';
   }
   return buildDefaultWorkCopySql(postAlias, { includeVolumeCheck: support.hasVolumeId });
+}
+
+/**
+ * Pre-resolved excluded Post IDs for explicit `post_id IS NOT NULL` replicas whose Work
+ * has an explicit `primary_local_work_id`. Mirrors the explicit branch of `buildDefaultWorkCopySql`
+ * (including same-volume, normal-folder, same-folder, matched-owner, and unambiguous folder owner).
+ */
+export function buildExcludedExplicitPrimaryCopyPostIdsSql(
+  options: WorkVisibilitySqlOptions = {}
+): string {
+  const includeVolumeCheck = options.includeVolumeCheck ?? true;
+  return `SELECT DISTINCT presentation_copy.post_id AS postId
+  FROM archive_catalog_local_works presentation_copy
+  JOIN archive_catalog_works presentation_work
+    ON presentation_work.id = presentation_copy.work_id
+  JOIN archive_catalog_local_creator_folders presentation_folder
+    ON presentation_folder.id = presentation_copy.local_creator_folder_id
+  JOIN posts explicit_post
+    ON explicit_post.id = presentation_copy.post_id
+  JOIN folders presentation_gallery_folder
+    ON presentation_gallery_folder.id = explicit_post.folder_id
+  WHERE presentation_copy.post_id IS NOT NULL
+    AND presentation_work.primary_local_work_id IS NOT NULL
+    AND presentation_copy.match_status = 'matched'
+    AND presentation_folder.match_status = 'matched'
+    AND presentation_folder.creator_id IS NOT NULL
+    AND presentation_folder.creator_id = presentation_work.creator_id
+    AND presentation_folder.gallery_folder_id = explicit_post.folder_id
+    AND presentation_gallery_folder.role = 'normal'
+    ${includeVolumeCheck ? 'AND presentation_folder.volume_id = presentation_gallery_folder.volume_id' : ''}
+    AND ${buildNoCompetingFolderOwnerSql('explicit_post.folder_id', 'presentation_folder')}
+    AND (
+      presentation_work.primary_local_work_id <> presentation_copy.id
+      OR presentation_copy.is_active <> 1
+      OR presentation_folder.is_active <> 1
+    )`;
 }
 
 /**
@@ -315,6 +357,7 @@ export function buildUniqueLegacyPostIdSubquerySql(
     AND ${folderAlias}.creator_id = ${workAlias}.creator_id
     AND ${folderAlias}.gallery_folder_id IS NOT NULL
     AND legacy_gallery_folder.id = ${folderAlias}.gallery_folder_id
+    AND legacy_gallery_folder.role = 'normal'
     ${includeVolumeCheck ? `AND ${folderAlias}.volume_id = legacy_gallery_folder.volume_id` : ''}
     AND ${folderNorm} <> ''
     AND ${copyChildNorm} <> ''

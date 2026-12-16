@@ -177,6 +177,9 @@ export const OPTIONAL_WAVE1_SUITES = [
   'test/governance-stage1-unpack-and-shutdown.test.ts',
   'test/governance-stage1-review-recovery.test.ts',
   'test/governance-stage1-volume-rebind.test.ts',
+  'test/governance-stage2-wave1b.test.ts',
+  'test/governance-stage2-work-identity.test.ts',
+  'test/governance-stage2-upstream-radar.test.ts',
 ];
 
 // Empirically measured Windows CI suite weights (seconds, with Defender exclusion and
@@ -212,6 +215,9 @@ export const SUITE_WEIGHT_SECONDS = {
   'test/governance-stage1-review-recovery.test.ts': 12,
   'test/archive-bridge-security.test.ts': 8,
   'test/governance-stage1-unpack-and-shutdown.test.ts': 8,
+  'test/governance-stage2-wave1b.test.ts': 5,
+  'test/governance-stage2-work-identity.test.ts': 5,
+  'test/governance-stage2-upstream-radar.test.ts': 5,
   'test/storage-topology-validator.test.ts': 7,
   'test/shutdown-coordinator.test.ts': 6,
   'test/local-ingest-hardening.test.ts': 4,
