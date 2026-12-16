@@ -42,6 +42,7 @@ import { RouterLink, useRoute, useRouter } from 'vue-router';
 import ConfirmDialog from '../components/ConfirmDialog.vue';
 import ErrorState from '../components/ErrorState.vue';
 import PostViewer from '../components/PostViewer.vue';
+import { useAuthStore } from '../stores/auth';
 import { useFoldersStore } from '../stores/folders';
 import { useViewerStore } from '../stores/viewer';
 import { trashPostMedia } from '../api/media-trash';
@@ -61,6 +62,7 @@ const emit = defineEmits<{
   removedWork: [];
 }>();
 
+const authStore = useAuthStore();
 const viewerStore = useViewerStore();
 const foldersStore = useFoldersStore();
 const route = useRoute();
@@ -107,7 +109,7 @@ const deleteDialogMessage = computed(() => deleteTarget.value
   ? t(deleteTarget.value.last ? 'mediaRemoval.lastMessage' : 'mediaRemoval.message', { filename: deleteTarget.value.filename }) : '');
 
 async function loadImage() {
-  if (identityError.value) { viewerStore.reset(); return; }
+  if (identityError.value || !authStore.accessGranted) { viewerStore.reset(); return; }
   if (route.name === 'canonical-work-gallery' && props.authorizedWork?.id === imageId.value) {
     viewerStore.adoptAuthorizedWork(props.authorizedWork);
     return;
@@ -118,6 +120,45 @@ async function loadImage() {
 }
 
 watch([imageId, activeMediaType, canonicalCreatorId, () => props.authorizedWork, identityError], loadImage, { immediate: true });
+watch(
+  () => [
+    authStore.accessGranted,
+    authStore.authenticated,
+    authStore.role,
+    authStore.canAccessSettings,
+    authStore.canDeleteMedia
+  ] as const,
+  ([accessGranted, authenticated, role, canAccessSettings, canDeleteMedia], previous) => {
+    if (disposed || !previous) {
+      return;
+    }
+    if (!canDeleteMedia || !accessGranted) {
+      confirmDeleteOpen.value = false;
+      deleteTarget.value = null;
+      deleteError.value = null;
+    } else if (!mediaDeleting.value) {
+      cancelDelete();
+    }
+    const identityChanged =
+      accessGranted !== previous[0] ||
+      authenticated !== previous[1] ||
+      role !== previous[2] ||
+      canAccessSettings !== previous[3];
+    if (!identityChanged) {
+      return;
+    }
+    if (route.name === 'canonical-work-gallery' && props.authorizedWork !== undefined) {
+      // WorkGalleryView owns canonical work reload and passes the refreshed authorizedWork prop.
+      return;
+    }
+    viewerStore.reset();
+    if (!accessGranted) {
+      return;
+    }
+    void loadImage();
+  },
+  { flush: 'post' }
+);
 watch(() => viewerStore.image, (image) => {
   if (props.authorizedWork && image?.id === props.authorizedWork.id && image !== props.authorizedWork) emit('updatedWork', image);
 });

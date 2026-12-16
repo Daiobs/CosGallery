@@ -63,7 +63,7 @@
         :video-active="activeVideoImageId === entry.item.imageId"
         @activate-video="activateVideo"
         @original-fallback="handleOriginalFallback"
-        @open-lightbox="activeVideoImageId = null"
+        @open-lightbox="handleOpenLightbox(entry.item, entry.index)"
       />
     </div>
 
@@ -152,24 +152,30 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { getActivePinia } from 'pinia';
 import { useI18n } from 'vue-i18n';
 
 import {
   useWorkViewModePreference,
   type WorkReaderWidth
 } from '../composables/useWorkViewModePreference';
+import { useAuthStore } from '../stores/auth';
 import type { PostMediaItem } from '../types/api';
 import {
   buildReaderLayout,
+  captureReaderScrollAnchor,
   findReaderWindow,
   findTopVisibleItemIndex,
   READER_ITEM_GAP_PX,
   READER_WIDTH_OPTIONS,
-  resolveReaderColumnWidth
+  resolveAnchoredScrollTop,
+  resolveReaderColumnWidth,
+  type ReaderScrollAnchor
 } from '../utils/work-reader-layout';
 import {
   getWorkReadingProgress,
   removeWorkReadingProgress,
+  resolveReadingProgressRole,
   resolveResumeTargetIndex,
   saveWorkReadingProgress,
   type ReadingProgressRole
@@ -177,6 +183,7 @@ import {
 import WorkReaderItem from './WorkReaderItem.vue';
 
 const PROGRESS_SAVE_DEBOUNCE_MS = 400;
+const RESIZE_ANCHOR_SETTLE_MS = 180;
 const PRELOAD_DEBOUNCE_MS = 120;
 const DOCK_HOVER_LEAVE_DELAY_MS = 150;
 const PRELOAD_COUNT_PREVIEW = 2;
@@ -224,17 +231,90 @@ const preloadedUrls = new Set<string>();
 let unmounted = false;
 let scrollFrame = 0;
 let progressSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let resizeAnchorTimer: ReturnType<typeof setTimeout> | null = null;
 let preloadTimer: ReturnType<typeof setTimeout> | null = null;
 let dockHoverLeaveTimer: ReturnType<typeof setTimeout> | null = null;
 let programmaticScrollUntil = 0;
 let pendingJumpTargetIndex: number | null = null;
 let pendingJumpTop: number | null = null;
 let pendingJumpExpiresAt = 0;
+let activeResizeAnchor: ReaderScrollAnchor | null = null;
+let isRestoringAnchor = false;
+let hasPendingProgressSave = false;
+let lastStableProgress: {
+  role: ReadingProgressRole;
+  postId: number;
+  imageId: number;
+  position: number;
+} | null = null;
 
 function clearPendingJump() {
   pendingJumpTargetIndex = null;
   pendingJumpTop = null;
   pendingJumpExpiresAt = 0;
+}
+
+function clearResizeAnchor() {
+  if (resizeAnchorTimer !== null) {
+    clearTimeout(resizeAnchorTimer);
+    resizeAnchorTimer = null;
+  }
+  activeResizeAnchor = null;
+}
+
+function handleUserInteractionStart() {
+  clearPendingJump();
+  clearResizeAnchor();
+}
+
+function currentActiveRole(): ReadingProgressRole {
+  if (getActivePinia()) {
+    return resolveReadingProgressRole(useAuthStore());
+  }
+  return props.readingRole;
+}
+
+function discardPendingProgressSave() {
+  clearProgressTimer();
+  hasPendingProgressSave = false;
+  lastStableProgress = null;
+}
+
+function recordPendingProgress(index: number, itemOverride?: PostMediaItem): boolean {
+  if (props.items.length <= 1) return false;
+  if (resumeBanner.value !== null && index === 0) return false;
+  const item = itemOverride ?? props.items[index];
+  if (!item) return false;
+  lastStableProgress = {
+    role: props.readingRole,
+    postId: props.postId,
+    imageId: item.imageId,
+    position: index + 1
+  };
+  hasPendingProgressSave = true;
+  return true;
+}
+
+function flushPendingProgressSave() {
+  clearProgressTimer();
+  if (!hasPendingProgressSave || !lastStableProgress) return;
+  const pending = lastStableProgress;
+  hasPendingProgressSave = false;
+  // Never resurrect authenticated progress after explicit sign-out or role transition.
+  if (pending.role !== currentActiveRole()) {
+    lastStableProgress = null;
+    return;
+  }
+  saveWorkReadingProgress(pending.role, pending.postId, {
+    imageId: pending.imageId,
+    position: pending.position
+  });
+}
+
+function onVisibilityChange() {
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    flushPendingProgressSave();
+  }
 }
 
 function clearDockHoverTimer() {
@@ -383,18 +463,131 @@ function measureContainer() {
   }
 }
 
+function captureAnchorBeforeLayoutChange(): ReaderScrollAnchor | null {
+  if (activeResizeAnchor !== null) {
+    return activeResizeAnchor;
+  }
+  if (pendingJumpTargetIndex !== null && Date.now() < pendingJumpExpiresAt) {
+    const jumpedItem = props.items[pendingJumpTargetIndex];
+    if (jumpedItem) {
+      return {
+        imageId: jumpedItem.imageId,
+        index: pendingJumpTargetIndex,
+        intraItemRatio: 0,
+        atTop: pendingJumpTargetIndex === 0 && scrollY.value <= containerTop.value
+      };
+    }
+  }
+  const effectiveScrollY =
+    pendingJumpTop !== null || typeof window === 'undefined' ? scrollY.value : window.scrollY;
+  return captureReaderScrollAnchor(props.items, layout.value, effectiveScrollY - containerTop.value);
+}
+
+function scheduleResizeAnchorSettle() {
+  if (resizeAnchorTimer !== null) {
+    clearTimeout(resizeAnchorTimer);
+  }
+  resizeAnchorTimer = setTimeout(() => {
+    resizeAnchorTimer = null;
+    activeResizeAnchor = null;
+    if (hasPendingProgressSave && !isModalScrollLocked()) {
+      scheduleProgressSave();
+    }
+  }, RESIZE_ANCHOR_SETTLE_MS);
+}
+
+function applyScrollForAnchor(restoredTop: number) {
+  isRestoringAnchor = true;
+  try {
+    pendingJumpTargetIndex = null;
+    pendingJumpTop = restoredTop;
+    pendingJumpExpiresAt = Date.now() + 250;
+    programmaticScrollUntil = Date.now() + 250;
+    try {
+      window.scrollTo({ top: restoredTop, behavior: 'auto' });
+    } catch {
+      // Ignore unimplemented window.scrollTo in non-browser environments.
+    }
+    scrollY.value = restoredTop;
+  } finally {
+    isRestoringAnchor = false;
+  }
+}
+
+function restoreAnchorAfterLayoutChange(anchor: ReaderScrollAnchor | null) {
+  if (typeof window === 'undefined' || !anchor || anchor.atTop || isModalScrollLocked()) return;
+  clearProgressTimer();
+  const restoredTop = resolveAnchoredScrollTop(props.items, layout.value, containerTop.value, anchor);
+  if (restoredTop === null) return;
+  applyScrollForAnchor(restoredTop);
+
+  // Re-align once after DOM flush in case header wrapping shifted containerTop.
+  void nextTick(() => {
+    if (unmounted || isModalScrollLocked() || activeResizeAnchor !== anchor) return;
+    const outer = outerRef.value;
+    const stream = streamRef.value;
+    if (!stream || (outer?.clientWidth ?? 0) <= 0) return;
+    const nextContainerTop = stream.getBoundingClientRect().top + window.scrollY;
+    if (Math.abs(nextContainerTop - containerTop.value) <= 1) return;
+    containerTop.value = nextContainerTop;
+    const alignedTop = resolveAnchoredScrollTop(props.items, layout.value, nextContainerTop, anchor);
+    if (alignedTop !== null) {
+      applyScrollForAnchor(alignedTop);
+    }
+  });
+}
+
+function handleLayoutResize() {
+  if (isModalScrollLocked()) return;
+  const outer = outerRef.value;
+  const stream = streamRef.value;
+  const nextContainerWidth = outer ? outer.clientWidth : containerWidth.value;
+  const nextWindowWidth = typeof window === 'undefined' ? windowWidth.value : window.innerWidth;
+  const nextViewportHeight = typeof window === 'undefined' ? viewportHeight.value : window.innerHeight;
+  const dimensionsChanged =
+    nextContainerWidth !== containerWidth.value ||
+    nextWindowWidth !== windowWidth.value ||
+    nextViewportHeight !== viewportHeight.value;
+
+  if (!dimensionsChanged) {
+    if (typeof window !== 'undefined' && stream && nextContainerWidth > 0) {
+      containerTop.value = stream.getBoundingClientRect().top + window.scrollY;
+    }
+    return;
+  }
+
+  const anchor = captureAnchorBeforeLayoutChange();
+  activeResizeAnchor = anchor;
+  scheduleResizeAnchorSettle();
+
+  if (outer) {
+    containerWidth.value = nextContainerWidth;
+  }
+  if (typeof window !== 'undefined') {
+    windowWidth.value = nextWindowWidth;
+    viewportHeight.value = nextViewportHeight;
+    if (stream && nextContainerWidth > 0) {
+      containerTop.value = stream.getBoundingClientRect().top + window.scrollY;
+    }
+  }
+
+  if (anchor && !anchor.atTop) {
+    restoreAnchorAfterLayoutChange(anchor);
+  }
+}
+
 function scheduleScrollMeasure() {
-  if (isModalScrollLocked() || scrollFrame !== 0) return;
+  if (isModalScrollLocked() || isRestoringAnchor || scrollFrame !== 0) return;
   scrollFrame = window.requestAnimationFrame(() => {
     scrollFrame = 0;
-    if (isModalScrollLocked()) return;
+    if (isModalScrollLocked() || isRestoringAnchor) return;
     if (pendingJumpTop !== null) {
       if (Date.now() < pendingJumpExpiresAt) {
         if (Math.abs(window.scrollY - pendingJumpTop) <= 8) {
           clearPendingJump();
           scrollY.value = window.scrollY;
         }
-        // Ignore stale pre-landing async scroll frames so J/K rapid presses never bounce back.
+        // Ignore stale pre-landing async scroll frames so J/K rapid presses and resize anchoring never bounce back.
         return;
       }
       clearPendingJump();
@@ -405,26 +598,29 @@ function scheduleScrollMeasure() {
 
 function scheduleProgressSave() {
   clearProgressTimer();
-  if (isModalScrollLocked() || props.items.length <= 1) return;
+  if (
+    isModalScrollLocked() ||
+    isRestoringAnchor ||
+    activeResizeAnchor !== null ||
+    props.items.length <= 1
+  ) {
+    return;
+  }
   if (Date.now() < programmaticScrollUntil) return;
   // Do not overwrite an existing saved bookmark at scroll top before the user interacts.
   if (resumeBanner.value !== null && currentIndex.value === 0) return;
 
-  const index = currentIndex.value;
-  const item = props.items[index];
-  if (!item) return;
+  if (!recordPendingProgress(currentIndex.value)) return;
 
   progressSaveTimer = setTimeout(() => {
     progressSaveTimer = null;
-    if (isModalScrollLocked()) return;
-    if (resumeBanner.value !== null && currentIndex.value === 0) return;
-    const latestIndex = currentIndex.value;
-    const latestItem = props.items[latestIndex];
-    if (!latestItem) return;
-    saveWorkReadingProgress(props.readingRole, props.postId, {
-      imageId: latestItem.imageId,
-      position: latestIndex + 1
-    });
+    if (isModalScrollLocked() || isRestoringAnchor || activeResizeAnchor !== null) return;
+    if (resumeBanner.value !== null && currentIndex.value === 0) {
+      discardPendingProgressSave();
+      return;
+    }
+    recordPendingProgress(currentIndex.value);
+    flushPendingProgressSave();
   }, PROGRESS_SAVE_DEBOUNCE_MS);
 }
 
@@ -507,6 +703,8 @@ function scrollToItemIndex(
 async function continueFromSaved() {
   const banner = resumeBanner.value;
   resumeBanner.value = null;
+  clearResizeAnchor();
+  discardPendingProgressSave();
   if (!banner) return;
   const expectedPostId = props.postId;
   // Wait for the resume banner to unmount before re-measuring containerTop so the jump lands cleanly.
@@ -524,6 +722,8 @@ async function continueFromSaved() {
 }
 
 async function restartFromTop() {
+  clearResizeAnchor();
+  discardPendingProgressSave();
   removeWorkReadingProgress(props.readingRole, props.postId);
   resumeBanner.value = null;
   const expectedPostId = props.postId;
@@ -534,18 +734,32 @@ async function restartFromTop() {
 }
 
 function scrollToTop() {
+  clearResizeAnchor();
   scrollToItemIndex(0, 'auto');
 }
 
 function selectWidth(preset: WorkReaderWidth) {
-  const anchorIndex = currentIndex.value;
+  const anchor = captureAnchorBeforeLayoutChange();
+  activeResizeAnchor = anchor;
+  scheduleResizeAnchorSettle();
   setReaderWidth(preset);
-  void nextTick(() => {
-    measureContainer();
-    if (anchorIndex > 0 && !isModalScrollLocked()) {
-      scrollToItemIndex(anchorIndex, 'auto', true);
+  if (!isModalScrollLocked()) {
+    const outer = outerRef.value;
+    const stream = streamRef.value;
+    if (outer) {
+      containerWidth.value = outer.clientWidth;
     }
-  });
+    if (typeof window !== 'undefined') {
+      windowWidth.value = window.innerWidth;
+      viewportHeight.value = window.innerHeight;
+      if (stream && (outer?.clientWidth ?? 0) > 0) {
+        containerTop.value = stream.getBoundingClientRect().top + window.scrollY;
+      }
+    }
+    if (anchor && !anchor.atTop) {
+      restoreAnchorAfterLayoutChange(anchor);
+    }
+  }
 }
 
 function toggleOriginalQuality() {
@@ -559,6 +773,24 @@ function activateVideo(imageId: number) {
 
 function handleOriginalFallback() {
   hadOriginalFallback.value = true;
+}
+
+function handleOpenLightbox(item: PostMediaItem, index: number) {
+  activeVideoImageId.value = null;
+  if (
+    !isModalScrollLocked() &&
+    !isRestoringAnchor &&
+    activeResizeAnchor === null &&
+    pendingJumpTop === null &&
+    typeof window !== 'undefined' &&
+    window.scrollY !== scrollY.value
+  ) {
+    scrollY.value = window.scrollY;
+  }
+  if (props.items.length > 1 && !(resumeBanner.value !== null && index === 0)) {
+    recordPendingProgress(index, item);
+  }
+  flushPendingProgressSave();
 }
 
 function onReaderKeydown(event: KeyboardEvent) {
@@ -590,6 +822,7 @@ function onReaderKeydown(event: KeyboardEvent) {
     return;
   }
   event.preventDefault();
+  clearResizeAnchor();
   const baseIndex =
     pendingJumpTargetIndex !== null && Date.now() < pendingJumpExpiresAt
       ? pendingJumpTargetIndex
@@ -624,8 +857,10 @@ watch(
   () => props.modalOpen,
   (open) => {
     if (open) {
+      flushPendingProgressSave();
       activeVideoImageId.value = null;
       closeDock();
+      clearResizeAnchor();
       clearPendingJump();
       clearProgressTimer();
       clearPreloadTimer();
@@ -662,12 +897,16 @@ watch(
   ([nextPostId, nextRole, nextLength], previous) => {
     const identityChanged = !previous || nextPostId !== previous[0] || nextRole !== previous[1];
     const initialHydration = previous !== undefined && previous[2] === 0 && nextLength > 0;
+    if (previous && nextPostId !== previous[0] && nextRole === previous[1]) {
+      flushPendingProgressSave();
+    }
     if (identityChanged) {
       activeVideoImageId.value = null;
       hadOriginalFallback.value = false;
+      clearResizeAnchor();
       clearPendingJump();
       preloadedUrls.clear();
-      clearProgressTimer();
+      discardPendingProgressSave();
     }
     if (identityChanged || initialHydration) {
       hydrateResumeBanner();
@@ -681,6 +920,10 @@ watch(
 );
 
 watch(currentIndex, (idx) => {
+  if (isRestoringAnchor || activeResizeAnchor !== null) {
+    schedulePreload();
+    return;
+  }
   if (idx > 0 && resumeBanner.value !== null) {
     resumeBanner.value = null;
   }
@@ -698,14 +941,14 @@ watch(
     measureContainer();
     let observer: ResizeObserver | undefined;
     if (typeof ResizeObserver !== 'undefined') {
-      observer = new ResizeObserver(measureContainer);
+      observer = new ResizeObserver(handleLayoutResize);
       observer.observe(element);
     }
-    window.addEventListener('resize', measureContainer);
+    window.addEventListener('resize', handleLayoutResize);
     window.addEventListener('scroll', scheduleScrollMeasure, { passive: true });
     onCleanup(() => {
       observer?.disconnect();
-      window.removeEventListener('resize', measureContainer);
+      window.removeEventListener('resize', handleLayoutResize);
       window.removeEventListener('scroll', scheduleScrollMeasure);
       if (scrollFrame !== 0) {
         window.cancelAnimationFrame(scrollFrame);
@@ -718,27 +961,44 @@ watch(
 
 onMounted(() => {
   window.addEventListener('keydown', onReaderKeydown);
-  window.addEventListener('wheel', clearPendingJump, { passive: true });
-  window.addEventListener('touchstart', clearPendingJump, { passive: true });
-  window.addEventListener('pointerdown', clearPendingJump, { passive: true });
+  window.addEventListener('wheel', handleUserInteractionStart, { passive: true });
+  window.addEventListener('touchstart', handleUserInteractionStart, { passive: true });
+  window.addEventListener('pointerdown', handleUserInteractionStart, { passive: true });
+  window.addEventListener('pagehide', flushPendingProgressSave);
+  document.addEventListener('visibilitychange', onVisibilityChange);
   document.addEventListener('pointerdown', onOutsideDockPointerDown);
 });
 
 onBeforeUnmount(() => {
+  if (
+    !isModalScrollLocked() &&
+    !isRestoringAnchor &&
+    activeResizeAnchor === null &&
+    pendingJumpTop === null &&
+    scrollFrame !== 0 &&
+    typeof window !== 'undefined'
+  ) {
+    const latestIdx = findTopVisibleItemIndex(layout.value, window.scrollY - containerTop.value);
+    recordPendingProgress(latestIdx);
+  }
+  flushPendingProgressSave();
   unmounted = true;
   activeVideoImageId.value = null;
   closeDock();
+  clearResizeAnchor();
   clearPendingJump();
-  clearProgressTimer();
+  discardPendingProgressSave();
   clearPreloadTimer();
   if (scrollFrame !== 0) {
     window.cancelAnimationFrame(scrollFrame);
     scrollFrame = 0;
   }
   window.removeEventListener('keydown', onReaderKeydown);
-  window.removeEventListener('wheel', clearPendingJump);
-  window.removeEventListener('touchstart', clearPendingJump);
-  window.removeEventListener('pointerdown', clearPendingJump);
+  window.removeEventListener('wheel', handleUserInteractionStart);
+  window.removeEventListener('touchstart', handleUserInteractionStart);
+  window.removeEventListener('pointerdown', handleUserInteractionStart);
+  window.removeEventListener('pagehide', flushPendingProgressSave);
+  document.removeEventListener('visibilitychange', onVisibilityChange);
   document.removeEventListener('pointerdown', onOutsideDockPointerDown);
 });
 

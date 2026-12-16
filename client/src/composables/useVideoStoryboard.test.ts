@@ -303,4 +303,130 @@ describe('useVideoStoryboard', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(wrapper.vm.storyboard?.url).toContain('/api/gallery/media/41/storyboard-sheet?v=v-41');
   });
+
+  it('expires 404 negative cache after TTL and invalidates stale cold 404 immediately when storyboardReady warm hint flips true (G09)', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ code: 'STORYBOARD_UNAVAILABLE' }, 404))
+      .mockResolvedValueOnce(jsonResponse(makePayload(51, { version: 'warm-51', sheetUrl: '/api/gallery/media/51/storyboard-sheet?v=warm-51' }), 200))
+      .mockResolvedValueOnce(jsonResponse({ code: 'STORYBOARD_UNAVAILABLE' }, 404))
+      .mockResolvedValueOnce(jsonResponse(makePayload(52, { version: 'ttl-52', sheetUrl: '/api/gallery/media/52/storyboard-sheet?v=ttl-52' }), 200))
+      .mockResolvedValueOnce(jsonResponse({ code: 'STORYBOARD_UNAVAILABLE' }, 404));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const authStore = useAuthStore();
+    authStore.authenticated = false;
+    authStore.role = 'anonymous';
+
+    // Case A: anonymous cold 404 -> later playback returns storyboardReady=true -> immediate eviction & 200 fetch
+    const mediaId = ref(51);
+    const storyboardReady = ref(false);
+    const Harness = defineComponent({
+      setup() {
+        return useVideoStoryboard({
+          scope: 'gallery',
+          mediaId: () => mediaId.value,
+          enabled: () => true,
+          storyboardReady: () => storyboardReady.value,
+          playbackStable: () => false
+        });
+      },
+      template: '<div />'
+    });
+
+    const wrapper = mount(Harness, { global: { plugins: [pinia] } });
+    wrapper.vm.triggerNow();
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(wrapper.vm.storyboard).toBeNull();
+
+    // Still cold -> suppressed within 120s TTL
+    await vi.advanceTimersByTimeAsync(10_000);
+    wrapper.vm.triggerNow();
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Warm hint flips true (e.g. admin generated storyboard & anonymous revisited /playback) -> immediately refetches!
+    storyboardReady.value = true;
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(wrapper.vm.storyboard?.url).toContain('?v=warm-51');
+
+    // Case B: anonymous cold 404 without warm hint -> stays cached at 60s, self-heals after 120s TTL
+    storyboardReady.value = false;
+    mediaId.value = 52;
+    await flushPromises();
+    wrapper.vm.triggerNow();
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(wrapper.vm.storyboard).toBeNull();
+
+    await vi.advanceTimersByTimeAsync(119_000);
+    wrapper.vm.triggerNow();
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    wrapper.vm.triggerNow();
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(wrapper.vm.storyboard?.url).toContain('?v=ttl-52');
+
+    // Case C: a 404 received while storyboardReady=true must NOT trigger an infinite retry loop
+    mediaId.value = 53;
+    storyboardReady.value = true;
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(wrapper.vm.storyboard).toBeNull();
+    wrapper.vm.triggerNow();
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
+  it('keys positive and negative storyboard caches by mediaVersion so same-ID rescan replacement refreshes cleanly (G09)', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ code: 'STORYBOARD_UNAVAILABLE' }, 404))
+      .mockResolvedValueOnce(jsonResponse(makePayload(61, { version: 'rev-2', sheetUrl: '/api/gallery/media/61/storyboard-sheet?v=rev-2' }), 200))
+      .mockResolvedValueOnce(jsonResponse(makePayload(61, { version: 'rev-3', sheetUrl: '/api/gallery/media/61/storyboard-sheet?v=rev-3' }), 200));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const mediaVersion = ref<string | null>('/previews/61.mp4?v=rev-1');
+    const Harness = defineComponent({
+      setup() {
+        return useVideoStoryboard({
+          scope: 'gallery',
+          mediaId: () => 61,
+          mediaVersion: () => mediaVersion.value,
+          enabled: () => true,
+          playbackStable: () => false
+        });
+      },
+      template: '<div />'
+    });
+
+    const wrapper = mount(Harness, { global: { plugins: [pinia] } });
+    // rev-1 misses with 404
+    wrapper.vm.triggerNow();
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(wrapper.vm.storyboard).toBeNull();
+
+    // Same ID with rev-2 immediately bypasses rev-1 negative cache
+    mediaVersion.value = '/previews/61.mp4?v=rev-2';
+    await flushPromises();
+    wrapper.vm.triggerNow();
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(wrapper.vm.storyboard?.url).toContain('?v=rev-2');
+
+    // Same ID with rev-3 invalidates rev-2 positive cache and fetches rev-3
+    mediaVersion.value = '/previews/61.mp4?v=rev-3';
+    await flushPromises();
+    expect(wrapper.vm.storyboard).toBeNull();
+    wrapper.vm.triggerNow();
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(wrapper.vm.storyboard?.url).toContain('?v=rev-3');
+  });
 });

@@ -251,22 +251,15 @@ import ErrorState from '../components/ErrorState.vue';
 import InfiniteLoader from '../components/InfiniteLoader.vue';
 import ResilientImage from '../components/ResilientImage.vue';
 import { useAppStore } from '../stores/app';
-import { useFeedStore } from '../stores/feed';
-import { useFoldersStore } from '../stores/folders';
-import { useLikesStore } from '../stores/likes';
-import { useMomentsStore } from '../stores/moments';
 import { useTrashStore } from '../stores/trash';
 import type { DeletePostPrecondition, TrashItem } from '../types/api';
 import { resolveDisplayCaption } from '../utils/caption';
 import { formatFolderTitle } from '../utils/folder-titles';
 import { legacyPostFailureKey } from '../utils/legacy-post-removal';
+import { refreshLibraryAfterRemoval } from '../utils/refresh-library';
 
 const { t, locale } = useI18n();
 const appStore = useAppStore();
-const feedStore = useFeedStore();
-const foldersStore = useFoldersStore();
-const likesStore = useLikesStore();
-const momentsStore = useMomentsStore();
 const trashStore = useTrashStore();
 const workTrash = ref<InstanceType<typeof WorkTrashSection> | null>(null);
 const mediaTrash = ref<InstanceType<typeof MediaTrashSection> | null>(null);
@@ -392,13 +385,7 @@ function itemSelectionAriaLabel(id: number, label: string) {
 }
 
 async function refreshVisibleData() {
-  await Promise.all([
-    foldersStore.fetchFolders(true),
-    feedStore.loadInitial(true),
-    likesStore.initialize(true),
-    momentsStore.fetchMoments(true),
-    appStore.fetchStats({ background: true })
-  ]);
+  await refreshLibraryAfterRemoval();
 }
 
 function refreshVisibleDataInBackground() {

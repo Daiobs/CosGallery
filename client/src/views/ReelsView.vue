@@ -205,6 +205,7 @@ import ReelActionRail from '../components/ReelActionRail.vue';
 import ReelDeck from '../components/ReelDeck.vue';
 import ReelInfoSidebar from '../components/ReelInfoSidebar.vue';
 import { useAppStore } from '../stores/app';
+import { useAuthStore } from '../stores/auth';
 import { useFoldersStore } from '../stores/folders';
 import { useReelsStore } from '../stores/reels';
 import type { ReelsOrientation } from '../types/api';
@@ -219,6 +220,7 @@ const ORIENTATION_OPTIONS: ReadonlyArray<{ value: ReelsOrientation; labelKey: st
 const route = useRoute();
 const router = useRouter();
 const appStore = useAppStore();
+const authStore = useAuthStore();
 const foldersStore = useFoldersStore();
 const reelsStore = useReelsStore();
 const { t } = useI18n();
@@ -272,6 +274,7 @@ let pendingDeckRouteId: string | null = null;
 let latestRouteRequest = 0;
 let loadingLinkedReel = false;
 let hasInvalidRouteError = false;
+let disposed = false;
 
 function parsePositiveId(value: string): number | null {
   if (!/^[1-9]\d*$/.test(value)) {
@@ -322,7 +325,7 @@ function activateHistorySession(historyState: unknown = getHistoryState()): bool
 function handleHistoryPopstate(event: PopStateEvent) {
   // Ignore exits to Home/folders: onBeforeUnmount snapshots that session.
   if (
-    !window.location.pathname.startsWith('/reels/') ||
+    (window.location.pathname !== '/reels' && !window.location.pathname.startsWith('/reels/')) ||
     new URLSearchParams(window.location.search).get('from') !== 'home' ||
     !isHomeOverlay.value ||
     !activateHistorySession(event.state)
@@ -335,6 +338,8 @@ function handleHistoryPopstate(event: PopStateEvent) {
   // Same-URL jumps don't trigger that watcher, so restore the active panel now.
   if (incomingId && getRouteReelId() === incomingId) {
     void openLinkedReel(incomingId);
+  } else if (!incomingId && getRouteReelId().length === 0) {
+    void openReelsEntry();
   }
 }
 
@@ -431,12 +436,18 @@ async function openReelsEntry() {
 }
 
 async function reloadReels() {
+  const request = ++latestRouteRequest;
+  loadingLinkedReel = false;
+  pendingDeckRouteId = null;
   const requestedId = getRouteReelId();
   if (requestedId) {
     const parsedId = parsePositiveId(requestedId);
     if (parsedId !== null) {
       hasInvalidRouteError = false;
       await reelsStore.loadInitial(true);
+      if (request !== latestRouteRequest || getRouteReelId() !== requestedId) {
+        return;
+      }
       if (reelsStore.error) {
         return;
       }
@@ -447,6 +458,9 @@ async function reloadReels() {
 
   hasInvalidRouteError = false;
   await reelsStore.loadInitial(true);
+  if (request !== latestRouteRequest || getRouteReelId().length > 0) {
+    return;
+  }
   if (!reelsStore.error && reelsStore.activeReelId !== null) {
     const id = String(reelsStore.activeReelId);
     pendingDeckRouteId = id;
@@ -484,6 +498,16 @@ async function handleOrientationChange(nextOrientation: ReelsOrientation) {
     if (request === latestRouteRequest && reelsStore.activeReelId !== null) {
       deckElement.value?.scrollToReel(reelsStore.activeReelId);
     }
+  } else if (getRouteReelId().length > 0) {
+    // Empty filtered orientation or failed load: clear stale `:id` from the URL so
+    // refresh or Retry reloads the selected orientation instead of resurrecting the old reel.
+    pendingDeckRouteId = '';
+    await router.replace({
+      name: 'reels',
+      params: {},
+      query: route.query,
+      ...(isHomeOverlay.value ? { state: { reelSessionKey: reelsStore.sessionKey } } : {})
+    });
   }
 }
 
@@ -547,7 +571,7 @@ watch(
   () => {
     activateHistorySession();
     const value = getRouteReelId();
-    if (value && value === pendingDeckRouteId) {
+    if (pendingDeckRouteId !== null && value === pendingDeckRouteId) {
       pendingDeckRouteId = null;
       return;
     }
@@ -560,12 +584,41 @@ watch(
   }
 );
 
+watch(
+  () => [authStore.accessGranted, authStore.authenticated, authStore.role, authStore.canAccessSettings] as const,
+  ([accessGranted], previous) => {
+    if (disposed || !previous) {
+      return;
+    }
+    latestRouteRequest += 1;
+    loadingLinkedReel = false;
+    pendingDeckRouteId = null;
+    hasInvalidRouteError = false;
+    isInfoSidebarOpen.value = false;
+    reelsStore.reset();
+    if (!accessGranted || appStore.isLibraryUnavailable) {
+      return;
+    }
+    activateHistorySession();
+    const requestedId = getRouteReelId();
+    if (requestedId.length > 0) {
+      void openLinkedReel(requestedId);
+    } else {
+      void openReelsEntry();
+    }
+  },
+  { flush: 'post' }
+);
+
 onMounted(async () => {
   activateHistorySession();
   window.addEventListener('popstate', handleHistoryPopstate);
   updateViewportMode();
   window.addEventListener('resize', updateViewportMode);
   window.addEventListener('wheel', handleGlobalWheel, { passive: false });
+  if (appStore.isLibraryUnavailable || !authStore.accessGranted) {
+    return;
+  }
   const requestedId = getRouteReelId();
   if (requestedId.length > 0) {
     await openLinkedReel(requestedId);
@@ -575,6 +628,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  disposed = true;
   latestRouteRequest += 1;
   loadingLinkedReel = false;
   reelsStore.pauseSession();

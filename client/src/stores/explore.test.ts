@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fetchFeed, fetchFeedSearch } from '../api/gallery';
 import type { FeedItem, FolderSummary } from '../types/api';
 import { findMatchedFolderAlias, searchFolders } from '../utils/explore';
+import { useAuthStore } from './auth';
 import { parseStoredRecentSearchQueries, useExploreStore } from './explore';
 
 vi.mock('../api/gallery', () => ({ fetchFeed: vi.fn(), fetchFeedSearch: vi.fn() }));
@@ -58,6 +59,73 @@ describe('explore request recovery', () => {
     expect(fetchFeed).toHaveBeenLastCalledWith(2, 30, 'random', seed);
     expect(store.items.map(entry => entry.id)).toEqual([1, 2]);
     expect(store.error).toBeNull();
+  });
+
+  it('supersedes an in-flight loadMore on forced loadInitial(true) and drops late feed/search responses after auth switches (§8.2)', async () => {
+    const authStore = useAuthStore();
+    authStore.$patch({
+      enabled: true,
+      accessMode: 'public',
+      authenticated: true,
+      role: 'admin',
+      capabilities: {
+        canManageLibrary: true,
+        canDeleteMedia: true,
+        canAccessSettings: true,
+        canUseSharedLikes: true,
+        canUseLocalFavorites: false,
+        canUseSharedCollections: true,
+        canUseLocalCollections: false
+      }
+    });
+
+    const store = useExploreStore();
+    let resolveAdminFeed!: (value: ReturnType<typeof page>) => void;
+    vi.mocked(fetchFeed)
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveAdminFeed = resolve; }))
+      .mockResolvedValueOnce(page([201], false));
+
+    const firstLoad = store.loadInitial();
+    // Forced reload while firstLoad is still in flight supersedes it cleanly
+    const secondLoad = store.loadInitial(true);
+    await secondLoad;
+    expect(store.items.map((entry) => entry.id)).toEqual([201]);
+
+    resolveAdminFeed(page([999], true));
+    await firstLoad;
+    expect(store.items.map((entry) => entry.id)).toEqual([201]);
+
+    // Late search response after auth identity change is discarded even before reset()
+    let resolveAdminSearch!: (value: ReturnType<typeof page>) => void;
+    vi.mocked(fetchFeedSearch).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveAdminSearch = resolve; })
+    );
+    const pendingSearch = store.loadSearch('sample');
+    authStore.$patch({
+      authenticated: false,
+      role: 'anonymous',
+      capabilities: {
+        canManageLibrary: false,
+        canDeleteMedia: false,
+        canAccessSettings: false,
+        canUseSharedLikes: false,
+        canUseLocalFavorites: true,
+        canUseSharedCollections: false,
+        canUseLocalCollections: true
+      }
+    });
+    resolveAdminSearch(page([888], false));
+    await pendingSearch;
+    expect(store.searchItems).toEqual([]);
+    expect(store.searchLoading).toBe(false);
+
+    // invalidate() resets feed & search while preserving recent searches
+    store.recordRecentSearch('aurora');
+    store.invalidate();
+    expect(store.items).toEqual([]);
+    expect(store.initialized).toBe(false);
+    expect(store.randomSeed).toBeNull();
+    expect(store.recentSearchQueries).toEqual(['aurora']);
   });
 });
 

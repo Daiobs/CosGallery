@@ -480,10 +480,13 @@ import { useVideoFrameReady } from '../composables/useVideoFrameReady';
 import { useVideoStoryboard } from '../composables/useVideoStoryboard';
 import { useAppStore } from '../stores/app';
 import { useAuthStore } from '../stores/auth';
+import { useCollectionsStore } from '../stores/collections';
+import { useExploreStore } from '../stores/explore';
 import { useFeedStore } from '../stores/feed';
 import { useFoldersStore } from '../stores/folders';
 import { useLikesStore } from '../stores/likes';
 import { useMomentsStore } from '../stores/moments';
+import { useReelsStore } from '../stores/reels';
 import type { FeedItem, PostMediaItem } from '../types/api';
 import { resolveDisplayCaption } from '../utils/caption';
 import { formatFolderTitle } from '../utils/folder-titles';
@@ -787,6 +790,7 @@ const {
 } = useVideoStoryboard({
   scope: 'gallery',
   mediaId: () => (shouldLoadHomeVidstack.value ? reelMediaId.value : null),
+  mediaVersion: () => props.item.mediaItems?.[0]?.previewUrl ?? props.item.previewUrl ?? null,
   enabled: () => shouldLoadHomeVidstack.value && showHomeVideoControls.value,
   playbackStable: () =>
     shouldLoadHomeVidstack.value &&
@@ -1325,6 +1329,9 @@ async function confirmDelete() {
     likesStore.removeImage(deleted.id);
     const removedFolder = foldersStore.removeImage(deleted.id, deleted.folderSlug, props.item.mediaType);
     momentsStore.removeImage(deleted.id);
+    useExploreStore().invalidate();
+    useReelsStore().reset();
+    void useCollectionsStore().refreshAfterLibraryMutation({ removedPostIds: [deleted.id] }).catch(() => undefined);
     appStore.removeIndexedImage(removedFolder ? 1 : 0, props.item.mediaType);
     confirmDeleteOpen.value = false;
     deleteOriginalFromDisk.value = false;

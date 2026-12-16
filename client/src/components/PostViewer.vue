@@ -848,6 +848,7 @@ import { canonicalWorkGalleryRoute, folderReadingRoute, parsePositiveId } from '
   } = useVideoStoryboard({
     scope: 'gallery',
     mediaId: () => (shouldLoadViewerVidstack.value ? activeMediaImageId.value : null),
+    mediaVersion: () => activeMediaItem.value?.previewUrl ?? props.image?.previewUrl ?? null,
     enabled: () => shouldLoadViewerVidstack.value && Boolean(activeMediaImageId.value),
     playbackStable: () =>
       shouldLoadViewerVidstack.value &&

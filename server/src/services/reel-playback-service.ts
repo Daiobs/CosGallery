@@ -54,10 +54,83 @@ export function getReelSourceSnapshot(id: number, identity: VideoPlaybackIdentit
   return { initial, version, recheck };
 }
 
+export interface ResolvedReelOriginal {
+  initial: ReturnType<typeof getReelSourceSnapshot>['initial'];
+  source: string;
+  volumeRoot: string;
+  mimeType: string;
+  validate: () => void;
+}
+
+/**
+ * Resolves and validates an original video stream directly without probing
+ * preview/remux/storyboard derivatives on disk (P01: zero storyboard FS stat
+ * on GET / HEAD / Range original requests).
+ */
+export async function resolveReelOriginal(
+  id: number,
+  expectedVersion: unknown,
+  identity: VideoPlaybackIdentity = 'post'
+): Promise<ResolvedReelOriginal> {
+  const { initial, recheck } = getReelSourceSnapshot(id, identity);
+  const expected = getReelOriginalVersion(initial);
+  if (expectedVersion !== expected) {
+    throw new ReelPlaybackError(409, 'DERIVATIVE_VERSION_CHANGED', 'Media version changed; reload playback.');
+  }
+  const extension = path.extname(initial.relative_path).toLowerCase();
+  if (!SUPPORTED_VIDEO_EXTENSIONS.has(extension)) {
+    throw new ReelPlaybackError(404, 'REEL_ORIGINAL_UNAVAILABLE', 'Original media is unavailable.');
+  }
+  if (scannerService.isLibraryRebuildRequired()) {
+    throw new ReelPlaybackError(409, 'LIBRARY_REBUILD_REQUIRED', 'Library rebuild required before resolving original media.');
+  }
+  let source: string;
+  let volumeRoot: string;
+  try {
+    const resolved = volumeResolver.assertOnlineLocalPathForImage(initial);
+    source = resolved.absolutePath;
+    volumeRoot = resolved.volumeRoot;
+  } catch (error) {
+    if (error instanceof VolumeAvailabilityError) {
+      throw error;
+    }
+    throw notFound();
+  }
+  let stat;
+  try {
+    stat = await fs.stat(source);
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
+      recheck();
+      throw notFound();
+    }
+    throw error;
+  }
+  recheck();
+  if (!stat.isFile()) {
+    throw notFound();
+  }
+  if (derivativeSourceVersion(stat.size, stat.mtimeMs) !== derivativeSourceVersion(initial.file_size, initial.mtime_ms)) {
+    throw new SourceIndexOutdatedError();
+  }
+  return {
+    initial,
+    source,
+    volumeRoot,
+    mimeType: getMimeTypeFromExtension(extension),
+    validate: recheck
+  };
+}
+
 // Resolve one active post only. Browser capability is not inferred from an old
 // indexed strategy: every supported original gets an attempt without ffprobe.
 // Only an explicit fallback lookup probes remux eligibility after that attempt.
-export async function resolveReelPlayback(id: number, inspectFallback = false, identity: VideoPlaybackIdentity = 'post'): Promise<ReelPlayback> {
+export async function resolveReelPlayback(
+  id: number,
+  inspectFallback = false,
+  identity: VideoPlaybackIdentity = 'post',
+  options?: { includeStoryboardReady?: boolean }
+): Promise<ReelPlayback> {
   const { initial, version, recheck } = getReelSourceSnapshot(id,identity);
   const base = identity === 'gallery-media' ? `/api/gallery/media/${id}`
     : identity === 'media' ? `/api/reels/media/${id}` : `/api/reels/${id}`;
@@ -66,7 +139,8 @@ export async function resolveReelPlayback(id: number, inspectFallback = false, i
   // Readiness is advisory metadata, so never wait for a transcode's output lease.
   // The preview route validates again and holds its read lease while serving bytes.
   const previewReady = await hasCurrentDerivative(output, version);
-  const storyboardReady = await hasReadyVideoStoryboard(initial).catch(() => false);
+  const includeStoryboardReady = options?.includeStoryboardReady !== false;
+  const storyboardReady = includeStoryboardReady ? await hasReadyVideoStoryboard(initial).catch(() => false) : undefined;
   recheck();
   const result: ReelPlayback = {
     previewUrl: identity !== 'post' ? `${base}/preview?v=${version}` : `/previews/${initial.preview_path.split('/').map(encodeURIComponent).join('/')}?v=${version}`,
@@ -76,7 +150,7 @@ export async function resolveReelPlayback(id: number, inspectFallback = false, i
     remuxUrl: null,
     remuxMimeType: null,
     remuxReady: false,
-    storyboardReady
+    ...(storyboardReady !== undefined ? { storyboardReady } : {})
   };
   const remuxCandidates = getReelRemuxCandidateLocations(initial);
   const primaryRemux = remuxCandidates[0]!;

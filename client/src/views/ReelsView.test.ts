@@ -8,6 +8,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { useReelsOrientationPreference } from '../composables/useReelsOrientationPreference';
 import type { AppStatus, ReelItem, FolderSummary } from '../types/api';
 import { useAppStore } from '../stores/app';
+import { useAuthStore } from '../stores/auth';
 import { useFoldersStore } from '../stores/folders';
 import { useReelsStore } from '../stores/reels';
 import ReelsView from './ReelsView.vue';
@@ -825,5 +826,179 @@ describe('ReelsView', () => {
     );
     expect(defaultRailRule).not.toBeNull();
     expect(defaultRailRule![1]).toContain('position: absolute');
+  });
+
+  it('clears stale :id from URL when switching orientation returns empty or errors so refresh/retry does not resurrect the old reel (G10)', async () => {
+    routeMocks.route.params = { id: '101' };
+    const reelsStore = useReelsStore();
+    const openReelSpy = vi.spyOn(reelsStore, 'openReel').mockResolvedValue(true);
+    const loadInitialSpy = vi.spyOn(reelsStore, 'loadInitial').mockResolvedValue(undefined);
+    routeMocks.replace.mockImplementation(async (location: { params?: Record<string, string> }) => {
+      routeMocks.route.params = { ...(location.params ?? {}) };
+    });
+
+    const wrapper = mount(ReelsView);
+    await flushPromises();
+    openReelSpy.mockClear();
+    routeMocks.replace.mockClear();
+
+    // Case 1: switch to landscape returns 0 matching videos -> clears stale :id to /reels without triggering openReelsEntry loop
+    vi.spyOn(reelsStore, 'setOrientation').mockImplementationOnce(async (next) => {
+      useReelsOrientationPreference().setOrientation(next);
+      reelsStore.$patch({
+        orientation: next,
+        loadedOrientation: next,
+        items: [],
+        activeReelId: null,
+        anchorReelId: null,
+        initialized: true,
+        error: null
+      });
+    });
+
+    await wrapper.get('[data-test="reels-orientation-landscape"]').trigger('click');
+    await flushPromises();
+
+    expect(routeMocks.replace).toHaveBeenCalledWith({
+      name: 'reels',
+      params: {},
+      query: {}
+    });
+    expect(routeMocks.route.params).toEqual({});
+    expect(loadInitialSpy).not.toHaveBeenCalled();
+    expect(openReelSpy).not.toHaveBeenCalled();
+
+    // Case 2: switch from /reels/101 to portrait fails -> clears stale :id; clicking Reload calls loadInitial(true) NOT openReel(101)
+    routeMocks.route.params = { id: '101' };
+    await flushPromises();
+    openReelSpy.mockClear();
+    loadInitialSpy.mockClear();
+    routeMocks.replace.mockClear();
+
+    vi.spyOn(reelsStore, 'setOrientation').mockImplementationOnce(async (next) => {
+      useReelsOrientationPreference().setOrientation(next);
+      reelsStore.$patch({
+        orientation: next,
+        loadedOrientation: null,
+        items: [],
+        activeReelId: null,
+        anchorReelId: null,
+        initialized: false,
+        error: 'Network failed'
+      });
+    });
+
+    await wrapper.get('[data-test="reels-orientation-portrait"]').trigger('click');
+    await flushPromises();
+
+    expect(routeMocks.replace).toHaveBeenCalledWith({
+      name: 'reels',
+      params: {},
+      query: {}
+    });
+    expect(routeMocks.route.params).toEqual({});
+    expect(wrapper.find('.reels-view__message-card').exists()).toBe(true);
+
+    // Reload button reloads portrait orientation instead of resurrecting stale 101
+    loadInitialSpy.mockImplementationOnce(async () => {
+      reelsStore.$patch({
+        orientation: 'portrait',
+        loadedOrientation: 'portrait',
+        items: [createReelItem(404, 'beta', 'Beta')],
+        activeReelId: 404,
+        initialized: true,
+        error: null
+      });
+    });
+    await wrapper.get('.reels-view__message-actions button').trigger('click');
+    await flushPromises();
+
+    expect(loadInitialSpy).toHaveBeenCalledWith(true);
+    expect(openReelSpy).not.toHaveBeenCalled();
+    expect(routeMocks.replace).toHaveBeenLastCalledWith({
+      name: 'reels',
+      params: { id: '404' },
+      query: {}
+    });
+    wrapper.unmount();
+  });
+
+  it('resets and reloads ReelsView in place on same-route auth identity switches (§8.2)', async () => {
+    routeMocks.route.params = { id: '202' };
+    const authStore = useAuthStore();
+    authStore.$patch({
+      enabled: true,
+      accessMode: 'public',
+      authenticated: false,
+      role: 'anonymous',
+      capabilities: {
+        canManageLibrary: false,
+        canDeleteMedia: false,
+        canAccessSettings: false,
+        canUseSharedLikes: false,
+        canUseLocalFavorites: true,
+        canUseSharedCollections: false,
+        canUseLocalCollections: true
+      }
+    });
+
+    const reelsStore = useReelsStore();
+    const openReelSpy = vi.spyOn(reelsStore, 'openReel').mockImplementation(async (id) => {
+      reelsStore.$patch({
+        items: [createReelItem(id, 'beta', 'Beta')],
+        activeReelId: id,
+        initialized: true,
+        error: null
+      });
+      return true;
+    });
+    const resetSpy = vi.spyOn(reelsStore, 'reset');
+
+    const wrapper = mount(ReelsView);
+    await flushPromises();
+    expect(openReelSpy).toHaveBeenCalledTimes(1);
+
+    // Guest -> Admin on same /reels/202 route resets stale guest queue and reloads cleanly
+    openReelSpy.mockClear();
+    resetSpy.mockClear();
+    authStore.$patch({
+      authenticated: true,
+      role: 'admin',
+      capabilities: {
+        canManageLibrary: true,
+        canDeleteMedia: true,
+        canAccessSettings: true,
+        canUseSharedLikes: true,
+        canUseLocalFavorites: false,
+        canUseSharedCollections: true,
+        canUseLocalCollections: false
+      }
+    });
+    await flushPromises();
+    expect(resetSpy).toHaveBeenCalledTimes(1);
+    expect(openReelSpy).toHaveBeenCalledWith(202);
+
+    // Admin -> Private unauthenticated (accessGranted=false) clears queue and does not refetch
+    openReelSpy.mockClear();
+    resetSpy.mockClear();
+    authStore.$patch({
+      accessMode: 'off',
+      authenticated: false,
+      role: 'anonymous',
+      capabilities: {
+        canManageLibrary: false,
+        canDeleteMedia: false,
+        canAccessSettings: false,
+        canUseSharedLikes: false,
+        canUseLocalFavorites: true,
+        canUseSharedCollections: false,
+        canUseLocalCollections: true
+      }
+    });
+    await flushPromises();
+    expect(resetSpy).toHaveBeenCalledTimes(1);
+    expect(openReelSpy).not.toHaveBeenCalled();
+    expect(reelsStore.items).toEqual([]);
+    wrapper.unmount();
   });
 });

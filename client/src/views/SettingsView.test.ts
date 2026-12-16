@@ -1274,9 +1274,9 @@ describe('SettingsView', () => {
     const refreshes = [
       vi.spyOn(useFoldersStore(), 'fetchFolders').mockResolvedValue(),
       vi.spyOn(useFeedStore(), 'loadInitial').mockResolvedValue(),
-      vi.spyOn(useLikesStore(), 'initialize').mockResolvedValue(),
-      vi.spyOn(useMomentsStore(), 'fetchMoments').mockResolvedValue()
+      vi.spyOn(useLikesStore(), 'initialize').mockResolvedValue()
     ];
+    const fetchMomentsSpy = vi.spyOn(useMomentsStore(), 'fetchMoments').mockResolvedValue();
     let resolve!: (value: { ok: boolean; lastScan: null }) => void;
     let reject!: (reason: Error) => void;
     const rebuild = vi.spyOn(galleryApi, 'triggerLibraryRebuild').mockReturnValue(new Promise((a, b) => { resolve = a; reject = b; }));
@@ -1297,10 +1297,41 @@ describe('SettingsView', () => {
       await flushPromises();
       resets.forEach(reset => expect(reset).toHaveBeenCalledTimes(accepted ? 1 : 0));
       refreshes.forEach(refresh => expect(refresh).toHaveBeenCalledTimes(accepted ? 1 : 0));
+      expect(fetchMomentsSpy).not.toHaveBeenCalled();
       if (!accepted) {
         expect(wrapper.text()).toContain('Retained identities prevent rebuilding');
         expect(app.stats?.indexedImages).toBe(18);
       }
+    } finally {
+      wrapper.unmount();
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it('refreshes folders, feed, and likes after thumbnail rebuild without prefetching moments (§7.3(3))', async () => {
+    vi.useFakeTimers();
+    const app = useAppStore();
+    app.$patch({ stats: createAppStatus() });
+    vi.spyOn(app, 'fetchStats').mockResolvedValue();
+    const fetchFoldersSpy = vi.spyOn(useFoldersStore(), 'fetchFolders').mockResolvedValue();
+    const loadFeedSpy = vi.spyOn(useFeedStore(), 'loadInitial').mockResolvedValue();
+    const initLikesSpy = vi.spyOn(useLikesStore(), 'initialize').mockResolvedValue();
+    const fetchMomentsSpy = vi.spyOn(useMomentsStore(), 'fetchMoments').mockResolvedValue();
+    const thumbRebuild = vi.spyOn(galleryApi, 'triggerThumbnailRebuild').mockResolvedValue({ ok: true, lastScan: null });
+    const wrapper = mountSettingsView();
+    try {
+      await flushPromises();
+      const button = wrapper.findAll('button').find((entry) => entry.text() === 'Regenerate Thumbnails');
+      expect(button).toBeDefined();
+      await button!.trigger('click');
+      wrapper.getComponent({ name: 'ConfirmDialog' }).vm.$emit('confirm');
+      await flushPromises();
+      expect(thumbRebuild).toHaveBeenCalledTimes(1);
+      expect(fetchFoldersSpy).toHaveBeenCalledWith(true);
+      expect(loadFeedSpy).toHaveBeenCalledWith(true);
+      expect(initLikesSpy).toHaveBeenCalledWith(true);
+      expect(fetchMomentsSpy).not.toHaveBeenCalled();
     } finally {
       wrapper.unmount();
       vi.clearAllTimers();

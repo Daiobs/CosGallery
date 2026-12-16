@@ -6,6 +6,12 @@ import { i18n } from '../locales';
 import type { ReelItem, ReelsFeedMode, ReelsOrientation } from '../types/api';
 import { resolveReelsAffinitySnapshot, type ReelsAffinitySnapshot } from '../utils/reels';
 import { useAppStore } from './app';
+import { useAuthStore } from './auth';
+
+function authIdentitySnapshot(): string {
+  const authStore = useAuthStore();
+  return `${authStore.accessGranted}:${authStore.authenticated}:${authStore.role}:${authStore.canAccessSettings}`;
+}
 
 interface ReelSessionSnapshot {
   mode: ReelsFeedMode;
@@ -280,6 +286,7 @@ export const useReelsStore = defineStore('reels', {
       }
 
       const requestId = ++this.requestId;
+      const authSnapshot = authIdentitySnapshot();
       this.loading = true;
       this.error = null;
 
@@ -306,7 +313,7 @@ export const useReelsStore = defineStore('reels', {
             }
           );
 
-          if (requestId !== this.requestId) {
+          if (requestId !== this.requestId || authIdentitySnapshot() !== authSnapshot) {
             return;
           }
 
@@ -339,7 +346,7 @@ export const useReelsStore = defineStore('reels', {
           this.activeReelId = this.items[0]?.id ?? null;
         }
       } catch (error) {
-        if (requestId !== this.requestId) {
+        if (requestId !== this.requestId || authIdentitySnapshot() !== authSnapshot) {
           return;
         }
         this.error = error instanceof Error ? error.message : 'Unable to load reels';
@@ -352,6 +359,7 @@ export const useReelsStore = defineStore('reels', {
 
     async openReel(id: number): Promise<boolean> {
       const openRequestId = ++this.openReelRequestId;
+      const authSnapshot = authIdentitySnapshot();
       this.error = null;
       if (!Number.isSafeInteger(id) || id <= 0) {
         throw new Error(i18n.global.t('reels.view.invalidReelId'));
@@ -363,7 +371,7 @@ export const useReelsStore = defineStore('reels', {
 
       if (!this.initialized || orientationDrift) {
         await this.loadInitial();
-        if (openRequestId !== this.openReelRequestId) {
+        if (openRequestId !== this.openReelRequestId || authIdentitySnapshot() !== authSnapshot) {
           return false;
         }
       }
@@ -372,7 +380,7 @@ export const useReelsStore = defineStore('reels', {
       if (!item) {
         const detail = await fetchReel(id);
         // A completed older request must never replace a newer URL's active Reel.
-        if (openRequestId !== this.openReelRequestId) {
+        if (openRequestId !== this.openReelRequestId || authIdentitySnapshot() !== authSnapshot) {
           return false;
         }
         if (detail.mediaType !== 'video') {
@@ -383,7 +391,7 @@ export const useReelsStore = defineStore('reels', {
         this.items = [item, ...this.items.filter((reel) => reel.mediaId !== item!.mediaId && reel.id !== item!.id)];
       }
 
-      if (openRequestId !== this.openReelRequestId) {
+      if (openRequestId !== this.openReelRequestId || authIdentitySnapshot() !== authSnapshot) {
         return false;
       }
 

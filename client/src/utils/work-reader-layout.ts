@@ -2,6 +2,7 @@ import type { PostMediaItem } from '../types/api';
 import type { WorkReaderWidth } from '../composables/useWorkViewModePreference';
 
 export const READER_ITEM_GAP_PX = 16;
+export const READER_TOP_ANCHOR_LOOKAHEAD_PX = 80;
 export const READER_MIN_IMAGE_HEIGHT_PX = 120;
 export const READER_MIN_IMAGE_SLOT_WIDTH_PX = 160;
 export const READER_MIN_VIDEO_HEIGHT_PX = 240;
@@ -40,6 +41,15 @@ export interface ReaderVirtualWindow {
   endIndex: number;
   paddingTop: number;
   paddingBottom: number;
+}
+
+export interface ReaderScrollAnchor {
+  imageId: number;
+  index: number;
+  /** Relative reading progress inside the anchored slot: [0, 1]. */
+  intraItemRatio: number;
+  /** True when scroll was still at/above the top of the reader stream. */
+  atTop: boolean;
 }
 
 export function resolveReaderColumnWidth(containerWidth: number, widthPreset: WorkReaderWidth): number {
@@ -196,7 +206,7 @@ export function findReaderWindow(
 export function findTopVisibleItemIndex(layout: ReaderLayout, relTop: number): number {
   const total = layout.offsets.length;
   if (total === 0) return 0;
-  const anchor = Math.max(0, relTop + 80);
+  const anchor = Math.max(0, relTop + READER_TOP_ANCHOR_LOOKAHEAD_PX);
 
   let low = 0;
   let high = total - 1;
@@ -211,4 +221,71 @@ export function findTopVisibleItemIndex(layout: ReaderLayout, relTop: number): n
     }
   }
   return result;
+}
+
+export function captureReaderScrollAnchor(
+  items: readonly Pick<PostMediaItem, 'imageId'>[],
+  layout: ReaderLayout,
+  relTop: number
+): ReaderScrollAnchor | null {
+  const total = Math.min(items.length, layout.offsets.length);
+  if (total === 0) return null;
+  if (relTop <= 0) {
+    return {
+      imageId: items[0]!.imageId,
+      index: 0,
+      intraItemRatio: 0,
+      atTop: true
+    };
+  }
+  const index = Math.min(total - 1, findTopVisibleItemIndex(layout, relTop));
+  const item = items[index];
+  if (!item) return null;
+  const offset = layout.offsets[index] ?? 0;
+  const height = Math.max(1, layout.heights[index] ?? 1);
+  const rawRatio = (relTop - offset) / height;
+  const intraItemRatio = Math.max(0, Math.min(1, Number.isFinite(rawRatio) ? rawRatio : 0));
+  return {
+    imageId: item.imageId,
+    index,
+    intraItemRatio,
+    atTop: false
+  };
+}
+
+export function resolveAnchoredScrollTop(
+  items: readonly Pick<PostMediaItem, 'imageId'>[],
+  layout: ReaderLayout,
+  containerTop: number,
+  anchor: ReaderScrollAnchor | null
+): number | null {
+  if (!anchor || anchor.atTop) return null;
+  const total = Math.min(items.length, layout.offsets.length);
+  if (total === 0) return null;
+
+  let targetIndex = -1;
+  if (anchor.index >= 0 && anchor.index < total && items[anchor.index]?.imageId === anchor.imageId) {
+    targetIndex = anchor.index;
+  } else {
+    for (let i = 0; i < total; i += 1) {
+      if (items[i]!.imageId === anchor.imageId) {
+        targetIndex = i;
+        break;
+      }
+    }
+  }
+  if (targetIndex < 0) {
+    targetIndex = Math.max(0, Math.min(total - 1, anchor.index));
+  }
+
+  const targetOffset = layout.offsets[targetIndex] ?? 0;
+  const targetHeight = Math.max(1, layout.heights[targetIndex] ?? 1);
+  const clampedRatio = Math.max(0, Math.min(1, Number.isFinite(anchor.intraItemRatio) ? anchor.intraItemRatio : 0));
+  const rawWithin = Math.round(clampedRatio * targetHeight);
+  // Keep restored relTop strictly before the lookahead handoff threshold so shrinking a tall
+  // slot (e.g. wide -> fit or 930px -> 720px) never slips off-by-one onto the next item.
+  const maxSafeWithin = Math.max(0, targetHeight - READER_TOP_ANCHOR_LOOKAHEAD_PX - 1);
+  const safeWithin = Math.min(rawWithin, maxSafeWithin);
+  const nextRelTop = targetOffset + safeWithin;
+  return Math.max(0, Math.round(containerTop + nextRelTop));
 }

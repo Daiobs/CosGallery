@@ -291,4 +291,54 @@ describe.sequential('scoped reel original and remux HTTP delivery', () => {
     expect((await fetch(url)).status).toBe(409);
     expect(await versions.hasCurrentDerivative(playback.getReelRemuxLocation(changed).output, playback.getReelRemuxLocation(changed).version)).toBe(false);
   });
+
+  it('P01: original GET, HEAD, and Range requests perform zero storyboard/preview FS stats across all 3 scopes while playback retains storyboardReady', async () => {
+    const { image, post } = await fixture('.mp4', 'p01-clip');
+    const storyboardDir = path.join(config.previewsDir, '.video-storyboards', String(image.id));
+    await fs.mkdir(storyboardDir, { recursive: true });
+    await fs.writeFile(path.join(storyboardDir, 'dummy.webp'), 'dummy-sheet');
+
+    const postPlan = await playback.resolveReelPlayback(post.id);
+    const mediaPlan = await playback.resolveReelMediaPlayback(image.id);
+    const galleryPlan = await playback.resolveGalleryMediaPlayback(image.id);
+    expect(typeof postPlan.storyboardReady).toBe('boolean');
+    expect(typeof mediaPlan.storyboardReady).toBe('boolean');
+    expect(typeof galleryPlan.storyboardReady).toBe('boolean');
+
+    const normalizedPreviewsDir = path.resolve(config.previewsDir).toLowerCase();
+    const touchedPreviewPaths: string[] = [];
+    const origStat = fs.stat.bind(fs);
+    const origReadFile = fs.readFile.bind(fs);
+    vi.spyOn(fs, 'stat').mockImplementation(async (...args: Parameters<typeof fs.stat>) => {
+      const target = path.resolve(String(args[0])).toLowerCase();
+      if (target.startsWith(normalizedPreviewsDir)) {
+        touchedPreviewPaths.push(`stat:${target}`);
+      }
+      return origStat(...args);
+    });
+    vi.spyOn(fs, 'readFile').mockImplementation(async (...args: Parameters<typeof fs.readFile>) => {
+      const target = path.resolve(String(args[0])).toLowerCase();
+      if (target.startsWith(normalizedPreviewsDir)) {
+        touchedPreviewPaths.push(`readFile:${target}`);
+      }
+      return origReadFile(...args);
+    });
+
+    for (const urlStr of [postPlan.originalUrl!, mediaPlan.originalUrl!, galleryPlan.originalUrl!]) {
+      const u = new URL(urlStr, origin);
+      const head = await fetch(u, { method: 'HEAD' });
+      expect(head.status).toBe(200);
+      const partial = await fetch(u, { headers: { Range: 'bytes=0-8' } });
+      expect(partial.status).toBe(206);
+      expect(await partial.text()).toBe('synthetic');
+      const full = await fetch(u);
+      expect(full.status).toBe(200);
+      expect(await full.text()).toBe('synthetic-source-original');
+    }
+    expect(touchedPreviewPaths).toEqual([]);
+
+    // Playback plan lookup STILL probes storyboard/preview readiness as expected.
+    await playback.resolveReelPlayback(post.id);
+    expect(touchedPreviewPaths.some((entry) => entry.includes('.video-storyboards'))).toBe(true);
+  });
 });

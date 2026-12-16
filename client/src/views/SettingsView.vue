@@ -4563,8 +4563,7 @@ async function runLibraryRebuild() {
     await Promise.all([
       foldersStore.fetchFolders(true),
       feedStore.loadInitial(true),
-      likesStore.initialize(true),
-      momentsStore.fetchMoments(true)
+      likesStore.initialize(true)
     ]);
   } catch (error) {
     rebuildErrorInfo.value = formatSystemApiError(error, t, t('settings.library.errors.rebuild'));
@@ -4600,8 +4599,7 @@ async function runThumbnailRebuild() {
     await Promise.all([
       foldersStore.fetchFolders(true),
       feedStore.loadInitial(true),
-      likesStore.initialize(true),
-      momentsStore.fetchMoments(true)
+      likesStore.initialize(true)
     ]);
   } catch (error) {
     thumbnailRebuildErrorInfo.value = formatSystemApiError(error, t, t('settings.library.errors.regenerate'));

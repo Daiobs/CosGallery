@@ -3,6 +3,12 @@ import { defineStore } from 'pinia';
 
 import { deleteImage, fetchCanonicalCreatorWork, fetchImage, trashImage } from '../api/gallery';
 import type { DeleteImageResult, ImageDetail } from '../types/api';
+import { useAuthStore } from './auth';
+
+function viewerAuthSnapshot(): string {
+  const authStore = useAuthStore();
+  return `${authStore.accessGranted}:${authStore.authenticated}:${authStore.role}:${authStore.canAccessSettings}`;
+}
 
 interface ViewerState {
   image: ImageDetail | null;
@@ -44,6 +50,7 @@ export const useViewerStore = defineStore('viewer', {
 
     async loadImage(id: number, mediaType?: 'image' | 'video', creatorId?: number) {
       const requestToken = ++viewerLoadToken;
+      const authSnapshot = viewerAuthSnapshot();
       this.loading = true;
       this.error = null;
       this.image = null;
@@ -52,13 +59,13 @@ export const useViewerStore = defineStore('viewer', {
         const image = creatorId === undefined
           ? await fetchImage(id, mediaType)
           : await fetchCanonicalCreatorWork(creatorId, id, mediaType);
-        if (requestToken !== viewerLoadToken) {
+        if (requestToken !== viewerLoadToken || viewerAuthSnapshot() !== authSnapshot) {
           return;
         }
 
         this.image = markMediaItemsRaw(image);
       } catch (error) {
-        if (requestToken !== viewerLoadToken) {
+        if (requestToken !== viewerLoadToken || viewerAuthSnapshot() !== authSnapshot) {
           return;
         }
 

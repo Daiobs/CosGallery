@@ -515,4 +515,47 @@ describe('Video storyboard wiring across all 4 player surfaces and SharedPostVie
     expect(baseCss).toContain('.vds-slider-preview .video-progress-footer__preview-time');
     expect(baseCss).toContain('.vds-slider-preview .reel-player-card__preview-time');
   });
+
+  it('VideoMediaPlayer recovers on same-tab reopen when storyboardReady flips from cold 404 to warm true (G09)', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ code: 'STORYBOARD_UNAVAILABLE' }), { status: 404 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(makeStoryboardPayload('gallery', 101)), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    // First visit: cold miss (storyboardReady=false) -> hover gets 404
+    const first = mount(VideoMediaPlayer, {
+      props: { src: '/previews/101.mp4?v=one', mediaId: 101, autoplay: true },
+      global: { plugins: [pinia] }
+    });
+    await flushPromises();
+    await first.get('media-time-slider').trigger('pointerenter');
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(first.find('media-slider-thumbnail').exists()).toBe(false);
+    first.unmount();
+
+    // Admin warms storyboard in another session; anonymous user reopens same video in same tab
+    vi.mocked(fetchGalleryVideoPlayback).mockResolvedValueOnce({
+      originalUrl: '/api/gallery/media/101/original?v=one',
+      originalMimeType: 'video/mp4',
+      previewUrl: '/previews/101.mp4?v=one',
+      previewReady: false,
+      storyboardReady: true
+    } satisfies ReelPlayback);
+
+    const second = mount(VideoMediaPlayer, {
+      props: { src: '/previews/101.mp4?v=one', mediaId: 101, autoplay: true },
+      global: { plugins: [pinia] }
+    });
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(second.find('media-slider-thumbnail').exists()).toBe(true);
+    second.unmount();
+  });
 });

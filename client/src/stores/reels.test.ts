@@ -5,6 +5,7 @@ import * as galleryApi from '../api/gallery';
 import { useReelsOrientationPreference } from '../composables/useReelsOrientationPreference';
 import type { AppStatus, ReelItem } from '../types/api';
 import { useAppStore } from './app';
+import { useAuthStore } from './auth';
 import { useReelsStore } from './reels';
 
 function createAppStatus(defaultReelsFeedMode: AppStatus['preferences']['defaultReelsFeedMode'] = 'random'): AppStatus {
@@ -545,6 +546,83 @@ describe('reels store', () => {
     store.setActiveReel(30);
     expect(store.anchorReelId).toBeNull();
     expect(store.activeReelId).toBe(30);
+  });
+
+  it('discards late fetchReels and fetchReel responses after an auth identity switch (§8.2)', async () => {
+    const authStore = useAuthStore();
+    authStore.$patch({
+      enabled: true,
+      accessMode: 'public',
+      authenticated: true,
+      role: 'admin',
+      capabilities: {
+        canManageLibrary: true,
+        canDeleteMedia: true,
+        canAccessSettings: true,
+        canUseSharedLikes: true,
+        canUseLocalFavorites: false,
+        canUseSharedCollections: true,
+        canUseLocalCollections: false
+      }
+    });
+
+    let resolveAdminPage!: (value: Awaited<ReturnType<typeof galleryApi.fetchReels>>) => void;
+    vi.spyOn(galleryApi, 'fetchReels').mockImplementationOnce(
+      () => new Promise((resolve) => { resolveAdminPage = resolve; })
+    );
+    const store = useReelsStore();
+    const pendingPage = store.loadInitial();
+
+    // Switch identity to guest before the admin page returns (even if reset() hasn't fired yet)
+    authStore.$patch({
+      authenticated: false,
+      role: 'anonymous',
+      capabilities: {
+        canManageLibrary: false,
+        canDeleteMedia: false,
+        canAccessSettings: false,
+        canUseSharedLikes: false,
+        canUseLocalFavorites: true,
+        canUseSharedCollections: false,
+        canUseLocalCollections: true
+      }
+    });
+
+    resolveAdminPage({
+      mode: 'random',
+      items: [createReelItem(777)],
+      page: 1,
+      limit: 6,
+      total: 1,
+      hasMore: false
+    });
+    await pendingPage;
+    expect(store.items).toEqual([]);
+    expect(store.loading).toBe(false);
+
+    // Same guard for fetchReel()
+    let resolveGuestDetail!: (value: ReelItem) => void;
+    vi.spyOn(galleryApi, 'fetchReel').mockImplementationOnce(
+      () => new Promise((resolve) => { resolveGuestDetail = resolve; })
+    );
+    store.$patch({ initialized: true, items: [], activeReelId: null });
+    const pendingOpen = store.openReel(888);
+    authStore.$patch({
+      authenticated: true,
+      role: 'admin',
+      capabilities: {
+        canManageLibrary: true,
+        canDeleteMedia: true,
+        canAccessSettings: true,
+        canUseSharedLikes: true,
+        canUseLocalFavorites: false,
+        canUseSharedCollections: true,
+        canUseLocalCollections: false
+      }
+    });
+    resolveGuestDetail(createReelItem(888));
+    expect(await pendingOpen).toBe(false);
+    expect(store.items).toEqual([]);
   });
 
 });

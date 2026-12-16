@@ -9,20 +9,27 @@ export type VideoStoryboardScope = 'gallery' | 'reels';
 export interface UseVideoStoryboardOptions {
   scope: VideoStoryboardScope;
   mediaId: () => number | null | undefined;
+  mediaVersion?: () => string | null | undefined;
   enabled: () => boolean;
   storyboardReady?: () => boolean;
   playbackStable: () => boolean;
   prewarmDelayMs?: number;
 }
 
+interface UnavailableCacheEntry {
+  expiresAt: number;
+  fromWarmHint: boolean;
+}
+
 const DEFAULT_PREWARM_DELAY_MS = 1000;
 const TRANSIENT_ERROR_COOLDOWN_MS = 30_000;
+const UNAVAILABLE_CACHE_TTL_MS = 120_000;
 const MAX_STORYBOARD_CACHE_ENTRIES = 128;
 const MAX_UNAVAILABLE_CACHE_ENTRIES = 256;
 const MAX_TRANSIENT_COOLDOWN_ENTRIES = 256;
 
 const storyboardCache = new Map<string, ThumbnailStoryboard>();
-const unavailableCache = new Set<string>();
+const unavailableCache = new Map<string, UnavailableCacheEntry>();
 const transientCooldownCache = new Map<string, number>();
 
 export function clearVideoStoryboardCache(): void {
@@ -35,8 +42,26 @@ function normalizeMediaId(value: number | null | undefined): number | null {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 
-function buildCacheKey(scope: VideoStoryboardScope, mediaId: number): string {
-  return `${mediaAccessKey()}:${scope}:${mediaId}`;
+function normalizeMediaVersion(value: string | null | undefined): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  if (trimmed.includes('?')) {
+    try {
+      const parsed = new URL(trimmed, resolveOrigin());
+      return parsed.searchParams.get('v')?.trim() ?? '';
+    } catch {
+      return '';
+    }
+  }
+  if (trimmed.startsWith('/') || /^https?:\/\//i.test(trimmed)) {
+    return '';
+  }
+  return trimmed;
+}
+
+function buildCacheKey(scope: VideoStoryboardScope, mediaId: number, mediaVersion: string): string {
+  return `${mediaAccessKey()}:${scope}:${mediaId}:${mediaVersion}`;
 }
 
 function getCachedStoryboard(key: string): ThumbnailStoryboard | null {
@@ -59,16 +84,42 @@ function setCachedStoryboard(key: string, value: ThumbnailStoryboard): void {
   storyboardCache.set(key, value);
 }
 
-function markUnavailable(key: string): void {
+function getActiveUnavailableEntry(key: string): UnavailableCacheEntry | null {
+  const entry = unavailableCache.get(key);
+  if (!entry) return null;
+  if (Date.now() >= entry.expiresAt) {
+    unavailableCache.delete(key);
+    return null;
+  }
+  return entry;
+}
+
+function isBlockedByUnavailableCache(key: string, isWarmReady: boolean): boolean {
+  const entry = getActiveUnavailableEntry(key);
+  if (!entry) return false;
+  // A cold 404 (e.g. anonymous viewer before an admin warmed the storyboard) is
+  // invalidated as soon as playback metadata reports `storyboardReady: true`.
+  if (isWarmReady && !entry.fromWarmHint) {
+    unavailableCache.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function markUnavailable(key: string, fromWarmHint: boolean): void {
   transientCooldownCache.delete(key);
-  if (unavailableCache.has(key)) return;
-  if (unavailableCache.size >= MAX_UNAVAILABLE_CACHE_ENTRIES) {
+  if (unavailableCache.has(key)) {
+    unavailableCache.delete(key);
+  } else if (unavailableCache.size >= MAX_UNAVAILABLE_CACHE_ENTRIES) {
     const oldestKey = unavailableCache.keys().next().value;
     if (oldestKey !== undefined) {
       unavailableCache.delete(oldestKey);
     }
   }
-  unavailableCache.add(key);
+  unavailableCache.set(key, {
+    expiresAt: Date.now() + UNAVAILABLE_CACHE_TTL_MS,
+    fromWarmHint
+  });
 }
 
 function isInTransientCooldown(key: string): boolean {
@@ -194,7 +245,11 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
     abortInFlight();
   }
 
-  async function fetchStoryboard(mediaId: number, key: string): Promise<void> {
+  function currentKeyFor(mediaId: number): string {
+    return buildCacheKey(options.scope, mediaId, normalizeMediaVersion(options.mediaVersion?.()));
+  }
+
+  async function fetchStoryboard(mediaId: number, key: string, fromWarmHint: boolean): Promise<void> {
     if (disposed) return;
     if (inFlightKey === key && controller) return;
 
@@ -219,12 +274,13 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
         disposed ||
         controller !== activeController ||
         !options.enabled() ||
-        normalizeMediaId(options.mediaId()) !== mediaId
+        normalizeMediaId(options.mediaId()) !== mediaId ||
+        currentKeyFor(mediaId) !== key
       ) {
         return;
       }
       if (response.status === 404) {
-        markUnavailable(key);
+        markUnavailable(key, fromWarmHint);
         return;
       }
       if (!response.ok) {
@@ -237,7 +293,8 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
         disposed ||
         controller !== activeController ||
         !options.enabled() ||
-        normalizeMediaId(options.mediaId()) !== mediaId
+        normalizeMediaId(options.mediaId()) !== mediaId ||
+        currentKeyFor(mediaId) !== key
       ) {
         return;
       }
@@ -246,6 +303,7 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
         markTransientCooldown(key);
         return;
       }
+      unavailableCache.delete(key);
       transientCooldownCache.delete(key);
       setCachedStoryboard(key, parsed);
       currentLoadedKey = key;
@@ -271,7 +329,7 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
     const mediaId = normalizeMediaId(options.mediaId());
     if (mediaId === null) return;
 
-    const key = buildCacheKey(options.scope, mediaId);
+    const key = currentKeyFor(mediaId);
     const cached = getCachedStoryboard(key);
     if (cached) {
       cancelPending();
@@ -279,22 +337,24 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
       storyboard.value = cached;
       return;
     }
-    if (unavailableCache.has(key) || isInTransientCooldown(key)) return;
+    const isWarmReady = Boolean(options.storyboardReady?.());
+    if (isBlockedByUnavailableCache(key, isWarmReady) || isInTransientCooldown(key)) return;
     if (inFlightKey === key && controller) return;
 
     clearPrewarmTimer();
-    void fetchStoryboard(mediaId, key);
+    void fetchStoryboard(mediaId, key, isWarmReady);
   }
 
   watch(
     () => [
       options.enabled(),
       normalizeMediaId(options.mediaId()),
+      normalizeMediaVersion(options.mediaVersion?.()),
       Boolean(options.storyboardReady?.()),
       options.playbackStable(),
       mediaAccessKey()
     ] as const,
-    ([enabled, mediaId, isWarmReady, isStable]) => {
+    ([enabled, mediaId, mediaVersion, isWarmReady, isStable]) => {
       if (disposed || !enabled || mediaId === null) {
         cancelPending();
         currentLoadedKey = null;
@@ -302,7 +362,7 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
         return;
       }
 
-      const key = buildCacheKey(options.scope, mediaId);
+      const key = buildCacheKey(options.scope, mediaId, mediaVersion);
       const cached = getCachedStoryboard(key);
       if (cached) {
         cancelPending();
@@ -323,14 +383,14 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
         clearPrewarmTimer();
       }
 
-      if (unavailableCache.has(key) || isInTransientCooldown(key)) {
+      if (isBlockedByUnavailableCache(key, isWarmReady) || isInTransientCooldown(key)) {
         cancelPending();
         return;
       }
 
       if (isWarmReady) {
         clearPrewarmTimer();
-        void fetchStoryboard(mediaId, key);
+        void fetchStoryboard(mediaId, key, true);
         return;
       }
 
@@ -347,17 +407,19 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
         prewarmTimer = setTimeout(() => {
           prewarmTimer = null;
           scheduledKey = null;
+          const warmNow = Boolean(options.storyboardReady?.());
           if (
             disposed ||
             !options.enabled() ||
             normalizeMediaId(options.mediaId()) !== mediaId ||
+            currentKeyFor(mediaId) !== key ||
             !options.playbackStable() ||
-            unavailableCache.has(key) ||
+            isBlockedByUnavailableCache(key, warmNow) ||
             isInTransientCooldown(key)
           ) {
             return;
           }
-          void fetchStoryboard(mediaId, key);
+          void fetchStoryboard(mediaId, key, warmNow);
         }, prewarmDelayMs);
       } else {
         clearPrewarmTimer();

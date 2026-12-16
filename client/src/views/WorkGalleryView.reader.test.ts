@@ -619,4 +619,132 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     await flushPromises();
     expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('1 / 3');
   });
+
+  it('G07: anchors reading position on 300-item & 2,743-item viewport resize/rotation without corrupting bookmark', async () => {
+    vi.useFakeTimers();
+    window.innerWidth = 1280;
+    window.innerHeight = 930;
+
+    // 1. 300 vertical 1200x1800 photos in fit mode: jump to item #100, resize height 930 -> 720 -> 600 -> 930
+    const items300 = Array.from({ length: 300 }, (_, i) =>
+      mediaItem(i + 1, { imageId: 20_000 + i, width: 1200, height: 1800 })
+    );
+    saveWorkReadingProgress('admin', 123, { imageId: 20_099, position: 100, updatedAt: Date.now() });
+    useWorkViewModePreference().setViewMode('reader');
+
+    const { wrapper } = await mountCanonical(workDetail(items300));
+    await wrapper.get('[data-test="reader-resume-continue"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('100 / 300');
+    expect(wrapper.find('article.work-reader-item[data-media-id="20099"]').exists()).toBe(true);
+
+    // Scroll 35% into item #100 (slot height 809 at 930px viewport)
+    const beforeScrollY = window.scrollY;
+    window.scrollY = beforeScrollY + 283;
+    window.dispatchEvent(new Event('wheel'));
+    window.dispatchEvent(new Event('scroll'));
+    vi.advanceTimersByTime(32);
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('100 / 300');
+
+    // Drag-resize viewport height 930 -> 720 -> 600 (previously drifted 100 -> 128!)
+    window.innerHeight = 720;
+    window.dispatchEvent(new Event('resize'));
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('100 / 300');
+    expect(wrapper.find('article.work-reader-item[data-media-id="20099"]').exists()).toBe(true);
+
+    window.innerHeight = 600;
+    window.dispatchEvent(new Event('resize'));
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('100 / 300');
+    expect(wrapper.find('article.work-reader-item[data-media-id="20099"]').exists()).toBe(true);
+
+    // Even after settle + debounce window, bookmark stays locked on exact mediaId 20099 / position 100
+    vi.advanceTimersByTime(700);
+    await flushPromises();
+    expect(getWorkReadingProgress('admin', 123)).toMatchObject({ imageId: 20_099, position: 100 });
+    wrapper.unmount();
+
+    // 2. 2,743-item set: rotation 1280x930 -> 720x1280 -> 1280x680 stays locked on item #1500
+    window.innerWidth = 1280;
+    window.innerHeight = 930;
+    window.scrollY = 0;
+    const items2743 = Array.from({ length: 2743 }, (_, i) =>
+      mediaItem(i + 1, { imageId: 30_000 + i, width: 1200, height: 1800 })
+    );
+    saveWorkReadingProgress('admin', 123, { imageId: 31_499, position: 1500, updatedAt: Date.now() });
+    const { wrapper: bigWrapper } = await mountCanonical(workDetail(items2743));
+    await bigWrapper.get('[data-test="reader-resume-continue"]').trigger('click');
+    await flushPromises();
+    expect(bigWrapper.get('[data-test="reader-progress-counter"]').text()).toBe('1500 / 2743');
+
+    window.innerWidth = 720;
+    window.innerHeight = 1280;
+    window.dispatchEvent(new Event('resize'));
+    await flushPromises();
+    expect(bigWrapper.get('[data-test="reader-progress-counter"]').text()).toBe('1500 / 2743');
+    expect(bigWrapper.find('article.work-reader-item[data-media-id="31499"]').exists()).toBe(true);
+
+    window.innerWidth = 1280;
+    window.innerHeight = 680;
+    window.dispatchEvent(new Event('resize'));
+    await flushPromises();
+    expect(bigWrapper.get('[data-test="reader-progress-counter"]').text()).toBe('1500 / 2743');
+    expect(getWorkReadingProgress('admin', 123)).toMatchObject({ imageId: 31_499, position: 1500 });
+    bigWrapper.unmount();
+  });
+
+  it('G07: flushes pending reading progress immediately on fast switch-to-grid, lightbox open, and unmount without resurrecting cleared logout progress', async () => {
+    vi.useFakeTimers();
+    const items = Array.from({ length: 30 }, (_, i) =>
+      mediaItem(i + 1, { imageId: 40_001 + i, width: 1000, height: 1000 })
+    );
+    useWorkViewModePreference().setViewMode('reader');
+
+    // 1. Press J three times (position 4) and switch to grid within 50ms (< 400ms debounce) -> bookmark MUST NOT be lost
+    const { wrapper } = await mountCanonical(workDetail(items));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('4 / 30');
+    vi.advanceTimersByTime(50);
+    expect(getWorkReadingProgress('admin', 123)).toBeNull();
+
+    await wrapper.get('[data-test="work-view-mode-grid"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="work-reader-stream"]').exists()).toBe(false);
+    expect(getWorkReadingProgress('admin', 123)).toMatchObject({ imageId: 40_004, position: 4 });
+
+    // 2. Switch back to reader, navigate to item #6, then immediately open lightbox (with body lock scrollY -> 0) within 30ms
+    await wrapper.get('[data-test="work-view-mode-reader"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-test="reader-resume-continue"]').trigger('click');
+    await flushPromises();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true }));
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('6 / 30');
+    vi.advanceTimersByTime(30);
+
+    await wrapper.get('article[data-media-id="40006"] [data-test="reader-open-lightbox"]').trigger('click');
+    document.body.style.position = 'fixed';
+    window.scrollY = 0;
+    await flushPromises();
+    expect(getWorkReadingProgress('admin', 123)).toMatchObject({ imageId: 40_006, position: 6 });
+
+    // 3. Explicit logout clears admin reading progress; unmounting WorkReaderStream afterwards MUST NOT resurrect it
+    document.body.style.position = '';
+    const authStore = useAuthStore();
+    authStore.$patch({
+      enabled: true,
+      authenticated: false,
+      role: 'anonymous',
+      accessMode: 'public'
+    });
+    window.localStorage.removeItem('foldergram-work-reading-progress:v1:admin');
+    wrapper.unmount();
+    expect(getWorkReadingProgress('admin', 123)).toBeNull();
+  });
 });

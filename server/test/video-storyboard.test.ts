@@ -83,8 +83,32 @@ describe('video storyboard planning, duration sanity, and version independence',
     expect(portrait!.rows).toBe(3);
     expect(portrait!.count).toBe(15);
     expect(portrait!.tiles[0].startTime).toBe(0);
-    expect(portrait!.sampleTimes[0]).toBeGreaterThan(0);
-    expect(portrait!.sampleTimes.at(-1)!).toBeLessThanOrEqual(60 * 0.96 + 0.001);
+    expect(portrait!.sampleTimes[0]).toBe(2);
+    expect(portrait!.sampleTimes.at(-1)!).toBe(58);
+    // G08: Every tile's sampleTime strictly stays inside [startTime, nextStartTime) across short & long durations
+    for (const dur of [2, 29.9, 60, 180, 600, 3600]) {
+      const plan = computeStoryboardPlan(dur, 1920, 1080)!;
+      expect(plan).not.toBeNull();
+      for (let i = 0; i < plan.count; i += 1) {
+        const start = plan.tiles[i]!.startTime;
+        const end = i + 1 < plan.count ? plan.tiles[i + 1]!.startTime : plan.durationSec;
+        const sample = plan.sampleTimes[i]!;
+        expect(sample).toBeGreaterThanOrEqual(start);
+        expect(sample).toBeLessThan(end);
+        expect(sample).toBeLessThan(plan.durationSec);
+      }
+      if (dur === 600) {
+        expect(plan.count).toBe(25);
+        expect(plan.tiles[13]!.startTime).toBe(312);
+        expect(plan.sampleTimes[13]).toBe(324);
+        expect(plan.tiles[24]!.startTime).toBe(576);
+        expect(plan.sampleTimes[24]).toBe(588);
+      }
+      if (dur === 3600) {
+        expect(plan.tiles[24]!.startTime).toBe(3456);
+        expect(plan.sampleTimes[24]).toBe(3528);
+      }
+    }
 
     const landscape = computeStoryboardPlan(180, 1920, 1080);
     expect(landscape).not.toBeNull();
@@ -108,15 +132,16 @@ describe('video storyboard planning, duration sanity, and version independence',
 
   const hasSystemFfmpeg = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0;
   it.runIf(hasSystemFfmpeg)(
-    'executes real single-process multi-ss FFmpeg filter graph -> binary PNG pipe -> WebP sprite sheet',
+    'executes real single-process multi-ss FFmpeg filter graph -> binary PNG pipe -> WebP sprite sheet for both short and long multi-GOP clips (G08)',
     async () => {
       const { computeStoryboardPlan, renderStoryboardWebpBuffer } = await import(
         '../src/services/video-storyboard-service.js'
       );
       const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'storyboard-real-ffmpeg-'));
       try {
-        const sampleMp4 = path.join(tmpDir, 'synthetic-colorbars.mp4');
-        const gen = spawnSync(
+        // 1. Short 4s clip (10 tiles)
+        const shortMp4 = path.join(tmpDir, 'synthetic-short.mp4');
+        const genShort = spawnSync(
           'ffmpeg',
           [
             '-v',
@@ -125,23 +150,76 @@ describe('video storyboard planning, duration sanity, and version independence',
             '-f',
             'lavfi',
             '-i',
-            'testsrc=duration=4:size=320x180:rate=15',
+            'testsrc2=duration=4:size=320x180:rate=15',
             '-c:v',
             'mpeg4',
+            '-g',
+            '15',
             '-pix_fmt',
             'yuv420p',
-            sampleMp4
+            shortMp4
           ],
           { stdio: 'pipe' }
         );
-        expect(gen.status).toBe(0);
+        expect(genShort.status).toBe(0);
 
-        const plan = computeStoryboardPlan(4, 320, 180)!;
-        const webpBuffer = await renderStoryboardWebpBuffer(sampleMp4, plan);
-        const meta = await sharp(webpBuffer).metadata();
-        expect(meta.format).toBe('webp');
-        expect(meta.width).toBe(plan.tileWidth * plan.cols);
-        expect(meta.height).toBe(plan.tileHeight * plan.rows);
+        const shortPlan = computeStoryboardPlan(4, 320, 180)!;
+        const shortWebp = await renderStoryboardWebpBuffer(shortMp4, shortPlan);
+        const shortMeta = await sharp(shortWebp).metadata();
+        expect(shortMeta.format).toBe('webp');
+        expect(shortMeta.width).toBe(shortPlan.tileWidth * shortPlan.cols);
+        expect(shortMeta.height).toBe(shortPlan.tileHeight * shortPlan.rows);
+
+        // 2. Long 65s clip (15 tiles, sparse 2s keyframes -g 30) verifying midpoint sampling + tail tile validity
+        const longMp4 = path.join(tmpDir, 'synthetic-long.mp4');
+        const genLong = spawnSync(
+          'ffmpeg',
+          [
+            '-v',
+            'error',
+            '-y',
+            '-f',
+            'lavfi',
+            '-i',
+            'testsrc2=duration=65:size=160x90:rate=15',
+            '-c:v',
+            'mpeg4',
+            '-g',
+            '30',
+            '-pix_fmt',
+            'yuv420p',
+            longMp4
+          ],
+          { stdio: 'pipe' }
+        );
+        expect(genLong.status).toBe(0);
+
+        const longPlan = computeStoryboardPlan(65, 160, 90)!;
+        expect(longPlan.count).toBe(15);
+        expect(longPlan.sampleTimes[14]).toBeCloseTo((14.5 * 65) / 15, 2);
+        const longWebp = await renderStoryboardWebpBuffer(longMp4, longPlan);
+        const longMeta = await sharp(longWebp).metadata();
+        expect(longMeta.format).toBe('webp');
+        expect(longMeta.width).toBe(longPlan.tileWidth * longPlan.cols);
+        expect(longMeta.height).toBe(longPlan.tileHeight * longPlan.rows);
+
+        const extractTileRaw = async (idx: number) => {
+          const tile = longPlan.tiles[idx]!;
+          return sharp(longWebp)
+            .extract({ left: tile.x, top: tile.y, width: longPlan.tileWidth, height: longPlan.tileHeight })
+            .raw()
+            .toBuffer();
+        };
+        const [firstTile, midTile, lastTile] = await Promise.all([
+          extractTileRaw(0),
+          extractTileRaw(7),
+          extractTileRaw(14)
+        ]);
+        expect(firstTile.length).toBeGreaterThan(0);
+        expect(lastTile.length).toBeGreaterThan(0);
+        expect(firstTile.equals(midTile)).toBe(false);
+        expect(midTile.equals(lastTile)).toBe(false);
+        expect(firstTile.equals(lastTile)).toBe(false);
       } finally {
         await fs.rm(tmpDir, { recursive: true, force: true });
       }
@@ -202,6 +280,16 @@ describe('video storyboard planning, duration sanity, and version independence',
       );
 
       expect(v1).toBe(v2);
+
+      // G08: Recipe bumped to v2 so stale v1 midpoint-shifted caches refresh on demand
+      const { VIDEO_STORYBOARD_RECIPE_VERSION } = await import('../src/utils/derivative-version.js');
+      const { createHash } = await import('node:crypto');
+      expect(VIDEO_STORYBOARD_RECIPE_VERSION).toBe(2);
+      const legacyV1Digest = createHash('sha256')
+        .update('4096:1700000000000|video-storyboard:v1|video-storyboard-v1:160:q75:5cols:rgb24')
+        .digest('hex')
+        .slice(0, 24);
+      expect(v1).not.toBe(legacyV1Digest);
     } finally {
       vi.unstubAllEnvs();
       if (previousEncoder !== undefined) process.env.FFMPEG_VIDEO_ENCODER = previousEncoder;

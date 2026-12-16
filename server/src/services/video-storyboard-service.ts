@@ -122,17 +122,21 @@ export function computeStoryboardPlan(
   const cols = STORYBOARD_COLS;
   const rows = Math.ceil(count / cols);
   const roundedDuration = Number(durationSec.toFixed(3));
-  const sampleSpan = durationSec * 0.96;
 
-  // Decouple FFmpeg visual sample offset (bucket midpoint, avoiding t=0 black frames & EOF)
-  // from Vidstack cue start boundary (bucket left edge, guaranteeing tiles[0].startTime === 0).
+  // G08: Sample the true midpoint of each tile's [bucketStart, bucketEnd) interval
+  // (avoiding t=0 black frames & clamping strictly before EOF) while keeping
+  // tiles[i].startTime at bucketStart (guaranteeing tiles[0].startTime === 0 and
+  // startTime <= sampleTimes[i] < bucketEnd for every tile, including long videos).
   const sampleTimes: number[] = [];
   const tiles: VideoStoryboardTile[] = [];
   for (let i = 0; i < count; i += 1) {
-    const sampleSec = Math.max(0.05, ((i + 0.5) * sampleSpan) / count);
+    const bucketStart = i === 0 ? 0 : (i * durationSec) / count;
+    const midpoint = ((i + 0.5) * durationSec) / count;
+    const tailSafeCap = Math.max(bucketStart, durationSec - 0.05);
+    const sampleSec = Math.min(tailSafeCap, Math.max(0.05, midpoint));
     sampleTimes.push(Number(sampleSec.toFixed(3)));
     tiles.push({
-      startTime: i === 0 ? 0 : Number(((i * durationSec) / count).toFixed(3)),
+      startTime: i === 0 ? 0 : Number(bucketStart.toFixed(3)),
       x: (i % cols) * tileWidth,
       y: Math.floor(i / cols) * tileHeight
     });

@@ -5,9 +5,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { useAppStore } from '../stores/app';
 import { useAuthStore } from '../stores/auth';
+import { useCollectionsStore } from '../stores/collections';
+import { useCreatorReadingStore } from '../stores/creator-reading';
+import { useExploreStore } from '../stores/explore';
 import { useFeedStore } from '../stores/feed';
 import { useLikesStore } from '../stores/likes';
 import { useMomentsStore } from '../stores/moments';
+import { useReelsStore } from '../stores/reels';
 import { RequestError } from '../api/http';
 import * as galleryApi from '../api/gallery';
 import type { FeedItem, PostMediaItem } from '../types/api';
@@ -1075,5 +1079,70 @@ describe('FeedCard', () => {
     await flushPromises();
     expect((previewPlayerEl.element as unknown as { src?: { src?: string } }).src?.src).toBe('/previews/8094.mp4');
     previewVideoWrapper.unmount();
+  });
+
+  it('invalidates explore, reels, creator-reading, and scoped collections when deleting a legacy post directly from FeedCard (§8.2)', async () => {
+    const authStore = useAuthStore();
+    authStore.$patch({
+      authenticated: true,
+      role: 'admin',
+      capabilities: {
+        canManageLibrary: true,
+        canDeleteMedia: true,
+        canAccessSettings: true,
+        canUseSharedLikes: true,
+        canUseLocalFavorites: false,
+        canUseSharedCollections: true,
+        canUseLocalCollections: false
+      }
+    });
+
+    const exploreStore = useExploreStore();
+    const reelsStore = useReelsStore();
+    const creatorReadingStore = useCreatorReadingStore();
+    const collectionsStore = useCollectionsStore();
+    const exploreSpy = vi.spyOn(exploreStore, 'invalidate');
+    const reelsSpy = vi.spyOn(reelsStore, 'reset');
+    const creatorSpy = vi.spyOn(creatorReadingStore, 'invalidate');
+    const collectionsSpy = vi.spyOn(collectionsStore, 'refreshAfterLibraryMutation').mockResolvedValue();
+    const trashSpy = vi.spyOn(galleryApi, 'trashImage').mockResolvedValue({
+      id: 9501,
+      folderSlug: 'phone-clips'
+    });
+
+    const wrapper = mount(FeedCard, {
+      props: { item: { ...createImageItem(9501), postType: 'single', itemCount: 1 }, avatarUrl: null },
+      global: {
+        stubs: {
+          ...globalStubs,
+          ConfirmDialog: {
+            name: 'ConfirmDialog',
+            emits: ['confirm', 'cancel'],
+            template: '<div data-test="confirm-dialog"><button data-test="confirm-delete" @click="$emit(\'confirm\')">confirm</button></div>'
+          }
+        }
+      }
+    });
+
+    try {
+      await wrapper.get('button[aria-label="More options"]').trigger('click');
+      await flushPromises();
+      const deleteButton = wrapper.findAll('button').find((button) => /move to trash|delete/i.test(button.text()));
+      expect(deleteButton).toBeDefined();
+      await deleteButton!.trigger('click');
+      await flushPromises();
+
+      await wrapper.get('[data-test="confirm-delete"]').trigger('click');
+      await flushPromises();
+
+      expect(trashSpy).toHaveBeenCalledWith(9501);
+      expect(creatorSpy).toHaveBeenCalledTimes(1);
+      expect(exploreSpy).toHaveBeenCalledTimes(1);
+      expect(reelsSpy).toHaveBeenCalledTimes(1);
+      expect(collectionsSpy).toHaveBeenCalledWith({ removedPostIds: [9501] });
+    } finally {
+      trashSpy.mockRestore();
+      wrapper.unmount();
+    }
   });
 });

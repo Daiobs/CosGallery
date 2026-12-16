@@ -774,4 +774,134 @@ describe('explore matched-member deep link and background Esc isolation (§6.2)'
       exploreWrapper.unmount();
     }
   });
+
+  it('reloads default random Explore, active search/filters (stripping admin preference), pinned tags, and removal-invalidated Explore on same-route auth switches (§8.2)', async () => {
+    const { useAuthStore } = await import('../stores/auth');
+    const { useWorkTagsStore } = await import('../stores/work-tags');
+    const authStore = useAuthStore();
+    const workTagsStore = useWorkTagsStore();
+    const creatorReadingStore = useCreatorReadingStore();
+
+    const tagsReloadSpy = vi.spyOn(workTagsStore, 'ensureLoaded').mockResolvedValue();
+    authStore.$patch({
+      enabled: true,
+      accessMode: 'public',
+      authenticated: false,
+      role: 'anonymous',
+      capabilities: {
+        canManageLibrary: false,
+        canDeleteMedia: false,
+        canAccessSettings: false,
+        canUseSharedLikes: false,
+        canUseLocalFavorites: true,
+        canUseSharedCollections: false,
+        canUseLocalCollections: true
+      }
+    });
+
+    vi.mocked(fetchFeed)
+      .mockResolvedValueOnce(page([10], false))
+      .mockResolvedValueOnce(page([20], false))
+      .mockResolvedValueOnce(page([30], false));
+
+    const defaultWrapper = mountView();
+    try {
+      await flushPromises();
+      expect(defaultWrapper.get('[data-test="results"]').text()).toBe('10');
+      expect(fetchFeed).toHaveBeenCalledTimes(1);
+
+      // 1. Default random mode: Guest -> Admin reloads Explore ONCE and refreshes workTagsStore
+      tagsReloadSpy.mockClear();
+      authStore.$patch({
+        authenticated: true,
+        role: 'admin',
+        capabilities: {
+          canManageLibrary: true,
+          canDeleteMedia: true,
+          canAccessSettings: true,
+          canUseSharedLikes: true,
+          canUseLocalFavorites: false,
+          canUseSharedCollections: true,
+          canUseLocalCollections: false
+        }
+      });
+      await flushPromises();
+      expect(fetchFeed).toHaveBeenCalledTimes(2);
+      expect(defaultWrapper.get('[data-test="results"]').text()).toBe('20');
+      expect(tagsReloadSpy).toHaveBeenCalledWith(true);
+
+      // 2. Removal invalidation (creatorReadingStore.invalidate()) also reloads default random Explore
+      creatorReadingStore.invalidate();
+      await flushPromises();
+      expect(fetchFeed).toHaveBeenCalledTimes(3);
+      expect(defaultWrapper.get('[data-test="results"]').text()).toBe('30');
+    } finally {
+      defaultWrapper.unmount();
+    }
+
+    // 3. Active filter mode with admin-only preference=liked: Admin -> Guest strips ONLY preference, keeps tags=cosplay, reloads search ONCE, and exiting filters loads default Explore
+    vi.mocked(fetchFeed).mockReset().mockResolvedValue(page([50], false));
+    vi.mocked(fetchFeedSearch).mockReset()
+      .mockResolvedValueOnce(page([41], false))
+      .mockResolvedValueOnce(page([42], false));
+    useExploreStore().reset();
+    routerState.route.query = { tags: 'cosplay', preference: 'liked' };
+    authStore.$patch({
+      enabled: true,
+      accessMode: 'public',
+      authenticated: true,
+      role: 'admin',
+      capabilities: {
+        canManageLibrary: true,
+        canDeleteMedia: true,
+        canAccessSettings: true,
+        canUseSharedLikes: true,
+        canUseLocalFavorites: false,
+        canUseSharedCollections: true,
+        canUseLocalCollections: false
+      }
+    });
+
+    const filteredWrapper = mountView();
+    try {
+      await vi.advanceTimersByTimeAsync(180);
+      await flushPromises();
+      expect(fetchFeedSearch).toHaveBeenCalledTimes(1);
+      expect(filteredWrapper.get('[data-test="results"]').text()).toBe('41');
+
+      tagsReloadSpy.mockClear();
+      authStore.$patch({
+        authenticated: false,
+        role: 'anonymous',
+        capabilities: {
+          canManageLibrary: false,
+          canDeleteMedia: false,
+          canAccessSettings: false,
+          canUseSharedLikes: false,
+          canUseLocalFavorites: true,
+          canUseSharedCollections: false,
+          canUseLocalCollections: true
+        }
+      });
+      await vi.advanceTimersByTimeAsync(250);
+      await flushPromises();
+
+      // preference stripped while tags=cosplay preserved; search reloaded ONCE under guest identity
+      expect(routerState.route.query).toEqual({ tags: 'cosplay' });
+      expect(fetchFeedSearch).toHaveBeenCalledTimes(2);
+      expect(fetchFeedSearch).toHaveBeenLastCalledWith('', 1, 30, expect.objectContaining({ tags: ['cosplay'] }));
+      expect(vi.mocked(fetchFeedSearch).mock.calls[1]?.[3]?.preference).toBeUndefined();
+      expect(filteredWrapper.get('[data-test="results"]').text()).toBe('42');
+      expect(tagsReloadSpy).toHaveBeenCalledWith(true);
+
+      // Clearing filters after identity switch immediately loads default Explore instead of leaving it blank
+      vi.mocked(fetchFeed).mockClear();
+      routerState.route.query = {};
+      await flushPromises();
+      expect(fetchFeed).toHaveBeenCalledTimes(1);
+      expect(filteredWrapper.get('[data-test="results"]').text()).toBe('50');
+    } finally {
+      filteredWrapper.unmount();
+    }
+  });
 });
