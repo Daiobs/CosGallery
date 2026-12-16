@@ -1013,7 +1013,7 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-stage2-p15-unnum-'));
     tempRoots.push(tempDir);
     const galleryRoot = path.join(tempDir, 'gallery');
-    await fs.mkdir(path.join(galleryRoot, 'Alpha', 'Spring Set'), { recursive: true });
+    await fs.mkdir(path.join(galleryRoot, 'Alpha', '春樱物语'), { recursive: true });
 
     const db = new DatabaseSync(':memory:');
     try {
@@ -1024,14 +1024,14 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
         creatorId: 1,
         creatorName: 'Alpha',
         workId: 100,
-        workTitle: 'Spring Set',
+        workTitle: '春樱物语',
         localFolderId: 10,
         localWorkId: 100,
         galleryFolderId: 10,
         postId: 1001,
         imageId: 10001,
         galleryRoot,
-        workDirName: 'Spring Set'
+        workDirName: '春樱物语'
       });
       seedSubscription(db, { id: 1, creatorId: 1, wpPostId: 710, title: 'Alpha 合集' });
       seedEntry(db, {
@@ -1040,7 +1040,7 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
         entryKey: 'unnum:oldhash1',
         sourceOrder: null,
         sourceOrderLabel: null,
-        cleanTitle: 'Spring Set',
+        cleanTitle: '春樱物语',
         mediaSummary: '40P-200MB',
         declaredImages: 40,
         declaredVideos: null,
@@ -1063,23 +1063,37 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
         entryKey: 'unnum:newhash2',
         sourceOrder: null,
         sourceOrderLabel: null,
-        cleanTitle: 'Spring Set',
+        cleanTitle: '春樱物语',
         mediaSummary: '100P2V-2GB',
         declaredImages: 100,
         declaredVideos: 2,
         declaredBytes: 2 * 1024 * 1024 * 1024
+      });
+      // Also seed an unrelated unnumbered entry on the same creator to assert 0 false positives
+      seedEntry(db, {
+        id: 9,
+        subscriptionId: 1,
+        entryKey: 'unnum:unrelated9',
+        sourceOrder: null,
+        sourceOrderLabel: null,
+        cleanTitle: 'Autumn Forest',
+        mediaSummary: '50P-300MB',
+        declaredImages: 50,
+        declaredVideos: null,
+        declaredBytes: 300 * 1024 * 1024
       });
       invalidateUpstreamRadarCache();
 
       const rec = radar.getCreatorReconciliation(1, 'ecytt');
       expect(rec.counts.confirmedSatisfied).toBe(0);
       expect(rec.counts.likelyOwnedConfirmable).toBe(0);
+      expect(rec.buckets.netMissing.map((e) => e.entryId)).toEqual([9]);
       const drifted = rec.buckets.likelyOwnedUnaccepted.find((e) => e.entryId === 2);
       expect(drifted).toBeDefined();
       expect(drifted!.subKind).toBe('source_declaration_changed');
       expect(drifted!.canOneClickConfirm).toBe(false);
       expect(drifted!.declarationChange?.kind).toBe('unnumbered_key_shift');
-      expect(drifted!.declarationChange?.changedFields).toEqual(expect.arrayContaining(['images', 'videos', 'bytes']));
+      expect(drifted!.declarationChange?.changedFields).toEqual(expect.arrayContaining(['entry_key', 'images', 'videos', 'bytes']));
 
       // Blind confirmation without expectedDeclarationFingerprint MUST fail closed (409)
       expect(() =>
@@ -1090,13 +1104,72 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
         })
       ).toThrow(/声明指纹/);
 
-      // Confirmation WITH previewed fingerprint succeeds
+      // Confirmation WITH previewed fingerprint succeeds and converges cleanly
       const ok = radar.confirmLegacyLocalCoverageBatch(1, {
         source: 'ecytt',
         requestKey: 'rk-unnum-confirm',
         items: [{ entryId: 2, localWorkId: 100, expectedDeclarationFingerprint: drifted!.declarationFingerprint! }]
       });
       expect(ok.confirmedCount).toBe(1);
+      invalidateUpstreamRadarCache();
+      const recAfterSameTitle = radar.getCreatorReconciliation(1, 'ecytt');
+      expect(recAfterSameTitle.counts.confirmedSatisfied).toBe(1);
+      expect(recAfterSameTitle.counts.likelyOwnedDeclarationChanged).toBe(0);
+      expect(recAfterSameTitle.buckets.netMissing.map((e) => e.entryId)).toEqual([9]);
+
+      // [P1-R2-2] Title-changed unnumbered entry recalled via Tier 3B (different normalizedTitle & exactKey,
+      // matched via book-bracket quoted core) against orphaned fulfilled Work 100
+      // MUST promote to source_declaration_changed + emit declarationFingerprint (0 UI 409 deadlock)
+      db.prepare('UPDATE upstream_catalog_entries SET is_active = 0 WHERE id = 2').run();
+      seedEntry(db, {
+        id: 3,
+        subscriptionId: 1,
+        entryKey: 'unnum:newhash3',
+        sourceOrder: null,
+        sourceOrderLabel: null,
+        cleanTitle: '特别企划 『春樱物语』',
+        mediaSummary: '140P3V-2.5GB',
+        declaredImages: 140,
+        declaredVideos: 3,
+        declaredBytes: 2_684_354_560
+      });
+      invalidateUpstreamRadarCache();
+
+      const recRenamed = radar.getCreatorReconciliation(1, 'ecytt');
+      expect(recRenamed.counts.confirmedSatisfied).toBe(0);
+      expect(recRenamed.counts.likelyOwnedDeclarationChanged).toBe(1);
+      expect(recRenamed.buckets.netMissing.map((e) => e.entryId)).toEqual([9]);
+      const driftedRenamed = recRenamed.buckets.likelyOwnedUnaccepted.find((e) => e.entryId === 3);
+      expect(driftedRenamed).toBeDefined();
+      expect(driftedRenamed!.subKind).toBe('source_declaration_changed');
+      expect(driftedRenamed!.canOneClickConfirm).toBe(false);
+      expect(driftedRenamed!.declarationChange?.kind).toBe('unnumbered_key_shift');
+      expect(driftedRenamed!.declarationChange?.changedFields).toEqual(
+        expect.arrayContaining(['entry_key', 'title', 'images', 'videos', 'bytes'])
+      );
+      expect(typeof driftedRenamed!.declarationFingerprint).toBe('string');
+      expect(driftedRenamed!.declarationFingerprint!.length).toBeGreaterThan(0);
+
+      // Blind confirmation fails closed (409); confirmation using reconciliation fingerprint succeeds and converges
+      expect(() =>
+        radar.confirmLegacyLocalCoverageBatch(1, {
+          source: 'ecytt',
+          requestKey: 'rk-unnum-renamed-blind',
+          items: [{ entryId: 3, localWorkId: 100 }]
+        })
+      ).toThrow(/声明指纹/);
+      const okRenamed = radar.confirmLegacyLocalCoverageBatch(1, {
+        source: 'ecytt',
+        requestKey: 'rk-unnum-renamed-ok',
+        items: [{ entryId: 3, localWorkId: 100, expectedDeclarationFingerprint: driftedRenamed!.declarationFingerprint! }]
+      });
+      expect(okRenamed.confirmedCount).toBe(1);
+      invalidateUpstreamRadarCache();
+      const recFinal = radar.getCreatorReconciliation(1, 'ecytt');
+      expect(recFinal.counts.confirmedSatisfied).toBe(1);
+      expect(recFinal.buckets.confirmedSatisfied.map((e) => e.entryId)).toEqual([3]);
+      expect(recFinal.counts.likelyOwnedDeclarationChanged).toBe(0);
+      expect(recFinal.buckets.netMissing.map((e) => e.entryId)).toEqual([9]);
     } finally {
       db.close();
     }
@@ -1109,6 +1182,7 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
     const waitingRoot = path.join(tempDir, 'waiting');
     await fs.mkdir(path.join(galleryRoot, 'Alpha', 'Set A'), { recursive: true });
     await fs.mkdir(path.join(galleryRoot, 'Alpha', 'Set B'), { recursive: true });
+    await fs.mkdir(path.join(galleryRoot, 'Alpha', 'Set B2'), { recursive: true });
     await fs.mkdir(path.join(galleryRoot, 'Alpha', 'Set C'), { recursive: true });
     await fs.mkdir(path.join(galleryRoot, 'Alpha', 'LegacyPre70'), { recursive: true });
     await fs.mkdir(path.join(waitingRoot, 'Alpha', 'Set C Updated'), { recursive: true });
@@ -1135,6 +1209,7 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
       // Additional works under Creator 1
       for (const [wid, lid, pid, iid, title] of [
         [102, 102, 1002, 10002, 'Set B'],
+        [105, 105, 1005, 10005, 'Set B2'],
         [103, 103, 1003, 10003, 'Set C'],
         [104, 104, 1004, 10004, 'LegacyPre70']
       ] as const) {
@@ -1194,7 +1269,8 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
       });
       expect(radar.getCreatorReconciliation(1, 'ecytt').buckets.confirmedSatisfied.map((e) => e.entryId)).toContain(1);
 
-      // (b) existingSw is_active=0 with stale declaration -> requires fingerprint AND refreshes on reactivation
+      // (b1) [P1-R2-1] existingSw is_active=0 && fulfilled=0 with stale declaration ->
+      //      reconciliation & confirm stay 100% symmetric: NO 409 fingerprint deadlock; confirm refreshes & reactivates directly
       seedEntry(db, {
         id: 2,
         subscriptionId: 1,
@@ -1212,32 +1288,90 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
          (id, work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, media_summary, metadata_json, is_active, first_seen_at, last_seen_at)
          VALUES (12, 102, 1, 'ecytt', 'ord:2', 2, 'NO.002', 'Set B', '20P-100MB', '{}', 0, ?, ?)`
       ).run(NOW, NOW);
-      expect(() =>
-        radar.confirmLegacyLocalCoverageBatch(1, {
-          source: 'ecytt',
-          requestKey: 'rk-p16-inactive-blind',
-          items: [{ entryId: 2, localWorkId: 102 }]
-        })
-      ).toThrow(/声明指纹/);
-      const fpB = buildCanonicalDeclarationSnapshot({
-        entryKey: 'ord:2',
-        sourceOrder: 2,
-        title: 'Set B',
-        mediaSummary: '80P-900MB',
-        declaredImages: 80,
-        declaredVideos: 0,
-        declaredBytes: 900 * 1024 * 1024
-      }).fingerprint;
+      invalidateUpstreamRadarCache();
+      const recInactiveUnfulfilled = radar.getCreatorReconciliation(1, 'ecytt');
+      const entry2Preview = recInactiveUnfulfilled.buckets.likelyOwnedUnaccepted.find((e) => e.entryId === 2);
+      expect(entry2Preview).toBeDefined();
+      expect(entry2Preview!.canOneClickConfirm).toBe(true);
+      expect(entry2Preview!.declarationFingerprint).toBeUndefined();
+      // Confirm WITHOUT fingerprint succeeds cleanly (no UI 409 deadlock) and refreshes stale declaration
       radar.confirmLegacyLocalCoverageBatch(1, {
         source: 'ecytt',
-        requestKey: 'rk-p16-inactive-ok',
-        items: [{ entryId: 2, localWorkId: 102, expectedDeclarationFingerprint: fpB }]
+        requestKey: 'rk-p16-inactive-unfulfilled-ok',
+        items: [{ entryId: 2, localWorkId: 102 }]
       });
       expect(db.prepare('SELECT is_active, media_summary FROM archive_catalog_source_works WHERE id = 12').get()).toEqual({
         is_active: 1,
         media_summary: '80P-900MB'
       });
       expect(radar.getCreatorReconciliation(1, 'ecytt').buckets.confirmedSatisfied.map((e) => e.entryId)).toContain(2);
+
+      // (b2) [P1-R2-1] existingSw is_active=0 && fulfilled=1 with drifted declaration ->
+      //      reconciliation MUST emit source_declaration_changed + declarationFingerprint; confirm uses THAT fingerprint
+      seedEntry(db, {
+        id: 5,
+        subscriptionId: 1,
+        entryKey: 'ord:5',
+        sourceOrder: 5,
+        sourceOrderLabel: 'NO.005',
+        cleanTitle: 'Set B2',
+        mediaSummary: '90P-1.0GB',
+        declaredImages: 90,
+        declaredVideos: 0,
+        declaredBytes: 1_073_741_824
+      });
+      db.prepare(
+        `INSERT INTO archive_catalog_source_works
+         (id, work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, media_summary, metadata_json, is_active, first_seen_at, last_seen_at)
+         VALUES (15, 105, 1, 'ecytt', 'ord:5', 5, 'NO.005', 'Set B2', '20P-100MB', '{}', 1, ?, ?)`
+      ).run(NOW, NOW);
+      db.prepare(
+        `INSERT INTO archive_catalog_work_decisions (id, decision_key, kind, work_id, local_work_id, source_work_id, state, reason, payload_json)
+         VALUES (150, 'k-p1r21-id-105', 'same_work', 105, 105, NULL, 'active', 'test-identity', '{}')`
+      ).run();
+      new ArchiveLocalFulfillmentService(db).accept({
+        decisionKey: 'k-p1r21-old-accept-105',
+        sourceWorkId: 15,
+        localWorkId: 105,
+        taskIds: [],
+        reason: 'old-accept',
+        preverifiedOnlineLocalWorkId: 105
+      });
+      // Deactivate the fulfilled row so it is now is_active=0 && fulfilled=1 with drifted declaration
+      db.prepare('UPDATE archive_catalog_source_works SET is_active = 0 WHERE id = 15').run();
+      invalidateUpstreamRadarCache();
+
+      const recInactiveFulfilled = radar.getCreatorReconciliation(1, 'ecytt');
+      const entry5Drifted = recInactiveFulfilled.buckets.likelyOwnedUnaccepted.find((e) => e.entryId === 5);
+      expect(entry5Drifted).toBeDefined();
+      expect(entry5Drifted!.subKind).toBe('source_declaration_changed');
+      expect(entry5Drifted!.canOneClickConfirm).toBe(false);
+      expect(typeof entry5Drifted!.declarationFingerprint).toBe('string');
+      expect(entry5Drifted!.declarationFingerprint!.length).toBeGreaterThan(0);
+
+      expect(() =>
+        radar.confirmLegacyLocalCoverageBatch(1, {
+          source: 'ecytt',
+          requestKey: 'rk-p1r21-inactive-fulfilled-blind',
+          items: [{ entryId: 5, localWorkId: 105 }]
+        })
+      ).toThrow(/声明指纹/);
+      // Confirm using the EXACT fingerprint returned by getCreatorReconciliation (zero hand-computed bypass)
+      radar.confirmLegacyLocalCoverageBatch(1, {
+        source: 'ecytt',
+        requestKey: 'rk-p1r21-inactive-fulfilled-ok',
+        items: [{ entryId: 5, localWorkId: 105, expectedDeclarationFingerprint: entry5Drifted!.declarationFingerprint! }]
+      });
+      expect(db.prepare('SELECT is_active, media_summary FROM archive_catalog_source_works WHERE id = 15').get()).toEqual({
+        is_active: 1,
+        media_summary: '90P-1.0GB'
+      });
+      const acceptDecisions105 = db
+        .prepare("SELECT COUNT(*) AS n FROM archive_catalog_work_decisions WHERE work_id = 105 AND kind = 'accept_version'")
+        .get() as { n: number };
+      expect(Number(acceptDecisions105.n)).toBe(2);
+      invalidateUpstreamRadarCache();
+      expect(radar.getCreatorReconciliation(1, 'ecytt').buckets.confirmedSatisfied.map((e) => e.entryId)).toContain(5);
 
       // (c) LocalFolderAdmissionService.fulfillUpstreamOrigin refreshes existing source_work on re-ingest after drift
       seedEntry(db, {
@@ -1412,39 +1546,48 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
         lastModifiedGmt: '2026-12-10T00:00:00'
       });
 
-      // 1. Slow force:true full sync fetches older T1 while concurrent targeted sync commits newer T2 (with NO.002)
+      // 1. [P1-R2-3] Deterministic concurrency test (zero setTimeout):
+      //    1st fetch (slow force:true full sync) MUST enter slowForceGate and later return older T1;
+      //    2nd fetch (fast targeted sync) runs while 1st is stalled and commits newer T2 (with NO.002).
+      let slowForceEntered = false;
+      let markSlowForceEntered!: () => void;
+      const slowForceEnteredPromise = new Promise<void>((resolve) => {
+        markSlowForceEntered = resolve;
+      });
       let releaseSlowForce!: () => void;
       const slowForceGate = new Promise<void>((resolve) => {
         releaseSlowForce = resolve;
       });
+      let forceFetchCallIndex = 0;
       const radarForce = new UpstreamRadarService(db, {
         dnsLookupImpl: TEST_DNS,
-        fetchImpl: (async (url: string | URL) => {
-          const u = new URL(String(url));
-          if (u.searchParams.get('include') === '801') {
+        fetchImpl: (async () => {
+          forceFetchCallIndex += 1;
+          if (forceFetchCallIndex === 1) {
+            slowForceEntered = true;
+            markSlowForceEntered();
+            await slowForceGate;
             return new Response(
               JSON.stringify([
                 {
                   id: 801,
-                  modified_gmt: '2026-12-15T00:00:00',
+                  modified_gmt: '2026-12-11T00:00:00',
                   categories: [2],
-                  title: { rendered: 'Alpha 合集 [2套]' },
-                  content: { rendered: '<blockquote>NO.001 Old [10P-20MB]<br>NO.002 New [15P-30MB]</blockquote>' }
+                  title: { rendered: 'Alpha 合集 [1套]' },
+                  content: { rendered: '<blockquote>NO.001 Old [10P-20MB]</blockquote>' }
                 }
               ]),
-              { status: 200, headers: { 'content-type': 'application/json' } }
+              { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
             );
           }
-          // Full force sync fetches older T1 snapshot, stalls until targeted commits T2
-          await slowForceGate;
           return new Response(
             JSON.stringify([
               {
                 id: 801,
-                modified_gmt: '2026-12-11T00:00:00',
+                modified_gmt: '2026-12-15T00:00:00',
                 categories: [2],
-                title: { rendered: 'Alpha 合集 [1套]' },
-                content: { rendered: '<blockquote>NO.001 Old [10P-20MB]</blockquote>' }
+                title: { rendered: 'Alpha 合集 [2套]' },
+                content: { rendered: '<blockquote>NO.001 Old [10P-20MB]<br>NO.002 New [15P-30MB]</blockquote>' }
               }
             ]),
             { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
@@ -1453,11 +1596,15 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
       });
 
       const slowForcePromise = radarForce.syncSource('ecytt', { force: true });
-      await new Promise((r) => setTimeout(r, 15));
+      await slowForceEnteredPromise;
+      expect(slowForceEntered).toBe(true);
       const fastTargeted = await radarForce.syncSource('ecytt', { creatorId: 1, force: true });
       expect(fastTargeted.updatedCount).toBe(1);
       releaseSlowForce();
-      await slowForcePromise;
+      const slowForceRes = await slowForcePromise;
+      expect(forceFetchCallIndex).toBe(2);
+      expect(slowForceRes.unchangedCount).toBe(1);
+      expect(slowForceRes.updatedCount).toBe(0);
 
       // Newer T2 snapshot & NO.002 MUST NOT be regressed or deactivated by slow force:true full sync!
       expect(
@@ -1470,17 +1617,25 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
         db.prepare("SELECT is_active FROM upstream_catalog_entries WHERE subscription_id = 1 AND entry_key = 'ord:2'").get()
       ).toEqual({ is_active: 1 });
 
-      // 2. Older sync hitting circuit.tripped after a newer sync already updated last_synced_at MUST NOT clobber ok status
+      // 2. [P1-7 + P3-R2-1] Older full sync hitting circuit.tripped after a newer sync already updated last_synced_at
+      //    MUST NOT clobber upstream_subscriptions OR upstream_sources.last_sync_status with 'circuit_open'
+      let circuitEntered = false;
+      let markCircuitEntered!: () => void;
+      const circuitEnteredPromise = new Promise<void>((resolve) => {
+        markCircuitEntered = resolve;
+      });
       let releaseCircuitSync!: () => void;
       const circuitGate = new Promise<void>((resolve) => {
         releaseCircuitSync = resolve;
       });
-      let firstCircuitFetch = true;
+      let circuitFetchCallIndex = 0;
       const radarCircuit = new UpstreamRadarService(db, {
         dnsLookupImpl: TEST_DNS,
         fetchImpl: (async () => {
-          if (firstCircuitFetch) {
-            firstCircuitFetch = false;
+          circuitFetchCallIndex += 1;
+          if (circuitFetchCallIndex === 1) {
+            circuitEntered = true;
+            markCircuitEntered();
             await circuitGate;
             // Empty content triggers circuit breaker against existing last_parsed_entry_count = 2
             return new Response(
@@ -1493,7 +1648,7 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
                   content: { rendered: '<p>temporarily broken HTML</p>' }
                 }
               ]),
-              { status: 200, headers: { 'content-type': 'application/json' } }
+              { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
             );
           }
           return new Response(
@@ -1506,20 +1661,28 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
                 content: { rendered: '<blockquote>NO.001 Old [10P-20MB]<br>NO.002 New [15P-30MB]</blockquote>' }
               }
             ]),
-            { status: 200, headers: { 'content-type': 'application/json' } }
+            { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
           );
         }) as typeof fetch
       });
-      const olderCircuitPromise = radarCircuit.syncSource('ecytt', { creatorId: 1, force: true });
-      await new Promise((r) => setTimeout(r, 25));
+      const olderCircuitPromise = radarCircuit.syncSource('ecytt', { force: true });
+      await circuitEnteredPromise;
+      expect(circuitEntered).toBe(true);
+      // Ensure newer sync's millisecond ISO timestamp is strictly > older sync's syncStartedAt
+      await new Promise((r) => setTimeout(r, 15));
       await radarCircuit.syncSource('ecytt', { subscriptionId: 1, force: true });
       releaseCircuitSync();
-      await olderCircuitPromise;
+      const olderCircuitRes = await olderCircuitPromise;
+      expect(circuitFetchCallIndex).toBe(2);
+      expect(olderCircuitRes.circuitOpenCount).toBe(0);
       expect(
         db.prepare('SELECT last_sync_status, circuit_breaker_tripped FROM upstream_subscriptions WHERE id = 1').get()
       ).toEqual({
         last_sync_status: 'ok',
         circuit_breaker_tripped: 0
+      });
+      expect(db.prepare("SELECT last_sync_status FROM upstream_sources WHERE source = 'ecytt'").get()).toEqual({
+        last_sync_status: 'ok'
       });
 
       // 3. [P3] Non-EOF real HTTP 400 errors MUST fail closed instead of being swallowed as EOF

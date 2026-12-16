@@ -845,6 +845,38 @@ describe('Wave 1B PR-3: SmartCollectionsView, SmartCollectionDetailView & Explor
     expect(missingWrapper.get('[data-test="explore-smart-collection-error"]').text()).toContain('general:deleted-tag');
     expect(createSmartCollection).not.toHaveBeenCalled();
     missingWrapper.unmount();
+
+    // 5. [P2-R2-1] Stale workTagsStore.error left after a failed force-refresh retries when network recovers instead of deadlocking
+    store.reset();
+    vi.mocked(fetchWorkTags).mockResolvedValueOnce({
+      items: [starlightTag, draftTag],
+      pinnedItems: [starlightTag],
+      countsByNamespace: { ip: 0, character: 0, costume: 0, theme: 1, general: 1 }
+    });
+    await store.ensureLoaded();
+    expect(store.loaded).toBe(true);
+    vi.mocked(fetchWorkTags).mockRejectedValueOnce(new Error('Transient refresh failure'));
+    await store.ensureLoaded(true);
+    expect(store.loaded).toBe(true);
+    expect(store.error).toContain('Transient refresh failure');
+
+    // Network recovers on next force refresh triggered by clicking "Save as Smart Collection"
+    vi.mocked(fetchWorkTags).mockResolvedValueOnce({
+      items: [starlightTag, draftTag],
+      pinnedItems: [starlightTag],
+      countsByNamespace: { ip: 0, character: 0, costume: 0, theme: 1, general: 1 }
+    });
+    const recoverRouter = makeRouter();
+    await recoverRouter.push('/explore?tags=theme:starlight&rating=R18');
+    await recoverRouter.isReady();
+    const recoverWrapper = mount(ExploreView, { global: { plugins: [recoverRouter] } });
+    await flushPromises();
+    await recoverWrapper.get('[data-test="explore-save-smart-collection"]').trigger('click');
+    await flushPromises();
+    expect(store.error).toBeNull();
+    expect(recoverWrapper.find('[data-test="explore-smart-collection-error"]').exists()).toBe(false);
+    expect(recoverWrapper.find('[data-test="smart-collection-editor-modal"]').exists()).toBe(true);
+    recoverWrapper.unmount();
   });
 
   it('G16 & G17: SmartCollectionEditorModal blocks saving unresolved tag IDs, closes on target switch without overwriting B with A, and preserves same-ID refresh edits', async () => {

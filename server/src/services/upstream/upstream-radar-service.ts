@@ -2353,8 +2353,11 @@ export class UpstreamRadarService {
         const circuit = evaluateParseCircuitBreaker(parsed, liveSub.last_parsed_entry_count);
 
         if (circuit.tripped) {
-          circuitOpenCount += 1;
-          if (!liveSub.last_synced_at || liveSub.last_synced_at <= syncStartedAt) {
+          const isStaleComparedToLatestSync = Boolean(
+            liveSub.last_synced_at && liveSub.last_synced_at > syncStartedAt
+          );
+          if (!isStaleComparedToLatestSync) {
+            circuitOpenCount += 1;
             this.db
               .prepare(
                 `UPDATE upstream_subscriptions
@@ -2363,15 +2366,17 @@ export class UpstreamRadarService {
                  WHERE id=?`
               )
               .run(now, circuit.reason, parsed.unparsedLines.length, now, sub.id);
+          } else {
+            unchangedCount += 1;
           }
           outcomes.push({
             subscriptionId: sub.id,
             creatorId: sub.creator_id,
             sourceCollectionId: sub.source_collection_id,
-            status: 'circuit_open',
+            status: isStaleComparedToLatestSync ? 'unchanged' : 'circuit_open',
             parsedEntries: parsed.entries.length,
             unparsedLines: parsed.unparsedLines.length,
-            circuitBreakerReason: circuit.reason,
+            circuitBreakerReason: isStaleComparedToLatestSync ? null : circuit.reason,
             error: null
           });
           continue;
@@ -2922,23 +2927,38 @@ export class UpstreamRadarService {
       }
     }
 
-    // 9. Batch load validly fulfilled source_work IDs (scans ONLY active archive_catalog_local_fulfillments!)
+    // 9. Batch load validly fulfilled source_work IDs (scans ONLY active archive_catalog_local_fulfillments once!)
+    //    Also captures inactive (is_active=0) rows that STILL satisfy an active fulfillment (P1-R2-1) in the
+    //    same single query (0 extra SQL statements) so declaration drift emits declarationFingerprint symmetrically.
     const fulfilledSourceWorkIds = new Set<number>();
+    const inactiveFulfilledSourceWorksByCreatorId = new Map<number, SourceWorkRow[]>();
     for (const chunk of chunkArray(creatorIds, SQLITE_IN_CHUNK_SIZE)) {
       const ph = chunk.map(() => '?').join(',');
       const rows = this.db
         .prepare(
-          `SELECT DISTINCT s.id
+          `SELECT DISTINCT s.id, s.is_active, s.work_id, s.collection_id, s.source, s.source_work_id,
+                  s.source_order, s.source_order_label, s.source_title, s.raw_title,
+                  s.media_summary, s.metadata_json, w.creator_id
            FROM archive_catalog_local_fulfillments f
            JOIN archive_catalog_source_works s ON s.id = f.source_work_id
            JOIN archive_catalog_works w ON w.id = s.work_id
            WHERE w.creator_id IN (${ph})
-             AND s.is_active=1
              AND f.state='active'
              AND ${fulfillmentValidSql('s')}`
         )
-        .all(...chunk) as Array<{ id: number }>;
-      for (const r of rows) fulfilledSourceWorkIds.add(r.id);
+        .all(...chunk) as Array<SourceWorkRow & { is_active: number }>;
+      for (const sw of rows) {
+        if (sw.is_active === 1) {
+          fulfilledSourceWorkIds.add(sw.id);
+        } else {
+          let arr = inactiveFulfilledSourceWorksByCreatorId.get(sw.creator_id);
+          if (!arr) {
+            arr = [];
+            inactiveFulfilledSourceWorksByCreatorId.set(sw.creator_id, arr);
+          }
+          arr.push(sw);
+        }
+      }
     }
 
     // 10. Batch load active download task source_work IDs
@@ -3392,6 +3412,14 @@ export class UpstreamRadarService {
           list.push(sw);
         }
       }
+      const inactiveFulfilledSameSourceByKey = new Map<string, SourceWorkRow>();
+      if (collectionId !== undefined) {
+        for (const sw of inactiveFulfilledSourceWorksByCreatorId.get(sub.creator_id) ?? []) {
+          if (sw.collection_id === collectionId && sw.source === sub.source) {
+            inactiveFulfilledSameSourceByKey.set(sw.source_work_id, sw);
+          }
+        }
+      }
 
       const worksByExactKey = new Map<string, IndexedAuthoritativeWork[]>();
       const worksByStrippedKey = new Map<string, IndexedAuthoritativeWork[]>();
@@ -3632,6 +3660,87 @@ export class UpstreamRadarService {
         reason: string,
         matchedWorks: IndexedAuthoritativeWork[]
       ) => {
+        // §5.2 [P1-R2-2]: If an unnumbered entry (source_order === null) recalled via Tier 1..6 matches
+        // any local Work carrying an orphaned fulfilled unnumbered source_work with substantive drift,
+        // promote it to declaration_changed (with declarationFingerprint) so confirmLegacyLocalCoverageBatch
+        // stays 100% symmetric and never deadlocks with 409 DECLARATION_CONFIRMATION_REQUIRED.
+        if (entry.source_order === null && unresolvedOrphanedUnnumberedByWorkId.size > 0) {
+          const currDecl = getEntryDeclaration(entry);
+          const driftedOrphans: Array<{
+            sw: SourceWorkRow;
+            prevDecl: CanonicalDeclarationSnapshot;
+            fields: UpstreamDeclarationChangedField[];
+          }> = [];
+          const seenSwIds = new Set<number>();
+          for (const mw of matchedWorks) {
+            for (const sw of unresolvedOrphanedUnnumberedByWorkId.get(mw.workId) ?? []) {
+              if (seenSwIds.has(sw.id)) continue;
+              seenSwIds.add(sw.id);
+              const prevDecl = getSourceWorkDeclaration(sw);
+              const fields = detectSubstantiveDeclarationDrift(prevDecl, currDecl);
+              if (fields.length > 0) {
+                driftedOrphans.push({ sw, prevDecl, fields });
+              }
+            }
+          }
+          if (driftedOrphans.length > 0) {
+            const best =
+              driftedOrphans.find((item) => item.prevDecl.normalizedTitle === currDecl.normalizedTitle) ??
+              driftedOrphans[0]!;
+            likelyOwnedDeclarationChangedCount += 1;
+            for (const mw of matchedWorks) {
+              occupiedByConfirmedOrTier0.add(mw.workId);
+              occupiedForTier6.add(mw.workId);
+            }
+            for (const item of driftedOrphans) {
+              occupiedByConfirmedOrTier0.add(item.sw.work_id);
+              occupiedForTier6.add(item.sw.work_id);
+            }
+            if (detailDecisionsByIdx) {
+              const prioritizedWorks: IndexedAuthoritativeWork[] = [];
+              const seenWorkIds = new Set<number>();
+              for (const item of driftedOrphans) {
+                if (seenWorkIds.has(item.sw.work_id)) continue;
+                const w = worksById.get(item.sw.work_id);
+                if (w) {
+                  seenWorkIds.add(item.sw.work_id);
+                  prioritizedWorks.push(w);
+                }
+              }
+              for (const mw of matchedWorks) {
+                if (seenWorkIds.has(mw.workId)) continue;
+                seenWorkIds.add(mw.workId);
+                prioritizedWorks.push(mw);
+              }
+              const limited = prioritizedWorks.slice(0, 10);
+              for (const mw of limited) {
+                if (mw.resolvablePostId !== null) postIdsNeedingMediaCheck.add(mw.resolvablePostId);
+              }
+              detailDecisionsByIdx[idx] = {
+                kind: 'declaration_changed',
+                entry,
+                entryMedia: {
+                  images: currDecl.declaredImages,
+                  videos: currDecl.declaredVideos,
+                  bytes: currDecl.declaredBytes
+                },
+                fallbackMedia,
+                declarationFingerprint: currDecl.fingerprint,
+                declarationChange: {
+                  kind: 'unnumbered_key_shift',
+                  previousSourceWorkId: best.sw.source_work_id,
+                  previousWorkId: best.sw.work_id,
+                  previous: toDeclarationSnapshotView(best.prevDecl),
+                  current: toDeclarationSnapshotView(currDecl),
+                  changedFields: best.fields
+                },
+                matchedWorks: limited
+              };
+            }
+            return;
+          }
+        }
+
         likelyOwnedAmbiguousCount += 1;
         for (const mw of matchedWorks) {
           occupiedForTier6.add(mw.workId);
@@ -3752,6 +3861,54 @@ export class UpstreamRadarService {
           continue;
         }
 
+        // §5.2 [P1-R2-1]: Inactive (is_active=0) source_work that STILL satisfies an active fulfillment
+        // and has drifted relative to the current upstream declaration -> emit source_declaration_changed
+        // + declarationFingerprint in exact symmetry with confirmLegacyLocalCoverageBatch.
+        const inactiveFulfilledSw = !existingSw ? inactiveFulfilledSameSourceByKey.get(entry.entry_key) : undefined;
+        if (inactiveFulfilledSw) {
+          const prevDecl = getSourceWorkDeclaration(inactiveFulfilledSw);
+          const currDecl = getEntryDeclaration(entry);
+          const changedFields = detectSubstantiveDeclarationDrift(prevDecl, currDecl);
+          if (changedFields.length > 0) {
+            likelyOwnedDeclarationChangedCount += 1;
+            occupiedByConfirmedOrTier0.add(inactiveFulfilledSw.work_id);
+            occupiedForTier6.add(inactiveFulfilledSw.work_id);
+            if (detailDecisionsByIdx) {
+              const fallbackMedia =
+                entry.declared_images === null && entry.declared_videos === null && entry.declared_bytes === null
+                  ? stripRuntimeTitleNoise(entry.clean_title).fallbackMedia
+                  : null;
+              const entryMedia: EffectiveMediaCounts = {
+                images: currDecl.declaredImages,
+                videos: currDecl.declaredVideos,
+                bytes: currDecl.declaredBytes
+              };
+              const existingWork = worksById.get(inactiveFulfilledSw.work_id);
+              const matchedWorks = existingWork ? [existingWork] : [];
+              if (existingWork && existingWork.resolvablePostId !== null) {
+                postIdsNeedingMediaCheck.add(existingWork.resolvablePostId);
+              }
+              detailDecisionsByIdx[idx] = {
+                kind: 'declaration_changed',
+                entry,
+                entryMedia,
+                fallbackMedia,
+                declarationFingerprint: currDecl.fingerprint,
+                declarationChange: {
+                  kind: 'same_key_drift',
+                  previousSourceWorkId: inactiveFulfilledSw.source_work_id,
+                  previousWorkId: inactiveFulfilledSw.work_id,
+                  previous: toDeclarationSnapshotView(prevDecl),
+                  current: toDeclarationSnapshotView(currDecl),
+                  changedFields
+                },
+                matchedWorks
+              };
+            }
+            continue;
+          }
+        }
+
         // §5.2 Scenario 2: Order-collision key shift (e.g. ord:263 -> ord:263#c:<hA>/<hB>) while old fulfilled
         // source_work on the same source_order is orphaned and not yet superseded -> require manual review.
         const orphanedFulfilled =
@@ -3835,13 +3992,9 @@ export class UpstreamRadarService {
           const driftedOrphans: Array<{ sw: SourceWorkRow; prevDecl: CanonicalDeclarationSnapshot; fields: UpstreamDeclarationChangedField[] }> = [];
           for (const sw of candidateOrphans.values()) {
             const prevDecl = getSourceWorkDeclaration(sw);
-            const substantiveFields = detectSubstantiveDeclarationDrift(prevDecl, currDecl);
-            if (substantiveFields.length > 0) {
-              driftedOrphans.push({
-                sw,
-                prevDecl,
-                fields: detectSubstantiveDeclarationDrift(prevDecl, currDecl, { entryKeyChanged: true })
-              });
+            const fields = detectSubstantiveDeclarationDrift(prevDecl, currDecl);
+            if (fields.length > 0) {
+              driftedOrphans.push({ sw, prevDecl, fields });
             }
           }
           if (driftedOrphans.length > 0) {
@@ -6468,11 +6621,12 @@ export class UpstreamRadarService {
           );
         }
 
-        // §5.2 [P1-5 + P1-6]: Evaluate substantive declaration drift on:
-        // 1) Same-key rows (active fulfilled OR reactivating inactive rows),
+        // §5.2 [P1-5 + P1-6 + P1-R2-1]: Evaluate substantive declaration drift on:
+        // 1) Same-key rows that still satisfy an active fulfillment (whether active or reactivating inactive;
+        //    unfulfilled rows refresh declaration directly on confirm without forcing fingerprint),
         // 2) Orphaned order-collision fulfilled rows (source_order IS NOT NULL), and
         // 3) Orphaned unnumbered fulfilled rows (source_order IS NULL, e.g. unnum:<hash> expansion),
-        // so stale previews or blind confirmations fail closed (409).
+        // in 100% symmetry with reconcileSubscriptionsBatch so stale previews fail closed (409) without UI deadlock.
         const sameKeyDriftFields = existingSw
           ? detectSubstantiveDeclarationDrift(
               buildCanonicalDeclarationSnapshot({
@@ -6485,9 +6639,7 @@ export class UpstreamRadarService {
               currentDecl
             )
           : [];
-        const hasSameKeyDrift = Boolean(
-          existingSw && (existingSw.fulfilled === 1 || existingSw.is_active === 0) && sameKeyDriftFields.length > 0
-        );
+        const hasSameKeyDrift = Boolean(existingSw && existingSw.fulfilled === 1 && sameKeyDriftFields.length > 0);
 
         let hasOrphanedOrderDrift = false;
         let hasOrphanedUnnumberedDrift = false;

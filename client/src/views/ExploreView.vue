@@ -988,6 +988,7 @@ async function openSaveSmartCollectionModal() {
   if (
     hasTagConditions &&
     (!workTagsStore.loaded ||
+      Boolean(workTagsStore.error) ||
       built.unresolvedIncludeSlugs.length > 0 ||
       built.unresolvedExcludeSlugs.length > 0)
   ) {
