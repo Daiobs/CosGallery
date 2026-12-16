@@ -378,7 +378,15 @@ export const useReelsStore = defineStore('reels', {
 
       let item = this.items.find((reel) => reel.mediaId === id || reel.id === id);
       if (!item) {
-        const detail = await fetchReel(id);
+        let detail: ReelItem;
+        try {
+          detail = await fetchReel(id);
+        } catch (error) {
+          if (openRequestId !== this.openReelRequestId || authIdentitySnapshot() !== authSnapshot) {
+            return false;
+          }
+          throw error;
+        }
         // A completed older request must never replace a newer URL's active Reel.
         if (openRequestId !== this.openReelRequestId || authIdentitySnapshot() !== authSnapshot) {
           return false;

@@ -458,7 +458,7 @@ async function reloadReels() {
 
   hasInvalidRouteError = false;
   await reelsStore.loadInitial(true);
-  if (request !== latestRouteRequest || getRouteReelId().length > 0) {
+  if (request !== latestRouteRequest || getRouteReelId() !== requestedId) {
     return;
   }
   if (!reelsStore.error && reelsStore.activeReelId !== null) {
@@ -467,6 +467,15 @@ async function reloadReels() {
     await router.replace({
       name: 'reels',
       params: { id },
+      query: route.query,
+      ...(isHomeOverlay.value ? { state: { reelSessionKey: reelsStore.sessionKey } } : {})
+    });
+  } else if (!reelsStore.error && requestedId.length > 0) {
+    // Clear an invalid `:id` (e.g. /reels/abc) when the reloaded queue is empty.
+    pendingDeckRouteId = '';
+    await router.replace({
+      name: 'reels',
+      params: {},
       query: route.query,
       ...(isHomeOverlay.value ? { state: { reelSessionKey: reelsStore.sessionKey } } : {})
     });

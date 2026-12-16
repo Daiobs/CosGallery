@@ -1211,4 +1211,48 @@ describe('collections store', () => {
     expect(fetchCollectionsMock).not.toHaveBeenCalled();
     expect(fetchCollectionImagesMock).not.toHaveBeenCalled();
   });
+
+  it('clears loadingCollection on refreshAfterLibraryMutation and ignores stale rejected initialize/loadCollection errors (P2-5)', async () => {
+    const saved = createCollection('saved', 'Saved', true);
+    const alpha = createCollection('alpha', 'Alpha');
+    fetchCollectionsMock.mockResolvedValueOnce({ items: [saved, alpha] });
+
+    // Start an in-flight loadCollection('alpha') that will be invalidated and later reject
+    let rejectInFlightImages!: (error: Error) => void;
+    fetchCollectionImagesMock.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectInFlightImages = reject; })
+    );
+
+    const store = useCollectionsStore();
+    const staleLoad = store.loadCollection('alpha', true);
+    await vi.waitFor(() => expect(rejectInFlightImages).toBeTypeOf('function'));
+    expect(store.loadingCollection).toBe(true);
+
+    // refreshAfterLibraryMutation starts initialize(true); during that await, mode switches to local so trailing loadCollection is skipped
+    let rejectRefreshInit!: (error: Error) => void;
+    fetchCollectionsMock.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectRefreshInit = reject; })
+    );
+    const refreshPromise = store.refreshAfterLibraryMutation();
+    await vi.waitFor(() => expect(rejectRefreshInit).toBeTypeOf('function'));
+
+    // loadingCollection must already be cleared (never stuck true!)
+    expect(store.loadingCollection).toBe(false);
+
+    // Switch to local mode while stale shared requests are still pending
+    useLocalCollectionsMode();
+    store.resetForRebuild();
+    await store.initialize();
+
+    // Now both stale shared promises reject -> neither may pollute local mode error / collectionError or loading flags
+    rejectInFlightImages(new Error('stale-collection-images-error'));
+    rejectRefreshInit(new Error('stale-collections-init-error'));
+    await Promise.all([staleLoad, refreshPromise]);
+
+    expect(store.mode).toBe('local');
+    expect(store.loadingCollection).toBe(false);
+    expect(store.loading).toBe(false);
+    expect(store.error).toBeNull();
+    expect(store.collectionError).toBeNull();
+  });
 });

@@ -623,6 +623,29 @@ describe('reels store', () => {
     resolveGuestDetail(createReelItem(888));
     expect(await pendingOpen).toBe(false);
     expect(store.items).toEqual([]);
+
+    // Rejected fetchReel after an auth identity switch also returns false instead of throwing stale error (P3-6)
+    let rejectStaleDetail!: (error: Error) => void;
+    vi.spyOn(galleryApi, 'fetchReel').mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectStaleDetail = reject; })
+    );
+    const pendingRejectedOpen = store.openReel(889);
+    authStore.$patch({
+      authenticated: false,
+      role: 'anonymous',
+      capabilities: {
+        canManageLibrary: false,
+        canDeleteMedia: false,
+        canAccessSettings: false,
+        canUseSharedLikes: false,
+        canUseLocalFavorites: true,
+        canUseSharedCollections: false,
+        canUseLocalCollections: true
+      }
+    });
+    rejectStaleDetail(new Error('404 not found for previous identity'));
+    expect(await pendingRejectedOpen).toBe(false);
+    expect(store.error).toBeNull();
   });
 
 });

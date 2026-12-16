@@ -282,9 +282,9 @@ export function resolveAnchoredScrollTop(
   const targetHeight = Math.max(1, layout.heights[targetIndex] ?? 1);
   const clampedRatio = Math.max(0, Math.min(1, Number.isFinite(anchor.intraItemRatio) ? anchor.intraItemRatio : 0));
   const rawWithin = Math.round(clampedRatio * targetHeight);
-  // Keep restored relTop strictly before the lookahead handoff threshold so shrinking a tall
-  // slot (e.g. wide -> fit or 930px -> 720px) never slips off-by-one onto the next item.
-  const maxSafeWithin = Math.max(0, targetHeight - READER_TOP_ANCHOR_LOOKAHEAD_PX - 1);
+  // Keep restored relTop strictly before the lookahead handoff threshold (with 2px rounding margin
+  // for fractional high-DPI layouts) so shrinking a tall slot never slips off-by-one onto the next item.
+  const maxSafeWithin = Math.max(0, targetHeight - READER_TOP_ANCHOR_LOOKAHEAD_PX - 2);
   const safeWithin = Math.min(rawWithin, maxSafeWithin);
   const nextRelTop = targetOffset + safeWithin;
   return Math.max(0, Math.round(containerTop + nextRelTop));

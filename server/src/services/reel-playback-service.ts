@@ -59,7 +59,6 @@ export interface ResolvedReelOriginal {
   source: string;
   volumeRoot: string;
   mimeType: string;
-  validate: () => void;
 }
 
 /**
@@ -117,8 +116,7 @@ export async function resolveReelOriginal(
     initial,
     source,
     volumeRoot,
-    mimeType: getMimeTypeFromExtension(extension),
-    validate: recheck
+    mimeType: getMimeTypeFromExtension(extension)
   };
 }
 

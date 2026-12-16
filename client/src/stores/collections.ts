@@ -533,7 +533,7 @@ export const useCollectionsStore = defineStore('collections', {
 
           this.initialized = true;
         } catch (error) {
-          if (initToken !== this.initializeRequestToken) {
+          if (initToken !== this.initializeRequestToken || this.stateGeneration !== startGeneration || this.mode !== mode) {
             return;
           }
           this.error = error instanceof Error ? error.message : 'Unable to load collections';
@@ -839,12 +839,13 @@ export const useCollectionsStore = defineStore('collections', {
 
       const page = this.currentPage;
       const limit = this.currentLimit;
+      let generation = this.stateGeneration;
       this.loadingCollection = true;
       this.collectionError = null;
 
       try {
         await this.initialize();
-        const generation = this.stateGeneration;
+        generation = this.stateGeneration;
         if (
           requestToken !== this.currentCollectionRequestToken ||
           slug !== this.currentCollectionSlug ||
@@ -882,6 +883,7 @@ export const useCollectionsStore = defineStore('collections', {
       } catch (error) {
         if (
           requestToken !== this.currentCollectionRequestToken ||
+          generation !== this.stateGeneration ||
           slug !== this.currentCollectionSlug ||
           page !== this.currentPage
         ) {
@@ -917,6 +919,8 @@ export const useCollectionsStore = defineStore('collections', {
       const activeSlug = this.currentCollectionSlug;
       this.stateGeneration += 1;
       this.currentCollectionRequestToken += 1;
+      this.loadingCollection = false;
+      this.collectionError = null;
       this.membershipByImageId = {};
       this.membershipRefreshRequired = [];
 

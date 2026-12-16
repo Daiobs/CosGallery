@@ -1001,4 +1001,58 @@ describe('ReelsView', () => {
     expect(reelsStore.items).toEqual([]);
     wrapper.unmount();
   });
+
+  it('replaces invalid /reels/:id route cleanly when clicking Reload on error card (P2-4)', async () => {
+    routeMocks.route.params = { id: 'abc' };
+    routeMocks.replace.mockImplementation(async (location: { params?: Record<string, string> }) => {
+      routeMocks.route.params = { ...(location.params ?? {}) };
+    });
+
+    const reelsStore = useReelsStore();
+    const wrapper = mount(ReelsView);
+    await flushPromises();
+    expect(reelsStore.error).toBe('Invalid reel ID.');
+
+    // Case 1: Reload recovers with active reel 505 -> replaces invalid /reels/abc with /reels/505
+    vi.spyOn(reelsStore, 'loadInitial').mockImplementationOnce(async () => {
+      reelsStore.$patch({
+        items: [createReelItem(505, 'alpha', 'Alpha')],
+        activeReelId: 505,
+        initialized: true,
+        error: null
+      });
+    });
+    await wrapper.get('.reels-view__message-actions button').trigger('click');
+    await flushPromises();
+    expect(routeMocks.replace).toHaveBeenCalledWith({
+      name: 'reels',
+      params: { id: '505' },
+      query: {}
+    });
+    expect(routeMocks.route.params).toEqual({ id: '505' });
+
+    // Case 2: Invalid /reels/xyz reloaded with empty queue -> clears invalid :id to /reels
+    routeMocks.replace.mockClear();
+    routeMocks.route.params = { id: 'xyz' };
+    await flushPromises();
+    expect(reelsStore.error).toBe('Invalid reel ID.');
+
+    vi.spyOn(reelsStore, 'loadInitial').mockImplementationOnce(async () => {
+      reelsStore.$patch({
+        items: [],
+        activeReelId: null,
+        initialized: true,
+        error: null
+      });
+    });
+    await wrapper.get('.reels-view__message-actions button').trigger('click');
+    await flushPromises();
+    expect(routeMocks.replace).toHaveBeenCalledWith({
+      name: 'reels',
+      params: {},
+      query: {}
+    });
+    expect(routeMocks.route.params).toEqual({});
+    wrapper.unmount();
+  });
 });
