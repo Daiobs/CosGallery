@@ -89,8 +89,15 @@ describe.sequential('Post-PR34 Autonomous RSI regressions (Clues A, C, D, F + Ho
       db.close();
     }
 
-    // 2. Apply 000038 -> down -> up via real dbmate
-    const up38 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'up'], {
+    // 2. Apply 000038 -> down -> up via real dbmate (bounded to 000038 so later 000044 retirement does not clear the 000038 fixture)
+    const through038 = path.join(root, 'mig-038');
+    await fs.cp(migrationsDir, through038, { recursive: true });
+    for (const file of await fs.readdir(through038)) {
+      if (file.endsWith('.sql') && file.slice(0, 6) > '000038') {
+        await fs.rm(path.join(through038, file));
+      }
+    }
+    const up38 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through038, '--no-dump-schema', 'up'], {
       encoding: 'utf8'
     });
     expect(up38.status).toBe(0);
@@ -204,15 +211,10 @@ describe.sequential('Post-PR34 Autonomous RSI regressions (Clues A, C, D, F + Ho
       db.close();
     }
 
-    const downCountThrough038 = (await fs.readdir(migrationsDir))
-      .filter((file) => file.endsWith('.sql') && file.slice(0, 6) >= '000038')
-      .length;
-    for (let i = 0; i < downCountThrough038; i += 1) {
-      const downStep = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'], {
-        encoding: 'utf8'
-      });
-      expect(downStep.status).toBe(0);
-    }
+    const downStep = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through038, '--no-dump-schema', 'down'], {
+      encoding: 'utf8'
+    });
+    expect(downStep.status).toBe(0);
 
     // Red-Team P2-3: after 000038 -- migrate:down, hardened triggers MUST remain safe for updates containing primitive entries
     db = new DatabaseSync(dbPath);
@@ -227,7 +229,7 @@ describe.sequential('Post-PR34 Autonomous RSI regressions (Clues A, C, D, F + Ho
       db.close();
     }
 
-    const up38Again = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'up'], {
+    const up38Again = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through038, '--no-dump-schema', 'up'], {
       encoding: 'utf8'
     });
     expect(up38Again.status).toBe(0);

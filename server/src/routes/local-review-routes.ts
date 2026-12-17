@@ -10,9 +10,11 @@ export function createLocalReviewRouter(service?: LocalReviewWebService) {
   const id = z.coerce.number().int().positive(), key = z.string().min(1).max(120);
   router.get('/target', (req, res) => {
     const creatorId = id.parse(req.query.creatorId);
-    const target = localReviewTargetSchema.parse(req.query.kind === 'stage3'
-      ? { kind: 'stage3', jobId: id.parse(req.query.jobId) }
-      : { kind: 'admission', planId: req.query.planId, itemKey: req.query.itemKey });
+    const target = localReviewTargetSchema.parse({
+      kind: req.query.kind ?? 'admission',
+      planId: req.query.planId,
+      itemKey: req.query.itemKey
+    });
     res.json(current().target(target, creatorId));
   });
   router.post('/sessions', (req, res) => { res.status(202).json(current().create(req.body)); });

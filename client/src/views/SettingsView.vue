@@ -1513,8 +1513,6 @@
               </div>
             </div>
 
-            <p v-if="scanPipelineNotice" class="m-0 px-4 py-[0.85rem] border border-[rgba(30,150,90,0.24)] rounded-[0.9rem] text-[#19734a] bg-[rgba(30,150,90,0.08)]">{{ scanPipelineNotice }}</p>
-
             <div
               v-if="scanSafetyGuard"
               class="rounded-[1rem] border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] p-5 grid gap-3"
@@ -2047,10 +2045,6 @@
                         </dd>
                       </div>
                       <div class="flex items-center justify-between gap-2">
-                        <dt class="text-muted">{{ t('settings.status.diagnostics.operations.localIngestJobs') }}</dt>
-                        <dd class="m-0 font-mono text-text">{{ formatCount(diagnostics.operations.activeLocalIngestJobs) }}</dd>
-                      </div>
-                      <div class="flex items-center justify-between gap-2">
                         <dt class="text-muted">{{ t('settings.status.diagnostics.operations.admissionBatches') }}</dt>
                         <dd class="m-0 font-mono text-text">{{ formatCount(diagnostics.operations.activeLocalAdmissionBatches) }}</dd>
                       </div>
@@ -2385,7 +2379,6 @@ const currentCategory = ref<'library' | 'general' | 'places' | 'access' | 'statu
 const sidebarInteraction = ref(readSidebarInteraction());
 const scanErrorInfo = ref<StructuredErrorInfo | null>(null);
 const scanSafetyGuard = ref<ScanSafetyGuardReport | null>(null);
-const scanPipelineNotice = ref<string | null>(null);
 const rebuildErrorInfo = ref<StructuredErrorInfo | null>(null);
 const thumbnailRebuildErrorInfo = ref<StructuredErrorInfo | null>(null);
 const requestingScan = ref(false);
@@ -2838,7 +2831,6 @@ const diagnosticsActiveOperationCount = computed(() => {
   if (!ops) return 0;
   return (
     (ops.scanRunning ? 1 : 0) +
-    ops.activeLocalIngestJobs +
     ops.activeLocalAdmissionBatches +
     ops.activeLocalReviewSessions +
     ops.pendingRemovalOperations
@@ -4478,7 +4470,6 @@ async function runManualScan(options: { mode?: 'changes' | 'repair'; confirmMiss
   if (!confirmMissingDigest) {
     scanSafetyGuard.value = null;
   }
-  scanPipelineNotice.value = null;
   const surface = route.fullPath ?? '/settings';
 
   try {
@@ -4493,15 +4484,6 @@ async function runManualScan(options: { mode?: 'changes' | 'repair'; confirmMiss
       settingsMounted && (route.fullPath ?? '/settings') === surface ? surface : null
     );
     scanSafetyGuard.value = null;
-    const catalog = !result?.cancelled ? result?.archiveCatalog : null;
-    if (catalog) {
-      scanPipelineNotice.value = `全链路刷新完成：核对 ${catalog.local.creatorFolders} 位本地博主、${catalog.local.localWorks} 套作品；新增 ${catalog.plan.created} 条缺失任务，当前可领取 ${catalog.tasks.pending + catalog.tasks.failed} 条。已向 Costuan 插件发出任务刷新通知。`;
-      window.postMessage({
-        source: 'cosgallery',
-        type: 'cosgallery:archive-tasks-updated',
-        refreshedAt: catalog.refreshedAt
-      }, window.location.origin);
-    }
     await appStore.refreshScanProgress();
     await appStore.fetchStats({ background: true, lightweight: true });
     await Promise.all([refreshAdminStats(), refreshHealth()]);
@@ -4521,16 +4503,6 @@ async function runManualScan(options: { mode?: 'changes' | 'repair'; confirmMiss
     requestingScan.value = false;
     selectedScanMode.value = null;
   }
-}
-
-function handleArchiveTaskSyncResult(event: MessageEvent) {
-  if (event.source !== window || event.origin !== window.location.origin) return;
-  if (event.data?.source !== 'costuan-archive-manager' || event.data?.type !== 'cosgallery:archive-tasks-sync-result') return;
-  if (!scanPipelineNotice.value) return;
-  const prefix = scanPipelineNotice.value.replace(/已向 Costuan 插件发出任务刷新通知。.*$/u, '');
-  scanPipelineNotice.value = event.data.ok
-    ? `${prefix}Costuan 插件任务已刷新。`
-    : `${prefix}Costuan 插件未能自动刷新：${event.data.error || '未知原因'}；可在插件管理页手动点击“刷新任务”。`;
 }
 
 async function runLibraryRebuild() {
@@ -4632,7 +4604,6 @@ function handleSidebarPreferenceStorage(event: StorageEvent) {
 }
 
 onMounted(async () => {
-  window.addEventListener('message', handleArchiveTaskSyncResult);
   window.addEventListener(SIDEBAR_PREFERENCE_EVENT, handleSidebarPreferenceChange);
   window.addEventListener('storage', handleSidebarPreferenceStorage);
 
@@ -4664,7 +4635,6 @@ onBeforeUnmount(() => {
   healthRequestGeneration += 1;
   adminStatsRequestGeneration += 1;
   diagnosticsRequestGeneration += 1;
-  window.removeEventListener('message', handleArchiveTaskSyncResult);
   window.removeEventListener(SIDEBAR_PREFERENCE_EVENT, handleSidebarPreferenceChange);
   window.removeEventListener('storage', handleSidebarPreferenceStorage);
 });

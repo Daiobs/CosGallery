@@ -59,16 +59,6 @@
           :title="`当前有 ${unpackedReadyCount} 套刚解包完成待确认本地入库`"
         >{{ unpackedReadyCount > 99 ? '99+' : unpackedReadyCount }}</span>
       </RouterLink>
-      <span class="h-4 w-px shrink-0 bg-border sm:ml-auto" aria-hidden="true" />
-      <RouterLink
-        :to="costuanLocation"
-        :aria-current="module === 'costuan' ? 'page' : undefined"
-        class="module-link inline-flex shrink-0 items-center gap-1.5 border-b-2 px-1 py-3 text-sm font-medium"
-        :class="module === 'costuan' ? 'border-accent text-accent' : 'border-transparent text-muted/80 hover:text-muted'"
-        data-test="nav-tab-costuan"
-      >
-        <span>Costuan</span>{{ ' ' }}<span class="rounded bg-surface-hover px-1.5 py-0.5 text-[0.68rem] font-normal text-muted">(旧版)</span>
-      </RouterLink>
     </nav>
     <RouterView v-slot="{ Component, route: childRoute }">
       <KeepAlive :max="8">
@@ -95,7 +85,6 @@ const module = computed(() => admissionModule(route));
 const radarLocation = ref('/creator-admission/radar');
 const stagingLocation = ref('/creator-admission/staging');
 const localLocation = ref('/creator-admission/local');
-const costuanLocation = ref('/creator-admission/costuan?workspace=source');
 const radarNetMissing = ref(0);
 const radarOwnedTotalMissing = ref(0);
 const stagingInFlightCount = ref(0);
@@ -147,7 +136,7 @@ async function refreshPipelineBadges() {
       unpackedReadyCount: unpackedReady
     });
   } catch {
-    // Non-blocking badge fetch; never interrupts local or Costuan admission flows.
+    // Non-blocking badge fetch; never interrupts admission flows.
   }
 }
 
@@ -175,14 +164,17 @@ onUnmounted(() => {
 // Only this mounted container's tab state; explicit links always take precedence.
 watch(() => route.fullPath, () => {
   if (!route.matched.some(record => record.name === 'creator-admission')) return;
-  if (module.value === 'local') localLocation.value = route.fullPath;
+  if (module.value === 'local') {
+    const rawKind = Array.isArray(route.query.kind) ? route.query.kind[0] : route.query.kind;
+    if (route.name === 'local-review' && rawKind !== 'admission') return;
+    localLocation.value = route.fullPath;
+  }
   else if (module.value === 'radar') radarLocation.value = route.fullPath;
   else if (module.value === 'staging') stagingLocation.value = route.fullPath;
-  else costuanLocation.value = route.fullPath;
 }, { immediate: true });
 function childKey(child: RouteLocationNormalizedLoaded) {
   if (child.name === 'local-admission') return `${String(child.name)}:${String(child.params.creatorId)}`;
-  if (child.name === 'local-review') return `${String(child.name)}:${child.query.kind}:${child.query.creatorId}:${child.query.jobId ?? child.query.planId}:${child.query.itemKey ?? ''}`;
+  if (child.name === 'local-review') return `${String(child.name)}:${child.query.kind}:${child.query.creatorId}:${child.query.planId ?? ''}:${child.query.itemKey ?? ''}`;
   return String(child.name);
 }
 </script>

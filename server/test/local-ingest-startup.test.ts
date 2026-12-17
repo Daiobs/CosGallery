@@ -53,10 +53,10 @@ describe('local ingest startup compensation switch', () => {
     await expect(import('../src/config/env.js')).rejects.toThrow();
   });
 
-  it('wires the switch into the actual server entry point', () => {
+  it('is disconnected from the actual server entry point after Phase 2A retirement', () => {
     const source = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
-    expect(source).toContain('void runLocalIngestStartup({');
-    expect(source).toContain('scanEnabled: appConfig.localIngestStartupScan');
+    expect(source).not.toContain('runLocalIngestStartup');
+    expect(source).not.toContain('localIngestStartupScan');
     expect(source).not.toContain('if (localIngestSettingsService.get().allowlist.length > 0)');
   });
 });

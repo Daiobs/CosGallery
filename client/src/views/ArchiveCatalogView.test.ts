@@ -1628,22 +1628,24 @@ describe('ArchiveCatalogView', () => {
     expect(scanLocalIngestInbox).not.toHaveBeenCalled();
   });
 
-  it('keeps the explicit roster plan operation single and navigates to Stage 2 without replay on navigation', async () => {
-    vi.mocked(fetchLocalIngestSettings).mockResolvedValue({ ...localIngestSettings, inboxRoot: 'X:\\isolated-inbox' });
+  it('keeps ArchiveCatalogView scoped to roster and resources across workspace toggles without calling retired Costuan APIs', async () => {
     const router = createRouter({ history: createMemoryHistory(), routes: [
-      { path: '/archive-catalog', component: ArchiveCatalogView },
-      { path: '/creator-admission/costuan', name: 'costuan-admission', component: CostuanWorkspace }
+      { path: '/archive-catalog', name: 'archive-catalog', component: ArchiveCatalogView },
+      { path: '/creator-admission/radar', name: 'upstream-radar', component: { template: '<div data-test="radar" />' } }
     ] });
     await router.push('/archive-catalog'); await router.isReady();
     const root = mount(defineComponent({ template: '<RouterView />' }), { global: { plugins: [router] } }); await flushPromises();
-    const roster = root.findComponent({ name: 'ManagedCreatorRoster' });
-    roster.vm.$emit('plan-downloads', 35); await flushPromises();
-    expect(planArchiveDownloadTasks).toHaveBeenCalledExactlyOnceWith('X:\\isolated-inbox', [35]);
-    expect(router.currentRoute.value.path).toBe('/creator-admission/costuan');
-    expect(router.currentRoute.value.query.workspace).toBe('staging');
-    await router.push('/archive-catalog'); await flushPromises();
-    await router.push('/creator-admission/costuan?workspace=staging'); await flushPromises();
-    expect(planArchiveDownloadTasks).toHaveBeenCalledTimes(1);
+    expect(root.findAll('[aria-label="账本工作区"] button').map(btn => btn.text())).toEqual(['博主库', '资源目录']);
+    expect(root.findComponent({ name: 'ManagedCreatorRoster' }).exists()).toBe(true);
+    await root.get('[data-test="workspace-resources"]').trigger('click'); await flushPromises();
+    expect(root.get('[data-test="workspace-resources"]').attributes('aria-pressed')).toBe('true');
+    await root.get('[data-test="workspace-roster"]').trigger('click'); await flushPromises();
+    expect(root.get('[data-test="workspace-roster"]').attributes('aria-pressed')).toBe('true');
+    expect(planArchiveDownloadTasks).not.toHaveBeenCalled();
+    expect(fetchLocalIngestSettings).not.toHaveBeenCalled();
+    expect(fetchDownloadCreators).not.toHaveBeenCalled();
+    expect(fetchMetadataCreators).not.toHaveBeenCalled();
+    expect(router.currentRoute.value.path).toBe('/archive-catalog');
   });
 
   it('locates a review return Job only within its explicit creator and retains that page on subsequent refresh', async () => {

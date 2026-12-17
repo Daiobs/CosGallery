@@ -51,7 +51,7 @@ it('refreshes the real roster from changed backend facts while retaining its pag
     sourceCollections: 1, remoteWorks: 2, localWorks: 0, matchedWorks: 0, missingWorks: 2,
     unresolvedLocalWorks: 0, aliases: [], sources: [], collections: [], missing: [], unresolved: [],
     localFolders: [], unlinkedLocalFolders: [], impact: { sources: 1, collections: 1, remoteWorks: 2,
-      localWorks: 0, unfinishedDownloadTasks: 2, localFolders: 0 } };
+      localWorks: 0, localFolders: 0 } };
   vi.mocked(gallery.fetchArchiveCatalog).mockImplementation(async (params) => ({
     summary: { creators: 60, localWorks: completed ? 2 : 0, activeCreators: 60, inactiveCreators: 0,
       unsetPreference: 0, unclassified: 0, creatorsWithoutLocalWorks: completed ? 59 : 60,

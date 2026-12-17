@@ -915,23 +915,24 @@ describe('Wave 6 #6C Frontend: StorageVolumesPanel, Multi-Volume Admission & Off
     const wrapper = mount(StorageVolumesPanel);
     await flushPromises();
 
-    // Healthy primary volume: formatted TiB capacity, no low-space badge, dual ready + redacted labels
+    // Healthy primary volume: formatted TiB capacity, no low-space badge, local-admission ready + redacted processing root label (no retired Stage 3 badge)
     expect(wrapper.get('[data-test="volume-capacity-1"]').text()).toContain('可用 1.50 TiB / 共 4.00 TiB（已用 63%）');
     expect(wrapper.find('[data-test="volume-low-space-1"]').exists()).toBe(false);
     expect(wrapper.get('[data-test="volume-local-admission-ready-1"]').text()).toContain('就绪');
     expect(wrapper.get('[data-test="volume-local-admission-ready-1"]').text()).toContain('G:\\…\\WaitingA');
-    expect(wrapper.get('[data-test="volume-stage3-ready-1"]').text()).toContain('就绪');
-    expect(wrapper.get('[data-test="volume-stage3-ready-1"]').text()).toContain('G:\\…\\ProcessingA');
+    expect(wrapper.get('[data-test="volume-processing-root-1"]').text()).toContain('G:\\…\\ProcessingA');
+    expect(wrapper.find('[data-test="volume-stage3-ready-1"]').exists()).toBe(false);
 
-    // Secondary volume with waitingRootPath only (localAdmissionReady=true, stage3ArchiveReady=false):
-    // must NOT show the yellow no-staging warning; shows gentle low-space badge & lightweight stage3 hint
+    // Secondary volume with waitingRootPath only (localAdmissionReady=true, processingRootConfigured=false):
+    // must NOT show yellow no-staging warning or retired Stage 3 badge/hint; shows gentle low-space badge
     expect(wrapper.get('[data-test="volume-capacity-2"]').text()).toContain('可用 40.0 GiB / 共 2.00 TiB（已用 98%）');
     expect(wrapper.find('[data-test="volume-low-space-2"]').exists()).toBe(true);
     expect(wrapper.get('[data-test="volume-local-admission-ready-2"]').text()).toContain('就绪');
     expect(wrapper.get('[data-test="volume-local-admission-ready-2"]').text()).toContain('Z:\\…\\WaitingB');
-    expect(wrapper.get('[data-test="volume-stage3-ready-2"]').text()).toContain('未就绪');
+    expect(wrapper.find('[data-test="volume-processing-root-2"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="volume-stage3-ready-2"]').exists()).toBe(false);
     expect(wrapper.find('[data-test="storage-volume-no-staging-hint-2"]').exists()).toBe(false);
-    expect(wrapper.find('[data-test="storage-volume-stage3-hint-2"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="storage-volume-stage3-hint-2"]').exists()).toBe(false);
 
     // Offline volume with null capacity degrades safely to "—" and no low-space badge
     expect(wrapper.get('[data-test="volume-capacity-3"]').text()).toContain('—');
@@ -999,7 +1000,7 @@ describe('Wave 6 #6C Frontend: StorageVolumesPanel, Multi-Volume Admission & Off
     wrapper.unmount();
   });
 
-  it('R28-03: shows primary unready local-admission warning, suppresses duplicate warning on offline/blocked volumes, and renders stage3DisabledReason', async () => {
+  it('R28-03: shows primary unready local-admission warning, suppresses duplicate warning on offline/blocked volumes, and omits retired Stage 3 hint', async () => {
     const volPrimaryDeletedWaiting = makeVolume({
       id: 1,
       isPrimary: true,
@@ -1036,11 +1037,11 @@ describe('Wave 6 #6C Frontend: StorageVolumesPanel, Multi-Volume Admission & Off
     const wrapper = mount(StorageVolumesPanel);
     await flushPromises();
 
-    // Primary volume unready hints MUST appear (no longer skipped by !vol.isPrimary!)
+    // Primary volume unready local-admission hint MUST appear; retired Stage 3 hint must not
     expect(wrapper.get('[data-test="storage-volume-no-staging-hint-1"]').text()).toContain('等待区目录不存在或无法访问');
-    expect(wrapper.get('[data-test="storage-volume-stage3-hint-1"]').text()).toContain('暂存处理区目录不在同一物理磁盘');
+    expect(wrapper.find('[data-test="storage-volume-stage3-hint-1"]').exists()).toBe(false);
 
-    // Offline secondary volume shows sanitizedReason only, NOT duplicate yellow no-staging/stage3 banners
+    // Offline secondary volume shows sanitizedReason only, NOT duplicate yellow no-staging banner
     expect(wrapper.find('[data-test="storage-volume-no-staging-hint-2"]').exists()).toBe(false);
     expect(wrapper.find('[data-test="storage-volume-stage3-hint-2"]').exists()).toBe(false);
     expect(wrapper.get('[data-test="storage-volume-card-2"]').text()).toContain('Volume root is offline.');

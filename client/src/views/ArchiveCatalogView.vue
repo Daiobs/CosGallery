@@ -22,8 +22,7 @@
       </article>
     </div>
 
-    <p v-if="downloadNotice" role="alert" class="mb-4 text-sm text-red-700">{{ downloadNotice }}</p>
-    <div v-if="rosterVisited" v-show="workspace === 'roster'"><ManagedCreatorRoster ref="managedRoster" @changed="loadCatalog()" @source-planned="loadCatalog" @plan-downloads="planCreatorDownloads" @resource-catalog="openResourceCatalog" /></div>
+    <div v-if="rosterVisited" v-show="workspace === 'roster'"><ManagedCreatorRoster ref="managedRoster" @changed="loadCatalog()" @resource-catalog="openResourceCatalog" /></div>
     <ResourceCatalog v-if="workspace === 'resources'" :key="permissionContext" :creator-id="resourceCreatorId" :global-scope="resourceGlobalScope" :scope-error="resourceScopeError" @select="openResourceCatalog" @all="openAllResources" @resolved="rememberResourceScope" @unavailable="discardRememberedScope" />
 
   </section>
@@ -33,7 +32,7 @@ import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import ResourceCatalog from '../components/ResourceCatalog.vue';
 import ManagedCreatorRoster from '../components/ManagedCreatorRoster.vue';
-import { fetchArchiveCatalog, planArchiveDownloadTasks, fetchLocalIngestSettings } from '../api/gallery';
+import { fetchArchiveCatalog } from '../api/gallery';
 import type { ArchiveCatalogSummary } from '../types/api';
 import { useAuthStore } from '../stores/auth';
 const workspaces = [
@@ -126,8 +125,6 @@ function openAllResources() {
 
 const summary = ref<ArchiveCatalogSummary | null>(null);
 const managedRoster = ref<InstanceType<typeof ManagedCreatorRoster> | null>(null);
-const planningDownloads = ref(false);
-const downloadNotice = ref('');
 let alive = true;
 const summaryCards = computed(() => summary.value ? [
   { label: '全库博主', value: summary.value.creators, note: `喜欢 ${summary.value.liked}\n保留 ${summary.value.kept}\n未设置 ${summary.value.unsetPreference}` },
@@ -146,16 +143,6 @@ function formatCount(value: number) {
 async function loadCatalog() {
   try { const payload = await fetchArchiveCatalog({ page: 1, limit: 1 }); if (alive) summary.value = payload.summary; }
   catch { /* The roster owns its visible loading and error state. */ }
-}
-async function planCreatorDownloads(id: number) {
-  if (planningDownloads.value) return;
-  planningDownloads.value = true; downloadNotice.value = '';
-  try {
-    const settings = await fetchLocalIngestSettings();
-    await planArchiveDownloadTasks(settings.inboxRoot, [id]);
-    if (alive) await router.push({ name: 'costuan-admission', query: { workspace: 'staging' } });
-  } catch (reason) { if (alive) downloadNotice.value = reason instanceof Error ? reason.message : '无法生成下载任务'; }
-  finally { planningDownloads.value = false; }
 }
 onMounted(loadCatalog);
 onBeforeUnmount(() => { alive = false; });

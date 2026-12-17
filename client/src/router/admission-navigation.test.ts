@@ -9,12 +9,22 @@ describe('creator admission routing compatibility', () => {
     auth.$patch({ ready: true, capabilities: { ...auth.capabilities, canAccessSettings: true } });
   });
 
-  it.each(['source', 'staging', 'ingest'])('moves old %s stage links without dropping business context', async workspace => {
+  it.each(['source', 'staging', 'ingest'])('smoothly redirects retired %s stage bookmarks to upstream-radar', async workspace => {
     await router.push(`/archive-catalog?workspace=${workspace}&creatorId=17&jobId=42&page=3#jobs`);
-    expect(router.currentRoute.value.name).toBe('costuan-admission');
-    expect(router.currentRoute.value.path).toBe('/creator-admission/costuan');
-    expect(router.currentRoute.value.query).toEqual({ workspace, creatorId: '17', jobId: '42', page: '3' });
-    expect(router.currentRoute.value.hash).toBe('#jobs');
+    expect(router.currentRoute.value.name).toBe('upstream-radar');
+    expect(router.currentRoute.value.path).toBe('/creator-admission/radar');
+    expect(router.currentRoute.value.query).toEqual({});
+    expect(router.currentRoute.value.hash).toBe('');
+    await router.push(`/creator-admission/costuan?workspace=${workspace}&jobId=42#jobs`);
+    expect(router.currentRoute.value.name).toBe('upstream-radar');
+    expect(router.currentRoute.value.path).toBe('/creator-admission/radar');
+    expect(router.currentRoute.value.query).toEqual({});
+    expect(router.currentRoute.value.hash).toBe('');
+    await router.push(`/creator-admission?workspace=${workspace}&jobId=42#jobs`);
+    expect(router.currentRoute.value.name).toBe('upstream-radar');
+    expect(router.currentRoute.value.path).toBe('/creator-admission/radar');
+    expect(router.currentRoute.value.query).toEqual({});
+    expect(router.currentRoute.value.hash).toBe('');
   });
 
   it.each(['roster', 'resources'])('keeps %s inside the catalog', async workspace => {
@@ -26,7 +36,6 @@ describe('creator admission routing compatibility', () => {
   it.each([
     ['/local-admission?collection=existing#results', 'local-admission-workspace', { collection: 'existing' }, '#results'],
     ['/local-admission/17?batch=original&sourceEvidenceId=9', 'local-admission', { batch: 'original', sourceEvidenceId: '9' }, ''],
-    ['/local-review?kind=stage3&jobId=42&creatorId=17#files', 'local-review', { kind: 'stage3', jobId: '42', creatorId: '17' }, '#files'],
     ['/local-review?kind=admission&planId=original&itemKey=one&creatorId=17', 'local-review', { kind: 'admission', planId: 'original', itemKey: 'one', creatorId: '17' }, '']
   ])('preserves old %s context', async (url, name, query, hash) => {
     await router.push(url as string);
@@ -49,8 +58,19 @@ describe('creator admission routing compatibility', () => {
     await router.push('/creator-admission?creatorId=17&sourceEvidenceId=9');
     expect(router.currentRoute.value.name).toBe('local-admission');
     expect(router.currentRoute.value.params.creatorId).toBe('17');
-    await router.push('/creator-admission?kind=stage3&jobId=42');
+    await router.push('/creator-admission?kind=admission&planId=p1&itemKey=k1&creatorId=17');
     expect(router.currentRoute.value.name).toBe('local-review');
+    await router.push('/creator-admission?kind=stage3&jobId=42');
+    expect(router.currentRoute.value.name).toBe('upstream-radar');
+    expect(router.currentRoute.value.query).toEqual({});
+    await router.push('/creator-admission?kind=stage3&jobId=42&creatorId=17');
+    expect(router.currentRoute.value.name).toBe('upstream-radar');
+    expect(router.currentRoute.value.query).toEqual({});
+    await router.push('/local-review?kind=stage3&jobId=42&creatorId=17#top');
+    expect(router.currentRoute.value.name).toBe('upstream-radar');
+    expect(router.currentRoute.value.path).toBe('/creator-admission/radar');
+    expect(router.currentRoute.value.query).toEqual({});
+    expect(router.currentRoute.value.hash).toBe('');
     await router.push('/creator-admission/staging');
     expect(router.currentRoute.value.name).toBe('upstream-staging');
     expect(router.currentRoute.value.meta.admission).toBe(true);

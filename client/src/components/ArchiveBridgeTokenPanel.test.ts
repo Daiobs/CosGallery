@@ -31,7 +31,7 @@ describe('ArchiveBridgeTokenPanel', () => {
     vi.restoreAllMocks();
   });
 
-  it('loads bridge status read-only and clearly distinguishes Companion from multi-source/Costuan transfer plugins', async () => {
+  it('loads bridge status read-only and clearly distinguishes Companion from CosGalleryUpstreamStager', async () => {
     const wrapper = renderPanel();
     await flushPromises();
 
@@ -39,7 +39,8 @@ describe('ArchiveBridgeTokenPanel', () => {
     expect(rotateArchiveBridgeToken).not.toHaveBeenCalled();
     expect(wrapper.text()).toContain('转存助手桥接密钥（Archive Bridge）');
     expect(wrapper.text()).toContain('只读浏览助手（Companion）');
-    expect(wrapper.text()).toContain('多源转存助手（及兼容旧 Costuan 助手）');
+    expect(wrapper.text()).toContain('多源转存助手（CosGalleryUpstreamStager）');
+    expect(wrapper.text()).not.toContain('Costuan');
     expect(wrapper.get('[data-test="archive-bridge-status-badge"]').text()).toContain('尚未生成密钥');
     expect(wrapper.get('[data-test="archive-bridge-rotate-btn"]').text()).toContain('生成桥接密钥');
   });

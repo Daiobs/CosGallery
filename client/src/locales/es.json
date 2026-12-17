@@ -811,7 +811,6 @@
           "scan": "Escaneo de biblioteca",
           "scanRunning": "En curso",
           "scanIdle": "Inactivo",
-          "localIngestJobs": "Trabajos de ingesta activos",
           "admissionBatches": "Lotes de admisión activos",
           "reviewSessions": "Sesiones de revisión activas",
           "pendingRemovals": "Eliminaciones pendientes",
@@ -1773,7 +1772,6 @@
       "capacityUnavailable": "—",
       "lowSpaceWarning": "Poco espacio libre",
       "localAdmission": "Admisión local",
-      "stage3Archive": "Ingesta de archivos Costuan",
       "ready": "Listo",
       "notReady": "No listo",
       "waitingRoot": "Carpeta de espera",
@@ -1790,7 +1788,6 @@
       "remove": "Quitar volumen"
     },
     "secondaryNoStagingHint": "Admite escaneo, navegación y traslado manual; la ingesta web directa requiere una carpeta temporal en el mismo disco.",
-    "secondaryStage3NotReadyHint": "La admisión web local está lista; configura una carpeta de procesamiento en el mismo disco para habilitar también la ingesta de archivos Costuan.",
     "envDriftTitle": "GALLERY_ROOT de inicio difiere del volumen principal activo",
     "conflictsTitle": "Carpetas duplicadas de creador entre volúmenes ({count})",
     "rebindCandidatesTitle": "Traslados de creador detectados entre volúmenes ({count})",
@@ -1803,7 +1800,7 @@
       "readWrite": "Lectura / Escritura",
       "readOnlyArchive": "Archivo solo lectura",
       "waitingRootPath": "Carpeta de espera en el mismo disco (opcional, para admisión web)",
-      "processingRootPath": "Carpeta de procesamiento en el mismo disco (opcional, para ingesta)",
+      "processingRootPath": "Carpeta de procesamiento en el mismo disco (opcional, para descomprimir archivos)",
       "writeIdentityAnchor": "Escribir archivo de ancla de identidad v2 (.cosgallery-library-identity.json)",
       "submit": "Añadir volumen",
       "cancel": "Cancelar"

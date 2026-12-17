@@ -6,10 +6,10 @@ export function isCostuanStage(value: unknown): value is CostuanStage {
   return typeof value === 'string' && costuanStages.some(stage => stage === value);
 }
 
-/** Navigation only: preserve existing business parameters and never perform an action. */
+/** Smooth bookmark fallback: retired legacy Costuan catalog workspaces redirect to upstream radar. */
 export function legacyCatalogDestination(route: Pick<RouteLocationNormalized, 'query' | 'hash'>): RouteLocationRaw | null {
   return isCostuanStage(route.query.workspace)
-    ? { name: 'costuan-admission', query: route.query, hash: route.hash, replace: true }
+    ? { name: 'upstream-radar', query: {}, hash: '', replace: true }
     : null;
 }
 
@@ -27,10 +27,12 @@ function isFromUnpackQuery(value: unknown): boolean {
 
 export function admissionDefaultDestination(route: Pick<RouteLocationNormalized, 'query' | 'hash'>): RouteLocationRaw {
   const context = { query: route.query, hash: route.hash };
-  if (route.query.kind === 'stage3' && route.query.jobId || route.query.kind === 'admission' && route.query.planId) {
+  if (route.query.kind === 'admission' && route.query.planId) {
     return { name: 'local-review', ...context };
   }
-  if (isCostuanStage(route.query.workspace)) return { name: 'costuan-admission', ...context };
+  if (route.query.kind === 'stage3' || isCostuanStage(route.query.workspace)) {
+    return { name: 'upstream-radar', query: {}, hash: '', replace: true };
+  }
   // Guardrail 1 (D1-a): Explicitly preserve legacy ?collection=<id> and ?from=unpack deep links to local workspace.
   if (hasNonEmptyQueryValue(route.query.collection) || isFromUnpackQuery(route.query.from)) {
     return { name: 'local-admission-workspace', ...context };
@@ -41,8 +43,8 @@ export function admissionDefaultDestination(route: Pick<RouteLocationNormalized,
   return { name: 'upstream-radar', ...context };
 }
 
-export function admissionModule(route: Pick<RouteLocationNormalized, 'name' | 'query'>): 'radar' | 'staging' | 'local' | 'costuan' {
+export function admissionModule(route: Pick<RouteLocationNormalized, 'name' | 'query'>): 'radar' | 'staging' | 'local' {
   if (route.name === 'upstream-radar') return 'radar';
   if (route.name === 'upstream-staging') return 'staging';
-  return route.name === 'costuan-admission' || (route.name === 'local-review' && route.query.kind === 'stage3') ? 'costuan' : 'local';
+  return 'local';
 }

@@ -181,6 +181,7 @@ export const OPTIONAL_WAVE1_SUITES = [
   'test/governance-stage2-work-identity.test.ts',
   'test/governance-stage2-upstream-radar.test.ts',
   'test/phase1-local-identity-and-hygiene.test.ts',
+  'test/phase2a-costuan-retirement.test.ts',
 ];
 
 // Empirically measured Windows CI suite weights (seconds, with Defender exclusion and
@@ -220,6 +221,7 @@ export const SUITE_WEIGHT_SECONDS = {
   'test/governance-stage2-work-identity.test.ts': 5,
   'test/governance-stage2-upstream-radar.test.ts': 5,
   'test/phase1-local-identity-and-hygiene.test.ts': 6,
+  'test/phase2a-costuan-retirement.test.ts': 10,
   'test/storage-topology-validator.test.ts': 7,
   'test/shutdown-coordinator.test.ts': 6,
   'test/local-ingest-hardening.test.ts': 4,

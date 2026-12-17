@@ -16,7 +16,6 @@ const productItems = [
   { text: '功能与边界', link: '/features' },
   { text: '页面地图', link: '/creator-admission-navigation' },
   { text: '本地入库与审核', link: '/local-admission-web' },
-  { text: 'Costuan 入库', link: '/local-ingest-closed-loop' },
   { text: '来源资料与插件', link: '/source-evidence-local-admission' },
   { text: '自有资源目录', link: '/own-resource-catalog' },
   { text: '回收与删除', link: '/album-media-deletion-design' }

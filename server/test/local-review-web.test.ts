@@ -1,253 +1,456 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
-import { crc32 } from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import express from 'express';
 import sharp from 'sharp';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { schemaSql } from '../src/db/schema.js';
 import { localReviewWebSchemaSql } from '../src/db/local-review-web-schema.js';
-import { LocalIngestService, type LocalIngestRuntimeDependencies } from '../src/services/local-ingest-service.js';
-import type { LocalIngestSettingsService } from '../src/services/local-ingest-settings-service.js';
-import { LocalReviewWebService } from '../src/services/local-review-web-service.js';
+import { LocalReviewWebService, localReviewTargetSchema } from '../src/services/local-review-web-service.js';
 import { createLocalReviewRouter } from '../src/routes/local-review-routes.js';
 import { requestTestApp } from './http-test-utils.js';
-import { RETAINED_ORIGINALS_DIRECTORY } from '../src/constants/retained-originals.js';
-import * as processRunner from '../src/utils/run-process.js';
-import { appConfig } from '../src/config/env.js';
 
 const fixtures: Array<{ root: string; db: DatabaseSync }> = [];
-const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex').toUpperCase();
-const slt = (files: Record<string, Buffer>) => 'Path = sample.7z\nType = 7z\n\n----------\n' + Object.entries(files)
-  .map(([name, bytes]) => `Path = ${name}\nSize = ${bytes.length}\nCRC = ${crc32(bytes).toString(16).padStart(8, '0').toUpperCase()}\nAttributes = A\n\n`).join('');
-const jpeg = () => sharp({ create: { width: 8, height: 12, channels: 3, background: '#2468aa' } }).jpeg().toBuffer();
+const admissionCloses: Array<() => void> = [];
+const admissionRoots: string[] = [];
 
-async function fixture(extra: Record<string, Buffer> = { '坏图.jpg': Buffer.alloc(0) }) {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'local-review-web-'));
-  const gallery = path.join(root, 'gallery'), inbox = path.join(root, 'inbox'), processing = path.join(root, 'processing');
-  for (const dir of [gallery, path.join(inbox, '中文 博主'), processing]) await fs.mkdir(dir, { recursive: true });
-  const source = path.join(inbox, '中文 博主', '007.7z'), outer = Buffer.from('outer synthetic'), inner = Buffer.from('inner synthetic');
-  await fs.writeFile(source, outer);
-  const db = new DatabaseSync(path.join(root, 'db.sqlite')); fixtures.push({ root, db }); db.exec(schemaSql); db.exec(localReviewWebSchemaSql);
+async function setupReviewRouter() {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'local-review-web-phase2a-'));
+  const gallery = path.join(root, 'gallery');
+  await fs.mkdir(gallery, { recursive: true });
+  const db = new DatabaseSync(path.join(root, 'db.sqlite'));
+  fixtures.push({ root, db });
+  db.exec(schemaSql);
+  db.exec(localReviewWebSchemaSql);
   db.exec(`INSERT INTO archive_catalog_creators(id,canonical_name,normalized_name,preference,effective_rating,seed_source,seed_source_creator_id)
-    VALUES(1,'中文 博主','中文博主','liked','R15','test','review');
-    INSERT INTO archive_catalog_collections(id,creator_id,source,source_collection_id,title,observed_at,is_active) VALUES(1,1,'costuan','web','Web','2024-01-01',1);
-    INSERT INTO archive_catalog_works(id,creator_id,display_title) VALUES(1,1,'中文 图集');
-    INSERT INTO archive_catalog_source_works(id,work_id,collection_id,source,source_work_id,source_order,source_order_label,source_title,raw_title,media_summary,is_active,first_seen_at,last_seen_at)
-    VALUES(1,1,1,'costuan','web-7',7,'NO.007','中文 图集','NO.007 中文 图集','2P',1,'2024-01-01','2024-01-01');
-    INSERT INTO archive_catalog_download_tasks(id,source_work_id,provider,target_root,target_relative_directory,target_filename,status,claimed_by,attempt_count)
-    VALUES(1,1,'baidu','inbox','中文 博主','007.7z','staged','old-worker',3);`);
-  const members = { '正常 [1].jpg': await jpeg(), ...extra };
-  const settings = { get: () => ({ libraryRoot: gallery, inboxRoot: inbox, processingRoot: processing, sevenZipPath: 'test-7z',
-    fileStableSeconds: 1, recycleAfterIngest: false, maxExtractionDepth: 2 as const, allowlist: ['中文 博主'], archivePasswordConfigured: true }), getArchivePassword: () => 'test-password' } as unknown as LocalIngestSettingsService;
-  let clock = Date.now(), indexFailures = 0;
-  const command: NonNullable<LocalIngestRuntimeDependencies['runCommand']> = async (_exe, args) => {
-    expect(args).toContain('-sccUTF-8');
-    if (args[0] === 'l') return { code: 0, stdout: slt(args.at(-1) === source ? { '007.7zz': inner } : members), stderr: '' };
-    if (args[0] === 't') return { code: 0, stdout: '', stderr: '' };
-    const output = args.find(arg => arg.startsWith('-o'))!.slice(2); await fs.mkdir(output, { recursive: true });
-    for (const [name, bytes] of Object.entries(path.basename(output) === 'level-1' ? { '007.7zz': inner } : members)) {
-      await fs.mkdir(path.dirname(path.join(output, name)), { recursive: true }); await fs.writeFile(path.join(output, name), bytes);
-    }
-    return { code: 0, stdout: '', stderr: '' };
-  };
-  const scan = async () => {
-    if (indexFailures-- > 0) throw new Error('Synthetic indexing interruption');
-    const row = db.prepare('SELECT target_path,summary_json FROM local_ingest_jobs WHERE id=1').get()!;
-    const target = String(row.target_path), summary = JSON.parse(String(row.summary_json));
-    const relative = path.relative(await fs.realpath(gallery), await fs.realpath(target)).split(path.sep).join('/');
-    db.prepare("INSERT OR IGNORE INTO folders(id,slug,name,folder_path,role) VALUES(10,'web','web',?,'carousel_source')").run(relative);
-    db.prepare("INSERT OR IGNORE INTO posts(id,folder_id,source_path,post_type,sort_timestamp) VALUES(11,10,?,'carousel',1700000000000)").run(relative);
-    const files = (await fs.readdir(target)).filter(name => /\.(jpg|jpeg|webp)$/i.test(name));
-    for (const [index, name] of files.sort().entries()) {
-      const filename = path.join(target, name), bytes = await fs.readFile(filename), stat = await fs.stat(filename), meta = await sharp(filename).metadata();
-      db.prepare(`INSERT OR IGNORE INTO images(id,folder_id,filename,extension,relative_path,absolute_path,file_size,width,height,mime_type,checksum_or_fingerprint,mtime_ms,first_seen_at,sort_timestamp,thumbnail_path,preview_path)
-        VALUES(?,10,?,?,?,?,?,?,?,'image/jpeg',?,?,'2024-01-01',1700000000000,?,?)`).run(20 + index, name, path.extname(name), `${relative}/${name}`, filename, bytes.length, meta.width!, meta.height!, hash(bytes), stat.mtimeMs, `t${index}`, `p${index}`);
-      db.prepare('INSERT OR IGNORE INTO post_items(post_id,image_id,position) VALUES(11,?,?)').run(20 + index, index + 1);
-    }
-    db.prepare(`INSERT OR IGNORE INTO archive_catalog_local_creator_folders(id,creator_id,root_path,relative_path,absolute_path,folder_name,match_status,match_method,is_active,scanned_at)
-      VALUES(30,1,?,'中文 博主',?,'中文 博主','matched','test',1,'2024-01-01')`).run(gallery, path.join(gallery, '中文 博主'));
-    db.prepare(`INSERT OR IGNORE INTO archive_catalog_local_works(id,local_creator_folder_id,work_id,post_id,relative_path,absolute_path,folder_name,parsed_source_order,image_count,video_count,total_bytes,match_status,match_method,is_active,scanned_at)
-      VALUES(31,30,1,11,?,?,?,7,?,0,?,'matched','test',1,'2024-01-01')`).run(relative, target, path.basename(target), summary.imageCount, summary.totalBytes);
-    db.exec("UPDATE archive_catalog_works SET primary_local_work_id=31 WHERE id=1; UPDATE archive_catalog_download_tasks SET status='ingested' WHERE id=1;");
-    return { scanRunId: 1, scanStatus: 'completed', scanError: null };
-  };
-  const ingest = new LocalIngestService(db, settings, undefined, scan, { now: () => new Date(clock), expectedGalleryRoot: gallery, runCommand: command });
-  await ingest.scanInbox(); clock += 1100; await ingest.scanInbox();
-  const outcome = await ingest.runJob(1); expect(outcome.status, outcome.errorDetail ?? '').toBe('awaiting_review');
-  const restart = () => new LocalReviewWebService(db, { galleryRoot: gallery, ingest });
-  const web = restart(), app = express(); app.use(express.json()); app.use('/review', createLocalReviewRouter(web));
-  const post = (endpoint: string, body: unknown) => requestTestApp(app, 'POST', `/review${endpoint}`, {}, body);
-  const open = async () => {
-    const reply = await post('/sessions', { target: { kind: 'stage3', jobId: 1 }, creatorId: 1, requestKey: 'open-1' });
-    expect(reply.status).toBe(202); await web.wait(reply.body.sessionId);
-    expect(web.get(reply.body.sessionId).status, web.get(reply.body.sessionId).error ?? '').toBe('ready'); return reply.body.sessionId as string;
-  };
-  const confirm = (sessionId: string, choices = [{ relativePath: '坏图.jpg', action: 'quarantine', reason: 'damaged' }]) => post(`/sessions/${sessionId}/execute`, {
-    requestKey: 'execute-1', confirmed: true, note: '用户确认精确列出的合成文件范围', quarantineConfirmed: true, choices
-  });
-  return { root, db, gallery, members, ingest, web, restart, post, open, confirm, levelTwo: path.join(processing, '1', 'level-2'),
-    failIndex: () => { indexFailures++; } };
+    VALUES(1,'中文 博主','中文博主','liked','R15','test','review');`);
+  const service = new LocalReviewWebService(db, { galleryRoot: gallery });
+  const app = express();
+  app.use(express.json());
+  app.use('/review', createLocalReviewRouter(service));
+  return { root, db, service, app };
 }
 
-afterEach(async () => { vi.restoreAllMocks(); for (const f of fixtures.splice(0)) { f.db.close(); await fs.rm(f.root, { recursive: true, force: true }); } });
+async function setupAdmissionReviewFixture(
+  extra: Record<string, Buffer> = { '坏图.jpg': Buffer.alloc(0) },
+  options: {
+    beforeCreate?: (mods: {
+      processRunner: typeof import('../src/utils/run-process.js');
+      appConfig: typeof import('../src/config/env.js')['appConfig'];
+    }) => void;
+  } = {}
+) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'local-review-web-admission-sec-'));
+  admissionRoots.push(root);
+  const inbox = path.join(root, '等待区');
+  const gallery = path.join(root, '图库');
+  vi.stubEnv('NODE_ENV', 'test');
+  vi.stubEnv('COS_GALLERY_MODE', '1');
+  vi.stubEnv('PUBLIC_DEMO_MODE', '0');
+  for (const [name, location] of Object.entries({
+    DATA_ROOT: path.join(root, 'data'),
+    DB_DIR: path.join(root, 'db'),
+    GALLERY_ROOT: gallery,
+    THUMBNAILS_DIR: path.join(root, 'thumbs'),
+    PREVIEWS_DIR: path.join(root, 'previews')
+  })) {
+    vi.stubEnv(name, location);
+    await fs.mkdir(location, { recursive: true });
+  }
+  await fs.mkdir(inbox);
+  vi.resetModules();
 
-describe.sequential('web precise review of original Stage3 jobs', () => {
-  it('classifies TS and uppercase TS as video and offers quarantine only for an empty TS file', async () => {
-    const probe = vi.spyOn(processRunner, 'runProcessWithTimeout').mockResolvedValue({ code: 0, signal: null, stdout: JSON.stringify({ format: { format_name: 'mpegts' }, streams: [{ codec_type: 'video', width: 16, height: 9 }] }), stderr: '' });
+  const { databaseManager } = await import('../src/db/database.js');
+  admissionCloses.push(() => databaseManager.close());
+  const db = databaseManager.connection;
+  const { localReviewWebSchemaSql: liveReviewSchema } = await import('../src/db/local-review-web-schema.js');
+  db.exec(liveReviewSchema);
+  const { ManagedCreatorService } = await import('../src/services/managed-creator-service.js');
+  const creatorService = new ManagedCreatorService(db, gallery);
+  const creatorId = creatorService.create({ name: '审核 博主', rating: 'R15', preference: 'liked' }).id;
+  const foreignCreatorId = creatorService.create({ name: '无关 博主', rating: 'R15', preference: 'liked' }).id;
+
+  const { LocalFolderAdmissionService } = await import('../src/services/local-folder-admission-service.js');
+  const folder = new LocalFolderAdmissionService(db, gallery);
+  const workName = '审核 博主 NO.007 安全验证 [标题]';
+  const workDir = path.join(inbox, workName);
+  await fs.mkdir(workDir);
+  await sharp({ create: { width: 16, height: 24, channels: 3, background: '#112244' } })
+    .jpeg()
+    .toFile(path.join(workDir, '正常.jpg'));
+  for (const [filename, bytes] of Object.entries(extra)) {
+    await fs.writeFile(path.join(workDir, filename), bytes);
+  }
+
+  const preview = await folder.preview({ creatorId, inputRoot: inbox, directories: [workName] });
+  const plan = {
+    ...preview,
+    confirmed: true,
+    items: preview.items.map((item) => ({ ...item, reason: '隔离用户确认独立作品' }))
+  };
+  const { scannerService } = await import('../src/services/scanner-service.js');
+  const failOnce = vi
+    .spyOn(scannerService, 'scanCosCreators')
+    .mockRejectedValueOnce(new Error('Synthetic after-move interruption'));
+  await expect(folder.apply(plan)).rejects.toThrow('after-move');
+  failOnce.mockRestore();
+
+  const processRunner = await import('../src/utils/run-process.js');
+  const { appConfig } = await import('../src/config/env.js');
+  options.beforeCreate?.({ processRunner, appConfig });
+
+  const { LocalReviewWebService: LiveReviewWebService } = await import('../src/services/local-review-web-service.js');
+  const web = new LiveReviewWebService(db, { galleryRoot: gallery, admission: folder });
+  const { createLocalReviewRouter: createLiveRouter } = await import('../src/routes/local-review-routes.js');
+  const app = express();
+  app.use(express.json());
+  app.use('/review', createLiveRouter(web));
+
+  const post = (url: string, body: unknown) => requestTestApp(app, 'POST', `/review${url}`, {}, body);
+  const get = (url: string) => requestTestApp(app, 'GET', `/review${url}`);
+  const createRes = await post('/sessions', {
+    creatorId,
+    target: { kind: 'admission', planId: plan.planId, itemKey: plan.items[0].key },
+    requestKey: 'prepare-sec-review'
+  });
+  expect(createRes.status).toBe(202);
+  const sessionId = createRes.body.sessionId as string;
+  await web.wait(sessionId);
+  expect(web.get(sessionId).status, web.get(sessionId).error ?? '').toBe('ready');
+
+  const confirm = (choices = [{ relativePath: '坏图.jpg', action: 'quarantine', reason: 'damaged' }]) =>
+    post(`/sessions/${sessionId}/execute`, {
+      requestKey: 'sec-confirm-1',
+      confirmed: true,
+      quarantineConfirmed: true,
+      note: '网页明确选择本批列出的文件处置',
+      choices
+    });
+
+  return {
+    db,
+    root,
+    gallery,
+    inbox,
+    creatorId,
+    foreignCreatorId,
+    plan,
+    item: plan.items[0],
+    web,
+    sessionId,
+    scannerService,
+    appConfig,
+    post,
+    get,
+    confirm
+  };
+}
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  for (const fixture of fixtures.splice(0)) {
+    fixture.db.close();
+    await fs.rm(fixture.root, { recursive: true, force: true });
+  }
+  for (const close of admissionCloses.splice(0)) {
+    close();
+  }
+  vi.unstubAllEnvs();
+  for (const root of admissionRoots.splice(0)) {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+describe.sequential('Phase 2A LocalReviewWebService stage3 retirement', () => {
+  it('rejects kind=stage3 in schema, service, GET /target, and POST /sessions without creating review rows', async () => {
+    const { db, service, app } = await setupReviewRouter();
+
+    expect(() => localReviewTargetSchema.parse({ kind: 'stage3', jobId: 1 })).toThrow();
+    expect(() => service.target({ kind: 'stage3', jobId: 1 }, 1)).toThrow();
+    expect(() => service.create({ creatorId: 1, target: { kind: 'stage3', jobId: 1 }, requestKey: 'stage3-req' })).toThrow();
+
+    const targetRes = await requestTestApp(app, 'GET', '/review/target?creatorId=1&kind=stage3&jobId=1');
+    expect(targetRes.status).toBe(400);
+    expect(targetRes.body).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+
+    const createRes = await requestTestApp(app, 'POST', '/review/sessions', {}, {
+      creatorId: 1,
+      target: { kind: 'stage3', jobId: 1 },
+      requestKey: 'stage3-http-req'
+    });
+    expect(createRes.status).toBe(400);
+    expect(createRes.body).toMatchObject({ ok: false, code: 'INVALID_REQUEST' });
+
+    expect(db.prepare('SELECT COUNT(*) AS n FROM local_review_web_sessions').get()).toEqual({ n: 0 });
+  });
+
+  it('continues accepting kind=admission validation cleanly on schema and router', async () => {
+    const { app } = await setupReviewRouter();
+    expect(localReviewTargetSchema.parse({ kind: 'admission', planId: 'plan-1', itemKey: 'item-1' })).toEqual({
+      kind: 'admission',
+      planId: 'plan-1',
+      itemKey: 'item-1'
+    });
+
+    // Non-existent plan reaches domain check (409 LOCAL_REVIEW_BLOCKED), proving admission target passed schema validation
+    const res = await requestTestApp(app, 'GET', '/review/target?creatorId=1&kind=admission&planId=plan-1&itemKey=item-1');
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({ ok: false, code: 'LOCAL_REVIEW_BLOCKED' });
+  });
+
+  it('fails closed on pre-existing historical stage3 sessions across all states (including completed, dead-owner preparing/running, and corrupt target_json) with 409 and zero DB mutation', async () => {
+    const { db, app } = await setupReviewRouter();
+    const now = '2026-12-17T00:00:00.000Z';
+    const readyBaseline = JSON.stringify({
+      rulesVersion: 4,
+      title: 'Legacy Stage3',
+      root: '/tmp/legacy',
+      quarantineRoot: '/tmp/legacy-q',
+      files: [{ relativePath: '01.jpg', size: 100, kind: 'image', issue: null, message: 'ok', allowedActions: [], suggestedAction: null }]
+    });
+    db.prepare(
+      `INSERT INTO local_review_web_sessions(
+         id, creator_id, target_key, target_json, request_key, status, phase, owner_pid,
+         title, total_files, issue_count, baseline_json, created_at, updated_at
+       ) VALUES
+         ('legacy-s3-ready', 1, 'stage3:7', '{"kind":"stage3","jobId":7}', 'req-s3-ready', 'ready', 'ready', NULL, 'Legacy Stage3', 1, 0, ?, ?, ?),
+         ('legacy-s3-failed', 1, 'stage3:8', '{"kind":"stage3","jobId":8}', 'req-s3-failed', 'failed', 'failed', NULL, 'Legacy Stage3 Failed', 1, 0, ?, ?, ?),
+         ('legacy-s3-completed', 1, 'stage3:9', '{"kind":"stage3","jobId":9}', 'req-s3-completed', 'completed', 'completed', NULL, 'Legacy Stage3 Completed', 1, 0, ?, ?, ?),
+         ('legacy-s3-preparing', 1, 'stage3:10', '{"kind":"stage3","jobId":10}', 'req-s3-preparing', 'preparing', 'inspecting', 999991, 'Legacy Stage3 Preparing', 0, 0, NULL, ?, ?),
+         ('legacy-s3-running', 1, 'stage3:11', '{"kind":"stage3","jobId":11}', 'req-s3-running', 'running', 'applying', 999992, 'Legacy Stage3 Running', 1, 0, ?, ?, ?),
+         ('legacy-s3-corrupt', 1, 'stage3:12', '{not-valid-json', 'req-s3-corrupt', 'failed', 'failed', NULL, 'Legacy Corrupt Target', 0, 0, NULL, ?, ?)`
+    ).run(readyBaseline, now, now, readyBaseline, now, now, readyBaseline, now, now, now, now, readyBaseline, now, now, now, now);
+
+    db.prepare(`INSERT INTO app_settings(key, value) VALUES (?, ?), (?, ?)`).run(
+      'local-review-web.owner.v1:legacy-s3-preparing',
+      '{"pid":999991}',
+      'local-review-web.owner.v1:legacy-s3-running',
+      '{"pid":999992}'
+    );
+
+    const snapshotSessions = () =>
+      db
+        .prepare('SELECT id, status, phase, owner_pid, choices_json, execute_key, error, updated_at FROM local_review_web_sessions ORDER BY id')
+        .all();
+    const snapshotOwners = () =>
+      db
+        .prepare("SELECT key, value FROM app_settings WHERE substr(key, 1, length('local-review-web.owner.v1:')) = 'local-review-web.owner.v1:' ORDER BY key")
+        .all();
+
+    const sessionsBefore = snapshotSessions();
+    const ownersBefore = snapshotOwners();
+
+    // GET & files stay readable for audit inspection (even corrupt target_json or dead-owner preparing/running) with 0 DB writes
+    for (const [id, expectedStatus] of [
+      ['legacy-s3-ready', 'ready'],
+      ['legacy-s3-failed', 'failed'],
+      ['legacy-s3-completed', 'completed'],
+      ['legacy-s3-preparing', 'preparing'],
+      ['legacy-s3-running', 'running'],
+      ['legacy-s3-corrupt', 'failed']
+    ] as const) {
+      const getRes = await requestTestApp(app, 'GET', `/review/sessions/${id}`);
+      expect(getRes.status, `GET ${id}`).toBe(200);
+      expect(getRes.body).toMatchObject({
+        sessionId: id,
+        canRefresh: false,
+        previewNeedsRefresh: false,
+        status: expectedStatus
+      });
+
+      const filesRes = await requestTestApp(app, 'GET', `/review/sessions/${id}/files`);
+      expect(filesRes.status, `GET ${id}/files`).toBe(200);
+    }
+
+    // execute / refresh / retry fail closed with 409 LOCAL_REVIEW_BLOCKED across EVERY state (never 202 on completed/preparing/running)
+    for (const id of [
+      'legacy-s3-ready',
+      'legacy-s3-failed',
+      'legacy-s3-completed',
+      'legacy-s3-preparing',
+      'legacy-s3-running',
+      'legacy-s3-corrupt'
+    ]) {
+      const execRes = await requestTestApp(app, 'POST', `/review/sessions/${id}/execute`, {}, {
+        requestKey: `exec-${id}`,
+        confirmed: true,
+        note: 'Attempt retired stage3 execute',
+        choices: []
+      });
+      expect(execRes.status, `execute ${id}`).toBe(409);
+      expect(execRes.body).toMatchObject({ ok: false, code: 'LOCAL_REVIEW_BLOCKED' });
+
+      const refreshRes = await requestTestApp(app, 'POST', `/review/sessions/${id}/refresh`, {}, {
+        requestKey: `refresh-${id}`
+      });
+      expect(refreshRes.status, `refresh ${id}`).toBe(409);
+      expect(refreshRes.body).toMatchObject({ ok: false, code: 'LOCAL_REVIEW_BLOCKED' });
+
+      const retryRes = await requestTestApp(app, 'POST', `/review/sessions/${id}/retry`, {}, {
+        requestKey: `retry-${id}`
+      });
+      expect(retryRes.status, `retry ${id}`).toBe(409);
+      expect(retryRes.body).toMatchObject({ ok: false, code: 'LOCAL_REVIEW_BLOCKED' });
+    }
+
+    // Strictly zero DB mutations across all reads and rejected mutations (no dead-owner self-heal writes)
+    expect(snapshotSessions()).toEqual(sessionsBefore);
+    expect(snapshotOwners()).toEqual(ownersBefore);
+  });
+});
+
+describe.sequential('LocalReviewWebService active admission security and integrity invariants', () => {
+  it('requires separate quarantine confirmation and rejects cross-creator identity, path traversal, and healthy media quarantine', async () => {
+    const f = await setupAdmissionReviewFixture();
+
+    // Cross-creator isolation
+    expect(() =>
+      f.web.target({ kind: 'admission', planId: f.plan.planId, itemKey: f.item.key }, f.foreignCreatorId)
+    ).toThrow('不属于');
+    const foreignTargetRes = await f.get(
+      `/target?creatorId=${f.foreignCreatorId}&kind=admission&planId=${encodeURIComponent(f.plan.planId)}&itemKey=${encodeURIComponent(f.item.key)}`
+    );
+    expect(foreignTargetRes.status).toBe(409);
+
+    // Separate quarantine confirmation gate (omitted and explicit false)
+    const omittedQuarantine = await f.post(`/sessions/${f.sessionId}/execute`, {
+      requestKey: 'missing-q-confirm',
+      confirmed: true,
+      note: 'precise',
+      choices: [{ relativePath: '坏图.jpg', action: 'quarantine', reason: 'damaged' }]
+    });
+    expect(omittedQuarantine.status).toBe(409);
+
+    const falseQuarantine = await f.post(`/sessions/${f.sessionId}/execute`, {
+      requestKey: 'false-q-confirm',
+      confirmed: true,
+      quarantineConfirmed: false,
+      note: 'precise',
+      choices: [{ relativePath: '坏图.jpg', action: 'quarantine', reason: 'damaged' }]
+    });
+    expect(falseQuarantine.status).toBe(409);
+
+    // Path traversal rejection
+    const traversal = await f.confirm([{ relativePath: '../escape.jpg', action: 'quarantine', reason: 'damaged' }]);
+    expect(traversal.status).toBe(400);
+
+    // Healthy display media quarantine rejection
+    const healthyQuarantine = await f.confirm([{ relativePath: '正常.jpg', action: 'quarantine', reason: 'damaged' }]);
+    expect(healthyQuarantine.status).toBe(409);
+
+    expect(f.web.get(f.sessionId).status).toBe('ready');
+    expect(f.db.prepare('SELECT COUNT(*) AS n FROM local_review_web_file_actions').get()).toEqual({ n: 0 });
+  });
+
+  it('preserves original confirmed choices across execution failure and refuses replacement on retry', async () => {
+    const f = await setupAdmissionReviewFixture();
+    const failIndex = vi
+      .spyOn(f.scannerService, 'scanCosCreators')
+      .mockRejectedValueOnce(new Error('Synthetic indexing interruption'));
+    expect((await f.confirm()).status).toBe(202);
+    await f.web.wait(f.sessionId);
+    failIndex.mockRestore();
+
+    expect(f.web.get(f.sessionId).status).toBe('failed');
+    const persisted = f.db
+      .prepare('SELECT choices_json, recovery_json FROM local_review_web_sessions WHERE id = ?')
+      .get(f.sessionId)!;
+    expect(persisted.choices_json).toBeTruthy();
+
+    // Replacing confirmed choices or requestKey must be rejected with 409
+    const replaceRes = await f.post(`/sessions/${f.sessionId}/execute`, {
+      requestKey: 'different-key',
+      confirmed: true,
+      quarantineConfirmed: true,
+      note: 'different',
+      choices: []
+    });
+    expect(replaceRes.status).toBe(409);
+
+    // Retry resumes with the original immutable choices_json / recovery_json
+    f.web.retry(f.sessionId, 'original-retry');
+    await f.web.wait(f.sessionId);
+    expect(f.web.get(f.sessionId).status, f.web.get(f.sessionId).error ?? '').toBe('completed');
+    expect(
+      f.db.prepare('SELECT choices_json, recovery_json FROM local_review_web_sessions WHERE id = ?').get(f.sessionId)
+    ).toEqual(persisted);
+  });
+
+  it('rejects byte-tampered files after preview before any recoverable move (TOCTOU guard)', async () => {
+    const f = await setupAdmissionReviewFixture();
+    await fs.writeFile(path.join(f.item.targetPath, '坏图.jpg'), 'tampered-after-preview');
+
+    expect((await f.confirm()).status).toBe(202);
+    await f.web.wait(f.sessionId);
+
+    const state = f.web.get(f.sessionId);
+    expect(state.status).toBe('failed');
+    expect(state.error).toMatch(/变化/);
+    expect(f.db.prepare('SELECT COUNT(*) AS n FROM local_review_web_file_actions').get()).toEqual({ n: 0 });
+    expect(await fs.readFile(path.join(f.item.targetPath, '坏图.jpg'), 'utf8')).toBe('tampered-after-preview');
+  });
+
+  it('classifies .ts and uppercase .TS as video and offers quarantine only for an empty .TS file', async () => {
     const video = Buffer.from('synthetic MPEG-TS bytes');
-    const f = await fixture({ 'lower.ts': video, 'upper.TS': video, 'empty.TS': Buffer.alloc(0), '坏图.jpg': Buffer.alloc(0) }), sessionId = await f.open();
-    const files = f.web.files(sessionId).items;
-    for (const relativePath of ['lower.ts', 'upper.TS']) expect(files.find(file => file.relativePath === relativePath)).toMatchObject({ kind: 'video', issue: null, allowedActions: [] });
-    expect(files.find(file => file.relativePath === 'empty.TS')).toMatchObject({ kind: 'video', issue: 'damaged', allowedActions: ['quarantine'] });
-    expect(f.web.files(sessionId, { issuesOnly: true }).items.map(file => file.relativePath).sort()).toEqual(['empty.TS', '坏图.jpg']);
-    expect(f.ingest.getJob(1).status).toBe('awaiting_review');
-    expect(await fs.readFile(path.join(f.levelTwo, 'upper.TS'))).toEqual(video);
-    expect(await fs.readdir(f.gallery)).toEqual([]);
-    for (const [command, _args, timeout, options] of probe.mock.calls) {
-      expect(command).toBe(appConfig.ffprobePath);
-      expect(timeout).toBe(60_000);
-      expect(options).toEqual({ shell: false });
+    const f = await setupAdmissionReviewFixture({
+      'lower.ts': video,
+      'upper.TS': video,
+      'empty.TS': Buffer.alloc(0),
+      '坏图.jpg': Buffer.alloc(0)
+    });
+
+    const files = f.web.files(f.sessionId).items;
+    for (const relativePath of ['lower.ts', 'upper.TS']) {
+      expect(files.find((file) => file.relativePath === relativePath)).toMatchObject({
+        kind: 'video',
+        issue: null,
+        allowedActions: []
+      });
     }
+    expect(files.find((file) => file.relativePath === 'empty.TS')).toMatchObject({
+      kind: 'video',
+      issue: 'damaged',
+      allowedActions: ['quarantine']
+    });
+    expect(
+      f.web
+        .files(f.sessionId, { issuesOnly: true })
+        .items.map((file) => file.relativePath)
+        .sort()
+    ).toEqual(['empty.TS', '坏图.jpg']);
+    expect(await fs.readFile(path.join(f.item.targetPath, 'upper.TS'))).toEqual(video);
   });
 
-  it.each(['异常.jpg', '异常.png'])('retains undecodable %s through HTTP and the original Stage3 recovery', async filename => {
-    const bytes = Buffer.from('synthetic undecodable image'), f = await fixture({ [filename]: bytes }), sessionId = await f.open();
-    expect(f.web.files(sessionId, { issuesOnly: true }).items).toMatchObject([{ issue: 'decode_failed', suggestedAction: 'retain_original' }]);
-    expect((await f.confirm(sessionId, [{ relativePath: filename, action: 'retain_original', reason: 'decode_failed' }])).status).toBe(202);
-    await f.web.wait(sessionId);
-    expect(f.web.get(sessionId).status, f.web.get(sessionId).error ?? '').toBe('completed');
-    expect(await fs.readFile(path.join(f.ingest.getJob(1).targetPath!, RETAINED_ORIGINALS_DIRECTORY, filename))).toEqual(bytes);
-    expect(f.web.get(sessionId).result.summary).toEqual({ images: 1, videos: 0, retainedOriginals: 1, retainedAttachments: 0, quarantined: 0 });
+  it('paginates inspected facts without performing disk fs.lstat reads', async () => {
+    const f = await setupAdmissionReviewFixture();
+    const lstatSpy = vi.spyOn(fs, 'lstat');
+    expect(f.web.files(f.sessionId, { limit: 1, page: 1 }).items).toHaveLength(1);
+    expect(f.web.files(f.sessionId, { limit: 1, page: 2 }).items).toHaveLength(1);
+    f.web.get(f.sessionId);
+    expect(lstatSpy).not.toHaveBeenCalled();
   });
 
-  it('uses HTTP preview/confirm, recoverably moves the exact bad file and resumes original job once', async () => {
-    const f = await fixture(), sessionId = await f.open();
-    const history = f.db.prepare('SELECT claimed_by,attempt_count FROM archive_catalog_download_tasks').get();
-    const listing = f.web.files(sessionId, { issuesOnly: true }); expect(listing.items).toMatchObject([{ relativePath: '坏图.jpg', issue: 'damaged', size: 0 }]);
-    expect(f.ingest.getJob(1).status).toBe('awaiting_review');
-    const reply = await f.confirm(sessionId); expect(reply.status).toBe(202);
-    await f.web.wait(sessionId); expect(f.web.get(sessionId).status, f.web.get(sessionId).error ?? '').toBe('completed');
-    expect(f.web.get(sessionId).result.summary).toEqual({ images: 1, videos: 0, retainedOriginals: 0, retainedAttachments: 0, quarantined: 1 });
-    expect(f.ingest.getJob(1).status).toBe('ingested');
-    const move = f.db.prepare('SELECT * FROM local_review_web_file_actions').get()!;
-    expect(move.state).toBe('moved'); expect((await fs.stat(String(move.quarantine_path))).size).toBe(0);
-    const before = f.db.prepare('SELECT * FROM local_ingest_jobs').get();
-    expect((await f.confirm(sessionId)).status).toBe(202); expect(f.db.prepare('SELECT * FROM local_ingest_jobs').get()).toEqual(before);
-    expect(f.db.prepare('SELECT COUNT(*) n FROM local_ingest_jobs').get()!.n).toBe(1);
-    expect(f.db.prepare('SELECT claimed_by,attempt_count FROM archive_catalog_download_tasks').get()).toEqual(history);
-    const receipt = f.web.get(sessionId).result, read = vi.spyOn(fs, 'lstat');
-    expect(f.restart().get(sessionId).result).toEqual(receipt); expect(f.web.get(sessionId).result).toEqual(receipt);
-    expect(read).not.toHaveBeenCalled();
-  });
+  it('blocks review execution while a gallery scan is running and completes on retry after the scan finishes', async () => {
+    const f = await setupAdmissionReviewFixture();
+    f.db
+      .prepare(`INSERT INTO scan_runs(started_at, status) VALUES ('2026-12-17T00:00:00.000Z', 'running')`)
+      .run();
 
-  it('recovers an intent whose rename completed before response/recording failed, without moving again', async () => {
-    const f = await fixture(), sessionId = await f.open(), original = fs.rename.bind(fs);
-    const rename = vi.spyOn(fs, 'rename').mockImplementationOnce(async (...args) => { await original(...args); throw new Error('after-rename simulated crash'); });
-    await f.confirm(sessionId); await f.web.wait(sessionId); expect(f.web.get(sessionId).status).toBe('failed');
-    expect(f.db.prepare('SELECT state FROM local_review_web_file_actions').get()!.state).toBe('intent'); rename.mockRestore();
-    const restarted = f.restart(); restarted.retry(sessionId, 'retry-1'); await restarted.wait(sessionId);
-    expect(restarted.get(sessionId).status, restarted.get(sessionId).error ?? '').toBe('completed');
-    expect(f.db.prepare('SELECT COUNT(*) n FROM local_review_web_file_actions').get()!.n).toBe(1);
-  });
+    expect((await f.confirm()).status).toBe(202);
+    await f.web.wait(f.sessionId);
+    expect(f.web.get(f.sessionId).status).toBe('failed');
+    expect(f.web.get(f.sessionId).error).toMatch(/扫描/);
+    expect(f.db.prepare('SELECT COUNT(*) AS n FROM local_review_web_file_actions').get()).toEqual({ n: 0 });
 
-  it('rejects changed contents after preview before any recoverable move', async () => {
-    const f = await fixture(), sessionId = await f.open(); await fs.writeFile(path.join(f.levelTwo, '坏图.jpg'), 'replacement');
-    await f.confirm(sessionId); await f.web.wait(sessionId);
-    expect(f.web.get(sessionId)).toMatchObject({ status: 'failed' }); expect(f.web.get(sessionId).error).toMatch(/变化/);
-    expect(f.db.prepare('SELECT COUNT(*) n FROM local_review_web_file_actions').get()!.n).toBe(0);
-    expect(f.ingest.getJob(1).status).toBe('awaiting_review');
-  });
-
-  it('blocks related acquisition claims and later retries the same immutable request', async () => {
-    const f = await fixture(), sessionId = await f.open(); f.db.exec("UPDATE archive_catalog_download_tasks SET status='downloading'");
-    await f.confirm(sessionId); await f.web.wait(sessionId); expect(f.web.get(sessionId).status).toBe('failed');
-    expect(f.db.prepare('SELECT COUNT(*) n FROM local_review_web_file_actions').get()!.n).toBe(0);
-    f.db.exec("UPDATE archive_catalog_download_tasks SET status='downloaded'"); f.web.retry(sessionId, 'retry-claim'); await f.web.wait(sessionId);
-    expect(f.web.get(sessionId).status, f.web.get(sessionId).error ?? '').toBe('completed');
-  });
-
-  it('does not auto-run a durable interrupted operation on reading status or constructing a service', async () => {
-    const f = await fixture(), sessionId = await f.open();
-    f.db.prepare("UPDATE local_review_web_sessions SET status='running',owner_pid=NULL WHERE id=?").run(sessionId);
-    const restarted = f.restart(); expect(restarted.get(sessionId).status).toBe('interrupted');
-    expect(f.ingest.getJob(1).status).toBe('awaiting_review'); expect(await fs.stat(path.join(f.levelTwo, '坏图.jpg'))).toBeTruthy();
-    expect(restarted.target({ kind: 'stage3', jobId: 1 }, 1).sessionId).toBe(sessionId);
-  });
-
-  it('requires separate file-removal confirmation and rejects foreign identities/arbitrary paths', async () => {
-    const f = await fixture(), sessionId = await f.open();
-    expect(() => f.web.target({ kind: 'stage3', jobId: 1 }, 2)).toThrow('不属于');
-    expect((await f.post(`/sessions/${sessionId}/execute`, { requestKey: 'bad', confirmed: true, note: 'precise',
-      choices: [{ relativePath: '坏图.jpg', action: 'quarantine', reason: 'damaged' }] })).status).toBe(409);
-    expect((await f.confirm(sessionId, [{ relativePath: '../escape.jpg', action: 'quarantine', reason: 'damaged' }])).status).toBe(400);
-    expect((await f.confirm(sessionId, [{ relativePath: '正常 [1].jpg', action: 'quarantine', reason: 'damaged' }])).status).toBe(409);
-    expect(f.web.get(sessionId).status).toBe('ready');
-  });
-
-  it('preserves original confirmed choices across failure and refuses replacement', async () => {
-    const f = await fixture(), sessionId = await f.open(); f.failIndex(); await f.confirm(sessionId); await f.web.wait(sessionId);
-    expect(f.web.get(sessionId).status).toBe('failed');
-    const row = f.db.prepare('SELECT choices_json,recovery_json FROM local_review_web_sessions WHERE id=?').get(sessionId)!;
-    expect((await f.post(`/sessions/${sessionId}/execute`, { requestKey: 'different', confirmed: true, note: 'different', choices: [] })).status).toBe(409);
-    f.web.retry(sessionId, 'original-retry'); await f.web.wait(sessionId);
-    expect(f.web.get(sessionId).status, f.web.get(sessionId).error ?? '').toBe('completed');
-    expect(f.db.prepare('SELECT choices_json,recovery_json FROM local_review_web_sessions WHERE id=?').get(sessionId)).toEqual(row);
-  });
-
-  it('retains a PDF without counting it as image while a genuine WebP remains ordinary media', async () => {
-    const webp = await sharp(await jpeg()).webp().toBuffer();
-    const f = await fixture({ '附件.pdf': Buffer.from('%PDF-1.4\nsynthetic\n%%EOF'), '正常.webp': webp }), sessionId = await f.open();
-    expect(f.web.files(sessionId).items.find(file => file.relativePath === '正常.webp')).toMatchObject({ issue: null, allowedActions: [] });
-    await f.confirm(sessionId, [{ relativePath: '附件.pdf', action: 'retain_attachment', reason: 'attachment' }]); await f.web.wait(sessionId);
-    expect(f.web.get(sessionId).status, f.web.get(sessionId).error ?? '').toBe('completed');
-    expect(f.ingest.getJob(1).summary!.imageCount).toBe(2);
-    expect(f.web.get(sessionId).result.summary).toEqual({ images: 2, videos: 0, retainedOriginals: 0, retainedAttachments: 1, quarantined: 0 });
-    expect(await fs.readFile(path.join(f.ingest.getJob(1).targetPath!, RETAINED_ORIGINALS_DIRECTORY, '附件.pdf'))).toEqual(f.members['附件.pdf' as keyof typeof f.members]);
-  });
-
-  it('retains only a decoder-proven JPEG pixel limit without changing decoder limits', async () => {
-    const large = Buffer.from(await jpeg());
-    for (let offset = 2; offset < large.length - 9;) {
-      const marker = large[offset + 1], size = large.readUInt16BE(offset + 2);
-      if ([0xc0, 0xc1, 0xc2].includes(marker)) { large.writeUInt16BE(32768, offset + 5); large.writeUInt16BE(32768, offset + 7); break; }
-      offset += 2 + size;
-    }
-    await expect(sharp(large).metadata()).rejects.toThrow('pixel limit');
-    const f = await fixture({ '超限.jpeg': large }), sessionId = await f.open();
-    expect(f.web.files(sessionId, { issuesOnly: true }).items).toMatchObject([{ issue: 'pixel_limit', suggestedAction: 'retain_original' }]);
-    await f.confirm(sessionId, [{ relativePath: '超限.jpeg', action: 'retain_original', reason: 'pixel_limit' }]); await f.web.wait(sessionId);
-    expect(f.web.get(sessionId).status, f.web.get(sessionId).error ?? '').toBe('completed');
-    const filename = path.join(f.ingest.getJob(1).targetPath!, RETAINED_ORIGINALS_DIRECTORY, '超限.jpeg');
-    expect(await fs.readFile(filename)).toEqual(large); await expect(sharp(filename).metadata()).rejects.toThrow('pixel limit');
-    expect(f.web.get(sessionId).result.summary).toEqual({ images: 1, videos: 0, retainedOriginals: 1, retainedAttachments: 0, quarantined: 0 });
-  });
-
-  it('leaves an unapproved TXT/URL unchanged and never opens its contents as a URL', async () => {
-    const f = await fixture({ '坏图.jpg': Buffer.alloc(0), 'private-notes.txt': Buffer.from('https://invalid.example/not-ad'),
-      'keep.url': Buffer.from('[InternetShortcut]\nURL=https://invalid.example/keep'), 'approved.url': Buffer.from('[InternetShortcut]\nURL=https://invalid.example/ad') }), sessionId = await f.open();
-    expect(f.web.files(sessionId, { issuesOnly: true }).total).toBe(4);
-    expect(await fs.readFile(path.join(f.levelTwo, 'private-notes.txt'), 'utf8')).toContain('not-ad');
-    expect(f.web.get(sessionId).confirmed).toBe(false);
-    await f.confirm(sessionId, [{ relativePath: '坏图.jpg', action: 'quarantine', reason: 'damaged' },
-      { relativePath: 'approved.url', action: 'quarantine', reason: 'advertisement' }]); await f.web.wait(sessionId);
-    expect(f.web.get(sessionId).status, f.web.get(sessionId).error ?? '').toBe('completed');
-    const job = f.ingest.getJob(1);
-    expect(job.summary).toMatchObject({ imageCount: 1, retainedAttachmentCount: 2, retainedOriginalCount: 0 });
-    expect(f.web.get(sessionId).result.summary).toEqual({ images: 1, videos: 0, retainedOriginals: 0, retainedAttachments: 2, quarantined: 2 });
-    expect(await fs.readFile(path.join(job.targetPath!, RETAINED_ORIGINALS_DIRECTORY, 'private-notes.txt'), 'utf8')).toContain('not-ad');
-    expect(await fs.readFile(path.join(job.targetPath!, RETAINED_ORIGINALS_DIRECTORY, 'keep.url'), 'utf8')).toContain('/keep');
-    const ad = f.db.prepare('SELECT quarantine_path,state FROM local_review_web_file_actions WHERE relative_path=?').get('approved.url')!;
-    expect(ad.state).toBe('moved'); expect(await fs.readFile(String(ad.quarantine_path), 'utf8')).toContain('/ad');
-  });
-
-  it('paginates inspected facts without additional archive listings or file reads', async () => {
-    const f = await fixture(), sessionId = await f.open();
-    const read = vi.spyOn(fs, 'lstat');
-    expect(f.web.files(sessionId, { limit: 1, page: 1 }).items).toHaveLength(1);
-    expect(f.web.files(sessionId, { limit: 1, page: 2 }).items).toHaveLength(1);
-    f.web.get(sessionId); expect(read).not.toHaveBeenCalled();
+    f.db
+      .prepare(`UPDATE scan_runs SET status = 'completed', finished_at = '2026-12-17T00:01:00.000Z' WHERE status = 'running'`)
+      .run();
+    f.web.retry(f.sessionId, 'retry-after-scan');
+    await f.web.wait(f.sessionId);
+    expect(f.web.get(f.sessionId).status, f.web.get(f.sessionId).error ?? '').toBe('completed');
+    expect(f.db.prepare("SELECT state FROM local_review_web_file_actions WHERE relative_path = '坏图.jpg'").get()).toEqual({
+      state: 'moved'
+    });
   });
 });

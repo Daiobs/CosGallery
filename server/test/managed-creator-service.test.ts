@@ -35,23 +35,15 @@ describe('managed creator canonical ownership', () => {
     expect(query.getCreatorDetail(creator.id)?.sources.some(s=>s.source==='hentaiclub')).toBe(true);
     expect(rows('archive_catalog_creator_sources')+rows('archive_catalog_creator_aliases')).toBe(before);
   });
-  it('splits absent sources by current check state before pagination without changing history', () => {
+  it('filters creators cleanly by hasSource without depending on legacy metadata_tasks', () => {
     const untouched=service.create({name:'Unchecked'});
     const absent=service.create({name:'Not found'});
     const sourced=service.create({name:'With source'});
     importSource('With source');
-    for (const id of [absent.id,sourced.id]) db.prepare(`INSERT INTO archive_catalog_metadata_tasks(creator_id,source,status) VALUES(?,'costuan','not_found')`).run(id);
-    for (const status of ['pending','claimed','failed','completed','cancelled']) {
-      const creator=service.create({name:status});
-      db.prepare(`INSERT INTO archive_catalog_metadata_tasks(creator_id,source,status) VALUES(?,'costuan',?)`).run(creator.id,status);
-    }
-    const before=rows('archive_catalog_metadata_tasks')+rows('archive_catalog_creator_sources');
-    expect(query.listCreators({page:1,limit:1,hasSource:'no-unchecked'}).items.map(c=>c.id)).toEqual([untouched.id]);
-    expect(query.listCreators({page:1,limit:1,hasSource:'no-not-found'}).items.map(c=>c.id)).toEqual([absent.id]);
-    expect(query.listCreators({page:2,limit:1,hasSource:'no-not-found'}).items).toEqual([]);
-    expect(query.listCreators({page:1,limit:50,hasSource:'no'}).total).toBe(7);
+    const before=rows('archive_catalog_creator_sources');
+    expect(query.listCreators({page:1,limit:50,hasSource:'no'}).items.map(c=>c.id).sort((a,b)=>a-b)).toEqual([untouched.id, absent.id].sort((a,b)=>a-b));
     expect(query.listCreators({page:1,limit:50,hasSource:'yes'}).items.map(c=>c.id)).toEqual([sourced.id]);
-    expect(rows('archive_catalog_metadata_tasks')+rows('archive_catalog_creator_sources')).toBe(before);
+    expect(rows('archive_catalog_creator_sources')).toBe(before);
   });
   it('never stores collection title fragments as Costuan aliases while retaining real alternate names', () => {
     const creator=service.create({name:'菌烨tako'});

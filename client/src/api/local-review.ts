@@ -1,5 +1,5 @@
 import { requestJson } from './http';
-export type LocalReviewTarget = { kind: 'stage3'; jobId: number } | { kind: 'admission'; planId: string; itemKey: string };
+export type LocalReviewTarget = { kind: 'admission'; planId: string; itemKey: string };
 export type LocalReviewAction = 'retain_original' | 'retain_attachment' | 'quarantine';
 export type LocalReviewReason = 'pixel_limit' | 'decode_failed' | 'attachment' | 'damaged' | 'advertisement';
 export interface LocalReviewChoice { relativePath: string; action: LocalReviewAction; reason: LocalReviewReason }
@@ -29,16 +29,19 @@ export interface LocalReviewSession {
   inputRootMissing?: boolean;
   acknowledgedMissingApprovedAds?: string[];
   continuation?: { totalItems: number; completedItems: number; pendingItems: number };
-  result: { completed: boolean; message: string; jobId?: number; planId?: string;
+  result: { completed: boolean; message: string; planId?: string;
     summary?: { images: number; videos: number; retainedOriginals: number; retainedAttachments: number; quarantined: number };
   } | null;
 }
 const root = '/api/admin/local-review';
 const send = <T>(path: string, input: unknown) => requestJson<T>(`${root}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) });
 export function fetchLocalReviewTarget(target: LocalReviewTarget, creatorId: number) {
-  const params = new URLSearchParams({ creatorId: String(creatorId), kind: target.kind });
-  if (target.kind === 'stage3') params.set('jobId', String(target.jobId));
-  else { params.set('planId', target.planId); params.set('itemKey', target.itemKey); }
+  const params = new URLSearchParams({
+    creatorId: String(creatorId),
+    kind: target.kind,
+    planId: target.planId,
+    itemKey: target.itemKey
+  });
   return requestJson<LocalReviewEligibility>(`${root}/target?${params}`);
 }
 export const createLocalReviewSession = (target: LocalReviewTarget, creatorId: number, requestKey: string) => send<{ sessionId: string; status: 'preparing' }>('/sessions', { target, creatorId, requestKey });

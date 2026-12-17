@@ -14,12 +14,14 @@ const files:LocalReviewFile[]=[
   {relativePath:'可展示.webp',size:3000,kind:'image',issue:null,allowedActions:[],suggestedAction:null},
   {relativePath:'广告候选.txt',size:45,kind:'other',issue:'advertisement_candidate',allowedActions:['quarantine'],suggestedAction:null}
 ];
-const session=(status:LocalReviewSession['status']='ready'):LocalReviewSession=>({sessionId:'review-synthetic',creatorId:17,target:{kind:'stage3',jobId:9},title:'本项中文作品',status,totalFiles:3050,issueCount:4,error:null,result:null,confirmed:!['ready','preparing'].includes(status),choices:[],phase:status,message:'仅当前项目',completedFileActions:0,fileActionCount:0});
+const defaultTarget = { kind: 'admission' as const, planId: 'plan-default', itemKey: 'item-default' };
+const defaultEntry = '/local-review?kind=admission&planId=plan-default&itemKey=item-default&creatorId=17';
+const session=(status:LocalReviewSession['status']='ready'):LocalReviewSession=>({sessionId:'review-synthetic',creatorId:17,target:defaultTarget,title:'本项中文作品',status,totalFiles:3050,issueCount:4,error:null,result:null,confirmed:!['ready','preparing'].includes(status),choices:[],phase:status,message:'仅当前项目',completedFileActions:0,fileActionCount:0});
 const button=(wrapper:ReturnType<typeof mount>,text:string)=>wrapper.findAll('button').find(b=>b.text()===text)!;
-async function render(query='&session=review-synthetic',entry='/local-review?kind=stage3&jobId=9&creatorId=17'){const router=createRouter({history:createMemoryHistory(),routes:[{path:'/local-review',name:'local-review',component:LocalReviewView},{path:'/archive-catalog',component:{template:'<p>账本</p>'}},{path:'/creator-admission/costuan',name:'costuan-admission',component:{template:'<p>Costuan入库</p>'}},{path:'/local-admission/:creatorId',name:'local-admission',component:{template:'<p>接纳</p>'}},{path:'/creator-admission/local',name:'local-admission-workspace',component:{template:'<p>多博主接纳</p>'}}]});await router.push(`${entry}${query}`);const wrapper=mount({components:{RouterView},template:'<RouterView v-slot="{Component,route}"><KeepAlive><component :is="Component" :key="[route.name,route.query.kind,route.query.creatorId,route.query.jobId,route.query.planId,route.query.itemKey].join()" /></KeepAlive></RouterView>'},{global:{plugins:[router]}});await flushPromises();return {wrapper,router};}
+async function render(query='&session=review-synthetic',entry=defaultEntry){const router=createRouter({history:createMemoryHistory(),routes:[{path:'/local-review',name:'local-review',component:LocalReviewView},{path:'/archive-catalog',component:{template:'<p>账本</p>'}},{path:'/local-admission/:creatorId',name:'local-admission',component:{template:'<p>接纳</p>'}},{path:'/creator-admission/local',name:'local-admission-workspace',component:{template:'<p>多博主接纳</p>'}}]});await router.push(`${entry}${query}`);const wrapper=mount({components:{RouterView},template:'<RouterView v-slot="{Component,route}"><KeepAlive><component :is="Component" :key="[route.name,route.query.kind,route.query.creatorId,route.query.planId,route.query.itemKey].join()" /></KeepAlive></RouterView>'},{global:{plugins:[router]}});await flushPromises();return {wrapper,router};}
 describe('scoped review UI invokes original task instead of asking for JSON',()=>{
   enableAutoUnmount(afterEach);
-  beforeEach(()=>{vi.resetAllMocks();localStorage.clear();vi.useRealTimers();vi.mocked(api.fetchLocalReviewTarget).mockResolvedValue({target:{kind:'stage3',jobId:9},creatorId:17,title:'本项中文作品',eligible:true,reason:'媒体审核暂停',sessionId:null});vi.mocked(api.createLocalReviewSession).mockResolvedValue({sessionId:'review-synthetic',status:'preparing'});vi.mocked(api.fetchLocalReviewSession).mockResolvedValue(session());vi.mocked(api.fetchLocalReviewFiles).mockResolvedValue({items:files,total:104,page:1,limit:50});vi.mocked(api.executeLocalReview).mockResolvedValue(session('submitted'));});
+  beforeEach(()=>{vi.resetAllMocks();localStorage.clear();vi.useRealTimers();vi.mocked(api.fetchLocalReviewTarget).mockResolvedValue({target:defaultTarget,creatorId:17,title:'本项中文作品',eligible:true,reason:'媒体审核暂停',sessionId:null});vi.mocked(api.createLocalReviewSession).mockResolvedValue({sessionId:'review-synthetic',status:'preparing'});vi.mocked(api.fetchLocalReviewSession).mockResolvedValue(session());vi.mocked(api.fetchLocalReviewFiles).mockResolvedValue({items:files,total:104,page:1,limit:50});vi.mocked(api.executeLocalReview).mockResolvedValue(session('submitted'));});
   afterEach(()=>vi.useRealTimers());
   it.each([
     ['inspecting', 'inspecting', '正在检查本项文件'],
@@ -55,10 +57,13 @@ describe('scoped review UI invokes original task instead of asking for JSON',()=
     expect(wrapper.text()).toContain('不能据此认定没有需处理文件');
     expect(api.executeLocalReview).not.toHaveBeenCalled();expect(api.retryLocalReview).not.toHaveBeenCalled();
   });
-  it('returns a Costuan review to its stage and exact job, without starting that job',async()=>{
-    const {wrapper}=await render();
-    expect(wrapper.get('header a').attributes('href')).toBe('/creator-admission/costuan?workspace=ingest&jobId=9&creatorId=17');
-    expect(api.createLocalReviewSession).not.toHaveBeenCalled();expect(api.executeLocalReview).not.toHaveBeenCalled();
+  it('rejects retired kind=stage3 query without calling the review API and links back to local admission workspace',async()=>{
+    const {wrapper}=await render('','/local-review?kind=stage3&jobId=9&creatorId=17');
+    expect(wrapper.text()).toContain('请从具体未完成项的“查看并处理”进入');
+    expect(wrapper.get('header a').attributes('href')).toBe('/creator-admission/local');
+    expect(api.fetchLocalReviewTarget).not.toHaveBeenCalled();
+    expect(api.createLocalReviewSession).not.toHaveBeenCalled();
+    expect(api.executeLocalReview).not.toHaveBeenCalled();
   });
   it('returns an admission review to its original collection without confusing it with a Costuan job',async()=>{
     const target={kind:'admission' as const,planId:'original-plan',itemKey:'one'};
@@ -68,35 +73,35 @@ describe('scoped review UI invokes original task instead of asking for JSON',()=
     expect(wrapper.get('header a').attributes('href')).toBe('/creator-admission/local?collection=original-collection');
     expect(wrapper.text()).toContain('本地目录接纳原计划审核');expect(api.executeLocalReview).not.toHaveBeenCalled();
   });
-  it('preserves unsent review choices when visiting Costuan and does not consume its query',async()=>{
+  it('preserves unsent review choices when visiting another route and does not consume its query',async()=>{
     const {wrapper,router}=await render();
     await wrapper.findAll('tbody tr')[0]!.get('select').setValue('retain_original');
     const reads=vi.mocked(api.fetchLocalReviewTarget).mock.calls.length;
-    await router.push('/creator-admission/costuan?workspace=ingest&jobId=99&creatorId=88');await flushPromises();
-    expect(wrapper.text()).toBe('Costuan入库');expect(api.fetchLocalReviewTarget).toHaveBeenCalledTimes(reads);
-    await router.push('/local-review?kind=stage3&jobId=9&creatorId=17&session=review-synthetic');await flushPromises();
+    await router.push('/creator-admission/local?collection=other');await flushPromises();
+    expect(wrapper.text()).toBe('多博主接纳');expect(api.fetchLocalReviewTarget).toHaveBeenCalledTimes(reads);
+    await router.push(`${defaultEntry}&session=review-synthetic`);await flushPromises();
     expect(wrapper.findAll('tbody tr')[0]!.get('select').element.value).toBe('retain_original');
     expect(api.fetchLocalReviewTarget).toHaveBeenCalledTimes(reads);expect(api.executeLocalReview).not.toHaveBeenCalled();
   });
-  it('stops review polling offscreen and restores current job progress without repeating a write',async()=>{
+  it('stops review polling offscreen and restores current plan progress without repeating a write',async()=>{
     vi.useFakeTimers();vi.mocked(api.fetchLocalReviewSession).mockResolvedValue(session('running'));
     const {wrapper,router}=await render();
-    await router.push('/creator-admission/costuan?workspace=ingest');await flushPromises();
+    await router.push('/creator-admission/local');await flushPromises();
     const reads=vi.mocked(api.fetchLocalReviewSession).mock.calls.length;
     await vi.advanceTimersByTimeAsync(8000);expect(api.fetchLocalReviewSession).toHaveBeenCalledTimes(reads);
     vi.mocked(api.fetchLocalReviewSession).mockResolvedValue(session('completed'));
-    await router.push('/local-review?kind=stage3&jobId=9&creatorId=17&session=review-synthetic');await flushPromises();
+    await router.push(`${defaultEntry}&session=review-synthetic`);await flushPromises();
     expect(api.fetchLocalReviewSession).toHaveBeenCalledTimes(reads+1);expect(wrapper.text()).toContain('原任务处理完成');
     expect(api.executeLocalReview).not.toHaveBeenCalled();expect(api.retryLocalReview).not.toHaveBeenCalled();
   });
   it('restores a late inspect receipt to the review URL on return without starting a second inspection',async()=>{
     let finish!:(value:{sessionId:string;status:LocalReviewSession['status']})=>void;
     vi.mocked(api.createLocalReviewSession).mockReturnValue(new Promise(resolve=>{finish=resolve;}));
-    const entry='/local-review?kind=stage3&jobId=9&creatorId=17&returnTo=%2Flibrary#review';
+    const entry=`${defaultEntry}&returnTo=%2Flibrary#review`;
     const {wrapper,router}=await render('',entry);await wrapper.get('[data-test=review-inspect]').trigger('click');
-    await router.push('/creator-admission/costuan?workspace=ingest');await flushPromises();
+    await router.push('/creator-admission/local');await flushPromises();
     finish({sessionId:'review-synthetic',status:'ready'});await flushPromises();
-    expect(router.currentRoute.value.fullPath).toBe('/creator-admission/costuan?workspace=ingest');
+    expect(router.currentRoute.value.fullPath).toBe('/creator-admission/local');
     await router.push(entry);await flushPromises();
     expect(router.currentRoute.value.query.session).toBe('review-synthetic');expect(wrapper.text()).toContain('审核预览 · 未执行');
     expect(router.currentRoute.value.query.returnTo).toBe('/library');expect(router.currentRoute.value.hash).toBe('#review');
@@ -114,18 +119,18 @@ describe('scoped review UI invokes original task instead of asking for JSON',()=
     for(const link of links)expect(link.attributes('href')).toBe('/local-admission/17?batch=saved+plan');
     expect(api.executeLocalReview).not.toHaveBeenCalled();
   });
-  it('initially checks eligibility only; an explicit action starts scoped inspection, not recovery',async()=>{const {wrapper}=await render('');expect(api.fetchLocalReviewTarget).toHaveBeenCalledWith({kind:'stage3',jobId:9},17);expect(api.createLocalReviewSession).not.toHaveBeenCalled();expect(api.executeLocalReview).not.toHaveBeenCalled();await wrapper.get('[data-test=review-inspect]').trigger('click');await flushPromises();expect(api.createLocalReviewSession).toHaveBeenCalledWith({kind:'stage3',jobId:9},17,expect.any(String));expect(api.fetchLocalReviewFiles).toHaveBeenCalledWith('review-synthetic',1,true);expect(api.executeLocalReview).not.toHaveBeenCalled();});
-  it('shows unsupported original-task conditions and offers no generic approval or inspection',async()=>{vi.mocked(api.fetchLocalReviewTarget).mockResolvedValue({target:{kind:'stage3',jobId:9},creatorId:17,title:'已完成作品',eligible:false,reason:'当前任务已经完成，不支持修改已完成文件',sessionId:null});const {wrapper}=await render('');expect(wrapper.text()).toContain('不支持修改已完成文件');expect(wrapper.find('[data-test=review-inspect]').exists()).toBe(false);expect(api.createLocalReviewSession).not.toHaveBeenCalled();});
+  it('initially checks eligibility only; an explicit action starts scoped inspection, not recovery',async()=>{const {wrapper}=await render('');expect(api.fetchLocalReviewTarget).toHaveBeenCalledWith(defaultTarget,17);expect(api.createLocalReviewSession).not.toHaveBeenCalled();expect(api.executeLocalReview).not.toHaveBeenCalled();await wrapper.get('[data-test=review-inspect]').trigger('click');await flushPromises();expect(api.createLocalReviewSession).toHaveBeenCalledWith(defaultTarget,17,expect.any(String));expect(api.fetchLocalReviewFiles).toHaveBeenCalledWith('review-synthetic',1,true);expect(api.executeLocalReview).not.toHaveBeenCalled();});
+  it('shows unsupported original-task conditions and offers no generic approval or inspection',async()=>{vi.mocked(api.fetchLocalReviewTarget).mockResolvedValue({target:defaultTarget,creatorId:17,title:'已完成作品',eligible:false,reason:'当前任务已经完成，不支持修改已完成文件',sessionId:null});const {wrapper}=await render('');expect(wrapper.text()).toContain('不支持修改已完成文件');expect(wrapper.find('[data-test=review-inspect]').exists()).toBe(false);expect(api.createLocalReviewSession).not.toHaveBeenCalled();});
   it('keeps every suggestion unapproved, excludes normal WebP and requires separate recovery-move approval',async()=>{const {wrapper}=await render();expect(wrapper.text()).toContain('保留原件后不作为普通图片展示');expect(wrapper.text()).toContain('附件保留，不计入图片数');const rows=wrapper.findAll('tbody tr');expect(rows[3]?.find('select').exists()).toBe(false);await rows[0]!.get('select').setValue('retain_original');await rows[1]!.get('select').setValue('retain_attachment');await rows[2]!.get('select').setValue('quarantine');await wrapper.get('[data-test=review-confirm]').trigger('click');const dialog=wrapper.get('[role=dialog]');await dialog.findAll('input')[0]!.setValue(true);expect(dialog.get('[data-test=review-execute]').attributes('disabled')).toBeDefined();await dialog.findAll('input')[1]!.setValue(true);await dialog.get('[data-test=review-execute]').trigger('click');await flushPromises();expect(api.executeLocalReview).toHaveBeenCalledTimes(1);const payload=vi.mocked(api.executeLocalReview).mock.calls[0]![1];expect(payload.choices).toEqual([{relativePath:'中文 空格/超限.jpg',action:'retain_original',reason:'pixel_limit'},{relativePath:'说明.pdf',action:'retain_attachment',reason:'attachment'},{relativePath:'明确损坏.jpg',action:'quarantine',reason:'damaged'}]);expect(payload.quarantineConfirmed).toBe(true);expect(payload.choices.some(choice=>choice.relativePath==='广告候选.txt')).toBe(false);});
   it('paginates files on demand while keeping choices from another page',async()=>{const {wrapper}=await render();await wrapper.findAll('tbody tr')[0]!.get('select').setValue('retain_original');vi.mocked(api.fetchLocalReviewFiles).mockResolvedValue({items:[{...files[2]!,relativePath:'第二页.jpg'}],total:104,page:2,limit:50});await button(wrapper,'下一页文件').trigger('click');await flushPromises();expect(api.fetchLocalReviewFiles).toHaveBeenLastCalledWith('review-synthetic',2,true);await wrapper.get('tbody select').setValue('quarantine');expect(wrapper.text()).toContain('本次已选择 2 个文件');expect(wrapper.findAll('tbody tr')).toHaveLength(1);});
   it('restores the exact immutable execution choices and request key after response loss',async()=>{vi.mocked(api.executeLocalReview).mockRejectedValueOnce(new Error('response lost'));const {wrapper}=await render();await wrapper.findAll('tbody tr')[0]!.get('select').setValue('retain_original');await wrapper.get('[data-test=review-confirm]').trigger('click');await wrapper.get('[role=dialog] input').setValue(true);await wrapper.get('[data-test=review-execute]').trigger('click');await flushPromises();const original=JSON.parse(JSON.stringify(vi.mocked(api.executeLocalReview).mock.calls[0]![1]));wrapper.unmount();const returned=await render();expect(returned.wrapper.text()).toContain('提交回执未确认');await returned.wrapper.get('[data-test=review-confirm]').trigger('click');await returned.wrapper.get('[role=dialog] input').setValue(true);await returned.wrapper.get('[data-test=review-execute]').trigger('click');await flushPromises();expect(vi.mocked(api.executeLocalReview).mock.calls[1]![1]).toEqual(original);});
   it('stops polling after completion and does not replay confirmed choices',async()=>{vi.useFakeTimers();vi.mocked(api.fetchLocalReviewSession).mockResolvedValueOnce(session('running')).mockResolvedValue(session('completed'));const {wrapper}=await render();await vi.advanceTimersByTimeAsync(2500);await flushPromises();expect(wrapper.text()).toContain('原任务处理完成');const calls=vi.mocked(api.fetchLocalReviewSession).mock.calls.length;await vi.advanceTimersByTimeAsync(15000);expect(api.fetchLocalReviewSession).toHaveBeenCalledTimes(calls);expect(api.executeLocalReview).not.toHaveBeenCalled();expect(api.retryLocalReview).not.toHaveBeenCalled();});
   it('stops active polling on unmount and refuses a session belonging to another creator',async()=>{vi.useFakeTimers();vi.mocked(api.fetchLocalReviewSession).mockResolvedValue(session('running'));const {wrapper}=await render();wrapper.unmount();await vi.advanceTimersByTimeAsync(10000);expect(api.fetchLocalReviewSession).toHaveBeenCalledTimes(1);vi.mocked(api.fetchLocalReviewSession).mockResolvedValue({...session(),creatorId:88});const returned=await render();expect(returned.wrapper.text()).toContain('不属于当前博主');expect(returned.wrapper.find('[data-test=review-confirm]').exists()).toBe(false);});
-  it('does not mix one task title with another same-creator task review session',async()=>{vi.mocked(api.fetchLocalReviewSession).mockResolvedValue({...session(),target:{kind:'stage3',jobId:99}});const {wrapper}=await render();expect(wrapper.text()).toContain('不属于当前选择的任务');expect(wrapper.find('[data-test=review-confirm]').exists()).toBe(false);expect(api.fetchLocalReviewFiles).not.toHaveBeenCalled();});
+  it('does not mix one task title with another same-creator task review session',async()=>{vi.mocked(api.fetchLocalReviewSession).mockResolvedValue({...session(),target:{kind:'admission',planId:'other-plan',itemKey:'other-item'}});const {wrapper}=await render();expect(wrapper.text()).toContain('不属于当前选择的任务');expect(wrapper.find('[data-test=review-confirm]').exists()).toBe(false);expect(api.fetchLocalReviewFiles).not.toHaveBeenCalled();});
   it('permits ordinary supported WebP to continue without inventing an exceptional approval',async()=>{vi.mocked(api.fetchLocalReviewSession).mockResolvedValue({...session(),issueCount:0});vi.mocked(api.fetchLocalReviewFiles).mockResolvedValue({items:[],total:0,page:1,limit:50});const {wrapper}=await render();expect(wrapper.get('[data-test=review-confirm]').attributes('disabled')).toBeUndefined();await wrapper.get('[data-test=review-confirm]').trigger('click');await wrapper.get('[role=dialog] input').setValue(true);await wrapper.get('[data-test=review-execute]').trigger('click');await flushPromises();expect(vi.mocked(api.executeLocalReview).mock.calls[0]![1].choices).toEqual([]);});
   it('offers explicit original-session retry if evidence inspection was interrupted before any confirmation',async()=>{vi.mocked(api.fetchLocalReviewSession).mockResolvedValue({...session('interrupted'),confirmed:false});vi.mocked(api.retryLocalReview).mockResolvedValue(session('preparing'));const {wrapper}=await render();await button(wrapper,'查看并重试原处置与恢复').trigger('click');await button(wrapper,'确认重试这个原操作').trigger('click');await flushPromises();expect(api.retryLocalReview).toHaveBeenCalledWith('review-synthetic',expect.any(String));expect(api.createLocalReviewSession).not.toHaveBeenCalled();expect(api.executeLocalReview).not.toHaveBeenCalled();});
   it('shows persisted indexed-media counts separately from retained originals and attachments',async()=>{
-    vi.mocked(api.fetchLocalReviewSession).mockResolvedValue({...session('completed'),result:{completed:true,message:'原任务完成',jobId:9,summary:{images:2,videos:1,retainedOriginals:1,retainedAttachments:3,quarantined:1}}});
+    vi.mocked(api.fetchLocalReviewSession).mockResolvedValue({...session('completed'),result:{completed:true,message:'原任务完成',planId:'plan-default',summary:{images:2,videos:1,retainedOriginals:1,retainedAttachments:3,quarantined:1}}});
     const {wrapper}=await render();const result=wrapper.get('[aria-label="实际媒体与保留文件结果"]');
     expect(result.text()).toContain('图库展示：2 张图片 · 1 个视频');expect(result.text()).toContain('1 个未支持原件 · 3 个附件');expect(result.text()).toContain('可恢复移出 1 个明确文件');expect(result.text()).toContain('不计入上述展示媒体');expect(api.executeLocalReview).not.toHaveBeenCalled();
   });

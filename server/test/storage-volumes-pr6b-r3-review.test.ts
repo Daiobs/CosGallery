@@ -323,7 +323,7 @@ describe.sequential('Wave 6 PR #6B third review: R3-01..R3-04 targeted counter-e
     expect(snapshotVolBLedger()).toEqual(volBBefore);
   });
 
-  it('R3-01b: real HTTP POST /api/archive-bridge/metadata-tasks/finalize-selected rejects disabled Vol B with HTTP 409 VOLUME_DISABLED and zero DB mutation', async () => {
+  it('R3-01b: retired HTTP POST /api/archive-bridge/metadata-tasks/finalize-selected returns 404 and pipeline rejects disabled Vol B with VOLUME_DISABLED and zero DB mutation', async () => {
     const env = await initTwoVolumeEnv();
 
     await writeJpeg(env.dirs.GALLERY_ROOT, 'CreatorHttpA/NO.001 A/01.jpg', tinyJpegA);
@@ -342,7 +342,7 @@ describe.sequential('Wave 6 PR #6B third review: R3-01..R3-04 targeted counter-e
     await catalogService.reconcileLocalRoot(env.dirs.VOL2_ROOT, undefined, { volumeId: 2 });
     const metaService = new env.ArchiveMetadataTaskService(env.conn);
 
-    // Disable mounted Volume B before finalize-selected arrives over HTTP.
+    // Disable mounted Volume B before refresh / retired finalize-selected arrives.
     env.conn.prepare('UPDATE storage_volumes SET is_enabled = 0 WHERE id = 2').run();
     env.storageService.refreshAvailability();
 
@@ -367,8 +367,12 @@ describe.sequential('Wave 6 PR #6B third review: R3-01..R3-04 targeted counter-e
       }
     );
 
-    expect(res.status, JSON.stringify(res.body)).toBe(409);
-    expect(res.body.code).toBe('VOLUME_DISABLED');
+    expect(res.status, JSON.stringify(res.body)).toBe(404);
+    await expect(
+      new env.ArchiveCatalogPipelineService(env.conn).refreshAfterGalleryScan({
+        onlineVolumeIds: [2]
+      })
+    ).rejects.toMatchObject({ code: 'VOLUME_DISABLED', status: 409 });
     expect(
       env.conn.prepare('SELECT * FROM archive_catalog_local_creator_folders WHERE volume_id = 2 ORDER BY id ASC').all()
     ).toEqual(beforeFolders);
