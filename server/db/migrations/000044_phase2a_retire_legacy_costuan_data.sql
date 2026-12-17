@@ -95,6 +95,7 @@ WHERE substr(key, 1, length('archive.download-task.staged-at.')) = 'archive.down
    OR substr(key, 1, length('archive.metadata-task.context.')) = 'archive.metadata-task.context.'
    OR substr(key, 1, length('archive.metadata-check.request.')) = 'archive.metadata-check.request.'
    OR substr(key, 1, length('archive.costuan-directory-review.')) = 'archive.costuan-directory-review.'
+   OR substr(key, 1, length('archive.costuan-range-review.v1.')) = 'archive.costuan-range-review.v1.'
    OR key = 'local_ingest.allowlist';
 
 -- migrate:down

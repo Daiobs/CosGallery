@@ -163,18 +163,19 @@ describe('Phase 2A: Costuan data migration 000044 and surface retirement', () =>
               (402, 302, 601, 'auto', 201, NULL, 'EcyttDual/NO.001 Beta', '/gallery/EcyttDual/NO.001 Beta', 'NO.001 Beta', 1, 1, 0, 1024, 'matched', 'order', 1, ?)`
     ).run(NOW, NOW);
 
-    // Decisions across all kinds: Costuan accept_version, same_work, source_mapping, unique_name, null-source, and ecytt
+    // Decisions across all kinds: Costuan accept_version (active + already-revoked), same_work, source_mapping, unique_name, null-source, and ecytt
     db.prepare(
-      `INSERT INTO archive_catalog_work_decisions (id, decision_key, kind, work_id, local_work_id, source_work_id, reason, payload_json, state, created_at)
+      `INSERT INTO archive_catalog_work_decisions (id, decision_key, kind, work_id, local_work_id, source_work_id, reason, payload_json, state, created_at, revoked_at, revoked_reason)
        VALUES
-         (901, 'dec-c-accept', 'accept_version', 501, 401, 701, 'costuan accepted', '{}', 'active', ?),
-         (902, 'dec-c-same', 'same_work', 501, 401, 701, 'same work confirmed', '{}', 'active', ?),
-         (903, 'dec-c-map', 'source_mapping', 501, 401, 701, 'source mapping', '{}', 'active', ?),
-         (904, 'dec-c-uniq', 'unique_name', 501, 401, 701, 'unique name', '{}', 'active', ?),
-         (905, 'dec-null', 'same_work', 501, 401, NULL, 'local only decision', '{}', 'active', ?),
-         (906, 'dec-e-accept', 'accept_version', 601, 402, 801, 'ecytt accepted', '{}', 'active', ?),
-         (907, 'dec-e-bind', 'source_binding', 601, NULL, 801, 'ecytt bind', '{}', 'active', ?)`
-    ).run(NOW, NOW, NOW, NOW, NOW, NOW, NOW);
+         (901, 'dec-c-accept', 'accept_version', 501, 401, 701, 'costuan accepted', '{}', 'active', ?, NULL, NULL),
+         (902, 'dec-c-same', 'same_work', 501, 401, 701, 'same work confirmed', '{}', 'active', ?, NULL, NULL),
+         (903, 'dec-c-map', 'source_mapping', 501, 401, 701, 'source mapping', '{}', 'active', ?, NULL, NULL),
+         (904, 'dec-c-uniq', 'unique_name', 501, 401, 701, 'unique name', '{}', 'active', ?, NULL, NULL),
+         (905, 'dec-null', 'same_work', 501, 401, NULL, 'local only decision', '{}', 'active', ?, NULL, NULL),
+         (906, 'dec-e-accept', 'accept_version', 601, 402, 801, 'ecytt accepted', '{}', 'active', ?, NULL, NULL),
+         (907, 'dec-e-bind', 'source_binding', 601, NULL, 801, 'ecytt bind', '{}', 'active', ?, NULL, NULL),
+         (908, 'dec-c-accept-old-revoked', 'accept_version', 502, 401, 702, 'old costuan revoked', '{}', 'revoked', ?, '2026-08-01T00:00:00Z', 'Prior manual revoke')`
+    ).run(NOW, NOW, NOW, NOW, NOW, NOW, NOW, NOW);
 
     // Download & metadata tasks, local ingest jobs, file observations, source reuse, import runs
     db.prepare(
@@ -208,11 +209,11 @@ describe('Phase 2A: Costuan data migration 000044 and surface retirement', () =>
               (1402, 'hentaiclub', 'json', '/hc.json', 'sha-hc', ?, '{}')`
     ).run(NOW, NOW);
 
-    // Fulfillments + media_fulfillment_adjustments (both Costuan and Ecytt!)
+    // Fulfillments + media_fulfillment_adjustments (both Costuan and Ecytt, including stray task_id on surviving Ecytt row!)
     db.prepare(
       `INSERT INTO archive_catalog_local_fulfillments (id, decision_id, source_work_id, local_work_id, work_id, task_id, source_snapshot_json, local_snapshot_json, reason, state, created_at)
        VALUES (1501, 901, 701, 401, 501, 1101, '{}', '{}', 'costuan fulfilled', 'active', ?),
-              (1502, 906, 801, 402, 601, NULL, '{}', '{}', 'ecytt fulfilled', 'active', ?)`
+              (1502, 906, 801, 402, 601, 1101, '{}', '{}', 'ecytt fulfilled', 'active', ?)`
     ).run(NOW, NOW);
 
     db.prepare(
@@ -248,27 +249,35 @@ describe('Phase 2A: Costuan data migration 000044 and surface retirement', () =>
        VALUES ('plan-immutable-1', 'hash-plan-1', '{"creatorId":1,"items":["a"]}', ?, ?)`
     ).run(NOW, NOW);
 
-    // app_settings: legacy Costuan keys + wildcard trap key + protected keys
+    // app_settings: legacy Costuan keys + SQL LIKE wildcard traps (_ and %) + REAL protected production keys
     const insertSetting = db.prepare(`INSERT INTO app_settings (key, value) VALUES (?, ?)`);
     for (const [key, value] of [
       ['archive.download-task.staged-at.1101', '2026-09-01T00:00:00Z'],
       ['archive.metadata-task.context.1201', '{"round":"r1"}'],
       ['archive.metadata-check.request.r1', '{"ok":true}'],
       ['archive.costuan-directory-review.1', '{"note":"old"}'],
+      ['archive.costuan-range-review.v1.1.deadbeef', '{"note":"old-range"}'],
       ['local_ingest.allowlist', '["CostuanOnly"]'],
-      // Wildcard trap: LIKE 'archive.download-task.staged-at.%' would match '_' or '%' if misused,
-      // and a key without exact prefix must survive substr() matching:
-      ['archiveXdownload-taskXstaged-atX1', 'keep-me'],
-      ['archive_bridge.token_hash', 'protected-hash'],
-      ['archive_catalog.inbox_root', '/protected-inbox'],
-      ['archive_catalog.processing_root', '/protected-processing'],
-      ['archive_catalog.seven_zip_path', 'C:\\Program Files\\7-Zip\\7z.exe'],
-      ['archive_catalog.archive_password_dpapi', 'protected-dpapi'],
-      ['upstream_unpack.archive_passwords.v1', 'protected-vault'],
-      ['upstream_unpack.waiting_provenance.abc', '{"source":"ecytt"}'],
-      ['upstream_radar.cookie.ecytt', 'protected-cookie'],
-      ['companion.grant.xyz', 'protected-grant'],
-      ['gallery.scan_safety.ack.1', 'protected-ack']
+      // Real SQL LIKE wildcard traps: '_' and '%' must NOT match under substr() exact prefix checks
+      ['archive.download-task.staged-at_keep', 'keep-underscore'],
+      ['archive.metadata-task.context%keep', 'keep-percent'],
+      ['archive.costuan-directory-review_keep', 'keep-dir-underscore'],
+      // Actual protected production app_settings keys (Phase 2A hard red line)
+      ['local_ingest.settings', '{"libraryRoot":"/gallery","inboxRoot":"/inbox","processingRoot":"/processing"}'],
+      ['local_ingest.archive_password', '{"encrypted":true}'],
+      ['archive_bridge_token_sha256', 'protected-sha256'],
+      ['archive_bridge_token_meta_v1', '{"createdAt":"2026-09-01T00:00:00Z"}'],
+      ['companion_readonly_grants_v1', '[]'],
+      ['local-admission.waiting-root.v1', '/waiting'],
+      ['upstream_unpack.settings.v1', '{"unpackInboxRoot":"/unpack"}'],
+      ['upstream_unpack.passwords.v1', '{"entries":[]}'],
+      ['upstream_unpack.provenance.v1:abc', '{"source":"ecytt"}'],
+      ['scanner.acknowledged_scan.1', '{"ack":true}'],
+      ['auth.password_hash', 'protected-auth-hash'],
+      ['library.identity.v1', '{"libraryId":"lib-1"}'],
+      ['derivatives.storage_layout_version', '2'],
+      ['app.default_locale', 'zh'],
+      ['managed_creators.migration_000016', '{"version":1}']
     ]) {
       insertSetting.run(key, value);
     }
@@ -297,6 +306,10 @@ describe('Phase 2A: Costuan data migration 000044 and surface retirement', () =>
     expect(count(`SELECT COUNT(*) AS n FROM archive_catalog_creator_sources WHERE source = 'ecytt'`)).toBe(1);
     expect(count(`SELECT COUNT(*) AS n FROM archive_catalog_creator_sources WHERE source = 'hentaiclub'`)).toBe(1);
     expect(count(`SELECT COUNT(*) AS n FROM archive_catalog_local_fulfillments`)).toBe(1);
+    expect(migrated.prepare(`SELECT id, task_id FROM archive_catalog_local_fulfillments WHERE id = 1502`).get()).toEqual({
+      id: 1502,
+      task_id: null
+    });
     expect(count(`SELECT COUNT(*) AS n FROM media_fulfillment_adjustments`)).toBe(1);
     expect(count(`SELECT COUNT(*) AS n FROM archive_catalog_source_bindings`)).toBe(1);
 
@@ -346,13 +359,19 @@ describe('Phase 2A: Costuan data migration 000044 and surface retirement', () =>
     expect(decisions.get(905)).toMatchObject({ kind: 'same_work', source_work_id: null, state: 'active', revoked_reason: null });
     expect(decisions.get(906)).toMatchObject({ kind: 'accept_version', source_work_id: 801, state: 'active', revoked_reason: null });
     expect(decisions.get(907)).toMatchObject({ kind: 'source_binding', source_work_id: 801, state: 'active', revoked_reason: null });
+    expect(decisions.get(908)).toMatchObject({
+      kind: 'accept_version',
+      source_work_id: null,
+      state: 'revoked',
+      revoked_reason: 'Prior manual revoke'
+    });
 
     // Source evidence admission link preserved with source_work_id = NULL
     expect(
       migrated.prepare(`SELECT work_id, source_work_id, identity_decision_id FROM source_evidence_admission_links WHERE id = 1703`).get()
     ).toEqual({ work_id: 501, source_work_id: null, identity_decision_id: 902 });
 
-    // app_settings cleaned strictly, protected & wildcard-trap keys preserved
+    // app_settings cleaned strictly, protected & SQL LIKE wildcard-trap keys preserved
     const remainingKeys = (
       migrated.prepare(`SELECT key FROM app_settings ORDER BY key`).all() as Array<{ key: string }>
     ).map((row) => row.key);
@@ -360,19 +379,27 @@ describe('Phase 2A: Costuan data migration 000044 and surface retirement', () =>
     expect(remainingKeys).not.toContain('archive.metadata-task.context.1201');
     expect(remainingKeys).not.toContain('archive.metadata-check.request.r1');
     expect(remainingKeys).not.toContain('archive.costuan-directory-review.1');
+    expect(remainingKeys).not.toContain('archive.costuan-range-review.v1.1.deadbeef');
     expect(remainingKeys).not.toContain('local_ingest.allowlist');
     for (const preserved of [
-      'archiveXdownload-taskXstaged-atX1',
-      'archive_bridge.token_hash',
-      'archive_catalog.inbox_root',
-      'archive_catalog.processing_root',
-      'archive_catalog.seven_zip_path',
-      'archive_catalog.archive_password_dpapi',
-      'upstream_unpack.archive_passwords.v1',
-      'upstream_unpack.waiting_provenance.abc',
-      'upstream_radar.cookie.ecytt',
-      'companion.grant.xyz',
-      'gallery.scan_safety.ack.1'
+      'archive.download-task.staged-at_keep',
+      'archive.metadata-task.context%keep',
+      'archive.costuan-directory-review_keep',
+      'local_ingest.settings',
+      'local_ingest.archive_password',
+      'archive_bridge_token_sha256',
+      'archive_bridge_token_meta_v1',
+      'companion_readonly_grants_v1',
+      'local-admission.waiting-root.v1',
+      'upstream_unpack.settings.v1',
+      'upstream_unpack.passwords.v1',
+      'upstream_unpack.provenance.v1:abc',
+      'scanner.acknowledged_scan.1',
+      'auth.password_hash',
+      'library.identity.v1',
+      'derivatives.storage_layout_version',
+      'app.default_locale',
+      'managed_creators.migration_000016'
     ]) {
       expect(remainingKeys, preserved).toContain(preserved);
     }
@@ -437,66 +464,118 @@ describe('Phase 2A: Costuan data migration 000044 and surface retirement', () =>
     const bridgeHeaders = { 'x-cosgallery-bridge-token': token };
     const intentHeaders = { 'x-foldergram-intent': '1' };
 
-    // 1. CosGalleryUpstreamStager v0.2.0 preserved routes
+    // 1. All 6 CosGalleryUpstreamStager v0.2.0 preserved routes remain mounted and obey protocol
     const ping = await requestTestApp(app, 'GET', '/api/archive-bridge/ping', bridgeHeaders);
     expect(ping.status).toBe(200);
-    expect(ping.body.capabilities).toEqual({ upstreamStagingV1: true });
+    expect(ping.body).toEqual({
+      ok: true,
+      service: 'cosgallery-archive-bridge',
+      version: 4,
+      capabilities: { upstreamStagingV1: true }
+    });
 
     const upstreamSummary = await requestTestApp(app, 'GET', '/api/archive-bridge/upstream-staging/summary', bridgeHeaders);
     expect(upstreamSummary.status).toBe(200);
     expect(upstreamSummary.body).toHaveProperty('activeBatches');
 
-    // 2. All 12 legacy Costuan bridge routes + creator-sync bridge routes return 404
-    const retiredBridgeRoutes: Array<[string, string]> = [
-      ['GET', '/api/archive-bridge/metadata-tasks/pending'],
-      ['POST', '/api/archive-bridge/metadata-tasks/claim'],
-      ['POST', '/api/archive-bridge/metadata-tasks/1/complete'],
-      ['POST', '/api/archive-bridge/metadata-tasks/1/not-found'],
-      ['POST', '/api/archive-bridge/metadata-tasks/1/fail'],
-      ['POST', '/api/archive-bridge/metadata-tasks/1/source-evidence'],
-      ['GET', '/api/archive-bridge/download-tasks/pending'],
-      ['POST', '/api/archive-bridge/download-tasks/claim'],
-      ['POST', '/api/archive-bridge/download-tasks/1/progress'],
-      ['POST', '/api/archive-bridge/download-tasks/1/complete'],
-      ['POST', '/api/archive-bridge/download-tasks/1/fail'],
-      ['POST', '/api/archive-bridge/import'],
+    const upstreamClaim = await requestTestApp(app, 'POST', '/api/archive-bridge/upstream-staging/claim', bridgeHeaders, {
+      workerId: 'phase2a-stager'
+    });
+    expect(upstreamClaim.status).toBe(200);
+    expect(upstreamClaim.body).toEqual({ ok: true, claim: null });
+
+    // Route-scoped Zod/domain responses (code !== route-404) prove all remaining 3 upstream-staging routes stay mounted & wired
+    const deliveryCache = await requestTestApp(
+      app,
+      'POST',
+      '/api/archive-bridge/upstream-staging/subscriptions/999999/delivery-cache',
+      bridgeHeaders,
+      {}
+    );
+    expect(deliveryCache.status).toBe(400);
+    expect(deliveryCache.body).toMatchObject({ ok: false, code: 'INVALID_STAGING_INPUT' });
+
+    const saveIntent = await requestTestApp(
+      app,
+      'POST',
+      '/api/archive-bridge/upstream-staging/batches/nonexistent-batch/intent',
+      bridgeHeaders,
+      {}
+    );
+    expect(saveIntent.status).toBe(400);
+    expect(saveIntent.body).toMatchObject({ ok: false, code: 'INVALID_STAGING_INPUT' });
+
+    const batchStatus = await requestTestApp(
+      app,
+      'PATCH',
+      '/api/archive-bridge/upstream-staging/tasks/batch-status',
+      bridgeHeaders,
+      { workerId: 'phase2a-stager', updates: [] }
+    );
+    expect(batchStatus.status).toBe(400);
+    expect(batchStatus.body).toMatchObject({ ok: false, code: 'INVALID_STAGING_INPUT' });
+
+    // 2. All 12 ACTUAL retired legacy Costuan bridge routes + 6 creator-sync read routes return 404
+    const retiredBridgeRoutes: Array<[string, string, unknown?]> = [
+      ['GET', '/api/archive-bridge/creator-sync/roster'],
+      ['GET', '/api/archive-bridge/creator-sync/source-reuse'],
+      ['GET', '/api/archive-bridge/creator-sync/stats'],
       ['GET', '/api/archive-bridge/creator-sync/metadata-creators'],
-      ['GET', '/api/archive-bridge/creator-sync/download-creators']
+      ['GET', '/api/archive-bridge/download-creators'],
+      ['GET', '/api/archive-bridge/download-task-page?creatorId=1'],
+      ['POST', '/api/archive-bridge/creator-sync/checks', { creatorIds: [1], requestId: 'r1' }],
+      ['GET', '/api/archive-bridge/metadata-tasks'],
+      ['POST', '/api/archive-bridge/metadata-tasks/claim', { workerId: 'w', taskIds: [1] }],
+      ['PATCH', '/api/archive-bridge/metadata-tasks/1', { workerId: 'w', status: 'failed' }],
+      ['POST', '/api/archive-bridge/metadata-tasks/1/source-evidence', { workerId: 'w' }],
+      ['POST', '/api/archive-bridge/metadata-tasks/1/validate-source', { workerId: 'w' }],
+      ['POST', '/api/archive-bridge/metadata-tasks/1/validate-directory', { workerId: 'w' }],
+      ['POST', '/api/archive-bridge/metadata-tasks/finalize-selected', { workerId: 'w', creatorIds: [1], taskIds: [1] }],
+      ['POST', '/api/archive-bridge/metadata-tasks/finalize', {}],
+      ['GET', '/api/archive-bridge/download-tasks'],
+      ['POST', '/api/archive-bridge/download-tasks/claim', { workerId: 'w' }],
+      ['PATCH', '/api/archive-bridge/download-tasks/1', { status: 'failed' }]
     ];
-    for (const [method, endpoint] of retiredBridgeRoutes) {
-      const res = await requestTestApp(app, method, endpoint, bridgeHeaders, method === 'POST' ? {} : undefined);
+    for (const [method, endpoint, body] of retiredBridgeRoutes) {
+      const res = await requestTestApp(app, method, endpoint, bridgeHeaders, body);
       expect(res.status, `${method} ${endpoint}`).toBe(404);
     }
 
-    // 3. All retired admin Costuan / local-ingest / download-task / metadata-task / creator-sync routes return 404
-    const retiredAdminRoutes: Array<[string, string]> = [
+    // 3. All ACTUAL retired admin Costuan / local-ingest / download-task / metadata-task / creator-sync routes return 404
+    const retiredAdminRoutes: Array<[string, string, unknown?]> = [
       ['GET', '/api/admin/local-ingest/settings'],
-      ['PUT', '/api/admin/local-ingest/settings'],
-      ['PUT', '/api/admin/local-ingest/allowlist'],
-      ['POST', '/api/admin/local-ingest/validate'],
-      ['POST', '/api/admin/local-ingest/smoke-test-recycle-bin'],
+      ['GET', '/api/admin/local-ingest/archive-password'],
       ['GET', '/api/admin/local-ingest/operation'],
-      ['GET', '/api/admin/local-ingest/inbox-creators'],
-      ['POST', '/api/admin/local-ingest/scan'],
+      ['PUT', '/api/admin/local-ingest/settings', {}],
+      ['POST', '/api/admin/local-ingest/settings/validate', {}],
+      ['PUT', '/api/admin/local-ingest/allowlist', { allowlist: [] }],
+      ['POST', '/api/admin/local-ingest/recycle-bin-smoke-test', {}],
       ['GET', '/api/admin/local-ingest/jobs'],
-      ['POST', '/api/admin/local-ingest/run'],
-      ['POST', '/api/admin/local-ingest/jobs/1/run'],
-      ['POST', '/api/admin/local-ingest/jobs/1/retry-cleanup'],
+      ['GET', '/api/admin/local-ingest/inbox-creators'],
+      ['POST', '/api/admin/local-ingest/scan', {}],
+      ['POST', '/api/admin/local-ingest/jobs/1/run', {}],
+      ['POST', '/api/admin/local-ingest/jobs/1/retry-cleanup', {}],
+      ['POST', '/api/admin/local-ingest/run', {}],
       ['GET', '/api/admin/archive-catalog/download-tasks'],
-      ['POST', '/api/admin/archive-catalog/download-tasks/plan'],
+      ['POST', '/api/admin/archive-catalog/download-tasks/plan', { targetRoot: '/inbox' }],
+      ['GET', '/api/admin/archive-catalog/metadata-tasks/candidates'],
+      ['POST', '/api/admin/archive-catalog/metadata-tasks/plan-selected', { creatorIds: [1], requestId: 'r1' }],
       ['GET', '/api/admin/archive-catalog/metadata-tasks'],
-      ['POST', '/api/admin/archive-catalog/metadata-tasks/plan'],
-      ['POST', '/api/admin/archive-catalog/metadata-tasks/plan-selected'],
+      ['POST', '/api/admin/archive-catalog/metadata-tasks/plan', {}],
+      ['GET', '/api/admin/archive-catalog/creator-sync/roster'],
+      ['GET', '/api/admin/archive-catalog/creator-sync/source-reuse'],
+      ['GET', '/api/admin/archive-catalog/creator-sync/stats'],
       ['GET', '/api/admin/archive-catalog/creator-sync/metadata-creators'],
-      ['GET', '/api/admin/archive-catalog/creator-sync/download-creators']
+      ['GET', '/api/admin/archive-catalog/download-creators'],
+      ['GET', '/api/admin/archive-catalog/download-task-page?creatorId=1']
     ];
-    for (const [method, endpoint] of retiredAdminRoutes) {
+    for (const [method, endpoint, body] of retiredAdminRoutes) {
       const res = await requestTestApp(
         app,
         method,
         endpoint,
         method === 'GET' ? {} : intentHeaders,
-        method === 'GET' ? undefined : {}
+        body
       );
       expect(res.status, `${method} ${endpoint}`).toBe(404);
     }
@@ -506,11 +585,55 @@ describe('Phase 2A: Costuan data migration 000044 and surface retirement', () =>
     expect((await requestTestApp(app, 'GET', '/api/admin/archive-catalog?hasSource=no-not-found')).status).toBe(400);
     expect((await requestTestApp(app, 'GET', '/api/admin/local-review/target?creatorId=1&kind=stage3&jobId=1')).status).toBe(400);
 
-    // 5. Retained admin endpoints stay healthy
+    // 5. Retained admin endpoints and Companion read-only contract stay healthy
     expect((await requestTestApp(app, 'GET', '/api/admin/archive-catalog?hasSource=no')).status).toBe(200);
     expect((await requestTestApp(app, 'GET', '/api/admin/archive-catalog/bridge-token')).status).toBe(200);
     expect((await requestTestApp(app, 'GET', '/api/admin/upstream-radar/summary')).status).toBe(200);
     expect((await requestTestApp(app, 'GET', '/api/admin/companion/grants')).status).toBe(200);
+
+    const { ManagedCreatorService } = await import('../src/services/managed-creator-service.js');
+    const createdCreator = new ManagedCreatorService().create({ name: 'Phase2aCompanionCreator', rating: 'R15' });
+    const companionOrigin = `chrome-extension://${'b'.repeat(32)}`;
+    const grantRes = await requestTestApp(
+      app,
+      'POST',
+      '/api/admin/companion/grants',
+      { ...intentHeaders, host: 'localhost:4141', origin: 'http://localhost:4141' },
+      {
+        label: 'Phase2a Companion',
+        extensionOrigin: companionOrigin,
+        expiresInDays: 30,
+        scopes: ['identity:read', 'summary:read', 'library:link', 'catalog:link']
+      }
+    );
+    expect(grantRes.status).toBe(201);
+    const companionHeaders = {
+      host: 'localhost:4141',
+      origin: companionOrigin,
+      authorization: `Bearer ${grantRes.body.token}`
+    };
+    const compConn = await requestTestApp(app, 'GET', '/api/companion/v1/connection', companionHeaders);
+    expect(compConn.status).toBe(200);
+    expect(compConn.body).toMatchObject({ apiVersion: 'companion-v1', capabilities: { mutations: false } });
+    const compRoster = await requestTestApp(app, 'GET', '/api/companion/v1/roster?limit=10', companionHeaders);
+    expect(compRoster.status).toBe(200);
+    expect(compRoster.body.items.some((item: { creatorId: number }) => item.creatorId === createdCreator.id)).toBe(true);
+    const compCreator = await requestTestApp(app, 'GET', `/api/companion/v1/creators/${createdCreator.id}`, companionHeaders);
+    expect(compCreator.status).toBe(200);
+    expect(compCreator.body).toMatchObject({ creatorId: createdCreator.id, canonicalName: 'Phase2aCompanionCreator' });
+    expect(compCreator.body.links?.catalog).toBe(`/archive-catalog?workspace=resources&creatorId=${createdCreator.id}`);
+    const compResolve = await requestTestApp(app, 'POST', '/api/companion/v1/resolve', companionHeaders, {
+      items: [{
+        requestKey: 'phase2a-r1',
+        site: 'ecytt02.com',
+        pageType: 'creator',
+        pageIdentifier: '/tag/phase2a',
+        candidateNames: ['Phase2aCompanionCreator']
+      }]
+    });
+    expect(compResolve.status).toBe(200);
+    expect(compResolve.body.batchStatus).toBe('complete');
+    expect(compResolve.body.items[0]?.creator?.creatorId).toBe(createdCreator.id);
 
     // 6. refreshAfterGalleryScan reconciles local catalog without generating download or metadata tasks
     const refresh = await new ArchiveCatalogPipelineService().refreshAfterGalleryScan();

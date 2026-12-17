@@ -338,13 +338,38 @@ export class LocalReviewWebService {
     return this.get(outcome.sessionId);
   }
 
+  private parseStoredAdmissionTarget(targetJson: string): LocalReviewTarget {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(targetJson);
+    } catch {
+      throw new LocalReviewError('审核会话目标已损坏，不能继续操作。');
+    }
+    const parsed = localReviewTargetSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new LocalReviewError('旧版 Costuan Stage3 审核入口已退场，不能执行、刷新或重试历史非接纳审核会话。');
+    }
+    return parsed.data;
+  }
+
+  private tryParseStoredAdmissionTarget(targetJson: string): LocalReviewTarget | null {
+    try {
+      const parsed = localReviewTargetSchema.safeParse(JSON.parse(targetJson));
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  }
+
   get(sessionId: string) {
     const row = this.row(sessionId, true);
-    const target = JSON.parse(row.target_json) as LocalReviewTarget;
-    const continuation = target.kind === 'admission' ? this.db.prepare(`SELECT COUNT(*) totalItems,
+    const rawTarget = JSON.parse(row.target_json) as Record<string, unknown>;
+    const admissionTarget = this.tryParseStoredAdmissionTarget(row.target_json);
+    const target = (admissionTarget ?? rawTarget) as LocalReviewTarget;
+    const continuation = admissionTarget ? this.db.prepare(`SELECT COUNT(*) totalItems,
       COALESCE(SUM(CASE WHEN state='completed' THEN 1 ELSE 0 END),0) completedItems,
       COALESCE(SUM(CASE WHEN state<>'completed' THEN 1 ELSE 0 END),0) pendingItems
-      FROM archive_local_admission_items WHERE plan_id=?`).get(target.planId) as {totalItems:number;completedItems:number;pendingItems:number} : undefined;
+      FROM archive_local_admission_items WHERE plan_id=?`).get(admissionTarget.planId) as {totalItems:number;completedItems:number;pendingItems:number} : undefined;
     const actions = this.db.prepare(`SELECT COUNT(*) total,SUM(CASE WHEN state='moved' THEN 1 ELSE 0 END) completed
       FROM local_review_web_file_actions WHERE session_id=?`).get(sessionId) as { total: number; completed: number | null };
     const preflightRow = this.db
@@ -355,15 +380,18 @@ export class LocalReviewWebService {
       try { preflight = JSON.parse(preflightRow.preflight_json) as AdmissionRecoveryPreflightResult; } catch { preflight = null; }
     }
     const parsedChoices = row.choices_json ? JSON.parse(row.choices_json) as Confirmation : null;
-    const hasSideEffects = this.hasCommittedSideEffects(row.id, target.kind);
-    const siblingState = this.checkSiblingSessions(row.id, row.target_key, target.kind);
+    const hasSideEffects = admissionTarget ? this.hasCommittedSideEffects(row.id, admissionTarget.kind) : true;
+    const siblingState = admissionTarget
+      ? this.checkSiblingSessions(row.id, row.target_key, admissionTarget.kind)
+      : { superseded: false, blockingSiblingId: null };
     const canRefresh =
-      !hasSideEffects
+      admissionTarget !== null
+      && !hasSideEffects
       && !siblingState.superseded
       && !siblingState.blockingSiblingId
       && ['ready', 'failed', 'interrupted'].includes(row.status);
     return { sessionId: row.id, creatorId: row.creator_id, target, continuation,
-      previewNeedsRefresh: !row.choices_json && row.status === 'ready' && this.previewNeedsRefresh(row.id),
+      previewNeedsRefresh: admissionTarget !== null && !row.choices_json && row.status === 'ready' && this.previewNeedsRefresh(row.id),
       canRefresh,
       ...(preflight?.missingApprovedAds?.length ? { missingApprovedAds: preflight.missingApprovedAds } : {}),
       ...(preflight?.inputRootMissing ? { inputRootMissing: true } : {}),
@@ -391,7 +419,7 @@ export class LocalReviewWebService {
     shutdownCoordinator.assertNotDraining('local review session refresh');
     assertStoragePersistentWritable(storageService, 'local review session refresh');
     key.parse(requestKey); const row = this.row(sessionId);
-    const target = localReviewTargetSchema.parse(JSON.parse(row.target_json));
+    const target = this.parseStoredAdmissionTarget(row.target_json);
     if (this.hasCommittedSideEffects(sessionId, target.kind)) {
       throw new LocalReviewError('已产生文件处置或恢复决定的审核不能刷新；请继续原请求。');
     }
@@ -633,7 +661,7 @@ export class LocalReviewWebService {
   }
 
   private async inspect(sessionId: string) {
-    const row = this.row(sessionId), target = localReviewTargetSchema.parse(JSON.parse(row.target_json));
+    const row = this.row(sessionId), target = this.parseStoredAdmissionTarget(row.target_json);
     const overview = this.target(target, row.creator_id); if (!overview.eligible) throw new LocalReviewError(overview.reason!);
     const data = this.folderState(target, row.creator_id);
     const { liveGalleryRoot, liveInputRoot, liveTargetPath } = await this.resolveAdmissionLiveRoots(data.plan);
@@ -657,6 +685,7 @@ export class LocalReviewWebService {
     shutdownCoordinator.assertNotDraining('local review execution');
     assertStoragePersistentWritable(storageService, 'local review execution');
     const confirmation = localReviewExecuteSchema.parse(input), row = this.row(sessionId);
+    this.parseStoredAdmissionTarget(row.target_json);
     if (row.choices_json) {
       if (!same(JSON.parse(row.choices_json), confirmation)) throw new LocalReviewError('已确认审核不可改写；请继续原请求，不重复新建决定。');
       return this.get(sessionId);
@@ -713,7 +742,7 @@ export class LocalReviewWebService {
     key.parse(requestKey); const row = this.row(sessionId);
     if (['running', 'submitted', 'preparing', 'completed'].includes(row.status)) return this.get(sessionId);
     if (!['failed', 'interrupted'].includes(row.status)) throw new LocalReviewError('当前审核不需要继续。');
-    const target = localReviewTargetSchema.parse(JSON.parse(row.target_json));
+    const target = this.parseStoredAdmissionTarget(row.target_json);
     const overview = this.target(target, row.creator_id);
     const siblingState = this.checkSiblingSessions(sessionId, row.target_key, target.kind);
     if (overview.sessionId !== sessionId || siblingState.superseded || siblingState.blockingSiblingId) {
@@ -755,7 +784,7 @@ export class LocalReviewWebService {
     confirmation: Confirmation,
     liveGalleryGuard?: { volumeId: number; expectedLiveRoot: string }
   ) {
-    const target = localReviewTargetSchema.parse(JSON.parse(row.target_json));
+    const target = this.parseStoredAdmissionTarget(row.target_json);
     const quarantineChoices = confirmation.choices.filter(value => value.action === 'quarantine');
     // Preflight ALL un-moved quarantine choices before writing any action rows or executing the first fs.rename (P2-5).
     for (const choice of quarantineChoices) {
@@ -877,7 +906,7 @@ export class LocalReviewWebService {
   private async perform(sessionId: string) {
     const row = this.row(sessionId);
     const baseline = JSON.parse(row.baseline_json!) as Baseline, confirmation = JSON.parse(row.choices_json!) as Confirmation;
-    const target = localReviewTargetSchema.parse(JSON.parse(row.target_json));
+    const target = this.parseStoredAdmissionTarget(row.target_json);
     this.update(sessionId, { status: 'running', phase: 'verifying', owner_pid: process.pid, error: null });
     this.assertIdle(target, row.creator_id);
     const data = this.folderState(target, row.creator_id);

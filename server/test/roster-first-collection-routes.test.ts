@@ -64,9 +64,12 @@ describe.sequential('Phase 2A retired Costuan roster/metadata/creator-sync HTTP 
       ['POST', `${admin}/metadata-tasks/plan`, {}],
       ['GET', `${admin}/download-tasks`],
       ['POST', `${admin}/download-tasks/plan`, { targetRoot: path.join(root, 'inbox') }],
-      ['GET', `${admin}/creator-sync/summary`],
-      ['GET', `${admin}/creator-sync/creators`],
-      ['GET', `${admin}/creator-sync/download-tasks`]
+      ['GET', `${admin}/creator-sync/roster`],
+      ['GET', `${admin}/creator-sync/source-reuse`],
+      ['GET', `${admin}/creator-sync/stats`],
+      ['GET', `${admin}/creator-sync/metadata-creators`],
+      ['GET', `${admin}/download-creators`],
+      ['GET', `${admin}/download-task-page?creatorId=${creatorId}`]
     ];
     for (const [method, url, body] of retiredAdminCalls) {
       const response = await requestTestApp(app, method, url, headers, body);
@@ -95,8 +98,12 @@ describe.sequential('Phase 2A retired Costuan roster/metadata/creator-sync HTTP 
 
     const before = snapshot();
     const retiredBridgeCalls: Array<[string, string, unknown?]> = [
-      ['GET', `${bridge}/creator-sync/summary`],
-      ['GET', `${bridge}/creator-sync/creators`],
+      ['GET', `${bridge}/creator-sync/roster`],
+      ['GET', `${bridge}/creator-sync/source-reuse`],
+      ['GET', `${bridge}/creator-sync/stats`],
+      ['GET', `${bridge}/creator-sync/metadata-creators`],
+      ['GET', `${bridge}/download-creators`],
+      ['GET', `${bridge}/download-task-page?creatorId=${creatorId}`],
       ['POST', `${bridge}/creator-sync/checks`, { creatorIds: [creatorId], requestId: 'retired' }],
       ['GET', `${bridge}/metadata-tasks`],
       ['POST', `${bridge}/metadata-tasks/claim`, { workerId: 'w', taskIds: [1] }],

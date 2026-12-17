@@ -9,7 +9,7 @@ export function isCostuanStage(value: unknown): value is CostuanStage {
 /** Smooth bookmark fallback: retired legacy Costuan catalog workspaces redirect to upstream radar. */
 export function legacyCatalogDestination(route: Pick<RouteLocationNormalized, 'query' | 'hash'>): RouteLocationRaw | null {
   return isCostuanStage(route.query.workspace)
-    ? { name: 'upstream-radar', replace: true }
+    ? { name: 'upstream-radar', query: {}, hash: '', replace: true }
     : null;
 }
 
@@ -30,8 +30,8 @@ export function admissionDefaultDestination(route: Pick<RouteLocationNormalized,
   if (route.query.kind === 'admission' && route.query.planId) {
     return { name: 'local-review', ...context };
   }
-  if (isCostuanStage(route.query.workspace)) {
-    return { name: 'upstream-radar', replace: true };
+  if (route.query.kind === 'stage3' || isCostuanStage(route.query.workspace)) {
+    return { name: 'upstream-radar', query: {}, hash: '', replace: true };
   }
   // Guardrail 1 (D1-a): Explicitly preserve legacy ?collection=<id> and ?from=unpack deep links to local workspace.
   if (hasNonEmptyQueryValue(route.query.collection) || isFromUnpackQuery(route.query.from)) {

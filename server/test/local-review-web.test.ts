@@ -72,4 +72,63 @@ describe.sequential('Phase 2A LocalReviewWebService stage3 retirement', () => {
     expect(res.status).toBe(409);
     expect(res.body).toMatchObject({ ok: false, code: 'LOCAL_REVIEW_BLOCKED' });
   });
+
+  it('fails closed on pre-existing historical stage3 sessions in get/execute/refresh/retry with 409 and zero DB mutation', async () => {
+    const { db, app } = await setupReviewRouter();
+    const now = '2026-12-17T00:00:00.000Z';
+    const readyBaseline = JSON.stringify({
+      rulesVersion: 4,
+      title: 'Legacy Stage3',
+      root: '/tmp/legacy',
+      quarantineRoot: '/tmp/legacy-q',
+      files: [{ relativePath: '01.jpg', size: 100, kind: 'image', issue: null, message: 'ok', allowedActions: [], suggestedAction: null }]
+    });
+    db.prepare(
+      `INSERT INTO local_review_web_sessions(
+         id, creator_id, target_key, target_json, request_key, status, phase, owner_pid,
+         title, total_files, issue_count, baseline_json, created_at, updated_at
+       ) VALUES
+         ('legacy-s3-ready', 1, 'stage3:7', '{"kind":"stage3","jobId":7}', 'req-s3-ready', 'ready', 'ready', NULL, 'Legacy Stage3', 1, 0, ?, ?, ?),
+         ('legacy-s3-failed', 1, 'stage3:8', '{"kind":"stage3","jobId":8}', 'req-s3-failed', 'failed', 'failed', NULL, 'Legacy Stage3 Failed', 1, 0, ?, ?, ?)`
+    ).run(readyBaseline, now, now, readyBaseline, now, now);
+
+    // GET stays readable for audit inspection but never advertises refreshability
+    const getReady = await requestTestApp(app, 'GET', '/review/sessions/legacy-s3-ready');
+    expect(getReady.status).toBe(200);
+    expect(getReady.body).toMatchObject({
+      sessionId: 'legacy-s3-ready',
+      canRefresh: false,
+      previewNeedsRefresh: false,
+      status: 'ready'
+    });
+
+    // execute on a ready historical stage3 session must fail closed synchronously with 409 and never mutate choices_json/status
+    const execRes = await requestTestApp(app, 'POST', '/review/sessions/legacy-s3-ready/execute', {}, {
+      requestKey: 'exec-legacy-s3',
+      confirmed: true,
+      note: 'Attempt retired stage3 execute',
+      choices: []
+    });
+    expect(execRes.status).toBe(409);
+    expect(execRes.body).toMatchObject({ ok: false, code: 'LOCAL_REVIEW_BLOCKED' });
+    expect(
+      db.prepare('SELECT status, choices_json, execute_key FROM local_review_web_sessions WHERE id = ?').get('legacy-s3-ready')
+    ).toEqual({ status: 'ready', choices_json: null, execute_key: null });
+
+    // refresh and retry on historical stage3 sessions fail closed with 409 (never misleading 400 INVALID_REQUEST)
+    const refreshRes = await requestTestApp(app, 'POST', '/review/sessions/legacy-s3-ready/refresh', {}, {
+      requestKey: 'refresh-legacy-s3'
+    });
+    expect(refreshRes.status).toBe(409);
+    expect(refreshRes.body).toMatchObject({ ok: false, code: 'LOCAL_REVIEW_BLOCKED' });
+
+    const retryRes = await requestTestApp(app, 'POST', '/review/sessions/legacy-s3-failed/retry', {}, {
+      requestKey: 'retry-legacy-s3'
+    });
+    expect(retryRes.status).toBe(409);
+    expect(retryRes.body).toMatchObject({ ok: false, code: 'LOCAL_REVIEW_BLOCKED' });
+    expect(
+      db.prepare('SELECT status FROM local_review_web_sessions WHERE id = ?').get('legacy-s3-failed')
+    ).toEqual({ status: 'failed' });
+  });
 });

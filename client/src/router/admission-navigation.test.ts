@@ -13,12 +13,18 @@ describe('creator admission routing compatibility', () => {
     await router.push(`/archive-catalog?workspace=${workspace}&creatorId=17&jobId=42&page=3#jobs`);
     expect(router.currentRoute.value.name).toBe('upstream-radar');
     expect(router.currentRoute.value.path).toBe('/creator-admission/radar');
-    await router.push(`/creator-admission/costuan?workspace=${workspace}`);
+    expect(router.currentRoute.value.query).toEqual({});
+    expect(router.currentRoute.value.hash).toBe('');
+    await router.push(`/creator-admission/costuan?workspace=${workspace}&jobId=42#jobs`);
     expect(router.currentRoute.value.name).toBe('upstream-radar');
     expect(router.currentRoute.value.path).toBe('/creator-admission/radar');
-    await router.push(`/creator-admission?workspace=${workspace}`);
+    expect(router.currentRoute.value.query).toEqual({});
+    expect(router.currentRoute.value.hash).toBe('');
+    await router.push(`/creator-admission?workspace=${workspace}&jobId=42#jobs`);
     expect(router.currentRoute.value.name).toBe('upstream-radar');
     expect(router.currentRoute.value.path).toBe('/creator-admission/radar');
+    expect(router.currentRoute.value.query).toEqual({});
+    expect(router.currentRoute.value.hash).toBe('');
   });
 
   it.each(['roster', 'resources'])('keeps %s inside the catalog', async workspace => {
@@ -56,6 +62,10 @@ describe('creator admission routing compatibility', () => {
     expect(router.currentRoute.value.name).toBe('local-review');
     await router.push('/creator-admission?kind=stage3&jobId=42');
     expect(router.currentRoute.value.name).toBe('upstream-radar');
+    expect(router.currentRoute.value.query).toEqual({});
+    await router.push('/creator-admission?kind=stage3&jobId=42&creatorId=17');
+    expect(router.currentRoute.value.name).toBe('upstream-radar');
+    expect(router.currentRoute.value.query).toEqual({});
     await router.push('/creator-admission/staging');
     expect(router.currentRoute.value.name).toBe('upstream-staging');
     expect(router.currentRoute.value.meta.admission).toBe(true);

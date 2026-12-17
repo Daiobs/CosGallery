@@ -187,7 +187,7 @@ export const router = createRouter({
         { path: 'staging', name: 'upstream-staging', component: UpstreamStagingView },
         { path: 'local', name: 'local-admission-workspace', component: LocalAdmissionWorkspace },
         { path: 'local/:creatorId', name: 'local-admission', component: LocalAdmissionView },
-        { path: 'costuan', redirect: { name: 'upstream-radar' } },
+        { path: 'costuan', redirect: { name: 'upstream-radar', query: {}, hash: '' } },
         { path: 'review', name: 'local-review', component: LocalReviewView }
       ]
     },
