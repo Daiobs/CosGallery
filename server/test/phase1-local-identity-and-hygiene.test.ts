@@ -287,6 +287,7 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
     const bigPreview = JSON.stringify({ key: 'k', sourceRelativePath: 'Work', manifest: sampleManifest });
 
     try {
+      db.exec('BEGIN');
       seedVolume(db, 1, '/vol1', 'vol1');
       seedVolume(db, 2, '/vol2', 'vol2');
       seedCreator(db, 1, 'Alpha');
@@ -515,6 +516,7 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
         `${SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX}11`,
         `${NOW}/${NOW}`
       );
+      db.exec('COMMIT');
 
       needsAcquisitionBefore = Number(
         (
@@ -528,6 +530,9 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
         planHash.update(`${r.plan_id}\0${r.content_hash}\0${r.payload_json}\n`);
       }
       plansBeforeSha = planHash.digest('hex');
+    } catch (err) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw err;
     } finally {
       db.close();
     }
@@ -928,23 +933,30 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
     expect(placeRepository.hasVisiblePlaces()).toBe(false);
 
     // 4B: scanRunRepository.pruneOldRuns()
-    seedVolume(db, 2, path.join(root, 'vol2'), 'vol2');
-    db.prepare(
-      `INSERT INTO scan_runs (id, started_at, finished_at, status, scanned_files, new_files, updated_files, removed_files, volume_id)
-       VALUES (1, ?, ?, 'completed', 5, 0, 0, 0, 2)`
-    ).run(NOW, NOW);
-    for (let id = 2; id <= 25; id += 1) {
+    db.exec('BEGIN');
+    try {
+      seedVolume(db, 2, path.join(root, 'vol2'), 'vol2');
       db.prepare(
         `INSERT INTO scan_runs (id, started_at, finished_at, status, scanned_files, new_files, updated_files, removed_files, volume_id)
-         VALUES (?, ?, ?, ?, 1, 0, 0, 0, 1)`
-      ).run(id, NOW, id === 25 ? null : NOW, id === 25 ? 'running' : id === 3 ? 'failed' : 'completed');
+         VALUES (1, ?, ?, 'completed', 5, 0, 0, 0, 2)`
+      ).run(NOW, NOW);
+      for (let id = 2; id <= 25; id += 1) {
+        db.prepare(
+          `INSERT INTO scan_runs (id, started_at, finished_at, status, scanned_files, new_files, updated_files, removed_files, volume_id)
+           VALUES (?, ?, ?, ?, 1, 0, 0, 0, 1)`
+        ).run(id, NOW, id === 25 ? null : NOW, id === 25 ? 'running' : id === 3 ? 'failed' : 'completed');
+      }
+      db.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?), (?, ?)').run(
+        `${SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX}3`,
+        `${NOW}/${NOW}`,
+        `${SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX}4`,
+        `${NOW}/${NOW}`
+      );
+      db.exec('COMMIT');
+    } catch (err) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw err;
     }
-    db.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?), (?, ?)').run(
-      `${SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX}3`,
-      `${NOW}/${NOW}`,
-      `${SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX}4`,
-      `${NOW}/${NOW}`
-    );
 
     const pruned = scanRunRepository.pruneOldRuns({ maxRetained: 5, db });
     expect(pruned).toBeGreaterThan(10);
