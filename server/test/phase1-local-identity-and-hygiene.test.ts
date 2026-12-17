@@ -192,6 +192,27 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
         .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'rc_dirty_archive_catalog_local_works_retained_update'")
         .get();
       expect(trigger).toEqual({ name: 'rc_dirty_archive_catalog_local_works_retained_update' });
+      const foldedIdx = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_posts_visible_folded_source_path'")
+        .get();
+      expect(foldedIdx).toEqual({ name: 'idx_posts_visible_folded_source_path' });
+      // P1-3: Verify EXPLAIN QUERY PLAN uses the partial expression index for competing Post lookups!
+      const planRows = db
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT p.id
+           FROM posts p
+           JOIN folders pf ON pf.id = p.folder_id
+           WHERE p.id <> 1
+             AND pf.volume_id = 1
+             AND p.is_deleted = 0
+             AND p.deleted_at IS NULL
+             AND p.is_trashed = 0
+             AND lower(trim(replace(p.source_path, char(92), '/'), '/')) = lower('Alpha/WorkA')
+           LIMIT 1`
+        )
+        .all() as Array<{ detail?: string }>;
+      expect(planRows.some((r) => String(r.detail ?? '').includes('idx_posts_visible_folded_source_path'))).toBe(true);
       expect(db.prepare('PRAGMA integrity_check').all()).toEqual([{ integrity_check: 'ok' }]);
       expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
     } finally {
@@ -212,6 +233,11 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
           .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'rc_dirty_archive_catalog_local_works_retained_update'")
           .get()
       ).toBeUndefined();
+      expect(
+        db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_posts_visible_folded_source_path'")
+          .get()
+      ).toBeUndefined();
       expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
     } finally {
       db.close();
@@ -226,6 +252,16 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
     try {
       const cols = db.prepare('PRAGMA table_info(archive_catalog_local_works)').all() as Array<{ name: string }>;
       expect(cols.some((c) => c.name === 'retained_original_count')).toBe(true);
+      expect(
+        db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'rc_dirty_archive_catalog_local_works_retained_update'")
+          .get()
+      ).toEqual({ name: 'rc_dirty_archive_catalog_local_works_retained_update' });
+      expect(
+        db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_posts_visible_folded_source_path'")
+          .get()
+      ).toEqual({ name: 'idx_posts_visible_folded_source_path' });
       expect(db.prepare('PRAGMA integrity_check').all()).toEqual([{ integrity_check: 'ok' }]);
       expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
     } finally {
@@ -822,6 +858,98 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
         post_id: 9006,
         identity_policy: 'manual'
       });
+
+      // 4e (P1-1): Non-ASCII full-width / accented uppercase competing Posts ('Alpha/Ｒｅ：ゼロ' vs 'alpha/Ｒｅ：ゼロ')
+      // MUST fail closed cleanly (both SQL sides use SQLite lower(), never mixing JS Unicode toLowerCase with SQLite lower()).
+      db.prepare("INSERT INTO archive_catalog_works (id, creator_id, display_title, title_policy) VALUES (905, 1, 'Fullwidth ReZero', 'auto')").run();
+      seedPostWithImage(db, 9007, 10, 'Alpha/Ｒｅ：ゼロ', 90007);
+      seedPostWithImage(db, 9008, 10, 'alpha/Ｒｅ：ゼロ', 90008);
+      db.prepare(
+        `INSERT INTO archive_catalog_local_works (id, local_creator_folder_id, work_id, identity_policy, post_id, relative_path, absolute_path, folder_name, image_count, total_bytes, match_status, is_active, scanned_at)
+         VALUES (9107, ?, 905, 'auto', NULL, 'Ｒｅ：ゼロ', ?, 'Ｒｅ：ゼロ', 1, 100, 'matched', 1, ?)`
+      ).run(localFolderId, path.join(storedRoot, 'Alpha', 'Ｒｅ：ゼロ'), NOW);
+      expect(identity.tryAttachUniqueUsablePost(9107)).toBe(false);
+      expect(db.prepare('SELECT post_id, identity_policy FROM archive_catalog_local_works WHERE id = 9107').get()).toEqual({
+        post_id: null,
+        identity_policy: 'auto'
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('Target 1 (P1-2): reconcileLocalRoot and tryAttachUniqueUsablePost never prematurely bind post_id or primary_local_work_id for in-flight/needs_review admission items', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-phase1-p1-2-'));
+    tempRoots.push(root);
+    const inFlightDir = path.join(root, 'Alpha', 'InFlightAdmission');
+    const pendingReviewDir = path.join(root, 'Alpha', 'PendingReviewItem');
+    await fs.mkdir(inFlightDir, { recursive: true });
+    await fs.mkdir(pendingReviewDir, { recursive: true });
+    await fs.writeFile(path.join(inFlightDir, '01.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+    await fs.writeFile(path.join(pendingReviewDir, '01.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      seedVolume(db, 1, root, 'primary');
+      seedCreator(db, 1, 'Alpha');
+      seedFolder(db, 10, 'alpha', 'Alpha', 1, 'normal');
+
+      const storedRoot = path.resolve(root);
+      const localFolderId = Number(
+        db
+          .prepare(
+            `INSERT INTO archive_catalog_local_creator_folders (
+               volume_id, creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, is_active, scanned_at
+             ) VALUES (1, 1, 10, ?, 'Alpha', ?, 'Alpha', 'matched', 1, ?)`
+          )
+          .run(storedRoot, path.join(storedRoot, 'Alpha'), NOW).lastInsertRowid
+      );
+
+      // Case (i): LocalFolderAdmissionService.registerLocal() creates manual/post_id=NULL row at move_intent (or halted at files_verified)
+      db.prepare("INSERT INTO archive_catalog_works (id, creator_id, display_title, title_policy) VALUES (906, 1, 'InFlight Admission', 'manual')").run();
+      seedPostWithImage(db, 9009, 10, 'Alpha/InFlightAdmission', 90009);
+      db.prepare(
+        `INSERT INTO archive_catalog_local_works (id, local_creator_folder_id, work_id, identity_policy, post_id, relative_path, absolute_path, folder_name, image_count, total_bytes, match_status, is_active, scanned_at)
+         VALUES (9108, ?, 906, 'manual', NULL, 'InFlightAdmission', ?, 'InFlightAdmission', 1, 100, 'matched', 1, ?)`
+      ).run(localFolderId, inFlightDir, NOW);
+
+      // Case (ii): Even an 'auto' row referenced by a non-completed archive_local_admission_items row ('files_verified')
+      db.prepare("INSERT INTO archive_catalog_works (id, creator_id, display_title, title_policy) VALUES (907, 1, 'Pending Review Item', 'auto')").run();
+      seedPostWithImage(db, 9010, 10, 'Alpha/PendingReviewItem', 90010);
+      db.prepare(
+        `INSERT INTO archive_catalog_local_works (id, local_creator_folder_id, work_id, identity_policy, post_id, relative_path, absolute_path, folder_name, image_count, total_bytes, match_status, is_active, scanned_at)
+         VALUES (9109, ?, 907, 'auto', NULL, 'PendingReviewItem', ?, 'PendingReviewItem', 1, 100, 'matched', 1, ?)`
+      ).run(localFolderId, pendingReviewDir, NOW);
+      db.prepare(
+        `INSERT INTO archive_local_admission_plans (plan_id, content_hash, payload_json)
+         VALUES ('plan-p1-2', 'h-p1-2', '{"version":1,"planId":"plan-p1-2","items":[]}')`
+      ).run();
+      db.prepare(
+        `INSERT INTO archive_local_admission_items (plan_id, item_key, state, manifest_json, work_id, local_work_id)
+         VALUES ('plan-p1-2', 'k-fv', 'files_verified', '[]', 907, 9109)`
+      ).run();
+
+      const identity = new WorkIdentityService(db);
+      const catalog = new ArchiveCatalogService(db);
+      expect(identity.tryAttachUniqueUsablePost(9108)).toBe(false);
+      expect(identity.tryAttachUniqueUsablePost(9109)).toBe(false);
+      await catalog.reconcileLocalRoot(storedRoot);
+
+      expect(db.prepare('SELECT post_id, identity_policy FROM archive_catalog_local_works WHERE id = 9108').get()).toEqual({
+        post_id: null,
+        identity_policy: 'manual'
+      });
+      expect(db.prepare('SELECT primary_local_work_id FROM archive_catalog_works WHERE id = 906').get()).toEqual({
+        primary_local_work_id: null
+      });
+      expect(db.prepare('SELECT post_id, identity_policy FROM archive_catalog_local_works WHERE id = 9109').get()).toEqual({
+        post_id: null,
+        identity_policy: 'auto'
+      });
+      expect(db.prepare('SELECT primary_local_work_id FROM archive_catalog_works WHERE id = 907').get()).toEqual({
+        primary_local_work_id: null
+      });
     } finally {
       db.close();
     }
@@ -1125,7 +1253,7 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
         );
       };
 
-      // Seed immutable plan + 2 items: one 'completed', one still 'indexed'
+      // Seed immutable plans + items separating each protection mechanism independently (P2-5 & P2-4):
       const planJson = JSON.stringify({
         version: 1,
         planId: 'plan-p',
@@ -1134,21 +1262,54 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
         inputRoot: '/w',
         galleryRoot: '/g',
         creatorDirectory: 'Alpha',
-        items: [{ key: 'k-done' }, { key: 'k-indexed', upstreamOrigin: { unpackJobId: 4 } }]
+        items: [
+          { key: 'k-done' },
+          { key: 'k-indexed', upstreamOrigin: { unpackJobId: 4 } },
+          { key: 'k-item-only' }
+        ]
       });
       db.prepare("INSERT INTO archive_local_admission_plans (plan_id, content_hash, payload_json) VALUES ('plan-p', 'h', ?)").run(planJson);
       db.prepare(
         `INSERT INTO archive_local_admission_items (plan_id, item_key, state, manifest_json)
-         VALUES ('plan-p', 'k-done', 'completed', '[]'), ('plan-p', 'k-indexed', 'indexed', '[]')`
+         VALUES ('plan-p', 'k-done', 'completed', '[]'),
+                ('plan-p', 'k-indexed', 'indexed', '[]'),
+                ('plan-p', 'k-item-only', 'indexed', '[]')`
       ).run();
+
+      // Unfinished web batch with compacted confirmed_json = '{"planRef":true}' backing job 7 ONLY (no fulfilledByPlanKey, no archive_local_admission_items row yet!)
+      const planPendingBatchJson = JSON.stringify({
+        version: 1,
+        planId: 'plan-pending-ref',
+        confirmed: true,
+        creatorId: 1,
+        inputRoot: '/w',
+        galleryRoot: '/g',
+        creatorDirectory: 'Alpha',
+        items: [{ key: 'k-pending-ref', upstreamOrigin: { unpackJobId: 7 } }]
+      });
+      db.prepare("INSERT INTO archive_local_admission_plans (plan_id, content_hash, payload_json) VALUES ('plan-pending-ref', 'h-pr', ?)").run(
+        planPendingBatchJson
+      );
+      db.prepare(
+        `INSERT INTO local_admission_web_batches (id, creator_id, input_root, state, created_at, updated_at, context_json, confirmed_json)
+         VALUES ('plan-pending-ref', 1, '/w', 'needs_review', ?, ?, '{}', '{"planRef":true}')`
+      ).run(oldDay(90), oldDay(90));
 
       // Protected jobs (MUST NEVER BE PRUNED, and MUST NOT consume maxRetainedCompleted budget):
       seedJob(1, 'unpacked', 'not_ready', oldDay(90));
       seedJob(2, 'failed', 'not_ready', oldDay(90));
       seedJob(3, 'ingested', 'pending', oldDay(90), 'plan-p:k-done');
-      // Make protected job 4 NEWER (5d) than all genuinely completed jobs so we verify it does NOT steal a maxRetainedCompleted slot!
-      seedJob(4, 'ingested', 'recycled', oldDay(5), 'plan-p:k-indexed'); // admission item NOT completed!
-      seedJob(5, 'ingested', 'recycled', oldDay(10), 'plan-p:k-done'); // inside 30-day replay window!
+      // Job 4: NEWER (5d) + protected (item 'indexed') -> verifies protected jobs do NOT steal maxRetainedCompleted budget
+      seedJob(4, 'ingested', 'recycled', oldDay(5), 'plan-p:k-indexed');
+      // Job 5: genuinely completed+recycled inside 30-day replay window (10d)
+      seedJob(5, 'ingested', 'recycled', oldDay(10), 'plan-p:k-done');
+      // Job 6 (P2-5 isolated): AGED (90d), ONLY protected by fulfilledByPlanKey item state = 'indexed' (not in upstreamOrigin/unfinished batch)
+      seedJob(6, 'ingested', 'recycled', oldDay(90), 'plan-p:k-item-only');
+      // Job 7 (P2-4 + P2-5 isolated): AGED (90d), NO fulfilledByPlanKey, ONLY protected via unfinished web batch with confirmed_json = '{"planRef":true}'
+      seedJob(7, 'ingested', 'recycled', oldDay(90));
+      // Job 8 (P2-4 malformed timestamp): AGED (90d) publishedAt/completed_at, but malformed non-empty updated_at -> MUST fail closed (retained!)
+      seedJob(8, 'ingested', 'recycled', oldDay(90), 'plan-p:k-done');
+      db.prepare("UPDATE upstream_unpack_jobs SET updated_at = 'corrupt-timestamp' WHERE id = 8").run();
 
       // Unrelated key matching LIKE '_' wildcard MUST NEVER be touched!
       db.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?)').run(
@@ -1166,17 +1327,17 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
       // NaN maxRetainedCompleted falls back safely to default (200) -> deletes 0.
       expect(pruneCompletedUpstreamUnpackProvenance(db, { maxRetainedCompleted: Number.NaN, minAgeDays: 30, nowMs })).toBe(0);
 
-      // maxRetainedCompleted = 2 (keeps newest 2 genuinely completed+recycled: job 5 (10d) and job 14 (40d),
-      // while protected recent job 4 (5d, admission item still 'indexed') does NOT consume a slot,
-      // plus protects jobs 1/2/3). Eligible overflow older than 30d = jobs 10, 11, 12, 13 -> exact 4 pruned!
+      // maxRetainedCompleted = 3 (keeps newest 3 genuinely eligible: job 8 [unknown/malformed timestamp -> newest],
+      // job 5 [10d], and job 14 [40d], while protected jobs 4/6/7 do NOT steal budget, plus protects 1/2/3).
+      // Eligible overflow older than 30d = jobs 10, 11, 12, 13 -> exact 4 pruned!
       const deleted = pruneCompletedUpstreamUnpackProvenance(db, {
-        maxRetainedCompleted: 2,
+        maxRetainedCompleted: 3,
         minAgeDays: 30,
         nowMs
       });
       expect(deleted).toBe(4);
 
-      for (const keptId of [1, 2, 3, 4, 5, 14]) {
+      for (const keptId of [1, 2, 3, 4, 5, 6, 7, 8, 14]) {
         expect(readUpstreamUnpackProvenance(db, keptId), `job ${keptId} must be retained`).not.toBeNull();
       }
       for (const prunedId of [10, 11, 12, 13]) {
@@ -1187,7 +1348,7 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
       const remainingKeys = db
         .prepare('SELECT key FROM app_settings WHERE substr(key, 1, length(?)) = ?')
         .all(UPSTREAM_UNPACK_PROVENANCE_SETTING_PREFIX, UPSTREAM_UNPACK_PROVENANCE_SETTING_PREFIX);
-      expect(remainingKeys).toHaveLength(6);
+      expect(remainingKeys).toHaveLength(9);
     } finally {
       db.close();
     }

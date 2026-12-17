@@ -9,7 +9,36 @@ import { usePlacesStore } from '../stores/places';
 import { useFoldersStore } from '../stores/folders';
 import { useAppStore } from '../stores/app';
 import { useAuthStore } from '../stores/auth';
-import type { FolderSummary } from '../types/api';
+import type { AppStatus, FolderSummary, PlaceDetail, ScanProgress } from '../types/api';
+
+function createIdleScanProgress(): ScanProgress {
+  return {
+    isScanning: false,
+    scanReason: null,
+    phase: 'idle',
+    startedAt: null,
+    runId: null,
+    migrationTotalRows: 0,
+    processedMigrationRows: 0,
+    migratedDerivativeFiles: 0,
+    missingDerivativeFiles: 0,
+    repairedDerivativeFiles: 0,
+    backfilledAssetKeys: 0,
+    discoveredFolders: 0,
+    processedFolders: 0,
+    discoveredImages: 0,
+    processedImages: 0,
+    queuedDerivativeJobs: 0,
+    processedDerivativeJobs: 0,
+    generatedThumbnails: 0,
+    generatedPreviews: 0,
+    currentOperation: null,
+    currentFile: null,
+    currentPhaseMessage: null,
+    currentFolder: null,
+    lastCompletedScan: null
+  };
+}
 import { i18n } from '../locales';
 import * as galleryApi from '../api/gallery';
 import { readSidebarInteraction, saveSidebarPreference, SIDEBAR_INTERACTION_KEY, SIDEBAR_CLICK_EXPANDED_KEY } from '../utils/sidebar-preferences';
@@ -384,6 +413,10 @@ describe('personal sidebar interaction', () => {
 });
 
 describe('gallery statistics placement', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('replaces recent creators without changing stored browsing history', async () => {
     i18n.global.locale.value = 'zh';
     const { sidebar, wrapper } = await setup([], ['creator:42']);
@@ -491,15 +524,7 @@ describe('gallery statistics placement', () => {
         indexedCarousels: 0,
         indexedVideos: 0,
         hasPlaces: false,
-        scan: {
-          isScanning: false,
-          phase: 'idle',
-          processed: 0,
-          total: 0,
-          currentFolder: null,
-          currentFile: null,
-          lastCompletedScan: null
-        },
+        scan: createIdleScanProgress(),
         storage: { available: true, reason: null }
       }
     });
@@ -538,7 +563,7 @@ describe('gallery statistics placement', () => {
     // when appStore.fetchStats() receives hasPlaces: true, nav reappears AND placesStore invalidates
     // hasLoadedList so the next /places visit fetches the newly indexed places.
     fetchSpy.mockRestore();
-    const baseStats = {
+    const baseStats: AppStatus = {
       folders: 1,
       indexedImages: 1,
       indexedPosts: 1,
@@ -546,48 +571,46 @@ describe('gallery statistics placement', () => {
       indexedCarousels: 0,
       indexedVideos: 0,
       hasPlaces: true,
-      scan: {
-        isScanning: false,
-        phase: 'idle' as const,
-        processed: 0,
-        total: 0,
-        currentFolder: null,
-        currentFile: null,
-        lastCompletedScan: null
-      },
+      scan: createIdleScanProgress(),
       storage: { available: true, reason: null },
       libraryIndex: { rebuildRequired: false, reason: null, ignoredRootMediaCount: 0 },
       preferences: {
-        accentColor: 'purple' as const,
-        defaultLocale: 'zh' as const,
-        defaultHomeFeedMode: 'random' as const,
-        defaultReelsFeedMode: 'random' as const,
-        defaultFolderImageOrder: 'newest' as const,
-        nestedFolderTitleFormat: 'folder' as const,
+        accentColor: 'purple',
+        defaultLocale: 'zh',
+        defaultHomeFeedMode: 'random',
+        defaultReelsFeedMode: 'random',
+        defaultFolderImageOrder: 'newest',
+        nestedFolderTitleFormat: 'folder',
         treatStoriesAsFolders: false,
         treatCarouselsAsFolders: false
+      },
+      storiesMigration: {
+        hasLegacyStoriesCandidates: false,
+        decisionPending: false
+      },
+      carouselsMigration: {
+        hasLegacyCarouselsCandidates: false,
+        decisionPending: false
       }
+    };
+    const tokyoPlace: PlaceDetail = {
+      id: 1,
+      slug: 'tokyo',
+      name: 'Tokyo',
+      kind: 'city',
+      isApproximate: false,
+      latitude: 35.6762,
+      longitude: 139.6503,
+      cityName: 'Tokyo',
+      admin1Name: 'Tokyo',
+      countryName: 'Japan',
+      countryCode: 'JP',
+      description: null,
+      postCount: 2
     };
     const fetchStatsSpy = vi.spyOn(galleryApi, 'fetchStats').mockResolvedValue(baseStats);
     const apiFetchPlacesSpy = vi.spyOn(galleryApi, 'fetchPlaces').mockResolvedValue({
-      items: [
-        {
-          id: 1,
-          slug: 'tokyo',
-          name: 'Tokyo',
-          kind: 'city',
-          source: 'geonames',
-          isApproximate: false,
-          latitude: 35.6762,
-          longitude: 139.6503,
-          cityName: 'Tokyo',
-          admin1Name: 'Tokyo',
-          countryName: 'Japan',
-          countryCode: 'JP',
-          postCount: 2,
-          coverImageUrl: null
-        }
-      ]
+      items: [tokyoPlace]
     });
 
     await appStore.fetchStats({ lightweight: true });
@@ -604,7 +627,23 @@ describe('gallery statistics placement', () => {
     expect(placesStore.hasLoadedList).toBe(true);
     expect(placesStore.items).toHaveLength(1);
 
+    // P1-4: A transient placesStore.listError must NOT permanently lock /places hidden once
+    // a subsequent healthy appStore.fetchStats() reports hasPlaces: true!
+    placesStore.$patch({ hasLoadedList: false, items: [], listError: 'Temporary 503 failure' });
+    await nextTick();
+    expect(sidebarWrapper.find('a[href="/places"]').exists()).toBe(false);
+    expect(topNavWrapper.find('a[href="/places"]').exists()).toBe(false);
+
+    fetchStatsSpy.mockResolvedValue({ ...baseStats, hasPlaces: true });
+    await appStore.fetchStats({ lightweight: true });
+    await nextTick();
+    expect(placesStore.listError).toBeNull();
+    expect(sidebarWrapper.find('a[href="/places"]').exists()).toBe(true);
+    expect(topNavWrapper.find('a[href="/places"]').exists()).toBe(true);
+
     // 1 -> 0 live transition: when stats refresh reports hasPlaces: false, stale cached places clear and nav hides.
+    await placesStore.fetchPlaces();
+    expect(placesStore.items).toHaveLength(1);
     fetchStatsSpy.mockResolvedValue({ ...baseStats, hasPlaces: false });
     await appStore.fetchStats({ lightweight: true });
     await nextTick();
@@ -612,6 +651,18 @@ describe('gallery statistics placement', () => {
     expect(placesStore.items).toEqual([]);
     expect(sidebarWrapper.find('a[href="/places"]').exists()).toBe(false);
     expect(topNavWrapper.find('a[href="/places"]').exists()).toBe(false);
+
+    // P2-1: Slow in-flight fetchPlaces() returning stale empty list must NOT overwrite reset() / syncAvailabilityFromStats(false).
+    let resolveSlowPlaces!: (payload: { items: PlaceDetail[] }) => void;
+    apiFetchPlacesSpy.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveSlowPlaces = resolve; })
+    );
+    const pendingFetch = placesStore.fetchPlaces(true);
+    placesStore.reset();
+    resolveSlowPlaces({ items: [tokyoPlace] });
+    await pendingFetch;
+    expect(placesStore.hasLoadedList).toBe(false);
+    expect(placesStore.items).toEqual([]);
 
     sidebarWrapper.unmount();
     topNavWrapper.unmount();

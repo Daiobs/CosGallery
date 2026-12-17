@@ -1830,7 +1830,7 @@ export class ArchiveCatalogService {
               method: preserved.match_method,
               scannedAt
             });
-            if (preserved.post_id === null) {
+            if (preserved.post_id === null && preserved.identity_policy === 'auto') {
               postAttachTargets.push({ localFolderId, relativePath });
             }
             continue;
@@ -1939,6 +1939,7 @@ export class ArchiveCatalogService {
              AND relative_path = ?
              AND is_active = 1
              AND match_status = 'matched'
+             AND identity_policy = 'auto'
              AND work_id IS NOT NULL
              AND post_id IS NULL`
         );

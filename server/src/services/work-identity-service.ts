@@ -11,9 +11,16 @@ function normalizeRelativeSlashPath(value: string): string {
   return value.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
 }
 
+function foldAscii(value: string): string {
+  return value.replace(/[A-Z]/g, (ch) => ch.toLowerCase());
+}
+
 function joinFolderAndWorkRelativePath(folderNorm: string, workNorm: string): string {
   if (!folderNorm || !workNorm) return '';
-  if (workNorm.toLowerCase().startsWith(`${folderNorm.toLowerCase()}/`)) {
+  if (
+    workNorm.length > folderNorm.length &&
+    foldAscii(workNorm.slice(0, folderNorm.length + 1)) === `${foldAscii(folderNorm)}/`
+  ) {
     const child = workNorm.slice(folderNorm.length + 1);
     return child ? `${folderNorm}/${child}` : '';
   }
@@ -335,6 +342,7 @@ export class WorkIdentityService {
         `SELECT lw.id AS local_work_id,
                 lw.work_id,
                 lw.post_id,
+                lw.identity_policy,
                 lw.local_creator_folder_id,
                 lw.is_active AS local_active,
                 lw.match_status AS local_match_status,
@@ -356,6 +364,7 @@ export class WorkIdentityService {
           local_work_id: number;
           work_id: number | null;
           post_id: number | null;
+          identity_policy: string;
           local_creator_folder_id: number;
           local_active: number;
           local_match_status: string;
@@ -372,6 +381,7 @@ export class WorkIdentityService {
     if (
       !row ||
       row.post_id !== null ||
+      row.identity_policy !== 'auto' ||
       row.work_id === null ||
       row.local_active !== 1 ||
       row.local_match_status !== 'matched' ||
@@ -381,6 +391,15 @@ export class WorkIdentityService {
       (row.primary_local_work_id !== null && Number(row.primary_local_work_id) !== localWorkId)
     ) {
       return false;
+    }
+
+    // Never auto-attach a local copy that is still inside an unfinished LocalFolderAdmissionService item
+    // (e.g. move_intent / files_verified / needs_review before LocalFolderAdmissionService explicitly attaches).
+    if (tableExists(this.database, 'archive_local_admission_items')) {
+      const pendingAdmission = this.database
+        .prepare("SELECT 1 FROM archive_local_admission_items WHERE local_work_id = ? AND state <> 'completed' LIMIT 1")
+        .get(localWorkId);
+      if (pendingAdmission) return false;
     }
 
     // Fail-closed parity with migration 000043: never auto-promote multi-active-copy Works.
@@ -406,7 +425,8 @@ export class WorkIdentityService {
     if (!folderNorm || !workNorm) return false;
     const canonicalSourcePath = joinFolderAndWorkRelativePath(folderNorm, workNorm);
     if (!canonicalSourcePath) return false;
-    const foldedSourcePath = canonicalSourcePath.toLowerCase();
+    const asciiFoldedSourcePath = foldAscii(canonicalSourcePath);
+    const unicodeFoldedSourcePath = canonicalSourcePath.toLowerCase();
     const slashVariants = [
       canonicalSourcePath,
       `${canonicalSourcePath}/`,
@@ -431,7 +451,9 @@ export class WorkIdentityService {
     if (posts.length !== 1) return false;
 
     const postId = Number(posts[0]!.id);
-    // Reject any case-folded competing visible Post on the same volume (including mixed-case variants).
+    // Reject any competing visible Post on the same volume using SQLite's own lower() on BOTH sides
+    // (hitting partial expression index idx_posts_visible_folded_source_path in O(log P) AND staying
+    // consistent on non-ASCII uppercase characters like full-width CJK / accented letters).
     const competingPost = this.database
       .prepare(
         `SELECT p.id
@@ -442,10 +464,10 @@ export class WorkIdentityService {
            AND p.is_deleted = 0
            AND p.deleted_at IS NULL
            AND p.is_trashed = 0
-           AND lower(trim(replace(p.source_path, char(92), '/'), '/')) = ?
+           AND lower(trim(replace(p.source_path, char(92), '/'), '/')) = lower(?)
          LIMIT 1`
       )
-      .get(...(hasVolumeId ? [postId, volumeId, foldedSourcePath] : [postId, foldedSourcePath]));
+      .get(...(hasVolumeId ? [postId, volumeId, canonicalSourcePath] : [postId, canonicalSourcePath]));
     if (competingPost) return false;
 
     // Reject if another active local work in the same creator folder folds to the same expected path.
@@ -461,7 +483,10 @@ export class WorkIdentityService {
     for (const sib of siblingLocals) {
       const sibWorkNorm = normalizeRelativeSlashPath(sib.relative_path);
       const sibCanonical = joinFolderAndWorkRelativePath(folderNorm, sibWorkNorm);
-      if (sibCanonical && sibCanonical.toLowerCase() === foldedSourcePath) {
+      if (
+        sibCanonical &&
+        (foldAscii(sibCanonical) === asciiFoldedSourcePath || sibCanonical.toLowerCase() === unicodeFoldedSourcePath)
+      ) {
         return false;
       }
     }

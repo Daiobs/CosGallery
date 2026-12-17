@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { tableExists } from '../db/schema-compat.js';
 
 export type LaterCompletion = {status:'completed_later';batchId:string;collectionId:string|null;planId:string;itemKey:string;
   workId:number;localWorkId:number;postId:number|null;completedAt:string|null;completionTimeBasis:'batch_completed'|'unavailable';evidence:'exact_directory_scope'};
@@ -121,6 +122,7 @@ export function resolveBatchConfirmedPlanJson(
 ): string | null {
   if (!confirmedJson) return null;
   if (!isConfirmedPlanRef(confirmedJson)) return confirmedJson;
+  if (!tableExists(db, 'archive_local_admission_plans')) return null;
   const planRow = db
     .prepare('SELECT payload_json FROM archive_local_admission_plans WHERE plan_id = ?')
     .get(batchId) as { payload_json?: string | null } | undefined;

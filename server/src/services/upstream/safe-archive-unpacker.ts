@@ -43,7 +43,7 @@ import {
 } from '../../utils/run-process.js';
 import { trustedSevenZip, type SevenZipRunOptions } from '../../utils/trusted-seven-zip.js';
 import { diskSpaceGuard, InsufficientDiskSpaceError, type DiskSpaceGuard } from '../disk-space-guard.js';
-import { isConfirmedPlanRef } from '../local-admission-later-completion.js';
+import { resolveBatchConfirmedPlanJson } from '../local-admission-later-completion.js';
 import { localIngestSettingsService } from '../local-ingest-settings-service.js';
 import { log } from '../log-service.js';
 import { recycleBinAdapter, type RecycleBinAdapter } from '../recycle-bin-adapter.js';
@@ -657,12 +657,20 @@ export function pruneCompletedUpstreamUnpackProvenance(
     if (!job || job.status !== 'ingested' || job.cleanup_status !== 'recycled') {
       continue;
     }
-    const timestamps = [
-      parseIsoTimestampMs(job.updated_at),
-      parseIsoTimestampMs(job.completed_at),
-      parseIsoTimestampMs(entry.provenance.publishedAt)
-    ].filter((ms): ms is number => ms !== null);
-    const recencyMs = timestamps.length > 0 ? Math.max(...timestamps) : null;
+    const rawCandidates = [job.updated_at, job.completed_at, entry.provenance.publishedAt];
+    let hasMalformedTimestamp = false;
+    const timestamps: number[] = [];
+    for (const candidate of rawCandidates) {
+      if (candidate === null || candidate === undefined) continue;
+      if (typeof candidate !== 'string' || candidate.trim().length === 0) continue;
+      const parsed = parseIsoTimestampMs(candidate);
+      if (parsed === null) {
+        hasMalformedTimestamp = true;
+        break;
+      }
+      timestamps.push(parsed);
+    }
+    const recencyMs = !hasMalformedTimestamp && timestamps.length > 0 ? Math.max(...timestamps) : null;
     completedRecycled.push({ ...entry, recencyMs });
   }
   if (completedRecycled.length <= maxRetainedCompleted) {
@@ -1588,9 +1596,10 @@ export function findProtectedPendingAdmissionUnpackJobs(
     for (const row of unfinishedRows) {
       const batchId = String(row.id);
       unfinishedBatchIds.add(batchId);
-      if (row.confirmed_json && !isConfirmedPlanRef(row.confirmed_json)) {
+      const resolvedConfirmed = resolveBatchConfirmedPlanJson(db, batchId, row.confirmed_json);
+      if (resolvedConfirmed) {
         seenPlanIds.add(batchId);
-        inspectPlanPayload(batchId, row.confirmed_json, true);
+        inspectPlanPayload(batchId, resolvedConfirmed, true);
       }
     }
   }

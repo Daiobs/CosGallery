@@ -1126,6 +1126,7 @@ export class LocalReviewWebService {
                    SELECT 1 FROM archive_local_admission_plans p
                    WHERE p.plan_id = local_admission_web_batches.id
                      AND json_valid(p.payload_json)
+                     AND json_type(p.payload_json, '$.items') = 'array'
                  ) THEN ?
                  ELSE confirmed_json
                END

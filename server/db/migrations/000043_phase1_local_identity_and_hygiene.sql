@@ -28,6 +28,10 @@ BEGIN
   ON CONFLICT(creator_id) DO UPDATE SET generation=generation+1,last_error=NULL,failed_generation=NULL,retry_after=NULL;
 END;
 
+CREATE INDEX IF NOT EXISTS idx_posts_visible_folded_source_path
+  ON posts(lower(trim(replace(source_path, char(92), '/'), '/')))
+  WHERE is_deleted = 0 AND deleted_at IS NULL AND is_trashed = 0;
+
 -- Step 1 (Target 2): Backfill deterministic retained_original_count from ingested local_ingest_jobs.
 CREATE TEMP TABLE _phase1_retained_originals AS
 SELECT
@@ -120,6 +124,8 @@ WITH eligible_locals AS (
     AND f.match_status = 'matched'
     AND f.creator_id IS NOT NULL
     AND f.gallery_folder_id IS NOT NULL
+    AND trim(replace(f.relative_path, char(92), '/'), '/') <> ''
+    AND trim(replace(l.relative_path, char(92), '/'), '/') <> ''
     AND gf.role = 'normal'
     AND gf.volume_id = f.volume_id
     AND w.creator_id = f.creator_id
@@ -329,6 +335,7 @@ WHERE state = 'completed'
     SELECT 1 FROM archive_local_admission_plans p
     WHERE p.plan_id = local_admission_web_batches.id
       AND json_valid(p.payload_json)
+      AND json_type(p.payload_json, '$.items') = 'array'
   );
 
 -- Step 5 (Target 4): Bounded historical pruning of scan_runs (keep running, latest 200,
@@ -366,8 +373,9 @@ WHERE substr(key, 1, length('scanner.acknowledged_scan.')) = 'scanner.acknowledg
   );
 
 -- migrate:down
--- Schema rollback removes the added trigger and retained_original_count column cleanly.
+-- Schema rollback removes the added expression index, trigger, and retained_original_count column cleanly.
 -- Reversing one-time data hygiene (promoted identities, compacted redundant JSON, pruned scan_runs)
 -- requires restoring the automatic pre-migration application recovery point.
+DROP INDEX IF EXISTS idx_posts_visible_folded_source_path;
 DROP TRIGGER IF EXISTS rc_dirty_archive_catalog_local_works_retained_update;
 ALTER TABLE archive_catalog_local_works DROP COLUMN retained_original_count;

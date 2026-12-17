@@ -2660,7 +2660,7 @@ export class LocalAdmissionWebService {
               this.db.prepare(
                 `UPDATE local_admission_web_batches
                  SET state=?,error=?,updated_at=?,
-                     confirmed_json=CASE WHEN ?=1 AND EXISTS(SELECT 1 FROM archive_local_admission_plans p WHERE p.plan_id=local_admission_web_batches.id AND json_valid(p.payload_json)) THEN ? ELSE confirmed_json END
+                     confirmed_json=CASE WHEN ?=1 AND EXISTS(SELECT 1 FROM archive_local_admission_plans p WHERE p.plan_id=local_admission_web_batches.id AND json_valid(p.payload_json) AND json_type(p.payload_json,'$.items')='array') THEN ? ELSE confirmed_json END
                  WHERE id=? AND owner_token=?`
               ).run(result.completed?'completed':'needs_review',result.completed?null:'部分图集需要核对；其余独立图集已按原计划执行',now(),result.completed?1:0,CONFIRMED_PLAN_REF_JSON,childId,token);
               if(result.completed)await this.finalizeParent(childId,()=>{this.assertIdle(undefined,id,true);this.assertCreatorIdle(plan.creatorId);});
@@ -2905,9 +2905,9 @@ export class LocalAdmissionWebService {
     this.assertStandalone(id);
     const request=webResumeSchema.parse(raw);if(this.request(request.requestKey,id,'resume',request))return this.get(id);
     const row=this.row(id);
+    if(row.state==='completed')return this.get(id);
     const resolvedPlanJson=resolveBatchConfirmedPlanJson(this.db,id,row.confirmed_json);
     if(!resolvedPlanJson)throw new AdmissionWebError('尚未确认，请先预览并确认');
-    if(row.state==='completed')return this.get(id);
     if(['running','queued'].includes(this.effectiveState(row)))throw new AdmissionWebError('原任务仍在执行，不重复提交');
     this.assertIdle(id);const plan=admissionPlanSchema.parse(JSON.parse(resolvedPlanJson));const token=formatOwnerTokenWithIdentity(randomUUID(),getCurrentProcessIdentity());
     this.db.exec('BEGIN IMMEDIATE');
@@ -2941,7 +2941,7 @@ export class LocalAdmissionWebService {
         this.db.prepare(
           `UPDATE local_admission_web_batches
            SET state=?,error=?,updated_at=?,
-               confirmed_json=CASE WHEN ?=1 AND EXISTS(SELECT 1 FROM archive_local_admission_plans p WHERE p.plan_id=local_admission_web_batches.id AND json_valid(p.payload_json)) THEN ? ELSE confirmed_json END
+               confirmed_json=CASE WHEN ?=1 AND EXISTS(SELECT 1 FROM archive_local_admission_plans p WHERE p.plan_id=local_admission_web_batches.id AND json_valid(p.payload_json) AND json_type(p.payload_json,'$.items')='array') THEN ? ELSE confirmed_json END
            WHERE id=? AND owner_token=?`
         ).run(result.completed?'completed':'needs_review',result.completed?null:'部分图集需要核对；其余独立图集已按原计划执行',now(),result.completed?1:0,CONFIRMED_PLAN_REF_JSON,id,token);
         try{if(result.completed){this.assertIdle(id);await runAdmissionCollectionExclusive(this.db,()=>this.finalizeParent(id,()=>{this.assertIdle(id,undefined,true);this.assertCreatorIdle(plan.creatorId);}));}}

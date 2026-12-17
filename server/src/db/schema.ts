@@ -616,6 +616,7 @@ CREATE INDEX IF NOT EXISTS idx_images_filename_lc_visible
 CREATE INDEX IF NOT EXISTS idx_posts_folder_visible_sort ON posts(folder_id, is_deleted, is_trashed, sort_timestamp DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_posts_visible_sort ON posts(is_deleted, is_trashed, sort_timestamp DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_posts_visible_effective_time ON posts(is_deleted, is_trashed, COALESCE(taken_at, sort_timestamp) DESC, sort_timestamp DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_posts_visible_folded_source_path ON posts(lower(trim(replace(source_path, char(92), '/'), '/'))) WHERE is_deleted = 0 AND deleted_at IS NULL AND is_trashed = 0;
 CREATE INDEX IF NOT EXISTS idx_posts_type_visibility ON posts(post_type, is_deleted, is_trashed);
 CREATE INDEX IF NOT EXISTS idx_posts_place_visibility ON posts(place_id, is_deleted, is_trashed, sort_timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_posts_trashed_listing ON posts(is_trashed, is_deleted, trashed_at DESC, id DESC);

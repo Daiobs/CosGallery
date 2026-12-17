@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { tableExists, tableHasColumn } from '../db/schema-compat.js';
 import { effectiveWorkSortSql } from '../db/work-sort-sql.js';
 import {
   buildNoCompetingFolderOwnerSql,
@@ -141,15 +142,15 @@ export class ResourceCatalogBuilder {
       const legacyFallbackPostSubquery = buildUniqueLegacyPostIdSubquerySql('l', 'f', 'w', {
         includeVolumeCheck: true
       });
-      const queryLocals = (includeRetainedColumn: boolean) =>
-        db
-          .prepare(
-            `SELECT l.id,l.work_id AS workId,p.id AS postId,l.folder_name AS directoryName,l.is_active AS active,
+      const hasRetainedOriginalColumn = tableHasColumn(db, 'archive_catalog_local_works', 'retained_original_count');
+      const locals = db
+        .prepare(
+          `SELECT l.id,l.work_id AS workId,p.id AS postId,l.folder_name AS directoryName,l.is_active AS active,
         f.is_active AS folderActive,f.creator_id AS ownerId,f.match_status AS matchStatus,l.match_status AS localMatchStatus,
         gallery_folder.role AS folderRole,f.gallery_folder_id AS folderId,
         p.folder_id AS postFolderId,${effectiveWorkSortSql('w.id', 'p.sort_timestamp')} AS sortTimestamp,p.is_deleted AS deleted,p.is_trashed AS trashed,
         l.other_file_count AS otherFileCount,
-        ${includeRetainedColumn ? 'l.retained_original_count' : 'NULL'} AS retainedOriginalCount,
+        ${hasRetainedOriginalColumn ? 'l.retained_original_count' : 'NULL'} AS retainedOriginalCount,
         CASE WHEN first_image.folder_id=p.folder_id AND lower(first_image.filename) IN ('cover.jpg','cover.jpeg','cover.png','cover.webp','cover.avif','cover.gif') THEN 1 ELSE 0 END AS explicitCover,
         CASE WHEN f.gallery_folder_id IS NOT NULL AND ${buildNoCompetingFolderOwnerSql('f.gallery_folder_id', 'f')} THEN 1 ELSE 0 END AS uniqueFolderOwner,
         f.volume_id AS folderVolumeId,gallery_folder.volume_id AS galleryFolderVolumeId,post_folder.volume_id AS postFolderVolumeId
@@ -161,18 +162,8 @@ export class ResourceCatalogBuilder {
         LEFT JOIN post_items first_item ON first_item.post_id=p.id AND first_item.position=1
         LEFT JOIN images first_image ON first_image.id=first_item.image_id
         WHERE w.creator_id=? ORDER BY l.id`,
-          )
-          .all(creatorId) as unknown as Copy[];
-      let locals: Copy[];
-      try {
-        locals = queryLocals(true);
-      } catch (err) {
-        if (/no such column/i.test(String(err))) {
-          locals = queryLocals(false);
-        } else {
-          throw err;
-        }
-      }
+        )
+        .all(creatorId) as unknown as Copy[];
       const isCopyOwned = (copy: Copy | undefined): copy is Copy =>
         Boolean(
           copy &&
@@ -308,15 +299,14 @@ export class ResourceCatalogBuilder {
       const ingestTargetNorm = "rtrim(replace(j.target_path,char(92),'/'),'/')";
       const localAbsNorm = "rtrim(replace(l.absolute_path,char(92),'/'),'/')";
       const localRelSuffix = "'/' || trim(replace(f.relative_path,char(92),'/'),'/') || '/' || trim(replace(l.relative_path,char(92),'/'),'/')";
-      let ingestRetention: Array<{
+      const ingestRetention: Array<{
         localId: number;
         minCount: number;
         maxCount: number;
-      }> = [];
-      try {
-        ingestRetention = db
-          .prepare(
-            `SELECT l.id AS localId,
+      }> = tableExists(db, 'local_ingest_jobs')
+        ? (db
+            .prepare(
+              `SELECT l.id AS localId,
               MIN(CAST(json_extract(j.summary_json,'$.retainedOriginalCount') AS INTEGER)) AS minCount,
               MAX(CAST(json_extract(j.summary_json,'$.retainedOriginalCount') AS INTEGER)) AS maxCount
               FROM archive_catalog_works w JOIN archive_catalog_local_works l ON l.work_id=w.id
@@ -340,17 +330,13 @@ export class ResourceCatalogBuilder {
               AND json_valid(j.summary_json) AND json_type(j.summary_json,'$.retainedOriginalCount')='integer'
               AND json_extract(j.summary_json,'$.retainedOriginalCount')>=0
               GROUP BY l.id`,
-          )
-          .all(creatorId) as unknown as Array<{
-          localId: number;
-          minCount: number;
-          maxCount: number;
-        }>;
-      } catch (err) {
-        if (!/no such table/i.test(String(err))) {
-          throw err;
-        }
-      }
+            )
+            .all(creatorId) as unknown as Array<{
+            localId: number;
+            minCount: number;
+            maxCount: number;
+          }>)
+        : [];
       const retainedByIngest = new Map(
         ingestRetention.map((row) => [
           row.localId,
