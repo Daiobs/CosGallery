@@ -14,7 +14,7 @@ export type ArchiveCatalogListOptions = {
   rating?: ArchiveCatalogRating | 'unclassified';
   active?: 'active' | 'inactive' | 'all';
   hasLocal?: 'yes' | 'no';
-  hasSource?: 'yes' | 'no' | 'no-unchecked' | 'no-not-found';
+  hasSource?: 'yes' | 'no';
   state?: ArchiveCatalogState;
   query?: string;
 };
@@ -77,7 +77,7 @@ export type ArchiveCatalogCreatorsPayload = {
 export type ArchiveCatalogCreatorDetail = ArchiveCatalogCreatorListItem & {
   localFolders: ManagedLocalFolder[];
   unlinkedLocalFolders: ManagedLocalFolder[];
-  impact: { sources:number; collections:number; remoteWorks:number; localWorks:number; unfinishedDownloadTasks:number; localFolders:number };
+  impact: { sources: number; collections: number; remoteWorks: number; localWorks: number; localFolders: number };
   aliases: Array<{
     id: string;
     alias: string;
@@ -181,11 +181,6 @@ export class ArchiveCatalogQueryService {
 
   listCreators(options: ArchiveCatalogListOptions): ArchiveCatalogCreatorsPayload {
     const allItems = this.buildCreatorItems();
-    const checkStates = new Map<number, string>();
-    if (options.hasSource === 'no-unchecked' || options.hasSource === 'no-not-found') {
-      const tasks = this.database.prepare(`SELECT creator_id, status FROM archive_catalog_metadata_tasks WHERE source='costuan'`).all() as Array<{creator_id:number;status:string}>;
-      for (const task of tasks) checkStates.set(task.creator_id, task.status);
-    }
     const normalizedQuery = normalizeSearch(options.query ?? '');
     const aliasMatches = new Set<number>();
     if (normalizedQuery) {
@@ -203,8 +198,6 @@ export class ArchiveCatalogQueryService {
       if (options.rating && item.rating !== (options.rating === 'unclassified' ? null : options.rating)) return false;
       if (options.hasLocal && (item.localWorks > 0) !== (options.hasLocal === 'yes')) return false;
       if (options.hasSource && (item.sourceCount > 0) !== (options.hasSource === 'yes')) return false;
-      if (options.hasSource === 'no-unchecked' && checkStates.has(item.id)) return false;
-      if (options.hasSource === 'no-not-found' && checkStates.get(item.id) !== 'not_found') return false;
       if (
         normalizedQuery
         && !normalizeSearch(item.name).includes(normalizedQuery)
@@ -340,10 +333,11 @@ export class ArchiveCatalogQueryService {
       localFolders: allLocalFolders.filter(folder => folder.creatorId === creatorId),
       unlinkedLocalFolders: allLocalFolders.filter(folder => folder.creatorId === null),
       impact: {
-        sources:item.sourceCount,collections:item.sourceCollections,remoteWorks:item.remoteWorks,localWorks:item.localWorks,localFolders:item.localFolderCount,
-        unfinishedDownloadTasks: (this.database.prepare(`SELECT count(*) AS count FROM archive_catalog_download_tasks tasks
-          JOIN archive_catalog_source_works sw ON sw.id=tasks.source_work_id JOIN archive_catalog_works works ON works.id=sw.work_id
-          WHERE works.creator_id=? AND tasks.status NOT IN ('ingested','cancelled')`).get(creatorId) as {count:number}).count
+        sources: item.sourceCount,
+        collections: item.sourceCollections,
+        remoteWorks: item.remoteWorks,
+        localWorks: item.localWorks,
+        localFolders: item.localFolderCount
       },
       // Same-name source/history rows are evidence. Only redundant manual rows
       // are omitted from the editor while older databases await migration.

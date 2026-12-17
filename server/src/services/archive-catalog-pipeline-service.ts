@@ -41,9 +41,7 @@ import {
   type ArchiveDownloadTaskSummary
 } from './archive-download-task-service.js';
 import {
-  ArchiveMetadataTaskService,
-  validateArchiveIds,
-  type ArchiveMetadataPlanResult
+  validateArchiveIds
 } from './archive-metadata-task-service.js';
 
 export type ArchiveCatalogPipelineResult = {
@@ -51,9 +49,6 @@ export type ArchiveCatalogPipelineResult = {
   local: LocalReconciliationResult;
   report: ArchiveCatalogReport['summary'];
   reportPath: string;
-  plan: ArchiveDownloadPlanResult;
-  tasks: ArchiveDownloadTaskSummary;
-  metadata: ArchiveMetadataPlanResult;
 };
 
 export type ArchiveCatalogCreatorPipelineResult = {
@@ -537,8 +532,6 @@ export class ArchiveCatalogPipelineService {
       options.reportPath ?? path.join(appConfig.dataRoot, 'catalog', 'archive-catalog-report.json')
     );
     const catalogService = new ArchiveCatalogService(this.database);
-    const downloadService = new ArchiveDownloadTaskService(this.database);
-    const metadataService = new ArchiveMetadataTaskService(this.database);
 
     options.onProgress?.('正在只读核对图库账本……');
     const fold = (value: string) => (process.platform === 'win32' ? value.toLocaleLowerCase() : value);
@@ -695,19 +688,8 @@ export class ArchiveCatalogPipelineService {
     await fs.mkdir(path.dirname(reportPath), { recursive: true });
     await fs.writeFile(reportPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
 
-    const configuredInboxRoot = this.getSetting(ARCHIVE_CATALOG_INBOX_ROOT_SETTING_KEY);
-    const targetRoot = configuredInboxRoot
-      ?? downloadService.getLatestTargetRoot()
-      ?? options.defaultInboxRoot
-      ?? path.join(path.dirname(galleryRoot), 'cos待入库');
-
-    options.onProgress?.('正在根据平台作品与本地收录差集生成缺失任务……');
-    const plan = downloadService.planMissing({ targetRoot, provider: 'baidu' });
-    options.onProgress?.('正在生成本地博主元数据采集任务……');
-    const metadata = metadataService.planLocalOnly({ source: 'costuan' });
     const refreshedAt = new Date().toISOString();
     this.setSettings([
-      { key: ARCHIVE_CATALOG_INBOX_ROOT_SETTING_KEY, value: plan.targetRoot },
       { key: ARCHIVE_CATALOG_LAST_REFRESH_AT_SETTING_KEY, value: refreshedAt }
     ]);
 
@@ -715,10 +697,7 @@ export class ArchiveCatalogPipelineService {
       refreshedAt,
       local,
       report: report.summary,
-      reportPath,
-      plan,
-      tasks: downloadService.list({ limit: 1 }).summary,
-      metadata
+      reportPath
     };
   }
 

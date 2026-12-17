@@ -1628,22 +1628,18 @@ describe('ArchiveCatalogView', () => {
     expect(scanLocalIngestInbox).not.toHaveBeenCalled();
   });
 
-  it('keeps the explicit roster plan operation single and navigates to Stage 2 without replay on navigation', async () => {
-    vi.mocked(fetchLocalIngestSettings).mockResolvedValue({ ...localIngestSettings, inboxRoot: 'X:\\isolated-inbox' });
+  it('does not trigger retired download task planning or navigate to Costuan workspace from the ledger', async () => {
     const router = createRouter({ history: createMemoryHistory(), routes: [
       { path: '/archive-catalog', component: ArchiveCatalogView },
-      { path: '/creator-admission/costuan', name: 'costuan-admission', component: CostuanWorkspace }
+      { path: '/creator-admission/upstream-radar', name: 'upstream-radar', component: { template: '<div data-test="radar" />' } }
     ] });
     await router.push('/archive-catalog'); await router.isReady();
     const root = mount(defineComponent({ template: '<RouterView />' }), { global: { plugins: [router] } }); await flushPromises();
     const roster = root.findComponent({ name: 'ManagedCreatorRoster' });
-    roster.vm.$emit('plan-downloads', 35); await flushPromises();
-    expect(planArchiveDownloadTasks).toHaveBeenCalledExactlyOnceWith('X:\\isolated-inbox', [35]);
-    expect(router.currentRoute.value.path).toBe('/creator-admission/costuan');
-    expect(router.currentRoute.value.query.workspace).toBe('staging');
-    await router.push('/archive-catalog'); await flushPromises();
-    await router.push('/creator-admission/costuan?workspace=staging'); await flushPromises();
-    expect(planArchiveDownloadTasks).toHaveBeenCalledTimes(1);
+    expect(roster.exists()).toBe(true);
+    expect(planArchiveDownloadTasks).not.toHaveBeenCalled();
+    expect(fetchLocalIngestSettings).not.toHaveBeenCalled();
+    expect(router.currentRoute.value.path).toBe('/archive-catalog');
   });
 
   it('locates a review return Job only within its explicit creator and retains that page on subsequent refresh', async () => {

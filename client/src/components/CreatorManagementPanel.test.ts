@@ -14,7 +14,7 @@ vi.mock('../api/gallery',()=>({fetchArchiveCatalogCreator:vi.fn()}));
 vi.mock('../api/local-admission',()=>({fetchAdmissionBatches:vi.fn()}));
 vi.mock('../api/managed-creators',()=>({createManagedCreator:vi.fn(),fetchManagedCreatorEditingState:vi.fn(),saveManagedCreatorProfile:vi.fn(),saveManagedCreatorDirectories:vi.fn(),updateManagedCreator:vi.fn(),addManagedAlias:vi.fn(),deleteManagedAlias:vi.fn(),setManagedCreatorActive:vi.fn(),previewManagedCreatorDeletion:vi.fn(),deleteUnusedManagedCreator:vi.fn(),linkManagedFolder:vi.fn(),unlinkManagedFolder:vi.fn(),fetchIngestDestination:vi.fn(),setIngestDestination:vi.fn()}));
 const button=(w:ReturnType<typeof mount>,text:string)=>w.findAll('button').find(item=>item.text()===text)!;
-const panel=(tab:CreatorPanelTab='overview',creatorId:number|null=1)=>mount(CreatorManagementPanel,{props:{creatorId,tab},global:{stubs:{FirstCollectionSelector:{name:'FirstCollectionSelector',props:['active'],template:'<div data-test="source-check" :data-active="active" />'},SourceEvidencePanel:{name:'SourceEvidencePanel',data:()=>({hasUnsavedChanges:false,isBusy:false}),template:'<div data-test="source-evidence" />'}}}});
+const panel=(tab:CreatorPanelTab='overview',creatorId:number|null=1)=>mount(CreatorManagementPanel,{props:{creatorId,tab},global:{stubs:{SourceEvidencePanel:{name:'SourceEvidencePanel',data:()=>({hasUnsavedChanges:false,isBusy:false}),template:'<div data-test="source-evidence" />'}}}});
 const preview:api.ManagedCreatorDeletionPreview={creatorId:1,name:'Alpha',eligible:true,blockers:[],confirmationToken:'preview-v1',removableAliases:2,removalScope:[{kind:'creator',label:'博主身份',count:1},{kind:'aliases',label:'名称及别名',count:2},{kind:'sources',label:'来源身份',count:1},{kind:'collections',label:'来源合集',count:3},{kind:'sourceWorks',label:'来源作品',count:4},{kind:'works',label:'无本地副本的作品',count:4}]};
 const chooseIdentity=(value:ArchiveCatalogCreatorDetail)=>{vi.mocked(fetchArchiveCatalogCreator).mockResolvedValue(structuredClone(value));vi.mocked(api.fetchManagedCreatorEditingState).mockResolvedValue(editingState(value));};
 describe('creator management panel lifecycle and save scopes',()=>{
@@ -28,11 +28,11 @@ describe('creator management panel lifecycle and save scopes',()=>{
     vi.mocked(api.fetchIngestDestination).mockResolvedValue(structuredClone(destination));vi.mocked(api.setManagedCreatorActive).mockResolvedValue(structuredClone(creator));
     vi.mocked(api.previewManagedCreatorDeletion).mockResolvedValue(structuredClone(preview));vi.mocked(api.deleteUnusedManagedCreator).mockResolvedValue({deleted:true,creatorId:1});
   });
-  it('opens a read-only overview, keeps source task components lazy and inactive when hidden',async()=>{
+  it('opens a read-only overview, keeps source evidence lazy and hidden when returning to overview',async()=>{
     const w=panel();await flushPromises();expect(w.get('.creator-panel').attributes('aria-modal')).toBe('true');expect(w.text()).toContain('尚无来源记录，不能据此判断已全部收齐');
-    expect(api.fetchManagedCreatorEditingState).not.toHaveBeenCalled();expect(w.find('[data-test=source-check]').exists()).toBe(false);expect(w.find('[data-test=source-evidence]').exists()).toBe(false);expect(w.find('.save-bar').exists()).toBe(false);
-    await w.setProps({tab:'sources'});await flushPromises();expect(w.get('[data-test=source-check]').attributes('data-active')).toBe('true');expect(w.find('[data-test=source-evidence]').exists()).toBe(true);
-    await w.setProps({tab:'overview'});expect(w.get('[data-test=source-check]').attributes('data-active')).toBe('false');expect(w.get('#creator-content-sources').isVisible()).toBe(false);expect(api.saveManagedCreatorProfile).not.toHaveBeenCalled();
+    expect(api.fetchManagedCreatorEditingState).not.toHaveBeenCalled();expect(w.find('[data-test=source-evidence]').exists()).toBe(false);expect(w.find('.save-bar').exists()).toBe(false);
+    await w.setProps({tab:'sources'});await flushPromises();expect(w.find('[data-test=source-evidence]').exists()).toBe(true);expect(button(w,'生成此博主的缺失获取任务')).toBeUndefined();
+    await w.setProps({tab:'overview'});expect(w.get('#creator-content-sources').isVisible()).toBe(false);expect(api.saveManagedCreatorProfile).not.toHaveBeenCalled();
   });
   it.each([1440,1920,390])('opens a true modal without moving the background at width %i',async(width)=>{
     vi.spyOn(window,'innerWidth','get').mockReturnValue(width);
@@ -45,8 +45,6 @@ describe('creator management panel lifecycle and save scopes',()=>{
     vi.mocked(api.saveManagedCreatorProfile).mockResolvedValue(savedState({...creator,name:'Renamed'}));
     await w.get('.profile-form').trigger('submit');await flushPromises();
     await w.setProps({tab:'sources'});await flushPromises();
-    vi.mocked(fetchArchiveCatalogCreator).mockResolvedValue({...creator,name:'Background saved name'});
-    w.getComponent({name:'FirstCollectionSelector'}).vm.$emit('planned',[1]);await flushPromises();
     expect(modal).toHaveBeenCalledTimes(1);expect(scroll).not.toHaveBeenCalled();
   });
   it('restores the previous scroll lock and opener focus without scrolling when closed',async()=>{
@@ -190,13 +188,13 @@ describe('creator management panel lifecycle and save scopes',()=>{
     const value=editingState();value.preferredLocalCreatorFolderId=9;value.destination={...destination,preferredLocalCreatorFolderId:9,mode:'preferred-unavailable',resolvedLocalCreatorFolderId:null,resolvedGalleryFolderId:null,resolvedCreatorDirectory:null,message:'首选目录不可用',candidates:[{...destination.candidates[0]!,valid:false,unavailableReason:'目录不在当前图库范围'}]};vi.mocked(api.fetchManagedCreatorEditingState).mockResolvedValue(value);
     const w=panel('directories');await flushPromises();expect(w.text()).toContain('首选目录不可用');expect(w.text()).toContain('目录不在当前图库范围');expect(w.get('#creator-content-directories').findAll('select')[1]!.findAll('option')[1]!.attributes('disabled')).toBeDefined();expect(button(w,'保存目录设置').attributes('disabled')).toBeDefined();expect(api.saveManagedCreatorDirectories).not.toHaveBeenCalled();
   });
-  it('refreshes saved facts after source work without overwriting either unsaved editor draft',async()=>{
-    const w=panel('profile');await flushPromises();await w.get('.profile-form input').setValue('My draft');await w.setProps({tab:'directories'});await button(w,'拟解除').trigger('click');await w.setProps({tab:'sources'});vi.mocked(fetchArchiveCatalogCreator).mockResolvedValue({...creator,name:'Background saved name',remoteWorks:4});w.findComponent({name:'FirstCollectionSelector'}).vm.$emit('planned',[1]);await flushPromises();expect(w.get('h2').text()).toBe('Background saved name');expect(w.vm.dirtyTabs).toEqual(['profile','directories']);await w.setProps({tab:'profile'});expect(w.get('.profile-form input').element.value).toBe('My draft');await w.setProps({tab:'directories'});expect(w.text()).toContain('解除关联：Directory');expect(api.saveManagedCreatorProfile).not.toHaveBeenCalled();expect(api.saveManagedCreatorDirectories).not.toHaveBeenCalled();
+  it('keeps profile and directory unsaved drafts intact while visiting the sources tab',async()=>{
+    const w=panel('profile');await flushPromises();await w.get('.profile-form input').setValue('My draft');await w.setProps({tab:'directories'});await button(w,'拟解除').trigger('click');await w.setProps({tab:'sources'});await flushPromises();expect(w.find('[data-test=source-evidence]').exists()).toBe(true);expect(w.vm.dirtyTabs).toEqual(['profile','directories']);await w.setProps({tab:'profile'});expect(w.get('.profile-form input').element.value).toBe('My draft');await w.setProps({tab:'directories'});expect(w.text()).toContain('解除关联：Directory');expect(api.saveManagedCreatorProfile).not.toHaveBeenCalled();expect(api.saveManagedCreatorDirectories).not.toHaveBeenCalled();
   });
   it('blocks state changes with unsaved data and refreshes clean revisions after explicit deactivate and restore',async()=>{
-    const w=panel('profile');await flushPromises();await w.get('.profile-form input').setValue('Draft');expect(button(w,'停用博主').attributes('disabled')).toBeDefined();await w.get('.profile-form input').setValue('Alpha');await button(w,'停用博主').trigger('click');expect(api.setManagedCreatorActive).not.toHaveBeenCalled();expect(w.text()).toContain('未完成下载 0');
+    const w=panel('profile');await flushPromises();await w.get('.profile-form input').setValue('Draft');expect(button(w,'停用博主').attributes('disabled')).toBeDefined();await w.get('.profile-form input').setValue('Alpha');await button(w,'停用博主').trigger('click');expect(api.setManagedCreatorActive).not.toHaveBeenCalled();expect(w.text()).toContain('来源 1 · 合集 0 · 本地作品 1');expect(w.text()).not.toContain('未完成下载');
     vi.mocked(api.setManagedCreatorActive).mockResolvedValueOnce({...creator,isActive:false});vi.mocked(api.fetchManagedCreatorEditingState).mockResolvedValueOnce({...editingState({...creator,isActive:false}),profileRevision:'after-deactivate'});await button(w,'确认变更').trigger('click');await flushPromises();expect(api.setManagedCreatorActive).toHaveBeenCalledWith(1,false);
-    await button(w,'恢复博主').trigger('click');await button(w,'确认变更').trigger('click');await flushPromises();expect(api.setManagedCreatorActive).toHaveBeenLastCalledWith(1,true);expect(api.saveManagedCreatorProfile).not.toHaveBeenCalled();expect(w.emitted('plan-downloads')).toBeUndefined();
+    await button(w,'恢复博主').trigger('click');await button(w,'确认变更').trigger('click');await flushPromises();expect(api.setManagedCreatorActive).toHaveBeenLastCalledWith(1,true);expect(api.saveManagedCreatorProfile).not.toHaveBeenCalled();
   });
   it.each([{seedSource:'manual',isActive:true},{seedSource:'hentaiclub',isActive:false},{seedSource:'costuan',isActive:false}])('offers explicit deletion review for $seedSource active=$isActive',async state=>{
     chooseIdentity({...unusedCreator,...state});const w=panel('profile');await flushPromises();expect(w.get('[data-test=creator-deletion]').text()).toContain('适用于所有来源');if(state.isActive)expect(w.text()).toContain('此博主仍启用，请先停用');expect(api.previewManagedCreatorDeletion).not.toHaveBeenCalled();expect(api.deleteUnusedManagedCreator).not.toHaveBeenCalled();await w.get('[data-test=preview-creator-deletion]').trigger('click');await flushPromises();expect(api.previewManagedCreatorDeletion).toHaveBeenCalledExactlyOnceWith(1);

@@ -921,7 +921,7 @@ describe.sequential('W1-S2A persistence fail-closed, init-db, auth state machine
         const bridgeHeaders = { ...host, 'x-cosgallery-bridge-token': bridgeToken };
         const bridgeRead = await requestTestApp(ctx.app, 'GET', '/api/archive-bridge/ping', bridgeHeaders);
         expect(bridgeRead.status).toBe(200);
-        const bridgeWrite = await requestTestApp(ctx.app, 'POST', '/api/archive-bridge/download-tasks/claim', bridgeHeaders, { workerId: 'w1' });
+        const bridgeWrite = await requestTestApp(ctx.app, 'POST', '/api/archive-bridge/upstream-staging/claim', bridgeHeaders, { workerId: 'w1' });
         expect(bridgeWrite.status).toBe(503);
         expect(bridgeWrite.body.code).toBe('AUTH_CONFIG_CORRUPT');
 

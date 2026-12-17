@@ -1577,27 +1577,7 @@ describe('SettingsView', () => {
               unresolvedCreatorFolders: 0,
               unresolvedLocalWorks: 0
             },
-            reportPath: '/report.json',
-            plan: {
-              created: 0,
-              existing: 0,
-              removedOutOfScope: 0,
-              reconciledLocal: 5,
-              skippedWithoutOrder: 0,
-              skippedWithoutDelivery: 0,
-              targetRoot: '/inbox'
-            },
-            tasks: {
-              total: 0,
-              pending: 0,
-              claimed: 0,
-              downloading: 0,
-              staged: 0,
-              downloaded: 0,
-              ingested: 0,
-              failed: 0,
-              cancelled: 0
-            }
+            reportPath: '/report.json'
           }
         });
 
@@ -2134,7 +2114,7 @@ describe('SettingsView', () => {
       expect(wrapper.get('[data-test="diagnostics-badge-runtime"]').text()).toContain('Node major mismatch');
       expect(wrapper.get('[data-test="diagnostics-badge-low-space"]').text()).toContain('1 low-space volume');
       expect(wrapper.get('[data-test="diagnostics-badge-nondaily"]').text()).toContain('2 non-daily recovery point');
-      expect(wrapper.get('[data-test="diagnostics-badge-active-ops"]').text()).toContain('5 active task');
+      expect(wrapper.get('[data-test="diagnostics-badge-active-ops"]').text()).toContain('4 active task');
 
       // Expand details and inspect all diagnostic panels.
       await wrapper.get('[data-test="status-diagnostics-toggle"]').trigger('click');

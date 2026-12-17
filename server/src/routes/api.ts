@@ -4,18 +4,13 @@ import { ACCENT_COLORS } from '../types/accent-color.js';
 import { getAppearance, saveAppearance } from '../services/appearance-service.js';
 
 import { AUTH_PASSWORD_MAX_LENGTH, AUTH_PASSWORD_MIN_LENGTH, authService } from '../services/auth-service.js';
-import { ARCHIVE_CATALOG_INBOX_ROOT_SETTING_KEY } from '../constants/app-setting-keys.js';
 import { databaseManager } from '../db/database.js';
-import { appSettingsRepository, maintenanceRepository, postRepository, scanRunRepository } from '../db/repositories.js';
+import { maintenanceRepository, postRepository, scanRunRepository } from '../db/repositories.js';
 import {
   readLegacyPostMemberFingerprints,
   type LegacyPostTrashDeletePrecondition
 } from '../db/legacy-post-removal.js';
 import { volumeRegistryService } from '../services/volume-registry-service.js';
-import {
-  ArchiveCatalogPipelineService,
-  type ArchiveCatalogPipelineResult
-} from '../services/archive-catalog-pipeline-service.js';
 import { ArchiveCatalogQueryService } from '../services/archive-catalog-query-service.js';
 import { CatalogReconcileSafetyError } from '../services/archive-catalog-service.js';
 import { ManagedCreatorError, ManagedCreatorService, managedFolderRatingSchema } from '../services/managed-creator-service.js';
@@ -29,9 +24,6 @@ import {
   ArchiveBridgeService,
   archiveBridgeTokenExpiresInDaysSchema
 } from '../services/archive-bridge-service.js';
-import { ArchiveDownloadTaskService } from '../services/archive-download-task-service.js';
-import { ArchiveMetadataTaskService } from '../services/archive-metadata-task-service.js';
-import { createCreatorSyncReadRouter } from './creator-sync-read-routes.js';
 import { createResourceCatalogRouter } from './resource-catalog-routes.js';
 import { createSourceEvidenceRouter } from './source-evidence-routes.js';
 import { createLocalAdmissionWebRouter } from './local-admission-web-routes.js';
@@ -41,11 +33,6 @@ import { createApplicationRecoveryRouter } from './application-recovery-routes.j
 import { createCompanionGrantRouter } from './companion-grant-routes.js';
 import { createMediaTrashRouter } from './media-trash-routes.js';
 import {
-  localIngestService,
-  type LocalIngestJob,
-  type LocalIngestJobFilter
-} from '../services/local-ingest-service.js';
-import {
   LocalIngestOperationActiveError,
   localIngestOperationCoordinator,
   type LocalIngestOperationContext,
@@ -53,12 +40,10 @@ import {
   type LocalIngestOperationRun,
   type LocalIngestOperationSnapshot
 } from '../services/local-ingest-operation-coordinator.js';
-import { localIngestSettingsService } from '../services/local-ingest-settings-service.js';
 import {
   LocalIngestDestinationError,
   LocalIngestDestinationService
 } from '../services/local-ingest-destination-service.js';
-import { recycleBinAdapter } from '../services/recycle-bin-adapter.js';
 import {
   FOLDER_SHARE_PASSWORD_MAX_LENGTH,
   FOLDER_SHARE_PASSWORD_MIN_LENGTH,
@@ -156,7 +141,6 @@ router.use('/admin/upstream-radar', createUpstreamRadarRouter());
 router.use('/admin/local-review', managedAccess, createLocalReviewRouter());
 router.use('/admin/archive-catalog/source-evidence', managedAccess, createSourceEvidenceRouter());
 router.use('/admin/archive-catalog/resource-catalog', requireCapability('canAccessSettings', 'Admin access is required.'), createResourceCatalogRouter());
-router.use('/admin/archive-catalog', requireCapability('canAccessSettings', 'Admin access is required.'), createCreatorSyncReadRouter());
 router.post('/admin/archive-catalog/creators', managedAccess, (request, response) => {
   managedResponse(response, () => new ManagedCreatorService().create(request.body), 201);
 });
@@ -259,29 +243,8 @@ router.post('/admin/archive-catalog/local-creator-folders/:id/unlink', managedAc
     new ManagedCreatorService().unlinkFolder(id, request.body));
 });
 
-function operationCurrentJob(job: LocalIngestJob) {
-  return {
-    id: job.id,
-    creatorId: job.creatorId,
-    creatorName: job.creatorName,
-    archiveName: job.sourceArchiveName,
-    status: job.status,
-    phase: job.phase
-  };
-}
-
 function currentLocalIngestOperation(): LocalIngestOperationSnapshot {
-  const snapshot = localIngestOperationCoordinator.snapshot();
-  const currentId = snapshot.run?.currentJob?.id;
-  if (currentId && snapshot.run) {
-    try {
-      snapshot.run.currentJob = operationCurrentJob(localIngestService.getJob(currentId));
-    } catch {
-      // A lightweight status read must remain available even if a concurrently
-      // completed job was removed by an explicit future maintenance action.
-    }
-  }
-  return snapshot;
+  return localIngestOperationCoordinator.snapshot();
 }
 
 async function respondWithLocalIngestOperation<T>(
@@ -481,66 +444,10 @@ const archiveCatalogQuerySchema = z.object({
   rating: z.enum(['R15', 'R18', 'unclassified']).optional(),
   active: z.enum(['active', 'inactive', 'all']).default('active'),
   hasLocal: z.enum(['yes', 'no']).optional(),
-  hasSource: z.enum(['yes', 'no', 'no-unchecked', 'no-not-found']).optional(),
+  hasSource: z.enum(['yes', 'no']).optional(),
   state: z.enum(['missing', 'complete', 'no-local', 'no-source', 'unresolved']).optional(),
   q: z.string().trim().max(160).optional()
 });
-const archiveDownloadTaskStatusSchema = z.enum([
-  'pending',
-  'claimed',
-  'staged',
-  'downloading',
-  'downloaded',
-  'ingested',
-  'failed',
-  'cancelled'
-]);
-const archiveDownloadTaskQuerySchema = z.object({
-  status: archiveDownloadTaskStatusSchema.optional(),
-  creatorId: z.coerce.number().int().positive().optional(),
-  limit: z.coerce.number().int().min(1).max(500).default(100)
-});
-const archiveDownloadPlanBodySchema = z.object({
-  targetRoot: z.string().trim().min(1).max(500),
-  creatorIds: z.array(z.number().int().positive()).max(1000).optional(),
-  provider: z.literal('baidu').default('baidu')
-});
-const archiveMetadataTaskQuerySchema = z.object({
-  status: z.enum(['pending', 'claimed', 'completed', 'not_found', 'failed', 'cancelled']).optional(),
-  limit: z.coerce.number().int().min(1).max(500).default(100),
-  page:z.coerce.number().int().positive().default(1)
-});
-const localIngestStatusSchema = z.enum(['pending', 'running', 'awaiting_review', 'failed', 'completed']);
-const localIngestJobQuerySchema = z.object({
-  status: localIngestStatusSchema.optional(),
-  creatorId: z.coerce.number().int().positive().optional(),
-  page: z.coerce.number().int().min(1).default(1),
-  limit: z.coerce.number().int().min(1).max(100).default(50)
-});
-const localIngestScanBodySchema = z.object({}).strict();
-const localIngestRunIdListSchema = z.array(z.number().int().positive()).min(1).max(500)
-  .transform((values) => [...new Set(values)]);
-const localIngestRunBodySchema = z.object({
-  jobIds: localIngestRunIdListSchema.optional(),
-  creatorIds: localIngestRunIdListSchema.optional()
-}).strict().refine((value) => !(value.jobIds && value.creatorIds), {
-  message: 'Choose either jobIds or creatorIds for one explicit batch scope, not both'
-});
-const localIngestSettingsBodySchema = z.object({
-  libraryRoot: z.string().trim().min(1).max(500),
-  inboxRoot: z.string().trim().min(1).max(500),
-  processingRoot: z.string().trim().min(1).max(500),
-  sevenZipPath: z.string().trim().max(500),
-  fileStableSeconds: z.number().int().min(1).max(3600),
-  recycleAfterIngest: z.boolean(),
-  maxExtractionDepth: z.literal(2),
-  allowlist: z.array(z.string().trim().min(1).max(255)).max(1000).optional(),
-  archivePassword: z.string().max(1024).regex(/^[^\r\n\0]*$/, 'Invalid archive password').optional(),
-  clearArchivePassword: z.boolean().optional()
-}).refine((value) => !(value.clearArchivePassword && value.archivePassword), 'Choose either a new archive password or clear');
-const localIngestAllowlistBodySchema = z.object({
-  allowlist: z.array(z.string().trim().min(1).max(255)).max(1000)
-}).strict();
 const homeFeedDefaultBodySchema = z.object({
   defaultMode: z.enum(['recent', 'rediscover', 'random'])
 });
@@ -2214,402 +2121,6 @@ router.get(
       state: query.state,
       query: query.q
     }));
-  }
-);
-
-router.get(
-  '/admin/archive-catalog/download-tasks',
-  requireCapability('canAccessSettings', 'Admin access is required.'),
-  (request, response) => {
-    const query = archiveDownloadTaskQuerySchema.parse(request.query);
-    const service = new ArchiveDownloadTaskService();
-    response.json(service.list(query));
-  }
-);
-
-router.post(
-  '/admin/archive-catalog/download-tasks/plan',
-  requireCapability('canManageLibrary', 'Admin access is required.'),
-  (request, response) => {
-    assertStoragePersistentWritable(storageService, 'plan missing archive download tasks');
-    const volumeSnapshot = volumeRegistryService.probeSnapshot(databaseManager.connection, {
-      fullIdentityPreflight: true,
-      readOnlyProbe: true
-    });
-    if (volumeSnapshot.hydrated) {
-      const blocked = volumeSnapshot.volumes.find(
-        (entry) =>
-          entry.volume.is_enabled === 1 &&
-          (entry.state === 'identity_mismatch_blocked'
-            || entry.state === 'empty_review_blocked'
-            || entry.state === 'overlap_blocked')
-      );
-      if (blocked) {
-        response.status(409).json({
-          code: blocked.state === 'overlap_blocked'
-            ? 'STORAGE_TOPOLOGY_INVALID'
-            : blocked.state === 'empty_review_blocked'
-              ? (blocked.volume.is_primary === 1 && volumeSnapshot.volumes.length === 1
-                ? 'EMPTY_LIBRARY_ROOT'
-                : 'VOLUME_EMPTY_REVIEW_REQUIRED')
-              : 'VOLUME_IDENTITY_BLOCKED',
-          message: blocked.sanitizedReason ?? 'A registered storage volume failed identity or topology verification.',
-          volumeId: blocked.volume.id,
-          volumeStatus: blocked.state
-        });
-        return;
-      }
-      if (volumeSnapshot.summary.online === 0) {
-        response.status(503).json({
-          code: 'VOLUME_OFFLINE',
-          message: 'All enabled storage volumes are currently offline.',
-          libraryIdentityState: 'missing_root'
-        });
-        return;
-      }
-    } else {
-      const preflight = libraryIdentityService.preflight();
-      if (preflight.blocking) {
-        const status = preflight.state === 'missing_root' ? 503 : 409;
-        response.status(status).json({
-          code: preflight.reasonCode ?? 'LIBRARY_IDENTITY_MISMATCH',
-          message: preflight.sanitizedReason ?? 'Configured library root is unavailable or failed identity verification.',
-          libraryIdentityState: preflight.state
-        });
-        return;
-      }
-    }
-    const body = archiveDownloadPlanBodySchema.parse(request.body);
-    const service = new ArchiveDownloadTaskService();
-    const result = service.planMissing(body);
-    appSettingsRepository.set(ARCHIVE_CATALOG_INBOX_ROOT_SETTING_KEY, result.targetRoot);
-    response.json(result);
-  }
-);
-
-router.get(
-  '/admin/archive-catalog/metadata-tasks/candidates',
-  requireCapability('canAccessSettings', 'Admin access is required.'),
-  (request,response) => {
-    const query=z.object({q:z.string().trim().max(255).optional(),page:z.coerce.number().int().positive().default(1),
-      limit:z.coerce.number().int().min(1).max(100).default(50),active:z.enum(['active','inactive','all']).default('active'),
-      hasSource:z.enum(['yes','no','all']).default('no')}).parse(request.query);
-    response.json(new ArchiveMetadataTaskService().candidates(query));
-  }
-);
-
-router.post(
-  '/admin/archive-catalog/metadata-tasks/plan-selected',
-  requireCapability('canManageLibrary', 'Admin access is required.'),
-  (request,response) => {
-    const body=z.object({creatorIds:z.array(z.number().int().positive()).min(1).max(500),requestId:z.string().trim().min(1).max(120),retry:z.boolean().default(false)}).strict().parse(request.body);
-    response.json(new ArchiveMetadataTaskService().planSelected(body));
-  }
-);
-
-router.get(
-  '/admin/archive-catalog/metadata-tasks',
-  requireCapability('canAccessSettings', 'Admin access is required.'),
-  (request, response) => {
-    const query = archiveMetadataTaskQuerySchema.parse(request.query);
-    const service = new ArchiveMetadataTaskService();
-    response.json(service.list({ source: 'costuan', ...query }));
-  }
-);
-
-router.post(
-  '/admin/archive-catalog/metadata-tasks/plan',
-  requireCapability('canManageLibrary', 'Admin access is required.'),
-  (_request, response) => {
-    response.status(410).json({ message: 'Select canonical creators and use plan-selected with an explicit requestId.' });
-  }
-);
-
-router.get(
-  '/admin/local-ingest/settings',
-  requireCapability('canAccessSettings', 'Admin access is required.'),
-  (_request, response) => {
-    response.json(localIngestSettingsService.get());
-  }
-);
-
-router.get(
-  '/admin/local-ingest/archive-password',
-  requireCapability('canManageLibrary', 'Admin access is required.'),
-  (_request, response) => {
-    response.setHeader('Cache-Control', 'no-store');
-    response.status(410).json({ code: 'PASSWORD_READ_RETIRED', message: 'Saved archive passwords cannot be read. Use settings to view configuration status or explicitly replace or clear the password.' });
-  }
-);
-
-router.get(
-  '/admin/local-ingest/operation',
-  requireCapability('canAccessSettings', 'Admin access is required.'),
-  (_request, response) => {
-    response.setHeader('Cache-Control', 'no-store');
-    response.json(currentLocalIngestOperation());
-  }
-);
-
-router.put(
-  '/admin/local-ingest/settings',
-  requireCapability('canManageLibrary', 'Admin access is required.'),
-  async (request, response) => {
-    const body = localIngestSettingsBodySchema.parse(request.body);
-    await respondWithLocalIngestOperation(
-      response,
-      { state: 'running', kind: 'save-settings', message: '正在保存 Stage 3 配置' },
-      () => localIngestSettingsService.save(body),
-      (settings) => ({ saved: true, allowlistCount: settings.allowlist.length })
-    );
-  }
-);
-
-router.post(
-  '/admin/local-ingest/settings/validate',
-  requireCapability('canManageLibrary', 'Admin access is required.'),
-  async (request, response) => {
-    const body = request.body && Object.keys(request.body).length > 0
-      ? localIngestSettingsBodySchema.parse(request.body)
-      : undefined;
-    await respondWithLocalIngestOperation(
-      response,
-      { state: 'running', kind: 'validation', message: '正在验证 Stage 3 环境' },
-      () => localIngestSettingsService.validate(body),
-      (result) => ({ valid: result.valid, errorCount: result.errors.length })
-    );
-  }
-);
-
-router.put(
-  '/admin/local-ingest/allowlist',
-  requireCapability('canManageLibrary', 'Admin access is required.'),
-  async (request, response) => {
-    const body = localIngestAllowlistBodySchema.parse(request.body);
-    await respondWithLocalIngestOperation(
-      response,
-      { state: 'running', kind: 'save-settings', message: '正在保存 Stage 3 博主名单' },
-      () => localIngestSettingsService.saveAllowlist(body.allowlist),
-      (settings) => ({ saved: true, allowlistCount: settings.allowlist.length })
-    );
-  }
-);
-
-router.post(
-  '/admin/local-ingest/recycle-bin-smoke-test',
-  requireCapability('canManageLibrary', 'Admin access is required.'),
-  async (_request, response) => {
-    await respondWithLocalIngestOperation(
-      response,
-      { state: 'running', kind: 'recycle-test', message: '正在测试 Windows 回收站' },
-      async () => {
-        const settings = localIngestSettingsService.get();
-        return recycleBinAdapter.smokeTest(settings.processingRoot);
-      },
-      (result) => ({ recycled: result.recycled })
-    );
-  }
-);
-
-router.get(
-  '/admin/local-ingest/jobs',
-  requireCapability('canAccessSettings', 'Admin access is required.'),
-  (request, response) => {
-    const query = localIngestJobQuerySchema.parse(request.query);
-    const operation = currentLocalIngestOperation();
-    response.json(localIngestService.listJobDashboard({
-      ...query,
-      status: query.status as LocalIngestJobFilter | undefined,
-      currentCreatorId: operation.run?.currentJob?.creatorId ?? null
-    }));
-  }
-);
-
-router.get(
-  '/admin/local-ingest/inbox-creators',
-  requireCapability('canAccessSettings', 'Admin access is required.'),
-  async (_request, response) => {
-    await respondWithLocalIngestOperation(
-      response,
-      { state: 'running', kind: 'discover-creators', message: '正在读取待入库博主' },
-      () => localIngestService.discoverInboxCreators(),
-      (result) => ({
-        matchedCreatorCount: result.summary.matchedCreatorCount,
-        archiveCount: result.summary.archiveCount,
-        unmappedDirectoryCount: result.summary.unmappedDirectoryCount,
-        ambiguousDirectoryCount: result.summary.ambiguousDirectoryCount
-      })
-    );
-  }
-);
-
-router.post(
-  '/admin/local-ingest/scan',
-  requireCapability('canManageLibrary', 'Admin access is required.'),
-  async (request, response) => {
-    localIngestScanBodySchema.parse(request.body ?? {});
-    await respondWithLocalIngestOperation(
-      response,
-      { state: 'scanning', kind: 'scan', message: '正在扫描待入库目录' },
-      async () => {
-        const {
-          jobs: _jobs,
-          allowlist: _allowlist,
-          ...summary
-        } = await localIngestService.scanInboxWithStableRecheck();
-        return summary;
-      },
-      (summary) => summary
-    );
-  }
-);
-
-router.post(
-  '/admin/local-ingest/jobs/:id/run',
-  requireCapability('canManageLibrary', 'Admin access is required.'),
-  async (request, response) => {
-    const params = imageIdSchema.parse(request.params);
-    await respondWithLocalIngestOperation(
-      response,
-      {
-        state: 'running',
-        kind: 'single-job',
-        message: '正在启动单项 Stage 3 任务',
-        run: {
-          total: 1,
-          examined: 0,
-          settled: 0,
-          ingested: 0,
-          failed: 0,
-          awaitingReview: 0,
-          reconciling: 0,
-          claimUnavailable: 0,
-          unchanged: 0,
-          remaining: 1,
-          currentJob: null
-        }
-      },
-      async (context) => {
-        const job = localIngestService.getJob(params.id);
-        context.update({
-          message: `正在运行 ${job.creatorName}/${job.sourceArchiveName}`,
-          run: { currentJob: operationCurrentJob(job) }
-        });
-        const result = await localIngestService.runJob(params.id);
-        context.update({
-          run: {
-            examined: 1,
-            settled: ['ingested', 'failed', 'awaiting_review'].includes(result.status) ? 1 : 0,
-            ingested: result.status === 'ingested' ? 1 : 0,
-            failed: result.status === 'failed' ? 1 : 0,
-            awaitingReview: result.status === 'awaiting_review' ? 1 : 0,
-            reconciling: result.status === 'reconciling' ? 1 : 0,
-            unchanged: ['queued', 'running'].includes(result.status) ? 1 : 0,
-            remaining: 0,
-            currentJob: null
-          }
-        });
-        return result;
-      },
-      (result) => ({ jobId: result.id, status: result.status, phase: result.phase })
-    );
-  }
-);
-
-router.post(
-  '/admin/local-ingest/jobs/:id/retry-cleanup',
-  requireCapability('canManageLibrary', 'Admin access is required.'),
-  async (request, response) => {
-    const params = imageIdSchema.parse(request.params);
-    await respondWithLocalIngestOperation(
-      response,
-      {
-        state: 'running',
-        kind: 'cleanup',
-        message: '正在启动 Stage 3 回收清理',
-        run: {
-          total: 1,
-          examined: 0,
-          settled: 0,
-          ingested: 0,
-          failed: 0,
-          awaitingReview: 0,
-          reconciling: 0,
-          claimUnavailable: 0,
-          unchanged: 0,
-          remaining: 1,
-          currentJob: null
-        }
-      },
-      async (context) => {
-        const job = localIngestService.getJob(params.id);
-        context.update({
-          message: `正在重试 ${job.creatorName}/${job.sourceArchiveName} 的回收清理`,
-          run: { currentJob: operationCurrentJob(job) }
-        });
-        const result = await localIngestService.retryCleanup(params.id);
-        context.update({
-          run: {
-            examined: 1,
-            settled: 1,
-            ingested: result.status === 'ingested' ? 1 : 0,
-            failed: result.cleanupStatus === 'failed' ? 1 : 0,
-            remaining: 0,
-            currentJob: null
-          }
-        });
-        return result;
-      },
-      (result) => ({ jobId: result.id, status: result.status, cleanupStatus: result.cleanupStatus })
-    );
-  }
-);
-
-router.post(
-  '/admin/local-ingest/run',
-  requireCapability('canManageLibrary', 'Admin access is required.'),
-  async (request, response) => {
-    const body = localIngestRunBodySchema.parse(request.body ?? {});
-    await respondWithLocalIngestOperation(
-      response,
-      {
-        state: 'running',
-        kind: 'batch',
-        message: '正在运行 Stage 3 批次',
-        run: {
-          total: 0,
-          examined: 0,
-          settled: 0,
-          ingested: 0,
-          failed: 0,
-          awaitingReview: 0,
-          reconciling: 0,
-          claimUnavailable: 0,
-          unchanged: 0,
-          remaining: 0,
-          currentJob: null
-        }
-      },
-      async (context) => {
-        const results = await localIngestService.runBatch(
-          { jobIds: body.jobIds, creatorIds: body.creatorIds },
-          {
-            onProgress: (progress) => context.update({
-              message: progress.currentJob
-                ? `正在运行 ${progress.currentJob.creatorName}/${progress.currentJob.sourceArchiveName}`
-                : '正在运行 Stage 3 批次',
-              run: {
-                ...progress,
-                currentJob: progress.currentJob ? operationCurrentJob(progress.currentJob) : null
-              }
-            })
-          }
-        );
-        const { items: _items, ...summary } = results;
-        return summary;
-      },
-      (summary) => summary
-    );
   }
 );
 

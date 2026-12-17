@@ -209,10 +209,6 @@ describe.sequential('Archive bridge security alignment & token lifecycle', () =>
         service: 'cosgallery-archive-bridge',
         version: 4,
         capabilities: {
-          rosterFirstCollectionV1: true,
-          unifiedCreatorSyncV1: true,
-          baiduDirectStageV1: true,
-          sourceEvidenceV1: true,
           upstreamStagingV1: true
         }
       });
@@ -282,7 +278,7 @@ describe.sequential('Archive bridge security alignment & token lifecycle', () =>
 
   it('enforces strict OPTIONS preflight, method/header allowlists, and Private Network Access opt-in', async () => {
     for (const method of ['GET', 'POST', 'PATCH']) {
-      const preflight = await requestTestApp(app, 'OPTIONS', '/api/archive-bridge/metadata-tasks/claim', {
+      const preflight = await requestTestApp(app, 'OPTIONS', '/api/archive-bridge/upstream-staging/claim', {
         ...host,
         origin: chromeOrigin,
         'access-control-request-method': method,
@@ -438,7 +434,7 @@ describe.sequential('Archive bridge security alignment & token lifecycle', () =>
     // Unauthenticated huge malformed payload must fail with 401 before body parsing (never 400 or 413)
     const unauth = await sendRawHttp(app, {
       method: 'POST',
-      urlPath: '/api/archive-bridge/metadata-tasks/1/validate-source',
+      urlPath: '/api/archive-bridge/upstream-staging/claim',
       headers: { ...host, 'Content-Type': 'application/json' },
       rawBody: hugeMalformedJson
     });
@@ -447,7 +443,7 @@ describe.sequential('Archive bridge security alignment & token lifecycle', () =>
     // Disallowed Origin huge malformed payload must fail with 403 before body parsing
     const badOrigin = await sendRawHttp(app, {
       method: 'POST',
-      urlPath: '/api/archive-bridge/metadata-tasks/1/validate-source',
+      urlPath: '/api/archive-bridge/upstream-staging/claim',
       headers: {
         ...host,
         origin: 'https://evil.invalid',
@@ -461,7 +457,7 @@ describe.sequential('Archive bridge security alignment & token lifecycle', () =>
     // Authenticated standard bridge route enforces 256kb bound (rejects > 256kb with 413)
     const oversizedClaim = await sendRawHttp(app, {
       method: 'POST',
-      urlPath: '/api/archive-bridge/download-tasks/claim',
+      urlPath: '/api/archive-bridge/upstream-staging/claim',
       headers: {
         ...host,
         'x-cosgallery-bridge-token': bridgeToken,
@@ -471,21 +467,10 @@ describe.sequential('Archive bridge security alignment & token lifecycle', () =>
     });
     expect(oversizedClaim.status).toBe(413);
 
-    // Authenticated validate-source accepts large resourceDirectoryText payloads (> 1.5MB) without 413
-    const { ManagedCreatorService } = await import('../src/services/managed-creator-service.js');
-    const { ArchiveMetadataTaskService } = await import('../src/services/archive-metadata-task-service.js');
-    const creator = new ManagedCreatorService().create({ name: 'BridgeLargePayloadCreator' });
-    const metadataService = new ArchiveMetadataTaskService();
-    const plan = metadataService.planSelected({ creatorIds: [creator.id], requestId: 'bridge-large-validate' });
-    const claimed = metadataService.claim({
-      workerId: 'bridge-sec-worker',
-      taskIds: plan.taskIds,
-      rounds: plan.items.map((item) => ({ taskId: item.task!.id, checkRoundId: item.task!.checkRoundId! }))
-    })[0]!;
-
-    const largeValidate = await sendRawHttp(app, {
-      method: 'POST',
-      urlPath: `/api/archive-bridge/metadata-tasks/${claimed.id}/validate-source`,
+    // Authenticated route-scoped batch-status parser accepts > 256kb payloads (up to 512kb) without 413
+    const largeBatchStatus = await sendRawHttp(app, {
+      method: 'PATCH',
+      urlPath: '/api/archive-bridge/upstream-staging/tasks/batch-status',
       headers: {
         ...host,
         origin: chromeOrigin,
@@ -494,15 +479,12 @@ describe.sequential('Archive bridge security alignment & token lifecycle', () =>
       },
       rawBody: JSON.stringify({
         workerId: 'bridge-sec-worker',
-        expectedAttempt: claimed.attemptCount,
-        canonicalCreatorId: creator.id,
-        postId: 'large-payload-post',
-        title: 'BridgeLargePayloadCreator COS写真合集[1套][持续更新]',
-        resourceDirectoryText: `BridgeLargePayloadCreator NO.001 One [1P-1MB]\n${'a'.repeat(1_500_000)}`
+        updates: [],
+        padding: 'a'.repeat(300_000)
       })
     });
-    expect(largeValidate.status, JSON.stringify(largeValidate.body)).toBe(200);
-    expect(largeValidate.body.ok).toBe(true);
+    expect(largeBatchStatus.status).not.toBe(413);
+    expect(largeBatchStatus.status).toBe(400);
 
     // Unknown bridge route terminates with 404 (never falls through to /api)
     const unknown = await sendRawHttp(app, {

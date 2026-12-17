@@ -50,7 +50,7 @@ describe.sequential('Host, origin, CLI identity and scoped bridge boundaries', (
     expect(allowed.status).toBe(200);
     expect(allowed.headers.get('access-control-allow-origin')).toBe(allowedOrigin);
     expect((await requestTestApp(app, 'GET', '/api/archive-bridge/ping', { host: 'localhost:4141' })).status).toBe(401);
-    expect((await requestTestApp(app, 'GET', '/api/admin/local-ingest/operation', headers)).status).toBe(401);
+    expect((await requestTestApp(app, 'GET', '/api/admin/archive-catalog', headers)).status).toBe(401);
 
     for (const disallowedOrigin of ['chrome-extension://synthetic', 'https://example.com', 'null']) {
       const rejected = await requestTestApp(app, 'GET', '/api/archive-bridge/ping', {
@@ -86,17 +86,22 @@ describe.sequential('Host, origin, CLI identity and scoped bridge boundaries', (
     }
   });
 
-  it('does not allow HTTP settings or validation to select a different executable', async () => {
+  it('retires legacy local-ingest settings HTTP endpoints and still blocks selecting a different executable in service layer', async () => {
     const headers = { ...intent, cookie };
-    const settings = await requestTestApp(app, 'GET', '/api/admin/local-ingest/settings', headers);
-    expect(settings.status).toBe(200);
-    const changed = { ...settings.body, sevenZipPath: 'C:\\synthetic-h1-unapproved\\7z.exe' };
-    for (const [method, endpoint] of [['PUT', '/api/admin/local-ingest/settings'], ['POST', '/api/admin/local-ingest/settings/validate']]) {
-      const result = await requestTestApp(app, method, endpoint, headers, changed);
-      expect(result.status).toBe(400);
-      expect(result.body.code).toBe('SEVEN_ZIP_STARTUP_OWNED');
+    for (const [method, endpoint] of [
+      ['GET', '/api/admin/local-ingest/settings'],
+      ['PUT', '/api/admin/local-ingest/settings'],
+      ['POST', '/api/admin/local-ingest/settings/validate']
+    ] as const) {
+      const result = await requestTestApp(app, method, endpoint, headers, {});
+      expect(result.status, `${method} ${endpoint}`).toBe(404);
     }
-    expect((await requestTestApp(app, 'GET', '/api/admin/local-ingest/settings', headers)).body).toEqual(settings.body);
+    const { localIngestSettingsService } = await import('../src/services/local-ingest-settings-service.js');
+    const settings = localIngestSettingsService.get();
+    const changed = { ...settings, sevenZipPath: 'C:\\synthetic-h1-unapproved\\7z.exe' };
+    expect(() => localIngestSettingsService.save(changed)).toThrow(/LOCAL_INGEST_SEVEN_ZIP_PATH/);
+    await expect(localIngestSettingsService.validate(changed)).rejects.toThrow(/LOCAL_INGEST_SEVEN_ZIP_PATH/);
+    expect(localIngestSettingsService.get()).toEqual(settings);
   });
 
   it('accepts matching webpage origin, rejects spoofed forwarding and contradictory metadata', async () => {

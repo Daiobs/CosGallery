@@ -35,9 +35,6 @@ import { registerLocalAdmissionWebDrainHook } from "./routes/local-admission-web
 import { waitForInflightLazyGenerations } from "./routes/lazy-derivatives.js";
 import { waitForInflightReelRemuxes, waitForInflightVideoStoryboards } from "./routes/reel-media.js";
 import { log } from "./services/log-service.js";
-import { localIngestService } from "./services/local-ingest-service.js";
-import { localIngestSettingsService } from "./services/local-ingest-settings-service.js";
-import { runLocalIngestStartup } from "./services/local-ingest-startup.js";
 import { LocalReviewWebService } from "./services/local-review-web-service.js";
 import { maintenanceOperationLock } from "./services/maintenance-operation-lock.js";
 import { permanentDeletionService } from "./services/permanent-deletion-service.js";
@@ -236,7 +233,6 @@ async function bootstrap(): Promise<void> {
     log.info(`Repaired ${repairedCollectionMemberships} saved collection memberships`);
   }
 
-  let localIngestStartupPromise: Promise<void> | null = null;
   let hardExitTimer: ReturnType<typeof setTimeout> | null = null;
   const drainTimeoutMs = appConfig.shutdownDrainTimeoutMs ?? DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS;
   const hardExitGraceMs = Math.min(5_000, Math.max(500, Math.floor(drainTimeoutMs / 2)));
@@ -275,18 +271,8 @@ async function bootstrap(): Promise<void> {
   shutdownCoordinator.registerDrainHook("watcher-batch", () => watcherService.waitForIdle(), {
     priority: SHUTDOWN_HOOK_PRIORITY.DRAIN_WORK
   });
-  shutdownCoordinator.registerDrainHook(
-    "local-ingest-startup",
-    async () => {
-      await localIngestStartupPromise;
-    },
-    { priority: SHUTDOWN_HOOK_PRIORITY.DRAIN_WORK }
-  );
   registerLocalAdmissionWebDrainHook();
   shutdownCoordinator.registerDrainHook("local-review-web", () => LocalReviewWebService.waitForIdle(), {
-    priority: SHUTDOWN_HOOK_PRIORITY.DRAIN_WORK
-  });
-  shutdownCoordinator.registerDrainHook("local-ingest", () => localIngestService.waitForIdle(), {
     priority: SHUTDOWN_HOOK_PRIORITY.DRAIN_WORK
   });
   shutdownCoordinator.registerDrainHook("lazy-derivatives", () => waitForInflightLazyGenerations(), {
@@ -443,22 +429,7 @@ async function bootstrap(): Promise<void> {
       );
     }
 
-    localIngestStartupPromise = new Promise<void>((resolve) => {
-      void runLocalIngestStartup({
-        scanEnabled: appConfig.localIngestStartupScan,
-        recoverInterruptedJobs: () => localIngestService.recoverInterruptedJobs(),
-        getAllowlist: () => localIngestSettingsService.get().allowlist,
-        scanInbox: () => localIngestService.scanInbox(),
-        logInfo: (message) => log.info(message)
-      }).catch((error: unknown) => {
-        log.info("Local ingest startup recovery or compensation scan could not complete", error instanceof Error ? error.message : String(error));
-      }).finally(() => {
-        // Preserve local recovery's existing failure behavior while keeping its
-        // startup writes ahead of catalog publication. HTTP need not await scans.
-        startCatalogUpdates();
-        resolve();
-      });
-    });
+    startCatalogUpdates();
   });
 }
 

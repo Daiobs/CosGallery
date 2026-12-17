@@ -19,7 +19,7 @@
           </span>
         </div>
         <p class="mt-1 mb-0 text-sm text-muted">
-          用于连接「多源转存助手（及兼容旧 Costuan 助手）」访问本机任务桥接接口；与上方「Companion 只读连接」完全独立，请勿混用。
+          用于连接「多源转存助手」访问本机任务桥接接口；与上方「Companion 只读连接」完全独立，请勿混用。
         </p>
       </div>
       <button
@@ -38,7 +38,7 @@
         <strong class="text-text">只读浏览助手（Companion）</strong>：仅用于浏览网站时识别本地已收录状态，请在上方「Companion 只读连接」按 32 位扩展 ID 创建只读授权，不能领取转存任务。
       </div>
       <div>
-        <strong class="text-text">多源转存助手（及兼容旧 Costuan 助手）</strong>：使用本卡片生成的桥接密钥（Archive Bridge Token）领取待转存批次并回写网盘暂存进度，两个转存插件共用同一套桥接密钥。
+        <strong class="text-text">多源转存助手（CosGalleryUpstreamStager）</strong>：使用本卡片生成的桥接密钥（Archive Bridge Token）领取待转存批次并回写网盘暂存进度。
       </div>
     </div>
 
@@ -62,8 +62,8 @@
       <p class="m-0 text-xs text-muted">
         {{
           configured
-            ? '重新生成后旧密钥将立即失效，需同步更新所有使用此桥接密钥的转存插件。'
-            : '首次使用多源转存助手或 Costuan 助手前，请先生成桥接密钥并填入插件配置。'
+            ? '重新生成后旧密钥将立即失效，需同步更新多源转存助手中的桥接密钥。'
+            : '首次使用多源转存助手前，请先生成桥接密钥并填入插件配置。'
         }}
       </p>
     </div>
@@ -75,7 +75,7 @@
       data-test="archive-bridge-issued-box"
     >
       <p class="m-0 text-sm font-medium text-amber-900 dark:text-amber-200">
-        请立即复制到转存插件配置（多源转存助手与 Costuan 助手共用此密钥）；页面刷新或关闭后不再显示。
+        请立即复制到多源转存助手配置；页面刷新或关闭后不再显示。
       </p>
       <label class="grid gap-1 text-xs font-semibold text-muted">
         桥接密钥（仅显示一次）

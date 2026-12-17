@@ -33,7 +33,7 @@
         <aside v-if="collisions.length" class="warning"><p>可能为已有身份，请核对后再保存：</p><ul><li v-for="item in collisions" :key="item.id">#{{ item.id }} {{ item.name }}</li></ul><label class="check"><input v-model="draft.confirmDistinct" type="checkbox" />我已核对，这是不同的人，允许同名</label></aside>
       </fieldset>
       <footer class="save-bar"><span>{{ canEdit ? '只保存此标签中的资料' : '当前无编辑权限' }}</span><button class="primary" :disabled="busy || !canEdit || (creatorId !== null && (!editing || !profileDirty))">{{ busy ? '正在保存…' : creatorId === null ? '创建博主' : '保存资料' }}</button></footer>
-      <section v-if="detail" class="danger-zone"><h3>身份状态</h3><p class="hint">停用保留既有作品、来源及任务，只影响未来规划与默认展示。恢复不自动生成任务。</p><p class="hint">来源 {{ detail.impact.sources }} · 合集 {{ detail.impact.collections }} · 本地作品 {{ detail.impact.localWorks }} · 未完成下载 {{ detail.impact.unfinishedDownloadTasks }}</p><button type="button" :disabled="busy || !canEdit || profileDirty || directoriesDirty" @click="stateConfirm=true">{{ detail.isActive ? '停用博主' : '恢复博主' }}</button>
+      <section v-if="detail" class="danger-zone"><h3>身份状态</h3><p class="hint">停用保留既有作品与来源，只影响未来规划与默认展示。恢复不自动生成任务。</p><p class="hint">来源 {{ detail.impact.sources }} · 合集 {{ detail.impact.collections }} · 本地作品 {{ detail.impact.localWorks }}</p><button type="button" :disabled="busy || !canEdit || profileDirty || directoriesDirty" @click="stateConfirm=true">{{ detail.isActive ? '停用博主' : '恢复博主' }}</button>
         <p v-if="profileDirty || directoriesDirty" class="hint">先保存或放弃资料 / 目录草稿，再变更身份状态。</p><aside v-if="stateConfirm" class="warning"><p>确认{{ detail.isActive ? '停用' : '恢复' }} {{ detail.name }}？未保存的资料不会随此动作提交。</p><button type="button" :disabled="busy" @click="changeActive">确认变更</button><button type="button" :disabled="busy" @click="stateConfirm=false">取消</button></aside>
         <div aria-label="删除博主" data-test="creator-deletion">
           <h3>删除博主</h3>
@@ -64,7 +64,6 @@
       </fieldset><footer class="save-bar"><span>只保存目录关系与首选设置；不移动、扫描或生成任务。</span><button class="primary" :disabled="busy || !canEdit || !editing || !directoriesDirty || invalidPreferred">{{ busy ? '正在保存…' : '保存目录设置' }}</button></footer>
     </form>
     <div v-if="detail && sourcesVisited" v-show="tab === 'sources'" id="creator-content-sources" role="tabpanel" aria-labelledby="creator-tab-sources" class="tab-body">
-      <section><h3>检查来源</h3><FirstCollectionSelector :creator="detail" :active="tab === 'sources'" :disabled="busy || !canEdit || !detail.isActive" @planned="sourcePlanned" /></section><section><h3>准备缺失获取任务</h3><p class="hint">依据明确来源对应规划当前博主的已知缺失，不执行网盘转存或本地入库。</p><button type="button" :disabled="busy || !canEdit || !detail.isActive || !detail.missing.length" @click="emit('plan-downloads',detail.id)">生成此博主的缺失获取任务</button></section>
       <SourceEvidencePanel ref="sourcePanel" :creator="detail" />
       <section><h3>作品来源</h3><p v-if="!visibleSources.length" class="hint">暂无当前来源。</p><ul class="records"><li v-for="source in visibleSources" :key="`${source.source}:${source.sourceCreatorId}`"><strong>{{ sourceLabel(source.source) }} · {{ source.displayName }}</strong><a v-if="safeUrl(source.url)" :href="source.url!" target="_blank" rel="noopener noreferrer">查看来源</a></li></ul></section>
     </div>
@@ -85,12 +84,11 @@ import { useCreatorReadingStore } from '../stores/creator-reading';
 import { pinia } from '../stores/pinia';
 import type { ArchiveCatalogCreatorDetail, ManagedLocalFolder } from '../types/api';
 import type { AdmissionBatch } from '../types/local-admission';
-import FirstCollectionSelector from './FirstCollectionSelector.vue';
 import SourceEvidencePanel from './SourceEvidencePanel.vue';
 
 export type CreatorPanelTab = 'overview'|'profile'|'directories'|'sources';
 const props=defineProps<{creatorId:number|null;tab:CreatorPanelTab}>();
-const emit=defineEmits<{close:[];tab:[value:CreatorPanelTab];changed:[];created:[id:number];deleted:[];catalog:[id:number];'plan-downloads':[id:number];'source-planned':[ids:number[]]}>();
+const emit=defineEmits<{close:[];tab:[value:CreatorPanelTab];changed:[];created:[id:number];deleted:[];catalog:[id:number]}>();
 const tabs=[{id:'overview',label:'概览'},{id:'profile',label:'资料'},{id:'directories',label:'本地目录'},{id:'sources',label:'来源与补齐'}] as const;
 const auth=useAuthStore(pinia), reading=useCreatorReadingStore(pinia), router=useRouter();
 const canEdit=computed(()=>auth.capabilities.canManageLibrary);
@@ -157,7 +155,6 @@ async function reloadEditing(){if(props.creatorId===null||busy.value)return;cons
 async function changeActive(){if(!detail.value||profileDirty.value||directoriesDirty.value)return;const id=detail.value.id,active=!detail.value.isActive,turn=generation;await mutate(async()=>{const result=await api.setManagedCreatorActive(id,active);if(disposed||turn!==generation)return;detail.value=result;stateConfirm.value=false;notice.value=active?'已恢复博主':'已停用博主';saved();try{const current=await api.fetchManagedCreatorEditingState(id);if(disposed||turn!==generation)return;editing.value=current;detail.value=current.creator;initializeProfile(current);initializeDirectories(current);}catch{if(turn===generation){editing.value=null;profileReady.value=false;directoriesReady.value=false;notice.value+='；编辑资料刷新失败，请重新打开标签读取。';}}});}
 async function previewDeletion(){if(!detail.value)return;if(dirtyTabs.value.length){notice.value='请先保存或放弃各标签草稿，再检查删除条件。';return;}const id=detail.value.id,turn=generation;await mutate(async()=>{const result=await api.previewManagedCreatorDeletion(id);if(disposed||turn!==generation)return;if(result.creatorId!==id)throw Error('删除条件与当前博主不一致，请重新检查。');deletion.value=result;});}
 async function deleteCreator(){const preview=deletion.value;if(dirtyTabs.value.length||!preview?.eligible||preview.blockers.length||!preview.confirmationToken||detail.value?.id!==preview.creatorId)return;const turn=generation;let deleted=false;await mutate(async()=>{const result=await api.deleteUnusedManagedCreator(preview.creatorId,preview.confirmationToken);if(disposed||turn!==generation)return;if(!result.deleted||result.creatorId!==preview.creatorId)throw Error('删除结果尚未确认，请重新检查，不会自动重试。');saved();deleted=true;});if(deleted&&!disposed&&turn===generation)emit('deleted');if(error.value)error.value+=' 请重新检查删除条件，不会自动重试删除。';}
-async function sourcePlanned(ids:number[]){emit('source-planned',ids);if(props.creatorId===null)return;const id=props.creatorId,turn=generation;try{const result=await fetchArchiveCatalogCreator(id);if(!disposed&&turn===generation)detail.value=result;}catch(reason){if(turn===generation)showError(reason);}}
 function routeInternalLink(event:MouseEvent){if(!router||event.defaultPrevented||event.button!==0||event.ctrlKey||event.metaKey||event.shiftKey||event.altKey)return;const anchor=(event.target as Element)?.closest<HTMLAnchorElement>('a[href]');if(!anchor||anchor.target||anchor.hasAttribute('download'))return;const url=new URL(anchor.href,location.href);if(url.origin!==location.origin)return;event.preventDefault();void router.push(url.pathname+url.search+url.hash);}
 function handleEscape(event:KeyboardEvent){
   if(event.key!=='Escape'||event.isComposing||event.defaultPrevented)return;

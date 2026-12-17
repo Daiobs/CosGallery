@@ -811,7 +811,6 @@
           "scan": "Library scan",
           "scanRunning": "Running",
           "scanIdle": "Idle",
-          "localIngestJobs": "Active ingest jobs",
           "admissionBatches": "Active admission batches",
           "reviewSessions": "Active review sessions",
           "pendingRemovals": "Pending removal operations",
@@ -1773,7 +1772,6 @@
       "capacityUnavailable": "—",
       "lowSpaceWarning": "Low free space",
       "localAdmission": "Local admission",
-      "stage3Archive": "Costuan archive ingest",
       "ready": "Ready",
       "notReady": "Not ready",
       "waitingRoot": "Waiting root",
@@ -1790,7 +1788,6 @@
       "remove": "Remove Volume"
     },
     "secondaryNoStagingHint": "Supports scan, browse, and manual disk move; direct web ingest requires a same-disk staging folder.",
-    "secondaryStage3NotReadyHint": "Direct local web admission is ready; configure a same-disk processing folder to also enable Costuan archive ingest.",
     "envDriftTitle": "Startup GALLERY_ROOT differs from active Primary Volume",
     "conflictsTitle": "Cross-volume duplicate creator folders ({count})",
     "rebindCandidatesTitle": "Detected cross-volume creator moves ({count})",
@@ -1803,7 +1800,7 @@
       "readWrite": "Read / Write",
       "readOnlyArchive": "Read-Only Archive",
       "waitingRootPath": "Same-Disk Waiting Root (optional, for direct web admission)",
-      "processingRootPath": "Same-Disk Processing Root (optional, for archive ingest)",
+      "processingRootPath": "Same-Disk Processing Root (optional, for archive unpack workspace)",
       "writeIdentityAnchor": "Write v2 identity anchor file (.cosgallery-library-identity.json)",
       "submit": "Create Volume",
       "cancel": "Cancel"

@@ -898,7 +898,7 @@ export interface ManagedLocalFolder {
 export interface ArchiveCatalogCreatorDetail extends ArchiveCatalogCreator {
   localFolders: ManagedLocalFolder[];
   unlinkedLocalFolders: ManagedLocalFolder[];
-  impact: { sources:number; collections:number; remoteWorks:number; localWorks:number; unfinishedDownloadTasks:number; localFolders:number };
+  impact: { sources:number; collections:number; remoteWorks:number; localWorks:number; localFolders:number };
   aliases: Array<{ id:string; alias: string; source: string; editable:boolean }>;
   sources: Array<{
     source: string;
@@ -1639,8 +1639,6 @@ export interface ManualScanResult {
       unresolvedLocalWorks: number;
     };
     reportPath: string;
-    plan: ArchiveDownloadPlanResult;
-    tasks: ArchiveDownloadTaskSummary;
   } | null;
 }
 

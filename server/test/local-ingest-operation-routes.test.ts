@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { requestTestApp as requestApp } from './http-test-utils.js';
 
-describe.sequential('LocalIngest operation API exclusivity', () => {
+describe.sequential('Phase 2A retired /api/admin/local-ingest/* routes and retained coordinator exclusivity', () => {
   let tempRoot = '';
   let app: express.Application;
   let release!: () => void;
@@ -40,14 +40,6 @@ describe.sequential('LocalIngest operation API exclusivity', () => {
          seed_source, seed_source_creator_id, created_at, updated_at
        ) VALUES (1, 'Creator Alpha', 'creatoralpha', 'liked', 'R15', 'test', 'creator-1', ?, ?)`
     ).run(now, now);
-    database.prepare(
-      `INSERT INTO local_ingest_jobs (
-         id, creator_id, source_archive_path, source_archive_name, source_archive_size,
-         source_archive_mtime, source_archive_sha256, status, phase,
-         validation_status, cleanup_status, created_at, updated_at
-       ) VALUES (1, 1, 'C:\\temp\\007.7z', '007.7z', 1, 1, 'hash',
-                 'ingested', 'cleanup', 'passed', 'failed', ?, ?)`
-    ).run(now, now);
     const gate = new Promise<void>((resolve) => { release = resolve; });
     active = localIngestOperationCoordinator.run(
       { state: 'scanning', kind: 'scan', message: 'active scan' },
@@ -66,39 +58,47 @@ describe.sequential('LocalIngest operation API exclusivity', () => {
     await fs.rm(tempRoot, { recursive: true, force: true });
   });
 
-  it('returns a small no-store operation snapshot', async () => {
-    const response = await requestApp(app, 'GET', '/api/admin/local-ingest/operation');
-    expect(response.status).toBe(200);
-    expect(response.headers.get('cache-control')).toContain('no-store');
-    expect(response.body).toMatchObject({ state: 'scanning', kind: 'scan', message: 'active scan' });
-    expect(response.body).not.toHaveProperty('password');
+  it('returns 404 for every retired /api/admin/local-ingest/* endpoint', async () => {
+    const mutationHeaders = { 'x-foldergram-intent': '1' };
+    const retiredCalls: Array<[string, string, Record<string, string>, unknown?]> = [
+      ['GET', '/api/admin/local-ingest/settings', {}],
+      ['GET', '/api/admin/local-ingest/archive-password', {}],
+      ['GET', '/api/admin/local-ingest/operation', {}],
+      ['GET', '/api/admin/local-ingest/jobs', {}],
+      ['GET', '/api/admin/local-ingest/inbox-creators', {}],
+      ['PUT', '/api/admin/local-ingest/settings', mutationHeaders, {}],
+      ['POST', '/api/admin/local-ingest/settings/validate', mutationHeaders, {}],
+      ['PUT', '/api/admin/local-ingest/allowlist', mutationHeaders, { allowlist: [] }],
+      ['POST', '/api/admin/local-ingest/recycle-bin-smoke-test', mutationHeaders, {}],
+      ['POST', '/api/admin/local-ingest/scan', mutationHeaders, {}],
+      ['POST', '/api/admin/local-ingest/run', mutationHeaders, {}],
+      ['POST', '/api/admin/local-ingest/jobs/1/run', mutationHeaders, {}],
+      ['POST', '/api/admin/local-ingest/jobs/1/retry-cleanup', mutationHeaders, {}]
+    ];
+    for (const [method, url, headers, body] of retiredCalls) {
+      const response = await requestApp(app, method, url, headers, body);
+      expect(response.status, `${method} ${url}`).toBe(404);
+    }
   });
 
-  it('returns 409 immediately from every protected route while another operation is active', async () => {
+  it('still enforces 409 coordinator exclusivity on retained managed-creator directory & destination routes', async () => {
     const mutationHeaders = { 'x-foldergram-intent': '1' };
-    const settings = {
-      libraryRoot: path.join(tempRoot, 'gallery'),
-      inboxRoot: path.join(tempRoot, 'inbox'),
-      processingRoot: path.join(tempRoot, 'processing'),
-      sevenZipPath: '7z',
-      fileStableSeconds: 1,
-      recycleAfterIngest: true,
-      maxExtractionDepth: 2,
-      allowlist: ['Creator Alpha']
-    };
-    const requests: Array<Promise<Awaited<ReturnType<typeof requestApp>>>> = [
-      requestApp(app, 'GET', '/api/admin/local-ingest/inbox-creators'),
-      requestApp(app, 'PUT', '/api/admin/local-ingest/settings', mutationHeaders, settings),
-      requestApp(app, 'PUT', '/api/admin/local-ingest/allowlist', mutationHeaders, { allowlist: ['Creator Alpha'] }),
-      requestApp(app, 'POST', '/api/admin/local-ingest/settings/validate', mutationHeaders, {}),
-      requestApp(app, 'POST', '/api/admin/local-ingest/recycle-bin-smoke-test', mutationHeaders, {}),
-      requestApp(app, 'POST', '/api/admin/local-ingest/scan', mutationHeaders, {}),
-      requestApp(app, 'POST', '/api/admin/local-ingest/run', mutationHeaders, {}),
-      requestApp(app, 'POST', '/api/admin/local-ingest/jobs/1/run', mutationHeaders, {}),
-      requestApp(app, 'POST', '/api/admin/local-ingest/jobs/1/retry-cleanup', mutationHeaders, {})
-    ];
-    const responses = await Promise.all(requests);
-    expect(responses).toHaveLength(9);
+    const responses = await Promise.all([
+      requestApp(app, 'PUT', '/api/admin/archive-catalog/creators/1/ingest-destination', mutationHeaders, {
+        localCreatorFolderId: null
+      }),
+      requestApp(app, 'PUT', '/api/admin/archive-catalog/creators/1/directory-settings', mutationHeaders, {
+        linkedFolderIds: [],
+        preferredGalleryFolderId: null,
+        expectedRevision: 'rev'
+      }),
+      requestApp(app, 'POST', '/api/admin/archive-catalog/local-creator-folders/1/link', mutationHeaders, {
+        creatorId: 1
+      }),
+      requestApp(app, 'POST', '/api/admin/archive-catalog/local-creator-folders/1/unlink', mutationHeaders, {
+        confirm: true
+      })
+    ]);
     for (const response of responses) {
       expect(response.status).toBe(409);
       expect(response.body).toMatchObject({
@@ -106,153 +106,5 @@ describe.sequential('LocalIngest operation API exclusivity', () => {
         operation: { state: 'scanning', kind: 'scan' }
       });
     }
-  });
-
-  it('returns summary-only payloads after scan and batch operations complete', async () => {
-    release();
-    await active;
-    const { localIngestService } = await import('../src/services/local-ingest-service.js');
-    const existingJob = localIngestService.getJob(1);
-    const scan = vi.spyOn(localIngestService, 'scanInboxWithStableRecheck').mockResolvedValue({
-      allowlist: ['Creator Alpha'],
-      discoveredCreators: 1,
-      discoveredArchives: 558,
-      createdJobs: 100,
-      existingJobs: 458,
-      waitingStable: 0,
-      awaitingReview: 0,
-      reconciledDownloadedTasks: 100,
-      ignoredFiles: 2,
-      jobs: Array.from({ length: 558 }, () => existingJob)
-    });
-    const run = vi.spyOn(localIngestService, 'runBatch').mockResolvedValue({
-      total: 1,
-      examined: 1,
-      settled: 1,
-      ingested: 1,
-      failed: 0,
-      awaitingReview: 0,
-      reconciling: 0,
-      claimUnavailable: 0,
-      unchanged: 0,
-      items: [{ job: existingJob, outcome: 'ingested' }]
-    });
-    const headers = { 'x-foldergram-intent': '1' };
-
-    const scanResponse = await requestApp(app, 'POST', '/api/admin/local-ingest/scan', headers, {});
-    expect(scanResponse.status).toBe(200);
-    expect(scanResponse.body).toMatchObject({ discoveredArchives: 558, createdJobs: 100 });
-    expect(scanResponse.body).not.toHaveProperty('jobs');
-    expect(scanResponse.body).not.toHaveProperty('allowlist');
-
-    const runResponse = await requestApp(app, 'POST', '/api/admin/local-ingest/run', headers, {});
-    expect(runResponse.status).toBe(200);
-    expect(runResponse.body).toEqual({
-      total: 1,
-      examined: 1,
-      settled: 1,
-      ingested: 1,
-      failed: 0,
-      awaitingReview: 0,
-      reconciling: 0,
-      claimUnavailable: 0,
-      unchanged: 0
-    });
-    const creatorRunResponse = await requestApp(
-      app,
-      'POST',
-      '/api/admin/local-ingest/run',
-      headers,
-      { creatorIds: [1, 1, 1] }
-    );
-    expect(creatorRunResponse.status).toBe(200);
-    expect(run).toHaveBeenLastCalledWith(
-      { jobIds: undefined, creatorIds: [1] },
-      expect.objectContaining({ onProgress: expect.any(Function) })
-    );
-    scan.mockRestore();
-    run.mockRestore();
-  });
-
-  it('saves an encrypted password and a scoped allowlist without returning secret material or overwriting settings', async () => {
-    release();
-    await active;
-    const { databaseManager } = await import('../src/db/database.js');
-    const { localIngestSettingsService } = await import('../src/services/local-ingest-settings-service.js');
-    const headers = { 'x-foldergram-intent': '1' };
-    const settings = localIngestSettingsService.get();
-    const secret = 'route-private-secret';
-    const saved = await requestApp(app, 'PUT', '/api/admin/local-ingest/settings', headers, { ...settings, archivePassword: secret });
-    expect(saved.status).toBe(200);
-    expect(saved.body).toMatchObject({ archivePasswordConfigured: true, archivePasswordSource: 'local' });
-    expect(JSON.stringify(saved.body)).not.toContain(secret);
-    const before = databaseManager.connection.prepare("SELECT key,value FROM app_settings WHERE key IN ('local_ingest.settings','local_ingest.archive_password') ORDER BY key").all();
-    expect(JSON.stringify(before)).not.toContain(secret);
-    const allowlist = await requestApp(app, 'PUT', '/api/admin/local-ingest/allowlist', headers, { allowlist: ['Creator Alpha'] });
-    expect(allowlist.status).toBe(200);
-    expect(allowlist.body).toMatchObject({ allowlist: ['Creator Alpha'], archivePasswordSource: 'local' });
-    expect(JSON.stringify(allowlist.body)).not.toContain(secret);
-    expect(databaseManager.connection.prepare("SELECT key,value FROM app_settings WHERE key IN ('local_ingest.settings','local_ingest.archive_password') ORDER BY key").all()).toEqual(before);
-    const read = await requestApp(app, 'GET', '/api/admin/local-ingest/settings');
-    expect(JSON.stringify(read.body)).not.toContain(secret);
-    const malformed = await requestApp(app, 'PUT', '/api/admin/local-ingest/settings', headers, { ...settings, archivePassword: `${secret}\n` });
-    expect(malformed.status).toBe(400);
-    expect(JSON.stringify(malformed.body)).not.toContain(secret);
-    const invalidScope = await requestApp(app, 'PUT', '/api/admin/local-ingest/allowlist', headers, { allowlist: [], inboxRoot: 'other' });
-    expect(invalidScope.status).toBe(400);
-    const noIntent = await requestApp(app, 'PUT', '/api/admin/local-ingest/allowlist', {}, { allowlist: [] });
-    expect(noIntent.status).toBe(403);
-    expect(localIngestSettingsService.get().allowlist).toEqual(['Creator Alpha']);
-  });
-
-  it('retires password reads in every configuration state without weakening existing access checks', async () => {
-    const { localIngestSettingsService } = await import('../src/services/local-ingest-settings-service.js');
-    vi.stubEnv('LOCAL_INGEST_ARCHIVE_PASSWORD', 'synthetic-editor-password');
-    const read = () => requestApp(app, 'GET', '/api/admin/local-ingest/archive-password');
-    const environment = await read();
-    expect(environment.status).toBe(410);
-    expect(environment.headers.get('cache-control')).toContain('no-store');
-    expect(environment.body.code).toBe('PASSWORD_READ_RETIRED');
-    expect(JSON.stringify(environment.body)).not.toContain('synthetic-editor-password');
-    const status = await requestApp(app, 'GET', '/api/admin/local-ingest/settings');
-    expect(status.body).toMatchObject({ archivePasswordSource: 'environment', archivePasswordOverride: 'inherit' });
-    expect(JSON.stringify(status.body)).not.toContain('synthetic-editor-password');
-    // A read is available during a scan, but does not acquire/change its operation.
-    expect((await requestApp(app, 'GET', '/api/admin/local-ingest/operation')).body.state).toBe('scanning');
-    localIngestSettingsService.save({ ...localIngestSettingsService.get(), archivePassword: 'updated-archive-password' });
-    expect((await read()).body).toEqual(environment.body);
-    localIngestSettingsService.save({ ...localIngestSettingsService.get(), clearArchivePassword: true });
-    expect((await read()).body).toEqual(environment.body);
-
-    const { authService } = await import('../src/services/auth-service.js');
-    authService.setAdminPassword('test-admin-password');
-    authService.setViewerAccess('password', 'test-viewer-password');
-    expect((await read()).status).toBe(401);
-    const login = await requestApp(app, 'POST', '/api/auth/login', { 'x-foldergram-intent': '1' }, { password: 'test-viewer-password' });
-    expect(login.status).toBe(200);
-    const cookie = login.headers.get('set-cookie')!.split(';')[0];
-    expect((await requestApp(app, 'GET', '/api/admin/local-ingest/archive-password', { cookie })).status).toBe(403);
-  });
-
-  it('rejects empty, invalid, or mixed explicit scopes without falling back to a global batch', async () => {
-    release();
-    await active;
-    const { localIngestService } = await import('../src/services/local-ingest-service.js');
-    const run = vi.spyOn(localIngestService, 'runBatch');
-    const headers = { 'x-foldergram-intent': '1' };
-    const invalidBodies = [
-      { jobIds: [] },
-      { creatorIds: [] },
-      { jobIds: [0] },
-      { creatorIds: [-1] },
-      { jobIds: [1], creatorIds: [1] }
-    ];
-
-    for (const body of invalidBodies) {
-      const response = await requestApp(app, 'POST', '/api/admin/local-ingest/run', headers, body);
-      expect(response.status).toBe(400);
-    }
-    expect(run).not.toHaveBeenCalled();
-    run.mockRestore();
   });
 });

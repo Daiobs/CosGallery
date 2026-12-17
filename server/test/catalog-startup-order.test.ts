@@ -4,7 +4,6 @@ const deps = vi.hoisted(() => ({
   events: [] as string[],
   listen: vi.fn(),
   handleStartup: vi.fn(),
-  localStartup: vi.fn(),
   startWorker: vi.fn(),
   info: vi.fn(),
   error: vi.fn(),
@@ -17,11 +16,15 @@ vi.mock('node:http', () => ({ createServer: () => ({
 }) }));
 vi.mock('../src/config/env.js', () => ({ appConfig: {
   isDevelopment: false, nodeEnv: 'production', host: '127.0.0.1', port: 4141,
+  dataRoot: '/tmp/cosgallery-test-data', galleryRoot: '/tmp/cosgallery-test-gallery',
   localIngestStartupScan: false,
   backupAutomatic: { enabled: false, intervalHours: 24, retainDaily: 7, retainWeekly: 4 },
 } }));
 vi.mock('../src/app.js', () => ({ createApp: vi.fn(() => ({})) }));
 vi.mock('../src/db/repositories.js', () => ({
+  appSettingsRepository: {
+    get: vi.fn(), set: vi.fn(), delete: vi.fn(),
+  },
   collectionRepository: {
     ensureDefaultCollection: vi.fn(), repairDefaultMemberships: vi.fn(() => 0),
   },
@@ -35,13 +38,6 @@ vi.mock('../src/services/storage-service.js', () => ({
 vi.mock('../src/services/log-service.js', () => ({ log: {
   info: deps.info, error: deps.error, table: vi.fn(),
 } }));
-vi.mock('../src/services/local-ingest-service.js', () => ({ localIngestService: {
-  recoverInterruptedJobs: vi.fn(), scanInbox: vi.fn(),
-} }));
-vi.mock('../src/services/local-ingest-settings-service.js', () => ({
-  localIngestSettingsService: { get: vi.fn(() => ({ allowlist: [] })) },
-}));
-vi.mock('../src/services/local-ingest-startup.js', () => ({ runLocalIngestStartup: deps.localStartup }));
 vi.mock('../src/services/permanent-deletion-service.js', () => ({
   permanentDeletionService: { recoverPendingDeletions: deps.recoverDeletion },
 }));
@@ -79,7 +75,6 @@ beforeEach(() => {
   deps.listen.mockImplementation((_port, _host, ready: () => void) => {
     deps.events.push('listen'); ready();
   });
-  deps.localStartup.mockImplementation(async () => { deps.events.push('local'); });
   deps.startWorker.mockImplementation(() => { deps.events.push('worker'); });
 });
 
@@ -98,46 +93,24 @@ describe('actual HTTP entry catalog startup ordering', () => {
     expect(deps.error).toHaveBeenCalledWith('Server startup failed', failure);
     expect(process.exitCode).toBe(1);
     expect(deps.listen).not.toHaveBeenCalled();
-    expect(deps.localStartup).not.toHaveBeenCalled();
     expect(deps.startWorker).not.toHaveBeenCalled();
   });
 
-  it('listens after scanner writes, but waits for local startup to settle before starting the independent writer', async () => {
-    let finish!: () => void;
-    deps.localStartup.mockImplementation(() => {
-      deps.events.push('local');
-      return new Promise<void>((resolve) => { finish = resolve; });
-    });
+  it('listens after scanner writes and starts the independent catalog writer directly without legacy local-ingest startup', async () => {
     await import('../src/index.js');
     await settle();
-    expect(deps.events).toEqual(['scanner', 'listen', 'local']);
+    expect(deps.events).toEqual(['scanner', 'listen', 'worker']);
     expect(deps.info).toHaveBeenCalledWith('HTTP server listening on http://127.0.0.1:4141');
-    expect(deps.localStartup).toHaveBeenCalledWith(expect.objectContaining({ scanEnabled: false }));
-    expect(deps.startWorker).not.toHaveBeenCalled();
-    finish();
-    await settle();
-    expect(deps.events).toEqual(['scanner', 'listen', 'local', 'worker']);
-    expect(deps.startWorker).toHaveBeenCalledOnce();
-  });
-
-  it('preserves handled local recovery failure and then starts the catalog worker', async () => {
-    deps.localStartup.mockRejectedValue(new Error('local recovery failed'));
-    await import('../src/index.js');
-    await settle();
-    expect(deps.info).toHaveBeenCalledWith(
-      'Local ingest startup recovery or compensation scan could not complete', 'local recovery failed',
-    );
-    expect(deps.startWorker).toHaveBeenCalledOnce();
     expect(deps.recoverInterruptedUnpacks).toHaveBeenCalledOnce();
+    expect(deps.startWorker).toHaveBeenCalledOnce();
     expect(deps.error).not.toHaveBeenCalled();
   });
 
-  it('still starts database-only catalog updates when gallery startup is blocked, without running local startup', async () => {
+  it('still starts database-only catalog updates when gallery startup is blocked', async () => {
     deps.handleStartup.mockReturnValue('blocked');
     await import('../src/index.js');
     await settle();
     expect(deps.listen).toHaveBeenCalledOnce();
-    expect(deps.localStartup).not.toHaveBeenCalled();
     expect(deps.startWorker).toHaveBeenCalledOnce();
   });
 

@@ -487,24 +487,18 @@ describe('archive catalog first-stage pipeline', () => {
       defaultInboxRoot: 'G:\\cos待入库'
     });
     expect(first.local).toMatchObject({ matchedCreatorFolders: 1, matchedWorks: 1 });
-    expect(first.plan).toMatchObject({ created: 1, existing: 0, targetRoot: 'G:\\cos待入库' });
-    expect(first.tasks).toMatchObject({ total: 1, pending: 1 });
     expect(JSON.parse(await fs.readFile(reportPath, 'utf8')).summary).toMatchObject({ missingWorks: 1 });
-
-    const repeated = await pipeline.refreshAfterGalleryScan({
-      galleryRoot,
-      reportPath,
-      defaultInboxRoot: 'D:\\ignored'
-    });
-    expect(repeated.plan).toMatchObject({ created: 0, existing: 1, targetRoot: 'G:\\cos待入库' });
+    expect(database.prepare('SELECT COUNT(*) AS count FROM archive_catalog_download_tasks').get()).toEqual({ count: 0 });
+    expect(database.prepare('SELECT COUNT(*) AS count FROM archive_catalog_metadata_tasks').get()).toEqual({ count: 0 });
 
     const secondWork = path.join(galleryRoot, '测试博主', '测试博主 NO.002 第二套');
     await fs.mkdir(secondWork, { recursive: true });
     await fs.writeFile(path.join(secondWork, '01.png'), 'image');
     seedIndexedWork(galleryRoot, '测试博主', '测试博主 NO.002 第二套', '01.png');
     const completed = await pipeline.refreshAfterGalleryScan({ galleryRoot, reportPath });
-    expect(completed.plan).toMatchObject({ created: 0, existing: 0, reconciledLocal: 1 });
-    expect(completed.tasks).toMatchObject({ total: 1, pending: 0, ingested: 1 });
+    expect(completed.local).toMatchObject({ matchedCreatorFolders: 1, matchedWorks: 2 });
+    expect(completed.report).toMatchObject({ missingWorks: 0 });
+    expect(database.prepare('SELECT COUNT(*) AS count FROM archive_catalog_download_tasks').get()).toEqual({ count: 0 });
   });
 
   it('collects metadata for a local-only creator before reconciling and planning missing works', async () => {
@@ -564,7 +558,6 @@ describe('archive catalog first-stage pipeline', () => {
     });
     expect(finalized.local).toMatchObject({ matchedWorks: 1, unmatchedWorks: 0 });
     expect(finalized.report).toMatchObject({ remoteWorks: 2, localWorks: 1, missingWorks: 1 });
-    expect(finalized.plan).toMatchObject({ created: 1, skippedWithoutDelivery: 0 });
-    expect(finalized.metadata.summary).toMatchObject({ completed: 1, actionable: 0 });
+    expect(database.prepare('SELECT COUNT(*) AS count FROM archive_catalog_download_tasks').get()).toEqual({ count: 0 });
   });
 });

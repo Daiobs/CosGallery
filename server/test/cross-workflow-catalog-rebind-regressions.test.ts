@@ -534,8 +534,11 @@ describe.sequential(
             && entry.targetVolumeIds.includes(2)
         )
       ).toBe(true);
-      // Only NO.005 was newly planned; ZERO held tasks were auto-reconciled to ingested!
-      expect(vol1Scan.archiveCatalog?.plan).toMatchObject({
+      // Phase 2A: scanAllAndRefreshCatalog reconciles local catalog without auto-generating legacy Costuan download tasks;
+      // explicitly invoke tasks.planMissing to verify §5.3 + §4.5 guard invariants still hold.
+      expect('plan' in (vol1Scan.archiveCatalog ?? {})).toBe(false);
+      const vol1Plan = tasks.planMissing({ targetRoot: env.dirs.INBOX_ROOT });
+      expect(vol1Plan).toMatchObject({
         created: 1,
         reconciledLocal: 0,
         removedOutOfScope: 0
@@ -552,7 +555,8 @@ describe.sequential(
       expect(fullScan.discoveryTrusted).toBe(true);
       expect(fullScan.catalogError).toBeNull();
       expect(fullScan.safetyGuard).toBeNull();
-      expect(fullScan.archiveCatalog?.plan).toMatchObject({
+      expect('plan' in (fullScan.archiveCatalog ?? {})).toBe(false);
+      expect(tasks.planMissing({ targetRoot: env.dirs.INBOX_ROOT })).toMatchObject({
         created: 0,
         reconciledLocal: 0,
         removedOutOfScope: 0
@@ -566,7 +570,7 @@ describe.sequential(
       assertCombinedInvariants('claimed');
 
       // 6. Positive recovery: add real JPEG into NO.001 EmptyWithPending -> next scanAllAndRefreshCatalog
-      //    indexes it, fulfills ONLY NO.001 to 'ingested', while keeping NO.002/NO.003/NO.004 & CreatorMoved protected!
+      //    indexes it; explicit planMissing fulfills ONLY NO.001 to 'ingested', while keeping NO.002/NO.003/NO.004 & CreatorMoved protected!
       await writeJpeg(
         env.dirs.GALLERY_ROOT,
         'CreatorMixed/CreatorMixed NO.001 EmptyWithPending/01.jpg',
@@ -578,7 +582,8 @@ describe.sequential(
       });
       expect(recoveryScan.lastScan?.status).toBe('completed');
       expect(recoveryScan.catalogError).toBeNull();
-      expect(recoveryScan.archiveCatalog?.plan).toMatchObject({
+      expect('plan' in (recoveryScan.archiveCatalog ?? {})).toBe(false);
+      expect(tasks.planMissing({ targetRoot: env.dirs.INBOX_ROOT })).toMatchObject({
         created: 0,
         reconciledLocal: 1,
         removedOutOfScope: 0

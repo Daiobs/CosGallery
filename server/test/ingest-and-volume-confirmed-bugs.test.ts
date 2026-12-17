@@ -289,12 +289,89 @@ describe.sequential('Confirmed Backend Ingest & Multi-Volume Bug Regressions', (
     clock += 1100;
     await ingest.scanInbox();
     const outcome = await ingest.runJob(1);
-    const web = new LocalReviewWebService(db, { galleryRoot: gallery, ingest });
+    const web = new LocalReviewWebService(db, { galleryRoot: gallery });
     const app = express();
     app.use(express.json());
     app.use('/review', createLocalReviewRouter(web));
 
     return { fixtureRoot, db, gallery, inbox, processing, source, ingest, web, app, outcome, listCallOptions };
+  }
+
+  async function createAdmissionReviewFixture(extraMembers: Record<string, Buffer>) {
+    const env = await initIsolatedEnv();
+    const gallery = env.dirs.GALLERY_ROOT;
+    const waiting = path.join(root, `waiting-${Math.random().toString(16).slice(2, 8)}`);
+    const creatorInbox = path.join(waiting, 'Sample Creator');
+    const workName = 'NO.007 Sample Work';
+    const sourceDir = path.join(creatorInbox, workName);
+    await Promise.all([fs.mkdir(gallery, { recursive: true }), fs.mkdir(sourceDir, { recursive: true })]);
+
+    const members: Record<string, Buffer> = { '01-valid.jpg': tinyJpeg, ...extraMembers };
+    for (const [rel, bytes] of Object.entries(members)) {
+      await writeFileEnsuringDir(path.join(sourceDir, rel), bytes);
+    }
+
+    const db = env.db;
+    const [
+      { localReviewWebSchemaSql },
+      { LocalFolderAdmissionService },
+      { LocalReviewWebService },
+      { createLocalReviewRouter },
+      { ManagedCreatorService },
+      { scannerService }
+    ] = await Promise.all([
+      import('../src/db/local-review-web-schema.js'),
+      import('../src/services/local-folder-admission-service.js'),
+      import('../src/services/local-review-web-service.js'),
+      import('../src/routes/local-review-routes.js'),
+      import('../src/services/managed-creator-service.js'),
+      import('../src/services/scanner-service.js')
+    ]);
+
+    db.exec(localReviewWebSchemaSql);
+    db.prepare('UPDATE storage_volumes SET waiting_root_path = ? WHERE id = 1').run(waiting);
+    db.prepare("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('local-admission.waiting-root.v1', ?)").run(waiting);
+    env.volumeRegistryService.invalidateCache(db);
+
+    const creatorId = new ManagedCreatorService(db, gallery).create({
+      name: 'Sample Creator',
+      rating: 'R15',
+      preference: 'liked'
+    }).id;
+
+    const admission = new LocalFolderAdmissionService(db, gallery);
+    const preview = await admission.preview({ creatorId, inputRoot: creatorInbox, directories: [workName] });
+    const plan = {
+      ...preview,
+      confirmed: true,
+      items: preview.items.map((item) => ({
+        ...item,
+        identity: { kind: 'new' as const },
+        reason: 'Synthetic admission review test'
+      }))
+    };
+
+    const scanFail = vi
+      .spyOn(scannerService, 'scanCosCreators')
+      .mockRejectedValueOnce(new Error('Synthetic scan failure after directory move'));
+    await expect(admission.apply(plan)).rejects.toThrow('Synthetic scan failure');
+    scanFail.mockRestore();
+
+    const web = new LocalReviewWebService(db, { galleryRoot: gallery, admission });
+    const app = express();
+    app.use(express.json());
+    app.use('/review', createLocalReviewRouter(web));
+
+    return {
+      db,
+      gallery,
+      waiting,
+      creatorId,
+      planId: plan.planId,
+      itemKey: plan.items[0]!.key,
+      web,
+      app
+    };
   }
 
   describe('P0-4: POST /api/admin/storage/volumes/:id/scan surfaces catalogError explicitly', () => {
@@ -664,13 +741,11 @@ describe.sequential('Confirmed Backend Ingest & Multi-Volume Bug Regressions', (
         };
       });
 
-      const fixture = await createStage3Fixture({ 'oversized-65mb.jpg': tinyJpeg });
-      expect(fixture.outcome.status).toBe('awaiting_review');
-      expect(fixture.outcome.errorCode).toBe('MEDIA_UNREADABLE');
+      const fixture = await createAdmissionReviewFixture({ 'oversized-65mb.jpg': tinyJpeg });
 
       const openRes = await requestTestApp(fixture.app, 'POST', '/review/sessions', {}, {
-        target: { kind: 'stage3', jobId: 1 },
-        creatorId: 1,
+        target: { kind: 'admission', planId: fixture.planId, itemKey: fixture.itemKey },
+        creatorId: fixture.creatorId,
         requestKey: 'open-oversized'
       });
       expect(openRes.status).toBe(202);
@@ -781,77 +856,17 @@ describe.sequential('Confirmed Backend Ingest & Multi-Volume Bug Regressions', (
       expect(baseline.quarantineRoot).not.toContain('old-vol2-absent');
     }, 30_000);
 
-    it('unblocks NESTED_DEPTH_EXCEEDED residual inner archives via both retain_attachment and quarantine choices', async () => {
-      const { RETAINED_ORIGINALS_DIRECTORY } = await import('../src/constants/retained-originals.js');
+    it('stops NESTED_DEPTH_EXCEEDED in legacy LocalIngestService and rejects retired kind=stage3 review sessions in Phase 2A', async () => {
+      const fixture = await createStage3Fixture({ 'bonus-inner.zip': Buffer.from('PK-synthetic-nested-archive') });
+      expect(fixture.outcome.status).toBe('awaiting_review');
+      expect(fixture.outcome.errorCode).toBe('NESTED_DEPTH_EXCEEDED');
 
-      // Path A: retain_attachment
-      const retainFixture = await createStage3Fixture({ 'bonus-inner.zip': Buffer.from('PK-synthetic-nested-archive') });
-      expect(retainFixture.outcome.status).toBe('awaiting_review');
-      expect(retainFixture.outcome.errorCode).toBe('NESTED_DEPTH_EXCEEDED');
-
-      const openA = await requestTestApp(retainFixture.app, 'POST', '/review/sessions', {}, {
+      const rejected = await requestTestApp(fixture.app, 'POST', '/review/sessions', {}, {
         target: { kind: 'stage3', jobId: 1 },
         creatorId: 1,
-        requestKey: 'open-nested-retain'
+        requestKey: 'open-nested-retired'
       });
-      expect(openA.status).toBe(202);
-      const sessionA = openA.body.sessionId as string;
-      await retainFixture.web.wait(sessionA);
-      expect(retainFixture.web.get(sessionA).status).toBe('ready');
-      expect(retainFixture.web.files(sessionA, { issuesOnly: true }).items).toMatchObject([
-        {
-          relativePath: 'bonus-inner.zip',
-          kind: 'attachment',
-          issue: 'unsupported',
-          allowedActions: ['retain_attachment', 'quarantine'],
-          suggestedAction: null
-        }
-      ]);
-
-      const execA = await requestTestApp(retainFixture.app, 'POST', `/review/sessions/${sessionA}/execute`, {}, {
-        requestKey: 'exec-nested-retain',
-        confirmed: true,
-        note: 'Keep residual inner archive as attachment',
-        choices: [{ relativePath: 'bonus-inner.zip', action: 'retain_attachment', reason: 'attachment' }]
-      });
-      expect(execA.status).toBe(202);
-      await retainFixture.web.wait(sessionA);
-      expect(retainFixture.web.get(sessionA).status, retainFixture.web.get(sessionA).error ?? '').toBe('completed');
-      const retainedTarget = path.join(
-        retainFixture.ingest.getJob(1).targetPath!,
-        RETAINED_ORIGINALS_DIRECTORY,
-        'bonus-inner.zip'
-      );
-      expect(await fs.readFile(retainedTarget, 'utf8')).toBe('PK-synthetic-nested-archive');
-
-      // Path B: quarantine (matches untouched LocalReviewView.vue sending reason='damaged' for issue='unsupported')
-      const quarantineFixture = await createStage3Fixture({ 'extra-inner.7z': Buffer.from('7z-synthetic-nested') });
-      expect(quarantineFixture.outcome.errorCode).toBe('NESTED_DEPTH_EXCEEDED');
-
-      const openB = await requestTestApp(quarantineFixture.app, 'POST', '/review/sessions', {}, {
-        target: { kind: 'stage3', jobId: 1 },
-        creatorId: 1,
-        requestKey: 'open-nested-quarantine'
-      });
-      expect(openB.status).toBe(202);
-      const sessionB = openB.body.sessionId as string;
-      await quarantineFixture.web.wait(sessionB);
-
-      const execB = await requestTestApp(quarantineFixture.app, 'POST', `/review/sessions/${sessionB}/execute`, {}, {
-        requestKey: 'exec-nested-quarantine',
-        confirmed: true,
-        quarantineConfirmed: true,
-        note: 'Recoverably move residual archive out',
-        choices: [{ relativePath: 'extra-inner.7z', action: 'quarantine', reason: 'damaged' }]
-      });
-      expect(execB.status).toBe(202);
-      await quarantineFixture.web.wait(sessionB);
-      expect(quarantineFixture.web.get(sessionB).status, quarantineFixture.web.get(sessionB).error ?? '').toBe('completed');
-      const movedRow = quarantineFixture.db
-        .prepare('SELECT state, quarantine_path FROM local_review_web_file_actions WHERE relative_path = ?')
-        .get('extra-inner.7z') as { state: string; quarantine_path: string };
-      expect(movedRow.state).toBe('moved');
-      expect(await fs.readFile(movedRow.quarantine_path, 'utf8')).toBe('7z-synthetic-nested');
+      expect(rejected.status).toBe(400);
     });
   });
 

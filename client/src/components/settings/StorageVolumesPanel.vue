@@ -285,14 +285,8 @@
                   · {{ t('storageVolumes.stats.waitingRoot') }}: <code class="font-mono">{{ vol.waitingRootLabel }}</code>
                 </template>
               </span>
-              <span :data-test="`volume-stage3-ready-${vol.id}`">
-                {{ t('storageVolumes.stats.stage3Archive') }}:
-                <strong :class="vol.stage3ArchiveReady ? 'text-accent-strong' : 'text-muted'">
-                  {{ vol.stage3ArchiveReady ? t('storageVolumes.stats.ready') : t('storageVolumes.stats.notReady') }}
-                </strong>
-                <template v-if="vol.processingRootLabel">
-                  · {{ t('storageVolumes.stats.processingRoot') }}: <code class="font-mono">{{ vol.processingRootLabel }}</code>
-                </template>
+              <span v-if="vol.processingRootLabel" :data-test="`volume-processing-root-${vol.id}`">
+                {{ t('storageVolumes.stats.processingRoot') }}: <code class="font-mono">{{ vol.processingRootLabel }}</code>
               </span>
             </div>
           </div>
@@ -302,20 +296,13 @@
           {{ vol.sanitizedReason }}
         </p>
 
-        <!-- Upfront online writable volume local-admission & Stage 3 readiness hints -->
+        <!-- Upfront online writable volume local-admission readiness hint -->
         <p
           v-if="vol.online && !vol.blocked && vol.isEnabled && vol.accessMode === 'read_write' && !vol.localAdmissionReady && (!vol.sanitizedReason || vol.webIngestDisabledReason !== vol.sanitizedReason)"
           class="m-0 rounded-[0.75rem] border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-3 py-2 text-[0.8rem] text-[var(--status-warning-strong)]"
           :data-test="`storage-volume-no-staging-hint-${vol.id}`"
         >
           {{ vol.webIngestDisabledReason || t('storageVolumes.secondaryNoStagingHint') }}
-        </p>
-        <p
-          v-if="vol.online && !vol.blocked && vol.isEnabled && vol.accessMode === 'read_write' && !vol.stage3ArchiveReady && (vol.localAdmissionReady || (vol.stage3DisabledReason && vol.stage3DisabledReason !== vol.webIngestDisabledReason))"
-          class="m-0 rounded-[0.75rem] border border-border bg-surface px-3 py-2 text-[0.78rem] text-muted"
-          :data-test="`storage-volume-stage3-hint-${vol.id}`"
-        >
-          {{ vol.stage3DisabledReason || t('storageVolumes.secondaryStage3NotReadyHint') }}
         </p>
 
         <div class="flex flex-wrap items-center gap-2 pt-1">

@@ -29,9 +29,6 @@ features:
   - title: 本地入库
     details: 选择多位博主及已解压图集，在网页核对、确认并查看后台结果，来源可后补。
     link: /local-admission-web
-  - title: 来源与 Costuan
-    details: 原始资料、精确对应与本地满足分别记录；专用插件与手工下载配合，不将暂存当成入库。
-    link: /local-ingest-closed-loop
   - title: 本机数据
     details: 业务事实保存在 SQLite，原件与派生缓存分开管理；备份还需包含配置与必要本地密钥。
     link: /security
@@ -42,7 +39,7 @@ features:
 - 文档于 2026-10-24 按已合并的 PR52（`4c56531`）核对；功能说明不等于当前服务部署状态，历史证据另见参考索引。
 - 浏览与整理：[功能与边界](features.md)、[页面地图](creator-admission-navigation.md)、[回收与删除](album-media-deletion-design.md)。
 - 第一次安装：[快速开始](quick-start.md)、[配置](configuration.md)。
-- 日常收录：[本地入库](local-admission-web.md)、[Costuan 入库](local-ingest-closed-loop.md)、[来源资料](source-evidence-local-admission.md)。
+- 日常收录：[本地入库](local-admission-web.md)、[来源资料](source-evidence-local-admission.md)。
 - 暂停或历史结果：[排错](troubleshooting.md)、[FAQ](faq.md)。
 - 维护与开发：[架构](how-it-works.md)、[开发](development.md)、[技术与历史索引](reference-index.md)。
 

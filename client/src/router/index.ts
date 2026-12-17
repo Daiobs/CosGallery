@@ -36,7 +36,6 @@ const LocalAdmissionView = () => import('../views/LocalAdmissionView.vue');
 const LocalAdmissionWorkspace = () => import('../views/LocalAdmissionWorkspace.vue');
 const LocalReviewView = () => import('../views/LocalReviewView.vue');
 const CreatorAdmissionView = () => import('../views/CreatorAdmissionView.vue');
-const CostuanWorkspace = () => import('../views/CostuanWorkspace.vue');
 const UpstreamRadarView = () => import('../views/UpstreamRadarView.vue');
 const UpstreamStagingView = () => import('../views/UpstreamStagingView.vue');
 const WorkTagsManageView = () => import('../views/WorkTagsManageView.vue');
@@ -188,7 +187,7 @@ export const router = createRouter({
         { path: 'staging', name: 'upstream-staging', component: UpstreamStagingView },
         { path: 'local', name: 'local-admission-workspace', component: LocalAdmissionWorkspace },
         { path: 'local/:creatorId', name: 'local-admission', component: LocalAdmissionView },
-        { path: 'costuan', name: 'costuan-admission', component: CostuanWorkspace },
+        { path: 'costuan', redirect: { name: 'upstream-radar' } },
         { path: 'review', name: 'local-review', component: LocalReviewView }
       ]
     },

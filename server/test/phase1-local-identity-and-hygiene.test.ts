@@ -178,8 +178,9 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
     const dbPath = path.join(root, 'fresh.sqlite');
     const dbUrl = toDbmateUrl(dbPath);
     const dbmateBin = resolveBinary();
+    const through043 = await copyMigrationsThrough(path.join(root, 'mig-043'), '000043');
 
-    const up1 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'up'], {
+    const up1 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through043, '--no-dump-schema', 'up'], {
       encoding: 'utf8'
     });
     expect(up1.status, up1.stderr).toBe(0);
@@ -219,7 +220,7 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
       db.close();
     }
 
-    const down = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'], {
+    const down = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through043, '--no-dump-schema', 'down'], {
       encoding: 'utf8'
     });
     expect(down.status, down.stderr).toBe(0);
@@ -243,7 +244,7 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
       db.close();
     }
 
-    const up2 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'up'], {
+    const up2 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through043, '--no-dump-schema', 'up'], {
       encoding: 'utf8'
     });
     expect(up2.status, up2.stderr).toBe(0);
@@ -574,7 +575,8 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
     }
 
     // Apply migration 000043!
-    const up043 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'up'], {
+    const through043 = await copyMigrationsThrough(path.join(root, 'mig-043-target'), '000043');
+    const up043 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through043, '--no-dump-schema', 'up'], {
       encoding: 'utf8'
     });
     expect(up043.status, up043.stderr).toBe(0);

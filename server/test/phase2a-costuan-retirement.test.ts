@@ -1,0 +1,525 @@
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+
+import { resolveBinary } from 'dbmate';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { ResourceCatalogBuilder } from '../src/services/resource-catalog-builder.js';
+import { requestTestApp } from './http-test-utils.js';
+
+const testDir = path.dirname(fileURLToPath(import.meta.url));
+const migrationsDir = path.resolve(testDir, '..', 'db', 'migrations');
+const NOW = '2026-12-17T00:00:00.000Z';
+
+const cleanupPaths: string[] = [];
+const closeCallbacks: Array<() => void> = [];
+
+function toDbmateUrl(dbPath: string): string {
+  const normalized = path.resolve(dbPath).replaceAll('\\', '/');
+  return `sqlite:${normalized}`;
+}
+
+async function copyMigrationsThrough(targetDir: string, maxVersion: string): Promise<string> {
+  await fs.mkdir(targetDir, { recursive: true });
+  const files = (await fs.readdir(migrationsDir)).filter((file) => file.endsWith('.sql')).sort();
+  for (const file of files) {
+    if (file.slice(0, 6) <= maxVersion) {
+      await fs.copyFile(path.join(migrationsDir, file), path.join(targetDir, file));
+    }
+  }
+  return targetDir;
+}
+
+function runDbmate(
+  dbPath: string,
+  dir: string,
+  command: 'up' | 'down',
+  extraArgs: string[] = []
+): void {
+  const result = spawnSync(
+    resolveBinary(),
+    ['--url', toDbmateUrl(dbPath), '--migrations-dir', dir, '--no-dump-schema', command, ...extraArgs],
+    { encoding: 'utf8' }
+  );
+  if (result.status !== 0) {
+    throw new Error(`dbmate ${command} failed (${result.status}): ${result.stdout}\n${result.stderr}`);
+  }
+}
+
+afterEach(async () => {
+  while (closeCallbacks.length > 0) {
+    closeCallbacks.pop()?.();
+  }
+  vi.unstubAllEnvs();
+  vi.resetModules();
+  while (cleanupPaths.length > 0) {
+    const target = cleanupPaths.pop()!;
+    await fs.rm(target, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+describe('Phase 2A: Costuan data migration 000044 and surface retirement', () => {
+  it('migrates 000043 -> 000044 cleanly, preserves ecytt/hentaiclub/manual/same_work/retained_original_count/protected settings, supports ResourceCatalogBuilder, and reverses via down -> up', async () => {
+    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-phase2a-mig-'));
+    cleanupPaths.push(tempRoot);
+    const dbPath = path.join(tempRoot, 'gallery.sqlite');
+    const dir043 = await copyMigrationsThrough(path.join(tempRoot, 'migrations-043'), '000043');
+
+    runDbmate(dbPath, dir043, 'up');
+
+    const db = new DatabaseSync(dbPath);
+    closeCallbacks.push(() => db.close());
+    db.exec('PRAGMA foreign_keys = ON;');
+
+    // Seed storage volume, folders, posts, images
+    db.prepare(
+      `UPDATE storage_volumes
+       SET slug = 'primary', display_name = 'Primary', root_path = '/gallery', canonical_root_key = '/gallery',
+           is_enabled = 1, is_writable = 1, access_mode = 'read_write'
+       WHERE id = 1`
+    ).run();
+
+    db.prepare(
+      `INSERT INTO folders (id, slug, name, folder_path, volume_id, role)
+       VALUES (10, 'creator-costuan', 'CostuanOnly', 'CostuanOnly', 1, 'normal'),
+              (11, 'work-c1', 'NO.001 Alpha', 'CostuanOnly/NO.001 Alpha', 1, 'carousel_source'),
+              (20, 'creator-ecytt', 'EcyttDual', 'EcyttDual', 1, 'normal'),
+              (21, 'work-e1', 'NO.001 Beta', 'EcyttDual/NO.001 Beta', 1, 'carousel_source')`
+    ).run();
+
+    db.prepare(
+      `INSERT INTO posts (id, folder_id, source_path, post_type, caption, sort_timestamp, is_deleted, is_trashed)
+       VALUES (101, 11, 'CostuanOnly/NO.001 Alpha', 'carousel', 'NO.001 Alpha', 1700000000000, 0, 0),
+              (201, 21, 'EcyttDual/NO.001 Beta', 'carousel', 'NO.001 Beta', 1700000001000, 0, 0)`
+    ).run();
+
+    db.prepare(
+      `INSERT INTO images (
+         id, folder_id, filename, extension, relative_path, absolute_path, file_size, width, height,
+         media_type, mime_type, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp,
+         thumbnail_path, preview_path, is_deleted, is_trashed
+       ) VALUES
+         (1001, 11, '001.jpg', '.jpg', 'CostuanOnly/NO.001 Alpha/001.jpg', '/gallery/CostuanOnly/NO.001 Alpha/001.jpg', 1024, 100, 100, 'image', 'image/jpeg', 'fp-1001', 1000, ?, 1700000000000, 't1.webp', 'p1.webp', 0, 0),
+         (2001, 21, '001.jpg', '.jpg', 'EcyttDual/NO.001 Beta/001.jpg', '/gallery/EcyttDual/NO.001 Beta/001.jpg', 1024, 100, 100, 'image', 'image/jpeg', 'fp-2001', 1000, ?, 1700000001000, 't2.webp', 'p2.webp', 0, 0)`
+    ).run(NOW, NOW);
+
+    db.prepare(
+      `INSERT INTO post_items (post_id, image_id, position) VALUES (101, 1001, 1), (201, 2001, 1)`
+    ).run();
+
+    // Seed two creators: Creator 1 (Costuan-only with retained originals), Creator 2 (ecytt + hentaiclub + costuan)
+    db.prepare(
+      `INSERT INTO archive_catalog_creators (id, canonical_name, normalized_name, seed_source, seed_source_creator_id, is_active, created_at, updated_at)
+       VALUES (1, 'CostuanOnly', 'costuanonly', 'costuan', 'c-1', 1, ?, ?),
+              (2, 'EcyttDual', 'ecyttdual', 'hentaiclub', 'hc-2', 1, ?, ?)`
+    ).run(NOW, NOW, NOW, NOW);
+
+    db.prepare(
+      `INSERT INTO archive_catalog_creator_sources (creator_id, source, source_creator_id, source_display_name, source_url, first_seen_at, last_seen_at)
+       VALUES (1, 'costuan', 'c-src-1', 'CostuanOnly', 'https://www.costuan.com/1.html', ?, ?),
+              (2, 'costuan', 'c-src-2', 'EcyttDual', 'https://www.costuan.com/2.html', ?, ?),
+              (2, 'ecytt', 'e-src-2', 'EcyttDual', 'https://ecytt.example/2.html', ?, ?),
+              (2, 'hentaiclub', 'hc-src-2', 'EcyttDual', NULL, ?, ?)`
+    ).run(NOW, NOW, NOW, NOW, NOW, NOW, NOW, NOW);
+
+    db.prepare(
+      `INSERT INTO archive_catalog_collections (id, creator_id, source, source_collection_id, title, source_url, declared_work_count, observed_at, is_active, created_at, updated_at)
+       VALUES (100, 1, 'costuan', 'col-c-1', 'Costuan Collection 1', 'https://www.costuan.com/100.html', 2, ?, 1, ?, ?),
+              (200, 2, 'ecytt', 'col-e-2', 'Ecytt Collection 2', 'https://ecytt.example/200.html', 1, ?, 1, ?, ?)`
+    ).run(NOW, NOW, NOW, NOW, NOW, NOW);
+
+    db.prepare(
+      `INSERT INTO archive_catalog_deliveries (id, collection_id, provider, delivery_key, delivery_type, status, source_folder_name, destination_path, first_seen_at, last_seen_at)
+       VALUES (1, 100, 'baidu', 'dk-1', 'share-folder', 'saved', '360', '/disk', ?, ?)`
+    ).run(NOW, NOW);
+
+    db.prepare(
+      `INSERT INTO archive_catalog_works (id, creator_id, display_title, title_policy, created_at, updated_at)
+       VALUES (501, 1, 'NO.001 Alpha', 'manual', ?, ?),
+              (502, 1, 'NO.002 Unmatched Costuan', 'auto', ?, ?),
+              (601, 2, 'NO.001 Beta', 'auto', ?, ?)`
+    ).run(NOW, NOW, NOW, NOW, NOW, NOW);
+
+    db.prepare(
+      `INSERT INTO archive_catalog_source_works (id, work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, is_active, first_seen_at, last_seen_at)
+       VALUES (701, 501, 100, 'costuan', 'sw-c-1', 1, 'NO.001', 'Alpha', 1, ?, ?),
+              (702, 502, 100, 'costuan', 'sw-c-2', 2, 'NO.002', 'Second', 1, ?, ?),
+              (801, 601, 200, 'ecytt', 'sw-e-1', 1, 'NO.001', 'Beta', 1, ?, ?)`
+    ).run(NOW, NOW, NOW, NOW, NOW, NOW);
+
+    db.prepare(
+      `INSERT INTO archive_catalog_local_creator_folders (id, volume_id, gallery_folder_id, creator_id, root_path, relative_path, absolute_path, folder_name, match_status, match_method, is_active, scanned_at)
+       VALUES (301, 1, 10, 1, '/gallery', 'CostuanOnly', '/gallery/CostuanOnly', 'CostuanOnly', 'matched', 'manual', 1, ?),
+              (302, 1, 20, 2, '/gallery', 'EcyttDual', '/gallery/EcyttDual', 'EcyttDual', 'matched', 'manual', 1, ?)`
+    ).run(NOW, NOW);
+
+    db.prepare(
+      `INSERT INTO archive_catalog_local_works (id, local_creator_folder_id, work_id, identity_policy, post_id, retained_original_count, relative_path, absolute_path, folder_name, parsed_source_order, image_count, video_count, total_bytes, match_status, match_method, is_active, scanned_at)
+       VALUES (401, 301, 501, 'manual', 101, 5, 'CostuanOnly/NO.001 Alpha', '/gallery/CostuanOnly/NO.001 Alpha', 'NO.001 Alpha', 1, 1, 0, 1024, 'matched', 'manual', 1, ?),
+              (402, 302, 601, 'auto', 201, NULL, 'EcyttDual/NO.001 Beta', '/gallery/EcyttDual/NO.001 Beta', 'NO.001 Beta', 1, 1, 0, 1024, 'matched', 'order', 1, ?)`
+    ).run(NOW, NOW);
+
+    // Decisions across all kinds: Costuan accept_version, same_work, source_mapping, unique_name, null-source, and ecytt
+    db.prepare(
+      `INSERT INTO archive_catalog_work_decisions (id, decision_key, kind, work_id, local_work_id, source_work_id, reason, payload_json, state, created_at)
+       VALUES
+         (901, 'dec-c-accept', 'accept_version', 501, 401, 701, 'costuan accepted', '{}', 'active', ?),
+         (902, 'dec-c-same', 'same_work', 501, 401, 701, 'same work confirmed', '{}', 'active', ?),
+         (903, 'dec-c-map', 'source_mapping', 501, 401, 701, 'source mapping', '{}', 'active', ?),
+         (904, 'dec-c-uniq', 'unique_name', 501, 401, 701, 'unique name', '{}', 'active', ?),
+         (905, 'dec-null', 'same_work', 501, 401, NULL, 'local only decision', '{}', 'active', ?),
+         (906, 'dec-e-accept', 'accept_version', 601, 402, 801, 'ecytt accepted', '{}', 'active', ?),
+         (907, 'dec-e-bind', 'source_binding', 601, NULL, 801, 'ecytt bind', '{}', 'active', ?)`
+    ).run(NOW, NOW, NOW, NOW, NOW, NOW, NOW);
+
+    // Download & metadata tasks, local ingest jobs, file observations, source reuse, import runs
+    db.prepare(
+      `INSERT INTO archive_catalog_download_tasks (id, source_work_id, provider, target_root, target_relative_directory, target_filename, status, created_at, updated_at)
+       VALUES (1101, 701, 'baidu', '/inbox', 'CostuanOnly', '001.7z', 'ingested', ?, ?)`
+    ).run(NOW, NOW);
+
+    db.prepare(
+      `INSERT INTO archive_catalog_metadata_tasks (id, creator_id, source, status, created_at, updated_at)
+       VALUES (1201, 1, 'costuan', 'completed', ?, ?)`
+    ).run(NOW, NOW);
+
+    db.prepare(
+      `INSERT INTO local_ingest_jobs (id, archive_download_task_id, source_work_id, creator_id, source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256, status, phase, created_at, updated_at)
+       VALUES (1301, 1101, 701, 1, '/inbox/CostuanOnly/001.7z', '001.7z', 100, 1000, 'sha-1', 'ingested', 'done', ?, ?)`
+    ).run(NOW, NOW);
+
+    db.prepare(
+      `INSERT INTO local_ingest_file_observations (source_archive_path, creator_id, source_archive_name, observed_size, observed_mtime, stable_since, last_observed_at)
+       VALUES ('/inbox/CostuanOnly/001.7z', 1, '001.7z', 100, 1000, ?, ?)`
+    ).run(NOW, NOW);
+
+    db.prepare(
+      `INSERT INTO archive_catalog_source_reuse_entries (collection_id, entry_index, creator_id, entry_json)
+       VALUES (100, 0, 1, '{"status":"existing"}')`
+    ).run();
+
+    db.prepare(
+      `INSERT INTO archive_catalog_import_runs (id, source, source_format, source_path, source_sha256, imported_at, stats_json)
+       VALUES (1401, 'costuan', 'json', '/costuan.json', 'sha-c', ?, '{}'),
+              (1402, 'hentaiclub', 'json', '/hc.json', 'sha-hc', ?, '{}')`
+    ).run(NOW, NOW);
+
+    // Fulfillments + media_fulfillment_adjustments (both Costuan and Ecytt!)
+    db.prepare(
+      `INSERT INTO archive_catalog_local_fulfillments (id, decision_id, source_work_id, local_work_id, work_id, task_id, source_snapshot_json, local_snapshot_json, reason, state, created_at)
+       VALUES (1501, 901, 701, 401, 501, 1101, '{}', '{}', 'costuan fulfilled', 'active', ?),
+              (1502, 906, 801, 402, 601, NULL, '{}', '{}', 'ecytt fulfilled', 'active', ?)`
+    ).run(NOW, NOW);
+
+    db.prepare(
+      `INSERT INTO media_fulfillment_adjustments (id, fulfillment_id, before_snapshot_json, after_snapshot_json, reason, created_at)
+       VALUES (1601, 1501, '{}', '{}', 'costuan adjustment', ?),
+              (1602, 1502, '{}', '{}', 'ecytt adjustment', ?)`
+    ).run(NOW, NOW);
+
+    // Source bindings (Costuan + Ecytt)
+    db.prepare(
+      `INSERT INTO archive_catalog_source_bindings (collection_id, source_work_id, work_id, decision_id)
+       VALUES (100, 'sw-c-1', 501, 903),
+              (200, 'sw-e-1', 601, 907)`
+    ).run();
+
+    // Source evidence admission link referencing Costuan source_work_id
+    db.prepare(
+      `INSERT INTO source_evidence_pages (id, platform, page_key, creator_id, created_at)
+       VALUES (1701, 'costuan', 'page-1', 1, ?)`
+    ).run(NOW);
+    db.prepare(
+      `INSERT INTO source_evidence_observations (id, page_id, candidate_creator_id, request_key, payload_hash, payload_json, identity_state, identity_reason, parsed_json, completeness, created_at)
+       VALUES (1702, 1701, 1, 'req-1', 'hash-1', '{}', 'confirmed', 'ok', '[]', 'partial', ?)`
+    ).run(NOW);
+    db.prepare(
+      `INSERT INTO source_evidence_admission_links (id, link_key, observation_id, creator_id, work_id, local_work_id, link_kind, source_work_id, identity_decision_id, reason, payload_hash, created_at)
+       VALUES (1703, 'lnk-1', 1702, 1, 501, 401, 'exact', 701, 902, 'exact link', 'ph-1', ?)`
+    ).run(NOW);
+
+    // Immutable local admission plan
+    db.prepare(
+      `INSERT INTO archive_local_admission_plans (plan_id, content_hash, payload_json, created_at, updated_at)
+       VALUES ('plan-immutable-1', 'hash-plan-1', '{"creatorId":1,"items":["a"]}', ?, ?)`
+    ).run(NOW, NOW);
+
+    // app_settings: legacy Costuan keys + wildcard trap key + protected keys
+    const insertSetting = db.prepare(`INSERT INTO app_settings (key, value) VALUES (?, ?)`);
+    for (const [key, value] of [
+      ['archive.download-task.staged-at.1101', '2026-09-01T00:00:00Z'],
+      ['archive.metadata-task.context.1201', '{"round":"r1"}'],
+      ['archive.metadata-check.request.r1', '{"ok":true}'],
+      ['archive.costuan-directory-review.1', '{"note":"old"}'],
+      ['local_ingest.allowlist', '["CostuanOnly"]'],
+      // Wildcard trap: LIKE 'archive.download-task.staged-at.%' would match '_' or '%' if misused,
+      // and a key without exact prefix must survive substr() matching:
+      ['archiveXdownload-taskXstaged-atX1', 'keep-me'],
+      ['archive_bridge.token_hash', 'protected-hash'],
+      ['archive_catalog.inbox_root', '/protected-inbox'],
+      ['archive_catalog.processing_root', '/protected-processing'],
+      ['archive_catalog.seven_zip_path', 'C:\\Program Files\\7-Zip\\7z.exe'],
+      ['archive_catalog.archive_password_dpapi', 'protected-dpapi'],
+      ['upstream_unpack.archive_passwords.v1', 'protected-vault'],
+      ['upstream_unpack.waiting_provenance.abc', '{"source":"ecytt"}'],
+      ['upstream_radar.cookie.ecytt', 'protected-cookie'],
+      ['companion.grant.xyz', 'protected-grant'],
+      ['gallery.scan_safety.ack.1', 'protected-ack']
+    ]) {
+      insertSetting.run(key, value);
+    }
+
+    db.close();
+    closeCallbacks.pop();
+
+    // Run full migrations up through 000044
+    runDbmate(dbPath, migrationsDir, 'up');
+
+    const migrated = new DatabaseSync(dbPath);
+    closeCallbacks.push(() => migrated.close());
+    migrated.exec('PRAGMA foreign_keys = ON;');
+
+    // Integrity & FK checks
+    expect(migrated.prepare('PRAGMA integrity_check').all()).toEqual([{ integrity_check: 'ok' }]);
+    expect(migrated.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+
+    // Costuan catalog & 7 pure legacy tables zeroed, non-Costuan preserved
+    const count = (sql: string) => (migrated.prepare(sql).get() as { n: number }).n;
+    expect(count(`SELECT COUNT(*) AS n FROM archive_catalog_source_works WHERE source = 'costuan'`)).toBe(0);
+    expect(count(`SELECT COUNT(*) AS n FROM archive_catalog_source_works WHERE source = 'ecytt'`)).toBe(1);
+    expect(count(`SELECT COUNT(*) AS n FROM archive_catalog_collections WHERE source = 'costuan'`)).toBe(0);
+    expect(count(`SELECT COUNT(*) AS n FROM archive_catalog_collections WHERE source = 'ecytt'`)).toBe(1);
+    expect(count(`SELECT COUNT(*) AS n FROM archive_catalog_creator_sources WHERE source = 'costuan'`)).toBe(0);
+    expect(count(`SELECT COUNT(*) AS n FROM archive_catalog_creator_sources WHERE source = 'ecytt'`)).toBe(1);
+    expect(count(`SELECT COUNT(*) AS n FROM archive_catalog_creator_sources WHERE source = 'hentaiclub'`)).toBe(1);
+    expect(count(`SELECT COUNT(*) AS n FROM archive_catalog_local_fulfillments`)).toBe(1);
+    expect(count(`SELECT COUNT(*) AS n FROM media_fulfillment_adjustments`)).toBe(1);
+    expect(count(`SELECT COUNT(*) AS n FROM archive_catalog_source_bindings`)).toBe(1);
+
+    // 7 pure legacy tables emptied while table shells remain intact (NO DROP TABLE)
+    for (const table of [
+      'archive_catalog_deliveries',
+      'archive_catalog_download_tasks',
+      'archive_catalog_metadata_tasks',
+      'local_ingest_jobs',
+      'local_ingest_file_observations',
+      'archive_catalog_source_reuse_entries'
+    ]) {
+      expect(count(`SELECT COUNT(*) AS n FROM ${table}`), table).toBe(0);
+      expect(
+        migrated.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`).get(table)
+      ).toEqual({ name: table });
+    }
+    expect(count(`SELECT COUNT(*) AS n FROM archive_catalog_import_runs WHERE source = 'costuan'`)).toBe(0);
+    expect(count(`SELECT COUNT(*) AS n FROM archive_catalog_import_runs WHERE source = 'hentaiclub'`)).toBe(1);
+
+    // Works, local works (retained_original_count), and immutable admission plans untouched
+    expect(count(`SELECT COUNT(*) AS n FROM archive_catalog_works`)).toBe(3);
+    expect(
+      migrated.prepare(`SELECT retained_original_count FROM archive_catalog_local_works WHERE id = 401`).get()
+    ).toEqual({ retained_original_count: 5 });
+    expect(
+      migrated.prepare(`SELECT content_hash, payload_json FROM archive_local_admission_plans WHERE plan_id = 'plan-immutable-1'`).get()
+    ).toEqual({ content_hash: 'hash-plan-1', payload_json: '{"creatorId":1,"items":["a"]}' });
+
+    // Work decisions: Costuan accept_version revoked+nulled; same_work/source_mapping/unique_name stay ACTIVE+nulled; ecytt & null-source untouched
+    const decisions = new Map(
+      (
+        migrated
+          .prepare(`SELECT id, kind, source_work_id, state, revoked_reason FROM archive_catalog_work_decisions`)
+          .all() as Array<{ id: number; kind: string; source_work_id: number | null; state: string; revoked_reason: string | null }>
+      ).map((row) => [row.id, row])
+    );
+    expect(decisions.get(901)).toMatchObject({
+      kind: 'accept_version',
+      source_work_id: null,
+      state: 'revoked',
+      revoked_reason: 'Legacy Costuan source retired (Phase 2A / migration 000044)'
+    });
+    expect(decisions.get(902)).toMatchObject({ kind: 'same_work', source_work_id: null, state: 'active', revoked_reason: null });
+    expect(decisions.get(903)).toMatchObject({ kind: 'source_mapping', source_work_id: null, state: 'active', revoked_reason: null });
+    expect(decisions.get(904)).toMatchObject({ kind: 'unique_name', source_work_id: null, state: 'active', revoked_reason: null });
+    expect(decisions.get(905)).toMatchObject({ kind: 'same_work', source_work_id: null, state: 'active', revoked_reason: null });
+    expect(decisions.get(906)).toMatchObject({ kind: 'accept_version', source_work_id: 801, state: 'active', revoked_reason: null });
+    expect(decisions.get(907)).toMatchObject({ kind: 'source_binding', source_work_id: 801, state: 'active', revoked_reason: null });
+
+    // Source evidence admission link preserved with source_work_id = NULL
+    expect(
+      migrated.prepare(`SELECT work_id, source_work_id, identity_decision_id FROM source_evidence_admission_links WHERE id = 1703`).get()
+    ).toEqual({ work_id: 501, source_work_id: null, identity_decision_id: 902 });
+
+    // app_settings cleaned strictly, protected & wildcard-trap keys preserved
+    const remainingKeys = (
+      migrated.prepare(`SELECT key FROM app_settings ORDER BY key`).all() as Array<{ key: string }>
+    ).map((row) => row.key);
+    expect(remainingKeys).not.toContain('archive.download-task.staged-at.1101');
+    expect(remainingKeys).not.toContain('archive.metadata-task.context.1201');
+    expect(remainingKeys).not.toContain('archive.metadata-check.request.r1');
+    expect(remainingKeys).not.toContain('archive.costuan-directory-review.1');
+    expect(remainingKeys).not.toContain('local_ingest.allowlist');
+    for (const preserved of [
+      'archiveXdownload-taskXstaged-atX1',
+      'archive_bridge.token_hash',
+      'archive_catalog.inbox_root',
+      'archive_catalog.processing_root',
+      'archive_catalog.seven_zip_path',
+      'archive_catalog.archive_password_dpapi',
+      'upstream_unpack.archive_passwords.v1',
+      'upstream_unpack.waiting_provenance.abc',
+      'upstream_radar.cookie.ecytt',
+      'companion.grant.xyz',
+      'gallery.scan_safety.ack.1'
+    ]) {
+      expect(remainingKeys, preserved).toContain(preserved);
+    }
+
+    // ResourceCatalogBuilder generates cleanly post-000044 and preserves retained_original_count = 5
+    const builder = new ResourceCatalogBuilder(migrated);
+    const buildCreator1 = builder.generate(1);
+    expect(buildCreator1.page.items.some((row) => row.workId === 501)).toBe(true);
+    expect(buildCreator1.copies.get(501)?.some((copy) => copy.retainedOriginalCount === 5)).toBe(true);
+    const buildCreator2 = builder.generate(2);
+    expect(buildCreator2.page.items.some((row) => row.workId === 601)).toBe(true);
+
+    migrated.close();
+    closeCallbacks.pop();
+
+    // Verify dbmate down (000044 -> 000043) -> dbmate up (000043 -> 000044) reversibility
+    runDbmate(dbPath, migrationsDir, 'down');
+    const afterDown = new DatabaseSync(dbPath);
+    closeCallbacks.push(() => afterDown.close());
+    const versionsAfterDown = (
+      afterDown.prepare(`SELECT version FROM schema_migrations ORDER BY version`).all() as Array<{ version: string }>
+    ).map((row) => row.version);
+    expect(versionsAfterDown.at(-1)).toBe('000043');
+    afterDown.close();
+    closeCallbacks.pop();
+
+    runDbmate(dbPath, migrationsDir, 'up');
+    const afterReUp = new DatabaseSync(dbPath);
+    closeCallbacks.push(() => afterReUp.close());
+    const versionsAfterReUp = (
+      afterReUp.prepare(`SELECT version FROM schema_migrations ORDER BY version`).all() as Array<{ version: string }>
+    ).map((row) => row.version);
+    expect(versionsAfterReUp.at(-1)).toBe('000044');
+    expect(afterReUp.prepare('PRAGMA integrity_check').all()).toEqual([{ integrity_check: 'ok' }]);
+    expect(afterReUp.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+  });
+
+  it('retires all legacy Costuan bridge/admin/stage3 routes while preserving CosGalleryUpstreamStager v0.2.0, active admin APIs, and scan refresh without Costuan task generation', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-phase2a-http-'));
+    cleanupPaths.push(root);
+    await fs.mkdir(path.join(root, 'gallery'), { recursive: true });
+    vi.stubEnv('NODE_ENV', 'test');
+    vi.stubEnv('COS_GALLERY_MODE', '1');
+    for (const [key, leaf] of Object.entries({
+      DATA_ROOT: '',
+      DB_DIR: 'db',
+      GALLERY_ROOT: 'gallery',
+      THUMBNAILS_DIR: 'thumbnails',
+      PREVIEWS_DIR: 'previews'
+    })) {
+      vi.stubEnv(key, path.join(root, leaf));
+    }
+    vi.resetModules();
+
+    const { databaseManager } = await import('../src/db/database.js');
+    closeCallbacks.push(() => databaseManager.close());
+    const { createApp } = await import('../src/app.js');
+    const { ArchiveBridgeService } = await import('../src/services/archive-bridge-service.js');
+    const { ArchiveCatalogPipelineService } = await import('../src/services/archive-catalog-pipeline-service.js');
+    const app = createApp();
+    const token = new ArchiveBridgeService().rotateToken();
+    const bridgeHeaders = { 'x-cosgallery-bridge-token': token };
+    const intentHeaders = { 'x-foldergram-intent': '1' };
+
+    // 1. CosGalleryUpstreamStager v0.2.0 preserved routes
+    const ping = await requestTestApp(app, 'GET', '/api/archive-bridge/ping', bridgeHeaders);
+    expect(ping.status).toBe(200);
+    expect(ping.body.capabilities).toEqual({ upstreamStagingV1: true });
+
+    const upstreamSummary = await requestTestApp(app, 'GET', '/api/archive-bridge/upstream-staging/summary', bridgeHeaders);
+    expect(upstreamSummary.status).toBe(200);
+    expect(upstreamSummary.body).toHaveProperty('activeBatches');
+
+    // 2. All 12 legacy Costuan bridge routes + creator-sync bridge routes return 404
+    const retiredBridgeRoutes: Array<[string, string]> = [
+      ['GET', '/api/archive-bridge/metadata-tasks/pending'],
+      ['POST', '/api/archive-bridge/metadata-tasks/claim'],
+      ['POST', '/api/archive-bridge/metadata-tasks/1/complete'],
+      ['POST', '/api/archive-bridge/metadata-tasks/1/not-found'],
+      ['POST', '/api/archive-bridge/metadata-tasks/1/fail'],
+      ['POST', '/api/archive-bridge/metadata-tasks/1/source-evidence'],
+      ['GET', '/api/archive-bridge/download-tasks/pending'],
+      ['POST', '/api/archive-bridge/download-tasks/claim'],
+      ['POST', '/api/archive-bridge/download-tasks/1/progress'],
+      ['POST', '/api/archive-bridge/download-tasks/1/complete'],
+      ['POST', '/api/archive-bridge/download-tasks/1/fail'],
+      ['POST', '/api/archive-bridge/import'],
+      ['GET', '/api/archive-bridge/creator-sync/metadata-creators'],
+      ['GET', '/api/archive-bridge/creator-sync/download-creators']
+    ];
+    for (const [method, endpoint] of retiredBridgeRoutes) {
+      const res = await requestTestApp(app, method, endpoint, bridgeHeaders, method === 'POST' ? {} : undefined);
+      expect(res.status, `${method} ${endpoint}`).toBe(404);
+    }
+
+    // 3. All retired admin Costuan / local-ingest / download-task / metadata-task / creator-sync routes return 404
+    const retiredAdminRoutes: Array<[string, string]> = [
+      ['GET', '/api/admin/local-ingest/settings'],
+      ['PUT', '/api/admin/local-ingest/settings'],
+      ['PUT', '/api/admin/local-ingest/allowlist'],
+      ['POST', '/api/admin/local-ingest/validate'],
+      ['POST', '/api/admin/local-ingest/smoke-test-recycle-bin'],
+      ['GET', '/api/admin/local-ingest/operation'],
+      ['GET', '/api/admin/local-ingest/inbox-creators'],
+      ['POST', '/api/admin/local-ingest/scan'],
+      ['GET', '/api/admin/local-ingest/jobs'],
+      ['POST', '/api/admin/local-ingest/run'],
+      ['POST', '/api/admin/local-ingest/jobs/1/run'],
+      ['POST', '/api/admin/local-ingest/jobs/1/retry-cleanup'],
+      ['GET', '/api/admin/archive-catalog/download-tasks'],
+      ['POST', '/api/admin/archive-catalog/download-tasks/plan'],
+      ['GET', '/api/admin/archive-catalog/metadata-tasks'],
+      ['POST', '/api/admin/archive-catalog/metadata-tasks/plan'],
+      ['POST', '/api/admin/archive-catalog/metadata-tasks/plan-selected'],
+      ['GET', '/api/admin/archive-catalog/creator-sync/metadata-creators'],
+      ['GET', '/api/admin/archive-catalog/creator-sync/download-creators']
+    ];
+    for (const [method, endpoint] of retiredAdminRoutes) {
+      const res = await requestTestApp(
+        app,
+        method,
+        endpoint,
+        method === 'GET' ? {} : intentHeaders,
+        method === 'GET' ? undefined : {}
+      );
+      expect(res.status, `${method} ${endpoint}`).toBe(404);
+    }
+
+    // 4. Retired query params rejected cleanly (hasSource=no-unchecked/no-not-found, local-review kind=stage3)
+    expect((await requestTestApp(app, 'GET', '/api/admin/archive-catalog?hasSource=no-unchecked')).status).toBe(400);
+    expect((await requestTestApp(app, 'GET', '/api/admin/archive-catalog?hasSource=no-not-found')).status).toBe(400);
+    expect((await requestTestApp(app, 'GET', '/api/admin/local-review/target?creatorId=1&kind=stage3&jobId=1')).status).toBe(400);
+
+    // 5. Retained admin endpoints stay healthy
+    expect((await requestTestApp(app, 'GET', '/api/admin/archive-catalog?hasSource=no')).status).toBe(200);
+    expect((await requestTestApp(app, 'GET', '/api/admin/archive-catalog/bridge-token')).status).toBe(200);
+    expect((await requestTestApp(app, 'GET', '/api/admin/upstream-radar/summary')).status).toBe(200);
+    expect((await requestTestApp(app, 'GET', '/api/admin/companion/grants')).status).toBe(200);
+
+    // 6. refreshAfterGalleryScan reconciles local catalog without generating download or metadata tasks
+    const refresh = await new ArchiveCatalogPipelineService().refreshAfterGalleryScan();
+    expect(refresh.local).toBeDefined();
+    expect(refresh.report).toBeDefined();
+    expect('plan' in refresh).toBe(false);
+    expect('tasks' in refresh).toBe(false);
+    expect('metadata' in refresh).toBe(false);
+    expect(databaseManager.connection.prepare('SELECT COUNT(*) AS n FROM archive_catalog_download_tasks').get()).toEqual({ n: 0 });
+    expect(databaseManager.connection.prepare('SELECT COUNT(*) AS n FROM archive_catalog_metadata_tasks').get()).toEqual({ n: 0 });
+  });
+});

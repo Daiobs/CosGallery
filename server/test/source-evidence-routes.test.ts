@@ -28,21 +28,20 @@ describe.sequential('source evidence protected HTTP and claimed plugin handoff',
     bridgeHeaders={'x-cosgallery-bridge-token':new (await import('../src/services/archive-bridge-service.js')).ArchiveBridgeService().rotateToken()};
   });
   afterAll(async()=>{db.close();vi.unstubAllEnvs();vi.resetModules();await fs.rm(root,{recursive:true,force:true});});
-  it('requires bridge token, advertises capability and stores partial evidence without completing task',async()=>{
-    expect((await requestTestApp(app,'GET',bridge+'/ping',bridgeHeaders)).body.capabilities.sourceEvidenceV1).toBe(true);
+  it('retires legacy Costuan bridge metadata source-evidence route while preserving bridge ping and service evidence storage',async()=>{
+    const ping=await requestTestApp(app,'GET',bridge+'/ping',bridgeHeaders);
+    expect(ping.status).toBe(200);
+    expect(ping.body.capabilities).toEqual({upstreamStagingV1:true});
     const endpoint=bridge+`/metadata-tasks/${taskId}/source-evidence`;
     const payload={workerId:'fixture-plugin',expectedAttempt:attempt,canonicalCreatorId:creatorId,requestId:'http-receipt',record};
     expect((await requestTestApp(app,'POST',endpoint,{},payload)).status).toBe(401);
-    const before=db.connection.prepare('SELECT * FROM archive_catalog_metadata_tasks').all();
-    const result=await requestTestApp(app,'POST',endpoint,bridgeHeaders,payload);
-    expect(result.status,JSON.stringify(result.body)).toBe(200);
-    expect(result.body).toMatchObject({ok:true,recorded:true,observation:{identityState:'candidate',completeness:'partial'}});
-    observationId=result.body.observation.id;
-    expect((await requestTestApp(app,'POST',endpoint,bridgeHeaders,payload)).body.observation.id).toBe(observationId);
-    expect(db.connection.prepare('SELECT * FROM archive_catalog_metadata_tasks').all()).toEqual(before);
+    expect((await requestTestApp(app,'POST',endpoint,bridgeHeaders,payload)).status).toBe(404);
+    const {SourceEvidenceService}=await import('../src/services/source-evidence-service.js');
+    const stored=new SourceEvidenceService(db.connection).save({creatorId,requestId:'http-receipt',record},'plugin');
+    expect(stored).toMatchObject({identityState:'candidate',completeness:'partial'});
+    observationId=stored.id;
     expect(db.connection.prepare('SELECT count(*) n FROM archive_catalog_download_tasks').get()).toEqual({n:0});
     expect(db.connection.prepare('SELECT count(*) n FROM archive_catalog_works').get()).toEqual({n:0});
-    for(const change of [{workerId:'other'},{expectedAttempt:attempt+1},{canonicalCreatorId:creatorId+999}])expect((await requestTestApp(app,'POST',endpoint,bridgeHeaders,{...payload,...change})).body.ok).not.toBe(true);
   });
   it('manual writes need intent, strict schema and authenticated capability; identity uses revision not client creator alone',async()=>{
     const input={creatorId,requestId:'manual',record:{platform:'sndiary',pageUrl:'https://example.test/source',pageTitle:'No list',method:'manual',rawDirectoryText:''}};

@@ -648,7 +648,7 @@ describe.sequential('W2-S4B ShutdownCoordinator, draining guard & clean DB close
         const bridgePostResponse = await requestTestApp(
           app,
           'POST',
-          '/api/archive-bridge/metadata-tasks/1/source-evidence',
+          '/api/archive-bridge/upstream-staging/claim',
           mutationHeaders,
           {}
         );

@@ -811,7 +811,6 @@
           "scan": "图库扫描",
           "scanRunning": "进行中",
           "scanIdle": "空闲",
-          "localIngestJobs": "活跃本地入库任务",
           "admissionBatches": "活跃网页收编批次",
           "reviewSessions": "活跃审阅会话",
           "pendingRemovals": "待完成移除操作",
@@ -1773,7 +1772,6 @@
       "capacityUnavailable": "—",
       "lowSpaceWarning": "空间偏紧",
       "localAdmission": "本地入库",
-      "stage3Archive": "Costuan 压缩包入库",
       "ready": "就绪",
       "notReady": "未就绪",
       "waitingRoot": "等待区",
@@ -1790,7 +1788,6 @@
       "remove": "安全移除"
     },
     "secondaryNoStagingHint": "当前支持扫描/浏览/手工搬盘，暂不支持网页直连入库（配置同盘暂存目录后启用）",
-    "secondaryStage3NotReadyHint": "已支持网页本地入库；如需使用 Costuan 压缩包入库，请再配置同盘处理中目录。",
     "envDriftTitle": "启动配置的 GALLERY_ROOT 与当前生效主卷不一致",
     "conflictsTitle": "检测到跨卷同名博主冲突（{count} 处）",
     "rebindCandidatesTitle": "检测到博主跨盘搬迁候选（{count} 位）",
@@ -1803,7 +1800,7 @@
       "readWrite": "可读写",
       "readOnlyArchive": "只读归档",
       "waitingRootPath": "同盘已解压等待区（可选，用于网页直连入库）",
-      "processingRootPath": "同盘处理中目录（可选，用于压缩包入库）",
+      "processingRootPath": "同盘处理中目录（可选，用于压缩包解包工作区）",
       "writeIdentityAnchor": "写入 v2 身份锚点文件（.cosgallery-library-identity.json）",
       "submit": "添加存储卷",
       "cancel": "取消"

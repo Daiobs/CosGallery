@@ -66,7 +66,7 @@ describe.sequential('Companion real HTTP boundary on synthetic database', () => 
     expect(result.status).toBe(200); expect(result.body.apiVersion).toBe('companion-v1');
     expect(result.body.capabilities.mutations).toBe(false); expect(result.headers.get('cache-control')).toBe('no-store');
     expect(result.body.capabilities).toMatchObject({ rosterSync: true, aliasSync: true, maxRosterPageSize: 50, maxAliasPageSize: 200, maxPageBytes: 262144 });
-    expect((await requestTestApp(app, 'GET', '/api/admin/local-ingest/operation', plugin())).status).toBe(401);
+    expect((await requestTestApp(app, 'GET', '/api/admin/archive-catalog', plugin())).status).toBe(401);
     expect((await requestTestApp(app, 'GET', '/api/library', plugin())).status).toBe(401);
   });
 

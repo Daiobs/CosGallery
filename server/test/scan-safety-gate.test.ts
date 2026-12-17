@@ -806,16 +806,15 @@ describe.sequential('W1-S1A read-only storage probe, root identity preflight & d
             .get() as { count: number };
           expect(plannedTasks.count).toBe(0);
 
-          // Standalone planMissing route is ALSO blocked while galleryRoot is empty-mismatch!
-          const planBlocked = await requestTestApp(
+          // Retired legacy download-tasks/plan route is no longer mounted (404) and creates zero tasks
+          const planRetired = await requestTestApp(
             app,
             'POST',
             '/api/admin/archive-catalog/download-tasks/plan',
             headers,
             { targetRoot: path.join(env.root, 'inbox') }
           );
-          expect(planBlocked.status).toBe(409);
-          expect(planBlocked.body.code).toBe('EMPTY_LIBRARY_ROOT');
+          expect(planRetired.status).toBe(404);
         } finally {
           unplugSpy.mockRestore();
           await fs.rm(env.galleryRoot, { recursive: true, force: true });
